@@ -1,0 +1,11 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[target.x86_64-unknown-none]
+# The kernel is linked at a fixed higher-half address (see kernel/linker.ld).
+# Frame pointers are kept so panics can print a backtrace.
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "code-model=kernel",
+    "-C", "force-frame-pointers=yes",
+]

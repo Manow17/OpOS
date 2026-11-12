@@ -1,0 +1,16 @@
+[package]
+name = "opos-kernel"
+description = "The OpOS kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opos-bootinfo = { path = "../bootinfo" }
+
+[[bin]]
+name = "opos-kernel"
+path = "src/main.rs"
+test = false
+bench = false

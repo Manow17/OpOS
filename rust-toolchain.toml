@@ -1,0 +1,4 @@
+[toolchain]
+# Stable Rust only. The minimum version is enforced by `rust-version` in Cargo.toml.
+channel = "stable"
+targets = ["x86_64-unknown-uefi", "x86_64-unknown-none"]

@@ -1,0 +1,17 @@
+//! x86-64 architecture support.
+
+pub mod cpu;
+pub mod gdt;
+pub mod idt;
+pub mod pic;
+pub mod port;
+
+/// Brings up the bootstrap processor's descriptor tables and CPU features.
+pub fn init_bsp() {
+    cpu::detect_features();
+    gdt::init_bsp();
+    idt::init();
+    pic::remap_and_mask();
+    // SAFETY: called once, on the BSP, before any page tables use NX/global bits.
+    unsafe { cpu::enable_protection_features() };
+}

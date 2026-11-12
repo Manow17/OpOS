@@ -1,0 +1,89 @@
+# OpOS roadmap
+
+Each phase must boot in QEMU and pass automated tests before the next one
+starts. Each phase's exit criteria describe the tests that must pass.
+After the kernel core, Windows compatibility comes first.
+
+For scale: Wine and ReactOS have worked on Windows compatibility for
+decades, and modern browser engines take large teams years. The later
+phases are long-term work. [STATUS.md](../STATUS.md) always shows where the
+project really is.
+
+## Phase 0: boot foundation (done)
+
+UEFI loader, higher-half kernel, GDT/TSS/IDT, exceptions, frame allocator,
+paging with exact permissions, heap, framebuffer console, ACPI table
+discovery, ISO/FAT writers, QEMU test harness.
+*Exit:* 23 kernel self-tests and 6 host tests pass.
+
+## Phase 1: kernel core
+
+Local APIC and IO-APIC, LAPIC timer in TSC-deadline mode, HPET fallback, SMP
+start-up of every CPU (INIT-SIPI-SIPI), per-CPU data, preemptive scheduler
+with per-CPU run queues and priorities, kernel threads, sleep and wake-up,
+mutexes and wait queues, PS/2 keyboard and serial input, a kernel debug shell.
+*Exit:* all CPUs scheduling under test, measured wake-up latency, and idle CPU
+time with a tickless idle loop.
+
+## Phase 2: user mode
+
+Per-process address spaces, ring 3, `syscall`/`sysret`, handle-based kernel
+objects modelled on NT (processes, threads, sections, events), demand paging,
+copy-on-write, SMEP/SMAP.
+*Exit:* isolated user programs; fault-injection tests for the syscall boundary.
+
+## Phase 3: storage
+
+PCI/PCIe enumeration, AHCI, NVMe, virtio-blk, block cache, VFS, OpFS (the
+project's own journaling filesystem), FAT32 for the EFI partition, installing
+to disk and booting from it.
+*Exit:* filesystem stress and crash-consistency tests in QEMU.
+
+## Phase 4: Windows base
+
+PE32+ loader (imports, relocations, TLS, exception tables), NT-style system
+call layer, `ntdll`, core `kernel32` (files, processes, threads, memory,
+synchronisation), console subsystem, registry with an on-disk hive format.
+APIs are prioritised by how often real programs import them.
+*Exit:* unmodified console `.exe` files built with MSVC and MinGW run, with
+their output compared against Windows.
+
+## Phase 5: desktop
+
+Compositor (software first, then GPU), window manager, dark glass theme,
+rounded corners, animations, centre dock, searchable launcher, snap tiling,
+notification panel, USB (xHCI) keyboard and mouse, `user32`/`gdi32` core, and
+the built-in apps: Terminal, Notepad, File Manager, Settings, Task Manager,
+Calculator, Image Viewer.
+*Exit:* GUI `.exe` files open windows; frame-time tests at 60+ fps.
+
+## Phase 6: networking
+
+virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
+DNS), Winsock subset, App Store/installer.
+
+## Phase 7: audio and game input
+
+HD Audio driver, mixer, Windows audio APIs (WASAPI/DirectSound subset),
+XInput over USB HID gamepads.
+
+## Phase 8: GPU
+
+virtio-gpu 3D, then one real GPU family (one with public documentation
+first), and OpOS's own graphics layer.
+
+## Phase 9: Direct3D and Game Mode
+
+Direct3D 9, then 11, then 12, translated onto the OpOS graphics layer. Game
+Mode pauses background tasks and gives the game CPU and GPU priority.
+
+## Phase 10: NT driver model
+
+WDM/KMDF-compatible loading of kernel-mode `.sys` drivers.
+
+## Phase 11 and later: Op Browser
+
+HTML parser, CSS cascade and layout, JavaScript interpreter, then a baseline
+JIT, then an optimising JIT. DOM, Canvas, WebAssembly, WebGL. The test262
+and Web Platform Tests suites run in CI. Chrome-style UI with tabs, address
+bar, extensions menu and dev tools.

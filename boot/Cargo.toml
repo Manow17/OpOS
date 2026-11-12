@@ -1,0 +1,16 @@
+[package]
+name = "opos-boot"
+description = "OpOS UEFI boot loader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opos-bootinfo = { path = "../bootinfo" }
+
+[[bin]]
+name = "opos-boot"
+path = "src/main.rs"
+test = false
+bench = false
