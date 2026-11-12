@@ -208,18 +208,24 @@ pub fn map(virt: u64, phys: u64, size: PageSize, flags: u64) -> Result<(), MapEr
     unsafe { map_in(kernel_pml4(), virt, phys, size, flags) }
 }
 
-/// Unmaps a 4 KiB page and returns the frame it pointed to.
+/// Unmaps a 4 KiB page and returns the frame it pointed to. Every CPU's TLB
+/// is flushed before this returns, so the frame can be reused immediately.
+/// Must not be called with spinlocks held (it waits for other CPUs).
 pub fn unmap(virt: u64) -> Result<u64, MapError> {
-    let _g = LOCK.lock();
-    // SAFETY: as above.
-    let e = unsafe { walk(kernel_pml4(), virt, 1, false)? };
-    let v = unsafe { e.read() };
-    if v & PRESENT == 0 {
-        return Err(MapError::NotMapped);
-    }
-    unsafe { e.write(0) };
-    cpu::invlpg(virt);
-    Ok(v & ADDR_MASK)
+    let frame = {
+        let _g = LOCK.lock();
+        // SAFETY: as above.
+        let e = unsafe { walk(kernel_pml4(), virt, 1, false)? };
+        let v = unsafe { e.read() };
+        if v & PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        unsafe { e.write(0) };
+        cpu::invlpg(virt);
+        v & ADDR_MASK
+    };
+    crate::smp::tlb_shootdown(virt);
+    Ok(frame)
 }
 
 pub fn translate(virt: u64) -> Option<Translation> {

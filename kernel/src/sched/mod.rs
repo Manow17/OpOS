@@ -1,0 +1,688 @@
+//! Preemptive, priority-based SMP scheduler.
+//!
+//! * Each CPU has a run queue with 32 priority levels and picks the highest
+//!   ready thread (round-robin within a level, 3 ms time slices).
+//! * Wake-ups prefer an idle CPU and interrupt it with a reschedule IPI; a
+//!   woken thread with a higher priority than the running one preempts it
+//!   immediately.
+//! * The timer is tickless: it is only armed for the next sleeper deadline
+//!   or when another thread is waiting for the CPU.
+//! * An idle CPU steals unpinned threads from busy CPUs before halting.
+//!
+//! Context switches happen with interrupts disabled. A thread is preemptible
+//! exactly when its interrupt flag is set (holding a spinlock clears it).
+//! Never block or call `schedule` while holding a spinlock.
+
+pub mod bench;
+mod runqueue;
+pub mod thread;
+pub mod wait;
+
+pub use thread::{State, Thread};
+pub use wait::{Mutex, Semaphore, WaitQueue};
+
+use crate::arch::{apic, cpu, vectors};
+use crate::mm::kstack;
+use crate::percpu::{self, PerCpu};
+use crate::sync::{RacyCell, SpinLock};
+use crate::{time, timer};
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::arch::global_asm;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use runqueue::RunQueue;
+
+pub const DEFAULT_PRIORITY: u8 = 8;
+pub const MAX_PRIORITY: u8 = (runqueue::LEVELS - 1) as u8;
+pub const QUANTUM_US: u64 = 3_000;
+const NO_PRIORITY: u8 = u8::MAX;
+
+global_asm!(
+    r#"
+    .pushsection .text.opos_sched, "ax", @progbits
+    .balign 16
+    .global opos_switch_context
+opos_switch_context:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)
+    movq %rsi, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+
+    .balign 16
+    .global opos_thread_trampoline
+opos_thread_trampoline:
+    movq %r15, %rdi
+    jmp opos_thread_start
+    .popsection
+"#,
+    options(att_syntax)
+);
+
+unsafe extern "C" {
+    /// Saves callee-saved registers and the stack pointer to `*save_rsp`,
+    /// then resumes the context whose stack pointer is `load_rsp`.
+    fn opos_switch_context(save_rsp: *mut u64, load_rsp: u64);
+    fn opos_thread_trampoline();
+}
+
+/// Scheduler state of one CPU.
+pub struct CpuSched {
+    rq: SpinLock<RunQueue>,
+    nr_ready: AtomicUsize,
+    /// Highest priority waiting in `rq`, or `NO_PRIORITY`.
+    top_priority: AtomicU8,
+    // The cells below are only touched by the owning CPU with interrupts off.
+    current: RacyCell<Option<Arc<Thread>>>,
+    prev: RacyCell<Option<Arc<Thread>>>,
+    idle: RacyCell<Option<Arc<Thread>>>,
+    sleepers: RacyCell<Vec<(u64, Arc<Thread>)>>,
+    need_resched: AtomicBool,
+    timeslice_end: AtomicU64,
+    current_priority: AtomicU8,
+    current_is_idle: AtomicBool,
+    ready: AtomicBool,
+}
+
+impl CpuSched {
+    pub const fn new() -> Self {
+        Self {
+            rq: SpinLock::new(RunQueue::new()),
+            nr_ready: AtomicUsize::new(0),
+            top_priority: AtomicU8::new(NO_PRIORITY),
+            current: RacyCell::new(None),
+            prev: RacyCell::new(None),
+            idle: RacyCell::new(None),
+            sleepers: RacyCell::new(Vec::new()),
+            need_resched: AtomicBool::new(false),
+            timeslice_end: AtomicU64::new(0),
+            current_priority: AtomicU8::new(0),
+            current_is_idle: AtomicBool::new(true),
+            ready: AtomicBool::new(false),
+        }
+    }
+
+    /// Threads waiting in this CPU's run queue.
+    pub fn ready_count(&self) -> usize {
+        self.nr_ready.load(Ordering::Relaxed)
+    }
+
+    /// True while the CPU runs its idle thread.
+    pub fn is_idle(&self) -> bool {
+        self.current_is_idle.load(Ordering::Relaxed)
+    }
+
+    pub fn need_resched(&self) -> bool {
+        self.need_resched.load(Ordering::Relaxed)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    /// Mirrors the run queue's length and top priority into atomics so other
+    /// CPUs (and the timer code) can read them without taking the lock.
+    fn publish(&self, rq: &RunQueue) {
+        self.nr_ready.store(rq.len(), Ordering::Relaxed);
+        self.top_priority.store(rq.highest_priority().unwrap_or(NO_PRIORITY), Ordering::Relaxed);
+    }
+
+    /// True if a queued thread may take the CPU when the current time slice
+    /// ends (one with the same or a higher priority than the running thread).
+    fn slice_contended(&self) -> bool {
+        let top = self.top_priority.load(Ordering::Relaxed);
+        !self.is_idle() && top != NO_PRIORITY && top >= self.current_priority.load(Ordering::Relaxed)
+    }
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static THREADS: SpinLock<Vec<Weak<Thread>>> = SpinLock::new(Vec::new());
+
+fn quantum_ticks() -> u64 {
+    time::tsc_hz() * QUANTUM_US / 1_000_000
+}
+
+/// Runs `f` with interrupts disabled, restoring the previous state.
+pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let irq = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    let r = f();
+    if irq {
+        cpu::enable_interrupts();
+    }
+    r
+}
+
+fn register(t: &Arc<Thread>) {
+    let mut all = THREADS.lock();
+    all.retain(|w| w.strong_count() > 0);
+    all.push(Arc::downgrade(t));
+}
+
+/// Every live thread.
+pub fn threads() -> Vec<Arc<Thread>> {
+    THREADS.lock().iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Index of the CPU the caller is running on (may change right after).
+pub fn cpu_index() -> usize {
+    without_interrupts(|| percpu::this().index)
+}
+
+/// The running thread.
+pub fn current() -> Arc<Thread> {
+    without_interrupts(|| {
+        // SAFETY: own CPU, interrupts disabled.
+        unsafe { (*percpu::this().sched.current.get()).clone().expect("scheduler not initialised") }
+    })
+}
+
+/// Writes the initial frame that `opos_switch_context` "returns" into: six
+/// callee-saved registers (r15 = thread pointer) and the trampoline address.
+fn prepare_stack(t: &Arc<Thread>) {
+    let top = t.stack_top().expect("thread without a stack");
+    // SAFETY: the stack is mapped, owned by `t` and not running yet.
+    unsafe {
+        let frame = (top - 64) as *mut u64;
+        frame.write(Arc::as_ptr(t) as u64); // r15
+        for i in 1..6 {
+            frame.add(i).write(0); // r14, r13, r12, rbx, rbp
+        }
+        frame.add(6).write(opos_thread_trampoline as *const () as usize as u64);
+        frame.add(7).write(0); // fake return address of the trampoline
+        *t.rsp.get() = top - 64;
+    }
+}
+
+/// Starts a kernel thread with the default priority on any CPU.
+pub fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Arc<Thread> {
+    spawn_with(name, DEFAULT_PRIORITY, None, f)
+}
+
+/// Starts a kernel thread with `priority` (0-31), optionally pinned to a CPU.
+pub fn spawn_with<F: FnOnce() + Send + 'static>(name: &str, priority: u8, pin: Option<usize>, f: F) -> Arc<Thread> {
+    assert!(priority <= MAX_PRIORITY, "priority {priority} out of range");
+    if let Some(c) = pin {
+        assert!(percpu::get(c).is_some_and(|p| p.online.load(Ordering::Acquire)), "CPU {c} is not online");
+    }
+    let stack = kstack::alloc().expect("out of memory for a kernel stack");
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let t = Arc::new(Thread::new(id, name, priority, pin, false, Some(stack), Some(Box::new(f))));
+    t.last_cpu.store(cpu_index(), Ordering::Relaxed);
+    prepare_stack(&t);
+    register(&t);
+    enqueue(t.clone());
+    t
+}
+
+/// Turns the boot context into thread `kmain` and creates CPU 0's idle thread.
+pub fn init_bsp() {
+    let cpu = percpu::this();
+    let s = &cpu.sched;
+    let kmain = Arc::new(Thread::new(
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        "kmain",
+        DEFAULT_PRIORITY,
+        None,
+        false,
+        None,
+        None,
+    ));
+    kmain.set_state(State::Running);
+    kmain.on_cpu.store(true, Ordering::Relaxed);
+    kmain.last_cpu.store(cpu.index, Ordering::Relaxed);
+    kmain.slice_start.store(cpu::rdtsc(), Ordering::Relaxed);
+    register(&kmain);
+
+    let idle_stack = kstack::alloc().expect("out of memory for the idle stack");
+    let idle = Arc::new(Thread::new(
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        "idle0",
+        0,
+        Some(cpu.index),
+        true,
+        Some(idle_stack),
+        Some(Box::new(|| {
+            idle_loop();
+        })),
+    ));
+    prepare_stack(&idle);
+    register(&idle);
+    // SAFETY: own CPU during single-threaded boot.
+    unsafe {
+        *s.current.get() = Some(kmain);
+        *s.idle.get() = Some(idle);
+    }
+    s.current_priority.store(DEFAULT_PRIORITY, Ordering::Relaxed);
+    s.current_is_idle.store(false, Ordering::Relaxed);
+    s.ready.store(true, Ordering::Release);
+}
+
+/// Turns an application processor's start-up context into its idle thread.
+pub fn init_ap(cpu: &'static PerCpu) {
+    let s = &cpu.sched;
+    // SAFETY: own CPU, interrupts disabled.
+    let stack = unsafe { (*cpu.boot_stack.get()).take() };
+    let idle = Arc::new(Thread::new(
+        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        &format!("idle{}", cpu.index),
+        0,
+        Some(cpu.index),
+        true,
+        stack,
+        None,
+    ));
+    idle.set_state(State::Running);
+    idle.on_cpu.store(true, Ordering::Relaxed);
+    idle.last_cpu.store(cpu.index, Ordering::Relaxed);
+    register(&idle);
+    // SAFETY: as above.
+    unsafe {
+        *s.current.get() = Some(idle.clone());
+        *s.idle.get() = Some(idle);
+    }
+    s.current_priority.store(0, Ordering::Relaxed);
+    s.current_is_idle.store(true, Ordering::Relaxed);
+    s.ready.store(true, Ordering::Release);
+}
+
+/// Picks a CPU for a thread that became ready: its last CPU if that is idle,
+/// any idle CPU, the CPU running the lowest-priority thread it can preempt,
+/// and finally the least loaded CPU.
+fn choose_cpu(t: &Thread) -> usize {
+    if let Some(c) = t.affinity {
+        return c;
+    }
+    let last = t.last_cpu();
+    // A thread woken while its CPU is still switching away from it goes back
+    // to that CPU. Only an idle CPU ever waits for another CPU to finish a
+    // switch, which rules out two CPUs waiting on each other.
+    if t.on_cpu.load(Ordering::SeqCst) {
+        return last;
+    }
+    let usable = |p: &PerCpu| p.online.load(Ordering::Acquire) && p.sched.is_ready();
+    let idle = |p: &PerCpu| usable(p) && p.sched.is_idle() && p.sched.ready_count() == 0;
+    if percpu::get(last).is_some_and(idle) {
+        return last;
+    }
+    if let Some(p) = percpu::online().find(|p| idle(p)) {
+        return p.index;
+    }
+    let prio = |p: &PerCpu| p.sched.current_priority.load(Ordering::Relaxed);
+    if let Some(p) = percpu::online()
+        .filter(|p| usable(p) && prio(p) < t.priority)
+        .min_by_key(|p| (prio(p), p.index != last))
+    {
+        return p.index;
+    }
+    let load = |p: &PerCpu| p.sched.ready_count() + usize::from(!p.sched.is_idle());
+    let mut best = (usize::MAX, last);
+    if let Some(p) = percpu::get(last).filter(|p| usable(p)) {
+        best = (load(p), last);
+    }
+    for p in percpu::online().filter(|p| usable(p)) {
+        if load(p) < best.0 {
+            best = (load(p), p.index);
+        }
+    }
+    best.1
+}
+
+fn preempts(cpu: &PerCpu, priority: u8) -> bool {
+    cpu.sched.is_idle() || priority > cpu.sched.current_priority.load(Ordering::Relaxed)
+}
+
+/// Makes a ready thread runnable on some CPU.
+pub(crate) fn enqueue(t: Arc<Thread>) {
+    without_interrupts(|| {
+        let target = choose_cpu(&t);
+        let cpu = percpu::get(target).expect("enqueue on a CPU that does not exist");
+        let priority = t.priority;
+        let unpinned = t.affinity.is_none();
+        {
+            let mut rq = cpu.sched.rq.lock();
+            rq.push(t);
+            cpu.sched.publish(&rq);
+        }
+        let preempt = preempts(cpu, priority);
+        let me = percpu::this();
+        if target == me.index {
+            if preempt {
+                // Switch as soon as interrupts are enabled again.
+                me.sched.need_resched.store(true, Ordering::Relaxed);
+                apic::send_self_ipi(vectors::RESCHEDULE);
+            } else {
+                rearm(me);
+            }
+        } else if preempt || priority >= cpu.sched.current_priority.load(Ordering::Relaxed) {
+            // Preempt the target, or let it arm its time-slice timer.
+            apic::send_ipi(cpu.apic_id, vectors::RESCHEDULE);
+        }
+        if !preempt && unpinned {
+            // Queued behind a running thread: let an idle CPU take it. The
+            // fence pairs with the one in idle_loop, so either we see the
+            // CPU as idle or it sees our thread in the queue.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            kick_idle_cpu(cpu);
+        }
+    });
+}
+
+/// Wakes a blocked or sleeping thread. Returns false if it was not waiting.
+pub fn wake(t: &Arc<Thread>) -> bool {
+    let woke = t.transition(State::Blocked, State::Ready) || t.transition(State::Sleeping, State::Ready);
+    if woke {
+        enqueue(t.clone());
+    }
+    woke
+}
+
+/// Takes an unpinned ready thread from another CPU's queue. A busy CPU
+/// (`from_idle == false`) skips threads that are still being switched out,
+/// so it never has to wait for another CPU.
+fn steal(cpu: &PerCpu, from_idle: bool) -> Option<Arc<Thread>> {
+    for other in percpu::online() {
+        if other.index == cpu.index || other.sched.ready_count() == 0 {
+            continue;
+        }
+        // Never called with a run-queue lock held, so this cannot deadlock.
+        let mut rq = other.sched.rq.lock();
+        if let Some(t) = rq.take_unpinned(|t| from_idle || !t.on_cpu.load(Ordering::Acquire)) {
+            other.sched.publish(&rq);
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Asks one idle CPU (other than `cpu`) to look for work to steal.
+fn kick_idle_cpu(cpu: &PerCpu) {
+    if let Some(p) = percpu::online()
+        .find(|p| p.index != cpu.index && p.sched.is_ready() && p.sched.is_idle() && p.sched.ready_count() == 0)
+    {
+        apic::send_ipi(p.apic_id, vectors::RESCHEDULE);
+    }
+}
+
+/// Chooses what runs next on `cpu`. `None` means "keep running `cur`".
+fn pick_next(cpu: &PerCpu, cur: &Arc<Thread>) -> Option<Arc<Thread>> {
+    let s = &cpu.sched;
+    let mut requeued_unpinned = false;
+    let next = {
+        let mut rq = s.rq.lock();
+        if !cur.is_idle && cur.state() == State::Running {
+            // Preemption or yield: only switch to an equal or better thread.
+            if !rq.highest_priority().is_some_and(|p| p >= cur.priority) {
+                return None;
+            }
+            cur.set_state(State::Ready);
+            rq.push(cur.clone());
+            requeued_unpinned = cur.affinity.is_none();
+        }
+        let next = rq.pop_highest();
+        s.publish(&rq);
+        next
+    };
+    if requeued_unpinned {
+        // The preempted thread now waits here; an idle CPU can take it.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        kick_idle_cpu(cpu);
+    }
+    if next.is_some() {
+        return next;
+    }
+    if let Some(t) = steal(cpu, cur.is_idle) {
+        return Some(t);
+    }
+    if cur.is_idle {
+        None
+    } else {
+        // SAFETY: own CPU, interrupts disabled.
+        unsafe { (*s.idle.get()).clone() }
+    }
+}
+
+/// Gives up the CPU if something else should run. Safe to call from thread
+/// context (voluntary) and from the interrupt-return path (preemption).
+pub fn schedule() {
+    let irq = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    let cpu = percpu::this();
+    let s = &cpu.sched;
+    s.need_resched.store(false, Ordering::Relaxed);
+    // SAFETY: own CPU, interrupts disabled.
+    let cur = unsafe { (*s.current.get()).as_ref().expect("scheduler not initialised") };
+    let cur_ptr = Arc::as_ptr(cur);
+    match pick_next(cpu, cur) {
+        Some(next) if Arc::as_ptr(&next) != cur_ptr => {
+            switch_to(cpu, next);
+            // Back in this thread, possibly on another CPU.
+            finish_switch();
+        }
+        Some(next) => {
+            // Woken again before it switched out: keep running.
+            next.set_state(State::Running);
+            drop(next);
+            rearm(cpu);
+        }
+        None => rearm(cpu),
+    }
+    if irq {
+        cpu::enable_interrupts();
+    }
+}
+
+/// Lets other threads of the same or higher priority run.
+pub fn yield_now() {
+    schedule();
+}
+
+fn switch_to(cpu: &'static PerCpu, next: Arc<Thread>) {
+    let s = &cpu.sched;
+    // If another CPU is still switching away from `next`, wait until its
+    // registers are saved. Only an idle CPU can get here with on_cpu set
+    // (see choose_cpu and steal), and its own outgoing thread is its idle
+    // thread, which nobody else waits for, so this wait always ends.
+    while next.on_cpu.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    next.on_cpu.store(true, Ordering::Relaxed);
+    next.set_state(State::Running);
+    next.last_cpu.store(cpu.index, Ordering::Relaxed);
+    let now = cpu::rdtsc();
+    next.slice_start.store(now, Ordering::Relaxed);
+    next.switches.fetch_add(1, Ordering::Relaxed);
+    s.current_priority.store(next.priority, Ordering::Relaxed);
+    s.current_is_idle.store(next.is_idle, Ordering::Relaxed);
+    s.timeslice_end.store(now + quantum_ticks(), Ordering::Relaxed);
+    cpu.stats.context_switches.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `next` is not running anywhere (on_cpu was false).
+    let next_rsp = unsafe { *next.rsp.get() };
+    // SAFETY: own CPU, interrupts disabled. No Arc stays in a local across
+    // the switch: the previous thread moves to `prev` and is released by
+    // whichever thread runs next on this CPU.
+    let prev_rsp = unsafe {
+        let prev = (*s.current.get()).replace(next).expect("no current thread");
+        prev.run_tsc.fetch_add(now.saturating_sub(prev.slice_start.load(Ordering::Relaxed)), Ordering::Relaxed);
+        let p = prev.rsp.get();
+        *s.prev.get() = Some(prev);
+        p
+    };
+    rearm(cpu);
+    // SAFETY: both stacks are valid kernel stacks.
+    unsafe { opos_switch_context(prev_rsp, next_rsp) };
+}
+
+/// Runs on the new thread right after a switch: releases the previous one.
+fn finish_switch() {
+    let cpu = percpu::this();
+    // SAFETY: own CPU, interrupts disabled.
+    let prev = unsafe { (*cpu.sched.prev.get()).take() };
+    if let Some(prev) = prev {
+        prev.on_cpu.store(false, Ordering::Release);
+        // Dropping the last reference to a dead thread frees its stack;
+        // we are no longer running on it.
+        drop(prev);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn opos_thread_start(t: *const Thread) -> ! {
+    finish_switch();
+    // SAFETY: the current-thread slot keeps the thread alive while it runs.
+    let t = unsafe { &*t };
+    let entry = unsafe { (*t.entry.get()).take() };
+    cpu::enable_interrupts();
+    if let Some(f) = entry {
+        f();
+    }
+    exit_current();
+}
+
+/// Ends the current thread.
+pub fn exit_current() -> ! {
+    cpu::disable_interrupts();
+    let cpu = percpu::this();
+    // SAFETY: own CPU, interrupts disabled.
+    let me = unsafe { (*cpu.sched.current.get()).as_ref().expect("no current thread") };
+    assert!(!me.is_idle, "the idle thread cannot exit");
+    me.set_state(State::Dead);
+    me.exited.wake_all();
+    schedule();
+    unreachable!("a dead thread was scheduled again");
+}
+
+/// Sleeps until the TSC reaches `deadline`.
+pub fn sleep_until(deadline: u64) {
+    if cpu::rdtsc() >= deadline {
+        return;
+    }
+    without_interrupts(|| {
+        let cpu = percpu::this();
+        // SAFETY: own CPU, interrupts disabled.
+        unsafe {
+            let me = (*cpu.sched.current.get()).clone().expect("no current thread");
+            assert!(!me.is_idle, "the idle thread cannot sleep");
+            me.set_state(State::Sleeping);
+            let sleepers = &mut *cpu.sched.sleepers.get();
+            let pos = sleepers.partition_point(|(d, _)| *d <= deadline);
+            sleepers.insert(pos, (deadline, me));
+        }
+        schedule();
+    });
+}
+
+pub fn sleep_us(us: u64) {
+    sleep_until(cpu::rdtsc().saturating_add(time::us_to_ticks(us)));
+}
+
+pub fn sleep_ms(ms: u64) {
+    sleep_us(ms.saturating_mul(1000));
+}
+
+/// Programs this CPU's timer for its next event, or stops it (tickless).
+/// Must be called with interrupts disabled.
+fn rearm(cpu: &PerCpu) {
+    let s = &cpu.sched;
+    // SAFETY: own CPU, interrupts disabled.
+    let mut deadline = unsafe { (*s.sleepers.get()).first().map_or(u64::MAX, |(d, _)| *d) };
+    // Only a waiting thread that could actually take over needs a time slice;
+    // arming for lower-priority waiters would fire again and again.
+    if s.slice_contended() {
+        deadline = deadline.min(s.timeslice_end.load(Ordering::Relaxed));
+    }
+    if deadline == u64::MAX {
+        timer::disarm();
+    } else {
+        timer::arm(deadline);
+    }
+}
+
+/// Local timer interrupt: wake expired sleepers, end time slices.
+pub(crate) fn on_timer() {
+    let cpu = percpu::this();
+    let s = &cpu.sched;
+    if !s.is_ready() {
+        return;
+    }
+    let now = cpu::rdtsc();
+    loop {
+        // SAFETY: own CPU, interrupts disabled (interrupt context).
+        let due = unsafe {
+            let sleepers = &mut *s.sleepers.get();
+            if sleepers.first().is_some_and(|(d, _)| *d <= now) { Some(sleepers.remove(0).1) } else { None }
+        };
+        match due {
+            Some(t) => {
+                wake(&t);
+            }
+            None => break,
+        }
+    }
+    if s.slice_contended() && now >= s.timeslice_end.load(Ordering::Relaxed) {
+        s.need_resched.store(true, Ordering::Relaxed);
+    }
+    rearm(cpu);
+}
+
+/// Reschedule IPI: another CPU queued work here.
+pub(crate) fn on_reschedule_ipi() {
+    let cpu = percpu::this();
+    let s = &cpu.sched;
+    if !s.is_ready() {
+        return;
+    }
+    let top = s.top_priority.load(Ordering::Relaxed);
+    if top != NO_PRIORITY && (s.is_idle() || top > s.current_priority.load(Ordering::Relaxed)) {
+        s.need_resched.store(true, Ordering::Relaxed);
+    }
+    rearm(cpu);
+}
+
+/// Accounts the end of a halt period (called on interrupt entry and after `hlt`).
+pub(crate) fn end_idle(cpu: &PerCpu) {
+    let since = cpu.stats.idle_since.swap(0, Ordering::Relaxed);
+    if since != 0 {
+        cpu.stats.idle_tsc.fetch_add(cpu::rdtsc().saturating_sub(since), Ordering::Relaxed);
+    }
+}
+
+/// The idle thread: run whatever is ready, else halt until an interrupt.
+pub fn idle_loop() -> ! {
+    loop {
+        cpu::disable_interrupts();
+        let cpu = percpu::this();
+        let s = &cpu.sched;
+        // Pairs with the fence in enqueue: we are marked idle before we look
+        // at other queues, so a thread queued elsewhere is either seen here
+        // or the enqueuing CPU sees us idle and kicks us.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if s.ready_count() == 0 && !s.need_resched() {
+            if let Some(t) = steal(cpu, true) {
+                let mut rq = s.rq.lock();
+                rq.push(t);
+                s.publish(&rq);
+            }
+        }
+        if s.ready_count() > 0 || s.need_resched() {
+            schedule();
+            continue;
+        }
+        rearm(cpu);
+        cpu.stats.idle_since.store(cpu::rdtsc(), Ordering::Relaxed);
+        cpu::enable_interrupts_and_halt();
+        end_idle(cpu);
+    }
+}

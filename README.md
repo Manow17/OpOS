@@ -5,15 +5,16 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 0 (boot foundation) is complete.** OpOS boots from
-> its own UEFI loader into a 64-bit kernel with memory management and a
-> framebuffer console, and passes its automated tests in QEMU. It has no
-> scheduler, user programs, desktop or Windows compatibility yet.
+> **Current state: Phase 1 (kernel core) is complete.** OpOS boots from its
+> own UEFI loader into a 64-bit kernel. The kernel starts every CPU and runs
+> a preemptive, tickless SMP scheduler, takes keyboard and serial input, and
+> offers a kernel debug shell. It passes its automated tests in QEMU. It has
+> no user programs, storage, desktop or Windows compatibility yet.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.
 
-![OpOS running its self-tests in QEMU](docs/screenshots/phase0-selftest.png)
+![The OpOS kernel shell in QEMU](docs/screenshots/phase1-shell.png)
 
 ## Quick start (Windows)
 
@@ -37,7 +38,7 @@ driven by `cargo xtask`:
 | `cargo xtask` / `all` | build the ISO, then run every test |
 | `cargo xtask build` | compile the boot loader and kernel |
 | `cargo xtask iso` | write `build/opos.iso` (and `build/esp.img`) |
-| `cargo xtask test` | host unit tests, kernel self-tests in QEMU, boot-time check |
+| `cargo xtask test` | host unit tests, kernel self-tests in QEMU, boot-time check, scripted shell session |
 | `cargo xtask run [--smp N] [--mem MB] [--cmdline S] [--headless]` | boot in QEMU |
 
 `build/opos.iso` boots on UEFI machines from CD/DVD. It also carries an MBR
@@ -50,7 +51,7 @@ but booting from USB and on real hardware has **not been tested yet**.
 | --- | --- |
 | `boot/` | UEFI boot loader, including its own UEFI bindings |
 | `bootinfo/` | Boot protocol shared by the loader and kernel |
-| `kernel/` | The kernel (`arch/` CPU tables and interrupts, `mm/` memory management, console, ACPI, self-tests) |
+| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, IO-APIC), `mm/` (frames, paging, heap, stacks), `sched/` (threads, scheduler, wait queues), `smp.rs`, drivers, shell, self-tests |
 | `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), screenshots |
 

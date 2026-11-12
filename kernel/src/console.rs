@@ -189,6 +189,7 @@ impl Console {
         match c {
             '\n' => self.newline(),
             '\r' => self.col = 0,
+            '\x08' => self.col = self.col.saturating_sub(1),
             '\t' => {
                 let next = (self.col / 4 + 1) * 4;
                 while self.col < next.min(self.cols) {
@@ -249,9 +250,28 @@ pub fn switch_framebuffer(new_virt: Option<u64>, switch: impl FnOnce()) {
     }
 }
 
-pub fn set_color(rgb: u32) {
+/// Clears the screen and moves the cursor home.
+pub fn clear() {
     if let Some(c) = CONSOLE.lock().as_mut() {
-        c.fg = rgb;
+        let (w, h) = (c.surface.width, c.surface.height);
+        c.surface.fill_rect(0, 0, w, h, BG);
+        c.col = 0;
+        c.row = 0;
+    }
+}
+
+/// Sets the text colour. Gives up after a short wait if the console stays
+/// busy: colour is cosmetic, and this may run nested inside an interrupted
+/// print whose outer frame holds the lock.
+pub fn set_color(rgb: u32) {
+    for _ in 0..10_000 {
+        if let Some(mut g) = CONSOLE.try_lock() {
+            if let Some(c) = g.as_mut() {
+                c.fg = rgb;
+            }
+            return;
+        }
+        core::hint::spin_loop();
     }
 }
 

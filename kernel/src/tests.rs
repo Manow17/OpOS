@@ -5,16 +5,20 @@
 //! to the serial port; QEMU's isa-debug-exit device reports the verdict as
 //! the emulator's exit code.
 
-use crate::arch::{cpu, idt, port};
+use crate::arch::{apic, cpu, idt, ioapic, port, vectors};
 use crate::console::{self, Surface};
-use crate::mm::{HHDM, PAGE_SIZE, heap, pmm, vmm};
-use crate::{acpi, boot, font, fwcfg, probe, sync::SpinLock, time};
+use crate::drivers::ps2;
+use crate::mm::{HHDM, PAGE_SIZE, heap, kstack, pmm, vmm};
+use crate::sched::{self, Mutex, Semaphore, bench};
+use crate::{acpi, boot, font, fwcfg, percpu, probe, shell, smp, sync::SpinLock, time};
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use opos_bootinfo::MemoryKind;
 
 type TestResult = Result<(), String>;
@@ -71,6 +75,25 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("acpi_tables_valid", acpi_tables_valid),
     ("acpi_cpu_count_matches_harness", acpi_cpu_count_matches_harness),
     ("fw_cfg_command_line", fw_cfg_command_line),
+    // Phase 1: interrupts, SMP, scheduler, input.
+    ("smp_all_cpus_online", smp_all_cpus_online),
+    ("every_cpu_has_its_own_state", every_cpu_has_its_own_state),
+    ("legacy_irqs_routed_through_ioapic", legacy_irqs_routed_through_ioapic),
+    ("sleep_is_accurate", sleep_is_accurate),
+    ("sleepers_wake_in_deadline_order", sleepers_wake_in_deadline_order),
+    ("threads_spread_across_cpus", threads_spread_across_cpus),
+    ("time_slices_share_a_cpu", time_slices_share_a_cpu),
+    ("higher_priority_wakeup_preempts", higher_priority_wakeup_preempts),
+    ("lower_priority_waiter_no_timer_storm", lower_priority_waiter_no_timer_storm),
+    ("token_ring_across_cpus", token_ring_across_cpus),
+    ("mutex_counter_is_exact", mutex_counter_is_exact),
+    ("semaphore_producer_consumer", semaphore_producer_consumer),
+    ("wakeup_latency", wakeup_latency),
+    ("join_reclaims_thread_stacks", join_reclaims_thread_stacks),
+    ("kernel_stack_has_guard_page", kernel_stack_has_guard_page),
+    ("tlb_shootdown_reaches_every_cpu", tlb_shootdown_reaches_every_cpu),
+    ("idle_cpus_stay_asleep", idle_cpus_stay_asleep),
+    ("keyboard_scancode_translation", keyboard_scancode_translation),
 ];
 
 pub fn run_all() -> ! {
@@ -81,6 +104,7 @@ pub fn run_all() -> ! {
         let start = time::now_us();
         let result = test();
         let us = time::now_us().saturating_sub(start);
+        let _line = crate::log::lock();
         match result {
             Ok(()) => {
                 pass += 1;
@@ -212,11 +236,13 @@ fn breakpoint_exception_returns() -> TestResult {
 }
 
 fn no_stray_interrupts() -> TestResult {
-    cpu::enable_interrupts();
+    check!(cpu::interrupts_enabled(), "tests should run with interrupts enabled");
+    let (unexpected, errors) = (idt::unexpected_interrupt_count(), idt::apic_error_count());
     time::busy_wait_us(20_000);
-    cpu::disable_interrupts();
-    let n = idt::unexpected_interrupt_count();
-    check!(n == 0, "{n} unexpected interrupts while every source is masked");
+    let n = idt::unexpected_interrupt_count() - unexpected;
+    check!(n == 0, "{n} interrupts arrived on unassigned vectors");
+    check!(idt::apic_error_count() == errors, "local APIC reported errors");
+    check!(unexpected == 0, "{unexpected} interrupts on unassigned vectors since boot");
     Ok(())
 }
 
@@ -390,6 +416,7 @@ fn heap_large_aligned_allocations() -> TestResult {
 
 fn spinlock_exclusion_and_irq_restore() -> TestResult {
     let lock = SpinLock::new(5u32);
+    let was_enabled = cpu::interrupts_enabled();
     cpu::enable_interrupts();
     {
         let mut g = lock.lock();
@@ -398,9 +425,17 @@ fn spinlock_exclusion_and_irq_restore() -> TestResult {
         *g += 1;
     }
     check!(cpu::interrupts_enabled(), "interrupt state not restored");
-    cpu::disable_interrupts();
-    check!(*lock.try_lock().ok_or("try_lock failed on a free lock")? == 6);
+    sched::without_interrupts(|| {
+        let g = lock.try_lock();
+        check!(g.as_deref() == Some(&6), "try_lock failed on a free lock");
+        drop(g);
+        check!(!cpu::interrupts_enabled(), "a guard enabled interrupts it had not disabled");
+        Ok(())
+    })?;
     check!(!lock.is_locked());
+    if !was_enabled {
+        cpu::disable_interrupts();
+    }
     Ok(())
 }
 
@@ -472,5 +507,480 @@ fn fw_cfg_command_line() -> TestResult {
     check!(fwcfg::present(), "fw_cfg not detected");
     check!(fwcfg::has_flag("opos.test"), "command line {:?} lacks opos.test", fwcfg::cmdline());
     check!(fwcfg::value("opos.missing").is_none());
+    Ok(())
+}
+
+// ----------------------------------------------------------------- smp ----
+
+fn last_cpu() -> usize {
+    percpu::online().last().map_or(0, |p| p.index)
+}
+
+fn smp_all_cpus_online() -> TestResult {
+    let expected = acpi::info().map_or(1, |a| a.cpu_count as usize);
+    let online = percpu::online_count();
+    check!(online == expected, "{online} of {expected} CPUs online");
+    let mut ids: Vec<u32> = percpu::online().map(|p| p.apic_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    check!(ids.len() == online, "two CPUs report the same APIC ID");
+    Ok(())
+}
+
+/// Runs `f(cpu)` in a thread pinned to every online CPU and collects results.
+fn on_each_cpu<T: Send + 'static>(f: fn(usize) -> T) -> Vec<(usize, T)> {
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let handles: Vec<_> = percpu::online()
+        .map(|p| {
+            let r = results.clone();
+            let cpu = p.index;
+            sched::spawn_with("per-cpu", 9, Some(cpu), move || {
+                let v = f(cpu);
+                r.lock().push((cpu, v));
+            })
+        })
+        .collect();
+    for h in &handles {
+        h.join();
+    }
+    core::mem::take(&mut *results.lock())
+}
+
+fn every_cpu_has_its_own_state() -> TestResult {
+    let results = on_each_cpu(|pinned| {
+        sched::without_interrupts(|| {
+            let p = percpu::this();
+            // SAFETY: EFER and (if present) PAT exist on every x86-64 CPU.
+            let efer = unsafe { cpu::rdmsr(cpu::MSR_EFER) };
+            let pat = if cpu::features().pat { unsafe { cpu::rdmsr(cpu::MSR_PAT) } } else { cpu::PAT_VALUE };
+            [
+                p.index == pinned,
+                p.apic_id == apic::id(),
+                cpu::read_cr3() & !0xFFF == vmm::kernel_pml4(),
+                !cpu::features().nx || efer & cpu::EFER_NXE != 0,
+                cpu::read_cr0() & cpu::CR0_WP != 0,
+                cpu::read_cr4() & cpu::CR4_PGE != 0,
+                pat == cpu::PAT_VALUE,
+            ]
+        })
+    });
+    check!(results.len() == percpu::online_count(), "only {} CPUs ran their thread", results.len());
+    const WHAT: [&str; 7] = [
+        "GS points at another CPU's data",
+        "APIC ID mismatch",
+        "not on the kernel page tables",
+        "NX not enabled",
+        "CR0.WP not set",
+        "global pages off",
+        "PAT not programmed",
+    ];
+    for (cpu, checks) in results {
+        for (ok, what) in checks.iter().zip(WHAT) {
+            check!(*ok, "cpu{cpu}: {what}");
+        }
+    }
+    Ok(())
+}
+
+fn legacy_irqs_routed_through_ioapic() -> TestResult {
+    let bsp = percpu::get(0).ok_or("no CPU 0")?.apic_id;
+    let mut lines = vec![(4u8, vectors::SERIAL, "COM1")];
+    if ps2::present() {
+        lines.push((1, vectors::KEYBOARD, "keyboard"));
+    }
+    for (irq, vector, name) in lines {
+        let gsi = ioapic::isa_gsi(irq);
+        let e = ioapic::redirection(gsi).ok_or_else(|| format!("no IO-APIC input for {name} (GSI {gsi})"))?;
+        check!(e & 0xFF == u64::from(vector), "{name}: vector {:#x}", e & 0xFF);
+        check!(e & (1 << 16) == 0, "{name}: input is masked");
+        check!((e >> 56) as u32 == bsp, "{name}: routed to APIC {}", e >> 56);
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- sched ----
+
+fn sleep_is_accurate() -> TestResult {
+    let mut worst = 0;
+    for ms in [1u64, 5, 20] {
+        let t0 = cpu::rdtsc();
+        sched::sleep_ms(ms);
+        let us = time::ticks_to_us(cpu::rdtsc() - t0);
+        check!(us >= ms * 1000, "sleep({ms} ms) returned after {us} us");
+        check!(us < ms * 1000 + 15_000, "sleep({ms} ms) took {us} us");
+        worst = worst.max(us - ms * 1000);
+    }
+    kprintln!("OPOS-METRIC sleep_overshoot_us_max={worst} timer_mode={:?}", crate::timer::mode());
+    Ok(())
+}
+
+fn sleepers_wake_in_deadline_order() -> TestResult {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let base = cpu::rdtsc() + time::us_to_ticks(5_000);
+    let cpu = last_cpu();
+    let handles: Vec<_> = [50u64, 10, 40, 20, 30]
+        .into_iter()
+        .map(|d| {
+            let o = order.clone();
+            sched::spawn_with("sleeper", 9, Some(cpu), move || {
+                sched::sleep_until(base + time::us_to_ticks(d * 1000));
+                o.lock().push(d);
+            })
+        })
+        .collect();
+    for h in &handles {
+        h.join();
+    }
+    let got = order.lock().clone();
+    check!(got == [10, 20, 30, 40, 50], "woke in order {got:?}");
+    Ok(())
+}
+
+fn threads_spread_across_cpus() -> TestResult {
+    let seen = Arc::new(AtomicU64::new(0));
+    let n = percpu::online_count();
+    let handles: Vec<_> = (0..n * 3)
+        .map(|_| {
+            let s = seen.clone();
+            sched::spawn("spread", move || {
+                let end = cpu::rdtsc() + time::us_to_ticks(30_000);
+                while cpu::rdtsc() < end {
+                    s.fetch_or(1 << sched::cpu_index(), Ordering::Relaxed);
+                    core::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    for h in &handles {
+        h.join();
+    }
+    let expected = percpu::online().fold(0u64, |m, p| m | 1 << p.index);
+    let got = seen.load(Ordering::Relaxed);
+    check!(got == expected, "threads ran on CPU mask {got:#b}, expected {expected:#b}");
+    Ok(())
+}
+
+fn time_slices_share_a_cpu() -> TestResult {
+    let cpu = last_cpu();
+    let owner = Arc::new(AtomicU64::new(u64::MAX));
+    let changes = Arc::new(AtomicU64::new(0));
+    let end = cpu::rdtsc() + time::us_to_ticks(100_000);
+    let handles: Vec<_> = (0..2u64)
+        .map(|id| {
+            let (o, c) = (owner.clone(), changes.clone());
+            sched::spawn_with("slice", 9, Some(cpu), move || {
+                while cpu::rdtsc() < end {
+                    if o.swap(id, Ordering::Relaxed) != id {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in &handles {
+        h.join();
+    }
+    let n = changes.load(Ordering::Relaxed);
+    check!(n >= 8, "only {n} hand-overs between two CPU-bound threads in 100 ms");
+    kprintln!("OPOS-METRIC timeslice_handovers_per_100ms={n}");
+    Ok(())
+}
+
+fn higher_priority_wakeup_preempts() -> TestResult {
+    let cpu = last_cpu();
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = stop.clone();
+    let low = sched::spawn_with("busy-low", 4, Some(cpu), move || {
+        while !s.load(Ordering::Relaxed) {
+            core::hint::spin_loop();
+        }
+    });
+    sched::sleep_ms(5);
+    let late = Arc::new(AtomicU64::new(u64::MAX));
+    let l = late.clone();
+    let high = sched::spawn_with("high", 20, Some(cpu), move || {
+        let target = cpu::rdtsc() + time::us_to_ticks(10_000);
+        sched::sleep_until(target);
+        l.store(cpu::rdtsc().saturating_sub(target), Ordering::Relaxed);
+    });
+    high.join();
+    stop.store(true, Ordering::Relaxed);
+    low.join();
+    let us = time::ticks_to_us(late.load(Ordering::Relaxed));
+    check!(us < 5_000, "high-priority thread ran {us} us after its deadline");
+    kprintln!("OPOS-METRIC preempting_wakeup_us={us}");
+    Ok(())
+}
+
+/// Regression: a lower-priority thread queued behind a CPU-bound thread
+/// used to re-arm an expired time slice forever (an interrupt storm).
+fn lower_priority_waiter_no_timer_storm() -> TestResult {
+    let cpu = last_cpu();
+    let pc = percpu::get(cpu).ok_or("no such CPU")?;
+    let irqs = Arc::new(AtomicU64::new(u64::MAX));
+    let low_slot: Arc<Mutex<Option<Arc<sched::Thread>>>> = Arc::new(Mutex::new(None));
+    let (r, slot) = (irqs.clone(), low_slot.clone());
+    let high = sched::spawn_with("storm-high", 12, Some(cpu), move || {
+        let spin_for = |us| {
+            let end = cpu::rdtsc() + time::us_to_ticks(us);
+            while cpu::rdtsc() < end {
+                core::hint::spin_loop();
+            }
+        };
+        // Use up the 3 ms time slice, then queue a lower-priority thread
+        // behind us on this CPU (a local enqueue re-arms the timer).
+        spin_for(5_000);
+        *slot.lock() = Some(sched::spawn_with("storm-low", 4, Some(cpu), || {}));
+        let before = pc.stats.timer_interrupts.load(Ordering::Relaxed);
+        spin_for(30_000);
+        r.store(pc.stats.timer_interrupts.load(Ordering::Relaxed) - before, Ordering::Relaxed);
+    });
+    high.join();
+    if let Some(low) = low_slot.lock().take() {
+        low.join();
+    }
+    let n = irqs.load(Ordering::Relaxed);
+    check!(n <= 5, "{n} timer interrupts in 30 ms on a CPU whose only waiter has lower priority");
+    Ok(())
+}
+
+/// Eight unpinned threads pass a token round-robin. Every hand-off wakes a
+/// thread that may still be switching out on another CPU (the path where two
+/// CPUs once could wait on each other forever).
+fn token_ring_across_cpus() -> TestResult {
+    const N: usize = 8;
+    const ROUNDS: u64 = 2_000;
+    let sems: Arc<Vec<Semaphore>> = Arc::new((0..N).map(|_| Semaphore::new(0)).collect());
+    let passes = Arc::new(AtomicU64::new(0));
+    let handles: Vec<_> = (0..N)
+        .map(|i| {
+            let (sems, passes) = (sems.clone(), passes.clone());
+            sched::spawn("ring", move || {
+                for _ in 0..ROUNDS {
+                    sems[i].acquire();
+                    passes.fetch_add(1, Ordering::Relaxed);
+                    sems[(i + 1) % N].release();
+                }
+            })
+        })
+        .collect();
+    let t0 = cpu::rdtsc();
+    sems[0].release();
+    for h in &handles {
+        h.join();
+    }
+    let total = passes.load(Ordering::Relaxed);
+    check!(total == N as u64 * ROUNDS, "{total} hand-offs, expected {}", N as u64 * ROUNDS);
+    kprintln!("OPOS-METRIC token_ring_handoff_us={:.1}", time::ticks_to_ns(cpu::rdtsc() - t0) as f64 / 1000.0 / total as f64);
+    Ok(())
+}
+
+fn mutex_counter_is_exact() -> TestResult {
+    const THREADS: u64 = 8;
+    const ITERS: u64 = 5_000;
+    let m = Arc::new(Mutex::new(0u64));
+    let handles: Vec<_> = (0..THREADS)
+        .map(|_| {
+            let m = m.clone();
+            sched::spawn("mutex", move || {
+                for _ in 0..ITERS {
+                    *m.lock() += 1;
+                }
+            })
+        })
+        .collect();
+    for h in &handles {
+        h.join();
+    }
+    let total = *m.lock();
+    check!(total == THREADS * ITERS, "counter is {total}, expected {}", THREADS * ITERS);
+    let held = m.lock();
+    check!(m.try_lock().is_none(), "try_lock succeeded on a held mutex");
+    drop(held);
+    check!(m.try_lock().is_some(), "try_lock failed on a free mutex");
+    Ok(())
+}
+
+fn semaphore_producer_consumer() -> TestResult {
+    const N: u64 = 2_000;
+    struct Queue {
+        items: Semaphore,
+        space: Semaphore,
+        buf: Mutex<VecDeque<u64>>,
+        in_order: AtomicBool,
+    }
+    let q = Arc::new(Queue {
+        items: Semaphore::new(0),
+        space: Semaphore::new(16),
+        buf: Mutex::new(VecDeque::new()),
+        in_order: AtomicBool::new(true),
+    });
+    let p = q.clone();
+    let producer = sched::spawn_with("producer", 9, Some(0), move || {
+        for i in 0..N {
+            p.space.acquire();
+            p.buf.lock().push_back(i);
+            p.items.release();
+        }
+    });
+    let c = q.clone();
+    let consumer = sched::spawn_with("consumer", 9, Some(last_cpu()), move || {
+        for expected in 0..N {
+            c.items.acquire();
+            if c.buf.lock().pop_front() != Some(expected) {
+                c.in_order.store(false, Ordering::Relaxed);
+            }
+            c.space.release();
+        }
+    });
+    producer.join();
+    consumer.join();
+    check!(q.in_order.load(Ordering::Relaxed), "items lost, duplicated or reordered");
+    check!(q.buf.lock().is_empty() && q.items.available() == 0 && q.space.available() == 16);
+    check!(!q.items.try_acquire(), "try_acquire took from an empty semaphore");
+    check!(q.space.try_acquire() && q.space.available() == 15, "try_acquire failed on a free semaphore");
+    Ok(())
+}
+
+fn wakeup_latency() -> TestResult {
+    let same = bench::wake_latency(0, 0, 100);
+    check!(same.samples == 100, "only {} samples", same.samples);
+    let mut line = format!("OPOS-METRIC wake_same_cpu_us_avg={:.1}", same.avg_ns as f64 / 1000.0);
+    let mut worst = same.avg_ns;
+    if percpu::online_count() > 1 {
+        let cross = bench::wake_latency(0, last_cpu(), 100);
+        check!(cross.samples == 100, "only {} cross-CPU samples", cross.samples);
+        line += &format!(
+            " wake_cross_cpu_us_avg={:.1} wake_cross_cpu_us_max={:.1}",
+            cross.avg_ns as f64 / 1000.0,
+            cross.max_ns as f64 / 1000.0
+        );
+        worst = worst.max(cross.avg_ns);
+    }
+    kprintln!("{line}");
+    check!(worst < 10_000_000, "average wake-up latency {} us", worst / 1000);
+    Ok(())
+}
+
+fn join_reclaims_thread_stacks() -> TestResult {
+    let settle = |limit: usize| {
+        let end = cpu::rdtsc() + time::us_to_ticks(200_000);
+        while kstack::stats().live > limit && cpu::rdtsc() < end {
+            sched::sleep_ms(1);
+        }
+        kstack::stats().live
+    };
+    let base = kstack::stats();
+    for _ in 0..2 {
+        let handles: Vec<_> = (0..32u64)
+            .map(|i| {
+                sched::spawn("short", move || {
+                    core::hint::black_box(i);
+                })
+            })
+            .collect();
+        for h in &handles {
+            h.join();
+            check!(h.state() == sched::State::Dead);
+        }
+        drop(handles);
+        let live = settle(base.live);
+        check!(live <= base.live, "{} stacks still allocated after join (was {})", live, base.live);
+    }
+    let slots = kstack::stats().slots;
+    check!(slots <= base.slots + 32, "stacks are not reused: {} slots (was {})", slots, base.slots);
+    Ok(())
+}
+
+fn kernel_stack_has_guard_page() -> TestResult {
+    let me = sched::current();
+    let (bottom, top) = me.stack_bounds().ok_or("the test thread has no stack")?;
+    check!(probe::read_u64(bottom).is_ok() && probe::read_u64(top - 8).is_ok(), "stack not mapped");
+    match probe::read_u64(bottom - 8) {
+        Err(addr) => {
+            check!(addr == bottom - 8, "fault at {addr:#x}");
+            Ok(())
+        }
+        Ok(_) => Err(String::from("no guard page below the kernel stack")),
+    }
+}
+
+fn tlb_shootdown_reaches_every_cpu() -> TestResult {
+    use vmm::flags::WRITABLE;
+    struct Shared {
+        ready: Semaphore,
+        go: Semaphore,
+        saw: AtomicU64,
+        faulted: AtomicU64,
+    }
+    let frame = pmm::alloc_frame_zeroed().ok_or("out of frames")?;
+    let virt = vmm::SCRATCH_BASE + 0x20_000;
+    vmm::map(virt, frame, vmm::PageSize::Size4K, WRITABLE | vmm::nx()).map_err(|e| format!("map: {e:?}"))?;
+    // SAFETY: just mapped.
+    unsafe { (virt as *mut u64).write(0x1234) };
+    let s = Arc::new(Shared { ready: Semaphore::new(0), go: Semaphore::new(0), saw: AtomicU64::new(0), faulted: AtomicU64::new(0) });
+    let n = percpu::online_count();
+    let handles: Vec<_> = percpu::online()
+        .map(|p| {
+            let s = s.clone();
+            sched::spawn_with("tlb", 9, Some(p.index), move || {
+                // Load the translation into this CPU's TLB, then wait.
+                if probe::read_u64(virt) == Ok(0x1234) {
+                    s.saw.fetch_add(1, Ordering::Relaxed);
+                }
+                s.ready.release();
+                s.go.acquire();
+                if probe::read_u64(virt).is_err() {
+                    s.faulted.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+    for _ in 0..n {
+        s.ready.acquire();
+    }
+    let before = smp::shootdown_count();
+    check!(vmm::unmap(virt) == Ok(frame), "unmap failed");
+    for _ in 0..n {
+        s.go.release();
+    }
+    for h in &handles {
+        h.join();
+    }
+    pmm::free_frame(frame);
+    let (saw, faulted) = (s.saw.load(Ordering::Relaxed), s.faulted.load(Ordering::Relaxed));
+    check!(saw == n as u64, "only {saw} of {n} CPUs could read the page before unmap");
+    check!(faulted == n as u64, "{} CPUs still read the page after unmap", n as u64 - faulted);
+    check!(n == 1 || smp::shootdown_count() > before, "no shootdown was sent");
+    Ok(())
+}
+
+fn idle_cpus_stay_asleep() -> TestResult {
+    let results = shell::measure_idle(200);
+    check!(results.len() == percpu::online_count());
+    let mut min = 100.0f64;
+    for &(cpu, idle, irqs) in &results {
+        check!(idle >= 90.0, "cpu{cpu} only {idle:.1}% idle while nothing runs");
+        check!(irqs <= 2, "cpu{cpu} took {irqs} timer interrupts in 200 ms (not tickless)");
+        min = min.min(idle);
+    }
+    kprintln!("OPOS-METRIC idle_pct_min={min:.1}");
+    Ok(())
+}
+
+fn keyboard_scancode_translation() -> TestResult {
+    let mut st = ps2::KeyState::new();
+    let mut typed = Vec::new();
+    // "Hi!", Enter, Ctrl+C, an arrow key, Caps Lock + "q1".
+    let codes = [
+        0x2A, 0x23, 0xA3, 0xAA, 0x17, 0x97, 0x2A, 0x02, 0x82, 0xAA, 0x1C, 0x9C, 0x1D, 0x2E, 0xAE, 0x9D, 0xE0,
+        0x48, 0xE0, 0xC8, 0x3A, 0xBA, 0x10, 0x90, 0x02, 0x82,
+    ];
+    for c in codes {
+        if let Some(b) = ps2::translate(&mut st, c) {
+            typed.push(b);
+        }
+    }
+    check!(typed == b"Hi!\n\x03Q1", "typed {:?}", String::from_utf8_lossy(&typed));
     Ok(())
 }

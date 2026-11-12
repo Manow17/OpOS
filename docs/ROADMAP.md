@@ -16,14 +16,18 @@ paging with exact permissions, heap, framebuffer console, ACPI table
 discovery, ISO/FAT writers, QEMU test harness.
 *Exit:* 23 kernel self-tests and 6 host tests pass.
 
-## Phase 1: kernel core
+## Phase 1: kernel core (done)
 
-Local APIC and IO-APIC, LAPIC timer in TSC-deadline mode, HPET fallback, SMP
-start-up of every CPU (INIT-SIPI-SIPI), per-CPU data, preemptive scheduler
-with per-CPU run queues and priorities, kernel threads, sleep and wake-up,
-mutexes and wait queues, PS/2 keyboard and serial input, a kernel debug shell.
-*Exit:* all CPUs scheduling under test, measured wake-up latency, and idle CPU
-time with a tickless idle loop.
+Local APIC (x2APIC/xAPIC) and IO-APIC, tickless LAPIC timer (TSC-deadline
+with a one-shot fallback), SMP start-up of every CPU, per-CPU data,
+preemptive priority scheduler with per-CPU run queues and work stealing,
+kernel threads, sleep, wait queues, mutex, semaphore, TLB shootdowns, PS/2
+keyboard and serial input, a kernel debug shell.
+*Exit:* 41 kernel self-tests (all CPUs scheduling, preemption, measured
+wake-up latency, tickless idle, regression tests for review findings) plus
+an interactive shell test over serial and the PS/2 keyboard.
+*Deferred:* HPET (not needed while the TSC is invariant), ACPI power-off
+(needs the AML interpreter), CPU hot-plug.
 
 ## Phase 2: user mode
 

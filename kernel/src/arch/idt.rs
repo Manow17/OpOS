@@ -5,9 +5,10 @@
 //! and jumps to `opos_isr_common`, which saves the general-purpose registers
 //! and calls [`opos_interrupt_dispatch`].
 
-use super::cpu;
 use super::gdt::{self, DescriptorPointer, KERNEL_CS};
+use super::{apic, cpu, vectors};
 use crate::sync::RacyCell;
+use crate::{percpu, sched, smp, timer};
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -209,46 +210,100 @@ const EXCEPTION_NAMES: [&str; 32] = [
     "reserved (31)",
 ];
 
+const RFLAGS_IF: u64 = 1 << 9;
+
 #[unsafe(no_mangle)]
 extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
     // SAFETY: the entry stub passes a pointer to the frame it just built.
     let frame = unsafe { &mut *frame };
-    match frame.vector {
+    let vector = frame.vector;
+    if vector == 2 && crate::panic::is_panicking() {
+        // Another CPU panicked and asked everyone to stop. Checked before
+        // touching per-CPU data.
+        smp::note_stopped();
+        cpu::halt_forever();
+    }
+    let cpu = percpu::ready().then(percpu::this);
+    if let Some(c) = cpu {
+        c.stats.interrupts.fetch_add(1, Ordering::Relaxed);
+        sched::end_idle(c);
+    }
+    match vector {
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
         13 | 14 => {
-            let cr2 = if frame.vector == 14 { cpu::read_cr2() } else { 0 };
+            let cr2 = if vector == 14 { cpu::read_cr2() } else { 0 };
             if crate::probe::try_fixup(frame, cr2) {
                 return;
             }
             fatal_exception(frame, cr2);
         }
         0..=31 => fatal_exception(frame, cpu::read_cr2()),
-        _ => {
-            // Every interrupt source is masked in Phase 0; count strays.
-            UNEXPECTED_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+        v if v == u64::from(vectors::SPURIOUS) => {} // no EOI for spurious interrupts
+        v => {
+            let v = v as u8;
+            match v {
+                vectors::TIMER => timer::on_interrupt(),
+                vectors::RESCHEDULE => {
+                    if let Some(c) = cpu {
+                        c.stats.ipis.fetch_add(1, Ordering::Relaxed);
+                    }
+                    sched::on_reschedule_ipi();
+                }
+                vectors::TLB_SHOOTDOWN => smp::on_tlb_ipi(),
+                vectors::KEYBOARD => crate::drivers::ps2::on_interrupt(),
+                vectors::SERIAL => crate::serial::on_interrupt(),
+                vectors::APIC_ERROR => {
+                    APIC_ERRORS.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    UNEXPECTED_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // Legacy-PIC vectors (0x20-0x2F) can only be spurious: the PIC
+            // is masked and no APIC source uses them.
+            if !(0x20..0x30).contains(&v) {
+                apic::eoi();
+            }
+        }
+    }
+    // Preempt on the way out if the interrupted code was preemptible.
+    if let Some(c) = cpu {
+        if vector >= 32 && frame.rflags & RFLAGS_IF != 0 && c.sched.need_resched() {
+            sched::schedule();
         }
     }
 }
 
+static APIC_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub fn apic_error_count() -> u64 {
+    APIC_ERRORS.load(Ordering::Relaxed)
+}
+
+/// Reports an unrecoverable exception. Everything goes into the panic
+/// message, so it is printed only after the panic handler has stopped the
+/// other CPUs and taken over the output locks (the exception may have hit
+/// while this CPU held one of them).
 fn fatal_exception(frame: &InterruptFrame, cr2: u64) -> ! {
     let name = EXCEPTION_NAMES[frame.vector as usize];
-    kprintln!(
-        "\nCPU exception {} ({}), error code {:#x}\n  rip {:#018x}  cs {:#06x}  rflags {:#010x}\n  rsp {:#018x}  ss {:#06x}  cr2 {:#018x}\n  rax {:#018x}  rbx {:#018x}  rcx {:#018x}\n  rdx {:#018x}  rsi {:#018x}  rdi {:#018x}\n  rbp {:#018x}  r8  {:#018x}  r9  {:#018x}\n  r10 {:#018x}  r11 {:#018x}  r12 {:#018x}\n  r13 {:#018x}  r14 {:#018x}  r15 {:#018x}",
-        frame.vector, name, frame.error_code, frame.rip, frame.cs, frame.rflags, frame.rsp, frame.ss, cr2,
-        frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp, frame.r8, frame.r9,
-        frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15
-    );
-    if frame.vector == 14 {
-        let e = frame.error_code;
-        kprintln!(
-            "  page fault: {} {} in {} mode{}",
-            if e & 1 != 0 { "protection violation on" } else { "non-present page on" },
+    let e = frame.error_code;
+    let pf = if frame.vector == 14 {
+        [
+            "\n  page fault: ",
+            if e & 1 != 0 { "protection violation on " } else { "non-present page on " },
             if e & 16 != 0 { "instruction fetch" } else if e & 2 != 0 { "write" } else { "read" },
-            if e & 4 != 0 { "user" } else { "kernel" },
-            if e & 8 != 0 { " (reserved bit set)" } else { "" }
-        );
-    }
-    panic!("unhandled CPU exception: {}", name);
+            if e & 4 != 0 { " in user mode" } else { " in kernel mode" },
+            if e & 8 != 0 { " (reserved bit set)" } else { "" },
+        ]
+    } else {
+        [""; 5]
+    };
+    panic!(
+        "CPU exception {} ({}), error code {:#x}\n  rip {:#018x}  cs {:#06x}  rflags {:#010x}\n  rsp {:#018x}  ss {:#06x}  cr2 {:#018x}\n  rax {:#018x}  rbx {:#018x}  rcx {:#018x}\n  rdx {:#018x}  rsi {:#018x}  rdi {:#018x}\n  rbp {:#018x}  r8  {:#018x}  r9  {:#018x}\n  r10 {:#018x}  r11 {:#018x}  r12 {:#018x}\n  r13 {:#018x}  r14 {:#018x}  r15 {:#018x}{}{}{}{}{}",
+        frame.vector, name, e, frame.rip, frame.cs, frame.rflags, frame.rsp, frame.ss, cr2,
+        frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp, frame.r8, frame.r9,
+        frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15, pf[0], pf[1], pf[2], pf[3], pf[4]
+    );
 }

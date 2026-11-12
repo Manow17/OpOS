@@ -1,10 +1,13 @@
 //! x86-64 architecture support.
 
+pub mod apic;
 pub mod cpu;
 pub mod gdt;
 pub mod idt;
+pub mod ioapic;
 pub mod pic;
 pub mod port;
+pub mod vectors;
 
 /// Brings up the bootstrap processor's descriptor tables and CPU features.
 pub fn init_bsp() {

@@ -1,11 +1,12 @@
 //! Locating and driving QEMU with UEFI firmware (OVMF / edk2).
 
 use std::env;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub struct Qemu {
@@ -46,12 +47,18 @@ pub fn locate() -> Result<Qemu, String> {
 
     let code = env::var_os("OPOS_OVMF_CODE").map(PathBuf::from).or_else(|| {
         let mut c: Vec<PathBuf> = share.iter().map(|s| s.join("edk2-x86_64-code.fd")).collect();
-        c.extend(["/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/edk2/x64/OVMF_CODE.fd"].map(PathBuf::from));
+        c.extend(
+            ["/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/edk2/x64/OVMF_CODE.fd"]
+                .map(PathBuf::from),
+        );
         first_existing(&c)
     });
     let vars = env::var_os("OPOS_OVMF_VARS").map(PathBuf::from).or_else(|| {
         let mut c: Vec<PathBuf> = share.iter().map(|s| s.join("edk2-i386-vars.fd")).collect();
-        c.extend(["/usr/share/OVMF/OVMF_VARS.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd", "/usr/share/edk2/x64/OVMF_VARS.fd"].map(PathBuf::from));
+        c.extend(
+            ["/usr/share/OVMF/OVMF_VARS.fd", "/usr/share/OVMF/OVMF_VARS_4M.fd", "/usr/share/edk2/x64/OVMF_VARS.fd"]
+                .map(PathBuf::from),
+        );
         first_existing(&c)
     });
     match (code, vars) {
@@ -68,6 +75,8 @@ pub struct Machine {
     pub cmdline: Option<String>,
     /// Adds the isa-debug-exit device so the guest can set QEMU's exit code.
     pub debug_exit: bool,
+    /// Exposes the QEMU monitor on this localhost TCP port.
+    pub monitor_port: Option<u16>,
     /// Writable copy of the firmware variable store.
     pub vars: PathBuf,
 }
@@ -85,7 +94,16 @@ impl Qemu {
             c.args(["-accel", &accel]);
         }
         if m.headless {
-            c.args(["-display", "none", "-monitor", "none"]);
+            c.args(["-display", "none"]);
+        }
+        match m.monitor_port {
+            Some(port) => {
+                c.arg("-monitor").arg(format!("tcp:127.0.0.1:{port},server=on,wait=off"));
+            }
+            None if m.headless => {
+                c.args(["-monitor", "none"]);
+            }
+            None => {}
         }
         if m.debug_exit {
             c.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
@@ -97,13 +115,10 @@ impl Qemu {
     }
 }
 
-pub struct Outcome {
-    pub lines: Vec<String>,
-    pub exit_code: Option<i32>,
-    pub timed_out: bool,
-    /// Time from launch until the first line containing the marker.
-    pub marker_at: Option<Duration>,
-    pub stderr: String,
+/// Returns a currently free localhost TCP port.
+pub fn free_port() -> Result<u16, String> {
+    let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("finding a free port: {e}"))?;
+    Ok(l.local_addr().map_err(|e| e.to_string())?.port())
 }
 
 /// Removes ANSI escape sequences (the firmware console emits them).
@@ -128,63 +143,214 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
-/// Runs QEMU, collecting serial output. Stops at `timeout`, or right after
-/// the first line containing `stop_at` if given.
-pub fn run(mut cmd: Command, timeout: Duration, marker: &str, stop_at_marker: bool, echo: bool) -> Result<Outcome, String> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let start = Instant::now();
-    let mut child = cmd.spawn().map_err(|e| format!("starting QEMU: {e}"))?;
-    let stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let (tx, rx) = mpsc::channel::<String>();
-    let reader = thread::spawn(move || {
-        for line in BufReader::new(stdout).split(b'\n') {
-            let Ok(line) = line else { break };
-            if tx.send(strip_ansi(&String::from_utf8_lossy(&line))).is_err() {
-                break;
-            }
-        }
-    });
-    let err_reader = thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
-        s
-    });
+/// A running QEMU whose serial port is connected to our stdin/stdout pipes.
+pub struct Session {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<String>,
+    reader: Option<JoinHandle<()>>,
+    stderr: Option<JoinHandle<String>>,
+    monitor: Option<TcpStream>,
+    monitor_port: Option<u16>,
+    start: Instant,
+    echo: bool,
+    pub lines: Vec<String>,
+}
 
-    let mut out = Outcome { lines: Vec::new(), exit_code: None, timed_out: false, marker_at: None, stderr: String::new() };
-    let mut stop = false;
-    loop {
-        match rx.recv_timeout(Duration::from_millis(25)) {
-            Ok(line) => {
-                if echo && !line.trim().is_empty() {
-                    println!("  | {line}");
-                }
-                if out.marker_at.is_none() && line.contains(marker) {
-                    out.marker_at = Some(start.elapsed());
-                    stop = stop_at_marker;
-                }
-                out.lines.push(line);
-                if stop {
-                    let _ = child.kill();
+impl Session {
+    pub fn start(mut cmd: Command, monitor_port: Option<u16>, echo: bool) -> Result<Self, String> {
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let start = Instant::now();
+        let mut child = cmd.spawn().map_err(|e| format!("starting QEMU: {e}"))?;
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (tx, rx) = mpsc::channel::<String>();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).split(b'\n') {
+                let Ok(line) = line else { break };
+                if tx.send(strip_ansi(&String::from_utf8_lossy(&line))).is_err() {
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-        if start.elapsed() > timeout {
-            out.timed_out = true;
-            let _ = child.kill();
-            break;
+        });
+        let stderr = thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+        Ok(Self {
+            stdin: child.stdin.take(),
+            child,
+            rx,
+            reader: Some(reader),
+            stderr: Some(stderr),
+            monitor: None,
+            monitor_port,
+            start,
+            echo,
+            lines: Vec::new(),
+        })
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn take_line(&mut self, timeout: Duration) -> Option<String> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(line) => {
+                if self.echo && !line.trim().is_empty() {
+                    println!("  | {line}");
+                }
+                self.lines.push(line.clone());
+                Some(line)
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => None,
         }
     }
-    let status = child.wait().map_err(|e| format!("waiting for QEMU: {e}"))?;
-    // Collect anything still buffered.
-    let _ = reader.join();
-    out.lines.extend(rx.try_iter());
-    out.stderr = err_reader.join().unwrap_or_default();
-    if !stop && !out.timed_out {
-        out.exit_code = status.code();
+
+    /// Waits for a serial line matching `pred`; returns it.
+    pub fn wait_for(&mut self, pred: impl Fn(&str) -> bool, timeout: Duration) -> Option<String> {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if let Some(line) = self.take_line(Duration::from_millis(20)) {
+                if pred(&line) {
+                    return Some(line);
+                }
+            } else if self.child.try_wait().ok().flatten().is_some() {
+                // QEMU exited: drain what is left, then give up.
+                while let Some(line) = self.take_line(Duration::from_millis(50)) {
+                    if pred(&line) {
+                        return Some(line);
+                    }
+                }
+                return None;
+            }
+        }
+        None
     }
-    Ok(out)
+
+    /// Types `text` into the guest's serial port, one byte at a time.
+    ///
+    /// QEMU's stdio backend on Windows drops input bytes while the emulated
+    /// UART cannot accept more, so bytes are paced like a (fast) typist.
+    pub fn send_serial(&mut self, text: &str) -> Result<(), String> {
+        for b in text.bytes() {
+            let stdin = self.stdin.as_mut().ok_or("serial input is closed")?;
+            stdin.write_all(&[b]).and_then(|_| stdin.flush()).map_err(|e| format!("writing to the serial port: {e}"))?;
+            thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    }
+
+    /// Sends a command to the QEMU monitor.
+    pub fn monitor(&mut self, command: &str) -> Result<String, String> {
+        if self.monitor.is_none() {
+            let port = self.monitor_port.ok_or("no monitor port configured")?;
+            let s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("connecting to the QEMU monitor: {e}"))?;
+            s.set_read_timeout(Some(Duration::from_millis(300))).ok();
+            self.monitor = Some(s);
+        }
+        let s = self.monitor.as_mut().unwrap();
+        s.write_all(format!("{command}\n").as_bytes()).map_err(|e| format!("monitor write: {e}"))?;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        let end = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < end {
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+            if out.ends_with(b"(qemu) ") {
+                break;
+            }
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Presses keys on the guest's PS/2 keyboard (QEMU `sendkey` names).
+    pub fn type_keys(&mut self, keys: &[&str]) -> Result<(), String> {
+        for k in keys {
+            self.monitor(&format!("sendkey {k}"))?;
+            thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
+    }
+
+    /// Host CPU time (user + system) used by the QEMU process so far.
+    pub fn cpu_time(&self) -> Option<Duration> {
+        process_cpu_time(&self.child)
+    }
+
+    /// Waits for QEMU to exit on its own.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            let _ = self.take_line(Duration::from_millis(20));
+        }
+        None
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Stops QEMU (if still running) and returns everything it printed.
+    pub fn finish(mut self) -> (Vec<String>, String) {
+        self.kill();
+        self.stdin.take();
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+        while let Ok(line) = self.rx.try_recv() {
+            self.lines.push(line);
+        }
+        let stderr = self.stderr.take().and_then(|h| h.join().ok()).unwrap_or_default();
+        (std::mem::take(&mut self.lines), stderr)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+    }
+}
+
+#[cfg(windows)]
+fn process_cpu_time(child: &Child) -> Option<Duration> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    unsafe extern "system" {
+        fn GetProcessTimes(
+            process: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = Default::default();
+    // SAFETY: valid process handle and out-pointers.
+    let ok = unsafe { GetProcessTimes(child.as_raw_handle(), &mut c, &mut e, &mut k, &mut u) };
+    let ticks = |t: &FileTime| (u64::from(t.high) << 32) | u64::from(t.low);
+    (ok != 0).then(|| Duration::from_nanos((ticks(&k) + ticks(&u)) * 100))
+}
+
+#[cfg(unix)]
+fn process_cpu_time(child: &Child) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).ok()?;
+    let fields: Vec<&str> = stat.rsplit(')').next()?.split_whitespace().collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(Duration::from_millis((utime + stime) * 10)) // assumes 100 Hz clock ticks
 }

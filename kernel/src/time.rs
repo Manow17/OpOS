@@ -55,6 +55,16 @@ pub fn ticks_to_us(ticks: u64) -> u64 {
     (u128::from(ticks) * 1_000_000 / u128::from(hz)) as u64
 }
 
+pub fn ticks_to_ns(ticks: u64) -> u64 {
+    let hz = tsc_hz().max(1);
+    (u128::from(ticks) * 1_000_000_000 / u128::from(hz)) as u64
+}
+
+/// Microseconds to TSC ticks, saturating instead of overflowing.
+pub fn us_to_ticks(us: u64) -> u64 {
+    (u128::from(us) * u128::from(tsc_hz()) / 1_000_000).min(u128::from(u64::MAX)) as u64
+}
+
 pub fn ticks_to_ms(ticks: u64) -> u64 {
     ticks_to_us(ticks) / 1000
 }

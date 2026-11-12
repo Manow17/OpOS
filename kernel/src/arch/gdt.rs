@@ -34,9 +34,19 @@ pub struct Tss {
 #[repr(C, align(16))]
 struct Gdt([u64; 8]);
 
-struct CpuTables {
+/// One CPU's GDT and TSS. Every CPU needs its own TSS.
+pub struct CpuTables {
     gdt: Gdt,
     tss: Tss,
+}
+
+impl CpuTables {
+    pub const fn new() -> Self {
+        Self {
+            gdt: Gdt([0; 8]),
+            tss: Tss { reserved0: 0, rsp: [0; 3], reserved1: 0, ist: [0; 7], reserved2: 0, reserved3: 0, iomap_base: 0 },
+        }
+    }
 }
 
 #[repr(C, packed)]
@@ -61,18 +71,7 @@ impl<const N: usize> Stack<N> {
     }
 }
 
-static BSP_TABLES: RacyCell<CpuTables> = RacyCell::new(CpuTables {
-    gdt: Gdt([0; 8]),
-    tss: Tss {
-        reserved0: 0,
-        rsp: [0; 3],
-        reserved1: 0,
-        ist: [0; 7],
-        reserved2: 0,
-        reserved3: 0,
-        iomap_base: 0,
-    },
-});
+static BSP_TABLES: RacyCell<CpuTables> = RacyCell::new(CpuTables::new());
 static BSP_DOUBLE_FAULT_STACK: Stack<IST_STACK_SIZE> = Stack::new();
 static BSP_NMI_STACK: Stack<IST_STACK_SIZE> = Stack::new();
 static BSP_MACHINE_CHECK_STACK: Stack<IST_STACK_SIZE> = Stack::new();
@@ -88,6 +87,22 @@ pub fn init_bsp() {
     }
 }
 
+/// Loads `tables` on the current (application) processor. `ist` holds the
+/// tops of the double-fault, NMI and machine-check stacks.
+///
+/// # Safety
+/// `tables` must be used by this CPU only and live forever.
+pub unsafe fn init_ap(tables: *mut CpuTables, ist: [u64; 3]) {
+    unsafe {
+        (*tables).tss.ist[usize::from(IST_DOUBLE_FAULT - 1)] = ist[0];
+        (*tables).tss.ist[usize::from(IST_NMI - 1)] = ist[1];
+        (*tables).tss.ist[usize::from(IST_MACHINE_CHECK - 1)] = ist[2];
+        load(tables);
+    }
+}
+
+/// Loads the GDT and TSS. Note: this reloads FS and GS with the null
+/// selector, which clears their base addresses; set the GS base afterwards.
 unsafe fn load(t: *mut CpuTables) {
     unsafe {
         (*t).tss.iomap_base = size_of::<Tss>() as u16;

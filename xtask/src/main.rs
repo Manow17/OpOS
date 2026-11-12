@@ -154,7 +154,9 @@ fn test() -> Result<(), String> {
     let q = qemu::locate()?;
     let dir = out_dir();
     let mut report = String::new();
+    let secs = Duration::from_secs;
 
+    // 1. In-kernel self-tests on the shipped image.
     step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG)"));
     let cmd = q.command(&qemu::Machine {
         iso: iso.clone(),
@@ -163,42 +165,50 @@ fn test() -> Result<(), String> {
         headless: true,
         cmdline: Some(format!("opos.test opos.expect_cpus={TEST_CPUS}")),
         debug_exit: true,
+        monitor_port: None,
         vars: dir.join("test-vars.fd"),
     })?;
-    let out = qemu::run(cmd, Duration::from_secs(180), "OPOS-TEST-RESULT", false, true)?;
-    write(&dir.join("test-serial.log"), out.lines.join("\n").as_bytes())?;
-    let result = out.lines.iter().find(|l| l.contains("OPOS-TEST-RESULT"));
-    let (pass, fail) = result.map_or((0, 0), |l| (parse_kv(l, "pass").unwrap_or(0), parse_kv(l, "fail").unwrap_or(0)));
-    if out.timed_out {
-        return Err(format!("QEMU self-test run timed out (log: {})", dir.join("test-serial.log").display()));
-    }
-    if result.is_none() || fail != 0 || pass == 0 || out.exit_code != Some(33) {
-        if !out.stderr.trim().is_empty() {
-            eprintln!("qemu stderr:\n{}", out.stderr.trim());
+    let mut s = qemu::Session::start(cmd, None, true)?;
+    let result = s.wait_for(|l| l.contains("OPOS-TEST-RESULT"), secs(300));
+    let status = s.wait_exit(secs(15));
+    let (lines, stderr) = s.finish();
+    write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
+    let Some(result) = result else {
+        return Err(format!("the self-tests did not finish (log: {})", dir.join("test-serial.log").display()));
+    };
+    let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
+    let code = status.and_then(|s| s.code());
+    if fail != 0 || pass == 0 || code != Some(33) {
+        if !stderr.trim().is_empty() {
+            eprintln!("qemu stderr:\n{}", stderr.trim());
         }
-        return Err(format!(
-            "kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {:?} (expected 33)",
-            out.exit_code
-        ));
+        return Err(format!("kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33)"));
     }
     report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed\n"));
+    for l in lines.iter().filter(|l| l.starts_with("OPOS-METRIC")) {
+        report.push_str(&format!("  {}\n", l.trim_start_matches("OPOS-METRIC ")));
+    }
 
-    step("Normal boot to idle in QEMU (boot-time measurement)");
+    // 2. Normal boot: time to OPOS-READY.
+    step("Normal boot in QEMU (boot-time measurement)");
     let cmd = q.command(&qemu::Machine {
-        iso,
+        iso: iso.clone(),
         memory_mb: TEST_MEMORY_MB,
-        cpus: 2,
+        cpus: TEST_CPUS,
         headless: true,
         cmdline: None,
         debug_exit: true,
+        monitor_port: None,
         vars: dir.join("boot-vars.fd"),
     })?;
-    let out = qemu::run(cmd, Duration::from_secs(90), "OPOS-READY", true, false)?;
-    write(&dir.join("boot-serial.log"), out.lines.join("\n").as_bytes())?;
-    let Some(ready) = out.marker_at else {
+    let mut s = qemu::Session::start(cmd, None, false)?;
+    let ready = s.wait_for(|l| l.contains("OPOS-READY"), secs(90)).map(|_| s.elapsed());
+    let (lines, _) = s.finish();
+    write(&dir.join("boot-serial.log"), lines.join("\n").as_bytes())?;
+    let Some(ready) = ready else {
         return Err(format!("OpOS did not reach OPOS-READY within 90 s (log: {})", dir.join("boot-serial.log").display()));
     };
-    let boot_line = out.lines.iter().find(|l| l.contains("OPOS-BOOT-MS")).cloned().unwrap_or_default();
+    let boot_line = lines.iter().find(|l| l.contains("OPOS-BOOT-MS")).cloned().unwrap_or_default();
     let ms = |k| parse_kv(&boot_line, k).map_or("?".to_string(), |v| v.to_string());
     let summary = format!(
         "boot to OPOS-READY: {} ms wall clock from QEMU launch (TCG emulation); kernel {} ms, loader {} ms",
@@ -210,9 +220,84 @@ fn test() -> Result<(), String> {
     report.push_str(&summary);
     report.push('\n');
 
+    // 3. The shell, driven over the serial port and the PS/2 keyboard.
+    step("Interactive shell: serial input, PS/2 keyboard, idle measurement, reboot");
+    let port = qemu::free_port()?;
+    let cmd = q.command(&qemu::Machine {
+        iso,
+        memory_mb: TEST_MEMORY_MB,
+        cpus: TEST_CPUS,
+        headless: true,
+        cmdline: None,
+        debug_exit: false,
+        monitor_port: Some(port),
+        vars: dir.join("shell-vars.fd"),
+    })?;
+    let mut s = qemu::Session::start(cmd, Some(port), false)?;
+    let outcome = interactive(&mut s, &mut report);
+    let (lines, stderr) = s.finish();
+    write(&dir.join("shell-serial.log"), lines.join("\n").as_bytes())?;
+    outcome.map_err(|e| {
+        // QEMU's own complaints (e.g. the monitor port was taken) matter here.
+        let qemu = if stderr.trim().is_empty() { String::new() } else { format!("\nqemu stderr:\n{}", stderr.trim()) };
+        format!("{e} (log: {}){qemu}", dir.join("shell-serial.log").display())
+    })?;
+
     write(&dir.join("test-report.txt"), report.as_bytes())?;
     step("All tests passed");
     print!("{report}");
+    Ok(())
+}
+
+fn parse_f64(line: &str, key: &str) -> Option<f64> {
+    line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+}
+
+/// Talks to the kernel shell like a user would.
+fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String> {
+    let secs = Duration::from_secs;
+    s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
+
+    // Lines end in LF: QEMU's Windows stdio backend drops CR bytes.
+    s.send_serial("echo serial-ok\n")?;
+    s.wait_for(|l| l.trim() == "serial-ok", secs(15)).ok_or("no reply to a command typed on the serial port")?;
+    println!("    serial input: ok");
+
+    s.type_keys(&["e", "c", "h", "o", "spc", "k", "b", "d", "minus", "o", "k", "ret"])?;
+    s.wait_for(|l| l.trim() == "kbd-ok", secs(20)).ok_or("no reply to a command typed on the PS/2 keyboard")?;
+    println!("    PS/2 keyboard input: ok");
+
+    s.send_serial("cpus\n")?;
+    let line = s.wait_for(|l| l.starts_with("CPUs online:"), secs(15)).ok_or("`cpus` printed nothing")?;
+    if !line.contains(&format!("{TEST_CPUS}/{TEST_CPUS}")) {
+        return Err(format!("`cpus` reports {line:?}"));
+    }
+    println!("    {}", line.trim());
+
+    let host0 = s.cpu_time();
+    let wall0 = std::time::Instant::now();
+    s.send_serial("stat 3000\n")?;
+    let line = s.wait_for(|l| l.starts_with("OPOS-IDLE"), secs(30)).ok_or("`stat` printed nothing")?;
+    let host = match (host0, s.cpu_time()) {
+        (Some(a), Some(b)) => format!("{:.1}%", (b - a).as_secs_f64() * 100.0 / wall0.elapsed().as_secs_f64()),
+        _ => "unknown".into(),
+    };
+    let pct = parse_f64(&line, "pct").ok_or("malformed OPOS-IDLE line")?;
+    let irqs = parse_kv(&line, "timer_irqs").unwrap_or(0);
+    let idle = format!(
+        "idle shell: guest CPUs {pct:.1}% idle over 3 s with {irqs} timer interrupts in total; QEMU used {host} of one host core"
+    );
+    println!("    {idle}");
+    if pct < 95.0 {
+        return Err(format!("CPUs only {pct:.1}% idle while the shell waits for input"));
+    }
+
+    s.send_serial("reboot\n")?;
+    s.wait_exit(secs(20)).ok_or("`reboot` did not reset the machine")?;
+    println!("    reboot: ok");
+    report.push_str("shell: serial input, PS/2 keyboard, `cpus`, `stat` and `reboot` work\n");
+    report.push_str(&idle);
+    report.push('\n');
     Ok(())
 }
 
@@ -241,6 +326,7 @@ fn run(args: &[String]) -> Result<(), String> {
         headless,
         cmdline,
         debug_exit: false,
+        monitor_port: None,
         vars: out_dir().join("run-vars.fd"),
     })?;
     step("Starting QEMU (close the window or press Ctrl+C to stop)");

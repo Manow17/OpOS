@@ -3,6 +3,7 @@
 use crate::arch::port::{inb, outb};
 use crate::sync::SpinLock;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const COM1: u16 = 0x3F8;
 
@@ -20,7 +21,7 @@ pub fn init() {
         outb(COM1, 0x01); // divisor 1 = 115200 baud
         outb(COM1 + 1, 0x00);
         outb(COM1 + 3, 0x03); // 8N1, DLAB off
-        outb(COM1 + 2, 0xC7); // enable and clear FIFOs
+        outb(COM1 + 2, 0x07); // enable and clear FIFOs, interrupt on every received byte
         outb(COM1 + 4, 0x1E); // loopback mode for a self-test
         outb(COM1, 0xAE);
         let ok = inb(COM1) == 0xAE;
@@ -60,6 +61,36 @@ impl fmt::Write for Serial {
             self.write_byte(b);
         }
         Ok(())
+    }
+}
+
+static LAST_WAS_CR: AtomicBool = AtomicBool::new(false);
+
+/// Enables the "received data available" interrupt. Call after the IO-APIC
+/// pin is routed and with interrupts disabled: bytes that arrived earlier
+/// are drained, so the edge-triggered line is low again and the next byte
+/// raises a fresh edge.
+pub fn enable_rx_interrupt() {
+    if SERIAL.lock().present {
+        // SAFETY: COM1 interrupt-enable register.
+        unsafe { outb(COM1 + 1, 0x01) };
+        on_interrupt();
+    }
+}
+
+/// COM1 interrupt: move received bytes to the input buffer. CR and CR LF
+/// both become a single LF; DEL becomes backspace.
+pub(crate) fn on_interrupt() {
+    // SAFETY: COM1 line-status and receive registers.
+    while unsafe { inb(COM1 + 5) } & 0x01 != 0 {
+        let b = unsafe { inb(COM1) };
+        let was_cr = LAST_WAS_CR.swap(b == b'\r', Ordering::Relaxed);
+        match b {
+            b'\r' => crate::input::push(b'\n'),
+            b'\n' if was_cr => {}
+            0x7F => crate::input::push(0x08),
+            b => crate::input::push(b),
+        }
     }
 }
 

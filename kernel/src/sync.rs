@@ -2,6 +2,7 @@
 
 use crate::arch::cpu;
 use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -49,7 +50,7 @@ impl<T> SpinLock<T> {
         while self.serving.load(Ordering::Acquire) != ticket {
             core::hint::spin_loop();
         }
-        SpinLockGuard { lock: self, irq }
+        SpinLockGuard { lock: self, irq, _not_send: PhantomData }
     }
 
     pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
@@ -61,7 +62,7 @@ impl<T> SpinLock<T> {
             .compare_exchange(serving, serving.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            Some(SpinLockGuard { lock: self, irq })
+            Some(SpinLockGuard { lock: self, irq, _not_send: PhantomData })
         } else {
             if irq {
                 cpu::enable_interrupts();
@@ -86,7 +87,13 @@ impl<T> SpinLock<T> {
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
     irq: bool,
+    /// The guard restores this CPU's interrupt flag, so it must stay on the
+    /// CPU (not Send); shared access to it needs `T: Sync`.
+    _not_send: PhantomData<*const ()>,
 }
+
+// SAFETY: `&SpinLockGuard` only hands out `&T`.
+unsafe impl<T: Sync> Sync for SpinLockGuard<'_, T> {}
 
 impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;

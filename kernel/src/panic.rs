@@ -1,25 +1,58 @@
-//! Kernel panic handler: report, print a backtrace, stop.
+//! Kernel panic handler: stop the other CPUs, report, print a backtrace.
 
 use crate::arch::cpu;
-use crate::{console, probe, serial, tests};
+use crate::{console, log, percpu, probe, serial, smp, tests};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-static PANICKING: AtomicBool = AtomicBool::new(false);
+const NOBODY: usize = usize::MAX;
+/// Index of the CPU that is reporting a panic, or `NOBODY`.
+static PANIC_CPU: AtomicUsize = AtomicUsize::new(NOBODY);
+
+pub fn is_panicking() -> bool {
+    PANIC_CPU.load(Ordering::Acquire) != NOBODY
+}
+
+/// The CPU that is reporting a panic, if any.
+pub fn panicking_cpu() -> Option<usize> {
+    let c = PANIC_CPU.load(Ordering::Acquire);
+    (c != NOBODY).then_some(c)
+}
+
+fn cpu_index() -> usize {
+    if percpu::ready() { percpu::this().index } else { 0 }
+}
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     cpu::disable_interrupts();
-    if PANICKING.swap(true, Ordering::SeqCst) {
-        // A panic while panicking: stop without touching locks again.
-        tests::exit_qemu(false);
+    let me = cpu_index();
+    match PANIC_CPU.compare_exchange(NOBODY, me, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {}
+        Err(owner) if owner == me => {
+            // Panicked again while reporting: give up.
+            if tests::is_running() {
+                tests::exit_qemu(false);
+            }
+            cpu::halt_forever();
+        }
+        Err(_) => {
+            // Another CPU is reporting its panic; let it finish.
+            smp::note_stopped();
+            cpu::halt_forever();
+        }
     }
-    // SAFETY: interrupts are off and the lock holders will never resume.
+    // Halt everyone else (bounded wait), then take over the output locks:
+    // their holders will never run again.
+    smp::stop_other_cpus(100_000);
+    // SAFETY: interrupts are off and the other CPUs are halted (or never
+    // answered within 100 ms, in which case output may interleave).
     unsafe {
+        log::force_unlock();
         serial::force_unlock();
         console::force_unlock();
     }
-    kcolor!(console::RED, "\n*** KERNEL PANIC ***\n");
+    kcolor!(console::RED, "\n*** KERNEL PANIC on CPU {} ***\n", me);
     kprintln!("{}", info);
     backtrace();
     if tests::is_running() {

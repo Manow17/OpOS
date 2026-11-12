@@ -11,21 +11,30 @@ mod acpi;
 mod arch;
 mod boot;
 mod console;
+mod drivers;
 mod font;
 mod fwcfg;
+mod input;
 mod mm;
 mod panic;
+mod percpu;
+mod power;
 mod probe;
+mod sched;
 mod serial;
+mod shell;
+mod smp;
 mod sync;
 mod tests;
 mod time;
+mod timer;
 
-use arch::cpu;
+use arch::{apic, cpu, ioapic, vectors};
+use core::sync::atomic::Ordering;
 use opos_bootinfo::BootInfo;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PHASE: &str = "Phase 0: boot foundation";
+pub const PHASE: &str = "Phase 1: kernel core";
 
 /// Entry point, jumped to by the OpOS UEFI loader (see `opos_bootinfo`).
 #[unsafe(no_mangle)]
@@ -65,7 +74,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     let tsc_hz = time::init();
     kok!("Time: TSC calibrated at {}.{:02} MHz", tsc_hz / 1_000_000, (tsc_hz / 10_000) % 100);
 
-    match acpi::init(bd.rsdp) {
+    let acpi = match acpi::init(bd.rsdp) {
         Ok(info) => {
             kok!(
                 "ACPI {}: {} tables, {} CPUs, {} IO-APICs (OEM {:?})",
@@ -75,26 +84,64 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
                 info.ioapic_count,
                 info.oem_id()
             );
+            Some(info)
         }
-        Err(e) => kwarn!("ACPI: {}", e),
-    }
+        Err(e) => {
+            kwarn!("ACPI: {}", e);
+            None
+        }
+    };
     fwcfg::init();
 
+    // Interrupt controllers, per-CPU data and the scheduler on CPU 0.
+    let apic_mode = apic::init_bsp(acpi.map_or(0, |a| a.lapic_phys));
+    let bsp = percpu::create(0, apic::id());
+    percpu::install(bsp);
+    let ioapics = ioapic::init();
+    let timer_mode = timer::init_bsp();
+    sched::init_bsp();
+    bsp.stats.online_tsc.store(cpu::rdtsc(), Ordering::Relaxed);
+    bsp.online.store(true, Ordering::Release);
+    kok!("Interrupts: local APIC ({:?}), {} IO-APIC(s), timer {:?}", apic_mode, ioapics, timer_mode);
+
+    let started = smp::start_aps();
+    kok!(
+        "SMP: {}/{} CPUs online, preemptive scheduler with {} us time slices",
+        percpu::online_count(),
+        acpi.map_or(1, |a| a.cpu_count as usize).max(1),
+        sched::QUANTUM_US
+    );
+    if started + 1 < acpi.map_or(1, |a| a.cpu_count as usize) {
+        kwarn!("SMP: some CPUs did not start");
+    }
+
+    // Input: serial always, PS/2 keyboard if present. Each IO-APIC pin is
+    // routed before its device may raise interrupts (interrupts are still
+    // disabled here); the enable calls drain anything already pending.
+    input::init();
+    ioapic::route_isa_irq(4, vectors::SERIAL, bsp.apic_id);
+    serial::enable_rx_interrupt();
+    let keyboard = drivers::ps2::init(acpi.and_then(|a| a.has_8042));
+    if keyboard {
+        ioapic::route_isa_irq(1, vectors::KEYBOARD, bsp.apic_id);
+        drivers::ps2::enable_irq();
+    }
+    kok!("Input: serial COM1{}", if keyboard { ", PS/2 keyboard" } else { " (no PS/2 controller)" });
+
+    cpu::enable_interrupts();
     print_summary();
     kprintln!("OPOS-READY");
 
     if fwcfg::has_flag("opos.test") {
         kprintln!();
-        tests::run_all();
+        sched::spawn("tests", || {
+            tests::run_all();
+        });
+    } else {
+        shell::spawn();
     }
-
-    kcolor!(
-        console::DIM,
-        "\nPhase 0 ends here: there is no scheduler, input or userland yet.\nThe CPU now idles in `hlt` until the machine is switched off.\n"
-    );
-    loop {
-        cpu::enable_interrupts_and_halt();
-    }
+    // The boot thread's work is done; CPU 0 continues with other threads.
+    sched::exit_current();
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -105,7 +152,7 @@ fn print_summary() {
     let bd = boot::data();
     let f = cpu::features();
     kprintln!();
-    kprintln!("  CPU       {} ({})", f.brand(), f.vendor());
+    kprintln!("  CPU       {} ({}), {} online", f.brand(), f.vendor(), percpu::online_count());
     if let Some(fb) = &bd.framebuffer {
         let (cols, rows, scale) = console::geometry().unwrap_or((0, 0, 0));
         kprintln!("  Display   {}x{}, console {}x{} at {}x scale", fb.width, fb.height, cols, rows, scale);
@@ -119,12 +166,11 @@ fn print_summary() {
         bd.uefi_revision >> 16,
         (bd.uefi_revision & 0xFFFF) / 10
     );
-    let heap = mm::heap::stats();
+    let pmm = mm::pmm::stats();
     kprintln!(
-        "  Kernel    {} KiB image, heap {} KiB small + {} KiB large",
+        "  Kernel    {} KiB image, {} KiB of RAM in use after boot",
         bd.kernel_size >> 10,
-        heap.small_reserved >> 10,
-        heap.large >> 10
+        (pmm.managed - pmm.free) >> 10
     );
     let loader_ms = time::ticks_to_ms(bd.loader_exit_tsc - bd.loader_entry_tsc);
     let kernel_ms = time::ticks_to_ms(cpu::rdtsc() - bd.kernel_entry_tsc);
