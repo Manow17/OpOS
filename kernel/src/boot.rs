@@ -27,6 +27,8 @@ pub struct BootData {
     firmware_vendor: [u8; 64],
     pub firmware_revision: u32,
     pub uefi_revision: u32,
+    pub initrd_phys: u64,
+    pub initrd_size: u64,
 }
 
 impl BootData {
@@ -48,6 +50,8 @@ impl BootData {
         firmware_vendor: [0; 64],
         firmware_revision: 0,
         uefi_revision: 0,
+        initrd_phys: 0,
+        initrd_size: 0,
     };
 
     pub fn regions(&self) -> &[MemoryRegion] {
@@ -104,6 +108,8 @@ pub unsafe fn capture(info: *const BootInfo, kernel_entry_tsc: u64) -> Result<()
     d.firmware_vendor = info.firmware_vendor;
     d.firmware_revision = info.firmware_revision;
     d.uefi_revision = info.uefi_revision;
+    d.initrd_phys = info.initrd_phys;
+    d.initrd_size = info.initrd_size;
     Ok(())
 }
 

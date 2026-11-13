@@ -309,6 +309,7 @@ extern "C" fn opos_ap_entry(pc: *const PerCpu) -> ! {
     // Only now: loading the GDT reloads GS with the null selector, which
     // clears the GS base.
     percpu::install(pc);
+    crate::arch::syscall::init_cpu();
     apic::init_local();
     timer::init_local();
     sched::init_ap(pc);
@@ -325,10 +326,22 @@ static SHOOTDOWN_ACKS: AtomicUsize = AtomicUsize::new(0);
 static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
 
 /// Handles a pending shootdown request for this CPU, if any.
+/// Shootdown "address" meaning: flush every non-global translation.
+pub const FLUSH_ALL: u64 = u64::MAX;
+
+fn flush_local(addr: u64) {
+    if addr == FLUSH_ALL {
+        // SAFETY: reloading CR3 with its own value only flushes the TLB.
+        unsafe { cpu::write_cr3(cpu::read_cr3()) };
+    } else {
+        cpu::invlpg(addr);
+    }
+}
+
 fn service_shootdown() {
     let me = percpu::this();
     if me.tlb_pending.swap(false, Ordering::AcqRel) {
-        cpu::invlpg(SHOOTDOWN_ADDR.load(Ordering::Acquire));
+        flush_local(SHOOTDOWN_ADDR.load(Ordering::Acquire));
         SHOOTDOWN_ACKS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -340,12 +353,20 @@ pub(crate) fn on_tlb_ipi() {
 /// Invalidates `addr` in every other online CPU's TLB and waits until all
 /// of them have done so. Must not be called with spinlocks held.
 pub fn tlb_shootdown(addr: u64) {
+    tlb_shootdown_mask(addr, u64::MAX);
+}
+
+/// Like [`tlb_shootdown`], but only for the CPUs in `mask` (bit = CPU index)
+/// plus the current one. `addr` may be [`FLUSH_ALL`].
+pub fn tlb_shootdown_mask(addr: u64, mask: u64) {
     let irq = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     // The caller may have moved to another CPU since its own invlpg, so
     // flush wherever we run now; the IPIs cover every other CPU.
-    cpu::invlpg(addr);
-    if !percpu::ready() || percpu::online_count() <= 1 {
+    flush_local(addr);
+    let me = if percpu::ready() { percpu::this().index } else { 0 };
+    let others_in_mask = percpu::ready() && percpu::online().any(|p| p.index != me && mask & (1 << p.index) != 0);
+    if !others_in_mask {
         if irq {
             cpu::enable_interrupts();
         }
@@ -360,20 +381,22 @@ pub fn tlb_shootdown(addr: u64) {
         service_shootdown();
         core::hint::spin_loop();
     };
+    // No allocation on this path: it runs when memory may be exhausted.
     let me = percpu::this().index;
-    let others: alloc::vec::Vec<&PerCpu> = percpu::online().filter(|p| p.index != me).collect();
+    let is_target = |p: &PerCpu| p.index != me && mask & (1 << p.index) != 0;
     SHOOTDOWN_ADDR.store(addr, Ordering::Release);
-    SHOOTDOWN_ACKS.store(others.len(), Ordering::Release);
-    for p in &others {
+    SHOOTDOWN_ACKS.store(percpu::online().filter(|p| is_target(p)).count(), Ordering::Release);
+    for p in percpu::online().filter(|p| is_target(p)) {
         p.tlb_pending.store(true, Ordering::Release);
         apic::send_ipi(p.apic_id, vectors::TLB_SHOOTDOWN);
     }
     let give_up = cpu::rdtsc() + time::tsc_hz(); // 1 s
     while SHOOTDOWN_ACKS.load(Ordering::Acquire) != 0 {
         if cpu::rdtsc() > give_up {
-            let stuck: alloc::vec::Vec<usize> =
-                others.iter().filter(|p| p.tlb_pending.load(Ordering::Relaxed)).map(|p| p.index).collect();
-            panic!("TLB shootdown of {addr:#x} timed out; CPUs {stuck:?} did not respond");
+            let stuck = percpu::online()
+                .filter(|p| is_target(p) && p.tlb_pending.load(Ordering::Relaxed))
+                .fold(0u64, |m, p| m | 1 << p.index);
+            panic!("TLB shootdown of {addr:#x} timed out; CPUs (mask) {stuck:#x} did not respond");
         }
         core::hint::spin_loop();
     }

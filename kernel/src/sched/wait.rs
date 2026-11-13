@@ -41,6 +41,60 @@ impl WaitQueue {
         }
     }
 
+    /// Like [`wait_until`](Self::wait_until), but gives up at TSC `deadline`
+    /// (None = never) or when `interrupted()` becomes true (checked after
+    /// every wake-up; wake the thread with `sched::wake` to make it look).
+    pub fn wait_timeout(
+        &self,
+        mut cond: impl FnMut() -> bool,
+        deadline: Option<u64>,
+        interrupted: impl Fn() -> bool,
+    ) -> WaitResult {
+        loop {
+            {
+                let mut q = self.waiters.lock();
+                if cond() {
+                    return WaitResult::Satisfied;
+                }
+                if interrupted() {
+                    return WaitResult::Interrupted;
+                }
+                if deadline.is_some_and(|d| crate::arch::cpu::rdtsc() >= d) {
+                    return WaitResult::TimedOut;
+                }
+                let me = super::current();
+                let seq = me.begin_wait();
+                me.set_state(State::Blocked);
+                // A killer stores its flag and then wakes Blocked threads. The
+                // check above ran before we were Blocked, so look again now:
+                // either the killer sees us Blocked, or we see its flag.
+                core::sync::atomic::fence(Ordering::SeqCst);
+                if interrupted() {
+                    if !me.transition(State::Blocked, State::Running) {
+                        // The killer already made us Ready and queued us here;
+                        // let the scheduler consume that run-queue entry.
+                        drop(q);
+                        super::schedule();
+                    }
+                    return WaitResult::Interrupted;
+                }
+                if let Some(d) = deadline {
+                    super::arm_wake_timer(d, me.clone(), seq);
+                }
+                q.push_back(me);
+            }
+            super::schedule();
+            // Woken by a waker, the timer or a kill: do not stay queued (a
+            // stale entry would swallow a later wake_one), and drop the timer
+            // entry (it would keep this thread alive until the deadline).
+            let me = super::current();
+            self.waiters.lock().retain(|t| !Arc::ptr_eq(t, &me));
+            if deadline.is_some() {
+                super::end_timed_wait(&me);
+            }
+        }
+    }
+
     /// Wakes the longest-waiting thread; returns false if none was waiting.
     pub fn wake_one(&self) -> bool {
         let t = self.waiters.lock().pop_front();
@@ -62,6 +116,13 @@ impl WaitQueue {
         }
         n
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WaitResult {
+    Satisfied,
+    TimedOut,
+    Interrupted,
 }
 
 /// A mutual-exclusion lock that puts contending threads to sleep.

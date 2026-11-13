@@ -1,4 +1,4 @@
-# OpOS architecture (Phase 1)
+# OpOS architecture (Phase 2)
 
 ## Boot flow
 
@@ -6,7 +6,7 @@
 UEFI firmware
   └─ \EFI\BOOT\BOOTX64.EFI  (boot/)
        1. pick a GOP framebuffer mode
-       2. read \OPOS\KERNEL.ELF, validate it, copy its segments
+       2. read \OPOS\KERNEL.ELF, validate it, copy its segments; load \OPOS\INITRD.IMG
        3. build page tables: identity + direct map (2 MiB pages) + kernel image
        4. allocate the boot stack and the BootInfo block
        5. ExitBootServices, convert the memory map, switch CR3, jump
@@ -31,7 +31,7 @@ map tells the kernel what it can reclaim.
 
 | Range | Use |
 | --- | --- |
-| `0x0000_0000_0000_0000`–`0x0000_7FFF_FFFF_FFFF` | user space (empty until Phase 2) |
+| `0x0000_0000_0001_0000`–`0x0000_7FFF_FFFE_FFFF` | user space of the running process (below 64 KiB stays unmapped) |
 | `0xFFFF_8000_0000_0000` | direct map of all RAM (1 GiB / 2 MiB pages, RW, NX) |
 | `0xFFFF_C000_0000_0000` | MMIO window, bump-allocated with guard pages |
 | `0xFFFF_E000_0000_0000` | kernel stacks: 128 KiB slots, top 64 KiB mapped, rest is a guard gap |
@@ -119,6 +119,82 @@ enables the local APIC and timer and becomes that CPU's idle thread.
 Blocking primitives (`sched/wait.rs`) are a wait queue, a sleeping mutex and
 a counting semaphore. A wait queue checks its condition and enqueues the
 waiter under one lock, so no wake-up can be lost.
+
+## User mode
+
+**Programs.** Boot programs are ordinary Windows-format PE32+ executables,
+built for `x86_64-pc-windows-msvc` with no CRT and no imports, and linked by
+`rust-lld`. They get the Windows x64 calling convention, SSE and real
+atomics. xtask packs them into `\OPOS\INITRD.IMG`. The loader hands it to
+the kernel, which keeps it as a read-only file store until Phase 3.
+
+**Images.** The first time a program runs, `proc/image.rs` validates its
+headers and lays it out at its preferred base into a *template*: one frame
+per page. Processes map these frames read-only. A write to a writable page
+(`.data`) copies it first, so all instances share code and read-only data.
+
+**Address spaces** (`mm/aspace.rs`) follow NT. Memory is reserved in 64 KiB
+units and committed per page; a committed page gets a zero frame on first
+touch. `PAGE_NOACCESS` keeps a page's frame in a non-present entry. Stacks
+grow on demand and their lowest page is a guard (`STATUS_STACK_OVERFLOW`).
+Frames have reference counts. Before a frame is released, every CPU that may
+cache the address space's translations (`active_cpus`) has flushed it.
+Kernel threads keep whatever CR3 is loaded; each CPU holds a reference to
+that address space, so it stays alive while in use.
+
+**Running out of memory.** Committed pages and user page tables are charged
+against a commit limit: the RAM the kernel does not hold itself, minus a
+kernel reserve, as there is no page file yet. A program
+learns that memory is short when it commits (`STATUS_COMMITMENT_LIMIT`), as
+on Windows. Frames for user pages and user page tables never come out of the
+kernel reserve, and every path that frees memory works without allocating
+(TLB work is collected in fixed-size batches; teardown detaches the user half
+of the page tables and frees it after one flush). A process that still runs
+out is killed with `STATUS_NO_MEMORY`, and the kernel keeps running.
+Reservations (64 GiB per process), threads and processes have limits too.
+
+**Threads.** Each user thread has a kernel thread (kernel stack, scheduling)
+plus a user stack, a TEB and an XSAVE area. On Windows x64, `gs:[0x30]` is the
+TEB's self pointer, so the user GS base is the TEB. The kernel's GS base is
+the per-CPU block, and `swapgs` exchanges the two on every user↔kernel
+transition. A switch to a user thread restores its FPU state, user GS base,
+page tables, and kernel entry stack (TSS RSP0 and `gs:[8]`).
+
+**System calls** (`arch/syscall.rs`, `syscall.rs`) use the NT convention:
+`mov r10, rcx; mov eax, N; syscall`. Arguments 5 and up are on the user
+stack at `[rsp+0x28]`. The entry builds the same frame an interrupt would.
+The return uses `sysretq` only when the return address is a canonical user
+address, otherwise `iretq`. Every user pointer is range-checked and copied
+by one `rep movsb` under `stac`/`clac`. A fault there either resolves
+normally (demand paging, copy-on-write) or resumes at a fixup that returns
+`STATUS_ACCESS_VIOLATION`. Handles are NT-style (multiples of 4; -1 and -2
+are the current process and thread).
+
+The GDT has no 32-bit user code segment (SYSRET does not need one), so user
+code can never switch to compatibility mode, where `syscall` would enter the
+kernel through CSTAR. CSTAR still points at a stub that fails the call, and
+SYSENTER is disabled. Interrupt entry clears RFLAGS.AC, which user code can
+set, so SMAP protects interrupt handlers too. Every CPU loads a null LDT. NMIs are only used to stop the
+CPUs on a panic; any other NMI is counted and ignored without touching
+per-CPU data, since it can arrive while GS still holds the user's base.
+
+**Faults.** There is no structured exception handling yet (Phase 4). An
+exception in user mode ends the process with the NTSTATUS Windows would
+report:
+- access violation, stack overflow, illegal instruction;
+- privileged instruction (decoded from the faulting opcode);
+- divide by zero, breakpoint.
+
+**Killing.** A thread asked to exit (by `NtTerminate*`, by the shell's
+`kill`, or because another thread of its process crashed) gets a flag. It
+checks the flag with interrupts off right before every entry to ring 3: its
+very first entry, every system-call return and every interrupt return. A
+killer that finds the thread running on another CPU interrupts that CPU; one
+that finds it blocked or sleeping wakes it. Fences on both sides make sure
+that one of the two always sees the other, so a kill cannot be lost. A
+thread created while its process is being terminated never starts. Timed
+waits remove their timer entry when they end, so nothing keeps a dead thread
+alive, and an exiting process is freed as soon as its last thread is gone.
 
 ## Testing
 

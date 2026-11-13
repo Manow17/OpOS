@@ -1,0 +1,70 @@
+//! NTSTATUS codes (the same values Windows uses).
+
+#![allow(dead_code)]
+
+pub type NtStatus = i32;
+
+const fn s(v: u32) -> NtStatus {
+    v as i32
+}
+
+pub const SUCCESS: NtStatus = 0;
+pub const TIMEOUT: NtStatus = 0x102;
+pub const PENDING: NtStatus = 0x103;
+pub const STILL_ACTIVE: NtStatus = 0x103;
+pub const DATATYPE_MISALIGNMENT: NtStatus = s(0x8000_0002);
+pub const BREAKPOINT: NtStatus = s(0x8000_0003);
+pub const SINGLE_STEP: NtStatus = s(0x8000_0004);
+pub const NOT_IMPLEMENTED: NtStatus = s(0xC000_0002);
+pub const ACCESS_VIOLATION: NtStatus = s(0xC000_0005);
+pub const INVALID_HANDLE: NtStatus = s(0xC000_0008);
+pub const INVALID_PARAMETER: NtStatus = s(0xC000_000D);
+pub const NO_MEMORY: NtStatus = s(0xC000_0017);
+pub const CONFLICTING_ADDRESSES: NtStatus = s(0xC000_0018);
+pub const UNABLE_TO_DELETE_SECTION: NtStatus = s(0xC000_001B);
+pub const INVALID_SYSTEM_SERVICE: NtStatus = s(0xC000_001C);
+pub const ILLEGAL_INSTRUCTION: NtStatus = s(0xC000_001D);
+pub const OBJECT_TYPE_MISMATCH: NtStatus = s(0xC000_0024);
+pub const NOT_COMMITTED: NtStatus = s(0xC000_002D);
+pub const OBJECT_NAME_NOT_FOUND: NtStatus = s(0xC000_0034);
+pub const INVALID_PAGE_PROTECTION: NtStatus = s(0xC000_0045);
+pub const THREAD_IS_TERMINATING: NtStatus = s(0xC000_004B);
+pub const INVALID_IMAGE_FORMAT: NtStatus = s(0xC000_007B);
+pub const FLOAT_INVALID_OPERATION: NtStatus = s(0xC000_0090);
+pub const FLOAT_MULTIPLE_TRAPS: NtStatus = s(0xC000_02B5);
+pub const INTEGER_DIVIDE_BY_ZERO: NtStatus = s(0xC000_0094);
+pub const INTEGER_OVERFLOW: NtStatus = s(0xC000_0095);
+pub const PRIVILEGED_INSTRUCTION: NtStatus = s(0xC000_0096);
+pub const INSUFFICIENT_RESOURCES: NtStatus = s(0xC000_009A);
+pub const MEMORY_NOT_ALLOCATED: NtStatus = s(0xC000_00A0);
+pub const NOT_SUPPORTED: NtStatus = s(0xC000_00BB);
+pub const STACK_OVERFLOW: NtStatus = s(0xC000_00FD);
+pub const PROCESS_IS_TERMINATING: NtStatus = s(0xC000_010A);
+pub const COMMITMENT_LIMIT: NtStatus = s(0xC000_012D);
+
+/// A readable name for log messages.
+pub fn name(status: NtStatus) -> &'static str {
+    match status {
+        SUCCESS => "STATUS_SUCCESS",
+        TIMEOUT => "STATUS_TIMEOUT",
+        BREAKPOINT => "STATUS_BREAKPOINT",
+        SINGLE_STEP => "STATUS_SINGLE_STEP",
+        DATATYPE_MISALIGNMENT => "STATUS_DATATYPE_MISALIGNMENT",
+        ACCESS_VIOLATION => "STATUS_ACCESS_VIOLATION",
+        INVALID_HANDLE => "STATUS_INVALID_HANDLE",
+        INVALID_PARAMETER => "STATUS_INVALID_PARAMETER",
+        NO_MEMORY => "STATUS_NO_MEMORY",
+        ILLEGAL_INSTRUCTION => "STATUS_ILLEGAL_INSTRUCTION",
+        INTEGER_DIVIDE_BY_ZERO => "STATUS_INTEGER_DIVIDE_BY_ZERO",
+        INTEGER_OVERFLOW => "STATUS_INTEGER_OVERFLOW",
+        PRIVILEGED_INSTRUCTION => "STATUS_PRIVILEGED_INSTRUCTION",
+        STACK_OVERFLOW => "STATUS_STACK_OVERFLOW",
+        FLOAT_INVALID_OPERATION => "STATUS_FLOAT_INVALID_OPERATION",
+        FLOAT_MULTIPLE_TRAPS => "STATUS_FLOAT_MULTIPLE_TRAPS",
+        INVALID_IMAGE_FORMAT => "STATUS_INVALID_IMAGE_FORMAT",
+        INSUFFICIENT_RESOURCES => "STATUS_INSUFFICIENT_RESOURCES",
+        COMMITMENT_LIMIT => "STATUS_COMMITMENT_LIMIT",
+        PROCESS_IS_TERMINATING => "STATUS_PROCESS_IS_TERMINATING",
+        _ => "NTSTATUS",
+    }
+}

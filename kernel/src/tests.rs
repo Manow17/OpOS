@@ -94,6 +94,29 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("tlb_shootdown_reaches_every_cpu", tlb_shootdown_reaches_every_cpu),
     ("idle_cpus_stay_asleep", idle_cpus_stay_asleep),
     ("keyboard_scancode_translation", keyboard_scancode_translation),
+    // Phase 2: user mode.
+    ("cpu_hardening_enabled", cpu_hardening_enabled),
+    ("user_hello_runs", user_hello_runs),
+    ("user_memory_released_on_exit", user_memory_released_on_exit),
+    ("user_test_suite_passes", user_test_suite_passes),
+    ("user_faults_kill_only_their_process", user_faults_kill_only_their_process),
+    ("user_cpu_hog_is_preempted_and_killed", user_cpu_hog_is_preempted_and_killed),
+    ("image_pages_shared_between_processes", image_pages_shared_between_processes),
+    ("address_spaces_are_isolated", address_spaces_are_isolated),
+    ("malformed_images_rejected", malformed_images_rejected),
+    // Phase 2 security review regressions.
+    ("syscall_entry_hardened", syscall_entry_hardened),
+    ("interrupt_entry_clears_ac", interrupt_entry_clears_ac),
+    ("fpu_initial_state_is_clean", fpu_initial_state_is_clean),
+    ("wait_rechecks_kill_after_blocking", wait_rechecks_kill_after_blocking),
+    ("stray_nmi_is_ignored", stray_nmi_is_ignored),
+    ("kill_before_first_run_is_not_lost", kill_before_first_run_is_not_lost),
+    ("kill_reaches_waiting_threads", kill_reaches_waiting_threads),
+    ("exit_status_never_still_active", exit_status_never_still_active),
+    ("exited_processes_are_freed", exited_processes_are_freed),
+    ("timed_waits_leave_no_timer_entries", timed_waits_leave_no_timer_entries),
+    ("kernel_writes_to_image_pages_copy_first", kernel_writes_to_image_pages_copy_first),
+    ("memory_exhaustion_kills_only_the_process", memory_exhaustion_kills_only_the_process),
 ];
 
 pub fn run_all() -> ! {
@@ -965,6 +988,523 @@ fn idle_cpus_stay_asleep() -> TestResult {
         min = min.min(idle);
     }
     kprintln!("OPOS-METRIC idle_pct_min={min:.1}");
+    Ok(())
+}
+
+// ----------------------------------------------------------- user mode ----
+
+use crate::ntstatus as nt;
+use crate::proc;
+
+fn run_user(name: &str, arg: u64, timeout_ms: u64) -> Result<nt::NtStatus, String> {
+    let p = proc::spawn(name, arg).map_err(|e| format!("spawn {name}: {}", nt::name(e)))?;
+    proc::wait_exit(&p, timeout_ms).ok_or_else(|| {
+        proc::terminate(&p, 1);
+        format!("{name} did not exit within {timeout_ms} ms")
+    })
+}
+
+fn cpu_hardening_enabled() -> TestResult {
+    let f = cpu::features();
+    let cr4 = cpu::read_cr4();
+    check!(!f.smep || cr4 & cpu::CR4_SMEP != 0, "SMEP supported but off");
+    check!(!f.smap || cr4 & cpu::CR4_SMAP != 0, "SMAP supported but off");
+    check!(!f.umip || cr4 & cpu::CR4_UMIP != 0, "UMIP supported but off");
+    kprintln!("OPOS-METRIC smep={} smap={} umip={} xsave={} avx={}", f.smep, f.smap, f.umip, f.xsave, f.avx);
+    Ok(())
+}
+
+fn user_hello_runs() -> TestResult {
+    let status = run_user("hello.exe", 0, 10_000)?;
+    check!(status == nt::SUCCESS, "hello.exe exited with {:#x}", status as u32);
+    Ok(())
+}
+
+fn user_memory_released_on_exit() -> TestResult {
+    // hello.exe's template is cached by the previous test.
+    let (frames, stacks) = (pmm::user_frames(), kstack::stats().live);
+    for _ in 0..3 {
+        run_user("hello.exe", 0, 10_000)?;
+    }
+    sched::sleep_ms(20); // last references are dropped right after exit
+    check!(pmm::user_frames() == frames, "user frames {} -> {} after 3 runs", frames, pmm::user_frames());
+    check!(kstack::stats().live <= stacks, "kernel stacks leaked");
+    Ok(())
+}
+
+fn user_test_suite_passes() -> TestResult {
+    let frames_before = pmm::user_frames();
+    let failures = run_user("utest.exe", 0, 120_000)?;
+    check!(failures == 0, "utest.exe reported {} failed check(s) (status {:#x})", failures, failures as u32);
+    // Second run: everything the suite allocated (64 MiB of demand-paged
+    // memory, threads, a child process) must come back.
+    sched::sleep_ms(20);
+    let warm = pmm::user_frames();
+    check!(run_user("utest.exe", 0, 120_000)? == 0, "second utest.exe run failed");
+    sched::sleep_ms(20);
+    check!(pmm::user_frames() == warm, "user frames {} -> {} across a utest run (started at {})", warm, pmm::user_frames(), frames_before);
+    Ok(())
+}
+
+fn user_faults_kill_only_their_process() -> TestResult {
+    let cases: [(u64, nt::NtStatus, &str); 15] = [
+        (1, nt::ACCESS_VIOLATION, "null pointer read"),
+        (2, nt::ACCESS_VIOLATION, "write to read-only data"),
+        (3, nt::ACCESS_VIOLATION, "execute the stack (NX)"),
+        (4, nt::ACCESS_VIOLATION, "read kernel memory"),
+        (5, nt::PRIVILEGED_INSTRUCTION, "cli"),
+        (6, nt::ILLEGAL_INSTRUCTION, "ud2"),
+        (7, nt::INTEGER_DIVIDE_BY_ZERO, "divide by zero"),
+        (8, nt::BREAKPOINT, "int3"),
+        (9, nt::STACK_OVERFLOW, "unbounded recursion"),
+        (10, nt::ACCESS_VIOLATION, "jump into the kernel"),
+        (11, nt::ACCESS_VIOLATION, "non-canonical address"),
+        (12, nt::PRIVILEGED_INSTRUCTION, "port I/O"),
+        (13, nt::ACCESS_VIOLATION, "write to own code"),
+        (14, nt::ACCESS_VIOLATION, "far return to a 32-bit code selector"),
+        (15, nt::ACCESS_VIOLATION, "far return through the LDT"),
+    ];
+    for (kind, expected, what) in cases {
+        let got = run_user("crash.exe", kind, 10_000)?;
+        check!(got == expected, "{what}: exit {:#x} ({}), expected {}", got as u32, nt::name(got), nt::name(expected));
+    }
+    Ok(())
+}
+
+fn user_cpu_hog_is_preempted_and_killed() -> TestResult {
+    // One more hog than CPUs: every CPU, including this thread's, has to
+    // time-share between user code and other threads.
+    let n = percpu::online_count() + 1;
+    let start = cpu::rdtsc();
+    let mut hogs = Vec::new();
+    for _ in 0..n {
+        hogs.push(proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?);
+    }
+    let result = (|| {
+        let t0 = cpu::rdtsc();
+        sched::sleep_ms(50);
+        let slept = time::ticks_to_ms(cpu::rdtsc() - t0);
+        check!(slept < 500, "kernel thread starved by user CPU hogs ({slept} ms for a 50 ms sleep)");
+        sched::sleep_ms(100);
+        let mut total = 0;
+        let mut preempted = 0;
+        for p in &hogs {
+            let threads = proc::threads_of(p);
+            check!(!p.has_exited() && threads.len() == 1, "a spin.exe is not running");
+            let ran = time::ticks_to_ms(threads[0].run_time());
+            check!(ran > 0, "a hog never ran");
+            total += ran;
+            preempted += usize::from(threads[0].switches.load(Ordering::Relaxed) >= 2);
+        }
+        // Read after the run times: no hog can have run longer than this.
+        let wall = time::ticks_to_ms(cpu::rdtsc() - start);
+        let cpus = percpu::online_count() as u64;
+        check!(preempted > 0, "no hog was preempted and resumed");
+        check!(total <= wall * cpus + n as u64, "hogs ran {total} ms in {wall} ms on {cpus} CPUs");
+        check!(total >= wall / 2, "hogs only ran {total} ms in {wall} ms");
+        Ok(())
+    })();
+    for p in &hogs {
+        proc::terminate(p, 0x1234);
+    }
+    for p in &hogs {
+        let status = proc::wait_exit(p, 2_000).ok_or("a spin.exe did not die")?;
+        check!(status == 0x1234, "exit status {:#x}", status as u32);
+    }
+    result
+}
+
+fn image_pages_shared_between_processes() -> TestResult {
+    let a = proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    let b = proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    sched::sleep_ms(30); // both have executed their entry page by now
+    let entry = a.image.entry & !0xFFF;
+    let (pa, pb) = (a.aspace.translate(entry), b.aspace.translate(entry));
+    proc::terminate(&a, 0);
+    proc::terminate(&b, 0);
+    proc::wait_exit(&a, 2_000);
+    proc::wait_exit(&b, 2_000);
+    let (pa, pb) = (pa.ok_or("entry page of A not mapped")?, pb.ok_or("entry page of B not mapped")?);
+    check!(pa == pb, "the two processes have private copies of read-only code");
+    Ok(())
+}
+
+fn address_spaces_are_isolated() -> TestResult {
+    let a = proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    let b = proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    sched::sleep_ms(30);
+    let result = (|| {
+        check!(a.aspace.pml4() != b.aspace.pml4(), "shared page tables");
+        // The kernel half is the same everywhere.
+        let (ka, kb, kk) = (HHDM + a.aspace.pml4(), HHDM + b.aspace.pml4(), HHDM + vmm::kernel_pml4());
+        for i in 256..512 {
+            // SAFETY: page-table pages in the direct map.
+            let (x, y, z) = unsafe { (((ka as *const u64).add(i)).read(), ((kb as *const u64).add(i)).read(), ((kk as *const u64).add(i)).read()) };
+            check!(x == z && y == z, "kernel half differs at PML4 entry {i}");
+        }
+        // Each process has its own stack page.
+        let ta = proc::threads_of(&a);
+        let tb = proc::threads_of(&b);
+        let sa = ta.first().and_then(|t| t.user.as_ref()).ok_or("no thread in A")?.stack.1 - 0x1000;
+        let sb = tb.first().and_then(|t| t.user.as_ref()).ok_or("no thread in B")?.stack.1 - 0x1000;
+        let (fa, fb) = (a.aspace.translate(sa).ok_or("A's stack unmapped")?, b.aspace.translate(sb).ok_or("B's stack unmapped")?);
+        check!(fa != fb, "two processes share a stack page");
+        // A's stack address means nothing (or something else) in B.
+        check!(b.aspace.translate(sa) != Some(fa), "A's stack is visible in B");
+        Ok(())
+    })();
+    proc::terminate(&a, 0);
+    proc::terminate(&b, 0);
+    proc::wait_exit(&a, 2_000);
+    proc::wait_exit(&b, 2_000);
+    result
+}
+
+fn syscall_entry_hardened() -> TestResult {
+    let errors = Arc::new(SpinLock::new(Vec::<String>::new()));
+    let threads: Vec<_> = percpu::online()
+        .map(|p| {
+            let errors = errors.clone();
+            let index = p.index;
+            sched::spawn_with("msr-check", 9, Some(index), move || {
+                let (lstar, cstar, sysenter_cs) = crate::arch::syscall::entry_msrs();
+                let mut e = errors.lock();
+                if lstar == 0 {
+                    e.push(format!("CPU {index}: LSTAR not set"));
+                }
+                if cstar != crate::arch::syscall::compat_entry() {
+                    e.push(format!("CPU {index}: CSTAR is {cstar:#x}"));
+                }
+                if sysenter_cs != 0 {
+                    e.push(format!("CPU {index}: SYSENTER_CS is {sysenter_cs:#x}"));
+                }
+                let ldtr = crate::arch::gdt::ldtr();
+                if ldtr != 0 {
+                    e.push(format!("CPU {index}: an LDT is loaded ({ldtr:#x})"));
+                }
+                // No present, DPL-3 code segment may lack the L (64-bit) bit:
+                // that would let user code switch to compatibility mode.
+                for (i, &d) in crate::arch::gdt::loaded_descriptors().iter().enumerate() {
+                    let present = d & (1 << 47) != 0;
+                    let user = (d >> 45) & 3 == 3;
+                    let code = d & (1 << 44) != 0 && d & (1 << 43) != 0;
+                    if present && user && code && d & (1 << 53) == 0 {
+                        e.push(format!("CPU {index}: GDT entry {i} is a 32-bit user code segment"));
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in &threads {
+        t.join();
+    }
+    let errors = errors.lock();
+    check!(errors.is_empty(), "{}", errors.join("; "));
+    Ok(())
+}
+
+fn interrupt_entry_clears_ac() -> TestResult {
+    const AC: u64 = 1 << 18;
+    let before = idt::breakpoint_count();
+    let after: u64;
+    // SAFETY: sets AC around a breakpoint and clears it again; AC does
+    // nothing else in ring 0.
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "or qword ptr [rsp], {ac}",
+            "popfq",
+            "int3",
+            "pushfq",
+            "pop {after}",
+            "pushfq",
+            "and qword ptr [rsp], {not_ac}",
+            "popfq",
+            ac = in(reg) AC,
+            not_ac = in(reg) !AC,
+            after = out(reg) after,
+        );
+    }
+    check!(idt::breakpoint_count() == before + 1, "the breakpoint was not handled");
+    check!(idt::last_breakpoint_handler_rflags() & AC == 0, "RFLAGS.AC was still set inside the handler");
+    check!(after & AC != 0, "the interrupted code's AC flag was not restored");
+    Ok(())
+}
+
+fn fpu_initial_state_is_clean() -> TestResult {
+    crate::arch::fpu::check_initial_state().map_err(String::from)
+}
+
+fn wait_rechecks_kill_after_blocking() -> TestResult {
+    // The "kill" lands right after the waiter's first check, before it is
+    // marked blocked; nobody wakes it. It must notice anyway instead of
+    // sleeping until the deadline.
+    let q = sched::WaitQueue::new();
+    let calls = AtomicU64::new(0);
+    let start = cpu::rdtsc();
+    let r = q.wait_timeout(|| false, Some(start + time::us_to_ticks(300_000)), || calls.fetch_add(1, Ordering::SeqCst) >= 1);
+    let ms = time::ticks_to_ms(cpu::rdtsc() - start);
+    check!(r == sched::WaitResult::Interrupted, "wait ended with {r:?}");
+    check!(ms < 100, "the wait slept {ms} ms instead of seeing the kill");
+    Ok(())
+}
+
+fn stray_nmi_is_ignored() -> TestResult {
+    // User hogs on every CPU, so NMIs also land in user mode and around the
+    // GS swaps of the system-call and interrupt paths.
+    let mut hogs = Vec::new();
+    for _ in 0..percpu::online_count() {
+        hogs.push(proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?);
+    }
+    sched::sleep_ms(20);
+    let before = idt::nmi_count();
+    let sent = percpu::online().count() as u64 * 3;
+    for _ in 0..3 {
+        for p in percpu::online() {
+            apic::send_nmi(p.apic_id);
+        }
+        sched::sleep_ms(2);
+    }
+    let end = cpu::rdtsc() + time::us_to_ticks(500_000);
+    while idt::nmi_count() < before + sent && cpu::rdtsc() < end {
+        sched::sleep_ms(1);
+    }
+    let got = idt::nmi_count() - before;
+    let alive = hogs.iter().all(|p| !p.has_exited());
+    for p in &hogs {
+        proc::terminate(p, 0x99);
+    }
+    for p in &hogs {
+        let status = proc::wait_exit(p, 2_000).ok_or("a spin.exe did not die")?;
+        check!(status == 0x99, "a hog exited with {:#x}", status as u32);
+    }
+    check!(got >= sent, "only {got} of {sent} NMIs were seen");
+    check!(alive, "an NMI killed a user process");
+    Ok(())
+}
+
+fn kill_before_first_run_is_not_lost() -> TestResult {
+    // Deterministic: the thread is killed before it is ever scheduled.
+    for i in 0..3 {
+        let (p, t) = proc::spawn_suspended("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+        proc::terminate(&p, 0x4321);
+        proc::resume_new_thread(t.clone());
+        let status = proc::wait_exit(&p, 2_000);
+        if status.is_none() {
+            proc::terminate(&p, 1);
+            proc::wait_exit(&p, 2_000);
+        }
+        let entered = t.user.as_ref().is_some_and(|u| u.has_entered_user());
+        check!(!entered, "run {i}: a thread killed before its first run entered user mode anyway");
+        check!(status == Some(0x4321), "run {i}: exit status {:#x}", status.unwrap_or(0) as u32);
+    }
+    // And at slightly different moments around the first entry.
+    for i in 0..20u64 {
+        let p = proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+        // Kill at slightly different moments: before the thread first runs,
+        // while it starts, and once it runs in user mode.
+        let end = cpu::rdtsc() + time::us_to_ticks(i * 50);
+        while cpu::rdtsc() < end {
+            core::hint::spin_loop();
+        }
+        proc::terminate(&p, 0x4321);
+        let status = proc::wait_exit(&p, 2_000).ok_or_else(|| format!("run {i}: the killed spin.exe kept running"))?;
+        check!(status == 0x4321, "run {i}: exit status {:#x}", status as u32);
+    }
+    Ok(())
+}
+
+fn kill_reaches_waiting_threads() -> TestResult {
+    for (arg, what) in [(u64::MAX, "waiting"), (u64::MAX - 1, "sleeping")] {
+        for i in 0..10u64 {
+            let p = proc::spawn("spin.exe", arg).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+            sched::sleep_us(i * 300);
+            proc::terminate(&p, 0x55);
+            let status = proc::wait_exit(&p, 2_000).ok_or_else(|| format!("a {what} process ignored the kill (run {i})"))?;
+            check!(status == 0x55, "{what} run {i}: exit status {:#x}", status as u32);
+        }
+    }
+    Ok(())
+}
+
+fn exit_status_never_still_active() -> TestResult {
+    // Deterministic: terminate() pauses between deciding it is first and
+    // storing its status, while hello.exe exits on its own.
+    // A separate thread waits for the exit and reports the status it sees
+    // the moment the process is gone.
+    proc::set_test_terminate_hold(30_000);
+    let held = (|| {
+        for i in 0..3 {
+            let p = proc::spawn("hello.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+            let seen = Arc::new(AtomicU64::new(u64::MAX));
+            let waiter = {
+                let (p, seen) = (p.clone(), seen.clone());
+                sched::spawn("exit-waiter", move || {
+                    if let Some(s) = proc::wait_exit(&p, 5_000) {
+                        seen.store(u64::from(s as u32), Ordering::SeqCst);
+                    }
+                })
+            };
+            proc::terminate(&p, 0x66);
+            waiter.join();
+            let seen = seen.load(Ordering::SeqCst);
+            check!(seen == 0x66, "held run {i}: a waiter saw exit status {seen:#x}, not the first termination's 0x66");
+            check!(p.exit_status() == 0x66, "held run {i}: the exit status changed after the exit");
+        }
+        Ok(())
+    })();
+    proc::set_test_terminate_hold(0);
+    held?;
+    // And without the pause, racing for real.
+    let mut seen = [0u32; 2];
+    for i in 0..30u64 {
+        let p = proc::spawn("hello.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+        sched::sleep_us(i * 100); // race the kill against hello's own exit
+        proc::terminate(&p, 0x66);
+        let status = proc::wait_exit(&p, 5_000).ok_or("hello.exe did not exit")?;
+        check!(status == nt::SUCCESS || status == 0x66, "run {i}: exit status {:#x} ({})", status as u32, nt::name(status));
+        seen[usize::from(status == 0x66)] += 1;
+        sched::sleep_ms(1);
+        check!(p.exit_status() == status, "run {i}: the exit status changed after the exit");
+    }
+    kprintln!("OPOS-METRIC exit_race_self={} killed={}", seen[0], seen[1]);
+    Ok(())
+}
+
+/// Waits until `p` has no references besides the caller's.
+fn settle_refs(p: &Arc<proc::Process>) -> usize {
+    let end = cpu::rdtsc() + time::us_to_ticks(500_000);
+    while Arc::strong_count(p) > 1 && cpu::rdtsc() < end {
+        sched::sleep_ms(1);
+    }
+    Arc::strong_count(p) - 1
+}
+
+fn exited_processes_are_freed() -> TestResult {
+    let cases = [
+        ("hello.exe", 0, nt::SUCCESS, "NtTerminateProcess(-1)"),
+        ("utest.exe", 2, nt::SUCCESS, "threads exiting, killed and left blocked"),
+        ("crash.exe", 1, nt::ACCESS_VIOLATION, "an access violation"),
+    ];
+    let stacks = kstack::stats().live;
+    for (name, arg, expected, what) in cases {
+        let p = proc::spawn(name, arg).map_err(|e| format!("spawn {name}: {}", nt::name(e)))?;
+        let status = proc::wait_exit(&p, 20_000).ok_or_else(|| format!("{name} did not exit"))?;
+        check!(status == expected, "{name} {arg}: exit {:#x} ({})", status as u32, nt::name(status));
+        let left = settle_refs(&p);
+        check!(left == 0, "after {what}, {left} reference(s) to the process remain");
+    }
+    let end = cpu::rdtsc() + time::us_to_ticks(200_000);
+    while kstack::stats().live > stacks && cpu::rdtsc() < end {
+        sched::sleep_ms(1);
+    }
+    check!(kstack::stats().live <= stacks, "kernel stacks of exited threads were not freed");
+    Ok(())
+}
+
+fn timed_waits_leave_no_timer_entries() -> TestResult {
+    let entries = || (0..percpu::all().count()).map(sched::timer_entries).sum::<usize>();
+    let base = entries();
+    let p = proc::spawn("utest.exe", 3).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    let status = proc::wait_exit(&p, 30_000).ok_or("utest.exe 3 did not exit")?;
+    check!(status == nt::SUCCESS, "utest.exe 3 failed with {:#x}", status as u32);
+    let left = settle_refs(&p);
+    let now = entries();
+    check!(now <= base, "{} timer entries left behind by 400 satisfied waits", now - base);
+    check!(left == 0, "{left} reference(s) to the process remain");
+    Ok(())
+}
+
+fn kernel_writes_to_image_pages_copy_first() -> TestResult {
+    use crate::mm::aspace::prot;
+    let p = proc::spawn("spin.exe", u64::MAX).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    let result = (|| {
+        let img = p.image.clone();
+        let i = img
+            .prots()
+            .iter()
+            .position(|&x| matches!(x, prot::READWRITE | prot::WRITECOPY))
+            .ok_or("spin.exe has no writable image page")?;
+        let va = img.base + i as u64 * PAGE_SIZE;
+        let template = img.frame(i);
+        // SAFETY: the template frame is in the direct map.
+        let before = unsafe { ((HHDM + template) as *const u64).read() };
+        p.aspace.write_bytes(va, &0xEEEE_EEEE_EEEE_EEEEu64.to_le_bytes()).map_err(|e| format!("write_bytes: {}", nt::name(e)))?;
+        // SAFETY: as above.
+        let after = unsafe { ((HHDM + template) as *const u64).read() };
+        check!(after == before, "a kernel write went into the image template shared by every process");
+        let own = p.aspace.translate(va).ok_or("the page is not mapped after the write")?;
+        check!(own & !0xFFF != template, "the process still maps the template frame");
+        // SAFETY: the process's own frame, in the direct map.
+        check!(unsafe { ((HHDM + own) as *const u64).read() } == 0xEEEE_EEEE_EEEE_EEEE, "the write is not in the process's copy");
+        Ok(())
+    })();
+    proc::terminate(&p, 0);
+    proc::wait_exit(&p, 2_000).ok_or("spin.exe did not die")?;
+    result
+}
+
+fn memory_exhaustion_kills_only_the_process() -> TestResult {
+    let frames = pmm::user_frames();
+    let (charged, limit) = crate::mm::aspace::commit_stats();
+    let free = pmm::stats().free;
+    let t0 = cpu::rdtsc();
+    let status = run_user("crash.exe", 16, 120_000)?;
+    let ms = time::ticks_to_ms(cpu::rdtsc() - t0);
+    check!(
+        status == nt::NO_MEMORY || status == nt::COMMITMENT_LIMIT,
+        "memory hog ended with {:#x} ({})",
+        status as u32,
+        nt::name(status)
+    );
+    sched::sleep_ms(20);
+    check!(pmm::user_frames() == frames, "user frames {} -> {}", frames, pmm::user_frames());
+    check!(crate::mm::aspace::commit_stats().0 == charged, "commit charge {} -> {}", charged, crate::mm::aspace::commit_stats().0);
+    // The kernel kept working throughout and still does.
+    check!(run_user("hello.exe", 0, 10_000)? == nt::SUCCESS, "hello.exe failed after the memory hog");
+    let now = pmm::stats().free;
+    check!(now + (2 << 20) >= free, "{} KiB of RAM did not come back", (free - now) >> 10);
+    kprintln!(
+        "OPOS-METRIC memory_hog_status={} commit_limit_mib={} hog_ms={ms}",
+        nt::name(status),
+        limit * PAGE_SIZE >> 20
+    );
+    Ok(())
+}
+
+fn malformed_images_rejected() -> TestResult {
+    let good = crate::initrd::find("hello.exe").ok_or("hello.exe missing")?.data;
+    check!(proc::image::check("hello.exe", good).is_ok(), "the real hello.exe was rejected");
+    let pe = u32::from_le_bytes(good[0x3C..0x40].try_into().unwrap()) as usize;
+    let opt = pe + 24;
+    let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+    cases.push(("truncated", good[..200].to_vec()));
+    cases.push(("empty", Vec::new()));
+    let mut m = good.to_vec();
+    m[0] = b'X';
+    cases.push(("no MZ", m));
+    let mut m = good.to_vec();
+    m[pe + 4] = 0x4C; // i386
+    m[pe + 5] = 0x01;
+    cases.push(("wrong machine", m));
+    let mut m = good.to_vec();
+    m[pe + 4 + 19] |= 0x20; // DLL flag 0x2000: bit 5 of the high byte
+    cases.push(("DLL", m));
+    let mut m = good.to_vec();
+    m[opt + 24..opt + 32].copy_from_slice(&0xFFFF_8000_0000_0000u64.to_le_bytes());
+    cases.push(("kernel-half base", m));
+    let mut m = good.to_vec();
+    m[opt + 56..opt + 60].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+    cases.push(("2 GiB image", m));
+    let mut m = good.to_vec();
+    m[opt + 16..opt + 20].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+    cases.push(("entry outside", m));
+    let mut m = good.to_vec();
+    m[opt + 124..opt + 128].copy_from_slice(&0x40u32.to_le_bytes()); // import directory size (entry 1, second u32)
+    cases.push(("imports", m));
+    for (what, data) in cases {
+        check!(proc::image::check("bad.exe", &data).is_err(), "{what} image accepted");
+    }
     Ok(())
 }
 

@@ -60,6 +60,10 @@ const HELP: &[(&str, &str)] = &[
     ("sleep MS", "sleep for MS milliseconds"),
     ("stat [MS]", "measure CPU idle time over MS milliseconds (default 1000)"),
     ("lat", "measure thread wake-up latency"),
+    ("ls", "list the boot programs (initrd)"),
+    ("run NAME [ARG]", "start a program and wait for it"),
+    ("ps", "list processes"),
+    ("kill PID", "terminate a process"),
     ("clear", "clear the screen"),
     ("reboot", "restart the machine"),
 ];
@@ -89,6 +93,20 @@ fn execute(cmd: &str) {
         "stat" => stat(args.parse().unwrap_or(1000)),
         "lat" => latency(),
         "clear" => console::clear(),
+        "ls" => {
+            for f in crate::initrd::files() {
+                kprintln!("  {:<16} {:>8} bytes", f.name, f.data.len());
+            }
+        }
+        "run" => run_program(args),
+        "ps" => ps(),
+        "kill" => match args.parse::<u64>().ok().and_then(crate::proc::find) {
+            Some(p) => {
+                crate::proc::terminate(&p, 1);
+                kprintln!("terminating {} ({})", p.pid, p.name);
+            }
+            None => kprintln!("usage: kill PID (see `ps`)"),
+        },
         "reboot" => {
             kprintln!("rebooting...");
             power::reboot();
@@ -97,10 +115,50 @@ fn execute(cmd: &str) {
     }
 }
 
+fn run_program(args: &str) {
+    let mut parts = args.split_whitespace();
+    let Some(name) = parts.next() else {
+        kprintln!("usage: run NAME [ARG]");
+        return;
+    };
+    let arg = parts.next().and_then(|a| a.parse::<u64>().ok()).unwrap_or(0);
+    let name = if name.contains('.') { alloc::string::String::from(name) } else { alloc::format!("{name}.exe") };
+    match crate::proc::spawn(&name, arg) {
+        Ok(p) => {
+            kprintln!("started {} as process {}", p.name, p.pid);
+            match crate::proc::wait_exit(&p, 600_000) {
+                Some(s) => kprintln!("OPOS-RUN {} exit={:#010x} {}", p.name, s as u32, crate::ntstatus::name(s)),
+                None => kprintln!("{} is still running after 10 minutes", p.name),
+            }
+        }
+        Err(e) => kprintln!("cannot start {name}: {:#010x} {}", e as u32, crate::ntstatus::name(e)),
+    }
+}
+
+fn ps() {
+    kprintln!("  {:<6} {:<14} {:>7} {:>8} {:>8} {:>10}", "pid", "name", "threads", "handles", "regions", "commit KiB");
+    for p in crate::proc::processes() {
+        kprintln!(
+            "  {:<6} {:<14} {:>7} {:>8} {:>8} {:>10}",
+            p.pid,
+            p.name,
+            p.thread_count(),
+            p.handles.lock().len(),
+            p.aspace.region_count(),
+            p.aspace.committed_pages() * 4
+        );
+    }
+}
+
 fn cpus() {
     let online = percpu::online_count();
     let total = percpu::all().count();
     kprintln!("CPUs online: {online}/{total}, timer: {:?}", timer::mode());
+    kprintln!(
+        "  system calls {}, FPU state {} bytes per user thread",
+        crate::syscall::count(),
+        crate::arch::fpu::area_size()
+    );
     for p in percpu::all() {
         let since = p.stats.online_tsc.load(Ordering::Relaxed);
         let up = cpu::rdtsc().saturating_sub(since).max(1);
@@ -131,7 +189,7 @@ fn threads() {
             t.state().name(),
             t.priority,
             t.last_cpu(),
-            time::ticks_to_ms(t.run_tsc.load(Ordering::Relaxed))
+            time::ticks_to_ms(t.run_time())
         );
     }
 }
@@ -143,6 +201,13 @@ fn mem() {
     kprintln!("  physical  {} MiB managed, {} MiB free, {} KiB in use", p.managed >> 20, p.free >> 20, (p.managed - p.free) >> 10);
     kprintln!("  heap      {} KiB small ({} KiB in use), {} KiB large", h.small_reserved >> 10, h.small_in_use >> 10, h.large >> 10);
     kprintln!("  stacks    {} live, {} slots mapped ({} KiB each)", k.live, k.slots, kstack::STACK_SIZE >> 10);
+    kprintln!(
+        "  user      {} KiB in user pages and {} cached image template(s)",
+        pmm::user_frames() * 4,
+        crate::proc::image::cached()
+    );
+    let (charged, limit) = crate::mm::aspace::commit_stats();
+    kprintln!("  commit    {} KiB of {} KiB committed", charged * 4, limit * 4);
 }
 
 /// Idle percentage and timer interrupts per CPU over `ms` milliseconds.

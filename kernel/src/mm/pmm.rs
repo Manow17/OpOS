@@ -3,6 +3,7 @@
 use super::{PAGE_SIZE, phys_to_virt};
 use crate::sync::SpinLock;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use opos_bootinfo::{MemoryKind, MemoryRegion};
 
 /// Frames below 1 MiB are never handed out by the general allocator; they
@@ -107,25 +108,83 @@ pub fn init(regions: &[MemoryRegion]) {
     }
 }
 
+impl Pmm {
+    /// Frames kept back for the kernel: allocations made on behalf of user
+    /// programs fail once free memory would drop to this level, so the
+    /// kernel heap, kernel stacks and clean-up paths always find memory.
+    fn reserve(&self) -> usize {
+        1024 + self.managed / 32 // 4 MiB plus about 3% of RAM
+    }
+
+    fn take_one(&mut self) -> Option<u64> {
+        for i in 0..self.words {
+            let w = (self.hint + i) % self.words;
+            let word = self.word(w);
+            if word != u64::MAX {
+                let bit = (!word).trailing_zeros() as usize;
+                let frame = w * 64 + bit;
+                self.set_word(w, word | (1 << bit));
+                self.free -= 1;
+                self.hint = w;
+                return Some(frame as u64 * PAGE_SIZE);
+            }
+        }
+        None
+    }
+}
+
+/// True if `frames` more frames can be used on behalf of user programs
+/// without eating into the kernel reserve.
+pub fn user_headroom(frames: usize) -> bool {
+    let p = PMM.lock();
+    p.free >= p.reserve().saturating_add(frames)
+}
+
+static USER_TABLES: AtomicUsize = AtomicUsize::new(0);
+
+/// Records page tables created (positive) or freed (negative) for user
+/// address spaces.
+pub fn note_user_tables(delta: isize) {
+    if delta >= 0 {
+        USER_TABLES.fetch_add(delta as usize, Ordering::Relaxed);
+    } else {
+        USER_TABLES.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+    }
+}
+
+/// Frames that user memory may be committed against in total (there is no
+/// page file): every frame except the kernel reserve and what the kernel
+/// itself holds right now (heap, kernel stacks, FPU areas, tables). User
+/// pages and user page tables are what commitments are charged for, so
+/// they count as available.
+pub fn commit_limit_frames() -> usize {
+    let p = PMM.lock();
+    let user = USER_FRAMES.load(Ordering::Relaxed) + USER_TABLES.load(Ordering::Relaxed);
+    (p.free + user).saturating_sub(p.reserve())
+}
+
 /// Allocates one frame; returns its physical address.
 pub fn alloc_frame() -> Option<u64> {
     let mut p = PMM.lock();
     if p.free == 0 {
         return None;
     }
-    for i in 0..p.words {
-        let w = (p.hint + i) % p.words;
-        let word = p.word(w);
-        if word != u64::MAX {
-            let bit = (!word).trailing_zeros() as usize;
-            let frame = w * 64 + bit;
-            p.set_word(w, word | (1 << bit));
-            p.free -= 1;
-            p.hint = w;
-            return Some(frame as u64 * PAGE_SIZE);
+    p.take_one()
+}
+
+/// Allocates one zero-filled frame for user memory or user page tables,
+/// unless free memory is down to the kernel reserve.
+pub fn alloc_frame_for_user() -> Option<u64> {
+    let f = {
+        let mut p = PMM.lock();
+        if p.free <= p.reserve() {
+            return None;
         }
-    }
-    None
+        p.take_one()?
+    };
+    // SAFETY: the frame is RAM in the direct map and now owned by the caller.
+    unsafe { core::ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, PAGE_SIZE as usize) };
+    Some(f)
 }
 
 /// Allocates one zero-filled frame.
@@ -187,6 +246,73 @@ pub fn reclaim(regions: &[MemoryRegion], kind: MemoryKind) -> u64 {
         frames += p.release_range(r.base, r.len);
     }
     frames as u64 * PAGE_SIZE
+}
+
+// ------------------------------------------------- user frame refcounts ----
+// Frames mapped into user address spaces are reference counted, so pages
+// can be shared (copy-on-write image pages) and freed when the last mapping
+// goes away. Kernel-only frames do not use these counters.
+
+static REFS: AtomicPtr<AtomicU32> = AtomicPtr::new(null_mut());
+static REF_FRAMES: AtomicUsize = AtomicUsize::new(0);
+static USER_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// Allocates the reference-count table. Call once after `init`.
+pub fn init_refcounts() {
+    let frames = PMM.lock().frames;
+    let pages = (frames * 4).div_ceil(PAGE_SIZE as usize);
+    let phys = alloc_contiguous(pages, 1).expect("out of memory for frame reference counts");
+    // SAFETY: freshly allocated frames in the direct map.
+    unsafe { core::ptr::write_bytes(phys_to_virt(phys) as *mut u8, 0, pages * PAGE_SIZE as usize) };
+    REF_FRAMES.store(frames, Ordering::Relaxed);
+    REFS.store(phys_to_virt(phys) as *mut AtomicU32, Ordering::Release);
+}
+
+fn refs(phys: u64) -> &'static AtomicU32 {
+    let i = (phys / PAGE_SIZE) as usize;
+    assert!(i < REF_FRAMES.load(Ordering::Relaxed), "frame {phys:#x} outside the reference table");
+    // SAFETY: the table has one counter per frame and lives forever.
+    unsafe { &*REFS.load(Ordering::Acquire).add(i) }
+}
+
+/// A zeroed frame for user memory, with a reference count of 1. Fails once
+/// free memory is down to the kernel reserve.
+pub fn alloc_user_frame() -> Option<u64> {
+    let f = alloc_frame_for_user()?;
+    refs(f).store(1, Ordering::Release);
+    USER_FRAMES.fetch_add(1, Ordering::Relaxed);
+    Some(f)
+}
+
+/// Adds a reference to a user frame (one that has at least one already).
+/// Returns false, changing nothing, if the counter is saturated. (Each
+/// reference is a page-table entry, so that takes 32 GiB of page tables.)
+#[must_use]
+pub fn get_frame(phys: u64) -> bool {
+    let r = refs(phys).try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+        assert!(old > 0, "new reference to free frame {phys:#x}");
+        old.checked_add(1).filter(|&n| n < u32::MAX)
+    });
+    r.is_ok()
+}
+
+/// Drops a reference to a user frame; the last one frees it.
+pub fn put_frame(phys: u64) {
+    let old = refs(phys).fetch_sub(1, Ordering::AcqRel);
+    assert!(old > 0, "reference count underflow on frame {phys:#x}");
+    if old == 1 {
+        free_frame(phys);
+        USER_FRAMES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub fn frame_refs(phys: u64) -> u32 {
+    refs(phys).load(Ordering::Acquire)
+}
+
+/// Frames currently allocated for user memory (including image templates).
+pub fn user_frames() -> usize {
+    USER_FRAMES.load(Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]

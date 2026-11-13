@@ -32,6 +32,8 @@ const GIB: u64 = 1 << 30;
 const MEM_KERNEL: u32 = 0x8000_0001;
 const MEM_BOOT_RECLAIM: u32 = 0x8000_0002;
 const MEM_KERNEL_STACK: u32 = 0x8000_0003;
+const MEM_INITRD: u32 = 0x8000_0004;
+const INITRD_PATH: &str = "\\OPOS\\INITRD.IMG";
 
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> Status {
@@ -85,6 +87,25 @@ unsafe fn boot(image: Handle, st: *mut SystemTable, entry_tsc: u64) -> Status {
     let kernel_end = (elf.max_vaddr + PAGE - 1) & !(PAGE - 1);
     let kernel_pages = ((kernel_end - kernel_virt) / PAGE) as usize;
     println!("  kernel    {} KiB, entry {:#x}", kernel_file.len() / 1024, elf.entry);
+
+    // Optional initial RAM disk, copied into pages the kernel keeps.
+    let initrd = match unsafe { read_file(bs, image, INITRD_PATH) } {
+        Ok(data) => {
+            let pages = data.len().div_ceil(PAGE as usize);
+            let phys = check!(unsafe { alloc_pages(bs, MEM_INITRD, pages) }, "allocating the initrd");
+            // SAFETY: freshly allocated, identity-mapped pages.
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), phys as *mut u8, data.len());
+                (bs.free_pool)(data.as_ptr() as *mut u8);
+            }
+            println!("  initrd    {} KiB", data.len() / 1024);
+            Some((phys, data.len() as u64))
+        }
+        Err(_) => {
+            println!("  initrd    none");
+            None
+        }
+    };
 
     // How much physical memory must the direct map cover?
     let ram_end = check!(unsafe { highest_ram_address(bs) }, "reading the memory map");
@@ -175,6 +196,10 @@ unsafe fn boot(image: Handle, st: *mut SystemTable, entry_tsc: u64) -> Status {
     info.loader_entry_tsc = entry_tsc;
     info.firmware_revision = st.firmware_revision;
     info.uefi_revision = st.hdr.revision;
+    if let Some((phys, size)) = initrd {
+        info.initrd_phys = phys;
+        info.initrd_size = size;
+    }
     unsafe { copy_vendor(st.firmware_vendor, &mut info.firmware_vendor) };
 
     println!(
@@ -308,6 +333,7 @@ fn classify(ty: u32) -> MemoryKind {
         LOADER_CODE | LOADER_DATA | MEM_BOOT_RECLAIM => MemoryKind::BOOT_RECLAIMABLE,
         MEM_KERNEL => MemoryKind::KERNEL_IMAGE,
         MEM_KERNEL_STACK => MemoryKind::KERNEL_STACK,
+        MEM_INITRD => MemoryKind::INITRD,
         ACPI_RECLAIM_MEMORY => MemoryKind::ACPI_RECLAIMABLE,
         ACPI_MEMORY_NVS => MemoryKind::ACPI_NVS,
         RUNTIME_SERVICES_CODE | RUNTIME_SERVICES_DATA => MemoryKind::RUNTIME_SERVICES,

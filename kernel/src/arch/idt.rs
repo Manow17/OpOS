@@ -33,6 +33,21 @@ opos_isr_stubs:
 
     .balign 16
 opos_isr_common:
+    # Coming from user mode: switch GS to the per-CPU block. (CS of the
+    # interrupted context sits above the vector, error code and RIP.)
+    testb $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:
+    # Interrupt delivery does not clear RFLAGS.AC. If the interrupted code
+    # had it set (user mode can, and so does a user copy inside stac), clear
+    # it so SMAP protects the handler too. iretq restores the saved flags.
+    btl $18, 32(%rsp)
+    jnc 3f
+    pushfq
+    btrl $18, (%rsp)
+    popfq
+3:
     pushq %rax
     pushq %rbx
     pushq %rcx
@@ -51,6 +66,8 @@ opos_isr_common:
     cld
     movq %rsp, %rdi
     call opos_interrupt_dispatch
+    .global opos_isr_exit
+opos_isr_exit:
     popq %r15
     popq %r14
     popq %r13
@@ -67,6 +84,11 @@ opos_isr_common:
     popq %rbx
     popq %rax
     addq $16, %rsp
+    # Returning to user mode: give user mode its GS base back.
+    testb $3, 8(%rsp)
+    jz 2f
+    swapgs
+2:
     iretq
     .popsection
 "#,
@@ -140,6 +162,14 @@ struct Idt([Entry; 256]);
 static IDT: RacyCell<Idt> = RacyCell::new(Idt([Entry::MISSING; 256]));
 
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
+static NMIS: AtomicU64 = AtomicU64::new(0);
+/// RFLAGS inside the handler of the last kernel-mode breakpoint (for the
+/// self-test that checks AC is cleared on entry).
+static HANDLER_RFLAGS: AtomicU64 = AtomicU64::new(0);
+
+pub fn last_breakpoint_handler_rflags() -> u64 {
+    HANDLER_RFLAGS.load(Ordering::Relaxed)
+}
 static UNEXPECTED_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
 pub fn init() {
@@ -156,6 +186,11 @@ pub fn init() {
             _ => 0,
         };
         *entry = Entry::interrupt_gate(stubs + vector as u64 * 16, ist);
+        if vector == 3 {
+            // `int3` must work from user mode (debuggers, __debugbreak), as on
+            // Windows; every other software interrupt from ring 3 is a #GP.
+            entry.type_attr = 0xEE;
+        }
     }
     load();
 }
@@ -169,6 +204,11 @@ pub fn load() {
 
 pub fn breakpoint_count() -> u64 {
     BREAKPOINTS.load(Ordering::Relaxed)
+}
+
+/// NMIs that did not come from the panic path (hardware or firmware).
+pub fn nmi_count() -> u64 {
+    NMIS.load(Ordering::Relaxed)
 }
 
 pub fn unexpected_interrupt_count() -> u64 {
@@ -217,23 +257,47 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
     // SAFETY: the entry stub passes a pointer to the frame it just built.
     let frame = unsafe { &mut *frame };
     let vector = frame.vector;
-    if vector == 2 && crate::panic::is_panicking() {
-        // Another CPU panicked and asked everyone to stop. Checked before
-        // touching per-CPU data.
-        smp::note_stopped();
-        cpu::halt_forever();
+    if vector == 2 {
+        if crate::panic::is_panicking() {
+            // Another CPU panicked and asked everyone to stop.
+            smp::note_stopped();
+            cpu::halt_forever();
+        }
+        // An NMI can arrive anywhere, including the instructions around
+        // `swapgs` where GS still holds the user base, so it must not touch
+        // per-CPU data. Nothing else is needed: OpOS only sends NMIs when it
+        // panics, and a hardware NMI is counted and otherwise ignored.
+        NMIS.fetch_add(1, Ordering::Relaxed);
+        return;
     }
     let cpu = percpu::ready().then(percpu::this);
     if let Some(c) = cpu {
         c.stats.interrupts.fetch_add(1, Ordering::Relaxed);
         sched::end_idle(c);
     }
+    let from_user = frame.cs & 3 == 3;
     match vector {
+        14 if from_user => crate::proc::user_page_fault(frame, cpu::read_cr2()),
+        // Double fault and machine check are never the program's fault.
+        0..=31 if from_user && vector != 8 && vector != 18 => crate::proc::user_exception(frame),
         3 => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+            HANDLER_RFLAGS.store(cpu::read_rflags(), Ordering::Relaxed);
         }
         13 | 14 => {
             let cr2 = if vector == 14 { cpu::read_cr2() } else { 0 };
+            if crate::mm::uaccess::is_copy_fault(frame) {
+                // A kernel copy from/to user memory: resolve demand paging
+                // or copy-on-write if the address is legal, else report.
+                let resolved = vector == 14
+                    && crate::proc::current_process().is_some_and(|p| {
+                        matches!(p.aspace.handle_fault(cr2, frame.error_code), crate::mm::aspace::Fault::Handled)
+                    });
+                if !resolved {
+                    crate::mm::uaccess::apply_fixup(frame);
+                }
+                return;
+            }
             if crate::probe::try_fixup(frame, cr2) {
                 return;
             }
@@ -272,6 +336,11 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
     if let Some(c) = cpu {
         if vector >= 32 && frame.rflags & RFLAGS_IF != 0 && c.sched.need_resched() {
             sched::schedule();
+        }
+        // Not on the IST stacks (double fault, machine check): those are
+        // fatal anyway and must never block or switch threads.
+        if from_user && vector != 8 && vector != 18 {
+            crate::proc::on_return_to_user();
         }
     }
 }

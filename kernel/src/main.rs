@@ -14,17 +14,21 @@ mod console;
 mod drivers;
 mod font;
 mod fwcfg;
+mod initrd;
 mod input;
 mod mm;
+mod ntstatus;
 mod panic;
 mod percpu;
 mod power;
 mod probe;
+mod proc;
 mod sched;
 mod serial;
 mod shell;
 mod smp;
 mod sync;
+mod syscall;
 mod tests;
 mod time;
 mod timer;
@@ -34,7 +38,7 @@ use core::sync::atomic::Ordering;
 use opos_bootinfo::BootInfo;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PHASE: &str = "Phase 1: kernel core";
+pub const PHASE: &str = "Phase 2: user mode";
 
 /// Entry point, jumped to by the OpOS UEFI loader (see `opos_bootinfo`).
 #[unsafe(no_mangle)]
@@ -92,11 +96,19 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         }
     };
     fwcfg::init();
+    match initrd::init(bd.initrd_phys, bd.initrd_size) {
+        Ok(n) => kok!("Initrd: {} boot program(s), {} KiB", n, bd.initrd_size >> 10),
+        Err(e) => kwarn!("Initrd: {}", e),
+    }
 
     // Interrupt controllers, per-CPU data and the scheduler on CPU 0.
     let apic_mode = apic::init_bsp(acpi.map_or(0, |a| a.lapic_phys));
     let bsp = percpu::create(0, apic::id());
+    // SAFETY: CPU 0 uses the static boot tables; set before any user thread.
+    unsafe { *bsp.tables.get() = arch::gdt::bsp_tables() };
     percpu::install(bsp);
+    arch::syscall::init_cpu();
+    arch::fpu::init();
     let ioapics = ioapic::init();
     let timer_mode = timer::init_bsp();
     sched::init_bsp();

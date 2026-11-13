@@ -30,7 +30,7 @@ pub mod flags {
 }
 use flags::*;
 
-const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+pub const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 const MIB2: u64 = 2 << 20;
 const GIB: u64 = 1 << 30;
 
@@ -145,6 +145,15 @@ unsafe fn walk(pml4: u64, virt: u64, target: u32, create: bool) -> Result<*mut u
         }
         level -= 1;
     }
+}
+
+/// Pointer to the 4 KiB page-table entry for `virt`, creating the
+/// intermediate tables if `create` is set.
+///
+/// # Safety
+/// `pml4` must be a valid page-table root; the caller serialises access.
+pub unsafe fn pte_ptr(pml4: u64, virt: u64, create: bool) -> Result<*mut u64, MapError> {
+    unsafe { walk(pml4, virt, 1, create) }
 }
 
 /// # Safety

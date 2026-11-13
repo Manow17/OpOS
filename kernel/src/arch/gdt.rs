@@ -1,8 +1,15 @@
 //! Global descriptor table and task state segment.
 //!
-//! Selector layout (chosen so `syscall`/`sysret` work later):
-//! 0x08 kernel code, 0x10 kernel data, 0x18 user code (32-bit),
+//! Selector layout (chosen for `syscall`/`sysret`):
+//! 0x08 kernel code, 0x10 kernel data, 0x18 null (see below),
 //! 0x20 user data, 0x28 user code (64-bit), 0x30 TSS.
+//!
+//! SYSRET derives the user selectors from STAR (base 0x18: SS = 0x20,
+//! CS = 0x28) without reading those descriptors, so slot 0x18 can stay null.
+//! It must: a 32-bit user code segment would let ring 3 switch to
+//! compatibility mode with a far return, where `syscall` enters the kernel
+//! through CSTAR with the user's stack and GS base. With no such segment
+//! (and no LDT or call gates) user code can only ever run in 64-bit mode.
 
 use crate::sync::RacyCell;
 use core::arch::asm;
@@ -11,6 +18,10 @@ use core::mem::size_of;
 
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
+/// SYSRET base selector. The descriptor itself is null: no 32-bit user code.
+pub const USER_CS32: u16 = 0x18 | 3;
+pub const USER_DS: u16 = 0x20 | 3;
+pub const USER_CS: u16 = 0x28 | 3;
 pub const TSS_SELECTOR: u16 = 0x30;
 
 /// Interrupt stack table slots (1-based, as stored in IDT entries).
@@ -87,6 +98,19 @@ pub fn init_bsp() {
     }
 }
 
+/// The boot processor's tables.
+pub fn bsp_tables() -> *mut CpuTables {
+    BSP_TABLES.get()
+}
+
+/// Sets the stack the CPU switches to on an interrupt from user mode.
+///
+/// # Safety
+/// `tables` must be the current CPU's tables.
+pub unsafe fn set_rsp0(tables: *mut CpuTables, rsp0: u64) {
+    unsafe { (*tables).tss.rsp[0] = rsp0 };
+}
+
 /// Loads `tables` on the current (application) processor. `ist` holds the
 /// tops of the double-fault, NMI and machine-check stacks.
 ///
@@ -112,7 +136,7 @@ unsafe fn load(t: *mut CpuTables) {
         g[0] = 0;
         g[1] = 0x00AF_9A00_0000_FFFF; // kernel code: 64-bit, DPL 0
         g[2] = 0x00CF_9200_0000_FFFF; // kernel data
-        g[3] = 0x00CF_FA00_0000_FFFF; // user code: 32-bit, DPL 3
+        g[3] = 0; // no 32-bit user code segment (see the module comment)
         g[4] = 0x00CF_F200_0000_FFFF; // user data, DPL 3
         g[5] = 0x00AF_FA00_0000_FFFF; // user code: 64-bit, DPL 3
         g[6] = (limit & 0xFFFF)
@@ -143,5 +167,26 @@ unsafe fn load(t: *mut CpuTables) {
             options(preserves_flags),
         );
         asm!("ltr {:x}", in(reg) u64::from(TSS_SELECTOR), options(nostack, preserves_flags));
+        // No LDT: whatever the firmware (or the reset state of an AP) left
+        // in LDTR is dropped, so a selector that names the LDT always faults.
+        asm!("lldt {:x}", in(reg) 0u64, options(nostack, preserves_flags));
     }
+}
+
+/// The LDT selector loaded on this CPU (0 = none).
+pub fn ldtr() -> u16 {
+    let s: u16;
+    // SAFETY: `sldt` only reads LDTR.
+    unsafe { asm!("sldt {:x}", out(reg) s, options(nomem, nostack, preserves_flags)) };
+    s
+}
+
+/// The descriptors of the GDT loaded on this CPU (read back with `sgdt`).
+pub fn loaded_descriptors() -> &'static [u64] {
+    let mut ptr = DescriptorPointer { limit: 0, base: 0 };
+    // SAFETY: `sgdt` only stores the GDTR into `ptr`.
+    unsafe { asm!("sgdt [{}]", in(reg) &raw mut ptr, options(nostack, preserves_flags)) };
+    let (base, limit) = (ptr.base, ptr.limit);
+    // SAFETY: the loaded GDT is a live `Gdt` that is never freed.
+    unsafe { core::slice::from_raw_parts(base as *const u64, (usize::from(limit) + 1) / 8) }
 }

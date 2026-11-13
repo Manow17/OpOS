@@ -1,8 +1,10 @@
 //! Memory management: physical frames, page tables, kernel heap.
 
+pub mod aspace;
 pub mod heap;
 pub mod kstack;
 pub mod pmm;
+pub mod uaccess;
 pub mod vmm;
 
 use crate::boot;
@@ -23,5 +25,7 @@ pub fn init() -> u64 {
     let bd = boot::data();
     pmm::init(bd.regions());
     vmm::init(bd);
-    pmm::reclaim(bd.regions(), MemoryKind::BOOT_RECLAIMABLE)
+    let reclaimed = pmm::reclaim(bd.regions(), MemoryKind::BOOT_RECLAIMABLE);
+    pmm::init_refcounts();
+    reclaimed
 }

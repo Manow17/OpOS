@@ -39,6 +39,11 @@ pub fn lock() -> PrintGuard {
                 unsafe { *DEPTH.get() = 0 };
                 break;
             }
+            // Interrupts are off while we wait, possibly for a long line on
+            // a slow UART: keep answering TLB shootdowns meanwhile.
+            if percpu::ready() {
+                crate::smp::on_tlb_ipi();
+            }
             core::hint::spin_loop();
         }
     }

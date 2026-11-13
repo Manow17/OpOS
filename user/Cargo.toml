@@ -1,0 +1,37 @@
+[package]
+name = "opos-user"
+description = "OpOS user-mode runtime and boot programs (built as PE32+ executables)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "opos_rt"
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "utest"
+path = "src/bin/utest.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "crash"
+path = "src/bin/crash.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "spin"
+path = "src/bin/spin.rs"
+test = false
+bench = false

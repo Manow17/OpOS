@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bootinfo", "boot", "kernel", "xtask"]
+members = ["bootinfo", "boot", "kernel", "user", "xtask"]
 # `cargo build` / `cargo test` at the root only touch the host-side build tool.
 # The boot loader and kernel are cross-compiled by `cargo xtask`.
 default-members = ["xtask"]

@@ -16,7 +16,7 @@
 /// `b"OpOSBoot"` as a little-endian u64.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"OpOSBoot");
 /// Bumped whenever the layout of [`BootInfo`] changes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// Virtual address at which physical address 0 is mapped.
 pub const HHDM_OFFSET: u64 = 0xFFFF_8000_0000_0000;
 
@@ -42,6 +42,8 @@ impl MemoryKind {
     pub const RESERVED: Self = Self(9);
     pub const UNUSABLE: Self = Self(10);
     pub const PERSISTENT: Self = Self(11);
+    /// The initial RAM disk (boot programs); kept for the kernel's lifetime.
+    pub const INITRD: Self = Self(12);
 
     pub fn name(self) -> &'static str {
         match self {
@@ -56,6 +58,7 @@ impl MemoryKind {
             Self::RESERVED => "reserved",
             Self::UNUSABLE => "unusable",
             Self::PERSISTENT => "persistent",
+            Self::INITRD => "initrd",
             _ => "unknown",
         }
     }
@@ -72,6 +75,7 @@ impl MemoryKind {
                 | Self::ACPI_NVS
                 | Self::RUNTIME_SERVICES
                 | Self::PERSISTENT
+                | Self::INITRD
         )
     }
 }
@@ -156,4 +160,7 @@ pub struct BootInfo {
     pub firmware_vendor: [u8; 64],
     pub firmware_revision: u32,
     pub uefi_revision: u32,
+    /// Physical address and size of `\OPOS\INITRD.IMG`, or 0 if absent.
+    pub initrd_phys: u64,
+    pub initrd_size: u64,
 }

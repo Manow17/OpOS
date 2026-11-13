@@ -6,6 +6,12 @@ use core::arch::x86_64::CpuidResult;
 
 pub const MSR_EFER: u32 = 0xC000_0080;
 pub const MSR_PAT: u32 = 0x277;
+pub const MSR_GS_BASE: u32 = 0xC000_0101;
+/// Holds the user GS base while in the kernel (exchanged by `swapgs`).
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const CR4_UMIP: u64 = 1 << 11;
+pub const CR4_SMEP: u64 = 1 << 20;
+pub const CR4_SMAP: u64 = 1 << 21;
 pub const EFER_NXE: u64 = 1 << 11;
 pub const CR0_WP: u64 = 1 << 16;
 pub const CR4_PGE: u64 = 1 << 7;
@@ -15,6 +21,13 @@ pub const CR4_PGE: u64 = 1 << 7;
 pub const PAT_VALUE: u64 = 0x0107_0406_0007_0406;
 
 #[inline]
+pub fn read_rflags() -> u64 {
+    let flags: u64;
+    // SAFETY: reads RFLAGS via the stack.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+    flags
+}
+
 pub fn interrupts_enabled() -> bool {
     let flags: u64;
     // SAFETY: reads RFLAGS via the stack.
@@ -141,6 +154,15 @@ pub struct Features {
     pub tsc_deadline: bool,
     pub invariant_tsc: bool,
     pub hypervisor: bool,
+    pub smep: bool,
+    pub smap: bool,
+    pub umip: bool,
+    pub xsave: bool,
+    pub avx: bool,
+    /// AMD CPUs without XSaveErPtr only save and restore the x87 error
+    /// pointers (FIP, FDP, FOP) when an exception is pending, so a restore
+    /// can leave the previous thread's values behind.
+    pub fxsave_leak: bool,
 }
 
 impl Features {
@@ -167,6 +189,12 @@ static FEATURES: RacyCell<Features> = RacyCell::new(Features {
     tsc_deadline: false,
     invariant_tsc: false,
     hypervisor: false,
+    smep: false,
+    smap: false,
+    umip: false,
+    xsave: false,
+    avx: false,
+    fxsave_leak: false,
 });
 
 /// Fills [`features`]. Called once on the BSP before anything reads them.
@@ -184,6 +212,14 @@ pub fn detect_features() {
         f.hypervisor = r1.ecx & (1 << 31) != 0;
         f.apic = r1.edx & (1 << 9) != 0;
         f.pat = r1.edx & (1 << 16) != 0;
+        f.xsave = r1.ecx & (1 << 26) != 0;
+        f.avx = f.xsave && r1.ecx & (1 << 28) != 0;
+    }
+    if f.max_leaf >= 7 {
+        let r7 = cpuid(7, 0);
+        f.smep = r7.ebx & (1 << 7) != 0;
+        f.smap = r7.ebx & (1 << 20) != 0;
+        f.umip = r7.ecx & (1 << 2) != 0;
     }
     f.max_ext_leaf = cpuid(0x8000_0000, 0).eax;
     if f.max_ext_leaf >= 0x8000_0001 {
@@ -203,6 +239,9 @@ pub fn detect_features() {
     if f.max_ext_leaf >= 0x8000_0007 {
         f.invariant_tsc = cpuid(0x8000_0007, 0).edx & (1 << 8) != 0;
     }
+    let amd = &f.vendor == b"AuthenticAMD" || &f.vendor == b"HygonGenuine";
+    let err_ptr = f.max_ext_leaf >= 0x8000_0008 && cpuid(0x8000_0008, 0).ebx & (1 << 2) != 0;
+    f.fxsave_leak = amd && !err_ptr;
     // SAFETY: single-threaded early boot; nothing holds a reference yet.
     unsafe { *FEATURES.get() = f };
 }
@@ -212,8 +251,9 @@ pub fn features() -> &'static Features {
     unsafe { &*FEATURES.get() }
 }
 
-/// Turns on no-execute pages, supervisor write protection, global pages and
-/// the OpOS PAT layout.
+/// Turns on no-execute pages, supervisor write protection, global pages,
+/// the OpOS PAT layout, SMEP/SMAP/UMIP where available, and the FPU/SSE/AVX
+/// state the user-mode code may use.
 ///
 /// # Safety
 /// Must run once per CPU during early boot.
@@ -223,8 +263,29 @@ pub unsafe fn enable_protection_features() {
         if f.nx {
             wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_NXE);
         }
-        write_cr0(read_cr0() | CR0_WP);
-        write_cr4(read_cr4() | CR4_PGE);
+        // CR0: write protection, native FPU errors (NE), monitor coprocessor
+        // (MP); no FPU emulation (EM) and no task-switched trap (TS).
+        write_cr0((read_cr0() | CR0_WP | (1 << 5) | (1 << 1)) & !((1 << 2) | (1 << 3)));
+        // CR4: global pages, FXSAVE/SSE (OSFXSR), SSE exceptions (OSXMMEXCPT).
+        let mut cr4 = read_cr4() | CR4_PGE | (1 << 9) | (1 << 10);
+        if f.smep {
+            cr4 |= CR4_SMEP; // the kernel never executes user pages
+        }
+        if f.smap {
+            cr4 |= CR4_SMAP; // the kernel touches user pages only inside stac/clac
+        }
+        if f.umip {
+            cr4 |= CR4_UMIP; // user mode cannot read GDT/IDT addresses
+        }
+        if f.xsave {
+            cr4 |= 1 << 18; // OSXSAVE
+        }
+        write_cr4(cr4);
+        if f.xsave {
+            let xcr0: u64 = 0b11 | if f.avx { 0b100 } else { 0 }; // x87, SSE, AVX
+            asm!("xsetbv", in("ecx") 0u32, in("eax") xcr0 as u32, in("edx") (xcr0 >> 32) as u32,
+                 options(nomem, nostack, preserves_flags));
+        }
         if f.pat {
             wrmsr(MSR_PAT, PAT_VALUE);
         }

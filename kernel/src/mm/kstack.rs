@@ -56,9 +56,24 @@ pub fn alloc() -> Option<KernelStack> {
     let flags = vmm::flags::WRITABLE | vmm::flags::GLOBAL | vmm::nx();
     let mut v = stack.bottom();
     while v < stack.top() {
-        let mapped = pmm::alloc_frame_zeroed().is_some_and(|f| vmm::map(v, f, PageSize::Size4K, flags).is_ok());
+        let mapped = match pmm::alloc_frame_zeroed() {
+            Some(f) => vmm::map(v, f, PageSize::Size4K, flags).is_ok() || {
+                pmm::free_frame(f);
+                false
+            },
+            None => false,
+        };
         if !mapped {
-            // Out of memory: abandon the partly mapped slot (never reused).
+            // Out of memory: give back what was mapped. The slot itself is
+            // abandoned (address space is plentiful); it must not go on the
+            // free list, whose slots are fully mapped.
+            let mut u = stack.bottom();
+            while u < v {
+                if let Ok(f) = vmm::unmap(u) {
+                    pmm::free_frame(f);
+                }
+                u += PAGE_SIZE;
+            }
             core::mem::forget(stack);
             return None;
         }

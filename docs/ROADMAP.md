@@ -29,12 +29,21 @@ an interactive shell test over serial and the PS/2 keyboard.
 *Deferred:* HPET (not needed while the TSC is invariant), ACPI power-off
 (needs the AML interpreter), CPU hot-plug.
 
-## Phase 2: user mode
+## Phase 2: user mode (done)
 
-Per-process address spaces, ring 3, `syscall`/`sysret`, handle-based kernel
-objects modelled on NT (processes, threads, sections, events), demand paging,
-copy-on-write, SMEP/SMAP.
-*Exit:* isolated user programs; fault-injection tests for the syscall boundary.
+Per-process address spaces with NT reserve/commit semantics, demand paging,
+copy-on-write image pages, ring 3 via `syscall`/`sysret`, NT-convention
+system calls with NTSTATUS results, handle-based objects (processes,
+threads, events), TEB/PEB, per-thread FPU/SSE/AVX state, SMEP/SMAP/UMIP,
+user exceptions turned into NTSTATUS process exits. Boot programs are real
+PE32+ executables loaded from an initrd.
+*Exit:* 62 kernel self-tests, a user-mode suite that attacks the syscall
+boundary with bad pointers, handles, parameters and service numbers, 15
+deliberate user crashes and a memory hog that must only end their own
+process, and regression tests for every finding of the security review.
+*Deferred to Phase 4 (where they are needed):* sections and shared memory,
+DLLs and imports, structured exception handling (SEH), cross-process
+memory access. A page file needs storage (Phase 3) first.
 
 ## Phase 3: storage
 

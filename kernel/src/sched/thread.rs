@@ -68,6 +68,14 @@ pub struct Thread {
     pub run_tsc: AtomicU64,
     pub(super) slice_start: AtomicU64,
     pub switches: AtomicU64,
+    /// Incremented at the start of every timed wait or sleep; a timer entry
+    /// only wakes the thread if its sequence number is still current.
+    pub(super) wait_seq: AtomicU64,
+    /// CPU whose timer list holds this thread's current timed wait
+    /// (usize::MAX if none).
+    pub(super) timer_cpu: AtomicUsize,
+    /// User-mode state, for threads that run user code.
+    pub user: Option<crate::proc::UserThread>,
 }
 
 // SAFETY: the UnsafeCell fields are only accessed by the scheduler under its
@@ -84,6 +92,7 @@ impl Thread {
         is_idle: bool,
         stack: Option<KernelStack>,
         entry: Option<Entry>,
+        user: Option<crate::proc::UserThread>,
     ) -> Self {
         Self {
             id,
@@ -101,7 +110,19 @@ impl Thread {
             run_tsc: AtomicU64::new(0),
             slice_start: AtomicU64::new(0),
             switches: AtomicU64::new(0),
+            wait_seq: AtomicU64::new(0),
+            timer_cpu: AtomicUsize::new(usize::MAX),
+            user,
         }
+    }
+
+    /// Starts a new wait; returns its sequence number.
+    pub(super) fn begin_wait(&self) -> u64 {
+        self.wait_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn is_user(&self) -> bool {
+        self.user.is_some()
     }
 
     pub fn state(&self) -> State {
@@ -127,6 +148,21 @@ impl Thread {
 
     pub(super) fn stack_top(&self) -> Option<u64> {
         self.stack.as_ref().map(KernelStack::top)
+    }
+
+    /// TSC ticks spent running, including the current time slice.
+    pub fn run_time(&self) -> u64 {
+        let done = self.run_tsc.load(Ordering::Relaxed);
+        if self.state() == State::Running {
+            done + crate::arch::cpu::rdtsc().saturating_sub(self.slice_start.load(Ordering::Relaxed))
+        } else {
+            done
+        }
+    }
+
+    /// Woken when the thread exits (for waits on thread handles).
+    pub fn exit_queue(&self) -> &WaitQueue {
+        &self.exited
     }
 
     /// Blocks until the thread has exited.

@@ -1,6 +1,7 @@
 //! OpOS build tool. Run `cargo xtask help`.
 
 mod fat;
+mod initrd;
 mod iso;
 mod qemu;
 
@@ -80,7 +81,16 @@ fn cargo() -> Command {
 struct Binaries {
     loader: PathBuf,
     kernel: PathBuf,
+    /// (initrd name, path) of each user program.
+    programs: Vec<(String, PathBuf)>,
 }
+
+/// User programs packed into the initrd.
+const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin"];
+const USER_TARGET: &str = "x86_64-pc-windows-msvc";
+/// User programs are freestanding Windows-format executables: no CRT, no
+/// imports, our own entry point, linked with Rust's bundled lld.
+const USER_RUSTFLAGS: &str = "-C linker=rust-lld -C panic=abort -C link-arg=/NODEFAULTLIB     -C link-arg=/ENTRY:opos_start -C link-arg=/SUBSYSTEM:CONSOLE -C link-arg=/DYNAMICBASE";
 
 fn build() -> Result<Binaries, String> {
     for (what, package, target) in
@@ -95,10 +105,23 @@ fn build() -> Result<Binaries, String> {
             return Err(format!("building the {what} failed"));
         }
     }
+    step(&format!("Building the user programs ({USER_TARGET}, PE32+)"));
+    let status = cargo()
+        .args(["build", "--release", "--package", "opos-user", "--target", USER_TARGET])
+        .env("RUSTFLAGS", USER_RUSTFLAGS.split_whitespace().collect::<Vec<_>>().join(" "))
+        .status()
+        .map_err(|e| format!("running cargo: {e}"))?;
+    if !status.success() {
+        return Err("building the user programs failed".into());
+    }
     let t = root().join("target");
     Ok(Binaries {
         loader: t.join("x86_64-unknown-uefi/release/opos-boot.efi"),
         kernel: t.join("x86_64-unknown-none/release/opos-kernel"),
+        programs: USER_PROGRAMS
+            .iter()
+            .map(|p| (format!("{p}.exe"), t.join(USER_TARGET).join("release").join(format!("{p}.exe"))))
+            .collect(),
     })
 }
 
@@ -115,10 +138,13 @@ fn make_iso() -> Result<PathBuf, String> {
     step("Writing the EFI system partition and ISO image");
     let loader = read(&bins.loader)?;
     let kernel = read(&bins.kernel)?;
+    let programs = bins.programs.iter().map(|(n, p)| Ok((n.clone(), read(p)?))).collect::<Result<Vec<_>, String>>()?;
+    let initrd = initrd::build(&programs.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect::<Vec<_>>())?;
     let esp = fat::build_image(
         &[
             fat::File { path: "EFI/BOOT/BOOTX64.EFI", data: &loader },
             fat::File { path: "OPOS/KERNEL.ELF", data: &kernel },
+            fat::File { path: "OPOS/INITRD.IMG", data: &initrd },
         ],
         "OPOS-ESP",
     )?;
@@ -129,9 +155,11 @@ fn make_iso() -> Result<PathBuf, String> {
     let iso_path = dir.join("opos.iso");
     write(&iso_path, &iso)?;
     println!(
-        "    loader {} KiB, kernel {} KiB, ESP {} MiB, ISO {} MiB",
+        "    loader {} KiB, kernel {} KiB, initrd {} KiB ({} programs), ESP {} MiB, ISO {} MiB",
         loader.len() / 1024,
         kernel.len() / 1024,
+        initrd.len() / 1024,
+        programs.len(),
         esp.len() >> 20,
         iso.len() >> 20
     );
@@ -144,7 +172,7 @@ fn parse_kv(line: &str, key: &str) -> Option<u64> {
 }
 
 fn test() -> Result<(), String> {
-    step("Host unit tests (FAT and ISO writers)");
+    step("Host unit tests (FAT, ISO and initrd writers)");
     let status = cargo().args(["test", "--quiet", "--package", "xtask"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("host unit tests failed".into());
@@ -185,8 +213,11 @@ fn test() -> Result<(), String> {
         return Err(format!("kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33)"));
     }
     report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed\n"));
-    for l in lines.iter().filter(|l| l.starts_with("OPOS-METRIC")) {
-        report.push_str(&format!("  {}\n", l.trim_start_matches("OPOS-METRIC ")));
+    // Metrics come from the kernel and from user programs ("[name:pid] ...").
+    for l in &lines {
+        if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
+            report.push_str(&format!("  {metric}\n"));
+        }
     }
 
     // 2. Normal boot: time to OPOS-READY.
@@ -267,6 +298,13 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
     s.wait_for(|l| l.trim() == "kbd-ok", secs(20)).ok_or("no reply to a command typed on the PS/2 keyboard")?;
     println!("    PS/2 keyboard input: ok");
 
+    s.send_serial("run hello\n")?;
+    let line = s.wait_for(|l| l.contains("OPOS-RUN hello.exe"), secs(20)).ok_or("`run hello` printed no result")?;
+    if !line.contains("exit=0x00000000") {
+        return Err(format!("`run hello` failed: {line:?}"));
+    }
+    println!("    run hello.exe from the shell: ok");
+
     s.send_serial("cpus\n")?;
     let line = s.wait_for(|l| l.starts_with("CPUs online:"), secs(15)).ok_or("`cpus` printed nothing")?;
     if !line.contains(&format!("{TEST_CPUS}/{TEST_CPUS}")) {
@@ -295,7 +333,7 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
     s.send_serial("reboot\n")?;
     s.wait_exit(secs(20)).ok_or("`reboot` did not reset the machine")?;
     println!("    reboot: ok");
-    report.push_str("shell: serial input, PS/2 keyboard, `cpus`, `stat` and `reboot` work\n");
+    report.push_str("shell: serial input, PS/2 keyboard, `run hello`, `cpus`, `stat` and `reboot` work\n");
     report.push_str(&idle);
     report.push('\n');
     Ok(())

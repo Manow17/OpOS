@@ -19,7 +19,7 @@ pub mod thread;
 pub mod wait;
 
 pub use thread::{State, Thread};
-pub use wait::{Mutex, Semaphore, WaitQueue};
+pub use wait::{Mutex, Semaphore, WaitQueue, WaitResult};
 
 use crate::arch::{apic, cpu, vectors};
 use crate::mm::kstack;
@@ -45,6 +45,7 @@ global_asm!(
     .balign 16
     .global opos_switch_context
 opos_switch_context:
+    pushfq
     pushq %rbp
     pushq %rbx
     pushq %r12
@@ -59,6 +60,7 @@ opos_switch_context:
     popq %r12
     popq %rbx
     popq %rbp
+    popfq
     ret
 
     .balign 16
@@ -72,7 +74,7 @@ opos_thread_trampoline:
 );
 
 unsafe extern "C" {
-    /// Saves callee-saved registers and the stack pointer to `*save_rsp`,
+    /// Saves RFLAGS, callee-saved registers and the stack pointer to `*save_rsp`,
     /// then resumes the context whose stack pointer is `load_rsp`.
     fn opos_switch_context(save_rsp: *mut u64, load_rsp: u64);
     fn opos_thread_trampoline();
@@ -88,7 +90,14 @@ pub struct CpuSched {
     current: RacyCell<Option<Arc<Thread>>>,
     prev: RacyCell<Option<Arc<Thread>>>,
     idle: RacyCell<Option<Arc<Thread>>>,
-    sleepers: RacyCell<Vec<(u64, Arc<Thread>)>>,
+    /// Timed waits armed on this CPU: (deadline, thread, wait sequence),
+    /// sorted by deadline. A wait removes its own entry when it ends, so the
+    /// list only holds threads that are still waiting.
+    sleepers: SpinLock<Vec<(u64, Arc<Thread>, u64)>>,
+    /// Deadline of the first entry in `sleepers` (u64::MAX if none).
+    next_wake: AtomicU64,
+    /// The user address space whose page tables this CPU has loaded.
+    active_aspace: RacyCell<Option<Arc<crate::mm::aspace::AddressSpace>>>,
     need_resched: AtomicBool,
     timeslice_end: AtomicU64,
     current_priority: AtomicU8,
@@ -105,7 +114,9 @@ impl CpuSched {
             current: RacyCell::new(None),
             prev: RacyCell::new(None),
             idle: RacyCell::new(None),
-            sleepers: RacyCell::new(Vec::new()),
+            sleepers: SpinLock::new(Vec::new()),
+            next_wake: AtomicU64::new(u64::MAX),
+            active_aspace: RacyCell::new(None),
             need_resched: AtomicBool::new(false),
             timeslice_end: AtomicU64::new(0),
             current_priority: AtomicU8::new(0),
@@ -190,19 +201,20 @@ pub fn current() -> Arc<Thread> {
 }
 
 /// Writes the initial frame that `opos_switch_context` "returns" into: six
-/// callee-saved registers (r15 = thread pointer) and the trampoline address.
+/// callee-saved registers (r15 = thread pointer), RFLAGS and the trampoline.
 fn prepare_stack(t: &Arc<Thread>) {
     let top = t.stack_top().expect("thread without a stack");
     // SAFETY: the stack is mapped, owned by `t` and not running yet.
     unsafe {
-        let frame = (top - 64) as *mut u64;
+        let frame = (top - 72) as *mut u64;
         frame.write(Arc::as_ptr(t) as u64); // r15
         for i in 1..6 {
             frame.add(i).write(0); // r14, r13, r12, rbx, rbp
         }
-        frame.add(6).write(opos_thread_trampoline as *const () as usize as u64);
-        frame.add(7).write(0); // fake return address of the trampoline
-        *t.rsp.get() = top - 64;
+        frame.add(6).write(0x2); // RFLAGS: interrupts off until the thread starts
+        frame.add(7).write(opos_thread_trampoline as *const () as usize as u64);
+        frame.add(8).write(0); // fake return address of the trampoline
+        *t.rsp.get() = top - 72;
     }
 }
 
@@ -219,12 +231,42 @@ pub fn spawn_with<F: FnOnce() + Send + 'static>(name: &str, priority: u8, pin: O
     }
     let stack = kstack::alloc().expect("out of memory for a kernel stack");
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let t = Arc::new(Thread::new(id, name, priority, pin, false, Some(stack), Some(Box::new(f))));
+    let t = Arc::new(Thread::new(id, name, priority, pin, false, Some(stack), Some(Box::new(f)), None));
     t.last_cpu.store(cpu_index(), Ordering::Relaxed);
     prepare_stack(&t);
     register(&t);
     enqueue(t.clone());
     t
+}
+
+/// Creates a user thread (not started yet; see [`start`]). When it first
+/// runs it calls `proc::start_user_thread` on its kernel stack. None if
+/// there is no memory for a kernel stack.
+pub fn new_user_thread(name: &str, priority: u8, user: crate::proc::UserThread) -> Option<Arc<Thread>> {
+    let stack = kstack::alloc()?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let t = Arc::new(Thread::new(id, name, priority, None, false, Some(stack), None, Some(user)));
+    t.last_cpu.store(cpu_index(), Ordering::Relaxed);
+    prepare_stack(&t);
+    register(&t);
+    Some(t)
+}
+
+/// Makes a thread created with [`new_user_thread`] runnable.
+pub fn start(t: Arc<Thread>) {
+    t.set_state(State::Ready);
+    enqueue(t);
+}
+
+/// If `t` is running on another CPU, interrupts that CPU so it passes
+/// through the kernel (and notices a pending kill) soon.
+pub fn kick(t: &Thread) {
+    let c = t.last_cpu();
+    if t.on_cpu.load(Ordering::Acquire) && c != cpu_index() {
+        if let Some(p) = percpu::get(c) {
+            apic::send_ipi(p.apic_id, vectors::RESCHEDULE);
+        }
+    }
 }
 
 /// Turns the boot context into thread `kmain` and creates CPU 0's idle thread.
@@ -237,6 +279,7 @@ pub fn init_bsp() {
         DEFAULT_PRIORITY,
         None,
         false,
+        None,
         None,
         None,
     ));
@@ -257,6 +300,7 @@ pub fn init_bsp() {
         Some(Box::new(|| {
             idle_loop();
         })),
+        None,
     ));
     prepare_stack(&idle);
     register(&idle);
@@ -282,6 +326,7 @@ pub fn init_ap(cpu: &'static PerCpu) {
         Some(cpu.index),
         true,
         stack,
+        None,
         None,
     ));
     idle.set_state(State::Running);
@@ -517,12 +562,42 @@ fn switch_to(cpu: &'static PerCpu, next: Arc<Thread>) {
         let prev = (*s.current.get()).replace(next).expect("no current thread");
         prev.run_tsc.fetch_add(now.saturating_sub(prev.slice_start.load(Ordering::Relaxed)), Ordering::Relaxed);
         let p = prev.rsp.get();
+        switch_user_context(cpu, &prev, (*s.current.get()).as_ref().unwrap());
         *s.prev.get() = Some(prev);
         p
     };
     rearm(cpu);
     // SAFETY: both stacks are valid kernel stacks.
     unsafe { opos_switch_context(prev_rsp, next_rsp) };
+}
+
+/// Saves the outgoing thread's user state and installs the incoming one's:
+/// FPU registers, user GS base, page tables and the kernel entry stack.
+/// Kernel threads keep whatever page tables are loaded (the kernel half is
+/// the same everywhere).
+fn switch_user_context(cpu: &PerCpu, prev: &Thread, next: &Thread) {
+    // SAFETY: own CPU, interrupts disabled.
+    unsafe {
+        if let Some(u) = prev.user.as_ref() {
+            u.fpu.save();
+        }
+        if let Some(u) = next.user.as_ref() {
+            u.fpu.restore();
+            cpu::wrmsr(cpu::MSR_KERNEL_GS_BASE, u.teb);
+            let aspace = &u.process.aspace;
+            let slot = &mut *cpu.sched.active_aspace.get();
+            if !slot.as_ref().is_some_and(|a| Arc::ptr_eq(a, aspace)) {
+                aspace.active_cpus.fetch_or(1 << cpu.index, Ordering::AcqRel);
+                cpu::write_cr3(aspace.pml4());
+                if let Some(old) = slot.replace(aspace.clone()) {
+                    old.active_cpus.fetch_and(!(1 << cpu.index), Ordering::AcqRel);
+                }
+            }
+        }
+    }
+    if let Some(top) = next.stack_top() {
+        cpu.set_kernel_stack(top);
+    }
 }
 
 /// Runs on the new thread right after a switch: releases the previous one.
@@ -544,7 +619,11 @@ extern "C" fn opos_thread_start(t: *const Thread) -> ! {
     // SAFETY: the current-thread slot keeps the thread alive while it runs.
     let t = unsafe { &*t };
     let entry = unsafe { (*t.entry.get()).take() };
+    let user = t.user.is_some();
     cpu::enable_interrupts();
+    if user {
+        crate::proc::start_user_thread();
+    }
     if let Some(f) = entry {
         f();
     }
@@ -569,19 +648,58 @@ pub fn sleep_until(deadline: u64) {
     if cpu::rdtsc() >= deadline {
         return;
     }
-    without_interrupts(|| {
-        let cpu = percpu::this();
-        // SAFETY: own CPU, interrupts disabled.
-        unsafe {
-            let me = (*cpu.sched.current.get()).clone().expect("no current thread");
+    while cpu::rdtsc() < deadline {
+        without_interrupts(|| {
+            let cpu = percpu::this();
+            // SAFETY: own CPU, interrupts disabled.
+            let me = unsafe { (*cpu.sched.current.get()).clone().expect("no current thread") };
             assert!(!me.is_idle, "the idle thread cannot sleep");
+            let seq = me.begin_wait();
             me.set_state(State::Sleeping);
-            let sleepers = &mut *cpu.sched.sleepers.get();
-            let pos = sleepers.partition_point(|(d, _)| *d <= deadline);
-            sleepers.insert(pos, (deadline, me));
-        }
-        schedule();
-    });
+            arm_wake_timer(deadline, me.clone(), seq);
+            schedule();
+            end_timed_wait(&me);
+        });
+    }
+}
+
+/// Wakes `t` at `deadline` if it is still in wait `seq` then. Interrupts
+/// must be disabled; the entry goes on this CPU's timer list. The waiter
+/// must call [`end_timed_wait`] once its wait is over.
+pub(crate) fn arm_wake_timer(deadline: u64, t: Arc<Thread>, seq: u64) {
+    let cpu = percpu::this();
+    t.timer_cpu.store(cpu.index, Ordering::Relaxed);
+    {
+        let mut sleepers = cpu.sched.sleepers.lock();
+        let pos = sleepers.partition_point(|(d, _, _)| *d <= deadline);
+        sleepers.insert(pos, (deadline, t, seq));
+        cpu.sched.next_wake.store(sleepers[0].0, Ordering::Relaxed);
+    }
+    rearm(cpu);
+}
+
+/// Ends the running thread's timed wait: its timer entry, if the timer has
+/// not fired, is removed (it would otherwise keep the thread alive until the
+/// deadline, which user programs choose), and an entry the timer is handling
+/// right now no longer matches the wait.
+pub(crate) fn end_timed_wait(me: &Thread) {
+    me.begin_wait();
+    let c = me.timer_cpu.swap(usize::MAX, Ordering::AcqRel);
+    let Some(cpu) = percpu::get(c) else { return };
+    let removed = {
+        let mut sleepers = cpu.sched.sleepers.lock();
+        let entry = sleepers.iter().position(|(_, t, _)| core::ptr::eq(Arc::as_ptr(t), me));
+        let removed = entry.map(|i| sleepers.remove(i));
+        cpu.sched.next_wake.store(sleepers.first().map_or(u64::MAX, |e| e.0), Ordering::Relaxed);
+        removed
+    };
+    // Not the last reference: the caller is this thread.
+    drop(removed);
+}
+
+/// Timer entries armed on CPU `index` (for the self-tests).
+pub fn timer_entries(index: usize) -> usize {
+    percpu::get(index).map_or(0, |c| c.sched.sleepers.lock().len())
 }
 
 pub fn sleep_us(us: u64) {
@@ -596,8 +714,7 @@ pub fn sleep_ms(ms: u64) {
 /// Must be called with interrupts disabled.
 fn rearm(cpu: &PerCpu) {
     let s = &cpu.sched;
-    // SAFETY: own CPU, interrupts disabled.
-    let mut deadline = unsafe { (*s.sleepers.get()).first().map_or(u64::MAX, |(d, _)| *d) };
+    let mut deadline = s.next_wake.load(Ordering::Relaxed);
     // Only a waiting thread that could actually take over needs a time slice;
     // arming for lower-priority waiters would fire again and again.
     if s.slice_contended() {
@@ -619,14 +736,18 @@ pub(crate) fn on_timer() {
     }
     let now = cpu::rdtsc();
     loop {
-        // SAFETY: own CPU, interrupts disabled (interrupt context).
-        let due = unsafe {
-            let sleepers = &mut *s.sleepers.get();
-            if sleepers.first().is_some_and(|(d, _)| *d <= now) { Some(sleepers.remove(0).1) } else { None }
+        let due = {
+            let mut sleepers = s.sleepers.lock();
+            let due = if sleepers.first().is_some_and(|(d, _, _)| *d <= now) { Some(sleepers.remove(0)) } else { None };
+            s.next_wake.store(sleepers.first().map_or(u64::MAX, |e| e.0), Ordering::Relaxed);
+            due
         };
         match due {
-            Some(t) => {
-                wake(&t);
+            Some((_, t, seq)) => {
+                // Stale entries (the wait already ended) are ignored.
+                if t.wait_seq.load(Ordering::Acquire) == seq {
+                    wake(&t);
+                }
             }
             None => break,
         }
