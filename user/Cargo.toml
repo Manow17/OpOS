@@ -33,5 +33,9 @@ bench = false
 [[bin]]
 name = "spin"
 path = "src/bin/spin.rs"
+
+[[bin]]
+name = "ftest"
+path = "src/bin/ftest.rs"
 test = false
 bench = false

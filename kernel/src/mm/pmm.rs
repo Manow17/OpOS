@@ -198,6 +198,12 @@ pub fn alloc_frame_zeroed() -> Option<u64> {
 /// Allocates `count` physically contiguous frames whose first frame number
 /// is a multiple of `align` frames.
 pub fn alloc_contiguous(count: usize, align: usize) -> Option<u64> {
+    alloc_contiguous_below(count, align, u64::MAX)
+}
+
+/// Like [`alloc_contiguous`], but the whole run lies below physical address
+/// `limit` (for devices that can only address the low 4 GiB).
+pub fn alloc_contiguous_below(count: usize, align: usize, limit: u64) -> Option<u64> {
     if count == 0 {
         return None;
     }
@@ -206,8 +212,9 @@ pub fn alloc_contiguous(count: usize, align: usize) -> Option<u64> {
     if p.free < count {
         return None;
     }
+    let end = p.frames.min((limit / PAGE_SIZE).min(usize::MAX as u64) as usize);
     let mut start = LOW_FRAMES.next_multiple_of(align);
-    while start + count <= p.frames {
+    while start + count <= end {
         match (start..start + count).find(|&f| p.is_used(f)) {
             None => {
                 for f in start..start + count {

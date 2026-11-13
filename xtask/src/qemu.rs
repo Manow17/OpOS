@@ -67,8 +67,25 @@ pub fn locate() -> Result<Qemu, String> {
     }
 }
 
+/// Where a disk image is attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    /// A port of the q35 chipset's AHCI controller.
+    Sata,
+    Nvme,
+    Virtio,
+}
+
+#[derive(Clone, Debug)]
+pub struct Disk {
+    pub path: PathBuf,
+    pub bus: Bus,
+}
+
 pub struct Machine {
-    pub iso: PathBuf,
+    /// Boot CD (None: boot from the first disk).
+    pub iso: Option<PathBuf>,
+    pub disks: Vec<Disk>,
     pub memory_mb: u32,
     pub cpus: u32,
     pub headless: bool,
@@ -88,7 +105,20 @@ impl Qemu {
         c.args(["-machine", "q35", "-cpu", "max", "-m", &format!("{}M", m.memory_mb), "-smp", &m.cpus.to_string()]);
         c.arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={}", self.firmware_code.display()));
         c.arg("-drive").arg(format!("if=pflash,format=raw,file={}", m.vars.display()));
-        c.arg("-cdrom").arg(&m.iso);
+        if let Some(iso) = &m.iso {
+            c.arg("-cdrom").arg(iso);
+        }
+        for (i, d) in m.disks.iter().enumerate() {
+            let boot = if m.iso.is_none() && i == 0 { ",bootindex=0" } else { "" };
+            c.arg("-drive").arg(format!("id=disk{i},file={},format=raw,if=none,cache=writeback", d.path.display()));
+            let device = match d.bus {
+                // The CD (if any) sits on ide.2; disks use the other ports.
+                Bus::Sata => format!("ide-hd,drive=disk{i},bus=ide.{}{boot}", [0, 1, 3, 4, 5][i % 5]),
+                Bus::Nvme => format!("nvme,drive=disk{i},serial=opos-nvme{i}{boot}"),
+                Bus::Virtio => format!("virtio-blk-pci,drive=disk{i},disable-legacy=on{boot}"),
+            };
+            c.arg("-device").arg(device);
+        }
         c.args(["-serial", "stdio", "-no-reboot"]);
         if let Ok(accel) = env::var("OPOS_ACCEL") {
             c.args(["-accel", &accel]);

@@ -41,6 +41,31 @@ pub const NOT_SUPPORTED: NtStatus = s(0xC000_00BB);
 pub const STACK_OVERFLOW: NtStatus = s(0xC000_00FD);
 pub const PROCESS_IS_TERMINATING: NtStatus = s(0xC000_010A);
 pub const COMMITMENT_LIMIT: NtStatus = s(0xC000_012D);
+pub const BUFFER_OVERFLOW: NtStatus = s(0x8000_0005);
+pub const NO_MORE_FILES: NtStatus = s(0x8000_0006);
+pub const INVALID_INFO_CLASS: NtStatus = s(0xC000_0003);
+pub const INFO_LENGTH_MISMATCH: NtStatus = s(0xC000_0004);
+pub const NO_SUCH_FILE: NtStatus = s(0xC000_000F);
+pub const INVALID_DEVICE_REQUEST: NtStatus = s(0xC000_0010);
+pub const END_OF_FILE: NtStatus = s(0xC000_0011);
+pub const ACCESS_DENIED: NtStatus = s(0xC000_0022);
+pub const BUFFER_TOO_SMALL: NtStatus = s(0xC000_0023);
+pub const OBJECT_NAME_INVALID: NtStatus = s(0xC000_0033);
+pub const OBJECT_NAME_COLLISION: NtStatus = s(0xC000_0035);
+pub const OBJECT_PATH_NOT_FOUND: NtStatus = s(0xC000_003A);
+pub const OBJECT_PATH_SYNTAX_BAD: NtStatus = s(0xC000_003B);
+pub const DISK_FULL: NtStatus = s(0xC000_007F);
+pub const FILE_IS_A_DIRECTORY: NtStatus = s(0xC000_00BA);
+pub const NOT_SAME_DEVICE: NtStatus = s(0xC000_00D4);
+pub const DIRECTORY_NOT_EMPTY: NtStatus = s(0xC000_0101);
+pub const FILE_CORRUPT_ERROR: NtStatus = s(0xC000_0102);
+pub const NOT_A_DIRECTORY: NtStatus = s(0xC000_0103);
+pub const NAME_TOO_LONG: NtStatus = s(0xC000_0106);
+pub const IO_DEVICE_ERROR: NtStatus = s(0xC000_0185);
+pub const SHARING_VIOLATION: NtStatus = s(0xC000_0043);
+pub const DELETE_PENDING: NtStatus = s(0xC000_0056);
+pub const MEDIA_WRITE_PROTECTED: NtStatus = s(0xC000_00A2);
+pub const CANNOT_DELETE: NtStatus = s(0xC000_0121);
 
 /// A readable name for log messages.
 pub fn name(status: NtStatus) -> &'static str {
@@ -64,6 +89,13 @@ pub fn name(status: NtStatus) -> &'static str {
         INVALID_IMAGE_FORMAT => "STATUS_INVALID_IMAGE_FORMAT",
         INSUFFICIENT_RESOURCES => "STATUS_INSUFFICIENT_RESOURCES",
         COMMITMENT_LIMIT => "STATUS_COMMITMENT_LIMIT",
+        OBJECT_NAME_NOT_FOUND => "STATUS_OBJECT_NAME_NOT_FOUND",
+        OBJECT_PATH_NOT_FOUND => "STATUS_OBJECT_PATH_NOT_FOUND",
+        OBJECT_NAME_COLLISION => "STATUS_OBJECT_NAME_COLLISION",
+        OBJECT_NAME_INVALID => "STATUS_OBJECT_NAME_INVALID",
+        ACCESS_DENIED => "STATUS_ACCESS_DENIED",
+        DISK_FULL => "STATUS_DISK_FULL",
+        END_OF_FILE => "STATUS_END_OF_FILE",
         PROCESS_IS_TERMINATING => "STATUS_PROCESS_IS_TERMINATING",
         _ => "NTSTATUS",
     }

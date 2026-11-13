@@ -29,6 +29,9 @@ pub struct BootData {
     pub uefi_revision: u32,
     pub initrd_phys: u64,
     pub initrd_size: u64,
+    pub loader_file: (u64, u64),
+    pub kernel_file: (u64, u64),
+    pub boot_partition_guid: [u8; 16],
 }
 
 impl BootData {
@@ -52,6 +55,9 @@ impl BootData {
         uefi_revision: 0,
         initrd_phys: 0,
         initrd_size: 0,
+        loader_file: (0, 0),
+        kernel_file: (0, 0),
+        boot_partition_guid: [0; 16],
     };
 
     pub fn regions(&self) -> &[MemoryRegion] {
@@ -110,6 +116,9 @@ pub unsafe fn capture(info: *const BootInfo, kernel_entry_tsc: u64) -> Result<()
     d.uefi_revision = info.uefi_revision;
     d.initrd_phys = info.initrd_phys;
     d.initrd_size = info.initrd_size;
+    d.loader_file = (info.loader_file_phys, info.loader_file_size);
+    d.kernel_file = (info.kernel_file_phys, info.kernel_file_size);
+    d.boot_partition_guid = info.boot_partition_guid;
     Ok(())
 }
 

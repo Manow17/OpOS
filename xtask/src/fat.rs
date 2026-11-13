@@ -394,3 +394,31 @@ mod tests {
         assert!(build_image(&[File { path: "A.TXT", data: b"1" }, File { path: "A.TXT", data: b"2" }], "T").is_err());
     }
 }
+
+#[cfg(test)]
+mod cross_check {
+    use super::*;
+
+    fn clock() -> u64 {
+        opos_storage::time::UNIX_EPOCH
+    }
+
+    /// The kernel's FAT driver reads what this writer produces.
+    #[test]
+    fn kernel_fat_driver_reads_the_esp_image() {
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let files = [File { path: "EFI/BOOT/BOOTX64.EFI", data: b"loader" }, File { path: "OPOS/KERNEL.ELF", data: &big }];
+        let img = build_image(&files, "OPOS-ESP").unwrap();
+        let disk = opos_storage::MemDisk::from_vec(img, 512);
+        let mut fs = opos_storage::fat::Fat::mount(disk, clock).unwrap();
+        assert_eq!(fs.label, "OPOS-ESP");
+        let n = fs.resolve("/efi/boot/bootx64.efi").unwrap();
+        let mut b = [0u8; 6];
+        fs.read(&n, 0, &mut b).unwrap();
+        assert_eq!(&b, b"loader");
+        let k = fs.resolve("/OPOS/KERNEL.ELF").unwrap();
+        let mut back = vec![0u8; big.len()];
+        assert_eq!(fs.read(&k, 0, &mut back).unwrap(), big.len());
+        assert!(back == big);
+    }
+}

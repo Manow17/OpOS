@@ -1,0 +1,1013 @@
+//! File system calls with NT semantics: NtCreateFile, NtReadFile,
+//! NtWriteFile, NtQueryInformationFile, NtSetInformationFile,
+//! NtQueryDirectoryFile and NtFlushBuffersFile.
+//!
+//! Paths are NT paths: `\??\C:\dir\file` (also `\DosDevices\` and
+//! `\GLOBAL??\`), or relative to the directory handle in
+//! OBJECT_ATTRIBUTES.RootDirectory. Names are separated by `\` only; empty
+//! names, `.` and `..` are invalid, as on NTFS. All I/O is synchronous; an
+//! event handle passed to read, write or a directory query is reset when
+//! the call starts and set when it completes. Completion routines (APCs)
+//! are not supported yet.
+
+use super::{SysResult, arg, object};
+use crate::fs::{self, Access, Disposition, Opened, Scan};
+use crate::mm::uaccess::{self, read, write};
+use crate::mm::{PAGE_SIZE, pmm};
+use crate::ntstatus::*;
+use crate::proc::Process;
+use crate::proc::event::Event;
+use crate::proc::handle::Object;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+use opos_storage::Error;
+
+// Access rights.
+const FILE_READ_DATA: u32 = 0x0001;
+const FILE_WRITE_DATA: u32 = 0x0002;
+const FILE_APPEND_DATA: u32 = 0x0004;
+const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+const DELETE: u32 = 0x0001_0000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const GENERIC_EXECUTE: u32 = 0x2000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
+
+// Create options.
+const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+/// Create options FileModeInformation reports.
+const MODE_OPTIONS: u32 = 0x0000_103E;
+
+const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+/// Bytes moved per copy between user memory and a file.
+const CHUNK: usize = 64 * 1024;
+/// Most bytes of directory entries returned by one query.
+const DIR_BUF_MAX: usize = 64 * 1024;
+/// Longest path accepted (in UTF-16 units).
+const MAX_PATH_UNITS: usize = 32_767;
+/// Longest directory-query pattern accepted (in characters).
+const MAX_PATTERN: usize = 1024;
+
+/// Maps storage errors to the NTSTATUS Windows uses for the same case.
+pub fn status_of(e: Error) -> NtStatus {
+    match e {
+        Error::NotFound => OBJECT_NAME_NOT_FOUND,
+        Error::PathNotFound => OBJECT_PATH_NOT_FOUND,
+        Error::AlreadyExists => OBJECT_NAME_COLLISION,
+        Error::NotADirectory => NOT_A_DIRECTORY,
+        Error::IsADirectory => FILE_IS_A_DIRECTORY,
+        Error::DirectoryNotEmpty => DIRECTORY_NOT_EMPTY,
+        Error::NoSpace => DISK_FULL,
+        Error::NameTooLong => NAME_TOO_LONG,
+        Error::InvalidName => OBJECT_NAME_INVALID,
+        Error::TooLarge => DISK_FULL,
+        Error::InvalidArgument => INVALID_PARAMETER,
+        Error::Unsupported => NOT_SUPPORTED,
+        Error::Io => IO_DEVICE_ERROR,
+        Error::Corrupt(_) => FILE_CORRUPT_ERROR,
+        Error::AccessDenied => ACCESS_DENIED,
+        Error::SharingViolation => SHARING_VIOLATION,
+        Error::DeletePending => DELETE_PENDING,
+        Error::CannotDelete => CANNOT_DELETE,
+        Error::NoMemory => INSUFFICIENT_RESOURCES,
+        Error::ReadOnly => MEDIA_WRITE_PROTECTED,
+    }
+}
+
+/// Expands generic rights into file rights.
+fn map_access(a: u32) -> u32 {
+    let mut m = a & !(GENERIC_ALL | GENERIC_EXECUTE | GENERIC_WRITE | GENERIC_READ | MAXIMUM_ALLOWED);
+    if a & (GENERIC_ALL | MAXIMUM_ALLOWED) != 0 {
+        m |= FILE_ALL_ACCESS;
+    }
+    if a & GENERIC_READ != 0 {
+        m |= FILE_READ_DATA | FILE_READ_ATTRIBUTES | 0x8 | SYNCHRONIZE;
+    }
+    if a & GENERIC_WRITE != 0 {
+        m |= FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | 0x10 | SYNCHRONIZE;
+    }
+    if a & GENERIC_EXECUTE != 0 {
+        m |= FILE_READ_ATTRIBUTES | 0x20 | SYNCHRONIZE;
+    }
+    m
+}
+
+/// Reads a UNICODE_STRING from user memory.
+fn read_unicode(us: u64) -> Result<String, NtStatus> {
+    let len = usize::from(read::<u16>(us)?);
+    let buf = read::<u64>(us + 8)?;
+    if len % 2 != 0 || len / 2 > MAX_PATH_UNITS {
+        return Err(OBJECT_NAME_INVALID);
+    }
+    read_utf16(buf, len / 2)
+}
+
+/// Kernel memory for a request: allocated fallibly, and refused when it
+/// would eat into the kernel's reserve (checked after allocating, so that
+/// callers racing each other cannot all pass the check first).
+fn buffer(len: usize) -> Result<Vec<u8>, NtStatus> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| INSUFFICIENT_RESOURCES)?;
+    if !pmm::user_headroom(len.div_ceil(PAGE_SIZE as usize) + 1) {
+        return Err(INSUFFICIENT_RESOURCES);
+    }
+    v.resize(len, 0);
+    Ok(v)
+}
+
+fn read_utf16(ptr: u64, units: usize) -> Result<String, NtStatus> {
+    let mut raw = buffer(units * 2)?;
+    uaccess::copy_from_user(&mut raw, ptr)?;
+    let mut out = String::new();
+    out.try_reserve_exact(units * 3).map_err(|_| INSUFFICIENT_RESOURCES)?;
+    for c in char::decode_utf16(raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]))) {
+        out.push(c.map_err(|_| OBJECT_NAME_INVALID)?);
+    }
+    Ok(out)
+}
+
+/// A directory-query pattern from a UNICODE_STRING, refused before it is
+/// decoded when it cannot be MAX_PATTERN characters or fewer.
+fn read_pattern(us: u64) -> Result<Vec<char>, NtStatus> {
+    let len = usize::from(read::<u16>(us)?);
+    if len % 2 != 0 || len / 2 > 2 * MAX_PATTERN {
+        return Err(OBJECT_NAME_INVALID);
+    }
+    let raw = read_utf16(read::<u64>(us + 8)?, len / 2)?;
+    prepare_pattern(if raw.is_empty() { "*" } else { &raw })
+}
+
+fn utf16(s: &str) -> Vec<u8> {
+    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// A single name: not empty, not `.` or `..`, at most 255 units, and none
+/// of the characters Windows does not allow.
+fn check_component(c: &str) -> Result<(), NtStatus> {
+    if c.is_empty() || c == "." || c == ".." || c.encode_utf16().count() > 255 {
+        return Err(OBJECT_NAME_INVALID);
+    }
+    if c.chars().any(|ch| (ch as u32) < 0x20 || "<>:\"|?*/\\".contains(ch)) {
+        return Err(OBJECT_NAME_INVALID);
+    }
+    Ok(())
+}
+
+/// Joins `base` and the `\`-separated names in `rest` (checking each) into
+/// a volume-relative path of at most MAX_PATH_UNITS units. Also says
+/// whether `rest` ended in `\`: then the target must be a directory.
+fn join_checked(base: &str, rest: &str) -> Result<(String, bool), NtStatus> {
+    let (rest, trailing) = match rest.strip_suffix('\\') {
+        Some("") => return Err(OBJECT_NAME_INVALID), // an empty name
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    if !rest.is_empty() {
+        for c in rest.split('\\') {
+            check_component(c)?;
+        }
+    }
+    let units = base.encode_utf16().count() + 1 + rest.encode_utf16().count();
+    if units > MAX_PATH_UNITS {
+        return Err(OBJECT_NAME_INVALID);
+    }
+    let mut out = String::new();
+    out.try_reserve_exact(base.len() + 1 + rest.len()).map_err(|_| INSUFFICIENT_RESOURCES)?;
+    out.push_str(base);
+    if !rest.is_empty() {
+        if !out.is_empty() {
+            out.push('\\');
+        }
+        out.push_str(rest);
+    }
+    Ok((out, trailing))
+}
+
+/// What an NT name refers to: a path on a volume, from its root or from an
+/// open file (OBJECT_ATTRIBUTES.RootDirectory), and whether it ended in `\`
+/// (a directory).
+struct Target {
+    vol: Arc<fs::Volume>,
+    root: Option<Arc<fs::File>>,
+    rel: String,
+    trailing: bool,
+}
+
+impl Target {
+    /// The path from the volume's root (for calls that work by path).
+    fn full_path(&self) -> Result<String, NtStatus> {
+        let Some(r) = &self.root else { return Ok(self.rel.clone()) };
+        let base = r.path();
+        if base.encode_utf16().count() + 1 + self.rel.encode_utf16().count() > MAX_PATH_UNITS {
+            return Err(OBJECT_NAME_INVALID);
+        }
+        let mut out = String::new();
+        out.try_reserve_exact(base.len() + 1 + self.rel.len()).map_err(|_| INSUFFICIENT_RESOURCES)?;
+        out.push_str(&base);
+        if !out.is_empty() && !self.rel.is_empty() {
+            out.push('\\');
+        }
+        out.push_str(&self.rel);
+        Ok(out)
+    }
+}
+
+/// Resolves an NT path, or one relative to handle `root`. An empty name
+/// relative to a handle names that handle's own file, as ReOpenFile uses
+/// it.
+fn resolve(p: &Arc<Process>, root: u64, name: &str) -> Result<Target, NtStatus> {
+    if root != 0 {
+        let Object::File(dir) = object(p, root)? else { return Err(OBJECT_TYPE_MISMATCH) };
+        if name.is_empty() {
+            return Ok(Target { vol: dir.volume.clone(), root: Some(dir), rel: String::new(), trailing: false });
+        }
+        if !dir.dir {
+            return Err(INVALID_PARAMETER);
+        }
+        if name.starts_with('\\') {
+            return Err(OBJECT_PATH_SYNTAX_BAD);
+        }
+        let (rel, trailing) = join_checked("", name)?;
+        return Ok(Target { vol: dir.volume.clone(), root: Some(dir), rel, trailing });
+    }
+    let rest = ["\\??\\", "\\DosDevices\\", "\\GLOBAL??\\"]
+        .iter()
+        .find_map(|pre| name.get(..pre.len()).filter(|h| h.eq_ignore_ascii_case(pre)).map(|_| &name[pre.len()..]))
+        .ok_or(OBJECT_PATH_SYNTAX_BAD)?;
+    let b = rest.as_bytes();
+    if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() || (b.len() > 2 && b[2] != b'\\') {
+        return Err(OBJECT_PATH_SYNTAX_BAD);
+    }
+    let vol = fs::volume(b[0] as char).ok_or(OBJECT_PATH_NOT_FOUND)?;
+    // Exactly one `\` after the drive is the root; any other is checked.
+    let after = &rest[2..];
+    let (rel, trailing) = join_checked("", after.strip_prefix('\\').unwrap_or(after))?;
+    Ok(Target { vol, root: None, rel, trailing })
+}
+
+/// Checks that an IO_STATUS_BLOCK can be written, before anything is done
+/// (as ProbeForWrite does), so a call never succeeds with its result lost.
+fn probe_iosb(iosb: u64) -> Result<(), NtStatus> {
+    let (s, i) = (read::<u64>(iosb)?, read::<u64>(iosb + 8)?);
+    write(iosb, s)?;
+    write(iosb + 8, i)
+}
+
+fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), NtStatus> {
+    write::<u64>(iosb, u64::from(status as u32))?;
+    write::<u64>(iosb + 8, info)
+}
+
+fn file_object(p: &Arc<Process>, h: u64) -> Result<Arc<fs::File>, NtStatus> {
+    match object(p, h)? {
+        Object::File(f) => Ok(f),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+fn require(f: &fs::File, rights: u32) -> Result<(), NtStatus> {
+    if f.access.load(Ordering::Relaxed) & rights == 0 { Err(ACCESS_DENIED) } else { Ok(()) }
+}
+
+/// The event of an I/O call (none for 0), reset as the call starts.
+fn io_event(p: &Arc<Process>, h: u64) -> Result<Option<Arc<Event>>, NtStatus> {
+    if h == 0 {
+        return Ok(None);
+    }
+    match object(p, h)? {
+        Object::Event(e) => {
+            e.reset();
+            Ok(Some(e))
+        }
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+fn signal(e: &Option<Arc<Event>>) {
+    if let Some(e) = e {
+        e.set();
+    }
+}
+
+/// Puts a new handle for `o` in the table. The object is released outside
+/// the table's lock if that fails.
+fn insert_handle(p: &Arc<Process>, o: Object) -> Result<u64, NtStatus> {
+    let r = p.handles.lock().insert(o);
+    r.map_err(|(s, o)| {
+        drop(o);
+        s
+    })
+}
+
+/// NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+/// AllocationSize, FileAttributes, ShareAccess, CreateDisposition,
+/// CreateOptions, EaBuffer, EaLength)
+pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (out, access, oa, iosb) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)?);
+    let (attributes, share, disposition, options) = (arg(f, 5)? as u32, arg(f, 6)? as u32, arg(f, 7)? as u32, arg(f, 8)? as u32);
+    write::<u64>(out, 0)?;
+    probe_iosb(iosb)?;
+    if read::<u32>(oa)? < 48 {
+        return Err(INVALID_PARAMETER);
+    }
+    if share & !fs::SHARE_ALL != 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let root = read::<u64>(oa + 8)?;
+    let name_ptr = read::<u64>(oa + 16)?;
+    if name_ptr == 0 {
+        return Err(OBJECT_NAME_INVALID);
+    }
+    let name = read_unicode(name_ptr)?;
+    let disp = match disposition {
+        0 => Disposition::Supersede,
+        1 => Disposition::Open,
+        2 => Disposition::Create,
+        3 => Disposition::OpenIf,
+        4 => Disposition::Overwrite,
+        5 => Disposition::OverwriteIf,
+        _ => return Err(INVALID_PARAMETER),
+    };
+    if options & FILE_DIRECTORY_FILE != 0 && options & FILE_NON_DIRECTORY_FILE != 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let want_dir = if options & FILE_DIRECTORY_FILE != 0 {
+        if !matches!(disp, Disposition::Open | Disposition::Create | Disposition::OpenIf) {
+            return Err(INVALID_PARAMETER);
+        }
+        Some(true)
+    } else if options & FILE_NON_DIRECTORY_FILE != 0 {
+        Some(false)
+    } else {
+        None
+    };
+    let rights = map_access(access);
+    let delete_on_close = options & FILE_DELETE_ON_CLOSE != 0;
+    if delete_on_close && rights & DELETE == 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    if delete_on_close && attributes & FILE_ATTRIBUTE_READONLY != 0 {
+        return Err(CANNOT_DELETE);
+    }
+    let t = resolve(p, root, &name)?;
+    let trailing = t.trailing;
+    // A name ending in `\` must be a directory.
+    let want_dir = match (trailing, want_dir) {
+        (true, Some(false)) => return Err(OBJECT_NAME_INVALID),
+        (true, _) => Some(true),
+        (false, w) => w,
+    };
+    let how = Access { rights, share, nt: true, max_allowed: access & MAXIMUM_ALLOWED != 0 };
+    // (The path the open file keeps is checked against the user budget
+    // inside, once its real length is known.)
+    let (file, opened) = fs::open_at(&t.vol, t.root.as_deref(), &t.rel, disp, want_dir, options & FILE_DIRECTORY_FILE != 0, how).map_err(|e| match e {
+        // A trailing `\` on something that is not a directory.
+        Error::NotADirectory if trailing => OBJECT_NAME_INVALID,
+        e => status_of(e),
+    })?;
+    file.mode.store(options & MODE_OPTIONS, Ordering::Relaxed);
+    if opened == Opened::Created && attributes & 0x27 != 0 {
+        let _ = file.set_basic(Some(attributes & 0x27), [None; 4]);
+    }
+    if delete_on_close {
+        // The checks FileDispositionInformation makes (root, read-only,
+        // a directory that is not empty), as Windows makes them here.
+        file.check_deletable(false).map_err(status_of)?;
+        file.delete_on_close.store(true, Ordering::Release);
+    }
+    let h = insert_handle(p, Object::File(file))?;
+    if let Err(e) = write(out, h) {
+        let o = p.handles.lock().remove(h);
+        drop(o);
+        return Err(e);
+    }
+    let info = match opened {
+        Opened::Superseded => 0,
+        Opened::Opened => 1,
+        Opened::Created => 2,
+        Opened::Overwritten => 3,
+    };
+    // The block was probed; if the caller unmapped it since, the handle
+    // stays valid, as on Windows.
+    let _ = io_status(iosb, SUCCESS, info);
+    Ok(SUCCESS)
+}
+
+/// The byte offset for a read or write: the given one, or the file
+/// position when it is NULL or FILE_USE_FILE_POINTER_POSITION. u64::MAX is
+/// FILE_WRITE_TO_END_OF_FILE.
+fn offset(ptr: u64) -> Result<Option<u64>, NtStatus> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    match read::<i64>(ptr)? {
+        -2 => Ok(None),
+        -1 => Ok(Some(u64::MAX)),
+        v if v < 0 => Err(INVALID_PARAMETER),
+        v => Ok(Some(v as u64)),
+    }
+}
+
+/// NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+/// Buffer, Length, ByteOffset, Key)
+pub fn read_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, event, apc, iosb, buf, len, off_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
+    let file = file_object(p, h)?;
+    probe_iosb(iosb)?;
+    if apc != 0 {
+        return Err(NOT_SUPPORTED);
+    }
+    let event = io_event(p, event)?;
+    if file.dir {
+        return Err(INVALID_DEVICE_REQUEST);
+    }
+    require(&file, FILE_READ_DATA)?;
+    if !uaccess::range_ok(buf, len as u64) {
+        return Err(ACCESS_VIOLATION);
+    }
+    let _io = file.io.lock();
+    let start = match offset(off_ptr)? {
+        Some(u64::MAX) => return Err(INVALID_PARAMETER),
+        Some(o) => o,
+        None => file.position.load(Ordering::Acquire),
+    };
+    let size = file.info().map_err(status_of)?.size;
+    if start >= size && len > 0 {
+        let _ = io_status(iosb, END_OF_FILE, 0);
+        signal(&event);
+        return Err(END_OF_FILE);
+    }
+    let mut chunk = buffer(CHUNK.min(len.max(1)))?;
+    let mut done = 0usize;
+    while done < len {
+        if crate::proc::current_killed() {
+            return Err(THREAD_IS_TERMINATING);
+        }
+        let want = (len - done).min(chunk.len());
+        let n = file.read(start + done as u64, &mut chunk[..want]).map_err(status_of)?;
+        if n == 0 {
+            break;
+        }
+        uaccess::copy_to_user(buf + done as u64, &chunk[..n])?;
+        done += n;
+        if n < want {
+            break;
+        }
+    }
+    file.position.store(start + done as u64, Ordering::Release);
+    // Done: a status block unmapped since the probe does not undo it.
+    let _ = io_status(iosb, SUCCESS, done as u64);
+    signal(&event);
+    Ok(SUCCESS)
+}
+
+/// NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
+/// Buffer, Length, ByteOffset, Key)
+pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, event, apc, iosb, buf, len, off_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
+    let file = file_object(p, h)?;
+    probe_iosb(iosb)?;
+    if apc != 0 {
+        return Err(NOT_SUPPORTED);
+    }
+    let event = io_event(p, event)?;
+    if file.dir {
+        return Err(INVALID_DEVICE_REQUEST);
+    }
+    let access = file.access.load(Ordering::Relaxed);
+    if access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
+        return Err(ACCESS_DENIED);
+    }
+    if !uaccess::range_ok(buf, len as u64) {
+        return Err(ACCESS_VIOLATION);
+    }
+    let _io = file.io.lock();
+    let explicit = offset(off_ptr)?;
+    let mut chunk = buffer(CHUNK.min(len.max(1)))?;
+    let fill = |c: &mut [u8], done: usize| {
+        if crate::proc::current_killed() {
+            return Err(THREAD_IS_TERMINATING);
+        }
+        uaccess::copy_from_user(c, buf + done as u64)
+    };
+    // Append-only handles always write at the end, as does
+    // FILE_WRITE_TO_END_OF_FILE; appends to one file never overlap.
+    let start = if access & FILE_WRITE_DATA == 0 || explicit == Some(u64::MAX) {
+        file.append(len, &mut chunk, fill, status_of)?
+    } else {
+        let start = explicit.unwrap_or_else(|| file.position.load(Ordering::Acquire));
+        let mut done = 0usize;
+        while done < len {
+            if crate::proc::current_killed() {
+                return Err(THREAD_IS_TERMINATING);
+            }
+            let n = (len - done).min(chunk.len());
+            uaccess::copy_from_user(&mut chunk[..n], buf + done as u64)?;
+            file.write(start + done as u64, &chunk[..n]).map_err(status_of)?;
+            done += n;
+        }
+        start
+    };
+    file.position.store(start + len as u64, Ordering::Release);
+    let _ = io_status(iosb, SUCCESS, len as u64);
+    signal(&event);
+    Ok(SUCCESS)
+}
+
+fn put_u32(b: &mut [u8], o: usize, v: u32) {
+    b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+}
+fn put_u64(b: &mut [u8], o: usize, v: u64) {
+    b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn attributes(i: &fs::Info) -> u32 {
+    let a = i.attributes | if i.dir { FILE_ATTRIBUTE_DIRECTORY } else { 0 };
+    if a == 0 { FILE_ATTRIBUTE_NORMAL } else { a }
+}
+
+/// FileBasicInformation (40 bytes).
+fn basic_info(i: &fs::Info) -> [u8; 40] {
+    let mut b = [0u8; 40];
+    put_u64(&mut b, 0, i.created);
+    put_u64(&mut b, 8, i.accessed);
+    put_u64(&mut b, 16, i.written);
+    put_u64(&mut b, 24, i.changed);
+    put_u32(&mut b, 32, attributes(i));
+    b
+}
+
+/// FileStandardInformation (24 bytes).
+fn standard_info(i: &fs::Info, file: &fs::File) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    put_u64(&mut b, 0, i.allocated);
+    put_u64(&mut b, 8, i.size);
+    put_u32(&mut b, 16, i.links);
+    b[20] = u8::from(file.delete_pending());
+    b[21] = u8::from(i.dir);
+    b
+}
+
+/// FileNameInformation's name: the path below the drive.
+fn name_info(file: &fs::File) -> Vec<u8> {
+    utf16(&alloc::format!("\\{}", file.path()))
+}
+
+/// NtQueryInformationFile(FileHandle, IoStatusBlock, FileInformation,
+/// Length, FileInformationClass)
+pub fn query_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, iosb, out, len, class) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)? as u32);
+    let file = file_object(p, h)?;
+    probe_iosb(iosb)?;
+    // The smallest buffer each class takes (a name at the end may be cut).
+    let fixed = match class {
+        4 => 40,
+        5 => 24,
+        6 | 9 | 14 | 35 => 8,
+        7 | 8 | 16 | 17 => 4,
+        18 => 104,
+        34 => 56,
+        // Classes Windows knows for queries that OpOS does not provide.
+        21 | 22 | 28 | 48 | 54 | 58 | 59 | 68 | 70 | 71 => return Err(INVALID_PARAMETER),
+        _ => return Err(INVALID_INFO_CLASS),
+    };
+    if len < fixed {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    // The classes that return attributes need the right to read them.
+    if matches!(class, 4 | 18 | 34 | 35) {
+        require(&file, FILE_READ_ATTRIBUTES)?;
+    }
+    let i = file.info().map_err(status_of)?;
+    let position = file.position.load(Ordering::Acquire);
+    let access = file.access.load(Ordering::Relaxed);
+    let mode = file.mode.load(Ordering::Relaxed);
+    let mut b: Vec<u8> = match class {
+        4 => basic_info(&i).to_vec(),
+        5 => standard_info(&i, &file).to_vec(),
+        6 => file.index().to_le_bytes().to_vec(),
+        7 => vec![0; 4], // FileEaInformation: no extended attributes
+        8 => access.to_le_bytes().to_vec(),
+        9 => {
+            let name = name_info(&file);
+            let mut b = (name.len() as u32).to_le_bytes().to_vec();
+            b.extend(name);
+            b
+        }
+        14 => position.to_le_bytes().to_vec(),
+        16 => mode.to_le_bytes().to_vec(),
+        17 => vec![0; 4], // FileAlignmentInformation: byte alignment
+        18 => {
+            // FileAllInformation: basic, standard, internal, EA, access,
+            // position, mode, alignment, name.
+            let name = name_info(&file);
+            let mut b = Vec::with_capacity(100 + name.len());
+            b.extend(basic_info(&i));
+            b.extend(standard_info(&i, &file));
+            b.extend(file.index().to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(access.to_le_bytes());
+            b.extend(position.to_le_bytes());
+            b.extend(mode.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend((name.len() as u32).to_le_bytes());
+            b.extend(name);
+            b
+        }
+        34 => {
+            // FileNetworkOpenInformation
+            let mut b = vec![0u8; 56];
+            b[..32].copy_from_slice(&basic_info(&i)[..32]);
+            put_u64(&mut b, 32, i.allocated);
+            put_u64(&mut b, 40, i.size);
+            put_u32(&mut b, 48, attributes(&i));
+            b
+        }
+        35 => {
+            // FileAttributeTagInformation
+            let mut b = vec![0u8; 8];
+            put_u32(&mut b, 0, attributes(&i));
+            b
+        }
+        _ => unreachable!(),
+    };
+    let mut status = SUCCESS;
+    if b.len() > len {
+        // Only a name can run past the buffer: as much of it as fits.
+        b.truncate(len & !1);
+        status = BUFFER_OVERFLOW;
+    } else if b.len() < fixed {
+        b.resize(fixed, 0);
+    }
+    uaccess::copy_to_user(out, &b)?;
+    io_status(iosb, status, b.len() as u64)?;
+    Ok(status)
+}
+
+/// NtSetInformationFile(FileHandle, IoStatusBlock, FileInformation, Length,
+/// FileInformationClass)
+pub fn set_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, iosb, info, len, class) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)? as u32);
+    let file = file_object(p, h)?;
+    probe_iosb(iosb)?;
+    let need = match class {
+        4 => 36,
+        10 | 65 => 20,
+        13 => 1,
+        64 => 4,
+        14 | 19 | 20 => 8,
+        // Classes Windows knows for setting that OpOS does not provide.
+        11 | 16 | 23 | 36 | 39 | 40 | 72 => return Err(INVALID_PARAMETER),
+        _ => return Err(INVALID_INFO_CLASS),
+    };
+    if len < need {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    match class {
+        4 => {
+            // FileBasicInformation: 0 leaves a time (or the attributes) as is.
+            require(&file, FILE_WRITE_ATTRIBUTES)?;
+            let t = |o: u64| -> Result<Option<u64>, NtStatus> {
+                let v = read::<i64>(info + o)?;
+                Ok((v > 0).then_some(v as u64))
+            };
+            let times = [t(0)?, t(8)?, t(16)?, t(24)?];
+            let attrs = read::<u32>(info + 32)?;
+            file.set_basic((attrs != 0).then_some(attrs & !FILE_ATTRIBUTE_NORMAL), times).map_err(status_of)?;
+        }
+        10 | 65 => {
+            // FileRenameInformation(Ex): ReplaceIfExists (a BOOLEAN, or
+            // flag 1 of the Ex form), RootDirectory, FileNameLength, name.
+            require(&file, DELETE)?;
+            let replace = if class == 10 { read::<u8>(info)? != 0 } else { read::<u32>(info)? & 1 != 0 };
+            let root = read::<u64>(info + 8)?;
+            let units = read::<u32>(info + 16)? as usize;
+            if units % 2 != 0 || units / 2 > MAX_PATH_UNITS || len < 20 + units {
+                return Err(INVALID_PARAMETER);
+            }
+            let name = read_utf16(info + 20, units / 2)?;
+            let (vol, rel, trailing) = if root == 0 && !name.contains('\\') {
+                // A bare name: rename within the same directory.
+                check_component(&name)?;
+                let path = file.path();
+                let parent = path.rsplit_once('\\').map_or("", |(d, _)| d);
+                let (rel, _) = join_checked(parent, &name)?;
+                (file.volume.clone(), rel, false)
+            } else {
+                let t = resolve(p, root, &name)?;
+                (t.vol.clone(), t.full_path()?, t.trailing)
+            };
+            if trailing || name.is_empty() {
+                return Err(OBJECT_NAME_INVALID);
+            }
+            if !Arc::ptr_eq(&vol, &file.volume) {
+                return Err(NOT_SAME_DEVICE);
+            }
+            file.rename(&rel, replace).map_err(|e| match e {
+                Error::NotFound => OBJECT_PATH_NOT_FOUND,
+                e => status_of(e),
+            })?;
+        }
+        13 | 64 => {
+            // FileDispositionInformation(Ex): mark or unmark for deletion.
+            // Ex flags: DELETE 1, POSIX_SEMANTICS 2, FORCE_IMAGE_SECTION_CHECK
+            // 4, ON_CLOSE 8 (this handle's delete-on-close instead of the
+            // file's mark), IGNORE_READONLY_ATTRIBUTE 0x10.
+            require(&file, DELETE)?;
+            let flags = if class == 13 { u32::from(read::<u8>(info)? != 0) } else { read::<u32>(info)? };
+            if flags & !0x1F != 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            let (delete, on_close, ignore_readonly) = (flags & 1 != 0, flags & 8 != 0, flags & 0x10 != 0);
+            if on_close {
+                if delete {
+                    file.check_deletable(ignore_readonly).map_err(status_of)?;
+                }
+                file.delete_ignore_readonly.store(delete && ignore_readonly, Ordering::Release);
+                file.delete_on_close.store(delete, Ordering::Release);
+            } else {
+                file.set_delete_pending(delete, ignore_readonly).map_err(status_of)?;
+            }
+        }
+        14 => {
+            let pos = read::<i64>(info)?;
+            if pos < 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            let _io = file.io.lock();
+            file.position.store(pos as u64, Ordering::Release);
+        }
+        19 => {
+            // FileAllocationInformation: shrinking below the end truncates.
+            require(&file, FILE_WRITE_DATA)?;
+            let size = read::<i64>(info)?;
+            if size < 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            if (size as u64) < file.info().map_err(status_of)?.size {
+                file.set_size(size as u64).map_err(status_of)?;
+            }
+        }
+        20 => {
+            // FileEndOfFileInformation
+            require(&file, FILE_WRITE_DATA)?;
+            if file.dir {
+                return Err(INVALID_PARAMETER);
+            }
+            let size = read::<i64>(info)?;
+            if size < 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            file.set_size(size as u64).map_err(status_of)?;
+        }
+        _ => unreachable!(),
+    }
+    let _ = io_status(iosb, SUCCESS, 0);
+    Ok(SUCCESS)
+}
+
+/// A directory-query pattern ready for [`matches`]: upper case, with runs
+/// of `*` collapsed. Too long a pattern is refused.
+pub fn prepare_pattern(s: &str) -> Result<Vec<char>, NtStatus> {
+    let mut out: Vec<char> = Vec::new();
+    for c in s.chars() {
+        if c == '*' && out.last() == Some(&'*') {
+            continue;
+        }
+        out.push(opos_storage::opfs::upcase(c));
+        if out.len() > MAX_PATTERN {
+            return Err(OBJECT_NAME_INVALID);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `name` matches `pattern` (from [`prepare_pattern`]) as
+/// FsRtlIsNameInExpression decides: `*` and `?`, and the DOS wildcards
+/// `<` (any characters but the name's last `.`), `>` (any one character, or
+/// none at a `.` or the end) and `"` (a `.`, or nothing at the end).
+/// Case-insensitive. The pattern runs as a set of positions, one name
+/// character at a time: O(pattern x name) steps and no recursion.
+pub fn matches(pattern: &[char], name: &str) -> bool {
+    let up = opos_storage::opfs::upcase;
+    let name: Vec<char> = name.chars().map(up).collect();
+    let last_dot = name.iter().rposition(|&c| c == '.');
+    let n = pattern.len();
+    let mut cur = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    cur[0] = true;
+    for k in 0..=name.len() {
+        let c = name.get(k).copied();
+        // Wildcards that may match nothing here let the next one start.
+        for i in 0..n {
+            if cur[i] {
+                let skip = match pattern[i] {
+                    '*' | '<' => true,
+                    '"' => c.is_none(),
+                    '>' => c.is_none() || c == Some('.'),
+                    _ => false,
+                };
+                if skip {
+                    cur[i + 1] = true;
+                }
+            }
+        }
+        let Some(c) = c else { break };
+        next.fill(false);
+        let mut any = false;
+        for i in 0..n {
+            if !cur[i] {
+                continue;
+            }
+            let to = match pattern[i] {
+                '*' => Some(i),
+                '<' => (last_dot != Some(k)).then_some(i),
+                '?' => Some(i + 1),
+                '>' => (c != '.').then_some(i + 1),
+                '"' => (c == '.').then_some(i + 1),
+                x => (x == c).then_some(i + 1),
+            };
+            if let Some(t) = to {
+                next[t] = true;
+                any = true;
+            }
+        }
+        if !any {
+            return false;
+        }
+        core::mem::swap(&mut cur, &mut next);
+    }
+    cur[n]
+}
+
+/// NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext,
+/// IoStatusBlock, FileInformation, Length, FileInformationClass,
+/// ReturnSingleEntry, FileName, RestartScan)
+pub fn query_directory(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, event, apc, iosb, out, len, class) =
+        (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)? as u32);
+    let (single, pattern_ptr, restart) = (arg(f, 8)? & 0xFF != 0, arg(f, 9)?, arg(f, 10)? & 0xFF != 0);
+    let file = file_object(p, h)?;
+    probe_iosb(iosb)?;
+    // FILE_LIST_DIRECTORY (the same bit as FILE_READ_DATA).
+    require(&file, FILE_READ_DATA)?;
+    if apc != 0 {
+        return Err(NOT_SUPPORTED);
+    }
+    let event = io_event(p, event)?;
+    if !file.dir {
+        return Err(INVALID_PARAMETER);
+    }
+    let name_off = match class {
+        1 => 64,  // FileDirectoryInformation
+        2 => 68,  // FileFullDirectoryInformation
+        3 => 94,  // FileBothDirectoryInformation
+        12 => 12, // FileNamesInformation
+        37 | 38 | 60 | 63 => return Err(INVALID_PARAMETER),
+        _ => return Err(INVALID_INFO_CLASS),
+    };
+    if len < name_off {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    if !uaccess::range_ok(out, len as u64) {
+        return Err(ACCESS_VIOLATION);
+    }
+    // At most DIR_BUF_MAX bytes per call; the caller asks again for more.
+    let room = len.min(DIR_BUF_MAX);
+    let mut buf: Vec<u8> = buffer(room)?;
+    buf.clear();
+    let dir_info = file.info().map_err(status_of)?;
+    let _io = file.io.lock();
+    // A new pattern is read before the old scan is touched, so a call that
+    // fails leaves the enumeration as it was.
+    let fresh = if restart || file.scan.lock().is_none() {
+        let pattern = if pattern_ptr != 0 { read_pattern(pattern_ptr)? } else { prepare_pattern("*")? };
+        Some(Scan { cookie: 0, pattern: pattern.into_iter().collect(), dots: if file.path().is_empty() { 0 } else { 2 }, returned: false })
+    } else {
+        None
+    };
+    let old = file.scan.lock().take();
+    let mut s = match (fresh, old) {
+        (Some(s), _) | (None, Some(s)) => s,
+        (None, None) => return Err(INVALID_PARAMETER),
+    };
+    let saved = (s.cookie, s.dots, s.returned);
+    let pattern: Vec<char> = s.pattern.chars().collect();
+    let mut last_entry: Option<usize> = None;
+    let mut status = SUCCESS;
+    let result = loop {
+        if crate::proc::current_killed() {
+            break Err(THREAD_IS_TERMINATING);
+        }
+        // The next candidate, without consuming it yet.
+        let (name, info, next) = if s.dots > 0 {
+            (String::from(if s.dots == 2 { "." } else { ".." }), dir_info.clone(), None)
+        } else {
+            match file.readdir(s.cookie) {
+                Ok(Some((e, next))) => (e.name, e.info, Some(next)),
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(status_of(e)),
+            }
+        };
+        let consume = |s: &mut Scan| match next {
+            Some(n) => s.cookie = n,
+            None => s.dots -= 1,
+        };
+        if !matches(&pattern, &name) {
+            consume(&mut s);
+            continue;
+        }
+        let name16 = utf16(&name);
+        let start = buf.len().next_multiple_of(8);
+        let size = name_off + name16.len();
+        if start + size > room {
+            if last_entry.is_none() {
+                // Not even one entry fits: report as much of it as does.
+                status = BUFFER_OVERFLOW;
+                buf.resize(room, 0);
+                write_dir_entry(&mut buf[..], name_off, &info, &name16[..(room - name_off) & !1], class, name16.len());
+            }
+            break Ok(());
+        }
+        buf.resize(start + size, 0);
+        if let Some(prev) = last_entry {
+            put_u32(&mut buf, prev, (start - prev) as u32);
+        }
+        write_dir_entry(&mut buf[start..], name_off, &info, &name16, class, name16.len());
+        last_entry = Some(start);
+        consume(&mut s);
+        s.returned = true;
+        if single {
+            break Ok(());
+        }
+    };
+    // Entries count as returned only once they reached the caller.
+    let put_back = |mut s: Scan, keep: bool| {
+        if !keep {
+            (s.cookie, s.dots, s.returned) = saved;
+        }
+        *file.scan.lock() = Some(s);
+    };
+    if let Err(e) = result {
+        put_back(s, false);
+        return Err(e);
+    }
+    if buf.is_empty() {
+        let st = if s.returned { NO_MORE_FILES } else { NO_SUCH_FILE };
+        s.returned = true;
+        put_back(s, true);
+        let _ = io_status(iosb, st, 0);
+        signal(&event);
+        return Err(st);
+    }
+    if let Err(e) = uaccess::copy_to_user(out, &buf) {
+        put_back(s, false);
+        return Err(e);
+    }
+    put_back(s, true);
+    let _ = io_status(iosb, status, buf.len() as u64);
+    signal(&event);
+    Ok(status)
+}
+
+fn write_dir_entry(b: &mut [u8], name_off: usize, i: &fs::Info, name16: &[u8], class: u32, full_len: usize) {
+    put_u32(b, 0, 0); // NextEntryOffset (set when another entry follows)
+    put_u32(b, 4, 0); // FileIndex
+    if class == 12 {
+        put_u32(b, 8, full_len as u32);
+    } else {
+        put_u64(b, 8, i.created);
+        put_u64(b, 16, i.accessed);
+        put_u64(b, 24, i.written);
+        put_u64(b, 32, i.changed);
+        put_u64(b, 40, i.size);
+        put_u64(b, 48, i.allocated);
+        put_u32(b, 56, attributes(i));
+        put_u32(b, 60, full_len as u32);
+        // EaSize (classes 2 and 3) and the short name (class 3) stay zero.
+    }
+    b[name_off..name_off + name16.len()].copy_from_slice(name16);
+}
+
+/// NtFlushBuffersFile(FileHandle, IoStatusBlock)
+pub fn flush(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, iosb) = (arg(f, 0)?, arg(f, 1)?);
+    let file = file_object(p, h)?;
+    probe_iosb(iosb)?;
+    require(&file, FILE_WRITE_DATA | FILE_APPEND_DATA)?;
+    file.volume.flush().map_err(status_of)?;
+    let _ = io_status(iosb, SUCCESS, 0);
+    Ok(SUCCESS)
+}

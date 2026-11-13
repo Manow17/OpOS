@@ -560,7 +560,8 @@ fn bad_parameters() -> Result<(), &'static str> {
 }
 
 fn unknown_syscalls() -> Result<(), &'static str> {
-    for n in [18u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
+    // 25 is the first number after the file services (18-24).
+    for n in [25u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
         // SAFETY: the kernel must reject unknown service numbers.
         ensure!(unsafe { opos_raw_syscall(n, 0, 0, 0) } == status::INVALID_SYSTEM_SERVICE, "unknown service accepted");
     }

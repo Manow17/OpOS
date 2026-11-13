@@ -45,12 +45,21 @@ process, and regression tests for every finding of the security review.
 DLLs and imports, structured exception handling (SEH), cross-process
 memory access. A page file needs storage (Phase 3) first.
 
-## Phase 3: storage
+## Phase 3: storage (done)
 
-PCI/PCIe enumeration, AHCI, NVMe, virtio-blk, block cache, VFS, OpFS (the
-project's own journaling filesystem), FAT32 for the EFI partition, installing
-to disk and booting from it.
-*Exit:* filesystem stress and crash-consistency tests in QEMU.
+PCI/PCIe enumeration with MSI/MSI-X, AHCI, NVMe and virtio-blk drivers,
+GPT, OpFS (the project's own journaling filesystem) with a block cache,
+FAT12/16/32 for EFI partitions, volumes with drive letters, NT-style file
+system calls, installing to disk and booting from it.
+*Exit:* 73 kernel self-tests (every controller type, volumes, concurrent
+file stress with remount, a user-mode file test on OpFS and FAT, programs
+started from disk); storage host tests with a model-based random test,
+crash simulation at hundreds of points (including torn sector writes),
+fault injection and crafted images; an install, boot-from-disk and
+power-cut test whose recovery is checked both on the host and in OpOS;
+regression tests for every finding of the security reviews.
+*Deferred:* booting from the ISO's CD drive (ATAPI), USB storage (xHCI,
+Phase 5), queue depths above one, a shared page cache, TRIM, RAID.
 
 ## Phase 4: Windows base
 

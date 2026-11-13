@@ -18,7 +18,12 @@ name = "opos-kernel"
 version = "0.1.0"
 dependencies = [
  "opos-bootinfo",
+ "opos-storage",
 ]
+
+[[package]]
+name = "opos-storage"
+version = "0.1.0"
 
 [[package]]
 name = "opos-user"
@@ -27,3 +32,6 @@ version = "0.1.0"
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "opos-storage",
+]

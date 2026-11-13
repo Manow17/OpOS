@@ -1,0 +1,10 @@
+[package]
+name = "opos-storage"
+description = "Disk formats shared by the OpOS kernel and its host tools: GPT, OpFS, FAT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

@@ -16,6 +16,7 @@ pub enum Object {
     Process(Arc<Process>),
     Thread(Arc<Thread>),
     Event(Arc<Event>),
+    File(Arc<crate::fs::File>),
 }
 
 /// A free slot links to the next free one, so freeing never allocates.
@@ -39,7 +40,10 @@ impl HandleTable {
         Self { slots: Vec::new(), free: None, used: 0 }
     }
 
-    pub fn insert(&mut self, object: Object) -> Result<u64, NtStatus> {
+    /// Adds `object` and returns its handle. On failure the object comes
+    /// back with the status, so the caller can release it after dropping
+    /// the table's lock (releasing a file can sleep on disk I/O).
+    pub fn insert(&mut self, object: Object) -> Result<u64, (NtStatus, Object)> {
         let i = match self.free {
             Some(i) => {
                 let Slot::Free(next) = self.slots[i] else { unreachable!("free list points at a used slot") };
@@ -51,15 +55,14 @@ impl HandleTable {
                     // Growing takes kernel heap: never the kernel's reserve,
                     // and failure is an error, not a panic.
                     let bytes = (self.slots.capacity() * 2).max(16) * size_of::<Slot>();
-                    if !pmm::user_headroom(bytes.div_ceil(PAGE_SIZE as usize) + 1) {
-                        return Err(INSUFFICIENT_RESOURCES);
+                    if !pmm::user_headroom(bytes.div_ceil(PAGE_SIZE as usize) + 1) || self.slots.try_reserve(1).is_err() {
+                        return Err((INSUFFICIENT_RESOURCES, object));
                     }
-                    self.slots.try_reserve(1).map_err(|_| INSUFFICIENT_RESOURCES)?;
                 }
                 self.slots.push(Slot::Free(None));
                 self.slots.len() - 1
             }
-            None => return Err(INSUFFICIENT_RESOURCES),
+            None => return Err((INSUFFICIENT_RESOURCES, object)),
         };
         self.slots[i] = Slot::Used(object);
         self.used += 1;

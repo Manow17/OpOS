@@ -80,3 +80,70 @@ pub fn busy_wait_us(us: u64) {
         core::hint::spin_loop();
     }
 }
+
+// ---------------------------------------------------------- wall clock ----
+
+/// FILETIME (100 ns since 1601, UTC) at TSC 0, from the CMOS clock.
+static BOOT_FILETIME: AtomicU64 = AtomicU64::new(0);
+
+fn cmos(reg: u8) -> u8 {
+    // SAFETY: the CMOS index/data ports; NMI stays enabled (bit 7 clear).
+    unsafe {
+        outb(0x70, reg & 0x7F);
+        inb(0x71)
+    }
+}
+
+/// Reads the real-time clock (assumed to run in UTC, as QEMU's does).
+/// Returns (year, month, day, hour, minute, second).
+fn read_rtc() -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let snapshot = || {
+        let deadline = rdtsc().saturating_add(us_to_ticks(10_000));
+        while cmos(0x0A) & 0x80 != 0 {
+            if rdtsc() > deadline {
+                break;
+            }
+        }
+        [cmos(0x00), cmos(0x02), cmos(0x04), cmos(0x07), cmos(0x08), cmos(0x09), cmos(0x32)]
+    };
+    // Read until two snapshots agree (an update may happen in between).
+    let mut a = snapshot();
+    for _ in 0..5 {
+        let b = snapshot();
+        if a == b {
+            break;
+        }
+        a = b;
+    }
+    let status_b = cmos(0x0B);
+    let bcd = status_b & 0x04 == 0;
+    let conv = |v: u8| if bcd { u32::from((v >> 4) * 10 + (v & 0xF)) } else { u32::from(v) };
+    let pm = a[2] & 0x80 != 0;
+    let mut hour = conv(a[2] & 0x7F);
+    if status_b & 0x02 == 0 {
+        hour = hour % 12 + if pm { 12 } else { 0 };
+    }
+    let century = match conv(a[6]) {
+        19..=21 => conv(a[6]),
+        _ => 20,
+    };
+    let year = i64::from(century * 100 + conv(a[5]));
+    let (month, day) = (conv(a[4]), conv(a[3]));
+    let (min, sec) = (conv(a[1]), conv(a[0]));
+    let valid = (1..=12).contains(&month) && (1..=31).contains(&day) && hour < 24 && min < 60 && sec < 61;
+    valid.then_some((year, month, day, hour, min, sec))
+}
+
+/// Captures the wall-clock time. Call once after [`init`].
+pub fn init_wall_clock() -> Option<(i64, u32, u32, u32, u32, u32)> {
+    let t = read_rtc()?;
+    let ft = opos_storage::time::filetime(t.0, t.1, t.2, t.3, t.4, t.5);
+    let elapsed = ticks_to_ns(rdtsc()) / 100;
+    BOOT_FILETIME.store(ft.saturating_sub(elapsed), Ordering::Relaxed);
+    Some(t)
+}
+
+/// The current time as a FILETIME.
+pub fn now_filetime() -> u64 {
+    BOOT_FILETIME.load(Ordering::Relaxed) + ticks_to_ns(rdtsc()) / 100
+}

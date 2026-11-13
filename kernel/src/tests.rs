@@ -117,6 +117,18 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("timed_waits_leave_no_timer_entries", timed_waits_leave_no_timer_entries),
     ("kernel_writes_to_image_pages_copy_first", kernel_writes_to_image_pages_copy_first),
     ("memory_exhaustion_kills_only_the_process", memory_exhaustion_kills_only_the_process),
+    // Phase 3: storage.
+    ("pci_devices_enumerated", pci_devices_enumerated),
+    ("device_interrupt_vectors_dispatch", device_interrupt_vectors_dispatch),
+    ("disks_read_write_flush", disks_read_write_flush),
+    ("volumes_partition_format_mount", volumes_partition_format_mount),
+    ("files_on_every_volume", files_on_every_volume),
+    ("parallel_file_stress_and_remount", parallel_file_stress_and_remount),
+    ("file_throughput", file_throughput),
+    ("user_file_syscalls", user_file_syscalls),
+    ("programs_run_from_disk", programs_run_from_disk),
+    ("fat_alias_paths_are_bounded", fat_alias_paths_are_bounded),
+    ("overlapping_partitions_are_not_mounted", overlapping_partitions_are_not_mounted),
 ];
 
 pub fn run_all() -> ! {
@@ -1469,6 +1481,377 @@ fn memory_exhaustion_kills_only_the_process() -> TestResult {
         nt::name(status),
         limit * PAGE_SIZE >> 20
     );
+    Ok(())
+}
+
+// ------------------------------------------------------------- storage ----
+
+use crate::drivers::{block, pci};
+
+fn pci_devices_enumerated() -> TestResult {
+    let all = pci::functions();
+    check!(!all.is_empty(), "no PCI functions found");
+    // q35: the host bridge at 00:00.0 and the ICH9 AHCI controller.
+    check!(all.iter().any(|f| f.class == 6 && f.subclass == 0), "no host bridge");
+    check!(!pci::find_class(1, 6).is_empty(), "no SATA controller");
+    let mut seen = Vec::new();
+    for f in &all {
+        check!(!seen.contains(&f.addr), "{} listed twice", f.addr);
+        seen.push(f.addr);
+        kprintln!("  {} {:04x}:{:04x} rev {:02x} {}", f.addr, f.vendor, f.device, f.revision, pci::class_name(f.class, f.subclass));
+    }
+    kprintln!("OPOS-METRIC pci_functions={} ecam={}", all.len(), pci::uses_ecam());
+    Ok(())
+}
+
+fn device_interrupt_vectors_dispatch() -> TestResult {
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    fn handler(context: usize) {
+        HITS.fetch_add(context as u64, Ordering::Relaxed);
+    }
+    let msg = crate::irq::allocate(handler, 3).ok_or("no free device vector")?;
+    check!((0x50..=0xEF).contains(&msg.vector), "vector {:#x} outside the device range", msg.vector);
+    check!(msg.data == u32::from(msg.vector) && msg.address & 0xFFF0_0000 == 0xFEE0_0000, "bad MSI message {msg:?}");
+    apic::send_ipi(apic::id(), msg.vector);
+    let t0 = time::now_us();
+    while HITS.load(Ordering::Relaxed) == 0 && time::now_us() - t0 < 1_000_000 {
+        core::hint::spin_loop();
+    }
+    check!(HITS.load(Ordering::Relaxed) == 3, "handler ran with {} instead of context 3", HITS.load(Ordering::Relaxed));
+    check!(crate::irq::count(msg.vector) == 1, "{} interrupts counted", crate::irq::count(msg.vector));
+    Ok(())
+}
+
+#[repr(C, align(4096))]
+struct PageBuf([u8; 4096]);
+
+fn disks_read_write_flush() -> TestResult {
+    let disks = block::disks();
+    if let Some(n) = fwcfg::value("opos.expect_disks") {
+        let n: usize = n.parse().map_err(|_| "bad opos.expect_disks")?;
+        check!(disks.len() == n, "{} disk(s) found, expected {n}", disks.len());
+    }
+    for (i, d) in disks.iter().enumerate() {
+        let ss = d.sector_size() as usize;
+        let name = d.describe();
+        // 192 KiB from a heap buffer: more than one command for every driver.
+        let len = 192 * 1024;
+        let lba = (1 << 20) / ss as u64;
+        let data: Vec<u8> = (0..len).map(|k| (k as u32).wrapping_mul(2_654_435_761).wrapping_add(i as u32 * 77) as u8).collect();
+        d.write(lba, &data).map_err(|e| format!("disk{i} ({name}): write: {e:?}"))?;
+        d.flush().map_err(|e| format!("disk{i} ({name}): flush: {e:?}"))?;
+        let mut back = vec![0u8; len];
+        d.read(lba, &mut back).map_err(|e| format!("disk{i} ({name}): read: {e:?}"))?;
+        check!(back == data, "disk{i} ({name}): data read back differs");
+        // One sector into a buffer on the kernel stack (outside the direct map).
+        let mut page = PageBuf([0; 4096]);
+        d.read(lba + 1, &mut page.0[..ss]).map_err(|e| format!("disk{i} ({name}): stack read: {e:?}"))?;
+        check!(page.0[..ss] == data[ss..2 * ss], "disk{i} ({name}): stack read differs");
+        // Requests past the end and partial sectors are refused.
+        check!(d.read(d.sectors(), &mut page.0[..ss]) == Err(block::IoError::OutOfRange), "disk{i}: read past the end accepted");
+        check!(d.write(lba, &page.0[..ss - 1]) == Err(block::IoError::Unaligned), "disk{i}: partial sector accepted");
+        // Throughput: 4 MiB in 128 KiB reads.
+        let mut chunk = vec![0u8; 128 * 1024];
+        let t0 = cpu::rdtsc();
+        for k in 0..32u64 {
+            d.read(k * chunk.len() as u64 / ss as u64, &mut chunk).map_err(|e| format!("disk{i}: read: {e:?}"))?;
+        }
+        let us = time::ticks_to_ns(cpu::rdtsc() - t0) / 1000;
+        kprintln!("OPOS-METRIC disk{i}_read_mib_s={} kind={:?}", (4u64 * 1_000_000) / us.max(1), name.split_whitespace().next().unwrap_or("?"));
+        // The file systems may pass buffers at any address (FAT writes
+        // sectors straight from a caller's data): KernelDisk bounces those
+        // the controllers cannot take, here 70 KiB from an odd address.
+        use opos_storage::Disk;
+        let mut kd = crate::fs::KernelDisk(d.clone());
+        let n = 140 * 512 / ss * ss;
+        kd.write(lba + 4, &data[1..1 + n]).map_err(|e| format!("disk{i} ({name}): unaligned write: {e:?}"))?;
+        let mut odd = vec![0u8; n + 3];
+        kd.read(lba + 4, &mut odd[3..]).map_err(|e| format!("disk{i} ({name}): unaligned read: {e:?}"))?;
+        check!(odd[3..] == data[1..1 + n], "disk{i} ({name}): unaligned data differs");
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------- file systems ----
+
+use crate::fs::{self as vfs, Disposition, FsKind};
+use opos_storage::{gpt, opfs};
+
+fn fsck_volume(v: &vfs::Volume) -> TestResult {
+    if let FsKind::Opfs(f) = &mut *v.fs.lock() {
+        let errors = f.fsck().map_err(|e| format!("fsck {}: {e:?}", v.name()))?;
+        check!(errors.is_empty(), "fsck {}: {}", v.name(), errors.join("; "));
+    }
+    Ok(())
+}
+
+fn volumes_partition_format_mount() -> TestResult {
+    let disks = block::disks();
+    for (i, d) in disks.iter().enumerate() {
+        let ss = u64::from(d.sector_size());
+        let mut seed = 0x5EED_0000 + i as u64;
+        let parts = [
+            gpt::NewPartition { type_guid: gpt::ESP, unique_guid: gpt::Guid::random(&mut seed), sectors: (40 << 20) / ss, name: "ESP" },
+            gpt::NewPartition { type_guid: gpt::BASIC_DATA, unique_guid: gpt::Guid::random(&mut seed), sectors: (40 << 20) / ss, name: "fat" },
+            gpt::NewPartition { type_guid: gpt::OPFS, unique_guid: gpt::Guid::random(&mut seed), sectors: 0, name: "data" },
+        ];
+        let laid = gpt::write(&mut vfs::KernelDisk(d.clone()), gpt::Guid::random(&mut seed), &parts).map_err(|e| format!("disk{i}: gpt: {e:?}"))?;
+        let part = |k: usize| opos_storage::Part { disk: vfs::KernelDisk(d.clone()), start: laid[k].first_lba, len: laid[k].sectors() };
+        for (k, label) in [(0, "TESTESP"), (1, "TESTFAT")] {
+            let mut fat = opos_storage::fat::Fat::format(part(k), label, i as u32, vfs::clock).map_err(|e| format!("disk{i}: fat: {e:?}"))?;
+            fat.put_file("/hello/WORLD.TXT", b"from the kernel").map_err(|e| format!("disk{i}: fat write: {e:?}"))?;
+            fat.unmount().map_err(|e| format!("disk{i}: {e:?}"))?;
+        }
+        let opts = opfs::FormatOptions { label: "TEST", uuid: parts[2].unique_guid.0, journal_blocks: 0, inodes: 0 };
+        opfs::Opfs::format(part(2), &opts, vfs::clock).and_then(|f| f.unmount()).map_err(|e| format!("disk{i}: opfs: {e:?}"))?;
+        let n = vfs::mount_disk(i);
+        check!(n == 3, "disk{i}: {n} volume(s) mounted, expected 3");
+    }
+    let vols = vfs::volumes();
+    check!(vols.len() == 3 * disks.len(), "{} volumes", vols.len());
+    // EFI system partitions get no drive letter; the others do.
+    for v in &vols {
+        let esp = v.label == "TESTESP";
+        check!(v.letter.is_none() == esp, "{}: letter {:?} for label {}", v.name(), v.letter, v.label);
+    }
+    for v in &vols {
+        kprintln!("  {}", vfs::describe(v));
+        fsck_volume(v)?;
+    }
+    Ok(())
+}
+
+fn opfs_volumes() -> Vec<Arc<vfs::Volume>> {
+    vfs::volumes().into_iter().filter(|v| matches!(&*v.fs.lock(), FsKind::Opfs(_))).collect()
+}
+
+fn files_on_every_volume() -> TestResult {
+    for v in vfs::volumes() {
+        let l = v.name();
+        let e = |what: &str, err: opos_storage::Error| format!("{l}: {what}: {err:?}");
+        let (_d, _) = vfs::open(&v, "\\t1", Disposition::Create, None, true).map_err(|x| e("mkdir", x))?;
+        let (f, opened) = vfs::open(&v, "\\t1\\Data File.bin", Disposition::Create, Some(false), false).map_err(|x| e("create", x))?;
+        check!(opened == vfs::Opened::Created);
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i ^ (i >> 9)) as u8).collect();
+        f.write(0, &data).map_err(|x| e("write", x))?;
+        let mut back = vec![0u8; data.len()];
+        check!(f.read(0, &mut back).map_err(|x| e("read", x))? == data.len());
+        check!(back == data, "{l}: data differs");
+        check!(f.info().map_err(|x| e("info", x))?.size == data.len() as u64);
+        // Open by another spelling (case-insensitive), rename, delete.
+        let (g, _) = vfs::open(&v, "\\T1\\data file.BIN", Disposition::Open, Some(false), false).map_err(|x| e("reopen", x))?;
+        drop(g);
+        f.rename("\\t1\\renamed.bin", false).map_err(|x| e("rename", x))?;
+        drop(f);
+        check!(vfs::open(&v, "\\t1\\Data File.bin", Disposition::Open, None, false).is_err(), "{l}: old name still opens");
+        let (h, _) = vfs::open(&v, "\\t1\\renamed.bin", Disposition::Overwrite, Some(false), false).map_err(|x| e("overwrite", x))?;
+        check!(h.info().map_err(|x| e("info", x))?.size == 0, "{l}: overwrite did not truncate");
+        drop(h);
+        check!(vfs::delete(&v, "\\t1") == Err(opos_storage::Error::DirectoryNotEmpty), "{l}: deleted a full directory");
+        vfs::delete(&v, "\\t1\\renamed.bin").map_err(|x| e("delete", x))?;
+        vfs::delete(&v, "\\t1").map_err(|x| e("rmdir", x))?;
+        // Delete-on-close.
+        let (t, _) = vfs::open(&v, "\\temp.tmp", Disposition::Create, Some(false), false).map_err(|x| e("create", x))?;
+        t.delete_on_close.store(true, Ordering::Release);
+        drop(t);
+        check!(vfs::open(&v, "\\temp.tmp", Disposition::Open, None, false).is_err(), "{l}: delete-on-close did not delete");
+        v.flush().map_err(|x| e("flush", x))?;
+        fsck_volume(&v)?;
+    }
+    // The file written on each ESP before mounting.
+    for v in vfs::volumes().iter().filter(|v| v.kind_name().starts_with("FAT")) {
+        let data = vfs::read_all(v, "\\HELLO\\world.txt").map_err(|e| format!("{}: {e:?}", v.name()))?;
+        check!(data == b"from the kernel", "{}: FAT file differs", v.name());
+    }
+    Ok(())
+}
+
+fn parallel_file_stress_and_remount() -> TestResult {
+    let vols = opfs_volumes();
+    check!(!vols.is_empty(), "no OpFS volume");
+    let failures = Arc::new(SpinLock::new(Vec::<String>::new()));
+    let mut workers = Vec::new();
+    for w in 0..8usize {
+        let v = vols[w % vols.len()].clone();
+        let failures = failures.clone();
+        workers.push(sched::spawn("fs-stress", move || {
+            let r = (|| -> Result<(), String> {
+                let dir = format!("\\stress{w}");
+                vfs::open(&v, &dir, Disposition::Create, None, true).map_err(|e| format!("mkdir: {e:?}"))?;
+                let mut x = 0x9E37_79B9u64 ^ w as u64;
+                for i in 0..40u64 {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let size = (x % 200_000) as usize;
+                    let name = format!("{dir}\\f{i}");
+                    let (f, _) = vfs::open(&v, &name, Disposition::Create, Some(false), false).map_err(|e| format!("{name}: {e:?}"))?;
+                    let data: Vec<u8> = (0..size).map(|k| (k as u64 ^ i ^ w as u64) as u8).collect();
+                    f.write(0, &data).map_err(|e| format!("{name}: write {e:?}"))?;
+                    let mut back = vec![0u8; size];
+                    f.read(0, &mut back).map_err(|e| format!("{name}: read {e:?}"))?;
+                    if back != data {
+                        return Err(format!("{name}: data differs"));
+                    }
+                    drop(f);
+                    if i % 2 == 1 {
+                        vfs::delete(&v, &format!("{dir}\\f{}", i - 1)).map_err(|e| format!("delete: {e:?}"))?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = r {
+                failures.lock().push(format!("worker {w}: {e}"));
+            }
+        }));
+    }
+    for t in &workers {
+        t.join();
+    }
+    let f = failures.lock().clone();
+    check!(f.is_empty(), "{}", f.join("; "));
+    for v in &vols {
+        v.flush().map_err(|e| format!("{e:?}"))?;
+        fsck_volume(v)?;
+    }
+    // Remount every disk and check what survived.
+    let disks: Vec<usize> = vols.iter().map(|v| v.disk).collect();
+    drop(vols);
+    for d in &disks {
+        check!(vfs::unmount_disk(*d), "disk{d} still in use");
+        check!(vfs::mount_disk(*d) == 3, "disk{d} did not remount");
+    }
+    let vols = opfs_volumes();
+    for w in 0..8usize {
+        let v = &vols[w % vols.len()];
+        for i in (1..40u64).step_by(2) {
+            let name = format!("\\stress{w}\\f{i}");
+            let data = vfs::read_all(v, &name).map_err(|e| format!("{}{name} after remount: {e:?}", v.name()))?;
+            check!(data.iter().enumerate().all(|(k, &b)| b == (k as u64 ^ i ^ w as u64) as u8), "{name} damaged after remount");
+        }
+    }
+    for v in &vols {
+        fsck_volume(v)?;
+    }
+    Ok(())
+}
+
+fn file_throughput() -> TestResult {
+    for v in opfs_volumes() {
+        let (f, _) = vfs::open(&v, "\\speed.bin", Disposition::OverwriteIf, Some(false), false).map_err(|e| format!("{e:?}"))?;
+        let chunk = vec![0x5Au8; 1 << 20];
+        let t0 = cpu::rdtsc();
+        for i in 0..16u64 {
+            f.write(i << 20, &chunk).map_err(|e| format!("{e:?}"))?;
+        }
+        v.flush().map_err(|e| format!("{e:?}"))?;
+        let wus = time::ticks_to_ns(cpu::rdtsc() - t0) / 1000;
+        let mut buf = vec![0u8; 1 << 20];
+        let t1 = cpu::rdtsc();
+        for i in 0..16u64 {
+            f.read(i << 20, &mut buf).map_err(|e| format!("{e:?}"))?;
+        }
+        let rus = time::ticks_to_ns(cpu::rdtsc() - t1) / 1000;
+        drop(f);
+        vfs::delete(&v, "\\speed.bin").map_err(|e| format!("{e:?}"))?;
+        kprintln!(
+            "OPOS-METRIC opfs_{}_write_mib_s={} read_mib_s={} disk{}",
+            v.letter.unwrap_or('_'),
+            16_000_000 / wus.max(1),
+            16_000_000 / rus.max(1),
+            v.disk
+        );
+    }
+    Ok(())
+}
+
+fn user_file_syscalls() -> TestResult {
+    // One OpFS and one FAT volume, twice each (the program cleans up).
+    let mut letters: Vec<char> = opfs_volumes().iter().filter_map(|v| v.letter).take(1).collect();
+    letters.extend(vfs::volumes().iter().filter(|v| v.kind_name().starts_with("FAT")).filter_map(|v| v.letter).take(1));
+    check!(letters.len() == 2, "need an OpFS and a FAT volume");
+    for l in letters {
+        for run in 0..2 {
+            let failures = run_user("ftest.exe", u64::from(l as u8), 60_000)?;
+            check!(failures == 0, "ftest.exe on {l}: (run {run}) {failures} check(s) failed");
+        }
+        fsck_volume(&vfs::volume(l).unwrap())?;
+    }
+    Ok(())
+}
+
+fn programs_run_from_disk() -> TestResult {
+    let v = opfs_volumes().into_iter().next().ok_or("no OpFS volume")?;
+    let hello = crate::initrd::find("hello.exe").ok_or("hello.exe missing")?.data;
+    let (f, _) = vfs::open(&v, r"\Programs", Disposition::OpenIf, None, true).map_err(|e| format!("{e:?}"))?;
+    drop(f);
+    let (f, _) = vfs::open(&v, r"\Programs\Hello From Disk.exe", Disposition::OverwriteIf, Some(false), false).map_err(|e| format!("{e:?}"))?;
+    f.write(0, hello).map_err(|e| format!("{e:?}"))?;
+    drop(f);
+    let l = v.letter.ok_or("the OpFS volume has no letter")?;
+    let path = format!(r"{l}:\Programs\hello from disk.EXE");
+    let status = run_user(&path, 0, 10_000)?;
+    check!(status == nt::SUCCESS, "{path} exited with {:#x}", status as u32);
+    check!(proc::spawn(&format!(r"{l}:\Programs\missing.exe"), 0).err() == Some(nt::OBJECT_NAME_NOT_FOUND), "missing program");
+    Ok(())
+}
+
+fn fat_alias_paths_are_bounded() -> TestResult {
+    // Directories with 255-character names, each reached by its 8.3 alias:
+    // the typed path stays short, the stored one grows 256 units a level
+    // and must stop at 32,767 units.
+    let v = vfs::volumes().into_iter().find(|v| v.letter.is_some() && v.kind_name().starts_with("FAT")).ok_or("no FAT volume")?;
+    let long = "a".repeat(255);
+    let alias = "AAAAAA~1";
+    let mut made = 0;
+    let stop = loop {
+        let path = format!("{}\\{long}", format!("\\{alias}").repeat(made));
+        match vfs::open(&v, &path, Disposition::Create, None, true) {
+            Ok(_) => made += 1,
+            Err(e) => break e,
+        }
+        check!(made <= 128, "a stored path of {} units was accepted", made * 256 - 1);
+    };
+    check!(stop == opos_storage::Error::InvalidName, "the deep create failed with {stop:?}");
+    // 128 levels of 255 units and 127 separators: exactly 32,767 units.
+    check!(made == 128, "{made} levels before the limit, expected 128");
+    // Clean up from the deepest level.
+    for k in (0..made).rev() {
+        let path = format!("{}\\{long}", format!("\\{alias}").repeat(k));
+        vfs::delete(&v, &path).map_err(|e| format!("deleting level {k}: {e:?}"))?;
+    }
+    Ok(())
+}
+
+fn overlapping_partitions_are_not_mounted() -> TestResult {
+    // The last disk gets a GPT with two FAT partitions over the same
+    // sectors: only the first is mounted, and its table memory is given
+    // back when the disk is unmounted.
+    let disks = block::disks();
+    let i = disks.len().checked_sub(1).ok_or("no disk")?;
+    let d = disks[i].clone();
+    check!(vfs::unmount_disk(i), "disk{i} still in use");
+    let before = vfs::fat_table_bytes();
+    let ss = u64::from(d.sector_size());
+    let mut seed = 0x0E1A_0000;
+    let parts = [gpt::NewPartition { type_guid: gpt::BASIC_DATA, unique_guid: gpt::Guid::random(&mut seed), sectors: (40 << 20) / ss, name: "a" }];
+    let laid = gpt::write(&mut vfs::KernelDisk(d.clone()), gpt::Guid::random(&mut seed), &parts).map_err(|e| format!("gpt: {e:?}"))?;
+    let part = || opos_storage::Part { disk: vfs::KernelDisk(d.clone()), start: laid[0].first_lba, len: laid[0].sectors() };
+    opos_storage::fat::Fat::format(part(), "OVERLAP", 7, vfs::clock).and_then(|f| f.unmount()).map_err(|e| format!("fat: {e:?}"))?;
+    // A second entry over the same sectors.
+    let mut second = laid[0].clone();
+    second.unique_guid = gpt::Guid::random(&mut seed);
+    second.name = String::from("b");
+    let both = [laid[0].clone(), second];
+    gpt::write_partitions(&mut vfs::KernelDisk(d.clone()), gpt::Guid::random(&mut seed), &both).map_err(|e| format!("gpt rewrite: {e:?}"))?;
+    let t = gpt::read(&mut vfs::KernelDisk(d.clone())).map_err(|e| format!("{e:?}"))?.ok_or("no GPT")?;
+    check!(t.partitions.len() == 2, "{} partitions", t.partitions.len());
+    let n = vfs::mount_disk(i);
+    check!(n == 1, "{n} volumes mounted from overlapping partitions");
+    let after = vfs::fat_table_bytes();
+    check!(after > before, "FAT table memory not counted");
+    check!(vfs::unmount_disk(i), "disk{i} still in use");
+    check!(vfs::fat_table_bytes() == before, "FAT table memory not given back: {} vs {before}", vfs::fat_table_bytes());
     Ok(())
 }
 

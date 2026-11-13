@@ -64,6 +64,15 @@ const HELP: &[(&str, &str)] = &[
     ("run NAME [ARG]", "start a program and wait for it"),
     ("ps", "list processes"),
     ("kill PID", "terminate a process"),
+    ("disks", "list disks and their partitions"),
+    ("vol", "list mounted volumes"),
+    ("dir PATH", "list a directory, e.g. dir C:\\"),
+    ("type PATH", "print the start of a file"),
+    ("fsck X:", "check an OpFS volume"),
+    ("sync", "write everything to disk"),
+    ("install DISK yes", "erase DISK (e.g. disk1) and install OpOS"),
+    ("stress X: N", "write N test files, syncing as it goes"),
+    ("verify X: K", "check the files of `stress` after a crash"),
     ("clear", "clear the screen"),
     ("reboot", "restart the machine"),
 ];
@@ -108,11 +117,265 @@ fn execute(cmd: &str) {
             None => kprintln!("usage: kill PID (see `ps`)"),
         },
         "reboot" => {
+            for v in crate::fs::volumes() {
+                let _ = v.flush();
+            }
             kprintln!("rebooting...");
             power::reboot();
         }
+        "disks" => disks(),
+        "vol" => {
+            for v in crate::fs::volumes() {
+                kprintln!("  {}", crate::fs::describe(&v));
+            }
+        }
+        "dir" => dir(args),
+        "type" => type_file(args),
+        "fsck" => fsck(args),
+        "sync" => {
+            for v in crate::fs::volumes() {
+                match v.flush() {
+                    Ok(()) => kprintln!("  {}: written", v.name()),
+                    Err(e) => kprintln!("  {}: {:?}", v.name(), e),
+                }
+            }
+        }
+        "install" => install(args),
+        "stress" => stress(args),
+        "verify" => verify(args),
         other => kprintln!("unknown command `{other}` (try `help`)"),
     }
+}
+
+fn disks() {
+    use opos_storage::gpt;
+    for (i, d) in crate::drivers::block::disks().iter().enumerate() {
+        let mib = d.sectors() * u64::from(d.sector_size()) >> 20;
+        kprintln!("  disk{i}: {}, {} MiB", d.describe(), mib);
+        match gpt::read(&mut crate::fs::KernelDisk(d.clone())) {
+            Ok(Some(t)) => {
+                for p in &t.partitions {
+                    let kind = match p.type_guid {
+                        g if g == gpt::ESP => "EFI system",
+                        g if g == gpt::OPFS => "OpFS",
+                        g if g == gpt::BASIC_DATA => "basic data",
+                        _ => "other",
+                    };
+                    kprintln!("    {:<10} {:>8} MiB  {:?}  {}", kind, p.sectors() * u64::from(d.sector_size()) >> 20, p.name, p.unique_guid);
+                }
+            }
+            Ok(None) => kprintln!("    no GPT"),
+            Err(e) => kprintln!("    partition table: {:?}", e),
+        }
+    }
+}
+
+fn dir(args: &str) {
+    let Some((vol, rel)) = crate::fs::parse_dos_path(args) else {
+        kprintln!("usage: dir X:\\PATH (see `vol`)");
+        return;
+    };
+    let f = match crate::fs::open(&vol, &rel, crate::fs::Disposition::Open, Some(true), false) {
+        Ok((f, _)) => f,
+        Err(e) => {
+            kprintln!("{args}: {e:?}");
+            return;
+        }
+    };
+    let (mut files, mut dirs, mut bytes) = (0, 0, 0);
+    let mut cookie = 0;
+    loop {
+        match f.readdir(cookie) {
+            Ok(Some((e, next))) => {
+                cookie = next;
+                if e.info.dir {
+                    dirs += 1;
+                    kprintln!("  {:<12} {}", "<DIR>", e.name);
+                } else {
+                    files += 1;
+                    bytes += e.info.size;
+                    kprintln!("  {:>12} {}", e.info.size, e.name);
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                kprintln!("  error: {e:?}");
+                break;
+            }
+        }
+    }
+    kprintln!("  {files} file(s), {bytes} bytes; {dirs} director(ies)");
+}
+
+fn type_file(args: &str) {
+    let Some((vol, rel)) = crate::fs::parse_dos_path(args) else {
+        kprintln!("usage: type X:\\PATH");
+        return;
+    };
+    match crate::fs::open(&vol, &rel, crate::fs::Disposition::Open, Some(false), false) {
+        Ok((f, _)) => {
+            let mut buf = [0u8; 4096];
+            match f.read(0, &mut buf) {
+                Ok(n) => kprintln!("{}", alloc::string::String::from_utf8_lossy(&buf[..n])),
+                Err(e) => kprintln!("{args}: {e:?}"),
+            }
+        }
+        Err(e) => kprintln!("{args}: {e:?}"),
+    }
+}
+
+fn fsck(args: &str) {
+    let Some(v) = args.chars().next().and_then(crate::fs::volume) else {
+        kprintln!("usage: fsck X:");
+        return;
+    };
+    match &mut *v.fs.lock() {
+        crate::fs::FsKind::Opfs(f) => match f.fsck() {
+            Ok(e) if e.is_empty() => kprintln!("  {}: clean", v.name()),
+            Ok(e) => {
+                for line in &e {
+                    kprintln!("  {line}");
+                }
+                kprintln!("  {}: {} problem(s)", v.name(), e.len());
+            }
+            Err(e) => kprintln!("  {}: {:?}", v.name(), e),
+        },
+        crate::fs::FsKind::Fat(_) => kprintln!("  {}: FAT volumes have no checker yet", v.name()),
+    }
+}
+
+fn install(args: &str) {
+    let mut a = args.split_whitespace();
+    let (disk, confirm) = (a.next(), a.next());
+    let Some(n) = disk.and_then(|d| d.strip_prefix("disk")).and_then(|d| d.parse::<usize>().ok()) else {
+        kprintln!("usage: install diskN yes   (see `disks`; everything on the disk is erased)");
+        return;
+    };
+    if confirm != Some("yes") {
+        kprintln!("this erases everything on disk{n}; type `install disk{n} yes` to go ahead");
+        return;
+    }
+    kprintln!("installing OpOS on disk{n}...");
+    match crate::fs::install::install(n) {
+        Ok(r) => {
+            kprintln!("installed: {} boot program(s), {} KiB copied", r.programs, r.bytes_copied >> 10);
+            kprintln!("  EFI system partition {}", r.esp);
+            kprintln!("  OpOS partition       {}", r.system);
+            kprintln!("OPOS-INSTALLED disk{n}");
+        }
+        Err(e) => kprintln!("install failed: {e}"),
+    }
+}
+
+// The files of `stress`: file k has a size and contents that depend only
+// on k, so a check after a crash knows exactly what each should hold.
+fn stress_size(k: u64) -> u64 {
+    4096 * ((k * 37) % 300) + (k * 13) % 4096
+}
+
+fn stress_byte(k: u64, o: u64) -> u8 {
+    (o.wrapping_mul(31) ^ k.wrapping_mul(7) ^ (o >> 12)) as u8
+}
+
+fn stress_args(args: &str) -> Option<(alloc::sync::Arc<crate::fs::Volume>, u64)> {
+    let mut a = args.split_whitespace();
+    let v = a.next()?.chars().next().and_then(crate::fs::volume)?;
+    Some((v, a.next()?.parse().ok()?))
+}
+
+fn stress(args: &str) {
+    use crate::fs::{Disposition, open};
+    let Some((v, n)) = stress_args(args) else {
+        kprintln!("usage: stress X: COUNT");
+        return;
+    };
+    if let Err(e) = open(&v, "\\stress", Disposition::OpenIf, Some(true), true) {
+        kprintln!("stress: {e:?}");
+        return;
+    }
+    for k in 0..n {
+        let name = alloc::format!("\\stress\\f{k}");
+        let size = stress_size(k);
+        let r = open(&v, &name, Disposition::OverwriteIf, Some(false), false).and_then(|(f, _)| {
+            let mut chunk = alloc::vec![0u8; 64 * 1024];
+            let mut o = 0;
+            while o < size {
+                let n = (size - o).min(chunk.len() as u64) as usize;
+                for (i, b) in chunk[..n].iter_mut().enumerate() {
+                    *b = stress_byte(k, o + i as u64);
+                }
+                f.write(o, &chunk[..n])?;
+                o += n as u64;
+            }
+            Ok(())
+        });
+        if let Err(e) = r {
+            kprintln!("stress: {name}: {e:?}");
+            return;
+        }
+        if k % 5 == 4 {
+            match v.flush() {
+                Ok(()) => kprintln!("OPOS-SYNCED {k}"),
+                Err(e) => {
+                    kprintln!("stress: sync: {e:?}");
+                    return;
+                }
+            }
+        }
+    }
+    kprintln!("OPOS-STRESS-DONE {n}");
+}
+
+fn verify(args: &str) {
+    use crate::fs::{Disposition, open};
+    let Some((v, synced)) = stress_args(args) else {
+        kprintln!("usage: verify X: LAST-SYNCED");
+        return;
+    };
+    let (mut complete, mut partial, mut bad) = (0u64, 0u64, 0u64);
+    let mut k = 0;
+    loop {
+        let name = alloc::format!("\\stress\\f{k}");
+        let f = match open(&v, &name, Disposition::Open, Some(false), false) {
+            Ok((f, _)) => f,
+            Err(_) if k > synced => break,
+            Err(e) => {
+                kprintln!("verify: synced file {name} is missing: {e:?}");
+                bad += 1;
+                k += 1;
+                continue;
+            }
+        };
+        let size = f.info().map(|i| i.size).unwrap_or(u64::MAX);
+        let want = stress_size(k);
+        // Every file holds a prefix of its contents; synced ones are whole.
+        let mut ok = size <= want && (k > synced || size == want);
+        let mut buf = alloc::vec![0u8; 64 * 1024];
+        let mut o = 0;
+        while ok && o < size {
+            let n = (size - o).min(buf.len() as u64) as usize;
+            match f.read(o, &mut buf[..n]) {
+                Ok(m) if m == n => ok = buf[..n].iter().enumerate().all(|(i, &b)| b == stress_byte(k, o + i as u64)),
+                _ => ok = false,
+            }
+            o += n as u64;
+        }
+        if !ok {
+            kprintln!("verify: {name}: size {size} (should be {want}) or contents wrong");
+            bad += 1;
+        } else if size == want {
+            complete += 1;
+        } else {
+            partial += 1;
+        }
+        k += 1;
+    }
+    let clean = match &mut *v.fs.lock() {
+        crate::fs::FsKind::Opfs(f) => f.fsck().map(|e| e.is_empty()).unwrap_or(false),
+        crate::fs::FsKind::Fat(_) => true,
+    };
+    let verdict = if bad == 0 && clean { "ok" } else { "FAILED" };
+    kprintln!("OPOS-VERIFY {verdict} complete={complete} partial={partial} bad={bad} fsck={}", if clean { "clean" } else { "errors" });
 }
 
 fn run_program(args: &str) {

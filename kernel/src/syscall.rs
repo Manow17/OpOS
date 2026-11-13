@@ -5,6 +5,8 @@
 //!
 //! The numbers must match user/src/lib.rs.
 
+mod file;
+
 use crate::arch::idt::InterruptFrame;
 use crate::mm::aspace::Kind;
 use crate::mm::uaccess::{self, read, write};
@@ -35,6 +37,19 @@ pub const OP_DEBUG_PRINT: u32 = 14;
 pub const NT_GET_CURRENT_PROCESSOR_NUMBER: u32 = 15;
 pub const OP_CREATE_PROCESS: u32 = 16;
 pub const OP_QUERY_EXIT_STATUS: u32 = 17;
+pub const NT_CREATE_FILE: u32 = 18;
+pub const NT_READ_FILE: u32 = 19;
+pub const NT_WRITE_FILE: u32 = 20;
+pub const NT_QUERY_INFORMATION_FILE: u32 = 21;
+pub const NT_SET_INFORMATION_FILE: u32 = 22;
+pub const NT_QUERY_DIRECTORY_FILE: u32 = 23;
+pub const NT_FLUSH_BUFFERS_FILE: u32 = 24;
+
+/// The NTSTATUS for a storage error (used where files are read for the
+/// kernel's own purposes, e.g. loading a program).
+pub fn file_status(e: opos_storage::Error) -> NtStatus {
+    file::status_of(e)
+}
 
 const CURRENT_PROCESS: u64 = u64::MAX; // -1
 const CURRENT_THREAD: u64 = u64::MAX - 1; // -2
@@ -102,6 +117,13 @@ fn dispatch(f: &mut InterruptFrame) -> NtStatus {
         NT_GET_CURRENT_PROCESSOR_NUMBER => Ok(sched::cpu_index() as NtStatus),
         OP_CREATE_PROCESS => create_process(f, &p),
         OP_QUERY_EXIT_STATUS => query_exit_status(f, &p),
+        NT_CREATE_FILE => file::create(f, &p),
+        NT_READ_FILE => file::read_file(f, &p),
+        NT_WRITE_FILE => file::write_file(f, &p),
+        NT_QUERY_INFORMATION_FILE => file::query_info(f, &p),
+        NT_SET_INFORMATION_FILE => file::set_info(f, &p),
+        NT_QUERY_DIRECTORY_FILE => file::query_directory(f, &p),
+        NT_FLUSH_BUFFERS_FILE => file::flush(f, &p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     };
     result.unwrap_or_else(|e| e)
@@ -229,7 +251,11 @@ fn create_event(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         return Err(INSUFFICIENT_RESOURCES);
     }
     let e = Arc::new(Event::new(event_type == 0, initial));
-    let h = p.handles.lock().insert(Object::Event(e))?;
+    let r = p.handles.lock().insert(Object::Event(e));
+    let h = r.map_err(|(s, o)| {
+        drop(o);
+        s
+    })?;
     if let Err(e) = write(out, h) {
         let o = p.handles.lock().remove(h);
         drop(o);
@@ -257,6 +283,7 @@ fn wait(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         Object::Event(e) => e.waiters.wait_timeout(|| e.try_acquire(), deadline, killed),
         Object::Thread(t) => t.exit_queue().wait_timeout(|| t.state() == State::Dead, deadline, killed),
         Object::Process(q) => q.exit_waiters.wait_timeout(|| q.has_exited(), deadline, killed),
+        Object::File(_) => return Err(OBJECT_TYPE_MISMATCH),
     };
     match r {
         WaitResult::Satisfied => Ok(SUCCESS),
@@ -272,14 +299,22 @@ fn create_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     }
     write::<u64>(out, 0)?;
     let t = proc::create_thread(p, start, arg1, arg2, stack)?;
-    let h = match p.handles.lock().insert(Object::Thread(t.clone())) {
+    let r = p.handles.lock().insert(Object::Thread(t.clone()));
+    let h = match r {
         Ok(h) => h,
-        Err(e) => {
+        Err((e, o)) => {
+            drop(o);
             proc::kill_thread(&t, e);
             return Err(e);
         }
     };
-    write(out, h)?;
+    if let Err(e) = write(out, h) {
+        // The caller never gets the handle: the thread must not run on.
+        let o = p.handles.lock().remove(h);
+        drop(o);
+        proc::kill_thread(&t, e);
+        return Err(e);
+    }
     Ok(SUCCESS)
 }
 
@@ -323,10 +358,10 @@ fn debug_print(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 
 fn create_process(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (out, name_ptr, name_len, start_arg) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
-    if name_len == 0 || name_len > 64 {
+    if name_len == 0 || name_len > 260 {
         return Err(INVALID_PARAMETER);
     }
-    let mut name = [0u8; 64];
+    let mut name = [0u8; 260];
     uaccess::copy_from_user(&mut name[..name_len as usize], name_ptr)?;
     let name = core::str::from_utf8(&name[..name_len as usize]).map_err(|_| INVALID_PARAMETER)?;
     write::<u64>(out, 0)?;
@@ -334,10 +369,17 @@ fn create_process(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let inserted = p.handles.lock().insert(Object::Process(child.clone()));
     match inserted {
         Ok(h) => {
-            write(out, h)?;
+            if let Err(e) = write(out, h) {
+                // The caller never gets the handle: do not leave it running.
+                let o = p.handles.lock().remove(h);
+                drop(o);
+                proc::terminate(&child, e);
+                return Err(e);
+            }
             Ok(SUCCESS)
         }
-        Err(e) => {
+        Err((e, o)) => {
+            drop(o);
             // Nobody could ever wait for or stop it: do not leave it running.
             proc::terminate(&child, e);
             Err(e)
@@ -350,7 +392,7 @@ fn query_exit_status(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let status = match object(p, h)? {
         Object::Thread(t) => t.user.as_ref().map_or(STILL_ACTIVE, |u| u.exit_status()),
         Object::Process(q) => q.exit_status(),
-        Object::Event(_) => return Err(OBJECT_TYPE_MISMATCH),
+        Object::Event(_) | Object::File(_) => return Err(OBJECT_TYPE_MISMATCH),
     };
     write(out, status)?;
     Ok(SUCCESS)

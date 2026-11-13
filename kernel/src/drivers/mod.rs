@@ -1,3 +1,10 @@
 //! Device drivers.
 
+pub mod ahci;
+pub mod block;
+pub mod dma;
+pub mod nvme;
+pub mod pci;
 pub mod ps2;
+pub mod storage;
+pub mod virtio_blk;

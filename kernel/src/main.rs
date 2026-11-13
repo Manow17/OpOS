@@ -13,9 +13,11 @@ mod boot;
 mod console;
 mod drivers;
 mod font;
+mod fs;
 mod fwcfg;
 mod initrd;
 mod input;
+mod irq;
 mod mm;
 mod ntstatus;
 mod panic;
@@ -38,7 +40,7 @@ use core::sync::atomic::Ordering;
 use opos_bootinfo::BootInfo;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PHASE: &str = "Phase 2: user mode";
+pub const PHASE: &str = "Phase 3: storage";
 
 /// Entry point, jumped to by the OpOS UEFI loader (see `opos_bootinfo`).
 #[unsafe(no_mangle)]
@@ -76,7 +78,14 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     );
 
     let tsc_hz = time::init();
-    kok!("Time: TSC calibrated at {}.{:02} MHz", tsc_hz / 1_000_000, (tsc_hz / 10_000) % 100);
+    match time::init_wall_clock() {
+        Some((y, mo, d, h, mi, s)) => kok!(
+            "Time: TSC calibrated at {}.{:02} MHz, clock {y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02} UTC",
+            tsc_hz / 1_000_000,
+            (tsc_hz / 10_000) % 100
+        ),
+        None => kok!("Time: TSC calibrated at {}.{:02} MHz (no real-time clock)", tsc_hz / 1_000_000, (tsc_hz / 10_000) % 100),
+    }
 
     let acpi = match acpi::init(bd.rsdp) {
         Ok(info) => {
@@ -141,6 +150,22 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     kok!("Input: serial COM1{}", if keyboard { ", PS/2 keyboard" } else { " (no PS/2 controller)" });
 
     cpu::enable_interrupts();
+
+    // PCI devices and storage: drivers sleep while commands run, so this
+    // comes after interrupts are on.
+    let functions = drivers::pci::init();
+    kok!(
+        "PCI: {} function(s), configuration through {}",
+        functions,
+        if drivers::pci::uses_ecam() { "ECAM (MCFG)" } else { "I/O ports" }
+    );
+    let disks = drivers::storage::init();
+    let volumes = fs::mount_all();
+    kok!("Storage: {} disk(s), {} volume(s)", disks, volumes);
+    for v in fs::volumes() {
+        kprintln!("  {}", fs::describe(&v));
+    }
+
     print_summary();
     kprintln!("OPOS-READY");
 
@@ -178,6 +203,12 @@ fn print_summary() {
         bd.uefi_revision >> 16,
         (bd.uefi_revision & 0xFFFF) / 10
     );
+    let boot = opos_storage::gpt::Guid(bd.boot_partition_guid);
+    if boot.is_zero() {
+        kprintln!("  Booted    from a CD or an unpartitioned device");
+    } else {
+        kprintln!("  Booted    from GPT partition {boot}");
+    }
     let pmm = mm::pmm::stats();
     kprintln!(
         "  Kernel    {} KiB image, {} KiB of RAM in use after boot",

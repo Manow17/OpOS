@@ -93,6 +93,11 @@ pub fn info() -> Option<&'static AcpiInfo> {
     unsafe { (*INFO.get()).as_ref() }
 }
 
+/// The bytes of a table found by [`AcpiInfo::find`].
+pub fn table_bytes(t: &TableRef) -> &'static [u8] {
+    bytes(t.phys, u64::from(t.len))
+}
+
 /// True if the firmware tables were built by QEMU.
 pub fn is_qemu() -> bool {
     info().is_some_and(|i| &i.oem_id == b"BOCHS ")

@@ -1,6 +1,7 @@
 //! OpOS build tool. Run `cargo xtask help`.
 
 mod fat;
+mod image_check;
 mod initrd;
 mod iso;
 mod qemu;
@@ -24,6 +25,9 @@ commands:
       --mem MB     memory in MiB (default 512)
       --cmdline S  kernel command line, e.g. \"opos.test\"
       --headless   no window
+      --disk F[:bus]  attach disk image F (created at 2 GiB if missing);
+                   bus is nvme (default), sata or virtio; repeatable
+      --from-disk  boot from the first disk instead of the ISO
   help             show this text
 
 environment:
@@ -86,7 +90,7 @@ struct Binaries {
 }
 
 /// User programs packed into the initrd.
-const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin"];
+const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User programs are freestanding Windows-format executables: no CRT, no
 /// imports, our own entry point, linked with Rust's bundled lld.
@@ -177,6 +181,11 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("host unit tests failed".into());
     }
+    step("Storage tests on the host (GPT, FAT, OpFS model and crash-consistency tests)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-storage"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("storage tests failed".into());
+    }
 
     let iso = make_iso()?;
     let q = qemu::locate()?;
@@ -184,14 +193,17 @@ fn test() -> Result<(), String> {
     let mut report = String::new();
     let secs = Duration::from_secs;
 
-    // 1. In-kernel self-tests on the shipped image.
-    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG)"));
+    // 1. In-kernel self-tests on the shipped image, with a blank disk on
+    // each kind of controller.
+    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks)"));
+    let disks = test_disks(&dir, "test")?;
     let cmd = q.command(&qemu::Machine {
-        iso: iso.clone(),
+        iso: Some(iso.clone()),
+        disks: disks.clone(),
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.expect_cpus={TEST_CPUS}")),
+        cmdline: Some(format!("opos.test opos.expect_cpus={TEST_CPUS} opos.expect_disks={}", disks.len())),
         debug_exit: true,
         monitor_port: None,
         vars: dir.join("test-vars.fd"),
@@ -223,7 +235,8 @@ fn test() -> Result<(), String> {
     // 2. Normal boot: time to OPOS-READY.
     step("Normal boot in QEMU (boot-time measurement)");
     let cmd = q.command(&qemu::Machine {
-        iso: iso.clone(),
+        iso: Some(iso.clone()),
+        disks: Vec::new(),
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
@@ -255,7 +268,8 @@ fn test() -> Result<(), String> {
     step("Interactive shell: serial input, PS/2 keyboard, idle measurement, reboot");
     let port = qemu::free_port()?;
     let cmd = q.command(&qemu::Machine {
-        iso,
+        iso: Some(iso.clone()),
+        disks: Vec::new(),
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
@@ -274,10 +288,30 @@ fn test() -> Result<(), String> {
         format!("{e} (log: {}){qemu}", dir.join("shell-serial.log").display())
     })?;
 
+    // 4. Install to a disk, boot from it, cut the power while it writes,
+    // and check the recovery both on the host and in OpOS.
+    step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
+    install_and_crash(&q, &iso, &dir, &mut report)?;
+
     write(&dir.join("test-report.txt"), report.as_bytes())?;
     step("All tests passed");
     print!("{report}");
     Ok(())
+}
+
+/// Size of each blank test disk.
+const TEST_DISK_MB: u64 = 256;
+
+/// Fresh, zero-filled disk images, one per controller type.
+fn test_disks(dir: &Path, prefix: &str) -> Result<Vec<qemu::Disk>, String> {
+    let mut out = Vec::new();
+    for (name, bus) in [("sata", qemu::Bus::Sata), ("nvme", qemu::Bus::Nvme), ("virtio", qemu::Bus::Virtio)] {
+        let path = dir.join(format!("{prefix}-{name}.img"));
+        let f = fs::File::create(&path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+        f.set_len(TEST_DISK_MB << 20).map_err(|e| format!("sizing {}: {e}", path.display()))?;
+        out.push(qemu::Disk { path, bus });
+    }
+    Ok(out)
 }
 
 fn parse_f64(line: &str, key: &str) -> Option<f64> {
@@ -339,11 +373,121 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
     Ok(())
 }
 
+fn session(q: &qemu::Qemu, iso: Option<&Path>, disk: &Path, vars: &Path) -> Result<qemu::Session, String> {
+    let cmd = q.command(&qemu::Machine {
+        iso: iso.map(Path::to_path_buf),
+        disks: vec![qemu::Disk { path: disk.to_path_buf(), bus: qemu::Bus::Nvme }],
+        memory_mb: TEST_MEMORY_MB,
+        cpus: TEST_CPUS,
+        headless: true,
+        cmdline: None,
+        debug_exit: false,
+        monitor_port: None,
+        vars: vars.to_path_buf(),
+    })?;
+    qemu::Session::start(cmd, None, false)
+}
+
+fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
+    let secs = Duration::from_secs;
+    let img = dir.join("install-nvme.img");
+    let f = fs::File::create(&img).map_err(|e| format!("creating {}: {e}", img.display()))?;
+    f.set_len(512 << 20).map_err(|e| format!("sizing {}: {e}", img.display()))?;
+    drop(f);
+    let vars = dir.join("install-vars.fd");
+    let fail = |what: String, s: qemu::Session, log: &str| -> String {
+        let (lines, _) = s.finish();
+        let _ = write(&dir.join(log), lines.join("\n").as_bytes());
+        format!("{what} (log: {})", dir.join(log).display())
+    };
+
+    // Boot the CD, install from the shell.
+    let mut s = session(q, Some(iso), &img, &vars)?;
+    if s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).is_none() {
+        return Err(fail("the shell did not start".into(), s, "install-serial.log"));
+    }
+    let t0 = std::time::Instant::now();
+    s.send_serial("install disk0 yes\n")?;
+    match s.wait_for(|l| l.contains("OPOS-INSTALLED") || l.contains("install failed"), secs(180)) {
+        Some(l) if l.contains("OPOS-INSTALLED") => {}
+        Some(l) => return Err(fail(format!("installing failed: {}", l.trim()), s, "install-serial.log")),
+        None => return Err(fail("installing did not finish".into(), s, "install-serial.log")),
+    }
+    let install_ms = t0.elapsed().as_millis();
+    s.send_serial("reboot\n")?;
+    s.wait_exit(secs(30)).ok_or("`reboot` after installing did not reset the machine")?;
+    let (lines, _) = s.finish();
+    write(&dir.join("install-serial.log"), lines.join("\n").as_bytes())?;
+    println!("    installed in {install_ms} ms");
+
+    // Boot from the disk alone, run a program from it, then cut the power
+    // while files are being written.
+    let mut s = session(q, None, &img, &vars)?;
+    if s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).is_none() {
+        return Err(fail("OpOS did not boot from the installed disk".into(), s, "disk-boot-serial.log"));
+    }
+    let boot_ms = s.elapsed().as_millis();
+    s.send_serial("run C:\\OpOS\\Programs\\hello.exe\n")?;
+    match s.wait_for(|l| l.contains("OPOS-RUN"), secs(20)) {
+        Some(l) if l.contains("exit=0x00000000") => {}
+        Some(l) => return Err(fail(format!("running a program from C: failed: {}", l.trim()), s, "disk-boot-serial.log")),
+        None => return Err(fail("running a program from C: printed nothing".into(), s, "disk-boot-serial.log")),
+    }
+    s.send_serial("stress C: 1000\n")?;
+    let synced_at_least = |l: &str| l.split_once("OPOS-SYNCED ").and_then(|(_, k)| k.trim().parse::<u64>().ok()).is_some_and(|k| k >= 60);
+    if s.wait_for(synced_at_least, secs(180)).is_none() {
+        return Err(fail("the write workload did not get going".into(), s, "disk-boot-serial.log"));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    s.kill(); // the power cut
+    let (lines, _) = s.finish();
+    write(&dir.join("disk-boot-serial.log"), lines.join("\n").as_bytes())?;
+    if !lines.iter().any(|l| l.contains("Booted    from GPT partition")) || !lines.iter().any(|l| l.split_whitespace().collect::<Vec<_>>().windows(2).any(|w| w == ["C:", "OpFS"])) {
+        return Err("booted from the disk, but the boot partition or C: was not found".into());
+    }
+    let synced = lines.iter().filter_map(|l| l.split_once("OPOS-SYNCED ")).filter_map(|(_, k)| k.trim().parse::<u64>().ok()).max().unwrap_or(0);
+    println!("    booted from the disk in {boot_ms} ms; power cut after {synced} synced files");
+
+    // Recovery on the host, from a copy of the image.
+    let r = image_check::check_stress(&img, synced).map_err(|e| format!("host check of the image after the power cut: {e}"))?;
+    println!(
+        "    host: journal replayed {} transaction(s), fsck clean, {} complete and {} partial files",
+        r.replayed, r.complete, r.partial
+    );
+
+    // Recovery in OpOS itself.
+    let mut s = session(q, None, &img, &vars)?;
+    if s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).is_none() {
+        return Err(fail("OpOS did not boot after the power cut".into(), s, "recovery-serial.log"));
+    }
+    s.send_serial(&format!("verify C: {synced}\n"))?;
+    let verdict = s.wait_for(|l| l.contains("OPOS-VERIFY"), secs(120));
+    let line = match verdict {
+        Some(l) if l.contains("OPOS-VERIFY ok") => l,
+        Some(l) => return Err(fail(format!("recovery check in OpOS failed: {}", l.trim()), s, "recovery-serial.log")),
+        None => return Err(fail("the recovery check printed nothing".into(), s, "recovery-serial.log")),
+    };
+    s.send_serial("reboot\n")?;
+    s.wait_exit(secs(30));
+    let (lines, _) = s.finish();
+    write(&dir.join("recovery-serial.log"), lines.join("\n").as_bytes())?;
+    let line = line.trim();
+    println!("    OpOS: {}", line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1));
+    report.push_str(&format!(
+        "install: {install_ms} ms to a blank NVMe disk; boot from it {boot_ms} ms; power cut after {synced} synced files: host replayed {} transaction(s), fsck clean; OpOS {}\n",
+        r.replayed,
+        line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1)
+    ));
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let mut cpus = 4;
     let mut mem = 512;
     let mut cmdline = None;
     let mut headless = false;
+    let mut disks = Vec::new();
+    let mut from_disk = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
@@ -352,13 +496,37 @@ fn run(args: &[String]) -> Result<(), String> {
             "--mem" => mem = value()?.parse().map_err(|_| "bad --mem")?,
             "--cmdline" => cmdline = Some(value()?),
             "--headless" => headless = true,
+            "--from-disk" => from_disk = true,
+            "--disk" => {
+                let v = value()?;
+                let (file, bus) = match v.rsplit_once(':') {
+                    Some((f, b)) if ["nvme", "sata", "virtio"].contains(&b) => (f.to_string(), b.to_string()),
+                    _ => (v.clone(), "nvme".to_string()),
+                };
+                let path = PathBuf::from(&file);
+                if !path.exists() {
+                    let f = fs::File::create(&path).map_err(|e| format!("creating {file}: {e}"))?;
+                    f.set_len(2 << 30).map_err(|e| format!("sizing {file}: {e}"))?;
+                    println!("created {file} (2 GiB)");
+                }
+                let bus = match bus.as_str() {
+                    "sata" => qemu::Bus::Sata,
+                    "virtio" => qemu::Bus::Virtio,
+                    _ => qemu::Bus::Nvme,
+                };
+                disks.push(qemu::Disk { path, bus });
+            }
             other => return Err(format!("unknown option {other}")),
         }
     }
-    let iso = make_iso()?;
+    if from_disk && disks.is_empty() {
+        return Err("--from-disk needs a --disk".into());
+    }
+    let iso = if from_disk { None } else { Some(make_iso()?) };
     let q = qemu::locate()?;
     let mut cmd = q.command(&qemu::Machine {
         iso,
+        disks,
         memory_mb: mem,
         cpus,
         headless,

@@ -16,7 +16,7 @@
 /// `b"OpOSBoot"` as a little-endian u64.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"OpOSBoot");
 /// Bumped whenever the layout of [`BootInfo`] changes.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Virtual address at which physical address 0 is mapped.
 pub const HHDM_OFFSET: u64 = 0xFFFF_8000_0000_0000;
 
@@ -163,4 +163,14 @@ pub struct BootInfo {
     /// Physical address and size of `\OPOS\INITRD.IMG`, or 0 if absent.
     pub initrd_phys: u64,
     pub initrd_size: u64,
+    /// The unmodified boot files, kept for installing to a disk (0 if the
+    /// loader could not read them): `\EFI\BOOT\BOOTX64.EFI` and
+    /// `\OPOS\KERNEL.ELF`. They live in INITRD memory.
+    pub loader_file_phys: u64,
+    pub loader_file_size: u64,
+    pub kernel_file_phys: u64,
+    pub kernel_file_size: u64,
+    /// GPT unique GUID of the partition the loader was started from, or
+    /// all zeros (e.g. a CD).
+    pub boot_partition_guid: [u8; 16],
 }

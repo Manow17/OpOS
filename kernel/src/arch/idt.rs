@@ -322,7 +322,9 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
                     APIC_ERRORS.fetch_add(1, Ordering::Relaxed);
                 }
                 _ => {
-                    UNEXPECTED_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+                    if !crate::irq::dispatch(v) {
+                        UNEXPECTED_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             // Legacy-PIC vectors (0x20-0x2F) can only be spurious: the PIC

@@ -34,6 +34,7 @@ const MEM_BOOT_RECLAIM: u32 = 0x8000_0002;
 const MEM_KERNEL_STACK: u32 = 0x8000_0003;
 const MEM_INITRD: u32 = 0x8000_0004;
 const INITRD_PATH: &str = "\\OPOS\\INITRD.IMG";
+const LOADER_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: Handle, system_table: *mut SystemTable) -> Status {
@@ -106,6 +107,25 @@ unsafe fn boot(image: Handle, st: *mut SystemTable, entry_tsc: u64) -> Status {
             None
         }
     };
+
+    // Copies of the boot files for installing OpOS to a disk.
+    let keep = |data: &[u8]| -> Option<(u64, u64)> {
+        let pages = data.len().div_ceil(PAGE as usize);
+        // SAFETY: allocates and fills fresh pages.
+        unsafe {
+            let phys = alloc_pages(bs, MEM_INITRD, pages).ok()?;
+            ptr::copy_nonoverlapping(data.as_ptr(), phys as *mut u8, data.len());
+            Some((phys, data.len() as u64))
+        }
+    };
+    let kernel_copy = keep(kernel_file);
+    let loader_copy = unsafe { read_file(bs, image, LOADER_PATH) }.ok().and_then(|d| {
+        let k = keep(d);
+        // SAFETY: allocated by read_file from the pool.
+        unsafe { (bs.free_pool)(d.as_ptr() as *mut u8) };
+        k
+    });
+    let boot_partition = unsafe { boot_partition_guid(bs, image) };
 
     // How much physical memory must the direct map cover?
     let ram_end = check!(unsafe { highest_ram_address(bs) }, "reading the memory map");
@@ -200,6 +220,15 @@ unsafe fn boot(image: Handle, st: *mut SystemTable, entry_tsc: u64) -> Status {
         info.initrd_phys = phys;
         info.initrd_size = size;
     }
+    if let Some((phys, size)) = kernel_copy {
+        info.kernel_file_phys = phys;
+        info.kernel_file_size = size;
+    }
+    if let Some((phys, size)) = loader_copy {
+        info.loader_file_phys = phys;
+        info.loader_file_size = size;
+    }
+    info.boot_partition_guid = boot_partition;
     unsafe { copy_vendor(st.firmware_vendor, &mut info.firmware_vendor) };
 
     println!(
@@ -468,6 +497,38 @@ unsafe fn setup_framebuffer(bs: &BootServices) -> Option<bi::Framebuffer> {
 }
 
 /// Reads a whole file from the volume the loader was started from.
+/// The GPT unique GUID of the partition holding this loader, from the
+/// device path of its device (Hard Drive media node), or zeros.
+unsafe fn boot_partition_guid(bs: &BootServices, image: Handle) -> [u8; 16] {
+    unsafe {
+        let mut li: *mut c_void = null_mut();
+        if (bs.handle_protocol)(image, &LOADED_IMAGE_GUID, &mut li) != SUCCESS {
+            return [0; 16];
+        }
+        let device = (*(li as *const LoadedImage)).device_handle;
+        let mut dp: *mut c_void = null_mut();
+        if (bs.handle_protocol)(device, &DEVICE_PATH_GUID, &mut dp) != SUCCESS || dp.is_null() {
+            return [0; 16];
+        }
+        let mut node = dp as *const u8;
+        for _ in 0..64 {
+            let (ty, sub) = (*node, *node.add(1));
+            let len = u16::from_le_bytes([*node.add(2), *node.add(3)]) as usize;
+            if ty == 0x7F || len < 4 {
+                break;
+            }
+            // Media / Hard Drive with a GPT signature.
+            if ty == 0x04 && sub == 0x01 && len >= 42 && *node.add(41) == 0x02 {
+                let mut g = [0u8; 16];
+                ptr::copy_nonoverlapping(node.add(24), g.as_mut_ptr(), 16);
+                return g;
+            }
+            node = node.add(len);
+        }
+        [0; 16]
+    }
+}
+
 unsafe fn read_file(bs: &BootServices, image: Handle, path: &str) -> Result<&'static [u8], Status> {
     unsafe {
         let mut li: *mut c_void = null_mut();
