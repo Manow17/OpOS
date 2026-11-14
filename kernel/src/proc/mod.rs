@@ -694,7 +694,11 @@ pub fn user_exception(frame: &mut InterruptFrame) {
         let gp = [0u64, u64::MAX];
         match frame.vector {
             // int3 is a trap: report (and continue at) the int3 itself.
-            3 => frame.rip = frame.rip.wrapping_sub(1),
+            // Windows gives it one parameter, BREAKPOINT_BREAK (0).
+            3 => {
+                frame.rip = frame.rip.wrapping_sub(1);
+                params = &[0];
+            }
             // A #GP access violation: the faulting address is unknown.
             13 if status == ACCESS_VIOLATION => params = &gp,
             _ => {}
