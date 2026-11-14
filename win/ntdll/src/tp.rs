@@ -66,6 +66,8 @@ const MAX_WAITS_PER_THREAD: usize = 63;
 const IDLE_TIME: i64 = 100_000_000;
 /// A queue with no progress this long (40 ms) gets one more worker.
 const STARVATION: i64 = 400_000;
+/// No sleep is longer than an hour (the threads look at the clock again).
+const LONGEST_SLEEP: i64 = 36_000_000_000;
 
 const PRIORITY_COUNT: usize = 3;
 /// TP_CALLBACK_PRIORITY_NORMAL.
@@ -638,7 +640,7 @@ unsafe extern "system" fn timer_main(_: usize) -> u32 {
                     st().watched.swap_remove(j);
                 }
             }
-            let timeout = (next != i64::MAX).then(|| -(next - now()).max(1));
+            let timeout = (next != i64::MAX).then(|| -(next - now()).clamp(1, LONGEST_SLEEP));
             sleep_on(&LOCK.timer_cv, timeout);
         }
     }
@@ -664,7 +666,7 @@ unsafe extern "system" fn wait_main(group: usize) -> u32 {
                 n += 1;
                 next = next.min((*w).wait_deadline);
             }
-            let timeout = if next == i64::MAX { 0 } else { -(next - now()).max(0) };
+            let timeout = if next == i64::MAX { 0 } else { -(next - now()).clamp(0, LONGEST_SLEEP) };
             unlock();
             let status = NtWaitForMultipleObjects(n, handles.as_ptr() as usize, WAIT_ANY, 0, if next == i64::MAX { 0 } else { &raw const timeout as usize });
             lock();
