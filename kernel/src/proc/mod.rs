@@ -10,8 +10,11 @@
 //! user code. The flag is checked with interrupts off right before every
 //! entry to ring 3 (first entry, system call return, interrupt return), and
 //! a killer that finds the thread running interrupts its CPU, so a kill can
-//! never be lost.
+//! never be lost. Suspending a thread works the same way: at that check a
+//! thread whose suspend count is not 0 sleeps until it is (or until it is
+//! killed), so a suspended thread runs no user code.
 
+pub mod apc;
 pub mod dispatcher;
 pub mod event;
 pub mod except;
@@ -56,6 +59,9 @@ pub struct Process {
     /// (`ntdll!KiUserExceptionDispatcher`); 0 for boot programs (and while ntdll has none), whose
     /// exceptions end them.
     pub exception_dispatcher: u64,
+    /// Where user APCs run (`ntdll!KiUserApcDispatcher`); 0 for boot
+    /// programs, which cannot be sent any.
+    pub apc_dispatcher: u64,
     pub handles: SpinLock<HandleTable>,
     threads: SpinLock<Vec<Arc<Thread>>>,
     live: AtomicUsize,
@@ -117,8 +123,14 @@ pub struct UserThread {
     /// Set once the thread was handed to the scheduler (a thread created
     /// suspended is not, until it is resumed or killed).
     started: AtomicBool,
-    /// NtResumeThread count of a thread created suspended.
+    /// The suspend count: the thread runs user code only while it is 0
+    /// (NtSuspendThread raises it, NtResumeThread lowers it; a thread
+    /// created suspended starts at 1).
     suspend_count: AtomicU32,
+    /// Where a suspended thread sleeps until its count is back at 0.
+    resume_waiters: WaitQueue,
+    /// User APCs queued to the thread, oldest first (see [`apc`]).
+    pub apcs: SpinLock<alloc::collections::VecDeque<apc::Apc>>,
 }
 
 impl UserThread {
@@ -157,8 +169,12 @@ pub fn spawn_suspended(name: &str, arg: u64) -> Result<(Arc<Process>, Arc<Thread
     spawn_inner(name, arg, false)
 }
 
-/// Starts a thread created suspended (unless it was started already).
+/// Starts a thread created suspended (unless it was started already),
+/// whatever its suspend count.
 pub fn resume_new_thread(t: Arc<Thread>) {
+    if let Some(u) = t.user.as_ref() {
+        u.suspend_count.store(0, Ordering::Release);
+    }
     start_once(&t);
 }
 
@@ -171,16 +187,61 @@ fn start_once(t: &Arc<Thread>) {
     }
 }
 
-/// NtResumeThread: decrements the suspend count of a thread created
-/// suspended and starts it when the count reaches 0. Returns the previous
-/// count. (Threads are only ever suspended at creation.)
+/// Most times a thread can be suspended (MAXIMUM_SUSPEND_COUNT).
+pub const MAX_SUSPEND_COUNT: u32 = 127;
+
+/// NtSuspendThread: raises the suspend count of `t`; returns the previous
+/// count. The thread stops before it next enters user mode (one running in
+/// user mode on another CPU is interrupted at once) and goes on once the
+/// count is back at 0. The caller may suspend itself: it stops on its way
+/// back from this call.
+pub fn suspend_thread(t: &Arc<Thread>) -> Result<u32, NtStatus> {
+    let u = t.user.as_ref().ok_or(INVALID_HANDLE)?;
+    if u.kill.load(Ordering::Acquire) {
+        return Err(THREAD_IS_TERMINATING);
+    }
+    let previous = u
+        .suspend_count
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| (c < MAX_SUSPEND_COUNT).then_some(c + 1))
+        .map_err(|_| SUSPEND_COUNT_EXCEEDED)?;
+    // Pairs with the fence in start_user_thread (see kill_thread).
+    fence(Ordering::SeqCst);
+    sched::kick(t);
+    Ok(previous)
+}
+
+/// NtResumeThread: lowers the suspend count of `t` (if it is not 0); at 0
+/// the thread goes on, or starts if it was created suspended. Returns the
+/// previous count.
 pub fn resume_thread(t: &Arc<Thread>) -> u32 {
     let Some(u) = t.user.as_ref() else { return 0 };
     let previous = u.suspend_count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).unwrap_or(0);
     if previous == 1 {
         start_once(t);
+        u.resume_waiters.wake_all();
+        // A thread suspended in a wait looks at its objects again (see
+        // dispatcher::wait_locked); the fence pairs with the one it passes
+        // before it blocks.
+        fence(Ordering::SeqCst);
+        sched::wake(t);
     }
     previous
+}
+
+/// True if `t` was created suspended and has not been started yet.
+pub fn never_started(t: &Thread) -> bool {
+    t.user.as_ref().is_some_and(|u| !u.started.load(Ordering::Acquire))
+}
+
+/// The suspend count of `t` (0 for kernel threads).
+pub fn suspend_count(t: &Thread) -> u32 {
+    t.user.as_ref().map_or(0, |u| u.suspend_count.load(Ordering::Acquire))
+}
+
+/// True if `t` is suspended (its suspend count is not 0).
+#[inline]
+pub fn is_suspended(t: &Thread) -> bool {
+    t.user.as_ref().is_some_and(|u| u.suspend_count.load(Ordering::Acquire) != 0)
 }
 
 fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
@@ -196,12 +257,13 @@ fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thr
 /// the child gets them too, as Windows gives a console program its
 /// parent's when CreateProcess is not told others: an inherited one keeps
 /// its value, any other is copied into the child.
-pub fn spawn_child(parent: &Arc<Process>, path: &str, mut params: params::Params, inherit: bool, std_from: Option<[u64; 3]>) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
+/// With `suspended` the child's first thread waits for NtResumeThread.
+pub fn spawn_child(parent: &Arc<Process>, path: &str, mut params: params::Params, inherit: bool, std_from: Option<[u64; 3]>, suspended: bool) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
     let image = image::get(path)?;
     if let Some(std) = std_from {
         params.copy_std = Some((parent.clone(), std, inherit));
     }
-    create(image, Some(params), 0, true, inherit.then_some(parent))
+    create(image, Some(params), 0, !suspended, inherit.then_some(parent))
 }
 
 /// Parameters for a program the kernel starts: its path as command line,
@@ -232,15 +294,17 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
     aspace.map_image(&image)?;
     // ntdll's template stays alive in the image cache (system DLLs are
     // cached for the kernel's lifetime), so the process keeps no reference.
-    let (thread_entry, exception_dispatcher) = if params.is_some() {
+    let (thread_entry, exception_dispatcher, apc_dispatcher) = if params.is_some() {
         let ntdll = image::known_dll("ntdll.dll")?;
         aspace.map_image(&ntdll)?;
         let entry = ntdll.export("LdrInitializeThunk").ok_or(INVALID_IMAGE_FORMAT)?;
         // Optional: without it, an exception ends the process.
         let dispatcher = ntdll.export("KiUserExceptionDispatcher").unwrap_or(0);
-        (entry, dispatcher)
+        // Optional: without it, the process cannot be sent APCs.
+        let apc = ntdll.export("KiUserApcDispatcher").unwrap_or(0);
+        (entry, dispatcher, apc)
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
     let (peb, _) = aspace.allocate(0, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, prot::READWRITE, Kind::Private)?;
     let p = Arc::new(Process {
@@ -251,6 +315,7 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         peb,
         thread_entry,
         exception_dispatcher,
+        apc_dispatcher,
         handles: SpinLock::new(HandleTable::new()),
         threads: SpinLock::new(Vec::new()),
         live: AtomicUsize::new(0),
@@ -421,6 +486,8 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         alert_waiters: WaitQueue::new(),
         started: AtomicBool::new(run),
         suspend_count: AtomicU32::new(u32::from(!run)),
+        resume_waiters: WaitQueue::new(),
+        apcs: SpinLock::new(alloc::collections::VecDeque::new()),
     };
     let index = p.thread_count();
     let Some(t) = sched::new_user_thread(&format!("{}#{}", p.name, index), USER_PRIORITY, user) else {
@@ -514,6 +581,11 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
         let u = t.user.as_ref().expect("exit_current_thread from a kernel thread");
         let p = u.process.clone();
         u.exit_status.store(status, Ordering::Release);
+        // APCs still queued never run, and no more can be queued (that
+        // checks `kill` under the queue's lock).
+        u.kill.store(true, Ordering::Release);
+        let apcs = core::mem::take(&mut *u.apcs.lock());
+        drop(apcs);
         let last = {
             let mut threads = p.threads.lock();
             threads.retain(|x| !Arc::ptr_eq(x, &t));
@@ -629,15 +701,34 @@ fn test_hold() {
 }
 
 /// Called with interrupts off right before every return to user mode: a
-/// thread asked to die does so here instead.
+/// thread asked to die does so here instead, and a suspended one sleeps
+/// here until it is resumed (or killed).
 pub fn on_return_to_user() {
-    let killed = {
-        let t = sched::current();
-        t.user.as_ref().filter(|u| u.kill.load(Ordering::Acquire)).map(|u| u.kill_status.load(Ordering::Acquire))
-    };
-    if let Some(status) = killed {
-        exit_current_thread(status);
+    loop {
+        let (killed, suspended) = {
+            let t = sched::current();
+            match t.user.as_ref() {
+                Some(u) => (u.kill.load(Ordering::Acquire).then(|| u.kill_status.load(Ordering::Acquire)), u.suspend_count.load(Ordering::Acquire) != 0),
+                None => (None, false),
+            }
+        };
+        if let Some(status) = killed {
+            exit_current_thread(status);
+        }
+        if !suspended {
+            return;
+        }
+        wait_while_suspended();
     }
+}
+
+/// Sleeps until the running thread's suspend count is 0 or it is killed.
+#[cold]
+#[inline(never)]
+fn wait_while_suspended() {
+    let t = sched::current();
+    let u = t.user.as_ref().expect("a kernel thread cannot be suspended");
+    u.resume_waiters.wait_timeout(|| u.suspend_count.load(Ordering::Acquire) == 0, None, current_killed);
 }
 
 /// True if the running user thread has been asked to exit.

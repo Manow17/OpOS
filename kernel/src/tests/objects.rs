@@ -36,7 +36,7 @@ fn after_ms(ms: u64) -> Option<u64> {
 
 fn wait(objects: &[Waitable], all: bool, ms: Option<u64>) -> NtStatus {
     let deadline = ms.and_then(after_ms);
-    dispatcher::wait(objects, all, deadline, || false).unwrap_or_else(|e| e)
+    dispatcher::wait(objects, all, deadline, false, || false).unwrap_or_else(|e| e)
 }
 
 /// Waits until `cond` holds (polling), at most `ms`.
@@ -268,14 +268,14 @@ pub fn timers_expire_and_repeat() -> TestResult {
     let t = Arc::new(Timer::new(true));
     let w = Waitable::Timer(t.clone());
     let start = cpu::rdtsc();
-    t.set(start + time::us_to_ticks(30_000), 0).map_err(|e| format!("set: {}", nt::name(e)))?;
+    t.set(start + time::us_to_ticks(30_000), 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     check!(wait(core::slice::from_ref(&w), false, Some(2_000)) == WAIT_0, "the timer did not fire");
     let us = time::ticks_to_ns(cpu::rdtsc() - start) / 1000;
     check!(us >= 29_000, "the timer fired after {us} us, before its 30 ms");
     check!(t.is_signaled(), "a notification timer was reset by a wait");
     check!(wait(core::slice::from_ref(&w), false, Some(0)) == WAIT_0, "a fired notification timer stopped satisfying waits");
     // Setting it again makes it non-signaled; cancelling keeps it so.
-    check!(t.set(cpu::rdtsc() + time::us_to_ticks(50_000), 0) == Ok(true), "SetTimer did not report the previous state");
+    check!(t.set(cpu::rdtsc() + time::us_to_ticks(50_000), 0, None) == Ok(true), "SetTimer did not report the previous state");
     check!(!t.is_signaled());
     check!(!t.cancel(), "CancelTimer reported a signaled timer");
     check!(wait(core::slice::from_ref(&w), false, Some(120)) == TIMEOUT, "a cancelled timer fired");
@@ -283,7 +283,7 @@ pub fn timers_expire_and_repeat() -> TestResult {
     let p = Arc::new(Timer::new(false));
     let pw = Waitable::Timer(p.clone());
     let period = time::us_to_ticks(10_000);
-    p.set(cpu::rdtsc() + period, period).map_err(|e| format!("set: {}", nt::name(e)))?;
+    p.set(cpu::rdtsc() + period, period, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     let start = cpu::rdtsc();
     for k in 0..5 {
         check!(wait(core::slice::from_ref(&pw), false, Some(1_000)) == WAIT_0, "period {k} did not fire");
@@ -295,11 +295,11 @@ pub fn timers_expire_and_repeat() -> TestResult {
     check!(wait(core::slice::from_ref(&pw), false, Some(40)) == TIMEOUT, "the cancelled periodic timer fired");
     // An absolute time in the past fires at once.
     let q = Arc::new(Timer::new(true));
-    q.set(0, 0).map_err(|e| format!("set: {}", nt::name(e)))?;
+    q.set(0, 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     check!(wait(&[Waitable::Timer(q.clone())], false, Some(1_000)) == WAIT_0, "a timer due in the past did not fire");
     // A dropped timer leaves the list once due.
     let d = Arc::new(Timer::new(true));
-    d.set(cpu::rdtsc() + time::us_to_ticks(5_000), 0).map_err(|e| format!("set: {}", nt::name(e)))?;
+    d.set(cpu::rdtsc() + time::us_to_ticks(5_000), 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     drop(d);
     check!(eventually(1_000, || crate::proc::sync::armed_count() == base), "{} timers left set", crate::proc::sync::armed_count() - base);
     Ok(())

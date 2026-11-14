@@ -104,6 +104,15 @@ struct TimerState {
     /// Changed by every set and cancel, so list entries of an earlier
     /// setting are recognised as stale.
     generation: u64,
+    /// The completion routine of the current setting: queued as an APC to
+    /// the thread that set the timer each time it fires.
+    apc: Option<TimerApc>,
+}
+
+struct TimerApc {
+    thread: Weak<Thread>,
+    routine: u64,
+    context: u64,
 }
 
 pub struct Timer {
@@ -120,12 +129,29 @@ static KICKED: AtomicBool = AtomicBool::new(false);
 
 impl Timer {
     pub fn new(manual: bool) -> Self {
-        Self { manual, header: DCell::new(Header::new(0)), state: DCell::new(TimerState { due: None, period: 0, generation: 0 }) }
+        Self { manual, header: DCell::new(Header::new(0)), state: DCell::new(TimerState { due: None, period: 0, generation: 0, apc: None }) }
+    }
+
+    /// The timer's identity in the APCs it queues.
+    fn id(&self) -> usize {
+        core::ptr::from_ref(self) as usize
+    }
+
+    /// Forgets the completion routine of the current setting, and takes its
+    /// APC back if it is still queued. Returns the thread it was for, to be
+    /// released outside the lock.
+    fn drop_apc(&self, g: &mut dispatcher::Guard) -> Option<Arc<Thread>> {
+        let t = self.state.get(g).apc.take()?.thread.upgrade()?;
+        super::apc::remove_timer_apc(&t, self.id());
+        Some(t)
     }
 
     /// Sets the timer to fire at TSC `due`, then every `period` ticks if
-    /// not 0. The timer becomes non-signaled. Returns the previous state.
-    pub fn set(self: &Arc<Self>, due: u64, period: u64) -> Result<bool, NtStatus> {
+    /// not 0. The timer becomes non-signaled. With `apc` (thread, routine,
+    /// context) each expiry queues `routine(context, time low, time high)`
+    /// as an APC to that thread. Returns the previous state.
+    pub fn set(self: &Arc<Self>, due: u64, period: u64, apc: Option<(&Arc<Thread>, u64, u64)>) -> Result<bool, NtStatus> {
+        let old;
         let previous = {
             let mut g = dispatcher::lock();
             let me = Arc::downgrade(self);
@@ -134,28 +160,37 @@ impl Timer {
             if armed.try_reserve(1).is_err() {
                 return Err(INSUFFICIENT_RESOURCES);
             }
+            old = self.drop_apc(&mut g);
             let st = self.state.get(&mut g);
             st.generation += 1;
             st.due = Some(due);
             st.period = period;
+            st.apc = apc.map(|(t, routine, context)| TimerApc { thread: Arc::downgrade(t), routine, context });
             let generation = st.generation;
             ARMED.get(&mut g).push((due, me, generation));
             core::mem::replace(&mut self.header.get(&mut g).signal, 0) > 0
         };
+        drop(old);
         KICKED.store(true, Ordering::Release);
         KICK.wake_all();
         Ok(previous)
     }
 
     /// Stops the timer (its signal state stays as it is); returns that state.
+    /// A completion routine's APC that has not run yet is taken back.
     pub fn cancel(self: &Arc<Self>) -> bool {
-        let mut g = dispatcher::lock();
-        let me = Arc::downgrade(self);
-        ARMED.get(&mut g).retain(|(_, w, _)| !Weak::ptr_eq(w, &me));
-        let st = self.state.get(&mut g);
-        st.generation += 1;
-        st.due = None;
-        self.header.get(&mut g).signal > 0
+        let (signaled, old) = {
+            let mut g = dispatcher::lock();
+            let me = Arc::downgrade(self);
+            ARMED.get(&mut g).retain(|(_, w, _)| !Weak::ptr_eq(w, &me));
+            let old = self.drop_apc(&mut g);
+            let st = self.state.get(&mut g);
+            st.generation += 1;
+            st.due = None;
+            (self.header.get(&mut g).signal > 0, old)
+        };
+        drop(old);
+        signaled
     }
 
     pub fn is_signaled(&self) -> bool {
@@ -178,6 +213,7 @@ pub fn start_timer_thread() {
 fn fire_expired() -> Option<u64> {
     let now = crate::arch::cpu::rdtsc();
     let mut fired: Vec<Arc<Timer>> = Vec::new();
+    let mut targets: Vec<Arc<Thread>> = Vec::new();
     let next = {
         let mut g = dispatcher::lock();
         let armed = core::mem::take(ARMED.get(&mut g));
@@ -201,6 +237,16 @@ fn fire_expired() -> Option<u64> {
                     st.due = Some(at);
                 }
                 let periodic = st.period != 0;
+                if let Some(apc) = &st.apc {
+                    if let Some(thread) = apc.thread.upgrade() {
+                        let time = crate::time::now_filetime();
+                        let a = super::apc::Apc { routine: apc.routine, arguments: [apc.context, time & 0xFFFF_FFFF, time >> 32], timer: t.id() };
+                        // A thread that has ended gets no more; its timer
+                        // still signals.
+                        let _ = super::apc::queue(&thread, a);
+                        targets.push(thread);
+                    }
+                }
                 t.header.get(&mut g).signal = 1;
                 dispatcher::wake_waiters(&mut g, &Waitable::Timer(t.clone()));
                 if periodic {
@@ -217,6 +263,7 @@ fn fire_expired() -> Option<u64> {
         next
     };
     drop(fired); // outside the lock
+    drop(targets);
     next
 }
 

@@ -86,6 +86,7 @@ struct WaitBlock {
     thread: Arc<Thread>,
     objects: Vec<Waitable>,
     all: bool,
+    alertable: bool,
     /// Set by the thread that satisfies the wait.
     result: DCell<Option<NtStatus>>,
 }
@@ -240,10 +241,20 @@ pub fn wake_waiters(g: &mut Guard, w: &Waitable) {
     }
 }
 
+/// Whether `block`'s thread may be given an object now. A suspended thread
+/// takes nothing (on Windows its wait is set aside while it is suspended;
+/// it looks again once resumed), and neither does one in an alertable wait
+/// that an APC has ended (it returns STATUS_USER_APC instead).
+fn may_take(block: &WaitBlock) -> bool {
+    !crate::proc::is_suspended(&block.thread) && !(block.alertable && crate::proc::apc::pending_for(&block.thread))
+}
+
 /// The status if `block` can be satisfied now that `w` (its object number
 /// `index`) is signaled.
 fn try_block(g: &mut Guard, block: &WaitBlock, w: &Waitable, index: usize) -> Option<NtStatus> {
-    if block.all {
+    if !may_take(block) {
+        None
+    } else if block.all {
         try_satisfy(g, &block.objects, true, &block.thread)
     } else if signaled(g, w, &block.thread) {
         let abandoned = acquire(g, w, &block.thread);
@@ -261,10 +272,24 @@ fn try_block(g: &mut Guard, block: &WaitBlock, w: &Waitable, index: usize) -> Op
 /// STATUS_WAIT_0 (wait-all), STATUS_ABANDONED_WAIT_0 (+ index for wait-any)
 /// when an abandoned mutant was taken, STATUS_TIMEOUT, or
 /// STATUS_THREAD_IS_TERMINATING when `interrupted()` became true.
-pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Option<u64>, interrupted: impl Fn() -> bool) -> Result<NtStatus, NtStatus> {
+///
+/// An `alertable` wait returns STATUS_USER_APC when user APCs are queued to
+/// the thread, or once one is (see `apc`), even if its objects are
+/// signaled: Windows (10 and later) looks at the APCs first.
+///
+/// A thread that is suspended while it waits takes no object until it is
+/// resumed (as on Windows); its timeout runs on meanwhile.
+pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Option<u64>, alertable: bool, interrupted: impl Fn() -> bool) -> Result<NtStatus, NtStatus> {
     let me = sched::current();
-    if let Some(s) = try_satisfy(&mut g, objects, all, &me) {
-        return Ok(s);
+    let apc = || alertable && crate::proc::apc::pending();
+    if apc() {
+        return Ok(USER_APC);
+    }
+    let suspended = || crate::proc::is_suspended(&me);
+    if !suspended() {
+        if let Some(s) = try_satisfy(&mut g, objects, all, &me) {
+            return Ok(s);
+        }
     }
     let expired = |d: Option<u64>| d.is_some_and(|d| crate::arch::cpu::rdtsc() >= d);
     if expired(deadline) {
@@ -278,7 +303,7 @@ pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Opti
         return Err(INSUFFICIENT_RESOURCES);
     }
     list.extend(objects.iter().cloned());
-    let block = Arc::new(WaitBlock { thread: me.clone(), objects: list, all, result: DCell::new(None) });
+    let block = Arc::new(WaitBlock { thread: me.clone(), objects: list, all, alertable, result: DCell::new(None) });
     for (index, o) in objects.iter().enumerate() {
         let added = {
             let w = &mut o.header().get(&mut g).waiters;
@@ -299,8 +324,8 @@ pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Opti
         }
         let status = if interrupted() {
             Some(THREAD_IS_TERMINATING)
-        } else if expired(deadline) {
-            Some(TIMEOUT)
+        } else if apc() {
+            Some(USER_APC)
         } else {
             None
         };
@@ -308,14 +333,27 @@ pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Opti
             unregister(&mut g, &block);
             return Ok(s);
         }
-        sched::block_releasing(g.0, deadline, &interrupted);
+        // Signalers pass over a suspended thread, so once it is resumed it
+        // looks at its objects itself.
+        let was_suspended = suspended();
+        if !was_suspended {
+            if let Some(s) = try_satisfy(&mut g, objects, all, &me) {
+                unregister(&mut g, &block);
+                return Ok(s);
+            }
+        }
+        if expired(deadline) {
+            unregister(&mut g, &block);
+            return Ok(TIMEOUT);
+        }
+        sched::block_releasing(g.0, deadline, || interrupted() || apc() || (was_suspended && !suspended()));
         g = lock();
     }
 }
 
 /// [`wait_locked`] that takes the lock itself.
-pub fn wait(objects: &[Waitable], all: bool, deadline: Option<u64>, interrupted: impl Fn() -> bool) -> Result<NtStatus, NtStatus> {
-    wait_locked(lock(), objects, all, deadline, interrupted)
+pub fn wait(objects: &[Waitable], all: bool, deadline: Option<u64>, alertable: bool, interrupted: impl Fn() -> bool) -> Result<NtStatus, NtStatus> {
+    wait_locked(lock(), objects, all, deadline, alertable, interrupted)
 }
 
 /// Marks `w` signaled (signal state 1) and satisfies the waits it allows.

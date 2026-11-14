@@ -51,6 +51,7 @@ pub fn query_system_time(f: &InterruptFrame, _p: &Arc<Process>) -> SysResult {
 use super::file::{insert_handle_with, read_unicode};
 use super::{CURRENT_PROCESS, CURRENT_THREAD, object, own_process};
 use crate::mm::uaccess::write;
+use crate::proc::apc;
 use crate::proc::dispatcher::{self, MAX_WAIT_OBJECTS, Waitable};
 use crate::proc::event::Event;
 use crate::proc::handle::{self, Object};
@@ -239,11 +240,12 @@ fn timer(p: &Arc<Process>, h: u64) -> Result<Arc<Timer>, NtStatus> {
     }
 }
 
-/// NtSetTimer(timer, due time*, APC routine (must be 0), APC context,
-/// resume, period (ms), out previous state* or 0).
+/// NtSetTimer(timer, due time*, APC routine or 0, APC context, resume,
+/// period (ms), out previous state* or 0). The routine is queued as an
+/// APC to the calling thread each time the timer fires.
 pub fn set_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (h, due_ptr, apc, period, previous_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 5)? as i32, arg(f, 6)?);
-    if apc != 0 {
+    let (h, due_ptr, apc, context, period, previous_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 5)? as i32, arg(f, 6)?);
+    if apc != 0 && p.apc_dispatcher == 0 {
         return Err(NOT_SUPPORTED);
     }
     if period < 0 {
@@ -252,7 +254,8 @@ pub fn set_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let t = timer(p, h)?;
     let due = deadline(read::<i64>(due_ptr)?);
     let period = crate::time::us_to_ticks(period as u64 * 1000);
-    let previous = t.set(due, period)?;
+    let me = sched::current();
+    let previous = t.set(due, period, (apc != 0).then_some((&me, apc, context)))?;
     write_previous(previous_ptr, i32::from(previous))?;
     Ok(SUCCESS)
 }
@@ -285,17 +288,19 @@ fn timeout(ptr: u64) -> Result<Option<u64>, NtStatus> {
 
 /// NtWaitForSingleObject(handle, alertable, timeout* or 0).
 #[inline(never)]
-pub fn wait_single(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (h, timeout_ptr) = (arg(f, 0)?, arg(f, 2)?);
+pub fn wait_single(f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, alertable, timeout_ptr) = (arg(f, 0)?, arg(f, 1)? & 0xFF != 0, arg(f, 2)?);
     let w = waitable(p, h)?;
     let deadline = timeout(timeout_ptr)?;
-    dispatcher::wait(core::slice::from_ref(&w), false, deadline, proc::current_killed)
+    let r = dispatcher::wait(core::slice::from_ref(&w), false, deadline, alertable, proc::current_killed);
+    apc::deliver_if_alerted(f, r)
 }
 
 /// NtWaitForMultipleObjects(count, handles*, type (0 all, 1 any),
 /// alertable, timeout* or 0).
-pub fn wait_multiple(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+pub fn wait_multiple(f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (count, handles, kind, timeout_ptr) = (arg(f, 0)? as u32 as usize, arg(f, 1)?, arg(f, 2)? as u32, arg(f, 4)?);
+    let alertable = arg(f, 3)? & 0xFF != 0;
     if count == 0 || count > MAX_WAIT_OBJECTS {
         return Err(INVALID_PARAMETER_1);
     }
@@ -317,14 +322,15 @@ pub fn wait_multiple(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         }
     }
     let deadline = timeout(timeout_ptr)?;
-    dispatcher::wait(&objects, all, deadline, proc::current_killed)
+    let r = dispatcher::wait(&objects, all, deadline, alertable, proc::current_killed);
+    apc::deliver_if_alerted(f, r)
 }
 
 /// NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout*): sets
 /// an event, releases a semaphore once or releases a mutant, then waits,
 /// in one step.
-pub fn signal_and_wait(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (sh, wh, timeout_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 3)?);
+pub fn signal_and_wait(f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (sh, wh, alertable, timeout_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? & 0xFF != 0, arg(f, 3)?);
     let signal = object(p, sh)?;
     let w = waitable(p, wh)?;
     let deadline = timeout(timeout_ptr)?;
@@ -343,7 +349,8 @@ pub fn signal_and_wait(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         _ => return Err(OBJECT_TYPE_MISMATCH),
     }
     drop(me);
-    dispatcher::wait_locked(g, core::slice::from_ref(&w), false, deadline, proc::current_killed)
+    let r = dispatcher::wait_locked(g, core::slice::from_ref(&w), false, deadline, alertable, proc::current_killed);
+    apc::deliver_if_alerted(f, r)
 }
 
 // --------------------------------------------------------- threads ----
@@ -386,11 +393,60 @@ fn thread(p: &Arc<Process>, h: u64) -> Result<Arc<sched::Thread>, NtStatus> {
     }
 }
 
-/// NtResumeThread(thread, out previous suspend count* or 0).
+/// True if `t` is a thread of `p`.
+fn of_process(t: &sched::Thread, p: &Arc<Process>) -> bool {
+    t.user.as_ref().is_some_and(|u| Arc::ptr_eq(&u.process, p))
+}
+
+/// NtResumeThread(thread, out previous suspend count* or 0). Another
+/// process's thread can only be started (the first thread of a child
+/// created suspended): one that runs already is left alone, and reported
+/// as not suspended if it is not.
 pub fn resume_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
-    let previous = proc::resume_thread(&thread(p, h)?);
+    let t = thread(p, h)?;
+    let previous = if of_process(&t, p) || proc::never_started(&t) {
+        proc::resume_thread(&t)
+    } else if proc::suspend_count(&t) == 0 {
+        0
+    } else {
+        return Err(NOT_SUPPORTED);
+    };
     write_previous(previous_ptr, previous as i32)?;
+    Ok(SUCCESS)
+}
+
+/// NtSuspendThread(thread, out previous suspend count* or 0): a thread of
+/// the caller's own process.
+pub fn suspend_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
+    let t = thread(p, h)?;
+    if !of_process(&t, p) {
+        return Err(NOT_SUPPORTED);
+    }
+    if previous_ptr != 0 {
+        write::<u32>(previous_ptr, 0)?;
+    }
+    let previous = proc::suspend_thread(&t)?;
+    write_previous(previous_ptr, previous as i32)?;
+    Ok(SUCCESS)
+}
+
+/// NtQueueApcThread(thread, routine, argument 1, argument 2, argument 3):
+/// a thread of the caller's own process.
+pub fn queue_apc_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, routine, a1, a2, a3) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?);
+    let t = thread(p, h)?;
+    if !of_process(&t, p) {
+        return Err(NOT_SUPPORTED);
+    }
+    apc::queue(&t, apc::Apc { routine, arguments: [a1, a2, a3], timer: 0 })?;
+    Ok(SUCCESS)
+}
+
+/// NtTestAlert(): the caller's queued APCs run on its way back.
+pub fn test_alert(f: &mut InterruptFrame, _p: &Arc<Process>) -> SysResult {
+    apc::deliver(f, SUCCESS);
     Ok(SUCCESS)
 }
 

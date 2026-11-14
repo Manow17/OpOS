@@ -171,9 +171,20 @@ fn dispatch(f: &mut InterruptFrame) -> NtStatus {
 #[inline(never)]
 fn context_service(number: u32, f: &mut InterruptFrame) -> NtStatus {
     if number == sys::NT_CONTINUE {
-        return match arg(f, 0) {
-            Ok(c) => crate::proc::except::nt_continue(f, c).unwrap_or_else(|e| e),
-            Err(e) => e,
+        return match (arg(f, 0), arg(f, 1)) {
+            (Ok(c), Ok(test_alert)) => match crate::proc::except::nt_continue(f, c) {
+                Ok(s) => {
+                    // With test alert (KiUserApcDispatcher's NtContinue),
+                    // the next queued APC runs first, from the context
+                    // just loaded.
+                    if test_alert & 0xFF != 0 {
+                        crate::proc::apc::deliver(f, f.rax as NtStatus);
+                    }
+                    s
+                }
+                Err(e) => e,
+            },
+            (Err(e), _) | (_, Err(e)) => e,
         };
     }
     let args = (arg(f, 0), arg(f, 1), arg(f, 2));
@@ -223,6 +234,9 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_SIGNAL_AND_WAIT_FOR_SINGLE_OBJECT => sync::signal_and_wait(f, p),
         sys::NT_CREATE_THREAD_EX => sync::create_thread_ex(f, p),
         sys::NT_RESUME_THREAD => sync::resume_thread(f, p),
+        sys::NT_SUSPEND_THREAD => sync::suspend_thread(f, p),
+        sys::NT_QUEUE_APC_THREAD => sync::queue_apc_thread(f, p),
+        sys::NT_TEST_ALERT => sync::test_alert(f, p),
         sys::NT_QUERY_INFORMATION_THREAD => sync::query_information_thread(f, p),
         sys::NT_DUPLICATE_OBJECT => sync::duplicate_object(f, p),
         sys::NT_QUERY_OBJECT => sync::query_object(f, p),
@@ -314,10 +328,19 @@ fn close(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     Ok(SUCCESS)
 }
 
-fn delay(f: &InterruptFrame) -> SysResult {
-    let interval = read::<i64>(arg(f, 1)?)?;
+/// NtDelayExecution(alertable, interval*). An alertable delay ends early,
+/// with STATUS_USER_APC, for user APCs (also ones already queued).
+fn delay(f: &mut InterruptFrame) -> SysResult {
+    let (alertable, interval) = (arg(f, 0)? & 0xFF != 0, read::<i64>(arg(f, 1)?)?);
     static NEVER: WaitQueue = WaitQueue::new();
-    let _ = NEVER.wait_timeout(|| false, Some(deadline(interval)), proc::current_killed);
+    let apc = || alertable && proc::apc::pending();
+    if !apc() {
+        let _ = NEVER.wait_timeout(|| false, Some(deadline(interval)), || proc::current_killed() || apc());
+    }
+    if apc() {
+        proc::apc::deliver(f, USER_APC);
+        return Ok(USER_APC);
+    }
     Ok(SUCCESS)
 }
 

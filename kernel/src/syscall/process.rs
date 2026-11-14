@@ -104,10 +104,6 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
     if flags & !(CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES) != 0 {
         return Err(INVALID_PARAMETER);
     }
-    if flags & CREATE_SUSPENDED != 0 {
-        // There is no NtResumeThread yet.
-        return Err(NOT_SUPPORTED);
-    }
     // The program: `\??\C:\dir\app.exe` (or a plain DOS path).
     let nt_path = super::file::read_unicode(image)?;
     let dos: String = nt_path.strip_prefix("\\??\\").unwrap_or(&nt_path).into();
@@ -141,7 +137,8 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
         show_window: get32(&block, off::SHOW_WINDOW_FLAGS),
         copy_std: None,
     };
-    let (child, thread) = proc::spawn_child(p, &dos, params, flags & CREATE_INHERIT_HANDLES != 0, copy_std.then_some(given))?;
+    let suspended = flags & CREATE_SUSPENDED != 0;
+    let (child, thread) = proc::spawn_child(p, &dos, params, flags & CREATE_INHERIT_HANDLES != 0, copy_std.then_some(given), suspended)?;
     // Hand out the handles; if that fails the child must not run on.
     let fail = |e: NtStatus, handles: &[u64]| {
         for &h in handles {

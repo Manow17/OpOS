@@ -62,7 +62,7 @@ fn get(b: &[u8], at: usize) -> u64 {
 }
 
 /// The registers of `f` as a CONTEXT (CONTEXT_FULL | CONTEXT_SEGMENTS).
-fn context_of(f: &InterruptFrame) -> [u8; C::SIZE] {
+pub(super) fn context_of(f: &InterruptFrame) -> [u8; C::SIZE] {
     let mut c = [0u8; C::SIZE];
     c[C::CONTEXT_FLAGS..C::CONTEXT_FLAGS + 4].copy_from_slice(&(C::CONTEXT_FULL | C::CONTEXT_SEGMENTS).to_le_bytes());
     let fx = fxsave();
@@ -105,26 +105,34 @@ fn enter_dispatcher(f: &mut InterruptFrame, record: &[u8; E::SIZE], context: &[u
     if dispatcher == 0 {
         return false;
     }
-    let sp = get(context, C::RSP);
-    let Some(base) = sp.checked_sub(E::FRAME_SIZE as u64).map(|b| b & !15) else { return false };
-    if base < crate::mm::aspace::USER_BASE || sp > USER_TOP {
-        return false;
-    }
     let mut frame = [0u8; E::FRAME_SIZE];
     frame[E::FRAME_CONTEXT..E::FRAME_CONTEXT + C::SIZE].copy_from_slice(context);
     frame[E::FRAME_RECORD..E::FRAME_RECORD + E::SIZE].copy_from_slice(record);
-    // The machine frame: what the unwinder pops to get back to the code
-    // that raised the exception.
-    let m = E::FRAME_MACHINE;
-    put(&mut frame, m, get(context, C::RIP));
-    put(&mut frame, m + 8, f.cs);
-    put(&mut frame, m + 16, u64::from(u32::from_le_bytes(context[C::EFLAGS..C::EFLAGS + 4].try_into().unwrap())));
-    put(&mut frame, m + 24, sp);
-    put(&mut frame, m + 32, f.ss);
-    if uaccess::copy_to_user(base, &frame).is_err() {
+    enter_user_frame(f, &mut frame, E::FRAME_MACHINE, context, dispatcher)
+}
+
+/// Writes `frame` below `context`'s stack pointer (16-byte aligned), with
+/// the machine frame at `machine` filled in from `context`, and continues
+/// `f` at `entry` with the stack pointer at the frame. False if the stack
+/// cannot take it.
+pub(super) fn enter_user_frame(f: &mut InterruptFrame, frame: &mut [u8], machine: usize, context: &[u8; C::SIZE], entry: u64) -> bool {
+    let sp = get(context, C::RSP);
+    let Some(base) = sp.checked_sub(frame.len() as u64).map(|b| b & !15) else { return false };
+    if base < crate::mm::aspace::USER_BASE || sp > USER_TOP {
         return false;
     }
-    f.rip = dispatcher;
+    // The machine frame: what the unwinder pops to get back to the code
+    // the thread was running.
+    let m = machine;
+    put(frame, m, get(context, C::RIP));
+    put(frame, m + 8, f.cs);
+    put(frame, m + 16, u64::from(u32::from_le_bytes(context[C::EFLAGS..C::EFLAGS + 4].try_into().unwrap())));
+    put(frame, m + 24, sp);
+    put(frame, m + 32, f.ss);
+    if uaccess::copy_to_user(base, frame).is_err() {
+        return false;
+    }
+    f.rip = entry;
     f.rsp = base;
     f.rflags = (f.rflags & !(RFLAGS_TF | RFLAGS_DF)) | RFLAGS_IF;
     true

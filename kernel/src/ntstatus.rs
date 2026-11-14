@@ -130,3 +130,9 @@ pub const PIPE_BROKEN: NtStatus = s(0xC000_014B);
 pub const HANDLE_NOT_CLOSABLE: NtStatus = s(0xC000_0235);
 pub const CONTROL_C_EXIT: NtStatus = s(0xC000_013A);
 pub const CANCELLED: NtStatus = s(0xC000_0120);
+
+// APCs and thread suspension.
+/// An alertable wait ended to run user APCs.
+pub const USER_APC: NtStatus = 0xC0;
+pub const UNSUCCESSFUL: NtStatus = s(0xC000_0001);
+pub const SUSPEND_COUNT_EXCEEDED: NtStatus = s(0xC000_004A);

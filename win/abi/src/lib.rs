@@ -92,11 +92,15 @@ pub mod sys {
     /// stack commit, stack reserve, attribute list (ignored)). In a process
     /// with ntdll the thread enters `LdrInitializeThunk(start, argument)`.
     pub const NT_CREATE_THREAD_EX: u32 = 32;
-    /// NtResumeThread(thread, out previous suspend count* or 0): starts a
-    /// thread (or the first thread of a child process) created suspended.
+    /// NtResumeThread(thread, out previous suspend count* or 0): lowers
+    /// the suspend count of a thread of the caller's process; the thread
+    /// goes on (or starts, if it was created suspended) at 0. Of another
+    /// process's threads only one created suspended that has not started
+    /// yet (the first thread of a child process) can be resumed.
     pub const NT_RESUME_THREAD: u32 = 33;
     /// NtContinue(CONTEXT*, test alert): the calling thread resumes the
     /// context (as selected by ContextFlags). Does not return on success.
+    /// With test alert, the APCs queued to the thread run first.
     pub const NT_CONTINUE: u32 = 34;
     /// NtRaiseException(EXCEPTION_RECORD*, CONTEXT*, first chance). With
     /// first chance FALSE (no handler took it) the process exits with the
@@ -160,8 +164,10 @@ pub mod sys {
     pub const NT_CREATE_TIMER: u32 = 55;
     /// NtOpenTimer(out handle, access, object attributes).
     pub const NT_OPEN_TIMER: u32 = 56;
-    /// NtSetTimer(timer, due time*, APC routine (must be 0), APC context,
-    /// resume, period (ms), out previous state* or 0).
+    /// NtSetTimer(timer, due time*, APC routine or 0, APC context, resume,
+    /// period (ms), out previous state* or 0). With a routine, each
+    /// expiry queues it as an APC to the calling thread:
+    /// `routine(context, low 32 bits, high 32 bits of the expiry time)`.
     pub const NT_SET_TIMER: u32 = 57;
     /// NtCancelTimer(timer, out current state* or 0).
     pub const NT_CANCEL_TIMER: u32 = 58;
@@ -215,8 +221,21 @@ pub mod sys {
     /// NtFlushKey(key).
     pub const NT_FLUSH_KEY: u32 = 77;
 
+    // ------------------------------------------- APCs and suspension ----
+    /// NtQueueApcThread(thread, routine, argument 1, argument 2, argument
+    /// 3): a thread of the caller's own process. The routine runs in that
+    /// thread, in user mode, as `routine(argument 1, argument 2, argument
+    /// 3, CONTEXT*)`, when it next waits alertably (its wait then returns
+    /// STATUS_USER_APC) or calls NtTestAlert.
+    pub const NT_QUEUE_APC_THREAD: u32 = 78;
+    /// NtTestAlert(): runs the APCs queued to the caller now.
+    pub const NT_TEST_ALERT: u32 = 79;
+    /// NtSuspendThread(thread, out previous suspend count* or 0): a thread
+    /// of the caller's own process (the caller itself too).
+    pub const NT_SUSPEND_THREAD: u32 = 80;
+
     /// One past the highest system call number.
-    pub const COUNT: u32 = 78;
+    pub const COUNT: u32 = 81;
 
     /// Set in `eax` together with the service number when the arguments
     /// are passed as a block: `rdx` points at an array of 64-bit values and
@@ -491,6 +510,22 @@ pub mod exception {
     /// unwinds).
     pub const FRAME_MACHINE: usize = 0x590;
     pub const FRAME_SIZE: usize = 0x5C0;
+}
+
+/// What the kernel pushes on the user stack before entering
+/// `KiUserApcDispatcher` (offsets from the new rsp, which is 16-byte
+/// aligned): the thread's CONTEXT, then a machine frame, as Windows 10
+/// does. The CONTEXT's home area carries the APC: P1Home..P3Home its three
+/// arguments, P4Home its routine.
+pub mod apc {
+    pub const FRAME_CONTEXT: usize = 0x000;
+    /// MACHINE_FRAME { rip, cs, rflags, rsp, ss }.
+    pub const FRAME_MACHINE: usize = 0x4D0;
+    pub const FRAME_SIZE: usize = 0x500;
+    pub const ARGUMENT_1: usize = 0x00;
+    pub const ARGUMENT_2: usize = 0x08;
+    pub const ARGUMENT_3: usize = 0x10;
+    pub const ROUTINE: usize = 0x18;
 }
 
 /// Console IOCTLs (`NtDeviceIoControlFile` on a console handle). Each takes
