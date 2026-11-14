@@ -368,6 +368,9 @@ int main(void)
     SubmitThreadpoolWork(wb);
     SetEvent(release);
     WaitForThreadpoolWorkCallbacks(wb, FALSE);
+    /* The closed object's second callback comes after B: wait for it. */
+    for (int i = 0; i < 10000 && norder < 3; i++)
+        Sleep(1);
     printf("closed with two queued: %s\n", take_order());
 
     /* CallbackMayRunLong in a pool whose one thread is busy with it. */
@@ -495,7 +498,10 @@ int main(void)
     w = CreateThreadpoolWork(asks, (PVOID)'s', NULL);
     SubmitThreadpoolWork(w);
     WaitForThreadpoolWorkCallbacks(w, FALSE);
+    /* The three counts are released at once; the first wait may be early. */
     int got = 0;
+    if (WaitForSingleObject(sem, 10000) == WAIT_OBJECT_0)
+        got = 1;
     while (WaitForSingleObject(sem, 0) == WAIT_OBJECT_0)
         got++;
     printf("ReleaseSemaphoreWhenCallbackReturns(3): %d\n", got);
@@ -510,8 +516,12 @@ int main(void)
     w = CreateThreadpoolWork(asks, (PVOID)'c', NULL);
     SubmitThreadpoolWork(w);
     WaitForThreadpoolWorkCallbacks(w, FALSE);
-    printf("LeaveCriticalSectionWhenCallbackReturns: entered: %s\n", yes(TryEnterCriticalSection(&cs)));
-    LeaveCriticalSection(&cs);
+    int entered = 0;
+    for (int i = 0; i < 10000 && !(entered = TryEnterCriticalSection(&cs)); i++)
+        Sleep(1);
+    printf("LeaveCriticalSectionWhenCallbackReturns: entered: %s\n", yes(entered));
+    if (entered)
+        LeaveCriticalSection(&cs);
     CloseThreadpoolWork(w);
     dll = LoadLibraryA("kernel32.dll");
     w = CreateThreadpoolWork(asks, (PVOID)'f', NULL);
