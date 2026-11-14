@@ -1,0 +1,580 @@
+/* The Windows thread pool. Work objects (several submissions, waiting for
+   their callbacks with and without cancelling the ones not started yet,
+   closing one with callbacks queued), TrySubmitThreadpoolCallback,
+   QueueUserWorkItem, timers (one-shot, periodic, stopped, IsThreadpoolTimerSet,
+   SetThreadpoolTimerEx, a due time in the past), waits (signaled, timed
+   out, one-shot, SetThreadpoolWaitEx, more than 64 at once), a private pool
+   with one thread (callbacks in order, priorities, CallbackMayRunLong),
+   callbacks blocking each other in the default pool, cleanup groups
+   (closing the members with and without cancelling, the cancel callback),
+   and what a callback can leave to the pool (SetEventWhenCallbackReturns,
+   ReleaseSemaphoreWhenCallbackReturns, ReleaseMutexWhenCallbackReturns,
+   LeaveCriticalSectionWhenCallbackReturns, FreeLibraryWhenCallbackReturns,
+   DisassociateCurrentThreadFromCallback). Only results and orders that do
+   not depend on timing are printed. */
+#include <windows.h>
+#include <stdio.h>
+
+static const char *yes(int b)
+{
+    return b ? "yes" : "no";
+}
+
+static DWORD main_id;
+static volatile LONG on_main;
+
+static char order[128];
+static volatile LONG norder;
+
+static void note(char c)
+{
+    LONG i = InterlockedIncrement(&norder) - 1;
+    if (i < (LONG)sizeof order - 1)
+        order[i] = c;
+}
+
+static const char *take_order(void)
+{
+    order[norder < (LONG)sizeof order ? norder : (LONG)sizeof order - 1] = 0;
+    norder = 0;
+    return order;
+}
+
+/* ------------------------------------------------------------- work */
+
+static PTP_WORK expected_work;
+static volatile LONG work_args_ok = 1;
+
+static VOID CALLBACK count_work(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)inst;
+    if (w != expected_work)
+        work_args_ok = 0;
+    if (GetCurrentThreadId() == main_id)
+        on_main = 1;
+    InterlockedIncrement((LONG *)ctx);
+}
+
+static VOID CALLBACK note_work(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)inst;
+    (void)w;
+    note((char)(ULONG_PTR)ctx);
+}
+
+/* A callback that blocks its pool's thread until `release` is set. */
+static HANDLE blocker_started, release;
+
+static VOID CALLBACK blocker(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)inst;
+    (void)ctx;
+    (void)w;
+    SetEvent(blocker_started);
+    WaitForSingleObject(release, INFINITE);
+}
+
+static HANDLE simple_done;
+static volatile LONG simple_ctx_ok;
+
+static VOID CALLBACK simple(PTP_CALLBACK_INSTANCE inst, PVOID ctx)
+{
+    (void)inst;
+    simple_ctx_ok = ctx == (PVOID)0x5150;
+    SetEvent(simple_done);
+}
+
+static DWORD WINAPI user_work_item(LPVOID ctx)
+{
+    simple_ctx_ok = ctx == (PVOID)0x5151;
+    SetEvent(simple_done);
+    return 0;
+}
+
+/* ------------------------------------------------------------ timers */
+
+static volatile LONG timer_count;
+static HANDLE timer_event;
+static LONG timer_target;
+static PTP_TIMER expected_timer;
+static volatile LONG timer_args_ok = 1;
+
+static VOID CALLBACK on_timer(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t)
+{
+    (void)inst;
+    if (t != expected_timer || ctx != (PVOID)0x7177)
+        timer_args_ok = 0;
+    if (InterlockedIncrement(&timer_count) == timer_target)
+        SetEvent(timer_event);
+}
+
+static FILETIME relative_ms(LONG ms)
+{
+    ULARGE_INTEGER u;
+    u.QuadPart = (ULONGLONG)(-(LONGLONG)ms * 10000);
+    FILETIME f;
+    f.dwLowDateTime = u.LowPart;
+    f.dwHighDateTime = u.HighPart;
+    return f;
+}
+
+/* ------------------------------------------------------------- waits */
+
+static volatile LONG wait_count;
+static volatile TP_WAIT_RESULT last_result = 77;
+static HANDLE wait_event;
+static PTP_WAIT expected_wait;
+static volatile LONG wait_args_ok = 1;
+
+static VOID CALLBACK on_wait(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT w, TP_WAIT_RESULT r)
+{
+    (void)inst;
+    if (w != expected_wait || ctx != (PVOID)0x3A17)
+        wait_args_ok = 0;
+    last_result = r;
+    InterlockedIncrement(&wait_count);
+    SetEvent(wait_event);
+}
+
+static volatile LONG many_count;
+static HANDLE many_done;
+
+static VOID CALLBACK on_many(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT w, TP_WAIT_RESULT r)
+{
+    (void)inst;
+    (void)ctx;
+    (void)w;
+    if (r == WAIT_OBJECT_0 && InterlockedIncrement(&many_count) == 70)
+        SetEvent(many_done);
+}
+
+/* ---------------------------------------------------- a callback's asks */
+
+static HANDLE sem, mtx, done_event;
+static CRITICAL_SECTION cs;
+static volatile LONG may_run_long = -1;
+static volatile DWORD may_run_long_error;
+static HMODULE dll;
+
+static VOID CALLBACK asks(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)w;
+    switch ((ULONG_PTR)ctx) {
+    case 'e':
+        SetEventWhenCallbackReturns(inst, done_event);
+        break;
+    case 's':
+        ReleaseSemaphoreWhenCallbackReturns(inst, sem, 3);
+        break;
+    case 'm':
+        WaitForSingleObject(mtx, INFINITE);
+        ReleaseMutexWhenCallbackReturns(inst, mtx);
+        break;
+    case 'c':
+        EnterCriticalSection(&cs);
+        LeaveCriticalSectionWhenCallbackReturns(inst, &cs);
+        break;
+    case 'l':
+        SetLastError(0);
+        may_run_long = CallbackMayRunLong(inst);
+        may_run_long_error = GetLastError();
+        break;
+    case 'f':
+        FreeLibraryWhenCallbackReturns(inst, dll);
+        SetEventWhenCallbackReturns(inst, done_event);
+        break;
+    }
+}
+
+static HANDLE disassociated, go_on;
+static volatile LONG finished;
+
+static VOID CALLBACK leaves_early(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)ctx;
+    (void)w;
+    DisassociateCurrentThreadFromCallback(inst);
+    SetEvent(disassociated);
+    WaitForSingleObject(go_on, INFINITE);
+    finished = 1;
+    SetEvent(done_event);
+}
+
+/* Callbacks that all have to run at once to finish. */
+static volatile LONG gathered;
+
+static VOID CALLBACK gather(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)inst;
+    (void)w;
+    InterlockedIncrement(&gathered);
+    for (int i = 0; i < 2000 && gathered < 8; i++)
+        Sleep(5);
+    if (gathered >= 8)
+        InterlockedIncrement((LONG *)ctx);
+}
+
+/* ---------------------------------------------------- cleanup groups */
+
+static volatile LONG cancel_calls;
+static volatile LONG cancel_cleanup_ok = 1;
+static char cancelled[16];
+static volatile LONG ncancelled;
+
+static VOID CALLBACK on_cancel(PVOID object_ctx, PVOID cleanup_ctx)
+{
+    /* Windows calls it for the callback made with TrySubmitThreadpoolCallback
+       in about one run of fifty and not in the others: not counted. */
+    if (object_ctx == (PVOID)'S')
+        return;
+    if (cleanup_ctx != (PVOID)0xC1EA)
+        cancel_cleanup_ok = 0;
+    InterlockedIncrement(&cancel_calls);
+    LONG i = InterlockedIncrement(&ncancelled) - 1;
+    if (i < 15)
+        cancelled[i] = (char)(ULONG_PTR)object_ctx;
+}
+
+static DWORD WINAPI release_later(LPVOID arg)
+{
+    (void)arg;
+    Sleep(300);
+    SetEvent(release);
+    return 0;
+}
+
+/* Sorts `s` (a few letters) so that the order of calls does not matter. */
+static const char *sorted(char *s, LONG n)
+{
+    s[n] = 0;
+    for (LONG i = 0; i < n; i++)
+        for (LONG j = i + 1; j < n; j++)
+            if (s[j] < s[i]) {
+                char c = s[i];
+                s[i] = s[j];
+                s[j] = c;
+            }
+    return s;
+}
+
+int main(void)
+{
+    main_id = GetCurrentThreadId();
+    blocker_started = CreateEventA(NULL, FALSE, FALSE, NULL);
+    release = CreateEventA(NULL, TRUE, FALSE, NULL);
+    simple_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    done_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+
+    /* Work in the default pool. */
+    LONG n = 0;
+    PTP_WORK w = CreateThreadpoolWork(count_work, &n, NULL);
+    expected_work = w;
+    printf("CreateThreadpoolWork: %s\n", yes(w != NULL));
+    for (int i = 0; i < 10; i++)
+        SubmitThreadpoolWork(w);
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    printf("10 submissions ran %ld times, not on the main thread: %s, arguments right: %s\n", n, yes(!on_main), yes(work_args_ok));
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    printf("waiting again with nothing queued returns: yes\n");
+    CloseThreadpoolWork(w);
+
+    printf("TrySubmitThreadpoolCallback: %d\n", TrySubmitThreadpoolCallback(simple, (PVOID)0x5150, NULL));
+    WaitForSingleObject(simple_done, INFINITE);
+    printf("simple callback ran, context right: %s\n", yes(simple_ctx_ok));
+    printf("QueueUserWorkItem: %d\n", QueueUserWorkItem(user_work_item, (PVOID)0x5151, WT_EXECUTEDEFAULT));
+    WaitForSingleObject(simple_done, INFINITE);
+    printf("work item ran, context right: %s\n", yes(simple_ctx_ok));
+
+    /* Callbacks of the default pool that wait for each other. */
+    LONG all = 0;
+    w = CreateThreadpoolWork(gather, &all, NULL);
+    for (int i = 0; i < 8; i++)
+        SubmitThreadpoolWork(w);
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    printf("8 callbacks that wait for each other all finished: %s\n", yes(all == 8));
+    CloseThreadpoolWork(w);
+
+    /* A private pool with one thread. */
+    PTP_POOL pool = CreateThreadpool(NULL);
+    printf("CreateThreadpool: %s\n", yes(pool != NULL));
+    SetThreadpoolThreadMaximum(pool, 1);
+    printf("SetThreadpoolThreadMinimum: %d\n", SetThreadpoolThreadMinimum(pool, 1));
+    TP_CALLBACK_ENVIRON env;
+    InitializeThreadpoolEnvironment(&env);
+    SetThreadpoolCallbackPool(&env, pool);
+    PTP_WORK b = CreateThreadpoolWork(blocker, NULL, &env);
+    PTP_WORK wa = CreateThreadpoolWork(note_work, (PVOID)'A', &env);
+    PTP_WORK wb = CreateThreadpoolWork(note_work, (PVOID)'B', &env);
+    PTP_WORK wc = CreateThreadpoolWork(note_work, (PVOID)'C', &env);
+    ResetEvent(release);
+    SubmitThreadpoolWork(b);
+    WaitForSingleObject(blocker_started, INFINITE);
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wb);
+    SubmitThreadpoolWork(wc);
+    SubmitThreadpoolWork(wa);
+    SetEvent(release);
+    WaitForThreadpoolWorkCallbacks(wa, FALSE);
+    WaitForThreadpoolWorkCallbacks(wb, FALSE);
+    WaitForThreadpoolWorkCallbacks(wc, FALSE);
+    printf("one thread runs them in order: %s\n", take_order());
+
+    /* Priorities. */
+    TP_CALLBACK_ENVIRON low, high;
+    InitializeThreadpoolEnvironment(&low);
+    SetThreadpoolCallbackPool(&low, pool);
+    SetThreadpoolCallbackPriority(&low, TP_CALLBACK_PRIORITY_LOW);
+    InitializeThreadpoolEnvironment(&high);
+    SetThreadpoolCallbackPool(&high, pool);
+    SetThreadpoolCallbackPriority(&high, TP_CALLBACK_PRIORITY_HIGH);
+    PTP_WORK pl = CreateThreadpoolWork(note_work, (PVOID)'l', &low);
+    PTP_WORK pn = CreateThreadpoolWork(note_work, (PVOID)'n', &env);
+    PTP_WORK ph = CreateThreadpoolWork(note_work, (PVOID)'h', &high);
+    ResetEvent(release);
+    SubmitThreadpoolWork(b);
+    WaitForSingleObject(blocker_started, INFINITE);
+    SubmitThreadpoolWork(pl);
+    SubmitThreadpoolWork(pn);
+    SubmitThreadpoolWork(ph);
+    SubmitThreadpoolWork(pl);
+    SubmitThreadpoolWork(ph);
+    SetEvent(release);
+    WaitForThreadpoolWorkCallbacks(pl, FALSE);
+    WaitForThreadpoolWorkCallbacks(pn, FALSE);
+    WaitForThreadpoolWorkCallbacks(ph, FALSE);
+    printf("priorities (low, normal, high, low, high submitted): %s\n", take_order());
+
+    /* Cancelling callbacks not started yet. */
+    ResetEvent(release);
+    SubmitThreadpoolWork(b);
+    WaitForSingleObject(blocker_started, INFINITE);
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wb);
+    WaitForThreadpoolWorkCallbacks(wa, TRUE);
+    printf("cancelled while the thread was busy: wait returned: yes\n");
+    SetEvent(release);
+    WaitForThreadpoolWorkCallbacks(wb, FALSE);
+    WaitForThreadpoolWorkCallbacks(b, FALSE);
+    printf("ran after the cancel: %s\n", take_order());
+
+    /* Closing a work object with callbacks queued: they still run. */
+    ResetEvent(release);
+    SubmitThreadpoolWork(b);
+    WaitForSingleObject(blocker_started, INFINITE);
+    SubmitThreadpoolWork(wc);
+    SubmitThreadpoolWork(wc);
+    CloseThreadpoolWork(wc);
+    SubmitThreadpoolWork(wb);
+    SetEvent(release);
+    WaitForThreadpoolWorkCallbacks(wb, FALSE);
+    printf("closed with two queued: %s\n", take_order());
+
+    /* CallbackMayRunLong in a pool whose one thread is busy with it. */
+    PTP_WORK ml = CreateThreadpoolWork(asks, (PVOID)'l', &env);
+    SubmitThreadpoolWork(ml);
+    WaitForThreadpoolWorkCallbacks(ml, FALSE);
+    printf("CallbackMayRunLong, one-thread pool: %ld, error %lu\n", may_run_long, may_run_long ? 0 : may_run_long_error);
+    CloseThreadpoolWork(ml);
+    ml = CreateThreadpoolWork(asks, (PVOID)'l', NULL);
+    SubmitThreadpoolWork(ml);
+    WaitForThreadpoolWorkCallbacks(ml, FALSE);
+    printf("CallbackMayRunLong, default pool: %ld\n", may_run_long);
+    CloseThreadpoolWork(ml);
+
+    CloseThreadpoolWork(wa);
+    CloseThreadpoolWork(wb);
+    CloseThreadpoolWork(pl);
+    CloseThreadpoolWork(pn);
+    CloseThreadpoolWork(ph);
+    WaitForThreadpoolWorkCallbacks(b, FALSE);
+    CloseThreadpoolWork(b);
+    DestroyThreadpoolEnvironment(&low);
+    DestroyThreadpoolEnvironment(&high);
+
+    /* Timers. */
+    timer_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    PTP_TIMER t = CreateThreadpoolTimer(on_timer, (PVOID)0x7177, NULL);
+    expected_timer = t;
+    printf("CreateThreadpoolTimer: %s, set: %d\n", yes(t != NULL), IsThreadpoolTimerSet(t));
+    FILETIME due = relative_ms(20);
+    timer_target = 1;
+    SetThreadpoolTimer(t, &due, 0, 0);
+    printf("set: %d\n", IsThreadpoolTimerSet(t));
+    WaitForSingleObject(timer_event, INFINITE);
+    WaitForThreadpoolTimerCallbacks(t, FALSE);
+    Sleep(50);
+    printf("one-shot fired %ld time(s), still set: %d\n", timer_count, IsThreadpoolTimerSet(t));
+    timer_count = 0;
+    timer_target = 5;
+    due = relative_ms(10);
+    SetThreadpoolTimer(t, &due, 10, 0);
+    WaitForSingleObject(timer_event, INFINITE);
+    printf("periodic set: %d\n", IsThreadpoolTimerSet(t));
+    SetThreadpoolTimer(t, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(t, TRUE);
+    LONG c1 = timer_count;
+    Sleep(60);
+    printf("periodic fired 5 times or more: %s, stopped: %s, set: %d\n", yes(c1 >= 5), yes(timer_count == c1), IsThreadpoolTimerSet(t));
+    due = relative_ms(100000);
+    printf("SetThreadpoolTimerEx on a stopped timer: %d\n", SetThreadpoolTimerEx(t, &due, 0, 0));
+    printf("SetThreadpoolTimerEx on a set timer: %d\n", SetThreadpoolTimerEx(t, &due, 0, 0));
+    BOOL was = SetThreadpoolTimerEx(t, NULL, 0, 0);
+    printf("SetThreadpoolTimerEx(NULL) on a set timer: %d, set: %d\n", was, IsThreadpoolTimerSet(t));
+    timer_count = 0;
+    timer_target = 1;
+    due.dwLowDateTime = 1;
+    due.dwHighDateTime = 0;
+    SetThreadpoolTimer(t, &due, 0, 0);
+    WaitForSingleObject(timer_event, INFINITE);
+    printf("a due time in the past fired: %ld\n", timer_count);
+    WaitForThreadpoolTimerCallbacks(t, FALSE);
+    printf("timer arguments right: %s\n", yes(timer_args_ok));
+    CloseThreadpoolTimer(t);
+
+    /* Waits. */
+    wait_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    PTP_WAIT pw = CreateThreadpoolWait(on_wait, (PVOID)0x3A17, NULL);
+    expected_wait = pw;
+    printf("CreateThreadpoolWait: %s\n", yes(pw != NULL));
+    SetThreadpoolWait(pw, ev, NULL);
+    SetEvent(ev);
+    WaitForSingleObject(wait_event, INFINITE);
+    WaitForThreadpoolWaitCallbacks(pw, FALSE);
+    printf("signaled: result %lu, the auto-reset event was taken: %s\n", last_result, yes(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT));
+    SetEvent(ev);
+    Sleep(50);
+    printf("one-shot: callbacks %ld\n", wait_count);
+    ResetEvent(ev);
+    due = relative_ms(30);
+    SetThreadpoolWait(pw, ev, &due);
+    WaitForSingleObject(wait_event, INFINITE);
+    WaitForThreadpoolWaitCallbacks(pw, FALSE);
+    printf("timed out: result %lu, callbacks %ld\n", last_result, wait_count);
+    printf("SetThreadpoolWaitEx when not waiting: %d\n", SetThreadpoolWaitEx(pw, ev, NULL, NULL));
+    printf("SetThreadpoolWaitEx when waiting: %d\n", SetThreadpoolWaitEx(pw, ev, NULL, NULL));
+    printf("SetThreadpoolWaitEx(NULL) when waiting: %d\n", SetThreadpoolWaitEx(pw, NULL, NULL, NULL));
+    SetEvent(ev);
+    Sleep(50);
+    printf("after the cancel: callbacks %ld\n", wait_count);
+    HANDLE manual = CreateEventA(NULL, TRUE, TRUE, NULL);
+    SetThreadpoolWait(pw, manual, NULL);
+    WaitForSingleObject(wait_event, INFINITE);
+    WaitForThreadpoolWaitCallbacks(pw, FALSE);
+    printf("an event already set: result %lu, callbacks %ld, arguments right: %s\n", last_result, wait_count, yes(wait_args_ok));
+    CloseThreadpoolWait(pw);
+
+    /* More waits than one wait call can take. */
+    many_done = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE evs[70];
+    PTP_WAIT waits[70];
+    for (int i = 0; i < 70; i++) {
+        evs[i] = CreateEventA(NULL, FALSE, FALSE, NULL);
+        waits[i] = CreateThreadpoolWait(on_many, NULL, NULL);
+        SetThreadpoolWait(waits[i], evs[i], NULL);
+    }
+    for (int i = 69; i >= 0; i--)
+        SetEvent(evs[i]);
+    printf("70 waits all called back: %s\n", yes(WaitForSingleObject(many_done, 10000) == WAIT_OBJECT_0));
+    for (int i = 0; i < 70; i++) {
+        WaitForThreadpoolWaitCallbacks(waits[i], FALSE);
+        CloseThreadpoolWait(waits[i]);
+        CloseHandle(evs[i]);
+    }
+
+    /* What a callback leaves to the pool. */
+    sem = CreateSemaphoreA(NULL, 0, 10, NULL);
+    mtx = CreateMutexA(NULL, FALSE, NULL);
+    InitializeCriticalSection(&cs);
+    w = CreateThreadpoolWork(asks, (PVOID)'e', NULL);
+    SubmitThreadpoolWork(w);
+    printf("SetEventWhenCallbackReturns: %s\n", yes(WaitForSingleObject(done_event, 10000) == WAIT_OBJECT_0));
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    CloseThreadpoolWork(w);
+    w = CreateThreadpoolWork(asks, (PVOID)'s', NULL);
+    SubmitThreadpoolWork(w);
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    int got = 0;
+    while (WaitForSingleObject(sem, 0) == WAIT_OBJECT_0)
+        got++;
+    printf("ReleaseSemaphoreWhenCallbackReturns(3): %d\n", got);
+    CloseThreadpoolWork(w);
+    w = CreateThreadpoolWork(asks, (PVOID)'m', NULL);
+    SubmitThreadpoolWork(w);
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    DWORD r = WaitForSingleObject(mtx, 10000);
+    printf("ReleaseMutexWhenCallbackReturns: wait %lu\n", r);
+    ReleaseMutex(mtx);
+    CloseThreadpoolWork(w);
+    w = CreateThreadpoolWork(asks, (PVOID)'c', NULL);
+    SubmitThreadpoolWork(w);
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    printf("LeaveCriticalSectionWhenCallbackReturns: entered: %s\n", yes(TryEnterCriticalSection(&cs)));
+    LeaveCriticalSection(&cs);
+    CloseThreadpoolWork(w);
+    dll = LoadLibraryA("kernel32.dll");
+    w = CreateThreadpoolWork(asks, (PVOID)'f', NULL);
+    SubmitThreadpoolWork(w);
+    printf("FreeLibraryWhenCallbackReturns: callback returned: %s\n", yes(WaitForSingleObject(done_event, 10000) == WAIT_OBJECT_0));
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    CloseThreadpoolWork(w);
+    disassociated = CreateEventA(NULL, FALSE, FALSE, NULL);
+    go_on = CreateEventA(NULL, FALSE, FALSE, NULL);
+    w = CreateThreadpoolWork(leaves_early, NULL, NULL);
+    SubmitThreadpoolWork(w);
+    WaitForSingleObject(disassociated, INFINITE);
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    printf("DisassociateCurrentThreadFromCallback: the wait returned while it ran: %s\n", yes(!finished));
+    SetEvent(go_on);
+    WaitForSingleObject(done_event, INFINITE);
+    CloseThreadpoolWork(w);
+
+    /* Cleanup groups. */
+    PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
+    printf("CreateThreadpoolCleanupGroup: %s\n", yes(g != NULL));
+    TP_CALLBACK_ENVIRON genv;
+    InitializeThreadpoolEnvironment(&genv);
+    SetThreadpoolCallbackPool(&genv, pool);
+    SetThreadpoolCallbackCleanupGroup(&genv, g, on_cancel);
+    b = CreateThreadpoolWork(blocker, (PVOID)'b', &genv);
+    wa = CreateThreadpoolWork(note_work, (PVOID)'A', &genv);
+    wb = CreateThreadpoolWork(note_work, (PVOID)'B', &genv);
+    wc = CreateThreadpoolWork(note_work, (PVOID)'C', &genv);
+    t = CreateThreadpoolTimer(on_timer, (PVOID)'T', &genv);
+    pw = CreateThreadpoolWait(on_wait, (PVOID)'W', &genv);
+    ResetEvent(release);
+    SubmitThreadpoolWork(b);
+    WaitForSingleObject(blocker_started, INFINITE);
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wb);
+    TrySubmitThreadpoolCallback(simple, (PVOID)'S', &genv);
+    due = relative_ms(100000);
+    SetThreadpoolTimer(t, &due, 0, 0);
+    SetThreadpoolWait(pw, ev, NULL);
+    CloseHandle(CreateThread(NULL, 0, release_later, NULL, 0, NULL));
+    CloseThreadpoolCleanupGroupMembers(g, TRUE, (PVOID)0xC1EA);
+    printf("members closed, cancelling: ran %s, cancel callback %ld time(s) for \"%s\", context right: %s\n", take_order(), cancel_calls, sorted(cancelled, ncancelled), yes(cancel_cleanup_ok));
+    /* Without cancelling, every queued callback runs first. */
+    cancel_calls = 0;
+    ncancelled = 0;
+    b = CreateThreadpoolWork(blocker, NULL, &genv);
+    wa = CreateThreadpoolWork(note_work, (PVOID)'A', &genv);
+    wb = CreateThreadpoolWork(note_work, (PVOID)'B', &genv);
+    ResetEvent(release);
+    SubmitThreadpoolWork(b);
+    WaitForSingleObject(blocker_started, INFINITE);
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wb);
+    SubmitThreadpoolWork(wa);
+    CloseHandle(CreateThread(NULL, 0, release_later, NULL, 0, NULL));
+    CloseThreadpoolCleanupGroupMembers(g, FALSE, NULL);
+    printf("members closed, not cancelling: ran %s, cancel callback %ld time(s)\n", take_order(), cancel_calls);
+    CloseThreadpoolCleanupGroup(g);
+    DestroyThreadpoolEnvironment(&genv);
+    DestroyThreadpoolEnvironment(&env);
+    CloseThreadpool(pool);
+    printf("done\n");
+    return 0;
+}
