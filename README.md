@@ -12,7 +12,7 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > installs itself to a disk and boots from it. It runs unmodified Windows
 > console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
 > `advapi32`, `msvcrt`, `ucrtbase` and `vcruntime140` load them and their
-> DLLs, and 26 C test programs, each built four ways, print byte for byte
+> DLLs, and 27 C test programs, each built four ways, print byte for byte
 > what they print on Windows. It has a registry with Windows-format hive
 > files, synchronisation objects, pipes, `CreateProcess` and console input.
 > **Not yet:** structured exception handling (a program that uses

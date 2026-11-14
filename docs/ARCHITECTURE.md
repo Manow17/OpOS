@@ -610,9 +610,12 @@ block, termination handler, C++ `catch` or destructor during unwinding ever
 runs. `RaiseException`, `_CxxThrowException` and every CPU exception end
 the process with the exception code, which is what Windows does when no
 handler takes it; `SetUnhandledExceptionFilter` is recorded but its filter
-is not called. The unwinding exports of kernel32 (`RtlUnwind(Ex)`,
-`RtlVirtualUnwind`, `RtlCaptureContext`, `RtlLookupFunctionEntry`) end the
-process with STATUS_NOT_IMPLEMENTED. The plan: `RtlDispatchException`
+is not called. Stack walking works: ntdll's `RtlCaptureContext`,
+`RtlLookupFunctionEntry` (over the loader's lock-free image table) and
+`RtlVirtualUnwind` (`opos_rtl::unwind` on a CONTEXT record), which kernel32
+forwards to; stackwalk.c walks its own stack with them as on Windows.
+kernel32's `RtlUnwind(Ex)` still end the process with
+STATUS_NOT_IMPLEMENTED. The plan: `RtlDispatchException`
 calls vectored handlers, then walks the stack over the `.pdata` of loaded
 modules calling language handlers (`__C_specific_handler`,
 `__CxxFrameHandler3/4`, GCC's handler); `RtlUnwindEx` runs termination

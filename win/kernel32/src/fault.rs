@@ -3,9 +3,12 @@
 //! behave as Windows does when no handler is installed: raising an
 //! exception ends the process with the exception's code.
 //!
-//! The C runtimes only call the unwinding functions on paths that end the
-//! process anyway (error reports after a failed check); reaching one here
-//! ends the process with STATUS_NOT_IMPLEMENTED and a log line naming it.
+//! The stack-walking functions (`RtlCaptureContext`,
+//! `RtlLookupFunctionEntry`, `RtlVirtualUnwind`) are export forwarders to
+//! ntdll's, see build.rs. The C runtimes only call the unwinding
+//! functions (`RtlUnwind`, `RtlUnwindEx`) on paths that end the process
+//! anyway (error reports after a failed check); reaching one here ends the
+//! process with STATUS_NOT_IMPLEMENTED and a log line naming it.
 
 use crate::nt;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -68,21 +71,6 @@ pub unsafe extern "system" fn UnhandledExceptionFilter(pointers: usize) -> i32 {
 pub unsafe extern "system" fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize {
     // SAFETY: forwarded.
     unsafe { ntdll_pc_to_file_header(pc, base) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn RtlCaptureContext(_context: usize) {
-    unsupported("RtlCaptureContext")
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn RtlLookupFunctionEntry(_pc: u64, _base: usize, _history: usize) -> usize {
-    unsupported("RtlLookupFunctionEntry")
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn RtlVirtualUnwind(_kind: u32, _base: u64, _pc: u64, _entry: usize, _context: usize, _data: usize, _frame: usize, _pointers: usize) -> usize {
-    unsupported("RtlVirtualUnwind")
 }
 
 #[unsafe(no_mangle)]

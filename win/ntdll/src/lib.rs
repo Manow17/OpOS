@@ -5,6 +5,7 @@
 //! * [`start`]: thread start and exit
 //! * [`heap`]: `RtlCreateHeap`, `RtlAllocateHeap` and friends
 //! * [`crt`]: the C library functions ntdll exports
+//! * [`unwind`]: stack walking (`RtlCaptureContext`, `RtlVirtualUnwind`, ...)
 
 #![no_std]
 
@@ -21,6 +22,7 @@ pub mod start;
 pub mod sync;
 mod sys;
 pub mod teb;
+pub mod unwind;
 
 #[global_allocator]
 static ALLOC: heap::ProcessHeap = heap::ProcessHeap;

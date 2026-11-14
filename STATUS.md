@@ -64,18 +64,18 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-6. **Windows C programs compared with Windows.** 26 C programs in
+6. **Windows C programs compared with Windows.** 27 C programs in
    `win/tests/c`, each built four ways (MSVC `/MT` and `/MD`, MinGW-w64
    with MSVCRT and with UCRT), run on the Windows host and in OpOS; stdout,
-   stderr and exit code must match byte for byte (104 comparisons). They
+   stderr and exit code must match byte for byte (108 comparisons). They
    cover: argv splitting and the command line, printf, strtod and number
    formatting, math, strings, memory and heaps, files, directories and
    FindFirstFile, file attributes and file pointers, standard input from a
    file and from a pipe, stdio edge cases of both runtimes, pipes and child
    processes, standard handles and handle values, synchronisation objects
    and threads, TLS and fiber-local slots, the registry, the DLL loader
-   (search paths, forwarders, TLS, failed loads, data files) and system
-   information.
+   (search paths, forwarders, TLS, failed loads, data files), system
+   information and walking the program's own stack.
 
 Separately, `cargo test --release -p opos-rtl` runs the host tests of the
 Windows layer's algorithms, many of them differential against the host's
@@ -87,8 +87,8 @@ unwinder (200,000 real code addresses).
 Last run (2026-11-14, QEMU 11.1 on Windows 11): **all steps passed: 88/88
 host tests, 86/86 kernel tests, the shell session, install / boot from disk
 / power-cut recovery (journal clean, fsck clean on the host and in OpOS,
-every synced file complete, registry kept), and 104/104 Windows C program
-builds identical to Windows. `opos-rtl`: 48/48 host tests (3 benchmark and
+every synced file complete, registry kept), and 108/108 Windows C program
+builds identical to Windows. `opos-rtl`: 50/50 host tests (3 benchmark and
 data-dump tests are ignored by default). 0 compiler warnings.**
 
 ### Review of Phase 4
@@ -241,7 +241,7 @@ and has a regression test. The most serious:
 | Thread wake-up latency (semaphore, IPI path) | ~5-6 µs same CPU, ~16-21 µs cross-CPU on average |
 | Token ring, 8 threads, 16,000 hand-offs | ~2.2 µs per hand-off |
 | Memory hog stopped (commit limit ~476 MiB of 512 MiB) | ~0.3 s from start to `STATUS_COMMITMENT_LIMIT` |
-| Windows C programs, 104 builds started one after another by the runner | ~20 s in OpOS, including each process start and its DLL loading |
+| Windows C programs, 108 builds started one after another by the runner | ~20 s in OpOS, including each process start and its DLL loading |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
 
 TCG emulation dominates these numbers; real hardware has not been
@@ -275,7 +275,7 @@ measured.
 | System calls | 78 services with NT semantics and NTSTATUS results: processes and threads (create, suspended start, terminate, query), handles (close, duplicate across processes, flags), virtual memory, image sections and views, events, mutants, semaphores, timers, waits (single, multiple, signal-and-wait, thread alerts), files, volumes, devices, pipes, registry keys, system information and time, `NtContinue`/`NtRaiseException`. Every user pointer is checked and copied with SMAP enforced. | utest, ftest, the kernel object tests, the C programs |
 | Handles and objects | NT-style handle tables (multiples of 4, pseudo-handles -1 and -2, the two low tag bits ignored) for processes, threads, events, mutants, semaphores, timers, files, devices, consoles, pipes, sections and registry keys; inheritance and protection from closing; `NtDuplicateObject` between processes. | utest, ftest, sync.c, handletags.c, edges.c |
 | User faults | Access violations, NX and W^X violations, privileged and illegal instructions, divide by zero, breakpoints, stack overflow, compatibility-mode attempts and memory exhaustion end only the faulting process, with the NTSTATUS Windows uses (no handler can take them yet: see Missing). | `user_faults_kill_only_their_process` (15 kinds), `memory_exhaustion_kills_only_the_process` |
-| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 26 C programs x 4 builds |
+| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 27 C programs x 4 builds |
 | DLL loader (ntdll) | Imports by name and ordinal, API set names, export forwarders (target initialised), static TLS in every thread (also for DLLs loaded later), TLS callbacks, `DllMain` in dependency order, `LoadLibrary`/`FreeLibrary` with reference counts and unloading, failed loads undone, `GetProcAddress`, `LoadLibraryEx` flags (data file, image resource, no references, altered and `LOAD_LIBRARY_SEARCH_*` search paths), `AddDllDirectory`, `SetDllDirectory`, the PEB's module lists. | `windows_program_with_imports_runs`, loader.c, ldrpaths.c, tlsslots.c |
 | Process start | `CreateProcessW/A` with program search, command line and environment checks as on Windows, inherited handles, standard handles given or inherited from the parent, `WaitForSingleObject` on processes, exit codes; `ExitProcess` ends the other threads before DLL detach. | pipes.c, stdhandles.c, cmdline.c, args.c, edges.c, loader.c |
 | Synchronisation objects | Events, mutants (recursive, abandoned), semaphores, waitable timers, process and thread objects; waits on one or up to 64 objects (any or all, atomically), signal-and-wait, timeouts; named objects in `\BaseNamedObjects` with Windows's errors. Threads (suspended at creation too), `TerminateThread`, TLS and fiber-local slots. | 9 kernel object tests, sync.c, tlsslots.c |
@@ -329,7 +329,7 @@ Everything else in the specification is not started. Planned phases are in
 
 | Area | Items | Planned phase |
 | --- | --- | --- |
-| Structured exception dispatch | The kernel delivers exceptions to ntdll and has `NtContinue`/`NtRaiseException`, and `opos-rtl` can unwind x64 stacks, but ntdll has no `KiUserExceptionDispatcher` yet. So every exception, from the CPU, `RaiseException` or a C++ `throw`, ends the process with its code: vectored handlers, `__try`/`__except` and `__finally` blocks, C++ `catch` and destructors during unwinding never run, and `SetUnhandledExceptionFilter`'s filter is not called. Programs that rely on them do not work yet. The unwinding exports (`RtlUnwind(Ex)`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlLookupFunctionEntry`) end the process with STATUS_NOT_IMPLEMENTED. | 4 (first item still open) |
+| Structured exception dispatch | The kernel delivers exceptions to ntdll and has `NtContinue`/`NtRaiseException`, and `opos-rtl` can unwind x64 stacks, but ntdll has no `KiUserExceptionDispatcher` yet. So every exception, from the CPU, `RaiseException` or a C++ `throw`, ends the process with its code: vectored handlers, `__try`/`__except` and `__finally` blocks, C++ `catch` and destructors during unwinding never run, and `SetUnhandledExceptionFilter`'s filter is not called. Programs that rely on them do not work yet. Stack walking works (`RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlVirtualUnwind`; stackwalk.c); `RtlUnwind(Ex)` still end the process with STATUS_NOT_IMPLEMENTED. | 4 (first item still open) |
 | Windows, beyond Phase 4 | APCs, `SuspendThread`, I/O completion ports, named pipes, overlapped I/O on pipes and files, shared memory and file mappings, `scanf`, locales, resources, services, security (tokens, ACLs), COM | 4-6 |
 | Desktop | Compositor, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), user32/gdi32 | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |

@@ -214,3 +214,141 @@ fn lookup_finds_the_containing_function() {
     assert_eq!(lookup(&Raw, base + u64::from(rva), count, 0), None);
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    #[link_name = "RtlLookupFunctionEntry"]
+    fn windows_lookup(pc: u64, base: *mut u64, history: *mut u8) -> u64;
+    #[link_name = "RtlCaptureContext"]
+    fn windows_capture(ctx: *mut Ctx);
+    #[link_name = "RtlPcToFileHeader"]
+    fn windows_image_base(pc: u64, base: *mut u64) -> u64;
+}
+
+/// The host image containing `pc`, as the unwinder sees it.
+fn host_image(pc: u64) -> Option<Image> {
+    let mut base = 0;
+    // SAFETY: an out pointer.
+    if unsafe { windows_image_base(pc, &mut base) } == 0 {
+        return None;
+    }
+    // SAFETY: a loaded image's headers.
+    let h = crate::pe::parse_headers(unsafe { core::slice::from_raw_parts(base as *const u8, 4096) }).ok()?;
+    let (rva, size) = h.dir(crate::pe::DIR_EXCEPTION);
+    Some(Image { base, size: h.size_of_image, table: base + u64::from(rva), count: if rva == 0 { 0 } else { size / 12 } })
+}
+
+/// `lookup_entry` returns the table entry Windows' RtlLookupFunctionEntry
+/// returns, for function starts, ends and middles, and for random points
+/// of the whole image (headers, gaps between functions, data), where
+/// Windows still reports the image base.
+#[test]
+fn lookup_entry_matches_windows() {
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    let mut found = 0;
+    for dll in ["ntdll.dll", "kernel32.dll", "kernelbase.dll", "msvcrt.dll", "ucrtbase.dll"] {
+        let base = crate::host::module(dll) as u64;
+        let image = host_image(base).unwrap();
+        assert_eq!(image.base, base);
+        let mut pcs = Vec::new();
+        for i in (0..image.count).step_by(3) {
+            let f = function_at(&Raw, image.table + 12 * u64::from(i)).unwrap();
+            pcs.extend([f.begin, f.end - 1, f.end, (f.begin + f.end) / 2, f.begin.wrapping_sub(1)].map(|r| base + u64::from(r)));
+        }
+        pcs.extend((0..20_000).map(|_| base + rng.next() % u64::from(image.size)));
+        pcs.extend([base, base + 0x10, base + u64::from(image.size) - 1]);
+        for pc in pcs {
+            let mut their_base = 0xAAAA;
+            // SAFETY: an out pointer; no history table.
+            let theirs = unsafe { windows_lookup(pc, &mut their_base, core::ptr::null_mut()) };
+            assert_eq!(their_base, base, "{dll}+{:#x}: image base", pc - base);
+            let ours = lookup_entry(&Raw, &image, pc);
+            assert_eq!(ours.unwrap_or(0), theirs, "{dll}+{:#x}: entry", pc - base);
+            found += usize::from(ours.is_some());
+        }
+        // Outside the image.
+        assert_eq!(lookup_entry(&Raw, &image, base - 1), None);
+        assert_eq!(lookup_entry(&Raw, &image, base + u64::from(image.size)), None);
+    }
+    assert!(found > 10_000, "only {found} entries found");
+}
+
+/// Captures a real stack with Windows' RtlCaptureContext and walks it to
+/// the end with `lookup_entry` and `virtual_unwind_context`, next to
+/// Windows' RtlLookupFunctionEntry and RtlVirtualUnwind: after every frame
+/// the whole CONTEXT record, the handler, its data, the establisher frame
+/// and the save locations must be the same.
+#[test]
+fn walks_a_real_stack_like_windows() {
+    #[inline(never)]
+    fn descend(n: u32) -> u32 {
+        if n == 0 {
+            let mut ctx = Ctx([0; 0x4D0]);
+            // SAFETY: a CONTEXT-sized, 16-byte aligned record.
+            unsafe { windows_capture(&mut ctx) };
+            // The walk runs below this frame, which stays live: work after
+            // the call keeps it from becoming a tail call.
+            return core::hint::black_box(walk(ctx, descend as *const () as u64));
+        }
+        core::hint::black_box(descend(n - 1))
+    }
+
+    #[inline(never)]
+    fn walk(mut ctx: Ctx, descend: u64) -> u32 {
+        let (mut frames, mut in_descend, mut handlers) = (0u32, 0u32, 0u32);
+        loop {
+            let pc = Regs::from_context(&ctx.0).rip;
+            if pc == 0 {
+                break;
+            }
+            assert!(frames < 256, "no end to the stack");
+            frames += 1;
+            let image = host_image(pc).unwrap_or_else(|| panic!("frame {frames}: {pc:#x} is in no image"));
+            let mut their_base = 0;
+            // SAFETY: an out pointer; no history table.
+            let theirs = unsafe { windows_lookup(pc, &mut their_base, core::ptr::null_mut()) };
+            let ours = lookup_entry(&Raw, &image, pc);
+            assert_eq!(ours.unwrap_or(0), theirs, "frame {frames}: entry of {pc:#x}");
+            assert_eq!(their_base, image.base);
+            let Some(entry) = ours else {
+                // A leaf: the return address is on top of the stack.
+                let mut r = Regs::from_context(&ctx.0);
+                r.rip = Raw.u64(r.gpr[RSP]).unwrap();
+                r.gpr[RSP] += 8;
+                r.store(&mut ctx.0);
+                continue;
+            };
+            let f = function_at(&Raw, entry).unwrap();
+            if image.base + u64::from(f.begin) == descend {
+                in_descend += 1;
+            }
+            let mut next = None;
+            for kind in [UNW_FLAG_NHANDLER, UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER] {
+                let mut their_ctx = Ctx(ctx.0);
+                let (mut data, mut est) = (0u64, 0u64);
+                let mut their_loc = Locations::default();
+                // SAFETY: the function entry of `pc` and a context of this
+                // thread's live stack.
+                let handler = unsafe { RtlVirtualUnwind(kind, image.base, pc, entry as *const Function, &mut their_ctx, &mut data, &mut est, &mut their_loc) };
+                let mut our_ctx = Ctx(ctx.0);
+                let mut our_loc = Locations::default();
+                let step = virtual_unwind_context(kind, &image, pc, f, &mut our_ctx.0, Some(&mut our_loc), &Raw).unwrap_or_else(|e| panic!("frame {frames} at {pc:#x}: {e:?}"));
+                assert!(our_ctx.0 == their_ctx.0, "frame {frames} at {pc:#x}: context differs");
+                assert_eq!(step.handler.unwrap_or(0), handler, "frame {frames}: handler");
+                if handler != 0 {
+                    assert_eq!(step.handler_data, data, "frame {frames}: handler data");
+                    handlers += 1;
+                }
+                assert_eq!(step.establisher, est, "frame {frames}: establisher frame");
+                assert_eq!(our_loc, their_loc, "frame {frames}: save locations");
+                next = Some(our_ctx);
+            }
+            ctx = next.unwrap();
+        }
+        assert_eq!(in_descend, 6, "frames of descend");
+        assert!(handlers > 0, "no frame with a handler");
+        frames
+    }
+
+    assert!(descend(5) > 8);
+}
+

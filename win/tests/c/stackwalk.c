@@ -1,0 +1,245 @@
+/* RtlCaptureContext, RtlLookupFunctionEntry and RtlVirtualUnwind, as error
+   reports and stack traces use them: the program captures its context a
+   few calls deep and walks its own stack back, frame by frame, until the
+   return address leaves its image. Only what does not depend on addresses
+   is printed: which of its functions each frame is in, whether each
+   return address is the one the callee saw, whether stack pointers, save
+   locations and establisher frames lie in their frames, and how many
+   frames there were (the C runtime's start-up frames included, so the
+   count differs between builds, not between systems). A frame here is a
+   function's stack from its stack pointer up to its caller's, plus the
+   32-byte home area above the return address, which belongs to the
+   function too (MSVC keeps locals and saved registers there). */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stddef.h>
+#include <malloc.h>
+#include <xmmintrin.h>
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#define NOINLINE __declspec(noinline)
+#define RETURN_ADDRESS() ((DWORD64)_ReturnAddress())
+#else
+#define NOINLINE __attribute__((noipa))
+#define RETURN_ADDRESS() ((DWORD64)__builtin_return_address(0))
+#endif
+
+#define HOME_AREA 32
+
+static DWORD64 image_lo, image_hi;
+
+static int in_image(DWORD64 a)
+{
+    return a >= image_lo && a < image_hi;
+}
+
+/* What each function saw, in call order: its return address and where one
+   of its locals lives. */
+struct seen {
+    const char *name;
+    DWORD64 fn, ret, local;
+};
+static struct seen seen[16];
+static int nseen;
+
+static void note(const char *name, DWORD64 fn, DWORD64 ret, const volatile void *local)
+{
+    struct seen s = {name, fn, ret, (DWORD64)local};
+    seen[nseen++] = s;
+}
+
+static DWORD64 reg(const CONTEXT *c, int i)
+{
+    DWORD64 v;
+    memcpy(&v, (const char *)c + offsetof(CONTEXT, Rax) + 8 * i, 8);
+    return v;
+}
+
+static PRUNTIME_FUNCTION entry_of(DWORD64 pc)
+{
+    DWORD64 base;
+    return RtlLookupFunctionEntry(pc, &base, NULL);
+}
+
+static int walk(const CONTEXT *start)
+{
+    static CONTEXT ctx;
+    static UNWIND_HISTORY_TABLE history;
+    int frames = 0, leaves = 0, restored = 0, handlers = 0;
+    int same_entries = 1, bases = 1, rising = 1, saves_inside = 1, saves_equal = 1, establishers_ok = 1, handlers_ok = 1, caller_of_main_ok = 1;
+    ctx = *start;
+    while (in_image(ctx.Rip) && frames < 64) {
+        DWORD64 pc = ctx.Rip, rsp = ctx.Rsp, base = 0, base2 = 0;
+        PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(pc, &base, &history);
+        if (RtlLookupFunctionEntry(pc, &base2, NULL) != f || base2 != base)
+            same_entries = 0;
+        if (base != image_lo)
+            bases = 0;
+        if (!f) {
+            /* A leaf function: the return address is on top of the stack. */
+            leaves++;
+            ctx.Rip = *(DWORD64 *)ctx.Rsp;
+            ctx.Rsp += 8;
+            frames++;
+            continue;
+        }
+        KNONVOLATILE_CONTEXT_POINTERS ptrs;
+        memset(&ptrs, 0, sizeof ptrs);
+        PVOID data = NULL;
+        DWORD64 est = 0;
+        PEXCEPTION_ROUTINE h = RtlVirtualUnwind(UNW_FLAG_EHANDLER, base, pc, f, &ctx, &data, &est, &ptrs);
+        if (ctx.Rsp <= rsp)
+            rising = 0;
+        if (est < rsp || est >= ctx.Rsp)
+            establishers_ok = 0;
+        int n = 0;
+        for (int i = 0; i < 16; i++) {
+            DWORD64 at = (DWORD64)ptrs.IntegerContext[i];
+            if (at) {
+                n++;
+                if (at < rsp || at + 8 > ctx.Rsp + HOME_AREA)
+                    saves_inside = 0;
+                if (*(DWORD64 *)at != reg(&ctx, i))
+                    saves_equal = 0;
+            }
+            at = (DWORD64)ptrs.FloatingContext[i];
+            if (at) {
+                n++;
+                if (at < rsp || at + 16 > ctx.Rsp + HOME_AREA)
+                    saves_inside = 0;
+                if (memcmp((void *)at, &ctx.FltSave.XmmRegisters[i], 16) != 0)
+                    saves_equal = 0;
+            }
+        }
+        restored += n;
+        if (h) {
+            handlers++;
+            if (!in_image((DWORD64)h) || !in_image((DWORD64)data))
+                handlers_ok = 0;
+        }
+        if (frames == nseen && pc != seen[0].ret)
+            caller_of_main_ok = 0;
+        if (frames < nseen) {
+            const struct seen *s = &seen[nseen - 1 - frames];
+            int in_fn = entry_of(s->fn) == f;
+            /* The callee (the frame before) saw this return address. */
+            const char *ret = frames == 0 ? "-" : pc == seen[nseen - frames].ret ? "yes" : "no";
+            int local_inside = s->local >= rsp && s->local < ctx.Rsp + HOME_AREA;
+            printf("frame %d: in %s %s, return address as the callee saw it %s, its local inside the frame %s, %d registers restored\n", frames, s->name,
+                   in_fn ? "yes" : "no", ret, local_inside ? "yes" : "no", n);
+        }
+        frames++;
+    }
+    printf("frames in the image: %d (the C runtime's: %d), without an entry: %d\n", frames, frames - nseen, leaves);
+    printf("main's caller found at main's return address: %s\n", frames > nseen && caller_of_main_ok ? "yes" : "no");
+    printf("same entry with and without a history table: %s; image base reported: %s\n", same_entries ? "yes" : "no", bases ? "yes" : "no");
+    printf("stack pointer rises every frame: %s; establisher frames inside their frames: %s\n", rising ? "yes" : "no", establishers_ok ? "yes" : "no");
+    printf("registers restored from the stack: %d, each from inside its frame: %s, equal to the restored value: %s\n", restored, saves_inside ? "yes" : "no",
+           saves_equal ? "yes" : "no");
+    printf("frames with an exception handler: %d, handler and its data in the image: %s\n", handlers, handlers_ok ? "yes" : "no");
+    printf("walk ended outside the image: %s\n", !in_image(ctx.Rip) ? "yes" : "no");
+    return frames;
+}
+
+NOINLINE int capture(int depth)
+{
+    static CONTEXT ctx;
+    volatile int here = depth;
+    note("capture", (DWORD64)capture, RETURN_ADDRESS(), &here);
+    RtlCaptureContext(&ctx);
+    /* The walk runs below this frame, which stays as it was captured. */
+    return walk(&ctx) + here;
+}
+
+static volatile double factor = 0.75;
+
+NOINLINE int level3(int n, double scale)
+{
+    volatile int here = n;
+    note("level3", (DWORD64)level3, RETURN_ADDRESS(), &here);
+    int r = n > 0 ? level3(n - 1, scale * 2) : capture(n);
+    /* Work after the call: it is not a tail call. */
+    return r + here + (int)scale;
+}
+
+NOINLINE int level2(int n)
+{
+    /* A variable-size allocation gives this function a frame pointer. */
+    volatile char *buf = _alloca(16 + (n & 0x30));
+    buf[0] = (char)n;
+    volatile int here = n;
+    note("level2", (DWORD64)level2, RETURN_ADDRESS(), &here);
+    int r = level3(3, 1.0);
+    return r + buf[0] + here;
+}
+
+NOINLINE int level1(int n)
+{
+    /* Lives across the call (in a saved XMM register or on the stack). */
+    double kept = factor * n;
+    volatile int here = n;
+    note("level1", (DWORD64)level1, RETURN_ADDRESS(), &here);
+    int r = level2(n + 1);
+    return r + (int)(kept * here);
+}
+
+static void fill(volatile unsigned char *p, unsigned char v)
+{
+    for (size_t i = 0; i < sizeof(CONTEXT); i++)
+        p[i] = v;
+}
+
+int main(void)
+{
+    static CONTEXT a, b;
+    image_lo = (DWORD64)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(image_lo + ((const IMAGE_DOS_HEADER *)image_lo)->e_lfanew);
+    image_hi = image_lo + nt->OptionalHeader.SizeOfImage;
+
+    printf("== RtlCaptureContext\n");
+    /* Bytes written: those that differ from both fill patterns. */
+    fill((volatile unsigned char *)&a, 0xA5);
+    RtlCaptureContext(&a);
+    fill((volatile unsigned char *)&b, 0x5A);
+    RtlCaptureContext(&b);
+    const unsigned char *pa = (const unsigned char *)&a, *pb = (const unsigned char *)&b;
+    printf("bytes written:");
+    size_t start = 0;
+    int in = 0;
+    for (size_t i = 0; i <= sizeof(CONTEXT); i++) {
+        int w = i < sizeof(CONTEXT) && (pa[i] != 0xA5 || pb[i] != 0x5A);
+        if (w && !in) {
+            start = i;
+            in = 1;
+        } else if (!w && in) {
+            printf(" %#lx-%#lx", (unsigned long)start, (unsigned long)i);
+            in = 0;
+        }
+    }
+    printf("\n");
+    printf("context flags %#lx; MxCsr is MXCSR: %s, and FltSave's too: %s\n", (unsigned long)a.ContextFlags, a.MxCsr == _mm_getcsr() ? "yes" : "no",
+           a.FltSave.MxCsr == a.MxCsr ? "yes" : "no");
+    printf("rip in main: %s\n", entry_of(a.Rip) == entry_of((DWORD64)main) ? "yes" : "no");
+
+    printf("== RtlLookupFunctionEntry\n");
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION f = RtlLookupFunctionEntry((DWORD64)main, &base, NULL);
+    printf("main: entry %s, starts at main %s, image base %s\n", f ? "yes" : "no", f && base + f->BeginAddress == (DWORD64)main ? "yes" : "no",
+           base == image_lo ? "yes" : "no");
+    base = 0;
+    f = RtlLookupFunctionEntry(image_lo + 0x10, &base, NULL);
+    printf("image header: entry %s, image base %s\n", f ? "yes" : "no", base == image_lo ? "yes" : "no");
+    volatile int local = 0;
+    base = 0x1234;
+    f = RtlLookupFunctionEntry((DWORD64)&local, &base, NULL);
+    printf("stack address: entry %s, image base left alone %s\n", f ? "yes" : "no", base == 0x1234 ? "yes" : "no");
+
+    printf("== walk\n");
+    volatile int here = 0;
+    note("main", (DWORD64)main, RETURN_ADDRESS(), &here);
+    int r = level1(7);
+    printf("result %d\n", r + here + local);
+    return 0;
+}

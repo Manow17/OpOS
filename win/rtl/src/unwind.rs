@@ -12,6 +12,8 @@
 //! The format is Microsoft's published x64 exception-handling ABI;
 //! version 1 and 2 unwind information are both read.
 
+use opos_winabi::context as cx;
+
 /// Unwind register numbers 0-15: RAX RCX RDX RBX RSP RBP RSI RDI R8-R15.
 pub const RSP: usize = 4;
 
@@ -108,8 +110,8 @@ pub fn function_at(m: &dyn Memory, addr: u64) -> Option<Function> {
 }
 
 /// Binary search of a sorted RUNTIME_FUNCTION table (`count` entries at
-/// `table`) for the entry containing RVA `rva`.
-pub fn lookup(m: &dyn Memory, table: u64, count: u32, rva: u32) -> Option<Function> {
+/// `table`) for the entry containing RVA `rva`: its index and contents.
+fn search(m: &dyn Memory, table: u64, count: u32, rva: u32) -> Option<(u32, Function)> {
     let (mut lo, mut hi) = (0u32, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -119,10 +121,81 @@ pub fn lookup(m: &dyn Memory, table: u64, count: u32, rva: u32) -> Option<Functi
         } else if rva >= f.end {
             lo = mid + 1;
         } else {
-            return Some(f);
+            return Some((mid, f));
         }
     }
     None
+}
+
+/// Binary search of a sorted RUNTIME_FUNCTION table (`count` entries at
+/// `table`) for the entry containing RVA `rva`.
+pub fn lookup(m: &dyn Memory, table: u64, count: u32, rva: u32) -> Option<Function> {
+    search(m, table, count, rva).map(|(_, f)| f)
+}
+
+/// `RtlLookupFunctionEntry` within one image: the address of the table
+/// entry covering `pc`, or None for code no entry covers (leaf functions,
+/// gaps, headers) and for a `pc` outside the image. The entry is returned
+/// as the table has it (an indirect entry is not followed here; unwinding
+/// follows it).
+pub fn lookup_entry(m: &dyn Memory, image: &Image, pc: u64) -> Option<u64> {
+    let rva = pc.checked_sub(image.base).filter(|&r| r < u64::from(image.size))?;
+    let (i, _) = search(m, image.table, image.count, rva as u32)?;
+    Some(image.table + 12 * u64::from(i))
+}
+
+/// An x64 CONTEXT record as bytes (layout: `opos_winabi::context`).
+pub type Context = [u8; cx::SIZE];
+
+// The integer registers are stored in unwind register order, the XMM
+// registers one after the other.
+const _: () = assert!(cx::RCX == cx::RAX + 8 && cx::RSP == cx::RAX + 8 * RSP && cx::R15 == cx::RAX + 8 * 15);
+
+impl Regs {
+    /// The registers of a CONTEXT record that unwinding reads and changes.
+    pub fn from_context(c: &Context) -> Regs {
+        let u64_at = |at: usize| u64::from_le_bytes(c[at..at + 8].try_into().unwrap_or_default());
+        let mut r = Regs { rip: u64_at(cx::RIP), ..Regs::default() };
+        for (i, g) in r.gpr.iter_mut().enumerate() {
+            *g = u64_at(cx::RAX + 8 * i);
+        }
+        for (i, x) in r.xmm.iter_mut().enumerate() {
+            let at = cx::XMM0 + 16 * i;
+            *x = u128::from_le_bytes(c[at..at + 16].try_into().unwrap_or_default());
+        }
+        r
+    }
+
+    /// Stores the registers into a CONTEXT record; its other fields are
+    /// left as they are.
+    pub fn store(&self, c: &mut Context) {
+        c[cx::RIP..cx::RIP + 8].copy_from_slice(&self.rip.to_le_bytes());
+        for (i, g) in self.gpr.iter().enumerate() {
+            c[cx::RAX + 8 * i..cx::RAX + 8 * i + 8].copy_from_slice(&g.to_le_bytes());
+        }
+        for (i, x) in self.xmm.iter().enumerate() {
+            let at = cx::XMM0 + 16 * i;
+            c[at..at + 16].copy_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+/// [`virtual_unwind`] on a CONTEXT record (what `RtlVirtualUnwind` does):
+/// on success the record holds the caller's context. On failure it is
+/// left unchanged.
+pub fn virtual_unwind_context(
+    handler_type: u32,
+    image: &Image,
+    pc: u64,
+    f: Function,
+    context: &mut Context,
+    locations: Option<&mut Locations>,
+    m: &dyn Memory,
+) -> Result<Step, UnwindError> {
+    let mut regs = Regs::from_context(context);
+    let step = virtual_unwind(handler_type, image, pc, f, &mut regs, locations, m)?;
+    regs.store(context);
+    Ok(step)
 }
 
 /// Undoes one frame: `regs` (with `rip` = `pc`) becomes the caller's
