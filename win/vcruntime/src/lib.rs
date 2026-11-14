@@ -2,9 +2,10 @@
 //! programs.
 //!
 //! Its string functions are forwarders to ucrtbase.dll, which has the same
-//! functions, and the `__try` handler (`__C_specific_handler`) is a
-//! forwarder to ntdll's (see build.rs). What is left here is the C++ side,
-//! reduced to what makes sense while OpOS does not unwind: a C++ exception
+//! functions, and the `__try` handler (`__C_specific_handler`),
+//! `_local_unwind`, `setjmp` and `longjmp` are forwarders to ntdll's (see
+//! build.rs). What is left here is the C++ side, reduced to what makes
+//! sense while OpOS has no C++ exception handling: a C++ exception
 //! is raised and dispatched like any other, but no `catch` takes it, so
 //! unless a vectored handler or a filter continues it, it ends the process
 //! the way an unhandled exception does. A pure virtual call and

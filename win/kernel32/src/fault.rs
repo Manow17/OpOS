@@ -5,37 +5,19 @@
 //!
 //! Export forwarders to ntdll (see build.rs): the stack-walking functions
 //! (`RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`,
-//! `RtlVirtualUnwind`), `RtlRaiseException`, and the vectored handler
-//! functions (`AddVectoredExceptionHandler` is
-//! `RtlAddVectoredExceptionHandler`, and so on).
-//!
-//! The C runtimes only call the unwinding functions (`RtlUnwind`,
-//! `RtlUnwindEx`) on paths that end the process anyway (error reports
-//! after a failed check); reaching one here ends the process with
-//! STATUS_NOT_IMPLEMENTED and a log line naming it.
+//! `RtlVirtualUnwind`), the unwinding functions (`RtlUnwind`,
+//! `RtlUnwindEx`, `RtlRestoreContext`, `_local_unwind`; MSVC's static C
+//! runtime calls them from here), `RtlRaiseException`, and the vectored handler functions
+//! (`AddVectoredExceptionHandler` is `RtlAddVectoredExceptionHandler`, and
+//! so on).
 
-use crate::nt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use opos_winabi::exception::{self as ex, Record};
-
-const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn RtlRaiseException(record: *mut Record);
     fn RtlSetUnhandledExceptionFilter(filter: unsafe extern "system" fn(usize) -> i32);
-}
-
-fn end_process(code: i32) -> ! {
-    loop {
-        // SAFETY: ends the calling process.
-        unsafe { nt::NtTerminateProcess(usize::MAX, code) };
-    }
-}
-
-fn unsupported(name: &str) -> ! {
-    opos_dllrt::log(format_args!("{name} is not supported yet: ending the process"));
-    end_process(STATUS_NOT_IMPLEMENTED)
 }
 
 /// Raises a software exception. Of `flags` only EXCEPTION_NONCONTINUABLE
@@ -88,14 +70,4 @@ pub unsafe extern "system" fn UnhandledExceptionFilter(pointers: usize) -> i32 {
         }
     }
     ex::EXECUTE_HANDLER
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn RtlUnwind(_frame: usize, _ip: usize, _record: usize, _value: usize) {
-    unsupported("RtlUnwind")
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn RtlUnwindEx(_frame: usize, _ip: usize, _record: usize, _value: usize, _context: usize, _history: usize) {
-    unsupported("RtlUnwindEx")
 }
