@@ -5,6 +5,12 @@
 //! `// toolchains: mt md` line is built only with those (MinGW's C compiler
 //! has no `__try`, for example).
 //!
+//! A program may also be C++ (`x.cpp`): MSVC builds it with `/EHsc`, MinGW
+//! with `g++ -static`, so that the C++ runtime is inside the executable
+//! (it uses only the system's exception functions). C++ programs use
+//! `printf`, not iostreams. `OPOS_CTEST_ONLY=a,b cargo xtask ctest` runs
+//! only the programs named.
+//!
 //! Both runs use the same runner (`runtests.exe`, win/runner), which starts
 //! each program with `CreateProcessW` and its output redirected to files.
 //! For OpOS the programs, the runner and its list go on an OpFS disk image;
@@ -66,15 +72,27 @@ fn toolchains() -> Vec<Toolchain> {
     out
 }
 
-/// The test programs' names (`hello` for hello.c), sorted.
+/// The test programs' names (`hello` for hello.c, `throw` for throw.cpp),
+/// sorted.
 fn programs(src: &Path) -> Result<Vec<String>, String> {
     let mut v: Vec<String> = fs::read_dir(src)
         .map_err(|e| format!("reading {}: {e}", src.display()))?
         .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".c")).map(String::from))
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".c").or_else(|| n.strip_suffix(".cpp"))).map(String::from))
         .collect();
     v.sort();
+    v.dedup();
     Ok(v)
+}
+
+/// Whether program `p` is C++ (`p.cpp`) rather than C (`p.c`).
+fn is_cpp(src: &Path, p: &str) -> bool {
+    src.join(format!("{p}.cpp")).is_file()
+}
+
+/// Program `p`'s source file.
+fn source(src: &Path, p: &str) -> PathBuf {
+    src.join(if is_cpp(src, p) { format!("{p}.cpp") } else { format!("{p}.c") })
 }
 
 /// The toolchains each program is built with: those named on its
@@ -84,7 +102,7 @@ fn programs(src: &Path) -> Result<Vec<String>, String> {
 fn limits(src: &Path, progs: &[String]) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut out = BTreeMap::new();
     for p in progs {
-        let path = src.join(format!("{p}.c"));
+        let path = source(src, p);
         let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         if let Some(names) = text.lines().find_map(|l| l.trim().strip_prefix("// toolchains:")) {
             out.insert(p.clone(), names.split_whitespace().map(String::from).collect());
@@ -112,9 +130,10 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
             fs::create_dir_all(&obj).map_err(|e| format!("creating {}: {e}", obj.display()))?;
             let mut script = format!("@echo off\r\ncall \"{}\" >nul\r\n", vcvars.display());
             for p in progs {
+                let cpp = if is_cpp(src, p) { "/EHsc " } else { "" };
                 script.push_str(&format!(
-                    "cl /nologo /O2 {flag} \"{}\" /Fe:\"{}\" /Fo:\"{}\" >\"{}\" || exit /b 1\r\n",
-                    src.join(format!("{p}.c")).display(),
+                    "cl /nologo /O2 {flag} {cpp}\"{}\" /Fe:\"{}\" /Fo:\"{}\" >\"{}\" || exit /b 1\r\n",
+                    source(src, p).display(),
                     out.join(format!("{p}-{}.exe", t.name)).display(),
                     obj.join(format!("{p}-{}.obj", t.name)).display(),
                     obj.join(format!("{p}-{}.log", t.name)).display(),
@@ -131,15 +150,20 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
             let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap_or_default());
             for p in progs {
                 let exe = out.join(format!("{p}-{}.exe", t.name));
-                let o = Command::new(bin.join("gcc.exe"))
-                    .args(["-O2", "-o"])
+                // C++: the C++ runtime (libstdc++, libgcc's unwinder) linked in.
+                let (driver, extra): (&str, &[&str]) = if is_cpp(src, p) { ("g++.exe", &["-static"]) } else { ("gcc.exe", &[]) };
+                let file = source(src, p);
+                let o = Command::new(bin.join(driver))
+                    .arg("-O2")
+                    .args(extra)
+                    .arg("-o")
                     .arg(&exe)
-                    .arg(src.join(format!("{p}.c")))
+                    .arg(&file)
                     .env("PATH", &path)
                     .output()
-                    .map_err(|e| format!("running gcc: {e}"))?;
+                    .map_err(|e| format!("running {driver}: {e}"))?;
                 if !o.status.success() {
-                    return Err(format!("{} build of {p}.c failed:\n{}", t.name, String::from_utf8_lossy(&o.stderr)));
+                    return Err(format!("{} build of {} failed:\n{}", t.name, file.display(), String::from_utf8_lossy(&o.stderr)));
                 }
             }
         }
@@ -351,7 +375,15 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     if tools.is_empty() {
         return Ok("Windows C programs: skipped (no MSVC or MinGW toolchain found)\n".into());
     }
-    let progs = programs(&src)?;
+    let mut progs = programs(&src)?;
+    // OPOS_CTEST_ONLY=a,b runs just those programs (for working on one).
+    if let Some(only) = std::env::var_os("OPOS_CTEST_ONLY") {
+        let only: Vec<String> = only.to_string_lossy().split(',').map(|s| s.trim().to_string()).collect();
+        progs.retain(|p| only.contains(p));
+        if progs.is_empty() {
+            return Err("OPOS_CTEST_ONLY names no test program".into());
+        }
+    }
     let args = arguments(&src)?;
     let limits = limits(&src, &progs)?;
     let builds = |p: &str, t: &Toolchain| limits.get(p).is_none_or(|names| names.iter().any(|n| n == t.name));
