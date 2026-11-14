@@ -60,8 +60,7 @@ int main(void)
     setter.join();
 
     /* A packaged task run on a thread: the exception it throws is in the
-       future. (`std::async` is not used: MSVC's runs it on the Windows
-       thread pool, which OpOS does not have.) */
+       future. (cxxasync.cpp does the same through `std::async`.) */
     std::packaged_task<int()> task([]() -> int { throw std::runtime_error("from the task"); });
     std::future<int> result = task.get_future();
     std::thread runner(std::move(task));

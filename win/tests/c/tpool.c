@@ -575,6 +575,29 @@ int main(void)
     DestroyThreadpoolEnvironment(&genv);
     DestroyThreadpoolEnvironment(&env);
     CloseThreadpool(pool);
+
+    /* Pools made, used and closed again: their threads are told to leave. */
+    LONG pools_ok = 1;
+    for (int i = 0; i < 20; i++) {
+        PTP_POOL p = CreateThreadpool(NULL);
+        SetThreadpoolThreadMinimum(p, 2);
+        TP_CALLBACK_ENVIRON e;
+        InitializeThreadpoolEnvironment(&e);
+        SetThreadpoolCallbackPool(&e, p);
+        LONG c = 0;
+        PTP_WORK k = CreateThreadpoolWork(count_work, &c, &e);
+        expected_work = k;
+        for (int j = 0; j < 5; j++)
+            SubmitThreadpoolWork(k);
+        WaitForThreadpoolWorkCallbacks(k, FALSE);
+        if (c != 5)
+            pools_ok = 0;
+        CloseThreadpoolWork(k);
+        DestroyThreadpoolEnvironment(&e);
+        CloseThreadpool(p);
+    }
+    Sleep(100);
+    printf("20 pools made, used and closed again: %s\n", yes(pools_ok && work_args_ok));
     printf("done\n");
     return 0;
 }
