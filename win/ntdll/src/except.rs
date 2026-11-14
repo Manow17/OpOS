@@ -3,8 +3,10 @@
 //!
 //! 1. the vectored exception handlers (`RtlAddVectoredExceptionHandler`),
 //!    first to last, until one returns EXCEPTION_CONTINUE_EXECUTION;
-//! 2. (not yet: the frame-based handlers of the functions on the stack,
-//!    `__try`/`__except` and the C++ runtime's; see [`dispatch`]);
+//! 2. the frame-based handlers ([`RtlDispatchException`]): the language
+//!    handler of each function on the stack, from the raiser outwards, such
+//!    as `__C_specific_handler` for `__try`/`__except` (scope.rs), until one
+//!    returns ExceptionContinueExecution;
 //! 3. the top-level filter (`RtlSetUnhandledExceptionFilter`: kernel32's
 //!    `UnhandledExceptionFilter`, which asks the program's own filter).
 //!
@@ -14,25 +16,30 @@
 //! which handlers may have changed, with NtContinue. When nothing does,
 //! NtRaiseException without first chance ends the process with the
 //! exception code. All of this is what Windows does (compared in
-//! win/tests/c/raise.c), including the parts that are easy to get wrong:
-//! a vectored handler may continue a noncontinuable exception, and the
-//! continue handlers also run after the filter continues.
+//! win/tests/c/raise.c and seh.c), including the parts that are easy to get
+//! wrong: a vectored handler may continue a noncontinuable exception, and
+//! the continue handlers also run after a frame's handler or the filter
+//! continues.
 //!
-//! CPU exceptions (which the kernel sends to `KiUserExceptionDispatcher`)
-//! are not dispatched yet.
+//! Not yet: unwinding (`RtlUnwindEx`; so no `__except` block, and no
+//! `__finally` because of an exception, runs), and CPU exceptions (which
+//! the kernel sends to `KiUserExceptionDispatcher`).
 
 use crate::nt::{NtContinue, NtRaiseException, NtTerminateProcess};
 use crate::sync::Lock;
+use crate::teb;
 use crate::unwind::{RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use opos_rtl::unwind::{Context, Function, UNW_FLAG_NHANDLER};
+use opos_rtl::unwind::{Context, Function, UNW_FLAG_EHANDLER, UNW_FLAG_NHANDLER};
 use opos_winabi::context as cx;
 use opos_winabi::exception::{self as ex, Record};
+use opos_winabi::teb as T;
 
 const STATUS_NONCONTINUABLE_EXCEPTION: u32 = 0xC000_0025;
+const STATUS_INVALID_DISPOSITION: u32 = 0xC000_0026;
 
 /// Ends the process with `status`, as an exception nothing handles does.
 /// For failures inside ntdll itself (malformed unwind data); these are not
@@ -42,7 +49,7 @@ pub fn raise_status(status: i32) -> ! {
     end_process(status as u32)
 }
 
-fn end_process(code: u32) -> ! {
+pub(crate) fn end_process(code: u32) -> ! {
     loop {
         // SAFETY: terminating ourselves.
         unsafe { NtTerminateProcess(usize::MAX, code as usize) };
@@ -65,6 +72,10 @@ struct AlignedContext(Context);
 
 fn get(c: &Context, at: usize) -> u64 {
     u64::from_le_bytes(c[at..at + 8].try_into().unwrap())
+}
+
+fn put(c: &mut Context, at: usize, v: u64) {
+    c[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
 // ------------------------------------------------------ vectored handlers ----
@@ -278,6 +289,166 @@ fn resume(context: *mut Context) -> ! {
     raise_status(status)
 }
 
+/// Raises the noncontinuable exception `code` (as RtlRaiseStatus does), as
+/// Windows does when a handler tries to continue a noncontinuable
+/// exception. Windows links no nested record to it (measured: its
+/// ExceptionRecord is null), so neither does this. Returns if a vectored
+/// handler continues it.
+fn raise_noncontinuable(code: u32) {
+    let mut r = Record::new(code, ex::NONCONTINUABLE);
+    // SAFETY: a valid record.
+    unsafe { RtlRaiseException(&mut r) };
+}
+
+// ------------------------------------------------- frame-based handlers ----
+
+/// DISPATCHER_CONTEXT: what a frame's language handler is told about the
+/// frame (Microsoft's x64 exception-handling documentation; the layout is
+/// winnt.h's).
+#[repr(C)]
+pub struct DispatcherContext {
+    /// Where the frame's function is: the return address into it (or, for
+    /// the frame that raised, the instruction that did).
+    pub control_pc: u64,
+    pub image_base: u64,
+    /// Its RUNTIME_FUNCTION entry.
+    pub function_entry: *const Function,
+    pub establisher_frame: u64,
+    /// Where an unwind continues (unwinding only).
+    pub target_ip: u64,
+    /// The context of the frame's caller: the frame undone.
+    pub context: *mut Context,
+    pub language_handler: usize,
+    /// The handler's data in the unwind information (for
+    /// `__C_specific_handler`, the scope table).
+    pub handler_data: usize,
+    pub history_table: *mut u8,
+    /// The handler's entry to start from (0 when dispatching).
+    pub scope_index: u32,
+    pub fill: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<DispatcherContext>() == 0x50);
+
+/// PEXCEPTION_ROUTINE: a frame's language handler. Returns an
+/// EXCEPTION_DISPOSITION.
+type LanguageHandler = unsafe extern "system" fn(*mut Record, u64, *mut Context, *mut DispatcherContext) -> i32;
+
+/// UNWIND_HISTORY_TABLE: a cache of function entries for
+/// RtlLookupFunctionEntry. OpOS's does not use one, but handlers may pass
+/// it on, so they get a zeroed table.
+const HISTORY_TABLE_SIZE: usize = 0xD8;
+
+/// The current thread's stack: (StackLimit, StackBase) from its TEB.
+fn stack_limits() -> (u64, u64) {
+    let t = teb::teb();
+    // SAFETY: fields of the current thread's TEB.
+    unsafe { (teb::get(t, T::STACK_LIMIT), teb::get(t, T::STACK_BASE)) }
+}
+
+/// The frame search: offers the exception to the language handler
+/// (UNW_FLAG_EHANDLER) of each function on the stack, from the one
+/// `context` is in outwards, as Microsoft's x64 exception-handling
+/// documentation describes. Each handler gets the record, the frame's
+/// establisher frame, `context` (the exception's, which it may change) and
+/// a [`DispatcherContext`] about the frame. Returns true when one returns
+/// ExceptionContinueExecution: the thread is to resume from `context`.
+/// Returns false at the end of the stack, or at a frame whose establisher
+/// frame is not in the thread's stack (which marks the record
+/// EXCEPTION_STACK_INVALID).
+///
+/// On Windows this function also calls the vectored handlers; here
+/// [`dispatch`] does, before it.
+///
+/// Not yet: ExceptionNestedException and ExceptionCollidedUnwind, which
+/// come from the dispatcher's and the unwinder's own frames (an exception
+/// raised while a handler runs, an unwind that meets another); OpOS has no
+/// such frames yet, so for now these answers are treated as invalid. A
+/// handler that raises an exception of its own works: that one is
+/// dispatched from where it is raised, through all the frames again,
+/// without EXCEPTION_NESTED_CALL.
+///
+/// # Safety
+/// `record` and `context` are valid; `context` is where the exception was
+/// raised.
+#[allow(non_snake_case)]
+unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bool {
+    let (low, high) = stack_limits();
+    // Frames are undone on a copy; handlers get the original.
+    // SAFETY: the caller's context.
+    let mut walk = AlignedContext(unsafe { *context });
+    let mut history = [0u8; HISTORY_TABLE_SIZE];
+    loop {
+        let (pc, sp) = (get(&walk.0, cx::RIP), get(&walk.0, cx::RSP));
+        // The end of the stack: the thread's first function "returns" to
+        // the 0 the kernel left above its home area.
+        if pc == 0 || sp >= high {
+            return false;
+        }
+        let mut base = 0;
+        // SAFETY: a valid out pointer.
+        let entry = unsafe { RtlLookupFunctionEntry(pc, &mut base, history.as_mut_ptr() as usize) };
+        if entry == 0 {
+            // A leaf function: the return address is on top of the stack.
+            if sp < low || sp & 7 != 0 {
+                // SAFETY: the caller's record.
+                unsafe { (*record).flags |= ex::STACK_INVALID };
+                return false;
+            }
+            // SAFETY: inside the thread's stack.
+            put(&mut walk.0, cx::RIP, unsafe { (sp as *const u64).read() });
+            put(&mut walk.0, cx::RSP, sp + 8);
+            continue;
+        }
+        let (mut data, mut frame) = (0usize, 0u64);
+        // SAFETY: the entry covering `pc` and a context at `pc`; valid out
+        // pointers.
+        let handler = unsafe { RtlVirtualUnwind(UNW_FLAG_EHANDLER, base, pc, entry as *const Function, &mut walk.0, &mut data, &mut frame, null_mut()) };
+        if frame < low || frame > high || frame & 7 != 0 {
+            // SAFETY: the caller's record.
+            unsafe { (*record).flags |= ex::STACK_INVALID };
+            return false;
+        }
+        if handler == 0 {
+            continue;
+        }
+        let mut dc = DispatcherContext {
+            control_pc: pc,
+            image_base: base,
+            function_entry: entry as *const Function,
+            establisher_frame: frame,
+            target_ip: 0,
+            context: &mut walk.0,
+            language_handler: handler,
+            handler_data: data,
+            history_table: history.as_mut_ptr(),
+            scope_index: 0,
+            fill: 0,
+        };
+        // SAFETY: the frame's language handler: EXCEPTION_DISPOSITION
+        // h(EXCEPTION_RECORD*, ULONG64, CONTEXT*, DISPATCHER_CONTEXT*).
+        let handler: LanguageHandler = unsafe { core::mem::transmute(handler) };
+        // SAFETY: as above, with valid arguments.
+        match unsafe { handler(record, frame, context, &mut dc) } {
+            ex::DISPOSITION_CONTINUE_EXECUTION => {
+                // SAFETY: the caller's record.
+                if unsafe { (*record).flags } & ex::NONCONTINUABLE == 0 {
+                    return true;
+                }
+                // It cannot continue: a new exception says so. If a
+                // vectored handler continues that one, the search goes on
+                // with the next frame.
+                raise_noncontinuable(STATUS_NONCONTINUABLE_EXCEPTION);
+            }
+            ex::DISPOSITION_CONTINUE_SEARCH => {}
+            _ => {
+                raise_noncontinuable(STATUS_INVALID_DISPOSITION);
+                end_process(STATUS_INVALID_DISPOSITION);
+            }
+        }
+    }
+}
+
 /// Offers the exception to the handlers (see the module comment). Resumes
 /// the thread if one takes it; otherwise ends the process.
 ///
@@ -291,11 +462,11 @@ unsafe fn dispatch(record: *mut Record, context: *mut Context) -> ! {
         resume(context);
     }
 
-    // The frame-based handlers go here, in a later step: walk the stack
-    // from `context` with RtlLookupFunctionEntry and RtlVirtualUnwind and
-    // call each frame's exception handler (UNW_FLAG_EHANDLER), such as
-    // __C_specific_handler for __try/__except. The top-level filter is
-    // then what is left when none takes it.
+    // SAFETY: the caller's record and context.
+    if unsafe { RtlDispatchException(record, context) } {
+        call(CONTINUE_HANDLERS, &mut pointers);
+        resume(context);
+    }
 
     let filter = FILTER.load(Ordering::Acquire);
     if filter != 0 {
@@ -305,11 +476,8 @@ unsafe fn dispatch(record: *mut Record, context: *mut Context) -> ! {
         if unsafe { filter(&mut pointers) } == ex::CONTINUE_EXECUTION {
             // SAFETY: the caller's record.
             if unsafe { (*record).flags } & ex::NONCONTINUABLE != 0 {
-                // As on Windows: a new, noncontinuable exception about it.
-                let mut nested = Record::new(STATUS_NONCONTINUABLE_EXCEPTION, ex::NONCONTINUABLE);
-                nested.record = record;
-                // SAFETY: a valid record.
-                unsafe { RtlRaiseException(&mut nested) };
+                // As on Windows: a new, noncontinuable exception.
+                raise_noncontinuable(STATUS_NONCONTINUABLE_EXCEPTION);
                 end_process(STATUS_NONCONTINUABLE_EXCEPTION);
             }
             call(CONTINUE_HANDLERS, &mut pointers);

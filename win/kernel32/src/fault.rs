@@ -1,7 +1,7 @@
 //! Exception-related exports. `RaiseException` builds the exception record
 //! and hands it to ntdll's `RtlRaiseException`, which offers it to the
-//! vectored handlers and then the top-level filter (see ntdll's except.rs;
-//! frame-based handlers, `__try`, are not searched yet).
+//! vectored handlers, the frame-based handlers (`__try` filters) and then
+//! the top-level filter (see ntdll's except.rs).
 //!
 //! Export forwarders to ntdll (see build.rs): the stack-walking functions
 //! (`RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`,

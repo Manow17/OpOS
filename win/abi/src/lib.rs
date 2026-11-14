@@ -435,6 +435,13 @@ pub mod exception {
     pub const CONTINUE_SEARCH: i32 = 0;
     pub const EXECUTE_HANDLER: i32 = 1;
 
+    /// What a frame's language handler returns (EXCEPTION_DISPOSITION):
+    /// ExceptionContinueExecution, ExceptionContinueSearch, ...
+    pub const DISPOSITION_CONTINUE_EXECUTION: i32 = 0;
+    pub const DISPOSITION_CONTINUE_SEARCH: i32 = 1;
+    pub const DISPOSITION_NESTED_EXCEPTION: i32 = 2;
+    pub const DISPOSITION_COLLIDED_UNWIND: i32 = 3;
+
     /// EXCEPTION_RECORD.
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
