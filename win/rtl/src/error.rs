@@ -64,6 +64,9 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_0120 => 995,                  // STATUS_CANCELLED -> ERROR_OPERATION_ABORTED
         0xC000_013A => 572,                  // STATUS_CONTROL_C_EXIT
         0xC000_0235 => 6,                    // STATUS_HANDLE_NOT_CLOSABLE -> ERROR_INVALID_HANDLE
+        0xC000_004A => 156,                  // STATUS_SUSPEND_COUNT_EXCEEDED -> ERROR_SIGNAL_REFUSED
+        0xC000_004B => 5,                    // STATUS_THREAD_IS_TERMINATING -> ERROR_ACCESS_DENIED
+        0xC000_0129 => 565,                  // STATUS_TOO_MANY_THREADS -> ERROR_TOO_MANY_THREADS
         _ => 317,                            // ERROR_MR_MID_NOT_FOUND: no mapping
     }
 }
@@ -83,7 +86,8 @@ mod tests {
             0xC000_007B, 0xC000_007F, 0xC000_00A0, 0xC000_00A2, 0xC000_00BA, 0xC000_00BB, 0xC000_0101, 0xC000_0103,
             0xC000_0106, 0xC000_0121, 0xC000_012D, 0xC000_0135, 0xC000_0138, 0xC000_0139, 0xC000_014B, 0xC000_00B1,
             0xC000_0142, 0xC000_000B, 0xC000_014C, 0xC000_014D, 0xC000_017C, 0xC000_0180, 0xC000_0181, 0x4000_0035,
-            0xC000_0030, 0xC000_0046, 0xC000_0047, 0xC000_0120, 0xC000_013A, 0xC000_0235,
+            0xC000_0030, 0xC000_0046, 0xC000_0047, 0xC000_0120, 0xC000_013A, 0xC000_0235, 0xC000_004A, 0xC000_004B,
+            0xC000_0129,
         ];
         let mut wrong = Vec::new();
         for &s in statuses {
