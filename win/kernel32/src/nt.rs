@@ -192,6 +192,8 @@ unsafe extern "system" {
     #[allow(clippy::too_many_arguments)]
     pub fn NtCreateThreadEx(out: *mut usize, access: u32, attributes: *const ObjectAttributes, process: usize, start: usize, argument: usize, flags: u32, zero_bits: usize, stack_commit: usize, stack_reserve: usize, attribute_list: usize) -> i32;
     pub fn NtResumeThread(thread: usize, previous: *mut u32) -> i32;
+    pub fn NtSuspendThread(thread: usize, previous: *mut u32) -> i32;
+    pub fn NtQueueApcThread(thread: usize, routine: usize, argument1: usize, argument2: usize, argument3: usize) -> i32;
     pub fn NtTerminateThread(thread: usize, status: i32) -> i32;
     pub fn NtQueryInformationThread(thread: usize, class: u32, buffer: *mut u8, length: u32, out_length: *mut u32) -> i32;
     pub fn RtlExitUserThread(status: u32) -> !;

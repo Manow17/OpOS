@@ -12,6 +12,7 @@
 //! * [`unwinding`]: `RtlUnwindEx`, `RtlUnwind`, `RtlRestoreContext`,
 //!   `_local_unwind`
 //! * [`jump`]: `setjmp` and `longjmp`
+//! * [`apc`]: `KiUserApcDispatcher`, where user APCs run
 
 #![no_std]
 
@@ -19,6 +20,7 @@ extern crate alloc;
 
 use opos_dllrt as _;
 
+pub mod apc;
 pub mod crt;
 pub mod except;
 pub mod heap;

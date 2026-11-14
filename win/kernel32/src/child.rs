@@ -21,7 +21,6 @@ use opos_winabi::params as PP;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
 /// Longest string (in UTF-16 units) a parameter block can hold.
 const MAX_PARAM_STRING: usize = 32766;
@@ -196,10 +195,6 @@ unsafe fn ansi_env(env: *const u8) -> Vec<u16> {
 
 #[allow(clippy::too_many_arguments)]
 fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cwd: &[u16], si: &StartupInfo, desktop: &[u16], title: &[u16], pi: *mut ProcessInformation) -> i32 {
-    if flags & CREATE_SUSPENDED != 0 {
-        SetLastError(ERROR_NOT_SUPPORTED);
-        return 0;
-    }
     // Every variable needs an '=' after its first character: Windows
     // refuses the block otherwise.
     if env.split(|&c| c == 0).take_while(|v| !v.is_empty()).any(|v| !v[1..].contains(&u16::from(b'='))) {
@@ -273,7 +268,8 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
     let us = UnicodeString::new(&nt_image);
     let (mut hp, mut ht) = (0usize, 0usize);
     let mut client = [0u64; 2];
-    let kflags = if inherit { opos_winabi::sys::CREATE_INHERIT_HANDLES } else { 0 } | if own_std { opos_winabi::sys::CREATE_COPY_STD_HANDLES } else { 0 };
+    let kflags = if inherit { opos_winabi::sys::CREATE_INHERIT_HANDLES } else { 0 } | if own_std { opos_winabi::sys::CREATE_COPY_STD_HANDLES } else { 0 }
+        | if flags & CREATE_SUSPENDED != 0 { opos_winabi::sys::CREATE_SUSPENDED } else { 0 };
     // SAFETY: valid pointers for the call; the block and environment live
     // until it returns (the kernel copies them).
     let s = unsafe { nt::OpCreateUserProcess(&mut hp, &mut ht, &us, b.bytes.as_ptr(), kflags, client.as_mut_ptr()) };

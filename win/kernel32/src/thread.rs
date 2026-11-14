@@ -120,11 +120,29 @@ pub extern "system" fn SetThreadPriority(_h: usize, priority: i32) -> i32 {
     0
 }
 
-/// Threads cannot be suspended from outside (-1: failure).
+/// Raises the suspend count of a thread of this process; returns the
+/// previous count (-1: failure).
 #[unsafe(no_mangle)]
-pub extern "system" fn SuspendThread(_h: usize) -> u32 {
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    u32::MAX
+pub extern "system" fn SuspendThread(h: usize) -> u32 {
+    let mut previous = 0;
+    // SAFETY: the kernel checks the handle; valid out pointer.
+    let s = unsafe { nt::NtSuspendThread(h, &mut previous) };
+    if s < 0 {
+        fail(s);
+        return u32::MAX;
+    }
+    previous
+}
+
+/// Queues `routine(data)` as a user APC to a thread of this process: it
+/// runs when that thread next waits alertably.
+#[unsafe(no_mangle)]
+pub extern "system" fn QueueUserAPC(routine: usize, h: usize, data: usize) -> u32 {
+    // SAFETY: the kernel checks the handle; the routine runs in the target
+    // thread as `routine(data, 0, 0, context)`, which a PAPCFUNC takes as
+    // `routine(data)`.
+    let s = unsafe { nt::NtQueueApcThread(h, routine, data, 0, 0) };
+    if s < 0 { fail(s) as u32 } else { 1 }
 }
 
 /// A thread's registers cannot be read or written from outside.

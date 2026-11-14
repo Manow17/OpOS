@@ -213,18 +213,23 @@ pub extern "system" fn Sleep(ms: u32) {
     SleepEx(ms, 0);
 }
 
+/// Sleeps `ms` milliseconds; an alertable sleep ends early to run the
+/// thread's APCs and returns WAIT_IO_COMPLETION (0xC0).
 #[unsafe(no_mangle)]
-pub extern "system" fn SleepEx(ms: u32, _alertable: i32) -> u32 {
-    if ms == 0 {
+pub extern "system" fn SleepEx(ms: u32, alertable: i32) -> u32 {
+    if ms == 0 && alertable == 0 {
         // SAFETY: no arguments.
         unsafe { nt::NtYieldExecution() };
         return 0;
     }
     let t = timeout_ms(ms).unwrap_or(i64::MIN);
-    // SAFETY: a valid interval.
-    unsafe { nt::NtDelayExecution(0, &t) };
-    0
+    // SAFETY: a valid interval. STATUS_USER_APC is WAIT_IO_COMPLETION.
+    let s = unsafe { nt::NtDelayExecution(u8::from(alertable != 0), &t) };
+    if s == STATUS_USER_APC { WAIT_IO_COMPLETION } else { 0 }
 }
+
+const STATUS_USER_APC: i32 = 0xC0;
+const WAIT_IO_COMPLETION: u32 = 0xC0;
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SwitchToThread() -> i32 {

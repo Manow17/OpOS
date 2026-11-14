@@ -4,8 +4,8 @@
 const ENTRY: &str = "/NOENTRY";
 const BASE: &str = "/BASE:0x7FFA00000000";
 
-/// Assembly functions (src/except.rs).
-const ASSEMBLY: &[&str] = &["KiUserExceptionDispatcher"];
+/// Assembly functions (src/except.rs, src/apc.rs).
+const ASSEMBLY: &[&str] = &["KiUserExceptionDispatcher", "KiUserApcDispatcher"];
 
 fn main() {
     for arg in ["/NODEFAULTLIB", "/DYNAMICBASE", "/HIGHENTROPYVA", "/SUBSYSTEM:CONSOLE", ENTRY, BASE] {

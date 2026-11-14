@@ -46,6 +46,9 @@ services! {
     NtFlushInstructionCache = NT_FLUSH_INSTRUCTION_CACHE(process, base, size);
     NtCreateThreadEx = NT_CREATE_THREAD_EX(out, access, attributes, process, start, argument, flags, zero_bits, stack_commit, stack_reserve, attribute_list);
     NtResumeThread = NT_RESUME_THREAD(thread, previous);
+    NtSuspendThread = NT_SUSPEND_THREAD(thread, previous);
+    NtQueueApcThread = NT_QUEUE_APC_THREAD(thread, routine, argument1, argument2, argument3);
+    NtTestAlert = NT_TEST_ALERT();
     NtContinue = NT_CONTINUE(context, test_alert);
     NtRaiseException = NT_RAISE_EXCEPTION(record, context, first_chance);
     NtQueryInformationProcess = NT_QUERY_INFORMATION_PROCESS(process, class, buffer, length, out_length);
