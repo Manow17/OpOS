@@ -71,10 +71,10 @@ kernel services, `kernel32` (files, processes with `CreateProcess`,
 threads, memory, synchronisation objects, pipes, console input and output,
 NLS), the C runtimes `msvcrt`, `ucrtbase` and `vcruntime140`, the registry
 with Windows "regf" hive files on disk and `advapi32`.
-*Exit:* 45 C and C++ test programs, each built up to five ways (MSVC `/MT`
+*Exit:* 50 C and C++ test programs, each built up to five ways (MSVC `/MT`
 and `/MD`, MinGW with MSVCRT and with UCRT; the C++ ones also with `/MD`
 and the older exception tables), print byte for byte what they print on
-Windows and exit with the same code (178 comparisons); 86 kernel
+Windows and exit with the same code (199 comparisons); 88 kernel
 self-tests; registry hive host tests including hives exchanged with
 Windows; differential host tests of printf, strtod, the math library and
 the unwinder against the real Windows DLLs; a scripted console-input test;
@@ -97,10 +97,18 @@ test that failed first.
    own `vcruntime140.dll` (`_CxxThrowException`, `__CxxFrameHandler3`,
    run-time type information) and `vcruntime140_1.dll`
    (`__CxxFrameHandler4`), and Microsoft's `msvcp140.dll` (which programs
-   ship). Still missing: the Windows thread pool (MSVC's `std::async`);
-   room for handlers on a stack overflow.
-2. APCs (alertable waits, completion routines), `SuspendThread`, and
-   `CREATE_SUSPENDED` for processes.
+   ship). `std::async` works with MSVC (all three kinds of build) and with
+   MinGW. Still missing: room for handlers on a stack overflow.
+2. *Done:* APCs (`QueueUserAPC`, alertable waits ending with
+   WAIT_IO_COMPLETION, `NtTestAlert`, APCs queued to a thread before it
+   starts, waitable-timer completion routines), `SuspendThread` and
+   `ResumeThread` within the calling process, `CREATE_SUSPENDED` for
+   threads and processes, and the Windows thread pool (`CreateThreadpool*`,
+   work, timers, waits, cleanup groups, `QueueUserWorkItem`), each
+   compared byte for byte with Windows. APCs for I/O completion,
+   `GetThreadContext`/`SetThreadContext` and the legacy wait and timer
+   queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueue`)
+   are not there.
 3. Waits on file, pipe and console-output handles; named pipes;
    overlapped I/O.
 4. The `scanf` family, float math variants (`sinf`...), locales other than

@@ -425,7 +425,7 @@ recognises DOS device names in paths.
   its file position run one at a time.
 - Every IO_STATUS_BLOCK is checked for writing before a call does anything.
 - All I/O is synchronous. An event handle is reset when a call starts and
-  set when it ends; completion routines (APCs) are refused for now.
+  set when it ends; I/O completion routines (APCs) are refused for now.
 
 Programs can be started from a path (`C:\OpOS\Programs\hello.exe`). The
 loader reads the headers (at most 64 KiB) and then each section straight
@@ -852,8 +852,8 @@ User-mode locks (critical sections, SRW locks, condition variables,
 `NtWaitForAlertByThreadId` / `NtAlertThreadByThreadId`, like Windows 8+:
 no kernel object until a thread really has to sleep.
 
-Threads: `NtCreateThreadEx` (also suspended: a thread is only ever
-suspended at creation, and `NtResumeThread` starts it),
+Threads: `NtCreateThreadEx` (also suspended; see
+[APCs, suspension and the thread pool](#apcs-suspension-and-the-thread-pool)),
 ThreadBasicInformation, `NtDuplicateObject` (also between processes, with
 DUPLICATE_CLOSE_SOURCE closing the source first, and always) and the
 handle flags (inherit, protect from close). A thread killed before it ever
@@ -861,6 +861,83 @@ ran is started so that it can end. TLS and fiber-local slots are cleared in
 every thread when freed (`TlsFree` through the kernel's
 `NtSetInformationThread(ThreadZeroTlsCell)`, so it is safe after
 `TerminateThread`).
+
+### APCs, suspension and the thread pool
+
+**User APCs.** `NtQueueApcThread` (kernel32's `QueueUserAPC`) queues a
+routine and three arguments to a thread of the caller's own process
+(`kernel/src/proc/apc.rs`). An alertable wait (`NtWaitForSingleObject`,
+`NtWaitForMultipleObjects`, `NtSignalAndWaitForSingleObject`,
+`NtDelayExecution`) returns STATUS_USER_APC (kernel32: WAIT_IO_COMPLETION)
+when APCs are queued, or once one is, before it looks at its objects, as
+Windows 10 and later do. On the way back to user mode the kernel writes
+the thread's CONTEXT and a machine frame on its stack and continues it at
+ntdll's `KiUserApcDispatcher` (`win/ntdll/src/apc.rs`), with the APC in the
+CONTEXT's home area. The dispatcher calls `routine(argument 1, argument 2,
+argument 3, context)` and then `NtContinue(context, TRUE)`, which runs the
+next APC the same way, or returns to the interrupted system call when none
+is left. Its unwind information is Windows's, so a stack walk from an APC
+routine goes on into the code that was waiting. `NtTestAlert` delivers the
+queued APCs outside a wait, and a thread that starts runs the APCs queued
+to it before its start routine (it may have been created suspended). A
+waitable timer set with a completion routine queues it to the thread that
+set the timer on every expiry, at most one at a time.
+
+**Suspension.** `NtSuspendThread` raises a thread's suspend count (127 at
+most) for threads of the caller's own process. A suspended thread stops at
+its next entry to user mode (the CPU of one that is running user code
+is interrupted) and sleeps there until `NtResumeThread` brings the
+count back to 0, or it is killed; one in a wait takes no object until it
+is resumed. `OpCreateUserProcess` takes CREATE_SUSPENDED: the child's first
+thread does not start until the parent calls `NtResumeThread` on it
+(through the thread handle `CreateProcess` returns), the only case of a
+thread of another process that this service accepts.
+`GetThreadContext` and `SetThreadContext` stay unsupported.
+
+**The thread pool** is user mode only (`win/ntdll/src/tp.rs`; kernel32's
+`pool.rs` turns the `Tp*` statuses into last errors). One lock guards all
+pools, objects, timers and waits, and no user callback or loader call runs
+with it held.
+- A *pool* has worker threads that take callbacks from three queues (high,
+  normal, low). A work object sits in the queue once however often it is
+  submitted; when one of its callbacks starts and more are pending it goes
+  back to the tail, so objects take turns (A submitted twice, then B and C:
+  A B C A), which is the order Windows produces. Workers are started when
+  something is queued and no worker is asleep: one per processor at once;
+  after that one more whenever the queue has made no progress for 40 ms
+  (a timer thread watches), so callbacks that wait for each other still
+  finish; `CallbackMayRunLong` and the long-function flag add one at once.
+  The default maximum is 500, an idle worker above the minimum leaves after
+  ten seconds, and the default pool is made at its first use. A pool is
+  freed with its last worker once the application closed it and no object
+  uses it.
+- A *timer* is linked into a list that one thread sleeps on, until the
+  next due time (relative due times are measured on the system clock when
+  the timer is set; a periodic timer keeps its rhythm and skips beats it
+  missed). A one-shot timer that fired still counts as set
+  (`IsThreadpoolTimerSet`), as on Windows.
+- A *wait* is registered with a wait thread that waits on up to 63 handles
+  and an event it is woken with when the set changes (a new thread for
+  every further 63). When the handle is signaled or the time passes the
+  callback is queued with WAIT_OBJECT_0 (or WAIT_ABANDONED_0 + 0 or
+  WAIT_TIMEOUT) and the wait is not waiting any more.
+- A *cleanup group* lists its objects. Closing its members stops the timers
+  and waits, cancels the callbacks not started when asked to, waits for
+  those running, and then calls the cancel callback of the environment for
+  each work, timer and wait object the application had not closed itself
+  (also when callbacks were not cancelled), as Windows does; callbacks made
+  with `TrySubmitThreadpoolCallback` are waited for but get no cancel
+  callback. These and the other details (a closed object's queued callbacks
+  still run, `WaitForThreadpoolWorkCallbacks` with cancel takes the queued
+  ones back, `SetThreadpoolWaitEx` reports whether the wait was waiting,
+  `CallbackMayRunLong` fails with ERROR_TOO_MANY_THREADS when the pool has
+  no thread to spare) were measured on Windows.
+- A callback can leave work to the pool for when it returns (leave a
+  critical section, release a mutex or a semaphore, set an event, in that
+  order; then the bookkeeping; then free a library), or let go of its
+  object with `DisassociateCurrentThreadFromCallback`. MSVC's STL runs
+  `std::async` on `CreateThreadpoolWork`, and its callback frees
+  `msvcp140.dll` this way.
 
 ### Console
 
@@ -970,8 +1047,9 @@ does, attributes, `MoveFileEx` on one volume, `ReadFile`/`WriteFile` also
 with an OVERLAPPED on a synchronous handle), paths (`GetFullPathName`, DOS
 device names), processes and threads, synchronisation objects and waits,
 TLS and fiber-local storage, environment, console, heaps and virtual
-memory, code pages and the NLS functions, time, `GetVersionEx` and system
-information. ANSI functions convert with code page 1252; NULL and empty
+memory, code pages and the NLS functions, time (also the calendar
+conversions, `FileTimeToSystemTime` and `SystemTimeToFileTime`; there are
+no time zones), `GetVersionEx` and system information. ANSI functions convert with code page 1252; NULL and empty
 names fail as on Windows. The STD_*_HANDLE numbers work where Windows
 accepts them as handles (CloseHandle, DuplicateHandle, ReadFile, the waits,
 ...). The NTSTATUS-to-Win32 error table (`opos_rtl::error`) is checked
