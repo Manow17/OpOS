@@ -1,5 +1,6 @@
 //! Functions kernel32 exports so that programs and DLLs that import them
-//! load (the C++ standard library DLL imports links and some file queries):
+//! load (the C++ standard library DLL imports links and some file queries,
+//! MinGW's runtime processor-time and clock functions):
 //! they fail with ERROR_CALL_NOT_IMPLEMENTED.
 
 use crate::error::SetLastError;
@@ -22,6 +23,12 @@ macro_rules! failing {
 }
 
 failing! {
+    /// `GetProcessTimes`: processor time is not accounted.
+    GetProcessTimes -> i32 = 0;
+    /// `GetThreadTimes`: see [`GetProcessTimes`].
+    GetThreadTimes -> i32 = 0;
+    /// `SetSystemTime`: the clock cannot be set.
+    SetSystemTime -> i32 = 0;
     /// `GetDiskFreeSpaceExW`: disk space is not reported.
     GetDiskFreeSpaceExW -> i32 = 0;
     /// `GetFileInformationByHandle`: not supported.
