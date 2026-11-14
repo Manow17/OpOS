@@ -30,7 +30,7 @@
 //!   not have yet; a handler answering ExceptionCollidedUnwind is treated as
 //!   an invalid answer.
 
-use crate::except::{AlignedContext, DispatcherContext, HISTORY_TABLE_SIZE, LanguageHandler, end_process, get, put, raise_noncontinuable, resume, stack_limits};
+use crate::except::{AlignedContext, DispatcherContext, HISTORY_TABLE_SIZE, LanguageHandler, dispatcher_address, end_process, get, put, raise_noncontinuable, resume, stack_limits};
 use crate::unwind::{RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
 use core::ptr::null_mut;
 use opos_rtl::unwind::{Context, Function, UNW_FLAG_UHANDLER};
@@ -75,21 +75,24 @@ fn write_u64(c: *mut Context, at: usize, v: u64) {
 /// (the one at `cur`, which the handler may change) and a
 /// [`DispatcherContext`] whose TargetIp is `target_ip`. At the target frame
 /// the record is also marked EXCEPTION_TARGET_UNWIND during the call, and
-/// the walk stops with that frame's context at `cur`.
+/// the walk stops with that frame's context at `cur`. `exact` says that
+/// `cur` is where an exception happened (its pc is not a return address).
 ///
 /// # Safety
 /// `record` and `cur` are valid; `cur` is a context of this thread.
-unsafe fn walk(until: Until, target_ip: u64, record: *mut Record, cur: *mut Context, history: *mut u8) -> Stop {
+unsafe fn walk(until: Until, target_ip: u64, record: *mut Record, cur: *mut Context, history: *mut u8, mut exact: bool) -> Stop {
     let (low, high) = stack_limits();
     let mut next = AlignedContext([0; cx::SIZE]);
     // Handlers always get a history table, as on Windows.
     let mut own_history = [0u64; HISTORY_TABLE_SIZE / 8];
     let history = if history.is_null() { own_history.as_mut_ptr() as *mut u8 } else { history };
+    let dispatcher = dispatcher_address();
     loop {
         let (pc, sp) = (read_u64(cur, cx::RIP), read_u64(cur, cx::RSP));
         // The end of the stack: the thread's first function "returns" to
-        // the 0 the kernel left above its home area.
-        if pc == 0 || sp >= high {
+        // the 0 the kernel left above its home area. (Where an exception
+        // happened, the pc may be 0: a call through a null pointer.)
+        if (pc == 0 && !exact) || sp >= high {
             return Stop::End;
         }
         let mut base = 0;
@@ -103,8 +106,13 @@ unsafe fn walk(until: Until, target_ip: u64, record: *mut Record, cur: *mut Cont
             // SAFETY: inside the thread's stack.
             write_u64(cur, cx::RIP, unsafe { (sp as *const u64).read() });
             write_u64(cur, cx::RSP, sp + 8);
+            exact = false;
             continue;
         }
+        // Undoing KiUserExceptionDispatcher's frame leads to the context of
+        // a CPU exception, whose pc is the faulting instruction's.
+        // SAFETY: the entry RtlLookupFunctionEntry found.
+        exact = base + u64::from(unsafe { (*(entry as *const Function)).begin }) == dispatcher;
         // SAFETY: the caller's context.
         next.0 = unsafe { *cur };
         let (mut data, mut frame) = (0usize, 0u64);
@@ -206,7 +214,7 @@ pub unsafe extern "system" fn RtlUnwindEx(target_frame: u64, target_ip: u64, rec
         (*record).flags |= ex::UNWINDING | if target_frame == 0 { ex::EXIT_UNWIND } else { 0 };
         *context = here.0;
         let until = if target_frame == 0 { Until::End } else { Until::Frame(target_frame) };
-        match walk(until, target_ip, record, context, history) {
+        match walk(until, target_ip, record, context, history, false) {
             Stop::Target => {
                 write_u64(context, cx::RAX, return_value);
                 write_u64(context, cx::RIP, target_ip);
@@ -287,6 +295,6 @@ pub(crate) unsafe fn unwind_unhandled(record: *mut Record, context: *const Conte
         let mut walk_context = AlignedContext(*context);
         let mut unwinding = *record;
         unwinding.flags |= ex::UNWINDING;
-        walk(Until::End, 0, &mut unwinding, &mut walk_context.0, null_mut());
+        walk(Until::End, 0, &mut unwinding, &mut walk_context.0, null_mut(), true);
     }
 }

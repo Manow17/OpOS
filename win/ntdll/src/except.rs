@@ -384,13 +384,17 @@ unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bo
     // SAFETY: the caller's context.
     let mut walk = AlignedContext(unsafe { *context });
     let mut history = [0u8; HISTORY_TABLE_SIZE];
+    // The first pc is where the exception happened, not a return address.
+    let mut exact = true;
     loop {
         let (pc, sp) = (get(&walk.0, cx::RIP), get(&walk.0, cx::RSP));
         // The end of the stack: the thread's first function "returns" to
-        // the 0 the kernel left above its home area.
-        if pc == 0 || sp >= high {
+        // the 0 the kernel left above its home area. (The exception's own
+        // pc may be 0: a call through a null pointer faults there.)
+        if (pc == 0 && !exact) || sp >= high {
             return false;
         }
+        exact = false;
         let mut base = 0;
         // SAFETY: a valid out pointer.
         let entry = unsafe { RtlLookupFunctionEntry(pc, &mut base, history.as_mut_ptr() as usize) };
@@ -623,3 +627,14 @@ global_asm!(
 
 // The CONTEXT is where the stack pointer points.
 const _: () = assert!(ex::FRAME_CONTEXT == 0);
+
+unsafe extern "system" {
+    /// The assembly above (only its address is taken).
+    fn KiUserExceptionDispatcher();
+}
+
+/// Where `KiUserExceptionDispatcher` starts: a walk that undoes the frame
+/// of the function beginning there reaches the context of a CPU exception.
+pub(crate) fn dispatcher_address() -> u64 {
+    KiUserExceptionDispatcher as *const () as u64
+}
