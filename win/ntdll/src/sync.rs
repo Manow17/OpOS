@@ -357,6 +357,11 @@ const SRW_READER: usize = 4;
 pub struct SrwLock(AtomicUsize);
 
 impl SrwLock {
+    /// An unlocked SRW lock (SRWLOCK_INIT).
+    pub const fn new() -> Self {
+        SrwLock(AtomicUsize::new(0))
+    }
+
     fn wait(&self, seen: usize) {
         // SAFETY: both point at usizes.
         unsafe { RtlWaitOnAddress(self.0.as_ptr() as usize, &raw const seen as usize, 8, ptr::null()) };
@@ -468,6 +473,32 @@ pub unsafe extern "system" fn RtlTryAcquireSRWLockShared(l: *mut SrwLock) -> u8 
 /// A condition variable: a sequence number bumped by every wake.
 #[repr(transparent)]
 pub struct CondVar(AtomicUsize);
+
+impl CondVar {
+    /// A condition variable no one waits on (CONDITION_VARIABLE_INIT).
+    pub const fn new() -> Self {
+        CondVar(AtomicUsize::new(0))
+    }
+
+    /// Releases `l` (held exclusively), sleeps until woken or for `timeout`
+    /// (NT units: negative = relative 100 ns; None = forever), and takes `l`
+    /// again. False if the timeout passed. May wake spuriously.
+    pub fn sleep_exclusive(&self, l: &SrwLock, timeout: Option<i64>) -> bool {
+        let t = timeout.unwrap_or(0);
+        let p = if timeout.is_some() { &raw const t } else { ptr::null() };
+        cv_sleep(self, p, || l.release_exclusive(), || l.exclusive()) != STATUS_TIMEOUT
+    }
+
+    pub fn wake_one(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+        RtlWakeAddressSingle(self.0.as_ptr() as usize);
+    }
+
+    pub fn wake_all(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+        RtlWakeAddressAll(self.0.as_ptr() as usize);
+    }
+}
 
 /// Sleeps on `cv` after `release()`, then `reacquire()`s. Returns
 /// STATUS_TIMEOUT if the timeout passed.

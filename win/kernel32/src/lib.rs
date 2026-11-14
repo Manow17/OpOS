@@ -25,6 +25,7 @@ pub mod nls;
 pub mod nt;
 pub mod objects;
 pub mod path;
+pub mod pool;
 pub mod process;
 pub mod sync;
 pub mod system;

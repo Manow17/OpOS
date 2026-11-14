@@ -1,7 +1,6 @@
 //! Functions kernel32 exports so that programs and DLLs that import them
-//! load (the C++ standard library DLL imports the thread pool, links and
-//! some file queries): they fail with ERROR_CALL_NOT_IMPLEMENTED, or, for
-//! the ones that do not report errors, do nothing.
+//! load (the C++ standard library DLL imports links and some file queries):
+//! they fail with ERROR_CALL_NOT_IMPLEMENTED.
 
 use crate::error::SetLastError;
 
@@ -23,12 +22,6 @@ macro_rules! failing {
 }
 
 failing! {
-    /// `CreateThreadpoolWork`: there is no thread pool.
-    CreateThreadpoolWork -> usize = 0;
-    /// `CreateThreadpoolWait`: see [`CreateThreadpoolWork`].
-    CreateThreadpoolWait -> usize = 0;
-    /// `CreateThreadpoolTimer`: see [`CreateThreadpoolWork`].
-    CreateThreadpoolTimer -> usize = 0;
     /// `GetDiskFreeSpaceExW`: disk space is not reported.
     GetDiskFreeSpaceExW -> i32 = 0;
     /// `GetFileInformationByHandle`: not supported.
@@ -51,33 +44,6 @@ failing! {
     CopyFile2 -> i32 = -1;
     /// `CreateFile2`: not supported.
     CreateFile2 -> usize = usize::MAX;
-}
-
-macro_rules! nothing {
-    ($($(#[$doc:meta])* $name:ident;)*) => {$(
-        $(#[$doc])*
-        #[unsafe(no_mangle)]
-        pub extern "system" fn $name() {}
-    )*};
-}
-
-nothing! {
-    /// `SubmitThreadpoolWork`: there is no thread pool, so no work object exists.
-    SubmitThreadpoolWork;
-    /// `CloseThreadpoolWork`: see [`SubmitThreadpoolWork`].
-    CloseThreadpoolWork;
-    /// `CloseThreadpoolWait`: see [`SubmitThreadpoolWork`].
-    CloseThreadpoolWait;
-    /// `SetThreadpoolWait`: see [`SubmitThreadpoolWork`].
-    SetThreadpoolWait;
-    /// `CloseThreadpoolTimer`: see [`SubmitThreadpoolWork`].
-    CloseThreadpoolTimer;
-    /// `SetThreadpoolTimer`: see [`SubmitThreadpoolWork`].
-    SetThreadpoolTimer;
-    /// `WaitForThreadpoolTimerCallbacks`: see [`SubmitThreadpoolWork`].
-    WaitForThreadpoolTimerCallbacks;
-    /// `FreeLibraryWhenCallbackReturns`: see [`SubmitThreadpoolWork`].
-    FreeLibraryWhenCallbackReturns;
 }
 
 /// `GetCurrentProcessorNumber`: the processor is not told (0).

@@ -13,6 +13,7 @@
 //!   `_local_unwind`
 //! * [`jump`]: `setjmp` and `longjmp`
 //! * [`apc`]: `KiUserApcDispatcher`, where user APCs run
+//! * [`tp`]: the thread pool (`TpAllocWork` and friends, `RtlQueueWorkItem`)
 
 #![no_std]
 
@@ -30,6 +31,7 @@ pub mod nt;
 pub mod scope;
 pub mod start;
 pub mod sync;
+pub mod tp;
 mod sys;
 pub mod teb;
 pub mod unwind;
