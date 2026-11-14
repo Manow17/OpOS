@@ -4,7 +4,7 @@
    `__except` as the exception 0xE06D7363 with the C++ runtime's arguments,
    and a `__try` block inside a catch block works. MSVC only (MinGW's
    compiler has no `__try`). */
-// toolchains: mt
+// toolchains: mt md md3
 #include <windows.h>
 #include <stdio.h>
 

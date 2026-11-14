@@ -12,7 +12,7 @@
    through a nested try); an exception passing through functions that have
    handlers for other types; standard exceptions; an exception thrown in
    another thread. The order of destructors is in cxxunwind.cpp. */
-// toolchains: mt mingw-msvcrt mingw-ucrt
+// toolchains: mt md md3 mingw-msvcrt mingw-ucrt
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>

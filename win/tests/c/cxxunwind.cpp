@@ -5,7 +5,7 @@
    throws and catches inside while another exception is on its way.
    MSVC /MT and MinGW g++ -static, compared with Windows (the order the
    compiler chose is what both show). */
-// toolchains: mt mingw-msvcrt mingw-ucrt
+// toolchains: mt md md3 mingw-msvcrt mingw-ucrt
 #include <stdio.h>
 #include <string.h>
 #include <exception>

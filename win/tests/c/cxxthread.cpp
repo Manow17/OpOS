@@ -2,7 +2,7 @@
    winpthreads), `std::mutex`, `std::promise` and `std::future` carrying an
    exception from one thread to another, and exceptions thrown and caught in
    several threads at once. */
-// toolchains: mt mingw-msvcrt mingw-ucrt
+// toolchains: mt md md3 mingw-msvcrt mingw-ucrt
 #include <stdio.h>
 #include <exception>
 #include <future>

@@ -7,7 +7,11 @@
 //!
 //! A program may also be C++ (`x.cpp`): MSVC builds it with `/EHsc`, MinGW
 //! with `g++ -static`, so that the C++ runtime is inside the executable
-//! (it uses only the system's exception functions). C++ programs use
+//! (it uses only the system's exception functions); MSVC `/MD` builds
+//! (`md`, and `md3`, which asks the compiler for the older layout of the
+//! exception tables) use the system's vcruntime140.dll and
+//! vcruntime140_1.dll, and the standard library DLL msvcp140.dll that goes
+//! on the OpOS test disk only (see `host_msvcp140`). C++ programs use
 //! `printf`, not iostreams. `OPOS_CTEST_ONLY=a,b cargo xtask ctest` runs
 //! only the programs named.
 //!
@@ -61,7 +65,10 @@ fn toolchains() -> Vec<Toolchain> {
     let vcvars = std::env::var_os("OPOS_VCVARS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(VCVARS));
     if vcvars.is_file() {
         out.push(Toolchain { name: "mt", kind: Recipe::Msvc(vcvars.clone(), "/MT") });
-        out.push(Toolchain { name: "md", kind: Recipe::Msvc(vcvars, "/MD") });
+        out.push(Toolchain { name: "md", kind: Recipe::Msvc(vcvars.clone(), "/MD") });
+        // The same with the older layout of the C++ exception tables
+        // (`__CxxFrameHandler3`); only programs that name it are built.
+        out.push(Toolchain { name: "md3", kind: Recipe::Msvc(vcvars, "/MD /d2FH4-") });
     }
     for (name, var, flavour) in [("mingw-msvcrt", "OPOS_MINGW_MSVCRT", "MSVCRT"), ("mingw-ucrt", "OPOS_MINGW_UCRT", "UCRT")] {
         let bin = std::env::var_os(var).map(PathBuf::from).or_else(|| winlibs(flavour));
@@ -263,6 +270,12 @@ fn build_helpers(tools: &[Toolchain], src: &Path, out: &Path) -> Result<Vec<(Str
     Ok(files)
 }
 
+/// The host's msvcp140.dll (the C++ standard library of `/MD` programs).
+fn host_msvcp140() -> Option<Vec<u8>> {
+    let root = std::env::var_os("SystemRoot")?;
+    fs::read(Path::new(&root).join(r"System32\msvcp140.dll")).ok()
+}
+
 /// What one run produced for one program.
 #[derive(PartialEq)]
 struct Outcome {
@@ -386,7 +399,11 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     }
     let args = arguments(&src)?;
     let limits = limits(&src, &progs)?;
-    let builds = |p: &str, t: &Toolchain| limits.get(p).is_none_or(|names| names.iter().any(|n| n == t.name));
+    let builds = |p: &str, t: &Toolchain| match limits.get(p) {
+        Some(names) => names.iter().any(|n| n == t.name),
+        // `md3` is for the programs that ask for it.
+        None => t.name != "md3",
+    };
     let work = dir.join("ctests");
     let _ = fs::remove_dir_all(&work);
     let host = work.join("host");
@@ -453,9 +470,18 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     }
     let expected = outcomes(&stems, &mut |n| fs::read(host.join(n)).ok())?;
 
-    // OpOS.
+    // OpOS. The `/MD` programs that use the C++ standard library need
+    // msvcp140.dll, which programs ship themselves (it is not an OS DLL): the
+    // host's copy goes on the test disk, next to the programs, and nowhere
+    // else (not in the OS image; Windows runs the programs with its own).
+    let mut disk_files = files.clone();
+    if tools.iter().any(|t| t.name.starts_with("md")) {
+        if let Some(dll) = host_msvcp140() {
+            disk_files.push(("msvcp140.dll".into(), dll));
+        }
+    }
     let image = dir.join("ctest-nvme.img");
-    make_disk(&image, &files)?;
+    make_disk(&image, &disk_files)?;
     let cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
         disks: vec![qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme }],

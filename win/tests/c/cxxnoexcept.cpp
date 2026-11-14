@@ -3,7 +3,7 @@
    to that point and how the process ends. The first part checks that a
    noexcept function may throw and catch inside itself, and that one that
    does not throw is not in the way. */
-// toolchains: mt mingw-msvcrt mingw-ucrt
+// toolchains: mt md md3 mingw-msvcrt mingw-ucrt
 #include <stdio.h>
 
 static int inside(int v) noexcept

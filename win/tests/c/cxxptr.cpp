@@ -3,7 +3,7 @@
    and nested exceptions. The runtimes copy the exception (MSVC) or count
    references to it (libstdc++) and throw it again later, possibly in
    another thread. */
-// toolchains: mt mingw-msvcrt mingw-ucrt
+// toolchains: mt md md3 mingw-msvcrt mingw-ucrt
 #include <windows.h>
 #include <stdio.h>
 #include <exception>

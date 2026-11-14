@@ -3,7 +3,7 @@
    handler ends in `abort`, libstdc++'s prints "terminate called after
    throwing..." to standard error first). The destructors of the frames
    between the throw and `main` do not run when no handler is found. */
-// toolchains: mt mingw-msvcrt mingw-ucrt
+// toolchains: mt md md3 mingw-msvcrt mingw-ucrt
 #include <stdio.h>
 
 struct Guard {

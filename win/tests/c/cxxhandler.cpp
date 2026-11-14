@@ -4,7 +4,7 @@
    the process itself with its own exit code. Before that, a handler that is
    set and never used, and `std::terminate` called directly in a thread
    other than main are not exercised: one terminate ends the process. */
-// toolchains: mt mingw-msvcrt mingw-ucrt
+// toolchains: mt md md3 mingw-msvcrt mingw-ucrt
 #include <stdio.h>
 #include <stdlib.h>
 #include <exception>
