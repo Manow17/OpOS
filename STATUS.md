@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-11-14 · **Version:** 0.1.0 · **Phase:** 4 (Windows base), complete except structured exception dispatch
+**Last updated:** 2026-11-14 · **Version:** 0.1.0 · **Phase:** 4 (Windows base), complete except CPU exceptions and C++ exception handling
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -64,11 +64,12 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-6. **Windows C programs compared with Windows.** 29 C programs in
+6. **Windows C programs compared with Windows.** 31 C programs in
    `win/tests/c`, each built four ways (MSVC `/MT` and `/MD`, MinGW-w64
-   with MSVCRT and with UCRT; seh.c only with MSVC, as MinGW's C compiler
-   has no `__try`), run on the Windows host and in OpOS; stdout, stderr and
-   exit code must match byte for byte (114 comparisons). They
+   with MSVCRT and with UCRT; seh.c and unwind.c only with MSVC, as
+   MinGW's C compiler has no `__try`), run on the Windows host and in OpOS;
+   stdout, stderr and exit code must match byte for byte (120
+   comparisons). They
    cover: argv splitting and the command line, printf, strtod and number
    formatting, math, strings, memory and heaps, files, directories and
    FindFirstFile, file attributes and file pointers, standard input from a
@@ -78,7 +79,8 @@ execution policy allows scripts):
    (search paths, forwarders, TLS, failed loads, data files), system
    information, walking the program's own stack, and software exceptions
    with vectored handlers, `__try`/`__except` filters and the top-level
-   filter.
+   filter, unwinding (`__except` blocks, `__finally` blocks, `RtlUnwindEx`)
+   and `longjmp`.
 
 Separately, `cargo test --release -p opos-rtl` runs the host tests of the
 Windows layer's algorithms, many of them differential against the host's
@@ -90,7 +92,7 @@ unwinder (200,000 real code addresses).
 Last run (2026-11-14, QEMU 11.1 on Windows 11): **all steps passed: 88/88
 host tests, 86/86 kernel tests, the shell session, install / boot from disk
 / power-cut recovery (journal clean, fsck clean on the host and in OpOS,
-every synced file complete, registry kept), and 112/112 Windows C program
+every synced file complete, registry kept), and 120/120 Windows C program
 builds identical to Windows. `opos-rtl`: 50/50 host tests (3 benchmark and
 data-dump tests are ignored by default). 0 compiler warnings.**
 
@@ -244,7 +246,7 @@ and has a regression test. The most serious:
 | Thread wake-up latency (semaphore, IPI path) | ~5-6 µs same CPU, ~16-21 µs cross-CPU on average |
 | Token ring, 8 threads, 16,000 hand-offs | ~2.2 µs per hand-off |
 | Memory hog stopped (commit limit ~476 MiB of 512 MiB) | ~0.3 s from start to `STATUS_COMMITMENT_LIMIT` |
-| Windows C programs, 112 builds started one after another by the runner | ~20 s in OpOS, including each process start and its DLL loading |
+| Windows C programs, 120 builds started one after another by the runner | ~21-23 s in OpOS, including each process start and its DLL loading |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
 
 TCG emulation dominates these numbers; real hardware has not been
@@ -278,9 +280,10 @@ measured.
 | System calls | 78 services with NT semantics and NTSTATUS results: processes and threads (create, suspended start, terminate, query), handles (close, duplicate across processes, flags), virtual memory, image sections and views, events, mutants, semaphores, timers, waits (single, multiple, signal-and-wait, thread alerts), files, volumes, devices, pipes, registry keys, system information and time, `NtContinue`/`NtRaiseException`. Every user pointer is checked and copied with SMAP enforced. | utest, ftest, the kernel object tests, the C programs |
 | Handles and objects | NT-style handle tables (multiples of 4, pseudo-handles -1 and -2, the two low tag bits ignored) for processes, threads, events, mutants, semaphores, timers, files, devices, consoles, pipes, sections and registry keys; inheritance and protection from closing; `NtDuplicateObject` between processes. | utest, ftest, sync.c, handletags.c, edges.c |
 | User faults | Access violations, NX and W^X violations, privileged and illegal instructions, divide by zero, breakpoints, stack overflow, compatibility-mode attempts and memory exhaustion end only the faulting process, with the NTSTATUS Windows uses (no handler can take them yet: see Missing). | `user_faults_kill_only_their_process` (15 kinds), `memory_exhaustion_kills_only_the_process` |
-| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 29 C programs, 114 builds |
+| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 31 C programs, 120 builds |
 | Software exceptions | `RaiseException` and `RtlRaiseException` with vectored exception handlers and vectored continue handlers (first/last order, a handler that continues ends the search, removing, also from inside a handler, raising inside a handler, other threads) and the top-level filter (`SetUnhandledExceptionFilter`). Handlers see the record and context as on Windows: only EXCEPTION_NONCONTINUABLE of the flags kept, EXCEPTION_SOFTWARE_ORIGINATE added, at most 15 arguments, the raiser's address and registers. Continuing resumes the raiser with its registers intact; continue handlers also run after the filter continues; an exception nothing takes ends the process with its code. | raise.c |
-| `__try`/`__except` filters | After the vectored handlers, the frame search walks the stack from the raiser outwards and calls each function's language handler with a DISPATCHER_CONTEXT, before the top-level filter. ntdll's `__C_specific_handler` (exported by msvcrt, ucrtbase and vcruntime140 as forwarders) runs the `__except` filters around the frame's pc, innermost first: in nested `__try` blocks of one function, across functions, through frames without handlers, 41 levels of recursion, on other threads. Filters see the exception's record and context, reach their function's variables through the establisher frame, and may fix something and continue (EXCEPTION_CONTINUE_EXECUTION: continue handlers run, registers kept) or pass the exception on (EXCEPTION_CONTINUE_SEARCH); `__try` blocks that have ended are not asked, `__finally` blocks are skipped, a filter's own `__try` takes an exception the filter raises. A filter continuing a noncontinuable exception gets STATUS_NONCONTINUABLE_EXCEPTION raised, which goes through the handlers again, as on Windows. The same holds with Microsoft's own `__C_specific_handler` linked into `/MT` programs. No `__except` block runs yet (see Missing). | seh.c |
+| `__try`/`__except` filters | After the vectored handlers, the frame search walks the stack from the raiser outwards and calls each function's language handler with a DISPATCHER_CONTEXT, before the top-level filter. ntdll's `__C_specific_handler` (exported by msvcrt, ucrtbase and vcruntime140 as forwarders) runs the `__except` filters around the frame's pc, innermost first: in nested `__try` blocks of one function, across functions, through frames without handlers, 41 levels of recursion, on other threads. Filters see the exception's record and context, reach their function's variables through the establisher frame, and may fix something and continue (EXCEPTION_CONTINUE_EXECUTION: continue handlers run, registers kept) or pass the exception on (EXCEPTION_CONTINUE_SEARCH); `__try` blocks that have ended are not asked, a filter's own `__try` takes an exception the filter raises. A filter continuing a noncontinuable exception gets STATUS_NONCONTINUABLE_EXCEPTION raised, which goes through the handlers again, as on Windows. The same holds with Microsoft's own `__C_specific_handler` linked into `/MT` programs. A filter that answers EXCEPTION_EXECUTE_HANDLER unwinds to its `__except` block (next row). | seh.c |
+| Unwinding | `RtlUnwindEx`, `RtlUnwind`, `RtlRestoreContext` and `_local_unwind` in ntdll (kernel32, msvcrt, ucrtbase and vcruntime140 forward to them): the frames from the caller to the target frame are undone, each frame's unwind handler gets a DISPATCHER_CONTEXT (TargetIp, history table, ScopeIndex) and the record marked EXCEPTION_UNWINDING (EXCEPTION_TARGET_UNWIND at the target, EXCEPTION_EXIT_UNWIND for a null target), then the target frame resumes at the target address with RAX set and its registers intact. So an `__except` block runs after `GetExceptionCode()`/`GetExceptionInformation()` in its filter, with the stack unwound (100 levels of recursion, 2000 exceptions in a row, other threads); `__finally` blocks run on a normal exit, with `__leave`, on `return`, `goto`, `break` and `continue` (through `_local_unwind`), and while an exception unwinds, innermost first, with `AbnormalTermination()` as on Windows, across functions and several to a function; a `__try` inside a `__finally` takes its own exception; an exception nothing takes unwinds the frames (their `__finally` blocks run after the top-level filter) before the process ends with its code. The same holds with Microsoft's own `__C_specific_handler` in `/MT` programs (it calls kernel32's `RtlUnwindEx`). `setjmp`/`longjmp` work with all four toolchains: values (0 becomes 1), registers kept in callee-saved registers, the stack and the SSE control register, out of 1000 levels of recursion, to an outer one of two buffers; with MSVC `longjmp` unwinds, running `__finally` blocks in between. | unwind.c, longjmp.c |
 | DLL loader (ntdll) | Imports by name and ordinal, API set names, export forwarders (target initialised), static TLS in every thread (also for DLLs loaded later), TLS callbacks, `DllMain` in dependency order, `LoadLibrary`/`FreeLibrary` with reference counts and unloading, failed loads undone, `GetProcAddress`, `LoadLibraryEx` flags (data file, image resource, no references, altered and `LOAD_LIBRARY_SEARCH_*` search paths), `AddDllDirectory`, `SetDllDirectory`, the PEB's module lists. | `windows_program_with_imports_runs`, loader.c, ldrpaths.c, tlsslots.c |
 | Process start | `CreateProcessW/A` with program search, command line and environment checks as on Windows, inherited handles, standard handles given or inherited from the parent, `WaitForSingleObject` on processes, exit codes; `ExitProcess` ends the other threads before DLL detach. | pipes.c, stdhandles.c, cmdline.c, args.c, edges.c, loader.c |
 | Synchronisation objects | Events, mutants (recursive, abandoned), semaphores, waitable timers, process and thread objects; waits on one or up to 64 objects (any or all, atomically), signal-and-wait, timeouts; named objects in `\BaseNamedObjects` with Windows's errors. Threads (suspended at creation too), `TerminateThread`, TLS and fiber-local slots. | 9 kernel object tests, sync.c, tlsslots.c |
@@ -334,7 +337,7 @@ Everything else in the specification is not started. Planned phases are in
 
 | Area | Items | Planned phase |
 | --- | --- | --- |
-| Structured exception dispatch | Software exceptions reach vectored handlers, `__try`/`__except` filters and the top-level filter (see Works), but nothing unwinds the stack yet: a filter that returns EXCEPTION_EXECUTE_HANDLER ends the process with STATUS_NOT_IMPLEMENTED and a log line instead of running its `__except` block (also with Microsoft's own handler in `/MT` programs, which calls `RtlUnwindEx`), and `__finally` blocks run only when their `__try` ends normally. C++ `catch` blocks never take an exception and destructors do not run during unwinding, so a C++ `throw` that no vectored handler or filter continues ends the process. An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows. ntdll has no `KiUserExceptionDispatcher` yet, so a CPU exception still ends the process at once, without reaching any handler. Programs that rely on these do not work yet. Stack walking works (`RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlPcToFileHeader`; stackwalk.c); `RtlUnwind(Ex)` still end the process with STATUS_NOT_IMPLEMENTED. | 4 (first item still open) |
+| Structured exception dispatch | Software exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). Missing: CPU exceptions. ntdll has no `KiUserExceptionDispatcher` yet, so an access violation, a division by zero or a breakpoint still ends the process at once, without reaching any handler and without running a `__finally` block. C++ `catch` blocks never take an exception and destructors do not run during unwinding, so a C++ `throw` that no vectored handler or filter continues ends the process: `RtlRestoreContext` with STATUS_UNWIND_CONSOLIDATE, which C++ `catch` blocks need, ends the process with a log line, and the C++ language handlers (`__CxxFrameHandler3/4`, GCC's `__gxx_personality_seh0`) do not exist. MinGW C++ programs do not start anyway: statically linked, even a minimal `throw`/`catch` program imports functions OpOS lacks (`_assert`, `_beginthreadex`, `_endthreadex` from the C runtime, winpthreads' `GetThreadContext`, `SuspendThread`, `OpenProcess` from kernel32, and more), so the loader fails it with STATUS_ENTRYPOINT_NOT_FOUND; what libgcc's unwinder imports for exceptions (`RaiseException`, `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlVirtualUnwind`, `RtlUnwindEx`) now exists, but its use by libgcc is untested. An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point). Programs that rely on these do not work yet. | 4 (first item still open) |
 | Windows, beyond Phase 4 | APCs, `SuspendThread`, I/O completion ports, named pipes, overlapped I/O on pipes and files, shared memory and file mappings, `scanf`, locales, resources, services, security (tokens, ACLs), COM | 4-6 |
 | Desktop | Compositor, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), user32/gdi32 | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |

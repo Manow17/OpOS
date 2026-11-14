@@ -63,7 +63,7 @@ regression tests for every finding of the security reviews.
 *Deferred:* booting from the ISO's CD drive (ATAPI), USB storage (xHCI,
 Phase 5), queue depths above one, a shared page cache, TRIM, RAID.
 
-## Phase 4: Windows base (done, except exception dispatch)
+## Phase 4: Windows base (done, except CPU exceptions and C++ exceptions)
 
 PE32+ loader in `ntdll` (imports, forwarders, relocations, static TLS,
 `LoadLibrary`/`FreeLibrary`, the DLL search path), image sections, 78
@@ -83,11 +83,11 @@ test that failed first.
 *Still open from Phase 4,* to be finished before or alongside Phase 5:
 1. **Structured exception dispatch.** Stack walking, `RaiseException`,
    vectored exception and continue handlers, the frame search with
-   `__try`/`__except` filters (`__C_specific_handler`) and the top-level
-   filter work. Still missing: unwinding (`RtlUnwindEx`), so no `__except`
-   block runs and `__finally` blocks run only when their `__try` ends
-   normally; C++ `try`/`catch`; and CPU exceptions, which still end the
-   process at once (ntdll has no `KiUserExceptionDispatcher` yet).
+   `__try`/`__except` filters (`__C_specific_handler`), the top-level
+   filter, unwinding (`RtlUnwindEx`: `__except` blocks run, `__finally`
+   blocks run on the way out) and `setjmp`/`longjmp` work. Still missing:
+   CPU exceptions, which still end the process at once (ntdll has no
+   `KiUserExceptionDispatcher` yet); then C++ `try`/`catch`.
 2. APCs (alertable waits, completion routines), `SuspendThread`, and
    `CREATE_SUSPENDED` for processes.
 3. Waits on file, pipe and console-output handles; named pipes;

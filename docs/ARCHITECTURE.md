@@ -652,30 +652,81 @@ exceptions of their own.
 ntdll's `__C_specific_handler` (`win/ntdll/src/scope.rs`) is the language
 handler of MSVC's `__try` blocks; msvcrt, ucrtbase and vcruntime140 export
 it as a forwarder, as on Windows. Its data is a scope table (begin, end,
-filter, target RVAs per `__try`, innermost first); dispatching, it calls
-the filters of the `__except` blocks around the frame's pc in table order
-as `filter(EXCEPTION_POINTERS*, establisher_frame)` and skips `__finally`
-entries (target 0). A negative answer continues execution, 0 goes on.
-raise.c and seh.c compare all of this with Windows; seh.c's `/MT` build
-runs Microsoft's own `__C_specific_handler` (linked into the program) on
-top of OpOS's frame search, its `/MD` build runs OpOS's.
+filter or termination handler, target RVAs per `__try`, innermost first).
+Dispatching, it calls the filters of the `__except` blocks around the
+frame's pc in table order as `filter(EXCEPTION_POINTERS*,
+establisher_frame)` and skips `__finally` entries (target 0). A negative
+answer continues execution, 0 goes on, a positive one (or the constant
+EXCEPTION_EXECUTE_HANDLER filter) unwinds to the `__except` block with
+`RtlUnwindEx`, the exception code as the return value. Unwinding (the
+record has EXCEPTION_UNWINDING), it calls the termination handlers
+(`__finally`, `handler(TRUE, establisher_frame)`) of the blocks around the
+frame's pc in table order, setting the dispatcher context's ScopeIndex past
+each before it runs; in the target frame it stops at the block being
+unwound to (the `__except` block, or a `__try` block the target address is
+inside, which is not left).
 
-Missing: unwinding. A filter that returns EXCEPTION_EXECUTE_HANDLER needs
-the stack unwound to its `__except` block (`RtlUnwindEx`, which also runs
-the `__finally` blocks on the way); for now ntdll's `__C_specific_handler`
-ends the process with STATUS_NOT_IMPLEMENTED and a log line, as kernel32's
-`RtlUnwind(Ex)` do (which Microsoft's own handler calls). C++ `catch`
-blocks never take an exception (vcruntime's `__CxxFrameHandler3` answers
-ExceptionContinueSearch). The dispatcher has no frame of its own around
-handler calls yet, so a handler's own exception that leaves it is not
-marked EXCEPTION_NESTED_CALL as on Windows (ExceptionNestedException and
-ExceptionCollidedUnwind are treated as invalid dispositions). ntdll has no
-`KiUserExceptionDispatcher`, so a CPU exception still ends the process at
-once. The plan: `RtlUnwindEx` with termination handlers and the
-dispatcher's and unwinder's own handler frames; then
-`KiUserExceptionDispatcher` hands CPU exceptions to the same dispatch (a
-stack overflow is raised once with room for handlers); then the C++
-handlers (`__CxxFrameHandler3/4`, GCC's).
+Unwinding is `win/ntdll/src/unwinding.rs`. `RtlUnwindEx(target_frame,
+target_ip, record, return_value, context, history)` captures its own
+context and walks frames outwards from there like the frame search, with
+UNW_FLAG_UHANDLER. A frame with a language handler gets it called with the
+record (EXCEPTION_UNWINDING set, plus EXCEPTION_TARGET_UNWIND for the
+target frame's call and EXCEPTION_EXIT_UNWIND when the target frame is
+null), the establisher frame, the frame's context and a DISPATCHER_CONTEXT
+whose TargetIp is the target and whose ScopeIndex starts at 0; only
+ExceptionContinueSearch is a valid answer. At the target frame the thread
+resumes at `target_ip` with RAX = `return_value` through
+`RtlRestoreContext` (`NtContinue`), the frames in between gone. A frame
+beyond the target raises STATUS_INVALID_UNWIND_TARGET, one outside the
+stack STATUS_BAD_STACK; a null target ends at the end of the stack with
+STATUS_BAD_FUNCTION_TABLE, as on Windows. Measured on Windows and matched:
+the caller's record is rewritten to STATUS_UNWIND (unless it is
+`longjmp`'s), EXCEPTION_TARGET_UNWIND stays set in it afterwards, and a
+null record gets a STATUS_UNWIND one. `RtlUnwind` is `RtlUnwindEx` with a
+context of its own; `_local_unwind(frame, ip)` (which MSVC calls to leave a
+`__try` with a `__finally` by `return`, `goto`, `break` or `continue`) is
+`RtlUnwind` without a record. kernel32 forwards all of these to ntdll, and
+msvcrt, ucrtbase and vcruntime140 forward `_local_unwind`, `setjmp` and
+`longjmp`.
+
+An exception nothing takes goes to the top-level filter; whatever it
+answers (kernel32's `UnhandledExceptionFilter` turns "continue search"
+into "execute handler", as Windows does), the frames are then unwound
+before the process ends with the exception code, so their `__finally`
+blocks run, as they do on Windows (where the thread's first frame takes the
+exception and unwinds to itself).
+
+`win/ntdll/src/jump.rs` has `_setjmp`, `_setjmpex` and `longjmp` over the
+SDK's `_JUMP_BUFFER` (the establisher frame the compiler passes, rbx, rsp,
+rbp, rsi, rdi, r12-r15, rip, MXCSR, the x87 control word, XMM6-15). A
+`longjmp` with a frame unwinds to it with a STATUS_LONGJUMP record whose
+argument is the buffer, so `__finally` blocks in between run;
+`RtlRestoreContext` then takes the registers from the buffer. Without a
+frame it jumps directly. A value of 0 comes back as 1.
+
+raise.c, seh.c, unwind.c and longjmp.c compare all of this with Windows;
+the `/MT` builds of seh.c and unwind.c run Microsoft's own
+`__C_specific_handler` and `longjmp` (linked into the program) on top of
+OpOS's frame search and `RtlUnwindEx`, the `/MD` builds run OpOS's.
+
+Missing: C++ `catch` blocks never take an exception (vcruntime's
+`__CxxFrameHandler3` answers ExceptionContinueSearch); they need
+`RtlRestoreContext` with STATUS_UNWIND_CONSOLIDATE (it calls the record's
+callback, which runs the `catch` block, from a frame whose caller is the
+context being resumed; for now it ends the process with a log line) and
+the C++ handlers themselves. The dispatcher and the unwinder have no frame
+of their own around handler calls yet, so a handler's own exception that
+leaves it is not marked EXCEPTION_NESTED_CALL as on Windows, and an
+exception that leaves a `__finally` block while an unwind runs it is not
+handled as a collided unwind (on Windows the new unwind takes the first one
+over where it was, at its ScopeIndex; here it starts afresh from the new
+raise point, so frames the first unwind had begun may be unwound again; not
+tested); ExceptionNestedException and ExceptionCollidedUnwind are treated
+as invalid dispositions. ntdll has no `KiUserExceptionDispatcher`, so a CPU
+exception still ends the process at once. The plan: `KiUserExceptionDispatcher`
+hands CPU exceptions to the same dispatch (a stack overflow is raised once
+with room for handlers); then the dispatcher's and unwinder's own handler
+frames; then the C++ handlers (`__CxxFrameHandler3/4`, GCC's).
 
 ### Synchronisation
 
