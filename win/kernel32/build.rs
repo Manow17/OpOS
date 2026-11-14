@@ -9,7 +9,7 @@ const BASE: &str = "/BASE:0x7FFA10000000";
 /// A Rust wrapper cannot call an ntdll import of its own export name
 /// either: with `#[link_name]` the import is the same symbol as the
 /// wrapper, and the call becomes a jump to itself.
-const NTDLL: &[&str] = &["RtlCaptureContext", "RtlLookupFunctionEntry", "RtlVirtualUnwind"];
+const NTDLL: &[&str] = &["RtlCaptureContext", "RtlLookupFunctionEntry", "RtlPcToFileHeader", "RtlVirtualUnwind"];
 
 fn main() {
     for arg in ["/NODEFAULTLIB", "/DYNAMICBASE", "/HIGHENTROPYVA", "/SUBSYSTEM:CONSOLE", ENTRY, BASE] {

@@ -1,7 +1,8 @@
-/* RtlCaptureContext, RtlLookupFunctionEntry and RtlVirtualUnwind, as error
-   reports and stack traces use them: the program captures its context a
-   few calls deep and walks its own stack back, frame by frame, until the
-   return address leaves its image. Only what does not depend on addresses
+/* RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind and
+   RtlPcToFileHeader, as error reports and stack traces use them: the
+   program captures its context a few calls deep and walks its own stack
+   back, frame by frame, until the return address leaves its image (and
+   asks which image a few addresses are in). Only what does not depend on addresses
    is printed: which of its functions each frame is in, whether each
    return address is the one the callee saw, whether stack pointers, save
    locations and establisher frames lie in their frames, and how many
@@ -185,6 +186,30 @@ NOINLINE int level1(int n)
     return r + (int)(kept * here);
 }
 
+/* RtlPcToFileHeader (kernel32's export) runs on a thread of its own, so
+   that one that never returns fails the test after a few seconds rather
+   than at the runner's timeout. */
+static DWORD WINAPI pc_to_file_header(void *unused)
+{
+    (void)unused;
+    PVOID base = (PVOID)1;
+    PVOID r = RtlPcToFileHeader((PVOID)level1, &base);
+    printf("a function of the program: the program %s, image base the same %s\n", r == (PVOID)image_lo ? "yes" : "no", base == r ? "yes" : "no");
+    const char *dlls[] = {"kernel32.dll", "ntdll.dll"};
+    for (int i = 0; i < 2; i++) {
+        char *dll = (char *)GetModuleHandleA(dlls[i]);
+        base = NULL;
+        r = RtlPcToFileHeader(dll + 0x1000, &base);
+        printf("%s's code: %s %s, image base the same %s\n", dlls[i], dlls[i], r == dll ? "yes" : "no", base == r ? "yes" : "no");
+    }
+    volatile int local = 0;
+    base = (PVOID)1;
+    r = RtlPcToFileHeader((PVOID)&local, &base);
+    printf("stack address: an image %s, image base set to null %s\n", r ? "yes" : "no", base == NULL ? "yes" : "no");
+    fflush(stdout);
+    return 0;
+}
+
 static void fill(volatile unsigned char *p, unsigned char v)
 {
     for (size_t i = 0; i < sizeof(CONTEXT); i++)
@@ -235,6 +260,16 @@ int main(void)
     base = 0x1234;
     f = RtlLookupFunctionEntry((DWORD64)&local, &base, NULL);
     printf("stack address: entry %s, image base left alone %s\n", f ? "yes" : "no", base == 0x1234 ? "yes" : "no");
+
+    printf("== RtlPcToFileHeader\n");
+    fflush(stdout);
+    HANDLE t = CreateThread(NULL, 0, pc_to_file_header, NULL, 0, NULL);
+    if (!t || WaitForSingleObject(t, 10000) != WAIT_OBJECT_0) {
+        printf("RtlPcToFileHeader did not return\n");
+        fflush(stdout);
+        ExitProcess(1);
+    }
+    CloseHandle(t);
 
     printf("== walk\n");
     volatile int here = 0;

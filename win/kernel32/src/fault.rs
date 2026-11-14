@@ -4,8 +4,8 @@
 //! exception ends the process with the exception's code.
 //!
 //! The stack-walking functions (`RtlCaptureContext`,
-//! `RtlLookupFunctionEntry`, `RtlVirtualUnwind`) are export forwarders to
-//! ntdll's, see build.rs. The C runtimes only call the unwinding
+//! `RtlLookupFunctionEntry`, `RtlPcToFileHeader`, `RtlVirtualUnwind`) are
+//! export forwarders to ntdll's, see build.rs. The C runtimes only call the unwinding
 //! functions (`RtlUnwind`, `RtlUnwindEx`) on paths that end the process
 //! anyway (error reports after a failed check); reaching one here ends the
 //! process with STATUS_NOT_IMPLEMENTED and a log line naming it.
@@ -15,12 +15,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
 const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
-
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    #[link_name = "RtlPcToFileHeader"]
-    fn ntdll_pc_to_file_header(pc: usize, base: *mut usize) -> usize;
-}
 
 fn end_process(code: i32) -> ! {
     loop {
@@ -64,13 +58,6 @@ pub unsafe extern "system" fn UnhandledExceptionFilter(pointers: usize) -> i32 {
         }
     }
     EXCEPTION_EXECUTE_HANDLER
-}
-
-/// The base of the image containing `pc` (0 if none).
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize {
-    // SAFETY: forwarded.
-    unsafe { ntdll_pc_to_file_header(pc, base) }
 }
 
 #[unsafe(no_mangle)]
