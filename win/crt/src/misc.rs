@@ -334,13 +334,8 @@ pub extern "C" fn _unlock(n: i32) {
 
 // ------------------------------------------------- exception handling ----
 
-/// The language handler of `__try` blocks. OpOS does not dispatch
-/// exceptions yet (an exception ends the process), so it is never called
-/// for real; it answers "keep searching" (ExceptionContinueSearch).
-#[unsafe(no_mangle)]
-pub extern "C" fn __C_specific_handler(_record: usize, _frame: usize, _context: usize, _dispatch: usize) -> i32 {
-    1
-}
+// `__C_specific_handler`, the language handler of `__try` blocks, is
+// ntdll's: each runtime DLL exports it as a forwarder (see their build.rs).
 
 /// The exception filter around `main` in UCRT programs: maps hardware
 /// exceptions to signals when the program installed a handler; here it
