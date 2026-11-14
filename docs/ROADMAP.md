@@ -82,11 +82,12 @@ Phase 4 code was followed by fixes for everything it confirmed, each with a
 test that failed first.
 *Still open from Phase 4,* to be finished before or alongside Phase 5:
 1. **Structured exception dispatch.** Stack walking, `RaiseException`,
-   vectored exception and continue handlers and the top-level filter work.
-   Still missing: frame-based handlers, so programs that use
-   `__try`/`__except` or C++ `try`/`catch` do not work yet; unwinding
-   (`RtlUnwindEx`); and CPU exceptions, which still end the process at
-   once (ntdll has no `KiUserExceptionDispatcher` yet).
+   vectored exception and continue handlers, the frame search with
+   `__try`/`__except` filters (`__C_specific_handler`) and the top-level
+   filter work. Still missing: unwinding (`RtlUnwindEx`), so no `__except`
+   block runs and `__finally` blocks run only when their `__try` ends
+   normally; C++ `try`/`catch`; and CPU exceptions, which still end the
+   process at once (ntdll has no `KiUserExceptionDispatcher` yet).
 2. APCs (alertable waits, completion routines), `SuspendThread`, and
    `CREATE_SUSPENDED` for processes.
 3. Waits on file, pipe and console-output handles; named pipes;

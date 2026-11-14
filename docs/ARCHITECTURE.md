@@ -610,34 +610,72 @@ Stack walking works: ntdll's `RtlCaptureContext`,
 `RtlPcToFileHeader`, which kernel32 forwards to; stackwalk.c walks its own
 stack with them as on Windows.
 
-Software exceptions are dispatched without frame-based handlers
-(`win/ntdll/src/except.rs`). kernel32's `RaiseException` builds the record
-as Windows does (of the flags only EXCEPTION_NONCONTINUABLE, at most 15
-arguments) and calls `RtlRaiseException`, which captures its caller's
-context (`RtlCaptureContext` and one `RtlVirtualUnwind` step), so the
-exception address and the registers are the caller's, and adds
-EXCEPTION_SOFTWARE_ORIGINATE. The exception goes to the vectored exception
-handlers in order, then to the top-level filter: kernel32's
-`UnhandledExceptionFilter`, which `SetUnhandledExceptionFilter` registers
-with `RtlSetUnhandledExceptionFilter` and which asks the program's filter.
-When a handler or the filter returns EXCEPTION_CONTINUE_EXECUTION, the
+Software exceptions are dispatched in `win/ntdll/src/except.rs`.
+kernel32's `RaiseException` builds the record as Windows does (of the
+flags only EXCEPTION_NONCONTINUABLE, at most 15 arguments) and calls
+`RtlRaiseException`, which captures its caller's context
+(`RtlCaptureContext` and one `RtlVirtualUnwind` step), so the exception
+address and the registers are the caller's, and adds
+EXCEPTION_SOFTWARE_ORIGINATE. The exception goes to
+
+1. the vectored exception handlers in order;
+2. the frame search (`RtlDispatchException`): a walk from the raiser
+   outwards with `RtlLookupFunctionEntry` and `RtlVirtualUnwind`
+   (UNW_FLAG_EHANDLER) on a copy of the context. Each frame with a
+   language handler gets it called with the record, its establisher frame,
+   the exception's context (which it may change) and a DISPATCHER_CONTEXT
+   (control pc, image base, function entry, establisher frame, the
+   unwound context, handler and data, a zeroed history table, scope index
+   0), as Microsoft's x64 exception-handling documentation describes.
+   ExceptionContinueExecution ends the search; for a noncontinuable
+   exception it raises STATUS_NONCONTINUABLE_EXCEPTION instead (with no
+   nested record, as Windows does) and, if a vectored handler continues
+   that, the search goes on. ExceptionContinueSearch goes on to the next
+   frame. The walk stops at the end of the stack (a return address of 0,
+   or the TEB's StackBase), or at an establisher frame outside the stack
+   (StackLimit to StackBase, 8-byte aligned), which marks the record
+   EXCEPTION_STACK_INVALID. Leaf functions (no entry) are stepped over by
+   their return address;
+3. the top-level filter: kernel32's `UnhandledExceptionFilter`, which
+   `SetUnhandledExceptionFilter` registers with
+   `RtlSetUnhandledExceptionFilter` and which asks the program's filter.
+   On Windows this filter is the `__except` filter of `RtlUserThreadStart`,
+   the outermost frame, so it comes after every frame's handler here too.
+
+When a handler, a frame or the filter lets execution continue, the
 vectored continue handlers run and `NtContinue` resumes the raiser;
 otherwise `NtRaiseException` without first chance ends the process with the
 exception code. The handler lists take a lock only between calls, so
 handlers may add or remove handlers, themselves included, and raise
-exceptions of their own. raise.c compares all of this with Windows.
+exceptions of their own.
 
-Missing: ntdll has no `KiUserExceptionDispatcher`, so a CPU exception still
-ends the process at once, and the dispatcher does not search stack frames,
-so no `__try`/`__except` block, termination handler, C++ `catch` or
-destructor during unwinding runs (a C++ `throw` reaches only the vectored
-handlers and the filter). kernel32's `RtlUnwind(Ex)` still end the process
-with STATUS_NOT_IMPLEMENTED. The plan: after the vectored handlers, walk
-the stack over the `.pdata` of loaded modules calling language handlers
-(`__C_specific_handler`, `__CxxFrameHandler3/4`, GCC's handler);
-`RtlUnwindEx` runs termination handlers and destructors;
-`KiUserExceptionDispatcher` hands CPU exceptions to the same dispatch; a
-stack overflow is raised once with room for handlers.
+ntdll's `__C_specific_handler` (`win/ntdll/src/scope.rs`) is the language
+handler of MSVC's `__try` blocks; msvcrt, ucrtbase and vcruntime140 export
+it as a forwarder, as on Windows. Its data is a scope table (begin, end,
+filter, target RVAs per `__try`, innermost first); dispatching, it calls
+the filters of the `__except` blocks around the frame's pc in table order
+as `filter(EXCEPTION_POINTERS*, establisher_frame)` and skips `__finally`
+entries (target 0). A negative answer continues execution, 0 goes on.
+raise.c and seh.c compare all of this with Windows; seh.c's `/MT` build
+runs Microsoft's own `__C_specific_handler` (linked into the program) on
+top of OpOS's frame search, its `/MD` build runs OpOS's.
+
+Missing: unwinding. A filter that returns EXCEPTION_EXECUTE_HANDLER needs
+the stack unwound to its `__except` block (`RtlUnwindEx`, which also runs
+the `__finally` blocks on the way); for now ntdll's `__C_specific_handler`
+ends the process with STATUS_NOT_IMPLEMENTED and a log line, as kernel32's
+`RtlUnwind(Ex)` do (which Microsoft's own handler calls). C++ `catch`
+blocks never take an exception (vcruntime's `__CxxFrameHandler3` answers
+ExceptionContinueSearch). The dispatcher has no frame of its own around
+handler calls yet, so a handler's own exception that leaves it is not
+marked EXCEPTION_NESTED_CALL as on Windows (ExceptionNestedException and
+ExceptionCollidedUnwind are treated as invalid dispositions). ntdll has no
+`KiUserExceptionDispatcher`, so a CPU exception still ends the process at
+once. The plan: `RtlUnwindEx` with termination handlers and the
+dispatcher's and unwinder's own handler frames; then
+`KiUserExceptionDispatcher` hands CPU exceptions to the same dispatch (a
+stack overflow is raised once with room for handlers); then the C++
+handlers (`__CxxFrameHandler3/4`, GCC's).
 
 ### Synchronisation
 
@@ -826,8 +864,10 @@ arguments in their home slots and call the `v` function with a pointer to
 them. UCRT programs call `__stdio_common_v*` with option bits instead
 (legacy, C99 or neither for overflow; 0x20 for standard rounding, which
 current MSVC and MinGW-UCRT headers pass). `vcruntime140.dll` forwards its
-string functions to ucrtbase; its C++ entry points raise the exception,
-which ends the process while exceptions are not dispatched.
+string functions to ucrtbase and `__C_specific_handler` to ntdll; its C++
+`throw` raises the exception, which no `catch` takes yet (its frame
+handler passes every exception on), so unless something continues it, it
+ends the process.
 
 Measured on Windows and matched include: msvcrt's argv rule (inside quotes
 `""` gives `"` and ends the quoted part; UCRT keeps it open); msvcrt `atoi`
