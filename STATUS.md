@@ -110,19 +110,22 @@ the NTSTATUS-to-Win32 table, path rules, the heap allocator and the x64
 unwinder (200,000 real code addresses).
 
 Last run (2026-11-14, QEMU 11.1 on Windows 11): **all steps passed: 88/88
-host tests, 86/86 kernel tests, the shell session, install / boot from disk
+host tests, 88/88 kernel tests, the shell session, install / boot from disk
 / power-cut recovery (journal clean, fsck clean on the host and in OpOS,
-every synced file complete, registry kept), and 178/178 Windows C and C++
-program builds identical to Windows. `opos-rtl`: 57/57 host tests (3
-benchmark and data-dump tests are ignored by default). 0 compiler
-warnings.** The host was busy this time (a game and its launchers were
-running): every throughput and latency figure was about twice the Phase 4
-quiet baseline, uniformly, down to the raw disk reads (syscall round trip
-623/639 ns, OpFS write 28-34 and read 28-33 MiB/s, disk reads 652/1287/982
-MiB/s, install 1431 ms, boot from disk 1682 ms, the 178 programs 28.6 s),
-while nothing the kernel runs has changed since the quiet run (332/321 ns,
-58-73 and 59-74 MiB/s, 1166/2526/2536 MiB/s, 982 ms, 1519 ms; 160 programs
-in 16.4 s).
+every synced file complete, registry kept), and 199/199 Windows C and C++
+program builds (50 programs) identical to Windows. `opos-rtl`: 57/57 host
+tests (3 benchmark and data-dump tests are ignored by default). 0 compiler
+warnings.** The host was busy this time (the figures changed from run to
+run and are about twice the quiet ones): syscall round trip 371/631 ns,
+OpFS write 27-37 and read 31-39 MiB/s, disk reads 835/1193/1242 MiB/s,
+install 1185 ms, boot from disk 1654 ms, the 199 programs 43.1 s. Quiet
+figures (before the APC and suspension work): 332/321 ns, 58-73 and 59-74
+MiB/s, 1166/2526/2536 MiB/s, 982 ms, 1519 ms; 160 programs in 16.4 s. To
+see whether the APC and suspension work made system calls slower, the
+kernel self-tests were run back to back on this tree (8 runs) and on the
+tree before that work (3 runs): the round trip varied between 332 and 798
+ns in both, with the lowest values 343 ns (this tree) and 332 ns (before),
+so a difference of at most about 10% cannot be told from the load.
 
 ### Review of Phase 4
 
