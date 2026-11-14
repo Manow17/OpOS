@@ -12,15 +12,17 @@
 //!   an unwind without a record (MSVC calls it when code leaves a `__try`
 //!   block that has a `__finally` by `return`, `goto`, `break` or
 //!   `continue`, so that the block runs).
+//!   The record the caller passes keeps its exception code while the
+//!   frames' handlers run (libgcc's handlers act only on their own codes);
+//!   when the target is reached it becomes STATUS_UNWIND, as on Windows.
 //! * `RtlRestoreContext` resumes a context. For `longjmp`'s record
-//!   (STATUS_LONGJUMP) it takes the registers from the jump buffer.
+//!   (STATUS_LONGJUMP) it takes the registers from the jump buffer. For
+//!   STATUS_UNWIND_CONSOLIDATE (C++) it calls the callback in
+//!   ExceptionInformation[0], from a frame whose caller is the context being
+//!   resumed, and resumes where the callback returns. The C++ runtime runs a
+//!   `catch` block that way (see `opos_restore_consolidate` below).
 //! * [`unwind_unhandled`]: what Windows does when no handler takes an
 //!   exception: the frames are unwound before the process ends.
-//!
-//! * STATUS_UNWIND_CONSOLIDATE (C++): `RtlRestoreContext` with such a record
-//!   calls the callback in ExceptionInformation[0], from a frame whose
-//!   caller is the context being resumed, and resumes where it returns.
-//!   The C++ runtime runs a `catch` block that way (see below).
 //!
 //! Not yet:
 //!

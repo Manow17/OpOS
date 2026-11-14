@@ -700,9 +700,12 @@ resumes at `target_ip` with RAX = `return_value` through
 beyond the target raises STATUS_INVALID_UNWIND_TARGET, one outside the
 stack STATUS_BAD_STACK; a null target ends at the end of the stack with
 STATUS_BAD_FUNCTION_TABLE, as on Windows. Measured on Windows and matched:
-the caller's record is rewritten to STATUS_UNWIND (unless it is
-`longjmp`'s), EXCEPTION_TARGET_UNWIND stays set in it afterwards, and a
-null record gets a STATUS_UNWIND one. `RtlUnwind` is `RtlUnwindEx` with a
+the caller's record keeps its own code while the frames' handlers run
+(libgcc's handlers act only on their own codes, so rewriting it at the
+start would skip every cleanup) and becomes STATUS_UNWIND when the target
+is reached (unless it is `longjmp`'s or a consolidation record),
+EXCEPTION_TARGET_UNWIND stays set in it afterwards, and a null record gets
+a STATUS_UNWIND one. `RtlUnwind` is `RtlUnwindEx` with a
 context of its own; `_local_unwind(frame, ip)` (which MSVC calls to leave a
 `__try` with a `__finally` by `return`, `goto`, `break` or `continue`) is
 `RtlUnwind` without a record. kernel32 forwards all of these to ntdll, and
@@ -730,12 +733,26 @@ Microsoft's own `__C_specific_handler` and `longjmp` (linked into the
 program) on top of OpOS's frame search and `RtlUnwindEx`, the `/MD` builds
 run OpOS's.
 
-Missing: C++ `catch` blocks never take an exception (vcruntime's
-`__CxxFrameHandler3` answers ExceptionContinueSearch); they need
-`RtlRestoreContext` with STATUS_UNWIND_CONSOLIDATE (it calls the record's
-callback, which runs the `catch` block, from a frame whose caller is the
-context being resumed; for now it ends the process with a log line) and
-the C++ handlers themselves. The dispatcher and the unwinder have no frame
+C++ `catch` blocks run through `RtlRestoreContext` with a
+STATUS_UNWIND_CONSOLIDATE record, which the C++ runtime's frame handler
+passes to `RtlUnwindEx` when a handler matches: the record's
+ExceptionInformation[0] is the callback that runs the `catch` block and
+returns where to go on. `opos_restore_consolidate` (assembly in
+unwinding.rs) calls it as `callback(record)` on the stack as it is, below
+the frames that were unwound, which stay intact: the exception object is in
+one of them, and `throw;` needs it. Behind the callback is a frame with a
+machine frame (as in `KiUserExceptionDispatcher`) holding the resumed
+context's rip and rsp, with the context's non-volatile registers loaded, so
+that unwinding from inside the `catch` block (a new `throw`) goes callback,
+that frame, then straight into the function being resumed. The callback's
+result becomes the context's rip and the thread resumes there with
+`NtContinue`. This is all the two runtimes that carry their own C++ code
+(MSVC `/MT`, MinGW `-static`) need from ntdll: their frame handlers,
+`_CxxThrowException`, libgcc's `_Unwind_RaiseException` and libstdc++
+are linked into the program (cxxthrow.cpp and the other `cxx*` programs
+compare them with Windows). Missing: the C++ handlers of `/MD` programs
+(vcruntime's `__CxxFrameHandler3` answers ExceptionContinueSearch, there is
+no `__CxxFrameHandler4`). The dispatcher and the unwinder have no frame
 of their own around handler calls yet, so a handler's own exception that
 leaves it is not marked EXCEPTION_NESTED_CALL as on Windows, and an
 exception that leaves a `__finally` block while an unwind runs it is not
@@ -747,8 +764,8 @@ as invalid dispositions. A stack overflow ends the process without
 reaching a handler: the overflow is the stack's lowest page, so the frame
 for the dispatcher cannot be written (Windows raises STATUS_STACK_OVERFLOW
 once with a guard page's worth of room left). The plan: the dispatcher's
-and unwinder's own handler frames; then the C++ handlers
-(`__CxxFrameHandler3/4`, GCC's).
+and unwinder's own handler frames; the C++ handlers of the `/MD` runtime
+(`__CxxFrameHandler3/4`).
 
 ### Synchronisation
 

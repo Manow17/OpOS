@@ -6,18 +6,21 @@ browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
 > **Current state: Phase 4 (Windows base) is complete, except C++
-> exceptions.** OpOS boots from its own UEFI loader into a 64-bit SMP kernel
+> exceptions in programs that use the system's C++ runtime (MSVC `/MD`).**
+> OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe
 > and virtio disks, its own journaling file system (OpFS) and FAT, and it
 > installs itself to a disk and boots from it. It runs unmodified Windows
 > console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
 > `advapi32`, `msvcrt`, `ucrtbase` and `vcruntime140` load them and their
-> DLLs, and 33 C test programs, each built up to four ways, print byte for
-> byte what they print on Windows. It has a registry with Windows-format
+> DLLs, and 44 C and C++ test programs, each built up to four ways, print
+> byte for byte what they print on Windows. It has a registry with Windows-format
 > hive files, synchronisation objects, pipes, `CreateProcess`, console input
 > and structured exception handling (`__try`/`__except`/`__finally`,
-> vectored handlers, faults such as access violations).
-> **Not yet:** C++ exceptions (a `throw` that no handler continues ends the
+> vectored handlers, faults such as access violations) and C++ exceptions
+> (`try`/`catch`, destructors while unwinding) in MSVC `/MT` and MinGW
+> `-static` programs.
+> **Not yet:** C++ exceptions in MSVC `/MD` programs (a `throw` ends the
 > program), GUI programs, a desktop, networking, sound.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
