@@ -6,7 +6,9 @@
 //! * [`heap`]: `RtlCreateHeap`, `RtlAllocateHeap` and friends
 //! * [`crt`]: the C library functions ntdll exports
 //! * [`unwind`]: stack walking (`RtlCaptureContext`, `RtlVirtualUnwind`, ...)
-//! * [`except`]: `RtlRaiseException`, vectored handlers, the top-level filter
+//! * [`except`]: `RtlRaiseException`, vectored handlers, the frame search,
+//!   the top-level filter
+//! * [`scope`]: `__C_specific_handler` (MSVC's `__try` blocks)
 
 #![no_std]
 
@@ -19,6 +21,7 @@ pub mod except;
 pub mod heap;
 pub mod ldr;
 pub mod nt;
+pub mod scope;
 pub mod start;
 pub mod sync;
 mod sys;
