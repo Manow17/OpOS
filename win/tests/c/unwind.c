@@ -456,7 +456,11 @@ NOINLINE static int unwinder(int depth, DWORD64 frame, DWORD64 ip, int value, in
             return unwinder(depth - 1, frame, ip, value, use_ex) + 1;
         }
     } __finally {
+        /* The record's code while the unwind goes on: the caller's own
+           (libgcc's handlers rely on it); only after it, STATUS_UNWIND. */
         mark("fin%d%s", depth, AbnormalTermination() ? "-abnormal" : "-normal");
+        if (depth == 0)
+            mark("code-%08lx", unwind_record.ExceptionCode);
     }
     return -1;
 }

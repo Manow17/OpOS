@@ -206,16 +206,19 @@ pub unsafe extern "system" fn RtlUnwindEx(target_frame: u64, target_ip: u64, rec
     // SAFETY: the caller's record and context buffer; the walk starts in
     // this function, at the capture.
     unsafe {
-        // As on Windows (measured): the caller's record becomes an unwind
-        // record, except for the two kinds RtlRestoreContext reads.
-        if !matches!((*record).code, ex::STATUS_LONGJUMP | ex::STATUS_UNWIND_CONSOLIDATE) {
-            (*record).code = ex::STATUS_UNWIND;
-        }
         (*record).flags |= ex::UNWINDING | if target_frame == 0 { ex::EXIT_UNWIND } else { 0 };
         *context = here.0;
         let until = if target_frame == 0 { Until::End } else { Until::Frame(target_frame) };
         match walk(until, target_ip, record, context, history, false) {
             Stop::Target => {
+                // As on Windows (measured): only now does the caller's
+                // record become an unwind record (except for the two kinds
+                // RtlRestoreContext reads). While the frames' handlers run
+                // it still has the exception's own code, which they rely
+                // on: libgcc's, for one, run cleanups only for its own.
+                if !matches!((*record).code, ex::STATUS_LONGJUMP | ex::STATUS_UNWIND_CONSOLIDATE) {
+                    (*record).code = ex::STATUS_UNWIND;
+                }
                 write_u64(context, cx::RAX, return_value);
                 write_u64(context, cx::RIP, target_ip);
                 RtlRestoreContext(context, record)
