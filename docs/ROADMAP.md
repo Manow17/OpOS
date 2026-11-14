@@ -63,7 +63,7 @@ regression tests for every finding of the security reviews.
 *Deferred:* booting from the ISO's CD drive (ATAPI), USB storage (xHCI,
 Phase 5), queue depths above one, a shared page cache, TRIM, RAID.
 
-## Phase 4: Windows base (done, except C++ exceptions in `/MD` programs)
+## Phase 4: Windows base (done)
 
 PE32+ loader in `ntdll` (imports, forwarders, relocations, static TLS,
 `LoadLibrary`/`FreeLibrary`, the DLL search path), image sections, 78
@@ -71,10 +71,10 @@ kernel services, `kernel32` (files, processes with `CreateProcess`,
 threads, memory, synchronisation objects, pipes, console input and output,
 NLS), the C runtimes `msvcrt`, `ucrtbase` and `vcruntime140`, the registry
 with Windows "regf" hive files on disk and `advapi32`.
-*Exit:* 44 C and C++ test programs, each built up to four ways (MSVC `/MT`
-and `/MD`, MinGW with MSVCRT and with UCRT; the C++ ones with their own
-runtime only), print byte for byte what they print on Windows and exit with
-the same code (160 comparisons); 86 kernel
+*Exit:* 45 C and C++ test programs, each built up to five ways (MSVC `/MT`
+and `/MD`, MinGW with MSVCRT and with UCRT; the C++ ones also with `/MD`
+and the older exception tables), print byte for byte what they print on
+Windows and exit with the same code (178 comparisons); 86 kernel
 self-tests; registry hive host tests including hives exchanged with
 Windows; differential host tests of printf, strtod, the math library and
 the unwinder against the real Windows DLLs; a scripted console-input test;
@@ -93,11 +93,12 @@ test that failed first.
    in programs that carry their own C++ runtime (MSVC `/MT`, MinGW g++
    `-static`): ntdll's `RtlRestoreContext` runs a catch block for
    STATUS_UNWIND_CONSOLIDATE, and both runtimes' own frame handlers and
-   unwinders do the rest. Still missing: C++ exceptions for MSVC `/MD`
-   programs (OpOS's own `vcruntime140.dll` frame handler
-   `__CxxFrameHandler3`, a new `vcruntime140_1.dll` with
-   `__CxxFrameHandler4`, and `msvcp140.dll`); the Windows thread pool
-   (MSVC's `std::async`); room for handlers on a stack overflow.
+   unwinders do the rest. It works in MSVC `/MD` programs too, with OpOS's
+   own `vcruntime140.dll` (`_CxxThrowException`, `__CxxFrameHandler3`,
+   run-time type information) and `vcruntime140_1.dll`
+   (`__CxxFrameHandler4`), and Microsoft's `msvcp140.dll` (which programs
+   ship). Still missing: the Windows thread pool (MSVC's `std::async`);
+   room for handlers on a stack overflow.
 2. APCs (alertable waits, completion routines), `SuspendThread`, and
    `CREATE_SUSPENDED` for processes.
 3. Waits on file, pipe and console-output handles; named pipes;

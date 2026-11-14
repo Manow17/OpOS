@@ -461,8 +461,8 @@ So the system DLLs OpOS provides are `ntdll`, `kernel32`, `advapi32`
 (registry), `msvcrt`, `ucrtbase` (reached through the `api-ms-win-crt-*`
 API set names) and `vcruntime140`/`vcruntime140_1`. `msvcp140.dll` is
 Microsoft's redistributable C++ library: programs bring it along, and it
-would run on top of these like any other DLL (C++ exceptions are not
-dispatched yet, see below).
+runs on top of these like any other DLL (the C++ test programs' disk has
+the host's copy next to them; it is not in the OS image).
 
 **Layout.**
 
@@ -489,8 +489,12 @@ win/advapi32   advapi32.dll  registry API (Reg*, A and W).
 win/crt        opos-crt      both C runtimes in one crate.
 win/msvcrt     msvcrt.dll    classic Microsoft C runtime (MinGW default).
 win/ucrtbase   ucrtbase.dll  Universal CRT (MSVC /MD, MinGW UCRT).
-win/vcruntime  vcruntime140.dll and vcruntime140_1.dll: mostly forwarders
-                             to ucrtbase, plus the C++ entry points.
+win/vcruntime  vcruntime140.dll: the C++ runtime of /MD programs (throw,
+                             both frame handlers, RTTI, the exception
+                             classes); string functions forwarded to
+                             ucrtbase.
+win/vcruntime1 vcruntime140_1.dll: forwarders to vcruntime140's handler
+                             (`__CxxFrameHandler4`).
 win/runner     runtests.exe  starts the C test programs (same on Windows
                              and OpOS).
 win/samples    w32hello.exe, w32conin.exe: first Windows programs, and the
@@ -746,26 +750,74 @@ context's rip and rsp, with the context's non-volatile registers loaded, so
 that unwinding from inside the `catch` block (a new `throw`) goes callback,
 that frame, then straight into the function being resumed. The callback's
 result becomes the context's rip and the thread resumes there with
-`NtContinue`. This is all the two runtimes that carry their own C++ code
-(MSVC `/MT`, MinGW `-static`) need from ntdll: their frame handlers,
+`NtContinue`. This is all the runtimes need from ntdll: the two that carry
+their own C++ code (MSVC `/MT`, MinGW `-static`) have their frame handlers,
 `_CxxThrowException`, libgcc's `_Unwind_RaiseException` and libstdc++
-are linked into the program (cxxthrow.cpp and the other `cxx*` programs
-compare them with Windows). Missing: the C++ handlers of `/MD` programs
-(vcruntime's `__CxxFrameHandler3` answers ExceptionContinueSearch, there is
-no `__CxxFrameHandler4`). The dispatcher and the unwinder have no frame
+linked into the program, and `/MD` programs use OpOS's own vcruntime140.dll
+(cxxthrow.cpp and the other `cxx*` programs compare all of them with
+Windows).
+
+**The C++ runtime of `/MD` programs (`win/vcruntime`).**
+`_CxxThrowException` raises 0xE06D7363 with the four arguments (the table
+version, the object, its ThrowInfo, and the image base of the ThrowInfo found
+with `RtlPcToFileHeader`). `__CxxFrameHandler3` (older compilers, and
+`/d2FH4-`) and `__CxxFrameHandler4` (current ones) are the same code over
+the two layouts of the compilers' tables; `opos_rtl::cxxeh` reads the
+tables, engine.rs does what Microsoft's handlers do (it follows the
+disassembly of the `/MT` runtime, function by function). Windows has the
+second handler in vcruntime140_1.dll; OpOS's is `__opos_CxxFrameHandler4` in
+vcruntime140.dll with vcruntime140_1.dll forwarding to it, so that both
+layouts share one copy of the per-thread state (ptd.rs: what
+`__current_exception`, `__processing_throw` and the unwind state the
+handlers hand each other are). Searching, a handler finds the `catch` that
+takes the exception (types match by name; qualifiers, base classes and
+their displacements as the ThrowInfo says), copies the exception into the
+`catch` parameter, and calls `RtlUnwindEx` with a STATUS_UNWIND_CONSOLIDATE
+record whose callback runs the block. The callback makes the exception the
+current one, puts the block on the list of active ones, and when the block
+ends takes it off again and destroys the exception object unless another
+active block holds it. Unwinding, a handler runs the unwind map's actions
+(the destructors) of the frame; at the function the `try` is in, it stops
+at the `try`'s state, the objects before it being the function's own.
+
+Each call into the program's code that Microsoft's runtime puts in a `__try`
+goes through an assembly function with a language handler of its own
+(guard.rs): a destructor that throws a C++ exception while unwinding ends the
+program (`terminate`), a copy constructor that throws while a `catch`
+parameter is built is `abort`, and a `catch` block that rethrows (`throw;`)
+unwinds to the call's landing code, which raises the exception being handled
+again from the function the `try` was in. A call that returns into the first
+instruction of its function's epilogue is not in the function as far as the
+unwinder is concerned (no handler is offered), so each such function has a
+`nop` after the call. RTTI (`__RTDynamicCast`, `__RTtypeid`, `type_info`) is
+in rtti.rs together with the exception classes the runtime itself throws
+(`bad_cast`, `bad_typeid`, `__non_rtti_object`): their virtual tables, RTTI
+and ThrowInfos are assembly data, tables of image-relative offsets.
+
+Not done: SEH exceptions taken by `catch (...)` in code compiled with
+`/EHa`, `_set_se_translator` (recorded, never called), exception
+specifications other than `noexcept` and `throw()` (checked against the
+list, but `bad_exception` is not thrown and `unexpected` handlers are not
+called), an SEH exception leaving a destructor while unwinding (only C++
+ones end the program), the C++/CLI and WinRT paths, the type names
+`type_info::name()` makes for templates (the decorated name comes back
+then), and iostreams over the C streams (the C++ library is given cells of
+no meaning for the C streams' buffer pointers; `cout` was not tried).
+
+The dispatcher and the unwinder have no frame
 of their own around handler calls yet, so a handler's own exception that
 leaves it is not marked EXCEPTION_NESTED_CALL as on Windows, and an
 exception that leaves a `__finally` block while an unwind runs it is not
 handled as a collided unwind (on Windows the new unwind takes the first one
 over where it was, at its ScopeIndex; here it starts afresh from the new
-raise point, so frames the first unwind had begun may be unwound again; not
-tested); ExceptionNestedException and ExceptionCollidedUnwind are treated
-as invalid dispositions. A stack overflow ends the process without
+raise point, so frames the first unwind had begun may be unwound again; the
+C++ runtime's destructor guard ends the program first when a C++ exception
+leaves a destructor); ExceptionNestedException and ExceptionCollidedUnwind
+are treated as invalid dispositions. A stack overflow ends the process without
 reaching a handler: the overflow is the stack's lowest page, so the frame
 for the dispatcher cannot be written (Windows raises STATUS_STACK_OVERFLOW
 once with a guard page's worth of room left). The plan: the dispatcher's
-and unwinder's own handler frames; the C++ handlers of the `/MD` runtime
-(`__CxxFrameHandler3/4`).
+and unwinder's own handler frames.
 
 ### Synchronisation
 
@@ -955,9 +1007,7 @@ them. UCRT programs call `__stdio_common_v*` with option bits instead
 (legacy, C99 or neither for overflow; 0x20 for standard rounding, which
 current MSVC and MinGW-UCRT headers pass). `vcruntime140.dll` forwards its
 string functions to ucrtbase and `__C_specific_handler` to ntdll; its C++
-`throw` raises the exception, which no `catch` takes yet (its frame
-handler passes every exception on), so unless something continues it, it
-ends the process.
+exception handling is described with the exception dispatch above.
 
 Measured on Windows and matched include: msvcrt's argv rule (inside quotes
 `""` gives `"` and ends the quoted part; UCRT keeps it open); msvcrt `atoi`
