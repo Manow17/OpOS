@@ -30,6 +30,7 @@ pub mod sync;
 pub mod system;
 pub mod thread;
 pub mod tls;
+pub mod unsupported;
 
 /// The heap that kernel32's own Rust code allocates from (the process heap).
 struct ProcessHeap;
