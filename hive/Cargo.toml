@@ -1,0 +1,10 @@
+[package]
+name = "opos-hive"
+description = "Registry hive files in the Windows regf format, shared by the OpOS kernel and host tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

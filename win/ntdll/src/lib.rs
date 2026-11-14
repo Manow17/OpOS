@@ -1,0 +1,26 @@
+//! OpOS's ntdll.dll: the lowest user-mode layer of Windows programs.
+//!
+//! * [`nt`]: the NT services (`NtCreateFile`, ...) over OpOS's kernel calls
+//! * [`ldr`]: the loader (DLL mapping, imports, TLS, DLL initialisation)
+//! * [`start`]: thread start and exit
+//! * [`heap`]: `RtlCreateHeap`, `RtlAllocateHeap` and friends
+//! * [`crt`]: the C library functions ntdll exports
+
+#![no_std]
+
+extern crate alloc;
+
+use opos_dllrt as _;
+
+pub mod crt;
+pub mod except;
+pub mod heap;
+pub mod ldr;
+pub mod nt;
+pub mod start;
+pub mod sync;
+mod sys;
+pub mod teb;
+
+#[global_allocator]
+static ALLOC: heap::ProcessHeap = heap::ProcessHeap;

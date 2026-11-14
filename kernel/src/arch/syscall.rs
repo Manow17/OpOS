@@ -65,6 +65,10 @@ opos_syscall_entry:
     sti
     call opos_syscall_dispatch
     cli
+    # A call that loaded a whole context returns with iretq, which keeps
+    # RCX and R11 (sysretq would overwrite them).
+    cmpq $0x100, 120(%rsp)
+    jne opos_isr_exit
     # Fast path only for a canonical user return address (< 2^47).
     movq 136(%rsp), %rcx
     movq %rcx, %r11

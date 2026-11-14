@@ -1,0 +1,581 @@
+//! Thread alerts: the kernel half of ntdll's user-mode locks.
+//!
+//! `NtWaitForAlertByThreadId` puts the calling thread to sleep until another
+//! thread of its process calls `NtAlertThreadByThreadId` for it (or the
+//! timeout passes). An alert sent while the thread is not waiting is kept
+//! and ends its next wait at once, so a wake-up between "decide to sleep"
+//! and "sleep" is never lost. Critical sections, SRW locks, condition
+//! variables and WaitOnAddress are built on this in ntdll, as on Windows.
+
+use super::{SysResult, arg, deadline};
+use crate::mm::uaccess::read;
+use crate::ntstatus::*;
+use crate::proc::{self, Process};
+use crate::sched::{self, WaitResult};
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
+
+const ALERTED: NtStatus = 0x101;
+const INVALID_CID: NtStatus = 0xC000_000Bu32 as NtStatus;
+
+pub fn wait_for_alert(f: &InterruptFrame, _p: &Arc<Process>) -> SysResult {
+    let timeout_ptr = arg(f, 1)?;
+    let deadline = if timeout_ptr == 0 { None } else { Some(deadline(read::<i64>(timeout_ptr)?)) };
+    let t = sched::current();
+    let u = t.user.as_ref().ok_or(INVALID_PARAMETER)?;
+    let r = u.alert_waiters.wait_timeout(|| u.alerted.swap(false, Ordering::AcqRel), deadline, proc::current_killed);
+    match r {
+        WaitResult::Satisfied => Ok(ALERTED),
+        WaitResult::TimedOut => Ok(TIMEOUT),
+        WaitResult::Interrupted => Ok(THREAD_IS_TERMINATING),
+    }
+}
+
+pub fn alert_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let tid = arg(f, 0)?;
+    let t = proc::thread_of(p, tid).ok_or(INVALID_CID)?;
+    let u = t.user.as_ref().ok_or(INVALID_CID)?;
+    u.alerted.store(true, Ordering::Release);
+    u.alert_waiters.wake_all();
+    Ok(SUCCESS)
+}
+
+/// NtQuerySystemTime: the current UTC time as a FILETIME.
+pub fn query_system_time(f: &InterruptFrame, _p: &Arc<Process>) -> SysResult {
+    crate::mm::uaccess::write(arg(f, 0)?, crate::time::now_filetime())?;
+    Ok(SUCCESS)
+}
+
+// ------------------------------------------------ waitable objects ----
+
+use super::file::{insert_handle_with, read_unicode};
+use super::{CURRENT_PROCESS, CURRENT_THREAD, object, own_process};
+use crate::mm::uaccess::write;
+use crate::proc::dispatcher::{self, MAX_WAIT_OBJECTS, Waitable};
+use crate::proc::event::Event;
+use crate::proc::handle::{self, Object};
+use crate::proc::names::{self, Kind};
+use crate::proc::sync::{Mutant, Semaphore, Timer};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+type InterruptFrame = crate::arch::idt::InterruptFrame;
+
+const OBJ_INHERIT: u32 = 0x2;
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+const OBJ_OPENIF: u32 = 0x80;
+
+/// What an OBJECT_ATTRIBUTES (or a NULL pointer to one) asks for.
+struct Attributes {
+    name: Option<String>,
+    inherit: bool,
+    case_insensitive: bool,
+    open_if: bool,
+}
+
+fn attributes(oa: u64) -> Result<Attributes, NtStatus> {
+    if oa == 0 {
+        return Ok(Attributes { name: None, inherit: false, case_insensitive: false, open_if: false });
+    }
+    if read::<u32>(oa)? < 48 {
+        return Err(INVALID_PARAMETER);
+    }
+    let (root, name_ptr, flags) = (read::<u64>(oa + 8)?, read::<u64>(oa + 16)?, read::<u32>(oa + 24)?);
+    let name = if name_ptr == 0 { None } else { Some(read_unicode(name_ptr)?).filter(|n| !n.is_empty()) };
+    // There are no object directories to be relative to.
+    if root != 0 && name.is_some() {
+        return Err(OBJECT_TYPE_MISMATCH);
+    }
+    Ok(Attributes { name, inherit: flags & OBJ_INHERIT != 0, case_insensitive: flags & OBJ_CASE_INSENSITIVE != 0, open_if: flags & OBJ_OPENIF != 0 })
+}
+
+/// Hands `o` out as a new handle written to `out`.
+fn give(p: &Arc<Process>, out: u64, o: Object, inherit: bool) -> Result<(), NtStatus> {
+    let h = insert_handle_with(p, o, inherit)?;
+    if let Err(e) = write(out, h) {
+        let o = p.handles.lock().remove(h);
+        drop(o);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The create half of NtCreateEvent/Mutant/Semaphore/Timer: arguments 0
+/// (out handle) and 2 (object attributes); `make` builds a new object.
+/// Returns STATUS_OBJECT_NAME_EXISTS when an existing named object of the
+/// kind was opened (OBJ_OPENIF).
+fn create_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind, make: impl FnOnce() -> Object) -> SysResult {
+    let (out, a) = (arg(f, 0)?, attributes(arg(f, 2)?)?);
+    write::<u64>(out, 0)?;
+    // Kernel heap for a user request: never from the kernel's reserve.
+    if !crate::mm::pmm::user_headroom(1) {
+        return Err(INSUFFICIENT_RESOURCES);
+    }
+    let (o, existed) = match &a.name {
+        None => (make(), false),
+        Some(n) => names::create(names::parse(n)?, a.case_insensitive, a.open_if, kind, make)?,
+    };
+    give(p, out, o, a.inherit)?;
+    Ok(if existed { OBJECT_NAME_EXISTS } else { SUCCESS })
+}
+
+/// NtOpenEvent/Mutant/Semaphore/Timer(out handle, access, attributes).
+fn open_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind) -> SysResult {
+    let (out, a) = (arg(f, 0)?, attributes(arg(f, 2)?)?);
+    write::<u64>(out, 0)?;
+    let name = a.name.ok_or(OBJECT_PATH_SYNTAX_BAD)?;
+    let o = names::open(names::parse(&name)?, a.case_insensitive, kind)?;
+    give(p, out, o, a.inherit)?;
+    Ok(SUCCESS)
+}
+
+fn write_previous(ptr: u64, v: i32) -> Result<(), NtStatus> {
+    if ptr != 0 { write(ptr, v) } else { Ok(()) }
+}
+
+/// NtCreateEvent(out, access, attributes, type (0 notification, 1
+/// synchronization), initial state).
+#[inline(never)]
+pub fn create_event(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (kind, initial) = (arg(f, 3)?, arg(f, 4)? & 0xFF != 0);
+    if kind > 1 {
+        return Err(INVALID_PARAMETER);
+    }
+    create_named(f, p, Kind::Event, || Object::Event(Arc::new(Event::new(kind == 0, initial))))
+}
+
+pub fn open_event(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    open_named(f, p, Kind::Event)
+}
+
+fn event(p: &Arc<Process>, h: u64) -> Result<Arc<Event>, NtStatus> {
+    match object(p, h)? {
+        Object::Event(e) => Ok(e),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// NtSetEvent / NtResetEvent(event, out previous state* or 0).
+#[inline(never)]
+pub fn set_event(f: &InterruptFrame, p: &Arc<Process>, set: bool) -> SysResult {
+    let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
+    let e = event(p, h)?;
+    let previous = if set { e.set() } else { e.reset() };
+    write_previous(previous_ptr, i32::from(previous))?;
+    Ok(SUCCESS)
+}
+
+/// NtPulseEvent(event, out previous state* or 0).
+pub fn pulse_event(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
+    let previous = event(p, h)?.pulse();
+    write_previous(previous_ptr, i32::from(previous))?;
+    Ok(SUCCESS)
+}
+
+/// NtCreateMutant(out, access, attributes, initial owner).
+pub fn create_mutant(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let owned = arg(f, 3)? & 0xFF != 0;
+    let me = sched::current();
+    create_named(f, p, Kind::Mutant, || Object::Mutant(Mutant::create(owned.then_some(&me))))
+}
+
+pub fn open_mutant(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    open_named(f, p, Kind::Mutant)
+}
+
+/// NtReleaseMutant(mutant, out previous count* or 0).
+pub fn release_mutant(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
+    let Object::Mutant(m) = object(p, h)? else { return Err(OBJECT_TYPE_MISMATCH) };
+    let previous = m.release(&sched::current())?;
+    write_previous(previous_ptr, previous)?;
+    Ok(SUCCESS)
+}
+
+/// NtCreateSemaphore(out, access, attributes, initial, maximum).
+pub fn create_semaphore(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (initial, maximum) = (arg(f, 3)? as i32, arg(f, 4)? as i32);
+    if maximum <= 0 || initial < 0 || initial > maximum {
+        return Err(INVALID_PARAMETER);
+    }
+    create_named(f, p, Kind::Semaphore, || Object::Semaphore(Arc::new(Semaphore::new(initial, maximum))))
+}
+
+pub fn open_semaphore(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    open_named(f, p, Kind::Semaphore)
+}
+
+/// NtReleaseSemaphore(semaphore, count, out previous count* or 0).
+pub fn release_semaphore(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, count, previous_ptr) = (arg(f, 0)?, arg(f, 1)? as i32, arg(f, 2)?);
+    if count <= 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let Object::Semaphore(s) = object(p, h)? else { return Err(OBJECT_TYPE_MISMATCH) };
+    let previous = s.release(count)?;
+    write_previous(previous_ptr, previous)?;
+    Ok(SUCCESS)
+}
+
+/// NtCreateTimer(out, access, attributes, type (0 notification, 1
+/// synchronization)).
+pub fn create_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let kind = arg(f, 3)?;
+    if kind > 1 {
+        return Err(INVALID_PARAMETER);
+    }
+    create_named(f, p, Kind::Timer, || Object::Timer(Arc::new(Timer::new(kind == 0))))
+}
+
+pub fn open_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    open_named(f, p, Kind::Timer)
+}
+
+fn timer(p: &Arc<Process>, h: u64) -> Result<Arc<Timer>, NtStatus> {
+    match object(p, h)? {
+        Object::Timer(t) => Ok(t),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// NtSetTimer(timer, due time*, APC routine (must be 0), APC context,
+/// resume, period (ms), out previous state* or 0).
+pub fn set_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, due_ptr, apc, period, previous_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 5)? as i32, arg(f, 6)?);
+    if apc != 0 {
+        return Err(NOT_SUPPORTED);
+    }
+    if period < 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let t = timer(p, h)?;
+    let due = deadline(read::<i64>(due_ptr)?);
+    let period = crate::time::us_to_ticks(period as u64 * 1000);
+    let previous = t.set(due, period)?;
+    write_previous(previous_ptr, i32::from(previous))?;
+    Ok(SUCCESS)
+}
+
+/// NtCancelTimer(timer, out current state* or 0).
+pub fn cancel_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, state_ptr) = (arg(f, 0)?, arg(f, 1)?);
+    let state = timer(p, h)?.cancel();
+    write_previous(state_ptr, i32::from(state))?;
+    Ok(SUCCESS)
+}
+
+/// What a wait on handle `h` waits for.
+fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
+    Ok(match object(p, h)? {
+        Object::Event(e) => Waitable::Event(e),
+        Object::Mutant(m) => Waitable::Mutant(m),
+        Object::Semaphore(s) => Waitable::Semaphore(s),
+        Object::Timer(t) => Waitable::Timer(t),
+        Object::Process(q) => Waitable::Process(q),
+        Object::Thread(t) => Waitable::Thread(t),
+        Object::Console(c) if c.input => Waitable::ConsoleInput(c.console.clone()),
+        _ => return Err(OBJECT_TYPE_MISMATCH),
+    })
+}
+
+fn timeout(ptr: u64) -> Result<Option<u64>, NtStatus> {
+    if ptr == 0 { Ok(None) } else { Ok(Some(deadline(read::<i64>(ptr)?))) }
+}
+
+/// NtWaitForSingleObject(handle, alertable, timeout* or 0).
+#[inline(never)]
+pub fn wait_single(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, timeout_ptr) = (arg(f, 0)?, arg(f, 2)?);
+    let w = waitable(p, h)?;
+    let deadline = timeout(timeout_ptr)?;
+    dispatcher::wait(core::slice::from_ref(&w), false, deadline, proc::current_killed)
+}
+
+/// NtWaitForMultipleObjects(count, handles*, type (0 all, 1 any),
+/// alertable, timeout* or 0).
+pub fn wait_multiple(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (count, handles, kind, timeout_ptr) = (arg(f, 0)? as u32 as usize, arg(f, 1)?, arg(f, 2)? as u32, arg(f, 4)?);
+    if count == 0 || count > MAX_WAIT_OBJECTS {
+        return Err(INVALID_PARAMETER_1);
+    }
+    if kind > 1 {
+        return Err(INVALID_PARAMETER_3);
+    }
+    let all = kind == 0;
+    let mut objects = Vec::new();
+    objects.try_reserve_exact(count).map_err(|_| INSUFFICIENT_RESOURCES)?;
+    for i in 0..count {
+        let h = read::<u64>(handles + 8 * i as u64)?;
+        objects.push(waitable(p, h)?);
+    }
+    if all {
+        for i in 1..count {
+            if objects[..i].iter().any(|o| o.same(&objects[i])) {
+                return Err(INVALID_PARAMETER_MIX);
+            }
+        }
+    }
+    let deadline = timeout(timeout_ptr)?;
+    dispatcher::wait(&objects, all, deadline, proc::current_killed)
+}
+
+/// NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout*): sets
+/// an event, releases a semaphore once or releases a mutant, then waits,
+/// in one step.
+pub fn signal_and_wait(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (sh, wh, timeout_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 3)?);
+    let signal = object(p, sh)?;
+    let w = waitable(p, wh)?;
+    let deadline = timeout(timeout_ptr)?;
+    let me = sched::current();
+    let mut g = dispatcher::lock();
+    match &signal {
+        Object::Event(e) => {
+            e.set_locked(&mut g);
+        }
+        Object::Semaphore(s) => {
+            s.release_locked(&mut g, 1)?;
+        }
+        Object::Mutant(m) => {
+            m.release_locked(&mut g, &me)?;
+        }
+        _ => return Err(OBJECT_TYPE_MISMATCH),
+    }
+    drop(me);
+    dispatcher::wait_locked(g, core::slice::from_ref(&w), false, deadline, proc::current_killed)
+}
+
+// --------------------------------------------------------- threads ----
+
+const THREAD_CREATE_SUSPENDED: u64 = 1;
+
+/// NtCreateThreadEx(out, access, attributes, process, start, argument,
+/// flags, zero bits, stack commit, stack reserve, attribute list): a thread
+/// of the caller's own process that starts at `start(argument)` (through
+/// ntdll's LdrInitializeThunk in a Windows process).
+pub fn create_thread_ex(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (out, oa, process, start, argument, flags) = (arg(f, 0)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)?);
+    let (commit, reserve) = (arg(f, 8)?, arg(f, 9)?);
+    own_process(p, process)?;
+    let a = attributes(oa)?;
+    if !crate::mm::uaccess::range_ok(start, 1) {
+        return Err(INVALID_PARAMETER);
+    }
+    const MIB: u64 = 1 << 20;
+    let reserve = if reserve != 0 { reserve } else { p.image.stack_reserve.max(commit.div_ceil(MIB).saturating_mul(MIB)) };
+    if reserve > (1 << 30) {
+        return Err(INVALID_PARAMETER);
+    }
+    write::<u64>(out, 0)?;
+    let (entry, a1, a2) = if p.thread_entry != 0 { (p.thread_entry, start, argument) } else { (start, argument, 0) };
+    let t = proc::create_thread_with(p, entry, a1, a2, reserve, flags & THREAD_CREATE_SUSPENDED == 0)?;
+    if let Err(e) = give(p, out, Object::Thread(t.clone()), a.inherit) {
+        // The caller never gets the handle: the thread must not run on.
+        proc::kill_thread(&t, e);
+        return Err(e);
+    }
+    Ok(SUCCESS)
+}
+
+fn thread(p: &Arc<Process>, h: u64) -> Result<Arc<sched::Thread>, NtStatus> {
+    match object(p, h)? {
+        Object::Thread(t) if t.is_user() => Ok(t),
+        Object::Thread(_) => Err(INVALID_HANDLE),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// NtResumeThread(thread, out previous suspend count* or 0).
+pub fn resume_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
+    let previous = proc::resume_thread(&thread(p, h)?);
+    write_previous(previous_ptr, previous as i32)?;
+    Ok(SUCCESS)
+}
+
+/// NtQueryInformationThread(thread, class, out, length, out length):
+/// ThreadBasicInformation (class 0) only.
+pub fn query_information_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, class, buf, len, out_len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
+    let t = thread(p, h)?;
+    if class != 0 {
+        return Err(INVALID_INFO_CLASS);
+    }
+    const SIZE: u32 = 48;
+    if len < SIZE {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let u = t.user.as_ref().ok_or(INVALID_HANDLE)?;
+    let cpus = crate::percpu::online().count() as u32;
+    let affinity: u64 = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+    let mut b = [0u8; SIZE as usize];
+    b[0..4].copy_from_slice(&u.exit_status().to_le_bytes());
+    b[8..16].copy_from_slice(&u.teb.to_le_bytes());
+    b[16..24].copy_from_slice(&u.process.pid.to_le_bytes());
+    b[24..32].copy_from_slice(&t.id.to_le_bytes());
+    b[32..40].copy_from_slice(&affinity.to_le_bytes());
+    b[40..44].copy_from_slice(&i32::from(t.priority).to_le_bytes());
+    b[44..48].copy_from_slice(&i32::from(t.priority).to_le_bytes());
+    crate::mm::uaccess::copy_to_user(buf, &b)?;
+    if out_len != 0 {
+        write::<u32>(out_len, SIZE)?;
+    }
+    Ok(SUCCESS)
+}
+
+const THREAD_ZERO_TLS_CELL: u32 = 10;
+const THREAD_HIDE_FROM_DEBUGGER: u32 = 17;
+
+/// NtSetInformationThread: ThreadZeroTlsCell (TlsFree: the TLS slot is
+/// cleared in every thread of the caller's process, as on Windows) and
+/// ThreadHideFromDebugger (accepted; there is no debugger).
+pub fn set_information_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    use opos_winabi::teb::{TLS_EXPANSION_SLOT_COUNT, TLS_EXPANSION_SLOTS, TLS_SLOT_COUNT, TLS_SLOTS};
+    let (h, class, buf, len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32);
+    let t = thread(p, h)?;
+    match class {
+        THREAD_ZERO_TLS_CELL => {
+            if len != 4 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            if !t.user.as_ref().is_some_and(|u| Arc::ptr_eq(&u.process, p)) {
+                return Err(INVALID_PARAMETER);
+            }
+            let index = u64::from(read::<u32>(buf)?);
+            if index >= (TLS_SLOT_COUNT + TLS_EXPANSION_SLOT_COUNT) as u64 {
+                return Err(INVALID_PARAMETER);
+            }
+            proc::with_tebs(p, |tebs| {
+                for &(_, teb) in tebs {
+                    let at = if index < TLS_SLOT_COUNT as u64 {
+                        teb + TLS_SLOTS as u64 + 8 * index
+                    } else {
+                        match read::<u64>(teb + TLS_EXPANSION_SLOTS as u64)? {
+                            0 => continue,
+                            exp => exp + 8 * (index - TLS_SLOT_COUNT as u64),
+                        }
+                    };
+                    write::<u64>(at, 0)?;
+                }
+                Ok(SUCCESS)
+            })
+        }
+        THREAD_HIDE_FROM_DEBUGGER => {
+            if len != 0 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            Ok(SUCCESS)
+        }
+        _ => Err(INVALID_INFO_CLASS),
+    }
+}
+
+// --------------------------------------------------------- handles ----
+
+const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
+
+fn process_object(p: &Arc<Process>, h: u64) -> Result<Arc<Process>, NtStatus> {
+    match object(p, h)? {
+        Object::Process(q) => Ok(q),
+        _ => Err(OBJECT_TYPE_MISMATCH),
+    }
+}
+
+/// NtDuplicateObject(source process, source handle, target process, out
+/// target handle* or 0, access, attributes, options). Access rights are
+/// not checked, so every duplicate has the source's access.
+pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (sp, sh, tp, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
+    let (attrs, options) = (arg(f, 5)? as u32, arg(f, 6)? as u32);
+    let source = process_object(p, sp)?;
+    let own = Arc::ptr_eq(&source, p);
+    // The pseudo handles stand for the caller's process and thread.
+    let (o, flags) = match sh {
+        CURRENT_PROCESS | CURRENT_THREAD if own => (object(p, sh)?, 0),
+        _ => {
+            let table = source.handles.lock();
+            let o = table.get(sh).ok_or(INVALID_HANDLE)?;
+            (o, table.flags(sh).unwrap_or(0))
+        }
+    };
+    // DUPLICATE_CLOSE_SOURCE closes the source handle whatever happens
+    // next, and before the copy is made (in the same process the copy
+    // then gets its value), as on Windows. A handle protected from closing
+    // stays open.
+    if options & DUPLICATE_CLOSE_SOURCE != 0 && sh != CURRENT_PROCESS && sh != CURRENT_THREAD && flags & handle::PROTECT_FROM_CLOSE == 0 {
+        let closed = source.handles.lock().remove(sh);
+        drop(closed);
+    }
+    if out != 0 {
+        write::<u64>(out, 0)?;
+    }
+    if tp == 0 && out == 0 {
+        return Ok(SUCCESS);
+    }
+    let target = process_object(p, tp)?;
+    let new_flags = if options & DUPLICATE_SAME_ATTRIBUTES != 0 {
+        flags & handle::INHERIT
+    } else if attrs & OBJ_INHERIT != 0 {
+        handle::INHERIT
+    } else {
+        0
+    };
+    let r = target.handles.lock().insert_flags(o, new_flags);
+    let h = match r {
+        Ok(h) => h,
+        Err((e, o)) => {
+            drop(o);
+            return Err(e);
+        }
+    };
+    if out != 0 {
+        if let Err(e) = write(out, h) {
+            let o = target.handles.lock().remove(h);
+            drop(o);
+            return Err(e);
+        }
+    }
+    Ok(SUCCESS)
+}
+
+/// NtQueryObject(handle, class, out, length, out length):
+/// ObjectHandleFlagInformation (class 4) only.
+pub fn query_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, class, buf, len, out_len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
+    if class != 4 {
+        return Err(INVALID_INFO_CLASS);
+    }
+    let flags = match h {
+        CURRENT_PROCESS | CURRENT_THREAD => 0,
+        _ => p.handles.lock().flags(h).ok_or(INVALID_HANDLE)?,
+    };
+    if len < 2 {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let b = [u8::from(flags & handle::INHERIT != 0), u8::from(flags & handle::PROTECT_FROM_CLOSE != 0)];
+    crate::mm::uaccess::copy_to_user(buf, &b)?;
+    if out_len != 0 {
+        write::<u32>(out_len, 2)?;
+    }
+    Ok(SUCCESS)
+}
+
+/// NtSetInformationObject(handle, class, in, length):
+/// ObjectHandleFlagInformation (class 4) only.
+pub fn set_information_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, class, buf, len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32);
+    if class != 4 {
+        return Err(INVALID_INFO_CLASS);
+    }
+    if len < 2 {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let (inherit, protect) = (read::<u8>(buf)?, read::<u8>(buf + 1)?);
+    let flags = if inherit != 0 { handle::INHERIT } else { 0 } | if protect != 0 { handle::PROTECT_FROM_CLOSE } else { 0 };
+    if !p.handles.lock().set_flags(h, flags) {
+        return Err(INVALID_HANDLE);
+    }
+    Ok(SUCCESS)
+}

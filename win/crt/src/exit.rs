@@ -1,0 +1,309 @@
+//! `atexit` tables and ending the process: `exit`, `_exit`, `_cexit`,
+//! `_c_exit`, `quick_exit`, `abort`.
+//!
+//! `exit` runs the thread-local destructor callback a UCRT program
+//! registered, then the `atexit` functions in reverse order (functions
+//! registered while they run are run too), flushes every stream and ends
+//! the process. `_exit` ends it at once, without flushing.
+//!
+//! `abort` raises SIGABRT if the program installed a handler. msvcrt
+//! prints its "abnormal termination" message first and then exits with 3;
+//! UCRT fails fast (STATUS_STACK_BUFFER_OVERRUN), as both do in release
+//! builds.
+
+use crate::signal;
+use crate::state;
+use crate::stdio::{EXIT_LOCK, LOCKS};
+use crate::sys;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+type Pvfv = Option<unsafe extern "C" fn()>;
+
+/// The UCRT's `_onexit_table_t`: a growable array of functions.
+#[repr(C)]
+pub struct OnexitTable {
+    first: *mut Pvfv,
+    last: *mut Pvfv,
+    end: *mut Pvfv,
+}
+
+static mut ATEXIT: OnexitTable = OnexitTable { first: null_mut(), last: null_mut(), end: null_mut() };
+static mut QUICK: OnexitTable = OnexitTable { first: null_mut(), last: null_mut(), end: null_mut() };
+static mut TLS_EXIT: Option<unsafe extern "system" fn(usize, u32, usize)> = None;
+/// Set once the process is on its way out, so a second `exit` from an
+/// atexit function does not run the tables again.
+static EXITING: AtomicBool = AtomicBool::new(false);
+/// `_exit` and `abort` skip the flush that DLL detach would do.
+pub static QUICK_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// # Safety
+/// `t` is a table; the exit lock is held.
+unsafe fn push(t: *mut OnexitTable, f: Pvfv) -> i32 {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let t = &mut *t;
+        if t.last == t.end {
+            let used = if t.first.is_null() { 0 } else { t.last.offset_from(t.first) as usize };
+            let cap = (used * 2).max(32);
+            let p = crate::heap::realloc(t.first.cast(), cap * size_of::<Pvfv>()) as *mut Pvfv;
+            if p.is_null() {
+                return -1;
+            }
+            t.first = p;
+            t.last = p.add(used);
+            t.end = p.add(cap);
+        }
+        *t.last = f;
+        t.last = t.last.add(1);
+    }
+    0
+}
+
+/// Runs a table's functions last to first, then empties it.
+///
+/// # Safety
+/// `t` is a table.
+unsafe fn run(t: *mut OnexitTable) {
+    loop {
+        let f = LOCKS[EXIT_LOCK].with(|| {
+            // SAFETY: the table under the exit lock.
+            unsafe {
+                let t = &mut *t;
+                if t.first.is_null() || t.last == t.first {
+                    return None;
+                }
+                t.last = t.last.sub(1);
+                Some(*t.last)
+            }
+        });
+        match f {
+            None => break,
+            // SAFETY: a function the program registered.
+            Some(Some(f)) => unsafe { f() },
+            Some(None) => {}
+        }
+    }
+    LOCKS[EXIT_LOCK].with(|| {
+        // SAFETY: as above.
+        unsafe {
+            let t = &mut *t;
+            crate::heap::free(t.first.cast());
+            *t = OnexitTable { first: null_mut(), last: null_mut(), end: null_mut() };
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _initialize_onexit_table(t: *mut OnexitTable) -> i32 {
+    if t.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller's table; an initialised one is left alone.
+    unsafe {
+        if (*t).first.is_null() {
+            *t = OnexitTable { first: null_mut(), last: null_mut(), end: null_mut() };
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _register_onexit_function(t: *mut OnexitTable, f: Pvfv) -> i32 {
+    if t.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller's table, under the lock.
+    LOCKS[EXIT_LOCK].with(|| unsafe { push(t, f) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _execute_onexit_table(t: *mut OnexitTable) -> i32 {
+    if t.is_null() {
+        return -1;
+    }
+    // SAFETY: the caller's table.
+    unsafe { run(t) };
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _crt_atexit(f: Pvfv) -> i32 {
+    // SAFETY: the global table, under the lock.
+    LOCKS[EXIT_LOCK].with(|| unsafe { push(&raw mut ATEXIT, f) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _crt_at_quick_exit(f: Pvfv) -> i32 {
+    // SAFETY: as above.
+    LOCKS[EXIT_LOCK].with(|| unsafe { push(&raw mut QUICK, f) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn atexit(f: Pvfv) -> i32 {
+    if _crt_atexit(f) == 0 { 0 } else { -1 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn at_quick_exit(f: Pvfv) -> i32 {
+    if _crt_at_quick_exit(f) == 0 { 0 } else { -1 }
+}
+
+/// `_onexit`: returns the function, or null if it could not be registered.
+#[unsafe(no_mangle)]
+pub extern "C" fn _onexit(f: Pvfv) -> Pvfv {
+    if _crt_atexit(f) == 0 { f } else { None }
+}
+
+/// msvcrt's `__dllonexit`: appends `f` to a DLL's own table, given as a
+/// heap block `[*begin, *end)` that it grows as needed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __dllonexit(f: Pvfv, begin: *mut *mut Pvfv, end: *mut *mut Pvfv) -> Pvfv {
+    if begin.is_null() || end.is_null() {
+        return None;
+    }
+    LOCKS[EXIT_LOCK].with(|| {
+        // SAFETY: the caller's table, a block of this heap.
+        unsafe {
+            let (b, e) = (*begin, *end);
+            let used = if b.is_null() { 0 } else { e.offset_from(b) as usize };
+            let cap = if b.is_null() { 0 } else { crate::heap::size(b.cast()) / size_of::<Pvfv>() };
+            let b = if used >= cap {
+                let p = crate::heap::realloc(b.cast(), (used + used.max(16)) * size_of::<Pvfv>()) as *mut Pvfv;
+                if p.is_null() {
+                    return None;
+                }
+                p
+            } else {
+                b
+            };
+            *b.add(used) = f;
+            *begin = b;
+            *end = b.add(used + 1);
+            f
+        }
+    })
+}
+
+/// UCRT: the callback that runs `thread_local` destructors at exit.
+#[unsafe(no_mangle)]
+pub extern "C" fn _register_thread_local_exe_atexit_callback(f: Option<unsafe extern "system" fn(usize, u32, usize)>) {
+    // SAFETY: a plain store during start-up.
+    unsafe { TLS_EXIT = f };
+}
+
+/// Writes every stream's buffered output (exit and DLL detach).
+pub fn flush_at_exit() {
+    if !QUICK_EXIT.load(Ordering::Relaxed) {
+        crate::stdio::flush_all();
+    }
+}
+
+/// The common end of `exit` and friends. `quick`: no atexit functions and
+/// no flushing; `ret`: return to the caller instead of ending the process.
+fn finish(code: i32, quick: bool, ret: bool) {
+    if !quick && !EXITING.swap(true, Ordering::AcqRel) {
+        // SAFETY: the callback and table the program registered.
+        unsafe {
+            if let Some(cb) = TLS_EXIT {
+                cb(0, 0, 0);
+            }
+            run(&raw mut ATEXIT);
+        }
+        crate::stdio::flush_all();
+    }
+    if quick {
+        QUICK_EXIT.store(true, Ordering::Relaxed);
+    }
+    if !ret {
+        // SAFETY: plain call.
+        unsafe { sys::ExitProcess(code as u32) }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn exit(code: i32) -> ! {
+    finish(code, false, false);
+    unreachable!()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _exit(code: i32) -> ! {
+    finish(code, true, false);
+    unreachable!()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _Exit(code: i32) -> ! {
+    _exit(code)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn quick_exit(code: i32) -> ! {
+    // SAFETY: the quick-exit table.
+    unsafe { run(&raw mut QUICK) };
+    _exit(code)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _cexit() {
+    finish(0, false, true);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _c_exit() {
+    finish(0, true, true);
+}
+
+/// msvcrt's message for `abort`.
+const ABORT_MESSAGE: &[u8] = b"\r\nThis application has requested the Runtime to terminate it in an unusual way.\nPlease contact the application's support team for more information.\r\n";
+
+#[unsafe(no_mangle)]
+pub extern "C" fn abort() -> ! {
+    let behavior = ABORT_BEHAVIOR.load(Ordering::Relaxed);
+    if !state::ucrt() && behavior & 1 != 0 {
+        crate::lowio::write(2, ABORT_MESSAGE);
+    }
+    if signal::handler(signal::SIGABRT) != signal::SIG_DFL {
+        signal::raise(signal::SIGABRT);
+    }
+    QUICK_EXIT.store(true, Ordering::Relaxed);
+    if state::ucrt() && behavior & 2 != 0 {
+        fast_fail(7) // FAST_FAIL_FATAL_APP_EXIT
+    }
+    _exit(3)
+}
+
+/// `__fastfail(code)`: ends the process at once with
+/// STATUS_STACK_BUFFER_OVERRUN.
+pub fn fast_fail(code: u32) -> ! {
+    // SAFETY: int 0x29 never returns.
+    unsafe { core::arch::asm!("int 0x29", in("ecx") code, options(noreturn, nostack)) }
+}
+
+/// msvcrt's `_amsg_exit`: a fatal runtime error.
+#[unsafe(no_mangle)]
+pub extern "C" fn _amsg_exit(n: i32) -> ! {
+    let mut msg = *b"\r\nruntime error R6000\r\n";
+    let n = n.clamp(0, 99) as u8;
+    msg[19] = b'0' + n / 10;
+    msg[20] = b'0' + n % 10;
+    crate::lowio::write(2, &msg);
+    _exit(255)
+}
+
+/// UCRT's `terminate` (no C++ terminate handler is ever installed).
+#[unsafe(no_mangle)]
+pub extern "C" fn terminate() -> ! {
+    abort()
+}
+
+/// `_WRITE_ABORT_MSG` (1) and `_CALL_REPORTFAULT` (2), both set by default.
+static ABORT_BEHAVIOR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_abort_behavior(flags: u32, mask: u32) -> u32 {
+    let old = ABORT_BEHAVIOR.load(Ordering::Relaxed);
+    ABORT_BEHAVIOR.store((old & !mask) | (flags & mask), Ordering::Relaxed);
+    old
+}

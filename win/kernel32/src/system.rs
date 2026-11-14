@@ -1,0 +1,293 @@
+//! System information, time, pointer encoding, debugging hooks.
+
+use crate::nt::{self, peb};
+use core::sync::atomic::{AtomicU64, Ordering};
+use opos_winabi::peb as P;
+
+static COOKIE: AtomicU64 = AtomicU64::new(0);
+
+pub fn init() {
+    // A per-process secret: the time stamp counter mixed with our ids.
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let c = tsc ^ (u64::from(crate::process::GetCurrentProcessId()) << 32) ^ 0x9E37_79B9_7F4A_7C15;
+    COOKIE.store(c | 1, Ordering::Relaxed);
+}
+
+fn encode(p: usize, cookie: u64) -> usize {
+    ((p as u64 ^ cookie).rotate_right((cookie & 0x3F) as u32)) as usize
+}
+
+fn decode(p: usize, cookie: u64) -> usize {
+    ((p as u64).rotate_left((cookie & 0x3F) as u32) ^ cookie) as usize
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn EncodePointer(p: usize) -> usize {
+    encode(p, COOKIE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn DecodePointer(p: usize) -> usize {
+    decode(p, COOKIE.load(Ordering::Relaxed))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn EncodeSystemPointer(p: usize) -> usize {
+    encode(p, 0x5DEE_CE66_D)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn DecodeSystemPointer(p: usize) -> usize {
+    decode(p, 0x5DEE_CE66_D)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn IsDebuggerPresent() -> i32 {
+    // SAFETY: a PEB field.
+    i32::from(unsafe { peb().add(P::BEING_DEBUGGED).read() } != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn OutputDebugStringA(s: *const u8) {
+    if s.is_null() {
+        return;
+    }
+    let mut n = 0;
+    // SAFETY: the caller's NUL-terminated string.
+    while unsafe { s.add(n).read() } != 0 {
+        n += 1;
+    }
+    // SAFETY: `n` bytes.
+    let b = unsafe { core::slice::from_raw_parts(s, n) };
+    opos_dllrt::debug_print(core::str::from_utf8(b).unwrap_or("<non-UTF-8 debug string>"));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn OutputDebugStringW(s: *const u16) {
+    if s.is_null() {
+        return;
+    }
+    let mut buf = opos_dllrt::LineBuf::new();
+    let mut i = 0;
+    loop {
+        // SAFETY: the caller's NUL-terminated string.
+        let c = unsafe { s.add(i).read() };
+        if c == 0 {
+            break;
+        }
+        let _ = core::fmt::Write::write_char(&mut buf, char::from_u32(u32::from(c)).unwrap_or('?'));
+        i += 1;
+    }
+    opos_dllrt::debug_print(buf.as_str());
+}
+
+fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult {
+    // SAFETY: CPUID is available on every x86-64 CPU.
+    core::arch::x86_64::__cpuid_count(leaf, sub)
+}
+
+fn xgetbv0() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: only called when the CPU reports OSXSAVE.
+    unsafe { core::arch::asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
+    u64::from(hi) << 32 | u64::from(lo)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn IsProcessorFeaturePresent(feature: u32) -> i32 {
+    let l1 = cpuid(1, 0);
+    let l7 = cpuid(7, 0);
+    let ext = cpuid(0x8000_0001, 0);
+    let os_avx = l1.ecx & (1 << 27) != 0 && xgetbv0() & 6 == 6;
+    let os_avx512 = os_avx && xgetbv0() & 0xE6 == 0xE6;
+    let present = match feature {
+        // PF_FLOATING_POINT_PRECISION_ERRATA, PF_FLOATING_POINT_EMULATED
+        0 | 1 => false,
+        // PF_COMPARE_EXCHANGE_DOUBLE, PF_MMX_INSTRUCTIONS_AVAILABLE
+        2 | 3 => true,
+        // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE), PF_RDTSC_INSTRUCTION_AVAILABLE
+        6 | 8 => true,
+        // PF_3DNOW_INSTRUCTIONS_AVAILABLE
+        7 => ext.edx & (1 << 31) != 0,
+        // PF_PAE_ENABLED, PF_XMMI64 (SSE2), PF_NX_ENABLED
+        9 | 10 | 12 => true,
+        // PF_SSE3_INSTRUCTIONS_AVAILABLE
+        13 => l1.ecx & 1 != 0,
+        // PF_COMPARE_EXCHANGE128, PF_COMPARE64_EXCHANGE128
+        14 | 15 => l1.ecx & (1 << 13) != 0,
+        // PF_XSAVE_ENABLED
+        17 => l1.ecx & (1 << 27) != 0,
+        // PF_SECOND_LEVEL_ADDRESS_TRANSLATION, PF_VIRT_FIRMWARE_ENABLED
+        20 | 21 => false,
+        // PF_RDWRFSGSBASE_AVAILABLE (OpOS does not enable it for user mode)
+        22 => false,
+        // PF_FASTFAIL_AVAILABLE: int 0x29 ends the process at once.
+        23 => true,
+        // PF_RDRAND_INSTRUCTION_AVAILABLE
+        28 => l1.ecx & (1 << 30) != 0,
+        // PF_RDTSCP_INSTRUCTION_AVAILABLE
+        32 => ext.edx & (1 << 27) != 0,
+        // PF_RDPID_INSTRUCTION_AVAILABLE
+        33 => l7.ecx & (1 << 22) != 0,
+        // PF_SSSE3, PF_SSE4_1, PF_SSE4_2
+        36 => l1.ecx & (1 << 9) != 0,
+        37 => l1.ecx & (1 << 19) != 0,
+        38 => l1.ecx & (1 << 20) != 0,
+        // PF_AVX, PF_AVX2, PF_AVX512F
+        39 => os_avx && l1.ecx & (1 << 28) != 0,
+        40 => os_avx && l7.ebx & (1 << 5) != 0,
+        41 => os_avx512 && l7.ebx & (1 << 16) != 0,
+        // PF_ERMS_AVAILABLE
+        42 => l7.ebx & (1 << 9) != 0,
+        _ => false,
+    };
+    i32::from(present)
+}
+
+/// SYSTEM_INFO (48 bytes).
+#[repr(C)]
+pub struct SystemInfo {
+    architecture: u16,
+    reserved: u16,
+    page_size: u32,
+    minimum_address: usize,
+    maximum_address: usize,
+    active_processor_mask: usize,
+    number_of_processors: u32,
+    processor_type: u32,
+    allocation_granularity: u32,
+    processor_level: u16,
+    processor_revision: u16,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetSystemInfo(info: *mut SystemInfo) {
+    // SAFETY: PEB fields.
+    let (n, mask) = unsafe { ((peb().add(P::NUMBER_OF_PROCESSORS) as *const u32).read(), (peb().add(P::ACTIVE_PROCESS_AFFINITY_MASK) as *const usize).read()) };
+    let l1 = cpuid(1, 0);
+    let family = (l1.eax >> 8) & 0xF;
+    let model = ((l1.eax >> 4) & 0xF) | (((l1.eax >> 16) & 0xF) << 4);
+    // SAFETY: the caller's SYSTEM_INFO.
+    unsafe {
+        info.write(SystemInfo {
+            architecture: 9, // PROCESSOR_ARCHITECTURE_AMD64
+            reserved: 0,
+            page_size: 4096,
+            minimum_address: 0x1_0000,
+            maximum_address: 0x7FFF_FFFE_FFFF,
+            active_processor_mask: mask,
+            number_of_processors: n,
+            processor_type: 8664,
+            allocation_granularity: 0x1_0000,
+            processor_level: if family == 0xF { (family + ((l1.eax >> 20) & 0xFF)) as u16 } else { family as u16 },
+            processor_revision: ((model << 8) | (l1.eax & 0xF)) as u16,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetNativeSystemInfo(info: *mut SystemInfo) {
+    // SAFETY: forwarded.
+    unsafe { GetSystemInfo(info) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetSystemTimeAsFileTime(ft: *mut u64) {
+    let mut t = 0u64;
+    // SAFETY: a valid out pointer.
+    unsafe {
+        nt::NtQuerySystemTime(&mut t);
+        ft.write_unaligned(t);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetSystemTimePreciseAsFileTime(ft: *mut u64) {
+    // SAFETY: forwarded.
+    unsafe { GetSystemTimeAsFileTime(ft) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn QueryPerformanceCounter(counter: *mut i64) -> i32 {
+    let mut c = 0i64;
+    // SAFETY: valid out pointers.
+    unsafe {
+        nt::NtQueryPerformanceCounter(&mut c, core::ptr::null_mut());
+        counter.write_unaligned(c);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn QueryPerformanceFrequency(frequency: *mut i64) -> i32 {
+    let (mut c, mut f) = (0i64, 0i64);
+    // SAFETY: valid out pointers.
+    unsafe {
+        nt::NtQueryPerformanceCounter(&mut c, &mut f);
+        frequency.write_unaligned(f);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetTickCount64() -> u64 {
+    let (mut c, mut f) = (0i64, 0i64);
+    // SAFETY: valid out pointers.
+    unsafe { nt::NtQueryPerformanceCounter(&mut c, &mut f) };
+    if f <= 0 { 0 } else { (c as u128 * 1000 / f as u128) as u64 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetTickCount() -> u32 {
+    GetTickCount64() as u32
+}
+
+/// OSVERSIONINFOEXW.
+#[repr(C)]
+pub struct OsVersionInfo {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform: u32,
+    csd: [u16; 128],
+    sp_major: u16,
+    sp_minor: u16,
+    suite: u16,
+    product_type: u8,
+    reserved: u8,
+}
+
+/// GetVersion/GetVersionEx report what Windows 10 reports to programs that
+/// do not declare Windows 10 support in a manifest: 6.2, build 9200.
+const COMPAT_VERSION: (u32, u32, u32) = (6, 2, 9200);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetVersionExW(info: *mut OsVersionInfo) -> i32 {
+    // SAFETY: the caller's structure with its size filled in.
+    unsafe {
+        let size = (*info).size;
+        if size != 276 && size != 284 {
+            crate::error::SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
+            return 0;
+        }
+        (*info).major = COMPAT_VERSION.0;
+        (*info).minor = COMPAT_VERSION.1;
+        (*info).build = COMPAT_VERSION.2;
+        (*info).platform = 2;
+        (*info).csd = [0; 128];
+        if size == 284 {
+            (*info).sp_major = 0;
+            (*info).sp_minor = 0;
+            (*info).suite = 0x100; // VER_SUITE_SINGLEUSERTS
+            (*info).product_type = 1; // VER_NT_WORKSTATION
+            (*info).reserved = 0;
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetVersion() -> u32 {
+    COMPAT_VERSION.2 << 16 | COMPAT_VERSION.1 << 8 | COMPAT_VERSION.0
+}

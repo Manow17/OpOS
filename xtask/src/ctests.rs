@@ -1,0 +1,485 @@
+//! The Windows C test programs (`win/tests/c`): built with every toolchain
+//! found on the host (MSVC `/MT` and `/MD`, MinGW-w64 with the MSVCRT and
+//! UCRT runtimes), run on Windows to record the expected output, then run
+//! in OpOS and compared byte for byte.
+//!
+//! Both runs use the same runner (`runtests.exe`, win/runner), which starts
+//! each program with `CreateProcessW` and its output redirected to files.
+//! For OpOS the programs, the runner and its list go on an OpFS disk image;
+//! OpOS boots with it, the shell starts the runner, and the image is read
+//! back here with the same file-system code the kernel uses.
+
+use crate::image_check::FileDisk;
+use crate::qemu;
+use opos_storage::opfs::{FormatOptions, Kind, Opfs};
+use opos_storage::{Part, gpt};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+/// One way of building the programs.
+struct Toolchain {
+    /// Suffix of the executables (`hello-<name>.exe`).
+    name: &'static str,
+    kind: Recipe,
+}
+
+enum Recipe {
+    /// `vcvars64.bat` and the runtime flag (`/MT` or `/MD`).
+    Msvc(PathBuf, &'static str),
+    /// The `bin` directory holding `gcc.exe`.
+    Mingw(PathBuf),
+}
+
+const VCVARS: &str = r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat";
+
+fn winlibs(flavour: &str) -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        Path::new(&base)
+            .join(r"Microsoft\WinGet\Packages")
+            .join(format!("BrechtSanders.WinLibs.POSIX.{flavour}_Microsoft.Winget.Source_8wekyb3d8bbwe"))
+            .join(r"mingw64\bin"),
+    )
+}
+
+/// The toolchains present on this machine (overridable with OPOS_VCVARS,
+/// OPOS_MINGW_MSVCRT and OPOS_MINGW_UCRT, the last two naming `bin`
+/// directories).
+fn toolchains() -> Vec<Toolchain> {
+    let mut out = Vec::new();
+    let vcvars = std::env::var_os("OPOS_VCVARS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(VCVARS));
+    if vcvars.is_file() {
+        out.push(Toolchain { name: "mt", kind: Recipe::Msvc(vcvars.clone(), "/MT") });
+        out.push(Toolchain { name: "md", kind: Recipe::Msvc(vcvars, "/MD") });
+    }
+    for (name, var, flavour) in [("mingw-msvcrt", "OPOS_MINGW_MSVCRT", "MSVCRT"), ("mingw-ucrt", "OPOS_MINGW_UCRT", "UCRT")] {
+        let bin = std::env::var_os(var).map(PathBuf::from).or_else(|| winlibs(flavour));
+        if let Some(bin) = bin.filter(|b| b.join("gcc.exe").is_file()) {
+            out.push(Toolchain { name, kind: Recipe::Mingw(bin) });
+        }
+    }
+    out
+}
+
+/// The test programs' names (`hello` for hello.c), sorted.
+fn programs(src: &Path) -> Result<Vec<String>, String> {
+    let mut v: Vec<String> = fs::read_dir(src)
+        .map_err(|e| format!("reading {}: {e}", src.display()))?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".c")).map(String::from))
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
+/// `program: arguments` lines of tests.txt.
+fn arguments(src: &Path) -> Result<BTreeMap<String, String>, String> {
+    let path = src.join("tests.txt");
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once(": "))
+        .map(|(p, a)| (p.trim().to_string(), a.to_string()))
+        .collect())
+}
+
+fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<(), String> {
+    match &t.kind {
+        Recipe::Msvc(vcvars, flag) => {
+            let obj = out.join("obj");
+            fs::create_dir_all(&obj).map_err(|e| format!("creating {}: {e}", obj.display()))?;
+            let mut script = format!("@echo off\r\ncall \"{}\" >nul\r\n", vcvars.display());
+            for p in progs {
+                script.push_str(&format!(
+                    "cl /nologo /O2 {flag} \"{}\" /Fe:\"{}\" /Fo:\"{}\" >\"{}\" || exit /b 1\r\n",
+                    src.join(format!("{p}.c")).display(),
+                    out.join(format!("{p}-{}.exe", t.name)).display(),
+                    obj.join(format!("{p}-{}.obj", t.name)).display(),
+                    obj.join(format!("{p}-{}.log", t.name)).display(),
+                ));
+            }
+            let bat = obj.join(format!("build-{}.bat", t.name));
+            fs::write(&bat, script).map_err(|e| format!("writing {}: {e}", bat.display()))?;
+            let o = Command::new("cmd").arg("/c").arg(&bat).output().map_err(|e| format!("running cmd: {e}"))?;
+            if !o.status.success() {
+                return Err(format!("MSVC {flag} build failed (logs in {})", obj.display()));
+            }
+        }
+        Recipe::Mingw(bin) => {
+            let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+            for p in progs {
+                let exe = out.join(format!("{p}-{}.exe", t.name));
+                let o = Command::new(bin.join("gcc.exe"))
+                    .args(["-O2", "-o"])
+                    .arg(&exe)
+                    .arg(src.join(format!("{p}.c")))
+                    .env("PATH", &path)
+                    .output()
+                    .map_err(|e| format!("running gcc: {e}"))?;
+                if !o.status.success() {
+                    return Err(format!("{} build of {p}.c failed:\n{}", t.name, String::from_utf8_lossy(&o.stderr)));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds the helpers in `src` (win/tests/c/helpers) into `out` with MSVC,
+/// once for all builds of the programs, which load them at run time:
+/// `x.def` becomes the import library `x.lib` (for a DLL that does not
+/// exist, or lacks an export); `x.dll.c` becomes `x.dll` (and `x.lib`);
+/// `x.exe.c` becomes `x.exe`. A source's `// link: ...` lines are added to
+/// its link command (a `y.lib` there that is another helper's builds that
+/// one first); `// ship-as: name` puts the result on the disk under
+/// another name. Returns the files to put next to the programs; none
+/// without MSVC (the programs then see no helpers, on Windows as in OpOS).
+fn build_helpers(tools: &[Toolchain], src: &Path, out: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let Some(vcvars) = tools.iter().find_map(|t| match &t.kind {
+        Recipe::Msvc(v, _) => Some(v.clone()),
+        Recipe::Mingw(_) => None,
+    }) else {
+        return Ok(Vec::new());
+    };
+    if !src.is_dir() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(out).map_err(|e| format!("creating {}: {e}", out.display()))?;
+    struct Helper {
+        source: PathBuf,
+        /// `x.dll` or `x.exe`.
+        output: String,
+        link: Vec<String>,
+        ship_as: Option<String>,
+    }
+    let mut defs = Vec::new();
+    let mut pending = Vec::new();
+    let mut names: Vec<PathBuf> = fs::read_dir(src).map_err(|e| format!("reading {}: {e}", src.display()))?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    names.sort();
+    for path in names {
+        let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        if file.ends_with(".def") {
+            defs.push(path);
+            continue;
+        }
+        let Some(output) = file.strip_suffix(".c").filter(|o| o.ends_with(".dll") || o.ends_with(".exe")).map(String::from) else { continue };
+        let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        let mut link = Vec::new();
+        let mut ship_as = None;
+        for l in text.lines() {
+            if let Some(opts) = l.strip_prefix("// link:") {
+                link.extend(opts.split_whitespace().map(String::from));
+            } else if let Some(n) = l.strip_prefix("// ship-as:") {
+                ship_as = Some(n.trim().to_string());
+            }
+        }
+        pending.push(Helper { source: path, output, link, ship_as });
+    }
+    // Order: a helper after every helper DLL whose import library it links.
+    let mut order: Vec<Helper> = Vec::new();
+    while !pending.is_empty() {
+        let ready = pending.iter().position(|h| {
+            h.link.iter().filter_map(|l| l.strip_suffix(".lib")).all(|lib| {
+                let dll = format!("{lib}.dll");
+                !pending.iter().any(|p| p.output == dll) || h.output == dll
+            })
+        });
+        let Some(i) = ready else { return Err("helpers link each other's import libraries in a cycle".into()) };
+        order.push(pending.remove(i));
+    }
+    let mut script = format!("@echo off\r\ncall \"{}\" >nul\r\ncd /d \"{}\"\r\n", vcvars.display(), out.display());
+    for d in &defs {
+        let stem = d.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        script.push_str(&format!("lib /nologo /machine:x64 /def:\"{}\" /out:\"{stem}.lib\" >\"{stem}.def.log\" || exit /b 1\r\n", d.display()));
+    }
+    for h in &order {
+        let dll = if h.output.ends_with(".dll") { "/LD " } else { "" };
+        script.push_str(&format!(
+            "cl /nologo /O2 /GS- /MT {dll}\"{}\" /Fe:\"{}\" /link /LIBPATH:\"{}\" {} >\"{}.log\" || exit /b 1\r\n",
+            h.source.display(),
+            h.output,
+            out.display(),
+            h.link.join(" "),
+            h.output
+        ));
+    }
+    let bat = out.join("build-helpers.bat");
+    fs::write(&bat, script).map_err(|e| format!("writing {}: {e}", bat.display()))?;
+    let o = Command::new("cmd").arg("/c").arg(&bat).output().map_err(|e| format!("running cmd: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("building the C test helpers failed (logs in {})", out.display()));
+    }
+    let mut files = Vec::new();
+    for h in &order {
+        let name = h.ship_as.clone().unwrap_or_else(|| h.output.clone());
+        files.push((name, crate::read(&out.join(&h.output))?));
+    }
+    Ok(files)
+}
+
+/// What one run produced for one program.
+#[derive(PartialEq)]
+struct Outcome {
+    exit: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Reads a run's results: `results.txt` and the output files, through
+/// `read(name)`.
+fn outcomes(stems: &[String], read: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<BTreeMap<String, Outcome>, String> {
+    let results = read("results.txt").ok_or("results.txt is missing")?;
+    let results = String::from_utf8_lossy(&results).into_owned();
+    let mut out = BTreeMap::new();
+    for stem in stems {
+        let exit = results
+            .lines()
+            .find_map(|l| l.strip_prefix(stem.as_str()).and_then(|r| r.strip_prefix(' ')))
+            .ok_or(format!("{stem} is not in results.txt"))?
+            .to_string();
+        let stdout = read(&format!("{stem}.out")).unwrap_or_default();
+        let stderr = read(&format!("{stem}.err")).unwrap_or_default();
+        out.insert(stem.clone(), Outcome { exit, stdout, stderr });
+    }
+    Ok(out)
+}
+
+/// Builds a GPT disk image with one OpFS partition holding `files` in
+/// `\ctests`.
+fn make_disk(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let data: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
+    let size = ((data * 2 + (64 << 20)) >> 20 << 20).max(128 << 20);
+    let f = fs::File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+    f.set_len(size).map_err(|e| format!("sizing {}: {e}", path.display()))?;
+    drop(f);
+    let mut disk = FileDisk::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut seed = 0xC7E5_7000;
+    let parts = [gpt::NewPartition { type_guid: gpt::OPFS, unique_guid: gpt::Guid::random(&mut seed), sectors: 0, name: "ctests" }];
+    let laid = gpt::write(&mut disk, gpt::Guid::random(&mut seed), &parts).map_err(|e| format!("GPT: {e:?}"))?;
+    let part = Part { disk, start: laid[0].first_lba, len: laid[0].sectors() };
+    let opts = FormatOptions { label: "OPOS-CTEST", uuid: [0x42; 16], journal_blocks: 0, inodes: 0 };
+    let e = |e| format!("OpFS: {e:?}");
+    let mut fs = Opfs::format(part, &opts, clock).map_err(e)?;
+    let root = fs.resolve("/").map_err(e)?;
+    let dir = fs.create(root, "ctests", Kind::Dir).map_err(e)?;
+    for (name, data) in files {
+        let ino = fs.create(dir, name, Kind::File).map_err(e)?;
+        fs.write(ino, 0, data).map_err(e)?;
+    }
+    fs.commit().map_err(e)?;
+    fs.unmount().map_err(e)?;
+    Ok(())
+}
+
+fn clock() -> u64 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    opos_storage::time::UNIX_EPOCH + secs * 10_000_000
+}
+
+/// Reads `\ctests\<name>` from (a copy of) the image.
+fn read_disk(image: &Path, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let copy = image.with_extension("read.img");
+    fs::copy(image, &copy).map_err(|e| format!("copying {}: {e}", image.display()))?;
+    let result = (|| {
+        let mut disk = FileDisk::open(&copy).map_err(|e| format!("opening {}: {e}", copy.display()))?;
+        let table = gpt::read(&mut disk).map_err(|e| format!("GPT: {e:?}"))?.ok_or("no GPT on the image")?;
+        let p = table.partitions.iter().find(|p| p.type_guid == gpt::OPFS).ok_or("no OpFS partition")?;
+        let part = Part { disk, start: p.first_lba, len: p.sectors() };
+        let e = |e| format!("OpFS: {e:?}");
+        let mut f = Opfs::mount(part, clock).map_err(e)?;
+        let errors = f.fsck().map_err(e)?;
+        if !errors.is_empty() {
+            return Err(format!("fsck of the test disk found: {}", errors.join("; ")));
+        }
+        let dir = f.resolve("/ctests").map_err(e)?;
+        let mut out = BTreeMap::new();
+        for name in names {
+            if let Some((ino, Kind::File)) = f.lookup(dir, name).map_err(e)? {
+                let size = f.stat(ino).map_err(e)?.size;
+                let mut buf = vec![0u8; size as usize];
+                f.read(ino, 0, &mut buf).map_err(e)?;
+                out.insert(name.clone(), buf);
+            }
+        }
+        Ok(out)
+    })();
+    let _ = fs::remove_file(&copy);
+    result
+}
+
+/// The first line where two outputs differ, for the report.
+fn first_difference(a: &[u8], b: &[u8]) -> String {
+    let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let (mut la, mut lb) = (a.split('\n'), b.split('\n'));
+    for n in 1.. {
+        match (la.next(), lb.next()) {
+            (None, None) => return "identical lines (line endings differ?)".into(),
+            (x, y) if x != y => return format!("line {n}: Windows {:?}, OpOS {:?}", x.unwrap_or("(end)"), y.unwrap_or("(end)")),
+            _ => {}
+        }
+    }
+    unreachable!()
+}
+
+/// Runs the whole comparison; returns the report lines.
+pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32, cpus: u32) -> Result<String, String> {
+    let root = crate::root();
+    let src = root.join("win/tests/c");
+    let tools = toolchains();
+    if tools.is_empty() {
+        return Ok("Windows C programs: skipped (no MSVC or MinGW toolchain found)\n".into());
+    }
+    let progs = programs(&src)?;
+    let args = arguments(&src)?;
+    let work = dir.join("ctests");
+    let _ = fs::remove_dir_all(&work);
+    let host = work.join("host");
+    fs::create_dir_all(&host).map_err(|e| format!("creating {}: {e}", host.display()))?;
+
+    // Build. Each program is run once per toolchain, as `<program>-<toolchain>`.
+    for t in &tools {
+        compile(t, &progs, &src, &work)?;
+    }
+    let mut stems = Vec::new();
+    let mut list = String::from("# Generated by cargo xtask test.
+");
+    for p in &progs {
+        for t in &tools {
+            let stem = format!("{p}-{}", t.name);
+            match args.get(p) {
+                Some(a) => list.push_str(&format!("{stem}.exe {a}
+")),
+                None => list.push_str(&format!("{stem}.exe
+")),
+            }
+            stems.push(stem);
+        }
+    }
+    let mut files: Vec<(String, Vec<u8>)> = vec![("tests.txt".into(), list.into_bytes()), ("runtests.exe".into(), crate::read(runner)?)];
+    for s in &stems {
+        files.push((format!("{s}.exe"), crate::read(&work.join(format!("{s}.exe")))?));
+    }
+    let helpers = build_helpers(&tools, &src.join("helpers"), &work.join("helpers"))?;
+    if !helpers.is_empty() {
+        println!("    built {} helpers ({})", helpers.len(), helpers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    files.extend(helpers);
+    // Standard input for the runner to give each build: `<program>.in` (a
+    // file) or `<program>.pipe` (written into a pipe).
+    for p in &progs {
+        for ext in ["in", "pipe"] {
+            let path = src.join(format!("{p}.{ext}"));
+            if path.is_file() {
+                let data = crate::read(&path)?;
+                for t in &tools {
+                    files.push((format!("{p}-{}.{ext}", t.name), data.clone()));
+                }
+            }
+        }
+    }
+    println!("    built {} programs x {} toolchains ({})", progs.len(), tools.len(), tools.iter().map(|t| t.name).collect::<Vec<_>>().join(", "));
+
+    // Windows.
+    for (name, data) in &files {
+        crate::write(&host.join(name), data)?;
+    }
+    let status = Command::new(host.join("runtests.exe")).current_dir(&host).output().map_err(|e| format!("running the runner on the host: {e}"))?;
+    if !status.status.success() {
+        return Err(format!("the runner failed on the host: {}", String::from_utf8_lossy(&status.stdout)));
+    }
+    let expected = outcomes(&stems, &mut |n| fs::read(host.join(n)).ok())?;
+
+    // OpOS.
+    let image = dir.join("ctest-nvme.img");
+    make_disk(&image, &files)?;
+    let cmd = q.command(&qemu::Machine {
+        iso: Some(iso.to_path_buf()),
+        disks: vec![qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme }],
+        memory_mb,
+        cpus,
+        headless: true,
+        cmdline: None,
+        debug_exit: false,
+        monitor_port: None,
+        vars: dir.join("ctest-vars.fd"),
+    })?;
+    let mut s = qemu::Session::start(cmd, None, false)?;
+    let secs = Duration::from_secs;
+    let log = dir.join("ctest-serial.log");
+    let fail = |what: String, s: qemu::Session| -> String {
+        let (lines, _) = s.finish();
+        let _ = crate::write(&log, lines.join("\n").as_bytes());
+        format!("{what} (log: {})", log.display())
+    };
+    if s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).is_none() {
+        return Err(fail("the shell did not start".into(), s));
+    }
+    let Some(letter) = s.lines.iter().find(|l| l.contains("\"OPOS-CTEST\"")).and_then(|l| l.split_whitespace().next().map(String::from)) else {
+        return Err(fail("the test disk was not mounted".into(), s));
+    };
+    let t0 = std::time::Instant::now();
+    s.send_serial(&format!("run {letter}\\ctests\\runtests.exe\n"))?;
+    match s.wait_for(|l| l.contains("OPOS-RUN runtests.exe") || l.contains("cannot start"), secs(1200)) {
+        Some(l) if l.contains("exit=0x00000000") => {}
+        Some(l) => return Err(fail(format!("the runner failed in OpOS: {}", l.trim()), s)),
+        None => return Err(fail("the runner did not finish in OpOS".into(), s)),
+    }
+    let run_ms = t0.elapsed().as_millis();
+    s.send_serial("reboot\n")?;
+    s.wait_exit(secs(30));
+    let (lines, _) = s.finish();
+    crate::write(&log, lines.join("\n").as_bytes())?;
+    let mut names: Vec<String> = vec!["results.txt".into()];
+    for st in &stems {
+        names.push(format!("{st}.out"));
+        names.push(format!("{st}.err"));
+    }
+    let mut back = read_disk(&image, &names)?;
+    let got = outcomes(&stems, &mut |n| back.remove(n))?;
+
+    // Compare.
+    let diff = work.join("diff");
+    let mut bad = Vec::new();
+    for st in &stems {
+        let (want, have) = (&expected[st], &got[st]);
+        let mut why = Vec::new();
+        if want.exit != have.exit {
+            why.push(format!("exit: Windows {}, OpOS {}", want.exit, have.exit));
+        }
+        if want.stdout != have.stdout {
+            why.push(format!("stdout differs at {}", first_difference(&want.stdout, &have.stdout)));
+        }
+        if want.stderr != have.stderr {
+            why.push(format!("stderr differs at {}", first_difference(&want.stderr, &have.stderr)));
+        }
+        if !why.is_empty() {
+            let _ = fs::create_dir_all(&diff);
+            let _ = fs::write(diff.join(format!("{st}.windows.out")), &want.stdout);
+            let _ = fs::write(diff.join(format!("{st}.opos.out")), &have.stdout);
+            let _ = fs::write(diff.join(format!("{st}.windows.err")), &want.stderr);
+            let _ = fs::write(diff.join(format!("{st}.opos.err")), &have.stderr);
+            bad.push(format!("{st}: {}", why.join("; ")));
+        }
+    }
+    if !bad.is_empty() {
+        return Err(format!(
+            "{} of {} Windows C programs differ from Windows (outputs in {}):\n  {}",
+            bad.len(),
+            stems.len(),
+            diff.display(),
+            bad.join("\n  ")
+        ));
+    }
+    let summary = format!(
+        "Windows C programs: {} ({} programs x {} toolchains) match Windows byte for byte (stdout, stderr, exit code); OpOS ran them in {run_ms} ms",
+        stems.len(),
+        progs.len(),
+        tools.len()
+    );
+    println!("    {summary}");
+    Ok(summary + "\n")
+}

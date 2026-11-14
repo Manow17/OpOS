@@ -118,6 +118,36 @@ impl WaitQueue {
     }
 }
 
+/// Puts the current thread to sleep while the caller holds `guard`, the
+/// lock under which its waker will find it and call `sched::wake`. The
+/// thread is marked blocked before the guard is released, so a wake-up
+/// that follows the release cannot be lost. Returns after a wake-up, at
+/// `deadline` (TSC; None = never), or at once if `interrupted()` is true;
+/// the caller takes its lock again and re-checks why it waited.
+pub fn block_releasing<T>(guard: crate::sync::SpinLockGuard<'_, T>, deadline: Option<u64>, interrupted: impl Fn() -> bool) {
+    let me = super::current();
+    let seq = me.begin_wait();
+    me.set_state(State::Blocked);
+    // Pairs with the fence in proc::kill_thread (see WaitQueue::wait_timeout).
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if interrupted() {
+        if !me.transition(State::Blocked, State::Running) {
+            // Already made Ready and queued: consume that run-queue entry.
+            drop(guard);
+            super::schedule();
+        }
+        return;
+    }
+    if let Some(d) = deadline {
+        super::arm_wake_timer(d, me.clone(), seq);
+    }
+    drop(guard);
+    super::schedule();
+    if deadline.is_some() {
+        super::end_timed_wait(&me);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WaitResult {
     Satisfied,

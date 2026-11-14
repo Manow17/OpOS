@@ -30,6 +30,15 @@ pub const OBJECT_NAME_NOT_FOUND: NtStatus = s(0xC000_0034);
 pub const INVALID_PAGE_PROTECTION: NtStatus = s(0xC000_0045);
 pub const THREAD_IS_TERMINATING: NtStatus = s(0xC000_004B);
 pub const INVALID_IMAGE_FORMAT: NtStatus = s(0xC000_007B);
+pub const NOT_MAPPED_VIEW: NtStatus = s(0xC000_0019);
+pub const STACK_BUFFER_OVERRUN: NtStatus = s(0xC000_0409);
+pub const ARRAY_BOUNDS_EXCEEDED: NtStatus = s(0xC000_008C);
+pub const FLOAT_DENORMAL_OPERAND: NtStatus = s(0xC000_008D);
+pub const FLOAT_DIVIDE_BY_ZERO: NtStatus = s(0xC000_008E);
+pub const FLOAT_INEXACT_RESULT: NtStatus = s(0xC000_008F);
+pub const FLOAT_OVERFLOW: NtStatus = s(0xC000_0091);
+pub const FLOAT_UNDERFLOW: NtStatus = s(0xC000_0093);
+pub const ASSERTION_FAILURE: NtStatus = s(0xC000_0420);
 pub const FLOAT_INVALID_OPERATION: NtStatus = s(0xC000_0090);
 pub const FLOAT_MULTIPLE_TRAPS: NtStatus = s(0xC000_02B5);
 pub const INTEGER_DIVIDE_BY_ZERO: NtStatus = s(0xC000_0094);
@@ -100,3 +109,24 @@ pub fn name(status: NtStatus) -> &'static str {
         _ => "NTSTATUS",
     }
 }
+
+// Registry.
+pub const NO_MORE_ENTRIES: NtStatus = s(0x8000_001A);
+pub const REGISTRY_CORRUPT: NtStatus = s(0xC000_014C);
+pub const REGISTRY_IO_FAILED: NtStatus = s(0xC000_014D);
+pub const KEY_DELETED: NtStatus = s(0xC000_017C);
+pub const CHILD_MUST_BE_VOLATILE: NtStatus = s(0xC000_0181);
+
+// Synchronisation objects, pipes and the console.
+pub const ABANDONED_WAIT_0: NtStatus = 0x80;
+pub const OBJECT_NAME_EXISTS: NtStatus = 0x4000_0035;
+pub const INVALID_PARAMETER_1: NtStatus = s(0xC000_00EF);
+pub const INVALID_PARAMETER_3: NtStatus = s(0xC000_00F1);
+pub const INVALID_PARAMETER_MIX: NtStatus = s(0xC000_0030);
+pub const MUTANT_NOT_OWNED: NtStatus = s(0xC000_0046);
+pub const SEMAPHORE_LIMIT_EXCEEDED: NtStatus = s(0xC000_0047);
+pub const PIPE_CLOSING: NtStatus = s(0xC000_00B1);
+pub const PIPE_BROKEN: NtStatus = s(0xC000_014B);
+pub const HANDLE_NOT_CLOSABLE: NtStatus = s(0xC000_0235);
+pub const CONTROL_C_EXIT: NtStatus = s(0xC000_013A);
+pub const CANCELLED: NtStatus = s(0xC000_0120);

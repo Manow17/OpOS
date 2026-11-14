@@ -19,7 +19,7 @@ pub mod thread;
 pub mod wait;
 
 pub use thread::{State, Thread};
-pub use wait::{Mutex, Semaphore, WaitQueue, WaitResult};
+pub use wait::{Mutex, Semaphore, WaitQueue, WaitResult, block_releasing};
 
 use crate::arch::{apic, cpu, vectors};
 use crate::mm::kstack;
@@ -160,6 +160,25 @@ impl CpuSched {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static THREADS: SpinLock<Vec<Weak<Thread>>> = SpinLock::new(Vec::new());
+
+/// Dead threads waiting for the reaper (see [`finish_switch`]).
+static GRAVEYARD: SpinLock<Vec<Arc<Thread>>> = SpinLock::new(Vec::new());
+static REAPER_WAIT: WaitQueue = WaitQueue::new();
+static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Starts the thread that releases dead threads. Dropping the last
+/// reference to a dead user thread can release its process, the image the
+/// process ran and that image's file, and closing a file may sleep (on its
+/// volume's lock). That must not happen where a thread is switched out
+/// (interrupts off, possibly on the idle thread), so it happens here.
+pub fn start_reaper() {
+    spawn("reaper", || loop {
+        REAPER_WAIT.wait_until(|| !GRAVEYARD.lock().is_empty());
+        let dead = core::mem::take(&mut *GRAVEYARD.lock());
+        drop(dead);
+    });
+    REAPER_STARTED.store(true, Ordering::Release);
+}
 
 fn quantum_ticks() -> u64 {
     time::tsc_hz() * QUANTUM_US / 1_000_000
@@ -607,9 +626,14 @@ fn finish_switch() {
     let prev = unsafe { (*cpu.sched.prev.get()).take() };
     if let Some(prev) = prev {
         prev.on_cpu.store(false, Ordering::Release);
-        // Dropping the last reference to a dead thread frees its stack;
-        // we are no longer running on it.
-        drop(prev);
+        if prev.state() == State::Dead && REAPER_STARTED.load(Ordering::Acquire) {
+            // Its last reference may release things that sleep: the reaper
+            // drops it (and so frees its stack, which we no longer run on).
+            GRAVEYARD.lock().push(prev);
+            REAPER_WAIT.wake_all();
+        } else {
+            drop(prev);
+        }
     }
 }
 
@@ -637,6 +661,8 @@ pub fn exit_current() -> ! {
     // SAFETY: own CPU, interrupts disabled.
     let me = unsafe { (*cpu.sched.current.get()).as_ref().expect("no current thread") };
     assert!(!me.is_idle, "the idle thread cannot exit");
+    // Abandons its mutants and satisfies waits for the thread.
+    crate::proc::dispatcher::thread_ended(me);
     me.set_state(State::Dead);
     me.exited.wake_all();
     schedule();

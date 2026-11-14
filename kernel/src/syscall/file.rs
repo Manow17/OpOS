@@ -49,6 +49,7 @@ const MODE_OPTIONS: u32 = 0x0000_103E;
 
 const FILE_ATTRIBUTE_READONLY: u32 = 0x01;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 /// Bytes moved per copy between user memory and a file.
@@ -105,7 +106,7 @@ fn map_access(a: u32) -> u32 {
 }
 
 /// Reads a UNICODE_STRING from user memory.
-fn read_unicode(us: u64) -> Result<String, NtStatus> {
+pub(super) fn read_unicode(us: u64) -> Result<String, NtStatus> {
     let len = usize::from(read::<u16>(us)?);
     let buf = read::<u64>(us + 8)?;
     if len % 2 != 0 || len / 2 > MAX_PATH_UNITS {
@@ -259,15 +260,88 @@ fn resolve(p: &Arc<Process>, root: u64, name: &str) -> Result<Target, NtStatus> 
 
 /// Checks that an IO_STATUS_BLOCK can be written, before anything is done
 /// (as ProbeForWrite does), so a call never succeeds with its result lost.
-fn probe_iosb(iosb: u64) -> Result<(), NtStatus> {
+pub(super) fn probe_iosb(iosb: u64) -> Result<(), NtStatus> {
     let (s, i) = (read::<u64>(iosb)?, read::<u64>(iosb + 8)?);
     write(iosb, s)?;
     write(iosb + 8, i)
 }
 
-fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), NtStatus> {
+pub(super) fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), NtStatus> {
     write::<u64>(iosb, u64::from(status as u32))?;
     write::<u64>(iosb + 8, info)
+}
+
+/// The device a name stands for: the console (`CONIN$`, `CONOUT$`, and
+/// `CON`, which is the input side when opened only for reading) or the
+/// null device (`NUL`).
+fn device(name: &str, access: u32) -> Option<Object> {
+    let dev = name.strip_prefix("\\??\\").or_else(|| name.strip_prefix("\\DosDevices\\"))?;
+    let console = |input| Some(Object::Console(Arc::new(crate::wincon::Endpoint { console: crate::wincon::system(), input })));
+    // GENERIC_WRITE or FILE_WRITE_DATA / FILE_APPEND_DATA.
+    let writes = access & (0x4000_0000 | 0x2 | 0x4) != 0;
+    if dev.eq_ignore_ascii_case("CONIN$") {
+        console(true)
+    } else if dev.eq_ignore_ascii_case("CONOUT$") {
+        console(false)
+    } else if dev.eq_ignore_ascii_case("CON") {
+        console(!writes)
+    } else if dev.eq_ignore_ascii_case("NUL") {
+        Some(Object::Null)
+    } else {
+        None
+    }
+}
+
+/// NtWriteFile on a console handle: the bytes go to the console.
+#[allow(clippy::too_many_arguments)]
+fn console_write(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
+    probe_iosb(iosb)?;
+    if apc != 0 {
+        return Err(NOT_SUPPORTED);
+    }
+    let event = io_event(p, event)?;
+    if c.input {
+        return Err(INVALID_HANDLE);
+    }
+    if !uaccess::range_ok(buf, len as u64) {
+        return Err(ACCESS_VIOLATION);
+    }
+    let mut chunk = [0u8; 512];
+    let mut done = 0;
+    while done < len {
+        if crate::proc::current_killed() {
+            return Err(THREAD_IS_TERMINATING);
+        }
+        let n = (len - done).min(chunk.len());
+        uaccess::copy_from_user(&mut chunk[..n], buf + done as u64)?;
+        c.console.write(&chunk[..n]);
+        done += n;
+    }
+    let _ = io_status(iosb, SUCCESS, done as u64);
+    signal(&event);
+    Ok(SUCCESS)
+}
+
+/// NtReadFile on a console handle: console input as bytes in the input
+/// code page (a line at a time in line mode).
+#[allow(clippy::too_many_arguments)]
+fn console_read(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
+    probe_iosb(iosb)?;
+    if apc != 0 {
+        return Err(NOT_SUPPORTED);
+    }
+    let event = io_event(p, event)?;
+    if !c.input {
+        return Err(INVALID_HANDLE);
+    }
+    if !uaccess::range_ok(buf, len as u64) {
+        return Err(ACCESS_VIOLATION);
+    }
+    let data = c.console.read_bytes(len, crate::proc::current_killed)?;
+    uaccess::copy_to_user(buf, &data)?;
+    let _ = io_status(iosb, SUCCESS, data.len() as u64);
+    signal(&event);
+    Ok(SUCCESS)
 }
 
 fn file_object(p: &Arc<Process>, h: u64) -> Result<Arc<fs::File>, NtStatus> {
@@ -282,7 +356,7 @@ fn require(f: &fs::File, rights: u32) -> Result<(), NtStatus> {
 }
 
 /// The event of an I/O call (none for 0), reset as the call starts.
-fn io_event(p: &Arc<Process>, h: u64) -> Result<Option<Arc<Event>>, NtStatus> {
+pub(super) fn io_event(p: &Arc<Process>, h: u64) -> Result<Option<Arc<Event>>, NtStatus> {
     if h == 0 {
         return Ok(None);
     }
@@ -295,7 +369,7 @@ fn io_event(p: &Arc<Process>, h: u64) -> Result<Option<Arc<Event>>, NtStatus> {
     }
 }
 
-fn signal(e: &Option<Arc<Event>>) {
+pub(super) fn signal(e: &Option<Arc<Event>>) {
     if let Some(e) = e {
         e.set();
     }
@@ -303,8 +377,13 @@ fn signal(e: &Option<Arc<Event>>) {
 
 /// Puts a new handle for `o` in the table. The object is released outside
 /// the table's lock if that fails.
-fn insert_handle(p: &Arc<Process>, o: Object) -> Result<u64, NtStatus> {
-    let r = p.handles.lock().insert(o);
+pub(super) fn insert_handle(p: &Arc<Process>, o: Object) -> Result<u64, NtStatus> {
+    insert_handle_with(p, o, false)
+}
+
+/// [`insert_handle`], inheritable by child processes if `inherit`.
+pub(super) fn insert_handle_with(p: &Arc<Process>, o: Object, inherit: bool) -> Result<u64, NtStatus> {
+    let r = p.handles.lock().insert_with(o, inherit);
     r.map_err(|(s, o)| {
         drop(o);
         s
@@ -327,10 +406,24 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     }
     let root = read::<u64>(oa + 8)?;
     let name_ptr = read::<u64>(oa + 16)?;
+    // OBJ_INHERIT: child processes created with inheritance get the handle.
+    let inherit = read::<u32>(oa + 24)? & 2 != 0;
     if name_ptr == 0 {
         return Err(OBJECT_NAME_INVALID);
     }
     let name = read_unicode(name_ptr)?;
+    if root == 0 {
+        if let Some(o) = device(&name, access) {
+            let h = insert_handle_with(p, o, inherit)?;
+            if let Err(e) = write(out, h) {
+                let o = p.handles.lock().remove(h);
+                drop(o);
+                return Err(e);
+            }
+            let _ = io_status(iosb, SUCCESS, 1); // FILE_OPENED
+            return Ok(SUCCESS);
+        }
+    }
     let disp = match disposition {
         0 => Disposition::Supersede,
         1 => Disposition::Open,
@@ -379,7 +472,10 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     })?;
     file.mode.store(options & MODE_OPTIONS, Ordering::Relaxed);
     if opened == Opened::Created && attributes & 0x27 != 0 {
-        let _ = file.set_basic(Some(attributes & 0x27), [None; 4]);
+        // A new file is also marked for archiving, as NTFS does
+        // (FILE_ATTRIBUTE_READONLY gives 0x21). A directory is not.
+        let archive = if file.dir { 0 } else { FILE_ATTRIBUTE_ARCHIVE };
+        let _ = file.set_basic(Some((attributes & 0x27) | archive), [None; 4]);
     }
     if delete_on_close {
         // The checks FileDispositionInformation makes (root, read-only,
@@ -387,7 +483,7 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
         file.check_deletable(false).map_err(status_of)?;
         file.delete_on_close.store(true, Ordering::Release);
     }
-    let h = insert_handle(p, Object::File(file))?;
+    let h = insert_handle_with(p, Object::File(file), inherit)?;
     if let Err(e) = write(out, h) {
         let o = p.handles.lock().remove(h);
         drop(o);
@@ -424,6 +520,19 @@ fn offset(ptr: u64) -> Result<Option<u64>, NtStatus> {
 /// Buffer, Length, ByteOffset, Key)
 pub fn read_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, event, apc, iosb, buf, len, off_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
+    match object(p, h)? {
+        Object::Pipe(end) => return super::pipe::pipe_read(p, &end, event, apc, iosb, buf, len),
+        Object::Console(c) => return console_read(p, &c, event, apc, iosb, buf, len),
+        // The null device is always at its end.
+        Object::Null => {
+            probe_iosb(iosb)?;
+            let event = io_event(p, event)?;
+            let _ = io_status(iosb, END_OF_FILE, 0);
+            signal(&event);
+            return Err(END_OF_FILE);
+        }
+        _ => {}
+    }
     let file = file_object(p, h)?;
     probe_iosb(iosb)?;
     if apc != 0 {
@@ -477,6 +586,18 @@ pub fn read_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysR
 /// Buffer, Length, ByteOffset, Key)
 pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, event, apc, iosb, buf, len, off_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
+    match object(p, h)? {
+        Object::Console(c) => return console_write(p, &c, event, apc, iosb, buf, len),
+        Object::Pipe(end) => return super::pipe::pipe_write(p, &end, event, apc, iosb, buf, len),
+        Object::Null => {
+            probe_iosb(iosb)?;
+            let event = io_event(p, event)?;
+            let _ = io_status(iosb, SUCCESS, len as u64);
+            signal(&event);
+            return Ok(SUCCESS);
+        }
+        _ => {}
+    }
     let file = file_object(p, h)?;
     probe_iosb(iosb)?;
     if apc != 0 {
@@ -547,6 +668,51 @@ fn basic_info(i: &fs::Info) -> [u8; 40] {
     put_u64(&mut b, 24, i.changed);
     put_u32(&mut b, 32, attributes(i));
     b
+}
+
+/// FileNetworkOpenInformation (56 bytes).
+fn network_open_info(i: &fs::Info) -> [u8; 56] {
+    let mut b = [0u8; 56];
+    b[..32].copy_from_slice(&basic_info(i)[..32]);
+    put_u64(&mut b, 32, i.allocated);
+    put_u64(&mut b, 40, i.size);
+    put_u32(&mut b, 48, attributes(i));
+    b
+}
+
+/// NtQueryAttributesFile(ObjectAttributes, FILE_BASIC_INFORMATION*) and,
+/// with `full`, NtQueryFullAttributesFile(ObjectAttributes,
+/// FILE_NETWORK_OPEN_INFORMATION*): a file's attributes by name, as if
+/// opened for FILE_READ_ATTRIBUTES sharing everything (no handle is made).
+pub fn query_attributes(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>, full: bool) -> SysResult {
+    let (oa, out) = (arg(f, 0)?, arg(f, 1)?);
+    if read::<u32>(oa)? < 48 {
+        return Err(INVALID_PARAMETER);
+    }
+    let (root, name_ptr) = (read::<u64>(oa + 8)?, read::<u64>(oa + 16)?);
+    if name_ptr == 0 {
+        return Err(OBJECT_NAME_INVALID);
+    }
+    let name = read_unicode(name_ptr)?;
+    // The result is written only on success; the buffer is checked first.
+    let size = if full { 56 } else { 40 };
+    let mut old = vec![0u8; size];
+    uaccess::copy_from_user(&mut old, out)?;
+    uaccess::copy_to_user(out, &old)?;
+    let t = resolve(p, root, &name)?;
+    let how = Access { rights: FILE_READ_ATTRIBUTES, share: fs::SHARE_ALL, nt: true, max_allowed: false };
+    let want_dir = if t.trailing { Some(true) } else { None };
+    // (A file named with a trailing `\` is STATUS_NOT_A_DIRECTORY here, as
+    // on Windows, not the open's STATUS_OBJECT_NAME_INVALID.)
+    let (file, _) = fs::open_at(&t.vol, t.root.as_deref(), &t.rel, Disposition::Open, want_dir, false, how).map_err(status_of)?;
+    let i = file.info().map_err(status_of)?;
+    drop(file);
+    if full {
+        uaccess::copy_to_user(out, &network_open_info(&i))?;
+    } else {
+        uaccess::copy_to_user(out, &basic_info(&i))?;
+    }
+    Ok(SUCCESS)
 }
 
 /// FileStandardInformation (24 bytes).
@@ -626,15 +792,7 @@ pub fn query_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> Sys
             b.extend(name);
             b
         }
-        34 => {
-            // FileNetworkOpenInformation
-            let mut b = vec![0u8; 56];
-            b[..32].copy_from_slice(&basic_info(&i)[..32]);
-            put_u64(&mut b, 32, i.allocated);
-            put_u64(&mut b, 40, i.size);
-            put_u32(&mut b, 48, attributes(&i));
-            b
-        }
+        34 => network_open_info(&i).to_vec(),
         35 => {
             // FileAttributeTagInformation
             let mut b = vec![0u8; 8];
@@ -802,8 +960,11 @@ pub fn prepare_pattern(s: &str) -> Result<Vec<char>, NtStatus> {
 /// character at a time: O(pattern x name) steps and no recursion.
 pub fn matches(pattern: &[char], name: &str) -> bool {
     let up = opos_storage::opfs::upcase;
+    // The `.` and `..` entries count as names without an extension (so
+    // that "<", what "*." becomes, finds them, as on NTFS).
+    let dots = name == "." || name == "..";
     let name: Vec<char> = name.chars().map(up).collect();
-    let last_dot = name.iter().rposition(|&c| c == '.');
+    let last_dot = if dots { None } else { name.iter().rposition(|&c| c == '.') };
     let n = pattern.len();
     let mut cur = vec![false; n + 1];
     let mut next = vec![false; n + 1];

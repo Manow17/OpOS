@@ -1,0 +1,4 @@
+; An import library for a kernel32 function that does not exist.
+LIBRARY kernel32.dll
+EXPORTS
+    OposNoSuchFunction

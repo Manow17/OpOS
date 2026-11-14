@@ -1,0 +1,4 @@
+; An import library for a DLL that is not there.
+LIBRARY ldrabsent.dll
+EXPORTS
+    ldrabsent_value

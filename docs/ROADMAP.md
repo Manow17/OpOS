@@ -43,7 +43,9 @@ deliberate user crashes and a memory hog that must only end their own
 process, and regression tests for every finding of the security review.
 *Deferred to Phase 4 (where they are needed):* sections and shared memory,
 DLLs and imports, structured exception handling (SEH), cross-process
-memory access. A page file needs storage (Phase 3) first.
+memory access. A page file needs storage (Phase 3) first. (Phase 4 added
+image sections, DLLs and imports and the kernel side of SEH; shared memory,
+cross-process memory access and a page file are still to come.)
 
 ## Phase 3: storage (done)
 
@@ -61,14 +63,40 @@ regression tests for every finding of the security reviews.
 *Deferred:* booting from the ISO's CD drive (ATAPI), USB storage (xHCI,
 Phase 5), queue depths above one, a shared page cache, TRIM, RAID.
 
-## Phase 4: Windows base
+## Phase 4: Windows base (done, except exception dispatch)
 
-PE32+ loader (imports, relocations, TLS, exception tables), NT-style system
-call layer, `ntdll`, core `kernel32` (files, processes, threads, memory,
-synchronisation), console subsystem, registry with an on-disk hive format.
-APIs are prioritised by how often real programs import them.
-*Exit:* unmodified console `.exe` files built with MSVC and MinGW run, with
-their output compared against Windows.
+PE32+ loader in `ntdll` (imports, forwarders, relocations, static TLS,
+`LoadLibrary`/`FreeLibrary`, the DLL search path), image sections, 78
+kernel services, `kernel32` (files, processes with `CreateProcess`,
+threads, memory, synchronisation objects, pipes, console input and output,
+NLS), the C runtimes `msvcrt`, `ucrtbase` and `vcruntime140`, the registry
+with Windows "regf" hive files on disk and `advapi32`.
+*Exit:* 26 C test programs, each built four ways (MSVC `/MT` and `/MD`,
+MinGW with MSVCRT and with UCRT), print byte for byte what they print on
+Windows and exit with the same code (104 comparisons); 86 kernel
+self-tests; registry hive host tests including hives exchanged with
+Windows; differential host tests of printf, strtod, the math library and
+the unwinder against the real Windows DLLs; a scripted console-input test;
+a registry value that survives a power cut. A correctness review of all
+Phase 4 code was followed by fixes for everything it confirmed, each with a
+test that failed first.
+*Still open from Phase 4,* to be finished before or alongside Phase 5:
+1. **Structured exception dispatch.** The kernel delivers exceptions and
+   `opos-rtl` can unwind, but ntdll has no dispatcher yet, so raising an
+   exception ends the process: programs that use `__try`/`__except`, C++
+   `try`/`catch` or vectored handlers do not work yet.
+2. APCs (alertable waits, completion routines), `SuspendThread`, and
+   `CREATE_SUSPENDED` for processes.
+3. Waits on file, pipe and console-output handles; named pipes;
+   overlapped I/O.
+4. The `scanf` family, float math variants (`sinf`...), locales other than
+   "C"; resource functions (`FindResource`...).
+5. Disk DLLs and programs shared between processes; file-backed and
+   shared-memory sections.
+*Deferred:* registry symbolic links and security, `HKLM\HARDWARE`,
+change notifications; console APIs beyond the basics (cursor positioning,
+filling, scrolling, several consoles), which the Phase 5 Terminal will
+host.
 
 ## Phase 5: desktop
 

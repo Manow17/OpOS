@@ -73,6 +73,7 @@ const HELP: &[(&str, &str)] = &[
     ("install DISK yes", "erase DISK (e.g. disk1) and install OpOS"),
     ("stress X: N", "write N test files, syncing as it goes"),
     ("verify X: K", "check the files of `stress` after a crash"),
+    ("reg list|get|set|flush KEY [NAME] [TEXT]", "registry: e.g. reg set HKLM\\SOFTWARE\\Test Name text"),
     ("clear", "clear the screen"),
     ("reboot", "restart the machine"),
 ];
@@ -117,6 +118,7 @@ fn execute(cmd: &str) {
             None => kprintln!("usage: kill PID (see `ps`)"),
         },
         "reboot" => {
+            crate::registry::flush_all();
             for v in crate::fs::volumes() {
                 let _ = v.flush();
             }
@@ -143,7 +145,80 @@ fn execute(cmd: &str) {
         "install" => install(args),
         "stress" => stress(args),
         "verify" => verify(args),
+        "reg" => reg(args),
         other => kprintln!("unknown command `{other}` (try `help`)"),
+    }
+}
+
+/// `reg list KEY`, `reg get KEY NAME`, `reg set KEY NAME TEXT` (REG_SZ),
+/// `reg flush KEY`. KEY is `HKLM\...`, `HKCU\...`, `HKU\...` or
+/// `\Registry\...`. Results print as `OPOS-REG ...` lines for the test
+/// harness.
+fn reg(args: &str) {
+    use crate::registry;
+    use alloc::format;
+    let mut it = args.splitn(4, ' ');
+    let (op, key, name, text) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next(), it.next());
+    let (head, tail) = key.split_once('\\').unwrap_or((key, ""));
+    let base = match head.to_ascii_uppercase().as_str() {
+        "HKLM" | "HKEY_LOCAL_MACHINE" => "\\Registry\\Machine",
+        "HKCU" | "HKEY_CURRENT_USER" => "\\Registry\\User\\.DEFAULT",
+        "HKU" | "HKEY_USERS" => "\\Registry\\User",
+        "" if key.starts_with('\\') => "",
+        _ => {
+            kprintln!("usage: reg list|get|set|flush KEY [NAME] [TEXT] (KEY starts with HKLM, HKCU, HKU or \\Registry)");
+            return;
+        }
+    };
+    let path: alloc::vec::Vec<u16> = format!("{base}\\{tail}").encode_utf16().collect();
+    let path = if base.is_empty() { key.encode_utf16().collect() } else { path };
+    let create = (op == "set").then_some(registry::Create { class: &[], volatile: false });
+    let k = match registry::open(None, &path, create, registry::KEY_ALL_ACCESS) {
+        Ok((k, _)) => k,
+        Err(s) => {
+            kprintln!("OPOS-REG error {s:#010x} opening {key}");
+            return;
+        }
+    };
+    let utf16 = |s: &str| s.encode_utf16().collect::<alloc::vec::Vec<u16>>();
+    let show = |v: &opos_hive::Value| {
+        let text: String = if v.kind == 1 || v.kind == 2 {
+            char::decode_utf16(v.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0)).map(|c| c.unwrap_or('?')).collect()
+        } else {
+            format!("({} bytes of type {})", v.data.len(), v.kind)
+        };
+        format!("{}={}", String::from_utf16_lossy(&v.name), text)
+    };
+    match (op, name, text) {
+        ("list", None, None) => {
+            let mut i = 0;
+            while let Ok(s) = registry::enumerate_key(&k, i) {
+                kprintln!("  [{}]", String::from_utf16_lossy(&s.name));
+                i += 1;
+            }
+            let mut i = 0;
+            while let Ok(line) = registry::with_value(&k, registry::Pick::Index(i), show) {
+                kprintln!("  {line}");
+                i += 1;
+            }
+        }
+        ("get", Some(n), None) => match registry::with_value(&k, registry::Pick::Name(&utf16(n)), show) {
+            Ok(line) => kprintln!("OPOS-REG {line}"),
+            Err(s) => kprintln!("OPOS-REG missing {n} ({s:#010x})"),
+        },
+        ("set", Some(n), Some(t)) => {
+            let mut data: alloc::vec::Vec<u8> = t.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            data.shrink_to_fit();
+            match registry::set_value(&k, &utf16(n), 1, &data) {
+                Ok(()) => kprintln!("OPOS-REG set {n}"),
+                Err(s) => kprintln!("OPOS-REG error {s:#010x} setting {n}"),
+            }
+        }
+        ("flush", None, None) => match registry::flush(&k) {
+            Ok(()) => kprintln!("OPOS-REG flushed ({})", if registry::persistent() { "saved" } else { "in memory only" }),
+            Err(s) => kprintln!("OPOS-REG error {s:#010x} flushing"),
+        },
+        _ => kprintln!("usage: reg list|get|set|flush KEY [NAME] [TEXT]"),
     }
 }
 
@@ -389,7 +464,25 @@ fn run_program(args: &str) {
     match crate::proc::spawn(&name, arg) {
         Ok(p) => {
             kprintln!("started {} as process {}", p.name, p.pid);
-            match crate::proc::wait_exit(&p, 600_000) {
+            // While it runs, what is typed is console input (Ctrl+C
+            // included), fed in by a helper thread.
+            crate::wincon::set_foreground(p.pid);
+            let stop = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let forwarder = {
+                let stop = stop.clone();
+                sched::spawn("console-input", move || {
+                    let console = crate::wincon::system();
+                    while let Some(b) = input::read_byte_or_stop(&stop) {
+                        console.input_byte(b);
+                    }
+                })
+            };
+            let status = crate::proc::wait_exit(&p, 600_000);
+            stop.store(true, Ordering::Release);
+            input::wake_readers();
+            forwarder.join();
+            crate::wincon::set_foreground(0);
+            match status {
                 Some(s) => kprintln!("OPOS-RUN {} exit={:#010x} {}", p.name, s as u32, crate::ntstatus::name(s)),
                 None => kprintln!("{} is still running after 10 minutes", p.name),
             }

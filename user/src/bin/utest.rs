@@ -40,6 +40,7 @@ fn main(arg: u64) -> u32 {
     t.run("reservations_are_bounded", reservation_limit);
     t.run("bad_pointers_rejected", bad_pointers);
     t.run("bad_handles_rejected", bad_handles);
+    t.run("registry_services", registry);
     t.run("bad_parameters_rejected", bad_parameters);
     t.run("unknown_syscalls_rejected", unknown_syscalls);
     t.run("stack_grows_on_demand", stack_growth);
@@ -516,6 +517,76 @@ fn bad_pointers() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A UNICODE_STRING for `s`, its text kept in `buf`.
+fn ustr(s: &str, buf: &mut [u16; 64]) -> UnicodeString {
+    let mut n = 0;
+    for c in s.encode_utf16().take(64) {
+        buf[n] = c;
+        n += 1;
+    }
+    UnicodeString { length: (2 * n) as u16, maximum: (2 * n) as u16, buffer: buf.as_ptr() }
+}
+
+/// The registry services: results, sizes and bad pointers.
+fn registry() -> Result<(), &'static str> {
+    const KEY_ALL_ACCESS: u32 = 0xF003F;
+    const KEY_READ: u32 = 0x20019;
+    const NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
+    const BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    const KEY_DELETED: i32 = 0xC000_017Cu32 as i32;
+    let av = status::ACCESS_VIOLATION;
+    let kernel = 0xFFFF_8000_0000_1000usize;
+    let (mut b1, mut b2, mut b3) = ([0u16; 64], [0u16; 64], [0u16; 64]);
+    let software = ustr("\\Registry\\Machine\\SOFTWARE", &mut b1);
+    let oa = ObjectAttributes { length: 48, root: 0, name: &software, attributes: 0x40, security: 0, qos: 0 };
+    let (mut sw, mut k, mut disp) = (0 as Handle, 0 as Handle, 0u32);
+    // SAFETY: valid pointers to locals, or deliberately invalid ones.
+    unsafe {
+        ensure!(NtOpenKey(&mut sw, KEY_READ, &oa) == status::SUCCESS, "SOFTWARE does not open");
+        let name = ustr("OpOS-utest", &mut b2);
+        let sub = ObjectAttributes { length: 48, root: sw, name: &name, attributes: 0x40, security: 0, qos: 0 };
+        // REG_OPTION_VOLATILE: nothing of it is ever saved.
+        ensure!(NtCreateKey(&mut k, KEY_ALL_ACCESS, &sub, 0, core::ptr::null(), 1, &mut disp) == status::SUCCESS && disp == 1, "create failed");
+        ensure!(NtCreateKey(kernel as *mut Handle, KEY_ALL_ACCESS, &sub, 0, core::ptr::null(), 1, &mut disp) == av, "kernel handle pointer accepted");
+        let mut h = 0 as Handle;
+        ensure!(NtOpenKey(&mut h, KEY_READ, kernel as *const ObjectAttributes) == av, "kernel attributes accepted");
+        let bad = UnicodeString { length: 16, maximum: 16, buffer: kernel as *const u16 };
+        let bad_oa = ObjectAttributes { length: 48, root: sw, name: &bad, attributes: 0x40, security: 0, qos: 0 };
+        ensure!(NtOpenKey(&mut h, KEY_READ, &bad_oa) == av, "kernel name buffer accepted");
+        let v = ustr("v", &mut b3);
+        ensure!(NtSetValueKey(k, &v, 0, 3, kernel as *const u8, 16) == av, "kernel data accepted");
+        ensure!(NtSetValueKey(k, &v, 0, 3, &READ_ONLY_PAGE as *const u8, u32::MAX) != status::SUCCESS, "4 GiB value accepted");
+        ensure!(NtSetValueKey(k, &v, 0, 4, [7u8, 0, 0, 0].as_ptr(), 4) == status::SUCCESS, "set failed");
+        // KeyValuePartialInformation: 12-byte header, then the data.
+        let mut out = [0u8; 64];
+        let mut rl = 0u32;
+        ensure!(NtQueryValueKey(k, &v, 2, out.as_mut_ptr(), 8, &mut rl) == BUFFER_TOO_SMALL && rl == 16, "header-sized buffer");
+        ensure!(NtQueryValueKey(k, &v, 2, out.as_mut_ptr(), 14, &mut rl) == status::BUFFER_OVERFLOW && rl == 16, "partial buffer");
+        ensure!(NtQueryValueKey(k, &v, 2, out.as_mut_ptr(), 64, &mut rl) == status::SUCCESS && out[4] == 4 && out[8] == 4 && out[12] == 7, "query");
+        ensure!(NtQueryValueKey(k, &v, 2, out.as_mut_ptr(), 64, kernel as *mut u32) == av, "kernel result length accepted");
+        ensure!(NtQueryValueKey(k, &v, 2, kernel as *mut u8, 64, &mut rl) == av, "kernel output accepted");
+        ensure!(NtQueryValueKey(k, &v, 99, out.as_mut_ptr(), 64, &mut rl) == status::INVALID_PARAMETER, "unknown class accepted");
+        ensure!(NtEnumerateKey(k, 0, 0, out.as_mut_ptr(), 64, &mut rl) == NO_MORE_ENTRIES, "a new key has subkeys");
+        ensure!(NtEnumerateValueKey(k, 1, 0, out.as_mut_ptr(), 64, &mut rl) == NO_MORE_ENTRIES, "a second value");
+        // KeyNameInformation: the full name.
+        let mut name_out = [0u8; 256];
+        ensure!(NtQueryKey(k, 3, name_out.as_mut_ptr(), 256, &mut rl) == status::SUCCESS, "query name");
+        let len = u32::from_le_bytes([name_out[0], name_out[1], name_out[2], name_out[3]]) as usize;
+        let tail: [u8; 20] = core::array::from_fn(|i| if i % 2 == 0 { b"OpOS-utest"[i / 2] } else { 0 });
+        ensure!(len >= 20 && name_out[4 + len - 20..4 + len] == tail, "name does not end in OpOS-utest");
+        let e = create_event(false, false).map_err(|_| "event")?;
+        ensure!(NtQueryKey(e, 0, out.as_mut_ptr(), 64, &mut rl) == status::OBJECT_TYPE_MISMATCH, "an event is a key");
+        close(e);
+        ensure!(NtDeleteKey(sw) == status::ACCESS_DENIED, "deleted through a KEY_READ handle");
+        ensure!(NtDeleteKey(k) == status::SUCCESS, "delete");
+        ensure!(NtSetValueKey(k, &v, 0, 4, [7u8, 0, 0, 0].as_ptr(), 4) == KEY_DELETED, "set on a deleted key");
+        ensure!(NtFlushKey(sw) == status::SUCCESS, "flush");
+        close(k);
+        close(sw);
+    }
+    Ok(())
+}
+
 fn bad_handles() -> Result<(), &'static str> {
     ensure!(close(0) == status::INVALID_HANDLE, "closed handle 0");
     ensure!(close(0x1234) == status::INVALID_HANDLE, "closed a random handle");
@@ -560,8 +631,8 @@ fn bad_parameters() -> Result<(), &'static str> {
 }
 
 fn unknown_syscalls() -> Result<(), &'static str> {
-    // 25 is the first number after the file services (18-24).
-    for n in [25u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
+    // 78 is the first number after the last service (opos_winabi::sys::COUNT).
+    for n in [78u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
         // SAFETY: the kernel must reject unknown service numbers.
         ensure!(unsafe { opos_raw_syscall(n, 0, 0, 0) } == status::INVALID_SYSTEM_SERVICE, "unknown service accepted");
     }

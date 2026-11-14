@@ -1,0 +1,615 @@
+//! Interfaces shared by the OpOS kernel and its Windows system DLLs.
+//!
+//! * [`sys`]: kernel service numbers and argument conventions (see
+//!   [`sys::ARGS_IN_BLOCK`]). Every service returns an NTSTATUS. Argument
+//!   lists are those of the NT function of the same name unless the doc
+//!   comment says otherwise (`Op*` services are OpOS's own).
+//! * [`teb`], [`peb`], [`params`], [`context`], [`exception`]: byte offsets
+//!   of the Windows x64 structures that programs, CRTs and OpOS's DLLs read.
+//!   They match Windows exactly.
+//! * [`console`]: the console IOCTLs between kernel32 and the kernel.
+//! * [`dll`]: preferred bases of the system DLLs.
+
+#![no_std]
+
+/// System call numbers. Must match the stubs in `win/ntdll` and
+/// `user/src/lib.rs`, and the dispatcher in `kernel/src/syscall.rs`.
+pub mod sys {
+    // ------------------------------------------------- Phase 2 and 3 ----
+    pub const NT_TERMINATE_PROCESS: u32 = 0;
+    pub const NT_TERMINATE_THREAD: u32 = 1;
+    pub const NT_CLOSE: u32 = 2;
+    pub const NT_YIELD_EXECUTION: u32 = 3;
+    pub const NT_DELAY_EXECUTION: u32 = 4;
+    pub const NT_ALLOCATE_VIRTUAL_MEMORY: u32 = 5;
+    pub const NT_FREE_VIRTUAL_MEMORY: u32 = 6;
+    pub const NT_PROTECT_VIRTUAL_MEMORY: u32 = 7;
+    /// NtCreateEvent(out handle, access, object attributes (may name it),
+    /// type (0 notification, 1 synchronization), initial state).
+    pub const NT_CREATE_EVENT: u32 = 8;
+    pub const NT_SET_EVENT: u32 = 9;
+    pub const NT_RESET_EVENT: u32 = 10;
+    /// NtWaitForSingleObject(handle, alertable, timeout*): any waitable
+    /// object (event, mutant, semaphore, process, thread, timer).
+    pub const NT_WAIT_FOR_SINGLE_OBJECT: u32 = 11;
+    /// OpCreateThread(out handle, start, arg1, arg2, stack reserve): a
+    /// thread entering user mode at `start(arg1, arg2)` with no ntdll
+    /// involvement (boot programs).
+    pub const OP_CREATE_THREAD: u32 = 12;
+    pub const NT_QUERY_PERFORMANCE_COUNTER: u32 = 13;
+    /// OpDebugPrint(text, length): one line per `\n` to the kernel log.
+    pub const OP_DEBUG_PRINT: u32 = 14;
+    pub const NT_GET_CURRENT_PROCESSOR_NUMBER: u32 = 15;
+    /// OpCreateProcess(out handle, name, name length, argument): starts a
+    /// boot program from the initrd or an `X:\path.exe` (Phase 2 style).
+    pub const OP_CREATE_PROCESS: u32 = 16;
+    /// OpQueryExitStatus(handle, out status) for a process or thread.
+    pub const OP_QUERY_EXIT_STATUS: u32 = 17;
+    pub const NT_CREATE_FILE: u32 = 18;
+    pub const NT_READ_FILE: u32 = 19;
+    pub const NT_WRITE_FILE: u32 = 20;
+    pub const NT_QUERY_INFORMATION_FILE: u32 = 21;
+    pub const NT_SET_INFORMATION_FILE: u32 = 22;
+    pub const NT_QUERY_DIRECTORY_FILE: u32 = 23;
+    pub const NT_FLUSH_BUFFERS_FILE: u32 = 24;
+
+    // ------------------------------------------------ memory, sections ----
+    // Every service below that takes a process handle accepts only the
+    // caller's own process (-1 or a handle to itself), except where noted:
+    // no process can read, write, map into or start threads in another.
+
+    /// NtQueryVirtualMemory(process, base, class, out, length, out length).
+    /// Classes: 0 MemoryBasicInformation, 2 MemoryMappedFilenameInformation
+    /// (images only).
+    pub const NT_QUERY_VIRTUAL_MEMORY: u32 = 25;
+    /// NtCreateSection(out handle, access, object attributes, maximum size*,
+    /// page protection, allocation attributes (SEC_IMAGE, SEC_COMMIT,
+    /// SEC_RESERVE), file handle or 0).
+    pub const NT_CREATE_SECTION: u32 = 26;
+    /// NtOpenSection(out handle, access, object attributes): named sections
+    /// and `\KnownDlls\<name>` (system DLL images from the initrd).
+    pub const NT_OPEN_SECTION: u32 = 27;
+    /// NtMapViewOfSection(section, process, base* (in/out), zero bits,
+    /// commit size, section offset*, view size* (in/out), inherit
+    /// disposition, allocation type, protection). Returns
+    /// STATUS_IMAGE_NOT_AT_BASE when an image was mapped (and relocated)
+    /// elsewhere than its preferred base.
+    pub const NT_MAP_VIEW_OF_SECTION: u32 = 28;
+    /// NtUnmapViewOfSection(process, base).
+    pub const NT_UNMAP_VIEW_OF_SECTION: u32 = 29;
+    /// NtFlushInstructionCache(process, base, size).
+    pub const NT_FLUSH_INSTRUCTION_CACHE: u32 = 30;
+
+    // ------------------------------------------ processes and threads ----
+    /// OpCreateUserProcess(out process handle, out thread handle, image path
+    /// (UNICODE_STRING*, an NT path such as `\??\C:\dir\app.exe`), process
+    /// parameters (RTL_USER_PROCESS_PARAMETERS*, normalized or not), flags
+    /// ([`CREATE_SUSPENDED`], [`CREATE_INHERIT_HANDLES`]), out CLIENT_ID* or
+    /// 0). The child gets its own copy of the parameters and environment.
+    pub const OP_CREATE_USER_PROCESS: u32 = 31;
+    /// NtCreateThreadEx(out handle, access, object attributes, process,
+    /// start routine, argument, flags ([`CREATE_SUSPENDED`]), zero bits,
+    /// stack commit, stack reserve, attribute list (ignored)). In a process
+    /// with ntdll the thread enters `LdrInitializeThunk(start, argument)`.
+    pub const NT_CREATE_THREAD_EX: u32 = 32;
+    /// NtResumeThread(thread, out previous suspend count* or 0): starts a
+    /// thread (or the first thread of a child process) created suspended.
+    pub const NT_RESUME_THREAD: u32 = 33;
+    /// NtContinue(CONTEXT*, test alert): the calling thread resumes the
+    /// context (as selected by ContextFlags). Does not return on success.
+    pub const NT_CONTINUE: u32 = 34;
+    /// NtRaiseException(EXCEPTION_RECORD*, CONTEXT*, first chance). With
+    /// first chance FALSE (no handler took it) the process exits with the
+    /// exception code.
+    pub const NT_RAISE_EXCEPTION: u32 = 35;
+    /// NtQueryInformationProcess(process, class, out, length, out length):
+    /// the caller's own process or a child it holds a handle to.
+    pub const NT_QUERY_INFORMATION_PROCESS: u32 = 36;
+    /// NtSetInformationProcess(process, class, in, length).
+    pub const NT_SET_INFORMATION_PROCESS: u32 = 37;
+    /// NtQueryInformationThread(thread, class, out, length, out length).
+    pub const NT_QUERY_INFORMATION_THREAD: u32 = 38;
+    /// NtSetInformationThread(thread, class, in, length).
+    pub const NT_SET_INFORMATION_THREAD: u32 = 39;
+
+    // ------------------------------------------------------- objects ----
+    /// NtDuplicateObject(source process, source handle, target process,
+    /// out target handle* or 0, access, handle attributes, options
+    /// (DUPLICATE_CLOSE_SOURCE 1, DUPLICATE_SAME_ACCESS 2)), within the
+    /// caller's own handle table.
+    pub const NT_DUPLICATE_OBJECT: u32 = 40;
+    /// NtQueryObject(handle, class (0 basic, 2 type, 4 handle flags), out,
+    /// length, out length).
+    pub const NT_QUERY_OBJECT: u32 = 41;
+    /// NtSetInformationObject(handle, class (4 = ObjectHandleFlagInformation
+    /// {inherit: u8, protect from close: u8}), in, length).
+    pub const NT_SET_INFORMATION_OBJECT: u32 = 42;
+
+    // ----------------------------------------------- synchronisation ----
+    /// NtOpenEvent(out handle, access, object attributes).
+    pub const NT_OPEN_EVENT: u32 = 43;
+    /// NtPulseEvent(event, out previous state* or 0).
+    pub const NT_PULSE_EVENT: u32 = 44;
+    /// NtCreateMutant(out handle, access, object attributes, initial owner).
+    pub const NT_CREATE_MUTANT: u32 = 45;
+    /// NtOpenMutant(out handle, access, object attributes).
+    pub const NT_OPEN_MUTANT: u32 = 46;
+    /// NtReleaseMutant(mutant, out previous count* or 0).
+    pub const NT_RELEASE_MUTANT: u32 = 47;
+    /// NtCreateSemaphore(out handle, access, object attributes, initial,
+    /// maximum).
+    pub const NT_CREATE_SEMAPHORE: u32 = 48;
+    /// NtOpenSemaphore(out handle, access, object attributes).
+    pub const NT_OPEN_SEMAPHORE: u32 = 49;
+    /// NtReleaseSemaphore(semaphore, count, out previous count* or 0).
+    pub const NT_RELEASE_SEMAPHORE: u32 = 50;
+    /// NtWaitForMultipleObjects(count (<= 64), handles*, wait type (0 all,
+    /// 1 any), alertable, timeout*). Returns STATUS_WAIT_0 + index for
+    /// wait-any, STATUS_ABANDONED_WAIT_0 + index for an abandoned mutant.
+    pub const NT_WAIT_FOR_MULTIPLE_OBJECTS: u32 = 51;
+    /// NtSignalAndWaitForSingleObject(signal, wait, alertable, timeout*).
+    pub const NT_SIGNAL_AND_WAIT_FOR_SINGLE_OBJECT: u32 = 52;
+    /// NtWaitForAlertByThreadId(address hint, timeout*): returns
+    /// STATUS_ALERTED when alerted, STATUS_TIMEOUT on timeout. An alert sent
+    /// before the wait makes the next wait return at once.
+    pub const NT_WAIT_FOR_ALERT_BY_THREAD_ID: u32 = 53;
+    /// NtAlertThreadByThreadId(thread id): a thread of the caller's process.
+    pub const NT_ALERT_THREAD_BY_THREAD_ID: u32 = 54;
+    /// NtCreateTimer(out handle, access, object attributes, type (0
+    /// notification, 1 synchronization)).
+    pub const NT_CREATE_TIMER: u32 = 55;
+    /// NtOpenTimer(out handle, access, object attributes).
+    pub const NT_OPEN_TIMER: u32 = 56;
+    /// NtSetTimer(timer, due time*, APC routine (must be 0), APC context,
+    /// resume, period (ms), out previous state* or 0).
+    pub const NT_SET_TIMER: u32 = 57;
+    /// NtCancelTimer(timer, out current state* or 0).
+    pub const NT_CANCEL_TIMER: u32 = 58;
+
+    // ------------------------------------------------- time and system ----
+    /// NtQuerySystemTime(out FILETIME*): UTC.
+    pub const NT_QUERY_SYSTEM_TIME: u32 = 59;
+    /// NtQuerySystemInformation(class, out, length, out length).
+    pub const NT_QUERY_SYSTEM_INFORMATION: u32 = 60;
+    /// NtFlushProcessWriteBuffers().
+    pub const NT_FLUSH_PROCESS_WRITE_BUFFERS: u32 = 61;
+
+    // ------------------------------------------- files and devices ----
+    /// NtQueryVolumeInformationFile(handle, IO_STATUS_BLOCK*, out, length,
+    /// class).
+    pub const NT_QUERY_VOLUME_INFORMATION_FILE: u32 = 62;
+    /// NtDeviceIoControlFile(handle, event, APC routine (must be 0), APC
+    /// context, IO_STATUS_BLOCK*, code, in, in length, out, out length).
+    pub const NT_DEVICE_IO_CONTROL_FILE: u32 = 63;
+    /// NtFsControlFile: same arguments as NtDeviceIoControlFile.
+    pub const NT_FS_CONTROL_FILE: u32 = 64;
+    /// NtQueryAttributesFile(object attributes, out FILE_BASIC_INFORMATION*).
+    pub const NT_QUERY_ATTRIBUTES_FILE: u32 = 65;
+    /// NtQueryFullAttributesFile(object attributes, out
+    /// FILE_NETWORK_OPEN_INFORMATION*).
+    pub const NT_QUERY_FULL_ATTRIBUTES_FILE: u32 = 66;
+    /// OpCreatePipe(out read handle, out write handle, buffer size (0 =
+    /// default), handle attributes (OBJ_INHERIT 2 applies to both)).
+    pub const OP_CREATE_PIPE: u32 = 67;
+
+    // ----------------------------------------------------- registry ----
+    /// NtCreateKey(out handle, access, object attributes, title index,
+    /// class*, options, out disposition* or 0).
+    pub const NT_CREATE_KEY: u32 = 68;
+    /// NtOpenKey(out handle, access, object attributes).
+    pub const NT_OPEN_KEY: u32 = 69;
+    /// NtDeleteKey(key).
+    pub const NT_DELETE_KEY: u32 = 70;
+    /// NtSetValueKey(key, name*, title index, type, data, size).
+    pub const NT_SET_VALUE_KEY: u32 = 71;
+    /// NtQueryValueKey(key, name*, class, out, length, out length).
+    pub const NT_QUERY_VALUE_KEY: u32 = 72;
+    /// NtDeleteValueKey(key, name*).
+    pub const NT_DELETE_VALUE_KEY: u32 = 73;
+    /// NtEnumerateKey(key, index, class, out, length, out length).
+    pub const NT_ENUMERATE_KEY: u32 = 74;
+    /// NtEnumerateValueKey(key, index, class, out, length, out length).
+    pub const NT_ENUMERATE_VALUE_KEY: u32 = 75;
+    /// NtQueryKey(key, class, out, length, out length).
+    pub const NT_QUERY_KEY: u32 = 76;
+    /// NtFlushKey(key).
+    pub const NT_FLUSH_KEY: u32 = 77;
+
+    /// One past the highest system call number.
+    pub const COUNT: u32 = 78;
+
+    /// Set in `eax` together with the service number when the arguments
+    /// are passed as a block: `rdx` points at an array of 64-bit values and
+    /// `r8` holds their count (at most [`MAX_ARGS`]). ntdll always calls
+    /// this way; the boot programs use the register-and-stack convention.
+    pub const ARGS_IN_BLOCK: u32 = 0x8000_0000;
+    /// Most arguments a service takes.
+    pub const MAX_ARGS: usize = 16;
+
+    /// Flags of OpCreateUserProcess and NtCreateThreadEx.
+    pub const CREATE_SUSPENDED: u32 = 1;
+    pub const CREATE_INHERIT_HANDLES: u32 = 2;
+    /// OpCreateUserProcess: the parameters' standard handles are the
+    /// parent's, to be copied into the child (CreateProcess without
+    /// STARTF_USESTDHANDLES), not values the child inherits.
+    pub const CREATE_COPY_STD_HANDLES: u32 = 4;
+}
+
+/// Byte offsets in the x64 TEB (0x1838 bytes; OpOS maps two pages).
+pub mod teb {
+    pub const EXCEPTION_LIST: usize = 0x000;
+    pub const STACK_BASE: usize = 0x008;
+    pub const STACK_LIMIT: usize = 0x010;
+    pub const FIBER_DATA: usize = 0x020;
+    pub const ARBITRARY_USER_POINTER: usize = 0x028;
+    pub const SELF: usize = 0x030;
+    pub const ENVIRONMENT_POINTER: usize = 0x038;
+    pub const CLIENT_ID_PROCESS: usize = 0x040;
+    pub const CLIENT_ID_THREAD: usize = 0x048;
+    pub const THREAD_LOCAL_STORAGE_POINTER: usize = 0x058;
+    pub const PEB: usize = 0x060;
+    pub const LAST_ERROR_VALUE: usize = 0x068;
+    pub const COUNT_OF_OWNED_CRITICAL_SECTIONS: usize = 0x06C;
+    pub const CURRENT_LOCALE: usize = 0x108;
+    pub const EXCEPTION_CODE: usize = 0x2C0;
+    pub const ACTIVATION_CONTEXT_STACK_POINTER: usize = 0x2C8;
+    pub const LAST_STATUS_VALUE: usize = 0x1250;
+    pub const STATIC_UNICODE_STRING: usize = 0x1258;
+    pub const STATIC_UNICODE_BUFFER: usize = 0x1268;
+    /// WCHARs in the static Unicode buffer (MAX_PATH + 1).
+    pub const STATIC_UNICODE_BUFFER_LEN: usize = 261;
+    pub const DEALLOCATION_STACK: usize = 0x1478;
+    pub const TLS_SLOTS: usize = 0x1480;
+    pub const TLS_SLOT_COUNT: usize = 64;
+    pub const TLS_LINKS: usize = 0x1680;
+    pub const HARD_ERROR_MODE: usize = 0x16B0;
+    pub const GUARANTEED_STACK_BYTES: usize = 0x1748;
+    pub const WAITING_ON_LOADER_LOCK: usize = 0x1760;
+    pub const TLS_EXPANSION_SLOTS: usize = 0x1780;
+    pub const TLS_EXPANSION_SLOT_COUNT: usize = 1024;
+    pub const FLS_DATA: usize = 0x17C8;
+    pub const SAME_TEB_FLAGS: usize = 0x17EE;
+    pub const RESERVED_FOR_CRT: usize = 0x1820;
+    pub const SIZE: usize = 0x1838;
+    /// Bytes OpOS maps for a TEB.
+    pub const MAPPED: usize = 0x2000;
+}
+
+/// Byte offsets in the x64 PEB (OpOS maps one page).
+pub mod peb {
+    pub const BEING_DEBUGGED: usize = 0x002;
+    pub const IMAGE_BASE_ADDRESS: usize = 0x010;
+    pub const LDR: usize = 0x018;
+    pub const PROCESS_PARAMETERS: usize = 0x020;
+    pub const PROCESS_HEAP: usize = 0x030;
+    pub const FAST_PEB_LOCK: usize = 0x038;
+    pub const API_SET_MAP: usize = 0x068;
+    pub const TLS_EXPANSION_COUNTER: usize = 0x070;
+    pub const TLS_BITMAP: usize = 0x078;
+    pub const TLS_BITMAP_BITS: usize = 0x080;
+    pub const NUMBER_OF_PROCESSORS: usize = 0x0B8;
+    pub const NT_GLOBAL_FLAG: usize = 0x0BC;
+    pub const HEAP_SEGMENT_RESERVE: usize = 0x0C8;
+    pub const HEAP_SEGMENT_COMMIT: usize = 0x0D0;
+    pub const NUMBER_OF_HEAPS: usize = 0x0E8;
+    pub const MAXIMUM_NUMBER_OF_HEAPS: usize = 0x0EC;
+    pub const PROCESS_HEAPS: usize = 0x0F0;
+    pub const LOADER_LOCK: usize = 0x110;
+    pub const OS_MAJOR_VERSION: usize = 0x118;
+    pub const OS_MINOR_VERSION: usize = 0x11C;
+    pub const OS_BUILD_NUMBER: usize = 0x120;
+    pub const OS_CSD_VERSION: usize = 0x122;
+    pub const OS_PLATFORM_ID: usize = 0x124;
+    pub const IMAGE_SUBSYSTEM: usize = 0x128;
+    pub const IMAGE_SUBSYSTEM_MAJOR_VERSION: usize = 0x12C;
+    pub const IMAGE_SUBSYSTEM_MINOR_VERSION: usize = 0x130;
+    pub const ACTIVE_PROCESS_AFFINITY_MASK: usize = 0x138;
+    pub const TLS_EXPANSION_BITMAP: usize = 0x238;
+    pub const TLS_EXPANSION_BITMAP_BITS: usize = 0x240;
+    pub const SESSION_ID: usize = 0x2C0;
+    pub const CSD_VERSION: usize = 0x2E8;
+    pub const MINIMUM_STACK_COMMIT: usize = 0x318;
+    pub const SIZE: usize = 0x7C8;
+
+    /// The Windows version OpOS reports: Windows 10 22H2.
+    pub const OS_MAJOR: u32 = 10;
+    pub const OS_MINOR: u32 = 0;
+    pub const OS_BUILD: u16 = 19045;
+    pub const VER_PLATFORM_WIN32_NT: u32 = 2;
+}
+
+/// Byte offsets in RTL_USER_PROCESS_PARAMETERS (x64).
+pub mod params {
+    pub const MAXIMUM_LENGTH: usize = 0x000;
+    pub const LENGTH: usize = 0x004;
+    pub const FLAGS: usize = 0x008;
+    pub const DEBUG_FLAGS: usize = 0x00C;
+    pub const CONSOLE_HANDLE: usize = 0x010;
+    pub const CONSOLE_FLAGS: usize = 0x018;
+    pub const STANDARD_INPUT: usize = 0x020;
+    pub const STANDARD_OUTPUT: usize = 0x028;
+    pub const STANDARD_ERROR: usize = 0x030;
+    /// CURDIR { UNICODE_STRING DosPath; HANDLE Handle; }
+    pub const CURRENT_DIRECTORY: usize = 0x038;
+    pub const CURRENT_DIRECTORY_HANDLE: usize = 0x048;
+    pub const DLL_PATH: usize = 0x050;
+    pub const IMAGE_PATH_NAME: usize = 0x060;
+    pub const COMMAND_LINE: usize = 0x070;
+    pub const ENVIRONMENT: usize = 0x080;
+    pub const STARTING_X: usize = 0x088;
+    pub const STARTING_Y: usize = 0x08C;
+    pub const COUNT_X: usize = 0x090;
+    pub const COUNT_Y: usize = 0x094;
+    pub const COUNT_CHARS_X: usize = 0x098;
+    pub const COUNT_CHARS_Y: usize = 0x09C;
+    pub const FILL_ATTRIBUTE: usize = 0x0A0;
+    pub const WINDOW_FLAGS: usize = 0x0A4;
+    pub const SHOW_WINDOW_FLAGS: usize = 0x0A8;
+    pub const WINDOW_TITLE: usize = 0x0B0;
+    pub const DESKTOP_INFO: usize = 0x0C0;
+    pub const SHELL_INFO: usize = 0x0D0;
+    /// STARTUPINFO.cbReserved2/lpReserved2 travel here (the C runtimes pass
+    /// their inherited file descriptors this way).
+    pub const RUNTIME_DATA: usize = 0x0E0;
+    pub const CURRENT_DIRECTORIES: usize = 0x0F0;
+    pub const ENVIRONMENT_SIZE: usize = 0x3F0;
+    pub const ENVIRONMENT_VERSION: usize = 0x3F8;
+    pub const SIZE: usize = 0x440;
+
+    /// The block holds absolute pointers (else offsets from its start).
+    pub const FLAG_NORMALIZED: u32 = 0x01;
+}
+
+/// The x64 CONTEXT record (0x4D0 bytes, 16-byte aligned).
+pub mod context {
+    pub const P1_HOME: usize = 0x00;
+    pub const CONTEXT_FLAGS: usize = 0x30;
+    pub const MX_CSR: usize = 0x34;
+    pub const SEG_CS: usize = 0x38;
+    pub const SEG_DS: usize = 0x3A;
+    pub const SEG_ES: usize = 0x3C;
+    pub const SEG_FS: usize = 0x3E;
+    pub const SEG_GS: usize = 0x40;
+    pub const SEG_SS: usize = 0x42;
+    pub const EFLAGS: usize = 0x44;
+    pub const DR0: usize = 0x48;
+    pub const DR7: usize = 0x70;
+    pub const RAX: usize = 0x78;
+    pub const RCX: usize = 0x80;
+    pub const RDX: usize = 0x88;
+    pub const RBX: usize = 0x90;
+    pub const RSP: usize = 0x98;
+    pub const RBP: usize = 0xA0;
+    pub const RSI: usize = 0xA8;
+    pub const RDI: usize = 0xB0;
+    pub const R8: usize = 0xB8;
+    pub const R9: usize = 0xC0;
+    pub const R10: usize = 0xC8;
+    pub const R11: usize = 0xD0;
+    pub const R12: usize = 0xD8;
+    pub const R13: usize = 0xE0;
+    pub const R14: usize = 0xE8;
+    pub const R15: usize = 0xF0;
+    pub const RIP: usize = 0xF8;
+    /// XMM_SAVE_AREA32 (the FXSAVE layout, 512 bytes).
+    pub const FLT_SAVE: usize = 0x100;
+    pub const XMM0: usize = 0x1A0;
+    pub const VECTOR_REGISTER: usize = 0x300;
+    pub const VECTOR_CONTROL: usize = 0x4A0;
+    pub const DEBUG_CONTROL: usize = 0x4A8;
+    pub const SIZE: usize = 0x4D0;
+
+    pub const CONTEXT_AMD64: u32 = 0x0010_0000;
+    pub const CONTEXT_CONTROL: u32 = CONTEXT_AMD64 | 0x01;
+    pub const CONTEXT_INTEGER: u32 = CONTEXT_AMD64 | 0x02;
+    pub const CONTEXT_SEGMENTS: u32 = CONTEXT_AMD64 | 0x04;
+    pub const CONTEXT_FLOATING_POINT: u32 = CONTEXT_AMD64 | 0x08;
+    pub const CONTEXT_DEBUG_REGISTERS: u32 = CONTEXT_AMD64 | 0x10;
+    pub const CONTEXT_FULL: u32 = CONTEXT_CONTROL | CONTEXT_INTEGER | CONTEXT_FLOATING_POINT;
+    pub const CONTEXT_ALL: u32 = CONTEXT_FULL | CONTEXT_SEGMENTS | CONTEXT_DEBUG_REGISTERS;
+}
+
+/// EXCEPTION_RECORD (x64, 0x98 bytes) and the dispatcher frame.
+pub mod exception {
+    pub const CODE: usize = 0x00;
+    pub const FLAGS: usize = 0x04;
+    pub const RECORD: usize = 0x08;
+    pub const ADDRESS: usize = 0x10;
+    pub const NUMBER_PARAMETERS: usize = 0x18;
+    pub const INFORMATION: usize = 0x20;
+    pub const MAXIMUM_PARAMETERS: usize = 15;
+    pub const SIZE: usize = 0x98;
+
+    pub const NONCONTINUABLE: u32 = 0x01;
+    pub const UNWINDING: u32 = 0x02;
+    pub const EXIT_UNWIND: u32 = 0x04;
+    pub const STACK_INVALID: u32 = 0x08;
+    pub const NESTED_CALL: u32 = 0x10;
+    pub const TARGET_UNWIND: u32 = 0x20;
+    pub const COLLIDED_UNWIND: u32 = 0x40;
+
+    /// What the kernel pushes on the user stack before entering
+    /// `KiUserExceptionDispatcher` (offsets from the new rsp, which is
+    /// 16-byte aligned): CONTEXT, EXCEPTION_RECORD, machine frame.
+    pub const FRAME_CONTEXT: usize = 0x000;
+    pub const FRAME_RECORD: usize = 0x4F0;
+    /// MACHINE_FRAME { rip, cs, rflags, rsp, ss } (what UWOP_PUSH_MACHFRAME
+    /// unwinds).
+    pub const FRAME_MACHINE: usize = 0x590;
+    pub const FRAME_SIZE: usize = 0x5C0;
+}
+
+/// Console IOCTLs (`NtDeviceIoControlFile` on a console handle). Each takes
+/// and returns the fixed structures documented at its code; strings are
+/// UTF-16. Codes are OpOS's own (FILE_DEVICE_CONSOLE = 0x50, method
+/// neither, any access).
+pub mod console {
+    const fn code(function: u32) -> u32 {
+        (0x50 << 16) | (function << 2) | 3
+    }
+    /// out: u32 mode.
+    pub const GET_MODE: u32 = code(1);
+    /// in: u32 mode.
+    pub const SET_MODE: u32 = code(2);
+    /// in: UTF-16 text. out: u32 characters written.
+    pub const WRITE_CONSOLE_W: u32 = code(3);
+    /// in: [`ReadControl`]. out: UTF-16 text (length = output length).
+    pub const READ_CONSOLE_W: u32 = code(4);
+    /// out: [`ScreenBufferInfo`].
+    pub const GET_SCREEN_BUFFER_INFO: u32 = code(5);
+    /// in: u16 attribute.
+    pub const SET_TEXT_ATTRIBUTE: u32 = code(6);
+    /// in: [`Coord`].
+    pub const SET_CURSOR_POSITION: u32 = code(7);
+    /// out: [`CursorInfo`].
+    pub const GET_CURSOR_INFO: u32 = code(8);
+    /// in: [`CursorInfo`].
+    pub const SET_CURSOR_INFO: u32 = code(9);
+    /// in: [`FillRequest`] (character fill). out: u32 cells written.
+    pub const FILL_OUTPUT_CHARACTER: u32 = code(10);
+    /// in: [`FillRequest`] (attribute fill). out: u32 cells written.
+    pub const FILL_OUTPUT_ATTRIBUTE: u32 = code(11);
+    /// in: [`OutputRegion`] then CHAR_INFO cells. out: [`SmallRect`] written.
+    pub const WRITE_OUTPUT: u32 = code(12);
+    /// in: [`OutputRegion`]. out: [`SmallRect`] read, then CHAR_INFO cells.
+    pub const READ_OUTPUT: u32 = code(13);
+    /// in: [`ScrollRequest`].
+    pub const SCROLL: u32 = code(14);
+    /// in: u32 flags (1 = remove). out: INPUT_RECORDs (20 bytes each).
+    pub const READ_INPUT: u32 = code(15);
+    /// out: u32 pending input events.
+    pub const GET_NUMBER_OF_INPUT_EVENTS: u32 = code(16);
+    pub const FLUSH_INPUT: u32 = code(17);
+    /// in: UTF-16 title.
+    pub const SET_TITLE: u32 = code(18);
+    /// out: UTF-16 title.
+    pub const GET_TITLE: u32 = code(19);
+    /// out: u32 code page. in for SET: u32 code page.
+    pub const GET_INPUT_CP: u32 = code(20);
+    pub const SET_INPUT_CP: u32 = code(21);
+    pub const GET_OUTPUT_CP: u32 = code(22);
+    pub const SET_OUTPUT_CP: u32 = code(23);
+    /// in: u64 address of the process's control routine (kernel32's
+    /// `CtrlRoutine(u32 event)`), started in a new thread on Ctrl+C.
+    pub const SET_CTRL_ROUTINE: u32 = code(24);
+    /// in: [`Coord`] new screen buffer size.
+    pub const SET_SCREEN_BUFFER_SIZE: u32 = code(25);
+    /// in: INPUT_RECORDs. out: u32 written.
+    pub const WRITE_INPUT: u32 = code(26);
+    /// in: u32 event (CTRL_C_EVENT 0, CTRL_BREAK_EVENT 1), u64 process
+    /// group (0 = every process on the console).
+    pub const GENERATE_CTRL_EVENT: u32 = code(27);
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct Coord {
+        pub x: i16,
+        pub y: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct SmallRect {
+        pub left: i16,
+        pub top: i16,
+        pub right: i16,
+        pub bottom: i16,
+    }
+
+    /// CONSOLE_SCREEN_BUFFER_INFO.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ScreenBufferInfo {
+        pub size: Coord,
+        pub cursor: Coord,
+        pub attributes: u16,
+        pub window: SmallRect,
+        pub maximum_window_size: Coord,
+    }
+
+    /// CONSOLE_CURSOR_INFO.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct CursorInfo {
+        pub size: u32,
+        pub visible: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct FillRequest {
+        /// The character (UTF-16) or attribute.
+        pub value: u16,
+        pub _pad: u16,
+        pub length: u32,
+        pub start: Coord,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct OutputRegion {
+        pub buffer_size: Coord,
+        pub buffer_coord: Coord,
+        pub region: SmallRect,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ScrollRequest {
+        pub scroll: SmallRect,
+        pub has_clip: u32,
+        pub clip: SmallRect,
+        pub destination: Coord,
+        /// CHAR_INFO fill: character and attribute.
+        pub fill_char: u16,
+        pub fill_attr: u16,
+    }
+
+    /// READ_CONSOLE_W control (CONSOLE_READCONSOLE_CONTROL).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ReadControl {
+        pub length: u32,
+        pub initial_chars: u32,
+        pub ctrl_wakeup_mask: u32,
+        pub control_key_state: u32,
+    }
+}
+
+/// Preferred bases of the system DLLs (each gets a 256 MiB slot).
+pub mod dll {
+    pub const NTDLL: u64 = 0x7FFA_0000_0000;
+    pub const KERNEL32: u64 = 0x7FFA_1000_0000;
+    pub const ADVAPI32: u64 = 0x7FFA_2000_0000;
+    pub const MSVCRT: u64 = 0x7FFA_3000_0000;
+    pub const UCRTBASE: u64 = 0x7FFA_4000_0000;
+    pub const VCRUNTIME140: u64 = 0x7FFA_5000_0000;
+    pub const VCRUNTIME140_1: u64 = 0x7FFA_6000_0000;
+
+    /// The system DLLs, by file name (lower case), as packed in the initrd.
+    pub const KNOWN: &[(&str, u64)] = &[
+        ("ntdll.dll", NTDLL),
+        ("kernel32.dll", KERNEL32),
+        ("advapi32.dll", ADVAPI32),
+        ("msvcrt.dll", MSVCRT),
+        ("ucrtbase.dll", UCRTBASE),
+        ("vcruntime140.dll", VCRUNTIME140),
+        ("vcruntime140_1.dll", VCRUNTIME140_1),
+    ];
+}
+
+/// NTSTATUS values used across the interface (the kernel and DLLs have
+/// fuller tables).
+pub mod status {
+    pub const SUCCESS: i32 = 0;
+    pub const WAIT_0: i32 = 0;
+    pub const ABANDONED_WAIT_0: i32 = 0x80;
+    pub const ALERTED: i32 = 0x101;
+    pub const TIMEOUT: i32 = 0x102;
+    pub const PENDING: i32 = 0x103;
+    pub const IMAGE_NOT_AT_BASE: i32 = 0x4000_0003;
+    pub const NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+    pub const ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
+    pub const STACK_BUFFER_OVERRUN: i32 = 0xC000_0409u32 as i32;
+    pub const ASSERTION_FAILURE: i32 = 0xC000_0420u32 as i32;
+}

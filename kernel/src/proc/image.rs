@@ -1,16 +1,23 @@
-//! Executable images (PE32+) and their shared page templates.
+//! Executable images (PE32+ programs and DLLs) and their shared page
+//! templates.
 //!
-//! An image is laid out once, at its preferred base, into a template: one
-//! frame per page with the headers and sections copied in and the rest
-//! zeroed. Every process running the image maps these frames read-only and
-//! gets a private copy of a page only when it writes to it.
+//! An image is laid out once, at the base it will be mapped at, into a
+//! template: one frame per page with the headers and sections copied in,
+//! base relocations applied if that base is not the image's preferred one,
+//! and the rest zeroed. Every process that maps the image at that base maps
+//! these frames read-only and gets a private copy of a page only when it
+//! writes to it.
 //!
-//! Supported for now: x86-64 PE32+ executables with 4 KiB section
-//! alignment and no imports (DLL loading and imports arrive in Phase 4).
+//! Boot programs and the system DLLs come from the initrd and their
+//! templates are cached for the kernel's lifetime. An image read from a
+//! disk keeps its file open, without write sharing, for as long as any
+//! template of it exists: a running program's files cannot be overwritten,
+//! as on Windows.
 //!
-//! A program on disk is never read whole: the headers (at most 64 KiB)
-//! come into a small buffer and each section is read straight into its
-//! template frames, which count against the user memory budget.
+//! A file is never read whole: the headers (at most 64 KiB) come into a
+//! small buffer and each section is read straight into its template
+//! frames, which count against the user memory budget. All parsing is
+//! bounds-checked (opos_rtl::pe); a damaged image is refused, never trusted.
 
 use crate::initrd;
 use crate::mm::aspace::{USER_BASE, USER_LIMIT, prot};
@@ -21,20 +28,34 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use opos_rtl::pe::{self, ImageMem, PeError};
 
 const MAX_IMAGE: u64 = 256 << 20;
-const SCN_EXECUTE: u32 = 0x2000_0000;
-const SCN_READ: u32 = 0x4000_0000;
-const SCN_WRITE: u32 = 0x8000_0000;
+/// IMAGE_FILE_RELOCS_STRIPPED: the image can only run at its preferred base.
+const RELOCS_STRIPPED: u16 = 0x0001;
 
 pub struct Image {
     pub name: String,
+    /// Where this template is laid out (and must be mapped).
     pub base: u64,
+    /// The base the image asks for.
+    pub preferred: u64,
     pub size: u64,
+    /// Entry point address (0 for a DLL without one).
     pub entry: u64,
+    pub is_dll: bool,
+    /// The image imports from other DLLs (needs ntdll's loader).
+    pub imports: bool,
+    pub subsystem: u16,
+    pub subsystem_version: (u16, u16),
     pub stack_reserve: u64,
+    pub stack_commit: u64,
+    pub heap_reserve: u64,
+    pub heap_commit: u64,
     frames: Vec<u64>,
     prots: Vec<u32>,
+    /// Keeps a disk image's file open (no write sharing) while in use.
+    file: Option<Arc<crate::fs::File>>,
 }
 
 impl Image {
@@ -46,6 +67,74 @@ impl Image {
     pub fn prots(&self) -> &[u32] {
         &self.prots
     }
+
+    /// The file a disk image was read from (None for initrd images).
+    pub fn file(&self) -> Option<Arc<crate::fs::File>> {
+        self.file.clone()
+    }
+
+    /// The address an export of this image resolves to at `self.base`
+    /// (None if it does not exist or is a forwarder).
+    pub fn export(&self, name: &str) -> Option<u64> {
+        let headers = self.headers().ok()?;
+        let e = pe::exports(self, headers.dir(pe::DIR_EXPORT)).ok()??;
+        match e.by_name(self, name.as_bytes(), 0).ok()?? {
+            pe::Export::Rva(r) => Some(self.base + u64::from(r)),
+            pe::Export::Forward { .. } => None,
+        }
+    }
+
+    fn headers(&self) -> Result<pe::Headers, PeError> {
+        let mut h = [0u8; 4096];
+        self.read(0, &mut h)?;
+        pe::parse_headers(&h)
+    }
+}
+
+impl ImageMem for Image {
+    fn size(&self) -> u32 {
+        self.size as u32
+    }
+
+    fn read(&self, rva: u32, buf: &mut [u8]) -> Result<(), PeError> {
+        let end = u64::from(rva).checked_add(buf.len() as u64).ok_or(PeError::OutOfBounds)?;
+        if end > self.size {
+            return Err(PeError::OutOfBounds);
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let at = u64::from(rva) + done as u64;
+            let page = (at / PAGE_SIZE) as usize;
+            let off = (at % PAGE_SIZE) as usize;
+            let n = (PAGE_SIZE as usize - off).min(buf.len() - done);
+            // SAFETY: template frames are in the direct map; the range was
+            // checked against the image size.
+            let src = unsafe { core::slice::from_raw_parts((HHDM + self.frames[page] + off as u64) as *const u8, n) };
+            buf[done..done + n].copy_from_slice(src);
+            done += n;
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, rva: u32, buf: &[u8]) -> Result<(), PeError> {
+        let end = u64::from(rva).checked_add(buf.len() as u64).ok_or(PeError::OutOfBounds)?;
+        if end > self.size {
+            return Err(PeError::OutOfBounds);
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let at = u64::from(rva) + done as u64;
+            let page = (at / PAGE_SIZE) as usize;
+            let off = (at % PAGE_SIZE) as usize;
+            let n = (PAGE_SIZE as usize - off).min(buf.len() - done);
+            // SAFETY: as in `read`; the template is not mapped anywhere yet
+            // while it is being built.
+            let dst = unsafe { core::slice::from_raw_parts_mut((HHDM + self.frames[page] + off as u64) as *mut u8, n) };
+            dst.copy_from_slice(&buf[done..done + n]);
+            done += n;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Image {
@@ -56,6 +145,7 @@ impl Drop for Image {
     }
 }
 
+/// Initrd image templates, by (name, base).
 static CACHE: SpinLock<Vec<Arc<Image>>> = SpinLock::new(Vec::new());
 
 /// Bytes of an image file, read on demand.
@@ -102,29 +192,63 @@ impl Source for FileSource {
 /// Most header bytes read from an image file.
 const MAX_HEADERS: usize = 64 * 1024;
 
-/// The image for program `name`: a boot program (loaded from the initrd
-/// once and cached), or a path `X:\dir\file.exe` (read from the file
-/// system each time, since the file may change).
+/// The program image for `name`: a boot program from the initrd (cached),
+/// or a path `X:\dir\file.exe` read from its volume. DLLs are refused:
+/// they cannot be started as programs.
 pub fn get(name: &str) -> Result<Arc<Image>, NtStatus> {
-    if name.contains(['\\', ':']) {
+    let image = if name.contains(['\\', ':']) {
         let (vol, rel) = crate::fs::parse_dos_path(name).ok_or(OBJECT_PATH_NOT_FOUND)?;
-        // Read and execute access; others may read or delete it meanwhile.
-        let access = crate::fs::Access { rights: crate::fs::READ_DATA | crate::fs::EXECUTE, share: crate::fs::SHARE_READ | crate::fs::SHARE_DELETE, nt: true, max_allowed: false };
-        let (file, _) = crate::fs::open_as(&vol, &rel, crate::fs::Disposition::Open, Some(false), false, access).map_err(crate::syscall::file_status)?;
-        let size = file.info().map_err(crate::syscall::file_status)?.size;
-        return Ok(Arc::new(build(name, &FileSource { file, size })?));
+        open_file_image(&vol, &rel, name, None)?
+    } else {
+        initrd_image(name, None)?
+    };
+    if image.is_dll {
+        return Err(reject(name, "a DLL cannot be started as a program"));
     }
-    if let Some(i) = CACHE.lock().iter().find(|i| i.name.eq_ignore_ascii_case(name)) {
+    Ok(image)
+}
+
+/// An image file on a volume, laid out at `base` (None = its preferred
+/// base). The file stays open, readable and deletable by others but not
+/// writable, while the template lives.
+pub fn open_file_image(vol: &Arc<crate::fs::Volume>, rel: &str, name: &str, base: Option<u64>) -> Result<Arc<Image>, NtStatus> {
+    let access = crate::fs::Access { rights: crate::fs::READ_DATA | crate::fs::EXECUTE, share: crate::fs::SHARE_READ | crate::fs::SHARE_DELETE, nt: true, max_allowed: false };
+    let (file, _) = crate::fs::open_as(vol, rel, crate::fs::Disposition::Open, Some(false), false, access).map_err(crate::syscall::file_status)?;
+    from_file(file, name, base)
+}
+
+/// The image of an open file (for NtCreateSection with SEC_IMAGE).
+pub fn from_file(file: Arc<crate::fs::File>, name: &str, base: Option<u64>) -> Result<Arc<Image>, NtStatus> {
+    let size = file.info().map_err(crate::syscall::file_status)?.size;
+    let src = FileSource { file: file.clone(), size };
+    let mut image = build(name, &src, base)?;
+    image.file = Some(file);
+    Ok(Arc::new(image))
+}
+
+/// An initrd image (boot program or system DLL), laid out at `base` (None
+/// = its preferred base). Templates are cached by name and base.
+pub fn initrd_image(name: &str, base: Option<u64>) -> Result<Arc<Image>, NtStatus> {
+    let matches = |i: &Arc<Image>| i.name.eq_ignore_ascii_case(name) && base.is_none_or(|b| b == i.base);
+    if let Some(i) = CACHE.lock().iter().find(|i| matches(i)) {
         return Ok(i.clone());
     }
     let file = initrd::find(name).ok_or(OBJECT_NAME_NOT_FOUND)?;
-    let image = Arc::new(build(file.name, file.data)?);
+    let image = Arc::new(build(file.name, file.data, base)?);
     let mut cache = CACHE.lock();
-    if let Some(i) = cache.iter().find(|i| i.name.eq_ignore_ascii_case(name)) {
+    if let Some(i) = cache.iter().find(|i| matches(i)) {
         return Ok(i.clone()); // another CPU won the race
     }
     cache.push(image.clone());
     Ok(image)
+}
+
+/// A system DLL ("known DLL") from the initrd, at its preferred base.
+pub fn known_dll(name: &str) -> Result<Arc<Image>, NtStatus> {
+    if !opos_winabi::dll::KNOWN.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        return Err(OBJECT_NAME_NOT_FOUND);
+    }
+    initrd_image(name, None)
 }
 
 /// Number of cached image templates.
@@ -132,21 +256,13 @@ pub fn cached() -> usize {
     CACHE.lock().len()
 }
 
-/// Validates `data` as a loadable image without caching it (tests).
+/// Validates `data` as a startable program without caching it (tests).
 pub fn check(name: &str, data: &[u8]) -> Result<(), NtStatus> {
-    build(name, data).map(drop)
-}
-
-fn u16_at(d: &[u8], o: usize) -> Result<u16, NtStatus> {
-    Ok(u16::from_le_bytes(d.get(o..o + 2).ok_or(INVALID_IMAGE_FORMAT)?.try_into().unwrap()))
-}
-
-fn u32_at(d: &[u8], o: usize) -> Result<u32, NtStatus> {
-    Ok(u32::from_le_bytes(d.get(o..o + 4).ok_or(INVALID_IMAGE_FORMAT)?.try_into().unwrap()))
-}
-
-fn u64_at(d: &[u8], o: usize) -> Result<u64, NtStatus> {
-    Ok(u64::from_le_bytes(d.get(o..o + 8).ok_or(INVALID_IMAGE_FORMAT)?.try_into().unwrap()))
+    let image = build(name, data, None)?;
+    if image.is_dll {
+        return Err(reject(name, "a DLL cannot be started as a program"));
+    }
+    Ok(())
 }
 
 fn reject(name: &str, why: &str) -> NtStatus {
@@ -154,50 +270,41 @@ fn reject(name: &str, why: &str) -> NtStatus {
     INVALID_IMAGE_FORMAT
 }
 
-/// Parses the image in `src` and lays it out into a fresh template.
-fn build(name: &str, src: &(impl Source + ?Sized)) -> Result<Image, NtStatus> {
+fn pe_error(name: &str, e: PeError) -> NtStatus {
+    match e {
+        PeError::BadFormat(why) => reject(name, why),
+        PeError::OutOfBounds => reject(name, "a table points outside the image"),
+    }
+}
+
+/// Parses the image in `src` and lays it out into a fresh template at
+/// `base` (None = the preferred base).
+fn build(name: &str, src: &(impl Source + ?Sized), base: Option<u64>) -> Result<Image, NtStatus> {
     let mut d = vec![0u8; src.len().min(MAX_HEADERS as u64) as usize];
     src.read_at(0, &mut d)?;
-    let d = &d[..];
-    if d.len() < 64 || &d[..2] != b"MZ" {
-        return Err(reject(name, "not an MZ/PE file"));
-    }
-    let pe = u32_at(d, 0x3C)? as usize;
-    if d.get(pe..pe + 4) != Some(b"PE\0\0".as_slice()) {
-        return Err(reject(name, "no PE signature"));
-    }
-    let coff = pe + 4;
-    if u16_at(d, coff)? != 0x8664 {
-        return Err(reject(name, "not an x86-64 image"));
-    }
-    let sections = u16_at(d, coff + 2)? as usize;
-    let opt_size = u16_at(d, coff + 16)? as usize;
-    let characteristics = u16_at(d, coff + 18)?;
-    if characteristics & 0x0002 == 0 || characteristics & 0x2000 != 0 {
-        return Err(reject(name, "not an executable (DLLs come with Phase 4)"));
-    }
-    let opt = coff + 20;
-    if u16_at(d, opt)? != 0x20B {
-        return Err(reject(name, "not PE32+"));
-    }
-    let entry_rva = u64::from(u32_at(d, opt + 16)?);
-    let base = u64_at(d, opt + 24)?;
-    let section_align = u32_at(d, opt + 32)?;
-    let size = u64::from(u32_at(d, opt + 56)?);
-    let headers = u32_at(d, opt + 60)? as usize;
-    let stack_reserve = u64_at(d, opt + 72)?;
-    let data_dirs = u32_at(d, opt + 108)? as usize;
-    if section_align as u64 != PAGE_SIZE {
+    let h = pe::parse_headers(&d).map_err(|e| pe_error(name, e))?;
+    let preferred = h.image_base;
+    let base = base.unwrap_or(preferred);
+    let size = u64::from(h.size_of_image);
+    let headers = h.size_of_headers as usize;
+    if u64::from(h.section_alignment) != PAGE_SIZE {
         return Err(reject(name, "section alignment is not 4 KiB"));
     }
-    if size == 0 || size > MAX_IMAGE || base % 0x1_0000 != 0 || base < USER_BASE || base.checked_add(size).is_none_or(|e| e > USER_LIMIT) {
+    if size > MAX_IMAGE || base % 0x1_0000 != 0 || base < USER_BASE || base.checked_add(size).is_none_or(|e| e > USER_LIMIT) {
         return Err(reject(name, "bad image base or size"));
     }
-    if headers > d.len() || headers as u64 > size || opt_size < 112 + 8 * data_dirs.min(16) {
+    if preferred % 0x1_0000 != 0 {
+        return Err(reject(name, "preferred base not 64 KiB aligned"));
+    }
+    if headers > d.len() || headers as u64 > size || h.section_table.checked_add(40 * h.sections).is_none_or(|e| e > d.len()) {
         return Err(reject(name, "bad headers (or more than 64 KiB of them)"));
     }
-    if data_dirs > 1 && u32_at(d, opt + 112 + 8 + 4)? != 0 {
-        return Err(reject(name, "imports DLLs (supported from Phase 4)"));
+    let moved = base != preferred;
+    // An image without a relocation table that does not say its
+    // relocations were stripped has nothing to fix: it moves as it is (as
+    // on Windows; MSVC leaves the table out of a DLL that needs none).
+    if moved && h.characteristics & RELOCS_STRIPPED != 0 {
+        return Err(reject(name, "cannot be moved from its preferred base (relocations stripped)"));
     }
 
     let pages = size.div_ceil(PAGE_SIZE) as usize;
@@ -223,11 +330,20 @@ fn build(name: &str, src: &(impl Source + ?Sized)) -> Result<Image, NtStatus> {
     let mut image = Image {
         name: String::from(name),
         base,
+        preferred,
         size: pages as u64 * PAGE_SIZE,
-        entry: base + entry_rva,
-        stack_reserve: if stack_reserve == 0 { 1 << 20 } else { stack_reserve },
+        entry: if h.entry_rva == 0 { 0 } else { base + u64::from(h.entry_rva) },
+        is_dll: h.is_dll(),
+        imports: h.dir(pe::DIR_IMPORT).1 != 0,
+        subsystem: h.subsystem,
+        subsystem_version: (h.major_subsystem_version, h.minor_subsystem_version),
+        stack_reserve: if h.stack_reserve == 0 { 1 << 20 } else { h.stack_reserve },
+        stack_commit: h.stack_commit,
+        heap_reserve: h.heap_reserve,
+        heap_commit: h.heap_commit,
         prots,
         frames,
+        file: None,
     };
     // From here on, dropping `image` returns the frames. Bytes go straight
     // from the source into the template, a page at a time.
@@ -253,18 +369,13 @@ fn build(name: &str, src: &(impl Source + ?Sized)) -> Result<Image, NtStatus> {
     for p in 0..(headers as u64).div_ceil(PAGE_SIZE) as usize {
         image.prots[p] = prot::READONLY;
     }
-    let table = opt + opt_size;
     // Sections must follow each other in memory without overlapping (as
     // Windows requires), so no part of the image is read twice.
     let mut next_va = (headers as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-    for i in 0..sections {
-        let s = table + i * 40;
-        let vsize = u64::from(u32_at(d, s + 8)?);
-        let va = u64::from(u32_at(d, s + 12)?);
-        let raw_size = u32_at(d, s + 16)? as usize;
-        let raw_ptr = u32_at(d, s + 20)? as usize;
-        let ch = u32_at(d, s + 36)?;
-        let span = if vsize == 0 { raw_size as u64 } else { vsize };
+    for i in 0..h.sections {
+        let s = pe::section(&d, &h, i).map_err(|e| pe_error(name, e))?;
+        let va = u64::from(s.rva);
+        let span = u64::from(s.span());
         if va % PAGE_SIZE != 0 || va.checked_add(span).is_none_or(|e| e > image.size) {
             return Err(reject(name, "section outside the image"));
         }
@@ -272,12 +383,13 @@ fn build(name: &str, src: &(impl Source + ?Sized)) -> Result<Image, NtStatus> {
             return Err(reject(name, "sections out of order or overlapping"));
         }
         next_va = (va + span).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        let copy = raw_size.min(span as usize);
-        if (raw_ptr as u64).checked_add(copy as u64).is_none_or(|e| e > src.len()) {
+        let copy = (s.raw_size as usize).min(span as usize);
+        if u64::from(s.raw_offset).checked_add(copy as u64).is_none_or(|e| e > src.len()) {
             return Err(reject(name, "section data outside the file"));
         }
-        fill(&image, va, raw_ptr as u64, copy)?;
-        let p = match (ch & SCN_EXECUTE != 0, ch & SCN_WRITE != 0, ch & SCN_READ != 0) {
+        fill(&image, va, u64::from(s.raw_offset), copy)?;
+        let ch = s.characteristics;
+        let p = match (ch & pe::SCN_EXECUTE != 0, ch & pe::SCN_WRITE != 0, ch & pe::SCN_READ != 0) {
             (true, true, _) => prot::EXECUTE_READWRITE,
             (true, false, _) => prot::EXECUTE_READ,
             (false, true, _) => prot::READWRITE,
@@ -288,8 +400,12 @@ fn build(name: &str, src: &(impl Source + ?Sized)) -> Result<Image, NtStatus> {
             image.prots[page as usize] = p;
         }
     }
-    let entry_page = (entry_rva / PAGE_SIZE) as usize;
-    if entry_rva >= image.size || image.prots[entry_page] < prot::EXECUTE {
+    if moved {
+        pe::relocate(&mut image, h.dir(pe::DIR_BASERELOC), base.wrapping_sub(preferred)).map_err(|e| pe_error(name, e))?;
+    }
+    let entry_rva = u64::from(h.entry_rva);
+    let entry_ok = entry_rva < image.size && image.prots[(entry_rva / PAGE_SIZE) as usize] >= prot::EXECUTE;
+    if !(entry_ok || image.is_dll && entry_rva == 0) {
         return Err(reject(name, "entry point is not in executable code"));
     }
     Ok(image)

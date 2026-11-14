@@ -143,6 +143,11 @@ pub fn init_wall_clock() -> Option<(i64, u32, u32, u32, u32, u32)> {
     Some(t)
 }
 
+/// When the system started (a UTC FILETIME).
+pub fn boot_filetime() -> u64 {
+    BOOT_FILETIME.load(Ordering::Relaxed)
+}
+
 /// The current time as a FILETIME.
 pub fn now_filetime() -> u64 {
     BOOT_FILETIME.load(Ordering::Relaxed) + ticks_to_ns(rdtsc()) / 100

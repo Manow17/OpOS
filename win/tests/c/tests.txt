@@ -1,0 +1,6 @@
+# Command-line arguments of the C test programs: `program: arguments`.
+# Programs not listed get none. The runner passes each line unchanged, so
+# the arguments exercise the runtimes' splitting rules (msvcrt and UCRT
+# differ on "" inside quotes: each build is compared with itself on
+# Windows).
+args: one "two words" three\\ "quote \"inside\"" back\\\"slash "" "a""b" x"y z"w trailing\ 	tab

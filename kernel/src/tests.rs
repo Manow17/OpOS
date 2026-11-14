@@ -10,7 +10,7 @@ use crate::console::{self, Surface};
 use crate::drivers::ps2;
 use crate::mm::{HHDM, PAGE_SIZE, heap, kstack, pmm, vmm};
 use crate::sched::{self, Mutex, Semaphore, bench};
-use crate::{acpi, boot, font, fwcfg, percpu, probe, shell, smp, sync::SpinLock, time};
+use crate::{acpi, boot, font, fwcfg, percpu, probe, registry, shell, smp, sync::SpinLock, time};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -22,6 +22,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use opos_bootinfo::MemoryKind;
 
 type TestResult = Result<(), String>;
+
+mod objects;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -127,8 +129,23 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("file_throughput", file_throughput),
     ("user_file_syscalls", user_file_syscalls),
     ("programs_run_from_disk", programs_run_from_disk),
+    ("disk_program_released_while_volume_busy", disk_program_released_while_volume_busy),
+    ("windows_program_with_imports_runs", windows_program_with_imports_runs),
     ("fat_alias_paths_are_bounded", fat_alias_paths_are_bounded),
     ("overlapping_partitions_are_not_mounted", overlapping_partitions_are_not_mounted),
+    // Phase 4: registry.
+    ("registry_keys_values_and_handles", registry_keys_values_and_handles),
+    ("registry_hive_file_saved_and_loaded", registry_hive_file_saved_and_loaded),
+    // Phase 4: synchronisation objects, pipes, console input.
+    ("events_semaphores_and_mutants", objects::events_semaphores_and_mutants),
+    ("wait_all_is_atomic", objects::wait_all_is_atomic),
+    ("mutant_abandonment", objects::mutant_abandonment),
+    ("timers_expire_and_repeat", objects::timers_expire_and_repeat),
+    ("waits_time_out_cleanly", objects::waits_time_out_cleanly),
+    ("named_objects_share_a_namespace", objects::named_objects_share_a_namespace),
+    ("pipes_block_and_end", objects::pipes_block_and_end),
+    ("process_and_thread_objects_signal", objects::process_and_thread_objects_signal),
+    ("console_input_modes", objects::console_input_modes),
 ];
 
 pub fn run_all() -> ! {
@@ -1016,6 +1033,16 @@ fn run_user(name: &str, arg: u64, timeout_ms: u64) -> Result<nt::NtStatus, Strin
     })
 }
 
+fn windows_program_with_imports_runs() -> TestResult {
+    // w32hello.exe imports kernel32 (which imports ntdll): the kernel maps
+    // ntdll, ntdll's loader maps kernel32 from its known-DLL section, links
+    // both import tables and runs the program, which checks module lookup,
+    // GetProcAddress and the heap and exits with 42.
+    let status = run_user("w32hello.exe", 0, 20_000)?;
+    check!(status == 42, "w32hello.exe exited with {:#x} ({})", status as u32, nt::name(status));
+    Ok(())
+}
+
 fn cpu_hardening_enabled() -> TestResult {
     let f = cpu::features();
     let cr4 = cpu::read_cr4();
@@ -1341,13 +1368,15 @@ fn kill_reaches_waiting_threads() -> TestResult {
 
 fn exit_status_never_still_active() -> TestResult {
     // Deterministic: terminate() pauses between deciding it is first and
-    // storing its status, while hello.exe exits on its own.
+    // storing its status, while hello.exe exits on its own. hello.exe only
+    // starts once terminate() has decided (it ends through terminate() too,
+    // so starting it earlier lets it win the race and exit with 0).
     // A separate thread waits for the exit and reports the status it sees
     // the moment the process is gone.
     proc::set_test_terminate_hold(30_000);
     let held = (|| {
         for i in 0..3 {
-            let p = proc::spawn("hello.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+            let (p, first) = proc::spawn_suspended("hello.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
             let seen = Arc::new(AtomicU64::new(u64::MAX));
             let waiter = {
                 let (p, seen) = (p.clone(), seen.clone());
@@ -1357,8 +1386,19 @@ fn exit_status_never_still_active() -> TestResult {
                     }
                 })
             };
-            proc::terminate(&p, 0x66);
+            let killer = {
+                let p = p.clone();
+                sched::spawn("terminator", move || proc::terminate(&p, 0x66))
+            };
+            let end = cpu::rdtsc() + time::us_to_ticks(5_000_000);
+            while !p.is_terminating() && cpu::rdtsc() < end {
+                core::hint::spin_loop();
+            }
+            let decided = p.is_terminating();
+            proc::resume_new_thread(first);
+            killer.join();
             waiter.join();
+            check!(decided, "held run {i}: terminate() did not start");
             let seen = seen.load(Ordering::SeqCst);
             check!(seen == 0x66, "held run {i}: a waiter saw exit status {seen:#x}, not the first termination's 0x66");
             check!(p.exit_status() == 0x66, "held run {i}: the exit status changed after the exit");
@@ -1796,6 +1836,40 @@ fn programs_run_from_disk() -> TestResult {
     Ok(())
 }
 
+fn disk_program_released_while_volume_busy() -> TestResult {
+    // A program's image keeps its file open, so releasing the last thread
+    // of a program started from a disk closes a file, which takes the
+    // volume's lock. Here nothing else holds the process and the volume is
+    // busy when the thread dies: the scheduler must not do that release
+    // itself (it once tried to sleep there and the kernel panicked).
+    let v = opfs_volumes().into_iter().next().ok_or("no OpFS volume")?;
+    let l = v.letter.ok_or("the OpFS volume has no letter")?;
+    let path = format!(r"{l}:\Programs\Hello From Disk.exe"); // from programs_run_from_disk
+    let p = proc::spawn(&path, 0).map_err(|e| format!("spawn {path}: {}", nt::name(e)))?;
+    let weak = Arc::downgrade(&p);
+    let busy = v.fs.lock();
+    drop(p);
+    let end = cpu::rdtsc() + time::us_to_ticks(10_000_000);
+    while weak.strong_count() > 0 && cpu::rdtsc() < end {
+        sched::sleep_ms(1);
+    }
+    let exited = weak.strong_count() == 0;
+    sched::sleep_ms(20);
+    drop(busy);
+    check!(exited, "the program did not exit");
+    // Once its image is gone the file can be opened for writing again.
+    let write = vfs::Access { rights: vfs::WRITE_DATA, share: vfs::SHARE_ALL, nt: true, max_allowed: false };
+    let end = cpu::rdtsc() + time::us_to_ticks(2_000_000);
+    loop {
+        match vfs::open_as(&v, r"\Programs\Hello From Disk.exe", Disposition::Open, Some(false), false, write) {
+            Ok(_) => break,
+            Err(_) if cpu::rdtsc() < end => sched::sleep_ms(1),
+            Err(e) => return Err(format!("the program's image was not released: {e:?}")),
+        }
+    }
+    Ok(())
+}
+
 fn fat_alias_paths_are_bounded() -> TestResult {
     // Directories with 255-character names, each reached by its 8.3 alias:
     // the typed path stays short, the stored one grows 256 units a level
@@ -1883,8 +1957,9 @@ fn malformed_images_rejected() -> TestResult {
     m[opt + 16..opt + 20].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
     cases.push(("entry outside", m));
     let mut m = good.to_vec();
-    m[opt + 124..opt + 128].copy_from_slice(&0x40u32.to_le_bytes()); // import directory size (entry 1, second u32)
-    cases.push(("imports", m));
+    let sections = opt + 240; // the section table follows 16 data directories
+    m[sections + 12..sections + 16].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
+    cases.push(("section outside the image", m));
     for (what, data) in cases {
         check!(proc::image::check("bad.exe", &data).is_err(), "{what} image accepted");
     }
@@ -1905,5 +1980,134 @@ fn keyboard_scancode_translation() -> TestResult {
         }
     }
     check!(typed == b"Hi!\n\x03Q1", "typed {:?}", String::from_utf8_lossy(&typed));
+    Ok(())
+}
+
+// ------------------------------------------------------------- registry ----
+
+fn reg_path(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn reg_open(root: Option<&registry::KeyObject>, path: &str, create: bool) -> Result<registry::KeyObject, crate::ntstatus::NtStatus> {
+    let c = create.then_some(registry::Create { class: &[], volatile: false });
+    registry::open(root, &reg_path(path), c, registry::KEY_ALL_ACCESS).map(|(k, _)| k)
+}
+
+fn reg_names(k: &registry::KeyObject) -> Vec<String> {
+    (0..).map_while(|i| registry::enumerate_key(k, i).ok()).map(|i| String::from_utf16_lossy(&i.name)).collect()
+}
+
+fn registry_keys_values_and_handles() -> TestResult {
+    use crate::ntstatus::*;
+    let st = |r: Result<(), NtStatus>| r.err().unwrap_or(SUCCESS);
+    let ok = |r: Result<(), NtStatus>, what: &str| r.map_err(|s| format!("{what}: {s:#x}"));
+    // The namespace: the master keys and the three hives.
+    let machine = reg_open(None, "\\REGISTRY\\Machine", false).map_err(|s| format!("open machine: {s:#x}"))?;
+    check!(reg_names(&machine) == ["SOFTWARE", "SYSTEM"], "machine has {:?}", reg_names(&machine));
+    check!(reg_open(None, "\\Registry\\User\\.default", false).is_ok(), "no .DEFAULT");
+    let sw = reg_open(None, "\\Registry\\\\Machine\\SOFTWARE\\", false).map_err(|s| format!("open software: {s:#x}"))?;
+    check!(registry::query_key(&sw).map(|i| i.name).ok() == Some(reg_path("SOFTWARE")), "hive root not named SOFTWARE");
+    check!(reg_open(Some(&machine), "\\SOFTWARE", false).err() == Some(OBJECT_PATH_SYNTAX_BAD), "relative path with a leading backslash");
+    check!(reg_open(None, "Registry", false).err() == Some(OBJECT_PATH_SYNTAX_BAD), "absolute path without a backslash");
+    check!(reg_open(None, "\\Elsewhere\\x", false).err() == Some(OBJECT_NAME_NOT_FOUND), "a path outside the registry");
+    check!(reg_open(Some(&machine), "NoSuchKey\\Below", true).err() == Some(OBJECT_NAME_NOT_FOUND), "created below a missing key");
+    // Programs cannot change the master hive.
+    check!(reg_open(Some(&machine), "NewHive", true).err() == Some(ACCESS_DENIED), "created a key in the master hive");
+    check!(st(registry::set_value(&machine, &[], 1, b"x")) == ACCESS_DENIED, "set a value in the master hive");
+    check!(st(registry::delete(&sw)) == CANNOT_DELETE, "deleted a hive's root");
+
+    // Keys and values.
+    let t = reg_open(Some(&sw), "OpOS-SelfTest", true).map_err(|s| format!("create: {s:#x}"))?;
+    let (again, how) = registry::open(Some(&sw), &reg_path("opos-selftest"), Some(registry::Create { class: &[], volatile: false }), registry::KEY_READ).map_err(|s| format!("reopen: {s:#x}"))?;
+    check!(how == registry::Opened::Existing, "created twice");
+    check!(st(registry::set_value(&again, &reg_path("v"), 4, &[1, 0, 0, 0])) == ACCESS_DENIED, "a KEY_READ handle could set a value");
+    let p = registry::path(&again).map(|p| String::from_utf16_lossy(&p));
+    check!(p.as_deref() == Ok("\\REGISTRY\\MACHINE\\SOFTWARE\\OpOS-SelfTest"), "path {p:?}");
+    for n in ["zeta", "Alpha", "beta", "ALPHA2"] {
+        reg_open(Some(&t), n, true).map_err(|s| format!("create {n}: {s:#x}"))?;
+    }
+    check!(reg_names(&t) == ["Alpha", "ALPHA2", "beta", "zeta"], "subkeys {:?}", reg_names(&t));
+    let big: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+    ok(registry::set_value(&t, &[], 1, b"d\0\0\0"), "set the default value")?;
+    ok(registry::set_value(&t, &reg_path("Number"), 4, &[7, 0, 0, 0]), "set Number")?;
+    ok(registry::set_value(&t, &reg_path("Big"), 3, &big), "set Big")?;
+    ok(registry::set_value(&t, &reg_path("NUMBER"), 4, &[9, 0, 0, 0]), "replace Number")?;
+    let order: Vec<String> = (0..).map_while(|i| registry::with_value(&t, registry::Pick::Index(i), |v| String::from_utf16_lossy(&v.name)).ok()).collect();
+    check!(order == ["", "Number", "Big"], "values {order:?}");
+    check!(registry::with_value(&t, registry::Pick::Name(&reg_path("number")), |v| v.data.clone()).ok() == Some(vec![9, 0, 0, 0]), "value not replaced");
+    check!(registry::with_value(&t, registry::Pick::Name(&reg_path("Big")), |v| v.data == big).ok() == Some(true), "big value differs");
+    check!(registry::with_value(&t, registry::Pick::Name(&reg_path("nope")), |_| ()).err() == Some(OBJECT_NAME_NOT_FOUND), "missing value found");
+    check!(st(registry::delete_value(&t, &reg_path("nope"))) == OBJECT_NAME_NOT_FOUND, "deleted a missing value");
+    let huge = vec![0u8; registry::HIVE_BUDGET + 1];
+    check!(st(registry::set_value(&t, &reg_path("huge"), 3, &huge)) == INSUFFICIENT_RESOURCES, "a value over the hive budget");
+    drop(huge);
+    let info = registry::query_key(&t).map_err(|s| format!("query: {s:#x}"))?;
+    check!(info.subkeys == 4 && info.values == 3, "counts {} {}", info.subkeys, info.values);
+    check!(info.maxima.name == 12 && info.maxima.value_name == 12 && info.maxima.value_data == 100_000, "maxima {:?}", info.maxima);
+
+    // Volatile keys: only volatile keys below them.
+    let cls = reg_path("cls");
+    let (v, _) = registry::open(Some(&t), &reg_path("Vol"), Some(registry::Create { class: &cls, volatile: true }), registry::KEY_ALL_ACCESS).map_err(|s| format!("volatile: {s:#x}"))?;
+    check!(reg_open(Some(&v), "Saved", true).err() == Some(CHILD_MUST_BE_VOLATILE), "a saved key below a volatile one");
+    check!(registry::query_key(&v).map(|i| i.class).ok() == Some(cls), "class lost");
+
+    // Deleting: only keys without subkeys; old handles stay deleted.
+    check!(st(registry::delete(&t)) == CANNOT_DELETE, "deleted a key with subkeys");
+    let alpha = reg_open(Some(&t), "alpha", false).map_err(|s| format!("open alpha: {s:#x}"))?;
+    ok(registry::delete(&alpha), "delete alpha")?;
+    check!(st(registry::delete(&alpha)) == KEY_DELETED, "deleted twice");
+    check!(st(registry::set_value(&alpha, &[], 1, b"")) == KEY_DELETED, "set a value on a deleted key");
+    check!(registry::query_key(&alpha).err() == Some(KEY_DELETED), "queried a deleted key");
+    check!(reg_open(Some(&alpha), "x", false).err() == Some(KEY_DELETED), "opened below a deleted key");
+    let alpha2 = reg_open(Some(&t), "Alpha", true).map_err(|s| format!("recreate: {s:#x}"))?;
+    check!(registry::query_key(&alpha).err() == Some(KEY_DELETED), "the old handle sees the new key");
+    for n in ["Alpha", "ALPHA2", "beta", "zeta", "Vol"] {
+        let k = reg_open(Some(&t), n, false).map_err(|s| format!("open {n}: {s:#x}"))?;
+        ok(registry::delete(&k), n)?;
+    }
+    check!(registry::query_key(&alpha2).err() == Some(KEY_DELETED), "a deleted key is still there");
+    let info = registry::query_key(&t).map_err(|s| format!("query: {s:#x}"))?;
+    check!(info.subkeys == 0 && info.maxima.name == 0, "maxima after the last subkey went: {:?}", info.maxima);
+    ok(registry::delete(&t), "delete the test key")?;
+    ok(registry::flush(&sw), "flush")?;
+    Ok(())
+}
+
+fn registry_hive_file_saved_and_loaded() -> TestResult {
+    let vol = vfs::volumes().into_iter().find(|v| v.kind_name() == "OpFS").ok_or("no OpFS volume")?;
+    let u = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    let e = |e: opos_hive::Error| format!("{e:?}");
+    let mut h = opos_hive::Hive::new(&u("SOFTWARE"), vfs::clock());
+    let root = h.root();
+    let k = h.create(root, &u("Vendor"), &u("class"), false, 1).map_err(e)?;
+    for i in 0..600u32 {
+        let s = h.create(k, &u(&format!("Sub{i}")), &[], false, 2).map_err(e)?;
+        h.set_value(s, &u("n"), 4, &i.to_le_bytes(), 3).map_err(e)?;
+    }
+    h.set_value(k, &u("big"), 3, &vec![0x5A; 40_000], 4).map_err(e)?;
+    let first = h.write(5).map_err(e)?;
+    let dir = "\\regtest\\Config";
+    registry::save_file(&vol, dir, "SOFTWARE", &first).map_err(|e| format!("save: {e:?}"))?;
+    // Saving again replaces the file (the rename goes over the old one).
+    h.set_value(k, &u("second"), 1, b"2\0", 6).map_err(e)?;
+    let second = h.write(7).map_err(e)?;
+    registry::save_file(&vol, dir, "SOFTWARE", &second).map_err(|e| format!("save again: {e:?}"))?;
+    check!(vfs::read_all(&vol, "\\regtest\\Config\\SOFTWARE").ok() == Some(second.clone()), "the file is not the second save");
+    check!(vfs::open(&vol, "\\regtest\\Config\\SOFTWARE.new", Disposition::Open, None, false).is_err(), "SOFTWARE.new left behind");
+    let back = registry::load_file(&vol, dir, "SOFTWARE")?.ok_or("the file was not found")?;
+    let bk = back.find(back.root(), &u("VENDOR")).ok_or("Vendor missing")?;
+    let bkey = back.key(bk).ok_or("Vendor missing")?;
+    check!(bkey.subkey_count() == 600 && bkey.values().len() == 2, "{} subkeys, {} values", bkey.subkey_count(), bkey.values().len());
+    check!(bkey.class() == &u("class")[..], "class lost");
+    check!(matches!(registry::load_file(&vol, dir, "MISSING"), Ok(None)), "a missing file");
+    // A damaged file is refused (here: the first bin's signature).
+    let mut bad = second.clone();
+    bad[4096] ^= 0xFF;
+    registry::save_file(&vol, dir, "BAD", &bad).map_err(|e| format!("save bad: {e:?}"))?;
+    check!(registry::load_file(&vol, dir, "BAD").is_err(), "a damaged hive loaded");
+    for f in ["\\regtest\\Config\\SOFTWARE", "\\regtest\\Config\\BAD", "\\regtest\\Config", "\\regtest"] {
+        vfs::delete(&vol, f).map_err(|e| format!("delete {f}: {e:?}"))?;
+    }
     Ok(())
 }

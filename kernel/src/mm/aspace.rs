@@ -140,6 +140,9 @@ struct Region {
     pages: Vec<u8>,
     /// Being released: it still occupies its range, but nothing may use it.
     dying: bool,
+    /// The protection the region was reserved with (VirtualQuery's
+    /// AllocationProtect).
+    alloc_prot: u32,
 }
 
 impl Region {
@@ -157,6 +160,23 @@ impl Region {
         self.pages[from..to].iter().filter(|&&b| b & COMMITTED != 0).count() as u64
     }
 }
+
+/// One answer of [`AddressSpace::query`] (MEMORY_BASIC_INFORMATION).
+pub struct RegionInfo {
+    pub base: u64,
+    pub allocation_base: u64,
+    pub allocation_protect: u32,
+    pub size: u64,
+    /// MEM_COMMIT, MEM_RESERVE or MEM_FREE.
+    pub state: u32,
+    pub protect: u32,
+    /// MEM_PRIVATE, MEM_IMAGE, or 0 for free memory.
+    pub kind: u32,
+}
+
+pub const MEM_FREE: u32 = 0x1_0000;
+pub const MEM_PRIVATE: u32 = 0x2_0000;
+pub const MEM_IMAGE: u32 = 0x100_0000;
 
 pub enum Fault {
     Handled,
@@ -428,7 +448,7 @@ impl AddressSpace {
                     self.charge(n as u64)?;
                 }
                 pages.resize(n, if commit { COMMITTED | pidx } else { pidx });
-                regions.insert(start, Region { start, end: start + len, kind, pages, dying: false });
+                regions.insert(start, Region { start, end: start + len, kind, pages, dying: false, alloc_prot: protect });
                 self.reserved.fetch_add(len, Ordering::Relaxed);
                 Ok((start, len))
             } else {
@@ -602,9 +622,41 @@ impl AddressSpace {
             return Err(CONFLICTING_ADDRESSES);
         }
         self.charge(copies)?;
-        regions.insert(start, Region { start, end, kind: Kind::Image(image.clone()), pages, dying: false });
+        regions.insert(start, Region { start, end, kind: Kind::Image(image.clone()), pages, dying: false, alloc_prot: prot::EXECUTE_WRITECOPY });
         self.reserved.fetch_add(end - start, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Removes the image mapped at `base` (NtUnmapViewOfSection).
+    pub fn unmap_image(&self, base: u64) -> Result<(), NtStatus> {
+        let (end, charge) = {
+            let mut regions = self.regions.lock();
+            let r = regions.get_mut(&base).filter(|r| !r.dying).ok_or(NOT_MAPPED_VIEW)?;
+            let Kind::Image(image) = &r.kind else { return Err(NOT_MAPPED_VIEW) };
+            // What map_image charged: one possible copy per writable page.
+            let charge = image.prots().iter().filter(|&&p| writable(p)).count() as u64;
+            r.dying = true;
+            (r.end, charge)
+        };
+        self.unmap_range(base, end);
+        let r = {
+            let mut regions = self.regions.lock();
+            let r = regions.remove(&base);
+            // An exiting process's teardown may have taken it meanwhile.
+            if r.is_some() {
+                self.reserved.fetch_sub(end - base, Ordering::Relaxed);
+                self.uncharge(charge);
+            }
+            r
+        };
+        drop(r);
+        Ok(())
+    }
+
+    /// A free range of `len` bytes (64 KiB aligned), if there is one now.
+    pub fn free_range(&self, len: u64) -> Option<u64> {
+        let regions = self.regions.lock();
+        Self::find_gap(&regions, len.checked_next_multiple_of(GRANULARITY)?)
     }
 
     /// Resolves a page fault at `addr` (error code `err`), if it is legal.
@@ -731,6 +783,39 @@ impl AddressSpace {
         let _g = self.regions.lock();
         // SAFETY: our own page tables, serialised by the lock.
         unsafe { vmm::translate_in(self.pml4, va) }.map(|t| t.phys)
+    }
+
+    /// What VirtualQuery reports for the page containing `va`: the run of
+    /// pages from there with the same state and protection. None above the
+    /// user range.
+    pub fn query(&self, va: u64) -> Option<RegionInfo> {
+        if va >= USER_LIMIT {
+            return None;
+        }
+        let page = va & !(PAGE_SIZE - 1);
+        let regions = self.regions.lock();
+        let inside = regions.range(..=page).next_back().map(|(_, r)| r).filter(|r| page < r.end && !r.dying);
+        Some(match inside {
+            Some(r) => {
+                let i = r.page(page);
+                let b = r.pages[i];
+                let run = r.pages[i..].iter().take_while(|&&x| x == b).count() as u64;
+                let committed = b & COMMITTED != 0;
+                RegionInfo {
+                    base: page,
+                    allocation_base: r.start,
+                    allocation_protect: r.alloc_prot,
+                    size: run * PAGE_SIZE,
+                    state: if committed { MEM_COMMIT } else { MEM_RESERVE },
+                    protect: if committed { PROTS[usize::from(b & 0x0F)] } else { 0 },
+                    kind: if matches!(r.kind, Kind::Image(_)) { MEM_IMAGE } else { MEM_PRIVATE },
+                }
+            }
+            None => {
+                let next = regions.range(page..).next().map_or(USER_LIMIT, |(&start, _)| start);
+                RegionInfo { base: page, allocation_base: 0, allocation_protect: 0, size: next - page, state: MEM_FREE, protect: prot::NOACCESS, kind: 0 }
+            }
+        })
     }
 
     pub fn region_count(&self) -> usize {

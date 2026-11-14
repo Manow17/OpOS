@@ -1,4 +1,4 @@
-# OpOS architecture (Phase 3)
+# OpOS architecture (Phase 4)
 
 ## Boot flow
 
@@ -17,11 +17,13 @@ UEFI firmware
        3. frame allocator → kernel page tables → reclaim loader memory
        4. TSC calibration, ACPI tables, fw_cfg command line
        5. local APIC, per-CPU data (GS base), IO-APIC, LAPIC timer
-       6. scheduler: the boot context becomes thread `kmain`
+       6. scheduler: the boot context becomes thread `kmain`; kernel threads
+          `reaper` (frees dead threads) and `timers` (fires NT timers)
        7. start the other CPUs (SMP trampoline)
        8. serial + PS/2 input; PCI, disks and volumes (C: is the boot disk's OpFS)
-       9. OPOS-READY, then the shell (or the self-tests)
-       9. `kmain` exits; CPU 0 runs threads like every other CPU
+       9. registry: hives from C:\OpOS\Config on an installed system, else empty
+      10. OPOS-READY, then the shell (or the self-tests)
+      11. `kmain` exits; CPU 0 runs threads like every other CPU
 ```
 
 The loader and kernel share the `bootinfo` crate. It defines `BootInfo`, the
@@ -116,8 +118,12 @@ enables the local APIC and timer and becomes that CPU's idle thread.
   woken while its CPU is still switching away from it is queued on that same
   CPU, and busy CPUs never steal such a thread. So only an idle CPU ever
   waits for another CPU's switch, and two CPUs can never wait on each other.
-  The previous thread's last reference is dropped on the next thread's stack,
-  which is how dead threads' stacks are freed.
+  The next thread releases its predecessor. A dead thread goes to the
+  `reaper` kernel thread instead of being dropped there: its last reference
+  can release its process, the image the process ran and that image's file,
+  and closing a file may sleep on its volume's lock, which the switch path
+  (interrupts off, perhaps the idle thread) must never do. The reaper's drop
+  frees the dead thread's stack.
 
 Blocking primitives (`sched/wait.rs`) are a wait queue, a sleeping mutex and
 a counting semaphore. A wait queue checks its condition and enqueues the
@@ -125,16 +131,30 @@ waiter under one lock, so no wake-up can be lost.
 
 ## User mode
 
-**Programs.** Boot programs are ordinary Windows-format PE32+ executables,
-built for `x86_64-pc-windows-msvc` with no CRT and no imports, and linked by
-`rust-lld`. They get the Windows x64 calling convention, SSE and real
-atomics. xtask packs them into `\OPOS\INITRD.IMG`. The loader hands it to
-the kernel, which keeps it as a read-only file store until Phase 3.
+**Programs.** Two kinds of program run. *Boot programs* (`user/`: `hello`,
+`utest`, `crash`, `spin`, `ftest`) are PE32+ executables built for
+`x86_64-pc-windows-msvc` with no CRT and no imports, linked by `rust-lld`;
+they start directly at their entry point and make OpOS system calls
+themselves. *Windows programs* are any PE32+ executable with an import
+directory, such as the output of MSVC or MinGW: they get `ntdll.dll` and
+the rest of the Windows layer (see [The Windows layer](#the-windows-layer)).
+xtask packs the boot programs, the system DLLs and a few samples into
+`\OPOS\INITRD.IMG`; the kernel keeps it as a read-only file store.
 
-**Images.** The first time a program runs, `proc/image.rs` validates its
-headers and lays it out at its preferred base into a *template*: one frame
-per page. Processes map these frames read-only. A write to a writable page
-(`.data`) copies it first, so all instances share code and read-only data.
+**Images.** `proc/image.rs` validates a PE image's headers and lays it out
+into a *template*: one frame per page with the headers and sections copied
+in, and base relocations applied when the image is placed somewhere other
+than its preferred base (an image without a relocation table can still be
+moved unless it is marked RELOCS_STRIPPED). Processes map the template's
+frames read-only. A write to a writable page (`.data`) copies it first, so
+all instances share code and read-only data. Templates of initrd images
+(boot programs and system DLLs) are cached by name and base for the
+kernel's lifetime. An image read from a disk keeps its file open without
+write sharing while a template of it exists, so a running program's files
+cannot be overwritten, as on Windows; such templates are built per
+`NtCreateSection` and not yet shared between processes. A file is never
+read whole: the headers (at most 64 KiB) go into a small buffer and each
+section straight into its template frames.
 
 **Address spaces** (`mm/aspace.rs`) follow NT. Memory is reserved in 64 KiB
 units and committed per page; a committed page gets a zero frame on first
@@ -171,7 +191,20 @@ address, otherwise `iretq`. Every user pointer is range-checked and copied
 by one `rep movsb` under `stac`/`clac`. A fault there either resolves
 normally (demand paging, copy-on-write) or resumes at a fixup that returns
 `STATUS_ACCESS_VIOLATION`. Handles are NT-style (multiples of 4; -1 and -2
-are the current process and thread).
+are the current process and thread; the two low tag bits are ignored, as on
+Windows), and each handle slot carries the inherit and protect-from-close
+flags.
+
+There are 78 services (`opos_winabi::sys`). Their numbers are OpOS's own;
+Windows programs reach them only through `ntdll`, just as Windows's own
+service numbers are private to its `ntdll` and change between builds.
+ntdll passes arguments as a block: bit 31 of `eax` (`ARGS_IN_BLOCK`) set,
+`rdx` pointing at an array of 64-bit values and `r8` holding their count;
+the boot programs use the register-and-stack convention above. Rare
+services go through `#[cold] #[inline(never)]` helpers, so the common paths
+keep a small dispatcher (`opos_syscall_dispatch` has a 32-byte stack
+frame; when LTO inlined the exception services into it, the round trip got
+about 15% slower).
 
 The GDT has no 32-bit user code segment (SYSRET does not need one), so user
 code can never switch to compatibility mode, where `syscall` would enter the
@@ -181,12 +214,21 @@ set, so SMAP protects interrupt handlers too. Every CPU loads a null LDT. NMIs a
 CPUs on a panic; any other NMI is counted and ignored without touching
 per-CPU data, since it can arrive while GS still holds the user's base.
 
-**Faults.** There is no structured exception handling yet (Phase 4). An
-exception in user mode ends the process with the NTSTATUS Windows would
-report:
+**Faults.** An exception in user mode ends the process with the NTSTATUS
+Windows would report when no handler takes it:
 - access violation, stack overflow, illegal instruction;
 - privileged instruction (decoded from the faulting opcode);
-- divide by zero, breakpoint.
+- divide by zero, breakpoint;
+- `int 0x29` (`__fastfail`) ends the process at once with
+  STATUS_STACK_BUFFER_OVERRUN, and `int 0x2c` is STATUS_ASSERTION_FAILURE.
+
+The kernel half of structured exception handling exists
+(`proc/except.rs`): for a process whose ntdll exports
+`KiUserExceptionDispatcher` it would write the EXCEPTION_RECORD and CONTEXT
+onto the user stack and continue there, and `NtContinue` and
+`NtRaiseException` exist. OpOS's ntdll does not export a dispatcher yet,
+so every exception still ends the process (see
+[Exceptions](#exceptions-not-dispatched-yet)).
 
 **Killing.** A thread asked to exit (by `NtTerminate*`, by the shell's
 `kill`, or because another thread of its process crashed) gets a flag. It
@@ -355,7 +397,12 @@ counts against the user memory budget.
 
 **File system calls** follow NT: `NtCreateFile`, `NtReadFile`,
 `NtWriteFile`, `NtQueryInformationFile`, `NtSetInformationFile`,
-`NtQueryDirectoryFile` and `NtFlushBuffersFile`.
+`NtQueryDirectoryFile`, `NtFlushBuffersFile`,
+`NtQueryVolumeInformationFile`, `NtQueryAttributesFile`,
+`NtQueryFullAttributesFile`, `NtDeviceIoControlFile` (consoles and
+devices) and `NtFsControlFile` (pipe peeking; access checks of other codes).
+`\??\NUL`, `\??\CON`, `CONIN$` and `CONOUT$` open devices; kernel32
+recognises DOS device names in paths.
 - Paths are NT paths (`\??\C:\dir\file`), or relative to a directory
   handle.
 - Calls use OBJECT_ATTRIBUTES, UNICODE_STRING and IO_STATUS_BLOCK as
@@ -393,6 +440,398 @@ gets the boot programs. UEFI firmware then boots the disk like any other:
 the loader reports the partition it came from, and the kernel makes that
 disk's OpFS volume `C:`.
 
+## The Windows layer
+
+The goal of Phase 4 was that unmodified console `.exe` files built with
+MSVC and MinGW run on OpOS and print exactly what they print on Windows.
+
+**What real programs import.** Measured with `dumpbin /imports` and
+`objdump -p` on small C and C++ programs built with MSVC 14.44 (`/MT` and
+`/MD`) and MinGW-w64 GCC 16.2 (MSVCRT and UCRT runtimes):
+
+| Build | Imports |
+|---|---|
+| MSVC `/MT` (static CRT) | about 90 `kernel32` functions only |
+| MSVC `/MD` C | 13 `kernel32`, 35 `api-ms-win-crt-*` (UCRT), 5 `vcruntime140` |
+| MSVC `/MD` C++ | as above plus `msvcp140` (Microsoft's C++ library, shipped with the program) and `vcruntime140_1` |
+| MinGW, MSVCRT runtime | 17-57 `kernel32`, 35-83 `msvcrt` |
+| MinGW, UCRT runtime | 14-52 `kernel32`, 33-92 `api-ms-win-crt-*` |
+
+So the system DLLs OpOS provides are `ntdll`, `kernel32`, `advapi32`
+(registry), `msvcrt`, `ucrtbase` (reached through the `api-ms-win-crt-*`
+API set names) and `vcruntime140`/`vcruntime140_1`. `msvcp140.dll` is
+Microsoft's redistributable C++ library: programs bring it along, and it
+would run on top of these like any other DLL (C++ exceptions are not
+dispatched yet, see below).
+
+**Layout.**
+
+```
+win/abi        opos-winabi   no_std: system call numbers and conventions,
+                             TEB/PEB/parameter/CONTEXT/exception layouts,
+                             console IOCTLs, system DLL bases. Shared by the
+                             kernel and the DLLs.
+win/rtl        opos-rtl      no_std + alloc, tested on the host: printf
+                             engine, string to number and exact float to
+                             decimal, math library, qsort/bsearch, heap
+                             allocator, code pages and case tables,
+                             NTSTATUS->Win32 errors, DOS path rules, PE
+                             parsing, x64 unwinding, argv splitting, API sets.
+hive           opos-hive     no_std + alloc, tested on the host: registry
+                             hive files (Windows "regf" format).
+win/dllrt      what every system DLL needs from the compiler's side
+                             (__chkstk, _fltused, panic handler, logging).
+win/dllmem     private memcpy/memset/... for DLLs that do not export them.
+win/ntdll      ntdll.dll     system call stubs, process and thread start,
+                             loader, heaps, user-mode locks, Rtl* helpers.
+win/kernel32   kernel32.dll  the Win32 base API on top of ntdll.
+win/advapi32   advapi32.dll  registry API (Reg*, A and W).
+win/crt        opos-crt      both C runtimes in one crate.
+win/msvcrt     msvcrt.dll    classic Microsoft C runtime (MinGW default).
+win/ucrtbase   ucrtbase.dll  Universal CRT (MSVC /MD, MinGW UCRT).
+win/vcruntime  vcruntime140.dll and vcruntime140_1.dll: mostly forwarders
+                             to ucrtbase, plus the C++ entry points.
+win/runner     runtests.exe  starts the C test programs (same on Windows
+                             and OpOS).
+win/samples    w32hello.exe, w32conin.exe: first Windows programs, and the
+                             shell test's console-input program.
+win/tests/c    the C test programs and their helper DLLs.
+```
+
+All system DLLs are `#![no_std]` Rust `cdylib`s for `x86_64-pc-windows-msvc`,
+linked with Rust's bundled `rust-lld` (no Microsoft libraries, no CRT). They
+import each other with `#[link(name = "...", kind = "raw-dylib")]`. Each has
+a fixed preferred base (`opos_winabi::dll`: ntdll at `0x7FFA00000000`,
+then one every 256 MiB) so normally no relocation is needed; the kernel
+relocates when a base is taken. They come from the initrd and appear to
+programs as `C:\Windows\System32\<name>`.
+
+Everything is written from public documentation and from behaviour
+measured on Windows: no code from Wine, ReactOS, glibc, musl, BSD libcs or
+any other project. Where behaviour is unclear, a test finds out on the
+Windows host, which can call the real `msvcrt.dll`, `ucrtbase.dll`,
+`kernel32.dll` and `ntdll.dll` (host differential tests) or run a C test
+program built by MSVC or MinGW.
+
+### Process start
+
+1. `CreateProcessW` (kernel32) finds the program (the application name, or
+   the first word of the command line with `.exe` added, searched in the
+   caller's program directory, the current directory and `PATH`), builds a
+   normalised RTL_USER_PROCESS_PARAMETERS block and environment, and calls
+   `OpCreateUserProcess`. With `STARTF_USESTDHANDLES` the child's standard
+   handles are the given ones; otherwise it gets the parent's (copied in by
+   the kernel), or the console with CREATE_NEW_CONSOLE or DETACHED_PROCESS.
+   Inheritable handles are copied when `bInheritHandles` is set. What
+   Windows refuses is refused with its error: strings over 32,766
+   characters (206), a missing current directory (267), environment
+   entries without `=` (87).
+2. The kernel opens the `.exe`, builds its image, creates the address space
+   and maps the program, `ntdll.dll` (always from the initrd), the PEB, the
+   parameters (absolute pointers) and the environment block.
+3. Every thread of a Windows process starts at `ntdll!LdrInitializeThunk`:
+   the first with (entry point, PEB), later ones with (start routine,
+   parameter). Programs with no import directory (the boot programs) start
+   directly at their entry point and get no ntdll.
+4. The first thread initialises the process: heap, loader lock,
+   PEB_LDR_DATA, the imports of the program and of every DLL it pulls in,
+   static TLS, TLS callbacks and `DllMain(DLL_PROCESS_ATTACH)` in
+   dependency order, then the program's entry point. A later thread gets
+   its TLS blocks and `DLL_THREAD_ATTACH` first. `RtlUserThreadStart` runs
+   the routine and exits the thread with its result.
+5. `ExitProcess` first ends the other threads (`NtTerminateProcess(NULL)`:
+   they are signaled with the process's exit code), then runs
+   `DLL_PROCESS_DETACH` and ends the process.
+
+The TEB is two pages (0x1838 bytes on Windows x64), the PEB one page.
+Layouts follow Windows x64 exactly where programs or CRTs read fields
+(`opos_winabi::teb`, `peb`, `params`).
+
+### DLL loading
+
+The loader (`win/ntdll/src/ldr.rs`) keeps one record per module whose
+first part is laid out like Windows's LDR_DATA_TABLE_ENTRY and linked into
+the PEB's three module lists, so programs that walk them find what they
+expect. All loader state is under the loader lock.
+
+* **Where a DLL comes from.** API set names (`api-ms-win-crt-*`,
+  `api-ms-win-core-*`, ...) become the DLL that implements them
+  (`opos_rtl::apiset`). The core system DLLs always come from the system
+  ("known DLLs": `NtOpenSection(\KnownDlls\<name>)` gives the kernel's
+  cached image section). Any other DLL is looked for next to the program,
+  then among the system DLLs, then in the current directory, then along
+  `PATH`, opened with `NtCreateFile` and mapped with
+  `NtCreateSection(SEC_IMAGE)` + `NtMapViewOfSection`. `AddDllDirectory`,
+  `SetDefaultDllDirectories`, `SetDllDirectory` and the
+  `LOAD_LIBRARY_SEARCH_*` and `LOAD_WITH_ALTERED_SEARCH_PATH` flags change
+  that order as on Windows. `dir\x.dll` is searched in every search
+  directory, `.\x.dll` and `..\x.dll` only in the current directory; `/`
+  works as a separator; a DLL already loaded is found by its full path.
+* **Linking.** Imports by name and ordinal, export forwarders (the target
+  gets its `DllMain` before `GetProcAddress` returns, or at start-up after
+  the forwarding DLL, as on Windows), names of any length, delay-load
+  (done inside the program by `__delayLoadHelper2`). The import address
+  table is made read-only again after binding.
+* **TLS.** Static TLS (`IMAGE_TLS_DIRECTORY`) works in every thread: a DLL
+  loaded later, even from another DLL's `DllMain` at start-up, gets a block
+  in each existing thread (the kernel's
+  `NtSetInformationProcess(ProcessTlsInformation)` writes the other
+  threads' TEBs); the program gets TLS index 0; an unloaded DLL's index is
+  reused. TLS callbacks run before `DllMain` for every reason, as on
+  Windows.
+* **Reference counts.** `LoadLibrary` and `FreeLibrary` count references;
+  `GetModuleHandle` adds none. At the last reference a DLL gets
+  `DLL_PROCESS_DETACH` and is unmapped (the program, ntdll and the system
+  DLLs stay). A `LoadLibrary` that fails (a missing DLL or import, or a
+  `DllMain` that returns FALSE) is undone entirely: the refusing DLL gets
+  `DLL_PROCESS_DETACH`, and everything the call loaded is unloaded.
+* **LoadLibraryEx flags.** `LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE)` reads the
+  file into read-only memory (handle with bit 0 set),
+  `LOAD_LIBRARY_AS_IMAGE_RESOURCE` maps an image view (bit 1 set),
+  `DONT_RESOLVE_DLL_REFERENCES` maps without imports or `DllMain`;
+  unknown flags fail with 87.
+
+### Exceptions (not dispatched yet)
+
+The kernel half is written (`kernel/src/proc/except.rs`): for a CPU
+exception in a process whose ntdll exports `KiUserExceptionDispatcher` it
+writes the CONTEXT (at the new `rsp`, 0x4D0 bytes), the EXCEPTION_RECORD
+(at +0x4F0) and a machine frame (rip, cs, rflags, rsp, ss at +0x590) onto
+the user stack and continues there; if the stack cannot take the frame the
+process ends with the exception code. `NtContinue` loads a CONTEXT back,
+and `NtRaiseException` starts dispatch of a software exception or, as the
+second chance, ends the process. `opos_rtl::unwind` implements
+`RtlVirtualUnwind` and agrees with Windows on 200,000 real code
+addresses (host test).
+
+Missing is the user-mode half: ntdll has no `KiUserExceptionDispatcher`
+or `RtlDispatchException`, so no vectored handler, `__try`/`__except`
+block, termination handler, C++ `catch` or destructor during unwinding ever
+runs. `RaiseException`, `_CxxThrowException` and every CPU exception end
+the process with the exception code, which is what Windows does when no
+handler takes it; `SetUnhandledExceptionFilter` is recorded but its filter
+is not called. The unwinding exports of kernel32 (`RtlUnwind(Ex)`,
+`RtlVirtualUnwind`, `RtlCaptureContext`, `RtlLookupFunctionEntry`) end the
+process with STATUS_NOT_IMPLEMENTED. The plan: `RtlDispatchException`
+calls vectored handlers, then walks the stack over the `.pdata` of loaded
+modules calling language handlers (`__C_specific_handler`,
+`__CxxFrameHandler3/4`, GCC's handler); `RtlUnwindEx` runs termination
+handlers and destructors; an unhandled exception goes to kernel32's
+`UnhandledExceptionFilter`; a stack overflow is raised once with room for
+handlers.
+
+### Synchronisation
+
+Kernel objects: events, mutants, semaphores, processes, threads, waitable
+timers and console input; `NtWaitForSingleObject`,
+`NtWaitForMultipleObjects` (any/all, at most 64) and
+`NtSignalAndWaitForSingleObject`. All signal state lives under one
+dispatcher lock (`kernel/src/proc/dispatcher.rs`), so wait-all is atomic.
+As on NT, the thread that signals an object satisfies the waits it can: it
+takes the object for the waiter (an auto-reset event is consumed, a
+semaphore count taken, a mutant owned), stores the result in the waiter's
+wait block and wakes it. So SetEvent on an auto-reset event releases exactly
+one waiter. Mutants are owned by threads and recursive; a thread that ends
+owning one abandons it (the next taker gets STATUS_ABANDONED_WAIT_0 +
+index; a wait-all reports 0x80 whatever the index, as Windows does).
+Timers are fired by the kernel thread `timers`, which sleeps until the
+earliest due time; positive NT timeouts are absolute system time.
+
+Named objects live in `\BaseNamedObjects` (`Local\x` is `x`; `Global\x`
+is a separate name, as in a Windows session), share one namespace across
+kinds and last as long as the object. Measured on Windows and matched:
+names are case-sensitive; Create* sets the last error to 0, or to
+ERROR_ALREADY_EXISTS (183) when it opened an existing object of the kind,
+and fails with ERROR_INVALID_HANDLE (6) for another kind; Open* of a
+missing name gives 2, with no name 87; a name with a backslash 3; the same
+handle twice in a wait-all 87; ReleaseMutex by a non-owner 288;
+ReleaseSemaphore past the maximum 298; closing a handle protected from
+close 6.
+
+User-mode locks (critical sections, SRW locks, condition variables,
+`WaitOnAddress`, run-once) are built in ntdll on
+`NtWaitForAlertByThreadId` / `NtAlertThreadByThreadId`, like Windows 8+:
+no kernel object until a thread really has to sleep.
+
+Threads: `NtCreateThreadEx` (also suspended: a thread is only ever
+suspended at creation, and `NtResumeThread` starts it),
+ThreadBasicInformation, `NtDuplicateObject` (also between processes, with
+DUPLICATE_CLOSE_SOURCE closing the source first, and always) and the
+handle flags (inherit, protect from close). A thread killed before it ever
+ran is started so that it can end. TLS and fiber-local slots are cleared in
+every thread when freed (`TlsFree` through the kernel's
+`NtSetInformationThread(ThreadZeroTlsCell)`, so it is safe after
+`TerminateThread`).
+
+### Console
+
+A kernel console object (`kernel/src/wincon.rs`; one system console for
+now; the Phase 5 Terminal app will host consoles from user mode) with a
+screen buffer of cells (character + attribute), cursor, modes, code pages,
+title and an input queue. `NtWriteFile` and `NtReadFile` work on console
+handles; everything else goes through `NtDeviceIoControlFile` with OpOS's
+own console IOCTLs (`opos_winabi::console`). Output is drawn on the
+framebuffer console and mirrored to the serial port.
+
+Input is a queue of INPUT_RECORDs. While the shell runs a program, a helper
+thread passes what is typed (PS/2 keyboard and serial port) to the console
+as key presses and releases; Enter is CR. Records stay queued until read,
+as on Windows: ReadConsoleInput takes them, PeekConsoleInput copies them,
+and ReadConsole/ReadFile turn key presses into characters. In line mode
+they collect a line (backspace edits; ENABLE_ECHO_INPUT echoes) and return
+it as "...\r\n" once Enter ends it; what does not fit the caller's buffer
+stays for the next read, and the release of Enter stays queued (as on
+Windows). Without line mode a read returns what has been typed, waiting for
+at least one character. With ENABLE_PROCESSED_INPUT, Ctrl+C is not queued:
+pending line reads end with ERROR_OPERATION_ABORTED and every process with
+a control routine runs it in a new thread (kernel32's `CtrlRoutine` calls
+the handlers newest first; if none returns TRUE the process exits with
+STATUS_CONTROL_C_EXIT). The input handle is signaled while records are
+queued. A process whose standard handles are redirected registers its
+control routine through a `CONIN$` handle of its own.
+
+### Pipes
+
+Anonymous pipes (`CreatePipe`, kernel `OpCreatePipe`) are a kernel object
+(`kernel/src/pipe.rs`) with a ring buffer (4 KiB by default, like
+Windows). Reads block until data arrives or every write handle is closed;
+writes block when full and fail once the read side is gone. Every handle to
+an end (inherited or duplicated) shares it, so an end closes with its last
+handle. A read returns what is buffered, at most what was asked for; if
+copying to the caller's buffer faults, the bytes go back into the pipe in
+order. PeekNamedPipe is `NtFsControlFile(FSCTL_PIPE_PEEK)`. Measured on
+Windows and matched: a read at the end fails with ERROR_BROKEN_PIPE (109),
+which the C runtimes take as the end of the data; a write with no reader
+fails with ERROR_NO_DATA (232); reading the write end or writing the read
+end gives ERROR_ACCESS_DENIED; PeekNamedPipe at the end gives 109, on a
+disk file 1, and reports "bytes left this message" as 0 minus the bytes
+read.
+
+### Registry
+
+The kernel's configuration manager (`kernel/src/registry.rs`) keeps hives
+in memory and saves them in the Windows "regf" format (`opos-hive`) under
+`C:\OpOS\Config` on an installed system. Booted from the ISO, the registry
+is volatile. The Nt*Key services are in `kernel/src/syscall/key.rs`; the
+shell has `reg list|get|set|flush`.
+
+```text
+\REGISTRY                 the master hive: in memory, read-only to programs
+  MACHINE
+    SOFTWARE  -> hive file \OpOS\Config\SOFTWARE
+    SYSTEM    -> hive file \OpOS\Config\SYSTEM
+  USER
+    .DEFAULT  -> hive file \OpOS\Config\DEFAULT (also HKEY_CURRENT_USER)
+```
+
+* **Namespace.** Paths compare without case; runs of `\` count as one; a
+  relative path must not start with `\` (STATUS_OBJECT_PATH_SYNTAX_BAD);
+  key names take up to 256 characters (Windows's real limit, one more than
+  documented). There is no access control yet; handles still carry the
+  rights they were opened with, and the services check them.
+* **Handles.** A key handle names a hive and a key in it (an arena index
+  with a generation). Once the key is deleted every handle to it gets
+  STATUS_KEY_DELETED, even if a key of the same name is created again.
+* **Saving.** NtFlushKey saves at once; otherwise the lazy writer (kernel
+  thread `registry`, only on an installed system) saves a changed hive 5 s
+  after the first change, and the shell saves every hive before `reboot`.
+  A save writes `NAME.new`, commits the volume, renames it over `NAME` and
+  commits again, so there is always a whole file, old or new. A hive file
+  that does not load is renamed `NAME.bad` and the hive starts empty. Each
+  hive may use 16 MiB of kernel memory.
+* **Hive files** (`opos-hive`). Version 1.5 is written: `lh` lists, `ri`
+  roots above 512 subkeys, big-data cells above 16,344 bytes (every segment
+  cell full size: Windows drops big values with a short last segment).
+  Versions 1.3 to 1.6 are read; every offset is checked, and every cell but
+  a security cell may be reached once, so a hostile file cannot loop or
+  make reading cost more than its size; allocations are sized by what the
+  file really holds. New Windows app hives are 1.3.
+* **advapi32.dll** implements the Reg* functions (A and W) and the
+  predefined handles, also zero-extended ones (HKEY_CLASSES_ROOT is
+  `SOFTWARE\Classes`, HKEY_CURRENT_CONFIG
+  `SYSTEM\CurrentControlSet\Hardware Profiles\Current`). Measured on Windows
+  and matched: the wide query adds a NUL to a string that lacks one (except
+  an empty one) and counts it; the ANSI functions read the wide data into
+  the caller's buffer when it fits and convert in place, so the wide tail
+  stays there; an odd-length string reads back as on Windows; RegGetValue
+  reports one character more than a string has for a size query or a short
+  buffer, adds the terminator (two for REG_MULTI_SZ), and for REG_EXPAND_SZ
+  reports the larger of the raw and expanded sizes (ANSI: the expansion
+  counts one byte more, as ExpandEnvironmentStringsA does); RegEnumValueA
+  cuts a name that fits only in wide form and still copies the data,
+  RegEnumValueW copies the name when only the data is too big;
+  RegEnumKeyExA cuts names the same way.
+
+### kernel32
+
+kernel32 covers what the test programs, the C runtimes and MSVC's static
+CRT import: files and directories
+(`CreateFile`, `FindFirstFile` with DOS wildcards translated as Windows
+does, attributes, `MoveFileEx` on one volume, `ReadFile`/`WriteFile` also
+with an OVERLAPPED on a synchronous handle), paths (`GetFullPathName`, DOS
+device names), processes and threads, synchronisation objects and waits,
+TLS and fiber-local storage, environment, console, heaps and virtual
+memory, code pages and the NLS functions, time, `GetVersionEx` and system
+information. ANSI functions convert with code page 1252; NULL and empty
+names fail as on Windows. The STD_*_HANDLE numbers work where Windows
+accepts them as handles (CloseHandle, DuplicateHandle, ReadFile, the waits,
+...). The NTSTATUS-to-Win32 error table (`opos_rtl::error`) is checked
+against the host's `RtlNtStatusToDosError`.
+
+OpOS has one locale, English (United States), with code page 1252 as ANSI
+and 437 as OEM (also supported: 20127, 28591 and 65001). Character classes
+and case come from the Unicode tables in Rust's `core`. String comparison
+and sort keys order by case-folded code points, then by case (lower before
+upper, as Windows does); Windows's full linguistic tables are not
+reproduced. `GetVersionEx` reports 6.2, build 9200, what Windows 10 and 11
+report to programs without a compatibility manifest.
+
+### C runtimes
+
+`msvcrt.dll` and `ucrtbase.dll` are thin DLLs over one crate, `win/crt`
+(`opos-crt`), whose functions ask `state::ucrt()` where the two runtimes
+differ in ways programs see (argv quoting, `atoi` overflow, `strtod`
+syntax, `fmod` NaN signs, `_snprintf_s` errno, printf output, `abort`).
+Programs built for msvcrt see its data structures, so FILE is msvcrt's
+48-byte `_iob` entry (20 of them, stdin/stdout/stderr first), streams
+beyond them are a FILE followed by a CRITICAL_SECTION (MinGW locks through
+it), and `_lock(n)` has msvcrt's 36 locks. Text-mode CR-LF translation
+happens at the file descriptor level, with a one-byte lookahead for a CR
+that ends a read, so stream buffers hold what the program sees. stdout is
+unbuffered on a console and buffered (4 KiB) otherwise; stderr is never
+buffered. Only the C locale exists.
+
+Stable Rust has no C variadic functions: msvcrt's `printf`, `fprintf`,
+`sprintf`, `_snprintf` ... are assembly trampolines that store the register
+arguments in their home slots and call the `v` function with a pointer to
+them. UCRT programs call `__stdio_common_v*` with option bits instead
+(legacy, C99 or neither for overflow; 0x20 for standard rounding, which
+current MSVC and MinGW-UCRT headers pass). `vcruntime140.dll` forwards its
+string functions to ucrtbase; its C++ entry points raise the exception,
+which ends the process while exceptions are not dispatched.
+
+Measured on Windows and matched include: msvcrt's argv rule (inside quotes
+`""` gives `"` and ends the quoted part; UCRT keeps it open); msvcrt `atoi`
+wraps on overflow while UCRT saturates with ERANGE; in the C locale
+`_pctype` gives letters no 0x100 bit while `iswalpha` does; `qsort` and
+`bsearch` use the same algorithm in both runtimes (including the order of
+comparator calls). Numbers:
+
+* `printf` rounds the exact decimal value of a double. msvcrt first cuts it
+  to 17 significant digits; where the exact value has 18 digits ending in
+  5, msvcrt's own extended-precision arithmetic rounds inconsistently
+  (mostly down, about one in twenty up) and OpOS always rounds down. The
+  host tests skip those cases.
+* `strtod` and `strtof` are correctly rounded (round to nearest, ties to
+  even) in both DLLs, as UCRT is; msvcrt on Windows is not always (for
+  example the smallest subnormal's halfway point), so OpOS's msvcrt can
+  differ there.
+* The math library carries about 70 bits through each function; `sqrt`,
+  `fmod` and the rounding functions are exact. Results agree with
+  ucrtbase's within one unit in the last place; nearly every disagreement
+  is a case where OpOS's result is the correctly rounded one and Windows's
+  is one unit off (from 0.1% of `pow` results to 10% of `asin` results).
+
 ## Testing
 
 `cargo xtask test` first runs the host tests:
@@ -401,6 +840,18 @@ disk's OpFS volume `C:`.
   OpFS, and a crash simulator: a disk that keeps any random subset of the
   writes since the last flush. OpOS has to recover from it at hundreds of
   crash points per run.
+- the registry hive tests (`opos-hive`): round trips of every kind of
+  cell, random edit sequences against a plain model, damaged files (which
+  must give errors without allocating more than the file holds), and hives
+  exchanged with Windows through `RegLoadAppKey` (a private hive file in a
+  temp folder; HKCU and HKLM are not touched).
+
+`cargo test --release -p opos-rtl` (not part of `cargo xtask test`) runs
+the Windows layer's algorithm tests on the host, many of them differential
+against the real Windows DLLs: printf, strtod/strtof, the math library,
+qsort/bsearch, argv splitting, code pages, the NTSTATUS-to-Win32 table,
+path rules, the heap allocator (model and stress tests) and the x64
+unwinder.
 
 Then it runs QEMU sessions on the release ISO:
 
@@ -413,10 +864,37 @@ Then it runs QEMU sessions on the release ISO:
 3. **Interactive shell.** The harness types commands on the serial port and
    presses keys on the emulated PS/2 keyboard through the QEMU monitor. It
    measures idle CPU time inside the guest and QEMU's host CPU use, and checks
-   that `reboot` resets the machine.
+   that `reboot` resets the machine. It also runs `w32conin.exe`
+   (win/samples) and types at it: a 40,000-character console write, a line
+   read with echo, a raw-mode read, ReadFile, Ctrl+C to a handler on a new
+   thread, and Ctrl+C with no handler.
 4. **Install, boot from disk, power cut.** The shell installs OpOS onto a
    blank NVMe disk. QEMU then boots that disk alone and runs a program from
    `C:`. While the shell's `stress` command writes files, the harness kills
    QEMU: a power cut. The host mounts a copy of the image with the same
    OpFS code (replaying the journal), checks it and verifies the written
-   files. OpOS then boots again and checks the same with `verify`.
+   files. OpOS then boots again and checks the same with `verify`. A
+   registry value flushed before the power cut must survive it, and one
+   never flushed must survive a `reboot`.
+5. **Windows C programs** (`win/tests/c`, also alone with `cargo xtask
+   ctest`). Each program is compiled with every toolchain found on the host:
+   MSVC `/MT` and `/MD` (Visual Studio 2022 Build Tools) and MinGW-w64 with
+   the MSVCRT and UCRT runtimes (WinLibs). Each build runs on the Windows
+   host to record its stdout, stderr and exit code; then the binaries go on
+   an OpFS test disk, OpOS boots with it, the shell starts the runner
+   (`win/runner`, which uses `CreateProcessW` with inherited file handles,
+   the same way on both systems), and the host reads the disk back and
+   compares byte for byte. The programs print nothing that depends on the
+   machine (no paths, times or ids); `tests.txt` gives their command-line
+   arguments; a program's standard input is `<program>.in` (a file) or
+   `<program>.pipe` (written into a pipe by the runner) when there is one,
+   else NUL. Helper DLLs and programs for the loader tests
+   (`win/tests/c/helpers`: `x.dll.c`, `x.exe.c`, `x.def` for an import
+   library; `// link:` and `// ship-as:` lines) are built once with MSVC;
+   without MSVC they are skipped on both sides. `registry.c` writes only
+   `HKCU\Software\OpOS-RegTest` on the host, deleted at the start and the
+   end of each run. In these programs, never call a function and
+   `GetLastError()` in the arguments of one `printf`: the order is
+   unspecified, and MSVC evaluates right to left.
+
+`cargo xtask ktest` runs only the kernel self-tests, for quick iteration.

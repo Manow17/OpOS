@@ -1,0 +1,98 @@
+//! NTSTATUS to Win32 error codes (what RtlNtStatusToDosError returns).
+
+/// The Win32 error for an NTSTATUS (RtlNtStatusToDosError).
+pub fn from_status(s: i32) -> u32 {
+    match s as u32 {
+        0 => 0,
+        0x0000_0102 => 1460,                 // STATUS_TIMEOUT -> ERROR_TIMEOUT
+        0x0000_0103 => 997,                  // STATUS_PENDING -> ERROR_IO_PENDING
+        0x8000_0005 => 234,                  // STATUS_BUFFER_OVERFLOW -> ERROR_MORE_DATA
+        0x8000_0006 => 18,                   // STATUS_NO_MORE_FILES
+        0x8000_001A => 259,                  // STATUS_NO_MORE_ENTRIES -> ERROR_NO_MORE_ITEMS
+        0xC000_0001 => 31,                   // STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE
+        0xC000_0002 => 1,                    // STATUS_NOT_IMPLEMENTED -> ERROR_INVALID_FUNCTION
+        0xC000_0003 => 87,                   // STATUS_INVALID_INFO_CLASS
+        0xC000_0004 => 24,                   // STATUS_INFO_LENGTH_MISMATCH -> ERROR_BAD_LENGTH
+        0xC000_0005 => 998,                  // STATUS_ACCESS_VIOLATION -> ERROR_NOACCESS
+        0xC000_0008 => 6,
+        0xC000_000D | 0xC000_00EF..=0xC000_00F8 => 87,
+        0xC000_000F => 2,                    // STATUS_NO_SUCH_FILE
+        0xC000_0010 => 1,                    // STATUS_INVALID_DEVICE_REQUEST
+        0xC000_0011 => 38,                   // STATUS_END_OF_FILE -> ERROR_HANDLE_EOF
+        0xC000_0017 => 8,                    // STATUS_NO_MEMORY -> ERROR_NOT_ENOUGH_MEMORY
+        0xC000_009A => 1450,                 // STATUS_INSUFFICIENT_RESOURCES -> ERROR_NO_SYSTEM_RESOURCES
+        0xC000_0018 => 487,                  // STATUS_CONFLICTING_ADDRESSES -> ERROR_INVALID_ADDRESS
+        0xC000_0022 => 5,                    // STATUS_ACCESS_DENIED
+        0xC000_0023 => 122,                  // STATUS_BUFFER_TOO_SMALL -> ERROR_INSUFFICIENT_BUFFER
+        0xC000_0024 => 6, // STATUS_OBJECT_TYPE_MISMATCH
+        0xC000_0033 => 123,                  // STATUS_OBJECT_NAME_INVALID -> ERROR_INVALID_NAME
+        0xC000_0034 => 2,                    // STATUS_OBJECT_NAME_NOT_FOUND -> ERROR_FILE_NOT_FOUND
+        0xC000_0035 => 183,                  // STATUS_OBJECT_NAME_COLLISION -> ERROR_ALREADY_EXISTS
+        0xC000_00D4 => 17,                   // STATUS_NOT_SAME_DEVICE -> ERROR_NOT_SAME_DEVICE
+        0xC000_003A => 3,                    // STATUS_OBJECT_PATH_NOT_FOUND -> ERROR_PATH_NOT_FOUND
+        0xC000_003B => 161,                  // STATUS_OBJECT_PATH_SYNTAX_BAD -> ERROR_BAD_PATHNAME
+        0xC000_0043 => 32,                   // STATUS_SHARING_VIOLATION
+        0xC000_0045 => 87,                   // STATUS_INVALID_PAGE_PROTECTION
+        0xC000_0056 => 5,                    // STATUS_DELETE_PENDING -> ERROR_ACCESS_DENIED
+        0xC000_007B => 193,                  // STATUS_INVALID_IMAGE_FORMAT -> ERROR_BAD_EXE_FORMAT
+        0xC000_007F => 112,                  // STATUS_DISK_FULL
+        0xC000_00A0 => 487,                  // STATUS_MEMORY_NOT_ALLOCATED -> ERROR_INVALID_ADDRESS
+        0xC000_00A2 => 19,                   // STATUS_MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT
+        0xC000_00BA => 5,                    // STATUS_FILE_IS_A_DIRECTORY -> ERROR_ACCESS_DENIED
+        0xC000_00BB => 50,                   // STATUS_NOT_SUPPORTED
+        0xC000_0101 => 145,                  // STATUS_DIRECTORY_NOT_EMPTY -> ERROR_DIR_NOT_EMPTY
+        0xC000_0103 => 267,                  // STATUS_NOT_A_DIRECTORY -> ERROR_DIRECTORY
+        0xC000_0106 => 206,                  // STATUS_NAME_TOO_LONG -> ERROR_FILENAME_EXCED_RANGE
+        0xC000_0121 => 5,                    // STATUS_CANNOT_DELETE -> ERROR_ACCESS_DENIED
+        0xC000_012D => 1455,                 // STATUS_COMMITMENT_LIMIT -> ERROR_COMMITMENT_LIMIT
+        0xC000_0135 => 126,  // STATUS_DLL_NOT_FOUND
+        0xC000_0138 => 182,                  // STATUS_ORDINAL_NOT_FOUND -> ERROR_INVALID_ORDINAL
+        0xC000_0139 => 127,                  // STATUS_ENTRYPOINT_NOT_FOUND -> ERROR_PROC_NOT_FOUND
+        0xC000_014B => 109,                  // STATUS_PIPE_BROKEN -> ERROR_BROKEN_PIPE
+        0xC000_00B1 => 232,                  // STATUS_PIPE_CLOSING -> ERROR_NO_DATA
+        0xC000_0142 => 1114,                 // STATUS_DLL_INIT_FAILED
+        0xC000_000B => 87,                   // STATUS_INVALID_CID
+        0xC000_014C => 1009,                 // STATUS_REGISTRY_CORRUPT -> ERROR_BADDB
+        0xC000_014D => 1016,                 // STATUS_REGISTRY_IO_FAILED
+        0xC000_017C => 1018,                 // STATUS_KEY_DELETED
+        0xC000_0180 => 1020,                 // STATUS_KEY_HAS_CHILDREN
+        0xC000_0181 => 1021,                 // STATUS_CHILD_MUST_BE_VOLATILE
+        0x4000_0035 => 0,                    // STATUS_OBJECT_NAME_EXISTS: a success (kernel32 reports 183 itself)
+        0xC000_0030 => 87,                   // STATUS_INVALID_PARAMETER_MIX
+        0xC000_0046 => 288,                  // STATUS_MUTANT_NOT_OWNED -> ERROR_NOT_OWNER
+        0xC000_0047 => 298,                  // STATUS_SEMAPHORE_LIMIT_EXCEEDED -> ERROR_TOO_MANY_POSTS
+        0xC000_0120 => 995,                  // STATUS_CANCELLED -> ERROR_OPERATION_ABORTED
+        0xC000_013A => 572,                  // STATUS_CONTROL_C_EXIT
+        0xC000_0235 => 6,                    // STATUS_HANDLE_NOT_CLOSABLE -> ERROR_INVALID_HANDLE
+        _ => 317,                            // ERROR_MR_MID_NOT_FOUND: no mapping
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every status in the table maps as the host's ntdll maps it.
+    #[test]
+    fn table_matches_windows() {
+        // SAFETY: ULONG RtlNtStatusToDosError(NTSTATUS).
+        let f: unsafe extern "system" fn(i32) -> u32 = unsafe { crate::host::func("ntdll.dll", "RtlNtStatusToDosError") };
+        let statuses: &[u32] = &[
+            0, 0x102, 0x103, 0x8000_0005, 0x8000_0006, 0x8000_001A, 0xC000_0001, 0xC000_0002, 0xC000_0003, 0xC000_0004,
+            0xC000_0005, 0xC000_0008, 0xC000_000D, 0xC000_00EF, 0xC000_00F1, 0xC000_00F8, 0xC000_000F, 0xC000_0010,
+            0xC000_0011, 0xC000_0017, 0xC000_009A, 0xC000_0018, 0xC000_0022, 0xC000_0023, 0xC000_0024, 0xC000_0033,
+            0xC000_0034, 0xC000_0035, 0xC000_00D4, 0xC000_003A, 0xC000_003B, 0xC000_0043, 0xC000_0045, 0xC000_0056,
+            0xC000_007B, 0xC000_007F, 0xC000_00A0, 0xC000_00A2, 0xC000_00BA, 0xC000_00BB, 0xC000_0101, 0xC000_0103,
+            0xC000_0106, 0xC000_0121, 0xC000_012D, 0xC000_0135, 0xC000_0138, 0xC000_0139, 0xC000_014B, 0xC000_00B1,
+            0xC000_0142, 0xC000_000B, 0xC000_014C, 0xC000_014D, 0xC000_017C, 0xC000_0180, 0xC000_0181, 0x4000_0035,
+            0xC000_0030, 0xC000_0046, 0xC000_0047, 0xC000_0120, 0xC000_013A, 0xC000_0235,
+        ];
+        let mut wrong = Vec::new();
+        for &s in statuses {
+            // SAFETY: a plain call.
+            let windows = unsafe { f(s as i32) };
+            if super::from_status(s as i32) != windows {
+                wrong.push(format!("{s:#010x}: ours {}, Windows {windows}", super::from_status(s as i32)));
+            }
+        }
+        assert!(wrong.is_empty(), "mappings differ from Windows:\n  {}", wrong.join("\n  "));
+    }
+}

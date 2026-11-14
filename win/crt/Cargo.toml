@@ -1,0 +1,16 @@
+[package]
+name = "opos-crt"
+description = "The C runtime shared by OpOS's msvcrt.dll and ucrtbase.dll: heap, file descriptors, stdio, strings, conversions, startup and exit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../abi" }
+opos-rtl = { path = "../rtl" }
+opos-dllrt = { path = "../dllrt" }

@@ -3,6 +3,7 @@
 
 use super::Process;
 use super::event::Event;
+use super::sync::{Mutant, Semaphore, Timer};
 use crate::mm::{PAGE_SIZE, pmm};
 use crate::ntstatus::*;
 use crate::sched::Thread;
@@ -11,17 +12,34 @@ use alloc::vec::Vec;
 
 pub const MAX_HANDLES: usize = 16 * 1024;
 
+/// Handle flags (HANDLE_FLAG_INHERIT, HANDLE_FLAG_PROTECT_FROM_CLOSE).
+pub const INHERIT: u8 = 1;
+pub const PROTECT_FROM_CLOSE: u8 = 2;
+
 #[derive(Clone)]
 pub enum Object {
     Process(Arc<Process>),
     Thread(Arc<Thread>),
     Event(Arc<Event>),
+    Mutant(Arc<Mutant>),
+    Semaphore(Arc<Semaphore>),
+    Timer(Arc<Timer>),
     File(Arc<crate::fs::File>),
+    Console(Arc<crate::wincon::Endpoint>),
+    Section(Arc<crate::syscall::section::Section>),
+    /// An open registry key.
+    Key(Arc<crate::registry::KeyObject>),
+    /// One end of an anonymous pipe.
+    Pipe(Arc<crate::pipe::End>),
+    /// The null device (`NUL`): reads find the end, writes vanish.
+    Null,
 }
 
-/// A free slot links to the next free one, so freeing never allocates.
+/// A free slot links to the next free one, so freeing never allocates. A
+/// used slot keeps its handle flags ([`INHERIT`]: child processes created
+/// with inheritance get it; [`PROTECT_FROM_CLOSE`]).
 enum Slot {
-    Used(Object),
+    Used(Object, u8),
     Free(Option<usize>),
 }
 
@@ -31,8 +49,12 @@ pub struct HandleTable {
     used: usize,
 }
 
+/// The slot of handle value `h`. The low two bits are tag bits, which
+/// Windows ignores (OBJ_HANDLE_TAGBITS): `h | 1`, `h | 2` and `h | 3` name
+/// the same handle as `h`.
 fn index(h: u64) -> Option<usize> {
-    if h == 0 || h % 4 != 0 || h > (MAX_HANDLES as u64) * 4 { None } else { Some((h / 4 - 1) as usize) }
+    let h = h & !3;
+    if h == 0 || h > (MAX_HANDLES as u64) * 4 { None } else { Some((h / 4 - 1) as usize) }
 }
 
 impl HandleTable {
@@ -44,6 +66,17 @@ impl HandleTable {
     /// back with the status, so the caller can release it after dropping
     /// the table's lock (releasing a file can sleep on disk I/O).
     pub fn insert(&mut self, object: Object) -> Result<u64, (NtStatus, Object)> {
+        self.insert_flags(object, 0)
+    }
+
+    /// [`insert`](Self::insert), inheritable by child processes if
+    /// `inherit`.
+    pub fn insert_with(&mut self, object: Object, inherit: bool) -> Result<u64, (NtStatus, Object)> {
+        self.insert_flags(object, if inherit { INHERIT } else { 0 })
+    }
+
+    /// [`insert`](Self::insert) with handle flags.
+    pub fn insert_flags(&mut self, object: Object, flags: u8) -> Result<u64, (NtStatus, Object)> {
         let i = match self.free {
             Some(i) => {
                 let Slot::Free(next) = self.slots[i] else { unreachable!("free list points at a used slot") };
@@ -64,15 +97,34 @@ impl HandleTable {
             }
             None => return Err((INSUFFICIENT_RESOURCES, object)),
         };
-        self.slots[i] = Slot::Used(object);
+        self.slots[i] = Slot::Used(object, flags);
         self.used += 1;
         Ok((i as u64 + 1) * 4)
     }
 
     pub fn get(&self, h: u64) -> Option<Object> {
         match self.slots.get(index(h)?)? {
-            Slot::Used(o) => Some(o.clone()),
+            Slot::Used(o, _) => Some(o.clone()),
             Slot::Free(_) => None,
+        }
+    }
+
+    /// The handle's flags.
+    pub fn flags(&self, h: u64) -> Option<u8> {
+        match self.slots.get(index(h)?)? {
+            Slot::Used(_, f) => Some(*f),
+            Slot::Free(_) => None,
+        }
+    }
+
+    /// Changes the handle's flags; false if there is no such handle.
+    pub fn set_flags(&mut self, h: u64, flags: u8) -> bool {
+        match index(h).and_then(|i| self.slots.get_mut(i)) {
+            Some(Slot::Used(_, f)) => {
+                *f = flags;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -82,10 +134,40 @@ impl HandleTable {
         if matches!(slot, Slot::Free(_)) {
             return None;
         }
-        let Slot::Used(o) = core::mem::replace(slot, Slot::Free(self.free)) else { unreachable!() };
+        let Slot::Used(o, _) = core::mem::replace(slot, Slot::Free(self.free)) else { unreachable!() };
         self.free = Some(i);
         self.used -= 1;
         Some(o)
+    }
+
+    /// A new table holding this one's inheritable handles at the same
+    /// values (a child created with handle inheritance, as on Windows).
+    pub fn inherited(&self) -> Result<HandleTable, NtStatus> {
+        let inheritable = |s: &Slot| matches!(s, Slot::Used(_, f) if f & INHERIT != 0);
+        let len = self.slots.iter().rposition(inheritable).map_or(0, |i| i + 1);
+        let mut slots = Vec::new();
+        if !pmm::user_headroom((len * size_of::<Slot>()).div_ceil(PAGE_SIZE as usize) + 1) || slots.try_reserve_exact(len).is_err() {
+            return Err(INSUFFICIENT_RESOURCES);
+        }
+        let mut used = 0;
+        for s in &self.slots[..len] {
+            slots.push(match s {
+                Slot::Used(o, f) if f & INHERIT != 0 => {
+                    used += 1;
+                    Slot::Used(o.clone(), *f)
+                }
+                _ => Slot::Free(None),
+            });
+        }
+        // The free list, lowest slot first.
+        let mut free = None;
+        for i in (0..len).rev() {
+            if let Slot::Free(next) = &mut slots[i] {
+                *next = free;
+                free = Some(i);
+            }
+        }
+        Ok(HandleTable { slots, free, used })
     }
 
     /// Empties the table (process exit) without allocating. Drop the result

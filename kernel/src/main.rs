@@ -19,11 +19,13 @@ mod initrd;
 mod input;
 mod irq;
 mod mm;
+mod pipe;
 mod ntstatus;
 mod panic;
 mod percpu;
 mod power;
 mod probe;
+mod registry;
 mod proc;
 mod sched;
 mod serial;
@@ -34,13 +36,14 @@ mod syscall;
 mod tests;
 mod time;
 mod timer;
+mod wincon;
 
 use arch::{apic, cpu, ioapic, vectors};
 use core::sync::atomic::Ordering;
 use opos_bootinfo::BootInfo;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PHASE: &str = "Phase 3: storage";
+pub const PHASE: &str = "Phase 4: Windows base";
 
 /// Entry point, jumped to by the OpOS UEFI loader (see `opos_bootinfo`).
 #[unsafe(no_mangle)]
@@ -121,6 +124,8 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     let ioapics = ioapic::init();
     let timer_mode = timer::init_bsp();
     sched::init_bsp();
+    sched::start_reaper();
+    proc::sync::start_timer_thread();
     bsp.stats.online_tsc.store(cpu::rdtsc(), Ordering::Relaxed);
     bsp.online.store(true, Ordering::Release);
     kok!("Interrupts: local APIC ({:?}), {} IO-APIC(s), timer {:?}", apic_mode, ioapics, timer_mode);
@@ -165,6 +170,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     for v in fs::volumes() {
         kprintln!("  {}", fs::describe(&v));
     }
+    registry::init();
 
     print_summary();
     kprintln!("OPOS-READY");

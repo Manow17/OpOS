@@ -1,10 +1,12 @@
 //! OpOS build tool. Run `cargo xtask help`.
 
+mod ctests;
 mod fat;
 mod image_check;
 mod initrd;
 mod iso;
 mod qemu;
+mod win32;
 
 use std::env;
 use std::fs;
@@ -20,6 +22,8 @@ commands:
   build            compile the boot loader and kernel
   iso              build build/opos.iso (bootable from CD/DVD and USB on UEFI PCs)
   test             host unit tests + boot the ISO in QEMU and run the kernel self-tests
+  ctest            only the Windows C program comparison (built, run on Windows and in OpOS)
+  ktest            only the kernel self-tests in QEMU
   run [options]    boot the ISO in a QEMU window (serial log in this terminal)
       --smp N      number of CPUs (default 4)
       --mem MB     memory in MiB (default 512)
@@ -48,6 +52,8 @@ fn main() -> ExitCode {
         "build" => build().map(|_| ()),
         "iso" => make_iso().map(|_| ()),
         "test" => test().map(|_| ()),
+        "ctest" => ctest(),
+        "ktest" => ktest(),
         "run" => run(rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
@@ -87,14 +93,28 @@ struct Binaries {
     kernel: PathBuf,
     /// (initrd name, path) of each user program.
     programs: Vec<(String, PathBuf)>,
+    /// The test runner for Windows programs (goes on a test disk).
+    runner: PathBuf,
 }
 
-/// User programs packed into the initrd.
+/// Boot programs packed into the initrd (freestanding, no imports).
 const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
+/// Windows programs of OpOS's own, packed into the initrd for the tests.
+const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin"];
+/// The system DLLs, packed into the initrd (the "known DLLs").
+const SYSTEM_DLLS: &[(&str, &str)] = &[
+    ("opos-ntdll", "ntdll"),
+    ("opos-kernel32", "kernel32"),
+    ("opos-advapi32", "advapi32"),
+    ("opos-msvcrt", "msvcrt"),
+    ("opos-ucrtbase", "ucrtbase"),
+    ("opos-vcruntime", "vcruntime140"),
+];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
-/// User programs are freestanding Windows-format executables: no CRT, no
-/// imports, our own entry point, linked with Rust's bundled lld.
-const USER_RUSTFLAGS: &str = "-C linker=rust-lld -C panic=abort -C link-arg=/NODEFAULTLIB     -C link-arg=/ENTRY:opos_start -C link-arg=/SUBSYSTEM:CONSOLE -C link-arg=/DYNAMICBASE";
+/// User-mode code is Windows-format (PE32+), linked with Rust's bundled
+/// lld and no Microsoft libraries; each package's build.rs adds its own
+/// link settings (entry point, base address).
+const USER_RUSTFLAGS: &str = "-C linker=rust-lld -C panic=abort";
 
 fn build() -> Result<Binaries, String> {
     for (what, package, target) in
@@ -109,23 +129,30 @@ fn build() -> Result<Binaries, String> {
             return Err(format!("building the {what} failed"));
         }
     }
-    step(&format!("Building the user programs ({USER_TARGET}, PE32+)"));
+    step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
+    let mut packages = vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner"];
+    for (package, _) in SYSTEM_DLLS {
+        packages.extend(["--package", package]);
+    }
     let status = cargo()
-        .args(["build", "--release", "--package", "opos-user", "--target", USER_TARGET])
-        .env("RUSTFLAGS", USER_RUSTFLAGS.split_whitespace().collect::<Vec<_>>().join(" "))
+        .args(["build", "--release", "--target", USER_TARGET])
+        .args(&packages)
+        .env("RUSTFLAGS", USER_RUSTFLAGS)
         .status()
         .map_err(|e| format!("running cargo: {e}"))?;
     if !status.success() {
         return Err("building the user programs failed".into());
     }
     let t = root().join("target");
+    let out = t.join(USER_TARGET).join("release");
+    let mut programs: Vec<(String, PathBuf)> =
+        USER_PROGRAMS.iter().chain(WIN_SAMPLES).map(|p| (format!("{p}.exe"), out.join(format!("{p}.exe")))).collect();
+    programs.extend(SYSTEM_DLLS.iter().map(|(_, d)| (format!("{d}.dll"), out.join(format!("{d}.dll")))));
     Ok(Binaries {
         loader: t.join("x86_64-unknown-uefi/release/opos-boot.efi"),
         kernel: t.join("x86_64-unknown-none/release/opos-kernel"),
-        programs: USER_PROGRAMS
-            .iter()
-            .map(|p| (format!("{p}.exe"), t.join(USER_TARGET).join("release").join(format!("{p}.exe"))))
-            .collect(),
+        programs,
+        runner: out.join("runtests.exe"),
     })
 }
 
@@ -138,7 +165,10 @@ fn write(p: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 fn make_iso() -> Result<PathBuf, String> {
-    let bins = build()?;
+    make_iso_with(build()?)
+}
+
+fn make_iso_with(bins: Binaries) -> Result<PathBuf, String> {
     step("Writing the EFI system partition and ISO image");
     let loader = read(&bins.loader)?;
     let kernel = read(&bins.kernel)?;
@@ -175,6 +205,15 @@ fn parse_kv(line: &str, key: &str) -> Option<u64> {
     line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
 }
 
+fn ctest() -> Result<(), String> {
+    let bins = build()?;
+    let runner = bins.runner.clone();
+    let iso = make_iso_with(bins)?;
+    let q = qemu::locate()?;
+    step("Windows C programs (MSVC /MT and /MD, MinGW MSVCRT and UCRT): run on Windows and in OpOS, compared");
+    ctests::run(&q, &iso, &out_dir(), &runner, TEST_MEMORY_MB, TEST_CPUS).map(|_| ())
+}
+
 fn test() -> Result<(), String> {
     step("Host unit tests (FAT, ISO and initrd writers)");
     let status = cargo().args(["test", "--quiet", "--package", "xtask"]).status().map_err(|e| e.to_string())?;
@@ -186,8 +225,15 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("storage tests failed".into());
     }
+    step("Registry hive tests on the host (regf files written and read, model-based edits, damaged files)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-hive"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("registry hive tests failed".into());
+    }
 
-    let iso = make_iso()?;
+    let bins = build()?;
+    let runner = bins.runner.clone();
+    let iso = make_iso_with(bins)?;
     let q = qemu::locate()?;
     let dir = out_dir();
     let mut report = String::new();
@@ -195,42 +241,7 @@ fn test() -> Result<(), String> {
 
     // 1. In-kernel self-tests on the shipped image, with a blank disk on
     // each kind of controller.
-    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks)"));
-    let disks = test_disks(&dir, "test")?;
-    let cmd = q.command(&qemu::Machine {
-        iso: Some(iso.clone()),
-        disks: disks.clone(),
-        memory_mb: TEST_MEMORY_MB,
-        cpus: TEST_CPUS,
-        headless: true,
-        cmdline: Some(format!("opos.test opos.expect_cpus={TEST_CPUS} opos.expect_disks={}", disks.len())),
-        debug_exit: true,
-        monitor_port: None,
-        vars: dir.join("test-vars.fd"),
-    })?;
-    let mut s = qemu::Session::start(cmd, None, true)?;
-    let result = s.wait_for(|l| l.contains("OPOS-TEST-RESULT"), secs(300));
-    let status = s.wait_exit(secs(15));
-    let (lines, stderr) = s.finish();
-    write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
-    let Some(result) = result else {
-        return Err(format!("the self-tests did not finish (log: {})", dir.join("test-serial.log").display()));
-    };
-    let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
-    let code = status.and_then(|s| s.code());
-    if fail != 0 || pass == 0 || code != Some(33) {
-        if !stderr.trim().is_empty() {
-            eprintln!("qemu stderr:\n{}", stderr.trim());
-        }
-        return Err(format!("kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33)"));
-    }
-    report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed\n"));
-    // Metrics come from the kernel and from user programs ("[name:pid] ...").
-    for l in &lines {
-        if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
-            report.push_str(&format!("  {metric}\n"));
-        }
-    }
+    kernel_tests(&q, &iso, &dir, &mut report)?;
 
     // 2. Normal boot: time to OPOS-READY.
     step("Normal boot in QEMU (boot-time measurement)");
@@ -293,8 +304,66 @@ fn test() -> Result<(), String> {
     step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
     install_and_crash(&q, &iso, &dir, &mut report)?;
 
+    // 5. C programs built with MSVC and MinGW: Windows's output and exit
+    // codes against OpOS's.
+    step("Windows C programs (MSVC /MT and /MD, MinGW MSVCRT and UCRT): run on Windows and in OpOS, compared");
+    report.push_str(&ctests::run(&q, &iso, &dir, &runner, TEST_MEMORY_MB, TEST_CPUS)?);
+
     write(&dir.join("test-report.txt"), report.as_bytes())?;
     step("All tests passed");
+    print!("{report}");
+    Ok(())
+}
+
+/// The in-kernel self-tests on the shipped image, with a blank disk on
+/// each kind of controller; adds the result and metrics to `report`.
+fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
+    let secs = Duration::from_secs;
+    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks)"));
+    let disks = test_disks(dir, "test")?;
+    let cmd = q.command(&qemu::Machine {
+        iso: Some(iso.to_path_buf()),
+        disks: disks.clone(),
+        memory_mb: TEST_MEMORY_MB,
+        cpus: TEST_CPUS,
+        headless: true,
+        cmdline: Some(format!("opos.test opos.expect_cpus={TEST_CPUS} opos.expect_disks={}", disks.len())),
+        debug_exit: true,
+        monitor_port: None,
+        vars: dir.join("test-vars.fd"),
+    })?;
+    let mut s = qemu::Session::start(cmd, None, true)?;
+    let result = s.wait_for(|l| l.contains("OPOS-TEST-RESULT"), secs(300));
+    let status = s.wait_exit(secs(15));
+    let (lines, stderr) = s.finish();
+    write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
+    let Some(result) = result else {
+        return Err(format!("the self-tests did not finish (log: {})", dir.join("test-serial.log").display()));
+    };
+    let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
+    let code = status.and_then(|s| s.code());
+    if fail != 0 || pass == 0 || code != Some(33) {
+        if !stderr.trim().is_empty() {
+            eprintln!("qemu stderr:\n{}", stderr.trim());
+        }
+        return Err(format!("kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33)"));
+    }
+    report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed\n"));
+    // Metrics come from the kernel and from user programs ("[name:pid] ...").
+    for l in &lines {
+        if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
+            report.push_str(&format!("  {metric}\n"));
+        }
+    }
+
+    Ok(())
+}
+
+fn ktest() -> Result<(), String> {
+    let iso = make_iso()?;
+    let q = qemu::locate()?;
+    let mut report = String::new();
+    kernel_tests(&q, &iso, &out_dir(), &mut report)?;
     print!("{report}");
     Ok(())
 }
@@ -318,6 +387,53 @@ fn parse_f64(line: &str, key: &str) -> Option<f64> {
     line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
 }
 
+/// Types at w32conin.exe (win/samples) while the shell runs it: what is
+/// typed is console input then, Ctrl+C included.
+fn console_input(s: &mut qemu::Session) -> Result<(), String> {
+    let secs = Duration::from_secs;
+    let expect = |s: &mut qemu::Session, want: &str| -> Result<String, String> {
+        s.wait_for(|l| l.contains(want), secs(30)).ok_or_else(|| format!("w32conin: no line with {want:?}"))
+    };
+    s.send_serial("run w32conin\n")?;
+    let line = expect(s, "conin: big write")?;
+    if !line.contains("conin: big write ok 1 chars 40000") {
+        return Err(format!("w32conin's 40000-character WriteConsoleW: {line:?}"));
+    }
+    expect(s, "conin: type a line")?;
+    s.send_serial("hello world\n")?;
+    // The typed characters are echoed, then the program reports the line.
+    s.wait_for(|l| l.trim() == "hello world", secs(30)).ok_or("w32conin: the typed line was not echoed")?;
+    let line = expect(s, "conin: line [")?;
+    if !line.contains("conin: line [hello world] ok 1 chars 13") {
+        return Err(format!("w32conin read the line as {line:?}"));
+    }
+    expect(s, "conin: raw mode, type xyz")?;
+    s.send_serial("xyz")?;
+    let line = expect(s, "conin: raw [")?;
+    if !line.contains("conin: raw [xyz]") {
+        return Err(format!("w32conin raw read: {line:?}"));
+    }
+    expect(s, "conin: press ctrl-c")?;
+    s.type_keys(&["ctrl-c"])?;
+    let line = expect(s, "conin: handler ran")?;
+    if !line.contains("conin: handler ran 0 event 0 on another thread") {
+        return Err(format!("w32conin Ctrl+C: {line:?}"));
+    }
+    expect(s, "conin: type another line")?;
+    s.send_serial("second\n")?;
+    let line = expect(s, "conin: file read [")?;
+    if !line.contains("conin: file read [second] ok 1 bytes 8") {
+        return Err(format!("w32conin ReadFile: {line:?}"));
+    }
+    expect(s, "conin: ctrl-c again ends me")?;
+    s.type_keys(&["ctrl-c"])?;
+    let line = expect(s, "OPOS-RUN w32conin.exe")?;
+    if !line.contains("exit=0xc000013a") {
+        return Err(format!("the default Ctrl+C handler did not end w32conin: {line:?}"));
+    }
+    Ok(())
+}
+
 /// Talks to the kernel shell like a user would.
 fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
@@ -338,6 +454,9 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
         return Err(format!("`run hello` failed: {line:?}"));
     }
     println!("    run hello.exe from the shell: ok");
+
+    console_input(s)?;
+    println!("    console input (line with echo, raw, ReadFile, Ctrl+C handler and default): ok");
 
     s.send_serial("cpus\n")?;
     let line = s.wait_for(|l| l.starts_with("CPUs online:"), secs(15)).ok_or("`cpus` printed nothing")?;
@@ -367,7 +486,7 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
     s.send_serial("reboot\n")?;
     s.wait_exit(secs(20)).ok_or("`reboot` did not reset the machine")?;
     println!("    reboot: ok");
-    report.push_str("shell: serial input, PS/2 keyboard, `run hello`, `cpus`, `stat` and `reboot` work\n");
+    report.push_str("shell: serial input, PS/2 keyboard, `run hello`, console input and Ctrl+C in a Windows program, `cpus`, `stat` and `reboot` work\n");
     report.push_str(&idle);
     report.push('\n');
     Ok(())
@@ -433,6 +552,18 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
         Some(l) => return Err(fail(format!("running a program from C: failed: {}", l.trim()), s, "disk-boot-serial.log")),
         None => return Err(fail("running a program from C: printed nothing".into(), s, "disk-boot-serial.log")),
     }
+    // The registry is saved on an installed system: a value flushed now must
+    // survive the power cut below.
+    if !s.lines.iter().any(|l| l.contains("Registry: hives in C:\\OpOS\\Config")) {
+        return Err(fail("booted from the disk, but the registry is not kept on C:".into(), s, "disk-boot-serial.log"));
+    }
+    for (cmd, want) in [("reg set HKLM\\SOFTWARE\\OpOS-Test Flushed before-the-power-cut\n", "OPOS-REG set"), ("reg flush HKLM\\SOFTWARE\\OpOS-Test\n", "OPOS-REG flushed (saved)")] {
+        s.send_serial(cmd)?;
+        match s.wait_for(|l| l.contains("OPOS-REG"), secs(20)) {
+            Some(l) if l.contains(want) => {}
+            other => return Err(fail(format!("`{}` gave {:?}", cmd.trim(), other.map(|l| l.trim().to_string())), s, "disk-boot-serial.log")),
+        }
+    }
     s.send_serial("stress C: 1000\n")?;
     let synced_at_least = |l: &str| l.split_once("OPOS-SYNCED ").and_then(|(_, k)| k.trim().parse::<u64>().ok()).is_some_and(|k| k >= 60);
     if s.wait_for(synced_at_least, secs(180)).is_none() {
@@ -467,14 +598,40 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
         Some(l) => return Err(fail(format!("recovery check in OpOS failed: {}", l.trim()), s, "recovery-serial.log")),
         None => return Err(fail("the recovery check printed nothing".into(), s, "recovery-serial.log")),
     };
+    // The value flushed before the power cut is there; a new one, never
+    // flushed, must be saved by the reboot.
+    let reg = |s: &mut qemu::Session, cmd: &str, want: &str| -> Result<(), String> {
+        s.send_serial(&format!("{cmd}\n"))?;
+        match s.wait_for(|l| l.contains("OPOS-REG"), secs(20)) {
+            Some(l) if l.contains(want) => Ok(()),
+            other => Err(format!("`{cmd}` gave {:?} (expected {want})", other.map(|l| l.trim().to_string()))),
+        }
+    };
+    let checks = reg(&mut s, "reg get HKLM\\SOFTWARE\\OpOS-Test Flushed", "OPOS-REG Flushed=before-the-power-cut")
+        .and_then(|_| reg(&mut s, "reg set HKCU\\Software\\OpOS-Test Lazy saved-by-the-reboot", "OPOS-REG set"));
+    if let Err(e) = checks {
+        return Err(fail(format!("registry after the power cut: {e}"), s, "recovery-serial.log"));
+    }
     s.send_serial("reboot\n")?;
-    s.wait_exit(secs(30));
+    s.wait_exit(secs(30)).ok_or("`reboot` after the recovery check did not reset the machine")?;
     let (lines, _) = s.finish();
     write(&dir.join("recovery-serial.log"), lines.join("\n").as_bytes())?;
+    let mut s = session(q, None, &img, &vars)?;
+    if s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).is_none() {
+        return Err(fail("OpOS did not boot again after the recovery check".into(), s, "reboot-serial.log"));
+    }
+    let checks = reg(&mut s, "reg get HKCU\\Software\\OpOS-Test Lazy", "OPOS-REG Lazy=saved-by-the-reboot")
+        .and_then(|_| reg(&mut s, "reg get HKLM\\SOFTWARE\\OpOS-Test Flushed", "OPOS-REG Flushed=before-the-power-cut"));
+    if let Err(e) = checks {
+        return Err(fail(format!("registry after a reboot: {e}"), s, "reboot-serial.log"));
+    }
+    let (lines, _) = s.finish();
+    write(&dir.join("reboot-serial.log"), lines.join("\n").as_bytes())?;
+    println!("    registry: a flushed value survived the power cut, an unflushed one the reboot");
     let line = line.trim();
     println!("    OpOS: {}", line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1));
     report.push_str(&format!(
-        "install: {install_ms} ms to a blank NVMe disk; boot from it {boot_ms} ms; power cut after {synced} synced files: host replayed {} transaction(s), fsck clean; OpOS {}\n",
+        "install: {install_ms} ms to a blank NVMe disk; boot from it {boot_ms} ms; power cut after {synced} synced files: host replayed {} transaction(s), fsck clean; OpOS {}; registry kept across the power cut and a reboot\n",
         r.replayed,
         line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1)
     ));

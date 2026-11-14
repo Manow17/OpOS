@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "opos-advapi32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-boot"
 version = "0.1.0"
 dependencies = [
@@ -14,11 +24,71 @@ name = "opos-bootinfo"
 version = "0.1.0"
 
 [[package]]
+name = "opos-crt"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-dllmem"
+version = "0.1.0"
+
+[[package]]
+name = "opos-dllrt"
+version = "0.1.0"
+dependencies = [
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-hive"
+version = "0.1.0"
+
+[[package]]
 name = "opos-kernel"
 version = "0.1.0"
 dependencies = [
  "opos-bootinfo",
+ "opos-hive",
+ "opos-rtl",
  "opos-storage",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-kernel32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-msvcrt"
+version = "0.1.0"
+dependencies = [
+ "opos-crt",
+]
+
+[[package]]
+name = "opos-ntdll"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-rtl"
+version = "0.1.0"
+dependencies = [
+ "opos-winabi",
 ]
 
 [[package]]
@@ -26,8 +96,42 @@ name = "opos-storage"
 version = "0.1.0"
 
 [[package]]
+name = "opos-ucrtbase"
+version = "0.1.0"
+dependencies = [
+ "opos-crt",
+]
+
+[[package]]
 name = "opos-user"
 version = "0.1.0"
+
+[[package]]
+name = "opos-vcruntime"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-winabi"
+version = "0.1.0"
+
+[[package]]
+name = "opos-winrunner"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-winsamples"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+]
 
 [[package]]
 name = "xtask"

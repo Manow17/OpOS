@@ -407,6 +407,14 @@ pub fn tlb_shootdown_mask(addr: u64, mask: u64) {
     }
 }
 
+/// Makes every other online CPU take an interrupt, and waits until each
+/// has (NtFlushProcessWriteBuffers: an interrupt drains a CPU's store
+/// buffer). Must not be called with spinlocks held.
+pub fn serialize_all_cpus() {
+    // A shootdown of page 0, which is never mapped.
+    tlb_shootdown(0);
+}
+
 pub fn shootdown_count() -> u64 {
     SHOOTDOWNS.load(Ordering::Relaxed)
 }

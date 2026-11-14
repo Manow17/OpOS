@@ -35,3 +35,22 @@ pub fn read_byte() -> u8 {
         READERS.wait_until(|| !BUFFER.lock().is_empty());
     }
 }
+
+/// Blocks until a byte is available or `stop` is set (then None).
+pub fn read_byte_or_stop(stop: &core::sync::atomic::AtomicBool) -> Option<u8> {
+    use core::sync::atomic::Ordering;
+    loop {
+        if let Some(b) = BUFFER.lock().pop_front() {
+            return Some(b);
+        }
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        READERS.wait_until(|| !BUFFER.lock().is_empty() || stop.load(Ordering::Acquire));
+    }
+}
+
+/// Wakes every reader (after setting a `stop` flag).
+pub fn wake_readers() {
+    READERS.wake_all();
+}

@@ -12,9 +12,14 @@
 //! a killer that finds the thread running interrupts its CPU, so a kill can
 //! never be lost.
 
+pub mod dispatcher;
 pub mod event;
+pub mod except;
 pub mod handle;
 pub mod image;
+pub mod names;
+pub mod params;
+pub mod sync;
 
 use crate::arch::fpu::FpuState;
 use crate::arch::idt::InterruptFrame;
@@ -28,7 +33,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use handle::HandleTable;
 use image::Image;
 
@@ -44,6 +49,16 @@ pub struct Process {
     pub aspace: Arc<AddressSpace>,
     pub image: Arc<Image>,
     pub peb: u64,
+    /// ntdll as mapped in a Windows process (one with imports); None for
+    /// the freestanding boot programs.
+    pub ntdll: Option<Arc<Image>>,
+    /// Where every thread of a Windows process enters user mode
+    /// (`ntdll!LdrInitializeThunk`); 0 for boot programs.
+    pub thread_entry: u64,
+    /// Where exceptions are handed to user mode
+    /// (`ntdll!KiUserExceptionDispatcher`); 0 for boot programs (and while ntdll has none), whose
+    /// exceptions end them.
+    pub exception_dispatcher: u64,
     pub handles: SpinLock<HandleTable>,
     threads: SpinLock<Vec<Arc<Thread>>>,
     live: AtomicUsize,
@@ -52,6 +67,17 @@ pub struct Process {
     exited: AtomicBool,
     /// Woken when the process has exited.
     pub exit_waiters: WaitQueue,
+    /// Dispatcher state: signaled once the process has exited.
+    pub signal: dispatcher::DCell<dispatcher::Header>,
+    /// kernel32's control routine (`CtrlRoutine(event)`), started in a new
+    /// thread on Ctrl+C; 0 if none was registered.
+    pub ctrl_routine: AtomicU64,
+    /// Held while the kernel writes into the TEBs of the process's threads
+    /// (TLS services); an exiting thread frees its TEB under it, so a TEB
+    /// found in `threads` stays mapped while the lock is held.
+    pub teb_lock: sched::Mutex<()>,
+    /// ProcessDefaultHardErrorMode (SetErrorMode's flags).
+    pub hard_error_mode: AtomicU32,
 }
 
 impl Process {
@@ -87,6 +113,15 @@ pub struct UserThread {
     entered: AtomicBool,
     kill_status: AtomicI32,
     exit_status: AtomicI32,
+    /// Set by NtAlertThreadByThreadId, consumed by NtWaitForAlertByThreadId.
+    pub alerted: AtomicBool,
+    /// Where the thread sleeps in NtWaitForAlertByThreadId.
+    pub alert_waiters: WaitQueue,
+    /// Set once the thread was handed to the scheduler (a thread created
+    /// suspended is not, until it is resumed or killed).
+    started: AtomicBool,
+    /// NtResumeThread count of a thread created suspended.
+    suspend_count: AtomicU32,
 }
 
 impl UserThread {
@@ -125,26 +160,108 @@ pub fn spawn_suspended(name: &str, arg: u64) -> Result<(Arc<Process>, Arc<Thread
     spawn_inner(name, arg, false)
 }
 
-/// Starts a thread created suspended.
+/// Starts a thread created suspended (unless it was started already).
 pub fn resume_new_thread(t: Arc<Thread>) {
-    sched::start(t);
+    start_once(&t);
+}
+
+/// Hands a user thread to the scheduler the first time only.
+fn start_once(t: &Arc<Thread>) {
+    if let Some(u) = t.user.as_ref() {
+        if !u.started.swap(true, Ordering::AcqRel) {
+            sched::start(t.clone());
+        }
+    }
+}
+
+/// NtResumeThread: decrements the suspend count of a thread created
+/// suspended and starts it when the count reaches 0. Returns the previous
+/// count. (Threads are only ever suspended at creation.)
+pub fn resume_thread(t: &Arc<Thread>) -> u32 {
+    let Some(u) = t.user.as_ref() else { return 0 };
+    let previous = u.suspend_count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).unwrap_or(0);
+    if previous == 1 {
+        start_once(t);
+    }
+    previous
 }
 
 fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
+    let image = image::get(name)?;
+    let params = if image.imports { Some(default_params(name)) } else { None };
+    create(image, params, arg, run, None)
+}
+
+/// Starts the Windows program at DOS path `path` with `params` (None =
+/// defaults for the program). Its standard handles are the system console
+/// unless the parameters name others.
+pub fn spawn_win32(path: &str, params: Option<params::Params>) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
+    let image = image::get(path)?;
+    let params = params.unwrap_or_else(|| default_params(path));
+    create(image, Some(params), 0, true, None)
+}
+
+/// Starts the Windows program at DOS path `path` for process `parent`
+/// (OpCreateUserProcess). With `inherit` the child's handle table starts
+/// as a copy of the parent's inheritable handles, at the same values.
+/// With `std_from`, the parent's standard handles (input, output, error),
+/// the child gets them too, as Windows gives a console program its
+/// parent's when CreateProcess is not told others: an inherited one keeps
+/// its value, any other is copied into the child.
+pub fn spawn_child(parent: &Arc<Process>, path: &str, mut params: params::Params, inherit: bool, std_from: Option<[u64; 3]>) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
+    let image = image::get(path)?;
+    if let Some(std) = std_from {
+        params.copy_std = Some((parent.clone(), std, inherit));
+    }
+    create(image, Some(params), 0, true, inherit.then_some(parent))
+}
+
+/// Parameters for a program the kernel starts: its path as command line,
+/// its directory as current directory, the default environment.
+pub fn default_params(path: &str) -> params::Params {
+    let dir = path.rfind('\\').map_or("", |i| &path[..=i]);
+    let drive = path.chars().next().filter(|c| c.is_ascii_alphabetic() && path[1..].starts_with(':')).unwrap_or('C');
+    let quoted = if path.contains(' ') { alloc::format!("\"{path}\"") } else { String::from(path) };
+    params::Params {
+        image_path: params::utf16(path),
+        command_line: params::utf16(&quoted),
+        current_directory: params::utf16(if dir.is_empty() { "C:\\" } else { dir }),
+        environment: params::default_environment(drive),
+        show_window: 1,
+        ..Default::default()
+    }
+}
+
+/// Creates a process for `image`. With `params` it is a Windows process:
+/// ntdll is mapped, the PEB, process parameters and console handles are set
+/// up and the first thread enters `ntdll!LdrInitializeThunk(entry, peb)`.
+/// Without, it is a boot program entered at `entry(arg)`.
+fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool, inherit_from: Option<&Arc<Process>>) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
     if PROCESSES.lock().len() >= MAX_PROCESSES {
         return Err(INSUFFICIENT_RESOURCES);
     }
-    let image = image::get(name)?;
     let aspace = AddressSpace::new().ok_or(NO_MEMORY)?;
     aspace.map_image(&image)?;
+    let (ntdll, thread_entry, exception_dispatcher) = if params.is_some() {
+        let ntdll = image::known_dll("ntdll.dll")?;
+        aspace.map_image(&ntdll)?;
+        let entry = ntdll.export("LdrInitializeThunk").ok_or(INVALID_IMAGE_FORMAT)?;
+        // Optional: without it, an exception ends the process.
+        let dispatcher = ntdll.export("KiUserExceptionDispatcher").unwrap_or(0);
+        (Some(ntdll), entry, dispatcher)
+    } else {
+        (None, 0, 0)
+    };
     let (peb, _) = aspace.allocate(0, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, prot::READWRITE, Kind::Private)?;
-    aspace.write_bytes(peb + 0x10, &image.base.to_le_bytes())?; // PEB.ImageBaseAddress
     let p = Arc::new(Process {
         pid: NEXT_PID.fetch_add(1, Ordering::Relaxed) * 4,
-        name: String::from(image.name.as_str()),
+        name: String::from(image.name.rsplit('\\').next().unwrap_or(&image.name)),
         aspace,
         image: image.clone(),
         peb,
+        ntdll,
+        thread_entry,
+        exception_dispatcher,
         handles: SpinLock::new(HandleTable::new()),
         threads: SpinLock::new(Vec::new()),
         live: AtomicUsize::new(0),
@@ -152,22 +269,125 @@ fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thr
         terminating: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         exit_waiters: WaitQueue::new(),
+        signal: dispatcher::DCell::new(dispatcher::Header::new(0)),
+        ctrl_routine: AtomicU64::new(0),
+        teb_lock: sched::Mutex::new(()),
+        hard_error_mode: AtomicU32::new(0),
     });
     PROCESSES.lock().push(p.clone());
-    match new_thread(&p, image.entry, arg, 0, image.stack_reserve, run) {
-        Ok(t) => Ok((p, t)),
-        Err(e) => {
-            PROCESSES.lock().retain(|x| !Arc::ptr_eq(x, &p));
-            p.terminating.store(true, Ordering::Release);
-            finish_process(&p, e);
-            Err(e)
+    let fail = |p: &Arc<Process>, e: NtStatus| {
+        PROCESSES.lock().retain(|x| !Arc::ptr_eq(x, p));
+        p.terminating.store(true, Ordering::Release);
+        finish_process(p, e);
+        e
+    };
+    if let Some(parent) = inherit_from {
+        // Built under the parent's lock only; the child is not running yet.
+        let table = parent.handles.lock().inherited();
+        match table {
+            Ok(t) => *p.handles.lock() = t,
+            Err(e) => return Err(fail(&p, e)),
         }
     }
+    if let Err(e) = setup_peb(&p, params) {
+        return Err(fail(&p, e));
+    }
+    let (start, a1, a2) = if p.thread_entry != 0 { (p.thread_entry, image.entry, p.peb) } else { (image.entry, arg, 0) };
+    match new_thread(&p, start, a1, a2, image.stack_reserve, run) {
+        Ok(t) => Ok((p, t)),
+        Err(e) => Err(fail(&p, e)),
+    }
+}
+
+/// Fills the PEB; for a Windows process also writes the process
+/// parameters, with console handles as the standard handles unless the
+/// parameters give others.
+fn setup_peb(p: &Arc<Process>, params: Option<params::Params>) -> Result<(), NtStatus> {
+    use opos_winabi::peb as off;
+    let mut b = [0u8; off::SIZE];
+    let put32 = |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |b: &mut [u8], at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    let image = &p.image;
+    put64(&mut b, off::IMAGE_BASE_ADDRESS, image.base);
+    if let Some(mut params) = params {
+        let cpus = crate::percpu::online().count() as u32;
+        put32(&mut b, off::NUMBER_OF_PROCESSORS, cpus);
+        put64(&mut b, off::HEAP_SEGMENT_RESERVE, image.heap_reserve.max(0x10_0000));
+        put64(&mut b, off::HEAP_SEGMENT_COMMIT, image.heap_commit.max(0x1000));
+        put32(&mut b, off::MAXIMUM_NUMBER_OF_HEAPS, 16);
+        put32(&mut b, off::OS_MAJOR_VERSION, off::OS_MAJOR);
+        put32(&mut b, off::OS_MINOR_VERSION, off::OS_MINOR);
+        b[off::OS_BUILD_NUMBER..off::OS_BUILD_NUMBER + 2].copy_from_slice(&off::OS_BUILD.to_le_bytes());
+        put32(&mut b, off::OS_PLATFORM_ID, off::VER_PLATFORM_WIN32_NT);
+        put32(&mut b, off::IMAGE_SUBSYSTEM, u32::from(image.subsystem));
+        put32(&mut b, off::IMAGE_SUBSYSTEM_MAJOR_VERSION, u32::from(image.subsystem_version.0));
+        put32(&mut b, off::IMAGE_SUBSYSTEM_MINOR_VERSION, u32::from(image.subsystem_version.1));
+        put64(&mut b, off::ACTIVE_PROCESS_AFFINITY_MASK, if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 });
+        put32(&mut b, off::SESSION_ID, 1);
+        if let Some((parent, std, inherited)) = params.copy_std.take() {
+            params.std_handles = parent_std_handles(p, &parent, std, inherited);
+        }
+        if params.std_handles == [0; 3] {
+            params.std_handles = console_handles(p)?;
+            params.console_handle = params.std_handles[0];
+        }
+        let block = params::write(&p.aspace, &params)?;
+        put64(&mut b, off::PROCESS_PARAMETERS, block);
+    }
+    p.aspace.write_bytes(p.peb, &b)
+}
+
+/// The child `p`'s values for its parent's standard handles `std` (0
+/// where the parent has none, or the copy fails).
+fn parent_std_handles(p: &Arc<Process>, parent: &Arc<Process>, std: [u64; 3], inherited: bool) -> [u64; 3] {
+    let mut out = [0u64; 3];
+    for (i, &h) in std.iter().enumerate() {
+        if h == 0 {
+            continue;
+        }
+        let (object, flags) = {
+            let t = parent.handles.lock();
+            (t.get(h), t.flags(h).unwrap_or(0))
+        };
+        let Some(object) = object else { continue };
+        out[i] = if inherited && flags & handle::INHERIT != 0 {
+            h
+        } else {
+            match p.handles.lock().insert_with(object, flags & handle::INHERIT != 0) {
+                Ok(v) => v,
+                Err((_, o)) => {
+                    drop(o);
+                    0
+                }
+            }
+        };
+    }
+    out
+}
+
+/// Standard input, output and error handles on the system console.
+fn console_handles(p: &Arc<Process>) -> Result<[u64; 3], NtStatus> {
+    let console = crate::wincon::system();
+    let mut out = [0u64; 3];
+    for (i, input) in [true, false, false].into_iter().enumerate() {
+        let e = Arc::new(crate::wincon::Endpoint { console: console.clone(), input });
+        let r = p.handles.lock().insert(handle::Object::Console(e));
+        out[i] = r.map_err(|(s, o)| {
+            drop(o);
+            s
+        })?;
+    }
+    Ok(out)
 }
 
 /// Creates a user thread in `p` that starts at `start(arg1, arg2)`.
 pub fn create_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u64) -> Result<Arc<Thread>, NtStatus> {
     new_thread(p, start, arg1, arg2, stack_size, true)
+}
+
+/// [`create_thread`], held until [`resume_thread`] unless `run`.
+pub fn create_thread_with(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u64, run: bool) -> Result<Arc<Thread>, NtStatus> {
+    new_thread(p, start, arg1, arg2, stack_size, run)
 }
 
 fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u64, run: bool) -> Result<Arc<Thread>, NtStatus> {
@@ -185,7 +405,7 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
     let fpu = FpuState::new().ok_or(NO_MEMORY)?;
     let reserve = if stack_size == 0 { p.image.stack_reserve } else { stack_size };
     let (stack_base, stack_top) = p.aspace.allocate_stack(reserve)?;
-    let teb = match p.aspace.allocate(0, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, prot::READWRITE, Kind::Private) {
+    let teb = match p.aspace.allocate(0, opos_winabi::teb::MAPPED as u64, MEM_RESERVE | MEM_COMMIT, prot::READWRITE, Kind::Private) {
         Ok((teb, _)) => teb,
         Err(e) => {
             let _ = p.aspace.free(stack_base, 0, MEM_RELEASE);
@@ -208,6 +428,10 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         entered: AtomicBool::new(false),
         kill_status: AtomicI32::new(0),
         exit_status: AtomicI32::new(STILL_ACTIVE),
+        alerted: AtomicBool::new(false),
+        alert_waiters: WaitQueue::new(),
+        started: AtomicBool::new(run),
+        suspend_count: AtomicU32::new(u32::from(!run)),
     };
     let index = p.thread_count();
     let Some(t) = sched::new_user_thread(&format!("{}#{}", p.name, index), USER_PRIORITY, user) else {
@@ -215,14 +439,21 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         return Err(NO_MEMORY);
     };
     // TEB fields that Windows code and our runtime read.
-    let mut tib = [0u8; 0x68];
-    let mut put = |off: usize, v: u64| tib[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    put(0x08, stack_top); // NT_TIB.StackBase
-    put(0x10, stack_base + PAGE_SIZE); // NT_TIB.StackLimit (above the guard)
-    put(0x30, teb); // NT_TIB.Self
-    put(0x40, p.pid); // ClientId.UniqueProcess
-    put(0x48, t.id); // ClientId.UniqueThread
-    put(0x60, p.peb); // ProcessEnvironmentBlock
+    use opos_winabi::teb as off;
+    let mut tib = alloc::vec![0u8; off::DEALLOCATION_STACK + 8];
+    let mut put = |at: usize, v: u64| tib[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    put(off::STACK_BASE, stack_top);
+    put(off::STACK_LIMIT, stack_base + PAGE_SIZE); // above the guard page
+    put(off::SELF, teb);
+    put(off::CLIENT_ID_PROCESS, p.pid);
+    put(off::CLIENT_ID_THREAD, t.id);
+    put(off::PEB, p.peb);
+    put(off::DEALLOCATION_STACK, stack_base);
+    // StaticUnicodeString: empty, over the TEB's own 261-character buffer.
+    let max = (off::STATIC_UNICODE_BUFFER_LEN * 2) as u64;
+    put(off::STATIC_UNICODE_STRING, max << 16);
+    put(off::STATIC_UNICODE_STRING + 8, teb + off::STATIC_UNICODE_BUFFER as u64);
+    tib[off::CURRENT_LOCALE..off::CURRENT_LOCALE + 4].copy_from_slice(&0x409u32.to_le_bytes());
     if let Err(e) = p.aspace.write_bytes(teb, &tib) {
         release();
         return Err(e);
@@ -310,6 +541,7 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
             finish_process(&p, p.exit_status.load(Ordering::Acquire));
         } else if !p.is_terminating() {
             let _ = p.aspace.free(u.stack.0, 0, MEM_RELEASE);
+            let _teb = p.teb_lock.lock();
             let _ = p.aspace.free(u.teb, 0, MEM_RELEASE);
         }
     }
@@ -327,6 +559,7 @@ fn finish_process(p: &Arc<Process>, status: NtStatus) {
     p.exit_status.store(status, Ordering::Release);
     p.exited.store(true, Ordering::Release);
     p.exit_waiters.wake_all();
+    dispatcher::signal(&dispatcher::Waitable::Process(p.clone()));
 }
 
 /// Asks a user thread to exit with `status` as soon as it can. The first
@@ -340,6 +573,9 @@ pub fn kill_thread(t: &Arc<Thread>, status: NtStatus) {
     // Pairs with the fences in wait_timeout and start_user_thread: either
     // the thread sees the flag, or we see it blocked or on a CPU below.
     fence(Ordering::SeqCst);
+    // A thread that never started (created suspended) starts now, only to
+    // leave at once: otherwise it would never end.
+    start_once(t);
     sched::wake(t); // if it is blocked or sleeping
     sched::kick(t); // if it runs in user mode on another CPU
 }
@@ -359,6 +595,28 @@ pub fn terminate(p: &Arc<Process>, status: NtStatus) {
     let status = p.exit_status.load(Ordering::Acquire);
     for t in &threads {
         kill_thread(t, status);
+    }
+}
+
+/// NtTerminateProcess(NULL): ends every other thread of `p` with `status`
+/// and waits until they have exited (signaled), as ExitProcess needs
+/// before the DLLs are detached. Threads started meanwhile are ended too.
+/// Gives up if the caller itself is killed (two threads exiting at once).
+pub fn terminate_others(p: &Arc<Process>, status: NtStatus) {
+    let me = sched::current();
+    loop {
+        let others: Vec<Arc<Thread>> = p.threads.lock().iter().filter(|t| !Arc::ptr_eq(t, &me)).cloned().collect();
+        if others.is_empty() {
+            return;
+        }
+        for t in &others {
+            kill_thread(t, status);
+        }
+        for t in &others {
+            if !t.join_interruptible(current_killed) {
+                return;
+            }
+        }
     }
 }
 
@@ -401,7 +659,7 @@ pub fn current_killed() -> bool {
 // ------------------------------------------------------------- faults ----
 
 /// A page fault from user mode.
-pub fn user_page_fault(frame: &InterruptFrame, cr2: u64) {
+pub fn user_page_fault(frame: &mut InterruptFrame, cr2: u64) {
     let Some(p) = current_process() else { return };
     let status = match p.aspace.handle_fault(cr2, frame.error_code) {
         Fault::Handled => return,
@@ -410,28 +668,89 @@ pub fn user_page_fault(frame: &InterruptFrame, cr2: u64) {
         Fault::NoMemory => NO_MEMORY,
     };
     drop(p);
+    if status != NO_MEMORY {
+        // ExceptionInformation: 0 read, 1 write, 8 execute; the address.
+        let kind = if frame.error_code & 16 != 0 {
+            8
+        } else {
+            u64::from(frame.error_code & 2 != 0)
+        };
+        let rip = frame.rip;
+        if except::deliver(frame, status, rip, &[kind, cr2]) {
+            return;
+        }
+    }
     kill_on_exception(frame, status, cr2);
 }
 
-/// Any other CPU exception from user mode (no SEH yet: the process dies).
-pub fn user_exception(frame: &InterruptFrame) {
+/// Any other CPU exception from user mode: handed to the program's
+/// exception handlers if it has ntdll, else the process ends.
+pub fn user_exception(frame: &mut InterruptFrame) {
     let status = match frame.vector {
         0 => INTEGER_DIVIDE_BY_ZERO,
         1 => SINGLE_STEP,
         3 => BREAKPOINT,
         4 => INTEGER_OVERFLOW,
+        5 => ARRAY_BOUNDS_EXCEEDED,
         6 | 7 => ILLEGAL_INSTRUCTION,
         13 => classify_gp(frame),
-        16 | 19 => FLOAT_MULTIPLE_TRAPS,
+        16 => FLOAT_MULTIPLE_TRAPS,
         17 => DATATYPE_MISALIGNMENT,
+        19 => simd_status(),
         _ => ACCESS_VIOLATION,
     };
+    // __fastfail ends the process at once: no handler may run.
+    if status != STACK_BUFFER_OVERRUN {
+        let mut params: &[u64] = &[];
+        let gp = [0u64, u64::MAX];
+        match frame.vector {
+            // int3 is a trap: report (and continue at) the int3 itself.
+            3 => frame.rip = frame.rip.wrapping_sub(1),
+            // A #GP access violation: the faulting address is unknown.
+            13 if status == ACCESS_VIOLATION => params = &gp,
+            _ => {}
+        }
+        let address = frame.rip;
+        if status == ASSERTION_FAILURE {
+            // int 0x2c: continuing goes on after the instruction.
+            frame.rip = frame.rip.wrapping_add(2);
+        }
+        if except::deliver(frame, status, address, params) {
+            return;
+        }
+    }
     kill_on_exception(frame, status, 0);
 }
 
+/// The status of a SIMD floating-point exception, from the MXCSR flags.
+fn simd_status() -> NtStatus {
+    let mut mx = 0u32;
+    // SAFETY: reads this CPU's MXCSR (the thread's own).
+    unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut mx, options(nostack, preserves_flags)) };
+    let pending = mx & 0x3F & !(mx >> 7);
+    match pending {
+        0x01 => FLOAT_INVALID_OPERATION,
+        0x02 => FLOAT_DENORMAL_OPERAND,
+        0x04 => FLOAT_DIVIDE_BY_ZERO,
+        0x08 => FLOAT_OVERFLOW,
+        0x10 => FLOAT_UNDERFLOW,
+        0x20 => FLOAT_INEXACT_RESULT,
+        _ => FLOAT_MULTIPLE_TRAPS,
+    }
+}
+
 /// A #GP from user mode: privileged instructions get their own status, the
-/// rest (e.g. non-canonical addresses) are access violations.
+/// rest (e.g. non-canonical addresses) are access violations. A software
+/// interrupt that user mode may not raise reports its vector in the error
+/// code: `int 0x29` is Windows's `__fastfail` (the process ends at once with
+/// STATUS_STACK_BUFFER_OVERRUN), `int 0x2c` an assertion failure.
 fn classify_gp(frame: &InterruptFrame) -> NtStatus {
+    const IDT_REFERENCE: u64 = 2;
+    match frame.error_code {
+        e if e == (0x29 << 3) | IDT_REFERENCE => return STACK_BUFFER_OVERRUN,
+        e if e == (0x2C << 3) | IDT_REFERENCE => return ASSERTION_FAILURE,
+        _ => {}
+    }
     let mut code = [0u8; 15];
     if uaccess::copy_from_user(&mut code[..4], frame.rip).is_err() {
         return ACCESS_VIOLATION;
@@ -473,9 +792,23 @@ pub fn wait_exit(p: &Arc<Process>, timeout_ms: u64) -> Option<NtStatus> {
     p.has_exited().then(|| p.exit_status())
 }
 
+/// The live thread of `p` with id `tid`.
+pub fn thread_of(p: &Process, tid: u64) -> Option<Arc<Thread>> {
+    p.threads.lock().iter().find(|t| t.id == tid).cloned()
+}
+
 /// Live threads of `p`.
 pub fn threads_of(p: &Process) -> Vec<Arc<Thread>> {
     p.threads.lock().clone()
+}
+
+/// Calls `f` with the (thread id, TEB address) of every live thread of `p`
+/// while no TEB can be freed (`p.teb_lock`). The TEBs are in `p`'s address
+/// space, which must be the current one.
+pub fn with_tebs<R>(p: &Process, f: impl FnOnce(&[(u64, u64)]) -> R) -> R {
+    let _g = p.teb_lock.lock();
+    let tebs: Vec<(u64, u64)> = p.threads.lock().iter().filter_map(|t| t.user.as_ref().map(|u| (t.id, u.teb))).collect();
+    f(&tebs)
 }
 
 /// Reserved user stack size per thread when the image does not say.

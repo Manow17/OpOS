@@ -1,0 +1,13 @@
+[package]
+name = "opos-rtl"
+description = "System-independent algorithms of the OpOS Windows DLLs (formatting, numbers, math, heap, code pages, unwinding), tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../abi" }

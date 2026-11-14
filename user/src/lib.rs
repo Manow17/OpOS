@@ -115,6 +115,16 @@ global_asm!(
     OPOS_SYSCALL NtSetInformationFile, 22
     OPOS_SYSCALL NtQueryDirectoryFile, 23
     OPOS_SYSCALL NtFlushBuffersFile, 24
+    OPOS_SYSCALL NtCreateKey, 68
+    OPOS_SYSCALL NtOpenKey, 69
+    OPOS_SYSCALL NtDeleteKey, 70
+    OPOS_SYSCALL NtSetValueKey, 71
+    OPOS_SYSCALL NtQueryValueKey, 72
+    OPOS_SYSCALL NtDeleteValueKey, 73
+    OPOS_SYSCALL NtEnumerateKey, 74
+    OPOS_SYSCALL NtEnumerateValueKey, 75
+    OPOS_SYSCALL NtQueryKey, 76
+    OPOS_SYSCALL NtFlushKey, 77
     .globl opos_raw_syscall
 opos_raw_syscall:
     movl %ecx, %eax
@@ -214,6 +224,16 @@ unsafe extern "C" {
         restart: u8,
     ) -> NtStatus;
     pub fn NtFlushBuffersFile(handle: Handle, iosb: *mut IoStatusBlock) -> NtStatus;
+    pub fn NtCreateKey(handle: *mut Handle, access: u32, attributes: *const ObjectAttributes, title_index: u32, class: *const UnicodeString, options: u32, disposition: *mut u32) -> NtStatus;
+    pub fn NtOpenKey(handle: *mut Handle, access: u32, attributes: *const ObjectAttributes) -> NtStatus;
+    pub fn NtDeleteKey(key: Handle) -> NtStatus;
+    pub fn NtSetValueKey(key: Handle, name: *const UnicodeString, title_index: u32, kind: u32, data: *const u8, size: u32) -> NtStatus;
+    pub fn NtQueryValueKey(key: Handle, name: *const UnicodeString, class: u32, out: *mut u8, length: u32, result: *mut u32) -> NtStatus;
+    pub fn NtDeleteValueKey(key: Handle, name: *const UnicodeString) -> NtStatus;
+    pub fn NtEnumerateKey(key: Handle, index: u32, class: u32, out: *mut u8, length: u32, result: *mut u32) -> NtStatus;
+    pub fn NtEnumerateValueKey(key: Handle, index: u32, class: u32, out: *mut u8, length: u32, result: *mut u32) -> NtStatus;
+    pub fn NtQueryKey(key: Handle, class: u32, out: *mut u8, length: u32, result: *mut u32) -> NtStatus;
+    pub fn NtFlushKey(key: Handle) -> NtStatus;
     /// Raw system call with any service number (for boundary tests).
     pub fn opos_raw_syscall(number: u32, a1: usize, a2: usize, a3: usize) -> NtStatus;
 }

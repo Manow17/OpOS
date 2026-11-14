@@ -76,6 +76,9 @@ pub struct Thread {
     pub(super) timer_cpu: AtomicUsize,
     /// User-mode state, for threads that run user code.
     pub user: Option<crate::proc::UserThread>,
+    /// Dispatcher state: signaled once the thread has ended; the mutants
+    /// it owns.
+    pub dispatch: crate::proc::dispatcher::ThreadState,
 }
 
 // SAFETY: the UnsafeCell fields are only accessed by the scheduler under its
@@ -113,6 +116,7 @@ impl Thread {
             wait_seq: AtomicU64::new(0),
             timer_cpu: AtomicUsize::new(usize::MAX),
             user,
+            dispatch: crate::proc::dispatcher::ThreadState::new(),
         }
     }
 
@@ -160,13 +164,13 @@ impl Thread {
         }
     }
 
-    /// Woken when the thread exits (for waits on thread handles).
-    pub fn exit_queue(&self) -> &WaitQueue {
-        &self.exited
-    }
-
     /// Blocks until the thread has exited.
     pub fn join(self: &Arc<Self>) {
         self.exited.wait_until(|| self.state() == State::Dead);
+    }
+
+    /// [`join`](Self::join) that gives up (false) once `interrupted` says so.
+    pub fn join_interruptible(self: &Arc<Self>, interrupted: impl Fn() -> bool) -> bool {
+        self.exited.wait_timeout(|| self.state() == State::Dead, None, interrupted) == super::WaitResult::Satisfied
     }
 }

@@ -5,14 +5,19 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 3 (storage) is complete.** OpOS boots from its own
-> UEFI loader into a 64-bit SMP kernel with a preemptive, tickless scheduler.
-> It runs isolated user processes: real PE32+ executables that make NT-style
-> system calls. It has drivers for SATA (AHCI), NVMe and virtio disks, its
-> own journaling file system (OpFS), FAT for EFI partitions, NT-style file
-> system calls, and it installs itself to a disk and boots from it. It
-> passes its automated tests in QEMU. It has no desktop, DLL loading or
-> Windows API yet (the Windows layer starts in Phase 4).
+> **Current state: Phase 4 (Windows base) is complete, except exception
+> dispatch.** OpOS boots from its own UEFI loader into a 64-bit SMP kernel
+> with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe
+> and virtio disks, its own journaling file system (OpFS) and FAT, and it
+> installs itself to a disk and boots from it. It runs unmodified Windows
+> console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
+> `advapi32`, `msvcrt`, `ucrtbase` and `vcruntime140` load them and their
+> DLLs, and 26 C test programs, each built four ways, print byte for byte
+> what they print on Windows. It has a registry with Windows-format hive
+> files, synchronisation objects, pipes, `CreateProcess` and console input.
+> **Not yet:** structured exception handling (a program that uses
+> `__try`/`__except` or C++ exceptions ends when it raises one), GUI
+> programs, a desktop, networking, sound.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.
@@ -43,6 +48,34 @@ directly. Windows Smart App Control in enforcement mode blocks freshly
 compiled, unsigned programs such as the build tool itself; it has to be off
 to build OpOS.
 
+### Comparing Windows C programs with Windows
+
+The last step of `cargo xtask test` (or alone: `cargo xtask ctest`, about a
+minute) compiles the C programs in `win/tests/c` with every toolchain it
+finds, runs each build on Windows to record what it prints, runs the same
+binaries in OpOS, and compares stdout, stderr and exit code byte for byte.
+For the full comparison (four builds of each program) the host needs:
+
+* **Visual Studio 2022 Build Tools** with the C++ workload (MSVC `/MT` and
+  `/MD` builds, and the loader tests' helper DLLs), at its default path, or
+  `OPOS_VCVARS` set to its `vcvars64.bat`.
+* **Both WinLibs MinGW-w64 variants**, MSVCRT and UCRT (the winget packages
+  `BrechtSanders.WinLibs.POSIX.MSVCRT` and
+  `BrechtSanders.WinLibs.POSIX.UCRT`), or `OPOS_MINGW_MSVCRT` and
+  `OPOS_MINGW_UCRT` set to their `mingw64\bin` folders.
+
+Toolchains that are missing are left out (with no toolchain at all the
+step is skipped, and without MSVC the loader tests' helpers are skipped on
+both sides). `registry.c` writes `HKCU\Software\OpOS-RegTest` on the host
+during the run and deletes it again.
+
+The host tests of the Windows layer's algorithms (printf, strtod, math,
+heap, unwinding, ... compared with the real Windows DLLs) run separately:
+
+```powershell
+cargo test --release -p opos-rtl
+```
+
 To install OpOS onto a virtual disk and boot from it:
 
 ```powershell
@@ -57,7 +90,9 @@ Everything is driven by `cargo xtask`:
 | `cargo xtask` / `all` | build the ISO, then run every test |
 | `cargo xtask build` | compile the boot loader and kernel |
 | `cargo xtask iso` | write `build/opos.iso` (and `build/esp.img`) |
-| `cargo xtask test` | host tests (image writers, storage and crash tests), kernel self-tests in QEMU, boot-time check, scripted shell session, install + power-cut test |
+| `cargo xtask test` | host tests (image writers, storage and crash tests, registry hives), kernel self-tests in QEMU, boot-time check, scripted shell session, install + power-cut test, Windows C program comparison |
+| `cargo xtask ktest` | only the kernel self-tests |
+| `cargo xtask ctest` | only the Windows C program comparison |
 | `cargo xtask run [--smp N] [--mem MB] [--cmdline S] [--headless] [--disk F[:bus]] [--from-disk]` | boot in QEMU, optionally with disk images |
 
 `build/opos.iso` boots on UEFI machines from CD/DVD. It also carries an MBR
@@ -70,10 +105,12 @@ but booting from USB and on real hardware has **not been tested yet**.
 | --- | --- |
 | `boot/` | UEFI boot loader, including its own UEFI bindings |
 | `bootinfo/` | Boot protocol shared by the loader and kernel |
-| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, events), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2), `fs/` (volumes, files, installer), `syscall/` (system calls, including files), shell, self-tests |
+| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2), `fs/` (volumes, files, installer), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `pipe.rs`, shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
-| `user/` | User-mode runtime (`opos_rt`, the seed of OpOS's ntdll) and the boot programs `hello`, `utest`, `crash`, `spin`, `ftest` |
-| `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU, checks disk images after power cuts |
+| `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
+| `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime`), the shared ABI (`abi`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
+| `user/` | User-mode runtime of the boot programs and the boot programs `hello`, `utest`, `crash`, `spin`, `ftest` |
+| `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU, checks disk images after power cuts, builds and compares the Windows C programs |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), screenshots |
 
 ## Rules the project follows
@@ -81,4 +118,7 @@ but booting from USB and on real hardware has **not been tested yet**.
 * Every phase must boot in QEMU and pass automated tests before the next one starts.
 * Nothing unfinished is presented as working. [STATUS.md](STATUS.md) is kept honest.
 * Zero third-party code in the OS image. The host-side tools rely only on the
-  Rust compiler and standard library, plus QEMU and its firmware for testing.
+  Rust compiler and standard library, plus QEMU and its firmware for testing
+  (and MSVC and MinGW to build the C test programs).
+* No code taken from Wine, ReactOS or any other project: Windows behaviour
+  comes from public documentation and from measuring Windows itself.

@@ -9,6 +9,9 @@ publish.workspace = true
 [dependencies]
 opos-bootinfo = { path = "../bootinfo" }
 opos-storage = { path = "../storage" }
+opos-winabi = { path = "../win/abi" }
+opos-rtl = { path = "../win/rtl" }
+opos-hive = { path = "../hive" }
 
 [[bin]]
 name = "opos-kernel"

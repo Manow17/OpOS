@@ -6,18 +6,26 @@
 //! The numbers must match user/src/lib.rs.
 
 mod file;
+mod device;
+mod key;
+mod pipe;
+mod process;
+pub mod section;
+mod sync;
+mod system;
 
 use crate::arch::idt::InterruptFrame;
 use crate::mm::aspace::Kind;
 use crate::mm::uaccess::{self, read, write};
 use crate::ntstatus::*;
-use crate::proc::event::Event;
+
 use crate::proc::handle::Object;
 use crate::proc::{self, Process};
-use crate::sched::{self, State, WaitQueue, WaitResult};
+use crate::sched::{self, WaitQueue};
 use crate::{percpu, time};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
+use opos_winabi::sys;
 
 pub const NT_TERMINATE_PROCESS: u32 = 0;
 pub const NT_TERMINATE_THREAD: u32 = 1;
@@ -68,7 +76,10 @@ extern "C" fn opos_syscall_dispatch(frame: *mut InterruptFrame) {
     let frame = unsafe { &mut *frame };
     CALLS.fetch_add(1, Ordering::Relaxed);
     let status = dispatch(frame);
-    frame.rax = u64::from(status as u32);
+    // A call that loaded a whole register context (NtContinue) keeps RAX.
+    if frame.vector != crate::proc::except::CONTEXT_LOADED {
+        frame.rax = u64::from(status as u32);
+    }
     // On the way back: let a waiting higher-priority thread run, and leave
     // for good if this thread was asked to exit (that includes the calls
     // that terminate the caller, which only set the flag, so that nothing of
@@ -82,8 +93,16 @@ extern "C" fn opos_syscall_dispatch(frame: *mut InterruptFrame) {
     proc::on_return_to_user();
 }
 
-/// Argument `i` (0-based) of the current system call.
+/// Argument `i` (0-based) of the current system call: from the caller's
+/// argument block (`rdx`, count in `r8`) when the number carries
+/// `ARGS_IN_BLOCK`, else from r10, rdx, r8, r9 and the caller's stack.
 fn arg(f: &InterruptFrame, i: usize) -> Result<u64, NtStatus> {
+    if f.rax as u32 & opos_winabi::sys::ARGS_IN_BLOCK != 0 {
+        if i as u64 >= f.r8.min(opos_winabi::sys::MAX_ARGS as u64) {
+            return Err(INVALID_PARAMETER);
+        }
+        return read::<u64>(f.rdx.checked_add(8 * i as u64).ok_or(ACCESS_VIOLATION)?);
+    }
     match i {
         0 => Ok(f.r10),
         1 => Ok(f.rdx),
@@ -95,7 +114,12 @@ fn arg(f: &InterruptFrame, i: usize) -> Result<u64, NtStatus> {
 
 fn dispatch(f: &mut InterruptFrame) -> NtStatus {
     let Some(p) = proc::current_process() else { return INVALID_SYSTEM_SERVICE };
-    let result = match f.rax as u32 {
+    let number = f.rax as u32 & !opos_winabi::sys::ARGS_IN_BLOCK;
+    // The calls that load a register context need the frame itself.
+    if number == sys::NT_CONTINUE || number == sys::NT_RAISE_EXCEPTION {
+        return context_service(number, f);
+    }
+    let result = match number {
         NT_TERMINATE_PROCESS => terminate_process(f, &p),
         NT_TERMINATE_THREAD => terminate_thread(f, &p),
         NT_CLOSE => close(f, &p),
@@ -107,10 +131,11 @@ fn dispatch(f: &mut InterruptFrame) -> NtStatus {
         NT_ALLOCATE_VIRTUAL_MEMORY => allocate(f, &p),
         NT_FREE_VIRTUAL_MEMORY => free(f, &p),
         NT_PROTECT_VIRTUAL_MEMORY => protect(f, &p),
-        NT_CREATE_EVENT => create_event(f, &p),
-        NT_SET_EVENT => set_event(f, &p, true),
-        NT_RESET_EVENT => set_event(f, &p, false),
-        NT_WAIT_FOR_SINGLE_OBJECT => wait(f, &p),
+        sys::NT_QUERY_VIRTUAL_MEMORY => query_memory(f, &p),
+        NT_CREATE_EVENT => sync::create_event(f, &p),
+        NT_SET_EVENT => sync::set_event(f, &p, true),
+        NT_RESET_EVENT => sync::set_event(f, &p, false),
+        NT_WAIT_FOR_SINGLE_OBJECT => sync::wait_single(f, &p),
         OP_CREATE_THREAD => create_thread(f, &p),
         NT_QUERY_PERFORMANCE_COUNTER => perf_counter(f),
         OP_DEBUG_PRINT => debug_print(f, &p),
@@ -124,9 +149,88 @@ fn dispatch(f: &mut InterruptFrame) -> NtStatus {
         NT_SET_INFORMATION_FILE => file::set_info(f, &p),
         NT_QUERY_DIRECTORY_FILE => file::query_directory(f, &p),
         NT_FLUSH_BUFFERS_FILE => file::flush(f, &p),
-        _ => Err(INVALID_SYSTEM_SERVICE),
+        sys::NT_OPEN_SECTION => section::open_section(f, &p),
+        sys::NT_DEVICE_IO_CONTROL_FILE => device::device_io_control(f, &p),
+        sys::NT_QUERY_VOLUME_INFORMATION_FILE => device::query_volume_information(f, &p),
+        sys::NT_WAIT_FOR_ALERT_BY_THREAD_ID => sync::wait_for_alert(f, &p),
+        sys::NT_ALERT_THREAD_BY_THREAD_ID => sync::alert_thread(f, &p),
+        sys::NT_QUERY_SYSTEM_TIME => sync::query_system_time(f, &p),
+        sys::NT_CREATE_SECTION => section::create_section(f, &p),
+        sys::NT_MAP_VIEW_OF_SECTION => section::map_view(f, &p),
+        sys::NT_UNMAP_VIEW_OF_SECTION => section::unmap_view(f, &p),
+        _ => other_service(number, f, &p),
     };
     result.unwrap_or_else(|e| e)
+}
+
+/// NtContinue and NtRaiseException, which load a whole register context
+/// into the frame. Rare, and kept out of `dispatch`: their CONTEXT and
+/// exception record make a 2 KiB stack frame that, inlined there, every
+/// system call paid for (about 100 ns per round trip under QEMU/TCG).
+#[cold]
+#[inline(never)]
+fn context_service(number: u32, f: &mut InterruptFrame) -> NtStatus {
+    if number == sys::NT_CONTINUE {
+        return match arg(f, 0) {
+            Ok(c) => crate::proc::except::nt_continue(f, c).unwrap_or_else(|e| e),
+            Err(e) => e,
+        };
+    }
+    let args = (arg(f, 0), arg(f, 1), arg(f, 2));
+    match args {
+        (Ok(r), Ok(c), Ok(first)) => crate::proc::except::nt_raise(f, r, c, first & 0xFF != 0).unwrap_or_else(|e| e),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => e,
+    }
+}
+
+/// Services called rarely, out of `dispatch` for the same reason.
+#[cold]
+#[inline(never)]
+fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
+    match number {
+        sys::OP_CREATE_USER_PROCESS => process::create_user_process(f, p),
+        sys::NT_QUERY_INFORMATION_PROCESS => process::query_information_process(f, p),
+        sys::NT_SET_INFORMATION_PROCESS => process::set_information_process(f, p),
+        sys::NT_SET_INFORMATION_THREAD => sync::set_information_thread(f, p),
+        sys::NT_QUERY_ATTRIBUTES_FILE => file::query_attributes(f, p, false),
+        sys::NT_QUERY_SYSTEM_INFORMATION => system::query_system_information(f, p),
+        sys::NT_FLUSH_INSTRUCTION_CACHE => system::flush_instruction_cache(f, p),
+        sys::NT_FLUSH_PROCESS_WRITE_BUFFERS => system::flush_process_write_buffers(f, p),
+        sys::NT_QUERY_FULL_ATTRIBUTES_FILE => file::query_attributes(f, p, true),
+        sys::NT_CREATE_KEY => key::create_key(f, p),
+        sys::NT_OPEN_KEY => key::open_key(f, p),
+        sys::NT_DELETE_KEY => key::delete_key(f, p),
+        sys::NT_SET_VALUE_KEY => key::set_value_key(f, p),
+        sys::NT_QUERY_VALUE_KEY => key::query_value_key(f, p),
+        sys::NT_DELETE_VALUE_KEY => key::delete_value_key(f, p),
+        sys::NT_ENUMERATE_KEY => key::enumerate_key(f, p),
+        sys::NT_ENUMERATE_VALUE_KEY => key::enumerate_value_key(f, p),
+        sys::NT_QUERY_KEY => key::query_key(f, p),
+        sys::NT_FLUSH_KEY => key::flush_key(f, p),
+        sys::NT_OPEN_EVENT => sync::open_event(f, p),
+        sys::NT_PULSE_EVENT => sync::pulse_event(f, p),
+        sys::NT_CREATE_MUTANT => sync::create_mutant(f, p),
+        sys::NT_OPEN_MUTANT => sync::open_mutant(f, p),
+        sys::NT_RELEASE_MUTANT => sync::release_mutant(f, p),
+        sys::NT_CREATE_SEMAPHORE => sync::create_semaphore(f, p),
+        sys::NT_OPEN_SEMAPHORE => sync::open_semaphore(f, p),
+        sys::NT_RELEASE_SEMAPHORE => sync::release_semaphore(f, p),
+        sys::NT_CREATE_TIMER => sync::create_timer(f, p),
+        sys::NT_OPEN_TIMER => sync::open_timer(f, p),
+        sys::NT_SET_TIMER => sync::set_timer(f, p),
+        sys::NT_CANCEL_TIMER => sync::cancel_timer(f, p),
+        sys::NT_WAIT_FOR_MULTIPLE_OBJECTS => sync::wait_multiple(f, p),
+        sys::NT_SIGNAL_AND_WAIT_FOR_SINGLE_OBJECT => sync::signal_and_wait(f, p),
+        sys::NT_CREATE_THREAD_EX => sync::create_thread_ex(f, p),
+        sys::NT_RESUME_THREAD => sync::resume_thread(f, p),
+        sys::NT_QUERY_INFORMATION_THREAD => sync::query_information_thread(f, p),
+        sys::NT_DUPLICATE_OBJECT => sync::duplicate_object(f, p),
+        sys::NT_QUERY_OBJECT => sync::query_object(f, p),
+        sys::NT_SET_INFORMATION_OBJECT => sync::set_information_object(f, p),
+        sys::OP_CREATE_PIPE => pipe::create_pipe(f, p),
+        sys::NT_FS_CONTROL_FILE => pipe::fs_control(f, p),
+        _ => Err(INVALID_SYSTEM_SERVICE),
+    }
 }
 
 fn object(p: &Arc<Process>, h: u64) -> Result<Object, NtStatus> {
@@ -147,17 +251,27 @@ fn own_process(p: &Arc<Process>, h: u64) -> Result<(), NtStatus> {
 }
 
 /// NT timeout (100 ns units; negative = relative, positive = absolute
-/// time since boot) to a TSC deadline.
+/// system time, a UTC FILETIME) to a TSC deadline. An absolute time in the
+/// past is a deadline that has passed.
 fn deadline(t: i64) -> u64 {
     let hz = u128::from(time::tsc_hz());
     let ticks = |units: u64| (u128::from(units) * hz / 10_000_000).min(u128::from(u64::MAX)) as u64;
-    if t < 0 { crate::arch::cpu::rdtsc().saturating_add(ticks(t.unsigned_abs())) } else { ticks(t as u64) }
+    let now = crate::arch::cpu::rdtsc();
+    if t < 0 {
+        now.saturating_add(ticks(t.unsigned_abs()))
+    } else {
+        now.saturating_add(ticks((t as u64).saturating_sub(time::now_filetime())))
+    }
 }
 
 fn terminate_process(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, status) = (arg(f, 0)?, arg(f, 1)? as NtStatus);
     let target = match h {
-        0 => return Err(NOT_SUPPORTED),
+        // Every thread but the caller (ExitProcess, before DLL detach).
+        0 => {
+            proc::terminate_others(p, status);
+            return Ok(SUCCESS);
+        }
         _ => match object(p, h)? {
             Object::Process(q) => q,
             _ => return Err(OBJECT_TYPE_MISMATCH),
@@ -189,7 +303,13 @@ fn close(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     if h == CURRENT_PROCESS || h == CURRENT_THREAD {
         return Ok(SUCCESS);
     }
-    let object = p.handles.lock().remove(h).ok_or(INVALID_HANDLE)?;
+    let object = {
+        let mut table = p.handles.lock();
+        if table.flags(h).is_some_and(|f| f & crate::proc::handle::PROTECT_FROM_CLOSE != 0) {
+            return Err(HANDLE_NOT_CLOSABLE);
+        }
+        table.remove(h).ok_or(INVALID_HANDLE)?
+    };
     drop(object); // outside the handle-table lock
     Ok(SUCCESS)
 }
@@ -240,56 +360,31 @@ fn protect(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     Ok(SUCCESS)
 }
 
-fn create_event(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (out, event_type, initial) = (arg(f, 0)?, arg(f, 3)?, arg(f, 4)? & 0xFF != 0);
-    if event_type > 1 {
-        return Err(INVALID_PARAMETER);
+/// NtQueryVirtualMemory(process, base, class, out, length, out length):
+/// class 0 (MemoryBasicInformation) only.
+fn query_memory(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    own_process(p, arg(f, 0)?)?;
+    let (base, class, out, len, out_len) = (arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?);
+    if class != 0 {
+        return Err(INVALID_INFO_CLASS);
     }
-    write::<u64>(out, 0)?;
-    // Kernel heap for a user request: never from the kernel's reserve.
-    if !crate::mm::pmm::user_headroom(1) {
-        return Err(INSUFFICIENT_RESOURCES);
+    if len < 48 {
+        return Err(INFO_LENGTH_MISMATCH);
     }
-    let e = Arc::new(Event::new(event_type == 0, initial));
-    let r = p.handles.lock().insert(Object::Event(e));
-    let h = r.map_err(|(s, o)| {
-        drop(o);
-        s
-    })?;
-    if let Err(e) = write(out, h) {
-        let o = p.handles.lock().remove(h);
-        drop(o);
-        return Err(e);
-    }
-    Ok(SUCCESS)
-}
-
-fn set_event(f: &InterruptFrame, p: &Arc<Process>, set: bool) -> SysResult {
-    let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
-    let Object::Event(e) = object(p, h)? else { return Err(OBJECT_TYPE_MISMATCH) };
-    let previous = if set { e.set() } else { e.reset() };
-    if previous_ptr != 0 {
-        write(previous_ptr, i32::from(previous))?;
+    let r = p.aspace.query(base).ok_or(INVALID_PARAMETER)?;
+    let mut b = [0u8; 48];
+    b[0..8].copy_from_slice(&r.base.to_le_bytes());
+    b[8..16].copy_from_slice(&r.allocation_base.to_le_bytes());
+    b[16..20].copy_from_slice(&r.allocation_protect.to_le_bytes());
+    b[24..32].copy_from_slice(&r.size.to_le_bytes());
+    b[32..36].copy_from_slice(&r.state.to_le_bytes());
+    b[36..40].copy_from_slice(&r.protect.to_le_bytes());
+    b[40..44].copy_from_slice(&r.kind.to_le_bytes());
+    crate::mm::uaccess::copy_to_user(out, &b)?;
+    if out_len != 0 {
+        write::<u64>(out_len, 48)?;
     }
     Ok(SUCCESS)
-}
-
-fn wait(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (h, timeout_ptr) = (arg(f, 0)?, arg(f, 2)?);
-    let target = object(p, h)?;
-    let deadline = if timeout_ptr == 0 { None } else { Some(deadline(read::<i64>(timeout_ptr)?)) };
-    let killed = proc::current_killed;
-    let r = match &target {
-        Object::Event(e) => e.waiters.wait_timeout(|| e.try_acquire(), deadline, killed),
-        Object::Thread(t) => t.exit_queue().wait_timeout(|| t.state() == State::Dead, deadline, killed),
-        Object::Process(q) => q.exit_waiters.wait_timeout(|| q.has_exited(), deadline, killed),
-        Object::File(_) => return Err(OBJECT_TYPE_MISMATCH),
-    };
-    match r {
-        WaitResult::Satisfied => Ok(SUCCESS),
-        WaitResult::TimedOut => Ok(TIMEOUT),
-        WaitResult::Interrupted => Ok(THREAD_IS_TERMINATING),
-    }
 }
 
 fn create_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
@@ -392,7 +487,7 @@ fn query_exit_status(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let status = match object(p, h)? {
         Object::Thread(t) => t.user.as_ref().map_or(STILL_ACTIVE, |u| u.exit_status()),
         Object::Process(q) => q.exit_status(),
-        Object::Event(_) | Object::File(_) => return Err(OBJECT_TYPE_MISMATCH),
+        _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     write(out, status)?;
     Ok(SUCCESS)

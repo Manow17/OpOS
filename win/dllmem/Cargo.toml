@@ -1,0 +1,11 @@
+[package]
+name = "opos-dllmem"
+description = "memcpy, memmove, memset and memcmp as private (unexported) symbols, for OpOS system DLLs that do not export them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false

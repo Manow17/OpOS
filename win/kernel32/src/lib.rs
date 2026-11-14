@@ -1,0 +1,70 @@
+//! OpOS's kernel32.dll: the Win32 base API, built on ntdll.
+//!
+//! Functions are grouped by area: [`process`] (processes, modules, command
+//! line, exit), [`file`] (handles and file I/O), [`memory`] (heaps), and
+//! [`error`] (last-error values). Each sets the thread's last error the way
+//! Windows documents it.
+
+#![no_std]
+
+extern crate alloc;
+
+use opos_dllmem as _;
+use opos_dllrt as _;
+
+pub mod child;
+pub mod console;
+pub mod dllpath;
+pub mod env;
+pub mod error;
+pub mod fault;
+pub mod file;
+pub mod memory;
+pub mod nls;
+pub mod nt;
+pub mod objects;
+pub mod path;
+pub mod process;
+pub mod sync;
+pub mod system;
+pub mod thread;
+pub mod tls;
+
+/// The heap that kernel32's own Rust code allocates from (the process heap).
+struct ProcessHeap;
+
+// SAFETY: blocks come from the process heap, which is thread-safe; at most
+// 16-byte alignment is requested by this crate.
+unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        // SAFETY: plain heap calls.
+        unsafe { nt::RtlAllocateHeap(nt::process_heap(), 0, l.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
+        // SAFETY: a block from `alloc`.
+        unsafe { nt::RtlFreeHeap(nt::process_heap(), 0, p) };
+    }
+}
+
+#[global_allocator]
+static ALLOC: ProcessHeap = ProcessHeap;
+
+/// The DLL entry point.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) -> i32 {
+    match reason {
+        // DLL_PROCESS_ATTACH (on the first thread)
+        1 => {
+            system::init();
+            process::init();
+            console::init();
+            tls::thread_attach();
+        }
+        // DLL_THREAD_ATTACH
+        2 => tls::thread_attach(),
+        // DLL_THREAD_DETACH, DLL_PROCESS_DETACH (on the exiting thread)
+        3 | 0 => tls::thread_detach(),
+        _ => {}
+    }
+    1
+}

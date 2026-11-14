@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-11-13 · **Version:** 0.1.0 · **Phase:** 3 (storage), complete
+**Last updated:** 2026-11-14 · **Version:** 0.1.0 · **Phase:** 4 (Windows base), complete except structured exception dispatch
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -8,9 +8,10 @@ partial or missing.
 
 ## How it is verified
 
-`.\build.ps1` (or `cargo xtask test`) runs:
+`cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
+execution policy allows scripts):
 
-1. **70 host unit tests.**
+1. **88 host unit tests.**
    - 9 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader.
    - 61 for the storage crate (GPT, OpFS, FAT). Among them:
@@ -22,23 +23,37 @@ partial or missing.
      - commit and read failures injected at every possible point;
      - crafted and damaged images, which must give errors and never a
        panic.
-2. **73 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+   - 18 for the registry hive format (`opos-hive`): round trips of every
+     kind of cell, random edits against a model, damaged files (which may
+     not make the reader allocate more than the file holds), and hives
+     exchanged with Windows through `RegLoadAppKey`.
+2. **86 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe and virtio-blk. The test flag
    goes in through QEMU fw_cfg, so the tests run on the same image that
-   ships. 17 of them run real user programs (PE32+ `.exe` files):
+   ships. Some of them run real user programs (PE32+ `.exe` files):
    - `utest.exe` attacks the system-call boundary from user mode;
    - `crash.exe` breaks the rules in 16 different ways and must only kill
      itself, with the NTSTATUS Windows would report;
    - `spin.exe` hogs the CPU or blocks forever, and must still be killable;
    - `ftest.exe` runs 12 groups of file-system-call checks on an OpFS
      volume and on a FAT volume, twice each;
-   - a program written to an OpFS volume is started from there.
+   - a program written to an OpFS volume is started from there, also while
+     the volume is busy;
+   - `w32hello.exe` imports kernel32, loads a DLL and calls into it.
+
+   Phase 4 added self-tests for the registry (keys, values, handles to
+   deleted keys, saving and loading a hive file), events, semaphores,
+   mutants (with abandonment), atomic wait-all, timers, wait timeouts,
+   named objects, pipes, process and thread objects, and console input
+   modes.
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
    the emulated PS/2 keyboard, runs `run hello`, `cpus` and `stat`, measures
    idle CPU time and QEMU's host CPU use, and checks that `reboot` resets the
-   machine.
+   machine. It runs the Windows program `w32conin.exe` and types at it: a
+   40,000-character console write, line and raw console reads, ReadFile,
+   Ctrl+C to a handler thread and Ctrl+C with no handler.
 5. **Install, boot from disk, power cut.** The harness:
    - installs OpOS on a blank NVMe disk with the shell's `install` command;
    - boots that disk alone, with no ISO, and runs a program from `C:`;
@@ -46,12 +61,76 @@ partial or missing.
      syncing files;
    - checks the disk on the host (journal replay, fsck, every file that
      was reported synced);
-   - boots OpOS from the disk again and runs `verify`.
+   - boots OpOS from the disk again and runs `verify`;
+   - checks that a registry value flushed before the power cut survived it,
+     and that one never flushed survived a `reboot`.
+6. **Windows C programs compared with Windows.** 26 C programs in
+   `win/tests/c`, each built four ways (MSVC `/MT` and `/MD`, MinGW-w64
+   with MSVCRT and with UCRT), run on the Windows host and in OpOS; stdout,
+   stderr and exit code must match byte for byte (104 comparisons). They
+   cover: argv splitting and the command line, printf, strtod and number
+   formatting, math, strings, memory and heaps, files, directories and
+   FindFirstFile, file attributes and file pointers, standard input from a
+   file and from a pipe, stdio edge cases of both runtimes, pipes and child
+   processes, standard handles and handle values, synchronisation objects
+   and threads, TLS and fiber-local slots, the registry, the DLL loader
+   (search paths, forwarders, TLS, failed loads, data files) and system
+   information.
 
-Last run (2026-11-13, QEMU 11.1 on Windows 11): **all steps passed: 70/70
-host tests, 73/73 kernel tests, the shell session, and install / boot from
-disk / power-cut recovery (host: 1 transaction replayed, fsck clean, 105
-complete and 0 partial files; OpOS: fsck clean). 0 compiler warnings.**
+Separately, `cargo test --release -p opos-rtl` runs the host tests of the
+Windows layer's algorithms, many of them differential against the host's
+real `msvcrt.dll`, `ucrtbase.dll`, `kernel32.dll` and `ntdll.dll`: printf,
+strtod/strtof, the math library, qsort/bsearch, argv splitting, code pages,
+the NTSTATUS-to-Win32 table, path rules, the heap allocator and the x64
+unwinder (200,000 real code addresses).
+
+Last run (2026-11-14, QEMU 11.1 on Windows 11): **all steps passed: 88/88
+host tests, 86/86 kernel tests, the shell session, install / boot from disk
+/ power-cut recovery (journal clean, fsck clean on the host and in OpOS,
+every synced file complete, registry kept), and 104/104 Windows C program
+builds identical to Windows. `opos-rtl`: 48/48 host tests (3 benchmark and
+data-dump tests are ignored by default). 6 compiler warnings (see
+Partial, Build).**
+
+### Review of Phase 4
+
+A correctness review went through all Phase 4 code: the kernel by hand,
+and the hive reader, the C runtimes, ntdll (loader, heap, locks), advapi32
+and kernel32 each by a review agent. Every finding was checked by reading
+the code and, wherever possible, by a test that failed first, with Windows
+behaviour measured on the host. A follow-up then fixed everything else the
+review found and could confirm. Among the fixes:
+
+- **Untrusted input.** A damaged hive file could make the reader allocate
+  a value's claimed size (1 GB from a 300 KB file). The heap could crash
+  freeing the last block of a segment that was used up exactly, and a
+  huge resize wrapped around and "succeeded".
+- **Loader.** A failed `LoadLibrary` left the DLL loaded and findable; it
+  is now undone entirely, and `FreeLibrary` unloads at the last reference.
+  DLLs reached only through export forwarders never got `DllMain`. DLLs
+  loaded later, or from another `DllMain`, got no static TLS block in
+  threads that already existed. Export names over 512 bytes broke lookups.
+  `LoadLibraryEx` ignored its flags.
+- **kernel32.** `WIN32_FIND_DATA` had the wrong size, so `FindFirstFile`
+  wrote 8 bytes past the caller's structure, and DOS wildcards such as
+  `*.*` were not translated. ANSI functions given a NULL name crashed. A
+  Japanese file name could open the NUL device. `ReadFile`/`WriteFile`
+  refused an OVERLAPPED on a synchronous handle (SQLite relies on it).
+  `TlsFree` after `TerminateThread` crashed. `ExitProcess` ran
+  `DLL_PROCESS_DETACH` while other threads still ran. A child without
+  STARTF_USESTDHANDLES got the console instead of its parent's standard
+  handles. Sort keys put "abc" after "abcd".
+- **C runtimes.** Text reads from pipes and consoles dropped the byte after
+  a CR that ended a read. Two threads opening files at once could get the
+  same FILE. `strtof` rounded twice. `ftell` after `ungetc` was wrong in two
+  cases. `printf("%.3ls")` read wide strings past the precision.
+- **Kernel.** `DUPLICATE_CLOSE_SOURCE` did not close the source when the
+  call failed, and closed handles protected from closing. Seven ntdll
+  exports had no kernel service. A pipe read into a bad buffer lost the
+  bytes. Handle values with the two low tag bits set were refused.
+
+Each fix has a regression test: a C program compared with Windows, a host
+test, a kernel self-test or a shell test.
 
 ### Independent reviews of Phase 3
 
@@ -152,17 +231,18 @@ and has a regression test. The most serious:
 
 | Metric | Value |
 | --- | --- |
-| Boot, QEMU launch to `OPOS-READY` | ~1.8-1.9 s (firmware ~1.6 s, loader ~0.14 s, kernel ~0.08 s including starting 3 APs and enumerating PCI) |
-| Boot from the installed disk (no ISO) | ~1.4 s to the shell |
-| Install to a blank disk | ~0.7 s (GPT, FAT32 ESP, OpFS, boot files, programs) |
+| Boot, QEMU launch to `OPOS-READY` | ~2.0 s (firmware ~1.75 s, loader ~0.15 s, kernel ~0.08 s including starting 3 APs, enumerating PCI and mounting volumes) |
+| Boot from the installed disk (no ISO) | ~1.5 s to the shell (the loader reads a 1.3 MiB kernel and a 0.9 MiB initrd) |
+| Install to a blank disk | ~1.0 s (GPT, FAT32 ESP, OpFS, boot files, 13 programs and DLLs: 3 MiB; Phase 3 copied 1.2 MiB in ~0.7 s with the same install code) |
 | Disk reads, 128 KiB requests, one at a time | NVMe ~1.2-1.5 GB/s, virtio-blk ~2.1-3.1 GB/s, SATA ~1.6-2.8 GB/s |
-| OpFS, 16 MiB sequential write + sync / read | ~59-78 / ~63-93 MiB/s (every block goes through the journaled block cache) |
+| OpFS, 16 MiB sequential write + sync / read | ~59-78 / ~63-93 MiB/s (every block goes through the journaled block cache; last run 62-75 / 64-75) |
 | Idle CPU (shell waiting for input, 3 s) | 100.0 % on all 4 CPUs, 1 timer interrupt in total |
 | QEMU host CPU while OpOS idles | 0.5-1 % of one host core |
 | User-mode system call round trip (`NtGetCurrentProcessorNumber`) | ~0.33 µs |
-| Thread wake-up latency (semaphore, IPI path) | ~9-11 µs same CPU, ~22-24 µs cross-CPU on average |
+| Thread wake-up latency (semaphore, IPI path) | ~5-6 µs same CPU, ~16-21 µs cross-CPU on average |
 | Token ring, 8 threads, 16,000 hand-offs | ~2.2 µs per hand-off |
-| Memory hog stopped (commit limit ~477 MiB of 512 MiB) | ~0.3 s from start to `STATUS_COMMITMENT_LIMIT` |
+| Memory hog stopped (commit limit ~476 MiB of 512 MiB) | ~0.3 s from start to `STATUS_COMMITMENT_LIMIT` |
+| Windows C programs, 104 builds started one after another by the runner | ~20 s in OpOS, including each process start and its DLL loading |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
 
 TCG emulation dominates these numbers; real hardware has not been
@@ -173,7 +253,7 @@ measured.
 | Area | What works | Tests |
 | --- | --- | --- |
 | UEFI boot loader | Own UEFI bindings. Loads the kernel ELF and the initrd from the CD or from an installed disk, picks a GOP mode, collects the memory map and RSDP, builds page tables, exits boot services and hands over a versioned boot-info block (version 3) that names the GPT partition it was started from. | every QEMU boot, install test |
-| Boot image | `build/opos.iso`: own ISO 9660 + El Torito writer around an own FAT16 EFI partition, plus an own initrd archive with the boot programs. Reproducible. | host tests, QEMU CD boot |
+| Boot image | `build/opos.iso`: own ISO 9660 + El Torito writer around an own FAT16 EFI partition, plus an own initrd archive with the boot programs, the system DLLs and the Windows samples. Reproducible. | host tests, QEMU CD boot |
 | CPU setup | Per-CPU GDT and TSS with IST stacks, IDT for all 256 vectors, NX, WP, global pages, PAT with write-combining, SMEP, SMAP, UMIP, XSAVE, on every CPU. No 32-bit user code segment. | `every_cpu_has_its_own_state`, `cpu_protection_features_enabled`, `cpu_hardening_enabled`, `syscall_entry_hardened` |
 | Exceptions | Register dump, decoded page faults, backtrace, fault-recovering memory probes. On panic, the other CPUs are stopped with an NMI; other NMIs are counted and ignored. | `page_fault_reports_faulting_address`, `null_page_is_unmapped`, `stray_nmi_is_ignored` |
 | Memory | Bitmap frame allocator with a kernel reserve and contiguous allocation below a limit (for 32-bit DMA), kernel page tables with exact permissions, direct map with 1 GiB/2 MiB pages, WC/UC MMIO, heap, kernel stacks with guard pages, TLB shootdowns. | 12 tests, incl. `tlb_shootdown_reaches_every_cpu`, `kernel_stack_has_guard_page`, `join_reclaims_thread_stacks` |
@@ -190,17 +270,26 @@ measured.
 | Volumes | OpFS and FAT volumes mounted at boot; drive letters with the boot disk's OpFS as `C:`; EFI system partitions without a letter; remount. | `volumes_partition_format_mount`, `parallel_file_stress_and_remount`, install test |
 | File system calls (NT semantics) | `NtCreateFile`, `NtReadFile`, `NtWriteFile`, `NtQueryInformationFile`, `NtSetInformationFile`, `NtQueryDirectoryFile`, `NtFlushBuffersFile`. NT paths and relative opens, the six dispositions, share access, delete-pending and delete-on-close, rename (with replace), append-only handles, read-only files, DOS wildcards, information classes 4-9, 14, 16-18, 34, 35 (query) and 4, 10, 13, 14, 19, 20, 64, 65 (set). | ftest (12 groups) on OpFS and FAT |
 | Installing and booting from disk | `install diskN yes` writes a GPT, a FAT32 EFI system partition with the boot files and an OpFS volume with the programs; the firmware boots the disk; the kernel makes that disk's OpFS `C:`. | install test |
-| User programs | Windows-format PE32+ executables (x64, no imports) from the initrd or from a disk, loaded at their preferred base from shared copy-on-write templates. Malformed images are rejected. | `user_hello_runs`, `image_pages_shared_between_processes`, `malformed_images_rejected`, `programs_run_from_disk` |
+| Executable images | PE32+ executables and DLLs (x64) from the initrd or from a disk, laid out into copy-on-write page templates, relocated when they cannot go at their preferred base (also images without a relocation table, unless RELOCS_STRIPPED). Initrd images are shared by every process. Malformed images are rejected. A disk image's file cannot be written while it runs. | `user_hello_runs`, `image_pages_shared_between_processes`, `malformed_images_rejected`, `programs_run_from_disk`, `disk_program_released_while_volume_busy`, loader.c |
 | Processes and threads | Isolated address spaces, ring 3 through `syscall`/`sysret`, TEB at `gs:[0x30]` and PEB as on Windows, per-thread FPU/SSE/AVX state starting clean, exit codes, termination of processes and threads from inside or outside. Everything a process owned is freed when it exits, including its open files. | `address_spaces_are_isolated`, `user_memory_released_on_exit`, `exited_processes_are_freed`, `kill_before_first_run_is_not_lost`, `kill_reaches_waiting_threads`, `exit_status_never_still_active`, utest |
 | Virtual memory (NT semantics) | Reserve (64 KiB granularity), commit, decommit, release and protect; demand paging; `PAGE_NOACCESS`; stacks that grow on demand with a guard page; a commit limit (`STATUS_COMMITMENT_LIMIT`). | utest, `memory_exhaustion_kills_only_the_process` |
-| System calls | 25 services with NT calling convention and NTSTATUS results: process/thread termination, handles, yield and delay, virtual memory, events and waits with timeouts, thread and process creation, performance counter, debug output, files. Every user pointer is checked and copied with SMAP enforced. | utest, ftest |
-| Handles and objects | NT-style handle tables (multiples of 4, pseudo-handles -1 and -2) for processes, threads, events and files. | utest, ftest |
-| User faults | Access violations, NX and W^X violations, privileged and illegal instructions, divide by zero, breakpoints, stack overflow, compatibility-mode attempts and memory exhaustion end only the faulting process, with the NTSTATUS Windows uses. | `user_faults_kill_only_their_process` (15 kinds), `memory_exhaustion_kills_only_the_process` |
+| System calls | 78 services with NT semantics and NTSTATUS results: processes and threads (create, suspended start, terminate, query), handles (close, duplicate across processes, flags), virtual memory, image sections and views, events, mutants, semaphores, timers, waits (single, multiple, signal-and-wait, thread alerts), files, volumes, devices, pipes, registry keys, system information and time, `NtContinue`/`NtRaiseException`. Every user pointer is checked and copied with SMAP enforced. | utest, ftest, the kernel object tests, the C programs |
+| Handles and objects | NT-style handle tables (multiples of 4, pseudo-handles -1 and -2, the two low tag bits ignored) for processes, threads, events, mutants, semaphores, timers, files, devices, consoles, pipes, sections and registry keys; inheritance and protection from closing; `NtDuplicateObject` between processes. | utest, ftest, sync.c, handletags.c, edges.c |
+| User faults | Access violations, NX and W^X violations, privileged and illegal instructions, divide by zero, breakpoints, stack overflow, compatibility-mode attempts and memory exhaustion end only the faulting process, with the NTSTATUS Windows uses (no handler can take them yet: see Missing). | `user_faults_kill_only_their_process` (15 kinds), `memory_exhaustion_kills_only_the_process` |
+| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 26 C programs x 4 builds |
+| DLL loader (ntdll) | Imports by name and ordinal, API set names, export forwarders (target initialised), static TLS in every thread (also for DLLs loaded later), TLS callbacks, `DllMain` in dependency order, `LoadLibrary`/`FreeLibrary` with reference counts and unloading, failed loads undone, `GetProcAddress`, `LoadLibraryEx` flags (data file, image resource, no references, altered and `LOAD_LIBRARY_SEARCH_*` search paths), `AddDllDirectory`, `SetDllDirectory`, the PEB's module lists. | `windows_program_with_imports_runs`, loader.c, ldrpaths.c, tlsslots.c |
+| Process start | `CreateProcessW/A` with program search, command line and environment checks as on Windows, inherited handles, standard handles given or inherited from the parent, `WaitForSingleObject` on processes, exit codes; `ExitProcess` ends the other threads before DLL detach. | pipes.c, stdhandles.c, cmdline.c, args.c, edges.c, loader.c |
+| Synchronisation objects | Events, mutants (recursive, abandoned), semaphores, waitable timers, process and thread objects; waits on one or up to 64 objects (any or all, atomically), signal-and-wait, timeouts; named objects in `\BaseNamedObjects` with Windows's errors. Threads (suspended at creation too), `TerminateThread`, TLS and fiber-local slots. | 9 kernel object tests, sync.c, tlsslots.c |
+| Pipes | Anonymous pipes between threads and processes: blocking reads and writes, the end of the data, writes without a reader, `PeekNamedPipe`, inherited ends. | `pipes_block_and_end`, pipes.c, filter.c, crtedges.c |
+| Windows console | Console output (`WriteConsole`, also of more than 32,768 characters, and `WriteFile` on console handles) and input (`ReadConsole`, `ReadConsoleInput`, `PeekConsoleInput`, line, echo and raw modes, `CONIN$`/`CONOUT$`), Ctrl+C to handlers on a new thread or ending the process with STATUS_CONTROL_C_EXIT. | `console_input_modes`, shell session (`w32conin.exe`), stdin.c |
+| Registry | Windows-format hive files on the installed disk (saved atomically, lazily and on flush), volatile when booted from the ISO; `Nt*Key` services; advapi32's `Reg*` functions, ANSI and wide, with Windows's sizes, terminators and error codes; predefined keys; shell command `reg`. | registry kernel tests, registry.c, hive host tests (with Windows), install and power-cut test |
+| kernel32 | Files and directories (`CreateFile`, `ReadFile`/`WriteFile` also with an OVERLAPPED, `FindFirstFile` with DOS wildcards, attributes, `SetFilePointer`, `MoveFileEx` on one volume, `DeleteFile`), paths and DOS device names, environment, command line (code page 1252), heaps and virtual memory, code page conversion, `CompareString`, system time and system information, error codes as Windows maps them. | files.c, findfiles.c, fileattrs.c, filepointer.c, handletags.c, edges.c, moreedges.c, sysinfo.c, memory.c, `opos-rtl` host tests |
+| C runtimes | `msvcrt.dll`, `ucrtbase.dll` (with the `api-ms-win-crt-*` names) and `vcruntime140.dll`: start-up and argv as each runtime splits it, stdio with text mode and both runtimes' FILE layouts, printf (msvcrt and UCRT output, legacy and standard rounding), strtod and strtol, the math library, strings, ctype in the C locale, qsort/bsearch, malloc, environment, errno as each runtime sets it. | format.c, numbers.c, math.c, strings.c, memory.c, files.c, stdin.c, crtedges.c, moreedges.c, hello.c, `opos-rtl` differential host tests |
 | Input | PS/2 keyboard (US layout, shift, caps, ctrl) and COM1 serial, merged into one input stream. | `keyboard_scancode_translation` and the shell session |
-| Kernel shell | `help`, `echo`, `version`, `cpus`, `threads`, `mem`, `uptime`, `sleep`, `stat`, `lat`, `ls`, `run` (also `run C:\path.exe`), `ps`, `kill`, `disks`, `vol`, `dir`, `type`, `fsck`, `sync`, `install`, `stress`, `verify`, `clear`, `reboot`. | shell session, install test |
+| Kernel shell | `help`, `echo`, `version`, `cpus`, `threads`, `mem`, `uptime`, `sleep`, `stat`, `lat`, `ls`, `run` (also `run C:\path.exe`), `ps`, `kill`, `disks`, `vol`, `dir`, `type`, `fsck`, `sync`, `install`, `stress`, `verify`, `reg`, `clear`, `reboot`. While `run` runs a Windows program, what is typed goes to its console input. | shell session, install test |
 | ACPI | RSDP/XSDT, MADT (CPUs, IO-APICs, overrides), FADT (reset register, 8042 flag), MCFG. | `acpi_tables_valid`, `acpi_cpu_count_matches_harness` |
 | Console | Framebuffer text console with the project's own 5x8 font, mirrored to serial. | `glyph_rendering_matches_font` |
-| Build | One command, stable Rust, zero third-party crates. User programs are linked with Rust's bundled `rust-lld`. | every run |
+| Build | One command, stable Rust, zero third-party crates. User programs and the system DLLs are linked with Rust's bundled `rust-lld`. | every run |
 
 ## Partial
 
@@ -214,12 +303,20 @@ measured.
 | OpFS | No shared page cache: each volume has its own block cache, and every write goes through it. `fsck` checks but does not repair. Programs cannot create hard links; on a volume crafted to have them, deleting or renaming through one name can act on another name of the same file. A write longer than 1 MiB that fails with "too many extents" after its first step keeps the steps already written. File data overwritten in place is not journaled (ordered mode, as ext4 by default). No online resize, quotas, compression, alternate streams or security descriptors. |
 | FAT | No journal: a crash can lose or leak clusters. Volumes that need more than 64 MiB of allocation table in memory (more than 16 million clusters) are not mounted, and all FAT volumes together keep at most an eighth of RAM for their tables. FileInternalInformation changes when a file is renamed (as with Windows' FAT driver). |
 | File system calls | All I/O is synchronous: completion routines (APCs) are refused, and there are no I/O completion ports, oplocks, byte-range locks, change notifications, extended attributes or security descriptors. FileBothDirectoryInformation reports no 8.3 short names. Programs see `\??\X:` paths only (no `\Device\` or volume GUID paths). A rename whose target is given relative to a RootDirectory handle still finds that handle's directory by its path (opens find it by identity). |
-| System calls | The services have NT semantics but OpOS's own service numbers: real Windows programs call `ntdll`, which comes in Phase 4. Only the calling process can be the target of the memory calls. No handle duplication or inheritance, no alertable waits or APCs, no waits on several objects. |
-| Executables | No imports, DLLs, relocations or TLS: programs must have none and are loaded at their preferred base. |
-| Exceptions | No structured exception handling (SEH) or vectored handlers: an exception always ends the process. |
-| Virtual memory | No page file: the commit limit is the RAM not held by the kernel, minus the kernel reserve. Kernel memory used after a commit can still make a committed page fail on first touch (the process then ends with `STATUS_NO_MEMORY`; the kernel is protected by its reserve). No sections, shared memory or memory-mapped files. Per-page state takes one byte of kernel memory per reserved page, so a process can reserve at most 64 GiB. |
+| System calls | The services have OpOS's own numbers (programs reach them through ntdll, as on Windows). Only the calling process can be the target of the memory and section calls. No APCs: alertable waits never return WAIT_IO_COMPLETION. No `NtSuspendThread`: a thread can only be suspended at creation. `NtQuerySystemInformation` answers classes 0, 1, 3 and 35 only (no process list); `NtSetInformationProcess` and `NtSetInformationThread` know only the classes ntdll and kernel32 use. Waits on file, pipe and console-output handles are refused. |
+| Executable images and DLLs | Images from a disk are laid out again for each `NtCreateSection`, so two processes running the same program or DLL from a disk do not share its pages (initrd images are shared). `LOAD_LIBRARY_AS_DATAFILE` copies the file into memory (no file-backed sections yet), and a system DLL that is not loaded cannot be opened as a data file. There are no resource functions (`FindResource`, `LoadResource`...). |
+| Virtual memory | No page file: the commit limit is the RAM not held by the kernel, minus the kernel reserve. Kernel memory used after a commit can still make a committed page fail on first touch (the process then ends with `STATUS_NO_MEMORY`; the kernel is protected by its reserve). Only image sections: no shared memory or memory-mapped data files. Per-page state takes one byte of kernel memory per reserved page, so a process can reserve at most 64 GiB. |
 | Limits | 1,024 processes, 1,024 threads per process and 16,384 handles per process at a time. |
-| Output | Programs can only print through a debug system call that goes to the kernel log (at most 32 lines of 240 characters per call); there is no console subsystem. The serial port is written by polling with interrupts off. |
+| Output | Boot programs print through a debug system call that goes to the kernel log (at most 32 lines of 240 characters per call); Windows programs use the console. The serial port is written by polling with interrupts off. |
+| Process start | `CreateProcess` with CREATE_SUSPENDED fails with ERROR_NOT_SUPPORTED. `SetConsoleCtrlHandler(NULL, TRUE)` is not passed on to children. |
+| User-mode locks | Critical sections are exercised by the C runtimes' stream locks under threads; SRW locks, condition variables, `WaitOnAddress` and run-once have no test of their own. `RtlWakeAddressAll` wakes in batches of 32 from the head of the list, so threads that wait again can be woken more than once (no lost wake-up was found). |
+| Pipes | Anonymous pipes only: no named pipes (`CreateNamedPipe`) and no overlapped I/O. When two threads read one pipe and a copy to the caller faults, the bytes go back first in line; this is not tested under contention. |
+| Windows console | One system console. Typed input knows only ASCII keys (no arrows, no virtual-key codes for punctuation, no scan codes). No cursor positioning, filling, scrolling, `AllocConsole`/`FreeConsole`/`AttachConsole`. `SetConsoleTextAttribute`, `GetConsoleScreenBufferInfo`, `SetConsoleTitle` and the console code page functions exist but have no test. A Ctrl+Z inside a typed console line has not been compared with Windows. |
+| Registry | No symbolic-link keys (`REG_OPTION_CREATE_LINK` fails; `CurrentControlSet` is a plain key, not a link to `ControlSet001`). No `HKLM\HARDWARE`, no `Windows NT\CurrentVersion` values, no `RegNotifyChangeKeyValue`, `RegSaveKey`/`RegLoadKey` or key security functions; `RegQueryInfoKey` reports the same 76-byte security descriptor for every key, and there is no access control. `HKEY_PERFORMANCE_DATA` and its relatives give ERROR_INVALID_HANDLE. Key names are compared with Rust's Unicode case tables, not Windows's (the same for ASCII and Latin-1; not compared beyond). The hive reader does not validate the root key's name or the contents of security descriptors. |
+| kernel32 | Covers what the test programs and the C runtimes import; many less common functions do not exist yet. `MoveFileEx` does not copy across volumes (MOVEFILE_COPY_ALLOWED gives ERROR_NOT_SAME_DEVICE) and cannot move at the next boot. `GetVersionEx` reports 6.2, build 9200, as Windows does for programs without a compatibility manifest; it has no test. |
+| NLS | One locale (English, United States; ANSI code page 1252, OEM 437; also 20127, 28591 and 65001). Character types and case outside Latin-1 come from Rust's Unicode tables, not Windows's (symbols outside Latin-1 have no class), and `CompareString`/`LCMapString` order by case-folded code points, then case, instead of Windows's linguistic tables (which, for example, weigh hyphens lightly). |
+| C runtimes | No `scanf` family, no float math variants (`sinf`...), only the C locale, no wide stream output beyond the C locale; `_matherr` behaviour not compared with MinGW. msvcrt's `printf` of a double whose exact value has 18 significant digits ending in 5 always rounds down, where msvcrt itself rounds about one in twenty of those up (the host tests skip them). `strtod` is correctly rounded in both DLLs, so OpOS's msvcrt differs from Windows's where that one is not (for example the smallest subnormal's halfway point). Transcendental functions agree with Windows within one unit in the last place; where they differ, OpOS's result is nearly always the correctly rounded one. `div(x, 0)` ends the process through the DLL's panic handler (status 0xE0000002), where Windows's runtimes divide and raise STATUS_INTEGER_DIVIDE_BY_ZERO; not compared by a test. C++ exceptions end the process (see Missing). |
+| Build | 6 compiler warnings: five for unused code in the kernel (`proc/mod.rs` field `ntdll`, `spawn_win32`, `image.rs` `stack_commit`) and kernel32 (`GENERIC_READ`, `GENERIC_EXECUTE`), one in the `w32hello` sample (a function item cast straight to an integer). Phase 3 had none. `opos-rtl`'s host tests are not part of `cargo xtask test`. |
 | Kernel heap | Small-object pages are never returned to the frame allocator. Large allocations need contiguous memory. No per-CPU caches. |
 | Console | ASCII only. Scrolling reads back from video memory, which is slow on real GPUs. |
 | ACPI | Tables are only discovered. There is no AML interpreter, so no power-off, no ACPI device enumeration and no power management. |
@@ -233,7 +330,8 @@ Everything else in the specification is not started. Planned phases are in
 
 | Area | Items | Planned phase |
 | --- | --- | --- |
-| Windows | PE loader with imports and relocations, DLLs, `ntdll` with Windows service numbers, kernel32, registry, console apps, SEH | 4 |
+| Structured exception dispatch | The kernel delivers exceptions to ntdll and has `NtContinue`/`NtRaiseException`, and `opos-rtl` can unwind x64 stacks, but ntdll has no `KiUserExceptionDispatcher` yet. So every exception, from the CPU, `RaiseException` or a C++ `throw`, ends the process with its code: vectored handlers, `__try`/`__except` and `__finally` blocks, C++ `catch` and destructors during unwinding never run, and `SetUnhandledExceptionFilter`'s filter is not called. Programs that rely on them do not work yet. The unwinding exports (`RtlUnwind(Ex)`, `RtlVirtualUnwind`, `RtlCaptureContext`, `RtlLookupFunctionEntry`) end the process with STATUS_NOT_IMPLEMENTED. | 4 (first item still open) |
+| Windows, beyond Phase 4 | APCs, `SuspendThread`, I/O completion ports, named pipes, overlapped I/O on pipes and files, shared memory and file mappings, `scanf`, locales, resources, services, security (tokens, ACLs), COM | 4-6 |
 | Desktop | Compositor, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), user32/gdi32 | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |
 | Networking | Ethernet drivers, TCP/IP stack, DNS, DHCP, Winsock | 6 |
