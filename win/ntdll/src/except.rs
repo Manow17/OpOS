@@ -13,17 +13,19 @@
 //! When a handler or the filter lets execution continue, the vectored
 //! continue handlers run (first to last, until one returns
 //! EXCEPTION_CONTINUE_EXECUTION) and the thread resumes from the context,
-//! which handlers may have changed, with NtContinue. When nothing does,
-//! NtRaiseException without first chance ends the process with the
-//! exception code. All of this is what Windows does (compared in
-//! win/tests/c/raise.c and seh.c), including the parts that are easy to get
-//! wrong: a vectored handler may continue a noncontinuable exception, and
-//! the continue handlers also run after a frame's handler or the filter
-//! continues.
+//! which handlers may have changed, with NtContinue. A frame's handler may
+//! instead unwind the stack to a place in its function (`__except` blocks:
+//! `RtlUnwindEx`, unwinding.rs), which does not come back here. When
+//! nothing takes the exception, the frames are unwound (their `__finally`
+//! blocks run) and NtRaiseException without first chance ends the process
+//! with the exception code. All of this is what Windows does (compared in
+//! win/tests/c/raise.c, seh.c and unwind.c), including the parts that are
+//! easy to get wrong: a vectored handler may continue a noncontinuable
+//! exception, and the continue handlers also run after a frame's handler
+//! or the filter continues.
 //!
-//! Not yet: unwinding (`RtlUnwindEx`; so no `__except` block, and no
-//! `__finally` because of an exception, runs), and CPU exceptions (which
-//! the kernel sends to `KiUserExceptionDispatcher`).
+//! Not yet: CPU exceptions (which the kernel sends to
+//! `KiUserExceptionDispatcher`).
 
 use crate::nt::{NtContinue, NtRaiseException, NtTerminateProcess};
 use crate::sync::Lock;
@@ -68,13 +70,13 @@ type Handler = unsafe extern "system" fn(*mut Pointers) -> i32;
 
 /// A CONTEXT as RtlCaptureContext wants it.
 #[repr(C, align(16))]
-struct AlignedContext(Context);
+pub(crate) struct AlignedContext(pub(crate) Context);
 
-fn get(c: &Context, at: usize) -> u64 {
+pub(crate) fn get(c: &Context, at: usize) -> u64 {
     u64::from_le_bytes(c[at..at + 8].try_into().unwrap())
 }
 
-fn put(c: &mut Context, at: usize, v: u64) {
+pub(crate) fn put(c: &mut Context, at: usize, v: u64) {
     c[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -283,7 +285,7 @@ pub extern "system" fn RtlSetUnhandledExceptionFilter(filter: usize) {
 // ------------------------------------------------------------- dispatch ----
 
 /// Resumes the thread from `context`.
-fn resume(context: *mut Context) -> ! {
+pub(crate) fn resume(context: *mut Context) -> ! {
     // SAFETY: a complete CONTEXT; on success the call does not return.
     let status = unsafe { NtContinue(context as usize, 0) };
     raise_status(status)
@@ -294,7 +296,7 @@ fn resume(context: *mut Context) -> ! {
 /// exception. Windows links no nested record to it (measured: its
 /// ExceptionRecord is null), so neither does this. Returns if a vectored
 /// handler continues it.
-fn raise_noncontinuable(code: u32) {
+pub(crate) fn raise_noncontinuable(code: u32) {
     let mut r = Record::new(code, ex::NONCONTINUABLE);
     // SAFETY: a valid record.
     unsafe { RtlRaiseException(&mut r) };
@@ -332,15 +334,15 @@ const _: () = assert!(core::mem::size_of::<DispatcherContext>() == 0x50);
 
 /// PEXCEPTION_ROUTINE: a frame's language handler. Returns an
 /// EXCEPTION_DISPOSITION.
-type LanguageHandler = unsafe extern "system" fn(*mut Record, u64, *mut Context, *mut DispatcherContext) -> i32;
+pub(crate) type LanguageHandler = unsafe extern "system" fn(*mut Record, u64, *mut Context, *mut DispatcherContext) -> i32;
 
 /// UNWIND_HISTORY_TABLE: a cache of function entries for
 /// RtlLookupFunctionEntry. OpOS's does not use one, but handlers may pass
 /// it on, so they get a zeroed table.
-const HISTORY_TABLE_SIZE: usize = 0xD8;
+pub(crate) const HISTORY_TABLE_SIZE: usize = 0xD8;
 
 /// The current thread's stack: (StackLimit, StackBase) from its TEB.
-fn stack_limits() -> (u64, u64) {
+pub(crate) fn stack_limits() -> (u64, u64) {
     let t = teb::teb();
     // SAFETY: fields of the current thread's TEB.
     unsafe { (teb::get(t, T::STACK_LIMIT), teb::get(t, T::STACK_BASE)) }
@@ -468,21 +470,33 @@ unsafe fn dispatch(record: *mut Record, context: *mut Context) -> ! {
         resume(context);
     }
 
+    // Without a filter set, the answer is kernel32's without a program
+    // filter: the exception ends the process.
     let filter = FILTER.load(Ordering::Acquire);
-    if filter != 0 {
+    let answer = if filter != 0 {
         // SAFETY: registered by kernel32: LONG WINAPI f(EXCEPTION_POINTERS*).
         let filter: Handler = unsafe { core::mem::transmute(filter) };
         // SAFETY: as above.
-        if unsafe { filter(&mut pointers) } == ex::CONTINUE_EXECUTION {
-            // SAFETY: the caller's record.
-            if unsafe { (*record).flags } & ex::NONCONTINUABLE != 0 {
-                // As on Windows: a new, noncontinuable exception.
-                raise_noncontinuable(STATUS_NONCONTINUABLE_EXCEPTION);
-                end_process(STATUS_NONCONTINUABLE_EXCEPTION);
-            }
-            call(CONTINUE_HANDLERS, &mut pointers);
-            resume(context);
+        unsafe { filter(&mut pointers) }
+    } else {
+        ex::EXECUTE_HANDLER
+    };
+    if answer == ex::CONTINUE_EXECUTION {
+        // SAFETY: the caller's record.
+        if unsafe { (*record).flags } & ex::NONCONTINUABLE != 0 {
+            // As on Windows: a new, noncontinuable exception.
+            raise_noncontinuable(STATUS_NONCONTINUABLE_EXCEPTION);
+            end_process(STATUS_NONCONTINUABLE_EXCEPTION);
         }
+        call(CONTINUE_HANDLERS, &mut pointers);
+        resume(context);
+    }
+    if answer > 0 {
+        // As on Windows (where the thread's first frame takes the exception
+        // here and unwinds to itself): the frames are unwound, so their
+        // `__finally` blocks run, before the process ends.
+        // SAFETY: the caller's record and context.
+        unsafe { crate::unwinding::unwind_unhandled(record, context) };
     }
 
     // Nothing took it: the second chance, which ends the process with the

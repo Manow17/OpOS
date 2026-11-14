@@ -442,6 +442,18 @@ pub mod exception {
     pub const DISPOSITION_NESTED_EXCEPTION: i32 = 2;
     pub const DISPOSITION_COLLIDED_UNWIND: i32 = 3;
 
+    /// The record of an unwind started without one (STATUS_UNWIND).
+    pub const STATUS_UNWIND: u32 = 0xC000_0027;
+    /// A frame of an unwind is not in the thread's stack.
+    pub const STATUS_BAD_STACK: u32 = 0xC000_0028;
+    /// An unwind went past its target frame.
+    pub const STATUS_INVALID_UNWIND_TARGET: u32 = 0xC000_0029;
+    /// `longjmp`'s unwind: ExceptionInformation[0] is the jump buffer.
+    pub const STATUS_LONGJUMP: u32 = 0x8000_0026;
+    /// An unwind that ends by calling ExceptionInformation[0] (C++ uses
+    /// it to run `catch` blocks).
+    pub const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+
     /// EXCEPTION_RECORD.
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]

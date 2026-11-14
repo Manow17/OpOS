@@ -9,6 +9,9 @@
 //! * [`except`]: `RtlRaiseException`, vectored handlers, the frame search,
 //!   the top-level filter
 //! * [`scope`]: `__C_specific_handler` (MSVC's `__try` blocks)
+//! * [`unwinding`]: `RtlUnwindEx`, `RtlUnwind`, `RtlRestoreContext`,
+//!   `_local_unwind`
+//! * [`jump`]: `setjmp` and `longjmp`
 
 #![no_std]
 
@@ -19,6 +22,7 @@ use opos_dllrt as _;
 pub mod crt;
 pub mod except;
 pub mod heap;
+pub mod jump;
 pub mod ldr;
 pub mod nt;
 pub mod scope;
@@ -27,6 +31,7 @@ pub mod sync;
 mod sys;
 pub mod teb;
 pub mod unwind;
+pub mod unwinding;
 
 #[global_allocator]
 static ALLOC: heap::ProcessHeap = heap::ProcessHeap;
