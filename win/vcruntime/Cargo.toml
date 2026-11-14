@@ -1,6 +1,6 @@
 [package]
 name = "opos-vcruntime"
-description = "OpOS vcruntime140.dll: the Visual C++ runtime support functions of /MD programs"
+description = "OpOS vcruntime140.dll: the Visual C++ runtime support functions of /MD programs (C++ exceptions, RTTI)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,3 +14,6 @@ bench = false
 
 [dependencies]
 opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }
+opos-rtl = { path = "../rtl" }
+opos-winabi = { path = "../abi" }

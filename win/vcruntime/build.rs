@@ -1,11 +1,7 @@
-//! Link settings of vcruntime140.dll. The string functions and the
-//! exception-related entry points that ucrtbase.dll also has are exported
-//! as forwarders to it; `__C_specific_handler`, `_local_unwind`, `setjmp`
-//! and `longjmp` are ntdll's.
-const FORWARDED: &[&str] = &[
-    "memchr", "memcmp", "memcpy", "memmove", "memset", "strchr", "strrchr", "strstr", "wcschr", "wcsrchr", "wcsstr",
-    "__current_exception", "__current_exception_context",
-];
+//! Link settings of vcruntime140.dll. The string functions that ucrtbase.dll
+//! also has are exported as forwarders to it; `__C_specific_handler`,
+//! `_local_unwind`, `setjmp` and `longjmp` are ntdll's.
+const FORWARDED: &[&str] = &["memchr", "memcmp", "memcpy", "memmove", "memset", "strchr", "strrchr", "strstr", "wcschr", "wcsrchr", "wcsstr"];
 
 /// Exported as forwarders to ntdll: (export, ntdll's name).
 const NTDLL: &[(&str, &str)] = &[

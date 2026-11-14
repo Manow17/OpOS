@@ -110,6 +110,16 @@ version = "0.1.0"
 name = "opos-vcruntime"
 version = "0.1.0"
 dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-vcruntime1"
+version = "0.1.0"
+dependencies = [
  "opos-dllrt",
 ]
 
