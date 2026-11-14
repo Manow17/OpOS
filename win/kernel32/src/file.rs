@@ -150,9 +150,7 @@ use crate::path::{PathError, nt_path};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
-const GENERIC_EXECUTE: u32 = 0x2000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;

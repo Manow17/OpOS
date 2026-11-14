@@ -49,9 +49,6 @@ pub struct Process {
     pub aspace: Arc<AddressSpace>,
     pub image: Arc<Image>,
     pub peb: u64,
-    /// ntdll as mapped in a Windows process (one with imports); None for
-    /// the freestanding boot programs.
-    pub ntdll: Option<Arc<Image>>,
     /// Where every thread of a Windows process enters user mode
     /// (`ntdll!LdrInitializeThunk`); 0 for boot programs.
     pub thread_entry: u64,
@@ -192,15 +189,6 @@ fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thr
     create(image, params, arg, run, None)
 }
 
-/// Starts the Windows program at DOS path `path` with `params` (None =
-/// defaults for the program). Its standard handles are the system console
-/// unless the parameters name others.
-pub fn spawn_win32(path: &str, params: Option<params::Params>) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
-    let image = image::get(path)?;
-    let params = params.unwrap_or_else(|| default_params(path));
-    create(image, Some(params), 0, true, None)
-}
-
 /// Starts the Windows program at DOS path `path` for process `parent`
 /// (OpCreateUserProcess). With `inherit` the child's handle table starts
 /// as a copy of the parent's inheritable handles, at the same values.
@@ -242,15 +230,17 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
     }
     let aspace = AddressSpace::new().ok_or(NO_MEMORY)?;
     aspace.map_image(&image)?;
-    let (ntdll, thread_entry, exception_dispatcher) = if params.is_some() {
+    // ntdll's template stays alive in the image cache (system DLLs are
+    // cached for the kernel's lifetime), so the process keeps no reference.
+    let (thread_entry, exception_dispatcher) = if params.is_some() {
         let ntdll = image::known_dll("ntdll.dll")?;
         aspace.map_image(&ntdll)?;
         let entry = ntdll.export("LdrInitializeThunk").ok_or(INVALID_IMAGE_FORMAT)?;
         // Optional: without it, an exception ends the process.
         let dispatcher = ntdll.export("KiUserExceptionDispatcher").unwrap_or(0);
-        (Some(ntdll), entry, dispatcher)
+        (entry, dispatcher)
     } else {
-        (None, 0, 0)
+        (0, 0)
     };
     let (peb, _) = aspace.allocate(0, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, prot::READWRITE, Kind::Private)?;
     let p = Arc::new(Process {
@@ -259,7 +249,6 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         aspace,
         image: image.clone(),
         peb,
-        ntdll,
         thread_entry,
         exception_dispatcher,
         handles: SpinLock::new(HandleTable::new()),

@@ -89,8 +89,7 @@ host tests, 86/86 kernel tests, the shell session, install / boot from disk
 / power-cut recovery (journal clean, fsck clean on the host and in OpOS,
 every synced file complete, registry kept), and 104/104 Windows C program
 builds identical to Windows. `opos-rtl`: 48/48 host tests (3 benchmark and
-data-dump tests are ignored by default). 6 compiler warnings (see
-Partial, Build).**
+data-dump tests are ignored by default). 0 compiler warnings.**
 
 ### Review of Phase 4
 
@@ -316,7 +315,7 @@ measured.
 | kernel32 | Covers what the test programs and the C runtimes import; many less common functions do not exist yet. `MoveFileEx` does not copy across volumes (MOVEFILE_COPY_ALLOWED gives ERROR_NOT_SAME_DEVICE) and cannot move at the next boot. `GetVersionEx` reports 6.2, build 9200, as Windows does for programs without a compatibility manifest; it has no test. |
 | NLS | One locale (English, United States; ANSI code page 1252, OEM 437; also 20127, 28591 and 65001). Character types and case outside Latin-1 come from Rust's Unicode tables, not Windows's (symbols outside Latin-1 have no class), and `CompareString`/`LCMapString` order by case-folded code points, then case, instead of Windows's linguistic tables (which, for example, weigh hyphens lightly). |
 | C runtimes | No `scanf` family, no float math variants (`sinf`...), only the C locale, no wide stream output beyond the C locale; `_matherr` behaviour not compared with MinGW. msvcrt's `printf` of a double whose exact value has 18 significant digits ending in 5 always rounds down, where msvcrt itself rounds about one in twenty of those up (the host tests skip them). `strtod` is correctly rounded in both DLLs, so OpOS's msvcrt differs from Windows's where that one is not (for example the smallest subnormal's halfway point). Transcendental functions agree with Windows within one unit in the last place; where they differ, OpOS's result is nearly always the correctly rounded one. `div(x, 0)` ends the process through the DLL's panic handler (status 0xE0000002), where Windows's runtimes divide and raise STATUS_INTEGER_DIVIDE_BY_ZERO; not compared by a test. C++ exceptions end the process (see Missing). |
-| Build | 6 compiler warnings: five for unused code in the kernel (`proc/mod.rs` field `ntdll`, `spawn_win32`, `image.rs` `stack_commit`) and kernel32 (`GENERIC_READ`, `GENERIC_EXECUTE`), one in the `w32hello` sample (a function item cast straight to an integer). Phase 3 had none. `opos-rtl`'s host tests are not part of `cargo xtask test`. |
+| Build | `opos-rtl`'s host tests are not part of `cargo xtask test`; they run with `cargo test --release -p opos-rtl`. |
 | Kernel heap | Small-object pages are never returned to the frame allocator. Large allocations need contiguous memory. No per-CPU caches. |
 | Console | ASCII only. Scrolling reads back from video memory, which is slow on real GPUs. |
 | ACPI | Tables are only discovered. There is no AML interpreter, so no power-off, no ACPI device enumeration and no power management. |

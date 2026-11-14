@@ -62,7 +62,7 @@ pub extern "system" fn start() -> ! {
         let again = LoadLibraryA(b"kernel32\0".as_ptr());
         out(if k32 != 0 && k32 == again { b"kernel32 found by name\n" } else { b"kernel32 lookup FAILED\n" });
         let f = GetProcAddress(k32, b"GetLastError\0".as_ptr());
-        out(if f == GetLastError as usize { b"GetProcAddress matches the import\n" } else { b"GetProcAddress FAILED\n" });
+        out(if f == GetLastError as *const () as usize { b"GetProcAddress matches the import\n" } else { b"GetProcAddress FAILED\n" });
         let missing = LoadLibraryA(b"nosuchdll.dll\0".as_ptr());
         out(b"missing DLL: ");
         out_num(missing as u64);
