@@ -24,14 +24,18 @@
 //! exception, and the continue handlers also run after a frame's handler
 //! or the filter continues.
 //!
-//! Not yet: CPU exceptions (which the kernel sends to
-//! `KiUserExceptionDispatcher`).
+//! Exceptions the processor raises (an invalid memory access, a divide by
+//! zero, an illegal instruction, a breakpoint) take the same way: the kernel
+//! writes the exception's record and the thread's context on its stack and
+//! continues the thread at `KiUserExceptionDispatcher` (assembly, at the end
+//! of this file), which calls [`dispatch`] with them.
 
 use crate::nt::{NtContinue, NtRaiseException, NtTerminateProcess};
 use crate::sync::Lock;
 use crate::teb;
 use crate::unwind::{RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
 use core::alloc::Layout;
+use core::arch::global_asm;
 use core::cell::UnsafeCell;
 use core::ptr::{self, null_mut};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -540,3 +544,82 @@ pub unsafe extern "system" fn RtlRaiseException(record: *mut Record) {
         dispatch(record, &mut context.0)
     }
 }
+
+// ------------------------------------------------------- CPU exceptions ----
+
+/// Called by `KiUserExceptionDispatcher` with what the kernel wrote on the
+/// stack: offers the processor's exception to the handlers, as
+/// `RtlRaiseException` does for software ones.
+///
+/// # Safety
+/// `record` and `context` are the kernel's, on this thread's stack.
+unsafe extern "system" fn dispatch_cpu_exception(record: *mut Record, context: *mut Context) -> ! {
+    // SAFETY: the caller's contract.
+    unsafe { dispatch(record, context) }
+}
+
+// `KiUserExceptionDispatcher`: where the kernel continues a thread after a
+// CPU exception. The stack pointer points at the frame the kernel wrote
+// (opos_winabi::exception::FRAME_*): the thread's CONTEXT, the
+// EXCEPTION_RECORD after it, then a machine frame (rip, cs, rflags, rsp, ss
+// of the code that faulted).
+//
+// The unwind information says so, as Windows' does (the same codes, seen
+// with `dumpbin /unwindinfo` on its ntdll.dll): the nonvolatile registers
+// are in the CONTEXT, the machine frame is 0x590 bytes up, and the
+// "prologue" is the kernel's, so it is empty. Unwinding from a handler (to
+// an `__except` block, through `__finally` blocks) thus walks from this
+// frame straight back into the code that faulted, with its registers.
+//
+// The CONTEXT's first 0x30 bytes (P1Home..P6Home) are the home area of the
+// call below. The `int3` after it is never reached (`dispatch` does not
+// return); it also keeps the return address from looking like an
+// epilogue to the unwinder.
+global_asm!(
+    ".text",
+    ".globl KiUserExceptionDispatcher",
+    ".def KiUserExceptionDispatcher; .scl 2; .type 32; .endef",
+    ".seh_proc KiUserExceptionDispatcher",
+    "KiUserExceptionDispatcher:",
+    ".seh_pushframe",
+    ".seh_stackalloc {machine}",
+    ".seh_savereg rbx, {rbx}",
+    ".seh_savereg rbp, {rbp}",
+    ".seh_savereg rsi, {rsi}",
+    ".seh_savereg rdi, {rdi}",
+    ".seh_savereg r12, {r12}",
+    ".seh_savereg r13, {r13}",
+    ".seh_savereg r14, {r14}",
+    ".seh_savereg r15, {r15}",
+    ".seh_savexmm xmm6, {xmm} + 6 * 16",
+    ".seh_savexmm xmm7, {xmm} + 7 * 16",
+    ".seh_savexmm xmm8, {xmm} + 8 * 16",
+    ".seh_savexmm xmm9, {xmm} + 9 * 16",
+    ".seh_savexmm xmm10, {xmm} + 10 * 16",
+    ".seh_savexmm xmm11, {xmm} + 11 * 16",
+    ".seh_savexmm xmm12, {xmm} + 12 * 16",
+    ".seh_savexmm xmm13, {xmm} + 13 * 16",
+    ".seh_savexmm xmm14, {xmm} + 14 * 16",
+    ".seh_savexmm xmm15, {xmm} + 15 * 16",
+    ".seh_endprologue",
+    "lea rcx, [rsp + {record}]",
+    "mov rdx, rsp",
+    "call {dispatch}",
+    "int3",
+    ".seh_endproc",
+    machine = const ex::FRAME_MACHINE,
+    record = const ex::FRAME_RECORD,
+    rbx = const cx::RBX,
+    rbp = const cx::RBP,
+    rsi = const cx::RSI,
+    rdi = const cx::RDI,
+    r12 = const cx::R12,
+    r13 = const cx::R13,
+    r14 = const cx::R14,
+    r15 = const cx::R15,
+    xmm = const cx::XMM0,
+    dispatch = sym dispatch_cpu_exception,
+);
+
+// The CONTEXT is where the stack pointer points.
+const _: () = assert!(ex::FRAME_CONTEXT == 0);
