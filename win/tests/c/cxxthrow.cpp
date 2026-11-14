@@ -410,6 +410,44 @@ static void exception_in_handler(void)
     }
 }
 
+/* Each level catches, and handles by calling the next level inside its
+   handler: the handlers are all active at once (their frames stay on the
+   stack). A throw at the bottom leaves through all of them. */
+NOINLINE static int handlers_in_handlers(int n)
+{
+    try {
+        throw n;
+    } catch (int v) {
+        if (v == 40)
+            throw std::string("from the 40th handler");
+        return handlers_in_handlers(v + 1) + 1;
+    }
+}
+
+NOINLINE static int handlers_that_return(int n)
+{
+    try {
+        throw n;
+    } catch (int v) {
+        if (v == 0)
+            return 0;
+        return handlers_that_return(v - 1) + 1;
+    }
+}
+
+static void deep_handlers(void)
+{
+    printf("handlers inside handlers:\n");
+    printf("  40 levels, returning: %d\n", handlers_that_return(40));
+    try {
+        handlers_in_handlers(0);
+    } catch (std::string &s) {
+        printf("  caught \"%s\" through 40 active handlers\n", s.c_str());
+    }
+    /* And once more, so that nothing was left behind. */
+    printf("  again: %d\n", handlers_that_return(25));
+}
+
 /* ------------------------------------- through functions with handlers -- */
 
 NOINLINE static int level3(int what)
@@ -656,6 +694,7 @@ int main(void)
     rethrow();
     exception_in_handler();
     nested_functions();
+    deep_handlers();
     many();
     standard();
     threads();
