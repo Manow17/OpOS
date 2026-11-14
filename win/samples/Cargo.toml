@@ -21,3 +21,9 @@ name = "w32conin"
 path = "src/bin/w32conin.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "w32thread"
+path = "src/bin/w32thread.rs"
+test = false
+bench = false

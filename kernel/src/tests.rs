@@ -146,7 +146,77 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("pipes_block_and_end", objects::pipes_block_and_end),
     ("process_and_thread_objects_signal", objects::process_and_thread_objects_signal),
     ("console_input_modes", objects::console_input_modes),
+    // Phase 4: APCs and thread suspension.
+    ("suspended_threads_run_no_user_code", suspended_threads_run_no_user_code),
+    ("windows_apcs_and_suspension", windows_apcs_and_suspension),
 ];
+
+/// spin.exe's thread, once it runs user code.
+fn running_thread(p: &Arc<proc::Process>) -> Result<Arc<sched::Thread>, String> {
+    let t = proc::threads_of(p).into_iter().next().ok_or("spin.exe has no thread")?;
+    let deadline = cpu::rdtsc() + time::us_to_ticks(2_000_000);
+    while !t.user.as_ref().is_some_and(|u| u.has_entered_user()) || t.run_time() == 0 {
+        check!(cpu::rdtsc() < deadline, "spin.exe never ran");
+        sched::sleep_ms(1);
+    }
+    Ok(t)
+}
+
+fn suspended_threads_run_no_user_code() -> TestResult {
+    // A thread busy in user mode (on another CPU, or preempted): suspended,
+    // it stops at once, as many resumes as suspensions start it again, and
+    // a suspended thread can still be killed.
+    let p = proc::spawn("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    let t = running_thread(&p)?;
+    check!(proc::suspend_thread(&t) == Ok(0), "first suspension");
+    check!(proc::suspend_thread(&t) == Ok(1), "second suspension");
+    sched::sleep_ms(20);
+    let r1 = t.run_time();
+    sched::sleep_ms(100);
+    let ran = time::ticks_to_ns(t.run_time() - r1) / 1000;
+    check!(ran < 2_000, "a suspended thread ran {ran} us in 100 ms");
+    check!(t.state() == sched::State::Blocked, "a suspended thread is {}", t.state().name());
+    check!(proc::resume_thread(&t) == 2, "first resume");
+    sched::sleep_ms(30);
+    let ran = time::ticks_to_ns(t.run_time() - r1) / 1000;
+    check!(ran < 2_000, "a thread still suspended once ran {ran} us");
+    check!(proc::resume_thread(&t) == 1, "second resume");
+    let r2 = t.run_time();
+    let deadline = cpu::rdtsc() + time::us_to_ticks(2_000_000);
+    while t.run_time() < r2 + time::us_to_ticks(10_000) {
+        check!(cpu::rdtsc() < deadline, "a resumed thread did not run");
+        sched::sleep_ms(5);
+    }
+    check!(proc::resume_thread(&t) == 0, "resuming a running thread");
+    check!(proc::suspend_thread(&t) == Ok(0), "third suspension");
+    sched::sleep_ms(20);
+    proc::terminate(&p, 0x66);
+    let status = proc::wait_exit(&p, 2_000).ok_or("a suspended thread ignored the kill")?;
+    check!(status == 0x66, "killed while suspended: exit status {:#x}", status as u32);
+    check!(proc::suspend_thread(&t) == Err(nt::THREAD_IS_TERMINATING), "an ended thread was suspended");
+    // The count stops at MAXIMUM_SUSPEND_COUNT; a thread created suspended
+    // starts at 1, and a kill still ends it.
+    let (p, t) = proc::spawn_suspended("spin.exe", 0).map_err(|e| format!("spawn: {}", nt::name(e)))?;
+    for i in 1..proc::MAX_SUSPEND_COUNT {
+        check!(proc::suspend_thread(&t) == Ok(i), "suspension {i}");
+    }
+    check!(proc::suspend_thread(&t) == Err(nt::SUSPEND_COUNT_EXCEEDED), "suspended past the maximum");
+    check!(proc::never_started(&t), "a thread created suspended started");
+    proc::terminate(&p, 0x67);
+    let status = proc::wait_exit(&p, 2_000).ok_or("a thread suspended 127 times ignored the kill")?;
+    check!(status == 0x67, "exit status {:#x}", status as u32);
+    Ok(())
+}
+
+fn windows_apcs_and_suspension() -> TestResult {
+    // w32thread.exe (win/samples) checks APC arguments, order and wake-ups,
+    // NtTestAlert, an APC before a thread's start routine, a timer's
+    // completion routine and suspend counts from user mode; it exits with
+    // the number of failed checks.
+    let status = run_user("w32thread.exe", 0, 30_000)?;
+    check!(status == 0, "w32thread.exe: {} check(s) failed (status {:#x})", status, status as u32);
+    Ok(())
+}
 
 pub fn run_all() -> ! {
     RUNNING.store(true, Ordering::Relaxed);
