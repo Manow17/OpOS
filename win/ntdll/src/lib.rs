@@ -6,6 +6,7 @@
 //! * [`heap`]: `RtlCreateHeap`, `RtlAllocateHeap` and friends
 //! * [`crt`]: the C library functions ntdll exports
 //! * [`unwind`]: stack walking (`RtlCaptureContext`, `RtlVirtualUnwind`, ...)
+//! * [`except`]: `RtlRaiseException`, vectored handlers, the top-level filter
 
 #![no_std]
 

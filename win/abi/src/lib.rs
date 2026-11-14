@@ -427,6 +427,41 @@ pub mod exception {
     pub const NESTED_CALL: u32 = 0x10;
     pub const TARGET_UNWIND: u32 = 0x20;
     pub const COLLIDED_UNWIND: u32 = 0x40;
+    /// Set by `RtlRaiseException` (EXCEPTION_SOFTWARE_ORIGINATE).
+    pub const SOFTWARE_ORIGINATE: u32 = 0x80;
+
+    /// Handler and filter answers (EXCEPTION_CONTINUE_EXECUTION, ...).
+    pub const CONTINUE_EXECUTION: i32 = -1;
+    pub const CONTINUE_SEARCH: i32 = 0;
+    pub const EXECUTE_HANDLER: i32 = 1;
+
+    /// EXCEPTION_RECORD.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct Record {
+        pub code: u32,
+        pub flags: u32,
+        /// The exception this one was raised while handling, or null.
+        pub record: *mut Record,
+        pub address: usize,
+        pub number_parameters: u32,
+        pub information: [usize; MAXIMUM_PARAMETERS],
+    }
+
+    const _: () = {
+        assert!(core::mem::size_of::<Record>() == SIZE);
+        assert!(core::mem::offset_of!(Record, flags) == FLAGS);
+        assert!(core::mem::offset_of!(Record, record) == RECORD);
+        assert!(core::mem::offset_of!(Record, address) == ADDRESS);
+        assert!(core::mem::offset_of!(Record, number_parameters) == NUMBER_PARAMETERS);
+        assert!(core::mem::offset_of!(Record, information) == INFORMATION);
+    };
+
+    impl Record {
+        pub const fn new(code: u32, flags: u32) -> Record {
+            Record { code, flags, record: core::ptr::null_mut(), address: 0, number_parameters: 0, information: [0; MAXIMUM_PARAMETERS] }
+        }
+    }
 
     /// What the kernel pushes on the user stack before entering
     /// `KiUserExceptionDispatcher` (offsets from the new rsp, which is
