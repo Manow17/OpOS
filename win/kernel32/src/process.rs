@@ -65,6 +65,22 @@ pub extern "system" fn GetCurrentThreadId() -> u32 {
     unsafe { (nt::teb().add(opos_winabi::teb::CLIENT_ID_THREAD) as *const usize).read() as u32 }
 }
 
+/// OpenProcess for the calling process only (a new handle to it, whatever
+/// access is asked for: it has all). Other processes cannot be opened:
+/// ERROR_INVALID_PARAMETER, as for an id no process has.
+#[unsafe(no_mangle)]
+pub extern "system" fn OpenProcess(_access: u32, inherit: i32, id: u32) -> usize {
+    if id != GetCurrentProcessId() {
+        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut h = 0usize;
+    let me = GetCurrentProcess();
+    // SAFETY: a valid out pointer; the pseudo handle stands for this process.
+    let ok = unsafe { crate::thread::DuplicateHandle(me, me, me, &mut h, 0, inherit, 2) };
+    if ok == 0 { 0 } else { h }
+}
+
 fn wide_z(p: *const u16) -> &'static [u16] {
     let mut n = 0;
     // SAFETY: the caller's NUL-terminated string.
@@ -179,6 +195,14 @@ pub extern "system" fn FreeLibrary(module: usize) -> i32 {
     // SAFETY: plain loader call.
     let s = unsafe { nt::LdrUnloadDll(module) };
     if s < 0 { fail(s) } else { 1 }
+}
+
+/// FreeLibrary, then ExitThread: for a thread that runs code of the DLL it
+/// frees.
+#[unsafe(no_mangle)]
+pub extern "system" fn FreeLibraryAndExitThread(module: usize, code: u32) -> ! {
+    FreeLibrary(module);
+    crate::thread::ExitThread(code)
 }
 
 #[unsafe(no_mangle)]

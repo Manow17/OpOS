@@ -191,6 +191,39 @@ pub unsafe extern "system" fn GetNativeSystemInfo(info: *mut SystemInfo) {
     unsafe { GetSystemInfo(info) };
 }
 
+/// The processors the process may run on (the PEB's mask) and the
+/// processors there are. The process handle is not looked at: only this
+/// process's can be asked.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProcessAffinityMask(_process: usize, process_mask: *mut usize, system_mask: *mut usize) -> i32 {
+    // SAFETY: PEB fields.
+    let (n, mask) = unsafe { ((peb().add(P::NUMBER_OF_PROCESSORS) as *const u32).read(), (peb().add(P::ACTIVE_PROCESS_AFFINITY_MASK) as *const usize).read()) };
+    let all = if n >= usize::BITS { usize::MAX } else { (1usize << n) - 1 };
+    if process_mask.is_null() || system_mask.is_null() {
+        crate::error::SetLastError(crate::error::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // SAFETY: the caller's out pointers.
+    unsafe {
+        process_mask.write(mask);
+        system_mask.write(all);
+    }
+    1
+}
+
+/// Setting the mask it already has succeeds; restricting a process to
+/// fewer processors is not supported.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetProcessAffinityMask(_process: usize, mask: usize) -> i32 {
+    // SAFETY: a PEB field.
+    let current = unsafe { (peb().add(P::ACTIVE_PROCESS_AFFINITY_MASK) as *const usize).read() };
+    if mask == current {
+        return 1;
+    }
+    crate::error::SetLastError(crate::error::ERROR_CALL_NOT_IMPLEMENTED);
+    0
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetSystemTimeAsFileTime(ft: *mut u64) {
     let mut t = 0u64;

@@ -137,3 +137,62 @@ pub extern "system" fn FlushProcessWriteBuffers() {
     // SAFETY: plain call.
     unsafe { nt::NtFlushProcessWriteBuffers() };
 }
+
+// ------------------------------------------------------------ local heap ----
+
+const LMEM_MOVEABLE: u32 = 0x2;
+const LMEM_MODIFY: u32 = 0x80;
+const LMEM_ZEROINIT: u32 = 0x40;
+const HEAP_ZERO_MEMORY: u32 = 0x8;
+const HEAP_REALLOC_IN_PLACE_ONLY: u32 = 0x10;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+
+/// LocalAlloc: fixed memory from the process heap, as on Windows (where it
+/// is a pointer, not a handle). Moveable memory (a handle to be locked) is
+/// not supported.
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalAlloc(flags: u32, bytes: usize) -> *mut u8 {
+    if flags & LMEM_MOVEABLE != 0 {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return core::ptr::null_mut();
+    }
+    let p = HeapAlloc(nt::process_heap(), if flags & LMEM_ZEROINIT != 0 { HEAP_ZERO_MEMORY } else { 0 }, bytes);
+    if p.is_null() {
+        SetLastError(crate::error::ERROR_NOT_ENOUGH_MEMORY);
+    }
+    p
+}
+
+/// LocalReAlloc of fixed memory: without LMEM_MOVEABLE the block must grow
+/// in place.
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalReAlloc(p: *mut u8, bytes: usize, flags: u32) -> *mut u8 {
+    if flags & LMEM_MODIFY != 0 {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return core::ptr::null_mut();
+    }
+    let heap_flags = (if flags & LMEM_ZEROINIT != 0 { HEAP_ZERO_MEMORY } else { 0 }) | if flags & LMEM_MOVEABLE == 0 { HEAP_REALLOC_IN_PLACE_ONLY } else { 0 };
+    let q = HeapReAlloc(nt::process_heap(), heap_flags, p, bytes);
+    if q.is_null() {
+        SetLastError(crate::error::ERROR_NOT_ENOUGH_MEMORY);
+    }
+    q
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalSize(p: *mut u8) -> usize {
+    HeapSize(nt::process_heap(), 0, p)
+}
+
+/// Returns null when the block was freed (or `p` was null), else `p`.
+#[unsafe(no_mangle)]
+pub extern "system" fn LocalFree(p: *mut u8) -> *mut u8 {
+    if p.is_null() {
+        return p;
+    }
+    if HeapFree(nt::process_heap(), 0, p) == 0 {
+        SetLastError(crate::error::ERROR_INVALID_HANDLE);
+        return p;
+    }
+    core::ptr::null_mut()
+}

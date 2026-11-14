@@ -20,6 +20,7 @@ pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_MOD_NOT_FOUND: u32 = 126;
 pub const ERROR_PROC_NOT_FOUND: u32 = 127;
+pub const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
 /// The Win32 error for an NTSTATUS (RtlNtStatusToDosError).
 pub fn from_status(s: i32) -> u32 {

@@ -1,7 +1,7 @@
 //! Threads (CreateThread and friends) and handle functions
 //! (DuplicateHandle, Get/SetHandleInformation).
 
-use crate::error::{SetLastError, fail};
+use crate::error::{ERROR_CALL_NOT_IMPLEMENTED, SetLastError, fail};
 use crate::file::SecurityAttributes;
 use crate::nt::{self, ObjectAttributes};
 
@@ -98,6 +98,46 @@ pub extern "system" fn ResumeThread(h: usize) -> u32 {
         return u32::MAX;
     }
     previous
+}
+
+// ------------------------------------- what the scheduler does not have ----
+
+const THREAD_PRIORITY_NORMAL: i32 = 0;
+
+/// Every thread runs at normal priority: OpOS's scheduler has none.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetThreadPriority(_h: usize) -> i32 {
+    THREAD_PRIORITY_NORMAL
+}
+
+/// Setting the priority it already has succeeds; others cannot be given.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetThreadPriority(_h: usize, priority: i32) -> i32 {
+    if priority == THREAD_PRIORITY_NORMAL {
+        return 1;
+    }
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    0
+}
+
+/// Threads cannot be suspended from outside (-1: failure).
+#[unsafe(no_mangle)]
+pub extern "system" fn SuspendThread(_h: usize) -> u32 {
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    u32::MAX
+}
+
+/// A thread's registers cannot be read or written from outside.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetThreadContext(_h: usize, _context: *mut u8) -> i32 {
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn SetThreadContext(_h: usize, _context: *const u8) -> i32 {
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    0
 }
 
 // ---------------------------------------------------------- handles ----
