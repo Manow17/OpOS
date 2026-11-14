@@ -364,8 +364,11 @@ pub extern "C" fn terminate() -> ! {
     abort()
 }
 
-/// `_WRITE_ABORT_MSG` (1) and `_CALL_REPORTFAULT` (2), both set by default.
-static ABORT_BEHAVIOR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(3);
+/// `_WRITE_ABORT_MSG` (1) and `_CALL_REPORTFAULT` (2). Only the second is
+/// set by default (measured on Windows: `_set_abort_behavior(0, 0)` returns
+/// 2 in the UCRT, and `abort` in msvcrt.dll, which has no such function,
+/// writes nothing and ends the process with exit code 3).
+static ABORT_BEHAVIOR: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _set_abort_behavior(flags: u32, mask: u32) -> u32 {
