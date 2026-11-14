@@ -17,13 +17,13 @@
 //! * [`unwind_unhandled`]: what Windows does when no handler takes an
 //!   exception: the frames are unwound before the process ends.
 //!
-//! Not yet:
-//!
 //! * STATUS_UNWIND_CONSOLIDATE (C++): `RtlRestoreContext` with such a record
 //!   calls the callback in ExceptionInformation[0], from a frame whose
-//!   caller is the context being resumed, and resumes where it says. C++
-//!   `catch` blocks need it; it comes with C++ exceptions. For now such a
-//!   record ends the process with a log line (it is never produced yet).
+//!   caller is the context being resumed, and resumes where it returns.
+//!   The C++ runtime runs a `catch` block that way (see below).
+//!
+//! Not yet:
+//!
 //! * Collided unwinds (an unwind started while a handler called by another
 //!   unwind runs, which on Windows takes over the first one where it was).
 //!   They come from an unwinder frame with its own handler, which OpOS does
@@ -32,6 +32,7 @@
 
 use crate::except::{AlignedContext, DispatcherContext, HISTORY_TABLE_SIZE, LanguageHandler, dispatcher_address, end_process, get, put, raise_noncontinuable, resume, stack_limits};
 use crate::unwind::{RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
+use core::arch::global_asm;
 use core::ptr::null_mut;
 use opos_rtl::unwind::{Context, Function, UNW_FLAG_UHANDLER};
 use opos_winabi::context as cx;
@@ -39,7 +40,6 @@ use opos_winabi::exception::{self as ex, Record};
 
 const STATUS_INVALID_DISPOSITION: u32 = 0xC000_0026;
 const STATUS_BAD_FUNCTION_TABLE: u32 = 0xC000_00FF;
-const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
 
 /// Where an unwind ends.
 #[derive(Clone, Copy)]
@@ -268,15 +268,112 @@ pub unsafe extern "system" fn RtlRestoreContext(context: *mut Context, record: *
         if r.code == ex::STATUS_LONGJUMP && r.number_parameters >= 1 {
             // SAFETY: setjmp's jump buffer.
             unsafe { crate::jump::load(&mut c.0, r.information[0]) };
-        } else if r.code == ex::STATUS_UNWIND_CONSOLIDATE {
-            // Resuming the context without the callback would be wrong
-            // silently; nothing produces such a record yet.
-            opos_dllrt::log(format_args!("RtlRestoreContext: STATUS_UNWIND_CONSOLIDATE is not supported yet: ending the process"));
-            end_process(STATUS_NOT_IMPLEMENTED);
+        } else if r.code == ex::STATUS_UNWIND_CONSOLIDATE && r.number_parameters >= 1 {
+            // SAFETY: the callback is the one the record's maker (the C++
+            // runtime) gave; `c` is a complete context and stays on this
+            // frame, which the call never leaves.
+            unsafe { opos_restore_consolidate(&mut c.0, r.information[0], record) }
         }
     }
     resume(&mut c.0)
 }
+
+// ---------------------------------------------------------- consolidate ----
+
+/// What `opos_restore_consolidate` does once the callback returned the
+/// address to continue at: resumes the context there.
+unsafe extern "system" fn consolidate_done(context: *mut Context, rip: u64) -> ! {
+    write_u64(context, cx::RIP, rip);
+    resume(context)
+}
+
+unsafe extern "system" {
+    /// The assembly below: never returns.
+    fn opos_restore_consolidate(context: *mut Context, callback: usize, record: *mut Record) -> !;
+}
+
+// `RtlRestoreContext` for STATUS_UNWIND_CONSOLIDATE (the C++ runtime's way
+// to run a `catch` block): calls `callback(record)` and resumes `context`
+// at the address it returns.
+//
+// The callback runs on the stack as it is now, below the frames that were
+// unwound, which stay as they were: the exception object being handled
+// lives in one of them, and a `throw;` in the catch block needs it. But the
+// callback's frame must look as if it were called from the context being
+// resumed, so that an exception thrown in the catch block continues its
+// search in that context's function, not in the frames below it (which
+// belong to the first exception's dispatch and are over). So the frame
+// holds a machine frame (as `KiUserExceptionDispatcher`'s does) whose rip
+// and rsp are the context's: unwinding the callback's caller pops it, and
+// the walk goes on from the resumed function.
+//
+// The non-volatile registers hold the context's values while the callback
+// runs: the callbacks's own saves of them (what the unwinder restores for
+// the resumed function) are then the right ones.
+//
+// The frame: 0x20 of home area for the call, the context's address at 0x20
+// (kept across the call), the machine frame above it at 0x30 (rip, cs,
+// rflags, rsp, ss).
+global_asm!(
+    ".text",
+    ".globl opos_restore_consolidate",
+    ".def opos_restore_consolidate; .scl 2; .type 32; .endef",
+    ".seh_proc opos_restore_consolidate",
+    "opos_restore_consolidate:",
+    "sub rsp, 0x28",
+    ".seh_pushframe",
+    "sub rsp, 0x30",
+    ".seh_stackalloc 0x30",
+    ".seh_endprologue",
+    "mov rax, [rcx + {rip}]",
+    "mov [rsp + 0x30], rax",
+    "mov qword ptr [rsp + 0x38], 0x33",
+    "mov eax, [rcx + {eflags}]",
+    "mov [rsp + 0x40], rax",
+    "mov rax, [rcx + {rsp}]",
+    "mov [rsp + 0x48], rax",
+    "mov qword ptr [rsp + 0x50], 0x2b",
+    "mov [rsp + 0x20], rcx",
+    "mov rbx, [rcx + {rbx}]",
+    "mov rbp, [rcx + {rbp}]",
+    "mov rsi, [rcx + {rsi}]",
+    "mov rdi, [rcx + {rdi}]",
+    "mov r12, [rcx + {r12}]",
+    "mov r13, [rcx + {r13}]",
+    "mov r14, [rcx + {r14}]",
+    "mov r15, [rcx + {r15}]",
+    "movups xmm6, [rcx + {xmm} + 6 * 16]",
+    "movups xmm7, [rcx + {xmm} + 7 * 16]",
+    "movups xmm8, [rcx + {xmm} + 8 * 16]",
+    "movups xmm9, [rcx + {xmm} + 9 * 16]",
+    "movups xmm10, [rcx + {xmm} + 10 * 16]",
+    "movups xmm11, [rcx + {xmm} + 11 * 16]",
+    "movups xmm12, [rcx + {xmm} + 12 * 16]",
+    "movups xmm13, [rcx + {xmm} + 13 * 16]",
+    "movups xmm14, [rcx + {xmm} + 14 * 16]",
+    "movups xmm15, [rcx + {xmm} + 15 * 16]",
+    "mov rax, rdx",
+    "mov rcx, r8",
+    "call rax",
+    "mov rdx, rax",
+    "mov rcx, [rsp + 0x20]",
+    "call {done}",
+    "int3",
+    ".seh_endproc",
+    rip = const cx::RIP,
+    eflags = const cx::EFLAGS,
+    rsp = const cx::RSP,
+    rbx = const cx::RBX,
+    rbp = const cx::RBP,
+    rsi = const cx::RSI,
+    rdi = const cx::RDI,
+    r12 = const cx::R12,
+    r13 = const cx::R13,
+    r14 = const cx::R14,
+    r15 = const cx::R15,
+    xmm = const cx::XMM0,
+    done = sym consolidate_done,
+);
 
 // ------------------------------------------------------------ unhandled ----
 
