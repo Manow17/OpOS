@@ -222,12 +222,12 @@ Windows would report when no handler takes it:
 - `int 0x29` (`__fastfail`) ends the process at once with
   STATUS_STACK_BUFFER_OVERRUN, and `int 0x2c` is STATUS_ASSERTION_FAILURE.
 
-The kernel half of structured exception handling exists
-(`proc/except.rs`): for a process whose ntdll exports
-`KiUserExceptionDispatcher` it would write the EXCEPTION_RECORD and CONTEXT
-onto the user stack and continue there, and `NtContinue` and
-`NtRaiseException` exist. OpOS's ntdll does not export a dispatcher yet,
-so every CPU exception still ends the process (see
+In a Windows process the exception goes to the program's handlers first
+(`proc/except.rs`): the kernel writes the EXCEPTION_RECORD and CONTEXT onto
+the user stack and continues the thread at ntdll's
+`KiUserExceptionDispatcher`; the process ends with the status only when no
+handler takes it, or when the stack cannot take the frame (a stack
+overflow). Boot programs have no ntdll and always end (see
 [Exceptions](#exceptions)).
 
 **Killing.** A thread asked to exit (by `NtTerminate*`, by the shell's
@@ -593,14 +593,34 @@ expect. All loader state is under the loader lock.
 
 ### Exceptions
 
-The kernel half is written (`kernel/src/proc/except.rs`): for a CPU
-exception in a process whose ntdll exports `KiUserExceptionDispatcher` it
-writes the CONTEXT (at the new `rsp`, 0x4D0 bytes), the EXCEPTION_RECORD
-(at +0x4F0) and a machine frame (rip, cs, rflags, rsp, ss at +0x590) onto
-the user stack and continues there; if the stack cannot take the frame the
-process ends with the exception code. `NtContinue` loads a CONTEXT back,
-and `NtRaiseException` starts dispatch of a software exception or, as the
-second chance, ends the process. `opos_rtl::unwind` implements
+The kernel half is `kernel/src/proc/except.rs`: for a CPU exception in a
+process whose ntdll exports `KiUserExceptionDispatcher` (looked up when the
+process is created) it writes the CONTEXT (at the new `rsp`, 0x4D0 bytes,
+CONTEXT_FULL | CONTEXT_SEGMENTS), the EXCEPTION_RECORD (at +0x4F0) and a
+machine frame (rip, cs, rflags, rsp, ss at +0x590) onto the user stack and
+continues there, with all other registers as they were; if the stack
+cannot take the frame the process ends with the exception code. The record
+is Windows': flags 0; an access violation has two parameters (0 read, 1
+write, 8 execute, then the address; a #GP one 0 and -1); a breakpoint has
+one (BREAKPOINT_BREAK, 0) and its address and rip are the `int3` itself.
+`NtContinue` loads a CONTEXT back, and `NtRaiseException` starts dispatch
+of a software exception or, as the second chance, ends the process.
+
+ntdll's `KiUserExceptionDispatcher` (assembly in `win/ntdll/src/except.rs`,
+exported by name from build.rs) passes the record and the context to the
+same dispatch as `RtlRaiseException` (vectored handlers, frame search,
+top-level filter, then `NtContinue` or `NtRaiseException` without first
+chance). Its unwind information is Windows' (compared with `dumpbin
+/unwindinfo` on the host's ntdll): an empty prologue, the nonvolatile
+integer registers and XMM6-15 saved at their CONTEXT offsets, a 0x590-byte
+allocation and a machine frame. `RtlUnwindEx` therefore walks from the
+handler through the dispatcher straight into the faulting function, with
+the registers of the fault. The faulting pc is exact, not a return
+address, so it may be 0 (a call through a null pointer): the frame search
+and the unwinder end the walk at a pc of 0 only when it is a return
+address. Exact are the pc the frame search starts from, the one the unwind
+of an unhandled exception starts from, and the one reached by undoing the
+dispatcher's frame. `opos_rtl::unwind` implements
 `RtlVirtualUnwind` and agrees with Windows on 200,000 real code
 addresses (host test).
 
@@ -704,10 +724,11 @@ argument is the buffer, so `__finally` blocks in between run;
 `RtlRestoreContext` then takes the registers from the buffer. Without a
 frame it jumps directly. A value of 0 comes back as 1.
 
-raise.c, seh.c, unwind.c and longjmp.c compare all of this with Windows;
-the `/MT` builds of seh.c and unwind.c run Microsoft's own
-`__C_specific_handler` and `longjmp` (linked into the program) on top of
-OpOS's frame search and `RtlUnwindEx`, the `/MD` builds run OpOS's.
+raise.c, seh.c, unwind.c, longjmp.c, faults.c and faultvec.c compare all
+of this with Windows; the `/MT` builds of seh.c, unwind.c and faults.c run
+Microsoft's own `__C_specific_handler` and `longjmp` (linked into the
+program) on top of OpOS's frame search and `RtlUnwindEx`, the `/MD` builds
+run OpOS's.
 
 Missing: C++ `catch` blocks never take an exception (vcruntime's
 `__CxxFrameHandler3` answers ExceptionContinueSearch); they need
@@ -722,11 +743,12 @@ handled as a collided unwind (on Windows the new unwind takes the first one
 over where it was, at its ScopeIndex; here it starts afresh from the new
 raise point, so frames the first unwind had begun may be unwound again; not
 tested); ExceptionNestedException and ExceptionCollidedUnwind are treated
-as invalid dispositions. ntdll has no `KiUserExceptionDispatcher`, so a CPU
-exception still ends the process at once. The plan: `KiUserExceptionDispatcher`
-hands CPU exceptions to the same dispatch (a stack overflow is raised once
-with room for handlers); then the dispatcher's and unwinder's own handler
-frames; then the C++ handlers (`__CxxFrameHandler3/4`, GCC's).
+as invalid dispositions. A stack overflow ends the process without
+reaching a handler: the overflow is the stack's lowest page, so the frame
+for the dispatcher cannot be written (Windows raises STATUS_STACK_OVERFLOW
+once with a guard page's worth of room left). The plan: the dispatcher's
+and unwinder's own handler frames; then the C++ handlers
+(`__CxxFrameHandler3/4`, GCC's).
 
 ### Synchronisation
 

@@ -63,7 +63,7 @@ regression tests for every finding of the security reviews.
 *Deferred:* booting from the ISO's CD drive (ATAPI), USB storage (xHCI,
 Phase 5), queue depths above one, a shared page cache, TRIM, RAID.
 
-## Phase 4: Windows base (done, except CPU exceptions and C++ exceptions)
+## Phase 4: Windows base (done, except C++ exceptions)
 
 PE32+ loader in `ntdll` (imports, forwarders, relocations, static TLS,
 `LoadLibrary`/`FreeLibrary`, the DLL search path), image sections, 78
@@ -85,9 +85,11 @@ test that failed first.
    vectored exception and continue handlers, the frame search with
    `__try`/`__except` filters (`__C_specific_handler`), the top-level
    filter, unwinding (`RtlUnwindEx`: `__except` blocks run, `__finally`
-   blocks run on the way out) and `setjmp`/`longjmp` work. Still missing:
-   CPU exceptions, which still end the process at once (ntdll has no
-   `KiUserExceptionDispatcher` yet); then C++ `try`/`catch`.
+   blocks run on the way out) and `setjmp`/`longjmp` work, for software
+   exceptions and for those the processor raises (access violations,
+   divide by zero, illegal instructions, breakpoints), which the kernel
+   hands to ntdll's `KiUserExceptionDispatcher`. Still missing: C++
+   `try`/`catch`; room for handlers on a stack overflow.
 2. APCs (alertable waits, completion routines), `SuspendThread`, and
    `CREATE_SUSPENDED` for processes.
 3. Waits on file, pipe and console-output handles; named pipes;
