@@ -113,6 +113,23 @@ pub extern "C" fn srand(seed: u32) {
     state::thread().rand = seed;
 }
 
+/// `rand_s`: a random number ([`opos_rtl::random`]). 0, or EINVAL for a null
+/// pointer (after the invalid-parameter handler).
+///
+/// # Safety
+/// `out` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rand_s(out: *mut u32) -> i32 {
+    if out.is_null() {
+        crate::misc::_invalid_parameter_noinfo();
+        set_errno(EINVAL);
+        return EINVAL;
+    }
+    // SAFETY: the caller's out pointer.
+    unsafe { *out = (opos_rtl::random::next_u64() >> 16) as u32 };
+    0
+}
+
 // --------------------------------------------------------- bit twiddles ----
 
 #[unsafe(no_mangle)]

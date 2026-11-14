@@ -63,6 +63,8 @@ unsafe extern "system" {
     pub fn Sleep(ms: u32);
     pub fn IsProcessorFeaturePresent(feature: u32) -> i32;
     pub fn OutputDebugStringA(s: *const u8);
+    pub fn CreateThread(sa: *mut c_void, stack: usize, start: unsafe extern "system" fn(*mut c_void) -> u32, parameter: *mut c_void, flags: u32, id: *mut u32) -> usize;
+    pub fn ExitThread(code: u32) -> !;
 }
 
 pub const STD_INPUT_HANDLE: u32 = -10i32 as u32;

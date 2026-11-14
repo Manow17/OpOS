@@ -21,6 +21,7 @@
 //! | [`unwind`] | x64 stack unwinding (`RtlVirtualUnwind`) |
 //! | [`cxxeh`] | MSVC C++ exception metadata (FH3 and FH4) |
 //! | [`cmdline`] | command line to `argv` (the Microsoft quoting rules) |
+//! | [`random`] | random bytes (RDRAND, else a xorshift generator) |
 //! | [`apiset`] | API set names (`api-ms-win-*`) to the DLLs that implement them |
 
 #![cfg_attr(not(test), no_std)]
@@ -38,6 +39,7 @@ pub mod nls;
 pub mod num;
 pub mod path;
 pub mod pe;
+pub mod random;
 pub mod scan;
 pub mod sort;
 pub mod time;

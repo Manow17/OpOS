@@ -274,6 +274,72 @@ pub extern "C" fn abort() -> ! {
     _exit(3)
 }
 
+/// What `assert` does when the condition is false: "Assertion failed:
+/// <expression>, file <file>, line <line>" on standard error, then the
+/// process ends as `abort` ends it in this runtime (measured on Windows:
+/// msvcrt's with exit code 3 and no further message, the UCRT's by
+/// `__fastfail`).
+fn assertion_failed(expression: &[u8], file: &[u8], line: u32) -> ! {
+    let mut msg = alloc::vec::Vec::new();
+    msg.extend_from_slice(b"Assertion failed: ");
+    msg.extend_from_slice(expression);
+    msg.extend_from_slice(b", file ");
+    msg.extend_from_slice(file);
+    msg.extend_from_slice(b", line ");
+    let mut digits = [0u8; 10];
+    let mut n = digits.len();
+    let mut v = line;
+    loop {
+        n -= 1;
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    msg.extend_from_slice(&digits[n..]);
+    // Standard error is a text stream: the line break gets its CR.
+    msg.extend_from_slice(b"\n");
+    crate::lowio::write(2, &msg);
+    if state::ucrt() {
+        abort()
+    }
+    if signal::handler(signal::SIGABRT) != signal::SIG_DFL {
+        signal::raise(signal::SIGABRT);
+    }
+    _exit(3)
+}
+
+/// MinGW's `assert` (and the old MSVC ones).
+///
+/// # Safety
+/// `expression` and `file` are NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _assert(expression: *const u8, file: *const u8, line: u32) -> ! {
+    // SAFETY: the caller's strings.
+    unsafe { assertion_failed(crate::sys::cstr(expression), crate::sys::cstr(file), line) }
+}
+
+/// MSVC's `assert`: the same with wide strings.
+///
+/// # Safety
+/// `expression` and `file` are NUL-terminated wide strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wassert(expression: *const u16, file: *const u16, line: u32) -> ! {
+    let narrow = |w: *const u16| {
+        let mut n = 0;
+        // SAFETY: a NUL-terminated wide string.
+        while unsafe { *w.add(n) } != 0 {
+            n += 1;
+        }
+        // SAFETY: as above, `n` units.
+        let mut s = crate::sys::wide_to_ansi(unsafe { core::slice::from_raw_parts(w, n) });
+        s.pop();
+        s
+    };
+    assertion_failed(&narrow(expression), &narrow(file), line)
+}
+
 /// `__fastfail(code)`: ends the process at once with
 /// STATUS_STACK_BUFFER_OVERRUN.
 pub fn fast_fail(code: u32) -> ! {

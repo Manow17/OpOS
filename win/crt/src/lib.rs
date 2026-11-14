@@ -23,6 +23,8 @@
 //! | [`math`] | `<math.h>` with `errno` |
 //! | [`locale`] | the C locale's queries |
 //! | [`misc`] | errors, invalid-parameter handling, exception stubs |
+//! | [`multibyte`] | `mbrtowc`, `wcrtomb`, `mbsrtowcs` in the C locale |
+//! | [`thread`] | `_beginthreadex`, `_endthreadex` |
 
 #![no_std]
 
@@ -38,6 +40,7 @@ pub mod locale;
 pub mod lowio;
 pub mod math;
 pub mod misc;
+pub mod multibyte;
 pub mod print;
 pub mod signal;
 pub mod startup;
@@ -46,6 +49,7 @@ pub mod stdio;
 pub mod stdlib;
 pub mod string;
 pub mod sys;
+pub mod thread;
 
 #[global_allocator]
 static ALLOC: heap::ProcessHeap = heap::ProcessHeap;

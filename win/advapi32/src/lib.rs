@@ -35,3 +35,17 @@ static ALLOC: ProcessHeap = ProcessHeap;
 pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
     1
 }
+
+/// `SystemFunction036`, better known as `RtlGenRandom`: fills the buffer
+/// with random bytes (the C runtime's `rand_s` asks for it). Returns TRUE.
+///
+/// # Safety
+/// `buffer` has `length` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SystemFunction036(buffer: *mut u8, length: u32) -> u8 {
+    if !buffer.is_null() {
+        // SAFETY: the caller's buffer.
+        opos_rtl::random::fill(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) });
+    }
+    1
+}
