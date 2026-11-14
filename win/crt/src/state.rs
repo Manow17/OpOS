@@ -25,10 +25,12 @@ pub struct ThreadData {
     /// `__current_exception` and `__current_exception_context`.
     pub exception: *mut c_void,
     pub exception_context: *mut c_void,
+    /// The thread's `set_terminate` handler (0: none).
+    pub terminate: usize,
 }
 
 const fn fresh() -> ThreadData {
-    ThreadData { errno: 0, doserrno: 0, strtok: core::ptr::null_mut(), wcstok: core::ptr::null_mut(), rand: 1, exception: core::ptr::null_mut(), exception_context: core::ptr::null_mut() }
+    ThreadData { errno: 0, doserrno: 0, strtok: core::ptr::null_mut(), wcstok: core::ptr::null_mut(), rand: 1, exception: core::ptr::null_mut(), exception_context: core::ptr::null_mut(), terminate: 0 }
 }
 
 /// Used when a thread's own block cannot be allocated.

@@ -358,10 +358,35 @@ pub extern "C" fn _amsg_exit(n: i32) -> ! {
     _exit(255)
 }
 
-/// UCRT's `terminate` (no C++ terminate handler is ever installed).
+/// UCRT's `terminate`: calls the thread's terminate handler, if it has one,
+/// then ends the process as `abort` does.
 #[unsafe(no_mangle)]
 pub extern "C" fn terminate() -> ! {
+    let handler = state::thread().terminate;
+    if handler != 0 {
+        // SAFETY: the program's handler.
+        unsafe { core::mem::transmute::<usize, extern "C" fn()>(handler)() };
+    }
     abort()
+}
+
+/// `set_terminate`: installs this thread's terminate handler; returns the
+/// previous one (`abort` if none; measured on Windows).
+#[unsafe(no_mangle)]
+pub extern "C" fn set_terminate(handler: usize) -> usize {
+    let old = _get_terminate();
+    state::thread().terminate = handler;
+    old
+}
+
+/// `_get_terminate`: this thread's terminate handler: `abort` if none was
+/// installed or the last one installed was null (measured on Windows).
+#[unsafe(no_mangle)]
+pub extern "C" fn _get_terminate() -> usize {
+    match state::thread().terminate {
+        0 => abort as *const () as usize,
+        handler => handler,
+    }
 }
 
 /// `_WRITE_ABORT_MSG` (1) and `_CALL_REPORTFAULT` (2). Only the second is

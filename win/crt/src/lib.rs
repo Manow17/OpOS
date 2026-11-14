@@ -40,6 +40,7 @@ pub mod locale;
 pub mod lowio;
 pub mod math;
 pub mod misc;
+pub mod msvcp;
 pub mod multibyte;
 pub mod print;
 pub mod signal;

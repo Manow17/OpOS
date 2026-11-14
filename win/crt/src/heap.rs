@@ -248,3 +248,36 @@ unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
         unsafe { sys::HeapReAlloc(heap(), 0, p, n.max(1)) }
     }
 }
+
+// ------------------------------------------------------------ new handler ----
+
+/// The handler `operator new` calls when an allocation fails
+/// (`_set_new_handler`): `int handler(size_t)`, non-zero to try again. One
+/// per process.
+static NEW_HANDLER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// `_set_new_handler`: returns the previous handler.
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_new_handler(handler: usize) -> usize {
+    NEW_HANDLER.swap(handler, core::sync::atomic::Ordering::AcqRel)
+}
+
+/// `_query_new_handler`.
+#[unsafe(no_mangle)]
+pub extern "C" fn _query_new_handler() -> usize {
+    NEW_HANDLER.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// `_callnewh`: what the program's `operator new` calls after a failed
+/// allocation; non-zero when a handler ran and the allocation is to be
+/// tried again.
+#[unsafe(no_mangle)]
+pub extern "C" fn _callnewh(size: usize) -> i32 {
+    let handler = _query_new_handler();
+    if handler == 0 {
+        return 0;
+    }
+    // SAFETY: the program's handler.
+    let again = unsafe { core::mem::transmute::<usize, extern "C" fn(usize) -> i32>(handler)(size) };
+    i32::from(again != 0)
+}
