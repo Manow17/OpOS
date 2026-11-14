@@ -227,8 +227,8 @@ The kernel half of structured exception handling exists
 `KiUserExceptionDispatcher` it would write the EXCEPTION_RECORD and CONTEXT
 onto the user stack and continue there, and `NtContinue` and
 `NtRaiseException` exist. OpOS's ntdll does not export a dispatcher yet,
-so every exception still ends the process (see
-[Exceptions](#exceptions-not-dispatched-yet)).
+so every CPU exception still ends the process (see
+[Exceptions](#exceptions)).
 
 **Killing.** A thread asked to exit (by `NtTerminate*`, by the shell's
 `kill`, or because another thread of its process crashed) gets a flag. It
@@ -591,7 +591,7 @@ expect. All loader state is under the loader lock.
   `DONT_RESOLVE_DLL_REFERENCES` maps without imports or `DllMain`;
   unknown flags fail with 87.
 
-### Exceptions (not dispatched yet)
+### Exceptions
 
 The kernel half is written (`kernel/src/proc/except.rs`): for a CPU
 exception in a process whose ntdll exports `KiUserExceptionDispatcher` it
@@ -604,24 +604,40 @@ second chance, ends the process. `opos_rtl::unwind` implements
 `RtlVirtualUnwind` and agrees with Windows on 200,000 real code
 addresses (host test).
 
-Missing is the user-mode half: ntdll has no `KiUserExceptionDispatcher`
-or `RtlDispatchException`, so no vectored handler, `__try`/`__except`
-block, termination handler, C++ `catch` or destructor during unwinding ever
-runs. `RaiseException`, `_CxxThrowException` and every CPU exception end
-the process with the exception code, which is what Windows does when no
-handler takes it; `SetUnhandledExceptionFilter` is recorded but its filter
-is not called. Stack walking works: ntdll's `RtlCaptureContext`,
-`RtlLookupFunctionEntry` (over the loader's lock-free image table) and
-`RtlVirtualUnwind` (`opos_rtl::unwind` on a CONTEXT record), which kernel32
-forwards to; stackwalk.c walks its own stack with them as on Windows.
-kernel32's `RtlUnwind(Ex)` still end the process with
-STATUS_NOT_IMPLEMENTED. The plan: `RtlDispatchException`
-calls vectored handlers, then walks the stack over the `.pdata` of loaded
-modules calling language handlers (`__C_specific_handler`,
-`__CxxFrameHandler3/4`, GCC's handler); `RtlUnwindEx` runs termination
-handlers and destructors; an unhandled exception goes to kernel32's
-`UnhandledExceptionFilter`; a stack overflow is raised once with room for
-handlers.
+Stack walking works: ntdll's `RtlCaptureContext`,
+`RtlLookupFunctionEntry` (over the loader's lock-free image table),
+`RtlVirtualUnwind` (`opos_rtl::unwind` on a CONTEXT record) and
+`RtlPcToFileHeader`, which kernel32 forwards to; stackwalk.c walks its own
+stack with them as on Windows.
+
+Software exceptions are dispatched without frame-based handlers
+(`win/ntdll/src/except.rs`). kernel32's `RaiseException` builds the record
+as Windows does (of the flags only EXCEPTION_NONCONTINUABLE, at most 15
+arguments) and calls `RtlRaiseException`, which captures its caller's
+context (`RtlCaptureContext` and one `RtlVirtualUnwind` step), so the
+exception address and the registers are the caller's, and adds
+EXCEPTION_SOFTWARE_ORIGINATE. The exception goes to the vectored exception
+handlers in order, then to the top-level filter: kernel32's
+`UnhandledExceptionFilter`, which `SetUnhandledExceptionFilter` registers
+with `RtlSetUnhandledExceptionFilter` and which asks the program's filter.
+When a handler or the filter returns EXCEPTION_CONTINUE_EXECUTION, the
+vectored continue handlers run and `NtContinue` resumes the raiser;
+otherwise `NtRaiseException` without first chance ends the process with the
+exception code. The handler lists take a lock only between calls, so
+handlers may add or remove handlers, themselves included, and raise
+exceptions of their own. raise.c compares all of this with Windows.
+
+Missing: ntdll has no `KiUserExceptionDispatcher`, so a CPU exception still
+ends the process at once, and the dispatcher does not search stack frames,
+so no `__try`/`__except` block, termination handler, C++ `catch` or
+destructor during unwinding runs (a C++ `throw` reaches only the vectored
+handlers and the filter). kernel32's `RtlUnwind(Ex)` still end the process
+with STATUS_NOT_IMPLEMENTED. The plan: after the vectored handlers, walk
+the stack over the `.pdata` of loaded modules calling language handlers
+(`__C_specific_handler`, `__CxxFrameHandler3/4`, GCC's handler);
+`RtlUnwindEx` runs termination handlers and destructors;
+`KiUserExceptionDispatcher` hands CPU exceptions to the same dispatch; a
+stack overflow is raised once with room for handlers.
 
 ### Synchronisation
 
