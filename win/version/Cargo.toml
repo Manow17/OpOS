@@ -1,0 +1,19 @@
+[package]
+name = "opos-version"
+description = "OpOS version.dll: version resources (GetFileVersionInfo, VerQueryValue)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "version"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../abi" }
+opos-rtl = { path = "../rtl" }
+opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }

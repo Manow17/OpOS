@@ -110,6 +110,8 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ucrtbase", "ucrtbase"),
     ("opos-vcruntime", "vcruntime140"),
     ("opos-vcruntime1", "vcruntime140_1"),
+    ("opos-user32", "user32"),
+    ("opos-version", "version"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled

@@ -41,7 +41,7 @@ const DLL_THREAD_DETACH: u32 = 3;
 
 /// The core system DLLs: always the system's own, never a copy next to
 /// the program.
-const SYSTEM_ONLY: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll", "advapi32.dll", "msvcrt.dll", "ucrtbase.dll"];
+const SYSTEM_ONLY: &[&str] = &["ntdll.dll", "kernel32.dll", "kernelbase.dll", "advapi32.dll", "msvcrt.dll", "ucrtbase.dll", "user32.dll"];
 /// Where system DLLs appear to live (for their module paths).
 const SYSTEM_DIR: &str = "C:\\Windows\\System32\\";
 

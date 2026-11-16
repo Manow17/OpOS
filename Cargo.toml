@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["bootinfo", "boot", "kernel", "storage", "user", "xtask", "hive", "win/abi", "win/rtl", "win/runner", "win/dllrt", "win/dllmem", "win/ntdll", "win/kernel32", "win/advapi32", "win/crt", "win/msvcrt", "win/ucrtbase", "win/vcruntime", "win/vcruntime1", "win/samples"]
+members = ["bootinfo", "boot", "kernel", "storage", "user", "xtask", "hive", "win/abi", "win/rtl", "win/runner", "win/dllrt", "win/dllmem", "win/ntdll", "win/kernel32", "win/advapi32", "win/user32", "win/version", "win/crt", "win/msvcrt", "win/ucrtbase", "win/vcruntime", "win/vcruntime1", "win/samples"]
 # `cargo build` / `cargo test` at the root only touch the host-side build tool.
 # The boot loader and kernel are cross-compiled by `cargo xtask`.
 default-members = ["xtask"]

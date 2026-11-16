@@ -1,0 +1,164 @@
+//! OpOS's user32.dll. For now the string tables of programs and DLLs
+//! ([`LoadStringW`], [`LoadStringA`]); the window manager's API arrives
+//! with the desktop.
+//!
+//! A string table is kept in blocks of 16 strings: string `id` is number
+//! `id % 16` of RT_STRING resource `id / 16 + 1` (of the low 16 bits of
+//! `id`). Each string is a count of UTF-16 units and the units, with no
+//! terminator; an empty string and a missing one are the same.
+
+#![no_std]
+
+use opos_dllmem as _;
+use opos_dllrt as _;
+use opos_rtl::pe::res::block_string;
+
+const RT_STRING: usize = 6;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlAllocateHeap(heap: usize, flags: u32, size: usize) -> *mut u8;
+    fn RtlFreeHeap(heap: usize, flags: u32, p: *mut u8) -> u8;
+}
+
+fn process_heap() -> usize {
+    let teb: *const u8;
+    // SAFETY: GS points at the TEB in user mode; the PEB pointer and the
+    // process heap are fields there.
+    unsafe {
+        core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+        let peb = (teb.add(opos_winabi::teb::PEB) as *const *const u8).read();
+        (peb.add(opos_winabi::peb::PROCESS_HEAP) as *const usize).read()
+    }
+}
+
+/// The heap that user32's own Rust code allocates from (the process heap;
+/// the shared Windows code it uses may allocate).
+struct ProcessHeap;
+
+// SAFETY: blocks come from the process heap, which is thread-safe; at most
+// 16-byte alignment is requested by this crate.
+unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
+    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
+        // SAFETY: plain heap calls.
+        unsafe { RtlAllocateHeap(process_heap(), 0, l.size()) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
+        // SAFETY: a block from `alloc`.
+        unsafe { RtlFreeHeap(process_heap(), 0, p) };
+    }
+}
+
+#[global_allocator]
+static ALLOC: ProcessHeap = ProcessHeap;
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn FindResourceExW(module: usize, ty: usize, name: usize, lang: u16) -> usize;
+    fn LoadResource(module: usize, entry: usize) -> usize;
+    fn SizeofResource(module: usize, entry: usize) -> u32;
+    fn SetLastError(e: u32);
+}
+
+/// The DLL entry point.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
+    1
+}
+
+/// String `id` of `module`'s string table (in the language FindResource
+/// chooses): None if its block is missing (the last error says why), else
+/// the units, in the module.
+fn string(module: usize, id: u32) -> Option<&'static [u16]> {
+    let id = id as u16;
+    // SAFETY: plain calls; the block name is a number.
+    let entry = unsafe { FindResourceExW(module, RT_STRING, usize::from(id >> 4) + 1, 0) };
+    if entry == 0 {
+        return None;
+    }
+    // SAFETY: as above, with the entry FindResource gave.
+    let (data, size) = unsafe { (LoadResource(module, entry), SizeofResource(module, entry)) };
+    if data == 0 {
+        return None;
+    }
+    // SAFETY: the resource's data, in the module, `size` bytes.
+    let block = unsafe { core::slice::from_raw_parts(data as *const u8, size as usize) };
+    let (at, len) = block_string(block, usize::from(id & 15)).unwrap_or((block.len() & !1, 0));
+    // SAFETY: `len` units inside the block (resource data is 2-aligned).
+    Some(unsafe { core::slice::from_raw_parts((data + at) as *const u16, len) })
+}
+
+/// LoadStringW(module, id, buffer, size): copies string `id` into
+/// `buffer` (at most `size - 1` units and a NUL) and returns its length.
+/// With `size` 0, `buffer` receives a pointer to the string itself, which
+/// is read-only and not terminated, and the string's length is returned.
+/// A missing string gives 0 (and an empty buffer); a missing block also
+/// sets the last error (ERROR_RESOURCE_NAME_NOT_FOUND and friends).
+///
+/// # Safety
+/// `buffer` has room for `size` units (a pointer when `size` is 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LoadStringW(module: usize, id: u32, buffer: *mut u16, size: i32) -> i32 {
+    if buffer.is_null() {
+        // SAFETY: a plain call.
+        unsafe { SetLastError(ERROR_INVALID_PARAMETER) };
+        return 0;
+    }
+    let Some(s) = string(module, id) else {
+        if size > 0 {
+            // SAFETY: the caller's buffer.
+            unsafe { buffer.write(0) };
+        }
+        return 0;
+    };
+    if size <= 0 {
+        if size == 0 {
+            // SAFETY: the caller's buffer holds a pointer.
+            unsafe { (buffer as *mut *const u16).write_unaligned(s.as_ptr()) };
+            return s.len() as i32;
+        }
+        return 0;
+    }
+    let n = s.len().min(size as usize - 1);
+    // SAFETY: `size` units in the caller's buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), buffer, n);
+        buffer.add(n).write(0);
+    }
+    n as i32
+}
+
+/// LoadStringA(module, id, buffer, size): the string in the ANSI code
+/// page, at most `size - 1` bytes and a NUL; its length in bytes. With
+/// `size` 0 Windows returns -1 for a string that is not empty and leaves
+/// the buffer alone; so does OpOS.
+///
+/// # Safety
+/// `buffer` has room for `size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn LoadStringA(module: usize, id: u32, buffer: *mut u8, size: i32) -> i32 {
+    if buffer.is_null() {
+        return 0;
+    }
+    let s = string(module, id).unwrap_or(&[]);
+    if s.is_empty() || size <= 0 {
+        if size > 0 {
+            // SAFETY: the caller's buffer.
+            unsafe { buffer.write(0) };
+        }
+        return if s.is_empty() || size < 0 { 0 } else { -1 };
+    }
+    let room = size as usize - 1;
+    let mut n = 0usize;
+    let _ = opos_rtl::nls::encode(opos_rtl::nls::ANSI, s, 0, None, |b| {
+        if n < room {
+            // SAFETY: inside the caller's buffer.
+            unsafe { buffer.add(n).write(b) };
+            n += 1;
+        }
+    });
+    // SAFETY: `n` < `size`.
+    unsafe { buffer.add(n).write(0) };
+    n as i32
+}

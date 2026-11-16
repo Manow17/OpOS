@@ -699,6 +699,8 @@ pub mod dll {
     pub const UCRTBASE: u64 = 0x7FFA_4000_0000;
     pub const VCRUNTIME140: u64 = 0x7FFA_5000_0000;
     pub const VCRUNTIME140_1: u64 = 0x7FFA_6000_0000;
+    pub const USER32: u64 = 0x7FFA_7000_0000;
+    pub const VERSION: u64 = 0x7FFA_8000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -709,6 +711,8 @@ pub mod dll {
         ("ucrtbase.dll", UCRTBASE),
         ("vcruntime140.dll", VCRUNTIME140),
         ("vcruntime140_1.dll", VCRUNTIME140_1),
+        ("user32.dll", USER32),
+        ("version.dll", VERSION),
     ];
 }
 
