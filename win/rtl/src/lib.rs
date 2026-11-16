@@ -13,6 +13,7 @@
 //! | [`num`] | string to number (`strtod`, `strtol`...), exact float to decimal |
 //! | [`math`] | the C math library (`sin`, `pow`, ...) |
 //! | [`heap`] | the heap allocator behind `RtlAllocateHeap` |
+//! | [`locale`] | the C runtimes' locales: data and `setlocale` names |
 //! | [`nls`] | code pages, case mapping, character types, linguistic sort keys |
 //! | [`error`] | NTSTATUS to Win32 error, error message texts |
 //! | [`time`] | FILETIME and calendar conversion |
@@ -34,6 +35,7 @@ pub mod cxxeh;
 pub mod error;
 pub mod fmt;
 pub mod heap;
+pub mod locale;
 pub mod math;
 pub mod nls;
 pub mod num;

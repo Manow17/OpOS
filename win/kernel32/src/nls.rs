@@ -108,6 +108,7 @@ pub unsafe extern "system" fn GetCPInfoExW(cp: u32, _flags: u32, info: *mut CpIn
     let name: &str = match cp {
         1252 => "1252  (ANSI - Latin I)",
         437 => "437   (OEM - United States)",
+        850 => "850   (OEM - Multilingual Latin I)",
         20127 => "20127 (US-ASCII)",
         28591 => "28591 (ISO 8859-1 Latin I)",
         _ => "65001 (UTF-8)",

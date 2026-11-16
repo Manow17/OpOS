@@ -27,7 +27,7 @@ fn ours_decode(cp: u32, flags: u32, b: &[u8]) -> Option<Vec<u16>> {
 #[test]
 fn single_byte_code_pages_match() {
     let all: Vec<u8> = (0..=255).collect();
-    for cp in [1252, 437, 20127, 28591] {
+    for cp in [1252, 437, 850, 20127, 28591] {
         assert_eq!(ours_decode(cp, 0, &all), theirs_decode(cp, 0, &all), "decode cp {cp}");
         // Every BMP character, encoded without best-fit mapping.
         let wide: Vec<u16> = (0..=0xFFFFu32).filter(|c| !(0xD800..0xE000).contains(c)).map(|c| c as u16).collect();

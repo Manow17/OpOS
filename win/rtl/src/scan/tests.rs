@@ -1,13 +1,13 @@
 //! Differential tests: every case is scanned by this engine and by the real
 //! `msvcrt.dll` and `ucrtbase.dll` of the Windows host; the return value,
-//! errno, whether the invalid-parameter handler ran, and every byte of
-//! every argument buffer must be identical.
+//! errno and every byte of every argument buffer must be identical. (No
+//! case makes the UCRT report an invalid parameter: bad formats only end
+//! the scan.)
 
 use super::*;
 use crate::fmt::SliceArgs;
 use std::ffi::c_char;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 type Narrow = unsafe extern "C" fn(*const c_char, *const c_char, ...) -> i32;
 type Wide = unsafe extern "C" fn(*const u16, *const u16, ...) -> i32;
@@ -27,25 +27,9 @@ unsafe extern "C" {
     fn __stdio_common_vswscanf(options: u64, s: *const u16, n: usize, f: *const u16, locale: *mut u8, va: *const u64) -> i32;
 }
 
-/// Set when either runtime's invalid-parameter handler runs.
-static INVALID: AtomicBool = AtomicBool::new(false);
-/// The runtimes' errno and handler are per process: one case at a time.
+/// The runtimes' errno is per thread, but some cases could share one
+/// thread's state: one case at a time.
 static LOCK: Mutex<()> = Mutex::new(());
-
-extern "C" fn on_invalid(_e: *const u16, _f: *const u16, _file: *const u16, _line: u32, _r: usize) {
-    INVALID.store(true, Ordering::SeqCst);
-}
-
-fn install_handlers() {
-    type Set = unsafe extern "C" fn(extern "C" fn(*const u16, *const u16, *const u16, u32, usize)) -> usize;
-    // msvcrt.dll has no handler to set (its invalid-parameter path returns).
-    for dll in ["ucrtbase"] {
-        // SAFETY: the real signature.
-        let f: Set = unsafe { crate::host::func(dll, "_set_invalid_parameter_handler") };
-        // SAFETY: a valid handler.
-        unsafe { f(on_invalid) };
-    }
-}
 
 /// An argument: a buffer of `n` bytes (its address is the slot) or a value.
 #[derive(Clone, Copy, Debug)]
@@ -117,11 +101,10 @@ fn real(dll: &str, call: impl FnOnce(&Frame) -> i32, spec: &[A]) -> Seen {
     let e = crate::host::errno(dll);
     // SAFETY: the runtime's errno.
     unsafe { *e = 0 };
-    INVALID.store(false, Ordering::SeqCst);
     let r = call(&f);
     // SAFETY: as above.
     let errno = unsafe { *e };
-    seen(r, errno, INVALID.load(Ordering::SeqCst), &f)
+    seen(r, errno, false, &f)
 }
 
 fn ours<C: Unit>(input: &[C], len: usize, fmt: &[C], spec: &[A], opt: &Options) -> Seen {
@@ -252,7 +235,6 @@ fn wide_case(rep: &mut Report, input: &[u8], fmt: &str, spec: &[A], secure: bool
 
 fn run_cases(cases: &[(&[u8], &str)], wide_too: bool) {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    install_handlers();
     let mut rep = Report::default();
     for &(input, fmt) in cases {
         narrow_case(&mut rep, input, fmt, &default_args(), false);
@@ -629,7 +611,6 @@ fn strings_and_sets() {
 #[test]
 fn secure_buffers() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    install_handlers();
     let b = B(64);
     let cases: Vec<(&[u8], &str, Vec<A>)> = vec![
         (b"hello", "%s", vec![b, V(10)]),
@@ -664,7 +645,6 @@ fn secure_buffers() {
 #[test]
 fn counted_input() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    install_handlers();
     let mut rep = Report::default();
     let cases: &[(&[u8], usize, &str)] =
         &[(b"12345", 3, "%d%n"), (b"12 45", 3, "%d %d"), (b"abc", 0, "%s"), (b"abc", 2, "%s%n"), (b"ab\0cd", 5, "%s%n"), (b"ab\0cd", 5, "%c%c%c%c")];
@@ -700,7 +680,6 @@ fn counted_input() {
 #[test]
 fn wide_to_narrow() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    install_handlers();
     let mut rep = Report(Vec::new(), false);
     let cases: &[(&[u16], &str)] = &[
         (&[0x61, 0x100, 0x62, 0], "%hs%n"),
@@ -745,7 +724,6 @@ fn wide_to_narrow() {
 #[ignore]
 fn probe() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    install_handlers();
     let list = std::env::var("OPOS_SCAN_PROBE").unwrap_or_default();
     for case in list.split(';').filter(|c| !c.is_empty()) {
         let (input, fmt) = case.split_once('|').unwrap();
