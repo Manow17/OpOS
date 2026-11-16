@@ -2,6 +2,7 @@
 //!
 //! * [`nt`]: the NT services (`NtCreateFile`, ...) over OpOS's kernel calls
 //! * [`ldr`]: the loader (DLL mapping, imports, TLS, DLL initialisation)
+//! * [`res`]: resources (`LdrFindResource_U`, `LdrAccessResource`, ...)
 //! * [`start`]: thread start and exit
 //! * [`heap`]: `RtlCreateHeap`, `RtlAllocateHeap` and friends
 //! * [`crt`]: the C library functions ntdll exports
@@ -28,6 +29,7 @@ pub mod heap;
 pub mod jump;
 pub mod ldr;
 pub mod nt;
+pub mod res;
 pub mod scope;
 pub mod start;
 pub mod sync;
