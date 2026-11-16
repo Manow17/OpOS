@@ -123,8 +123,22 @@ test that failed first.
    the order of notifications. Disk I/O completes inside the call (reported
    pending, as Windows reports it). Thread pool I/O (`CreateThreadpoolIo`)
    is not there.
-4. The `scanf` family, float math variants (`sinf`...), locales other than
-   "C"; resource functions (`FindResource`...).
+4. *Done:* the `scanf` family in both runtimes (msvcrt's variadic
+   functions with their `_s` and `_l` forms, the UCRT's
+   `__stdio_common_v*scanf` with its option bits), each runtime's rules
+   measured against the real DLLs; the C99 math functions and the float
+   and long double forms the UCRT exports, with each runtime's errno,
+   `_matherr` and NaN rules; locales other than "C" in the C runtimes
+   (eleven Western locales with single-byte code pages: `setlocale` names,
+   aliases and composite strings, `localeconv`, character tables and case
+   maps, collation and `strxfrm` with Windows's sort keys, which kernel32's
+   `CompareString` and `LCMapString` now use too, multibyte conversions,
+   the decimal point, `_create_locale` and the `_l` functions); resources
+   (`FindResource`, `LoadResource`, the enumerations, user32's
+   `LoadString`, version.dll's `GetFileVersionInfo` and `VerQueryValue`).
+   Each compared byte for byte with Windows. Not there: UTF-8 and
+   double-byte locales, per-thread locales, LC_TIME names, complex and
+   Bessel functions, the floating-point environment, `.mui` resources.
 5. Disk DLLs and programs shared between processes; file-backed and
    shared-memory sections.
 *Deferred:* registry symbolic links and security, `HKLM\HARDWARE`,

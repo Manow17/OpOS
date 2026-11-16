@@ -460,7 +460,9 @@ MSVC and MinGW run on OpOS and print exactly what they print on Windows.
 
 So the system DLLs OpOS provides are `ntdll`, `kernel32`, `advapi32`
 (registry), `msvcrt`, `ucrtbase` (reached through the `api-ms-win-crt-*`
-API set names) and `vcruntime140`/`vcruntime140_1`. `msvcp140.dll` is
+API set names) and `vcruntime140`/`vcruntime140_1`, with `user32` (only
+`LoadString` so far) and `version` (version resources) for programs that
+read their resources. `msvcp140.dll` is
 Microsoft's redistributable C++ library: programs bring it along, and it
 runs on top of these like any other DLL (the C++ test programs' disk has
 the host's copy next to them; it is not in the OS image).
@@ -473,11 +475,14 @@ win/abi        opos-winabi   no_std: system call numbers and conventions,
                              console IOCTLs, system DLL bases. Shared by the
                              kernel and the DLLs.
 win/rtl        opos-rtl      no_std + alloc, tested on the host: printf
-                             engine, string to number and exact float to
-                             decimal, math library, qsort/bsearch, heap
-                             allocator, code pages and case tables,
+                             and scanf engines, string to number and exact
+                             float to decimal, math library, qsort/bsearch,
+                             heap allocator, code pages, case tables and
+                             Windows's sort keys, the C runtimes' locales,
                              NTSTATUS->Win32 errors, DOS path rules, PE
-                             parsing, x64 unwinding, argv splitting, API sets.
+                             parsing (also resource directories and version
+                             resources), x64 unwinding, argv splitting, API
+                             sets.
 hive           opos-hive     no_std + alloc, tested on the host: registry
                              hive files (Windows "regf" format).
 win/dllrt      what every system DLL needs from the compiler's side
@@ -496,6 +501,8 @@ win/vcruntime  vcruntime140.dll: the C++ runtime of /MD programs (throw,
                              ucrtbase.
 win/vcruntime1 vcruntime140_1.dll: forwarders to vcruntime140's handler
                              (`__CxxFrameHandler4`).
+win/user32     user32.dll    LoadString (the GUI parts come in Phase 5).
+win/version    version.dll   GetFileVersionInfo(Size), VerQueryValue.
 win/runner     runtests.exe  starts the C test programs (same on Windows
                              and OpOS).
 win/samples    w32hello.exe, w32conin.exe: first Windows programs, and the
@@ -1131,13 +1138,38 @@ accepts them as handles (CloseHandle, DuplicateHandle, ReadFile, the waits,
 ...). The NTSTATUS-to-Win32 error table (`opos_rtl::error`) is checked
 against the host's `RtlNtStatusToDosError`.
 
-OpOS has one locale, English (United States), with code page 1252 as ANSI
-and 437 as OEM (also supported: 20127, 28591 and 65001). Character classes
-and case come from the Unicode tables in Rust's `core`. String comparison
-and sort keys order by case-folded code points, then by case (lower before
-upper, as Windows does); Windows's full linguistic tables are not
-reproduced. `GetVersionEx` reports 6.2, build 9200, what Windows 10 and 11
-report to programs without a compatibility manifest.
+The user's and system's locale is English (United States), with code page
+1252 as ANSI and 437 as OEM (also supported: 850, 20127, 28591 and 65001);
+the locale queries (`GetLocaleInfo`...) answer for it. Character classes
+and case come from the Unicode tables in Rust's `core`, corrected where
+Windows differs (Latin-1, the 1252 characters; `ı` and `ſ` keep their
+case). String comparison and sort keys are Windows's
+(`opos_rtl::nls::collate`): primary weights per sort element (`æ` is `ae`,
+`ß` is `ss`), diacritic and case weights, and the light "special" weights
+of hyphens, apostrophes, dashes and controls in word sort, which
+SORT_STRINGSORT makes symbols. The weights of U+0001-U+017F and of code
+page 1252 were measured on Windows (`tools/sortkeys`); French weighs
+diacritics from the end, Spanish has `ñ` after `n`, Swedish `å ä ö` after
+`z`, chosen by the LCID or locale name. Other characters sort after the
+Latin letters in code-unit order. `GetVersionEx` reports 6.2, build 9200,
+what Windows 10 and 11 report to programs without a compatibility
+manifest.
+
+**Resources.** `opos_rtl::pe::res` reads the type/name/language tree of a
+resource directory from a mapped image or from a file read as data (RVAs
+through the section table). ntdll has `LdrFindResource_U`,
+`LdrFindResourceDirectory_U` and `LdrAccessResource` on module handles
+(the base, base|1 for a data file, base|2 for an image resource), checking
+the headers and directory are readable first; kernel32's `FindResource(Ex)`,
+`LoadResource`, `SizeofResource`, `LockResource` and the
+`EnumResource{Types,Names,Languages}` functions sit on them, upper-casing
+names and reading `"#123"` as Windows does (`RtlCharToInteger`). A neutral
+language query takes the exact language, then US English and English, then
+the directory's first language (Windows uses the user's UI language list).
+user32's `LoadString` reads string tables (16 strings per block,
+id/16+1); version.dll's functions copy the `VS_VERSIONINFO` block
+(`opos_rtl::verinfo`) and answer `VerQueryValue` as Windows does,
+including the ANSI copies `VerQueryValueA` makes in the buffer.
 
 ### C runtimes
 
@@ -1152,7 +1184,41 @@ it), and `_lock(n)` has msvcrt's 36 locks. Text-mode CR-LF translation
 happens at the file descriptor level, with a one-byte lookahead for a CR
 that ends a read, so stream buffers hold what the program sees. stdout is
 unbuffered on a console and buffered (4 KiB) otherwise; stderr is never
-buffered. Only the C locale exists.
+buffered.
+
+**Locales.** `setlocale` resolves names with `opos_rtl::locale`, whose
+rules both runtimes share: `Language[_Country][.CodePage]` with English
+names, Windows's three-letter abbreviations and the runtimes' aliases
+(`american`, `uk`, `swiss`, `britain`...), `.ACP`/`.OCP`, `""` and a bare
+code page for the user's locale, composite `LC_COLLATE=...;LC_CTYPE=...`
+strings, and in the UCRT locale names (`en-US`, returned as given). The
+locales are en-US, en-GB, fr-FR, de-DE, de-CH, es-ES, it-IT, nl-NL,
+pt-BR, sv-SE and en-NL, with single-byte code pages. Every change builds a
+locale object: the LC_CTYPE code page's class table (what GetStringTypeW
+says of each byte's character, with the 0x200 "defined" bit Windows has
+there) and case maps (each character's other case, with Windows's best
+fit: `ÿ` uppercases to `Y` in code page 850), the LC_COLLATE sort table,
+`lconv` from LC_NUMERIC and LC_MONETARY (narrow strings in the category's
+code page, and the wide fields both runtimes have), the LCIDs and the
+UCRT's locale names. `_pctype` is repointed; old objects are kept, as
+programs may still hold their strings. `_create_locale` objects carry the
+fields headers read directly: the UCRT's public part and msvcrt's
+`threadlocinfo` layout, which MinGW's macros read. `strcoll` and kin
+compare with SORT_STRINGSORT and `strxfrm` gives word-sort keys, both
+through `opos_rtl::nls::collate`; printf, scanf and strtod use the decimal
+point. The locale is the same for every thread; there are no UTF-8 or
+double-byte locales and no LC_TIME names.
+
+**scanf.** `opos_rtl::scan` reads one unit at a time with one unit of
+look-ahead given back at the end, as both runtimes do (`"-x"` with `%d`
+loses the `-`), and reproduces each runtime's rules, found by comparing
+about 300 cases with the real DLLs under every option set: when a failure
+returns EOF, UCRT clamping and msvcrt wrapping of integers that do not
+fit, size prefixes (UCRT takes one that fits the conversion and stops
+quietly otherwise; msvcrt adds them up), UCRT's inf/nan/hexadecimal floats
+and msvcrt's float rounding (ties toward zero), the `_s` buffer sizes,
+`%[` sets and `%n`. msvcrt's variadic `scanf` family are trampolines like
+printf's; UCRT programs call `__stdio_common_v*scanf`.
 
 Stable Rust has no C variadic functions: msvcrt's `printf`, `fprintf`,
 `sprintf`, `_snprintf` ... are assembly trampolines that store the register
@@ -1184,6 +1250,20 @@ comparator calls). Numbers:
   ucrtbase's within one unit in the last place; nearly every disagreement
   is a case where OpOS's result is the correctly rounded one and Windows's
   is one unit off (from 0.1% of `pow` results to 10% of `asin` results).
+* Both DLLs export every real-valued function of ucrtbase's math set in
+  double, float and long double (= double) forms: the C99 functions
+  (`cbrt`, `exp2`, `log2`, `expm1`, `log1p`, `hypot`, `remainder`/`remquo`,
+  exact `fma`, `nextafter`, the rounding and integer conversions, `erf`/
+  `erfc` and `lgamma`/`tgamma` in double-double arithmetic, ...) and the
+  classification helpers the headers call (`_dclass`, `_dsign`, `_dpcomp`,
+  `_dtest`). Float forms compute in double and round once. Each runtime's
+  rules were measured and kept: which functions report through `_matherr`
+  and which set errno directly, underflow reported only for a zero result
+  in the C89 functions, msvcrt's EDOM for NaN arguments, which of two NaNs a
+  two-argument function returns, signalling NaNs passed through unchanged
+  by the C99 functions. The exact functions match ucrtbase bit for bit;
+  the others are nearly correctly rounded, where the UCRT is off by up to
+  its own measured error (`tools/gen_math_tables.py` makes the constants).
 
 ## Testing
 
