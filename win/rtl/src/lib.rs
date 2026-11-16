@@ -8,7 +8,7 @@
 //! | Module | What |
 //! |---|---|
 //! | [`fmt`] | `printf` family engine (both msvcrt and UCRT behaviour) |
-//! | [`scan`] | `scanf` family engine |
+//! | [`scan`] | `scanf` family engine (both msvcrt and UCRT behaviour) |
 //! | [`sort`] | `qsort` and `bsearch` (the Microsoft runtimes' algorithms) |
 //! | [`num`] | string to number (`strtod`, `strtol`...), exact float to decimal |
 //! | [`math`] | the C math library (`sin`, `pow`, ...) |

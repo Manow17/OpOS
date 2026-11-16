@@ -283,6 +283,33 @@ pub fn decimal_to_f64(digits: &[u8], exp: i64, sticky: bool) -> (f64, bool) {
     decimal_to(digits, exp, sticky, false)
 }
 
+/// [`decimal_to_f64`] for a float: one correct rounding.
+pub fn decimal_to_f32(digits: &[u8], exp: i64, sticky: bool) -> (f32, bool) {
+    let (d, range) = decimal_to(digits, exp, sticky, true);
+    to_f32(d, range)
+}
+
+/// The double nearest to `m × 2^exp2` (`sticky`: a bit more), and whether
+/// it overflowed or underflowed to zero.
+pub fn binary_to_f64(m: u64, exp2: i64, sticky: bool) -> (f64, bool) {
+    if m == 0 { (0.0, false) } else { round_binary(u128::from(m), exp2, sticky, false) }
+}
+
+/// [`binary_to_f64`] for a float: one correct rounding.
+pub fn binary_to_f32(m: u64, exp2: i64, sticky: bool) -> (f32, bool) {
+    if m == 0 {
+        return (0.0, false);
+    }
+    let (d, range) = round_binary(u128::from(m), exp2, sticky, true);
+    to_f32(d, range)
+}
+
+/// A double rounded to odd, rounded once more to a float.
+fn to_f32(d: f64, range: bool) -> (f32, bool) {
+    let v = d as f32;
+    (v, range || (v.is_infinite() && d.is_finite()) || (v == 0.0 && d != 0.0))
+}
+
 /// [`decimal_to_f64`], rounded to odd with `odd` (see [`round_binary`]).
 fn decimal_to(digits: &[u8], exp: i64, sticky: bool, odd: bool) -> (f64, bool) {
     let mut digits = digits;
