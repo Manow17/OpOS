@@ -150,6 +150,52 @@ pub fn parse_headers(d: &[u8]) -> Result<Headers> {
     Ok(h)
 }
 
+/// The headers of any PE image, 32 or 64 bits, for any machine, as far as
+/// reading its data goes (data directories, sizes, the section table; the
+/// other fields are zero). For files loaded as data, whose resources
+/// programs read whatever the files were built for.
+pub fn parse_data_headers(d: &[u8]) -> Result<Headers> {
+    if d.len() < 64 || &d[..2] != b"MZ" {
+        return Err(PeError::BadFormat("not an MZ/PE file"));
+    }
+    let pe = u32_at(d, 0x3C)? as usize;
+    if d.get(pe..pe.checked_add(4).ok_or(PeError::OutOfBounds)?) != Some(b"PE\0\0".as_slice()) {
+        return Err(PeError::BadFormat("no PE signature"));
+    }
+    let coff = pe + 4;
+    let sections = usize::from(u16_at(d, coff + 2)?);
+    let opt_size = usize::from(u16_at(d, coff + 16)?);
+    let opt = coff + 20;
+    // (where the data directories start, where their count is)
+    let (dirs_at, count_at, image_base) = match u16_at(d, opt)? {
+        0x20B => (112, 108, u64_at(d, opt + 24)?),
+        0x10B => (96, 92, u64::from(u32_at(d, opt + 28)?)),
+        _ => return Err(PeError::BadFormat("unknown optional header")),
+    };
+    let n_dirs = (u32_at(d, opt + count_at)? as usize).min(16);
+    if opt_size < dirs_at + 8 * n_dirs {
+        return Err(PeError::BadFormat("optional header too small"));
+    }
+    let mut dirs = [(0, 0); 16];
+    for (i, dir) in dirs.iter_mut().enumerate().take(n_dirs) {
+        *dir = (u32_at(d, opt + dirs_at + 8 * i)?, u32_at(d, opt + dirs_at + 4 + 8 * i)?);
+    }
+    Ok(Headers {
+        characteristics: u16_at(d, coff + 18)?,
+        timestamp: u32_at(d, coff + 4)?,
+        entry_rva: u32_at(d, opt + 16)?,
+        image_base,
+        section_alignment: u32_at(d, opt + 32)?,
+        file_alignment: u32_at(d, opt + 36)?,
+        size_of_image: u32_at(d, opt + 56)?,
+        size_of_headers: u32_at(d, opt + 60)?,
+        dirs,
+        section_table: opt + opt_size,
+        sections,
+        ..Headers::default()
+    })
+}
+
 /// A section table entry.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Section {
@@ -183,15 +229,15 @@ pub fn section(d: &[u8], h: &Headers, i: usize) -> Result<Section> {
     })
 }
 
-/// Where `len` bytes at `rva` lie in the file `d` (an image read as plain
-/// data, as LoadLibraryEx's LOAD_LIBRARY_AS_DATAFILE gives it): in the
-/// headers, or in one section's raw data. None if they are not all in
-/// the file.
+/// Where `len` bytes at `rva` lie in the file of an image read as plain
+/// data (as LoadLibraryEx's LOAD_LIBRARY_AS_DATAFILE gives it): in the
+/// headers, or in one section's raw data. `d` holds the headers (with the
+/// section table). None if the bytes are not all in one of those; whether
+/// the file is that long is the caller's to check.
 pub fn rva_to_offset(d: &[u8], h: &Headers, rva: u32, len: u32) -> Option<u32> {
     let end = rva.checked_add(len)?;
-    let inside = |off: u32| off.checked_add(len).is_some_and(|e| e as usize <= d.len()).then_some(off);
     if end <= h.size_of_headers {
-        return inside(rva);
+        return Some(rva);
     }
     for i in 0..h.sections {
         let s = section(d, h, i).ok()?;
@@ -201,7 +247,7 @@ pub fn rva_to_offset(d: &[u8], h: &Headers, rva: u32, len: u32) -> Option<u32> {
             if at.checked_add(len)? > s.raw_size {
                 return None;
             }
-            return inside(s.raw_offset.checked_add(at)?);
+            return s.raw_offset.checked_add(at).filter(|o| o.checked_add(len).is_some());
         }
     }
     None
@@ -509,6 +555,8 @@ mod tests {
                 }
             }
             let _ = parse_headers(&d[..(x as usize >> 40) % d.len()]);
+            let _ = parse_data_headers(&d);
+            let _ = parse_data_headers(&d[..(x as usize >> 40) % d.len()]);
         }
         let mut img = vec![0u8; 4096];
         assert!(relocate(&mut SliceImage(&mut img), (4000, 200), 1).is_err());

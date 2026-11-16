@@ -72,6 +72,9 @@ fn fill_truncates_as_windows_does() {
         assert_eq!(last, written, "{n}");
         if let Some(l) = len {
             assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), l, "{n}");
+            // The fixed information is there only if the root still holds
+            // it.
+            assert_eq!(query(&buf, &w("\\")).is_some(), l >= 92, "{n}");
         }
     }
 }

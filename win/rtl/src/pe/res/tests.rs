@@ -1,5 +1,5 @@
 use super::*;
-use crate::pe::{self, DIR_RESOURCE, parse_headers};
+use crate::pe::{self, DIR_RESOURCE, parse_data_headers};
 use std::ffi::c_void;
 use std::vec;
 use std::vec::Vec;
@@ -275,7 +275,7 @@ extern "system" fn on_lang(_m: *mut c_void, _ty: *const u16, _name: *const u16, 
 /// Host files with resources in the file itself (not only in .mui files).
 fn host_files() -> Vec<std::path::PathBuf> {
     let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-    ["System32\\kernel32.dll", "System32\\user32.dll", "System32\\shell32.dll", "System32\\cmd.exe", "System32\\notepad.exe", "explorer.exe", "System32\\comdlg32.dll"]
+    ["System32\\kernel32.dll", "System32\\user32.dll", "System32\\shell32.dll", "System32\\cmd.exe", "System32\\notepad.exe", "explorer.exe", "System32\\comdlg32.dll", "SysWOW64\\kernel32.dll", "SysWOW64\\shell32.dll"]
         .iter()
         .map(|f| root.join(f))
         .filter(|p| p.is_file())
@@ -289,7 +289,7 @@ fn host_resources_match_ntdll_and_kernel32() {
     let mut named = 0;
     for path in host_files() {
         let file = std::fs::read(&path).unwrap();
-        let h = parse_headers(&file).unwrap();
+        let h = parse_data_headers(&file).unwrap();
         let (rva, size) = h.dir(DIR_RESOURCE);
         if rva == 0 {
             continue;

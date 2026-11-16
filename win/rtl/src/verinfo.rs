@@ -123,7 +123,9 @@ pub fn query(b: &[u8], path: &[u16]) -> Option<Node> {
     for part in path.split(|&c| c == u16::from(b'\\')).filter(|p| !p.is_empty()) {
         node = node.child(b, part)?;
     }
-    Some(node)
+    // Its value must fit in it (a root cut short by GetFileVersionInfo
+    // has none).
+    (align4(node.key_at + 2 * node.key_len + 2) + node.value_bytes() <= node.end()).then_some(node)
 }
 
 /// Where VerQueryValueA puts the ANSI form of a text value whose Unicode
