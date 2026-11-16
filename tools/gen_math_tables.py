@@ -147,6 +147,80 @@ for k in range(17):
     w(f"    (f64::from_bits({bits(hi)}), f64::from_bits({bits(lo)})),")
 w("];")
 
+# ---- erf, gamma ----
+from fractions import Fraction
+
+
+def bernoulli(n):
+    """B_0..B_n as fractions (B_1 = +1/2), by the Akiyama-Tanigawa algorithm."""
+    out_b = []
+    a = [Fraction(0)] * (n + 1)
+    for m in range(n + 1):
+        a[m] = Fraction(1, m + 1)
+        for j in range(m, 0, -1):
+            a[j - 1] = j * (a[j - 1] - a[j])
+        out_b.append(a[0])
+    return out_b
+
+
+B = bernoulli(80)
+
+
+def frac(f: Fraction) -> D:
+    return D(f.numerator) / D(f.denominator)
+
+
+def zeta(s: int) -> D:
+    """zeta(s) for an integer s >= 2, by Euler-Maclaurin summation."""
+    n = 60
+    total = sum(D(k) ** -s for k in range(1, n))
+    total += D(n) ** (1 - s) / (s - 1) + D(n) ** -s / 2
+    rising = D(s)  # s (s+1) ... (s+2j-2)
+    fact = D(2)  # (2j)!
+    for j in range(1, 40):
+        total += frac(B[2 * j]) / fact * rising * D(n) ** (-s - 2 * j + 1)
+        rising *= (s + 2 * j - 1) * (s + 2 * j)
+        fact *= (2 * j + 1) * (2 * j + 2)
+    return total
+
+
+def euler_gamma() -> D:
+    """Euler's constant by the Brent-McMillan formula: A/B - ln n."""
+    n = 400
+    a = b = D(0)
+    term = D(1)  # (n^k / k!)^2
+    h = D(0)
+    for k in range(0, 4000):
+        if k:
+            term *= D(n * n) / (k * k)
+            h += D(1) / k
+        a += term * h
+        b += term
+        if k > 2 * n and term < D(10) ** -490:
+            break
+    return a / b - D(n).ln()
+
+
+SQRT_PI = PI.sqrt()
+EULER = euler_gamma()
+const_dd("TWO_OVER_SQRT_PI", 2 / SQRT_PI, "2 / sqrt(pi)")
+const_dd("INV_SQRT_PI", 1 / SQRT_PI, "1 / sqrt(pi)")
+const_dd("HALF_LN_2PI", (2 * PI).ln() / 2, "ln(2 pi) / 2")
+w("/// lgamma(2 + z) = sum of c_k z^k, k = 1..40: c_1 = 1 - Euler's constant,")
+w("/// c_k = (-1)^k (zeta(k) - 1) / k.")
+w("pub const LGAMMA2: [(f64, f64); 40] = [")
+for k in range(1, 41):
+    c = 1 - EULER if k == 1 else (-1) ** k * (zeta(k) - 1) / k
+    hi, lo = dd(c)
+    w(f"    (f64::from_bits({bits(hi)}), f64::from_bits({bits(lo)})),")
+w("];")
+w("/// Stirling's series: B_2k / (2k (2k - 1)), k = 1..20.")
+w("pub const STIRLING: [(f64, f64); 20] = [")
+for k in range(1, 21):
+    hi, lo = dd(frac(B[2 * k]) / (2 * k * (2 * k - 1)))
+    w(f"    (f64::from_bits({bits(hi)}), f64::from_bits({bits(lo)})),")
+w("];")
+
 text = "\n".join(out) + "\n"
 dest = pathlib.Path(__file__).resolve().parent.parent / "win" / "rtl" / "src" / "math" / "tables.rs"
 dest.write_text(text, newline="\n")
