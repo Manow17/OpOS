@@ -353,8 +353,6 @@ narrow! {
     _stricmp(x: S, y: S) -> i32 = ncmp(b(x), b(y), usize::MAX, true);
     _strnicmp(x: S, y: S, n: usize) -> i32 = ncmp(b(x), b(y), n, true);
     _strcmpi(x: S, y: S) -> i32 = ncmp(b(x), b(y), usize::MAX, true);
-    _stricoll(x: S, y: S) -> i32 = ncmp(b(x), b(y), usize::MAX, true);
-    strcoll(x: S, y: S) -> i32 = ncmp(b(x), b(y), usize::MAX, false);
     strchr(s: S, c: i32) -> M = find(b(s), c as u8).cast();
     strrchr(s: S, c: i32) -> M = rfind(b(s), c as u8).cast();
     strstr(h: S, n: S) -> M = substr(b(h), b(n)).cast();
@@ -390,19 +388,6 @@ pub unsafe extern "C" fn strtok_s(s: M, delims: S, context: *mut M) -> M {
     }
     // SAFETY: C strings; the caller's context.
     unsafe { tok(m(s), b(delims), &mut *(context as *mut *mut u8)).cast() }
-}
-
-/// `strxfrm` in the C locale: a plain bounded copy; returns the length.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strxfrm(d: M, s: S, n: usize) -> usize {
-    // SAFETY: C strings.
-    unsafe {
-        let k = len(b(s));
-        if k < n {
-            copy(m(d), b(s));
-        }
-        k
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -451,7 +436,6 @@ wide! {
     wcsncmp(x: W, y: W, n: usize) -> i32 = ncmp(x, y, n, false);
     _wcsicmp(x: W, y: W) -> i32 = ncmp(x, y, usize::MAX, true);
     _wcsnicmp(x: W, y: W, n: usize) -> i32 = ncmp(x, y, n, true);
-    wcscoll(x: W, y: W) -> i32 = ncmp(x, y, usize::MAX, false);
     wcschr(s: W, c: u16) -> WM = find(s, c);
     wcsrchr(s: W, c: u16) -> WM = rfind(s, c);
     wcsstr(h: W, n: W) -> WM = substr(h, n);

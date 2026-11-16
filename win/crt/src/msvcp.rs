@@ -62,18 +62,6 @@ pub unsafe extern "C" fn wcscpy_s(dst: *mut u16, n: usize, src: *const u16) -> i
     0
 }
 
-/// `___lc_locale_name_func`: the names of the locale's categories (six
-/// wide strings); all "C".
-#[unsafe(no_mangle)]
-pub extern "C" fn ___lc_locale_name_func() -> *const *const u16 {
-    static NAMES: Names = Names([&[b'C' as u16, 0] as *const [u16; 2] as *const u16; 6]);
-    NAMES.0.as_ptr()
-}
-
-struct Names([*const u16; 6]);
-// SAFETY: the pointers are to constant data.
-unsafe impl Sync for Names {}
-
 /// `_lock_locales` and `_unlock_locales`: the locale is never changed
 /// while threads run here, so there is nothing to hold.
 #[unsafe(no_mangle)]

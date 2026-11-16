@@ -5,6 +5,7 @@
 //! forwarders to ntdll's.
 const VARIADIC: &[&str] = &[
     "printf", "wprintf", "_scprintf", "_scwprintf", "fprintf", "fwprintf", "sprintf", "_snprintf", "_snwprintf", "_snprintf_s",
+    "_printf_l", "_wprintf_l", "_scprintf_l", "_scwprintf_l", "_fprintf_l", "_fwprintf_l", "_sprintf_l", "_snprintf_l", "_snwprintf_l",
     "scanf", "wscanf", "scanf_s", "wscanf_s", "fscanf", "fwscanf", "fscanf_s", "fwscanf_s", "sscanf", "swscanf", "sscanf_s", "swscanf_s",
     "_scanf_l", "_wscanf_l", "_scanf_s_l", "_wscanf_s_l", "_snscanf", "_snwscanf", "_snscanf_s", "_snwscanf_s", "_fscanf_l", "_fwscanf_l",
     "_fscanf_s_l", "_fwscanf_s_l", "_sscanf_l", "_swscanf_l", "_sscanf_s_l", "_swscanf_s_l", "_snscanf_l", "_snwscanf_l", "_snscanf_s_l",

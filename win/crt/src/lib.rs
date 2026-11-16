@@ -15,16 +15,17 @@
 //! | [`print`] | the `printf` family on streams and buffers |
 //! | [`scan`] | the `scanf` family on streams and strings |
 //! | [`string`] | `<string.h>` and the wide string functions |
-//! | [`ctype`] | `<ctype.h>` in the C locale |
+//! | [`ctype`] | `<ctype.h>` and `<wctype.h>` |
+//! | [`collate`] | `strcoll`, `strxfrm` and their kin |
 //! | [`convert`] | string to number and number to string |
 //! | [`stdlib`] | `qsort`, `rand`, `div`, `getenv` ... |
 //! | [`startup`] | `argv`, the environment arrays, `_initterm` |
 //! | [`exit`] | `atexit`/`_onexit` tables, `exit`, `abort` |
 //! | [`signal`] | `signal` and `raise` |
 //! | [`math`] | `<math.h>` with `errno` |
-//! | [`locale`] | the C locale's queries |
+//! | [`locale`] | `setlocale`, `localeconv`, `_create_locale` |
 //! | [`misc`] | errors, invalid-parameter handling, exception stubs |
-//! | [`multibyte`] | `mbrtowc`, `wcrtomb`, `mbsrtowcs` in the C locale |
+//! | [`multibyte`] | `mbtowc`, `wcstombs`, `mbrtowc` ... in the locale's code page |
 //! | [`thread`] | `_beginthreadex`, `_endthreadex` |
 
 #![no_std]
@@ -33,6 +34,7 @@ extern crate alloc;
 
 use opos_dllrt as _;
 
+pub mod collate;
 pub mod convert;
 pub mod ctype;
 pub mod exit;

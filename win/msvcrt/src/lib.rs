@@ -75,6 +75,15 @@ variadic!("sprintf", 2, p::vsprintf);
 variadic!("_snprintf", 3, p::_vsnprintf);
 variadic!("_snwprintf", 3, p::_vsnwprintf);
 variadic!("_snprintf_s", 4, p::_vsnprintf_s);
+variadic!("_printf_l", 2, p::_vprintf_l);
+variadic!("_wprintf_l", 2, p::_vwprintf_l);
+variadic!("_scprintf_l", 2, p::_vscprintf_l);
+variadic!("_scwprintf_l", 2, p::_vscwprintf_l);
+variadic!("_fprintf_l", 3, p::_vfprintf_l);
+variadic!("_fwprintf_l", 3, p::_vfwprintf_l);
+variadic!("_sprintf_l", 3, p::_vsprintf_l);
+variadic!("_snprintf_l", 4, p::_vsnprintf_l);
+variadic!("_snwprintf_l", 4, p::_vsnwprintf_l);
 
 use opos_crt::scan as s;
 

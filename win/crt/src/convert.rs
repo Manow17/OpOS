@@ -6,6 +6,7 @@
 //! where UCRT's saturate like `strtol`, and only UCRT's `strtod` reads
 //! hexadecimal floats, `inf` and `nan`.
 
+use crate::locale::{self, LocaleT};
 use crate::state::{self, EINVAL, ERANGE, set_errno};
 use opos_rtl::num::{is_space, parse_float, parse_float32, parse_int};
 
@@ -67,8 +68,13 @@ fn ato(at: impl Fn(usize) -> u32, bits: u32) -> i64 {
     if bits == 32 { i64::from(v as u32 as i32) } else { v as i64 }
 }
 
-fn float(at: impl Fn(usize) -> u32, end: &mut usize) -> f64 {
-    let r = parse_float(at, state::ucrt(), b'.');
+/// The decimal point of locale `l` (null: the current one).
+fn dp(l: *const LocaleT) -> u8 {
+    locale::of(l).decimal_point
+}
+
+fn float(at: impl Fn(usize) -> u32, end: &mut usize, dp: u8) -> f64 {
+    let r = parse_float(at, state::ucrt(), dp);
     *end = r.used;
     if r.range {
         set_errno(ERANGE);
@@ -123,8 +129,14 @@ strto! {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strtod(s: S, end: *mut *mut u8) -> f64 {
+    // SAFETY: forwarded.
+    unsafe { _strtod_l(s, end, core::ptr::null()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _strtod_l(s: S, end: *mut *mut u8, l: *const LocaleT) -> f64 {
     let mut used = 0;
-    let v = float(at8(s), &mut used);
+    let v = float(at8(s), &mut used, dp(l));
     // SAFETY: the caller's string and end pointer.
     unsafe { set_end(end, s, used) };
     v
@@ -132,8 +144,14 @@ pub unsafe extern "C" fn strtod(s: S, end: *mut *mut u8) -> f64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strtof(s: S, end: *mut *mut u8) -> f32 {
+    // SAFETY: forwarded.
+    unsafe { _strtof_l(s, end, core::ptr::null()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _strtof_l(s: S, end: *mut *mut u8, l: *const LocaleT) -> f32 {
     // Rounded once, straight to float (strtod then a cast rounds twice).
-    let (v, used, range) = parse_float32(at8(s), state::ucrt(), b'.');
+    let (v, used, range) = parse_float32(at8(s), state::ucrt(), dp(l));
     if range {
         set_errno(ERANGE);
     }
@@ -144,8 +162,14 @@ pub unsafe extern "C" fn strtof(s: S, end: *mut *mut u8) -> f32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wcstod(s: *const u16, end: *mut *mut u16) -> f64 {
+    // SAFETY: forwarded.
+    unsafe { _wcstod_l(s, end, core::ptr::null()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wcstod_l(s: *const u16, end: *mut *mut u16, l: *const LocaleT) -> f64 {
     let mut used = 0;
-    let v = float(at16(s), &mut used);
+    let v = float(at16(s), &mut used, dp(l));
     // SAFETY: as above.
     unsafe { set_end(end, s, used) };
     v
@@ -174,7 +198,13 @@ pub unsafe extern "C" fn _atoi64(s: S) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn atof(s: S) -> f64 {
     let mut used = 0;
-    float(at8(s), &mut used)
+    float(at8(s), &mut used, dp(core::ptr::null()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _atof_l(s: S, l: *const LocaleT) -> f64 {
+    let mut used = 0;
+    float(at8(s), &mut used, dp(l))
 }
 
 #[unsafe(no_mangle)]
@@ -195,7 +225,58 @@ pub unsafe extern "C" fn _wtoi64(s: *const u16) -> i64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _wtof(s: *const u16) -> f64 {
     let mut used = 0;
-    float(at16(s), &mut used)
+    float(at16(s), &mut used, dp(core::ptr::null()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wtof_l(s: *const u16, l: *const LocaleT) -> f64 {
+    let mut used = 0;
+    float(at16(s), &mut used, dp(l))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wcstof_l(s: *const u16, end: *mut *mut u16, l: *const LocaleT) -> f32 {
+    let (v, used, range) = parse_float32(at16(s), state::ucrt(), dp(l));
+    if range {
+        set_errno(ERANGE);
+    }
+    // SAFETY: the caller's string and end pointer.
+    unsafe { set_end(end, s, used) };
+    v
+}
+
+/// The integer conversions do not depend on the locale: their `_l` forms
+/// are the plain ones.
+macro_rules! ignore_locale {
+    ($($lname:ident = $name:ident($($a:ident: $t:ty),*) -> $r:ty;)*) => {$(
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $lname($($a: $t,)* _l: *const LocaleT) -> $r {
+            // SAFETY: forwarded.
+            unsafe { $name($($a),*) }
+        }
+    )*};
+}
+
+ignore_locale! {
+    _strtol_l = strtol(s: S, end: *mut *mut u8, base: i32) -> i32;
+    _strtoul_l = strtoul(s: S, end: *mut *mut u8, base: i32) -> u32;
+    _strtoll_l = strtoll(s: S, end: *mut *mut u8, base: i32) -> i64;
+    _strtoull_l = strtoull(s: S, end: *mut *mut u8, base: i32) -> u64;
+    _strtoi64_l = _strtoi64(s: S, end: *mut *mut u8, base: i32) -> i64;
+    _strtoui64_l = _strtoui64(s: S, end: *mut *mut u8, base: i32) -> u64;
+    _wcstol_l = wcstol(s: *const u16, end: *mut *mut u16, base: i32) -> i32;
+    _wcstoul_l = wcstoul(s: *const u16, end: *mut *mut u16, base: i32) -> u32;
+    _wcstoll_l = wcstoll(s: *const u16, end: *mut *mut u16, base: i32) -> i64;
+    _wcstoull_l = wcstoull(s: *const u16, end: *mut *mut u16, base: i32) -> u64;
+    _wcstoi64_l = _wcstoi64(s: *const u16, end: *mut *mut u16, base: i32) -> i64;
+    _wcstoui64_l = _wcstoui64(s: *const u16, end: *mut *mut u16, base: i32) -> u64;
+    _atoi_l = atoi(s: S) -> i32;
+    _atol_l = atol(s: S) -> i32;
+    _atoll_l = atoll(s: S) -> i64;
+    _atoi64_l = _atoi64(s: S) -> i64;
+    _wtoi_l = _wtoi(s: *const u16) -> i32;
+    _wtol_l = _wtol(s: *const u16) -> i32;
+    _wtoi64_l = _wtoi64(s: *const u16) -> i64;
 }
 
 // -------------------------------------------------------- number to text ----
