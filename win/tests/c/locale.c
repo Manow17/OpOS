@@ -149,8 +149,20 @@ static void numbers(void)
     printf("  wcstod %g +%d\n", wd, (int)(wend - L"6,25x"));
 }
 
+#ifdef _MSC_VER
+/* The _s conversions report a buffer too small as an invalid parameter;
+   MinGW's start-up code installs a handler that returns, this does the
+   same for MSVC. */
+static void quiet(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r)
+{
+}
+#endif
+
 int main(void)
 {
+#ifdef _MSC_VER
+    _set_invalid_parameter_handler(quiet);
+#endif
     printf("start: \"%s\" MB_CUR_MAX %d\n", setlocale(LC_ALL, NULL), MB_CUR_MAX);
 
     /* Names. */
@@ -290,6 +302,60 @@ int main(void)
         n = wcstombs(nb, L"a\x0400", 16);
         e = errno;
         printf(" | unconvertible %d errno %d\n", (int)n, e);
+    }
+    setlocale(LC_ALL, "C");
+
+    /* The _s conversions. */
+    for (int t = 0; t < 2; t++) {
+        setlocale(LC_ALL, ct[t]);
+        static const wchar_t *ws[] = {L"abc", L"abc", L"abcdef", L"abcdef", L"a\x0400" L"b", L"\x20AC\x0101"};
+        static const size_t counts[] = {100, 100, _TRUNCATE, 2, 100, 100};
+        static const size_t sizes[] = {8, 3, 4, 8, 8, 8};
+        for (int i = 0; i < 6; i++) {
+            char nb[8];
+            memset(nb, 0xCC, sizeof nb);
+            size_t r = 777;
+            errno = 0;
+            int ret = wcstombs_s(&r, nb, sizes[i], ws[i], counts[i]);
+            int e = errno;
+            printf("%s wcstombs_s %d: %d errno %d r %d:", ct[t], i, ret, e, (int)r);
+            for (int k = 0; k < 6; k++)
+                printf(" %02X", (unsigned char)nb[k]);
+            r = 777;
+            errno = 0;
+            ret = wcstombs_s(&r, NULL, 0, ws[i], counts[i]);
+            e = errno;
+            printf(" | count %d errno %d r %d\n", ret, e, (int)r);
+        }
+        static const char *ms[] = {"abc", "abc", "abcdef", "\x80\xE9"};
+        static const size_t mcounts[] = {100, 100, _TRUNCATE, 100};
+        static const size_t msizes[] = {8, 3, 4, 8};
+        for (int i = 0; i < 4; i++) {
+            wchar_t wb[8];
+            for (int k = 0; k < 8; k++)
+                wb[k] = 0xCCCC;
+            size_t r = 777;
+            errno = 0;
+            int ret = mbstowcs_s(&r, wb, msizes[i], ms[i], mcounts[i]);
+            int e = errno;
+            printf("%s mbstowcs_s %d: %d errno %d r %d:", ct[t], i, ret, e, (int)r);
+            for (int k = 0; k < 5; k++)
+                printf(" %X", (unsigned)wb[k]);
+            printf("\n");
+        }
+        static const wchar_t wcs[] = {L'a', 0x20AC, 0x0400, 0};
+        for (int i = 0; i < 4; i++) {
+            char nb[4];
+            memset(nb, 0xCC, sizeof nb);
+            int len = 777;
+            errno = 0;
+            int ret = wctomb_s(&len, nb, sizeof nb, wcs[i]);
+            int e = errno;
+            printf("%s wctomb_s %X: %d errno %d len %d: %02X %02X", ct[t], (unsigned)wcs[i], ret, e, len, (unsigned char)nb[0], (unsigned char)nb[1]);
+            len = 777;
+            ret = wctomb_s(&len, NULL, 0, wcs[i]);
+            printf(" | null %d len %d\n", ret, len);
+        }
     }
     setlocale(LC_ALL, "C");
 

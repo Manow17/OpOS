@@ -149,8 +149,8 @@ pub unsafe extern "C" fn _mbstowcs_l(dst: *mut u16, src: *const u8, n: usize, l:
 }
 
 /// `wcstombs` in locale `l`: -1 with EILSEQ at a character without a byte
-/// (what came before it is written). Only counting (a null `dst`), msvcrt
-/// counts such characters as if they converted.
+/// (what came before it is written). Only counting (a null `dst`) in the C
+/// locale, msvcrt counts such characters as if they converted.
 ///
 /// # Safety
 /// `src` is a wide string; `dst` is null or has room for `n` bytes.
@@ -163,7 +163,7 @@ unsafe fn wcs_to_mbs(l: &locale::Locale, dst: *mut u8, src: *const u16, n: usize
             if w == 0 {
                 return i;
             }
-            if l.wide_to_mb(w).is_none() && state::ucrt() {
+            if l.wide_to_mb(w).is_none() && (state::ucrt() || !l.is_c_ctype()) {
                 set_errno(EILSEQ);
                 return ERROR;
             }
@@ -327,4 +327,257 @@ pub unsafe extern "C" fn wcsrtombs(dst: *mut u8, src: *mut *const u16, len: usiz
     // SAFETY: the caller's pointer.
     unsafe { *src = p };
     n
+}
+
+// -------------------------------------------------------------- _s forms ----
+//
+// Measured on Windows (both runtimes alike unless said): a null buffer with
+// size 0 only counts (all of the string, whatever `count` says), giving
+// the size needed with the terminator; a null
+// buffer with a size, or a buffer of size 0, is an invalid parameter
+// (EINVAL). `count` limits the characters converted; `_TRUNCATE`
+// (usize::MAX) cuts output that does not fit and returns STRUNCATE (80),
+// otherwise output that does not fit is ERANGE with the buffer emptied
+// (what fitted stays behind the empty first unit). The UCRT reports EINVAL
+// and ERANGE as invalid parameters (by default that ends the process);
+// msvcrt.dll only returns them. A character without a
+// byte is EILSEQ with the buffer emptied (in a locale Windows first
+// converts all of it with `?`). The `*converted` count includes the
+// terminator; it is 0 after an error.
+
+const TRUNCATE: usize = usize::MAX;
+const STRUNCATE: i32 = 80;
+const EINVAL: i32 = 22;
+const ERANGE: i32 = 34;
+
+fn invalid() -> i32 {
+    too_small(EINVAL)
+}
+
+/// EINVAL or ERANGE: an invalid parameter in the UCRT.
+fn too_small(e: i32) -> i32 {
+    if state::ucrt() {
+        crate::misc::_invalid_parameter_noinfo();
+    }
+    set_errno(e);
+    e
+}
+
+fn fail(e: i32) -> i32 {
+    set_errno(e);
+    e
+}
+
+/// # Safety
+/// `converted` is null or writable.
+unsafe fn report(converted: *mut usize, n: usize) {
+    if !converted.is_null() {
+        // SAFETY: the caller's contract.
+        unsafe { *converted = n };
+    }
+}
+
+/// `wcstombs_s` in locale `l`.
+///
+/// # Safety
+/// `src` is a wide string; `dst` is null or has `size` bytes.
+unsafe fn wcs_to_mbs_s(l: &locale::Locale, converted: *mut usize, dst: *mut u8, size: usize, src: *const u16, count: usize) -> i32 {
+    if src.is_null() || (dst.is_null() != (size == 0)) {
+        return invalid();
+    }
+    // The characters to convert (only counting, all of them).
+    let count = if dst.is_null() { TRUNCATE } else { count };
+    let mut chars = alloc::vec::Vec::new();
+    let mut i = 0;
+    loop {
+        // SAFETY: the caller's string, up to its NUL.
+        let w = unsafe { *src.add(i) };
+        if w == 0 || (count != TRUNCATE && i >= count) {
+            break;
+        }
+        chars.push(w);
+        i += 1;
+    }
+    let bad = chars.iter().position(|&w| l.wide_to_mb(w).is_none());
+    // SAFETY: the caller's pointer.
+    unsafe { report(converted, 0) };
+    if dst.is_null() {
+        if bad.is_some() && (state::ucrt() || !l.is_c_ctype()) {
+            return fail(EILSEQ);
+        }
+        // SAFETY: as above.
+        unsafe { report(converted, chars.len() + 1) };
+        return 0;
+    }
+    if let Some(b) = bad {
+        // C: what came before the character; a locale: everything, with `?`.
+        let upto = if l.is_c_ctype() { b } else { chars.len() };
+        for (k, &w) in chars.iter().take(upto.min(size)).enumerate() {
+            // SAFETY: k < size.
+            unsafe { *dst.add(k) = l.wide_to_mb(w).unwrap_or(b'?') };
+        }
+        if !l.is_c_ctype() && upto < size {
+            // SAFETY: below `size`.
+            unsafe { *dst.add(upto) = 0 };
+        }
+        // SAFETY: size > 0.
+        unsafe { *dst = 0 };
+        return fail(EILSEQ);
+    }
+    let n = chars.len();
+    for (k, &w) in chars.iter().take(size).enumerate() {
+        // SAFETY: k < size.
+        unsafe { *dst.add(k) = l.wide_to_mb(w).unwrap_or(b'?') };
+    }
+    if n < size {
+        // SAFETY: n < size.
+        unsafe { *dst.add(n) = 0 };
+        // SAFETY: the caller's pointer.
+        unsafe { report(converted, n + 1) };
+        return 0;
+    }
+    if count == TRUNCATE {
+        // SAFETY: size > 0.
+        unsafe { *dst.add(size - 1) = 0 };
+        // SAFETY: the caller's pointer.
+        unsafe { report(converted, size) };
+        return STRUNCATE;
+    }
+    // SAFETY: size > 0.
+    unsafe { *dst = 0 };
+    too_small(ERANGE)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wcstombs_s(converted: *mut usize, dst: *mut u8, size: usize, src: *const u16, count: usize) -> i32 {
+    // SAFETY: the caller's buffers.
+    unsafe { wcs_to_mbs_s(locale::current(), converted, dst, size, src, count) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wcstombs_s_l(converted: *mut usize, dst: *mut u8, size: usize, src: *const u16, count: usize, l: *const LocaleT) -> i32 {
+    // SAFETY: the caller's buffers.
+    unsafe { wcs_to_mbs_s(locale::of(l), converted, dst, size, src, count) }
+}
+
+/// `mbstowcs_s` in locale `l` (every byte converts: single-byte locales).
+///
+/// # Safety
+/// `src` is a string; `dst` is null or has `size` wide characters.
+unsafe fn mbs_to_wcs_s(l: &locale::Locale, converted: *mut usize, dst: *mut u16, size: usize, src: *const u8, count: usize) -> i32 {
+    if src.is_null() || (dst.is_null() != (size == 0)) {
+        return invalid();
+    }
+    // SAFETY: the caller's string.
+    let s = unsafe { crate::sys::cstr(src) };
+    let n = if count == TRUNCATE || dst.is_null() { s.len() } else { s.len().min(count) };
+    // SAFETY: the caller's pointer.
+    unsafe { report(converted, 0) };
+    if dst.is_null() {
+        // SAFETY: as above.
+        unsafe { report(converted, n + 1) };
+        return 0;
+    }
+    for (k, &b) in s[..n].iter().take(size).enumerate() {
+        // SAFETY: k < size.
+        unsafe { *dst.add(k) = l.mb_to_wide(b) };
+    }
+    if n < size {
+        // SAFETY: n < size.
+        unsafe { *dst.add(n) = 0 };
+        // SAFETY: the caller's pointer.
+        unsafe { report(converted, n + 1) };
+        return 0;
+    }
+    if count == TRUNCATE {
+        // SAFETY: size > 0.
+        unsafe { *dst.add(size - 1) = 0 };
+        // SAFETY: the caller's pointer.
+        unsafe { report(converted, size) };
+        return STRUNCATE;
+    }
+    // SAFETY: size > 0.
+    unsafe { *dst = 0 };
+    too_small(ERANGE)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mbstowcs_s(converted: *mut usize, dst: *mut u16, size: usize, src: *const u8, count: usize) -> i32 {
+    // SAFETY: the caller's buffers.
+    unsafe { mbs_to_wcs_s(locale::current(), converted, dst, size, src, count) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _mbstowcs_s_l(converted: *mut usize, dst: *mut u16, size: usize, src: *const u8, count: usize, l: *const LocaleT) -> i32 {
+    // SAFETY: the caller's buffers.
+    unsafe { mbs_to_wcs_s(locale::of(l), converted, dst, size, src, count) }
+}
+
+/// `wctomb_s` in locale `l`: `*len` gets 1, or -1 after an error. A null
+/// buffer only asks the length (still EILSEQ for a character without a
+/// byte). In the C locale a size of 0 is ERANGE and
+/// a character without a byte clears the buffer; in a locale a size of 0
+/// answers 1 (what the Windows conversion needs) and a character without a
+/// byte writes `?`.
+///
+/// # Safety
+/// `len` is null or writable; `dst` is null or has `size` bytes.
+unsafe fn to_narrow_s(l: &locale::Locale, len: *mut i32, dst: *mut u8, size: usize, wc: u16) -> i32 {
+    let set = |v: i32| {
+        if !len.is_null() {
+            // SAFETY: the caller's contract.
+            unsafe { *len = v };
+        }
+    };
+    if dst.is_null() {
+        if size != 0 {
+            return invalid();
+        }
+        if l.wide_to_mb(wc).is_none() {
+            set(-1);
+            return fail(EILSEQ);
+        }
+        set(1);
+        return 0;
+    }
+    let c = l.is_c_ctype();
+    if size == 0 {
+        if c {
+            set(-1);
+            return too_small(ERANGE);
+        }
+        set(1);
+        return 0;
+    }
+    match l.wide_to_mb(wc) {
+        Some(b) => {
+            // SAFETY: size > 0.
+            unsafe { *dst = b };
+            set(1);
+            0
+        }
+        None => {
+            if c {
+                // SAFETY: the buffer has `size` bytes.
+                unsafe { core::ptr::write_bytes(dst, 0, size) };
+            } else {
+                // SAFETY: size > 0.
+                unsafe { *dst = b'?' };
+            }
+            set(-1);
+            fail(EILSEQ)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wctomb_s(len: *mut i32, dst: *mut u8, size: usize, wc: u16) -> i32 {
+    // SAFETY: the caller's buffers.
+    unsafe { to_narrow_s(locale::current(), len, dst, size, wc) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wctomb_s_l(len: *mut i32, dst: *mut u8, size: usize, wc: u16, l: *const LocaleT) -> i32 {
+    // SAFETY: the caller's buffers.
+    unsafe { to_narrow_s(locale::of(l), len, dst, size, wc) }
 }

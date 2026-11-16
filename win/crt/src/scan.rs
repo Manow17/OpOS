@@ -62,9 +62,12 @@ fn finish(o: Outcome) -> i32 {
     o.value
 }
 
-/// A null string or format: an invalid parameter (EINVAL, EOF).
+/// A null string or format: an invalid parameter (EINVAL, EOF; reported
+/// as such by the UCRT, msvcrt.dll only returns).
 fn invalid() -> i32 {
-    crate::misc::_invalid_parameter_noinfo();
+    if crate::state::ucrt() {
+        crate::misc::_invalid_parameter_noinfo();
+    }
     set_errno(EINVAL);
     EOF
 }
