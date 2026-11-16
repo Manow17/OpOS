@@ -3,7 +3,13 @@
 //! which are assembly (src/lib.rs) and so are exported by name here.
 //! `__C_specific_handler`, `_local_unwind`, `setjmp` and `longjmp` are
 //! forwarders to ntdll's.
-const VARIADIC: &[&str] = &["printf", "wprintf", "_scprintf", "_scwprintf", "fprintf", "fwprintf", "sprintf", "_snprintf", "_snwprintf", "_snprintf_s"];
+const VARIADIC: &[&str] = &[
+    "printf", "wprintf", "_scprintf", "_scwprintf", "fprintf", "fwprintf", "sprintf", "_snprintf", "_snwprintf", "_snprintf_s",
+    "scanf", "wscanf", "scanf_s", "wscanf_s", "fscanf", "fwscanf", "fscanf_s", "fwscanf_s", "sscanf", "swscanf", "sscanf_s", "swscanf_s",
+    "_scanf_l", "_wscanf_l", "_scanf_s_l", "_wscanf_s_l", "_snscanf", "_snwscanf", "_snscanf_s", "_snwscanf_s", "_fscanf_l", "_fwscanf_l",
+    "_fscanf_s_l", "_fwscanf_s_l", "_sscanf_l", "_swscanf_l", "_sscanf_s_l", "_swscanf_s_l", "_snscanf_l", "_snwscanf_l", "_snscanf_s_l",
+    "_snwscanf_s_l",
+];
 
 /// Exported as forwarders to ntdll's functions of the same name.
 const NTDLL: &[&str] = &["__C_specific_handler", "_local_unwind", "_setjmp", "_setjmpex", "longjmp"];

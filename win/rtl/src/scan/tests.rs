@@ -428,6 +428,13 @@ fn literals_and_directives() {
         (b"", "%*d"),
         (b"5", "%*d%n"),
         (b"a", "%*d"),
+        (b"abc", "%S %n"),
+        (b"5", "%d %n"),
+        (b"5", "%d%n %n"),
+        (b"5 ", "%d %n"),
+        (b"5", "%dx%n"),
+        (b"", " %n"),
+        (b"", "%n%d%n"),
     ];
     run_cases(cases, true);
 }

@@ -43,7 +43,7 @@
 //! * A failure returns EOF only when nothing was converted (even without
 //!   assignment) and the input has ended; the wide functions never return
 //!   EOF. Once the input has ended, only a directive `%n` is still carried
-//!   out.
+//!   out (white space or a literal before it ends the scan).
 //! * Integers wrap around. `%p` takes no `0x`.
 //! * Floats are decimal only (`e`, `E`, `f`, `g`, `G`); an exponent may
 //!   have no digits (`1e` is 1).
@@ -405,6 +405,10 @@ impl Scan<'_, '_> {
             if c == 0 {
                 return Step::Go;
             }
+            // msvcrt: once the input has ended, only a `%n` is carried out.
+            if self.opt.msvcrt && self.r.eof && !(c == u32::from(b'%') && unsafe { at(fmt, i + 1) } == u32::from(b'n')) {
+                return Step::Stop;
+            }
             if self.loc.is_space(c) {
                 while self.loc.is_space(unsafe { at(fmt, i) }) {
                     i += 1;
@@ -415,8 +419,6 @@ impl Scan<'_, '_> {
             i += 1;
             let step = if c != u32::from(b'%') {
                 self.literal(c)
-            } else if self.opt.msvcrt && self.r.eof && unsafe { at(fmt, i) } != u32::from(b'n') {
-                Step::Stop
             } else {
                 // SAFETY: forwarded.
                 unsafe { self.conversion(fmt, &mut i) }
@@ -476,6 +478,8 @@ impl Scan<'_, '_> {
         match k {
             b'%' => self.literal(ch(b'%')),
             b'n' => {
+                // For msvcrt's EOF result `%n` counts as a conversion.
+                self.converted |= ms;
                 if !suppress {
                     let p = self.args.next();
                     let bytes = self.int_bytes(&pre);

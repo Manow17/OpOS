@@ -2,7 +2,8 @@
 //! of MinGW programs. Everything is in [`opos_crt`], whose functions behave
 //! the msvcrt way here, except the variadic functions below.
 //!
-//! Stable Rust cannot define C variadic functions, so `printf` and friends
+//! Stable Rust cannot define C variadic functions, so `printf`, `scanf` and
+//! friends
 //! are small assembly functions. On x64 Windows every argument has an
 //! 8-byte slot, the first four in registers with "home" slots reserved for
 //! them by the caller just above the return address. Each trampoline
@@ -74,3 +75,38 @@ variadic!("sprintf", 2, p::vsprintf);
 variadic!("_snprintf", 3, p::_vsnprintf);
 variadic!("_snwprintf", 3, p::_vsnwprintf);
 variadic!("_snprintf_s", 4, p::_vsnprintf_s);
+
+use opos_crt::scan as s;
+
+variadic!("scanf", 1, s::ms_scanf);
+variadic!("wscanf", 1, s::ms_wscanf);
+variadic!("scanf_s", 1, s::ms_scanf_s);
+variadic!("wscanf_s", 1, s::ms_wscanf_s);
+variadic!("fscanf", 2, s::ms_fscanf);
+variadic!("fwscanf", 2, s::ms_fwscanf);
+variadic!("fscanf_s", 2, s::ms_fscanf_s);
+variadic!("fwscanf_s", 2, s::ms_fwscanf_s);
+variadic!("sscanf", 2, s::ms_sscanf);
+variadic!("swscanf", 2, s::ms_swscanf);
+variadic!("sscanf_s", 2, s::ms_sscanf_s);
+variadic!("swscanf_s", 2, s::ms_swscanf_s);
+variadic!("_scanf_l", 2, s::ms_scanf_l);
+variadic!("_wscanf_l", 2, s::ms_wscanf_l);
+variadic!("_scanf_s_l", 2, s::ms_scanf_s_l);
+variadic!("_wscanf_s_l", 2, s::ms_wscanf_s_l);
+variadic!("_snscanf", 3, s::ms_snscanf);
+variadic!("_snwscanf", 3, s::ms_snwscanf);
+variadic!("_snscanf_s", 3, s::ms_snscanf_s);
+variadic!("_snwscanf_s", 3, s::ms_snwscanf_s);
+variadic!("_fscanf_l", 3, s::ms_fscanf_l);
+variadic!("_fwscanf_l", 3, s::ms_fwscanf_l);
+variadic!("_fscanf_s_l", 3, s::ms_fscanf_s_l);
+variadic!("_fwscanf_s_l", 3, s::ms_fwscanf_s_l);
+variadic!("_sscanf_l", 3, s::ms_sscanf_l);
+variadic!("_swscanf_l", 3, s::ms_swscanf_l);
+variadic!("_sscanf_s_l", 3, s::ms_sscanf_s_l);
+variadic!("_swscanf_s_l", 3, s::ms_swscanf_s_l);
+variadic!("_snscanf_l", 4, s::ms_snscanf_l);
+variadic!("_snwscanf_l", 4, s::ms_snwscanf_l);
+variadic!("_snscanf_s_l", 4, s::ms_snscanf_s_l);
+variadic!("_snwscanf_s_l", 4, s::ms_snwscanf_s_l);

@@ -13,6 +13,7 @@
 //! | [`lowio`] | file descriptors (`_open`, `_read`, `_write`) |
 //! | [`stdio`] | `FILE` streams |
 //! | [`print`] | the `printf` family on streams and buffers |
+//! | [`scan`] | the `scanf` family on streams and strings |
 //! | [`string`] | `<string.h>` and the wide string functions |
 //! | [`ctype`] | `<ctype.h>` in the C locale |
 //! | [`convert`] | string to number and number to string |
@@ -43,6 +44,7 @@ pub mod misc;
 pub mod msvcp;
 pub mod multibyte;
 pub mod print;
+pub mod scan;
 pub mod signal;
 pub mod startup;
 pub mod state;

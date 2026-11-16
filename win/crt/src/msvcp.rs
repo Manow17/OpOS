@@ -103,18 +103,28 @@ pub unsafe extern "C" fn _wfsopen(name: *const u16, mode: *const u16, _share: i3
     unsafe { stdio::_wfopen(name, mode) }
 }
 
-/// `fgetwc`: wide-character input is not supported.
+/// `fgetwc` on a narrow stream in the C locale: each byte is the
+/// character of the same value.
+///
+/// # Safety
+/// `file` is null or a stream.
 #[unsafe(no_mangle)]
-pub extern "C" fn fgetwc(_file: *mut File) -> u32 {
-    set_errno(ENOSYS);
-    WEOF
+pub unsafe extern "C" fn fgetwc(file: *mut File) -> u32 {
+    // SAFETY: the caller's stream.
+    unsafe { stdio::with(file, WEOF, |f| { let c = stdio::getc(f); if c == stdio::EOF { WEOF } else { c as u32 } }) }
 }
 
-/// `ungetwc`: see [`fgetwc`].
+/// `ungetwc`: a character with a byte of its own goes back as that byte.
+///
+/// # Safety
+/// `file` is null or a stream.
 #[unsafe(no_mangle)]
-pub extern "C" fn ungetwc(_c: u32, _file: *mut File) -> u32 {
-    set_errno(ENOSYS);
-    WEOF
+pub unsafe extern "C" fn ungetwc(c: u32, file: *mut File) -> u32 {
+    if c > 0xFF {
+        return WEOF;
+    }
+    // SAFETY: the caller's stream.
+    unsafe { stdio::with(file, WEOF, |f| if stdio::ungetc(c as i32, f) == stdio::EOF { WEOF } else { c }) }
 }
 
 /// The cells `_get_stream_buffer_pointers` hands out.
