@@ -3,15 +3,21 @@
 //! Every function works on IEEE doubles with the default rounding mode and
 //! returns the result with what went wrong ([`MathError`], which the C
 //! runtimes turn into `errno` and `_matherr` calls). Invalid operations
-//! return the processor's default NaN (sign set, quiet), as Windows does;
-//! NaN arguments come back unchanged (quieted).
+//! return the processor's default NaN (sign set, quiet) or +NaN, and NaN
+//! arguments come back quieted or unchanged, each function as the UCRT's
+//! does (the C99 functions mostly return even a signalling NaN unchanged;
+//! the two-argument ones differ in which NaN wins: see each function).
+//! The C99 additions are in `c99.rs`, `erf` and the gamma functions in
+//! `special.rs`, the float forms in `float.rs`.
 //!
-//! Accuracy: `sqrt`, `fmod`, the rounding functions, `frexp`, `ldexp` and
-//! `modf` are exact. The others carry about 70 bits through argument
+//! Accuracy: `sqrt`, `fmod`, `remainder`, `fma`, the rounding functions,
+//! `frexp`, `ldexp` and `modf` are exact. The others carry about 70 bits
+//! (more in `cbrt`, `erf` and the gamma functions) through argument
 //! reduction and evaluation ("double-double" arithmetic: a value as the sum
 //! of two doubles), so their results are the correctly rounded value except
 //! in rare near-halfway cases. `sinh`, `cosh` and `tanh` are built from
-//! `exp`/`expm1` and are within 2 units in the last place.
+//! `exp`/`expm1` and are within 2 units in the last place. The float
+//! forms round the double result.
 //!
 //! Methods: `exp` reduces by multiples of ln 2/64 with a 64-entry table of
 //! 2^(j/64); `log` by a 128-entry table of reciprocals; trigonometric
@@ -22,9 +28,18 @@
 #[allow(clippy::all)]
 mod tables;
 
+mod c99;
+mod float;
+mod special;
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests99;
 
+pub use c99::*;
+pub use float::*;
+pub use special::*;
 use tables::*;
 
 /// What a math function reports besides its value.
@@ -38,7 +53,9 @@ pub enum MathError {
     Pole,
     /// The result is too large (ERANGE, _OVERFLOW).
     Overflow,
-    /// The result is too small to represent normally (ERANGE, _UNDERFLOW).
+    /// The result is too small. The C89 functions (`exp`, `ldexp`, msvcrt's
+    /// `pow`) report it only to `_matherr` (_UNDERFLOW, errno untouched),
+    /// and only for a zero result; the C99 ones set ERANGE.
     Underflow,
 }
 
@@ -147,11 +164,12 @@ pub fn scalbn(x: f64, n: i32) -> f64 {
     x * pow2(n)
 }
 
-/// ldexp: x * 2^n, reporting overflow and underflow.
+/// ldexp: x * 2^n, reporting overflow and underflow to zero. A quiet NaN
+/// comes back unchanged; a signalling one quieted, as a domain error.
 pub fn ldexp(x: f64, n: i32) -> Out {
     let r = scalbn(x, n);
     if is_nan(x) {
-        return ok(quiet(x));
+        return if c99::is_snan(x) { (quiet(x), Domain) } else { ok(x) };
     }
     if r.is_infinite() && x.is_finite() {
         (r, Overflow)
@@ -185,8 +203,12 @@ pub fn ceil(x: f64) -> f64 {
     if t < x { t + 1.0 } else { t }
 }
 
-/// Rounds half away from zero.
+/// Rounds half away from zero. A NaN comes back unchanged (as from the
+/// UCRT, even a signalling one).
 pub fn round(x: f64) -> f64 {
+    if is_nan(x) {
+        return x;
+    }
     let t = trunc(x);
     if fabs_(x - t) >= 0.5 { t + copysign_(1.0, x) } else { t }
 }
@@ -288,12 +310,19 @@ fn sqrt_(x: f64) -> f64 {
 }
 
 /// fmod: x - n*y for the integer n that makes the result have x's sign and
-/// be smaller than y in magnitude. Exact.
+/// be smaller than y in magnitude. Exact. NaNs as msvcrt's: x's quieted,
+/// an infinite x is invalid even with a NaN y, then y's quieted.
 pub fn fmod(x: f64, y: f64) -> Out {
-    if is_nan(x) || is_nan(y) {
-        return ok(x + y);
+    if is_nan(x) {
+        return ok(quiet(x));
     }
-    if y == 0.0 || x.is_infinite() {
+    if x.is_infinite() {
+        return (INVALID, Domain);
+    }
+    if is_nan(y) {
+        return ok(quiet(y));
+    }
+    if y == 0.0 {
         return (INVALID, Domain);
     }
     if fabs_(x) < fabs_(y) || y.is_infinite() {
@@ -330,9 +359,13 @@ pub fn fmod(x: f64, y: f64) -> Out {
     ok(copysign_(scalbn(m as f64, e), x))
 }
 
-/// fmod as the UCRT returns it: an invalid operation gives +NaN, or a NaN
-/// with x's sign when x is infinite (msvcrt always gives the default NaN).
+/// fmod as the UCRT returns it: a NaN argument unchanged (y's first), an
+/// invalid operation +NaN, or a NaN with x's sign when x is infinite
+/// (msvcrt always gives the default NaN).
 pub fn fmod_ucrt(x: f64, y: f64) -> Out {
+    if is_nan(x) || is_nan(y) {
+        return ok(c99::nan_raw(y, x));
+    }
     match fmod(x, y) {
         (_, Domain) => (copysign_(f64::NAN, if x.is_infinite() { x } else { 1.0 }), Domain),
         r => r,
@@ -368,7 +401,7 @@ pub fn exp(x: f64) -> Out {
         return ok(quiet(x));
     }
     if x > EXP_MAX {
-        return (f64::INFINITY, Overflow);
+        return (f64::INFINITY, if x.is_infinite() { None } else { Overflow });
     }
     if x < EXP_MIN {
         return (0.0, if x == f64::NEG_INFINITY { None } else { Underflow });
@@ -378,13 +411,15 @@ pub fn exp(x: f64) -> Out {
     }
     let (k, h, l) = exp_core(x, 0.0);
     let r = scalbn(h + l, k);
-    (r, if r < pow2(-1022) { Underflow } else { None })
+    // Windows reports underflow (to `_matherr`) only for a zero result.
+    (r, if r == 0.0 { Underflow } else { None })
 }
 
-/// e^x - 1, accurate for small x.
+/// e^x - 1, accurate for small x. A NaN comes back unchanged (as from
+/// the UCRT, even a signalling one).
 pub fn expm1(x: f64) -> Out {
-    if is_nan(x) {
-        return ok(quiet(x));
+    if is_nan(x) || x == f64::INFINITY {
+        return ok(x);
     }
     if x > EXP_MAX {
         return (f64::INFINITY, Overflow);
@@ -495,13 +530,14 @@ pub fn log2(x: f64) -> Out {
     ok(p + pl)
 }
 
-/// ln(1 + x), accurate for small x.
+/// ln(1 + x), accurate for small x. As the UCRT's: a NaN comes back
+/// unchanged, and an argument below -1 gives +NaN.
 pub fn log1p(x: f64) -> Out {
     if is_nan(x) {
-        return ok(quiet(x));
+        return ok(x);
     }
     if x < -1.0 {
-        return (INVALID, Domain);
+        return (f64::NAN, Domain);
     }
     if x == -1.0 {
         return (f64::NEG_INFINITY, Pole);
@@ -529,13 +565,53 @@ fn int_kind(y: f64) -> Option<bool> {
     Some(fabs_(y) < 9007199254740992.0 && (y as i64) & 1 != 0)
 }
 
+/// x^y. NaNs as the UCRT's: a NaN x comes back quieted (with its sign
+/// cleared when y is an odd integer), except that a quiet NaN to the
+/// power 0 is 1; then y = 0 or x = 1 give 1, except that 1 to a
+/// signalling NaN is that NaN quieted; then a NaN y comes back quieted.
 pub fn pow(x: f64, y: f64) -> Out {
+    if is_nan(x) {
+        if y == 0.0 && !c99::is_snan(x) {
+            return ok(1.0);
+        }
+        let odd = y.is_finite() && int_kind(y) == Some(true);
+        return ok(if odd { fabs_(quiet(x)) } else { quiet(x) });
+    }
+    if y == 0.0 {
+        return ok(1.0);
+    }
+    if is_nan(y) {
+        return ok(if x == 1.0 && !c99::is_snan(y) { 1.0 } else { quiet(y) });
+    }
+    if x == 1.0 {
+        return ok(1.0);
+    }
+    pow_numbers(x, y, true)
+}
+
+/// msvcrt.dll's pow: y = 0 or x = 1 give 1 even with NaNs; otherwise the
+/// NaN argument comes back unchanged, a positive one first, x's first.
+pub fn pow_ms(x: f64, y: f64) -> Out {
     if y == 0.0 || x == 1.0 {
         return ok(1.0);
     }
     if is_nan(x) || is_nan(y) {
-        return ok(x + y);
+        let pos = |v: f64| is_nan(v) && v.to_bits() & SIGN == 0;
+        return ok(if pos(x) {
+            x
+        } else if pos(y) {
+            y
+        } else {
+            c99::nan_raw(x, y)
+        });
     }
+    pow_numbers(x, y, false)
+}
+
+/// pow for numbers (no NaNs), x != 1, y != 0. A zero result from finite
+/// arguments is an underflow, except that the UCRT (`ucrt`) does not
+/// report one when y ln|x| < -1024.
+fn pow_numbers(x: f64, y: f64, ucrt: bool) -> Out {
     let kind = if y.is_finite() { int_kind(y) } else { Some(false) };
     let odd = kind == Some(true);
     if x == 0.0 {
@@ -568,9 +644,10 @@ pub fn pow(x: f64, y: f64) -> Out {
     if a == 1.0 {
         return ok(sign);
     }
-    if fabs_(y) > 9.2e18 {
-        // |ln x| >= 2^-53, so |y ln x| > 1000: certainly out of range.
-        return if (a > 1.0) == (y > 0.0) { (sign * f64::INFINITY, Overflow) } else { (sign * 0.0, Underflow) };
+    let tiny = if ucrt { None } else { Underflow };
+    if fabs_(y) > pow2(900) {
+        // |ln x| >= 2^-53, so |y ln x| > 2^800: certainly out of range.
+        return if (a > 1.0) == (y > 0.0) { (sign * f64::INFINITY, Overflow) } else { (sign * 0.0, tiny) };
     }
     let (lh, ll) = log_dd(a);
     let (p, pe) = two_prod(y, lh);
@@ -579,13 +656,13 @@ pub fn pow(x: f64, y: f64) -> Out {
         return (sign * f64::INFINITY, Overflow);
     }
     if zh < EXP_MIN - 0.5 {
-        return (sign * 0.0, Underflow);
+        return (sign * 0.0, if zh < -1024.0 { tiny } else { Underflow });
     }
     let (k, h, l) = exp_core(zh, zl);
     let r = scalbn(h + l, k);
     if r.is_infinite() {
         (sign * r, Overflow)
-    } else if r < pow2(-1022) {
+    } else if r == 0.0 {
         (sign * r, Underflow)
     } else {
         ok(sign * r)
@@ -821,7 +898,7 @@ pub fn atan(x: f64) -> Out {
 
 pub fn atan2(y: f64, x: f64) -> Out {
     if is_nan(x) || is_nan(y) {
-        return ok(x + y);
+        return ok(c99::nan_of(x, y));
     }
     let left = x.to_bits() & SIGN != 0; // x < 0 or x = -0
     let (ay, ax) = (fabs_(y), fabs_(x));
@@ -858,8 +935,8 @@ pub fn atan2(y: f64, x: f64) -> Out {
             }
         }
     };
-    let r = copysign_(r, y);
-    (r, if r != 0.0 && fabs_(r) < pow2(-1022) { Underflow } else { None })
+    // A tiny result is not reported (as on Windows).
+    ok(copysign_(r, y))
 }
 
 /// sqrt(1 - x^2) for 0 <= x < 1, as a pair.
@@ -1043,7 +1120,7 @@ pub fn hypot(x: f64, y: f64) -> Out {
         return ok(f64::INFINITY);
     }
     if is_nan(x) || is_nan(y) {
-        return ok(x + y);
+        return ok(c99::nan_of(x, y));
     }
     let (a, b) = if fabs_(x) >= fabs_(y) { (fabs_(x), fabs_(y)) } else { (fabs_(y), fabs_(x)) };
     if b == 0.0 {
