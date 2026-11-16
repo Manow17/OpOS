@@ -21,6 +21,10 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_0011 => 38,                   // STATUS_END_OF_FILE -> ERROR_HANDLE_EOF
         0xC000_0017 => 8,                    // STATUS_NO_MEMORY -> ERROR_NOT_ENOUGH_MEMORY
         0xC000_009A => 1450,                 // STATUS_INSUFFICIENT_RESOURCES -> ERROR_NO_SYSTEM_RESOURCES
+        0xC000_0089 => 1812,                 // STATUS_RESOURCE_DATA_NOT_FOUND
+        0xC000_008A => 1813,                 // STATUS_RESOURCE_TYPE_NOT_FOUND
+        0xC000_008B => 1814,                 // STATUS_RESOURCE_NAME_NOT_FOUND
+        0xC000_0204 => 1815,                 // STATUS_RESOURCE_LANG_NOT_FOUND
         0xC000_0018 => 487,                  // STATUS_CONFLICTING_ADDRESSES -> ERROR_INVALID_ADDRESS
         0xC000_0022 => 5,                    // STATUS_ACCESS_DENIED
         0xC000_0023 => 122,                  // STATUS_BUFFER_TOO_SMALL -> ERROR_INSUFFICIENT_BUFFER
@@ -98,7 +102,7 @@ mod tests {
             0xC000_0142, 0xC000_000B, 0xC000_014C, 0xC000_014D, 0xC000_017C, 0xC000_0180, 0xC000_0181, 0x4000_0035,
             0xC000_0030, 0xC000_0046, 0xC000_0047, 0xC000_0120, 0xC000_013A, 0xC000_0235, 0xC000_004A, 0xC000_004B,
             0xC000_0129, 0xC000_00AB, 0xC000_00AC, 0xC000_00AD, 0xC000_00AE, 0xC000_00AF, 0xC000_00B0, 0xC000_00B2, 0xC000_00B3,
-            0xC000_00B4, 0xC000_00B5, 0xC000_00D9, 0xC000_0225,
+            0xC000_00B4, 0xC000_00B5, 0xC000_00D9, 0xC000_0225, 0xC000_0089, 0xC000_008A, 0xC000_008B, 0xC000_0204,
         ];
         let mut wrong = Vec::new();
         for &s in statuses {

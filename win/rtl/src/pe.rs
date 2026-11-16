@@ -10,6 +10,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub mod res;
+
 /// Why an image was rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeError {
@@ -23,6 +25,7 @@ pub type Result<T> = core::result::Result<T, PeError>;
 
 pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
+pub const DIR_RESOURCE: usize = 2;
 pub const DIR_EXCEPTION: usize = 3;
 pub const DIR_BASERELOC: usize = 5;
 pub const DIR_TLS: usize = 9;
@@ -178,6 +181,30 @@ pub fn section(d: &[u8], h: &Headers, i: usize) -> Result<Section> {
         raw_offset: u32_at(d, s + 20)?,
         characteristics: u32_at(d, s + 36)?,
     })
+}
+
+/// Where `len` bytes at `rva` lie in the file `d` (an image read as plain
+/// data, as LoadLibraryEx's LOAD_LIBRARY_AS_DATAFILE gives it): in the
+/// headers, or in one section's raw data. None if they are not all in
+/// the file.
+pub fn rva_to_offset(d: &[u8], h: &Headers, rva: u32, len: u32) -> Option<u32> {
+    let end = rva.checked_add(len)?;
+    let inside = |off: u32| off.checked_add(len).is_some_and(|e| e as usize <= d.len()).then_some(off);
+    if end <= h.size_of_headers {
+        return inside(rva);
+    }
+    for i in 0..h.sections {
+        let s = section(d, h, i).ok()?;
+        if rva >= s.rva && rva - s.rva < s.span() {
+            let at = rva - s.rva;
+            // The part of the section that has file data.
+            if at.checked_add(len)? > s.raw_size {
+                return None;
+            }
+            return inside(s.raw_offset.checked_add(at)?);
+        }
+    }
+    None
 }
 
 /// A laid-out image (headers and sections at their RVAs).
