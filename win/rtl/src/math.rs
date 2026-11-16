@@ -590,7 +590,8 @@ pub fn pow(x: f64, y: f64) -> Out {
 }
 
 /// msvcrt.dll's pow: y = 0 or x = 1 give 1 even with NaNs; otherwise the
-/// NaN argument comes back unchanged, a positive one first, x's first.
+/// NaN argument comes back unchanged, a positive one first, x's first
+/// unless it is the default NaN.
 pub fn pow_ms(x: f64, y: f64) -> Out {
     if y == 0.0 || x == 1.0 {
         return ok(1.0);
@@ -599,7 +600,7 @@ pub fn pow_ms(x: f64, y: f64) -> Out {
         let pos = |v: f64| is_nan(v) && v.to_bits() & SIGN == 0;
         return ok(if pos(x) {
             x
-        } else if pos(y) {
+        } else if pos(y) || (is_nan(y) && x.to_bits() == INVALID.to_bits()) {
             y
         } else {
             c99::nan_raw(x, y)
@@ -615,7 +616,10 @@ fn pow_numbers(x: f64, y: f64, ucrt: bool) -> Out {
     let kind = if y.is_finite() { int_kind(y) } else { Some(false) };
     let odd = kind == Some(true);
     if x == 0.0 {
-        return if y < 0.0 {
+        // 0^-inf: the UCRT reports no pole (msvcrt does).
+        return if y == f64::NEG_INFINITY && ucrt {
+            ok(f64::INFINITY)
+        } else if y < 0.0 {
             (if odd { copysign_(f64::INFINITY, x) } else { f64::INFINITY }, Pole)
         } else {
             ok(if odd { x } else { 0.0 })

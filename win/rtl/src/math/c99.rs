@@ -311,12 +311,13 @@ pub(super) fn remquo_with(x: f64, y: f64, half: Option<f64>) -> (f64, i32, MathE
 }
 
 /// The UCRT's `remainder`, whose NaN handling differs from `remquo`'s: an
-/// infinite x is a domain error whatever y is; if either argument is a
+/// infinite x is a domain error whatever y is (a NaN with x's sign); if
+/// either argument is a
 /// signalling NaN, the result is y's bits with 0x7FF0000000000001 set, a
 /// domain error; otherwise a quiet NaN comes back unchanged, y's first.
 pub fn remainder(x: f64, y: f64) -> Out {
     if x.is_infinite() {
-        return (f64::NAN, Domain);
+        return (copysign_(f64::NAN, x), Domain);
     }
     if is_snan(x) || is_snan(y) {
         return (f64::from_bits(y.to_bits() | 0x7FF0_0000_0000_0001), Domain);
@@ -444,14 +445,19 @@ pub fn nextafter(x: f64, y: f64) -> Out {
 }
 
 /// msvcrt.dll's `_nextafter`: equal bits come back as they are, other NaNs
-/// quieted (its C runtime reports them as domain errors); a result that
-/// is subnormal or zero is reported to `_matherr` only (Underflow).
+/// quieted (its C runtime reports them as domain errors), and a zero x
+/// steps to the smallest subnormal toward y, negative unless y > 0 (so
+/// even toward the other zero); a result that is subnormal or zero is
+/// reported to `_matherr` only (Underflow).
 pub fn nextafter_ms(x: f64, y: f64) -> Out {
     if x.to_bits() == y.to_bits() {
         return ok(y);
     }
     if is_nan(x) || is_nan(y) {
         return ok(nan_of(x, y));
+    }
+    if x == 0.0 {
+        return (f64::from_bits(if y > 0.0 { 1 } else { SIGN | 1 }), Underflow);
     }
     nextafter(x, y)
 }

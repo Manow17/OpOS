@@ -286,7 +286,9 @@ fn special2(rep: &mut Report, dll: &str, name: &str, ours: impl Fn(f64, f64) -> 
         for &y in xs {
             // SAFETY: a plain math function.
             let (t, te) = with_errno(dll, || unsafe { h(x, y) });
-            let (o, oe) = msvcrt_nan(dll, name, x.is_nan() || y.is_nan(), ours(x, y));
+            // msvcrt's _nextafter returns equal bits before looking at NaNs.
+            let nan_arg = (x.is_nan() || y.is_nan()) && !(name == "_nextafter" && x.to_bits() == y.to_bits());
+            let (o, oe) = msvcrt_nan(dll, name, nan_arg, ours(x, y));
             let oe = errno_for(dll, name, oe);
             if !same(name, t, te, o, oe) {
                 rep.add(name, format!("{dll} {name}({x:e} {:#x}, {y:e} {:#x}): Windows {t:e} {:#018x} errno {te}, ours {o:e} {:#018x} errno {oe}", x.to_bits(), y.to_bits(), t.to_bits(), o.to_bits()));
@@ -327,12 +329,14 @@ fn special2f(rep: &mut Report, dll: &str, name: &str, ours: impl Fn(f32, f32) ->
 fn few_doubles() -> Vec<f64> {
     let mut v: Vec<f64> = special_doubles().into_iter().step_by(3).collect();
     v.extend([d(0x7FF0_0000_0000_0001), d(0xFFF4_0000_0000_0000), d(0x7FF8_0000_0000_0000), d(0xFFF8_0000_0000_5678), 1.5, -2.5, 3.0, 7.0, 0.3]);
+    v.extend([0.0, -0.0, 1.0, -1.0, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX, d(1), d(0x8000_0000_0000_0001), f64::MIN_POSITIVE, -0.5, 2.0, d(0xFFF8_0000_0000_0000)]);
     v
 }
 
 fn few_floats() -> Vec<f32> {
     let mut v: Vec<f32> = special_floats().into_iter().step_by(2).collect();
     v.extend([f32::from_bits(0x7F80_0001), f32::from_bits(0xFF80_1000), f32::from_bits(0x7FC0_0000), f32::from_bits(0xFFC0_1234), 1.5, -2.5, 3.0, 7.0, 0.3]);
+    v.extend([0.0f32, -0.0, 1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, -f32::MAX, f32::from_bits(1), f32::from_bits(0x8000_0001), f32::MIN_POSITIVE, -0.5, 2.0, f32::from_bits(0xFFC0_0000)]);
     v
 }
 
@@ -964,6 +968,7 @@ fn msvcrt_extras_match() {
     for (name, f) in [("sqrtf", sqrtf as fn(f32) -> OutF), ("expf", expf), ("logf", logf), ("sinf", sinf), ("atanf", atanf)] {
         special1f(&mut rep, m, name, f, &fs);
     }
+    special2(&mut rep, m, "_nextafter", nextafter_ms, &few_doubles());
     rep.finish("msvcrt extras");
 }
 
@@ -1061,9 +1066,27 @@ fn dump_matherr() {
             let (r, e) = with_errno(dll, || unsafe { ldx(1.0, n) });
             println!("{dll} ldexp(1, {n}) = {r:e} errno {e}: {:?}", SEEN.with(|s| s.borrow().clone()));
         }
-        let fs: &[(&str, f32)] = &[("expf", -200.0), ("expf", 200.0), ("logf", 0.0), ("logf", -1.0), ("sinhf", 200.0), ("sqrtf", -1.0), ("tgammaf", -88.8), ("lgammaf", 0.0), ("erfcf", 20.0)];
+        let fs: &[(&str, f32)] = &[
+            ("expf", -200.0),
+            ("expf", 200.0),
+            ("logf", 0.0),
+            ("logf", -1.0),
+            ("sinhf", 200.0),
+            ("sqrtf", -1.0),
+            ("tgammaf", -88.8),
+            ("lgammaf", 0.0),
+            ("erfcf", 20.0),
+            ("log2f", 0.0),
+            ("expm1f", 200.0),
+            ("log10f", -1.0),
+            ("acosf", 2.0),
+            ("_logbf", 0.0),
+            ("sinf", f32::INFINITY),
+            ("sinf", f32::NAN),
+            ("coshf", 200.0),
+        ];
         for &(n, x) in fs {
-            if dll == "msvcrt.dll" && !["expf", "logf", "sinhf", "sqrtf"].contains(&n) {
+            if dll == "msvcrt.dll" && !["expf", "logf", "sinhf", "sqrtf", "log10f", "acosf", "_logbf", "sinf", "coshf"].contains(&n) {
                 continue;
             }
             let f: H1f = func(dll, n);
@@ -1071,6 +1094,33 @@ fn dump_matherr() {
             // SAFETY: a plain math function.
             let (r, e) = with_errno(dll, || unsafe { f(x) });
             println!("{dll} {n}({x:e}) = {r:e} errno {e}: {:?}", SEEN.with(|s| s.borrow().clone()));
+        }
+        let fs2: &[(&str, f32, f32)] = &[("powf", 10.0, 50.0), ("powf", -2.0, 0.5), ("atan2f", f32::NAN, 1.0), ("fmodf", 1.0, 0.0), ("_hypotf", 3e38, 3e38), ("remainderf", 1.0, 0.0), ("_nextafterf", 0.0, 1.0)];
+        for &(n, x, y) in fs2 {
+            if dll == "msvcrt.dll" && !["powf", "atan2f", "fmodf", "_hypotf", "_nextafterf"].contains(&n) {
+                continue;
+            }
+            let f: H2f = func(dll, n);
+            SEEN.with(|s| s.borrow_mut().clear());
+            // SAFETY: a plain math function.
+            let (r, e) = with_errno(dll, || unsafe { f(x, y) });
+            println!("{dll} {n}({x:e}, {y:e}) = {r:e} errno {e}: {:?}", SEEN.with(|s| s.borrow().clone()));
+        }
+        if dll == "ucrtbase.dll" {
+            for &(n, x, y) in &[("remainderl", 1.0, 0.0), ("hypot", 1e308, 1e308), ("_hypot", 1.7e308, 1.7e308), ("hypot", 1.7e308, 1.7e308)] {
+                let f: H2 = func(dll, n);
+                SEEN.with(|s| s.borrow_mut().clear());
+                // SAFETY: a plain math function.
+                let (r, e) = with_errno(dll, || unsafe { f(x, y) });
+                println!("{dll} {n}({x:e}, {y:e}) = {r:e} errno {e}: {:?}", SEEN.with(|s| s.borrow().clone()));
+            }
+            for &(n, x) in &[("log2l", 0.0), ("expm1l", 1000.0), ("exp2", 2000.0), ("acosh", 0.0)] {
+                let f: H1 = func(dll, n);
+                SEEN.with(|s| s.borrow_mut().clear());
+                // SAFETY: a plain math function.
+                let (r, e) = with_errno(dll, || unsafe { f(x) });
+                println!("{dll} {n}({x:e}) = {r:e} errno {e}: {:?}", SEEN.with(|s| s.borrow().clone()));
+            }
         }
     }
 }

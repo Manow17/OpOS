@@ -131,14 +131,24 @@ pub fn cbrtf(x: f32) -> f32 {
     if x.is_nan() { x } else { cbrt(f64::from(x)) as f32 }
 }
 
-/// powf: NaNs as [`pow`]'s, except that a NaN x keeps its sign, but for a
-/// signalling NaN to the power 0, which comes back quieted and positive.
+/// powf: NaNs as [`pow`]'s, except that a NaN x keeps its sign (but for a
+/// signalling NaN to the power 0, which comes back quieted and positive),
+/// of two NaNs x's wins unless it is the default NaN, and 1 to a
+/// signalling NaN is 1.5.
 pub fn powf(x: f32, y: f32) -> OutF {
+    if x.is_nan() && y.is_nan() {
+        // Two NaNs: x's, unless x is the default NaN.
+        return (quietf(if x.to_bits() == INVALID_F.to_bits() { y } else { x }), None);
+    }
     if x.is_nan() {
         if y == 0.0 {
             return if x.to_bits() & 0x0040_0000 != 0 { (1.0, None) } else { (f32::from_bits(quietf(x).to_bits() & 0x7FFF_FFFF), None) };
         }
         return (quietf(x), None);
+    }
+    if x == 1.0 && y.is_nan() && y.to_bits() & 0x0040_0000 == 0 {
+        // What the UCRT returns for 1 to a signalling NaN.
+        return (1.5, None);
     }
     if x.is_nan() || y.is_nan() {
         return (shorten(pow(widen(x), widen(y)).0), None);

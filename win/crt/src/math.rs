@@ -67,8 +67,12 @@ fn report(name: &'static [u8], a: f64, b: f64, (v, e): m::Out) -> f64 {
     v
 }
 
-/// [`report`] for a float function.
+/// [`report`] for a float function (a result without error is returned
+/// as it is: widening would quiet a signalling NaN).
 fn reportf(name: &'static [u8], a: f32, b: f32, (v, e): OutF) -> f32 {
+    if e == MathError::None {
+        return v;
+    }
     report(name, f64::from(a), f64::from(b), (f64::from(v), e)) as f32
 }
 
@@ -83,7 +87,8 @@ fn direct((v, e): m::Out) -> f64 {
 }
 
 fn directf((v, e): OutF) -> f32 {
-    direct((f64::from(v), e)) as f32
+    direct((0.0, e));
+    v
 }
 
 /// msvcrt.dll's rule: a NaN argument that gives a NaN result is a domain
@@ -547,7 +552,9 @@ pub extern "C" fn _nextafter(x: f64, y: f64) -> f64 {
     if state::ucrt() {
         nextafter(x, y)
     } else {
-        report(b"_nextafter\0", x, y, msvcrt_nan(x.is_nan() || y.is_nan(), m::nextafter_ms(x, y)))
+        // Equal bits come back before NaNs are looked at.
+        let nan_arg = (x.is_nan() || y.is_nan()) && x.to_bits() != y.to_bits();
+        report(b"_nextafter\0", x, y, msvcrt_nan(nan_arg, m::nextafter_ms(x, y)))
     }
 }
 
@@ -566,8 +573,15 @@ pub extern "C" fn _nextafterf(x: f32, y: f32) -> f32 {
     if state::ucrt() {
         nextafterf(x, y)
     } else {
-        let r = if x.to_bits() == y.to_bits() { (y, MathError::None) } else { m::nextafterf(x, y) };
-        reportf(b"_nextafterf\0", x, y, msvcrt_nanf(x.is_nan() || y.is_nan(), r))
+        let r = if x.to_bits() == y.to_bits() {
+            (y, MathError::None)
+        } else if x == 0.0 && !y.is_nan() {
+            (f32::from_bits(if y > 0.0 { 1 } else { 0x8000_0001 }), MathError::Underflow)
+        } else {
+            m::nextafterf(x, y)
+        };
+        let nan_arg = (x.is_nan() || y.is_nan()) && x.to_bits() != y.to_bits();
+        reportf(b"_nextafterf\0", x, y, msvcrt_nanf(nan_arg, r))
     }
 }
 
