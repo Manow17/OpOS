@@ -67,6 +67,16 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_004A => 156,                  // STATUS_SUSPEND_COUNT_EXCEEDED -> ERROR_SIGNAL_REFUSED
         0xC000_004B => 5,                    // STATUS_THREAD_IS_TERMINATING -> ERROR_ACCESS_DENIED
         0xC000_0129 => 565,                  // STATUS_TOO_MANY_THREADS -> ERROR_TOO_MANY_THREADS
+        0xC000_00AB | 0xC000_00AC | 0xC000_00AE => 231, // pipe instance / pipe not available, pipe busy -> ERROR_PIPE_BUSY
+        0xC000_00AD => 230,                  // STATUS_INVALID_PIPE_STATE -> ERROR_BAD_PIPE
+        0xC000_00AF => 1,                    // STATUS_ILLEGAL_FUNCTION -> ERROR_INVALID_FUNCTION
+        0xC000_00B0 => 233,                  // STATUS_PIPE_DISCONNECTED -> ERROR_PIPE_NOT_CONNECTED
+        0xC000_00B2 => 535,                  // STATUS_PIPE_CONNECTED -> ERROR_PIPE_CONNECTED
+        0xC000_00B3 => 536,                  // STATUS_PIPE_LISTENING -> ERROR_PIPE_LISTENING
+        0xC000_00B4 => 230,                  // STATUS_INVALID_READ_MODE -> ERROR_BAD_PIPE
+        0xC000_00B5 => 121,                  // STATUS_IO_TIMEOUT -> ERROR_SEM_TIMEOUT
+        0xC000_00D9 => 232,                  // STATUS_PIPE_EMPTY -> ERROR_NO_DATA
+        0xC000_0225 => 1168,                 // STATUS_NOT_FOUND -> ERROR_NOT_FOUND
         _ => 317,                            // ERROR_MR_MID_NOT_FOUND: no mapping
     }
 }
@@ -87,7 +97,8 @@ mod tests {
             0xC000_0106, 0xC000_0121, 0xC000_012D, 0xC000_0135, 0xC000_0138, 0xC000_0139, 0xC000_014B, 0xC000_00B1,
             0xC000_0142, 0xC000_000B, 0xC000_014C, 0xC000_014D, 0xC000_017C, 0xC000_0180, 0xC000_0181, 0x4000_0035,
             0xC000_0030, 0xC000_0046, 0xC000_0047, 0xC000_0120, 0xC000_013A, 0xC000_0235, 0xC000_004A, 0xC000_004B,
-            0xC000_0129,
+            0xC000_0129, 0xC000_00AB, 0xC000_00AC, 0xC000_00AD, 0xC000_00AE, 0xC000_00AF, 0xC000_00B0, 0xC000_00B2, 0xC000_00B3,
+            0xC000_00B4, 0xC000_00B5, 0xC000_00D9, 0xC000_0225,
         ];
         let mut wrong = Vec::new();
         for &s in statuses {
