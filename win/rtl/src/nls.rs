@@ -329,8 +329,12 @@ fn is_punctuation(c: u16) -> bool {
         | 0xFF01..=0xFF0F | 0xFF1A..=0xFF20 | 0xFF3B..=0xFF40 | 0xFF5B..=0xFF65)
 }
 
-/// Simple (one to one) upper case.
+/// Simple (one to one) upper case. Windows leaves the dotless i and the
+/// long s as they are (their upper case would be ASCII).
 pub fn upper(c: u16) -> u16 {
+    if c == 0x131 || c == 0x17F {
+        return c;
+    }
     let Some(ch) = char::from_u32(u32::from(c)) else { return c };
     let mut it = ch.to_uppercase();
     match (it.next(), it.next()) {

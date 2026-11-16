@@ -100,6 +100,18 @@ fn weight(c: u16, table: Table) -> W {
     W::One([0x10 + (c >> 8).min(0xEF) as u8, (c as u8).max(2), 0x02, case])
 }
 
+/// Windows's best fit for a Latin letter with a diacritic that a code page
+/// does not have: the plain letter (`Ā` gives `A`). Derived from the sort
+/// weights: the ASCII letter with the same primary weight and case.
+pub fn base_letter(c: u16) -> Option<u8> {
+    let W::One([0x0E, w, d, case]) = weight(c, Table::Default) else { return None };
+    if d == 0x02 {
+        return None;
+    }
+    let base = (b'a'..=b'z').find(|&l| matches!(weight(u16::from(l), Table::Default), W::One([0x0E, x, _, _]) if x == w))?;
+    Some(if case & 0x10 != 0 { base.to_ascii_uppercase() } else { base })
+}
+
 /// Appends the sort key of `s` to `out`.
 pub fn sort_key(s: &[u16], table: Table, flags: Flags, out: &mut Vec<u8>) {
     let mut diac = Vec::new();

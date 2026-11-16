@@ -515,17 +515,20 @@ pub fn composite(s: &[u16]) -> Option<[Option<&[u16]>; 6]> {
 }
 
 /// The narrow form of `s` in code page `cp` (the runtimes convert with
-/// Windows's best fit: U+202F, the narrow no-break space, becomes 0xA0 in
-/// 1252); characters without one become `?`.
+/// Windows's best fit: U+202F, the narrow no-break space, becomes the code
+/// page's no-break space); characters without one become `?`.
 pub fn narrow(s: &str, cp: u32) -> Vec<u8> {
-    s.encode_utf16()
-        .map(|c| {
-            nls::wide_to_sb(cp, c).unwrap_or(match (cp, c) {
-                (1252 | 28591, 0x202F) => 0xA0,
-                _ => b'?',
-            })
-        })
-        .collect()
+    s.encode_utf16().map(|c| best_fit(cp, c).unwrap_or(b'?')).collect()
+}
+
+/// The byte of `c` in single-byte code page `cp`, with Windows's best fit
+/// where the code page has none: a Latin letter loses its diacritic, the
+/// narrow no-break space is the no-break space.
+pub fn best_fit(cp: u32, c: u16) -> Option<u8> {
+    nls::wide_to_sb(cp, c).or_else(|| match c {
+        0x202F => nls::wide_to_sb(cp, 0xA0),
+        _ => nls::collate::base_letter(c),
+    })
 }
 
 /// The `_pctype` entries of code page `cp` (bytes 0-255): the
@@ -545,7 +548,7 @@ pub fn case_map(cp: u32, upper: bool) -> [u8; 256] {
     for (b, e) in m.iter_mut().enumerate() {
         let w = nls::sb_to_wide(cp, b as u8);
         let x = if upper { nls::upper(w) } else { nls::lower(w) };
-        *e = if x != w { nls::wide_to_sb(cp, x).unwrap_or(b as u8) } else { b as u8 };
+        *e = if x != w { best_fit(cp, x).unwrap_or(b as u8) } else { b as u8 };
     }
     m
 }
