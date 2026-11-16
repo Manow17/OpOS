@@ -160,6 +160,36 @@ static void compare_strings(void)
     }
 }
 
+/* Linguistic order: hyphens weigh little in word sort and as symbols in
+   string sort, accents after letters, Swedish and Spanish letters of their
+   own, French accents from the end; and the sort keys themselves. */
+static void linguistic(void)
+{
+    static const wchar_t *pairs[][2] = {{L"co-op", L"coop"}, {L"co-op", L"co op"}, {L"a-b", L"aa"}, {L"\x00e4", L"b"}, {L"\x00e4", L"z"},
+                                        {L"\x00f1", L"o"}, {L"c\x00f4te", L"cot\x00e9"}, {L"\x00e6", L"ae"}, {L"\x00df", L"ss"},
+                                        {L"A", L"a"}, {L"\x00c9", L"e"}, {L"\x0101", L"b"}};
+    static const wchar_t *locs[] = {L"en-US", L"sv-SE", L"es-ES", L"fr-FR"};
+    for (int i = 0; i < 12; i++) {
+        printf("linguistic %d:", i);
+        for (int l = 0; l < 4; l++) {
+            int w = CompareStringEx(locs[l], 0, pairs[i][0], -1, pairs[i][1], -1, NULL, NULL, 0);
+            int s = CompareStringEx(locs[l], SORT_STRINGSORT, pairs[i][0], -1, pairs[i][1], -1, NULL, NULL, 0);
+            int c = CompareStringEx(locs[l], NORM_IGNORECASE | NORM_IGNORENONSPACE, pairs[i][0], -1, pairs[i][1], -1, NULL, NULL, 0);
+            printf(" %d%d%d", w, s, c);
+        }
+        printf("\n");
+    }
+    static const wchar_t *keys[] = {L"co-op", L"\x00c9t\x00e9", L"Stra\x00df" L"e", L"'a"};
+    for (int i = 0; i < 4; i++) {
+        BYTE k[64];
+        int n = LCMapStringEx(L"fr-FR", LCMAP_SORTKEY, keys[i], -1, (LPWSTR)k, sizeof k, NULL, NULL, 0);
+        printf("sort key %d:", i);
+        for (int j = 0; j < n; j++)
+            printf(" %02X", k[j]);
+        printf("\n");
+    }
+}
+
 /* CreateProcessW with a command line of `total` characters (this program,
    then "child cmdlen" and padding): whether it starts, and the length of
    the command line the child sees. */
@@ -257,6 +287,7 @@ int main(int argc, char **argv)
     environment_and_directory();
     DeleteFileA("opos_edges_file.txt");
     compare_strings();
+    linguistic();
     long_command_line(1000);
     long_command_line(32766);
     long_command_line(32767);

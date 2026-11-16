@@ -1,14 +1,15 @@
 //! Code pages and locales (the Win32 NLS API) on `opos_rtl::nls`.
 //!
-//! OpOS has one locale, English (United States), LCID 0x0409, with the
-//! ANSI code page 1252 and the OEM code page 437, as a US-English Windows.
-//! String comparison and sort keys order by case-folded code points, then
-//! by case (lower before upper, as Windows does); Windows's full
-//! linguistic tables (which, for example, weigh hyphens lightly) are not
-//! reproduced.
+//! The user's and system's locale is English (United States), LCID 0x0409,
+//! with the ANSI code page 1252 and the OEM code page 437, as a US-English
+//! Windows; the locale queries answer for it. String comparison and sort
+//! keys are Windows's (`opos_rtl::nls::collate`: weights measured for
+//! Latin-1, Latin Extended-A and code page 1252), with the French, Spanish
+//! and Swedish orders for those locales' LCIDs and names.
 
 use crate::error::SetLastError;
 use alloc::vec::Vec;
+use opos_rtl::nls::collate::{self, Flags, Table};
 use opos_rtl::nls::{self as N, NlsError};
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -362,33 +363,58 @@ const SORT_STRINGSORT: u32 = 0x1000;
 const SORT_DIGITSASNUMBERS: u32 = 0x8;
 const NORM_LINGUISTIC_CASING: u32 = 0x0800_0000;
 
-/// The sort key of `s`: primary weights (case-folded code units, symbols
-/// dropped under NORM_IGNORESYMBOLS), then case weights, as two runs
-/// separated by 0x01 and ended by 0x00, the shape of a Windows sort key.
-/// Every weight byte is 2 or more, so that a string sorts before the
-/// strings it is a prefix of (the separator is smaller than any weight).
-fn sort_key(s: &[u16], flags: u32) -> Vec<u8> {
-    let keep = |c: &u16| flags & NORM_IGNORESYMBOLS == 0 || N::ctype1(*c) & (N::C1_PUNCT | N::C1_SPACE) == 0;
-    let mut k = Vec::new();
-    for c in s.iter().filter(|c| keep(c)) {
-        // 16 bits as 2 + 7 + 7, each part offset by 2.
-        let w = N::upper(*c);
-        k.extend_from_slice(&[(w >> 14) as u8 + 2, ((w >> 7) & 0x7F) as u8 + 2, (w & 0x7F) as u8 + 2]);
+/// The sort table of a locale (LCID; 0 and the default LCIDs are the
+/// user's, English).
+fn table_of_lcid(lcid: u32) -> Table {
+    opos_rtl::locale::by_lcid(lcid).map_or(Table::Default, |l| l.table)
+}
+
+/// The sort table of a locale name (null or empty: the user's).
+///
+/// # Safety
+/// `name` is null or a NUL-terminated string.
+unsafe fn table_of_name(name: *const u16) -> Table {
+    if name.is_null() {
+        return Table::Default;
     }
-    k.push(1);
-    if flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) == 0 {
-        for c in s.iter().filter(|c| keep(c)) {
-            // Lower case sorts before upper case.
-            k.push(if N::lower(*c) != *c { 0x13 } else { 0x02 });
+    let mut n = 0;
+    // SAFETY: the caller's string.
+    while unsafe { *name.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: as above.
+    let s = unsafe { core::slice::from_raw_parts(name, n) };
+    opos_rtl::locale::by_name(s).map_or(Table::Default, |l| l.table)
+}
+
+/// The sort key of `s` (Windows's layout: primary, diacritic, case and
+/// special weights; see `opos_rtl::nls::collate`). NORM_IGNORENONSPACE
+/// leaves the diacritic weights out.
+fn sort_key(s: &[u16], flags: u32, table: Table) -> Vec<u8> {
+    let f = Flags { string_sort: flags & SORT_STRINGSORT != 0, ignore_case: flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) != 0 };
+    let mut k = Vec::new();
+    collate::sort_key(s, table, f, &mut k);
+    if flags & NORM_IGNORENONSPACE != 0 {
+        if let Some(p) = k.iter().position(|&b| b == 1) {
+            if let Some(q) = k[p + 1..].iter().position(|&b| b == 1) {
+                k.drain(p + 1..p + 1 + q);
+            }
         }
     }
-    k.push(1);
-    k.push(0);
     k
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn LCMapStringW(_lcid: u32, flags: u32, src: *const u16, len: i32, dst: *mut u16, size: i32) -> i32 {
+pub unsafe extern "system" fn LCMapStringW(lcid: u32, flags: u32, src: *const u16, len: i32, dst: *mut u16, size: i32) -> i32 {
+    // SAFETY: forwarded.
+    unsafe { map_string(table_of_lcid(lcid), flags, src, len, dst, size) }
+}
+
+/// LCMapString with the locale's sort table.
+///
+/// # Safety
+/// As for `LCMapStringW`.
+unsafe fn map_string(table: Table, flags: u32, src: *const u16, len: i32, dst: *mut u16, size: i32) -> i32 {
     // SAFETY: the caller's input.
     let Some(src) = (unsafe { input(src, len) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
@@ -399,7 +425,9 @@ pub unsafe extern "system" fn LCMapStringW(_lcid: u32, flags: u32, src: *const u
         return 0;
     }
     if flags & LCMAP_SORTKEY != 0 {
-        let k = sort_key(src, flags);
+        // The terminator of a -1 length is not part of the string.
+        let src = if len == -1 { &src[..src.len().saturating_sub(1)] } else { src };
+        let k = sort_key(src, flags, table);
         if size == 0 {
             return k.len() as i32;
         }
@@ -441,9 +469,9 @@ pub unsafe extern "system" fn LCMapStringW(_lcid: u32, flags: u32, src: *const u
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn LCMapStringEx(_name: *const u16, flags: u32, src: *const u16, len: i32, dst: *mut u16, size: i32, _v: usize, _r: usize, _s: usize) -> i32 {
+pub unsafe extern "system" fn LCMapStringEx(name: *const u16, flags: u32, src: *const u16, len: i32, dst: *mut u16, size: i32, _v: usize, _r: usize, _s: usize) -> i32 {
     // SAFETY: forwarded.
-    unsafe { LCMapStringW(0x0409, flags, src, len, dst, size) }
+    unsafe { map_string(table_of_name(name), flags, src, len, dst, size) }
 }
 
 #[unsafe(no_mangle)]
@@ -481,7 +509,7 @@ const CSTR_LESS_THAN: i32 = 1;
 const CSTR_EQUAL: i32 = 2;
 const CSTR_GREATER_THAN: i32 = 3;
 
-fn compare(a: &[u16], b: &[u16], flags: u32) -> i32 {
+fn compare(a: &[u16], b: &[u16], flags: u32, table: Table) -> i32 {
     let strip = |s: &[u16]| -> Vec<u16> {
         let mut v: Vec<u16> = s.iter().copied().filter(|&c| c != 0 || flags & 0 != 0).collect();
         while v.last() == Some(&0) {
@@ -493,8 +521,8 @@ fn compare(a: &[u16], b: &[u16], flags: u32) -> i32 {
         v
     };
     let (a, b) = (strip(a), strip(b));
-    let ka = sort_key(&a, flags);
-    let kb = sort_key(&b, flags);
+    let ka = sort_key(&a, flags, table);
+    let kb = sort_key(&b, flags, table);
     match ka.cmp(&kb) {
         core::cmp::Ordering::Less => CSTR_LESS_THAN,
         core::cmp::Ordering::Equal => CSTR_EQUAL,
@@ -503,7 +531,16 @@ fn compare(a: &[u16], b: &[u16], flags: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn CompareStringW(_lcid: u32, flags: u32, a: *const u16, la: i32, b: *const u16, lb: i32) -> i32 {
+pub unsafe extern "system" fn CompareStringW(lcid: u32, flags: u32, a: *const u16, la: i32, b: *const u16, lb: i32) -> i32 {
+    // SAFETY: forwarded.
+    unsafe { compare_strings(table_of_lcid(lcid), flags, a, la, b, lb) }
+}
+
+/// CompareString with the locale's sort table.
+///
+/// # Safety
+/// As for `CompareStringW`.
+unsafe fn compare_strings(table: Table, flags: u32, a: *const u16, la: i32, b: *const u16, lb: i32) -> i32 {
     let known = NORM_IGNORECASE | NORM_IGNORENONSPACE | NORM_IGNORESYMBOLS | LINGUISTIC_IGNORECASE | NORM_IGNOREKANATYPE | NORM_IGNOREWIDTH | SORT_STRINGSORT | SORT_DIGITSASNUMBERS | NORM_LINGUISTIC_CASING | 0x2 | 0x8;
     if flags & !known != 0 {
         SetLastError(ERROR_INVALID_FLAGS);
@@ -514,13 +551,13 @@ pub unsafe extern "system" fn CompareStringW(_lcid: u32, flags: u32, a: *const u
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    compare(a, b, flags)
+    compare(a, b, flags, table)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn CompareStringEx(_name: *const u16, flags: u32, a: *const u16, la: i32, b: *const u16, lb: i32, _v: usize, _r: usize, _p: usize) -> i32 {
+pub unsafe extern "system" fn CompareStringEx(name: *const u16, flags: u32, a: *const u16, la: i32, b: *const u16, lb: i32, _v: usize, _r: usize, _p: usize) -> i32 {
     // SAFETY: forwarded.
-    unsafe { CompareStringW(0x0409, flags, a, la, b, lb) }
+    unsafe { compare_strings(table_of_name(name), flags, a, la, b, lb) }
 }
 
 #[unsafe(no_mangle)]
