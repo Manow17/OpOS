@@ -1,6 +1,6 @@
 //! The dispatcher: signal state and waits for every waitable kernel object
 //! (events, mutants, semaphores, timers, processes, threads, console
-//! input).
+//! input, completion ports; file objects wait through their events).
 //!
 //! All signal state lives under one lock, so a wait for several objects
 //! sees and takes them in one step: a wait-all is atomic. As on NT, the
@@ -115,6 +115,9 @@ pub enum Waitable {
     Thread(Arc<Thread>),
     /// Signaled while the console has input events queued.
     ConsoleInput(Arc<crate::wincon::Console>),
+    /// An I/O completion port: signaled while packets are queued (a wait
+    /// takes none).
+    Port(Arc<crate::io::Port>),
 }
 
 impl Waitable {
@@ -127,6 +130,7 @@ impl Waitable {
             Waitable::Process(p) => &p.signal,
             Waitable::Thread(t) => &t.dispatch.header,
             Waitable::ConsoleInput(c) => &c.input_signal,
+            Waitable::Port(p) => &p.header,
         }
     }
 
@@ -178,7 +182,7 @@ fn acquire(g: &mut Guard, w: &Waitable, t: &Arc<Thread>) -> bool {
             }
             abandoned
         }
-        Waitable::Process(_) | Waitable::Thread(_) | Waitable::ConsoleInput(_) => false,
+        Waitable::Process(_) | Waitable::Thread(_) | Waitable::ConsoleInput(_) | Waitable::Port(_) => false,
     }
 }
 

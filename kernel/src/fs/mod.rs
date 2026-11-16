@@ -689,6 +689,8 @@ pub struct File {
     /// Held across a read or write through this handle, so its file
     /// position is used and moved by one operation at a time.
     pub io: Mutex<()>,
+    /// The file object's I/O state (its event, completion port).
+    pub fio: crate::io::FileIo,
     /// This handle changed the file system (FAT volumes are flushed when
     /// such a handle closes).
     modified: AtomicBool,
@@ -921,6 +923,7 @@ pub fn open_at(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposi
         counted: access,
         scan: SpinLock::new(None),
         io: Mutex::new(()),
+        fio: crate::io::FileIo::new(true),
         modified: AtomicBool::new(opened != Opened::Opened),
         closed: AtomicBool::new(false),
     });

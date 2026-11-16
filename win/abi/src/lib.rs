@@ -234,8 +234,33 @@ pub mod sys {
     /// of the caller's own process (the caller itself too).
     pub const NT_SUSPEND_THREAD: u32 = 80;
 
+    // ------------------------------------- named pipes, completion ports ----
+    /// NtCreateNamedPipeFile(out handle, access, object attributes,
+    /// IO_STATUS_BLOCK*, share, disposition (FILE_CREATE: first instance
+    /// only; FILE_OPEN_IF), create options, type (1 message), read mode (1
+    /// message), completion mode (1 non-blocking), maximum instances
+    /// (u32::MAX unlimited), inbound quota, outbound quota, default
+    /// timeout*). The name is `\??\pipe\name`.
+    pub const NT_CREATE_NAMED_PIPE_FILE: u32 = 81;
+    /// NtCreateIoCompletion(out handle, access, object attributes or 0,
+    /// concurrency).
+    pub const NT_CREATE_IO_COMPLETION: u32 = 82;
+    /// NtSetIoCompletion(port, key, context, status, information).
+    pub const NT_SET_IO_COMPLETION: u32 = 83;
+    /// NtRemoveIoCompletion(port, out key*, out context*, out
+    /// IO_STATUS_BLOCK*, timeout* or 0).
+    pub const NT_REMOVE_IO_COMPLETION: u32 = 84;
+    /// NtRemoveIoCompletionEx(port, out entries (key, context, status,
+    /// information: 32 bytes each), count, out removed*, timeout* or 0,
+    /// alertable).
+    pub const NT_REMOVE_IO_COMPLETION_EX: u32 = 85;
+    /// NtCancelIoFile(file, IO_STATUS_BLOCK*).
+    pub const NT_CANCEL_IO_FILE: u32 = 86;
+    /// NtCancelIoFileEx(file, request IO_STATUS_BLOCK* or 0, IO_STATUS_BLOCK*).
+    pub const NT_CANCEL_IO_FILE_EX: u32 = 87;
+
     /// One past the highest system call number.
-    pub const COUNT: u32 = 81;
+    pub const COUNT: u32 = 88;
 
     /// Set in `eax` together with the service number when the arguments
     /// are passed as a block: `rdx` points at an array of 64-bit values and

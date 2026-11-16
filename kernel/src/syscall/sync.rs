@@ -278,6 +278,12 @@ fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
         Object::Process(q) => Waitable::Process(q),
         Object::Thread(t) => Waitable::Thread(t),
         Object::Console(c) if c.input => Waitable::ConsoleInput(c.console.clone()),
+        // File objects: signaled when an I/O on them completes.
+        Object::Console(c) => Waitable::Event(c.io.event.clone()),
+        Object::File(file) => Waitable::Event(file.fio.event.clone()),
+        Object::Pipe(end) => Waitable::Event(end.io.event.clone()),
+        Object::Null(io) => Waitable::Event(io.event.clone()),
+        Object::Port(port) => Waitable::Port(port.0.clone()),
         _ => return Err(OBJECT_TYPE_MISMATCH),
     })
 }

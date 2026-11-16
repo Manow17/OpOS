@@ -29,10 +29,14 @@ pub enum Object {
     Section(Arc<crate::syscall::section::Section>),
     /// An open registry key.
     Key(Arc<crate::registry::KeyObject>),
-    /// One end of an anonymous pipe.
-    Pipe(Arc<crate::pipe::End>),
+    /// One end of a pipe instance (named or anonymous).
+    Pipe(Arc<crate::npfs::End>),
+    /// The named-pipe file system itself (`\??\pipe\`), for WaitNamedPipe.
+    PipeRoot,
+    /// An I/O completion port.
+    Port(Arc<crate::io::PortHandle>),
     /// The null device (`NUL`): reads find the end, writes vanish.
-    Null,
+    Null(Arc<crate::io::FileIo>),
 }
 
 /// A free slot links to the next free one, so freeing never allocates. A

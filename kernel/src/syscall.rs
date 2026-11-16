@@ -5,6 +5,7 @@
 //!
 //! The numbers must match user/src/lib.rs.
 
+mod completion;
 mod file;
 mod device;
 mod key;
@@ -243,6 +244,13 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_SET_INFORMATION_OBJECT => sync::set_information_object(f, p),
         sys::OP_CREATE_PIPE => pipe::create_pipe(f, p),
         sys::NT_FS_CONTROL_FILE => pipe::fs_control(f, p),
+        sys::NT_CREATE_NAMED_PIPE_FILE => pipe::create_named_pipe(f, p),
+        sys::NT_CREATE_IO_COMPLETION => completion::create(f, p),
+        sys::NT_SET_IO_COMPLETION => completion::set(f, p),
+        sys::NT_REMOVE_IO_COMPLETION => completion::remove(f, p),
+        sys::NT_REMOVE_IO_COMPLETION_EX => completion::remove_ex(f, p),
+        sys::NT_CANCEL_IO_FILE => completion::cancel(f, p),
+        sys::NT_CANCEL_IO_FILE_EX => completion::cancel_ex(f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }
@@ -267,6 +275,10 @@ fn own_process(p: &Arc<Process>, h: u64) -> Result<(), NtStatus> {
 /// NT timeout (100 ns units; negative = relative, positive = absolute
 /// system time, a UTC FILETIME) to a TSC deadline. An absolute time in the
 /// past is a deadline that has passed.
+pub fn deadline_of(t: i64) -> u64 {
+    deadline(t)
+}
+
 fn deadline(t: i64) -> u64 {
     let hz = u128::from(time::tsc_hz());
     let ticks = |units: u64| (u128::from(units) * hz / 10_000_000).min(u128::from(u64::MAX)) as u64;

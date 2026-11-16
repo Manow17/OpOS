@@ -5,10 +5,11 @@
 //! Paths are NT paths: `\??\C:\dir\file` (also `\DosDevices\` and
 //! `\GLOBAL??\`), or relative to the directory handle in
 //! OBJECT_ATTRIBUTES.RootDirectory. Names are separated by `\` only; empty
-//! names, `.` and `..` are invalid, as on NTFS. All I/O is synchronous; an
-//! event handle passed to read, write or a directory query is reset when
-//! the call starts and set when it completes. Completion routines (APCs)
-//! are not supported yet.
+//! names, `.` and `..` are invalid, as on NTFS. Reads and writes report
+//! their end through `io::Completion` (status block, event, APC, completion
+//! port). Disk I/O is done in the call itself; on a file opened for
+//! asynchronous I/O the call still returns STATUS_PENDING, as Windows does
+//! for disk files, and the completion is already reported by then.
 
 use super::{SysResult, arg, object};
 use crate::fs::{self, Access, Disposition, Opened, Scan};
@@ -17,6 +18,7 @@ use crate::mm::{PAGE_SIZE, pmm};
 use crate::ntstatus::*;
 use crate::proc::Process;
 use crate::proc::event::Event;
+use crate::io::Completion;
 use crate::proc::handle::Object;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -44,6 +46,8 @@ const FILE_ALL_ACCESS: u32 = 0x001F_01FF;
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x0000_0010;
+const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 /// Create options FileModeInformation reports.
 const MODE_OPTIONS: u32 = 0x0000_103E;
 
@@ -266,6 +270,25 @@ pub(super) fn probe_iosb(iosb: u64) -> Result<(), NtStatus> {
     write(iosb + 8, i)
 }
 
+/// Checks that `len` bytes at `buf` can be written, without changing them
+/// (as ProbeForWrite does: one byte per page is read and written back).
+pub(super) fn probe_write(buf: u64, len: usize) -> Result<(), NtStatus> {
+    if len == 0 {
+        return Ok(());
+    }
+    if !uaccess::range_ok(buf, len as u64) {
+        return Err(ACCESS_VIOLATION);
+    }
+    let end = buf + len as u64;
+    let mut at = buf;
+    while at < end {
+        let b = read::<u8>(at)?;
+        write::<u8>(at, b)?;
+        at = (at & !(PAGE_SIZE - 1)) + PAGE_SIZE;
+    }
+    Ok(())
+}
+
 pub(super) fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), NtStatus> {
     write::<u64>(iosb, u64::from(status as u32))?;
     write::<u64>(iosb + 8, info)
@@ -276,7 +299,7 @@ pub(super) fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), Nt
 /// null device (`NUL`).
 fn device(name: &str, access: u32) -> Option<Object> {
     let dev = name.strip_prefix("\\??\\").or_else(|| name.strip_prefix("\\DosDevices\\"))?;
-    let console = |input| Some(Object::Console(Arc::new(crate::wincon::Endpoint { console: crate::wincon::system(), input })));
+    let console = |input| Some(Object::Console(Arc::new(crate::wincon::Endpoint::new(crate::wincon::system(), input))));
     // GENERIC_WRITE or FILE_WRITE_DATA / FILE_APPEND_DATA.
     let writes = access & (0x4000_0000 | 0x2 | 0x4) != 0;
     if dev.eq_ignore_ascii_case("CONIN$") {
@@ -286,7 +309,7 @@ fn device(name: &str, access: u32) -> Option<Object> {
     } else if dev.eq_ignore_ascii_case("CON") {
         console(!writes)
     } else if dev.eq_ignore_ascii_case("NUL") {
-        Some(Object::Null)
+        Some(Object::Null(Arc::new(crate::io::FileIo::new(true))))
     } else {
         None
     }
@@ -294,53 +317,47 @@ fn device(name: &str, access: u32) -> Option<Object> {
 
 /// NtWriteFile on a console handle: the bytes go to the console.
 #[allow(clippy::too_many_arguments)]
-fn console_write(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
+fn console_write(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, apc_context: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
     probe_iosb(iosb)?;
-    if apc != 0 {
-        return Err(NOT_SUPPORTED);
-    }
-    let event = io_event(p, event)?;
     if c.input {
         return Err(INVALID_HANDLE);
     }
     if !uaccess::range_ok(buf, len as u64) {
         return Err(ACCESS_VIOLATION);
     }
+    let event = io_event(p, event)?;
+    let done = Completion::start(&c.io, event, apc, apc_context, iosb)?;
     let mut chunk = [0u8; 512];
-    let mut done = 0;
-    while done < len {
+    let mut n = 0;
+    while n < len {
         if crate::proc::current_killed() {
             return Err(THREAD_IS_TERMINATING);
         }
-        let n = (len - done).min(chunk.len());
-        uaccess::copy_from_user(&mut chunk[..n], buf + done as u64)?;
-        c.console.write(&chunk[..n]);
-        done += n;
+        let k = (len - n).min(chunk.len());
+        uaccess::copy_from_user(&mut chunk[..k], buf + n as u64)?;
+        c.console.write(&chunk[..k]);
+        n += k;
     }
-    let _ = io_status(iosb, SUCCESS, done as u64);
-    signal(&event);
+    let _ = done.finish(None, SUCCESS, n as u64, true);
     Ok(SUCCESS)
 }
 
 /// NtReadFile on a console handle: console input as bytes in the input
 /// code page (a line at a time in line mode).
 #[allow(clippy::too_many_arguments)]
-fn console_read(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
+fn console_read(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, apc_context: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
     probe_iosb(iosb)?;
-    if apc != 0 {
-        return Err(NOT_SUPPORTED);
-    }
-    let event = io_event(p, event)?;
     if !c.input {
         return Err(INVALID_HANDLE);
     }
     if !uaccess::range_ok(buf, len as u64) {
         return Err(ACCESS_VIOLATION);
     }
+    let event = io_event(p, event)?;
+    let done = Completion::start(&c.io, event, apc, apc_context, iosb)?;
     let data = c.console.read_bytes(len, crate::proc::current_killed)?;
     uaccess::copy_to_user(buf, &data)?;
-    let _ = io_status(iosb, SUCCESS, data.len() as u64);
-    signal(&event);
+    let _ = done.finish(None, SUCCESS, data.len() as u64, true);
     Ok(SUCCESS)
 }
 
@@ -413,7 +430,11 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     }
     let name = read_unicode(name_ptr)?;
     if root == 0 {
-        if let Some(o) = device(&name, access) {
+        let pipe = match crate::npfs::pipe_name(&name) {
+            Some(pipe) => Some(super::pipe::open(pipe, access, options)?),
+            None => device(&name, access),
+        };
+        if let Some(o) = pipe {
             let h = insert_handle_with(p, o, inherit)?;
             if let Err(e) = write(out, h) {
                 let o = p.handles.lock().remove(h);
@@ -471,6 +492,7 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
         e => status_of(e),
     })?;
     file.mode.store(options & MODE_OPTIONS, Ordering::Relaxed);
+    file.fio.set_synchronous(options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0);
     if opened == Opened::Created && attributes & 0x27 != 0 {
         // A new file is also marked for archiving, as NTFS does
         // (FILE_ATTRIBUTE_READONLY gives 0x21). A directory is not.
@@ -516,29 +538,39 @@ fn offset(ptr: u64) -> Result<Option<u64>, NtStatus> {
     }
 }
 
+/// Reports the end of a disk read or write done in the call: a file
+/// opened for asynchronous I/O gets STATUS_PENDING back (its completion is
+/// already reported), as Windows reports disk I/O on such files.
+fn complete_disk(c: &Completion, synchronous: bool, status: NtStatus, info: u64) -> SysResult {
+    let _ = c.finish(None, status, info, synchronous);
+    if !synchronous {
+        Ok(PENDING)
+    } else if status < 0 {
+        Err(status)
+    } else {
+        Ok(status)
+    }
+}
+
 /// NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
 /// Buffer, Length, ByteOffset, Key)
 pub fn read_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (h, event, apc, iosb, buf, len, off_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
-    match object(p, h)? {
-        Object::Pipe(end) => return super::pipe::pipe_read(p, &end, event, apc, iosb, buf, len),
-        Object::Console(c) => return console_read(p, &c, event, apc, iosb, buf, len),
+    let (h, event, apc, apc_context, iosb, buf, len, off_ptr) =
+        (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
+    let file = match object(p, h)? {
+        Object::Pipe(end) => return super::pipe::read_pipe(p, &end, event, apc, apc_context, iosb, buf, len),
+        Object::Console(c) => return console_read(p, &c, event, apc, apc_context, iosb, buf, len),
         // The null device is always at its end.
-        Object::Null => {
+        Object::Null(io) => {
             probe_iosb(iosb)?;
             let event = io_event(p, event)?;
-            let _ = io_status(iosb, END_OF_FILE, 0);
-            signal(&event);
+            let _ = Completion::start(&io, event, apc, apc_context, iosb)?.finish(None, END_OF_FILE, 0, true);
             return Err(END_OF_FILE);
         }
-        _ => {}
-    }
-    let file = file_object(p, h)?;
+        Object::File(file) => file,
+        _ => return Err(OBJECT_TYPE_MISMATCH),
+    };
     probe_iosb(iosb)?;
-    if apc != 0 {
-        return Err(NOT_SUPPORTED);
-    }
-    let event = io_event(p, event)?;
     if file.dir {
         return Err(INVALID_DEVICE_REQUEST);
     }
@@ -546,64 +578,65 @@ pub fn read_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysR
     if !uaccess::range_ok(buf, len as u64) {
         return Err(ACCESS_VIOLATION);
     }
-    let _io = file.io.lock();
-    let start = match offset(off_ptr)? {
+    let synchronous = file.fio.is_synchronous();
+    let explicit = match offset(off_ptr)? {
         Some(u64::MAX) => return Err(INVALID_PARAMETER),
-        Some(o) => o,
-        None => file.position.load(Ordering::Acquire),
+        o => o,
     };
+    // A file opened for asynchronous I/O has no position to read at.
+    if !synchronous && explicit.is_none() {
+        return Err(INVALID_PARAMETER);
+    }
+    let event = io_event(p, event)?;
+    let done = Completion::start(&file.fio, event, apc, apc_context, iosb)?;
+    let _io = file.io.lock();
+    let start = explicit.unwrap_or_else(|| file.position.load(Ordering::Acquire));
     let size = file.info().map_err(status_of)?.size;
     if start >= size && len > 0 {
-        let _ = io_status(iosb, END_OF_FILE, 0);
-        signal(&event);
-        return Err(END_OF_FILE);
+        return complete_disk(&done, synchronous, END_OF_FILE, 0);
     }
     let mut chunk = buffer(CHUNK.min(len.max(1)))?;
-    let mut done = 0usize;
-    while done < len {
+    let mut n = 0usize;
+    while n < len {
         if crate::proc::current_killed() {
             return Err(THREAD_IS_TERMINATING);
         }
-        let want = (len - done).min(chunk.len());
-        let n = file.read(start + done as u64, &mut chunk[..want]).map_err(status_of)?;
-        if n == 0 {
+        let want = (len - n).min(chunk.len());
+        let got = file.read(start + n as u64, &mut chunk[..want]).map_err(status_of)?;
+        if got == 0 {
             break;
         }
-        uaccess::copy_to_user(buf + done as u64, &chunk[..n])?;
-        done += n;
-        if n < want {
+        uaccess::copy_to_user(buf + n as u64, &chunk[..got])?;
+        n += got;
+        if got < want {
             break;
         }
     }
-    file.position.store(start + done as u64, Ordering::Release);
+    if synchronous {
+        file.position.store(start + n as u64, Ordering::Release);
+    }
     // Done: a status block unmapped since the probe does not undo it.
-    let _ = io_status(iosb, SUCCESS, done as u64);
-    signal(&event);
-    Ok(SUCCESS)
+    complete_disk(&done, synchronous, SUCCESS, n as u64)
 }
 
 /// NtWriteFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock,
 /// Buffer, Length, ByteOffset, Key)
 pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (h, event, apc, iosb, buf, len, off_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
-    match object(p, h)? {
-        Object::Console(c) => return console_write(p, &c, event, apc, iosb, buf, len),
-        Object::Pipe(end) => return super::pipe::pipe_write(p, &end, event, apc, iosb, buf, len),
-        Object::Null => {
+    let (h, event, apc, apc_context, iosb, buf, len, off_ptr) =
+        (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
+    let file = match object(p, h)? {
+        Object::Console(c) => return console_write(p, &c, event, apc, apc_context, iosb, buf, len),
+        Object::Pipe(end) => return super::pipe::write_pipe(p, &end, event, apc, apc_context, iosb, buf, len),
+        Object::Null(io) => {
             probe_iosb(iosb)?;
             let event = io_event(p, event)?;
-            let _ = io_status(iosb, SUCCESS, len as u64);
-            signal(&event);
+            let _ = Completion::start(&io, event, apc, apc_context, iosb)?.finish(None, SUCCESS, len as u64, true);
             return Ok(SUCCESS);
         }
-        _ => {}
-    }
-    let file = file_object(p, h)?;
+        Object::File(file) => file,
+        _ => return Err(OBJECT_TYPE_MISMATCH),
+    };
     probe_iosb(iosb)?;
-    if apc != 0 {
-        return Err(NOT_SUPPORTED);
-    }
-    let event = io_event(p, event)?;
     if file.dir {
         return Err(INVALID_DEVICE_REQUEST);
     }
@@ -614,14 +647,20 @@ pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> Sys
     if !uaccess::range_ok(buf, len as u64) {
         return Err(ACCESS_VIOLATION);
     }
-    let _io = file.io.lock();
+    let synchronous = file.fio.is_synchronous();
     let explicit = offset(off_ptr)?;
+    if !synchronous && explicit.is_none() {
+        return Err(INVALID_PARAMETER);
+    }
+    let event = io_event(p, event)?;
+    let done = Completion::start(&file.fio, event, apc, apc_context, iosb)?;
+    let _io = file.io.lock();
     let mut chunk = buffer(CHUNK.min(len.max(1)))?;
-    let fill = |c: &mut [u8], done: usize| {
+    let fill = |c: &mut [u8], at: usize| {
         if crate::proc::current_killed() {
             return Err(THREAD_IS_TERMINATING);
         }
-        uaccess::copy_from_user(c, buf + done as u64)
+        uaccess::copy_from_user(c, buf + at as u64)
     };
     // Append-only handles always write at the end, as does
     // FILE_WRITE_TO_END_OF_FILE; appends to one file never overlap.
@@ -629,22 +668,22 @@ pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> Sys
         file.append(len, &mut chunk, fill, status_of)?
     } else {
         let start = explicit.unwrap_or_else(|| file.position.load(Ordering::Acquire));
-        let mut done = 0usize;
-        while done < len {
+        let mut n = 0usize;
+        while n < len {
             if crate::proc::current_killed() {
                 return Err(THREAD_IS_TERMINATING);
             }
-            let n = (len - done).min(chunk.len());
-            uaccess::copy_from_user(&mut chunk[..n], buf + done as u64)?;
-            file.write(start + done as u64, &chunk[..n]).map_err(status_of)?;
-            done += n;
+            let k = (len - n).min(chunk.len());
+            uaccess::copy_from_user(&mut chunk[..k], buf + n as u64)?;
+            file.write(start + n as u64, &chunk[..k]).map_err(status_of)?;
+            n += k;
         }
         start
     };
-    file.position.store(start + len as u64, Ordering::Release);
-    let _ = io_status(iosb, SUCCESS, len as u64);
-    signal(&event);
-    Ok(SUCCESS)
+    if synchronous {
+        file.position.store(start + len as u64, Ordering::Release);
+    }
+    complete_disk(&done, synchronous, SUCCESS, len as u64)
 }
 
 fn put_u32(b: &mut [u8], o: usize, v: u32) {
@@ -735,6 +774,21 @@ fn name_info(file: &fs::File) -> Vec<u8> {
 /// Length, FileInformationClass)
 pub fn query_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, iosb, out, len, class) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)? as u32);
+    if let Object::Pipe(end) = object(p, h)? {
+        // FilePipeInformation, FilePipeLocalInformation.
+        probe_iosb(iosb)?;
+        let b: Vec<u8> = match class {
+            23 => super::pipe::pipe_information(&end).to_vec(),
+            24 => super::pipe::pipe_local_information(&end).to_vec(),
+            _ => return Err(INVALID_PARAMETER),
+        };
+        if len < b.len() {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        uaccess::copy_to_user(out, &b)?;
+        let _ = io_status(iosb, SUCCESS, b.len() as u64);
+        return Ok(SUCCESS);
+    }
     let file = file_object(p, h)?;
     probe_iosb(iosb)?;
     // The smallest buffer each class takes (a name at the end may be cut).
@@ -818,7 +872,32 @@ pub fn query_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> Sys
 /// FileInformationClass)
 pub fn set_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, iosb, info, len, class) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)? as u32);
-    let file = file_object(p, h)?;
+    let o = object(p, h)?;
+    // FileCompletionInformation and FileIoCompletionNotificationInformation
+    // on any file object; FilePipeInformation on pipes.
+    if matches!(class, 30 | 41) || matches!((&o, class), (Object::Pipe(_), 23)) {
+        let io = super::completion::file_io(&o).ok_or(OBJECT_TYPE_MISMATCH)?;
+        probe_iosb(iosb)?;
+        let need = if class == 30 { 16 } else if class == 23 { 8 } else { 4 };
+        if len < need {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        match (&o, class) {
+            (_, 30) => super::completion::bind(p, io, info)?,
+            (_, 41) => {
+                let flags = read::<u32>(info)?;
+                if flags & !(crate::io::SKIP_COMPLETION_PORT_ON_SUCCESS | crate::io::SKIP_SET_EVENT_ON_HANDLE | crate::io::SKIP_SET_USER_EVENT_ON_FAST_IO) != 0 {
+                    return Err(INVALID_PARAMETER);
+                }
+                io.add_notify(flags);
+            }
+            (Object::Pipe(end), _) => super::pipe::set_pipe_information(end, read::<u32>(info)?, read::<u32>(info + 4)?)?,
+            _ => return Err(INVALID_PARAMETER),
+        }
+        let _ = io_status(iosb, SUCCESS, 0);
+        return Ok(SUCCESS);
+    }
+    let Object::File(file) = o else { return Err(OBJECT_TYPE_MISMATCH) };
     probe_iosb(iosb)?;
     let need = match class {
         4 => 36,

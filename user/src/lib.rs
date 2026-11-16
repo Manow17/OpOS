@@ -590,7 +590,10 @@ pub fn create_file_at(root: Handle, path: &Utf16, access: u32, disposition: u32,
 }
 
 /// [`create_file_at`] with a ShareAccess other than read | write | delete.
+/// Files are opened for synchronous I/O (FILE_SYNCHRONOUS_IO_NONALERT is
+/// added, as kernel32 adds it): reads and writes use the file position.
 pub fn create_file_shared(root: Handle, path: &Utf16, access: u32, disposition: u32, options: u32, share: u32) -> Result<(Handle, usize), NtStatus> {
+    let options = options | 0x20;
     let name = path.unicode();
     let oa = ObjectAttributes { length: 48, root, name: &name, attributes: 0x40, security: 0, qos: 0 };
     let mut iosb = IoStatusBlock::default();

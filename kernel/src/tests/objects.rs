@@ -1,6 +1,6 @@
 //! Self-tests for the Phase 4 kernel objects: events, mutants, semaphores,
-//! timers, waits for several objects, named objects, pipes and console
-//! input.
+//! timers, waits for several objects, named objects and console input
+//! (pipes are in `asyncio`).
 
 use super::TestResult;
 use crate::arch::cpu;
@@ -11,7 +11,7 @@ use crate::proc::handle::Object;
 use crate::proc::names::{self, Kind};
 use crate::proc::sync::{Mutant, Semaphore, Timer};
 use crate::sched::{self, Thread};
-use crate::{pipe, time, wincon};
+use crate::{time, wincon};
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -348,79 +348,6 @@ pub fn named_objects_share_a_namespace() -> TestResult {
     drop((a, b));
     check!(names::count() == before, "the name outlived its object");
     check!(names::open("opos-test-name", false, Kind::Event).err() == Some(OBJECT_NAME_NOT_FOUND));
-    Ok(())
-}
-
-pub fn pipes_block_and_end() -> TestResult {
-    let (r, w) = pipe::create(16).map_err(|e| format!("create: {}", nt::name(e)))?;
-    check!(r.pipe.capacity() == 16);
-    // A writer of 100 bytes waits for the reader: the pipe holds 16.
-    let data: Vec<u8> = (0..100u8).collect();
-    let writer = {
-        let (w, data) = (w.clone(), data.clone());
-        sched::spawn("pipe-writer", move || {
-            let _ = w.pipe.write(&data, || false);
-        })
-    };
-    let mut got = Vec::new();
-    while got.len() < 100 {
-        let chunk = r.pipe.read(7, || false).map_err(|e| format!("read: {}", nt::name(e)))?;
-        check!(!chunk.is_empty() && chunk.len() <= 7, "a read returned {} bytes", chunk.len());
-        check!(r.pipe.available() <= 16, "the pipe holds more than its size");
-        got.extend(chunk);
-    }
-    writer.join();
-    check!(got == data, "the data came out changed");
-    // Peek sees data without taking it.
-    w.pipe.write(b"abc", || false).map_err(|(e, _)| format!("write: {}", nt::name(e)))?;
-    let (n, peeked, open) = r.pipe.peek(2).map_err(|e| format!("peek: {}", nt::name(e)))?;
-    check!(n == 3 && peeked == b"ab" && open, "peek gave {n} {peeked:?} {open}");
-    // A read whose copy-out fails leaves the bytes in the pipe, in order.
-    let failed = r.pipe.read_into(2, || false, |_| Err(ACCESS_VIOLATION));
-    check!(failed == Err(ACCESS_VIOLATION), "a failed copy-out gave {failed:?}");
-    let (n, peeked, _) = r.pipe.peek(3).map_err(|e| format!("peek: {}", nt::name(e)))?;
-    check!(n == 3 && peeked == b"abc", "after a failed copy-out the pipe holds {n} {peeked:?}");
-    // A reader waiting when the last write handle goes sees the data, then
-    // the end.
-    drop(w);
-    check!(r.pipe.read(10, || false).as_deref() == Ok(&b"abc"[..]), "buffered data was lost when the write end closed");
-    check!(r.pipe.read(10, || false) == Err(PIPE_BROKEN), "no end of data after the write end closed");
-    let (r2, w2) = pipe::create(0).map_err(|e| format!("create: {}", nt::name(e)))?;
-    check!(r2.pipe.capacity() == pipe::DEFAULT_SIZE);
-    let blocked = {
-        let r2 = r2.clone();
-        let out = Arc::new(AtomicU64::new(0));
-        let o2 = out.clone();
-        let t = sched::spawn("pipe-reader", move || {
-            let s = match r2.pipe.read(10, || false) {
-                Err(e) => e as u32,
-                Ok(_) => 1,
-            };
-            o2.store(u64::from(s), Ordering::SeqCst);
-        });
-        sched::sleep_ms(20);
-        drop(w2);
-        t.join();
-        out.load(Ordering::SeqCst) as u32
-    };
-    check!(blocked == PIPE_BROKEN as u32, "a blocked reader got {blocked:#x} when the write end closed");
-    // Writes fail once the read end is gone, also when blocked.
-    let (r3, w3) = pipe::create(8).map_err(|e| format!("create: {}", nt::name(e)))?;
-    let writer = {
-        let w3 = w3.clone();
-        let out = Arc::new(AtomicU64::new(0));
-        let o2 = out.clone();
-        let t = sched::spawn("pipe-writer2", move || {
-            let r = w3.pipe.write(&[7u8; 20], || false);
-            o2.store(r.err().map_or(0, |(e, n)| (u64::from(e as u32) << 8) | n as u64), Ordering::SeqCst);
-        });
-        sched::sleep_ms(20);
-        drop(r3);
-        t.join();
-        out.load(Ordering::SeqCst)
-    };
-    check!(writer >> 8 == u64::from(PIPE_CLOSING as u32) && writer & 0xFF == 8, "a blocked writer got {writer:#x}");
-    check!(w3.pipe.write(b"x", || false).err().map(|(e, _)| e) == Some(PIPE_CLOSING));
     Ok(())
 }
 

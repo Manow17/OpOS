@@ -23,6 +23,7 @@ use opos_bootinfo::MemoryKind;
 
 type TestResult = Result<(), String>;
 
+mod asyncio;
 mod objects;
 
 macro_rules! check {
@@ -143,12 +144,16 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("timers_expire_and_repeat", objects::timers_expire_and_repeat),
     ("waits_time_out_cleanly", objects::waits_time_out_cleanly),
     ("named_objects_share_a_namespace", objects::named_objects_share_a_namespace),
-    ("pipes_block_and_end", objects::pipes_block_and_end),
     ("process_and_thread_objects_signal", objects::process_and_thread_objects_signal),
     ("console_input_modes", objects::console_input_modes),
     // Phase 4: APCs and thread suspension.
     ("suspended_threads_run_no_user_code", suspended_threads_run_no_user_code),
     ("windows_apcs_and_suspension", windows_apcs_and_suspension),
+    // Phase 4: waitable file objects, completion ports, pipes.
+    ("file_objects_signal_on_completion", asyncio::file_objects_signal_on_completion),
+    ("completion_ports_queue_packets", asyncio::completion_ports_queue_packets),
+    ("anonymous_pipes_quota_and_end", asyncio::anonymous_pipes_quota_and_end),
+    ("named_pipes_messages_and_states", asyncio::named_pipes_messages_and_states),
 ];
 
 /// spin.exe's thread, once it runs user code.

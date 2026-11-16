@@ -81,6 +81,8 @@ pub struct Process {
     pub teb_lock: sched::Mutex<()>,
     /// ProcessDefaultHardErrorMode (SetErrorMode's flags).
     pub hard_error_mode: AtomicU32,
+    /// I/O requests of the process's threads that have not completed.
+    pub io: SpinLock<Vec<Arc<crate::io::Irp>>>,
 }
 
 impl Process {
@@ -327,6 +329,7 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         ctrl_routine: AtomicU64::new(0),
         teb_lock: sched::Mutex::new(()),
         hard_error_mode: AtomicU32::new(0),
+        io: SpinLock::new(Vec::new()),
     });
     PROCESSES.lock().push(p.clone());
     let fail = |p: &Arc<Process>, e: NtStatus| {
@@ -424,7 +427,7 @@ fn console_handles(p: &Arc<Process>) -> Result<[u64; 3], NtStatus> {
     let console = crate::wincon::system();
     let mut out = [0u64; 3];
     for (i, input) in [true, false, false].into_iter().enumerate() {
-        let e = Arc::new(crate::wincon::Endpoint { console: console.clone(), input });
+        let e = Arc::new(crate::wincon::Endpoint::new(console.clone(), input));
         let r = p.handles.lock().insert(handle::Object::Console(e));
         out[i] = r.map_err(|(s, o)| {
             drop(o);
@@ -586,6 +589,9 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
         u.kill.store(true, Ordering::Release);
         let apcs = core::mem::take(&mut *u.apcs.lock());
         drop(apcs);
+        // Its I/O requests are cancelled (those on files bound to a
+        // completion port belong to no thread and go on).
+        crate::io::thread_ending(&p, &t);
         let last = {
             let mut threads = p.threads.lock();
             threads.retain(|x| !Arc::ptr_eq(x, &t));
@@ -611,6 +617,7 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
 
 /// Releases everything a process owns once its last thread is gone.
 fn finish_process(p: &Arc<Process>, status: NtStatus) {
+    crate::io::process_ending(p);
     p.aspace.teardown();
     let objects = p.handles.lock().take_all();
     drop(objects);

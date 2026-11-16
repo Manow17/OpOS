@@ -101,6 +101,14 @@ pub struct Console {
 pub struct Endpoint {
     pub console: Arc<Console>,
     pub input: bool,
+    /// The handle's I/O state (output handles are waitable through it).
+    pub io: crate::io::FileIo,
+}
+
+impl Endpoint {
+    pub fn new(console: Arc<Console>, input: bool) -> Self {
+        Self { console, input, io: crate::io::FileIo::new(true) }
+    }
 }
 
 static SYSTEM: SpinLock<Option<Arc<Console>>> = SpinLock::new(None);

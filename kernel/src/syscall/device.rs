@@ -78,8 +78,8 @@ pub fn query_volume_information(f: &crate::arch::idt::InterruptFrame, p: &Arc<Pr
             let device = match &o {
                 Object::File(_) => FILE_DEVICE_DISK,
                 Object::Console(_) => FILE_DEVICE_CONSOLE,
-                Object::Null => FILE_DEVICE_NULL,
-                Object::Pipe(_) => FILE_DEVICE_NAMED_PIPE,
+                Object::Null(_) => FILE_DEVICE_NULL,
+                Object::Pipe(_) | Object::PipeRoot => FILE_DEVICE_NAMED_PIPE,
                 _ => return Err(OBJECT_TYPE_MISMATCH),
             };
             let mut b = vec![0u8; 8];
@@ -135,7 +135,7 @@ pub fn query_volume_information(f: &crate::arch::idt::InterruptFrame, p: &Arc<Pr
             }
         }
         (Object::File(_), _) => return Err(INVALID_INFO_CLASS),
-        (Object::Console(_) | Object::Null | Object::Pipe(_), _) => return Err(INVALID_DEVICE_REQUEST),
+        (Object::Console(_) | Object::Null(_) | Object::Pipe(_) | Object::PipeRoot, _) => return Err(INVALID_DEVICE_REQUEST),
         _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     // A fixed part that does not fit is an error; a name that does not fit
