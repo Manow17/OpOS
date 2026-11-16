@@ -105,12 +105,24 @@ test that failed first.
    `ResumeThread` within the calling process, `CREATE_SUSPENDED` for
    threads and processes, and the Windows thread pool (`CreateThreadpool*`,
    work, timers, waits, cleanup groups, `QueueUserWorkItem`), each
-   compared byte for byte with Windows. APCs for I/O completion,
-   `GetThreadContext`/`SetThreadContext` and the legacy wait and timer
-   queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueue`)
-   are not there.
-3. Waits on file, pipe and console-output handles; named pipes;
-   overlapped I/O.
+   compared byte for byte with Windows. `GetThreadContext`/
+   `SetThreadContext` and the legacy wait and timer queue functions
+   (`RegisterWaitForSingleObject`, `CreateTimerQueue`) are not there.
+3. *Done:* file, pipe and console-output handles are waitable objects
+   (signaled when an I/O on them completes); overlapped `ReadFile`/
+   `WriteFile` on files and pipes, `GetOverlappedResult(Ex)`,
+   `CancelIo(Ex)`, `ReadFileEx`/`WriteFileEx` completion routines, I/O
+   completion ports (`CreateIoCompletionPort`,
+   `GetQueuedCompletionStatus(Ex)`, `PostQueuedCompletionStatus`,
+   `SetFileCompletionNotificationModes`); named pipes (`CreateNamedPipe`
+   in byte and message modes, `ConnectNamedPipe`, `DisconnectNamedPipe`,
+   `WaitNamedPipe`, clients through `CreateFile`, `PeekNamedPipe`,
+   `TransactNamedPipe`, `CallNamedPipe`, `GetNamedPipeInfo`,
+   `Get`/`SetNamedPipeHandleState`), overlapped too, in one process and
+   between processes; each compared byte for byte with Windows, including
+   the order of notifications. Disk I/O completes inside the call (reported
+   pending, as Windows reports it). Thread pool I/O (`CreateThreadpoolIo`)
+   is not there.
 4. The `scanf` family, float math variants (`sinf`...), locales other than
    "C"; resource functions (`FindResource`...).
 5. Disk DLLs and programs shared between processes; file-backed and

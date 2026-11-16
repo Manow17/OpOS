@@ -109,7 +109,7 @@ but booting from USB and on real hardware has **not been tested yet**.
 | --- | --- |
 | `boot/` | UEFI boot loader, including its own UEFI bindings |
 | `bootinfo/` | Boot protocol shared by the loader and kernel |
-| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2), `fs/` (volumes, files, installer), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `pipe.rs`, shell, self-tests |
+| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2), `fs/` (volumes, files, installer), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
 | `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
 | `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime`), the shared ABI (`abi`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |

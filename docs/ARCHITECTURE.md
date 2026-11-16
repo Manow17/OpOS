@@ -424,8 +424,9 @@ recognises DOS device names in paths.
   handles never overwrite each other. Calls through one handle that use
   its file position run one at a time.
 - Every IO_STATUS_BLOCK is checked for writing before a call does anything.
-- All I/O is synchronous. An event handle is reset when a call starts and
-  set when it ends; I/O completion routines (APCs) are refused for now.
+- Disk I/O is done in the call that starts it; reads, writes and their
+  completion (status block, events, completion routines, ports) are
+  described under "File objects, overlapped I/O and completion ports".
 
 Programs can be started from a path (`C:\OpOS\Programs\hello.exe`). The
 loader reads the headers (at most 64 KiB) and then each section straight
@@ -966,22 +967,97 @@ STATUS_CONTROL_C_EXIT). The input handle is signaled while records are
 queued. A process whose standard handles are redirected registers its
 control routine through a `CONIN$` handle of its own.
 
+### File objects, overlapped I/O and completion ports
+
+Every file object (an open disk file, a pipe end, a console handle, NUL)
+has an `io::FileIo` (`kernel/src/io.rs`): an event that an I/O clears as it
+starts and sets as it completes (so file handles are waitable; they start
+signaled), whether it was opened for synchronous I/O
+(FILE_SYNCHRONOUS_IO_*: kernel32 asks for it unless FILE_FLAG_OVERLAPPED),
+the completion port and key it is bound to, and its notification modes. An
+I/O call describes how it ends in an `io::Completion`: the caller's
+IO_STATUS_BLOCK, event, APC routine (ReadFileEx/WriteFileEx) or the file's
+port. Completing writes the status block, sets the caller's event (or,
+without one, the file's; a synchronous file's always), then queues the APC
+to the thread that started the I/O (`routine(context, iosb, 0)`, which
+kernel32's `io_completion` turns into `routine(error, bytes,
+OVERLAPPED*)`) or a packet to the port. A call that fails at once writes
+nothing and sets no event; the file event stays cleared, as on Windows.
+
+Requests that wait (pipe reads waiting for data, writes beyond a pipe's
+quota, `ConnectNamedPipe`) are `io::Irp`s, listed in their process and held
+by an `io::Owner` (a pipe instance) that completes or withdraws them.
+Whoever completes one copies the data and the status block into the
+issuing process's memory (`AddressSpace::write_bytes`), from any thread of
+any process, so `HasOverlappedIoCompleted` polling works. On a synchronous
+handle the issuing thread waits for its request. `NtCancelIoFile` cancels
+the calling thread's requests on a file, `NtCancelIoFileEx` any thread's
+(STATUS_NOT_FOUND when there are none); a thread's requests are cancelled
+when it ends, unless the file is bound to a port (that I/O belongs to no
+thread, as on Windows since Vista), and a process's when it ends.
+
+Disk I/O is done inside the call. On a file opened for overlapped I/O the
+call still returns STATUS_PENDING, with the completion already reported:
+Windows (11, measured) reports every overlapped disk read and write as
+pending, also cached ones, zero-length ones and those at the end of the
+file (whose ERROR_HANDLE_EOF comes through GetOverlappedResult). Without an
+OVERLAPPED such a handle has no file position: ReadFile fails with
+ERROR_INVALID_PARAMETER.
+
+A completion port (`io::Port`) is a packet queue and a dispatcher object,
+signaled while packets wait (a wait takes none). `NtRemoveIoCompletion(Ex)`
+take packets, waiting with a timeout, alertably for the Ex form;
+`NtSetIoCompletion` posts one. When the last handle closes, waiting threads
+get STATUS_ABANDONED_WAIT_0 (files bound to it keep it alive). Measured on
+Windows and matched: an I/O on a bound file that completes later and has no
+event of the caller's is finished by the thread that takes its packet (only
+then is its status block written and the file signaled; with an event,
+everything happens at completion); a warning completed at once (a message
+longer than the buffer) is returned as STATUS_PENDING on a bound file
+(ReadFile then says ERROR_IO_PENDING; elsewhere it says ERROR_MORE_DATA);
+an event with its low bit set gets no packet; FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+drops the packet only for STATUS_SUCCESS returned by the call itself.
+kernel32's `GetOverlappedResultEx` waits whenever it may wait alertably,
+even for an I/O that is done (an APC then ends it with WAIT_IO_COMPLETION),
+and does not look at the status again after its wait, as Windows does.
+
 ### Pipes
 
-Anonymous pipes (`CreatePipe`, kernel `OpCreatePipe`) are a kernel object
-(`kernel/src/pipe.rs`) with a ring buffer (4 KiB by default, like
-Windows). Reads block until data arrives or every write handle is closed;
-writes block when full and fail once the read side is gone. Every handle to
-an end (inherited or duplicated) shares it, so an end closes with its last
-handle. A read returns what is buffered, at most what was asked for; if
-copying to the caller's buffer faults, the bytes go back into the pipe in
-order. PeekNamedPipe is `NtFsControlFile(FSCTL_PIPE_PEEK)`. Measured on
-Windows and matched: a read at the end fails with ERROR_BROKEN_PIPE (109),
-which the C runtimes take as the end of the data; a write with no reader
-fails with ERROR_NO_DATA (232); reading the write end or writing the read
-end gives ERROR_ACCESS_DENIED; PeekNamedPipe at the end gives 109, on a
-disk file 1, and reports "bytes left this message" as 0 minus the bytes
-read.
+Pipes are in `kernel/src/npfs.rs`, a small named-pipe file system. A pipe
+is a name (case-insensitive) with up to its maximum number of instances;
+an instance joins a server end and at most one client end and moves data
+through two queues (inbound and outbound). Anonymous pipes (`CreatePipe`,
+kernel `OpCreatePipe`) are unnamed instances, as on Windows: the read end
+is the server end, the write end the client, both for synchronous I/O, with
+4 KiB quotas by default. An instance is listening from its creation (a
+client may connect before `ConnectNamedPipe`, which then reports
+ERROR_PIPE_CONNECTED), connected, closing once an end is closed (the other
+end reads what is left, then ERROR_BROKEN_PIPE; writes fail with
+ERROR_NO_DATA) or disconnected after `DisconnectNamedPipe` (queued data
+dropped, the client cut off with ERROR_PIPE_NOT_CONNECTED until the server
+listens again; a closing client of an earlier connection does not disturb
+the next one). Every handle to an end shares it; the end closes with its
+last handle, which also ends the I/O waiting on it (ERROR_BROKEN_PIPE).
+
+A queue holds what was written and not read, and reads waiting for data
+(only while it is empty). A write first feeds waiting reads; the rest is
+queued. It completes at once if all that is queued then fits in the quota
+(the buffer size given, 0 allowed), else it waits, its data readable at
+once, until reads have taken enough that everything up to its end fits. In
+a message pipe each write is a message: a read in message mode takes at
+most one (STATUS_BUFFER_OVERFLOW, ERROR_MORE_DATA, and the start of it when
+the buffer is too small); a read in byte mode, and any read of a byte pipe,
+takes what is there across messages. A read of 0 bytes waits for data and
+takes none (an empty message in message mode; any other message gives
+ERROR_MORE_DATA). PeekNamedPipe (`FSCTL_PIPE_PEEK`) shows one message of a
+message pipe, all the data of a byte pipe, and "bytes left this message"
+as the message length minus the bytes read (0 minus them for byte pipes).
+`FSCTL_PIPE_LISTEN`, `_DISCONNECT`, `_TRANSCEIVE` (TransactNamedPipe: the
+handle must read messages and have nothing to read; on an overlapped
+handle those errors come as completions) and `_WAIT` (WaitNamedPipe, on the
+file system's root `\??\pipe\`, with the pipe's default timeout of 50 ms)
+are the other control codes. A read's buffer is checked for writing before
+any data is taken (a bad buffer gives ERROR_NOACCESS and the data stays).
 
 ### Registry
 
