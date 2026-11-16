@@ -27,6 +27,8 @@ const TABLE: &[(&str, &str)] = &[
     ("api-ms-win-security-", "advapi32.dll"),
     ("api-ms-win-eventing-", "advapi32.dll"),
     ("api-ms-win-core-rtlsupport-", "ntdll.dll"),
+    // Windows implements these in kernelbase.dll; here version.dll does.
+    ("api-ms-win-core-version-", "version.dll"),
     ("api-ms-win-core-", "kernel32.dll"),
     ("api-ms-win-downlevel-kernel32-", "kernel32.dll"),
     ("api-ms-win-downlevel-advapi32-", "advapi32.dll"),
@@ -43,6 +45,8 @@ mod tests {
         assert_eq!(resolve("api-ms-win-core-synch-l1-2-0.dll"), Some("kernel32.dll"));
         assert_eq!(resolve("api-ms-win-core-registry-l1-1-0.dll"), Some("advapi32.dll"));
         assert_eq!(resolve("api-ms-win-core-rtlsupport-l1-1-0.dll"), Some("ntdll.dll"));
+        assert_eq!(resolve("api-ms-win-core-version-l1-1-0.dll"), Some("version.dll"));
+        assert_eq!(resolve("api-ms-win-core-version-private-l1-1-1.dll"), Some("version.dll"));
         assert_eq!(resolve("kernel32.dll"), None);
         assert_eq!(resolve("api-ms-win-unknown-l1-1-0.dll"), None);
     }

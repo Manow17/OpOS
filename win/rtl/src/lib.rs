@@ -18,12 +18,13 @@
 //! | [`error`] | NTSTATUS to Win32 error, error message texts |
 //! | [`time`] | FILETIME and calendar conversion |
 //! | [`path`] | DOS path rules (`RtlGetFullPathName_U` and friends) |
-//! | [`pe`] | PE32+ image parsing (headers, exports, imports, TLS, `.pdata`) |
+//! | [`pe`] | PE32+ image parsing (headers, exports, imports, TLS, `.pdata`, resources) |
 //! | [`unwind`] | x64 stack unwinding (`RtlVirtualUnwind`) |
 //! | [`cxxeh`] | MSVC C++ exception metadata (FH3 and FH4) |
 //! | [`cmdline`] | command line to `argv` (the Microsoft quoting rules) |
 //! | [`random`] | random bytes (RDRAND, else a xorshift generator) |
 //! | [`apiset`] | API set names (`api-ms-win-*`) to the DLLs that implement them |
+//! | [`verinfo`] | version resources (`GetFileVersionInfo`, `VerQueryValue`) |
 
 #![cfg_attr(not(test), no_std)]
 
@@ -46,6 +47,7 @@ pub mod scan;
 pub mod sort;
 pub mod time;
 pub mod unwind;
+pub mod verinfo;
 
 #[cfg(test)]
 mod host;
