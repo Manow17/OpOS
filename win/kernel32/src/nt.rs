@@ -23,6 +23,10 @@ unsafe extern "system" {
     pub fn RtlExitUserProcess(status: u32) -> !;
     pub fn LdrLoadDll(path: *const u16, flags: *const u32, name: *const UnicodeString, handle: *mut usize) -> i32;
     pub fn OpLdrFindDllFile(path: *const u16, name: *const UnicodeString, out: *mut u16, out_len: u32) -> i32;
+    pub fn LdrFindResource_U(module: usize, path: *const usize, level: u32, entry: *mut usize) -> i32;
+    pub fn LdrFindResourceDirectory_U(module: usize, path: *const usize, level: u32, dir: *mut usize) -> i32;
+    pub fn LdrAccessResource(module: usize, entry: usize, address: *mut usize, size: *mut u32) -> i32;
+    pub fn OpLdrResourceTree(module: usize, address: *mut usize, size: *mut usize) -> i32;
     pub fn NtCreateSection(out: *mut usize, access: u32, attributes: *const ObjectAttributes, maximum_size: *const i64, protect: u32, allocation: u32, file: usize) -> i32;
     pub fn NtMapViewOfSection(section: usize, process: usize, base: *mut usize, zero_bits: usize, commit: usize, offset: *const i64, view_size: *mut usize, inherit: u32, allocation: u32, protect: u32) -> i32;
     pub fn NtUnmapViewOfSection(process: usize, base: usize) -> i32;

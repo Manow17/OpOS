@@ -29,6 +29,7 @@ pub mod path;
 pub mod pipe;
 pub mod pool;
 pub mod process;
+pub mod resource;
 pub mod sync;
 pub mod system;
 pub mod thread;

@@ -9,7 +9,8 @@
 //! also uses for the DLL's own imports.
 //!
 //! LOAD_LIBRARY_AS_DATAFILE (and _EXCLUSIVE) reads the file into read-only
-//! memory (handle = base | 1); LOAD_LIBRARY_AS_IMAGE_RESOURCE maps it as an
+//! memory (handle = base | 1) if it is a PE image of any kind (else
+//! ERROR_BAD_EXE_FORMAT); LOAD_LIBRARY_AS_IMAGE_RESOURCE maps it as an
 //! image (handle = base | 2). Neither runs anything or enters the module
 //! list. A module already loaded as such is returned instead, with a
 //! reference, as on Windows.
@@ -269,6 +270,12 @@ fn read_file(file: usize) -> Result<usize, i32> {
     if done < len as usize {
         free_data(base, 1);
         return Err(0xC000_0011u32 as i32); // STATUS_END_OF_FILE
+    }
+    // Only an image (of any kind: a 32-bit DLL's resources are read too).
+    // SAFETY: the file's bytes, in our allocation.
+    if opos_rtl::pe::parse_data_headers(unsafe { core::slice::from_raw_parts(base as *const u8, done) }).is_err() {
+        free_data(base, 1);
+        return Err(0xC000_007Bu32 as i32); // STATUS_INVALID_IMAGE_FORMAT
     }
     Ok(base | 1)
 }
