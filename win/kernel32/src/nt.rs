@@ -202,4 +202,27 @@ unsafe extern "system" {
     pub fn NtSetInformationObject(handle: usize, class: u32, buffer: *const u8, length: u32) -> i32;
     pub fn OpCreatePipe(read: *mut usize, write: *mut usize, size: u32, attributes: u32) -> i32;
     pub fn NtFsControlFile(file: usize, event: usize, apc: usize, apc_context: usize, iosb: *mut IoStatus, code: u32, input: *const u8, input_length: u32, output: *mut u8, output_length: u32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    pub fn NtCreateNamedPipeFile(
+        out: *mut usize,
+        access: u32,
+        attributes: *const ObjectAttributes,
+        iosb: *mut IoStatus,
+        share: u32,
+        disposition: u32,
+        options: u32,
+        kind: u32,
+        read_mode: u32,
+        completion: u32,
+        max_instances: u32,
+        inbound_quota: u32,
+        outbound_quota: u32,
+        default_timeout: *const i64,
+    ) -> i32;
+    pub fn NtCreateIoCompletion(out: *mut usize, access: u32, attributes: *const ObjectAttributes, concurrency: u32) -> i32;
+    pub fn NtSetIoCompletion(port: usize, key: usize, context: usize, status: i32, information: usize) -> i32;
+    pub fn NtRemoveIoCompletion(port: usize, key: *mut usize, context: *mut usize, iosb: *mut IoStatus, timeout: *const i64) -> i32;
+    pub fn NtRemoveIoCompletionEx(port: usize, entries: *mut u8, count: u32, removed: *mut u32, timeout: *const i64, alertable: u8) -> i32;
+    pub fn NtCancelIoFile(file: usize, iosb: *mut IoStatus) -> i32;
+    pub fn NtCancelIoFileEx(file: usize, request: usize, iosb: *mut IoStatus) -> i32;
 }

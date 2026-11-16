@@ -1,14 +1,13 @@
 //! Standard handles and file I/O on handles.
 
 use crate::error::{SetLastError, fail};
-use crate::nt::{IoStatus, NtClose, NtReadFile, NtWriteFile, params};
+use crate::nt::{IoStatus, NtClose, params};
 use opos_winabi::params as PP;
 
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 const INVALID_HANDLE_VALUE: usize = usize::MAX;
-const STATUS_END_OF_FILE: i32 = 0xC000_0011u32 as i32;
 
 fn std_slot(which: u32) -> Option<usize> {
     match which {
@@ -46,35 +45,6 @@ pub extern "system" fn SetStdHandle(which: u32, handle: usize) -> i32 {
     }
 }
 
-/// OVERLAPPED: Internal and InternalHigh (an IO_STATUS_BLOCK), the
-/// offset, the event.
-#[repr(C)]
-struct Overlapped {
-    status: IoStatus,
-    offset: u32,
-    offset_high: u32,
-    event: usize,
-}
-
-/// Where an I/O goes: (event, status block, byte offset or NULL). With an
-/// OVERLAPPED its event, its status fields and its offset are used (all
-/// handles complete their I/O at once); else `local` and the file position.
-///
-/// # Safety
-/// `overlapped` is 0 or the caller's OVERLAPPED.
-unsafe fn io_target(overlapped: usize, local: &mut IoStatus, offset: &mut i64) -> (usize, *mut IoStatus, *const i64) {
-    if overlapped == 0 {
-        return (0, local, core::ptr::null());
-    }
-    let ov = overlapped as *mut Overlapped;
-    // SAFETY: the caller's OVERLAPPED.
-    unsafe {
-        *offset = (i64::from((*ov).offset_high) << 32) | i64::from((*ov).offset);
-        (*ov).status.status = 0x103; // STATUS_PENDING until the I/O is done
-        ((*ov).event, &raw mut (*ov).status, offset)
-    }
-}
-
 /// The handle a STD_*_HANDLE number (-10, -11, -12) stands for, as the
 /// functions Windows lets take one see it: CloseHandle, DuplicateHandle,
 /// Get/SetHandleInformation, ReadFile, WriteFile, FlushFileBuffers,
@@ -84,56 +54,6 @@ pub fn std_handle(h: usize) -> usize {
     let low = h as u32;
     let number = (0xFFFF_FFF4..=0xFFFF_FFF6).contains(&low) && (h >> 32 == 0 || h >> 32 == 0xFFFF_FFFF);
     if number { GetStdHandle(low) } else { h }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn WriteFile(h: usize, buf: *const u8, len: u32, written: *mut u32, overlapped: usize) -> i32 {
-    let h = std_handle(h);
-    if !written.is_null() {
-        // SAFETY: the caller's out pointer.
-        unsafe { written.write(0) };
-    }
-    let (mut local, mut offset) = (IoStatus::default(), 0i64);
-    // SAFETY: the caller's OVERLAPPED, if any.
-    let (event, iosb, at) = unsafe { io_target(overlapped, &mut local, &mut offset) };
-    // SAFETY: the caller's buffer of `len` bytes.
-    let s = unsafe { NtWriteFile(h, event, 0, 0, iosb, buf, len, at, 0) };
-    if s < 0 {
-        return fail(s);
-    }
-    if !written.is_null() {
-        // SAFETY: as above; the status block was filled in.
-        unsafe { written.write((*iosb).information as u32) };
-    }
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn ReadFile(h: usize, buf: *mut u8, len: u32, read: *mut u32, overlapped: usize) -> i32 {
-    let h = std_handle(h);
-    if !read.is_null() {
-        // SAFETY: the caller's out pointer.
-        unsafe { read.write(0) };
-    }
-    let (mut local, mut offset) = (IoStatus::default(), 0i64);
-    // SAFETY: the caller's OVERLAPPED, if any.
-    let (event, iosb, at) = unsafe { io_target(overlapped, &mut local, &mut offset) };
-    // SAFETY: the caller's buffer of `len` bytes.
-    let s = unsafe { NtReadFile(h, event, 0, 0, iosb, buf, len, at, 0) };
-    // End of file reads as zero bytes, successfully, unless an OVERLAPPED
-    // gave the offset (then it is ERROR_HANDLE_EOF); a closed pipe is
-    // ERROR_BROKEN_PIPE.
-    if s == STATUS_END_OF_FILE && overlapped == 0 {
-        return 1;
-    }
-    if s < 0 {
-        return fail(s);
-    }
-    if !read.is_null() {
-        // SAFETY: as above; the status block was filled in.
-        unsafe { read.write((*iosb).information as u32) };
-    }
-    1
 }
 
 #[unsafe(no_mangle)]

@@ -255,7 +255,7 @@ fn read_file(file: usize) -> Result<usize, i32> {
         let chunk = (len as usize - done).min(1 << 20) as u32;
         let mut got = 0u32;
         // SAFETY: inside the allocation.
-        let ok = unsafe { crate::file::ReadFile(file, (base + done) as *mut u8, chunk, &mut got, 0) };
+        let ok = unsafe { crate::io::ReadFile(file, (base + done) as *mut u8, chunk, &mut got, core::ptr::null_mut()) };
         if ok == 0 || got == 0 {
             break;
         }

@@ -94,6 +94,13 @@ services! {
     NtEnumerateValueKey = NT_ENUMERATE_VALUE_KEY(key, index, class, buffer, length, out_length);
     NtQueryKey = NT_QUERY_KEY(key, class, buffer, length, out_length);
     NtFlushKey = NT_FLUSH_KEY(key);
+    NtCreateNamedPipeFile = NT_CREATE_NAMED_PIPE_FILE(out, access, attributes, iosb, share, disposition, options, kind, read_mode, completion, max_instances, inbound_quota, outbound_quota, default_timeout);
+    NtCreateIoCompletion = NT_CREATE_IO_COMPLETION(out, access, attributes, concurrency);
+    NtSetIoCompletion = NT_SET_IO_COMPLETION(port, key, context, status, information);
+    NtRemoveIoCompletion = NT_REMOVE_IO_COMPLETION(port, key, context, iosb, timeout);
+    NtRemoveIoCompletionEx = NT_REMOVE_IO_COMPLETION_EX(port, entries, count, removed, timeout, alertable);
+    NtCancelIoFile = NT_CANCEL_IO_FILE(file, iosb);
+    NtCancelIoFileEx = NT_CANCEL_IO_FILE_EX(file, request, iosb);
 }
 
 /// NtOpenFile: NtCreateFile with FILE_OPEN and no allocation size,
