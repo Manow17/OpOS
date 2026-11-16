@@ -13,7 +13,7 @@
 //! | [`num`] | string to number (`strtod`, `strtol`...), exact float to decimal |
 //! | [`math`] | the C math library (`sin`, `pow`, ...) |
 //! | [`heap`] | the heap allocator behind `RtlAllocateHeap` |
-//! | [`nls`] | code pages, case mapping, character types, string comparison |
+//! | [`nls`] | code pages, case mapping, character types, linguistic sort keys |
 //! | [`error`] | NTSTATUS to Win32 error, error message texts |
 //! | [`time`] | FILETIME and calendar conversion |
 //! | [`path`] | DOS path rules (`RtlGetFullPathName_U` and friends) |

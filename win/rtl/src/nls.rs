@@ -334,5 +334,7 @@ pub fn lower(c: u16) -> u16 {
     }
 }
 
+pub mod collate;
+
 #[cfg(test)]
 mod tests;
