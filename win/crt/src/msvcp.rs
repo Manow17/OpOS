@@ -5,8 +5,6 @@
 //! locale time names) fail the way the UCRT fails an unsupported request
 //! (an error result and `errno` ENOSYS).
 
-use crate::math;
-use opos_rtl::math as rm;
 use crate::state::{EINVAL, ERANGE, set_errno};
 use crate::stdio::{self, File};
 use core::ffi::c_char;
@@ -209,103 +207,8 @@ unsupported!(
     _W_Gettnames -> usize = 0
 );
 
-// ------------------------------------------------------------------ math ----
-
-/// `_dclass`: FP_NAN (2), FP_INFINITE (1), FP_ZERO (0), FP_SUBNORMAL (-2) or
-/// FP_NORMAL (-1).
-#[unsafe(no_mangle)]
-pub extern "C" fn _dclass(x: f64) -> i16 {
-    let bits = x.to_bits() & 0x7FFF_FFFF_FFFF_FFFF;
-    match bits {
-        0 => 0,
-        b if b > 0x7FF0_0000_0000_0000 => 2,
-        0x7FF0_0000_0000_0000 => 1,
-        b if b < 0x0010_0000_0000_0000 => -2,
-        _ => -1,
-    }
-}
-
-/// `_fdclass`: [`_dclass`] for a `float`.
-#[unsafe(no_mangle)]
-pub extern "C" fn _fdclass(x: f32) -> i16 {
-    let bits = x.to_bits() & 0x7FFF_FFFF;
-    match bits {
-        0 => 0,
-        b if b > 0x7F80_0000 => 2,
-        0x7F80_0000 => 1,
-        b if b < 0x0080_0000 => -2,
-        _ => -1,
-    }
-}
-
-/// `_dsign`: 0x8000 for a negative number or -0, else 0.
-#[unsafe(no_mangle)]
-pub extern "C" fn _dsign(x: f64) -> i32 {
-    if x.is_sign_negative() { 0x8000 } else { 0 }
-}
-
-/// `_fdsign`: [`_dsign`] for a `float`.
-#[unsafe(no_mangle)]
-pub extern "C" fn _fdsign(x: f32) -> i32 {
-    if x.is_sign_negative() { 0x8000 } else { 0 }
-}
-
-/// `powf`.
-#[unsafe(no_mangle)]
-pub extern "C" fn powf(x: f32, y: f32) -> f32 {
-    math::pow(f64::from(x), f64::from(y)) as f32
-}
-
-/// `lgamma`: the natural logarithm of the absolute value of the gamma
-/// function (Lanczos' approximation; the reflection formula below 1/2).
-#[unsafe(no_mangle)]
-pub extern "C" fn lgamma(x: f64) -> f64 {
-    const G: f64 = 7.0;
-    const C: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    if x.is_nan() {
-        return x;
-    }
-    if x.is_infinite() {
-        return f64::INFINITY;
-    }
-    if x <= 0.0 && x == rm::floor(x) {
-        return f64::INFINITY;
-    }
-    if x < 0.5 {
-        // lgamma(x) = ln(pi / |sin(pi x)|) - lgamma(1 - x)
-        let s = rm::sin(core::f64::consts::PI * x).0.abs();
-        return rm::log(core::f64::consts::PI / s).0 - lgamma(1.0 - x);
-    }
-    let x = x - 1.0;
-    let mut a = C[0];
-    let t = x + G + 0.5;
-    for (i, c) in C.iter().enumerate().skip(1) {
-        a += c / (x + i as f64);
-    }
-    0.5 * rm::log(2.0 * core::f64::consts::PI).0 + (x + 0.5) * rm::log(t).0 - t + rm::log(a).0
-}
-
-/// `lgammaf`.
-#[unsafe(no_mangle)]
-pub extern "C" fn lgammaf(x: f32) -> f32 {
-    lgamma(f64::from(x)) as f32
-}
-
-/// `lgammal` (`long double` is `double` here).
-#[unsafe(no_mangle)]
-pub extern "C" fn lgammal(x: f64) -> f64 {
-    lgamma(x)
-}
+// The math functions it imports (`_dclass`, `powf`, `lgamma`, ...) are in
+// math.rs.
 
 /// `wcstof`.
 ///
