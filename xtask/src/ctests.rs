@@ -15,6 +15,11 @@
 //! `printf`, not iostreams. `OPOS_CTEST_ONLY=a,b cargo xtask ctest` runs
 //! only the programs named.
 //!
+//! A program `x.c` with an `x.rc` beside it gets those resources (MSVC:
+//! `rc` makes a `.res` linked with it; MinGW: `windres -O coff` makes an
+//! object). A `// libs: version user32` line links those import libraries
+//! with every toolchain.
+//!
 //! Both runs use the same runner (`runtests.exe`, win/runner), which starts
 //! each program with `CreateProcessW` and its output redirected to files.
 //! For OpOS the programs, the runner and its list go on an OpFS disk image;
@@ -130,16 +135,45 @@ fn arguments(src: &Path) -> Result<BTreeMap<String, String>, String> {
         .collect())
 }
 
+/// The import libraries program `p` names on its `// libs: version user32`
+/// line (without `.lib`), for both kinds of toolchain.
+fn libs(src: &Path, p: &str) -> Result<Vec<String>, String> {
+    let path = source(src, p);
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(text.lines().filter_map(|l| l.trim().strip_prefix("// libs:")).flat_map(|l| l.split_whitespace().map(String::from)).collect())
+}
+
+/// Program `p`'s resource script (`p.rc` beside its source), if it has one.
+fn resource_script(src: &Path, p: &str) -> Option<PathBuf> {
+    Some(src.join(format!("{p}.rc"))).filter(|r| r.is_file())
+}
+
 fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<(), String> {
+    let obj = out.join("obj");
+    fs::create_dir_all(&obj).map_err(|e| format!("creating {}: {e}", obj.display()))?;
     match &t.kind {
         Recipe::Msvc(vcvars, flag) => {
-            let obj = out.join("obj");
-            fs::create_dir_all(&obj).map_err(|e| format!("creating {}: {e}", obj.display()))?;
             let mut script = format!("@echo off\r\ncall \"{}\" >nul\r\n", vcvars.display());
             for p in progs {
                 let cpp = if is_cpp(src, p) { "/EHsc " } else { "" };
+                // A resource script is compiled by rc into a .res that the
+                // linker takes with the program.
+                let mut extra = String::new();
+                if let Some(rc) = resource_script(src, p) {
+                    let res = obj.join(format!("{p}-{}.res", t.name));
+                    script.push_str(&format!(
+                        "rc /nologo /fo \"{}\" \"{}\" >\"{}\" || exit /b 1\r\n",
+                        res.display(),
+                        rc.display(),
+                        obj.join(format!("{p}-{}.rc.log", t.name)).display()
+                    ));
+                    extra.push_str(&format!(" \"{}\"", res.display()));
+                }
+                for l in libs(src, p)? {
+                    extra.push_str(&format!(" {l}.lib"));
+                }
                 script.push_str(&format!(
-                    "cl /nologo /O2 {flag} {cpp}\"{}\" /Fe:\"{}\" /Fo:\"{}\" >\"{}\" || exit /b 1\r\n",
+                    "cl /nologo /O2 {flag} {cpp}\"{}\"{extra} /Fe:\"{}\" /Fo:\"{}\" >\"{}\" || exit /b 1\r\n",
                     source(src, p).display(),
                     out.join(format!("{p}-{}.exe", t.name)).display(),
                     obj.join(format!("{p}-{}.obj", t.name)).display(),
@@ -160,12 +194,31 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
                 // C++: the C++ runtime (libstdc++, libgcc's unwinder) linked in.
                 let (driver, extra): (&str, &[&str]) = if is_cpp(src, p) { ("g++.exe", &["-static"]) } else { ("gcc.exe", &[]) };
                 let file = source(src, p);
+                // A resource script becomes a COFF object (windres) linked
+                // with the program.
+                let mut objects = Vec::new();
+                if let Some(rc) = resource_script(src, p) {
+                    let res = obj.join(format!("{p}-{}.res.o", t.name));
+                    let o = Command::new(bin.join("windres.exe"))
+                        .args(["-O", "coff", "-o"])
+                        .arg(&res)
+                        .arg(&rc)
+                        .env("PATH", &path)
+                        .output()
+                        .map_err(|e| format!("running windres: {e}"))?;
+                    if !o.status.success() {
+                        return Err(format!("{} resources of {} failed:\n{}", t.name, rc.display(), String::from_utf8_lossy(&o.stderr)));
+                    }
+                    objects.push(res);
+                }
                 let o = Command::new(bin.join(driver))
                     .arg("-O2")
                     .args(extra)
                     .arg("-o")
                     .arg(&exe)
                     .arg(&file)
+                    .args(&objects)
+                    .args(libs(src, p)?.iter().map(|l| format!("-l{l}")))
                     .env("PATH", &path)
                     .output()
                     .map_err(|e| format!("running {driver}: {e}"))?;
@@ -182,7 +235,8 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
 /// once for all builds of the programs, which load them at run time:
 /// `x.def` becomes the import library `x.lib` (for a DLL that does not
 /// exist, or lacks an export); `x.dll.c` becomes `x.dll` (and `x.lib`);
-/// `x.exe.c` becomes `x.exe`. A source's `// link: ...` lines are added to
+/// `x.exe.c` becomes `x.exe`; an `x.dll.rc` beside `x.dll.c` gives the
+/// helper its resources. A source's `// link: ...` lines are added to
 /// its link command (a `y.lib` there that is another helper's builds that
 /// one first); `// ship-as: name` puts the result on the disk under
 /// another name. Returns the files to put next to the programs; none
@@ -247,8 +301,15 @@ fn build_helpers(tools: &[Toolchain], src: &Path, out: &Path) -> Result<Vec<(Str
     }
     for h in &order {
         let dll = if h.output.ends_with(".dll") { "/LD " } else { "" };
+        // `x.dll.rc` beside `x.dll.c`: its resources go into the helper.
+        let rc = h.source.with_extension("rc");
+        let mut res = String::new();
+        if rc.is_file() {
+            script.push_str(&format!("rc /nologo /fo \"{}.res\" \"{}\" >\"{}.rc.log\" || exit /b 1\r\n", h.output, rc.display(), h.output));
+            res = format!(" \"{}.res\"", h.output);
+        }
         script.push_str(&format!(
-            "cl /nologo /O2 /GS- /MT {dll}\"{}\" /Fe:\"{}\" /link /LIBPATH:\"{}\" {} >\"{}.log\" || exit /b 1\r\n",
+            "cl /nologo /O2 /GS- /MT {dll}\"{}\"{res} /Fe:\"{}\" /link /LIBPATH:\"{}\" {} >\"{}.log\" || exit /b 1\r\n",
             h.source.display(),
             h.output,
             out.display(),
