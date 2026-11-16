@@ -1,0 +1,647 @@
+/* Resources (resources.rc): FindResource and FindResourceEx with numbers,
+   names and "#n", the language each chooses, LoadResource, SizeofResource,
+   LockResource, FreeResource, the enumerations, string tables (LoadString)
+   and version information (GetFileVersionInfo, VerQueryValue), with their
+   errors; in the program itself, in a DLL (resdll.dll, a helper), and in a
+   copy of the program loaded as a data file and as an image resource.
+   Addresses are printed as offsets from the module's base; no paths. */
+// libs: user32 version
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static HMODULE me;
+static char path[MAX_PATH];  /* the program */
+static char copy[MAX_PATH];  /* a copy of it, loaded as data */
+static char text[MAX_PATH];  /* a file that is no image */
+
+static char *base_of(HMODULE h)
+{
+    return (char *)((ULONG_PTR)h & ~(ULONG_PTR)3);
+}
+
+/* What a lookup found: the data (the language it holds) or the error. */
+static void found(const char *what, HMODULE h, HRSRC r, DWORD e)
+{
+    if (!r) {
+        printf("  %s: NULL, error %lu\n", what, e);
+        return;
+    }
+    HGLOBAL g = LoadResource(h, r);
+    DWORD n = SizeofResource(h, r);
+    printf("  %s: \"%s\", %lu bytes\n", what, (const char *)LockResource(g), n);
+}
+
+static void languages(void)
+{
+    static const int ids[] = {300, 301, 302, 304, 306, 307, 309, 310, 311, 312, 313, 314, 315};
+    static const WORD langs[] = {0x0000, 0x0400, 0x0800, 0x0409, 0x0809, 0x0009, 0x0407, 0x0007, 0x0C07, 0x040C, 0x0411, 0x0412, 0x007F, 0x0401, 0x0801, 0x0001};
+    printf("== languages\n");
+    for (int i = 0; i < (int)(sizeof ids / sizeof ids[0]); i++) {
+        char what[64];
+        SetLastError(0xDEAD);
+        HRSRC r = FindResourceA(NULL, MAKEINTRESOURCEA(ids[i]), (LPCSTR)RT_RCDATA);
+        DWORD e = GetLastError();
+        sprintf(what, "%d FindResourceA", ids[i]);
+        found(what, NULL, r, e);
+        SetLastError(0xDEAD);
+        r = FindResourceW(NULL, MAKEINTRESOURCEW(ids[i]), (LPCWSTR)RT_RCDATA);
+        e = GetLastError();
+        sprintf(what, "%d FindResourceW", ids[i]);
+        found(what, NULL, r, e);
+        for (int k = 0; k < (int)(sizeof langs / sizeof langs[0]); k++) {
+            SetLastError(0xDEAD);
+            r = FindResourceExA(NULL, (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(ids[i]), langs[k]);
+            e = GetLastError();
+            sprintf(what, "%d language %04X", ids[i], langs[k]);
+            found(what, NULL, r, e);
+        }
+    }
+}
+
+static void find_a(const char *what, const char *type, const char *name)
+{
+    SetLastError(0xDEAD);
+    HRSRC r = FindResourceA(NULL, name, type);
+    DWORD e = GetLastError();
+    found(what, NULL, r, e);
+}
+
+static void names(void)
+{
+    static const char *ns[] = {"MyName", "MYNAME", "myname", "#300", "#0300", "#300x", "# 300", "#\t300", "#+300", "#++300", "#-300", "#",
+                               "#0", "#0x12C", "#65536", "#70000", "#4294967596", "x#300", "", "MyNam", "MyNameX"};
+    static const char *ts[] = {"MyType", "MYTYPE", "mytype", "#10", "#010", "NoType", "#0", "#65546"};
+    printf("== names\n");
+    for (int i = 0; i < (int)(sizeof ns / sizeof ns[0]); i++) {
+        char what[64];
+        sprintf(what, "name '%s'", ns[i]);
+        find_a(what, (LPCSTR)RT_RCDATA, ns[i]);
+    }
+    for (int i = 0; i < (int)(sizeof ts / sizeof ts[0]); i++) {
+        char what[64];
+        sprintf(what, "type '%s', item1", ts[i]);
+        find_a(what, ts[i], "item1");
+        sprintf(what, "type '%s', 300", ts[i]);
+        find_a(what, ts[i], MAKEINTRESOURCEA(300));
+    }
+    find_a("MYTYPE 5", "MYTYPE", MAKEINTRESOURCEA(5));
+    find_a("NULL name", (LPCSTR)RT_RCDATA, NULL);
+    find_a("NULL type", NULL, MAKEINTRESOURCEA(300));
+    find_a("no such number", (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(999));
+    find_a("no such type", (LPCSTR)RT_BITMAP, MAKEINTRESOURCEA(300));
+    SetLastError(0xDEAD);
+    HRSRC r = FindResourceExW(NULL, L"mytype", L"item2", 0);
+    DWORD e = GetLastError();
+    found("FindResourceExW mytype item2", NULL, r, e);
+    SetLastError(0xDEAD);
+    r = FindResourceExW(NULL, L"#10", L"#0310", 0x409);
+    e = GetLastError();
+    found("FindResourceExW #10 #0310 0409", NULL, r, e);
+    SetLastError(0xDEAD);
+    r = FindResourceExW(NULL, (LPCWSTR)RT_RCDATA, L"myname", 0x407);
+    e = GetLastError();
+    found("FindResourceExW myname 0407", NULL, r, e);
+    SetLastError(0xDEAD);
+    r = FindResourceExW(NULL, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(999), 0x409);
+    e = GetLastError();
+    found("FindResourceExW 999 0409", NULL, r, e);
+}
+
+static void data(void)
+{
+    printf("== data\n");
+    HRSRC r = FindResourceA(NULL, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA);
+    printf("  entry at %lld\n", (long long)((char *)r - (char *)me));
+    SetLastError(0xDEAD);
+    HGLOBAL g = LoadResource(NULL, r);
+    DWORD e = GetLastError();
+    printf("  LoadResource, NULL module: data at %lld, error %lu\n", (long long)((char *)g - (char *)me), e);
+    SetLastError(0xDEAD);
+    void *p = LockResource(g);
+    e = GetLastError();
+    printf("  LockResource: the same %d, error %lu\n", p == (void *)g, e);
+    SetLastError(0xDEAD);
+    BOOL ok = FreeResource(g);
+    e = GetLastError();
+    printf("  FreeResource: %d, error %lu\n", ok, e);
+    SetLastError(0xDEAD);
+    ok = FreeResource(NULL);
+    e = GetLastError();
+    printf("  FreeResource NULL: %d, error %lu\n", ok, e);
+    SetLastError(0xDEAD);
+    p = LockResource(NULL);
+    e = GetLastError();
+    printf("  LockResource NULL: %d, error %lu\n", p == NULL, e);
+    SetLastError(0xDEAD);
+    g = LoadResource(me, NULL);
+    e = GetLastError();
+    printf("  LoadResource NULL: %d, error %lu\n", g == NULL, e);
+    SetLastError(0xDEAD);
+    DWORD n = SizeofResource(me, NULL);
+    e = GetLastError();
+    printf("  SizeofResource NULL: %lu, error %lu\n", n, e);
+    SetLastError(0xDEAD);
+    n = SizeofResource(NULL, r);
+    e = GetLastError();
+    printf("  SizeofResource, NULL module: %lu, error %lu\n", n, e);
+
+    /* Entries that are not the module's. */
+    IMAGE_RESOURCE_DATA_ENTRY fake = *(IMAGE_RESOURCE_DATA_ENTRY *)r;
+    SetLastError(0xDEAD);
+    g = LoadResource(me, (HRSRC)&fake);
+    e = GetLastError();
+    printf("  LoadResource, a copy of the entry: %d, error %lu\n", g == NULL, e);
+    SetLastError(0xDEAD);
+    n = SizeofResource(me, (HRSRC)&fake);
+    e = GetLastError();
+    printf("  SizeofResource, a copy of the entry: %lu, error %lu\n", n, e);
+    SetLastError(0xDEAD);
+    g = LoadResource(me, (HRSRC)((char *)me + 0x1000));
+    e = GetLastError();
+    printf("  LoadResource, code as an entry: %d, error %lu\n", g == NULL, e);
+
+    /* Modules that are no modules, or have no resources. */
+    HMODULE none = LoadLibraryA("resnone.dll");
+    void *heap = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 4096);
+    void *gone = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    VirtualFree(gone, 0, MEM_RELEASE);
+    HMODULE bad[] = {none, (HMODULE)heap, (HMODULE)gone};
+    const char *bad_names[] = {"no resources", "heap memory", "freed memory"};
+    printf("  resnone.dll loaded: %d\n", none != NULL);
+    for (int i = 0; i < 3; i++) {
+        SetLastError(0xDEAD);
+        r = FindResourceA(bad[i], MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA);
+        e = GetLastError();
+        printf("  FindResource, %s: %d, error %lu\n", bad_names[i], r == NULL, e);
+        SetLastError(0xDEAD);
+        g = LoadResource(bad[i], FindResourceA(NULL, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA));
+        e = GetLastError();
+        printf("  LoadResource, %s: %d, error %lu\n", bad_names[i], g == NULL, e);
+    }
+    HeapFree(GetProcessHeap(), 0, heap);
+    FreeLibrary(none);
+}
+
+/* ------------------------------------------------------ enumeration ---- */
+
+static int calls;
+
+static void show_a(const char *what, LPCSTR s)
+{
+    if (IS_INTRESOURCE(s))
+        printf(" %s #%u", what, (unsigned)(ULONG_PTR)s);
+    else
+        printf(" %s '%s'", what, s);
+}
+
+static void show_w(const char *what, LPCWSTR s)
+{
+    if (IS_INTRESOURCE(s))
+        printf(" %s #%u", what, (unsigned)(ULONG_PTR)s);
+    else
+        printf(" %s '%ls'", what, s);
+}
+
+static const char *module_name(HMODULE m)
+{
+    return m == NULL ? "NULL" : m == me ? "program" : "other";
+}
+
+static BOOL CALLBACK lang_a(HMODULE m, LPCSTR type, LPCSTR name, WORD lang, LONG_PTR stop)
+{
+    (void)m;
+    (void)type;
+    (void)name;
+    printf(" %04X", lang);
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK name_a(HMODULE m, LPCSTR type, LPSTR name, LONG_PTR stop)
+{
+    printf("   ");
+    show_a("name", name);
+    printf(" (module %s,", module_name(m));
+    show_a("type", type);
+    printf("):");
+    EnumResourceLanguagesA(m, type, name, lang_a, 0);
+    printf("\n");
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK type_a(HMODULE m, LPSTR type, LONG_PTR stop)
+{
+    printf(" ");
+    show_a("type", type);
+    printf(" (module %s)\n", module_name(m));
+    EnumResourceNamesA(m, type, name_a, 0);
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK type_a_flat(HMODULE m, LPSTR type, LONG_PTR stop)
+{
+    printf("  ");
+    show_a("type", type);
+    printf(" (module %s)\n", module_name(m));
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK lang_w(HMODULE m, LPCWSTR type, LPCWSTR name, WORD lang, LONG_PTR stop)
+{
+    printf("  ");
+    show_w("type", type);
+    show_w("name", name);
+    printf(" language %04X (module %s)\n", lang, module_name(m));
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK name_w(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR stop)
+{
+    printf("  ");
+    show_w("type", type);
+    show_w("name", name);
+    printf(" (module %s)\n", module_name(m));
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK type_w(HMODULE m, LPWSTR type, LONG_PTR stop)
+{
+    printf("  ");
+    show_w("type", type);
+    printf(" (module %s)\n", module_name(m));
+    return ++calls != (int)stop;
+}
+
+#define RUN(label, call)                                                       \
+    do {                                                                       \
+        calls = 0;                                                             \
+        SetLastError(0xDEAD);                                                  \
+        BOOL ok_ = call;                                                       \
+        DWORD e_ = GetLastError();                                             \
+        printf("  %s: %d, error %lu, %d calls\n", label, ok_, e_, calls);      \
+    } while (0)
+
+static void enumerations(HMODULE h)
+{
+    RUN("EnumResourceTypesA", EnumResourceTypesA(h, type_a, 0));
+    RUN("EnumResourceTypesW", EnumResourceTypesW(h, type_w, 0));
+    RUN("EnumResourceTypesA, stopped", EnumResourceTypesA(h, type_a_flat, 1));
+    RUN("EnumResourceNamesW mytype", EnumResourceNamesW(h, L"mytype", name_w, 0));
+    RUN("EnumResourceNamesW #10, stopped", EnumResourceNamesW(h, L"#10", name_w, 3));
+    RUN("EnumResourceNamesA NoType", EnumResourceNamesA(h, "NoType", name_a, 0));
+    RUN("EnumResourceNamesA #70000", EnumResourceNamesA(h, "#70000", name_a, 0));
+    RUN("EnumResourceLanguagesW item1", EnumResourceLanguagesW(h, L"MyType", L"item1", lang_w, 0));
+    RUN("EnumResourceLanguagesW #304", EnumResourceLanguagesW(h, (LPCWSTR)RT_RCDATA, L"#304", lang_w, 0));
+    RUN("EnumResourceLanguagesW 304, stopped", EnumResourceLanguagesW(h, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(304), lang_w, 2));
+    RUN("EnumResourceLanguagesA 999", EnumResourceLanguagesA(h, (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(999), lang_a, 0));
+    RUN("EnumResourceLanguagesA NoType", EnumResourceLanguagesA(h, "NoType", MAKEINTRESOURCEA(1), lang_a, 0));
+    RUN("EnumResourceTypesExW, flags 0", EnumResourceTypesExW(h, type_w, 0, 0, 0));
+    RUN("EnumResourceTypesExW, RESOURCE_ENUM_LN", EnumResourceTypesExW(h, type_w, 0, RESOURCE_ENUM_LN, 0x407));
+    RUN("EnumResourceTypesExA, RESOURCE_ENUM_MUI", EnumResourceTypesExA(h, type_a, 0, RESOURCE_ENUM_MUI, 0));
+    RUN("EnumResourceTypesExW, flags 0x100", EnumResourceTypesExW(h, type_w, 0, 0x100, 0));
+    RUN("EnumResourceNamesExA, RESOURCE_ENUM_LN", EnumResourceNamesExA(h, "MYTYPE", name_a, 0, RESOURCE_ENUM_LN, 0));
+    RUN("EnumResourceLanguagesExW, flags 0", EnumResourceLanguagesExW(h, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(301), lang_w, 0, 0, 0));
+    RUN("EnumResourceTypesA, NULL callback", EnumResourceTypesA(h, NULL, 0));
+    RUN("EnumResourceNamesA, NULL callback", EnumResourceNamesA(h, "MYTYPE", NULL, 0));
+    RUN("EnumResourceNamesA NoType, NULL callback", EnumResourceNamesA(h, "NoType", NULL, 0));
+}
+
+/* ----------------------------------------------------- string tables ---- */
+
+static void dump_w(const WCHAR *s, int n)
+{
+    printf(" [");
+    for (int i = 0; i < n; i++)
+        printf(i ? " %04X" : "%04X", s[i]);
+    printf("]");
+}
+
+static void dump_a(const char *s, int n)
+{
+    printf(" [");
+    for (int i = 0; i < n; i++)
+        printf(i ? " %02X" : "%02X", (unsigned char)s[i]);
+    printf("]");
+}
+
+static void strings(HMODULE h, const UINT *ids, int count)
+{
+    static const int sizes[] = {0, 1, 2, 4, 100};
+    char *base = base_of(h ? h : me);
+    for (int i = 0; i < count; i++) {
+        for (int k = 0; k < (int)(sizeof sizes / sizeof sizes[0]); k++) {
+            WCHAR w[128];
+            char a[128];
+            for (int j = 0; j < 128; j++) {
+                w[j] = 0x5858;
+                a[j] = 'X';
+            }
+            SetLastError(0xDEAD);
+            int n = LoadStringW(h, ids[i], w, sizes[k]);
+            DWORD e = GetLastError();
+            printf("  W %u/%d: %d, error %lu", ids[i], sizes[k], n, e);
+            if (sizes[k] == 0) {
+                const WCHAR *p = *(const WCHAR **)w;
+                if (*(ULONG_PTR *)w == 0x5858585858585858ull)
+                    printf(" (no pointer)");
+                else {
+                    printf(" at %lld", (long long)((const char *)p - base));
+                    dump_w(p, n);
+                }
+            } else
+                dump_w(w, sizes[k] < 8 ? sizes[k] + 1 : (n + 2 < 128 ? n + 2 : 128));
+            printf("\n");
+            SetLastError(0xDEAD);
+            n = LoadStringA(h, ids[i], a, sizes[k]);
+            e = GetLastError();
+            printf("  A %u/%d: %d, error %lu", ids[i], sizes[k], n, e);
+            dump_a(a, sizes[k] < 8 ? sizes[k] + 1 : (n > 0 && n + 2 < 128 ? n + 2 : 2));
+            printf("\n");
+        }
+    }
+}
+
+static void string_tables(void)
+{
+    static const UINT ids[] = {1, 2, 3, 4, 15, 16, 17, 40, 100, 65535, 200, 5000, 0x10001};
+    printf("== string tables\n");
+    strings(NULL, ids, (int)(sizeof ids / sizeof ids[0]));
+    WCHAR w[8];
+    SetLastError(0xDEAD);
+    int n = LoadStringW(me, 1, NULL, 8);
+    DWORD e = GetLastError();
+    printf("  LoadStringW, NULL buffer: %d, error %lu\n", n, e);
+    HMODULE none = LoadLibraryA("resnone.dll");
+    SetLastError(0xDEAD);
+    n = LoadStringW(none, 1, w, 8);
+    e = GetLastError();
+    printf("  LoadStringW, no resources: %d, error %lu, %04X\n", n, e, w[0]);
+    FreeLibrary(none);
+}
+
+/* --------------------------------------------- version information ---- */
+
+static void hexdump(const unsigned char *p, int n)
+{
+    for (int i = 0; i < n; i += 16) {
+        printf("  %04X:", i);
+        for (int j = i; j < i + 16 && j < n; j++)
+            printf(" %02X", p[j]);
+        printf("\n");
+    }
+}
+
+static const char *queries[] = {
+    "\\", "", "\\\\", "\\VarFileInfo\\Translation", "\\VARFILEINFO\\translation", "\\VarFileInfo", "\\VarFileInfo\\",
+    "\\StringFileInfo\\040904b0\\FileDescription", "\\StringFileInfo\\040904B0\\filedescription", "StringFileInfo\\040904b0\\FileVersion",
+    "\\StringFileInfo\\040904b0\\FileVersion\\", "\\StringFileInfo\\\\040904b0\\FileVersion", "\\StringFileInfo\\040904b0\\Empty",
+    "\\StringFileInfo\\040904b0\\Accent", "\\StringFileInfo\\040904b0\\Missing", "\\StringFileInfo\\040904b0", "\\StringFileInfo",
+    "\\StringFileInfo\\040704b0\\FileDescription", "\\StringFileInfo\\041104b0\\FileDescription", "/StringFileInfo/040904b0/FileVersion",
+    "\\StringFileInfo\\040904b0\\CompanyName", "\\StringFileInfo\\040904b0\\Company", "\\StringFileInfo\\040904b0\\FileVersionX",
+    "\\Missing", "\\VarFileInfo\\Translation\\x",
+};
+
+static void query(unsigned char *buf, const char *q, int ansi)
+{
+    void *p = (void *)(ULONG_PTR)0x1234;
+    UINT len = 0xDEAD;
+    BOOL ok;
+    SetLastError(0xDEAD);
+    if (ansi)
+        ok = VerQueryValueA(buf, q, &p, &len);
+    else {
+        WCHAR w[128];
+        MultiByteToWideChar(CP_ACP, 0, q, -1, w, 128);
+        ok = VerQueryValueW(buf, w, &p, &len);
+    }
+    DWORD e = GetLastError();
+    printf("  %c '%s': %d, error %lu, length %u", ansi ? 'A' : 'W', q, ok, e, len);
+    if (p == (void *)(ULONG_PTR)0x1234)
+        printf(", no pointer");
+    else
+        printf(", at %lld", (long long)((unsigned char *)p - buf));
+    if (ok && len < 100) {
+        UINT bytes = ansi || !strstr(q, "String") ? len : 2 * len;
+        printf(" [");
+        for (UINT j = 0; j < bytes && j < 64; j++)
+            printf(j ? " %02X" : "%02X", ((unsigned char *)p)[j]);
+        printf("]");
+    }
+    printf("\n");
+}
+
+static void version_size(const char *what, const char *file)
+{
+    DWORD h = 0xDEAD;
+    SetLastError(0xDEAD);
+    DWORD n = GetFileVersionInfoSizeA(file, &h);
+    DWORD e = GetLastError();
+    printf("  GetFileVersionInfoSizeA, %s: %lu, handle %lu, error %lu\n", what, n, h, e);
+}
+
+static void version(void)
+{
+    printf("== version information\n");
+    WCHAR wpath[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, path, -1, wpath, MAX_PATH);
+    version_size("the program", path);
+    version_size("the DLL", "resdll.dll");
+    version_size("a DLL without resources", "resnone.dll");
+    version_size("a file that is not there", "nosuchfile.dll");
+    version_size("a file that is no image", text);
+    DWORD h = 0xDEAD;
+    SetLastError(0xDEAD);
+    DWORD n = GetFileVersionInfoSizeW(wpath, &h);
+    DWORD e = GetLastError();
+    printf("  GetFileVersionInfoSizeW: %lu, handle %lu, error %lu\n", n, h, e);
+    SetLastError(0xDEAD);
+    DWORD nx = GetFileVersionInfoSizeExW(FILE_VER_GET_NEUTRAL, wpath, &h);
+    e = GetLastError();
+    printf("  GetFileVersionInfoSizeExW: the same %d, error %lu\n", nx == n, e);
+
+    unsigned char *buf = (unsigned char *)malloc(n + 64);
+    memset(buf, 0xCC, n + 64);
+    SetLastError(0xDEAD);
+    BOOL ok = GetFileVersionInfoW(wpath, 0, n, buf);
+    e = GetLastError();
+    printf("  GetFileVersionInfoW: %d, error %lu\n", ok, e);
+    hexdump(buf, (int)n + 16);
+    for (int i = 0; i < (int)(sizeof queries / sizeof queries[0]); i++)
+        query(buf, queries[i], 0);
+    for (int i = 0; i < (int)(sizeof queries / sizeof queries[0]); i++)
+        query(buf, queries[i], 1);
+    printf("  after the ANSI queries:\n");
+    hexdump(buf, (int)n + 16);
+
+    memset(buf, 0xCC, n + 64);
+    SetLastError(0xDEAD);
+    ok = GetFileVersionInfoA(path, 0, n + 64, buf);
+    e = GetLastError();
+    printf("  GetFileVersionInfoA, a bigger buffer: %d, error %lu\n", ok, e);
+    hexdump(buf + n - 16, 80);
+
+    /* Buffers that are too small. */
+    DWORD sizes[] = {0, 4, 91, 92, 95, 96, 120, 187, 189, 300, n / 2, n - 1};
+    for (int i = 0; i < (int)(sizeof sizes / sizeof sizes[0]); i++) {
+        for (int ex = 0; ex < 2; ex++) {
+            memset(buf, 0xCC, n + 64);
+            SetLastError(0xDEAD);
+            ok = ex ? GetFileVersionInfoExW(FILE_VER_GET_NEUTRAL, wpath, 0, sizes[i], buf) : GetFileVersionInfoW(wpath, 0, sizes[i], buf);
+            e = GetLastError();
+            int last = 0;
+            for (int j = 0; j < (int)n + 64; j++)
+                if (buf[j] != 0xCC)
+                    last = j + 1;
+            printf("  %s, %lu bytes: %d, error %lu, %d bytes written, root length %u\n", ex ? "GetFileVersionInfoExW" : "GetFileVersionInfoW", sizes[i], ok, e, last,
+                   *(WORD *)buf);
+            if (ok) {
+                query(buf, "\\", 0);
+                query(buf, "\\StringFileInfo\\040904b0\\CompanyName", 0);
+            }
+        }
+    }
+
+    SetLastError(0xDEAD);
+    ok = GetFileVersionInfoA("resnone.dll", 0, n, buf);
+    e = GetLastError();
+    printf("  GetFileVersionInfoA, no resources: %d, error %lu\n", ok, e);
+    SetLastError(0xDEAD);
+    ok = GetFileVersionInfoA("nosuchfile.dll", 0, n, buf);
+    e = GetLastError();
+    printf("  GetFileVersionInfoA, not there: %d, error %lu\n", ok, e);
+
+    /* The DLL's. */
+    n = GetFileVersionInfoSizeA("resdll.dll", NULL);
+    memset(buf, 0xCC, n + 64);
+    SetLastError(0xDEAD);
+    ok = GetFileVersionInfoA("resdll.dll", 0, n, buf);
+    e = GetLastError();
+    printf("  GetFileVersionInfoA, the DLL: %d, error %lu\n", ok, e);
+    VS_FIXEDFILEINFO *fixed;
+    UINT len;
+    if (VerQueryValueA(buf, "\\", (void **)&fixed, &len))
+        printf("  the DLL's file version %u.%u.%u.%u, %u bytes\n", HIWORD(fixed->dwFileVersionMS), LOWORD(fixed->dwFileVersionMS), HIWORD(fixed->dwFileVersionLS),
+               LOWORD(fixed->dwFileVersionLS), len);
+    query(buf, "\\StringFileInfo\\040904b0\\FileDescription", 1);
+    free(buf);
+}
+
+/* ------------------------------------------------------------- DLLs ---- */
+
+static void dll(void)
+{
+    printf("== a DLL\n");
+    HMODULE h = LoadLibraryA("resdll.dll");
+    printf("  resdll.dll loaded: %d\n", h != NULL);
+    if (!h)
+        return;
+    SetLastError(0xDEAD);
+    HRSRC r = FindResourceA(h, "dlldata", (LPCSTR)RT_RCDATA);
+    DWORD e = GetLastError();
+    found("FindResourceA dlldata", h, r, e);
+    printf("  entry at %lld\n", (long long)((char *)r - (char *)h));
+    SetLastError(0xDEAD);
+    r = FindResourceA(h, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA);
+    e = GetLastError();
+    found("FindResourceA 310", h, r, e);
+    SetLastError(0xDEAD);
+    HGLOBAL g = LoadResource(h, FindResourceA(NULL, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA));
+    e = GetLastError();
+    printf("  LoadResource, the program's entry: %d, error %lu\n", g == NULL, e);
+    static const UINT ids[] = {1, 20, 21};
+    strings(h, ids, 3);
+    RUN("EnumResourceTypesA", EnumResourceTypesA(h, type_a, 0));
+    FreeLibrary(h);
+}
+
+/* ------------------------------------------------------- data files ---- */
+
+static void data_file(DWORD flags)
+{
+    printf("== the program's copy loaded with flags %lu\n", flags);
+    SetLastError(0xDEAD);
+    HMODULE h = LoadLibraryExA(copy, NULL, flags);
+    DWORD e = GetLastError();
+    printf("  handle & 3: %d, error %lu\n", (int)((ULONG_PTR)h & 3), e);
+    if (!h)
+        return;
+    char *base = base_of(h);
+    SetLastError(0xDEAD);
+    HRSRC r = FindResourceA(h, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA);
+    e = GetLastError();
+    printf("  entry at %lld, error %lu\n", (long long)((char *)r - base), e);
+    found("FindResourceA 310", h, r, e);
+    HGLOBAL g = LoadResource(h, r);
+    printf("  data at %lld\n", (long long)((char *)g - base));
+    SetLastError(0xDEAD);
+    g = LoadResource(NULL, r);
+    e = GetLastError();
+    printf("  LoadResource of its entry with the program: %d, error %lu\n", g == NULL, e);
+    SetLastError(0xDEAD);
+    r = FindResourceA(h, "myname", (LPCSTR)RT_RCDATA);
+    e = GetLastError();
+    found("FindResourceA myname", h, r, e);
+    SetLastError(0xDEAD);
+    r = FindResourceExA(h, (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(304), 0x0C07);
+    e = GetLastError();
+    found("FindResourceExA 304 0C07", h, r, e);
+    static const UINT ids[] = {3, 17, 200};
+    strings(h, ids, 3);
+    RUN("EnumResourceTypesA", EnumResourceTypesA(h, type_a, 0));
+    SetLastError(0xDEAD);
+    BOOL ok = FreeLibrary(h);
+    e = GetLastError();
+    printf("  FreeLibrary: %d, error %lu\n", ok, e);
+}
+
+static void copy_file(const char *from, const char *to)
+{
+    HANDLE in = CreateFileA(from, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE out = CreateFileA(to, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    static char buf[65536];
+    DWORD n, w;
+    while (in != INVALID_HANDLE_VALUE && out != INVALID_HANDLE_VALUE && ReadFile(in, buf, sizeof buf, &n, NULL) && n)
+        WriteFile(out, buf, n, &w, NULL);
+    if (in == INVALID_HANDLE_VALUE || out == INVALID_HANDLE_VALUE)
+        printf("  cannot copy the program\n");
+    CloseHandle(in);
+    CloseHandle(out);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    me = GetModuleHandleA(NULL);
+    GetModuleFileNameA(NULL, path, MAX_PATH);
+    /* resources-<build>.exe: the copy and the text file are the build's
+       own, next to it. */
+    strcpy(copy, path);
+    strcpy(copy + strlen(copy) - 4, ".copy");
+    strcpy(text, path);
+    strcpy(text + strlen(text) - 4, ".txt");
+    copy_file(path, copy);
+    HANDLE f = CreateFileA(text, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD written;
+    WriteFile(f, "not an image\r\n", 14, &written, NULL);
+    CloseHandle(f);
+
+    languages();
+    names();
+    data();
+    printf("== enumerations of the program\n");
+    enumerations(NULL);
+    string_tables();
+    version();
+    dll();
+    data_file(LOAD_LIBRARY_AS_DATAFILE);
+    data_file(LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    data_file(LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    printf("== a file that is no image\n");
+    SetLastError(0xDEAD);
+    HMODULE h = LoadLibraryExA(text, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    DWORD e = GetLastError();
+    printf("  LoadLibraryExA as a data file: %d, error %lu\n", h == NULL, e);
+    DeleteFileA(copy);
+    DeleteFileA(text);
+    return 0;
+}
