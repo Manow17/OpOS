@@ -525,11 +525,12 @@ pub unsafe extern "C" fn _mbstowcs_s_l(converted: *mut usize, dst: *mut u16, siz
 }
 
 /// `wctomb_s` in locale `l`: `*len` gets 1, or -1 after an error. A null
-/// buffer only asks the length (still EILSEQ for a character without a
-/// byte). In the C locale a size of 0 is ERANGE and
-/// a character without a byte clears the buffer; in a locale a size of 0
-/// answers 1 (what the Windows conversion needs) and a character without a
-/// byte writes `?`.
+/// buffer with size 0 only asks the length (still EILSEQ for a character
+/// without a byte); with a size it asks whether the encoding has shift
+/// states (0, length 0). A character without a byte is EILSEQ whatever the
+/// size; otherwise in the C locale a size of 0 is ERANGE, in a locale it
+/// answers 1 (what the Windows conversion needs). A character without a
+/// byte clears the buffer in the C locale and writes `?` in a locale.
 ///
 /// # Safety
 /// `len` is null or writable; `dst` is null or has `size` bytes.
@@ -540,20 +541,17 @@ unsafe fn to_narrow_s(l: &locale::Locale, len: *mut i32, dst: *mut u8, size: usi
             unsafe { *len = v };
         }
     };
-    if dst.is_null() {
-        if size != 0 {
-            return invalid();
-        }
-        if l.wide_to_mb(wc).is_none() {
-            set(-1);
-            return fail(EILSEQ);
-        }
-        set(1);
+    if dst.is_null() && size != 0 {
+        set(0);
         return 0;
     }
     let c = l.is_c_ctype();
     if size == 0 {
-        if c {
+        if l.wide_to_mb(wc).is_none() {
+            set(-1);
+            return fail(EILSEQ);
+        }
+        if c && !dst.is_null() {
             set(-1);
             return too_small(ERANGE);
         }

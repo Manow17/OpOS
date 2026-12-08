@@ -204,6 +204,33 @@ static void wcstombs_s_limits(void)
     setlocale(LC_ALL, "C");
 }
 
+/* wctomb_s: a null buffer with a size asks whether the encoding has
+   shift states (0, length 0); a size of 0 is checked after the character
+   (EILSEQ before ERANGE). */
+static void wctomb_s_sizes(void)
+{
+    static const wchar_t wcs[] = {L'a', 0x00E9, 0x20AC, 0x4E00, 0};
+    const char *loc[] = {"C", "English_United States.1252"};
+    for (int t = 0; t < 2; t++) {
+        setlocale(LC_ALL, loc[t]);
+        for (int i = 0; i < 5; i++) {
+            unsigned char nb[4];
+            memset(nb, 0xCC, sizeof nb);
+            int len = 777;
+            errno = 0;
+            int ret = wctomb_s(&len, NULL, 5, wcs[i]);
+            int e = errno;
+            printf("%s wctomb_s %X: null 5 %d errno %d len %d", loc[t], (unsigned)wcs[i], ret, e, len);
+            len = 777;
+            errno = 0;
+            ret = wctomb_s(&len, (char *)nb, 0, wcs[i]);
+            e = errno;
+            printf(" | size 0 %d errno %d len %d %02X\n", ret, e, len, nb[0]);
+        }
+    }
+    setlocale(LC_ALL, "C");
+}
+
 #ifdef _MSC_VER
 /* The _s conversions report a buffer too small as an invalid parameter;
    MinGW's start-up code installs a handler that returns, this does the
@@ -488,6 +515,7 @@ int main(void)
     }
     negative_classes();
     wcstombs_s_limits();
+    wctomb_s_sizes();
     printf("end: \"%s\"\n", setlocale(LC_ALL, NULL));
     return 0;
 }
