@@ -268,6 +268,16 @@ static VOID CALLBACK lets_go_then_sleeps(PTP_CALLBACK_INSTANCE inst, PVOID ctx, 
     let_go_done = 1;
 }
 
+static volatile LONG tcount;
+
+static VOID CALLBACK count_timer(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t)
+{
+    (void)inst;
+    (void)ctx;
+    (void)t;
+    InterlockedIncrement(&tcount);
+}
+
 /* Sorts `s` (a few letters) so that the order of calls does not matter. */
 static const char *sorted(char *s, LONG n)
 {
@@ -683,6 +693,24 @@ int main(void)
     CloseThreadpoolCleanupGroup(g);
     DestroyThreadpoolEnvironment(&genv);
     CloseThreadpool(pool);
+
+    /* SetThreadpoolTimerEx says whether the timer was due to fire: a
+       one-shot timer that fired is not, though it still counts as set. */
+    t = CreateThreadpoolTimer(count_timer, NULL, NULL);
+    due = relative_ms(10);
+    SetThreadpoolTimer(t, &due, 0, 0);
+    for (int i = 0; i < 10000 && tcount == 0; i++)
+        Sleep(1);
+    WaitForThreadpoolTimerCallbacks(t, FALSE);
+    BOOL set = IsThreadpoolTimerSet(t);
+    due = relative_ms(100000);
+    BOOL was_due = SetThreadpoolTimerEx(t, &due, 0, 0);
+    BOOL was_due2 = SetThreadpoolTimerEx(t, &due, 0, 0);
+    printf("a one-shot timer that fired %ld time(s): set %d, SetThreadpoolTimerEx says %d, then %d\n", tcount, set, was_due, was_due2);
+    SetThreadpoolTimer(t, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(t, TRUE);
+    CloseThreadpoolTimer(t);
+    tcount = 0;
     printf("done\n");
     return 0;
 }

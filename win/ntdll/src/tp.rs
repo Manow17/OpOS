@@ -118,7 +118,9 @@ struct Object {
     /// running one (until it returns, associated or not), and the
     /// registration of a timer or a wait.
     refs: u32,
+    /// Set and not stopped (a one-shot timer that fired stays set).
     timer_set: bool,
+    /// In the timer list: due to fire.
     timer_linked: bool,
     /// Absolute NT time (100 ns since 1601).
     due: i64,
@@ -1089,13 +1091,14 @@ pub unsafe extern "system" fn TpSimpleTryPost(callback: usize, context: usize, e
 
 /// Sets a timer to fire at `due` (negative: that long from now; a FILETIME
 /// otherwise) and then every `period_ms`, or stops it for a null `due`.
-/// Returns whether it was set before.
+/// Returns whether it was due to fire (a one-shot timer that fired is not,
+/// though it counts as set).
 fn set_timer(timer: usize, due: *const i64, period_ms: u32) -> bool {
     let o = timer as *mut Object;
     lock();
     // SAFETY: the application's timer; `due` is null or a FILETIME.
     let was = unsafe {
-        let was = (*o).timer_set;
+        let was = (*o).timer_linked;
         if due.is_null() {
             unset_timer(o);
         } else {
