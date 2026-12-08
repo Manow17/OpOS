@@ -269,8 +269,13 @@ pub trait Owner: Send + Sync {
 }
 
 enum State {
-    /// Waiting; the owner, once the request is queued somewhere.
-    Pending(Option<Weak<dyn Owner>>),
+    /// Waiting; the owner, once the request is queued somewhere, and
+    /// whether a cancel came before it was (the call that queues it then
+    /// cancels it, see [`Irp::cancel_if_requested`]).
+    Pending(Option<Weak<dyn Owner>>, bool),
+    /// Taken by the thread that completes it, which is still writing the
+    /// data, the status block and the events.
+    Completing,
     Done(NtStatus, u64),
 }
 
@@ -307,7 +312,7 @@ impl Irp {
             agnostic: file.is_bound(),
             buffer,
             length,
-            state: SpinLock::new(State::Pending(None)),
+            state: SpinLock::new(State::Pending(None, false)),
             done: WaitQueue::new(),
             kernel_data: SpinLock::new(Vec::new()),
         });
@@ -343,7 +348,7 @@ impl Irp {
             agnostic: true,
             buffer: 0,
             length,
-            state: SpinLock::new(State::Pending(None)),
+            state: SpinLock::new(State::Pending(None, false)),
             done: WaitQueue::new(),
             kernel_data: SpinLock::new(Vec::new()),
         })
@@ -356,7 +361,7 @@ impl Irp {
 
     /// Records who holds the pending request (for cancelling it).
     pub fn set_owner(&self, owner: Weak<dyn Owner>) {
-        if let State::Pending(o) = &mut *self.state.lock() {
+        if let State::Pending(o, _) = &mut *self.state.lock() {
             *o = Some(owner);
         }
     }
@@ -375,23 +380,33 @@ impl Irp {
         }
     }
 
-    /// Takes the request for completing; false if it is already done.
-    fn take(&self, status: NtStatus, info: u64) -> bool {
+    /// Takes the request for completing; false if it is already done or
+    /// being completed.
+    fn take(&self) -> bool {
         let mut s = self.state.lock();
-        if matches!(*s, State::Done(..)) {
+        if !matches!(*s, State::Pending(..)) {
             return false;
         }
-        *s = State::Done(status, info);
+        *s = State::Completing;
         true
+    }
+
+    /// The completion is reported: only now may the thread that waits for
+    /// the request (a synchronous file's) return to its caller, whose
+    /// buffer and status block have been written.
+    fn done(&self, status: NtStatus, info: u64) {
+        *self.state.lock() = State::Done(status, info);
+        self.done.wake_all();
     }
 
     /// Completes the request from any thread: `data` (a read's bytes) goes
     /// into the caller's buffer, then the completion is reported. Returns
     /// false if it was done already.
     pub fn complete(self: &Arc<Self>, status: NtStatus, data: &[u8], info: u64) -> bool {
-        if !self.take(status, info) {
+        if !self.take() {
             return false;
         }
+        test_hold();
         self.unlist();
         if let Some(p) = self.process.upgrade() {
             if !data.is_empty() {
@@ -402,7 +417,7 @@ impl Irp {
             self.kernel_data.lock().extend_from_slice(data);
             self.completion.finish_events(status, info, false);
         }
-        self.done.wake_all();
+        self.done(status, info);
         true
     }
 
@@ -410,12 +425,12 @@ impl Irp {
     /// thread, in its own process; the data is already in place). Returns
     /// the status the call returns (see [`Completion::finish`]).
     pub fn complete_here(self: &Arc<Self>, status: NtStatus, info: u64) -> NtStatus {
-        if !self.take(status, info) {
+        if !self.take() {
             return status;
         }
         self.unlist();
         let r = self.completion.finish(None, status, info, true);
-        self.done.wake_all();
+        self.done(status, info);
         r
     }
 
@@ -423,21 +438,35 @@ impl Irp {
     pub fn result(&self) -> Option<(NtStatus, u64)> {
         match *self.state.lock() {
             State::Done(s, i) => Some((s, i)),
-            State::Pending(_) => None,
+            State::Pending(..) | State::Completing => None,
         }
     }
 
     /// Cancels the request if it is still pending: it completes with
-    /// STATUS_CANCELLED.
+    /// STATUS_CANCELLED. A request not queued anywhere yet (its call is
+    /// still on its way) is marked, and cancelled by that call once it
+    /// has queued it.
     pub fn cancel(self: &Arc<Self>) {
-        let owner = match &*self.state.lock() {
-            State::Pending(o) => o.clone(),
-            State::Done(..) => return,
+        let owner = match &mut *self.state.lock() {
+            State::Pending(Some(o), _) => o.clone(),
+            State::Pending(None, requested) => {
+                *requested = true;
+                return;
+            }
+            State::Completing | State::Done(..) => return,
         };
-        if let Some(o) = owner.and_then(|o| o.upgrade()) {
+        if let Some(o) = owner.upgrade() {
             if o.withdraw(self) {
                 self.complete(CANCELLED, &[], 0);
             }
+        }
+    }
+
+    /// For the call that queued the request (left it pending): cancels it
+    /// now if a cancel came while it was on its way.
+    pub fn cancel_if_requested(self: &Arc<Self>) {
+        if matches!(*self.state.lock(), State::Pending(_, true)) {
+            self.cancel();
         }
     }
 
@@ -455,6 +484,25 @@ impl Irp {
 
     fn of_thread(&self, t: &Arc<Thread>) -> bool {
         core::ptr::eq(self.thread.as_ptr(), Arc::as_ptr(t))
+    }
+}
+
+/// Self-test hook: microseconds a completion waits after taking its
+/// request and before writing anything (0 = none), so a test can look at
+/// the request in that state every time.
+static TEST_COMPLETE_HOLD_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_test_complete_hold(us: u64) {
+    TEST_COMPLETE_HOLD_US.store(us, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn test_hold() {
+    let us = TEST_COMPLETE_HOLD_US.load(core::sync::atomic::Ordering::Relaxed);
+    if us != 0 {
+        let end = crate::arch::cpu::rdtsc().saturating_add(crate::time::us_to_ticks(us));
+        while crate::arch::cpu::rdtsc() < end {
+            core::hint::spin_loop();
+        }
     }
 }
 

@@ -159,6 +159,7 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("completion_ports_queue_packets", asyncio::completion_ports_queue_packets),
     ("anonymous_pipes_quota_and_end", asyncio::anonymous_pipes_quota_and_end),
     ("named_pipes_messages_and_states", asyncio::named_pipes_messages_and_states),
+    ("requests_done_only_when_written", asyncio::requests_done_only_when_written),
 ];
 
 /// spin.exe's thread, once it runs user code.

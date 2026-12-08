@@ -168,6 +168,8 @@ fn finish(end: &End, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>) -> SysR
             if end.io.is_synchronous() { result(status) } else { Ok(PENDING) }
         }
         Ok(Outcome::Pending) => {
+            // CancelIoEx may have come before the request was queued.
+            irp.cancel_if_requested();
             if end.io.is_synchronous() {
                 let (status, _) = irp.wait()?;
                 result(status)

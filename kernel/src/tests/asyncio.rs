@@ -201,6 +201,38 @@ pub fn anonymous_pipes_quota_and_end() -> TestResult {
     Ok(())
 }
 
+/// A request is done only once its completion is written: a thread that
+/// waits for it (a synchronous handle's) must not return while another
+/// thread is still copying the data and writing the status block. And a
+/// cancel that comes before a request is queued is not lost.
+pub fn requests_done_only_when_written() -> TestResult {
+    let (r, w) = npfs::create_anonymous(64, READ, WRITE);
+    let (rirp, o) = read(&r, 10).map_err(|e| format!("read: {}", nt::name(e)))?;
+    check!(matches!(o, Outcome::Pending));
+    // The writer completes the read and stops for 30 ms after taking it.
+    crate::io::set_test_complete_hold(30_000);
+    let writer = sched::spawn("pipe-writer", move || {
+        let _ = write(&w, b"xyz");
+    });
+    sched::sleep_ms(10);
+    let completing = rirp.result();
+    let r1 = rirp.wait();
+    let data = rirp.kernel_data();
+    crate::io::set_test_complete_hold(0);
+    writer.join();
+    check!(completing.is_none(), "a read being completed already had a result: {completing:?}");
+    check!(r1 == Ok((SUCCESS, 3)) && data == b"xyz", "the wait returned {r1:?} with {data:?} in the buffer");
+    // CancelIoEx between listing a request and queueing it.
+    let (r2, _w2) = npfs::create_anonymous(64, READ, WRITE);
+    let irp = Irp::detached(&r2.io, 10);
+    irp.cancel();
+    check!(irp.result().is_none(), "a request not queued yet completed when cancelled");
+    check!(matches!(r2.read(&irp), Ok(Outcome::Pending)), "the read did not wait");
+    irp.cancel_if_requested();
+    check!(irp.result() == Some((CANCELLED, 0)), "a cancel before the request was queued was lost: {:?}", irp.result());
+    Ok(())
+}
+
 pub fn named_pipes_messages_and_states() -> TestResult {
     const NAME: &str = "opos-selftest-pipe";
     let create = |max| npfs::create_server(NAME, READ | WRITE, false, true, true, false, npfs::DUPLEX, max, [64, 64], -100_000, false);
