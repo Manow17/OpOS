@@ -115,7 +115,7 @@ fn ours_counted<C: Unit>(input: &[C], len: usize, nul_ends: bool, fmt: &[C], spe
     let f = Frame::new(spec);
     let mut inp = StrInput { p: input.as_ptr(), len, at: 0, nul_ends };
     let mut args = SliceArgs { args: &f.slots, at: 0 };
-    let space = WideSpace(&CLocale);
+    let space = WideSpace { loc: &CLocale, msvcrt: opt.msvcrt };
     let loc: &dyn Locale = if C::WIDE { &space } else { &CLocale };
     // SAFETY: NUL-terminated format; buffers of 64 bytes for the cases.
     let o = unsafe { scan(&mut inp, fmt.as_ptr(), &mut args, opt, loc) };
@@ -681,37 +681,54 @@ fn counted_input() {
 fn wide_to_narrow() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rep = Report(Vec::new(), false);
-    let cases: &[(&[u16], &str)] = &[
-        (&[0x61, 0x100, 0x62, 0], "%hs%n"),
-        (&[0x61, 0x100, 0x62, 0], "%s%n"),
-        (&[0x20AC, 0], "%hc%n"),
-        (&[0xFF, 0x41, 0], "%hs"),
-        (&[0x61, 0x100, 0x62, 0], "%h[^b]%n"),
-        (&[0x100, 0x20, 0x31, 0], "%*hs%d"),
+    let d = default_args();
+    let cases: Vec<(&[u16], &str, Vec<A>, bool)> = vec![
+        (&[0x61, 0x100, 0x62, 0], "%hs%n", d.clone(), false),
+        (&[0x61, 0x100, 0x62, 0], "%s%n", d.clone(), false),
+        (&[0x20AC, 0], "%hc%n", d.clone(), false),
+        (&[0xFF, 0x41, 0], "%hs", d.clone(), false),
+        (&[0x61, 0x100, 0x62, 0], "%h[^b]%n", d.clone(), false),
+        (&[0x100, 0x20, 0x31, 0], "%*hs%d", d.clone(), false),
+        // msvcrt: a field stores at least one byte or fails.
+        (&[0x4E00, 0], "%hs", d.clone(), false),
+        (&[0x61, 0x4E00, 0], "%hs", d.clone(), false),
+        (&[0x4E00, 0x61, 0], "%hs", d.clone(), false),
+        (&[0x4E00, 0x20, 0x35, 0], "%hs %d", d.clone(), false),
+        (&[0x78, 0x4E00, 0], "%2hc", d.clone(), false),
+        (&[0x4E00, 0x78, 0], "%2hc", d.clone(), false),
+        (&[0x4E00, 0x4E00, 0], "%2hc", d.clone(), false),
+        (&[0x4E00, 0x2C, 0], "%h[^,]", d.clone(), false),
+        (&[0x4E00, 0x2C, 0], "%h[^,]%n", d.clone(), false),
+        // msvcrt's iswspace(U+0085) is 0, the UCRT's 1.
+        (&[0x85, 0x35, 0], "%d", d.clone(), false),
+        (&[0xA0, 0x35, 0], "%d", d.clone(), false),
+        (&[0x35, 0x85, 0x36, 0], "%d %d", d.clone(), false),
     ];
-    for &(input, fmt) in cases {
-        let case = format!("{input:x?} {fmt:?}");
+    for (input, fmt, spec, secure) in &cases {
+        let (input, spec, secure) = (*input, spec.as_slice(), *secure);
+        let case = if secure { format!("{input:x?} {fmt:?} {spec:?}") } else { format!("{input:x?} {fmt:?}") };
         let f = w(fmt.as_bytes());
-        let spec = default_args();
+        let call: Wide = if secure { swscanf_s } else { swscanf };
         let theirs = real(
             "msvcrt",
             |fr| {
                 let a = fr.slots;
                 // SAFETY: valid strings and buffers.
-                unsafe { swscanf(input.as_ptr(), f.as_ptr(), a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]) }
+                unsafe { call(input.as_ptr(), f.as_ptr(), a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]) }
             },
-            &spec,
+            spec,
         );
-        let mine = ours(input, usize::MAX, &f, &spec, &Options::MSVCRT);
+        let mine = ours(input, usize::MAX, &f, spec, &Options { secure, ..Options::MSVCRT });
         rep.add(&case, "msW".into(), theirs, mine);
         for o in UCRT_OPTIONS {
+            let o = o | u64::from(secure);
             // SAFETY: as above.
             let theirs = real(
                 "ucrtbase",
                 |fr| unsafe { __stdio_common_vswscanf(o, input.as_ptr(), usize::MAX, f.as_ptr(), std::ptr::null_mut(), fr.slots.as_ptr()) },
-                &spec,
+                spec,
             );
-            let mine = ours(input, usize::MAX, &f, &spec, &Options::ucrt(o));
+            let mine = ours(input, usize::MAX, &f, spec, &Options::ucrt(o));
             rep.add(&case, format!("u{o}W"), theirs, mine);
         }
     }

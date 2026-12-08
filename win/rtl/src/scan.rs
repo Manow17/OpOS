@@ -172,24 +172,31 @@ impl Locale for CLocale {
     }
 }
 
-/// A locale for the wide functions, which classify by Unicode.
-pub struct WideSpace<'a>(pub &'a dyn Locale);
+/// A locale for the wide functions, which classify by Unicode (msvcrt's
+/// `iswspace` leaves out U+0085).
+pub struct WideSpace<'a> {
+    pub loc: &'a dyn Locale,
+    pub msvcrt: bool,
+}
 
 impl Convert for WideSpace<'_> {
     fn wide_to_narrow(&self, c: u16, out: &mut [u8; 8]) -> Option<usize> {
-        self.0.wide_to_narrow(c, out)
+        self.loc.wide_to_narrow(c, out)
     }
     fn narrow_to_wide(&self, bytes: &[u8]) -> Option<(usize, u16)> {
-        self.0.narrow_to_wide(bytes)
+        self.loc.narrow_to_wide(bytes)
     }
 }
 
 impl Locale for WideSpace<'_> {
     fn is_space(&self, c: u32) -> bool {
+        if self.msvcrt && c == 0x85 {
+            return false;
+        }
         u16::try_from(c).is_ok_and(|c| crate::nls::ctype1(c) & crate::nls::C1_SPACE != 0)
     }
     fn is_c(&self) -> bool {
-        self.0.is_c()
+        self.loc.is_c()
     }
 }
 
@@ -875,8 +882,9 @@ impl Scan<'_, '_> {
                 out.put(c as u16)
             } else if src_wide {
                 // Wide input to narrow storage. A character with no narrow
-                // form stores nothing, but the conversion clears the 5
-                // bytes (MB_LEN_MAX) where it would have gone.
+                // form stores nothing and the field goes on, but the
+                // conversion clears the 5 bytes (MB_LEN_MAX) where it
+                // would have gone.
                 let mut b = [0u8; 8];
                 match loc.wide_to_narrow(c as u16, &mut b) {
                     Some(n) => b[..n].iter().try_for_each(|&x| out.put(u16::from(x))),
@@ -884,11 +892,6 @@ impl Scan<'_, '_> {
                     None => {
                         self.ilseq = true;
                         out.clear(5);
-                        if self.opt.msvcrt && !terminate {
-                            // msvcrt's `%c` then fails.
-                            f.end();
-                            return Step::Stop;
-                        }
                         Ok(())
                     }
                 }
@@ -919,7 +922,10 @@ impl Scan<'_, '_> {
         }
         let short = taken < width && f.cur.is_none();
         f.end();
-        if taken == 0 {
+        // msvcrt's field of wide characters stored narrow fails unless it
+        // stored a byte.
+        let empty = if self.opt.msvcrt && src_wide && !wide_dest && !suppress { out.n == 0 } else { taken == 0 };
+        if empty {
             return Step::Stop;
         }
         if terminate {

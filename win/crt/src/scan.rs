@@ -84,7 +84,7 @@ unsafe fn from_string<C: Unit>(s: *const C, len: usize, nul_ends: bool, format: 
     let (opt, l) = with_locale(opt, l);
     let conv = Conv(l);
     let mut inp = StrInput { p: s, len, at: 0, nul_ends };
-    let wide = WideSpace(&conv);
+    let wide = WideSpace { loc: &conv, msvcrt: opt.msvcrt };
     let loc: &dyn Locale = if C::WIDE { &wide } else { &conv };
     // SAFETY: the caller's contract.
     finish(unsafe { scan::scan(&mut inp, format, &mut VaList(va), &opt, loc) })
@@ -105,7 +105,7 @@ unsafe fn from_stream<C: Unit>(f: *mut File, format: *const C, va: *const u64, o
     unsafe {
         stdio::with(f, EOF, |f| {
             let o = if C::WIDE {
-                let wide = WideSpace(&conv);
+                let wide = WideSpace { loc: &conv, msvcrt: opt.msvcrt };
                 scan::scan(&mut WideStreamInput(f, l), format, &mut VaList(va), opt, &wide)
             } else {
                 scan::scan(&mut StreamInput(f), format, &mut VaList(va), opt, &conv)
