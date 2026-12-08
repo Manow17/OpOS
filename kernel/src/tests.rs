@@ -25,6 +25,7 @@ type TestResult = Result<(), String>;
 
 mod asyncio;
 mod objects;
+mod sections;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -131,6 +132,7 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("user_file_syscalls", user_file_syscalls),
     ("programs_run_from_disk", programs_run_from_disk),
     ("disk_program_released_while_volume_busy", disk_program_released_while_volume_busy),
+    ("disk_images_shared_between_processes", sections::disk_images_shared_between_processes),
     ("windows_program_with_imports_runs", windows_program_with_imports_runs),
     ("fat_alias_paths_are_bounded", fat_alias_paths_are_bounded),
     ("overlapping_partitions_are_not_mounted", overlapping_partitions_are_not_mounted),

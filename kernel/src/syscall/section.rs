@@ -60,7 +60,7 @@ pub fn create_section(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) ->
     }
     let Object::File(file) = object(p, file)? else { return Err(OBJECT_TYPE_MISMATCH) };
     let path = file.path();
-    let image = image::from_file(file, &path, None)?;
+    let image = image::from_file(&file, &path, None)?;
     let h = insert_handle(p, Object::Section(Arc::new(Section::Image(image))))?;
     write(out, h).inspect_err(|_| drop(p.handles.lock().remove(h)))?;
     Ok(SUCCESS)
@@ -111,7 +111,7 @@ pub fn map_view(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
 /// `image` laid out again at `base`.
 fn relocated(image: &Arc<Image>, base: u64) -> Result<Arc<Image>, NtStatus> {
     match image.file() {
-        Some(file) => image::from_file(file, &image.name, Some(base)),
+        Some(file) => image::from_file(&file, &image.name, Some(base)),
         None => image::initrd_image(&image.name, Some(base)),
     }
 }

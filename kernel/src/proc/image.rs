@@ -9,9 +9,11 @@
 //! writes to it.
 //!
 //! Boot programs and the system DLLs come from the initrd and their
-//! templates are cached for the kernel's lifetime. An image read from a
-//! disk keeps its file open, without write sharing, for as long as any
-//! template of it exists: a running program's files cannot be overwritten,
+//! templates are cached for the kernel's lifetime. Templates of images read
+//! from a disk are cached by file and base while something uses them, so
+//! every process running a program or loading a DLL from a disk shares its
+//! frames. Such a template keeps its file open, without write sharing, for
+//! as long as it exists: a running program's files cannot be overwritten,
 //! as on Windows.
 //!
 //! A file is never read whole: the headers (at most 64 KiB) come into a
@@ -25,7 +27,7 @@ use crate::mm::{HHDM, PAGE_SIZE, pmm};
 use crate::ntstatus::*;
 use crate::sync::SpinLock;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_rtl::pe::{self, ImageMem, PeError};
@@ -207,22 +209,81 @@ pub fn get(name: &str) -> Result<Arc<Image>, NtStatus> {
     Ok(image)
 }
 
+/// How a template holds its file: readable and deletable by others, but
+/// not writable while the template lives.
+const IMAGE_ACCESS: crate::fs::Access = crate::fs::Access { rights: crate::fs::READ_DATA | crate::fs::EXECUTE, share: crate::fs::SHARE_READ | crate::fs::SHARE_DELETE, nt: true, max_allowed: false };
+
 /// An image file on a volume, laid out at `base` (None = its preferred
-/// base). The file stays open, readable and deletable by others but not
-/// writable, while the template lives.
+/// base): the template already in use for that file and base, or a new
+/// one.
 pub fn open_file_image(vol: &Arc<crate::fs::Volume>, rel: &str, name: &str, base: Option<u64>) -> Result<Arc<Image>, NtStatus> {
-    let access = crate::fs::Access { rights: crate::fs::READ_DATA | crate::fs::EXECUTE, share: crate::fs::SHARE_READ | crate::fs::SHARE_DELETE, nt: true, max_allowed: false };
-    let (file, _) = crate::fs::open_as(vol, rel, crate::fs::Disposition::Open, Some(false), false, access).map_err(crate::syscall::file_status)?;
-    from_file(file, name, base)
+    let (file, _) = crate::fs::open_as(vol, rel, crate::fs::Disposition::Open, Some(false), false, IMAGE_ACCESS).map_err(crate::syscall::file_status)?;
+    disk_image(&file, name, base, || Ok(file.clone()))
 }
 
-/// The image of an open file (for NtCreateSection with SEC_IMAGE).
-pub fn from_file(file: Arc<crate::fs::File>, name: &str, base: Option<u64>) -> Result<Arc<Image>, NtStatus> {
+/// The image of an open file (NtCreateSection with SEC_IMAGE), laid out
+/// at `base` (None = its preferred base): the template already in use for
+/// that file and base, or a new one, which opens the file again for
+/// itself (so a handle opened with write access cannot change it).
+pub fn from_file(file: &Arc<crate::fs::File>, name: &str, base: Option<u64>) -> Result<Arc<Image>, NtStatus> {
+    disk_image(file, name, base, || file.reopen(IMAGE_ACCESS).map_err(crate::syscall::file_status))
+}
+
+/// Templates of disk images, by file and base. The cache holds them
+/// weakly: a template lives while a section, a view or a process uses it,
+/// and holds its file open without write sharing all that time, so the
+/// file cannot change under it. A file changed after its last template
+/// went gets a new one. The file id names the file only while a handle to
+/// it is open, and a live template holds one, so an entry whose template
+/// is alive cannot match another file.
+struct DiskEntry {
+    file: usize,
+    base: u64,
+    /// Laid out at the image's preferred base.
+    preferred: bool,
+    image: Weak<Image>,
+}
+
+static DISK: SpinLock<Vec<DiskEntry>> = SpinLock::new(Vec::new());
+
+/// The live template of file `file` at `base` (None = the preferred base).
+fn disk_lookup(file: usize, base: Option<u64>) -> Option<Arc<Image>> {
+    let mut cache = DISK.lock();
+    // Dead entries only hold the memory of their (already emptied) image.
+    cache.retain(|e| e.image.strong_count() > 0);
+    // An upgrade that succeeds is handed out, so no image is dropped (and
+    // no file closed) with the lock held.
+    cache.iter().filter(|e| e.file == file && base.map_or(e.preferred, |b| b == e.base)).find_map(|e| e.image.upgrade())
+}
+
+fn disk_image(file: &Arc<crate::fs::File>, name: &str, base: Option<u64>, own: impl FnOnce() -> Result<Arc<crate::fs::File>, NtStatus>) -> Result<Arc<Image>, NtStatus> {
+    let id = file.file_id();
+    if let Some(i) = disk_lookup(id, base) {
+        return Ok(i);
+    }
+    let file = own()?;
     let size = file.info().map_err(crate::syscall::file_status)?.size;
     let src = FileSource { file: file.clone(), size };
     let mut image = build(name, &src, base)?;
     image.file = Some(file);
-    Ok(Arc::new(image))
+    let image = Arc::new(image);
+    let entry = DiskEntry { file: id, base: image.base, preferred: image.base == image.preferred, image: Arc::downgrade(&image) };
+    let mut cache = DISK.lock();
+    if let Some(other) = cache.iter().filter(|e| e.file == id && e.base == entry.base).find_map(|e| e.image.upgrade()) {
+        drop(cache);
+        return Ok(other); // another thread built it first; ours goes
+    }
+    if cache.try_reserve(1).is_ok() {
+        cache.push(entry);
+    }
+    Ok(image)
+}
+
+/// Disk image templates alive (for the self-tests).
+pub fn disk_templates() -> usize {
+    let mut cache = DISK.lock();
+    cache.retain(|e| e.image.strong_count() > 0);
+    cache.len()
 }
 
 /// An initrd image (boot program or system DLL), laid out at `base` (None

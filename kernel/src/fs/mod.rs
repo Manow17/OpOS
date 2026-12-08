@@ -1050,6 +1050,18 @@ impl File {
         self.node.delete_pending.load(Ordering::Acquire)
     }
 
+    /// Identifies the file while this handle is open: every handle to one
+    /// file shares its node, so handles with the same id name the same file
+    /// (also after renames). The id may be reused once all are closed.
+    pub fn file_id(&self) -> usize {
+        Arc::as_ptr(&self.node) as usize
+    }
+
+    /// A new handle to this handle's file with `access` (ReOpenFile).
+    pub fn reopen(&self, access: Access) -> Result<Arc<File>> {
+        open_at(&self.volume, Some(self), "", Disposition::Open, Some(false), false, access).map(|(f, _)| f)
+    }
+
     /// A number that identifies the file on its volume, for
     /// FileInternalInformation: the inode (OpFS) or the directory entry's
     /// position (FAT, as Windows' FAT driver reports it).
