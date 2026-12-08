@@ -480,6 +480,94 @@ gets the boot programs. UEFI firmware then boots the disk like any other:
 the loader reports the partition it came from, and the kernel makes that
 disk's OpFS volume `C:`.
 
+## USB (Phase 5, piece 9)
+
+```
+ hid.rs   keyboards (boot protocol), mice and tablets (report       raw input
+          descriptors)  ── events from the interrupt handler ──▶   queue
+ hub.rs   USB 2 hubs: power, status change pipe, port reset          (gui::input)
+ mod.rs   the USB thread: port changes, enumeration, detach,
+          failed pipes; descriptors; the list of devices
+ xhci.rs  the controller: rings, slots and contexts, commands,
+          control transfers, interrupt pipes, events, root ports
+```
+
+Written from the xHCI 1.2, USB 2.0, USB 3.2 and HID 1.11
+specifications (`kernel/src/drivers/usb/`).
+
+* **The controller** (PCI class 0C/03/30). Boot takes it from the
+  firmware (the USB Legacy Support capability), halts and resets it, and
+  reads the Supported Protocol capabilities: which root ports are USB 2
+  and which USB 3, their slot types and speed IDs. It has a device
+  context base address array (with the scratchpad pages the controller
+  asks for), a command ring, and one interrupter whose event ring is a
+  one-entry segment table. Every ring is one page of 256 TRBs: the last
+  links back to the first and toggles the cycle bit, and software writes
+  a TRB's cycle bit last. Interrupter 0 raises MSI-X entry 0 (MSI when
+  there is no table), without moderation. Boot does not wait for any
+  device.
+* **The interrupt handler** acknowledges the interrupter, then drains the
+  event ring and moves the dequeue pointer (every 64 events, and at the
+  end with the busy bit cleared). A command completion wakes the thread
+  waiting for it (one command runs at a time); a transfer completion goes
+  to its device's endpoint, found in the slot table under that table's
+  lock (so a device taken out of the table is never used by the handler
+  again); a port status change marks the port for the USB thread.
+* **Transfers.** A control transfer is a setup TRB with its 8 bytes
+  inline, a data TRB (interrupt on short packet: the residue gives the
+  length) and a status TRB that interrupts; one runs at a time per device,
+  through a page-sized bounce buffer, and the thread waits for it (5 s at
+  most). An endpoint that stalls is reset (Reset Endpoint) and one that
+  times out is stopped (Stop Endpoint); either way Set TR Dequeue Pointer
+  then moves it past the failed transfer. An *interrupt pipe* keeps one
+  buffer queued on an IN endpoint: each completion hands the report to
+  the class driver in the interrupt handler and queues the buffer again,
+  so a key reaches the raw input queue without a thread switch. A pipe
+  whose transfer fails is reset by the USB thread (and, after a stall,
+  the device's endpoint with CLEAR_FEATURE ENDPOINT_HALT), three times in
+  a row at most.
+* **The USB thread** does all that waits on the bus. For a root port
+  whose status changed it clears the change bits, detaches what left
+  (and what is behind it), and resets a port with a new connection: a USB
+  2 port with a port reset, a USB 3 port by waiting for link training (a
+  warm reset if the port does not enable). Then **enumeration**: Enable
+  Slot, Address Device (the slot context's route string, speed, root
+  port and transaction translator; EP0's ring), the first 8 bytes of the
+  device descriptor for EP0's packet size (Evaluate Context when it
+  differs), the device and configuration descriptors, the strings (US
+  English), SET_CONFIGURATION, then the class driver of each interface
+  (alternate setting 0). Tests wait for the thread with
+  `usb::wait_idle`.
+* **Hubs** (USB 2): the hub descriptor, Configure Endpoint with the slot
+  context's hub fields (ports, TT think time), power on every port, then
+  the status change pipe, whose bitmap marks ports for the thread. A new
+  connection is debounced (100 ms), reset, and enumerated with a route
+  string one tier longer; a low- or full-speed device behind a
+  high-speed hub gets the hub's transaction translator (its slot and
+  port) in its slot context. SuperSpeed hubs are not handled yet.
+* **HID.** Keyboards use the boot protocol: each 8-byte report is
+  compared with the one before, and every key that went down or up
+  becomes a set 1 scan code event (releases, then modifiers, then
+  presses; E0 for the keys that have it; Pause as E1 1D 45 E1 9D C5 on
+  the press; Print Screen with its E0 2A), the translation Windows
+  documents for USB keyboards, so PS/2 and USB keys look the same in the
+  queue. They also feed the shell's characters, as PS/2 keys do. Mice
+  and tablets are read in the report protocol: the report descriptor's
+  parser (main, global and local items, push and pop, report IDs,
+  usage ranges, extended usages) finds the first report of a Mouse or
+  Pointer application collection with X and Y, and where its buttons
+  (1-5), axes (with their logical ranges and signs) and wheel are, at any
+  bit offset. Relative axes become relative motion; absolute ones are
+  scaled from their logical range to 0-65535 (Windows's
+  MOUSE_MOVE_ABSOLUTE). A mouse whose descriptor cannot be used falls
+  back to the boot protocol (three bytes, no wheel). SET_IDLE 0 means
+  reports come only when something changes.
+* **Not there yet:** mass storage (piece 10), isochronous transfers,
+  streams, more than one interrupter, USB 3 hubs, link power management,
+  keyboard LEDs, software key repeat for USB keyboards (PS/2 keyboards
+  repeat in hardware; Windows's keyboard class driver repeats USB keys
+  itself), device reset after a failure.
+
 ## The Windows layer
 
 The goal of Phase 4 was that unmodified console `.exe` files built with
@@ -1564,15 +1652,16 @@ the reach of the layer's shadow and blur (piece 7).
   button-face colour with a one-pixel border and the caption bar in the
   (in)active caption colour, without buttons or text.
 
-### Input (piece 2 built; pieces 5 and 9 planned)
+### Input (pieces 2 and 9 built; piece 5 planned)
 
 Drivers put events into the kernel's raw input queue
 (`kernel/src/gui/input.rs`), each with a TSC time stamp: keys as set 1
 scan codes with make and break and their E0/E1 prefixes (USB HID usages
-will be translated to the same codes, as Windows does), relative pointer
-motion (PS/2 and USB boot mice), absolute positions (the USB tablet,
-scaled to 0-65535), button transitions and the wheel (120 per notch,
-positive away from the user). An event is 32 bytes
+are translated to the same codes, as Windows does), relative pointer
+motion (PS/2 and USB mice), absolute positions (the USB tablet, scaled
+to 0-65535), button transitions and the wheel (120 per notch, positive
+away from the user). The event's `device` says where it came from (PS/2
+or USB). An event is 32 bytes
 (`opos_winabi::gui::InputEvent`); its flag and button values are those of
 Windows's raw input.
 
@@ -1594,6 +1683,9 @@ Windows's raw input.
   kernel shell's input stream (US layout), except while a compositor
   owns the display: then they reach only the raw input queue, and the
   shell gets them back with the screen.
+* **USB** (piece 9; see [USB](#usb-phase-5-piece-9)): keyboards, mice and
+  tablets push their events from the xHCI interrupt handler, as the PS/2
+  driver does from its IRQs.
 * **Until the window manager exists** (pieces 3-5), the compositor reads
   the queue itself: `OpReadInput` on its display handle (only the
   display's owner may read input) returns the events that arrived after
@@ -1612,18 +1704,22 @@ Windows's raw input.
   cursor's new position, hit-tests the windows and posts the input
   messages to the thread that should get them (capture, then the window
   under the cursor or the focus window); then the compositor no longer
-  reads the queue. The PS/2 mouse came first because QEMU's q35 machine
-  has one; xHCI follows (piece 9) with the HID boot protocol for
-  keyboards and mice and report descriptors for the absolute tablet.
+  reads the queue.
 
 ### Testing the desktop headless
 
 * **QMP.** The harness talks to QEMU's machine interface (JSON over TCP on
   localhost) rather than the text monitor: each command's reply says
   when it has finished, so a screendump is complete when its reply
-  arrives. Input is injected with `input-send-event` (keys, relative
-  moves, buttons, wheel; absolute moves and `device`, which picks a USB
-  device, come with xHCI). The guest asks for each step with an
+  arrives. Input is injected with `input-send-event` (keys, relative and
+  absolute moves, buttons, wheel). A spec with `dev:<id>` goes to a USB
+  device: QEMU's USB keyboard and tablet are bound to the VGA (their
+  `display` property; the VGA is added with an id for that), so events
+  sent naming that display reach them and events sent without reach the
+  PS/2 devices; a USB mouse cannot be bound, so before each pointer step
+  the harness makes the mouse it means QEMU's current one (`mouse_set`)
+  and checks that with `query-mice`. `plug:<id>` and `unplug:<id>` are
+  `device_add` and `device_del`. The guest asks for each step with an
   `OPOS-INJECT <spec>` line on the serial port, and the harness turns
   the spec into the QMP command (`xtask/src/qemu.rs`, `input_events`):
   the kernel's input self-test and the compositor's cursor scenes say
@@ -1748,9 +1844,12 @@ Then it runs QEMU sessions on the release ISO:
    kernel run `tests.rs` in a thread. It prints `[TEST] name ... ok` and
    `OPOS-METRIC` lines over serial, then writes the verdict to QEMU's
    `isa-debug-exit` port (exit code 33 means success). QEMU also has a QMP
-   socket here: the input test asks for keys, moves, clicks and wheel
-   turns with `OPOS-INJECT` lines, which the harness injects into the PS/2
-   keyboard and mouse.
+   socket here, and an xHCI controller with a USB keyboard and mouse, a
+   hub with a tablet behind it and a SuperSpeed device (`opos.usb`): the
+   input tests ask for keys, moves, clicks, wheel turns and absolute
+   positions with `OPOS-INJECT` lines, which the harness injects into the
+   PS/2 or the USB devices, and the USB test has devices unplugged and
+   plugged back the same way.
 2. **Normal boot.** Measures the time from QEMU launch to `OPOS-READY`.
 3. **Interactive shell.** The harness types commands on the serial port and
    presses keys on the emulated PS/2 keyboard through the QEMU monitor. It
@@ -1777,7 +1876,9 @@ Then it runs QEMU sessions on the release ISO:
    `gui_full_frame` (one whole frame composed and presented). The cursor
    scenes are driven by input the compositor asks for and the harness
    injects (moves, a press on a button that lights up, the hot spot held
-   on the screen at the corner and the edge); the harness keeps its own
+   on the screen at the corner and the edge; the moves to `cursor-moved`
+   and `cursor-edge` go through the USB mouse on the xHCI controller, the
+   rest through the PS/2 devices); the harness keeps its own
    model of where the hot spot must be, checks the compositor's report
    against it and finds the cursor in each screenshot. Then 30 injected
    moves give `gui_input_latency` (from the interrupt that took each move

@@ -205,6 +205,8 @@ pub mod gui {
 
     /// [`InputEvent::device`]: the PS/2 keyboard or mouse (i8042).
     pub const DEVICE_PS2: u8 = 1;
+    /// [`InputEvent::device`]: a USB HID keyboard, mouse or tablet.
+    pub const DEVICE_USB: u8 = 2;
 
     /// Keyboard [`InputEvent::flags`] (Windows's RI_KEY_* values): the key
     /// went up.

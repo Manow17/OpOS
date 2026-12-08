@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-09 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: pieces 1-4 of 15 (display foundation; PS/2 mouse and the raw input queue; windows and messages; surfaces, painting and gdi32 core) done
+**Last updated:** 2026-12-09 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: pieces 1-4 and 9 of 15 (display foundation; PS/2 mouse and the raw input queue; windows and messages; surfaces, painting and gdi32 core; xHCI and USB HID) done
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -11,12 +11,13 @@ partial or missing.
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
 execution policy allows scripts):
 
-1. **119 host unit tests.**
-   - 16 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
+1. **120 host unit tests.**
+   - 17 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
      dynamic deflate blocks, checksums, damaged files), and for the specs
-     of injected input that become QMP `input-send-event` commands.
+     of injected input that become QMP `input-send-event` commands (also
+     routed to one USB device, and USB devices unplugged and plugged in).
    - 61 for the storage crate (GPT, OpFS, FAT). Among them:
      - a model-based random test that checks OpFS against an in-memory
        model;
@@ -44,9 +45,11 @@ execution policy allows scripts):
      measured on Windows, 16-bit colours and palette matching as
      measured, every pixel depth read and written back, and the binary
      and ternary raster operations against Windows's tables.
-2. **102 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+2. **106 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
-   each kind of controller: SATA (AHCI), NVMe and virtio-blk. The test flag
+   each kind of controller: SATA (AHCI), NVMe and virtio-blk, and an xHCI
+   USB controller with five devices (a keyboard, a mouse, a hub with a
+   tablet behind it, and a SuperSpeed storage adapter). The test flag
    goes in through QEMU fw_cfg, so the tests run on the same image that
    ships. Some of them run real user programs (PE32+ `.exe` files):
    - `utest.exe` attacks the system-call boundary from user mode;
@@ -125,6 +128,18 @@ execution policy allows scripts):
    Piece 3 added two: the atom tables behind class names, registered
    messages and property names (numbers, names without case, references,
    integer atoms, the longest name), and `w32msg.exe` (above).
+   Piece 9 added four for USB: the HID decoders (the report descriptors
+   of a tablet and of a combined keyboard and mouse, cut and malformed
+   descriptors that must be refused, boot keyboard reports turned into
+   set 1 codes and shell characters); enumeration (one xHCI controller on
+   MSI-X, its USB 2 and USB 3 ports, the five devices with their names,
+   IDs, speeds, EP0 packet sizes, ports and route strings, 600 no-op
+   commands, 300 control transfers, a stalled request after which EP0
+   must still work); 36 input steps injected into the USB keyboard, mouse
+   and tablet (also with the mouse in the boot protocol, and across a pipe
+   restarted after errors), which must arrive as the PS/2 ones must, and
+   a word typed into the shell; and the keyboard and the tablet behind
+   the hub unplugged and plugged back in, working afterwards.
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
    the emulated PS/2 keyboard, runs `run hello`, `cpus` and `stat`, measures
@@ -152,7 +167,9 @@ execution policy allows scripts):
    (`cursor-start` at the centre, `cursor-moved` after three moves,
    `cursor-corner` and `cursor-edge` with the hot spot held on the screen
    after moves past the top-left and the bottom-right, `cursor-press`
-   with a button lit while the left button is down). Besides the
+   with a button lit while the left button is down). Since piece 9 the
+   moves to `cursor-moved` and to `cursor-edge` go through the USB mouse
+   on the xHCI controller, the others through the PS/2 mouse. Besides the
    reference images, the harness keeps its own model of where the hot
    spot must be, checks the position the compositor reports against it,
    and finds the cursor in each screenshot: everything on the flat
@@ -273,37 +290,43 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-09, Phase 5 piece 4, surfaces, painting and gdi32
-core; QEMU 11.1 on Windows 11):
-**all steps passed: 119/119 host tests, 102/102 kernel tests (with 18
-input injections), the shell session, the desktop screenshot test (ten
-scenes equal to their reference images, among them a Windows program's
-windows before and after it moved one over another, that end state also
-equal to the same screen drawn whole; the cursor where the harness's
-model of 49 injected inputs puts it, the damage-limited frame equal to
-the full redraw, QEMU's PNG equal to its PPM, the console back on the
-screen), and install / boot from disk / power-cut recovery (journal
-clean, fsck clean on the host and in OpOS, every synced file complete,
-registry kept). In that run 306 of the 308 Windows C and C++ program
-builds matched Windows: the Windows side of two (`msgqueue-md`,
-`wndtree-md`) varied while the host was in use, and printed what OpOS
-prints when run again (6 times of 6). The C step run again on its own:
+Last run (2026-12-09, Phase 5 piece 9, xHCI and USB HID, on top of
+piece 4; QEMU 11.1 on Windows 11):
+**all steps passed: 120/120 host tests, 106/106 kernel tests (with 18
+PS/2 and 36 USB input injections and two USB devices unplugged and
+plugged in), the shell session, the desktop screenshot test (ten scenes
+equal to their reference images, among them a Windows program's windows
+before and after it moved one over another, that end state also equal
+to the same screen drawn whole; the cursor where the harness's model of
+49 injected inputs puts it, 8 of them through the USB mouse; the
+damage-limited frame equal to the full redraw, QEMU's PNG equal to its
+PPM, the console back on the screen), and install / boot from disk /
+power-cut recovery (journal clean, fsck clean on the host and in OpOS,
+every synced file complete, registry kept). In that run 307 of the 308
+Windows C and C++ program builds matched Windows: on the Windows side of
+`msgqueue-mingw-msvcrt` two window timers fired early while the host was
+in use (the program's other three builds, and the same program run again
+6 times of 6, print what OpOS prints). The C step run again on its own:
 308/308 builds (79 programs) identical to Windows, none left uncompared.
 0 compiler warnings.** `opos-rtl` was not touched by this piece. The host
-was busy (system call round trip 600-610 ns, about twice a quiet host's):
-messages (`w32msg.exe`) took 196 ns within a thread, 34 µs to another
-thread and 4.2 µs for a PostMessage and the PeekMessage that takes it (on
-a quiet host, before and after this piece's faster message path: 24 ->
-11-15 µs and 3.2 -> 1.7-1.9 µs). The compositor composed a Windows
-program's three windows in 0.58 ms per frame on average (at most 0.76
-ms; 129 frames, no tick missed) and the whole screen with them in 3.0
-ms; its own animation ran at 60.0 fps with no tick missed, composing in
-3.1 ms on average and presenting in 0.24 ms; a whole 1280x800 frame of
-six layers took 16.6 / 1.4 ms; input to present 73 µs on average
-(median 67, at most 180); the frame clock woke 1.5 ms late on average;
-OpFS wrote and read 31-39 MiB/s, disk reads 668/1155/1394 MiB/s (NVMe,
-virtio-blk, SATA), boot 2109 ms, install 1475 ms, boot from disk 1550
-ms, the 308 programs 99.4 s.
+was busy (system call round trip 591-597 ns, about twice a quiet
+host's). USB: the five devices were enumerated and configured 248 ms
+after the controller started; an xHCI command (No Op) took 6.8 µs and a
+control transfer (GET_DESCRIPTOR, 18 bytes) 8 µs (2.8-3.0 and 3-4 µs on
+a quieter host); USB input reached a waiting kernel thread 69 µs after
+its interrupt on average (at most 483 µs; PS/2 in the same run 66 and
+498 µs). Messages (`w32msg.exe`) took 197 ns within a thread, 30.9 µs to
+another thread and 4.0 µs for a PostMessage and the PeekMessage that
+takes it. The compositor composed a Windows program's three windows in
+0.59 ms per frame on average (at most 0.74 ms; 128 frames, no tick
+missed) and the whole screen with them in 3.0 ms; its own animation ran
+at 60.0 fps with no tick missed, composing in 3.2 ms on average and
+presenting in 0.25 ms; a whole 1280x800 frame of six layers took 18.3 /
+2.2 ms; input to present 100 µs on average (median 97, at most 152);
+the frame clock woke 1.4 ms late on average; OpFS wrote 30-39 and read
+31-39 MiB/s, disk reads 713/1344/1219 MiB/s (NVMe, virtio-blk, SATA),
+boot 2082 ms, install 1687 ms, boot from disk 1594 ms, the 308 programs
+99.2 s (the C step on its own).
 
 ### Review of Phase 4
 
@@ -503,7 +526,10 @@ and has a regression test. The most serious:
 | Windows C programs, 120 builds started one after another by the runner | ~21-23 s in OpOS, including each process start and its DLL loading |
 | Messages (`w32msg.exe`) | On a quiet host: SendMessage within a thread ~0.12 µs, to another thread ~11-15 µs (mostly two cross-CPU wake-ups), PostMessage + PeekMessage ~1.7-1.9 µs (before piece 4's faster message path, on the same host: 0.12, 24 and 3.2 µs); about twice these on a busy host. The same program on the host's Windows, natively: 0.033, 7.3-8.7 and 1.3 µs |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
-| Raw input: from the interrupt to a waiting kernel thread | ~40-60 µs on average, ~0.3-0.5 ms at most (18 injected steps) |
+| Raw input (PS/2): from the interrupt to a waiting kernel thread | ~40-60 µs on average, ~0.3-0.5 ms at most (18 injected steps) |
+| USB raw input: from the transfer's interrupt to a waiting kernel thread | ~50-70 µs on average, ~0.3-0.55 ms at most (36 injected steps through the USB keyboard, mouse and tablet) |
+| USB enumeration (xHCI; keyboard, mouse, hub, a tablet behind it, a SuperSpeed storage adapter) | ~0.21-0.25 s from the controller's start until all five are configured (includes the hub's power-on wait and 100 ms debounce for its port) |
+| xHCI command (No Op) / control transfer (GET_DESCRIPTOR, 18 bytes) | ~2.8-3.0 µs / ~3-4 µs (averages over 600 and 300; 6.8 / 8 µs on a busy host) |
 | Input to present: a mouse move, from its interrupt to the end of the present that shows the cursor there | ~50-90 µs on average, ~0.1-0.15 ms at most, depending on host load (30 injected moves; the move is presented when it arrives, not at the next frame tick) |
 | Frame clock (virtual 60 Hz vblank on the TSC) | period 16,666 µs; waits wake ~0.9-1.0 ms late on average, ~1.6-2 ms at most (QEMU's host timers on Windows, as above) |
 | Compositor animation, 1280x800, 120 frames (a 360x240 window moving, a glass panel fading, a progress bar growing: ~137 thousand damaged pixels per frame) | 60.0 fps with no tick missed; compose 1.8-3.2 ms and present 0.7-1.3 ms per frame on average, depending on host load |
@@ -562,9 +588,11 @@ measured.
 | kernel32 | Files and directories (`CreateFile`, `ReadFile`/`WriteFile` also with an OVERLAPPED, `FindFirstFile` with DOS wildcards, attributes, `SetFilePointer`, `MoveFileEx` on one volume, `DeleteFile`), paths and DOS device names, environment, command line (code page 1252), heaps and virtual memory, code page conversion (1252, 437, 850, 20127, 28591, UTF-8), `CompareString` and `LCMapString` sort keys as Windows makes them (weights measured; French, Spanish and Swedish orders), system time and system information, error codes as Windows maps them. | files.c, findfiles.c, fileattrs.c, filepointer.c, handletags.c, edges.c, moreedges.c, sysinfo.c, memory.c, `opos-rtl` host tests |
 | Resources | ntdll's `LdrFindResource_U`, `LdrFindResourceDirectory_U`, `LdrAccessResource`; kernel32's `FindResource(Ex)`, `LoadResource`, `SizeofResource`, `LockResource`, `FreeResource` and `EnumResourceTypes`/`Names`/`Languages` (A, W, Ex) on the program, on DLLs and on modules loaded as data files or image resources: names without case, `"#123"` as Windows reads it, language fallbacks, enumeration order, Windows's error codes. user32.dll's `LoadStringW`/`LoadStringA` (also the read-only pointer of a buffer size 0); version.dll's `GetFileVersionInfoSize(Ex)`, `GetFileVersionInfo(Ex)` and `VerQueryValue` (A and W, the ANSI copies, short buffers). C test programs may carry an `.rc` file (rc.exe, windres). | resources.c (with resdll.dll, resnone.dll), `opos-rtl` host tests against the real ntdll, kernel32 and version.dll |
 | C runtimes | `msvcrt.dll`, `ucrtbase.dll` (with the `api-ms-win-crt-*` names), `vcruntime140.dll` (its C++ runtime is in the row above) and `vcruntime140_1.dll`: start-up and argv as each runtime splits it, stdio with text mode and both runtimes' FILE layouts, printf (msvcrt and UCRT output, legacy and standard rounding), the scanf family (msvcrt's variadic functions with their `_s` and `_l` forms, the UCRT's `__stdio_common_v*scanf` with its option bits: each runtime's EOF results, overflow, size prefixes, float syntax and rounding, `_s` buffer sizes), strtod and strtol, the math library (also the C99 functions and the float and long double forms the UCRT exports, with each runtime's errno, `_matherr` and NaN rules), strings, locales (eleven: `setlocale` names, aliases and composite strings, `localeconv`, the code page's character classes and case maps, collation and `strxfrm` keys as Windows makes them, multibyte conversions with best fit, the decimal point in printf, scanf and strtod, `_create_locale` and the `_l` functions), qsort/bsearch, malloc, environment, errno as each runtime sets it. | format.c, numbers.c, math.c, math99.c, scanf.c, locale.c, strings.c, memory.c, files.c, stdin.c, crtedges.c, moreedges.c, hello.c, `opos-rtl` differential host tests |
-| Input | PS/2 keyboard (US layout, shift, caps, ctrl) and COM1 serial, merged into one input stream for the shell; while a compositor owns the display the keyboard's keys go only to the raw input queue. | `keyboard_scancode_translation`, `injected_input_arrives_in_order` and the shell session |
+| Input | PS/2 and USB keyboards (US layout, shift, caps, ctrl) and COM1 serial, merged into one input stream for the shell; while a compositor owns the display the keyboard's keys go only to the raw input queue. | `keyboard_scancode_translation`, `injected_input_arrives_in_order`, `usb_injected_input_arrives_in_order` and the shell session |
 | PS/2 mouse | The i8042's auxiliary port (IRQ 12): the controller's second port found by its configuration, the mouse reset and switched into the IntelliMouse mode (device ID 3, four-byte packets with the wheel), 100 reports per second, 1:1 scaling. Packets are decoded into motion (nine-bit deltas with overflow, positive down), button transitions (left, right, middle) and wheel turns (120 per notch, positive away from the user); after a lost byte the driver finds the start of the next packet. | `raw_input_ring_and_ps2_decoding`, `injected_input_arrives_in_order`, GUI test |
-| Raw input queue | Every key (set 1 scan code, make or break, E0/E1 prefixes) and every mouse packet becomes a 32-byte event with a TSC time stamp and a sequence number, in a ring of 1,024 that drivers push into from their interrupt handlers. Readers keep their own positions and see lost events as gaps. The display's owner reads it with `win32u.dll`'s `OpReadInput` (waiting up to a timeout), from the moment it acquired the display. | `raw_input_ring_and_ps2_decoding`, `injected_input_arrives_in_order`, `compositor_owns_and_presents_to_the_display`, GUI test |
+| USB (xHCI) | `kernel/src/drivers/usb/`: xHCI controllers found by PCI class, taken over from the firmware (USB Legacy Support), reset and started with a command ring, one event ring on MSI-X (MSI if there is none) and one-page transfer rings; USB 2 and USB 3 ports told apart by the Supported Protocol capabilities. Ports reset (USB 2) or trained (USB 3), devices given slots and addresses, EP0's packet size corrected from the device descriptor, strings read, the first configuration set. Control transfers (stalls reset the endpoint), interrupt IN pipes re-armed from the interrupt handler and restarted by the `usb` thread after three errors in a row (CLEAR_FEATURE(ENDPOINT_HALT) after a stall). USB 2 hubs: hub descriptor, port power, status change pipe, port reset with debounce, route strings and transaction translators for full and low speed devices behind high speed hubs. Devices unplugged (also behind a hub) are detached with everything behind them and their slots freed; plugged-in devices are enumerated. | `usb_devices_enumerated`, `usb_devices_come_and_go` |
+| USB HID | Boot keyboards (reports compared with the last one and turned into set 1 make and break codes with E0 and E1 prefixes, as the PS/2 keyboard gives them; typed into the shell while no compositor owns the display); mice and tablets through their report descriptor (a parser for main, global and local items, push and pop, report IDs, usage ranges and extended usages; up to five buttons, X and Y, relative or absolute, and the wheel), boot-protocol mice when the descriptor cannot be used. Absolute positions are scaled to 0..65535 and queued as absolute moves; events carry the USB device tag. | `usb_hid_reports_decode`, `usb_injected_input_arrives_in_order`, GUI test (moves through the USB mouse) |
+| Raw input queue | Every key (set 1 scan code, make or break, E0/E1 prefixes) and every mouse packet or USB pointer report becomes a 32-byte event with a TSC time stamp and a sequence number, in a ring of 1,024 that drivers push into from their interrupt handlers. Readers keep their own positions and see lost events as gaps. The display's owner reads it with `win32u.dll`'s `OpReadInput` (waiting up to a timeout), from the moment it acquired the display. | `raw_input_ring_and_ps2_decoding`, `injected_input_arrives_in_order`, `usb_injected_input_arrives_in_order`, `compositor_owns_and_presents_to_the_display`, GUI test |
 | Windows and messages | The kernel half of the window manager (`kernel/src/gui/wm.rs`, `queue.rs`, `atom.rs`) and `user32.dll` over `win32u.dll` (28 `NtUser*` services). Window classes: `RegisterClass(Ex)`, `UnregisterClass`, `GetClassInfo(Ex)`, class longs and words with extra bytes, `GetClassName`, local and `CS_GLOBALCLASS` classes, class names sharing numbers with `RegisterWindowMessage`. Windows with global HWNDs: `CreateWindowEx` (A and W) with Windows's message order (WM_GETMINMAXINFO, WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE, WM_SIZE/WM_MOVE, WM_PARENTNOTIFY, WM_SHOWWINDOW), the styles Windows adds, default and clamped sizes, message-only windows, failing WM_NCCREATE/WM_CREATE; `DestroyWindow` (owned windows first, WM_DESTROY parents first, WM_NCDESTROY children first, from the owning thread only). `GetWindow`, `GetParent`, `GetAncestor`, `IsChild`, `GetDlgItem`, `SetParent`, owners, `EnumWindows`/`EnumChildWindows`/`EnumThreadWindows`, `FindWindow(Ex)`; the `Get`/`SetWindowLong(Ptr)` family with WM_STYLECHANGING/WM_STYLECHANGED and subclassing (procedures of the other character set shown as handles, `CallWindowProc`); window text (sent as WM_GETTEXT/WM_SETTEXT within a process, read directly across processes), properties (`SetProp`, `GetProp`, `RemoveProp`, `EnumProps(Ex)`); rectangles, `MoveWindow`/`SetWindowPos` with their WM_WINDOWPOSCHANGING/WM_NCCALCSIZE/WM_WINDOWPOSCHANGED, z-order of siblings, `ClientToScreen`, `MapWindowPoints`, `AdjustWindowRectEx` and the frame metrics of 96 DPI (also the older frames of pre-Vista programs). Per-thread queues: `PostMessage`, `PostThreadMessage`, `PostQuitMessage`, `GetMessage`/`PeekMessage` with Windows's filters and order (WM_QUIT last), `GetQueueStatus`, timers (`SetTimer`/`KillTimer`, TIMERPROC through `DispatchMessage`), `SendMessage`, `SendMessageTimeout`, `SendNotifyMessage`, `SendMessageCallback`, `InSendMessage(Ex)`, `ReplyMessage`, sent messages handled only in `GetMessage`/`PeekMessage`/`SendMessage` as on Windows, `MsgWaitForMultipleObjects(Ex)`, `WaitMessage`; between processes the data lParam points at is copied both ways. `DefWindowProc` for the messages these send. | 8 C programs compared with Windows (`wndclass`, `wndcreate`, `wndtree`, `wndlong`, `wndpos`, `msgqueue`, `msgsend`, `msgproc`), `atom_tables_count_and_compare`, `windows_and_messages_from_user_mode` |
 | Window surfaces and painting | Each visible top-level window has a surface (`kernel/src/gui/paint.rs`): a memory section of 32-bit pixels the size of its window, mapped into its process; a resize gives a new one, into which user32 copies the pixels that stay; child windows draw into their top-level window's surface, clipped. Update regions per window in the kernel with Windows's rules: `InvalidateRect`, `InvalidateRgn`, `ValidateRect`, `ValidateRgn`, `GetUpdateRect` and `GetUpdateRgn` (also erasing), `UpdateWindow` (children too, parents first), `RedrawWindow` (RDW_INVALIDATE, VALIDATE, ERASE, NOERASE, FRAME, NOFRAME, INTERNALPAINT, NOINTERNALPAINT, ALLCHILDREN, NOCHILDREN, ERASENOW, UPDATENOW); WM_PAINT from `GetMessage`/`PeekMessage` after posted messages and before timers; `BeginPaint`/`EndPaint` with WM_NCPAINT and WM_ERASEBKGND, `fErase`, `rcPaint` and the clip region; children invalidated through their parent with their frames and erasing; what showing, hiding, moving and sizing windows invalidate and erase at once (a moved child keeps its pixels, its parent erases what it uncovered). DCs: `GetDC`, `GetDCEx` (DCX_WINDOW, CACHE, CLIPCHILDREN, CLIPSIBLINGS, PARENTCLIP, EXCLUDERGN, INTERSECTRGN, EXCLUDEUPDATE, INTERSECTUPDATE, USESTYLE; the region given is the system's), `GetWindowDC`, `ReleaseDC` with Windows's results and errors, `WindowFromDC`, CS_OWNDC and CS_CLASSDC; `GetDCOrgEx` and `GetRandomRgn` on window DCs. DefWindowProc's WM_ERASEBKGND (the class brush, `COLOR_*` + 1 values) and WM_PAINT; `GetSysColor` and `GetSysColorBrush` with Windows 11's colours; `FillRect`, `FrameRect`, `InvertRect` and the rectangle functions (`SetRect`, `InflateRect`, `IntersectRect`, `UnionRect`, `SubtractRect`, `PtInRect` and the rest). What gdi32 draws into a surface goes to the kernel as damage rectangles in batches (at `ReleaseDC`, `EndPaint`, `GdiFlush` and message calls), and on to the compositor with the scene. | `wndpaint` (compared with Windows, also the pixels), GUI test (`windows`, `windows-moved`) |
 | Activation and focus | The kernel keeps each thread's active and focus window and the foreground window; user32 sends WM_NCACTIVATE, WM_ACTIVATE, WM_ACTIVATEAPP (to every top-level window of the threads concerned, in z-order), WM_SETFOCUS and WM_KILLFOCUS in Windows 11's order from `ShowWindow` and `ShowWindowAsync` (SW_HIDE, SW_SHOWNORMAL, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNA, SW_SHOWMINNOACTIVE, which shows the window as it is), `SetWindowPos`, `SetActiveWindow`, `SetForegroundWindow`, `BringWindowToTop`, `SetFocus` (refused for another thread's window), `DestroyWindow` and hiding the active window (activation goes to its owner, else to the next activatable window below it in the z-order); `GetActiveWindow`, `GetFocus`, `GetForegroundWindow`. SW_SHOWNA brings the window to the top without activating it, SW_SHOWNOACTIVATE leaves its place. The z-order of top-level windows; WM_WINDOWPOSCHANGED's flags as Windows reports them (0x10000000 when a top-level window appears, 0x20000000 when it goes, SWP_NOCLIENTSIZE and SWP_NOCLIENTMOVE). DefWindowProc's WM_ACTIVATE gives the focus to the window; its WM_NCACTIVATE redraws the caption in the state it is given. | `wndshow` (compared with Windows) |
@@ -576,14 +604,14 @@ measured.
 | Frame clock | A virtual 60 Hz vblank on the TSC: frame n begins at a fixed epoch plus n periods. `OpWaitForFrame` sleeps on the scheduler's deadline timer until the frame after a given one (or the next), and returns its number, start time and how many frames were skipped; a timeout or the process being killed ends the wait. Nothing ticks while nobody waits. | `frame_clock_paces_waiters`, GUI test (animation) |
 | Pointer | The compositor's cursor: an arrow of OpOS's own design (a polygon in `opos-gfx`, white with a dark rim, anti-aliased by coverage), the topmost layer of the scene. Relative moves move the hot spot one pixel per count and keep it on the screen; buttons and wheel turns arrive with them. opcomp waits for input until the next frame tick and presents a pointer move when it arrives. | GUI test (five cursor scenes, the harness's model, `gui_input_latency`), `opos-gfx` host tests |
 | Compositor | `opcomp.exe`, a user-mode program, with `opos-gfx` (`desktop/gfx`, no_std): layers (solid colour or image) with z-order, opacity, visibility and rounded corners (anti-aliased by coverage masks from 16x16 samples per pixel); premultiplied BGRA "source over" with exact rounding, SSE2 code identical to the scalar code bit for bit; damage tracked as regions of up to 32 disjoint rectangles; each damaged rectangle drawn from the topmost layer that covers it opaquely, so what opaque layers hide is not drawn; only damaged rectangles presented, one present per frame. Windows of other processes (`desktop/compositor/src/windows.rs`): the kernel's scene (`OpReadScene`, which waits for it to change) lists the visible top-level windows with surfaces, bottom first, with the damage gdi32 reported for each; the compositor maps each surface read-only (`OpMapSurface`), keeps one image layer per window, copies only damaged rectangles (alpha made opaque), moves and restacks layers as windows move and change order, shows a window once it has been drawn into, and keeps the old surface of a resized window on the screen until the new one is drawn. | 14 `opos-gfx` host tests, GUI test (with a Windows program's windows), `opcomp selftest` |
-| GUI tests | QMP client in the harness, screenshots compared exactly with reference images, difference images on a mismatch, `OPOS_GUI_BLESS=1` to write references; the harness's own PNG reader and writer (zlib-compatible deflate); input injected with `input-send-event` (keys, relative moves, buttons, wheel) when the guest asks for it with `OPOS-INJECT` lines. | GUI test, kernel input test, xtask host tests |
+| GUI tests | QMP client in the harness, screenshots compared exactly with reference images, difference images on a mismatch, `OPOS_GUI_BLESS=1` to write references; the harness's own PNG reader and writer (zlib-compatible deflate); input injected with `input-send-event` (keys, relative and absolute moves, buttons, wheel; to the PS/2 devices, or to a USB keyboard or tablet bound to the display, or to the USB mouse made current with `mouse_set`) when the guest asks for it with `OPOS-INJECT` lines, and USB devices unplugged and plugged in with `device_del`/`device_add`. | GUI test, kernel input test, xtask host tests |
 | Build | One command, stable Rust, zero third-party crates. User programs and the system DLLs are linked with Rust's bundled `rust-lld`. | every run |
 
 ## Partial
 
 | Area | What is missing |
 | --- | --- |
-| Real hardware | OpOS has only booted in QEMU. The xAPIC path, TSC-deadline mode, a real i8042, real SATA/NVMe controllers and USB boot have never run. |
+| Real hardware | OpOS has only booted in QEMU. The xAPIC path, TSC-deadline mode, a real i8042, real SATA/NVMe and xHCI controllers, real USB devices and USB boot have never run. |
 | Timer precision | Not measured on real hardware. In QEMU on Windows, timer-driven wake-ups land up to ~2 ms late. |
 | TSC | Assumed invariant and synchronised across CPUs. Neither is checked yet. |
 | Scheduler | No CPU affinity masks (only "pinned to one CPU"), no priority inheritance, no load balancing beyond stealing by idle CPUs, no per-thread CPU-time limits. User threads all run at one priority. |
@@ -610,7 +638,8 @@ measured.
 | C runtimes | Locales: no UTF-8 (`.utf8`) or double-byte locales, the locale is the same for every thread (`_configthreadlocale` only records what is asked), no LC_TIME names, best fit only for Latin letters, and a locale object is kept after `setlocale` moves on (programs may still read it), so a program that changes the locale endlessly grows. MSVC `/MT` programs carry the static UCRT, whose locale code builds its data from kernel32's NLS functions, which know English only. scanf: msvcrt's handling of a width that ends inside a `0x` prefix is reproduced only in part (`"05"` read with `%1i` takes the 5 on Windows); there is no `_cscanf` (no console functions). Math: no complex or Bessel functions and no floating-point environment (`fe*`, `_controlfp`, `_statusfp`...); `_matherr` behaviour not compared with MinGW, and where the UCRT passes `_matherr` garbage arguments OpOS passes the real ones. msvcrt's `printf` of a double whose exact value has 18 significant digits ending in 5 always rounds down, where msvcrt itself rounds about one in twenty of those up (the host tests skip them). `strtod` is correctly rounded in both DLLs, so OpOS's msvcrt differs from Windows's where that one is not (for example the smallest subnormal's halfway point). Transcendental functions agree with Windows within the UCRT's own error, which is one unit in the last place for most functions and more for some of the C99 ones (2 for `cbrt` and the inverse hyperbolic functions, 3-5 for `erf`/`erfc`, up to 8 for `tgamma` and 4 for `lgamma` on positive arguments, far more near their poles and zeros); where they differ, OpOS's result is nearly always the correctly rounded one. Under QEMU, statically linked code (MSVC `/MT`, MinGW's own math library) can give different NaN choices and `fma`/`fprem1` results from the real processor; math99.c checks those cases only where the calls reach the DLL. `div(x, 0)` ends the process through the DLL's panic handler (status 0xE0000002), where Windows's runtimes divide and raise STATUS_INTEGER_DIVIDE_BY_ZERO; not compared by a test. `rand_s` uses RDRAND and, on a processor without it, a generator that is not secure. msvcrt's `frexp` and `modf` rules are checked by the `opos-rtl` host tests only (MinGW's msvcrt builds link their own). `_isctype` and `_isctype_l` give 0 for values outside -1..255 (and for negative ones in the C locale), where Windows classifies the low byte in the locale's code page (the UCRT's `_isctype(0x161, 0x1FF)` is 0x182 in 1252). The UCRT's `_s` scanf functions end a scan with a bad format (an unknown conversion, a width of 0, a size prefix that does not fit the conversion, a `%[` without `]`) quietly, as the other functions do, where Windows reports an invalid parameter (by default the program ends). |
 | Build | `opos-rtl`'s host tests are not part of `cargo xtask test`; they run with `cargo test --release -p opos-rtl`. |
 | Kernel heap | Small-object pages are never returned to the frame allocator. Large allocations need contiguous memory. No per-CPU caches. |
-| Input | PS/2 only (USB keyboards and mice are piece 9); never tried with a real i8042 or mouse. The mouse's wheel mode (ID 3) only: no fourth and fifth buttons or horizontal wheel (the IntelliMouse Explorer mode, ID 4, is not switched on); no keyboard LEDs, typematic or scan-code-set commands. Until the window manager's raw input thread (piece 5), the compositor reads the queue itself and nothing routes input to programs. The pointer has no acceleration curve and one shape, and there is no absolute pointer yet (QEMU's tablet is a USB device). Keyboard and mouse bytes waiting together are delivered keyboard first (the i8042's order), so two events of different devices microseconds apart can be queued in the other order; each is stamped when the driver takes it. |
+| Input | Never tried with a real i8042, mouse or USB device. The mouse's wheel mode (ID 3) only: no fourth and fifth buttons or horizontal wheel (the IntelliMouse Explorer mode, ID 4, is not switched on); no keyboard LEDs, typematic or scan-code-set commands. Until the window manager's raw input thread (piece 5), the compositor reads the queue itself and nothing routes input to programs. The pointer has no acceleration curve and one shape; the compositor scales absolute moves (tablets) to the screen, but no screenshot test drives it with the tablet. Keyboard and mouse bytes waiting together are delivered keyboard first (the i8042's order), so two events of different devices microseconds apart can be queued in the other order; each is stamped when the driver takes it. |
+| USB | Only QEMU's devices have been tried. No SuperSpeed hubs (refused), streams, isochronous or bulk transfers, one interrupter, no power management (suspend, link power states), only the first configuration and alternate setting 0. Keyboards use the boot protocol: no LEDs, typematic or keys beyond the boot report's six; no HID output reports, horizontal wheels or buttons beyond five, and one pointer per interface. Mass storage (piece 10) is missing: a storage device is enumerated and left unclaimed. Boot does not wait for USB, so a USB keyboard is usable a fraction of a second after the shell starts. |
 | Console | ASCII only. Scrolling reads back from video memory, which is slow on real GPUs. What the kernel prints while a compositor owns the display does not appear on the screen (it still goes to serial). |
 | Display | Only the firmware framebuffer (GOP), in the mode the loader picked (1280x800 in QEMU); no mode setting, one display. BGRX and RGBX framebuffers only (other bitmask layouts are reported, and opcomp.exe refuses them). The frame clock is virtual: there is no real vblank, so on real hardware presents can tear (QEMU copies the framebuffer on its own schedule). Presenting copies with the CPU (a full 1280x800 frame took 4.6-12 ms in QEMU; not yet measured on a quiet host). Frame waits wake ~1-2 ms late in QEMU on Windows, as other timers do. Not measured on hardware. |
 | Compositor | Shows windows only in its test (`opcomp test <program>`): nothing starts it as the desktop yet (piece 8), and it does not route input to windows (piece 5). No frames, captions, shadows, blur or animations of its own (piece 7), no text (piece 6). `opcomp` alone runs a ten-second animation with the pointer, which Esc ends; no test runs it, though it uses the same code as the test scenes. Composition runs on one thread. Damage regions with more than 32 rectangles are merged into bounding boxes, which redraws a little more than needed. More than 8 damage rectangles of one window between two reads of the scene merge into their bounding box. |
@@ -631,7 +660,7 @@ Everything else in the specification is not started. Planned phases are in
 | --- | --- | --- |
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as do `GetProcessTimes`, `GetThreadTimes` and `SetSystemTime`; `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
-| Desktop | Input routing, text and fonts, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), the rest of user32, virtio-gpu (pieces 5-15 of the roadmap; pieces 1-4, the display foundation, the PS/2 mouse with the raw input queue, windows and messages, and surfaces, painting and gdi32 core, are in Works) | 5 |
+| Desktop | Input routing, text and fonts, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB mass storage, the rest of user32, virtio-gpu (pieces 5-8 and 10-15 of the roadmap; pieces 1-4 and 9, the display foundation, the PS/2 mouse with the raw input queue, windows and messages, surfaces, painting and gdi32 core, and xHCI with USB HID, are in Works) | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |
 | Networking | Ethernet drivers, TCP/IP stack, DNS, DHCP, Winsock | 6 |
 | Audio & input | HD Audio driver, mixer, Windows audio APIs, XInput | 7 |

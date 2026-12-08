@@ -349,30 +349,35 @@ fn test() -> Result<(), String> {
 /// The in-kernel self-tests on the shipped image, with a blank disk on
 /// each kind of controller; adds the result and metrics to `report`.
 ///
-/// QEMU runs with a QMP socket: the input test asks for keys, moves,
-/// clicks and wheel turns with `OPOS-INJECT <spec>` lines, which the
-/// harness injects into the PS/2 devices with `input-send-event`.
+/// QEMU runs with a QMP socket and USB devices: the input tests ask for
+/// keys, moves, clicks, wheel turns and absolute positions with
+/// `OPOS-INJECT <spec>` lines, which the harness injects into the PS/2 or
+/// USB devices with `input-send-event` (and USB devices are unplugged and
+/// plugged back the same way).
 fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
-    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks)"));
+    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 5 USB devices)"));
     let disks = test_disks(dir, "test")?;
     // OPOS_KTEST_ONLY=a,b runs only the tests named (for working on one part;
     // `+` separates them on the kernel's command line, where QEMU's option
     // parser would take a comma).
     let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
     let port = qemu::free_port()?;
-    let cmd = q.command(&qemu::Machine {
+    let mut cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
         disks: disks.clone(),
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.inject opos.expect_cpus={TEST_CPUS} opos.expect_disks={}{}", disks.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
+        cmdline: Some(format!("opos.test opos.inject opos.usb opos.expect_cpus={TEST_CPUS} opos.expect_disks={}{}", disks.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
         vars: dir.join("test-vars.fd"),
     })?;
+    // USB: an xHCI controller with a keyboard, a mouse, a hub with a
+    // tablet, and a SuperSpeed device.
+    cmd.args(qemu::usb_args());
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
     let mut injected = 0;

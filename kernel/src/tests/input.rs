@@ -208,6 +208,9 @@ pub fn injected_input_arrives_in_order() -> TestResult {
         return Ok(());
     }
     check!(ps2::present(), "no PS/2 controller");
+    // A USB mouse becomes QEMU's first mouse when it is first polled: let
+    // that happen before the harness chooses the PS/2 mouse for each step.
+    check!(crate::drivers::usb::wait_idle(20_000), "USB devices were still being enumerated after 20 s");
     check!(ps2::mouse_id() == Some(3), "the PS/2 mouse is {:?}, not a wheel mouse (ID 3)", ps2::mouse_id());
     let (keys0, pointer0) = input::counts();
     let mut r = Reader::new();

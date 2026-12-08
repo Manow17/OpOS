@@ -150,6 +150,36 @@ impl Qemu {
     }
 }
 
+/// The display device the USB keyboard and tablet are bound to (QEMU's
+/// input routing): input sent with `"device"` naming it reaches them, input
+/// sent without reaches the devices bound to no display (the PS/2 keyboard,
+/// and whichever of the PS/2 and USB mice is selected with `mouse_set`).
+pub const USB_DISPLAY: &str = "opos-vga";
+
+/// The USB devices (id, `-device` value): a keyboard and a mouse on root
+/// ports, a hub with a tablet on its port 1, and a SuperSpeed device (a
+/// USB Attached SCSI adapter, which has no driver yet) on a USB 3 port.
+pub const USB_DEVICES: &[(&str, &str)] = &[
+    ("usb-kbd", "usb-kbd,id=usb-kbd,bus=xhci.0,port=1,display=opos-vga"),
+    ("usb-mouse", "usb-mouse,id=usb-mouse,bus=xhci.0,port=2"),
+    ("usb-hub", "usb-hub,id=usb-hub,bus=xhci.0,port=3"),
+    ("usb-tablet", "usb-tablet,id=usb-tablet,bus=xhci.0,port=3.1,display=opos-vga"),
+    ("usb-uas", "usb-uas,id=usb-uas,bus=xhci.0,port=4"),
+];
+
+/// QEMU arguments for an xHCI controller with [`USB_DEVICES`], and the
+/// standard VGA under the id they are bound to (instead of the machine's
+/// default VGA, which has no id).
+pub fn usb_args() -> Vec<String> {
+    let mut a: Vec<String> = ["-vga", "none", "-device"].iter().map(|s| s.to_string()).collect();
+    a.push(format!("VGA,id={USB_DISPLAY}"));
+    a.extend(["-device".to_string(), "qemu-xhci,id=xhci".to_string()]);
+    for (_, d) in USB_DEVICES {
+        a.extend(["-device".to_string(), d.to_string()]);
+    }
+    a
+}
+
 /// Returns a currently free localhost TCP port.
 pub fn free_port() -> Result<u16, String> {
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("finding a free port: {e}"))?;
@@ -452,13 +482,87 @@ impl Qmp {
     }
 
     /// Injects the input `spec` describes (see [`input_events`]) with one
-    /// `input-send-event`: QEMU hands the events to the guest's PS/2
-    /// keyboard and mouse, and each device sends what it collected once,
-    /// at the end.
+    /// `input-send-event`: QEMU hands the events to the guest's devices,
+    /// and each device sends what it collected once, at the end.
+    ///
+    /// Besides the tokens of [`input_events`], a spec may have
+    /// * `dev:<id>`: the events go to USB device `<id>` of [`USB_DEVICES`]
+    ///   (the keyboard and the tablet through their display binding, the
+    ///   mouse by selecting it with `mouse_set`); without it they go to
+    ///   the PS/2 keyboard and mouse;
+    /// * `unplug:<id>`, `plug:<id>`: `device_del` and `device_add` of a USB
+    ///   device (a spec may have nothing else).
     pub fn inject(&mut self, spec: &str) -> Result<(), String> {
-        let events = input_events(spec)?;
-        self.execute("input-send-event", &format!("{{\"events\": [{}]}}", events.join(", "))).map(|_| ())
+        let mut target = None;
+        let mut rest = Vec::new();
+        let device = |id: &str| USB_DEVICES.iter().find(|(d, _)| *d == id).ok_or(format!("no USB device {id:?} in {spec:?}"));
+        for t in spec.split_whitespace() {
+            if let Some(id) = t.strip_prefix("dev:") {
+                target = Some(device(id)?.0);
+            } else if let Some(id) = t.strip_prefix("unplug:") {
+                self.execute("device_del", &format!("{{\"id\": {}}}", json_string(device(id)?.0)))?;
+            } else if let Some(id) = t.strip_prefix("plug:") {
+                self.execute("device_add", &device_add_arguments(device(id)?.1))?;
+            } else {
+                rest.push(t);
+            }
+        }
+        if rest.is_empty() && target.is_none() && spec.contains("plug:") {
+            return Ok(());
+        }
+        let events = input_events(&rest.join(" "))?;
+        let pointer = rest.iter().any(|t| ["rel:", "btn:", "wheel:", "abs:"].iter().any(|p| t.starts_with(p)));
+        // Relative mice are not bound to a display: choose the one that
+        // gets the events (the PS/2 mouse unless the spec names the USB one).
+        if pointer && target != Some("usb-tablet") {
+            self.select_mouse(if target == Some("usb-mouse") { "HID Mouse" } else { "PS/2 Mouse" })?;
+        }
+        let routed = match target {
+            Some("usb-kbd" | "usb-tablet") => format!(", \"device\": {}", json_string(USB_DISPLAY)),
+            _ => String::new(),
+        };
+        self.execute("input-send-event", &format!("{{\"events\": [{}]{routed}}}", events.join(", "))).map(|_| ())
     }
+
+    /// Makes the mouse named `name` (in `info mice`) the one relative
+    /// events and buttons sent without a device go to, and checks with
+    /// `query-mice` that it is. Nothing to do when QEMU has no such mouse
+    /// (no USB devices: the PS/2 mouse is alone).
+    fn select_mouse(&mut self, name: &str) -> Result<(), String> {
+        let mice = self.execute("human-monitor-command", "{\"command-line\": \"info mice\"}")?;
+        let Some(i) = mouse_index(&mice, name) else {
+            return if name.contains("PS/2") { Ok(()) } else { Err(format!("no {name} in `info mice`: {}", mice.trim())) };
+        };
+        self.execute("human-monitor-command", &format!("{{\"command-line\": \"mouse_set {i}\"}}"))?;
+        let q = self.execute("query-mice", "{}")?;
+        match q.split('}').find(|m| m.contains("\"current\": true")) {
+            Some(m) if m.contains(name) => Ok(()),
+            other => Err(format!("after mouse_set {i} the current mouse is {other:?}, not the {name}")),
+        }
+    }
+}
+
+/// The index of the mouse whose name contains `name` in the text of
+/// `info mice` (as QMP returns it, with escaped line breaks).
+pub fn mouse_index(info: &str, name: &str) -> Option<u32> {
+    info.split("Mouse #").skip(1).find_map(|part| {
+        let (index, rest) = part.split_once(':')?;
+        let line = rest.split("\\").next().unwrap_or(rest);
+        if line.contains(name) { index.trim().parse().ok() } else { None }
+    })
+}
+
+/// `device_add` arguments for a `-device` value ("driver,key=value,...").
+pub fn device_add_arguments(device: &str) -> String {
+    let mut parts = device.split(',');
+    let driver = parts.next().unwrap_or_default();
+    let mut fields = vec![format!("\"driver\": {}", json_string(driver))];
+    for p in parts {
+        if let Some((k, v)) = p.split_once('=') {
+            fields.push(format!("{}: {}", json_string(k), json_string(v)));
+        }
+    }
+    format!("{{{}}}", fields.join(", "))
 }
 
 /// The QMP input events of an injection spec: tokens separated by spaces,
@@ -466,6 +570,7 @@ impl Qmp {
 /// * `key:<qcode>:down`, `key:<qcode>:up`, `key:<qcode>` (down, then up),
 /// * `type:<letters and digits>` (each key down, then up),
 /// * `rel:<dx>:<dy>` (a relative move; positive is right and down),
+/// * `abs:<x>:<y>` (an absolute position, 0-32767 across the screen),
 /// * `btn:<button>:down`, `btn:<button>:up`, `btn:<button>` (left, right,
 ///   middle, side, extra),
 /// * `wheel:up[:n]`, `wheel:down[:n]` (n notches, default 1).
@@ -474,6 +579,7 @@ pub fn input_events(spec: &str) -> Result<Vec<String>, String> {
     let key = |q: &str, down: bool| format!("{{\"type\": \"key\", \"data\": {{\"down\": {down}, \"key\": {{\"type\": \"qcode\", \"data\": {}}}}}}}", json_string(q));
     let btn = |b: &str, down: bool| format!("{{\"type\": \"btn\", \"data\": {{\"down\": {down}, \"button\": {}}}}}", json_string(b));
     let rel = |axis: &str, v: i64| format!("{{\"type\": \"rel\", \"data\": {{\"axis\": \"{axis}\", \"value\": {v}}}}}");
+    let abs = |axis: &str, v: i64| format!("{{\"type\": \"abs\", \"data\": {{\"axis\": \"{axis}\", \"value\": {v}}}}}");
     let bad = |t: &str| format!("bad input token {t:?} in {spec:?}");
     let mut out = Vec::new();
     for t in spec.split_whitespace() {
@@ -500,6 +606,14 @@ pub fn input_events(spec: &str) -> Result<Vec<String>, String> {
                 if y != 0 {
                     out.push(rel("y", y));
                 }
+            }
+            ["abs", x, y] => {
+                let x: i64 = x.parse().map_err(|_| bad(t))?;
+                let y: i64 = y.parse().map_err(|_| bad(t))?;
+                if !(0..=32767).contains(&x) || !(0..=32767).contains(&y) {
+                    return Err(bad(t));
+                }
+                out.extend([abs("x", x), abs("y", y)]);
             }
             ["btn", b, rest @ ..] if ["left", "right", "middle", "side", "extra"].contains(b) => match rest {
                 [] => out.extend([btn(b, true), btn(b, false)]),
@@ -544,7 +658,7 @@ pub fn json_string(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::input_events;
+    use super::{device_add_arguments, input_events, mouse_index};
 
     #[test]
     fn injection_specs_become_qmp_events() {
@@ -560,8 +674,24 @@ mod tests {
         assert!(e[11].contains(r#""data": "1""#));
         // Zero components are left out; bad tokens are refused.
         assert_eq!(input_events("rel:0:7").unwrap().len(), 1);
-        for bad in ["", "rel:1", "rel:x:1", "key:a\"b", "btn:thumb", "wheel:left", "key:a:sideways", "type:a_b", "jump"] {
+        for bad in ["", "rel:1", "rel:x:1", "key:a\"b", "btn:thumb", "wheel:left", "key:a:sideways", "type:a_b", "jump", "abs:-1:0", "abs:0:32768"] {
             assert!(input_events(bad).is_err(), "{bad:?} was accepted");
         }
+        let a = input_events("abs:0:32767").unwrap();
+        assert_eq!(a, [r#"{"type": "abs", "data": {"axis": "x", "value": 0}}"#, r#"{"type": "abs", "data": {"axis": "y", "value": 32767}}"#]);
+    }
+
+    #[test]
+    fn usb_devices_are_found_and_plugged() {
+        // `info mice` as QMP's human-monitor-command returns it.
+        let info = r#"{"return": "* Mouse #2: QEMU HID Tablet (absolute)\r\n  Mouse #1: QEMU HID Mouse\r\n  Mouse #0: QEMU PS/2 Mouse\r\n"}"#;
+        assert_eq!(mouse_index(info, "HID Mouse"), Some(1));
+        assert_eq!(mouse_index(info, "PS/2 Mouse"), Some(0));
+        assert_eq!(mouse_index(info, "HID Tablet"), Some(2));
+        assert_eq!(mouse_index(info, "Wacom"), None);
+        assert_eq!(
+            device_add_arguments("usb-tablet,id=usb-tablet,bus=xhci.0,port=3.1,display=opos-vga"),
+            r#"{"driver": "usb-tablet", "id": "usb-tablet", "bus": "xhci.0", "port": "3.1", "display": "opos-vga"}"#
+        );
     }
 }

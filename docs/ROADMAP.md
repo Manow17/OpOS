@@ -293,6 +293,19 @@ tests of Phase 4 are.
    *Exit:* QEMU with `qemu-xhci`, `usb-kbd`, `usb-mouse` and `usb-tablet`:
    enumeration self-tests; injected input arrives (kernel test and
    screenshots).
+   *(done)* The controller with its command, event and transfer rings
+   (one page each, linked), MSI-X (MSI as a fallback), the USB 2 and USB
+   3 root ports, control transfers and interrupt pipes whose reports are
+   decoded in the interrupt handler, stall and timeout recovery, USB 2
+   hubs (route strings, transaction translators, the status change
+   pipe), hot plug on root and hub ports; HID boot keyboards translated
+   to set 1 scan codes as Windows does, mice and tablets through their
+   report descriptors (boot protocol as the fallback). Tested with a
+   keyboard and a mouse on root ports, a tablet behind a hub and a
+   SuperSpeed device; the Desktop step's cursor scenes take some of their
+   moves from the USB mouse. Left out: USB 3 hubs, isochronous transfers
+   and streams, one interrupter only, keyboard LEDs and software key
+   repeat, device reset after errors, real hardware.
 10. **USB mass storage** (deferred from Phase 3). Bulk-only transport and
     SCSI commands as a block device; volumes on it.
     *Exit:* the disk self-tests also run on a `usb-storage` disk.

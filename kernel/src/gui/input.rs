@@ -120,6 +120,25 @@ pub fn pointer(dx: i32, dy: i32, code: u16, wheel: i16, buttons: u32, device: u8
     });
 }
 
+/// An absolute pointer (the USB tablet) is at (`x`, `y`), each scaled to
+/// 0-65535 across the screen, changed buttons (`MOUSE_*` transitions in
+/// `code`), now holds `buttons`, and turned its wheel by `wheel`.
+pub fn absolute(x: i32, y: i32, code: u16, wheel: i16, buttons: u32, device: u8) {
+    POINTER.fetch_add(1, Ordering::Relaxed);
+    push(InputEvent {
+        time: cpu::rdtsc(),
+        kind: abi::INPUT_MOUSE,
+        device,
+        flags: abi::MOUSE_MOVE_ABSOLUTE,
+        code,
+        wheel,
+        buttons,
+        x,
+        y,
+        ..EMPTY
+    });
+}
+
 /// Sequence number the next event will get (= events pushed since boot).
 pub fn head() -> u64 {
     HEAD.load(Ordering::Acquire)

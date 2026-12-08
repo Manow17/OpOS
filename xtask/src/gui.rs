@@ -13,14 +13,17 @@
 //!   harness's own PNG reader must read it as the same pixels as the PPM.
 //! * After the compositor exits, the console must have the screen again.
 //! * The cursor scenes are driven by input: the compositor asks for each
-//!   step with an `OPOS-INJECT <spec>` line and the harness injects it into
-//!   QEMU's PS/2 devices with QMP `input-send-event`. The harness keeps its
-//!   own model of where the hot spot must be (one pixel per count, kept on
-//!   the screen), checks the position the compositor reports, and finds
-//!   the cursor in the screenshot: on the flat background, everything
-//!   outside the `exclude` rectangle that is not the background must be
-//!   the cursor's footprint (learned from the first cursor shot) at the
-//!   modelled position, cut by the screen's edges.
+//!   step with an `OPOS-INJECT <spec>` line and the harness injects it with
+//!   QMP `input-send-event`: into the USB mouse (xHCI) for the moves that
+//!   lead to `cursor-moved` and `cursor-edge`, into QEMU's PS/2 devices
+//!   for the rest (the same scenes and reference images either way). The
+//!   harness keeps its own model of where the hot spot must be (one pixel
+//!   per count, kept on the screen), checks the position the compositor
+//!   reports, and finds the cursor in the screenshot: on the flat
+//!   background, everything outside the `exclude` rectangle that is not
+//!   the background must be the cursor's footprint (learned from the
+//!   first cursor shot) at the modelled position, cut by the screen's
+//!   edges.
 //! * The `windows` scene is a Windows program's windows
 //!   (`desktop/tests/programs/winpaint.c`, built with the first C
 //!   toolchain present and put on an OpFS disk): the compositor starts it,
@@ -44,6 +47,12 @@ const SCENES: &[&str] =
 /// The console's background colour (kernel/src/console.rs).
 const CONSOLE_BG: [u8; 3] = [0x0D, 0x11, 0x17];
 
+/// Whether the input asked for after the shot `last` goes to the USB mouse
+/// (the moves to `cursor-moved` and to `cursor-edge`).
+fn usb_segment(last: &str) -> bool {
+    matches!(last, "cursor-start" | "cursor-corner")
+}
+
 pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus: u32) -> Result<String, String> {
     let out = dir.join("gui");
     fs::create_dir_all(&out).map_err(|e| format!("creating {}: {e}", out.display()))?;
@@ -59,7 +68,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
     }
     let port = qemu::free_port()?;
-    let cmd = q.command(&qemu::Machine {
+    let mut cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
         disks,
         memory_mb,
@@ -71,6 +80,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         qmp_port: Some(port),
         vars: dir.join("gui-vars.fd"),
     })?;
+    cmd.args(qemu::usb_args());
     let mut s = Session::start(cmd, None, false)?;
     let outcome = drive(&mut s, port, &out, golden, bless, program.as_ref().map(|p| p.0.as_str()));
     let (lines, stderr) = s.finish();
@@ -248,6 +258,8 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
     let mut png_checked = false;
     let mut pointer = PointerModel { size: (0, 0), at: None, background: [0; 3], footprint: None };
     let mut injected = 0;
+    let mut usb_injected = 0;
+    let mut last_shot = String::new();
     loop {
         let line = s
             .wait_for(
@@ -260,7 +272,18 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         }
         if let Some((_, spec)) = line.split_once("OPOS-INJECT ") {
             let spec = spec.trim();
-            qmp.inject(spec).map_err(|e| format!("injecting {spec:?}: {e}"))?;
+            let routed = if usb_segment(&last_shot) {
+                // The kernel logs the mouse once it is enumerated (and polled).
+                const MOUSE: &str = "usb: QEMU USB Mouse";
+                if !s.lines.iter().any(|l| l.contains(MOUSE)) {
+                    s.wait_for(|l| l.contains(MOUSE), secs(30)).ok_or("the USB mouse was not enumerated")?;
+                }
+                usb_injected += 1;
+                format!("dev:usb-mouse {spec}")
+            } else {
+                spec.to_string()
+            };
+            qmp.inject(&routed).map_err(|e| format!("injecting {routed:?}: {e}"))?;
             pointer.inject(spec);
             injected += 1;
             continue;
@@ -307,6 +330,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             }
         }
         println!("    {name}: {}x{} captured", img.width, img.height);
+        last_shot = name.clone();
         shots.push((name, img));
         s.send_serial("\n")?;
     }
@@ -318,8 +342,8 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
     if names != scenes {
         failures.push(format!("scenes shown: {names:?}, expected {scenes:?}"));
     }
-    if injected == 0 {
-        failures.push("opcomp.exe asked for no input".into());
+    if injected == 0 || usb_injected == 0 {
+        failures.push(format!("opcomp.exe asked for {injected} inputs, {usb_injected} of them for the USB mouse"));
     }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);
     if let (Some(a), Some(b)) = (get("damage"), get("damage-full")) {
@@ -347,7 +371,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         format!("gui: reference images written for {} scenes (review them before committing)", scenes.len() - 1)
     } else {
         format!(
-            "gui: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs to where the harness's model puts it; the console takes the screen back",
+            "gui: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it; the console takes the screen back",
             scenes.len() - 1,
             if program.is_some() { " (with a Windows program's windows)" } else { "" }
         )

@@ -29,8 +29,10 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > The first pieces of the desktop are there: a user-mode software
 > compositor (`opcomp.exe`) owns the firmware framebuffer, composes layers
 > with rounded corners, translucency and damage tracking, and paces its
-> frames on a 60 Hz frame clock; the PS/2 keyboard and wheel mouse feed a
-> raw input queue, and the compositor's cursor follows the mouse.
+> frames on a 60 Hz frame clock; the PS/2 keyboard and wheel mouse and
+> USB keyboards, mice and tablets (on an xHCI controller, also behind
+> hubs) feed a raw input queue, and the compositor's cursor follows the
+> mouse.
 > Windows and messages work as on Windows (the kernel half of the window
 > manager and `user32`): classes, windows with global HWNDs, message
 > queues, messages sent and posted between threads and processes, timers
@@ -134,13 +136,13 @@ but booting from USB and on real hardware has **not been tested yet**.
 | --- | --- |
 | `boot/` | UEFI boot loader, including its own UEFI bindings |
 | `bootinfo/` | Boot protocol shared by the loader and kernel |
-| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2 keyboard and mouse), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock, the raw input queue), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
+| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2 keyboard and mouse, USB: xHCI, hubs, HID), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock, the raw input queue), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
 | `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
 | `desktop/` | The desktop: `gfx` (`opos-gfx`: regions, blending, rounded corners, layers and damage, the cursor's arrow, tested on the host), `compositor` (`opcomp.exe`, with the pointer and other programs' windows), `tests/golden` (reference screenshots), `tests/programs` (the Windows program the screenshot test shows) |
 | `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, `user32`, `gdi32` (with `gdi`, its host-tested algorithms, which the kernel shares), `win32u` (the GUI system calls), `version`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime` for `vcruntime140`, `vcruntime1` for `vcruntime140_1`), the shared ABI (`abi`), what the system DLLs need from the compiler's side (`dllmem`, `dllrt`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
 | `user/` | User-mode runtime of the boot programs and the boot programs `hello`, `utest`, `crash`, `spin`, `ftest` |
-| `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU (also over QMP, for screenshots compared with reference images, with its own PNG reader and writer, and for injecting keyboard and mouse input), checks disk images after power cuts, builds and compares the Windows C programs |
+| `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU (also over QMP, for screenshots compared with reference images, with its own PNG reader and writer, and for injecting keyboard, mouse and tablet input into PS/2 and USB devices and plugging USB devices in and out), checks disk images after power cuts, builds and compares the Windows C programs |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), screenshots |
 
 ## Rules the project follows

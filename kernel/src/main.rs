@@ -184,6 +184,9 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         kprintln!("  {}", fs::describe(&v));
     }
     registry::init();
+    // USB controllers start here; their devices are enumerated by the USB
+    // thread while boot goes on.
+    drivers::usb::init();
 
     print_summary();
     kprintln!("OPOS-READY");

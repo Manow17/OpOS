@@ -28,6 +28,7 @@ mod display;
 mod input;
 mod objects;
 mod sections;
+mod usb;
 mod windows;
 
 macro_rules! check {
@@ -170,6 +171,10 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("injected_input_arrives_in_order", input::injected_input_arrives_in_order),
     ("atom_tables_count_and_compare", windows::atom_tables_count_and_compare),
     ("windows_and_messages_from_user_mode", windows::windows_and_messages_from_user_mode),
+    ("usb_hid_reports_decode", usb::usb_hid_reports_decode),
+    ("usb_devices_enumerated", usb::usb_devices_enumerated),
+    ("usb_injected_input_arrives_in_order", usb::usb_injected_input_arrives_in_order),
+    ("usb_devices_come_and_go", usb::usb_devices_come_and_go),
 ];
 
 /// spin.exe's thread, once it runs user code.
