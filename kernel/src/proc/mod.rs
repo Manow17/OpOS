@@ -638,6 +638,10 @@ pub fn kill_thread(t: &Arc<Thread>, status: NtStatus) {
         u.kill_status.store(status, Ordering::Release);
     }
     u.kill.store(true, Ordering::Release);
+    // Termination resumes the thread: its suspend count is 0 from now on
+    // (ResumeThread returns 0, as on Windows).
+    u.suspend_count.store(0, Ordering::Release);
+    u.resume_waiters.wake_all();
     // Pairs with the fences in wait_timeout and start_user_thread: either
     // the thread sees the flag, or we see it blocked or on a CPU below.
     fence(Ordering::SeqCst);

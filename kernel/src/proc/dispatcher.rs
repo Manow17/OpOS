@@ -282,7 +282,9 @@ fn try_block(g: &mut Guard, block: &WaitBlock, w: &Waitable, index: usize) -> Op
 /// signaled: Windows (10 and later) looks at the APCs first.
 ///
 /// A thread that is suspended while it waits takes no object until it is
-/// resumed (as on Windows); its timeout runs on meanwhile.
+/// resumed, and does not time out while suspended: once resumed it looks at
+/// its objects before its timeout (as on Windows, where a wait that was
+/// suspended past its timeout still takes an object signaled meanwhile).
 pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Option<u64>, alertable: bool, interrupted: impl Fn() -> bool) -> Result<NtStatus, NtStatus> {
     let me = sched::current();
     let apc = || alertable && crate::proc::apc::pending();
@@ -290,14 +292,14 @@ pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Opti
         return Ok(USER_APC);
     }
     let suspended = || crate::proc::is_suspended(&me);
+    let expired = |d: Option<u64>| d.is_some_and(|d| crate::arch::cpu::rdtsc() >= d);
     if !suspended() {
         if let Some(s) = try_satisfy(&mut g, objects, all, &me) {
             return Ok(s);
         }
-    }
-    let expired = |d: Option<u64>| d.is_some_and(|d| crate::arch::cpu::rdtsc() >= d);
-    if expired(deadline) {
-        return Ok(TIMEOUT);
+        if expired(deadline) {
+            return Ok(TIMEOUT);
+        }
     }
     if interrupted() {
         return Ok(THREAD_IS_TERMINATING);
@@ -345,12 +347,13 @@ pub fn wait_locked(mut g: Guard, objects: &[Waitable], all: bool, deadline: Opti
                 unregister(&mut g, &block);
                 return Ok(s);
             }
+            if expired(deadline) {
+                unregister(&mut g, &block);
+                return Ok(TIMEOUT);
+            }
         }
-        if expired(deadline) {
-            unregister(&mut g, &block);
-            return Ok(TIMEOUT);
-        }
-        sched::block_releasing(g.0, deadline, || interrupted() || apc() || (was_suspended && !suspended()));
+        // Suspended: no deadline until the resume, which wakes it.
+        sched::block_releasing(g.0, if was_suspended { None } else { deadline }, || interrupted() || apc() || (was_suspended && !suspended()));
         g = lock();
     }
 }

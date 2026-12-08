@@ -619,13 +619,18 @@ impl Port {
         out.try_reserve_exact(max.clamp(1, 1024)).map_err(|_| INSUFFICIENT_RESOURCES)?;
         let apc = || alertable && apc::pending();
         let closed = || self.closed.load(Ordering::Acquire);
+        // A suspended thread takes nothing until it is resumed (the resume
+        // wakes it to look again): another thread gets the packets, as on
+        // Windows.
+        let me = crate::sched::current();
+        let suspended = || crate::proc::is_suspended(&me);
         let mut taken: Vec<(Packet, Option<Deferred>)> = Vec::new();
         taken.try_reserve_exact(out.capacity()).map_err(|_| INSUFFICIENT_RESOURCES)?;
         let r = self.removers.wait_timeout(
             || {
                 let mut g = dispatcher::lock();
                 let q = self.packets.get(&mut g);
-                if q.is_empty() {
+                if q.is_empty() || suspended() {
                     return false;
                 }
                 let n = q.len().min(max).min(taken.capacity());
