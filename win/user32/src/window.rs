@@ -447,7 +447,7 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         return 0;
     }
     if style & WS_VISIBLE != 0 {
-        show(hwnd, true);
+        show(hwnd, SW_SHOWNORMAL);
     }
     if exists(hwnd) { hwnd } else { 0 }
 }
@@ -518,8 +518,15 @@ pub fn destroy(hwnd: usize) -> i32 {
     if i.style & (WS_CHILD | WS_POPUP) == WS_CHILD && i.ex_style & WS_EX_NOPARENTNOTIFY == 0 && i.parent != 0 {
         send(i.parent as usize, WM_PARENTNOTIFY, makewparam(WM_DESTROY, i.id as u32), hwnd as isize, false);
     }
+    // Hidden first (measured): a child as ShowWindow(SW_HIDE) does, a
+    // top-level window by SetWindowPos alone (no WM_SHOWWINDOW), which
+    // also hands activation on.
     if i.style & WS_VISIBLE != 0 && exists(hwnd) {
-        show(hwnd, false);
+        if i.style & WS_CHILD != 0 {
+            show(hwnd, SW_HIDE);
+        } else {
+            set_pos(hwnd, 0, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
+        }
     }
     for o in owned {
         if exists(o) {
@@ -531,10 +538,14 @@ pub fn destroy(hwnd: usize) -> i32 {
             send(h, WM_DESTROY, 0, 0, false);
         }
     }
-    for h in destroy_list(hwnd, abi::DESTROY_TREE_POST) {
+    let post = destroy_list(hwnd, abi::DESTROY_TREE_POST);
+    for &h in &post {
         if exists(h) {
             send(h, WM_NCDESTROY, 0, 0, false);
         }
+    }
+    for h in post {
+        crate::paint::forget_window(h);
     }
     // SAFETY: plain values.
     unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0) };
@@ -613,19 +624,49 @@ pub extern "system" fn EnableWindow(hwnd: usize, enable: i32) -> i32 {
     i32::from(was_disabled)
 }
 
-/// ShowWindow's part that piece 3 has: WM_SHOWWINDOW, WS_VISIBLE, and
-/// the first WM_SIZE/WM_MOVE of overlapped windows. (Windows also moves,
-/// activates and paints a window that becomes visible on the screen; that
-/// comes with the desktop's surfaces.)
-fn show(hwnd: usize, on: bool) -> bool {
+const SW_HIDE: i32 = 0;
+const SW_SHOWNORMAL: i32 = 1;
+const SW_SHOWMINNOACTIVE: i32 = 7;
+const SW_SHOWNOACTIVATE: i32 = 4;
+const SW_SHOWNA: i32 = 8;
+
+/// ShowWindow (measured on Windows 11, win/tests/c/wndshow.c): nothing if
+/// the window is already shown or hidden; else WM_SHOWWINDOW, then, if the
+/// window's parent is on the screen, SetWindowPos with SWP_SHOWWINDOW or
+/// SWP_HIDEWINDOW (and SWP_NOMOVE | SWP_NOSIZE; SWP_NOACTIVATE |
+/// SWP_NOZORDER for a child, for the commands that do not activate, and
+/// for hiding a window that is not the active one), else only the
+/// WS_VISIBLE bit; then the first WM_SIZE/WM_MOVE of overlapped windows.
+/// Minimizing and maximizing are not there yet: those commands show the
+/// window as it is.
+fn show(hwnd: usize, cmd: i32) -> bool {
     let Some(i) = query(hwnd) else { return false };
     let was = i.style & WS_VISIBLE != 0;
+    let on = cmd != SW_HIDE;
     if was == on {
         return was;
     }
     send(hwnd, WM_SHOWWINDOW, usize::from(on), 0, false);
     let Some(i) = query(hwnd) else { return was };
-    set_style_quietly(hwnd, if on { i.style | WS_VISIBLE } else { i.style & !WS_VISIBLE });
+    let child = i.style & WS_CHILD != 0;
+    if !child || i.parent == 0 || visible(i.parent as usize) {
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        let quiet = child
+            || matches!(cmd, SW_SHOWNOACTIVATE | SW_SHOWMINNOACTIVE)
+            || (!on && crate::focus::active() != hwnd)
+            || i.thread != current_tid();
+        if quiet {
+            flags |= SWP_NOACTIVATE | SWP_NOZORDER;
+        } else if cmd == SW_SHOWNA {
+            // Not activated, but brought to the top (measured: 0x53, where
+            // SW_SHOWNOACTIVATE gives 0x57).
+            flags |= SWP_NOACTIVATE;
+        }
+        set_pos(hwnd, 0, 0, 0, 0, 0, flags);
+    } else {
+        set_style_quietly(hwnd, if on { i.style | WS_VISIBLE } else { i.style & !WS_VISIBLE });
+    }
+    let Some(i) = query(hwnd) else { return was };
     if on && i.flags & abi::NEED_SIZE != 0 {
         clear_need_size(hwnd);
         send_size_move(hwnd);
@@ -639,12 +680,34 @@ pub extern "system" fn ShowWindow(hwnd: usize, cmd: i32) -> i32 {
         set_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
-    i32::from(show(hwnd, cmd != 0))
+    i32::from(show(hwnd, cmd))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn ShowWindowAsync(hwnd: usize, cmd: i32) -> i32 {
+    ShowWindow(hwnd, cmd)
+}
+
+/// The caption bar's height.
+pub fn caption_height() -> i32 {
+    CY_CAPTION
+}
+
+/// The top-level window `hwnd` belongs to (itself if it is one).
+pub fn top_level(hwnd: usize) -> usize {
+    let mut h = hwnd;
+    loop {
+        let Some(i) = query(h) else { return h };
+        if i.style & WS_CHILD == 0 || i.parent == 0 {
+            return h;
+        }
+        h = i.parent as usize;
+    }
 }
 
 // ----------------------------------------------------- relationships ----
 
-fn relation(hwnd: usize, cmd: u32, arg: usize) -> usize {
+pub(crate) fn relation(hwnd: usize, cmd: u32, arg: usize) -> usize {
     let mut out = 0u64;
     // SAFETY: a valid out value.
     let s = unsafe { NtUserGetWindow(hwnd, cmd as usize, arg, &mut out as *mut u64 as usize) };
@@ -1338,24 +1401,76 @@ fn recalc_frame(hwnd: usize) {
     }
 }
 
-/// SetWindowPos without painting: moves, sizes, changes the z-order or
-/// the frame, shows or hides (the WS_VISIBLE bit).
+/// SetWindowPos: moves, sizes, changes the z-order or the frame, shows or
+/// hides, activates, and repaints what the change uncovered.
 pub fn set_pos(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> bool {
+    set_pos_ex(hwnd, after, x, y, cx, cy, flags, true)
+}
+
+pub(crate) const GW_HWNDNEXT: u32 = 2;
+const GW_HWNDPREV: u32 = 3;
+const HWND_BOTTOM: usize = 1;
+const HWND_TOPMOST: usize = usize::MAX;
+const HWND_NOTOPMOST: usize = usize::MAX - 1;
+/// What WM_WINDOWPOSCHANGED's flags carry when a top-level window
+/// appears on the screen or leaves it (measured; not in the headers).
+const SWP_SHOWN: u32 = 0x1000_0000;
+const SWP_HIDDEN: u32 = 0x2000_0000;
+
+/// Whether putting `hwnd` after `after` changes the z-order.
+fn z_changes(hwnd: usize, after: usize) -> bool {
+    if after == hwnd {
+        return false;
+    }
+    let prev = relation(hwnd, GW_HWNDPREV, 0);
+    match after {
+        HWND_BOTTOM => relation(hwnd, GW_HWNDNEXT, 0) != 0,
+        0 | HWND_TOPMOST | HWND_NOTOPMOST => prev != 0,
+        a => prev != a,
+    }
+}
+
+/// SetWindowPos, measured on Windows 11 (win/tests/c/wndpos.c,
+/// wndshow.c): WM_WINDOWPOSCHANGING; activation, if asked for, of a
+/// window that is already visible; nothing more if nothing changes; else
+/// WM_NCCALCSIZE (when the size or frame changes), the change, activation
+/// of a window being shown, WM_NCPAINT/WM_ERASEBKGND sent now (see
+/// [`repaint`]), WM_WINDOWPOSCHANGED (whose default handling sends
+/// WM_MOVE and WM_SIZE), and, when the active window was hidden, the
+/// activation handed on. `activate` is false for the z-order change that
+/// activation itself makes.
+#[allow(clippy::too_many_arguments)]
+pub fn set_pos_ex(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32, activate: bool) -> bool {
     let Some(i) = query(hwnd) else { return false };
-    let (cw, cc, o) = rel_rects(&i);
+    let (cw, _, _) = rel_rects(&i);
     let mut wp = WindowPos { hwnd, after, x, y, cx: cx.max(0), cy: cy.max(0), flags };
     send(hwnd, WM_WINDOWPOSCHANGING, 0, &mut wp as *mut _ as isize, false);
     let Some(i) = query(hwnd) else { return false };
     let f = wp.flags;
+    let child = i.style & WS_CHILD != 0;
+    let was_visible = i.style & WS_VISIBLE != 0;
+    let show = f & SWP_SHOWWINDOW != 0 && !was_visible;
+    let hide = f & SWP_HIDEWINDOW != 0 && was_visible;
+    let shown_after = show || (was_visible && !hide);
+    let activating = activate
+        && !child
+        && f & SWP_NOACTIVATE == 0
+        && shown_after
+        && i.thread == current_tid()
+        && crate::focus::active() != hwnd;
+    // A window already visible is activated (and so brought to the top)
+    // before the rest of the change.
+    if activating && !show {
+        crate::focus::set_active(hwnd);
+    }
+    let Some(i) = query(hwnd) else { return false };
+    let (_, cc, o) = rel_rects(&i);
     let (nx, ny) = if f & SWP_NOMOVE != 0 { (cw[0], cw[1]) } else { (wp.x, wp.y) };
     let (ncx, ncy) = if f & SWP_NOSIZE != 0 { (cw[2] - cw[0], cw[3] - cw[1]) } else { (wp.cx.max(0), wp.cy.max(0)) };
     let moved = (nx, ny) != (cw[0], cw[1]);
     let sized = (ncx, ncy) != (cw[2] - cw[0], cw[3] - cw[1]);
-    let z = f & SWP_NOZORDER == 0;
+    let z = f & SWP_NOZORDER == 0 && z_changes(hwnd, wp.after);
     let framed = f & SWP_FRAMECHANGED != 0;
-    let was_visible = i.style & WS_VISIBLE != 0;
-    let show = f & SWP_SHOWWINDOW != 0 && !was_visible;
-    let hide = f & SWP_HIDEWINDOW != 0 && was_visible;
     if !(moved || sized || z || framed || show || hide) {
         return true;
     }
@@ -1372,13 +1487,35 @@ pub fn set_pos(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flag
     if !exists(hwnd) {
         return false;
     }
+    let Some(before) = query(hwnd) else { return false };
+    let on_before = visible(hwnd);
+    let redraw = f & SWP_NOREDRAW == 0;
+    // The surface as it was, to keep its pixels when the size changes.
+    let old_surface = if !child && on_before && sized && redraw { crate::paint::surface(hwnd) } else { None };
     let kflags = if z { 0 } else { SWP_NOZORDER };
-    store_rects(hwnd, nw, nc, o, after, kflags);
+    store_rects(hwnd, nw, nc, o, wp.after, kflags);
     if show || hide {
-        set_style_quietly(hwnd, if show { i.style | WS_VISIBLE } else { i.style & !WS_VISIBLE });
+        set_style_quietly(hwnd, if show { before.style | WS_VISIBLE } else { before.style & !WS_VISIBLE });
+    }
+    let on_after = visible(hwnd);
+    if let Some(old) = old_surface {
+        crate::paint::keep_surface(hwnd, old);
+    }
+    let erase = if redraw { repaint(hwnd, &before, on_before, on_after, moved, sized, framed) } else { None };
+    if activating && show {
+        crate::focus::set_active(hwnd);
+    }
+    if let Some((target, force, nc_arg)) = erase {
+        if exists(target) {
+            crate::paint::erase_now(target, force, nc_arg);
+        }
+        if nc_arg > 1 {
+            // SAFETY: the region made for WM_NCPAINT.
+            unsafe { crate::paint::DeleteObject(nc_arg) };
+        }
     }
     let mut cf = f;
-    if !visible(hwnd) {
+    if !(on_before || on_after) {
         cf |= SWP_NOREDRAW;
     }
     if !moved {
@@ -1387,15 +1524,116 @@ pub fn set_pos(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flag
     if !sized {
         cf |= SWP_NOSIZE;
     }
+    if !z {
+        cf |= SWP_NOZORDER;
+    }
     if (nc[2] - nc[0], nc[3] - nc[1]) == (cc[2] - cc[0], cc[3] - cc[1]) {
         cf |= SWP_NOCLIENTSIZE;
     }
     if (nc[0], nc[1]) == (cc[0], cc[1]) {
         cf |= SWP_NOCLIENTMOVE;
     }
-    let mut done = WindowPos { hwnd, after, x: nx, y: ny, cx: ncx, cy: ncy, flags: cf };
+    if !child && show && on_after {
+        cf |= SWP_SHOWN;
+    }
+    if !child && hide && on_before {
+        cf |= SWP_HIDDEN;
+    }
+    let mut done = WindowPos { hwnd, after: wp.after, x: nx, y: ny, cx: ncx, cy: ncy, flags: cf };
     send(hwnd, WM_WINDOWPOSCHANGED, 0, &mut done as *mut _ as isize, false);
+    if hide && !child && exists(hwnd) && crate::focus::active() == hwnd {
+        crate::focus::set_active(crate::focus::successor(hwnd));
+    }
     true
+}
+
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+const CS_VREDRAW: u32 = 0x1;
+const CS_HREDRAW: u32 = 0x2;
+
+/// What a change of position, size or visibility leaves to repaint
+/// (measured on Windows 11, win/tests/c/wndshow.c): the update regions
+/// it adds, and the window to send WM_NCPAINT/WM_ERASEBKGND to now:
+/// (window, erase even with nothing to erase, WM_NCPAINT's wParam).
+///
+/// * A top-level window that appears: all of it and its children, frame
+///   included; the window itself is erased now, its children when they
+///   paint. One that goes, or moves, leaves nothing (the compositor keeps
+///   each window's pixels). One that changes size keeps its pixels in the
+///   new surface; its frame and the client area it gained are painted,
+///   and it gets WM_NCPAINT (with a region) and WM_ERASEBKGND now, even
+///   with nothing to erase.
+/// * A child that appears: the parent where it is (unless the parent
+///   clips its children) and all of the child; a child that goes or
+///   moves: the parent where it was and no longer is; a moving child
+///   keeps its pixels. The parent is erased now, the child when it
+///   paints.
+/// * A class with CS_HREDRAW or CS_VREDRAW repaints all of its client
+///   area when its width or height changes.
+fn repaint(hwnd: usize, before: &abi::WindowInfo, on_before: bool, on_after: bool, moved: bool, sized: bool, framed: bool) -> Option<(usize, bool, usize)> {
+    use crate::paint::{invalidate, rect};
+    use opos_gdi::Rgn;
+    use opos_gdi::region::Op;
+    if !(on_before || on_after) {
+        return None;
+    }
+    let Some(now) = query(hwnd) else { return None };
+    let child = now.style & WS_CHILD != 0 && now.parent != 0;
+    let all = abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME | abi::RDW_ALLCHILDREN;
+    let cs = crate::class::GetClassLongW(hwnd, -26);
+    let (ow, oh) = (before.client[2] - before.client[0], before.client[3] - before.client[1]);
+    let (nw, nh) = (now.client[2] - now.client[0], now.client[3] - now.client[1]);
+    // The client area gained by a new size (all of it for CS_*REDRAW).
+    let gained = || {
+        let whole = Rgn::rect(rect([0, 0, nw, nh]));
+        if (cs & CS_HREDRAW != 0 && nw != ow) || (cs & CS_VREDRAW != 0 && nh != oh) {
+            whole
+        } else {
+            Rgn::combine(&whole, &Rgn::rect(rect([0, 0, ow, oh])), Op::Diff)
+        }
+    };
+    if !child {
+        if on_after && !on_before {
+            invalidate(hwnd, None, all);
+            return Some((hwnd, false, 1));
+        }
+        if on_after && (sized || framed) {
+            invalidate(hwnd, Some(&gained()), abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME);
+            let w = now.window;
+            // SAFETY: a plain call; the region goes after WM_NCPAINT.
+            let rgn = unsafe { crate::paint::CreateRectRgn(w[0], w[1], w[2], w[3]) };
+            return Some((hwnd, sized, if rgn == 0 { 1 } else { rgn }));
+        }
+        return None;
+    }
+    let parent = now.parent as usize;
+    let Some(p) = query(parent) else { return None };
+    // Window rectangles in the parent's client coordinates.
+    let rel = |r: [i32; 4]| rect([r[0] - p.client[0], r[1] - p.client[1], r[2] - p.client[0], r[3] - p.client[1]]);
+    let (old_r, new_r) = (rel(before.window), rel(now.window));
+    let erase_parent = abi::RDW_INVALIDATE | abi::RDW_ERASE;
+    if on_after && !on_before {
+        if p.style & WS_CLIPCHILDREN == 0 {
+            invalidate(parent, Some(&Rgn::rect(new_r)), erase_parent);
+        }
+        invalidate(hwnd, None, all);
+        return Some((parent, false, 1));
+    }
+    if on_before && !on_after {
+        invalidate(parent, Some(&Rgn::rect(old_r)), erase_parent);
+        return Some((parent, false, 1));
+    }
+    let uncovered = Rgn::combine(&Rgn::rect(old_r), &Rgn::rect(new_r), Op::Diff);
+    if moved && !sized {
+        crate::paint::move_bits(hwnd, [before.window[0], before.window[1]]);
+    }
+    if sized || framed {
+        invalidate(hwnd, Some(&gained()), abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME);
+    }
+    if !uncovered.is_empty() {
+        invalidate(parent, Some(&uncovered), erase_parent);
+    }
+    Some((parent, false, 1))
 }
 
 #[unsafe(no_mangle)]
@@ -1496,14 +1734,37 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
                     }
                     if f & SWP_NOCLIENTSIZE == 0 {
                         send(hwnd, WM_SIZE, 0, makelong(c[2] - c[0], c[3] - c[1]), false);
-                        // A window with a caption has its frame worked out
-                        // again after a new size (measured: one more
-                        // WM_NCCALCSIZE, with the rectangles unchanged).
-                        if i.style & WS_CAPTION == WS_CAPTION {
+                        // A window with a caption that is not on the
+                        // screen has its frame worked out again after a
+                        // new size (measured: one more WM_NCCALCSIZE, with
+                        // the rectangles unchanged; a visible one has not).
+                        if i.style & WS_CAPTION == WS_CAPTION && !visible(hwnd) {
                             recalc_frame(hwnd);
                         }
                     }
                 }
+            }
+            0
+        }
+        crate::paint::WM_PAINT => crate::paint::def_paint(hwnd),
+        crate::paint::WM_ERASEBKGND => crate::paint::def_erase(hwnd, wp),
+        crate::paint::WM_NCPAINT => {
+            crate::paint::def_nc_paint(hwnd, wp);
+            0
+        }
+        crate::focus::WM_NCACTIVATE => {
+            // The frame keeps the state wParam gives; the caption shows it
+            // at once (no message is sent).
+            crate::paint::set_frame_active(hwnd, wp != 0);
+            if visible(hwnd) && query(hwnd).is_some_and(|i| i.style & WS_CAPTION == WS_CAPTION) {
+                crate::paint::def_nc_paint(hwnd, 1);
+            }
+            1
+        }
+        crate::focus::WM_ACTIVATE => {
+            // Activated and not minimized: the window takes the focus.
+            if wp & 0xFFFF != 0 && (wp >> 16) & 0xFFFF == 0 {
+                crate::focus::set_focus(hwnd);
             }
             0
         }

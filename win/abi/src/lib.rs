@@ -57,11 +57,69 @@ pub mod gui {
     /// acquired the display. Events that arrived while the queue was full
     /// of unread ones are lost: their sequence numbers are missing.
     pub const OP_READ_INPUT: u32 = 0x1004;
+    /// OpReadScene(handle, after (a scene serial), out [`SceneHeader`]*,
+    /// out [`SceneWindow`]s, capacity, timeout* or 0): waits until the
+    /// scene's serial passes `after` (or the timeout passes: STATUS_TIMEOUT
+    /// with the scene as it is), then lists the visible top-level windows
+    /// that have a surface, bottom first, each with the damage reported
+    /// for it since the last call (taken). STATUS_BUFFER_TOO_SMALL (and
+    /// the count needed) if they do not fit. The display's owner only.
+    pub const OP_READ_SCENE: u32 = 0x1021;
+    /// OpMapSurface(handle, hwnd, out [`SceneSurface`]*): maps the
+    /// window's current surface read-only into the caller (the display's
+    /// owner) and says where. The caller unmaps it (NtUnmapViewOfSection)
+    /// when it no longer shows that generation.
+    pub const OP_MAP_SURFACE: u32 = 0x1022;
     /// One past the highest GUI service number.
     pub const END: u32 = super::user::END;
 
     /// OpOpenDisplay flag: become the display's owner.
     pub const ACQUIRE: u32 = 1;
+
+    /// What OpReadScene reports about the whole scene.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct SceneHeader {
+        pub serial: u64,
+        pub count: u32,
+        pub reserved: u32,
+    }
+
+    /// Most damage rectangles a scene entry carries (more become their
+    /// bounding box).
+    pub const SCENE_DAMAGE: usize = 8;
+
+    /// A top-level window in the scene.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct SceneWindow {
+        pub hwnd: u64,
+        /// Its window rectangle on the screen.
+        pub rect: [i32; 4],
+        /// The surface's generation (a new one after each resize).
+        pub generation: u32,
+        /// `SCENE_*`.
+        pub flags: u32,
+        pub damage_count: u32,
+        pub reserved: u32,
+        /// Surface coordinates.
+        pub damage: [[i32; 4]; SCENE_DAMAGE],
+    }
+    /// The window's surface has been drawn into at least once.
+    pub const SCENE_DRAWN: u32 = 1;
+    /// The window is the foreground window.
+    pub const SCENE_ACTIVE: u32 = 2;
+
+    /// Where OpMapSurface mapped a surface.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct SceneSurface {
+        pub base: u64,
+        pub width: i32,
+        pub height: i32,
+        pub stride: i32,
+        pub generation: u32,
+    }
     pub const MAX_PRESENT_RECTS: usize = 256;
 
     /// OpQueryDisplay classes.
@@ -329,8 +387,125 @@ pub mod user {
     /// moves the window to the top of its new siblings, keeping its
     /// position relative to the parent's client area. No message is sent.
     pub const SET_PARENT: u32 = 0x101C;
-    /// One past the last service.
-    pub const END: u32 = 0x101D;
+    /// NtUserSurfaceDamage(hwnd, rects* (RECTs), count): rectangles of a
+    /// top-level window's surface (surface coordinates) that gdi32 drew
+    /// into. They reach the compositor with the scene ([`super::gui::
+    /// OP_READ_SCENE`]); at most [`MAX_DAMAGE`] per call.
+    pub const SURFACE_DAMAGE: u32 = 0x101D;
+    /// NtUserGetDCInfo(hwnd (0: the screen), `DCX_*` flags, in/out
+    /// [`DcInfo`]*, rects* (RECTs), capacity): where a DC on the window
+    /// draws: its top-level window's surface (mapped into the caller's
+    /// process; only the window's own process gets one) and the visible
+    /// part, as rectangles in DC coordinates (at most `capacity`; the
+    /// count needed goes to `count`, STATUS_BUFFER_TOO_SMALL if more).
+    /// With DCX_INTERSECTRGN the rectangles passed in (`count` of them,
+    /// DC coordinates) limit what is visible.
+    pub const GET_DC_INFO: u32 = 0x101E;
+    /// NtUserUpdate(hwnd, `UPD_*` operation, rects* (RECTs, client
+    /// coordinates), count, RDW_* flags, out [`UpdateInfo`]*): the
+    /// window's update region (InvalidateRect and friends, BeginPaint).
+    pub const UPDATE: u32 = 0x101F;
+    /// NtUserActivation(`ACT_*` operation, hwnd, out old*): the thread's
+    /// active and focus windows and the foreground window.
+    pub const ACTIVATION: u32 = 0x1020;
+    /// One past the last service (the compositor's scene services follow
+    /// SET_PARENT's neighbours in `gui`).
+    pub const END: u32 = 0x1023;
+
+    /// Most rectangles one SURFACE_DAMAGE call takes.
+    pub const MAX_DAMAGE: usize = 64;
+
+    /// GET_DC_INFO flags (Windows's DCX_* values).
+    pub const DCX_WINDOW: u32 = 0x1;
+    pub const DCX_CLIPCHILDREN: u32 = 0x8;
+    pub const DCX_CLIPSIBLINGS: u32 = 0x10;
+    pub const DCX_INTERSECTRGN: u32 = 0x80;
+
+    /// What GET_DC_INFO says about a DC.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct DcInfo {
+        /// The top-level window whose surface the DC draws into.
+        pub top: u64,
+        /// The surface's first byte in the caller's process (0: none).
+        pub bits: u64,
+        pub width: i32,
+        pub height: i32,
+        /// Bytes from one row to the next.
+        pub stride: i32,
+        /// Where the DC's (0, 0) is in the surface and on the screen.
+        pub org_x: i32,
+        pub org_y: i32,
+        pub screen_x: i32,
+        pub screen_y: i32,
+        /// Visible rectangles: in (DCX_INTERSECTRGN), out.
+        pub count: u32,
+    }
+
+    /// UPDATE operations.
+    /// Adds rects (none: the client area) to the update region; RDW_*
+    /// flags: RDW_ERASE, RDW_FRAME, RDW_INTERNALPAINT, RDW_ALLCHILDREN,
+    /// RDW_NOCHILDREN.
+    pub const UPD_INVALIDATE: u32 = 1;
+    /// Takes rects (none: all) out of the update region; RDW_NOERASE,
+    /// RDW_NOFRAME, RDW_NOINTERNALPAINT clear those flags too.
+    pub const UPD_VALIDATE: u32 = 2;
+    /// The update region: its bounds, flags and up to `count` rects.
+    pub const UPD_GET: u32 = 3;
+    /// BeginPaint's part: the region and flags as UPD_GET, then the region
+    /// is emptied and the erase and internal-paint flags cleared.
+    pub const UPD_BEGIN: u32 = 4;
+    /// Takes the erase and frame flags (for WM_NCPAINT and WM_ERASEBKGND
+    /// sent at once): `flags` says which were set.
+    pub const UPD_TAKE_NC: u32 = 5;
+    /// Lists the windows of the tree under hwnd (parents first) that need
+    /// painting, erasing or their frame drawn: HWNDs (u64) into rects*,
+    /// at most `count`; the number goes to `count`.
+    pub const UPD_PENDING: u32 = 6;
+
+    /// What UPDATE reports.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct UpdateInfo {
+        pub bounds: [i32; 4],
+        pub count: u32,
+        /// `UPDATE_*`.
+        pub flags: u32,
+    }
+    pub const UPDATE_ERASE: u32 = 1;
+    pub const UPDATE_FRAME: u32 = 2;
+    pub const UPDATE_INTERNAL: u32 = 4;
+    /// The region is not empty.
+    pub const UPDATE_REGION: u32 = 8;
+
+    /// RedrawWindow flags the kernel looks at.
+    pub const RDW_INVALIDATE: u32 = 0x1;
+    pub const RDW_INTERNALPAINT: u32 = 0x2;
+    pub const RDW_ERASE: u32 = 0x4;
+    pub const RDW_VALIDATE: u32 = 0x8;
+    pub const RDW_NOINTERNALPAINT: u32 = 0x10;
+    pub const RDW_NOERASE: u32 = 0x20;
+    pub const RDW_NOCHILDREN: u32 = 0x40;
+    pub const RDW_ALLCHILDREN: u32 = 0x80;
+    pub const RDW_FRAME: u32 = 0x400;
+    pub const RDW_NOFRAME: u32 = 0x800;
+
+    /// ACTIVATION operations.
+    pub const ACT_GET_ACTIVE: u32 = 1;
+    pub const ACT_GET_FOCUS: u32 = 2;
+    pub const ACT_GET_FOREGROUND: u32 = 3;
+    /// Makes hwnd (0: none) the calling thread's active window (and the
+    /// foreground window when the thread has the foreground or nobody
+    /// has); out: the old active window. No message is sent.
+    pub const ACT_SET_ACTIVE: u32 = 4;
+    /// Makes hwnd (0: none) the thread's focus window; out: the old one.
+    pub const ACT_SET_FOCUS: u32 = 5;
+    /// Gives the foreground to hwnd's thread with hwnd its active window;
+    /// out: the old foreground window. ACT_FOREGROUND_THREAD in `out`'s
+    /// high half reports the old foreground thread.
+    pub const ACT_SET_FOREGROUND: u32 = 6;
+    /// The thread that has the foreground (0: none).
+    pub const ACT_FOREGROUND_THREAD: u32 = 7;
 
     /// A status carrying Win32 error `e` (FACILITY_WIN32 with the error
     /// severity, as HRESULT_FROM_WIN32 does for HRESULTs).
@@ -1346,6 +1521,7 @@ pub mod dll {
     pub const USER32: u64 = 0x7FFA_7000_0000;
     pub const VERSION: u64 = 0x7FFA_8000_0000;
     pub const WIN32U: u64 = 0x7FFA_9000_0000;
+    pub const GDI32: u64 = 0x7FFA_A000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -1359,6 +1535,7 @@ pub mod dll {
         ("user32.dll", USER32),
         ("version.dll", VERSION),
         ("win32u.dll", WIN32U),
+        ("gdi32.dll", GDI32),
     ];
 }
 

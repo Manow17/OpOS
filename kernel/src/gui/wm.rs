@@ -128,6 +128,11 @@ pub struct Window {
     pub client: Rect,
     /// abi::DESTROYING, NEED_SIZE.
     pub flags: u32,
+    /// The update region (client coordinates) and abi::UPDATE_* flags.
+    pub update: opos_gdi::Rgn,
+    pub paint: u32,
+    /// A visible top-level window's pixels ([`super::paint`]).
+    pub surface: Option<alloc::boxed::Box<super::paint::Surface>>,
 }
 
 struct Slot {
@@ -144,6 +149,11 @@ pub struct Wm {
     pub user_atoms: AtomTable,
     pub global_atoms: AtomTable,
     cascade: i32,
+    /// Active and focus windows by thread ([`super::paint`]).
+    pub threads: alloc::collections::BTreeMap<u64, super::paint::ThreadUi>,
+    /// The foreground window and its thread (0: none).
+    pub foreground: u32,
+    pub fg_thread: u64,
 }
 
 pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
@@ -155,6 +165,9 @@ pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
     user_atoms: AtomTable::new(),
     global_atoms: AtomTable::new(),
     cascade: 0,
+    threads: alloc::collections::BTreeMap::new(),
+    foreground: 0,
+    fg_thread: 0,
 });
 
 /// The screen's size (the display's mode, else 1024x768).
@@ -220,7 +233,7 @@ impl Wm {
         handle32(h).is_some_and(|h| h == DESKTOP || h == MESSAGE_ROOT)
     }
 
-    fn children(&self, h: u32) -> Option<&Vec<u32>> {
+    pub fn children(&self, h: u32) -> Option<&Vec<u32>> {
         match h {
             DESKTOP => Some(&self.desktop_children),
             MESSAGE_ROOT => Some(&self.message_children),
@@ -536,6 +549,9 @@ impl Wm {
             window: rect,
             client: rect,
             flags: if overlapped { abi::NEED_SIZE } else { 0 },
+            update: opos_gdi::Rgn::empty(),
+            paint: 0,
+            surface: None,
         };
         p.hwnd = u64::from(hwnd);
         p.wndproc = w.wndproc;
@@ -628,6 +644,10 @@ impl Wm {
             let index = usize::from(x as u16);
             let Some(w) = self.slots[index].window.take() else { continue };
             self.free.push(index as u16);
+            if super::paint::needs_paint(&w) {
+                queue::paint_need(&w.queue, false);
+            }
+            self.forget_activation(w.hwnd, w.tid);
             if let Some(c) = self.classes[w.class].as_mut() {
                 c.windows -= 1;
             }
@@ -638,6 +658,7 @@ impl Wm {
             }
             out.push((w.queue.clone(), w.hwnd));
         }
+        super::paint::changed();
         // Windows they owned lose their owner.
         for s in &mut self.slots {
             if let Some(w) = s.window.as_deref_mut() {

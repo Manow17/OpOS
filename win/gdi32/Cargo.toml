@@ -1,0 +1,19 @@
+[package]
+name = "opos-gdi32"
+description = "OpOS gdi32.dll: device contexts, GDI objects, drawing into bitmaps, DIB sections and window surfaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "gdi32"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../abi" }
+opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }
+opos-gdi = { path = "../gdi" }

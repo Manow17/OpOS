@@ -21,9 +21,17 @@
 //!   outside the `exclude` rectangle that is not the background must be
 //!   the cursor's footprint (learned from the first cursor shot) at the
 //!   modelled position, cut by the screen's edges.
+//! * The `windows` scene is a Windows program's windows
+//!   (`desktop/tests/programs/winpaint.c`, built with the first C
+//!   toolchain present and put on an OpFS disk): the compositor starts it,
+//!   shows its windows once it has drawn them, then measures composing
+//!   while it animates; `windows-moved` is the end of the animation (a
+//!   window over another), which the compositor also checks against a
+//!   full redraw. Without a toolchain both scenes are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 
+use crate::ctests;
 use crate::png::{self, Rgb};
 use crate::qemu::{self, Qemu, Qmp, Session};
 use std::fs;
@@ -40,10 +48,20 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     let out = dir.join("gui");
     fs::create_dir_all(&out).map_err(|e| format!("creating {}: {e}", out.display()))?;
     let bless = std::env::var("OPOS_GUI_BLESS").is_ok_and(|v| v == "1");
+    // The Windows program of the `windows` scene, on a disk of its own.
+    let program = ctests::build_program(&crate::root().join("desktop/tests/programs"), "winpaint", &out.join("programs"))?;
+    let mut disks = Vec::new();
+    if let Some((name, data)) = &program {
+        let image = dir.join("gui-nvme.img");
+        ctests::make_disk(&image, &[(name.clone(), data.clone())])?;
+        disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
+    } else {
+        println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
+    }
     let port = qemu::free_port()?;
     let cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
-        disks: Vec::new(),
+        disks,
         memory_mb,
         cpus,
         headless: true,
@@ -54,7 +72,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         vars: dir.join("gui-vars.fd"),
     })?;
     let mut s = Session::start(cmd, None, false)?;
-    let outcome = drive(&mut s, port, &out, golden, bless);
+    let outcome = drive(&mut s, port, &out, golden, bless, program.as_ref().map(|p| p.0.as_str()));
     let (lines, stderr) = s.finish();
     let log = dir.join("gui-serial.log");
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
@@ -206,11 +224,24 @@ fn compare(img: &Rgb, name: &str, golden: &Path, out: &Path) -> Result<(), Strin
     ))
 }
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> Result<String, String> {
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&str>) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
-    s.send_serial("run opcomp test\n")?;
+    let mut scenes: Vec<&str> = SCENES.to_vec();
+    match program {
+        Some(p) => {
+            let letter = s
+                .lines
+                .iter()
+                .find(|l| l.contains("\"OPOS-CTEST\""))
+                .and_then(|l| l.split_whitespace().next().map(String::from))
+                .ok_or("the windows scene's disk was not mounted")?;
+            s.send_serial(&format!("run opcomp test {letter}\\ctests\\{p}\n"))?;
+            scenes.extend(["windows", "windows-moved"]);
+        }
+        None => s.send_serial("run opcomp test\n")?,
+    }
     s.wait_for(|l| l.contains("OPOS-GUI-BEGIN"), secs(60)).ok_or("opcomp.exe did not start its test")?;
     let mut shots: Vec<(String, Rgb)> = Vec::new();
     let mut failures = Vec::new();
@@ -241,7 +272,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
             break;
         }
         let name = line.split_once("OPOS-GUI-SHOT ").and_then(|x| x.1.split_whitespace().next()).unwrap_or_default().to_string();
-        if !SCENES.contains(&name.as_str()) {
+        if !scenes.contains(&name.as_str()) {
             return Err(format!("opcomp.exe showed an unknown scene {name:?}"));
         }
         let ppm = out.join(format!("{name}.ppm"));
@@ -284,8 +315,8 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
         failures.push(format!("opcomp.exe: {}", run.trim()));
     }
     let names: Vec<&str> = shots.iter().map(|(n, _)| n.as_str()).collect();
-    if names != SCENES {
-        failures.push(format!("scenes shown: {names:?}, expected {SCENES:?}"));
+    if names != scenes {
+        failures.push(format!("scenes shown: {names:?}, expected {scenes:?}"));
     }
     if injected == 0 {
         failures.push("opcomp.exe asked for no input".into());
@@ -313,11 +344,12 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
         return Err(failures.join("\n"));
     }
     Ok(if bless {
-        format!("gui: reference images written for {} scenes (review them before committing)", SCENES.len() - 1)
+        format!("gui: reference images written for {} scenes (review them before committing)", scenes.len() - 1)
     } else {
         format!(
-            "gui: {} scenes match their reference images; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs to where the harness's model puts it; the console takes the screen back",
-            SCENES.len() - 1
+            "gui: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs to where the harness's model puts it; the console takes the screen back",
+            scenes.len() - 1,
+            if program.is_some() { " (with a Windows program's windows)" } else { "" }
         )
     })
 }

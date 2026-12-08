@@ -32,6 +32,7 @@
 
 use crate::display::Display;
 use crate::pointer::Pointer;
+use crate::windows::Windows;
 use crate::{say, sys};
 use core::fmt;
 use alloc::vec::Vec;
@@ -176,8 +177,9 @@ fn shot(name: &str) {
     sys::read_line();
 }
 
-/// `opcomp test`: the screenshot scenes and the frame-time test.
-pub fn run_tests() -> u32 {
+/// `opcomp test [program]`: the screenshot scenes and the frame-time
+/// test; with a program, the windows scene after them.
+pub fn run_tests(program: &str) -> u32 {
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -217,6 +219,9 @@ pub fn run_tests() -> u32 {
     failures += animation(&mut d, FRAMES, true, false);
     shot("animation");
     failures += cursor_tests(&mut d);
+    if !program.is_empty() {
+        failures += windows_scene(&mut d, program);
+    }
     say!("OPOS-GUI-DONE failures={failures}");
     failures
 }
@@ -548,4 +553,157 @@ fn animation(d: &mut Display, frames: u32, report: bool, pointer: bool) -> u32 {
         );
     }
     0
+}
+
+/// Background of the windows scene.
+const DESK: u32 = 0xFF20_3040;
+
+/// The windows scene: real windows of a Windows program (`program`, a
+/// command line), composed from the kernel's scene. The program draws its
+/// windows, pumps its messages and sets the event `OpGuiPainted`; the
+/// compositor applies the scene until it stops changing and shows it
+/// (`OPOS-GUI-SHOT windows`); then it sets `OpGuiAnimate`, and the program
+/// moves a window and repaints part of another each step until it exits,
+/// while the compositor measures its frames (OPOS-METRIC gui_windows).
+pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
+    let (w, h) = (d.width(), d.height());
+    let mut s = Scene::new(w, h, DESK);
+    let mut win = Windows::new(d.handle);
+    let painted = sys::named_event("OpGuiPainted");
+    let animate = sys::named_event("OpGuiAnimate");
+    let animated = sys::named_event("OpGuiAnimated");
+    let close = sys::named_event("OpGuiClose");
+    if painted == 0 || animate == 0 || animated == 0 || close == 0 {
+        say!("opcomp: FAILED: cannot make the windows scene's events");
+        return 1;
+    }
+    let proc_ = sys::spawn(program);
+    if proc_ == 0 {
+        say!("opcomp: FAILED: cannot start {program}");
+        return 1;
+    }
+    d.wait_frame();
+    let g = s.compose_full(&mut d.target());
+    d.present(&g);
+    // Until the program has drawn its windows: one frame per tick.
+    let mut frames = 0;
+    while !sys::signalled(painted) {
+        if let Some(code) = sys::exit_code(proc_) {
+            say!("opcomp: FAILED: {program} ended before drawing its windows (exit {code:#x})");
+            return 1;
+        }
+        frames += 1;
+        if frames > 60 * 120 {
+            say!("opcomp: FAILED: {program} did not draw its windows in two minutes");
+            return 1;
+        }
+        d.wait_frame();
+        win.update(&mut s, None);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+    }
+    // Then until the scene stops changing (100 ms without a change).
+    while win.update(&mut s, Some(-1_000_000)) {
+        d.wait_frame();
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+    }
+    d.wait_frame();
+    let g = s.compose(&mut d.target());
+    d.present(&g);
+    say!("opcomp: windows scene: {} windows", win.count());
+    shot("windows");
+
+    // The program animates (a window moves over another, a progress bar
+    // fills); every frame applies what changed.
+    sys::set_event(animate);
+    let (mut compose, mut damage, mut layers) = (Vec::new(), Vec::new(), Vec::new());
+    let mut skipped = 0;
+    let mut ticks = 0;
+    let mut failures = 0;
+    while !sys::signalled(animated) {
+        if let Some(c) = sys::exit_code(proc_) {
+            say!("opcomp: FAILED: {program} ended while animating (exit {c:#x})");
+            return 1;
+        }
+        ticks += 1;
+        if ticks > 60 * 120 {
+            say!("opcomp: FAILED: {program} did not finish animating in two minutes");
+            return 1;
+        }
+        let f = d.wait_frame();
+        let t0 = sys::now();
+        let changed = win.update(&mut s, None);
+        let g = s.compose(&mut d.target());
+        let t1 = sys::now();
+        d.present(&g);
+        if changed && !g.is_empty() {
+            compose.push(sys::us(t1 - t0));
+            damage.push(g.area());
+            layers.push(win.count() as u64);
+            skipped += f.skipped;
+        }
+    }
+    // The last changes, then the screen as damage-limited frames left it.
+    while win.update(&mut s, Some(-1_000_000)) {
+        d.wait_frame();
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+    }
+    d.wait_frame();
+    let g = s.compose(&mut d.target());
+    d.present(&g);
+    let incremental = d.back.clone();
+    // The whole screen with the windows, composed (the worst case); it
+    // must equal what the damage-limited frames left.
+    let reps = 5;
+    let t0 = sys::now();
+    let mut g = s.compose_full(&mut d.target());
+    for _ in 1..reps {
+        g = s.compose_full(&mut d.target());
+    }
+    let full = sys::us(sys::now() - t0) / reps;
+    d.present(&g);
+    if d.back != incremental {
+        let n = d.back.iter().zip(&incremental).filter(|(a, b)| a != b).count();
+        say!("opcomp: FAILED: after the animation the damage-limited frame differs from the full redraw in {n} pixels");
+        failures += 1;
+    }
+    shot("windows-moved");
+    // The program closes its windows and ends.
+    sys::set_event(close);
+    let mut code = None;
+    for _ in 0..60 * 30 {
+        d.wait_frame();
+        win.update(&mut s, None);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+        code = sys::exit_code(proc_);
+        if code.is_some() {
+            break;
+        }
+    }
+    say!(
+        "OPOS-METRIC gui_windows frames={} skipped={skipped} compose_us_avg={} compose_us_p99={} compose_us_max={} damage_kpx_avg={} full_compose_us={full} windows={}",
+        compose.len(),
+        avg(&compose),
+        pct(&compose, 99),
+        pct(&compose, 100),
+        avg(&damage) / 1000,
+        layers.first().copied().unwrap_or(0)
+    );
+    win.clear(&mut s);
+    sys::close(proc_);
+    failures
+        + match code {
+            Some(0) => 0,
+            Some(c) => {
+                say!("opcomp: FAILED: {program} exited with {c:#x}");
+                1
+            }
+            None => {
+                say!("opcomp: FAILED: {program} did not end");
+                1
+            }
+        }
 }

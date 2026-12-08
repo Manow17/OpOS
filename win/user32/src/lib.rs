@@ -8,6 +8,9 @@
 //! * [`message`]: SendMessage and its kin, PostMessage, GetMessage,
 //!   PeekMessage, DispatchMessage, timers, MsgWaitForMultipleObjects.
 //! * [`procs`]: calling window procedures, ANSI and Unicode.
+//! * [`paint`]: window DCs, update regions, BeginPaint/EndPaint, system
+//!   colours, FillRect and the rectangle helpers.
+//! * [`focus`]: activation and keyboard focus.
 //!
 //! A string table is kept in blocks of 16 strings: string `id` is number
 //! `id % 16` of RT_STRING resource `id / 16 + 1` (of the low 16 bits of
@@ -19,7 +22,9 @@
 extern crate alloc;
 
 pub mod class;
+pub mod focus;
 pub mod message;
+pub mod paint;
 pub mod procs;
 pub mod sys;
 pub mod window;

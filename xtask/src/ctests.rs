@@ -20,6 +20,12 @@
 //! object). A `// libs: version user32` line links those import libraries
 //! with every toolchain.
 //!
+//! A program that cannot be compared in a given run on Windows says so with
+//! an `OPOS-CTEST-NOT-COMPARED: why` line on its standard error (wndshow.c,
+//! when Windows keeps the foreground for the person using the desktop);
+//! the summary lists such builds and why, and they are not counted as
+//! matching.
+//!
 //! Both runs use the same runner (`runtests.exe`, win/runner), which starts
 //! each program with `CreateProcessW` and its output redirected to files.
 //! For OpOS the programs, the runner and its list go on an OpFS disk image;
@@ -337,6 +343,10 @@ fn host_msvcp140() -> Option<Vec<u8>> {
     fs::read(Path::new(&root).join(r"System32\msvcp140.dll")).ok()
 }
 
+/// The start of a line a program writes to its standard error on Windows
+/// when its run there cannot be compared, followed by the reason.
+const NOT_COMPARED: &str = "OPOS-CTEST-NOT-COMPARED: ";
+
 /// What one run produced for one program.
 #[derive(PartialEq)]
 struct Outcome {
@@ -364,9 +374,22 @@ fn outcomes(stems: &[String], read: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> 
     Ok(out)
 }
 
+/// Builds the program `name` (`name.c` in `src`) into `out` with the first
+/// toolchain present (MSVC `/MT` before MinGW): the executable's file name
+/// and contents, or None without a toolchain. For the desktop test's
+/// programs.
+pub fn build_program(src: &Path, name: &str, out: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    let tools = toolchains();
+    let Some(t) = tools.first() else { return Ok(None) };
+    compile(t, &[name.to_string()], src, out)?;
+    let file = format!("{name}-{}.exe", t.name);
+    let data = crate::read(&out.join(&file))?;
+    Ok(Some((file, data)))
+}
+
 /// Builds a GPT disk image with one OpFS partition holding `files` in
 /// `\ctests`.
-fn make_disk(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
+pub fn make_disk(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
     let data: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
     let size = ((data * 2 + (64 << 20)) >> 20 << 20).max(128 << 20);
     let f = fs::File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
@@ -589,11 +612,19 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     let mut back = read_disk(&image, &names)?;
     let got = outcomes(&stems, &mut |n| back.remove(n))?;
 
-    // Compare.
+    // Compare. A program whose run on Windows says it cannot be compared
+    // (an `OPOS-CTEST-NOT-COMPARED: why` line on its standard error: the
+    // window tests when Windows keeps the foreground for the person using
+    // the desktop) is listed as such.
     let diff = work.join("diff");
     let mut bad = Vec::new();
+    let mut not_compared = Vec::new();
     for st in &stems {
         let (want, have) = (&expected[st], &got[st]);
+        if let Some(why) = String::from_utf8_lossy(&want.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)) {
+            not_compared.push(format!("{st}: {}", why.trim()));
+            continue;
+        }
         let mut why = Vec::new();
         if want.exit != have.exit {
             why.push(format!("exit: Windows {}, OpOS {}", want.exit, have.exit));
@@ -622,12 +653,15 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
             bad.join("\n  ")
         ));
     }
-    let summary = format!(
+    let mut summary = format!(
         "Windows C programs: {} builds ({} programs, {} toolchains) match Windows byte for byte (stdout, stderr, exit code); OpOS ran them in {run_ms} ms",
-        stems.len(),
+        stems.len() - not_compared.len(),
         progs.len(),
         tools.len()
     );
+    if !not_compared.is_empty() {
+        summary.push_str(&format!("; NOT COMPARED ({}): {}", not_compared.len(), not_compared.join("; ")));
+    }
     println!("    {summary}");
     Ok(summary + "\n")
 }

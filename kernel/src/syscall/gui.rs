@@ -26,6 +26,8 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::OP_WAIT_FOR_FRAME => wait_for_frame(f, p),
         abi::OP_PRESENT_DISPLAY => present_display(f, p),
         abi::OP_READ_INPUT => read_input(f, p),
+        abi::OP_READ_SCENE => read_scene(f, p),
+        abi::OP_MAP_SURFACE => map_surface(f, p),
         n if n >= opos_winabi::user::REGISTER_CLASS => super::user::service(n, f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
@@ -164,4 +166,61 @@ fn read_input(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             return Ok(TIMEOUT);
         }
     }
+}
+
+/// OpReadScene(handle, after, out header*, out entries*, capacity, timeout*).
+fn read_scene(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    use crate::gui::paint;
+    let (h, after, out, entries, cap, timeout) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as usize, arg(f, 5)?);
+    let d = handle(p, h)?;
+    if !d.owner {
+        return Err(ACCESS_DENIED);
+    }
+    let deadline = if timeout != 0 { Some(super::deadline_of(uaccess::read::<i64>(timeout)?)) } else { None };
+    let came = paint::wait_scene(after, deadline);
+    if proc::current_killed() {
+        return Err(THREAD_IS_TERMINATING);
+    }
+    let serial = paint::serial();
+    // Too many windows for the buffer: the count, and the damage left for
+    // the next call.
+    let scene = crate::gui::wm::WM.lock().scene(cap);
+    let list = match scene {
+        Ok(list) => list,
+        Err(n) => {
+            uaccess::copy_to_user(out, bytes_of(&abi::SceneHeader { serial, count: n as u32, reserved: 0 }))?;
+            return Err(BUFFER_TOO_SMALL);
+        }
+    };
+    let header = abi::SceneHeader { serial, count: list.len() as u32, reserved: 0 };
+    uaccess::copy_to_user(out, bytes_of(&header))?;
+    for (i, e) in list.iter().enumerate() {
+        uaccess::copy_to_user(entries + (i * size_of::<abi::SceneWindow>()) as u64, bytes_of(e))?;
+    }
+    Ok(if came { SUCCESS } else { TIMEOUT })
+}
+
+/// OpMapSurface(handle, hwnd, out SceneSurface*).
+fn map_surface(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    use crate::mm::aspace::prot;
+    use crate::mm::section::View;
+    let (h, hwnd, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?);
+    let d = handle(p, h)?;
+    if !d.owner {
+        return Err(ACCESS_DENIED);
+    }
+    let (section, info) = {
+        let m = crate::gui::wm::WM.lock();
+        let w = m.window(hwnd)?;
+        let s = w.surface.as_ref().ok_or(INVALID_PARAMETER)?;
+        (s.section.clone(), abi::SceneSurface { base: 0, width: s.width, height: s.height, stride: 4 * s.width, generation: s.generation })
+    };
+    let pages = section.size.div_ceil(crate::mm::PAGE_SIZE);
+    let base = p.aspace.map_view(Arc::new(View { section, first: 0, prot: prot::READONLY }), None, pages)?;
+    let r = abi::SceneSurface { base, ..info };
+    if let Err(e) = uaccess::copy_to_user(out, bytes_of(&r)) {
+        drop(p.aspace.unmap_view(base));
+        return Err(e);
+    }
+    Ok(SUCCESS)
 }

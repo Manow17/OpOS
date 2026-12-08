@@ -121,6 +121,7 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-user32", "user32"),
     ("opos-version", "version"),
     ("opos-win32u", "win32u"),
+    ("opos-gdi32", "gdi32"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled
@@ -247,6 +248,11 @@ fn test() -> Result<(), String> {
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-gfx"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("desktop pixel tests failed".into());
+    }
+    step("GDI tests on the host (regions in bands, rasterization rules, pixel formats, raster operations)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-gdi"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("GDI tests failed".into());
     }
 
     let bins = build()?;

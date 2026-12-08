@@ -40,11 +40,12 @@ use opos_winabi::user as abi;
 
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_TIMER: u32 = 0x0113;
+pub const WM_PAINT: u32 = 0x000F;
 
 /// Internal wake bit: the answer the thread waits for in SendMessage came.
 const QS_REPLY: u32 = 0x8000_0000;
 /// What GetMessage and PeekMessage look at.
-const QS_ANY: u32 = abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE | abi::QS_TIMER | abi::QS_SENDMESSAGE;
+const QS_ANY: u32 = abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE | abi::QS_TIMER | abi::QS_SENDMESSAGE | abi::QS_PAINT;
 /// Most messages a queue holds (Windows's default USERPostMessageLimit).
 pub const POST_LIMIT: usize = 10_000;
 /// SetTimer's limits (USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM).
@@ -180,6 +181,8 @@ struct State {
     /// One of the messages the thread sent was answered since its
     /// SendMessage last looked.
     answered: bool,
+    /// The thread's windows that need WM_PAINT ([`paint_need`]).
+    paints: u32,
 }
 
 pub struct Queue {
@@ -240,6 +243,7 @@ fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
             last_time: 0,
             last_look: now(),
             answered: false,
+            paints: 0,
         }),
         alive: AtomicBool::new(true),
     })
@@ -270,6 +274,9 @@ impl State {
         }
         if self.answered {
             b |= QS_REPLY;
+        }
+        if self.paints > 0 {
+            b |= abi::QS_PAINT;
         }
         b
     }
@@ -362,6 +369,22 @@ pub fn forget_window(q: &Arc<Queue>, hwnd: u32) {
     st.timers.retain(|t| t.hwnd != hwnd);
 }
 
+/// One more (`more`) or one fewer of `q`'s thread's windows needs
+/// WM_PAINT. Called with the window manager's lock held.
+pub fn paint_need(q: &Arc<Queue>, more: bool) {
+    let mut g = dispatcher::lock();
+    let st = q.st.get(&mut g);
+    if more {
+        st.paints += 1;
+        if st.paints == 1 {
+            st.arrived(abi::QS_PAINT);
+        }
+    } else {
+        st.paints = st.paints.saturating_sub(1);
+    }
+    update(&mut g, q);
+}
+
 // ------------------------------------------------------------ timers ----
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(0x7FFF);
@@ -419,6 +442,8 @@ pub struct Filter {
     pub max: u32,
     /// QS_* kinds to look at (PM_QS_*), 0 for all.
     pub kinds: u32,
+    /// Whether to report that a window needs WM_PAINT ([`Got::Paint`]).
+    pub paint: bool,
 }
 
 impl Filter {
@@ -453,6 +478,9 @@ pub enum Got {
     Callback(Callback),
     /// A sent message whose data needs a buffer of this many bytes.
     TooSmall(usize),
+    /// One of the thread's windows needs WM_PAINT (the caller finds
+    /// which, under the window manager's lock).
+    Paint,
 }
 
 /// GetMessage, PeekMessage and WaitMessage on the caller's queue `q`:
@@ -517,6 +545,9 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                     return Ok(Got::Posted(abi::Message { hwnd: 0, message: WM_QUIT, time, wparam: code as u32 as u64, lparam: 0, pt_x: 0, pt_y: 0 }));
                 }
             }
+        }
+        if f.paint && st.paints > 0 && f.kind(abi::QS_PAINT) && f.msg_ok(WM_PAINT) && f.hwnds.as_ref().is_none_or(|v| !v.is_empty()) {
+            return Ok(Got::Paint);
         }
         if f.kind(abi::QS_TIMER) && f.msg_ok(WM_TIMER) {
             if let Some(x) = st.timers.iter_mut().find(|x| x.due <= t && f.hwnd_ok(x.hwnd)) {

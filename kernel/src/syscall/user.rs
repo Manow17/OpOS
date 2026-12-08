@@ -52,6 +52,10 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::MSG_WAIT => msg_wait(f, p),
         abi::ATOM => atom_call(f),
         abi::SET_PARENT => set_parent(f),
+        abi::SURFACE_DAMAGE => surface_damage(f, p),
+        abi::GET_DC_INFO => get_dc_info(f, p),
+        abi::UPDATE => update(f),
+        abi::ACTIVATION => activation(f),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }
@@ -428,6 +432,7 @@ fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                 wm::GWL_STYLE => {
                     let w = m.window_mut(h)?;
                     let old = u64::from(w.style);
+                    let hwnd = w.hwnd;
                     if set {
                         let mut s = value as u32;
                         if w.parent == wm::DESKTOP || w.parent == wm::MESSAGE_ROOT {
@@ -435,6 +440,9 @@ fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                         }
                         w.style = s;
                         w.ex_style = wm::window_edge(s, w.ex_style);
+                        if (old as u32 ^ s) & wm::WS_VISIBLE != 0 {
+                            m.sync(hwnd);
+                        }
                     }
                     (old, false)
                 }
@@ -551,14 +559,241 @@ fn set_window_pos(f: &InterruptFrame) -> SysResult {
     let (w, c) = (rect(wr)?, rect(cr)?);
     let moved = flags & (SWP_NOSIZE | SWP_NOMOVE) != (SWP_NOSIZE | SWP_NOMOVE);
     let z = if flags & SWP_NOZORDER != 0 { None } else { Some(after) };
-    WM.lock().set_pos(h, if moved { w } else { None }, if moved { c } else { None }, z)?;
+    let mut m = WM.lock();
+    m.set_pos(h, if moved { w } else { None }, if moved { c } else { None }, z)?;
+    let hwnd = m.window(h)?.hwnd;
+    m.sync(hwnd);
     Ok(SUCCESS)
 }
 
 fn set_parent(f: &InterruptFrame) -> SysResult {
     let (h, parent, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?);
-    let old = WM.lock().set_parent(h, parent)?;
+    let old = {
+        let mut m = WM.lock();
+        let old = m.set_parent(h, parent)?;
+        let hwnd = m.window(h)?.hwnd;
+        m.sync(hwnd);
+        old
+    };
     put(out, u64::from(old))?;
+    Ok(SUCCESS)
+}
+
+// ---------------------------------------------- surfaces and painting ----
+
+/// NtUserSurfaceDamage(hwnd, rects*, count).
+fn surface_damage(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, rects, n) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? as usize);
+    if n > abi::MAX_DAMAGE {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut v = alloc::vec![[0i32; 4]; n];
+    for (i, r) in v.iter_mut().enumerate() {
+        *r = read_struct(rects + 16 * i as u64)?;
+    }
+    crate::gui::paint::damage(h, p.pid, &v)?;
+    Ok(SUCCESS)
+}
+
+/// NtUserGetDCInfo(hwnd, flags, in/out DcInfo*, rects*, capacity).
+fn get_dc_info(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    use opos_gdi::{Rect as R, Rgn};
+    let (h, flags, out, rects, cap) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as usize);
+    let mut info: abi::DcInfo = read_struct(out)?;
+    let limit = if flags & abi::DCX_INTERSECTRGN != 0 {
+        let n = (info.count as usize).min(cap).min(4096);
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let r: [i32; 4] = read_struct(rects + 16 * i as u64)?;
+            v.push(R::new(r[0], r[1], r[2], r[3]).ordered());
+        }
+        Some(Rgn::from_rects(&v))
+    } else {
+        None
+    };
+    let vis = {
+        let mut m = WM.lock();
+        let w = m.window(h)?;
+        let hwnd = w.hwnd;
+        let top = m.top_of(hwnd);
+        let (win, client) = m.screen_rects(m.window(u64::from(hwnd))?);
+        let target = if flags & abi::DCX_WINDOW != 0 { win } else { client };
+        // The top-level window's surface (made now if it is visible and
+        // has none yet).
+        if m.window(u64::from(top))?.surface.is_none() && m.visible(top) {
+            m.sync(top);
+        }
+        let tw = m.window(u64::from(top))?;
+        let (twin, _) = m.screen_rects(tw);
+        info = abi::DcInfo { top: u64::from(top), screen_x: target[0], screen_y: target[1], org_x: target[0] - twin[0], org_y: target[1] - twin[1], count: 0, ..Default::default() };
+        let mine = tw.pid == p.pid;
+        match tw.surface.as_ref() {
+            Some(s) if mine && s.base != 0 => {
+                info.bits = s.base;
+                info.width = s.width;
+                info.height = s.height;
+                info.stride = 4 * s.width;
+            }
+            _ => {}
+        }
+        if info.bits == 0 {
+            Rgn::empty()
+        } else {
+            let mut v = m.visible_region(hwnd, flags);
+            v.offset(-target[0], -target[1]);
+            // Never outside the surface.
+            v = v.clip_rect(&R::new(-info.org_x, -info.org_y, info.width - info.org_x, info.height - info.org_y));
+            match &limit {
+                Some(l) => Rgn::combine(&v, l, opos_gdi::region::Op::And),
+                None => v,
+            }
+        }
+    };
+    info.count = vis.count() as u32;
+    write_struct(out, &info)?;
+    if vis.count() > cap {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    for (i, r) in vis.rects().enumerate() {
+        write_struct(rects + 16 * i as u64, &[r.left, r.top, r.right, r.bottom])?;
+    }
+    Ok(SUCCESS)
+}
+
+/// NtUserUpdate(hwnd, op, rects*, count, flags, out UpdateInfo*).
+fn update(f: &InterruptFrame) -> SysResult {
+    use opos_gdi::{Rect as R, Rgn};
+    let (h, op, rects, count, flags, out) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as usize, arg(f, 4)? as u32, arg(f, 5)?);
+    let read_area = || -> Result<Option<Rgn>, NtStatus> {
+        if rects == 0 {
+            return Ok(None);
+        }
+        let n = count.min(4096);
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let r: [i32; 4] = read_struct(rects + 16 * i as u64)?;
+            v.push(R::new(r[0], r[1], r[2], r[3]).ordered());
+        }
+        Ok(Some(Rgn::from_rects(&v)))
+    };
+    match op {
+        abi::UPD_INVALIDATE => {
+            let area = read_area()?;
+            let mut m = WM.lock();
+            let hwnd = m.window(h)?.hwnd;
+            m.invalidate(hwnd, area, flags);
+        }
+        abi::UPD_VALIDATE => {
+            let area = read_area()?;
+            let mut m = WM.lock();
+            let hwnd = m.window(h)?.hwnd;
+            m.validate(hwnd, area, flags);
+        }
+        abi::UPD_GET | abi::UPD_BEGIN | abi::UPD_TAKE_NC => {
+            let (info, list) = {
+                let mut m = WM.lock();
+                let w = m.window(h)?;
+                let hwnd = w.hwnd;
+                let mut fl = w.paint;
+                if !w.update.is_empty() {
+                    fl |= abi::UPDATE_REGION;
+                }
+                let b = w.update.bounds();
+                let list: Vec<R> = if op == abi::UPD_TAKE_NC { Vec::new() } else { w.update.rects().collect() };
+                let info = abi::UpdateInfo { bounds: [b.left, b.top, b.right, b.bottom], count: list.len() as u32, flags: fl };
+                // BEGIN takes the region: only when all of it fits.
+                if op == abi::UPD_BEGIN && list.len() > count {
+                    drop(m);
+                    if out != 0 {
+                        write_struct(out, &info)?;
+                    }
+                    return Err(BUFFER_TOO_SMALL);
+                }
+                match op {
+                    abi::UPD_BEGIN => m.paint_state(hwnd, |w| {
+                        w.update = Rgn::empty();
+                        w.paint &= !(abi::UPDATE_ERASE | abi::UPDATE_INTERNAL | abi::UPDATE_FRAME);
+                    }),
+                    abi::UPD_TAKE_NC => m.paint_state(hwnd, |w| w.paint &= !(abi::UPDATE_ERASE | abi::UPDATE_FRAME)),
+                    _ => {}
+                }
+                (info, list)
+            };
+            if out != 0 {
+                write_struct(out, &info)?;
+            }
+            if rects != 0 {
+                for (i, r) in list.iter().take(count).enumerate() {
+                    write_struct(rects + 16 * i as u64, &[r.left, r.top, r.right, r.bottom])?;
+                }
+            }
+        }
+        abi::UPD_PENDING => {
+            let list: Vec<u64> = {
+                let m = WM.lock();
+                let w = m.window(h)?;
+                m.tree(w.hwnd)
+                    .into_iter()
+                    .filter(|&x| m.get(u64::from(x)).is_some_and(|w| crate::gui::paint::needs_paint(w) || w.paint & (abi::UPDATE_ERASE | abi::UPDATE_FRAME) != 0))
+                    .map(u64::from)
+                    .collect()
+            };
+            for (i, x) in list.iter().take(count).enumerate() {
+                write_struct(rects + 8 * i as u64, x)?;
+            }
+            if out != 0 {
+                write_struct(out, &abi::UpdateInfo { bounds: [0; 4], count: list.len() as u32, flags: 0 })?;
+            }
+        }
+        _ => return Err(INVALID_PARAMETER),
+    }
+    Ok(SUCCESS)
+}
+
+/// NtUserActivation(op, hwnd, out*).
+fn activation(f: &InterruptFrame) -> SysResult {
+    let (op, h, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?);
+    let me = tid();
+    let v: u64 = {
+        let mut m = WM.lock();
+        let target = if h == 0 { 0 } else { m.window(h)?.hwnd };
+        match op {
+            abi::ACT_GET_ACTIVE => u64::from(m.thread_ui(me).active),
+            abi::ACT_GET_FOCUS => u64::from(m.thread_ui(me).focus),
+            abi::ACT_GET_FOREGROUND => u64::from(m.foreground),
+            abi::ACT_FOREGROUND_THREAD => m.fg_thread,
+            abi::ACT_SET_ACTIVE => {
+                let old = m.thread_ui(me).active;
+                m.set_thread_ui(me, |t| t.active = target);
+                if m.fg_thread == me || m.fg_thread == 0 {
+                    m.foreground = target;
+                    m.fg_thread = if target == 0 { 0 } else { me };
+                }
+                crate::gui::paint::changed();
+                u64::from(old)
+            }
+            abi::ACT_SET_FOCUS => {
+                let old = m.thread_ui(me).focus;
+                m.set_thread_ui(me, |t| t.focus = target);
+                u64::from(old)
+            }
+            abi::ACT_SET_FOREGROUND => {
+                let old = (u64::from(m.foreground), m.fg_thread);
+                let t = if target == 0 { 0 } else { m.window(u64::from(target))?.tid };
+                m.foreground = target;
+                m.fg_thread = t;
+                if t != 0 {
+                    m.set_thread_ui(t, |u| u.active = target);
+                }
+                crate::gui::paint::changed();
+                old.0
+            }
+            _ => return Err(INVALID_PARAMETER),
+        }
+    };
+    if out != 0 {
+        put(out, v)?;
+    }
     Ok(SUCCESS)
 }
 
@@ -877,7 +1112,7 @@ fn peek_message(f: &InterruptFrame) -> SysResult {
             Some(m.tree(w.hwnd))
         }
     };
-    let filter = queue::Filter { hwnds, min: c.min, max: c.max, kinds: c.flags >> abi::PEEK_QS_SHIFT };
+    let mut filter = queue::Filter { hwnds, min: c.min, max: c.max, kinds: c.flags >> abi::PEEK_QS_SHIFT, paint: true };
     let remove = c.flags & abi::PEEK_REMOVE != 0;
     let wait = c.flags & abi::PEEK_WAIT != 0;
     let wait_only = c.flags & abi::PEEK_WAIT_ONLY != 0;
@@ -908,6 +1143,20 @@ fn peek_message(f: &InterruptFrame) -> SysResult {
                 c.out_len = n as u64;
                 write_struct(ptr, &c)?;
                 return Err(BUFFER_TOO_SMALL);
+            }
+            Got::Paint => {
+                let found = {
+                    let m = WM.lock();
+                    m.paint_window(me.tid, |h| filter.hwnds.as_ref().is_none_or(|v| v.contains(&h)))
+                };
+                match found {
+                    Some(h) => {
+                        c.kind = abi::MSG_POSTED;
+                        c.msg = abi::Message { hwnd: u64::from(h), message: queue::WM_PAINT, time: queue::ms_now(), wparam: 0, lparam: 0, pt_x: 0, pt_y: 0 };
+                        break;
+                    }
+                    None => filter.paint = false,
+                }
             }
         }
     }

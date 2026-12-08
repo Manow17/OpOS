@@ -240,6 +240,22 @@ tests of Phase 4 are.
    *Exit:* C programs that draw into memory DCs and DIB sections and read
    the pixels back match Windows byte for byte; screenshots of windows
    painted by Windows programs.
+   *(done)* A first step made the message path faster (user copies by
+   quadwords, arguments in registers, no lock to find a thread's queue):
+   a SendMessage to another thread went from 24 to 11-15 µs, a
+   PostMessage and its PeekMessage from 3.2 to 1.7-1.9 µs. Six C programs
+   match Windows in all four builds: regions (`gdirgn`), objects and DC
+   attributes (`gdiobj`), drawing read back pixel by pixel (`gdidraw`),
+   bitmaps, DIB sections of every depth and blits (`gdiblt`), painting
+   with update regions, window DCs and their pixels (`wndpaint`), and
+   showing, moving, sizing and activating windows in Windows's message
+   order (`wndshow`). The GUI test's `windows` scene is a Windows program
+   (`desktop/tests/programs/winpaint.c`) whose three windows the
+   compositor shows from their surfaces, then moves and updates while it
+   measures composing. Frames and captions are flat placeholders until
+   piece 7; text is piece 6. Measured but not built: ellipses and round
+   rectangles exactly (they are close), hatch and dashed patterns
+   exactly, wide pens' joins and caps, 8 bpp halftone colours.
 5. **Input routing.** Input to windows: the raw input thread, hit
    testing (`WM_NCHITTEST`), `WM_SETCURSOR`, mouse messages with capture
    and hover, activation by click, keyboard focus, `WM_KEYDOWN`/`WM_CHAR`

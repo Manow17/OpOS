@@ -104,6 +104,9 @@ static DWORD WINAPI thread2(void *a)
             MSG x;
             BOOL r = PeekMessageA(&x, w2, WM_USER + 999, WM_USER + 999, PM_NOREMOVE);
             QPRINTF("  t2 PeekMessage (filter matching nothing) = %d\n", r);
+            /* The sender wakes when the reply is given, before this line
+               is printed: it waits for it. */
+            SetEvent(done);
             break;
         }
         case WM_APP + 3:
@@ -178,6 +181,7 @@ int main(void)
     WaitForSingleObject(blocked, INFINITE);
     Sleep(50);
     r = SendMessageA(w2, WM_USER + 1, 0, 0);
+    WaitForSingleObject(done, INFINITE);
     printf("  SendMessage = %lld\n", (long long)r);
 
     printf("-- notify and callback before posted\n");

@@ -1338,8 +1338,9 @@ and DWM:
    notifications, as windows with special styles
 ```
 
-* **The window manager is in the kernel** (piece 3 built: windows and
-  messages; pieces 4-5 planned). Win32's
+* **The window manager is in the kernel** (pieces 3-4 built: windows
+  and messages, surfaces, painting and activation; piece 5 planned).
+  Win32's
   window semantics are global and synchronous: an HWND is valid in every
   process, `SendMessage` to another thread blocks until that thread
   handles the message (and it handles it only inside its own
@@ -1482,19 +1483,86 @@ the same code:
   upwards, so what opaque windows hide is not drawn. The result goes to
   the display with one present per frame.
 
-Window surfaces (planned, piece 4) are memory sections: 32-bit
-premultiplied BGRA, created by the kernel for each top-level window,
-mapped read-write into the window's process (gdi32 draws there) and
-read-only into the compositor (the kernel maps the view; programs still
-cannot map into other processes). Child windows draw into their
-top-level window's surface, clipped, as with Windows's redirection
-surfaces. A resized window gets a new section; the compositor shows the
-old one until the program has drawn the new one, so nothing flashes.
-Surfaces that present whole frames (games, later Direct3D swap chains)
-get two or three sections and a present call that flips at the next
-frame, so the compositor never reads a buffer being drawn. Damage
-reported for a surface becomes screen damage through the layer's
-position and the reach of its shadow and blur.
+Window surfaces (piece 4) are described under "Surfaces, painting and
+gdi32" below. Still planned: surfaces that present whole frames (games,
+later Direct3D swap chains) get two or three sections and a present call
+that flips at the next frame, so the compositor never reads a buffer
+being drawn; damage reported for a surface becomes screen damage through
+the reach of the layer's shadow and blur (piece 7).
+
+### Surfaces, painting and gdi32 (piece 4 built)
+
+```
+ program: gdi32 draws ──► surface (section, mapped read-write)
+            │ damage rectangles, batched (ReleaseDC, EndPaint,
+            │ GdiFlush, GetMessage/PeekMessage)
+            ▼
+ kernel: NtUserSurfaceDamage ──► scene (visible top-level windows with
+            surfaces, bottom first, damage per window, a serial number)
+            ▼
+ opcomp: OpReadScene (waits for the serial) ──► OpMapSurface (read-only
+            view) ──► one layer per window, damaged rectangles copied
+```
+
+* **Surfaces** (`kernel/src/gui/paint.rs`). A top-level window gets a
+  memory section of 32-bit pixels the size of its window rectangle when
+  it first becomes visible, mapped read-write into its process. A new
+  size gets a new section and generation; user32 copies the pixels that
+  stay, as Windows keeps them; the old view stays mapped in the program
+  for two more generations (a DC made before may still point at it).
+  Child windows draw into their top-level window's surface, clipped.
+  Only the window's own process gets a DC with pixels; the compositor,
+  as the display's owner, maps surfaces read-only by asking for them.
+* **The compositor** (`desktop/compositor/src/windows.rs`) keeps one
+  image layer per window. It shows a window once its surface has been
+  drawn into, copies only damaged rectangles (the pixels' alpha forced
+  opaque: GDI leaves it undefined), moves layers when windows move,
+  restacks them when the order changes, and keeps showing the old
+  surface of a resized window until the program has drawn the new one.
+  Composing from its own copy means a frame never reads pixels that
+  change under it; a rectangle the program was still drawing is copied
+  again when its damage arrives.
+* **Update regions** live in the kernel per window, in client
+  coordinates, as `opos_gdi` regions (the same banded form gdi32 uses),
+  with flags for a pending WM_ERASEBKGND, WM_NCPAINT and internal paint.
+  `GetMessage` gives a thread WM_PAINT for its windows that need it
+  after its posted messages and before its timers. user32 sends
+  WM_NCPAINT and WM_ERASEBKGND from BeginPaint or at once, as Windows
+  does after `SetWindowPos`, `RedrawWindow` with RDW_ERASENOW and
+  `GetUpdateRect` with erasing; invalidating a parent reaches its
+  children with their frames and erasing, unless WS_CLIPCHILDREN or
+  RDW_NOCHILDREN.
+* **DCs.** `GetDC`, `GetDCEx`, `GetWindowDC` and `BeginPaint` ask the
+  kernel (`NtUserGetDCInfo`) where the window draws: its top-level
+  window's surface, the DC's origin in it, and the visible part as
+  rectangles (clipped by siblings and children as the styles and flags
+  say, by the parent with DCX_PARENTCLIP, by a region or the update
+  region); gdi32 makes a DC on those pixels. Cached DCs are released
+  with `ReleaseDC`; class and own DCs (CS_OWNDC, CS_CLASSDC) stay.
+* **Activation and focus.** The kernel keeps each thread's active and
+  focus window and the foreground window; user32 sends WM_NCACTIVATE,
+  WM_ACTIVATE, WM_ACTIVATEAPP, WM_SETFOCUS and WM_KILLFOCUS in the
+  order measured on Windows 11, from `ShowWindow`, `SetWindowPos`,
+  `SetActiveWindow`, `SetForegroundWindow`, `SetFocus`,
+  `BringWindowToTop` and when the active window hides or goes.
+* **gdi32** (`win/gdi32`) runs in the program's process: one handle
+  table under one lock with Windows's handle layout (type codes in the
+  handle), memory DCs, DIB sections and device-dependent bitmaps of 1,
+  4, 8, 16, 24 and 32 bits, pens, brushes (solid, hatched, pattern),
+  regions, the raster operations, lines, rectangles, polygons, ellipses,
+  `BitBlt`, `StretchBlt`, `PatBlt`, `StretchDIBits`,
+  `SetDIBitsToDevice`, `GetDIBits`/`SetDIBits`, clipping and the MM_TEXT
+  origins. Its algorithms are in
+  `opos-gdi` (`win/gdi`, no_std, host-tested): regions as bands of spans
+  (`GetRegionData` lists the same rectangles in the same order as
+  Windows), which pixels lines, polygons and rectangles cover (Windows's
+  rules, measured), pixel formats and colour conversion, and the binary
+  and ternary raster operations. The kernel uses the same region code for
+  update regions.
+* **Placeholders.** Until piece 7 draws frames and captions in the
+  compositor, `DefWindowProc`'s WM_NCPAINT fills the frame flat in the
+  button-face colour with a one-pixel border and the caption bar in the
+  (in)active caption colour, without buttons or text.
 
 ### Input (piece 2 built; pieces 5 and 9 planned)
 
@@ -1585,16 +1653,36 @@ Windows's raw input.
   60 fps exit criterion is read from them on a quiet host, like the other
   performance targets.
 * **user32 and gdi32 against Windows** (windows and messages since
-  piece 3; painting planned). Small C programs in `win/tests/c`
-  (`wnd*.c`, `msg*.c`) create windows, send and post messages (also
-  between threads and processes) and print what they see: the order of
-  messages and their parameters, return values, error codes. They run on
-  the Windows host and in OpOS and must print the same bytes, like the
-  Phase 4 programs. Nothing they print depends on the host's screen size,
-  theme, fonts or monitors (sizes that follow the screen are printed
-  relative to it); frame sizes are printed as they are, which holds at
-  96 DPI (100 % scaling), the host's setting and OpOS's only one. Windows
-  they make stay hidden, so nothing is activated or painted.
+  piece 3; painting, activation and gdi32 since piece 4). Small C
+  programs in `win/tests/c` (`wnd*.c`, `msg*.c`, `gdi*.c`) create
+  windows, send and post messages (also between threads and processes),
+  show, move and activate windows, paint them, draw into DIB sections
+  and print what they see: the order of messages and their parameters,
+  return values, error codes, and pixels read back (as characters or hex
+  values per pixel, or a checksum). They run on the Windows host and in
+  OpOS and must print the same bytes, like the Phase 4 programs. Nothing
+  they print depends on the host's screen size, theme, fonts or monitors
+  (sizes that follow the screen are printed relative to it); frame sizes
+  are printed as they are, which holds at 96 DPI (100 % scaling), the
+  host's setting and OpOS's only one. Window pixels are sampled inside
+  client areas, which hold only what the program drew (frames differ
+  until piece 7). The foreground window is printed only as "ours or
+  not": Windows hands it to other programs' windows at its own pace, and
+  steps that would depend on when it does are arranged so they do not
+  (see `wndshow.c`). `win/tests/c/helpers/wndlog.h` leaves out the
+  messages that depend on the host (IME windows, accessibility, DWM) and
+  keyboard and mouse messages (the tests make no input; a test that does
+  sets `wl_input`). Windows's foreground lock can keep or take the
+  foreground from a test while someone uses the host; `wndshow` then
+  writes an `OPOS-CTEST-NOT-COMPARED: why` line to its standard error and
+  the harness reports that build as not compared.
+* **A Windows program's windows on the screen.** The GUI test's last
+  scene runs `desktop/tests/programs/winpaint.c` (built with the first C
+  toolchain found and put on an OpFS disk the guest mounts): the
+  compositor starts it, waits for a named event it sets when its windows
+  are drawn, takes the screenshot, then lets it animate (a window moving,
+  a progress bar filling) while it measures composing
+  (OPOS-METRIC `gui_windows`).
 
 ### Fonts and text (planned, piece 6)
 

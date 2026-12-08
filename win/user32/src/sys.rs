@@ -30,6 +30,10 @@ unsafe extern "system" {
     pub fn NtUserMsgWaitForMultipleObjects(count: usize, handles: usize, timeout: usize, mask: usize, flags: usize) -> i32;
     pub fn NtUserAtom(table: usize, op: usize, name: usize, len: usize, buffer: usize, out: usize) -> i32;
     pub fn NtUserSetParent(hwnd: usize, parent: usize, out: usize) -> i32;
+    pub fn NtUserSurfaceDamage(hwnd: usize, rects: usize, count: usize) -> i32;
+    pub fn NtUserGetDCInfo(hwnd: usize, flags: usize, info: usize, rects: usize, capacity: usize) -> i32;
+    pub fn NtUserUpdate(hwnd: usize, op: usize, rects: usize, count: usize, flags: usize, out: usize) -> i32;
+    pub fn NtUserActivation(op: usize, hwnd: usize, out: usize) -> i32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -45,6 +49,7 @@ unsafe extern "system" {
     pub fn TlsSetValue(index: u32, value: usize) -> i32;
 }
 
+pub const ERROR_ACCESS_DENIED: u32 = 5;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;

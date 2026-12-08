@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-08 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: pieces 1-3 of 15 (display foundation; PS/2 mouse and the raw input queue; windows and messages) done
+**Last updated:** 2026-12-09 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: pieces 1-4 of 15 (display foundation; PS/2 mouse and the raw input queue; windows and messages; surfaces, painting and gdi32 core) done
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -11,7 +11,7 @@ partial or missing.
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
 execution policy allows scripts):
 
-1. **109 host unit tests.**
+1. **119 host unit tests.**
    - 16 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
@@ -37,6 +37,13 @@ execution policy allows scripts):
      which damage-limited composition must equal a full redraw and a
      reference renderer, and the cursor's arrow (premultiplied, its shape,
      its coverage against the polygon's exact area).
+   - 10 for GDI's algorithms (`opos-gdi`, shared by gdi32 and the
+     kernel): random region operations against a pixel model, the
+     rectangles Windows lists for two overlapping rectangles, lines'
+     pixels and end points, a triangle's pixels and the two fill modes as
+     measured on Windows, 16-bit colours and palette matching as
+     measured, every pixel depth read and written back, and the binary
+     and ternary raster operations against Windows's tables.
 2. **102 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe and virtio-blk. The test flag
@@ -94,7 +101,11 @@ execution policy allows scripts):
    kernel owning and releasing the display after the process; since
    piece 2 also `OpReadInput`: refused to a handle that does not own the
    display, a poll and a 1 ms wait with nothing waiting time out, bad
-   capacities, pointers and handles refused).
+   capacities, pointers and handles refused; since piece 4 the scene
+   services: `OpReadScene` and `OpMapSurface` refused to a handle that
+   does not own the display, a poll and a 10 ms wait with no change time
+   out and leave the serial alone, bad pointers and handles refused, and
+   windows without a surface refused).
    Piece 2 added two: the raw input queue's ring (wrapping, lost events
    counted, readers that do not take from each other) and the PS/2
    decoding of mouse packets (signs, overflow, buttons, the wheel, a
@@ -152,6 +163,17 @@ execution policy allows scripts):
    mutation that drew the cursor where the unclamped moves put it while
    reporting the clamped position was caught by the footprint check and
    the reference images (in `cursor-corner` and `cursor-edge`).
+   Since piece 4 the last two scenes are a Windows program's windows:
+   `desktop/tests/programs/winpaint.c` is built with the first C
+   toolchain found and put on an OpFS disk, and the compositor starts
+   it. `windows` shows its three windows (an overlapped window with
+   shapes, lines, a stretched DIB and a progress bar, a popup with a
+   child filled with a pattern brush, a captioned window with a hatched
+   brush) once the program has drawn them; then the program moves a
+   window over another and fills the progress bar for 120 frames while
+   the compositor measures composing (OPOS-METRIC `gui_windows`), and
+   `windows-moved` shows the end, which the compositor also checks
+   against the same screen drawn whole.
 6. **Install, boot from disk, power cut.** The harness:
    - installs OpOS on a blank NVMe disk with the shell's `install` command;
    - boots that disk alone, with no ISO, and runs a program from `C:`;
@@ -162,8 +184,8 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-7. **Windows C and C++ programs compared with Windows.** 73 programs in
-   `win/tests/c` (60 C, 13 C++), each built up to five ways (MSVC `/MT` and
+7. **Windows C and C++ programs compared with Windows.** 79 programs in
+   `win/tests/c` (66 C, 13 C++), each built up to five ways (MSVC `/MT` and
    `/MD`, MSVC `/MD` with the older layout of the C++ exception tables
    (`/d2FH4-`, C++ programs only), MinGW-w64 with MSVCRT and with UCRT;
    seh.c, unwind.c, faults.c and badframes.c only with MSVC, as MinGW's C
@@ -176,7 +198,7 @@ execution policy allows scripts):
    with `/MD`; locale.c with `/MD` and MinGW, as a
    static runtime has its own locale code; a program may carry an `.rc`
    file, compiled with rc.exe or windres), run on the Windows host and in
-   OpOS; stdout, stderr and exit code must match byte for byte (284
+   OpOS; stdout, stderr and exit code must match byte for byte (308
    comparisons). `OPOS_CTEST_ONLY=name,name cargo xtask ctest` runs just
    the programs named. They
    cover: argv splitting and the command line, printf, the scanf family
@@ -219,9 +241,27 @@ execution policy allows scripts):
    messages, frames, the message queue (filters, WM_QUIT, queue status,
    timers, waits), messages sent between threads (when they are handled,
    `ReplyMessage`, timeouts, notify and callback sends) and between
-   processes (data copied both ways). Windows checks some of these
+   processes (data copied both ways); and painting and GDI (piece 4):
+   showing, hiding, moving, sizing and activating windows (activation
+   and focus messages, and the WM_NCPAINT and WM_ERASEBKGND sent from
+   within `SetWindowPos`), update regions, WM_PAINT and `BeginPaint`,
+   `RedrawWindow`, window DCs and their clipping, the pixels windows
+   show (read back with `GetPixel` and `BitBlt`), GDI objects and DC
+   attributes, regions as Windows stores them, lines, rectangles,
+   polygons and blits read back pixel by pixel, and bitmaps and DIB
+   sections of every depth. Windows checks some of these
    differently for old programs: MinGW writes subsystem version 5.2, and
    Windows gives such programs the frames of before Vista, as OpOS does.
+   The window tests run on the host's own desktop. They print no
+   keyboard or mouse messages (they make no input; someone typing on the
+   host reached a test window once). Windows lets a program take the
+   foreground only while the person at the desktop has not used another
+   window lately, and takes it away when they switch windows; either
+   changes every activation message after it. `wndshow` checks at each
+   step that it still holds the foreground, and when it does not, says
+   so on its standard error; the harness then lists that build as not
+   compared, with the reason, instead of comparing it. Leaving the host
+   alone during this step avoids it.
 
 Separately, `cargo test --release -p opos-rtl` runs the host tests of the
 Windows layer's algorithms, many of them differential against the host's
@@ -233,32 +273,37 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-08, Phase 5 piece 3, windows and messages; QEMU 11.1
-on Windows 11):
-**all steps passed: 109/109 host tests, 102/102 kernel tests (with 18
-input injections), the shell session, the desktop screenshot test (eight
-scenes equal to their reference images, the cursor where the harness's
+Last run (2026-12-09, Phase 5 piece 4, surfaces, painting and gdi32
+core; QEMU 11.1 on Windows 11):
+**all steps passed: 119/119 host tests, 102/102 kernel tests (with 18
+input injections), the shell session, the desktop screenshot test (ten
+scenes equal to their reference images, among them a Windows program's
+windows before and after it moved one over another, that end state also
+equal to the same screen drawn whole; the cursor where the harness's
 model of 49 injected inputs puts it, the damage-limited frame equal to
 the full redraw, QEMU's PNG equal to its PPM, the console back on the
-screen), install / boot from disk / power-cut recovery (journal clean,
-fsck clean on the host and in OpOS, every synced file complete, registry
-kept), and 284/284 Windows C and C++ program builds (73 programs)
-identical to Windows. 0 compiler warnings.** `opos-rtl` was not touched
-by this piece. The host was quiet (system call round trip 367/378 ns).
-Messages (`w32msg.exe`; the same program on the Windows host, natively,
-for comparison): a SendMessage to a window of the same thread 194 ns
-(Windows 33 ns), to a window of another thread 37.4 µs (Windows
-7.3-8.7 µs), a PostMessage and the PeekMessage that takes it 6.4 µs
-(Windows 1.3 µs). OpOS runs under TCG emulation, so these are upper
-bounds; the same-thread figure was 3.4 µs before user32 kept each
-thread's last window procedure (one system call per send), on a busier
-host. The compositor's animation ran at 60.0 fps with no tick missed,
-composing in 2.5 ms on average and presenting in 1.0 ms; a whole
-1280x800 frame took 6.9 / 6.1 ms; input to present 76 µs on average
-(median 71, at most 176); the frame clock woke 1.2 ms late on average;
-OpFS wrote 30-34 and read 31-39 MiB/s, disk reads 1117/1988/1493 MiB/s
-(NVMe, virtio-blk, SATA), boot 1969 ms, install 1282 ms, boot from disk
-1534 ms, the 284 programs 89.0 s.
+screen), and install / boot from disk / power-cut recovery (journal
+clean, fsck clean on the host and in OpOS, every synced file complete,
+registry kept). In that run 306 of the 308 Windows C and C++ program
+builds matched Windows: the Windows side of two (`msgqueue-md`,
+`wndtree-md`) varied while the host was in use, and printed what OpOS
+prints when run again (6 times of 6). The C step run again on its own:
+308/308 builds (79 programs) identical to Windows, none left uncompared.
+0 compiler warnings.** `opos-rtl` was not touched by this piece. The host
+was busy (system call round trip 600-610 ns, about twice a quiet host's):
+messages (`w32msg.exe`) took 196 ns within a thread, 34 µs to another
+thread and 4.2 µs for a PostMessage and the PeekMessage that takes it (on
+a quiet host, before and after this piece's faster message path: 24 ->
+11-15 µs and 3.2 -> 1.7-1.9 µs). The compositor composed a Windows
+program's three windows in 0.58 ms per frame on average (at most 0.76
+ms; 129 frames, no tick missed) and the whole screen with them in 3.0
+ms; its own animation ran at 60.0 fps with no tick missed, composing in
+3.1 ms on average and presenting in 0.24 ms; a whole 1280x800 frame of
+six layers took 16.6 / 1.4 ms; input to present 73 µs on average
+(median 67, at most 180); the frame clock woke 1.5 ms late on average;
+OpFS wrote and read 31-39 MiB/s, disk reads 668/1155/1394 MiB/s (NVMe,
+virtio-blk, SATA), boot 2109 ms, install 1475 ms, boot from disk 1550
+ms, the 308 programs 99.4 s.
 
 ### Review of Phase 4
 
@@ -450,19 +495,20 @@ and has a regression test. The most serious:
 | OpFS, 16 MiB sequential write + sync / read | ~59-78 / ~63-93 MiB/s (every block goes through the journaled block cache; last run 62-75 / 64-75) |
 | Idle CPU (shell waiting for input, 3 s) | 100.0 % on all 4 CPUs, 1 timer interrupt in total |
 | QEMU host CPU while OpOS idles | 0.5-1 % of one host core |
-| User-mode system call round trip (`NtGetCurrentProcessorNumber`) | ~0.33 µs |
+| User-mode system call round trip (`NtGetCurrentProcessorNumber`) | ~0.29-0.31 µs on a quiet host (~0.34 before the quadword user copies and register arguments of Phase 5 piece 4); ~0.6 µs when the host is busy |
 | Thread wake-up latency (semaphore, IPI path) | ~5-6 µs same CPU, ~16-21 µs cross-CPU on average |
 | Token ring, 8 threads, 16,000 hand-offs | ~2.2 µs per hand-off |
 | Image section of a 392 KiB DLL on an OpFS disk: first, then while the first is alive | ~0.74 ms (laid out from the file) / ~0.02 ms (the template is shared) |
 | Memory hog stopped (commit limit ~476 MiB of 512 MiB) | ~0.3 s from start to `STATUS_COMMITMENT_LIMIT` |
 | Windows C programs, 120 builds started one after another by the runner | ~21-23 s in OpOS, including each process start and its DLL loading |
-| Messages (`w32msg.exe`) | SendMessage within a thread ~0.19 µs (a system call each, ~3.4 µs, until user32 kept the last window's procedure), to another thread ~37 µs, PostMessage + PeekMessage ~6.4 µs; the same program on the host's Windows, natively: 0.033, 7.3-8.7 and 1.3 µs |
+| Messages (`w32msg.exe`) | On a quiet host: SendMessage within a thread ~0.12 µs, to another thread ~11-15 µs (mostly two cross-CPU wake-ups), PostMessage + PeekMessage ~1.7-1.9 µs (before piece 4's faster message path, on the same host: 0.12, 24 and 3.2 µs); about twice these on a busy host. The same program on the host's Windows, natively: 0.033, 7.3-8.7 and 1.3 µs |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
 | Raw input: from the interrupt to a waiting kernel thread | ~40-60 µs on average, ~0.3-0.5 ms at most (18 injected steps) |
 | Input to present: a mouse move, from its interrupt to the end of the present that shows the cursor there | ~50-90 µs on average, ~0.1-0.15 ms at most, depending on host load (30 injected moves; the move is presented when it arrives, not at the next frame tick) |
 | Frame clock (virtual 60 Hz vblank on the TSC) | period 16,666 µs; waits wake ~0.9-1.0 ms late on average, ~1.6-2 ms at most (QEMU's host timers on Windows, as above) |
 | Compositor animation, 1280x800, 120 frames (a 360x240 window moving, a glass panel fading, a progress bar growing: ~137 thousand damaged pixels per frame) | 60.0 fps with no tick missed; compose 1.8-3.2 ms and present 0.7-1.3 ms per frame on average, depending on host load |
 | A whole 1280x800 frame, 6 layers (141 % overdraw) | compose 7.3-18.0 ms (80-200 million layer pixels per second, one thread, SSE2); present (a CPU copy into the framebuffer) 4.6-12.1 ms; the larger figures on busy hosts |
+| Composing a Windows program's windows, 1280x800 (three windows of `winpaint.exe`; one 300x170 window moving over another and a progress bar filling, ~51 thousand damaged pixels per frame) | 0.58-0.62 ms per frame on average, at most 0.75-1.9 ms, no tick missed (130 frames); the whole screen with the three windows 3.0 ms |
 
 TCG emulation dominates these numbers; real hardware has not been
 measured.
@@ -519,14 +565,17 @@ measured.
 | Input | PS/2 keyboard (US layout, shift, caps, ctrl) and COM1 serial, merged into one input stream for the shell; while a compositor owns the display the keyboard's keys go only to the raw input queue. | `keyboard_scancode_translation`, `injected_input_arrives_in_order` and the shell session |
 | PS/2 mouse | The i8042's auxiliary port (IRQ 12): the controller's second port found by its configuration, the mouse reset and switched into the IntelliMouse mode (device ID 3, four-byte packets with the wheel), 100 reports per second, 1:1 scaling. Packets are decoded into motion (nine-bit deltas with overflow, positive down), button transitions (left, right, middle) and wheel turns (120 per notch, positive away from the user); after a lost byte the driver finds the start of the next packet. | `raw_input_ring_and_ps2_decoding`, `injected_input_arrives_in_order`, GUI test |
 | Raw input queue | Every key (set 1 scan code, make or break, E0/E1 prefixes) and every mouse packet becomes a 32-byte event with a TSC time stamp and a sequence number, in a ring of 1,024 that drivers push into from their interrupt handlers. Readers keep their own positions and see lost events as gaps. The display's owner reads it with `win32u.dll`'s `OpReadInput` (waiting up to a timeout), from the moment it acquired the display. | `raw_input_ring_and_ps2_decoding`, `injected_input_arrives_in_order`, `compositor_owns_and_presents_to_the_display`, GUI test |
-| Windows and messages | The kernel half of the window manager (`kernel/src/gui/wm.rs`, `queue.rs`, `atom.rs`) and `user32.dll` over `win32u.dll` (24 `NtUser*` services). Window classes: `RegisterClass(Ex)`, `UnregisterClass`, `GetClassInfo(Ex)`, class longs and words with extra bytes, `GetClassName`, local and `CS_GLOBALCLASS` classes, class names sharing numbers with `RegisterWindowMessage`. Windows with global HWNDs: `CreateWindowEx` (A and W) with Windows's message order (WM_GETMINMAXINFO, WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE, WM_SIZE/WM_MOVE, WM_PARENTNOTIFY, WM_SHOWWINDOW), the styles Windows adds, default and clamped sizes, message-only windows, failing WM_NCCREATE/WM_CREATE; `DestroyWindow` (owned windows first, WM_DESTROY parents first, WM_NCDESTROY children first, from the owning thread only). `GetWindow`, `GetParent`, `GetAncestor`, `IsChild`, `GetDlgItem`, `SetParent`, owners, `EnumWindows`/`EnumChildWindows`/`EnumThreadWindows`, `FindWindow(Ex)`; the `Get`/`SetWindowLong(Ptr)` family with WM_STYLECHANGING/WM_STYLECHANGED and subclassing (procedures of the other character set shown as handles, `CallWindowProc`); window text (sent as WM_GETTEXT/WM_SETTEXT within a process, read directly across processes), properties (`SetProp`, `GetProp`, `RemoveProp`, `EnumProps(Ex)`); rectangles, `MoveWindow`/`SetWindowPos` with their WM_WINDOWPOSCHANGING/WM_NCCALCSIZE/WM_WINDOWPOSCHANGED, z-order of siblings, `ClientToScreen`, `MapWindowPoints`, `AdjustWindowRectEx` and the frame metrics of 96 DPI (also the older frames of pre-Vista programs). Per-thread queues: `PostMessage`, `PostThreadMessage`, `PostQuitMessage`, `GetMessage`/`PeekMessage` with Windows's filters and order (WM_QUIT last), `GetQueueStatus`, timers (`SetTimer`/`KillTimer`, TIMERPROC through `DispatchMessage`), `SendMessage`, `SendMessageTimeout`, `SendNotifyMessage`, `SendMessageCallback`, `InSendMessage(Ex)`, `ReplyMessage`, sent messages handled only in `GetMessage`/`PeekMessage`/`SendMessage` as on Windows, `MsgWaitForMultipleObjects(Ex)`, `WaitMessage`; between processes the data lParam points at is copied both ways. `DefWindowProc` for the messages these send. | 8 C programs compared with Windows (`wndclass`, `wndcreate`, `wndtree`, `wndlong`, `wndpos`, `msgqueue`, `msgsend`, `msgproc`), `atom_tables_count_and_compare`, `windows_and_messages_from_user_mode` |
+| Windows and messages | The kernel half of the window manager (`kernel/src/gui/wm.rs`, `queue.rs`, `atom.rs`) and `user32.dll` over `win32u.dll` (28 `NtUser*` services). Window classes: `RegisterClass(Ex)`, `UnregisterClass`, `GetClassInfo(Ex)`, class longs and words with extra bytes, `GetClassName`, local and `CS_GLOBALCLASS` classes, class names sharing numbers with `RegisterWindowMessage`. Windows with global HWNDs: `CreateWindowEx` (A and W) with Windows's message order (WM_GETMINMAXINFO, WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE, WM_SIZE/WM_MOVE, WM_PARENTNOTIFY, WM_SHOWWINDOW), the styles Windows adds, default and clamped sizes, message-only windows, failing WM_NCCREATE/WM_CREATE; `DestroyWindow` (owned windows first, WM_DESTROY parents first, WM_NCDESTROY children first, from the owning thread only). `GetWindow`, `GetParent`, `GetAncestor`, `IsChild`, `GetDlgItem`, `SetParent`, owners, `EnumWindows`/`EnumChildWindows`/`EnumThreadWindows`, `FindWindow(Ex)`; the `Get`/`SetWindowLong(Ptr)` family with WM_STYLECHANGING/WM_STYLECHANGED and subclassing (procedures of the other character set shown as handles, `CallWindowProc`); window text (sent as WM_GETTEXT/WM_SETTEXT within a process, read directly across processes), properties (`SetProp`, `GetProp`, `RemoveProp`, `EnumProps(Ex)`); rectangles, `MoveWindow`/`SetWindowPos` with their WM_WINDOWPOSCHANGING/WM_NCCALCSIZE/WM_WINDOWPOSCHANGED, z-order of siblings, `ClientToScreen`, `MapWindowPoints`, `AdjustWindowRectEx` and the frame metrics of 96 DPI (also the older frames of pre-Vista programs). Per-thread queues: `PostMessage`, `PostThreadMessage`, `PostQuitMessage`, `GetMessage`/`PeekMessage` with Windows's filters and order (WM_QUIT last), `GetQueueStatus`, timers (`SetTimer`/`KillTimer`, TIMERPROC through `DispatchMessage`), `SendMessage`, `SendMessageTimeout`, `SendNotifyMessage`, `SendMessageCallback`, `InSendMessage(Ex)`, `ReplyMessage`, sent messages handled only in `GetMessage`/`PeekMessage`/`SendMessage` as on Windows, `MsgWaitForMultipleObjects(Ex)`, `WaitMessage`; between processes the data lParam points at is copied both ways. `DefWindowProc` for the messages these send. | 8 C programs compared with Windows (`wndclass`, `wndcreate`, `wndtree`, `wndlong`, `wndpos`, `msgqueue`, `msgsend`, `msgproc`), `atom_tables_count_and_compare`, `windows_and_messages_from_user_mode` |
+| Window surfaces and painting | Each visible top-level window has a surface (`kernel/src/gui/paint.rs`): a memory section of 32-bit pixels the size of its window, mapped into its process; a resize gives a new one, into which user32 copies the pixels that stay; child windows draw into their top-level window's surface, clipped. Update regions per window in the kernel with Windows's rules: `InvalidateRect`, `InvalidateRgn`, `ValidateRect`, `ValidateRgn`, `GetUpdateRect` and `GetUpdateRgn` (also erasing), `UpdateWindow` (children too, parents first), `RedrawWindow` (RDW_INVALIDATE, VALIDATE, ERASE, NOERASE, FRAME, NOFRAME, INTERNALPAINT, NOINTERNALPAINT, ALLCHILDREN, NOCHILDREN, ERASENOW, UPDATENOW); WM_PAINT from `GetMessage`/`PeekMessage` after posted messages and before timers; `BeginPaint`/`EndPaint` with WM_NCPAINT and WM_ERASEBKGND, `fErase`, `rcPaint` and the clip region; children invalidated through their parent with their frames and erasing; what showing, hiding, moving and sizing windows invalidate and erase at once (a moved child keeps its pixels, its parent erases what it uncovered). DCs: `GetDC`, `GetDCEx` (DCX_WINDOW, CACHE, CLIPCHILDREN, CLIPSIBLINGS, PARENTCLIP, EXCLUDERGN, INTERSECTRGN, EXCLUDEUPDATE, INTERSECTUPDATE, USESTYLE; the region given is the system's), `GetWindowDC`, `ReleaseDC` with Windows's results and errors, `WindowFromDC`, CS_OWNDC and CS_CLASSDC; `GetDCOrgEx` and `GetRandomRgn` on window DCs. DefWindowProc's WM_ERASEBKGND (the class brush, `COLOR_*` + 1 values) and WM_PAINT; `GetSysColor` and `GetSysColorBrush` with Windows 11's colours; `FillRect`, `FrameRect`, `InvertRect` and the rectangle functions (`SetRect`, `InflateRect`, `IntersectRect`, `UnionRect`, `SubtractRect`, `PtInRect` and the rest). What gdi32 draws into a surface goes to the kernel as damage rectangles in batches (at `ReleaseDC`, `EndPaint`, `GdiFlush` and message calls), and on to the compositor with the scene. | `wndpaint` (compared with Windows, also the pixels), GUI test (`windows`, `windows-moved`) |
+| Activation and focus | The kernel keeps each thread's active and focus window and the foreground window; user32 sends WM_NCACTIVATE, WM_ACTIVATE, WM_ACTIVATEAPP (to every top-level window of the threads concerned, in z-order), WM_SETFOCUS and WM_KILLFOCUS in Windows 11's order from `ShowWindow` and `ShowWindowAsync` (SW_HIDE, SW_SHOWNORMAL, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNA, SW_SHOWMINNOACTIVE, which shows the window as it is), `SetWindowPos`, `SetActiveWindow`, `SetForegroundWindow`, `BringWindowToTop`, `SetFocus` (refused for another thread's window), `DestroyWindow` and hiding the active window (activation goes to its owner, else to the next activatable window below it in the z-order); `GetActiveWindow`, `GetFocus`, `GetForegroundWindow`. SW_SHOWNA brings the window to the top without activating it, SW_SHOWNOACTIVATE leaves its place. The z-order of top-level windows; WM_WINDOWPOSCHANGED's flags as Windows reports them (0x10000000 when a top-level window appears, 0x20000000 when it goes, SWP_NOCLIENTSIZE and SWP_NOCLIENTMOVE). DefWindowProc's WM_ACTIVATE gives the focus to the window; its WM_NCACTIVATE redraws the caption in the state it is given. | `wndshow` (compared with Windows) |
+| gdi32 | `gdi32.dll` in the program's own process (`win/gdi32`) on `opos-gdi` (`win/gdi`: regions as bands of spans, which pixels lines, polygons and rectangles cover, pixel formats and colour conversion, raster operations, all measured on Windows 11 with probe programs). One handle table with Windows's handle layout; stock objects; pens (`CreatePen`, `CreatePenIndirect`, `ExtCreatePen`), brushes (solid, hatched, pattern, DIB pattern), regions (`CreateRectRgn`, `CreatePolygonRgn`, `CreatePolyPolygonRgn`, elliptic and round-rectangle regions, `CombineRgn` in every mode, `GetRegionData` with Windows's rectangles in Windows's order, `ExtCreateRegion`, `OffsetRgn`, `EqualRgn`, `PtInRegion`, `RectInRegion`, `SetRectRgn`, `GetRgnBox`), palettes, `GetObject`, `GetObjectType`, `SelectObject` (and what it refuses), `DeleteObject` (also while selected, and of stock objects). Memory, window and screen DCs: attributes, `SaveDC`/`RestoreDC`, `GetDeviceCaps`, MM_TEXT viewport and window origins, `LPtoDP`/`DPtoLP`, clipping (`SelectClipRgn`, `ExtSelectClipRgn`, `IntersectClipRect`, `ExcludeClipRect`, `OffsetClipRgn`, `GetClipBox`, `GetClipRgn`, `PtVisible`, `RectVisible`). Drawing: `MoveToEx`, `LineTo`, `Polyline`, `PolylineTo`, `PolyPolyline`, `Rectangle`, `Polygon` and `PolyPolygon` in both fill modes, `FillRgn`, `FrameRgn`, `PaintRgn`, `InvertRgn`, `SetPixel`, `GetPixel`, the 16 binary raster operations of `SetROP2`. Bitmaps: `CreateBitmap`, `CreateCompatibleBitmap`, `CreateDIBSection` and `CreateDIBitmap` of 1, 4, 8, 16, 24 and 32 bits (colour tables, bit fields, bottom-up and top-down), `GetDIBits` and `SetDIBits` in every format, `StretchDIBits`, `SetDIBitsToDevice`, `GetBitmapBits`/`SetBitmapBits`, `BitBlt` and `PatBlt` with the 256 ternary raster operations, `StretchBlt` in every stretch mode (also mirrored), colour conversion between depths (monochrome through the DC's text and background colours, palettes to the nearest colour). | `gdirgn`, `gdiobj`, `gdidraw`, `gdiblt` (compared with Windows, pixel for pixel), 10 `opos-gdi` host tests |
 | Kernel shell | `help`, `echo`, `version`, `cpus`, `threads`, `mem`, `uptime`, `sleep`, `stat`, `lat`, `ls`, `run` (also `run C:\path.exe`), `ps`, `kill`, `disks`, `vol`, `dir`, `type`, `fsck`, `sync`, `install`, `stress`, `verify`, `reg`, `clear`, `reboot`. While `run` runs a Windows program, what is typed goes to its console input. | shell session, install test |
 | ACPI | RSDP/XSDT, MADT (CPUs, IO-APICs, overrides), FADT (reset register, 8042 flag), MCFG. | `acpi_tables_valid`, `acpi_cpu_count_matches_harness` |
 | Console | Framebuffer text console with the project's own 5x8 font, mirrored to serial. Stops drawing while a compositor owns the display; clears the screen and continues when it is given back. | `glyph_rendering_matches_font`, `compositor_owns_and_presents_to_the_display`, GUI test |
 | Display device | The UEFI GOP framebuffer as a device that one process at a time owns: GUI system calls (numbers from 0x1000, as on Windows) through `win32u.dll`'s `OpOpenDisplay`, `OpQueryDisplay`, `OpWaitForFrame` and `OpPresentDisplay`. Any process may open the display to query its mode, statistics and frame clock; the owner presents up to 256 rectangles per call from its own memory, which the kernel clips to the screen and copies, row by row with user access checked, into the write-combining framebuffer (no process maps it). A second owner gets STATUS_SHARING_VIOLATION, a present without ownership STATUS_ACCESS_DENIED. When the owner's handle goes (closed, or its process ended: the handle table is freed however a process ends; the test covers a normal exit) the console gets the screen back. | `compositor_owns_and_presents_to_the_display` (with `opcomp.exe selftest`), GUI test |
 | Frame clock | A virtual 60 Hz vblank on the TSC: frame n begins at a fixed epoch plus n periods. `OpWaitForFrame` sleeps on the scheduler's deadline timer until the frame after a given one (or the next), and returns its number, start time and how many frames were skipped; a timeout or the process being killed ends the wait. Nothing ticks while nobody waits. | `frame_clock_paces_waiters`, GUI test (animation) |
 | Pointer | The compositor's cursor: an arrow of OpOS's own design (a polygon in `opos-gfx`, white with a dark rim, anti-aliased by coverage), the topmost layer of the scene. Relative moves move the hot spot one pixel per count and keep it on the screen; buttons and wheel turns arrive with them. opcomp waits for input until the next frame tick and presents a pointer move when it arrives. | GUI test (five cursor scenes, the harness's model, `gui_input_latency`), `opos-gfx` host tests |
-| Compositor | `opcomp.exe`, a user-mode program, with `opos-gfx` (`desktop/gfx`, no_std): layers (solid colour or image) with z-order, opacity, visibility and rounded corners (anti-aliased by coverage masks from 16x16 samples per pixel); premultiplied BGRA "source over" with exact rounding, SSE2 code identical to the scalar code bit for bit; damage tracked as regions of up to 32 disjoint rectangles; each damaged rectangle drawn from the topmost layer that covers it opaquely, so what opaque layers hide is not drawn; only damaged rectangles presented, one present per frame. | 12 `opos-gfx` host tests, GUI test |
+| Compositor | `opcomp.exe`, a user-mode program, with `opos-gfx` (`desktop/gfx`, no_std): layers (solid colour or image) with z-order, opacity, visibility and rounded corners (anti-aliased by coverage masks from 16x16 samples per pixel); premultiplied BGRA "source over" with exact rounding, SSE2 code identical to the scalar code bit for bit; damage tracked as regions of up to 32 disjoint rectangles; each damaged rectangle drawn from the topmost layer that covers it opaquely, so what opaque layers hide is not drawn; only damaged rectangles presented, one present per frame. Windows of other processes (`desktop/compositor/src/windows.rs`): the kernel's scene (`OpReadScene`, which waits for it to change) lists the visible top-level windows with surfaces, bottom first, with the damage gdi32 reported for each; the compositor maps each surface read-only (`OpMapSurface`), keeps one image layer per window, copies only damaged rectangles (alpha made opaque), moves and restacks layers as windows move and change order, shows a window once it has been drawn into, and keeps the old surface of a resized window on the screen until the new one is drawn. | 14 `opos-gfx` host tests, GUI test (with a Windows program's windows), `opcomp selftest` |
 | GUI tests | QMP client in the harness, screenshots compared exactly with reference images, difference images on a mismatch, `OPOS_GUI_BLESS=1` to write references; the harness's own PNG reader and writer (zlib-compatible deflate); input injected with `input-send-event` (keys, relative moves, buttons, wheel) when the guest asks for it with `OPOS-INJECT` lines. | GUI test, kernel input test, xtask host tests |
 | Build | One command, stable Rust, zero third-party crates. User programs and the system DLLs are linked with Rust's bundled `rust-lld`. | every run |
 
@@ -564,8 +613,11 @@ measured.
 | Input | PS/2 only (USB keyboards and mice are piece 9); never tried with a real i8042 or mouse. The mouse's wheel mode (ID 3) only: no fourth and fifth buttons or horizontal wheel (the IntelliMouse Explorer mode, ID 4, is not switched on); no keyboard LEDs, typematic or scan-code-set commands. Until the window manager's raw input thread (piece 5), the compositor reads the queue itself and nothing routes input to programs. The pointer has no acceleration curve and one shape, and there is no absolute pointer yet (QEMU's tablet is a USB device). Keyboard and mouse bytes waiting together are delivered keyboard first (the i8042's order), so two events of different devices microseconds apart can be queued in the other order; each is stamped when the driver takes it. |
 | Console | ASCII only. Scrolling reads back from video memory, which is slow on real GPUs. What the kernel prints while a compositor owns the display does not appear on the screen (it still goes to serial). |
 | Display | Only the firmware framebuffer (GOP), in the mode the loader picked (1280x800 in QEMU); no mode setting, one display. BGRX and RGBX framebuffers only (other bitmask layouts are reported, and opcomp.exe refuses them). The frame clock is virtual: there is no real vblank, so on real hardware presents can tear (QEMU copies the framebuffer on its own schedule). Presenting copies with the CPU (a full 1280x800 frame took 4.6-12 ms in QEMU; not yet measured on a quiet host). Frame waits wake ~1-2 ms late in QEMU on Windows, as other timers do. Not measured on hardware. |
-| Compositor | Shows only its own test and demo scenes (`opcomp test`, `opcomp selftest`, `opcomp` for a ten-second animation with the pointer, which Esc ends; no test runs the demo, though it uses the same code as the test scenes): there are no windows, surfaces of other processes, text, shadows or blur yet (pieces 3-7 of the roadmap). Composition runs on one thread. Damage regions with more than 32 rectangles are merged into bounding boxes, which redraws a little more than needed. |
-| Windows and messages | Windows stay off the screen: `ShowWindow` and `SetWindowPos` set WS_VISIBLE and send what Windows sends for a window that is not visible on the screen (WM_SHOWWINDOW, the first WM_SIZE/WM_MOVE of an overlapped window), but nothing is activated, focused or painted (piece 4), and no input message reaches a queue (`TranslateMessage` has nothing to translate; piece 5). No system classes (buttons, edits, dialogs), menus, hooks, MDI (WS_EX_MDICHILD is refused), `BroadcastSystemMessage`, `GetForegroundWindow`/`GetFocus`/`GetActiveWindow`, WM_PAINT. Frames and metrics are those of 96 DPI only. A `SendMessage` within a thread makes a system call to find the window's procedure (Windows reads it from memory shared with the kernel): see Measurements. `HWND_BROADCAST` sends with a 5-second timeout per window. Atom names compare without case for ASCII and Latin-1 only. kernel32 has no `GlobalAddAtom` family yet (the global atom table exists for property names). At most 65,533 windows at a time. |
+| Compositor | Shows windows only in its test (`opcomp test <program>`): nothing starts it as the desktop yet (piece 8), and it does not route input to windows (piece 5). No frames, captions, shadows, blur or animations of its own (piece 7), no text (piece 6). `opcomp` alone runs a ten-second animation with the pointer, which Esc ends; no test runs it, though it uses the same code as the test scenes. Composition runs on one thread. Damage regions with more than 32 rectangles are merged into bounding boxes, which redraws a little more than needed. More than 8 damage rectangles of one window between two reads of the scene merge into their bounding box. |
+| Windows and messages | No input message reaches a queue yet (`TranslateMessage` has nothing to translate; piece 5). No system classes (buttons, edits, dialogs), menus, hooks, MDI (WS_EX_MDICHILD is refused), `BroadcastSystemMessage`. Frames and metrics are those of 96 DPI only. A `SendMessage` within a thread makes a system call to find the window's procedure (Windows reads it from memory shared with the kernel): see Measurements. `HWND_BROADCAST` sends with a 5-second timeout per window. Atom names compare without case for ASCII and Latin-1 only. kernel32 has no `GlobalAddAtom` family yet (the global atom table exists for property names). At most 65,533 windows at a time. |
+| Window surfaces and painting | Frames and captions are placeholders until the compositor draws them (piece 7): DefWindowProc's WM_NCPAINT fills the frame in the button-face colour with a one-pixel border and the caption bar in the (in)active caption colour, without buttons, icon or title; tests sample only client areas. Minimizing and maximizing (SW_MINIMIZE, SW_MAXIMIZE, SW_RESTORE and the rest) show the window as it is. No `ScrollWindow(Ex)`, `ScrollDC`, `LockWindowUpdate`, `ExcludeUpdateRgn`, WM_SYNCPAINT or WM_PRINT. A class or own DC is rebuilt when it is fetched again, not when the window moves under it. `GetDC(NULL)` gives a DC with no pixels (programs never draw on the screen; the compositor does). The surface is the window's size at 32 bits whatever the program asks; DPI is 96. A window's old surface stays mapped in its process for two resizes. |
+| Activation and focus | Only the rules measured with OpOS's own windows: when the active window hides or goes and neither its owner nor the next window below it in the z-order is one of the thread's windows that can take it, the foreground goes to nobody (Windows gives it to that window or another program's, at its own pace); `SetForegroundWindow` for another thread's window changes the state only (no messages to that thread); no foreground lock (any program may take the foreground), no `AllowSetForegroundWindow`, `LockSetForegroundWindow`, `AttachThreadInput` or flashing. There is no topmost band: HWND_TOPMOST and HWND_NOTOPMOST act as HWND_TOP. |
+| gdi32 | No text (font objects only; `TextOut` and the rest are piece 6), paths, arcs, chords, pies, Béziers, metafiles, printing, world transforms or map modes other than MM_TEXT, `MaskBlt`, `PlgBlt`, `TransparentBlt`, `AlphaBlend`, `GradientFill`. Not measured against Windows (close, but their pixels can differ): ellipses, rounded rectangles and their regions, hatch patterns, dashed and dotted pens, slanted wide lines and their joins. Colours missing from an 8 bpp palette take the nearest entry (Windows uses an approximate table); the bounding box of a polygon region ending in a spike too thin to hold a pixel is the rectangles' (Windows's reaches further). No halftone stretching (HALFTONE behaves as COLORONCOLOR). Run-length-encoded DIBs are refused. |
 | ACPI | Tables are only discovered. There is no AML interpreter, so no power-off, no ACPI device enumeration and no power management. |
 | Shell | A diagnostic tool inside the kernel, not the user-facing Terminal app. |
 | Volumes | Drive letters follow disk order and are not remembered. No mount manager, no removable media. At most 128 volumes are mounted from one disk, and partitions that overlap one already mounted are skipped. |
@@ -579,7 +631,7 @@ Everything else in the specification is not started. Planned phases are in
 | --- | --- | --- |
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as do `GetProcessTimes`, `GetThreadTimes` and `SetSystemTime`; `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
-| Desktop | Window surfaces and painting, gdi32, input routing, text and fonts, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), the rest of user32, virtio-gpu (pieces 4-15 of the roadmap; pieces 1-3, the display foundation, the PS/2 mouse with the raw input queue, and windows and messages, are in Works) | 5 |
+| Desktop | Input routing, text and fonts, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), the rest of user32, virtio-gpu (pieces 5-15 of the roadmap; pieces 1-4, the display foundation, the PS/2 mouse with the raw input queue, windows and messages, and surfaces, painting and gdi32 core, are in Works) | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |
 | Networking | Ethernet drivers, TCP/IP stack, DNS, DHCP, Winsock | 6 |
 | Audio & input | HD Audio driver, mixer, Windows audio APIs, XInput | 7 |

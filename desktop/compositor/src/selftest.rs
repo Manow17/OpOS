@@ -16,6 +16,9 @@
 //! 6. Input: only the owner reads the raw input queue; a read with
 //!    nothing waiting times out (at once, or after its timeout); bad
 //!    capacities, pointers and handles.
+//! 7. The scene: only the owner reads it or maps surfaces; a poll and a
+//!    wait with no change time out; bad pointers and handles; windows
+//!    without a surface.
 
 use crate::display::{self, Display};
 use crate::{say, sys};
@@ -30,6 +33,8 @@ const ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
 const INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
 const SHARING_VIOLATION: i32 = 0xC000_0043u32 as i32;
+/// ERROR_INVALID_WINDOW_HANDLE as a status (0xC007xxxx).
+const INVALID_WINDOW: i32 = 0xC007_0578u32 as i32;
 
 /// The background colour presented first (the kernel test knows it too).
 pub const FIRST: u32 = 0xFF10_2030;
@@ -192,6 +197,37 @@ pub fn run() -> u32 {
         c.status("bad count pointer", sys::OpReadInput(d.handle, e, 4, 0x10 as *mut u32, &zero), ACCESS_VIOLATION);
         c.status("bad timeout pointer", sys::OpReadInput(d.handle, e, 4, &mut n, 0x10 as *const i64), ACCESS_VIOLATION);
         c.status("input from a bad handle", sys::OpReadInput(0x7FF0, e, 4, &mut n, &zero), 0xC000_0008u32 as i32);
+    }
+
+    // 7. The scene and window surfaces (the windows themselves are the GUI
+    // test's windows scene).
+    let mut hdr = abi::SceneHeader::default();
+    let mut ents = [abi::SceneWindow::default(); 4];
+    let mut surf = abi::SceneSurface::default();
+    let hp = (&raw mut hdr).cast::<u8>();
+    let ep = ents.as_mut_ptr().cast::<u8>();
+    let sp = (&raw mut surf).cast::<u8>();
+    // SAFETY: valid pointers or deliberately bad ones the kernel checks.
+    unsafe {
+        c.status("scene read by a non-owner", sys::OpReadScene(viewer, 0, hp, ep, 4, &zero), ACCESS_DENIED);
+        // A serial the scene has not reached: a poll times out, and says
+        // where the scene is.
+        c.status("scene poll", sys::OpReadScene(d.handle, u64::MAX, hp, ep, 4, &zero), TIMEOUT);
+        let now = hdr.serial;
+        let t0 = sys::now();
+        let ms = -10_000i64;
+        c.status("scene wait that times out", sys::OpReadScene(d.handle, now, hp, ep, 4, &ms), TIMEOUT);
+        c.that("the scene wait lasted its timeout", sys::us(sys::now() - t0) >= 1_000);
+        c.that("the serial did not move", hdr.serial == now);
+        c.status("kernel scene header", sys::OpReadScene(d.handle, u64::MAX, 0xFFFF_8000_0000_0000u64 as *mut u8, ep, 4, &zero), ACCESS_VIOLATION);
+        c.status("bad scene timeout pointer", sys::OpReadScene(d.handle, u64::MAX, hp, ep, 4, 0x10 as *const i64), ACCESS_VIOLATION);
+        c.status("scene from a bad handle", sys::OpReadScene(0x7FF0, 0, hp, ep, 4, &zero), 0xC000_0008u32 as i32);
+        c.status("surface mapped by a non-owner", sys::OpMapSurface(viewer, 0x0001_0001, sp), ACCESS_DENIED);
+        // The desktop window is not one of the window table's windows, and
+        // a window that does not exist is refused the same way: with
+        // ERROR_INVALID_WINDOW_HANDLE's status.
+        c.status("surface of the desktop window", sys::OpMapSurface(d.handle, 0x0001_0001, sp), INVALID_WINDOW);
+        c.status("surface of no window", sys::OpMapSurface(d.handle, 0x7FFF_FFFE, sp), INVALID_WINDOW);
     }
     sys::close(viewer);
     drop(d);

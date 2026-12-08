@@ -13,7 +13,7 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > installs itself to a disk and boots from it. It runs unmodified Windows
 > console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
 > `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`, `vcruntime140_1`,
-> `version` and `user32` load them and their DLLs, and 73 C and C++ test
+> `version`, `user32` and `gdi32` load them and their DLLs, and 79 C and C++ test
 > programs, each built up to five ways,
 > print byte for byte what they print on Windows. It has a registry with
 > Windows-format hive files, synchronisation objects, threads with APCs
@@ -35,11 +35,16 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > manager and `user32`): classes, windows with global HWNDs, message
 > queues, messages sent and posted between threads and processes, timers
 > and `MsgWaitForMultipleObjects`, checked against Windows by C programs
-> that print message sequences; the windows are not on the screen yet.
+> that print message sequences. Windows are on the screen: each top-level
+> window has a surface that `gdi32` draws into in the program's own
+> process and the compositor shows; showing, moving and activating
+> windows, update regions, WM_PAINT and window DCs follow Windows's
+> order, and lines, rectangles, polygons, regions and bitmaps of every
+> depth come out pixel for pixel as on Windows.
 > Screenshots taken over QEMU's QMP, with input injected the same way, are
-> compared with reference images.
-> **Not yet:** windows on the screen (painting, gdi32), input to windows,
-> GUI programs, the desktop shell, networking, sound.
+> compared with reference images, among them a Windows program's windows.
+> **Not yet:** input to windows, text, window frames and the theme, the
+> desktop shell, networking, sound.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.
@@ -113,7 +118,7 @@ Everything is driven by `cargo xtask`:
 | `cargo xtask` / `all` | build the ISO, then run every test |
 | `cargo xtask build` | compile the boot loader and kernel |
 | `cargo xtask iso` | write `build/opos.iso` (and `build/esp.img`) |
-| `cargo xtask test` | host tests (image writers, PNG, input injection specs, storage and crash tests, registry hives, compositing), kernel self-tests in QEMU (with input injected over QMP), boot-time check, scripted shell session, desktop screenshot, input and frame-time test, install + power-cut test, Windows C program comparison |
+| `cargo xtask test` | host tests (image writers, PNG, input injection specs, storage and crash tests, registry hives, compositing, GDI), kernel self-tests in QEMU (with input injected over QMP), boot-time check, scripted shell session, desktop screenshot, input and frame-time test, install + power-cut test, Windows C program comparison |
 | `cargo xtask ktest` | only the kernel self-tests |
 | `cargo xtask guitest` | only the desktop screenshot, input and frame-time test (`OPOS_GUI_BLESS=1` writes new reference images) |
 | `cargo xtask ctest` | only the Windows C program comparison |
@@ -132,8 +137,8 @@ but booting from USB and on real hardware has **not been tested yet**.
 | `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2 keyboard and mouse), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock, the raw input queue), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
 | `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
-| `desktop/` | The desktop: `gfx` (`opos-gfx`: regions, blending, rounded corners, layers and damage, the cursor's arrow, tested on the host), `compositor` (`opcomp.exe`, with the pointer), `tests/golden` (reference screenshots) |
-| `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, `user32`, `win32u` (the GUI system calls), `version`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime` for `vcruntime140`, `vcruntime1` for `vcruntime140_1`), the shared ABI (`abi`), what the system DLLs need from the compiler's side (`dllmem`, `dllrt`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
+| `desktop/` | The desktop: `gfx` (`opos-gfx`: regions, blending, rounded corners, layers and damage, the cursor's arrow, tested on the host), `compositor` (`opcomp.exe`, with the pointer and other programs' windows), `tests/golden` (reference screenshots), `tests/programs` (the Windows program the screenshot test shows) |
+| `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, `user32`, `gdi32` (with `gdi`, its host-tested algorithms, which the kernel shares), `win32u` (the GUI system calls), `version`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime` for `vcruntime140`, `vcruntime1` for `vcruntime140_1`), the shared ABI (`abi`), what the system DLLs need from the compiler's side (`dllmem`, `dllrt`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
 | `user/` | User-mode runtime of the boot programs and the boot programs `hello`, `utest`, `crash`, `spin`, `ftest` |
 | `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU (also over QMP, for screenshots compared with reference images, with its own PNG reader and writer, and for injecting keyboard and mouse input), checks disk images after power cuts, builds and compares the Windows C programs |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), screenshots |

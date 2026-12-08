@@ -54,6 +54,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-gdi"
+version = "0.1.0"
+
+[[package]]
+name = "opos-gdi32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gdi",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-gfx"
 version = "0.1.0"
 
@@ -66,6 +80,7 @@ name = "opos-kernel"
 version = "0.1.0"
 dependencies = [
  "opos-bootinfo",
+ "opos-gdi",
  "opos-hive",
  "opos-rtl",
  "opos-storage",
@@ -126,6 +141,7 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
+ "opos-gdi",
  "opos-rtl",
  "opos-winabi",
 ]

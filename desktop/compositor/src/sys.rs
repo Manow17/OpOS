@@ -152,3 +152,74 @@ pub fn close(h: usize) {
     // SAFETY: a handle we own.
     unsafe { CloseHandle(h) };
 }
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn UnmapViewOfFile(base: usize) -> i32;
+    fn CreateEventW(attributes: usize, manual: i32, initial: i32, name: *const u16) -> usize;
+    fn SetEvent(h: usize) -> i32;
+    fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, env: usize, dir: *const u16, si: *mut u8, pi: *mut usize) -> i32;
+    fn GetExitCodeProcess(h: usize, code: *mut u32) -> i32;
+}
+
+#[link(name = "win32u", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn OpReadScene(handle: usize, after: u64, header: *mut u8, entries: *mut u8, capacity: u32, timeout: *const i64) -> i32;
+    pub fn OpMapSurface(handle: usize, hwnd: usize, out: *mut u8) -> i32;
+}
+
+/// Unmaps a view this process mapped.
+pub fn unmap_view(base: u64) {
+    // SAFETY: a view of ours.
+    unsafe { UnmapViewOfFile(base as usize) };
+}
+
+fn wide(s: &str) -> alloc::vec::Vec<u16> {
+    s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+/// A named manual-reset event, not signalled (0 on failure).
+pub fn named_event(name: &str) -> usize {
+    let w = wide(name);
+    // SAFETY: a terminated UTF-16 name.
+    unsafe { CreateEventW(0, 1, 0, w.as_ptr()) }
+}
+
+pub fn set_event(h: usize) {
+    // SAFETY: an event handle of ours.
+    unsafe { SetEvent(h) };
+}
+
+/// Whether a handle is signalled now.
+pub fn signalled(h: usize) -> bool {
+    // SAFETY: a handle of ours.
+    unsafe { WaitForSingleObject(h, 0) == 0 }
+}
+
+/// Starts `command` (a program path and its arguments); the process
+/// handle, or 0.
+pub fn spawn(command: &str) -> usize {
+    let mut cmd = wide(command);
+    let mut si = [0u8; 104]; // STARTUPINFOW
+    si[0] = 104;
+    let mut pi = [0usize; 3]; // PROCESS_INFORMATION (handles, then ids)
+    // SAFETY: a writable command line, a STARTUPINFOW and room for the
+    // PROCESS_INFORMATION.
+    let ok = unsafe { CreateProcessW(core::ptr::null(), cmd.as_mut_ptr(), 0, 0, 1, 0, 0, core::ptr::null(), si.as_mut_ptr(), pi.as_mut_ptr()) };
+    if ok == 0 {
+        return 0;
+    }
+    close(pi[1]);
+    pi[0]
+}
+
+/// The exit code of an ended process (None while it runs).
+pub fn exit_code(h: usize) -> Option<u32> {
+    if !signalled(h) {
+        return None;
+    }
+    let mut c = 0u32;
+    // SAFETY: a process handle of ours.
+    unsafe { GetExitCodeProcess(h, &mut c) };
+    Some(c)
+}

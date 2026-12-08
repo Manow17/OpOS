@@ -17,3 +17,4 @@ opos-winabi = { path = "../abi" }
 opos-rtl = { path = "../rtl" }
 opos-dllrt = { path = "../dllrt" }
 opos-dllmem = { path = "../dllmem" }
+opos-gdi = { path = "../gdi" }

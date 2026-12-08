@@ -393,6 +393,10 @@ const PM_REMOVE: u32 = 1;
 /// # Safety
 /// Sent messages are handed to window procedures.
 unsafe fn look(hwnd: usize, min: u32, max: u32, flags: u32) -> Result<Option<Msg>, ()> {
+    // What the thread drew goes to the compositor before it looks at (or
+    // waits for) its messages.
+    // SAFETY: a plain call.
+    unsafe { crate::paint::GdiFlush() };
     let mut buf = Buffer::new();
     let mut c = abi::MsgCall { hwnd: hwnd as u64, min, max, flags, ..Default::default() };
     buf.set(&mut c);

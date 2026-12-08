@@ -1,0 +1,10 @@
+[package]
+name = "opos-gdi"
+description = "GDI's algorithms, measured on Windows: regions in bands, the rasterization rules of lines, polygons and rectangles, pixel formats, raster operations (no_std, integer only, tested on the host)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

@@ -2,8 +2,20 @@
    and a window procedure that prints the messages it gets.
 
    Windows sends a few messages of its own that are not documented or
-   depend on the desktop (0x0090, WM_DWMNCRENDERINGCHANGED, WM_GETICON);
-   they are not printed. */
+   depend on the desktop (0x0060, 0x0090, WM_DWMNCRENDERINGCHANGED,
+   WM_GETICON, WM_GETOBJECT, WM_SYNCPAINT, the IME's messages and
+   registered ones); they are not printed. What depends on other programs'
+   windows is printed so that it does not show: the window Windows puts in
+   WINDOWPOS.hwndInsertAfter for HWND_TOP of a top-level window (the one
+   above it, often another program's) is "top", WM_WINDOWPOSCHANGED of a
+   top-level window is printed without SWP_NOZORDER (Windows's IME window
+   moves around it), and a thread id in WM_ACTIVATEAPP is "this" or "-".
+
+   On Windows the tests run on the host's own desktop, where the person
+   using it may type or move the mouse over a test window; the tests make
+   no input of their own, so keyboard and mouse messages are not printed
+   (a test that makes input sets wl_input). Someone switching windows on
+   the host while a test runs still changes its activation messages. */
 #include <windows.h>
 #include <stdio.h>
 
@@ -86,6 +98,14 @@ static const char *wl_msg(UINT m)
     case WM_PARENTNOTIFY: return "WM_PARENTNOTIFY";
     case WM_QUIT: return "WM_QUIT";
     case WM_NULL: return "WM_NULL";
+    case WM_ACTIVATE: return "WM_ACTIVATE";
+    case WM_SETFOCUS: return "WM_SETFOCUS";
+    case WM_KILLFOCUS: return "WM_KILLFOCUS";
+    case WM_PAINT: return "WM_PAINT";
+    case WM_ERASEBKGND: return "WM_ERASEBKGND";
+    case WM_ACTIVATEAPP: return "WM_ACTIVATEAPP";
+    case WM_NCPAINT: return "WM_NCPAINT";
+    case WM_NCACTIVATE: return "WM_NCACTIVATE";
     }
     return NULL;
 }
@@ -141,9 +161,40 @@ static void wl_print(HWND h, UINT m, WPARAM wp, LPARAM lp, int unicode)
     case WM_WINDOWPOSCHANGING:
     case WM_WINDOWPOSCHANGED: {
         WINDOWPOS *p = (WINDOWPOS *)lp;
-        printf(" %s after %s pos %d %d size %d %d flags %x", wl(p->hwnd), wl(p->hwndInsertAfter), p->x, p->y, p->cx, p->cy, p->flags);
+        const char *after = wl(p->hwndInsertAfter);
+        UINT flags = p->flags;
+        if ((GetWindowLongA(p->hwnd, GWL_STYLE) & WS_CHILD) == 0) {
+            if (p->hwndInsertAfter == NULL || after[0] == '?')
+                after = "top";
+            /* Whether a top-level window's place in the z-order changed
+               depends on Windows's own windows around it (the IME's). */
+            if (m == WM_WINDOWPOSCHANGED)
+                flags &= ~SWP_NOZORDER;
+        }
+        printf(" %s after %s pos %d %d size %d %d flags %x", wl(p->hwnd), after, p->x, p->y, p->cx, p->cy, flags);
         break;
     }
+    case WM_ACTIVATE:
+        printf(" %u minimized %u %s", LOWORD(wp), HIWORD(wp), wl((HWND)lp));
+        break;
+    case WM_NCACTIVATE:
+        printf(" %d %s", (int)wp, wl((HWND)lp));
+        break;
+    case WM_ACTIVATEAPP:
+        printf(" %d %s", (int)wp, (DWORD)lp == GetCurrentThreadId() ? "this" : "-");
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        printf(" %s", wl((HWND)wp));
+        break;
+    case WM_NCPAINT:
+        printf(" %s", wp == 1 ? "1" : wp ? "region" : "0");
+        break;
+    case WM_ERASEBKGND:
+        printf(" %s", wp ? "hdc" : "null");
+        break;
+    case WM_PAINT:
+        break;
     case WM_STYLECHANGING:
     case WM_STYLECHANGED: {
         STYLESTRUCT *s = (STYLESTRUCT *)lp;
@@ -169,9 +220,23 @@ static void wl_print(HWND h, UINT m, WPARAM wp, LPARAM lp, int unicode)
     printf("\n");
 }
 
+/* Set by a test that makes input: keyboard and mouse messages are then
+   printed. */
+static int wl_input = 0;
+
+/* Keyboard and mouse messages, and those the system sends for the mouse
+   (hit testing, the cursor, activation by a click). */
+static int wl_is_input(UINT m)
+{
+    return m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP || m == WM_INPUT || m == WM_SETCURSOR ||
+           m == WM_MOUSEACTIVATE || m == WM_NCHITTEST || m == WM_CONTEXTMENU || (m >= WM_NCMOUSEMOVE && m <= WM_NCXBUTTONDBLCLK) ||
+           (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) || (m >= WM_NCMOUSEHOVER && m <= WM_MOUSELEAVE);
+}
+
 static int wl_skip(UINT m)
 {
-    return m == 0x0090 || m == 0x031F || m == WM_GETICON;
+    return m == 0x0060 || m == 0x0090 || m == 0x031F || m == WM_GETICON || m == WM_GETOBJECT || m == WM_SYNCPAINT || m == WM_IME_SETCONTEXT ||
+           m == WM_IME_NOTIFY || m >= 0xC000 || (!wl_input && wl_is_input(m));
 }
 
 /* What WM_NCCREATE and WM_CREATE return for the next window: set to 0 or -1

@@ -11,6 +11,8 @@
 //! * `OpWaitForFrame(handle, after, out frame info, timeout)`
 //! * `OpPresentDisplay(handle, source, pitch, rects, count, frame)`
 //! * `OpReadInput(handle, out events, capacity, out count, timeout)`
+//! * `OpReadScene(handle, after, out header, out windows, capacity, timeout)`
+//! * `OpMapSurface(handle, hwnd, out surface)`
 //!
 //! Each returns an NTSTATUS; see `opos_winabi::gui` for the arguments.
 
@@ -133,4 +135,24 @@ stubs! {
     NtUserMsgWaitForMultipleObjects = MSG_WAIT(count, handles, timeout, mask, flags);
     NtUserAtom = ATOM(table, op, name, len, buffer, out);
     NtUserSetParent = SET_PARENT(hwnd, parent, out);
+    NtUserSurfaceDamage = SURFACE_DAMAGE(hwnd, rects, count);
+    NtUserGetDCInfo = GET_DC_INFO(hwnd, flags, info, rects, capacity);
+    NtUserUpdate = UPDATE(hwnd, op, rects, count, flags, out);
+    NtUserActivation = ACTIVATION(op, hwnd, out);
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_READ_SCENE`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpReadScene(handle: usize, after: u64, header: *mut u8, entries: *mut u8, capacity: u32, timeout: *const i64) -> i32 {
+    // SAFETY: passed through to the kernel, which checks every pointer.
+    unsafe { call(gui::OP_READ_SCENE, &[handle, after as usize, header as usize, entries as usize, capacity as usize, timeout as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_MAP_SURFACE`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpMapSurface(handle: usize, hwnd: usize, out: *mut u8) -> i32 {
+    // SAFETY: as above.
+    unsafe { call(gui::OP_MAP_SURFACE, &[handle, hwnd, out as usize]) }
 }
