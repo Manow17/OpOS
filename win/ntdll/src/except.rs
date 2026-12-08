@@ -8,7 +8,9 @@
 //!    as `__C_specific_handler` for `__try`/`__except` (scope.rs), until one
 //!    returns ExceptionContinueExecution;
 //! 3. the top-level filter (`RtlSetUnhandledExceptionFilter`: kernel32's
-//!    `UnhandledExceptionFilter`, which asks the program's own filter).
+//!    `UnhandledExceptionFilter`, which asks the program's own filter),
+//!    when the search went through the whole stack (not when it stopped
+//!    at a frame outside the thread's stack).
 //!
 //! When a handler or the filter lets execution continue, the vectored
 //! continue handlers run (first to last, until one returns
@@ -357,11 +359,14 @@ pub(crate) fn stack_limits() -> (u64, u64) {
 /// `context` is in outwards, as Microsoft's x64 exception-handling
 /// documentation describes. Each handler gets the record, the frame's
 /// establisher frame, `context` (the exception's, which it may change) and
-/// a [`DispatcherContext`] about the frame. Returns true when one returns
-/// ExceptionContinueExecution: the thread is to resume from `context`.
-/// Returns false at the end of the stack, or at a frame whose establisher
-/// frame is not in the thread's stack (which marks the record
-/// EXCEPTION_STACK_INVALID).
+/// a [`DispatcherContext`] about the frame. Returns [`Search::Continue`]
+/// when one returns ExceptionContinueExecution: the thread is to resume
+/// from `context`. Returns [`Search::End`] past the thread's first frame,
+/// and [`Search::Stopped`] at a frame whose establisher frame is not in the
+/// thread's stack (which marks the record EXCEPTION_STACK_INVALID) or when
+/// the stack pointer leaves the stack. The first frame is always looked at,
+/// as on Windows, so an exception raised on a stack outside the thread's
+/// limits is marked.
 ///
 /// On Windows this function also calls the vectored handlers; here
 /// [`dispatch`] does, before it.
@@ -378,7 +383,7 @@ pub(crate) fn stack_limits() -> (u64, u64) {
 /// `record` and `context` are valid; `context` is where the exception was
 /// raised.
 #[allow(non_snake_case)]
-unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bool {
+unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> Search {
     let (low, high) = stack_limits();
     // Frames are undone on a copy; handlers get the original.
     // SAFETY: the caller's context.
@@ -386,6 +391,7 @@ unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bo
     let mut history = [0u8; HISTORY_TABLE_SIZE];
     // The first pc is where the exception happened, not a return address.
     let mut exact = true;
+    let mut first = true;
     let dispatcher = dispatcher_address();
     loop {
         let (pc, sp) = (get(&walk.0, cx::RIP), get(&walk.0, cx::RSP));
@@ -395,19 +401,23 @@ unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bo
         // there. That is also so for an earlier CPU exception whose
         // dispatch raised this one: the walk reaches it through
         // KiUserExceptionDispatcher's frame.)
-        if (pc == 0 && !exact) || sp >= high {
-            return false;
+        if pc == 0 && !exact {
+            return Search::End;
+        }
+        if sp >= high && !first {
+            return Search::Stopped;
         }
         exact = false;
+        first = false;
         let mut base = 0;
         // SAFETY: a valid out pointer.
         let entry = unsafe { RtlLookupFunctionEntry(pc, &mut base, history.as_mut_ptr() as usize) };
         if entry == 0 {
             // A leaf function: the return address is on top of the stack.
-            if sp < low || sp & 7 != 0 {
+            if sp < low || sp >= high || sp & 7 != 0 {
                 // SAFETY: the caller's record.
                 unsafe { (*record).flags |= ex::STACK_INVALID };
-                return false;
+                return Search::Stopped;
             }
             // SAFETY: inside the thread's stack.
             put(&mut walk.0, cx::RIP, unsafe { (sp as *const u64).read() });
@@ -425,7 +435,7 @@ unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bo
         if frame < low || frame > high || frame & 7 != 0 {
             // SAFETY: the caller's record.
             unsafe { (*record).flags |= ex::STACK_INVALID };
-            return false;
+            return Search::Stopped;
         }
         if handler == 0 {
             continue;
@@ -451,7 +461,7 @@ unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bo
             ex::DISPOSITION_CONTINUE_EXECUTION => {
                 // SAFETY: the caller's record.
                 if unsafe { (*record).flags } & ex::NONCONTINUABLE == 0 {
-                    return true;
+                    return Search::Continue;
                 }
                 // It cannot continue: a new exception says so. If a
                 // vectored handler continues that one, the search goes on
@@ -467,8 +477,26 @@ unsafe fn RtlDispatchException(record: *mut Record, context: *mut Context) -> bo
     }
 }
 
+/// How the frame search ended.
+#[derive(PartialEq, Eq)]
+enum Search {
+    /// A handler continues the exception: resume its context.
+    Continue,
+    /// Past the thread's first frame: on Windows, that frame's handler
+    /// calls the top-level filter (`RtlUserThreadStart`'s `__except`).
+    End,
+    /// At a frame that is not in the thread's stack: the search never
+    /// reaches the thread's first frame.
+    Stopped,
+}
+
 /// Offers the exception to the handlers (see the module comment). Resumes
-/// the thread if one takes it; otherwise ends the process.
+/// the thread if one takes it; otherwise ends the process. The top-level
+/// filter runs, and the frames are unwound, only when the search went
+/// through the whole stack (on Windows both come from the thread's first
+/// frame); a search that stopped at a frame outside the stack goes
+/// straight to the second chance (measured: an exception raised on a heap
+/// block used as the stack reaches only the vectored handlers).
 ///
 /// # Safety
 /// `record` and `context` are valid; `context` is where the exception was
@@ -481,9 +509,14 @@ unsafe fn dispatch(record: *mut Record, context: *mut Context) -> ! {
     }
 
     // SAFETY: the caller's record and context.
-    if unsafe { RtlDispatchException(record, context) } {
-        call(CONTINUE_HANDLERS, &mut pointers);
-        resume(context);
+    match unsafe { RtlDispatchException(record, context) } {
+        Search::Continue => {
+            call(CONTINUE_HANDLERS, &mut pointers);
+            resume(context);
+        }
+        Search::End => {}
+        // SAFETY: the caller's record and context.
+        Search::Stopped => unsafe { second_chance(record, context) },
     }
 
     // Without a filter set, the answer is kernel32's without a program
@@ -515,8 +548,16 @@ unsafe fn dispatch(record: *mut Record, context: *mut Context) -> ! {
         unsafe { crate::unwinding::unwind_unhandled(record, context) };
     }
 
-    // Nothing took it: the second chance, which ends the process with the
-    // exception code.
+    // SAFETY: the caller's record and context.
+    unsafe { second_chance(record, context) }
+}
+
+/// Nothing took the exception: the second chance, which ends the process
+/// with the exception code.
+///
+/// # Safety
+/// `record` and `context` are valid.
+unsafe fn second_chance(record: *mut Record, context: *mut Context) -> ! {
     // SAFETY: valid record and context.
     unsafe { NtRaiseException(record as usize, context as usize, 0) };
     // SAFETY: as above.
