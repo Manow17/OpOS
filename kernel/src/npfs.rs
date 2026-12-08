@@ -86,6 +86,11 @@ pub struct Pipe {
     instances: SpinLock<Vec<Weak<Instance>>>,
     /// Threads in WaitNamedPipe.
     waiters: WaitQueue,
+    /// No instance has an end open any more: the pipe is gone (a thread in
+    /// WaitNamedPipe may still hold it). Its name is free for a new pipe,
+    /// and its waiters fail with STATUS_OBJECT_NAME_NOT_FOUND, as on
+    /// Windows. Set under `instances`.
+    gone: AtomicBool,
 }
 
 static PIPES: SpinLock<Vec<Weak<Pipe>>> = SpinLock::new(Vec::new());
@@ -102,7 +107,7 @@ fn key_of(name: &str) -> Result<String, NtStatus> {
 fn lookup(key: &str) -> Option<Arc<Pipe>> {
     let mut pipes = PIPES.lock();
     pipes.retain(|p| p.strong_count() > 0);
-    pipes.iter().filter_map(Weak::upgrade).find(|p| p.key == key)
+    pipes.iter().filter_map(Weak::upgrade).find(|p| p.key == key && !p.gone.load(Ordering::Acquire))
 }
 
 impl Pipe {
@@ -122,6 +127,21 @@ impl Pipe {
             let g = i.inner.lock();
             g.state == State::Listening && !g.client_open
         })
+    }
+
+    /// Called as an end closes: the pipe is gone once none of its
+    /// instances has an end open.
+    fn end_if_unused(&self) {
+        let list = self.instances.lock();
+        let used = list.iter().filter_map(Weak::upgrade).any(|i| {
+            let g = i.inner.lock();
+            g.server_open || g.client_open
+        });
+        if !used {
+            self.gone.store(true, Ordering::Release);
+            drop(list);
+            self.waiters.wake_all();
+        }
     }
 }
 
@@ -206,6 +226,9 @@ pub struct End {
 impl Drop for End {
     fn drop(&mut self) {
         self.instance.close(self.server, self.generation);
+        if let Some(p) = &self.instance.pipe {
+            p.end_if_unused();
+        }
     }
 }
 
@@ -411,34 +434,55 @@ pub fn create_server(
     default_timeout: i64,
     first_only: bool,
 ) -> Result<(Arc<End>, bool), NtStatus> {
-    let key = key_of(name)?;
-    let (pipe, existed) = {
-        let mut pipes = PIPES.lock();
-        pipes.retain(|p| p.strong_count() > 0);
-        match pipes.iter().filter_map(Weak::upgrade).find(|p| p.key == key) {
-            Some(p) => {
-                if first_only || p.config != config {
-                    return Err(ACCESS_DENIED);
+    let (pipe, existed, inst) = loop {
+        let key = key_of(name)?;
+        let (pipe, existed) = {
+            let mut pipes = PIPES.lock();
+            pipes.retain(|p| p.strong_count() > 0);
+            match pipes.iter().filter_map(Weak::upgrade).find(|p| p.key == key && !p.gone.load(Ordering::Acquire)) {
+                Some(p) => {
+                    if first_only || p.config != config {
+                        return Err(ACCESS_DENIED);
+                    }
+                    (p, true)
                 }
-                (p, true)
+                None => {
+                    pipes.try_reserve(1).map_err(|_| INSUFFICIENT_RESOURCES)?;
+                    let p = Arc::new(Pipe {
+                        key,
+                        message_type,
+                        config,
+                        max_instances,
+                        default_timeout,
+                        instances: SpinLock::new(Vec::new()),
+                        waiters: WaitQueue::new(),
+                        gone: AtomicBool::new(false),
+                    });
+                    pipes.push(Arc::downgrade(&p));
+                    (p, false)
+                }
             }
-            None => {
-                pipes.try_reserve(1).map_err(|_| INSUFFICIENT_RESOURCES)?;
-                let p = Arc::new(Pipe { key, message_type, config, max_instances, default_timeout, instances: SpinLock::new(Vec::new()), waiters: WaitQueue::new() });
-                pipes.push(Arc::downgrade(&p));
-                (p, false)
+        };
+        let inst = Instance::new(Some(pipe.clone()), pipe.message_type, quota, State::Listening, false);
+        // The count is checked and the instance added under one lock, so
+        // two servers creating the last instance at once cannot both get it.
+        let mut list = pipe.instances.lock();
+        // Its last end closed since it was looked up: a new pipe, then.
+        if pipe.gone.load(Ordering::Acquire) {
+            continue;
+        }
+        list.retain(|i| i.strong_count() > 0);
+        if pipe.max_instances != UNLIMITED {
+            let live = list.iter().filter_map(Weak::upgrade).filter(|i| i.inner.lock().server_open).count();
+            if live >= pipe.max_instances as usize {
+                return Err(INSTANCE_NOT_AVAILABLE);
             }
         }
-    };
-    if pipe.max_instances != UNLIMITED && pipe.current_instances() >= pipe.max_instances {
-        return Err(INSTANCE_NOT_AVAILABLE);
-    }
-    let inst = Instance::new(Some(pipe.clone()), pipe.message_type, quota, State::Listening, false);
-    {
-        let mut list = pipe.instances.lock();
         list.try_reserve(1).map_err(|_| INSUFFICIENT_RESOURCES)?;
         list.push(Arc::downgrade(&inst));
-    }
+        drop(list);
+        break (pipe, existed, inst);
+    };
     let end = Arc::new(End {
         instance: inst,
         server: true,
@@ -457,7 +501,8 @@ pub fn open_client(name: &str, access: u32, synchronous: bool) -> Result<Arc<End
     let pipe = lookup(&key_of(name)?).ok_or(OBJECT_NAME_NOT_FOUND)?;
     for inst in pipe.live() {
         let mut g = inst.inner.lock();
-        if g.state != State::Listening || g.client_open {
+        // The server end may have closed since live() looked.
+        if g.state != State::Listening || g.client_open || !g.server_open {
             continue;
         }
         g.state = State::Connected;
@@ -502,12 +547,15 @@ pub fn create_anonymous(size: usize, read_access: u32, write_access: u32) -> (Ar
 }
 
 /// WaitNamedPipe: waits until an instance of `name` is listening, for
-/// `timeout` (100 ns units, negative; None = the pipe's default).
+/// `timeout` (100 ns units, negative; None = the pipe's default). Fails
+/// with STATUS_OBJECT_NAME_NOT_FOUND if the pipe goes away meanwhile.
 pub fn wait_listening(name: &str, timeout: Option<i64>) -> Result<(), NtStatus> {
     let pipe = lookup(&key_of(name)?).ok_or(OBJECT_NAME_NOT_FOUND)?;
     let t = timeout.unwrap_or(pipe.default_timeout);
     let deadline = if t == i64::MIN { None } else { Some(crate::syscall::deadline_of(t)) };
-    match pipe.waiters.wait_timeout(|| pipe.has_listening(), deadline, crate::proc::current_killed) {
+    let gone = || pipe.gone.load(Ordering::Acquire);
+    match pipe.waiters.wait_timeout(|| pipe.has_listening() || gone(), deadline, crate::proc::current_killed) {
+        WaitResult::Satisfied if gone() => Err(OBJECT_NAME_NOT_FOUND),
         WaitResult::Satisfied => Ok(()),
         WaitResult::TimedOut => Err(IO_TIMEOUT),
         WaitResult::Interrupted => Err(THREAD_IS_TERMINATING),

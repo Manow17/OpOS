@@ -4,7 +4,8 @@
    ConnectNamedPipe do in each, overlapped ConnectNamedPipe and reads,
    messages and bytes, the buffer quota (writes that wait for the reader),
    read modes, information about pipes, TransactNamedPipe, CallNamedPipe
-   (answered by a second thread) and cancelling. */
+   (answered by a second thread), cancelling, and WaitNamedPipe while the
+   pipe goes away (a new pipe of that name may then have other settings). */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -85,6 +86,21 @@ static DWORD WINAPI answer(void *arg)
     /* Wait for the client to close before disconnecting. */
     ReadFile(h, buf, sizeof buf, &n, NULL);
     DisconnectNamedPipe(h);
+    return 0;
+}
+
+static volatile LONG wait_done;
+static volatile BOOL wait_ok = 77;
+static volatile DWORD wait_error = 77;
+
+static DWORD WINAPI wait_pipe(void *arg)
+{
+    (void)arg;
+    BOOL ok = WaitNamedPipeA(NAME, 5000);
+    DWORD e = ok ? 0 : GetLastError();
+    wait_ok = ok;
+    wait_error = e;
+    wait_done = 1;
     return 0;
 }
 
@@ -336,5 +352,25 @@ int main(void)
     ok = CallNamedPipeA(NAME, "hello", 5, reply, sizeof reply, &n, 0);
     e = ok ? 0 : GetLastError();
     printf("CallNamedPipe without a pipe: %d, error %lu\n", ok, e);
+
+    /* WaitNamedPipe while the pipe goes away: the waiter fails at once
+       with ERROR_FILE_NOT_FOUND, and the name is free for a new pipe. */
+    s = CreateNamedPipeA(NAME, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE, 1, 512, 512, 0, NULL);
+    c = CreateFileA(NAME, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    th = CreateThread(NULL, 0, wait_pipe, NULL, 0, NULL);
+    Sleep(200);
+    printf("WaitNamedPipe while the only instance is connected: still waiting: %s\n", wait_done ? "no" : "yes");
+    CloseHandle(c);
+    CloseHandle(s);
+    DWORD waited = WaitForSingleObject(th, 2000);
+    printf("the pipe gone: the waiter returned at once: %s, %d, error %lu\n", waited == WAIT_OBJECT_0 ? "yes" : "no", wait_ok, wait_error);
+    s = CreateNamedPipeA(NAME, PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 4, 512, 512, 0, NULL);
+    e = s == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+    DWORD flags = 0, most = 0;
+    GetNamedPipeInfo(s, &flags, NULL, NULL, &most);
+    printf("a new pipe of that name, other settings: %s, error %lu, flags %lu, max instances %lu\n", s != INVALID_HANDLE_VALUE ? "created" : "failed", e, flags, most);
+    CloseHandle(s);
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
     return 0;
 }
