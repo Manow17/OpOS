@@ -39,7 +39,7 @@ fn nt_name(name: &[u16]) -> Option<Vec<u16>> {
 
 /// Calls `f` with object attributes for `name` (UTF-16, may be empty) and
 /// the inheritance `sa` asks for, plus `extra` attribute flags.
-fn with_attributes<R>(name: &[u16], inherit: bool, extra: u32, f: impl FnOnce(*const ObjectAttributes) -> R) -> R {
+pub(crate) fn with_attributes<R>(name: &[u16], inherit: bool, extra: u32, f: impl FnOnce(*const ObjectAttributes) -> R) -> R {
     let full = nt_name(name);
     let us = full.as_ref().map(|n| UnicodeString::new(n));
     let oa = ObjectAttributes {
@@ -53,14 +53,14 @@ fn with_attributes<R>(name: &[u16], inherit: bool, extra: u32, f: impl FnOnce(*c
     f(&oa)
 }
 
-fn inherits(sa: *const SecurityAttributes) -> bool {
+pub(crate) fn inherits(sa: *const SecurityAttributes) -> bool {
     // SAFETY: the caller's optional SECURITY_ATTRIBUTES.
     !sa.is_null() && unsafe { (*sa).inherit } != 0
 }
 
 /// The result of a Create call: the handle, with the last error set as
 /// Windows sets it.
-fn created(s: i32, h: usize) -> usize {
+pub(crate) fn created(s: i32, h: usize) -> usize {
     if s < 0 {
         fail(s);
         return 0;

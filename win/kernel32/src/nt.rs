@@ -30,6 +30,8 @@ unsafe extern "system" {
     pub fn NtCreateSection(out: *mut usize, access: u32, attributes: *const ObjectAttributes, maximum_size: *const i64, protect: u32, allocation: u32, file: usize) -> i32;
     pub fn NtMapViewOfSection(section: usize, process: usize, base: *mut usize, zero_bits: usize, commit: usize, offset: *const i64, view_size: *mut usize, inherit: u32, allocation: u32, protect: u32) -> i32;
     pub fn NtUnmapViewOfSection(process: usize, base: usize) -> i32;
+    pub fn NtOpenSection(out: *mut usize, access: u32, attributes: *const ObjectAttributes) -> i32;
+    pub fn NtFlushVirtualMemory(process: usize, base: *mut usize, size: *mut usize, iosb: *mut [usize; 2]) -> i32;
     pub fn LdrGetDllHandle(path: *const u16, characteristics: *const u32, name: *const UnicodeString, handle: *mut usize) -> i32;
     pub fn LdrGetProcedureAddress(module: usize, name: *const AnsiString, ordinal: u32, address: *mut usize) -> i32;
     pub fn LdrUnloadDll(module: usize) -> i32;

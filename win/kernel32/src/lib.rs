@@ -20,6 +20,7 @@ pub mod error;
 pub mod fault;
 pub mod file;
 pub mod io;
+pub mod mapping;
 pub mod memory;
 pub mod message;
 pub mod nls;
