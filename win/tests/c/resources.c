@@ -630,13 +630,18 @@ static void handle_of(const char *what, const char *name)
 
 static void version_of(const char *what, const char *file)
 {
+    SetLastError(0xDEAD);
     DWORD n = GetFileVersionInfoSizeA(file, NULL);
+    DWORD e = GetLastError();
     unsigned char *buf = (unsigned char *)malloc(n ? n : 1);
     VS_FIXEDFILEINFO *f;
     UINT len;
-    SetLastError(0xDEAD);
-    BOOL ok = n && GetFileVersionInfoA(file, 0, n, buf);
-    DWORD e = GetLastError();
+    BOOL ok = FALSE;
+    if (n) {
+        SetLastError(0xDEAD);
+        ok = GetFileVersionInfoA(file, 0, n, buf);
+        e = GetLastError();
+    }
     if (ok && VerQueryValueA(buf, "\\", (void **)&f, &len))
         printf("  version of %s: %u.%u.%u.%u\n", what, HIWORD(f->dwFileVersionMS), LOWORD(f->dwFileVersionMS), HIWORD(f->dwFileVersionLS), LOWORD(f->dwFileVersionLS));
     else
@@ -726,6 +731,105 @@ static void same_names(void)
     RemoveDirectoryA(dir);
 }
 
+/* ------------------------------------------ resources past the end ---- */
+
+static BOOL CALLBACK count_type(HMODULE m, LPSTR type, LONG_PTR stop)
+{
+    (void)m;
+    (void)type;
+    return ++calls != (int)stop;
+}
+
+static void write_bytes(const char *name, const void *p, DWORD n)
+{
+    HANDLE f = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w;
+    WriteFile(f, p, n, &w, NULL);
+    CloseHandle(f);
+}
+
+static void damaged(const char *what, const char *file)
+{
+    printf("  %s\n", what);
+    SetLastError(0xDEAD);
+    HMODULE h = LoadLibraryExA(file, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    DWORD e = GetLastError();
+    printf("  as a data file: handle & 3: %d, error %lu\n", (int)((ULONG_PTR)h & 3), e);
+    if (h) {
+        SetLastError(0xDEAD);
+        HRSRC r = FindResourceA(h, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA);
+        e = GetLastError();
+        printf("  FindResourceA 310: %s, error %lu\n", r ? "found" : "NULL", e);
+        if (r) {
+            SetLastError(0xDEAD);
+            HGLOBAL g = LoadResource(h, r);
+            e = GetLastError();
+            printf("  LoadResource: %s, error %lu\n", g ? (const char *)g : "NULL", e);
+        }
+        SetLastError(0xDEAD);
+        r = FindResourceA(h, "MyName", (LPCSTR)RT_RCDATA);
+        e = GetLastError();
+        found("FindResourceA myname", h, r, e);
+        RUN("EnumResourceTypesA", EnumResourceTypesA(h, count_type, 0));
+        FreeLibrary(h);
+    }
+    version_of("the copy", file);
+}
+
+/* Copies of the program whose resources lie past the end of the file.
+   The copies are padded with zeros to the middle of a 64 KiB block: a view
+   of the file ends there on Windows, and nothing else can be mapped in the
+   rest of the block, so that what lies past the end is no memory at all. */
+static void past_the_end(void)
+{
+    char name[MAX_PATH];
+    printf("== copies of the program with resources past their end\n");
+    strcpy(name, path);
+    strcpy(name + strlen(name) - 4, ".cut");
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD len = GetFileSize(f, NULL), got;
+    DWORD padded = (len + 0xFFFF) / 0x10000 * 0x10000 + 0x8000;
+    unsigned char *file = (unsigned char *)calloc(1, padded);
+    ReadFile(f, file, len, &got, NULL);
+    CloseHandle(f);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(file + ((IMAGE_DOS_HEADER *)file)->e_lfanew);
+    DWORD dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt), *rsrc = NULL;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if (dir >= s[i].VirtualAddress && dir < s[i].VirtualAddress + s[i].SizeOfRawData)
+            rsrc = &s[i];
+    if (!rsrc || got != len) {
+        printf("  no resource section\n");
+        free(file);
+        return;
+    }
+    DWORD raw = rsrc->PointerToRawData;
+    DWORD beyond = padded + 0x1000;
+
+    /* The resource directory a page past the end. */
+    rsrc->PointerToRawData = beyond;
+    write_bytes(name, file, padded);
+    damaged("the resource directory a page past the end", name);
+    rsrc->PointerToRawData = raw;
+
+    /* The file cut where its resources start. */
+    write_bytes(name, file, raw);
+    damaged("cut where the resources start", name);
+
+    /* The data of 310 a page past the end (the section's raw data made
+       long enough to hold it). */
+    HRSRC r = FindResourceA(NULL, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA);
+    DWORD entry = (DWORD)((char *)r - (char *)me) - rsrc->VirtualAddress + raw;
+    DWORD data_rva = rsrc->VirtualAddress + (beyond - raw);
+    memcpy(file + entry, &data_rva, 4);
+    rsrc->SizeOfRawData = beyond + 0x1000 - raw;
+    rsrc->Misc.VirtualSize = rsrc->SizeOfRawData;
+    write_bytes(name, file, padded);
+    damaged("the data of 310 a page past the end", name);
+    DeleteFileA(name);
+    free(file);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -760,6 +864,7 @@ int main(void)
     DWORD e = GetLastError();
     printf("  LoadLibraryExA as a data file: %d, error %lu\n", h == NULL, e);
     same_names();
+    past_the_end();
     DeleteFileA(copy);
     DeleteFileA(text);
     return 0;

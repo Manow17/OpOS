@@ -222,9 +222,9 @@ pub extern "system" fn FreeResource(_data: usize) -> i32 {
 /// number, or its name (a NUL-terminated copy).
 fn directory(module_handle: usize, path: &[usize]) -> Result<Vec<Entry>, i32> {
     let m = module(module_handle);
-    let (mut root, mut size) = (0usize, 0usize);
+    let (mut root, mut size, mut past) = (0usize, 0usize, 0i32);
     // SAFETY: valid out pointers.
-    let s = unsafe { nt::OpLdrResourceTree(m, &mut root, &mut size) };
+    let s = unsafe { nt::OpLdrResourceTree(m, &mut root, &mut size, &mut past) };
     if s < 0 {
         return Err(s);
     }
@@ -237,14 +237,13 @@ fn directory(module_handle: usize, path: &[usize]) -> Result<Vec<Entry>, i32> {
     // SAFETY: ntdll checked the directory readable; the module stays loaded
     // while the caller enumerates it.
     let t = Tree::new(unsafe { core::slice::from_raw_parts(root as *const u8, size) });
-    const STATUS_INVALID_IMAGE_FORMAT: i32 = 0xC000_007Bu32 as i32;
-    let entries = t.entries((dir - root) as u32).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
+    let entries = t.entries((dir - root) as u32).map_err(|_| past)?;
     entries
         .iter()
         .map(|e| match e.key {
             Key::Num(n) => Ok(Entry::Num(n)),
             Key::Name(at) => {
-                let mut v = t.name(at).map_err(|_| STATUS_INVALID_IMAGE_FORMAT)?;
+                let mut v = t.name(at).map_err(|_| past)?;
                 v.push(0);
                 Ok(Entry::Name(v))
             }

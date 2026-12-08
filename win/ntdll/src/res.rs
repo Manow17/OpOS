@@ -9,6 +9,14 @@
 //! readable memory, and a handle that is no image has no resources
 //! (STATUS_RESOURCE_DATA_NOT_FOUND), as on Windows.
 //!
+//! Nothing is read outside the allocation the module lives in (whatever
+//! memory follows it). A file read as data has its own allocation, its
+//! length rounded up to a page, as a view of the file has on Windows: a
+//! resource directory that runs past it is read as far as it goes, and a
+//! lookup that needs more fails as Windows's does, with an access
+//! violation (STATUS_ACCESS_VIOLATION); data that runs past it is
+//! STATUS_INVALID_IMAGE_FORMAT.
+//!
 //! A resource path is an array of type, name and language. Types and names
 //! below 0x10000 are numbers, others point to NUL-terminated names,
 //! compared exactly (kernel32 upper-cases them first, as resource
@@ -23,6 +31,7 @@ pub const STATUS_RESOURCE_NAME_NOT_FOUND: i32 = 0xC000_008Bu32 as i32;
 pub const STATUS_RESOURCE_LANG_NOT_FOUND: i32 = 0xC000_0204u32 as i32;
 const STATUS_INVALID_IMAGE_FORMAT: i32 = 0xC000_007Bu32 as i32;
 const STATUS_INVALID_PARAMETER_3: i32 = 0xC000_00F1u32 as i32;
+const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 
 /// The UI languages a lookup with a neutral language tries before taking
 /// the first language there is: OpOS's user interface is US English.
@@ -32,28 +41,48 @@ const MEM_COMMIT: u32 = 0x1000;
 const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_GUARD: u32 = 0x100;
 
-/// True if `[at, at + len)` is committed, readable memory of this process.
-fn readable(at: usize, len: usize) -> bool {
-    let Some(end) = at.checked_add(len) else { return false };
+/// What NtQueryVirtualMemory says of the pages from `p` on: the allocation
+/// they belong to, where their run ends, and whether they are committed
+/// and readable.
+fn region(p: usize) -> Option<(usize, usize, bool)> {
+    // MEMORY_BASIC_INFORMATION.
+    let mut mbi = [0u8; 48];
+    // SAFETY: a valid buffer; our own process.
+    let s = unsafe { NtQueryVirtualMemory(usize::MAX, p, 0, mbi.as_mut_ptr() as usize, mbi.len(), 0) };
+    if s < 0 {
+        return None;
+    }
+    let field = |o: usize| u64::from_le_bytes(mbi[o..o + 8].try_into().unwrap()) as usize;
+    let (base, allocation, size) = (field(0), field(8), field(24));
+    let state = u32::from_le_bytes(mbi[32..36].try_into().unwrap());
+    let protect = u32::from_le_bytes(mbi[36..40].try_into().unwrap());
+    let readable = state == MEM_COMMIT && protect != 0 && protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+    let end = base.checked_add(size).filter(|&e| e > p)?;
+    Some((allocation, end, readable))
+}
+
+/// How many of the `want` bytes from `at` on are committed, readable
+/// memory of allocation `allocation`, counted from `at`.
+fn readable_len(allocation: usize, at: usize, want: usize) -> usize {
+    let end = at.saturating_add(want);
     let mut p = at;
     while p < end {
-        // MEMORY_BASIC_INFORMATION.
-        let mut mbi = [0u8; 48];
-        // SAFETY: a valid buffer; our own process.
-        let s = unsafe { NtQueryVirtualMemory(usize::MAX, p, 0, mbi.as_mut_ptr() as usize, mbi.len(), 0) };
-        let field = |o: usize| u64::from_le_bytes(mbi[o..o + 8].try_into().unwrap());
-        let (base, size) = (field(0) as usize, field(24) as usize);
-        let state = u32::from_le_bytes(mbi[32..36].try_into().unwrap());
-        let protect = u32::from_le_bytes(mbi[36..40].try_into().unwrap());
-        if s < 0 || size == 0 || state != MEM_COMMIT || protect == 0 || protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
-            return false;
+        match region(p) {
+            Some((a, next, true)) if a == allocation => p = next,
+            _ => break,
         }
-        p = match base.checked_add(size) {
-            Some(next) if next > p => next,
-            _ => return false,
-        };
     }
-    true
+    p.min(end) - at
+}
+
+/// `len` bytes at `at`.
+///
+/// # Safety
+/// They are readable memory of a module, which stays mapped while its
+/// handle is used.
+unsafe fn bytes(at: usize, len: usize) -> &'static [u8] {
+    // SAFETY: the caller's contract.
+    unsafe { core::slice::from_raw_parts(at as *const u8, len) }
 }
 
 /// A module's resource directory, checked.
@@ -61,44 +90,58 @@ struct Module {
     base: usize,
     /// A file read as data: RVAs go through the section table.
     raw: bool,
+    /// The allocation the module lives in: every read stays inside it.
+    allocation: usize,
     headers: pe::Headers,
-    /// The first page (the headers and section table).
+    /// The headers and the section table.
     first: &'static [u8],
     tree: &'static [u8],
+    /// The directory runs past the module's memory (`tree` is the part
+    /// that is there).
+    cut: bool,
 }
 
 impl Module {
     fn open(handle: usize) -> Result<Module, i32> {
         let base = handle & !3;
         let raw = handle & 1 != 0;
-        if base == 0 || !readable(base, 0x1000) {
-            return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
-        }
-        // SAFETY: checked readable above; modules stay mapped while their
-        // handles are used.
-        let first: &'static [u8] = unsafe { core::slice::from_raw_parts(base as *const u8, 0x1000) };
+        let allocation = match (base != 0).then(|| region(base)).flatten() {
+            Some((a, _, true)) => a,
+            _ => return Err(STATUS_RESOURCE_DATA_NOT_FOUND),
+        };
+        // SAFETY: the readable part of the module's first page.
+        let first = unsafe { bytes(base, readable_len(allocation, base, 0x1000)) };
         let headers = pe::parse_data_headers(first).map_err(|_| STATUS_RESOURCE_DATA_NOT_FOUND)?;
         let (rva, size) = headers.dir(pe::DIR_RESOURCE);
         if rva == 0 || size == 0 {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
-        let mut m = Module { base, raw, headers, first, tree: &[] };
-        let at = m.address(rva, size).ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)?;
-        if !readable(at, size as usize) {
+        let mut m = Module { base, raw, allocation, headers, first, tree: &[], cut: false };
+        let at = m.start(rva, size).ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)?;
+        let have = readable_len(allocation, at, size as usize);
+        if have < size as usize && !raw {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
-        // SAFETY: checked readable above.
-        m.tree = unsafe { core::slice::from_raw_parts(at as *const u8, size as usize) };
+        // SAFETY: the readable part of the directory, in the module.
+        m.tree = unsafe { bytes(at, have) };
+        m.cut = have < size as usize;
         Ok(m)
     }
 
-    /// The address of `len` bytes at `rva`.
-    fn address(&self, rva: u32, len: u32) -> Option<usize> {
+    /// Where `len` bytes at `rva` start (not checked readable).
+    fn start(&self, rva: u32, len: u32) -> Option<usize> {
         if self.raw {
             let off = pe::rva_to_offset(self.first, &self.headers, rva, len)?;
             return Some(self.base + off as usize);
         }
         (u64::from(rva) + u64::from(len) <= u64::from(self.headers.size_of_image)).then_some(self.base + rva as usize)
+    }
+
+    /// The address of `len` bytes at `rva`, all of them in the module's
+    /// memory.
+    fn address(&self, rva: u32, len: u32) -> Option<usize> {
+        let at = self.start(rva, len)?;
+        (readable_len(self.allocation, at, len as usize) == len as usize).then_some(at)
     }
 
     fn tree(&self) -> res::Tree<'static> {
@@ -107,6 +150,13 @@ impl Module {
 
     fn tree_at(&self) -> usize {
         self.tree.as_ptr() as usize
+    }
+
+    /// The status of a lookup that could not read what it needed: past the
+    /// module's memory, an access violation (Windows reads it and faults);
+    /// else a directory that points outside itself.
+    fn read_error(&self) -> i32 {
+        if self.cut { STATUS_ACCESS_VIOLATION } else { STATUS_INVALID_IMAGE_FORMAT }
     }
 }
 
@@ -168,7 +218,7 @@ pub unsafe extern "system" fn LdrFindResource_U(module: usize, path: *const usiz
             0
         }
         Ok(Err(miss)) => miss_status(miss),
-        Err(_) => STATUS_INVALID_IMAGE_FORMAT,
+        Err(_) => m.read_error(),
     }
 }
 
@@ -197,19 +247,22 @@ pub unsafe extern "system" fn LdrFindResourceDirectory_U(module: usize, path: *c
     let ids = [names[0].as_id(), names[1].as_id()];
     match m.tree().find_table(&ids[..steps]) {
         Ok(Ok(_)) if level == 3 => STATUS_RESOURCE_LANG_NOT_FOUND,
+        // (The table is there to be read.)
+        Ok(Ok(at)) if m.tree().count(at).is_err() => m.read_error(),
         Ok(Ok(at)) => {
             // SAFETY: the caller's out pointer.
             unsafe { dir.write(m.tree_at() + at as usize) };
             0
         }
         Ok(Err(miss)) => miss_status(miss),
-        Err(_) => STATUS_INVALID_IMAGE_FORMAT,
+        Err(_) => m.read_error(),
     }
 }
 
 /// LdrAccessResource(module, data entry, out address, out size): where a
 /// resource's data is. The entry must lie in the module's resource
-/// directory (STATUS_INVALID_IMAGE_FORMAT otherwise, as on Windows).
+/// directory, and the data in the module's memory
+/// (STATUS_INVALID_IMAGE_FORMAT otherwise, as on Windows).
 ///
 /// # Safety
 /// `address` and `size` are NULL or writable.
@@ -226,10 +279,6 @@ pub unsafe extern "system" fn LdrAccessResource(module: usize, entry: usize, add
     }
     let Ok(d) = m.tree().data((entry - start) as u32) else { return STATUS_INVALID_IMAGE_FORMAT };
     let Some(at) = m.address(d.rva, d.size) else { return STATUS_INVALID_IMAGE_FORMAT };
-    // A file read as data may be shorter than its headers say.
-    if m.raw && !readable(at, d.size as usize) {
-        return STATUS_INVALID_IMAGE_FORMAT;
-    }
     // SAFETY: the caller's out pointers.
     unsafe {
         if !address.is_null() {
@@ -245,18 +294,20 @@ pub unsafe extern "system" fn LdrAccessResource(module: usize, entry: usize, add
 /// OpOS's own, for kernel32's enumerations: the address and size of
 /// `module`'s resource directory, checked as the lookups check it, so that
 /// the directories LdrFindResourceDirectory_U returns can be walked with
-/// bounds.
+/// bounds; and the status of a read past them (STATUS_ACCESS_VIOLATION
+/// when the directory runs past the module's memory).
 ///
 /// # Safety
-/// `address` and `size` are writable.
+/// `address`, `size` and `past` are writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn OpLdrResourceTree(module: usize, address: *mut usize, size: *mut usize) -> i32 {
+pub unsafe extern "system" fn OpLdrResourceTree(module: usize, address: *mut usize, size: *mut usize, past: *mut i32) -> i32 {
     match Module::open(module) {
         Ok(m) => {
             // SAFETY: the caller's out pointers.
             unsafe {
                 address.write(m.tree_at());
                 size.write(m.tree.len());
+                past.write(m.read_error());
             }
             0
         }

@@ -237,7 +237,10 @@ fn map_image(file: usize) -> Result<usize, i32> {
     if s < 0 { Err(s) } else { Ok(base | 2) }
 }
 
-/// The file's bytes in read-only memory: base | 1.
+/// The file's bytes in read-only memory: base | 1. As a view of the file
+/// on Windows, the memory ends with the page the file ends in (the rest of
+/// the reservation is never committed), so that ntdll's resource lookups,
+/// which read nothing past the module's memory, stop where Windows's do.
 fn read_file(file: usize) -> Result<usize, i32> {
     let mut len = 0i64;
     // SAFETY: valid pointer.
@@ -246,9 +249,17 @@ fn read_file(file: usize) -> Result<usize, i32> {
     }
     let mut base = 0usize;
     let mut size = len as usize;
-    // SAFETY: valid pointers. MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE.
-    let s = unsafe { nt::NtAllocateVirtualMemory(usize::MAX, &mut base, 0, &mut size, 0x3000, 0x04) };
+    // SAFETY: valid pointers. MEM_RESERVE, PAGE_READWRITE.
+    let s = unsafe { nt::NtAllocateVirtualMemory(usize::MAX, &mut base, 0, &mut size, 0x2000, 0x04) };
     if s < 0 {
+        return Err(s);
+    }
+    let mut size = len as usize;
+    // SAFETY: valid pointers; our own reservation. MEM_COMMIT,
+    // PAGE_READWRITE.
+    let s = unsafe { nt::NtAllocateVirtualMemory(usize::MAX, &mut base, 0, &mut size, 0x1000, 0x04) };
+    if s < 0 {
+        free_data(base, 1);
         return Err(s);
     }
     let mut done = 0usize;
