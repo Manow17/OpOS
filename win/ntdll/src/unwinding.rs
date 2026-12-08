@@ -125,7 +125,7 @@ unsafe fn walk(until: Until, target_ip: u64, record: *mut Record, cur: *mut Cont
             return Stop::Bad(ex::STATUS_BAD_STACK);
         }
         let at_target = match until {
-            Until::Frame(target) if frame > target => return Stop::Bad(ex::STATUS_INVALID_UNWIND_TARGET),
+            Until::Frame(target) if frame > target => return Stop::Bad(ex::STATUS_BAD_STACK),
             Until::Frame(target) => frame == target,
             Until::End => false,
         };
@@ -184,10 +184,11 @@ fn unwind_failed(code: u32) -> ! {
 /// `target_frame` is an exit unwind (EXCEPTION_EXIT_UNWIND): every frame is
 /// undone, and at the end of the stack, as on Windows, STATUS_BAD_FUNCTION_TABLE
 /// is raised (nothing is left to resume), which unwinds the frames once
-/// more if nothing takes it. A target frame the walk passes, or a frame
-/// outside the thread's stack, raises STATUS_INVALID_UNWIND_TARGET or
-/// STATUS_BAD_STACK. The history table is passed on to the handlers (an
-/// empty one if `history` is null).
+/// more if nothing takes it; so is a target frame above every frame of the
+/// stack. A target frame the walk passes (one that is not a frame), or a
+/// frame outside the thread's stack, raises STATUS_BAD_STACK (measured).
+/// These exceptions are noncontinuable. The history table is passed on to
+/// the handlers (an empty one if `history` is null).
 ///
 /// # Safety
 /// `record` is null or a valid record; `context` is a writable CONTEXT;
@@ -225,9 +226,9 @@ pub unsafe extern "system" fn RtlUnwindEx(target_frame: u64, target_ip: u64, rec
                 write_u64(context, cx::RIP, target_ip);
                 RtlRestoreContext(context, record)
             }
-            // Nothing is left to resume.
-            Stop::End if target_frame == 0 => unwind_failed(STATUS_BAD_FUNCTION_TABLE),
-            Stop::End => unwind_failed(ex::STATUS_INVALID_UNWIND_TARGET),
+            // Nothing is left to resume (also when the target frame was
+            // never met: Windows raises the same).
+            Stop::End => unwind_failed(STATUS_BAD_FUNCTION_TABLE),
             Stop::Bad(code) => unwind_failed(code),
         }
     }

@@ -10,6 +10,10 @@
    target: RtlUnwind to a target frame 8 bytes above a real one: the unwind
            passes it and raises STATUS_BAD_STACK (0xC0000028),
            noncontinuable.
+   beyond: RtlUnwind to a target frame above every frame (just below the
+           stack's base): the unwind reaches the end of the stack and
+           raises STATUS_BAD_FUNCTION_TABLE (0xC00000FF), as an exit
+           unwind does.
 
    The parent prints each child's exit code. Only codes and flags are
    printed, never addresses.
@@ -105,6 +109,14 @@ NOINLINE static void bad_target(void)
     printf("RtlUnwind returned\n");
 }
 
+static void beyond_stack(void)
+{
+    AddVectoredExceptionHandler(1, first_exception);
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    unwind_to((ULONG64)tib->StackBase - 8);
+    printf("RtlUnwind returned\n");
+}
+
 /* --------------------------------------------------------------- parent -- */
 
 static void run_child(const char *self, const char *name)
@@ -143,9 +155,14 @@ int main(int argc, char **argv)
         bad_target();
         return 1;
     }
+    if (argc > 1 && strcmp(argv[1], "beyond") == 0) {
+        beyond_stack();
+        return 1;
+    }
     char self[MAX_PATH];
     GetModuleFileNameA(NULL, self, MAX_PATH);
     run_child(self, "stack");
     run_child(self, "target");
+    run_child(self, "beyond");
     return 0;
 }
