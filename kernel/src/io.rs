@@ -85,11 +85,12 @@ impl FileIo {
         self.synchronous.store(synchronous, Ordering::Relaxed);
     }
 
-    /// Binds the file to `port` with `key`; a file is bound once
-    /// (STATUS_INVALID_PARAMETER after that, as on Windows).
+    /// Binds the file to `port` with `key`; a file is bound once, and only
+    /// one opened for asynchronous I/O (STATUS_INVALID_PARAMETER otherwise,
+    /// as on Windows).
     pub fn bind(&self, port: Arc<Port>, key: u64) -> Result<(), NtStatus> {
         let mut b = self.port.lock();
-        if b.is_some() {
+        if b.is_some() || self.is_synchronous() {
             return Err(INVALID_PARAMETER);
         }
         *b = Some((port, key));
@@ -184,7 +185,16 @@ impl Completion {
     /// completes it at once: `status`, except that a warning (a message
     /// longer than the buffer, say) on a file bound to a port is reported
     /// as STATUS_PENDING, as Windows does (the result is in the packet).
+    ///
+    /// An error the call returns at once queues no APC and no packet, as on
+    /// Windows; on a file opened for asynchronous I/O it does not even
+    /// write the status block or set the events (on a synchronous one it
+    /// does).
     pub fn finish(&self, space: Option<&crate::mm::aspace::AddressSpace>, status: NtStatus, info: u64, at_once: bool) -> NtStatus {
+        let failed = at_once && (status as u32) >> 30 == 3;
+        if failed && !self.synchronous {
+            return status;
+        }
         if !at_once && self.event.is_none() && self.apc.is_none() {
             if let Some((port, key, context)) = &self.port {
                 let rest = Deferred { process: self.process.clone(), iosb: self.iosb, file_event: self.set_file_event.then(|| self.file_event.clone()) };
@@ -201,13 +211,17 @@ impl Completion {
                 Some(s) => s.write_bytes(self.iosb, &block),
             };
         }
+        if failed {
+            self.set_events();
+            return status;
+        }
         self.finish_events(status, info, at_once);
         let warning = status < 0 && (status as u32) >> 30 == 2;
         if at_once && warning && self.port.is_some() { PENDING } else { status }
     }
 
-    /// The events, APC and packet of [`finish`](Self::finish).
-    fn finish_events(&self, status: NtStatus, info: u64, at_once: bool) {
+    /// The caller's event, or the file object's.
+    fn set_events(&self) {
         match &self.event {
             Some(e) => {
                 e.set();
@@ -220,6 +234,11 @@ impl Completion {
             }
             None => {}
         }
+    }
+
+    /// The events, APC and packet of [`finish`](Self::finish).
+    fn finish_events(&self, status: NtStatus, info: u64, at_once: bool) {
+        self.set_events();
         if let Some((routine, context)) = self.apc {
             if let Some(t) = self.thread.upgrade() {
                 // A thread that has ended gets no APC (as on Windows).

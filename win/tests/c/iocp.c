@@ -295,5 +295,13 @@ int main(void)
     call("post to a closed handle", PostQueuedCompletionStatus(dup, 7, 8, NULL));
     take("closed handle", dup, ov);
     call("CreateIoCompletionPort with an existing port and no file", CreateIoCompletionPort(INVALID_HANDLE_VALUE, (HANDLE)4, 0, 0) != NULL);
+
+    /* Only a handle opened for overlapped I/O can be bound to a port. */
+    HANDLE sync = CreateNamedPipeA(NAME, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE, 1, 64, 64, 0, NULL);
+    call("a pipe handle opened for synchronous I/O bound to a port", CreateIoCompletionPort(sync, NULL, 1, 0) != NULL);
+    CloseHandle(sync);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    call("NUL opened for synchronous I/O bound to a port", CreateIoCompletionPort(nul, NULL, 1, 0) != NULL);
+    CloseHandle(nul);
     return 0;
 }

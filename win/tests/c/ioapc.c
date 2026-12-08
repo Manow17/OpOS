@@ -3,7 +3,10 @@
    the order the I/O completed, at its next alertable wait; CancelIo
    cancels only the calling thread's I/O, CancelIoEx any thread's; a
    thread's I/O is cancelled when it ends (its routines never run); a
-   handle closing ends the I/O on it. */
+   handle closing ends the I/O on it. An error returned at once (a read at
+   the end of a file, or of NUL) is no completion: no routine runs; on a
+   handle opened for synchronous I/O the status block and the event are
+   written, on an asynchronous one neither. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -200,5 +203,44 @@ int main(void)
     call("WriteFileEx to the closed pipe", WriteFileEx(c, "x", 1, &ovs[2], routine));
     alertable("alertable", 0);
     CloseHandle(c);
+
+    /* Errors returned at once. */
+    const char *path = "opos-ioapc.tmp";
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    n = 0;
+    WriteFile(f, "0123456789", 10, &n, NULL);
+    memset(&ovs[0], 0, sizeof ovs[0]);
+    ovs[0].Offset = 100;
+    ovs[0].Internal = 0x1234;
+    call("ReadFileEx past the end of a file", ReadFileEx(f, bufs[0], 16, &ovs[0], routine));
+    printf("its status block: %#lx\n", (unsigned long)ovs[0].Internal);
+    alertable("alertable", 0);
+    CloseHandle(f);
+
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    memset(&ovs[1], 0, sizeof ovs[1]);
+    ovs[1].Internal = 0x1234;
+    call("ReadFileEx on NUL", ReadFileEx(nul, bufs[1], 16, &ovs[1], routine));
+    printf("its status block: %#lx\n", (unsigned long)ovs[1].Internal);
+    alertable("alertable", 0);
+    ResetEvent(ev);
+    memset(&ovs[1], 0, sizeof ovs[1]);
+    ovs[1].hEvent = ev;
+    n = 77;
+    call("ReadFile on NUL with an OVERLAPPED", ReadFile(nul, bufs[1], 16, &n, &ovs[1]));
+    printf("bytes %lu, status block %#lx, event %s\n", n, (unsigned long)ovs[1].Internal, WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 ? "set" : "not set");
+    CloseHandle(nul);
+    nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    ResetEvent(ev);
+    memset(&ovs[1], 0, sizeof ovs[1]);
+    ovs[1].hEvent = ev;
+    call("the same on NUL opened for overlapped I/O", ReadFile(nul, bufs[1], 16, &n, &ovs[1]));
+    printf("status block %#lx, event %s, handle %s\n", (unsigned long)ovs[1].Internal, WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 ? "set" : "not set",
+           WaitForSingleObject(nul, 0) == WAIT_OBJECT_0 ? "signaled" : "not signaled");
+    memset(&ovs[1], 0, sizeof ovs[1]);
+    call("ReadFileEx on it", ReadFileEx(nul, bufs[1], 16, &ovs[1], routine));
+    alertable("alertable", 0);
+    CloseHandle(nul);
+
     return 0;
 }

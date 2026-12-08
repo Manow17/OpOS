@@ -297,8 +297,8 @@ pub(super) fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), Nt
 
 /// The device a name stands for: the console (`CONIN$`, `CONOUT$`, and
 /// `CON`, which is the input side when opened only for reading) or the
-/// null device (`NUL`).
-fn device(name: &str, access: u32) -> Option<Object> {
+/// null device (`NUL`, opened for synchronous I/O if `synchronous`).
+fn device(name: &str, access: u32, synchronous: bool) -> Option<Object> {
     let dev = name.strip_prefix("\\??\\").or_else(|| name.strip_prefix("\\DosDevices\\"))?;
     let console = |input| Some(Object::Console(Arc::new(crate::wincon::Endpoint::new(crate::wincon::system(), input))));
     // GENERIC_WRITE or FILE_WRITE_DATA / FILE_APPEND_DATA.
@@ -310,7 +310,7 @@ fn device(name: &str, access: u32) -> Option<Object> {
     } else if dev.eq_ignore_ascii_case("CON") {
         console(!writes)
     } else if dev.eq_ignore_ascii_case("NUL") {
-        Some(Object::Null(Arc::new(crate::io::FileIo::new(true))))
+        Some(Object::Null(Arc::new(crate::io::FileIo::new(synchronous))))
     } else {
         None
     }
@@ -433,7 +433,7 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     if root == 0 {
         let pipe = match crate::npfs::pipe_name(&name) {
             Some(pipe) => Some(super::pipe::open(pipe, access, options)?),
-            None => device(&name, access),
+            None => device(&name, access, options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0),
         };
         if let Some(o) = pipe {
             let h = insert_handle_with(p, o, inherit)?;
