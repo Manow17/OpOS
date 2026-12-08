@@ -125,23 +125,25 @@ pub unsafe extern "C" fn __std_type_info_compare(a: *const u8, b: *const u8) -> 
 }
 
 /// `__std_type_info_hash`: FNV-1a over the decorated name (past the first
-/// character).
+/// character), its high half then folded into the low one, as the 64-bit
+/// vcruntime140 does (measured: `typeid(int).hash_code()` is
+/// af64054c2966377b, FNV-1a of "H" xor itself shifted right by 32).
 ///
 /// # Safety
 /// `data` is a `__std_type_info_data`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __std_type_info_hash(data: *const u8) -> usize {
-    let mut h: usize = 14_695_981_039_346_656_037;
+    let mut h: u64 = 14_695_981_039_346_656_037;
     // SAFETY: the caller's contract.
     unsafe {
         let mut c = data.add(9);
         while *c != 0 {
-            h ^= usize::from(*c);
+            h ^= u64::from(*c);
             h = h.wrapping_mul(1_099_511_628_211);
             c = c.add(1);
         }
     }
-    h
+    (h ^ (h >> 32)) as usize
 }
 
 /// The undecorated names made so far (a list through the first word of
