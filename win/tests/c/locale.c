@@ -149,6 +149,31 @@ static void numbers(void)
     printf("  wcstod %g +%d\n", wd, (int)(wend - L"6,25x"));
 }
 
+/* EOF and negative characters, through the functions (not the macros):
+   EOF has no class in either runtime; below it msvcrt reads the table
+   (the entries of 128-255), while the UCRT's is* functions give 0 and its
+   _isctype still reads the table. __iscsym looks at the low byte. */
+static void negative_classes(void)
+{
+    typedef int(__cdecl * is_t)(int);
+    HMODULE m = GetModuleHandleA(UCRT ? "ucrtbase.dll" : "msvcrt.dll");
+    is_t csym = (is_t)GetProcAddress(m, "__iscsym"), csymf = (is_t)GetProcAddress(m, "__iscsymf");
+    const char *loc[] = {"C", "English_United States.1252", "French_France.850"};
+    for (int t = 0; t < 3; t++) {
+        setlocale(LC_ALL, loc[t]);
+        const unsigned short *p = __pctype_func();
+        printf("%s EOF: _pctype %X isalpha %X islower %X isupper %X isspace %X isalnum %X isprint %X isgraph %X _isctype %X toupper %X\n", loc[t],
+               p[-1], (isalpha)(EOF), (islower)(EOF), (isupper)(EOF), (isspace)(EOF), (isalnum)(EOF), (isprint)(EOF), (isgraph)(EOF),
+               _isctype(EOF, 0x1FF), (toupper)(EOF));
+        printf("  isalpha(-23) %X isupper(-55) %X islower(-2) %X isspace(-96) %X isdigit(-78) %X ispunct(-85) %X iscntrl(-127) %X", (isalpha)(-23),
+               (isupper)(-55), (islower)(-2), (isspace)(-96), (isdigit)(-78), (ispunct)(-85), (iscntrl)(-127));
+        printf(" __iscsym %X %X %X __iscsymf %X %X %X\n", csym(-1), csym(-23), csym(0x161), csymf(-1), csymf(-23), csymf(-2));
+        if (t > 0)
+            printf("  _isctype(-23) %X _isctype(-96) %X\n", _isctype(-23, 0x1FF), _isctype(-96, 0x1FF));
+    }
+    setlocale(LC_ALL, "C");
+}
+
 #ifdef _MSC_VER
 /* The _s conversions report a buffer too small as an invalid parameter;
    MinGW's start-up code installs a handler that returns, this does the
@@ -431,6 +456,7 @@ int main(void)
         _free_locale(num);
         _free_locale(NULL);
     }
+    negative_classes();
     printf("end: \"%s\"\n", setlocale(LC_ALL, NULL));
     return 0;
 }

@@ -12,9 +12,11 @@
 //! case maps are each character's other case, where the code page has it
 //! (`toupper(0xFF)` is 0x9F, Ÿ, in 1252).
 //!
-//! Signed characters (-128..-1) index the entries of 128-255, except that
-//! EOF has no class in the UCRT (msvcrt gives it those of 0xFF). Values
-//! above 255 have no class (msvcrt reads past its table there).
+//! Signed characters (-128..-2) index the entries of 128-255 in the table
+//! and for `_isctype`; EOF has no class. msvcrt's `is*` functions read the
+//! table there too, the UCRT's give no class to anything outside -1..=255.
+//! Values above 255 have no class (msvcrt reads past its table there).
+//! `__iscsym` looks at the low byte only.
 //!
 //! The wide functions classify by Unicode in every locale, with the
 //! runtimes' own table below U+0100 (the two differ at U+0085, U+00A0 and
@@ -82,6 +84,12 @@ pub fn bits(c: i32) -> u16 {
     locale::current().bits(c)
 }
 
+/// The class bits of `c` as the `is*` functions of the running runtime see
+/// them in locale `l`.
+fn is_bits(l: &locale::Locale, c: i32) -> u16 {
+    if c < -1 && state::ucrt() { 0 } else { l.bits(c) }
+}
+
 /// The class bits of a wide character (locale-independent).
 pub fn wbits(c: u32) -> u16 {
     let Ok(c) = u16::try_from(c) else { return 0 };
@@ -114,11 +122,11 @@ macro_rules! is {
     ($($name:ident $lname:ident $wname:ident $wlname:ident = $mask:expr;)*) => {$(
         #[unsafe(no_mangle)]
         pub extern "C" fn $name(c: i32) -> i32 {
-            i32::from(bits(c) & ($mask))
+            i32::from(is_bits(locale::current(), c) & ($mask))
         }
         #[unsafe(no_mangle)]
         pub extern "C" fn $lname(c: i32, l: *const LocaleT) -> i32 {
-            i32::from(locale::of(l).bits(c) & ($mask))
+            i32::from(is_bits(locale::of(l), c) & ($mask))
         }
         #[unsafe(no_mangle)]
         pub extern "C" fn $wname(c: u16) -> i32 {
@@ -147,7 +155,7 @@ is! {
 
 fn blank(l: &locale::Locale, c: i32) -> i32 {
     // The C table gives _BLANK to the space only; the tab is blank too.
-    if c == 9 { BLANK.into() } else { i32::from(l.bits(c) & BLANK) }
+    if c == 9 { BLANK.into() } else { i32::from(is_bits(l, c) & BLANK) }
 }
 
 #[unsafe(no_mangle)]
@@ -196,14 +204,17 @@ pub extern "C" fn iswascii(c: u16) -> i32 {
     i32::from(c < 0x80)
 }
 
+/// The low byte only (`__iscsym(EOF)` is that of 0xFF).
 #[unsafe(no_mangle)]
 pub extern "C" fn __iscsym(c: i32) -> i32 {
-    i32::from(c == i32::from(b'_') || bits(c) & (ALPHA | DIGIT) != 0)
+    let b = i32::from(c as u8);
+    i32::from(b == i32::from(b'_') || bits(b) & (ALPHA | DIGIT) != 0)
 }
 
+/// `isalpha(c)` or `_`.
 #[unsafe(no_mangle)]
 pub extern "C" fn __iscsymf(c: i32) -> i32 {
-    i32::from(c == i32::from(b'_') || bits(c) & ALPHA != 0)
+    i32::from(c == i32::from(b'_') || is_bits(locale::current(), c) & ALPHA != 0)
 }
 
 #[unsafe(no_mangle)]
@@ -228,7 +239,10 @@ pub fn lower(c: i32) -> i32 {
 /// `toupper`/`tolower` in locale `l`.
 fn case(l: &locale::Locale, c: i32, to_upper: bool) -> i32 {
     if l.is_c_ctype() {
-        if (-1..=255).contains(&c) || !locale::CHANGED.load(core::sync::atomic::Ordering::Relaxed) || (c > 255 && !state::ucrt()) {
+        let ucrt = state::ucrt();
+        // msvcrt maps EOF too (toupper(EOF) is 0x9F with code page 1252).
+        let plain = (0..=255).contains(&c) || (c == -1 && ucrt) || (c > 255 && !ucrt);
+        if plain || !locale::CHANGED.load(core::sync::atomic::Ordering::Relaxed) {
             return if to_upper { upper(c) } else { lower(c) };
         }
         // The low byte, by the ANSI code page's case map.

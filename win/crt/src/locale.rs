@@ -117,7 +117,6 @@ fn nul16(s: &str) -> Vec<u16> {
 
 impl Locale {
     fn build(cats: [Cat; 6]) -> Box<Locale> {
-        let ucrt = state::ucrt();
         let ct = &cats[LC_CTYPE as usize];
         let mut pctype = [0u16; 384];
         let (mut upper, mut lower) = ([0u8; 256], [0u8; 256]);
@@ -129,13 +128,10 @@ impl Locale {
         if ct.info.is_some() {
             let t = rl::ctype_table(ct.cp);
             pctype[128..].copy_from_slice(&t);
-            // Signed characters: the entries of 128-255 again (msvcrt also
-            // for -1, EOF).
-            for c in 0..128 {
+            // Signed characters: the entries of 128-255 again, except EOF
+            // (-1), which has no class in either runtime.
+            for c in 0..127 {
                 pctype[c] = t[c + 128];
-            }
-            if ucrt {
-                pctype[127] = 0;
             }
             upper = rl::case_map(ct.cp, true);
             lower = rl::case_map(ct.cp, false);
@@ -313,7 +309,8 @@ pub static __lc_collate_cp: AtomicI32 = AtomicI32::new(0);
 
 /// Set once a category was set to anything but "C": both runtimes then
 /// take a slower path in `toupper` and `tolower` that maps values outside
-/// -1..=255 by the ANSI code page even in the C locale.
+/// 0..=255 by the ANSI code page even in the C locale (the UCRT leaves EOF
+/// alone).
 pub static CHANGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn publish(l: Box<Locale>) -> &'static Locale {
