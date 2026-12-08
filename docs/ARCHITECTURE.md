@@ -1323,10 +1323,12 @@ comparator calls). Numbers:
 
 `cargo test --release -p opos-rtl` (not part of `cargo xtask test`) runs
 the Windows layer's algorithm tests on the host, many of them differential
-against the real Windows DLLs: printf, strtod/strtof, the math library,
-qsort/bsearch, argv splitting, code pages, the NTSTATUS-to-Win32 table,
-path rules, the heap allocator (model and stress tests) and the x64
-unwinder.
+against the real Windows DLLs: printf, scanf (every option set of both
+runtimes), strtod/strtof, the math library, qsort/bsearch, argv
+splitting, code pages, sort keys (`LCMapStringEx`/`CompareStringEx`),
+`setlocale` names, `localeconv` and character tables, resource
+directories and version information, the NTSTATUS-to-Win32 table, path
+rules, the heap allocator (model and stress tests) and the x64 unwinder.
 
 Then it runs QEMU sessions on the release ISO:
 
@@ -1353,8 +1355,10 @@ Then it runs QEMU sessions on the release ISO:
    never flushed must survive a `reboot`.
 5. **Windows C programs** (`win/tests/c`, also alone with `cargo xtask
    ctest`). Each program is compiled with every toolchain found on the host:
-   MSVC `/MT` and `/MD` (Visual Studio 2022 Build Tools) and MinGW-w64 with
-   the MSVCRT and UCRT runtimes (WinLibs). Each build runs on the Windows
+   MSVC `/MT` and `/MD` (Visual Studio 2022 Build Tools; C++ programs also
+   `/MD /d2FH4-`, the older exception tables) and MinGW-w64 with the MSVCRT
+   and UCRT runtimes (WinLibs; C++ programs with `g++ -static`). A program
+   may carry an `.rc` file (compiled with rc.exe or windres). Each build runs on the Windows
    host to record its stdout, stderr and exit code; then the binaries go on
    an OpFS test disk, OpOS boots with it, the shell starts the runner
    (`win/runner`, which uses `CreateProcessW` with inherited file handles,

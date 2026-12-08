@@ -5,23 +5,27 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 4 (Windows base) is complete, except C++
-> exceptions in programs that use the system's C++ runtime (MSVC `/MD`).**
+> **Current state: Phase 4 (Windows base) is complete.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe
 > and virtio disks, its own journaling file system (OpFS) and FAT, and it
 > installs itself to a disk and boots from it. It runs unmodified Windows
 > console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
-> `advapi32`, `msvcrt`, `ucrtbase` and `vcruntime140` load them and their
-> DLLs, and 44 C and C++ test programs, each built up to four ways, print
-> byte for byte what they print on Windows. It has a registry with Windows-format
-> hive files, synchronisation objects, pipes, `CreateProcess`, console input
-> and structured exception handling (`__try`/`__except`/`__finally`,
-> vectored handlers, faults such as access violations) and C++ exceptions
-> (`try`/`catch`, destructors while unwinding) in MSVC `/MT` and MinGW
-> `-static` programs.
-> **Not yet:** C++ exceptions in MSVC `/MD` programs (a `throw` ends the
-> program), GUI programs, a desktop, networking, sound.
+> `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`, `vcruntime140_1`,
+> `version` and a `user32` with string resources load them and their
+> DLLs, and 65 C and C++ test programs, each built up to five ways,
+> print byte for byte what they print on Windows. It has a registry with
+> Windows-format hive files, synchronisation objects, threads with APCs
+> and suspension, the Windows thread pool, anonymous and named pipes,
+> overlapped I/O with completion routines and completion ports, shared
+> memory and files mapped into memory, `CreateProcess`, console input,
+> resources and version information, the C runtimes' stdio, `scanf`, C99
+> math and eleven locales, structured exception handling
+> (`__try`/`__except`/`__finally`, vectored handlers, faults such as
+> access violations) and C++ exceptions (`try`/`catch`, destructors while
+> unwinding, `std::exception_ptr`, exceptions across threads and
+> `std::async`) in MSVC `/MT` and `/MD` and MinGW `-static` programs.
+> **Not yet:** GUI programs, a desktop, networking, sound.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.
@@ -58,7 +62,8 @@ The last step of `cargo xtask test` (or alone: `cargo xtask ctest`, about a
 minute) compiles the C programs in `win/tests/c` with every toolchain it
 finds, runs each build on Windows to record what it prints, runs the same
 binaries in OpOS, and compares stdout, stderr and exit code byte for byte.
-For the full comparison (four builds of each program) the host needs:
+For the full comparison (four builds of each program, five of the C++
+programs with MSVC's older exception tables) the host needs:
 
 * **Visual Studio 2022 Build Tools** with the C++ workload (MSVC `/MT` and
   `/MD` builds, and the loader tests' helper DLLs), at its default path, or
@@ -112,7 +117,7 @@ but booting from USB and on real hardware has **not been tested yet**.
 | `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2), `fs/` (volumes, files, installer), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
 | `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
-| `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime`), the shared ABI (`abi`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
+| `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, `user32`, `version`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime` for `vcruntime140`, `vcruntime1` for `vcruntime140_1`), the shared ABI (`abi`), what the system DLLs need from the compiler's side (`dllmem`, `dllrt`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
 | `user/` | User-mode runtime of the boot programs and the boot programs `hello`, `utest`, `crash`, `spin`, `ftest` |
 | `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU, checks disk images after power cuts, builds and compares the Windows C programs |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), screenshots |

@@ -44,8 +44,9 @@ process, and regression tests for every finding of the security review.
 *Deferred to Phase 4 (where they are needed):* sections and shared memory,
 DLLs and imports, structured exception handling (SEH), cross-process
 memory access. A page file needs storage (Phase 3) first. (Phase 4 added
-image sections, DLLs and imports and the kernel side of SEH; shared memory,
-cross-process memory access and a page file are still to come.)
+image sections, DLLs and imports, the kernel side of SEH, and shared memory
+with files mapped into memory; cross-process memory access and a page file
+are still to come.)
 
 ## Phase 3: storage (done)
 
