@@ -26,6 +26,11 @@ pub fn push(byte: u8) {
     READERS.wake_one();
 }
 
+/// Takes a byte if one is waiting (for the self-tests).
+pub fn try_read_byte() -> Option<u8> {
+    BUFFER.lock().pop_front()
+}
+
 /// Blocks until a byte is available.
 pub fn read_byte() -> u8 {
     loop {

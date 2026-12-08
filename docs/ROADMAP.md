@@ -202,6 +202,12 @@ tests of Phase 4 are.
    *Exit:* injected keys, moves, clicks and wheel turns arrive in order
    with the right values (kernel test); the cursor follows injected moves
    (screenshots); input-to-present latency reported.
+   *(done)* Until the raw input thread of piece 5, the compositor reads
+   the queue itself (`OpReadInput`, only for the display's owner) and
+   presents pointer moves as they arrive instead of at the next frame
+   tick; keys go to the raw input queue alone while a compositor owns
+   the display. The pointer moves one pixel per count (no acceleration
+   curve yet).
 3. **Windows and messages.** The kernel half of the window manager
    (win32k's role): window classes, window objects with global HWNDs,
    parents, owners and styles, per-thread message queues, posted and sent

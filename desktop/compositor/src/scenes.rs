@@ -12,16 +12,32 @@
 //!   only, one per frame;
 //! * `damage-full`: that final state drawn whole (must equal `damage`);
 //! * `animation`: the last frame of the frame-time test, 120 frames of a
-//!   moving window, a fading glass panel and a growing progress bar.
+//!   moving window, a fading glass panel and a growing progress bar;
+//! * `cursor-start`, `cursor-moved`, `cursor-corner`, `cursor-edge`,
+//!   `cursor-press`: the pointer on a flat background, moved by input the
+//!   harness injects into QEMU's PS/2 mouse (the compositor asks for each
+//!   step with an `OPOS-INJECT <spec>` line and waits for its events):
+//!   at the centre, after three moves, pushed into the top-left corner and
+//!   the bottom-right edge (where it stays on the screen), and pressing a
+//!   button that lights up while the left button is down. The shot lines
+//!   say where the hot spot is (`cursor=x,y`), which rectangle holds
+//!   something other than the background (`exclude=`) and whether the
+//!   cursor must be the only other thing on the screen (`bbox`).
 //!
-//! All motion is computed from the frame's index, never from time, so
-//! every screenshot is the same on every run.
+//! After the shots the compositor checks wheel turns and keys, then
+//! measures input-to-present latency over 30 injected moves.
+//!
+//! All motion is computed from the frame's index or the injected input,
+//! never from time, so every screenshot is the same on every run.
 
 use crate::display::Display;
+use crate::pointer::Pointer;
 use crate::{say, sys};
+use core::fmt;
 use alloc::vec::Vec;
 use opos_gfx::pixel::premultiply;
 use opos_gfx::{Content, Image, Rect, Scene};
+use opos_winabi::gui::{self as abi, InputEvent};
 
 const BACKGROUND: u32 = 0xFF0B_0F17;
 const BODY: u32 = 0xFF1E_2430;
@@ -31,6 +47,11 @@ const ACCENT: u32 = 0xFF4C_8DFF;
 const PINK: u32 = 0xFFF7_7AA2;
 /// Frames of the frame-time test.
 pub const FRAMES: u32 = 120;
+/// Background of the cursor scenes: one flat colour, so that the harness
+/// can find the cursor in a screenshot.
+const CURSOR_BG: u32 = 0xFF14_1A24;
+/// Injected moves of the input-latency test.
+const LATENCY_MOVES: u32 = 30;
 
 /// A vertical gradient from `top` to `bottom` (opaque colours).
 fn gradient(w: u32, h: u32, top: u32, bottom: u32) -> Image {
@@ -193,21 +214,218 @@ pub fn run_tests() -> u32 {
     }
     shot("damage-full");
 
-    failures += animation(&mut d, FRAMES, true);
+    failures += animation(&mut d, FRAMES, true, false);
     shot("animation");
+    failures += cursor_tests(&mut d);
     say!("OPOS-GUI-DONE failures={failures}");
     failures
 }
 
-/// `opcomp` alone: the animation for ten seconds.
+/// `opcomp` alone: the animation for ten seconds, with the pointer.
 pub fn demo() -> u32 {
     match Display::acquire() {
-        Ok(mut d) => animation(&mut d, 600, false),
+        Ok(mut d) => {
+            say!("opcomp: move the mouse; Esc ends the demo");
+            animation(&mut d, 600, false, true)
+        }
         Err(s) => {
             say!("opcomp: cannot own the display: {:#010x}", s as u32);
             1
         }
     }
+}
+
+/// What the injected events of a step added up to.
+#[derive(Default)]
+struct Got {
+    dx: i32,
+    dy: i32,
+    transitions: u16,
+    wheel: i32,
+    /// (scan code, flags) of each key event.
+    keys: Vec<(u16, u16)>,
+}
+
+/// The cursor scenes: the pointer over a flat background and a button.
+struct Cursor<'a> {
+    d: &'a mut Display,
+    s: Scene,
+    p: Pointer,
+    button: u32,
+    button_rect: Rect,
+    pressed: bool,
+    /// Where the hot spot must be after the moves injected so far.
+    model: (i32, i32),
+    failures: u32,
+    /// (event time, read returned, present done) of each event, for the
+    /// latency test.
+    times: Vec<(u64, u64, u64)>,
+}
+
+impl Cursor<'_> {
+    /// Asks the harness to inject `spec` and handles input until `done`
+    /// says the step's events have all come (10 s at most). Moves are
+    /// drawn and presented as soon as they arrive.
+    fn inject(&mut self, spec: fmt::Arguments, done: impl Fn(&Got) -> bool) -> Got {
+        say!("OPOS-INJECT {spec}");
+        let mut got = Got::default();
+        let freq = sys::frequency();
+        let end = sys::now() + 10 * freq;
+        let mut buf = [InputEvent::default(); 16];
+        while !done(&got) {
+            let now = sys::now();
+            if now >= end {
+                say!("opcomp: FAILED: {spec}: the events did not come (got dx={} dy={} transitions={:#x} wheel={} keys={:?})", got.dx, got.dy, got.transitions, got.wheel, got.keys);
+                self.failures += 1;
+                return got;
+            }
+            let wait = ((u128::from(end - now) * 10_000_000) / u128::from(freq)) as i64;
+            let (_, n) = self.d.read_input(&mut buf, Some(-wait.max(1)));
+            let woke = sys::now();
+            let mut changed = false;
+            for e in &buf[..n] {
+                if e.kind == abi::INPUT_KEYBOARD {
+                    got.keys.push((e.code, e.flags));
+                    continue;
+                }
+                got.dx += e.x;
+                got.dy += e.y;
+                got.transitions |= e.code;
+                got.wheel += i32::from(e.wheel);
+                changed |= self.p.apply(&mut self.s, e);
+                if e.code & abi::MOUSE_LEFT_DOWN != 0 && self.button_rect.contains_point(self.p.x, self.p.y) {
+                    self.s.set_content(self.button, Content::Solid(ACCENT));
+                    self.pressed = true;
+                    changed = true;
+                }
+                if e.code & abi::MOUSE_LEFT_UP != 0 && self.pressed {
+                    self.s.set_content(self.button, Content::Solid(BODY));
+                    self.pressed = false;
+                    changed = true;
+                }
+            }
+            if changed {
+                let g = self.s.compose(&mut self.d.target());
+                self.d.present_now(&g);
+            }
+            let presented = sys::now();
+            for e in &buf[..n] {
+                self.times.push((e.time, woke, presented));
+            }
+        }
+        got
+    }
+
+    /// Injects a relative move and checks where the hot spot ends up.
+    fn move_by(&mut self, dx: i32, dy: i32) {
+        self.inject(format_args!("rel:{dx}:{dy}"), |g| (g.dx, g.dy) == (dx, dy));
+        let b = self.s.bounds();
+        self.model = ((self.model.0 + dx).clamp(0, b.x1 - 1), (self.model.1 + dy).clamp(0, b.y1 - 1));
+        if (self.p.x, self.p.y) != self.model {
+            say!("opcomp: FAILED: after rel:{dx}:{dy} the hot spot is at ({},{}), expected {:?}", self.p.x, self.p.y, self.model);
+            self.failures += 1;
+        }
+    }
+
+    fn shot(&self, name: &str, bbox: bool) {
+        let r = self.button_rect;
+        say!(
+            "OPOS-GUI-SHOT {name} cursor={},{} exclude={},{},{},{}{}",
+            self.p.x,
+            self.p.y,
+            r.x0,
+            r.y0,
+            r.x1,
+            r.y1,
+            if bbox { " bbox" } else { "" }
+        );
+        sys::read_line();
+    }
+}
+
+/// The cursor scenes, then wheel turns and keys, then input-to-present
+/// latency.
+fn cursor_tests(d: &mut Display) -> u32 {
+    let (w, h) = (d.width() as i32, d.height() as i32);
+    let mut s = Scene::new(w as u32, h as u32, CURSOR_BG);
+    let button_rect = Rect::new(w / 2 + 200, h / 2 + 100, 200, 120);
+    let button = s.add(button_rect, Content::Solid(BODY), 255, 12);
+    let p = Pointer::new(&mut s, w / 2, h / 2);
+    // Input from before the scene is not part of it.
+    let mut buf = [InputEvent::default(); 16];
+    while d.read_input(&mut buf, Some(0)).1 > 0 {}
+    d.wait_frame();
+    let g = s.compose_full(&mut d.target());
+    d.present(&g);
+    let model = (p.x, p.y);
+    let mut c = Cursor { d, s, p, button, button_rect, pressed: false, model, failures: 0, times: Vec::new() };
+    c.shot("cursor-start", true);
+    for (dx, dy) in [(120, -80), (-35, 60), (200, 0)] {
+        c.move_by(dx, dy);
+    }
+    c.shot("cursor-moved", true);
+    for _ in 0..4 {
+        c.move_by(-300, -300);
+    }
+    c.shot("cursor-corner", true);
+    for _ in 0..5 {
+        c.move_by(300, 200);
+    }
+    c.shot("cursor-edge", true);
+    // Onto the button, which lights up while the left button is down.
+    let target = (button_rect.x0 + 99, button_rect.y0 + 59);
+    let (dx, dy) = (target.0 - c.p.x, target.1 - c.p.y);
+    c.move_by(dx / 2, dy / 2);
+    c.move_by(dx - dx / 2, dy - dy / 2);
+    c.inject(format_args!("btn:left:down"), |g| g.transitions == abi::MOUSE_LEFT_DOWN);
+    if !c.pressed || c.p.buttons != abi::BUTTON_LEFT {
+        say!("opcomp: FAILED: the left button did not press the button (buttons {:#x})", c.p.buttons);
+        c.failures += 1;
+    }
+    c.shot("cursor-press", false);
+    c.inject(format_args!("btn:left:up"), |g| g.transitions == abi::MOUSE_LEFT_UP);
+    if c.pressed || c.p.buttons != 0 {
+        say!("opcomp: FAILED: the left button stayed down");
+        c.failures += 1;
+    }
+    // Wheel turns and keys reach the compositor too.
+    let g = c.inject(format_args!("wheel:up:2"), |g| g.wheel >= 240);
+    let g2 = c.inject(format_args!("wheel:down"), |g| g.wheel <= -120);
+    if (g.wheel, g.transitions, g2.wheel) != (240, abi::MOUSE_WHEEL, -120) {
+        say!("opcomp: FAILED: wheel {} ({:#x}) and {} instead of 240 and -120", g.wheel, g.transitions, g2.wheel);
+        c.failures += 1;
+    }
+    let k = c.inject(format_args!("key:esc"), |g| g.keys.len() >= 2);
+    if k.keys != [(1, 0), (1, abi::KEY_BREAK)] {
+        say!("opcomp: FAILED: Esc arrived as {:?}", k.keys);
+        c.failures += 1;
+    }
+
+    // Input-to-present latency: one small move at a time, each presented
+    // as soon as it arrives.
+    c.times.clear();
+    for i in 0..LATENCY_MOVES {
+        let sign = if i % 2 == 0 { 1 } else { -1 };
+        c.move_by(3 * sign, 2 * sign);
+    }
+    let us = |a: u64, b: u64| sys::us(b.saturating_sub(a));
+    let total: Vec<u64> = c.times.iter().map(|t| us(t.0, t.2)).collect();
+    let wake: Vec<u64> = c.times.iter().map(|t| us(t.0, t.1)).collect();
+    let draw: Vec<u64> = c.times.iter().map(|t| us(t.1, t.2)).collect();
+    if total.len() != LATENCY_MOVES as usize {
+        say!("opcomp: FAILED: {} events for {} moves", total.len(), LATENCY_MOVES);
+        c.failures += 1;
+    }
+    say!(
+        "OPOS-METRIC gui_input_latency events={} us_avg={} us_p50={} us_max={} wake_us_avg={} draw_us_avg={}",
+        total.len(),
+        avg(&total),
+        pct(&total, 50),
+        pct(&total, 100),
+        avg(&wake),
+        avg(&draw)
+    );
+    c.failures
 }
 
 fn avg(v: &[u64]) -> u64 {
@@ -221,8 +439,10 @@ fn pct(v: &[u64], p: usize) -> u64 {
 }
 
 /// The frame-time test: `frames` frames, each waiting for its tick, then
-/// composing the damage and presenting it. Prints OPOS-METRIC lines.
-fn animation(d: &mut Display, frames: u32, report: bool) -> u32 {
+/// composing the damage and presenting it. Prints OPOS-METRIC lines. With
+/// `pointer`, the cursor follows the mouse between the ticks and Esc
+/// ends the animation.
+fn animation(d: &mut Display, frames: u32, report: bool, pointer: bool) -> u32 {
     let (w, h) = (d.width(), d.height());
     let mut s = Scene::new(w, h, BACKGROUND);
     s.add(Rect::new(0, 0, w as i32, h as i32), Content::Image(gradient(w, h, 0xFF1B_2333, 0xFF0B_0F17)), 255, 0);
@@ -233,6 +453,8 @@ fn animation(d: &mut Display, frames: u32, report: bool) -> u32 {
     let mut track = Image::new(400, 12, 0xFF2A_3242);
     track.opaque = true;
     let bar = s.add(Rect::new(w as i32 / 2 - 200, h as i32 - 130, 400, 12), Content::Image(track), 255, 6);
+    let mut p = pointer.then(|| Pointer::new(&mut s, w as i32 / 2, h as i32 / 2));
+    let mut events = [InputEvent::default(); 16];
 
     d.wait_frame();
     let g = s.compose(&mut d.target());
@@ -247,6 +469,26 @@ fn animation(d: &mut Display, frames: u32, report: bool) -> u32 {
     let (mut first_start, mut last_start) = (0, 0);
     let span = (w - 420).max(1);
     for i in 0..frames {
+        // Until the tick: the pointer moves as soon as the mouse does.
+        while let Some(p) = p.as_mut() {
+            let (now, next) = (sys::now(), d.next_frame_start());
+            if now >= next {
+                break;
+            }
+            let wait = ((u128::from(next - now) * 10_000_000) / u128::from(sys::frequency())) as i64;
+            let (_, n) = d.read_input(&mut events, Some(-wait.max(1)));
+            let mut moved = false;
+            for e in &events[..n] {
+                if e.kind == abi::INPUT_KEYBOARD && e.code == 1 && e.flags & abi::KEY_BREAK == 0 {
+                    return 0;
+                }
+                moved |= p.apply(&mut s, e);
+            }
+            if moved {
+                let g = s.compose(&mut d.target());
+                d.present_now(&g);
+            }
+        }
         let f = d.wait_frame();
         if i == 0 {
             first_start = f.start;

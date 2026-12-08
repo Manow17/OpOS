@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 usage: cargo xtask <command> [options]
@@ -341,39 +341,74 @@ fn test() -> Result<(), String> {
 
 /// The in-kernel self-tests on the shipped image, with a blank disk on
 /// each kind of controller; adds the result and metrics to `report`.
+///
+/// QEMU runs with a QMP socket: the input test asks for keys, moves,
+/// clicks and wheel turns with `OPOS-INJECT <spec>` lines, which the
+/// harness injects into the PS/2 devices with `input-send-event`.
 fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
     step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks)"));
     let disks = test_disks(dir, "test")?;
+    let port = qemu::free_port()?;
     let cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
         disks: disks.clone(),
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.expect_cpus={TEST_CPUS} opos.expect_disks={}", disks.len())),
+        cmdline: Some(format!("opos.test opos.inject opos.expect_cpus={TEST_CPUS} opos.expect_disks={}", disks.len())),
         debug_exit: true,
         monitor_port: None,
-        qmp_port: None,
+        qmp_port: Some(port),
         vars: dir.join("test-vars.fd"),
     })?;
     let mut s = qemu::Session::start(cmd, None, true)?;
-    let result = s.wait_for(|l| l.contains("OPOS-TEST-RESULT"), secs(300));
+    let mut problems = Vec::new();
+    let mut injected = 0;
+    let result = match qemu::Qmp::connect(port) {
+        Ok(mut qmp) => {
+            let end = Instant::now() + secs(300);
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                let line = s.wait_for(|l| l.contains("OPOS-TEST-RESULT") || l.contains("OPOS-INJECT "), left);
+                match line {
+                    Some(l) if !l.contains("OPOS-TEST-RESULT") => {
+                        let spec = l.split_once("OPOS-INJECT ").map_or("", |x| x.1.trim());
+                        match qmp.inject(spec) {
+                            Ok(()) => injected += 1,
+                            Err(e) => problems.push(format!("injecting {spec:?}: {e}")),
+                        }
+                    }
+                    other => break other,
+                }
+            }
+        }
+        Err(e) => {
+            problems.push(e);
+            None
+        }
+    };
     let status = s.wait_exit(secs(15));
     let (lines, stderr) = s.finish();
     write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
     let Some(result) = result else {
-        return Err(format!("the self-tests did not finish (log: {})", dir.join("test-serial.log").display()));
+        return Err(format!("the self-tests did not finish (log: {}) {}", dir.join("test-serial.log").display(), problems.join("; ")));
     };
     let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
     let code = status.and_then(|s| s.code());
-    if fail != 0 || pass == 0 || code != Some(33) {
+    if fail != 0 || pass == 0 || code != Some(33) || !problems.is_empty() {
         if !stderr.trim().is_empty() {
             eprintln!("qemu stderr:\n{}", stderr.trim());
         }
-        return Err(format!("kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33)"));
+        return Err(format!(
+            "kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33){}",
+            problems.iter().map(|p| format!("\n  {p}")).collect::<String>()
+        ));
     }
-    report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed\n"));
+    if injected == 0 {
+        return Err("the kernel's input test asked for no input to inject".into());
+    }
+    report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed ({injected} input injections)\n"));
     // Metrics come from the kernel and from user programs ("[name:pid] ...").
     for l in &lines {
         if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {

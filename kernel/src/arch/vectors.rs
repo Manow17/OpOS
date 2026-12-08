@@ -9,5 +9,6 @@ pub const RESCHEDULE: u8 = 0x31;
 pub const TLB_SHOOTDOWN: u8 = 0x32;
 pub const KEYBOARD: u8 = 0x40;
 pub const SERIAL: u8 = 0x41;
+pub const MOUSE: u8 = 0x42;
 pub const APIC_ERROR: u8 = 0xFE;
 pub const SPURIOUS: u8 = 0xFF;

@@ -1,10 +1,21 @@
-//! PS/2 keyboard on the i8042 controller (scan code set 1, as translated by
-//! the controller), US layout.
+//! The i8042 PS/2 controller: the keyboard (scan code set 1, as the
+//! controller translates it) and the mouse on its auxiliary port (IRQ 12),
+//! with the IntelliMouse wheel extension (device ID 3, four-byte packets).
+//!
+//! Every key and every mouse packet becomes an event of the raw input
+//! queue (`gui::input`): keys as make and break codes with their E0/E1
+//! prefixes, packets as relative motion (positive down, as the screen
+//! counts), button transitions and wheel turns. Keys also become
+//! characters (US layout) for the kernel shell's input stream, except while
+//! a compositor owns the display: then it reads them from the raw input
+//! queue, and the shell gets the keyboard back with the screen.
 
+use crate::arch::cpu;
 use crate::arch::port::{inb, outb};
-use crate::input;
 use crate::sync::SpinLock;
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::{gui, input, time};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use opos_winabi::gui as abi;
 
 const DATA: u16 = 0x60;
 const STATUS: u16 = 0x64;
@@ -13,8 +24,24 @@ const STATUS_OUTPUT_FULL: u8 = 1 << 0;
 const STATUS_INPUT_FULL: u8 = 1 << 1;
 const STATUS_AUX_DATA: u8 = 1 << 5;
 
+/// Controller configuration bits.
+const CONFIG_KEYBOARD_IRQ: u8 = 0x01;
+const CONFIG_AUX_IRQ: u8 = 0x02;
+const CONFIG_KEYBOARD_CLOCK_OFF: u8 = 0x10;
+const CONFIG_AUX_CLOCK_OFF: u8 = 0x20;
+const CONFIG_TRANSLATE: u8 = 0x40;
+
+/// Device replies.
+const ACK: u8 = 0xFA;
+const RESEND: u8 = 0xFE;
+const SELF_TEST_PASSED: u8 = 0xAA;
+
+/// No mouse (stored in MOUSE_ID).
+const NO_MOUSE: u8 = 0xFF;
+
 static PRESENT: AtomicBool = AtomicBool::new(false);
-static STATE: SpinLock<KeyState> = SpinLock::new(KeyState::new());
+static MOUSE_ID: AtomicU8 = AtomicU8::new(NO_MOUSE);
+static STATE: SpinLock<State> = SpinLock::new(State::new());
 
 #[derive(Clone, Copy, Default)]
 pub struct KeyState {
@@ -28,6 +55,129 @@ pub struct KeyState {
 impl KeyState {
     pub const fn new() -> Self {
         Self { shift_left: false, shift_right: false, ctrl: false, caps_lock: false, extended: false }
+    }
+}
+
+/// A mouse packet being assembled.
+#[derive(Clone, Copy)]
+pub struct Packet {
+    bytes: [u8; 4],
+    len: usize,
+    /// 3 (standard) or 4 (wheel) bytes; 0 while there is no mouse.
+    size: usize,
+    /// Buttons held after the last packet (bit 0 left, 1 right, 2 middle).
+    buttons: u8,
+    /// TSC of the last byte: a packet whose bytes are further apart than
+    /// [`PACKET_GAP_US`] is dropped (the mouse and the driver lost step).
+    last: u64,
+}
+
+/// Longest pause between two bytes of one packet.
+const PACKET_GAP_US: u64 = 50_000;
+
+impl Packet {
+    pub const fn new(size: usize) -> Self {
+        Self { bytes: [0; 4], len: 0, size, buttons: 0, last: 0 }
+    }
+
+    /// Adds a byte that arrived at TSC `now`; returns the decoded packet
+    /// when it is complete: (dx, dy, button transitions, wheel, buttons
+    /// held), or None if there is nothing to report.
+    pub fn add(&mut self, b: u8, now: u64) -> Option<(i32, i32, u16, i16, u32)> {
+        if self.size == 0 {
+            return None;
+        }
+        if self.len > 0 && now.saturating_sub(self.last) > time::us_to_ticks(PACKET_GAP_US) {
+            self.len = 0;
+        }
+        self.last = now;
+        // The first byte of every packet has bit 3 set: wait for one.
+        if self.len == 0 && b & 0x08 == 0 {
+            return None;
+        }
+        self.bytes[self.len] = b;
+        self.len += 1;
+        if self.len < self.size {
+            return None;
+        }
+        self.len = 0;
+        let b0 = self.bytes[0];
+        // Nine-bit two's complement deltas (sign in byte 0); an overflow
+        // bit means the motion was too large to count: take the limit.
+        let axis = |v: u8, sign: bool, overflow: bool| match (overflow, sign) {
+            (true, true) => -256,
+            (true, false) => 255,
+            (false, s) => i32::from(v) - if s { 256 } else { 0 },
+        };
+        let dx = axis(self.bytes[1], b0 & 0x10 != 0, b0 & 0x40 != 0);
+        // The mouse counts up as positive; the screen counts down.
+        let dy = -axis(self.bytes[2], b0 & 0x20 != 0, b0 & 0x80 != 0);
+        // The wheel byte counts towards the user as positive; Windows
+        // reports turns away from the user as positive, WHEEL_DELTA each.
+        let dz = if self.size == 4 { i32::from(self.bytes[3] as i8) } else { 0 };
+        let wheel = (-dz * i32::from(abi::WHEEL_DELTA)) as i16;
+        let buttons = b0 & 0x07;
+        let changed = buttons ^ self.buttons;
+        self.buttons = buttons;
+        let mut code = if wheel != 0 { abi::MOUSE_WHEEL } else { 0 };
+        for (bit, down, up) in [
+            (1, abi::MOUSE_LEFT_DOWN, abi::MOUSE_LEFT_UP),
+            (2, abi::MOUSE_RIGHT_DOWN, abi::MOUSE_RIGHT_UP),
+            (4, abi::MOUSE_MIDDLE_DOWN, abi::MOUSE_MIDDLE_UP),
+        ] {
+            if changed & bit != 0 {
+                code |= if buttons & bit != 0 { down } else { up };
+            }
+        }
+        if dx == 0 && dy == 0 && code == 0 {
+            return None;
+        }
+        Some((dx, dy, code, wheel, u32::from(buttons)))
+    }
+}
+
+/// Raw key prefixes: E0 and E1 mark the next scan code.
+#[derive(Clone, Copy, Default)]
+pub struct RawKeys {
+    prefix: u16,
+}
+
+impl RawKeys {
+    pub const fn new() -> Self {
+        Self { prefix: 0 }
+    }
+
+    /// Takes a scan-code byte; returns (code, KEY_* flags) when it ends a
+    /// key event.
+    pub fn add(&mut self, b: u8) -> Option<(u8, u16)> {
+        match b {
+            // Errors and buffer overruns of the keyboard.
+            0x00 | 0xFF => None,
+            0xE0 => {
+                self.prefix = abi::KEY_E0;
+                None
+            }
+            0xE1 => {
+                self.prefix = abi::KEY_E1;
+                None
+            }
+            _ => {
+                let flags = core::mem::take(&mut self.prefix) | if b & 0x80 != 0 { abi::KEY_BREAK } else { 0 };
+                Some((b & 0x7F, flags))
+            }
+        }
+    }
+}
+
+struct State {
+    keys: KeyState,
+    raw: RawKeys,
+    mouse: Packet,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self { keys: KeyState::new(), raw: RawKeys::new(), mouse: Packet::new(0) }
     }
 }
 
@@ -91,17 +241,25 @@ fn wait_input_clear() -> bool {
     false
 }
 
-fn read_data() -> Option<u8> {
-    for _ in 0..100_000 {
+/// Reads the next byte the controller has, waiting up to `ms`.
+fn read_data_ms(ms: u64) -> Option<u8> {
+    let end = cpu::rdtsc().saturating_add(time::us_to_ticks(ms * 1000));
+    loop {
         // SAFETY: i8042 ports.
         unsafe {
             if inb(STATUS) & STATUS_OUTPUT_FULL != 0 {
                 return Some(inb(DATA));
             }
         }
+        if cpu::rdtsc() > end {
+            return None;
+        }
         core::hint::spin_loop();
     }
-    None
+}
+
+fn read_data() -> Option<u8> {
+    read_data_ms(100)
 }
 
 fn command(cmd: u8) -> bool {
@@ -120,9 +278,71 @@ fn write_data(byte: u8) -> bool {
     }
 }
 
-/// Initialises the controller and keyboard. `has_8042` comes from the ACPI
-/// FADT (None if the firmware does not say). Returns true if a keyboard
-/// controller was found.
+fn read_config() -> Option<u8> {
+    if command(0x20) { read_data() } else { None }
+}
+
+fn write_config(config: u8) -> bool {
+    command(0x60) && write_data(config)
+}
+
+/// Sends `byte` to the mouse and waits for its acknowledgement (bytes
+/// that are not a reply, left over from before, are skipped).
+fn mouse_send(byte: u8) -> bool {
+    if !(command(0xD4) && write_data(byte)) {
+        return false;
+    }
+    for _ in 0..8 {
+        match read_data() {
+            Some(ACK) => return true,
+            Some(RESEND) | None => return false,
+            Some(_) => {}
+        }
+    }
+    false
+}
+
+/// A mouse command with one argument byte.
+fn mouse_send_arg(byte: u8, arg: u8) -> bool {
+    mouse_send(byte) && mouse_send(arg)
+}
+
+/// Finds and sets up the mouse on the auxiliary port (with the keyboard
+/// port off); returns its device ID (0: standard, 3: with a wheel).
+fn init_mouse() -> Option<u8> {
+    // A controller with an auxiliary port turns its clock on (the
+    // configuration bit clears); one without leaves the bit set.
+    if !command(0xA8) || read_config()? & CONFIG_AUX_CLOCK_OFF != 0 {
+        return None;
+    }
+    // Reset: acknowledgement, self-test result (a mouse may take up to
+    // about half a second), device ID.
+    if !mouse_send(0xFF) || read_data_ms(1000)? != SELF_TEST_PASSED {
+        return None;
+    }
+    let _ = read_data();
+    // The IntelliMouse handshake: sample rates 200, 100, 80, then the
+    // device ID is 3 if the mouse has a wheel (and sends four bytes).
+    for rate in [200, 100, 80] {
+        if !mouse_send_arg(0xF3, rate) {
+            return None;
+        }
+    }
+    if !mouse_send(0xF2) {
+        return None;
+    }
+    let id = read_data()?;
+    // 100 reports per second, 8 counts per millimetre, 1:1 scaling, and
+    // reporting on.
+    if !(mouse_send_arg(0xF3, 100) && mouse_send_arg(0xE8, 3) && mouse_send(0xE6) && mouse_send(0xF4)) {
+        return None;
+    }
+    Some(id)
+}
+
+/// Initialises the controller, the keyboard and the mouse. `has_8042`
+/// comes from the ACPI FADT (None if the firmware does not say). Returns
+/// true if a keyboard controller was found.
 pub fn init(has_8042: Option<bool>) -> bool {
     if has_8042 == Some(false) {
         return false;
@@ -137,14 +357,23 @@ pub fn init(has_8042: Option<bool>) -> bool {
         return false;
     }
     drain();
-    // Configuration: scan-code translation on, port-1 clock on, port-2 clock
-    // off, both IRQs off (IRQ1 is enabled by `enable_irq` once routed).
-    if !command(0x20) {
+    // Configuration: scan-code translation on, both clocks off for now,
+    // both IRQs off (they are enabled by `enable_irq` once routed).
+    let Some(config) = read_config() else { return false };
+    let config = (config | CONFIG_TRANSLATE | CONFIG_KEYBOARD_CLOCK_OFF | CONFIG_AUX_CLOCK_OFF) & !(CONFIG_KEYBOARD_IRQ | CONFIG_AUX_IRQ);
+    if !write_config(config) {
         return false;
     }
-    let Some(config) = read_data() else { return false };
-    let config = (config | 0x40 | 0x20) & !(0x01 | 0x02 | 0x10);
-    if !(command(0x60) && write_data(config) && command(0xAE)) {
+    match init_mouse() {
+        Some(id) => {
+            MOUSE_ID.store(id, Ordering::Relaxed);
+            STATE.lock().mouse = Packet::new(if id == 3 { 4 } else { 3 });
+        }
+        None => {
+            let _ = command(0xA7);
+        }
+    }
+    if !command(0xAE) {
         return false;
     }
     // Enable scanning (the firmware may have turned it off); ignore the ACK.
@@ -167,21 +396,24 @@ fn drain() {
     }
 }
 
-/// Turns on IRQ1. Call after the IO-APIC pin is routed, with interrupts
-/// disabled; anything that arrived meanwhile is drained so the
-/// edge-triggered line is low again.
+/// Turns on IRQ1 (and IRQ12 with a mouse). Call after the IO-APIC pins
+/// are routed, with interrupts disabled; anything that arrived meanwhile
+/// is drained so the edge-triggered lines are low again.
 pub fn enable_irq() {
     if !present() {
         return;
     }
-    if command(0xAD) {
+    let mouse = mouse_id().is_some();
+    if command(0xAD) && command(0xA7) {
         drain();
-        if command(0x20) {
-            if let Some(config) = read_data() {
-                let _ = command(0x60) && write_data(config | 0x01);
-            }
+        if let Some(config) = read_config() {
+            let irqs = CONFIG_KEYBOARD_IRQ | if mouse { CONFIG_AUX_IRQ } else { 0 };
+            let _ = write_config(config | irqs);
         }
         let _ = command(0xAE);
+        if mouse {
+            let _ = command(0xA8);
+        }
     }
     on_interrupt();
 }
@@ -190,18 +422,39 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Relaxed)
 }
 
+/// The mouse's device ID (3: it has a wheel), or None without a mouse.
+pub fn mouse_id() -> Option<u8> {
+    let id = MOUSE_ID.load(Ordering::Relaxed);
+    (id != NO_MOUSE).then_some(id)
+}
+
+/// IRQ1 and IRQ12: the controller has one output buffer for both devices,
+/// and its status says whose byte is waiting.
 pub(crate) fn on_interrupt() {
-    let mut state = STATE.lock();
-    // SAFETY: i8042 ports.
-    while unsafe { inb(STATUS) } & STATUS_OUTPUT_FULL != 0 {
-        // SAFETY: as above.
+    let mut st = STATE.lock();
+    // While a compositor owns the display, keys go to it alone.
+    let console = !gui::display::get().is_some_and(|d| d.is_owned());
+    loop {
+        // SAFETY: i8042 ports.
         let status = unsafe { inb(STATUS) };
-        let code = unsafe { inb(DATA) };
-        if status & STATUS_AUX_DATA != 0 {
-            continue; // mouse byte
+        if status & STATUS_OUTPUT_FULL == 0 {
+            break;
         }
-        if let Some(c) = translate(&mut state, code) {
-            input::push(c);
+        // SAFETY: as above.
+        let byte = unsafe { inb(DATA) };
+        if status & STATUS_AUX_DATA != 0 {
+            if let Some((dx, dy, code, wheel, buttons)) = st.mouse.add(byte, cpu::rdtsc()) {
+                gui::input::pointer(dx, dy, code, wheel, buttons, abi::DEVICE_PS2);
+            }
+            continue;
+        }
+        if let Some(c) = translate(&mut st.keys, byte) {
+            if console {
+                input::push(c);
+            }
+        }
+        if let Some((code, flags)) = st.raw.add(byte) {
+            gui::input::key(code, flags, abi::DEVICE_PS2);
         }
     }
 }

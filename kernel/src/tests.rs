@@ -25,6 +25,7 @@ type TestResult = Result<(), String>;
 
 mod asyncio;
 mod display;
+mod input;
 mod objects;
 mod sections;
 
@@ -164,6 +165,8 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     // Phase 5: desktop.
     ("frame_clock_paces_waiters", display::frame_clock_paces_waiters),
     ("compositor_owns_and_presents_to_the_display", display::compositor_owns_and_presents_to_the_display),
+    ("raw_input_ring_and_ps2_decoding", input::raw_input_ring_and_ps2_decoding),
+    ("injected_input_arrives_in_order", input::injected_input_arrives_in_order),
 ];
 
 /// spin.exe's thread, once it runs user code.
@@ -724,6 +727,9 @@ fn legacy_irqs_routed_through_ioapic() -> TestResult {
     let mut lines = vec![(4u8, vectors::SERIAL, "COM1")];
     if ps2::present() {
         lines.push((1, vectors::KEYBOARD, "keyboard"));
+    }
+    if ps2::mouse_id().is_some() {
+        lines.push((12, vectors::MOUSE, "mouse"));
     }
     for (irq, vector, name) in lines {
         let gsi = ioapic::isa_gsi(irq);

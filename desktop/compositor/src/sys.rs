@@ -1,5 +1,5 @@
 //! What the compositor needs from the system: kernel32 (output, input,
-//! heap, time, events) and win32u (the display).
+//! heap, time, events) and win32u (the display and the raw input queue).
 
 use core::fmt;
 
@@ -26,6 +26,7 @@ unsafe extern "system" {
     pub fn OpQueryDisplay(handle: usize, class: u32, out: *mut u8, len: u32, out_len: *mut u32) -> i32;
     pub fn OpWaitForFrame(handle: usize, after: u64, info: *mut u8, timeout: *const i64) -> i32;
     pub fn OpPresentDisplay(handle: usize, source: *const u8, pitch: usize, rects: *const i32, count: u32, frame: u64) -> i32;
+    pub fn OpReadInput(handle: usize, events: *mut u8, capacity: u32, count: *mut u32, timeout: *const i64) -> i32;
 }
 
 const STD_INPUT: u32 = -10i32 as u32;

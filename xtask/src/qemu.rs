@@ -450,6 +450,81 @@ impl Qmp {
         let p = json_string(&path.to_string_lossy().replace('\\', "/"));
         self.execute("screendump", &format!("{{\"filename\": {p}, \"format\": \"{format}\"}}")).map(|_| ())
     }
+
+    /// Injects the input `spec` describes (see [`input_events`]) with one
+    /// `input-send-event`: QEMU hands the events to the guest's PS/2
+    /// keyboard and mouse, and each device sends what it collected once,
+    /// at the end.
+    pub fn inject(&mut self, spec: &str) -> Result<(), String> {
+        let events = input_events(spec)?;
+        self.execute("input-send-event", &format!("{{\"events\": [{}]}}", events.join(", "))).map(|_| ())
+    }
+}
+
+/// The QMP input events of an injection spec: tokens separated by spaces,
+/// each one of
+/// * `key:<qcode>:down`, `key:<qcode>:up`, `key:<qcode>` (down, then up),
+/// * `type:<letters and digits>` (each key down, then up),
+/// * `rel:<dx>:<dy>` (a relative move; positive is right and down),
+/// * `btn:<button>:down`, `btn:<button>:up`, `btn:<button>` (left, right,
+///   middle, side, extra),
+/// * `wheel:up[:n]`, `wheel:down[:n]` (n notches, default 1).
+pub fn input_events(spec: &str) -> Result<Vec<String>, String> {
+    let name_ok = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let key = |q: &str, down: bool| format!("{{\"type\": \"key\", \"data\": {{\"down\": {down}, \"key\": {{\"type\": \"qcode\", \"data\": {}}}}}}}", json_string(q));
+    let btn = |b: &str, down: bool| format!("{{\"type\": \"btn\", \"data\": {{\"down\": {down}, \"button\": {}}}}}", json_string(b));
+    let rel = |axis: &str, v: i64| format!("{{\"type\": \"rel\", \"data\": {{\"axis\": \"{axis}\", \"value\": {v}}}}}");
+    let bad = |t: &str| format!("bad input token {t:?} in {spec:?}");
+    let mut out = Vec::new();
+    for t in spec.split_whitespace() {
+        let parts: Vec<&str> = t.split(':').collect();
+        match parts.as_slice() {
+            ["key", q, rest @ ..] if name_ok(q) => match rest {
+                [] => out.extend([key(q, true), key(q, false)]),
+                ["down"] => out.push(key(q, true)),
+                ["up"] => out.push(key(q, false)),
+                _ => return Err(bad(t)),
+            },
+            ["type", word] if name_ok(word) && !word.contains(['_', '-']) => {
+                for c in word.chars() {
+                    let q = c.to_ascii_lowercase().to_string();
+                    out.extend([key(&q, true), key(&q, false)]);
+                }
+            }
+            ["rel", x, y] => {
+                let x: i64 = x.parse().map_err(|_| bad(t))?;
+                let y: i64 = y.parse().map_err(|_| bad(t))?;
+                if x != 0 {
+                    out.push(rel("x", x));
+                }
+                if y != 0 {
+                    out.push(rel("y", y));
+                }
+            }
+            ["btn", b, rest @ ..] if ["left", "right", "middle", "side", "extra"].contains(b) => match rest {
+                [] => out.extend([btn(b, true), btn(b, false)]),
+                ["down"] => out.push(btn(b, true)),
+                ["up"] => out.push(btn(b, false)),
+                _ => return Err(bad(t)),
+            },
+            ["wheel", dir, rest @ ..] if *dir == "up" || *dir == "down" => {
+                let n: u32 = match rest {
+                    [] => 1,
+                    [n] => n.parse().map_err(|_| bad(t))?,
+                    _ => return Err(bad(t)),
+                };
+                let b = format!("wheel-{dir}");
+                for _ in 0..n {
+                    out.extend([btn(&b, true), btn(&b, false)]);
+                }
+            }
+            _ => return Err(bad(t)),
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("no input events in {spec:?}"));
+    }
+    Ok(out)
 }
 
 /// `s` as a JSON string literal.
@@ -465,4 +540,28 @@ pub fn json_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_events;
+
+    #[test]
+    fn injection_specs_become_qmp_events() {
+        let e = input_events("key:a rel:40:-25 btn:left:down wheel:up:2 type:o1").unwrap();
+        assert_eq!(e.len(), 2 + 2 + 1 + 4 + 4);
+        assert_eq!(e[0], r#"{"type": "key", "data": {"down": true, "key": {"type": "qcode", "data": "a"}}}"#);
+        assert_eq!(e[1], r#"{"type": "key", "data": {"down": false, "key": {"type": "qcode", "data": "a"}}}"#);
+        assert_eq!(e[2], r#"{"type": "rel", "data": {"axis": "x", "value": 40}}"#);
+        assert_eq!(e[3], r#"{"type": "rel", "data": {"axis": "y", "value": -25}}"#);
+        assert_eq!(e[4], r#"{"type": "btn", "data": {"down": true, "button": "left"}}"#);
+        assert_eq!(e[5], r#"{"type": "btn", "data": {"down": true, "button": "wheel-up"}}"#);
+        assert_eq!(e[6], r#"{"type": "btn", "data": {"down": false, "button": "wheel-up"}}"#);
+        assert!(e[11].contains(r#""data": "1""#));
+        // Zero components are left out; bad tokens are refused.
+        assert_eq!(input_events("rel:0:7").unwrap().len(), 1);
+        for bad in ["", "rel:1", "rel:x:1", "key:a\"b", "btn:thumb", "wheel:left", "key:a:sideways", "type:a_b", "jump"] {
+            assert!(input_events(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
 }

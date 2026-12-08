@@ -155,9 +155,17 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     let keyboard = drivers::ps2::init(acpi.and_then(|a| a.has_8042));
     if keyboard {
         ioapic::route_isa_irq(1, vectors::KEYBOARD, bsp.apic_id);
+        if drivers::ps2::mouse_id().is_some() {
+            ioapic::route_isa_irq(12, vectors::MOUSE, bsp.apic_id);
+        }
         drivers::ps2::enable_irq();
     }
-    kok!("Input: serial COM1{}", if keyboard { ", PS/2 keyboard" } else { " (no PS/2 controller)" });
+    let mouse = match drivers::ps2::mouse_id() {
+        Some(3) => ", PS/2 mouse with wheel",
+        Some(_) => ", PS/2 mouse",
+        None => "",
+    };
+    kok!("Input: serial COM1{}{mouse}", if keyboard { ", PS/2 keyboard" } else { " (no PS/2 controller)" });
 
     cpu::enable_interrupts();
 

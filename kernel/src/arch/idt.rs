@@ -319,7 +319,7 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
                     sched::on_reschedule_ipi();
                 }
                 vectors::TLB_SHOOTDOWN => smp::on_tlb_ipi(),
-                vectors::KEYBOARD => crate::drivers::ps2::on_interrupt(),
+                vectors::KEYBOARD | vectors::MOUSE => crate::drivers::ps2::on_interrupt(),
                 vectors::SERIAL => crate::serial::on_interrupt(),
                 vectors::APIC_ERROR => {
                     APIC_ERRORS.fetch_add(1, Ordering::Relaxed);

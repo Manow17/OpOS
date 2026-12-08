@@ -62,7 +62,7 @@ returns. Kernel stacks are never unmapped; freed stacks are cached and reused.
 | 0x30 | local APIC timer |
 | 0x31 | reschedule IPI |
 | 0x32 | TLB shootdown IPI |
-| 0x40 / 0x41 | PS/2 keyboard (ISA IRQ 1) / COM1 (ISA IRQ 4) through the IO-APIC |
+| 0x40 / 0x41 / 0x42 | PS/2 keyboard (ISA IRQ 1) / COM1 (ISA IRQ 4) / PS/2 mouse (ISA IRQ 12) through the IO-APIC |
 | 0x50-0xEF | devices (MSI and MSI-X), handed out by `irq::allocate` |
 | 0xFE / 0xFF | APIC error / spurious |
 
@@ -998,7 +998,9 @@ framebuffer console and mirrored to the serial port.
 
 Input is a queue of INPUT_RECORDs. While the shell runs a program, a helper
 thread passes what is typed (PS/2 keyboard and serial port) to the console
-as key presses and releases; Enter is CR. Records stay queued until read,
+as key presses and releases; Enter is CR. (While a compositor owns the
+display, the PS/2 keyboard's keys go to the raw input queue instead; see
+"Input" under the desktop.) Records stay queued until read,
 as on Windows: ReadConsoleInput takes them, PeekConsoleInput copies them,
 and ReadConsole/ReadFile turn key presses into characters. In line mode
 they collect a line (backspace edits; ENABLE_ECHO_INPUT echoes) and return
@@ -1431,30 +1433,72 @@ frame, so the compositor never reads a buffer being drawn. Damage
 reported for a surface becomes screen damage through the layer's
 position and the reach of its shadow and blur.
 
-### Input (planned, pieces 2, 5 and 9)
+### Input (piece 2 built; pieces 5 and 9 planned)
 
-Drivers put events into the kernel's raw input queue, each with a TSC
-time stamp: keys as set 1 scan codes with make and break (USB HID usages
-are translated to the same codes, as Windows does), relative pointer
+Drivers put events into the kernel's raw input queue
+(`kernel/src/gui/input.rs`), each with a TSC time stamp: keys as set 1
+scan codes with make and break and their E0/E1 prefixes (USB HID usages
+will be translated to the same codes, as Windows does), relative pointer
 motion (PS/2 and USB boot mice), absolute positions (the USB tablet,
-scaled to 0-65535), buttons and wheel. A kernel thread, like Windows's
-raw input thread, takes the events in order, moves the cursor (with an
-acceleration curve for relative devices), gives the compositor the
-cursor's new position, hit-tests the windows and posts the input
-messages to the thread that should get them (capture, then the window
-under the cursor or the focus window). The PS/2 mouse comes first
-because QEMU's q35 machine has one; xHCI follows with the HID boot
-protocol for keyboards and mice and report descriptors for the absolute
-tablet.
+scaled to 0-65535), button transitions and the wheel (120 per notch,
+positive away from the user). An event is 32 bytes
+(`opos_winabi::gui::InputEvent`); its flag and button values are those of
+Windows's raw input.
+
+* **The queue** is a ring of 1,024 events. Drivers push into it from
+  their interrupt handlers under a spinlock, never allocating or
+  waiting. Each reader keeps its own position (a sequence number), so
+  readers do not take events from each other; a reader that falls a whole
+  ring behind loses the oldest events and sees the gap in the sequence
+  numbers.
+* **PS/2** (`kernel/src/drivers/ps2.rs`): both ports of the i8042, the
+  keyboard (IRQ 1) and the mouse on the auxiliary port (IRQ 12). The
+  mouse is reset and switched into the IntelliMouse mode (sample rates
+  200, 100, 80 make a wheel mouse answer device ID 3 and send four-byte
+  packets). Both IRQs drain the controller's one output buffer, whose
+  status says which device each byte came from. A mouse packet becomes
+  one event (motion, button transitions, wheel); a packet whose bytes
+  are more than 50 ms apart is dropped, and the driver waits for a byte
+  with bit 3 set to find the start of the next one. Keys also feed the
+  kernel shell's input stream (US layout), except while a compositor
+  owns the display: then they reach only the raw input queue, and the
+  shell gets them back with the screen.
+* **Until the window manager exists** (pieces 3-5), the compositor reads
+  the queue itself: `OpReadInput` on its display handle (only the
+  display's owner may read input) returns the events that arrived after
+  it acquired the display, waiting up to a timeout for the first one.
+  opcomp waits there until the next frame tick, so a mouse move is
+  composed and presented when it arrives rather than at the next tick:
+  the pointer follows the mouse as a hardware cursor would, with no frame
+  of delay (`gui_input_latency`). It moves one pixel per count, Windows's
+  default speed without "enhance pointer precision", and its hot spot
+  stays on the screen. The cursor is an arrow of OpOS's own design
+  (`opos_gfx::cursor`: a polygon, anti-aliased by coverage), the
+  topmost layer of the scene.
+* **Planned** (piece 5): a kernel thread, like Windows's raw input
+  thread, takes the events in order, moves the cursor (with an
+  acceleration curve for relative devices), gives the compositor the
+  cursor's new position, hit-tests the windows and posts the input
+  messages to the thread that should get them (capture, then the window
+  under the cursor or the focus window); then the compositor no longer
+  reads the queue. The PS/2 mouse came first because QEMU's q35 machine
+  has one; xHCI follows (piece 9) with the HID boot protocol for
+  keyboards and mice and report descriptors for the absolute tablet.
 
 ### Testing the desktop headless
 
 * **QMP.** The harness talks to QEMU's machine interface (JSON over TCP on
   localhost) rather than the text monitor: each command's reply says
   when it has finished, so a screendump is complete when its reply
-  arrives. Input will be injected with `input-send-event` (keys,
-  relative and absolute moves, buttons, wheel; `device` picks the PS/2 or
-  a USB device), from piece 2 on.
+  arrives. Input is injected with `input-send-event` (keys, relative
+  moves, buttons, wheel; absolute moves and `device`, which picks a USB
+  device, come with xHCI). The guest asks for each step with an
+  `OPOS-INJECT <spec>` line on the serial port, and the harness turns
+  the spec into the QMP command (`xtask/src/qemu.rs`, `input_events`):
+  the kernel's input self-test and the compositor's cursor scenes say
+  when they are ready, so nothing depends on timing, and the order of the
+  steps is certain even across the keyboard and the mouse (the i8042
+  delivers keyboard bytes first when both have some waiting).
 * **Screenshots.** `screendump` writes a PPM file of what the guest shows.
   The harness compares it with a reference image in
   `desktop/tests/golden/` (PNG, read and written by the harness's own
@@ -1550,7 +1594,10 @@ Then it runs QEMU sessions on the release ISO:
    virtio). `-fw_cfg name=opt/opos/cmdline,string=opos.test ...` makes the
    kernel run `tests.rs` in a thread. It prints `[TEST] name ... ok` and
    `OPOS-METRIC` lines over serial, then writes the verdict to QEMU's
-   `isa-debug-exit` port (exit code 33 means success).
+   `isa-debug-exit` port (exit code 33 means success). QEMU also has a QMP
+   socket here: the input test asks for keys, moves, clicks and wheel
+   turns with `OPOS-INJECT` lines, which the harness injects into the PS/2
+   keyboard and mouse.
 2. **Normal boot.** Measures the time from QEMU launch to `OPOS-READY`.
 3. **Interactive shell.** The harness types commands on the serial port and
    presses keys on the emulated PS/2 keyboard through the QEMU monitor. It
@@ -1574,7 +1621,14 @@ Then it runs QEMU sessions on the release ISO:
    `animation` scene paces 120 frames on the frame clock and reports
    `OPOS-METRIC gui_animation` (frames per second, skipped frames, tick
    lateness, compose and present times, damaged pixels per frame) and
-   `gui_full_frame` (one whole frame composed and presented).
+   `gui_full_frame` (one whole frame composed and presented). The cursor
+   scenes are driven by input the compositor asks for and the harness
+   injects (moves, a press on a button that lights up, the hot spot held
+   on the screen at the corner and the edge); the harness keeps its own
+   model of where the hot spot must be, checks the compositor's report
+   against it and finds the cursor in each screenshot. Then 30 injected
+   moves give `gui_input_latency` (from the interrupt that took each move
+   to the end of the present that shows it).
 5. **Install, boot from disk, power cut.** The shell installs OpOS onto a
    blank NVMe disk. QEMU then boots that disk alone and runs a program from
    `C:`. While the shell's `stress` command writes files, the harness kills

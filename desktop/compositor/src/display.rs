@@ -5,7 +5,7 @@ use crate::sys;
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_gfx::{Rect, Region, Target};
-use opos_winabi::gui::{self as abi, DisplayInfo, FrameInfo};
+use opos_winabi::gui::{self as abi, DisplayInfo, FrameInfo, InputEvent};
 
 pub struct Display {
     pub handle: usize,
@@ -17,6 +17,8 @@ pub struct Display {
     staging: Option<Vec<u32>>,
     /// The last frame seen by [`wait_frame`](Self::wait_frame).
     pub frame: u64,
+    /// When that frame began (performance counter).
+    pub frame_start: u64,
 }
 
 /// Opens the display, as its owner with `acquire`. The info, or the
@@ -43,7 +45,7 @@ impl Display {
         }
         let n = info.width as usize * info.height as usize;
         let staging = (!bgrx).then(|| vec![0u32; n]);
-        Ok(Display { handle, info, back: vec![0u32; n], staging, frame: info.frame })
+        Ok(Display { handle, info, back: vec![0u32; n], staging, frame: info.frame, frame_start: 0 })
     }
 
     pub fn width(&self) -> u32 {
@@ -66,12 +68,53 @@ impl Display {
         let s = unsafe { sys::OpWaitForFrame(self.handle, self.frame, (&raw mut f).cast(), core::ptr::null()) };
         if s == 0 {
             self.frame = f.frame;
+            self.frame_start = f.start;
         }
         f
     }
 
-    /// Presents rectangles `(left, top, right, bottom)` of the back buffer.
+    /// When the frame after the last one seen begins (0 before the first
+    /// wait).
+    pub fn next_frame_start(&self) -> u64 {
+        if self.frame_start == 0 { 0 } else { self.frame_start + self.info.frame_period }
+    }
+
+    /// The frame under way now (for presents between frame waits).
+    pub fn current_frame(&self) -> u64 {
+        if self.frame_start == 0 {
+            return self.frame;
+        }
+        self.frame + sys::now().saturating_sub(self.frame_start) / self.info.frame_period.max(1)
+    }
+
+    /// Takes the waiting input events (up to `out.len()`, at most 64),
+    /// waiting for one up to `timeout` (an NT interval: negative is
+    /// relative, in 100 ns units; None waits for ever). Returns the
+    /// NTSTATUS and the number of events.
+    pub fn read_input(&self, out: &mut [InputEvent], timeout: Option<i64>) -> (i32, usize) {
+        let mut n = 0u32;
+        let t = timeout.unwrap_or(0);
+        // SAFETY: `out` holds `len` events; valid count and timeout pointers.
+        let s = unsafe {
+            sys::OpReadInput(
+                self.handle,
+                out.as_mut_ptr().cast(),
+                out.len() as u32,
+                &mut n,
+                if timeout.is_some() { &t } else { core::ptr::null() },
+            )
+        };
+        (s, n as usize)
+    }
+
+    /// Presents rectangles `(left, top, right, bottom)` of the back buffer,
+    /// made for the last frame waited for.
     pub fn present_rects(&mut self, rects: &[[i32; 4]]) -> i32 {
+        self.present_rects_for(rects, self.frame)
+    }
+
+    /// Presents rectangles made for `frame`.
+    pub fn present_rects_for(&mut self, rects: &[[i32; 4]], frame: u64) -> i32 {
         let w = self.info.width as usize;
         let mut status = 0;
         for chunk in rects.chunks(abi::MAX_PRESENT_RECTS) {
@@ -93,7 +136,7 @@ impl Display {
             };
             // SAFETY: the buffer covers the screen; the list holds `len`
             // rectangles of four i32s.
-            status = unsafe { sys::OpPresentDisplay(self.handle, source.cast(), 4 * w, chunk.as_ptr().cast(), chunk.len() as u32, self.frame) };
+            status = unsafe { sys::OpPresentDisplay(self.handle, source.cast(), 4 * w, chunk.as_ptr().cast(), chunk.len() as u32, frame) };
             if status < 0 {
                 break;
             }
@@ -105,6 +148,14 @@ impl Display {
     pub fn present(&mut self, region: &Region) -> i32 {
         let rects: Vec<[i32; 4]> = region.rects().iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect();
         self.present_rects(&rects)
+    }
+
+    /// Presents the rectangles of `region` at once, between frame ticks
+    /// (input: the pointer moves when the mouse does).
+    pub fn present_now(&mut self, region: &Region) -> i32 {
+        let rects: Vec<[i32; 4]> = region.rects().iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect();
+        let frame = self.current_frame();
+        self.present_rects_for(&rects, frame)
     }
 }
 

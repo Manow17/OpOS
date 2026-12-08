@@ -3,13 +3,14 @@
 //! On Windows, win32u.dll holds the `NtUser*` and `NtGdi*` system call
 //! stubs that user32 and gdi32 call; the service numbers are private to it.
 //! OpOS does the same with its GUI services (numbered from
-//! `opos_winabi::gui::BASE`). So far these are the display's, which the
-//! compositor (`opcomp.exe`) uses:
+//! `opos_winabi::gui::BASE`). So far these are the display's and the raw
+//! input queue's, which the compositor (`opcomp.exe`) uses:
 //!
 //! * `OpOpenDisplay(out handle, flags, out info, info length)`
 //! * `OpQueryDisplay(handle, class, out, length, out length)`
 //! * `OpWaitForFrame(handle, after, out frame info, timeout)`
 //! * `OpPresentDisplay(handle, source, pitch, rects, count, frame)`
+//! * `OpReadInput(handle, out events, capacity, out count, timeout)`
 //!
 //! Each returns an NTSTATUS; see `opos_winabi::gui` for the arguments.
 
@@ -79,4 +80,12 @@ pub unsafe extern "system" fn OpWaitForFrame(handle: usize, after: u64, info: *m
 pub unsafe extern "system" fn OpPresentDisplay(handle: usize, source: *const u8, pitch: usize, rects: *const i32, count: u32, frame: u64) -> i32 {
     // SAFETY: as above.
     unsafe { call(gui::OP_PRESENT_DISPLAY, &[handle, source as usize, pitch, rects as usize, count as usize, frame as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_READ_INPUT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpReadInput(handle: usize, events: *mut u8, capacity: u32, count: *mut u32, timeout: *const i64) -> i32 {
+    // SAFETY: as above.
+    unsafe { call(gui::OP_READ_INPUT, &[handle, events as usize, capacity as usize, count as usize, timeout as usize]) }
 }

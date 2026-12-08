@@ -46,8 +46,19 @@ pub mod gui {
     /// The handle must have been opened with ACQUIRE (else
     /// STATUS_ACCESS_DENIED).
     pub const OP_PRESENT_DISPLAY: u32 = 0x1003;
+    /// OpReadInput(handle, out [`InputEvent`]s, capacity, out count*,
+    /// timeout* or 0): takes the next events of the kernel's raw input
+    /// queue (keyboard and pointer, oldest first; at most
+    /// [`MAX_READ_EVENTS`] per call). Waits until at least one is there:
+    /// without a timeout for ever, else for the NT interval it points to
+    /// (0 = do not wait); STATUS_TIMEOUT with a count of 0 if none came.
+    /// Only the display's owner reads input (STATUS_ACCESS_DENIED for
+    /// other handles); its handle sees the events that arrived after it
+    /// acquired the display. Events that arrived while the queue was full
+    /// of unread ones are lost: their sequence numbers are missing.
+    pub const OP_READ_INPUT: u32 = 0x1004;
     /// One past the highest GUI service number.
-    pub const END: u32 = 0x1004;
+    pub const END: u32 = 0x1005;
 
     /// OpOpenDisplay flag: become the display's owner.
     pub const ACQUIRE: u32 = 1;
@@ -123,6 +134,87 @@ pub mod gui {
         /// Frame of the last present.
         pub last_frame: u64,
         pub reserved: u64,
+    }
+
+    /// Events OpReadInput returns per call at most.
+    pub const MAX_READ_EVENTS: usize = 64;
+
+    /// [`InputEvent::kind`]: a key went down or up.
+    pub const INPUT_KEYBOARD: u8 = 1;
+    /// [`InputEvent::kind`]: the pointer moved, a button changed or the
+    /// wheel turned.
+    pub const INPUT_MOUSE: u8 = 2;
+
+    /// [`InputEvent::device`]: the PS/2 keyboard or mouse (i8042).
+    pub const DEVICE_PS2: u8 = 1;
+
+    /// Keyboard [`InputEvent::flags`] (Windows's RI_KEY_* values): the key
+    /// went up.
+    pub const KEY_BREAK: u16 = 1;
+    /// The scan code came after an E0 prefix.
+    pub const KEY_E0: u16 = 2;
+    /// The scan code came after an E1 prefix (Pause).
+    pub const KEY_E1: u16 = 4;
+
+    /// Mouse [`InputEvent::flags`] (Windows's MOUSE_MOVE_* values): `x`
+    /// and `y` are a relative motion (0) or an absolute position scaled
+    /// to 0-65535.
+    pub const MOUSE_MOVE_RELATIVE: u16 = 0;
+    pub const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+
+    /// Mouse [`InputEvent::code`] bits: button transitions in this event
+    /// (Windows's RI_MOUSE_* values).
+    pub const MOUSE_LEFT_DOWN: u16 = 0x0001;
+    pub const MOUSE_LEFT_UP: u16 = 0x0002;
+    pub const MOUSE_RIGHT_DOWN: u16 = 0x0004;
+    pub const MOUSE_RIGHT_UP: u16 = 0x0008;
+    pub const MOUSE_MIDDLE_DOWN: u16 = 0x0010;
+    pub const MOUSE_MIDDLE_UP: u16 = 0x0020;
+    pub const MOUSE_BUTTON_4_DOWN: u16 = 0x0040;
+    pub const MOUSE_BUTTON_4_UP: u16 = 0x0080;
+    pub const MOUSE_BUTTON_5_DOWN: u16 = 0x0100;
+    pub const MOUSE_BUTTON_5_UP: u16 = 0x0200;
+    /// The wheel turned: [`InputEvent::wheel`] says how far.
+    pub const MOUSE_WHEEL: u16 = 0x0400;
+
+    /// [`InputEvent::buttons`] bits: the buttons held after the event.
+    pub const BUTTON_LEFT: u32 = 1;
+    pub const BUTTON_RIGHT: u32 = 2;
+    pub const BUTTON_MIDDLE: u32 = 4;
+    pub const BUTTON_4: u32 = 8;
+    pub const BUTTON_5: u32 = 16;
+
+    /// Wheel units per notch (Windows's WHEEL_DELTA).
+    pub const WHEEL_DELTA: i16 = 120;
+
+    /// One event of the raw input queue (32 bytes), as the device driver
+    /// put it there.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct InputEvent {
+        /// Performance counter (TSC) when the driver took the event.
+        pub time: u64,
+        /// Counts the events since boot (wrapping); a gap between two
+        /// events read means events were lost in between.
+        pub sequence: u32,
+        /// [`INPUT_KEYBOARD`] or [`INPUT_MOUSE`].
+        pub kind: u8,
+        /// Where it came from ([`DEVICE_PS2`]).
+        pub device: u8,
+        /// Keyboard: `KEY_*` flags. Mouse: `MOUSE_MOVE_*`.
+        pub flags: u16,
+        /// Keyboard: the scan code (set 1, without the break bit). Mouse:
+        /// `MOUSE_*` button transitions.
+        pub code: u16,
+        /// Mouse: wheel motion, [`WHEEL_DELTA`] per notch, positive away
+        /// from the user (as Windows reports it).
+        pub wheel: i16,
+        /// Mouse: `BUTTON_*` bits held after this event.
+        pub buttons: u32,
+        /// Mouse: motion (relative: positive to the right and down, in the
+        /// device's counts) or position (absolute).
+        pub x: i32,
+        pub y: i32,
     }
 }
 

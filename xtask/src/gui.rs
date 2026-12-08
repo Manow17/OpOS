@@ -12,6 +12,15 @@
 //! * One scene is also saved by QEMU as a PNG (zlib's encoder); the
 //!   harness's own PNG reader must read it as the same pixels as the PPM.
 //! * After the compositor exits, the console must have the screen again.
+//! * The cursor scenes are driven by input: the compositor asks for each
+//!   step with an `OPOS-INJECT <spec>` line and the harness injects it into
+//!   QEMU's PS/2 devices with QMP `input-send-event`. The harness keeps its
+//!   own model of where the hot spot must be (one pixel per count, kept on
+//!   the screen), checks the position the compositor reports, and finds
+//!   the cursor in the screenshot: on the flat background, everything
+//!   outside the `exclude` rectangle that is not the background must be
+//!   the cursor's footprint (learned from the first cursor shot) at the
+//!   modelled position, cut by the screen's edges.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 
@@ -22,7 +31,8 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The scenes `opcomp test` shows, in order.
-const SCENES: &[&str] = &["layers", "damage", "damage-full", "animation"];
+const SCENES: &[&str] =
+    &["layers", "damage", "damage-full", "animation", "cursor-start", "cursor-moved", "cursor-corner", "cursor-edge", "cursor-press"];
 /// The console's background colour (kernel/src/console.rs).
 const CONSOLE_BG: [u8; 3] = [0x0D, 0x11, 0x17];
 
@@ -64,6 +74,95 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
 
 fn read_ppm(path: &Path) -> Result<Rgb, String> {
     png::decode_ppm(&fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?)
+}
+
+/// The value of `key=` in a shot line, as numbers separated by commas.
+fn field(line: &str, key: &str) -> Option<Vec<i64>> {
+    let v = line.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))?;
+    v.split(',').map(|n| n.parse().ok()).collect()
+}
+
+/// The bounding box `[x0, y0, x1, y1)` of the pixels that differ from
+/// `bg`, outside `exclude`.
+fn bbox(img: &Rgb, bg: [u8; 3], exclude: &[i64]) -> Option<[i64; 4]> {
+    let mut b: Option<[i64; 4]> = None;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let (xi, yi) = (i64::from(x), i64::from(y));
+            if xi >= exclude[0] && xi < exclude[2] && yi >= exclude[1] && yi < exclude[3] {
+                continue;
+            }
+            if img.pixel(x, y) != bg {
+                b = Some(match b {
+                    None => [xi, yi, xi + 1, yi + 1],
+                    Some(r) => [r[0].min(xi), r[1].min(yi), r[2].max(xi + 1), r[3].max(yi + 1)],
+                });
+            }
+        }
+    }
+    b
+}
+
+/// The harness's model of the pointer: where the hot spot must be, and the
+/// cursor's footprint relative to it.
+struct PointerModel {
+    size: (i64, i64),
+    at: Option<(i64, i64)>,
+    background: [u8; 3],
+    /// Offset of the footprint from the hot spot, and its size.
+    footprint: Option<[i64; 4]>,
+}
+
+impl PointerModel {
+    /// Moves by the `rel:` tokens of an injection, one step at a time,
+    /// kept on the screen.
+    fn inject(&mut self, spec: &str) {
+        let Some((mut x, mut y)) = self.at else { return };
+        for t in spec.split_whitespace() {
+            let parts: Vec<&str> = t.split(':').collect();
+            if let ["rel", dx, dy] = parts.as_slice() {
+                x = (x + dx.parse::<i64>().unwrap_or(0)).clamp(0, self.size.0 - 1);
+                y = (y + dy.parse::<i64>().unwrap_or(0)).clamp(0, self.size.1 - 1);
+            }
+        }
+        self.at = Some((x, y));
+    }
+
+    /// Checks a cursor shot: the position the compositor reports, and the
+    /// cursor in the screenshot.
+    fn check(&mut self, name: &str, line: &str, img: &Rgb) -> Result<(), String> {
+        let cursor = field(line, "cursor").filter(|v| v.len() == 2).ok_or(format!("{name}: no cursor= in {line:?}"))?;
+        let exclude = field(line, "exclude").filter(|v| v.len() == 4).ok_or(format!("{name}: no exclude= in {line:?}"))?;
+        if name == "cursor-start" {
+            self.size = (i64::from(img.width), i64::from(img.height));
+            self.at = Some((self.size.0 / 2, self.size.1 / 2));
+            self.background = img.pixel(0, 0);
+        }
+        let at = self.at.ok_or(format!("{name}: before cursor-start"))?;
+        if (cursor[0], cursor[1]) != at {
+            return Err(format!("{name}: the compositor has the hot spot at ({},{}), the injected moves put it at {at:?}", cursor[0], cursor[1]));
+        }
+        if !line.split_whitespace().any(|w| w == "bbox") {
+            return Ok(());
+        }
+        let found = bbox(img, self.background, &exclude);
+        if name == "cursor-start" {
+            let b = found.ok_or("cursor-start: no cursor on the screen")?;
+            let fp = [b[0] - at.0, b[1] - at.1, b[2] - b[0], b[3] - b[1]];
+            if fp[2] < 8 || fp[3] < 8 || fp[2] > 64 || fp[3] > 64 || fp[0].abs() > 8 || fp[1].abs() > 8 {
+                return Err(format!("cursor-start: the cursor's footprint {b:?} does not look like a cursor at {at:?}"));
+            }
+            self.footprint = Some(fp);
+            return Ok(());
+        }
+        let fp = self.footprint.ok_or(format!("{name}: no footprint learned"))?;
+        let (x0, y0) = (at.0 + fp[0], at.1 + fp[1]);
+        let want = [x0.max(0), y0.max(0), (x0 + fp[2]).min(self.size.0), (y0 + fp[3]).min(self.size.1)];
+        match found {
+            Some(b) if b == want => Ok(()),
+            other => Err(format!("{name}: the cursor's pixels span {other:?}, expected {want:?} (hot spot at {at:?})")),
+        }
+    }
 }
 
 /// Compares `img` with the reference `name.png`; on a mismatch writes the
@@ -116,12 +215,24 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
     let mut shots: Vec<(String, Rgb)> = Vec::new();
     let mut failures = Vec::new();
     let mut png_checked = false;
+    let mut pointer = PointerModel { size: (0, 0), at: None, background: [0; 3], footprint: None };
+    let mut injected = 0;
     loop {
         let line = s
-            .wait_for(|l| l.contains("OPOS-GUI-SHOT") || l.contains("OPOS-GUI-DONE") || l.contains("OPOS-RUN"), secs(300))
+            .wait_for(
+                |l| l.contains("OPOS-GUI-SHOT") || l.contains("OPOS-GUI-DONE") || l.contains("OPOS-RUN") || l.contains("OPOS-INJECT "),
+                secs(300),
+            )
             .ok_or("opcomp.exe stopped showing scenes")?;
         if line.contains("OPOS-RUN") {
             return Err(format!("opcomp.exe ended early: {}", line.trim()));
+        }
+        if let Some((_, spec)) = line.split_once("OPOS-INJECT ") {
+            let spec = spec.trim();
+            qmp.inject(spec).map_err(|e| format!("injecting {spec:?}: {e}"))?;
+            pointer.inject(spec);
+            injected += 1;
+            continue;
         }
         if let Some((_, rest)) = line.split_once("OPOS-GUI-DONE") {
             if rest.trim() != "failures=0" {
@@ -129,7 +240,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
             }
             break;
         }
-        let name = line.split_once("OPOS-GUI-SHOT ").map(|x| x.1.trim().to_string()).unwrap_or_default();
+        let name = line.split_once("OPOS-GUI-SHOT ").and_then(|x| x.1.split_whitespace().next()).unwrap_or_default().to_string();
         if !SCENES.contains(&name.as_str()) {
             return Err(format!("opcomp.exe showed an unknown scene {name:?}"));
         }
@@ -159,6 +270,11 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
                 failures.push(e);
             }
         }
+        if name.starts_with("cursor-") {
+            if let Err(e) = pointer.check(&name, &line, &img) {
+                failures.push(e);
+            }
+        }
         println!("    {name}: {}x{} captured", img.width, img.height);
         shots.push((name, img));
         s.send_serial("\n")?;
@@ -170,6 +286,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
     let names: Vec<&str> = shots.iter().map(|(n, _)| n.as_str()).collect();
     if names != SCENES {
         failures.push(format!("scenes shown: {names:?}, expected {SCENES:?}"));
+    }
+    if injected == 0 {
+        failures.push("opcomp.exe asked for no input".into());
     }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);
     if let (Some(a), Some(b)) = (get("damage"), get("damage-full")) {
@@ -196,6 +315,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool) -> 
     Ok(if bless {
         format!("gui: reference images written for {} scenes (review them before committing)", SCENES.len() - 1)
     } else {
-        "gui: scenes layers, damage and animation match their reference images; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the console takes the screen back".into()
+        format!(
+            "gui: {} scenes match their reference images; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs to where the harness's model puts it; the console takes the screen back",
+            SCENES.len() - 1
+        )
     })
 }
