@@ -526,8 +526,9 @@ fn apply_codes(m: &dyn Memory, frame: u64, info: u64, offset: u64, regs: &mut Re
 
 /// If `pc` is at an epilogue of `f`, emulates the rest of it on `regs` and
 /// returns true. An epilogue is: an optional `add rsp, imm` or `lea rsp,
-/// [frame + disp]`, pops of non-volatile registers, then `ret` or a `jmp`
-/// out of the function (a tail call).
+/// [frame + disp]`, pops of non-volatile registers, then `ret` or a jump
+/// that is a tail call (out of the function, to its own start, or an
+/// indirect jump marked with REX.W).
 #[allow(clippy::too_many_arguments)]
 fn in_epilog(m: &dyn Memory, pc: u64, image: &Image, f: Function, chained: bool, version: u8, info: u64, frame_reg: usize, regs: &mut Regs, loc: &mut Locations) -> Result<bool, UnwindError> {
     let base = image.base;
@@ -594,23 +595,29 @@ fn in_epilog(m: &dyn Memory, pc: u64, image: &Image, f: Function, chained: bool,
         r.gpr[RSP] = r.gpr[RSP].wrapping_add(8);
         i += if rex != 0 { 2 } else { 1 };
     }
-    // A jump ends an epilogue (as a tail call) when it leaves the function:
-    // its target is outside this entry and not in another part (a split-off
-    // fragment) of the same function. Code no table entry covers counts as
-    // another (leaf) function.
-    let _ = chained;
-    let ours = primary(m, base, f).map(|p| p.begin);
+    // A relative jump ends an epilogue (as a tail call) when it leaves the
+    // function: its target is outside this entry and not in another part
+    // (a split-off fragment) of the same function. Code no table entry
+    // covers counts as another (leaf) function. A jump to the start of the
+    // function itself is a recursive tail call: to the primary entry's
+    // start from a fragment, or to this entry's own start when it is the
+    // primary one (a fragment's start is only a continuation).
+    let primary_begin = primary(m, base, f).map(|p| base + u64::from(p.begin));
     let leaves = |target: u64| {
-        let outside = target < begin || target >= end;
+        if target >= begin && target < end {
+            return target == begin && !chained;
+        }
         let rva = target.wrapping_sub(base);
         if rva >= u64::from(image.size) {
-            return outside;
+            return true;
         }
-        let other_function = match lookup(m, image.table, image.count, rva as u32) {
-                None => true,
-                Some(g) => primary(m, base, g).map(|p| p.begin) != ours,
-            };
-        outside && other_function
+        match lookup(m, image.table, image.count, rva as u32) {
+            None => true,
+            Some(g) => {
+                let theirs = primary(m, base, g).map(|p| base + u64::from(p.begin));
+                theirs != primary_begin || Some(target) == primary_begin
+            }
+        }
     };
     // ret, ret imm16, rep ret, or such a jump.
     let tail = match at(i) {
@@ -621,9 +628,12 @@ fn in_epilog(m: &dyn Memory, pc: u64, image: &Image, f: Function, chained: bool,
             leaves(pc.wrapping_add(i as u64 + 5).wrapping_add(d as i64 as u64))
         }
         0xEB => leaves(pc.wrapping_add(i as u64 + 2).wrapping_add(at(i + 1) as i8 as u64)),
-        // jmp [rip+disp32] and rex.w jmp [rip+disp32].
+        // jmp [rip+disp32] (an import's tail call).
         0xFF if at(i + 1) == 0x25 => true,
-        0x48 if at(i + 1) == 0xFF && at(i + 2) == 0x25 => true,
+        // Any indirect jump (FF /4) with REX.W: the prefix does nothing for
+        // a jump, so compilers emit it to mark a tail call out of the
+        // function.
+        b if b & 0xF8 == 0x48 && at(i + 1) == 0xFF && (at(i + 2) >> 3) & 7 == 4 => true,
         _ => false,
     };
     if !tail {

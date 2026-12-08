@@ -352,3 +352,174 @@ fn walks_a_real_stack_like_windows() {
     assert!(descend(5) > 8);
 }
 
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn VirtualAlloc(at: *mut u8, size: usize, kind: u32, protect: u32) -> *mut u8;
+    fn VirtualFree(at: *mut u8, size: usize, kind: u32) -> i32;
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlAddFunctionTable(table: *const Function, count: u32, base: u64) -> u8;
+    fn RtlDeleteFunctionTable(table: *const Function) -> u8;
+}
+
+/// Which jumps end an epilogue: synthetic functions in executable memory,
+/// their table registered with Windows (so that its jump-target lookups
+/// see the same functions), unwound by both unwinders at every
+/// instruction of an `add rsp, 20h; pop rbx; <jump>` epilogue.
+///
+/// The image: A at 0x1000 (`push rbx; sub rsp, 20h`), B at 0x1100, a
+/// fragment of A (chained information), C at 0x1200, another function
+/// like A, and code no entry covers at 0x1800.
+#[test]
+fn epilogue_jumps_match_windows() {
+    const A: u32 = 0x1000;
+    const B: u32 = 0x1100;
+    const C: u32 = 0x1200;
+    const LEAF: u32 = 0x1800;
+    const LEN: u32 = 0x40;
+    // A jump at the end of the epilogue: its bytes, a short jump to the
+    // start of the entry it is in, or a near jump to an RVA.
+    enum Jump {
+        Bytes(&'static [u8]),
+        Rel8Start,
+        Rel32(u32),
+    }
+    let cases: &[(&str, Jump)] = &[
+        ("rex.w jmp rax", Jump::Bytes(&[0x48, 0xFF, 0xE0])),
+        ("rex.w jmp [rax+10h]", Jump::Bytes(&[0x48, 0xFF, 0x60, 0x10])),
+        ("rex.w jmp [rax]", Jump::Bytes(&[0x48, 0xFF, 0x20])),
+        ("rex.wr jmp rax", Jump::Bytes(&[0x4C, 0xFF, 0xE0])),
+        ("rex.wb jmp r11", Jump::Bytes(&[0x49, 0xFF, 0xE3])),
+        ("rex.w jmp [rip+x]", Jump::Bytes(&[0x48, 0xFF, 0x25, 0, 0, 0, 0])),
+        ("jmp [rip+x]", Jump::Bytes(&[0xFF, 0x25, 0, 0, 0, 0])),
+        ("jmp rax", Jump::Bytes(&[0xFF, 0xE0])),
+        ("rex.b jmp r11", Jump::Bytes(&[0x41, 0xFF, 0xE3])),
+        ("jmp [rax+10h]", Jump::Bytes(&[0xFF, 0x60, 0x10])),
+        ("rex.w call rax", Jump::Bytes(&[0x48, 0xFF, 0xD0])),
+        ("rex.w jmp far [rax]", Jump::Bytes(&[0x48, 0xFF, 0x28])),
+        ("ret", Jump::Bytes(&[0xC3])),
+        ("int3", Jump::Bytes(&[0xCC])),
+        ("jmp rel32 A", Jump::Rel32(A)),
+        ("jmp rel8 own start", Jump::Rel8Start),
+        ("jmp rel32 A+5", Jump::Rel32(A + 5)),
+        ("jmp rel32 B", Jump::Rel32(B)),
+        ("jmp rel32 B+4", Jump::Rel32(B + 4)),
+        ("jmp rel32 C", Jump::Rel32(C)),
+        ("jmp rel32 C+5", Jump::Rel32(C + 5)),
+        ("jmp rel32 leaf", Jump::Rel32(LEAF)),
+    ];
+    // SAFETY: a fresh read-write-execute allocation.
+    let mem = unsafe { VirtualAlloc(core::ptr::null_mut(), 0x10000, 0x3000, 0x40) };
+    assert!(!mem.is_null());
+    let base = mem as u64;
+    // SAFETY: the allocation, 0x10000 bytes, used only through this slice
+    // (and by the unwinders, which only read it).
+    let image_bytes = unsafe { core::slice::from_raw_parts_mut(mem, 0x10000) };
+    // Unwind information: A and C `push rbx; sub rsp, 20h` (version 1,
+    // prologue 5 bytes, two codes); B chained to A.
+    let ui_a = 0x2000usize;
+    image_bytes[ui_a..ui_a + 8].copy_from_slice(&[1, 5, 2, 0, 5, 0x32, 1, 0x30]);
+    let ui_b = 0x2040usize;
+    image_bytes[ui_b..ui_b + 4].copy_from_slice(&[1 | (UNW_FLAG_CHAININFO as u8) << 3, 0, 0, 0]);
+    for (i, v) in [A, A + LEN, ui_a as u32].iter().enumerate() {
+        image_bytes[ui_b + 4 + 4 * i..ui_b + 8 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    let table = [
+        Function { begin: A, end: A + LEN, unwind: ui_a as u32 },
+        Function { begin: B, end: B + LEN, unwind: ui_b as u32 },
+        Function { begin: C, end: C + LEN, unwind: ui_a as u32 },
+    ];
+    for (i, f) in table.iter().enumerate() {
+        for (j, v) in [f.begin, f.end, f.unwind].iter().enumerate() {
+            let at = 0x3000 + 12 * i + 4 * j;
+            image_bytes[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let table_ptr = (base + 0x3000) as *const Function;
+    // SAFETY: a sorted table inside the allocation, removed below.
+    assert!(unsafe { RtlAddFunctionTable(table_ptr, 3, base) } != 0);
+    let image = Image { base, size: 0x10000, table: base + 0x3000, count: 3 };
+    let prologue: &[u8] = &[0x53, 0x48, 0x83, 0xEC, 0x20];
+    let epilogue: &[u8] = &[0x48, 0x83, 0xC4, 0x20, 0x5B];
+    let mut stack = vec![0u64; 256];
+    let (mut epilogues, mut bodies) = (0, 0);
+    for (name, jump) in cases {
+        // The epilogue in A (after its prologue) and in B (fragment code).
+        for (fi, start) in [(0usize, A), (1, B)] {
+            let code = &mut image_bytes[start as usize..(start + LEN) as usize];
+            code.fill(0xCC);
+            let mut len = 0;
+            if fi == 0 {
+                code[..prologue.len()].copy_from_slice(prologue);
+                len = prologue.len();
+            }
+            code[len..len + 4].fill(0x90);
+            len += 4;
+            let epi_at = len;
+            code[len..len + epilogue.len()].copy_from_slice(epilogue);
+            len += epilogue.len();
+            let jump_at = len;
+            match jump {
+                Jump::Bytes(b) => code[len..len + b.len()].copy_from_slice(b),
+                Jump::Rel8Start => {
+                    code[len] = 0xEB;
+                    code[len + 1] = (-(len as i8 + 2)) as u8;
+                }
+                Jump::Rel32(t) => {
+                    let d = (i64::from(*t) - i64::from(start + len as u32 + 5)) as i32;
+                    code[len] = 0xE9;
+                    code[len + 1..len + 5].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+            let f = table[fi];
+            // At each instruction of the epilogue: add, pop, jump.
+            for (k, off) in [epi_at, epi_at + 4, jump_at].into_iter().enumerate() {
+                let pc = base + u64::from(start) + off as u64;
+                let lo = stack.as_ptr() as u64;
+                for (i, w) in stack.iter_mut().enumerate() {
+                    *w = 0x5000_0000 + i as u64;
+                }
+                let mut regs = Regs::default();
+                for (i, g) in regs.gpr.iter_mut().enumerate() {
+                    *g = 0x7000_0000 + i as u64;
+                }
+                // Before the add, after it, after the pop.
+                regs.gpr[RSP] = lo + 64 * 8 + [0, 0x20, 0x28][k];
+                regs.rip = pc;
+                let at = format!("{name} in {} at +{off:#x}", ["A", "B"][fi]);
+                let mut theirs = Ctx::from(&regs);
+                let (mut data, mut est) = (0u64, 0u64);
+                let mut their_loc = Locations::default();
+                // SAFETY: a registered function; the registers point into
+                // the fake stack.
+                let handler = unsafe { RtlVirtualUnwind(UNW_FLAG_EHANDLER, base, pc, &f, &mut theirs, &mut data, &mut est, &mut their_loc) };
+                let mut ours = regs;
+                let mut our_loc = Locations::default();
+                let step = virtual_unwind(UNW_FLAG_EHANDLER, &image, pc, f, &mut ours, Some(&mut our_loc), &Raw).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let t = theirs.regs();
+                assert_eq!(ours.rip, t.rip, "rip, {at}");
+                assert_eq!(ours.gpr, t.gpr, "registers, {at}");
+                assert_eq!(step.establisher, est, "establisher frame, {at}");
+                assert_eq!(step.handler.unwrap_or(0), handler, "handler, {at}");
+                assert_eq!(our_loc.gpr, their_loc.gpr, "save locations, {at}");
+                if k == 2 {
+                    // At the jump an epilogue returns to [rsp] (word 69);
+                    // the body's unwind codes release the frame again.
+                    if t.rip == 0x5000_0000 + 69 {
+                        epilogues += 1;
+                    } else {
+                        bodies += 1;
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: registered above.
+    unsafe { RtlDeleteFunctionTable(table_ptr) };
+    // SAFETY: allocated above; nothing refers to it any more.
+    unsafe { VirtualFree(mem, 0, 0x8000) };
+    assert!(epilogues > 10 && bodies > 10, "{epilogues} epilogues, {bodies} bodies");
+}
+
