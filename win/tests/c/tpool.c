@@ -255,6 +255,19 @@ static VOID CALLBACK count_x(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
     InterlockedIncrement(&xruns);
 }
 
+static HANDLE let_go;
+static volatile LONG let_go_done;
+
+static VOID CALLBACK lets_go_then_sleeps(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)ctx;
+    (void)w;
+    DisassociateCurrentThreadFromCallback(inst);
+    SetEvent(let_go);
+    Sleep(400);
+    let_go_done = 1;
+}
+
 /* Sorts `s` (a few letters) so that the order of calls does not matter. */
 static const char *sorted(char *s, LONG n)
 {
@@ -649,6 +662,24 @@ int main(void)
         Sleep(200);
         printf("closed with two queued, members closed %s: ran %ld time(s) by the return, %ld in all; cancel callback for \"%s\"\n", cancel ? "cancelling" : "not cancelling", at, xruns, sorted(cancelled, ncancelled));
     }
+
+    /* A callback that let go of its object still holds up closing the
+       group's members (not WaitForThreadpoolWorkCallbacks). */
+    TP_CALLBACK_ENVIRON denv;
+    InitializeThreadpoolEnvironment(&denv);
+    SetThreadpoolCallbackCleanupGroup(&denv, g, on_cancel);
+    let_go = CreateEventA(NULL, FALSE, FALSE, NULL);
+    cancel_calls = 0;
+    ncancelled = 0;
+    w = CreateThreadpoolWork(lets_go_then_sleeps, (PVOID)'D', &denv);
+    SubmitThreadpoolWork(w);
+    WaitForSingleObject(let_go, INFINITE);
+    WaitForThreadpoolWorkCallbacks(w, FALSE);
+    LONG over = let_go_done;
+    CloseThreadpoolCleanupGroupMembers(g, FALSE, (PVOID)0xC1EA);
+    LONG over_now = let_go_done;
+    printf("a callback that let go of its object: over when the wait returned: %s, when the members were closed: %s; cancel callback for \"%s\"\n", yes(over), yes(over_now), sorted(cancelled, ncancelled));
+    DestroyThreadpoolEnvironment(&denv);
     CloseThreadpoolCleanupGroup(g);
     DestroyThreadpoolEnvironment(&genv);
     CloseThreadpool(pool);

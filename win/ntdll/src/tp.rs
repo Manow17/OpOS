@@ -105,12 +105,18 @@ struct Object {
     library: usize,
     /// Callbacks queued and not started.
     pending: u32,
-    /// Callbacks running (and still associated with the object).
+    /// Callbacks running and still associated with the object: what
+    /// waiting for its callbacks waits for.
     running: u32,
+    /// Callbacks running, associated or not (one that called
+    /// `TpDisassociateCallback` too): what closing its cleanup group's
+    /// members waits for.
+    executing: u32,
     in_queue: bool,
     closed: bool,
-    /// The handle held by the application, each pending and running
-    /// callback, and the registration of a timer or a wait.
+    /// The handle held by the application, each pending callback and each
+    /// running one (until it returns, associated or not), and the
+    /// registration of a timer or a wait.
     refs: u32,
     timer_set: bool,
     timer_linked: bool,
@@ -447,7 +453,8 @@ unsafe fn cancel_pending(o: *mut Object) {
     }
 }
 
-/// Waits until no callback of `o` is queued or running.
+/// Waits until no callback of `o` is queued or running (callbacks that let
+/// go of the object are not waited for).
 ///
 /// # Safety
 /// The lock is held; `o` does not go away meanwhile.
@@ -455,6 +462,20 @@ unsafe fn wait_idle(o: *mut Object) {
     // SAFETY: the caller's contract.
     unsafe {
         while (*o).pending > 0 || (*o).running > 0 {
+            sleep_on(&LOCK.done, None);
+        }
+    }
+}
+
+/// Waits until no callback of `o` is queued or running, those that let go
+/// of the object included.
+///
+/// # Safety
+/// The lock is held; `o` does not go away meanwhile.
+unsafe fn wait_over(o: *mut Object) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        while (*o).pending > 0 || (*o).executing > 0 {
             sleep_on(&LOCK.done, None);
         }
     }
@@ -504,6 +525,7 @@ unsafe extern "system" fn worker(pool: usize) -> u32 {
             // running callback's.
             (*o).pending -= 1;
             (*o).running += 1;
+            (*o).executing += 1;
             let result = if (*o).kind == Kind::Wait && !(*o).results.is_empty() { (*o).results.remove(0) } else { WAIT_OBJECT_0 };
             if (*o).pending > 0 {
                 enqueue(o);
@@ -572,12 +594,14 @@ fn finish(inst: &mut Instance) {
         }
     }
     lock();
-    if inst.associated {
-        // SAFETY: the running callback holds a reference on the object.
-        unsafe {
+    // SAFETY: the running callback holds a reference on the object until
+    // now, associated or not.
+    unsafe {
+        if inst.associated {
             (*inst.object).running -= 1;
-            unref(inst.object, 1);
         }
+        (*inst.object).executing -= 1;
+        unref(inst.object, 1);
     }
     LOCK.done.wake_all();
     unlock();
@@ -893,6 +917,7 @@ unsafe fn new_object(kind: Kind, callback: usize, context: usize, env: usize, qu
             library: s.library,
             pending: 0,
             running: 0,
+            executing: 0,
             in_queue: false,
             // A simple callback has no handle: only its one callback refers
             // to it.
@@ -1234,7 +1259,7 @@ pub unsafe extern "system" fn TpReleaseCleanupGroupMembers(group: usize, cancel:
                 }
             }
             for &o in &batch {
-                wait_idle(o);
+                wait_over(o);
                 // The callbacks are over: the application can free what the
                 // object's context stands for.
                 let (callback, context) = ((*o).cancel_callback, (*o).context);
@@ -1432,7 +1457,9 @@ pub unsafe extern "system" fn TpCallbackMayRunLong(instance: usize) -> i32 {
 }
 
 /// The callback stops counting for the object it was called for: waiting
-/// for the object's callbacks does not wait for it.
+/// for the object's callbacks does not wait for it. Closing the members of
+/// the object's cleanup group still does, and the object (with the library
+/// its environment keeps loaded) stays until the callback returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn TpDisassociateCallback(instance: usize) {
     let instance = instance as *mut Instance;
@@ -1442,7 +1469,6 @@ pub unsafe extern "system" fn TpDisassociateCallback(instance: usize) {
         if (*instance).associated {
             (*instance).associated = false;
             (*(*instance).object).running -= 1;
-            unref((*instance).object, 1);
             LOCK.done.wake_all();
         }
     }
