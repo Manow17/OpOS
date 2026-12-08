@@ -74,6 +74,37 @@ fn single_characters_match_windows() {
     assert!(bad.is_empty(), "{} differences:\n{}", bad.len(), bad.join("\n"));
 }
 
+/// The characters not measured get keys of their own, after the Latin
+/// letters in code-unit order: no two compare equal (on Windows
+/// `U+4E00`/`U+4E01`, `U+0401`/`U+0402` and `U+3001`/`U+3002` differ too,
+/// though Windows orders such characters by its own tables).
+#[test]
+fn unmeasured_characters_are_distinct() {
+    for f in FLAGS {
+        let key = |c: u16| {
+            let mut k = Vec::new();
+            sort_key(&[c], Table::Default, f, &mut k);
+            k
+        };
+        let z = key(u16::from(b'z'));
+        let mut prev: Option<(u16, Vec<u8>)> = None;
+        for c in 1..=0xFFFFu16 {
+            if WEIGHTS.binary_search_by_key(&c, |&(k, _)| k).is_ok() {
+                continue;
+            }
+            let k = key(c);
+            assert!(k > z, "U+{c:04X} {f:?} does not sort after z");
+            if let Some((p, pk)) = &prev {
+                assert!(k > *pk, "U+{c:04X} {f:?} does not sort after U+{p:04X}: {k:02X?} {pk:02X?}");
+            }
+            prev = Some((c, k));
+        }
+        for (a, b) in [(0x4E00, 0x4E01), (0x0401, 0x0402), (0x3001, 0x3002), (0xFF41, 0xF941)] {
+            assert_ne!(compare(&[a], &[b], Table::Default, f), Ordering::Equal, "U+{a:04X} U+{b:04X} {f:?}");
+        }
+    }
+}
+
 /// Random strings over letters, digits, symbols and the special
 /// characters: keys and comparisons.
 #[test]

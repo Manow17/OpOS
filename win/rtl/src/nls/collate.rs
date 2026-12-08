@@ -24,7 +24,8 @@
 //! 1252 were measured on Windows (`tools/sortkeys`); the Swedish and
 //! Spanish tables differ from the default in the letters listed below.
 //! Other characters get weights in code-unit order after the Latin letters
-//! (Windows orders them by its own tables).
+//! (Windows orders them by its own tables), two sort elements each so that
+//! no two of them compare equal.
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -95,9 +96,14 @@ fn weight(c: u16, table: Table) -> W {
     if c == 0 {
         return W::Ignore;
     }
-    // Not measured: after the Latin letters, in code-unit order.
+    // Not measured: after the Latin letters (script 0x0E), in code-unit
+    // order. Weight bytes cannot be 0 or 1 (the key's separators), so one
+    // element of two bytes cannot tell 65536 characters apart. Two elements
+    // carry the code unit: its top 4 bits in the script byte (0x10-0x1F),
+    // the next 6 and the low 6 bits each plus 2 in the next two bytes.
     let case = if super::ctype1(c) & super::C1_UPPER != 0 { 0x12 } else { 0x02 };
-    W::One([0x10 + (c >> 8).min(0xEF) as u8, (c as u8).max(2), 0x02, case])
+    let part = |bits: u16| 0x02 + (bits & 0x3F) as u8;
+    W::Two([0x10 + (c >> 12) as u8, part(c >> 6), 0x02, case], [part(c), 0x02, 0x02, 0x02])
 }
 
 /// Windows's best fit for a Latin letter with a diacritic that a code page
