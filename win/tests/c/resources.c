@@ -912,6 +912,103 @@ static void ansi_in_copies(void)
     free(buf);
 }
 
+/* --------------------------------------- many entries, long names ---- */
+
+static BOOL CALLBACK long_type_a(HMODULE m, LPSTR type, LONG_PTR stop)
+{
+    (void)m;
+    printf("  type of %d characters\n", IS_INTRESOURCE(type) ? -1 : (int)strlen(type));
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK long_type_w(HMODULE m, LPWSTR type, LONG_PTR stop)
+{
+    (void)m;
+    printf("  type of %d characters\n", IS_INTRESOURCE(type) ? -1 : (int)wcslen(type));
+    return ++calls != (int)stop;
+}
+
+static BOOL CALLBACK long_name_w(HMODULE m, LPCWSTR type, LPWSTR name, LONG_PTR stop)
+{
+    (void)m;
+    printf("  type of %d characters, name of %d\n", IS_INTRESOURCE(type) ? -1 : (int)wcslen(type), IS_INTRESOURCE(name) ? -1 : (int)wcslen(name));
+    return ++calls != (int)stop;
+}
+
+/* A data file made here: 65535 types, each with the same 65535 names (all
+   one name of 65535 characters). The enumerations give the entries one by
+   one, as far as the callback goes. */
+static void many_names(void)
+{
+    const DWORD n = 65535, chars = 65535;
+    char name[MAX_PATH];
+    printf("== 65535 entries named by one name of 65535 characters\n");
+    strcpy(name, path);
+    strcpy(name + strlen(name) - 4, ".many");
+    DWORD names_at = 16 + 8 * n, empty_at = names_at + 16 + 8 * n, name_at = empty_at + 16;
+    DWORD rsrc = name_at + 2 + 2 * chars, raw = (rsrc + 0x1FF) & ~0x1FF, len = 0x200 + raw;
+    unsigned char *f = (unsigned char *)calloc(1, len);
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)f;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x40;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(f + 0x40);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL | IMAGE_FILE_LARGE_ADDRESS_AWARE;
+    IMAGE_OPTIONAL_HEADER64 *o = &nt->OptionalHeader;
+    o->Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    o->ImageBase = 0x180000000ull;
+    o->SectionAlignment = 0x1000;
+    o->FileAlignment = 0x200;
+    o->MajorOperatingSystemVersion = 6;
+    o->MajorSubsystemVersion = 6;
+    o->SizeOfImage = 0x1000 + ((rsrc + 0xFFF) & ~0xFFF);
+    o->SizeOfHeaders = 0x200;
+    o->Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
+    o->NumberOfRvaAndSizes = 16;
+    o->DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress = 0x1000;
+    o->DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size = rsrc;
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+    memcpy(s->Name, ".rsrc", 5);
+    s->Misc.VirtualSize = rsrc;
+    s->VirtualAddress = 0x1000;
+    s->SizeOfRawData = raw;
+    s->PointerToRawData = 0x200;
+    s->Characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+    unsigned char *r = f + 0x200;
+    ((IMAGE_RESOURCE_DIRECTORY *)r)->NumberOfNamedEntries = (WORD)n;
+    ((IMAGE_RESOURCE_DIRECTORY *)(r + names_at))->NumberOfNamedEntries = (WORD)n;
+    IMAGE_RESOURCE_DIRECTORY_ENTRY *types = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(r + 16);
+    IMAGE_RESOURCE_DIRECTORY_ENTRY *names = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(r + names_at + 16);
+    for (DWORD i = 0; i < n; i++) {
+        types[i].Name = 0x80000000 | name_at;
+        types[i].OffsetToData = 0x80000000 | names_at;
+        names[i].Name = 0x80000000 | name_at;
+        names[i].OffsetToData = 0x80000000 | empty_at;
+    }
+    *(WORD *)(r + name_at) = (WORD)chars;
+    WCHAR *type_name = (WCHAR *)calloc(chars + 1, sizeof(WCHAR));
+    for (DWORD i = 0; i < chars; i++)
+        ((WCHAR *)(r + name_at + 2))[i] = type_name[i] = L'A';
+    write_bytes(name, f, len);
+    free(f);
+
+    SetLastError(0xDEAD);
+    HMODULE h = LoadLibraryExA(name, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    DWORD e = GetLastError();
+    printf("  as a data file: handle & 3: %d, error %lu\n", (int)((ULONG_PTR)h & 3), e);
+    if (h) {
+        RUN("EnumResourceTypesA, stopped at 1", EnumResourceTypesA(h, long_type_a, 1));
+        RUN("EnumResourceTypesW, stopped at 3", EnumResourceTypesW(h, long_type_w, 3));
+        RUN("EnumResourceNamesW, stopped at 2", EnumResourceNamesW(h, type_name, long_name_w, 2));
+        FreeLibrary(h);
+    }
+    free(type_name);
+    DeleteFileA(name);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -949,6 +1046,7 @@ int main(void)
     past_the_end();
     laid_out_otherwise();
     ansi_in_copies();
+    many_names();
     DeleteFileA(copy);
     DeleteFileA(text);
     return 0;

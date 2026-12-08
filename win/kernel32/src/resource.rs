@@ -13,8 +13,8 @@
 //! FindResource's own choice (see `opos_rtl::pe::res::Tree::find_language`).
 //!
 //! Enumerations go through the directory in its order (names first, then
-//! numbers) and stop with ERROR_RESOURCE_ENUM_USER_STOP when the callback
-//! returns FALSE. The callbacks get the module handle as given; the
+//! numbers), one entry at a time, and stop with
+//! ERROR_RESOURCE_ENUM_USER_STOP when the callback returns FALSE. The callbacks get the module handle as given; the
 //! ANSI ones get the type and name as looked up (upper case, `"#n"` as a
 //! number), the wide ones the caller's own. There are no .mui files: the
 //! Ex forms enumerate the module itself (RESOURCE_ENUM_LN) and find
@@ -218,9 +218,37 @@ pub extern "system" fn FreeResource(_data: usize) -> i32 {
 
 // ------------------------------------------------------- enumeration ----
 
-/// The entries of the directory `path` leads to in `module`: each entry's
-/// number, or its name (a NUL-terminated copy).
-fn directory(module_handle: usize, path: &[usize]) -> Result<Vec<Entry>, i32> {
+/// A table of a module's resource directory, read entry by entry (as
+/// Windows does: a table may name a great many entries, each by a long
+/// name, so nothing is gathered first).
+struct Dir {
+    tree: Tree<'static>,
+    table: u32,
+    /// The status of a read past the directory.
+    past: i32,
+}
+
+impl Dir {
+    fn count(&self) -> Result<u32, i32> {
+        self.tree.count(self.table).map_err(|_| self.past)
+    }
+
+    /// Entry `i`: its number, or its name (a NUL-terminated copy).
+    fn entry(&self, i: u32) -> Result<Entry, i32> {
+        let e = self.tree.entry(self.table, i).map_err(|_| self.past)?;
+        match e.key {
+            Key::Num(n) => Ok(Entry::Num(n)),
+            Key::Name(at) => {
+                let mut v = self.tree.name(at).map_err(|_| self.past)?;
+                v.push(0);
+                Ok(Entry::Name(v))
+            }
+        }
+    }
+}
+
+/// The table the directory `path` leads to in `module`.
+fn directory(module_handle: usize, path: &[usize]) -> Result<Dir, i32> {
     let m = module(module_handle);
     let (mut root, mut size, mut past) = (0usize, 0usize, 0i32);
     // SAFETY: valid out pointers.
@@ -236,19 +264,8 @@ fn directory(module_handle: usize, path: &[usize]) -> Result<Vec<Entry>, i32> {
     }
     // SAFETY: ntdll checked the directory readable; the module stays loaded
     // while the caller enumerates it.
-    let t = Tree::new(unsafe { core::slice::from_raw_parts(root as *const u8, size) });
-    let entries = t.entries((dir - root) as u32).map_err(|_| past)?;
-    entries
-        .iter()
-        .map(|e| match e.key {
-            Key::Num(n) => Ok(Entry::Num(n)),
-            Key::Name(at) => {
-                let mut v = t.name(at).map_err(|_| past)?;
-                v.push(0);
-                Ok(Entry::Name(v))
-            }
-        })
-        .collect()
+    let tree = Tree::new(unsafe { core::slice::from_raw_parts(root as *const u8, size) });
+    Ok(Dir { tree, table: (dir - root) as u32, past })
 }
 
 enum Entry {
@@ -288,16 +305,20 @@ impl Entry {
 /// success sets the last error to 0 (EnumResourceLanguages does; the
 /// others leave it).
 fn enumerate(module_handle: usize, path: &[usize], has_callback: bool, languages: bool, mut each: impl FnMut(&Entry) -> bool) -> i32 {
-    let entries = match directory(module_handle, path) {
-        Ok(e) => e,
+    let (dir, count) = match directory(module_handle, path).and_then(|d| d.count().map(|n| (d, n))) {
+        Ok(x) => x,
         Err(s) => return fail(s),
     };
-    if !has_callback && !entries.is_empty() {
+    if !has_callback && count > 0 {
         SetLastError(ERROR_NOACCESS);
         return 0;
     }
-    for e in &entries {
-        if !each(e) {
+    for i in 0..count {
+        let e = match dir.entry(i) {
+            Ok(e) => e,
+            Err(s) => return fail(s),
+        };
+        if !each(&e) {
             SetLastError(ERROR_RESOURCE_ENUM_USER_STOP);
             return 0;
         }
