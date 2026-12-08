@@ -3,6 +3,10 @@
    (decoding its length) with a quotient of its choosing in RAX, and lets
    the program continue; the continue handlers run after it.
 
+   A single-step trap (the trap flag set by the program) reaches a
+   vectored handler once: the context it sees has the trap flag clear, so
+   continuing does not step again.
+
    The last part writes through a null pointer with no handler to take it
    (the vectored handler sees it and passes; there is no top-level filter):
    the process ends with the fault's status, 0xC0000005, as on Windows.
@@ -11,6 +15,9 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 static const char *yes(int b)
 {
@@ -114,6 +121,31 @@ NOINLINE static unsigned divide_unsigned(unsigned a, unsigned b)
     return a / b;
 }
 
+static volatile LONG steps;
+static volatile DWORD step_flags;
+static volatile int sink;
+
+static LONG CALLBACK on_step(PEXCEPTION_POINTERS e)
+{
+    if (e->ExceptionRecord->ExceptionCode != STATUS_SINGLE_STEP)
+        return EXCEPTION_CONTINUE_SEARCH;
+    if (steps == 0)
+        step_flags = e->ContextRecord->EFlags;
+    /* Should the flag stay set, stop after 50 steps. */
+    if (InterlockedIncrement(&steps) > 50)
+        e->ContextRecord->EFlags &= ~0x100u;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void set_trap_flag(void)
+{
+#ifdef _MSC_VER
+    __writeeflags(__readeflags() | 0x100);
+#else
+    __asm__ volatile("pushfq\n\torq $0x100, (%%rsp)\n\tpopfq" ::: "memory", "cc");
+#endif
+}
+
 int main(void)
 {
     PVOID handler = AddVectoredExceptionHandler(1, skip_divide);
@@ -136,6 +168,15 @@ int main(void)
     printf("7 / 7 = %d; handlers ran: \"%s\"\n", divide(seven, seven), trail);
 
     printf("continue handler removed: %s\n", yes(RemoveVectoredContinueHandler(cont)));
+
+    /* A single-step trap. */
+    PVOID step = AddVectoredExceptionHandler(1, on_step);
+    set_trap_flag();
+    sink = 1;
+    sink = 2;
+    sink = 3;
+    RemoveVectoredExceptionHandler(step);
+    printf("single-step: %ld trap(s), trap flag in the handler's context: %s\n", steps, yes(step_flags & 0x100));
 
     /* Nothing takes this one: the process ends with its status. */
     SetUnhandledExceptionFilter(NULL);

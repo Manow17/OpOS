@@ -811,6 +811,9 @@ pub fn user_exception(frame: &mut InterruptFrame) {
             }
             // A #GP access violation: the faulting address is unknown.
             13 if status == ACCESS_VIOLATION => params = &gp,
+            // A single-step trap: the handlers see the trap flag clear, as
+            // on Windows, so continuing does not step again.
+            1 => frame.rflags &= !0x100,
             _ => {}
         }
         let address = frame.rip;
