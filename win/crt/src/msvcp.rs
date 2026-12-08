@@ -210,12 +210,13 @@ unsupported!(
 // The math functions it imports (`_dclass`, `powf`, `lgamma`, ...) are in
 // math.rs.
 
-/// `wcstof`.
+/// `wcstof`: rounded once, to single precision (not to a double first),
+/// with ERANGE past the range, as `strtof`.
 ///
 /// # Safety
 /// As for `wcstod`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wcstof(s: *const u16, end: *mut *mut u16) -> f32 {
-    // SAFETY: the caller's contract.
-    unsafe { crate::convert::wcstod(s, end) as f32 }
+    // SAFETY: the caller's contract; no locale (the current one).
+    unsafe { crate::convert::_wcstof_l(s, end, core::ptr::null()) }
 }
