@@ -212,6 +212,111 @@ pub unsafe extern "system" fn GetProcessAffinityMask(_process: usize, process_ma
     1
 }
 
+const RELATION_NUMA_NODE: u32 = 1;
+const RELATION_PROCESSOR_PACKAGE: u32 = 3;
+const RELATION_GROUP: u32 = 4;
+const RELATION_NUMA_NODE_EX: u32 = 6;
+const RELATION_ALL: u32 = 0xFFFF;
+/// The relations Windows knows (RelationProcessorCore to
+/// RelationProcessorModule, and RelationAll).
+const RELATION_LAST: u32 = 7;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_GEN_FAILURE: u32 = 31;
+const ERROR_NOACCESS: u32 = 998;
+
+/// The SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entry for `relation` on a
+/// machine with `n` processors, and its size; None for a relation not
+/// answered. Every entry starts with Relationship and Size.
+fn processor_entry(relation: u32, n: u32) -> Option<([u8; 80], usize)> {
+    let all = if n >= u64::BITS { u64::MAX } else { (1u64 << n) - 1 };
+    let mut e = [0u8; 80];
+    let (kind, size) = match relation {
+        // GROUP_RELATIONSHIP: MaximumGroupCount and ActiveGroupCount (1),
+        // 20 reserved bytes, then PROCESSOR_GROUP_INFO at 32:
+        // MaximumProcessorCount, ActiveProcessorCount, 38 reserved bytes,
+        // ActiveProcessorMask at 72.
+        RELATION_GROUP => {
+            e[8] = 1;
+            e[10..12].copy_from_slice(&1u16.to_le_bytes());
+            e[32] = n.min(64) as u8;
+            e[33] = n.min(64) as u8;
+            e[72..80].copy_from_slice(&all.to_le_bytes());
+            (RELATION_GROUP, 80)
+        }
+        // PROCESSOR_RELATIONSHIP (Flags, EfficiencyClass, 20 reserved
+        // bytes) and NUMA_NODE_RELATIONSHIP (NodeNumber 0, 18 reserved
+        // bytes) both end with GroupCount at 30 and one GROUP_AFFINITY at
+        // 32: the mask, then the group (0). RelationNumaNodeEx answers with
+        // RelationNumaNode entries, as on Windows.
+        RELATION_PROCESSOR_PACKAGE | RELATION_NUMA_NODE | RELATION_NUMA_NODE_EX => {
+            e[30..32].copy_from_slice(&1u16.to_le_bytes());
+            e[32..40].copy_from_slice(&all.to_le_bytes());
+            (if relation == RELATION_PROCESSOR_PACKAGE { RELATION_PROCESSOR_PACKAGE } else { RELATION_NUMA_NODE }, 48)
+        }
+        _ => return None,
+    };
+    e[0..4].copy_from_slice(&kind.to_le_bytes());
+    e[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    Some((e, size))
+}
+
+/// The processors' layout, for three relations: RelationGroup, one
+/// processor group holding every processor (Windows too has a single group
+/// on machines with up to 64 processors); RelationNumaNode(Ex), one node
+/// (OpOS does not tell memory nodes apart); RelationProcessorPackage, one
+/// package holding every processor (the machine's topology is not read, so
+/// a machine with several sockets is still described as one; the count of
+/// processors, which is what the C++ library's hardware_concurrency adds
+/// up, is right). Cores, caches, dies, modules and RelationAll would need
+/// that topology: they fail with ERROR_CALL_NOT_IMPLEMENTED.
+///
+/// The length rules are Windows's (measured): no `length` is
+/// ERROR_INVALID_PARAMETER; a relation that does not exist is
+/// ERROR_GEN_FAILURE with a length of 0; a buffer too short is
+/// ERROR_INSUFFICIENT_BUFFER with the length needed, and nothing written; a
+/// null buffer long enough is ERROR_NOACCESS. Success leaves the last
+/// error alone.
+///
+/// # Safety
+/// `buffer` is null or has `*length` writable bytes; `length` is null or
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetLogicalProcessorInformationEx(relation: u32, buffer: *mut u8, length: *mut u32) -> i32 {
+    if length.is_null() {
+        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if relation > RELATION_LAST && relation != RELATION_ALL {
+        // SAFETY: the caller's length.
+        unsafe { length.write(0) };
+        SetLastError(ERROR_GEN_FAILURE);
+        return 0;
+    }
+    // SAFETY: a PEB field.
+    let n = unsafe { (peb().add(P::NUMBER_OF_PROCESSORS) as *const u32).read() };
+    let Some((entry, size)) = processor_entry(relation, n) else {
+        SetLastError(crate::error::ERROR_CALL_NOT_IMPLEMENTED);
+        return 0;
+    };
+    // SAFETY: the caller's length.
+    if (unsafe { length.read() } as usize) < size {
+        // SAFETY: as above.
+        unsafe { length.write(size as u32) };
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if buffer.is_null() {
+        SetLastError(ERROR_NOACCESS);
+        return 0;
+    }
+    // SAFETY: the caller's buffer has room (checked above), and its length.
+    unsafe {
+        core::ptr::copy_nonoverlapping(entry.as_ptr(), buffer, size);
+        length.write(size as u32);
+    }
+    1
+}
+
 /// Setting the mask it already has succeeds; restricting a process to
 /// fewer processors is not supported.
 #[unsafe(no_mangle)]

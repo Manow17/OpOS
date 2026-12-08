@@ -71,5 +71,8 @@ int main(void)
     }
     runner.join();
     printf("done\n");
+    /* The machine's processors (MSVC's library counts them with
+       GetLogicalProcessorInformationEx). */
+    printf("hardware_concurrency() > 0: %s\n", std::thread::hardware_concurrency() > 0 ? "yes" : "no");
     return 0;
 }

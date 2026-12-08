@@ -41,8 +41,6 @@ failing! {
     SetFileTime -> i32 = 0;
     /// `GetTempPathW`: there is no temporary directory.
     GetTempPathW -> u32 = 0;
-    /// `GetLogicalProcessorInformationEx`: the processor layout is not reported.
-    GetLogicalProcessorInformationEx -> i32 = 0;
     /// `CreateSymbolicLinkW`: file systems here have no links.
     CreateSymbolicLinkW -> u8 = 0;
     /// `CreateHardLinkW`: see [`CreateSymbolicLinkW`].
