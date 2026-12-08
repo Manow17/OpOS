@@ -58,9 +58,3 @@ failing! {
 pub extern "system" fn GetCurrentProcessorNumber() -> u32 {
     0
 }
-
-/// `RtlCaptureStackBackTrace`: no frames are captured.
-#[unsafe(no_mangle)]
-pub extern "system" fn RtlCaptureStackBackTrace(_skip: u32, _count: u32, _frames: usize, _hash: usize) -> u16 {
-    0
-}

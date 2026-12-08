@@ -5,7 +5,7 @@
 //!
 //! Export forwarders to ntdll (see build.rs): the stack-walking functions
 //! (`RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`,
-//! `RtlVirtualUnwind`), the unwinding functions (`RtlUnwind`,
+//! `RtlVirtualUnwind`, `RtlCaptureStackBackTrace`), the unwinding functions (`RtlUnwind`,
 //! `RtlUnwindEx`, `RtlRestoreContext`, `_local_unwind`; MSVC's static C
 //! runtime calls them from here), `RtlRaiseException`, and the vectored handler functions
 //! (`AddVectoredExceptionHandler` is `RtlAddVectoredExceptionHandler`, and

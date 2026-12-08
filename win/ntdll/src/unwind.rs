@@ -1,11 +1,11 @@
-//! Stack walking: `RtlCaptureContext`, `RtlLookupFunctionEntry` and
-//! `RtlVirtualUnwind`. The unwinding itself is `opos_rtl::unwind` (tested
-//! against Windows' own on the host); this is the glue to the loader's
-//! image table and to the CONTEXT record.
+//! Stack walking: `RtlCaptureContext`, `RtlLookupFunctionEntry`,
+//! `RtlVirtualUnwind` and `RtlCaptureStackBackTrace`. The unwinding itself
+//! is `opos_rtl::unwind` (tested against Windows' own on the host); this is
+//! the glue to the loader's image table and to the CONTEXT record.
 
 use crate::{except, ldr};
 use core::arch::naked_asm;
-use opos_rtl::unwind::{self, Context, Function, Image, Locations, Memory};
+use opos_rtl::unwind::{self, Context, Function, Image, Locations, Memory, RSP, UNW_FLAG_NHANDLER};
 use opos_winabi::context as cx;
 
 const STATUS_BAD_FUNCTION_TABLE: i32 = 0xC000_00FFu32 as i32;
@@ -153,9 +153,9 @@ pub unsafe extern "system" fn RtlVirtualUnwind(
     establisher: *mut u64,
     pointers: *mut Locations,
 ) -> usize {
-    // Without the image's table (code the loader did not map), a jump at
-    // the end of the function counts as a tail call only if it leaves the
-    // function.
+    // Without the image's table (code the loader did not map), a relative
+    // jump at the end of the function counts as a tail call only if it
+    // leaves the function or goes to its start.
     let image = ldr::image_of(image_base).filter(|i| i.base == image_base).unwrap_or(Image { base: image_base, size: 0, table: 0, count: 0 });
     // SAFETY: the caller's entry, context and optional save locations.
     let (f, context, pointers) = unsafe { (entry.read_unaligned(), &mut *context, pointers.as_mut()) };
@@ -172,4 +172,82 @@ pub unsafe extern "system" fn RtlVirtualUnwind(
         unsafe { handler_data.write(step.handler_data as usize) };
     }
     handler as usize
+}
+
+/// What a stack walk that must not fault reads: the thread's stack and the
+/// loaded images. Anything else is refused (the walk ends there).
+struct Bounded {
+    low: u64,
+    high: u64,
+}
+
+impl Memory for Bounded {
+    fn read(&self, addr: u64, buf: &mut [u8]) -> Option<()> {
+        let end = addr.checked_add(buf.len() as u64)?;
+        let in_stack = addr >= self.low && end <= self.high;
+        if !in_stack && !ldr::image_of(addr).is_some_and(|i| end <= i.base + u64::from(i.size)) {
+            return None;
+        }
+        Direct.read(addr, buf)
+    }
+}
+
+/// The return addresses on the stack, from the caller's outwards
+/// (`frames[0]` is in the function that called this one): the first `skip`
+/// are left out, at most `count` are stored in `frames`, and their number
+/// is returned. `*hash`, if given, receives the sum of their low 32 bits,
+/// when any were stored. The walk ends at the thread's first frame (whose
+/// return address is 0), where the stack pointer leaves the thread's
+/// stack, or at a frame that cannot be undone; it reads only the stack and
+/// the loaded images, so it never faults. As measured on Windows: no limit
+/// on `skip + count` but the stack's depth, and the hash is left alone
+/// when nothing is stored.
+///
+/// # Safety
+/// `frames` has room for `count` addresses; `hash` is writable or null.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "system" fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut usize, hash: *mut u32) -> u16 {
+    let mut ctx = except::AlignedContext([0; cx::SIZE]);
+    // SAFETY: a 16-byte aligned CONTEXT.
+    unsafe { RtlCaptureContext(&mut ctx.0) };
+    // This function's registers at the return from the capture: undoing
+    // its frame gives the caller's.
+    let mut regs = unwind::Regs::from_context(&ctx.0);
+    let (low, high) = except::stack_limits();
+    let mem = Bounded { low, high };
+    let limit = count.min(u32::from(u16::MAX));
+    let (mut index, mut stored, mut sum) = (0u32, 0u32, 0u32);
+    while stored < limit {
+        let pc = regs.rip;
+        let entry = ldr::image_of(pc).and_then(|image| Some((image, unwind::lookup_entry(&mem, &image, pc)?)));
+        if let Some((image, at)) = entry {
+            let Some(f) = unwind::function_at(&mem, at) else { break };
+            if unwind::virtual_unwind(UNW_FLAG_NHANDLER, &image, pc, f, &mut regs, None, &mem).is_err() {
+                break;
+            }
+        } else {
+            // A leaf function: the return address is on top of the stack.
+            let sp = regs.gpr[RSP];
+            let Some(ret) = mem.u64(sp) else { break };
+            regs.rip = ret;
+            regs.gpr[RSP] = sp + 8;
+        }
+        let sp = regs.gpr[RSP];
+        if regs.rip == 0 || sp < low || sp >= high {
+            break;
+        }
+        if index >= skip {
+            // SAFETY: the caller's array, `count` long.
+            unsafe { frames.add(stored as usize).write(regs.rip as usize) };
+            sum = sum.wrapping_add(regs.rip as u32);
+            stored += 1;
+        }
+        index += 1;
+    }
+    if stored > 0 && !hash.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { hash.write(sum) };
+    }
+    stored as u16
 }

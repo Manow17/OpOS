@@ -10,7 +10,12 @@
    count differs between builds, not between systems). A frame here is a
    function's stack from its stack pointer up to its caller's, plus the
    32-byte home area above the return address, which belongs to the
-   function too (MSVC keeps locals and saved registers there). */
+   function too (MSVC keeps locals and saved registers there).
+
+   Then RtlCaptureStackBackTrace from the same place: the return addresses
+   it reports are compared with those the functions saw, and with the
+   walk's frames; parts of the trace (frames skipped, fewer asked for) with
+   the whole; its hash with the sum of the addresses. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -144,6 +149,77 @@ static int walk(const CONTEXT *start)
     return frames;
 }
 
+/* RtlCaptureStackBackTrace's results, printed at the end. */
+static struct {
+    int walked, total, first_here, returns_seen, in_program, rest_outside, hash_sum;
+    int part, part_same, part_hash, skip_all, skip_all_hash, none, none_hash, null_hash;
+} bt;
+
+static PVOID trace_frames[256], trace_part[8];
+
+static DWORD sum_of(PVOID *f, int n)
+{
+    DWORD s = 0;
+    for (int i = 0; i < n; i++)
+        s += (DWORD)(DWORD_PTR)f[i];
+    return s;
+}
+
+int capture(int depth);
+
+/* Called by capture: trace_frames[0] is in this function, [1] in capture,
+   [2] onwards are the return addresses the functions noted. */
+NOINLINE static int trace(int walked)
+{
+    DWORD hash = 0;
+    int n = RtlCaptureStackBackTrace(0, 256, trace_frames, &hash);
+    bt.walked = walked;
+    bt.total = n;
+    bt.first_here = n > 0 && entry_of((DWORD64)trace_frames[0]) == entry_of((DWORD64)trace);
+    bt.returns_seen = n >= nseen + 2 && entry_of((DWORD64)trace_frames[1]) == entry_of((DWORD64)capture);
+    for (int i = 0; i < nseen && i + 2 < n; i++)
+        if ((DWORD64)trace_frames[i + 2] != seen[nseen - 1 - i].ret)
+            bt.returns_seen = 0;
+    int k = 0;
+    while (k < n && in_image((DWORD64)trace_frames[k]))
+        k++;
+    bt.in_program = k;
+    bt.rest_outside = 1;
+    for (int i = k; i < n; i++)
+        if (in_image((DWORD64)trace_frames[i]))
+            bt.rest_outside = 0;
+    bt.hash_sum = hash == sum_of(trace_frames, n);
+    /* Frames 2-4: two skipped (this function's own and capture's), three
+       asked for. */
+    DWORD part_hash = 0;
+    bt.part = RtlCaptureStackBackTrace(2, 3, trace_part, &part_hash);
+    bt.part_same = bt.part == 3 && trace_part[0] == trace_frames[2] && trace_part[1] == trace_frames[3] && trace_part[2] == trace_frames[4];
+    bt.part_hash = part_hash == sum_of(trace_part, bt.part);
+    /* More skipped than there are frames, and none asked for: nothing,
+       and the hash is left alone. */
+    hash = 0x12345678;
+    bt.skip_all = RtlCaptureStackBackTrace(1000, 8, trace_part, &hash);
+    bt.skip_all_hash = hash == 0x12345678;
+    hash = 0x12345678;
+    bt.none = RtlCaptureStackBackTrace(0, 0, trace_part, &hash);
+    bt.none_hash = hash == 0x12345678;
+    bt.null_hash = RtlCaptureStackBackTrace(0, 3, trace_part, NULL);
+    return n;
+}
+
+static void show_trace(void)
+{
+    printf("== RtlCaptureStackBackTrace\n");
+    printf("frame 0 in the caller: %s; then the return addresses the functions saw: %s\n", bt.first_here ? "yes" : "no", bt.returns_seen ? "yes" : "no");
+    printf("frames in the program: %d, one more than the walk's (the caller's own): %s; the rest outside it: %s, at least one: %s\n", bt.in_program,
+           bt.in_program == bt.walked + 1 ? "yes" : "no", bt.rest_outside ? "yes" : "no", bt.total > bt.in_program ? "yes" : "no");
+    printf("hash is the sum of the addresses' low halves: %s\n", bt.hash_sum ? "yes" : "no");
+    printf("two skipped, three asked for: %d, the same as frames 2-4: %s, hash their sum: %s\n", bt.part, bt.part_same ? "yes" : "no",
+           bt.part_hash ? "yes" : "no");
+    printf("all skipped: %d, hash left alone: %s; none asked for: %d, hash left alone: %s; no hash: %d\n", bt.skip_all, bt.skip_all_hash ? "yes" : "no",
+           bt.none, bt.none_hash ? "yes" : "no", bt.null_hash);
+}
+
 NOINLINE int capture(int depth)
 {
     static CONTEXT ctx;
@@ -151,7 +227,8 @@ NOINLINE int capture(int depth)
     note("capture", (DWORD64)capture, RETURN_ADDRESS(), &here);
     RtlCaptureContext(&ctx);
     /* The walk runs below this frame, which stays as it was captured. */
-    return walk(&ctx) + here;
+    int walked = walk(&ctx);
+    return walked + trace(walked) + here;
 }
 
 static volatile double factor = 0.75;
@@ -275,6 +352,8 @@ int main(void)
     volatile int here = 0;
     note("main", (DWORD64)main, RETURN_ADDRESS(), &here);
     int r = level1(7);
-    printf("result %d\n", r + here + local);
+    /* (Without the trace's length, which differs between systems.) */
+    printf("result %d\n", r - bt.total + here + local);
+    show_trace();
     return 0;
 }

@@ -11,6 +11,7 @@ const BASE: &str = "/BASE:0x7FFA10000000";
 /// wrapper, and the call becomes a jump to itself.
 const NTDLL: &[&str] = &[
     "RtlCaptureContext",
+    "RtlCaptureStackBackTrace",
     "RtlLookupFunctionEntry",
     "RtlPcToFileHeader",
     "RtlRaiseException",
