@@ -753,9 +753,18 @@ impl AddressSpace {
     /// to the end of the view), and the range as segment pages, for
     /// NtFlushVirtualMemory. Images flush nothing (None).
     pub fn view_range(&self, addr: u64, size: u64) -> Result<Option<(Arc<View>, u64, u64)>, NtStatus> {
+        // A range that wraps or leaves the user half is refused before
+        // anything is looked at, as on Windows (STATUS_INVALID_PARAMETER).
+        let asked = match size {
+            0 => None,
+            _ => match addr.checked_add(size).and_then(|e| e.checked_next_multiple_of(PAGE_SIZE)) {
+                Some(e) if e <= USER_LIMIT => Some(e),
+                _ => return Err(INVALID_PARAMETER),
+            },
+        };
         let mut regions = self.regions.lock();
         let r = Self::containing(&mut regions, addr).ok_or(NOT_MAPPED_VIEW)?;
-        let end = if size == 0 { r.end } else { addr.checked_add(size).ok_or(NOT_MAPPED_VIEW)?.next_multiple_of(PAGE_SIZE) };
+        let end = asked.unwrap_or(r.end);
         if end > r.end {
             return Err(NOT_MAPPED_VIEW);
         }

@@ -5,7 +5,9 @@
    handles closed, copy-on-write views, views at an offset, the file's
    size rules while mapped, the access the file handle must have, the
    errors of creating a mapping from something else, and the file staying
-   open in the mapping (deleting it, its share access). */
+   open in the mapping (deleting it, its share access), opens that would
+   truncate a mapped file, the protection each view access gives, a
+   read-only view made copy-on-write, and flushes of impossible sizes. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -87,6 +89,16 @@ static void set_end(const char *what, HANDLE f, DWORD at)
     BOOL ok = SetEndOfFile(f);
     DWORD e = GetLastError();
     printf("SetEndOfFile(%s, %lu): %s, error %lu, size %lu\n", what, at, ok ? "ok" : "failed", ok ? 0 : e, GetFileSize(f, NULL));
+}
+
+static void open_truncating(DWORD disposition, const char *what)
+{
+    HANDLE g = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, SHARE_ALL, NULL, disposition, 0, NULL);
+    DWORD e = GetLastError();
+    printf("CreateFile(%s, %s): %s, error %lu\n", disposition == CREATE_ALWAYS ? "CREATE_ALWAYS" : "TRUNCATE_EXISTING", what,
+           g == INVALID_HANDLE_VALUE ? "failed" : "ok", g == INVALID_HANDLE_VALUE ? e : 0);
+    if (g != INVALID_HANDLE_VALUE)
+        CloseHandle(g);
 }
 
 static void result(const char *what, BOOL ok)
@@ -333,6 +345,64 @@ int main(void)
     printf("opened sharing reads only after closing the mapping: %s, error %lu\n", g == INVALID_HANDLE_VALUE ? "failed" : "ok", g == INVALID_HANDLE_VALUE ? e : 0);
     if (g != INVALID_HANDLE_VALUE)
         CloseHandle(g);
+
+    /* A mapped file cannot be truncated by an open either: while a view
+       or only the mapping exists, and with only a view left. */
+    printf("-- truncating opens while mapped\n");
+    f = open_file(GENERIC_READ | GENERIC_WRITE, SHARE_ALL, CREATE_ALWAYS);
+    write_at(f, 0, data, 0x3000);
+    m = create(f, PAGE_READWRITE, 0);
+    v = map(m, FILE_MAP_WRITE, 0, 0);
+    v[0x100] = 'Q';
+    open_truncating(TRUNCATE_EXISTING, "a view");
+    open_truncating(CREATE_ALWAYS, "a view");
+    UnmapViewOfFile(v);
+    open_truncating(CREATE_ALWAYS, "the mapping only");
+    v = map(m, FILE_MAP_WRITE, 0, 0);
+    CloseHandle(m);
+    open_truncating(TRUNCATE_EXISTING, "a view only, the mapping closed");
+    read_at(f, 0x100, 1, buf);
+    printf("size %#lx, byte 0x100 %c\n", GetFileSize(f, NULL), buf[0]);
+    UnmapViewOfFile(v);
+    CloseHandle(f);
+
+    /* The protection each access value gives a view; a read-only view
+       made copy-on-write; flushes of sizes past the user address space. */
+    printf("-- view access values\n");
+    m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL);
+    v = map(m, 0, 0, 0);
+    if (v) {
+        query("access 0", v, v);
+        UnmapViewOfFile(v);
+    }
+    v = map(m, FILE_MAP_READ | FILE_MAP_COPY, 0, 0);
+    if (v) {
+        query("read | copy", v, v);
+        UnmapViewOfFile(v);
+    }
+    w = map(m, FILE_MAP_WRITE, 0, 0);
+    r = map(m, FILE_MAP_READ, 0, 0);
+    w[0] = 3;
+    DWORD old = 0;
+    BOOL ok = VirtualProtect(r, 0x1000, PAGE_READWRITE, &old);
+    e = GetLastError();
+    printf("VirtualProtect(read view, PAGE_READWRITE): %s, error %lu\n", ok ? "ok" : "failed", ok ? 0 : e);
+    ok = VirtualProtect(r, 0x1000, PAGE_WRITECOPY, &old);
+    e = GetLastError();
+    printf("VirtualProtect(read view, PAGE_WRITECOPY): %s, error %lu, old %#lx\n", ok ? "ok" : "failed", ok ? 0 : e, old);
+    query("read view made copy-on-write", r, r);
+    r[0] = 5;
+    printf("after a write to it: the copy %d, the section %d\n", r[0], w[0]);
+    query("after the write", r, r);
+    ok = FlushViewOfFile(w, (SIZE_T)-1 - (SIZE_T)w);
+    e = GetLastError();
+    printf("FlushViewOfFile(to the top of the address space): %s, error %lu\n", ok ? "ok" : "failed", ok ? 0 : e);
+    ok = FlushViewOfFile(w, (SIZE_T)-1 - (SIZE_T)w - 0x2000);
+    e = GetLastError();
+    printf("FlushViewOfFile(8 KiB below the top): %s, error %lu\n", ok ? "ok" : "failed", ok ? 0 : e);
+    UnmapViewOfFile(r);
+    UnmapViewOfFile(w);
+    CloseHandle(m);
     DeleteFileA(name);
     return 0;
 }

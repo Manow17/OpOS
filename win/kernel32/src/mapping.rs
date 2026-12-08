@@ -27,12 +27,15 @@ const STANDARD_RIGHTS_REQUIRED: u32 = 0xF_0000;
 
 const FILE_MAP_COPY: u32 = 0x1;
 const FILE_MAP_WRITE: u32 = 0x2;
+const FILE_MAP_READ: u32 = 0x4;
 const FILE_MAP_EXECUTE: u32 = 0x20;
 const FILE_MAP_LARGE_PAGES: u32 = 0x2000_0000;
 
+const PAGE_NOACCESS: u32 = 0x01;
 const PAGE_READONLY: u32 = 0x02;
 const PAGE_READWRITE: u32 = 0x04;
 const PAGE_WRITECOPY: u32 = 0x08;
+const PAGE_EXECUTE: u32 = 0x10;
 const PAGE_EXECUTE_READ: u32 = 0x20;
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
@@ -126,20 +129,25 @@ pub extern "system" fn OpenFileMappingA(access: u32, inherit: i32, name: *const 
     open(access, inherit, &ansi_arg(name))
 }
 
-/// MapViewOfFileEx: FILE_MAP_WRITE (also in FILE_MAP_ALL_ACCESS) maps a
-/// writable view, FILE_MAP_COPY a copy-on-write one, anything else a
-/// read-only one; FILE_MAP_EXECUTE makes it executable too.
+/// MapViewOfFileEx, with Windows's rules for the access: exactly
+/// FILE_MAP_COPY maps a copy-on-write view (FILE_MAP_COPY with other bits
+/// does not), FILE_MAP_WRITE (also in FILE_MAP_ALL_ACCESS) a writable one,
+/// FILE_MAP_READ a read-only one and none of them a view with no access;
+/// FILE_MAP_EXECUTE makes it executable too (alone: PAGE_EXECUTE, which a
+/// section without execute refuses).
 #[unsafe(no_mangle)]
 pub extern "system" fn MapViewOfFileEx(h: usize, access: u32, high: u32, low: u32, size: usize, at: usize) -> usize {
     let exec = access & FILE_MAP_EXECUTE != 0;
-    let protect = if access & FILE_MAP_WRITE != 0 {
+    let protect = if access == FILE_MAP_COPY {
+        PAGE_WRITECOPY
+    } else if access & FILE_MAP_WRITE != 0 {
         if exec { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE }
-    } else if access & FILE_MAP_COPY != 0 {
-        if exec { PAGE_EXECUTE_WRITECOPY } else { PAGE_WRITECOPY }
+    } else if access & FILE_MAP_READ != 0 {
+        if exec { PAGE_EXECUTE_READ } else { PAGE_READONLY }
     } else if exec {
-        PAGE_EXECUTE_READ
+        PAGE_EXECUTE
     } else {
-        PAGE_READONLY
+        PAGE_NOACCESS
     };
     let offset = (u64::from(high) << 32 | u64::from(low)) as i64;
     let (mut base, mut len) = (at, size);

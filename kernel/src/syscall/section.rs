@@ -245,7 +245,9 @@ pub fn map_view(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
             if zero_bits > 53 || !matches!(inherit, 1 | 2) || alloc_type & !(MEM_TOP_DOWN | MEM_RESERVE | MEM_LARGE_PAGES) != 0 {
                 return Err(INVALID_PARAMETER);
             }
-            if !valid(protect) {
+            // A view may also have no access at all (MapViewOfFile with an
+            // access of 0); a section may not.
+            if !valid(protect) && protect != prot::NOACCESS {
                 return Err(INVALID_PAGE_PROTECTION);
             }
             // The handle's access first, then the section's protection.

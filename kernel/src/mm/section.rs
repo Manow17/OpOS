@@ -400,8 +400,10 @@ pub struct View {
 
 impl View {
     /// Whether pages of this view may be given protection `p`: no more
-    /// than the view was mapped with (a writable view may become
-    /// copy-on-write), executable only in an executable section.
+    /// than the view was mapped with, except that any readable view may
+    /// become copy-on-write (a copy never writes the section; Windows
+    /// allows it in a FILE_MAP_READ view), executable only in an
+    /// executable section.
     pub fn allows(&self, p: u32) -> bool {
         let exec = p >= prot::EXECUTE;
         if exec && !self.section.executable() {
@@ -423,7 +425,7 @@ impl View {
         match base {
             prot::NOACCESS | prot::READONLY => true,
             prot::READWRITE => view == prot::READWRITE,
-            prot::WRITECOPY => view == prot::READWRITE || view == prot::WRITECOPY,
+            prot::WRITECOPY => matches!(view, prot::READONLY | prot::READWRITE | prot::WRITECOPY),
             _ => false,
         }
     }
