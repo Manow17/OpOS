@@ -6,7 +6,8 @@
    software exception: filters see the record and the context of the
    faulting instruction, __except blocks run after the frames between are
    unwound (their __finally blocks run), and a filter may fix the context
-   and continue.
+   and continue. An exception a vectored handler raises while a fault is
+   dispatched is searched for through the faulting frames too.
 
    Only codes, flags and ExceptionInformation values are printed (the
    addresses in it are fixed ones the program chose, or compared with what
@@ -429,6 +430,44 @@ static DWORD WINAPI thread_main(void *unused)
     return code;
 }
 
+/* ------------------------------------ raised while a fault is dispatched -- */
+
+/* A vectored handler raises an exception of its own while a call through a
+   null pointer is dispatched: that search goes back through the dispatcher
+   to the faulting context, whose pc is 0, and on to the __except outside
+   the call. */
+static volatile int raise_once;
+
+static LONG CALLBACK raise_on_fault(EXCEPTION_POINTERS *p)
+{
+    if (p->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && raise_once) {
+        raise_once = 0;
+        mark("vectored(%08lx, rip 0: %s)-raises", p->ExceptionRecord->ExceptionCode, yes(p->ContextRecord->Rip == 0));
+        RaiseException(0xE0000001, 0, 0, NULL);
+        mark("not-reached");
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+NOINLINE static int call_null(void)
+{
+    null_function();
+    return 5;
+}
+
+static void raised_while_dispatching(void)
+{
+    PVOID h = AddVectoredExceptionHandler(1, raise_on_fault);
+    raise_once = 1;
+    __try {
+        mark("result-%d", call_null());
+    } __except (mark("filter(%08lx)", GetExceptionCode()), GetExceptionCode() == 0xE0000001 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        mark("__except(%08lx)", GetExceptionCode());
+    }
+    RemoveVectoredExceptionHandler(h);
+    show("raised by a vectored handler while a call through a null pointer is dispatched");
+}
+
 /* ------------------------------------------------------ nothing takes it -- */
 
 static LONG WINAPI last_filter(EXCEPTION_POINTERS *p)
@@ -479,6 +518,9 @@ int main(void)
     CloseHandle(th);
     show("in a thread");
     printf("thread result %08lx\n", code);
+
+    printf("== an exception raised while a fault at address 0 is dispatched\n");
+    raised_while_dispatching();
 
     printf("== nothing takes it\n");
     SetUnhandledExceptionFilter(last_filter);
