@@ -3,7 +3,9 @@
    LockResource, FreeResource, the enumerations, string tables (LoadString)
    and version information (GetFileVersionInfo, VerQueryValue), with their
    errors; in the program itself, in a DLL (resdll.dll, a helper), and in a
-   copy of the program loaded as a data file and as an image resource.
+   copy of the program loaded as a data file and as an image resource;
+   copies named as loaded modules in a directory of their own (data files
+   and version information of those files, GetModuleHandle with paths).
    Addresses are printed as offsets from the module's base; no paths. */
 // libs: user32 version
 #include <windows.h>
@@ -608,6 +610,122 @@ static void copy_file(const char *from, const char *to)
     CloseHandle(out);
 }
 
+/* --------------------------------- files named as loaded modules ---- */
+
+static HMODULE k32, resdll;
+
+static const char *which(HMODULE h)
+{
+    h = (HMODULE)base_of(h);
+    return h == NULL ? "NULL" : h == me ? "program" : h == k32 ? "kernel32" : h == resdll ? "resdll" : "another";
+}
+
+static void handle_of(const char *what, const char *name)
+{
+    SetLastError(0xDEAD);
+    HMODULE h = GetModuleHandleA(name);
+    DWORD e = GetLastError();
+    printf("  GetModuleHandleA, %s: %s, error %lu\n", what, which(h), e);
+}
+
+static void version_of(const char *what, const char *file)
+{
+    DWORD n = GetFileVersionInfoSizeA(file, NULL);
+    unsigned char *buf = (unsigned char *)malloc(n ? n : 1);
+    VS_FIXEDFILEINFO *f;
+    UINT len;
+    SetLastError(0xDEAD);
+    BOOL ok = n && GetFileVersionInfoA(file, 0, n, buf);
+    DWORD e = GetLastError();
+    if (ok && VerQueryValueA(buf, "\\", (void **)&f, &len))
+        printf("  version of %s: %u.%u.%u.%u\n", what, HIWORD(f->dwFileVersionMS), LOWORD(f->dwFileVersionMS), HIWORD(f->dwFileVersionLS), LOWORD(f->dwFileVersionLS));
+    else
+        printf("  version of %s: none, error %lu\n", what, e);
+    free(buf);
+}
+
+static void data_file_named(const char *what, const char *file, int look)
+{
+    SetLastError(0xDEAD);
+    HMODULE h = LoadLibraryExA(file, NULL, LOAD_LIBRARY_AS_DATAFILE);
+    DWORD e = GetLastError();
+    printf("  %s as a data file: %s, handle & 3: %d, error %lu\n", what, which(h), (int)((ULONG_PTR)h & 3), e);
+    if (!h)
+        return;
+    if (look) {
+        SetLastError(0xDEAD);
+        HRSRC r = FindResourceA(h, MAKEINTRESOURCEA(310), (LPCSTR)RT_RCDATA);
+        e = GetLastError();
+        found("FindResourceA 310", h, r, e);
+    }
+    FreeLibrary(h);
+}
+
+static void same_names(void)
+{
+    static const char *names[] = {"kernel32.dll", "resdll.dll"};
+    char dir[MAX_PATH], exe_dir[MAX_PATH], p[MAX_PATH], k32_path[MAX_PATH];
+    printf("== files named as loaded modules, in another directory\n");
+    k32 = GetModuleHandleA("kernel32.dll");
+    resdll = LoadLibraryA("resdll.dll");
+    GetModuleFileNameA(k32, k32_path, MAX_PATH);
+    strcpy(exe_dir, path);
+    *strrchr(exe_dir, '\\') = 0;
+    SetCurrentDirectoryA(exe_dir);
+    /* resources-<build>.dir, with copies of the program named as the
+       modules. */
+    strcpy(dir, path);
+    strcpy(dir + strlen(dir) - 4, ".dir");
+    CreateDirectoryA(dir, NULL);
+    const char *dir_name = strrchr(dir, '\\') + 1;
+    for (int i = 0; i < 2; i++) {
+        char what[64];
+        sprintf(p, "%s\\%s", dir, names[i]);
+        copy_file(path, p);
+        sprintf(what, "the copy named %s", names[i]);
+        data_file_named(what, p, 1);
+        handle_of(what, p);
+        version_of(what, p);
+        sprintf(p, "%s\\%s", dir_name, names[i]);
+        sprintf(what, "the copy named %s, relative", names[i]);
+        data_file_named(what, p, 1);
+        handle_of(what, p);
+        version_of(what, p);
+    }
+    data_file_named("resdll.dll", "resdll.dll", 1);
+    version_of("resdll.dll", "resdll.dll");
+    /* (Not its resources: OpOS's kernel32 has none.) */
+    data_file_named("kernel32's path", k32_path, 0);
+
+    handle_of("the program's path", path);
+    strcpy(p, path);
+    _strupr(p);
+    handle_of("the program's path in capitals", p);
+    strcpy(p, path);
+    for (char *c = p; *c; c++)
+        if (*c == '\\')
+            *c = '/';
+    handle_of("the program's path with slashes", p);
+    sprintf(p, "%s\\%s\\..\\%s", exe_dir, dir_name, strrchr(path, '\\') + 1);
+    handle_of("the program's path through ..", p);
+    sprintf(p, ".\\%s", strrchr(path, '\\') + 1);
+    handle_of(".\\ and the program's name", p);
+    handle_of("kernel32's path", k32_path);
+    strcpy(p, k32_path);
+    p[strlen(p) - 4] = 0;
+    handle_of("kernel32's path without .dll", p);
+    handle_of(".\\kernel32.dll", ".\\kernel32.dll");
+    handle_of("x\\kernel32.dll", "x\\kernel32.dll");
+    handle_of("x/kernel32.dll", "x/kernel32.dll");
+
+    FreeLibrary(resdll);
+    for (int i = 0; i < 2; i++) {
+        sprintf(p, "%s\\%s", dir, names[i]);
+        DeleteFileA(p);
+    }
+    RemoveDirectoryA(dir);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -641,6 +759,7 @@ int main(void)
     HMODULE h = LoadLibraryExA(text, NULL, LOAD_LIBRARY_AS_DATAFILE);
     DWORD e = GetLastError();
     printf("  LoadLibraryExA as a data file: %d, error %lu\n", h == NULL, e);
+    same_names();
     DeleteFileA(copy);
     DeleteFileA(text);
     return 0;

@@ -665,6 +665,50 @@ fn find_loaded_path(path: &[u16]) -> Option<*mut Module> {
     })
 }
 
+/// A loaded module named with a path (`name` holds a separator), as
+/// LdrGetDllHandle finds it on Windows: the name (".dll" added when its
+/// file part has no extension) is made a full path, a relative one in each
+/// place of the default search in turn, the first file that exists
+/// counting; the module is the one loaded from that full path. A file of
+/// the same name elsewhere is another file, not the module.
+fn find_loaded_by_path(name: &[u16]) -> Option<*mut Module> {
+    let name: Vec<u16> = name.iter().map(|&c| if c == SLASH { BS } else { c }).collect();
+    let dir_len = name.len() - file_part(&name).len();
+    let mut rel = name[..dir_len].to_vec();
+    rel.extend(with_extension(file_part(&name)));
+    let absolute = (rel.len() >= 3 && rel[1] == COLON && rel[2] == BS) || rel.starts_with(&[BS, BS]);
+    let full: Vec<Vec<u16>> = if absolute {
+        alloc::vec![normalize(&rel)]
+    } else if rel.first() == Some(&BS) {
+        // Relative to the root of the current drive.
+        let mut p = current_dir()[..2].to_vec();
+        p.extend_from_slice(&rel);
+        alloc::vec![normalize(&p)]
+    } else {
+        Search::Default
+            .places()
+            .into_iter()
+            .map(|place| {
+                let mut d = match place {
+                    Place::Dir(d) => d,
+                    Place::System => utf16(SYSTEM_DIR),
+                };
+                d.extend_from_slice(&rel);
+                normalize(&d)
+            })
+            .collect()
+    };
+    for p in full {
+        if let Some(m) = find_loaded_path(&p) {
+            return Some(m);
+        }
+        if file_exists(&p) {
+            return None;
+        }
+    }
+    None
+}
+
 /// The full path of the file `load` would map for `name`: for kernel32's
 /// data-file loads. None if there is no such file (a system DLL has none).
 pub fn find_file(name: &[u16], search: &Search) -> Option<Vec<u16>> {
@@ -1550,9 +1594,13 @@ pub unsafe extern "system" fn LdrGetDllHandleEx(flags: u32, _path: *const u16, _
         return STATUS_INVALID_PARAMETER;
     }
     // SAFETY: the caller's string.
-    let n = canonical(unsafe { (*name).units() });
+    let n = unsafe { (*name).units() };
+    // A name with a separator stands for that file, matched by full path;
+    // a plain name is matched by the modules' names.
+    let path = n.iter().any(|&c| c == BS || c == SLASH);
+    let canon = if path { Vec::new() } else { canonical(n) };
     LOADER_LOCK.enter();
-    let found = find_loaded(&n);
+    let found = if path { find_loaded_by_path(n) } else { find_loaded(&canon) };
     if let Some(m) = found {
         // LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT = 1, _PIN = 2.
         if flags & 1 == 0 {
