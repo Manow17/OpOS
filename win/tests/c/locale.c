@@ -174,6 +174,36 @@ static void negative_classes(void)
     setlocale(LC_ALL, "C");
 }
 
+/* wcstombs_s converts at most min(count, size) characters (the terminator
+   counts as one); only those can be EILSEQ. */
+static void wcstombs_s_limits(void)
+{
+    static const wchar_t *ws[] = {L"abcdef\x4E00", L"ab\x4E00", L"abc\x4E00", L"abcd\x4E00", L"abc\x4E00x", L"a\x20AC\x4E00xyz"};
+    static const size_t counts[] = {_TRUNCATE, 2, 3, 4, 5, 100};
+    static const size_t sizes[] = {4, 8};
+    const char *loc[] = {"C", "English_United States.1252"};
+    for (int t = 0; t < 2; t++) {
+        setlocale(LC_ALL, loc[t]);
+        for (int i = 0; i < 6; i++)
+            for (int z = 0; z < 2; z++) {
+                printf("%s wcstombs_s limits %d size %d:", loc[t], i, (int)sizes[z]);
+                for (int c = 0; c < 6; c++) {
+                    unsigned char nb[10];
+                    memset(nb, 0xCC, sizeof nb);
+                    size_t r = 777;
+                    errno = 0;
+                    int ret = wcstombs_s(&r, (char *)nb, sizes[z], ws[i], counts[c]);
+                    int e = errno;
+                    printf(" %d/%d/%d:", ret, e, (int)r);
+                    for (int k = 0; k < 9; k++)
+                        printf("%02X", nb[k]);
+                }
+                printf("\n");
+            }
+    }
+    setlocale(LC_ALL, "C");
+}
+
 #ifdef _MSC_VER
 /* The _s conversions report a buffer too small as an invalid parameter;
    MinGW's start-up code installs a handler that returns, this does the
@@ -457,6 +487,7 @@ int main(void)
         _free_locale(NULL);
     }
     negative_classes();
+    wcstombs_s_limits();
     printf("end: \"%s\"\n", setlocale(LC_ALL, NULL));
     return 0;
 }

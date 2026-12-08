@@ -340,10 +340,12 @@ pub unsafe extern "C" fn wcsrtombs(dst: *mut u8, src: *mut *const u16, len: usiz
 // otherwise output that does not fit is ERANGE with the buffer emptied
 // (what fitted stays behind the empty first unit). The UCRT reports EINVAL
 // and ERANGE as invalid parameters (by default that ends the process);
-// msvcrt.dll only returns them. A character without a
-// byte is EILSEQ with the buffer emptied (in a locale Windows first
-// converts all of it with `?`). The `*converted` count includes the
-// terminator; it is 0 after an error.
+// msvcrt.dll only returns them. `wcstombs_s` converts at most
+// min(count, size) characters, the terminator counting as one, and only
+// those can be EILSEQ: a character without a byte among them empties the
+// buffer (what came before it stays behind the empty first unit; in a
+// locale Windows first converts all of them with `?`). The `*converted`
+// count includes the terminator; it is 0 after an error.
 
 const TRUNCATE: usize = usize::MAX;
 const STRUNCATE: i32 = 80;
@@ -385,57 +387,66 @@ unsafe fn wcs_to_mbs_s(l: &locale::Locale, converted: *mut usize, dst: *mut u8, 
     if src.is_null() || (dst.is_null() != (size == 0)) {
         return invalid();
     }
-    // The characters to convert (only counting, all of them).
-    let count = if dst.is_null() { TRUNCATE } else { count };
-    let mut chars = alloc::vec::Vec::new();
-    let mut i = 0;
-    loop {
-        // SAFETY: the caller's string, up to its NUL.
-        let w = unsafe { *src.add(i) };
-        if w == 0 || (count != TRUNCATE && i >= count) {
-            break;
+    // The characters to convert: up to `limit` of them or the terminator.
+    let read = |limit: usize| {
+        let mut chars = alloc::vec::Vec::new();
+        while chars.len() < limit {
+            // SAFETY: the caller's string, up to its NUL.
+            let w = unsafe { *src.add(chars.len()) };
+            if w == 0 {
+                break;
+            }
+            chars.push(w);
         }
-        chars.push(w);
-        i += 1;
-    }
-    let bad = chars.iter().position(|&w| l.wide_to_mb(w).is_none());
+        chars
+    };
     // SAFETY: the caller's pointer.
     unsafe { report(converted, 0) };
     if dst.is_null() {
-        if bad.is_some() && (state::ucrt() || !l.is_c_ctype()) {
+        // Only counting: all of the string.
+        let chars = read(usize::MAX);
+        if chars.iter().any(|&w| l.wide_to_mb(w).is_none()) && (state::ucrt() || !l.is_c_ctype()) {
             return fail(EILSEQ);
         }
         // SAFETY: as above.
         unsafe { report(converted, chars.len() + 1) };
         return 0;
     }
-    if let Some(b) = bad {
-        // C: what came before the character; a locale: everything, with `?`.
+    let limit = count.min(size);
+    let chars = read(limit);
+    // The terminator is among the characters converted.
+    let whole = chars.len() < limit;
+    let put = |k: usize, w: u16| {
+        // SAFETY: k < size.
+        unsafe { *dst.add(k) = l.wide_to_mb(w).unwrap_or(b'?') };
+    };
+    if let Some(b) = chars.iter().position(|&w| l.wide_to_mb(w).is_none()) {
+        // C: what came before the character; a locale: all of them, with
+        // `?`.
         let upto = if l.is_c_ctype() { b } else { chars.len() };
-        for (k, &w) in chars.iter().take(upto.min(size)).enumerate() {
-            // SAFETY: k < size.
-            unsafe { *dst.add(k) = l.wide_to_mb(w).unwrap_or(b'?') };
+        for (k, &w) in chars[..upto].iter().enumerate() {
+            put(k, w);
         }
-        if !l.is_c_ctype() && upto < size {
-            // SAFETY: below `size`.
-            unsafe { *dst.add(upto) = 0 };
+        if !l.is_c_ctype() && whole {
+            // SAFETY: chars.len() < limit <= size.
+            unsafe { *dst.add(chars.len()) = 0 };
         }
         // SAFETY: size > 0.
         unsafe { *dst = 0 };
         return fail(EILSEQ);
     }
-    let n = chars.len();
-    for (k, &w) in chars.iter().take(size).enumerate() {
-        // SAFETY: k < size.
-        unsafe { *dst.add(k) = l.wide_to_mb(w).unwrap_or(b'?') };
+    for (k, &w) in chars.iter().enumerate() {
+        put(k, w);
     }
-    if n < size {
+    let n = chars.len();
+    if n < size && (whole || n == count) {
         // SAFETY: n < size.
         unsafe { *dst.add(n) = 0 };
         // SAFETY: the caller's pointer.
         unsafe { report(converted, n + 1) };
         return 0;
     }
+    // No room for the terminator.
     if count == TRUNCATE {
         // SAFETY: size > 0.
         unsafe { *dst.add(size - 1) = 0 };
