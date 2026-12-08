@@ -87,20 +87,21 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-6. **Windows C and C++ programs compared with Windows.** 61 programs in
-   `win/tests/c` (51 C, 10 C++), each built up to five ways (MSVC `/MT` and
+6. **Windows C and C++ programs compared with Windows.** 65 programs in
+   `win/tests/c` (52 C, 13 C++), each built up to five ways (MSVC `/MT` and
    `/MD`, MSVC `/MD` with the older layout of the C++ exception tables
    (`/d2FH4-`, C++ programs only), MinGW-w64 with MSVCRT and with UCRT;
-   seh.c, unwind.c and faults.c only with MSVC, as MinGW's C compiler has no
-   `__try`; the C++ programs with MSVC `/MT` and MinGW `g++ -static`, which
+   seh.c, unwind.c, faults.c and badframes.c only with MSVC, as MinGW's C
+   compiler has no `__try`; the C++ programs with MSVC `/MT` and MinGW `g++ -static`, which
    carry their own C++ runtime, and with MSVC `/MD`, which uses OpOS's
    vcruntime140.dll and vcruntime140_1.dll and Microsoft's msvcp140.dll
    (the host's copy, put on the OpOS test disk next to the programs and
-   nowhere else, not in the OS image); cxxseh.cpp only with MSVC,
-   cxxmsvcp.cpp only with `/MD`; locale.c with `/MD` and MinGW, as a
+   nowhere else, not in the OS image); cxxseh.cpp, cxxrtti.cpp and
+   cxxtermguard.cpp only with MSVC, cxxmsvcp.cpp and cxxtypename.cpp only
+   with `/MD`; locale.c with `/MD` and MinGW, as a
    static runtime has its own locale code; a program may carry an `.rc`
    file, compiled with rc.exe or windres), run on the Windows host and in
-   OpOS; stdout, stderr and exit code must match byte for byte (242
+   OpOS; stdout, stderr and exit code must match byte for byte (252
    comparisons). `OPOS_CTEST_ONLY=name,name cargo xtask ctest` runs just
    the programs named. They
    cover: argv splitting and the command line, printf, the scanf family
@@ -146,22 +147,23 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-08, QEMU 11.1 on Windows 11): **all steps passed: 88/88
-host tests, 94/94 kernel tests, the shell session, install / boot from disk
-/ power-cut recovery (journal clean, fsck clean on the host and in OpOS,
-every synced file complete, registry kept), and 242/242 Windows C and C++
-program builds (61 programs) identical to Windows. `opos-rtl`: 85/85 host
-tests and 4/4 locale tests (6 benchmark, probe and data-dump tests are
-ignored by default). 0 compiler warnings.** The host was busy (a game
-using about one and a half cores): syscall round trip 337/344 ns, OpFS
-write 47-59 and read 48-59 MiB/s, disk reads 1230/2147/2409 MiB/s (NVMe,
-virtio-blk, SATA), boot 1993 ms, install 1055 ms, boot from disk 1551 ms,
-the 242 programs 43.8 s. That is host load, not the new file paths (file
-reads and writes now look for mapped pages): the kernel tests of the tree
-before sections and of this one, run back to back, gave OpFS write 57-69
-and 61-72 MiB/s, read 61-73 and 65-78 MiB/s, syscall 344/345 and 323/335
-ns. A second image section of a 392 KiB DLL from a disk takes 18 us
-instead of 751 us, as it shares the first one's template.
+Last run (2026-12-08, after the review below; QEMU 11.1 on Windows 11):
+**all steps passed: 88/88 host tests, 96/96 kernel tests, the shell
+session, install / boot from disk / power-cut recovery (journal clean,
+fsck clean on the host and in OpOS, every synced file complete, registry
+kept), and 252/252 Windows C and C++ program builds (65 programs)
+identical to Windows. `opos-rtl`: 91/91 host tests and 4/4 locale tests
+(6 benchmark, probe and data-dump tests are ignored by default). 0
+compiler warnings.** The host was busy (a game and other programs): syscall round trip 603/597
+ns, OpFS write 59-71 and read 60-71 MiB/s, disk reads 729/1383/1253 MiB/s
+(NVMe, virtio-blk, SATA), boot 1960 ms, install 997 ms, boot from disk
+1462 ms, the 252 programs 81.0 s. That is host load, not the review's
+changes: the kernel tests of the tree before the review and of this one,
+run back to back, gave syscall 597/602 and 597/599 ns, OpFS write 31-39
+and 32-37 MiB/s, read 33-41 and 27-40 MiB/s (earlier the same day, on a
+quieter host, this kernel's system call took 336/328 ns). A second image section of a
+392 KiB DLL from a disk takes 17 us instead of 765 us, as it shares the
+first one's template.
 
 ### Review of Phase 4
 
@@ -202,6 +204,50 @@ review found and could confirm. Among the fixes:
 
 Each fix has a regression test: a C program compared with Windows, a host
 test, a kernel self-test or a shell test.
+
+### Review of the work that finished Phase 4
+
+A second review went through the work that finished Phase 4's open items
+(exception dispatch and C++ exceptions, threads, APCs and the thread pool,
+overlapped I/O and pipes, scanf, C99 math, locales, resources, shared
+images and sections): the kernel by hand, the rest by review agents. Every
+finding was checked against the code and, where Windows behaviour was in
+question, measured on Windows with small probe programs. 51 findings were
+fixed (two in part), each but two races with a test that failed before its fix (a C program compared
+with Windows, a host test against the real Windows DLLs or a kernel
+self-test); one was rejected (FreeLibraryWhenCallbackReturns already
+unloads after the waiters wake, as on Windows). Among the fixes:
+
+- **Kernel.** A thread woken out of a kernel mutex wait by an APC or a
+  resume left a stale entry behind, so a later waiter could hang. An I/O
+  request counted as done before its completion was written, so a
+  synchronous caller could return while the kernel still wrote to its
+  stack. A file could be truncated while mapped, and a section's size was
+  settled outside the file's lock. A single-step trap kept the trap flag
+  set in the handlers' context. A timer's completion routine was queued
+  before the timer was signaled. A suspended thread timed out and took
+  completion packets; termination did not resume it. A thread in
+  WaitNamedPipe kept a closed pipe alive under its name. An error returned
+  at once still queued a completion routine or packet.
+- **Thread pool.** Closed objects left their cleanup group too early,
+  closing a group's members did not wait for callbacks that had
+  disassociated, cancelling waits left timers and waits armed, and the
+  wait thread could swallow an auto-reset event's or a semaphore's signal.
+- **Exceptions and C++.** Epilogues ending in an indirect jump were not
+  recognised, the frame search stopped at a call through a null pointer,
+  an invalid stack still reached the top-level filter, a bad unwind
+  target raised the wrong status, `RtlCaptureStackBackTrace` was a stub,
+  `hardware_concurrency()` was 0, `type_info::hash_code`, `name()` and
+  RTTI on a bad object differed from vcruntime140, and a terminate handler
+  that faulted escaped `terminate`.
+- **C runtimes and resources.** scanf could write past the caller's buffer
+  for a character with no narrow form; ctype, wide-to-narrow conversion,
+  `%lc`, `%[` and collation details differed per runtime; a resource
+  lookup could read past a module's memory, and an enumeration copied
+  every name first (gigabytes for a crafted file); a data file named by
+  path found a loaded module of the same base name.
+
+What the review left open is in the Partial and Missing tables below.
 
 ### Independent reviews of Phase 3
 
@@ -349,7 +395,7 @@ measured.
 | System calls | 89 services with NT semantics and NTSTATUS results: processes and threads (create, suspended start, terminate, query), handles (close, duplicate across processes, flags), virtual memory, image, memory and file sections and their views (also flushing them), events, mutants, semaphores, timers, waits (single, multiple, signal-and-wait, thread alerts), files, volumes, devices, anonymous and named pipes, I/O completion ports, cancelling I/O, registry keys, system information and time, `NtContinue`/`NtRaiseException`. Every user pointer is checked and copied with SMAP enforced. | utest, ftest, the kernel object tests, the C programs |
 | Handles and objects | NT-style handle tables (multiples of 4, pseudo-handles -1 and -2, the two low tag bits ignored) for processes, threads, events, mutants, semaphores, timers, files, devices, consoles, pipes, completion ports, sections and registry keys; inheritance and protection from closing; `NtDuplicateObject` between processes. | utest, ftest, sync.c, handletags.c, edges.c |
 | User faults | Access violations, NX and W^X violations, privileged and illegal instructions, divide by zero, breakpoints, stack overflow, compatibility-mode attempts and memory exhaustion end only the faulting process, with the NTSTATUS Windows uses, when no handler takes them (next rows; boot programs, which have no ntdll, always end). | `user_faults_kill_only_their_process` (15 kinds), `memory_exhaustion_kills_only_the_process` |
-| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 61 C and C++ programs, 242 builds |
+| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 65 C and C++ programs, 252 builds |
 | Software exceptions | `RaiseException` and `RtlRaiseException` with vectored exception handlers and vectored continue handlers (first/last order, a handler that continues ends the search, removing, also from inside a handler, raising inside a handler, other threads) and the top-level filter (`SetUnhandledExceptionFilter`). Handlers see the record and context as on Windows: only EXCEPTION_NONCONTINUABLE of the flags kept, EXCEPTION_SOFTWARE_ORIGINATE added, at most 15 arguments, the raiser's address and registers. Continuing resumes the raiser with its registers intact; continue handlers also run after the filter continues; an exception nothing takes ends the process with its code. | raise.c |
 | `__try`/`__except` filters | After the vectored handlers, the frame search walks the stack from the raiser outwards and calls each function's language handler with a DISPATCHER_CONTEXT, before the top-level filter. ntdll's `__C_specific_handler` (exported by msvcrt, ucrtbase and vcruntime140 as forwarders) runs the `__except` filters around the frame's pc, innermost first: in nested `__try` blocks of one function, across functions, through frames without handlers, 41 levels of recursion, on other threads. Filters see the exception's record and context, reach their function's variables through the establisher frame, and may fix something and continue (EXCEPTION_CONTINUE_EXECUTION: continue handlers run, registers kept) or pass the exception on (EXCEPTION_CONTINUE_SEARCH); `__try` blocks that have ended are not asked, a filter's own `__try` takes an exception the filter raises. A filter continuing a noncontinuable exception gets STATUS_NONCONTINUABLE_EXCEPTION raised, which goes through the handlers again, as on Windows. The same holds with Microsoft's own `__C_specific_handler` linked into `/MT` programs. A filter that answers EXCEPTION_EXECUTE_HANDLER unwinds to its `__except` block (next row). | seh.c |
 | Unwinding | `RtlUnwindEx`, `RtlUnwind`, `RtlRestoreContext` and `_local_unwind` in ntdll (kernel32, msvcrt, ucrtbase and vcruntime140 forward to them): the frames from the caller to the target frame are undone, each frame's unwind handler gets a DISPATCHER_CONTEXT (TargetIp, history table, ScopeIndex) and the record marked EXCEPTION_UNWINDING (EXCEPTION_TARGET_UNWIND at the target, EXCEPTION_EXIT_UNWIND for a null target), then the target frame resumes at the target address with RAX set and its registers intact. So an `__except` block runs after `GetExceptionCode()`/`GetExceptionInformation()` in its filter, with the stack unwound (100 levels of recursion, 2000 exceptions in a row, other threads); `__finally` blocks run on a normal exit, with `__leave`, on `return`, `goto`, `break` and `continue` (through `_local_unwind`), and while an exception unwinds, innermost first, with `AbnormalTermination()` as on Windows, across functions and several to a function; a `__try` inside a `__finally` takes its own exception; an exception nothing takes unwinds the frames (their `__finally` blocks run after the top-level filter) before the process ends with its code. The same holds with Microsoft's own `__C_specific_handler` in `/MT` programs (it calls kernel32's `RtlUnwindEx`). `setjmp`/`longjmp` work with all four toolchains: values (0 becomes 1), registers kept in callee-saved registers, the stack and the SSE control register, out of 1000 levels of recursion, to an outer one of two buffers; with MSVC `longjmp` unwinds, running `__finally` blocks in between. | unwind.c, longjmp.c |
