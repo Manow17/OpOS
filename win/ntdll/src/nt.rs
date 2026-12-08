@@ -44,6 +44,7 @@ services! {
     NtMapViewOfSection = NT_MAP_VIEW_OF_SECTION(section, process, base, zero_bits, commit, offset, view_size, inherit, allocation, protect);
     NtUnmapViewOfSection = NT_UNMAP_VIEW_OF_SECTION(process, base);
     NtFlushInstructionCache = NT_FLUSH_INSTRUCTION_CACHE(process, base, size);
+    NtFlushVirtualMemory = NT_FLUSH_VIRTUAL_MEMORY(process, base, size, iosb);
     NtCreateThreadEx = NT_CREATE_THREAD_EX(out, access, attributes, process, start, argument, flags, zero_bits, stack_commit, stack_reserve, attribute_list);
     NtResumeThread = NT_RESUME_THREAD(thread, previous);
     NtSuspendThread = NT_SUSPEND_THREAD(thread, previous);

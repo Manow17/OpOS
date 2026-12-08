@@ -289,9 +289,12 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
             if crate::mm::uaccess::is_copy_fault(frame) {
                 // A kernel copy from/to user memory: resolve demand paging
                 // or copy-on-write if the address is legal, else report.
+                // Code that ran with interrupts on holds no spinlock, so the
+                // fault may sleep to read a page of a mapped file there.
+                let can_sleep = frame.rflags & 0x200 != 0;
                 let resolved = vector == 14
                     && crate::proc::current_process().is_some_and(|p| {
-                        matches!(p.aspace.handle_fault(cr2, frame.error_code), crate::mm::aspace::Fault::Handled)
+                        matches!(p.aspace.handle_fault(cr2, frame.error_code, can_sleep), crate::mm::aspace::Fault::Handled)
                     });
                 if !resolved {
                     crate::mm::uaccess::apply_fixup(frame);

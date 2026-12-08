@@ -67,14 +67,14 @@ const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_OPENIF: u32 = 0x80;
 
 /// What an OBJECT_ATTRIBUTES (or a NULL pointer to one) asks for.
-struct Attributes {
-    name: Option<String>,
-    inherit: bool,
-    case_insensitive: bool,
-    open_if: bool,
+pub(super) struct Attributes {
+    pub(super) name: Option<String>,
+    pub(super) inherit: bool,
+    pub(super) case_insensitive: bool,
+    pub(super) open_if: bool,
 }
 
-fn attributes(oa: u64) -> Result<Attributes, NtStatus> {
+pub(super) fn attributes(oa: u64) -> Result<Attributes, NtStatus> {
     if oa == 0 {
         return Ok(Attributes { name: None, inherit: false, case_insensitive: false, open_if: false });
     }
@@ -91,7 +91,7 @@ fn attributes(oa: u64) -> Result<Attributes, NtStatus> {
 }
 
 /// Hands `o` out as a new handle written to `out`.
-fn give(p: &Arc<Process>, out: u64, o: Object, inherit: bool) -> Result<(), NtStatus> {
+pub(super) fn give(p: &Arc<Process>, out: u64, o: Object, inherit: bool) -> Result<(), NtStatus> {
     let h = insert_handle_with(p, o, inherit)?;
     if let Err(e) = write(out, h) {
         let o = p.handles.lock().remove(h);
@@ -536,6 +536,7 @@ pub fn set_information_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult
 // --------------------------------------------------------- handles ----
 
 const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
 const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
 
 fn process_object(p: &Arc<Process>, h: u64) -> Result<Arc<Process>, NtStatus> {
@@ -577,6 +578,12 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         return Ok(SUCCESS);
     }
     let target = process_object(p, tp)?;
+    // A section handle carries its access (Windows checks it when mapping),
+    // so a copy with other access is a handle of its own.
+    let o = match o {
+        Object::Section(h) if options & DUPLICATE_SAME_ACCESS == 0 => super::section::with_access(&h, arg(f, 4)? as u32),
+        o => o,
+    };
     let new_flags = if options & DUPLICATE_SAME_ATTRIBUTES != 0 {
         flags & handle::INHERIT
     } else if attrs & OBJ_INHERIT != 0 {

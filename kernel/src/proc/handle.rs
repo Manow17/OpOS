@@ -26,7 +26,7 @@ pub enum Object {
     Timer(Arc<Timer>),
     File(Arc<crate::fs::File>),
     Console(Arc<crate::wincon::Endpoint>),
-    Section(Arc<crate::syscall::section::Section>),
+    Section(Arc<crate::syscall::section::SectionHandle>),
     /// An open registry key.
     Key(Arc<crate::registry::KeyObject>),
     /// One end of a pipe instance (named or anonymous).

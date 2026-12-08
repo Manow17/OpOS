@@ -133,6 +133,8 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("programs_run_from_disk", programs_run_from_disk),
     ("disk_program_released_while_volume_busy", disk_program_released_while_volume_busy),
     ("disk_images_shared_between_processes", sections::disk_images_shared_between_processes),
+    ("memory_sections_shared_and_charged", sections::memory_sections_shared_and_charged),
+    ("file_sections_coherent_with_file_io", sections::file_sections_coherent_with_file_io),
     ("windows_program_with_imports_runs", windows_program_with_imports_runs),
     ("fat_alias_paths_are_bounded", fat_alias_paths_are_bounded),
     ("overlapping_partitions_are_not_mounted", overlapping_partitions_are_not_mounted),

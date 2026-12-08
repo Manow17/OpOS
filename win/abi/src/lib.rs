@@ -62,20 +62,22 @@ pub mod sys {
     /// Classes: 0 MemoryBasicInformation, 2 MemoryMappedFilenameInformation
     /// (images only).
     pub const NT_QUERY_VIRTUAL_MEMORY: u32 = 25;
-    /// NtCreateSection(out handle, access, object attributes, maximum size*,
-    /// page protection, allocation attributes (SEC_IMAGE, SEC_COMMIT,
-    /// SEC_RESERVE), file handle or 0).
+    /// NtCreateSection(out handle, access, object attributes (a name in
+    /// `\BaseNamedObjects`), maximum size* or 0, page protection,
+    /// allocation attributes (SEC_IMAGE, SEC_COMMIT, SEC_RESERVE), file
+    /// handle or 0 for memory).
     pub const NT_CREATE_SECTION: u32 = 26;
     /// NtOpenSection(out handle, access, object attributes): named sections
     /// and `\KnownDlls\<name>` (system DLL images from the initrd).
     pub const NT_OPEN_SECTION: u32 = 27;
-    /// NtMapViewOfSection(section, process, base* (in/out), zero bits,
-    /// commit size, section offset*, view size* (in/out), inherit
+    /// NtMapViewOfSection(section, process, base* (in/out; 0 = anywhere,
+    /// else 64 KiB aligned), zero bits, commit size, section offset* or 0
+    /// (64 KiB aligned), view size* (in/out; 0 = to the end), inherit
     /// disposition, allocation type, protection). Returns
     /// STATUS_IMAGE_NOT_AT_BASE when an image was mapped (and relocated)
     /// elsewhere than its preferred base.
     pub const NT_MAP_VIEW_OF_SECTION: u32 = 28;
-    /// NtUnmapViewOfSection(process, base).
+    /// NtUnmapViewOfSection(process, any address in the view).
     pub const NT_UNMAP_VIEW_OF_SECTION: u32 = 29;
     /// NtFlushInstructionCache(process, base, size).
     pub const NT_FLUSH_INSTRUCTION_CACHE: u32 = 30;
@@ -258,9 +260,13 @@ pub mod sys {
     pub const NT_CANCEL_IO_FILE: u32 = 86;
     /// NtCancelIoFileEx(file, request IO_STATUS_BLOCK* or 0, IO_STATUS_BLOCK*).
     pub const NT_CANCEL_IO_FILE_EX: u32 = 87;
+    /// NtFlushVirtualMemory(process, base* (in/out), size* (in/out),
+    /// IO_STATUS_BLOCK*): writes the pages views of a file wrote in the
+    /// range back to the file (FlushViewOfFile).
+    pub const NT_FLUSH_VIRTUAL_MEMORY: u32 = 88;
 
     /// One past the highest system call number.
-    pub const COUNT: u32 = 88;
+    pub const COUNT: u32 = 89;
 
     /// Set in `eax` together with the service number when the arguments
     /// are passed as a block: `rdx` points at an array of 64-bit values and

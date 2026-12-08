@@ -137,3 +137,14 @@ pub const NOT_FOUND: NtStatus = s(0xC000_0225);
 pub const USER_APC: NtStatus = 0xC0;
 pub const UNSUCCESSFUL: NtStatus = s(0xC000_0001);
 pub const SUSPEND_COUNT_EXCEEDED: NtStatus = s(0xC000_004A);
+
+// Sections and views.
+pub const INVALID_VIEW_SIZE: NtStatus = s(0xC000_001F);
+pub const MAPPED_ALIGNMENT: NtStatus = s(0xC000_0220);
+pub const SECTION_PROTECTION: NtStatus = s(0xC000_004E);
+pub const INVALID_FILE_FOR_SECTION: NtStatus = s(0xC000_0020);
+pub const MAPPED_FILE_SIZE_ZERO: NtStatus = s(0xC000_011E);
+pub const SECTION_TOO_BIG: NtStatus = s(0xC000_0040);
+pub const IN_PAGE_ERROR: NtStatus = s(0xC000_0006);
+pub const USER_MAPPED_FILE: NtStatus = s(0xC000_0243);
+pub const INVALID_PARAMETER_4: NtStatus = s(0xC000_00F2);

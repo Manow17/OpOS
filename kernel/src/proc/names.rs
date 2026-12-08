@@ -1,15 +1,18 @@
 //! Named synchronisation objects: the `\BaseNamedObjects` directory.
 //!
-//! Events, mutants, semaphores and timers share one namespace, as on
-//! Windows (where `Global\` and `Local\` lead to the same directory when
-//! there is one session). The directory holds weak references: a name
-//! lasts while its object does. Names are compared exactly unless the
-//! caller asks for OBJ_CASE_INSENSITIVE (kernel32 does not).
+//! Events, mutants, semaphores, timers and sections share one namespace,
+//! as on Windows (where `Global\` and `Local\` lead to the same directory
+//! when there is one session). The directory holds weak references: a name
+//! lasts while its object does. For a section that is while a handle to it
+//! is open: as on Windows, a name goes with the last handle even if views
+//! of the section remain. Names are compared exactly unless the caller asks
+//! for OBJ_CASE_INSENSITIVE (kernel32 does not).
 
 use super::event::Event;
 use super::handle::Object;
 use super::sync::{Mutant, Semaphore, Timer};
 use crate::ntstatus::*;
+use crate::syscall::section::{SectionHandle, SectionObject};
 use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -20,6 +23,8 @@ enum Entry {
     Mutant(Weak<Mutant>),
     Semaphore(Weak<Semaphore>),
     Timer(Weak<Timer>),
+    /// Held by the section's handles only (views hold its data).
+    Section(Weak<SectionObject>),
 }
 
 impl Entry {
@@ -29,7 +34,21 @@ impl Entry {
             Entry::Mutant(w) => Object::Mutant(w.upgrade()?),
             Entry::Semaphore(w) => Object::Semaphore(w.upgrade()?),
             Entry::Timer(w) => Object::Timer(w.upgrade()?),
+            // A new handle: the caller sets its access.
+            Entry::Section(w) => Object::Section(Arc::new(SectionHandle { object: w.upgrade()?, access: 0 })),
         })
+    }
+
+    /// Whether the object still exists (without taking a reference, so
+    /// nothing is ever released under the directory's lock).
+    fn alive(&self) -> bool {
+        match self {
+            Entry::Event(w) => w.strong_count() > 0,
+            Entry::Mutant(w) => w.strong_count() > 0,
+            Entry::Semaphore(w) => w.strong_count() > 0,
+            Entry::Timer(w) => w.strong_count() > 0,
+            Entry::Section(w) => w.strong_count() > 0,
+        }
     }
 
     fn of(o: &Object) -> Option<Entry> {
@@ -38,6 +57,7 @@ impl Entry {
             Object::Mutant(m) => Entry::Mutant(Arc::downgrade(m)),
             Object::Semaphore(s) => Entry::Semaphore(Arc::downgrade(s)),
             Object::Timer(t) => Entry::Timer(Arc::downgrade(t)),
+            Object::Section(s) => Entry::Section(Arc::downgrade(&s.object)),
             _ => return None,
         })
     }
@@ -50,6 +70,7 @@ pub enum Kind {
     Mutant,
     Semaphore,
     Timer,
+    Section,
 }
 
 fn kind_of(o: &Object) -> Option<Kind> {
@@ -58,6 +79,7 @@ fn kind_of(o: &Object) -> Option<Kind> {
         Object::Mutant(_) => Kind::Mutant,
         Object::Semaphore(_) => Kind::Semaphore,
         Object::Timer(_) => Kind::Timer,
+        Object::Section(_) => Kind::Section,
         _ => return None,
     })
 }
@@ -96,19 +118,13 @@ fn same_name(a: &str, b: &str, case_insensitive: bool) -> bool {
     }
 }
 
-/// The live object called `name`, dropping dead entries on the way.
+/// The live object called `name`, dropping dead entries on the way. Only
+/// the object found is upgraded, and it is handed out: no reference is
+/// dropped with the lock held (the last one could release a section, which
+/// may write to its file).
 fn find(dir: &mut Vec<(String, Entry)>, name: &str, case_insensitive: bool) -> Option<Object> {
-    let mut found = None;
-    dir.retain(|(n, e)| match e.upgrade() {
-        Some(o) => {
-            if found.is_none() && same_name(n, name, case_insensitive) {
-                found = Some(o);
-            }
-            true
-        }
-        None => false,
-    });
-    found
+    dir.retain(|(_, e)| e.alive());
+    dir.iter().filter(|(n, _)| same_name(n, name, case_insensitive)).find_map(|(_, e)| e.upgrade())
 }
 
 /// Opens the object called `name` of kind `kind`.
@@ -127,6 +143,7 @@ pub fn open(name: &str, case_insensitive: bool, kind: Kind) -> Result<Object, Nt
 pub fn create(name: &str, case_insensitive: bool, open_if: bool, kind: Kind, make: impl FnOnce() -> Object) -> Result<(Object, bool), NtStatus> {
     let mut dir = DIRECTORY.lock();
     if let Some(o) = find(&mut dir, name, case_insensitive) {
+        drop(dir); // `o` may be released below
         if kind_of(&o) != Some(kind) {
             return Err(OBJECT_TYPE_MISMATCH);
         }
@@ -149,6 +166,6 @@ pub fn create(name: &str, case_insensitive: bool, open_if: bool, kind: Kind, mak
 /// Named objects alive (for the self-tests).
 pub fn count() -> usize {
     let mut dir = DIRECTORY.lock();
-    dir.retain(|(_, e)| e.upgrade().is_some());
+    dir.retain(|(_, e)| e.alive());
     dir.len()
 }

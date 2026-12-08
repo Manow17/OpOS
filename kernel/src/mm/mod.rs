@@ -4,6 +4,7 @@ pub mod aspace;
 pub mod heap;
 pub mod kstack;
 pub mod pmm;
+pub mod section;
 pub mod uaccess;
 pub mod vmm;
 

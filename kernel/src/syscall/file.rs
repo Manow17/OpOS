@@ -994,6 +994,9 @@ pub fn set_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
                 return Err(INVALID_PARAMETER);
             }
             if (size as u64) < file.info().map_err(status_of)?.size {
+                if file.shrink_blocked(size as u64) {
+                    return Err(USER_MAPPED_FILE);
+                }
                 file.set_size(size as u64).map_err(status_of)?;
             }
         }
@@ -1006,6 +1009,10 @@ pub fn set_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
             let size = read::<i64>(info)?;
             if size < 0 {
                 return Err(INVALID_PARAMETER);
+            }
+            // A section maps the file: it may grow, not shrink.
+            if file.shrink_blocked(size as u64) {
+                return Err(USER_MAPPED_FILE);
             }
             file.set_size(size as u64).map_err(status_of)?;
         }

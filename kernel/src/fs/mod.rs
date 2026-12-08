@@ -229,6 +229,13 @@ pub struct Node {
     handles: AtomicU32,
     /// Appends to the file run one at a time.
     append: Mutex<()>,
+    /// Orders writes, size changes and the reads that bring pages of a
+    /// mapped file into memory, so a page read in can never miss a write.
+    data: Mutex<()>,
+    /// The file's pages in memory while sections map it (one segment per
+    /// file, shared by all its sections, as on Windows): reads and writes
+    /// through handles go through it too, so they agree with the views.
+    mapped: SpinLock<Option<Arc<crate::mm::section::Segment>>>,
 }
 
 impl Node {
@@ -240,6 +247,8 @@ impl Node {
             share: SpinLock::new(Share::default()),
             handles: AtomicU32::new(0),
             append: Mutex::new(()),
+            data: Mutex::new(()),
+            mapped: SpinLock::new(None),
         }
     }
 }
@@ -1083,7 +1092,31 @@ impl File {
         self.node.key.load(Ordering::Acquire) as Ino
     }
 
+    /// Reads from the file. Pages of it that sections hold in memory are
+    /// newer than the disk (views write them there), so they are read from
+    /// memory.
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let n = self.read_direct(offset, buf)?;
+        if let Some(seg) = self.mapping() {
+            seg.overlay(offset, &mut buf[..n]);
+        }
+        Ok(n)
+    }
+
+    /// Writes to the file, and to its pages in memory if sections hold
+    /// some, so views see the data at once.
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        let _order = self.node.data.lock();
+        let n = self.write_direct(offset, data)?;
+        if let Some(seg) = self.mapping() {
+            seg.update(offset, &data[..n]);
+        }
+        Ok(n)
+    }
+
+    /// Reads the file system's data, leaving out pages held in memory (for
+    /// the sections that bring those pages in).
+    pub fn read_direct(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         match &mut *self.volume.fs.lock() {
             FsKind::Opfs(f) => f.read(self.ino(), offset, buf),
             FsKind::Fat(f) => {
@@ -1093,7 +1126,9 @@ impl File {
         }
     }
 
-    pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize> {
+    /// Writes to the file system only (for the sections that write their
+    /// pages back, holding [`File::data_lock`]).
+    pub fn write_direct(&self, offset: u64, data: &[u8]) -> Result<usize> {
         self.modified.store(true, Ordering::Release);
         match &mut *self.volume.fs.lock() {
             FsKind::Opfs(f) => f.write(self.ino(), offset, data),
@@ -1133,7 +1168,59 @@ impl File {
         }
     }
 
+    /// The lock that orders writes and size changes of the file with the
+    /// reads that bring its pages into memory.
+    pub fn data_lock(&self) -> crate::sched::wait::MutexGuard<'_, ()> {
+        self.node.data.lock()
+    }
+
+    /// The file's pages in memory, while sections map it.
+    pub fn mapping(&self) -> Option<Arc<crate::mm::section::Segment>> {
+        self.node.mapped.lock().clone()
+    }
+
+    /// Links (or with None unlinks) the file's segment; returns the one it
+    /// replaced, to be dropped by the caller outside any lock. Called with
+    /// [`File::data_lock`] held.
+    pub fn set_mapping(&self, seg: Option<Arc<crate::mm::section::Segment>>) -> Option<Arc<crate::mm::section::Segment>> {
+        core::mem::replace(&mut *self.node.mapped.lock(), seg)
+    }
+
+    /// Whether setting the size to `size` would cut into a file mapped by a
+    /// section: Windows refuses that (STATUS_USER_MAPPED_FILE).
+    pub fn shrink_blocked(&self, size: u64) -> bool {
+        self.mapping().is_some() && self.info().is_ok_and(|i| size < i.size)
+    }
+
+    /// A kernel handle to this handle's file that takes no part in share
+    /// access (a section's own handle for its reads and writes).
+    pub fn twin(&self) -> Arc<File> {
+        let mut fs = self.volume.fs.lock();
+        self.node.handles.fetch_add(1, Ordering::AcqRel);
+        if let FsKind::Opfs(f) = &mut *fs {
+            f.open(self.ino());
+        }
+        drop(fs);
+        Arc::new(File {
+            volume: self.volume.clone(),
+            node: self.node.clone(),
+            dir: self.dir,
+            position: AtomicU64::new(0),
+            delete_on_close: AtomicBool::new(false),
+            delete_ignore_readonly: AtomicBool::new(false),
+            access: AtomicU32::new(0),
+            mode: AtomicU32::new(0),
+            counted: Access { rights: 0, share: SHARE_ALL, nt: false, max_allowed: false },
+            scan: SpinLock::new(None),
+            io: Mutex::new(()),
+            fio: crate::io::FileIo::new(true),
+            modified: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        })
+    }
+
     pub fn set_size(&self, size: u64) -> Result<()> {
+        let _order = self.node.data.lock();
         self.modified.store(true, Ordering::Release);
         match &mut *self.volume.fs.lock() {
             FsKind::Opfs(f) => f.truncate(self.ino(), size),

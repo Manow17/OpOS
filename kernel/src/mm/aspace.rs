@@ -24,6 +24,7 @@
 use super::vmm::{self, ADDR_MASK, flags::*};
 use super::{HHDM, PAGE_SIZE, pmm};
 use crate::ntstatus::*;
+use super::section::{Lookup, Segment, View};
 use crate::proc::image::Image;
 use crate::smp;
 use crate::sync::SpinLock;
@@ -125,11 +126,36 @@ fn uncharge(pages: u64) {
     }
 }
 
+/// Charges `pages` against the commit limit for something no single
+/// process owns (a section's pages).
+pub fn charge_pages(pages: u64) -> Result<(), NtStatus> {
+    charge(pages)
+}
+
+pub fn uncharge_pages(pages: u64) {
+    uncharge(pages)
+}
+
 #[derive(Clone)]
 pub enum Kind {
     Private,
     Stack,
     Image(Arc<Image>),
+    /// A view of a data section (shared memory or a mapped file).
+    View(Arc<View>),
+}
+
+fn copy_on_write(p: u32) -> bool {
+    p == prot::WRITECOPY || p == prot::EXECUTE_WRITECOPY
+}
+
+/// The protection a copy-on-write page has once it has been copied.
+fn copied(p: u32) -> u32 {
+    match p {
+        prot::WRITECOPY => prot::READWRITE,
+        prot::EXECUTE_WRITECOPY => prot::EXECUTE_READWRITE,
+        p => p,
+    }
 }
 
 struct Region {
@@ -143,6 +169,9 @@ struct Region {
     /// The protection the region was reserved with (VirtualQuery's
     /// AllocationProtect).
     alloc_prot: u32,
+    /// Pages charged for this region's possible private copies (views; an
+    /// image's charge follows from its protections).
+    copies: u64,
 }
 
 impl Region {
@@ -170,12 +199,13 @@ pub struct RegionInfo {
     /// MEM_COMMIT, MEM_RESERVE or MEM_FREE.
     pub state: u32,
     pub protect: u32,
-    /// MEM_PRIVATE, MEM_IMAGE, or 0 for free memory.
+    /// MEM_PRIVATE, MEM_MAPPED, MEM_IMAGE, or 0 for free memory.
     pub kind: u32,
 }
 
 pub const MEM_FREE: u32 = 0x1_0000;
 pub const MEM_PRIVATE: u32 = 0x2_0000;
+pub const MEM_MAPPED: u32 = 0x4_0000;
 pub const MEM_IMAGE: u32 = 0x100_0000;
 
 pub enum Fault {
@@ -183,6 +213,8 @@ pub enum Fault {
     AccessViolation,
     StackOverflow,
     NoMemory,
+    /// A page of a mapped file could not be read (STATUS_IN_PAGE_ERROR).
+    InPageError(NtStatus),
 }
 
 pub struct AddressSpace {
@@ -448,7 +480,7 @@ impl AddressSpace {
                     self.charge(n as u64)?;
                 }
                 pages.resize(n, if commit { COMMITTED | pidx } else { pidx });
-                regions.insert(start, Region { start, end: start + len, kind, pages, dying: false, alloc_prot: protect });
+                regions.insert(start, Region { start, end: start + len, kind, pages, dying: false, alloc_prot: protect, copies: 0 });
                 self.reserved.fetch_add(len, Ordering::Relaxed);
                 Ok((start, len))
             } else {
@@ -463,6 +495,16 @@ impl AddressSpace {
                     return Err(CONFLICTING_ADDRESSES);
                 }
                 let (from, to) = (r.page(start), r.page(end - 1) + 1);
+                if let Kind::View(v) = &r.kind {
+                    // Committing in a view commits the section's pages
+                    // (SEC_RESERVE), for every view of it; their
+                    // protections stay.
+                    if !v.allows(protect) || protect == prot::NOACCESS {
+                        return Err(INVALID_PAGE_PROTECTION);
+                    }
+                    v.section.segment.commit(v.first + from as u64, v.first + to as u64)?;
+                    return Ok((start, end - start));
+                }
                 self.charge((to - from) as u64 - r.committed(from, to))?;
                 for i in from..to {
                     r.pages[i] = COMMITTED | pidx;
@@ -495,7 +537,7 @@ impl AddressSpace {
                 let (end, committed) = {
                     let mut regions = self.regions.lock();
                     let r = regions.get_mut(&start).filter(|r| !r.dying).ok_or(MEMORY_NOT_ALLOCATED)?;
-                    if matches!(r.kind, Kind::Image(_)) {
+                    if matches!(r.kind, Kind::Image(_) | Kind::View(_)) {
                         return Err(UNABLE_TO_DELETE_SECTION);
                     }
                     // From here on its pages fault as access violations and
@@ -523,7 +565,7 @@ impl AddressSpace {
                 let end = {
                     let mut regions = self.regions.lock();
                     let r = Self::containing(&mut regions, start).ok_or(MEMORY_NOT_ALLOCATED)?;
-                    if matches!(r.kind, Kind::Image(_)) {
+                    if matches!(r.kind, Kind::Image(_) | Kind::View(_)) {
                         return Err(UNABLE_TO_DELETE_SECTION);
                     }
                     let end = if size == 0 {
@@ -568,6 +610,15 @@ impl AddressSpace {
             let (from, to) = (r.page(start), r.page(end - 1) + 1);
             if (from..to).any(|i| r.pages[i] & COMMITTED == 0) {
                 return Err(NOT_COMMITTED);
+            }
+            if let Kind::View(v) = &r.kind {
+                if !v.allows(protect) {
+                    return Err(SECTION_PROTECTION);
+                }
+                let seg = &v.section.segment;
+                if (from..to).any(|i| !seg.committed(v.first + i as u64)) {
+                    return Err(NOT_COMMITTED);
+                }
             }
             let old = r.prot(from).unwrap_or(prot::NOACCESS);
             for i in from..to {
@@ -622,21 +673,64 @@ impl AddressSpace {
             return Err(CONFLICTING_ADDRESSES);
         }
         self.charge(copies)?;
-        regions.insert(start, Region { start, end, kind: Kind::Image(image.clone()), pages, dying: false, alloc_prot: prot::EXECUTE_WRITECOPY });
+        regions.insert(start, Region { start, end, kind: Kind::Image(image.clone()), pages, dying: false, alloc_prot: prot::EXECUTE_WRITECOPY, copies });
         self.reserved.fetch_add(end - start, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Removes the image mapped at `base` (NtUnmapViewOfSection).
-    pub fn unmap_image(&self, base: u64) -> Result<(), NtStatus> {
-        let (end, charge) = {
+    /// Maps `pages` pages of a data section's view at `base` (64 KiB
+    /// aligned), or anywhere if None; returns where. Pages are mapped from
+    /// the section's segment on demand. A copy-on-write view may need a
+    /// private copy of every page, so they are charged now.
+    pub fn map_view(&self, view: Arc<View>, base: Option<u64>, pages: u64) -> Result<u64, NtStatus> {
+        let n = usize::try_from(pages).map_err(|_| NO_MEMORY)?;
+        let len = pages.checked_mul(PAGE_SIZE).ok_or(NO_MEMORY)?;
+        if n == 0 || len > MAX_RESERVED {
+            return Err(NO_MEMORY);
+        }
+        if !pmm::user_headroom(n.div_ceil(PAGE_SIZE as usize) + 1) {
+            return Err(NO_MEMORY);
+        }
+        let pidx = prot_index(view.prot).ok_or(INVALID_PAGE_PROTECTION)?;
+        let mut state = Vec::new();
+        state.try_reserve_exact(n).map_err(|_| NO_MEMORY)?;
+        state.resize(n, COMMITTED | pidx);
+        let copies = if copy_on_write(view.prot) { pages } else { 0 };
+        let mut regions = self.regions.lock();
+        let start = match base {
+            Some(b) => {
+                if b < USER_BASE || b.checked_add(len).is_none_or(|e| e > USER_LIMIT) || Self::overlaps(&regions, b, b + len) {
+                    return Err(CONFLICTING_ADDRESSES);
+                }
+                b
+            }
+            None => Self::find_gap(&regions, len).ok_or(NO_MEMORY)?,
+        };
+        if regions.len() >= MAX_REGIONS || self.reserved.load(Ordering::Relaxed) + len > MAX_RESERVED {
+            return Err(NO_MEMORY);
+        }
+        self.charge(copies)?;
+        let alloc_prot = view.prot;
+        regions.insert(start, Region { start, end: start + len, kind: Kind::View(view), pages: state, dying: false, alloc_prot, copies });
+        self.reserved.fetch_add(len, Ordering::Relaxed);
+        Ok(start)
+    }
+
+    /// Removes the image or view containing `addr` (NtUnmapViewOfSection).
+    /// Returns a data section's view (to write back what it wrote) and its
+    /// size in pages.
+    pub fn unmap_view(&self, addr: u64) -> Result<Option<(Arc<View>, u64)>, NtStatus> {
+        let (base, end, charge) = {
             let mut regions = self.regions.lock();
-            let r = regions.get_mut(&base).filter(|r| !r.dying).ok_or(NOT_MAPPED_VIEW)?;
-            let Kind::Image(image) = &r.kind else { return Err(NOT_MAPPED_VIEW) };
-            // What map_image charged: one possible copy per writable page.
-            let charge = image.prots().iter().filter(|&&p| writable(p)).count() as u64;
+            let r = Self::containing(&mut regions, addr).ok_or(NOT_MAPPED_VIEW)?;
+            // What was charged: one possible copy per writable image page,
+            // and for views what map_view and copy-on-write faults charged.
+            let charge = match &r.kind {
+                Kind::Image(_) | Kind::View(_) => r.copies,
+                _ => return Err(NOT_MAPPED_VIEW),
+            };
             r.dying = true;
-            (r.end, charge)
+            (r.start, r.end, charge)
         };
         self.unmap_range(base, end);
         let r = {
@@ -649,8 +743,27 @@ impl AddressSpace {
             }
             r
         };
-        drop(r);
-        Ok(())
+        Ok(r.and_then(|r| match r.kind {
+            Kind::View(v) => Some((v, (end - base) / PAGE_SIZE)),
+            _ => None,
+        }))
+    }
+
+    /// The data section view holding all of `[addr, addr + size)` (size 0:
+    /// to the end of the view), and the range as segment pages, for
+    /// NtFlushVirtualMemory. Images flush nothing (None).
+    pub fn view_range(&self, addr: u64, size: u64) -> Result<Option<(Arc<View>, u64, u64)>, NtStatus> {
+        let mut regions = self.regions.lock();
+        let r = Self::containing(&mut regions, addr).ok_or(NOT_MAPPED_VIEW)?;
+        let end = if size == 0 { r.end } else { addr.checked_add(size).ok_or(NOT_MAPPED_VIEW)?.next_multiple_of(PAGE_SIZE) };
+        if end > r.end {
+            return Err(NOT_MAPPED_VIEW);
+        }
+        match &r.kind {
+            Kind::View(v) => Ok(Some((v.clone(), v.first + r.page(addr) as u64, v.first + ((end - r.start) / PAGE_SIZE)))),
+            Kind::Image(_) => Ok(None),
+            _ => Err(NOT_MAPPED_VIEW),
+        }
     }
 
     /// A free range of `len` bytes (64 KiB aligned), if there is one now.
@@ -660,36 +773,67 @@ impl AddressSpace {
     }
 
     /// Resolves a page fault at `addr` (error code `err`), if it is legal.
-    pub fn handle_fault(&self, addr: u64, err: u64) -> Fault {
+    /// A page of a mapped file that is not in memory yet is read first,
+    /// which sleeps: only when `can_sleep` (no spinlock is held), else the
+    /// fault fails with an in-page error.
+    pub fn handle_fault(&self, addr: u64, err: u64, can_sleep: bool) -> Fault {
+        // Each read brings a page in; a racing unmap or another fault can
+        // only make the next round find something else.
+        for _ in 0..4 {
+            match self.fault_once(addr, err) {
+                Ok(f) => return f,
+                Err((seg, i)) => {
+                    if !can_sleep {
+                        return Fault::InPageError(IN_PAGE_ERROR);
+                    }
+                    match seg.page_in(i) {
+                        Ok(()) => {}
+                        Err(COMMITMENT_LIMIT | NO_MEMORY) => return Fault::NoMemory,
+                        Err(e) => return Fault::InPageError(e),
+                    }
+                }
+            }
+        }
+        // Still not resolved: the access runs again and faults again.
+        Fault::Handled
+    }
+
+    /// One attempt at a fault; `Err` names a file page to read in first.
+    fn fault_once(&self, addr: u64, err: u64) -> Result<Fault, (Arc<Segment>, u64)> {
         let write = err & 2 != 0;
         let exec = err & 16 != 0;
         let va = addr & !(PAGE_SIZE - 1);
         let mut d = Deferred::new();
         let result = {
             let mut regions = self.regions.lock();
-            let Some(r) = Self::containing(&mut regions, addr) else { return Fault::AccessViolation };
+            let Some(r) = Self::containing(&mut regions, addr) else { return Ok(Fault::AccessViolation) };
             let i = r.page(addr);
             if matches!(r.kind, Kind::Stack) {
                 if i == 0 {
-                    return Fault::StackOverflow;
+                    return Ok(Fault::StackOverflow);
                 }
                 if r.pages[i] & COMMITTED == 0 {
                     if self.charge(1).is_err() {
-                        return Fault::NoMemory;
+                        return Ok(Fault::NoMemory);
                     }
                     r.pages[i] = COMMITTED | prot_index(prot::READWRITE).unwrap();
                 }
             }
-            let Some(p) = r.prot(i) else { return Fault::AccessViolation };
+            let Some(p) = r.prot(i) else { return Ok(Fault::AccessViolation) };
             if p == prot::NOACCESS || (write && !writable(p)) || (exec && !executable(p)) {
-                return Fault::AccessViolation;
+                return Ok(Fault::AccessViolation);
             }
+            // A view's page of its segment.
+            let view = match &r.kind {
+                Kind::View(v) => Some((v.section.segment.clone(), v.first + i as u64)),
+                _ => None,
+            };
             // SAFETY: our own page tables, serialised by the lock.
             let pte = match unsafe { self.leaf(va) } {
                 Ok(pte) => pte,
                 Err(_) => match self.create_tables(va) {
                     Some(pte) => pte,
-                    None => return Fault::NoMemory,
+                    None => return Ok(Fault::NoMemory),
                 },
             };
             let v = unsafe { pte.read() };
@@ -700,34 +844,70 @@ impl AddressSpace {
                 Fault::Handled
             } else if v & PRESENT == 0 {
                 // First touch.
-                let (frame, shared) = match &r.kind {
-                    Kind::Image(img) => {
+                let (frame, own) = match (&r.kind, &view) {
+                    (Kind::Image(img), _) => {
                         let f = img.frame(i);
                         if !pmm::get_frame(f) {
-                            return Fault::NoMemory;
+                            return Ok(Fault::NoMemory);
                         }
-                        (f, true)
+                        (f, false)
                     }
+                    (_, Some((seg, si))) => match seg.lookup(*si) {
+                        Lookup::Frame(f) => {
+                            // A shared writable view writes the segment's
+                            // page itself; a file's page only once it is
+                            // written to, so the segment learns it changed.
+                            let w = writable(p) && !copy_on_write(p) && (write || !seg.is_file());
+                            if w && seg.is_file() {
+                                seg.mark_written(*si);
+                            }
+                            (f, w)
+                        }
+                        Lookup::Read => return Err((seg.clone(), *si)),
+                        Lookup::NotCommitted => return Ok(Fault::AccessViolation),
+                        Lookup::NoMemory => return Ok(Fault::NoMemory),
+                    },
                     _ => match pmm::alloc_user_frame() {
-                        Some(f) => (f, false),
-                        None => return Fault::NoMemory,
+                        Some(f) => (f, true),
+                        None => return Ok(Fault::NoMemory),
                     },
                 };
-                unsafe { pte.write(frame | pte_flags(p, !shared)) };
+                unsafe { pte.write(frame | pte_flags(p, own)) };
                 Fault::Handled
             } else if write && v & WRITABLE == 0 {
-                // Copy-on-write.
                 let old = v & ADDR_MASK;
-                if pmm::frame_refs(old) == 1 && !matches!(r.kind, Kind::Image(_)) {
+                let shared = view.as_ref().is_some_and(|(seg, si)| seg.frame(*si) == old);
+                if shared && !copy_on_write(p) {
+                    // A shared writable view: write the segment's page.
+                    let (seg, si) = view.as_ref().unwrap();
+                    if seg.is_file() {
+                        seg.mark_written(*si);
+                    }
+                    unsafe { pte.write(v | WRITABLE) };
+                } else if pmm::frame_refs(old) == 1 && !matches!(r.kind, Kind::Image(_)) && !shared {
+                    // This page's own frame.
                     unsafe { pte.write(v | WRITABLE) };
                 } else {
-                    let Some(new) = pmm::alloc_user_frame() else { return Fault::NoMemory };
+                    // Copy-on-write. A view made copy-on-write by protect
+                    // was not charged for its copies when it was mapped.
+                    if shared && r.alloc_prot != p && !copy_on_write(r.alloc_prot) {
+                        if self.charge(1).is_err() {
+                            return Ok(Fault::NoMemory);
+                        }
+                        r.copies += 1;
+                    }
+                    let Some(new) = pmm::alloc_user_frame() else { return Ok(Fault::NoMemory) };
                     // SAFETY: both frames are in the direct map.
                     unsafe {
                         core::ptr::copy_nonoverlapping((HHDM + old) as *const u8, (HHDM + new) as *mut u8, PAGE_SIZE as usize);
                         pte.write(new | pte_flags(p, true));
                     }
                     d.release(old);
+                    // A view's copied page is private now, as VirtualQuery
+                    // shows (PAGE_WRITECOPY becomes PAGE_READWRITE).
+                    if view.is_some() {
+                        r.pages[i] = COMMITTED | prot_index(copied(p)).unwrap_or(0);
+                    }
                 }
                 d.flush(va);
                 Fault::Handled
@@ -737,7 +917,7 @@ impl AddressSpace {
             }
         };
         self.finish(&d);
-        result
+        Ok(result)
     }
 
     /// Writes `data` at `va` in this address space from kernel context
@@ -769,7 +949,7 @@ impl AddressSpace {
                 }
                 tries += 1;
                 // A racing thread can only make us retry, never loop forever.
-                if tries > 8 || !matches!(self.handle_fault(addr, 2 | 4), Fault::Handled) {
+                if tries > 8 || !matches!(self.handle_fault(addr, 2 | 4, false), Fault::Handled) {
                     return Err(ACCESS_VIOLATION);
                 }
             }
@@ -798,9 +978,18 @@ impl AddressSpace {
         Some(match inside {
             Some(r) => {
                 let i = r.page(page);
+                // A view's pages are committed as its segment's are (they
+                // differ only in a SEC_RESERVE section).
+                let state = |k: usize| {
+                    let own = r.pages[k] & COMMITTED != 0;
+                    match &r.kind {
+                        Kind::View(v) => own && v.section.segment.committed(v.first + k as u64),
+                        _ => own,
+                    }
+                };
                 let b = r.pages[i];
-                let run = r.pages[i..].iter().take_while(|&&x| x == b).count() as u64;
-                let committed = b & COMMITTED != 0;
+                let committed = state(i);
+                let run = (i..r.pages.len()).take_while(|&k| r.pages[k] == b && state(k) == committed).count() as u64;
                 RegionInfo {
                     base: page,
                     allocation_base: r.start,
@@ -808,7 +997,11 @@ impl AddressSpace {
                     size: run * PAGE_SIZE,
                     state: if committed { MEM_COMMIT } else { MEM_RESERVE },
                     protect: if committed { PROTS[usize::from(b & 0x0F)] } else { 0 },
-                    kind: if matches!(r.kind, Kind::Image(_)) { MEM_IMAGE } else { MEM_PRIVATE },
+                    kind: match r.kind {
+                        Kind::Image(_) => MEM_IMAGE,
+                        Kind::View(_) => MEM_MAPPED,
+                        _ => MEM_PRIVATE,
+                    },
                 }
             }
             None => {

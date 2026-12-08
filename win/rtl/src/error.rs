@@ -81,6 +81,16 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_00B5 => 121,                  // STATUS_IO_TIMEOUT -> ERROR_SEM_TIMEOUT
         0xC000_00D9 => 232,                  // STATUS_PIPE_EMPTY -> ERROR_NO_DATA
         0xC000_0225 => 1168,                 // STATUS_NOT_FOUND -> ERROR_NOT_FOUND
+        0xC000_001B => 87,                   // STATUS_UNABLE_TO_DELETE_SECTION
+        0xC000_001F => 5,                    // STATUS_INVALID_VIEW_SIZE -> ERROR_ACCESS_DENIED
+        0xC000_0220 => 1132,                 // STATUS_MAPPED_ALIGNMENT -> ERROR_MAPPED_ALIGNMENT
+        0xC000_004E => 87,                   // STATUS_SECTION_PROTECTION
+        0xC000_0020 => 193,                  // STATUS_INVALID_FILE_FOR_SECTION -> ERROR_BAD_EXE_FORMAT
+        0xC000_011E => 1006,                 // STATUS_MAPPED_FILE_SIZE_ZERO -> ERROR_FILE_INVALID
+        0xC000_0040 => 8,                    // STATUS_SECTION_TOO_BIG -> ERROR_NOT_ENOUGH_MEMORY
+        0xC000_0019 => 487,                  // STATUS_NOT_MAPPED_VIEW -> ERROR_INVALID_ADDRESS
+        0xC000_0006 => 999,                  // STATUS_IN_PAGE_ERROR -> ERROR_SWAPERROR
+        0xC000_0243 => 1224,                 // STATUS_USER_MAPPED_FILE
         _ => 317,                            // ERROR_MR_MID_NOT_FOUND: no mapping
     }
 }
@@ -103,6 +113,8 @@ mod tests {
             0xC000_0030, 0xC000_0046, 0xC000_0047, 0xC000_0120, 0xC000_013A, 0xC000_0235, 0xC000_004A, 0xC000_004B,
             0xC000_0129, 0xC000_00AB, 0xC000_00AC, 0xC000_00AD, 0xC000_00AE, 0xC000_00AF, 0xC000_00B0, 0xC000_00B2, 0xC000_00B3,
             0xC000_00B4, 0xC000_00B5, 0xC000_00D9, 0xC000_0225, 0xC000_0089, 0xC000_008A, 0xC000_008B, 0xC000_0204,
+            0xC000_001B, 0xC000_001F, 0xC000_0220, 0xC000_004E, 0xC000_0020, 0xC000_011E, 0xC000_0040, 0xC000_0019,
+            0xC000_0006, 0xC000_0243,
         ];
         let mut wrong = Vec::new();
         for &s in statuses {

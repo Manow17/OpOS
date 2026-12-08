@@ -631,8 +631,8 @@ fn bad_parameters() -> Result<(), &'static str> {
 }
 
 fn unknown_syscalls() -> Result<(), &'static str> {
-    // 88 is the first number after the last service (opos_winabi::sys::COUNT).
-    for n in [88u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
+    // 89 is the first number after the last service (opos_winabi::sys::COUNT).
+    for n in [89u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
         // SAFETY: the kernel must reject unknown service numbers.
         ensure!(unsafe { opos_raw_syscall(n, 0, 0, 0) } == status::INVALID_SYSTEM_SERVICE, "unknown service accepted");
     }

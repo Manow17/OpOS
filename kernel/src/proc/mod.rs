@@ -748,22 +748,34 @@ pub fn current_killed() -> bool {
 /// A page fault from user mode.
 pub fn user_page_fault(frame: &mut InterruptFrame, cr2: u64) {
     let Some(p) = current_process() else { return };
-    let status = match p.aspace.handle_fault(cr2, frame.error_code) {
+    // User code runs with interrupts on and holds no kernel lock, so the
+    // fault may sleep to read a page of a mapped file.
+    let mut io_status = None;
+    let status = match p.aspace.handle_fault(cr2, frame.error_code, true) {
         Fault::Handled => return,
         Fault::AccessViolation => ACCESS_VIOLATION,
         Fault::StackOverflow => STACK_OVERFLOW,
         Fault::NoMemory => NO_MEMORY,
+        Fault::InPageError(e) => {
+            io_status = Some(e);
+            IN_PAGE_ERROR
+        }
     };
     drop(p);
     if status != NO_MEMORY {
-        // ExceptionInformation: 0 read, 1 write, 8 execute; the address.
+        // ExceptionInformation: 0 read, 1 write, 8 execute; the address;
+        // for an in-page error the status of the read.
         let kind = if frame.error_code & 16 != 0 {
             8
         } else {
             u64::from(frame.error_code & 2 != 0)
         };
         let rip = frame.rip;
-        if except::deliver(frame, status, rip, &[kind, cr2]) {
+        let delivered = match io_status {
+            Some(e) => except::deliver(frame, status, rip, &[kind, cr2, e as u32 as u64]),
+            None => except::deliver(frame, status, rip, &[kind, cr2]),
+        };
+        if delivered {
             return;
         }
     }
