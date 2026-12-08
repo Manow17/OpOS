@@ -10,6 +10,9 @@
 //!   (`terminate`). The destructor of an exception object
 //!   ([`Guard::Object`]) is the same. The copy constructor of a `catch`
 //!   parameter ([`Guard::Abort`]): any exception leaving it is `abort()`.
+//! * The RTTI walks of `typeid` and `dynamic_cast` ([`Guard::AccessViolation`]):
+//!   an access violation leaving them is taken, and the call returns
+//!   [`FAULTED`].
 //! * [`call_catch`]: a `catch` block. If it rethrows (`throw;`) the unwind goes
 //!   to the call's landing code, which raises the exception being handled
 //!   again from there, so that the search continues in the function the
@@ -40,7 +43,16 @@ pub enum Guard {
     Abort = 2,
     /// No protection: what leaves it goes on.
     None = 3,
+    /// An access violation leaving it is taken (the frames between are
+    /// unwound) and the call returns [`FAULTED`]; anything else goes on.
+    AccessViolation = 4,
 }
+
+/// What a call guarded by [`Guard::AccessViolation`] returns when an
+/// access violation left it (no pointer is all ones).
+pub const FAULTED: usize = usize::MAX;
+
+const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 
 unsafe extern "system" {
     /// `f(args[0], args[1], args[2])` as the compiler's code calls its
@@ -53,6 +65,9 @@ unsafe extern "system" {
     /// The code after `opos_cxx_call`'s call that `abort`s (the target of the
     /// unwind its handler starts).
     fn opos_cxx_abort_landing();
+    /// `opos_cxx_call`'s epilogue: where it returns from after its handler
+    /// took an access violation (the value is the unwind's).
+    fn opos_cxx_return_landing();
     /// The code of `opos_cxx_call_catch` that raises the exception being
     /// handled again.
     fn opos_cxx_catch_landing();
@@ -98,6 +113,9 @@ global_asm!(
     // A return address that is the start of an epilogue is not in the
     // function as far as the unwinder is concerned (no handler is offered).
     "nop",
+    ".globl opos_cxx_return_landing",
+    ".def opos_cxx_return_landing; .scl 2; .type 32; .endef",
+    "opos_cxx_return_landing:",
     "add rsp, 0x28",
     "ret",
     ".globl opos_cxx_abort_landing",
@@ -136,6 +154,9 @@ unsafe extern "system" fn call_guard(record: *mut Record, frame: u64, _context: 
                 // Unwind to the `abort`: the frames between run their
                 // cleanups first.
                 abi::RtlUnwindEx(frame, opos_cxx_abort_landing as *const () as usize as u64, record, 0, ctx, (*dc).history_table);
+            }
+            g if g == Guard::AccessViolation as usize && (*record).code == STATUS_ACCESS_VIOLATION => {
+                abi::RtlUnwindEx(frame, opos_cxx_return_landing as *const () as usize as u64, record, FAULTED as u64, ctx, (*dc).history_table);
             }
             _ => {}
         }

@@ -7,6 +7,7 @@
 //! the tables hold are image-relative offsets only the linker can fill in.
 
 use crate::abi;
+use crate::guard::{self, FAULTED, Guard};
 use crate::throw::_CxxThrowException;
 use core::arch::global_asm;
 use core::ffi::c_void;
@@ -27,18 +28,50 @@ unsafe fn locator_base(col: &eh::ObjectLocator, at: usize) -> usize {
     }
 }
 
+/// Runs `f(a)`, one of the RTTI walks below, guarded as Microsoft's runtime
+/// guards them (`__try` with a filter that takes access violations only):
+/// an object whose virtual table or RTTI cannot be read throws
+/// `std::__non_rtti_object` ("Access violation - no RTTI data!"), while a
+/// C++ exception the walk throws (`std::bad_cast`) goes on.
+///
+/// # Safety
+/// `f` takes `a` as its walk expects.
+unsafe fn rtti_walk(f: unsafe extern "C" fn(usize) -> usize, a: usize) -> usize {
+    // SAFETY: the caller's contract.
+    let r = unsafe { guard::call(f as usize, a, 0, Guard::AccessViolation) };
+    if r == FAULTED {
+        // SAFETY: the throw's own data.
+        unsafe { throw(&NON_RTTI, c"Access violation - no RTTI data!") };
+    }
+    r
+}
+
 /// `__RTCastToVoid` (`dynamic_cast<void *>`): the address of the complete
 /// object `p` is part of.
 ///
 /// # Safety
-/// `p` is null or a polymorphic object.
+/// `p` is null or a polymorphic object (or one whose RTTI cannot be read).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __RTCastToVoid(p: usize) -> usize {
     if p == 0 {
         return 0;
     }
-    // SAFETY: the caller's contract.
-    unsafe { eh::complete_object(p).0 }
+    unsafe extern "C" fn walk(p: usize) -> usize {
+        // SAFETY: `__RTCastToVoid`'s contract; the call is guarded.
+        unsafe { eh::complete_object(p).0 }
+    }
+    // SAFETY: as above.
+    unsafe { rtti_walk(walk, p) }
+}
+
+/// `__RTDynamicCast`'s arguments, for its guarded walk.
+#[repr(C)]
+struct CastArgs {
+    p: usize,
+    vf_delta: i32,
+    src: usize,
+    target: usize,
+    is_reference: i32,
 }
 
 /// `__RTDynamicCast` (`dynamic_cast`): `p` (the address of a `src` part of
@@ -47,51 +80,63 @@ pub unsafe extern "C" fn __RTCastToVoid(p: usize) -> usize {
 /// thrown instead of null.
 ///
 /// # Safety
-/// `p` is null or a polymorphic object; `src` and `target` are
-/// TypeDescriptors.
+/// `p` is null or a polymorphic object (or one whose RTTI cannot be read);
+/// `src` and `target` are TypeDescriptors.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __RTDynamicCast(p: usize, vf_delta: i32, src: usize, target: usize, is_reference: i32) -> usize {
     if p == 0 {
         return 0;
     }
-    // SAFETY: the caller's contract; the object's RTTI.
-    unsafe {
-        let col_addr = eh::object_locator(p);
-        let col = eh::ObjectLocator::read(col_addr);
-        let (complete, _) = eh::complete_object(p);
-        let base = locator_base(&col, col_addr);
-        let src_offset = (p as isize).wrapping_sub(vf_delta as isize).wrapping_sub(complete as isize);
-        if let Some(bcd) = find_cast_target(complete, &col, base, src, src_offset, target) {
-            return eh::adjust_pointer(complete, Pmd::read(bcd + 8));
+    unsafe extern "C" fn walk(args: usize) -> usize {
+        // SAFETY: `__RTDynamicCast`'s arguments and contract; the object's
+        // RTTI; the call is guarded.
+        unsafe {
+            let a = &*(args as *const CastArgs);
+            let col_addr = eh::object_locator(a.p);
+            let col = eh::ObjectLocator::read(col_addr);
+            let (complete, _) = eh::complete_object(a.p);
+            let base = locator_base(&col, col_addr);
+            let src_offset = (a.p as isize).wrapping_sub(a.vf_delta as isize).wrapping_sub(complete as isize);
+            if let Some(bcd) = find_cast_target(complete, &col, base, a.src, src_offset, a.target) {
+                return eh::adjust_pointer(complete, Pmd::read(bcd + 8));
+            }
+            if a.is_reference != 0 {
+                throw(&BAD_CAST, c"Bad dynamic_cast!");
+            }
+            0
         }
-        if is_reference != 0 {
-            throw(&BAD_CAST, c"Bad dynamic_cast!");
-        }
-        0
     }
+    let args = CastArgs { p, vf_delta, src, target, is_reference };
+    // SAFETY: as above; `args` outlives the call.
+    unsafe { rtti_walk(walk, &args as *const CastArgs as usize) }
 }
 
 /// `__RTtypeid` (`typeid` of a polymorphic object): its TypeDescriptor.
 ///
 /// # Safety
-/// `p` is null or a polymorphic object.
+/// `p` is null or a polymorphic object (or one whose RTTI cannot be read).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __RTtypeid(p: usize) -> usize {
     if p == 0 {
         // SAFETY: the throw's own data.
         unsafe { throw(&BAD_TYPEID, c"Attempted a typeid of nullptr pointer!") };
     }
-    // SAFETY: the caller's contract; the object's RTTI.
-    unsafe {
-        let col_addr = eh::object_locator(p);
-        let col = eh::ObjectLocator::read(col_addr);
-        let base = locator_base(&col, col_addr);
-        let td = eh::at(base, col.type_descriptor);
-        if td == 0 {
-            throw(&NON_RTTI, c"Bad read pointer - no RTTI data!");
+    unsafe extern "C" fn walk(p: usize) -> usize {
+        // SAFETY: `__RTtypeid`'s contract; the object's RTTI; the call is
+        // guarded.
+        unsafe {
+            let col_addr = eh::object_locator(p);
+            let col = eh::ObjectLocator::read(col_addr);
+            let base = locator_base(&col, col_addr);
+            let td = eh::at(base, col.type_descriptor);
+            if td == 0 {
+                throw(&NON_RTTI, c"Bad read pointer - no RTTI data!");
+            }
+            td
         }
-        td
     }
+    // SAFETY: as above.
+    unsafe { rtti_walk(walk, p) }
 }
 
 // ----------------------------------------------------------- type_info ----
@@ -413,7 +458,9 @@ unsafe extern "C" {
 // base class descriptors), its virtual table (the locator, the scalar
 // deleting destructor and `what`), and, for those that are thrown, the
 // ThrowInfo with the types it can be caught as. `std::exception` is the
-// base of all.
+// base of all; `std::__non_rtti_object` derives from `std::bad_typeid`
+// (as in Microsoft's vcruntime_typeinfo.h), so `catch (std::bad_typeid &)`
+// takes it.
 global_asm!(
     ".data",
     ".balign 8",
@@ -480,7 +527,7 @@ global_asm!(
     "opos_eh_bca_bad_typeid:",
     ".long opos_eh_bcd_bad_typeid_self@IMGREL, opos_eh_bcd_exception_in_bad_typeid@IMGREL",
     "opos_eh_bca_non_rtti:",
-    ".long opos_eh_bcd_non_rtti_self@IMGREL, opos_eh_bcd_bad_cast_in_non_rtti@IMGREL, opos_eh_bcd_exception_in_non_rtti@IMGREL",
+    ".long opos_eh_bcd_non_rtti_self@IMGREL, opos_eh_bcd_bad_typeid_in_non_rtti@IMGREL, opos_eh_bcd_exception_in_non_rtti@IMGREL",
     // ---- base class descriptors: type, contained bases, PMD (0, -1, 0),
     // attributes (0x40: has its class hierarchy), hierarchy
     "opos_eh_bcd_exception_self:",
@@ -495,8 +542,8 @@ global_asm!(
     ".long opos_eh_td_exception@IMGREL, 0, 0, -1, 0, 0x40, opos_eh_chd_exception@IMGREL",
     "opos_eh_bcd_non_rtti_self:",
     ".long opos_eh_td_non_rtti@IMGREL, 2, 0, -1, 0, 0x40, opos_eh_chd_non_rtti@IMGREL",
-    "opos_eh_bcd_bad_cast_in_non_rtti:",
-    ".long opos_eh_td_bad_cast@IMGREL, 1, 0, -1, 0, 0x40, opos_eh_chd_bad_cast@IMGREL",
+    "opos_eh_bcd_bad_typeid_in_non_rtti:",
+    ".long opos_eh_td_bad_typeid@IMGREL, 1, 0, -1, 0, 0x40, opos_eh_chd_bad_typeid@IMGREL",
     "opos_eh_bcd_exception_in_non_rtti:",
     ".long opos_eh_td_exception@IMGREL, 0, 0, -1, 0, 0x40, opos_eh_chd_exception@IMGREL",
     // ---- what is thrown: ThrowInfo (attributes, destructor, forwarding
@@ -516,15 +563,15 @@ global_asm!(
     "opos_eh_cta_bad_typeid:",
     ".long 2, opos_eh_ct_bad_typeid@IMGREL, opos_eh_ct_exception_copy@IMGREL",
     "opos_eh_cta_non_rtti:",
-    ".long 3, opos_eh_ct_non_rtti@IMGREL, opos_eh_ct_bad_cast_for_non_rtti@IMGREL, opos_eh_ct_exception_copy@IMGREL",
+    ".long 3, opos_eh_ct_non_rtti@IMGREL, opos_eh_ct_bad_typeid_for_non_rtti@IMGREL, opos_eh_ct_exception_copy@IMGREL",
     "opos_eh_ct_bad_cast:",
     ".long 0, opos_eh_td_bad_cast@IMGREL, 0, -1, 0, 0x18, {copy_bad_cast}@IMGREL",
     "opos_eh_ct_bad_typeid:",
     ".long 0, opos_eh_td_bad_typeid@IMGREL, 0, -1, 0, 0x18, {copy_bad_typeid}@IMGREL",
     "opos_eh_ct_non_rtti:",
     ".long 0, opos_eh_td_non_rtti@IMGREL, 0, -1, 0, 0x18, {copy_non_rtti}@IMGREL",
-    "opos_eh_ct_bad_cast_for_non_rtti:",
-    ".long 0, opos_eh_td_bad_cast@IMGREL, 0, -1, 0, 0x18, {copy_bad_cast}@IMGREL",
+    "opos_eh_ct_bad_typeid_for_non_rtti:",
+    ".long 0, opos_eh_td_bad_typeid@IMGREL, 0, -1, 0, 0x18, {copy_bad_typeid}@IMGREL",
     "opos_eh_ct_exception_copy:",
     ".long 0, opos_eh_td_exception@IMGREL, 0, -1, 0, 0x18, {copy_exception}@IMGREL",
     ".text",
