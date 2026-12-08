@@ -118,6 +118,9 @@ pub enum Waitable {
     /// An I/O completion port: signaled while packets are queued (a wait
     /// takes none).
     Port(Arc<crate::io::Port>),
+    /// A thread's message queue: signaled while what its thread waits for
+    /// is there (a wait takes nothing).
+    Queue(Arc<crate::gui::queue::Queue>),
 }
 
 impl Waitable {
@@ -131,6 +134,7 @@ impl Waitable {
             Waitable::Thread(t) => &t.dispatch.header,
             Waitable::ConsoleInput(c) => &c.input_signal,
             Waitable::Port(p) => &p.header,
+            Waitable::Queue(q) => &q.header,
         }
     }
 
@@ -182,7 +186,7 @@ fn acquire(g: &mut Guard, w: &Waitable, t: &Arc<Thread>) -> bool {
             }
             abandoned
         }
-        Waitable::Process(_) | Waitable::Thread(_) | Waitable::ConsoleInput(_) | Waitable::Port(_) => false,
+        Waitable::Process(_) | Waitable::Thread(_) | Waitable::ConsoleInput(_) | Waitable::Port(_) | Waitable::Queue(_) => false,
     }
 }
 

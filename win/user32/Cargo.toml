@@ -1,6 +1,6 @@
 [package]
 name = "opos-user32"
-description = "OpOS user32.dll: string tables (LoadString); the window manager's API comes later"
+description = "OpOS user32.dll: window classes, windows and messages; string tables"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -27,3 +27,9 @@ name = "w32thread"
 path = "src/bin/w32thread.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "w32msg"
+path = "src/bin/w32msg.rs"
+test = false
+bench = false

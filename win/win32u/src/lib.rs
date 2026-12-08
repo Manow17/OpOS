@@ -89,3 +89,44 @@ pub unsafe extern "system" fn OpReadInput(handle: usize, events: *mut u8, capaci
     // SAFETY: as above.
     unsafe { call(gui::OP_READ_INPUT, &[handle, events as usize, capacity as usize, count as usize, timeout as usize]) }
 }
+
+/// The window manager's stubs: each passes its arguments to the service of
+/// the same name in `opos_winabi::user` (whose comments describe them).
+macro_rules! stubs {
+    ($($name:ident = $number:ident ($($a:ident),*);)*) => {$(
+        /// # Safety
+        /// Arguments as described in `opos_winabi::user`.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "system" fn $name($($a: usize),*) -> i32 {
+            // SAFETY: passed through to the kernel, which checks them.
+            unsafe { call(opos_winabi::user::$number, &[$($a),*]) }
+        }
+    )*};
+}
+
+stubs! {
+    NtUserRegisterClass = REGISTER_CLASS(info, name, len, out);
+    NtUserUnregisterClass = UNREGISTER_CLASS(name, len, instance);
+    NtUserGetClassInfo = GET_CLASS_INFO(name, len, instance, out);
+    NtUserClassLong = CLASS_LONG(hwnd, index, value, flags, out);
+    NtUserGetClassName = GET_CLASS_NAME(hwnd, buffer, capacity, out);
+    NtUserCreateWindow = CREATE_WINDOW(params);
+    NtUserDestroyWindow = DESTROY_WINDOW(hwnd, stage, buffer, capacity, out);
+    NtUserQueryWindow = QUERY_WINDOW(hwnd, out, len);
+    NtUserWindowLong = WINDOW_LONG(hwnd, index, value, flags, out);
+    NtUserGetWindow = GET_WINDOW(hwnd, command, argument, out);
+    NtUserListWindows = LIST_WINDOWS(parent, thread, flags, buffer, capacity, out);
+    NtUserFindWindow = FIND_WINDOW(parent, after, class, class_len, title, title_len, out);
+    NtUserWindowText = WINDOW_TEXT(hwnd, op, buffer, len, out);
+    NtUserProp = PROP(hwnd, op, key, data, capacity, out);
+    NtUserSetWindowPos = SET_WINDOW_POS(hwnd, window, client, after, flags);
+    NtUserTimer = TIMER(op, hwnd, id, elapse, proc_, out);
+    NtUserPostMessage = POST_MESSAGE(hwnd, msg, wparam, lparam, flags);
+    NtUserSendMessage = SEND_MESSAGE(call);
+    NtUserPeekMessage = PEEK_MESSAGE(call);
+    NtUserReplyMessage = REPLY_MESSAGE(result, data, len, flags);
+    NtUserQueueInfo = QUEUE_INFO(query, argument, out);
+    NtUserMsgWaitForMultipleObjects = MSG_WAIT(count, handles, timeout, mask, flags);
+    NtUserAtom = ATOM(table, op, name, len, buffer, out);
+    NtUserSetParent = SET_PARENT(hwnd, parent, out);
+}

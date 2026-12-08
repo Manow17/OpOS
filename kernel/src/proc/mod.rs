@@ -133,6 +133,8 @@ pub struct UserThread {
     resume_waiters: WaitQueue,
     /// User APCs queued to the thread, oldest first (see [`apc`]).
     pub apcs: SpinLock<alloc::collections::VecDeque<apc::Apc>>,
+    /// The thread's message queue, once it uses the window manager.
+    pub queue: SpinLock<Option<Arc<crate::gui::queue::Queue>>>,
 }
 
 impl UserThread {
@@ -508,6 +510,7 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         suspend_count: AtomicU32::new(u32::from(!run)),
         resume_waiters: WaitQueue::new(),
         apcs: SpinLock::new(alloc::collections::VecDeque::new()),
+        queue: SpinLock::new(None),
     };
     let index = p.thread_count();
     let Some(t) = sched::new_user_thread(&format!("{}#{}", p.name, index), USER_PRIORITY, user) else {
@@ -609,6 +612,8 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
         // Its I/O requests are cancelled (those on files bound to a
         // completion port belong to no thread and go on).
         crate::io::thread_ending(&p, &t);
+        // Its windows go, and messages sent to it are answered.
+        crate::gui::thread_ending(&t);
         let last = {
             let mut threads = p.threads.lock();
             threads.retain(|x| !Arc::ptr_eq(x, &t));
@@ -635,6 +640,7 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
 /// Releases everything a process owns once its last thread is gone.
 fn finish_process(p: &Arc<Process>, status: NtStatus) {
     crate::io::process_ending(p);
+    crate::gui::wm::process_ending(p.pid);
     p.aspace.teardown();
     let objects = p.handles.lock().take_all();
     drop(objects);

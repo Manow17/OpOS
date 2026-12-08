@@ -58,7 +58,7 @@ pub mod gui {
     /// of unread ones are lost: their sequence numbers are missing.
     pub const OP_READ_INPUT: u32 = 0x1004;
     /// One past the highest GUI service number.
-    pub const END: u32 = 0x1005;
+    pub const END: u32 = super::user::END;
 
     /// OpOpenDisplay flag: become the display's owner.
     pub const ACQUIRE: u32 = 1;
@@ -215,6 +215,433 @@ pub mod gui {
         /// device's counts) or position (absolute).
         pub x: i32,
         pub y: i32,
+    }
+}
+
+/// The window manager's services (the kernel half of user32, win32k's
+/// role on Windows), numbered after the display's in the GUI table and
+/// called through win32u.dll's `NtUser*` stubs. Every service returns an
+/// NTSTATUS; failures that Windows reports with a Win32 error code come
+/// back as [`win32_error`] statuses, which user32 turns into the last
+/// error. Unless a comment says otherwise, a value a service produces goes
+/// to its last argument, a `u64` out pointer (0 when the caller does not
+/// want it).
+///
+/// HWNDs are 32-bit values (index in the low 16 bits, a generation count
+/// in the high 16 bits), valid in every process. Strings are UTF-16 with a
+/// length in units, no terminator needed; a "name" argument whose pointer
+/// is below 0x10000 is an atom instead (MAKEINTATOM). Rectangles are
+/// `[left, top, right, bottom]` in screen coordinates.
+pub mod user {
+    /// NtUserRegisterClass(info: *mut [`ClassInfo`], name, name length,
+    /// out atom).
+    pub const REGISTER_CLASS: u32 = 0x1005;
+    /// NtUserUnregisterClass(name, name length, instance, 0).
+    pub const UNREGISTER_CLASS: u32 = 0x1006;
+    /// NtUserGetClassInfo(name, name length, instance, out [`ClassInfo`]*):
+    /// the class the name finds for `instance` (0: the system classes only).
+    pub const GET_CLASS_INFO: u32 = 0x1007;
+    /// NtUserClassLong(hwnd, index, value, [`LONG_SET`] | size in bytes
+    /// (2, 4 or 8), out old value): GetClassLong/SetClassLong and friends
+    /// (GCL_*/GCLP_* indices, or byte offsets into the class's extra bytes).
+    pub const CLASS_LONG: u32 = 0x1008;
+    /// NtUserGetClassName(hwnd, buffer, capacity in units, out length):
+    /// the class's name, cut to the capacity (no terminator written).
+    pub const GET_CLASS_NAME: u32 = 0x1009;
+    /// NtUserCreateWindow(params: *mut [`CreateParams`]): makes the window
+    /// object (no message is sent; user32 sends WM_NCCREATE and the rest)
+    /// and fills in the out fields.
+    pub const CREATE_WINDOW: u32 = 0x100A;
+    /// NtUserDestroyWindow(hwnd, stage, buffer of HWNDs (u64), capacity,
+    /// out count). [`DESTROY_BEGIN`]: checks that the caller's thread owns
+    /// the window, marks it as being destroyed and lists the windows it
+    /// owns (same thread, top first); [`DESTROY_TREE`]: lists the window and
+    /// its descendants, parents before children; [`DESTROY_FREE`]: frees the
+    /// window and its descendants (their timers, posted messages and
+    /// properties go with them).
+    pub const DESTROY_WINDOW: u32 = 0x100B;
+    /// NtUserQueryWindow(hwnd, out [`WindowInfo`]*, length).
+    pub const QUERY_WINDOW: u32 = 0x100C;
+    /// NtUserWindowLong(hwnd, index, value, [`LONG_SET`] | size in bytes,
+    /// out old value): GetWindowLong/SetWindowLong and friends (GWL_*/GWLP_*
+    /// indices or byte offsets into the window's extra bytes). Setting
+    /// GWL_STYLE or GWL_EXSTYLE here only stores the value: user32 sends
+    /// WM_STYLECHANGING/WM_STYLECHANGED around it.
+    pub const WINDOW_LONG: u32 = 0x100D;
+    /// NtUserGetWindow(hwnd, command, argument, out hwnd): GW_* commands
+    /// (0-6) and the `REL_*` ones below.
+    pub const GET_WINDOW: u32 = 0x100E;
+    /// NtUserListWindows(parent (0: top-level windows), thread id (0: any),
+    /// [`LIST_RECURSIVE`], buffer of HWNDs (u64), capacity, out count): a
+    /// snapshot in z-order (and parents before children). The count is the
+    /// number of windows even when it exceeds the capacity.
+    pub const LIST_WINDOWS: u32 = 0x100F;
+    /// NtUserFindWindow(parent (0: top-level, [`MESSAGE_PARENT`]: the
+    /// message-only windows), child after (0: from the first), class name
+    /// or atom (0: any), class name length, title (0: any), title length
+    /// (with [`TITLE_GIVEN`] set for an empty title that must match), out
+    /// hwnd).
+    pub const FIND_WINDOW: u32 = 0x1010;
+    /// NtUserWindowText(hwnd, [`TEXT_SET`] or 0, buffer, length or
+    /// capacity in units, out length): the window's own text. Getting
+    /// copies at most `capacity` units and returns the full length.
+    pub const WINDOW_TEXT: u32 = 0x1011;
+    /// NtUserProp(hwnd, `PROP_*` operation, key (an atom), data or buffer,
+    /// capacity, out): SetProp, GetProp, RemoveProp; PROP_LIST writes
+    /// (key, data) pairs of u64 into the buffer, in Windows's order, and
+    /// returns their count.
+    pub const PROP: u32 = 0x1012;
+    /// NtUserSetWindowPos(hwnd, window rectangle*, client rectangle*,
+    /// insert after, `SWP_*` flags): stores the rectangles (unless
+    /// SWP_NOMOVE and SWP_NOSIZE) and moves the window in the z-order of
+    /// its siblings (unless SWP_NOZORDER; HWND_TOP 0, HWND_BOTTOM 1, or a
+    /// sibling). No message is sent.
+    pub const SET_WINDOW_POS: u32 = 0x1013;
+    /// NtUserTimer(`TIMER_*` operation, hwnd, id, elapse (ms), procedure,
+    /// out id).
+    pub const TIMER: u32 = 0x1014;
+    /// NtUserPostMessage(hwnd or thread id, message, wParam, lParam,
+    /// `POST_*` flags).
+    pub const POST_MESSAGE: u32 = 0x1015;
+    /// NtUserSendMessage(call: *mut [`MsgCall`]).
+    pub const SEND_MESSAGE: u32 = 0x1016;
+    /// NtUserPeekMessage(call: *mut [`MsgCall`]).
+    pub const PEEK_MESSAGE: u32 = 0x1017;
+    /// NtUserReplyMessage(result, data, length, `REPLY_*` flags): the
+    /// answer to the sent message the thread is handling (the one the last
+    /// [`MSG_SENT`] gave it). With [`REPLY_EARLY`] (ReplyMessage) the
+    /// sender is released but the message stays the thread's current one;
+    /// STATUS_UNSUCCESSFUL if there is none or it was answered already.
+    pub const REPLY_MESSAGE: u32 = 0x1018;
+    /// NtUserQueueInfo(`QUEUE_*` query, argument, out).
+    pub const QUEUE_INFO: u32 = 0x1019;
+    /// NtUserMsgWaitForMultipleObjects(count, handles*, timeout* (NT
+    /// interval) or 0, wake mask, MWMO_* flags): STATUS_WAIT_0 + index,
+    /// + count for input, STATUS_ABANDONED_WAIT_0 + index, STATUS_TIMEOUT
+    /// or STATUS_USER_APC.
+    pub const MSG_WAIT: u32 = 0x101A;
+    /// NtUserAtom(table ([`ATOM_USER`] or [`ATOM_GLOBAL`]), `ATOM_*`
+    /// operation, name or atom, name length or buffer capacity, buffer,
+    /// out): add (or reference), find, delete, or get a name (the length
+    /// goes to `out`).
+    pub const ATOM: u32 = 0x101B;
+    /// NtUserSetParent(hwnd, new parent (0: the desktop), out old parent):
+    /// moves the window to the top of its new siblings, keeping its
+    /// position relative to the parent's client area. No message is sent.
+    pub const SET_PARENT: u32 = 0x101C;
+    /// One past the last service.
+    pub const END: u32 = 0x101D;
+
+    /// A status carrying Win32 error `e` (FACILITY_WIN32 with the error
+    /// severity, as HRESULT_FROM_WIN32 does for HRESULTs).
+    pub const fn win32_error(e: u32) -> i32 {
+        (0xC007_0000 | (e & 0xFFFF)) as i32
+    }
+    /// The Win32 error a status carries, if it is a [`win32_error`].
+    pub const fn error_of(s: i32) -> Option<u32> {
+        if s as u32 & 0xFFFF_0000 == 0xC007_0000 { Some(s as u32 & 0xFFFF) } else { None }
+    }
+
+    /// `*_LONG` flags: set rather than get (the size goes in the low bits).
+    pub const LONG_SET: u32 = 0x100;
+    /// `*_LONG`: the caller is an ANSI function (a window procedure read
+    /// or written is the ANSI one).
+    pub const LONG_ANSI: u32 = 0x200;
+
+    /// [`ClassInfo::flags`], [`WindowInfo::flags`]: the window procedure
+    /// takes Unicode messages.
+    pub const UNICODE: u32 = 1;
+    /// [`WindowInfo::flags`]: DestroyWindow has begun on the window.
+    pub const DESTROYING: u32 = 2;
+    /// [`WindowInfo::flags`]: the window is a message-only window.
+    pub const MESSAGE_ONLY: u32 = 4;
+    /// [`WindowInfo::flags`]: the window has not been sized and moved for
+    /// the first time (an overlapped window, until it is shown).
+    pub const NEED_SIZE: u32 = 0x10;
+
+    /// DESTROY_WINDOW stages.
+    pub const DESTROY_BEGIN: u32 = 0;
+    pub const DESTROY_TREE: u32 = 1;
+    pub const DESTROY_FREE: u32 = 2;
+    /// The window and its descendants, children before parents.
+    pub const DESTROY_TREE_POST: u32 = 3;
+
+    /// WINDOW_LONG index of the window's [`WindowInfo::flags`]; setting it
+    /// changes only NEED_SIZE.
+    pub const INDEX_FLAGS: i32 = -0x1000;
+
+    /// GET_WINDOW commands beyond GW_* (0-6).
+    pub const REL_PARENT: u32 = 0x100;
+    pub const REL_ROOT: u32 = 0x101;
+    pub const REL_ROOT_OWNER: u32 = 0x102;
+    /// GetParent: the parent of a child window, the owner of a popup.
+    pub const REL_GET_PARENT: u32 = 0x103;
+    pub const REL_DESKTOP: u32 = 0x104;
+    pub const REL_MESSAGE_ROOT: u32 = 0x105;
+    /// 1 if the argument is a descendant of the window.
+    pub const REL_IS_CHILD: u32 = 0x106;
+    /// The child with the control id in the argument.
+    pub const REL_DLG_ITEM: u32 = 0x107;
+
+    /// LIST_WINDOWS: all descendants, not just children.
+    pub const LIST_RECURSIVE: u32 = 1;
+    /// LIST_WINDOWS, FIND_WINDOW: the parent of message-only windows.
+    pub const MESSAGE_PARENT: u64 = u64::MAX - 2;
+    /// FIND_WINDOW: the title is given even if empty.
+    pub const TITLE_GIVEN: u32 = 0x8000_0000;
+
+    pub const TEXT_SET: u32 = 1;
+
+    pub const PROP_SET: u32 = 0;
+    pub const PROP_GET: u32 = 1;
+    pub const PROP_REMOVE: u32 = 2;
+    pub const PROP_LIST: u32 = 3;
+    /// PROP_SET: the key's atom was added for this call (the property keeps
+    /// that reference, or drops it if the property existed).
+    pub const PROP_OWNED: u32 = 0x100;
+
+    pub const TIMER_SET: u32 = 0;
+    pub const TIMER_KILL: u32 = 1;
+
+    /// POST_MESSAGE: the first argument is a thread id.
+    pub const POST_THREAD: u32 = 1;
+    /// POST_MESSAGE: PostQuitMessage (wParam is the exit code).
+    pub const POST_QUIT: u32 = 2;
+
+    pub const REPLY_EARLY: u32 = 1;
+
+    /// QUEUE_INFO queries.
+    /// GetQueueStatus(flags): current types << 16 | new types.
+    pub const QUEUE_STATUS: u32 = 0;
+    /// InSendMessageEx: ISMEX_* of the message being handled.
+    pub const QUEUE_IN_SEND: u32 = 1;
+    /// The time (ms) of the last message GetMessage/PeekMessage returned.
+    pub const QUEUE_MESSAGE_TIME: u32 = 2;
+    /// Its point (x in the low 32 bits, y in the high 32 bits).
+    pub const QUEUE_MESSAGE_POS: u32 = 3;
+    /// Makes sure the thread has a queue.
+    pub const QUEUE_CREATE: u32 = 4;
+    /// The thread's id and its process's id of a thread id (argument): 1 if
+    /// it has a message queue.
+    pub const QUEUE_THREAD_HAS_QUEUE: u32 = 5;
+
+    pub const ATOM_USER: u32 = 0;
+    pub const ATOM_GLOBAL: u32 = 1;
+    pub const ATOM_ADD: u32 = 0;
+    pub const ATOM_FIND: u32 = 1;
+    pub const ATOM_DELETE: u32 = 2;
+    pub const ATOM_NAME: u32 = 3;
+
+    /// [`MsgCall::flags`] for SEND_MESSAGE.
+    /// SendNotifyMessage: do not wait for the answer.
+    pub const SEND_NOTIFY: u32 = 1;
+    /// SendMessageCallback: the answer goes to `callback` in the sender's
+    /// queue.
+    pub const SEND_CALLBACK: u32 = 2;
+    /// SendMessageTimeout: give up after `timeout` ms.
+    pub const SEND_TIMEOUT: u32 = 4;
+    /// SMTO_BLOCK: handle no sent message while waiting.
+    pub const SEND_BLOCK: u32 = 8;
+    /// SMTO_ABORTIFHUNG: fail at once if the receiver seems hung.
+    pub const SEND_ABORT_IF_HUNG: u32 = 0x10;
+    /// SMTO_NOTIMEOUTIFNOTHUNG.
+    pub const SEND_NO_TIMEOUT_IF_NOT_HUNG: u32 = 0x20;
+    /// The message's text is ANSI (single bytes), from an *A function.
+    pub const SEND_ANSI: u32 = 0x40;
+    /// Go on waiting for the answer to the message this thread sent last
+    /// (after handling a message that arrived meanwhile).
+    pub const SEND_CONTINUE: u32 = 0x80;
+
+    /// [`MsgCall::flags`] for PEEK_MESSAGE: PM_REMOVE.
+    pub const PEEK_REMOVE: u32 = 1;
+    /// Wait until a message comes (GetMessage, WaitMessage).
+    pub const PEEK_WAIT: u32 = 2;
+    /// Only wait for new input (WaitMessage): return [`MSG_NONE`] then.
+    pub const PEEK_WAIT_ONLY: u32 = 4;
+    /// The `PM_QS_*` bits (QS_* << 16) restrict the kinds looked at.
+    pub const PEEK_QS_SHIFT: u32 = 16;
+
+    /// [`MsgCall::kind`]: nothing (PeekMessage found no message).
+    pub const MSG_NONE: u32 = 0;
+    /// A posted message, a timer's or WM_QUIT, in `msg`.
+    pub const MSG_POSTED: u32 = 1;
+    /// A message sent by another thread, to be handed to `proc` and then
+    /// answered with REPLY_MESSAGE; with [`MSG_MARSHALED`] in `flags`, its
+    /// data (from another process) is in the buffer, `out_len` bytes.
+    pub const MSG_SENT: u32 = 2;
+    /// A SendMessageCallback answer: call `proc`(hwnd, message,
+    /// `callback_data`, `result`).
+    pub const MSG_CALLBACK: u32 = 3;
+    /// SEND_MESSAGE: the window is the caller's thread's: call `proc`.
+    pub const MSG_SAME_THREAD: u32 = 4;
+    /// SEND_MESSAGE: answered: the result is in `result`.
+    pub const MSG_DONE: u32 = 5;
+    /// The message's data came from another process.
+    pub const MSG_MARSHALED: u32 = 0x1000;
+
+    /// ISMEX_* (InSendMessageEx).
+    pub const ISMEX_SEND: u32 = 1;
+    pub const ISMEX_NOTIFY: u32 = 2;
+    pub const ISMEX_CALLBACK: u32 = 4;
+    pub const ISMEX_REPLIED: u32 = 8;
+
+    /// QS_* wake bits.
+    pub const QS_KEY: u32 = 0x1;
+    pub const QS_MOUSEMOVE: u32 = 0x2;
+    pub const QS_MOUSEBUTTON: u32 = 0x4;
+    pub const QS_POSTMESSAGE: u32 = 0x8;
+    pub const QS_TIMER: u32 = 0x10;
+    pub const QS_PAINT: u32 = 0x20;
+    pub const QS_SENDMESSAGE: u32 = 0x40;
+    pub const QS_HOTKEY: u32 = 0x80;
+    pub const QS_ALLPOSTMESSAGE: u32 = 0x100;
+    pub const QS_RAWINPUT: u32 = 0x400;
+    pub const QS_TOUCH: u32 = 0x800;
+    pub const QS_POINTER: u32 = 0x1000;
+    /// Every QS_* bit a mask may name.
+    pub const QS_VALID: u32 = 0x1DFF;
+
+    /// MWMO_* flags.
+    pub const MWMO_WAITALL: u32 = 1;
+    pub const MWMO_ALERTABLE: u32 = 2;
+    pub const MWMO_INPUTAVAILABLE: u32 = 4;
+
+    /// What NtUserRegisterClass takes and NtUserGetClassInfo returns (the
+    /// fields of WNDCLASSEX that are not the name).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ClassInfo {
+        pub style: u32,
+        /// [`UNICODE`].
+        pub flags: u32,
+        pub wndproc: u64,
+        pub cls_extra: i32,
+        pub wnd_extra: i32,
+        pub instance: u64,
+        pub icon: u64,
+        pub cursor: u64,
+        pub background: u64,
+        /// The menu name as the program gave it (a pointer in its memory,
+        /// or a resource number).
+        pub menu_name: u64,
+        pub icon_small: u64,
+        pub atom: u32,
+        pub reserved: u32,
+    }
+
+    /// NtUserCreateWindow's parameters (in) and results (out).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct CreateParams {
+        pub ex_style: u32,
+        pub style: u32,
+        /// Class name or atom, and the name's length.
+        pub class: u64,
+        pub class_len: u32,
+        pub reserved: u32,
+        pub x: i32,
+        pub y: i32,
+        pub cx: i32,
+        pub cy: i32,
+        /// Parent or owner as the program gave it (0, a window, or
+        /// [`MESSAGE_PARENT`]).
+        pub parent: u64,
+        pub menu: u64,
+        pub instance: u64,
+        // Out.
+        pub hwnd: u64,
+        pub wndproc: u64,
+        /// [`UNICODE`].
+        pub flags: u32,
+        /// WS_* and WS_EX_* the window got.
+        pub out_style: u32,
+        pub out_ex_style: u32,
+        /// The extended style CREATESTRUCT gives.
+        pub cs_ex_style: u32,
+        /// The parent CREATESTRUCT names (the message-only windows' parent
+        /// for [`MESSAGE_PARENT`]).
+        pub cs_parent: u64,
+        /// The position and size CREATESTRUCT gives.
+        pub cs: [i32; 4],
+        /// The window's rectangle.
+        pub window: [i32; 4],
+    }
+
+    /// What NtUserQueryWindow returns.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct WindowInfo {
+        pub hwnd: u64,
+        pub wndproc: u64,
+        pub thread: u32,
+        pub process: u32,
+        pub style: u32,
+        pub ex_style: u32,
+        /// [`UNICODE`], [`DESTROYING`], [`MESSAGE_ONLY`],
+        /// [`NEED_SIZE`].
+        pub flags: u32,
+        pub atom: u32,
+        /// Parent (0 for top-level windows) and owner.
+        pub parent: u64,
+        pub owner: u64,
+        pub instance: u64,
+        /// Control id (child windows) or menu.
+        pub id: u64,
+        pub user_data: u64,
+        pub window: [i32; 4],
+        pub client: [i32; 4],
+        /// The parent's client area's top-left corner (screen).
+        pub origin: [i32; 2],
+        pub wnd_extra: u32,
+        pub reserved: u32,
+    }
+
+    /// A message as the queue functions hand it over (MSG's fields).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct Message {
+        pub hwnd: u64,
+        pub message: u32,
+        pub time: u32,
+        pub wparam: u64,
+        pub lparam: u64,
+        pub pt_x: i32,
+        pub pt_y: i32,
+    }
+
+    /// The in/out block of NtUserSendMessage and NtUserPeekMessage.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct MsgCall {
+        // In (SEND: the message; PEEK: the filter in hwnd, min, max).
+        pub hwnd: u64,
+        pub message: u32,
+        /// `SEND_*` or `PEEK_*` flags.
+        pub flags: u32,
+        pub wparam: u64,
+        pub lparam: u64,
+        pub min: u32,
+        pub max: u32,
+        /// SEND_TIMEOUT: milliseconds.
+        pub timeout: u32,
+        pub buffer_cap: u32,
+        /// Where the data of a marshaled message goes (`buffer_cap` bytes).
+        pub buffer: u64,
+        /// SEND_CALLBACK: the callback and its data.
+        pub callback: u64,
+        pub callback_data: u64,
+        // Out.
+        /// `MSG_*`.
+        pub kind: u32,
+        /// [`UNICODE`]: `proc` takes Unicode; [`MSG_MARSHALED`]; and for a
+        /// sent message [`SEND_ANSI`] if its text is ANSI.
+        pub out_flags: u32,
+        pub result: i64,
+        pub proc: u64,
+        /// Bytes of marshaled data (or the size needed, with
+        /// STATUS_BUFFER_TOO_SMALL).
+        pub out_len: u64,
+        pub msg: Message,
     }
 }
 

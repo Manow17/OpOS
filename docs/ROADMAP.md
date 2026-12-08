@@ -219,6 +219,15 @@ tests of Phase 4 are.
    with Windows's message order, in `user32.dll` over `win32u.dll`.
    *Exit:* C programs print message sequences and return values that
    match Windows byte for byte.
+   *(done)* Eight C programs (classes; creation and destruction; the
+   window tree, enumeration and FindWindow; longs, text and properties;
+   positions; the queue and timers; sends between threads; messages
+   between processes) match Windows in all four of their builds. Windows
+   stay hidden: `ShowWindow` and `SetWindowPos` set WS_VISIBLE and send
+   what Windows sends for a window that is not on the screen, but a
+   window that becomes visible on the screen is not activated or painted
+   until piece 4. A SendMessage within a thread still makes a system call
+   (to find the window's procedure), where Windows reads shared memory.
 4. **Surfaces, painting and gdi32 core.** A section per top-level window
    (mapped into its process and into the compositor), the scene the
    kernel publishes to the compositor, `ShowWindow`/`SetWindowPos`/

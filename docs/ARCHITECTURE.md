@@ -499,8 +499,8 @@ MSVC and MinGW run on OpOS and print exactly what they print on Windows.
 
 So the system DLLs OpOS provides are `ntdll`, `kernel32`, `advapi32`
 (registry), `msvcrt`, `ucrtbase` (reached through the `api-ms-win-crt-*`
-API set names) and `vcruntime140`/`vcruntime140_1`, with `user32` (only
-`LoadString` so far) and `version` (version resources) for programs that
+API set names) and `vcruntime140`/`vcruntime140_1`, with `user32` (window
+classes, windows and messages, and `LoadString`) and `version` (version resources) for programs that
 read their resources. `msvcp140.dll` is
 Microsoft's redistributable C++ library: programs bring it along, and it
 runs on top of these like any other DLL (the C++ test programs' disk has
@@ -540,7 +540,8 @@ win/vcruntime  vcruntime140.dll: the C++ runtime of /MD programs (throw,
                              ucrtbase.
 win/vcruntime1 vcruntime140_1.dll: forwarders to vcruntime140's handler
                              (`__CxxFrameHandler4`).
-win/user32     user32.dll    LoadString (the GUI parts come in Phase 5).
+win/user32     user32.dll    Window classes, windows and messages (over
+                             win32u); LoadString.
 win/version    version.dll   GetFileVersionInfo(Size), VerQueryValue.
 win/runner     runtests.exe  starts the C test programs (same on Windows
                              and OpOS).
@@ -1337,7 +1338,8 @@ and DWM:
    notifications, as windows with special styles
 ```
 
-* **The window manager is in the kernel** (planned, pieces 3-5). Win32's
+* **The window manager is in the kernel** (piece 3 built: windows and
+  messages; pieces 4-5 planned). Win32's
   window semantics are global and synchronous: an HWND is valid in every
   process, `SendMessage` to another thread blocks until that thread
   handles the message (and it handles it only inside its own
@@ -1368,6 +1370,67 @@ and DWM:
   table, and only `win32u.dll` knows the numbers (on Windows, win32u.dll
   holds the `NtUser*` and `NtGdi*` stubs the same way). user32 and gdi32
   call win32u; so does the compositor for the display services.
+
+### Windows and messages (piece 3 built)
+
+The kernel keeps the objects; user32 sends the messages.
+
+* `kernel/src/gui/wm.rs` holds every window class and window in one
+  table under one lock (as win32k does): an HWND is a 16-bit slot index
+  and a generation (`gen << 16 | index`), valid in every process; the
+  desktop window (0x00010001) and the parent of message-only windows
+  (0x00010002, 100x100 pixels as on Windows) are fixed. A window has its
+  class, thread and process, styles, parent, owner, children in z-order,
+  window procedure and its character set, extra bytes, text, properties
+  and its window and client rectangles relative to the parent's client
+  area. Classes belong to a process and are found by name or atom, a
+  module's local classes before the process's global ones.
+* `kernel/src/gui/atom.rs`: the two atom tables. Class names and
+  `RegisterWindowMessage` share the user atom table (so a class and a
+  registered message of the same name have the same number, as on
+  Windows); property names are global atoms.
+* `kernel/src/gui/queue.rs`: one queue per thread, made the first time a
+  thread asks for it, kept under the dispatcher lock (it is a waitable
+  object, so `MsgWaitForMultipleObjects` waits for it and handles with
+  the ordinary wait). A queue has posted messages, sent messages waiting
+  for it, the sends it is handling (nested), the replies and callbacks
+  owed to it, WM_QUIT, timers (newest first), and the "new" bits that
+  `GetQueueStatus` and the waits see. `PeekMessage`'s order is Windows's:
+  replies of callbacks, sent messages, posted messages that match the
+  filter, WM_QUIT once no posted message is left (whatever the filter),
+  then a due timer.
+* **No call from the kernel into user mode.** A message sent to a window
+  of the calling thread comes back from `NtUserSendMessage` as "call this
+  procedure yourself"; one sent to another thread is queued there and the
+  sender waits in the kernel, which hands it the messages other threads
+  send to it meanwhile (Windows handles them in the same place); the
+  receiver gets a sent message from its `GetMessage`/`PeekMessage` (any
+  filter) or from its own `SendMessage` wait, calls the procedure and
+  answers with `NtUserReplyMessage`. `CreateWindowEx` and `DestroyWindow`
+  are a kernel call to make or mark the window, the messages sent by
+  user32 in Windows's order, and a kernel call to free it.
+* **Data crosses processes by copy.** Between processes the kernel copies
+  what lParam points at for the messages that carry data (WM_SETTEXT and
+  WM_GETTEXT, WM_COPYDATA, WINDOWPOS, MINMAXINFO, STYLESTRUCT,
+  NCCALCSIZE_PARAMS, RECTs of sizing): into the receiver's buffer before
+  the call, and what the receiver wrote back into the sender's memory
+  after it. Such messages cannot be posted (ERROR_MESSAGE_SYNC_ONLY).
+  Within a process lParam is passed as it is.
+* **ANSI and Unicode.** Every procedure takes one kind; user32 converts
+  text messages, CREATESTRUCT names and characters on the way, and shows
+  a procedure of the other kind as a handle (0xFFFFxxxx) that
+  `CallWindowProc` recognises.
+* **Frames** follow Windows 11 at 96 DPI (the sizes were measured, not
+  taken from code): a sizing frame is 7 pixels (8 with a border), and a
+  window with a caption has one (the invisible sizing area outside its
+  border); programs whose header says a subsystem version below 6.0 (as
+  MinGW writes) get the older frames without it, as on Windows.
+* Each thread keeps, in user32, the last window it sent to and that
+  window's procedure, so a run of sends within a thread makes no system
+  call; the entry is dropped whenever a thread of the process changes a
+  window procedure or a window is freed.
+* Lock order: the window manager's lock, then the dispatcher lock.
+  Nothing is copied to user memory while either is held.
 
 ### Display device and frame clock
 
@@ -1521,15 +1584,17 @@ Windows's raw input.
   The figures are OPOS-METRIC lines (they never fail the suite); the
   60 fps exit criterion is read from them on a quiet host, like the other
   performance targets.
-* **user32 and gdi32 against Windows** (planned). Small C programs in
-  `win/tests/c` create windows, send and post messages, paint into memory
-  DCs and DIB sections and print what they see: the order of messages,
-  return values, error codes, pixels read back with `GetPixel` or from a
-  DIB. They run on the Windows host and in OpOS and must print the same
-  bytes, like the Phase 4 programs. Nothing they print may depend on the
-  host's DPI, theme, fonts or monitors (they print relationships, such as
-  "the client area is the window minus what `AdjustWindowRectEx` adds",
-  rather than sizes). Windows they show are small and short-lived.
+* **user32 and gdi32 against Windows** (windows and messages since
+  piece 3; painting planned). Small C programs in `win/tests/c`
+  (`wnd*.c`, `msg*.c`) create windows, send and post messages (also
+  between threads and processes) and print what they see: the order of
+  messages and their parameters, return values, error codes. They run on
+  the Windows host and in OpOS and must print the same bytes, like the
+  Phase 4 programs. Nothing they print depends on the host's screen size,
+  theme, fonts or monitors (sizes that follow the screen are printed
+  relative to it); frame sizes are printed as they are, which holds at
+  96 DPI (100 % scaling), the host's setting and OpOS's only one. Windows
+  they make stay hidden, so nothing is activated or painted.
 
 ### Fonts and text (planned, piece 6)
 

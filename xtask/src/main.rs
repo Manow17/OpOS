@@ -105,7 +105,7 @@ struct Binaries {
 /// Boot programs packed into the initrd (freestanding, no imports).
 const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
-const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread"];
+const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg"];
 /// The desktop's programs (Phase 5), packed into the initrd.
 const DESKTOP_PROGRAMS: &[&str] = &["opcomp"];
 /// The system DLLs, packed into the initrd (the "known DLLs").

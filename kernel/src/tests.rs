@@ -28,6 +28,7 @@ mod display;
 mod input;
 mod objects;
 mod sections;
+mod windows;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -167,6 +168,8 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("compositor_owns_and_presents_to_the_display", display::compositor_owns_and_presents_to_the_display),
     ("raw_input_ring_and_ps2_decoding", input::raw_input_ring_and_ps2_decoding),
     ("injected_input_arrives_in_order", input::injected_input_arrives_in_order),
+    ("atom_tables_count_and_compare", windows::atom_tables_count_and_compare),
+    ("windows_and_messages_from_user_mode", windows::windows_and_messages_from_user_mode),
 ];
 
 /// spin.exe's thread, once it runs user code.

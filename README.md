@@ -13,8 +13,8 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > installs itself to a disk and boots from it. It runs unmodified Windows
 > console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
 > `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`, `vcruntime140_1`,
-> `version` and a `user32` with string resources load them and their
-> DLLs, and 65 C and C++ test programs, each built up to five ways,
+> `version` and `user32` load them and their DLLs, and 73 C and C++ test
+> programs, each built up to five ways,
 > print byte for byte what they print on Windows. It has a registry with
 > Windows-format hive files, synchronisation objects, threads with APCs
 > and suspension, the Windows thread pool, anonymous and named pipes,
@@ -31,10 +31,15 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > with rounded corners, translucency and damage tracking, and paces its
 > frames on a 60 Hz frame clock; the PS/2 keyboard and wheel mouse feed a
 > raw input queue, and the compositor's cursor follows the mouse.
+> Windows and messages work as on Windows (the kernel half of the window
+> manager and `user32`): classes, windows with global HWNDs, message
+> queues, messages sent and posted between threads and processes, timers
+> and `MsgWaitForMultipleObjects`, checked against Windows by C programs
+> that print message sequences; the windows are not on the screen yet.
 > Screenshots taken over QEMU's QMP, with input injected the same way, are
 > compared with reference images.
-> **Not yet:** windows, GUI programs, the desktop shell, networking,
-> sound.
+> **Not yet:** windows on the screen (painting, gdi32), input to windows,
+> GUI programs, the desktop shell, networking, sound.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.

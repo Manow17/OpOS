@@ -1,0 +1,1017 @@
+//! The window manager's system calls (`opos_winabi::user`, called through
+//! win32u.dll's `NtUser*` stubs): user memory in and out, and the data of
+//! messages that carry pointers, which is copied when the sender and the
+//! receiving window are in different processes (marshaling).
+
+use super::{SysResult, arg, deadline};
+use crate::arch::idt::InterruptFrame;
+use crate::gui::atom;
+use crate::gui::queue::{self, Got, Sending, Sent, SentKind};
+use crate::gui::wm::{self, Lookup, WM};
+use crate::mm::uaccess::{copy_from_user, copy_to_user, read, write};
+use crate::ntstatus::*;
+use crate::proc::Process;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use opos_winabi::user as abi;
+
+fn werr(e: u32) -> NtStatus {
+    abi::win32_error(e)
+}
+
+/// Largest string (units) a window-manager call takes.
+const MAX_TEXT: usize = 1 << 20;
+/// Largest data a message carries between processes.
+const MAX_DATA: usize = 16 << 20;
+/// Largest reply data.
+const MAX_REPLY: usize = MAX_DATA;
+
+pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
+    match number {
+        abi::REGISTER_CLASS => register_class(f, p),
+        abi::UNREGISTER_CLASS => unregister_class(f, p),
+        abi::GET_CLASS_INFO => get_class_info(f, p),
+        abi::CLASS_LONG => class_long(f, p),
+        abi::GET_CLASS_NAME => get_class_name(f),
+        abi::CREATE_WINDOW => create_window(f, p),
+        abi::DESTROY_WINDOW => destroy_window(f),
+        abi::QUERY_WINDOW => query_window(f),
+        abi::WINDOW_LONG => window_long(f, p),
+        abi::GET_WINDOW => get_window(f),
+        abi::LIST_WINDOWS => list_windows(f),
+        abi::FIND_WINDOW => find_window(f, p),
+        abi::WINDOW_TEXT => window_text(f),
+        abi::PROP => prop(f),
+        abi::SET_WINDOW_POS => set_window_pos(f),
+        abi::TIMER => timer(f),
+        abi::POST_MESSAGE => post_message(f),
+        abi::SEND_MESSAGE => send_message(f, p),
+        abi::PEEK_MESSAGE => peek_message(f),
+        abi::REPLY_MESSAGE => reply_message(f),
+        abi::QUEUE_INFO => queue_info(f),
+        abi::MSG_WAIT => msg_wait(f, p),
+        abi::ATOM => atom_call(f),
+        abi::SET_PARENT => set_parent(f),
+        _ => Err(INVALID_SYSTEM_SERVICE),
+    }
+}
+
+// ---------------------------------------------------------- helpers ----
+
+fn read_struct<T: Copy + Default>(addr: u64) -> Result<T, NtStatus> {
+    let mut v = T::default();
+    // SAFETY: the interface structures are repr(C) plain data; every byte
+    // pattern is a valid value.
+    let bytes = unsafe { core::slice::from_raw_parts_mut((&mut v as *mut T).cast::<u8>(), size_of::<T>()) };
+    copy_from_user(bytes, addr)?;
+    Ok(v)
+}
+
+fn write_struct<T: Copy>(addr: u64, v: &T) -> Result<(), NtStatus> {
+    // SAFETY: as above.
+    let bytes = unsafe { core::slice::from_raw_parts((v as *const T).cast::<u8>(), size_of::<T>()) };
+    copy_to_user(addr, bytes)
+}
+
+/// `len` UTF-16 units at `ptr`.
+fn read_units(ptr: u64, len: usize) -> Result<Vec<u16>, NtStatus> {
+    if len > MAX_TEXT {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
+    v.resize(len, 0);
+    // SAFETY: u16s viewed as bytes.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), len * 2) };
+    copy_from_user(bytes, ptr)?;
+    Ok(v)
+}
+
+fn write_units(ptr: u64, units: &[u16]) -> Result<(), NtStatus> {
+    // SAFETY: u16s viewed as bytes.
+    let bytes = unsafe { core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2) };
+    copy_to_user(ptr, bytes)
+}
+
+fn put(out: u64, v: u64) -> Result<(), NtStatus> {
+    if out != 0 { write::<u64>(out, v) } else { Ok(()) }
+}
+
+/// A name argument: an atom (pointer below 0x10000) or a string.
+enum Name {
+    Atom(u16),
+    Text(Vec<u16>),
+}
+
+fn read_name(ptr: u64, len: u64) -> Result<Name, NtStatus> {
+    if ptr < 0x10000 {
+        return Ok(Name::Atom(ptr as u16));
+    }
+    Ok(Name::Text(read_units(ptr, len as u32 as usize)?))
+}
+
+fn lookup<'a>(n: &'a Name, instance: u64, pid: u64) -> Lookup<'a> {
+    match n {
+        Name::Atom(a) => Lookup { name: None, atom: *a, instance, pid },
+        Name::Text(t) => Lookup { name: Some(t), atom: 0, instance, pid },
+    }
+}
+
+fn exe_base(p: &Arc<Process>) -> u64 {
+    p.image.base
+}
+
+fn tid() -> u64 {
+    crate::sched::current().id
+}
+
+// ---------------------------------------------------------- classes ----
+
+fn register_class(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (info_ptr, name, len, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
+    let mut info: abi::ClassInfo = read_struct(info_ptr)?;
+    if name < 0x10000 {
+        return Err(werr(wm::ERROR_INVALID_PARAMETER));
+    }
+    let name = read_units(name, len as u32 as usize)?;
+    if info.instance == 0 {
+        info.instance = exe_base(p);
+    }
+    let a = WM.lock().register_class(p.pid, &info, &name)?;
+    put(out, u64::from(a))?;
+    Ok(SUCCESS)
+}
+
+fn unregister_class(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (name, len, mut instance) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?);
+    let n = read_name(name, len)?;
+    if instance == 0 {
+        instance = exe_base(p);
+    }
+    WM.lock().unregister_class(&lookup(&n, instance, p.pid))?;
+    Ok(SUCCESS)
+}
+
+fn get_class_info(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (name, len, instance, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
+    let n = read_name(name, len)?;
+    let info = WM.lock().class_info(&lookup(&n, instance, p.pid))?;
+    write_struct(out, &info)?;
+    Ok(SUCCESS)
+}
+
+/// Splits `*_LONG` flags: (set, size, ansi).
+fn long_flags(flags: u32) -> Result<(bool, u32, bool), NtStatus> {
+    let size = flags & 0xFF;
+    if !matches!(size, 2 | 4 | 8) {
+        return Err(INVALID_PARAMETER);
+    }
+    Ok((flags & abi::LONG_SET != 0, size, flags & abi::LONG_ANSI != 0))
+}
+
+/// Keeps the low `size` bytes of `v`, sign-extended from 32 bits (what
+/// GetWindowLong returns of a 64-bit field).
+fn narrow(v: u64, size: u32) -> u64 {
+    match size {
+        2 => v & 0xFFFF,
+        4 => v as u32 as i32 as i64 as u64,
+        _ => v,
+    }
+}
+
+fn class_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, index, value, flags, out) = (arg(f, 0)?, arg(f, 1)? as i32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
+    let (set, size, ansi) = long_flags(flags)?;
+    if index < 0 && size == 2 && index != -32 {
+        return Err(werr(wm::ERROR_INVALID_INDEX));
+    }
+    if index < 0 && size == 4 && matches!(index, -8 | -10 | -12 | -14 | -16 | -24 | -34) {
+        return Err(werr(wm::ERROR_INVALID_INDEX));
+    }
+    let (old, unicode) = {
+        let mut m = WM.lock();
+        if set && m.window(h)?.pid != p.pid {
+            return Err(werr(wm::ERROR_ACCESS_DENIED));
+        }
+        m.class_long(h, index, value, set, size, ansi)?
+    };
+    if out != 0 {
+        write_struct(out, &[narrow(old, if index < 0 { size } else { 8 }), u64::from(unicode)])?;
+    }
+    Ok(SUCCESS)
+}
+
+fn get_class_name(f: &InterruptFrame) -> SysResult {
+    let (h, buf, cap, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? as u32 as usize, arg(f, 3)?);
+    let name = WM.lock().class_name(h)?.to_vec();
+    let n = name.len().min(cap);
+    write_units(buf, &name[..n])?;
+    put(out, name.len() as u64)?;
+    Ok(SUCCESS)
+}
+
+// ---------------------------------------------------------- windows ----
+
+fn create_window(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let ptr = arg(f, 0)?;
+    let mut c: abi::CreateParams = read_struct(ptr)?;
+    let n = read_name(c.class, u64::from(c.class_len))?;
+    let q = queue::current()?;
+    let instance = if c.instance == 0 { exe_base(p) } else { c.instance };
+    WM.lock().create(&mut c, &lookup(&n, instance, p.pid), &q)?;
+    if let Err(e) = write_struct(ptr, &c) {
+        let gone = WM.lock().free(c.hwnd as u32);
+        for (q, h) in &gone {
+            queue::forget_window(q, *h);
+        }
+        return Err(e);
+    }
+    Ok(SUCCESS)
+}
+
+fn write_list(buf: u64, cap: usize, list: &[u32], out: u64) -> Result<(), NtStatus> {
+    let n = list.len().min(cap);
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(n * 8).map_err(|_| NO_MEMORY)?;
+    for &h in &list[..n] {
+        bytes.extend_from_slice(&u64::from(h).to_le_bytes());
+    }
+    copy_to_user(buf, &bytes)?;
+    put(out, list.len() as u64)
+}
+
+fn destroy_window(f: &InterruptFrame) -> SysResult {
+    let (h, stage, buf, cap, out) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)?);
+    let me = tid();
+    match stage {
+        abi::DESTROY_BEGIN => {
+            let list = {
+                let mut m = WM.lock();
+                let w = m.window_mut(h)?;
+                if w.tid != me {
+                    return Err(werr(wm::ERROR_ACCESS_DENIED));
+                }
+                if w.flags & abi::DESTROYING != 0 {
+                    return Ok(1);
+                }
+                w.flags |= abi::DESTROYING;
+                let hwnd = w.hwnd;
+                m.owned(hwnd, me)
+            };
+            write_list(buf, cap, &list, out)?;
+        }
+        abi::DESTROY_TREE | abi::DESTROY_TREE_POST => {
+            let list = {
+                let m = WM.lock();
+                let w = m.window(h)?;
+                if stage == abi::DESTROY_TREE { m.tree(w.hwnd) } else { m.tree_post(w.hwnd) }
+            };
+            write_list(buf, cap, &list, out)?;
+        }
+        abi::DESTROY_FREE => {
+            let gone = {
+                let mut m = WM.lock();
+                let hwnd = m.window(h)?.hwnd;
+                m.free(hwnd)
+            };
+            for (q, x) in &gone {
+                queue::forget_window(q, *x);
+            }
+        }
+        _ => return Err(INVALID_PARAMETER),
+    }
+    Ok(SUCCESS)
+}
+
+fn query_window(f: &InterruptFrame) -> SysResult {
+    let (h, out, len) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? as u32 as usize);
+    if len < size_of::<abi::WindowInfo>() {
+        return Err(BUFFER_TOO_SMALL);
+    }
+    let info = {
+        let m = WM.lock();
+        if wm::Wm::is_root(h) {
+            // The message-only windows' parent is 100 by 100 pixels, as on
+            // Windows (its size shows in their WM_GETMINMAXINFO).
+            let (sw, sh) = if h as u32 == wm::MESSAGE_ROOT { (100, 100) } else { wm::screen() };
+            let flags = if h as u32 == wm::MESSAGE_ROOT { abi::MESSAGE_ONLY } else { 0 };
+            abi::WindowInfo {
+                hwnd: h as u32 as u64,
+                style: 0x9600_0000, // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+                flags,
+                window: [0, 0, sw, sh],
+                client: [0, 0, sw, sh],
+                ..Default::default()
+            }
+        } else {
+            let w = m.window(h)?;
+            let (wr, cr) = m.screen_rects(w);
+            let origin = m.origin(w.parent);
+            let msg_only = m.root(w.hwnd) != 0 && m.get(u64::from(m.root(w.hwnd))).is_some_and(|r| r.parent == wm::MESSAGE_ROOT);
+            abi::WindowInfo {
+                hwnd: u64::from(w.hwnd),
+                wndproc: w.wndproc,
+                thread: w.tid as u32,
+                process: w.pid as u32,
+                style: w.style,
+                ex_style: w.ex_style,
+                flags: w.flags | if w.unicode { abi::UNICODE } else { 0 } | if msg_only { abi::MESSAGE_ONLY } else { 0 },
+                atom: u32::from(m.class(w.class).atom),
+                parent: if w.parent == wm::DESKTOP { 0 } else { u64::from(w.parent) },
+                owner: u64::from(w.owner),
+                instance: w.instance,
+                id: w.id,
+                user_data: w.user_data,
+                window: wr,
+                client: cr,
+                origin: [origin.0, origin.1],
+                wnd_extra: w.extra.len() as u32,
+                reserved: 0,
+            }
+        }
+    };
+    write_struct(out, &info)?;
+    Ok(SUCCESS)
+}
+
+fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, index, value, flags, out) = (arg(f, 0)?, arg(f, 1)? as i32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
+    let (set, size, ansi) = long_flags(flags)?;
+    let r = {
+        let mut m = WM.lock();
+        let w = m.window(h)?;
+        let same = w.pid == p.pid;
+        let child = w.style & (wm::WS_CHILD | wm::WS_POPUP) == wm::WS_CHILD;
+        if index == abi::INDEX_FLAGS {
+            let w = m.window_mut(h)?;
+            let old = w.flags;
+            if set {
+                w.flags = (w.flags & !abi::NEED_SIZE) | (value as u32 & abi::NEED_SIZE);
+            }
+            drop(m);
+            if out != 0 {
+                write_struct(out, &[u64::from(old), 0])?;
+            }
+            return Ok(SUCCESS);
+        }
+        // The pointer-sized fields cannot be read as 32-bit values.
+        if index < 0 && (size == 2 || (size == 4 && matches!(index, wm::GWLP_WNDPROC | wm::GWLP_HINSTANCE | wm::GWLP_HWNDPARENT))) {
+            return Err(werr(wm::ERROR_INVALID_INDEX));
+        }
+        if index >= 0 {
+            let at = index as usize;
+            let n = size as usize;
+            if at + n > w.extra.len() {
+                return Err(werr(wm::ERROR_INVALID_INDEX));
+            }
+            let w = m.window_mut(h)?;
+            let mut old = [0u8; 8];
+            old[..n].copy_from_slice(&w.extra[at..at + n]);
+            if set {
+                w.extra[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
+            }
+            (u64::from_le_bytes(old), false)
+        } else {
+            match index {
+                wm::GWLP_WNDPROC => {
+                    if set && !same {
+                        return Err(werr(wm::ERROR_ACCESS_DENIED));
+                    }
+                    let w = m.window_mut(h)?;
+                    let old = (w.wndproc, w.unicode);
+                    if set {
+                        w.wndproc = value;
+                        w.unicode = !ansi;
+                    }
+                    old
+                }
+                wm::GWLP_HINSTANCE => {
+                    let w = m.window_mut(h)?;
+                    let old = w.instance;
+                    if set {
+                        w.instance = value;
+                    }
+                    (old, false)
+                }
+                wm::GWLP_HWNDPARENT => {
+                    // GWLP_HWNDPARENT: the parent of a child, else the owner
+                    // (message-only windows: their parent).
+                    let old = if child {
+                        u64::from(w.parent)
+                    } else if w.parent != wm::DESKTOP {
+                        u64::from(w.parent)
+                    } else {
+                        u64::from(w.owner)
+                    };
+                    if set && !child {
+                        // The window given becomes the owner (CreateWindowEx
+                        // takes its top-level window instead).
+                        let owner = if value == 0 || wm::Wm::is_root(value) { 0 } else { m.window(value)?.hwnd };
+                        m.window_mut(h)?.owner = owner;
+                    }
+                    (old, false)
+                }
+                wm::GWLP_ID => {
+                    // Only a child has an id; setting a popup's (its menu)
+                    // fails with ERROR_INVALID_MENU_HANDLE.
+                    if set && !child {
+                        return Err(werr(1401));
+                    }
+                    let w = m.window_mut(h)?;
+                    let old = w.id;
+                    if set {
+                        w.id = value;
+                    }
+                    (old, false)
+                }
+                wm::GWL_STYLE => {
+                    let w = m.window_mut(h)?;
+                    let old = u64::from(w.style);
+                    if set {
+                        let mut s = value as u32;
+                        if w.parent == wm::DESKTOP || w.parent == wm::MESSAGE_ROOT {
+                            s |= wm::WS_CLIPSIBLINGS;
+                        }
+                        w.style = s;
+                        w.ex_style = wm::window_edge(s, w.ex_style);
+                    }
+                    (old, false)
+                }
+                wm::GWL_EXSTYLE => {
+                    let w = m.window_mut(h)?;
+                    let old = u64::from(w.ex_style);
+                    if set {
+                        w.ex_style = wm::window_edge(w.style, value as u32);
+                    }
+                    (old, false)
+                }
+                wm::GWLP_USERDATA => {
+                    let w = m.window_mut(h)?;
+                    let old = w.user_data;
+                    if set {
+                        w.user_data = value;
+                    }
+                    (old, false)
+                }
+                _ => return Err(werr(wm::ERROR_INVALID_INDEX)),
+            }
+        }
+    };
+    let v = if index < 0 { narrow(r.0, size) } else { r.0 };
+    if out != 0 {
+        write_struct(out, &[v, u64::from(r.1)])?;
+    }
+    Ok(SUCCESS)
+}
+
+fn get_window(f: &InterruptFrame) -> SysResult {
+    let (h, cmd, a, out) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)?);
+    let r = WM.lock().relation(h, cmd, a)?;
+    put(out, r)?;
+    Ok(SUCCESS)
+}
+
+fn list_windows(f: &InterruptFrame) -> SysResult {
+    let (parent, thread, flags, buf, cap, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? as u32, arg(f, 3)?, arg(f, 4)? as u32 as usize, arg(f, 5)?);
+    let list = WM.lock().list(parent, thread, flags & abi::LIST_RECURSIVE != 0)?;
+    write_list(buf, cap, &list, out)?;
+    Ok(SUCCESS)
+}
+
+fn find_window(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (parent, after, class, class_len, title, title_len, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)? as u32, arg(f, 6)?);
+    let class_name = if class == 0 { None } else { Some(read_name(class, class_len)?) };
+    let title_given = title != 0 || title_len & abi::TITLE_GIVEN != 0;
+    let title_text = if title != 0 { read_units(title, (title_len & !abi::TITLE_GIVEN) as usize)? } else { Vec::new() };
+    let r = {
+        let m = WM.lock();
+        let class = class_name.as_ref().map(|n| match n {
+            Name::Atom(a) => Some(*a),
+            Name::Text(t) => m.user_atoms.find(t),
+        });
+        m.find(parent, after, class, title_given.then_some(&title_text[..]), p.pid)?
+    };
+    put(out, u64::from(r))?;
+    Ok(SUCCESS)
+}
+
+fn window_text(f: &InterruptFrame) -> SysResult {
+    let (h, op, buf, len, out) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)?);
+    if op & abi::TEXT_SET != 0 {
+        let text = if buf == 0 { Vec::new() } else { read_units(buf, len)? };
+        WM.lock().window_mut(h)?.text = text;
+        return Ok(SUCCESS);
+    }
+    let text = WM.lock().window(h)?.text.clone();
+    let n = text.len().min(len);
+    if n > 0 {
+        write_units(buf, &text[..n])?;
+    }
+    put(out, text.len() as u64)?;
+    Ok(SUCCESS)
+}
+
+fn prop(f: &InterruptFrame) -> SysResult {
+    let (h, op, key, data, cap, out) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)? as u16, arg(f, 3)?, arg(f, 4)? as u32 as usize, arg(f, 5)?);
+    match op & 0xFF {
+        abi::PROP_SET => WM.lock().set_prop(h, key, data, op & abi::PROP_OWNED != 0)?,
+        abi::PROP_GET => {
+            let v = WM.lock().get_prop(h, key)?;
+            put(out, v)?;
+        }
+        abi::PROP_REMOVE => {
+            let v = WM.lock().remove_prop(h, key)?;
+            put(out, v)?;
+        }
+        abi::PROP_LIST => {
+            let list: Vec<(u16, u64, bool)> = WM.lock().window(h)?.props.clone();
+            let n = list.len().min(cap);
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(n * 16).map_err(|_| NO_MEMORY)?;
+            for &(k, d, _) in &list[..n] {
+                bytes.extend_from_slice(&u64::from(k).to_le_bytes());
+                bytes.extend_from_slice(&d.to_le_bytes());
+            }
+            copy_to_user(data, &bytes)?;
+            put(out, list.len() as u64)?;
+        }
+        _ => return Err(INVALID_PARAMETER),
+    }
+    Ok(SUCCESS)
+}
+
+const SWP_NOSIZE: u32 = 1;
+const SWP_NOMOVE: u32 = 2;
+const SWP_NOZORDER: u32 = 4;
+
+fn set_window_pos(f: &InterruptFrame) -> SysResult {
+    let (h, wr, cr, after, flags) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as u32);
+    let rect = |ptr: u64| -> Result<Option<wm::Rect>, NtStatus> { if ptr == 0 { Ok(None) } else { Ok(Some(read_struct::<[i32; 4]>(ptr)?)) } };
+    let (w, c) = (rect(wr)?, rect(cr)?);
+    let moved = flags & (SWP_NOSIZE | SWP_NOMOVE) != (SWP_NOSIZE | SWP_NOMOVE);
+    let z = if flags & SWP_NOZORDER != 0 { None } else { Some(after) };
+    WM.lock().set_pos(h, if moved { w } else { None }, if moved { c } else { None }, z)?;
+    Ok(SUCCESS)
+}
+
+fn set_parent(f: &InterruptFrame) -> SysResult {
+    let (h, parent, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?);
+    let old = WM.lock().set_parent(h, parent)?;
+    put(out, u64::from(old))?;
+    Ok(SUCCESS)
+}
+
+// ----------------------------------------------------------- timers ----
+
+fn timer(f: &InterruptFrame) -> SysResult {
+    let (op, h, id, elapse, proc_, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?);
+    let (q, hwnd) = if h == 0 {
+        (queue::current()?, 0)
+    } else {
+        let m = WM.lock();
+        let w = m.window(h)?;
+        if w.tid != tid() {
+            return Err(werr(wm::ERROR_ACCESS_DENIED));
+        }
+        (w.queue.clone(), w.hwnd)
+    };
+    let r = match op {
+        abi::TIMER_SET => queue::set_timer(&q, hwnd, id, elapse as u32 as u64, proc_)?,
+        abi::TIMER_KILL => u64::from(queue::kill_timer(&q, hwnd, id)),
+        _ => return Err(INVALID_PARAMETER),
+    };
+    put(out, r)?;
+    Ok(SUCCESS)
+}
+
+// --------------------------------------------------------- messages ----
+
+const WM_CREATE: u32 = 0x0001;
+const WM_SETTEXT: u32 = 0x000C;
+const WM_GETTEXT: u32 = 0x000D;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_WINDOWPOSCHANGING: u32 = 0x0046;
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
+const WM_COPYDATA: u32 = 0x004A;
+const WM_STYLECHANGING: u32 = 0x007C;
+const WM_STYLECHANGED: u32 = 0x007D;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_NCCALCSIZE: u32 = 0x0083;
+const WM_SIZING: u32 = 0x0214;
+const WM_MOVING: u32 = 0x0216;
+const HWND_BROADCAST: u64 = 0xFFFF;
+
+/// How the data a message's lParam points to travels to another process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Marshal {
+    None,
+    /// A string (WM_SETTEXT).
+    Text,
+    /// A buffer of wParam characters filled by the receiver (WM_GETTEXT).
+    GetText,
+    /// COPYDATASTRUCT and the bytes it names.
+    CopyData,
+    /// A structure of this size, read and written back.
+    Fixed(usize),
+    /// WM_NCCALCSIZE: a RECT, or NCCALCSIZE_PARAMS and its WINDOWPOS.
+    NcCalc,
+}
+
+fn marshal_of(msg: u32) -> Marshal {
+    match msg {
+        WM_SETTEXT => Marshal::Text,
+        WM_GETTEXT => Marshal::GetText,
+        WM_COPYDATA => Marshal::CopyData,
+        WM_GETMINMAXINFO => Marshal::Fixed(40),
+        WM_WINDOWPOSCHANGING | WM_WINDOWPOSCHANGED => Marshal::Fixed(40),
+        WM_STYLECHANGING | WM_STYLECHANGED => Marshal::Fixed(8),
+        WM_SIZING | WM_MOVING => Marshal::Fixed(16),
+        WM_NCCALCSIZE => Marshal::NcCalc,
+        _ => Marshal::None,
+    }
+}
+
+/// Messages whose lParam points at data, which cannot be posted
+/// (ERROR_MESSAGE_SYNC_ONLY).
+fn sync_only(msg: u32) -> bool {
+    marshal_of(msg) != Marshal::None || msg == WM_CREATE || msg == WM_NCCREATE
+}
+
+const ERROR_MESSAGE_SYNC_ONLY: u32 = 1159;
+const ERROR_TIMEOUT: u32 = 1460;
+
+/// Reads the data `lp` names in the sender's memory.
+fn marshal_in(m: Marshal, wp: u64, lp: u64, ansi: bool) -> Result<Vec<u8>, NtStatus> {
+    let mut v = Vec::new();
+    let take = |at: u64, n: usize, v: &mut Vec<u8>| -> Result<(), NtStatus> {
+        if v.len() + n > MAX_DATA {
+            return Err(INVALID_PARAMETER);
+        }
+        let start = v.len();
+        v.try_reserve(n).map_err(|_| NO_MEMORY)?;
+        v.resize(start + n, 0);
+        copy_from_user(&mut v[start..], at)
+    };
+    match m {
+        Marshal::None | Marshal::GetText => {}
+        Marshal::Text => {
+            if lp != 0 {
+                let cs = if ansi { 1 } else { 2 };
+                let mut at = lp;
+                loop {
+                    let mut c = [0u8; 2];
+                    copy_from_user(&mut c[..cs], at)?;
+                    v.try_reserve(cs).map_err(|_| NO_MEMORY)?;
+                    v.extend_from_slice(&c[..cs]);
+                    at += cs as u64;
+                    if c[..cs].iter().all(|&b| b == 0) {
+                        break;
+                    }
+                    if v.len() > MAX_DATA {
+                        return Err(INVALID_PARAMETER);
+                    }
+                }
+            }
+        }
+        Marshal::CopyData => {
+            take(lp, 24, &mut v)?;
+            let cb = u32::from_le_bytes(v[8..12].try_into().unwrap()) as usize;
+            let data = u64::from_le_bytes(v[16..24].try_into().unwrap());
+            if cb > 0 {
+                take(data, cb, &mut v)?;
+            }
+        }
+        Marshal::Fixed(n) => take(lp, n, &mut v)?,
+        Marshal::NcCalc => {
+            if wp != 0 {
+                take(lp, 56, &mut v)?;
+                let pos = u64::from_le_bytes(v[48..56].try_into().unwrap());
+                take(pos, 40, &mut v)?;
+            } else {
+                take(lp, 16, &mut v)?;
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// Writes the receiver's answer back into the sender's memory.
+fn marshal_out(m: Marshal, wp: u64, lp: u64, ansi: bool, reply: &[u8]) -> Result<(), NtStatus> {
+    if reply.is_empty() || lp == 0 {
+        return Ok(());
+    }
+    match m {
+        Marshal::GetText => {
+            let cs = if ansi { 1 } else { 2 };
+            let n = (reply.len() / cs).min(wp as usize) * cs;
+            copy_to_user(lp, &reply[..n])
+        }
+        Marshal::Fixed(n) => copy_to_user(lp, &reply[..n.min(reply.len())]),
+        Marshal::NcCalc => {
+            if wp != 0 && reply.len() >= 96 {
+                copy_to_user(lp, &reply[..48])?;
+                let pos = read::<u64>(lp + 48)?;
+                copy_to_user(pos, &reply[56..96])
+            } else {
+                copy_to_user(lp, &reply[..16.min(reply.len())])
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Fills `c` with a sent message for the caller to handle (its window's
+/// procedure, its data). None if the window is gone (the message was
+/// answered with 0).
+fn hand_over(c: &mut abi::MsgCall, me: &Arc<queue::Queue>, s: &Arc<Sent>) -> Result<bool, NtStatus> {
+    let found = WM.lock().get(u64::from(s.hwnd)).map(|w| (w.wndproc, w.unicode));
+    let Some((proc_, unicode)) = found else {
+        let _ = queue::reply(me, 0, Vec::new(), false);
+        return Ok(false);
+    };
+    let mut flags = if unicode { abi::UNICODE } else { 0 };
+    if s.ansi {
+        flags |= abi::SEND_ANSI;
+    }
+    c.out_len = 0;
+    if let Some(d) = &s.data {
+        flags |= abi::MSG_MARSHALED;
+        if !d.is_empty() {
+            if let Err(e) = copy_to_user(c.buffer, d) {
+                let _ = queue::reply(me, 0, Vec::new(), false);
+                return Err(e);
+            }
+        }
+        c.out_len = d.len() as u64;
+    }
+    c.kind = abi::MSG_SENT;
+    c.out_flags = flags;
+    c.proc = proc_;
+    c.result = 0;
+    c.msg = abi::Message { hwnd: u64::from(s.hwnd), message: s.msg, time: queue::ms_now(), wparam: s.wparam, lparam: s.lparam, pt_x: 0, pt_y: 0 };
+    Ok(true)
+}
+
+fn post_message(f: &InterruptFrame) -> SysResult {
+    let (h, msg, wp, lp, flags) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as u32);
+    if flags & abi::POST_QUIT != 0 {
+        queue::post_quit(&queue::current()?, wp as i32);
+        return Ok(SUCCESS);
+    }
+    if sync_only(msg) {
+        return Err(werr(ERROR_MESSAGE_SYNC_ONLY));
+    }
+    if flags & abi::POST_THREAD != 0 {
+        let q = queue::of_thread(h as u32 as u64).ok_or(werr(1444))?;
+        queue::post(&q, 0, msg, wp, lp)?;
+        return Ok(SUCCESS);
+    }
+    if h == 0 {
+        queue::post(&queue::current()?, 0, msg, wp, lp)?;
+        return Ok(SUCCESS);
+    }
+    if h == HWND_BROADCAST || h == u64::from(u32::MAX) {
+        let targets: Vec<(Arc<queue::Queue>, u32)> = {
+            let m = WM.lock();
+            m.list(0, 0, false)?.into_iter().filter_map(|x| m.get(u64::from(x)).map(|w| (w.queue.clone(), w.hwnd))).collect()
+        };
+        for (q, x) in targets {
+            let _ = queue::post(&q, x, msg, wp, lp);
+        }
+        return Ok(SUCCESS);
+    }
+    let (q, hwnd) = {
+        let m = WM.lock();
+        let w = m.window(h)?;
+        (w.queue.clone(), w.hwnd)
+    };
+    queue::post(&q, hwnd, msg, wp, lp)?;
+    Ok(SUCCESS)
+}
+
+fn send_message(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let ptr = arg(f, 0)?;
+    let mut c: abi::MsgCall = read_struct(ptr)?;
+    let me = queue::current()?;
+    let ansi = c.flags & abi::SEND_ANSI != 0;
+    let m = marshal_of(c.message);
+    loop {
+        let outcome = if c.flags & abi::SEND_CONTINUE != 0 {
+            queue::send_wait(&me, c.buffer_cap as usize)?
+        } else {
+            c.flags |= abi::SEND_CONTINUE; // a retry goes on waiting
+            let target = {
+                let wmg = WM.lock();
+                let w = wmg.window(c.hwnd)?;
+                (w.queue.clone(), w.hwnd, w.pid, w.wndproc, w.unicode)
+            };
+            let (tq, hwnd, tpid, proc_, unicode) = target;
+            if Arc::ptr_eq(&tq, &me) {
+                c.kind = abi::MSG_SAME_THREAD;
+                c.proc = proc_;
+                c.out_flags = if unicode { abi::UNICODE } else { 0 };
+                write_struct(ptr, &c)?;
+                return Ok(SUCCESS);
+            }
+            let notify = c.flags & (abi::SEND_NOTIFY | abi::SEND_CALLBACK) != 0;
+            if notify && sync_only(c.message) {
+                return Err(werr(ERROR_MESSAGE_SYNC_ONLY));
+            }
+            let data = if tpid != p.pid && m != Marshal::None { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
+            let is_hung = (c.flags & (abi::SEND_ABORT_IF_HUNG | abi::SEND_NO_TIMEOUT_IF_NOT_HUNG) != 0) && queue::hung(&tq);
+            if c.flags & abi::SEND_ABORT_IF_HUNG != 0 && is_hung {
+                return Err(werr(ERROR_TIMEOUT));
+            }
+            let timeout = c.flags & abi::SEND_TIMEOUT != 0 && !(c.flags & abi::SEND_NO_TIMEOUT_IF_NOT_HUNG != 0 && !is_hung);
+            let until = timeout.then(|| deadline(-(i64::from(c.timeout) * 10_000)));
+            let kind = if c.flags & abi::SEND_CALLBACK != 0 {
+                SentKind::Callback { proc: c.callback, data: c.callback_data }
+            } else if c.flags & abi::SEND_NOTIFY != 0 {
+                SentKind::Notify
+            } else {
+                SentKind::Send
+            };
+            let s = Sent::new(hwnd, c.message, c.wparam, c.lparam, kind, ansi, data, me.clone(), tq);
+            queue::send(&me, s, until, c.flags & abi::SEND_BLOCK != 0, c.buffer_cap as usize)?
+        };
+        match outcome {
+            Sending::Done(result, reply) => {
+                marshal_out(m, c.wparam, c.lparam, ansi, &reply)?;
+                c.kind = abi::MSG_DONE;
+                c.result = result;
+                write_struct(ptr, &c)?;
+                return Ok(SUCCESS);
+            }
+            Sending::Incoming(s) => {
+                if hand_over(&mut c, &me, &s)? {
+                    write_struct(ptr, &c)?;
+                    return Ok(SUCCESS);
+                }
+            }
+            Sending::TooSmall(n) => {
+                c.out_len = n as u64;
+                write_struct(ptr, &c)?;
+                return Err(BUFFER_TOO_SMALL);
+            }
+            Sending::Timeout => {
+                c.kind = abi::MSG_DONE;
+                c.result = 0;
+                write_struct(ptr, &c)?;
+                return Err(werr(ERROR_TIMEOUT));
+            }
+        }
+    }
+}
+
+fn peek_message(f: &InterruptFrame) -> SysResult {
+    let ptr = arg(f, 0)?;
+    let mut c: abi::MsgCall = read_struct(ptr)?;
+    let me = queue::current()?;
+    let hwnds = match c.hwnd {
+        0 => None,
+        h if h == u64::MAX || h == u64::from(u32::MAX) => Some(Vec::new()),
+        h => {
+            let m = WM.lock();
+            let w = m.window(h)?;
+            Some(m.tree(w.hwnd))
+        }
+    };
+    let filter = queue::Filter { hwnds, min: c.min, max: c.max, kinds: c.flags >> abi::PEEK_QS_SHIFT };
+    let remove = c.flags & abi::PEEK_REMOVE != 0;
+    let wait = c.flags & abi::PEEK_WAIT != 0;
+    let wait_only = c.flags & abi::PEEK_WAIT_ONLY != 0;
+    loop {
+        match queue::peek(&me, &filter, remove, wait, wait_only, c.buffer_cap as usize)? {
+            Got::None => {
+                c.kind = abi::MSG_NONE;
+                break;
+            }
+            Got::Posted(m) => {
+                c.kind = abi::MSG_POSTED;
+                c.msg = m;
+                break;
+            }
+            Got::Callback(cb) => {
+                c.kind = abi::MSG_CALLBACK;
+                c.proc = cb.proc;
+                c.result = cb.result;
+                c.msg = abi::Message { hwnd: u64::from(cb.hwnd), message: cb.msg, time: queue::ms_now(), wparam: cb.data, lparam: 0, pt_x: 0, pt_y: 0 };
+                break;
+            }
+            Got::Sent(s) => {
+                if hand_over(&mut c, &me, &s)? {
+                    break;
+                }
+            }
+            Got::TooSmall(n) => {
+                c.out_len = n as u64;
+                write_struct(ptr, &c)?;
+                return Err(BUFFER_TOO_SMALL);
+            }
+        }
+    }
+    write_struct(ptr, &c)?;
+    Ok(SUCCESS)
+}
+
+fn reply_message(f: &InterruptFrame) -> SysResult {
+    let (result, data, len, flags) = (arg(f, 0)? as i64, arg(f, 1)?, arg(f, 2)? as usize, arg(f, 3)? as u32);
+    if len > MAX_REPLY {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut v = Vec::new();
+    if len > 0 {
+        v.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
+        v.resize(len, 0);
+        copy_from_user(&mut v, data)?;
+    }
+    let me = queue::current_if_any().ok_or(UNSUCCESSFUL)?;
+    queue::reply(&me, result, v, flags & abi::REPLY_EARLY != 0)?;
+    Ok(SUCCESS)
+}
+
+fn queue_info(f: &InterruptFrame) -> SysResult {
+    let (op, a, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?);
+    let v = match op {
+        abi::QUEUE_STATUS => u64::from(queue::status(&queue::current()?, a as u32 & abi::QS_VALID)),
+        abi::QUEUE_IN_SEND => queue::current_if_any().map_or(0, |q| u64::from(queue::in_send(&q))),
+        abi::QUEUE_MESSAGE_TIME => queue::current_if_any().map_or(0, |q| u64::from(queue::last_time(&q))),
+        abi::QUEUE_MESSAGE_POS => 0,
+        abi::QUEUE_CREATE => {
+            queue::current()?;
+            0
+        }
+        abi::QUEUE_THREAD_HAS_QUEUE => u64::from(queue::of_thread(a).is_some()),
+        _ => return Err(INVALID_PARAMETER),
+    };
+    put(out, v)?;
+    Ok(SUCCESS)
+}
+
+fn msg_wait(f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (count, handles, timeout, mask, flags) = (arg(f, 0)? as u32 as usize, arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)? as u32);
+    if count > crate::proc::dispatcher::MAX_WAIT_OBJECTS - 1 || flags & !(abi::MWMO_WAITALL | abi::MWMO_ALERTABLE | abi::MWMO_INPUTAVAILABLE) != 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut objects = Vec::new();
+    objects.try_reserve_exact(count).map_err(|_| NO_MEMORY)?;
+    for i in 0..count {
+        let h = read::<u64>(handles + 8 * i as u64)?;
+        objects.push(super::sync::waitable(p, h)?);
+    }
+    let all = flags & abi::MWMO_WAITALL != 0;
+    if all {
+        for i in 1..count {
+            if objects[..i].iter().any(|o| o.same(&objects[i])) {
+                return Err(INVALID_PARAMETER_MIX);
+            }
+        }
+    }
+    let until = if timeout == 0 { None } else { Some(deadline(read::<i64>(timeout)?)) };
+    let me = queue::current()?;
+    let r = queue::msg_wait(&me, &objects, all, until, mask & abi::QS_VALID, flags);
+    crate::proc::apc::deliver_if_alerted(f, r)
+}
+
+fn atom_call(f: &InterruptFrame) -> SysResult {
+    let (table, op, name, len, buf, out) = (arg(f, 0)? as u32, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)?, arg(f, 5)?);
+    let text = if matches!(op, abi::ATOM_ADD | abi::ATOM_FIND) && name >= 0x10000 { Some(read_units(name, len)?) } else { None };
+    if op == abi::ATOM_NAME {
+        let a = name as u16;
+        let mut s: Vec<u16> = Vec::new();
+        if a < atom::FIRST {
+            if a == 0 {
+                return Err(INVALID_PARAMETER);
+            }
+            s.push(u16::from(b'#'));
+            let digits = alloc::format!("{a}");
+            s.extend(digits.bytes().map(u16::from));
+        } else {
+            let m = WM.lock();
+            let t = if table == abi::ATOM_GLOBAL { &m.global_atoms } else { &m.user_atoms };
+            s.extend_from_slice(t.name(a).ok_or(INVALID_PARAMETER)?);
+        }
+        let n = s.len().min(len);
+        write_units(buf, &s[..n])?;
+        put(out, s.len() as u64)?;
+        return Ok(SUCCESS);
+    }
+    let v = {
+        let mut m = WM.lock();
+        let t = if table == abi::ATOM_GLOBAL { &mut m.global_atoms } else { &mut m.user_atoms };
+        match op {
+            abi::ATOM_ADD => match &text {
+                Some(n) => u64::from(t.add(n)?),
+                None => name & 0xFFFF,
+            },
+            abi::ATOM_FIND => match &text {
+                Some(n) => u64::from(t.find(n).unwrap_or(0)),
+                None => name & 0xFFFF,
+            },
+            abi::ATOM_DELETE => u64::from(t.delete(name as u16)),
+            _ => return Err(INVALID_PARAMETER),
+        }
+    };
+    put(out, v)?;
+    Ok(SUCCESS)
+}

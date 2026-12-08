@@ -1,6 +1,6 @@
 //! The desktop's system calls (numbers from `opos_winabi::gui::BASE`,
 //! called through win32u.dll): the display device and the raw input queue
-//! for now.
+//! here, the window manager's in [`super::user`].
 
 use super::sync::give;
 use super::{SysResult, arg, object};
@@ -18,13 +18,15 @@ use opos_winabi::gui as abi;
 /// STATUS_NO_SUCH_DEVICE.
 const NO_SUCH_DEVICE: NtStatus = 0xC000_000Eu32 as NtStatus;
 
-pub fn service(number: u32, f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+#[inline(never)]
+pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
     match number {
         abi::OP_OPEN_DISPLAY => open_display(f, p),
         abi::OP_QUERY_DISPLAY => query_display(f, p),
         abi::OP_WAIT_FOR_FRAME => wait_for_frame(f, p),
         abi::OP_PRESENT_DISPLAY => present_display(f, p),
         abi::OP_READ_INPUT => read_input(f, p),
+        n if n >= opos_winabi::user::REGISTER_CLASS => super::user::service(n, f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }

@@ -269,7 +269,7 @@ pub fn cancel_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 }
 
 /// What a wait on handle `h` waits for.
-fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
+pub(super) fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
     Ok(match object(p, h)? {
         Object::Event(e) => Waitable::Event(e),
         Object::Mutant(m) => Waitable::Mutant(m),

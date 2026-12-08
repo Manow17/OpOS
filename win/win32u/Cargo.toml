@@ -1,6 +1,6 @@
 [package]
 name = "opos-win32u"
-description = "OpOS win32u.dll: the stubs of the desktop's kernel services (display, later windows and GDI)"
+description = "OpOS win32u.dll: the stubs of the desktop's kernel services (display, windows and messages; GDI later)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

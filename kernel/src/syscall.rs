@@ -15,6 +15,7 @@ mod process;
 pub mod section;
 mod sync;
 mod system;
+mod user;
 
 use crate::arch::idt::InterruptFrame;
 use crate::mm::aspace::Kind;
@@ -160,6 +161,7 @@ fn dispatch(f: &mut InterruptFrame) -> NtStatus {
         sys::NT_CREATE_SECTION => section::create_section(f, &p),
         sys::NT_MAP_VIEW_OF_SECTION => section::map_view(f, &p),
         sys::NT_UNMAP_VIEW_OF_SECTION => section::unmap_view(f, &p),
+        n if (opos_winabi::gui::BASE..opos_winabi::gui::END).contains(&n) => gui::service(n, f, &p),
         _ => other_service(number, f, &p),
     };
     result.unwrap_or_else(|e| e)
@@ -253,7 +255,6 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_CANCEL_IO_FILE => completion::cancel(f, p),
         sys::NT_CANCEL_IO_FILE_EX => completion::cancel_ex(f, p),
         sys::NT_FLUSH_VIRTUAL_MEMORY => section::flush_virtual_memory(f, p),
-        n if (opos_winabi::gui::BASE..opos_winabi::gui::END).contains(&n) => gui::service(n, f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }

@@ -1,6 +1,13 @@
-//! OpOS's user32.dll. For now the string tables of programs and DLLs
-//! ([`LoadStringW`], [`LoadStringA`]); the window manager's API arrives
-//! with the desktop.
+//! OpOS's user32.dll: window classes, windows and messages over the
+//! kernel's window manager (reached through win32u.dll), and the string
+//! tables of programs and DLLs ([`LoadStringW`], [`LoadStringA`]).
+//!
+//! * [`class`]: RegisterClass(Ex), GetClassInfo(Ex), the class longs.
+//! * [`window`]: CreateWindowEx, DestroyWindow, the window longs,
+//!   relationships, text, properties, rectangles, DefWindowProc.
+//! * [`message`]: SendMessage and its kin, PostMessage, GetMessage,
+//!   PeekMessage, DispatchMessage, timers, MsgWaitForMultipleObjects.
+//! * [`procs`]: calling window procedures, ANSI and Unicode.
 //!
 //! A string table is kept in blocks of 16 strings: string `id` is number
 //! `id % 16` of RT_STRING resource `id / 16 + 1` (of the low 16 bits of
@@ -8,6 +15,14 @@
 //! terminator; an empty string and a missing one are the same.
 
 #![no_std]
+
+extern crate alloc;
+
+pub mod class;
+pub mod message;
+pub mod procs;
+pub mod sys;
+pub mod window;
 
 use opos_dllmem as _;
 use opos_dllrt as _;
@@ -58,12 +73,28 @@ unsafe extern "system" {
     fn FindResourceExW(module: usize, ty: usize, name: usize, lang: u16) -> usize;
     fn LoadResource(module: usize, entry: usize) -> usize;
     fn SizeofResource(module: usize, entry: usize) -> u32;
-    fn SetLastError(e: u32);
+}
+
+use sys::SetLastError;
+
+static MODULE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// user32's own module handle.
+pub fn module() -> usize {
+    MODULE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// The DLL entry point.
 #[unsafe(no_mangle)]
-pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
+pub extern "system" fn DllMain(module: usize, reason: u32, _reserved: usize) -> i32 {
+    match reason {
+        1 => {
+            MODULE.store(module, core::sync::atomic::Ordering::Relaxed);
+            message::process_attach();
+        }
+        3 => message::thread_detach(),
+        _ => {}
+    }
     1
 }
 
