@@ -331,6 +331,17 @@ static DWORD WINAPI rearm_later(LPVOID arg)
     return 0;
 }
 
+/* tpfree.dll (a helper) sets `detached` at the end of its process detach. */
+static HMODULE tpfree;
+static volatile LONG detached;
+
+static VOID CALLBACK frees_tpfree(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)ctx;
+    (void)w;
+    FreeLibraryWhenCallbackReturns(inst, tpfree);
+}
+
 /* Sorts `s` (a few letters) so that the order of calls does not matter. */
 static const char *sorted(char *s, LONG n)
 {
@@ -876,6 +887,33 @@ int main(void)
         CloseThreadpoolWait(w1);
         CloseHandle(other);
     }
+
+    /* FreeLibraryWhenCallbackReturns: the callback counts as over before the
+       library is unloaded (Windows wakes the wait first, then the pool
+       thread unloads the library; GetModuleHandle meanwhile waits for the
+       loader). The process detach takes 100 ms; 8 runs of 10 are asked
+       for, a thread being late now and then. */
+    int early = 0, runs = 0;
+    for (; runs < 10; runs++) {
+        tpfree = LoadLibraryA("tpfree.dll");
+        if (!tpfree)
+            break;
+        void (*watch)(volatile LONG *) = (void (*)(volatile LONG *))GetProcAddress(tpfree, "tpfree_watch");
+        detached = 0;
+        watch(&detached);
+        w = CreateThreadpoolWork(frees_tpfree, NULL, NULL);
+        SubmitThreadpoolWork(w);
+        WaitForThreadpoolWorkCallbacks(w, FALSE);
+        if (!detached)
+            early++;
+        CloseThreadpoolWork(w);
+        for (int i = 0; i < 2000 && !detached; i++)
+            Sleep(1);
+    }
+    if (runs == 10)
+        printf("FreeLibraryWhenCallbackReturns: the wait returned before the library's process detach was over in 8 runs of 10 or more: %s\n", yes(early >= 8));
+    else
+        printf("FreeLibraryWhenCallbackReturns: tpfree.dll not loaded\n");
     printf("done\n");
     return 0;
 }
