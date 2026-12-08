@@ -13,6 +13,8 @@
 
 use crate::signal;
 use crate::state;
+use core::arch::global_asm;
+use opos_winabi::exception::{self as ex, Record};
 use crate::stdio::{EXIT_LOCK, LOCKS};
 use crate::sys;
 use core::ptr::null_mut;
@@ -358,16 +360,79 @@ pub extern "C" fn _amsg_exit(n: i32) -> ! {
     _exit(255)
 }
 
-/// UCRT's `terminate`: calls the thread's terminate handler, if it has one,
-/// then ends the process as `abort` does.
+/// `terminate`: calls the thread's terminate handler, if it has one, then
+/// ends the process as `abort` does. The handler runs inside the
+/// equivalent of `__try { handler(); } __except (EXCEPTION_EXECUTE_HANDLER)
+/// {}`, as in the UCRT and msvcrt.dll (measured with both: a handler that
+/// faults or throws is called once, the exception goes no further, no
+/// top-level filter sees it, and `abort` ends the process).
 #[unsafe(no_mangle)]
 pub extern "C" fn terminate() -> ! {
     let handler = state::thread().terminate;
     if handler != 0 {
-        // SAFETY: the program's handler.
-        unsafe { core::mem::transmute::<usize, extern "C" fn()>(handler)() };
+        // SAFETY: the program's handler, a `void f(void)`.
+        unsafe { opos_crt_call_guarded(handler) };
     }
     abort()
+}
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn RtlUnwindEx(target_frame: u64, target_ip: u64, record: *mut Record, value: u64, context: *mut u8, history: *mut u8);
+}
+
+unsafe extern "C" {
+    /// The assembly below: calls `f()`; an exception leaving it is taken
+    /// (the frames between are unwound) and the call returns.
+    fn opos_crt_call_guarded(f: usize);
+    /// Where `opos_crt_call_guarded` goes on after its handler took an
+    /// exception: its epilogue.
+    fn opos_crt_guarded_return();
+}
+
+// `opos_crt_call_guarded(f)`: a frame of 0x28 bytes (the home area of the
+// call) with a language handler, `guarded_call_handler`. The `nop` keeps
+// the return address out of the epilogue, where no handler is offered.
+global_asm!(
+    ".text",
+    ".globl opos_crt_call_guarded",
+    ".def opos_crt_call_guarded; .scl 2; .type 32; .endef",
+    ".seh_proc opos_crt_call_guarded",
+    "opos_crt_call_guarded:",
+    ".seh_handler {handler}, @except",
+    "sub rsp, 0x28",
+    ".seh_stackalloc 0x28",
+    ".seh_endprologue",
+    "call rcx",
+    "nop",
+    ".globl opos_crt_guarded_return",
+    "opos_crt_guarded_return:",
+    "add rsp, 0x28",
+    "ret",
+    ".seh_endproc",
+    handler = sym guarded_call_handler,
+);
+
+/// DISPATCHER_CONTEXT's ContextRecord and HistoryTable.
+const DC_CONTEXT: usize = 0x28;
+const DC_HISTORY: usize = 0x40;
+
+/// The language handler of `opos_crt_call_guarded`: an `__except` whose
+/// filter is EXCEPTION_EXECUTE_HANDLER. Every exception (not an unwind
+/// passing through) is taken: the frames from where it was raised up to
+/// this one are unwound, and the call returns.
+unsafe extern "system" fn guarded_call_handler(record: *mut Record, frame: u64, _context: *mut u8, dc: *mut u8) -> i32 {
+    // SAFETY: the dispatcher's arguments.
+    unsafe {
+        if (*record).flags & (ex::UNWINDING | ex::EXIT_UNWIND) != 0 {
+            return ex::DISPOSITION_CONTINUE_SEARCH;
+        }
+        let context = *(dc.add(DC_CONTEXT) as *const *mut u8);
+        let history = *(dc.add(DC_HISTORY) as *const *mut u8);
+        RtlUnwindEx(frame, opos_crt_guarded_return as *const () as u64, record, 0, context, history);
+    }
+    // RtlUnwindEx resumes the frame and does not come back.
+    ex::DISPOSITION_CONTINUE_SEARCH
 }
 
 /// `set_terminate`: installs this thread's terminate handler; returns the
