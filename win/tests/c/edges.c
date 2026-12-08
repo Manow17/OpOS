@@ -190,6 +190,23 @@ static void linguistic(void)
     }
 }
 
+/* NORM_IGNORESYMBOLS leaves symbols and spaces out of sort keys as it
+   does out of comparisons. */
+static void ignore_symbols(void)
+{
+    static const wchar_t *s[] = {L"a-b", L"a b!", L"ab", L"-", L"x.y,z"};
+    for (int i = 0; i < 5; i++) {
+        BYTE k[64];
+        int n = LCMapStringEx(L"en-US", LCMAP_SORTKEY | NORM_IGNORESYMBOLS, s[i], -1, (LPWSTR)k, sizeof k, NULL, NULL, 0);
+        printf("ignoring symbols, key %d (%d):", i, n);
+        for (int j = 0; j < n; j++)
+            printf(" %02X", k[j]);
+        n = LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_SORTKEY | NORM_IGNORESYMBOLS, s[i], -1, (LPWSTR)k, sizeof k);
+        int c = CompareStringEx(L"en-US", NORM_IGNORESYMBOLS, s[i], -1, L"ab", -1, NULL, NULL, 0);
+        printf(" | W %d | compared with ab %d\n", n, c);
+    }
+}
+
 /* CreateProcessW with a command line of `total` characters (this program,
    then "child cmdlen" and padding): whether it starts, and the length of
    the command line the child sees. */
@@ -293,5 +310,6 @@ int main(int argc, char **argv)
     long_command_line(32767);
     long_command_line(40000);
     long_command_line(70000);
+    ignore_symbols();
     return 0;
 }

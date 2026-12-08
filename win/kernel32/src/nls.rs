@@ -388,12 +388,18 @@ unsafe fn table_of_name(name: *const u16) -> Table {
 }
 
 /// The sort key of `s` (Windows's layout: primary, diacritic, case and
-/// special weights; see `opos_rtl::nls::collate`). NORM_IGNORENONSPACE
-/// leaves the diacritic weights out.
+/// special weights; see `opos_rtl::nls::collate`). NORM_IGNORESYMBOLS
+/// leaves out symbols and spaces, NORM_IGNORENONSPACE the diacritic
+/// weights.
 fn sort_key(s: &[u16], flags: u32, table: Table) -> Vec<u8> {
     let f = Flags { string_sort: flags & SORT_STRINGSORT != 0, ignore_case: flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) != 0 };
     let mut k = Vec::new();
-    collate::sort_key(s, table, f, &mut k);
+    if flags & NORM_IGNORESYMBOLS != 0 {
+        let kept: Vec<u16> = s.iter().copied().filter(|&c| N::ctype1(c) & (N::C1_PUNCT | N::C1_SPACE) == 0).collect();
+        collate::sort_key(&kept, table, f, &mut k);
+    } else {
+        collate::sort_key(s, table, f, &mut k);
+    }
     if flags & NORM_IGNORENONSPACE != 0 {
         if let Some(p) = k.iter().position(|&b| b == 1) {
             if let Some(q) = k[p + 1..].iter().position(|&b| b == 1) {
@@ -514,9 +520,6 @@ fn compare(a: &[u16], b: &[u16], flags: u32, table: Table) -> i32 {
         let mut v: Vec<u16> = s.iter().copied().filter(|&c| c != 0 || flags & 0 != 0).collect();
         while v.last() == Some(&0) {
             v.pop();
-        }
-        if flags & NORM_IGNORESYMBOLS != 0 {
-            v.retain(|&c| N::ctype1(c) & (N::C1_PUNCT | N::C1_SPACE) == 0);
         }
         v
     };
