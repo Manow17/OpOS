@@ -604,6 +604,12 @@ fn strings_and_sets() {
         (b"ab", "%5c"),
         (b"ab", "%*5c%n"),
         (b"abc", "%Is"),
+        // A `]` first and a hyphen after it: a range in msvcrt only.
+        (b"^", "%[]-a]"),
+        (b"_", "%[]-a]%n"),
+        (b"-a]", "%[]-a]%n"),
+        (b"b", "%[]-a-c]%n"),
+        (b"^", "%[^]-a]%n"),
     ];
     run_cases(cases, true);
 }

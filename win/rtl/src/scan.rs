@@ -42,6 +42,8 @@
 //!   0xFFE9; msvcrt converts it by the locale's code page).
 //! * A `%c` cut short by the end of the input fails, except with the
 //!   msvcrt-compatibility option (0x4).
+//! * In a `%[` set a `]` right after the `[` (or `[^`) starts no range:
+//!   `%[]-a]` is `]`, `-` and `a`.
 //! * An `_s` size of 0 fails (ENOMEM) before the field is read; with the
 //!   msvcrt-compatibility option one character is read and the buffer
 //!   emptied first.
@@ -60,7 +62,8 @@
 //!   and `l`/`w` +1 for character width; `ll` and `I64` make integers 64
 //!   bits, `I32` 32; `L` is `l` for numbers only; `F` and `N` are ignored.
 //!   `%D`, `%O` and `%U` are `%ld`, `%lo` and `%lu`.
-//! * A `%[` set without its `]` runs to the end of the format.
+//! * A `%[` set without its `]` runs to the end of the format; a `]` right
+//!   after the `[` can start a range (`%[]-a]` is `]` to `a`).
 
 use crate::fmt::{ArgList, Convert, Unit};
 use crate::num::{KEEP, binary_to_f32, binary_to_f64, decimal_to_f32, decimal_to_f64};
@@ -1173,6 +1176,8 @@ struct ScanSet<C> {
     start: usize,
     end: usize,
     negate: bool,
+    /// The UCRT: the set began with a `]` (not part of `start..end`).
+    close: bool,
 }
 
 impl<C: Unit> ScanSet<C> {
@@ -1189,16 +1194,22 @@ impl<C: Unit> ScanSet<C> {
         if negate {
             k += 1;
         }
-        let start = k;
-        // A `]` right at the start belongs to the set.
+        let mut start = k;
+        // A `]` right at the start belongs to the set; in the UCRT it
+        // starts no range.
+        let mut close = false;
         if unsafe { at(fmt, k) } == u32::from(b']') {
             k += 1;
+            if !msvcrt {
+                close = true;
+                start = k;
+            }
         }
         loop {
             match unsafe { at(fmt, k) } {
                 0 if msvcrt => {
                     *i = k;
-                    return Some(ScanSet { fmt, start, end: k, negate });
+                    return Some(ScanSet { fmt, start, end: k, negate, close });
                 }
                 0 => return None,
                 0x5D => break,
@@ -1206,14 +1217,14 @@ impl<C: Unit> ScanSet<C> {
             }
         }
         *i = k + 1;
-        Some(ScanSet { fmt, start, end: k, negate })
+        Some(ScanSet { fmt, start, end: k, negate, close })
     }
 
     /// # Safety
     /// The format must still be readable.
     unsafe fn contains(&self, c: u32) -> bool {
         let mut k = self.start;
-        let mut found = false;
+        let mut found = self.close && c == u32::from(b']');
         // SAFETY: indices inside the set, which lies before the format's
         // terminator.
         let get = |k: usize| unsafe { at(self.fmt, k) };
