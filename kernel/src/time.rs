@@ -5,6 +5,9 @@ use crate::arch::port::{inb, outb};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+/// floor(2^64 * 1000 / TSC_HZ): milliseconds per tick as a 0.64 fixed-point
+/// number, for [`ticks_to_ms_fast`].
+static MS_PER_TICK: AtomicU64 = AtomicU64::new(0);
 
 const PIT_HZ: u64 = 1_193_182;
 const WINDOW_MS: u64 = 10;
@@ -13,6 +16,7 @@ const WINDOW_MS: u64 = 10;
 pub fn init() -> u64 {
     let hz = calibrate_with_pit();
     TSC_HZ.store(hz, Ordering::Relaxed);
+    MS_PER_TICK.store(((1u128 << 64) * 1000 / u128::from(hz.max(1001))) as u64, Ordering::Relaxed);
     hz
 }
 
@@ -67,6 +71,13 @@ pub fn us_to_ticks(us: u64) -> u64 {
 
 pub fn ticks_to_ms(ticks: u64) -> u64 {
     ticks_to_us(ticks) / 1000
+}
+
+/// [`ticks_to_ms`] by one multiplication instead of a 128-bit division
+/// (which costs about 80 ns under emulation): at most 1 ms less, never
+/// more.
+pub fn ticks_to_ms_fast(ticks: u64) -> u64 {
+    ((u128::from(ticks) * u128::from(MS_PER_TICK.load(Ordering::Relaxed))) >> 64) as u64
 }
 
 /// Microseconds since the TSC was last reset (normally power-on).

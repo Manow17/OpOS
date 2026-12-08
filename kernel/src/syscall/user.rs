@@ -59,12 +59,13 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
 // ---------------------------------------------------------- helpers ----
 
 fn read_struct<T: Copy + Default>(addr: u64) -> Result<T, NtStatus> {
-    let mut v = T::default();
-    // SAFETY: the interface structures are repr(C) plain data; every byte
-    // pattern is a valid value.
-    let bytes = unsafe { core::slice::from_raw_parts_mut((&mut v as *mut T).cast::<u8>(), size_of::<T>()) };
+    let mut v = core::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: the bytes of `v`, written before they are read.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
     copy_from_user(bytes, addr)?;
-    Ok(v)
+    // SAFETY: the interface structures are repr(C) plain data; every byte
+    // pattern is a valid value, and all of them were copied.
+    Ok(unsafe { v.assume_init() })
 }
 
 fn write_struct<T: Copy>(addr: u64, v: &T) -> Result<(), NtStatus> {

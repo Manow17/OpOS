@@ -1,11 +1,17 @@
 //! Copying data between the kernel and user memory.
 //!
 //! Every user pointer is range-checked (the whole buffer must lie below the
-//! user limit, without wrapping). The copy itself is a single `rep movsb`
-//! whose address the page-fault handler knows: a fault there first gets a
-//! chance to be resolved normally (demand paging, copy-on-write); if the
-//! address is really invalid, execution resumes at a fixup that reports the
-//! failure. With SMAP the copy runs inside `stac`/`clac`.
+//! user limit, without wrapping). The copy itself is a `rep movsq` for the
+//! whole quadwords and a `rep movsb` for the rest, and a value of 8 bytes is
+//! one `mov`; the page-fault handler knows the addresses of these
+//! instructions: a fault there first gets a chance to be resolved normally
+//! (demand paging, copy-on-write); if the address is really invalid,
+//! execution resumes at a fixup that reports the failure. With SMAP the copy
+//! runs inside `stac`/`clac`.
+//!
+//! Quadwords rather than bytes because under emulation (QEMU's TCG) each
+//! step of a string instruction costs about the same whatever its width:
+//! the 152-byte block of a message call took about 300 ns by bytes.
 
 use super::aspace::USER_LIMIT;
 use crate::arch::cpu;
@@ -21,14 +27,39 @@ global_asm!(
     .global opos_copy_user
 opos_copy_user:
     movq %rdx, %rcx
-    .global opos_copy_user_insn
-opos_copy_user_insn:
+    shrq $3, %rcx
+    andl $7, %edx
+    .global opos_copy_user_q
+opos_copy_user_q:
+    rep movsq
+    movq %rdx, %rcx
+    .global opos_copy_user_b
+opos_copy_user_b:
     rep movsb
     xorl %eax, %eax
     ret
-    .global opos_copy_user_fixup
-opos_copy_user_fixup:
+    .global opos_copy_user_fixup_q
+opos_copy_user_fixup_q:
+    leaq (%rdx,%rcx,8), %rax
+    ret
+    .global opos_copy_user_fixup_b
+opos_copy_user_fixup_b:
     movq %rcx, %rax
+    ret
+
+    .balign 16
+    .global opos_load_user_u64
+opos_load_user_u64:
+    xorl %edx, %edx
+    .global opos_load_user_u64_insn
+opos_load_user_u64_insn:
+    movq (%rdi), %rax
+    movq %rax, (%rsi)
+    movl %edx, %eax
+    ret
+    .global opos_load_user_u64_fixup
+opos_load_user_u64_fixup:
+    movl $1, %eax
     ret
     .popsection
 "#,
@@ -36,10 +67,18 @@ opos_copy_user_fixup:
 );
 
 unsafe extern "C" {
-    /// Copies `len` bytes; returns how many were NOT copied.
+    /// Copies `len` bytes; returns how many were NOT copied (0 if all were;
+    /// after a fault the count may include up to 7 bytes that were).
     fn opos_copy_user(dst: *mut u8, src: *const u8, len: usize) -> usize;
-    static opos_copy_user_insn: u8;
-    static opos_copy_user_fixup: u8;
+    static opos_copy_user_q: u8;
+    static opos_copy_user_b: u8;
+    static opos_copy_user_fixup_q: u8;
+    static opos_copy_user_fixup_b: u8;
+    /// Stores the 8 bytes at user address `src` at `out`; returns 0, or 1
+    /// if `src` could not be read.
+    fn opos_load_user_u64(src: *const u64, out: *mut u64) -> u32;
+    static opos_load_user_u64_insn: u8;
+    static opos_load_user_u64_fixup: u8;
 }
 
 /// True if `[addr, addr + len)` lies entirely in user space.
@@ -91,6 +130,21 @@ impl Pod for u64 {}
 impl Pod for i64 {}
 
 pub fn read<T: Pod>(addr: u64) -> Result<T, NtStatus> {
+    if size_of::<T>() == 8 {
+        // The common case (arguments, pointers): one load.
+        if !range_ok(addr, 8) {
+            return Err(ACCESS_VIOLATION);
+        }
+        let mut v = 0u64;
+        // SAFETY: the out value is ours; a fault on the user address is
+        // caught by the fixup.
+        let failed = with_user_access(|| unsafe { opos_load_user_u64(addr as *const u64, &mut v) });
+        if failed != 0 {
+            return Err(ACCESS_VIOLATION);
+        }
+        // SAFETY: T is 8 bytes of plain data.
+        return Ok(unsafe { core::mem::transmute_copy::<u64, T>(&v) });
+    }
     let mut v = MaybeUninit::<T>::uninit();
     // SAFETY: the buffer is exactly size_of::<T>() bytes.
     let bytes = unsafe { core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, size_of::<T>()) };
@@ -105,16 +159,27 @@ pub fn write<T: Pod>(addr: u64, value: T) -> Result<(), NtStatus> {
     copy_to_user(addr, bytes)
 }
 
-/// True if the fault happened inside the user-copy instruction.
+/// The user-access instructions and their fixups.
 #[allow(unused_unsafe)]
+fn fixups() -> [(u64, u64); 3] {
+    // SAFETY: only the symbol addresses are taken.
+    unsafe {
+        [
+            (&raw const opos_copy_user_q as u64, &raw const opos_copy_user_fixup_q as u64),
+            (&raw const opos_copy_user_b as u64, &raw const opos_copy_user_fixup_b as u64),
+            (&raw const opos_load_user_u64_insn as u64, &raw const opos_load_user_u64_fixup as u64),
+        ]
+    }
+}
+
+/// True if the fault happened inside a user-copy instruction.
 pub fn is_copy_fault(frame: &InterruptFrame) -> bool {
-    // SAFETY: only the symbol address is taken.
-    frame.rip == unsafe { &raw const opos_copy_user_insn } as u64
+    fixups().iter().any(|&(insn, _)| insn == frame.rip)
 }
 
 /// Resumes a failed user copy at its fixup (reports the bytes left).
-#[allow(unused_unsafe)]
 pub fn apply_fixup(frame: &mut InterruptFrame) {
-    // SAFETY: only the symbol address is taken.
-    frame.rip = unsafe { &raw const opos_copy_user_fixup } as u64;
+    if let Some(&(_, fix)) = fixups().iter().find(|&&(insn, _)| insn == frame.rip) {
+        frame.rip = fix;
+    }
 }

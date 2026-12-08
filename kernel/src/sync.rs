@@ -28,6 +28,56 @@ impl<T> RacyCell<T> {
 /// Locking disables interrupts on the current CPU until the guard is dropped
 /// (and restores the previous state), so a lock may be shared with interrupt
 /// handlers without deadlocking.
+/// A value set once (or never) and then only read, without a lock: a
+/// thread's message queue, which `current` hands out on every message call.
+pub struct SetOnce<T> {
+    ptr: core::sync::atomic::AtomicPtr<T>,
+}
+
+// SAFETY: the value is shared by reference only (as with `&T`).
+unsafe impl<T: Send + Sync> Sync for SetOnce<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send> Send for SetOnce<T> {}
+
+impl<T> SetOnce<T> {
+    pub const fn new() -> Self {
+        Self { ptr: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) }
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        // SAFETY: null, or a value set once and freed only with `self`.
+        unsafe { self.ptr.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// The value, set to `make()` first if there is none.
+    pub fn get_or_set(&self, make: impl FnOnce() -> T) -> &T {
+        if let Some(v) = self.get() {
+            return v;
+        }
+        let new = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(make()));
+        match self.ptr.compare_exchange(core::ptr::null_mut(), new, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: just stored; freed only with `self`.
+            Ok(_) => unsafe { &*new },
+            Err(old) => {
+                // SAFETY: ours, never shared.
+                drop(unsafe { alloc::boxed::Box::from_raw(new) });
+                // SAFETY: as in `get`.
+                unsafe { &*old }
+            }
+        }
+    }
+}
+
+impl<T> Drop for SetOnce<T> {
+    fn drop(&mut self) {
+        let p = *self.ptr.get_mut();
+        if !p.is_null() {
+            // SAFETY: set by `get_or_set`, not shared any more.
+            drop(unsafe { alloc::boxed::Box::from_raw(p) });
+        }
+    }
+}
+
 pub struct SpinLock<T> {
     next: AtomicU32,
     serving: AtomicU32,

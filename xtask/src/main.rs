@@ -40,7 +40,8 @@ commands:
 
 environment:
   OPOS_QEMU, OPOS_OVMF_CODE, OPOS_OVMF_VARS   override QEMU / firmware paths
-  OPOS_ACCEL                                  QEMU accelerator (default: tcg)";
+  OPOS_ACCEL                                  QEMU accelerator (default: tcg)
+  OPOS_KTEST_ONLY=a,b                         ktest: run only the self-tests named";
 
 const TEST_CPUS: u32 = 4;
 const TEST_MEMORY_MB: u32 = 512;
@@ -349,6 +350,10 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     let secs = Duration::from_secs;
     step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks)"));
     let disks = test_disks(dir, "test")?;
+    // OPOS_KTEST_ONLY=a,b runs only the tests named (for working on one part;
+    // `+` separates them on the kernel's command line, where QEMU's option
+    // parser would take a comma).
+    let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
     let port = qemu::free_port()?;
     let cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
@@ -356,7 +361,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.inject opos.expect_cpus={TEST_CPUS} opos.expect_disks={}", disks.len())),
+        cmdline: Some(format!("opos.test opos.inject opos.expect_cpus={TEST_CPUS} opos.expect_disks={}{}", disks.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
@@ -392,6 +397,10 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     let (lines, stderr) = s.finish();
     write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
     let Some(result) = result else {
+        if !stderr.trim().is_empty() {
+            eprintln!("qemu stderr:
+{}", stderr.trim());
+        }
         return Err(format!("the self-tests did not finish (log: {}) {}", dir.join("test-serial.log").display(), problems.join("; ")));
     };
     let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
@@ -405,7 +414,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
             problems.iter().map(|p| format!("\n  {p}")).collect::<String>()
         ));
     }
-    if injected == 0 {
+    if injected == 0 && only.is_none() {
         return Err("the kernel's input test asked for no input to inject".into());
     }
     report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed ({injected} input injections)\n"));

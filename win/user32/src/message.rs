@@ -119,15 +119,16 @@ pub type TimerProc = unsafe extern "system" fn(usize, u32, usize, u32) -> isize;
 const SMALL: usize = 512;
 
 /// A buffer for marshaled data: on the stack, or on the heap once a
-/// message needs more.
+/// message needs more. Not cleared: the kernel writes what it hands over
+/// (`out_len` bytes) and nothing else is read.
 struct Buffer {
-    small: [u64; SMALL / 8],
+    small: [core::mem::MaybeUninit<u64>; SMALL / 8],
     big: Vec<u64>,
 }
 
 impl Buffer {
     fn new() -> Self {
-        Self { small: [0; SMALL / 8], big: Vec::new() }
+        Self { small: [const { core::mem::MaybeUninit::uninit() }; SMALL / 8], big: Vec::new() }
     }
 
     fn set(&mut self, c: &mut abi::MsgCall) {

@@ -219,6 +219,18 @@ pub fn current() -> Arc<Thread> {
     })
 }
 
+/// Runs `f` on the running thread without taking a reference to it (no
+/// atomic counting, for hot paths).
+pub fn with_current<R>(f: impl FnOnce(&Thread) -> R) -> R {
+    let t: *const Thread = without_interrupts(|| {
+        // SAFETY: own CPU, interrupts disabled.
+        unsafe { (*percpu::this().sched.current.get()).as_deref().expect("scheduler not initialised") as *const Thread }
+    });
+    // SAFETY: the running thread lives at least as long as it runs, even
+    // if it moves to another CPU meanwhile.
+    f(unsafe { &*t })
+}
+
 /// Writes the initial frame that `opos_switch_context` "returns" into: six
 /// callee-saved registers (r15 = thread pointer), RFLAGS and the trampoline.
 fn prepare_stack(t: &Arc<Thread>) {

@@ -98,11 +98,17 @@ extern "C" fn opos_syscall_dispatch(frame: *mut InterruptFrame) {
 
 /// Argument `i` (0-based) of the current system call: from the caller's
 /// argument block (`rdx`, count in `r8`) when the number carries
-/// `ARGS_IN_BLOCK`, else from r10, rdx, r8, r9 and the caller's stack.
+/// `ARGS_IN_BLOCK` (the first four from r10, r9, rsi and rdi if it also
+/// carries `ARGS_IN_REGS`), else from r10, rdx, r8, r9 and the caller's
+/// stack.
 fn arg(f: &InterruptFrame, i: usize) -> Result<u64, NtStatus> {
-    if f.rax as u32 & opos_winabi::sys::ARGS_IN_BLOCK != 0 {
+    let flags = f.rax as u32;
+    if flags & opos_winabi::sys::ARGS_IN_BLOCK != 0 {
         if i as u64 >= f.r8.min(opos_winabi::sys::MAX_ARGS as u64) {
             return Err(INVALID_PARAMETER);
+        }
+        if flags & opos_winabi::sys::ARGS_IN_REGS != 0 && i < 4 {
+            return Ok([f.r10, f.r9, f.rsi, f.rdi][i]);
         }
         return read::<u64>(f.rdx.checked_add(8 * i as u64).ok_or(ACCESS_VIOLATION)?);
     }
@@ -117,7 +123,7 @@ fn arg(f: &InterruptFrame, i: usize) -> Result<u64, NtStatus> {
 
 fn dispatch(f: &mut InterruptFrame) -> NtStatus {
     let Some(p) = proc::current_process() else { return INVALID_SYSTEM_SERVICE };
-    let number = f.rax as u32 & !opos_winabi::sys::ARGS_IN_BLOCK;
+    let number = f.rax as u32 & !(opos_winabi::sys::ARGS_IN_BLOCK | opos_winabi::sys::ARGS_IN_REGS);
     // The calls that load a register context need the frame itself.
     if number == sys::NT_CONTINUE || number == sys::NT_RAISE_EXCEPTION {
         return context_service(number, f);

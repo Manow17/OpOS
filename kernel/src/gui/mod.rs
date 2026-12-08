@@ -14,9 +14,8 @@ pub mod wm;
 /// are answered with 0.
 pub fn thread_ending(t: &crate::sched::Thread) {
     let Some(u) = t.user.as_ref() else { return };
-    let q = u.queue.lock().take();
-    if let Some(q) = q {
+    if let Some(q) = u.queue.get() {
         wm::thread_ending(t.id);
-        queue::thread_ending(&q);
+        queue::thread_ending(q);
     }
 }

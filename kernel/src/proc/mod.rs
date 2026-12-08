@@ -133,8 +133,9 @@ pub struct UserThread {
     resume_waiters: WaitQueue,
     /// User APCs queued to the thread, oldest first (see [`apc`]).
     pub apcs: SpinLock<alloc::collections::VecDeque<apc::Apc>>,
-    /// The thread's message queue, once it uses the window manager.
-    pub queue: SpinLock<Option<Arc<crate::gui::queue::Queue>>>,
+    /// The thread's message queue, once it uses the window manager (set by
+    /// the thread itself, kept as long as the thread object).
+    pub queue: crate::sync::SetOnce<Arc<crate::gui::queue::Queue>>,
 }
 
 impl UserThread {
@@ -510,7 +511,7 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         suspend_count: AtomicU32::new(u32::from(!run)),
         resume_waiters: WaitQueue::new(),
         apcs: SpinLock::new(alloc::collections::VecDeque::new()),
-        queue: SpinLock::new(None),
+        queue: crate::sync::SetOnce::new(),
     };
     let index = p.thread_count();
     let Some(t) = sched::new_user_thread(&format!("{}#{}", p.name, index), USER_PRIORITY, user) else {

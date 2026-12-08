@@ -241,9 +241,13 @@ fn windows_apcs_and_suspension() -> TestResult {
 
 pub fn run_all() -> ! {
     RUNNING.store(true, Ordering::Relaxed);
-    kprintln!("OPOS-TEST-BEGIN count={}", TESTS.len());
+    // `opos.only=a+b` (OPOS_KTEST_ONLY=a,b in the harness) runs just the
+    // tests named, for working on one part.
+    let only = fwcfg::value("opos.only");
+    let chosen = |name: &str| only.is_none_or(|o| o.split('+').any(|x| x == name));
+    kprintln!("OPOS-TEST-BEGIN count={}", TESTS.iter().filter(|(n, _)| chosen(n)).count());
     let (mut pass, mut fail) = (0, 0);
-    for (name, test) in TESTS {
+    for (name, test) in TESTS.iter().filter(|(n, _)| chosen(n)) {
         let start = time::now_us();
         let result = test();
         let us = time::now_us().saturating_sub(start);

@@ -906,6 +906,11 @@ pub mod sys {
     /// `r8` holds their count (at most [`MAX_ARGS`]). ntdll always calls
     /// this way; the boot programs use the register-and-stack convention.
     pub const ARGS_IN_BLOCK: u32 = 0x8000_0000;
+    /// Set with [`ARGS_IN_BLOCK`]: the first four arguments are also in
+    /// `r10`, `r9`, `rsi` and `rdi`, so the kernel reads only the rest from
+    /// the block (each read of user memory costs about 70 ns under QEMU's
+    /// TCG, a register nothing).
+    pub const ARGS_IN_REGS: u32 = 0x4000_0000;
     /// Most arguments a service takes.
     pub const MAX_ARGS: usize = 16;
 

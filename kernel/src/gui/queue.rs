@@ -197,9 +197,10 @@ fn now() -> u64 {
     crate::arch::cpu::rdtsc()
 }
 
-/// Milliseconds since boot (GetTickCount's clock).
+/// Milliseconds since boot (GetTickCount's clock; at most 1 ms behind it,
+/// never ahead).
 pub fn ms_now() -> u32 {
-    crate::time::ticks_to_ms(now()) as u32
+    crate::time::ticks_to_ms_fast(now()) as u32
 }
 
 fn ms_to_ticks(ms: u64) -> u64 {
@@ -208,15 +209,21 @@ fn ms_to_ticks(ms: u64) -> u64 {
 
 /// The queue of the running user thread, made if it has none.
 pub fn current() -> Result<Arc<Queue>, NtStatus> {
-    let t = crate::sched::current();
-    let u = t.user.as_ref().ok_or(INVALID_PARAMETER)?;
-    let mut slot = u.queue.lock();
-    if let Some(q) = slot.as_ref() {
-        return Ok(q.clone());
-    }
-    let q = Arc::new(Queue {
-        tid: t.id,
-        pid: u.process.pid,
+    crate::sched::with_current(|t| {
+        let u = t.user.as_ref().ok_or(INVALID_PARAMETER)?;
+        if let Some(q) = u.queue.get() {
+            return Ok(q.clone());
+        }
+        let q = u.queue.get_or_set(|| new_queue(t.id, u.process.pid));
+        QUEUES.lock().insert(q.tid, q.clone());
+        Ok(q.clone())
+    })
+}
+
+fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
+    Arc::new(Queue {
+        tid,
+        pid,
         header: DCell::new(Header::new(0)),
         st: DCell::new(State {
             posted: VecDeque::new(),
@@ -235,16 +242,12 @@ pub fn current() -> Result<Arc<Queue>, NtStatus> {
             answered: false,
         }),
         alive: AtomicBool::new(true),
-    });
-    QUEUES.lock().insert(q.tid, q.clone());
-    *slot = Some(q.clone());
-    Ok(q)
+    })
 }
 
 /// The queue of the running thread if it has one.
 pub fn current_if_any() -> Option<Arc<Queue>> {
-    let t = crate::sched::current();
-    t.user.as_ref()?.queue.lock().clone()
+    crate::sched::with_current(|t| t.user.as_ref()?.queue.get().cloned())
 }
 
 /// The queue of thread `tid`, if it has one.

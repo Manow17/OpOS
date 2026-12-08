@@ -19,7 +19,7 @@
 use opos_dllmem as _;
 use opos_dllrt as _;
 use opos_winabi::gui;
-use opos_winabi::sys::ARGS_IN_BLOCK;
+use opos_winabi::sys::{ARGS_IN_BLOCK, ARGS_IN_REGS};
 
 /// Calls GUI service `number` with `args` (argument-block convention).
 ///
@@ -33,9 +33,13 @@ unsafe fn call(number: u32, args: &[usize]) -> i32 {
     unsafe {
         core::arch::asm!(
             "syscall",
-            inlateout("rax") u64::from(number | ARGS_IN_BLOCK) => status,
+            inlateout("rax") u64::from(number | ARGS_IN_BLOCK | ARGS_IN_REGS) => status,
             in("rdx") args.as_ptr(),
             in("r8") args.len(),
+            in("r10") args.first().copied().unwrap_or(0),
+            in("r9") args.get(1).copied().unwrap_or(0),
+            in("rsi") args.get(2).copied().unwrap_or(0),
+            in("rdi") args.get(3).copied().unwrap_or(0),
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack),
