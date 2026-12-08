@@ -278,6 +278,59 @@ static VOID CALLBACK count_timer(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIME
     InterlockedIncrement(&tcount);
 }
 
+static volatile LONG wcount;
+
+static VOID CALLBACK count_wait(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT w, TP_WAIT_RESULT r)
+{
+    (void)inst;
+    (void)ctx;
+    (void)w;
+    (void)r;
+    InterlockedIncrement(&wcount);
+}
+
+/* The first callback waits for `rearm_go`, sets its timer or wait again
+   twice (keeping what that returned) and runs on a while. */
+static HANDLE rearm_started, rearm_go, rearm_event;
+static volatile LONG rearm_count, rearm_first, rearm_second;
+
+static VOID CALLBACK rearm_timer(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t)
+{
+    (void)inst;
+    (void)ctx;
+    if (InterlockedIncrement(&rearm_count) == 1) {
+        SetEvent(rearm_started);
+        WaitForSingleObject(rearm_go, INFINITE);
+        FILETIME due = relative_ms(20);
+        rearm_first = SetThreadpoolTimerEx(t, &due, 0, 0);
+        rearm_second = SetThreadpoolTimerEx(t, &due, 0, 0);
+        Sleep(100);
+    }
+}
+
+static VOID CALLBACK rearm_wait(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT w, TP_WAIT_RESULT r)
+{
+    (void)inst;
+    (void)ctx;
+    (void)r;
+    if (InterlockedIncrement(&rearm_count) == 1) {
+        SetEvent(rearm_started);
+        WaitForSingleObject(rearm_go, INFINITE);
+        rearm_first = SetThreadpoolWaitEx(w, rearm_event, NULL, NULL);
+        rearm_second = SetThreadpoolWaitEx(w, rearm_event, NULL, NULL);
+        Sleep(100);
+    }
+}
+
+/* Lets the first callback go on once the main thread waits for it. */
+static DWORD WINAPI rearm_later(LPVOID arg)
+{
+    (void)arg;
+    Sleep(100);
+    SetEvent(rearm_go);
+    return 0;
+}
+
 /* Sorts `s` (a few letters) so that the order of calls does not matter. */
 static const char *sorted(char *s, LONG n)
 {
@@ -711,6 +764,86 @@ int main(void)
     WaitForThreadpoolTimerCallbacks(t, TRUE);
     CloseThreadpoolTimer(t);
     tcount = 0;
+
+    /* Waiting for a timer's or a wait's callbacks and cancelling the ones
+       not started also stops the timer or the wait. */
+    t = CreateThreadpoolTimer(count_timer, NULL, NULL);
+    due = relative_ms(200);
+    SetThreadpoolTimer(t, &due, 0, 0);
+    WaitForThreadpoolTimerCallbacks(t, TRUE);
+    set = IsThreadpoolTimerSet(t);
+    Sleep(400);
+    BOOL set_later = IsThreadpoolTimerSet(t);
+    printf("a one-shot timer, waited for cancelling: set %d; then fired %ld time(s), set %d\n", set, tcount, set_later);
+    due = relative_ms(200);
+    SetThreadpoolTimer(t, &due, 50, 0);
+    WaitForThreadpoolTimerCallbacks(t, TRUE);
+    set = IsThreadpoolTimerSet(t);
+    Sleep(400);
+    printf("a periodic timer, waited for cancelling: set %d; then fired %ld time(s)\n", set, tcount);
+    due = relative_ms(200);
+    SetThreadpoolTimer(t, &due, 0, 0);
+    WaitForThreadpoolTimerCallbacks(t, FALSE);
+    set = IsThreadpoolTimerSet(t);
+    LONG fired = tcount;
+    Sleep(400);
+    printf("a one-shot timer, waited for not cancelling: set %d, fired %ld; then fired %ld time(s)\n", set, fired, tcount);
+    WaitForThreadpoolTimerCallbacks(t, FALSE);
+    CloseThreadpoolTimer(t);
+    HANDLE wev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    pw = CreateThreadpoolWait(count_wait, NULL, NULL);
+    SetThreadpoolWait(pw, wev, NULL);
+    WaitForThreadpoolWaitCallbacks(pw, TRUE);
+    SetEvent(wev);
+    Sleep(200);
+    int still_set = WaitForSingleObject(wev, 0) == WAIT_OBJECT_0;
+    printf("a wait, waited for cancelling: callbacks after a signal %ld, the event still set: %s\n", wcount, yes(still_set));
+    WaitForThreadpoolWaitCallbacks(pw, TRUE);
+    CloseThreadpoolWait(pw);
+
+    /* Meanwhile the timer or the wait cannot be set again (by its own
+       callback here); without cancelling it can. */
+    rearm_started = CreateEventA(NULL, FALSE, FALSE, NULL);
+    rearm_go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    rearm_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    for (int cancel = 1; cancel >= 0; cancel--) {
+        rearm_count = 0;
+        rearm_first = rearm_second = -1;
+        ResetEvent(rearm_go);
+        t = CreateThreadpoolTimer(rearm_timer, NULL, NULL);
+        due = relative_ms(10);
+        SetThreadpoolTimer(t, &due, 0, 0);
+        WaitForSingleObject(rearm_started, INFINITE);
+        CloseHandle(CreateThread(NULL, 0, rearm_later, NULL, 0, NULL));
+        WaitForThreadpoolTimerCallbacks(t, cancel);
+        LONG at = rearm_count;
+        set = IsThreadpoolTimerSet(t);
+        Sleep(200);
+        printf("a timer set again by its callback, waited for %s: SetThreadpoolTimerEx said %ld then %ld; %ld callback(s) by the return, set %d; %ld in all\n", cancel ? "cancelling" : "not cancelling", rearm_first, rearm_second, at, set, rearm_count);
+        SetThreadpoolTimer(t, NULL, 0, 0);
+        WaitForThreadpoolTimerCallbacks(t, TRUE);
+        CloseThreadpoolTimer(t);
+    }
+    for (int cancel = 1; cancel >= 0; cancel--) {
+        rearm_count = 0;
+        rearm_first = rearm_second = -1;
+        ResetEvent(rearm_go);
+        ResetEvent(rearm_event);
+        pw = CreateThreadpoolWait(rearm_wait, NULL, NULL);
+        SetThreadpoolWait(pw, rearm_event, NULL);
+        SetEvent(rearm_event);
+        WaitForSingleObject(rearm_started, INFINITE);
+        CloseHandle(CreateThread(NULL, 0, rearm_later, NULL, 0, NULL));
+        WaitForThreadpoolWaitCallbacks(pw, cancel);
+        LONG at = rearm_count;
+        Sleep(100);
+        SetEvent(rearm_event);
+        Sleep(100);
+        printf("a wait set again by its callback, waited for %s: SetThreadpoolWaitEx said %ld then %ld; %ld callback(s) by the return, %ld after a signal\n", cancel ? "cancelling" : "not cancelling", rearm_first, rearm_second, at, rearm_count);
+        SetThreadpoolWait(pw, NULL, NULL);
+        WaitForThreadpoolWaitCallbacks(pw, TRUE);
+        CloseThreadpoolWait(pw);
+    }
     printf("done\n");
     return 0;
 }

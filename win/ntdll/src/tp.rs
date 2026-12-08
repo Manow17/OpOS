@@ -118,6 +118,10 @@ struct Object {
     /// running one (until it returns, associated or not), and the
     /// registration of a timer or a wait.
     refs: u32,
+    /// Waits for the callbacks of this timer or wait that cancel the ones
+    /// not started, under way: setting the timer or the wait does nothing
+    /// meanwhile.
+    cancelling: u32,
     /// Set and not stopped (a one-shot timer that fired stays set).
     timer_set: bool,
     /// In the timer list: due to fire.
@@ -925,6 +929,7 @@ unsafe fn new_object(kind: Kind, callback: usize, context: usize, env: usize, qu
             // to it.
             closed: kind == Kind::Simple,
             refs: u32::from(kind != Kind::Simple),
+            cancelling: 0,
             timer_set: false,
             timer_linked: false,
             due: 0,
@@ -1009,7 +1014,10 @@ pub unsafe extern "system" fn TpPostWork(work: usize) {
 }
 
 /// Waits for the callbacks of an object (all that are queued or running);
-/// those not started are cancelled first if `cancel`.
+/// those not started are cancelled first if `cancel`. Cancelling also
+/// stops a timer or a wait, which cannot be set again (by its running
+/// callback, say) until this returns: no callback can be queued meanwhile.
+/// A work object's callbacks submitted meanwhile are waited for.
 fn wait_callbacks(object: usize, cancel: u32) {
     let o = object as *mut Object;
     lock();
@@ -1017,10 +1025,22 @@ fn wait_callbacks(object: usize, cancel: u32) {
     // the lock is released.
     unsafe {
         (*o).refs += 1;
+        let stop = cancel != 0 && matches!((*o).kind, Kind::Timer | Kind::Wait);
+        if stop {
+            (*o).cancelling += 1;
+            if (*o).kind == Kind::Timer {
+                unset_timer(o);
+            } else {
+                unset_wait(o);
+            }
+        }
         if cancel != 0 {
             cancel_pending(o);
         }
         wait_idle(o);
+        if stop {
+            (*o).cancelling -= 1;
+        }
         unref(o, 1);
     }
     unlock();
@@ -1092,14 +1112,15 @@ pub unsafe extern "system" fn TpSimpleTryPost(callback: usize, context: usize, e
 /// Sets a timer to fire at `due` (negative: that long from now; a FILETIME
 /// otherwise) and then every `period_ms`, or stops it for a null `due`.
 /// Returns whether it was due to fire (a one-shot timer that fired is not,
-/// though it counts as set).
+/// though it counts as set). While a wait for its callbacks cancels them,
+/// the timer is not set.
 fn set_timer(timer: usize, due: *const i64, period_ms: u32) -> bool {
     let o = timer as *mut Object;
     lock();
     // SAFETY: the application's timer; `due` is null or a FILETIME.
     let was = unsafe {
         let was = (*o).timer_linked;
-        if due.is_null() {
+        if due.is_null() || (*o).cancelling > 0 {
             unset_timer(o);
         } else {
             (*o).due = absolute(due.read_unaligned(), now());
@@ -1142,7 +1163,8 @@ pub unsafe extern "system" fn TpIsTimerSet(timer: usize) -> u32 {
 
 /// Makes `wait` wait for `handle` (until `timeout`: negative relative to
 /// now, otherwise a FILETIME; null: forever) or, for no handle, stops it.
-/// Returns whether it was waiting.
+/// Returns whether it was waiting. While a wait for its callbacks cancels
+/// them, it does not start waiting.
 fn set_wait(wait: usize, handle: usize, timeout: *const i64) -> Result<bool, i32> {
     let o = wait as *mut Object;
     lock();
@@ -1150,7 +1172,7 @@ fn set_wait(wait: usize, handle: usize, timeout: *const i64) -> Result<bool, i32
     let r = unsafe {
         let was = (*o).wait_set;
         unset_wait(o);
-        if handle == 0 {
+        if handle == 0 || (*o).cancelling > 0 {
             Ok(was)
         } else {
             match wait_group_with_room() {
