@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-08 · **Version:** 0.1.0 · **Phase:** 4 (Windows base), complete
+**Last updated:** 2026-12-08 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: piece 1 of 15 (display foundation) done
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -11,9 +11,11 @@ partial or missing.
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
 execution policy allows scripts):
 
-1. **88 host unit tests.**
-   - 9 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
-     generated images back with an independent reader.
+1. **106 host unit tests.**
+   - 15 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
+     generated images back with an independent reader, and for the PNG
+     reader and writer of the GUI test (round trips, stored, fixed and
+     dynamic deflate blocks, checksums, damaged files).
    - 61 for the storage crate (GPT, OpFS, FAT). Among them:
      - a model-based random test that checks OpFS against an in-memory
        model;
@@ -27,7 +29,13 @@ execution policy allows scripts):
      kind of cell, random edits against a model, damaged files (which may
      not make the reader allocate more than the file holds), and hives
      exchanged with Windows through `RegLoadAppKey`.
-2. **94 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+   - 12 for the compositing library (`opos-gfx`): blending of every
+     channel value against a plain reference, the SSE2 code bit for bit
+     against the scalar code, regions against a pixel model, the coverage
+     of rounded corners against the exact area, and random scene edits for
+     which damage-limited composition must equal a full redraw and a
+     reference renderer.
+2. **98 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe and virtio-blk. The test flag
    goes in through QEMU fw_cfg, so the tests run on the same image that
@@ -70,6 +78,16 @@ execution policy allows scripts):
    writes seen by file reads at once and on the disk after a flush and
    when the last section goes, writes to the file seen by views, bytes
    past the end kept out of the file, shrinking refused).
+   Phase 5 added two: the frame clock (30 waits: frame numbers, start
+   times, a period of 16,666 µs, a deadline ending a wait for a frame far
+   ahead, an interrupted wait, no timer entries left behind), and the
+   compositor process owning the display (`opcomp.exe selftest`, checked
+   from both sides: the console stops drawing and gets the screen back,
+   every framebuffer pixel is compared with what was presented, including
+   rectangles clipped at the edges and an empty one, present statistics,
+   a second owner refused, bad handles, pointers, flags, classes, buffer
+   sizes, pitches and rectangle counts refused with NTSTATUS codes, the
+   kernel owning and releasing the display after the process).
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
    the emulated PS/2 keyboard, runs `run hello`, `cpus` and `stat`, measures
@@ -77,7 +95,23 @@ execution policy allows scripts):
    machine. It runs the Windows program `w32conin.exe` and types at it: a
    40,000-character console write, line and raw console reads, ReadFile,
    Ctrl+C to a handler thread and Ctrl+C with no handler.
-5. **Install, boot from disk, power cut.** The harness:
+5. **The desktop's screenshot test** (`cargo xtask guitest` runs it
+   alone). QEMU runs with a QMP socket; the shell starts `opcomp test`,
+   which owns the display and shows four scenes. For each the harness
+   takes a screenshot with QMP's `screendump` and compares it exactly
+   with the reference image in `desktop/tests/golden/` (`layers`: layers
+   with rounded corners, translucency, an image with alpha, a hidden
+   layer and one partly off the screen; `damage`: the same after ten
+   changes of every kind, each drawn by damage only; `animation`: the last
+   of 120 frames paced by the frame clock). The `damage` screen must equal
+   the same state drawn whole (`damage-full`) pixel for pixel; one
+   screenshot is also taken as QEMU's own PNG, which must read back as the
+   same pixels; after the compositor exits the console must have the
+   screen again. It reports frame times (OPOS-METRIC `gui_animation`,
+   `gui_full_frame`). Mutations were checked to fail it: presenting one
+   rectangle too few per batch gave 15,136 stale pixels (both checks
+   failed).
+6. **Install, boot from disk, power cut.** The harness:
    - installs OpOS on a blank NVMe disk with the shell's `install` command;
    - boots that disk alone, with no ISO, and runs a program from `C:`;
    - cuts the power while the shell's `stress` command is writing and
@@ -87,7 +121,7 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-6. **Windows C and C++ programs compared with Windows.** 65 programs in
+7. **Windows C and C++ programs compared with Windows.** 65 programs in
    `win/tests/c` (52 C, 13 C++), each built up to five ways (MSVC `/MT` and
    `/MD`, MSVC `/MD` with the older layout of the C++ exception tables
    (`/d2FH4-`, C++ programs only), MinGW-w64 with MSVCRT and with UCRT;
@@ -147,23 +181,32 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-08, after the review below; QEMU 11.1 on Windows 11):
-**all steps passed: 88/88 host tests, 96/96 kernel tests, the shell
-session, install / boot from disk / power-cut recovery (journal clean,
-fsck clean on the host and in OpOS, every synced file complete, registry
-kept), and 252/252 Windows C and C++ program builds (65 programs)
-identical to Windows. `opos-rtl`: 91/91 host tests and 4/4 locale tests
-(6 benchmark, probe and data-dump tests are ignored by default). 0
-compiler warnings.** The host was busy (a game and other programs): syscall round trip 603/597
-ns, OpFS write 59-71 and read 60-71 MiB/s, disk reads 729/1383/1253 MiB/s
-(NVMe, virtio-blk, SATA), boot 1960 ms, install 997 ms, boot from disk
-1462 ms, the 252 programs 81.0 s. That is host load, not the review's
-changes: the kernel tests of the tree before the review and of this one,
-run back to back, gave syscall 597/602 and 597/599 ns, OpFS write 31-39
-and 32-37 MiB/s, read 33-41 and 27-40 MiB/s (earlier the same day, on a
-quieter host, this kernel's system call took 336/328 ns). A second image section of a
-392 KiB DLL from a disk takes 17 us instead of 765 us, as it shares the
-first one's template.
+Last run (2026-12-08, Phase 5 piece 1, the display foundation; QEMU 11.1 on Windows 11):
+**all steps passed: 106/106 host tests, 98/98 kernel tests, the shell
+session, the desktop screenshot test (the `layers`, `damage` and
+`animation` scenes equal to their reference images, the damage-limited
+frame equal to the full redraw, QEMU's PNG equal to its PPM, the console
+back on the screen), install / boot from disk / power-cut recovery
+(journal clean, fsck clean on the host and in OpOS, every synced file
+complete, registry kept), and 252/252 Windows C and C++ program builds
+(65 programs) identical to Windows. `opos-rtl`: 91/91 host tests and 4/4
+locale tests (6 benchmark, probe and data-dump tests are ignored by
+default). 0 compiler warnings.** Frame times: the kernel's frame clock kept a period of
+16,666 µs and its waits woke 0.9 ms late on average (1.6 ms at most); the
+compositor's 120-frame animation ran at 60.0 fps with no tick missed,
+composing ~137 thousand damaged pixels per frame in 1.8 ms on average
+(2.2 ms at the 99th percentile, 2.8 ms at most) and presenting them in
+0.7 ms (1.4 ms at most); a whole 1280x800 frame of 6 layers (141 %
+overdraw) took 7.3 ms to compose (198 million layer pixels per second)
+and 4.6 ms to present. The host was partly busy: syscall round trip
+364/569 ns (quiet: ~322-340), OpFS write 46-58 and read 49-60 MiB/s,
+disk reads 967/1468/1566 MiB/s (NVMe, virtio-blk, SATA), boot 1969 ms,
+install 1144 ms, boot from disk 1500 ms, the 252 programs 76.0 s. A run
+earlier the same day on a busier host (syscall 599/632 ns) also passed
+everything, with the animation at 60.0 fps, compose 3.2 ms and present
+1.3 ms on average, and 13.3 / 12.1 ms for a whole frame; it counted one
+missed tick, which fell right after the scene's first full frame and
+before the measured ones, so the measurement now starts a tick later.
 
 ### Review of Phase 4
 
@@ -362,6 +405,9 @@ and has a regression test. The most serious:
 | Memory hog stopped (commit limit ~476 MiB of 512 MiB) | ~0.3 s from start to `STATUS_COMMITMENT_LIMIT` |
 | Windows C programs, 120 builds started one after another by the runner | ~21-23 s in OpOS, including each process start and its DLL loading |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
+| Frame clock (virtual 60 Hz vblank on the TSC) | period 16,666 µs; waits wake ~0.9-1.0 ms late on average, ~1.6-2 ms at most (QEMU's host timers on Windows, as above) |
+| Compositor animation, 1280x800, 120 frames (a 360x240 window moving, a glass panel fading, a progress bar growing: ~137 thousand damaged pixels per frame) | 60.0 fps with no tick missed; compose 1.8-3.2 ms and present 0.7-1.3 ms per frame on average, depending on host load |
+| A whole 1280x800 frame, 6 layers (141 % overdraw) | compose 7.3-13.3 ms (110-200 million layer pixels per second, one thread, SSE2); present (a CPU copy into the framebuffer) 4.6-12.1 ms |
 
 TCG emulation dominates these numbers; real hardware has not been
 measured.
@@ -418,7 +464,11 @@ measured.
 | Input | PS/2 keyboard (US layout, shift, caps, ctrl) and COM1 serial, merged into one input stream. | `keyboard_scancode_translation` and the shell session |
 | Kernel shell | `help`, `echo`, `version`, `cpus`, `threads`, `mem`, `uptime`, `sleep`, `stat`, `lat`, `ls`, `run` (also `run C:\path.exe`), `ps`, `kill`, `disks`, `vol`, `dir`, `type`, `fsck`, `sync`, `install`, `stress`, `verify`, `reg`, `clear`, `reboot`. While `run` runs a Windows program, what is typed goes to its console input. | shell session, install test |
 | ACPI | RSDP/XSDT, MADT (CPUs, IO-APICs, overrides), FADT (reset register, 8042 flag), MCFG. | `acpi_tables_valid`, `acpi_cpu_count_matches_harness` |
-| Console | Framebuffer text console with the project's own 5x8 font, mirrored to serial. | `glyph_rendering_matches_font` |
+| Console | Framebuffer text console with the project's own 5x8 font, mirrored to serial. Stops drawing while a compositor owns the display; clears the screen and continues when it is given back. | `glyph_rendering_matches_font`, `compositor_owns_and_presents_to_the_display`, GUI test |
+| Display device | The UEFI GOP framebuffer as a device that one process at a time owns: GUI system calls (numbers from 0x1000, as on Windows) through `win32u.dll`'s `OpOpenDisplay`, `OpQueryDisplay`, `OpWaitForFrame` and `OpPresentDisplay`. Any process may open the display to query its mode, statistics and frame clock; the owner presents up to 256 rectangles per call from its own memory, which the kernel clips to the screen and copies, row by row with user access checked, into the write-combining framebuffer (no process maps it). A second owner gets STATUS_SHARING_VIOLATION, a present without ownership STATUS_ACCESS_DENIED. When the owner's handle goes (closed, or its process ended: the handle table is freed however a process ends; the test covers a normal exit) the console gets the screen back. | `compositor_owns_and_presents_to_the_display` (with `opcomp.exe selftest`), GUI test |
+| Frame clock | A virtual 60 Hz vblank on the TSC: frame n begins at a fixed epoch plus n periods. `OpWaitForFrame` sleeps on the scheduler's deadline timer until the frame after a given one (or the next), and returns its number, start time and how many frames were skipped; a timeout or the process being killed ends the wait. Nothing ticks while nobody waits. | `frame_clock_paces_waiters`, GUI test (animation) |
+| Compositor | `opcomp.exe`, a user-mode program, with `opos-gfx` (`desktop/gfx`, no_std): layers (solid colour or image) with z-order, opacity, visibility and rounded corners (anti-aliased by coverage masks from 16x16 samples per pixel); premultiplied BGRA "source over" with exact rounding, SSE2 code identical to the scalar code bit for bit; damage tracked as regions of up to 32 disjoint rectangles; each damaged rectangle drawn from the topmost layer that covers it opaquely, so what opaque layers hide is not drawn; only damaged rectangles presented, one present per frame. | 12 `opos-gfx` host tests, GUI test |
+| GUI tests | QMP client in the harness, screenshots compared exactly with reference images, difference images on a mismatch, `OPOS_GUI_BLESS=1` to write references; the harness's own PNG reader and writer (zlib-compatible deflate). | GUI test, xtask host tests |
 | Build | One command, stable Rust, zero third-party crates. User programs and the system DLLs are linked with Rust's bundled `rust-lld`. | every run |
 
 ## Partial
@@ -452,7 +502,9 @@ measured.
 | C runtimes | Locales: no UTF-8 (`.utf8`) or double-byte locales, the locale is the same for every thread (`_configthreadlocale` only records what is asked), no LC_TIME names, best fit only for Latin letters, and a locale object is kept after `setlocale` moves on (programs may still read it), so a program that changes the locale endlessly grows. MSVC `/MT` programs carry the static UCRT, whose locale code builds its data from kernel32's NLS functions, which know English only. scanf: msvcrt's handling of a width that ends inside a `0x` prefix is reproduced only in part (`"05"` read with `%1i` takes the 5 on Windows); there is no `_cscanf` (no console functions). Math: no complex or Bessel functions and no floating-point environment (`fe*`, `_controlfp`, `_statusfp`...); `_matherr` behaviour not compared with MinGW, and where the UCRT passes `_matherr` garbage arguments OpOS passes the real ones. msvcrt's `printf` of a double whose exact value has 18 significant digits ending in 5 always rounds down, where msvcrt itself rounds about one in twenty of those up (the host tests skip them). `strtod` is correctly rounded in both DLLs, so OpOS's msvcrt differs from Windows's where that one is not (for example the smallest subnormal's halfway point). Transcendental functions agree with Windows within the UCRT's own error, which is one unit in the last place for most functions and more for some of the C99 ones (2 for `cbrt` and the inverse hyperbolic functions, 3-5 for `erf`/`erfc`, up to 8 for `tgamma` and 4 for `lgamma` on positive arguments, far more near their poles and zeros); where they differ, OpOS's result is nearly always the correctly rounded one. Under QEMU, statically linked code (MSVC `/MT`, MinGW's own math library) can give different NaN choices and `fma`/`fprem1` results from the real processor; math99.c checks those cases only where the calls reach the DLL. `div(x, 0)` ends the process through the DLL's panic handler (status 0xE0000002), where Windows's runtimes divide and raise STATUS_INTEGER_DIVIDE_BY_ZERO; not compared by a test. `rand_s` uses RDRAND and, on a processor without it, a generator that is not secure. msvcrt's `frexp` and `modf` rules are checked by the `opos-rtl` host tests only (MinGW's msvcrt builds link their own). `_isctype` and `_isctype_l` give 0 for values outside -1..255 (and for negative ones in the C locale), where Windows classifies the low byte in the locale's code page (the UCRT's `_isctype(0x161, 0x1FF)` is 0x182 in 1252). The UCRT's `_s` scanf functions end a scan with a bad format (an unknown conversion, a width of 0, a size prefix that does not fit the conversion, a `%[` without `]`) quietly, as the other functions do, where Windows reports an invalid parameter (by default the program ends). |
 | Build | `opos-rtl`'s host tests are not part of `cargo xtask test`; they run with `cargo test --release -p opos-rtl`. |
 | Kernel heap | Small-object pages are never returned to the frame allocator. Large allocations need contiguous memory. No per-CPU caches. |
-| Console | ASCII only. Scrolling reads back from video memory, which is slow on real GPUs. |
+| Console | ASCII only. Scrolling reads back from video memory, which is slow on real GPUs. What the kernel prints while a compositor owns the display does not appear on the screen (it still goes to serial). |
+| Display | Only the firmware framebuffer (GOP), in the mode the loader picked (1280x800 in QEMU); no mode setting, one display. BGRX and RGBX framebuffers only (other bitmask layouts are reported, and opcomp.exe refuses them). The frame clock is virtual: there is no real vblank, so on real hardware presents can tear (QEMU copies the framebuffer on its own schedule). Presenting copies with the CPU (a full 1280x800 frame took 4.6-12 ms in QEMU; not yet measured on a quiet host). Frame waits wake ~1-2 ms late in QEMU on Windows, as other timers do. Not measured on hardware. |
+| Compositor | Shows only its own test and demo scenes (`opcomp test`, `opcomp selftest`, `opcomp` for a ten-second animation): there are no windows, surfaces of other processes, cursor, input, text, shadows or blur yet (pieces 2-7 of the roadmap). Composition runs on one thread. Damage regions with more than 32 rectangles are merged into bounding boxes, which redraws a little more than needed. |
 | ACPI | Tables are only discovered. There is no AML interpreter, so no power-off, no ACPI device enumeration and no power management. |
 | Shell | A diagnostic tool inside the kernel, not the user-facing Terminal app. |
 | Volumes | Drive letters follow disk order and are not remembered. No mount manager, no removable media. At most 128 volumes are mounted from one disk, and partitions that overlap one already mounted are skipped. |
@@ -466,7 +518,7 @@ Everything else in the specification is not started. Planned phases are in
 | --- | --- | --- |
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as do `GetProcessTimes`, `GetThreadTimes` and `SetSystemTime`; `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
-| Desktop | Compositor, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), user32/gdi32 | 5 |
+| Desktop | Mouse and the raw input queue, windows and messages, window surfaces, input routing, text and fonts, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), user32/gdi32, virtio-gpu (pieces 2-15 of the roadmap; piece 1, the display foundation, is in Works) | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |
 | Networking | Ethernet drivers, TCP/IP stack, DNS, DHCP, Winsock | 6 |
 | Audio & input | HD Audio driver, mixer, Windows audio APIs, XInput | 7 |

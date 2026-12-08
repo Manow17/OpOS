@@ -61,7 +61,7 @@ const HELP: &[(&str, &str)] = &[
     ("stat [MS]", "measure CPU idle time over MS milliseconds (default 1000)"),
     ("lat", "measure thread wake-up latency"),
     ("ls", "list the boot programs (initrd)"),
-    ("run NAME [ARG]", "start a program and wait for it"),
+    ("run NAME [ARGS]", "start a program and wait for it (a Windows program gets ARGS on its command line)"),
     ("ps", "list processes"),
     ("kill PID", "terminate a process"),
     ("disks", "list disks and their partitions"),
@@ -454,14 +454,13 @@ fn verify(args: &str) {
 }
 
 fn run_program(args: &str) {
-    let mut parts = args.split_whitespace();
-    let Some(name) = parts.next() else {
-        kprintln!("usage: run NAME [ARG]");
+    let (name, rest) = args.split_once(' ').map_or((args, ""), |(n, r)| (n, r.trim()));
+    if name.is_empty() {
+        kprintln!("usage: run NAME [ARGUMENTS]");
         return;
-    };
-    let arg = parts.next().and_then(|a| a.parse::<u64>().ok()).unwrap_or(0);
+    }
     let name = if name.contains('.') { alloc::string::String::from(name) } else { alloc::format!("{name}.exe") };
-    match crate::proc::spawn(&name, arg) {
+    match crate::proc::spawn_args(&name, rest) {
         Ok(p) => {
             kprintln!("started {} as process {}", p.name, p.pid);
             // While it runs, what is typed is console input (Ctrl+C

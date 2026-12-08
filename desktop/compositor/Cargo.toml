@@ -1,0 +1,19 @@
+[package]
+name = "opos-compositor"
+description = "opcomp.exe: the desktop's compositor (composes layers into a back buffer and presents the damage to the display)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "opcomp"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+opos-gfx = { path = "../gfx" }
+opos-winabi = { path = "../../win/abi" }
+opos-dllrt = { path = "../../win/dllrt" }
+opos-dllmem = { path = "../../win/dllmem" }

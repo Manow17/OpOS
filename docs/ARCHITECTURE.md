@@ -1452,9 +1452,9 @@ tablet.
 * **QMP.** The harness talks to QEMU's machine interface (JSON over TCP on
   localhost) rather than the text monitor: each command's reply says
   when it has finished, so a screendump is complete when its reply
-  arrives. Input is injected with `input-send-event` (keys, relative
-  and absolute moves, buttons, wheel; `device` picks the PS/2 or a USB
-  device).
+  arrives. Input will be injected with `input-send-event` (keys,
+  relative and absolute moves, buttons, wheel; `device` picks the PS/2 or
+  a USB device), from piece 2 on.
 * **Screenshots.** `screendump` writes a PPM file of what the guest shows.
   The harness compares it with a reference image in
   `desktop/tests/golden/` (PNG, read and written by the harness's own
@@ -1464,9 +1464,12 @@ tablet.
   `OPOS_GUI_BLESS=1` writes new references, which are reviewed by eye
   before they are committed: they guard against regressions, while the
   host tests check the arithmetic against independent computations.
-* **Damage against a full redraw.** Every scene drawn by damage-limited
-  updates is followed by the same final state drawn whole, and the two
-  screenshots must be identical: stale pixels anywhere fail the test.
+* **Damage against a full redraw.** The scene reached by damage-limited
+  updates (`damage`: ten changes of every kind a layer has) is followed
+  by the same final state drawn whole (`damage-full`), and the two
+  screenshots must be identical: stale pixels anywhere on the real
+  framebuffer fail the test. The compositor also compares the two frames
+  in memory, and the host tests do the same for random edits.
 * **Frame times.** The compositor measures each frame: compose time,
   present time, how late after its tick the frame started, ticks missed.
   Animations are scripted per frame number (not per time), so their last
@@ -1515,7 +1518,8 @@ anyway.)
 ## Testing
 
 `cargo xtask test` first runs the host tests:
-- the image writers' tests;
+- the image writers' tests, and those of the PNG reader and writer the GUI
+  tests use (round trips, every kind of deflate block, damaged files);
 - the storage crate's tests. They include a model-based random test of
   OpFS, and a crash simulator: a disk that keeps any random subset of the
   writes since the last flush. OpOS has to recover from it at hundreds of
@@ -1525,6 +1529,11 @@ anyway.)
   must give errors without allocating more than the file holds), and hives
   exchanged with Windows through `RegLoadAppKey` (a private hive file in a
   temp folder; HKCU and HKLM are not touched).
+- the compositing library's tests (`opos-gfx`): every pixel operation
+  of the scalar code against a plain reference, the SSE2 code against the
+  scalar code bit for bit, regions against a pixel model, the coverage of
+  rounded corners, and random scene edits for which damage-limited
+  composition must equal a full redraw and a reference renderer.
 
 `cargo test --release -p opos-rtl` (not part of `cargo xtask test`) runs
 the Windows layer's algorithm tests on the host, many of them differential
@@ -1550,7 +1559,23 @@ Then it runs QEMU sessions on the release ISO:
    (win/samples) and types at it: a 40,000-character console write, a line
    read with echo, a raw-mode read, ReadFile, Ctrl+C to a handler on a new
    thread, and Ctrl+C with no handler.
-4. **Install, boot from disk, power cut.** The shell installs OpOS onto a
+4. **Desktop** (`xtask/src/gui.rs`, also alone with `cargo xtask
+   guitest`). QEMU runs with a QMP socket; the shell starts `opcomp test`,
+   which owns the display and shows its test scenes one at a time. For
+   each, the harness takes a screenshot with QMP's `screendump` and
+   compares it exactly with the reference image in `desktop/tests/golden/`
+   (on a mismatch the actual and a difference image go to `build/gui/`;
+   `OPOS_GUI_BLESS=1` writes the reference images instead, to be looked at
+   before they are committed). The `damage` scene, reached by ten
+   damage-limited updates, must equal the same state drawn whole
+   (`damage-full`) pixel for pixel; one screenshot is also taken as QEMU's
+   own PNG, which the harness's reader must read as the same pixels; after
+   the compositor exits, the console must have the screen again. The
+   `animation` scene paces 120 frames on the frame clock and reports
+   `OPOS-METRIC gui_animation` (frames per second, skipped frames, tick
+   lateness, compose and present times, damaged pixels per frame) and
+   `gui_full_frame` (one whole frame composed and presented).
+5. **Install, boot from disk, power cut.** The shell installs OpOS onto a
    blank NVMe disk. QEMU then boots that disk alone and runs a program from
    `C:`. While the shell's `stress` command writes files, the harness kills
    QEMU: a power cut. The host mounts a copy of the image with the same
@@ -1558,7 +1583,7 @@ Then it runs QEMU sessions on the release ISO:
    files. OpOS then boots again and checks the same with `verify`. A
    registry value flushed before the power cut must survive it, and one
    never flushed must survive a `reboot`.
-5. **Windows C programs** (`win/tests/c`, also alone with `cargo xtask
+6. **Windows C programs** (`win/tests/c`, also alone with `cargo xtask
    ctest`). Each program is compiled with every toolchain found on the host:
    MSVC `/MT` and `/MD` (Visual Studio 2022 Build Tools; C++ programs also
    `/MD /d2FH4-`, the older exception tables) and MinGW-w64 with the MSVCRT

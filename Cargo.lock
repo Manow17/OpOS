@@ -24,6 +24,16 @@ name = "opos-bootinfo"
 version = "0.1.0"
 
 [[package]]
+name = "opos-compositor"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gfx",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-crt"
 version = "0.1.0"
 dependencies = [
@@ -42,6 +52,10 @@ version = "0.1.0"
 dependencies = [
  "opos-winabi",
 ]
+
+[[package]]
+name = "opos-gfx"
+version = "0.1.0"
 
 [[package]]
 name = "opos-hive"
@@ -140,6 +154,15 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-win32u"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
  "opos-winabi",
 ]
 

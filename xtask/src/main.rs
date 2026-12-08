@@ -2,9 +2,11 @@
 
 mod ctests;
 mod fat;
+mod gui;
 mod image_check;
 mod initrd;
 mod iso;
+mod png;
 mod qemu;
 mod win32;
 
@@ -24,6 +26,8 @@ commands:
   test             host unit tests + boot the ISO in QEMU and run the kernel self-tests
   ctest            only the Windows C program comparison (built, run on Windows and in OpOS)
   ktest            only the kernel self-tests in QEMU
+  guitest          only the desktop's screenshot and frame-time tests in QEMU
+                   (OPOS_GUI_BLESS=1 writes new reference images)
   run [options]    boot the ISO in a QEMU window (serial log in this terminal)
       --smp N      number of CPUs (default 4)
       --mem MB     memory in MiB (default 512)
@@ -54,6 +58,7 @@ fn main() -> ExitCode {
         "test" => test().map(|_| ()),
         "ctest" => ctest(),
         "ktest" => ktest(),
+        "guitest" => guitest(),
         "run" => run(rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
@@ -101,6 +106,8 @@ struct Binaries {
 const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
 const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread"];
+/// The desktop's programs (Phase 5), packed into the initrd.
+const DESKTOP_PROGRAMS: &[&str] = &["opcomp"];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -112,6 +119,7 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-vcruntime1", "vcruntime140_1"),
     ("opos-user32", "user32"),
     ("opos-version", "version"),
+    ("opos-win32u", "win32u"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled
@@ -133,7 +141,8 @@ fn build() -> Result<Binaries, String> {
         }
     }
     step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
-    let mut packages = vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner"];
+    let mut packages =
+        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor"];
     for (package, _) in SYSTEM_DLLS {
         packages.extend(["--package", package]);
     }
@@ -149,7 +158,7 @@ fn build() -> Result<Binaries, String> {
     let t = root().join("target");
     let out = t.join(USER_TARGET).join("release");
     let mut programs: Vec<(String, PathBuf)> =
-        USER_PROGRAMS.iter().chain(WIN_SAMPLES).map(|p| (format!("{p}.exe"), out.join(format!("{p}.exe")))).collect();
+        USER_PROGRAMS.iter().chain(WIN_SAMPLES).chain(DESKTOP_PROGRAMS).map(|p| (format!("{p}.exe"), out.join(format!("{p}.exe")))).collect();
     programs.extend(SYSTEM_DLLS.iter().map(|(_, d)| (format!("{d}.dll"), out.join(format!("{d}.dll")))));
     Ok(Binaries {
         loader: t.join("x86_64-unknown-uefi/release/opos-boot.efi"),
@@ -218,7 +227,7 @@ fn ctest() -> Result<(), String> {
 }
 
 fn test() -> Result<(), String> {
-    step("Host unit tests (FAT, ISO and initrd writers)");
+    step("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer)");
     let status = cargo().args(["test", "--quiet", "--package", "xtask"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("host unit tests failed".into());
@@ -232,6 +241,11 @@ fn test() -> Result<(), String> {
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-hive"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("registry hive tests failed".into());
+    }
+    step("Desktop pixel tests on the host (regions, blending in scalar and SSE2, rounded corners, layers and damage)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-gfx"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("desktop pixel tests failed".into());
     }
 
     let bins = build()?;
@@ -257,6 +271,7 @@ fn test() -> Result<(), String> {
         cmdline: None,
         debug_exit: true,
         monitor_port: None,
+        qmp_port: None,
         vars: dir.join("boot-vars.fd"),
     })?;
     let mut s = qemu::Session::start(cmd, None, false)?;
@@ -290,6 +305,7 @@ fn test() -> Result<(), String> {
         cmdline: None,
         debug_exit: false,
         monitor_port: Some(port),
+        qmp_port: None,
         vars: dir.join("shell-vars.fd"),
     })?;
     let mut s = qemu::Session::start(cmd, Some(port), false)?;
@@ -302,12 +318,17 @@ fn test() -> Result<(), String> {
         format!("{e} (log: {}){qemu}", dir.join("shell-serial.log").display())
     })?;
 
-    // 4. Install to a disk, boot from it, cut the power while it writes,
+    // 4. The desktop: the compositor's scenes against reference images,
+    // frame times.
+    step("Desktop: compositor scenes compared with reference images (QMP screenshots), frame times");
+    report.push_str(&gui::run(&q, &iso, &dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS)?);
+
+    // 5. Install to a disk, boot from it, cut the power while it writes,
     // and check the recovery both on the host and in OpOS.
     step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
     install_and_crash(&q, &iso, &dir, &mut report)?;
 
-    // 5. C programs built with MSVC and MinGW: Windows's output and exit
+    // 6. C programs built with MSVC and MinGW: Windows's output and exit
     // codes against OpOS's.
     step("Windows C programs (MSVC /MT and /MD, MinGW MSVCRT and UCRT): run on Windows and in OpOS, compared");
     report.push_str(&ctests::run(&q, &iso, &dir, &runner, TEST_MEMORY_MB, TEST_CPUS)?);
@@ -333,6 +354,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         cmdline: Some(format!("opos.test opos.expect_cpus={TEST_CPUS} opos.expect_disks={}", disks.len())),
         debug_exit: true,
         monitor_port: None,
+        qmp_port: None,
         vars: dir.join("test-vars.fd"),
     })?;
     let mut s = qemu::Session::start(cmd, None, true)?;
@@ -367,6 +389,20 @@ fn ktest() -> Result<(), String> {
     let q = qemu::locate()?;
     let mut report = String::new();
     kernel_tests(&q, &iso, &out_dir(), &mut report)?;
+    print!("{report}");
+    Ok(())
+}
+
+/// The desktop's reference images.
+fn golden_dir() -> PathBuf {
+    root().join("desktop").join("tests").join("golden")
+}
+
+fn guitest() -> Result<(), String> {
+    let iso = make_iso()?;
+    let q = qemu::locate()?;
+    step("Desktop: compositor scenes compared with reference images (QMP screenshots), frame times");
+    let report = gui::run(&q, &iso, &out_dir(), &golden_dir(), TEST_MEMORY_MB, TEST_CPUS)?;
     print!("{report}");
     Ok(())
 }
@@ -505,6 +541,7 @@ fn session(q: &qemu::Qemu, iso: Option<&Path>, disk: &Path, vars: &Path) -> Resu
         cmdline: None,
         debug_exit: false,
         monitor_port: None,
+        qmp_port: None,
         vars: vars.to_path_buf(),
     })?;
     qemu::Session::start(cmd, None, false)
@@ -693,6 +730,7 @@ fn run(args: &[String]) -> Result<(), String> {
         cmdline,
         debug_exit: false,
         monitor_port: None,
+        qmp_port: None,
         vars: out_dir().join("run-vars.fd"),
     })?;
     step("Starting QEMU (close the window or press Ctrl+C to stop)");

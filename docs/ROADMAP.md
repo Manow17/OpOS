@@ -193,6 +193,7 @@ tests of Phase 4 are.
    pixel for pixel, on the real framebuffer; the kernel checks the
    presented pixels and the frame clock; frame-time figures
    (compose, present, tick lateness, missed ticks) are reported.
+   *(done)*
 2. **PS/2 mouse and the raw input queue.** The i8042's auxiliary port
    (IRQ 12) with the wheel extension; the kernel's raw input queue of
    timestamped keyboard (set 1 scan codes) and pointer events; the

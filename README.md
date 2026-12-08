@@ -5,7 +5,8 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 4 (Windows base) is complete.**
+> **Current state: Phase 4 (Windows base) is complete; Phase 5 (desktop)
+> has begun.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe
 > and virtio disks, its own journaling file system (OpFS) and FAT, and it
@@ -25,7 +26,13 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > access violations) and C++ exceptions (`try`/`catch`, destructors while
 > unwinding, `std::exception_ptr`, exceptions across threads and
 > `std::async`) in MSVC `/MT` and `/MD` and MinGW `-static` programs.
-> **Not yet:** GUI programs, a desktop, networking, sound.
+> The first piece of the desktop is there: a user-mode software compositor
+> (`opcomp.exe`) owns the firmware framebuffer, composes layers with
+> rounded corners, translucency and damage tracking, and paces its frames
+> on a 60 Hz frame clock; screenshots taken over QEMU's QMP are compared
+> with reference images.
+> **Not yet:** windows, a mouse, GUI programs, the desktop shell,
+> networking, sound.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.
@@ -99,8 +106,9 @@ Everything is driven by `cargo xtask`:
 | `cargo xtask` / `all` | build the ISO, then run every test |
 | `cargo xtask build` | compile the boot loader and kernel |
 | `cargo xtask iso` | write `build/opos.iso` (and `build/esp.img`) |
-| `cargo xtask test` | host tests (image writers, storage and crash tests, registry hives), kernel self-tests in QEMU, boot-time check, scripted shell session, install + power-cut test, Windows C program comparison |
+| `cargo xtask test` | host tests (image writers, PNG, storage and crash tests, registry hives, compositing), kernel self-tests in QEMU, boot-time check, scripted shell session, desktop screenshot and frame-time test, install + power-cut test, Windows C program comparison |
 | `cargo xtask ktest` | only the kernel self-tests |
+| `cargo xtask guitest` | only the desktop screenshot and frame-time test (`OPOS_GUI_BLESS=1` writes new reference images) |
 | `cargo xtask ctest` | only the Windows C program comparison |
 | `cargo xtask run [--smp N] [--mem MB] [--cmdline S] [--headless] [--disk F[:bus]] [--from-disk]` | boot in QEMU, optionally with disk images |
 
@@ -114,12 +122,13 @@ but booting from USB and on real hardware has **not been tested yet**.
 | --- | --- |
 | `boot/` | UEFI boot loader, including its own UEFI bindings |
 | `bootinfo/` | Boot protocol shared by the loader and kernel |
-| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2), `fs/` (volumes, files, installer), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
+| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
 | `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
-| `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, `user32`, `version`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime` for `vcruntime140`, `vcruntime1` for `vcruntime140_1`), the shared ABI (`abi`), what the system DLLs need from the compiler's side (`dllmem`, `dllrt`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
+| `desktop/` | The desktop: `gfx` (`opos-gfx`: regions, blending, rounded corners, layers and damage, tested on the host), `compositor` (`opcomp.exe`), `tests/golden` (reference screenshots) |
+| `win/` | The Windows layer: `ntdll`, `kernel32`, `advapi32`, `user32`, `win32u` (the GUI system calls), `version`, the C runtimes (`crt`, `msvcrt`, `ucrtbase`, `vcruntime` for `vcruntime140`, `vcruntime1` for `vcruntime140_1`), the shared ABI (`abi`), what the system DLLs need from the compiler's side (`dllmem`, `dllrt`) and host-tested algorithms (`rtl`), the C test runner, samples and the C test programs |
 | `user/` | User-mode runtime of the boot programs and the boot programs `hello`, `utest`, `crash`, `spin`, `ftest` |
-| `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU, checks disk images after power cuts, builds and compares the Windows C programs |
+| `xtask/` | Host build tool: compiles everything, writes the FAT16 ESP and ISO 9660 image, drives QEMU (also over QMP, for screenshots compared with reference images, with its own PNG reader and writer), checks disk images after power cuts, builds and compares the Windows C programs |
 | `docs/` | [Architecture](docs/ARCHITECTURE.md), [roadmap](docs/ROADMAP.md), screenshots |
 
 ## Rules the project follows

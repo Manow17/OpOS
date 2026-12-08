@@ -552,6 +552,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         cmdline: None,
         debug_exit: false,
         monitor_port: None,
+        qmp_port: None,
         vars: dir.join("ctest-vars.fd"),
     })?;
     let mut s = qemu::Session::start(cmd, None, false)?;

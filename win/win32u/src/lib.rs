@@ -1,0 +1,82 @@
+//! OpOS's win32u.dll: the user-mode side of the desktop's kernel services.
+//!
+//! On Windows, win32u.dll holds the `NtUser*` and `NtGdi*` system call
+//! stubs that user32 and gdi32 call; the service numbers are private to it.
+//! OpOS does the same with its GUI services (numbered from
+//! `opos_winabi::gui::BASE`). So far these are the display's, which the
+//! compositor (`opcomp.exe`) uses:
+//!
+//! * `OpOpenDisplay(out handle, flags, out info, info length)`
+//! * `OpQueryDisplay(handle, class, out, length, out length)`
+//! * `OpWaitForFrame(handle, after, out frame info, timeout)`
+//! * `OpPresentDisplay(handle, source, pitch, rects, count, frame)`
+//!
+//! Each returns an NTSTATUS; see `opos_winabi::gui` for the arguments.
+
+#![no_std]
+
+use opos_dllmem as _;
+use opos_dllrt as _;
+use opos_winabi::gui;
+use opos_winabi::sys::ARGS_IN_BLOCK;
+
+/// Calls GUI service `number` with `args` (argument-block convention).
+///
+/// # Safety
+/// The arguments must be valid for the service.
+#[inline]
+unsafe fn call(number: u32, args: &[usize]) -> i32 {
+    let status: u64;
+    // SAFETY: the kernel's documented entry; it only reads `args` and the
+    // memory the arguments describe. `syscall` clobbers rcx and r11.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") u64::from(number | ARGS_IN_BLOCK) => status,
+            in("rdx") args.as_ptr(),
+            in("r8") args.len(),
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    status as i32
+}
+
+/// The DLL entry point.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
+    1
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_OPEN_DISPLAY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpOpenDisplay(handle: *mut usize, flags: u32, info: *mut u8, info_len: u32) -> i32 {
+    // SAFETY: passed through to the kernel, which checks every pointer.
+    unsafe { call(gui::OP_OPEN_DISPLAY, &[handle as usize, flags as usize, info as usize, info_len as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_QUERY_DISPLAY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpQueryDisplay(handle: usize, class: u32, out: *mut u8, len: u32, out_len: *mut u32) -> i32 {
+    // SAFETY: as above.
+    unsafe { call(gui::OP_QUERY_DISPLAY, &[handle, class as usize, out as usize, len as usize, out_len as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_WAIT_FOR_FRAME`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpWaitForFrame(handle: usize, after: u64, info: *mut u8, timeout: *const i64) -> i32 {
+    // SAFETY: as above.
+    unsafe { call(gui::OP_WAIT_FOR_FRAME, &[handle, after as usize, info as usize, timeout as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_PRESENT_DISPLAY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpPresentDisplay(handle: usize, source: *const u8, pitch: usize, rects: *const i32, count: u32, frame: u64) -> i32 {
+    // SAFETY: as above.
+    unsafe { call(gui::OP_PRESENT_DISPLAY, &[handle, source as usize, pitch, rects as usize, count as usize, frame as usize]) }
+}

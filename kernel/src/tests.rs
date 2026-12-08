@@ -24,6 +24,7 @@ use opos_bootinfo::MemoryKind;
 type TestResult = Result<(), String>;
 
 mod asyncio;
+mod display;
 mod objects;
 mod sections;
 
@@ -160,6 +161,9 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("anonymous_pipes_quota_and_end", asyncio::anonymous_pipes_quota_and_end),
     ("named_pipes_messages_and_states", asyncio::named_pipes_messages_and_states),
     ("requests_done_only_when_written", asyncio::requests_done_only_when_written),
+    // Phase 5: desktop.
+    ("frame_clock_paces_waiters", display::frame_clock_paces_waiters),
+    ("compositor_owns_and_presents_to_the_display", display::compositor_owns_and_presents_to_the_display),
 ];
 
 /// spin.exe's thread, once it runs user code.

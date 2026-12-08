@@ -1,7 +1,9 @@
 //! Text console on the linear framebuffer.
 //!
-//! This is the boot/diagnostic console only. The desktop will get its own
-//! GPU-composited renderer in a later phase.
+//! This is the boot/diagnostic console only. While a compositor owns the
+//! display (`gui::display`), the console is *suspended*: it draws nothing
+//! (the log still reaches the serial port), and when the display is given
+//! back it clears the screen and starts again at the top.
 
 use crate::font;
 use crate::sync::SpinLock;
@@ -156,6 +158,7 @@ pub struct Console {
     col: usize,
     row: usize,
     fg: u32,
+    suspended: bool,
 }
 
 impl Console {
@@ -169,7 +172,7 @@ impl Console {
         };
         let cols = (surface.width.saturating_sub(2 * MARGIN) / (CELL_W * scale)).max(1);
         let rows = (surface.height.saturating_sub(2 * MARGIN) / (CELL_H * scale)).max(1);
-        let mut c = Self { surface, scale, cols, rows, col: 0, row: 0, fg: FG };
+        let mut c = Self { surface, scale, cols, rows, col: 0, row: 0, fg: FG, suspended: false };
         let (w, h) = (c.surface.width, c.surface.height);
         c.surface.fill_rect(0, 0, w, h, BG);
         c
@@ -211,6 +214,9 @@ impl Console {
 
 impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.suspended {
+            return Ok(());
+        }
         for c in s.chars() {
             self.put_char(c);
         }
@@ -250,9 +256,35 @@ pub fn switch_framebuffer(new_virt: Option<u64>, switch: impl FnOnce()) {
     }
 }
 
+/// Stops drawing on the framebuffer (a compositor owns it now).
+pub fn suspend() {
+    if let Some(c) = CONSOLE.lock().as_mut() {
+        c.suspended = true;
+    }
+}
+
+/// Draws again after [`suspend`]: clears the screen, cursor home.
+pub fn resume() {
+    if let Some(c) = CONSOLE.lock().as_mut() {
+        c.suspended = false;
+        let (w, h) = (c.surface.width, c.surface.height);
+        c.surface.fill_rect(0, 0, w, h, BG);
+        c.col = 0;
+        c.row = 0;
+    }
+}
+
+/// True while a compositor owns the screen.
+pub fn is_suspended() -> bool {
+    CONSOLE.lock().as_ref().is_some_and(|c| c.suspended)
+}
+
 /// Clears the screen and moves the cursor home.
 pub fn clear() {
     if let Some(c) = CONSOLE.lock().as_mut() {
+        if c.suspended {
+            return;
+        }
         let (w, h) = (c.surface.width, c.surface.height);
         c.surface.fill_rect(0, 0, w, h, BG);
         c.col = 0;
@@ -286,7 +318,11 @@ pub fn with_surface<R>(f: impl FnOnce(&mut Surface) -> R) -> Option<R> {
 }
 
 /// # Safety
-/// Panic path only.
+/// Panic path only. A panic message is drawn even over a compositor's
+/// picture.
 pub unsafe fn force_unlock() {
     unsafe { CONSOLE.force_unlock() };
+    if let Some(c) = CONSOLE.lock().as_mut() {
+        c.suspended = false;
+    }
 }

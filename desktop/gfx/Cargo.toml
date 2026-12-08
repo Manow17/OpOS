@@ -1,0 +1,10 @@
+[package]
+name = "opos-gfx"
+description = "The desktop's pixel algorithms: rectangles and regions, premultiplied blending, rounded corners, layers with damage tracking (no_std, tested on the host)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

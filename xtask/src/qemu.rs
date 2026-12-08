@@ -94,6 +94,8 @@ pub struct Machine {
     pub debug_exit: bool,
     /// Exposes the QEMU monitor on this localhost TCP port.
     pub monitor_port: Option<u16>,
+    /// Exposes QMP, QEMU's machine protocol, on this localhost TCP port.
+    pub qmp_port: Option<u16>,
     /// Writable copy of the firmware variable store.
     pub vars: PathBuf,
 }
@@ -134,6 +136,9 @@ impl Qemu {
                 c.args(["-monitor", "none"]);
             }
             None => {}
+        }
+        if let Some(port) = m.qmp_port {
+            c.arg("-qmp").arg(format!("tcp:127.0.0.1:{port},server=on,wait=off"));
         }
         if m.debug_exit {
             c.args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"]);
@@ -383,4 +388,81 @@ fn process_cpu_time(child: &Child) -> Option<Duration> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     Some(Duration::from_millis((utime + stime) * 10)) // assumes 100 Hz clock ticks
+}
+
+/// A QMP connection: JSON commands, one reply each (QEMU's machine protocol).
+pub struct Qmp {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Qmp {
+    /// Connects to QMP on `port` (retrying while QEMU starts) and leaves
+    /// capabilities negotiation, so commands can be sent.
+    pub fn connect(port: u16) -> Result<Qmp, String> {
+        let end = Instant::now() + Duration::from_secs(20);
+        let stream = loop {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() > end => return Err(format!("connecting to QMP: {e}")),
+                Err(_) => thread::sleep(Duration::from_millis(100)),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
+        let reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+        let mut q = Qmp { stream, reader };
+        let greeting = q.line()?;
+        if !greeting.contains("\"QMP\"") {
+            return Err(format!("unexpected QMP greeting {greeting:?}"));
+        }
+        q.execute("qmp_capabilities", "{}")?;
+        Ok(q)
+    }
+
+    fn line(&mut self) -> Result<String, String> {
+        let mut l = String::new();
+        match self.reader.read_line(&mut l) {
+            Ok(0) => Err("QMP connection closed".into()),
+            Ok(_) => Ok(l),
+            Err(e) => Err(format!("reading from QMP: {e}")),
+        }
+    }
+
+    /// Runs `command` with `arguments` (a JSON object) and waits for its
+    /// reply: the `return` line, or the error QEMU gives. Events are skipped.
+    pub fn execute(&mut self, command: &str, arguments: &str) -> Result<String, String> {
+        let msg = format!("{{\"execute\": \"{command}\", \"arguments\": {arguments}}}\n");
+        self.stream.write_all(msg.as_bytes()).map_err(|e| format!("writing to QMP: {e}"))?;
+        loop {
+            let l = self.line()?;
+            if l.contains("\"return\"") {
+                return Ok(l);
+            }
+            if l.contains("\"error\"") {
+                return Err(format!("QMP {command}: {}", l.trim()));
+            }
+        }
+    }
+
+    /// Saves what the guest shows to `path` (format "ppm" or "png"); the
+    /// file is complete when this returns.
+    pub fn screendump(&mut self, path: &Path, format: &str) -> Result<(), String> {
+        let p = json_string(&path.to_string_lossy().replace('\\', "/"));
+        self.execute("screendump", &format!("{{\"filename\": {p}, \"format\": \"{format}\"}}")).map(|_| ())
+    }
+}
+
+/// `s` as a JSON string literal.
+pub fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

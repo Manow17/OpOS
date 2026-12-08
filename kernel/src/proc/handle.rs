@@ -37,6 +37,8 @@ pub enum Object {
     Port(Arc<crate::io::PortHandle>),
     /// The null device (`NUL`): reads find the end, writes vanish.
     Null(Arc<crate::io::FileIo>),
+    /// The display device (gui::display).
+    Display(Arc<crate::gui::display::DisplayHandle>),
 }
 
 /// A free slot links to the next free one, so freeing never allocates. A

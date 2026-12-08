@@ -15,6 +15,7 @@ mod drivers;
 mod font;
 mod fs;
 mod fwcfg;
+mod gui;
 mod initrd;
 mod input;
 mod irq;
@@ -44,7 +45,7 @@ use core::sync::atomic::Ordering;
 use opos_bootinfo::BootInfo;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const PHASE: &str = "Phase 4: Windows base";
+pub const PHASE: &str = "Phase 5: desktop (in progress)";
 
 /// Entry point, jumped to by the OpOS UEFI loader (see `opos_bootinfo`).
 #[unsafe(no_mangle)]
@@ -109,6 +110,9 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         }
     };
     fwcfg::init();
+    if let Some(d) = gui::display::init() {
+        kok!("Display: {}x{}, frame clock {} Hz on the TSC", d.width, d.height, gui::display::REFRESH_HZ);
+    }
     match initrd::init(bd.initrd_phys, bd.initrd_size) {
         Ok(n) => kok!("Initrd: {} boot program(s), {} KiB", n, bd.initrd_size >> 10),
         Err(e) => kwarn!("Initrd: {}", e),

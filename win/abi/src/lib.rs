@@ -9,8 +9,122 @@
 //!   They match Windows exactly.
 //! * [`console`]: the console IOCTLs between kernel32 and the kernel.
 //! * [`dll`]: preferred bases of the system DLLs.
+//! * [`gui`]: the desktop's services (numbered from 0x1000, called through
+//!   win32u.dll) and their structures.
 
 #![no_std]
+
+/// The desktop's kernel services, numbered from [`gui::BASE`] in a table of
+/// their own (Windows numbers win32k's services from 0x1000 the same way).
+/// Only win32u.dll calls them, with the argument-block convention
+/// ([`sys::ARGS_IN_BLOCK`]).
+pub mod gui {
+    pub const BASE: u32 = 0x1000;
+    /// OpOpenDisplay(out handle*, flags ([`ACQUIRE`]), out [`DisplayInfo`]*
+    /// or 0, info length): opens the display. With ACQUIRE the caller's
+    /// process becomes its owner (only one process can be:
+    /// STATUS_SHARING_VIOLATION otherwise) and the kernel console stops
+    /// drawing until the owner's handle is closed. STATUS_NO_SUCH_DEVICE
+    /// without a framebuffer.
+    pub const OP_OPEN_DISPLAY: u32 = 0x1000;
+    /// OpQueryDisplay(handle, class ([`INFO`] or [`STATS`]), out, length,
+    /// out length* or 0).
+    pub const OP_QUERY_DISPLAY: u32 = 0x1001;
+    /// OpWaitForFrame(handle, after, out [`FrameInfo`]*, timeout* or 0):
+    /// returns once frame `after + 1` has begun (at once if it has).
+    /// `after` = u64::MAX waits for the next frame from now. The timeout
+    /// is an NT interval (negative: relative, in 100 ns units);
+    /// STATUS_TIMEOUT if it passes first.
+    pub const OP_WAIT_FOR_FRAME: u32 = 0x1002;
+    /// OpPresentDisplay(handle, source, pitch, rects*, count, frame):
+    /// copies each rectangle (a Windows RECT: left, top, right, bottom as
+    /// i32, clipped to the screen) of the source to the display. The
+    /// source is laid out like the screen: pixel (x, y) at `source + y *
+    /// pitch + 4 * x`, in the display's format. At most
+    /// [`MAX_PRESENT_RECTS`] rectangles; `frame` is the frame the content
+    /// was made for (a present after that frame ended counts as late).
+    /// The handle must have been opened with ACQUIRE (else
+    /// STATUS_ACCESS_DENIED).
+    pub const OP_PRESENT_DISPLAY: u32 = 0x1003;
+    /// One past the highest GUI service number.
+    pub const END: u32 = 0x1004;
+
+    /// OpOpenDisplay flag: become the display's owner.
+    pub const ACQUIRE: u32 = 1;
+    pub const MAX_PRESENT_RECTS: usize = 256;
+
+    /// OpQueryDisplay classes.
+    pub const INFO: u32 = 0;
+    pub const STATS: u32 = 1;
+
+    /// Pixel formats ([`DisplayInfo::format`]); pixels are 32 bits.
+    pub const FORMAT_BGRX: u32 = 0;
+    pub const FORMAT_RGBX: u32 = 1;
+    /// Channel positions given by the masks.
+    pub const FORMAT_MASKS: u32 = 2;
+
+    /// [`DisplayInfo::flags`]: some process owns the display.
+    pub const OWNED: u32 = 1;
+    /// [`DisplayInfo::flags`]: the handle queried is the owner's.
+    pub const OWNER: u32 = 2;
+
+    /// What OpOpenDisplay and OpQueryDisplay(INFO) return (64 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct DisplayInfo {
+        pub width: u32,
+        pub height: u32,
+        /// Pixels per row of the framebuffer.
+        pub stride: u32,
+        pub format: u32,
+        pub red_mask: u32,
+        pub green_mask: u32,
+        pub blue_mask: u32,
+        /// Frames per 1000 seconds (60000 for 60 Hz).
+        pub refresh_mhz: u32,
+        /// Length of a frame in performance-counter ticks.
+        pub frame_period: u64,
+        /// Performance-counter ticks per second.
+        pub frequency: u64,
+        /// The frame now under way.
+        pub frame: u64,
+        pub flags: u32,
+        pub reserved: u32,
+    }
+
+    /// What OpWaitForFrame returns (32 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct FrameInfo {
+        /// The frame now under way (at least `after + 1`).
+        pub frame: u64,
+        /// When it began (performance counter).
+        pub start: u64,
+        /// Frames that began and ended after `after` without the caller
+        /// seeing them.
+        pub skipped: u64,
+        /// The performance counter when the call returned.
+        pub now: u64,
+    }
+
+    /// What OpQueryDisplay(STATS) returns (64 bytes): counts since boot.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct DisplayStats {
+        pub presents: u64,
+        pub rects: u64,
+        /// Pixels copied (overlapping rectangles count twice).
+        pub pixels: u64,
+        /// Presents made after the frame they were for had ended.
+        pub late: u64,
+        pub frame_waits: u64,
+        /// Times the display was acquired.
+        pub acquisitions: u64,
+        /// Frame of the last present.
+        pub last_frame: u64,
+        pub reserved: u64,
+    }
+}
 
 /// System call numbers. Must match the stubs in `win/ntdll` and
 /// `user/src/lib.rs`, and the dispatcher in `kernel/src/syscall.rs`.
@@ -707,6 +821,7 @@ pub mod dll {
     pub const VCRUNTIME140_1: u64 = 0x7FFA_6000_0000;
     pub const USER32: u64 = 0x7FFA_7000_0000;
     pub const VERSION: u64 = 0x7FFA_8000_0000;
+    pub const WIN32U: u64 = 0x7FFA_9000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -719,6 +834,7 @@ pub mod dll {
         ("vcruntime140_1.dll", VCRUNTIME140_1),
         ("user32.dll", USER32),
         ("version.dll", VERSION),
+        ("win32u.dll", WIN32U),
     ];
 }
 

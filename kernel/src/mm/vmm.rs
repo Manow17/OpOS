@@ -294,6 +294,17 @@ pub fn kernel_sections() -> [(u64, u64); 3] {
     }
 }
 
+/// Kernel address of the framebuffer's write-combining mapping (0: none).
+static FRAMEBUFFER_VIRT: AtomicU64 = AtomicU64::new(0);
+
+/// Where the framebuffer is mapped in the kernel, if there is one.
+pub fn framebuffer_virt() -> Option<u64> {
+    match FRAMEBUFFER_VIRT.load(Ordering::Relaxed) {
+        0 => None,
+        v => Some(v),
+    }
+}
+
 /// Builds the kernel page tables, switches to them and moves the console to
 /// a write-combining framebuffer mapping.
 pub fn init(bd: &BootData) {
@@ -352,6 +363,7 @@ pub fn init(bd: &BootData) {
 
     KERNEL_PML4.store(pml4, Ordering::Relaxed);
     let fb_virt = bd.framebuffer.as_ref().map(|fb| map_mmio(fb.phys_base, fb.size, Cache::WriteCombining));
+    FRAMEBUFFER_VIRT.store(fb_virt.unwrap_or(0), Ordering::Relaxed);
     // SAFETY: the new tables map the running code, the stack, the direct
     // map and (via `fb_virt`) the framebuffer.
     console::switch_framebuffer(fb_virt, || unsafe { cpu::write_cr3(pml4) });
