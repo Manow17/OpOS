@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-11-16 · **Version:** 0.1.0 · **Phase:** 4 (Windows base), complete
+**Last updated:** 2026-12-08 · **Version:** 0.1.0 · **Phase:** 4 (Windows base), complete
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -27,7 +27,7 @@ execution policy allows scripts):
      kind of cell, random edits against a model, damaged files (which may
      not make the reader allocate more than the file holds), and hives
      exchanged with Windows through `RegLoadAppKey`.
-2. **91 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+2. **94 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe and virtio-blk. The test flag
    goes in through QEMU fw_cfg, so the tests run on the same image that
@@ -60,6 +60,16 @@ execution policy allows scripts):
    beyond the quota that waits while its data is read, peeking, reads of 0
    bytes, the end of the data, writes without a reader); and named pipes
    (states, messages, the quota, cancelling, disconnecting, instances).
+   Shared images and sections added three: two launches of a program from
+   a disk share one template (its frames, the file locked against
+   writing, freed with the processes, a replaced file read again), with
+   the time a second image section of a large DLL saves; memory sections
+   (one frame per page across address spaces, read-only and
+   copy-on-write views, the commit charge of SEC_COMMIT, SEC_RESERVE and
+   copy-on-write views); and file sections (pages read on first touch,
+   writes seen by file reads at once and on the disk after a flush and
+   when the last section goes, writes to the file seen by views, bytes
+   past the end kept out of the file, shrinking refused).
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
    the emulated PS/2 keyboard, runs `run hello`, `cpus` and `stat`, measures
@@ -77,8 +87,8 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-6. **Windows C and C++ programs compared with Windows.** 59 programs in
-   `win/tests/c` (49 C, 10 C++), each built up to five ways (MSVC `/MT` and
+6. **Windows C and C++ programs compared with Windows.** 61 programs in
+   `win/tests/c` (51 C, 10 C++), each built up to five ways (MSVC `/MT` and
    `/MD`, MSVC `/MD` with the older layout of the C++ exception tables
    (`/d2FH4-`, C++ programs only), MinGW-w64 with MSVCRT and with UCRT;
    seh.c, unwind.c and faults.c only with MSVC, as MinGW's C compiler has no
@@ -90,7 +100,7 @@ execution policy allows scripts):
    cxxmsvcp.cpp only with `/MD`; locale.c with `/MD` and MinGW, as a
    static runtime has its own locale code; a program may carry an `.rc`
    file, compiled with rc.exe or windres), run on the Windows host and in
-   OpOS; stdout, stderr and exit code must match byte for byte (234
+   OpOS; stdout, stderr and exit code must match byte for byte (242
    comparisons). `OPOS_CTEST_ONLY=name,name cargo xtask ctest` runs just
    the programs named. They
    cover: argv splitting and the command line, printf, the scanf family
@@ -103,7 +113,12 @@ execution policy allows scripts):
    FindFirstFile, file attributes and file pointers, standard input from a
    file and from a pipe, stdio edge cases of both runtimes, pipes and child
    processes, named pipes in one process and between a parent and a child
-   (states, messages, quotas, transactions, `CallNamedPipe`), overlapped
+   (states, messages, quotas, transactions, `CallNamedPipe`), shared
+   memory (views, names, handle access, protections, SEC_RESERVE,
+   copy-on-write, a child process sharing memory by name and by an
+   inherited handle) and files mapped into memory (coherence with
+   `ReadFile` and `WriteFile`, flushing, sizes, copy-on-write, the file
+   handle's access, deleting and share access while mapped), overlapped
    reads and writes on files and pipes with waits on file handles,
    completion ports served by several threads, completion routines,
    cancelling I/O, standard handles and handle values, synchronisation objects
@@ -131,21 +146,22 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-11-16, QEMU 11.1 on Windows 11): **all steps passed: 88/88
-host tests, 91/91 kernel tests, the shell session, install / boot from disk
+Last run (2026-12-08, QEMU 11.1 on Windows 11): **all steps passed: 88/88
+host tests, 94/94 kernel tests, the shell session, install / boot from disk
 / power-cut recovery (journal clean, fsck clean on the host and in OpOS,
-every synced file complete, registry kept), and 234/234 Windows C and C++
-program builds (59 programs) identical to Windows. `opos-rtl`: 85/85 host
+every synced file complete, registry kept), and 242/242 Windows C and C++
+program builds (61 programs) identical to Windows. `opos-rtl`: 85/85 host
 tests and 4/4 locale tests (6 benchmark, probe and data-dump tests are
-ignored by default). 0 compiler warnings.** The host was nearly quiet (a
-small game running): syscall round trip 324/328 ns, OpFS write 55-71 and
-read 54-72 MiB/s, disk reads 1360/2717/2081 MiB/s (NVMe, virtio-blk,
-SATA), boot 1931 ms, install 1092 ms, boot from disk 1513 ms, the 234
-programs 43.0 s. System calls and file I/O are at the figures of the
-quiet Phase 4 runs before (325/330 ns, 59-73 and 58-74 MiB/s); install
-takes 0.1 s longer because the initrd grew from 1088 to 1432 KiB
-(user32.dll, version.dll and larger C runtimes; the install code is
-unchanged).
+ignored by default). 0 compiler warnings.** The host was busy (a game
+using about one and a half cores): syscall round trip 337/344 ns, OpFS
+write 47-59 and read 48-59 MiB/s, disk reads 1230/2147/2409 MiB/s (NVMe,
+virtio-blk, SATA), boot 1993 ms, install 1055 ms, boot from disk 1551 ms,
+the 242 programs 43.8 s. That is host load, not the new file paths (file
+reads and writes now look for mapped pages): the kernel tests of the tree
+before sections and of this one, run back to back, gave OpFS write 57-69
+and 61-72 MiB/s, read 61-73 and 65-78 MiB/s, syscall 344/345 and 323/335
+ns. A second image section of a 392 KiB DLL from a disk takes 18 us
+instead of 751 us, as it shares the first one's template.
 
 ### Review of Phase 4
 
@@ -296,6 +312,7 @@ and has a regression test. The most serious:
 | User-mode system call round trip (`NtGetCurrentProcessorNumber`) | ~0.33 µs |
 | Thread wake-up latency (semaphore, IPI path) | ~5-6 µs same CPU, ~16-21 µs cross-CPU on average |
 | Token ring, 8 threads, 16,000 hand-offs | ~2.2 µs per hand-off |
+| Image section of a 392 KiB DLL on an OpFS disk: first, then while the first is alive | ~0.74 ms (laid out from the file) / ~0.02 ms (the template is shared) |
 | Memory hog stopped (commit limit ~476 MiB of 512 MiB) | ~0.3 s from start to `STATUS_COMMITMENT_LIMIT` |
 | Windows C programs, 120 builds started one after another by the runner | ~21-23 s in OpOS, including each process start and its DLL loading |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
@@ -325,13 +342,14 @@ measured.
 | Volumes | OpFS and FAT volumes mounted at boot; drive letters with the boot disk's OpFS as `C:`; EFI system partitions without a letter; remount. | `volumes_partition_format_mount`, `parallel_file_stress_and_remount`, install test |
 | File system calls (NT semantics) | `NtCreateFile`, `NtReadFile`, `NtWriteFile`, `NtQueryInformationFile`, `NtSetInformationFile`, `NtQueryDirectoryFile`, `NtFlushBuffersFile`. NT paths and relative opens, the six dispositions, share access, delete-pending and delete-on-close, rename (with replace), append-only handles, read-only files, DOS wildcards, information classes 4-9, 14, 16-18, 34, 35 (query) and 4, 10, 13, 14, 19, 20, 64, 65 (set). | ftest (12 groups) on OpFS and FAT |
 | Installing and booting from disk | `install diskN yes` writes a GPT, a FAT32 EFI system partition with the boot files and an OpFS volume with the programs; the firmware boots the disk; the kernel makes that disk's OpFS `C:`. | install test |
-| Executable images | PE32+ executables and DLLs (x64) from the initrd or from a disk, laid out into copy-on-write page templates, relocated when they cannot go at their preferred base (also images without a relocation table, unless RELOCS_STRIPPED). Initrd images are shared by every process. Malformed images are rejected. A disk image's file cannot be written while it runs. | `user_hello_runs`, `image_pages_shared_between_processes`, `malformed_images_rejected`, `programs_run_from_disk`, `disk_program_released_while_volume_busy`, loader.c |
+| Executable images | PE32+ executables and DLLs (x64) from the initrd or from a disk, laid out into copy-on-write page templates, relocated when they cannot go at their preferred base (also images without a relocation table, unless RELOCS_STRIPPED). Every process that runs a program or loads a DLL shares its template: initrd images for the kernel's lifetime, disk images while any process or section uses them. Malformed images are rejected. A disk image's file cannot be written while it runs; once nothing uses it, it can be replaced and the next start reads the new file. | `user_hello_runs`, `image_pages_shared_between_processes`, `malformed_images_rejected`, `programs_run_from_disk`, `disk_program_released_while_volume_busy`, `disk_images_shared_between_processes`, loader.c |
 | Processes and threads | Isolated address spaces, ring 3 through `syscall`/`sysret`, TEB at `gs:[0x30]` and PEB as on Windows, per-thread FPU/SSE/AVX state starting clean, exit codes, termination of processes and threads from inside or outside. Everything a process owned is freed when it exits, including its open files. | `address_spaces_are_isolated`, `user_memory_released_on_exit`, `exited_processes_are_freed`, `kill_before_first_run_is_not_lost`, `kill_reaches_waiting_threads`, `exit_status_never_still_active`, utest |
 | Virtual memory (NT semantics) | Reserve (64 KiB granularity), commit, decommit, release and protect; demand paging; `PAGE_NOACCESS`; stacks that grow on demand with a guard page; a commit limit (`STATUS_COMMITMENT_LIMIT`). | utest, `memory_exhaustion_kills_only_the_process` |
-| System calls | 85 services with NT semantics and NTSTATUS results: processes and threads (create, suspended start, terminate, query), handles (close, duplicate across processes, flags), virtual memory, image sections and views, events, mutants, semaphores, timers, waits (single, multiple, signal-and-wait, thread alerts), files, volumes, devices, anonymous and named pipes, I/O completion ports, cancelling I/O, registry keys, system information and time, `NtContinue`/`NtRaiseException`. Every user pointer is checked and copied with SMAP enforced. | utest, ftest, the kernel object tests, the C programs |
+| Shared memory and mapped files | Sections of memory (SEC_COMMIT, SEC_RESERVE committed through a view) and of files, named in `\BaseNamedObjects` (`Local\`; `Global\` is a separate name) or unnamed, shared between processes by name, by inherited and by duplicated handles; views with an offset, a size, a protection and a requested address; handle access and section protection limit the views as on Windows; copy-on-write views; `VirtualQuery` reports MEM_MAPPED views and SEC_RESERVE pages; `VirtualProtect` and `VirtualAlloc(MEM_COMMIT)` inside views. A file's mappings, `ReadFile` and `WriteFile` see each other's bytes at once; what views write reaches the file on `FlushViewOfFile`, `UnmapViewOfFile` and when the last mapping goes; a read-write mapping larger than the file extends it, a mapped file cannot shrink, the mapping keeps the file open with its share access. kernel32's `CreateFileMapping`, `OpenFileMapping`, `MapViewOfFile(Ex)`, `UnmapViewOfFile`, `FlushViewOfFile` with Windows's error codes. Memory sections and file pages are charged against the commit limit. | `memory_sections_shared_and_charged`, `file_sections_coherent_with_file_io`, shmem.c, filemap.c |
+| System calls | 89 services with NT semantics and NTSTATUS results: processes and threads (create, suspended start, terminate, query), handles (close, duplicate across processes, flags), virtual memory, image, memory and file sections and their views (also flushing them), events, mutants, semaphores, timers, waits (single, multiple, signal-and-wait, thread alerts), files, volumes, devices, anonymous and named pipes, I/O completion ports, cancelling I/O, registry keys, system information and time, `NtContinue`/`NtRaiseException`. Every user pointer is checked and copied with SMAP enforced. | utest, ftest, the kernel object tests, the C programs |
 | Handles and objects | NT-style handle tables (multiples of 4, pseudo-handles -1 and -2, the two low tag bits ignored) for processes, threads, events, mutants, semaphores, timers, files, devices, consoles, pipes, completion ports, sections and registry keys; inheritance and protection from closing; `NtDuplicateObject` between processes. | utest, ftest, sync.c, handletags.c, edges.c |
 | User faults | Access violations, NX and W^X violations, privileged and illegal instructions, divide by zero, breakpoints, stack overflow, compatibility-mode attempts and memory exhaustion end only the faulting process, with the NTSTATUS Windows uses, when no handler takes them (next rows; boot programs, which have no ntdll, always end). | `user_faults_kill_only_their_process` (15 kinds), `memory_exhaustion_kills_only_the_process` |
-| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 59 C and C++ programs, 234 builds |
+| Windows programs | Unmodified console `.exe` files built with MSVC (`/MT`, `/MD`) and MinGW-w64 (MSVCRT, UCRT) run and print byte for byte what they print on Windows, with the same exit code. | 61 C and C++ programs, 242 builds |
 | Software exceptions | `RaiseException` and `RtlRaiseException` with vectored exception handlers and vectored continue handlers (first/last order, a handler that continues ends the search, removing, also from inside a handler, raising inside a handler, other threads) and the top-level filter (`SetUnhandledExceptionFilter`). Handlers see the record and context as on Windows: only EXCEPTION_NONCONTINUABLE of the flags kept, EXCEPTION_SOFTWARE_ORIGINATE added, at most 15 arguments, the raiser's address and registers. Continuing resumes the raiser with its registers intact; continue handlers also run after the filter continues; an exception nothing takes ends the process with its code. | raise.c |
 | `__try`/`__except` filters | After the vectored handlers, the frame search walks the stack from the raiser outwards and calls each function's language handler with a DISPATCHER_CONTEXT, before the top-level filter. ntdll's `__C_specific_handler` (exported by msvcrt, ucrtbase and vcruntime140 as forwarders) runs the `__except` filters around the frame's pc, innermost first: in nested `__try` blocks of one function, across functions, through frames without handlers, 41 levels of recursion, on other threads. Filters see the exception's record and context, reach their function's variables through the establisher frame, and may fix something and continue (EXCEPTION_CONTINUE_EXECUTION: continue handlers run, registers kept) or pass the exception on (EXCEPTION_CONTINUE_SEARCH); `__try` blocks that have ended are not asked, a filter's own `__try` takes an exception the filter raises. A filter continuing a noncontinuable exception gets STATUS_NONCONTINUABLE_EXCEPTION raised, which goes through the handlers again, as on Windows. The same holds with Microsoft's own `__C_specific_handler` linked into `/MT` programs. A filter that answers EXCEPTION_EXECUTE_HANDLER unwinds to its `__except` block (next row). | seh.c |
 | Unwinding | `RtlUnwindEx`, `RtlUnwind`, `RtlRestoreContext` and `_local_unwind` in ntdll (kernel32, msvcrt, ucrtbase and vcruntime140 forward to them): the frames from the caller to the target frame are undone, each frame's unwind handler gets a DISPATCHER_CONTEXT (TargetIp, history table, ScopeIndex) and the record marked EXCEPTION_UNWINDING (EXCEPTION_TARGET_UNWIND at the target, EXCEPTION_EXIT_UNWIND for a null target), then the target frame resumes at the target address with RAX set and its registers intact. So an `__except` block runs after `GetExceptionCode()`/`GetExceptionInformation()` in its filter, with the stack unwound (100 levels of recursion, 2000 exceptions in a row, other threads); `__finally` blocks run on a normal exit, with `__leave`, on `return`, `goto`, `break` and `continue` (through `_local_unwind`), and while an exception unwinds, innermost first, with `AbnormalTermination()` as on Windows, across functions and several to a function; a `__try` inside a `__finally` takes its own exception; an exception nothing takes unwinds the frames (their `__finally` blocks run after the top-level filter) before the process ends with its code. The same holds with Microsoft's own `__C_specific_handler` in `/MT` programs (it calls kernel32's `RtlUnwindEx`). `setjmp`/`longjmp` work with all four toolchains: values (0 becomes 1), registers kept in callee-saved registers, the stack and the SSE control register, out of 1000 levels of recursion, to an outer one of two buffers; with MSVC `longjmp` unwinds, running `__finally` blocks in between. | unwind.c, longjmp.c |
@@ -370,9 +388,10 @@ measured.
 | FAT | No journal: a crash can lose or leak clusters. Volumes that need more than 64 MiB of allocation table in memory (more than 16 million clusters) are not mounted, and all FAT volumes together keep at most an eighth of RAM for their tables. FileInternalInformation changes when a file is renamed (as with Windows' FAT driver). |
 | File system calls | All I/O is synchronous: completion routines (APCs) are refused, and there are no I/O completion ports, oplocks, byte-range locks, change notifications, extended attributes or security descriptors. FileBothDirectoryInformation reports no 8.3 short names. Programs see `\??\X:` paths only (no `\Device\` or volume GUID paths). A rename whose target is given relative to a RootDirectory handle still finds that handle's directory by its path (opens find it by identity). |
 | System calls | The services have OpOS's own numbers (programs reach them through ntdll, as on Windows). Only the calling process can be the target of the memory and section calls. APCs and suspension work for threads of the calling process only (the target of `NtQueueApcThread` and `NtSuspendThread` is a thread handle of this process; `NtResumeThread` also starts the thread of a child created suspended). `GetThreadContext` and `SetThreadContext` fail with ERROR_CALL_NOT_IMPLEMENTED. `NtQuerySystemInformation` answers classes 0, 1, 3 and 35 only (no process list); `NtSetInformationProcess` and `NtSetInformationThread` know only the classes ntdll and kernel32 use. |
-| Executable images and DLLs | Images from a disk are laid out again for each `NtCreateSection`, so two processes running the same program or DLL from a disk do not share its pages (initrd images are shared). `LOAD_LIBRARY_AS_DATAFILE` copies the file into memory (no file-backed sections yet), and a system DLL that is not loaded cannot be opened as a data file. A 32-bit DLL cannot be loaded with `LOAD_LIBRARY_AS_IMAGE_RESOURCE` (the kernel makes x64 image sections only; as a data file it works). |
+| Executable images and DLLs | A disk image's template is read whole when the first process or section needs it (pages are not read on demand, and it is not kept once unused: the next start reads the file again). `LOAD_LIBRARY_AS_DATAFILE` copies the file into memory rather than mapping it, and a system DLL that is not loaded cannot be opened as a data file. A 32-bit DLL cannot be loaded with `LOAD_LIBRARY_AS_IMAGE_RESOURCE` (the kernel makes x64 image sections only; as a data file it works). |
 | Resources | No `.mui` files: a neutral language query tries US English, then English, then the first language (Windows tries the user's UI language list, which differs between machines). 16-bit (ANSI) version resources are not read. `UpdateResource`, `VerLanguageName`, `VerFindFile` and `VerInstallFile` do not exist. Where Windows crashes (NULL buffers, negative `LoadString` sizes) OpOS returns a failure. user32 has only `LoadString`. |
-| Virtual memory | No page file: the commit limit is the RAM not held by the kernel, minus the kernel reserve. Kernel memory used after a commit can still make a committed page fail on first touch (the process then ends with `STATUS_NO_MEMORY`; the kernel is protected by its reserve). Only image sections: no shared memory or memory-mapped data files. Per-page state takes one byte of kernel memory per reserved page, so a process can reserve at most 64 GiB. |
+| Virtual memory | No page file: the commit limit is the RAM not held by the kernel, minus the kernel reserve. Kernel memory used after a commit can still make a committed page fail on first touch (the process then ends with `STATUS_NO_MEMORY`; the kernel is protected by its reserve). Per-page state takes one byte of kernel memory per reserved page, so a process can reserve at most 64 GiB. |
+| Shared memory and mapped files | Section pages are never paged out: they stay in RAM while the section lives, and a file's pages are charged against the commit limit as they are read (Windows charges file pages to nobody), so a process can only touch as much of a mapped file as fits in memory; a page that no longer fits ends it with `STATUS_NO_MEMORY`. There is no lazy writer: what views write reaches the file on a flush, an unmap or when the file's last mapping goes (Windows also writes it back within seconds), so a power cut loses what was not flushed. A section page takes 9 bytes of kernel memory. Views can be mapped, unmapped and flushed in the calling process only. A file may shrink as soon as its last mapping goes (Windows may still refuse for a while, as its cache keeps the section). Not there: `NtExtendSection`, `NtQuerySection`, `NtAreMappedFilesTheSame`, `GetMappedFileName`, large pages, SEC_NOCACHE and SEC_WRITECOMBINE (refused), placeholders (`MapViewOfFile3`, `VirtualAlloc2`), `CreateFileMapping2` and the `FromApp` functions, security descriptors on sections. |
 | Limits | 1,024 processes, 1,024 threads per process and 16,384 handles per process at a time. |
 | Output | Boot programs print through a debug system call that goes to the kernel log (at most 32 lines of 240 characters per call); Windows programs use the console. The serial port is written by polling with interrupts off. |
 | Process start | `SetConsoleCtrlHandler(NULL, TRUE)` is not passed on to children. |
@@ -399,7 +418,7 @@ Everything else in the specification is not started. Planned phases are in
 | Area | Items | Planned phase |
 | --- | --- | --- |
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. Single-step traps (the trap flag) and the x87/SSE floating-point exceptions are delivered but not tested. An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as do `GetProcessTimes`, `GetThreadTimes` and `SetSystemTime`; `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
-| Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, shared memory and file mappings, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
+| Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
 | Desktop | Compositor, window manager, dark glass theme, dock, launcher, snap tiling, notifications, USB (xHCI, HID, mass storage), user32/gdi32 | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |
 | Networking | Ethernet drivers, TCP/IP stack, DNS, DHCP, Winsock | 6 |

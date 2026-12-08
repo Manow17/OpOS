@@ -149,10 +149,14 @@ moved unless it is marked RELOCS_STRIPPED). Processes map the template's
 frames read-only. A write to a writable page (`.data`) copies it first, so
 all instances share code and read-only data. Templates of initrd images
 (boot programs and system DLLs) are cached by name and base for the
-kernel's lifetime. An image read from a disk keeps its file open without
-write sharing while a template of it exists, so a running program's files
-cannot be overwritten, as on Windows; such templates are built per
-`NtCreateSection` and not yet shared between processes. A file is never
+kernel's lifetime. Templates of images read from a disk are cached by
+file (the node), base and whether the image went to its preferred base,
+and held weakly: every process, view and image section that uses one
+shares its frames, and it goes when the last of them does. A template
+opens its file again for itself, without write sharing, so a running
+program's files cannot be overwritten, as on Windows, whatever handle the
+caller used; once the template is gone, a replaced file gets a new one. A
+file is never
 read whole: the headers (at most 64 KiB) go into a small buffer and each
 section straight into its template frames.
 
@@ -176,6 +180,41 @@ of the page tables and frees it after one flush). A process that still runs
 out is killed with `STATUS_NO_MEMORY`, and the kernel keeps running.
 Reservations (64 GiB per process), threads and processes have limits too.
 
+**Sections** (`syscall/section.rs`, `mm/section.rs`). A section handle
+names a section object, either an image (its template) or a data section
+of memory or of a file, and carries the access it was opened with
+(SECTION_MAP_READ, _WRITE, _EXECUTE), which limits the views it can map.
+A data section's pages are a *segment*: one frame per page, whatever maps
+it. Memory sections get a segment of their own; a file has at most one,
+linked from its node and shared by all its sections, which is how two
+mappings of one file (in one process or several) see the same bytes. A
+view is a region of an address space pointing at a run of segment pages
+with the protection it was mapped with; the fault handler takes the frame
+from the segment (a memory page is zeroed on first use). A file page is
+read on the first fault that needs it: the fault drops the regions lock,
+reads the page under the file node's data lock and retries. Faults in
+system calls that copy user memory with interrupts enabled may sleep for
+that; the kernel's own writes into user memory (TEB, PEB) never meet file
+pages. File reads overlay the pages in memory on what they read from the
+disk, and file writes update those pages, both under the data lock, so
+`ReadFile`, `WriteFile` and views agree at once, as Windows guarantees
+through its cache. A file page is mapped read-only until written, so the
+segment knows which pages views wrote; those go to the file (only up to
+its size) on `FlushViewOfFile` (`NtFlushVirtualMemory`), when a view is
+unmapped, and when the file's last section goes, whose segment is then
+unlinked and freed. A file mapping larger than the file extends it
+(read-write sections) and a mapped file may not shrink
+(STATUS_USER_MAPPED_FILE). The section keeps the caller's file object
+open, with its share access, as Windows does; the segment does its I/O
+through a handle of its own that takes no part in share access.
+Copy-on-write views (FILE_MAP_COPY, or PAGE_WRITECOPY set later) copy a
+page on its first write and keep it private. Commit charge: a memory
+section's pages when it is made (SEC_COMMIT) or committed through a view
+(SEC_RESERVE), a file's pages as they are read, and a copy-on-write
+view's pages to the process when it is mapped. Section names live in
+`\BaseNamedObjects` with the other named objects and, as on Windows, go
+with the section's last handle even while views remain.
+
 **Threads.** Each user thread has a kernel thread (kernel stack, scheduling)
 plus a user stack, a TEB and an XSAVE area. On Windows x64, `gs:[0x30]` is the
 TEB's self pointer, so the user GS base is the TEB. The kernel's GS base is
@@ -195,7 +234,7 @@ are the current process and thread; the two low tag bits are ignored, as on
 Windows), and each handle slot carries the inherit and protect-from-close
 flags.
 
-There are 78 services (`opos_winabi::sys`). Their numbers are OpOS's own;
+There are 89 services (`opos_winabi::sys`). Their numbers are OpOS's own;
 Windows programs reach them only through `ntdll`, just as Windows's own
 service numbers are private to its `ntdll` and change between builds.
 ntdll passes arguments as a block: bit 31 of `eax` (`ARGS_IN_BLOCK`) set,
@@ -1130,9 +1169,12 @@ does, attributes, `MoveFileEx` on one volume, `ReadFile`/`WriteFile` also
 with an OVERLAPPED on a synchronous handle), paths (`GetFullPathName`, DOS
 device names), processes and threads, synchronisation objects and waits,
 TLS and fiber-local storage, environment, console, heaps and virtual
-memory, code pages and the NLS functions, time (also the calendar
-conversions, `FileTimeToSystemTime` and `SystemTimeToFileTime`; there are
-no time zones), `GetVersionEx` and system information. ANSI functions convert with code page 1252; NULL and empty
+memory, file mappings (`CreateFileMapping`, `OpenFileMapping`,
+`MapViewOfFile(Ex)`, `UnmapViewOfFile`, `FlushViewOfFile`: the handle
+gets the access the protection allows, and a view's FILE_MAP_* access
+picks its page protection), code pages and the NLS functions, time
+(also the calendar conversions, `FileTimeToSystemTime` and
+`SystemTimeToFileTime`; there are no time zones), `GetVersionEx` and system information. ANSI functions convert with code page 1252; NULL and empty
 names fail as on Windows. The STD_*_HANDLE numbers work where Windows
 accepts them as handles (CloseHandle, DuplicateHandle, ReadFile, the waits,
 ...). The NTSTATUS-to-Win32 error table (`opos_rtl::error`) is checked

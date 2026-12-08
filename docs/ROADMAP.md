@@ -67,8 +67,8 @@ Phase 5), queue depths above one, a shared page cache, TRIM, RAID.
 
 PE32+ loader in `ntdll` (imports, forwarders, relocations, static TLS,
 `LoadLibrary`/`FreeLibrary`, the DLL search path), image sections, 78
-kernel services, `kernel32` (files, processes with `CreateProcess`,
-threads, memory, synchronisation objects, pipes, console input and output,
+kernel services (89 after the follow-up items below), `kernel32` (files,
+processes with `CreateProcess`, threads, memory, synchronisation objects, pipes, console input and output,
 NLS), the C runtimes `msvcrt`, `ucrtbase` and `vcruntime140`, the registry
 with Windows "regf" hive files on disk and `advapi32`.
 *Exit:* 50 C and C++ test programs, each built up to five ways (MSVC `/MT`
@@ -81,7 +81,8 @@ the unwinder against the real Windows DLLs; a scripted console-input test;
 a registry value that survives a power cut. A correctness review of all
 Phase 4 code was followed by fixes for everything it confirmed, each with a
 test that failed first.
-*Still open from Phase 4,* to be finished before or alongside Phase 5:
+*Follow-up items of Phase 4,* finished before Phase 5 (what each leaves
+out is listed with it):
 1. **Structured exception dispatch.** Stack walking, `RaiseException`,
    vectored exception and continue handlers, the frame search with
    `__try`/`__except` filters (`__C_specific_handler`), the top-level
@@ -139,8 +140,17 @@ test that failed first.
    Each compared byte for byte with Windows. Not there: UTF-8 and
    double-byte locales, per-thread locales, LC_TIME names, complex and
    Bessel functions, the floating-point environment, `.mui` resources.
-5. Disk DLLs and programs shared between processes; file-backed and
-   shared-memory sections.
+5. *Done:* programs and DLLs from a disk share their image templates
+   between processes; sections of memory and of files (`NtCreateSection`,
+   `NtOpenSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection`,
+   `NtFlushVirtualMemory`) and kernel32's file mappings, shared between
+   processes by name and by inherited handles, coherent with `ReadFile`
+   and `WriteFile`, with copy-on-write views, each compared byte for byte
+   with Windows. Not there: paging section pages out (they stay in RAM
+   while a section lives), a lazy writer (views' writes reach the file on
+   a flush, an unmap or when the last section goes), views mapped into
+   another process, `NtExtendSection`, `NtQuerySection`, large pages and
+   the newer `MapViewOfFile3`/`VirtualAlloc2` placeholders.
 *Deferred:* registry symbolic links and security, `HKLM\HARDWARE`,
 change notifications; console APIs beyond the basics (cursor positioning,
 filling, scrolling, several consoles), which the Phase 5 Terminal will
