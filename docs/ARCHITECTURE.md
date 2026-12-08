@@ -1,4 +1,4 @@
-# OpOS architecture (Phase 4)
+# OpOS architecture (Phase 4; Phase 5 in progress)
 
 ## Boot flow
 
@@ -1306,6 +1306,211 @@ comparator calls). Numbers:
   by the C99 functions. The exact functions match ucrtbase bit for bit;
   the others are nearly correctly rounded, where the UCRT is off by up to
   its own measured error (`tools/gen_math_tables.py` makes the constants).
+
+## Desktop (Phase 5)
+
+This section is the design the pieces of Phase 5 follow (their order is in
+[ROADMAP.md](ROADMAP.md)). Parts not built yet are marked *planned*.
+
+### Where the window manager and the compositor run
+
+The work is split three ways, the way Windows splits it between win32k
+and DWM:
+
+```
+ program ── user32.dll ─┐          gdi32.dll draws into the window's
+            gdi32.dll ──┤          surface (a section mapped into the
+                        │          program), no system call per drawing
+                 win32u.dll        call; dirty rectangles go to the
+                        │          kernel in batches
+   ─────────────── system calls (0x1000 and up) ───────────────────────
+ kernel/src/gui: display device and frame clock, raw input queue,
+   windows (global HWNDs), message queues, z-order, focus, capture,
+   window surfaces, the scene published to the compositor
+   ────────────────────────────────────────────────────────────────────
+ opcomp.exe (user mode): composes surfaces, frames, shadows, blur and the
+   cursor into its back buffer with SSE2/AVX2, presents damaged
+   rectangles to the display
+ opshell.exe (user mode, planned): wallpaper, dock, launcher,
+   notifications, as windows with special styles
+```
+
+* **The window manager is in the kernel** (planned, pieces 3-5). Win32's
+  window semantics are global and synchronous: an HWND is valid in every
+  process, `SendMessage` to another thread blocks until that thread
+  handles the message (and it handles it only inside its own
+  `GetMessage`, `PeekMessage` or `SendMessage`), input is attached to
+  thread queues, and `MsgWaitForMultipleObjects` waits for messages and
+  kernel objects at once. The kernel already has the wait machinery,
+  handles and objects for all of this. A user-mode server would need a
+  fast IPC system OpOS does not have, and would put a round trip in every
+  cross-thread call.
+* **Pixels are drawn in user mode.** The kernel is built without SSE (its
+  target is soft-float and kernel threads keep no vector state), and
+  composition needs SIMD. A fault in the compositor ends a process, not
+  the system: the kernel gives the screen back to its console, and a
+  compositor started again rebuilds the scene from the kernel's windows,
+  whose contents survive in their sections. The GPU renderer (Phase 8)
+  will also run in user mode on OpOS's graphics layer, as DWM runs on
+  Direct3D. gdi32 rasterizes in the program's own process for the same
+  reasons and because a system call costs about 0.33 us under QEMU/TCG.
+* **The display is reached by presenting, not by mapping it.** The
+  compositor composes into a back buffer in its own (cached) memory and
+  calls `OpPresentDisplay` with the rectangles that changed; the kernel
+  copies them to the framebuffer (write-combining). The copy is needed
+  anyway (reading the write-combining framebuffer back would be slow),
+  no process maps device memory, the kernel keeps the device (console
+  fallback, panic screen), and the present call is where a GPU's flip or
+  virtio-gpu's flush goes later.
+* **System calls of the GUI** are numbered from 0x1000, in their own
+  table, and only `win32u.dll` knows the numbers (on Windows, win32u.dll
+  holds the `NtUser*` and `NtGdi*` stubs the same way). user32 and gdi32
+  call win32u; so does the compositor for the display services.
+
+### Display device and frame clock
+
+`kernel/src/gui/display.rs` describes the GOP framebuffer the loader found
+(size, stride, pixel masks). A process opens it with `OpOpenDisplay`; with
+the acquire flag it becomes the owner, and only one process can be (a
+second one gets STATUS_SHARING_VIOLATION). While a process owns the
+display the kernel console does not draw (the log still goes to the
+serial port); when the owner's handle closes, also when it crashes, the
+console clears the screen and continues. `OpPresentDisplay` copies up to
+256 rectangles from the owner's buffer (in the display's pixel format)
+to the framebuffer, clipped to the screen.
+
+The frame clock is a virtual vblank: frame `n` begins at `epoch + n *
+period` (60 Hz, measured on the TSC). `OpWaitForFrame(after)` returns at
+once if frame `after + 1` has begun, else sleeps until it begins, with
+the scheduler's deadline timer; it returns the frame number, its start
+time and how many frames were skipped. Nothing ticks while nobody waits,
+so an idle desktop keeps the CPUs asleep. A GPU's vblank interrupt will
+drive the same counter later.
+
+### Composition
+
+`opos-gfx` (`desktop/gfx`, no_std, tested on the host) holds the
+compositor's algorithms, so that the host tests and the compositor run
+the same code:
+
+* Pixels are 32-bit premultiplied BGRA (byte 0 blue ... byte 3 alpha),
+  the layout of the GOP framebuffer's usual BGRX mode and of Windows's
+  32-bit DIBs. "Source over" is `d = s + d * (255 - sa) / 255` per channel
+  with exact rounding (`(x + 128 + ((x + 128) >> 8)) >> 8`), done two
+  channels at a time in 32-bit integers, and with SSE2 eight channels at a
+  time; the host tests require both to agree bit for bit with a plain
+  reference.
+* A *region* is a set of disjoint rectangles (union, intersection,
+  subtraction); damage is a region of the screen. When a region grows
+  past a limit it is replaced by fewer, larger rectangles, which only
+  costs redrawing a little more.
+* A *layer* has a position, a size, a z-order, an opacity, a corner
+  radius and content (pixels or a solid colour), and may be hidden.
+  Moving, resizing, restacking, showing, hiding or changing a layer
+  damages the screen area it covered and covers; content updates damage
+  their rectangles. Rounded corners use a coverage mask computed once per
+  radius (area of the quarter circle within each pixel, from 16x16
+  samples).
+* Composing a frame redraws only the damage: for each damaged rectangle
+  it finds the topmost layer that covers it opaquely (an opaque layer at
+  full opacity, away from its rounded corners) and draws from there
+  upwards, so what opaque windows hide is not drawn. The result goes to
+  the display with one present per frame.
+
+Window surfaces (planned, piece 4) are memory sections: 32-bit
+premultiplied BGRA, created by the kernel for each top-level window,
+mapped read-write into the window's process (gdi32 draws there) and
+read-only into the compositor (the kernel maps the view; programs still
+cannot map into other processes). Child windows draw into their
+top-level window's surface, clipped, as with Windows's redirection
+surfaces. A resized window gets a new section; the compositor shows the
+old one until the program has drawn the new one, so nothing flashes.
+Surfaces that present whole frames (games, later Direct3D swap chains)
+get two or three sections and a present call that flips at the next
+frame, so the compositor never reads a buffer being drawn. Damage
+reported for a surface becomes screen damage through the layer's
+position and the reach of its shadow and blur.
+
+### Input (planned, pieces 2, 5 and 9)
+
+Drivers put events into the kernel's raw input queue, each with a TSC
+time stamp: keys as set 1 scan codes with make and break (USB HID usages
+are translated to the same codes, as Windows does), relative pointer
+motion (PS/2 and USB boot mice), absolute positions (the USB tablet,
+scaled to 0-65535), buttons and wheel. A kernel thread, like Windows's
+raw input thread, takes the events in order, moves the cursor (with an
+acceleration curve for relative devices), gives the compositor the
+cursor's new position, hit-tests the windows and posts the input
+messages to the thread that should get them (capture, then the window
+under the cursor or the focus window). The PS/2 mouse comes first
+because QEMU's q35 machine has one; xHCI follows with the HID boot
+protocol for keyboards and mice and report descriptors for the absolute
+tablet.
+
+### Testing the desktop headless
+
+* **QMP.** The harness talks to QEMU's machine interface (JSON over TCP on
+  localhost) rather than the text monitor: each command's reply says
+  when it has finished, so a screendump is complete when its reply
+  arrives. Input is injected with `input-send-event` (keys, relative
+  and absolute moves, buttons, wheel; `device` picks the PS/2 or a USB
+  device).
+* **Screenshots.** `screendump` writes a PPM file of what the guest shows.
+  The harness compares it with a reference image in
+  `desktop/tests/golden/` (PNG, read and written by the harness's own
+  code, standard library only). The software compositor is exact integer
+  arithmetic, so the comparison is exact; on a mismatch the harness writes
+  the actual image and a difference image to `build/gui/`.
+  `OPOS_GUI_BLESS=1` writes new references, which are reviewed by eye
+  before they are committed: they guard against regressions, while the
+  host tests check the arithmetic against independent computations.
+* **Damage against a full redraw.** Every scene drawn by damage-limited
+  updates is followed by the same final state drawn whole, and the two
+  screenshots must be identical: stale pixels anywhere fail the test.
+* **Frame times.** The compositor measures each frame: compose time,
+  present time, how late after its tick the frame started, ticks missed.
+  Animations are scripted per frame number (not per time), so their last
+  frame is deterministic and can be compared with a reference image too.
+  The figures are OPOS-METRIC lines (they never fail the suite); the
+  60 fps exit criterion is read from them on a quiet host, like the other
+  performance targets.
+* **user32 and gdi32 against Windows** (planned). Small C programs in
+  `win/tests/c` create windows, send and post messages, paint into memory
+  DCs and DIB sections and print what they see: the order of messages,
+  return values, error codes, pixels read back with `GetPixel` or from a
+  DIB. They run on the Windows host and in OpOS and must print the same
+  bytes, like the Phase 4 programs. Nothing they print may depend on the
+  host's DPI, theme, fonts or monitors (they print relationships, such as
+  "the client area is the window minus what `AdjustWindowRectEx` adds",
+  rather than sizes). Windows they show are small and short-lived.
+
+### Fonts and text (planned, piece 6)
+
+OpOS draws text with fonts of its own and code of its own:
+
+* **Op Sans** (regular and bold) for the interface and **Op Mono** for the
+  Terminal, covering Latin-1 and common punctuation at first. Their
+  glyphs are designed for this project: each glyph is described as
+  strokes (lines and arcs with a pen width) by a generator in the
+  repository, which turns them into outlines and writes a standard
+  TrueType file. The kernel console keeps its 5x8 bitmap font.
+* A **TrueType reader and rasterizer** written from the public OpenType
+  specification: quadratic outlines, exact coverage per pixel
+  (anti-aliasing by area, not by samples), alignment of the x-height,
+  cap height and stems to the pixel grid computed by the rasterizer
+  itself. There is no bytecode hinting interpreter.
+* Programs that ask for Windows fonts by name (Segoe UI, Tahoma, MS Shell
+  Dlg, Arial, Times New Roman, Courier New, Consolas, ...) get Op Sans or
+  Op Mono through a substitution table, as Windows's `FontSubstitutes`
+  key does; fonts that programs bring along or install
+  (`AddFontResource`) are drawn with them through the same rasterizer.
+
+Why this is allowed: no Microsoft font and no other third-party font or
+code is shipped; the glyph designs and every line of the reader and
+rasterizer are written for OpOS; and the TrueType format is a public
+specification, which OpOS reads as it reads PE files. (The patents on
+TrueType's bytecode hinting have expired, but OpOS does not use it
+anyway.)
 
 ## Testing
 

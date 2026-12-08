@@ -157,7 +157,7 @@ change notifications; console APIs beyond the basics (cursor positioning,
 filling, scrolling, several consoles), which the Phase 5 Terminal will
 host.
 
-## Phase 5: desktop
+## Phase 5: desktop (in progress)
 
 Compositor (software first, then GPU), window manager, dark glass theme,
 rounded corners, animations, centre dock, searchable launcher, snap tiling,
@@ -165,6 +165,138 @@ notification panel, USB (xHCI) keyboard and mouse, `user32`/`gdi32` core, and
 the built-in apps: Terminal, Notepad, File Manager, Settings, Task Manager,
 Calculator, Image Viewer.
 *Exit:* GUI `.exe` files open windows; frame-time tests at 60+ fps.
+
+The design these pieces follow (where the compositor and window manager
+run, surfaces, input, headless tests, fonts) is in
+[ARCHITECTURE.md](ARCHITECTURE.md#desktop-phase-5). Each piece is one
+session of work and ends with its own tests passing in QEMU under
+`cargo xtask test`, 0 compiler warnings, STATUS.md updated and a commit.
+GUI tests take screenshots through QEMU's QMP interface and compare them
+with reference images; user32 and gdi32 are also tested with small Windows
+programs whose output is compared byte for byte with Windows, as the C
+tests of Phase 4 are.
+
+1. **Display foundation.** The kernel's display device: one
+   owner process at a time, a present call that copies rectangles of the
+   owner's back buffer to the UEFI GOP framebuffer, a frame clock (a
+   virtual 60 Hz vblank on the TSC, ticking only while someone waits),
+   the kernel console giving way while a compositor owns the screen.
+   `opos-gfx` (no_std, tested on the host): rectangles and regions,
+   premultiplied alpha blending (scalar and SSE2, exact to the bit),
+   rounded-corner masks, layers with z-order, opacity and damage
+   tracking, occlusion of what opaque layers hide. The compositor
+   process `opcomp.exe` and `win32u.dll` (the GUI system calls). The
+   harness's QMP client, its own PNG reader and writer, reference
+   images.
+   *Exit:* screenshots of test scenes match the reference images; a scene
+   drawn by damage-limited updates matches the same scene drawn whole,
+   pixel for pixel, on the real framebuffer; the kernel checks the
+   presented pixels and the frame clock; frame-time figures
+   (compose, present, tick lateness, missed ticks) are reported.
+2. **PS/2 mouse and the raw input queue.** The i8042's auxiliary port
+   (IRQ 12) with the wheel extension; the kernel's raw input queue of
+   timestamped keyboard (set 1 scan codes) and pointer events; the
+   compositor's cursor layer. The harness injects input with QMP
+   `input-send-event`.
+   *Exit:* injected keys, moves, clicks and wheel turns arrive in order
+   with the right values (kernel test); the cursor follows injected moves
+   (screenshots); input-to-present latency reported.
+3. **Windows and messages.** The kernel half of the window manager
+   (win32k's role): window classes, window objects with global HWNDs,
+   parents, owners and styles, per-thread message queues, posted and sent
+   messages (also between threads and processes, with Windows's rules for
+   when a sent message is handled), timers, `GetMessage`/`PeekMessage`/
+   `DispatchMessage`/`SendMessage`/`PostMessage`,
+   `MsgWaitForMultipleObjects`, `DefWindowProc`, window properties and
+   the `Get`/`SetWindowLongPtr` family, `CreateWindowEx`/`DestroyWindow`
+   with Windows's message order, in `user32.dll` over `win32u.dll`.
+   *Exit:* C programs print message sequences and return values that
+   match Windows byte for byte.
+4. **Surfaces, painting and gdi32 core.** A section per top-level window
+   (mapped into its process and into the compositor), the scene the
+   kernel publishes to the compositor, `ShowWindow`/`SetWindowPos`/
+   z-order and activation, invalid regions and `WM_PAINT`
+   (`BeginPaint`/`EndPaint`, `InvalidateRect`, `UpdateWindow`,
+   `WM_ERASEBKGND`), and `gdi32.dll` drawing in user mode: DCs, pens,
+   brushes, regions, bitmaps and DIB sections, `BitBlt`/`StretchBlt`/
+   `PatBlt`, lines, rectangles, ellipses, polygons, `SetPixel`/
+   `GetPixel`, clipping; dirty rectangles reported in batches.
+   *Exit:* C programs that draw into memory DCs and DIB sections and read
+   the pixels back match Windows byte for byte; screenshots of windows
+   painted by Windows programs.
+5. **Input routing.** Input to windows: the raw input thread, hit
+   testing (`WM_NCHITTEST`), `WM_SETCURSOR`, mouse messages with capture
+   and hover, activation by click, keyboard focus, `WM_KEYDOWN`/`WM_CHAR`
+   through `TranslateMessage` (US layout), `GetKeyState`/
+   `GetAsyncKeyState`, `SendInput`, moving and sizing windows by their
+   frames.
+   *Exit:* C programs that send themselves input with `SendInput` log the
+   same messages as on Windows; QMP-driven drags and typing (screenshots
+   and logs).
+6. **Text.** OpOS's own TrueType reader and anti-aliased rasterizer and
+   its own fonts, Op Sans and Op Mono (see the design); a glyph cache;
+   gdi32's `CreateFont`/font mapping with the substitutes for Windows's
+   font names, `TextOut`, `ExtTextOut`, `DrawText`,
+   `GetTextExtentPoint32`, `GetTextMetrics`, `AddFontResource`.
+   *Exit:* host tests of the rasterizer's coverage against exact areas;
+   screenshots of text; C programs for the parts that do not depend on
+   the font's shapes (return values, alignment rules, clipping).
+7. **Theme, decorations and animations.** The dark glass theme: window
+   frames, title bars and caption buttons drawn by the compositor,
+   rounded corners, soft shadows, backdrop blur behind glass layers,
+   open/close/minimize animations with easing, all timed by the frame
+   clock.
+   *Exit:* screenshots; frame-time tests of the animations (missed ticks,
+   compose time per frame) and of blur.
+8. **Desktop shell.** `opshell.exe`: wallpaper, the centre dock (pinned and
+   running programs), the searchable launcher, snap tiling (dragging to
+   edges and corners, Win+arrow keys), the notification panel and toasts.
+   *Exit:* QMP-driven scenarios with screenshots: launch a program from
+   the launcher by typing its name, snap windows, a toast appears and
+   goes.
+9. **xHCI and USB HID.** The xHCI controller (rings, interrupters with
+   MSI-X, port reset, device enumeration, hubs), HID keyboards and mice
+   in the boot protocol, and the absolute tablet through its report
+   descriptor; all feed the raw input queue.
+   *Exit:* QEMU with `qemu-xhci`, `usb-kbd`, `usb-mouse` and `usb-tablet`:
+   enumeration self-tests; injected input arrives (kernel test and
+   screenshots).
+10. **USB mass storage** (deferred from Phase 3). Bulk-only transport and
+    SCSI commands as a block device; volumes on it.
+    *Exit:* the disk self-tests also run on a `usb-storage` disk.
+11. **Standard controls, menus and dialogs.** user32's `BUTTON`, `STATIC`,
+    `EDIT`, `LISTBOX`, `COMBOBOX`, `SCROLLBAR`, menus and accelerators,
+    dialogs from resources (`DialogBox`, `CreateDialog`,
+    `IsDialogMessage`), `MessageBox`, the clipboard.
+    *Exit:* C programs compared with Windows (notification order, control
+    return values); screenshots.
+12. **Terminal and Notepad.** The Terminal hosts consoles (the console
+    functions Phase 4 deferred: cursor, colours, scrolling, several
+    consoles) and a user-mode command shell; Notepad on the `EDIT`
+    control with the common file dialogs.
+    *Exit:* scripted sessions (QMP typing, screenshots, files written).
+13. **File Manager, Image Viewer, Calculator.** Image decoding of BMP, PNG
+    and baseline JPEG (own decoders).
+    *Exit:* scripted sessions; decoders tested on the host against images
+    with known pixels.
+14. **Settings and Task Manager.** The process list and CPU times
+    (`NtQuerySystemInformation` classes, `GetProcessTimes`), ending
+    programs, display and theme settings kept in the registry.
+    *Exit:* scripted sessions.
+15. **Second display back end and the exit tests.** virtio-gpu in 2D
+    mode (scan-out resource, transfers and flushes of damaged rectangles,
+    a hardware cursor plane) behind the same display interface; real
+    MSVC and MinGW GUI programs (a window with a menu, a dialog program, a
+    GDI drawing program) open windows; frame-time tests at 60+ fps; a
+    review of the phase.
+    *Exit:* Phase 5's exit criteria.
+
+**Change to the original plan:** the GPU compositor moves to Phase 8.
+Compositing on a GPU needs a GPU driver and OpOS's own graphics layer,
+which are Phase 8's work; Phase 5 keeps the compositor's renderer behind
+an interface so that the switch does not touch the window manager or the
+programs, and adds virtio-gpu's 2D mode as a second display back end
+(piece 15).
 
 ## Phase 6: networking
 
@@ -179,7 +311,8 @@ XInput over USB HID gamepads.
 ## Phase 8: GPU
 
 virtio-gpu 3D, then one real GPU family (one with public documentation
-first), and OpOS's own graphics layer.
+first), and OpOS's own graphics layer. The desktop's compositor gets its
+GPU renderer here (moved from Phase 5).
 
 ## Phase 9: Direct3D and Game Mode
 
