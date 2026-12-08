@@ -9,6 +9,7 @@
    fwscanf, scanf and wscanf (from libmingwex); there the test calls
    msvcrt.dll's through GetProcAddress, so that they are compared too. */
 #include <errno.h>
+#include <locale.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -87,6 +88,70 @@ static void wide(const wchar_t *input, const wchar_t *format)
     int r = swscanf(input, format, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]);
     snprintf(what, sizeof what, "L\"%ls\" %ls", input, format);
     report(what, r);
+}
+
+/* Wide characters with no narrow form (U+4E00, written <4E00>) stored
+   narrow: what the conversion leaves in the buffer, within the _s sizes,
+   and whether the field counts. In a locale Windows writes '?' there. */
+static void no_narrow_form(void)
+{
+    static const struct {
+        const char *what;
+        const wchar_t *input, *format;
+    } plain[] = {
+        {"<4E00> %hs", L"\x4E00", L"%hs"},
+        {"a<4E00> %hs", L"a\x4E00", L"%hs"},
+        {"<4E00>a %hs", L"\x4E00" L"a", L"%hs"},
+        {"<4E00> 5 %hs %d", L"\x4E00 5", L"%hs %d"},
+        {"x<4E00> %2hc", L"x\x4E00", L"%2hc"},
+        {"<4E00>x %2hc", L"\x4E00x", L"%2hc"},
+        {"<4E00>, %h[^,]%n", L"\x4E00,", L"%h[^,]%n"},
+    };
+    static const struct {
+        const char *what;
+        const wchar_t *input, *format;
+        unsigned size;
+    } sized[] = {
+        {"_s <4E00> %hc (1)", L"\x4E00", L"%hc", 1},
+        {"_s <4E00>x %2hc (2)", L"\x4E00x", L"%2hc", 2},
+        {"_s a<4E00> %2hc (1)", L"a\x4E00", L"%2hc", 1},
+        {"_s <4E00> %hs (3)", L"\x4E00", L"%hs", 3},
+        {"_s <4E00> %hs (1)", L"\x4E00", L"%hs", 1},
+        {"_s ab<4E00> %hs (3)", L"ab\x4E00", L"%hs", 3},
+        {"_s ab<4E00> %hs (4)", L"ab\x4E00", L"%hs", 4},
+    };
+#if !defined(_MSC_VER) || defined(_DLL)
+    const int locales = 2;
+#else
+    /* A static runtime has its own locale code. */
+    const int locales = 1;
+#endif
+    const char *loc[] = {"C", "English_United States.1252"};
+    for (int t = 0; t < locales; t++) {
+        setlocale(LC_ALL, loc[t]);
+        printf("-- no narrow form, %s\n", loc[t]);
+        for (size_t i = 0; i < sizeof plain / sizeof *plain; i++) {
+            clear();
+            errno = 0;
+            int r = swscanf(plain[i].input, plain[i].format, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]);
+            report(plain[i].what, r);
+        }
+        for (size_t i = 0; i < sizeof sized / sizeof *sized; i++) {
+            clear();
+            errno = 0;
+            int r = swscanf_s(sized[i].input, sized[i].format, (char *)buf[0], sized[i].size);
+            report(sized[i].what, r);
+        }
+        clear();
+        errno = 0;
+        int r = sscanf_s("abc", "%s", (char *)buf[0], 0u);
+        report("sscanf_s %s (0)", r);
+        clear();
+        errno = 0;
+        r = sscanf_s("abc", "%c", (char *)buf[0], 0u);
+        report("sscanf_s %c (0)", r);
+    }
+    setlocale(LC_ALL, "C");
 }
 
 int main(void)
@@ -255,5 +320,6 @@ int main(void)
         r = scanf("%d", &a);
         printf("scanf at the end %d\n", r);
     }
+    no_narrow_form();
     return 0;
 }

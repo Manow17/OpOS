@@ -631,6 +631,17 @@ fn secure_buffers() {
         (b"abc", "%s", vec![b, V(0x1_0000_0004)]),
         (b"abc", "%d", vec![b, V(1)]),
         (b"abc", "%lc", vec![b, V(1)]),
+        // A size of 0.
+        (b"abc", "%s", vec![b, V(0)]),
+        (b"abc", "%c", vec![b, V(0)]),
+        (b"abc", "%[a-z]", vec![b, V(0)]),
+        (b"a", "%c", vec![b, V(0)]),
+        (b"", "%c", vec![b, V(0)]),
+        (b"abc", "%*s%n", vec![b, V(0)]),
+        (b"xyz", "%[a-c]", vec![b, V(0)]),
+        (b" a", "%c", vec![b, V(0)]),
+        (b"  ", "%s", vec![b, V(0)]),
+        (b"ab", "%c%c", vec![b, V(1), b, V(0)]),
     ];
     let mut rep = Report::default();
     for (input, fmt, spec) in &cases {
@@ -676,11 +687,13 @@ fn counted_input() {
 }
 
 /// Wide input that has no narrow form, stored narrow (`%hs`, and `%s` in
-/// the ISO mode of the UCRT's wide functions).
+/// the ISO mode of the UCRT's wide functions); with the `_s` functions'
+/// sizes, the 64-byte buffers show any byte written past them.
 #[test]
 fn wide_to_narrow() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rep = Report(Vec::new(), false);
+    let b = B(64);
     let d = default_args();
     let cases: Vec<(&[u16], &str, Vec<A>, bool)> = vec![
         (&[0x61, 0x100, 0x62, 0], "%hs%n", d.clone(), false),
@@ -703,6 +716,16 @@ fn wide_to_narrow() {
         (&[0x85, 0x35, 0], "%d", d.clone(), false),
         (&[0xA0, 0x35, 0], "%d", d.clone(), false),
         (&[0x35, 0x85, 0x36, 0], "%d %d", d.clone(), false),
+        // The `_s` sizes: no byte past them.
+        (&[0x4E00, 0], "%hc", vec![b, V(1)], true),
+        (&[0x4E00, 0x78, 0], "%2hc", vec![b, V(2)], true),
+        (&[0x61, 0x4E00, 0], "%2hc", vec![b, V(1)], true),
+        (&[0x61, 0x4E00, 0x62, 0], "%3hc", vec![b, V(2)], true),
+        (&[0x4E00, 0], "%hs", vec![b, V(3)], true),
+        (&[0x4E00, 0], "%hs", vec![b, V(1)], true),
+        (&[0x61, 0x62, 0x4E00, 0], "%hs", vec![b, V(3)], true),
+        (&[0x61, 0x62, 0x4E00, 0], "%hs", vec![b, V(4)], true),
+        (&[0x61, 0x4E00, 0x62, 0], "%hs", vec![b, V(3)], true),
     ];
     for (input, fmt, spec, secure) in &cases {
         let (input, spec, secure) = (*input, spec.as_slice(), *secure);

@@ -18,6 +18,11 @@
 //! * `"0x"` with no hexadecimal digit after it is not a number.
 //! * In the `_s` functions a field that does not fit stores as much as
 //!   leaves room for the terminator, then empties the buffer (ENOMEM).
+//! * A wide character without a narrow form, stored narrow, stores
+//!   nothing (EILSEQ) but needs room in an `_s` buffer; the conversion
+//!   leaves the code page's `?` where it would have gone, or in the C
+//!   locale clears up to 5 bytes there (MB_LEN_MAX; 1 in msvcrt's `_s`
+//!   functions, its MB_CUR_MAX), within the buffer.
 //!
 //! UCRT (`ucrtbase.dll`):
 //!
@@ -37,6 +42,9 @@
 //!   0xFFE9; msvcrt converts it by the locale's code page).
 //! * A `%c` cut short by the end of the input fails, except with the
 //!   msvcrt-compatibility option (0x4).
+//! * An `_s` size of 0 fails (ENOMEM) before the field is read; with the
+//!   msvcrt-compatibility option one character is read and the buffer
+//!   emptied first.
 //!
 //! msvcrt (`msvcrt.dll`):
 //!
@@ -145,7 +153,8 @@ pub const EOF: i32 = -1;
 pub trait Locale: Convert {
     /// `isspace` (narrow) or `iswspace` (wide) of a unit.
     fn is_space(&self, c: u32) -> bool;
-    /// True for the "C" locale.
+    /// True for the "C" locale, whose conversion of a wide character
+    /// without a narrow form clears bytes (a locale's writes `?`).
     fn is_c(&self) -> bool {
         false
     }
@@ -495,23 +504,28 @@ impl Scan<'_, '_> {
             }
             b'c' | b'C' => {
                 let dest = self.char_dest(k, &pre);
-                self.chars(width.unwrap_or(1), dest, suppress, |_| true, false)
+                let buf = self.buffer(suppress);
+                self.chars(buf, width.unwrap_or(1), dest, suppress, |_| true, false)
             }
             b's' | b'S' => {
-                if !self.r.skip_space(self.loc) {
+                let more = self.r.skip_space(self.loc);
+                let dest = self.char_dest(k, &pre);
+                let buf = self.buffer(suppress);
+                // The UCRT refuses a size of 0 even at the end of the input.
+                if !more && (ms || buf.1 != 0) {
                     return Step::Stop;
                 }
-                let dest = self.char_dest(k, &pre);
                 let loc = self.loc;
-                self.chars(w, dest, suppress, |c| !loc.is_space(c), true)
+                self.chars(buf, w, dest, suppress, |c| !loc.is_space(c), true)
             }
             b'[' => {
                 let Some(set) = (unsafe { ScanSet::parse(fmt, i, ms) }) else {
                     return Step::Stop;
                 };
                 let dest = self.char_dest(b'c', &pre);
+                let buf = self.buffer(suppress);
                 // SAFETY: the set's format units stay readable.
-                self.chars(w, dest, suppress, |c| unsafe { set.contains(c) }, true)
+                self.chars(buf, w, dest, suppress, |c| unsafe { set.contains(c) }, true)
             }
             b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' | b'I' => {
                 if !self.r.skip_space(self.loc) {
@@ -851,24 +865,57 @@ impl Scan<'_, '_> {
         Step::Go
     }
 
+    /// The pointer and `_s` size of a `%c`, `%s` or `%[` destination
+    /// (unlimited without a size).
+    fn buffer(&mut self, suppress: bool) -> (usize, usize) {
+        if suppress {
+            return (0, usize::MAX);
+        }
+        let p = self.args.next() as usize;
+        let size = if self.opt.secure { self.args.next() as u32 as usize } else { usize::MAX };
+        (p, size)
+    }
+
     /// `%c`, `%s` and `%[`: up to `width` units that `ok` accepts, stored
     /// as narrow or wide characters; `terminate` adds a NUL and requires
     /// at least one unit.
-    fn chars(&mut self, width: usize, wide_dest: bool, suppress: bool, ok: impl Fn(u32) -> bool, terminate: bool) -> Step {
-        let (p, size) = if suppress {
-            (0usize, usize::MAX)
-        } else {
-            let p = self.args.next() as usize;
-            let size = if self.opt.secure { self.args.next() as u32 as usize } else { usize::MAX };
-            (p, size)
-        };
+    fn chars(&mut self, (p, size): (usize, usize), width: usize, wide_dest: bool, suppress: bool, ok: impl Fn(u32) -> bool, terminate: bool) -> Step {
         // Characters that fit: the terminator needs room too.
         let room = if terminate { size.saturating_sub(1) } else { size };
         let mut out = Store { p, room, n: 0, wide: wide_dest, suppress };
+        if size == 0 && !self.opt.msvcrt {
+            // The UCRT refuses a size of 0 before reading the field; with
+            // the msvcrt-compatibility option it first reads a character
+            // and empties the buffer.
+            let compat = self.opt.compat;
+            if compat && !self.r.eof {
+                self.r.get();
+            }
+            // Whether the input has ended still decides between EOF and 0.
+            if !self.r.eof {
+                if let Some(c) = self.r.get() {
+                    self.r.unget(c);
+                }
+            }
+            return if compat { out.fail(Error::BufferTooSmall) } else { Step::Fail(Error::BufferTooSmall) };
+        }
         let src_wide = self.wide;
         let sign_extend = !self.opt.msvcrt;
         let loc = self.loc;
+        let mark = if !loc.is_c() {
+            Mark::Default
+        } else if self.opt.msvcrt && self.opt.secure {
+            Mark::Zero(1)
+        } else {
+            Mark::Zero(5)
+        };
         let mut f = Field::new(self.r, width, !self.opt.msvcrt);
+        if size == 0 && f.cur.is_some() {
+            // msvcrt refuses a size of 0 once the field has a character,
+            // whatever it is.
+            f.end();
+            return out.fail(Error::BufferTooSmall);
+        }
         let mut taken = 0usize;
         let mut pending: [u8; 4] = [0; 4];
         let mut np = 0usize;
@@ -882,17 +929,14 @@ impl Scan<'_, '_> {
                 out.put(c as u16)
             } else if src_wide {
                 // Wide input to narrow storage. A character with no narrow
-                // form stores nothing and the field goes on, but the
-                // conversion clears the 5 bytes (MB_LEN_MAX) where it
-                // would have gone.
+                // form stores nothing and the field goes on.
                 let mut b = [0u8; 8];
                 match loc.wide_to_narrow(c as u16, &mut b) {
                     Some(n) => b[..n].iter().try_for_each(|&x| out.put(u16::from(x))),
                     None if suppress => Ok(()),
                     None => {
                         self.ilseq = true;
-                        out.clear(5);
-                        Ok(())
+                        out.mark(mark)
                     }
                 }
             } else if sign_extend {
@@ -987,6 +1031,17 @@ fn ucrt_allows(len: Len, k: u8) -> bool {
     }
 }
 
+/// What the conversion leaves where a wide character without a narrow
+/// form would have gone.
+#[derive(Clone, Copy)]
+enum Mark {
+    /// The C locale's `wctomb_s` clears the bytes it is given: up to this
+    /// many, within the buffer.
+    Zero(usize),
+    /// A locale's writes the code page's default character.
+    Default,
+}
+
 /// Characters stored for `%c`, `%s` and `%[`.
 struct Store {
     p: usize,
@@ -1018,15 +1073,24 @@ impl Store {
         Ok(())
     }
 
-    /// Clears up to `n` bytes at the current position (within the room
-    /// left), storing nothing.
-    fn clear(&mut self, n: usize) {
+    /// A wide character without a narrow form: nothing is stored, but it
+    /// needs room, and the conversion leaves `m` where it would have gone.
+    fn mark(&mut self, m: Mark) -> Result<(), Error> {
         if self.suppress || self.wide {
-            return;
+            return Ok(());
         }
-        let k = n.min(self.room.saturating_sub(self.n).saturating_add(1));
+        if self.n >= self.room {
+            return Err(Error::BufferTooSmall);
+        }
         // SAFETY: inside the caller's buffer (see `put`).
-        unsafe { core::ptr::write_bytes((self.p as *mut u8).add(self.n), 0, k) };
+        unsafe {
+            let p = (self.p as *mut u8).add(self.n);
+            match m {
+                Mark::Zero(k) => core::ptr::write_bytes(p, 0, k.min(self.room - self.n)),
+                Mark::Default => p.write(b'?'),
+            }
+        }
+        Ok(())
     }
 
     /// Ends the field with an error; a buffer too small is emptied.
