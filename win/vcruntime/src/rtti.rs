@@ -211,8 +211,11 @@ pub unsafe extern "C" fn __std_type_info_name(data: *mut [usize; 2], root: *mut 
             return known as *const u8;
         }
         let decorated = (data as *const u8).add(9);
-        let mut text = [0u8; 256];
-        let n = undecorate(decorated, &mut text);
+        let decorated = core::slice::from_raw_parts(decorated, crate::c_strlen(decorated));
+        // What is not understood is shown as it is decorated.
+        let readable = opos_rtl::undname::type_name(decorated);
+        let text = readable.as_deref().unwrap_or(decorated);
+        let n = text.len();
         let node = abi::malloc(NAME_NODE + n + 1) as *mut u8;
         if node.is_null() {
             return c"".as_ptr().cast();
@@ -255,91 +258,6 @@ pub unsafe extern "C" fn __std_type_info_destroy_list(root: *mut AtomicUsize) {
             p = next;
         }
     }
-}
-
-/// The readable form of a decorated type name (without its leading `.`), for
-/// the simple types: the built-in ones, and classes in namespaces. Anything
-/// else comes out as it is. Returns the length written.
-///
-/// # Safety
-/// `name` is NUL-terminated.
-unsafe fn undecorate(name: *const u8, out: &mut [u8]) -> usize {
-    let mut n = 0;
-    let mut put = |s: &[u8]| {
-        for &b in s {
-            if n < out.len() {
-                out[n] = b;
-                n += 1;
-            }
-        }
-    };
-    // SAFETY: the caller's contract.
-    let bytes = unsafe { core::slice::from_raw_parts(name, crate::c_strlen(name)) };
-    let builtin = |s: &[u8]| -> Option<&'static [u8]> {
-        Some(match s {
-            b"X" => b"void",
-            b"D" => b"char",
-            b"C" => b"signed char",
-            b"E" => b"unsigned char",
-            b"F" => b"short",
-            b"G" => b"unsigned short",
-            b"H" => b"int",
-            b"I" => b"unsigned int",
-            b"J" => b"long",
-            b"K" => b"unsigned long",
-            b"M" => b"float",
-            b"N" => b"double",
-            b"O" => b"long double",
-            b"_N" => b"bool",
-            b"_J" => b"__int64",
-            b"_K" => b"unsigned __int64",
-            b"_W" => b"wchar_t",
-            b"_S" => b"char16_t",
-            b"_U" => b"char32_t",
-            _ => return None,
-        })
-    };
-    if let Some(t) = builtin(bytes) {
-        put(t);
-        return n;
-    }
-    // `?AVname@scope@@` (class), `?AU` (struct), `?AT` (union), `?AW4` (enum).
-    let (kind, rest): (&[u8], &[u8]) = match bytes {
-        [b'?', b'A', b'V', r @ ..] => (b"class ", r),
-        [b'?', b'A', b'U', r @ ..] => (b"struct ", r),
-        [b'?', b'A', b'T', r @ ..] => (b"union ", r),
-        [b'?', b'A', b'W', b'4', r @ ..] => (b"enum ", r),
-        _ => {
-            put(bytes);
-            return n;
-        }
-    };
-    let Some(body) = rest.strip_suffix(b"@@") else {
-        put(bytes);
-        return n;
-    };
-    if body.contains(&b'?') {
-        // A template or a nested name with special parts: not undecorated.
-        put(bytes);
-        return n;
-    }
-    put(kind);
-    // The scopes come last-to-first: `name@outer@`.
-    let mut parts: [&[u8]; 16] = [&[]; 16];
-    let mut count = 0;
-    for part in body.split(|&b| b == b'@') {
-        if count < parts.len() {
-            parts[count] = part;
-            count += 1;
-        }
-    }
-    for (i, part) in parts[..count].iter().rev().enumerate() {
-        if i > 0 {
-            put(b"::");
-        }
-        put(part);
-    }
-    n
 }
 
 // ---------------------------------------------------- exception classes ----

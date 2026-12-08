@@ -20,21 +20,27 @@ use core::ffi::c_void;
 use opos_dllmem as _;
 use opos_dllrt as _;
 
-/// The runtime never allocates through Rust (opos_rtl links the `alloc`
-/// crate, which wants an allocator; none of its allocating code is used
-/// here).
-struct NoAllocator;
+/// What the runtime allocates through Rust (only `type_info::name()`'s
+/// undecorator in opos_rtl does) comes from the C runtime's heap, whose
+/// blocks are 16-byte aligned.
+struct CrtAllocator;
 
-// SAFETY: it never hands out memory.
-unsafe impl GlobalAlloc for NoAllocator {
-    unsafe fn alloc(&self, _: Layout) -> *mut u8 {
-        core::ptr::null_mut()
+// SAFETY: malloc's blocks are aligned to 16 and at least the size asked
+// for; larger alignments are refused.
+unsafe impl GlobalAlloc for CrtAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.align() > 16 {
+            return core::ptr::null_mut();
+        }
+        abi::malloc(layout.size().max(1)).cast()
     }
-    unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
+    unsafe fn dealloc(&self, p: *mut u8, _: Layout) {
+        abi::free(p.cast());
+    }
 }
 
 #[global_allocator]
-static ALLOCATOR: NoAllocator = NoAllocator;
+static ALLOCATOR: CrtAllocator = CrtAllocator;
 
 mod abi;
 mod engine;
