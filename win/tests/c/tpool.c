@@ -243,6 +243,18 @@ static DWORD WINAPI release_later(LPVOID arg)
     return 0;
 }
 
+/* --------------------------------------------- closing and cancelling */
+
+static volatile LONG xruns;
+
+static VOID CALLBACK count_x(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK w)
+{
+    (void)inst;
+    (void)ctx;
+    (void)w;
+    InterlockedIncrement(&xruns);
+}
+
 /* Sorts `s` (a few letters) so that the order of calls does not matter. */
 static const char *sorted(char *s, LONG n)
 {
@@ -608,6 +620,38 @@ int main(void)
     }
     Sleep(100);
     printf("20 pools made, used and closed again: %s\n", yes(pools_ok && work_args_ok));
+
+    /* An object the program closed stays in its cleanup group until its
+       callbacks are over: closing the members cancels the ones not started
+       or waits for them (it gets no cancel callback). */
+    pool = CreateThreadpool(NULL);
+    SetThreadpoolThreadMaximum(pool, 1);
+    SetThreadpoolThreadMinimum(pool, 1);
+    g = CreateThreadpoolCleanupGroup();
+    InitializeThreadpoolEnvironment(&genv);
+    SetThreadpoolCallbackPool(&genv, pool);
+    SetThreadpoolCallbackCleanupGroup(&genv, g, on_cancel);
+    for (int cancel = 1; cancel >= 0; cancel--) {
+        cancel_calls = 0;
+        ncancelled = 0;
+        xruns = 0;
+        b = CreateThreadpoolWork(blocker, (PVOID)'b', &genv);
+        PTP_WORK x = CreateThreadpoolWork(count_x, (PVOID)'X', &genv);
+        ResetEvent(release);
+        SubmitThreadpoolWork(b);
+        WaitForSingleObject(blocker_started, INFINITE);
+        SubmitThreadpoolWork(x);
+        SubmitThreadpoolWork(x);
+        CloseThreadpoolWork(x);
+        CloseHandle(CreateThread(NULL, 0, release_later, NULL, 0, NULL));
+        CloseThreadpoolCleanupGroupMembers(g, cancel, (PVOID)0xC1EA);
+        LONG at = xruns;
+        Sleep(200);
+        printf("closed with two queued, members closed %s: ran %ld time(s) by the return, %ld in all; cancel callback for \"%s\"\n", cancel ? "cancelling" : "not cancelling", at, xruns, sorted(cancelled, ncancelled));
+    }
+    CloseThreadpoolCleanupGroup(g);
+    DestroyThreadpoolEnvironment(&genv);
+    CloseThreadpool(pool);
     printf("done\n");
     return 0;
 }

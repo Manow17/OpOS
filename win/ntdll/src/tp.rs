@@ -18,10 +18,12 @@
 //!   by threads that each wait on up to 63 handles and an event that tells
 //!   them the set changed; a wait that is signaled or times out queues its
 //!   callback and is not waiting any more (it has to be set again).
-//! * **Cleanup groups** hold the objects made with them: closing the members
-//!   closes every object that was not closed yet, calls the group's cancel
-//!   callback for each, optionally cancels callbacks that have not started
-//!   and waits for the ones that have.
+//! * **Cleanup groups** hold the objects made with them until they are
+//!   freed (an object the application closed stays while callbacks of it
+//!   are queued or running): closing the members closes every object that
+//!   was not closed yet, calls the group's cancel callback for each,
+//!   optionally cancels callbacks that have not started and waits for the
+//!   ones that have.
 //! * A callback may ask the pool to do something when it returns (set an
 //!   event, release a semaphore or a mutex, leave a critical section, free
 //!   a library), tell it it may run long (a thread is added for the queue
@@ -936,7 +938,8 @@ unsafe fn close(o: *mut Object) {
             Kind::Wait => unset_wait(o),
             Kind::Work | Kind::Simple => {}
         }
-        leave_group(o);
+        // It stays in its cleanup group until it is freed: closing the
+        // group's members still cancels or waits for its callbacks.
         (*o).closed = true;
         unref(o, 1);
     }
@@ -1200,7 +1203,8 @@ pub unsafe extern "system" fn TpAllocCleanupGroup(out: *mut usize) -> i32 {
 /// timers and waits stop, the callbacks not started are cancelled if
 /// `cancel`, the group's cancel callback is called for each work, timer and
 /// wait with `cleanup_context`, and the callbacks that are running are
-/// waited for.
+/// waited for. The members the application closed already (whose
+/// callbacks are not over) get the same but for the cancel callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn TpReleaseCleanupGroupMembers(group: usize, cancel: u32, cleanup_context: usize) {
     let g = group as *mut Group;
