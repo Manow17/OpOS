@@ -171,10 +171,10 @@ fn exact_functions_match_bit_for_bit() {
         // SAFETY: valid out pointers.
         let (m, f) = unsafe { (h_frexp(x, &mut e), h_modf(x, &mut ip)) };
         let (om, oe) = frexp(x);
-        assert!(om.to_bits() == m.to_bits() && (oe == e || !x.is_finite()), "frexp({x:e})");
+        assert!(om.to_bits() == m.to_bits() && oe == e, "frexp({x:e})");
         let (of, oi) = modf(x);
         assert!(of.to_bits() == f.to_bits() || (of.is_nan() && f.is_nan()), "modf({x:e}) fraction {of:e} vs {f:e}");
-        assert!(oi.to_bits() == ip.to_bits() || (oi.is_nan() && ip.is_nan()), "modf({x:e}) integer");
+        assert!(oi.to_bits() == ip.to_bits(), "modf({x:e}) integer");
         for n in [-2000, -1100, -1074, -60, -1, 0, 1, 60, 1100, 2000] {
             // SAFETY: plain call.
             let t = unsafe { h_ldexp(x, n) };

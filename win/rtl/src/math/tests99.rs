@@ -972,6 +972,41 @@ fn msvcrt_extras_match() {
     rep.finish("msvcrt extras");
 }
 
+/// frexp (the exponent too), modf and modff at every special argument, in
+/// both runtimes: bits and errno.
+#[test]
+fn frexp_and_modf_match_both_runtimes() {
+    type Fr = unsafe extern "C" fn(f64, *mut i32) -> f64;
+    type Mf = unsafe extern "C" fn(f64, *mut f64) -> f64;
+    type Mff = unsafe extern "C" fn(f32, *mut f32) -> f32;
+    for dll in ["ucrtbase.dll", "msvcrt.dll"] {
+        let (fr, mf, mff): (Fr, Mf, Mff) = (func(dll, "frexp"), func(dll, "modf"), func(dll, "modff"));
+        // Negative integers on both sides of the size where every value is
+        // one.
+        let ints = [-6.0, -1.0, -2.5, -4503599627370496.0, -4503599627370497.0, -9007199254740991.0, -9007199254740992.0, -1e16];
+        let intsf = [-6.0f32, -1.0, -2.5, -8388607.0, -8388608.0, -16777215.0, -16777216.0, -1e10];
+        for &x in special_doubles().iter().chain(&ints) {
+            let mut e = 12345;
+            // SAFETY: a valid out pointer.
+            let (t, te) = with_errno(dll, || unsafe { fr(x, &mut e) });
+            let (o, oe, err) = frexp_rt(x, dll == "msvcrt.dll");
+            assert_eq!((t.to_bits(), e, te), (o.to_bits(), oe, errno_of(err)), "{dll} frexp({x:e} {:#018x})", x.to_bits());
+            let mut ip = 7.0;
+            // SAFETY: as above.
+            let (t, te) = with_errno(dll, || unsafe { mf(x, &mut ip) });
+            let (of, oi) = if dll == "msvcrt.dll" { modf_ms(x) } else { modf(x) };
+            assert_eq!((t.to_bits(), ip.to_bits(), te), (of.to_bits(), oi.to_bits(), 0), "{dll} modf({x:e} {:#018x})", x.to_bits());
+        }
+        for &x in special_floats().iter().chain(&intsf) {
+            let mut ip = 7.0f32;
+            // SAFETY: as above.
+            let (t, te) = with_errno(dll, || unsafe { mff(x, &mut ip) });
+            let (of, oi) = if dll == "msvcrt.dll" { modff_ms(x) } else { modff(x) };
+            assert_eq!((t.to_bits(), ip.to_bits(), te), (of.to_bits(), oi.to_bits(), 0), "{dll} modff({x:e} {:#010x})", x.to_bits());
+        }
+    }
+}
+
 #[repr(C)]
 struct Exception {
     kind: i32,

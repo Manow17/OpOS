@@ -421,6 +421,39 @@ static void classify(void)
     }
 }
 
+/* frexp at zeros, infinities and NaNs (the exponent too), and modf and
+   modff there (the integer part of a NaN is the NaN itself), with errno. */
+static void parts(void)
+{
+    static const int which[] = {0, 1, 2, 18, 19, 20, 21, 22};
+    for (unsigned k = 0; k < sizeof which / sizeof which[0]; k++) {
+        int i = which[k];
+        int ex = 12345;
+        errno = 0;
+        double fr = frexp(arg(i), &ex);
+        int e1 = errno;
+        double ip = 7.0;
+        errno = 0;
+        double f = modf(arg(i), &ip);
+        int e2 = errno;
+        float ipf = 7.0f;
+        errno = 0;
+        float ff = modff(argf(i), &ipf);
+        int e3 = errno;
+        printf("parts %d: frexp ", i);
+        px(fr);
+        printf(" %d/%d modf ", ex, e1);
+        px(f);
+        putchar(',');
+        px(ip);
+        printf("/%d modff ", e2);
+        pfx(ff);
+        putchar(',');
+        pfx(ipf);
+        printf("/%d\n", e3);
+    }
+}
+
 int main(void)
 {
     unary();
@@ -429,5 +462,6 @@ int main(void)
     if (VIA_DLL)
         fused();
     classify();
+    parts();
     return 0;
 }

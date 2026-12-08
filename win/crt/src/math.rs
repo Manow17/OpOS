@@ -223,19 +223,23 @@ pub extern "C" fn ldexp(x: f64, n: i32) -> f64 {
     report(b"ldexp\0", x, f64::from(n), m::ldexp(x, n))
 }
 
+/// frexp: an infinity or NaN gives the exponent -1; each runtime reports
+/// its own cases through `_matherr` (see [`m::frexp_rt`]).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn frexp(x: f64, e: *mut i32) -> f64 {
-    let (v, n) = m::frexp(x);
+    let (v, n, err) = m::frexp_rt(x, !state::ucrt());
     if !e.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { *e = n };
     }
-    v
+    report(b"frexp\0", x, 0.0, (v, err))
 }
 
+/// modf (and modff): no errors; msvcrt gives the fraction of a negative
+/// integer as +0.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn modf(x: f64, ip: *mut f64) -> f64 {
-    let (frac, int) = m::modf(x);
+    let (frac, int) = if state::ucrt() { m::modf(x) } else { m::modf_ms(x) };
     if !ip.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { *ip = int };
@@ -245,7 +249,7 @@ pub unsafe extern "C" fn modf(x: f64, ip: *mut f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn modff(x: f32, ip: *mut f32) -> f32 {
-    let (frac, int) = m::modff(x);
+    let (frac, int) = if state::ucrt() { m::modff(x) } else { m::modff_ms(x) };
     if !ip.is_null() {
         // SAFETY: the caller's out pointer.
         unsafe { *ip = int };

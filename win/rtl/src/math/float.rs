@@ -258,12 +258,20 @@ pub fn roundf(x: f32) -> f32 {
     if x.is_nan() { x } else { round(f64::from(x)) as f32 }
 }
 
+/// modff: as [`modf`] (a NaN is its own integer part, unchanged).
 pub fn modff(x: f32) -> (f32, f32) {
     if x.is_nan() {
-        return (quietf(x), quietf(x));
+        return (quietf(x), x);
     }
     let (f, i) = modf(f64::from(x));
     (f as f32, i as f32)
+}
+
+/// modff as msvcrt.dll gives it: the fraction of a negative integer above
+/// -2^23 is +0, not -0.
+pub fn modff_ms(x: f32) -> (f32, f32) {
+    let (f, i) = modff(x);
+    if f == 0.0 && x < 0.0 && x > -8388608.0 { (0.0, i) } else { (f, i) }
 }
 
 // ---------------------------------------------------------------- fma ----

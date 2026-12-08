@@ -222,20 +222,34 @@ pub fn rint(x: f64) -> f64 {
     copysign_(r, x)
 }
 
-/// (fraction, integer part), both with the sign of x.
+/// (fraction, integer part), both with the sign of x. A NaN is its own
+/// integer part, unchanged (even a signalling one, as on Windows), and its
+/// fraction quieted.
 pub fn modf(x: f64) -> (f64, f64) {
     if is_nan(x) {
-        return (quiet(x), quiet(x));
+        return (quiet(x), x);
     }
     let i = trunc(x);
     let f = if x.is_infinite() { 0.0 } else { x - i };
     (copysign_(f, x), i)
 }
 
-/// (mantissa in [0.5, 1), exponent) with x = mantissa * 2^exponent.
+/// modf as msvcrt.dll gives it: the fraction of a negative integer above
+/// -2^53 is +0 (the difference of the two), not -0.
+pub fn modf_ms(x: f64) -> (f64, f64) {
+    let (f, i) = modf(x);
+    if f == 0.0 && x < 0.0 && x > -9007199254740992.0 { (0.0, i) } else { (f, i) }
+}
+
+/// (mantissa in [0.5, 1), exponent) with x = mantissa * 2^exponent. A zero
+/// gives itself and 0; an infinity or a NaN gives itself (quieted) and -1,
+/// as the UCRT does.
 pub fn frexp(x: f64) -> (f64, i32) {
-    if x == 0.0 || !x.is_finite() {
-        return (if is_nan(x) { quiet(x) } else { x }, 0);
+    if x == 0.0 {
+        return (x, 0);
+    }
+    if !x.is_finite() {
+        return (if is_nan(x) { quiet(x) } else { x }, -1);
     }
     let (mut b, mut adj) = (x.to_bits(), 0);
     if (b >> 52) & 0x7FF == 0 {
@@ -244,6 +258,26 @@ pub fn frexp(x: f64) -> (f64, i32) {
     }
     let e = ((b >> 52) & 0x7FF) as i32 - 1022 + adj;
     (f64::from_bits((b & !(0x7FF << 52)) | (1022 << 52)), e)
+}
+
+/// frexp as a runtime gives it, with the error it reports: (mantissa,
+/// exponent, error). The UCRT (`msvcrt` false) reports a signalling NaN as
+/// a domain error. msvcrt.dll reports every infinity and NaN so, an
+/// infinity giving the default NaN, and gives -0 as +0.
+pub fn frexp_rt(x: f64, msvcrt: bool) -> (f64, i32, MathError) {
+    let (v, e) = frexp(x);
+    if !msvcrt {
+        return (v, e, if c99::is_snan(x) { Domain } else { None });
+    }
+    if x.is_infinite() {
+        (INVALID, e, Domain)
+    } else if is_nan(x) {
+        (v, e, Domain)
+    } else if x == 0.0 {
+        (0.0, e, None)
+    } else {
+        (v, e, None)
+    }
 }
 
 /// The square root, correctly rounded.
