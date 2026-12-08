@@ -283,9 +283,12 @@ pub unsafe extern "system" fn VerQueryValueW(block: *const u8, path: *const u16,
 }
 
 /// VerQueryValueA: as VerQueryValueW, but a text value is converted to the
-/// ANSI code page and kept in the second half of the buffer (its offset
-/// plus the version information's length plus 4), where the pointer goes;
-/// the length is then in bytes.
+/// ANSI code page and kept behind the version information, where the
+/// pointer goes; the length is then in bytes. In a buffer from
+/// GetFileVersionInfo (the signature follows the information) the copy
+/// goes to the second half (its offset plus the information's length plus
+/// 4); in one without the signature, nearer, as Windows puts it (see
+/// `opos_rtl::verinfo::ansi_place`).
 ///
 /// # Safety
 /// As [`VerQueryValueW`], with an ANSI path.
@@ -303,9 +306,10 @@ pub unsafe extern "system" fn VerQueryValueA(block: *mut u8, path: *const u8, va
         return fail(ERROR_RESOURCE_TYPE_NOT_FOUND);
     };
     let (at, count) = if n.text && n.value_len > 0 {
-        let dst_at = verinfo::ansi_at(root_len, n.value_at());
-        // The buffer is twice the information and 4 bytes.
-        let room = (2 * root_len + 4).saturating_sub(dst_at);
+        // SAFETY: the 4 bytes behind the information, read as Windows reads
+        // them.
+        let signed = unsafe { core::slice::from_raw_parts(block.add(root_len), 4) } == verinfo::SIGNATURE;
+        let (dst_at, room) = verinfo::ansi_place(root_len, signed, n.value_at());
         // SAFETY: the value's units are in the buffer; the ANSI copy goes
         // to the room behind the information.
         let (src, dst) = unsafe {

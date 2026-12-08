@@ -878,6 +878,40 @@ static void laid_out_otherwise(void)
     free(file);
 }
 
+/* VerQueryValueA in the version resource copied as it is (no signature
+   behind it, as GetFileVersionInfo writes), and with the signature: where
+   the ANSI forms go, and what is written behind the copy. */
+static void ansi_in_copies(void)
+{
+    static const char *qs[] = {"\\StringFileInfo\\040904b0\\CompanyName", "\\StringFileInfo\\040904b0\\FileDescription", "\\StringFileInfo\\040704b0\\FileDescription",
+                               "\\StringFileInfo\\040904b0\\Accent", "\\VarFileInfo\\Translation"};
+    printf("== VerQueryValueA in copies of the version resource\n");
+    HRSRC r = FindResourceA(NULL, MAKEINTRESOURCEA(1), (LPCSTR)RT_VERSION);
+    const unsigned char *res = (const unsigned char *)LockResource(LoadResource(NULL, r));
+    WORD wlen = *(const WORD *)res;
+    DWORD total = 3 * wlen + 64;
+    unsigned char *buf = (unsigned char *)malloc(total);
+    for (int sig = 0; sig < 2; sig++) {
+        memset(buf, 0xCC, total);
+        memcpy(buf, res, wlen);
+        if (sig)
+            memcpy(buf + wlen, "FE2X", 4);
+        printf("  %s, root length %u:\n", sig ? "with the signature" : "as it is", wlen);
+        for (int i = 0; i < (int)(sizeof qs / sizeof qs[0]); i++)
+            query(buf, qs[i], 1);
+        int changed = 0, first = -1, last = -1;
+        for (int j = wlen + (sig ? 4 : 0); j < (int)total; j++)
+            if (buf[j] != 0xCC) {
+                changed++;
+                if (first < 0)
+                    first = j;
+                last = j;
+            }
+        printf("  bytes written behind the copy: %d, from %d to %d\n", changed, first, last);
+    }
+    free(buf);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -914,6 +948,7 @@ int main(void)
     same_names();
     past_the_end();
     laid_out_otherwise();
+    ansi_in_copies();
     DeleteFileA(copy);
     DeleteFileA(text);
     return 0;

@@ -41,8 +41,12 @@ fn crafted_values_are_where_windows_puts_them() {
         assert_eq!((n.value_at(), n.value_len), (at, len), "{path}");
     }
     // VerQueryValueA's places for the text ones.
-    assert_eq!(ansi_at(172, 102), 278);
-    assert_eq!(ansi_at(172, 164), 340);
+    assert_eq!(ansi_place(172, true, 102).0, 278);
+    assert_eq!(ansi_place(172, true, 164).0, 340);
+    // Without the signature (a resource of 328 bytes, two strings, as
+    // measured).
+    assert_eq!(ansi_place(328, false, 184).0, 420);
+    assert_eq!(ansi_place(328, false, 244).0, 450);
     assert_eq!(query(&buf, &w("\\K6")), None);
     assert_eq!(query(&buf, &w("\\K1\\K2")), None);
 }
@@ -228,8 +232,19 @@ fn host_version_info_matches_version_dll() {
                     // SAFETY: as above.
                     let ok = unsafe { query_a(buf.as_mut_ptr(), pa.as_ptr(), &mut v, &mut len) };
                     assert_eq!(ok, 1, "{f}: {p}");
-                    let want = if node.text && node.value_len > 0 { ansi_at(info_len(&res), node.value_at()) } else { node.value_at() };
+                    let want = if node.text && node.value_len > 0 { ansi_place(info_len(&res), true, node.value_at()).0 } else { node.value_at() };
                     assert_eq!(v as usize - buf.as_ptr() as usize, want, "{f}: A {p}");
+                    if node.text && node.value_len > 0 {
+                        // The same in a copy of the information without the
+                        // signature behind it.
+                        let root = info_len(&res);
+                        let mut bare = vec![0u8; 2 * n as usize];
+                        bare[..root].copy_from_slice(&windows[..root]);
+                        // SAFETY: a version block with room behind it.
+                        let ok = unsafe { query_a(bare.as_mut_ptr(), pa.as_ptr(), &mut v, &mut len) };
+                        assert_eq!(ok, 1, "{f}: {p}, no signature");
+                        assert_eq!(v as usize - bare.as_ptr() as usize, ansi_place(root, false, node.value_at()).0, "{f}: A {p}, no signature");
+                    }
                 }
                 None => assert_eq!(ok, 0, "{f}: {p}"),
             }

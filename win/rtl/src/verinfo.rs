@@ -11,7 +11,8 @@
 //! GetFileVersionInfo copies the resource and writes the signature
 //! `FE2X` after it, and VerQueryValueA keeps the ANSI forms of text values
 //! in the room behind, each at the offset of its Unicode form plus the
-//! resource's length plus 4.
+//! resource's length plus 4 (elsewhere when the signature is not there:
+//! see [`ansi_place`]).
 
 /// The signature after the copied resource.
 pub const SIGNATURE: &[u8; 4] = b"FE2X";
@@ -129,9 +130,17 @@ pub fn query(b: &[u8], path: &[u16]) -> Option<Node> {
 }
 
 /// Where VerQueryValueA puts the ANSI form of a text value whose Unicode
-/// form is at `value_at`, in a buffer whose root is `root_len` bytes.
-pub fn ansi_at(root_len: usize, value_at: usize) -> usize {
-    value_at + root_len + 4
+/// form is at `value_at`, in a buffer whose root is `root_len` bytes, and
+/// how many bytes it may take there. `signed`: the signature follows the
+/// root (a buffer from GetFileVersionInfo, which made the room behind it):
+/// the value's offset plus the root's length plus 4, up to the end of that
+/// room. Without it (the resource copied some other way, often into no more
+/// than its own size) Windows writes less far: at the root's length plus
+/// half the value's offset (measured); the room is taken to end where half
+/// the root's length past the root does (on a single-byte code page the
+/// value always fits).
+pub fn ansi_place(root_len: usize, signed: bool, value_at: usize) -> (usize, usize) {
+    if signed { (value_at + root_len + 4, root_len.saturating_sub(value_at)) } else { (root_len + value_at / 2, root_len.saturating_sub(value_at) / 2) }
 }
 
 /// How much of resource `res` is the version information: the root's
