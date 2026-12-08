@@ -776,6 +776,31 @@ static void damaged(const char *what, const char *file)
     version_of("the copy", file);
 }
 
+/* The program's file in memory, padded (see below), and its section
+   holding the resource directory; NULL if it cannot be read. */
+static unsigned char *program_file(DWORD *padded, IMAGE_SECTION_HEADER **rsrc)
+{
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD len = GetFileSize(f, NULL), got;
+    *padded = (len + 0xFFFF) / 0x10000 * 0x10000 + 0x8000;
+    unsigned char *file = (unsigned char *)calloc(1, *padded);
+    ReadFile(f, file, len, &got, NULL);
+    CloseHandle(f);
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(file + ((IMAGE_DOS_HEADER *)file)->e_lfanew);
+    DWORD dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
+    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt);
+    *rsrc = NULL;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if (dir >= s[i].VirtualAddress && dir < s[i].VirtualAddress + s[i].SizeOfRawData)
+            *rsrc = &s[i];
+    if (!*rsrc || got != len) {
+        printf("  no resource section\n");
+        free(file);
+        return NULL;
+    }
+    return file;
+}
+
 /* Copies of the program whose resources lie past the end of the file.
    The copies are padded with zeros to the middle of a 64 KiB block: a view
    of the file ends there on Windows, and nothing else can be mapped in the
@@ -783,26 +808,14 @@ static void damaged(const char *what, const char *file)
 static void past_the_end(void)
 {
     char name[MAX_PATH];
+    DWORD padded;
+    IMAGE_SECTION_HEADER *rsrc;
     printf("== copies of the program with resources past their end\n");
     strcpy(name, path);
     strcpy(name + strlen(name) - 4, ".cut");
-    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    DWORD len = GetFileSize(f, NULL), got;
-    DWORD padded = (len + 0xFFFF) / 0x10000 * 0x10000 + 0x8000;
-    unsigned char *file = (unsigned char *)calloc(1, padded);
-    ReadFile(f, file, len, &got, NULL);
-    CloseHandle(f);
-    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(file + ((IMAGE_DOS_HEADER *)file)->e_lfanew);
-    DWORD dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
-    IMAGE_SECTION_HEADER *s = IMAGE_FIRST_SECTION(nt), *rsrc = NULL;
-    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
-        if (dir >= s[i].VirtualAddress && dir < s[i].VirtualAddress + s[i].SizeOfRawData)
-            rsrc = &s[i];
-    if (!rsrc || got != len) {
-        printf("  no resource section\n");
-        free(file);
+    unsigned char *file = program_file(&padded, &rsrc);
+    if (!file)
         return;
-    }
     DWORD raw = rsrc->PointerToRawData;
     DWORD beyond = padded + 0x1000;
 
@@ -826,6 +839,41 @@ static void past_the_end(void)
     rsrc->Misc.VirtualSize = rsrc->SizeOfRawData;
     write_bytes(name, file, padded);
     damaged("the data of 310 a page past the end", name);
+    DeleteFileA(name);
+    free(file);
+}
+
+/* Copies of the program with headers laid out as linkers do not: a
+   resource directory whose size runs past its section's raw data (only
+   where it starts matters), and a section table past the first 4 KiB. */
+static void laid_out_otherwise(void)
+{
+    char name[MAX_PATH];
+    DWORD padded;
+    IMAGE_SECTION_HEADER *rsrc;
+    printf("== copies of the program laid out otherwise\n");
+    strcpy(name, path);
+    strcpy(name + strlen(name) - 4, ".cut");
+    unsigned char *file = program_file(&padded, &rsrc);
+    if (!file)
+        return;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)file;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(file + dos->e_lfanew);
+    IMAGE_DATA_DIRECTORY *d = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE];
+    DWORD size = d->Size;
+    d->Size = rsrc->SizeOfRawData - (d->VirtualAddress - rsrc->VirtualAddress) + 0x1000;
+    write_bytes(name, file, padded);
+    damaged("the resource directory's size past its section", name);
+    d->Size = size;
+
+    /* The headers moved so that the section table starts at 4 KiB (over
+       code, which a data file does not need). */
+    DWORD headers = 4 + sizeof(IMAGE_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader + 40 * nt->FileHeader.NumberOfSections;
+    LONG at = 0x1000 - (LONG)(4 + sizeof(IMAGE_FILE_HEADER) + nt->FileHeader.SizeOfOptionalHeader);
+    memmove(file + at, file + dos->e_lfanew, headers);
+    dos->e_lfanew = at;
+    write_bytes(name, file, padded);
+    damaged("the section table past the first 4 KiB", name);
     DeleteFileA(name);
     free(file);
 }
@@ -865,6 +913,7 @@ int main(void)
     printf("  LoadLibraryExA as a data file: %d, error %lu\n", h == NULL, e);
     same_names();
     past_the_end();
+    laid_out_otherwise();
     DeleteFileA(copy);
     DeleteFileA(text);
     return 0;

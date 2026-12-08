@@ -296,6 +296,7 @@ fn host_resources_match_ntdll_and_kernel32() {
         }
         // The tree as a mapped image has it, and as the file has it.
         let off = pe::rva_to_offset(&file, &h, rva, size).unwrap() as usize;
+        assert_eq!(pe::rva_to_file_offset(&file, &h, rva), Some(off as u32), "{}", path.display());
         let tree_bytes = &file[off..off + size as usize];
         let t = Tree::new(tree_bytes);
         // A copy: a file already loaded as a module (kernel32.dll) would

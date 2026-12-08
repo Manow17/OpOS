@@ -110,14 +110,27 @@ impl Module {
             _ => return Err(STATUS_RESOURCE_DATA_NOT_FOUND),
         };
         // SAFETY: the readable part of the module's first page.
-        let first = unsafe { bytes(base, readable_len(allocation, base, 0x1000)) };
+        let mut first = unsafe { bytes(base, readable_len(allocation, base, 0x1000)) };
         let headers = pe::parse_data_headers(first).map_err(|_| STATUS_RESOURCE_DATA_NOT_FOUND)?;
+        // The section table may go on past the first page.
+        let table_end = headers.section_table.saturating_add(40 * headers.sections);
+        if table_end > first.len() {
+            // SAFETY: the readable part of the module, from its start.
+            first = unsafe { bytes(base, readable_len(allocation, base, table_end)) };
+        }
         let (rva, size) = headers.dir(pe::DIR_RESOURCE);
         if rva == 0 || size == 0 {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);
         }
         let mut m = Module { base, raw, allocation, headers, first, tree: &[], cut: false };
-        let at = m.start(rva, size).ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)?;
+        // A file read as data: only where the directory starts is looked up
+        // in the section table, as on Windows; the rest is read from the
+        // file as it comes, as far as the file goes.
+        let at = if raw {
+            base + pe::rva_to_file_offset(m.first, &m.headers, rva).ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)? as usize
+        } else {
+            m.start(rva, size).ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)?
+        };
         let have = readable_len(allocation, at, size as usize);
         if have < size as usize && !raw {
             return Err(STATUS_RESOURCE_DATA_NOT_FOUND);

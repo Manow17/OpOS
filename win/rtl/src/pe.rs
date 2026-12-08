@@ -253,6 +253,25 @@ pub fn rva_to_offset(d: &[u8], h: &Headers, rva: u32, len: u32) -> Option<u32> {
     None
 }
 
+/// Where the byte at `rva` lies in the file of an image read as plain
+/// data, as Windows finds the start of a data directory there (only the
+/// start is converted; what follows is read from the file as it comes): in
+/// the headers, or in the first section whose raw data holds it (from its
+/// virtual address, its raw data's size on). Whether the file is that long
+/// is the caller's to check.
+pub fn rva_to_file_offset(d: &[u8], h: &Headers, rva: u32) -> Option<u32> {
+    if rva < h.size_of_headers {
+        return Some(rva);
+    }
+    for i in 0..h.sections {
+        let s = section(d, h, i).ok()?;
+        if rva >= s.rva && rva - s.rva < s.raw_size {
+            return s.raw_offset.checked_add(rva - s.rva);
+        }
+    }
+    None
+}
+
 /// A laid-out image (headers and sections at their RVAs).
 pub trait ImageMem {
     /// Size of the image in memory.
