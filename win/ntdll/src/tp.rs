@@ -34,7 +34,7 @@
 //! serves its own process only.
 
 use crate::ldr::{LdrAddRefDll, LdrUnloadDll};
-use crate::nt::{NtClose, NtCreateEvent, NtCreateThreadEx, NtQuerySystemTime, NtReleaseMutant, NtReleaseSemaphore, NtSetEvent, NtWaitForMultipleObjects, NtWaitForSingleObject};
+use crate::nt::{NtClose, NtCreateEvent, NtCreateThreadEx, NtQuerySystemTime, NtReleaseMutant, NtReleaseSemaphore, NtSetEvent, NtWaitForMultipleObjects};
 use crate::sync::{CondVar, RtlLeaveCriticalSection, SrwLock};
 use crate::teb;
 use alloc::boxed::Box;
@@ -55,9 +55,11 @@ const WAIT_ABANDONED_0: u32 = 0x80;
 const WAIT_TIMEOUT: u32 = 258;
 
 const CURRENT_PROCESS: usize = usize::MAX;
+const CURRENT_THREAD: usize = usize::MAX - 1;
 const THREAD_ALL_ACCESS: usize = 0x1F_FFFF;
 const EVENT_ALL_ACCESS: usize = 0x1F_0003;
-/// NtWaitForMultipleObjects: wait for any.
+/// NtWaitForMultipleObjects: wait for all at once, or for any.
+const WAIT_ALL: usize = 0;
 const WAIT_ANY: usize = 1;
 
 /// Threads a pool may have unless told otherwise.
@@ -723,11 +725,12 @@ unsafe extern "system" fn wait_main(group: usize) -> u32 {
                 }
             } else if status < 0 {
                 // A handle that cannot be waited on (closed meanwhile):
-                // those waits end without a callback.
+                // those waits end without a callback. The others stay as
+                // they are (if none is bad, the set is just made again).
                 let mut i = 0;
                 while i < (&(*g).waits).len() {
                     let w = (&(*g).waits)[i];
-                    if NtWaitForSingleObject((*w).wait_handle, 0, &raw const ZERO as usize) < 0 {
+                    if !can_wait_on((*w).wait_handle) {
                         remove_wait(g, i);
                     } else {
                         i += 1;
@@ -739,6 +742,19 @@ unsafe extern "system" fn wait_main(group: usize) -> u32 {
 }
 
 static ZERO: i64 = 0;
+
+/// Whether `handle` can be waited on, found without taking anything from
+/// the object (a wait for it alone would reset an auto-reset event, take a
+/// semaphore's count or a mutex, which the wait set on it would then miss).
+/// It is waited for together with the running thread itself, all of them
+/// at once and with no time to wait: the thread is not signaled while it
+/// runs, so the wait cannot be satisfied and gives STATUS_TIMEOUT for a
+/// handle that can be waited on, an error for one that cannot.
+fn can_wait_on(handle: usize) -> bool {
+    let handles = [handle, CURRENT_THREAD];
+    // SAFETY: two handles and a zero timeout, all valid memory.
+    unsafe { NtWaitForMultipleObjects(2, handles.as_ptr() as usize, WAIT_ALL, 0, &raw const ZERO as usize) >= 0 }
+}
 
 /// The wait at `i` of `g` is over: its callback is queued with `result`.
 ///

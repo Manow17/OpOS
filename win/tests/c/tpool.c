@@ -844,6 +844,38 @@ int main(void)
         WaitForThreadpoolWaitCallbacks(pw, TRUE);
         CloseThreadpoolWait(pw);
     }
+
+    /* A wait whose handle is closed while it waits (undefined; Windows goes
+       on waiting for the object, which nothing can signal any more) takes
+       nothing from the other waits: an auto-reset event or a semaphore that
+       another wait is set on afterwards still ends that wait. */
+    for (int k = 0; k < 2; k++) {
+        HANDLE closed = CreateEventA(NULL, FALSE, FALSE, NULL);
+        HANDLE other = k == 0 ? CreateEventA(NULL, FALSE, TRUE, NULL) : CreateSemaphoreA(NULL, 1, 5, NULL);
+        PTP_WAIT w1 = CreateThreadpoolWait(count_wait, NULL, NULL);
+        PTP_WAIT w2 = CreateThreadpoolWait(on_wait, (PVOID)0x3A17, NULL);
+        expected_wait = w2;
+        wcount = 0;
+        wait_count = 0;
+        last_result = 77;
+        ResetEvent(wait_event);
+        SetThreadpoolWait(w1, closed, NULL);
+        Sleep(50);
+        CloseHandle(closed);
+        SetThreadpoolWait(w2, other, NULL);
+        DWORD r = WaitForSingleObject(wait_event, 5000);
+        WaitForThreadpoolWaitCallbacks(w2, FALSE);
+        LONG left = -1;
+        if (k == 1)
+            ReleaseSemaphore(other, 1, &left);
+        printf("a wait whose handle was closed, then another set on %s: it ended: %s, result %lu, callbacks %ld; the closed one's %ld", k == 0 ? "an event already set" : "a semaphore with one count", yes(r == WAIT_OBJECT_0), last_result, wait_count, wcount);
+        if (k == 1)
+            printf("; count left %ld", left);
+        printf("\n");
+        CloseThreadpoolWait(w2);
+        CloseThreadpoolWait(w1);
+        CloseHandle(other);
+    }
     printf("done\n");
     return 0;
 }
