@@ -204,6 +204,24 @@ static void wcstombs_s_limits(void)
     setlocale(LC_ALL, "C");
 }
 
+/* The UCRT's %lc, %ls and %l[ store a narrow byte sign-extended in every
+   locale; msvcrt converts it. */
+static void narrow_to_wide_scan(void)
+{
+    const char *loc[] = {"C", "English_United States.1252"};
+    for (int t = 0; t < 2; t++) {
+        setlocale(LC_ALL, loc[t]);
+        wchar_t w[3][4];
+        memset(w, 0xCC, sizeof w);
+        int r = sscanf("\xE9\x80 \x80\xFFz \xE9", "%2lc %ls %l[^z]", w[0], w[1], w[2]);
+        printf("%s sscanf %%lc %%ls %%l[: %d", loc[t], r);
+        for (int i = 0; i < 3; i++)
+            printf(" | %X %X %X", (unsigned)w[i][0], (unsigned)w[i][1], (unsigned)w[i][2]);
+        printf("\n");
+    }
+    setlocale(LC_ALL, "C");
+}
+
 /* wctomb_s: a null buffer with a size asks whether the encoding has
    shift states (0, length 0); a size of 0 is checked after the character
    (EILSEQ before ERANGE). */
@@ -515,6 +533,7 @@ int main(void)
     }
     negative_classes();
     wcstombs_s_limits();
+    narrow_to_wide_scan();
     wctomb_s_sizes();
     printf("end: \"%s\"\n", setlocale(LC_ALL, NULL));
     return 0;

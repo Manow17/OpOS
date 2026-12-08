@@ -33,8 +33,8 @@
 //!   conversion, else it is itself a conversion (as `%i`).
 //! * In the wide functions without the legacy option (0x2), `%c`, `%C`,
 //!   `%s`, `%S` and `%[` all store narrow characters. A narrow byte stored
-//!   as a wide character in the C locale is sign-extended (0xE9 becomes
-//!   0xFFE9).
+//!   as a wide character is sign-extended in every locale (0xE9 becomes
+//!   0xFFE9; msvcrt converts it by the locale's code page).
 //! * A `%c` cut short by the end of the input fails, except with the
 //!   msvcrt-compatibility option (0x4).
 //!
@@ -145,8 +145,7 @@ pub const EOF: i32 = -1;
 pub trait Locale: Convert {
     /// `isspace` (narrow) or `iswspace` (wide) of a unit.
     fn is_space(&self, c: u32) -> bool;
-    /// True for the "C" locale, where the UCRT turns narrow bytes into wide
-    /// characters by sign extension.
+    /// True for the "C" locale.
     fn is_c(&self) -> bool {
         false
     }
@@ -860,7 +859,7 @@ impl Scan<'_, '_> {
         let room = if terminate { size.saturating_sub(1) } else { size };
         let mut out = Store { p, room, n: 0, wide: wide_dest, suppress };
         let src_wide = self.wide;
-        let sign_extend = !self.opt.msvcrt && self.loc.is_c();
+        let sign_extend = !self.opt.msvcrt;
         let loc = self.loc;
         let mut f = Field::new(self.r, width, !self.opt.msvcrt);
         let mut taken = 0usize;
