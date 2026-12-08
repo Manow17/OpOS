@@ -38,6 +38,12 @@ impl WaitQueue {
                 q.push_back(me);
             }
             super::schedule();
+            // Woken by `wake_one` (which took the entry) or by someone else:
+            // a queued APC, a resume, a kill. Such a wake leaves the entry
+            // queued, and a stale entry would swallow a later `wake_one`
+            // meant for another waiter, which would then sleep on.
+            let me = super::current();
+            self.waiters.lock().retain(|t| !Arc::ptr_eq(t, &me));
         }
     }
 

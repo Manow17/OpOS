@@ -153,6 +153,7 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     // Phase 4: APCs and thread suspension.
     ("suspended_threads_run_no_user_code", suspended_threads_run_no_user_code),
     ("windows_apcs_and_suspension", windows_apcs_and_suspension),
+    ("mutex_waiter_survives_a_foreign_wake", mutex_waiter_survives_a_foreign_wake),
     // Phase 4: waitable file objects, completion ports, pipes.
     ("file_objects_signal_on_completion", asyncio::file_objects_signal_on_completion),
     ("completion_ports_queue_packets", asyncio::completion_ports_queue_packets),
@@ -929,6 +930,73 @@ fn mutex_counter_is_exact() -> TestResult {
     check!(m.try_lock().is_none(), "try_lock succeeded on a held mutex");
     drop(held);
     check!(m.try_lock().is_some(), "try_lock failed on a free mutex");
+    Ok(())
+}
+
+/// Waits up to `ms` for `t` to block; false if it did not.
+fn blocks_within(t: &Arc<sched::Thread>, ms: u64) -> bool {
+    let deadline = cpu::rdtsc() + time::us_to_ticks(ms * 1000);
+    while t.state() != sched::State::Blocked {
+        if cpu::rdtsc() >= deadline {
+            return false;
+        }
+        sched::sleep_ms(1);
+    }
+    true
+}
+
+/// A thread blocked on a mutex can be woken by something other than the
+/// mutex (an APC queued to it, the last resume). It must leave no entry
+/// behind in the mutex's queue: a stale one swallowed the wake-up of the
+/// next waiter, which then slept on (and could not be killed).
+fn mutex_waiter_survives_a_foreign_wake() -> TestResult {
+    let m = Arc::new(Mutex::new(()));
+    let (t_has_it, t_may_go, c_has_it) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let held = m.lock();
+    let t = {
+        let (m, has, go) = (m.clone(), t_has_it.clone(), t_may_go.clone());
+        sched::spawn("mutex-t", move || {
+            let g = m.lock();
+            has.store(true, Ordering::SeqCst);
+            while !go.load(Ordering::SeqCst) {
+                sched::sleep_ms(1);
+            }
+            drop(g);
+        })
+    };
+    check!(blocks_within(&t, 2000), "the first waiter never blocked");
+    // The wake an APC or a resume gives: the waiter finds the mutex still
+    // held and waits again.
+    sched::wake(&t);
+    sched::sleep_ms(5);
+    check!(blocks_within(&t, 2000), "the first waiter did not wait again");
+    drop(held);
+    let deadline = cpu::rdtsc() + time::us_to_ticks(2_000_000);
+    while !t_has_it.load(Ordering::SeqCst) {
+        check!(cpu::rdtsc() < deadline, "the first waiter never got the mutex");
+        sched::sleep_ms(1);
+    }
+    let c = {
+        let (m, has) = (m.clone(), c_has_it.clone());
+        sched::spawn("mutex-c", move || {
+            let _g = m.lock();
+            has.store(true, Ordering::SeqCst);
+        })
+    };
+    check!(blocks_within(&c, 2000), "the second waiter never blocked");
+    t_may_go.store(true, Ordering::SeqCst);
+    let deadline = cpu::rdtsc() + time::us_to_ticks(500_000);
+    while !c_has_it.load(Ordering::SeqCst) && cpu::rdtsc() < deadline {
+        sched::sleep_ms(1);
+    }
+    let woken = c_has_it.load(Ordering::SeqCst);
+    if !woken {
+        // Let the stranded waiter go, so the test can end.
+        drop(m.lock());
+    }
+    t.join();
+    c.join();
+    check!(woken, "the second waiter was not woken when the mutex was released");
     Ok(())
 }
 
