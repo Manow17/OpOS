@@ -5,8 +5,10 @@
    signaled; waits that are not alertable leaving them queued; an
    APC that queues another; an APC queued to a thread created suspended,
    which runs before the thread's start routine; NtTestAlert; waitable
-   timer completion routines; and the errors. Only results and the order
-   of the calls are printed. */
+   timer completion routines (a thread waiting alertably for the timer
+   takes the timer, and the routine runs at its next alertable wait; a
+   timer closed while its routine is queued, then another); and the
+   errors. Only results and the order of the calls are printed. */
 #include <windows.h>
 #include <stdio.h>
 
@@ -108,6 +110,31 @@ static void CALLBACK on_timer(LPVOID arg, DWORD low, DWORD high)
         timer_arg_ok = 0;
     InterlockedIncrement(&timer_calls);
     note('t');
+}
+
+static volatile LONG ran_a, ran_b;
+
+static void CALLBACK routine_a(LPVOID arg, DWORD low, DWORD high)
+{
+    (void)arg;
+    (void)low;
+    (void)high;
+    InterlockedIncrement(&ran_a);
+}
+
+static void CALLBACK routine_b(LPVOID arg, DWORD low, DWORD high)
+{
+    (void)arg;
+    (void)low;
+    (void)high;
+    InterlockedIncrement(&ran_b);
+}
+
+/* Runs the APCs still queued to this thread. */
+static void drain(void)
+{
+    while (SleepEx(0, TRUE) == WAIT_IO_COMPLETION)
+        ;
 }
 
 int main(void)
@@ -244,5 +271,40 @@ int main(void)
     CancelWaitableTimer(tm);
     printf("routine argument right: %s\n", timer_arg_ok ? "yes" : "no");
     CloseHandle(tm);
+
+    /* The thread that set a timer with a routine waits alertably for it:
+       the wait takes the timer (WAIT_OBJECT_0), and the routine runs at
+       the next alertable wait. */
+    for (int manual = 0; manual < 2; manual++) {
+        drain();
+        HANDLE t = CreateWaitableTimerA(NULL, manual, NULL);
+        due.QuadPart = -30 * 10000;
+        ran_a = 0;
+        SetWaitableTimer(t, &due, 0, routine_a, NULL, FALSE);
+        DWORD w = WaitForSingleObjectEx(t, INFINITE, TRUE);
+        LONG during = ran_a;
+        DWORD s = SleepEx(2000, TRUE);
+        DWORD after = WaitForSingleObject(t, 0);
+        printf("%s timer, alertable wait for it: %s, routine ran during it: %ld; SleepEx: %s, ran: %ld; still signaled: %s\n",
+               manual ? "manual-reset" : "auto-reset", name(w), during, name(s), ran_a, after == WAIT_OBJECT_0 ? "yes" : "no");
+        CancelWaitableTimer(t);
+        CloseHandle(t);
+    }
+
+    /* A timer closed while its routine is queued, then another timer:
+       both routines run. */
+    drain();
+    ran_a = ran_b = 0;
+    HANDLE a = CreateWaitableTimerA(NULL, FALSE, NULL);
+    due.QuadPart = -10 * 10000;
+    SetWaitableTimer(a, &due, 0, routine_a, NULL, FALSE);
+    Sleep(60);
+    CloseHandle(a);
+    HANDLE b = CreateWaitableTimerA(NULL, FALSE, NULL);
+    SetWaitableTimer(b, &due, 0, routine_b, NULL, FALSE);
+    Sleep(60);
+    r = SleepEx(0, TRUE);
+    printf("a timer closed with its routine queued, then another: SleepEx %s, routines ran %ld and %ld\n", name(r), ran_a, ran_b);
+    CloseHandle(b);
     return 0;
 }

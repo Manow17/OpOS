@@ -118,6 +118,10 @@ struct TimerApc {
 pub struct Timer {
     /// Notification (manual-reset) timer; else synchronization.
     pub(crate) manual: bool,
+    /// The timer's identity in the APCs it queues: a number no other timer
+    /// gets, so a new timer at the address of a closed one whose APC is
+    /// still queued is not taken for it.
+    id: usize,
     pub(crate) header: DCell<Header>,
     state: DCell<TimerState>,
 }
@@ -129,12 +133,14 @@ static KICKED: AtomicBool = AtomicBool::new(false);
 
 impl Timer {
     pub fn new(manual: bool) -> Self {
-        Self { manual, header: DCell::new(Header::new(0)), state: DCell::new(TimerState { due: None, period: 0, generation: 0, apc: None }) }
+        static NEXT_ID: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Self { manual, id, header: DCell::new(Header::new(0)), state: DCell::new(TimerState { due: None, period: 0, generation: 0, apc: None }) }
     }
 
     /// The timer's identity in the APCs it queues.
     fn id(&self) -> usize {
-        core::ptr::from_ref(self) as usize
+        self.id
     }
 
     /// Forgets the completion routine of the current setting, and takes its
@@ -237,18 +243,23 @@ fn fire_expired() -> Option<u64> {
                     st.due = Some(at);
                 }
                 let periodic = st.period != 0;
-                if let Some(apc) = &st.apc {
-                    if let Some(thread) = apc.thread.upgrade() {
+                let apc = st.apc.as_ref().map(|a| (a.thread.clone(), a.routine, a.context));
+                // The timer is signaled first: a thread waiting alertably
+                // for it (the one that set it, say) takes it, and its
+                // completion routine runs at the next alertable wait, as
+                // on Windows (WAIT_OBJECT_0, not WAIT_IO_COMPLETION).
+                t.header.get(&mut g).signal = 1;
+                dispatcher::wake_waiters(&mut g, &Waitable::Timer(t.clone()));
+                if let Some((thread, routine, context)) = apc {
+                    if let Some(thread) = thread.upgrade() {
                         let time = crate::time::now_filetime();
-                        let a = super::apc::Apc { routine: apc.routine, arguments: [apc.context, time & 0xFFFF_FFFF, time >> 32], timer: t.id() };
+                        let a = super::apc::Apc { routine, arguments: [context, time & 0xFFFF_FFFF, time >> 32], timer: t.id() };
                         // A thread that has ended gets no more; its timer
                         // still signals.
                         let _ = super::apc::queue(&thread, a);
                         targets.push(thread);
                     }
                 }
-                t.header.get(&mut g).signal = 1;
-                dispatcher::wake_waiters(&mut g, &Waitable::Timer(t.clone()));
                 if periodic {
                     keep.push((at, w, generation));
                     next = Some(next.map_or(at, |n| n.min(at)));
