@@ -187,19 +187,7 @@ pub fn create_section(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) ->
         if rights & need != need {
             return Err(ACCESS_DENIED);
         }
-        let len = file.info().map_err(super::file_status)?.size;
-        let size = match size {
-            0 if len == 0 => return Err(MAPPED_FILE_SIZE_ZERO),
-            0 => len,
-            s => s,
-        };
-        // A writable section longer than its file extends the file.
-        if size > len {
-            if data_part(protect) != prot::READWRITE {
-                return Err(SECTION_TOO_BIG);
-            }
-            file.set_size(size).map_err(super::file_status)?;
-        }
+        // Size 0: the file's length (read with the section's lock held).
         DataSection::of_file(&file, size, protect)?
     };
     let object = Arc::new(SectionObject::Data(data));

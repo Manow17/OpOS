@@ -804,6 +804,12 @@ pub fn open_at(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposi
     let mut access = access;
     // May the existing file `key` be opened (and truncated) now?
     let admit = |key: u64, is_dir: bool, readonly: bool, access: &mut Access| -> Result<()> {
+        // Sections link and unlink a file's pages with the volume locked,
+        // as it is here: a mapped file is never cut short (Windows refuses
+        // with STATUS_USER_MAPPED_FILE, also once only views are left).
+        if truncates && vol.nodes.lock().get(&key).is_some_and(|n| n.mapped.lock().is_some()) {
+            return Err(Error::Mapped);
+        }
         if readonly && !is_dir && access.nt {
             if truncates {
                 return Err(Error::AccessDenied);
@@ -1096,6 +1102,11 @@ impl File {
     /// newer than the disk (views write them there), so they are read from
     /// memory.
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        // While sections map the file, the last of them could write its
+        // pages back and unlink them between the read and the overlay,
+        // which would leave the disk's older bytes in `buf`: the data lock
+        // keeps the two apart.
+        let _order = self.mapping().is_some().then(|| self.node.data.lock());
         let n = self.read_direct(offset, buf)?;
         if let Some(seg) = self.mapping() {
             seg.overlay(offset, &mut buf[..n]);
@@ -1181,8 +1192,11 @@ impl File {
 
     /// Links (or with None unlinks) the file's segment; returns the one it
     /// replaced, to be dropped by the caller outside any lock. Called with
-    /// [`File::data_lock`] held.
+    /// [`File::data_lock`] held. The volume is locked meanwhile, so an open
+    /// that truncates (which checks for a segment with the volume locked)
+    /// never cuts a file that has just been mapped.
     pub fn set_mapping(&self, seg: Option<Arc<crate::mm::section::Segment>>) -> Option<Arc<crate::mm::section::Segment>> {
+        let _volume = self.volume.fs.lock();
         core::mem::replace(&mut *self.node.mapped.lock(), seg)
     }
 
@@ -1221,6 +1235,17 @@ impl File {
 
     pub fn set_size(&self, size: u64) -> Result<()> {
         let _order = self.node.data.lock();
+        // While sections map the file it may grow, not shrink (checked
+        // under the data lock, which a new section takes to link itself).
+        if self.mapping().is_some() && size < self.info()?.size {
+            return Err(Error::Mapped);
+        }
+        self.set_size_locked(size)
+    }
+
+    /// Sets the size, for a caller that holds [`File::data_lock`] (a
+    /// section that extends the file it maps).
+    pub fn set_size_locked(&self, size: u64) -> Result<()> {
         self.modified.store(true, Ordering::Release);
         match &mut *self.volume.fs.lock() {
             FsKind::Opfs(f) => f.truncate(self.ino(), size),

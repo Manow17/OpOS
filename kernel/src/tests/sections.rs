@@ -235,6 +235,14 @@ pub fn file_sections_coherent_with_file_io() -> TestResult {
     let s = DataSection::of_file(&f, data.len() as u64, prot::READWRITE).map_err(|e| format!("section: {}", nt::name(e)))?;
     check!(f.mapping().is_some(), "the file has no segment");
     check!(f.shrink_blocked(5_000) && !f.shrink_blocked(20_000), "shrinking a mapped file is not refused");
+    // Cutting it short is refused while it is mapped, also by an open
+    // that truncates (STATUS_USER_MAPPED_FILE, as on Windows).
+    check!(f.set_size(5_000) == Err(opos_storage::Error::Mapped), "a mapped file was cut short");
+    for disp in [Disposition::Overwrite, Disposition::OverwriteIf, Disposition::Supersede] {
+        let r = vfs::open(&v, rel, disp, Some(false), false);
+        check!(matches!(r, Err(opos_storage::Error::Mapped)), "a mapped file was opened with {disp:?}: {:?}", r.map(|(_, o)| o));
+    }
+    check!(f.info().map_err(|e| format!("info: {e:?}"))?.size == 10_000, "the mapped file changed size");
     let s2 = DataSection::of_file(&f, data.len() as u64, prot::READONLY).map_err(|e| format!("section: {}", nt::name(e)))?;
     check!(Arc::ptr_eq(&s.segment, &s2.segment), "two sections of one file have segments of their own");
     drop(s2);
@@ -287,6 +295,15 @@ pub fn file_sections_coherent_with_file_io() -> TestResult {
     f.read_direct(300, &mut buf).map_err(|e| format!("read: {e:?}"))?;
     check!(&buf == b"written then unmapped", "the last write did not reach the disk");
     check!(!f.shrink_blocked(5_000), "the file may still not shrink");
+    // Sections that ask for more than the file holds extend it; one that
+    // asks for less, or for the file's size (0), never shrinks it.
+    let big = DataSection::of_file(&f, 16_000, prot::READWRITE).map_err(|e| format!("section: {}", nt::name(e)))?;
+    let small = DataSection::of_file(&f, 12_000, prot::READWRITE).map_err(|e| format!("section: {}", nt::name(e)))?;
+    let whole = DataSection::of_file(&f, 0, prot::READONLY).map_err(|e| format!("section: {}", nt::name(e)))?;
+    check!(f.info().map_err(|e| format!("info: {e:?}"))?.size == 16_000 && whole.size == 16_000, "sections of 16000 and 12000 bytes left a file of {:?} bytes, a whole-file section of {}", f.info().map(|i| i.size), whole.size);
+    check!(DataSection::of_file(&f, 20_000, prot::READONLY).err() == Some(nt::SECTION_TOO_BIG), "a read-only section extended the file");
+    drop((big, small, whole));
+    check!(f.set_size(10_000).is_ok(), "the file could not shrink once its sections were gone");
     drop(f);
     vfs::delete(&v, rel).map_err(|e| format!("delete {rel}: {e:?}"))?;
     Ok(())

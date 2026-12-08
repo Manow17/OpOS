@@ -64,6 +64,9 @@ pub enum Error {
     /// The volume stopped accepting changes after a failed write; it must
     /// be mounted again.
     ReadOnly,
+    /// The file is mapped into memory by a section, so it may not be cut
+    /// short (the kernel's file layer reports this; the formats never do).
+    Mapped,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

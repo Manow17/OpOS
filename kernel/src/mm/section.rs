@@ -343,8 +343,25 @@ impl DataSection {
     /// A section of the first `size` bytes of `file` (the file already
     /// holds them), sharing the file's segment with its other sections.
     pub fn of_file(file: &Arc<File>, size: u64, prot: u32) -> Result<Arc<DataSection>, NtStatus> {
-        let pages = size.div_ceil(PAGE_SIZE);
+        // The file's size is read, and extended, in the same hold of the
+        // data lock that links the section: two sections made at once
+        // cannot shrink the file under each other, and a size change
+        // cannot cut into a section that has just been made.
         let order = file.data_lock();
+        let len = file.info().map_err(crate::syscall::file_status)?.size;
+        let size = match size {
+            0 if len == 0 => return Err(MAPPED_FILE_SIZE_ZERO),
+            0 => len,
+            s => s,
+        };
+        // A writable section longer than its file extends the file.
+        if size > len {
+            if prot != prot::READWRITE && prot != prot::EXECUTE_READWRITE {
+                return Err(SECTION_TOO_BIG);
+            }
+            file.set_size_locked(size).map_err(crate::syscall::file_status)?;
+        }
+        let pages = size.div_ceil(PAGE_SIZE);
         let segment = match file.mapping() {
             Some(s) => {
                 s.grow(pages)?;
