@@ -39,7 +39,7 @@ use opos_winabi::gui::{self as abi, CursorInfo};
 const FRONT: &str = "Front";
 const BACK: &str = "Back";
 /// At most this many frames for one step (ten seconds).
-const MAX_FRAMES: u32 = 600;
+pub const MAX_FRAMES: u32 = 600;
 const WS_MINIMIZE: u32 = 0x2000_0000;
 
 /// A busy wallpaper: diagonal bands of six colours with rings over them,
@@ -69,25 +69,29 @@ pub fn wallpaper(w: u32, h: u32) -> Image {
 
 /// One frame's work.
 #[derive(Clone, Copy)]
-struct Frame {
-    changed: bool,
-    compose_us: u64,
-    skipped: u64,
+pub struct Frame {
+    pub changed: bool,
+    pub compose_us: u64,
+    pub skipped: u64,
 }
 
-struct Run<'a> {
-    d: &'a mut Display,
-    s: Scene,
-    win: Windows,
-    p: Pointer,
-    c: CursorInfo,
-    failures: u32,
+/// A scene of windows driven by injected input, one frame at a time (the
+/// theme scene's, and the shell scene's in `shellscene.rs`).
+pub struct Run<'a> {
+    pub d: &'a mut Display,
+    pub s: Scene,
+    pub win: Windows,
+    pub p: Pointer,
+    pub c: CursorInfo,
+    pub failures: u32,
+    /// The scene's name, for failures.
+    pub name: &'static str,
 }
 
 impl Run<'_> {
     /// Waits for the next tick, applies the cursor and the windows,
     /// composes what changed and presents it.
-    fn frame(&mut self) -> Frame {
+    pub fn frame(&mut self) -> Frame {
         let f = self.d.wait_frame();
         let (_, c) = self.d.read_cursor(self.c.serial, Some(0));
         let mut changed = false;
@@ -107,13 +111,13 @@ impl Run<'_> {
         Frame { changed: changed || !g.is_empty(), compose_us, skipped: f.skipped }
     }
 
-    fn fail(&mut self, what: &str) {
-        say!("opcomp: FAILED: theme scene: {what} (cursor at {},{} buttons {:#x})", self.c.x, self.c.y, self.c.buttons);
+    pub fn fail(&mut self, what: &str) {
+        say!("opcomp: FAILED: {} scene: {what} (cursor at {},{} buttons {:#x})", self.name, self.c.x, self.c.y, self.c.buttons);
         self.failures += 1;
     }
 
     /// Frames until `done` (ten seconds at most: then a failure).
-    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> bool {
+    pub fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> bool {
         let mut n = 0;
         while !done(self) {
             n += 1;
@@ -128,7 +132,7 @@ impl Run<'_> {
 
     /// Frames until nothing has changed for six of them and nothing
     /// animates.
-    fn settle(&mut self) {
+    pub fn settle(&mut self) {
         let mut quiet = 0;
         for _ in 0..MAX_FRAMES {
             let f = self.frame();
@@ -142,7 +146,7 @@ impl Run<'_> {
 
     /// Moves the cursor to (x, y), at most 200 pixels each way per
     /// injection.
-    fn move_to(&mut self, x: i32, y: i32) {
+    pub fn move_to(&mut self, x: i32, y: i32) {
         while (self.c.x, self.c.y) != (x, y) {
             let (dx, dy) = ((x - self.c.x).clamp(-200, 200), (y - self.c.y).clamp(-200, 200));
             let want = (self.c.x + dx, self.c.y + dy);
@@ -153,14 +157,14 @@ impl Run<'_> {
         }
     }
 
-    fn button(&mut self, down: bool) {
+    pub fn button(&mut self, down: bool) {
         say!("OPOS-INJECT btn:left:{}", if down { "down" } else { "up" });
         let want = if down { abi::BUTTON_LEFT } else { 0 };
         self.until("the left button did not change", |s| s.c.buttons == want);
     }
 
     /// Clicks caption button `code` of window `title`.
-    fn click(&mut self, title: &str, code: u8) {
+    pub fn click(&mut self, title: &str, code: u8) {
         let Some((x, y)) = self.win.button_center(title, code) else {
             self.fail("no such caption button");
             return;
@@ -173,7 +177,7 @@ impl Run<'_> {
     /// Times an animation that `start` sets off: frames until one begins
     /// (ten seconds at most), then until none is left; prints
     /// OPOS-METRIC gui_anim.
-    fn timed(&mut self, kind: &str, start: impl FnOnce(&mut Self)) {
+    pub fn timed(&mut self, kind: &str, start: impl FnOnce(&mut Self)) {
         start(self);
         let mut n = 0;
         let mut first = None;
@@ -230,7 +234,7 @@ pub fn theme_scene(d: &mut Display, program: &str) -> u32 {
     }
     let (_, c) = d.read_cursor(0, Some(0));
     let p = Pointer::new(&mut s, c.x, c.y);
-    let mut r = Run { d, s, win, p, c, failures: 0 };
+    let mut r = Run { d, s, win, p, c, failures: 0, name: "theme" };
     r.win.pointer(&mut r.s, c.x, c.y, c.buttons != 0);
     // The cursor out of the way (over the wallpaper, left of the windows).
     r.move_to(100, 700);

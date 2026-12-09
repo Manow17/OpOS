@@ -23,6 +23,18 @@
 //! kept for that), minimizes (flies to the dock's place and fades) and is
 //! restored (the reverse). Animations are counted in frames of the frame
 //! clock (`opos_gfx::anim`), so frame `n` of one always looks the same.
+//!
+//! The desktop shell's windows (opshell.exe: the dock, the launcher,
+//! toasts) are ordinary windows that ask to be shown differently
+//! (NtUserShell SH_SET_COMPOSE, as a layered window with DWM attributes
+//! would on Windows): their pixels keep their own alpha
+//! (premultiplied), what is behind them is blurred, they have rounded
+//! corners and a shadow of that radius, and they appear and go their own
+//! way (rise from the bottom edge, slide in from the right, pop). A window
+//! minimizes to and is restored from where the dock says its icon is
+//! (SH_SET_MIN_RECT), and while user32's move loop drags a window to a
+//! snap zone the compositor shows where it would go: a glass preview
+//! under the window that grows from it.
 
 use crate::sys;
 use crate::theme::{self, Geometry, Look, Painter, rect_of};
@@ -32,6 +44,7 @@ use opos_gfx::anim::{self, Anim, Ease, ONE};
 use opos_gfx::{Content, Image, Rect, Scene};
 use opos_winabi::gui::{self as abi, SceneHeader, SceneSurface, SceneWindow};
 use opos_winabi::theme as t;
+use opos_winabi::user as ua;
 
 /// Room for windows in the first scene read (the buffer grows when a
 /// scene has more).
@@ -74,6 +87,19 @@ struct Win {
     motion: Option<Motion>,
     /// Shown minimized: its layers are hidden (after the animation).
     minimized: bool,
+    /// The snap preview shown under it while it is dragged.
+    preview: Option<Preview>,
+}
+
+/// A snap preview: a glass layer growing from the window to where it
+/// would go.
+struct Preview {
+    layer: u32,
+    to: Rect,
+    from: Rect,
+    /// It fades in (a new preview; a moved one is shown already).
+    fade: bool,
+    anim: Anim,
 }
 
 /// A window that went, closing.
@@ -81,9 +107,66 @@ struct Ghost {
     body: u32,
     shadow: Option<u32>,
     visible: Rect,
-    rounded: bool,
+    /// The corner radius of its shadow (None: it casts none).
+    shadow_r: Option<u32>,
     active: bool,
+    /// How it goes (`user::TRANSITION_*`).
+    transition: u32,
     anim: Anim,
+}
+
+/// The transition of compose value `c` (`user::TRANSITION_*`).
+fn transition(c: u32) -> u32 {
+    (c >> ua::CA_TRANSITION_SHIFT) & 0xFF
+}
+
+/// The corner radius a window's body is drawn with.
+fn body_radius(g: &Geometry, c: u32) -> u32 {
+    match (c >> ua::CA_RADIUS_SHIFT) & 0xFF {
+        0 => g.radius(),
+        r => r,
+    }
+}
+
+/// The corner radius of the shadow a window casts (None: it casts none).
+fn shadow_radius(g: &Geometry, c: u32) -> Option<u32> {
+    if c & ua::CA_SHADOW != 0 {
+        Some(body_radius(g, c))
+    } else {
+        g.rounded.then_some(t::WINDOW_RADIUS)
+    }
+}
+
+/// Frames of opening and of closing with transition `tr`.
+fn frames(tr: u32, opening: bool) -> u32 {
+    match (tr, opening) {
+        (ua::TRANSITION_RISE, _) => t::RISE_FRAMES,
+        (ua::TRANSITION_SLIDE, true) => t::SLIDE_IN_FRAMES,
+        (ua::TRANSITION_SLIDE, false) => t::SLIDE_OUT_FRAMES,
+        (ua::TRANSITION_POP, true) => t::POP_IN_FRAMES,
+        (ua::TRANSITION_POP, false) => t::POP_OUT_FRAMES,
+        (_, true) => t::OPEN_FRAMES,
+        (_, false) => t::CLOSE_FRAMES,
+    }
+}
+
+/// How a shell window of transition `tr` is drawn `t_` of the way in (0:
+/// gone, ONE: in place) on `screen`: risen from below the bottom edge,
+/// slid in from the right edge, or popped (grown a little and risen a
+/// little); faded in.
+fn appear(tr: u32, visible: Rect, screen: Rect, t_: u32) -> (Rect, u8) {
+    let op = anim::mix(0, 255, t_) as u8;
+    let rest = u64::from(ONE - t_.min(ONE));
+    let by = |d: i32| ((d.max(0) as u64 * rest) >> 16) as i32;
+    match tr {
+        ua::TRANSITION_RISE => (visible.offset(0, by(screen.y1 - visible.y0)), op),
+        ua::TRANSITION_SLIDE => (visible.offset(by(screen.x1 - visible.x0), 0), op),
+        _ => {
+            let s = t::POP_SCALE + (((ONE - t::POP_SCALE) as u64 * u64::from(t_)) >> 16) as u32;
+            let (cx, cy) = ((visible.x0 + visible.x1) / 2, (visible.y0 + visible.y1) / 2);
+            (anim::scale_about(visible, s, cx, cy).offset(0, by(t::POP_RISE)), op)
+        }
+    }
 }
 
 pub struct Windows {
@@ -101,14 +184,16 @@ pub struct Windows {
 }
 
 /// Copies rectangle `r` (surface coordinates) of a surface into `img` at
-/// `r` moved by (dx, dy), opaque, within `room` (image coordinates).
-fn copy(view: &SceneSurface, img: &mut Image, r: Rect, dx: i32, dy: i32, room: Rect) {
+/// `r` moved by (dx, dy), within `room` (image coordinates): opaque, or
+/// with the pixels' own alpha if `alpha`.
+fn copy(view: &SceneSurface, img: &mut Image, r: Rect, dx: i32, dy: i32, room: Rect, alpha: bool) {
     let r = r.intersect(&Rect::new(0, 0, view.width, view.height)).intersect(&room.offset(-dx, -dy));
     let r = r.intersect(&Rect::new(-dx, -dy, img.width as i32, img.height as i32));
     if r.is_empty() {
         return;
     }
     let w = img.width as usize;
+    let fill = if alpha { 0 } else { 0xFF00_0000 };
     for y in r.y0..r.y1 {
         // SAFETY: the view is mapped and holds `height` rows of `stride`
         // bytes; x and y lie inside it.
@@ -116,8 +201,20 @@ fn copy(view: &SceneSurface, img: &mut Image, r: Rect, dx: i32, dy: i32, room: R
         let iy = (y + dy) as usize;
         let dst = &mut img.pixels[iy * w..iy * w + w];
         for x in r.x0..r.x1 {
-            dst[(x + dx) as usize] = src[x as usize] | 0xFF00_0000;
+            dst[(x + dx) as usize] = src[x as usize] | fill;
         }
+    }
+}
+
+impl Win {
+    /// Whether its shadow is the active window's (the shell's floating
+    /// windows always cast that one).
+    fn shadow_active(&self) -> bool {
+        self.look.active || self.e.compose & ua::CA_SHADOW != 0
+    }
+
+    fn alpha(&self) -> bool {
+        self.e.compose & ua::CA_ALPHA != 0
     }
 }
 
@@ -147,11 +244,12 @@ fn window_text(hwnd: u64) -> Vec<u16> {
 }
 
 /// Where a window is drawn at progress `t` of a motion from `a` to `b`,
-/// and how opaque.
-fn pose(kind: Kind, visible: Rect, dock: Rect, a: &Anim, frame: u64) -> (Rect, u8) {
+/// and how opaque (`tr`: its transition; `screen`: where it comes from).
+fn pose(kind: Kind, tr: u32, visible: Rect, dock: Rect, screen: Rect, a: &Anim, frame: u64) -> (Rect, u8) {
     let raw = Anim { ease: Ease::Linear, ..*a }.at(frame);
     let t_ = a.at(frame);
     match kind {
+        Kind::Open if tr != ua::TRANSITION_WINDOW => appear(tr, visible, screen, t_),
         Kind::Open => {
             let s = t::OPEN_SCALE + (((ONE - t::OPEN_SCALE) as u64 * u64::from(t_)) >> 16) as u32;
             let (cx, cy) = ((visible.x0 + visible.x1) / 2, (visible.y0 + visible.y1) / 2);
@@ -166,8 +264,10 @@ fn pose(kind: Kind, visible: Rect, dock: Rect, a: &Anim, frame: u64) -> (Rect, u
 }
 
 /// Poses a window's layers: drawn into `dest` (its visible rectangle:
-/// unscaled) at `opacity`, its shadow following.
-fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, rounded: bool, active: bool, dest: Rect, opacity: u8) {
+/// unscaled) at `opacity`, its shadow (of corner radius `shadow_r`)
+/// following.
+#[allow(clippy::too_many_arguments)]
+fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, shadow_r: Option<u32>, active: bool, dest: Rect, opacity: u8) {
     let d = if dest == visible { None } else { Some(dest) };
     if scene.layer(body).is_some_and(|l| l.dest != d) {
         scene.set_dest(body, d);
@@ -176,7 +276,7 @@ fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, round
         scene.set_opacity(body, opacity);
     }
     if let Some(sid) = shadow {
-        set_shadow(scene, sid, dest, rounded, active);
+        set_shadow(scene, sid, dest, shadow_r, active);
         if scene.layer(sid).is_some_and(|l| l.opacity != opacity) {
             scene.set_opacity(sid, opacity);
         }
@@ -184,8 +284,8 @@ fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, round
 }
 
 /// Gives a shadow layer the shadow of a window drawn at `visible`.
-fn set_shadow(scene: &mut Scene, sid: u32, visible: Rect, rounded: bool, active: bool) {
-    let Some((r, sh)) = theme::shadow(visible, rounded, active) else {
+fn set_shadow(scene: &mut Scene, sid: u32, visible: Rect, shadow_r: Option<u32>, active: bool) {
+    let Some((r, sh)) = theme::shadow(visible, shadow_r, active) else {
         if scene.layer(sid).is_some_and(|l| l.visible) {
             scene.set_visible(sid, false);
         }
@@ -214,6 +314,12 @@ impl Windows {
             frame: 0,
             cursor: None,
         }
+    }
+
+    /// The serial of the scene last read (OpWaitDesktop waits for the
+    /// next).
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
     /// How many windows are layers now.
@@ -259,16 +365,61 @@ impl Windows {
         Some((w.geo.visible.x0 + (b[0] + b[2]) / 2, w.geo.visible.y0 + (b[1] + b[3]) / 2))
     }
 
-    /// Whether a window is opening, closing, minimizing or being restored.
+    /// Whether a window is opening, closing, minimizing or being restored
+    /// (or a snap preview growing).
     pub fn animating(&self) -> bool {
-        !self.ghosts.is_empty() || self.wins.iter().any(|w| w.motion.is_some())
+        !self.ghosts.is_empty() || self.wins.iter().any(|w| w.motion.is_some() || w.preview.as_ref().is_some_and(|p| !p.anim.done(self.frame)))
     }
 
-    /// Where minimized windows go: the dock's place.
+    /// Whether the window whose text starts with `title` is being shown a
+    /// snap preview, and where (what is seen of the window there).
+    pub fn preview_of(&self, title: &str) -> Option<[i32; 4]> {
+        self.find(title).and_then(|w| w.preview.as_ref()).map(|p| [p.to.x0, p.to.y0, p.to.x1, p.to.y1])
+    }
+
+    /// Whether a window whose text starts with `title` is shown (not
+    /// minimized).
+    pub fn shown(&self, title: &str) -> bool {
+        self.find(title).is_some_and(|w| !w.minimized)
+    }
+
+    /// What is seen of the window whose text starts with `title` (the
+    /// screen rectangle its body is drawn in), as the scene last showed
+    /// it.
+    pub fn visible_of(&self, title: &str) -> Option<Rect> {
+        self.find(title).map(|w| w.geo.visible)
+    }
+
+    /// Where the window whose text starts with `title` minimizes to, as
+    /// the dock said (empty: the default place).
+    pub fn min_rect_of(&self, title: &str) -> Option<[i32; 4]> {
+        self.find(title).map(|w| w.e.min_rect)
+    }
+
+    /// The client area's size of the window whose text starts with
+    /// `title`, as the scene last showed it.
+    pub fn client_size_of(&self, title: &str) -> Option<(i32, i32)> {
+        self.find(title).map(|w| (w.e.client[2] - w.e.client[0], w.e.client[3] - w.e.client[1]))
+    }
+
+    /// The whole text of the window whose text starts with `title`.
+    pub fn title_of(&self, title: &str) -> Option<alloc::string::String> {
+        self.find(title).map(|w| alloc::string::String::from_utf16_lossy(&w.title))
+    }
+
+    /// Where minimized windows go by default: the middle of the bottom
+    /// edge.
     fn dock(&self) -> Rect {
         let (w, h) = t::MINIMIZED_SIZE;
         let s = self.screen;
         Rect::new((s.x0 + s.x1) / 2 - w / 2, s.y1 - t::MINIMIZED_FROM_BOTTOM - h / 2, w, h)
+    }
+
+    /// Where window entry `e` minimizes to: its icon in the dock, or the
+    /// default place.
+    fn dock_of(&self, e: &SceneWindow) -> Rect {
+        let r = rect_of(e.min_rect);
+        if r.is_empty() { self.dock() } else { r }
     }
 
     /// Reads the scene, waiting up to `timeout` (an NT interval; None: no
@@ -309,40 +460,81 @@ impl Windows {
     }
 
     /// A body image for window `w` from its surface: the frame drawn, the
-    /// inside copied.
-    fn build(painter: &mut Painter, geo: &Geometry, look: &Look, title: &[u16], view: &SceneSurface) -> Image {
+    /// inside copied (with its own alpha if `alpha`).
+    fn build(painter: &mut Painter, geo: &Geometry, look: &Look, title: &[u16], view: &SceneSurface, alpha: bool) -> Image {
         let mut img = theme::body_image(geo);
         let (dx, dy) = (geo.window.x0 - geo.visible.x0, geo.window.y0 - geo.visible.y0);
-        copy(view, &mut img, Rect::new(0, 0, view.width, view.height), dx, dy, geo.inner);
+        copy(view, &mut img, Rect::new(0, 0, view.width, view.height), dx, dy, geo.inner, alpha);
         painter.frame(&mut img, geo, look, title);
         img
     }
 
-    /// Gives the body and shadow layers of `w` its geometry.
+    /// Gives the body and shadow layers of `w` its geometry and how it is
+    /// composed.
     fn shape(scene: &mut Scene, w: &Win) {
         let g = &w.geo;
+        let c = w.e.compose;
         if scene.layer(w.body).is_some_and(|l| l.rect != g.visible) {
             scene.set_rect(w.body, g.visible);
         }
-        if scene.layer(w.body).is_some_and(|l| l.radius != g.radius()) {
-            scene.set_radius(w.body, g.radius());
+        let radius = body_radius(g, c);
+        if scene.layer(w.body).is_some_and(|l| l.radius != radius) {
+            scene.set_radius(w.body, radius);
         }
-        if scene.layer(w.body).is_some_and(|l| l.glass != g.caption) {
-            scene.set_glass(w.body, g.caption);
+        let glass = if c & ua::CA_GLASS != 0 { Rect::new(0, 0, g.visible.width(), g.visible.height()) } else { g.caption };
+        if scene.layer(w.body).is_some_and(|l| l.glass != glass) {
+            scene.set_glass(w.body, glass);
         }
-        scene.set_opaque(w.body, Some(g.inner));
+        scene.set_opaque(w.body, Some(if c & ua::CA_ALPHA != 0 { Rect::EMPTY } else { g.inner }));
         if let Some(sid) = w.shadow
             && w.motion.is_none()
         {
-            set_shadow(scene, sid, g.visible, g.rounded, w.look.active);
+            set_shadow(scene, sid, g.visible, shadow_radius(g, c), w.shadow_active());
+        }
+    }
+
+    /// Shows, moves or takes away the snap preview of window `i` as entry
+    /// `e` asks.
+    fn preview(&mut self, scene: &mut Scene, i: usize, e: &SceneWindow) -> bool {
+        let frame = self.frame;
+        let w = &mut self.wins[i];
+        let want = rect_of(e.preview);
+        match (&mut w.preview, want.is_empty()) {
+            (None, true) => false,
+            (Some(p), true) => {
+                scene.remove(p.layer);
+                w.preview = None;
+                true
+            }
+            (Some(p), false) if p.to == want => false,
+            (p, false) => {
+                let from = match p {
+                    Some(p) => scene.layer(p.layer).map_or(w.geo.visible, |l| l.screen_rect()),
+                    None => w.geo.visible,
+                };
+                let layer = match p {
+                    Some(p) => p.layer,
+                    None => {
+                        let id = scene.add(want, Content::Solid(opos_gfx::pixel::premultiply(t::PREVIEW_TINT)), 0, t::WINDOW_RADIUS);
+                        scene.place_below(id, w.shadow.unwrap_or(w.body));
+                        id
+                    }
+                };
+                scene.set_rect(layer, want);
+                scene.set_glass(layer, Rect::new(0, 0, want.width(), want.height()));
+                let fade = p.is_none();
+                *p = Some(Preview { layer, to: want, from, fade, anim: Anim::new(frame, t::PREVIEW_FRAMES, Ease::OutCubic) });
+                true
+            }
         }
     }
 
     fn apply(&mut self, scene: &mut Scene, list: &[SceneWindow]) -> bool {
         let mut changed = false;
         let frame = self.frame;
-        let dock = self.dock();
+        let screen = self.screen;
         for e in list {
+            let dock = self.dock_of(e);
             let drawn = e.flags & abi::SCENE_DRAWN != 0;
             let geo = Geometry::of(e);
             let Some(i) = self.wins.iter().position(|w| w.hwnd == e.hwnd) else {
@@ -353,9 +545,11 @@ impl Windows {
                 let Some(view) = map(self.display, e.hwnd) else { continue };
                 let title = window_text(e.hwnd);
                 let look = Look::of(e, 0);
-                let img = Self::build(&mut self.painter, &geo, &look, &title, &view);
-                let body = scene.add(geo.visible, Content::Image(img), 0, geo.radius());
-                let shadow = geo.rounded.then(|| {
+                let alpha = e.compose & ua::CA_ALPHA != 0;
+                let img = Self::build(&mut self.painter, &geo, &look, &title, &view, alpha);
+                let body = scene.add(geo.visible, Content::Image(img), 0, body_radius(&geo, e.compose));
+                let tr = transition(e.compose);
+                let shadow = shadow_radius(&geo, e.compose).is_some().then(|| {
                     let sid = scene.add(geo.visible, Content::Solid(0), 0, 0);
                     scene.place_below(sid, body);
                     sid
@@ -372,19 +566,32 @@ impl Windows {
                     title,
                     text_serial: Some(e.text_serial),
                     hover: 0,
-                    motion: Some(Motion { kind: Kind::Open, anim: Anim::new(frame, t::OPEN_FRAMES, Ease::OutCubic) }),
+                    motion: (tr != ua::TRANSITION_NONE).then(|| Motion { kind: Kind::Open, anim: Anim::new(frame, frames(tr, true), Ease::OutCubic) }),
                     minimized: false,
+                    preview: None,
                 };
                 Self::shape(scene, &w);
                 // Opening: drawn from the first frame of the motion.
-                let (dest, op) = pose(Kind::Open, geo.visible, dock, &w.motion.unwrap().anim, frame);
-                place(scene, w.body, w.shadow, geo.visible, geo.rounded, look.active, dest, op);
+                let (dest, op) = match w.motion {
+                    Some(m) => pose(Kind::Open, tr, geo.visible, dock, screen, &m.anim, frame),
+                    None => (geo.visible, 255),
+                };
+                place(scene, w.body, w.shadow, geo.visible, shadow_radius(&geo, e.compose), w.shadow_active(), dest, op);
                 w.generation = view.generation;
                 self.wins.push(w);
+                let last = self.wins.len() - 1;
+                self.preview(scene, last, e);
                 changed = true;
                 continue;
             };
+            changed |= self.preview(scene, i, e);
             let w = &mut self.wins[i];
+            w.e.min_rect = e.min_rect;
+            if w.e.compose != e.compose {
+                w.e.compose = e.compose;
+                Self::shape(scene, w);
+                changed = true;
+            }
             if geo.minimized {
                 // Minimized: it flies to the dock (its last pixels).
                 if !w.minimized {
@@ -429,7 +636,7 @@ impl Windows {
                 w.e = *e;
                 w.geo = geo;
                 w.look = look;
-                let img = Self::build(&mut self.painter, &geo, &look, &w.title, &view);
+                let img = Self::build(&mut self.painter, &geo, &look, &w.title, &view, w.alpha());
                 scene.set_content(w.body, Content::Image(img));
                 Self::shape(scene, w);
                 if restoring {
@@ -464,7 +671,7 @@ impl Windows {
                 w.e.ex_style = e.ex_style;
                 w.e.frame = e.frame;
                 if !same_size {
-                    let img = Self::build(&mut self.painter, &geo, &look, &w.title, &w.view);
+                    let img = Self::build(&mut self.painter, &geo, &look, &w.title, &w.view, w.alpha());
                     w.geo = geo;
                     w.look = look;
                     scene.set_content(w.body, Content::Image(img));
@@ -492,10 +699,10 @@ impl Windows {
             let n = (e.damage_count as usize).min(abi::SCENE_DAMAGE);
             if n > 0 {
                 let (dx, dy) = (w.geo.window.x0 - w.geo.visible.x0, w.geo.window.y0 - w.geo.visible.y0);
-                let (body, view, inner) = (w.body, w.view, w.geo.inner);
+                let (body, view, inner, alpha) = (w.body, w.view, w.geo.inner, w.alpha());
                 if let Some(img) = scene.image_mut(body) {
                     for d in &e.damage[..n] {
-                        copy(&view, img, rect_of(*d), dx, dy, inner);
+                        copy(&view, img, rect_of(*d), dx, dy, inner, alpha);
                     }
                 }
                 for d in &e.damage[..n] {
@@ -509,7 +716,11 @@ impl Windows {
         for &i in gone.iter().rev() {
             let w = self.wins.remove(i);
             unmap(&w.view);
-            if w.minimized {
+            if let Some(p) = &w.preview {
+                scene.remove(p.layer);
+            }
+            let tr = transition(w.e.compose);
+            if w.minimized || tr == ua::TRANSITION_NONE {
                 scene.remove(w.body);
                 if let Some(s) = w.shadow {
                     scene.remove(s);
@@ -519,9 +730,10 @@ impl Windows {
                     body: w.body,
                     shadow: w.shadow,
                     visible: w.geo.visible,
-                    rounded: w.geo.rounded,
-                    active: w.look.active,
-                    anim: Anim::new(frame, t::CLOSE_FRAMES, Ease::InCubic),
+                    shadow_r: shadow_radius(&w.geo, w.e.compose),
+                    active: w.shadow_active(),
+                    transition: tr,
+                    anim: Anim::new(frame, frames(tr, false), Ease::InCubic),
                 });
             }
             changed = true;
@@ -534,7 +746,7 @@ impl Windows {
         // minimized window goes to the bottom of the z-order.)
         let flying = |w: &Win| w.minimized;
         let order_wins = self.wins.iter().filter(|w| !flying(w)).chain(self.wins.iter().filter(|w| flying(w)));
-        let want: Vec<u32> = order_wins.flat_map(|w| w.shadow.into_iter().chain(core::iter::once(w.body))).collect();
+        let want: Vec<u32> = order_wins.flat_map(|w| w.preview.as_ref().map(|p| p.layer).into_iter().chain(w.shadow).chain(core::iter::once(w.body))).collect();
         let have: Vec<u32> = scene.layers().iter().map(|l| l.id).filter(|id| want.contains(id)).collect();
         if want != have {
             for id in want {
@@ -590,18 +802,34 @@ impl Windows {
     /// Moves the animations to the current frame.
     fn animate(&mut self, scene: &mut Scene) -> bool {
         let frame = self.frame;
-        let dock = self.dock();
+        let (default_dock, screen) = (self.dock(), self.screen);
         let mut changed = false;
         for w in &mut self.wins {
+            if let Some(p) = &w.preview {
+                let t_ = p.anim.at(frame);
+                let r = anim::mix_rect(p.from, p.to, t_);
+                let dest = if r == p.to { None } else { Some(r) };
+                let op = if p.fade { anim::mix(0, 255, t_) as u8 } else { 255 };
+                if scene.layer(p.layer).is_some_and(|l| l.dest != dest || l.opacity != op) {
+                    scene.set_dest(p.layer, dest);
+                    scene.set_opacity(p.layer, op);
+                    changed = true;
+                }
+            }
             let Some(m) = w.motion else { continue };
-            let (dest, op) = pose(m.kind, w.geo.visible, dock, &m.anim, frame);
+            let dock = match rect_of(w.e.min_rect) {
+                r if r.is_empty() => default_dock,
+                r => r,
+            };
+            let (shadow_r, active) = (shadow_radius(&w.geo, w.e.compose), w.shadow_active());
+            let (dest, op) = pose(m.kind, transition(w.e.compose), w.geo.visible, dock, screen, &m.anim, frame);
             let before = scene.layer(w.body).map(|l| (l.dest, l.opacity));
-            place(scene, w.body, w.shadow, w.geo.visible, w.geo.rounded, w.look.active, dest, op);
+            place(scene, w.body, w.shadow, w.geo.visible, shadow_r, active, dest, op);
             if m.anim.done(frame) {
                 w.motion = None;
-                place(scene, w.body, w.shadow, w.geo.visible, w.geo.rounded, w.look.active, w.geo.visible, 255);
+                place(scene, w.body, w.shadow, w.geo.visible, shadow_r, active, w.geo.visible, 255);
                 if let Some(s) = w.shadow {
-                    set_shadow(scene, s, w.geo.visible, w.geo.rounded, w.look.active);
+                    set_shadow(scene, s, w.geo.visible, shadow_r, active);
                 }
                 if m.kind == Kind::Minimize {
                     scene.set_visible(w.body, false);
@@ -625,11 +853,14 @@ impl Windows {
                 continue;
             }
             let t_ = g.anim.at(frame);
-            let s = ONE - (((ONE - t::OPEN_SCALE) as u64 * u64::from(t_)) >> 16) as u32;
             let v = g.visible;
-            let dest = anim::scale_about(v, s, (v.x0 + v.x1) / 2, (v.y0 + v.y1) / 2);
-            let op = anim::mix(255, 0, t_) as u8;
-            place(scene, g.body, g.shadow, v, g.rounded, g.active, dest, op);
+            let (dest, op) = if g.transition == ua::TRANSITION_WINDOW {
+                let s = ONE - (((ONE - t::OPEN_SCALE) as u64 * u64::from(t_)) >> 16) as u32;
+                (anim::scale_about(v, s, (v.x0 + v.x1) / 2, (v.y0 + v.y1) / 2), anim::mix(255, 0, t_) as u8)
+            } else {
+                appear(g.transition, v, screen, ONE - t_)
+            };
+            place(scene, g.body, g.shadow, v, g.shadow_r, g.active, dest, op);
             changed = true;
             i += 1;
         }
@@ -642,6 +873,9 @@ impl Windows {
             scene.remove(w.body);
             if let Some(s) = w.shadow {
                 scene.remove(s);
+            }
+            if let Some(p) = &w.preview {
+                scene.remove(p.layer);
             }
             unmap(&w.view);
         }

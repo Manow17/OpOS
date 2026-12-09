@@ -31,6 +31,7 @@ pub mod minmax;
 pub mod movesize;
 pub mod paint;
 pub mod procs;
+pub mod shell;
 pub mod sys;
 pub mod text;
 pub mod window;

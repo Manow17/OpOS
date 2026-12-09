@@ -111,7 +111,14 @@ fn find_program(name: &[u16], search: bool) -> Option<Vec<u16>> {
             }
         }
     }
-    None
+    // Last, the system's own programs (the boot programs, which the
+    // kernel finds by their bare name).
+    Some(name.to_vec())
+}
+
+/// Whether `name` is a bare program name (a boot program's).
+fn is_bare(name: &[u16]) -> bool {
+    !name.iter().any(|&c| c == BS || c == b'/' as u16 || c == b':' as u16)
 }
 
 /// Builds a normalized parameter block: the fixed part, then each string
@@ -227,7 +234,8 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
             }
         }
     };
-    let Ok(nt_image) = path::nt_path(&image) else {
+    let nt = if is_bare(&image) { Ok(image.clone()) } else { path::nt_path(&image) };
+    let Ok(nt_image) = nt else {
         SetLastError(ERROR_FILE_NOT_FOUND);
         return 0;
     };

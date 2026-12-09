@@ -79,11 +79,22 @@ pub struct ThreadUi {
 static SERIAL: AtomicU64 = AtomicU64::new(1);
 static SCENE_WAITERS: WaitQueue = WaitQueue::new();
 static GENERATION: AtomicU64 = AtomicU64::new(1);
+/// The desktop's compositor waiting for the scene or the cursor
+/// (OpWaitDesktop); the raw input thread wakes it too.
+pub static DESKTOP_WAITERS: WaitQueue = WaitQueue::new();
 
 /// The scene changed: the compositor should look again.
 pub fn changed() {
     SERIAL.fetch_add(1, Ordering::AcqRel);
     SCENE_WAITERS.wake_all();
+    DESKTOP_WAITERS.wake_all();
+}
+
+/// Waits until the cursor's serial passes `cursor` or the scene's passes
+/// `scene`, or `deadline` (TSC); returns whether either did.
+pub fn wait_desktop(cursor: u64, scene: u64, deadline: Option<u64>) -> bool {
+    let r = DESKTOP_WAITERS.wait_timeout(|| serial() > scene || super::router::cursor_serial() > cursor, deadline, crate::proc::current_killed);
+    matches!(r, crate::sched::WaitResult::Satisfied)
 }
 
 pub fn serial() -> u64 {
@@ -164,6 +175,9 @@ impl Wm {
                 let s = new_surface(pid, cw, ch, old);
                 self.get_mut(u64::from(h)).unwrap().surface = s;
             }
+        }
+        if self.get(u64::from(h)).is_some_and(|w| w.parent == DESKTOP) {
+            self.announce(h, visible);
         }
         changed();
     }
@@ -397,9 +411,23 @@ impl Wm {
             }
             let Some(w) = self.get_mut(u64::from(h)) else { continue };
             let (rect, client, style, ex_style, text_serial, frame) = (w.window, w.client, w.style, w.ex_style, w.text_serial, w.frame);
+            let (compose, min_rect, preview) = (w.compose, w.min_rect, w.preview);
             let legacy = w.flags & abi::LEGACY_FRAME != 0;
             let Some(s) = w.surface.as_mut() else { continue };
-            let mut e = SceneWindow { hwnd: u64::from(h), rect, generation: s.generation, client, style, ex_style, text_serial, frame, ..Default::default() };
+            let mut e = SceneWindow {
+                hwnd: u64::from(h),
+                rect,
+                generation: s.generation,
+                client,
+                style,
+                ex_style,
+                text_serial,
+                frame,
+                compose,
+                min_rect,
+                preview,
+                ..Default::default()
+            };
             if s.drawn {
                 e.flags |= SCENE_DRAWN;
             }

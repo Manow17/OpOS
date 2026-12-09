@@ -77,6 +77,60 @@ pub const RESTORE_FRAMES: u32 = 14;
 /// Windows open from this scale (16.16: 94 %) and close to it.
 pub const OPEN_SCALE: u32 = 61_604;
 /// Minimized windows go to (and come back from) a rectangle this big,
-/// centred this far above the bottom of the screen (where the dock is).
+/// centred this far above the bottom of the screen, unless the shell's
+/// dock says where their icons are (`user::SH_SET_MIN_RECT`).
 pub const MINIMIZED_SIZE: (i32, i32) = (96, 60);
 pub const MINIMIZED_FROM_BOTTOM: i32 = 40;
+
+/// The desktop shell (`opshell.exe`). The dock: a glass bar of icons
+/// centred at the bottom of the screen, this far above it.
+pub const DOCK_HEIGHT: i32 = 60;
+pub const DOCK_BOTTOM: i32 = 8;
+pub const DOCK_RADIUS: u32 = 16;
+/// Icons in the dock (square), the room around them and between them.
+pub const DOCK_ICON: i32 = 40;
+pub const DOCK_PAD: i32 = 10;
+pub const DOCK_GAP: i32 = 8;
+/// The band at the bottom of the screen that the dock keeps for itself:
+/// the work area (where windows are maximized and snapped) ends above it.
+pub const DOCK_RESERVE: i32 = DOCK_HEIGHT + 2 * DOCK_BOTTOM;
+/// Glass tints of the shell's panels (straight alpha; the blurred
+/// backdrop shows through).
+pub const DOCK_TINT: u32 = 0x9818_1C26;
+pub const PANEL_TINT: u32 = 0xC418_1C26;
+/// An item under the cursor, and the selected one.
+pub const ITEM_HOVER: u32 = 0x24FF_FFFF;
+pub const ITEM_SELECTED: u32 = 0x664C_8DFF;
+/// Corner radius of the launcher, toasts and the notification panel.
+pub const PANEL_RADIUS: u32 = 12;
+/// The launcher: this wide, centred above the dock.
+pub const LAUNCHER_WIDTH: i32 = 560;
+/// Toasts: this big, this far from the screen's top-right corner, shown
+/// for this long.
+pub const TOAST_SIZE: (i32, i32) = (340, 84);
+pub const TOAST_MARGIN: i32 = 16;
+pub const TOAST_MS: u32 = 4000;
+/// The notification panel: this wide, along the right edge.
+pub const PANEL_WIDTH: i32 = 360;
+/// Text of the shell: Op Sans at these sizes (pixels per em).
+pub const SHELL_PPEM: u32 = 13;
+pub const SHELL_TITLE_PPEM: u32 = 15;
+pub const SEARCH_PPEM: u32 = 18;
+
+/// Transitions of the shell's windows (frames of the frame clock): the
+/// dock rising into place, a panel popping in and out, a toast sliding
+/// in and out.
+pub const RISE_FRAMES: u32 = 18;
+pub const POP_IN_FRAMES: u32 = 10;
+pub const POP_OUT_FRAMES: u32 = 8;
+pub const SLIDE_IN_FRAMES: u32 = 14;
+pub const SLIDE_OUT_FRAMES: u32 = 12;
+/// How far a panel rises as it pops in (pixels).
+pub const POP_RISE: i32 = 12;
+/// A popping panel grows from this scale (16.16 fixed point: 97 %).
+pub const POP_SCALE: u32 = 63_570;
+/// The snap preview: a glass rectangle in the accent colour where the
+/// window would go, growing out of the window and fading in over this
+/// many frames.
+pub const PREVIEW_TINT: u32 = 0x404C_8DFF;
+pub const PREVIEW_FRAMES: u32 = 8;

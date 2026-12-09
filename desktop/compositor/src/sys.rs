@@ -176,6 +176,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn OpReadScene(handle: usize, after: u64, header: *mut u8, entries: *mut u8, capacity: u32, timeout: *const i64) -> i32;
     pub fn OpMapSurface(handle: usize, hwnd: usize, out: *mut u8) -> i32;
+    pub fn OpWaitDesktop(handle: usize, cursor: u64, scene: u64, timeout: *const i64) -> i32;
 }
 
 /// Unmaps a view this process mapped.

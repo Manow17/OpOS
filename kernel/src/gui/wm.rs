@@ -42,6 +42,12 @@ pub const WS_DLGFRAME: u32 = 0x0040_0000;
 pub const WS_THICKFRAME: u32 = 0x0004_0000;
 pub const WS_EX_DLGMODALFRAME: u32 = 0x1;
 pub const WS_EX_TOPMOST: u32 = 0x8;
+pub const WS_EX_TOOLWINDOW: u32 = 0x80;
+pub const WS_MINIMIZE: u32 = 0x2000_0000;
+/// SetWindowPos's special places in the z-order (`hwndInsertAfter`).
+pub const HWND_BOTTOM: u64 = 1;
+pub const HWND_TOPMOST: u64 = u64::MAX;
+pub const HWND_NOTOPMOST: u64 = u64::MAX - 1;
 pub const WS_EX_WINDOWEDGE: u32 = 0x100;
 pub const WS_EX_MDICHILD: u32 = 0x40;
 pub const CS_GLOBALCLASS: u32 = 0x4000;
@@ -137,6 +143,25 @@ pub struct Window {
     pub paint: u32,
     /// A visible top-level window's pixels ([`super::paint`]).
     pub surface: Option<alloc::boxed::Box<super::paint::Surface>>,
+    /// How the compositor shows it (`abi::CA_*` with radius and
+    /// transition), where it minimizes to, and its snap preview (screen;
+    /// empty: none).
+    pub compose: u32,
+    pub min_rect: Rect,
+    pub preview: Rect,
+    /// The shell hook was told it is on the screen (HSHELL_WINDOWCREATED).
+    pub announced: bool,
+}
+
+/// A hot key (RegisterHotKey): WM_HOTKEY goes to `hwnd` (0: the thread
+/// `tid`) when `vk` goes down with exactly the modifiers `mods`.
+pub struct HotKey {
+    pub hwnd: u32,
+    pub tid: u64,
+    pub queue: Arc<Queue>,
+    pub id: i32,
+    pub mods: u32,
+    pub vk: u8,
 }
 
 struct Slot {
@@ -158,8 +183,21 @@ pub struct Wm {
     /// The foreground window and its thread (0: none).
     pub foreground: u32,
     pub fg_thread: u64,
+    /// The thread that got the last input event (a key, a mouse button,
+    /// a hot key): it may take the foreground (as Windows lets the
+    /// process that received the last input event set the foreground
+    /// window).
+    pub input_thread: u64,
     /// The cursor, the keyboard and mouse tracking ([`super::router`]).
     pub input: super::router::State,
+    /// Hot keys, in the order they were registered.
+    pub hotkeys: Vec<HotKey>,
+    /// Shell hook windows (RegisterShellHookWindow) and the message they
+    /// get ("SHELLHOOK"'s atom; 0 until the first registers).
+    pub shell_hooks: Vec<u32>,
+    pub shell_msg: u16,
+    /// The work area (None: the screen).
+    pub work_area: Option<Rect>,
 }
 
 pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
@@ -174,7 +212,12 @@ pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
     threads: alloc::collections::BTreeMap::new(),
     foreground: 0,
     fg_thread: 0,
+    input_thread: 0,
     input: super::router::State::new(),
+    hotkeys: Vec::new(),
+    shell_hooks: Vec::new(),
+    shell_msg: 0,
+    work_area: None,
 });
 
 /// The screen's size (the display's mode, else 1024x768).
@@ -561,6 +604,10 @@ impl Wm {
             update: opos_gdi::Rgn::empty(),
             paint: 0,
             surface: None,
+            compose: 0,
+            min_rect: [0; 4],
+            preview: [0; 4],
+            announced: false,
         };
         p.hwnd = u64::from(hwnd);
         p.wndproc = w.wndproc;
@@ -653,6 +700,11 @@ impl Wm {
             let index = usize::from(x as u16);
             let Some(w) = self.slots[index].window.take() else { continue };
             self.free.push(index as u16);
+            self.hotkeys.retain(|k| k.hwnd != w.hwnd);
+            self.shell_hooks.retain(|&k| k != w.hwnd);
+            if w.announced {
+                self.shell_post(abi::HSHELL_WINDOWDESTROYED, w.hwnd);
+            }
             if super::paint::needs_paint(&w) {
                 queue::paint_need(&w.queue, false);
             }
@@ -895,16 +947,112 @@ impl Wm {
             w.client = rel(r);
         }
         if let Some(a) = after {
-            let list = self.children_mut(parent).unwrap();
-            list.retain(|&x| x != hwnd);
-            let at = match a {
-                0 => 0,
-                1 => list.len(),
-                a => list.iter().position(|&x| u64::from(x) == a).map_or(0, |i| i + 1),
-            };
-            list.insert(at, hwnd);
+            if parent == DESKTOP {
+                self.place_top_level(hwnd, a);
+            } else {
+                let list = self.children_mut(parent).unwrap();
+                list.retain(|&x| x != hwnd);
+                let at = match a {
+                    0 | HWND_TOPMOST | HWND_NOTOPMOST => 0,
+                    HWND_BOTTOM => list.len(),
+                    a => list.iter().position(|&x| u64::from(x) == a).map_or(0, |i| i + 1),
+                };
+                list.insert(at, hwnd);
+            }
         }
         Ok(())
+    }
+
+    /// Whether top-level window `h` is topmost.
+    pub fn topmost(&self, h: u32) -> bool {
+        self.get(u64::from(h)).is_some_and(|w| w.ex_style & WS_EX_TOPMOST != 0)
+    }
+
+    /// Puts top-level window `h` after `a` in the z-order, keeping the
+    /// topmost windows above the others: HWND_TOP is the top of the
+    /// window's own band; HWND_TOPMOST makes it topmost and HWND_NOTOPMOST
+    /// not (each at the top of its band); HWND_BOTTOM makes it not
+    /// topmost, at the bottom; after a window, it joins that window's
+    /// band.
+    fn place_top_level(&mut self, h: u32, a: u64) {
+        let after_topmost = (a > HWND_BOTTOM && a < HWND_NOTOPMOST).then(|| self.topmost(a as u32));
+        let topmost = match a {
+            HWND_TOPMOST => true,
+            HWND_NOTOPMOST | HWND_BOTTOM => false,
+            0 => self.topmost(h),
+            _ => after_topmost.unwrap_or(self.topmost(h)),
+        };
+        if let Some(w) = self.get_mut(u64::from(h)) {
+            w.ex_style = if topmost { w.ex_style | WS_EX_TOPMOST } else { w.ex_style & !WS_EX_TOPMOST };
+        }
+        let mut list = core::mem::take(&mut self.desktop_children);
+        list.retain(|&x| x != h);
+        // The first window of the non-topmost band.
+        let band = list.iter().position(|&x| !self.topmost(x)).unwrap_or(list.len());
+        let at = match a {
+            HWND_BOTTOM => list.len(),
+            0 | HWND_TOPMOST | HWND_NOTOPMOST => {
+                if topmost {
+                    0
+                } else {
+                    band
+                }
+            }
+            a => match list.iter().position(|&x| u64::from(x) == a) {
+                Some(i) => i + 1,
+                None if topmost => 0,
+                None => band,
+            },
+        };
+        list.insert(at, h);
+        self.desktop_children = list;
+    }
+
+    // ------------------------------------------------------- the shell ----
+
+    /// Posts the shell hook's message (`code`, window `h`) to every shell
+    /// hook window.
+    pub fn shell_post(&self, code: u64, h: u32) {
+        if self.shell_msg == 0 {
+            return;
+        }
+        for &k in &self.shell_hooks {
+            if let Some(w) = self.get(u64::from(k)) {
+                let _ = queue::post(&w.queue, k, u32::from(self.shell_msg), code, u64::from(h));
+            }
+        }
+    }
+
+    /// Whether the shell hook hears about window `w`: an unowned
+    /// top-level window that is not a tool window.
+    fn hooked(w: &Window) -> bool {
+        w.parent == DESKTOP && w.owner == 0 && w.ex_style & WS_EX_TOOLWINDOW == 0
+    }
+
+    /// Tells the shell hook that top-level window `h` appeared on the
+    /// screen or left it, if it did since it was last told.
+    pub fn announce(&mut self, h: u32, visible: bool) {
+        let Some(w) = self.get_mut(u64::from(h)) else { return };
+        let show = visible && Self::hooked(w);
+        if show == w.announced {
+            return;
+        }
+        w.announced = show;
+        self.shell_post(if show { abi::HSHELL_WINDOWCREATED } else { abi::HSHELL_WINDOWDESTROYED }, h);
+    }
+
+    /// Tells the shell hook that window `h`'s title or state changed (it
+    /// is on the screen).
+    pub fn redraw(&self, h: u32) {
+        if self.get(u64::from(h)).is_some_and(|w| w.announced) {
+            self.shell_post(abi::HSHELL_REDRAW, h);
+        }
+    }
+
+    /// The work area: where windows are maximized and snapped.
+    pub fn work_area(&self) -> Rect {
+        let (w, h) = screen();
+        self.work_area.unwrap_or([0, 0, w, h])
     }
 
     /// SetParent: returns the old parent.
@@ -948,6 +1096,7 @@ pub fn thread_ending(tid: u64) {
         for h in wm.thread_windows(tid) {
             gone.extend(wm.free(h));
         }
+        wm.hotkeys.retain(|k| k.tid != tid);
         gone
     };
     for (q, h) in &gone {

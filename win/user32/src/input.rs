@@ -617,6 +617,7 @@ const SPI_GETMINIMIZEDMETRICS: u32 = 0x002B;
 const SPI_GETKEYBOARDDELAY: u32 = 0x0016;
 const SPI_GETDRAGFULLWINDOWS: u32 = 0x0026;
 const SPI_GETWORKAREA: u32 = 0x0030;
+const SPI_SETWORKAREA: u32 = 0x002F;
 const SPI_GETMOUSEHOVERWIDTH: u32 = 0x0062;
 const SPI_GETMOUSEHOVERHEIGHT: u32 = 0x0064;
 const SPI_GETMOUSEHOVERTIME: u32 = 0x0066;
@@ -710,7 +711,7 @@ unsafe fn nonclient_metrics(p: *mut u8, wide: bool) -> i32 {
 /// SystemParametersInfo for the settings of input and window dragging
 /// (Windows's defaults: windows are dragged whole, hovering is 400 ms
 /// within 4 pixels, a wheel notch scrolls 3 lines or characters), the
-/// work area (the screen: there is no taskbar yet), and the non-client
+/// work area (the screen less the shell's dock: the shell sets it), and the non-client
 /// metrics (SPI_GETNONCLIENTMETRICS, SPI_GETMINIMIZEDMETRICS,
 /// SPI_GETBORDER, SPI_GETICONTITLELOGFONT), which agree with the frames
 /// the compositor draws. Others fail with ERROR_INVALID_PARAMETER.
@@ -765,10 +766,18 @@ unsafe fn system_parameters(action: u32, out: *mut u32, wide: bool) -> i32 {
                 set_error(ERROR_INVALID_PARAMETER);
                 return 0;
             }
-            let (w, h) = window::screen();
             // SAFETY: the caller's RECT.
-            unsafe { out.cast::<[i32; 4]>().write([0, 0, w, h]) };
+            unsafe { out.cast::<[i32; 4]>().write_unaligned(crate::shell::work_area()) };
             return 1;
+        }
+        SPI_SETWORKAREA => {
+            if out.is_null() {
+                set_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: the caller's RECT.
+            let r = unsafe { out.cast::<[i32; 4]>().read_unaligned() };
+            return i32::from(crate::shell::set_work_area(&r));
         }
         _ => {
             set_error(ERROR_INVALID_PARAMETER);

@@ -29,6 +29,12 @@
 //! * **The compositor** waits for the cursor's serial to move
 //!   (`OpReadCursor`) and draws the cursor where this thread put it; it
 //!   no longer reads the raw queue itself.
+//! * **Hot keys** (RegisterHotKey): a key going down with exactly the
+//!   modifiers of a hot key posts WM_HOTKEY to its window (or thread)
+//!   instead of reaching the foreground thread; its release still does.
+//!   A hot key of the Win key alone (no modifiers) fires when the Win key
+//!   goes up with no other key pressed since it went down (the shell's
+//!   launcher; OpOS's own rule).
 //!
 //! The state lives in the window manager's table (`Wm::input`, under its
 //! lock), so that routing sees windows, capture and focus as one
@@ -68,6 +74,8 @@ const WM_XBUTTONUP: u32 = 0x020C;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const VK_LWIN: u8 = 0x5B;
+const VK_RWIN: u8 = 0x5C;
 
 // MK_* bits of mouse messages' wParam.
 const MK_LBUTTON: u32 = 0x01;
@@ -153,6 +161,8 @@ pub struct State {
     pressed: [u64; 4],
     /// An E1 1D (the first half of Pause) came.
     pause: bool,
+    /// A Win key is down and no other key went down since it did.
+    win_alone: bool,
     pub tracking: Vec<Track>,
     pub shape: u32,
     info: CursorInfo,
@@ -167,6 +177,7 @@ impl State {
             keys: [0; 256],
             pressed: [0; 4],
             pause: false,
+            win_alone: false,
             tracking: Vec::new(),
             shape: gabi::CURSOR_ARROW,
             info: CursorInfo { serial: 0, x: 0, y: 0, buttons: 0, shape: 0, time: 0, routed: 0, motion_x: 0, motion_y: 0, wheel: 0, events: 0, keys: 0 },
@@ -259,6 +270,11 @@ pub fn cursor() -> CursorInfo {
     *CURSOR.lock()
 }
 
+/// The cursor's serial (it moves whenever the cursor changes).
+pub fn cursor_serial() -> u64 {
+    CURSOR_SERIAL.load(Ordering::Acquire)
+}
+
 /// Waits until the cursor's serial passes `after`, `deadline` (TSC)
 /// passes or `interrupted()`; returns whether it changed.
 pub fn wait_cursor(after: u64, deadline: Option<u64>, interrupted: impl Fn() -> bool) -> bool {
@@ -282,6 +298,7 @@ fn publish(s: &mut State, time: u64) {
     MK.store(s.mk(), Ordering::Release);
     CURSOR_SERIAL.store(s.info.serial, Ordering::Release);
     CURSOR_WAITERS.wake_all();
+    super::paint::DESKTOP_WAITERS.wake_all();
 }
 
 /// Starts the raw input thread, with the cursor at the screen's centre.
@@ -364,6 +381,12 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
     }
     MK.store(s.mk(), Ordering::Release);
     let (alt, ctrl) = if up { (alt_before, ctrl_before) } else { (s.down(VK_MENU), s.down(VK_CONTROL)) };
+    if vk != VK_PACKET && hot_key(m, vk, up, was) {
+        return;
+    }
+    // The key goes to the foreground thread: the last input is its.
+    m.input_thread = m.fg_thread;
+    let s = &mut m.input;
     let sys = (alt && !ctrl) || vk == VK_F10;
     let context = s.down(VK_MENU) && !s.down(VK_CONTROL);
     let lparam = key_lparam(scan, e0, context, was || up, up);
@@ -387,6 +410,67 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
     let wparam = u64::from(generic(vk)) | (u64::from(ch) << 16);
     let vk_state = if vk == VK_PACKET { 0 } else { side };
     queue::post_input(&q, Input { hwnd, msg, wparam, lparam, x, y, time: time_of(e.time), flags: 0, coalesce: false, vk: vk_state, leave: 0, leave_nc: false });
+}
+
+/// The modifiers held now, as RegisterHotKey's MOD_* bits.
+fn mods(s: &State) -> u32 {
+    let mut m = 0;
+    if s.down(VK_MENU) {
+        m |= abi::MOD_ALT;
+    }
+    if s.down(VK_CONTROL) {
+        m |= abi::MOD_CONTROL;
+    }
+    if s.down(VK_SHIFT) {
+        m |= abi::MOD_SHIFT;
+    }
+    if s.down(VK_LWIN) || s.down(VK_RWIN) {
+        m |= abi::MOD_WIN;
+    }
+    m
+}
+
+/// Key `vk` went down (`up` false; `was` down already: a repeat) or up:
+/// if that is a hot key, posts its WM_HOTKEY and returns true (the key
+/// goes no further).
+fn hot_key(m: &mut Wm, vk: u8, up: bool, was: bool) -> bool {
+    let win = vk == VK_LWIN || vk == VK_RWIN;
+    let fire = |m: &Wm, mods: u32, key: u8| -> bool {
+        let Some(k) = m.hotkeys.iter().find(|k| k.vk == key && k.mods & 0xF == mods && !(was && !up && k.mods & abi::MOD_NOREPEAT != 0)) else {
+            return false;
+        };
+        let lparam = u64::from(mods) | (u64::from(key) << 16);
+        let _ = queue::post(&k.queue, k.hwnd, abi::WM_HOTKEY, k.id as i64 as u64, lparam);
+        true
+    };
+    // (`fire` borrows the hot keys; the thread is noted after.)
+    let note = |m: &mut Wm, mods: u32, key: u8| {
+        if let Some(t) = m.hotkeys.iter().find(|k| k.vk == key && k.mods & 0xF == mods).map(|k| k.tid) {
+            m.input_thread = t;
+        }
+    };
+    if up {
+        // The Win key alone: its hot key fires as it goes up.
+        if win && m.input.win_alone {
+            m.input.win_alone = false;
+            if fire(m, 0, VK_LWIN) {
+                note(m, 0, VK_LWIN);
+            }
+        }
+        return false;
+    }
+    if win {
+        m.input.win_alone = !was || m.input.win_alone;
+        return false;
+    }
+    m.input.win_alone = false;
+    let k = generic(vk);
+    let mods = mods(&m.input);
+    let fired = fire(m, mods, k);
+    if fired {
+        note(m, mods, k);
+    }
+    fired
 }
 
 /// Button transitions in the order they are reported: (transition bit,
@@ -473,6 +557,9 @@ fn aim(m: &Wm, i: &mut Input) -> Option<Arc<Queue>> {
 /// under its point (nowhere if there is none).
 fn deliver(m: &mut Wm, mut i: Input) {
     if let Some(q) = aim(m, &mut i) {
+        if let Some(t) = m.get(u64::from(i.hwnd)).map(|w| w.tid) {
+            m.input_thread = t;
+        }
         queue::post_input(&q, i);
     }
 }

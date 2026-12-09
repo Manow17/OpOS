@@ -135,17 +135,18 @@ impl Look {
     }
 }
 
-/// The shadow a window casts (None: it casts none), as a layer:
-/// (rectangle, content).
-pub fn shadow(visible: Rect, rounded: bool, active: bool) -> Option<(Rect, Shadow)> {
-    if !rounded || visible.is_empty() {
+/// The shadow a window casts (None: it casts none; else the corner
+/// radius of its shape), as a layer: (rectangle, content).
+pub fn shadow(visible: Rect, radius: Option<u32>, active: bool) -> Option<(Rect, Shadow)> {
+    let radius = radius?;
+    if visible.is_empty() {
         return None;
     }
     let (blur, dy, alpha) = if active { t::SHADOW_ACTIVE } else { t::SHADOW_INACTIVE };
     let reach = Shadow::reach(blur);
     let r = Rect::from_edges(visible.x0 - reach, visible.y0 - reach, visible.x1 + reach, visible.y1 + reach + dy);
     let local = visible.offset(-r.x0, -r.y0);
-    Some((r, Shadow { shape: local.offset(0, dy), radius: t::WINDOW_RADIUS, blur, alpha, hole: local, hole_radius: t::WINDOW_RADIUS }))
+    Some((r, Shadow { shape: local.offset(0, dy), radius, blur, alpha, hole: local, hole_radius: radius }))
 }
 
 /// Caption text and the frame's drawing, with what it keeps between

@@ -26,6 +26,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::OP_READ_CURSOR => read_cursor(f, p),
         abi::OP_READ_SCENE => read_scene(f, p),
         abi::OP_MAP_SURFACE => map_surface(f, p),
+        abi::OP_WAIT_DESKTOP => wait_desktop(f, p),
         n if n >= opos_winabi::user::REGISTER_CLASS => super::user::service(n, f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
@@ -147,6 +148,21 @@ fn read_cursor(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     }
     uaccess::copy_to_user(out, bytes_of(&router::cursor()))?;
     Ok(if moved { SUCCESS } else { TIMEOUT })
+}
+
+/// OpWaitDesktop(handle, cursor serial, scene serial, timeout* or 0).
+fn wait_desktop(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, cursor, scene, timeout) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
+    let d = handle(p, h)?;
+    if !d.owner {
+        return Err(ACCESS_DENIED);
+    }
+    let deadline = if timeout != 0 { Some(super::deadline_of(uaccess::read::<i64>(timeout)?)) } else { None };
+    let came = crate::gui::paint::wait_desktop(cursor, scene, deadline);
+    if proc::current_killed() {
+        return Err(THREAD_IS_TERMINATING);
+    }
+    Ok(if came { SUCCESS } else { TIMEOUT })
 }
 
 /// OpReadScene(handle, after, out header*, out entries*, capacity, timeout*).

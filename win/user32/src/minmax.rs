@@ -32,12 +32,16 @@
 //!   the state change shows it (SWP_SHOWWINDOW).
 //!
 //! The placement (the normal rectangle, the minimized and maximized
-//! positions) is kept here, per window of this process.
+//! positions) is kept here, per window of this process, and so is snap
+//! tiling's state (opos_winabi::snap): the zone a window is snapped to
+//! and where it was before, which Win+arrow keys (WM_SYSCOMMAND SC_SNAP,
+//! posted by the desktop shell) and a drag out of the zone go back to.
 
 use crate::focus;
 use crate::sys::*;
 use crate::window::{self, send};
 use alloc::vec::Vec;
+use opos_winabi::snap::{self, Action, State, Zone};
 
 pub const WS_MINIMIZE: u32 = 0x2000_0000;
 pub const WS_MAXIMIZE: u32 = 0x0100_0000;
@@ -74,6 +78,10 @@ struct Placement {
     max: Option<[i32; 2]>,
     /// Minimized from maximized: restoring maximizes.
     restore_max: bool,
+    /// The zone the window is snapped to.
+    snap: Option<Zone>,
+    /// Where a snapped window was before (parent coordinates).
+    before_snap: Option<[i32; 4]>,
 }
 
 static PLACEMENTS: Lock<Vec<Placement>> = Lock::new(Vec::new());
@@ -83,7 +91,7 @@ fn with<R>(hwnd: usize, f: impl FnOnce(&mut Placement) -> R) -> R {
         let i = match v.iter().position(|p| p.hwnd == hwnd) {
             Some(i) => i,
             None => {
-                v.push(Placement { hwnd, normal: None, min: None, max: None, restore_max: false });
+                v.push(Placement { hwnd, normal: None, min: None, max: None, restore_max: false, snap: None, before_snap: None });
                 v.len() - 1
             }
         };
@@ -250,6 +258,150 @@ pub fn show(hwnd: usize, cmd: i32) -> Option<bool> {
     Some(was)
 }
 
+// ------------------------------------------------------------- snapping ----
+
+/// The zone a window is snapped to.
+pub fn snapped(hwnd: usize) -> Option<Zone> {
+    PLACEMENTS.with(|v| v.iter().find(|p| p.hwnd == hwnd).and_then(|p| p.snap))
+}
+
+/// Whether a window can be snapped: a top-level window with a sizing
+/// frame.
+pub fn snappable(hwnd: usize) -> bool {
+    query(hwnd).is_some_and(|i| i.parent == 0 && opos_winabi::frame::sizing(i.style, i.flags & opos_winabi::user::LEGACY_FRAME != 0))
+}
+
+fn invisible(hwnd: usize) -> i32 {
+    query(hwnd).map_or(0, |i| opos_winabi::frame::invisible(i.style, i.ex_style, i.flags & opos_winabi::user::LEGACY_FRAME != 0))
+}
+
+/// The window rectangle of `hwnd` snapped to `zone` of the work area.
+pub fn snap_rect(hwnd: usize, zone: Zone) -> [i32; 4] {
+    snap::window_rect(snap::rect(zone, crate::shell::work_area()), invisible(hwnd))
+}
+
+/// Snaps a normal, snapped or maximized window to `zone`. `before` is
+/// where it was before (a drag's starting place); by default where it is
+/// now, or its normal rectangle if it is maximized. A window snapped
+/// already keeps the place it had before its first snap.
+pub fn snap_to(hwnd: usize, zone: Zone, before: Option<[i32; 4]>) {
+    let s = style(hwnd);
+    if s & WS_MINIMIZE != 0 || !snappable(hwnd) {
+        return;
+    }
+    let max = s & WS_MAXIMIZE != 0;
+    if snapped(hwnd).is_none() {
+        let b = before.unwrap_or_else(|| if max { normal_rect(hwnd) } else { rect(hwnd).unwrap_or([0; 4]) });
+        with(hwnd, |p| p.before_snap = Some(b));
+    }
+    let r = snap_rect(hwnd, zone);
+    let mut flags = window::SWP_NOZORDER | window::SWP_NOACTIVATE;
+    if max {
+        set_state(hwnd, 0, WS_MAXIMIZE);
+        with(hwnd, |p| p.max = None);
+        flags |= SWP_STATECHANGED | window::SWP_FRAMECHANGED;
+    }
+    window::set_pos_state(hwnd, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], flags, false, Some(false));
+    with(hwnd, |p| {
+        p.snap = Some(zone);
+        p.normal = Some(r);
+    });
+    window::sized_once(hwnd);
+}
+
+/// Sets the normal rectangle a window is restored to.
+pub fn set_normal(hwnd: usize, r: [i32; 4]) {
+    with(hwnd, |p| p.normal = Some(r));
+}
+
+/// The window is no longer snapped (moved or sized by other means).
+pub fn forget_snap(hwnd: usize) {
+    PLACEMENTS.with(|v| {
+        if let Some(p) = v.iter_mut().find(|p| p.hwnd == hwnd) {
+            p.snap = None;
+            p.before_snap = None;
+        }
+    });
+}
+
+/// The rectangle a drag pulls a maximized or snapped window out to: its
+/// normal one, or where it was before it was snapped (None: neither).
+pub fn drag_out_rect(hwnd: usize) -> Option<[i32; 4]> {
+    let s = style(hwnd);
+    if s & WS_MINIMIZE != 0 || query(hwnd).is_none_or(|i| i.parent != 0) {
+        return None;
+    }
+    if s & WS_MAXIMIZE != 0 {
+        return Some(normal_rect(hwnd));
+    }
+    snapped(hwnd)?;
+    with(hwnd, |p| p.before_snap)
+}
+
+/// A drag pulls a maximized or snapped window out: it goes to `r` (its
+/// normal size, under the cursor), neither maximized nor snapped.
+pub fn drag_out(hwnd: usize, r: [i32; 4]) {
+    let max = style(hwnd) & WS_MAXIMIZE != 0;
+    forget_snap(hwnd);
+    let mut flags = window::SWP_NOZORDER | window::SWP_NOACTIVATE;
+    if max {
+        set_state(hwnd, 0, WS_MAXIMIZE);
+        flags |= SWP_STATECHANGED | window::SWP_FRAMECHANGED;
+    }
+    window::set_pos_state(hwnd, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], flags, false, Some(false));
+    with(hwnd, |p| {
+        p.max = None;
+        p.normal = Some(r);
+    });
+    window::sized_once(hwnd);
+}
+
+/// Puts a snapped window back where it was before it was snapped.
+fn unsnap(hwnd: usize) {
+    let Some(b) = with(hwnd, |p| p.before_snap) else { return };
+    forget_snap(hwnd);
+    window::set_pos(hwnd, 0, b[0], b[1], b[2] - b[0], b[3] - b[1], window::SWP_NOZORDER | window::SWP_NOACTIVATE);
+    with(hwnd, |p| p.normal = Some(b));
+}
+
+/// WM_SYSCOMMAND SC_SNAP: Win and arrow key `vk` (opos_winabi::snap::key).
+/// Minimizing and maximizing need the caption's boxes, snapping a sizing
+/// frame.
+pub fn snap_key(hwnd: usize, vk: u32) {
+    let s = style(hwnd);
+    if s & WS_MINIMIZE != 0 || !snappable(hwnd) {
+        return;
+    }
+    let state = if s & WS_MAXIMIZE != 0 {
+        State::Maximized
+    } else if let Some(z) = snapped(hwnd) {
+        State::Snapped(z)
+    } else {
+        State::Normal
+    };
+    match snap::key(state, vk) {
+        Action::None => {}
+        Action::Snap(z) => snap_to(hwnd, z, None),
+        Action::Maximize => {
+            if s & opos_winabi::frame::WS_MAXIMIZEBOX != 0 {
+                show(hwnd, SW_MAXIMIZE);
+            }
+        }
+        Action::Restore => {
+            if s & WS_MAXIMIZE != 0 {
+                show(hwnd, SW_RESTORE);
+            } else {
+                unsnap(hwnd);
+            }
+        }
+        Action::Minimize => {
+            if s & opos_winabi::frame::WS_MINIMIZEBOX != 0 {
+                show(hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+}
+
 /// WM_SYSCOMMAND's SC_MINIMIZE, SC_MAXIMIZE and SC_RESTORE.
 pub fn sys_command(hwnd: usize, sc: usize) {
     let cmd = match sc {
@@ -302,8 +454,14 @@ pub unsafe extern "system" fn GetWindowPlacement(hwnd: usize, p: *mut WindowPlac
     }
     let s = style(hwnd);
     let (min, max) = (s & WS_MINIMIZE != 0, s & WS_MAXIMIZE != 0);
-    let normal = if min || max { normal_rect(hwnd) } else { rect(hwnd).unwrap_or([0; 4]) };
     let pl = with(hwnd, |p| *p);
+    // A snapped window's normal place is where it was before (as Windows
+    // reports it).
+    let normal = match pl.before_snap {
+        Some(b) if pl.snap.is_some() => b,
+        _ if min || max => normal_rect(hwnd),
+        _ => rect(hwnd).unwrap_or([0; 4]),
+    };
     // SAFETY: the caller's structure.
     unsafe {
         (*p).flags = if max || pl.restore_max { WPF_RESTORETOMAXIMIZED } else { 0 };
@@ -347,6 +505,8 @@ pub unsafe extern "system" fn SetWindowPlacement(hwnd: usize, p: *const WindowPl
         pl.min = (w.flags & WPF_SETMINPOSITION != 0).then_some(w.min);
         pl.max = None;
         pl.restore_max = minimizing && w.flags & WPF_RESTORETOMAXIMIZED != 0;
+        pl.snap = None;
+        pl.before_snap = None;
     });
     let s = style(hwnd);
     if s & (WS_MINIMIZE | WS_MAXIMIZE) == 0 {

@@ -59,6 +59,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::INPUT => input_call(f),
         abi::SEND_INPUT => send_input(f),
         abi::FRAME_STATE => frame_state(f, p),
+        abi::SHELL => shell(f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }
@@ -446,6 +447,9 @@ fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                         if (old as u32 ^ s) & wm::WS_VISIBLE != 0 {
                             m.sync(hwnd);
                         }
+                        if (old as u32 ^ s) & wm::WS_MINIMIZE != 0 {
+                            m.redraw(hwnd);
+                        }
                         // The frame the compositor draws follows the style.
                         crate::gui::paint::changed();
                     }
@@ -540,6 +544,8 @@ fn window_text(f: &InterruptFrame) -> SysResult {
             let w = m.window_mut(h)?;
             w.text = text;
             w.text_serial = w.text_serial.wrapping_add(1);
+            let hwnd = w.hwnd;
+            m.redraw(hwnd);
         }
         // A caption shows it.
         crate::gui::paint::changed();
@@ -791,7 +797,8 @@ fn activation(f: &InterruptFrame) -> SysResult {
     let v: u64 = {
         let mut m = WM.lock();
         let target = if h == 0 { 0 } else { m.window(h)?.hwnd };
-        match op {
+        let fg_before = m.foreground;
+        let v = match op {
             abi::ACT_GET_ACTIVE => u64::from(m.thread_ui(me).active),
             abi::ACT_GET_FOCUS => u64::from(m.thread_ui(me).focus),
             abi::ACT_GET_FOREGROUND => u64::from(m.foreground),
@@ -799,7 +806,15 @@ fn activation(f: &InterruptFrame) -> SysResult {
             abi::ACT_SET_ACTIVE => {
                 let old = m.thread_ui(me).active;
                 m.set_thread_ui(me, |t| t.active = target);
-                if m.fg_thread == me || m.fg_thread == 0 {
+                // The foreground follows if this thread has it, nobody
+                // has, or this thread got the last input (Windows's
+                // rule for SetForegroundWindow: the desktop shell opens
+                // its launcher after the Win key this way).
+                let was = m.fg_thread;
+                if was == me || was == 0 || (target != 0 && m.input_thread == me) {
+                    if was != 0 && was != me {
+                        event(was, abi::EV_DEACTIVATE, 0, me);
+                    }
                     m.foreground = target;
                     m.fg_thread = if target == 0 { 0 } else { me };
                 }
@@ -842,11 +857,120 @@ fn activation(f: &InterruptFrame) -> SysResult {
                 u64::from(old)
             }
             _ => return Err(INVALID_PARAMETER),
+        };
+        if m.foreground != fg_before {
+            let fg = m.foreground;
+            m.shell_post(abi::HSHELL_WINDOWACTIVATED, fg);
         }
+        v
     };
     if out != 0 {
         put(out, v)?;
     }
+    Ok(SUCCESS)
+}
+
+/// A rectangle argument (0: none, as an empty one).
+fn rect_arg(ptr: u64) -> Result<wm::Rect, NtStatus> {
+    if ptr == 0 { Ok([0; 4]) } else { read_struct::<[i32; 4]>(ptr) }
+}
+
+/// NtUserShell(op, hwnd, a, b, out).
+fn shell(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (op, h, a, b, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?);
+    let me = tid();
+    // A top-level window, of the caller's process if `own`.
+    let top = |m: &wm::Wm, own: bool| -> Result<u32, NtStatus> {
+        let w = m.window(h)?;
+        if own && w.pid != p.pid {
+            return Err(ACCESS_DENIED);
+        }
+        if w.parent != wm::DESKTOP {
+            return Err(werr(wm::ERROR_INVALID_PARAMETER));
+        }
+        Ok(w.hwnd)
+    };
+    let v: u64 = match op {
+        abi::SH_SET_COMPOSE | abi::SH_SET_MIN_RECT | abi::SH_SET_PREVIEW => {
+            let r = if op == abi::SH_SET_COMPOSE { [0; 4] } else { rect_arg(a)? };
+            let mut m = WM.lock();
+            let hwnd = top(&m, op != abi::SH_SET_MIN_RECT)?;
+            let w = m.window_mut(u64::from(hwnd))?;
+            let changed = match op {
+                abi::SH_SET_COMPOSE => core::mem::replace(&mut w.compose, a as u32) != a as u32,
+                abi::SH_SET_MIN_RECT => core::mem::replace(&mut w.min_rect, r) != r,
+                _ => core::mem::replace(&mut w.preview, r) != r,
+            };
+            if changed {
+                crate::gui::paint::changed();
+            }
+            0
+        }
+        abi::SH_GET_COMPOSE => u64::from(WM.lock().window(h)?.compose),
+        abi::SH_WORK_AREA => {
+            if b == 1 {
+                let r = read_struct::<[i32; 4]>(a)?;
+                let (sw, sh) = wm::screen();
+                let c = [r[0].max(0), r[1].max(0), r[2].min(sw), r[3].min(sh)];
+                WM.lock().work_area = (c[2] > c[0] && c[3] > c[1] && c != [0, 0, sw, sh]).then_some(c);
+            } else {
+                let r = WM.lock().work_area();
+                write_struct(a, &r)?;
+            }
+            0
+        }
+        abi::SH_REGISTER_HOTKEY => {
+            const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
+            const ERROR_WINDOW_OF_OTHER_THREAD: u32 = 1408;
+            let (id, mods, vk) = (a as i32, (b & 0xFFFF) as u32, (b >> 16) as u8);
+            let q = queue::current()?;
+            let mut m = WM.lock();
+            let hwnd = if h == 0 { 0 } else { m.window(h)?.hwnd };
+            if hwnd != 0 && m.window(h)?.tid != me {
+                return Err(werr(ERROR_WINDOW_OF_OTHER_THREAD));
+            }
+            if vk == 0 || m.hotkeys.iter().any(|k| k.vk == vk && k.mods & 0xF == mods & 0xF) {
+                return Err(werr(ERROR_HOTKEY_ALREADY_REGISTERED));
+            }
+            m.hotkeys.try_reserve(1).map_err(|_| NO_MEMORY)?;
+            m.hotkeys.push(wm::HotKey { hwnd, tid: me, queue: q, id, mods, vk });
+            0
+        }
+        abi::SH_UNREGISTER_HOTKEY => {
+            const ERROR_HOTKEY_NOT_REGISTERED: u32 = 1419;
+            let mut m = WM.lock();
+            let hwnd = if h == 0 { 0 } else { m.window(h)?.hwnd };
+            // Every hot key registered with this window (or thread) and
+            // id goes: registering an id again keeps the first key too,
+            // as on Windows (`wndtopmost.c`).
+            let before = m.hotkeys.len();
+            m.hotkeys.retain(|k| !(k.hwnd == hwnd && k.id == a as i32 && (hwnd != 0 || k.tid == me)));
+            if m.hotkeys.len() == before {
+                return Err(werr(ERROR_HOTKEY_NOT_REGISTERED));
+            }
+            0
+        }
+        abi::SH_SHELL_HOOK => {
+            let mut m = WM.lock();
+            let w = m.window(h)?;
+            if w.pid != p.pid {
+                return Err(ACCESS_DENIED);
+            }
+            let hwnd = w.hwnd;
+            if m.shell_msg == 0 {
+                let name: Vec<u16> = "SHELLHOOK".encode_utf16().collect();
+                m.shell_msg = m.user_atoms.add(&name)?;
+            }
+            m.shell_hooks.retain(|&k| k != hwnd);
+            if a != 0 {
+                m.shell_hooks.try_reserve(1).map_err(|_| NO_MEMORY)?;
+                m.shell_hooks.push(hwnd);
+            }
+            u64::from(m.shell_msg)
+        }
+        _ => return Err(INVALID_PARAMETER),
+    };
+    put(out, v)?;
     Ok(SUCCESS)
 }
 

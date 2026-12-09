@@ -107,7 +107,9 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
     // The program: `\??\C:\dir\app.exe` (or a plain DOS path).
     let nt_path = super::file::read_unicode(image)?;
     let dos: String = nt_path.strip_prefix("\\??\\").unwrap_or(&nt_path).into();
-    if !dos.contains(':') {
+    // A bare name is a boot program (the initrd holds the system's own
+    // programs, searched after the program's directories and PATH).
+    if !dos.contains(':') && (dos.contains(['\\', '/']) || dos.is_empty()) {
         return Err(OBJECT_PATH_SYNTAX_BAD);
     }
     let block = user_bytes(params_ptr, off::SIZE)?;

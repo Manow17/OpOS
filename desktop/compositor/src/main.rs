@@ -7,12 +7,17 @@
 //! kernel's window manager are layers whose pixels come from their
 //! surfaces (`windows.rs`). It shows:
 //!
-//! * `opcomp test [painter [input]]`: the screenshot scenes, the pointer driven by
-//!   injected input, and the frame-time and input-latency tests
-//!   (`scenes.rs`), driven by the test harness; with programs, then the
-//!   windows the first draws, and frame times while it animates them, and
-//!   the second's window driven by injected input (a drag, a size, a
-//!   click, typing, Alt+F4);
+//! * `opcomp desktop`: the desktop: the desktop shell (opshell.exe) and
+//!   the windows of the programs it starts, until the shell ends
+//!   (`desktop.rs`);
+//! * `opcomp test [painter input text theme snap]`: the screenshot
+//!   scenes, the pointer driven by injected input, and the frame-time and
+//!   input-latency tests (`scenes.rs`), driven by the test harness; with
+//!   programs, then the windows the first draws, and frame times while it
+//!   animates them, the second's window driven by injected input (a drag,
+//!   a size, a click, typing, Alt+F4), the third's text, the fourth in the
+//!   theme's states (`themescene.rs`), and the desktop shell with the
+//!   fifth snapped about (`shellscene.rs`);
 //! * `opcomp selftest`: checks of the display and cursor services, run by
 //!   a kernel self-test (`selftest.rs`);
 //! * `opcomp`: a ten-second animation with a pointer that follows the
@@ -23,10 +28,12 @@
 
 extern crate alloc;
 
+mod desktop;
 mod display;
 mod pointer;
 mod scenes;
 mod selftest;
+mod shellscene;
 mod sys;
 mod theme;
 mod themescene;
@@ -50,6 +57,7 @@ pub extern "system" fn start() -> ! {
     let code = match args.split_once(' ').map_or(args, |x| x.0) {
         "test" => scenes::run_tests(args.split_once(' ').map_or("", |x| x.1.trim())),
         "selftest" => selftest::run(),
+        "desktop" => desktop::run(),
         _ => scenes::demo(),
     };
     sys::exit(code)

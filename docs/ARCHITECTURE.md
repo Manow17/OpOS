@@ -1465,8 +1465,9 @@ and DWM:
  opcomp.exe (user mode): composes surfaces, frames, shadows, blur and the
    cursor into its back buffer with SSE2/AVX2, presents damaged
    rectangles to the display
- opshell.exe (user mode, planned): wallpaper, dock, launcher,
-   notifications, as windows with special styles
+ opshell.exe (user mode): wallpaper, dock, launcher, toasts and the
+   notifications panel, as its own windows that the compositor shows
+   its own way (glass, rounded, sliding in)
 ```
 
 * **The window manager is in the kernel** (pieces 3-5 built: windows
@@ -1832,10 +1833,10 @@ byte; the GUI screenshots show it):
   alone: the program gets the WM_NCMOUSEMOVEs it always gets and nothing
   more (DefWindowProc asks for no WM_NCMOUSELEAVE to unlight a button;
   whether Windows's does was not measured).
-* The work area is the screen (no taskbar yet): maximized windows cover
-  it. Minimized windows are hidden at (-32000, -32000) as on Windows with
-  a taskbar (ARW_HIDE); until the shell's dock (piece 8) there is no
-  place to click to restore one.
+* The work area is the screen when no shell runs: maximized windows
+  cover it; the shell's dock (piece 8) takes its room off the bottom.
+  Minimized windows are hidden at (-32000, -32000) as on Windows with a
+  taskbar (ARW_HIDE); the dock restores them.
 * Frames are not drawn by programs: a program that paints its own frame
   in WM_NCPAINT on a top-level window is not shown doing so, except where
   WM_NCCALCSIZE gave it the frame's room (a program that makes its client
@@ -1849,6 +1850,87 @@ rectangles, rims, glyphs, tinting, text) are `opos_gfx::paint` and the
 compositor's `theme.rs`; animations are `opos_gfx::anim`; glass and
 shadows are layer properties of `opos_gfx::Scene` (`set_glass`,
 `Content::Shadow`).
+
+### Desktop shell (piece 8 built)
+
+The desktop shell is `opshell.exe` (`desktop/shell`, no_std Rust over
+user32, gdi32, kernel32, advapi32 and win32u). `opcomp desktop` starts it
+and shows the desktop until it ends (Ctrl+Alt+End, or `opshell exit`);
+the GUI test's shell scenes start it the same way. What it needs from
+the rest of the system is split by where it has to work:
+
+| Part | Where | Why there |
+| --- | --- | --- |
+| Wallpaper, dock, launcher, toasts, notifications panel | `opshell.exe`: ordinary Win32 windows of its own (WS_POPUP, WS_EX_TOOLWINDOW; the dock and toasts WS_EX_NOACTIVATE; the dock, launcher, panel and toasts WS_EX_TOPMOST), drawn by the shell into images with `opos_gfx::paint` and Op Sans and copied with SetDIBitsToDevice (32-bit pixels keep their alpha) | They are programs' business: as Explorer's taskbar and Start are windows on Windows, they get messages, focus and painting like any window, and a crash ends the shell, not the desktop |
+| How a shell window is shown: its pixels' own alpha, glass behind it, its corner radius, a shadow of that radius, how it appears and goes (rise from the bottom edge, slide in from the right, pop) | the compositor (`windows.rs`), from a per-window *compose* value the shell sets with `NtUserShell(SH_SET_COMPOSE)` and the kernel publishes in the scene (`SceneWindow::compose`) | the compositor owns every pixel on the screen and every animation (frame clock); the shell only describes, as a layered window with DWM attributes does on Windows |
+| Where a window minimizes to and is restored from | the dock sets it per window (`SH_SET_MIN_RECT`, any process's top-level window); the compositor flies the window there (`SceneWindow::min_rect`) | as Windows's taskbar answers HSHELL_GETMINRECT; the default without a dock is the middle of the bottom edge |
+| Snap tiling: dragging a caption to an edge or corner, the preview, dragging a maximized or snapped window back out, Win+arrow | user32 (`movesize.rs`, `minmax.rs`) in the window's own thread, with the geometry in `opos_winabi::snap`; the preview is drawn by the compositor (`SH_SET_PREVIEW` from the move loop, `SceneWindow::preview`); Win+arrow keys are hot keys of the shell, which posts WM_SYSCOMMAND `SC_SNAP` (0xF1E0, OpOS's own code) with the arrow to the foreground window | it must work for every program, with or without a shell, and DefWindowProc is the one place every top-level window goes through; the window's placement (its normal rectangle, where it was before a snap) is per process in user32, so the window itself must do the moving (the dock restores windows the same way: SC_RESTORE posted, not ShowWindow from another process) |
+| The work area | the kernel (`SH_WORK_AREA`; user32's SPI_SETWORKAREA and SPI_GETWORKAREA): the shell sets the screen less the dock's room (`DOCK_RESERVE`, 76 px) and gives it back when it ends | one value for every process; user32 maximizes into it (a sizing-frame window maximized over the whole screen is fitted after WM_WINDOWPOSCHANGING, as Windows does with a taskbar), snaps into it, and `GetSystemMetrics` SM_CXFULLSCREEN, SM_CYFULLSCREEN, SM_CXMAXIMIZED and SM_CYMAXIMIZED follow it |
+| Hot keys (RegisterHotKey) and the shell hook (RegisterShellHookWindow) | the kernel: the input router checks hot keys before a key goes to the foreground thread and posts WM_HOTKEY to the registering thread; the Win key pressed and released alone fires a hot key registered for `VK_LWIN` with no modifiers. The window manager posts the "SHELLHOOK" message (HSHELL_WINDOWCREATED when an unowned top-level window that is not a tool window first shows, HSHELL_WINDOWDESTROYED when it hides or goes, HSHELL_WINDOWACTIVATED when the foreground changes, HSHELL_REDRAW when its text or minimized state changes) | they are global, between processes, and must not depend on any program's message loop |
+| The z-order's topmost band | the kernel (`place_top_level`): topmost windows stay above the others; HWND_TOP is the top of a window's own band, HWND_TOPMOST and HWND_NOTOPMOST move it between bands, HWND_BOTTOM takes it to the bottom (not topmost), a window placed after another joins that one's band | the dock, launcher and toasts stay above programs' windows |
+
+**Foreground.** A thread that got the last input event (a key, a mouse
+button, a hot key) may take the foreground with SetForegroundWindow or
+SetActiveWindow on its own window, as Windows lets the process that
+received the last input event: the shell's launcher takes the keyboard
+after the Win key, and the dock's click restores and activates another
+program's window.
+
+**Snapping.** The rectangles are what is seen of the window (its frame's
+border included, its invisible sizing area added back by
+`snap::window_rect`): the halves and quarters of the work area. While the
+caption of a top-level window with a sizing frame is dragged, the cursor
+within 2 pixels of the left or right edge snaps to that half, or to a
+quarter within 80 pixels of the work area's top or bottom; the top edge
+maximizes (if the window has a maximize box) or, within 80 pixels of a
+side, snaps to a top quarter. The compositor shows the target as a glass
+preview under the window that grows from it; Esc ends the drag without
+it. A maximized or snapped window dragged by its caption comes out of
+that state once the cursor has moved 4 pixels (SM_CXDRAG): back to its
+normal size, under the cursor at the same fraction of its width. Win and
+the arrows (`snap::key`): from a normal window Left and Right snap to
+the halves, Up maximizes, Down minimizes; from a maximized one Left and
+Right snap, Down restores; a half goes up and down to its quarters and
+back to where it was before with the opposite arrow; a quarter goes
+across its row, up or down to its half, and on to maximized (Up from a
+top quarter) or minimized (Down from a bottom one). GetWindowPlacement
+reports a snapped window's place before the snap as its normal
+rectangle, as Windows does.
+
+**Programs.** The launcher and the dock show the programs registered
+under `HKLM\SOFTWARE\OpOS\Shell\Programs`: each subkey is a program
+named after it, with `Command` (the command line, REG_SZ) and `Pinned`
+(anything but 0 pins it to the dock), plus a built-in table for OpOS's
+own desktop programs (empty until pieces 12-14). The list is read again
+each time the launcher opens. Typing filters it (names that start with
+the text, then names with a word that starts with it, then names that
+contain it); Enter starts the chosen one with CreateProcess. A window
+belongs to a program when its process is one the shell started for that
+program; other windows get a dock item of their own. Programs started
+by bare name (`opshell`) come from the initrd: CreateProcess searches
+the initrd's programs last, as Windows searches the system directory.
+
+**Toasts.** A program raises one by sending WM_COPYDATA to the shell's
+main window (class `OpShell`, `FindWindow`), dwData 1, the title and the
+body in UTF-16 separated by a NUL; `opshell notify TITLE BODY` does
+this. A toast slides in at the top right for four seconds (a click
+dismisses it); every notification stays in the panel (the dock's bell,
+Win+N) until it is cleared.
+
+Where the shell deliberately differs from Windows:
+
+* There is no taskbar: a dock in the middle of the bottom edge, icons
+  only, no window titles; the launcher is a search box, not a Start menu.
+* `SC_SNAP` is OpOS's own WM_SYSCOMMAND code: a program that handles
+  WM_SYSCOMMAND itself and does not pass unknown codes to DefWindowProc
+  is not snapped by the keys (Windows's Explorer moves such windows
+  itself).
+* A drag snaps on the edges of the whole screen and maximizes at its
+  top, without Windows 11's snap layouts flyout or snap groups; a snapped
+  window resized by its frame stops being snapped.
+* Hot keys with MOD_WIN can be registered by any program (Windows
+  reserves many for Explorer); the shell takes Win+arrows, Win+N, the
+  Win key alone and Ctrl+Alt+End.
 
 ### Input (pieces 2, 5 and 9 built)
 
@@ -2088,6 +2170,34 @@ Windows's raw input.
   panel of 560x360 moves over the wallpaper for 120 frames
   (OPOS-METRIC `gui_blur`). The compositor reads each button's place from
   the frame geometry it draws, so the clicks land where a user's would.
+* **The desktop shell** (piece 8). The last scenes
+  (`desktop/compositor/src/shellscene.rs`) start `opshell` and drive it
+  with the PS/2 keyboard and mouse, with a fifth program,
+  `desktop/tests/programs/winsnap.c`, registered under the shell's
+  programs key and pinned (the harness types `reg set` lines in the
+  kernel shell first): `shell` (wallpaper and dock), the Win key opening
+  the launcher and Esc closing it (both timed), `shell-launcher` ("snap"
+  typed; the scene waits for the launcher's title to say so),
+  `shell-launched` (Enter started the program), its caption dragged to
+  the left edge (`shell-snap-preview` with the button held, then
+  `shell-snap-left`) and to the top-right corner (`shell-snap-corner`),
+  then Win+arrows through every zone (`shell-key-down`, `shell-key-left`,
+  `shell-key-right`, `shell-key-up` maximized into the work area), each
+  window rectangle and preview checked against `opos_winabi::snap`; a
+  toast raised by `opshell notify` (`shell-toast`, `shell-toast-gone`,
+  both animations timed), the window minimized into its dock icon
+  (`shell-minimized`) and restored by a click on it (`shell-restored`),
+  both timed; last Alt+F4 and `opshell exit`, which must end the shell
+  with exit code 0 and leave no window. Before each screenshot the scene
+  waits until the program has painted its window at its new size (it
+  puts the size it painted in its caption after GdiFlush): gdi32 reports
+  what was drawn only when painting ends, so a quiet scene alone is not
+  enough. The harness checks the program's log: each WM_SYSCOMMAND in
+  order (two SC_MOVE drags, nine SC_SNAP keys, SC_MINIMIZE, SC_RESTORE,
+  SC_CLOSE) and that it closed. Snapping's geometry and the keys' state
+  machine have host tests (`opos-winabi`); `win/tests/c/wndtopmost.c`
+  compares the z-order's topmost band and RegisterHotKey's errors with
+  Windows.
 * **Text against Windows** (piece 6). `textmetrics.c`, `textout.c` and
   `drawtext.c` load OpOS's own font files privately on both systems
   (`AddFontResourceEx` with FR_PRIVATE; the harness puts the files next

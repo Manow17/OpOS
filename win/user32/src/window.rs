@@ -190,9 +190,16 @@ fn client_of(r: [i32; 4], style: u32, ex: u32) -> [i32; 4] {
 pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
     let (sw, sh) = screen();
     match index {
-        0 | 16 | 78 => sw, // SM_CXSCREEN, SM_CXFULLSCREEN, SM_CXVIRTUALSCREEN
+        0 | 78 => sw, // SM_CXSCREEN, SM_CXVIRTUALSCREEN
         1 | 79 => sh,
-        17 => sh - CY_CAPTION, // SM_CYFULLSCREEN
+        16 => {
+            let w = crate::shell::work_area();
+            w[2] - w[0] // SM_CXFULLSCREEN: the work area's
+        }
+        17 => {
+            let w = crate::shell::work_area();
+            w[3] - w[1] - CY_CAPTION // SM_CYFULLSCREEN
+        }
         2 | 3 | 20 | 21 => CX_VSCROLL,
         4 | 51 => CY_CAPTION,
         5 | 6 => CX_BORDER,
@@ -219,8 +226,14 @@ pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         83 | 84 => CX_BORDER, // SM_CXFOCUSBORDER
         59 => sw + 20, // SM_CXMAXTRACK
         60 => sh + 20,
-        61 => sw + 2 * (CX_SIZEFRAME + CX_PADDEDBORDER), // SM_CXMAXIMIZED
-        62 => sh + 2 * (CX_SIZEFRAME + CX_PADDEDBORDER),
+        61 => {
+            let w = crate::shell::work_area();
+            w[2] - w[0] + 2 * (CX_SIZEFRAME + CX_PADDEDBORDER) // SM_CXMAXIMIZED
+        }
+        62 => {
+            let w = crate::shell::work_area();
+            w[3] - w[1] + 2 * (CX_SIZEFRAME + CX_PADDEDBORDER)
+        }
         80 | 81 => 1, // SM_CMONITORS, SM_SAMEDISPLAYFORMAT
         92 => {
             if legacy() {
@@ -1442,16 +1455,39 @@ const HWND_NOTOPMOST: usize = usize::MAX - 1;
 const SWP_SHOWN: u32 = 0x1000_0000;
 const SWP_HIDDEN: u32 = 0x2000_0000;
 
-/// Whether putting `hwnd` after `after` changes the z-order.
+const WS_EX_TOPMOST: u32 = 0x8;
+
+fn topmost(hwnd: usize) -> bool {
+    query(hwnd).is_some_and(|i| i.ex_style & WS_EX_TOPMOST != 0)
+}
+
+/// Whether putting `hwnd` after `after` changes the z-order (or, for a
+/// top-level window, whether it is topmost): topmost windows stay above
+/// the others, HWND_TOP is the top of the window's band, HWND_TOPMOST and
+/// HWND_NOTOPMOST move it into a band, HWND_BOTTOM takes it out of the
+/// topmost band to the bottom, and a window placed after another joins
+/// that one's band.
 fn z_changes(hwnd: usize, after: usize) -> bool {
     if after == hwnd {
         return false;
     }
     let prev = relation(hwnd, GW_HWNDPREV, 0);
+    let top_level = query(hwnd).is_some_and(|i| i.parent == 0);
+    if !top_level {
+        return match after {
+            HWND_BOTTOM => relation(hwnd, GW_HWNDNEXT, 0) != 0,
+            0 | HWND_TOPMOST | HWND_NOTOPMOST => prev != 0,
+            a => prev != a,
+        };
+    }
+    let on_top = topmost(hwnd);
     match after {
-        HWND_BOTTOM => relation(hwnd, GW_HWNDNEXT, 0) != 0,
-        0 | HWND_TOPMOST | HWND_NOTOPMOST => prev != 0,
-        a => prev != a,
+        HWND_BOTTOM => relation(hwnd, GW_HWNDNEXT, 0) != 0 || on_top,
+        HWND_TOPMOST => !on_top || prev != 0,
+        HWND_NOTOPMOST => on_top,
+        // The top of its band: below the topmost windows if it is not one.
+        0 => prev != 0 && (on_top || !topmost(prev)),
+        a => prev != a || topmost(a) != on_top,
     }
 }
 
@@ -1485,6 +1521,7 @@ pub fn set_pos_state(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32
     send(hwnd, WM_WINDOWPOSCHANGING, 0, &mut wp as *mut _ as isize, false);
     let Some(i) = query(hwnd) else { return false };
     let f = wp.flags;
+    fit_maximized(&i, &mut wp);
     let child = i.style & WS_CHILD != 0;
     let was_visible = i.style & WS_VISIBLE != 0;
     let show = f & SWP_SHOWWINDOW != 0 && !was_visible;
@@ -1593,6 +1630,27 @@ pub fn set_pos_state(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32
         crate::focus::set_active(crate::focus::successor(hwnd));
     }
     true
+}
+
+/// A top-level window with a sizing frame being maximized over the whole
+/// screen (WM_GETMINMAXINFO's default) is fitted into the work area, its
+/// frame still outside it: Windows does this after WM_WINDOWPOSCHANGING
+/// (which asks for the screen) when a taskbar keeps part of it, and so
+/// does OpOS for the shell's dock.
+fn fit_maximized(i: &abi::WindowInfo, wp: &mut WindowPos) {
+    let legacy = i.flags & abi::LEGACY_FRAME != 0;
+    if wp.flags & crate::minmax::SWP_STATECHANGED == 0 || i.style & crate::minmax::WS_MAXIMIZE == 0 || i.parent != 0 || !opos_winabi::frame::sizing(i.style, legacy) {
+        return;
+    }
+    let (sw, sh) = screen();
+    let wa = crate::shell::work_area();
+    if wa == [0, 0, sw, sh] || wp.flags & SWP_NOSIZE != 0 || wp.x > 0 || wp.y > 0 || wp.x + wp.cx < sw || wp.y + wp.cy < sh {
+        return;
+    }
+    wp.x += wa[0];
+    wp.y += wa[1];
+    wp.cx -= sw - (wa[2] - wa[0]);
+    wp.cy -= sh - (wa[3] - wa[1]);
 }
 
 const WS_CLIPCHILDREN: u32 = 0x0200_0000;

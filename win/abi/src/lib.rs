@@ -14,10 +14,13 @@
 //! * [`frame`]: window frames' widths and caption buttons, shared by
 //!   user32 and the compositor.
 //! * [`theme`]: the dark glass theme's colours, sizes and animations.
+//! * [`snap`]: snap tiling's zones and keys, shared by user32's move loop
+//!   and the desktop shell.
 
 #![no_std]
 
 pub mod frame;
+pub mod snap;
 pub mod theme;
 /// The desktop's kernel services, numbered from [`gui::BASE`] in a table of
 /// their own (Windows numbers win32k's services from 0x1000 the same way).
@@ -75,6 +78,14 @@ pub mod gui {
     /// owner) and says where. The caller unmaps it (NtUnmapViewOfSection)
     /// when it no longer shows that generation.
     pub const OP_MAP_SURFACE: u32 = 0x1022;
+    /// OpWaitDesktop(handle, cursor serial, scene serial, timeout* or 0):
+    /// waits until the cursor's serial passes the first or the scene's
+    /// passes the second, whichever comes first (the caller then reads
+    /// both without waiting): STATUS_SUCCESS, or STATUS_TIMEOUT if the
+    /// timeout (an NT interval; none: for ever) passes first. The
+    /// display's owner only. The desktop's compositor sleeps here while
+    /// nothing moves.
+    pub const OP_WAIT_DESKTOP: u32 = 0x1027;
     /// One past the highest GUI service number.
     pub const END: u32 = super::user::END;
 
@@ -120,6 +131,16 @@ pub mod gui {
         /// What its frame shows (`user::FRAME_*`: drawn active, a caption
         /// button held down).
         pub frame: u32,
+        /// How the compositor shows it (`user::CA_*`, with the corner
+        /// radius and the transition in their fields; 0: as a window).
+        pub compose: u32,
+        pub reserved2: u32,
+        /// Where it minimizes to and is restored from (screen; empty: the
+        /// default place), as the shell's dock set it.
+        pub min_rect: [i32; 4],
+        /// Where a drag would snap it if the button went up now (screen,
+        /// what is seen of the window; empty: nowhere).
+        pub preview: [i32; 4],
     }
     /// The window's surface has been drawn into at least once.
     pub const SCENE_DRAWN: u32 = 1;
@@ -497,9 +518,86 @@ pub mod user {
     /// frame shows, `(old & !mask) | (value & mask)` (`FRAME_*`); the
     /// compositor draws it. The window's own process only.
     pub const FRAME_STATE: u32 = 0x1025;
+    /// NtUserShell(`SH_*` operation, hwnd, a, b, out): what the desktop
+    /// shell and the move loop need besides windows and messages: how the
+    /// compositor shows a window, where it minimizes to, the snap preview,
+    /// the work area, hot keys and the shell hook.
+    pub const SHELL: u32 = 0x1026;
     /// One past the last service (the compositor's scene services follow
-    /// SET_PARENT's neighbours in `gui`).
-    pub const END: u32 = 0x1026;
+    /// SET_PARENT's neighbours in `gui`, and OP_WAIT_DESKTOP follows
+    /// SHELL).
+    pub const END: u32 = 0x1028;
+
+    /// SHELL: how the compositor shows window `hwnd` (a top-level window
+    /// of the caller's process): `a` = `CA_*` flags | radius <<
+    /// [`CA_RADIUS_SHIFT`] | transition << [`CA_TRANSITION_SHIFT`].
+    pub const SH_SET_COMPOSE: u32 = 1;
+    /// SHELL: where `hwnd` (any process's top-level window) minimizes to
+    /// and is restored from: `a` = RECT* (screen), 0 for the default
+    /// place. The dock tells the compositor where each window's icon is.
+    pub const SH_SET_MIN_RECT: u32 = 2;
+    /// SHELL: the snap preview of `hwnd` (the caller's own window, while
+    /// its move loop drags it): `a` = RECT* (screen, what will be seen of
+    /// the window), 0 for none.
+    pub const SH_SET_PREVIEW: u32 = 3;
+    /// SHELL: the work area (where windows are maximized and snapped):
+    /// `a` = RECT*; `b` = 1 sets it (clipped to the screen; an empty one
+    /// is the whole screen again), 0 reads it.
+    pub const SH_WORK_AREA: u32 = 4;
+    /// SHELL: RegisterHotKey(hwnd (0: the calling thread), `a` = id, `b` =
+    /// `MOD_*` | virtual key << 16). The window must be the caller
+    /// thread's.
+    pub const SH_REGISTER_HOTKEY: u32 = 5;
+    /// SHELL: UnregisterHotKey(hwnd, `a` = id).
+    pub const SH_UNREGISTER_HOTKEY: u32 = 6;
+    /// SHELL: RegisterShellHookWindow (`a` = 1) or
+    /// DeregisterShellHookWindow (`a` = 0) of the caller's window `hwnd`;
+    /// `out` gets the hook's message ("SHELLHOOK"'s registered number).
+    pub const SH_SHELL_HOOK: u32 = 7;
+    /// SHELL: reads `hwnd`'s compose value (SH_SET_COMPOSE's `a`) into
+    /// `out`.
+    pub const SH_GET_COMPOSE: u32 = 8;
+
+    /// Compose flags. The window's pixels carry their own alpha
+    /// (premultiplied BGRA), as a layered window's do; without it they
+    /// are made opaque.
+    pub const CA_ALPHA: u32 = 1;
+    /// What lies behind the window is blurred (glass, as Windows's
+    /// acrylic backdrop).
+    pub const CA_GLASS: u32 = 2;
+    /// The window casts a soft shadow (with its corner radius).
+    pub const CA_SHADOW: u32 = 4;
+    /// The corner radius in pixels, in bits 8-15 (0: square).
+    pub const CA_RADIUS_SHIFT: u32 = 8;
+    /// How the window appears and goes, in bits 16-23 (`TRANSITION_*`).
+    pub const CA_TRANSITION_SHIFT: u32 = 16;
+    /// Grows from 94 % and fades in; shrinks and fades out (a window's).
+    pub const TRANSITION_WINDOW: u32 = 0;
+    /// Appears and goes at once.
+    pub const TRANSITION_NONE: u32 = 1;
+    /// Rises from below the screen's bottom edge, and sinks back (the
+    /// dock).
+    pub const TRANSITION_RISE: u32 = 2;
+    /// Slides in from the right and fades in; slides out to the right
+    /// (toasts).
+    pub const TRANSITION_SLIDE: u32 = 3;
+    /// Fades in rising a little; fades out sinking a little (the
+    /// launcher, panels).
+    pub const TRANSITION_POP: u32 = 4;
+
+    /// RegisterHotKey's modifiers.
+    pub const MOD_ALT: u32 = 1;
+    pub const MOD_CONTROL: u32 = 2;
+    pub const MOD_SHIFT: u32 = 4;
+    pub const MOD_WIN: u32 = 8;
+    pub const MOD_NOREPEAT: u32 = 0x4000;
+    /// WM_HOTKEY.
+    pub const WM_HOTKEY: u32 = 0x0312;
+    /// The shell hook's codes (wParam of the "SHELLHOOK" message).
+    pub const HSHELL_WINDOWCREATED: u64 = 1;
+    pub const HSHELL_WINDOWDESTROYED: u64 = 2;
+    pub const HSHELL_WINDOWACTIVATED: u64 = 4;
+    pub const HSHELL_REDRAW: u64 = 6;
 
     /// FRAME_STATE: the frame is drawn active (DefWindowProc's
     /// WM_NCACTIVATE).

@@ -150,7 +150,8 @@ fn execute(cmd: &str) {
     }
 }
 
-/// `reg list KEY`, `reg get KEY NAME`, `reg set KEY NAME TEXT` (REG_SZ),
+/// `reg list KEY`, `reg get KEY NAME`, `reg set KEY NAME TEXT` (REG_SZ; KEY
+/// and the keys above it are made if missing),
 /// `reg flush KEY`. KEY is `HKLM\...`, `HKCU\...`, `HKU\...` or
 /// `\Registry\...`. Results print as `OPOS-REG ...` lines for the test
 /// harness.
@@ -173,6 +174,13 @@ fn reg(args: &str) {
     let path: alloc::vec::Vec<u16> = format!("{base}\\{tail}").encode_utf16().collect();
     let path = if base.is_empty() { key.encode_utf16().collect() } else { path };
     let create = (op == "set").then_some(registry::Create { class: &[], volatile: false });
+    if op == "set" {
+        // The keys on the way are made too (as `reg add` makes them).
+        let sep = u16::from(b'\\');
+        for (i, _) in path.iter().enumerate().filter(|&(i, &c)| c == sep && i > 0) {
+            let _ = registry::open(None, &path[..i], Some(registry::Create { class: &[], volatile: false }), registry::KEY_ALL_ACCESS);
+        }
+    }
     let k = match registry::open(None, &path, create, registry::KEY_ALL_ACCESS) {
         Ok((k, _)) => k,
         Err(s) => {

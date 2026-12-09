@@ -25,12 +25,16 @@
 //!   something other than the background (`exclude=`) and whether the
 //!   cursor must be the only other thing on the screen (`bbox`).
 //!
-//! With programs (`opcomp test painter input text theme`), the windows
+//! With programs (`opcomp test painter input text theme snap`), the windows
 //! scene (`windows`, `windows-moved`), the input scene (`input-start`,
-//! `input-moved`, `input-sized`, `input-typed`), the text scene (`text`)
-//! and the theme scene (`theme`, `theme-hover`, `theme-pressed`,
-//! `theme-maximized`) follow; see [`windows_scene`], [`input_scene`],
-//! [`text_scene`] and `themescene.rs`.
+//! `input-moved`, `input-sized`, `input-typed`), the text scene (`text`),
+//! the theme scene (`theme`, `theme-hover`, `theme-pressed`,
+//! `theme-maximized`) and the shell scene (`shell`, `shell-launcher`,
+//! `shell-launched`, `shell-snap-preview`, `shell-snap-left`,
+//! `shell-snap-corner`, `shell-key-down`, `shell-key-left`,
+//! `shell-key-right`, `shell-key-up`, `shell-toast`, `shell-toast-gone`,
+//! `shell-minimized`, `shell-restored`) follow; see [`windows_scene`],
+//! [`input_scene`], [`text_scene`], `themescene.rs` and `shellscene.rs`.
 //!
 //! After the shots the compositor checks wheel turns, then measures
 //! input-to-present latency over 30 injected moves (from the driver's
@@ -195,6 +199,7 @@ pub fn run_tests(programs: &str) -> u32 {
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
     let text = programs.next().unwrap_or("");
     let theme = programs.next().unwrap_or("");
+    let snap = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -245,6 +250,9 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !theme.is_empty() {
         failures += crate::themescene::theme_scene(&mut d, theme);
+    }
+    if !snap.is_empty() {
+        failures += crate::shellscene::shell_scene(&mut d, snap);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures

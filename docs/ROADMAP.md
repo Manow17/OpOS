@@ -357,15 +357,48 @@ tests of Phase 4 are.
    moving 560x360 glass panel 11-13 ms per frame (no tick missed). The
    theme's look, not Windows's, is listed in ARCHITECTURE among the
    deliberate differences. Left out: caption buttons of child windows
-   (MDI), the system menu, snapping and dragging a maximized window back
-   to its size, and a place to restore minimized windows from (the
-   shell's dock, piece 8).
+   (MDI) and the system menu. (Snapping, dragging a maximized window back
+   to its size and the dock to restore minimized windows from came with
+   piece 8.)
 8. **Desktop shell.** `opshell.exe`: wallpaper, the centre dock (pinned and
    running programs), the searchable launcher, snap tiling (dragging to
    edges and corners, Win+arrow keys), the notification panel and toasts.
    *Exit:* QMP-driven scenarios with screenshots: launch a program from
    the launcher by typing its name, snap windows, a toast appears and
    goes.
+   *(done)* `opshell.exe` (`desktop/shell`) is a user-mode program of
+   ordinary Win32 windows drawn with `opos_gfx::paint` and Op Sans: the
+   wallpaper, a glass dock in the middle of the bottom edge (the
+   launcher's button, pinned programs, running programs and their
+   windows, the notifications' bell), a launcher opened by the Win key
+   that filters the programs registered under
+   `HKLM\SOFTWARE\OpOS\Shell\Programs` as one types and starts the
+   chosen one with Enter, toasts raised with WM_COPYDATA (`opshell notify
+   TITLE BODY`) and a notifications panel. The compositor shows the
+   shell's windows from per-window compose attributes (their own alpha,
+   glass, radius, shadow, and how they appear: rising, sliding in,
+   popping), flies minimized windows into their dock icons and draws the
+   snap preview. Snap tiling is user32's, so it works for every program:
+   dragging a caption to an edge or corner (with a preview), dragging a
+   maximized or snapped window back out, and Win+arrows (the shell's hot
+   keys, forwarded as WM_SYSCOMMAND to the foreground window). The
+   kernel gained the topmost z-order band, RegisterHotKey,
+   RegisterShellHookWindow, a settable work area and the "last input
+   event" foreground rule. ARCHITECTURE has the split and the
+   deliberate differences from Windows. The GUI test's 14 shell scenes
+   cover launching by name, edge and corner drags, every Win+arrow, a
+   toast coming and going, and minimizing to and restoring from the dock
+   (each screenshot looked at); `wndtopmost` (topmost band, hot keys)
+   matches Windows in all four builds. Under TCG the dock rises at ~2 ms
+   per frame, toasts slide at ~3-4.5 ms, minimizing to the dock and
+   restoring from it take 6-10 ms per frame (no tick missed); the
+   launcher's pop, a 560x358 glass panel scaled and blurred anew each
+   frame, takes 20-24 ms per frame opening (2-3 of 10 ticks missed) and
+   15-18 ms closing (1-2 of 8). Left out:
+   OpOS's own programs in the launcher (its built-in table is empty
+   until pieces 12-14), drag and drop on the dock, a test of the
+   notifications panel, jump lists, multiple monitors, and Windows 11's
+   snap layouts and groups.
 9. **xHCI and USB HID.** The xHCI controller (rings, interrupters with
    MSI-X, port reset, device enumeration, hubs), HID keyboards and mice
    in the boot protocol, and the absolute tablet through its report

@@ -142,6 +142,15 @@ stubs! {
     NtUserInput = INPUT(op, a, b, c, out);
     NtUserSendInput = SEND_INPUT(count, inputs, size, out);
     NtUserFrameState = FRAME_STATE(hwnd, mask, value, out);
+    NtUserShell = SHELL(op, hwnd, a, b, out);
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_WAIT_DESKTOP`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpWaitDesktop(handle: usize, cursor: u64, scene: u64, timeout: *const i64) -> i32 {
+    // SAFETY: passed through to the kernel, which checks every pointer.
+    unsafe { call(gui::OP_WAIT_DESKTOP, &[handle, cursor as usize, scene as usize, timeout as usize]) }
 }
 
 /// # Safety
