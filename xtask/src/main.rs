@@ -356,8 +356,11 @@ fn test() -> Result<(), String> {
 /// plugged back the same way).
 fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
-    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 5 USB devices)"));
+    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 6 USB devices with a USB disk)"));
     let disks = test_disks(dir, "test")?;
+    // The USB disk (usb-storage on the xHCI controller), counted with the
+    // others.
+    let usb_disk = blank_disk(&dir.join("test-usb.img"))?;
     // OPOS_KTEST_ONLY=a,b runs only the tests named (for working on one part;
     // `+` separates them on the kernel's command line, where QEMU's option
     // parser would take a comma).
@@ -369,15 +372,16 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.inject opos.usb opos.expect_cpus={TEST_CPUS} opos.expect_disks={}{}", disks.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
+        cmdline: Some(format!("opos.test opos.inject opos.usb opos.expect_cpus={TEST_CPUS} opos.expect_disks={}{}", disks.len() + 1, only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
         vars: dir.join("test-vars.fd"),
     })?;
     // USB: an xHCI controller with a keyboard, a mouse, a hub with a
-    // tablet, and a SuperSpeed device.
+    // tablet, a SuperSpeed device and a mass storage device.
     cmd.args(qemu::usb_args());
+    cmd.args(qemu::usb_storage_args(&usb_disk));
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
     let mut injected = 0;
@@ -469,12 +473,17 @@ const TEST_DISK_MB: u64 = 256;
 fn test_disks(dir: &Path, prefix: &str) -> Result<Vec<qemu::Disk>, String> {
     let mut out = Vec::new();
     for (name, bus) in [("sata", qemu::Bus::Sata), ("nvme", qemu::Bus::Nvme), ("virtio", qemu::Bus::Virtio)] {
-        let path = dir.join(format!("{prefix}-{name}.img"));
-        let f = fs::File::create(&path).map_err(|e| format!("creating {}: {e}", path.display()))?;
-        f.set_len(TEST_DISK_MB << 20).map_err(|e| format!("sizing {}: {e}", path.display()))?;
+        let path = blank_disk(&dir.join(format!("{prefix}-{name}.img")))?;
         out.push(qemu::Disk { path, bus });
     }
     Ok(out)
+}
+
+/// A fresh, zero-filled disk image of [`TEST_DISK_MB`].
+fn blank_disk(path: &Path) -> Result<PathBuf, String> {
+    let f = fs::File::create(path).map_err(|e| format!("creating {}: {e}", path.display()))?;
+    f.set_len(TEST_DISK_MB << 20).map_err(|e| format!("sizing {}: {e}", path.display()))?;
+    Ok(path.to_path_buf())
 }
 
 fn parse_f64(line: &str, key: &str) -> Option<f64> {

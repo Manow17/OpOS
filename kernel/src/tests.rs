@@ -29,6 +29,7 @@ mod input;
 mod objects;
 mod sections;
 mod usb;
+mod usb_storage;
 mod windows;
 
 macro_rules! check {
@@ -175,6 +176,9 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("usb_devices_enumerated", usb::usb_devices_enumerated),
     ("usb_injected_input_arrives_in_order", usb::usb_injected_input_arrives_in_order),
     ("usb_devices_come_and_go", usb::usb_devices_come_and_go),
+    ("usb_storage_commands", usb_storage::usb_storage_commands),
+    ("disk_speeds_compared", usb_storage::disk_speeds_compared),
+    ("usb_disk_unplugged_and_back", usb_storage::usb_disk_unplugged_and_back),
 ];
 
 /// spin.exe's thread, once it runs user code.
@@ -1736,6 +1740,8 @@ fn device_interrupt_vectors_dispatch() -> TestResult {
 struct PageBuf([u8; 4096]);
 
 fn disks_read_write_flush() -> TestResult {
+    // USB disks come with the USB thread's enumeration, after boot.
+    check!(!fwcfg::has_flag("opos.usb") || crate::drivers::usb::wait_idle(20_000), "the USB thread was still busy after 20 s");
     let disks = block::disks();
     if let Some(n) = fwcfg::value("opos.expect_disks") {
         let n: usize = n.parse().map_err(|_| "bad opos.expect_disks")?;

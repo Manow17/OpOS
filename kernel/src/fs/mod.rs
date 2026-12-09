@@ -512,6 +512,17 @@ pub fn unmount_disk(disk: usize) -> bool {
     true
 }
 
+/// Takes the volumes of a disk that went away (a USB disk unplugged) out
+/// of the list, even while files are open on them: their drive letters
+/// are free again, and handles still open fail. Returns how many.
+pub fn forget_disk(disk: usize) -> usize {
+    let mut vols = VOLUMES.lock();
+    let gone: Vec<Arc<Volume>> = vols.iter().filter(|v| v.disk == disk).cloned().collect();
+    vols.retain(|v| v.disk != disk);
+    drop(vols);
+    gone.len()
+}
+
 // ------------------------------------------------------------- paths ----
 
 /// Names of a volume-relative path ("" or "\" is the root). "." is

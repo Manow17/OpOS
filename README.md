@@ -8,8 +8,8 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > **Current state: Phase 4 (Windows base) is complete; Phase 5 (desktop)
 > has begun.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
-> with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe
-> and virtio disks, its own journaling file system (OpFS) and FAT, and it
+> with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe,
+> virtio and USB disks, its own journaling file system (OpFS) and FAT, and it
 > installs itself to a disk and boots from it. It runs unmodified Windows
 > console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
 > `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`, `vcruntime140_1`,
@@ -140,7 +140,7 @@ but booting from USB and on real hardware has **not been tested yet**.
 | --- | --- |
 | `boot/` | UEFI boot loader, including its own UEFI bindings |
 | `bootinfo/` | Boot protocol shared by the loader and kernel |
-| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2 keyboard and mouse, USB: xHCI, hubs, HID), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock, the raw input queue and the raw input thread, the window manager's windows, queues and surfaces), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
+| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2 keyboard and mouse, USB: xHCI, hubs, HID, mass storage), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock, the raw input queue and the raw input thread, the window manager's windows, queues and surfaces), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
 | `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
 | `desktop/` | The desktop: `gfx` (`opos-gfx`: regions, blending, rounded corners, layers and damage, the cursor's arrow, tested on the host), `compositor` (`opcomp.exe`, with the pointer and other programs' windows), `tests/golden` (reference screenshots), `tests/programs` (the Windows program the screenshot test shows) |

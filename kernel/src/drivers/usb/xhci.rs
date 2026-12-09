@@ -17,9 +17,12 @@
 //!   status changes are left to the USB thread (`usb::kick`).
 //! * **Commands** run one at a time (the command lock) and are waited for
 //!   with a timeout. **Control transfers** run one at a time per device
-//!   (the EP0 lock, which also owns the transfer's bounce buffer). An
-//!   endpoint that stalls or times out is reset (Reset Endpoint or Stop
-//!   Endpoint, then Set TR Dequeue Pointer past the failed transfer).
+//!   (the EP0 lock, which also owns the transfer's bounce buffer).
+//!   **Bulk transfers** are one TD each, from a buffer the caller owns,
+//!   waited for the same way (callers keep one per endpoint); a short
+//!   packet ends one. An endpoint that stalls or times out is reset (Reset
+//!   Endpoint or Stop Endpoint, then Set TR Dequeue Pointer past the
+//!   failed transfer).
 //! * **Slots.** A device's slot (its output device context, input
 //!   context and rings) lives in [`Device`]; the controller's slot table
 //!   holds the devices by slot ID for the interrupt handler, which uses a
@@ -770,6 +773,12 @@ impl Controller {
         drop(taken);
     }
 
+    /// Physical addresses the controller can reach: buffers handed to
+    /// [`Device::bulk`] must lie below this.
+    pub fn dma_limit(&self) -> u64 {
+        self.limit
+    }
+
     /// Slots in use.
     pub fn slots_in_use(&self) -> usize {
         self.slots.lock().iter().filter(|s| s.is_some()).count()
@@ -795,15 +804,28 @@ fn take_ownership(p: u64) {
 
 // -------------------------------------------------------------- devices ----
 
+/// Most TRBs in one synchronous transfer: a control transfer's three, or
+/// a bulk transfer of [`BULK_MAX`] bytes cut at 64 KiB boundaries.
+const TD_TRBS: usize = BULK_MAX / 0x10000 + 1;
+
+/// Most bytes one [`Device::bulk`] transfer moves.
+pub const BULK_MAX: usize = 1 << 20;
+
 /// A transfer waited for by a thread.
 #[derive(Clone, Copy)]
 struct Pending {
-    /// Data stage (or normal) TRB, whose short packet gives the residue.
-    data: u64,
-    data_len: u32,
+    /// Every TRB of the TD: its address, and its length if it carries data
+    /// (normal and data stage TRBs; 0 for setup and status stages).
+    trbs: [(u64, u32, bool); TD_TRBS],
+    count: usize,
     /// The TRB whose completion ends the transfer.
     last: u64,
-    residual: u32,
+    /// A short packet ends the transfer (bulk TDs: the controller goes on
+    /// with the next TD). In a control transfer it goes on to the status
+    /// stage, whose completion ends it.
+    short_ends: bool,
+    /// Data bytes moved: all of them, until a short packet says less.
+    moved: u32,
 }
 
 enum Kind {
@@ -817,13 +839,15 @@ enum Kind {
 struct Endpoint {
     ring: Ring,
     kind: Kind,
+    /// How it was configured (None for EP0), to add it again.
+    cfg: Option<EndpointConfig>,
 }
 
 /// A thread's view of its transfer's completion.
 struct Done {
     done: AtomicBool,
     code: AtomicU32,
-    residual: AtomicU32,
+    moved: AtomicU32,
 }
 
 /// One device: its slot and contexts, its endpoints and their rings.
@@ -871,14 +895,14 @@ impl Device {
             out_ctx: page()?,
             in_ctx: Mutex::new(page()?),
             eps: [const { SpinLock::new(None) }; 32],
-            done: [const { Done { done: AtomicBool::new(false), code: AtomicU32::new(0), residual: AtomicU32::new(0) } }; 32],
+            done: [const { Done { done: AtomicBool::new(false), code: AtomicU32::new(0), moved: AtomicU32::new(0) } }; 32],
             wait: WaitQueue::new(),
             ep0: Mutex::new(page()?),
             gone: AtomicBool::new(false),
             hub_changed: AtomicU64::new(0),
             broken: AtomicU32::new(0),
         };
-        *d.eps[1].lock() = Some(Endpoint { ring: Ring::new(ctrl.limit).ok_or(UsbError::NoMemory)?, kind: Kind::Sync(None) });
+        *d.eps[1].lock() = Some(Endpoint { ring: Ring::new(ctrl.limit).ok_or(UsbError::NoMemory)?, kind: Kind::Sync(None), cfg: None });
         Ok(d)
     }
 
@@ -988,18 +1012,7 @@ impl Device {
         for (e, r) in eps.iter().zip(&rings) {
             add |= 1 << e.dci;
             entries = entries.max(u32::from(e.dci));
-            let o = self.in_off(usize::from(e.dci) + 1);
-            let mps = u32::from(e.max_packet & 0x7FF);
-            let burst = u32::from(e.max_burst);
-            let periodic = matches!(e.kind, EP_INTERRUPT_IN | EP_INTERRUPT_OUT | EP_ISOCH_IN | EP_ISOCH_OUT);
-            // Max ESIT payload: what the endpoint moves per service interval.
-            let esit = if periodic { mps * (burst + 1) } else { 0 };
-            let cerr = if matches!(e.kind, EP_ISOCH_IN | EP_ISOCH_OUT) { 0 } else { 3 };
-            ic.write::<u32>(o, (u32::from(e.interval) << 16) | ((esit >> 16) << 24));
-            ic.write::<u32>(o + 4, (cerr << 1) | (e.kind << 3) | (burst << 8) | (mps << 16));
-            ic.write::<u64>(o + 8, r.enqueue_pointer());
-            let avg = if periodic { esit.min(1024) } else { 3072 };
-            ic.write::<u32>(o + 16, avg | ((esit & 0xFFFF) << 16));
+            self.write_ep_context(&ic, e, r.enqueue_pointer());
         }
         ic.write::<u32>(self.in_off(0) + 4, add);
         let s = self.in_off(1);
@@ -1024,8 +1037,61 @@ impl Device {
         })?;
         drop(ic);
         for (e, ring) in eps.iter().zip(rings) {
-            *self.eps[usize::from(e.dci)].lock() = Some(Endpoint { ring, kind: Kind::Sync(None) });
+            *self.eps[usize::from(e.dci)].lock() = Some(Endpoint { ring, kind: Kind::Sync(None), cfg: Some(*e) });
         }
+        Ok(())
+    }
+
+    /// Writes endpoint `e`'s context into input context `ic`, its transfer
+    /// ring starting at `deq` (with the cycle state in bit 0).
+    fn write_ep_context(&self, ic: &DmaBuffer, e: &EndpointConfig, deq: u64) {
+        let o = self.in_off(usize::from(e.dci) + 1);
+        let mps = u32::from(e.max_packet & 0x7FF);
+        let burst = u32::from(e.max_burst);
+        let periodic = matches!(e.kind, EP_INTERRUPT_IN | EP_INTERRUPT_OUT | EP_ISOCH_IN | EP_ISOCH_OUT);
+        // Max ESIT payload: what the endpoint moves per service interval.
+        let esit = if periodic { mps * (burst + 1) } else { 0 };
+        let cerr = if matches!(e.kind, EP_ISOCH_IN | EP_ISOCH_OUT) { 0 } else { 3 };
+        ic.write::<u32>(o, (u32::from(e.interval) << 16) | ((esit >> 16) << 24));
+        ic.write::<u32>(o + 4, (cerr << 1) | (e.kind << 3) | (burst << 8) | (mps << 16));
+        ic.write::<u64>(o + 8, deq);
+        let avg = if periodic { esit.min(1024) } else { 3072 };
+        ic.write::<u32>(o + 16, avg | ((esit & 0xFFFF) << 16));
+    }
+
+    /// Drops endpoint `dci` and adds it again in one Configure Endpoint
+    /// command: the controller forgets what was queued, starts the ring at
+    /// its enqueue position and the data toggle (sequence number) at 0.
+    /// Reset Endpoint does that only for a halted endpoint; this is how a
+    /// running or stopped one is brought back in step with a device whose
+    /// endpoint was cleared.
+    fn reconfigure_endpoint(&self, dci: u8) -> Result<(), UsbError> {
+        let (cfg, deq) = {
+            let mut g = self.eps[usize::from(dci)].lock();
+            let e = g.as_mut().ok_or(UsbError::NoEndpoint)?;
+            match &mut e.kind {
+                Kind::Sync(p) => *p = None,
+                Kind::Pipe { armed, .. } => *armed = false,
+            }
+            (e.cfg.ok_or(UsbError::NoEndpoint)?, e.ring.enqueue_pointer())
+        };
+        let ic = self.in_ctx.lock();
+        // SAFETY: plain memory of ours.
+        unsafe { core::ptr::write_bytes(ic.ptr(), 0, ic.len()) };
+        ic.write::<u32>(self.in_off(0), 1 << dci);
+        ic.write::<u32>(self.in_off(0) + 4, 1 | (1 << dci));
+        let s = self.in_off(1);
+        let mut slot = self.slot_dwords();
+        slot[3] = 0;
+        for (i, v) in slot.iter().enumerate() {
+            ic.write::<u32>(s + i * 4, *v);
+        }
+        self.write_ep_context(&ic, &cfg, deq);
+        self.ctrl.command(Trb {
+            param: ic.phys(),
+            control: trb_type(TRB_CONFIGURE_ENDPOINT) | (u32::from(self.slot) << 24),
+            ..Trb::default()
+        })?;
         Ok(())
     }
 
@@ -1070,8 +1136,7 @@ impl Device {
         let status_in = len == 0 || !input;
         tds[n] = Trb { param: 0, status: 0, control: trb_type(TRB_STATUS) | TRB_IOC | if status_in { TRB_DIR_IN } else { 0 } };
         n += 1;
-        let residual = self.run(1, &tds[..n], if len > 0 { 1 } else { usize::MAX }, len as u32)?;
-        let got = len - (residual as usize).min(len);
+        let got = (self.run(1, &tds[..n], false, CONTROL_TIMEOUT_US)? as usize).min(len);
         if input && got > 0 {
             // SAFETY: `got` <= len, within both buffers.
             unsafe { core::ptr::copy_nonoverlapping(bounce.ptr(), data.as_mut_ptr(), got) };
@@ -1079,12 +1144,80 @@ impl Device {
         Ok(got)
     }
 
-    /// Queues `trbs` on endpoint `dci`, rings its doorbell and waits for
-    /// the last TRB (or an error). `data` is the index of the TRB whose
-    /// short packet gives the residue. On a stall or a timeout the
-    /// endpoint is reset past the transfer.
-    fn run(&self, dci: u8, trbs: &[Trb], data: usize, data_len: u32) -> Result<u32, UsbError> {
+    /// A bulk transfer on configured endpoint `dci` (its direction is the
+    /// endpoint's): `len` bytes to or from the physically contiguous
+    /// buffer at `phys`, which must lie below [`Controller::dma_limit`].
+    /// One TD of normal TRBs, cut where the buffer crosses a 64 KiB
+    /// boundary (no TRB may cross one), each with the packets left after it
+    /// in its TD Size field. Waits up to `timeout_ms`. Returns the bytes
+    /// moved, fewer than `len` when the device ends an IN transfer with a
+    /// short packet. A stall resets the controller's side of the endpoint;
+    /// the device's side stays halted until [`clear_halt`](Self::clear_halt).
+    pub fn bulk(&self, dci: u8, phys: u64, len: usize, timeout_ms: u64) -> Result<usize, UsbError> {
+        if !(2..=31).contains(&dci) {
+            return Err(UsbError::NoEndpoint);
+        }
+        if len > BULK_MAX || phys.checked_add(len as u64).is_none_or(|end| end > self.ctrl.limit) {
+            return Err(UsbError::TooLong);
+        }
+        if self.gone.load(Ordering::Acquire) {
+            return Err(UsbError::Gone);
+        }
+        let mps = self.endpoint_max_packet(dci).max(1) as usize;
+        let packets = len.div_ceil(mps);
+        let mut trbs = [Trb::default(); TD_TRBS];
+        let (mut n, mut at, mut done) = (0, phys, 0);
+        loop {
+            let piece = (len - done).min(0x10000 - (at & 0xFFFF) as usize);
+            done += piece;
+            let last = done == len;
+            let td_size = if last { 0 } else { (packets - done / mps).min(31) as u32 };
+            trbs[n] = Trb {
+                param: at,
+                status: piece as u32 | (td_size << 17),
+                control: trb_type(TRB_NORMAL) | TRB_ISP | if last { TRB_IOC } else { TRB_CHAIN },
+            };
+            n += 1;
+            at += piece as u64;
+            if last {
+                break;
+            }
+        }
+        Ok(self.run(dci, &trbs[..n], true, timeout_ms.saturating_mul(1000))? as usize)
+    }
+
+    /// Brings bulk or interrupt endpoint `dci` back after the device
+    /// stalled it, or both sides of it in step after a class reset: the
+    /// controller's side with Reset Endpoint when it is halted, otherwise
+    /// by dropping and adding it (either way its data toggle or sequence
+    /// number starts again at 0, and what was queued is forgotten), then
+    /// the device's side with CLEAR_FEATURE(ENDPOINT_HALT).
+    pub fn clear_halt(&self, dci: u8) -> Result<(), UsbError> {
+        if self.endpoint_state(dci) == EP_STATE_HALTED {
+            self.reset_endpoint(dci)?;
+        } else {
+            self.reconfigure_endpoint(dci)?;
+        }
+        let address = u16::from(dci / 2) | if dci % 2 == 1 { 0x80 } else { 0 };
+        let clear = Setup { request_type: 0x02, request: super::CLEAR_FEATURE, value: super::ENDPOINT_HALT, index: address, length: 0 };
+        self.control(clear, &mut [])?;
+        Ok(())
+    }
+
+    /// Endpoint `dci`'s max packet size (output context).
+    pub fn endpoint_max_packet(&self, dci: u8) -> u16 {
+        (self.out_ctx.read::<u32>(self.out_off(usize::from(dci)) + 4) >> 16) as u16
+    }
+
+    /// Queues `trbs` (one TD) on endpoint `dci`, rings its doorbell and
+    /// waits for its end: the last TRB's completion, an error, or (if
+    /// `short_ends`) a short packet. Returns the data bytes moved. On a
+    /// stall or a timeout the endpoint is reset past the transfer.
+    fn run(&self, dci: u8, trbs: &[Trb], short_ends: bool, timeout_us: u64) -> Result<u32, UsbError> {
         let i = usize::from(dci);
+        if trbs.is_empty() || trbs.len() > TD_TRBS {
+            return Err(UsbError::TooLong);
+        }
         self.done[i].done.store(false, Ordering::Release);
         {
             let mut g = self.eps[i].lock();
@@ -1092,12 +1225,15 @@ impl Device {
             if !matches!(ep.kind, Kind::Sync(None)) {
                 return Err(UsbError::NoEndpoint);
             }
-            let mut p = Pending { data: 0, data_len, last: 0, residual: 0 };
-            for (k, t) in trbs.iter().enumerate() {
+            let mut p = Pending { trbs: [(0, 0, false); TD_TRBS], count: 0, last: 0, short_ends, moved: 0 };
+            for t in trbs {
                 let phys = ep.ring.push(*t);
-                if k == data {
-                    p.data = phys;
-                }
+                let kind = (t.control >> 10) & 0x3F;
+                let data = kind == TRB_NORMAL || kind == TRB_DATA;
+                let len = if data { t.status & 0x1_FFFF } else { 0 };
+                p.trbs[p.count] = (phys, len, data);
+                p.count += 1;
+                p.moved += len;
                 p.last = phys;
             }
             match &mut ep.kind {
@@ -1106,7 +1242,7 @@ impl Device {
             }
         }
         self.ctrl.ring_doorbell(self.slot, dci);
-        let deadline = cpu::rdtsc() + time::us_to_ticks(CONTROL_TIMEOUT_US);
+        let deadline = cpu::rdtsc() + time::us_to_ticks(timeout_us);
         let done = &self.done[i];
         self.wait.wait_timeout(|| done.done.load(Ordering::Acquire) || self.gone.load(Ordering::Acquire), Some(deadline), || false);
         if !done.done.load(Ordering::Acquire) {
@@ -1122,7 +1258,7 @@ impl Device {
         }
         let code = done.code.load(Ordering::Acquire) as u8;
         match code {
-            CC_SUCCESS | CC_SHORT_PACKET => Ok(done.residual.load(Ordering::Acquire)),
+            CC_SUCCESS | CC_SHORT_PACKET => Ok(done.moved.load(Ordering::Acquire)),
             _ => {
                 let _ = self.reset_endpoint(dci);
                 Err(completion_error(code))
@@ -1221,16 +1357,23 @@ impl Device {
         match &mut e.kind {
             Kind::Sync(pending) => {
                 let Some(p) = pending.as_mut() else { return };
+                // Only events of this TD's TRBs count (not a late one of a
+                // TD that already ended, as a controller may send for the
+                // last TRB of a TD cut short by a short packet).
+                let Some(k) = p.trbs[..p.count].iter().position(|t| t.0 == trb) else { return };
                 let ok = code == CC_SUCCESS || code == CC_SHORT_PACKET;
-                if trb == p.data && ok {
-                    p.residual = residual.min(p.data_len);
+                let (_, len, data) = p.trbs[k];
+                if data && ok {
+                    let before: u32 = p.trbs[..k].iter().map(|t| t.1).sum();
+                    p.moved = before + len - residual.min(len);
                 }
-                if trb == p.last || !ok {
-                    let r = if trb == p.data { residual.min(p.data_len) } else { p.residual };
+                let short_end = code == CC_SHORT_PACKET && p.short_ends;
+                if trb == p.last || !ok || short_end {
+                    let moved = p.moved;
                     *pending = None;
                     drop(g);
                     let d = &self.done[i];
-                    d.residual.store(r, Ordering::Relaxed);
+                    d.moved.store(moved, Ordering::Relaxed);
                     d.code.store(u32::from(code), Ordering::Relaxed);
                     d.done.store(true, Ordering::Release);
                     self.wait.wake_all();

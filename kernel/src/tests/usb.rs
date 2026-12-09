@@ -8,11 +8,12 @@
 //!   (modifiers, E0 keys, Pause, Print Screen, roll-over) and characters
 //!   for the shell.
 //! * `usb_devices_enumerated`: QEMU's xHCI controller with a keyboard and
-//!   a mouse on root ports and a hub with a tablet behind it (the harness
-//!   passes `opos.usb`): every device found where it is, at its speed,
-//!   with its descriptors and class driver; 600 commands and 300 control
-//!   transfers through rings that wrap; a request the device stalls, and
-//!   the endpoint working again after it.
+//!   a mouse on root ports and a hub with a tablet behind it, and two
+//!   SuperSpeed devices (the harness passes `opos.usb`; the mass storage
+//!   one has tests of its own): every device found where it is, at its
+//!   speed, with its descriptors and class driver; 600 commands and 300
+//!   control transfers through rings that wrap; a request the device
+//!   stalls, and the endpoint working again after it.
 //! * `usb_injected_input_arrives_in_order`: the harness injects keys,
 //!   moves, buttons, wheel turns and absolute positions into the USB
 //!   keyboard, mouse and tablet (`OPOS-INJECT dev:<device> ...`); every
@@ -230,8 +231,12 @@ fn find<'a>(devs: &'a [Info], role: Role, what: &str) -> Result<&'a Info, String
     Ok(d)
 }
 
+/// The devices the harness attaches: keyboard, mouse, hub, tablet, the
+/// USB Attached SCSI adapter and the USB disk.
+pub const DEVICES: usize = 6;
+
 /// Whether the harness has attached QEMU's USB devices.
-fn has_usb() -> bool {
+pub fn has_usb() -> bool {
     if !fwcfg::has_flag("opos.usb") {
         kprintln!("  (no USB devices: the harness passes opos.usb when it attaches them)");
         return false;
@@ -267,7 +272,7 @@ pub fn usb_devices_enumerated() -> TestResult {
             d.role
         );
     }
-    check!(devs.len() == 5, "{} devices instead of 5", devs.len());
+    check!(devs.len() == DEVICES, "{} devices instead of {DEVICES}", devs.len());
     let kbd = find(&devs, Role::Keyboard, "keyboard")?;
     let mouse = find(&devs, Role::Mouse, "mouse")?;
     let hub = find(&devs, Role::Hub, "hub")?;
@@ -302,8 +307,8 @@ pub fn usb_devices_enumerated() -> TestResult {
     let mut addresses: Vec<u8> = devs.iter().map(|d| d.address).collect();
     addresses.sort_unstable();
     addresses.dedup();
-    check!(addresses.len() == 5, "addresses repeat: {addresses:?}");
-    check!(c.slots_in_use() == 5, "{} slots in use", c.slots_in_use());
+    check!(addresses.len() == DEVICES, "addresses repeat: {addresses:?}");
+    check!(c.slots_in_use() == DEVICES, "{} slots in use", c.slots_in_use());
     check!(kbd.interfaces.len() == 1 && kbd.interfaces[0].class == usb::CLASS_HID && kbd.interfaces[0].subclass == 1 && kbd.interfaces[0].protocol == 1, "keyboard interfaces {:?}", kbd.interfaces);
     check!(tablet.interfaces[0].report_length > 0, "the tablet has no report descriptor");
 
@@ -577,7 +582,7 @@ pub fn usb_devices_come_and_go() -> TestResult {
 
     // The keyboard leaves its root port and comes back.
     kprintln!("OPOS-INJECT unplug:usb-kbd");
-    wait_devices("the keyboard did not go", |d| !has(d, Role::Keyboard) && d.len() == 4)?;
+    wait_devices("the keyboard did not go", |d| !has(d, Role::Keyboard) && d.len() == DEVICES - 1)?;
     kprintln!("OPOS-INJECT plug:usb-kbd");
     let d = wait_devices("the keyboard did not come back", |d| has(d, Role::Keyboard))?;
     let k2 = find(&d, Role::Keyboard, "keyboard")?;
@@ -585,15 +590,15 @@ pub fn usb_devices_come_and_go() -> TestResult {
 
     // The tablet leaves the hub's port 1 and comes back.
     kprintln!("OPOS-INJECT unplug:usb-tablet");
-    wait_devices("the tablet did not go", |d| !has(d, Role::Tablet) && d.len() == 4)?;
+    wait_devices("the tablet did not go", |d| !has(d, Role::Tablet) && d.len() == DEVICES - 1)?;
     kprintln!("OPOS-INJECT plug:usb-tablet");
     let d = wait_devices("the tablet did not come back", |d| has(d, Role::Tablet))?;
     let t2 = find(&d, Role::Tablet, "tablet")?;
     check!(t2.parent == tablet.parent && t2.route == tablet.route, "the tablet came back at {}", usb::path(t2));
-    check!(d.len() == 5, "{} devices after plugging", d.len());
+    check!(d.len() == DEVICES, "{} devices after plugging", d.len());
     check!(usb::ENUMERATED.load(Ordering::Relaxed) - enumerated0 == 2, "enumerated {} times", usb::ENUMERATED.load(Ordering::Relaxed) - enumerated0);
     check!(usb::DETACHED.load(Ordering::Relaxed) - detached0 == 2, "detached {} times", usb::DETACHED.load(Ordering::Relaxed) - detached0);
-    check!(xhci::controllers()[0].slots_in_use() == 5, "{} slots in use", xhci::controllers()[0].slots_in_use());
+    check!(xhci::controllers()[0].slots_in_use() == DEVICES, "{} slots in use", xhci::controllers()[0].slots_in_use());
 
     // Both work again.
     let mut r = Reader::new();

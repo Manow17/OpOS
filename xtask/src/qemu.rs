@@ -157,24 +157,51 @@ impl Qemu {
 pub const USB_DISPLAY: &str = "opos-vga";
 
 /// The USB devices (id, `-device` value): a keyboard and a mouse on root
-/// ports, a hub with a tablet on its port 1, and a SuperSpeed device (a
-/// USB Attached SCSI adapter, which has no driver yet) on a USB 3 port.
+/// ports, a hub with a tablet on its port 1, a SuperSpeed device (a USB
+/// Attached SCSI adapter, which has no driver: it needs streams) on a USB 3
+/// port, and a bulk-only mass storage device on the fifth port, which is
+/// SuperSpeed only (`p3=5`). The storage device's disk is the block node
+/// [`USB_DISK_NODE`] ([`usb_storage_args`]).
 pub const USB_DEVICES: &[(&str, &str)] = &[
     ("usb-kbd", "usb-kbd,id=usb-kbd,bus=xhci.0,port=1,display=opos-vga"),
     ("usb-mouse", "usb-mouse,id=usb-mouse,bus=xhci.0,port=2"),
     ("usb-hub", "usb-hub,id=usb-hub,bus=xhci.0,port=3"),
     ("usb-tablet", "usb-tablet,id=usb-tablet,bus=xhci.0,port=3.1,display=opos-vga"),
     ("usb-uas", "usb-uas,id=usb-uas,bus=xhci.0,port=4"),
+    ("usb-storage", "usb-storage,id=usb-storage,bus=xhci.0,port=5,drive=usbdisk,serial=OPOS-USB-1,share-rw=on"),
 ];
 
-/// QEMU arguments for an xHCI controller with [`USB_DEVICES`], and the
-/// standard VGA under the id they are bound to (instead of the machine's
-/// default VGA, which has no id).
+/// The block node behind the usb-storage device.
+pub const USB_DISK_NODE: &str = "usbdisk";
+
+/// QEMU arguments for an xHCI controller with [`USB_DEVICES`] (those with
+/// a disk come with [`usb_storage_args`]), and the standard VGA under the
+/// id they are bound to (instead of the machine's default VGA, which has
+/// no id). The controller has the default four USB 2 ports and five USB 3
+/// ports.
 pub fn usb_args() -> Vec<String> {
     let mut a: Vec<String> = ["-vga", "none", "-device"].iter().map(|s| s.to_string()).collect();
     a.push(format!("VGA,id={USB_DISPLAY}"));
-    a.extend(["-device".to_string(), "qemu-xhci,id=xhci".to_string()]);
-    for (_, d) in USB_DEVICES {
+    a.extend(["-device".to_string(), "qemu-xhci,id=xhci,p3=5".to_string()]);
+    for (_, d) in USB_DEVICES.iter().filter(|(_, d)| !d.contains("drive=")) {
+        a.extend(["-device".to_string(), d.to_string()]);
+    }
+    a
+}
+
+/// QEMU arguments for the USB disk: the raw image `image` as block node
+/// [`USB_DISK_NODE`], made with `-blockdev` so that it outlives its device
+/// (`unplug:usb-storage` then `plug:usb-storage` find it again), and the
+/// usb-storage device of [`USB_DEVICES`] on it. Goes after [`usb_args`].
+/// The device shares writing (`share-rw=on`): QEMU keeps an unplugged
+/// usb-storage's SCSI disk on the node for a while, and the device
+/// plugged back in would otherwise be refused.
+pub fn usb_storage_args(image: &Path) -> Vec<String> {
+    let mut a = vec![
+        "-blockdev".to_string(),
+        format!("driver=raw,node-name={USB_DISK_NODE},file.driver=file,file.filename={}", image.display()),
+    ];
+    for (_, d) in USB_DEVICES.iter().filter(|(_, d)| d.contains(&format!("drive={USB_DISK_NODE}"))) {
         a.extend(["-device".to_string(), d.to_string()]);
     }
     a
@@ -553,13 +580,20 @@ pub fn mouse_index(info: &str, name: &str) -> Option<u32> {
 }
 
 /// `device_add` arguments for a `-device` value ("driver,key=value,...").
+/// QMP takes switches as JSON booleans: `on` and `off` become `true` and
+/// `false`.
 pub fn device_add_arguments(device: &str) -> String {
     let mut parts = device.split(',');
     let driver = parts.next().unwrap_or_default();
     let mut fields = vec![format!("\"driver\": {}", json_string(driver))];
     for p in parts {
         if let Some((k, v)) = p.split_once('=') {
-            fields.push(format!("{}: {}", json_string(k), json_string(v)));
+            let value = match v {
+                "on" => "true".to_string(),
+                "off" => "false".to_string(),
+                v => json_string(v),
+            };
+            fields.push(format!("{}: {value}", json_string(k)));
         }
     }
     format!("{{{}}}", fields.join(", "))
@@ -658,7 +692,8 @@ pub fn json_string(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{device_add_arguments, input_events, mouse_index};
+    use super::{USB_DEVICES, device_add_arguments, input_events, mouse_index, usb_args, usb_storage_args};
+    use std::path::Path;
 
     #[test]
     fn injection_specs_become_qmp_events() {
@@ -693,5 +728,21 @@ mod tests {
             device_add_arguments("usb-tablet,id=usb-tablet,bus=xhci.0,port=3.1,display=opos-vga"),
             r#"{"driver": "usb-tablet", "id": "usb-tablet", "bus": "xhci.0", "port": "3.1", "display": "opos-vga"}"#
         );
+    }
+
+    #[test]
+    fn usb_disk_comes_with_its_own_arguments() {
+        // The desktop test has no USB disk: its devices leave it out.
+        let all = usb_args().join(" ");
+        assert!(all.contains("qemu-xhci,id=xhci,p3=5") && all.contains("usb-uas,") && !all.contains("usb-storage"), "{all}");
+        let disk = usb_storage_args(Path::new("build/test-usb.img"));
+        assert_eq!(disk.len(), 4, "{disk:?}");
+        assert_eq!(disk[0], "-blockdev");
+        assert!(disk[1].starts_with("driver=raw,node-name=usbdisk,file.driver=file,file.filename=build"), "{}", disk[1]);
+        assert_eq!(disk[2], "-device");
+        assert!(disk[3].starts_with("usb-storage,id=usb-storage,bus=xhci.0,port=5,drive=usbdisk"), "{}", disk[3]);
+        // Plugged back in, it finds its node again.
+        let add = device_add_arguments(USB_DEVICES.iter().find(|d| d.0 == "usb-storage").unwrap().1);
+        assert!(add.contains(r#""drive": "usbdisk""#) && add.contains(r#""port": "5""#) && add.ends_with(r#""share-rw": true}"#), "{add}");
     }
 }

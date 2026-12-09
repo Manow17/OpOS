@@ -115,6 +115,18 @@ pub fn disks() -> Vec<Arc<dyn BlockDevice>> {
     DISKS.lock().clone()
 }
 
+/// Puts `dev` in the place of disk `index` (a USB disk plugged back in:
+/// the object that went away stays dead for whoever still holds it).
+pub fn replace(index: usize, dev: Arc<dyn BlockDevice>) -> bool {
+    match DISKS.lock().get_mut(index) {
+        Some(slot) => {
+            *slot = dev;
+            true
+        }
+        None => false,
+    }
+}
+
 /// Polls `cond` for up to `ms` milliseconds (device start-up handshakes).
 pub fn poll_until(ms: u64, mut cond: impl FnMut() -> bool) -> bool {
     let deadline = cpu::rdtsc().saturating_add(time::us_to_ticks(ms * 1000));

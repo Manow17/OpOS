@@ -62,7 +62,8 @@ fault injection and crafted images; an install, boot-from-disk and
 power-cut test whose recovery is checked both on the host and in OpOS;
 regression tests for every finding of the security reviews.
 *Deferred:* booting from the ISO's CD drive (ATAPI), USB storage (xHCI,
-Phase 5), queue depths above one, a shared page cache, TRIM, RAID.
+Phase 5; done in its piece 10), queue depths above one, a shared page
+cache, TRIM, RAID.
 
 ## Phase 4: Windows base (done)
 
@@ -335,6 +336,30 @@ tests of Phase 4 are.
 10. **USB mass storage** (deferred from Phase 3). Bulk-only transport and
     SCSI commands as a block device; volumes on it.
     *Exit:* the disk self-tests also run on a `usb-storage` disk.
+    *(done)* Synchronous bulk transfers in the xHCI driver (one TD each,
+    cut at 64 KiB boundaries, ended by a short packet on any of its TRBs;
+    halts cleared on the controller's side and the device's), and on them
+    the bulk-only transport (CBW, data, CSW; a stalled data stage or CSW
+    cleared, the reset recovery for everything else) carrying SCSI
+    (INQUIRY, TEST UNIT READY, READ CAPACITY, READ and WRITE (10) and
+    (16), SYNCHRONIZE CACHE, REQUEST SENSE after a failed command). Each
+    unit is a block device registered when the device is enumerated,
+    with its volumes mounted then; unplugged, it fails its requests at
+    once and its volumes leave the list; plugged back in, it takes its
+    old disk number with a new object. QEMU's `usb-storage`, on a fifth
+    USB 3 port the test controller now has, is the fourth test disk:
+    every disk self-test runs on it, and three tests of its own check the
+    SCSI encoding, refused commands and their sense data, residues, TDs
+    ended by short packets and one of 1 MiB, a bad CBW and the reset
+    recovery, the same measurements on every disk, and the disk unplugged
+    while it is read and plugged back in. In QEMU it writes 4 MiB at
+    ~550-880 MiB/s and reads at ~990-1950 (NVMe, virtio-blk and SATA
+    470-1060 and 920-3420), and a 4 KiB read takes ~60-130 µs (48-115).
+    Left out: USB Attached SCSI (the test machine's UAS adapter stays
+    unclaimed: it needs streams), more than one command at a time, media
+    changes and write protection, booting from a USB disk, and handles on
+    an unplugged volume failing at once (they read what is cached; writes
+    fail).
 11. **Standard controls, menus and dialogs.** user32's `BUTTON`, `STATIC`,
     `EDIT`, `LISTBOX`, `COMBOBOX`, `SCROLLBAR`, menus and accelerators,
     dialogs from resources (`DialogBox`, `CreateDialog`,

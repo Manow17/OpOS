@@ -1,6 +1,7 @@
-//! USB: xHCI host controllers, device enumeration, hubs, and HID
-//! keyboards, mice and tablets (written from the xHCI 1.2, USB 2.0, USB
-//! 3.2 and HID 1.11 specifications).
+//! USB: xHCI host controllers, device enumeration, hubs, HID keyboards,
+//! mice and tablets, and mass storage (written from the xHCI 1.2, USB
+//! 2.0, USB 3.2, HID 1.11 and USB Mass Storage Bulk-Only Transport 1.0
+//! specifications, and SCSI's SPC and SBC).
 //!
 //! * **The USB thread** does everything that waits on the bus: it looks at
 //!   root hub ports and hub ports whose status changed (the controllers'
@@ -10,7 +11,7 @@
 //! * **Enumeration**: Enable Slot and Address Device, the first 8 bytes of
 //!   the device descriptor (EP0's max packet size), the device and
 //!   configuration descriptors, the strings, SET_CONFIGURATION 1, then the
-//!   class drivers of the interfaces: [`hub`] and [`hid`].
+//!   class drivers of the interfaces: [`hub`], [`hid`] and [`storage`].
 //! * **Reports** of interrupt pipes are handled in the controller's
 //!   interrupt handler ([`pipe_report`]): HID devices put their events in
 //!   the raw input queue (`gui::input`) as the PS/2 driver does, and hubs
@@ -18,6 +19,8 @@
 
 pub mod hid;
 pub mod hub;
+pub mod scsi;
+pub mod storage;
 pub mod xhci;
 
 use crate::sched::{self, WaitQueue};
@@ -102,6 +105,9 @@ pub enum UsbError {
     BadDescriptor,
     NoEndpoint,
     TooLong,
+    /// A class protocol went wrong (mass storage: a phase error, or a
+    /// status wrapper that is not valid).
+    Protocol,
 }
 
 /// A SETUP packet.
@@ -145,6 +151,7 @@ pub const DESC_INTERFACE: u8 = 4;
 pub const DESC_ENDPOINT: u8 = 5;
 pub const DESC_SS_COMPANION: u8 = 0x30;
 pub const CLASS_HID: u8 = 3;
+pub const CLASS_MASS_STORAGE: u8 = 8;
 pub const CLASS_HUB: u8 = 9;
 
 /// Where a device was found: what its slot context needs.
@@ -239,6 +246,7 @@ pub struct Info {
     pub max_packet0: u16,
     pub manufacturer: String,
     pub product_name: String,
+    pub serial: String,
     pub interfaces: Vec<Interface>,
     /// Ports of a hub.
     pub hub_ports: u8,
@@ -256,6 +264,8 @@ pub enum Role {
     Keyboard,
     Mouse,
     Tablet,
+    /// Mass storage: its logical units are disks.
+    Storage,
 }
 
 /// What handles an interrupt pipe's reports.
@@ -453,6 +463,8 @@ pub fn detach(d: &Arc<Device>) {
         pos.map(|p| list.remove(p).info)
     };
     d.ctrl.free_slot(d);
+    // Its disks fail from now on, and their volumes go.
+    storage::detach(d);
     if let Some(i) = info {
         DETACHED.fetch_add(1, Ordering::Relaxed);
         kprintln!("  usb: detached {} (slot {}, {})", describe(&i), i.slot, path(&i));
@@ -497,6 +509,7 @@ pub fn enumerate(c: &'static xhci::Controller, at: &Attach) -> Result<Arc<Device
                     Role::Keyboard => String::from(", keyboard"),
                     Role::Mouse => String::from(", mouse"),
                     Role::Tablet => String::from(", tablet"),
+                    Role::Storage => String::from(", mass storage"),
                     Role::None => String::new(),
                 }
             );
@@ -551,6 +564,7 @@ fn configure(dev: &Arc<Device>) -> Result<Info, UsbError> {
     if let Some(l) = lang {
         info.manufacturer = string(dev, d[14], l).unwrap_or_default();
         info.product_name = string(dev, d[15], l).unwrap_or_default();
+        info.serial = string(dev, d[16], l).unwrap_or_default();
     }
 
     // The first configuration.
@@ -568,6 +582,7 @@ fn configure(dev: &Arc<Device>) -> Result<Info, UsbError> {
         let r = match iface.class {
             CLASS_HUB => hub::attach(dev, &iface, &mut info),
             CLASS_HID => hid::attach(dev, &iface, &mut info),
+            CLASS_MASS_STORAGE => storage::attach(dev, &iface, &mut info),
             _ => Ok(()),
         };
         if let Err(e) = r {

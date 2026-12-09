@@ -292,6 +292,7 @@ NtCreateFile ... (syscall/file.rs)      shell: dir, type, install, ...
    drivers/block.rs  BlockDevice: read, write, flush (the caller sleeps)
         │
    AHCI (SATA)   NVMe   virtio-blk          drivers/pci.rs: ECAM, BARs, MSI, MSI-X
+   USB mass storage (drivers/usb/storage.rs, over xHCI; see USB)
 ```
 
 **PCI.** Configuration space is reached through ECAM, using the window
@@ -321,6 +322,10 @@ below 4 GiB.
   lists.
 - **virtio-blk:** modern virtio-pci (1.x) with one split virtqueue and
   MSI-X.
+- **USB mass storage** (Phase 5, piece 10): SCSI over the bulk-only
+  transport, described under USB. Its disks appear when the USB thread
+  enumerates the device, after boot, and their volumes are mounted then;
+  an unplugged disk fails its requests and its volumes leave the list.
 
 **Partitions.** The `gpt` module reads GPTs, checking the CRC32 of both
 copies and falling back to the backup when the primary is damaged or
@@ -486,14 +491,17 @@ disk's OpFS volume `C:`.
  hid.rs   keyboards (boot protocol), mice and tablets (report       raw input
           descriptors)  ── events from the interrupt handler ──▶   queue
  hub.rs   USB 2 hubs: power, status change pipe, port reset          (gui::input)
+ storage.rs  mass storage: the bulk-only transport ── disks ──▶     block devices
+ scsi.rs     SCSI commands and their data                           and volumes
  mod.rs   the USB thread: port changes, enumeration, detach,
           failed pipes; descriptors; the list of devices
  xhci.rs  the controller: rings, slots and contexts, commands,
-          control transfers, interrupt pipes, events, root ports
+          control and bulk transfers, interrupt pipes, events, root ports
 ```
 
-Written from the xHCI 1.2, USB 2.0, USB 3.2 and HID 1.11
-specifications (`kernel/src/drivers/usb/`).
+Written from the xHCI 1.2, USB 2.0, USB 3.2, HID 1.11 and USB Mass
+Storage Class Bulk-Only Transport 1.0 specifications and SCSI's SPC-4
+and SBC-3 (`kernel/src/drivers/usb/`); mass storage is piece 10.
 
 * **The controller** (PCI class 0C/03/30). Boot takes it from the
   firmware (the USB Legacy Support capability), halts and resets it, and
@@ -522,7 +530,17 @@ specifications (`kernel/src/drivers/usb/`).
   then moves it past the failed transfer. An *interrupt pipe* keeps one
   buffer queued on an IN endpoint: each completion hands the report to
   the class driver in the interrupt handler and queues the buffer again,
-  so a key reaches the raw input queue without a thread switch. A pipe
+  so a key reaches the raw input queue without a thread switch. A *bulk
+  transfer* is one TD of normal TRBs from the caller's physically
+  contiguous buffer, cut where it crosses a 64 KiB boundary (no TRB may),
+  each TRB with the packets left after it in its TD Size field; its
+  thread waits as for a control transfer, and a short packet on any of
+  its TRBs ends it (the bytes moved are counted up to that TRB). Events
+  count only when they point into the TD being waited for. Clearing a
+  halt resets the controller's side (Reset Endpoint when it is halted,
+  otherwise Configure Endpoint dropping and adding the endpoint, which
+  starts its data toggle or sequence number again) and then the
+  device's, with CLEAR_FEATURE(ENDPOINT_HALT). A pipe
   whose transfer fails is reset by the USB thread (and, after a stall,
   the device's endpoint with CLEAR_FEATURE ENDPOINT_HALT), three times in
   a row at most.
@@ -562,8 +580,33 @@ specifications (`kernel/src/drivers/usb/`).
   MOUSE_MOVE_ABSOLUTE). A mouse whose descriptor cannot be used falls
   back to the boot protocol (three bytes, no wheel). SET_IDLE 0 means
   reports come only when something changes.
-* **Not there yet:** mass storage (piece 10), isochronous transfers,
-  streams, more than one interrupter, USB 3 hubs, link power management,
+* **Mass storage** (piece 10): interfaces of class 8, subclass 6 (SCSI)
+  and protocol 50h (bulk-only). Each command is a 31-byte CBW on the bulk
+  OUT pipe, the data on the pipe of its direction, and a 13-byte CSW on
+  the bulk IN pipe, one command at a time per device, the data through a
+  128 KiB bounce buffer below the controller's DMA limit. A data stage the
+  device stalls is cleared and the CSW read anyway, a stalled CSW cleared
+  and read once more; a CBW not taken, a CSW that is not valid (13 bytes,
+  signature, tag) or not meaningful (status, residue), a phase error or
+  a timeout gets the reset recovery (Bulk-Only Mass Storage Reset, both
+  pipes cleared). A failed command is followed by REQUEST SENSE: UNIT
+  ATTENTION is retried, NOT READY while becoming ready waited for, an
+  address past the end is `OutOfRange`, the rest a device error. After
+  GET MAX LUN each unit gets INQUIRY (direct-access and RBC units are
+  taken), TEST UNIT READY until ready (10 s at most) and READ CAPACITY
+  (10), or (16) when the unit is too large for it; READ and WRITE (10),
+  or (16) past 2^32 blocks, and SYNCHRONIZE CACHE (refused as not
+  supported: nothing to flush). Each unit is a block device (`USB
+  <vendor> <product>`) registered from the USB thread, which then mounts
+  its volumes. When the device goes, its disks fail every request at once
+  and their volumes leave the list; a unit that comes back (same vendor,
+  product, serial number, unit and size) gets a new disk object under its
+  old number, and its volumes are mounted again. The old object stays
+  dead, so a handle from before can never write through a file system's
+  stale state (it can still read what that file system has cached).
+* **Not there yet:** USB Attached SCSI (it needs streams on SuperSpeed),
+  isochronous transfers, streams, more than one interrupter, USB 3 hubs,
+  link power management,
   keyboard LEDs, software key repeat for USB keyboards (PS/2 keyboards
   repeat in hardware; Windows's keyboard class driver repeats USB keys
   itself), device reset after a failure.
@@ -1931,11 +1974,12 @@ Then it runs QEMU sessions on the release ISO:
    `OPOS-METRIC` lines over serial, then writes the verdict to QEMU's
    `isa-debug-exit` port (exit code 33 means success). QEMU also has a QMP
    socket here, and an xHCI controller with a USB keyboard and mouse, a
-   hub with a tablet behind it and a SuperSpeed device (`opos.usb`): the
+   hub with a tablet behind it, a SuperSpeed UAS adapter and a USB disk
+   (`usb-storage` on a blank image, the fourth disk; `opos.usb`): the
    input tests ask for keys, moves, clicks, wheel turns and absolute
    positions with `OPOS-INJECT` lines, which the harness injects into the
-   PS/2 or the USB devices, and the USB test has devices unplugged and
-   plugged back the same way.
+   PS/2 or the USB devices, and the USB tests have devices (the disk among
+   them) unplugged and plugged back the same way.
 2. **Normal boot.** Measures the time from QEMU launch to `OPOS-READY`.
 3. **Interactive shell.** The harness types commands on the serial port and
    presses keys on the emulated PS/2 keyboard through the QEMU monitor. It
