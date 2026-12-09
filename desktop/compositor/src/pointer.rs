@@ -7,7 +7,12 @@
 //! to change (`OpReadCursor`) and draws it there, as soon as it moves.
 //! Shapes other than the arrow are drawn as the arrow for now; shape 0
 //! (ShowCursor's count below zero) hides it.
+//!
+//! On a display with a hardware cursor plane the arrow goes there instead
+//! (`display::plane_show`): the kernel moves and hides it, and the layer
+//! stays hidden.
 
+use crate::display;
 use opos_gfx::{Content, Rect, Scene, cursor};
 use opos_winabi::gui::CursorInfo;
 
@@ -20,19 +25,31 @@ pub struct Pointer {
     /// The cursor's layer in the scene.
     pub layer: u32,
     shown: bool,
+    /// The cursor plane shows the pointer (the layer stays hidden).
+    plane: bool,
 }
 
 impl Pointer {
-    /// Adds the cursor at (x, y) as the scene's topmost layer.
+    /// Adds the cursor at (x, y) as the scene's topmost layer, or puts it
+    /// on the display's cursor plane.
     pub fn new(scene: &mut Scene, x: i32, y: i32) -> Pointer {
-        let layer = scene.add(Rect::new(x - cursor::HOT_X, y - cursor::HOT_Y, cursor::WIDTH as i32, cursor::HEIGHT as i32), Content::Image(cursor::arrow()), 255, 0);
-        Pointer { x, y, buttons: 0, layer, shown: true }
+        let arrow = cursor::arrow();
+        let plane = display::plane_show(&arrow, cursor::HOT_X, cursor::HOT_Y);
+        let layer = scene.add(Rect::new(x - cursor::HOT_X, y - cursor::HOT_Y, cursor::WIDTH as i32, cursor::HEIGHT as i32), Content::Image(arrow), 255, 0);
+        if plane {
+            scene.set_visible(layer, false);
+        }
+        Pointer { x, y, buttons: 0, layer, shown: !plane, plane }
     }
 
     /// Follows the kernel's cursor; returns true if the cursor's layer
     /// changed.
     pub fn follow(&mut self, scene: &mut Scene, c: &CursorInfo) -> bool {
         self.buttons = c.buttons;
+        if self.plane {
+            (self.x, self.y) = (c.x, c.y);
+            return false;
+        }
         let mut changed = false;
         let shown = c.shape != 0;
         if shown != self.shown {
@@ -52,9 +69,17 @@ impl Pointer {
     /// Puts the cursor back on top after window layers were added or
     /// restacked; returns whether it had to move.
     pub fn keep_on_top(&self, scene: &mut Scene) -> bool {
-        if scene.layers().last().map(|l| l.id) == Some(self.layer) {
+        if self.plane || scene.layers().last().map(|l| l.id) == Some(self.layer) {
             return false;
         }
         scene.raise(self.layer)
+    }
+}
+
+impl Drop for Pointer {
+    fn drop(&mut self) {
+        if self.plane {
+            display::plane_hide();
+        }
     }
 }

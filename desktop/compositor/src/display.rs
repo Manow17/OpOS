@@ -1,11 +1,62 @@
 //! The display as the compositor sees it: owned, with a back buffer the
 //! frame is composed into, presented rectangle by rectangle.
+//!
+//! A display with a hardware cursor plane ([`abi::CURSOR_PLANE`]) shows
+//! the pointer there instead of in a layer: the kernel moves it as the
+//! cursor moves (`pointer.rs` gives it the image).
 
 use crate::sys;
 use alloc::vec;
 use alloc::vec::Vec;
-use opos_gfx::{Rect, Region, Target};
-use opos_winabi::gui::{self as abi, CursorInfo, DisplayInfo, FrameInfo};
+use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use opos_gfx::{Image, Rect, Region, Target};
+use opos_winabi::gui::{self as abi, CursorInfo, DisplayInfo, FrameInfo, PlaneInfo};
+
+/// The owner's handle while the display has a cursor plane (0: none).
+static PLANE: AtomicUsize = AtomicUsize::new(0);
+
+/// Shows `image` on the cursor plane with its hot spot at (hot_x, hot_y);
+/// false if there is no plane (the pointer is then a layer).
+pub fn plane_show(image: &Image, hot_x: i32, hot_y: i32) -> bool {
+    let h = PLANE.load(Ordering::Acquire);
+    if h == 0 || image.width as usize * image.height as usize > image.pixels.len() {
+        return false;
+    }
+    // SAFETY: the image holds width x height pixels, rows width apart.
+    let s = unsafe { sys::OpSetCursorPlane(h, image.pixels.as_ptr(), image.width, image.height, hot_x as u32, hot_y as u32) };
+    s >= 0
+}
+
+/// Hides the cursor plane.
+pub fn plane_hide() {
+    let h = PLANE.load(Ordering::Acquire);
+    if h != 0 {
+        // SAFETY: no image.
+        unsafe { sys::OpSetCursorPlane(h, core::ptr::null(), 0, 0, 0, 0) };
+    }
+}
+
+/// What a screenshot line says about the cursor plane: ` plane=x,y,hot x,
+/// hot y,image hash` while it shows (the test harness draws the image
+/// there, as the screenshot does not have it), nothing otherwise.
+pub fn plane_note() -> impl fmt::Display {
+    struct Note(Option<PlaneInfo>);
+    impl fmt::Display for Note {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self.0 {
+                Some(p) if p.flags & abi::PLANE_SHOWN != 0 => write!(f, " plane={},{},{},{},{:016x}", p.x, p.y, p.hot_x, p.hot_y, p.image_hash),
+                _ => Ok(()),
+            }
+        }
+    }
+    let h = PLANE.load(Ordering::Acquire);
+    let mut p = PlaneInfo::default();
+    let mut n = 0u32;
+    // SAFETY: a valid out buffer of its size.
+    let ok = h != 0 && unsafe { sys::OpQueryDisplay(h, abi::PLANE, (&raw mut p).cast(), size_of::<PlaneInfo>() as u32, &mut n) } >= 0;
+    Note(ok.then_some(p))
+}
 
 pub struct Display {
     pub handle: usize,
@@ -45,6 +96,9 @@ impl Display {
         }
         let n = info.width as usize * info.height as usize;
         let staging = (!bgrx).then(|| vec![0u32; n]);
+        if info.flags & abi::CURSOR_PLANE != 0 {
+            PLANE.store(handle, Ordering::Release);
+        }
         Ok(Display { handle, info, back: vec![0u32; n], staging, frame: info.frame, frame_start: 0 })
     }
 
@@ -153,6 +207,7 @@ impl Display {
 
 impl Drop for Display {
     fn drop(&mut self) {
+        let _ = PLANE.compare_exchange(self.handle, 0, Ordering::AcqRel, Ordering::Acquire);
         sys::close(self.handle);
     }
 }

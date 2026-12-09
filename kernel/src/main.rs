@@ -168,8 +168,6 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     kok!("Input: serial COM1{}{mouse}", if keyboard { ", PS/2 keyboard" } else { " (no PS/2 controller)" });
 
     cpu::enable_interrupts();
-    // The raw input thread routes what the drivers push from now on.
-    gui::router::start();
 
     // PCI devices and storage: drivers sleep while commands run, so this
     // comes after interrupts are on.
@@ -179,6 +177,15 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         functions,
         if drivers::pci::uses_ecam() { "ECAM (MCFG)" } else { "I/O ports" }
     );
+    // virtio-gpu, and the display moved onto it if it is the screen.
+    if drivers::virtio_gpu::init() > 0 {
+        if let Some(d) = gui::display::init_virtio() {
+            kok!("Display: virtio-gpu, {}x{}, frame clock {} Hz on the TSC", d.width, d.height, gui::display::REFRESH_HZ);
+        }
+    }
+    // The raw input thread routes what the drivers push from now on (the
+    // cursor starts at the centre of the screen, which is known now).
+    gui::router::start();
     let disks = drivers::storage::init();
     let volumes = fs::mount_all();
     kok!("Storage: {} disk(s), {} volume(s)", disks, volumes);
@@ -214,9 +221,9 @@ fn print_summary() {
     let f = cpu::features();
     kprintln!();
     kprintln!("  CPU       {} ({}), {} online", f.brand(), f.vendor(), percpu::online_count());
-    if let Some(fb) = &bd.framebuffer {
+    if let Some(d) = gui::display::get() {
         let (cols, rows, scale) = console::geometry().unwrap_or((0, 0, 0));
-        kprintln!("  Display   {}x{}, console {}x{} at {}x scale", fb.width, fb.height, cols, rows, scale);
+        kprintln!("  Display   {}x{} ({}), console {}x{} at {}x scale", d.width, d.height, d.backend_name(), cols, rows, scale);
     } else {
         kprintln!("  Display   none (serial console only)");
     }

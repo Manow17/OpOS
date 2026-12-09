@@ -8,6 +8,11 @@
 use super::block::{self, BlockDevice, Completion, IoError};
 use super::dma::{self, DmaBuffer};
 use super::pci::{Bar, Function};
+use super::virtio::{
+    C_CONFIG_MSIX, C_DEVICE_FEATURE, C_DEVICE_FEATURE_SELECT, C_DRIVER_FEATURE, C_DRIVER_FEATURE_SELECT, C_QUEUE_DESC, C_QUEUE_DEVICE, C_QUEUE_DRIVER, C_QUEUE_ENABLE, C_QUEUE_MSIX, C_QUEUE_NOTIFY_OFF, C_QUEUE_SELECT,
+    C_QUEUE_SIZE, C_STATUS, DESC_NEXT, DESC_WRITE, F_VERSION_1, NO_VECTOR, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK,
+    STATUS_FAILED, STATUS_FEATURES_OK, cap, mmio_r8, mmio_r16, mmio_r32, mmio_w8, mmio_w16, mmio_w32, mmio_w64, reset,
+};
 use crate::irq;
 use crate::sched::Mutex;
 use alloc::format;
@@ -15,45 +20,18 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
-const STATUS_ACKNOWLEDGE: u8 = 1;
-const STATUS_DRIVER: u8 = 2;
-const STATUS_DRIVER_OK: u8 = 4;
-const STATUS_FEATURES_OK: u8 = 8;
-const STATUS_FAILED: u8 = 128;
-
 const F_SIZE_MAX: u64 = 1 << 1;
 const F_SEG_MAX: u64 = 1 << 2;
 const F_BLK_SIZE: u64 = 1 << 6;
 const F_FLUSH: u64 = 1 << 9;
-const F_VERSION_1: u64 = 1 << 32;
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
 
-const DESC_NEXT: u16 = 1;
-const DESC_WRITE: u16 = 2;
-
-const NO_VECTOR: u16 = 0xFFFF;
 const QUEUE_SIZE: u16 = 64;
 /// Bytes per request (the data part may need one descriptor per page).
 const MAX_BYTES: usize = 128 * 1024;
-
-// Common configuration registers.
-const C_DEVICE_FEATURE_SELECT: u64 = 0;
-const C_DEVICE_FEATURE: u64 = 4;
-const C_DRIVER_FEATURE_SELECT: u64 = 8;
-const C_DRIVER_FEATURE: u64 = 12;
-const C_CONFIG_MSIX: u64 = 16;
-const C_STATUS: u64 = 20;
-const C_QUEUE_SELECT: u64 = 22;
-const C_QUEUE_SIZE: u64 = 24;
-const C_QUEUE_MSIX: u64 = 26;
-const C_QUEUE_ENABLE: u64 = 28;
-const C_QUEUE_NOTIFY_OFF: u64 = 30;
-const C_QUEUE_DESC: u64 = 32;
-const C_QUEUE_DRIVER: u64 = 40;
-const C_QUEUE_DEVICE: u64 = 48;
 
 // Layout of the queue memory (one DMA buffer).
 const DESC_OFF: usize = 0;
@@ -61,30 +39,6 @@ const AVAIL_OFF: usize = 4096;
 const USED_OFF: usize = 8192;
 const HDR_OFF: usize = 12288; // request header (16 bytes) and status byte
 const STATUS_OFF: usize = HDR_OFF + 16;
-
-fn mmio_r8(a: u64) -> u8 {
-    // SAFETY: a register in a mapped BAR.
-    unsafe { (a as *const u8).read_volatile() }
-}
-fn mmio_w8(a: u64, v: u8) {
-    unsafe { (a as *mut u8).write_volatile(v) }
-}
-fn mmio_r16(a: u64) -> u16 {
-    unsafe { (a as *const u16).read_volatile() }
-}
-fn mmio_w16(a: u64, v: u16) {
-    unsafe { (a as *mut u16).write_volatile(v) }
-}
-fn mmio_r32(a: u64) -> u32 {
-    unsafe { (a as *const u32).read_volatile() }
-}
-fn mmio_w32(a: u64, v: u32) {
-    unsafe { (a as *mut u32).write_volatile(v) }
-}
-fn mmio_w64(a: u64, v: u64) {
-    mmio_w32(a, v as u32);
-    mmio_w32(a + 4, (v >> 32) as u32);
-}
 
 struct Queue {
     mem: DmaBuffer,
@@ -111,31 +65,6 @@ pub struct VirtioBlk {
     queue: Mutex<Queue>,
     done: Completion,
     dead: AtomicBool,
-}
-
-/// Resets the device: it stops using the queue and all its buffers.
-fn reset(common: u64, f: &Function) {
-    mmio_w8(common + C_STATUS, 0);
-    if !block::poll_until(1000, || mmio_r8(common + C_STATUS) == 0) {
-        f.set_bus_master(false);
-    }
-}
-
-/// Finds the virtio capability of `cfg_type`; returns (BAR virtual address
-/// + offset, the capability's config offset).
-fn cap(f: &Function, cfg_type: u8) -> Option<(u64, u16)> {
-    for c in f.capabilities(0x09) {
-        if f.read8(c + 3) == cfg_type {
-            let bar = usize::from(f.read8(c + 4));
-            let offset = u64::from(f.read32(c + 8));
-            let (base, size) = f.map_bar(bar)?;
-            if offset >= size {
-                return None;
-            }
-            return Some((base + offset, c));
-        }
-    }
-    None
 }
 
 fn on_interrupt(ctx: usize) {

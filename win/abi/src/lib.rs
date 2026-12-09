@@ -86,6 +86,16 @@ pub mod gui {
     /// display's owner only. The desktop's compositor sleeps here while
     /// nothing moves.
     pub const OP_WAIT_DESKTOP: u32 = 0x1027;
+    /// OpSetCursorPlane(handle, image* or 0, width, height, hot x, hot
+    /// y): with an image (premultiplied BGRA, `width` x `height` pixels of
+    /// at most 64x64, rows `4 * width` bytes apart), the display's
+    /// hardware cursor shows it with the hot spot at the cursor's position,
+    /// and from then on the kernel moves it wherever the raw input thread
+    /// puts the cursor and hides it while the cursor's shape is 0; with 0,
+    /// the plane is hidden. The owner's handle going hides it too.
+    /// STATUS_NOT_SUPPORTED if the display has no cursor plane (no
+    /// [`CURSOR_PLANE`] in its flags). The display's owner only.
+    pub const OP_SET_CURSOR_PLANE: u32 = 0x1028;
     /// One past the highest GUI service number.
     pub const END: u32 = super::user::END;
 
@@ -165,6 +175,8 @@ pub mod gui {
     /// OpQueryDisplay classes.
     pub const INFO: u32 = 0;
     pub const STATS: u32 = 1;
+    /// The cursor plane ([`PlaneInfo`]), as the device has it.
+    pub const PLANE: u32 = 2;
 
     /// Pixel formats ([`DisplayInfo::format`]); pixels are 32 bits.
     pub const FORMAT_BGRX: u32 = 0;
@@ -176,6 +188,44 @@ pub mod gui {
     pub const OWNED: u32 = 1;
     /// [`DisplayInfo::flags`]: the handle queried is the owner's.
     pub const OWNER: u32 = 2;
+    /// [`DisplayInfo::flags`]: the display has a hardware cursor plane
+    /// ([`OP_SET_CURSOR_PLANE`]).
+    pub const CURSOR_PLANE: u32 = 4;
+
+    /// [`PlaneInfo::flags`]: the device shows the cursor plane.
+    pub const PLANE_SHOWN: u32 = 1;
+    /// [`PlaneInfo::flags`]: the owner has given an image.
+    pub const PLANE_ENABLED: u32 = 2;
+
+    /// What OpQueryDisplay(PLANE) returns (88 bytes): the cursor plane as
+    /// the device was last told (the cursor's latest position is applied
+    /// first).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct PlaneInfo {
+        /// `PLANE_*`.
+        pub flags: u32,
+        /// Where the hot spot is on the screen.
+        pub x: i32,
+        pub y: i32,
+        pub hot_x: u32,
+        pub hot_y: u32,
+        /// The image's size.
+        pub width: u32,
+        pub height: u32,
+        pub reserved: u32,
+        /// FNV-1a (64 bits) of the image's pixels as given, as
+        /// little-endian bytes row by row.
+        pub image_hash: u64,
+        /// UPDATE_CURSOR and MOVE_CURSOR commands sent.
+        pub updates: u64,
+        pub moves: u64,
+        /// Moves timed from the raw input event to the device having them:
+        /// total and longest (µs), and how many.
+        pub move_us_total: u64,
+        pub move_us_max: u64,
+        pub move_count: u64,
+    }
 
     /// What OpOpenDisplay and OpQueryDisplay(INFO) return (64 bytes).
     #[repr(C)]
@@ -524,9 +574,9 @@ pub mod user {
     /// the work area, hot keys and the shell hook.
     pub const SHELL: u32 = 0x1026;
     /// One past the last service (the compositor's scene services follow
-    /// SET_PARENT's neighbours in `gui`, and OP_WAIT_DESKTOP follows
-    /// SHELL).
-    pub const END: u32 = 0x1028;
+    /// SET_PARENT's neighbours in `gui`, OP_WAIT_DESKTOP follows SHELL
+    /// and OP_SET_CURSOR_PLANE comes last).
+    pub const END: u32 = 0x1029;
 
     /// SHELL: how the compositor shows window `hwnd` (a top-level window
     /// of the caller's process): `a` = `CA_*` flags | radius <<

@@ -1,9 +1,13 @@
-//! Text console on the linear framebuffer.
+//! Text console on the linear framebuffer, or on virtio-gpu's scan-out.
 //!
 //! This is the boot/diagnostic console only. While a compositor owns the
 //! display (`gui::display`), the console is *suspended*: it draws nothing
 //! (the log still reaches the serial port), and when the display is given
 //! back it clears the screen and starts again at the top.
+//!
+//! On virtio-gpu the console draws into the scan-out's backing ([`attach`])
+//! and records the rows it touched; the display thread takes them
+//! ([`take_dirty`]) and has the device transfer and flush them.
 
 use crate::font;
 use crate::sync::SpinLock;
@@ -32,6 +36,9 @@ pub struct Surface {
     pub stride: usize,
     shifts: [u32; 3],
     bits: [u32; 3],
+    /// Rows drawn since the last [`take_dirty`]: `[top, bottom)`, empty
+    /// when top >= bottom.
+    dirty: (usize, usize),
 }
 
 // SAFETY: a surface is only used while its owner's lock is held.
@@ -48,6 +55,16 @@ impl Surface {
             stride,
             shifts: masks.map(|m| if m == 0 { 0 } else { m.trailing_zeros() }),
             bits: masks.map(|m| m.count_ones().min(8)),
+            dirty: (usize::MAX, 0),
+        }
+    }
+
+    /// Records that rows `[top, bottom)` changed.
+    #[inline]
+    fn mark(&mut self, top: usize, bottom: usize) {
+        let bottom = bottom.min(self.height);
+        if top < bottom {
+            self.dirty = (self.dirty.0.min(top), self.dirty.1.max(bottom));
         }
     }
 
@@ -100,12 +117,14 @@ impl Surface {
     pub fn put(&mut self, x: usize, y: usize, rgb: u32) {
         let px = self.pack(rgb);
         self.write_px(x, y, px);
+        self.mark(y, y + 1);
     }
 
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, rgb: u32) {
         let px = self.pack(rgb);
         let x_end = (x + w).min(self.width);
         let y_end = (y + h).min(self.height);
+        self.mark(y, y_end);
         for row in y..y_end {
             // SAFETY: row < height and the column range is clamped to width.
             let line = unsafe { self.base.add(row * self.stride) };
@@ -119,6 +138,7 @@ impl Surface {
     pub fn draw_glyph(&mut self, x: usize, y: usize, c: char, scale: usize, fg: u32, bg: u32) {
         let g = font::glyph(c);
         let (fgp, bgp) = (self.pack(fg), self.pack(bg));
+        self.mark(y, y + CELL_H * scale);
         for gy in 0..CELL_H {
             for gx in 0..CELL_W {
                 let on = gy < font::HEIGHT && gx < font::WIDTH && (g[gy] >> (font::WIDTH - 1 - gx)) & 1 != 0;
@@ -138,6 +158,7 @@ impl Surface {
             self.fill_rect(0, top, self.width, height, bg);
             return;
         }
+        self.mark(top, top + height);
         // SAFETY: both ranges lie within the surface.
         unsafe {
             core::ptr::copy(
@@ -241,6 +262,42 @@ pub fn init(fb: &Framebuffer, virt: u64) {
     *CONSOLE.lock() = Some(Console::new(surface));
 }
 
+/// Moves the console onto a surface at `base` (virtio-gpu's scan-out):
+/// what it shows is copied there if the size is the same, else it starts
+/// a new screen; every row is then dirty. Starts the console if there was
+/// none.
+pub fn attach(base: u64, width: usize, height: usize, stride: usize, masks: [u32; 3]) {
+    // SAFETY: the caller's backing holds `stride * height` pixels.
+    let mut surface = unsafe { Surface::new(base as *mut u32, width, height, stride, masks) };
+    let mut guard = CONSOLE.lock();
+    match guard.as_mut() {
+        Some(c) if c.surface.width == width && c.surface.height == height => {
+            for y in 0..height {
+                for x in 0..width {
+                    if let Some(rgb) = c.surface.pixel(x, y) {
+                        surface.put(x, y, rgb);
+                    }
+                }
+            }
+            surface.mark(0, height);
+            c.surface = surface;
+        }
+        _ => {
+            let mut c = Console::new(surface);
+            c.surface.mark(0, height);
+            *guard = Some(c);
+        }
+    }
+}
+
+/// The rows drawn since the last call, `[top, bottom)` in pixels.
+pub fn take_dirty() -> Option<(usize, usize)> {
+    let mut g = CONSOLE.lock();
+    let s = &mut g.as_mut()?.surface;
+    let d = core::mem::replace(&mut s.dirty, (usize::MAX, 0));
+    (d.0 < d.1).then_some(d)
+}
+
 /// Runs `switch` (an address-space change) with the console locked, then
 /// points the console at the framebuffer's new virtual address.
 pub fn switch_framebuffer(new_virt: Option<u64>, switch: impl FnOnce()) {
@@ -290,6 +347,7 @@ pub fn clear() {
         c.col = 0;
         c.row = 0;
     }
+    crate::gui::display::console_written();
 }
 
 /// Sets the text colour. Gives up after a short wait if the console stays

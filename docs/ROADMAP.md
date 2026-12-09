@@ -472,6 +472,31 @@ tests of Phase 4 are.
     GDI drawing program) open windows; frame-time tests at 60+ fps; a
     review of the phase.
     *Exit:* Phase 5's exit criteria.
+    *(virtio-gpu part done)* The driver (on the modern virtio-pci
+    transport, now shared with virtio-blk) sends the control queue's
+    commands in batches with the last one fenced and drives the cursor
+    queue; error responses come back naming the command and its place in
+    the batch. The display device takes virtio-gpu when there is no
+    firmware framebuffer or the framebuffer is the virtio-gpu's own
+    (`virtio-vga`), in the firmware's mode, else the device's preferred
+    one; a virtio-gpu next to another adapter leaves the screen where it
+    is. A present copies the damaged rectangles into the scan-out's
+    backing, then transfers and flushes each of them; a display thread
+    flushes the console's rows; the kernel moves the hardware cursor
+    plane where the raw input thread puts the cursor, and the compositor
+    uses the plane when the display offers one. Modes are not changed
+    (display events are logged, the screen keeps its size), and a device
+    that dies is not replaced by the framebuffer while the system runs.
+    The desktop step of `cargo xtask test` runs on both back ends against
+    the same reference images (the harness draws the plane, which QEMU's
+    screendump leaves out, where the kernel reports it); kernel
+    self-tests cover the command paths and error responses. In QEMU,
+    with both steps under the same host load, presenting the GUI test's
+    animation took 0.34 ms a frame on virtio-gpu against 0.18 ms on the
+    framebuffer (the device's transfers and flushes 0.17 ms), a whole
+    frame 1.21 against 0.92 ms; no tick missed on either. Still open:
+    real MSVC and MinGW GUI programs, the frame-time tests at 60+ fps and
+    the review of the phase.
 
 **Change to the original plan:** the GPU compositor moves to Phase 8.
 Compositing on a GPU needs a GPU driver and OpOS's own graphics layer,

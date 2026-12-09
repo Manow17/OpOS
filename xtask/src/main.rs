@@ -26,7 +26,8 @@ commands:
   test             host unit tests + boot the ISO in QEMU and run the kernel self-tests
   ctest            only the Windows C program comparison (built, run on Windows and in OpOS)
   ktest            only the kernel self-tests in QEMU
-  guitest          only the desktop's screenshot and frame-time tests in QEMU
+  guitest          only the desktop's screenshot and frame-time tests in QEMU,
+                   on the standard VGA and on virtio-gpu
                    (OPOS_GUI_BLESS=1 writes new reference images)
   run [options]    boot the ISO in a QEMU window (serial log in this terminal)
       --smp N      number of CPUs (default 4)
@@ -41,7 +42,8 @@ commands:
 environment:
   OPOS_QEMU, OPOS_OVMF_CODE, OPOS_OVMF_VARS   override QEMU / firmware paths
   OPOS_ACCEL                                  QEMU accelerator (default: tcg)
-  OPOS_KTEST_ONLY=a,b                         ktest: run only the self-tests named";
+  OPOS_KTEST_ONLY=a,b                         ktest: run only the self-tests named
+  OPOS_GUI_DISPLAY=vga|virtio                 guitest/test: the desktop step on one display only";
 
 const TEST_CPUS: u32 = 4;
 const TEST_MEMORY_MB: u32 = 512;
@@ -336,9 +338,11 @@ fn test() -> Result<(), String> {
     })?;
 
     // 4. The desktop: the compositor's scenes against reference images,
-    // frame times.
-    step("Desktop: compositor scenes compared with reference images (QMP screenshots), frame times");
-    report.push_str(&gui::run(&q, &iso, &dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS)?);
+    // frame times, on both display back ends.
+    for display in gui_displays() {
+        step(&format!("Desktop on {}: compositor scenes compared with reference images (QMP screenshots), frame times", display.backend()));
+        report.push_str(&gui::run(&q, &iso, &dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display)?);
+    }
 
     // 5. Install to a disk, boot from it, cut the power while it writes,
     // and check the recovery both on the host and in OpOS.
@@ -366,7 +370,7 @@ fn test() -> Result<(), String> {
 /// plugged back the same way).
 fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
-    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 6 USB devices with a USB disk)"));
+    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 6 USB devices with a USB disk, a second display on virtio-gpu)"));
     let disks = test_disks(dir, "test")?;
     // The USB disk (usb-storage on the xHCI controller), counted with the
     // others.
@@ -382,7 +386,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.inject opos.usb opos.expect_cpus={TEST_CPUS} opos.expect_disks={}{}", disks.len() + 1, only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
+        cmdline: Some(format!("opos.test opos.inject opos.usb opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1{}", disks.len() + 1, only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
@@ -392,6 +396,8 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     // tablet, a SuperSpeed device and a mass storage device.
     cmd.args(qemu::usb_args());
     cmd.args(qemu::usb_storage_args(&usb_disk));
+    // A virtio-gpu next to the VGA, for the driver's self-tests.
+    cmd.args(qemu::second_gpu_args());
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
     let mut injected = 0;
@@ -467,11 +473,24 @@ fn golden_dir() -> PathBuf {
     root().join("desktop").join("tests").join("golden")
 }
 
+/// The display adapters the desktop step runs on: both, or the one
+/// `OPOS_GUI_DISPLAY` names (`vga` or `virtio`).
+fn gui_displays() -> Vec<qemu::Display> {
+    match env::var("OPOS_GUI_DISPLAY").as_deref() {
+        Ok("vga") => vec![qemu::Display::Vga],
+        Ok("virtio") => vec![qemu::Display::VirtioGpu],
+        _ => vec![qemu::Display::Vga, qemu::Display::VirtioGpu],
+    }
+}
+
 fn guitest() -> Result<(), String> {
     let iso = make_iso()?;
     let q = qemu::locate()?;
-    step("Desktop: compositor scenes compared with reference images (QMP screenshots), frame times");
-    let report = gui::run(&q, &iso, &out_dir(), &golden_dir(), TEST_MEMORY_MB, TEST_CPUS)?;
+    let mut report = String::new();
+    for display in gui_displays() {
+        step(&format!("Desktop on {}: compositor scenes compared with reference images (QMP screenshots), frame times", display.backend()));
+        report.push_str(&gui::run(&q, &iso, &out_dir(), &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display)?);
+    }
     print!("{report}");
     Ok(())
 }

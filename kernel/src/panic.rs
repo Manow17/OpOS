@@ -55,6 +55,8 @@ fn panic(info: &PanicInfo) -> ! {
     kcolor!(console::RED, "\n*** KERNEL PANIC on CPU {} ***\n", me);
     kprintln!("{}", info);
     backtrace();
+    // On virtio-gpu the screen shows the report only once flushed.
+    crate::gui::display::panic_flush();
     if tests::is_running() {
         kprintln!("OPOS-TEST-RESULT pass=0 fail=1 (panic)");
     }

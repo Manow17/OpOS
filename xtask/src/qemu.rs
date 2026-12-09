@@ -174,14 +174,54 @@ pub const USB_DEVICES: &[(&str, &str)] = &[
 /// The block node behind the usb-storage device.
 pub const USB_DISK_NODE: &str = "usbdisk";
 
+/// The display adapter a test machine has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Display {
+    /// QEMU's standard VGA: the firmware's linear framebuffer (GOP).
+    Vga,
+    /// `virtio-gpu-pci` alone: the firmware's display has no linear
+    /// framebuffer, so OpOS's virtio-gpu driver is the screen.
+    VirtioGpu,
+}
+
+impl Display {
+    /// What OpOS calls the back end (figures, logs).
+    pub fn backend(self) -> &'static str {
+        match self {
+            Display::Vga => "framebuffer",
+            Display::VirtioGpu => "virtio-gpu",
+        }
+    }
+
+    /// The `-device` value, under the id the USB devices are bound to.
+    fn device(self) -> String {
+        match self {
+            Display::Vga => format!("VGA,id={USB_DISPLAY}"),
+            Display::VirtioGpu => format!("virtio-gpu-pci,id={USB_DISPLAY}"),
+        }
+    }
+}
+
+/// A virtio-gpu next to the VGA (the kernel self-tests' machine): OpOS
+/// keeps the VGA's framebuffer as the screen and the self-tests drive this
+/// one's command paths.
+pub fn second_gpu_args() -> Vec<String> {
+    vec!["-device".to_string(), "virtio-gpu-pci,id=opos-gpu2".to_string()]
+}
+
 /// QEMU arguments for an xHCI controller with [`USB_DEVICES`] (those with
 /// a disk come with [`usb_storage_args`]), and the standard VGA under the
 /// id they are bound to (instead of the machine's default VGA, which has
 /// no id). The controller has the default four USB 2 ports and five USB 3
 /// ports.
 pub fn usb_args() -> Vec<String> {
+    usb_args_on(Display::Vga)
+}
+
+/// [`usb_args`] with `display` as the machine's display adapter.
+pub fn usb_args_on(display: Display) -> Vec<String> {
     let mut a: Vec<String> = ["-vga", "none", "-device"].iter().map(|s| s.to_string()).collect();
-    a.push(format!("VGA,id={USB_DISPLAY}"));
+    a.push(display.device());
     a.extend(["-device".to_string(), "qemu-xhci,id=xhci,p3=5".to_string()]);
     for (_, d) in USB_DEVICES.iter().filter(|(_, d)| !d.contains("drive=")) {
         a.extend(["-device".to_string(), d.to_string()]);
@@ -504,6 +544,7 @@ impl Qmp {
     /// Saves what the guest shows to `path` (format "ppm" or "png"); the
     /// file is complete when this returns.
     pub fn screendump(&mut self, path: &Path, format: &str) -> Result<(), String> {
+        let _ = std::fs::remove_file(path);
         let p = json_string(&path.to_string_lossy().replace('\\', "/"));
         self.execute("screendump", &format!("{{\"filename\": {p}, \"format\": \"{format}\"}}")).map(|_| ())
     }

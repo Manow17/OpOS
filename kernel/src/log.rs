@@ -58,14 +58,19 @@ pub fn lock() -> PrintGuard {
 impl Drop for PrintGuard {
     fn drop(&mut self) {
         // SAFETY: we own the lock.
-        unsafe {
+        let outermost = unsafe {
             *DEPTH.get() -= 1;
-            if *DEPTH.get() == 0 {
-                OWNER.store(NO_OWNER, Ordering::Release);
-            }
+            *DEPTH.get() == 0
+        };
+        if outermost {
+            OWNER.store(NO_OWNER, Ordering::Release);
         }
         if self.irq {
             cpu::enable_interrupts();
+            // A console on virtio-gpu is flushed by the display thread.
+            if outermost {
+                crate::gui::display::console_written();
+            }
         }
     }
 }

@@ -8,3 +8,6 @@ publish.workspace = true
 
 [dependencies]
 opos-storage = { path = "../storage" }
+# The compositor's cursor arrow and blending: the GUI test draws the
+# hardware cursor plane into screenshots with them.
+opos-gfx = { path = "../desktop/gfx" }

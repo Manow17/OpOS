@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-09 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: pieces 1-10 of 15 (display foundation; PS/2 mouse and the raw input queue; windows and messages; surfaces, painting and gdi32 core; input routing; text; theme, decorations and animations; desktop shell; xHCI and USB HID; USB mass storage) done
+**Last updated:** 2026-12-09 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: pieces 1-10 of 15 (display foundation; PS/2 mouse and the raw input queue; windows and messages; surfaces, painting and gdi32 core; input routing; text; theme, decorations and animations; desktop shell; xHCI and USB HID; USB mass storage) and the first part of piece 15 (the virtio-gpu display back end) done
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -184,6 +184,28 @@ execution policy allows scripts):
    leaves the list, a write through a file left open on it fails) and
    plugged back in (its disk number again with a new object, the volume
    with its letter, the files intact, the old object still dead).
+   Piece 15 added two for virtio-gpu, on a second display adapter the
+   harness puts next to the VGA (`opos.expect_gpus=1`; the screen must
+   stay on the VGA's framebuffer): its command paths (GET_DISPLAY_INFO; a
+   resource made, backed, shown, transferred and flushed, every response
+   OK and each batch's fence echoed, a fence asked for by hand echoed with
+   its id; 300 one-pixel commands, more than a batch holds, answered in
+   order in several batches) and its error responses (an unknown command
+   and a request cut short answered with an error; resource id 0, an id in
+   use, an unknown format, unknown resources for each command that names
+   one, a transfer outside its resource and one without backing, a
+   scan-out that does not exist, a scan-out larger than its resource, each
+   with the error response it calls for; the driver's error naming the
+   command and its place in the batch, an error in the middle of a batch
+   with the commands around it still done, the queue working afterwards,
+   the errors counted, the resources gone after their unref); and the
+   objects the display is made of on that adapter (arguments the driver
+   refuses, a scan-out of the screen's size flushed for a typical frame's
+   damage and for the whole screen, one transfer and one flush for each
+   rectangle at the edges, a cursor plane with an image shown, moved 40
+   times and hidden, every cursor command taken, no error response, both
+   resources gone with their objects), with OPOS-METRIC
+   `virtio_gpu_flush` and `virtio_gpu_cursor`.
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
    the emulated PS/2 keyboard, runs `run hello`, `cpus` and `stat`, measures
@@ -303,6 +325,17 @@ execution policy allows scripts):
    through the dock are timed frame by frame (OPOS-METRIC `gui_anim`
    kinds `dock`, `launcher-open`, `launcher-close`, `toast-in`,
    `toast-out`, `minimize-dock`, `restore-dock`).
+   Since piece 15 the whole step runs twice: on QEMU's standard VGA (the
+   firmware's framebuffer) and on `virtio-gpu-pci` alone, where OpOS's
+   virtio-gpu driver is the screen and the console, and every scene, the
+   shell's included, must match the same reference image on both. On virtio-gpu the pointer is
+   on the hardware cursor plane, which QEMU's screendump leaves out: the
+   shot lines say where the kernel last put the plane and the hash of its
+   image, and the harness checks that the image is the compositor's arrow
+   and draws it there with the compositor's blending before comparing
+   (the cursor scenes must have the plane on virtio-gpu and none on the
+   VGA). The kernel prints each ownership's present times when it ends
+   (OPOS-METRIC `display_present`, per back end).
 6. **Install, boot from disk, power cut.** The harness:
    - installs OpOS on a blank NVMe disk with the shell's `install` command;
    - boots that disk alone, with no ISO, and runs a program from `C:`;
@@ -452,62 +485,58 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-09, Phase 5 piece 8, desktop shell, on main
-46f96a8; QEMU 11.1 on Windows 11):
-**all steps passed: 150/150 host tests, 109/109 kernel tests (with 62
+Last run (2026-12-10, Phase 5 piece 15 part 1, the virtio-gpu display
+back end, on main 1c1dee5; QEMU 11.1 on Windows 11):
+**all steps passed: 150/150 host tests, 111/111 kernel tests (with 62
 input injections, two USB devices and the USB disk unplugged and plugged
-in, and every disk test also run on the USB disk), the shell session,
-the desktop screenshot test (33 scenes equal to their reference images,
-among them five Windows programs' windows: `winpaint`'s before and
-after it moved one over another, that end state also equal to the same
-screen drawn whole; `wininput`'s window dragged, sized, clicked and
-typed at; `wintext`'s window of text; `wintheme`'s two windows over a
-busy wallpaper, active and inactive, with the close button hovered, the
-maximize button held and the window maximized, then restored,
-minimized, restored and closed with each animation timed; and
-`winsnap`'s window started from the desktop shell's launcher by typing
-its name, snapped by dragging its caption to an edge and a corner and
-by Win+Left, Win+Right, Win+Up and Win+Down, minimized into its dock
-icon and restored from it, around a toast coming and going; the cursor
-where the harness's model of 152 injected inputs puts it, 8 of them
-through the USB mouse; the damage-limited frame equal to the full
-redraw, QEMU's PNG equal to its PPM, the console back on the screen),
-and install / boot from disk / power-cut recovery (journal clean, fsck
-clean on the host and in OpOS, every synced file complete, registry
-kept). 340 of the 348 Windows C and C++ program builds (89 programs)
-were compared and all matched Windows, the new one (`wndtopmost`) in
-all four builds; 8 were not compared because the host's mouse or
-keyboard was in use (`indrag` and `insend`, four builds each; `insend`
-run again on its own was again not compared, for the same reason). 0
-compiler warnings.** The 14 reference images of the shell scenes are
-new (each looked at before it was blessed); no earlier reference image
-changed. The host was quiet (system call round trip 301 ns; 526 ns in
-the first of the two measurements). Animations of the shell, compose
-time per frame: the dock rising 1.9 ms, a toast sliding in 3.0 ms and
-out 2.8 ms, a window minimizing into its dock icon 5.6 ms and restoring
-from it 6.7 ms (no tick missed); the launcher popping in 19.8 ms (2 of
-10 ticks missed) and out 15.3 ms (1 of 8). The theme's: opening two
-windows 14.4 ms (a tick missed in 11), closing 14.1 ms (one in 8),
-minimizing 6.0 ms and restoring 8.3 ms (none missed); a 560x360 glass
-panel moving over the wallpaper 12.5 ms per frame with its backdrop
-blurred (no tick missed in 120). `winpaint`'s three windows composed in
-3.0 ms per frame on average (at most 5.0 ms; 123 frames, no tick
-missed) and the whole screen with them in 5.5 ms; the compositor's own
-animation ran at 60.0 fps with no tick missed, composing in 2.5 ms on
-average and presenting in 0.21 ms; a whole 1280x800 frame of six layers
-took 7.5 / 0.83 ms; input to present 90 µs on average (median 82, at
-most 141); a drag's move reached the screen in 9.7 ms on average; the
-frame clock woke 1.2 ms late on average. Text: a glyph took 236 µs to
-rasterize, a 44-character TextOut with its glyphs cached 41.0 µs and
-GetTextExtentPoint32 of it 5.6 µs. Messages (`w32msg.exe`) took 129 ns
-within a thread, 16.9 µs to another thread and 3.4 µs for a PostMessage
-and the PeekMessage that takes it. USB: six devices configured 249 ms
-after the controller started; the USB disk ran 18,028 bulk-only
-commands with two reset recoveries (both on purpose) and wrote 4 MiB at
-636 MiB/s and read them at 1408 MiB/s (the other disks 445-748 and
-838-1654); it was back 27 ms after the plug. OpFS wrote 40-43 and read
-46-59 MiB/s, boot 2136 ms, install 2239 ms, boot from disk 1602 ms, the
-348 C builds 142.5 s in OpOS.
+in, every disk test also run on the USB disk, and the virtio-gpu
+driver's self-tests on a second display adapter), the shell session, the
+desktop screenshot test on both display back ends (the 33 scenes on
+QEMU's VGA and the same 33 on `virtio-gpu-pci` alone, each equal to its
+reference image; on virtio-gpu 27 of the shots, all 14 of the shell's
+among them, had the pointer on the hardware cursor plane, drawn in by
+the harness; on both the cursor where the harness's model of 152
+injected inputs puts it, the damage-limited frame equal to the full
+redraw and the console back on the screen), and install / boot from disk
+/ power-cut recovery (journal clean, fsck clean on the host and in OpOS,
+every synced file complete, registry kept). 340 of the 348 Windows C and
+C++ program builds (89 programs) were compared and all matched Windows;
+8 were not compared because the host's mouse or keyboard was in use
+(`indrag` and `insend`, four builds each; `insend` run again on its own
+was again not compared, for the same reason). 0 compiler warnings.** No
+reference image changed: the virtio-gpu step compares with the same
+ones. Before the rebase onto piece 8, two full runs failed
+`pmm_frames_are_unique_and_reusable`: the USB thread sets up the USB
+disk while the first kernel tests run, and the 7 frames it took fell
+inside the test's count of free memory; the two pmm tests that compare
+the free count now wait until the USB thread is idle. One run compared
+`gdiobj-mingw-ucrt` differently (a bitmap deleted with its DC still had
+type 7 in OpOS, 0 on Windows); the program matched in all four builds in
+two runs of it alone and in the runs since.
+The host was quiet (system call round trip 298-323 ns), and both desktop
+steps ran under about the same load (composing a whole frame 8.2 and 7.6
+ms). The compositor's animation (137 thousand damaged pixels a frame)
+ran at 60.0 fps with no tick missed on both back ends, presenting in
+0.18 ms per frame on the framebuffer and 0.34 ms on virtio-gpu; a whole
+1280x800 frame 0.92 and 1.21 ms. Over all of each step's presents (768
+and 661): 0.22 ms on the framebuffer, all of it the CPU's copy, and 0.44
+ms on virtio-gpu, 0.27 ms copying into the scan-out's backing and 0.17
+ms for the device's transfers and flushes; full-screen presents 1.27
+and 1.43 ms. In the kernel's own test, with nothing to copy, virtio-gpu
+transferred and flushed a typical frame's damage (two rectangles, 120
+thousand pixels) in 72 µs and the whole screen in 146 µs on average. The
+hardware cursor: the GUI test's 120 plane moves reached the device 156
+µs after their input event on average (at most 1.4 ms), where on the
+framebuffer a move took 84 µs from its interrupt to the end of the
+present that drew the cursor there; a MOVE_CURSOR alone took 28 µs. No
+wait for the device ended without its interrupt (`gpu_polled=0`). The
+animations bound by composing missed about as many ticks on both back
+ends (opening two windows 3 and 4 of 7, closing 3 of 6 and 3 of 5, the
+launcher opening 4 of 6 on both, closing 2 and 3 of 6; the blurred panel
+0 and 1 of 120); the dock, the toasts and minimizing into and restoring
+from the dock missed none on either. OpFS wrote 43-54 and read 42-51
+MiB/s, boot 2025 ms, install 1579 ms, boot from disk 1573 ms, the 348 C
+builds 146.7 s in OpOS.
 
 ### Review of Phase 4
 
@@ -720,6 +749,8 @@ and has a regression test. The most serious:
 | Frame clock (virtual 60 Hz vblank on the TSC) | period 16,666 µs; waits wake ~0.9-1.0 ms late on average, ~1.6-2 ms at most (QEMU's host timers on Windows, as above) |
 | Compositor animation, 1280x800, 120 frames (a 360x240 window moving, a glass panel fading, a progress bar growing: ~137 thousand damaged pixels per frame) | 60.0 fps with no tick missed; compose 1.8-3.2 ms and present 0.7-1.3 ms per frame on average, depending on host load |
 | A whole 1280x800 frame, 6 layers (141 % overdraw) | compose 7.3-18.0 ms (80-200 million layer pixels per second, one thread, SSE2); present (a CPU copy into the framebuffer) 4.6-12.1 ms; the larger figures on busy hosts |
+| Presenting on virtio-gpu, 1280x800 (a copy into the scan-out's backing, then TRANSFER_TO_HOST_2D and RESOURCE_FLUSH of each rectangle) | the compositor's animation (137 thousand damaged pixels a frame) 0.33-0.54 ms per frame on average, against 0.18-0.24 ms on the framebuffer in the same runs (the device's part 0.16-0.24 ms); a whole frame 1.2-2.0 ms (framebuffer 0.86-2.0 ms). With both desktop steps under the same host load (two runs): 0.34-0.36 against 0.18-0.19 ms a frame, a whole frame 1.21-1.27 against 0.86-0.92 ms. The device's part alone, in the kernel's test: a typical frame's damage (two rectangles, 120 thousand pixels) 72-152 µs, the whole screen 146-290 µs on average (five runs) |
+| Hardware cursor plane (virtio-gpu): a mouse move, from its interrupt until the device has taken the MOVE_CURSOR the kernel's display thread sends | 141-252 µs on average, 1.3-2.3 ms at most (100-120 moves of the GUI test; nine runs); a MOVE_CURSOR alone 14-72 µs. The framebuffer's software cursor in the same runs: 84-114 µs to the end of its present |
 | Text (`wintext.exe`, into a 32-bit memory DC): rasterizing a glyph of Op Sans at 14-24 pixels | ~315-325 µs on a busy host, ~200 µs on a quiet one (752 glyphs: the first TextOut of the printable ASCII characters at 8 sizes less the same TextOut again; Windows natively on the same host: ~33 µs) |
 | Text: TextOut of a 44-character line with its glyphs cached / GetTextExtentPoint32 of it | ~73-75 µs (~1.7 µs per character) / ~9.3-9.5 µs (Windows natively: 6.8 / 0.17 µs). Both are float and lock work, which TCG emulates slowly |
 | Composing a Windows program's windows, 1280x800 (three windows of `winpaint.exe`; one 300x170 window moving over another and a progress bar filling, ~51 thousand damaged pixels per frame; ~70 thousand since piece 7, with the moving window's shadow) | 2.4-3.0 ms per frame on average since piece 7 (its glass caption blurred again each frame, its shadow drawn), at most 3.3-5.2 ms, no tick missed (125 frames); the whole screen with the three windows 5.2-6.4 ms. Before piece 7's frames: 0.58-0.62 ms, the whole screen 3.0 ms |
@@ -793,8 +824,9 @@ measured.
 | gdi32 | `gdi32.dll` in the program's own process (`win/gdi32`) on `opos-gdi` (`win/gdi`: regions as bands of spans, which pixels lines, polygons and rectangles cover, pixel formats and colour conversion, raster operations, all measured on Windows 11 with probe programs). One handle table with Windows's handle layout; stock objects; pens (`CreatePen`, `CreatePenIndirect`, `ExtCreatePen`), brushes (solid, hatched, pattern, DIB pattern), regions (`CreateRectRgn`, `CreatePolygonRgn`, `CreatePolyPolygonRgn`, elliptic and round-rectangle regions, `CombineRgn` in every mode, `GetRegionData` with Windows's rectangles in Windows's order, `ExtCreateRegion`, `OffsetRgn`, `EqualRgn`, `PtInRegion`, `RectInRegion`, `SetRectRgn`, `GetRgnBox`), palettes, `GetObject`, `GetObjectType`, `SelectObject` (and what it refuses), `DeleteObject` (also while selected, and of stock objects). Memory, window and screen DCs: attributes, `SaveDC`/`RestoreDC`, `GetDeviceCaps`, MM_TEXT viewport and window origins, `LPtoDP`/`DPtoLP`, clipping (`SelectClipRgn`, `ExtSelectClipRgn`, `IntersectClipRect`, `ExcludeClipRect`, `OffsetClipRgn`, `GetClipBox`, `GetClipRgn`, `PtVisible`, `RectVisible`). Drawing: `MoveToEx`, `LineTo`, `Polyline`, `PolylineTo`, `PolyPolyline`, `Rectangle`, `Polygon` and `PolyPolygon` in both fill modes, `FillRgn`, `FrameRgn`, `PaintRgn`, `InvertRgn`, `SetPixel`, `GetPixel`, the 16 binary raster operations of `SetROP2`. Bitmaps: `CreateBitmap`, `CreateCompatibleBitmap`, `CreateDIBSection` and `CreateDIBitmap` of 1, 4, 8, 16, 24 and 32 bits (colour tables, bit fields, bottom-up and top-down), `GetDIBits` and `SetDIBits` in every format, `StretchDIBits`, `SetDIBitsToDevice`, `GetBitmapBits`/`SetBitmapBits`, `BitBlt` and `PatBlt` with the 256 ternary raster operations, `StretchBlt` in every stretch mode (also mirrored), colour conversion between depths (monochrome through the DC's text and background colours, palettes to the nearest colour). | `gdirgn`, `gdiobj`, `gdidraw`, `gdiblt` (compared with Windows, pixel for pixel), 10 `opos-gdi` host tests |
 | Kernel shell | `help`, `echo`, `version`, `cpus`, `threads`, `mem`, `uptime`, `sleep`, `stat`, `lat`, `ls`, `run` (also `run C:\path.exe`), `ps`, `kill`, `disks`, `vol`, `dir`, `type`, `fsck`, `sync`, `install`, `stress`, `verify`, `reg`, `clear`, `reboot`. While `run` runs a Windows program, what is typed goes to its console input. | shell session, install test |
 | ACPI | RSDP/XSDT, MADT (CPUs, IO-APICs, overrides), FADT (reset register, 8042 flag), MCFG. | `acpi_tables_valid`, `acpi_cpu_count_matches_harness` |
-| Console | Framebuffer text console with the project's own 5x8 font, mirrored to serial. Stops drawing while a compositor owns the display; clears the screen and continues when it is given back. | `glyph_rendering_matches_font`, `compositor_owns_and_presents_to_the_display`, GUI test |
-| Display device | The UEFI GOP framebuffer as a device that one process at a time owns: GUI system calls (numbers from 0x1000, as on Windows) through `win32u.dll`'s `OpOpenDisplay`, `OpQueryDisplay`, `OpWaitForFrame` and `OpPresentDisplay`. Any process may open the display to query its mode, statistics and frame clock; the owner presents up to 256 rectangles per call from its own memory, which the kernel clips to the screen and copies, row by row with user access checked, into the write-combining framebuffer (no process maps it). A second owner gets STATUS_SHARING_VIOLATION, a present without ownership STATUS_ACCESS_DENIED. When the owner's handle goes (closed, or its process ended: the handle table is freed however a process ends; the test covers a normal exit) the console gets the screen back. | `compositor_owns_and_presents_to_the_display` (with `opcomp.exe selftest`), GUI test |
+| Console | Framebuffer text console with the project's own 5x8 font, mirrored to serial. Stops drawing while a compositor owns the display; clears the screen and continues when it is given back. On virtio-gpu it draws into the scan-out's backing and the display thread flushes the rows it touched; a panic flushes the whole screen by polling. | `glyph_rendering_matches_font`, `compositor_owns_and_presents_to_the_display`, GUI test (both back ends) |
+| Display device | The UEFI GOP framebuffer as a device that one process at a time owns: GUI system calls (numbers from 0x1000, as on Windows) through `win32u.dll`'s `OpOpenDisplay`, `OpQueryDisplay`, `OpWaitForFrame` and `OpPresentDisplay`. Any process may open the display to query its mode, statistics and frame clock; the owner presents up to 256 rectangles per call from its own memory, which the kernel clips to the screen and copies, row by row with user access checked, into the write-combining framebuffer (no process maps it). A second owner gets STATUS_SHARING_VIOLATION, a present without ownership STATUS_ACCESS_DENIED. When the owner's handle goes (closed, or its process ended: the handle table is freed however a process ends; the test covers a normal exit) the console gets the screen back. Two back ends behind the same calls: the firmware's framebuffer, or virtio-gpu (below) when there is no framebuffer or it lies in the virtio-gpu's BARs (`virtio-vga`); a virtio-gpu beside another adapter leaves the screen where it is. On virtio-gpu a present returns once the device has transferred and flushed each rectangle; its hardware cursor plane (`OpSetCursorPlane`, `OpQueryDisplay(PLANE)`) is moved by the kernel where the raw input thread puts the cursor. Each ownership's present times are printed when it ends. | `compositor_owns_and_presents_to_the_display` (with `opcomp.exe selftest`), `virtio_gpu_scanout_and_cursor`, GUI test (both back ends) |
+| virtio-gpu | 2D mode over modern virtio-pci (the transport shared with virtio-blk): the control queue in batches of up to 64 commands (the last fenced) and the cursor queue, MSI-X (three vectors, or one), GET_DISPLAY_INFO, RESOURCE_CREATE_2D in B8G8R8X8 and B8G8R8A8, ATTACH_BACKING (one physically contiguous buffer), SET_SCANOUT, TRANSFER_TO_HOST_2D and RESOURCE_FLUSH of rectangles, UNREF, UPDATE_CURSOR and MOVE_CURSOR on a 64x64 cursor resource; error responses reported with the command and its place in the batch; display events acknowledged, counted and logged; a device that stops answering for 30 s is reset and dead. | `virtio_gpu_commands_and_errors`, `virtio_gpu_scanout_and_cursor`, GUI test on `virtio-gpu-pci` |
 | Frame clock | A virtual 60 Hz vblank on the TSC: frame n begins at a fixed epoch plus n periods. `OpWaitForFrame` sleeps on the scheduler's deadline timer until the frame after a given one (or the next), and returns its number, start time and how many frames were skipped; a timeout or the process being killed ends the wait. Nothing ticks while nobody waits. | `frame_clock_paces_waiters`, GUI test (animation) |
 | Pointer | The compositor's cursor: an arrow of OpOS's own design (a polygon in `opos-gfx`, white with a dark rim, anti-aliased by coverage), the topmost layer of the scene, raised again when windows are restacked. The raw input thread moves the hot spot one pixel per count of relative moves, scales absolute ones to the screen and keeps it on the screen, and publishes it with the buttons and wheel turns; opcomp waits for it to move (`OpReadCursor`) until the next frame tick and presents a move when it arrives. `SetCursor(NULL)` and `ShowCursor` hide it. | GUI test (five cursor scenes, the harness's model, `gui_input_latency`), `opos-gfx` host tests |
 | Compositor | `opcomp.exe`, a user-mode program, with `opos-gfx` (`desktop/gfx`, no_std): layers (solid colour, image or soft shadow) with z-order, opacity, visibility, rounded corners, a glass area (drawn over the blurred backdrop: half resolution, three box sums each way, defined on the whole screen so any rectangle agrees with the rest), a destination rectangle it is drawn scaled into (bilinear) and a part declared opaque (anti-aliased by coverage masks from 16x16 samples per pixel); premultiplied BGRA "source over" with exact rounding, SSE2 code identical to the scalar code bit for bit; damage tracked as regions of up to 32 disjoint rectangles; each damaged rectangle drawn from the topmost layer that covers it opaquely, so what opaque layers hide is not drawn; only damaged rectangles presented, one present per frame. Windows of other processes (`desktop/compositor/src/windows.rs`): the kernel's scene (`OpReadScene`, which waits for it to change) lists the visible top-level windows with surfaces, bottom first, with the damage gdi32 reported for each; the compositor maps each surface read-only (`OpMapSurface`), keeps one image layer per window, copies only damaged rectangles (alpha made opaque), moves and restacks layers as windows move and change order, shows a window once it has been drawn into, and keeps the old surface of a resized window on the screen until the new one is drawn. The dark glass theme (`desktop/compositor/src/theme.rs`, colours and timings in `opos_winabi::theme`): each window's body layer holds its frame (rim, rounded corners, a translucent caption over the blurred backdrop with its icon, its title in Op Sans and its caption buttons, lit under the cursor and drawn pushed while held) around the surface, with a shadow layer below; frame sizes shared with user32 (`opos_winabi::frame`); windows open, close, minimize (to the dock's place) and restore with eased animations counted in frames of the frame clock, closing windows' last pixels kept for theirs. Since piece 8 `opcomp desktop` runs the desktop with the shell (sleeping in `OpWaitDesktop` while nothing moves), and each top-level window can carry compose attributes (its pixels' own alpha, glass behind it, a corner radius, a shadow of that radius, and how it appears and goes: rising from the bottom edge, sliding in from the right, popping, or at once); windows minimize into the place the dock gives them; a snap preview is drawn under the dragged window, growing out of it. | 30 `opos-gfx` host tests, GUI test (with five Windows programs' windows and the shell), `opcomp selftest` |
@@ -836,7 +868,7 @@ measured.
 | Input | Never tried with a real i8042, mouse or USB device. The mouse's wheel mode (ID 3) only: no fourth and fifth buttons or horizontal wheel (the IntelliMouse Explorer mode, ID 4, is not switched on); no keyboard LEDs, typematic or scan-code-set commands. The pointer has no acceleration curve and one shape (the arrow); the compositor scales absolute moves (tablets) to the screen, but no screenshot test drives it with the tablet. Keyboard and mouse bytes waiting together are delivered keyboard first (the i8042's order), so two events of different devices microseconds apart can be queued in the other order; each is stamped when the driver takes it. |
 | USB | Only QEMU's devices have been tried. No SuperSpeed hubs (refused), streams or isochronous transfers, one interrupter, no power management (suspend, link power states), only the first configuration and alternate setting 0. Keyboards use the boot protocol: no LEDs, typematic or keys beyond the boot report's six; no HID output reports, horizontal wheels or buttons beyond five, and one pointer per interface. Mass storage is bulk-only: a USB Attached SCSI device (it needs streams) is left unclaimed. One command at a time per device; no media change on removable units (a unit without a medium, as in an empty card reader, is left out), write protection not reported, no booting from a USB disk (its volumes come after boot, so none gets `C:`); a handle still open on an unplugged volume reads what the file system has cached (writes fail). Boot does not wait for USB, so a USB keyboard is usable a fraction of a second after the shell starts. |
 | Console | ASCII only. Scrolling reads back from video memory, which is slow on real GPUs. What the kernel prints while a compositor owns the display does not appear on the screen (it still goes to serial). |
-| Display | Only the firmware framebuffer (GOP), in the mode the loader picked (1280x800 in QEMU); no mode setting, one display. BGRX and RGBX framebuffers only (other bitmask layouts are reported, and opcomp.exe refuses them). The frame clock is virtual: there is no real vblank, so on real hardware presents can tear (QEMU copies the framebuffer on its own schedule). Presenting copies with the CPU (a full 1280x800 frame took 4.6-12 ms in QEMU; not yet measured on a quiet host). Frame waits wake ~1-2 ms late in QEMU on Windows, as other timers do. Not measured on hardware. |
+| Display | The firmware framebuffer (GOP), in the mode the loader picked (1280x800 in QEMU), or virtio-gpu in 2D mode in its preferred mode at boot; no mode setting (virtio-gpu's display events are logged and the screen keeps its size), one display. BGRX and RGBX framebuffers only (other bitmask layouts are reported, and opcomp.exe refuses them). The frame clock is virtual: there is no real vblank, so on real hardware presents can tear (QEMU copies the framebuffer on its own schedule; virtio-gpu has no vblank either). Presenting copies with the CPU (a full 1280x800 frame took 4.6-12 ms in QEMU; not yet measured on a quiet host). Frame waits wake ~1-2 ms late in QEMU on Windows, as other timers do. virtio-gpu: no 3D (virgl), blobs or EDID, one scan-out used, the scan-out's backing must be physically contiguous (4 MiB at 1280x800), a dead device is not replaced by the framebuffer while the system runs, the cursor plane shows only the arrow the compositor gives it (no program cursors yet), and while the console shows, its display thread wakes four times a second to flush rows printed with interrupts off (once a second while a compositor owns the screen). One of six GUI runs on virtio-gpu, before the driver looked at the used ring itself after a missed interrupt, left the console unflushed for more than 5 s after the compositor ended and moved the cursor plane up to 0.3 s late; the cause was not found. The six runs since passed with `gpu_polled=0` in `display_present` (the number of waits that ended without their interrupt), and the harness lists the kernel's threads if the console check fails again. QEMU's screenshots cannot show a hardware cursor or whether a transfer was flushed (the GUI test draws the plane from the kernel's report, the self-tests count the flushes). The display event path is not tested (QEMU raises it only when a window of its own display is resized). Not measured on hardware. |
 | Compositor | Nothing starts the desktop at boot: the kernel shell's `run opcomp desktop` does. The theme's look is OpOS's own, not Windows 11's (Mica, its glyphs and shadow); captions of child windows (MDI) have no buttons; no system menu. Under TCG the open and close animations miss a tick or two of their 7-10, and the launcher's pop one to three of its 8-10 (see Measurements). The blur's radius is at most 9. `opcomp` alone runs a ten-second animation with the pointer, which Esc ends; no test runs it, though it uses the same code as the test scenes. Composition runs on one thread. Damage regions with more than 32 rectangles are merged into bounding boxes, which redraws a little more than needed. More than 8 damage rectangles of one window between two reads of the scene merge into their bounding box. |
 | Desktop shell | The launcher lists only the programs registered under `HKLM\SOFTWARE\OpOS\Shell\Programs`: its table of OpOS's own programs is empty until pieces 12-14 (Terminal, Notepad, File Manager, Settings and the rest). The dock's icons are coloured tiles with the first letter of the program's name or window title, not the programs' own icons; no window titles, previews, jump lists or context menus on the dock, no dragging to pin or reorder. Toasts come only through WM_COPYDATA to the shell (no `Shell_NotifyIcon` or Windows's toast notifications). The notifications panel has no test. One monitor; sizes for 96 DPI. A drag snaps at the screen's edges without Windows 11's snap layouts or groups; Win+arrow does nothing to a program that does not pass WM_SYSCOMMAND codes it does not know to DefWindowProc. Any program may register MOD_WIN hot keys (Windows keeps many for Explorer). |
 | Windows and messages | No system classes (buttons, edits, dialogs), menus, hooks, MDI (WS_EX_MDICHILD is refused), `BroadcastSystemMessage`. Frames and metrics are those of 96 DPI only. A `SendMessage` within a thread makes a system call to find the window's procedure (Windows reads it from memory shared with the kernel): see Measurements. `HWND_BROADCAST` sends with a 5-second timeout per window. Atom names compare without case for ASCII and Latin-1 only. kernel32 has no `GlobalAddAtom` family yet (the global atom table exists for property names). At most 65,533 windows at a time. |
@@ -858,7 +890,7 @@ Everything else in the specification is not started. Planned phases are in
 | --- | --- | --- |
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as do `GetProcessTimes`, `GetThreadTimes` and `SetSystemTime`; `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
-| Desktop | The rest of user32 (controls, menus, dialogs), the desktop programs (Terminal, Notepad, File Manager, Settings and the rest), virtio-gpu (pieces 11-15 of the roadmap; pieces 1-10, the display foundation, the PS/2 mouse with the raw input queue, windows and messages, surfaces, painting and gdi32 core, input routing, text, the theme with decorations and animations, the desktop shell, xHCI with USB HID, and USB mass storage, are in Works) | 5 |
+| Desktop | The rest of user32 (controls, menus, dialogs), the desktop programs (Terminal, Notepad, File Manager, Settings and the rest), real MSVC and MinGW GUI programs and the exit tests (pieces 11-14 and the rest of 15 of the roadmap; pieces 1-10, the display foundation, the PS/2 mouse with the raw input queue, windows and messages, surfaces, painting and gdi32 core, input routing, text, the theme with decorations and animations, the desktop shell, xHCI with USB HID, USB mass storage, and the virtio-gpu display back end of piece 15, are in Works) | 5 |
 | Apps | Terminal, Notepad, File Manager, Settings, Task Manager, Calculator, Image Viewer, App Store/installer | 5-6 |
 | Networking | Ethernet drivers, TCP/IP stack, DNS, DHCP, Winsock | 6 |
 | Audio & input | HD Audio driver, mixer, Windows audio APIs, XInput | 7 |

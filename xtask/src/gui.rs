@@ -56,6 +56,18 @@
 //!   are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
+//! * **Both display back ends.** The scenes run twice, on QEMU's standard
+//!   VGA (the firmware's linear framebuffer) and on `virtio-gpu-pci` alone
+//!   (OpOS's virtio-gpu driver), and must match the same reference images.
+//!   On virtio-gpu the compositor puts the pointer on the hardware cursor
+//!   plane, which QEMU's screendump leaves out (its displays draw the
+//!   cursor themselves): each shot line then says where the device has
+//!   the plane and which image (`plane=x,y,hot x,hot y,hash`), the harness
+//!   checks that the image is the compositor's arrow, and draws it there
+//!   with the compositor's own arrow and blending before comparing. The
+//!   cursor scenes must carry a plane on virtio-gpu and none on the VGA.
+//!   The reference images are written (`OPOS_GUI_BLESS=1`) by the VGA run
+//!   only.
 
 use crate::ctests;
 use crate::png::{self, Rgb};
@@ -76,10 +88,14 @@ fn usb_segment(last: &str) -> bool {
     matches!(last, "cursor-start" | "cursor-corner")
 }
 
-pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus: u32) -> Result<String, String> {
-    let out = dir.join("gui");
+pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus: u32, display: qemu::Display) -> Result<String, String> {
+    let tag = match display {
+        qemu::Display::Vga => "",
+        qemu::Display::VirtioGpu => "-virtio",
+    };
+    let out = dir.join(format!("gui{tag}"));
     fs::create_dir_all(&out).map_err(|e| format!("creating {}: {e}", out.display()))?;
-    let bless = std::env::var("OPOS_GUI_BLESS").is_ok_and(|v| v == "1");
+    let bless = std::env::var("OPOS_GUI_BLESS").is_ok_and(|v| v == "1") && display == qemu::Display::Vga;
     // The Windows programs of the `windows` and input scenes, on a disk of
     // their own.
     let src = crate::root().join("desktop/tests/programs");
@@ -94,7 +110,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         _ => None,
     };
     if let (Some(p), Some(i), Some(t), Some(th), Some(sn)) = (&program, &input, &text, &theme, &snap) {
-        let image = dir.join("gui-nvme.img");
+        let image = dir.join(format!("gui{tag}-nvme.img"));
         ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone()])?;
         disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
     } else {
@@ -111,26 +127,68 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         debug_exit: false,
         monitor_port: None,
         qmp_port: Some(port),
-        vars: dir.join("gui-vars.fd"),
+        vars: dir.join(format!("gui{tag}-vars.fd")),
     })?;
-    cmd.args(qemu::usb_args());
+    cmd.args(qemu::usb_args_on(display));
     let mut s = Session::start(cmd, None, false)?;
-    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref());
+    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), display);
     let (lines, stderr) = s.finish();
-    let log = dir.join("gui-serial.log");
+    let log = dir.join(format!("gui{tag}-serial.log"));
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
     let summary = outcome.map_err(|e| {
         let qemu = if stderr.trim().is_empty() { String::new() } else { format!("\nqemu stderr:\n{}", stderr.trim()) };
         format!("{e} (log: {}){qemu}", log.display())
     })?;
+    let backend = display.backend();
     let mut report = format!("{summary}\n");
     for l in &lines {
         if let Some((_, m)) = l.split_once("OPOS-METRIC ") {
-            println!("    {m}");
-            report.push_str(&format!("  {m}\n"));
+            println!("    [{backend}] {m}");
+            report.push_str(&format!("  [{backend}] {m}\n"));
         }
     }
     Ok(report)
+}
+
+/// FNV-1a (64 bits) of pixels as little-endian bytes (the kernel's
+/// `PlaneInfo::image_hash`).
+fn image_hash(pixels: &[u32]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for p in pixels {
+        for b in p.to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+        }
+    }
+    h
+}
+
+/// Draws the hardware cursor plane a shot line reports (`plane=x,y,hot
+/// x,hot y,hash`) into the screenshot, which QEMU takes without it: the
+/// compositor's arrow, blended as the compositor blends its cursor layer.
+/// Returns whether the line had a plane.
+fn draw_plane(img: &mut Rgb, line: &str) -> Result<bool, String> {
+    let Some(v) = line.split_whitespace().find_map(|w| w.strip_prefix("plane=")) else { return Ok(false) };
+    let f: Vec<&str> = v.split(',').collect();
+    let num = |i: usize| f.get(i).and_then(|n| n.parse::<i64>().ok()).ok_or(format!("bad plane= in {line:?}"));
+    let (x, y, hx, hy) = (num(0)?, num(1)?, num(2)?, num(3)?);
+    let hash = f.get(4).and_then(|h| u64::from_str_radix(h, 16).ok()).ok_or(format!("bad plane= in {line:?}"))?;
+    let arrow = opos_gfx::cursor::arrow();
+    if hash != image_hash(&arrow.pixels) || (hx, hy) != (i64::from(opos_gfx::cursor::HOT_X), i64::from(opos_gfx::cursor::HOT_Y)) {
+        return Err(format!("the cursor plane shows an image other than the compositor's arrow ({v})"));
+    }
+    for ay in 0..arrow.height {
+        for ax in 0..arrow.width {
+            let (px, py) = (x - hx + i64::from(ax), y - hy + i64::from(ay));
+            if px < 0 || py < 0 || px >= i64::from(img.width) || py >= i64::from(img.height) {
+                continue;
+            }
+            let [r, g, b] = img.pixel(px as u32, py as u32);
+            let d = 0xFF00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            let o = opos_gfx::pixel::reference::over(arrow.get(ax, ay), d);
+            img.set(px as u32, py as u32, [(o >> 16) as u8, (o >> 8) as u8, o as u8]);
+        }
+    }
+    Ok(true)
 }
 
 fn read_ppm(path: &Path) -> Result<Rgb, String> {
@@ -285,7 +343,7 @@ const SHELL_SCENES: &[&str] = &[
     "shell-restored",
 ];
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 5]>) -> Result<String, String> {
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 5]>, display: qemu::Display) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
@@ -324,6 +382,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
     let mut pointer = PointerModel { size: (0, 0), at: None, background: [0; 3], footprint: None };
     let mut injected = 0;
     let mut usb_injected = 0;
+    let mut planes = 0;
     let mut last_shot = String::new();
     loop {
         let line = s
@@ -366,7 +425,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         let ppm = out.join(format!("{name}.ppm"));
         let _ = fs::remove_file(&ppm);
         qmp.screendump(&ppm, "ppm")?;
-        let img = read_ppm(&ppm)?;
+        let mut img = read_ppm(&ppm)?;
         if !png_checked {
             // QEMU's own PNG (written with zlib) must read back as the
             // same pixels with the harness's reader.
@@ -378,6 +437,15 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 failures.push(format!("{name}: QEMU's PNG and PPM screenshots read differently"));
             }
             png_checked = true;
+        }
+        match draw_plane(&mut img, &line) {
+            Ok(true) if display == qemu::Display::Vga => failures.push(format!("{name}: a cursor plane on a display that has none: {}", line.trim())),
+            Ok(true) => planes += 1,
+            Ok(false) if display == qemu::Display::VirtioGpu && name.starts_with("cursor-") => {
+                failures.push(format!("{name}: the pointer is not on virtio-gpu's cursor plane: {}", line.trim()))
+            }
+            Ok(false) => {}
+            Err(e) => failures.push(format!("{name}: {e}")),
         }
         if bless && name != "damage-full" {
             fs::create_dir_all(golden).map_err(|e| e.to_string())?;
@@ -429,25 +497,42 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         }
     }
     // The console has the screen again: cleared to its background, with
-    // the shell's text on it.
+    // the shell's text on it (on virtio-gpu the display thread flushes it
+    // a moment after the shell prints, so look for up to 5 s).
     s.send_serial("echo gui-console-back\n")?;
     s.wait_for(|l| l.trim() == "gui-console-back", secs(20)).ok_or("the shell did not answer after the compositor")?;
     let ppm = out.join("console.ppm");
-    qmp.screendump(&ppm, "ppm")?;
-    let img = read_ppm(&ppm)?;
-    let total = u64::from(img.width) * u64::from(img.height);
-    let bg = img.data.chunks(3).filter(|p| *p == CONSOLE_BG).count() as u64;
-    if bg * 100 < total * 90 || bg == total {
-        failures.push(format!("after the compositor the console does not have the screen: {}% of it is the console's background", bg * 100 / total));
+    let end = std::time::Instant::now() + secs(5);
+    loop {
+        qmp.screendump(&ppm, "ppm")?;
+        let img = read_ppm(&ppm)?;
+        let total = u64::from(img.width) * u64::from(img.height);
+        let bg = img.data.chunks(3).filter(|p| *p == CONSOLE_BG).count() as u64;
+        if bg * 100 >= total * 90 && bg != total {
+            break;
+        }
+        if std::time::Instant::now() > end {
+            failures.push(format!(
+                "after the compositor the console does not have the screen: {}% of it is the console's background (the threads' states follow in the serial log)",
+                bg * 100 / total
+            ));
+            // For whoever looks into it: where the display thread is.
+            let _ = s.send_serial("threads\n");
+            let _ = s.wait_for(|l| l.contains(" display "), secs(5));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     if !failures.is_empty() {
         return Err(failures.join("\n"));
     }
+    let backend = display.backend();
+    let plane = if planes > 0 { format!(" ({planes} shots with the pointer on the hardware cursor plane, drawn in by the harness)") } else { String::new() };
     Ok(if bless {
-        format!("gui: reference images written for {} scenes (review them before committing)", scenes.len() - 1)
+        format!("gui [{backend}]: reference images written for {} scenes (review them before committing)", scenes.len() - 1)
     } else {
         format!(
-            "gui: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it; the console takes the screen back",
+            "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
             scenes.len() - 1,
             if program.is_some() {
                 " (with five Windows programs' windows, one of them text, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps)"

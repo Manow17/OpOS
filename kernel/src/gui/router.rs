@@ -299,6 +299,8 @@ fn publish(s: &mut State, time: u64) {
     CURSOR_SERIAL.store(s.info.serial, Ordering::Release);
     CURSOR_WAITERS.wake_all();
     super::paint::DESKTOP_WAITERS.wake_all();
+    // The hardware cursor follows, if the compositor uses it.
+    crate::gui::display::cursor_changed(s.x, s.y, s.shape != 0);
 }
 
 /// Starts the raw input thread, with the cursor at the screen's centre.

@@ -27,6 +27,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::OP_READ_SCENE => read_scene(f, p),
         abi::OP_MAP_SURFACE => map_surface(f, p),
         abi::OP_WAIT_DESKTOP => wait_desktop(f, p),
+        abi::OP_SET_CURSOR_PLANE => set_cursor_plane(f, p),
         n if n >= opos_winabi::user::REGISTER_CLASS => super::user::service(n, f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
@@ -68,7 +69,7 @@ fn open_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 fn query_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, class, out, len, out_len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)?);
     let d = handle(p, h)?;
-    let (info, stats);
+    let (info, stats, plane);
     let data: &[u8] = match class {
         abi::INFO => {
             info = d.device.info(d.owner);
@@ -77,6 +78,10 @@ fn query_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         abi::STATS => {
             stats = d.device.stats();
             bytes_of(&stats)
+        }
+        abi::PLANE => {
+            plane = d.device.plane_info();
+            bytes_of(&plane)
         }
         _ => return Err(INVALID_INFO_CLASS),
     };
@@ -127,6 +132,28 @@ fn present_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         }
     }
     d.device.present_user(src, pitch, &list[..count], frame)?;
+    Ok(SUCCESS)
+}
+
+/// OpSetCursorPlane(handle, image* or 0, width, height, hot x, hot y).
+fn set_cursor_plane(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, image, w, hgt, hx, hy) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? as u32, arg(f, 3)? as u32, arg(f, 4)? as u32, arg(f, 5)? as u32);
+    let d = handle(p, h)?;
+    if !d.owner {
+        return Err(ACCESS_DENIED);
+    }
+    if image == 0 {
+        d.device.set_cursor_plane(None)?;
+        return Ok(SUCCESS);
+    }
+    let size = crate::drivers::virtio_gpu::CURSOR_SIZE;
+    if w == 0 || hgt == 0 || w > size || hgt > size {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut raw = alloc::vec![0u8; (4 * w * hgt) as usize];
+    uaccess::copy_from_user(&mut raw, image)?;
+    let pixels: alloc::vec::Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    d.device.set_cursor_plane(Some((&pixels, w, hgt, hx, hy)))?;
     Ok(SUCCESS)
 }
 

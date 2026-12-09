@@ -13,6 +13,7 @@
 //! * `OpReadCursor(handle, after, out cursor, timeout)`
 //! * `OpReadScene(handle, after, out header, out windows, capacity, timeout)`
 //! * `OpMapSurface(handle, hwnd, out surface)`
+//! * `OpSetCursorPlane(handle, image, width, height, hot x, hot y)`
 //!
 //! Each returns an NTSTATUS; see `opos_winabi::gui` for the arguments.
 
@@ -94,6 +95,14 @@ pub unsafe extern "system" fn OpPresentDisplay(handle: usize, source: *const u8,
 pub unsafe extern "system" fn OpReadCursor(handle: usize, after: u64, cursor: *mut u8, timeout: *const i64) -> i32 {
     // SAFETY: as above.
     unsafe { call(gui::OP_READ_CURSOR, &[handle, after as usize, cursor as usize, timeout as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_SET_CURSOR_PLANE`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpSetCursorPlane(handle: usize, image: *const u32, width: u32, height: u32, hot_x: u32, hot_y: u32) -> i32 {
+    // SAFETY: as above.
+    unsafe { call(gui::OP_SET_CURSOR_PLANE, &[handle, image as usize, width as usize, height as usize, hot_x as usize, hot_y as usize]) }
 }
 
 /// The window manager's stubs: each passes its arguments to the service of

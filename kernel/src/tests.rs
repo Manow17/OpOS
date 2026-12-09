@@ -30,6 +30,7 @@ mod objects;
 mod sections;
 mod usb;
 mod usb_storage;
+mod virtio_gpu;
 mod windows;
 
 macro_rules! check {
@@ -168,6 +169,8 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     // Phase 5: desktop.
     ("frame_clock_paces_waiters", display::frame_clock_paces_waiters),
     ("compositor_owns_and_presents_to_the_display", display::compositor_owns_and_presents_to_the_display),
+    ("virtio_gpu_commands_and_errors", virtio_gpu::virtio_gpu_commands_and_errors),
+    ("virtio_gpu_scanout_and_cursor", virtio_gpu::virtio_gpu_scanout_and_cursor),
     ("raw_input_ring_and_ps2_decoding", input::raw_input_ring_and_ps2_decoding),
     ("injected_input_arrives_in_order", input::injected_input_arrives_in_order),
     ("atom_tables_count_and_compare", windows::atom_tables_count_and_compare),
@@ -404,7 +407,16 @@ fn no_stray_interrupts() -> TestResult {
 
 // ------------------------------------------------------------------ mm ----
 
+/// The pmm tests compare the free count before and after: the USB thread,
+/// which sets up the USB devices (the USB disk with its volume) while the
+/// first tests run, must be done allocating first.
+fn usb_settled() -> TestResult {
+    check!(!fwcfg::has_flag("opos.usb") || crate::drivers::usb::wait_idle(20_000), "the USB thread was still busy after 20 s");
+    Ok(())
+}
+
 fn pmm_frames_are_unique_and_reusable() -> TestResult {
+    usb_settled()?;
     let before = pmm::stats().free;
     let mut frames = Vec::with_capacity(4096);
     for i in 0..4096u64 {
@@ -433,6 +445,7 @@ fn pmm_frames_are_unique_and_reusable() -> TestResult {
 }
 
 fn pmm_contiguous_alignment() -> TestResult {
+    usb_settled()?;
     let before = pmm::stats().free;
     let base = pmm::alloc_contiguous(64, 16).ok_or("no 64-frame block")?;
     check!(base % (16 * PAGE_SIZE) == 0, "block {base:#x} not 64 KiB aligned");

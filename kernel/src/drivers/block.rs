@@ -100,6 +100,12 @@ impl Completion {
             _ => Err(IoError::Timeout),
         }
     }
+
+    /// Sleeps until the request completes or TSC `deadline` passes;
+    /// returns whether it completed.
+    pub fn wait_deadline(&self, deadline: u64) -> bool {
+        self.waiters.wait_timeout(|| self.is_done(), Some(deadline), || false) == WaitResult::Satisfied
+    }
 }
 
 static DISKS: SpinLock<Vec<Arc<dyn BlockDevice>>> = SpinLock::new(Vec::new());

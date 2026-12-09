@@ -184,9 +184,10 @@ fn damage_step(s: &mut Scene, ids: &Ids, i: u32) {
     }
 }
 
-/// Prints the marker and waits for the harness's Enter.
+/// Prints the marker (with the cursor plane, if it shows) and waits for
+/// the harness's Enter.
 pub(crate) fn shot(name: &str) {
-    say!("OPOS-GUI-SHOT {name}");
+    say!("OPOS-GUI-SHOT {name}{}", crate::display::plane_note());
     sys::read_line();
 }
 
@@ -361,14 +362,15 @@ impl Cursor<'_> {
     fn shot(&self, name: &str, bbox: bool) {
         let r = self.button_rect;
         say!(
-            "OPOS-GUI-SHOT {name} cursor={},{} exclude={},{},{},{}{}",
+            "OPOS-GUI-SHOT {name} cursor={},{} exclude={},{},{},{}{}{}",
             self.p.x,
             self.p.y,
             r.x0,
             r.y0,
             r.x1,
             r.y1,
-            if bbox { " bbox" } else { "" }
+            if bbox { " bbox" } else { "" },
+            crate::display::plane_note()
         );
         sys::read_line();
     }

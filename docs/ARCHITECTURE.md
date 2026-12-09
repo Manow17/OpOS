@@ -321,7 +321,9 @@ below 4 GiB.
   with MSI-X. Every active namespace becomes a disk. Transfers use PRP
   lists.
 - **virtio-blk:** modern virtio-pci (1.x) with one split virtqueue and
-  MSI-X.
+  MSI-X. The transport (`drivers/virtio.rs`: capabilities, status,
+  features, split queues) is shared with virtio-gpu (see "Display device
+  and frame clock").
 - **USB mass storage** (Phase 5, piece 10): SCSI over the bulk-only
   transport, described under USB. Its disks appear when the USB thread
   enumerates the device, after boot, and their volumes are mounted then;
@@ -1497,8 +1499,8 @@ and DWM:
   copies them to the framebuffer (write-combining). The copy is needed
   anyway (reading the write-combining framebuffer back would be slow),
   no process maps device memory, the kernel keeps the device (console
-  fallback, panic screen), and the present call is where a GPU's flip or
-  virtio-gpu's flush goes later.
+  fallback, panic screen), and the present call is where virtio-gpu's
+  transfers and flushes go (piece 15) and a GPU's flip will.
 * **System calls of the GUI** are numbered from 0x1000, in their own
   table, and only `win32u.dll` knows the numbers (on Windows, win32u.dll
   holds the `NtUser*` and `NtGdi*` stubs the same way). user32 and gdi32
@@ -1567,23 +1569,108 @@ The kernel keeps the objects; user32 sends the messages.
 
 ### Display device and frame clock
 
-`kernel/src/gui/display.rs` describes the GOP framebuffer the loader found
-(size, stride, pixel masks). A process opens it with `OpOpenDisplay`; with
-the acquire flag it becomes the owner, and only one process can be (a
-second one gets STATUS_SHARING_VIOLATION). While a process owns the
+`kernel/src/gui/display.rs` describes the screen (size, stride, pixel
+masks) and where presented pixels go. It has two back ends, and nothing
+above it can tell which one is in use, except by one capability, the
+cursor plane:
+
+* **The firmware's framebuffer**: the UEFI GOP linear framebuffer the
+  loader found, mapped write-combining.
+* **virtio-gpu in 2D mode** (piece 15): `kernel/src/drivers/virtio_gpu.rs`,
+  on the virtio 1.x PCI transport of `drivers/virtio.rs` (shared with
+  virtio-blk), written from the OASIS virtio specification. The screen is
+  a 2D resource (B8G8R8X8, the framebuffer's BGRX layout) backed by one
+  physically contiguous buffer of kernel memory and set as the scan-out;
+  the kernel writes that buffer as it would a framebuffer (but it is
+  cached memory) and has the device transfer and flush what changed.
+  Commands go on the control queue in batches (a chain of the request and
+  a response buffer each, up to 64 per batch, the last one fenced), and
+  the caller sleeps until the device has given the whole batch back
+  (MSI-X); each response is then checked, and the first error response
+  fails the call with its command, its place in the batch and the code,
+  while the queue stays usable. Cursor commands go on the cursor queue,
+  one at a time.
+
+**Which back end.** The loader's framebuffer is the screen from early
+boot. After PCI enumeration (and before the raw input thread starts, so
+that the cursor starts at the centre of the right screen) the kernel sets
+up every virtio-gpu and moves the screen to the first one if there is no
+firmware framebuffer (QEMU's `virtio-gpu-pci`: the firmware drives it
+through a GOP without a linear framebuffer) or if the framebuffer lies in
+the virtio-gpu's own BARs (`virtio-vga`, the same adapter; the console's
+picture is carried over). A virtio-gpu next to another adapter is set up
+but does not take the screen: the boot display stays (the self-tests drive
+that one). When the virtio-gpu cannot be set up (no MSI-X, features or
+vectors refused, an error response, no contiguous memory for the scan-out)
+the framebuffer stays the screen, or there is no display, as without
+either. A virtio-gpu that stops answering later (a batch not given back
+within 30 s) is reset, which makes it let go of every buffer, and stays
+dead: presents fail with STATUS_IO_DEVICE_ERROR (there is no switch back
+to a framebuffer while the system runs). A command's caller sleeps until
+the queue's interrupt, but looks at the used ring itself after 20 ms
+without one, so a lost interrupt or wake-up costs a command 20 ms rather
+than the 30 s timeout; such waits are counted (`gpu_polled` in the
+`display_present` figures, a warning the first time).
+
+**Mode.** The screen keeps one size from boot: the firmware's mode, or the
+virtio-gpu's preferred mode for its first enabled scan-out (1280x800 in
+QEMU), kept within 640x480 and 3840x2160. The host's display events
+(VIRTIO_GPU_EVENT_DISPLAY, a configuration-change interrupt) are
+acknowledged, the new preferred mode is read and logged, and the screen
+stays as it is: a mode change needs the owner told and its buffers made
+again, which comes with the display settings (piece 14).
+
+**Owner and present.** A process opens the display with `OpOpenDisplay`;
+with the acquire flag it becomes the owner, and only one process can be
+(a second one gets STATUS_SHARING_VIOLATION). While a process owns the
 display the kernel console does not draw (the log still goes to the
 serial port); when the owner's handle closes, also when it crashes, the
 console clears the screen and continues. `OpPresentDisplay` copies up to
-256 rectangles from the owner's buffer (in the display's pixel format)
-to the framebuffer, clipped to the screen.
+256 rectangles from the owner's buffer (in the display's pixel format),
+clipped to the screen, into the framebuffer or the scan-out's backing; on
+virtio-gpu it then sends a TRANSFER_TO_HOST_2D for each rectangle and a
+RESOURCE_FLUSH for each, in one batch, and returns when the device has
+done them, so on both back ends a present has reached the screen when the
+call returns. When an ownership ends the kernel prints its figures
+(OPOS-METRIC `display_present`: presents, average area, time copying and
+time waiting for the device, full-screen presents, cursor plane moves).
 
 The frame clock is a virtual vblank: frame `n` begins at `epoch + n *
 period` (60 Hz, measured on the TSC). `OpWaitForFrame(after)` returns at
 once if frame `after + 1` has begun, else sleeps until it begins, with
 the scheduler's deadline timer; it returns the frame number, its start
 time and how many frames were skipped. Nothing ticks while nobody waits,
-so an idle desktop keeps the CPUs asleep. A GPU's vblank interrupt will
-drive the same counter later.
+so an idle desktop keeps the CPUs asleep. virtio-gpu in 2D mode has no
+vblank, so the same clock paces it; a GPU's vblank interrupt will drive
+the same counter later.
+
+**Cursor plane** (virtio-gpu: `CURSOR_PLANE` in the display's flags). The
+owner gives the pointer's image with `OpSetCursorPlane` (premultiplied
+BGRA up to 64x64, and its hot spot); the kernel turns it into the straight
+alpha of a 64x64 B8G8R8A8 cursor resource and transfers it. From then on
+the kernel moves the hardware cursor itself, as win32k moves a hardware
+pointer without DWM: when the raw input thread publishes a new position
+(or the shape changes between hidden and shown) it wakes the kernel's
+display thread, which sends MOVE_CURSOR on the cursor queue (UPDATE_CURSOR
+to show the image again, or with resource 0 to hide it while the cursor's
+shape is 0). The compositor keeps its cursor layer hidden, so a pointer
+move costs no composing and no present. `OpQueryDisplay(PLANE)` says what
+the device was last told (position, hot spot, the image's hash, commands
+sent, the time from the raw input event to the device having a move),
+after applying the cursor's latest position. The owner's handle going
+hides the plane. On the framebuffer the pointer stays a layer.
+
+**Console and panic screen on virtio-gpu.** The console draws into the
+scan-out's backing as into a framebuffer and records the rows it touched.
+After a print made with interrupts on (not in an interrupt handler or
+under a spin lock) it wakes the display thread, which transfers and
+flushes those rows; while the console shows, the thread also looks every
+quarter of a second for rows printed with interrupts off (once a second
+while a compositor owns the screen, so a missed wake-up cannot leave the
+console unflushed). The rows stay marked while the display is owned:
+`release` marks the whole screen as it gives it back to the console, and
+the thread takes the mark only once ownership has ended. A panic flushes
+the whole screen by polling the control queue (if no other CPU held it).
 
 ### Composition
 
@@ -2101,6 +2188,27 @@ Windows's raw input.
   The figures are OPOS-METRIC lines (they never fail the suite); the
   60 fps exit criterion is read from them on a quiet host, like the other
   performance targets.
+* **Both display back ends** (piece 15). The screenshot scenes run twice:
+  on QEMU's standard VGA (the firmware's framebuffer) and on
+  `virtio-gpu-pci` alone (OpOS's virtio-gpu driver, with the USB devices
+  bound to it), against the same reference images. On virtio-gpu the
+  compositor puts the pointer on the hardware cursor plane, and QEMU's
+  `screendump` leaves the hardware cursor out (its displays draw it
+  themselves), so those screenshots differ from the reference by exactly
+  the cursor. The compositor's shot lines then carry the plane as the
+  kernel last told the device (`plane=x,y,hot x,hot y,image hash`, from
+  `OpQueryDisplay(PLANE)`); the harness checks that the image is the
+  compositor's arrow (the hash of `opos_gfx::cursor::arrow()`) and draws
+  that arrow there with the compositor's own blending (`opos-gfx` is a
+  dependency of the harness), and the result must equal the reference
+  pixel for pixel. The cursor scenes must have a plane on virtio-gpu and
+  none on the VGA. What screenshots cannot show is checked by the kernel's
+  self-tests: QEMU's screendump reads the resource a scan-out shows, so it
+  sees transfers whether or not they were flushed; the self-tests count
+  one transfer and one flush per rectangle. The kernel's self-tests run
+  with a second virtio-gpu next to the VGA (the screen stays on the VGA)
+  and drive its command paths, its error responses and the objects the
+  display is made of (`kernel/src/tests/virtio_gpu.rs`).
 * **user32 and gdi32 against Windows** (windows and messages since
   piece 3; painting, activation and gdi32 since piece 4). Small C
   programs in `win/tests/c` (`wnd*.c`, `msg*.c`, `gdi*.c`) create
