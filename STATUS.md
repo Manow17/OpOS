@@ -381,14 +381,15 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-09, Phase 5 piece 6, text, on top of piece 5; QEMU
-11.1 on Windows 11):
-**all steps passed: 129/129 host tests, 106/106 kernel tests (with 60
-input injections, two USB devices unplugged and plugged in), the shell
-session, the desktop screenshot test (15 scenes equal to their reference
-images, among them three Windows programs' windows: `winpaint`'s before
-and after it moved one over another, that end state also equal to the
-same screen drawn whole; `wininput`'s window dragged, sized, clicked and
+Last run (2026-12-09, Phase 5 piece 6, text, and the input scene's fix,
+rebased on piece 10; QEMU 11.1 on Windows 11):
+**all steps passed: 130/130 host tests, 109/109 kernel tests (with 62
+input injections, two USB devices and the USB disk unplugged and plugged
+in, and every disk test also run on the USB disk), the shell session,
+the desktop screenshot test (15 scenes equal to their reference images,
+among them three Windows programs' windows: `winpaint`'s before and
+after it moved one over another, that end state also equal to the same
+screen drawn whole; `wininput`'s window dragged, sized, clicked and
 typed at; and `wintext`'s window of text; the cursor where the harness's
 model of 84 injected inputs puts it, 8 of them through the USB mouse;
 the damage-limited frame equal to the full redraw, QEMU's PNG equal to
@@ -397,32 +398,33 @@ power-cut recovery (journal clean, fsck clean on the host and in OpOS,
 every synced file complete, registry kept). 324 of the 336 Windows C and
 C++ program builds (86 programs) were compared and all matched Windows,
 the three text programs in all four builds; 12 were not compared because
-the host was in use: `indrag`, `insend` and `wndshow` (four builds each;
-run again on their own, `insend` and `wndshow` were again not compared,
-for the same reason). 0 compiler warnings.** Two earlier full runs of
-this piece each failed once in the GUI test's input scene, which this
-piece does not change: once `input-typed` showed the pad as before the
-click (the program had the click; its repaint had not reached the
-screen), once the input program's output and the compositor's
-`OPOS-INJECT` line were interleaved on the serial port; the GUI test on
-its own passed twice in between. The host was busy (system call round
-trip 513-515 ns). Text: a glyph took 314 µs to rasterize on average
-(752 glyphs of Op Sans at 8 sizes; Windows natively ~33 µs), a
-44-character TextOut with its glyphs cached 73.7 µs and
-GetTextExtentPoint32 of it 9.4 µs (Windows natively 6.8 and 0.17 µs).
-Messages (`w32msg.exe`) took 214 ns within a thread, 34.0 µs to another
-thread and 4.1 µs for a PostMessage and the PeekMessage that takes it.
-The compositor composed `winpaint`'s three windows in 0.58 ms per frame
-on average (at most 0.69 ms; 129 frames, no tick missed) and the whole
-screen with them in 3.0 ms; its own animation ran at 60.0 fps with no
-tick missed, composing in 3.2 ms on average and presenting in 0.25 ms; a
-whole 1280x800 frame of six layers took 18.1 / 1.4 ms; input to present
-108 µs on average (median 105, at most 180); a drag's move reached the
-screen in 8.7 ms on average; the frame clock woke 1.3 ms late on
-average; USB: five devices configured 245 ms after the controller
-started; OpFS wrote 31-38 and read 32-39 MiB/s, disk reads 655/1334/1271
-MiB/s (NVMe, virtio-blk, SATA), boot 1959 ms, install 1643 ms, boot from
-disk 1497 ms, the 336 C builds 120.9 s in OpOS.
+the host's desktop was in use (`indrag`, `insend` and `wndshow`, four
+builds each; run again on their own, they were again not compared, for
+the same reason). 0 compiler warnings.** Before the input scene's fix,
+two of three full runs of this piece had each failed once there (the
+pad shown as before the click; the input program's output and an
+`OPOS-INJECT` line cut into each other on the console); with it,
+`cargo xtask guitest` passed 4 times in a row and then the full run.
+The host was busy (system call round trip 514-515 ns). Text: a glyph
+took 313 µs to rasterize on average (752 glyphs of Op Sans at 8 sizes;
+Windows natively ~33 µs), a 44-character TextOut with its glyphs cached
+73.1 µs and GetTextExtentPoint32 of it 9.8 µs (Windows natively 6.8 and
+0.17 µs). The USB disk ran 18,023 bulk-only commands with two reset
+recoveries (both on purpose) and wrote 4 MiB at 594 MiB/s and read them
+at 1012 MiB/s (the other disks 489-794 and 872-1843); a read in progress
+failed 1 ms after the unplug and the disk was back 30 ms after the plug.
+Messages (`w32msg.exe`) took 213 ns within a thread, 33.5 µs to another
+thread and 4.4 µs for a PostMessage and the PeekMessage that takes it.
+The compositor composed `winpaint`'s three windows in 0.63 ms per frame
+on average (at most 0.82 ms; 131 frames, no tick missed) and the whole
+screen with them in 4.9 ms; its own animation ran at 60.0 fps with no
+tick missed, composing in 3.2 ms on average and presenting in 0.24 ms; a
+whole 1280x800 frame of six layers took 13.3 / 2.2 ms; input to present
+100 µs on average (median 94, at most 190); a drag's move reached the
+screen in 8.1 ms on average; the frame clock woke 1.4 ms late on
+average; USB: six devices configured 258 ms after the controller
+started; OpFS wrote 30-37 and read 30-37 MiB/s, boot 1983 ms, install
+1658 ms, boot from disk 1505 ms, the 336 C builds 121.9 s in OpOS.
 
 ### Review of Phase 4
 

@@ -11,9 +11,14 @@
    and digits each in a colour of their own: text comes with fonts) and a
    band along the right and bottom edges, which shows the size.
 
-   It sets the named event "OpGuiInputPainted" once its window is drawn. */
+   It sets the named event "OpGuiInputPainted" once its window is drawn.
+
+   Each line goes out in one write: the compositor writes its own lines
+   to the same console (the harness reads both), and a line written in
+   pieces could be cut by one of them. */
 // libs: user32 gdi32
 #include <windows.h>
+#include <stdarg.h>
 #include <stdio.h>
 
 static HWND w;
@@ -48,11 +53,31 @@ static void paint(HWND h, HDC dc)
     fill(dc, 0, c.bottom - 6, c.right, c.bottom, RGB(0x8E, 0x5C, 0xC8));
 }
 
+/* printf to standard output as one WriteFile ("\n" as "\r\n"). */
+static void say(const char *fmt, ...)
+{
+    char b[256];
+    va_list a;
+    va_start(a, fmt);
+    int n = vsnprintf(b, sizeof b - 1, fmt, a);
+    va_end(a);
+    if (n < 0)
+        return;
+    if (n > (int)sizeof b - 2)
+        n = (int)sizeof b - 2;
+    if (n > 0 && b[n - 1] == '\n') {
+        b[n - 1] = '\r';
+        b[n++] = '\n';
+    }
+    DWORD done;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), b, (DWORD)n, &done, NULL);
+}
+
 static void rect(const char *what)
 {
     RECT r;
     GetWindowRect(w, &r);
-    printf("wininput: %s %ld %ld %ld %ld\n", what, r.left, r.top, r.right, r.bottom);
+    say("wininput: %s %ld %ld %ld %ld\n", what, r.left, r.top, r.right, r.bottom);
 }
 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -67,7 +92,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONDOWN: {
         POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)};
-        printf("wininput: WM_LBUTTONDOWN %ld %ld\n", p.x, p.y);
+        say("wininput: WM_LBUTTONDOWN %ld %ld\n", p.x, p.y);
         if (PtInRect(&pad, p)) {
             clicks++;
             InvalidateRect(h, &pad, FALSE);
@@ -75,17 +100,17 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_ENTERSIZEMOVE:
-        printf("wininput: WM_ENTERSIZEMOVE\n");
+        say("wininput: WM_ENTERSIZEMOVE\n");
         break;
     case WM_EXITSIZEMOVE:
         rect("WM_EXITSIZEMOVE");
         break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
-        printf("wininput: %s %02x\n", m == WM_KEYDOWN ? "WM_KEYDOWN" : "WM_SYSKEYDOWN", (unsigned)wp);
+        say("wininput: %s %02x\n", m == WM_KEYDOWN ? "WM_KEYDOWN" : "WM_SYSKEYDOWN", (unsigned)wp);
         break;
     case WM_CHAR:
-        printf("wininput: WM_CHAR %c\n", (char)wp);
+        say("wininput: WM_CHAR %c\n", (char)wp);
         if (ntyped < (int)sizeof typed) {
             RECT r = {20 + ntyped * 18, 120, 34 + ntyped * 18, 134};
             typed[ntyped++] = (char)wp;
@@ -93,10 +118,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_SYSCOMMAND:
-        printf("wininput: WM_SYSCOMMAND %04x\n", (unsigned)(wp & 0xFFF0));
+        say("wininput: WM_SYSCOMMAND %04x\n", (unsigned)(wp & 0xFFF0));
         break;
     case WM_CLOSE:
-        printf("wininput: WM_CLOSE\n");
+        say("wininput: WM_CLOSE\n");
         break;
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -107,7 +132,6 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 int main(void)
 {
-    setvbuf(stdout, NULL, _IONBF, 0);
     HANDLE painted = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, L"OpGuiInputPainted");
     WNDCLASSW c = {0};
     c.style = CS_HREDRAW | CS_VREDRAW;
@@ -128,6 +152,6 @@ int main(void)
         DispatchMessageW(&m);
         GdiFlush();
     }
-    printf("wininput: typed %.*s\n", ntyped, typed);
+    say("wininput: typed %.*s\n", ntyped, typed);
     return 0;
 }

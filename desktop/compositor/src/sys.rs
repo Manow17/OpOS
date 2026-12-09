@@ -63,12 +63,22 @@ impl fmt::Write for Out {
     }
 }
 
+/// Writes a line to standard output in one write: other programs write
+/// to the same console (the test harness reads both), and a line written
+/// in pieces could be cut by one of theirs.
+pub fn say_line(args: fmt::Arguments) {
+    use fmt::Write as _;
+    let mut s = alloc::string::String::new();
+    let _ = s.write_fmt(args);
+    s.push('\n');
+    let _ = Out.write_str(&s);
+}
+
 #[macro_export]
 macro_rules! say {
-    ($($t:tt)*) => {{
-        use core::fmt::Write as _;
-        let _ = writeln!($crate::sys::Out, $($t)*);
-    }};
+    ($($t:tt)*) => {
+        $crate::sys::say_line(format_args!($($t)*))
+    };
 }
 
 /// Reads standard input up to the end of a line (or of the input).

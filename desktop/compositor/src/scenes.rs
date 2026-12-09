@@ -776,6 +776,15 @@ impl Driven<'_> {
         self.win.first_rect().unwrap_or([0; 4])
     }
 
+    /// The pixel at (x, y) of the last frame (0 off the screen).
+    fn pixel(&self, x: i32, y: i32) -> u32 {
+        let (w, h) = (self.d.width() as i32, self.d.height() as i32);
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return 0;
+        }
+        self.d.back[(y * w + x) as usize]
+    }
+
     /// Moves the cursor to (x, y) with relative moves of at most 200
     /// pixels each way (QEMU's PS/2 mouse sends a few packets per event
     /// and keeps the rest of a longer move for the next one).
@@ -872,6 +881,10 @@ pub fn input_scene(d: &mut Display, program: &str) -> u32 {
     shot("input-sized");
     // A click on the pad (client 60, 60), then keys.
     let r2 = r.rect();
+    // A point of the pad away from the cursor, whose colour the click
+    // changes.
+    let (px, py) = (r2[0] + 8 + 110, r2[1] + 31 + 30);
+    let before = r.pixel(px, py);
     r.move_to(r2[0] + 8 + 60, r2[1] + 31 + 60);
     // (Down and up in one injection would reach the PS/2 mouse as one
     // packet with the button up.)
@@ -879,6 +892,9 @@ pub fn input_scene(d: &mut Display, program: &str) -> u32 {
     r.until("the left button did not go down", |s| s.c.buttons == abi::BUTTON_LEFT);
     say!("OPOS-INJECT btn:left:up");
     r.until("the left button did not go up", |s| s.c.buttons == 0);
+    // Until the program's repaint after the click is on the screen (on a
+    // busy host it can take longer than a quiet spell), then quiet.
+    r.until("the click's repaint did not reach the screen", |s| s.pixel(px, py) != before);
     r.quiet();
     let keys = r.c.keys;
     say!("OPOS-INJECT key:shift:down key:h key:shift:up type:ello1");

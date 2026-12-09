@@ -1907,7 +1907,12 @@ Windows's raw input.
   the compositor checks the window's rectangle after each step and
   measures how long a drag's move takes to reach the screen
   (`gui_drag_latency`), and the harness checks the program's log of the
-  messages it got. The `text` scene runs
+  messages it got. Before the keys, the compositor waits until the
+  click's repaint shows on its frame (a busy host can take longer than
+  the quiet spell it waits for after other steps); the program and the
+  compositor write each line of output in one write, so the harness
+  never reads two lines cut into each other on the shared console. The
+  `text` scene runs
   `desktop/tests/programs/wintext.c`, a window of text at several sizes
   and weights, italic, underlined, in Op Mono, in mapped Windows fonts,
   opaque and transparent, and laid out by DrawText; before it draws, the
