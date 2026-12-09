@@ -1907,35 +1907,138 @@ Windows's raw input.
   the compositor checks the window's rectangle after each step and
   measures how long a drag's move takes to reach the screen
   (`gui_drag_latency`), and the harness checks the program's log of the
-  messages it got.
+  messages it got. The `text` scene runs
+  `desktop/tests/programs/wintext.c`, a window of text at several sizes
+  and weights, italic, underlined, in Op Mono, in mapped Windows fonts,
+  opaque and transparent, and laid out by DrawText; before it draws, the
+  program times rasterization and TextOut into a memory DC
+  (OPOS-METRIC `text_glyphs`, `text_textout`).
+* **Text against Windows** (piece 6). `textmetrics.c`, `textout.c` and
+  `drawtext.c` load OpOS's own font files privately on both systems
+  (`AddFontResourceEx` with FR_PRIVATE; the harness puts the files next
+  to the programs), so both draw with the same fonts, and print what
+  does not depend on how the glyphs are shaped: metrics, widths and ABC
+  widths, the face chosen for each name, weight and size, return values,
+  where text goes for each alignment and option, which rows the
+  underline, strikeout and opaque rectangles fill, clipping, the current
+  position, and DrawText's lines (each line's rectangle of ink, its
+  breaks, ellipses, the modified string). The glyphs' own pixels are not
+  compared (Windows's rasterizer and hinting differ); the `text` scene
+  shows them.
 
-### Fonts and text (planned, piece 6)
+### Fonts and text (piece 6 built)
 
-OpOS draws text with fonts of its own and code of its own:
+```
+ program: CreateFont (a LOGFONT) ──► TextOut / ExtTextOut / DrawText
+            ▼
+ gdi32: realize: LOGFONT ──► face (name, substitutes, weight, italic)
+            at a size, with Windows's metrics ──► advances, alignment
+            ▼
+ glyph cache (per process) ──miss──► opos-font: TrueType reader ──►
+            grid fitting ──► exact-area rasterizer ──► coverage
+            ▼
+ coverage blended in the text colour into the DC's pixels (clipped)
+```
 
-* **Op Sans** (regular and bold) for the interface and **Op Mono** for the
-  Terminal, covering Latin-1 and common punctuation at first. Their
-  glyphs are designed for this project: each glyph is described as
-  strokes (lines and arcs with a pen width) by a generator in the
-  repository, which turns them into outlines and writes a standard
-  TrueType file. The kernel console keeps its 5x8 bitmap font.
-* A **TrueType reader and rasterizer** written from the public OpenType
-  specification: quadratic outlines, exact coverage per pixel
-  (anti-aliasing by area, not by samples), alignment of the x-height,
-  cap height and stems to the pixel grid computed by the rasterizer
-  itself. There is no bytecode hinting interpreter.
-* Programs that ask for Windows fonts by name (Segoe UI, Tahoma, MS Shell
-  Dlg, Arial, Times New Roman, Courier New, Consolas, ...) get Op Sans or
-  Op Mono through a substitution table, as Windows's `FontSubstitutes`
-  key does; fonts that programs bring along or install
-  (`AddFontResource`) are drawn with them through the same rasterizer.
+OpOS draws text with fonts of its own and code of its own; no Microsoft
+font and no other third-party font or code is used.
 
-Why this is allowed: no Microsoft font and no other third-party font or
-code is shipped; the glyph designs and every line of the reader and
-rasterizer are written for OpOS; and the TrueType format is a public
-specification, which OpOS reads as it reads PE files. (The patents on
-TrueType's bytecode hinting have expired, but OpOS does not use it
-anyway.)
+* **Op Sans** (regular and bold) and **Op Mono** (`desktop/fonts`, about
+  18 KB each): 231 glyphs for 220 characters, ASCII, Latin-1 and the
+  rest of Windows-1252 (curly quotes, dashes, the ellipsis, €, ™, Œ, Š,
+  Ž, ...). Their glyphs are designed for this project in
+  `desktop/fontgen/src/glyphs.rs`: each glyph is strokes (stems, bars,
+  slanted strokes, elliptical arcs) on a skeleton with the font's stroke
+  weights; regular and bold share their skeletons, Op Mono fits the same
+  designs into one advance width with slab serifs on the narrow letters,
+  and accented letters are composites of their base and an accent. The
+  generator turns the strokes into quadratic contours and writes standard
+  TrueType files (head, hhea, maxp, OS/2, hmtx, cmap, loca, glyf, name,
+  post, gasp); the files are committed, and a host test checks that the
+  generator still writes the same bytes. Strokes overlap; the non-zero
+  fill makes the overlaps ink. The kernel console keeps its 5x8 bitmap
+  font.
+* **opos-font** (`desktop/font`, no_std, tested on the host), written
+  from the OpenType specification:
+  * `ttf.rs` reads the tables (cmap formats 0, 4, 6 and 12, simple and
+    composite glyphs). Every read is bounds-checked: a damaged or hostile
+    file (fonts come from programs too) gives an error or an empty glyph,
+    never a panic. CFF outlines and collections are refused.
+  * `raster.rs` computes the exact area of each pixel that an outline
+    covers (curves flattened to lines first), not samples: each pixel row
+    is cut into bands where no edges cross, the non-zero winding picks
+    the edges that bound the filled region, and each edge's piece adds a
+    closed-form integral to the columns it crosses. Overlapping contours
+    fill as their union with exact edges at the joins. The host tests
+    compare it with areas computed independently (polygons clipped to
+    each pixel) for random polygons, rectangles, holes, overlaps and
+    self-crossing contours.
+  * `hint.rs` fits outlines to the pixel grid with what it measures in
+    the outlines, with no bytecode: the font's zones (baseline, x-height,
+    cap height, ascender, descender and their overshoots) go to whole
+    pixels, stems get a whole number of pixels with their edges on pixel
+    boundaries, and the rest follows by interpolation. Advances are not
+    changed.
+  * `glyph.rs`: a face at a size, with synthetic bold (the outline's
+    union with itself one pixel to the right) and italic (a shear) and
+    bi-level rendering.
+* **Font mapping** (`win/gdi32/src/font.rs`). gdi32 knows OpOS's three
+  fonts (built into the DLL) and the fonts programs add
+  (`AddFontResource`, `AddFontResourceEx`, `AddFontMemResourceEx`, all for
+  the calling process only; removed again with the Remove calls). A
+  LOGFONT names a face; names of Windows fonts map to Op Sans (Segoe UI,
+  Tahoma, MS Shell Dlg, MS Sans Serif, Arial, Verdana, Times New Roman,
+  ...) or Op Mono (Courier New, Consolas, Lucida Console, Cascadia,
+  Fixedsys, ...), as Windows's `FontSubstitutes` key does; an unknown name
+  or none goes by the pitch and family asked for. Within a family the face
+  is the closest one no more than 88 heavier than the weight asked for,
+  else the lightest; a face of weight 500 or less that is more than 150
+  lighter than asked for is emboldened (weight 551 to 611 on Op Sans: the
+  regular face, emboldened; 612 and over: the bold one). Italic without an
+  italic face is a shear of 0.338.
+* **Metrics** follow what Windows reports for the same font files, loaded
+  privately on Windows and measured: sizes are 16.16 fixed-point scales
+  (the character height over the em for negative heights, the cell over
+  winAscent + winDescent for positive ones, |lfWidth| over the average
+  width), every metric is its font-unit value scaled and rounded, and
+  outlines are drawn at the whole number of pixels per em. ABC widths come
+  from the outline's control box at that size; synthetic bold adds a pixel
+  to each advance. `GetTextMetrics`, `GetTextExtentPoint32`,
+  `GetTextExtentExPoint`, `GetCharWidth32`, `GetCharABCWidths`,
+  `GetGlyphIndices`, `GetTextFace` and `GetFontData` answer as Windows
+  does, in their W, A and glyph-index forms.
+* **Drawing** (`win/gdi32/src/text.rs`). `ExtTextOut` places the text by
+  the DC's alignment (left, right, centre; top, baseline, bottom; the
+  current position), adds the character extra and `SetTextJustification`'s
+  extra to the break characters, takes caller advances (and vertical ones
+  with ETO_PDY), fills the opaque rectangle and the text's cell, clips to
+  a rectangle, draws underline and strikeout, and blends each glyph's
+  coverage in the text colour into the DC's pixels (32-bit DIBs directly,
+  other formats through their colour conversion; bi-level for
+  NONANTIALIASED_QUALITY and on palette formats). `TextOut` is ExtTextOut
+  with no rectangle; the A forms convert from the ANSI code page.
+* **The glyph cache** holds each process's rasterized glyphs by
+  (realized font, glyph), up to 4 MiB (then it starts again); the last 48
+  realized fonts stay ready.
+* **DrawText** (`win/user32/src/text.rs`, over gdi32's exports, as on
+  Windows) measures with GetTextExtentExPoint and draws with ExtTextOut:
+  lines at CR, LF and their pairs, word breaks at spaces and tabs (a word
+  too long stays whole, or is cut with DT_EDITCONTROL), tabs (DT_TABSTOP,
+  DRAWTEXTPARAMS's iTabLength), the alignments (DT_CENTER and DT_RIGHT
+  drop a line's trailing spaces), DT_VCENTER and DT_BOTTOM on a single
+  line, the `&` prefix (underlined, DT_NOPREFIX, DT_HIDEPREFIX,
+  DT_PREFIXONLY), the three ellipses (end, word, path) and
+  DT_MODIFYSTRING, DT_CALCRECT, clipping (DT_NOCLIP), margins, and the
+  return value (the height drawn, which ends with the first line that
+  reaches past a clipped rectangle's bottom).
+
+Left out: kerning and other OpenType layout (GPOS, GSUB), font fallback
+for characters a font lacks (they get its missing glyph),
+`GetOutlineTextMetrics`, `GetGlyphOutline`, `EnumFontFamilies`, vertical fonts and escapement
+(lfEscapement and lfOrientation are kept but text is drawn level),
+ClearType's coloured sub-pixel coverage, DrawText's handling of other
+control characters (drawn as the font's glyphs), DT_EDITCONTROL's hiding
+of a partly visible last line, and right-to-left reading.
 
 ## Testing
 
@@ -1956,6 +2059,11 @@ anyway.)
   scalar code bit for bit, regions against a pixel model, the coverage of
   rounded corners, and random scene edits for which damage-limited
   composition must equal a full redraw and a reference renderer.
+- the font tests (`opos-font`, `opos-fontgen`): the rasterizer's coverage
+  of each pixel against exact areas computed another way (polygons
+  clipped to the pixel) for random polygons, holes, overlapping and
+  self-crossing contours and curves; the committed fonts must be the
+  generator's output byte for byte, and the reader must read them.
 
 `cargo test --release -p opos-rtl` (not part of `cargo xtask test`) runs
 the Windows layer's algorithm tests on the host, many of them differential

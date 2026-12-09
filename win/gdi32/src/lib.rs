@@ -10,6 +10,10 @@
 //!   framed, pixels.
 //! * [`blit`]: bitmaps and DIB sections, BitBlt and friends, DIB
 //!   conversion.
+//! * [`font`]: the faces (OpOS's own fonts, built in, and added ones),
+//!   font mapping, realized fonts and their metrics, the glyph cache.
+//! * [`text`]: TextOut and ExtTextOut, text extents and widths, font
+//!   queries, AddFontResource.
 //!
 //! All objects live in one handle table behind one lock ([`state`]).
 //! Drawing into a window surface records the changed rectangles; they go
@@ -23,9 +27,11 @@ extern crate alloc;
 pub mod blit;
 pub mod dc;
 pub mod draw;
+pub mod font;
 pub mod obj;
 pub mod state;
 pub mod sys;
+pub mod text;
 
 use opos_dllmem as _;
 use opos_dllrt as _;

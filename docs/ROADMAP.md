@@ -300,6 +300,31 @@ tests of Phase 4 are.
    *Exit:* host tests of the rasterizer's coverage against exact areas;
    screenshots of text; C programs for the parts that do not depend on
    the font's shapes (return values, alignment rules, clipping).
+   *(done)* Op Sans (regular and bold) and Op Mono, 231 glyphs each
+   (ASCII, Latin-1 and the rest of Windows-1252), designed as strokes and
+   written as TrueType files by OpOS's generator (`desktop/fontgen`;
+   18.1-18.3 KB per font). `opos-font` (`desktop/font`, no_std) reads
+   TrueType, fits outlines to the pixel grid by the zones and stems it
+   finds in them (no bytecode) and computes each pixel's exact covered
+   area, which host tests check against areas computed another way.
+   gdi32 maps LOGFONTs (Windows's font names to Op Sans and Op Mono,
+   weights, synthetic bold and italic) with the metrics Windows reports
+   for the same font files, keeps a glyph cache per process, and draws
+   and measures text: `TextOut`, `ExtTextOut` (alignments, the current
+   position, opaque and clipped rectangles, caller advances, character
+   extra, justification, underline, strikeout), the `GetTextExtent`,
+   `GetCharWidth`, `GetCharABCWidths` and `GetTextMetrics` families,
+   `GetFontData`, `AddFontResource(Ex)` and `AddFontMemResourceEx`;
+   user32 has `DrawText(Ex)`. Three C programs (`textmetrics`,
+   `textout`, `drawtext`) load OpOS's font files privately on both
+   systems and match Windows in all four builds; the GUI test's `text`
+   scene shows a window of text. Under TCG a glyph takes ~0.32 ms to
+   rasterize and a 44-character TextOut with cached glyphs ~74 µs.
+   Left out: kerning and OpenType layout, font fallback,
+   `GetOutlineTextMetrics`, `GetGlyphOutline`, font enumeration,
+   escapement, ClearType, DrawText's other control characters and
+   right-to-left reading. Captions still have no text (piece 7 draws
+   them).
 7. **Theme, decorations and animations.** The dark glass theme: window
    frames, title bars and caption buttons drawn by the compositor,
    rounded corners, soft shadows, backdrop blur behind glass layers,

@@ -621,7 +621,8 @@ pub unsafe extern "system" fn GetSystemPaletteEntries(_dc: usize, start: u32, n:
 }
 
 // -------------------------------------------------------------- fonts ----
-// Font objects hold their LOGFONT; text comes with piece 6.
+// Font objects hold their LOGFONT; `font` realizes them when text is
+// drawn or measured.
 
 /// # Safety
 /// `lf` points at a LOGFONTW.

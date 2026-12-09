@@ -523,6 +523,10 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         println!("    built {} helpers ({})", helpers.len(), helpers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
     }
     files.extend(helpers);
+    // OpOS's fonts, which the text tests load privately on both sides.
+    for f in ["OpSans-Regular.ttf", "OpSans-Bold.ttf", "OpMono-Regular.ttf"] {
+        files.push((f.into(), crate::read(&crate::root().join("desktop").join("fonts").join(f))?));
+    }
     // Standard input for the runner to give each build: `<program>.in` (a
     // file) or `<program>.pipe` (written into a pipe).
     for p in &progs {

@@ -1,5 +1,5 @@
-//! What gdi32 calls: ntdll (heap, locks), kernel32 (memory, last error)
-//! and win32u (the desktop's size, surface damage).
+//! What gdi32 calls: ntdll (heap, locks), kernel32 (memory, last error,
+//! files, code pages) and win32u (the desktop's size, surface damage).
 
 #[repr(C)]
 pub struct CriticalSection(pub [usize; 5]);
@@ -20,6 +20,12 @@ unsafe extern "system" {
     fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32;
     fn MapViewOfFile(h: usize, access: u32, high: u32, low: u32, size: usize) -> usize;
     fn UnmapViewOfFile(base: usize) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, template: usize) -> usize;
+    fn GetFileSizeEx(h: usize, size: *mut i64) -> i32;
+    fn ReadFile(h: usize, buf: *mut u8, len: u32, read: *mut u32, ov: usize) -> i32;
+    fn CloseHandle(h: usize) -> i32;
+    fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, len: i32, dst: *mut u16, size: i32) -> i32;
+    fn WideCharToMultiByte(cp: u32, flags: u32, src: *const u16, len: i32, dst: *mut u8, size: i32, def: *const u8, used: *mut i32) -> i32;
 }
 
 #[link(name = "win32u", kind = "raw-dylib")]
@@ -73,4 +79,52 @@ pub fn screen_size() -> (i32, i32) {
 pub fn damage(hwnd: usize, rects: &[[i32; 4]]) {
     // SAFETY: `rects` holds `len` rectangles of four i32s.
     unsafe { NtUserSurfaceDamage(hwnd, rects.as_ptr() as usize, rects.len()) };
+}
+
+/// A whole file's bytes (None, with the last error set, if it cannot be
+/// read). `name` is NUL-terminated.
+pub fn read_file(name: &[u16]) -> Option<alloc::vec::Vec<u8>> {
+    // SAFETY: plain calls; GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING.
+    unsafe {
+        let h = CreateFileW(name.as_ptr(), 0x8000_0000, 1, 0, 3, 0, 0);
+        if h == usize::MAX {
+            return None;
+        }
+        let mut size = 0i64;
+        let mut out = None;
+        if GetFileSizeEx(h, &mut size) != 0 && (0..=64 << 20).contains(&size) {
+            let mut v = alloc::vec![0u8; size as usize];
+            let mut got = 0u32;
+            if ReadFile(h, v.as_mut_ptr(), size as u32, &mut got, 0) != 0 && got as i64 == size {
+                out = Some(v);
+            }
+        }
+        CloseHandle(h);
+        out
+    }
+}
+
+/// ANSI code page bytes to UTF-16 (one character per byte in the
+/// single-byte code pages OpOS uses).
+pub fn to_wide(b: &[u8]) -> alloc::vec::Vec<u16> {
+    if b.is_empty() {
+        return alloc::vec::Vec::new();
+    }
+    let mut v = alloc::vec![0u16; b.len()];
+    // SAFETY: buffers of the lengths given.
+    let n = unsafe { MultiByteToWideChar(0, 0, b.as_ptr(), b.len() as i32, v.as_mut_ptr(), v.len() as i32) };
+    v.truncate(n.max(0) as usize);
+    v
+}
+
+/// UTF-16 to the ANSI code page.
+pub fn to_ansi(w: &[u16]) -> alloc::vec::Vec<u8> {
+    if w.is_empty() {
+        return alloc::vec::Vec::new();
+    }
+    let mut v = alloc::vec![0u8; w.len() * 2];
+    // SAFETY: buffers of the lengths given.
+    let n = unsafe { WideCharToMultiByte(0, 0, w.as_ptr(), w.len() as i32, v.as_mut_ptr(), v.len() as i32, core::ptr::null(), core::ptr::null_mut()) };
+    v.truncate(n.max(0) as usize);
+    v
 }

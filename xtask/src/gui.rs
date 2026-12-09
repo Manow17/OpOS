@@ -39,7 +39,11 @@
 //!   and types "Hello1" (`input-typed`), and closes it with Alt+F4. The
 //!   program prints the messages that tell what happened; the harness
 //!   checks those lines against what the input must have done.
-//!   Without a toolchain the windows and input scenes are skipped.
+//! * The `text` scene is a third program's window of text
+//!   (`desktop/tests/programs/wintext.c`): OpOS's fonts drawn through
+//!   gdi32 and user32. The program also times glyph rasterization and
+//!   TextOut (OPOS-METRIC text_glyphs, text_textout).
+//!   Without a toolchain the windows, input and text scenes are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 
@@ -71,11 +75,15 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     let src = crate::root().join("desktop/tests/programs");
     let program = ctests::build_program(&src, "winpaint", &out.join("programs"))?;
     let input = ctests::build_program(&src, "wininput", &out.join("programs"))?;
+    let text = ctests::build_program(&src, "wintext", &out.join("programs"))?;
     let mut disks = Vec::new();
-    let programs = program.as_ref().zip(input.as_ref()).map(|(p, i)| (p.0.clone(), i.0.clone()));
-    if let (Some(p), Some(i)) = (&program, &input) {
+    let programs = match (&program, &input, &text) {
+        (Some(p), Some(i), Some(t)) => Some((p.0.clone(), i.0.clone(), t.0.clone())),
+        _ => None,
+    };
+    if let (Some(p), Some(i), Some(t)) = (&program, &input, &text) {
         let image = dir.join("gui-nvme.img");
-        ctests::make_disk(&image, &[p.clone(), i.clone()])?;
+        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone()])?;
         disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
@@ -95,7 +103,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     })?;
     cmd.args(qemu::usb_args());
     let mut s = Session::start(cmd, None, false)?;
-    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref().map(|(p, i)| (p.as_str(), i.as_str())));
+    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref().map(|(p, i, t)| (p.as_str(), i.as_str(), t.as_str())));
     let (lines, stderr) = s.finish();
     let log = dir.join("gui-serial.log");
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
@@ -247,21 +255,21 @@ fn compare(img: &Rgb, name: &str, golden: &Path, out: &Path) -> Result<(), Strin
     ))
 }
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<(&str, &str)>) -> Result<String, String> {
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<(&str, &str, &str)>) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
     let mut scenes: Vec<&str> = SCENES.to_vec();
     match program {
-        Some((p, i)) => {
+        Some((p, i, t)) => {
             let letter = s
                 .lines
                 .iter()
                 .find(|l| l.contains("\"OPOS-CTEST\""))
                 .and_then(|l| l.split_whitespace().next().map(String::from))
                 .ok_or("the windows scene's disk was not mounted")?;
-            s.send_serial(&format!("run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i}\n"))?;
-            scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed"]);
+            s.send_serial(&format!("run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t}\n"))?;
+            scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -391,7 +399,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         format!(
             "gui: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it; the console takes the screen back",
             scenes.len() - 1,
-            if program.is_some() { " (with two Windows programs' windows; the input program got the drag, the size, the click, the keys and Alt+F4 as it must)" } else { "" }
+            if program.is_some() { " (with three Windows programs' windows, one of them text; the input program got the drag, the size, the click, the keys and Alt+F4 as it must)" } else { "" }
         )
     })
 }

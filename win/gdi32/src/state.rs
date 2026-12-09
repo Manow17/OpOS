@@ -170,6 +170,9 @@ pub struct Attrs {
     pub brush_org: (i32, i32),
     pub text_align: u32,
     pub char_extra: i32,
+    /// SetTextJustification: extra pixels and the break characters they
+    /// go to.
+    pub just: (i32, i32),
     pub arc_direction: i32,
     pub layout: u32,
     pub relabs: i32,
@@ -200,6 +203,7 @@ impl Attrs {
             brush_org: (0, 0),
             text_align: 0,
             char_extra: 0,
+            just: (0, 0),
             arc_direction: 1,
             layout: 0,
             relabs: 1,
@@ -335,6 +339,8 @@ pub struct Gdi {
     pub screen: (i32, i32),
     /// Window DCs with unreported damage.
     pub dirty_dcs: Vec<u32>,
+    /// The fonts (made at first use).
+    pub fonts: Option<crate::font::Fonts>,
 }
 
 pub const STOCK_FLAG: u32 = 0x0080_0000;
@@ -390,6 +396,11 @@ impl Gdi {
 
     pub fn slot_mut(&mut self, h: usize) -> Option<&mut Slot> {
         self.slot_index(h).map(move |i| &mut self.slots[i])
+    }
+
+    /// The font table.
+    pub fn fonts(&mut self) -> &mut crate::font::Fonts {
+        self.fonts.get_or_insert_with(crate::font::Fonts::new)
     }
 
     /// Takes an object out of the table (its handle becomes invalid).
@@ -505,7 +516,7 @@ pub fn init() {
     unsafe {
         sys::RtlInitializeCriticalSection(GLOBAL.cs.get());
         let mut g =
-            Gdi { slots: Vec::new(), free: Vec::new(), stock: [0; 20], default_bitmap: 0, screen: sys::screen_size(), dirty_dcs: Vec::new() };
+            Gdi { slots: Vec::new(), free: Vec::new(), stock: [0; 20], default_bitmap: 0, screen: sys::screen_size(), dirty_dcs: Vec::new(), fonts: None };
         // Slot 0 is never used, so no handle is 0.
         g.slots.push(Slot { uniq: 0, stock: true, selected: 0, obj: None });
         let mut st = [0u32; 20];

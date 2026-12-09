@@ -25,10 +25,11 @@
 //!   something other than the background (`exclude=`) and whether the
 //!   cursor must be the only other thing on the screen (`bbox`).
 //!
-//! With programs (`opcomp test painter input`), the windows scene
-//! (`windows`, `windows-moved`) and the input scene (`input-start`,
-//! `input-moved`, `input-sized`, `input-typed`) follow; see
-//! [`windows_scene`] and [`input_scene`].
+//! With programs (`opcomp test painter input text`), the windows scene
+//! (`windows`, `windows-moved`), the input scene (`input-start`,
+//! `input-moved`, `input-sized`, `input-typed`) and the text scene
+//! (`text`) follow; see [`windows_scene`], [`input_scene`] and
+//! [`text_scene`].
 //!
 //! After the shots the compositor checks wheel turns, then measures
 //! input-to-present latency over 30 injected moves (from the driver's
@@ -184,12 +185,13 @@ fn shot(name: &str) {
     sys::read_line();
 }
 
-/// `opcomp test [painter [input]]`: the screenshot scenes and the
-/// frame-time test; with programs, the windows scene and the input scene
-/// after them.
+/// `opcomp test [painter [input [text]]]`: the screenshot scenes and the
+/// frame-time test; with programs, the windows scene, the input scene and
+/// the text scene after them.
 pub fn run_tests(programs: &str) -> u32 {
     let mut programs = programs.split_whitespace();
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
+    let text = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -234,6 +236,9 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !input.is_empty() {
         failures += input_scene(&mut d, input);
+    }
+    if !text.is_empty() {
+        failures += text_scene(&mut d, text);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures
@@ -918,4 +923,80 @@ pub fn input_scene(d: &mut Display, program: &str) -> u32 {
     );
     r.win.clear(&mut r.s);
     r.failures
+}
+
+/// The text scene: a Windows program's window of text (`program`, a
+/// command line; desktop/tests/programs/wintext.c), shown once the
+/// program has drawn it and the scene has stopped changing (`OPOS-GUI-SHOT
+/// text`). The program measures its text drawing itself (OPOS-METRIC
+/// text_glyphs and text_textout); it sets `OpGuiTextPainted` when its
+/// window is drawn and closes it at `OpGuiTextClose`.
+pub fn text_scene(d: &mut Display, program: &str) -> u32 {
+    let (w, h) = (d.width(), d.height());
+    let mut s = Scene::new(w, h, DESK);
+    let mut win = Windows::new(d.handle);
+    let painted = sys::named_event("OpGuiTextPainted");
+    let close = sys::named_event("OpGuiTextClose");
+    if painted == 0 || close == 0 {
+        say!("opcomp: FAILED: cannot make the text scene's events");
+        return 1;
+    }
+    let proc_ = sys::spawn(program);
+    if proc_ == 0 {
+        say!("opcomp: FAILED: cannot start {program}");
+        return 1;
+    }
+    d.wait_frame();
+    let g = s.compose_full(&mut d.target());
+    d.present(&g);
+    let mut frames = 0;
+    while !sys::signalled(painted) {
+        if let Some(code) = sys::exit_code(proc_) {
+            say!("opcomp: FAILED: {program} ended before drawing its window (exit {code:#x})");
+            return 1;
+        }
+        frames += 1;
+        if frames > 60 * 120 {
+            say!("opcomp: FAILED: {program} did not draw its window in two minutes");
+            return 1;
+        }
+        d.wait_frame();
+        win.update(&mut s, None);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+    }
+    while win.update(&mut s, Some(-1_000_000)) {
+        d.wait_frame();
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+    }
+    d.wait_frame();
+    let g = s.compose(&mut d.target());
+    d.present(&g);
+    shot("text");
+    sys::set_event(close);
+    let mut code = None;
+    for _ in 0..60 * 30 {
+        d.wait_frame();
+        win.update(&mut s, None);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+        code = sys::exit_code(proc_);
+        if code.is_some() {
+            break;
+        }
+    }
+    win.clear(&mut s);
+    sys::close(proc_);
+    match code {
+        Some(0) => 0,
+        Some(c) => {
+            say!("opcomp: FAILED: {program} exited with {c:#x}");
+            1
+        }
+        None => {
+            say!("opcomp: FAILED: {program} did not end");
+            1
+        }
+    }
 }

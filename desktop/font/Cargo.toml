@@ -1,0 +1,10 @@
+[package]
+name = "opos-font"
+description = "OpOS's TrueType reader, grid fitting and exact-area anti-aliased rasterizer (no_std, tested on the host)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

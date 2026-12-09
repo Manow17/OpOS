@@ -254,6 +254,11 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("GDI tests failed".into());
     }
+    step("Font tests on the host (exact coverage areas of the rasterizer, the committed fonts are the generator's output)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-font", "--package", "opos-fontgen"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("font tests failed".into());
+    }
 
     let bins = build()?;
     let runner = bins.runner.clone();

@@ -12,7 +12,7 @@
    before closing its windows. Without them (run alone) it skips the
    waits.
 
-   Text is not drawn: fonts come later (Phase 5 piece 6). */
+   Text is not drawn here: the text scene has its own program (wintext.c). */
 // libs: user32 gdi32
 #include <windows.h>
 

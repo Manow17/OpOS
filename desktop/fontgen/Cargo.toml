@@ -1,0 +1,15 @@
+[package]
+name = "opos-fontgen"
+description = "Makes OpOS's fonts, Op Sans and Op Mono: glyphs designed as strokes, turned into outlines and written as TrueType files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opos-font = { path = "../font" }
+
+[[bin]]
+name = "opos-fontgen"
+path = "src/main.rs"
+bench = false
