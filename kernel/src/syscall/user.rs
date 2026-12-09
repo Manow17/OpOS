@@ -56,6 +56,8 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::GET_DC_INFO => get_dc_info(f, p),
         abi::UPDATE => update(f),
         abi::ACTIVATION => activation(f),
+        abi::INPUT => input_call(f),
+        abi::SEND_INPUT => send_input(f),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }
@@ -780,13 +782,32 @@ fn activation(f: &InterruptFrame) -> SysResult {
             abi::ACT_SET_FOREGROUND => {
                 let old = (u64::from(m.foreground), m.fg_thread);
                 let t = if target == 0 { 0 } else { m.window(u64::from(target))?.tid };
+                // The thread that had the foreground lets its active window
+                // go; the one that gets it activates the window itself.
+                if old.1 != 0 && old.1 != t && old.1 != me {
+                    event(old.1, abi::EV_DEACTIVATE, 0, t);
+                }
                 m.foreground = target;
                 m.fg_thread = t;
-                if t != 0 {
+                if t == me {
                     m.set_thread_ui(t, |u| u.active = target);
+                } else if t != 0 {
+                    event(t, abi::EV_ACTIVATE, target, old.1);
                 }
                 crate::gui::paint::changed();
                 old.0
+            }
+            abi::ACT_TAKE_FOREGROUND => {
+                let old = m.thread_ui(me).active;
+                m.set_thread_ui(me, |t| t.active = target);
+                let was = m.fg_thread;
+                if was != 0 && was != me {
+                    event(was, abi::EV_DEACTIVATE, 0, me);
+                }
+                m.foreground = target;
+                m.fg_thread = if target == 0 { 0 } else { me };
+                crate::gui::paint::changed();
+                u64::from(old)
             }
             _ => return Err(INVALID_PARAMETER),
         }
@@ -794,6 +815,212 @@ fn activation(f: &InterruptFrame) -> SysResult {
     if out != 0 {
         put(out, v)?;
     }
+    Ok(SUCCESS)
+}
+
+/// Tells thread `tid` (its queue) of an activation change.
+fn event(tid: u64, kind: u32, hwnd: u32, other: u64) {
+    if let Some(q) = queue::of_thread(tid) {
+        queue::post_event(&q, queue::Event { kind, hwnd, other });
+    }
+}
+
+// ------------------------------------------------------------ input ----
+
+fn input_call(f: &InterruptFrame) -> SysResult {
+    use crate::gui::router;
+    let (op, a, b, c, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?);
+    let me = tid();
+    let v: u64 = match op {
+        abi::IN_KEY_STATE => u64::from(queue::key_state(&queue::current()?, a as u8)),
+        abi::IN_ASYNC_KEY_STATE => u64::from(WM.lock().input.async_state(a as u8)),
+        abi::IN_GET_KEYBOARD => {
+            let k = queue::keyboard(&queue::current()?, None);
+            copy_to_user(a, &k)?;
+            1
+        }
+        abi::IN_SET_KEYBOARD => {
+            let mut k = [0u8; 256];
+            copy_from_user(&mut k, a)?;
+            queue::keyboard(&queue::current()?, Some(&k));
+            1
+        }
+        abi::IN_CURSOR_POS => {
+            let (x, y) = router::position();
+            u64::from(x as u32) | (u64::from(y as u32) << 32)
+        }
+        abi::IN_SET_CURSOR_POS => {
+            router::set_position(&mut WM.lock(), a as i32, b as i32);
+            1
+        }
+        abi::IN_SET_CAPTURE => {
+            let mut m = WM.lock();
+            let target = if a == 0 {
+                0
+            } else {
+                let w = m.window(a)?;
+                if w.tid != me {
+                    return Err(werr(wm::ERROR_ACCESS_DENIED));
+                }
+                w.hwnd
+            };
+            let old = m.thread_ui(me).capture;
+            m.set_thread_ui(me, |t| t.capture = target);
+            u64::from(old)
+        }
+        abi::IN_CAPTURE => u64::from(WM.lock().thread_ui(me).capture),
+        abi::IN_SET_CURSOR => u64::from(router::set_shape(&mut WM.lock(), a as u32)),
+        abi::IN_CURSOR => u64::from(WM.lock().input.shape),
+        abi::IN_TRACK => {
+            let q = queue::current()?;
+            let mut m = WM.lock();
+            let w = m.window(a)?;
+            if w.tid != me {
+                return Err(werr(wm::ERROR_INVALID_WINDOW_HANDLE));
+            }
+            let h = w.hwnd;
+            router::track_mouse(&mut m, &q, me, h, b as u32, c as u32);
+            1
+        }
+        abi::IN_TRACK_QUERY => {
+            let found = router::track_query(&WM.lock(), me);
+            let (h, flags, ms) = found.unwrap_or((0, 0, 0));
+            if a != 0 {
+                write::<u32>(a, ms)?;
+            }
+            u64::from(h) | (u64::from(flags) << 32)
+        }
+        abi::IN_WINDOW_AT => {
+            let m = WM.lock();
+            if c == 0 {
+                // `out` holds a window to pass over (0: none).
+                let skip = if out != 0 { read::<u64>(out)? as u32 } else { 0 };
+                m.window_at(a as i32, b as i32, (skip != 0).then_some(skip)).map_or(0, u64::from)
+            } else {
+                let parent = m.window(c)?.hwnd;
+                let flags = if out != 0 { read::<u64>(out)? as u32 } else { 0 };
+                u64::from(m.child_at(parent, a as i32, b as i32, flags))
+            }
+        }
+        abi::IN_LAST_INPUT => u64::from(router::last_input_ms()),
+        abi::IN_PASS_DOWN => {
+            let q = queue::current()?;
+            let Some(i) = queue::last_input(&q) else { return put(out, 0).map(|_| SUCCESS) };
+            let m = WM.lock();
+            let skip = m.window(a)?.hwnd;
+            u64::from(router::pass_down(&m, i, skip))
+        }
+        _ => return Err(INVALID_PARAMETER),
+    };
+    put(out, v)?;
+    Ok(SUCCESS)
+}
+
+// SendInput's record (INPUT on x64): type at 0, the union at 8.
+const INPUT_MOUSE: u32 = 0;
+const INPUT_KEYBOARD: u32 = 1;
+const MOUSEEVENTF_MOVE: u32 = 0x1;
+const MOUSEEVENTF_XDOWN: u32 = 0x80;
+const MOUSEEVENTF_XUP: u32 = 0x100;
+const MOUSEEVENTF_WHEEL: u32 = 0x800;
+const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
+const MOUSEEVENTF_MOVE_NOCOALESCE: u32 = 0x2000;
+const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x1;
+const KEYEVENTF_KEYUP: u32 = 0x2;
+const KEYEVENTF_UNICODE: u32 = 0x4;
+const KEYEVENTF_SCANCODE: u32 = 0x8;
+/// Most records one SendInput call takes.
+const MAX_SEND_INPUT: usize = 4096;
+
+/// The raw event of SendInput record `r` (None: a type it does not
+/// know, which ends the call).
+fn injected(r: &[u8; abi::INPUT_RECORD_SIZE]) -> Option<opos_winabi::gui::InputEvent> {
+    use crate::gui::input::EMPTY;
+    use opos_winabi::gui as g;
+    let u32_at = |at: usize| u32::from_le_bytes(r[at..at + 4].try_into().unwrap());
+    let u16_at = |at: usize| u16::from_le_bytes(r[at..at + 2].try_into().unwrap());
+    let (time, device) = (crate::arch::cpu::rdtsc(), g::DEVICE_INJECTED);
+    match u32_at(0) {
+        INPUT_MOUSE => {
+            let (dx, dy, data, flags) = (u32_at(8) as i32, u32_at(12) as i32, u32_at(16), u32_at(20));
+            let mut code = 0u16;
+            // MOUSEEVENTF_LEFTDOWN .. MIDDLEUP are RI_MOUSE_*'s order.
+            for (bit, ri) in [(0x2, g::MOUSE_LEFT_DOWN), (0x4, g::MOUSE_LEFT_UP), (0x8, g::MOUSE_RIGHT_DOWN), (0x10, g::MOUSE_RIGHT_UP), (0x20, g::MOUSE_MIDDLE_DOWN), (0x40, g::MOUSE_MIDDLE_UP)] {
+                if flags & bit != 0 {
+                    code |= ri;
+                }
+            }
+            for (x, down, up) in [(1, g::MOUSE_BUTTON_4_DOWN, g::MOUSE_BUTTON_4_UP), (2, g::MOUSE_BUTTON_5_DOWN, g::MOUSE_BUTTON_5_UP)] {
+                if data & x != 0 {
+                    if flags & MOUSEEVENTF_XDOWN != 0 {
+                        code |= down;
+                    }
+                    if flags & MOUSEEVENTF_XUP != 0 {
+                        code |= up;
+                    }
+                }
+            }
+            let mut ev_flags = if flags & MOUSEEVENTF_ABSOLUTE != 0 { g::MOUSE_MOVE_ABSOLUTE } else { g::MOUSE_MOVE_RELATIVE };
+            if flags & MOUSEEVENTF_MOVE != 0 {
+                ev_flags |= g::MOUSE_MOVED;
+            }
+            if flags & MOUSEEVENTF_MOVE_NOCOALESCE != 0 {
+                ev_flags |= g::MOUSE_NOCOALESCE;
+            }
+            let mut wheel = 0;
+            if flags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL) != 0 {
+                code |= g::MOUSE_WHEEL;
+                wheel = data as i16;
+                if flags & MOUSEEVENTF_WHEEL == 0 {
+                    ev_flags |= g::MOUSE_HWHEEL;
+                }
+            }
+            Some(g::InputEvent { time, kind: g::INPUT_MOUSE, device, flags: ev_flags, code, wheel, x: dx, y: dy, ..EMPTY })
+        }
+        INPUT_KEYBOARD => {
+            let (vk, scan, flags) = (u16_at(8), u16_at(10), u32_at(12));
+            let mut ev_flags = 0;
+            if flags & KEYEVENTF_KEYUP != 0 {
+                ev_flags |= g::KEY_BREAK;
+            }
+            if flags & KEYEVENTF_EXTENDEDKEY != 0 || scan >> 8 == 0xE0 {
+                ev_flags |= g::KEY_E0;
+            }
+            let (x, y) = if flags & KEYEVENTF_UNICODE != 0 {
+                ev_flags |= g::KEY_UNICODE;
+                (0, i32::from(scan))
+            } else if flags & KEYEVENTF_SCANCODE != 0 {
+                (0, 0)
+            } else {
+                ev_flags |= g::KEY_VK;
+                (i32::from(vk as u8), 0)
+            };
+            let code = if flags & KEYEVENTF_UNICODE != 0 { 0 } else { scan & 0xFF };
+            Some(g::InputEvent { time, kind: g::INPUT_KEYBOARD, device, flags: ev_flags, code, x, y, ..EMPTY })
+        }
+        _ => None,
+    }
+}
+
+/// NtUserSendInput(count, inputs*, record size, out count).
+fn send_input(f: &InterruptFrame) -> SysResult {
+    let (count, inputs, size, out) = (arg(f, 0)? as u32 as usize, arg(f, 1)?, arg(f, 2)? as u32 as usize, arg(f, 3)?);
+    if size != abi::INPUT_RECORD_SIZE || count > MAX_SEND_INPUT {
+        return Err(werr(wm::ERROR_INVALID_PARAMETER));
+    }
+    let mut list = Vec::new();
+    list.try_reserve_exact(count).map_err(|_| NO_MEMORY)?;
+    for i in 0..count {
+        let mut r = [0u8; abi::INPUT_RECORD_SIZE];
+        copy_from_user(&mut r, inputs + (i * size) as u64)?;
+        match injected(&r) {
+            Some(e) => list.push(e),
+            None => break,
+        }
+    }
+    crate::gui::input::push_all(&list);
+    put(out, list.len() as u64)?;
     Ok(SUCCESS)
 }
 
@@ -1144,6 +1371,17 @@ fn peek_message(f: &InterruptFrame) -> SysResult {
                 write_struct(ptr, &c)?;
                 return Err(BUFFER_TOO_SMALL);
             }
+            Got::Input(m, flags) => {
+                c.kind = abi::MSG_INPUT;
+                c.msg = m;
+                c.out_flags = flags;
+                break;
+            }
+            Got::Event(e) => {
+                c.kind = abi::MSG_EVENT;
+                c.msg = abi::Message { hwnd: u64::from(e.hwnd), message: e.kind, time: queue::ms_now(), wparam: e.other, lparam: 0, pt_x: 0, pt_y: 0 };
+                break;
+            }
             Got::Paint => {
                 let found = {
                     let m = WM.lock();
@@ -1186,7 +1424,10 @@ fn queue_info(f: &InterruptFrame) -> SysResult {
         abi::QUEUE_STATUS => u64::from(queue::status(&queue::current()?, a as u32 & abi::QS_VALID)),
         abi::QUEUE_IN_SEND => queue::current_if_any().map_or(0, |q| u64::from(queue::in_send(&q))),
         abi::QUEUE_MESSAGE_TIME => queue::current_if_any().map_or(0, |q| u64::from(queue::last_time(&q))),
-        abi::QUEUE_MESSAGE_POS => 0,
+        abi::QUEUE_MESSAGE_POS => queue::current_if_any().map_or(0, |q| {
+            let (x, y) = queue::message_pos(&q);
+            u64::from(x as u32) | (u64::from(y as u32) << 32)
+        }),
         abi::QUEUE_CREATE => {
             queue::current()?;
             0

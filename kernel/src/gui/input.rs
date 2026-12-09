@@ -12,9 +12,8 @@
 //!   the ring behind loses the oldest ones, which shows as a gap in the
 //!   sequence numbers.
 //! * **Readers.** A reader starts at the events that arrive after it is
-//!   made. The display's owner (the compositor) reads through
-//!   `OpReadInput` with the reader of its display handle; the self-tests
-//!   read with their own.
+//!   made. The raw input thread (`super::router`) reads them all and
+//!   routes them to the windows; the self-tests read with their own.
 
 use crate::arch::cpu;
 use crate::sched::{WaitQueue, WaitResult};
@@ -89,6 +88,18 @@ pub fn push(e: InputEvent) {
     {
         let mut r = RING.lock();
         r.push(e);
+        HEAD.store(r.head(), Ordering::Release);
+    }
+    WAITERS.wake_all();
+}
+
+/// Adds events one after the other, with nothing in between (SendInput).
+pub fn push_all(list: &[InputEvent]) {
+    {
+        let mut r = RING.lock();
+        for e in list {
+            r.push(*e);
+        }
         HEAD.store(r.head(), Ordering::Release);
     }
     WAITERS.wake_all();

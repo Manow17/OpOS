@@ -3,14 +3,14 @@
 //! On Windows, win32u.dll holds the `NtUser*` and `NtGdi*` system call
 //! stubs that user32 and gdi32 call; the service numbers are private to it.
 //! OpOS does the same with its GUI services (numbered from
-//! `opos_winabi::gui::BASE`). So far these are the display's and the raw
-//! input queue's, which the compositor (`opcomp.exe`) uses:
+//! `opos_winabi::gui::BASE`). The display's and the cursor's, which the
+//! compositor (`opcomp.exe`) uses:
 //!
 //! * `OpOpenDisplay(out handle, flags, out info, info length)`
 //! * `OpQueryDisplay(handle, class, out, length, out length)`
 //! * `OpWaitForFrame(handle, after, out frame info, timeout)`
 //! * `OpPresentDisplay(handle, source, pitch, rects, count, frame)`
-//! * `OpReadInput(handle, out events, capacity, out count, timeout)`
+//! * `OpReadCursor(handle, after, out cursor, timeout)`
 //! * `OpReadScene(handle, after, out header, out windows, capacity, timeout)`
 //! * `OpMapSurface(handle, hwnd, out surface)`
 //!
@@ -89,11 +89,11 @@ pub unsafe extern "system" fn OpPresentDisplay(handle: usize, source: *const u8,
 }
 
 /// # Safety
-/// Pointers as described in `opos_winabi::gui::OP_READ_INPUT`.
+/// Pointers as described in `opos_winabi::gui::OP_READ_CURSOR`.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn OpReadInput(handle: usize, events: *mut u8, capacity: u32, count: *mut u32, timeout: *const i64) -> i32 {
+pub unsafe extern "system" fn OpReadCursor(handle: usize, after: u64, cursor: *mut u8, timeout: *const i64) -> i32 {
     // SAFETY: as above.
-    unsafe { call(gui::OP_READ_INPUT, &[handle, events as usize, capacity as usize, count as usize, timeout as usize]) }
+    unsafe { call(gui::OP_READ_CURSOR, &[handle, after as usize, cursor as usize, timeout as usize]) }
 }
 
 /// The window manager's stubs: each passes its arguments to the service of
@@ -139,6 +139,8 @@ stubs! {
     NtUserGetDCInfo = GET_DC_INFO(hwnd, flags, info, rects, capacity);
     NtUserUpdate = UPDATE(hwnd, op, rects, count, flags, out);
     NtUserActivation = ACTIVATION(op, hwnd, out);
+    NtUserInput = INPUT(op, a, b, c, out);
+    NtUserSendInput = SEND_INPUT(count, inputs, size, out);
 }
 
 /// # Safety

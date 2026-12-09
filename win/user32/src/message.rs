@@ -426,9 +426,27 @@ unsafe fn look(hwnd: usize, min: u32, max: u32, flags: u32) -> Result<Option<Msg
                     unsafe { core::mem::transmute::<u64, SendAsyncProc>(c.proc)(c.msg.hwnd as usize, c.msg.message, c.msg.wparam as usize, c.result as isize) };
                 }
             }
+            abi::MSG_INPUT => {
+                // SAFETY: window procedures are called.
+                if let crate::input::Took::Msg(m) = unsafe { crate::input::take(&c) } {
+                    return Ok(Some(m));
+                }
+                buf.set(&mut c);
+            }
+            abi::MSG_EVENT => {
+                crate::focus::event(&c.msg);
+                buf.set(&mut c);
+            }
             _ => return Ok(None),
         }
     }
+}
+
+/// The thread's next message (GetMessage for modal loops); None if
+/// looking failed.
+pub fn next() -> Option<Msg> {
+    // SAFETY: sent messages are handed to their procedures.
+    unsafe { look(0, 0, 0, abi::PEEK_REMOVE | abi::PEEK_WAIT) }.ok().flatten()
 }
 
 unsafe fn get(out: *mut Msg, hwnd: usize, min: u32, max: u32) -> i32 {
@@ -519,14 +537,6 @@ pub unsafe extern "system" fn DispatchMessageA(m: *const Msg) -> isize {
     unsafe { dispatch(m, true) }
 }
 
-/// TranslateMessage: makes character messages of key messages. No key
-/// message reaches a queue yet (input routing comes with the desktop's
-/// input piece), so there is never anything to translate.
-#[unsafe(no_mangle)]
-pub extern "system" fn TranslateMessage(_m: *const Msg) -> i32 {
-    0
-}
-
 // ----------------------------------------------------- queue state ----
 
 fn queue_info(q: u32, a: usize) -> u64 {
@@ -569,7 +579,8 @@ pub extern "system" fn GetMessageTime() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetMessagePos() -> u32 {
-    queue_info(abi::QUEUE_MESSAGE_POS, 0) as u32
+    let v = queue_info(abi::QUEUE_MESSAGE_POS, 0);
+    (v as u32 & 0xFFFF) | ((v >> 32) as u32 & 0xFFFF) << 16
 }
 
 #[unsafe(no_mangle)]

@@ -85,6 +85,12 @@ impl Windows {
         self.wins.len()
     }
 
+    /// The rectangle of the first window that is a layer
+    /// `[left, top, right, bottom]`, as the scene last showed it.
+    pub fn first_rect(&self) -> Option<[i32; 4]> {
+        self.wins.values().next().map(|w| w.rect)
+    }
+
     /// Reads the scene, waiting up to `timeout` (an NT interval; None: no
     /// wait) for it to change, and applies it to `scene`. Returns whether
     /// anything changed.

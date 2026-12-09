@@ -30,7 +30,16 @@
 //!   shows its windows once it has drawn them, then measures composing
 //!   while it animates; `windows-moved` is the end of the animation (a
 //!   window over another), which the compositor also checks against a
-//!   full redraw. Without a toolchain both scenes are skipped.
+//!   full redraw.
+//! * The input scenes are another Windows program's window
+//!   (`desktop/tests/programs/wininput.c`), driven by QMP input through
+//!   the kernel's raw input thread and the program's own message loop:
+//!   the compositor drags the window by its caption (`input-moved`),
+//!   sizes it by its bottom-right corner (`input-sized`), clicks its pad
+//!   and types "Hello1" (`input-typed`), and closes it with Alt+F4. The
+//!   program prints the messages that tell what happened; the harness
+//!   checks those lines against what the input must have done.
+//!   Without a toolchain the windows and input scenes are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 
@@ -57,12 +66,16 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     let out = dir.join("gui");
     fs::create_dir_all(&out).map_err(|e| format!("creating {}: {e}", out.display()))?;
     let bless = std::env::var("OPOS_GUI_BLESS").is_ok_and(|v| v == "1");
-    // The Windows program of the `windows` scene, on a disk of its own.
-    let program = ctests::build_program(&crate::root().join("desktop/tests/programs"), "winpaint", &out.join("programs"))?;
+    // The Windows programs of the `windows` and input scenes, on a disk of
+    // their own.
+    let src = crate::root().join("desktop/tests/programs");
+    let program = ctests::build_program(&src, "winpaint", &out.join("programs"))?;
+    let input = ctests::build_program(&src, "wininput", &out.join("programs"))?;
     let mut disks = Vec::new();
-    if let Some((name, data)) = &program {
+    let programs = program.as_ref().zip(input.as_ref()).map(|(p, i)| (p.0.clone(), i.0.clone()));
+    if let (Some(p), Some(i)) = (&program, &input) {
         let image = dir.join("gui-nvme.img");
-        ctests::make_disk(&image, &[(name.clone(), data.clone())])?;
+        ctests::make_disk(&image, &[p.clone(), i.clone()])?;
         disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
@@ -82,7 +95,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     })?;
     cmd.args(qemu::usb_args());
     let mut s = Session::start(cmd, None, false)?;
-    let outcome = drive(&mut s, port, &out, golden, bless, program.as_ref().map(|p| p.0.as_str()));
+    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref().map(|(p, i)| (p.as_str(), i.as_str())));
     let (lines, stderr) = s.finish();
     let log = dir.join("gui-serial.log");
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
@@ -234,21 +247,21 @@ fn compare(img: &Rgb, name: &str, golden: &Path, out: &Path) -> Result<(), Strin
     ))
 }
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&str>) -> Result<String, String> {
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<(&str, &str)>) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
     let mut scenes: Vec<&str> = SCENES.to_vec();
     match program {
-        Some(p) => {
+        Some((p, i)) => {
             let letter = s
                 .lines
                 .iter()
                 .find(|l| l.contains("\"OPOS-CTEST\""))
                 .and_then(|l| l.split_whitespace().next().map(String::from))
                 .ok_or("the windows scene's disk was not mounted")?;
-            s.send_serial(&format!("run opcomp test {letter}\\ctests\\{p}\n"))?;
-            scenes.extend(["windows", "windows-moved"]);
+            s.send_serial(&format!("run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i}\n"))?;
+            scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed"]);
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -345,6 +358,11 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
     if injected == 0 || usb_injected == 0 {
         failures.push(format!("opcomp.exe asked for {injected} inputs, {usb_injected} of them for the USB mouse"));
     }
+    if program.is_some() {
+        if let Err(e) = check_input_program(&s.lines) {
+            failures.push(e);
+        }
+    }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);
     if let (Some(a), Some(b)) = (get("damage"), get("damage-full")) {
         if a != b {
@@ -373,7 +391,43 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         format!(
             "gui: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it; the console takes the screen back",
             scenes.len() - 1,
-            if program.is_some() { " (with a Windows program's windows)" } else { "" }
+            if program.is_some() { " (with two Windows programs' windows; the input program got the drag, the size, the click, the keys and Alt+F4 as it must)" } else { "" }
         )
     })
+}
+
+/// Checks what the input scene's program (wininput.c) printed: its
+/// "wininput: " lines must be exactly those the injected input makes,
+/// given where the window started.
+fn check_input_program(lines: &[String]) -> Result<(), String> {
+    let got: Vec<&str> = lines.iter().filter_map(|l| l.split_once("wininput: ").map(|x| x.1.trim())).collect();
+    let start = got.first().and_then(|l| l.strip_prefix("start ")).ok_or(format!("the input program did not print its start: {got:?}"))?;
+    let r: Vec<i32> = start.split_whitespace().map(|n| n.parse().unwrap_or(0)).collect();
+    if r.len() != 4 {
+        return Err(format!("the input program's start is {start:?}"));
+    }
+    // Dragged by (80, 60), then sized by (60, 40) at its bottom-right
+    // corner; a click on the pad at (60, 60); "Hello1" typed (Shift for
+    // the H); Alt+F4.
+    let (l, t, rr, b) = (r[0] + 80, r[1] + 60, r[2] + 80, r[3] + 60);
+    let mut want = vec![
+        format!("start {} {} {} {}", r[0], r[1], r[2], r[3]),
+        "WM_SYSCOMMAND f010".into(),
+        "WM_ENTERSIZEMOVE".into(),
+        format!("WM_EXITSIZEMOVE {l} {t} {rr} {b}"),
+        "WM_SYSCOMMAND f000".into(),
+        "WM_ENTERSIZEMOVE".into(),
+        format!("WM_EXITSIZEMOVE {l} {t} {} {}", rr + 60, b + 40),
+        "WM_LBUTTONDOWN 60 60".into(),
+        "WM_KEYDOWN 10".into(),
+    ];
+    for (vk, ch) in [("48", 'H'), ("45", 'e'), ("4c", 'l'), ("4c", 'l'), ("4f", 'o'), ("31", '1')] {
+        want.push(format!("WM_KEYDOWN {vk}"));
+        want.push(format!("WM_CHAR {ch}"));
+    }
+    want.extend(["WM_SYSKEYDOWN 12", "WM_SYSKEYDOWN 73", "WM_SYSCOMMAND f060", "WM_CLOSE", "typed Hello1"].map(String::from));
+    if got != want {
+        return Err(format!("the input program printed {got:?}, expected {want:?}"));
+    }
+    Ok(())
 }

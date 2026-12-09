@@ -1,13 +1,15 @@
-//! The pointer: the cursor layer, moved by the raw input queue's mouse
-//! events.
+//! The pointer: the cursor layer, where the kernel's raw input thread put
+//! the cursor.
 //!
-//! Relative motion moves the cursor one pixel per count (Windows's
-//! default speed without "enhance pointer precision"); the hot spot stays
-//! on the screen (`0..width`, `0..height`), as Windows clamps it. Absolute
-//! positions (0-65535) are scaled to the screen.
+//! The kernel moves the cursor (one pixel per count of a relative device,
+//! absolute positions scaled to the screen, the hot spot kept on it) and
+//! routes the input to the windows; the compositor waits for the cursor
+//! to change (`OpReadCursor`) and draws it there, as soon as it moves.
+//! Shapes other than the arrow are drawn as the arrow for now; shape 0
+//! (ShowCursor's count below zero) hides it.
 
 use opos_gfx::{Content, Rect, Scene, cursor};
-use opos_winabi::gui::{self as abi, InputEvent};
+use opos_winabi::gui::CursorInfo;
 
 pub struct Pointer {
     /// The hot spot's position on the screen.
@@ -17,37 +19,42 @@ pub struct Pointer {
     pub buttons: u32,
     /// The cursor's layer in the scene.
     pub layer: u32,
-    width: i32,
-    height: i32,
+    shown: bool,
 }
 
 impl Pointer {
     /// Adds the cursor at (x, y) as the scene's topmost layer.
     pub fn new(scene: &mut Scene, x: i32, y: i32) -> Pointer {
-        let b = scene.bounds();
         let layer = scene.add(Rect::new(x - cursor::HOT_X, y - cursor::HOT_Y, cursor::WIDTH as i32, cursor::HEIGHT as i32), Content::Image(cursor::arrow()), 255, 0);
-        Pointer { x, y, buttons: 0, layer, width: b.x1, height: b.y1 }
+        Pointer { x, y, buttons: 0, layer, shown: true }
     }
 
-    /// Applies a mouse event; returns true if the cursor moved.
-    pub fn apply(&mut self, scene: &mut Scene, e: &InputEvent) -> bool {
-        if e.kind != abi::INPUT_MOUSE {
+    /// Follows the kernel's cursor; returns true if the cursor's layer
+    /// changed.
+    pub fn follow(&mut self, scene: &mut Scene, c: &CursorInfo) -> bool {
+        self.buttons = c.buttons;
+        let mut changed = false;
+        let shown = c.shape != 0;
+        if shown != self.shown {
+            self.shown = shown;
+            scene.set_visible(self.layer, shown);
+            changed = true;
+        }
+        if (c.x, c.y) != (self.x, self.y) {
+            self.x = c.x;
+            self.y = c.y;
+            scene.move_to(self.layer, c.x - cursor::HOT_X, c.y - cursor::HOT_Y);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Puts the cursor back on top after window layers were added or
+    /// restacked; returns whether it had to move.
+    pub fn keep_on_top(&self, scene: &mut Scene) -> bool {
+        if scene.layers().last().map(|l| l.id) == Some(self.layer) {
             return false;
         }
-        self.buttons = e.buttons;
-        let (x, y) = if e.flags & abi::MOUSE_MOVE_ABSOLUTE != 0 {
-            let scale = |v: i32, n: i32| (i64::from(v.clamp(0, 65535)) * i64::from(n - 1) / 65535) as i32;
-            (scale(e.x, self.width), scale(e.y, self.height))
-        } else {
-            (self.x.saturating_add(e.x), self.y.saturating_add(e.y))
-        };
-        let (x, y) = (x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
-        if (x, y) == (self.x, self.y) {
-            return false;
-        }
-        self.x = x;
-        self.y = y;
-        scene.move_to(self.layer, x - cursor::HOT_X, y - cursor::HOT_Y);
-        true
+        scene.raise(self.layer)
     }
 }

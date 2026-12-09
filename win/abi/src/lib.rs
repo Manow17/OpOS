@@ -18,6 +18,8 @@
 /// their own (Windows numbers win32k's services from 0x1000 the same way).
 /// Only win32u.dll calls them, with the argument-block convention
 /// ([`sys::ARGS_IN_BLOCK`]).
+pub mod kbd;
+
 pub mod gui {
     pub const BASE: u32 = 0x1000;
     /// OpOpenDisplay(out handle*, flags ([`ACQUIRE`]), out [`DisplayInfo`]*
@@ -46,17 +48,15 @@ pub mod gui {
     /// The handle must have been opened with ACQUIRE (else
     /// STATUS_ACCESS_DENIED).
     pub const OP_PRESENT_DISPLAY: u32 = 0x1003;
-    /// OpReadInput(handle, out [`InputEvent`]s, capacity, out count*,
-    /// timeout* or 0): takes the next events of the kernel's raw input
-    /// queue (keyboard and pointer, oldest first; at most
-    /// [`MAX_READ_EVENTS`] per call). Waits until at least one is there:
-    /// without a timeout for ever, else for the NT interval it points to
-    /// (0 = do not wait); STATUS_TIMEOUT with a count of 0 if none came.
-    /// Only the display's owner reads input (STATUS_ACCESS_DENIED for
-    /// other handles); its handle sees the events that arrived after it
-    /// acquired the display. Events that arrived while the queue was full
-    /// of unread ones are lost: their sequence numbers are missing.
-    pub const OP_READ_INPUT: u32 = 0x1004;
+    /// OpReadCursor(handle, after (a cursor serial), out [`CursorInfo`]*,
+    /// timeout* or 0): waits until the cursor's serial passes `after`
+    /// (the raw input thread moved it, a button changed, the wheel turned
+    /// or a program set its shape or position), then says where it is.
+    /// Without a timeout it waits for ever, else for the NT interval it
+    /// points to (0 = do not wait): STATUS_TIMEOUT, with the cursor as it
+    /// is, if nothing changed. The display's owner only
+    /// (STATUS_ACCESS_DENIED for other handles).
+    pub const OP_READ_CURSOR: u32 = 0x1004;
     /// OpReadScene(handle, after (a scene serial), out [`SceneHeader`]*,
     /// out [`SceneWindow`]s, capacity, timeout* or 0): waits until the
     /// scene's serial passes `after` (or the timeout passes: STATUS_TIMEOUT
@@ -194,8 +194,52 @@ pub mod gui {
         pub reserved: u64,
     }
 
-    /// Events OpReadInput returns per call at most.
-    pub const MAX_READ_EVENTS: usize = 64;
+    /// What OpReadCursor reports (88 bytes): the cursor as the raw input
+    /// thread left it, and counts that let a reader tell that the input
+    /// it waits for has been routed (key events change the serial too).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct CursorInfo {
+        /// Counts the changes since boot.
+        pub serial: u64,
+        /// The hot spot on the screen (kept on it).
+        pub x: i32,
+        pub y: i32,
+        /// `BUTTON_*` held.
+        pub buttons: u32,
+        /// The shape a program set (a `CURSOR_*` number; 0: hidden).
+        pub shape: u32,
+        /// Performance counter (TSC) of the raw event behind the last
+        /// change, and when the raw input thread applied it.
+        pub time: u64,
+        pub routed: u64,
+        /// Relative motion of all pointer events so far (device counts,
+        /// before the screen's edges stop the cursor), and wheel units.
+        pub motion_x: i64,
+        pub motion_y: i64,
+        pub wheel: i64,
+        /// Pointer events the raw input thread has applied.
+        pub events: u64,
+        /// Key events it has routed.
+        pub keys: u64,
+    }
+
+    /// [`CursorInfo::shape`]: the system cursors (Windows's IDC_*
+    /// numbers).
+    pub const CURSOR_ARROW: u32 = 32512;
+    pub const CURSOR_IBEAM: u32 = 32513;
+    pub const CURSOR_WAIT: u32 = 32514;
+    pub const CURSOR_CROSS: u32 = 32515;
+    pub const CURSOR_UPARROW: u32 = 32516;
+    pub const CURSOR_SIZENWSE: u32 = 32642;
+    pub const CURSOR_SIZENESW: u32 = 32643;
+    pub const CURSOR_SIZEWE: u32 = 32644;
+    pub const CURSOR_SIZENS: u32 = 32645;
+    pub const CURSOR_SIZEALL: u32 = 32646;
+    pub const CURSOR_NO: u32 = 32648;
+    pub const CURSOR_HAND: u32 = 32649;
+    pub const CURSOR_APPSTARTING: u32 = 32650;
+    pub const CURSOR_HELP: u32 = 32651;
 
     /// [`InputEvent::kind`]: a key went down or up.
     pub const INPUT_KEYBOARD: u8 = 1;
@@ -207,6 +251,8 @@ pub mod gui {
     pub const DEVICE_PS2: u8 = 1;
     /// [`InputEvent::device`]: a USB HID keyboard, mouse or tablet.
     pub const DEVICE_USB: u8 = 2;
+    /// [`InputEvent::device`]: a program's SendInput.
+    pub const DEVICE_INJECTED: u8 = 3;
 
     /// Keyboard [`InputEvent::flags`] (Windows's RI_KEY_* values): the key
     /// went up.
@@ -215,12 +261,23 @@ pub mod gui {
     pub const KEY_E0: u16 = 2;
     /// The scan code came after an E1 prefix (Pause).
     pub const KEY_E1: u16 = 4;
+    /// SendInput: `x` holds the virtual key (the scan code may be 0).
+    pub const KEY_VK: u16 = 0x100;
+    /// SendInput with KEYEVENTF_UNICODE: `y` holds the character.
+    pub const KEY_UNICODE: u16 = 0x200;
 
     /// Mouse [`InputEvent::flags`] (Windows's MOUSE_MOVE_* values): `x`
     /// and `y` are a relative motion (0) or an absolute position scaled
     /// to 0-65535.
     pub const MOUSE_MOVE_RELATIVE: u16 = 0;
     pub const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+    /// SendInput: the event moves the pointer (MOUSEEVENTF_MOVE); without
+    /// it, `x` and `y` are ignored.
+    pub const MOUSE_MOVED: u16 = 0x100;
+    /// SendInput: MOUSEEVENTF_MOVE_NOCOALESCE.
+    pub const MOUSE_NOCOALESCE: u16 = 0x200;
+    /// SendInput: the wheel is the horizontal one (MOUSEEVENTF_HWHEEL).
+    pub const MOUSE_HWHEEL: u16 = 0x400;
 
     /// Mouse [`InputEvent::code`] bits: button transitions in this event
     /// (Windows's RI_MOUSE_* values).
@@ -410,9 +467,75 @@ pub mod user {
     /// NtUserActivation(`ACT_*` operation, hwnd, out old*): the thread's
     /// active and focus windows and the foreground window.
     pub const ACTIVATION: u32 = 0x1020;
+    /// NtUserInput(op, a, b, c, out): the keyboard's and the mouse's state
+    /// and the input APIs that read or set it (`IN_*`).
+    pub const INPUT: u32 = 0x1023;
+    /// NtUserSendInput(count, inputs* (Windows's INPUT records), record
+    /// size, out count): puts keyboard and mouse events into the raw
+    /// input queue, in order, after the events there.
+    pub const SEND_INPUT: u32 = 0x1024;
     /// One past the last service (the compositor's scene services follow
     /// SET_PARENT's neighbours in `gui`).
-    pub const END: u32 = 0x1023;
+    pub const END: u32 = 0x1025;
+
+    /// INPUT operations.
+    /// GetKeyState(a): the thread's state of virtual key `a` (bit 0x80
+    /// down, bit 1 toggled), as of the input messages it took.
+    pub const IN_KEY_STATE: u32 = 1;
+    /// GetAsyncKeyState(a): bit 0x80 down now, bit 1 pressed since the
+    /// last call.
+    pub const IN_ASYNC_KEY_STATE: u32 = 2;
+    /// GetKeyboardState: the thread's 256 states to buffer `a`.
+    pub const IN_GET_KEYBOARD: u32 = 3;
+    /// SetKeyboardState: the thread's 256 states from buffer `a`.
+    pub const IN_SET_KEYBOARD: u32 = 4;
+    /// GetCursorPos: x in the low 32 bits, y in the high 32 bits.
+    pub const IN_CURSOR_POS: u32 = 5;
+    /// SetCursorPos(a, b): moves the cursor (a mouse move for the window
+    /// there follows).
+    pub const IN_SET_CURSOR_POS: u32 = 6;
+    /// SetCapture(a) (0: ReleaseCapture): the thread's capture window;
+    /// out: the one before.
+    pub const IN_SET_CAPTURE: u32 = 7;
+    /// GetCapture: the thread's capture window.
+    pub const IN_CAPTURE: u32 = 8;
+    /// SetCursor(a): the cursor's shape (a `gui::CURSOR_*` number, 0:
+    /// hidden); out: the one before.
+    pub const IN_SET_CURSOR: u32 = 9;
+    pub const IN_CURSOR: u32 = 10;
+    /// TrackMouseEvent(a = hwnd, b = TME_* flags, c = hover time in ms):
+    /// leave and hover reports for a window of the thread.
+    pub const IN_TRACK: u32 = 11;
+    /// TrackMouseEvent's TME_QUERY: out = hwnd | flags << 32; the hover
+    /// time goes to `a`'s u32 if `a` is not 0.
+    pub const IN_TRACK_QUERY: u32 = 12;
+    /// The window at point (a, b) (screen): `c` = 0 for the deepest
+    /// visible, enabled window (WindowFromPoint), else a parent window
+    /// whose child is asked for, CWP_* flags in out's input u64.
+    pub const IN_WINDOW_AT: u32 = 13;
+    /// GetLastInputInfo: the tick count of the last input event.
+    pub const IN_LAST_INPUT: u32 = 14;
+    /// The input message the thread is handling is given to the window
+    /// below `a` at its point (HTTRANSPARENT): out 1 if there is one.
+    pub const IN_PASS_DOWN: u32 = 15;
+
+    /// TrackMouseEvent flags (TME_*).
+    pub const TME_HOVER: u32 = 1;
+    pub const TME_LEAVE: u32 = 2;
+    pub const TME_NONCLIENT: u32 = 0x10;
+    pub const TME_CANCEL: u32 = 0x8000_0000;
+
+    /// [`MsgCall::out_flags`] of an [`MSG_INPUT`] message: a mouse
+    /// message (the point is in the message's `pt`), else a key.
+    pub const INPUT_MOUSE: u32 = 0x1;
+    /// A mouse message for the window that has captured the mouse (no hit
+    /// test, client coordinates).
+    pub const INPUT_CAPTURED: u32 = 0x2;
+    /// The message was taken off the queue (PM_REMOVE).
+    pub const INPUT_REMOVED: u32 = 0x4;
+
+    /// SendInput's record (Windows's INPUT on x64: 40 bytes).
+    pub const INPUT_RECORD_SIZE: usize = 40;
 
     /// Most rectangles one SURFACE_DAMAGE call takes.
     pub const MAX_DAMAGE: usize = 64;
@@ -508,6 +631,18 @@ pub mod user {
     pub const ACT_SET_FOREGROUND: u32 = 6;
     /// The thread that has the foreground (0: none).
     pub const ACT_FOREGROUND_THREAD: u32 = 7;
+    /// Activation by a click: hwnd becomes the calling thread's active
+    /// window and the foreground window, whoever had it; out: the old
+    /// active window. The thread that had the foreground gets
+    /// [`EV_DEACTIVATE`].
+    pub const ACT_TAKE_FOREGROUND: u32 = 8;
+
+    /// [`MSG_EVENT`] kinds (in `msg.message`). The foreground went to
+    /// thread `msg.wparam`: the thread's active window is deactivated.
+    pub const EV_DEACTIVATE: u32 = 1;
+    /// Another thread gave this one the foreground (SetForegroundWindow):
+    /// `msg.hwnd` is to be activated; `msg.wparam` had the foreground.
+    pub const EV_ACTIVATE: u32 = 2;
 
     /// A status carrying Win32 error `e` (FACILITY_WIN32 with the error
     /// severity, as HRESULT_FROM_WIN32 does for HRESULTs).
@@ -653,6 +788,16 @@ pub mod user {
     pub const MSG_SAME_THREAD: u32 = 4;
     /// SEND_MESSAGE: answered: the result is in `result`.
     pub const MSG_DONE: u32 = 5;
+    /// An input message from the raw input thread, in `msg`: a key message
+    /// as it is to be delivered, or a mouse message for user32 to hit-test
+    /// (`out_flags`: `INPUT_*`): `msg.message` is the client message
+    /// (WM_MOUSEMOVE ... WM_MOUSEHWHEEL), `msg.hwnd` the window under the
+    /// point (or the capture window), `msg.wparam` the MK_* keys (with the
+    /// wheel's delta in the high word), the point in `msg.pt_*`.
+    pub const MSG_INPUT: u32 = 6;
+    /// An activation event (`EV_*` in `msg.message`) for user32 to act
+    /// on; it is never the program's message.
+    pub const MSG_EVENT: u32 = 7;
     /// The message's data came from another process.
     pub const MSG_MARSHALED: u32 = 0x1000;
 

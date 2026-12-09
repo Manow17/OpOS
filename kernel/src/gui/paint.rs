@@ -72,6 +72,8 @@ impl Drop for Surface {
 pub struct ThreadUi {
     pub active: u32,
     pub focus: u32,
+    /// The window that captured the mouse (SetCapture).
+    pub capture: u32,
 }
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -349,7 +351,7 @@ impl Wm {
     pub fn set_thread_ui(&mut self, tid: u64, f: impl FnOnce(&mut ThreadUi)) {
         let mut t = self.thread_ui(tid);
         f(&mut t);
-        if t.active == 0 && t.focus == 0 {
+        if t.active == 0 && t.focus == 0 && t.capture == 0 {
             self.threads.remove(&tid);
         } else {
             self.threads.insert(tid, t);
@@ -365,10 +367,14 @@ impl Wm {
             if t.focus == h {
                 t.focus = 0;
             }
+            if t.capture == h {
+                t.capture = 0;
+            }
         });
         if self.foreground == h {
             self.foreground = 0;
         }
+        super::router::forget(self, h);
     }
 
     // ---------------------------------------------------------- scene ----

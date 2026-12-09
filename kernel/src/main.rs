@@ -168,6 +168,8 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     kok!("Input: serial COM1{}{mouse}", if keyboard { ", PS/2 keyboard" } else { " (no PS/2 controller)" });
 
     cpu::enable_interrupts();
+    // The raw input thread routes what the drivers push from now on.
+    gui::router::start();
 
     // PCI devices and storage: drivers sleep while commands run, so this
     // comes after interrupts are on.

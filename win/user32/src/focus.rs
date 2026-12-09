@@ -21,6 +21,12 @@
 //!
 //! The window handles in lParam are of windows of the same thread (NULL
 //! otherwise, as on Windows).
+//!
+//! When the foreground moves to another thread (a click there, or
+//! SetForegroundWindow), the kernel queues an event for the thread that
+//! had it, which deactivates its window the next time it looks at its
+//! queue ([`event`]); a thread given the foreground by another activates
+//! the window the same way.
 
 use crate::sys::*;
 use crate::window::{self, send};
@@ -34,6 +40,7 @@ pub const WM_NCACTIVATE: u32 = 0x0086;
 
 const WA_INACTIVE: usize = 0;
 const WA_ACTIVE: usize = 1;
+const WA_CLICKACTIVE: usize = 2;
 
 fn act(op: u32, hwnd: usize) -> Result<u64, ()> {
     let mut out = 0u64;
@@ -73,16 +80,36 @@ fn minimized(h: usize) -> usize {
     query(h).map_or(0, |i| usize::from(i.style & 0x2000_0000 != 0)) // WS_MINIMIZE
 }
 
+/// How a window is activated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// SetActiveWindow and the like (WA_ACTIVE; the foreground moves only
+    /// if this thread has it or nobody does).
+    Plain,
+    /// A click (WA_CLICKACTIVE): the thread takes the foreground, whoever
+    /// had it.
+    Click,
+    /// Another thread gave this one the foreground (SetForegroundWindow):
+    /// the kernel moved it already; the thread that had it is given.
+    Given(u64),
+}
+
 /// Makes `new` (a top-level window of this thread, or 0) the thread's
 /// active window, with the messages; returns the window that was active.
 pub fn set_active(new: usize) -> usize {
+    activate(new, How::Plain)
+}
+
+/// [`set_active`], as `how` says.
+pub fn activate(new: usize, how: How) -> usize {
     let old = active();
-    if new == old {
+    let given = matches!(how, How::Given(_));
+    if new == old && !given && (how != How::Click || foreground() == new) {
         return old;
     }
     let me = u64::from(current_tid());
-    let was_fg = foreground_thread() == me;
-    if old != 0 && window::exists(old) {
+    let was_fg = !given && foreground_thread() == me;
+    if old != 0 && old != new && window::exists(old) {
         send(old, WM_NCACTIVATE, 0, same_thread(new) as isize, false);
         send(old, WM_ACTIVATE, WA_INACTIVE | (minimized(old) << 16), same_thread(new) as isize, false);
     }
@@ -92,8 +119,12 @@ pub fn set_active(new: usize) -> usize {
         }
         window::set_pos_ex(new, 0, 0, 0, 0, 0, window::SWP_NOMOVE | window::SWP_NOSIZE, false);
     }
-    let before = foreground_thread();
-    if act(abi::ACT_SET_ACTIVE, new).is_err() {
+    let before = match how {
+        How::Given(t) => t,
+        _ => foreground_thread(),
+    };
+    let op = if how == How::Click { abi::ACT_TAKE_FOREGROUND } else { abi::ACT_SET_ACTIVE };
+    if act(op, new).is_err() {
         return old;
     }
     let after = foreground_thread();
@@ -107,12 +138,49 @@ pub fn set_active(new: usize) -> usize {
         }
     }
     if new != 0 && window::exists(new) {
+        let state = if how == How::Click { WA_CLICKACTIVE } else { WA_ACTIVE };
         send(new, WM_NCACTIVATE, 1, same_thread(old) as isize, false);
-        send(new, WM_ACTIVATE, WA_ACTIVE | (minimized(new) << 16), same_thread(old) as isize, false);
+        send(new, WM_ACTIVATE, state | (minimized(new) << 16), same_thread(old) as isize, false);
     } else if new == 0 && focus() != 0 {
         set_focus(0);
     }
     old
+}
+
+/// An activation event from the kernel (`MSG_EVENT`): the foreground went
+/// to another thread, or another thread gave it to this one.
+pub fn event(m: &abi::Message) {
+    match m.message {
+        abi::EV_DEACTIVATE => {
+            // Measured order: the active window's WM_NCACTIVATE and
+            // WM_ACTIVATE, WM_ACTIVATEAPP to the thread's top-level
+            // windows, then the focus goes (and the capture).
+            let old = active();
+            if old != 0 && window::exists(old) {
+                send(old, WM_NCACTIVATE, 0, 0, false);
+                send(old, WM_ACTIVATE, WA_INACTIVE | (minimized(old) << 16), 0, false);
+            }
+            let _ = act(abi::ACT_SET_ACTIVE, 0);
+            for w in window::list(0, current_tid(), false) {
+                if window::exists(w) {
+                    send(w, WM_ACTIVATEAPP, 0, m.wparam as u32 as isize, false);
+                }
+            }
+            if focus() != 0 {
+                set_focus(0);
+            }
+            if crate::input::capture() != 0 {
+                crate::input::set_capture(0);
+            }
+        }
+        abi::EV_ACTIVATE => {
+            let h = m.hwnd as usize;
+            if window::exists(h) {
+                activate(h, How::Given(m.wparam));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Gives the keyboard focus to `new` (a window of this thread, or 0),
@@ -220,8 +288,8 @@ pub extern "system" fn SetFocus(hwnd: usize) -> usize {
 }
 
 /// SetForegroundWindow. A window of another thread becomes the foreground
-/// window in the kernel's state only: that thread's messages come with
-/// input routing (Phase 5 piece 5).
+/// window at once in the kernel's state; that thread activates it (with
+/// its messages) the next time it looks at its queue.
 #[unsafe(no_mangle)]
 pub extern "system" fn SetForegroundWindow(hwnd: usize) -> i32 {
     let Some(i) = query(hwnd) else { return 0 };

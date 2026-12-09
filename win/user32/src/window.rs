@@ -305,6 +305,13 @@ fn min_max(hwnd: usize, style: u32, ex: u32) -> ([i32; 2], [i32; 2]) {
     (i.min_track, i.max_track)
 }
 
+/// The smallest and largest sizes the window may be given by its frame
+/// (WM_GETMINMAXINFO).
+pub fn track_limits(hwnd: usize) -> ([i32; 2], [i32; 2]) {
+    let (style, ex) = query(hwnd).map_or((0, 0), |i| (i.style, i.ex_style));
+    min_max(hwnd, style, ex)
+}
+
 fn sizes_from_frame(style: u32) -> bool {
     style & WS_THICKFRAME != 0 || style & (WS_POPUP | WS_CHILD) == 0
 }
@@ -1769,7 +1776,11 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             0
         }
         0x0011 | 0x0013 => 1, // WM_QUERYENDSESSION, WM_QUERYOPEN
-        _ => 0,
+        crate::movesize::WM_SYSCOMMAND => crate::movesize::sys_command(hwnd, wp, lp),
+        crate::movesize::WM_KEYDOWN | crate::movesize::WM_KEYUP | crate::movesize::WM_SYSKEYDOWN | crate::movesize::WM_SYSKEYUP | crate::movesize::WM_SYSCHAR => {
+            crate::movesize::key(hwnd, msg, wp, lp)
+        }
+        _ => crate::input::def_proc(hwnd, msg, wp, lp).unwrap_or(0),
     }
 }
 

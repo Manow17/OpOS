@@ -13,9 +13,10 @@
 //!    the same pattern.
 //! 5. Bad arguments: flags, classes, buffer sizes, pitches, rectangle
 //!    counts, pointers.
-//! 6. Input: only the owner reads the raw input queue; a read with
-//!    nothing waiting times out (at once, or after its timeout); bad
-//!    capacities, pointers and handles.
+//! 6. The cursor: only the owner reads it; a read of the serial it has
+//!    returns at once, one past it times out (at once, or after its
+//!    timeout) with the cursor as it is, on the screen; bad pointers and
+//!    handles.
 //! 7. The scene: only the owner reads it or maps surfaces; a poll and a
 //!    wait with no change time out; bad pointers and handles; windows
 //!    without a surface.
@@ -23,7 +24,7 @@
 use crate::display::{self, Display};
 use crate::{say, sys};
 use alloc::vec;
-use opos_winabi::gui::{self as abi, DisplayInfo, DisplayStats, FrameInfo, InputEvent};
+use opos_winabi::gui::{self as abi, CursorInfo, DisplayInfo, DisplayStats, FrameInfo};
 
 const SUCCESS: i32 = 0;
 const TIMEOUT: i32 = 0x102;
@@ -178,25 +179,26 @@ pub fn run() -> u32 {
         c.status("bad handle", sys::OpWaitForFrame(0x7FF0, 0, core::ptr::null_mut(), core::ptr::null()), 0xC000_0008u32 as i32);
     }
 
-    // 6. Input.
-    let mut ev = [InputEvent::default(); 4];
-    let e = ev.as_mut_ptr().cast::<u8>();
+    // 6. The cursor.
+    let mut cur = CursorInfo::default();
+    let cp = (&raw mut cur).cast::<u8>();
     let zero = 0i64;
-    let mut n = 99u32;
     // SAFETY: valid pointers or deliberately bad ones the kernel checks.
     unsafe {
-        c.status("input read by a non-owner", sys::OpReadInput(viewer, e, 4, &mut n, &zero), ACCESS_DENIED);
-        c.status("input poll", sys::OpReadInput(d.handle, e, 4, &mut n, &zero), TIMEOUT);
-        c.that("no events counted", n == 0);
+        c.status("cursor read by a non-owner", sys::OpReadCursor(viewer, 0, cp, &zero), ACCESS_DENIED);
+        c.status("cursor read", sys::OpReadCursor(d.handle, 0, cp, &zero), SUCCESS);
+        let info = d.info;
+        c.that("the cursor is on the screen", cur.serial > 0 && (0..info.width as i32).contains(&cur.x) && (0..info.height as i32).contains(&cur.y));
+        let serial = cur.serial;
+        c.status("cursor poll", sys::OpReadCursor(d.handle, serial, cp, &zero), TIMEOUT);
+        c.that("the poll says where the cursor is", cur.serial == serial);
         let t0 = sys::now();
         let ms = -10_000i64;
-        c.status("input wait that times out", sys::OpReadInput(d.handle, e, 4, &mut n, &ms), TIMEOUT);
-        c.that("the input wait lasted its timeout", sys::us(sys::now() - t0) >= 1_000);
-        c.status("no room for events", sys::OpReadInput(d.handle, e, 0, &mut n, &zero), INVALID_PARAMETER);
-        c.status("kernel event buffer", sys::OpReadInput(d.handle, 0xFFFF_8000_0000_0000u64 as *mut u8, 4, &mut n, &zero), ACCESS_VIOLATION);
-        c.status("bad count pointer", sys::OpReadInput(d.handle, e, 4, 0x10 as *mut u32, &zero), ACCESS_VIOLATION);
-        c.status("bad timeout pointer", sys::OpReadInput(d.handle, e, 4, &mut n, 0x10 as *const i64), ACCESS_VIOLATION);
-        c.status("input from a bad handle", sys::OpReadInput(0x7FF0, e, 4, &mut n, &zero), 0xC000_0008u32 as i32);
+        c.status("cursor wait that times out", sys::OpReadCursor(d.handle, serial, cp, &ms), TIMEOUT);
+        c.that("the cursor wait lasted its timeout", sys::us(sys::now() - t0) >= 1_000);
+        c.status("kernel cursor buffer", sys::OpReadCursor(d.handle, 0, 0xFFFF_8000_0000_0000u64 as *mut u8, &zero), ACCESS_VIOLATION);
+        c.status("bad cursor timeout pointer", sys::OpReadCursor(d.handle, serial, cp, 0x10 as *const i64), ACCESS_VIOLATION);
+        c.status("cursor from a bad handle", sys::OpReadCursor(0x7FF0, 0, cp, &zero), 0xC000_0008u32 as i32);
     }
 
     // 7. The scene and window surfaces (the windows themselves are the GUI

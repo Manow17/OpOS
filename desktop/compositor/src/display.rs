@@ -5,7 +5,7 @@ use crate::sys;
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_gfx::{Rect, Region, Target};
-use opos_winabi::gui::{self as abi, DisplayInfo, FrameInfo, InputEvent};
+use opos_winabi::gui::{self as abi, CursorInfo, DisplayInfo, FrameInfo};
 
 pub struct Display {
     pub handle: usize,
@@ -87,24 +87,16 @@ impl Display {
         self.frame + sys::now().saturating_sub(self.frame_start) / self.info.frame_period.max(1)
     }
 
-    /// Takes the waiting input events (up to `out.len()`, at most 64),
-    /// waiting for one up to `timeout` (an NT interval: negative is
-    /// relative, in 100 ns units; None waits for ever). Returns the
-    /// NTSTATUS and the number of events.
-    pub fn read_input(&self, out: &mut [InputEvent], timeout: Option<i64>) -> (i32, usize) {
-        let mut n = 0u32;
+    /// The cursor once its serial passes `after`, waiting up to `timeout`
+    /// (an NT interval: negative is relative, in 100 ns units; None waits
+    /// for ever). Returns the NTSTATUS (STATUS_TIMEOUT: the cursor as it
+    /// is) and the cursor.
+    pub fn read_cursor(&self, after: u64, timeout: Option<i64>) -> (i32, CursorInfo) {
+        let mut c = CursorInfo::default();
         let t = timeout.unwrap_or(0);
-        // SAFETY: `out` holds `len` events; valid count and timeout pointers.
-        let s = unsafe {
-            sys::OpReadInput(
-                self.handle,
-                out.as_mut_ptr().cast(),
-                out.len() as u32,
-                &mut n,
-                if timeout.is_some() { &t } else { core::ptr::null() },
-            )
-        };
-        (s, n as usize)
+        // SAFETY: a valid cursor structure and timeout pointer.
+        let s = unsafe { sys::OpReadCursor(self.handle, after, (&raw mut c).cast(), if timeout.is_some() { &t } else { core::ptr::null() }) };
+        (s, c)
     }
 
     /// Presents rectangles `(left, top, right, bottom)` of the back buffer,

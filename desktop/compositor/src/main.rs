@@ -3,18 +3,20 @@
 //! It owns the display, composes layers into a back buffer with
 //! `opos-gfx` and presents the rectangles that changed, once per tick of
 //! the display's frame clock, and the pointer as soon as the mouse moves
-//! (it reads the kernel's raw input queue; `pointer.rs`). Windows of the
+//! (it follows the cursor of the kernel's raw input thread; `pointer.rs`). Windows of the
 //! kernel's window manager are layers whose pixels come from their
 //! surfaces (`windows.rs`). It shows:
 //!
-//! * `opcomp test [program]`: the screenshot scenes, the pointer driven by
+//! * `opcomp test [painter [input]]`: the screenshot scenes, the pointer driven by
 //!   injected input, and the frame-time and input-latency tests
-//!   (`scenes.rs`), driven by the test harness; with a program, then the
-//!   windows that program draws, and frame times while it animates them;
-//! * `opcomp selftest`: checks of the display and input services, run by
+//!   (`scenes.rs`), driven by the test harness; with programs, then the
+//!   windows the first draws, and frame times while it animates them, and
+//!   the second's window driven by injected input (a drag, a size, a
+//!   click, typing, Alt+F4);
+//! * `opcomp selftest`: checks of the display and cursor services, run by
 //!   a kernel self-test (`selftest.rs`);
 //! * `opcomp`: a ten-second animation with a pointer that follows the
-//!   mouse (Esc ends it).
+//!   mouse.
 
 #![no_std]
 #![no_main]

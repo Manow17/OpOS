@@ -24,7 +24,7 @@
 //! an `OPOS-CTEST-NOT-COMPARED: why` line on its standard error (wndshow.c,
 //! when Windows keeps the foreground for the person using the desktop);
 //! the summary lists such builds and why, and they are not counted as
-//! matching.
+//! matching (OpOS's outputs for them go to `build/ctests/not-compared`).
 //!
 //! Both runs use the same runner (`runtests.exe`, win/runner), which starts
 //! each program with `CreateProcessW` and its output redirected to files.
@@ -623,6 +623,11 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         let (want, have) = (&expected[st], &got[st]);
         if let Some(why) = String::from_utf8_lossy(&want.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)) {
             not_compared.push(format!("{st}: {}", why.trim()));
+            // OpOS's outputs are kept, to be looked at.
+            let dir = work.join("not-compared");
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::write(dir.join(format!("{st}.opos.out")), &have.stdout);
+            let _ = fs::write(dir.join(format!("{st}.opos.err")), &have.stderr);
             continue;
         }
         let mut why = Vec::new();

@@ -1426,8 +1426,8 @@ and DWM:
    notifications, as windows with special styles
 ```
 
-* **The window manager is in the kernel** (pieces 3-4 built: windows
-  and messages, surfaces, painting and activation; piece 5 planned).
+* **The window manager is in the kernel** (pieces 3-5 built: windows
+  and messages, surfaces, painting and activation, input routing).
   Win32's
   window semantics are global and synchronous: an HWND is valid in every
   process, `SendMessage` to another thread blocks until that thread
@@ -1652,7 +1652,7 @@ the reach of the layer's shadow and blur (piece 7).
   button-face colour with a one-pixel border and the caption bar in the
   (in)active caption colour, without buttons or text.
 
-### Input (pieces 2 and 9 built; piece 5 planned)
+### Input (pieces 2, 5 and 9 built)
 
 Drivers put events into the kernel's raw input queue
 (`kernel/src/gui/input.rs`), each with a TSC time stamp: keys as set 1
@@ -1686,25 +1686,98 @@ Windows's raw input.
 * **USB** (piece 9; see [USB](#usb-phase-5-piece-9)): keyboards, mice and
   tablets push their events from the xHCI interrupt handler, as the PS/2
   driver does from its IRQs.
-* **Until the window manager exists** (pieces 3-5), the compositor reads
-  the queue itself: `OpReadInput` on its display handle (only the
-  display's owner may read input) returns the events that arrived after
-  it acquired the display, waiting up to a timeout for the first one.
-  opcomp waits there until the next frame tick, so a mouse move is
-  composed and presented when it arrives rather than at the next tick:
-  the pointer follows the mouse as a hardware cursor would, with no frame
-  of delay (`gui_input_latency`). It moves one pixel per count, Windows's
-  default speed without "enhance pointer precision", and its hot spot
-  stays on the screen. The cursor is an arrow of OpOS's own design
-  (`opos_gfx::cursor`: a polygon, anti-aliased by coverage), the
-  topmost layer of the scene.
-* **Planned** (piece 5): a kernel thread, like Windows's raw input
-  thread, takes the events in order, moves the cursor (with an
-  acceleration curve for relative devices), gives the compositor the
-  cursor's new position, hit-tests the windows and posts the input
-  messages to the thread that should get them (capture, then the window
-  under the cursor or the focus window); then the compositor no longer
-  reads the queue.
+* **The raw input thread** (`kernel/src/gui/router.rs`, piece 5), like
+  Windows's RIT: a kernel thread started at boot, the one reader of the
+  queue that routes. It takes the drivers' events and those programs make
+  with `SendInput` in the order they were queued, and keeps the cursor,
+  the asynchronous key state and mouse tracking in the window manager's
+  table, under its lock, so that routing sees windows, capture and focus
+  as one consistent picture.
+  * **Keys**: set 1 scan codes become virtual keys of the US layout
+    (`opos_winabi::kbd`, the same tables user32 uses), update the
+    asynchronous key state and go to the foreground thread: to its focus
+    window as WM_KEYDOWN/WM_KEYUP, as WM_SYSKEYDOWN/WM_SYSKEYUP while Alt
+    is held without Ctrl and for F10, and to its active window as WM_SYS*
+    messages when it has no focus window. lParam carries the repeat
+    count, scan code, extended bit, context bit, previous state and
+    transition as on Windows; a key going down again while its key-down
+    message still waits at the end of the queue adds to that message's
+    repeat count instead, as Windows does.
+  * **The pointer** moves one pixel per count for relative devices
+    (Windows's default speed without "enhance pointer precision"; no
+    acceleration curve), absolute positions scale to the screen as
+    Windows scales them (`v * size >> 16`), and the hot spot stays on the
+    screen. A move, each button transition and each wheel turn become a
+    mouse message, posted in its client form to the thread of the window
+    that captured the mouse, else of the window under the cursor (the
+    highest visible top-level window that contains it, then down through
+    its visible, enabled children). A move replaces a move still waiting
+    in the same queue for the same window, as on Windows.
+  * **Tracking** (`TrackMouseEvent`): a window that asked gets
+    WM_MOUSELEAVE or WM_NCMOUSELEAVE when the cursor leaves it, and
+    WM_MOUSEHOVER when it rests on it for the hover time. When the
+    cursor goes to another window of the same thread, the leave rides on
+    the move posted to that window and is posted when the thread takes
+    the move, so that it comes after it, as on Windows (which posts it as
+    it reads the move).
+  * **The cursor** is published as `CursorInfo` (88 bytes: a serial, the
+    position, buttons, the shape, the time stamp of the event that moved
+    it and the time it was routed, sums of motion and wheel turns, and
+    counts of events and keys). The compositor waits for its serial to
+    move with `OpReadCursor` (only the display's owner may) and draws the
+    cursor there at once, without waiting for the next frame tick
+    (`gui_input_latency`); its cursor layer stays in the same scene as
+    the windows and is raised again after they are restacked. The
+    compositor no longer reads the raw queue (`OpReadInput` is gone).
+* **user32 finishes a mouse message when its thread takes it**, because
+  the kernel never calls into user mode (`win/user32/src/input.rs`), in
+  the order measured on Windows 11 (`inhit`, `insend`): WM_NCHITTEST
+  (none for a captured mouse; HTTRANSPARENT passes the message to the window below, a disabled
+  window gets none), for a button going down WM_PARENTNOTIFY up the
+  parents and WM_MOUSEACTIVATE (which may activate the top-level window
+  and may eat the message), WM_SETCURSOR, then the client message in
+  client coordinates or the WM_NC* message with the hit test; a second
+  click within the double-click time and rectangle becomes a
+  WM_*BUTTONDBLCLK (for the client area only with CS_DBLCLKS).
+  DefWindowProc's hit test follows Windows's frame metrics, including
+  the islands of fixed-frame windows' borders that answer HTCLIENT and
+  the size box. `WindowFromPoint` and the `ChildWindowFromPoint` family,
+  `SetCapture`/`ReleaseCapture` (WM_CAPTURECHANGED), `GetCursorPos`,
+  `SetCursorPos`, `GetLastInputInfo` and `SystemParametersInfo`'s input
+  values are system calls or answered in user32.
+* **Keys in user32** (`win/user32/src/keyboard.rs`): taking a key message
+  updates the thread's key state in the kernel (`GetKeyState`,
+  `GetKeyboardState`; `GetAsyncKeyState` reads the raw input thread's);
+  `TranslateMessage` makes WM_CHAR and WM_SYSCHAR with the US layout's
+  characters as Windows makes them (`ToUnicode`, `ToAscii`,
+  `MapVirtualKey`, `VkKeyScan`, `GetKeyNameText`).
+  DefWindowProc's keys follow Windows's rules: Alt+F4 sends SC_CLOSE only
+  for real input (a sent or posted WM_SYSKEYDOWN does not close), Alt or
+  F10 pressed and released alone sends SC_KEYMENU (the menu itself is
+  piece 11), and WM_SYSCHAR sends SC_KEYMENU with the character (for a
+  space, to the top-level window).
+* **`SendInput`**, `keybd_event` and `mouse_event` copy their records into
+  the raw queue as injected events, so they take the same path as a
+  device: the raw input thread routes them in order with the drivers'
+  events.
+* **Moving and sizing** (`win/user32/src/movesize.rs`): DefWindowProc
+  turns WM_NCLBUTTONDOWN on the caption or a sizing border into
+  WM_SYSCOMMAND SC_MOVE or SC_SIZE, whose default handling runs a loop of
+  its own with the mouse captured: WM_ENTERSIZEMOVE, WM_MOVING or
+  WM_SIZING with the proposed rectangle at each motion (sizes held to the
+  window's WM_GETMINMAXINFO track limits), the window moved with its
+  contents ("show window contents while dragging"), Esc putting it back,
+  WM_EXITSIZEMOVE when the button goes up. Caption buttons are tracked
+  until the button goes up over them.
+* **Not built**: an acceleration curve, other keyboard layouts and dead
+  keys, hooks (`SetWindowsHookEx`), `AttachThreadInput`, `ClipCursor`
+  (accepted, does nothing), cursor shapes other than the arrow and
+  programs' own cursors (`SetCursor` records the shape; the compositor
+  draws the arrow, or nothing for no cursor), DefWindowProc's own
+  tracking of the mouse leaving the frame (Windows posts WM_NCMOUSELEAVE
+  after a click on the caption), a synthetic WM_MOUSEMOVE when windows
+  move under a still cursor, minimizing and maximizing, outline
+  dragging, and the system menu.
 
 ### Testing the desktop headless
 
@@ -1767,18 +1840,31 @@ Windows's raw input.
   steps that would depend on when it does are arranged so they do not
   (see `wndshow.c`). `win/tests/c/helpers/wndlog.h` leaves out the
   messages that depend on the host (IME windows, accessibility, DWM) and
-  keyboard and mouse messages (the tests make no input; a test that does
-  sets `wl_input`). Windows's foreground lock can keep or take the
-  foreground from a test while someone uses the host; `wndshow` then
-  writes an `OPOS-CTEST-NOT-COMPARED: why` line to its standard error and
-  the harness reports that build as not compared.
+  keyboard and mouse messages unless the test sets `wl_input` (the input
+  tests do, and also print what DefWindowProc returned for WM_NCHITTEST,
+  WM_SETCURSOR and WM_MOUSEACTIVATE). Windows's foreground lock can keep
+  or take the foreground from a test while someone uses the host;
+  `wndshow` then writes an `OPOS-CTEST-NOT-COMPARED: why` line to its
+  standard error and the harness reports that build as not compared.
+  The input tests (`win/tests/c/in*.c`) do the same when the host is not
+  idle, when its keyboard layout is not US, or when it drags windows as
+  outlines; they send themselves input with `SendInput` into topmost
+  windows and check the foreground at each step
+  (`win/tests/c/helpers/insend.h`).
 * **A Windows program's windows on the screen.** The GUI test's last
   scene runs `desktop/tests/programs/winpaint.c` (built with the first C
   toolchain found and put on an OpFS disk the guest mounts): the
   compositor starts it, waits for a named event it sets when its windows
   are drawn, takes the screenshot, then lets it animate (a window moving,
   a progress bar filling) while it measures composing
-  (OPOS-METRIC `gui_windows`).
+  (OPOS-METRIC `gui_windows`). The input scene then runs
+  `desktop/tests/programs/wininput.c`, and the harness drives it over QMP
+  with the PS/2 mouse and keyboard: a drag by the caption, a size by the
+  bottom-right corner, a click, typing "Hello1" with Shift and Alt+F4;
+  the compositor checks the window's rectangle after each step and
+  measures how long a drag's move takes to reach the screen
+  (`gui_drag_latency`), and the harness checks the program's log of the
+  messages it got.
 
 ### Fonts and text (planned, piece 6)
 

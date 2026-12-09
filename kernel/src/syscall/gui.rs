@@ -1,17 +1,15 @@
 //! The desktop's system calls (numbers from `opos_winabi::gui::BASE`,
-//! called through win32u.dll): the display device and the raw input queue
-//! here, the window manager's in [`super::user`].
+//! called through win32u.dll): the display device and the cursor here, the
+//! window manager's in [`super::user`].
 
 use super::sync::give;
 use super::{SysResult, arg, object};
 use crate::arch::idt::InterruptFrame;
 use crate::gui::display::{self, DisplayHandle};
-use crate::gui::input;
 use crate::mm::uaccess::{self, write};
 use crate::ntstatus::*;
 use crate::proc::handle::Object;
 use crate::proc::{self, Process};
-use crate::sched::WaitResult;
 use alloc::sync::Arc;
 use opos_winabi::gui as abi;
 
@@ -25,7 +23,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::OP_QUERY_DISPLAY => query_display(f, p),
         abi::OP_WAIT_FOR_FRAME => wait_for_frame(f, p),
         abi::OP_PRESENT_DISPLAY => present_display(f, p),
-        abi::OP_READ_INPUT => read_input(f, p),
+        abi::OP_READ_CURSOR => read_cursor(f, p),
         abi::OP_READ_SCENE => read_scene(f, p),
         abi::OP_MAP_SURFACE => map_surface(f, p),
         n if n >= opos_winabi::user::REGISTER_CLASS => super::user::service(n, f, p),
@@ -131,41 +129,24 @@ fn present_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     Ok(SUCCESS)
 }
 
-/// OpReadInput(handle, out events*, capacity, out count*, timeout* or 0).
-fn read_input(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (h, out, capacity, count, timeout) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? as u32 as usize, arg(f, 3)?, arg(f, 4)?);
+/// OpReadCursor(handle, after, out CursorInfo*, timeout* or 0).
+fn read_cursor(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    use crate::gui::router;
+    let (h, after, out, timeout) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
     let d = handle(p, h)?;
     if !d.owner {
         return Err(ACCESS_DENIED);
     }
-    if capacity == 0 {
-        return Err(INVALID_PARAMETER);
-    }
-    let cap = capacity.min(abi::MAX_READ_EVENTS);
-    let size = size_of::<abi::InputEvent>();
-    if !uaccess::range_ok(out, (cap * size) as u64) {
+    if !uaccess::range_ok(out, size_of::<abi::CursorInfo>() as u64) {
         return Err(ACCESS_VIOLATION);
     }
-    write::<u32>(count, 0)?;
     let deadline = if timeout != 0 { Some(super::deadline_of(uaccess::read::<i64>(timeout)?)) } else { None };
-    let mut buf = [input::EMPTY; abi::MAX_READ_EVENTS];
-    loop {
-        let (n, next) = {
-            let mut r = d.input.lock();
-            let n = r.read(&mut buf[..cap]);
-            (n, r.next)
-        };
-        if n > 0 {
-            // SAFETY: InputEvent is repr(C) with no padding.
-            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n * size) };
-            uaccess::copy_to_user(out, bytes)?;
-            write::<u32>(count, n as u32)?;
-            return Ok(SUCCESS);
-        }
-        if input::wait_beyond(next, deadline, proc::current_killed) != WaitResult::Satisfied {
-            return Ok(TIMEOUT);
-        }
+    let moved = router::wait_cursor(after, deadline, proc::current_killed);
+    if proc::current_killed() {
+        return Err(THREAD_IS_TERMINATING);
     }
+    uaccess::copy_to_user(out, bytes_of(&router::cursor()))?;
+    Ok(if moved { SUCCESS } else { TIMEOUT })
 }
 
 /// OpReadScene(handle, after, out header*, out entries*, capacity, timeout*).

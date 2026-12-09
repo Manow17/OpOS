@@ -14,10 +14,52 @@
    On Windows the tests run on the host's own desktop, where the person
    using it may type or move the mouse over a test window; the tests make
    no input of their own, so keyboard and mouse messages are not printed
-   (a test that makes input sets wl_input). Someone switching windows on
-   the host while a test runs still changes its activation messages. */
+   (a test that makes input sets wl_input, and then also prints what
+   DefWindowProc answers for hit tests, cursors and activation by a
+   click). Someone switching windows on the host while a test runs still
+   changes its activation messages.
+
+   What the procedure prints can be held back (wl_hold) and then printed
+   or dropped (wl_release). */
 #include <windows.h>
+#include <stdarg.h>
 #include <stdio.h>
+
+static char wl_held[65536];
+static int wl_holding, wl_held_len;
+
+/* printf, or into the held text while wl_holding is set. */
+static void wl_printf(const char *fmt, ...)
+{
+    va_list a;
+    va_start(a, fmt);
+    if (wl_holding) {
+        int room = (int)sizeof wl_held - wl_held_len;
+        int n = _vsnprintf(wl_held + wl_held_len, room, fmt, a);
+        wl_held_len = n < 0 || n >= room ? (int)sizeof wl_held - 1 : wl_held_len + n;
+        wl_held[wl_held_len] = 0;
+    } else {
+        vprintf(fmt, a);
+    }
+    va_end(a);
+}
+
+static void wl_hold(void)
+{
+    wl_holding = 1;
+    wl_held_len = 0;
+    wl_held[0] = 0;
+}
+
+/* Prints the held text (if `print`) and stops holding. */
+static void wl_release(int print)
+{
+    wl_holding = 0;
+    if (print)
+        fputs(wl_held, stdout);
+    wl_held_len = 0;
+    wl_held[0] = 0;
+}
 
 /* Prints what an expression gives and the last error it leaves (cleared
    first). */
@@ -106,6 +148,45 @@ static const char *wl_msg(UINT m)
     case WM_ACTIVATEAPP: return "WM_ACTIVATEAPP";
     case WM_NCPAINT: return "WM_NCPAINT";
     case WM_NCACTIVATE: return "WM_NCACTIVATE";
+    case WM_SETCURSOR: return "WM_SETCURSOR";
+    case WM_MOUSEACTIVATE: return "WM_MOUSEACTIVATE";
+    case WM_NCHITTEST: return "WM_NCHITTEST";
+    case WM_NCMOUSEMOVE: return "WM_NCMOUSEMOVE";
+    case WM_NCLBUTTONDOWN: return "WM_NCLBUTTONDOWN";
+    case WM_NCLBUTTONUP: return "WM_NCLBUTTONUP";
+    case WM_NCLBUTTONDBLCLK: return "WM_NCLBUTTONDBLCLK";
+    case WM_NCRBUTTONDOWN: return "WM_NCRBUTTONDOWN";
+    case WM_NCRBUTTONUP: return "WM_NCRBUTTONUP";
+    case WM_KEYDOWN: return "WM_KEYDOWN";
+    case WM_KEYUP: return "WM_KEYUP";
+    case WM_CHAR: return "WM_CHAR";
+    case WM_DEADCHAR: return "WM_DEADCHAR";
+    case WM_SYSKEYDOWN: return "WM_SYSKEYDOWN";
+    case WM_SYSKEYUP: return "WM_SYSKEYUP";
+    case WM_SYSCHAR: return "WM_SYSCHAR";
+    case WM_SYSCOMMAND: return "WM_SYSCOMMAND";
+    case WM_MOUSEMOVE: return "WM_MOUSEMOVE";
+    case WM_LBUTTONDOWN: return "WM_LBUTTONDOWN";
+    case WM_LBUTTONUP: return "WM_LBUTTONUP";
+    case WM_LBUTTONDBLCLK: return "WM_LBUTTONDBLCLK";
+    case WM_RBUTTONDOWN: return "WM_RBUTTONDOWN";
+    case WM_RBUTTONUP: return "WM_RBUTTONUP";
+    case WM_RBUTTONDBLCLK: return "WM_RBUTTONDBLCLK";
+    case WM_MBUTTONDOWN: return "WM_MBUTTONDOWN";
+    case WM_MBUTTONUP: return "WM_MBUTTONUP";
+    case WM_MOUSEWHEEL: return "WM_MOUSEWHEEL";
+    case WM_MOUSEHWHEEL: return "WM_MOUSEHWHEEL";
+    case WM_SIZING: return "WM_SIZING";
+    case WM_CAPTURECHANGED: return "WM_CAPTURECHANGED";
+    case WM_MOVING: return "WM_MOVING";
+    case WM_ENTERSIZEMOVE: return "WM_ENTERSIZEMOVE";
+    case WM_EXITSIZEMOVE: return "WM_EXITSIZEMOVE";
+    case WM_MOUSEHOVER: return "WM_MOUSEHOVER";
+    case WM_MOUSELEAVE: return "WM_MOUSELEAVE";
+    case WM_NCMOUSEHOVER: return "WM_NCMOUSEHOVER";
+    case WM_NCMOUSELEAVE: return "WM_NCMOUSELEAVE";
+    case WM_CONTEXTMENU: return "WM_CONTEXTMENU";
+    case WM_CANCELMODE: return "WM_CANCELMODE";
     }
     return NULL;
 }
@@ -115,34 +196,34 @@ static void wl_print(HWND h, UINT m, WPARAM wp, LPARAM lp, int unicode)
 {
     const char *n = wl_msg(m);
     if (n)
-        printf("  %s %s", wl(h), n);
+        wl_printf("  %s %s", wl(h), n);
     else if (m >= WM_USER)
-        printf("  %s WM_USER+%u", wl(h), m - WM_USER);
+        wl_printf("  %s WM_USER+%u", wl(h), m - WM_USER);
     else
-        printf("  %s msg %04x", wl(h), m);
+        wl_printf("  %s msg %04x", wl(h), m);
     switch (m) {
     case WM_NCCREATE:
     case WM_CREATE: {
         CREATESTRUCTA *c = (CREATESTRUCTA *)lp;
-        printf(" pos %d %d size %d %d style %08lx ex %08lx parent %s menu %llu", c->x, c->y, c->cx, c->cy, (unsigned long)c->style,
+        wl_printf(" pos %d %d size %d %d style %08lx ex %08lx parent %s menu %llu", c->x, c->y, c->cx, c->cy, (unsigned long)c->style,
                (unsigned long)c->dwExStyle, c->hwndParent == HWND_MESSAGE ? "HWND_MESSAGE" : wl(c->hwndParent), (unsigned long long)(ULONG_PTR)c->hMenu);
         if (unicode)
-            printf(" name \"%ls\"", c->lpszName ? (const WCHAR *)c->lpszName : L"(null)");
+            wl_printf(" name \"%ls\"", c->lpszName ? (const WCHAR *)c->lpszName : L"(null)");
         else
-            printf(" name \"%s\"", c->lpszName ? c->lpszName : "(null)");
-        printf(" instance %s param %s", c->hInstance == GetModuleHandleA(NULL) ? "exe" : c->hInstance ? "other" : "null",
+            wl_printf(" name \"%s\"", c->lpszName ? c->lpszName : "(null)");
+        wl_printf(" instance %s param %s", c->hInstance == GetModuleHandleA(NULL) ? "exe" : c->hInstance ? "other" : "null",
                c->lpCreateParams ? (const char *)c->lpCreateParams : "null");
         break;
     }
     case WM_NCCALCSIZE:
         if (wp) {
             NCCALCSIZE_PARAMS *p = (NCCALCSIZE_PARAMS *)lp;
-            printf(" TRUE new %ld %ld %ld %ld old %ld %ld %ld %ld client %ld %ld %ld %ld", p->rgrc[0].left, p->rgrc[0].top, p->rgrc[0].right,
+            wl_printf(" TRUE new %ld %ld %ld %ld old %ld %ld %ld %ld client %ld %ld %ld %ld", p->rgrc[0].left, p->rgrc[0].top, p->rgrc[0].right,
                    p->rgrc[0].bottom, p->rgrc[1].left, p->rgrc[1].top, p->rgrc[1].right, p->rgrc[1].bottom, p->rgrc[2].left, p->rgrc[2].top,
                    p->rgrc[2].right, p->rgrc[2].bottom);
         } else {
             RECT *r = (RECT *)lp;
-            printf(" FALSE %ld %ld %ld %ld", r->left, r->top, r->right, r->bottom);
+            wl_printf(" FALSE %ld %ld %ld %ld", r->left, r->top, r->right, r->bottom);
         }
         break;
     case WM_GETMINMAXINFO: {
@@ -154,7 +235,7 @@ static void wl_print(HWND h, UINT m, WPARAM wp, LPARAM lp, int unicode)
         HWND par = GetAncestor(h, GA_PARENT);
         if (par && par != GetDesktopWindow())
             GetClientRect(par, &pr);
-        printf(" maxsize parent%+ld%+ld maxpos %ld %ld mintrack %ld %ld maxtrack screen%+ld%+ld", i->ptMaxSize.x - pr.right, i->ptMaxSize.y - pr.bottom,
+        wl_printf(" maxsize parent%+ld%+ld maxpos %ld %ld mintrack %ld %ld maxtrack screen%+ld%+ld", i->ptMaxSize.x - pr.right, i->ptMaxSize.y - pr.bottom,
                i->ptMaxPosition.x, i->ptMaxPosition.y, i->ptMinTrackSize.x, i->ptMinTrackSize.y, i->ptMaxTrackSize.x - sw, i->ptMaxTrackSize.y - sh);
         break;
     }
@@ -171,53 +252,115 @@ static void wl_print(HWND h, UINT m, WPARAM wp, LPARAM lp, int unicode)
             if (m == WM_WINDOWPOSCHANGED)
                 flags &= ~SWP_NOZORDER;
         }
-        printf(" %s after %s pos %d %d size %d %d flags %x", wl(p->hwnd), after, p->x, p->y, p->cx, p->cy, flags);
+        wl_printf(" %s after %s pos %d %d size %d %d flags %x", wl(p->hwnd), after, p->x, p->y, p->cx, p->cy, flags);
         break;
     }
     case WM_ACTIVATE:
-        printf(" %u minimized %u %s", LOWORD(wp), HIWORD(wp), wl((HWND)lp));
+        wl_printf(" %u minimized %u %s", LOWORD(wp), HIWORD(wp), wl((HWND)lp));
         break;
     case WM_NCACTIVATE:
-        printf(" %d %s", (int)wp, wl((HWND)lp));
+        wl_printf(" %d %s", (int)wp, wl((HWND)lp));
         break;
     case WM_ACTIVATEAPP:
-        printf(" %d %s", (int)wp, (DWORD)lp == GetCurrentThreadId() ? "this" : "-");
+        wl_printf(" %d %s", (int)wp, (DWORD)lp == GetCurrentThreadId() ? "this" : "-");
         break;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
-        printf(" %s", wl((HWND)wp));
+        wl_printf(" %s", wl((HWND)wp));
         break;
     case WM_NCPAINT:
-        printf(" %s", wp == 1 ? "1" : wp ? "region" : "0");
+        wl_printf(" %s", wp == 1 ? "1" : wp ? "region" : "0");
         break;
     case WM_ERASEBKGND:
-        printf(" %s", wp ? "hdc" : "null");
+        wl_printf(" %s", wp ? "hdc" : "null");
         break;
     case WM_PAINT:
         break;
     case WM_STYLECHANGING:
     case WM_STYLECHANGED: {
         STYLESTRUCT *s = (STYLESTRUCT *)lp;
-        printf(" %d old %08lx new %08lx", (int)wp, (unsigned long)s->styleOld, (unsigned long)s->styleNew);
+        wl_printf(" %d old %08lx new %08lx", (int)wp, (unsigned long)s->styleOld, (unsigned long)s->styleNew);
         break;
     }
     case WM_SIZE:
     case WM_MOVE:
-        printf(" %llu %d %d", (unsigned long long)wp, (short)LOWORD(lp), (short)HIWORD(lp));
+        wl_printf(" %llu %d %d", (unsigned long long)wp, (short)LOWORD(lp), (short)HIWORD(lp));
         break;
     case WM_PARENTNOTIFY:
-        printf(" %s id %u %s", wl_msg(LOWORD(wp)) ? wl_msg(LOWORD(wp)) : "?", HIWORD(wp), wl((HWND)lp));
+        if (LOWORD(wp) >= WM_MOUSEFIRST)
+            wl_printf(" %s at %d %d", wl_msg(LOWORD(wp)) ? wl_msg(LOWORD(wp)) : "?", (short)LOWORD(lp), (short)HIWORD(lp));
+        else
+            wl_printf(" %s id %u %s", wl_msg(LOWORD(wp)) ? wl_msg(LOWORD(wp)) : "?", HIWORD(wp), wl((HWND)lp));
         break;
     case WM_SETTEXT:
         if (unicode)
-            printf(" \"%ls\"", lp ? (const WCHAR *)lp : L"(null)");
+            wl_printf(" \"%ls\"", lp ? (const WCHAR *)lp : L"(null)");
         else
-            printf(" \"%s\"", lp ? (const char *)lp : "(null)");
+            wl_printf(" \"%s\"", lp ? (const char *)lp : "(null)");
+        break;
+    case WM_NCHITTEST:
+        wl_printf(" at %d %d", (short)LOWORD(lp), (short)HIWORD(lp));
+        break;
+    case WM_SETCURSOR:
+        wl_printf(" %s hit %d msg %04x", wl((HWND)wp), (short)LOWORD(lp), HIWORD(lp));
+        break;
+    case WM_MOUSEACTIVATE:
+        wl_printf(" top %s hit %d msg %04x", wl((HWND)wp), (short)LOWORD(lp), HIWORD(lp));
+        break;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP:
+    case WM_MOUSEHOVER:
+        wl_printf(" keys %llx at %d %d", (unsigned long long)wp, (short)LOWORD(lp), (short)HIWORD(lp));
+        break;
+    case WM_MOUSEWHEEL:
+    case WM_MOUSEHWHEEL:
+        wl_printf(" keys %x delta %d at %d %d", LOWORD(wp), (short)HIWORD(wp), (short)LOWORD(lp), (short)HIWORD(lp));
+        break;
+    case WM_NCMOUSEMOVE:
+    case WM_NCLBUTTONDOWN:
+    case WM_NCLBUTTONUP:
+    case WM_NCLBUTTONDBLCLK:
+    case WM_NCRBUTTONDOWN:
+    case WM_NCRBUTTONUP:
+    case WM_NCMOUSEHOVER:
+        wl_printf(" hit %lld at %d %d", (long long)wp, (short)LOWORD(lp), (short)HIWORD(lp));
+        break;
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+    case WM_CHAR:
+    case WM_SYSCHAR:
+    case WM_DEADCHAR:
+        wl_printf(" %04llx rep %u scan %02x ext %u alt %u prev %u up %u", (unsigned long long)wp, (unsigned)(lp & 0xFFFF), (unsigned)((lp >> 16) & 0xFF),
+                  (unsigned)((lp >> 24) & 1), (unsigned)((lp >> 29) & 1), (unsigned)((lp >> 30) & 1), (unsigned)((lp >> 31) & 1));
+        break;
+    case WM_CAPTURECHANGED:
+        wl_printf(" %s", wl((HWND)lp));
+        break;
+    case WM_SYSCOMMAND:
+        wl_printf(" %04llx at %d %d", (unsigned long long)wp, (short)LOWORD(lp), (short)HIWORD(lp));
+        break;
+    case WM_MOVING:
+    case WM_SIZING: {
+        RECT *r = (RECT *)lp;
+        wl_printf(" edge %lld %ld %ld %ld %ld", (long long)wp, r->left, r->top, r->right, r->bottom);
+        break;
+    }
+    case WM_CONTEXTMENU:
+        wl_printf(" %s at %d %d", wl((HWND)wp), (short)LOWORD(lp), (short)HIWORD(lp));
         break;
     default:
-        printf(" %lld %lld", (long long)wp, (long long)lp);
+        wl_printf(" %lld %lld", (long long)wp, (long long)lp);
     }
-    printf("\n");
+    wl_printf("\n");
 }
 
 /* Set by a test that makes input: keyboard and mouse messages are then
@@ -260,6 +403,13 @@ static LRESULT wl_common(HWND h, UINT m, WPARAM wp, LPARAM lp, int unicode)
         DWORD e = GetLastError();
         wl_print(h, m, wp, lp, unicode);
         SetLastError(e);
+    }
+    if (wl_input && wl_on && (m == WM_NCHITTEST || m == WM_SETCURSOR || m == WM_MOUSEACTIVATE)) {
+        LRESULT r = unicode ? DefWindowProcW(h, m, wp, lp) : DefWindowProcA(h, m, wp, lp);
+        DWORD e = GetLastError();
+        wl_printf("  = %lld\n", (long long)r);
+        SetLastError(e);
+        return r;
     }
     if (m == WM_NCCREATE && wl_nccreate_result != 1) {
         LRESULT r = wl_nccreate_result;

@@ -3,8 +3,12 @@
 //! checks) and for comparing with Windows (the same program runs there).
 //! It prints one `OPOS-METRIC user32_ns ...` line: nanoseconds a
 //! SendMessage to a window of the same thread, a SendMessage to a window
-//! of another thread (which waits in GetMessage), and a PostMessage
-//! followed by the PeekMessage that takes it.
+//! of another thread (which waits in GetMessage), a PostMessage followed
+//! by the PeekMessage that takes it, a key pressed and released with
+//! SendInput until its WM_KEYUP is taken (through the raw input thread;
+//! the key is F24, which programs ignore, and none is sent unless the
+//! program's window has the foreground: else 0), and GetKeyState and
+//! GetAsyncKeyState.
 
 #![no_std]
 #![no_main]
@@ -65,7 +69,39 @@ unsafe extern "system" {
     fn GetMessageW(m: *mut Msg, h: usize, min: u32, max: u32) -> i32;
     fn DispatchMessageW(m: *const Msg) -> isize;
     fn PostQuitMessage(code: i32);
+    fn SetForegroundWindow(h: usize) -> i32;
+    fn GetForegroundWindow() -> usize;
+    fn SetFocus(h: usize) -> usize;
+    fn GetFocus() -> usize;
+    fn SendInput(count: u32, inputs: *const Input, size: i32) -> u32;
+    fn GetKeyState(vk: i32) -> i16;
+    fn GetAsyncKeyState(vk: i32) -> i16;
+    fn MsgWaitForMultipleObjects(count: u32, handles: *const usize, all: i32, ms: u32, mask: u32) -> u32;
 }
+
+/// INPUT for a key (40 bytes on x64; the union starts at offset 8).
+#[repr(C)]
+struct Input {
+    kind: u32,
+    pad0: u32,
+    vk: u16,
+    scan: u16,
+    flags: u32,
+    time: u32,
+    extra: usize,
+    pad: [u8; 8],
+}
+
+const _: () = assert!(size_of::<Input>() == 40);
+
+const INPUT_KEYBOARD: u32 = 1;
+const KEYEVENTF_KEYUP: u32 = 2;
+const VK_F24: u16 = 0x87;
+const WM_KEYDOWN: u32 = 0x100;
+const WM_KEYUP: u32 = 0x101;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const QS_ALLINPUT: u32 = 0x04FF;
+const WAIT_TIMEOUT: u32 = 0x102;
 
 const WM_USER: u32 = 0x400;
 const WS_POPUP: u32 = 0x8000_0000;
@@ -213,6 +249,94 @@ pub extern "system" fn start() -> ! {
         check(got == POST, b"posted messages");
         DestroyWindow(h);
 
+        // A key through SendInput, the raw input thread and the queue, to
+        // a window of this thread with the focus.
+        let k = CreateWindowExW(0, c.class_name, core::ptr::null(), WS_POPUP | WS_VISIBLE, 0, 0, 8, 8, 0, 0, 0, 0);
+        check(k != 0, b"CreateWindowExW (visible)");
+        SetForegroundWindow(k);
+        SetFocus(k);
+        while PeekMessageW(&mut m, 0, 0, 0, PM_REMOVE) != 0 {
+            DispatchMessageW(&m);
+        }
+        const KEYS: u64 = 2_000;
+        let mut key = 0;
+        if GetForegroundWindow() == k {
+            let ev = |flags| Input { kind: INPUT_KEYBOARD, pad0: 0, vk: VK_F24, scan: 0, flags, time: 0, extra: 0, pad: [0; 8] };
+            let pair = [ev(0), ev(KEYEVENTF_KEYUP)];
+            let (mut downs, mut ups, mut other, mut seen, mut last) = (0u64, 0u64, 0u32, 0u64, 0u32);
+            let t0 = now();
+            'keys: for _ in 0..KEYS {
+                if SendInput(2, pair.as_ptr(), size_of::<Input>() as i32) != 2 {
+                    check(false, b"SendInput");
+                    break;
+                }
+                loop {
+                    if PeekMessageW(&mut m, 0, 0, 0, PM_REMOVE) == 0 {
+                        if MsgWaitForMultipleObjects(0, core::ptr::null(), 0, 2_000, QS_ALLINPUT) == WAIT_TIMEOUT {
+                            break 'keys;
+                        }
+                        continue;
+                    }
+                    DispatchMessageW(&m);
+                    seen += 1;
+                    last = m.message;
+                    if m.wparam != usize::from(VK_F24) {
+                        continue;
+                    }
+                    match m.message {
+                        WM_KEYDOWN => downs += 1,
+                        WM_KEYUP => {
+                            ups += 1;
+                            break;
+                        }
+                        _ => other = m.message,
+                    }
+                }
+            }
+            key = ns(now() - t0, KEYS);
+            if other != 0 {
+                let mut b = [0u8; 24];
+                out(b"F24 came as message ");
+                out(num(u64::from(other), &mut b));
+                out(b"\r\n");
+            }
+            if downs != KEYS || ups != KEYS {
+                // What the thread saw, for the failure below.
+                let mut b = [0u8; 24];
+                for (what, v) in [
+                    (&b"keys down "[..], downs),
+                    (b", up ", ups),
+                    (b"; messages taken ", seen),
+                    (b", the last ", u64::from(last)),
+                    (b"; focus ", GetFocus() as u64),
+                    (b", foreground ", GetForegroundWindow() as u64),
+                    (b", window ", k as u64),
+                    (b", F24's async state ", u64::from(GetAsyncKeyState(i32::from(VK_F24)) as u16)),
+                ] {
+                    out(what);
+                    out(num(v, &mut b));
+                }
+                out(b"\r\n");
+            }
+            check(downs == KEYS && ups == KEYS, b"keys through SendInput");
+        }
+        DestroyWindow(k);
+
+        // The key state.
+        const STATES: u64 = 20_000;
+        let mut down = 0;
+        let t0 = now();
+        for i in 0..STATES {
+            down += i32::from(GetKeyState(0x10 + (i % 2) as i32) < 0);
+        }
+        let key_state = ns(now() - t0, STATES);
+        let t0 = now();
+        for i in 0..STATES {
+            down += i32::from(GetAsyncKeyState(0x10 + (i % 2) as i32) < 0);
+        }
+        let async_state = ns(now() - t0, STATES);
+        let _ = down;
+
         let mut b = [0u8; 24];
         out(b"OPOS-METRIC user32_ns send_same_thread=");
         out(num(same, &mut b));
@@ -220,6 +344,12 @@ pub extern "system" fn start() -> ! {
         out(num(cross, &mut b));
         out(b" post_peek=");
         out(num(post, &mut b));
+        out(b" sendinput_key=");
+        out(num(key, &mut b));
+        out(b" getkeystate=");
+        out(num(key_state, &mut b));
+        out(b" getasynckeystate=");
+        out(num(async_state, &mut b));
         out(b"\r\n");
         ExitProcess(FAILURES.load(Ordering::Relaxed) as u32)
     }

@@ -28,6 +28,12 @@
 //! * SendMessageTimeout gives up after its timeout: a message not taken
 //!   yet is taken back; one being handled is answered into the void.
 //! * When a thread ends, the messages sent to it are answered with 0.
+//! * Input (keyboard and mouse messages from the raw input thread) has a
+//!   queue of its own, looked at after the posted messages and before
+//!   WM_QUIT. A mouse move replaces one at the end of the input queue
+//!   for the same window. Taking an input message updates the thread's
+//!   key state (GetKeyState); every message's point is where the cursor
+//!   was when it was posted (GetMessagePos).
 
 use crate::ntstatus::*;
 use crate::proc::dispatcher::{self, DCell, Guard, Header, Waitable};
@@ -41,11 +47,16 @@ use opos_winabi::user as abi;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_PAINT: u32 = 0x000F;
+const WM_NCMOUSEHOVER: u32 = 0x02A0;
+const WM_MOUSEHOVER: u32 = 0x02A1;
 
 /// Internal wake bit: the answer the thread waits for in SendMessage came.
 const QS_REPLY: u32 = 0x8000_0000;
+/// Internal wake bit: an activation event waits ([`post_event`]).
+const QS_EVENT: u32 = 0x4000_0000;
+const QS_INPUT: u32 = abi::QS_KEY | abi::QS_MOUSEMOVE | abi::QS_MOUSEBUTTON;
 /// What GetMessage and PeekMessage look at.
-const QS_ANY: u32 = abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE | abi::QS_TIMER | abi::QS_SENDMESSAGE | abi::QS_PAINT;
+const QS_ANY: u32 = abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE | abi::QS_TIMER | abi::QS_SENDMESSAGE | abi::QS_PAINT | QS_INPUT | QS_EVENT;
 /// Most messages a queue holds (Windows's default USERPostMessageLimit).
 pub const POST_LIMIT: usize = 10_000;
 /// SetTimer's limits (USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM).
@@ -63,6 +74,67 @@ struct Posted {
     wparam: u64,
     lparam: u64,
     time: u32,
+    /// The cursor when it was posted.
+    pt: (i32, i32),
+}
+
+/// An input message from the raw input thread.
+#[derive(Clone, Copy)]
+pub struct Input {
+    /// The window under the cursor or that captured the mouse (mouse),
+    /// the focus or active window (keys).
+    pub hwnd: u32,
+    /// Keys: the message as delivered. Mouse: the client message.
+    pub msg: u32,
+    pub wparam: u64,
+    /// Keys only (user32 makes the mouse's from the point).
+    pub lparam: u64,
+    /// The cursor (screen).
+    pub x: i32,
+    pub y: i32,
+    pub time: u32,
+    /// `abi::INPUT_*`.
+    pub flags: u32,
+    /// A mouse move that may replace the one before it.
+    pub coalesce: bool,
+    /// The key or button (left or right side for shift keys) whose state
+    /// changes when the message is taken; 0: none.
+    pub vk: u8,
+    /// A window of the same thread the cursor left (TrackMouseEvent): its
+    /// WM_MOUSELEAVE (WM_NCMOUSELEAVE with `leave_nc`) is posted when this
+    /// message is taken, so that it comes after it, as on Windows. 0: none.
+    pub leave: u32,
+    pub leave_nc: bool,
+}
+
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// Something another thread did that the queue's thread must act on the
+/// next time it looks at its queue: `abi::EV_*`, a window and the other
+/// thread.
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub kind: u32,
+    pub hwnd: u32,
+    pub other: u64,
+}
+
+/// TrackMouseEvent's hover timer.
+#[derive(Clone, Copy)]
+struct Hover {
+    hwnd: u32,
+    /// Where the cursor rested when the timer (re)started, and the
+    /// window's client origin (for the message's client coordinates).
+    x: i32,
+    y: i32,
+    origin: (i32, i32),
+    period: u64,
+    due: u64,
+    nc: bool,
+    announced: bool,
 }
 
 /// How a sent message is answered.
@@ -183,6 +255,17 @@ struct State {
     answered: bool,
     /// The thread's windows that need WM_PAINT ([`paint_need`]).
     paints: u32,
+    input: VecDeque<Input>,
+    /// The thread's key state (GetKeyState): bit 0x80 down, bit 1
+    /// toggled.
+    keys: [u8; 256],
+    /// The point of the last message the thread took (GetMessagePos).
+    last_pt: (i32, i32),
+    /// The last mouse input message the thread took (HTTRANSPARENT passes
+    /// it on).
+    last_input: Option<Input>,
+    hover: Option<Hover>,
+    events: VecDeque<Event>,
 }
 
 pub struct Queue {
@@ -244,6 +327,12 @@ fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
             last_look: now(),
             answered: false,
             paints: 0,
+            input: VecDeque::new(),
+            keys: [0; 256],
+            last_pt: (0, 0),
+            last_input: None,
+            hover: None,
+            events: VecDeque::new(),
         }),
         alive: AtomicBool::new(true),
     })
@@ -269,11 +358,17 @@ impl State {
         if !self.sent.is_empty() || !self.callbacks.is_empty() {
             b |= abi::QS_SENDMESSAGE;
         }
-        if self.timers.iter().any(|x| x.due <= t) {
+        if self.timers.iter().any(|x| x.due <= t) || self.hover.is_some_and(|h| h.due <= t) {
             b |= abi::QS_TIMER;
+        }
+        for i in &self.input {
+            b |= input_kind(i);
         }
         if self.answered {
             b |= QS_REPLY;
+        }
+        if !self.events.is_empty() {
+            b |= QS_EVENT;
         }
         if self.paints > 0 {
             b |= abi::QS_PAINT;
@@ -290,11 +385,19 @@ impl State {
                 self.new_status |= abi::QS_TIMER;
             }
         }
+        if let Some(h) = &mut self.hover {
+            if h.due <= t && !h.announced {
+                h.announced = true;
+                self.new_wait |= abi::QS_TIMER;
+                self.new_status |= abi::QS_TIMER;
+            }
+        }
     }
 
     /// The earliest time a timer not yet reported becomes due.
     fn next_due(&self) -> Option<u64> {
-        self.timers.iter().filter(|x| !x.announced).map(|x| x.due).min()
+        let hover = self.hover.filter(|h| !h.announced).map(|h| h.due);
+        self.timers.iter().filter(|x| !x.announced).map(|x| x.due).chain(hover).min()
     }
 
     fn arrived(&mut self, bits: u32) {
@@ -345,10 +448,148 @@ pub fn post(q: &Arc<Queue>, hwnd: u32, msg: u32, wparam: u64, lparam: u64) -> Re
         return Err(abi::win32_error(1816)); // ERROR_NOT_ENOUGH_QUOTA
     }
     st.posted.try_reserve(1).map_err(|_| NO_MEMORY)?;
-    st.posted.push_back(Posted { hwnd, msg, wparam, lparam, time: ms_now() });
+    st.posted.push_back(Posted { hwnd, msg, wparam, lparam, time: ms_now(), pt: super::router::position() });
     st.arrived(abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE);
     update(&mut g, q);
     Ok(())
+}
+
+/// The QS_* kind of an input message.
+fn input_kind(i: &Input) -> u32 {
+    if i.flags & abi::INPUT_MOUSE == 0 {
+        abi::QS_KEY
+    } else if i.msg == super::router::WM_MOUSEMOVE {
+        abi::QS_MOUSEMOVE
+    } else {
+        abi::QS_MOUSEBUTTON
+    }
+}
+
+/// The raw input thread posts input message `i` to `q` (dropped if the
+/// queue is full or its thread is gone). As on Windows (measured by
+/// win/tests/c/insend.c), a mouse move replaces one for the same window at
+/// the end of the input queue, and a key going down again (a repeat)
+/// while its WM_KEYDOWN or WM_SYSKEYDOWN is still at the end adds one to
+/// that message's repeat count instead of queueing another.
+pub fn post_input(q: &Arc<Queue>, i: Input) {
+    let mut g = dispatcher::lock();
+    if !q.alive.load(Ordering::Acquire) {
+        return;
+    }
+    let st = q.st.get(&mut g);
+    if let Some(last) = st.input.back_mut() {
+        if i.coalesce && last.coalesce && last.msg == i.msg && last.hwnd == i.hwnd && last.flags == i.flags {
+            let leave = if i.leave != 0 { (i.leave, i.leave_nc) } else { (last.leave, last.leave_nc) };
+            *last = i;
+            (last.leave, last.leave_nc) = leave;
+            st.arrived(abi::QS_MOUSEMOVE);
+            update(&mut g, q);
+            return;
+        }
+        let repeat = matches!(i.msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && last.msg == i.msg
+            && last.hwnd == i.hwnd
+            && last.wparam == i.wparam
+            && last.flags == i.flags
+            && (last.lparam >> 16) & 0x3FFF == (i.lparam >> 16) & 0x3FFF
+            && last.lparam & 0xFFFF < 0xFFFF;
+        if repeat {
+            last.lparam += 1;
+            st.arrived(abi::QS_KEY);
+            update(&mut g, q);
+            return;
+        }
+    }
+    if st.input.len() >= POST_LIMIT || st.input.try_reserve(1).is_err() {
+        return;
+    }
+    st.input.push_back(i);
+    st.arrived(input_kind(&i));
+    update(&mut g, q);
+}
+
+/// Queues activation event `e` for `q`'s thread.
+pub fn post_event(q: &Arc<Queue>, e: Event) {
+    let mut g = dispatcher::lock();
+    if !q.alive.load(Ordering::Acquire) {
+        return;
+    }
+    let st = q.st.get(&mut g);
+    if st.events.try_reserve(1).is_err() {
+        return;
+    }
+    st.events.push_back(e);
+    st.arrived(QS_EVENT);
+    update(&mut g, q);
+}
+
+/// HTTRANSPARENT: the last mouse input message `q`'s thread took.
+pub fn last_input(q: &Arc<Queue>) -> Option<Input> {
+    let mut g = dispatcher::lock();
+    q.st.get(&mut g).last_input
+}
+
+/// TrackMouseEvent(TME_HOVER): starts `q`'s hover timer for `hwnd` with
+/// the cursor at (`x`, `y`).
+pub fn arm_hover(q: &Arc<Queue>, hwnd: u32, x: i32, y: i32, origin: (i32, i32), ms: u32, nc: bool) {
+    let period = ms_to_ticks(u64::from(ms.max(1)));
+    let mut g = dispatcher::lock();
+    q.st.get(&mut g).hover = Some(Hover { hwnd, x, y, origin, period, due: now() + period, nc, announced: false });
+    update(&mut g, q);
+}
+
+/// The cursor moved to (`x`, `y`) over `hwnd`: its hover timer starts
+/// again if the cursor left the hover rectangle.
+pub fn hover_moved(q: &Arc<Queue>, hwnd: u32, x: i32, y: i32, t: u64) {
+    let mut g = dispatcher::lock();
+    let st = q.st.get(&mut g);
+    if let Some(h) = &mut st.hover {
+        let half = super::router::HOVER_SIZE / 2;
+        if h.hwnd == hwnd && ((x - h.x).abs() > half || (y - h.y).abs() > half) {
+            h.x = x;
+            h.y = y;
+            h.due = t + h.period;
+            h.announced = false;
+        }
+    }
+}
+
+/// Stops `q`'s hover timer for `hwnd`.
+pub fn cancel_hover(q: &Arc<Queue>, hwnd: u32) {
+    let mut g = dispatcher::lock();
+    let st = q.st.get(&mut g);
+    if st.hover.is_some_and(|h| h.hwnd == hwnd) {
+        st.hover = None;
+    }
+}
+
+/// Whether `q`'s hover timer runs for `hwnd`, and its time (ms).
+pub fn hover_of(q: &Arc<Queue>, hwnd: u32) -> Option<u32> {
+    let mut g = dispatcher::lock();
+    let h = q.st.get(&mut g).hover.filter(|h| h.hwnd == hwnd)?;
+    Some(crate::time::ticks_to_us(h.period).div_ceil(1000) as u32)
+}
+
+/// GetKeyState: the thread's state of `vk`.
+pub fn key_state(q: &Arc<Queue>, vk: u8) -> u8 {
+    let mut g = dispatcher::lock();
+    q.st.get(&mut g).keys[usize::from(vk)]
+}
+
+/// GetKeyboardState and SetKeyboardState.
+pub fn keyboard(q: &Arc<Queue>, set: Option<&[u8; 256]>) -> [u8; 256] {
+    let mut g = dispatcher::lock();
+    let st = q.st.get(&mut g);
+    if let Some(k) = set {
+        st.keys = *k;
+    }
+    st.keys
+}
+
+/// GetMessagePos: the point of the last message the thread took.
+pub fn message_pos(q: &Arc<Queue>) -> (i32, i32) {
+    let mut g = dispatcher::lock();
+    q.st.get(&mut g).last_pt
 }
 
 /// PostQuitMessage: sets the quit flag with `code` (the last call wins).
@@ -367,6 +608,36 @@ pub fn forget_window(q: &Arc<Queue>, hwnd: u32) {
     let st = q.st.get(&mut g);
     st.posted.retain(|m| m.hwnd != hwnd);
     st.timers.retain(|t| t.hwnd != hwnd);
+    // Key messages go to the focus window as it is when they are taken. A
+    // mouse message dropped with a leave for another window passes it on
+    // to the next message (or posts it if there is none).
+    let mut leave = None;
+    st.input.retain_mut(|m| {
+        if m.leave == hwnd {
+            m.leave = 0;
+        }
+        if let Some((l, nc)) = leave.take() {
+            if m.leave == 0 {
+                (m.leave, m.leave_nc) = (l, nc);
+            } else {
+                leave = Some((l, nc));
+            }
+        }
+        let keep = m.hwnd != hwnd || m.flags & abi::INPUT_MOUSE == 0;
+        if !keep && m.leave != 0 {
+            leave = Some((m.leave, m.leave_nc));
+        }
+        keep
+    });
+    if let Some((l, nc)) = leave {
+        if st.posted.len() < POST_LIMIT && st.posted.try_reserve(1).is_ok() {
+            let msg = if nc { WM_NCMOUSELEAVE } else { WM_MOUSELEAVE };
+            st.posted.push_back(Posted { hwnd: l, msg, wparam: 0, lparam: 0, time: ms_now(), pt: super::router::position() });
+        }
+    }
+    if st.hover.is_some_and(|h| h.hwnd == hwnd) {
+        st.hover = None;
+    }
 }
 
 /// One more (`more`) or one fewer of `q`'s thread's windows needs
@@ -468,6 +739,25 @@ impl Filter {
     fn kind(&self, qs: u32) -> bool {
         self.kinds == 0 || self.kinds & qs != 0
     }
+
+    /// Whether input message `i` may match: a mouse message's range is
+    /// checked for the forms user32 may turn it into (non-client, double
+    /// click).
+    fn input_ok(&self, i: &Input) -> bool {
+        if !self.hwnd_ok(i.hwnd) || !self.kind(input_kind(i)) {
+            return false;
+        }
+        if i.flags & abi::INPUT_MOUSE == 0 || self.msg_ok(i.msg) {
+            return self.msg_ok(i.msg);
+        }
+        let nc = match i.msg {
+            0x0200..=0x0209 => Some(i.msg - 0x0160),
+            0x020B..=0x020D => Some(i.msg - 0x0160),
+            _ => None,
+        };
+        let dbl = matches!(i.msg, 0x0201 | 0x0204 | 0x0207 | 0x020B).then_some(i.msg + 2);
+        nc.is_some_and(|m| self.msg_ok(m) || self.msg_ok(m + 2)) || dbl.is_some_and(|m| self.msg_ok(m))
+    }
 }
 
 /// What looking at the queue found.
@@ -481,6 +771,10 @@ pub enum Got {
     /// One of the thread's windows needs WM_PAINT (the caller finds
     /// which, under the window manager's lock).
     Paint,
+    /// An input message, and its `abi::INPUT_*` flags.
+    Input(abi::Message, u32),
+    /// An activation event (taken whatever the filter).
+    Event(Event),
 }
 
 /// GetMessage, PeekMessage and WaitMessage on the caller's queue `q`:
@@ -525,14 +819,41 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
             }
         }
         let st = q.st.get(&mut g);
+        if let Some(e) = st.events.pop_front() {
+            return Ok(Got::Event(e));
+        }
         if f.kind(abi::QS_POSTMESSAGE) {
             if let Some(i) = st.posted.iter().position(|m| f.hwnd_ok(m.hwnd) && f.msg_ok(m.msg)) {
                 let m = if remove { st.posted.remove(i).unwrap() } else { st.posted[i] };
                 if remove {
                     st.last_time = m.time;
+                    st.last_pt = m.pt;
                 }
-                return Ok(Got::Posted(abi::Message { hwnd: u64::from(m.hwnd), message: m.msg, time: m.time, wparam: m.wparam, lparam: m.lparam, pt_x: 0, pt_y: 0 }));
+                return Ok(Got::Posted(abi::Message { hwnd: u64::from(m.hwnd), message: m.msg, time: m.time, wparam: m.wparam, lparam: m.lparam, pt_x: m.pt.0, pt_y: m.pt.1 }));
             }
+        }
+        if let Some(i) = st.input.iter().position(|m| f.input_ok(m)) {
+            let m = if remove { st.input.remove(i).unwrap() } else { st.input[i] };
+            if remove {
+                st.last_time = m.time;
+                st.last_pt = (m.x, m.y);
+                if m.vk != 0 {
+                    let down = matches!(m.msg, 0x0100 | 0x0104 | 0x0201 | 0x0204 | 0x0207 | 0x020B);
+                    super::router::update_keys(&mut st.keys, m.vk, down);
+                }
+                if m.flags & abi::INPUT_MOUSE != 0 {
+                    st.last_input = Some(m);
+                }
+                if m.leave != 0 && st.posted.len() < POST_LIMIT && st.posted.try_reserve(1).is_ok() {
+                    let msg = if m.leave_nc { WM_NCMOUSELEAVE } else { WM_MOUSELEAVE };
+                    st.posted.push_back(Posted { hwnd: m.leave, msg, wparam: 0, lparam: 0, time: ms_now(), pt: super::router::position() });
+                    st.arrived(abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE);
+                }
+            }
+            let msg = abi::Message { hwnd: u64::from(m.hwnd), message: m.msg, time: m.time, wparam: m.wparam, lparam: m.lparam, pt_x: m.x, pt_y: m.y };
+            return Ok(Got::Input(msg, m.flags | if remove { abi::INPUT_REMOVED } else { 0 }));
+        }
+        if f.kind(abi::QS_POSTMESSAGE) {
             if st.posted.is_empty() {
                 if let Some(code) = st.quit {
                     if remove {
@@ -556,6 +877,18 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                     x.due = t + x.period;
                     x.announced = false;
                     st.last_time = m.time;
+                }
+                return Ok(Got::Posted(m));
+            }
+            if let Some(h) = st.hover.filter(|h| h.due <= t && f.hwnd_ok(h.hwnd) && f.msg_ok(if h.nc { WM_NCMOUSEHOVER } else { WM_MOUSEHOVER })) {
+                let (x, y) = super::router::position();
+                let (msg, wparam, (px, py)) = if h.nc { (WM_NCMOUSEHOVER, 0, (x, y)) } else { (WM_MOUSEHOVER, u64::from(super::router::mk()), (x - h.origin.0, y - h.origin.1)) };
+                let lparam = u64::from(px as u16) | (u64::from(py as u16) << 16);
+                let m = abi::Message { hwnd: u64::from(h.hwnd), message: msg, time: ms_now(), wparam, lparam, pt_x: x, pt_y: y };
+                if remove {
+                    st.hover = None;
+                    st.last_time = m.time;
+                    st.last_pt = (x, y);
                 }
                 return Ok(Got::Posted(m));
             }
@@ -816,6 +1149,9 @@ pub fn thread_ending(q: &Arc<Queue>) {
     st.posted.clear();
     st.callbacks.clear();
     st.timers.clear();
+    st.input.clear();
+    st.hover = None;
+    st.events.clear();
     st.quit = None;
     for s in sent.iter().chain(receiving.iter()) {
         answer(&mut g, s, 0, Vec::new());

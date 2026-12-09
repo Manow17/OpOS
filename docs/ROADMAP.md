@@ -265,6 +265,32 @@ tests of Phase 4 are.
    *Exit:* C programs that send themselves input with `SendInput` log the
    same messages as on Windows; QMP-driven drags and typing (screenshots
    and logs).
+   *(done)* The raw input thread (a kernel thread started at boot) routes
+   the drivers' events and `SendInput`'s in order: keys as US-layout
+   virtual keys to the foreground thread's focus window, mouse messages to
+   the capture or the window under the cursor; it publishes the cursor,
+   which the compositor now follows (`OpReadCursor` replaced
+   `OpReadInput`). user32 finishes mouse messages when the thread takes
+   them (hit test, WM_PARENTNOTIFY, WM_MOUSEACTIVATE, WM_SETCURSOR, client
+   or non-client message, double clicks), since the kernel never calls
+   into user mode; DefWindowProc moves and sizes windows by their frames
+   in a loop of its own. Four C programs: `inhit` (hit tests, window from
+   point, DefWindowProc's answers and keys, capture), `inkeys` (the US
+   layout) and `insend` (input sent with `SendInput`: mouse, activation,
+   capture, hover and leave, keys and repeats) match Windows in all four
+   builds; `indrag` (moves and sizes) says NOT-COMPARED on a host that
+   drags outlines, as the build PC does (the input tests also do when the
+   host is in use or its layout is not US). The GUI test drags, sizes, clicks and types into a Windows
+   program over QMP (four screenshots and the program's log). A move
+   reaches the screen ~65-125 µs after its interrupt; a SendInput key
+   reaches its window in ~28 µs (Windows: ~187 µs). Left out: other
+   layouts and dead keys, hooks, `AttachThreadInput`, raw input for
+   programs, cursor shapes other than the arrow and programs' own
+   cursors, `ClipCursor`, DefWindowProc's own tracking of the mouse
+   leaving the frame (WM_NCMOUSELEAVE after a caption click), made-up
+   moves when windows move under a still cursor, minimize, maximize,
+   menus and the system menu (SC_KEYMENU does nothing), outline dragging,
+   an acceleration curve; `GetKeyState` is a system call.
 6. **Text.** OpOS's own TrueType reader and anti-aliased rasterizer and
    its own fonts, Op Sans and Op Mono (see the design); a glyph cache;
    gdi32's `CreateFont`/font mapping with the substitutes for Windows's

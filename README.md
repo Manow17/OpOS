@@ -13,7 +13,7 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > installs itself to a disk and boots from it. It runs unmodified Windows
 > console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
 > `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`, `vcruntime140_1`,
-> `version`, `user32` and `gdi32` load them and their DLLs, and 79 C and C++ test
+> `version`, `user32` and `gdi32` load them and their DLLs, and 83 C and C++ test
 > programs, each built up to five ways,
 > print byte for byte what they print on Windows. It has a registry with
 > Windows-format hive files, synchronisation objects, threads with APCs
@@ -42,10 +42,14 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > process and the compositor shows; showing, moving and activating
 > windows, update regions, WM_PAINT and window DCs follow Windows's
 > order, and lines, rectangles, polygons, regions and bitmaps of every
-> depth come out pixel for pixel as on Windows.
+> depth come out pixel for pixel as on Windows. Input reaches windows: a
+> raw input thread in the kernel routes keys and mouse messages, with hit
+> testing, capture, activation by a click, the US keyboard layout and
+> `SendInput`, and windows can be dragged and sized by their frames.
 > Screenshots taken over QEMU's QMP, with input injected the same way, are
-> compared with reference images, among them a Windows program's windows.
-> **Not yet:** input to windows, text, window frames and the theme, the
+> compared with reference images, among them a Windows program's windows
+> and another one dragged, sized and typed into.
+> **Not yet:** text, window frames and the theme, the
 > desktop shell, networking, sound.
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
@@ -136,7 +140,7 @@ but booting from USB and on real hardware has **not been tested yet**.
 | --- | --- |
 | `boot/` | UEFI boot loader, including its own UEFI bindings |
 | `bootinfo/` | Boot protocol shared by the loader and kernel |
-| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2 keyboard and mouse, USB: xHCI, hubs, HID), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock, the raw input queue), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
+| `kernel/` | The kernel: `arch/` (CPU tables, interrupts, APIC, syscall entry, FPU), `mm/` (frames, paging, heap, stacks, user address spaces), `sched/` (threads, scheduler, wait queues), `proc/` (processes, PE images, handles, synchronisation objects, exceptions), `drivers/` (PCI, AHCI, NVMe, virtio-blk, PS/2 keyboard and mouse, USB: xHCI, hubs, HID), `fs/` (volumes, files, installer), `gui/` (the display device and its frame clock, the raw input queue and the raw input thread, the window manager's windows, queues and surfaces), `syscall/` (system calls), `registry.rs`, `wincon.rs` (console), `io.rs` (file objects, I/O requests, completion ports), `npfs.rs` (named and anonymous pipes), shell, self-tests |
 | `storage/` | Disk formats shared by the kernel and the host tools: GPT, OpFS (journaling file system), FAT12/16/32, with host tests including crash simulation |
 | `hive/` | Windows registry hive files ("regf"), shared by the kernel and the host tests |
 | `desktop/` | The desktop: `gfx` (`opos-gfx`: regions, blending, rounded corners, layers and damage, the cursor's arrow, tested on the host), `compositor` (`opcomp.exe`, with the pointer and other programs' windows), `tests/golden` (reference screenshots), `tests/programs` (the Windows program the screenshot test shows) |

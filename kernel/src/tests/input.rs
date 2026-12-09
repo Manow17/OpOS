@@ -1,8 +1,9 @@
 //! Self-tests of the raw input queue and the PS/2 devices (Phase 5).
 //!
 //! * `raw_input_ring_and_ps2_decoding`: the ring (wrapping, lost events,
-//!   independent readers) and the decoding of mouse packets and key
-//!   prefixes, on bytes made up here.
+//!   independent readers), the decoding of mouse packets and key
+//!   prefixes, on bytes made up here, and the raw input thread's layout
+//!   tables and key state.
 //! * `injected_input_arrives_in_order`: the test harness injects keys,
 //!   moves, clicks and wheel turns into QEMU's PS/2 keyboard and mouse
 //!   through QMP `input-send-event`. The test asks for each step with an
@@ -109,6 +110,12 @@ pub fn raw_input_ring_and_ps2_decoding() -> TestResult {
     let (b, e0, e1) = (abi::KEY_BREAK, abi::KEY_E0, abi::KEY_E1);
     let want = [(0x1E, 0), (0x1E, b), (0x48, e0), (0x48, e0 | b), (0x1D, e1), (0x45, 0), (0x1D, e1 | b), (0x45, b), (0x2A, 0)];
     check!(keys == want, "keys {keys:02x?}");
+
+    // The raw input thread's tables: scan codes and virtual keys, key
+    // state, key messages' lParams.
+    if let Some(what) = crate::gui::router::selftest() {
+        return Err(format!("raw input thread: {what}"));
+    }
     Ok(())
 }
 

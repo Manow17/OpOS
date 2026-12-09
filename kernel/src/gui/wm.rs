@@ -154,6 +154,8 @@ pub struct Wm {
     /// The foreground window and its thread (0: none).
     pub foreground: u32,
     pub fg_thread: u64,
+    /// The cursor, the keyboard and mouse tracking ([`super::router`]).
+    pub input: super::router::State,
 }
 
 pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
@@ -168,6 +170,7 @@ pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
     threads: alloc::collections::BTreeMap::new(),
     foreground: 0,
     fg_thread: 0,
+    input: super::router::State::new(),
 });
 
 /// The screen's size (the display's mode, else 1024x768).

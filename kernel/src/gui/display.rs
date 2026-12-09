@@ -16,7 +16,6 @@ use crate::arch::cpu;
 use crate::mm::{uaccess, vmm};
 use crate::ntstatus::*;
 use crate::sched::WaitQueue;
-use crate::sync::SpinLock;
 use crate::{boot, console, time};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
@@ -148,12 +147,12 @@ impl Device {
         }
         console::suspend();
         self.acquisitions.fetch_add(1, Ordering::Relaxed);
-        Ok(DisplayHandle { device: self, owner: true, input: SpinLock::new(super::input::Reader::new()) })
+        Ok(DisplayHandle { device: self, owner: true })
     }
 
     /// A handle that may query and wait for frames, but not present.
     pub fn open(&'static self) -> DisplayHandle {
-        DisplayHandle { device: self, owner: false, input: SpinLock::new(super::input::Reader::new()) }
+        DisplayHandle { device: self, owner: false }
     }
 
     fn release(&self) {
@@ -236,9 +235,6 @@ impl Device {
 pub struct DisplayHandle {
     pub device: &'static Device,
     pub owner: bool,
-    /// The owner's place in the raw input queue (from the moment it
-    /// acquired the display).
-    pub input: SpinLock<super::input::Reader>,
 }
 
 impl Drop for DisplayHandle {
