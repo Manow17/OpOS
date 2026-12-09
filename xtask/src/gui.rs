@@ -76,14 +76,15 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     let program = ctests::build_program(&src, "winpaint", &out.join("programs"))?;
     let input = ctests::build_program(&src, "wininput", &out.join("programs"))?;
     let text = ctests::build_program(&src, "wintext", &out.join("programs"))?;
+    let theme = ctests::build_program(&src, "wintheme", &out.join("programs"))?;
     let mut disks = Vec::new();
-    let programs = match (&program, &input, &text) {
-        (Some(p), Some(i), Some(t)) => Some((p.0.clone(), i.0.clone(), t.0.clone())),
+    let programs = match (&program, &input, &text, &theme) {
+        (Some(p), Some(i), Some(t), Some(th)) => Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone()]),
         _ => None,
     };
-    if let (Some(p), Some(i), Some(t)) = (&program, &input, &text) {
+    if let (Some(p), Some(i), Some(t), Some(th)) = (&program, &input, &text, &theme) {
         let image = dir.join("gui-nvme.img");
-        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone()])?;
+        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone()])?;
         disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
@@ -103,7 +104,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     })?;
     cmd.args(qemu::usb_args());
     let mut s = Session::start(cmd, None, false)?;
-    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref().map(|(p, i, t)| (p.as_str(), i.as_str(), t.as_str())));
+    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref());
     let (lines, stderr) = s.finish();
     let log = dir.join("gui-serial.log");
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
@@ -255,21 +256,22 @@ fn compare(img: &Rgb, name: &str, golden: &Path, out: &Path) -> Result<(), Strin
     ))
 }
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<(&str, &str, &str)>) -> Result<String, String> {
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 4]>) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
     let mut scenes: Vec<&str> = SCENES.to_vec();
     match program {
-        Some((p, i, t)) => {
+        Some([p, i, t, th]) => {
             let letter = s
                 .lines
                 .iter()
                 .find(|l| l.contains("\"OPOS-CTEST\""))
                 .and_then(|l| l.split_whitespace().next().map(String::from))
                 .ok_or("the windows scene's disk was not mounted")?;
-            s.send_serial(&format!("run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t}\n"))?;
+            s.send_serial(&format!("run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th}\n"))?;
             scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
+            scenes.extend(["theme", "theme-hover", "theme-pressed", "theme-maximized"]);
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -370,6 +372,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         if let Err(e) = check_input_program(&s.lines) {
             failures.push(e);
         }
+        if let Err(e) = check_theme_program(&s.lines) {
+            failures.push(e);
+        }
     }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);
     if let (Some(a), Some(b)) = (get("damage"), get("damage-full")) {
@@ -399,9 +404,40 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         format!(
             "gui: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it; the console takes the screen back",
             scenes.len() - 1,
-            if program.is_some() { " (with three Windows programs' windows, one of them text; the input program got the drag, the size, the click, the keys and Alt+F4 as it must)" } else { "" }
+            if program.is_some() {
+                " (with four Windows programs' windows, one of them text, one in the theme's states; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands)"
+            } else {
+                ""
+            }
         )
     })
+}
+
+/// Checks what the theme scene's program (wintheme.c) printed: the
+/// system commands its caption buttons sent and the sizes they made, in
+/// order.
+fn check_theme_program(lines: &[String]) -> Result<(), String> {
+    let got: Vec<&str> = lines.iter().filter_map(|l| l.split_once("wintheme: ").map(|x| x.1.trim())).collect();
+    // Shown (its first WM_SIZE), maximize (SIZE_MAXIMIZED), the restore
+    // button (SIZE_RESTORED), the minimize button (SIZE_MINIMIZED), the
+    // program's restore, the close button.
+    let want = [
+        "WM_SIZE 0",
+        "WM_SYSCOMMAND f030",
+        "WM_SIZE 2",
+        "WM_SYSCOMMAND f120",
+        "WM_SIZE 0",
+        "WM_SYSCOMMAND f020",
+        "WM_SIZE 1",
+        "restore",
+        "WM_SIZE 0",
+        "WM_SYSCOMMAND f060",
+        "closed",
+    ];
+    if got != want {
+        return Err(format!("the theme program printed {got:?}, expected {want:?}"));
+    }
+    Ok(())
 }
 
 /// Checks what the input scene's program (wininput.c) printed: its

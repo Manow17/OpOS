@@ -126,8 +126,12 @@ pub struct Window {
     /// Relative to the parent's client area.
     pub window: Rect,
     pub client: Rect,
-    /// abi::DESTROYING, NEED_SIZE.
+    /// abi::DESTROYING, NEED_SIZE, LEGACY_FRAME.
     pub flags: u32,
+    /// What the frame shows (abi::FRAME_*).
+    pub frame: u32,
+    /// Counts changes of `text` (the compositor's caption follows it).
+    pub text_serial: u32,
     /// The update region (client coordinates) and abi::UPDATE_* flags.
     pub update: opos_gdi::Rgn,
     pub paint: u32,
@@ -551,7 +555,9 @@ impl Wm {
             props: Vec::new(),
             window: rect,
             client: rect,
-            flags: if overlapped { abi::NEED_SIZE } else { 0 },
+            flags: (if overlapped { abi::NEED_SIZE } else { 0 }) | (p.flags & abi::LEGACY_FRAME),
+            frame: 0,
+            text_serial: 0,
             update: opos_gdi::Rgn::empty(),
             paint: 0,
             surface: None,

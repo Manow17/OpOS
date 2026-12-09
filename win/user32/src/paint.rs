@@ -88,6 +88,8 @@ unsafe extern "system" {
     fn DeleteDC(h: usize) -> i32;
     fn CreateSolidBrush(color: u32) -> usize;
     pub fn DeleteObject(h: usize) -> i32;
+    fn SetTextColor(hdc: usize, color: u32) -> u32;
+    fn SetBkMode(hdc: usize, mode: i32) -> i32;
     pub fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> usize;
     fn ExtCreateRegion(xform: usize, size: u32, data: *const u8) -> usize;
     fn GetRegionData(h: usize, size: u32, out: *mut u8) -> u32;
@@ -261,23 +263,33 @@ static DCS: Lock<Vec<Entry>> = Lock::new(Vec::new());
 /// DCs given back lately: releasing one again fails without an error, as
 /// releasing one of Windows's cached DCs does.
 static RELEASED: Lock<Vec<usize>> = Lock::new(Vec::new());
-/// The windows of this process whose frame shows the active state: set and
-/// cleared by DefWindowProc's WM_NCACTIVATE (its wParam), as Windows keeps
-/// the state the last WM_NCACTIVATE gave, not the active window.
-static FRAME_ACTIVE: Lock<Vec<usize>> = Lock::new(Vec::new());
+/// Changes the bits `mask` of what `hwnd`'s frame shows to `value`
+/// (`user::FRAME_*`, kept by the kernel, which the compositor draws from);
+/// returns what it showed before.
+fn frame_state(hwnd: usize, mask: u32, value: u32) -> u32 {
+    let mut old = 0u32;
+    // SAFETY: an out value.
+    unsafe { NtUserFrameState(hwnd, mask as usize, value as usize, (&raw mut old) as usize) };
+    old
+}
 
-/// Records whether `hwnd`'s frame is drawn active (WM_NCACTIVATE).
+/// Records whether `hwnd`'s frame is drawn active: set and cleared by
+/// DefWindowProc's WM_NCACTIVATE (its wParam), as Windows keeps the state
+/// the last WM_NCACTIVATE gave, not the active window.
 pub fn set_frame_active(hwnd: usize, on: bool) {
-    FRAME_ACTIVE.with(|v| {
-        v.retain(|&h| h != hwnd);
-        if on {
-            v.push(hwnd);
-        }
-    });
+    frame_state(hwnd, abi::FRAME_ACTIVE, if on { abi::FRAME_ACTIVE } else { 0 });
 }
 
 fn frame_active(hwnd: usize) -> bool {
-    FRAME_ACTIVE.with(|v| v.contains(&hwnd))
+    frame_state(hwnd, 0, 0) & abi::FRAME_ACTIVE != 0
+}
+
+/// Shows caption button `hit` (HTMINBUTTON, HTMAXBUTTON, HTCLOSE; 0:
+/// none) of `hwnd` held down (`pressed`: drawn pushed, as while the
+/// cursor is over it).
+pub fn set_frame_button(hwnd: usize, hit: u32, pressed: bool) {
+    let v = (hit << abi::FRAME_BUTTON_SHIFT) & abi::FRAME_BUTTON | if pressed { abi::FRAME_PRESSED } else { 0 };
+    frame_state(hwnd, abi::FRAME_BUTTON | abi::FRAME_PRESSED, v);
 }
 
 fn class_style(hwnd: usize) -> u32 {
@@ -427,7 +439,6 @@ pub fn release_dc(hwnd: usize, hdc: usize) -> i32 {
 
 /// Deletes the own DC of a window that goes.
 pub fn forget_window(hwnd: usize) {
-    set_frame_active(hwnd, false);
     let own: Vec<usize> = DCS.with(|d| {
         let v = d.iter().filter(|e| e.hwnd == hwnd).map(|e| e.hdc).collect();
         d.retain(|e| e.hwnd != hwnd);
@@ -775,20 +786,58 @@ pub fn def_paint(hwnd: usize) -> isize {
 }
 
 const WS_CAPTION: u32 = 0x00C0_0000;
-const WS_BORDER: u32 = 0x0080_0000;
-const WS_DLGFRAME: u32 = 0x0040_0000;
-const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_EX_CLIENTEDGE: u32 = 0x200;
+const COLOR_BTNFACE: u32 = 15;
+const COLOR_BTNSHADOW: u32 = 16;
+const COLOR_BTNHIGHLIGHT: u32 = 20;
+const COLOR_3DDKSHADOW: u32 = 21;
+const COLOR_3DLIGHT: u32 = 22;
+const COLOR_WINDOWFRAME: u32 = 6;
+const DT_SINGLELINE: u32 = 0x20;
+const DT_VCENTER: u32 = 0x4;
+const DT_NOPREFIX: u32 = 0x800;
+const TRANSPARENT: i32 = 1;
 
-/// DefWindowProc's WM_NCPAINT: the frame OpOS draws until the compositor
-/// draws decorations (Phase 5 piece 7): the area outside the client area
-/// in the button-face colour, a one-pixel outline in the window-frame
-/// colour for windows with a border, and the caption bar in the active or
-/// inactive caption colour. `rgn` is 1 (all) or a region in screen
-/// coordinates.
+/// A theme colour (premultiplied-free `0xAARRGGBB`) over an opaque one,
+/// as a COLORREF.
+fn colorref(argb: u32, under: u32) -> u32 {
+    let a = argb >> 24;
+    let ch = |i: u32| (((argb >> i) & 0xFF) * a + ((under >> i) & 0xFF) * (255 - a) + 127) / 255;
+    ch(16) | (ch(8) << 8) | (ch(0) << 16)
+}
+
+/// DefWindowProc's WM_NCPAINT (`rgn` is 1, all, or a region in screen
+/// coordinates).
+///
+/// A top-level window's frame and caption are the compositor's
+/// (desktop/compositor/src/theme.rs): it shows the window's surface only
+/// inside the frame (from the frame's inner edge and the client area,
+/// whichever reaches further out), so here only what lies between the
+/// frame and the client area is drawn: the room WM_NCCALCSIZE left there
+/// in the button-face colour, and a client edge (WS_EX_CLIENTEDGE) as a
+/// sunken 3-D edge.
+///
+/// A child window's frame is drawn here: a border without a caption is a
+/// one-pixel outline in the window-frame colour (a control's), the rest
+/// of the frame is the theme's frame colour, and a caption is the theme's
+/// caption bar with the window's text (no caption buttons are drawn,
+/// though they are hit-tested).
 pub fn def_nc_paint(hwnd: usize, rgn: usize) {
+    use opos_winabi::frame;
+    use opos_winabi::theme as t;
     let Some(i) = query(hwnd) else { return };
     let (w, c) = (i.window, i.client);
     if c == w {
+        return;
+    }
+    let (style, ex) = (i.style, i.ex_style);
+    let child = style & window::WS_CHILD != 0;
+    let (ww, wh) = (w[2] - w[0], w[3] - w[1]);
+    let client = Rect::new(c[0] - w[0], c[1] - w[1], c[2] - w[0], c[3] - w[1]);
+    let (b, top) = frame::size(style, ex, window::legacy());
+    // Inside the frame: what the compositor shows of a top-level window.
+    let inner = Rect::new(b.min(client.left), top.min(client.top), (ww - b).max(client.right), (wh - b).max(client.bottom));
+    if !child && inner.left == client.left && inner.top == client.top && inner.right == client.right && inner.bottom == client.bottom {
         return;
     }
     let clip = if rgn > 1 { region_of(rgn) } else { None };
@@ -799,30 +848,71 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
     if hdc == 0 {
         return;
     }
-    let (ww, wh) = (w[2] - w[0], w[3] - w[1]);
-    let client = Rect::new(c[0] - w[0], c[1] - w[1], c[2] - w[0], c[3] - w[1]);
-    let all = Rgn::rect(Rect::new(0, 0, ww, wh));
-    let nc = Rgn::combine(&all, &Rgn::rect(client), Op::Diff);
-    let face = sys_brush(15);
-    for r in nc.rects() {
-        // SAFETY: valid RECTs.
-        unsafe { OpGdiFillRect(hdc, &r, face, PATCOPY) };
-    }
-    let style = i.style;
-    if style & WS_CAPTION == WS_CAPTION {
-        // The bar above the client area, inside the sides of the frame.
-        let side = client.left;
-        let cap = Rect::new(side, (client.top - window::caption_height()).max(0), ww - side, client.top);
-        let active = frame_active(hwnd);
-        // SAFETY: a valid RECT.
-        unsafe { OpGdiFillRect(hdc, &cap, sys_brush(if active { 2 } else { 3 }), PATCOPY) };
-    }
-    if style & (WS_BORDER | WS_DLGFRAME | WS_THICKFRAME) != 0 {
-        let frame = sys_brush(6);
-        for r in [Rect::new(0, 0, ww, 1), Rect::new(0, wh - 1, ww, wh), Rect::new(0, 0, 1, wh), Rect::new(ww - 1, 0, ww, wh)] {
-            // SAFETY: valid RECTs.
-            unsafe { OpGdiFillRect(hdc, &r, frame, PATCOPY) };
+    let fill = |r: &Rect, brush: usize| {
+        if r.right > r.left && r.bottom > r.top {
+            // SAFETY: a valid RECT.
+            unsafe { OpGdiFillRect(hdc, r, brush, PATCOPY) };
         }
+    };
+    let fill_color = |r: &Rect, color: u32| {
+        // SAFETY: a plain call.
+        let brush = unsafe { CreateSolidBrush(color) };
+        fill(r, brush);
+        // SAFETY: the brush made above.
+        unsafe { DeleteObject(brush) };
+    };
+    let all = Rgn::rect(Rect::new(0, 0, ww, wh));
+    let caption = style & WS_CAPTION == WS_CAPTION;
+    if child && (b > 0 || caption) {
+        let active = frame_active(hwnd);
+        let frame_c = colorref(if active { t::FRAME_ACTIVE } else { t::FRAME_INACTIVE } | 0xFF00_0000, 0);
+        let outer = Rgn::combine(&all, &Rgn::rect(inner), Op::Diff);
+        if b == 1 && !caption {
+            // A control's border.
+            for r in outer.rects() {
+                fill(&r, sys_brush(COLOR_WINDOWFRAME));
+            }
+        } else {
+            for r in outer.rects() {
+                fill_color(&r, frame_c);
+            }
+            let rim = colorref(if active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE }, frame_c.swap_bytes() >> 8);
+            for r in [Rect::new(0, 0, ww, 1), Rect::new(0, wh - 1, ww, wh), Rect::new(0, 0, 1, wh), Rect::new(ww - 1, 0, ww, wh)] {
+                fill_color(&r, rim);
+            }
+        }
+        if caption && inner.top > b {
+            let bar = Rect::new(b, b, ww - b, inner.top);
+            let under = frame_c.swap_bytes() >> 8;
+            fill_color(&bar, colorref(if active { t::CAPTION_ACTIVE } else { t::CAPTION_INACTIVE }, under));
+            let mut text = [0u16; 256];
+            let mut len = 0usize;
+            // SAFETY: a buffer of 256 units and an out length.
+            unsafe { NtUserWindowText(hwnd, 0, text.as_mut_ptr() as usize, text.len(), (&raw mut len) as usize) };
+            let mut tr = Rect::new(bar.left + 8, bar.top, bar.right - 8, bar.bottom);
+            // SAFETY: our DC; the text and rectangle are valid.
+            unsafe {
+                SetTextColor(hdc, colorref(if active { t::TEXT_ACTIVE } else { t::TEXT_INACTIVE }, 0));
+                SetBkMode(hdc, TRANSPARENT);
+                crate::text::DrawTextW(hdc, text.as_ptr(), len.min(256) as i32, (&raw mut tr).cast(), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
+        }
+    }
+    // Between the frame and the client area.
+    let between = Rgn::combine(&Rgn::rect(inner), &Rgn::rect(client), Op::Diff);
+    for r in between.rects() {
+        fill(&r, sys_brush(COLOR_BTNFACE));
+    }
+    if ex & WS_EX_CLIENTEDGE != 0 {
+        let e = Rect::new(client.left - frame::CX_EDGE, client.top - frame::CX_EDGE, client.right + frame::CX_EDGE, client.bottom + frame::CX_EDGE);
+        let edge = |r: Rect, tl: u32, br: u32| {
+            fill(&Rect::new(r.left, r.top, r.right - 1, r.top + 1), sys_brush(tl));
+            fill(&Rect::new(r.left, r.top, r.left + 1, r.bottom - 1), sys_brush(tl));
+            fill(&Rect::new(r.left, r.bottom - 1, r.right, r.bottom), sys_brush(br));
+            fill(&Rect::new(r.right - 1, r.top, r.right, r.bottom), sys_brush(br));
+        };
+        edge(e, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
+        edge(Rect::new(e.left + 1, e.top + 1, e.right - 1, e.bottom - 1), COLOR_3DDKSHADOW, COLOR_3DLIGHT);
     }
     release_dc(hwnd, hdc);
 }

@@ -77,9 +77,6 @@ const MA_ACTIVATEANDEAT: isize = 2;
 const MA_NOACTIVATE: isize = 3;
 const MA_NOACTIVATEANDEAT: isize = 4;
 
-const WS_SYSMENU: u32 = 0x0008_0000;
-const WS_MINIMIZEBOX: u32 = 0x0002_0000;
-const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
 const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
@@ -142,26 +139,22 @@ pub fn hit_test(hwnd: usize, x: i32, y: i32) -> isize {
     let (b, top) = window::frame(style, i.ex_style);
     let caption = style & WS_CAPTION == WS_CAPTION;
     let thick = style & WS_THICKFRAME != 0;
-    // The caption buttons, on rows [t + b, t + b + 22).
+    // The caption buttons, on rows [t + b, t + b + 22) (the compositor
+    // draws them where `opos_winabi::frame::buttons` says, too).
+    let places = opos_winabi::frame::buttons(r - l, style, i.ex_style, window::legacy());
     let button = |x: i32| -> Option<isize> {
-        if style & WS_SYSMENU == 0 {
-            return None;
+        let on = |p: Option<[i32; 4]>| p.is_some_and(|p| x - l >= p[0] && x - l < p[2]);
+        if on(places.sysmenu) {
+            Some(HTSYSMENU)
+        } else if on(places.close) {
+            Some(HTCLOSE)
+        } else if on(places.maximize) {
+            Some(HTMAXBUTTON)
+        } else if on(places.minimize) {
+            Some(HTMINBUTTON)
+        } else {
+            None
         }
-        if x >= l + b && x < l + b + 19 {
-            return Some(HTSYSMENU);
-        }
-        if x >= r - b - 35 && x < r - b {
-            return Some(HTCLOSE);
-        }
-        if style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX) != 0 {
-            if x >= r - b - 68 && x < r - b - 35 {
-                return Some(HTMAXBUTTON);
-            }
-            if x >= r - b - 103 && x < r - b - 70 {
-                return Some(HTMINBUTTON);
-            }
-        }
-        None
     };
     let cap_top = t + b;
     if caption && y >= cap_top && y < cap_top + 22 {
@@ -616,7 +609,11 @@ pub extern "system" fn GetDoubleClickTime() -> u32 {
     DOUBLE_CLICK_MS
 }
 
+const SPI_GETBORDER: u32 = 0x0005;
 const SPI_GETKEYBOARDSPEED: u32 = 0x000A;
+const SPI_GETICONTITLELOGFONT: u32 = 0x001F;
+const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
+const SPI_GETMINIMIZEDMETRICS: u32 = 0x002B;
 const SPI_GETKEYBOARDDELAY: u32 = 0x0016;
 const SPI_GETDRAGFULLWINDOWS: u32 = 0x0026;
 const SPI_GETWORKAREA: u32 = 0x0030;
@@ -626,14 +623,136 @@ const SPI_GETMOUSEHOVERTIME: u32 = 0x0066;
 const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
 const SPI_GETWHEELSCROLLCHARS: u32 = 0x006C;
 
+/// The fonts of the non-client area (the caption's, the menu's, the
+/// status bar's, message boxes' and icon titles'): Windows 11's, Segoe UI
+/// at 9 points (-12 at 96 DPI), which gdi32 draws with Op Sans.
+const NC_FONT_HEIGHT: i32 = -12;
+const NC_FONT_FACE: &str = "Segoe UI";
+
+/// Writes a LOGFONTW (`wide`) or LOGFONTA of the non-client font at `p`;
+/// returns its size.
+///
+/// # Safety
+/// `p` must have room for it (92 or 60 bytes).
+unsafe fn write_nc_font(p: *mut u8, wide: bool) -> usize {
+    let mut b = [0u8; 92];
+    b[0..4].copy_from_slice(&NC_FONT_HEIGHT.to_le_bytes());
+    b[16..20].copy_from_slice(&400i32.to_le_bytes()); // FW_NORMAL
+    b[23] = 1; // DEFAULT_CHARSET
+    let n = if wide {
+        for (i, c) in NC_FONT_FACE.encode_utf16().enumerate() {
+            b[28 + 2 * i..30 + 2 * i].copy_from_slice(&c.to_le_bytes());
+        }
+        92
+    } else {
+        b[28..28 + NC_FONT_FACE.len()].copy_from_slice(NC_FONT_FACE.as_bytes());
+        60
+    };
+    // SAFETY: the caller's room.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), p, n) };
+    n
+}
+
+/// SPI_GETNONCLIENTMETRICS into the caller's NONCLIENTMETRICSW (`wide`)
+/// or NONCLIENTMETRICSA: the sizes OpOS's frames have (as Windows 11's at
+/// 96 DPI, see opos_winabi::frame) and the non-client fonts. The structure
+/// must say its size: with iPaddedBorderWidth (Windows Vista's) or
+/// without; any other fails (leaving the last error alone, as Windows
+/// does).
+///
+/// # Safety
+/// `p` must be null or point at the caller's structure.
+unsafe fn nonclient_metrics(p: *mut u8, wide: bool) -> i32 {
+    if p.is_null() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let font = if wide { 92 } else { 60 };
+    let full = 24 + 8 + 8 + 5 * font + 4;
+    // SAFETY: the caller's structure starts with its size.
+    let size = unsafe { p.cast::<u32>().read_unaligned() } as usize;
+    if size != full && size != full - 4 {
+        return 0;
+    }
+    use opos_winabi::frame::{CX_SIZE, CY_SIZE};
+    let put = |at: usize, v: i32| {
+        // SAFETY: inside the caller's structure (`size` bytes).
+        unsafe { p.add(at).cast::<i32>().write_unaligned(v) };
+    };
+    // Programs made before Vista are told the padding is part of the
+    // border (measured: 5 for them, 1 otherwise).
+    put(4, opos_winabi::frame::CX_BORDER + if window::legacy() { opos_winabi::frame::CX_PADDEDBORDER } else { 0 });
+    put(8, window::CX_VSCROLL);
+    put(12, window::CX_VSCROLL);
+    put(16, CX_SIZE);
+    put(20, CY_SIZE);
+    let mut at = 24;
+    // SAFETY: room for each font, as the size says.
+    unsafe {
+        at += write_nc_font(p.add(at), wide);
+        put(at, 22);
+        put(at + 4, 22);
+        at += 8;
+        at += write_nc_font(p.add(at), wide);
+        put(at, window::CX_MENUSIZE);
+        put(at + 4, window::CX_MENUSIZE);
+        at += 8;
+        for _ in 0..3 {
+            at += write_nc_font(p.add(at), wide);
+        }
+    }
+    if size == full {
+        put(at, window::GetSystemMetrics(92));
+    }
+    1
+}
+
 /// SystemParametersInfo for the settings of input and window dragging
 /// (Windows's defaults: windows are dragged whole, hovering is 400 ms
-/// within 4 pixels, a wheel notch scrolls 3 lines or characters) and the
-/// work area (the screen: there is no taskbar yet). Others fail with
-/// ERROR_INVALID_PARAMETER.
+/// within 4 pixels, a wheel notch scrolls 3 lines or characters), the
+/// work area (the screen: there is no taskbar yet), and the non-client
+/// metrics (SPI_GETNONCLIENTMETRICS, SPI_GETMINIMIZEDMETRICS,
+/// SPI_GETBORDER, SPI_GETICONTITLELOGFONT), which agree with the frames
+/// the compositor draws. Others fail with ERROR_INVALID_PARAMETER.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SystemParametersInfoW(action: u32, _param: u32, out: *mut u32, _flags: u32) -> i32 {
+    // SAFETY: the caller's structures.
+    unsafe { system_parameters(action, out, true) }
+}
+
+/// SystemParametersInfo, wide or ANSI (the structures holding text
+/// differ).
+///
+/// # Safety
+/// `out` must be null or point at what `action` asks for.
+unsafe fn system_parameters(action: u32, out: *mut u32, wide: bool) -> i32 {
     let value = match action {
+        SPI_GETBORDER => 1,
+        SPI_GETNONCLIENTMETRICS => {
+            // SAFETY: the caller's structure.
+            return unsafe { nonclient_metrics(out.cast(), wide) };
+        }
+        SPI_GETMINIMIZEDMETRICS => {
+            // MINIMIZEDMETRICS: cbSize, iWidth, iHorzGap, iVertGap,
+            // iArrange (Windows 11 says 154 wide, with SM_CXMINIMIZED
+            // 160).
+            // SAFETY: the caller's structure starts with its size.
+            if out.is_null() || unsafe { out.read_unaligned() } != 20 {
+                return 0;
+            }
+            // SAFETY: 20 bytes, as its size says.
+            unsafe { out.add(1).cast::<[i32; 4]>().write_unaligned([154, 0, 0, window::ARW_HIDE]) };
+            return 1;
+        }
+        SPI_GETICONTITLELOGFONT => {
+            if out.is_null() {
+                set_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+            // SAFETY: the caller's LOGFONT.
+            unsafe { write_nc_font(out.cast(), wide) };
+            return 1;
+        }
         SPI_GETDRAGFULLWINDOWS => 1,
         // The kernel's hover rectangle (router.rs HOVER_SIZE).
         SPI_GETMOUSEHOVERWIDTH | SPI_GETMOUSEHOVERHEIGHT => 4,
@@ -666,9 +785,9 @@ pub unsafe extern "system" fn SystemParametersInfoW(action: u32, _param: u32, ou
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemParametersInfoA(action: u32, param: u32, out: *mut u32, flags: u32) -> i32 {
-    // SAFETY: forwarded (none of these settings holds text).
-    unsafe { SystemParametersInfoW(action, param, out, flags) }
+pub unsafe extern "system" fn SystemParametersInfoA(action: u32, _param: u32, out: *mut u32, _flags: u32) -> i32 {
+    // SAFETY: the caller's structures (ANSI where they hold text).
+    unsafe { system_parameters(action, out, false) }
 }
 
 // ---------------------------------------------------------- SendInput ----
@@ -918,6 +1037,10 @@ pub fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isize> {
         }
         WM_NCLBUTTONDOWN => {
             crate::movesize::nc_button_down(hwnd, wp as isize, lp);
+            0
+        }
+        WM_NCLBUTTONDBLCLK => {
+            crate::movesize::nc_double_click(hwnd, wp as isize, lp);
             0
         }
         _ => return None,

@@ -8,8 +8,13 @@
 //! * [`corner`]: coverage masks for rounded corners;
 //! * [`cursor`]: the pointer's arrow;
 //! * [`image`]: pixel buffers and the drawing target;
-//! * [`scene`]: layers with z-order, opacity, corner radius and damage
-//!   tracking, and the composition of a frame.
+//! * [`scene`]: layers with z-order, opacity, corner radius, glass,
+//!   scaling and damage tracking, and the composition of a frame;
+//! * [`blur`]: the backdrop blur behind glass;
+//! * [`shadow`]: soft shadows of rounded rectangles;
+//! * [`anim`]: easing curves and animations counted in frames;
+//! * [`paint`]: shapes drawn into images (rounded rectangles, rims,
+//!   coverage masks, the caption buttons' glyphs).
 //!
 //! Everything is integer arithmetic, so a frame comes out the same on every
 //! machine and in every build: screenshots can be compared exactly.
@@ -20,13 +25,17 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod anim;
+pub mod blur;
 pub mod corner;
 pub mod cursor;
 pub mod image;
+pub mod paint;
 pub mod pixel;
 pub mod rect;
 pub mod region;
 pub mod scene;
+pub mod shadow;
 
 pub use image::{Image, Target};
 pub use rect::Rect;

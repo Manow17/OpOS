@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use opos_gdi::region::Op;
 use opos_gdi::{Rect as GRect, Rgn};
-use opos_winabi::gui::{SCENE_ACTIVE, SCENE_DAMAGE, SCENE_DRAWN, SceneWindow};
+use opos_winabi::gui::{SCENE_ACTIVE, SCENE_DAMAGE, SCENE_DRAWN, SCENE_LEGACY, SceneWindow};
 use opos_winabi::user as abi;
 
 /// Largest surface side (pixels).
@@ -396,14 +396,18 @@ impl Wm {
                 continue;
             }
             let Some(w) = self.get_mut(u64::from(h)) else { continue };
-            let rect = w.window;
+            let (rect, client, style, ex_style, text_serial, frame) = (w.window, w.client, w.style, w.ex_style, w.text_serial, w.frame);
+            let legacy = w.flags & abi::LEGACY_FRAME != 0;
             let Some(s) = w.surface.as_mut() else { continue };
-            let mut e = SceneWindow { hwnd: u64::from(h), rect, generation: s.generation, ..Default::default() };
+            let mut e = SceneWindow { hwnd: u64::from(h), rect, generation: s.generation, client, style, ex_style, text_serial, frame, ..Default::default() };
             if s.drawn {
                 e.flags |= SCENE_DRAWN;
             }
             if fg == h {
                 e.flags |= SCENE_ACTIVE;
+            }
+            if legacy {
+                e.flags |= SCENE_LEGACY;
             }
             for (i, d) in s.damage.drain(..).enumerate().take(SCENE_DAMAGE) {
                 e.damage[i] = d;

@@ -45,6 +45,7 @@ const SC_SIZE: usize = 0xF000;
 const SC_MOVE: usize = 0xF010;
 const SC_MINIMIZE: usize = 0xF020;
 const SC_MAXIMIZE: usize = 0xF030;
+const SC_RESTORE: usize = 0xF120;
 const SC_CLOSE: usize = 0xF060;
 const SC_KEYMENU: usize = 0xF100;
 
@@ -80,6 +81,7 @@ pub fn nc_button_down(hwnd: usize, hit: isize, lp: isize) {
                 let cmd = match hit {
                     HTCLOSE => SC_CLOSE,
                     HTMINBUTTON => SC_MINIMIZE,
+                    _ if maximized(hwnd) => SC_RESTORE,
                     _ => SC_MAXIMIZE,
                 };
                 send(hwnd, WM_SYSCOMMAND, cmd, lp, false);
@@ -87,6 +89,20 @@ pub fn nc_button_down(hwnd: usize, hit: isize, lp: isize) {
         }
         input::HTSYSMENU => click_activate(hwnd),
         _ => {}
+    }
+}
+
+fn maximized(hwnd: usize) -> bool {
+    query(hwnd).is_some_and(|i| i.style & crate::minmax::WS_MAXIMIZE != 0)
+}
+
+/// DefWindowProc's WM_NCLBUTTONDBLCLK: a double click on the caption of a
+/// window with a maximize box maximizes it, or restores it if it is
+/// maximized.
+pub fn nc_double_click(hwnd: usize, hit: isize, lp: isize) {
+    if hit == HTCAPTION && query(hwnd).is_some_and(|i| i.style & opos_winabi::frame::WS_MAXIMIZEBOX != 0) {
+        let cmd = if maximized(hwnd) { SC_RESTORE } else { SC_MAXIMIZE };
+        send(hwnd, WM_SYSCOMMAND, cmd, lp, false);
     }
 }
 
@@ -110,9 +126,11 @@ fn dispatch(m: &Msg) {
 }
 
 /// Holds the mouse until the button goes up: whether it went up over the
-/// caption button `hit` it went down on.
+/// caption button `hit` it went down on. The button is drawn pushed while
+/// the cursor is over it (the frame's state, which the compositor draws).
 fn track_button(hwnd: usize, hit: isize) -> bool {
     input::set_capture(hwnd);
+    crate::paint::set_frame_button(hwnd, hit as u32, true);
     let mut inside = true;
     while input::capture() == hwnd {
         let Some(m) = next() else { break };
@@ -121,12 +139,21 @@ fn track_button(hwnd: usize, hit: isize) -> bool {
                 inside = input::hit_test(hwnd, m.pt[0], m.pt[1]) == hit;
                 break;
             }
-            WM_MOUSEMOVE => {}
+            WM_MOUSEMOVE => {
+                let over = input::hit_test(hwnd, m.pt[0], m.pt[1]) == hit;
+                if over != inside {
+                    inside = over;
+                    crate::paint::set_frame_button(hwnd, hit as u32, over);
+                }
+            }
             _ => dispatch(&m),
         }
     }
     if input::capture() == hwnd {
         input::set_capture(0);
+    }
+    if window::exists(hwnd) {
+        crate::paint::set_frame_button(hwnd, 0, false);
     }
     inside
 }
@@ -217,8 +244,11 @@ fn move_size(hwnd: usize, edge: usize, start: (i32, i32)) {
 pub fn sys_command(hwnd: usize, wp: usize, lp: isize) -> isize {
     let start = (lp as i16 as i32, (lp >> 16) as i16 as i32);
     match wp & 0xFFF0 {
+        // A maximized window stays where it is.
+        SC_MOVE | SC_SIZE if maximized(hwnd) => {}
         SC_MOVE => move_size(hwnd, 0, start),
         SC_SIZE => move_size(hwnd, wp & 0xF, start),
+        SC_MINIMIZE | SC_MAXIMIZE | SC_RESTORE => crate::minmax::sys_command(hwnd, wp & 0xFFF0),
         SC_CLOSE => {
             send(hwnd, window::WM_CLOSE, 0, 0, false);
         }

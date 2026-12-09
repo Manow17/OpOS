@@ -11,9 +11,14 @@
 //! * [`dll`]: preferred bases of the system DLLs.
 //! * [`gui`]: the desktop's services (numbered from 0x1000, called through
 //!   win32u.dll) and their structures.
+//! * [`frame`]: window frames' widths and caption buttons, shared by
+//!   user32 and the compositor.
+//! * [`theme`]: the dark glass theme's colours, sizes and animations.
 
 #![no_std]
 
+pub mod frame;
+pub mod theme;
 /// The desktop's kernel services, numbered from [`gui::BASE`] in a table of
 /// their own (Windows numbers win32k's services from 0x1000 the same way).
 /// Only win32u.dll calls them, with the argument-block convention
@@ -104,11 +109,25 @@ pub mod gui {
         pub reserved: u32,
         /// Surface coordinates.
         pub damage: [[i32; 4]; SCENE_DAMAGE],
+        /// Its client rectangle on the screen.
+        pub client: [i32; 4],
+        /// WS_* and WS_EX_*.
+        pub style: u32,
+        pub ex_style: u32,
+        /// Changes whenever the window's text does (the compositor reads
+        /// the caption again with NtUserWindowText).
+        pub text_serial: u32,
+        /// What its frame shows (`user::FRAME_*`: drawn active, a caption
+        /// button held down).
+        pub frame: u32,
     }
     /// The window's surface has been drawn into at least once.
     pub const SCENE_DRAWN: u32 = 1;
     /// The window is the foreground window.
     pub const SCENE_ACTIVE: u32 = 2;
+    /// The window has the frames of programs made before Windows Vista
+    /// (`user::LEGACY_FRAME`).
+    pub const SCENE_LEGACY: u32 = 4;
 
     /// Where OpMapSurface mapped a surface.
     #[repr(C)]
@@ -474,9 +493,24 @@ pub mod user {
     /// size, out count): puts keyboard and mouse events into the raw
     /// input queue, in order, after the events there.
     pub const SEND_INPUT: u32 = 0x1024;
+    /// NtUserFrameState(hwnd, mask, value, out old*): what the window's
+    /// frame shows, `(old & !mask) | (value & mask)` (`FRAME_*`); the
+    /// compositor draws it. The window's own process only.
+    pub const FRAME_STATE: u32 = 0x1025;
     /// One past the last service (the compositor's scene services follow
     /// SET_PARENT's neighbours in `gui`).
-    pub const END: u32 = 0x1025;
+    pub const END: u32 = 0x1026;
+
+    /// FRAME_STATE: the frame is drawn active (DefWindowProc's
+    /// WM_NCACTIVATE).
+    pub const FRAME_ACTIVE: u32 = 1;
+    /// FRAME_STATE: the hit-test code (HTMINBUTTON, HTMAXBUTTON, HTCLOSE)
+    /// of the caption button held down, in these bits (0: none).
+    pub const FRAME_BUTTON: u32 = 0xFF00;
+    pub const FRAME_BUTTON_SHIFT: u32 = 8;
+    /// FRAME_STATE: the held button is drawn pressed (the cursor is over
+    /// it).
+    pub const FRAME_PRESSED: u32 = 0x1_0000;
 
     /// INPUT operations.
     /// GetKeyState(a): the thread's state of virtual key `a` (bit 0x80
@@ -670,6 +704,10 @@ pub mod user {
     /// [`WindowInfo::flags`]: the window has not been sized and moved for
     /// the first time (an overlapped window, until it is shown).
     pub const NEED_SIZE: u32 = 0x10;
+    /// [`CreateParams::flags`] (in), [`WindowInfo::flags`]: the window has
+    /// the frames of programs made before Windows Vista (their subsystem
+    /// version is below 6.0): a caption brings no sizing frame.
+    pub const LEGACY_FRAME: u32 = 0x20;
 
     /// DESTROY_WINDOW stages.
     pub const DESTROY_BEGIN: u32 = 0;

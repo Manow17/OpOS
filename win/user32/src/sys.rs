@@ -36,6 +36,7 @@ unsafe extern "system" {
     pub fn NtUserActivation(op: usize, hwnd: usize, out: usize) -> i32;
     pub fn NtUserInput(op: usize, a: usize, b: usize, c: usize, out: usize) -> i32;
     pub fn NtUserSendInput(count: usize, inputs: usize, size: usize, out: usize) -> i32;
+    pub fn NtUserFrameState(hwnd: usize, mask: usize, value: usize, out: usize) -> i32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]

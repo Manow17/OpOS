@@ -141,6 +141,7 @@ stubs! {
     NtUserActivation = ACTIVATION(op, hwnd, out);
     NtUserInput = INPUT(op, a, b, c, out);
     NtUserSendInput = SEND_INPUT(count, inputs, size, out);
+    NtUserFrameState = FRAME_STATE(hwnd, mask, value, out);
 }
 
 /// # Safety

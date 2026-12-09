@@ -28,10 +28,21 @@ mod pointer;
 mod scenes;
 mod selftest;
 mod sys;
+mod theme;
+mod themescene;
 mod windows;
 
 use opos_dllmem as _;
 use opos_dllrt as _;
+
+/// The personality routine that the prebuilt `compiler_builtins` names in
+/// the unwind data of its 128-bit division (it was built for unwinding).
+/// The compositor is built with panic=abort, so nothing ever unwinds and
+/// this is never called (as in gdi32).
+#[unsafe(no_mangle)]
+pub extern "C" fn __CxxFrameHandler3() -> i32 {
+    1 // ExceptionContinueSearch
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> ! {

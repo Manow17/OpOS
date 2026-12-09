@@ -1602,7 +1602,10 @@ the same code:
   past a limit it is replaced by fewer, larger rectangles, which only
   costs redrawing a little more.
 * A *layer* has a position, a size, a z-order, an opacity, a corner
-  radius and content (pixels or a solid colour), and may be hidden.
+  radius and content (pixels, a solid colour or a soft shadow), and may
+  be hidden; it may also have a glass area (its backdrop is blurred), a
+  destination rectangle it is drawn scaled into, and a rectangle it
+  declares opaque (see "Theme, decorations and animations").
   Moving, resizing, restacking, showing, hiding or changing a layer
   damages the screen area it covered and covers; content updates damage
   their rectangles. Rounded corners use a coverage mask computed once per
@@ -1618,8 +1621,7 @@ Window surfaces (piece 4) are described under "Surfaces, painting and
 gdi32" below. Still planned: surfaces that present whole frames (games,
 later Direct3D swap chains) get two or three sections and a present call
 that flips at the next frame, so the compositor never reads a buffer
-being drawn; damage reported for a surface becomes screen damage through
-the reach of the layer's shadow and blur (piece 7).
+being drawn.
 
 ### Surfaces, painting and gdi32 (piece 4 built)
 
@@ -1690,10 +1692,163 @@ the reach of the layer's shadow and blur (piece 7).
   rules, measured), pixel formats and colour conversion, and the binary
   and ternary raster operations. The kernel uses the same region code for
   update regions.
-* **Placeholders.** Until piece 7 draws frames and captions in the
-  compositor, `DefWindowProc`'s WM_NCPAINT fills the frame flat in the
-  button-face colour with a one-pixel border and the caption bar in the
-  (in)active caption colour, without buttons or text.
+* **Frames.** The compositor draws top-level windows' frames and
+  captions; see "Theme, decorations and animations" below.
+
+### Theme, decorations and animations (piece 7 built)
+
+The compositor draws the frames of top-level windows in OpOS's dark
+glass theme; user32 keeps Windows's frame sizes, hit testing and
+non-client metrics, so programs see the frames Windows 11 gives them at
+96 DPI while the screen shows OpOS's look.
+
+```
+ user32: WM_NCACTIVATE, caption-button tracking ──► NtUserFrameState
+            (FRAME_ACTIVE, FRAME_BUTTON, FRAME_PRESSED, kept per window)
+            ▼
+ kernel: scene entry = window and client rectangles, style, ex style,
+            frame state, text serial, legacy-frame flag, surface damage
+            ▼
+ opcomp: theme.rs draws frame + caption into the window's body layer,
+            copies the surface inside the frame, adds a shadow layer;
+            hover is the compositor's own (cursor position)
+```
+
+* **One set of frame sizes** (`opos_winabi::frame`), used by user32's
+  `GetSystemMetrics`, `AdjustWindowRect(Ex)`, `WM_NCCALCSIZE` and hit
+  test and by the compositor: a sizing frame of 8 (4 + the padded border
+  of 4) of which 7 pixels on the left, right and bottom are the invisible
+  sizing area, a caption of 23 under the top frame row, Windows's caption
+  button places (close 35 wide, maximize and minimize 33, rows of 22 at
+  the frame's inner edge), and the older frames of programs made before
+  Vista (`LEGACY_FRAME`, passed at creation). A window's visible part is
+  its rectangle less the invisible area; a maximized window's is its
+  rectangle less the whole frame (the screen).
+* **The body layer** is an image of the visible part. Inside the frame
+  (from the frame's inner edge and the client area, whichever reaches
+  further out: client edges and scroll bars are the program's) it holds
+  the window's surface, copied rectangle by rectangle as before; the
+  rest is drawn by `desktop/compositor/src/theme.rs`: the frame in the
+  theme's frame colour (94 % opaque), a one-pixel rim (white at 25 %
+  active, 14 % inactive) following the rounded corners (radius 8), and
+  the caption: a dark tint (66 % active, 56 % inactive) over the blurred
+  backdrop (the caption is the layer's glass area), the window's icon in
+  the system-menu button's place, the title in Op Sans at 12 pixels
+  (Segoe UI 9 pt's size; coverage made a little heavier for light text on
+  dark, cut with an ellipsis before the buttons) and the caption buttons:
+  a 10-pixel glyph (minimize, maximize or restore, close) centred where
+  DefWindowProc hit-tests the button, on a rounded fill when the cursor is
+  over it (white at 14 %, the close button red) or it is held down (8 %,
+  darker red), dimmed when the style has no such box. Maximized windows
+  have square corners and no rim. Windows without a caption or sizing
+  frame (a popup with a border) get the border only, square.
+* **What the frame shows.** Active or inactive is what the last
+  WM_NCACTIVATE gave (DefWindowProc tells the kernel; a program that
+  handles WM_NCACTIVATE itself keeps the old look, as on Windows). The
+  caption button held down is user32's caption-button tracking (drawn
+  pushed only while the cursor is over it). The button under the cursor
+  is lit by the compositor alone, in the topmost window under the cursor
+  when no mouse button is held: no message tells the program, as on
+  Windows, whose DWM lights the buttons. The title is read again when
+  the window's text serial changes.
+* **Shadows** are a layer below each body (rounded windows only): the
+  window's rounded rectangle moved down (6 pixels active, 3 inactive),
+  blurred by three box filters of the same size (radius 7 active, 5
+  inactive; exactly, as the product of the three-box kernel's profiles
+  for the straight parts and blurred corner tiles for the corners), at
+  47 % (28 % inactive), cut out under the window itself so translucent
+  frames do not darken. Its reach is three times the box size. A shadow
+  is never an image: a row is drawn only outside the hole, its straight
+  parts filled, and the rows beside the window's straight sides, which
+  are alike, are made once per frame and copied; the alpha's division is
+  a multiplication by a reciprocal that a test shows exact.
+* **Backdrop blur.** A layer may have a glass rectangle: what lies under
+  it is blurred before the layer is drawn over it. The blur is defined
+  for the whole screen, so any rectangle of it can be computed alone and
+  agrees with its neighbours: the backdrop is averaged 2x2 to half
+  resolution, blurred by three horizontal box sums of radius 5 (edges
+  clamp to the screen) divided by `11^3` with rounding, then three
+  vertical ones divided the same way (about a Gaussian of 11 pixels),
+  and brought back by bilinear interpolation (weights 1/4 and 3/4). A
+  glass pixel depends on backdrop pixels up to `6r + 4` away, so damage
+  under glass is grown by that much (inside the glass area). Each frame,
+  each glass layer's blurred backdrop is computed once for the damage it
+  overlaps, from what the layers below it draw, and reused by every
+  damaged rectangle. The three channels are summed together in 21-bit
+  lanes of a 64-bit word (so the radius is at most 9), the columns four
+  at a time in registers, the bilinear step two pixels per half pixel;
+  the planes and the backdrop are buffers the scene keeps from frame to
+  frame (fresh megabytes each frame would cost their page faults).
+* **Scaled layers** (a destination rectangle other than the layer's
+  own, sampled bilinearly) and opacity carry the animations. Sampling is
+  separable: each image row a frame needs is scaled across once (about
+  two screen rows use it), and a screen row blends two of them with one
+  weight, in SSE2. Copies of rows are SSE2 loops rather than `memcpy`,
+  whose `rep movs` QEMU's emulation runs a few bytes at a time.
+* **Animations** are counted in frames of the frame clock, with easing
+  curves in 16.16 fixed point (`opos_gfx::anim`): a window opens growing
+  from 94 % and fading in (10 frames, ease-out cubic); closes or hides
+  shrinking back and fading out from its last pixels, which the
+  compositor keeps (8 frames, ease-in); minimizes flying to the dock's
+  place (bottom centre, 96 by 60) and fading (14 frames, ease-in-out),
+  above the other windows on the way; is restored from there (14 frames,
+  ease-out). The shadow follows its window. Frame `n` of an animation
+  always looks the same.
+* **user32's part.** DefWindowProc's WM_NCPAINT draws nothing of a
+  top-level window's frame: only what lies between the frame and the
+  client area (the room WM_NCCALCSIZE left, in the button-face colour,
+  and a client edge as a sunken 3-D edge). A child window's frame is still
+  user32's: a control's one-pixel border in the window-frame colour, a
+  child with a caption in the theme's colours with its title (no button
+  glyphs). Minimizing, maximizing and restoring are `win/user32/src/
+  minmax.rs`, in Windows's message order (WM_GETMINMAXINFO,
+  WM_QUERYOPEN, SWP_STATECHANGED, the activation handed on, WM_SIZE's
+  kind), with `IsIconic`, `IsZoomed` and the window placement; the
+  caption buttons send SC_MINIMIZE, SC_MAXIMIZE or SC_RESTORE, a double
+  click on the caption maximizes or restores, and a maximized window is
+  not moved or sized by its frame.
+* **Metrics.** `GetSystemMetrics` (frame, border, edge, caption, caption
+  button, menu-bar button, minimized and minimized-spacing sizes,
+  SM_ARRANGE, focus border, check mark), `SystemParametersInfo`'s
+  SPI_GETNONCLIENTMETRICS (W and A, with and without iPaddedBorderWidth;
+  Segoe UI 9 pt fonts, which gdi32 maps to Op Sans), SPI_GETMINIMIZEDMETRICS,
+  SPI_GETBORDER and SPI_GETICONTITLELOGFONT give Windows 11's values,
+  compared by `win/tests/c/ncmetrics.c`; minimizing and maximizing by
+  `wndminmax.c` (sizes printed against the screen or the work area, so
+  that the taskbar's height on the host does not matter).
+
+Where OpOS deliberately differs from Windows (not compared byte for
+byte; the GUI screenshots show it):
+
+* The look: dark translucent captions with a blurred backdrop, rounded
+  corners on all frames with a caption or sizing frame, and OpOS's own
+  shadows, colours and glyphs, where Windows 11 draws Mica or a solid
+  caption, its own glyphs and a shadow of its own. Caption buttons are
+  drawn where DefWindowProc hit-tests them (36 by 22 places), not as
+  DWM's wider ones, so what is drawn is what a click finds.
+* The system colours (`GetSysColor`) stay Windows's light defaults:
+  programs paint their client areas with them.
+* Lighting the caption button under the cursor is the compositor's
+  alone: the program gets the WM_NCMOUSEMOVEs it always gets and nothing
+  more (DefWindowProc asks for no WM_NCMOUSELEAVE to unlight a button;
+  whether Windows's does was not measured).
+* The work area is the screen (no taskbar yet): maximized windows cover
+  it. Minimized windows are hidden at (-32000, -32000) as on Windows with
+  a taskbar (ARW_HIDE); until the shell's dock (piece 8) there is no
+  place to click to restore one.
+* Frames are not drawn by programs: a program that paints its own frame
+  in WM_NCPAINT on a top-level window is not shown doing so, except where
+  WM_NCCALCSIZE gave it the frame's room (a program that makes its client
+  area the whole window draws everything itself, and gets no caption).
+
+For the shell (piece 8) and the controls (piece 11) the theme's colours,
+sizes and timings are constants in `opos_winabi::theme` (usable by any
+crate: user32, the shell, the compositor); the frame's geometry is
+`opos_winabi::frame`; the drawing helpers (coverage masks, rounded
+rectangles, rims, glyphs, tinting, text) are `opos_gfx::paint` and the
+compositor's `theme.rs`; animations are `opos_gfx::anim`; glass and
+shadows are layer properties of `opos_gfx::Scene` (`set_glass`,
+`Content::Shadow`).
 
 ### Input (pieces 2, 5 and 9 built)
 
@@ -1819,8 +1974,8 @@ Windows's raw input.
   draws the arrow, or nothing for no cursor), DefWindowProc's own
   tracking of the mouse leaving the frame (Windows posts WM_NCMOUSELEAVE
   after a click on the caption), a synthetic WM_MOUSEMOVE when windows
-  move under a still cursor, minimizing and maximizing, outline
-  dragging, and the system menu.
+  move under a still cursor, outline dragging, and the system menu.
+  (Minimizing and maximizing came with piece 7.)
 
 ### Testing the desktop headless
 
@@ -1877,8 +2032,8 @@ Windows's raw input.
   (sizes that follow the screen are printed relative to it); frame sizes
   are printed as they are, which holds at 96 DPI (100 % scaling), the
   host's setting and OpOS's only one. Window pixels are sampled inside
-  client areas, which hold only what the program drew (frames differ
-  until piece 7). The foreground window is printed only as "ours or
+  client areas, which hold only what the program drew (frames are
+  OpOS's own look; their sizes and metrics are compared). The foreground window is printed only as "ours or
   not": Windows hands it to other programs' windows at its own pace, and
   steps that would depend on when it does are arranged so they do not
   (see `wndshow.c`). `win/tests/c/helpers/wndlog.h` leaves out the
@@ -1918,6 +2073,21 @@ Windows's raw input.
   opaque and transparent, and laid out by DrawText; before it draws, the
   program times rasterization and TextOut into a memory DC
   (OPOS-METRIC `text_glyphs`, `text_textout`).
+* **The theme** (piece 7). The last scenes run
+  `desktop/tests/programs/wintheme.c`, two overlapping windows over a
+  busy wallpaper (diagonal bands and rings, an image layer of the
+  compositor's), and drive them through the PS/2 mouse: `theme` (one
+  active window, one inactive, their shadows and blurred captions),
+  `theme-hover` (the cursor on the close button), `theme-pressed` (the
+  left button held on the maximize button) and `theme-maximized` (after
+  the release). Then the compositor clicks restore and minimize, sets an
+  event on which the program restores its window, and clicks close,
+  timing each animation frame by frame (OPOS-METRIC `gui_anim`: frames,
+  missed ticks, compose time), and the harness checks the program's log
+  (WM_SYSCOMMAND and WM_SIZE in order) and its exit code. Last, a glass
+  panel of 560x360 moves over the wallpaper for 120 frames
+  (OPOS-METRIC `gui_blur`). The compositor reads each button's place from
+  the frame geometry it draws, so the clicks land where a user's would.
 * **Text against Windows** (piece 6). `textmetrics.c`, `textout.c` and
   `drawtext.c` load OpOS's own font files privately on both systems
   (`AddFontResourceEx` with FR_PRIVATE; the harness puts the files next

@@ -25,11 +25,12 @@
 //!   something other than the background (`exclude=`) and whether the
 //!   cursor must be the only other thing on the screen (`bbox`).
 //!
-//! With programs (`opcomp test painter input text`), the windows scene
-//! (`windows`, `windows-moved`), the input scene (`input-start`,
-//! `input-moved`, `input-sized`, `input-typed`) and the text scene
-//! (`text`) follow; see [`windows_scene`], [`input_scene`] and
-//! [`text_scene`].
+//! With programs (`opcomp test painter input text theme`), the windows
+//! scene (`windows`, `windows-moved`), the input scene (`input-start`,
+//! `input-moved`, `input-sized`, `input-typed`), the text scene (`text`)
+//! and the theme scene (`theme`, `theme-hover`, `theme-pressed`,
+//! `theme-maximized`) follow; see [`windows_scene`], [`input_scene`],
+//! [`text_scene`] and `themescene.rs`.
 //!
 //! After the shots the compositor checks wheel turns, then measures
 //! input-to-present latency over 30 injected moves (from the driver's
@@ -180,18 +181,20 @@ fn damage_step(s: &mut Scene, ids: &Ids, i: u32) {
 }
 
 /// Prints the marker and waits for the harness's Enter.
-fn shot(name: &str) {
+pub(crate) fn shot(name: &str) {
     say!("OPOS-GUI-SHOT {name}");
     sys::read_line();
 }
 
-/// `opcomp test [painter [input [text]]]`: the screenshot scenes and the
-/// frame-time test; with programs, the windows scene, the input scene and
-/// the text scene after them.
+/// `opcomp test [painter [input [text [theme]]]]`: the screenshot scenes
+/// and the frame-time test; with programs, the windows scene, the input
+/// scene, the text scene and the theme scene (themescene.rs) after
+/// them.
 pub fn run_tests(programs: &str) -> u32 {
     let mut programs = programs.split_whitespace();
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
     let text = programs.next().unwrap_or("");
+    let theme = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -239,6 +242,9 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !text.is_empty() {
         failures += text_scene(&mut d, text);
+    }
+    if !theme.is_empty() {
+        failures += crate::themescene::theme_scene(&mut d, theme);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures
@@ -438,11 +444,11 @@ fn cursor_tests(d: &mut Display) -> u32 {
     c.failures
 }
 
-fn avg(v: &[u64]) -> u64 {
+pub(crate) fn avg(v: &[u64]) -> u64 {
     if v.is_empty() { 0 } else { v.iter().sum::<u64>() / v.len() as u64 }
 }
 
-fn pct(v: &[u64], p: usize) -> u64 {
+pub(crate) fn pct(v: &[u64], p: usize) -> u64 {
     let mut s = v.to_vec();
     s.sort_unstable();
     s.get((s.len() * p / 100).min(s.len().saturating_sub(1))).copied().unwrap_or(0)
@@ -557,6 +563,20 @@ fn animation(d: &mut Display, frames: u32, report: bool, pointer: bool) -> u32 {
 /// Background of the windows scene.
 const DESK: u32 = 0xFF20_3040;
 
+/// Applies the kernel's scene, a frame per tick, until it has not changed
+/// for 100 ms and no window is animating.
+fn settle(d: &mut Display, s: &mut Scene, win: &mut Windows) {
+    loop {
+        let wait = if win.animating() { None } else { Some(-1_000_000) };
+        if !win.update(s, wait, d.current_frame()) && !win.animating() {
+            break;
+        }
+        d.wait_frame();
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+    }
+}
+
 /// The windows scene: real windows of a Windows program (`program`, a
 /// command line), composed from the kernel's scene. The program draws its
 /// windows, pumps its messages and sets the event `OpGuiPainted`; the
@@ -567,7 +587,7 @@ const DESK: u32 = 0xFF20_3040;
 pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
     let (w, h) = (d.width(), d.height());
     let mut s = Scene::new(w, h, DESK);
-    let mut win = Windows::new(d.handle);
+    let mut win = Windows::new(d.handle, Rect::new(0, 0, w as i32, h as i32));
     let painted = sys::named_event("OpGuiPainted");
     let animate = sys::named_event("OpGuiAnimate");
     let animated = sys::named_event("OpGuiAnimated");
@@ -597,16 +617,13 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
             return 1;
         }
         d.wait_frame();
-        win.update(&mut s, None);
+        win.update(&mut s, None, d.frame);
         let g = s.compose(&mut d.target());
         d.present(&g);
     }
-    // Then until the scene stops changing (100 ms without a change).
-    while win.update(&mut s, Some(-1_000_000)) {
-        d.wait_frame();
-        let g = s.compose(&mut d.target());
-        d.present(&g);
-    }
+    // Then until the scene stops changing (100 ms without a change) and
+    // the windows have opened.
+    settle(d, &mut s, &mut win);
     d.wait_frame();
     let g = s.compose(&mut d.target());
     d.present(&g);
@@ -632,7 +649,7 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
         }
         let f = d.wait_frame();
         let t0 = sys::now();
-        let changed = win.update(&mut s, None);
+        let changed = win.update(&mut s, None, d.frame);
         let g = s.compose(&mut d.target());
         let t1 = sys::now();
         d.present(&g);
@@ -644,11 +661,7 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
         }
     }
     // The last changes, then the screen as damage-limited frames left it.
-    while win.update(&mut s, Some(-1_000_000)) {
-        d.wait_frame();
-        let g = s.compose(&mut d.target());
-        d.present(&g);
-    }
+    settle(d, &mut s, &mut win);
     d.wait_frame();
     let g = s.compose(&mut d.target());
     d.present(&g);
@@ -674,7 +687,7 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
     let mut code = None;
     for _ in 0..60 * 30 {
         d.wait_frame();
-        win.update(&mut s, None);
+        win.update(&mut s, None, d.frame);
         let g = s.compose(&mut d.target());
         d.present(&g);
         code = sys::exit_code(proc_);
@@ -728,13 +741,16 @@ impl Driven<'_> {
     /// applies what changed (the cursor, the windows, the cursor kept on
     /// top of them) and presents it. Returns whether anything changed.
     fn step(&mut self, wait: i64) -> bool {
+        // While a window animates, a look at least twice a frame.
+        let wait = if self.win.animating() { wait.min(80_000) } else { wait };
         let (_, c) = self.d.read_cursor(self.c.serial, Some(-wait.max(1)));
         let mut changed = false;
         if c.serial != self.c.serial {
             self.c = c;
             changed |= self.p.follow(&mut self.s, &c);
+            changed |= self.win.pointer(&mut self.s, c.x, c.y, c.buttons != 0);
         }
-        if self.win.update(&mut self.s, None) {
+        if self.win.update(&mut self.s, None, self.d.current_frame()) {
             self.seen = sys::now();
             self.p.keep_on_top(&mut self.s);
             changed = true;
@@ -839,7 +855,7 @@ impl Driven<'_> {
 pub fn input_scene(d: &mut Display, program: &str) -> u32 {
     let (w, h) = (d.width(), d.height());
     let mut s = Scene::new(w, h, DESK);
-    let win = Windows::new(d.handle);
+    let mut win = Windows::new(d.handle, Rect::new(0, 0, w as i32, h as i32));
     let painted = sys::named_event("OpGuiInputPainted");
     if painted == 0 {
         say!("opcomp: FAILED: cannot make the input scene's event");
@@ -852,6 +868,7 @@ pub fn input_scene(d: &mut Display, program: &str) -> u32 {
     }
     let (_, c) = d.read_cursor(0, Some(0));
     let p = Pointer::new(&mut s, c.x, c.y);
+    win.pointer(&mut s, c.x, c.y, c.buttons != 0);
     d.wait_frame();
     let g = s.compose_full(&mut d.target());
     d.present(&g);
@@ -950,7 +967,7 @@ pub fn input_scene(d: &mut Display, program: &str) -> u32 {
 pub fn text_scene(d: &mut Display, program: &str) -> u32 {
     let (w, h) = (d.width(), d.height());
     let mut s = Scene::new(w, h, DESK);
-    let mut win = Windows::new(d.handle);
+    let mut win = Windows::new(d.handle, Rect::new(0, 0, w as i32, h as i32));
     let painted = sys::named_event("OpGuiTextPainted");
     let close = sys::named_event("OpGuiTextClose");
     if painted == 0 || close == 0 {
@@ -977,15 +994,11 @@ pub fn text_scene(d: &mut Display, program: &str) -> u32 {
             return 1;
         }
         d.wait_frame();
-        win.update(&mut s, None);
+        win.update(&mut s, None, d.frame);
         let g = s.compose(&mut d.target());
         d.present(&g);
     }
-    while win.update(&mut s, Some(-1_000_000)) {
-        d.wait_frame();
-        let g = s.compose(&mut d.target());
-        d.present(&g);
-    }
+    settle(d, &mut s, &mut win);
     d.wait_frame();
     let g = s.compose(&mut d.target());
     d.present(&g);
@@ -994,7 +1007,7 @@ pub fn text_scene(d: &mut Display, program: &str) -> u32 {
     let mut code = None;
     for _ in 0..60 * 30 {
         d.wait_frame();
-        win.update(&mut s, None);
+        win.update(&mut s, None, d.frame);
         let g = s.compose(&mut d.target());
         d.present(&g);
         code = sys::exit_code(proc_);

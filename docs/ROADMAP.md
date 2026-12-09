@@ -253,7 +253,7 @@ tests of Phase 4 are.
    order (`wndshow`). The GUI test's `windows` scene is a Windows program
    (`desktop/tests/programs/winpaint.c`) whose three windows the
    compositor shows from their surfaces, then moves and updates while it
-   measures composing. Frames and captions are flat placeholders until
+   measures composing. Frames and captions were flat placeholders until
    piece 7; text is piece 6. Measured but not built: ellipses and round
    rectangles exactly (they are close), hatch and dashed patterns
    exactly, wide pens' joins and caps, 8 bpp halftone colours.
@@ -289,8 +289,8 @@ tests of Phase 4 are.
    programs, cursor shapes other than the arrow and programs' own
    cursors, `ClipCursor`, DefWindowProc's own tracking of the mouse
    leaving the frame (WM_NCMOUSELEAVE after a caption click), made-up
-   moves when windows move under a still cursor, minimize, maximize,
-   menus and the system menu (SC_KEYMENU does nothing), outline dragging,
+   moves when windows move under a still cursor, minimize and maximize
+   (piece 7 added them), menus and the system menu (SC_KEYMENU does nothing), outline dragging,
    an acceleration curve; `GetKeyState` is a system call.
 6. **Text.** OpOS's own TrueType reader and anti-aliased rasterizer and
    its own fonts, Op Sans and Op Mono (see the design); a glyph cache;
@@ -323,8 +323,7 @@ tests of Phase 4 are.
    Left out: kerning and OpenType layout, font fallback,
    `GetOutlineTextMetrics`, `GetGlyphOutline`, font enumeration,
    escapement, ClearType, DrawText's other control characters and
-   right-to-left reading. Captions still have no text (piece 7 draws
-   them).
+   right-to-left reading. Captions had no text until piece 7.
 7. **Theme, decorations and animations.** The dark glass theme: window
    frames, title bars and caption buttons drawn by the compositor,
    rounded corners, soft shadows, backdrop blur behind glass layers,
@@ -332,6 +331,35 @@ tests of Phase 4 are.
    clock.
    *Exit:* screenshots; frame-time tests of the animations (missed ticks,
    compose time per frame) and of blur.
+   *(done)* The compositor draws top-level windows' frames
+   (`desktop/compositor/src/theme.rs`): a body layer per window with the
+   frame (94 % opaque), a rim, rounded corners, a translucent caption over
+   the blurred backdrop with the window's icon, its title in Op Sans and
+   the caption buttons (lit under the cursor by the compositor, drawn
+   pushed while user32 tracks a press), and a shadow layer below it.
+   `opos-gfx` gained a backdrop blur defined for the whole screen (half
+   resolution, three box sums each way, so any rectangle of it agrees
+   with the rest), exact soft shadows of rounded rectangles, layers drawn
+   scaled, and easing curves counted in frames; windows open, close,
+   minimize and restore with animations timed by the frame clock. The
+   frame sizes are shared by user32 and the compositor
+   (`opos_winabi::frame`), so programs keep Windows 11's metrics:
+   `ncmetrics` (GetSystemMetrics, SPI_GETNONCLIENTMETRICS in both
+   character sets, SPI_GETMINIMIZEDMETRICS, window rectangles of every
+   frame style) and `wndminmax` (minimizing, maximizing, restoring,
+   `Get`/`SetWindowPlacement`, in Windows's message order) match Windows
+   in all four builds. The GUI test's theme scenes show active and
+   inactive windows over a busy wallpaper, a hovered and a pressed
+   caption button and a maximized window, driven over QMP. Under TCG, on
+   a quiet host, composing an animation frame takes 6-9 ms on average for
+   minimizing and restoring (no tick missed), 14-16 ms for opening (two
+   windows at once) and closing (one tick of 7-10 missed); blurring a
+   moving 560x360 glass panel 11-13 ms per frame (no tick missed). The
+   theme's look, not Windows's, is listed in ARCHITECTURE among the
+   deliberate differences. Left out: caption buttons of child windows
+   (MDI), the system menu, snapping and dragging a maximized window back
+   to its size, and a place to restore minimized windows from (the
+   shell's dock, piece 8).
 8. **Desktop shell.** `opshell.exe`: wallpaper, the centre dock (pinned and
    running programs), the searchable launcher, snap tiling (dragging to
    edges and corners, Win+arrow keys), the notification panel and toasts.

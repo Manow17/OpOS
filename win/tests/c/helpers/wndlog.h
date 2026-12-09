@@ -125,6 +125,7 @@ static const char *wl_msg(UINT m)
     case WM_GETTEXT: return "WM_GETTEXT";
     case WM_GETTEXTLENGTH: return "WM_GETTEXTLENGTH";
     case WM_CLOSE: return "WM_CLOSE";
+    case WM_QUERYOPEN: return "WM_QUERYOPEN";
     case WM_SHOWWINDOW: return "WM_SHOWWINDOW";
     case WM_CHILDACTIVATE: return "WM_CHILDACTIVATE";
     case WM_GETMINMAXINFO: return "WM_GETMINMAXINFO";

@@ -27,6 +27,7 @@ pub mod focus;
 pub mod input;
 pub mod keyboard;
 pub mod message;
+pub mod minmax;
 pub mod movesize;
 pub mod paint;
 pub mod procs;

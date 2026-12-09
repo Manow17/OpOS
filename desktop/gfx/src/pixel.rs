@@ -86,9 +86,18 @@ pub fn fill(dst: &mut [u32], color: u32) {
     dst.fill(color);
 }
 
-/// `dst[i] = src[i]`.
+/// `dst[i] = src[i]` (the slices are the same length). An SSE2 loop
+/// rather than `memcpy`, whose `rep movs` an emulator may run a few bytes
+/// at a time.
 #[inline]
 pub fn copy(dst: &mut [u32], src: &[u32]) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of x86-64.
+        unsafe { sse2::copy(dst, src) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     dst.copy_from_slice(src);
 }
 
@@ -141,6 +150,27 @@ pub fn blend_scaled(dst: &mut [u32], src: &[u32], k: u32) {
     }
 }
 
+/// Bilinear blend of two pixels, `f` in 256ths of the way to `b`, each
+/// channel `(a (256 - f) + b f + 128) >> 8`.
+#[inline(always)]
+pub fn lerp(a: u32, b: u32, f: u32) -> u32 {
+    let g = 256 - f;
+    let rb = (((a & 0x00FF_00FF) * g + (b & 0x00FF_00FF) * f + 0x0080_0080) >> 8) & 0x00FF_00FF;
+    let ag = ((((a >> 8) & 0x00FF_00FF) * g + ((b >> 8) & 0x00FF_00FF) * f + 0x0080_0080) >> 8) & 0x00FF_00FF;
+    rb | (ag << 8)
+}
+
+/// `dst[i] = lerp(a[i], b[i], f)`.
+pub fn lerp_rows(dst: &mut [u32], a: &[u32], b: &[u32], f: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of x86-64.
+        unsafe { sse2::lerp_rows(dst, a, b, f) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    scalar::lerp_rows(dst, a, b, f);
+}
+
 /// The scalar forms of the row operations (the SSE2 code falls back to
 /// them for the last pixels of a row; the tests compare against them).
 pub mod scalar {
@@ -161,6 +191,12 @@ pub mod scalar {
     pub fn blend_scaled(dst: &mut [u32], src: &[u32], k: u32) {
         for (d, &s) in dst.iter_mut().zip(src) {
             *d = over(scale(s, k), *d);
+        }
+    }
+
+    pub fn lerp_rows(dst: &mut [u32], a: &[u32], b: &[u32], f: u32) {
+        for ((d, &a), &b) in dst.iter_mut().zip(a).zip(b) {
+            *d = super::lerp(a, b, f);
         }
     }
 }
@@ -266,13 +302,63 @@ pub mod sse2 {
             let (pd, ps) = (dst.as_mut_ptr(), src.as_ptr());
             let mut i = 0;
             while i < n {
-                let s = scale4(_mm_loadu_si128(ps.add(i) as *const __m128i), kk);
-                let d = _mm_loadu_si128(pd.add(i) as *const __m128i);
-                _mm_storeu_si128(pd.add(i) as *mut __m128i, over4(s, d));
+                let s = _mm_loadu_si128(ps.add(i) as *const __m128i);
+                // Four clear pixels change nothing.
+                if _mm_movemask_epi8(_mm_cmpeq_epi32(s, _mm_setzero_si128())) != 0xFFFF {
+                    let d = _mm_loadu_si128(pd.add(i) as *const __m128i);
+                    _mm_storeu_si128(pd.add(i) as *mut __m128i, over4(scale4(s, kk), d));
+                }
                 i += 4;
             }
         }
         super::scalar::blend_scaled(&mut dst[n..len], &src[n..len], k);
+    }
+
+    /// # Safety
+    /// As [`blend_solid`].
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn copy(dst: &mut [u32], src: &[u32]) {
+        let len = dst.len().min(src.len());
+        let n = len / 4 * 4;
+        // SAFETY: unaligned loads and stores within both slices.
+        unsafe {
+            let (pd, ps) = (dst.as_mut_ptr(), src.as_ptr());
+            let mut i = 0;
+            while i < n {
+                _mm_storeu_si128(pd.add(i) as *mut __m128i, _mm_loadu_si128(ps.add(i) as *const __m128i));
+                i += 4;
+            }
+        }
+        for i in n..len {
+            dst[i] = src[i];
+        }
+    }
+
+    /// # Safety
+    /// As [`blend_solid`].
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn lerp_rows(dst: &mut [u32], a: &[u32], b: &[u32], f: u32) {
+        let len = dst.len().min(a.len()).min(b.len());
+        let n = len / 4 * 4;
+        // SAFETY: unaligned loads and stores within the slices. Each lane's
+        // sum is at most 255 * 256 + 128: no 16-bit lane overflows.
+        unsafe {
+            let z = _mm_setzero_si128();
+            let (wf, wg) = (_mm_set1_epi16(f as i16), _mm_set1_epi16((256 - f) as i16));
+            let half = _mm_set1_epi16(128);
+            let (pd, pa, pb) = (dst.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+            let mut i = 0;
+            while i < n {
+                let va = _mm_loadu_si128(pa.add(i) as *const __m128i);
+                let vb = _mm_loadu_si128(pb.add(i) as *const __m128i);
+                let mix = |a: __m128i, b: __m128i| _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(a, wg), _mm_mullo_epi16(b, wf)), half), 8);
+                let lo = mix(_mm_unpacklo_epi8(va, z), _mm_unpacklo_epi8(vb, z));
+                let hi = mix(_mm_unpackhi_epi8(va, z), _mm_unpackhi_epi8(vb, z));
+                _mm_storeu_si128(pd.add(i) as *mut __m128i, _mm_packus_epi16(lo, hi));
+                i += 4;
+            }
+        }
+        super::scalar::lerp_rows(&mut dst[n..len], &a[n..len], &b[n..len], f);
     }
 }
 
@@ -356,6 +442,15 @@ mod tests {
                 blend_scaled(&mut a, &src, k);
                 scalar::blend_scaled(&mut b, &src, k);
                 assert_eq!(a, b, "blend_scaled k={k}, len {len}");
+
+                let (mut a, mut b) = (dst.clone(), dst.clone());
+                lerp_rows(&mut a, &src, &dst, k + 1);
+                scalar::lerp_rows(&mut b, &src, &dst, k + 1);
+                assert_eq!(a, b, "lerp_rows f={}, len {len}", k + 1);
+                for i in 0..len {
+                    let want = (0..4).map(|c| (((src[i] >> (8 * c)) & 0xFF) * (255 - k) + ((dst[i] >> (8 * c)) & 0xFF) * (k + 1) + 128) >> 8 << (8 * c)).sum::<u32>();
+                    assert_eq!(b[i], want);
+                }
 
                 let (mut a, mut b) = (dst.clone(), dst.clone());
                 blend_solid(&mut a, color);

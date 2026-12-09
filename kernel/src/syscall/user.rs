@@ -58,6 +58,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::ACTIVATION => activation(f),
         abi::INPUT => input_call(f),
         abi::SEND_INPUT => send_input(f),
+        abi::FRAME_STATE => frame_state(f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }
@@ -445,6 +446,8 @@ fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                         if (old as u32 ^ s) & wm::WS_VISIBLE != 0 {
                             m.sync(hwnd);
                         }
+                        // The frame the compositor draws follows the style.
+                        crate::gui::paint::changed();
                     }
                     (old, false)
                 }
@@ -506,11 +509,40 @@ fn find_window(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     Ok(SUCCESS)
 }
 
+/// NtUserFrameState(hwnd, mask, value, out old*).
+fn frame_state(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, mask, value, out) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)? as u32, arg(f, 3)?);
+    let (old, new) = {
+        let mut m = WM.lock();
+        let w = m.window_mut(h)?;
+        if w.pid != p.pid {
+            return Err(ACCESS_DENIED);
+        }
+        let old = w.frame;
+        w.frame = (old & !mask) | (value & mask);
+        (old, w.frame)
+    };
+    if old != new {
+        crate::gui::paint::changed();
+    }
+    if out != 0 {
+        put(out, u64::from(old))?;
+    }
+    Ok(SUCCESS)
+}
+
 fn window_text(f: &InterruptFrame) -> SysResult {
     let (h, op, buf, len, out) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)?);
     if op & abi::TEXT_SET != 0 {
         let text = if buf == 0 { Vec::new() } else { read_units(buf, len)? };
-        WM.lock().window_mut(h)?.text = text;
+        {
+            let mut m = WM.lock();
+            let w = m.window_mut(h)?;
+            w.text = text;
+            w.text_serial = w.text_serial.wrapping_add(1);
+        }
+        // A caption shows it.
+        crate::gui::paint::changed();
         return Ok(SUCCESS);
     }
     let text = WM.lock().window(h)?.text.clone();

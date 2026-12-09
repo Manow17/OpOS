@@ -9,15 +9,32 @@
 //!
 //! A pixel of a layer is `over(scale(content, k), below)` where `k` is the
 //! layer's opacity, multiplied (with [`div255`]) by the corner coverage
-//! near rounded corners. Drawing in spans or pixel by pixel, all at once
-//! or by damage, gives the same bits.
+//! near rounded corners. Three things extend that:
+//!
+//! * **Glass.** A layer may have a glass area: there the content is drawn
+//!   over the blurred backdrop (what the layers below make, blurred as
+//!   [`crate::blur`] defines it on the whole screen), and the result is
+//!   the layer's pixel. A change behind glass reaches the glass's pixels
+//!   up to the blur's reach, so the damage grows by that much inside glass
+//!   areas before a frame is drawn.
+//! * **Shadows** ([`Content::Shadow`]) are drawn from tables, not images.
+//! * **Scaling.** A layer with a destination rectangle (`dest`) is drawn
+//!   into it instead of its own rectangle, its image sampled bilinearly
+//!   (for animations).
+//!
+//! Drawing in spans or pixel by pixel, all at once or by damage, gives the
+//! same bits.
 
+use crate::blur;
 use crate::corner::{CornerMask, clamp_radius};
 use crate::image::{Image, Target};
 use crate::pixel::{self, div255, over, scale};
 use crate::rect::Rect;
 use crate::region::Region;
+use crate::shadow::{self, Shadow, ShadowTables};
+use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 pub enum Content {
     /// One premultiplied colour everywhere.
@@ -25,6 +42,8 @@ pub enum Content {
     /// Pixels drawn from the layer's top-left corner; beyond the image the
     /// layer is transparent.
     Image(Image),
+    /// A soft shadow (layer coordinates).
+    Shadow(Shadow),
 }
 
 pub struct Layer {
@@ -37,41 +56,102 @@ pub struct Layer {
     pub radius: u32,
     pub visible: bool,
     pub content: Content,
+    /// The glass area, in the layer's coordinates (empty: none).
+    pub glass: Rect,
+    /// A part known to be opaque (layer coordinates), for hiding what is
+    /// below; None: the content says (an opaque image or colour).
+    pub opaque: Option<Rect>,
+    /// Drawn scaled into this screen rectangle instead of `rect`.
+    pub dest: Option<Rect>,
+}
+
+pub use crate::pixel::lerp;
+
+/// Where destination pixel `i` of `dst` samples a source of `src` pixels:
+/// (first, second, weight of the second in 256ths). The pixel's centre
+/// maps to `(i + 0.5) * src / dst - 0.5`, clamped to the source.
+#[inline]
+pub fn sample_at(i: i32, src: i32, dst: i32) -> (i32, i32, u32) {
+    let u = ((2 * i64::from(i) + 1) * i64::from(src) * 32768) / i64::from(dst.max(1)) - 32768;
+    let u = u.clamp(0, (i64::from(src) - 1).max(0) << 16);
+    let a = (u >> 16) as i32;
+    (a, (a + 1).min(src - 1), ((u >> 8) & 0xFF) as u32)
 }
 
 impl Layer {
     fn shows(&self) -> bool {
-        self.visible && self.opacity > 0 && !self.rect.is_empty()
+        self.visible && self.opacity > 0 && !self.screen_rect().is_empty()
+    }
+
+    /// Where the layer is drawn: its rectangle, or its destination.
+    pub fn screen_rect(&self) -> Rect {
+        self.dest.unwrap_or(self.rect)
     }
 
     /// The part of the screen the layer can change.
     fn extent(&self) -> Rect {
-        match &self.content {
-            Content::Solid(_) => self.rect,
-            Content::Image(img) => self.rect.intersect(&Rect::new(self.rect.x0, self.rect.y0, img.width as i32, img.height as i32)),
+        match (&self.content, self.dest) {
+            (_, Some(d)) => d,
+            (Content::Image(img), None) => self.rect.intersect(&Rect::new(self.rect.x0, self.rect.y0, img.width as i32, img.height as i32)),
+            _ => self.rect,
         }
     }
 
     fn radius_used(&self) -> u32 {
-        clamp_radius(self.radius, self.rect.width() as u32, self.rect.height() as u32)
+        let s = self.screen_rect();
+        clamp_radius(self.radius, s.width() as u32, s.height() as u32)
+    }
+
+    /// A rectangle of the layer's own coordinates on the screen (through
+    /// the destination when scaled).
+    fn to_screen(&self, r: Rect) -> Rect {
+        match self.dest {
+            None => r.offset(self.rect.x0, self.rect.y0),
+            Some(d) => {
+                let (sw, sh) = (self.rect.width().max(1), self.rect.height().max(1));
+                let (dw, dh) = (d.width(), d.height());
+                let mx = |x: i32| d.x0 + ((i64::from(x) * i64::from(dw) + i64::from(sw) / 2) / i64::from(sw)) as i32;
+                let my = |y: i32| d.y0 + ((i64::from(y) * i64::from(dh) + i64::from(sh) / 2) / i64::from(sh)) as i32;
+                Rect::from_edges(mx(r.x0), my(r.y0), mx(r.x1), my(r.y1))
+            }
+        }
+    }
+
+    /// The glass area on the screen.
+    fn glass_area(&self) -> Rect {
+        if self.glass.is_empty() || !self.shows() {
+            return Rect::EMPTY;
+        }
+        self.to_screen(self.glass).intersect(&self.extent())
     }
 
     /// True if the layer hides everything below it in `r`.
     fn covers_opaquely(&self, r: &Rect) -> bool {
-        if !self.shows() || self.opacity != 255 {
+        if !self.shows() || self.opacity != 255 || self.dest.is_some() {
             return false;
         }
-        let opaque = match &self.content {
-            Content::Solid(c) => c >> 24 == 255,
-            Content::Image(img) => img.opaque,
+        let e = match self.opaque {
+            Some(o) => o.offset(self.rect.x0, self.rect.y0).intersect(&self.extent()),
+            None => {
+                let opaque = match &self.content {
+                    Content::Solid(c) => c >> 24 == 255,
+                    Content::Image(img) => img.opaque,
+                    Content::Shadow(_) => false,
+                };
+                if !opaque {
+                    return false;
+                }
+                self.extent()
+            }
         };
-        if !opaque {
+        let g = self.glass_area();
+        if g.overlaps(r) {
             return false;
         }
-        let e = self.extent();
         let k = self.radius_used() as i32;
-        let wide = Rect::from_edges(e.x0 + k, e.y0, e.x1 - k, e.y1);
-        let tall = Rect::from_edges(e.x0, e.y0 + k, e.x1, e.y1 - k);
+        let sr = self.rect;
+        let wide = Rect::from_edges(sr.x0 + k, sr.y0, sr.x1 - k, sr.y1).intersect(&e);
+        let tall = Rect::from_edges(sr.x0, sr.y0 + k, sr.x1, sr.y1 - k).intersect(&e);
         wide.contains(r) || tall.contains(r)
     }
 }
@@ -87,6 +167,17 @@ pub struct ComposeStats {
     pub pixels_drawn: u64,
     /// Layer spans skipped because an opaque layer above hid them.
     pub layers_hidden: u32,
+    /// Glass pixels whose backdrop was blurred.
+    pub blur_pixels: u64,
+    /// Pixels composed behind glass to be blurred.
+    pub backdrop_pixels: u64,
+}
+
+/// The blurred backdrop of a glass layer over a rectangle.
+struct Blurred {
+    layer: usize,
+    rect: Rect,
+    pixels: Vec<u32>,
 }
 
 pub struct Scene {
@@ -95,10 +186,29 @@ pub struct Scene {
     background: u32,
     layers: Vec<Layer>,
     masks: Vec<CornerMask>,
+    shadows: Vec<ShadowTables>,
+    /// The box radius of the backdrop blur (half pixels, three passes).
+    blur_radius: u32,
     damage: Region,
     next_id: u32,
     pub stats: ComposeStats,
+    /// Buffers kept between frames: a blur's backdrop is a megabyte or
+    /// more, and fresh memory each frame costs its page faults.
+    scratch: RefCell<Scratch>,
 }
+
+#[derive(Default)]
+struct Scratch {
+    blur: blur::Buffers,
+    /// The backdrop drawn for a blur.
+    source: Vec<u32>,
+    /// Blurred backdrops' pixels, for reuse.
+    spare: Vec<Vec<u32>>,
+}
+
+/// The default box radius of the backdrop blur: a Gaussian of about 11
+/// pixels (see [`crate::blur`]).
+pub const BLUR_RADIUS: u32 = 5;
 
 impl Scene {
     /// A scene of `width x height` pixels over an opaque `background`
@@ -110,9 +220,12 @@ impl Scene {
             background: background | 0xFF00_0000,
             layers: Vec::new(),
             masks: Vec::new(),
+            shadows: Vec::new(),
+            blur_radius: BLUR_RADIUS,
             damage: Region::new(),
             next_id: 1,
             stats: ComposeStats::default(),
+            scratch: RefCell::new(Scratch::default()),
         };
         s.damage_all();
         s
@@ -141,6 +254,16 @@ impl Scene {
         self.damage_all();
     }
 
+    pub fn blur_radius(&self) -> u32 {
+        self.blur_radius
+    }
+
+    /// Sets the blur's box radius (at most [`blur::MAX_RADIUS`]).
+    pub fn set_blur_radius(&mut self, r: u32) {
+        self.blur_radius = r.min(blur::MAX_RADIUS);
+        self.damage_all();
+    }
+
     pub fn layers(&self) -> &[Layer] {
         &self.layers
     }
@@ -153,10 +276,21 @@ impl Scene {
         self.index(id).map(|i| &self.layers[i])
     }
 
-    fn ensure_mask(&mut self, i: usize) {
-        let r = self.layers[i].radius_used();
+    fn ensure_mask(&mut self, r: u32) {
         if r > 0 && !self.masks.iter().any(|m| m.radius == r) {
             self.masks.push(CornerMask::new(r));
+        }
+    }
+
+    fn ensure_tables(&mut self, i: usize) {
+        let r = self.layers[i].radius_used();
+        self.ensure_mask(r);
+        if let Content::Shadow(sh) = self.layers[i].content {
+            let (sr, hr) = (shadow::shape_radius(&sh), shadow::hole_radius(&sh));
+            self.ensure_mask(hr);
+            if !self.shadows.iter().any(|t| t.radius == sr && t.blur == sh.blur) {
+                self.shadows.push(ShadowTables::new(sr, sh.blur));
+            }
         }
     }
 
@@ -171,9 +305,9 @@ impl Scene {
     pub fn add(&mut self, rect: Rect, content: Content, opacity: u8, radius: u32) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content });
+        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content, glass: Rect::EMPTY, opaque: None, dest: None });
         let i = self.layers.len() - 1;
-        self.ensure_mask(i);
+        self.ensure_tables(i);
         self.damage_layer_extent(i);
         id
     }
@@ -190,7 +324,7 @@ impl Scene {
         let Some(i) = self.index(id) else { return false };
         self.damage_layer_extent(i);
         f(&mut self.layers[i]);
-        self.ensure_mask(i);
+        self.ensure_tables(i);
         self.damage_layer_extent(i);
         true
     }
@@ -219,6 +353,25 @@ impl Scene {
         self.change(id, |l| l.content = content)
     }
 
+    /// Makes `glass` (layer coordinates; empty for none) the layer's glass
+    /// area.
+    pub fn set_glass(&mut self, id: u32, glass: Rect) -> bool {
+        self.change(id, |l| l.glass = glass)
+    }
+
+    /// Says which part of the layer is opaque (None: as its content says).
+    /// Only what is hidden changes, not a pixel: no damage.
+    pub fn set_opaque(&mut self, id: u32, opaque: Option<Rect>) -> bool {
+        let Some(i) = self.index(id) else { return false };
+        self.layers[i].opaque = opaque;
+        true
+    }
+
+    /// Draws the layer scaled into `dest` (None: in its own rectangle).
+    pub fn set_dest(&mut self, id: u32, dest: Option<Rect>) -> bool {
+        self.change(id, |l| l.dest = dest)
+    }
+
     /// Moves a layer to the top of the stack.
     pub fn raise(&mut self, id: u32) -> bool {
         let Some(i) = self.index(id) else { return false };
@@ -237,13 +390,26 @@ impl Scene {
         true
     }
 
+    /// Moves layer `id` to just below layer `above`.
+    pub fn place_below(&mut self, id: u32, above: u32) -> bool {
+        let Some(i) = self.index(id) else { return false };
+        if self.index(above).is_none() || id == above {
+            return false;
+        }
+        let l = self.layers.remove(i);
+        let j = self.index(above).unwrap_or(self.layers.len());
+        self.layers.insert(j, l);
+        self.damage_layer_extent(j);
+        true
+    }
+
     /// The image of an image layer, to draw into; report what changed with
     /// [`damage_content`](Self::damage_content).
     pub fn image_mut(&mut self, id: u32) -> Option<&mut Image> {
         let i = self.index(id)?;
         match &mut self.layers[i].content {
             Content::Image(img) => Some(img),
-            Content::Solid(_) => None,
+            _ => None,
         }
     }
 
@@ -252,7 +418,12 @@ impl Scene {
         let Some(i) = self.index(id) else { return };
         let l = &self.layers[i];
         if l.shows() {
-            let s = r.offset(l.rect.x0, l.rect.y0).intersect(&l.extent());
+            let s = match l.dest {
+                // Scaled: a sampled pixel reaches one pixel further.
+                Some(_) => l.to_screen(r.inflate(1)).inflate(1),
+                None => r.offset(l.rect.x0, l.rect.y0),
+            }
+            .intersect(&l.extent());
             self.damage(s);
         }
     }
@@ -260,40 +431,46 @@ impl Scene {
     /// Draws the damage into `t` and returns it (the damage is cleared).
     pub fn compose(&mut self, t: &mut Target) -> Region {
         let mut damage = core::mem::take(&mut self.damage);
-        damage.clip(t.bounds());
+        let screen = self.bounds().intersect(&t.bounds());
+        damage.clip(screen);
+        // Behind glass, a change reaches the blur's reach further.
+        let reach = blur::reach(self.blur_radius);
+        for l in &self.layers {
+            let a = l.glass_area().intersect(&screen);
+            if a.is_empty() {
+                continue;
+            }
+            let mut add = Region::new();
+            for d in damage.rects() {
+                let e = d.inflate(reach).intersect(&a);
+                if !e.is_empty() {
+                    add.add(e);
+                }
+            }
+            damage.add_region(&add);
+        }
         let mut stats = ComposeStats::default();
+        // Each glass layer's backdrop, blurred once for all the damage in
+        // its glass area.
+        let mut cache = Vec::new();
+        for (i, l) in self.layers.iter().enumerate() {
+            let a = l.glass_area().intersect(&screen);
+            if a.is_empty() {
+                continue;
+            }
+            let q = damage.rects().iter().fold(Rect::EMPTY, |acc, d| acc.bounds(&d.intersect(&a)));
+            if !q.is_empty() {
+                let pixels = self.blurred(i, q, &mut stats);
+                cache.push(Blurred { layer: i, rect: q, pixels });
+            }
+        }
         for r in damage.rects() {
             stats.rects += 1;
             stats.damage_pixels += r.area();
-            let base = self.layers.iter().rposition(|l| l.covers_opaquely(r));
-            let first = match base {
-                Some(i) => {
-                    stats.layers_hidden += self.layers[..i].iter().filter(|l| l.shows() && l.extent().overlaps(r)).count() as u32;
-                    i
-                }
-                None => {
-                    for y in r.y0..r.y1 {
-                        pixel::fill(t.span(y, r.x0, r.x1), self.background);
-                    }
-                    stats.pixels_drawn += r.area();
-                    0
-                }
-            };
-            for l in &self.layers[first..] {
-                if !l.shows() {
-                    continue;
-                }
-                let c = l.extent().intersect(r);
-                if c.is_empty() {
-                    continue;
-                }
-                let radius = l.radius_used();
-                let mask = if radius > 0 { self.masks.iter().find(|m| m.radius == radius) } else { None };
-                draw_layer(l, c, mask, t);
-                stats.pixels_drawn += c.area();
-            }
+            self.render(self.layers.len(), *r, t, &cache, &mut stats);
         }
         self.stats = stats;
+        self.scratch.borrow_mut().spare.extend(cache.into_iter().map(|b| b.pixels));
         damage
     }
 
@@ -302,48 +479,266 @@ impl Scene {
         self.damage_all();
         self.compose(t)
     }
+
+    /// The blurred backdrop of glass layer `i` over `q`.
+    fn blurred(&self, i: usize, q: Rect, stats: &mut ComposeStats) -> Vec<u32> {
+        let screen = self.bounds();
+        let s = blur::source_rect(q, self.blur_radius, screen);
+        // Taken out while in use: the backdrop may hold glass of its own,
+        // blurred by a call within this one.
+        let mut sc = core::mem::take(&mut *self.scratch.borrow_mut());
+        // Every pixel is drawn before it is read (render draws all of s,
+        // blur all of q).
+        sc.source.resize(sc.source.len().max(s.area() as usize), 0);
+        let mut st = Target::at(s, &mut sc.source[..s.area() as usize]);
+        self.render(i, s, &mut st, &[], stats);
+        let mut out = sc.spare.pop().unwrap_or_default();
+        out.resize(q.area() as usize, 0);
+        blur::blur_with(&mut sc.blur, &sc.source[..s.area() as usize], s, q, self.blur_radius, screen, &mut out);
+        stats.blur_pixels += q.area();
+        stats.backdrop_pixels += s.area();
+        *self.scratch.borrow_mut() = sc;
+        out
+    }
+
+    /// Draws layers `[0, upto)` and the background in `r` into `t`.
+    fn render(&self, upto: usize, r: Rect, t: &mut Target, cache: &[Blurred], stats: &mut ComposeStats) {
+        let layers = &self.layers[..upto];
+        let base = layers.iter().rposition(|l| l.covers_opaquely(&r));
+        let first = match base {
+            Some(i) => {
+                stats.layers_hidden += layers[..i].iter().filter(|l| l.shows() && l.extent().overlaps(&r)).count() as u32;
+                i
+            }
+            None => {
+                for y in r.y0..r.y1 {
+                    pixel::fill(t.span(y, r.x0, r.x1), self.background);
+                }
+                stats.pixels_drawn += r.area();
+                0
+            }
+        };
+        for (i, l) in layers.iter().enumerate().skip(first) {
+            if !l.shows() {
+                continue;
+            }
+            let c = l.extent().intersect(&r);
+            if c.is_empty() {
+                continue;
+            }
+            let g = l.glass_area().intersect(&c);
+            let own;
+            let glass: Option<(Rect, &[u32])> = if g.is_empty() {
+                None
+            } else if let Some(b) = cache.iter().find(|b| b.layer == i && b.rect.contains(&g)) {
+                Some((b.rect, &b.pixels))
+            } else {
+                own = self.blurred(i, g, stats);
+                Some((g, &own))
+            };
+            self.draw_layer(l, c, glass, t);
+            stats.pixels_drawn += c.area();
+        }
+    }
+
+    /// Row `y` (layer row `ly`) of a plain shadow layer at `x0`, drawn in
+    /// `c` at opacity `k`: only what lies outside its hole.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn shadow_row(&self, sh: &Shadow, cache: &mut shadow::RowCache, c: Rect, x0: i32, y: i32, ly: i32, k: u32, buf: &mut Vec<u32>, t: &mut Target) {
+        let (tables, hole) = self.shadow_tables(sh);
+        let hr = hole.map_or(0, |m| m.radius as i32);
+        let (z0, z1) = shadow::clear_span(sh, hr, ly).map_or((c.x0, c.x0), |(a, b)| (a + x0, b + x0));
+        let z0 = z0.clamp(c.x0, c.x1);
+        let z1 = z1.clamp(z0, c.x1);
+        let src = cache.row_ref(sh, tables, hole, ly, c.x0 - x0, c.x1 - x0, buf);
+        let dst = t.span(y, c.x0, c.x1);
+        for (a, b) in [(c.x0, z0), (z1, c.x1)] {
+            let (a, b) = ((a - c.x0) as usize, (b - c.x0) as usize);
+            if a < b {
+                pixel::blend_scaled(&mut dst[a..b], &src[a..b], k);
+            }
+        }
+    }
+
+    /// A shadow's tables and its hole's corner mask.
+    fn shadow_tables(&self, sh: &Shadow) -> (&ShadowTables, Option<&CornerMask>) {
+        let (sr, hr) = (shadow::shape_radius(sh), shadow::hole_radius(sh));
+        let t = self.shadows.iter().find(|t| t.radius == sr && t.blur == sh.blur).expect("shadow tables");
+        (t, self.mask(hr))
+    }
+
+    fn mask(&self, r: u32) -> Option<&CornerMask> {
+        if r > 0 { self.masks.iter().find(|m| m.radius == r) } else { None }
+    }
+
+    /// Draws the part `c` (screen coordinates, inside the layer's extent)
+    /// of layer `l`; `glass` is the blurred backdrop over a rectangle that
+    /// holds the glass in `c`.
+    fn draw_layer(&self, l: &Layer, c: Rect, glass: Option<(Rect, &[u32])>, t: &mut Target) {
+        let sr = l.screen_rect();
+        let (w, h) = (sr.width() as u32, sr.height() as u32);
+        let k = u32::from(l.opacity);
+        let mask = self.mask(l.radius_used());
+        let r = mask.map_or(0, |m| m.radius as i32);
+        let ga = l.glass_area();
+        let simple = l.dest.is_none() && !matches!(l.content, Content::Shadow(_));
+        // Where each column of a scaled image samples it, worked out once;
+        // a shadow's rows that repeat.
+        let mut memo = match (&l.content, l.dest) {
+            (Content::Shadow(_), _) => Memo::Shadow(shadow::RowCache::new()),
+            (Content::Image(img), Some(d)) => Memo::Scaled(Scaled {
+                xs: (c.x0..c.x1)
+                    .map(|x| {
+                        let (a, b, f) = sample_at(x - d.x0, img.width as i32, d.width());
+                        (a as u32, b as u32, f)
+                    })
+                    .collect(),
+                rows: [(u32::MAX, Vec::new()), (u32::MAX, Vec::new())],
+            }),
+            _ => Memo::None,
+        };
+        // Every row is written whole before it is read.
+        let mut row = vec![0u32; c.width() as usize];
+        let mut under = vec![0u32; c.width() as usize];
+        for y in c.y0..c.y1 {
+            let ly = (y - sr.y0) as u32;
+            let glass_row = glass.filter(|_| y >= ga.y0 && y < ga.y1);
+            if simple && glass_row.is_none() {
+                if r > 0 && (ly < r as u32 || ly >= h - r as u32) {
+                    let m = mask.unwrap();
+                    let left = Rect::from_edges(sr.x0, y, sr.x0 + r, y + 1).intersect(&c);
+                    let right = Rect::from_edges(sr.x1 - r, y, sr.x1, y + 1).intersect(&c);
+                    let mid = Rect::from_edges(sr.x0 + r, y, sr.x1 - r, y + 1).intersect(&c);
+                    for part in [left, right] {
+                        for x in part.x0..part.x1 {
+                            let lx = (x - sr.x0) as u32;
+                            let kk = div255(k * u32::from(m.at(lx, ly, w, h)));
+                            let d = &mut t.span(y, x, x + 1)[0];
+                            *d = over(scale(content_at(l, lx, ly), kk), *d);
+                        }
+                    }
+                    if !mid.is_empty() {
+                        span(l, y, ly, mid.x0, mid.x1, k, t);
+                    }
+                } else {
+                    span(l, y, ly, c.x0, c.x1, k, t);
+                }
+                continue;
+            }
+            // A shadow, plain: nothing to draw inside its hole.
+            if let (Content::Shadow(sh), Memo::Shadow(cache), None, 0, None) = (&l.content, &mut memo, glass_row, r, l.dest) {
+                self.shadow_row(sh, cache, c, sr.x0, y, ly as i32, k, &mut row, t);
+                continue;
+            }
+            // The general way: the row's content, the glass under it, then
+            // the coverage.
+            self.fetch(l, y, c.x0, c.x1, &mut memo, &mut row);
+            if let Some((gr, px)) = glass_row {
+                // The content over the blurred backdrop.
+                let (x0, x1) = (ga.x0.max(c.x0), ga.x1.min(c.x1));
+                let gw = gr.width() as usize;
+                let at = (y - gr.y0) as usize * gw;
+                let under = &mut under[..(x1 - x0) as usize];
+                pixel::copy(under, &px[at + (x0 - gr.x0) as usize..at + (x1 - gr.x0) as usize]);
+                let part = &mut row[(x0 - c.x0) as usize..(x1 - c.x0) as usize];
+                pixel::blend(under, part);
+                pixel::copy(part, under);
+            }
+            let dst = t.span(y, c.x0, c.x1);
+            if r > 0 && (ly < r as u32 || ly >= h - r as u32) {
+                // The corners' coverage pixel by pixel, the rest at once.
+                let m = mask.unwrap();
+                let a = (sr.x0 + r).clamp(c.x0, c.x1);
+                let b = (sr.x1 - r).clamp(a, c.x1);
+                for x in (c.x0..a).chain(b..c.x1) {
+                    let i = (x - c.x0) as usize;
+                    let kk = div255(k * u32::from(m.at((x - sr.x0) as u32, ly, w, h)));
+                    dst[i] = over(scale(row[i], kk), dst[i]);
+                }
+                let (a, b) = ((a - c.x0) as usize, (b - c.x0) as usize);
+                pixel::blend_scaled(&mut dst[a..b], &row[a..b], k);
+            } else {
+                pixel::blend_scaled(dst, &row, k);
+            }
+        }
+    }
+
+    /// The content of screen pixels `[x0, x1)` of row `y` of layer `l`
+    /// (inside its extent), before opacity and corners; `memo` is kept
+    /// from one row to the next.
+    fn fetch(&self, l: &Layer, y: i32, x0: i32, x1: i32, memo: &mut Memo, out: &mut [u32]) {
+        let sr = l.screen_rect();
+        match (&l.content, l.dest) {
+            (Content::Solid(c), _) => out.fill(*c),
+            (Content::Image(img), None) => {
+                let row = img.row((y - sr.y0) as u32);
+                pixel::copy(out, &row[(x0 - sr.x0) as usize..(x1 - sr.x0) as usize]);
+            }
+            (Content::Image(img), Some(d)) => {
+                let Memo::Scaled(s) = memo else { unreachable!("a scaled layer's samples") };
+                let (ya, yb, fy) = sample_at(y - d.y0, img.height as i32, d.height());
+                let ia = s.row(img, ya as u32, yb as u32);
+                if fy == 0 || ya == yb {
+                    pixel::copy(out, &s.rows[ia].1);
+                } else {
+                    let ib = s.row(img, yb as u32, ya as u32);
+                    pixel::lerp_rows(out, &s.rows[ia].1, &s.rows[ib].1, fy);
+                }
+            }
+            (Content::Shadow(sh), _) => {
+                let (t, hole) = self.shadow_tables(sh);
+                let Memo::Shadow(c) = memo else { unreachable!("a shadow's rows") };
+                c.row(sh, t, hole, y - sr.y0, x0 - sr.x0, x1 - sr.x0, out);
+            }
+        }
+    }
 }
 
-/// Content pixel `(lx, ly)` of a layer (inside its extent).
+/// What drawing a layer keeps from one row to the next.
+enum Memo {
+    None,
+    Scaled(Scaled),
+    Shadow(shadow::RowCache),
+}
+
+/// A scaled image's columns: where each pixel samples the image, and the
+/// last two image rows scaled across (each is used by about two rows on
+/// the screen).
+struct Scaled {
+    xs: Vec<(u32, u32, u32)>,
+    rows: [(u32, Vec<u32>); 2],
+}
+
+impl Scaled {
+    /// Which of `rows` holds image row `sy` scaled across, making it in
+    /// place of a row other than `keep`.
+    fn row(&mut self, img: &Image, sy: u32, keep: u32) -> usize {
+        if let Some(i) = self.rows.iter().position(|r| r.0 == sy) {
+            return i;
+        }
+        let i = if self.rows[0].0 == keep { 1 } else { 0 };
+        let src = img.row(sy);
+        let (n, out) = (&mut self.rows[i].0, &mut self.rows[i].1);
+        *n = sy;
+        out.clear();
+        out.extend(self.xs.iter().map(|&(a, b, f)| lerp(src[a as usize], src[b as usize], f)));
+        i
+    }
+}
+
+/// Content pixel `(lx, ly)` of an unscaled layer (inside its extent).
 #[inline]
 fn content_at(l: &Layer, lx: u32, ly: u32) -> u32 {
     match &l.content {
         Content::Solid(c) => *c,
         Content::Image(img) => img.get(lx, ly),
+        Content::Shadow(_) => 0,
     }
 }
 
-/// Draws the part `c` (screen coordinates, inside the layer's extent) of
-/// layer `l`.
-fn draw_layer(l: &Layer, c: Rect, mask: Option<&CornerMask>, t: &mut Target) {
-    let (w, h) = (l.rect.width() as u32, l.rect.height() as u32);
-    let k = u32::from(l.opacity);
-    let r = mask.map_or(0, |m| m.radius as i32);
-    for y in c.y0..c.y1 {
-        let ly = (y - l.rect.y0) as u32;
-        if r > 0 && (ly < r as u32 || ly >= h - r as u32) {
-            let m = mask.unwrap();
-            let left = Rect::from_edges(l.rect.x0, y, l.rect.x0 + r, y + 1).intersect(&c);
-            let right = Rect::from_edges(l.rect.x1 - r, y, l.rect.x1, y + 1).intersect(&c);
-            let mid = Rect::from_edges(l.rect.x0 + r, y, l.rect.x1 - r, y + 1).intersect(&c);
-            for part in [left, right] {
-                for x in part.x0..part.x1 {
-                    let lx = (x - l.rect.x0) as u32;
-                    let kk = div255(k * u32::from(m.at(lx, ly, w, h)));
-                    let d = &mut t.span(y, x, x + 1)[0];
-                    *d = over(scale(content_at(l, lx, ly), kk), *d);
-                }
-            }
-            if !mid.is_empty() {
-                span(l, y, ly, mid.x0, mid.x1, k, t);
-            }
-        } else {
-            span(l, y, ly, c.x0, c.x1, k, t);
-        }
-    }
-}
-
-/// Pixels `[x0, x1)` of screen row `y` (layer row `ly`), away from corners.
+/// Pixels `[x0, x1)` of screen row `y` (layer row `ly`) of an unscaled
+/// solid or image layer, away from corners.
 #[inline]
 fn span(l: &Layer, y: i32, ly: u32, x0: i32, x1: i32, k: u32, t: &mut Target) {
     let dst = t.span(y, x0, x1);
@@ -358,6 +753,7 @@ fn span(l: &Layer, y: i32, ly: u32, x0: i32, x1: i32, k: u32, t: &mut Target) {
                 pixel::blend_scaled(dst, src, k);
             }
         }
+        Content::Shadow(_) => {}
     }
 }
 
@@ -371,6 +767,45 @@ mod tests {
     const W: u32 = 96;
     const H: u32 = 72;
 
+    /// Blurs a whole screen by the definition (see `blur`), using the
+    /// library's function on the whole screen at once.
+    fn blur_screen(img: &[u32], r: u32) -> Vec<u32> {
+        let screen = Rect::new(0, 0, W as i32, H as i32);
+        let mut out = vec![0u32; (W * H) as usize];
+        blur::blur(img, screen, screen, r, screen, &mut out);
+        out
+    }
+
+    /// The shadow's alpha at a layer pixel, by its definition.
+    fn shadow_alpha(sh: &Shadow, x: i32, y: i32) -> u32 {
+        let k = shadow::kernel(sh.blur);
+        let reach = 3 * sh.blur as i32;
+        let sr = shadow::shape_radius(sh);
+        let m = (sr > 0).then(|| CornerMask::new(sr));
+        let mut v = 0u64;
+        for yy in y - reach..=y + reach {
+            for xx in x - reach..=x + reach {
+                if sh.shape.contains_point(xx, yy) {
+                    let cov = m.as_ref().map_or(255, |m| m.at((xx - sh.shape.x0) as u32, (yy - sh.shape.y0) as u32, sh.shape.width() as u32, sh.shape.height() as u32));
+                    v += u64::from(cov) * k[(x - xx + reach) as usize] * k[(y - yy + reach) as usize];
+                }
+            }
+        }
+        let n = (2 * sh.blur as u64 + 1).pow(3);
+        let full = 255 * n * n;
+        let mut a = ((v * u64::from(sh.alpha) * 2 + full) / (2 * full)) as u32;
+        if sh.hole.contains_point(x, y) {
+            let hr = shadow::hole_radius(sh);
+            let cov = if hr > 0 {
+                u32::from(CornerMask::new(hr).at((x - sh.hole.x0) as u32, (y - sh.hole.y0) as u32, sh.hole.width() as u32, sh.hole.height() as u32))
+            } else {
+                255
+            };
+            a = div255(a * (255 - cov));
+        }
+        a << 24
+    }
+
     /// The definition, pixel by pixel, bottom to top, no shortcuts.
     fn reference(s: &Scene) -> Vec<u32> {
         let mut out = vec![s.background; (W * H) as usize];
@@ -378,16 +813,48 @@ mod tests {
             if !l.shows() {
                 continue;
             }
+            let ga = l.glass_area();
+            let blurred = (!ga.is_empty()).then(|| blur_screen(&out, s.blur_radius));
             let e = l.extent();
+            let sr = l.screen_rect();
             let r = l.radius_used();
             let mask = (r > 0).then(|| CornerMask::new(r));
             for y in e.y0.max(0)..e.y1.min(H as i32) {
                 for x in e.x0.max(0)..e.x1.min(W as i32) {
-                    let (lx, ly) = ((x - l.rect.x0) as u32, (y - l.rect.y0) as u32);
-                    let cov = mask.as_ref().map_or(255, |m| m.at(lx, ly, l.rect.width() as u32, l.rect.height() as u32));
+                    let (lx, ly) = ((x - sr.x0) as u32, (y - sr.y0) as u32);
+                    let mut src = match (&l.content, l.dest) {
+                        (Content::Solid(c), _) => *c,
+                        (Content::Image(img), None) => img.get(lx, ly),
+                        (Content::Image(img), Some(d)) => {
+                            // Bilinear, channel by channel.
+                            let map = |i: i32, n: i32, m: i32| {
+                                let u = ((2 * i + 1) as i64 * n as i64 * 65536 - 65536 * m as i64).div_euclid(2 * m as i64);
+                                let u = u.clamp(0, ((n - 1) as i64) << 16);
+                                ((u >> 16) as i32, ((u >> 16) as i32 + 1).min(n - 1), ((u >> 8) & 0xFF) as u32)
+                            };
+                            let (xa, xb, fx) = map(x - d.x0, img.width as i32, d.width());
+                            let (ya, yb, fy) = map(y - d.y0, img.height as i32, d.height());
+                            let mut p = 0u32;
+                            for c in 0..4 {
+                                let g = |px: u32| (px >> (8 * c)) & 0xFF;
+                                let li = |a: u32, b: u32, f: u32| (g(a) * (256 - f) + g(b) * f + 128) >> 8;
+                                let top = li(img.get(xa as u32, ya as u32), img.get(xb as u32, ya as u32), fx);
+                                let bot = li(img.get(xa as u32, yb as u32), img.get(xb as u32, yb as u32), fx);
+                                p |= ((top * (256 - fy) + bot * fy + 128) >> 8) << (8 * c);
+                            }
+                            p
+                        }
+                        (Content::Shadow(sh), _) => shadow_alpha(sh, lx as i32, ly as i32),
+                    };
+                    let i = (y as u32 * W + x as u32) as usize;
+                    if let Some(b) = &blurred
+                        && ga.contains_point(x, y)
+                    {
+                        src = pixel::reference::over(src, b[i]);
+                    }
+                    let cov = mask.as_ref().map_or(255, |m| m.at(lx, ly, sr.width() as u32, sr.height() as u32));
                     let k = div255(u32::from(l.opacity) * u32::from(cov));
-                    let p = &mut out[(y as u32 * W + x as u32) as usize];
-                    *p = pixel::reference::over(pixel::reference::scale(content_at(l, lx, ly), k), *p);
+                    out[i] = pixel::reference::over(pixel::reference::scale(src, k), out[i]);
                 }
             }
         }
@@ -401,10 +868,7 @@ mod tests {
         }
     }
 
-    fn rand_content(g: &mut Rng, w: u32, h: u32) -> Content {
-        if g.below(2) == 0 {
-            return Content::Solid(rand_color(g));
-        }
+    fn rand_image(g: &mut Rng, w: u32, h: u32) -> Image {
         let opaque = g.below(2) == 0;
         let iw = (w as i64 + g.below(9) as i64 - 4).max(1) as u32;
         let ih = (h as i64 + g.below(9) as i64 - 4).max(1) as u32;
@@ -415,13 +879,26 @@ mod tests {
                 let mut p = if (x / 3 + y / 5) % 2 == 0 { a } else { pixel::premultiply(((x * 255 / iw) << 24) | (b & 0xFF_FFFF)) };
                 if opaque {
                     p |= 0xFF00_0000;
-                    p = (p & 0xFF00_0000) | (p & 0xFF_FFFF);
                 }
                 img.put(x, y, p);
             }
         }
         img.opaque = opaque;
-        Content::Image(img)
+        img
+    }
+
+    fn rand_content(g: &mut Rng, w: u32, h: u32) -> Content {
+        match g.below(5) {
+            0 | 1 => Content::Solid(rand_color(g)),
+            2 => {
+                let blur = 1 + g.below(4) as u32;
+                let m = 3 * blur as i32;
+                let shape = Rect::from_edges(m, m, w as i32 - m, h as i32 - m);
+                let hole = shape.offset(0, -(g.below(3) as i32));
+                Content::Shadow(Shadow { shape, radius: g.below(9) as u32, blur, alpha: 40 + g.below(200) as u8, hole, hole_radius: g.below(9) as u32 })
+            }
+            _ => Content::Image(rand_image(g, w, h)),
+        }
     }
 
     fn rand_rect(g: &mut Rng) -> Rect {
@@ -433,13 +910,14 @@ mod tests {
         for seed in 1..=12u64 {
             let mut g = Rng::new(seed * 7919);
             let mut scene = Scene::new(W, H, 0x203040);
+            scene.set_blur_radius(1 + g.below(3) as u32);
             let mut inc = vec![0u32; (W * H) as usize];
             let mut full = vec![0u32; (W * H) as usize];
             scene.compose(&mut Target::new(W, H, W as usize, &mut inc));
             let mut ids: Vec<u32> = Vec::new();
-            for step in 0..150 {
+            for step in 0..120 {
                 let pick = |g: &mut Rng, ids: &[u32]| ids[g.below(ids.len() as u64) as usize];
-                match g.below(11) {
+                match g.below(14) {
                     _ if ids.is_empty() => {}
                     0 => {
                         let id = pick(&mut g, &ids);
@@ -486,6 +964,32 @@ mod tests {
                         scene.set_rect(id, r);
                         scene.set_content(id, c);
                     }
+                    9 => {
+                        // Glass over part of a layer.
+                        let id = pick(&mut g, &ids);
+                        let l = scene.layer(id).unwrap().rect;
+                        let gl = if g.below(4) == 0 { Rect::EMPTY } else { Rect::new(0, 0, l.width(), 1 + g.below(l.height() as u64) as i32) };
+                        scene.set_glass(id, gl);
+                    }
+                    10 => {
+                        // Scaled into another rectangle, or back.
+                        let id = pick(&mut g, &ids);
+                        let d = if g.below(3) == 0 { None } else { Some(rand_rect(&mut g)) };
+                        scene.set_dest(id, d);
+                    }
+                    11 => {
+                        // An opaque part (only for images that are opaque
+                        // there: the content's own claim, or a smaller
+                        // rectangle of an opaque image).
+                        let id = pick(&mut g, &ids);
+                        let opaque_img = matches!(&scene.layer(id).unwrap().content, Content::Image(i) if i.opaque);
+                        if opaque_img {
+                            let l = scene.layer(id).unwrap().rect;
+                            scene.set_opaque(id, Some(Rect::new(1, 1, l.width() - 2, l.height() - 2)));
+                        } else {
+                            scene.set_opaque(id, None);
+                        }
+                    }
                     _ => {}
                 }
                 if g.below(3) == 0 || ids.len() < 2 {
@@ -500,7 +1004,10 @@ mod tests {
                     scene.damage_all();
                     scene.compose(&mut Target::new(W, H, W as usize, &mut full));
                     assert!(inc == full, "seed {seed} step {step}: damage-limited frame differs from a full redraw");
-                    assert!(full == want, "seed {seed} step {step}: frame differs from the reference");
+                    if full != want {
+                        let n = full.iter().zip(&want).position(|(a, b)| a != b).unwrap();
+                        panic!("seed {seed} step {step}: frame differs from the reference at ({},{}): {:08x} vs {:08x}", n as u32 % W, n as u32 / W, full[n], want[n]);
+                    }
                 }
             }
         }
@@ -537,4 +1044,38 @@ mod tests {
         let edge = buf[4 * 64 + 4]; // on the arc: partly covered, grey
         assert!(edge & 0xFF > 0 && edge & 0xFF < 255, "{edge:08x}");
     }
+
+    #[test]
+    fn glass_blurs_what_is_behind_it_and_follows_changes_below() {
+        let mut s = Scene::new(W, H, 0x000000);
+        // Stripes behind a glass panel of clear content.
+        let mut img = Image::new(W, H, 0xFF00_0000);
+        for y in 0..H {
+            for x in 0..W {
+                img.put(x, y, if (x / 4) % 2 == 0 { 0xFFFF_FFFF } else { 0xFF00_0000 });
+            }
+        }
+        let back = s.add(Rect::new(0, 0, W as i32, H as i32), Content::Image(img), 255, 0);
+        let glass = s.add(Rect::new(20, 20, 50, 30), Content::Solid(0), 255, 0);
+        s.set_glass(glass, Rect::new(0, 0, 50, 30));
+        let mut buf = vec![0u32; (W * H) as usize];
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        // Behind the glass the stripes are averaged to grey.
+        let p = buf[(35 * W + 45) as usize];
+        let v = p & 0xFF;
+        assert!((96..=160).contains(&v), "{p:08x}");
+        assert_eq!(buf[(5 * W + 1) as usize], 0xFFFF_FFFF, "outside the glass nothing changes");
+        // A change below and beside the glass (within the blur's reach)
+        // reaches it.
+        if let Some(img) = s.image_mut(back) {
+            img.fill_rect(Rect::new(10, 20, 8, 30), 0xFFFF_0000);
+        }
+        s.damage_content(back, Rect::new(10, 20, 8, 30));
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        let after = buf[(35 * W + 21) as usize];
+        assert!((after >> 16) & 0xFF > (after & 0xFF), "red shows through the glass's edge: {after:08x}");
+        let want = reference(&s);
+        assert!(buf == want);
+    }
 }
+

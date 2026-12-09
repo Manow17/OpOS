@@ -76,8 +76,11 @@ fn same_thread(h: usize) -> usize {
     }
 }
 
+/// What WM_ACTIVATE's high word (and WM_NCACTIVATE's wParam, shifted)
+/// carries for a minimized window: its WS_MINIMIZE bit moved down
+/// (measured: 0x20).
 fn minimized(h: usize) -> usize {
-    query(h).map_or(0, |i| usize::from(i.style & 0x2000_0000 != 0)) // WS_MINIMIZE
+    query(h).map_or(0, |i| ((i.style & crate::minmax::WS_MINIMIZE) >> 24) as usize)
 }
 
 /// How a window is activated.
@@ -110,7 +113,7 @@ pub fn activate(new: usize, how: How) -> usize {
     let me = u64::from(current_tid());
     let was_fg = !given && foreground_thread() == me;
     if old != 0 && old != new && window::exists(old) {
-        send(old, WM_NCACTIVATE, 0, same_thread(new) as isize, false);
+        send(old, WM_NCACTIVATE, minimized(old) << 16, same_thread(new) as isize, false);
         send(old, WM_ACTIVATE, WA_INACTIVE | (minimized(old) << 16), same_thread(new) as isize, false);
     }
     if new != 0 {
@@ -157,7 +160,7 @@ pub fn event(m: &abi::Message) {
             // windows, then the focus goes (and the capture).
             let old = active();
             if old != 0 && window::exists(old) {
-                send(old, WM_NCACTIVATE, 0, 0, false);
+                send(old, WM_NCACTIVATE, minimized(old) << 16, 0, false);
                 send(old, WM_ACTIVATE, WA_INACTIVE | (minimized(old) << 16), 0, false);
             }
             let _ = act(abi::ACT_SET_ACTIVE, 0);

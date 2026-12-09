@@ -32,15 +32,10 @@ pub const WS_CHILD: u32 = 0x4000_0000;
 pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_DISABLED: u32 = 0x0800_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
-const WS_BORDER: u32 = 0x0080_0000;
-const WS_DLGFRAME: u32 = 0x0040_0000;
 const WS_VSCROLL: u32 = 0x0020_0000;
 const WS_HSCROLL: u32 = 0x0010_0000;
 const WS_THICKFRAME: u32 = 0x0004_0000;
-const WS_EX_DLGMODALFRAME: u32 = 0x1;
 const WS_EX_NOPARENTNOTIFY: u32 = 0x4;
-const WS_EX_CLIENTEDGE: u32 = 0x200;
-const WS_EX_STATICEDGE: u32 = 0x2_0000;
 
 pub const WM_CREATE: u32 = 0x0001;
 pub const WM_DESTROY: u32 = 0x0002;
@@ -105,17 +100,21 @@ fn makelong(lo: i32, hi: i32) -> isize {
 
 // ----------------------------------------------------------- metrics ----
 
-/// Metrics at 96 DPI, as Windows 11 has them there.
-const CX_SIZEFRAME: i32 = 4;
-const CX_PADDEDBORDER: i32 = 4;
-const CX_DLGFRAME: i32 = 3;
-const CX_BORDER: i32 = 1;
-const CX_EDGE: i32 = 2;
-const CY_CAPTION: i32 = 23;
+/// Metrics at 96 DPI, as Windows 11 has them there (shared with the
+/// compositor, which draws the frames: `opos_winabi::frame`).
+use opos_winabi::frame::{CX_BORDER, CX_DLGFRAME, CX_EDGE, CX_PADDEDBORDER, CX_SIZE, CX_SIZEFRAME, CY_CAPTION, CY_SIZE};
 const CY_MENU: i32 = 20;
 const CX_MINTRACK: i32 = 136;
 const CY_MINTRACK: i32 = 39;
-const CX_VSCROLL: i32 = 17;
+pub const CX_VSCROLL: i32 = 17;
+/// The size of a minimized window (SM_CXMINIMIZED, SM_CYMINIMIZED), and
+/// of the grid minimized windows are arranged on.
+pub const CX_MINIMIZED: i32 = 160;
+pub const CY_MINIMIZED: i32 = 28;
+/// The menu bar's buttons (SM_CXMENUSIZE).
+pub const CX_MENUSIZE: i32 = 19;
+/// ARW_HIDE: minimized windows are not shown (they go to the taskbar).
+pub const ARW_HIDE: i32 = 8;
 
 /// Whether the program was made for Windows before Vista (its subsystem
 /// version is below 6.0).
@@ -164,30 +163,16 @@ pub fn screen() -> (i32, i32) {
 /// brings no sizing frame, and SM_CXFRAME includes the padding (8, with
 /// SM_CXPADDEDBORDER 0).
 pub fn frame(style: u32, ex: u32) -> (i32, i32) {
-    let caption = style & WS_CAPTION == WS_CAPTION;
-    let sizing = style & WS_THICKFRAME != 0 || (caption && !legacy());
-    let modal = ex & WS_EX_DLGMODALFRAME != 0;
-    let mut b = if ex & WS_EX_STATICEDGE != 0 && !modal {
-        CX_BORDER
-    } else if modal || sizing || style & WS_DLGFRAME != 0 {
-        CX_EDGE
-    } else {
-        0
-    };
-    if sizing {
-        b += CX_SIZEFRAME + CX_PADDEDBORDER - CX_DLGFRAME;
-    }
-    if style & (WS_BORDER | WS_DLGFRAME) != 0 || modal {
-        b += CX_BORDER;
-    }
-    if ex & WS_EX_CLIENTEDGE != 0 {
-        b += CX_EDGE;
-    }
-    (b, b + if caption { CY_CAPTION } else { 0 })
+    opos_winabi::frame::size(style, ex, legacy())
 }
 
 /// The client rectangle of a window rectangle.
 fn client_of(r: [i32; 4], style: u32, ex: u32) -> [i32; 4] {
+    if style & crate::minmax::WS_MINIMIZE != 0 {
+        // A minimized window has no client area (measured: an empty
+        // rectangle at its top-left corner).
+        return [r[0], r[1], r[0], r[1]];
+    }
     let (b, top) = frame(style, ex);
     let mut c = [r[0] + b, r[1] + top, r[2] - b, r[3] - b];
     if style & WS_VSCROLL != 0 {
@@ -218,13 +203,20 @@ pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
         19 => 1, // SM_MOUSEPRESENT
         28 | 34 => CX_MINTRACK,
         29 | 35 => CY_MINTRACK,
-        30 | 31 => 36, // SM_CXSIZE, SM_CYSIZE
+        30 => CX_SIZE, // SM_CXSIZE: a caption button
+        31 => CY_SIZE,
         32 | 33 => CX_SIZEFRAME + if legacy() { CX_PADDEDBORDER } else { 0 },
         36 | 37 => 4, // double-click rectangle
         43 => 3,      // SM_CMOUSEBUTTONS
         45 | 46 => CX_EDGE,
+        47 | 57 => CX_MINIMIZED, // SM_CXMINSPACING, SM_CXMINIMIZED
+        48 | 58 => CY_MINIMIZED,
         49 | 50 => 16, // small icons
         52 | 53 => 22, // SM_CXSMSIZE
+        54 | 55 => CX_MENUSIZE,
+        56 => ARW_HIDE,       // SM_ARRANGE
+        71 | 72 => 15,        // SM_CXMENUCHECK
+        83 | 84 => CX_BORDER, // SM_CXFOCUSBORDER
         59 => sw + 20, // SM_CXMAXTRACK
         60 => sh + 20,
         61 => sw + 2 * (CX_SIZEFRAME + CX_PADDEDBORDER), // SM_CXMAXIMIZED
@@ -287,6 +279,20 @@ struct MinMaxInfo {
 /// maximized size is the parent's client area (the screen for top-level
 /// windows) and the frame around it.
 fn min_max(hwnd: usize, style: u32, ex: u32) -> ([i32; 2], [i32; 2]) {
+    let i = min_max_info(hwnd, style, ex);
+    (i.min_track, i.max_track)
+}
+
+/// The size and place of the window maximized (WM_GETMINMAXINFO).
+pub fn max_size(hwnd: usize) -> ([i32; 2], [i32; 2]) {
+    let (style, ex) = query(hwnd).map_or((0, 0), |i| (i.style, i.ex_style));
+    let i = min_max_info(hwnd, style, ex);
+    (i.max_size, i.max_position)
+}
+
+/// Sends WM_GETMINMAXINFO, with where a maximized window that was moved
+/// went as its maximized position.
+fn min_max_info(hwnd: usize, style: u32, ex: u32) -> MinMaxInfo {
     let (sw, sh) = screen();
     let (pw, ph) = match query(hwnd).map(|i| i.parent as usize).filter(|&p| p != 0).and_then(query) {
         Some(p) => (p.client[2] - p.client[0], p.client[3] - p.client[1]),
@@ -297,12 +303,12 @@ fn min_max(hwnd: usize, style: u32, ex: u32) -> ([i32; 2], [i32; 2]) {
     let mut i = MinMaxInfo {
         reserved: [0; 2],
         max_size: [pw + 2 * b, ph + 2 * b],
-        max_position: [-b, -b],
+        max_position: crate::minmax::max_position(hwnd).unwrap_or([-b, -b]),
         min_track: if caption { [CX_MINTRACK, CY_MINTRACK] } else { [2 * b, 2 * b] },
         max_track: [sw + 20, sh + 20],
     };
     send(hwnd, WM_GETMINMAXINFO, 0, &mut i as *mut _ as isize, false);
-    (i.min_track, i.max_track)
+    i
 }
 
 /// The smallest and largest sizes the window may be given by its frame
@@ -361,6 +367,14 @@ fn send_size_move(hwnd: usize) {
 
 const INDEX_FLAGS: i32 = abi::INDEX_FLAGS;
 
+/// A window shown by a change of state has had its first WM_SIZE and
+/// WM_MOVE (from WM_WINDOWPOSCHANGED).
+pub fn sized_once(hwnd: usize) {
+    if query(hwnd).is_some_and(|i| i.flags & abi::NEED_SIZE != 0) {
+        clear_need_size(hwnd);
+    }
+}
+
 fn clear_need_size(hwnd: usize) {
     let mut out = [0u64; 2];
     // SAFETY: a valid out pair.
@@ -387,6 +401,7 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         parent: if parent == HWND_MESSAGE { abi::MESSAGE_PARENT } else { parent as u64 },
         menu: menu as u64,
         instance: instance as u64,
+        flags: if legacy() { abi::LEGACY_FRAME } else { 0 },
         ..Default::default()
     };
     // SAFETY: a valid parameter block.
@@ -553,6 +568,7 @@ pub fn destroy(hwnd: usize) -> i32 {
     }
     for h in post {
         crate::paint::forget_window(h);
+        crate::minmax::forget(h);
     }
     // SAFETY: plain values.
     unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0) };
@@ -613,7 +629,7 @@ pub extern "system" fn IsWindowEnabled(hwnd: usize) -> i32 {
 }
 
 /// Sets the stored style without messages.
-fn set_style_quietly(hwnd: usize, style: u32) {
+pub(crate) fn set_style_quietly(hwnd: usize, style: u32) {
     let mut out = [0u64; 2];
     // SAFETY: a valid out pair.
     unsafe { NtUserWindowLong(hwnd, GWL_STYLE as isize as usize, style as usize, (8 | abi::LONG_SET) as usize, out.as_mut_ptr() as usize) };
@@ -644,9 +660,11 @@ const SW_SHOWNA: i32 = 8;
 /// SWP_NOZORDER for a child, for the commands that do not activate, and
 /// for hiding a window that is not the active one), else only the
 /// WS_VISIBLE bit; then the first WM_SIZE/WM_MOVE of overlapped windows.
-/// Minimizing and maximizing are not there yet: those commands show the
-/// window as it is.
+/// The commands that minimize, maximize or restore are minmax.rs's.
 fn show(hwnd: usize, cmd: i32) -> bool {
+    if let Some(was) = crate::minmax::show(hwnd, cmd) {
+        return was;
+    }
     let Some(i) = query(hwnd) else { return false };
     let was = i.style & WS_VISIBLE != 0;
     let on = cmd != SW_HIDE;
@@ -1448,7 +1466,20 @@ fn z_changes(hwnd: usize, after: usize) -> bool {
 /// activation itself makes.
 #[allow(clippy::too_many_arguments)]
 pub fn set_pos_ex(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32, activate: bool) -> bool {
+    set_pos_state(hwnd, after, x, y, cx, cy, flags, activate, None)
+}
+
+/// [`set_pos_ex`] for a change of state (minmax.rs): `was_iconic` says
+/// whether the window was minimized before (its style already says what
+/// it will be; None: as it is). A minimized window is not on the screen:
+/// one that stops being minimized appears (it is activated after
+/// WM_NCCALCSIZE and painted whole), one that becomes minimized goes (and
+/// paints nothing).
+#[allow(clippy::too_many_arguments)]
+pub fn set_pos_state(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32, activate: bool, was_iconic: Option<bool>) -> bool {
     let Some(i) = query(hwnd) else { return false };
+    let iconic = i.style & crate::minmax::WS_MINIMIZE != 0;
+    let iconic_before = was_iconic.unwrap_or(iconic);
     let (cw, _, _) = rel_rects(&i);
     let mut wp = WindowPos { hwnd, after, x, y, cx: cx.max(0), cy: cy.max(0), flags };
     send(hwnd, WM_WINDOWPOSCHANGING, 0, &mut wp as *mut _ as isize, false);
@@ -1459,6 +1490,8 @@ pub fn set_pos_ex(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, f
     let show = f & SWP_SHOWWINDOW != 0 && !was_visible;
     let hide = f & SWP_HIDEWINDOW != 0 && was_visible;
     let shown_after = show || (was_visible && !hide);
+    // Back from minimized: as if shown.
+    let appear = show || (iconic_before && !iconic && was_visible && !hide);
     let activating = activate
         && !child
         && f & SWP_NOACTIVATE == 0
@@ -1467,7 +1500,7 @@ pub fn set_pos_ex(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, f
         && crate::focus::active() != hwnd;
     // A window already visible is activated (and so brought to the top)
     // before the rest of the change.
-    if activating && !show {
+    if activating && !appear {
         crate::focus::set_active(hwnd);
     }
     let Some(i) = query(hwnd) else { return false };
@@ -1495,7 +1528,7 @@ pub fn set_pos_ex(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, f
         return false;
     }
     let Some(before) = query(hwnd) else { return false };
-    let on_before = visible(hwnd);
+    let on_before = visible(hwnd) && !iconic_before;
     let redraw = f & SWP_NOREDRAW == 0;
     // The surface as it was, to keep its pixels when the size changes.
     let old_surface = if !child && on_before && sized && redraw { crate::paint::surface(hwnd) } else { None };
@@ -1504,12 +1537,12 @@ pub fn set_pos_ex(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, f
     if show || hide {
         set_style_quietly(hwnd, if show { before.style | WS_VISIBLE } else { before.style & !WS_VISIBLE });
     }
-    let on_after = visible(hwnd);
+    let on_after = visible(hwnd) && !iconic;
     if let Some(old) = old_surface {
         crate::paint::keep_surface(hwnd, old);
     }
     let erase = if redraw { repaint(hwnd, &before, on_before, on_after, moved, sized, framed) } else { None };
-    if activating && show {
+    if activating && appear {
         crate::focus::set_active(hwnd);
     }
     if let Some((target, force, nc_arg)) = erase {
@@ -1522,6 +1555,14 @@ pub fn set_pos_ex(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, f
         }
     }
     let mut cf = f;
+    if f & crate::minmax::SWP_STATECHANGED != 0 && was_visible {
+        // A change of state shows a window that was visible already
+        // (measured: SWP_SHOWWINDOW is gone from WM_WINDOWPOSCHANGED).
+        cf &= !SWP_SHOWWINDOW;
+    }
+    if moved && f & crate::minmax::SWP_STATECHANGED == 0 {
+        crate::minmax::moved(hwnd, nx, ny);
+    }
     if !(on_before || on_after) {
         cf |= SWP_NOREDRAW;
     }
@@ -1723,8 +1764,11 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
                 if let Some(i) = query(hwnd) {
                     if p.flags & SWP_NOSIZE == 0 && sizes_from_frame(i.style) {
                         let (lo, hi) = min_max(hwnd, i.style, i.ex_style);
-                        p.cx = p.cx.max(lo[0]).min(hi[0]);
-                        p.cy = p.cy.max(lo[1]).min(hi[1]);
+                        // A minimized window keeps its size (measured).
+                        if i.style & crate::minmax::WS_MINIMIZE == 0 {
+                            p.cx = p.cx.max(lo[0]).min(hi[0]);
+                            p.cy = p.cy.max(lo[1]).min(hi[1]);
+                        }
                     }
                 }
             }
@@ -1736,11 +1780,25 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
                 let f = unsafe { (lp as *const WindowPos).read().flags };
                 if let Some(i) = query(hwnd) {
                     let (_, c, _) = rel_rects(&i);
+                    // SIZE_RESTORED, SIZE_MINIMIZED, SIZE_MAXIMIZED.
+                    let kind = if i.style & crate::minmax::WS_MINIMIZE != 0 {
+                        1
+                    } else if i.style & crate::minmax::WS_MAXIMIZE != 0 {
+                        2
+                    } else {
+                        0
+                    };
+                    if f & SWP_HIDEWINDOW != 0 && kind == 2 {
+                        // A maximized window hidden is told its size and
+                        // place again (measured: WM_SIZE first).
+                        send(hwnd, WM_SIZE, kind, makelong(c[2] - c[0], c[3] - c[1]), false);
+                        send(hwnd, WM_MOVE, 0, makelong(c[0], c[1]), false);
+                    }
                     if f & SWP_NOCLIENTMOVE == 0 {
                         send(hwnd, WM_MOVE, 0, makelong(c[0], c[1]), false);
                     }
                     if f & SWP_NOCLIENTSIZE == 0 {
-                        send(hwnd, WM_SIZE, 0, makelong(c[2] - c[0], c[3] - c[1]), false);
+                        send(hwnd, WM_SIZE, kind, makelong(c[2] - c[0], c[3] - c[1]), false);
                         // A window with a caption that is not on the
                         // screen has its frame worked out again after a
                         // new size (measured: one more WM_NCCALCSIZE, with
@@ -1761,9 +1819,11 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
         }
         crate::focus::WM_NCACTIVATE => {
             // The frame keeps the state wParam gives; the caption shows it
-            // at once (no message is sent).
-            crate::paint::set_frame_active(hwnd, wp != 0);
-            if visible(hwnd) && query(hwnd).is_some_and(|i| i.style & WS_CAPTION == WS_CAPTION) {
+            // at once (no message is sent): the compositor draws a
+            // top-level window's, user32 a child window's.
+            // (The high bits carry a minimized window's state.)
+            crate::paint::set_frame_active(hwnd, wp & 0xFFFF != 0);
+            if visible(hwnd) && query(hwnd).is_some_and(|i| i.style & WS_CAPTION == WS_CAPTION && i.style & WS_CHILD != 0) {
                 crate::paint::def_nc_paint(hwnd, 1);
             }
             1
