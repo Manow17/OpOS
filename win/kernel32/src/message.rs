@@ -76,7 +76,7 @@ pub unsafe extern "system" fn FormatMessageA(flags: u32, _source: *const u8, id:
     };
     let length = text.len() + 2;
     let out = if flags & FORMAT_MESSAGE_ALLOCATE_BUFFER != 0 {
-        let p = crate::memory::LocalAlloc(0, length + 1);
+        let p = crate::global::LocalAlloc(0, length + 1);
         if p.is_null() {
             return 0;
         }

@@ -249,7 +249,7 @@ impl Painter {
 
     /// Draws the rim (1-pixel border) of `r` with corners of `radius`
     /// (this painter's radius or none), only on rows `[y0, y1)`: with
-    /// `inside` empty, the straight parts and the corners' pixels outside
+    /// `inside` empty, the straight parts' and the corners' pixels outside
     /// `inner`; else only the corners' pixels inside both `inner` and
     /// `inside` (see [`Painter::rim_inside`]).
     #[allow(clippy::too_many_arguments)]
@@ -260,7 +260,12 @@ impl Painter {
             return;
         }
         let k = if rounded { t::WINDOW_RADIUS as i32 + 1 } else { 0 };
-        let line = |img: &mut Image, l: Rect| paint::fill(img, l.intersect(&rows), c);
+        // Never over the program's pixels: a window whose client area
+        // takes in its edge (a menu popup's WM_NCCALCSIZE gives it the
+        // whole window) draws its own border, and a line blended over it
+        // would depend on whether the frame or the program's pixels came
+        // last.
+        let line = |img: &mut Image, l: Rect| l.intersect(&rows).subtract(&inner, |p| paint::fill(img, p, c));
         let outside = inside.is_empty();
         // Straight parts.
         if outside {

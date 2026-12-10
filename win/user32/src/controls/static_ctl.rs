@@ -4,7 +4,10 @@
 //! Measured on Windows 11 (win/tests/c/ctlstatic.c):
 //!
 //! * WM_GETDLGCODE answers DLGC_STATIC; WM_NCHITTEST HTTRANSPARENT, or
-//!   HTCLIENT with SS_NOTIFY.
+//!   HTCLIENT with SS_NOTIFY. WM_SETFONT is kept by the text kinds only
+//!   (images, rectangles, frames, etched lines: WM_GETFONT 0).
+//! * From a dialog template, an image's resource number (0xFFFF and the
+//!   number as the title) loads the image; the window text stays empty.
 //! * SS_ICON and SS_BITMAP load the image the window text names from the
 //!   window's module, and the window takes the image's size (not with
 //!   SS_CENTERIMAGE; an image that does not load leaves the size alone).
@@ -130,24 +133,51 @@ fn fit_image(h: usize) {
     crate::window::set_pos(h, 0, 0, 0, w, ht, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-/// Loads the image the window's text names (SS_ICON, SS_BITMAP).
-fn load_image(h: usize) {
+/// The resource number a CREATESTRUCT's name gives, as a dialog template
+/// passes one (0xFFFF and the number; 0xFF and it in an ANSI name).
+///
+/// # Safety
+/// `lp` is null or a CREATESTRUCT whose name is null, an atom or a
+/// terminated string of the kind `ansi` says.
+unsafe fn ordinal_name(lp: isize, ansi: bool) -> Option<u16> {
+    if lp == 0 {
+        return None;
+    }
+    // SAFETY: as documented.
+    unsafe {
+        let name = (lp as *const crate::window::CreateStruct).read().name;
+        if name < 0x10000 {
+            return None;
+        }
+        if ansi {
+            let p = name as *const u8;
+            (p.read() == 0xFF).then(|| u16::from_le_bytes([p.add(1).read(), p.add(2).read()]))
+        } else {
+            let p = name as *const u16;
+            (p.read_unaligned() == 0xFFFF).then(|| p.add(1).read_unaligned())
+        }
+    }
+}
+
+/// Loads the image the window's text names (SS_ICON, SS_BITMAP), or the
+/// one a template's resource number names.
+fn load_image(h: usize, ordinal: Option<u16>) {
     let style = style(h);
-    let text = window_text(h);
-    if text.is_empty() {
+    let mut name = window_text(h);
+    if name.is_empty() && ordinal.is_none() {
         return;
     }
-    let module = crate::window::GetWindowLongPtrW(h, -6);
-    let mut name = text.clone();
     name.push(0);
+    let key = ordinal.map_or(name.as_ptr(), |n| usize::from(n) as *const u16);
+    let module = crate::window::GetWindowLongPtrW(h, -6);
     // (A failed load leaves the last error as it was.)
     // SAFETY: a plain call.
     let saved = unsafe { crate::sys::GetLastError() };
-    // SAFETY: a terminated name.
+    // SAFETY: a terminated name, or a number.
     let image = unsafe {
         match kind(style) {
-            SS_ICON => crate::icon::LoadIconW(module, name.as_ptr()),
-            SS_BITMAP => crate::icon::LoadBitmapW(module, name.as_ptr()),
+            SS_ICON => crate::icon::LoadIconW(module, key),
+            SS_BITMAP => crate::icon::LoadBitmapW(module, key),
             _ => 0,
         }
     };
@@ -173,6 +203,15 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
         if style & SS_SUNKEN != 0 || matches!(kind(style), SS_ETCHEDHORZ | SS_ETCHEDVERT) {
             crate::window::set_ex_style_quietly(h, ex_style(h) | WS_EX_STATICEDGE);
         }
+        // A resource number is not the window's text.
+        // SAFETY: the message's CREATESTRUCT.
+        if unsafe { ordinal_name(lp, ansi) }.is_some() {
+            // SAFETY: as above; a copy without the name.
+            let mut cs = unsafe { (lp as *const crate::window::CreateStruct).read() };
+            cs.name = 0;
+            // SAFETY: forwarded with the copy.
+            return unsafe { crate::window::def_proc(h, msg, wp, &mut cs as *mut _ as isize, ansi) };
+        }
         // SAFETY: forwarded.
         return unsafe { crate::window::def_proc(h, msg, wp, lp, ansi) };
     }
@@ -184,7 +223,8 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
     match msg {
         WM_CREATE => {
             match kind(style) {
-                SS_ICON | SS_BITMAP => load_image(h),
+                // SAFETY: the message's CREATESTRUCT.
+                SS_ICON | SS_BITMAP => load_image(h, unsafe { ordinal_name(lp, ansi) }),
                 SS_ETCHEDHORZ | SS_ETCHEDVERT => {
                     if let Some(i) = info(h) {
                         let (w, ht) = (i.window[2] - i.window[0], i.window[3] - i.window[1]);
@@ -255,9 +295,13 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             0
         }
         WM_SETFONT => {
-            s.font = wp;
-            if lp != 0 {
-                paint_now(h);
+            // Images, rectangles, frames and etched lines keep no font
+            // (measured: WM_GETFONT 0).
+            if !matches!(kind(style), 3..=9 | 0xE..=0x12) {
+                s.font = wp;
+                if lp != 0 {
+                    paint_now(h);
+                }
             }
             0
         }

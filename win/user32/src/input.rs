@@ -56,6 +56,7 @@ pub const HTNOWHERE: isize = 0;
 pub const HTCLIENT: isize = 1;
 pub const HTCAPTION: isize = 2;
 pub const HTSYSMENU: isize = 3;
+pub const HTMENU: isize = 5;
 pub const HTHSCROLL: isize = 6;
 pub const HTVSCROLL: isize = 7;
 pub const HTGROWBOX: isize = 4;
@@ -255,6 +256,9 @@ pub fn hit_test(hwnd: usize, x: i32, y: i32) -> isize {
             return HTCLIENT;
         }
     }
+    if style & window::WS_CHILD == 0 && crate::menu::bar::hit(hwnd, x, y) {
+        return HTMENU;
+    }
     if x >= l + b && x < r - b && y >= t + top && y < bt - b {
         // Inside the frame, outside the client area: the scroll bars and
         // the square between them.
@@ -383,6 +387,11 @@ pub unsafe extern "system" fn GetClipCursor(r: *mut [i32; 4]) -> i32 {
     // SAFETY: the caller's rectangle.
     unsafe { r.write([0, 0, w, h]) };
     1
+}
+
+/// Where the cursor is (screen).
+pub fn cursor_point() -> (i32, i32) {
+    cursor_pos()
 }
 
 fn cursor_pos() -> (i32, i32) {
@@ -1029,6 +1038,17 @@ pub fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isize> {
             if let Some(p) = parent_of(hwnd) {
                 return Some(send(p, msg, wp, lp));
             }
+            if msg == WM_CONTEXTMENU {
+                // On the caption or the system menu's icon: the system
+                // menu, at the cursor.
+                let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+                let hit = hit_test(hwnd, x, y);
+                if hit == HTCAPTION || hit == HTSYSMENU {
+                    if let Some(m) = crate::menu::bar::system_menu(hwnd, true) {
+                        crate::menu::track::track_popup(m, crate::menu::track::TPM_SYSTEM, x, y, hwnd);
+                    }
+                }
+            }
             0
         }
         WM_RBUTTONUP => {
@@ -1055,6 +1075,10 @@ pub fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isize> {
             0
         }
         WM_NCLBUTTONDBLCLK => {
+            if wp as isize == HTSYSMENU {
+                send(hwnd, crate::movesize::WM_SYSCOMMAND, 0xF060, lp);
+                return Some(0);
+            }
             crate::movesize::nc_double_click(hwnd, wp as isize, lp);
             0
         }

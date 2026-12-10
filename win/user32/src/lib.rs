@@ -14,6 +14,9 @@
 //! * [`text`]: DrawText and DrawTextEx.
 //! * [`controls`]: the standard controls (BUTTON, STATIC, EDIT, LISTBOX,
 //!   COMBOBOX, SCROLLBAR).
+//! * [`dialog`]: dialog boxes, the dialog manager; [`msgbox`]: MessageBox.
+//! * [`menu`]: menus, the menu bar, popup menus, accelerators;
+//!   [`clipboard`]: the clipboard.
 //!
 //! A string table is kept in blocks of 16 strings: string `id` is number
 //! `id % 16` of RT_STRING resource `id / 16 + 1` (of the low 16 bits of
@@ -26,14 +29,18 @@ extern crate alloc;
 
 pub mod caret;
 pub mod class;
+pub mod clipboard;
 pub mod controls;
+pub mod dialog;
 pub mod focus;
 pub mod icon;
 pub mod input;
 pub mod keyboard;
+pub mod menu;
 pub mod message;
 pub mod minmax;
 pub mod movesize;
+pub mod msgbox;
 pub mod paint;
 pub mod procs;
 pub mod shell;
@@ -109,6 +116,8 @@ pub extern "system" fn DllMain(module: usize, reason: u32, _reserved: usize) -> 
             MODULE.store(module, core::sync::atomic::Ordering::Relaxed);
             message::process_attach();
             controls::register();
+            menu::track::register();
+            dialog::register();
         }
         3 => message::thread_detach(),
         _ => {}

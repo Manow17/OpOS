@@ -38,7 +38,9 @@ fn run() {
                     line.clear();
                     break;
                 }
-                b @ 0x20..=0x7E if line.len() < 200 => {
+                // (The desktop test's `run opcomp test` line names eight
+                // programs: over 200 characters.)
+                b @ 0x20..=0x7E if line.len() < 1024 => {
                     line.push(char::from(b));
                     kprint!("{}", char::from(b));
                 }

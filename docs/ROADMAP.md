@@ -452,7 +452,7 @@ tests of Phase 4 are.
     `IsDialogMessage`), `MessageBox`, the clipboard.
     *Exit:* C programs compared with Windows (notification order, control
     return values); screenshots.
-    *(part 1 done: the controls)* user32's `Button`, `Static`, `Edit`,
+    *(done)* Part 1, the controls: user32's `Button`, `Static`, `Edit`,
     `ListBox`, `ComboBox` (simple, drop-down, drop-down list, with its
     `ComboLBox` list a child of the desktop) and `ScrollBar` classes,
     registered as system classes with an ANSI and a Unicode procedure
@@ -465,10 +465,28 @@ tests of Phase 4 are.
     all four builds, as does `fontenum`; the GUI test's `controls` and
     `controls-dropped` scenes show every control in its main states, drawn
     with the piece 7 theme (ARCHITECTURE lists how the look differs from
-    Windows on purpose). Part 2 is open: menus and accelerators, dialogs
-    from resources (`DialogBox`, `CreateDialog`, `IsDialogMessage`, the
-    dialog manager's keyboard), `MessageBox` and the clipboard (the edit
-    control's WM_CUT, WM_COPY and WM_PASTE do nothing until then).
+    Windows on purpose). Part 2: menus (the data calls, MENU and MENUEX
+    templates, the menu bar in the non-client area, `TrackPopupMenu(Ex)`,
+    the menu loop with keys and the mouse, Alt, F10 and mnemonics, the
+    system menu), accelerators, dialogs from templates (`DialogBox`,
+    `CreateDialog`, the `Indirect` forms, `DefDlgProc`, dialog units
+    from the template's font), the dialog manager (`IsDialogMessage`:
+    Tab, arrows, Return, Escape, mnemonics, the default button, nested
+    DS_CONTROL dialogs), `MessageBox(Ex)` and `MessageBoxIndirect`, the
+    clipboard (in the kernel's window manager, text formats made from
+    one another, delayed rendering, listeners and viewers, between
+    processes) with kernel32's moveable memory and the edit control's
+    cut, copy and paste. Ten more C programs (`menudata`, `menutrack`,
+    `accel`, `dlgcreate`, `dlgkeys`, `dlgmodal`, `msgbox`, `globalmem`,
+    `clipbrd`, `ctlclip`) match Windows in all four builds (`menutrack`
+    and the dialog keyboard tests only when the host's keyboard and mouse
+    are idle, else not compared); the GUI test's `menus`, `menus-system`,
+    `dialog`, `msgbox-info`, `msgbox-question` and `msgbox-error` scenes
+    show a menu bar with an open popup and submenu, the system menu, a
+    dialog from a resource template with the focus in an edit control,
+    and three message boxes. Left out (STATUS, Partial): ComboBoxEx and
+    the common controls, menu scrolling and drag and drop, the clipboard's
+    bitmap and metafile formats.
 12. **Terminal and Notepad.** The Terminal hosts consoles (the console
     functions Phase 4 deferred: cursor, colours, scrolling, several
     consoles) and a user-mode command shell; Notepad on the `EDIT`

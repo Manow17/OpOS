@@ -473,8 +473,13 @@ pub mod user {
     /// out old value): GetWindowLong/SetWindowLong and friends (GWL_*/GWLP_*
     /// indices or byte offsets into the window's extra bytes). Setting
     /// GWL_STYLE or GWL_EXSTYLE here only stores the value: user32 sends
-    /// WM_STYLECHANGING/WM_STYLECHANGED around it.
+    /// WM_STYLECHANGING/WM_STYLECHANGED around it. [`GWLP_MENU`] is
+    /// OpOS's own index: a top-level window's menu (SetMenu), which GWLP_ID
+    /// refuses to set.
     pub const WINDOW_LONG: u32 = 0x100D;
+    /// The index of a top-level window's menu for [`WINDOW_LONG`] (it is
+    /// kept where a child keeps its id).
+    pub const GWLP_MENU: i32 = -0x4D45_4E55;
     /// NtUserGetWindow(hwnd, command, argument, out hwnd): GW_* commands
     /// (0-6) and the `REL_*` ones below.
     pub const GET_WINDOW: u32 = 0x100E;
@@ -573,10 +578,16 @@ pub mod user {
     /// compositor shows a window, where it minimizes to, the snap preview,
     /// the work area, hot keys and the shell hook.
     pub const SHELL: u32 = 0x1026;
+    /// NtUserClipboard(`CB_*` operation, a, b, c, out): the clipboard,
+    /// which the window manager keeps (one for the desktop): who has it
+    /// open and who owns it, its formats in order with their data (copied
+    /// into the kernel), delayed and synthesized formats, the sequence
+    /// number, the format listeners and the viewer chain.
+    pub const CLIPBOARD: u32 = 0x1029;
     /// One past the last service (the compositor's scene services follow
-    /// SET_PARENT's neighbours in `gui`, OP_WAIT_DESKTOP follows SHELL
-    /// and OP_SET_CURSOR_PLANE comes last).
-    pub const END: u32 = 0x1029;
+    /// SET_PARENT's neighbours in `gui`, OP_WAIT_DESKTOP follows SHELL,
+    /// OP_SET_CURSOR_PLANE follows it and CLIPBOARD comes last).
+    pub const END: u32 = 0x102B;
 
     /// SHELL: how the compositor shows window `hwnd` (a top-level window
     /// of the caller's process): `a` = `CA_*` flags | radius <<
@@ -607,6 +618,123 @@ pub mod user {
     /// SHELL: reads `hwnd`'s compose value (SH_SET_COMPOSE's `a`) into
     /// `out`.
     pub const SH_GET_COMPOSE: u32 = 8;
+
+    /// CLIPBOARD: OpenClipboard(`a` = hwnd, 0 for none): the calling
+    /// thread opens it (again, with the same window: `out` gets 2, else
+    /// 1).
+    pub const CB_OPEN: u32 = 1;
+    /// CLIPBOARD: CloseClipboard; `a` = the LCID a synthesized CF_LOCALE
+    /// gets. If the clipboard changed while open, the missing text
+    /// formats are synthesized, the listeners get WM_CLIPBOARDUPDATE, and
+    /// `out` (a [`ClipState`]) says so (`changed`) with the viewer that
+    /// is to get WM_DRAWCLIPBOARD.
+    pub const CB_CLOSE: u32 = 2;
+    /// CLIPBOARD: EmptyClipboard, first step: `out` gets the owner, which
+    /// the caller sends WM_DESTROYCLIPBOARD before the second step.
+    pub const CB_EMPTY_BEGIN: u32 = 3;
+    /// CLIPBOARD: EmptyClipboard: every format goes and the window that
+    /// opened the clipboard becomes its owner.
+    pub const CB_EMPTY: u32 = 4;
+    /// CLIPBOARD: SetClipboardData (`a` = [`ClipSet`]*); `out` gets the
+    /// item's id. The clipboard must be open (by any thread, so that an
+    /// owner rendering a format for another process can set it).
+    pub const CB_SET: u32 = 5;
+    /// CLIPBOARD: what format `a` holds now (`out` = [`ClipItem`]*): the
+    /// caller must have the clipboard open.
+    pub const CB_GET: u32 = 6;
+    /// CLIPBOARD: copies item `a`'s data (`b` = buffer, `c` = its size).
+    pub const CB_READ: u32 = 7;
+    /// CLIPBOARD: a delayed format is being rendered (`a` = 1 begins,
+    /// with `b` = the format; 0 ends): sets made meanwhile do not change
+    /// the sequence number. `out` gets the owner.
+    pub const CB_RENDER: u32 = 8;
+    /// CLIPBOARD: EnumClipboardFormats(`a`): the format after `a` (0: the
+    /// first); the caller must have the clipboard open.
+    pub const CB_ENUM: u32 = 9;
+    /// CLIPBOARD: the formats in order with their item ids (`a` = buffer
+    /// of [`ClipEntry`], `b` = capacity); `out` gets the count.
+    pub const CB_LIST: u32 = 10;
+    /// CLIPBOARD: the owner, the open window, the sequence number and the
+    /// viewer (`out` = [`ClipState`]*).
+    pub const CB_STATE: u32 = 11;
+    /// CLIPBOARD: Add (`b` = 1) or RemoveClipboardFormatListener(`a` =
+    /// hwnd).
+    pub const CB_LISTENER: u32 = 12;
+    /// CLIPBOARD: SetClipboardViewer(`a` = hwnd): `out` gets the viewer
+    /// before; the listeners get WM_CLIPBOARDUPDATE.
+    pub const CB_SET_VIEWER: u32 = 13;
+    /// CLIPBOARD: ChangeClipboardChain(`a` = the window going, `b` = the
+    /// next one): `out` gets 0 if `a` was the head (now `b`), else the
+    /// head, which the caller sends WM_CHANGECBCHAIN.
+    pub const CB_CHAIN: u32 = 14;
+    /// CLIPBOARD: window `a` is about to be destroyed (after its
+    /// WM_RENDERALLFORMATS): if it owns the clipboard its delayed formats
+    /// go (and those synthesized from them) and it owns it no more; if it
+    /// had it open, it is closed. `out` (a [`ClipState`]) says whether the
+    /// viewer is to get WM_DRAWCLIPBOARD.
+    pub const CB_DISOWN: u32 = 15;
+
+    /// What a clipboard item holds ([`ClipItem::kind`], [`ClipSet::kind`]).
+    pub const CK_DATA: u32 = 1;
+    /// Delayed: the owner renders it on WM_RENDERFORMAT.
+    pub const CK_DELAYED: u32 = 2;
+    /// Synthesized from [`ClipItem::source`] (text formats).
+    pub const CK_SYNTH: u32 = 3;
+    /// A handle value, not memory (GDI objects, private formats).
+    pub const CK_RAW: u32 = 4;
+
+    /// CB_SET's argument.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ClipSet {
+        pub format: u32,
+        pub kind: u32,
+        /// The handle the caller gave (its own process's).
+        pub handle: u64,
+        /// The data (CK_DATA) and its size.
+        pub data: u64,
+        pub len: u64,
+    }
+
+    /// CB_GET's answer.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ClipItem {
+        pub id: u64,
+        pub kind: u32,
+        /// For CK_SYNTH: the format to convert from.
+        pub source: u32,
+        pub len: u64,
+        /// The process that set it and its handle there (CK_RAW: the value).
+        pub pid: u64,
+        pub handle: u64,
+        /// The owner (who renders a delayed format).
+        pub owner: u64,
+    }
+
+    /// CB_LIST's entries.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ClipEntry {
+        pub format: u32,
+        pub kind: u32,
+        pub id: u64,
+    }
+
+    /// CB_STATE's (and CB_CLOSE's, CB_DISOWN's) answer.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ClipState {
+        pub owner: u64,
+        pub open: u64,
+        /// The thread that has it open (0: closed).
+        pub open_tid: u64,
+        pub viewer: u64,
+        pub sequence: u32,
+        /// CB_CLOSE, CB_DISOWN: the clipboard changed (the viewer is to
+        /// get WM_DRAWCLIPBOARD with `owner`).
+        pub changed: u32,
+    }
 
     /// Compose flags. The window's pixels carry their own alpha
     /// (premultiplied BGRA), as a layered window's do; without it they

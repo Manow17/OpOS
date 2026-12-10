@@ -93,6 +93,8 @@ pub const GWLP_WNDPROC: i32 = -4;
 pub const GWLP_HINSTANCE: i32 = -6;
 pub const GWLP_HWNDPARENT: i32 = -8;
 pub const GWLP_ID: i32 = -12;
+/// OpOS's own: a top-level window's menu (user32's SetMenu).
+pub const GWLP_MENU: i32 = -0x4D45_4E55;
 pub const GWL_STYLE: i32 = -16;
 pub const GWL_EXSTYLE: i32 = -20;
 pub const GWLP_USERDATA: i32 = -21;
@@ -198,6 +200,8 @@ pub struct Wm {
     pub shell_msg: u16,
     /// The work area (None: the screen).
     pub work_area: Option<Rect>,
+    /// The clipboard ([`super::clipboard`]).
+    pub clip: super::clipboard::Clipboard,
 }
 
 pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
@@ -218,6 +222,7 @@ pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
     shell_hooks: Vec::new(),
     shell_msg: 0,
     work_area: None,
+    clip: super::clipboard::Clipboard::new(),
 });
 
 /// The screen's size (the display's mode, else 1024x768).
@@ -491,6 +496,7 @@ impl Wm {
 
     /// Frees the classes of process `pid` as it ends.
     pub fn process_ending(&mut self, pid: u64) {
+        self.clip.process_gone(pid);
         for i in 0..self.classes.len() {
             if self.classes[i].as_ref().is_some_and(|c| c.pid == pid) {
                 let c = self.classes[i].take().unwrap();
@@ -713,6 +719,7 @@ impl Wm {
             self.free.push(index as u16);
             self.hotkeys.retain(|k| k.hwnd != w.hwnd);
             self.shell_hooks.retain(|&k| k != w.hwnd);
+            self.clip.window_gone(w.hwnd);
             if w.announced {
                 self.shell_post(abi::HSHELL_WINDOWDESTROYED, w.hwnd);
             }
@@ -1108,6 +1115,7 @@ pub fn thread_ending(tid: u64) {
             gone.extend(wm.free(h));
         }
         wm.hotkeys.retain(|k| k.tid != tid);
+        wm.clip.thread_gone(tid);
         gone
     };
     for (q, h) in &gone {

@@ -1,0 +1,61 @@
+/* Resources of windlg.c: its window's menu (the class's menu) and the
+   dialog it shows. */
+#include <windows.h>
+
+MAINMENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New\tCtrl+N", 101
+        MENUITEM "&Open...\tCtrl+O", 102
+        MENUITEM "&Save\tCtrl+S", 103
+        MENUITEM "Save &As...", 104, GRAYED
+        MENUITEM SEPARATOR
+        POPUP "&Recent"
+        BEGIN
+            MENUITEM "&1 notes.txt", 111
+            MENUITEM "&2 report.txt", 112
+            MENUITEM "&3 todo.txt", 113
+        END
+        MENUITEM "Auto&save", 105, CHECKED
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit\tAlt+F4", 106
+    END
+    POPUP "&Edit"
+    BEGIN
+        MENUITEM "&Undo\tCtrl+Z", 201
+        MENUITEM SEPARATOR
+        MENUITEM "Cu&t\tCtrl+X", 202
+        MENUITEM "&Copy\tCtrl+C", 203
+        MENUITEM "&Paste\tCtrl+V", 204
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "&Status Bar", 301, CHECKED
+        MENUITEM "&Word Wrap", 302
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About", 401
+    END
+END
+
+SETTINGS DIALOGEX 0, 0, 220, 150
+STYLE DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Settings"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "&Name:", -1, 8, 10, 40, 8
+    EDITTEXT        100, 52, 8, 160, 13, ES_AUTOHSCROLL
+    LTEXT           "&Folder:", -1, 8, 28, 40, 8
+    EDITTEXT        101, 52, 26, 160, 13, ES_AUTOHSCROLL
+    GROUPBOX        "Options", -1, 8, 46, 204, 52
+    AUTOCHECKBOX    "Save &automatically", 102, 16, 58, 90, 10
+    AUTOCHECKBOX    "&Keep backups", 103, 16, 72, 90, 10
+    AUTORADIOBUTTON "&Lines", 104, 116, 58, 80, 10, WS_GROUP
+    AUTORADIOBUTTON "&Words", 105, 116, 72, 80, 10
+    LTEXT           "&Encoding:", -1, 16, 86, 40, 8
+    COMBOBOX        106, 60, 84, 70, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    DEFPUSHBUTTON   "OK", IDOK, 108, 128, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 162, 128, 50, 14
+END

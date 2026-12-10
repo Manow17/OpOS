@@ -59,6 +59,7 @@ const SC_MAXIMIZE: usize = 0xF030;
 const SC_RESTORE: usize = 0xF120;
 const SC_CLOSE: usize = 0xF060;
 const SC_KEYMENU: usize = 0xF100;
+const SC_MOUSEMENU: usize = 0xF090;
 
 const VK_ESCAPE: usize = 0x1B;
 const VK_RETURN: usize = 0x0D;
@@ -98,7 +99,14 @@ pub fn nc_button_down(hwnd: usize, hit: isize, lp: isize) {
                 send(hwnd, WM_SYSCOMMAND, cmd, lp, false);
             }
         }
-        input::HTSYSMENU => click_activate(hwnd),
+        input::HTSYSMENU => {
+            click_activate(hwnd);
+            send(hwnd, WM_SYSCOMMAND, SC_MOUSEMENU | input::HTSYSMENU as usize, lp, false);
+        }
+        input::HTMENU => {
+            click_activate(hwnd);
+            send(hwnd, WM_SYSCOMMAND, SC_MOUSEMENU | input::HTMENU as usize, lp, false);
+        }
         _ => {}
     }
 }
@@ -343,6 +351,11 @@ pub fn sys_command(hwnd: usize, wp: usize, lp: isize) -> isize {
         snap::SC_SNAP => crate::minmax::snap_key(hwnd, lp as u32),
         SC_CLOSE => {
             send(hwnd, window::WM_CLOSE, 0, 0, false);
+        }
+        SC_KEYMENU => crate::menu::track::track_bar(hwnd, crate::menu::track::Start::Key(lp as u16)),
+        SC_MOUSEMENU => {
+            let sys = (wp & 0xF) as isize == input::HTSYSMENU;
+            crate::menu::track::track_bar(hwnd, crate::menu::track::Start::Mouse(start.0, start.1, sys));
         }
         // SC_HSCROLL and SC_VSCROLL: the low bits are the hit test.
         0xF080 | 0xF070 => crate::controls::scrollbar::track_window_bar(hwnd, (wp & 0xF) as isize, lp),

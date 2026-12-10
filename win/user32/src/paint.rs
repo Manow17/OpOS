@@ -502,6 +502,7 @@ pub extern "system" fn WindowFromDC(hdc: usize) -> usize {
 
 /// PAINTSTRUCT.
 #[repr(C)]
+#[derive(Default)]
 pub struct PaintStruct {
     pub hdc: usize,
     pub erase: i32,
@@ -919,6 +920,9 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
         edge(Rect::new(e.left + 1, e.top + 1, e.right - 1, e.bottom - 1), COLOR_3DDKSHADOW, COLOR_3DLIGHT);
     }
     crate::controls::scrollbar::nc_paint(hwnd, hdc);
+    if !child {
+        crate::menu::bar::paint(hwnd, hdc);
+    }
     release_dc(hwnd, hdc);
 }
 

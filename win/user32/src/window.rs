@@ -423,6 +423,8 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         return 0;
     }
     let hwnd = p.hwnd as usize;
+    // A top-level window without a menu gets its class's.
+    let menu = if menu == 0 && style & WS_CHILD == 0 { crate::menu::bar::class_menu(hwnd) } else { menu };
     let mut cs = CreateStruct {
         param,
         instance,
@@ -568,7 +570,16 @@ pub fn destroy(hwnd: usize) -> i32 {
             destroy(o);
         }
     }
-    for h in destroy_list(hwnd, abi::DESTROY_TREE) {
+    let tree = destroy_list(hwnd, abi::DESTROY_TREE);
+    // The clipboard's owner renders what it promised first, and a
+    // clipboard open with a window going is closed.
+    let clip = crate::clipboard::state();
+    if clip.owner != 0 || clip.open != 0 {
+        for &h in &tree {
+            crate::clipboard::destroying(h, &clip);
+        }
+    }
+    for h in tree {
         if exists(h) {
             send(h, WM_DESTROY, 0, 0, false);
         }
@@ -580,10 +591,12 @@ pub fn destroy(hwnd: usize) -> i32 {
         }
     }
     for h in post {
+        crate::menu::bar::window_destroyed(h);
         crate::caret::window_destroyed(h);
         crate::controls::scrollbar::window_destroyed(h);
         crate::paint::forget_window(h);
         crate::minmax::forget(h);
+        crate::dialog::forget(h);
     }
     // SAFETY: plain values.
     unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0) };
@@ -1722,11 +1735,18 @@ fn repaint(hwnd: usize, before: &abi::WindowInfo, on_before: bool, on_after: boo
             return Some((hwnd, false, 1));
         }
         if on_after && (sized || framed) {
-            invalidate(hwnd, Some(&gained()), abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME);
+            // A new frame that moves the client area within the window (a
+            // menu bar that gains or loses rows) repaints all of it.
+            let offset = |i: &abi::WindowInfo| (i.client[0] - i.window[0], i.client[1] - i.window[1]);
+            let region = if framed && offset(before) != offset(&now) { Rgn::rect(rect([0, 0, nw, nh])) } else { gained() };
+            invalidate(hwnd, Some(&region), abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME);
             let w = now.window;
             // SAFETY: a plain call; the region goes after WM_NCPAINT.
             let rgn = unsafe { crate::paint::CreateRectRgn(w[0], w[1], w[2], w[3]) };
-            return Some((hwnd, sized, if rgn == 0 { 1 } else { rgn }));
+            // A new frame (SWP_FRAMECHANGED, SetMenu, DrawMenuBar) erases
+            // the client area now even with nothing to erase, as a new
+            // size does (win/tests/c/menudata.c).
+            return Some((hwnd, sized || framed, if rgn == 0 { 1 } else { rgn }));
         }
         return None;
     }
@@ -1838,7 +1858,10 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
                     // (which starts with the rectangle to change).
                     unsafe {
                         let r = lp as *mut [i32; 4];
-                        r.write(client_of(r.read(), i.style, i.ex_style));
+                        let w = r.read();
+                        let mut c = client_of(w, i.style, i.ex_style);
+                        crate::menu::bar::nc_calc(hwnd, w, &mut c);
+                        r.write(c);
                     }
                 }
             }
@@ -1936,6 +1959,7 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             0
         }
         crate::controls::WM_CTLCOLORMSGBOX..=crate::controls::WM_CTLCOLORSTATIC => crate::controls::def_ctlcolor(msg, wp),
+        crate::dialog::WM_CHANGEUISTATE | crate::dialog::WM_UPDATEUISTATE | crate::dialog::WM_QUERYUISTATE => crate::dialog::def_ui(hwnd, msg, wp),
         crate::movesize::WM_SYSCOMMAND => crate::movesize::sys_command(hwnd, wp, lp),
         crate::movesize::WM_KEYDOWN | crate::movesize::WM_KEYUP | crate::movesize::WM_SYSKEYDOWN | crate::movesize::WM_SYSKEYUP | crate::movesize::WM_SYSCHAR => {
             crate::movesize::key(hwnd, msg, wp, lp)

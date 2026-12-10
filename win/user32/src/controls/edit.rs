@@ -23,9 +23,23 @@
 //!   nothing fits).
 //! * Undo is one level: undoing selects what it put back; undoing again
 //!   redoes. Typing at the end of what was typed adds to the same undo.
+//! * The clipboard (win/tests/c/ctlclip.c): WM_COPY puts the selection
+//!   there as CF_TEXT from an ANSI control (one made ANSI, or the field of
+//!   an ANSI combo box), else CF_UNICODETEXT, owned by the control, and
+//!   answers the bytes copied; nothing from a password control or an
+//!   empty selection. WM_CUT does nothing in a read-only control or
+//!   without a selection, else sends WM_COPY and deletes what it copied.
+//!   WM_PASTE answers 1, does nothing in a read-only control, and else
+//!   replaces the selection as typing would (cased, but not checked
+//!   against ES_NUMBER, and also in a password control) with the text up
+//!   to a NUL, in a single-line control up to the first CR; past the
+//!   limit what fits, with EN_MAXTEXT (before the change in a single-line
+//!   control, after it in a multi-line one); EN_UPDATE and EN_CHANGE come
+//!   even when there was nothing to paste. WM_CLEAR answers 0.
 //! * A multi-line control asked WM_GETDLGCODE with a message (as a dialog
 //!   does) ignores Tab characters, and Return ones without ES_WANTRETURN,
-//!   from then on.
+//!   from then on; its Tab key moves the dialog's focus and its Return key
+//!   presses the default button.
 //! * Up and Down in a multi-line control take and let go of the capture
 //!   (WM_CAPTURECHANGED). Ctrl+Backspace (0x7F) is typed as a character;
 //!   Ctrl+Z sends EM_UNDO.
@@ -175,6 +189,9 @@ struct Edit {
     fmt: bool,
     thumb: i32,
     dragging: bool,
+    /// Made as an ANSI window (or the field of an ANSI combo box): its
+    /// clipboard text is CF_TEXT, else CF_UNICODETEXT.
+    ansi: bool,
 }
 
 fn ed(h: usize) -> Option<&'static mut Edit> {
@@ -595,6 +612,48 @@ fn type_text(h: usize, s: &mut Edit, t: &[u16]) {
     replace(h, s, a, b, t, true, true);
 }
 
+/// WM_COPY: the selection onto the clipboard (not from a password edit);
+/// the bytes copied.
+fn copy(h: usize, s: &Edit) -> isize {
+    let (a, b) = s.sel();
+    if a == b || s.password != 0 {
+        return 0;
+    }
+    let t = s.text[a..b].to_vec();
+    crate::clipboard::put_text(h, s.ansi, &t) as isize
+}
+
+/// WM_PASTE (measured): the clipboard's text over the selection, up to a
+/// NUL (and in a single-line edit up to the first CR), cased as typing
+/// is but not checked against ES_NUMBER; past the limit it is cut to fit
+/// with EN_MAXTEXT (before the change in a single-line edit, after it in
+/// a multi-line one). EN_UPDATE and EN_CHANGE come even when nothing was
+/// there to paste.
+fn paste(h: usize, s: &mut Edit, style: u32) {
+    let ansi = s.ansi;
+    let mut t = crate::clipboard::get_text(h, ansi);
+    let Some(s) = ed(h) else { return };
+    if !multi(style) {
+        if let Some(i) = t.iter().position(|&c| c == CR) {
+            t.truncate(i);
+        }
+    }
+    cased(style, &mut t);
+    let (a, b) = s.sel();
+    let fit = room(s, b - a);
+    let over = t.len() > fit;
+    if over {
+        t.truncate(fit);
+        if !multi(style) {
+            notify(h, EN_MAXTEXT);
+        }
+    }
+    replace(h, s, a, b, &t, true, false);
+    if over && multi(style) {
+        notify(h, EN_MAXTEXT);
+    }
+}
+
 fn delete_range(h: usize, s: &mut Edit, a: usize, b: usize) {
     if a < b {
         replace(h, s, a, b, &[], true, false);
@@ -756,6 +815,37 @@ fn hscroll(h: usize, s: &mut Edit, code: u32, pos: i32) -> isize {
 }
 
 // ------------------------------------------------------------- input ----
+
+/// Tab and Return in a multi-line control of a dialog (measured,
+/// dlgkeys.c): Tab moves the focus on (WM_NEXTDLGCTL to the parent);
+/// Return without ES_WANTRETURN goes to the default button (DM_GETDEFID,
+/// WM_NEXTDLGCTL to it, and a WM_KEYDOWN of Return posted to it).
+fn dialog_key(h: usize, s: &Edit, vk: usize) -> bool {
+    use crate::dialog::{DC_HASDEFID, DM_GETDEFID, WM_NEXTDLGCTL};
+    let style = style(h);
+    if !multi(style) || !s.dialog {
+        return false;
+    }
+    let p = parent(h);
+    match vk {
+        0x09 => {
+            send(p, WM_NEXTDLGCTL, usize::from(key_down(VK_SHIFT)), 0);
+            true
+        }
+        0x0D if style & ES_WANTRETURN == 0 => {
+            let d = send(p, DM_GETDEFID, 0, 0) as usize;
+            if (d >> 16) & 0xFFFF == DC_HASDEFID {
+                let b = crate::window::GetDlgItem(p, (d & 0xFFFF) as i32);
+                if b != 0 {
+                    send(p, WM_NEXTDLGCTL, b, 1);
+                    crate::message::PostMessageW(b, WM_KEYDOWN, 0x0D, 0);
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
 
 fn key(h: usize, s: &mut Edit, vk: usize) -> bool {
     let style = style(h);
@@ -997,6 +1087,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             fmt: false,
             thumb: 0,
             dragging: false,
+            ansi: ansi || (st & ES_COMBO != 0 && query(parent(h)).is_some_and(|i| i.flags & opos_winabi::user::UNICODE == 0)),
         };
         set_font_metrics(&mut e);
         if !attach(h, e) {
@@ -1126,7 +1217,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
         }
         WM_KEYDOWN | WM_SYSKEYDOWN if style & ES_COMBO != 0 && super::combo::edit_key(parent(h), msg, wp, lp) => 0,
         WM_KEYDOWN => {
-            if key(h, s, wp) {
+            if dialog_key(h, s, wp) || key(h, s, wp) {
                 return 0;
             }
             // SAFETY: forwarded.
@@ -1210,10 +1301,28 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 let (a, b) = s.sel();
                 delete_range(h, s, a, b);
             }
+            0
+        }
+        WM_COPY => copy(h, s),
+        WM_CUT => {
+            // Nothing for a read-only edit or an empty selection; else
+            // WM_COPY, and what it copied goes (a password edit copies
+            // nothing, so keeps it).
+            let (a, b) = s.sel();
+            if style & ES_READONLY != 0 || a == b || send(h, WM_COPY, 0, 0) == 0 {
+                return 0;
+            }
+            let Some(s) = ed(h) else { return 0 };
+            let (a, b) = s.sel();
+            delete_range(h, s, a, b);
+            0
+        }
+        WM_PASTE => {
+            if style & ES_READONLY == 0 {
+                paste(h, s, style);
+            }
             1
         }
-        // The clipboard is part 2's.
-        WM_CUT | WM_COPY | WM_PASTE => 0,
         EM_GETSEL => {
             let (a, b) = s.sel();
             // SAFETY: the caller's DWORDs (either may be null).

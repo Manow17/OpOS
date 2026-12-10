@@ -201,6 +201,11 @@ unsafe fn incoming(c: &abi::MsgCall) {
     } else {
         call(m.lparam as isize)
     };
+    if msg == crate::clipboard::WM_DESTROYCLIPBOARD {
+        // Another thread is emptying the clipboard: what this process gave
+        // it goes.
+        crate::clipboard::destroyed();
+    }
     // SAFETY: the reply's bytes.
     unsafe { NtUserReplyMessage(r as usize, reply.as_ptr() as usize, reply.len(), 0) };
 }

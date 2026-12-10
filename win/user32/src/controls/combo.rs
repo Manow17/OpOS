@@ -1183,6 +1183,13 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             send(s.edit, EM_SETSEL, lo(lp) as isize as usize, hi(lp) as isize);
             1
         }
+        // Its edit field's (measured: the field's answer).
+        WM_CUT | WM_COPY | WM_PASTE | WM_CLEAR => {
+            if s.edit == 0 {
+                return 0;
+            }
+            send(s.edit, msg, wp, lp)
+        }
         CB_LIMITTEXT => {
             if s.edit == 0 {
                 return CB_ERR;

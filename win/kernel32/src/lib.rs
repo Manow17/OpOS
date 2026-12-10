@@ -20,6 +20,7 @@ pub mod env;
 pub mod error;
 pub mod fault;
 pub mod file;
+pub mod global;
 pub mod io;
 pub mod mapping;
 pub mod memory;

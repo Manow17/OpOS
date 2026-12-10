@@ -1,0 +1,44 @@
+/* Resources of menudata.c: menus in both template formats, by name and
+   by number. */
+#include <windows.h>
+
+MAINMENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New\tCtrl+N", 101
+        MENUITEM "&Open...", 102, CHECKED
+        MENUITEM SEPARATOR
+        POPUP "&Recent"
+        BEGIN
+            MENUITEM "&1 a.txt", 111
+            MENUITEM "&2 b.txt", 112, GRAYED
+        END
+        MENUITEM "E&xit", 103, INACTIVE
+    END
+    POPUP "&Edit"
+    BEGIN
+        MENUITEM "&Undo", 201, MENUBARBREAK
+        MENUITEM "Cu&t", 202, MENUBREAK
+        MENUITEM "&Help", 203, HELP
+    END
+    MENUITEM "&Go", 301
+END
+
+200 MENU
+BEGIN
+    MENUITEM "One", 1
+    MENUITEM "Two", 2
+END
+
+EXMENU MENUEX
+BEGIN
+    POPUP "&View", 400, MFT_STRING, MFS_ENABLED, 2000
+    BEGIN
+        MENUITEM "&Large", 401, MFT_RADIOCHECK, MFS_CHECKED
+        MENUITEM "&Small", 402, MFT_RADIOCHECK
+        MENUITEM "", 0, MFT_SEPARATOR
+        MENUITEM "&Refresh", 403, MFT_STRING, MFS_DEFAULT | MFS_GRAYED
+    END
+    MENUITEM "&Right", 410, MFT_RIGHTJUSTIFY
+END

@@ -1,0 +1,11 @@
+/* Resources of msgbox.c: an icon for MB_USERICON and strings for
+   MessageBoxIndirect's text and caption given by number. */
+#include <windows.h>
+
+300 ICON "ctlstatic.ico"
+
+STRINGTABLE
+BEGIN
+    401 "Text from a resource"
+    402 "Caption from a resource"
+END

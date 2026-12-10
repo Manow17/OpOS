@@ -302,6 +302,14 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 return 0;
             }
             let new = (wp as u32).min(max);
+            // A radio button is a tab stop while checked (measured,
+            // dlgkeys.c: the dialog manager's Tab reaches the checked one).
+            if is_radio(style) {
+                let s = if new != 0 { style | WS_TABSTOP } else { style & !WS_TABSTOP };
+                if s != style {
+                    set_style(h, s);
+                }
+            }
             if b.state & 3 != new {
                 b.state = (b.state & !3) | new;
                 paint_now(h, ODA_DRAWENTIRE);
@@ -437,7 +445,10 @@ fn check_group(h: usize) {
     let mut w = h;
     let mut n = 0;
     loop {
-        if send(w, WM_GETDLGCODE, 0, 0) & DLGC_RADIOBUTTON != 0 {
+        // (Hidden and disabled ones are passed over: measured, dlgkeys.c.)
+        let s = style(w);
+        let open = s & WS_VISIBLE != 0 && s & WS_DISABLED == 0;
+        if (w == h || open) && send(w, WM_GETDLGCODE, 0, 0) & DLGC_RADIOBUTTON != 0 {
             send(w, BM_SETCHECK, usize::from(w == h), 0);
         }
         w = next_in_group(w);

@@ -1,0 +1,22 @@
+/* Resources of accel.c: accelerator tables by name and by number. */
+#include <windows.h>
+
+KEYS ACCELERATORS
+BEGIN
+    "N", 101, VIRTKEY, CONTROL
+    "^O", 102
+    "a", 103
+    "A", 104
+    VK_F5, 105, VIRTKEY
+    VK_DELETE, 106, VIRTKEY, SHIFT, NOINVERT
+    "X", 107, VIRTKEY, ALT
+    "q", 108, ALT
+    VK_INSERT, 109, VIRTKEY
+    VK_F4, 61536, VIRTKEY, ALT
+    VK_F6, 110, VIRTKEY, CONTROL, SHIFT
+END
+
+2 ACCELERATORS
+BEGIN
+    VK_F1, 1, VIRTKEY
+END

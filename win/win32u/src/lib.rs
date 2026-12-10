@@ -152,6 +152,7 @@ stubs! {
     NtUserSendInput = SEND_INPUT(count, inputs, size, out);
     NtUserFrameState = FRAME_STATE(hwnd, mask, value, out);
     NtUserShell = SHELL(op, hwnd, a, b, out);
+    NtUserClipboard = CLIPBOARD(op, a, b, c, out);
 }
 
 /// # Safety

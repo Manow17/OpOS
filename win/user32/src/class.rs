@@ -180,7 +180,9 @@ unsafe fn info_of(instance: usize, name: usize, ansi: bool) -> Option<abi::Class
     // SAFETY: the name's units and a valid out structure.
     let s = unsafe { NtUserGetClassInfo(p, len, instance, &mut info as *mut _ as usize) };
     check(s).ok()?;
-    info.wndproc = procs::visible(info.wndproc as usize, info.flags & abi::UNICODE != 0, !ansi) as u64;
+    // A system class with an ANSI procedure gives it to ANSI callers
+    // (#32770: DefDlgProcA, measured).
+    info.wndproc = if ansi && info.wndproc_ansi != 0 { info.wndproc_ansi } else { procs::visible(info.wndproc as usize, info.flags & abi::UNICODE != 0, !ansi) as u64 };
     Some(info)
 }
 

@@ -308,8 +308,37 @@ fn scale_icon(src: &Icon, w: i32, h: i32) -> Icon {
     Icon { w, h, hot: (src.hot.0 * w / src.w.max(1), src.hot.1 * h / src.h.max(1)), is_icon: src.is_icon, color, mask, shared: false, key: None }
 }
 
+/// Whether the pixel (x, y) of an `n`-pixel system icon is on its symbol:
+/// a cross (IDI_HAND), an "i" (IDI_ASTERISK), a "!" (IDI_EXCLAMATION) or
+/// a "?" (IDI_QUESTION), drawn on a 32-unit grid in eighths of a unit.
+fn on_symbol(id: usize, n: i32, x: i32, y: i32) -> bool {
+    let (gx, gy) = (i64::from((2 * x + 1) * 128 / n), i64::from((2 * y + 1) * 128 / n));
+    let disc = |cx: i64, cy: i64, r: i64| (gx - cx).pow(2) + (gy - cy).pow(2) <= r * r;
+    let rect = |x0: i64, y0: i64, x1: i64, y1: i64| gx >= x0 && gx < x1 && gy >= y0 && gy < y1;
+    // Within `half` of the segment (ax, ay)-(bx, by).
+    let seg = |ax: i64, ay: i64, bx: i64, by: i64, half: i64| {
+        let (vx, vy, wx, wy) = (bx - ax, by - ay, gx - ax, gy - ay);
+        let len = vx * vx + vy * vy;
+        let t = (wx * vx + wy * vy).clamp(0, len);
+        let (px, py) = (ax * len + t * vx, ay * len + t * vy);
+        (gx * len - px).pow(2) + (gy * len - py).pow(2) <= (half * len).pow(2)
+    };
+    match id {
+        32513 => seg(92, 92, 164, 164, 14) || seg(164, 92, 92, 164, 14),
+        32516 | 32518 => disc(128, 76, 18) || rect(114, 104, 142, 196),
+        32515 => rect(114, 56, 142, 156) || disc(128, 190, 18),
+        32514 => {
+            let d2 = (gx - 128).pow(2) + (gy - 92).pow(2);
+            let ring = d2 >= 26 * 26 && d2 <= 52 * 52 && (gy <= 92 || (gx >= 128 && gy <= 116));
+            ring || seg(158, 112, 128, 136, 13) || rect(115, 130, 141, 160) || disc(128, 190, 18)
+        }
+        _ => false,
+    }
+}
+
 /// A generic icon for LoadIcon(NULL, IDI_*): a rounded square in the
-/// theme's accent (the application's), red, blue or yellow circles.
+/// theme's accent (the application's); red, blue or yellow circles with
+/// their symbols.
 fn system_icon(id: usize, size: i32) -> Option<Icon> {
     let color = match id {
         32512 | 32517 => opos_winabi::theme::ACCENT & 0xFF_FFFF,
@@ -334,7 +363,8 @@ fn system_icon(id: usize, size: i32) -> Option<Icon> {
                 dx * dx + dy * dy <= 4 * r * r
             };
             if inside {
-                px[(y * n + x) as usize] = color;
+                let ink = if id == 32515 { 0x1B1F26 } else { 0xFFFFFF };
+                px[(y * n + x) as usize] = if on_symbol(id, n, x, y) { ink } else { color };
                 mask[(y * n + x) as usize] = 0;
             }
         }

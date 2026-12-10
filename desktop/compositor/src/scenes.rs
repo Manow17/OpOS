@@ -193,7 +193,7 @@ pub(crate) fn shot(name: &str) {
     sys::read_line();
 }
 
-/// `opcomp test [painter [input [text [theme [snap [controls [termtest]]]]]]]`:
+/// `opcomp test [painter [input [text [theme [snap [controls [termtest [dialogs]]]]]]]]`:
 /// the screenshot scenes and the frame-time test; with programs, the
 /// windows scene, the input scene, the text scene, the controls scene, the
 /// theme scene (themescene.rs), the shell scene (shellscene.rs) and the
@@ -206,6 +206,7 @@ pub fn run_tests(programs: &str) -> u32 {
     let snap = programs.next().unwrap_or("");
     let controls = programs.next().unwrap_or("");
     let term = programs.next().unwrap_or("");
+    let dialogs = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -256,6 +257,9 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !controls.is_empty() {
         failures += controls_scene(&mut d, controls);
+    }
+    if !dialogs.is_empty() {
+        failures += dialogs_scene(&mut d, dialogs);
     }
     if !theme.is_empty() {
         failures += crate::themescene::theme_scene(&mut d, theme);
@@ -1071,6 +1075,78 @@ fn until_set(d: &mut Display, s: &mut Scene, win: &mut Windows, e: usize, proc_:
         d.present(&g);
     }
     true
+}
+
+/// The menus and dialogs scenes, in order.
+const DIALOG_SCENES: [&str; 6] = ["menus", "menus-system", "dialog", "msgbox-info", "msgbox-question", "msgbox-error"];
+
+/// The menus and dialogs scenes: a Windows program's window (`program`, a
+/// command line; desktop/tests/programs/windlg.c) with its menu bar's
+/// File menu and the Recent submenu open (`menus`), its system menu open
+/// (`menus-system`), a dialog from a resource template (`dialog`) and
+/// three message boxes (`msgbox-info`, `msgbox-question`,
+/// `msgbox-error`). The program sets `OpGuiDlgReady<n>` when state n is
+/// drawn, closes it at `OpGuiDlgNext<n>`, and ends after the last.
+pub fn dialogs_scene(d: &mut Display, program: &str) -> u32 {
+    let (w, h) = (d.width(), d.height());
+    let mut s = Scene::new(w, h, DESK);
+    let mut win = Windows::new(d.handle, Rect::new(0, 0, w as i32, h as i32));
+    let mut ready = Vec::new();
+    let mut next = Vec::new();
+    for n in 1..=DIALOG_SCENES.len() {
+        ready.push(sys::named_event(&alloc::format!("OpGuiDlgReady{n}")));
+        next.push(sys::named_event(&alloc::format!("OpGuiDlgNext{n}")));
+    }
+    if ready.iter().chain(&next).any(|&e| e == 0) {
+        say!("opcomp: FAILED: cannot make the dialogs scene's events");
+        return 1;
+    }
+    let proc_ = sys::spawn(program);
+    if proc_ == 0 {
+        say!("opcomp: FAILED: cannot start {program}");
+        return 1;
+    }
+    d.wait_frame();
+    let g = s.compose_full(&mut d.target());
+    d.present(&g);
+    for (k, name) in DIALOG_SCENES.iter().enumerate() {
+        if !until_set(d, &mut s, &mut win, ready[k], proc_, program, &alloc::format!("show its {name} state")) {
+            return 1;
+        }
+        settle(d, &mut s, &mut win);
+        d.wait_frame();
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+        shot(name);
+        sys::set_event(next[k]);
+    }
+    let mut code = None;
+    for _ in 0..60 * 30 {
+        d.wait_frame();
+        win.update(&mut s, None, d.frame);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+        code = sys::exit_code(proc_);
+        if code.is_some() {
+            break;
+        }
+    }
+    win.clear(&mut s);
+    sys::close(proc_);
+    for e in ready.into_iter().chain(next) {
+        sys::close(e);
+    }
+    match code {
+        Some(0) => 0,
+        Some(c) => {
+            say!("opcomp: FAILED: {program} exited with {c:#x}");
+            1
+        }
+        None => {
+            say!("opcomp: FAILED: {program} did not end");
+            1
+        }
+    }
 }
 
 /// The controls scene: a Windows program's window of user32's standard

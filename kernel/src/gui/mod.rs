@@ -5,6 +5,7 @@
 //! with the later pieces of Phase 5 (see docs/ROADMAP.md).
 
 pub mod atom;
+pub mod clipboard;
 pub mod display;
 pub mod input;
 pub mod paint;

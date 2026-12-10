@@ -60,6 +60,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::SEND_INPUT => send_input(f),
         abi::FRAME_STATE => frame_state(f, p),
         abi::SHELL => shell(f, p),
+        abi::CLIPBOARD => clipboard(f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }
@@ -417,6 +418,19 @@ fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                         // takes its top-level window instead).
                         let owner = if value == 0 || wm::Wm::is_root(value) { 0 } else { m.window(value)?.hwnd };
                         m.window_mut(h)?.owner = owner;
+                    }
+                    (old, false)
+                }
+                wm::GWLP_MENU => {
+                    // A top-level window's menu, kept where a child keeps
+                    // its id (SetMenu; GetMenu reads it as GWLP_ID).
+                    if child {
+                        return Err(werr(1436)); // ERROR_CHILD_WINDOW_MENU
+                    }
+                    let w = m.window_mut(h)?;
+                    let old = w.id;
+                    if set {
+                        w.id = value;
                     }
                     (old, false)
                 }
@@ -967,6 +981,109 @@ fn shell(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                 m.shell_hooks.push(hwnd);
             }
             u64::from(m.shell_msg)
+        }
+        _ => return Err(INVALID_PARAMETER),
+    };
+    put(out, v)?;
+    Ok(SUCCESS)
+}
+
+// -------------------------------------------------------- clipboard ----
+
+fn clipboard(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    use crate::gui::clipboard::{self, MAX_ITEM};
+    let (op, a, b, c, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?);
+    let me = tid();
+    // A window argument (0: none).
+    let window = |m: &wm::Wm, h: u64| -> Result<u32, NtStatus> { if h == 0 { Ok(0) } else { Ok(m.window(h)?.hwnd) } };
+    let v: u64 = match op {
+        abi::CB_OPEN => {
+            let mut m = WM.lock();
+            let hwnd = window(&m, a)?;
+            let again = m.clip.open_tid == me;
+            m.clip.open(me, hwnd)?;
+            if again { 2 } else { 1 }
+        }
+        abi::CB_CLOSE | abi::CB_DISOWN => {
+            let s = {
+                let mut m = WM.lock();
+                if op == abi::CB_CLOSE {
+                    clipboard::close(&mut m, me, b as u32)?
+                } else {
+                    let hwnd = window(&m, a)?;
+                    clipboard::disown(&mut m, hwnd, b as u32)
+                }
+            };
+            write_struct(out, &s)?;
+            return Ok(SUCCESS);
+        }
+        abi::CB_EMPTY_BEGIN => u64::from(clipboard::owner_for_empty(&WM.lock(), me)?),
+        abi::CB_EMPTY => {
+            clipboard::empty(&mut WM.lock(), me)?;
+            1
+        }
+        abi::CB_SET => {
+            let s = read_struct::<abi::ClipSet>(a)?;
+            let mut data = Vec::new();
+            if s.kind == abi::CK_DATA {
+                let len = usize::try_from(s.len).map_err(|_| INVALID_PARAMETER)?;
+                if len > MAX_ITEM {
+                    return Err(werr(8)); // ERROR_NOT_ENOUGH_MEMORY
+                }
+                data.try_reserve_exact(len).map_err(|_| NO_MEMORY)?;
+                data.resize(len, 0);
+                copy_from_user(&mut data, s.data)?;
+            }
+            WM.lock().clip.set(&s, data, p.pid)?
+        }
+        abi::CB_GET => {
+            let item = WM.lock().clip.get(me, a as u32)?;
+            write_struct(out, &item)?;
+            return Ok(SUCCESS);
+        }
+        abi::CB_READ => {
+            let d = WM.lock().clip.data(a).ok_or(werr(1168))?;
+            let n = d.len().min(c as usize);
+            copy_to_user(b, &d[..n])?;
+            n as u64
+        }
+        abi::CB_RENDER => {
+            let mut m = WM.lock();
+            if a == 1 {
+                u64::from(m.clip.begin_render())
+            } else {
+                m.clip.end_render();
+                0
+            }
+        }
+        abi::CB_ENUM => u64::from(WM.lock().clip.next(me, a as u32)?),
+        abi::CB_LIST => {
+            let list = WM.lock().clip.entries();
+            let n = list.len().min(b as usize);
+            for (i, e) in list[..n].iter().enumerate() {
+                write_struct(a + (i * size_of::<abi::ClipEntry>()) as u64, e)?;
+            }
+            list.len() as u64
+        }
+        abi::CB_STATE => {
+            let s = WM.lock().clip.state();
+            write_struct(out, &s)?;
+            return Ok(SUCCESS);
+        }
+        abi::CB_LISTENER => {
+            let mut m = WM.lock();
+            let hwnd = m.window(a)?.hwnd;
+            clipboard::listener(&mut m, hwnd, b != 0)?;
+            1
+        }
+        abi::CB_SET_VIEWER => {
+            let mut m = WM.lock();
+            let hwnd = window(&m, a)?;
+            u64::from(clipboard::set_viewer(&mut m, hwnd))
+        }
+        abi::CB_CHAIN => {
+            let mut m = WM.lock();
+            u64::from(clipboard::chain(&mut m, a as u32, b as u32))
         }
         _ => return Err(INVALID_PARAMETER),
     };
