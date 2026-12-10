@@ -13,14 +13,19 @@
 #include <stdio.h>
 #include <string.h>
 
-/* Prints what an expression gives and the last error it leaves (cleared
-   first). */
+/* Prints what an expression gives and, when it gives 0 (the calls'
+   failure), the last error it leaves (cleared first). After a call that
+   succeeds the last error is not defined: Windows sometimes leaves one
+   there (2 after EndDialog of a modeless dialog, depending on the host). */
 #define CHECK(what, expr)                                                     \
     do {                                                                      \
         SetLastError(0);                                                      \
         long long v_ = (long long)(expr);                                     \
         DWORD e_ = GetLastError();                                            \
-        printf("%s: %lld (error %lu)\n", what, v_, e_);                       \
+        if (v_ == 0)                                                          \
+            printf("%s: %lld (error %lu)\n", what, v_, e_);                   \
+        else                                                                  \
+            printf("%s: %lld\n", what, v_);                                   \
     } while (0)
 
 /* ------------------------------------------------------------ names -- */
