@@ -369,7 +369,7 @@ fn chars(s: &str) -> Vec<u16> {
 pub fn console_input_modes() -> TestResult {
     let c = wincon::new_console();
     let killed = || false;
-    let ioctl = |code: u32, data: &[u8], out: &mut [u8]| c.ioctl(true, code, data, out);
+    let ioctl = |code: u32, data: &[u8], out: &mut [u8]| c.input_ioctl(code, data, out);
     let set_mode = |m: u32| ioctl(opos_winabi::console::SET_MODE, &m.to_le_bytes(), &mut []);
     let pending = || {
         let mut out = [0u8; 4];

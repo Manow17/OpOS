@@ -35,6 +35,8 @@ use opos_rtl::pe::{self, ImageMem, PeError};
 const MAX_IMAGE: u64 = 256 << 20;
 /// IMAGE_FILE_RELOCS_STRIPPED: the image can only run at its preferred base.
 const RELOCS_STRIPPED: u16 = 0x0001;
+/// IMAGE_SUBSYSTEM_WINDOWS_CUI: a console program.
+pub const SUBSYSTEM_CONSOLE: u16 = 3;
 
 pub struct Image {
     pub name: String,

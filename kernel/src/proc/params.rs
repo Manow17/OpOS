@@ -32,6 +32,8 @@ pub struct Params {
     /// Standard input, output and error handle values in the child.
     pub std_handles: [u64; 3],
     pub console_handle: u64,
+    /// ConsoleFlags (bit 0: Ctrl+C is ignored).
+    pub console_flags: u32,
     /// STARTUPINFO.dwFlags and friends.
     pub window_flags: u32,
     pub show_window: u32,
@@ -39,6 +41,12 @@ pub struct Params {
     /// values, whether the child inherited the parent's handles): see
     /// `proc::spawn_child`. Used up when the parameters are written.
     pub copy_std: Option<(alloc::sync::Arc<crate::proc::Process>, [u64; 3], bool)>,
+    /// The console the process is attached to as it is created.
+    pub console: Option<alloc::sync::Arc<crate::wincon::Console>>,
+    /// Its process group (0: a group of its own).
+    pub group: u64,
+    /// The id of the process creating it (0 for the kernel).
+    pub parent: u64,
 }
 
 /// Most bytes of strings and environment a process can be given.
@@ -122,6 +130,7 @@ pub fn write(aspace: &AddressSpace, p: &Params) -> Result<u64, NtStatus> {
     put_u32(&mut b, off::LENGTH, total as u32);
     put_u32(&mut b, off::FLAGS, off::FLAG_NORMALIZED);
     put_u64(&mut b, off::CONSOLE_HANDLE, p.console_handle);
+    b[off::CONSOLE_FLAGS..off::CONSOLE_FLAGS + 4].copy_from_slice(&p.console_flags.to_le_bytes());
     put_u64(&mut b, off::STANDARD_INPUT, p.std_handles[0]);
     put_u64(&mut b, off::STANDARD_OUTPUT, p.std_handles[1]);
     put_u64(&mut b, off::STANDARD_ERROR, p.std_handles[2]);

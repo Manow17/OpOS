@@ -6,9 +6,11 @@
 //! same bytes). `-- --preview DIR` also renders specimens of them with
 //! OpOS's own rasterizer, as PNG files, to look at.
 //!
-//! The glyphs are designed for OpOS (`glyphs.rs`), as strokes on skeletons
+//! The glyphs are designed for OpOS (`glyphs.rs`; Op Mono's box-drawing
+//! characters and block elements in `boxes.rs`), as strokes on skeletons
 //! (`shape.rs`); `write.rs` writes the TrueType tables.
 
+mod boxes;
 mod glyphs;
 mod png;
 mod shape;
@@ -179,7 +181,7 @@ mod tests {
             assert_eq!(m.units_per_em, 2048);
             assert_eq!((m.win_ascent, m.win_descent), (1950, 500));
             assert!(f.family == "Op Sans" || f.family == "Op Mono", "{name}: family {:?}", f.family);
-            for c in super::glyphs::charset() {
+            for c in super::glyphs::charset(name.starts_with("OpMono")) {
                 let g = f.glyph_index(c as u32);
                 assert!(g != 0, "{name}: {c:?} is not mapped");
                 let o = f.outline(g, None);
@@ -198,7 +200,7 @@ mod tests {
             let face = Face::new(Data::Owned(data)).unwrap();
             for ppem in [9.0, 12.0, 16.0, 33.0] {
                 let st = Style::new(ppem);
-                for c in super::glyphs::charset() {
+                for c in super::glyphs::charset(name.starts_with("OpMono")) {
                     let bm = face.render(face.font.glyph_index(c as u32), &st);
                     if !matches!(c, ' ' | '\u{A0}') {
                         assert!(bm.data.iter().any(|&v| v > 0), "{name}: {c:?} at {ppem} has no ink");

@@ -57,8 +57,13 @@
 //!   minimized into the dock and restored from it; a toast comes and
 //!   goes. The program prints the system commands it gets; the harness
 //!   checks them.
-//!   Without a toolchain the windows, input, text, controls, theme and shell scenes
-//!   are skipped.
+//! * The Terminal scenes (after the shell's) open the Terminal from the
+//!   launcher and type commands into opsh: a pipe through a seventh
+//!   program (`desktop/tests/programs/termtest.c`, put on the disk as
+//!   `termtest.exe`) and redirections writing files, `dir`, the program's
+//!   colours, cursor moves and scrolling, 300 lines scrolled.
+//!   Without a toolchain the windows, input, text, controls, theme, shell
+//!   and Terminal scenes are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 //! * **Both display back ends.** The scenes run twice, on QEMU's standard
@@ -110,16 +115,20 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     let theme = ctests::build_program(&src, "wintheme", &out.join("programs"))?;
     let snap = ctests::build_program(&src, "winsnap", &out.join("programs"))?;
     let ctl = ctests::build_program(&src, "winctl", &out.join("programs"))?;
+    // The Terminal scene's program goes on the disk as termtest.exe, the
+    // name typed in the Terminal (and seen in its screenshots) whatever
+    // toolchain built it.
+    let term = ctests::build_program(&src, "termtest", &out.join("programs"))?.map(|(_, data)| (String::from("termtest.exe"), data));
     let mut disks = Vec::new();
-    let programs = match (&program, &input, &text, &theme, &snap, &ctl) {
-        (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c)) => {
-            Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone(), sn.0.clone(), c.0.clone()])
+    let programs = match (&program, &input, &text, &theme, &snap, &ctl, &term) {
+        (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te)) => {
+            Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone(), sn.0.clone(), c.0.clone(), te.0.clone()])
         }
         _ => None,
     };
-    if let (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c)) = (&program, &input, &text, &theme, &snap, &ctl) {
+    if let (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te)) = (&program, &input, &text, &theme, &snap, &ctl, &term) {
         let image = dir.join(format!("gui{tag}-nvme.img"));
-        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone()])?;
+        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone(), te.clone()])?;
         disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
@@ -351,13 +360,16 @@ const SHELL_SCENES: &[&str] = &[
     "shell-restored",
 ];
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 6]>, display: qemu::Display) -> Result<String, String> {
+/// The Terminal scene's screenshots (after the shell's).
+const TERMINAL_SCENES: &[&str] = &["terminal-start", "terminal-files", "terminal-colors", "terminal-scrolled"];
+
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 7]>, display: qemu::Display) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
     let mut scenes: Vec<&str> = SCENES.to_vec();
     match program {
-        Some([p, i, t, th, sn, c]) => {
+        Some([p, i, t, th, sn, c, te]) => {
             let letter = s
                 .lines
                 .iter()
@@ -375,12 +387,13 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 }
             }
             s.send_serial(&format!(
-                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c}\n"
+                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te}\n"
             ))?;
             scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
             scenes.extend(["controls", "controls-dropped"]);
             scenes.extend(["theme", "theme-hover", "theme-pressed", "theme-maximized"]);
             scenes.extend(SHELL_SCENES);
+            scenes.extend(TERMINAL_SCENES);
         }
         None => s.send_serial("run opcomp test\n")?,
     }

@@ -260,6 +260,16 @@ pub struct StartupInfo {
     pub std_error: usize,
 }
 
+impl StartupInfo {
+    /// One with nothing set.
+    pub fn empty() -> Self {
+        // SAFETY: integers and pointers, all valid as zero.
+        let mut si: Self = unsafe { core::mem::zeroed() };
+        si.cb = size_of::<Self>() as u32;
+        si
+    }
+}
+
 const STARTF_USESTDHANDLES: u32 = 0x100;
 
 fn param<T: Copy>(off: usize) -> T {

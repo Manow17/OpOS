@@ -24,21 +24,23 @@ use alloc::vec::Vec;
 /// Where programs are registered.
 pub const KEY: &str = "SOFTWARE\\OpOS\\Shell\\Programs";
 
-/// OpOS's own desktop programs: (name, command, pinned). Empty until
-/// the desktop's own programs (a terminal, files, settings) arrive.
-const BUILT_IN: &[(&str, &str, bool)] = &[];
+/// OpOS's own desktop programs: (name, command, pinned, the class of the
+/// windows that are the program's, whichever process made them).
+const BUILT_IN: &[(&str, &str, bool, &str)] = &[("Terminal", "terminal.exe", true, "OpOS Terminal")];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
     pub name: String,
     pub command: String,
     pub pinned: bool,
+    /// Windows of this class belong to the program (built-in ones only).
+    pub class: Option<String>,
 }
 
 /// The programs, built-in ones first, then the registry's in its order
 /// (subkeys are enumerated sorted by name).
 pub fn load() -> Vec<Program> {
-    let mut v: Vec<Program> = BUILT_IN.iter().map(|&(n, c, p)| Program { name: n.into(), command: c.into(), pinned: p }).collect();
+    let mut v: Vec<Program> = BUILT_IN.iter().map(|&(n, c, p, k)| Program { name: n.into(), command: c.into(), pinned: p, class: Some(k.into()) }).collect();
     if let Some(k) = Key::open(sys::HKEY_LOCAL_MACHINE, KEY) {
         let mut i = 0;
         while let Some(name) = k.subkey(i) {
@@ -47,7 +49,7 @@ pub fn load() -> Vec<Program> {
             let Some(command) = sub.text("Command").filter(|c| !c.trim().is_empty()) else { continue };
             let pinned = sub.text("Pinned").is_some_and(|t| !matches!(t.trim(), "" | "0"));
             v.retain(|p| !p.name.eq_ignore_ascii_case(&name));
-            v.push(Program { name, command, pinned });
+            v.push(Program { name, command, pinned, class: None });
         }
     }
     v

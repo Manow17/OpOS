@@ -277,7 +277,8 @@ pub(super) fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
         Object::Timer(t) => Waitable::Timer(t),
         Object::Process(q) => Waitable::Process(q),
         Object::Thread(t) => Waitable::Thread(t),
-        Object::Console(c) if c.input => Waitable::ConsoleInput(c.console.clone()),
+        Object::Console(c) if c.is_input() => Waitable::ConsoleInput(c.console.clone()),
+        Object::Console(c) if c.is_host() => Waitable::Event(c.console.host_event.clone()),
         // File objects: signaled when an I/O on them completes.
         Object::Console(c) => Waitable::Event(c.io.event.clone()),
         Object::File(file) => Waitable::Event(file.fio.event.clone()),

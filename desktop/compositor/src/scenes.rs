@@ -193,10 +193,11 @@ pub(crate) fn shot(name: &str) {
     sys::read_line();
 }
 
-/// `opcomp test [painter [input [text [theme [snap [controls]]]]]]`: the
-/// screenshot scenes and the frame-time test; with programs, the windows
-/// scene, the input scene, the text scene, the controls scene, the theme
-/// scene (themescene.rs) and the shell scene (shellscene.rs) after them.
+/// `opcomp test [painter [input [text [theme [snap [controls [termtest]]]]]]]`:
+/// the screenshot scenes and the frame-time test; with programs, the
+/// windows scene, the input scene, the text scene, the controls scene, the
+/// theme scene (themescene.rs), the shell scene (shellscene.rs) and the
+/// Terminal scene (termscene.rs) after them.
 pub fn run_tests(programs: &str) -> u32 {
     let mut programs = programs.split_whitespace();
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
@@ -204,6 +205,7 @@ pub fn run_tests(programs: &str) -> u32 {
     let theme = programs.next().unwrap_or("");
     let snap = programs.next().unwrap_or("");
     let controls = programs.next().unwrap_or("");
+    let term = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -260,6 +262,9 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !snap.is_empty() {
         failures += crate::shellscene::shell_scene(&mut d, snap);
+    }
+    if !term.is_empty() {
+        failures += crate::termscene::terminal_scene(&mut d, term);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures

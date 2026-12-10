@@ -110,7 +110,7 @@ const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
 const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg"];
 /// The desktop's programs (Phase 5), packed into the initrd.
-const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell"];
+const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh"];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -146,7 +146,7 @@ fn build() -> Result<Binaries, String> {
     }
     step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
     let mut packages =
-        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell"];
+        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh"];
     for (package, _) in SYSTEM_DLLS {
         packages.extend(["--package", package]);
     }
@@ -265,6 +265,11 @@ fn test() -> Result<(), String> {
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-image"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("image decoder tests failed".into());
+    }
+    step("Console screen buffer tests on the host (writing, wrapping, scrolling, rectangles, VT sequences, resizing)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-console"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("console screen buffer tests failed".into());
     }
     step("Snap tiling tests on the host (halves and quarters of the work area, drag zones, Win+arrow keys, dragging out)");
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-winabi"]).status().map_err(|e| e.to_string())?;

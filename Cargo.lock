@@ -35,6 +35,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-console"
+version = "0.1.0"
+
+[[package]]
 name = "opos-crt"
 version = "0.1.0"
 dependencies = [
@@ -100,6 +104,7 @@ name = "opos-kernel"
 version = "0.1.0"
 dependencies = [
  "opos-bootinfo",
+ "opos-console",
  "opos-gdi",
  "opos-hive",
  "opos-rtl",
@@ -111,6 +116,7 @@ dependencies = [
 name = "opos-kernel32"
 version = "0.1.0"
 dependencies = [
+ "opos-console",
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
@@ -134,6 +140,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-opsh"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-rtl"
 version = "0.1.0"
 dependencies = [
@@ -154,6 +168,17 @@ dependencies = [
 [[package]]
 name = "opos-storage"
 version = "0.1.0"
+
+[[package]]
+name = "opos-terminal"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-font",
+ "opos-gfx",
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-ucrtbase"

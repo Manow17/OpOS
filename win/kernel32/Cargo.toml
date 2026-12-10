@@ -15,5 +15,6 @@ bench = false
 [dependencies]
 opos-winabi = { path = "../abi" }
 opos-rtl = { path = "../rtl" }
+opos-console = { path = "../console" }
 opos-dllrt = { path = "../dllrt" }
 opos-dllmem = { path = "../dllmem" }

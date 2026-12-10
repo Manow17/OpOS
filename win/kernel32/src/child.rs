@@ -8,8 +8,15 @@
 //! the kernel for the process (`OpCreateUserProcess`). With
 //! `STARTF_USESTDHANDLES` the child's standard handles are the given ones
 //! (inherited when `bInheritHandles` is set, as on Windows); otherwise it
-//! gets this process's standard handles (copied in by the kernel), or the
-//! console with CREATE_NEW_CONSOLE or DETACHED_PROCESS.
+//! gets this process's standard handles (copied in by the kernel), or its
+//! new console's with CREATE_NEW_CONSOLE or CREATE_NO_WINDOW (none with
+//! DETACHED_PROCESS).
+//!
+//! A console program gets this process's console, or a console of its own
+//! with CREATE_NEW_CONSOLE or CREATE_NO_WINDOW, or when this process has
+//! none (the kernel makes it); for a console of its own that should be
+//! seen (not CREATE_NO_WINDOW), a Terminal is started to host it
+//! (`terminal.exe --console <id>`), as Windows starts its console host.
 
 use crate::error::{SetLastError, fail};
 use crate::file::wide_z;
@@ -29,6 +36,8 @@ const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 const DETACHED_PROCESS: u32 = 0x8;
 const CREATE_NEW_CONSOLE: u32 = 0x10;
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
@@ -202,6 +211,10 @@ unsafe fn ansi_env(env: *const u8) -> Vec<u16> {
 
 #[allow(clippy::too_many_arguments)]
 fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cwd: &[u16], si: &StartupInfo, desktop: &[u16], title: &[u16], pi: *mut ProcessInformation) -> i32 {
+    if flags & (CREATE_NEW_CONSOLE | DETACHED_PROCESS) == CREATE_NEW_CONSOLE | DETACHED_PROCESS {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     // Every variable needs an '=' after its first character: Windows
     // refuses the block otherwise.
     if env.split(|&c| c == 0).take_while(|v| !v.is_empty()).any(|v| !v[1..].contains(&u16::from(b'='))) {
@@ -263,7 +276,10 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
     // Without STARTF_USESTDHANDLES a console child gets this process's
     // standard handles (the kernel copies them in), as on Windows, unless
     // it gets a console of its own.
-    let own_std = si.flags & STARTF_USESTDHANDLES == 0 && flags & (CREATE_NEW_CONSOLE | DETACHED_PROCESS) == 0;
+    let own_std = si.flags & STARTF_USESTDHANDLES == 0 && flags & (CREATE_NEW_CONSOLE | DETACHED_PROCESS | CREATE_NO_WINDOW) == 0;
+    // Ctrl+C ignored (SetConsoleCtrlHandler(NULL, TRUE)) is inherited.
+    // SAFETY: a field of this process's parameters.
+    b.put32(PP::CONSOLE_FLAGS, unsafe { (crate::nt::params().add(PP::CONSOLE_FLAGS) as *const u32).read() } & 1);
     if si.flags & STARTF_USESTDHANDLES != 0 {
         b.put64(PP::STANDARD_INPUT, si.std_input as u64);
         b.put64(PP::STANDARD_OUTPUT, si.std_output as u64);
@@ -275,14 +291,33 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
     }
     let us = UnicodeString::new(&nt_image);
     let (mut hp, mut ht) = (0usize, 0usize);
-    let mut client = [0u64; 2];
-    let kflags = if inherit { opos_winabi::sys::CREATE_INHERIT_HANDLES } else { 0 } | if own_std { opos_winabi::sys::CREATE_COPY_STD_HANDLES } else { 0 }
-        | if flags & CREATE_SUSPENDED != 0 { opos_winabi::sys::CREATE_SUSPENDED } else { 0 };
+    let mut client = [0u64; 3];
+    use opos_winabi::sys as S;
+    let console = if flags & CREATE_NEW_CONSOLE != 0 {
+        S::CREATE_NEW_CONSOLE
+    } else if flags & DETACHED_PROCESS != 0 {
+        S::CREATE_NO_CONSOLE
+    } else if flags & CREATE_NO_WINDOW != 0 {
+        S::CREATE_NEW_CONSOLE
+    } else {
+        0
+    };
+    let kflags = if inherit { S::CREATE_INHERIT_HANDLES } else { 0 }
+        | if own_std { S::CREATE_COPY_STD_HANDLES } else { 0 }
+        | if flags & CREATE_SUSPENDED != 0 { S::CREATE_SUSPENDED } else { 0 }
+        | if flags & CREATE_NEW_PROCESS_GROUP != 0 { S::CREATE_NEW_GROUP } else { 0 }
+        | console
+        | S::CREATE_CONSOLE_ID;
     // SAFETY: valid pointers for the call; the block and environment live
     // until it returns (the kernel copies them).
     let s = unsafe { nt::OpCreateUserProcess(&mut hp, &mut ht, &us, b.bytes.as_ptr(), kflags, client.as_mut_ptr()) };
     if s < 0 {
         return fail(s);
+    }
+    // A console of its own that is to be seen gets a Terminal.
+    let hidden = flags & CREATE_NO_WINDOW != 0 && flags & (CREATE_NEW_CONSOLE | DETACHED_PROCESS) == 0;
+    if client[2] != 0 && !hidden {
+        start_terminal(client[2]);
     }
     // SAFETY: the caller's out block.
     unsafe {
@@ -294,6 +329,41 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
         }
     }
     1
+}
+
+/// Starts a Terminal to host console `id` (it opens
+/// `\Device\Console\Host\<id>`); nothing if there is none to start.
+pub(crate) fn start_terminal(id: u64) {
+    // (No `format!`: it brings in code built to unwind.)
+    let mut cmd: Vec<u16> = "terminal.exe --console ".encode_utf16().collect();
+    decimal(id, &mut cmd);
+    let si = StartupInfo::empty();
+    let mut pi = ProcessInformation { process: 0, thread: 0, process_id: 0, thread_id: 0 };
+    if create(&[], &cmd, false, DETACHED_PROCESS, current_env(), &[], &si, &[], &[], &mut pi) != 0 {
+        // SAFETY: the handles just made.
+        unsafe {
+            nt::NtClose(pi.process);
+            nt::NtClose(pi.thread);
+        }
+    } else {
+        // No Terminal (no desktop): the console works without one.
+        SetLastError(0);
+    }
+}
+
+/// Appends `v` in decimal.
+pub(crate) fn decimal(v: u64, out: &mut Vec<u16>) {
+    let mut digits = [0u16; 20];
+    let (mut v, mut n) = (v, 0);
+    loop {
+        digits[n] = u16::from(b'0') + (v % 10) as u16;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend(digits[..n].iter().rev());
 }
 
 /// The current environment block (a copy).

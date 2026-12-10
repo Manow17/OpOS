@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_winabi::params as off;
-use opos_winabi::sys::{CREATE_COPY_STD_HANDLES, CREATE_INHERIT_HANDLES, CREATE_SUSPENDED};
+use opos_winabi::sys::{CREATE_CONSOLE_ID, CREATE_COPY_STD_HANDLES, CREATE_INHERIT_HANDLES, CREATE_NEW_CONSOLE, CREATE_NEW_GROUP, CREATE_NO_CONSOLE, CREATE_SUSPENDED};
 
 /// STARTUPINFO's STARTF_USESTDHANDLES, as carried in WindowFlags.
 const STARTF_USESTDHANDLES: u32 = 0x100;
@@ -96,12 +96,15 @@ fn environment(ptr: u64, size: u64) -> Result<Vec<u16>, NtStatus> {
 }
 
 /// OpCreateUserProcess(out process handle, out thread handle, image path
-/// (NT path), process parameters, flags, out CLIENT_ID* or 0).
+/// (NT path), process parameters, flags, out CLIENT_ID* or 0; with
+/// CREATE_CONSOLE_ID a third u64 after it gets the id of the console made
+/// for the child, 0 if none was).
 pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (out_process, out_thread, image, params_ptr, flags, client_id) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as u32, arg(f, 5)?);
     write::<u64>(out_process, 0)?;
     write::<u64>(out_thread, 0)?;
-    if flags & !(CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES) != 0 {
+    let known = CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES | CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE | CREATE_NEW_GROUP | CREATE_CONSOLE_ID;
+    if flags & !known != 0 || flags & (CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE) == CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE {
         return Err(INVALID_PARAMETER);
     }
     // The program: `\??\C:\dir\app.exe` (or a plain DOS path).
@@ -135,12 +138,25 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
         environment: environment(get64(&block, off::ENVIRONMENT), get64(&block, off::ENVIRONMENT_SIZE))?,
         std_handles,
         console_handle: if std_handles == [0; 3] { 0 } else { get64(&block, off::CONSOLE_HANDLE) },
+        // A new process group ignores Ctrl+C (CREATE_NEW_PROCESS_GROUP).
+        console_flags: get32(&block, off::CONSOLE_FLAGS) & 1 | u32::from(flags & CREATE_NEW_GROUP != 0),
         window_flags,
         show_window: get32(&block, off::SHOW_WINDOW_FLAGS),
         copy_std: None,
+        console: None,
+        group: 0,
+        parent: 0,
     };
     let suspended = flags & CREATE_SUSPENDED != 0;
-    let (child, thread) = proc::spawn_child(p, &dos, params, flags & CREATE_INHERIT_HANDLES != 0, copy_std.then_some(given), suspended)?;
+    let console = if flags & CREATE_NEW_CONSOLE != 0 {
+        proc::ConsoleChoice::New
+    } else if flags & CREATE_NO_CONSOLE != 0 {
+        proc::ConsoleChoice::Detached
+    } else {
+        proc::ConsoleChoice::Parent
+    };
+    let (child, thread, made) =
+        proc::spawn_child(p, &dos, params, flags & CREATE_INHERIT_HANDLES != 0, copy_std.then_some(given), suspended, console, flags & CREATE_NEW_GROUP != 0)?;
     // Hand out the handles; if that fails the child must not run on.
     let fail = |e: NtStatus, handles: &[u64]| {
         for &h in handles {
@@ -162,6 +178,9 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
         if client_id != 0 {
             write(client_id, child.pid)?;
             write(client_id + 8, thread.id)?;
+            if flags & CREATE_CONSOLE_ID != 0 {
+                write(client_id + 16, made)?;
+            }
         }
         Ok(())
     });
@@ -291,6 +310,7 @@ pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<P
     b[16..24].copy_from_slice(&affinity.to_le_bytes());
     b[24..28].copy_from_slice(&8i32.to_le_bytes());
     b[32..40].copy_from_slice(&q.pid.to_le_bytes());
+    b[40..48].copy_from_slice(&q.parent.to_le_bytes());
     uaccess::copy_to_user(buf, &b)?;
     if out_len != 0 {
         write::<u32>(out_len, SIZE)?;

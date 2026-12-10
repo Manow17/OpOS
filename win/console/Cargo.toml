@@ -1,0 +1,10 @@
+[package]
+name = "opos-console"
+description = "Console screen buffers as Windows's console keeps them, measured on Windows: cells, the cursor and the window, the legacy write rules, fills, scrolling, rectangles, and the virtual terminal sequences (no_std, integer only, tested on the host)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

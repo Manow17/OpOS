@@ -155,8 +155,8 @@ out is listed with it):
    the newer `MapViewOfFile3`/`VirtualAlloc2` placeholders.
 *Deferred:* registry symbolic links and security, `HKLM\HARDWARE`,
 change notifications; console APIs beyond the basics (cursor positioning,
-filling, scrolling, several consoles), which the Phase 5 Terminal will
-host.
+filling, scrolling, several consoles), which the Phase 5 Terminal hosts
+(done in Phase 5 piece 12).
 
 ## Phase 5: desktop (in progress)
 
@@ -474,6 +474,31 @@ tests of Phase 4 are.
     consoles) and a user-mode command shell; Notepad on the `EDIT`
     control with the common file dialogs.
     *Exit:* scripted sessions (QMP typing, screenshots, files written).
+    *(Terminal and command shell done; Notepad open)* Consoles are kernel
+    objects with screen buffers kept by `opos-console` (`win/console`,
+    no_std, Windows 11's rules measured with probes); a console of its own
+    (CREATE_NEW_CONSOLE, AllocConsole, a console program started by a GUI
+    one) is shown by a Terminal (`terminal.exe`, one window per console,
+    Op Mono with the box-drawing and block characters U+2500-U+259F added
+    to it) that kernel32 starts. The deferred console functions are in:
+    the cursor, attributes and colours, fills, buffer sizes and windows,
+    ScrollConsoleScreenBuffer, Read/WriteConsoleOutput and their
+    character and attribute forms, GetConsoleScreenBufferInfoEx and
+    SetConsoleScreenBufferInfoEx, several screen buffers, modes, titles,
+    Ctrl+C and Ctrl+Break delivery with process groups, and the VT
+    subset (SGR, cursor movement, erasing, scroll margins, the alternate
+    screen); five C programs (`conout`, `conscroll`, `convt`, `conbufs`,
+    `conctrl`) compare them with Windows byte for byte. `opsh.exe` is
+    OpOS's own command shell (cd, dir, type, echo, set, cls, copy, del,
+    md, rd, title, exit; programs with arguments, `|`, `<`, `>`, `>>`,
+    `2>`, `%ERRORLEVEL%`; its differences from cmd are listed in
+    ARCHITECTURE.md). The GUI test opens the Terminal from the launcher,
+    types commands (a pipe and redirections writing files, `dir`, a
+    console program's colours, cursor moves and scrolling, 300 lines
+    scrolled) and compares screenshots. Left: Notepad and the common
+    file dialogs (after piece 11's controls), selecting and copying text
+    in the Terminal (the clipboard), re-wrapping lines when a buffer's
+    width changes, batch files.
 13. **File Manager, Image Viewer, Calculator.** Image decoding of BMP, PNG
     and baseline JPEG (own decoders).
     *Exit:* scripted sessions; decoders tested on the host against images

@@ -83,6 +83,14 @@ pub struct Process {
     pub hard_error_mode: AtomicU32,
     /// I/O requests of the process's threads that have not completed.
     pub io: SpinLock<Vec<Arc<crate::io::Irp>>>,
+    /// The console the process is attached to (see `wincon`).
+    pub console: SpinLock<Option<Arc<crate::wincon::Console>>>,
+    /// Its console process group: the id of the process that started the
+    /// group (CREATE_NEW_PROCESS_GROUP), its own for programs the kernel
+    /// starts.
+    pub group: AtomicU64,
+    /// The id of the process that created it (0 for the kernel).
+    pub parent: u64,
 }
 
 impl Process {
@@ -272,6 +280,17 @@ fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thr
     create(image, params, arg, run, None)
 }
 
+/// Which console a child gets (see [`spawn_child`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleChoice {
+    /// Its parent's (a new one if the parent has none).
+    Parent,
+    /// One of its own (CREATE_NEW_CONSOLE, CREATE_NO_WINDOW).
+    New,
+    /// None (DETACHED_PROCESS).
+    Detached,
+}
+
 /// Starts the Windows program at DOS path `path` for process `parent`
 /// (OpCreateUserProcess). With `inherit` the child's handle table starts
 /// as a copy of the parent's inheritable handles, at the same values.
@@ -279,13 +298,43 @@ fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thr
 /// the child gets them too, as Windows gives a console program its
 /// parent's when CreateProcess is not told others: an inherited one keeps
 /// its value, any other is copied into the child.
+/// A console program is attached to a console as `console` says (a
+/// program of another subsystem to none); with `new_group` it starts a
+/// process group of its own, else it is in its parent's.
 /// With `suspended` the child's first thread waits for NtResumeThread.
-pub fn spawn_child(parent: &Arc<Process>, path: &str, mut params: params::Params, inherit: bool, std_from: Option<[u64; 3]>, suspended: bool) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
+/// Returns the id of the console made for the child too (0 if none was).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_child(
+    parent: &Arc<Process>,
+    path: &str,
+    mut params: params::Params,
+    inherit: bool,
+    std_from: Option<[u64; 3]>,
+    suspended: bool,
+    console: ConsoleChoice,
+    new_group: bool,
+) -> Result<(Arc<Process>, Arc<Thread>, u64), NtStatus> {
     let image = image::get(path)?;
     if let Some(std) = std_from {
         params.copy_std = Some((parent.clone(), std, inherit));
     }
-    create(image, Some(params), 0, !suspended, inherit.then_some(parent))
+    params.parent = parent.pid;
+    params.group = if new_group { 0 } else { parent.group.load(Ordering::Acquire) };
+    let mut made = 0;
+    params.console = if image.subsystem != image::SUBSYSTEM_CONSOLE || console == ConsoleChoice::Detached {
+        None
+    } else {
+        match (console == ConsoleChoice::Parent).then(|| crate::wincon::of(parent)).flatten() {
+            Some(c) => Some(c),
+            None => {
+                let title = if params.window_title.is_empty() { params.image_path.clone() } else { params.window_title.clone() };
+                let c = crate::wincon::create(&title)?;
+                made = c.id;
+                Some(c)
+            }
+        }
+    };
+    create(image, Some(params), 0, !suspended, inherit.then_some(parent)).map(|(p, t)| (p, t, made))
 }
 
 /// Parameters for a program the kernel starts: its path as command line,
@@ -300,6 +349,7 @@ pub fn default_params(path: &str) -> params::Params {
         current_directory: params::utf16(if dir.is_empty() { "C:\\" } else { dir }),
         environment: params::default_environment(drive),
         show_window: 1,
+        console: Some(crate::wincon::system()),
         ..Default::default()
     }
 }
@@ -350,7 +400,16 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         teb_lock: sched::Mutex::new(()),
         hard_error_mode: AtomicU32::new(0),
         io: SpinLock::new(Vec::new()),
+        console: SpinLock::new(None),
+        group: AtomicU64::new(0),
+        parent: params.as_ref().map_or(0, |pp| pp.parent),
     });
+    // Its own group unless it joins its parent's; attached before it runs.
+    let group = params.as_ref().map_or(0, |pp| pp.group);
+    p.group.store(if group == 0 { p.pid } else { group }, Ordering::Release);
+    if let Some(c) = params.as_ref().and_then(|pp| pp.console.as_ref()) {
+        let _ = crate::wincon::attach(&p, c);
+    }
     PROCESSES.lock().push(p.clone());
     let fail = |p: &Arc<Process>, e: NtStatus| {
         PROCESSES.lock().retain(|x| !Arc::ptr_eq(x, p));
@@ -442,9 +501,10 @@ fn parent_std_handles(p: &Arc<Process>, parent: &Arc<Process>, std: [u64; 3], in
     out
 }
 
-/// Standard input, output and error handles on the system console.
+/// Standard input, output and error handles on the process's console
+/// (none if it has none).
 fn console_handles(p: &Arc<Process>) -> Result<[u64; 3], NtStatus> {
-    let console = crate::wincon::system();
+    let Some(console) = crate::wincon::of(p) else { return Ok([0; 3]) };
     let mut out = [0u64; 3];
     for (i, input) in [true, false, false].into_iter().enumerate() {
         let e = Arc::new(crate::wincon::Endpoint::new(console.clone(), input));
@@ -642,6 +702,7 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
 fn finish_process(p: &Arc<Process>, status: NtStatus) {
     crate::io::process_ending(p);
     crate::gui::wm::process_ending(p.pid);
+    crate::wincon::detach(p);
     p.aspace.teardown();
     let objects = p.handles.lock().take_all();
     drop(objects);

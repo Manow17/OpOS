@@ -295,40 +295,37 @@ pub(super) fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), Nt
     write::<u64>(iosb + 8, info)
 }
 
-/// The device a name stands for: the console (`CONIN$`, `CONOUT$`, and
-/// `CON`, which is the input side when opened only for reading) or the
-/// null device (`NUL`, opened for synchronous I/O if `synchronous`).
-fn device(name: &str, access: u32, synchronous: bool) -> Option<Object> {
-    let dev = name.strip_prefix("\\??\\").or_else(|| name.strip_prefix("\\DosDevices\\"))?;
-    let console = |input| Some(Object::Console(Arc::new(crate::wincon::Endpoint::new(crate::wincon::system(), input))));
-    // GENERIC_WRITE or FILE_WRITE_DATA / FILE_APPEND_DATA.
-    let writes = access & (0x4000_0000 | 0x2 | 0x4) != 0;
-    if dev.eq_ignore_ascii_case("CONIN$") {
-        console(true)
-    } else if dev.eq_ignore_ascii_case("CONOUT$") {
-        console(false)
-    } else if dev.eq_ignore_ascii_case("CON") {
-        console(!writes)
-    } else if dev.eq_ignore_ascii_case("NUL") {
-        Some(Object::Null(Arc::new(crate::io::FileIo::new(synchronous))))
-    } else {
-        None
+/// The device a name stands for: the caller's console (`CONIN$`,
+/// `CONOUT$`, and `CON`, which is the input side when opened only for
+/// reading), the console devices (see `wincon::open`), or the null device
+/// (`NUL`, opened for synchronous I/O if `synchronous`).
+fn device(p: &Arc<Process>, name: &str, access: u32, synchronous: bool) -> Result<Option<Object>, NtStatus> {
+    if let Some(e) = crate::wincon::open(p, name, access) {
+        return e.map(|e| Some(Object::Console(Arc::new(e))));
     }
+    let Some(dev) = name.strip_prefix("\\??\\").or_else(|| name.strip_prefix("\\DosDevices\\")) else { return Ok(None) };
+    Ok(dev.eq_ignore_ascii_case("NUL").then(|| Object::Null(Arc::new(crate::io::FileIo::new(synchronous)))))
 }
 
 /// NtWriteFile on a console handle: the bytes go to the console.
 #[allow(clippy::too_many_arguments)]
 fn console_write(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, apc_context: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
     probe_iosb(iosb)?;
-    if c.input {
+    if !matches!(c.side, crate::wincon::Side::Output(_)) {
         return Err(INVALID_HANDLE);
+    }
+    if c.access & crate::wincon::WRITE == 0 {
+        return Err(ACCESS_DENIED);
     }
     if !uaccess::range_ok(buf, len as u64) {
         return Err(ACCESS_VIOLATION);
     }
     let event = io_event(p, event)?;
+    // In pieces of up to 16 KiB (each one a write to the screen buffer).
+    let mut chunk = Vec::new();
+    chunk.try_reserve_exact(len.min(16 * 1024)).map_err(|_| INSUFFICIENT_RESOURCES)?;
+    chunk.resize(len.min(16 * 1024), 0);
     let done = Completion::start(&c.io, event, apc, apc_context, iosb)?;
-    let mut chunk = [0u8; 512];
     let mut n = 0;
     while n < len {
         if crate::proc::current_killed() {
@@ -336,7 +333,7 @@ fn console_write(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc:
         }
         let k = (len - n).min(chunk.len());
         uaccess::copy_from_user(&mut chunk[..k], buf + n as u64)?;
-        c.console.write(&chunk[..k]);
+        c.write_bytes(&chunk[..k])?;
         n += k;
     }
     let _ = done.finish(None, SUCCESS, n as u64, true);
@@ -348,7 +345,7 @@ fn console_write(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc:
 #[allow(clippy::too_many_arguments)]
 fn console_read(p: &Arc<Process>, c: &crate::wincon::Endpoint, event: u64, apc: u64, apc_context: u64, iosb: u64, buf: u64, len: usize) -> SysResult {
     probe_iosb(iosb)?;
-    if !c.input {
+    if !c.is_input() {
         return Err(INVALID_HANDLE);
     }
     if !uaccess::range_ok(buf, len as u64) {
@@ -433,7 +430,7 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     if root == 0 {
         let pipe = match crate::npfs::pipe_name(&name) {
             Some(pipe) => Some(super::pipe::open(pipe, access, options)?),
-            None => device(&name, access, options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0),
+            None => device(p, &name, access, options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0)?,
         };
         if let Some(o) = pipe {
             let h = insert_handle_with(p, o, inherit)?;

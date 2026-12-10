@@ -348,7 +348,14 @@ impl Shell {
             return;
         }
         let pid = window_pid(h);
-        let program = self.launched.iter().find(|l| l.0 == pid).map(|l| l.1.clone());
+        let mut program = self.launched.iter().find(|l| l.0 == pid).map(|l| l.1.clone());
+        // A window of a built-in program's own class belongs to it, whoever
+        // started it: the Terminal's window, for one, is a second
+        // terminal.exe's (the one kernel32 starts for the console).
+        if program.is_none() {
+            let class = window_class(h);
+            program = self.programs.iter().find(|p| p.class.as_deref() == Some(class.as_str())).map(|p| p.name.clone());
+        }
         let title = window_text(h);
         say!("opshell: window {:#x} {:?} ({})", h, title, program.as_deref().unwrap_or("not started by the shell"));
         self.windows.push(Running { hwnd: h, program, title });

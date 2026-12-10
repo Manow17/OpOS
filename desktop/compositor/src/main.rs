@@ -35,6 +35,7 @@ mod scenes;
 mod selftest;
 mod shellscene;
 mod sys;
+mod termscene;
 mod theme;
 mod themescene;
 mod windows;

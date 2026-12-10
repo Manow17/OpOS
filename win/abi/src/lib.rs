@@ -1442,6 +1442,17 @@ pub mod sys {
     /// parent's, to be copied into the child (CreateProcess without
     /// STARTF_USESTDHANDLES), not values the child inherits.
     pub const CREATE_COPY_STD_HANDLES: u32 = 4;
+    /// OpCreateUserProcess: a console of its own for a console program
+    /// (CREATE_NEW_CONSOLE, CREATE_NO_WINDOW).
+    pub const CREATE_NEW_CONSOLE: u32 = 8;
+    /// OpCreateUserProcess: no console (DETACHED_PROCESS).
+    pub const CREATE_NO_CONSOLE: u32 = 0x10;
+    /// OpCreateUserProcess: a new process group, Ctrl+C ignored
+    /// (CREATE_NEW_PROCESS_GROUP).
+    pub const CREATE_NEW_GROUP: u32 = 0x20;
+    /// OpCreateUserProcess: write the id of the console made for the child
+    /// (0 if none was) after the CLIENT_ID, as a third u64.
+    pub const CREATE_CONSOLE_ID: u32 = 0x40;
 }
 
 /// Byte offsets in the x64 TEB (0x1838 bytes; OpOS maps two pages).
@@ -1748,9 +1759,13 @@ pub mod console {
     pub const FILL_OUTPUT_CHARACTER: u32 = code(10);
     /// in: [`FillRequest`] (attribute fill). out: u32 cells written.
     pub const FILL_OUTPUT_ATTRIBUTE: u32 = code(11);
-    /// in: [`OutputRegion`] then CHAR_INFO cells. out: [`SmallRect`] written.
+    /// in: [`OutputRegion`], then the caller's CHAR_INFO cells from
+    /// `buffer_coord` on: min(region width, array width - x) columns by
+    /// min(region height, array height - y) rows (none if the coordinate
+    /// is outside the array). out: [`OutputReply`].
     pub const WRITE_OUTPUT: u32 = code(12);
-    /// in: [`OutputRegion`]. out: [`SmallRect`] read, then CHAR_INFO cells.
+    /// in: [`OutputRegion`]. out: [`OutputReply`], then the CHAR_INFO
+    /// cells of its rectangle, row after row.
     pub const READ_OUTPUT: u32 = code(13);
     /// in: [`ScrollRequest`].
     pub const SCROLL: u32 = code(14);
@@ -1761,7 +1776,7 @@ pub mod console {
     pub const FLUSH_INPUT: u32 = code(17);
     /// in: UTF-16 title.
     pub const SET_TITLE: u32 = code(18);
-    /// out: UTF-16 title.
+    /// out: u32 length of the title, then as much of it (UTF-16) as fits.
     pub const GET_TITLE: u32 = code(19);
     /// out: u32 code page. in for SET: u32 code page.
     pub const GET_INPUT_CP: u32 = code(20);
@@ -1778,6 +1793,68 @@ pub mod console {
     /// in: u32 event (CTRL_C_EVENT 0, CTRL_BREAK_EVENT 1), u64 process
     /// group (0 = every process on the console).
     pub const GENERATE_CTRL_EVENT: u32 = code(27);
+    /// in: [`CellsRequest`], then the UTF-16 characters or attributes.
+    /// out: u32 cells written.
+    pub const WRITE_OUTPUT_CELLS: u32 = code(28);
+    /// in: [`CellsRequest`]. out: the characters or attributes (u16 each).
+    pub const READ_OUTPUT_CELLS: u32 = code(29);
+    /// in: [`WindowRequest`].
+    pub const SET_WINDOW_INFO: u32 = code(30);
+    /// out: [`Coord`].
+    pub const GET_LARGEST_WINDOW_SIZE: u32 = code(31);
+    /// out: [`ScreenBufferInfoEx`].
+    pub const GET_SCREEN_BUFFER_INFO_EX: u32 = code(32);
+    /// in: [`ScreenBufferInfoEx`].
+    pub const SET_SCREEN_BUFFER_INFO_EX: u32 = code(33);
+    /// On an output handle: its screen buffer becomes the one shown.
+    pub const SET_ACTIVE_SCREEN_BUFFER: u32 = code(34);
+    /// out: the title the console started with, as GET_TITLE.
+    pub const GET_ORIGINAL_TITLE: u32 = code(35);
+    /// out: u32 number of processes attached, then their ids (u32, the
+    /// newest first) as many as fit.
+    pub const GET_PROCESS_LIST: u32 = code(36);
+    /// out: u64 window handle of the console's Terminal (0 if none).
+    pub const GET_WINDOW: u32 = code(37);
+    /// out: u64 console id (for `\Device\Console\Host\<id>`).
+    pub const GET_CONSOLE_ID: u32 = code(38);
+    /// Detaches the calling process from its console (FreeConsole).
+    pub const FREE_CONSOLE: u32 = code(39);
+    /// On a host handle. in: [`HostRequest`]. out: [`HostState`], then the
+    /// CHAR_INFO cells of the rows asked for. Resets the host's event.
+    pub const HOST_SNAPSHOT: u32 = code(40);
+    /// On a host handle. in: INPUT_RECORDs typed in the Terminal (Ctrl+C
+    /// and Ctrl+Break become control events).
+    pub const HOST_WRITE_INPUT: u32 = code(41);
+    /// On a host handle. in: [`Coord`] columns and rows the Terminal shows.
+    pub const HOST_RESIZE: u32 = code(42);
+    /// On a host handle. in: u64 the Terminal's window (GetConsoleWindow).
+    pub const HOST_SET_WINDOW: u32 = code(43);
+    /// On a host handle. in: u32 0 to send CTRL_CLOSE_EVENT to the
+    /// attached processes, 1 to end them.
+    pub const HOST_CLOSE: u32 = code(44);
+
+    // Device names (`NtCreateFile`) besides `\??\CONIN$`, `CONOUT$` and
+    // `CON`, which are the caller's console.
+
+    /// A new console for the caller, which is attached to it
+    /// (AllocConsole); the handle is its input side.
+    pub const DEVICE_ALLOC: &str = "\\Device\\Console\\Alloc";
+    /// `...\Attach\<pid>`: attaches the caller to the console of process
+    /// `pid` (AttachConsole; `parent` for ATTACH_PARENT_PROCESS); the
+    /// handle is its input side.
+    pub const DEVICE_ATTACH: &str = "\\Device\\Console\\Attach\\";
+    /// A new screen buffer of the caller's console (CreateConsoleScreenBuffer).
+    pub const DEVICE_SCREEN_BUFFER: &str = "\\Device\\Console\\ScreenBuffer";
+    /// `...\Host\<id>`: the caller becomes the host (the Terminal) of
+    /// console `id`, which must have none.
+    pub const DEVICE_HOST: &str = "\\Device\\Console\\Host\\";
+
+    /// HostState flags.
+    pub const HOST_BELL: u32 = 1;
+    pub const HOST_ALTERNATE: u32 = 2;
+    /// The console has had processes attached (once none are left, the
+    /// Terminal closes).
+    pub const HOST_HAD_PROCESSES: u32 = 4;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -1842,6 +1919,85 @@ pub mod console {
         /// CHAR_INFO fill: character and attribute.
         pub fill_char: u16,
         pub fill_attr: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct OutputReply {
+        /// 0, or the Win32 error the call fails with.
+        pub error: u32,
+        /// The rectangle of the buffer read or written (on an error, the
+        /// one the caller's region becomes).
+        pub rect: SmallRect,
+        /// Where in the caller's array the rectangle's top left is.
+        pub at: Coord,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct CellsRequest {
+        /// 0: characters, 1: attributes.
+        pub attributes: u32,
+        pub start: Coord,
+        /// READ_OUTPUT_CELLS: how many.
+        pub length: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct WindowRequest {
+        pub absolute: u32,
+        pub window: SmallRect,
+    }
+
+    /// CONSOLE_SCREEN_BUFFER_INFOEX (96 bytes).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct ScreenBufferInfoEx {
+        pub size_of: u32,
+        pub size: Coord,
+        pub cursor: Coord,
+        pub attributes: u16,
+        pub window: SmallRect,
+        pub maximum_window_size: Coord,
+        pub popup_attributes: u16,
+        pub fullscreen_supported: i32,
+        pub colors: [u32; 16],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct HostRequest {
+        /// The first row to copy, counted from the window's top (negative:
+        /// rows above it), and how many.
+        pub first_row: i16,
+        pub rows: i16,
+    }
+
+    /// What a Terminal draws: the active screen buffer's state.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct HostState {
+        /// Changes whenever anything below does.
+        pub serial: u64,
+        /// Processes attached now.
+        pub processes: u32,
+        /// HOST_BELL (since the last snapshot), HOST_ALTERNATE,
+        /// HOST_HAD_PROCESSES.
+        pub flags: u32,
+        pub size: Coord,
+        pub cursor: Coord,
+        pub window: SmallRect,
+        pub cursor_size: u32,
+        pub cursor_visible: u32,
+        pub attributes: u16,
+        /// The rows whose cells follow (the first one's buffer row).
+        pub first_row: i16,
+        pub rows: i16,
+        pub _pad: u16,
+        /// Changes with the title.
+        pub title_serial: u32,
+        pub colors: [u32; 16],
     }
 
     /// READ_CONSOLE_W control (CONSOLE_READCONSOLE_CONTROL).

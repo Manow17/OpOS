@@ -1122,32 +1122,98 @@ with it held.
 
 ### Console
 
-A kernel console object (`kernel/src/wincon.rs`; one system console for
-now; the Phase 5 Terminal app will host consoles from user mode) with a
-screen buffer of cells (character + attribute), cursor, modes, code pages,
-title and an input queue. `NtWriteFile` and `NtReadFile` work on console
-handles; everything else goes through `NtDeviceIoControlFile` with OpOS's
-own console IOCTLs (`opos_winabi::console`). Output is drawn on the
-framebuffer console and mirrored to the serial port.
+Consoles are kernel objects (`kernel/src/wincon/`): each has an input
+queue, the input mode and code pages, a title, its screen buffers and the
+ids of the processes attached to it. A handle refers to one side of a
+console: its input, one of its screen buffers, or the host side a
+Terminal uses. `NtWriteFile` and `NtReadFile` work on console handles;
+everything else goes through `NtDeviceIoControlFile` with OpOS's own
+console IOCTLs (`opos_winabi::console`). Handles come from
+`NtCreateFile` on device names: `\??\CONIN$`, `\??\CONOUT$` and
+`\??\CON` (the caller's console), `\Device\Console\Alloc` (AllocConsole),
+`\Device\Console\Attach\<pid>` or `...\parent` (AttachConsole),
+`\Device\Console\ScreenBuffer` (CreateConsoleScreenBuffer) and
+`\Device\Console\Host\<id>` (a Terminal). No new system calls.
 
-Input is a queue of INPUT_RECORDs. While the shell runs a program, a helper
-thread passes what is typed (PS/2 keyboard and serial port) to the console
-as key presses and releases; Enter is CR. (While a compositor owns the
-display, the PS/2 keyboard's keys go to the raw input queue instead; see
-"Input" under the desktop.) Records stay queued until read,
-as on Windows: ReadConsoleInput takes them, PeekConsoleInput copies them,
-and ReadConsole/ReadFile turn key presses into characters. In line mode
-they collect a line (backspace edits; ENABLE_ECHO_INPUT echoes) and return
-it as "...\r\n" once Enter ends it; what does not fit the caller's buffer
-stays for the next read, and the release of Enter stays queued (as on
-Windows). Without line mode a read returns what has been typed, waiting for
-at least one character. With ENABLE_PROCESSED_INPUT, Ctrl+C is not queued:
-pending line reads end with ERROR_OPERATION_ABORTED and every process with
-a control routine runs it in a new thread (kernel32's `CtrlRoutine` calls
-the handlers newest first; if none returns TRUE the process exits with
-STATUS_CONTROL_C_EXIT). The input handle is signaled while records are
-queued. A process whose standard handles are redirected registers its
-control routine through a `CONIN$` handle of its own.
+* **Which console.** Programs the kernel starts get the system console,
+  whose first screen buffer is also drawn on the framebuffer console and
+  mirrored to the serial port (colours from the console's table, VT
+  sequences stripped), as before Phase 5. A console program gets its
+  parent's console, or one of its own with CREATE_NEW_CONSOLE or
+  CREATE_NO_WINDOW or when the parent has none; a GUI program gets none
+  (AllocConsole makes one). Processes are attached at creation (before
+  they run), by AllocConsole and AttachConsole, and detached by
+  FreeConsole and at exit. As on Windows, AllocConsole and AttachConsole
+  fail with ERROR_ACCESS_DENIED while attached, AttachConsole to a process
+  without a console with ERROR_INVALID_HANDLE and to no process with
+  ERROR_INVALID_PARAMETER, and FreeConsole without a console succeeds
+  (`conattach`). A console of its own is 120 columns by 1000
+  rows with a 120x30 window until a Terminal sizes it.
+* **Hosting.** kernel32 starts `terminal.exe --console <id>` (detached)
+  for a new console that is to be seen (not CREATE_NO_WINDOW), as Windows
+  starts its console host; the console id comes back from the kernel
+  with the new process (`CREATE_CONSOLE_ID`). The Terminal opens the host
+  side, which is signaled whenever something it shows changes, and asks
+  for a snapshot (`HOST_SNAPSHOT`: the active buffer's size, cursor,
+  window, colour table, title serial and the cells of the rows it draws);
+  it feeds typed keys in as INPUT_RECORDs (`HOST_WRITE_INPUT`), sets the
+  window's size (`HOST_RESIZE`), and on closing sends CTRL_CLOSE_EVENT and
+  later ends what is left (`HOST_CLOSE`).
+* **Screen buffers** are `opos_console::Screen`s (`win/console`, no_std,
+  integer only, tested on the host): cells (character and attribute), the
+  cursor and its size, the window, modes, the colour table, and the VT
+  state. The rules are Windows 11's, measured with probe programs and kept
+  as C tests (`conout`, `conscroll`, `convt`, `conbufs`): legacy writes
+  (CR, LF, BS, TAB, BEL with processed output, other control characters
+  shown as code page 437's pictures, wrapping or not), fills, characters
+  and attributes written and read back, ScrollConsoleScreenBuffer with
+  clipping and fill, Read/WriteConsoleOutput with their rectangle rules,
+  sizes and windows (fewer rows drop rows from the top so that the text
+  and the cursor stay, as Windows's copy does), and with
+  ENABLE_VIRTUAL_TERMINAL_PROCESSING the VT subset programs use: SGR
+  (reported as legacy attributes; 256 and direct colours matched against
+  the PC's sixteen text-mode colours, as Windows does), cursor movement,
+  erasing, inserting and deleting, scroll margins, saved cursors, the
+  alternate screen, titles and the deferred wrap. CreateConsoleScreenBuffer
+  makes more buffers; SetConsoleActiveScreenBuffer picks the one shown;
+  when the last handle to the shown one (other than the first) closes,
+  the first is shown again.
+* **Control events.** Ctrl+C (with processed input) and Ctrl+Break, from
+  a Terminal or GenerateConsoleCtrlEvent, go to the processes attached,
+  filtered by process group (CREATE_NEW_PROCESS_GROUP). CTRL_C_EVENT
+  cannot be limited to a group: as Windows's documentation says,
+  GenerateConsoleCtrlEvent for a group then succeeds and reaches nobody
+  (not compared by a test). Each process runs kernel32's `CtrlRoutine` in a
+  new thread: unless Ctrl+C is ignored (SetConsoleCtrlHandler(NULL, TRUE),
+  inherited by children), the handlers run newest first until one returns
+  TRUE; if none does the process ends with STATUS_CONTROL_C_EXIT (`conctrl`
+  checks all of this against Windows, on a console of its own).
+
+Input is a queue of INPUT_RECORDs. On the system console, while the
+kernel shell runs a program, a helper thread passes what is typed (PS/2
+keyboard and serial port) as key presses and releases; Enter is CR.
+(While a compositor owns the display, the PS/2 keyboard's keys go to the
+raw input queue instead; see "Input" under the desktop.) In a Terminal,
+the keys typed in its window. Records stay queued until read, as on
+Windows: ReadConsoleInput takes them, PeekConsoleInput copies them, and
+ReadConsole/ReadFile turn key presses into characters. In line mode they
+collect a line (backspace edits; ENABLE_ECHO_INPUT echoes, as the line is
+read, so what is typed ahead is echoed when a program reads it) and
+return it as "...\r\n" once Enter ends it; what does not fit the
+caller's buffer stays for the next read, and the release of Enter stays
+queued (as on Windows). Without line mode a read returns what has been
+typed, waiting for at least one character. With ENABLE_PROCESSED_INPUT,
+Ctrl+C is not queued: pending line reads end with ERROR_OPERATION_ABORTED
+and CTRL_C_EVENT goes out. The input handle is signaled while records are
+queued.
+
+Where consoles deliberately differ from Windows: one Terminal process and
+window per console (no tabs, no shared host); SetConsoleScreenBufferSize
+does not re-wrap lines when the width changes (Windows joins wrapped
+lines again); the maximum window follows the Terminal's window, not a
+screen and font; no console aliases, command history, ReadConsole
+control-key masks, fonts (SetCurrentConsoleFontEx), selection modes or
+mouse input records yet.
 
 ### File objects, overlapped I/O and completion ports
 
@@ -1993,7 +2059,11 @@ rectangle, as Windows does.
 under `HKLM\SOFTWARE\OpOS\Shell\Programs`: each subkey is a program
 named after it, with `Command` (the command line, REG_SZ) and `Pinned`
 (anything but 0 pins it to the dock), plus a built-in table for OpOS's
-own desktop programs (empty until pieces 12-14). The list is read again
+own desktop programs (the Terminal, pinned, since piece 12). A built-in
+program also names the class of its windows: those windows are the
+program's whoever made them (the Terminal's window belongs to the
+`terminal.exe` that kernel32 starts for the console, not to the one the
+launcher started). The list is read again
 each time the launcher opens. Typing filters it (names that start with
 the text, then names with a word that starts with it, then names that
 contain it); Enter starts the chosen one with CreateProcess. A window
@@ -2440,6 +2510,27 @@ Windows's raw input.
   machine have host tests (`opos-winabi`); `win/tests/c/wndtopmost.c`
   compares the z-order's topmost band and RegisterHotKey's errors with
   Windows.
+* **The Terminal and opsh** (piece 12). The scene after the shell's
+  (`desktop/compositor/src/termscene.rs`) starts `opshell` again, opens
+  the launcher, types "terminal" and Enter: `terminal-start` is the
+  Terminal's window with opsh's greeting and prompt. Commands are then
+  typed into it (QMP key events, at most 16 at a time: QEMU's PS/2
+  keyboard keeps only so many scan codes waiting): a directory made on
+  the test disk, a file written by a redirection, piped through a seventh
+  program (`desktop/tests/programs/termtest.c`, put on the disk as
+  `termtest.exe` whatever toolchain built it, so the typed name is the
+  same) into another file, `type` and `dir` (`terminal-files`; the scene
+  reads the file itself and checks its text); `cls` and termtest drawing
+  colours, VT renditions, a box placed with cursor moves and text moved by
+  ScrollConsoleScreenBuffer (`terminal-colors`); 300 lines scrolled
+  through the window (`terminal-scrolled`, OPOS-METRIC `terminal_scroll`);
+  `exit` ends opsh and the Terminal closes. Each step's commands are
+  typed at once and end with `title NAME`: opsh writes its prompt and
+  then sets the console's title, the Terminal puts the title in its
+  caption once it has painted what goes with it, and the scene waits for
+  that caption. The Terminal logs OPOS-METRIC `terminal_redraw` when it
+  ends (each redraw's time from snapshot to painted, those that scrolled
+  the picture apart).
 * **Text against Windows** (piece 6). `textmetrics.c`, `textout.c` and
   `drawtext.c` load OpOS's own font files privately on both systems
   (`AddFontResourceEx` with FR_PRIVATE; the harness puts the files next
@@ -2641,6 +2732,92 @@ WebP), and decoding part of an image or a smaller version of it. gdi32's
 `LoadImage` from files is the apps' work: Windows keeps a bitmap file's
 own depth for LR_CREATEDIBSECTION, so it will take the DIB as it is
 rather than this decoder's 32-bit pixels.
+
+### Terminal and command shell (piece 12, first part, built)
+
+**The Terminal** is `terminal.exe` (`desktop/terminal`, no_std Rust over
+ntdll, kernel32, user32 and gdi32), a GUI program. `terminal --console
+ID` hosts console ID (see "Console" under the Windows layer) in an
+ordinary themed window until the last process has left the console;
+`terminal [COMMAND]` starts COMMAND (opsh by default) with
+CREATE_NEW_CONSOLE and ends, which is what the launcher and the dock run.
+Each console has a Terminal process and window of its own: no tabs, and
+one console's trouble cannot stop another's window.
+
+* **Drawing.** The cells of the console's window are drawn into an image
+  of the client area in Op Mono at 16 pixels per em (cells of 9x19, the
+  baseline 15 down; the box-drawing and block characters U+2500-U+259F
+  fill their cells so neighbours join), with 8 pixels of room around them,
+  in the console's colour table; the reverse, underscore and grid-line
+  attribute bits are drawn. Glyphs are rasterized once each. Only cells
+  that changed are drawn again; when the text moved up (output
+  scrolled), the image's rows move first and only the rows that came in
+  are drawn. The cursor is a bar at the bottom of its cell, its height the
+  console's cursor size, not blinking (screenshots must not depend on
+  time). The image goes to the window with SetDIBitsToDevice, only the
+  rectangle that changed: gdi32 copies pixel by pixel, so a whole window
+  (after a scroll or new colours) takes ~55 ms under TCG, a typed
+  character's cell ~1.4 ms in all.
+* **Updating.** The Terminal waits (MsgWaitForMultipleObjects) on its host
+  handle and its messages; when the handle is signaled it takes a
+  snapshot, at most one every 16 ms. The window's caption is the
+  console's title, set when the picture that goes with it has been
+  painted.
+* **Keys** become KEY_EVENT records: each WM_KEYDOWN with the character
+  TranslateMessage made of it and each WM_KEYUP, with the virtual key,
+  the scan code and the state of Shift, Ctrl, Alt and the locks, as
+  Windows's console makes them; the console turns Ctrl+C and Ctrl+Break
+  into control events. Alt+F4 closes the window.
+* **The wheel** shows the rows above the console's window, three a notch;
+  a key goes back to the window.
+* **Size.** Resizing the window resizes the console's window and buffer
+  width to the cells that fit; the rows kept stay. A minimized window
+  leaves the console as it was.
+* **Closing** the window sends CTRL_CLOSE_EVENT to the processes
+  attached; those still there three seconds later are ended.
+* Not done: selecting and copying text (the clipboard comes with piece
+  11), find, fonts and font sizes, colour schemes of its own, blinking,
+  bold faces, wide (East Asian) characters and characters outside the
+  Basic Multilingual Plane.
+
+**opsh** is `opsh.exe` (`desktop/opsh`, no_std Rust over kernel32), OpOS's
+own command shell, a console program. It reads lines from its console
+(the console's line editing and echo) or, when its input is a file or a
+pipe, from that; `opsh /c LINE` runs one line. A line has `%NAME%`
+replaced by the variable's value first (`%ERRORLEVEL%` and `%CD%` when
+not set, unknown names left as typed, `%%` for a `%`), then is cut into
+words (double quotes group them) and commands joined by `|`, each with
+`< file`, `> file`, `>> file`, `2> file`, `2>> file` and `2>&1`. Its own
+commands are cd, dir, type, echo, set, cls, copy, del, md, rd, title,
+help and exit; anything else is a program, started with CreateProcess
+(found in the program's directory, the current directory, `PATH`, then
+the boot programs) with its handles; opsh waits for every program of a
+pipeline and `%ERRORLEVEL%` is the last one's exit code. While a command
+runs the console's title is "opsh - COMMAND", as cmd's is; `title` sets
+the first part. Ctrl+C and Ctrl+Break end the program running, not opsh.
+
+Where opsh deliberately differs from cmd.exe:
+
+* No batch files, `if`, `for`, `goto`, `call`, `setlocal`, delayed
+  expansion, `&`, `&&`, `||`, parentheses or `^` escapes.
+* One current directory: `cd` changes the drive too (`cd X:` goes to
+  `X:\`), there are no per-drive directories and no `pushd`/`popd`.
+* `dir` lists directories first, then files, by name, with sizes only
+  (no dates, attributes, short names or free space) and a summary line.
+* `copy` copies one file or a pattern of them byte for byte (no `+`, `/a`
+  or `/b`), overwriting without asking; `del` takes files only (no
+  directories, no prompt); `rd /s` removes a tree without asking.
+* `echo` alone writes an empty line (not "ECHO is on."; there is no echo
+  off), and spaces before a redirection are not kept.
+* `set NAME` lists the variables whose names start with NAME; `set NAME=`
+  removes one; no `/a` or `/p`.
+* `exit` without a code ends opsh with the last command's code.
+* Text it writes to files and pipes, and files `type` writes to the
+  console, are UTF-8 (cmd uses the OEM code page).
+* A pipeline starts all its programs at once; its own commands run after
+  them, writing into the pipe, and read no input.
+* Its own commands give 0 or 1; a program that cannot be found gives 9009
+  ("opsh: NAME: no such program").
 
 ## Testing
 

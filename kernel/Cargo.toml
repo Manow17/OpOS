@@ -13,6 +13,7 @@ opos-winabi = { path = "../win/abi" }
 opos-rtl = { path = "../win/rtl" }
 opos-hive = { path = "../hive" }
 opos-gdi = { path = "../win/gdi" }
+opos-console = { path = "../win/console" }
 
 [[bin]]
 name = "opos-kernel"

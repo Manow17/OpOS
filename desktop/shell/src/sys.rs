@@ -109,6 +109,7 @@ unsafe extern "system" {
     pub fn FindWindowW(class: *const u16, name: *const u16) -> usize;
     pub fn GetWindowThreadProcessId(h: usize, pid: *mut u32) -> u32;
     pub fn GetWindowTextW(h: usize, buf: *mut u16, n: i32) -> i32;
+    pub fn GetClassNameW(h: usize, buf: *mut u16, n: i32) -> i32;
     pub fn IsWindow(h: usize) -> i32;
     pub fn IsIconic(h: usize) -> i32;
     pub fn TrackMouseEvent(t: *mut TrackMouse) -> i32;
@@ -244,6 +245,14 @@ pub fn window_text(h: usize) -> String {
     let mut buf = [0u16; 256];
     // SAFETY: a buffer of 256 units.
     let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..(n.max(0) as usize).min(buf.len())])
+}
+
+/// The class name of window `h`.
+pub fn window_class(h: usize) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: a buffer of 256 units.
+    let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..(n.max(0) as usize).min(buf.len())])
 }
 

@@ -63,7 +63,7 @@ fn rect4(r: [i32; 4]) -> Rect {
 impl Run<'_> {
     /// Injects key spec `spec` (`n` key events) and waits until the
     /// kernel has routed them all.
-    fn keys(&mut self, spec: &str, n: u64) {
+    pub fn keys(&mut self, spec: &str, n: u64) {
         let want = self.c.keys + n;
         say!("OPOS-INJECT {spec}");
         self.until("the keys did not come", |s| s.c.keys >= want);

@@ -1322,14 +1322,18 @@ pub fn notdef(p: &P) -> Vec<Contour> {
     vec![rect(0.0, 0.0, w, p.ch), orient(rect(t, t, w - t, p.ch - t), false)]
 }
 
-/// Every character the fonts cover.
-pub fn charset() -> Vec<char> {
+/// Every character a font covers (Op Mono also has the box-drawing
+/// characters and block elements).
+pub fn charset(mono: bool) -> Vec<char> {
     let mut v: Vec<char> = (0x20u32..0x7F).chain(0xA0..0x100).filter_map(char::from_u32).collect();
     for c in [
         0x131u32, 0x152, 0x153, 0x160, 0x161, 0x178, 0x17D, 0x17E, 0x192, 0x2C6, 0x2DC, 0x2013, 0x2014, 0x2018, 0x2019, 0x201A, 0x201C, 0x201D,
         0x201E, 0x2020, 0x2021, 0x2022, 0x2026, 0x2030, 0x2039, 0x203A, 0x2044, 0x20AC, 0x2122,
     ] {
         v.push(char::from_u32(c).unwrap());
+    }
+    if mono {
+        v.extend(crate::boxes::chars());
     }
     v
 }
@@ -1370,8 +1374,8 @@ pub fn build(p: &P) -> Vec<Glyph> {
     let mut glyphs = vec![Glyph { name: ".notdef".into(), chars: vec![], adv: nd_adv.round() as u16, body: Body::Simple(nd) }];
     let index = |glyphs: &Vec<Glyph>, name: &str| glyphs.iter().position(|g| g.name == name);
     // Simple glyphs first: designed characters, accents, the big ring.
-    for c in charset() {
-        if let Some((cs, a)) = design(c, p).or_else(|| ligatures(c, p)) {
+    for c in charset(p.mono) {
+        if let Some((cs, a)) = crate::boxes::design(c, p).or_else(|| design(c, p)).or_else(|| ligatures(c, p)) {
             let (cs, adv) = place(cs, a, p);
             glyphs.push(Glyph { name: format!("u{:04X}", c as u32), chars: vec![c as u32], adv: adv.round() as u16, body: Body::Simple(cs) });
         }

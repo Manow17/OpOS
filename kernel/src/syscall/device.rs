@@ -12,8 +12,9 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Largest request or reply buffer a device request may use.
-const MAX_IO: usize = 64 * 1024;
+/// Largest request or reply buffer a device request may use (a
+/// console's screen buffer requests move up to 256 Ki cells).
+const MAX_IO: usize = 1024 * 1024;
 
 pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, event, apc, iosb, code) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)? as u32);
@@ -32,17 +33,10 @@ pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>)
     if in_len > 0 {
         uaccess::copy_from_user(&mut data, inp)?;
     }
-    // The control routine belongs to the calling process.
-    if code == opos_winabi::console::SET_CTRL_ROUTINE {
-        let routine = data.get(..8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).ok_or(INVALID_PARAMETER)?;
-        p.ctrl_routine.store(routine, core::sync::atomic::Ordering::Release);
-        let _ = io_status(iosb, SUCCESS, 0);
-        return Ok(SUCCESS);
-    }
     let mut reply = Vec::new();
     reply.try_reserve_exact(out_len).map_err(|_| INSUFFICIENT_RESOURCES)?;
     reply.resize(out_len, 0);
-    let n = c.console.ioctl(c.input, code, &data, &mut reply)?;
+    let n = crate::wincon::ioctl(&c, p, code, &data, &mut reply)?;
     if n > 0 {
         uaccess::copy_to_user(out, &reply[..n])?;
     }

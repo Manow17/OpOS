@@ -1,5 +1,13 @@
 //! The console API, over the console's device requests
-//! (`opos_winabi::console`).
+//! (`opos_winabi::console`): modes, code pages, reading and writing,
+//! input records and control events. The screen buffer functions, titles
+//! and AllocConsole, AttachConsole and FreeConsole are in [`crate::conbuf`].
+//!
+//! The functions that take no handle reach the process's console through
+//! the handle kept in the process parameters (ConsoleHandle: the console's
+//! input side, set by the kernel for a process started with console
+//! handles, and by AllocConsole and AttachConsole), or, when that is not
+//! one, through `CONIN$` opened for the call.
 
 use crate::error::{SetLastError, fail};
 use crate::nt::{IoStatus, NtDeviceIoControlFile, params};
@@ -7,21 +15,32 @@ use opos_winabi::console as C;
 use opos_winabi::params as PP;
 
 /// Sends a console request; returns the reply length.
-fn request(h: usize, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize, i32> {
+pub(crate) fn request(h: usize, code: u32, input: &[u8], output: &mut [u8]) -> Result<usize, i32> {
     let mut iosb = IoStatus::default();
     // SAFETY: valid buffers.
     let s = unsafe { NtDeviceIoControlFile(h, 0, 0, 0, &mut iosb, code, input.as_ptr(), input.len() as u32, output.as_mut_ptr(), output.len() as u32) };
     if s < 0 { Err(s) } else { Ok(iosb.information) }
 }
 
-/// The process's console (for the calls that take no handle).
-fn console_handle() -> usize {
+/// The process's console handle (ConsoleHandle in its parameters).
+pub(crate) fn console_handle() -> usize {
     // SAFETY: a field of the process parameters.
     unsafe { (params().add(PP::CONSOLE_HANDLE) as *const usize).read() }
 }
 
+pub(crate) fn set_console_handle(h: usize) {
+    // SAFETY: a field of the process parameters.
+    unsafe { (params().add(PP::CONSOLE_HANDLE) as *mut usize).write(h) }
+}
+
+/// True for the statuses a request fails with on a handle that is not a
+/// console's (the device refuses it, or the handle is not one at all).
+fn not_console(s: i32) -> bool {
+    matches!(s as u32, 0xC000_0010 | 0xC000_0024 | 0xC000_0008)
+}
+
 /// A request that a non-console handle fails with ERROR_INVALID_HANDLE.
-fn on_console(h: usize, code: u32, input: &[u8], output: &mut [u8]) -> Option<usize> {
+pub(crate) fn on_console(h: usize, code: u32, input: &[u8], output: &mut [u8]) -> Option<usize> {
     match request(h, code, input, output) {
         Ok(n) => Some(n),
         Err(s) => {
@@ -34,6 +53,40 @@ fn on_console(h: usize, code: u32, input: &[u8], output: &mut [u8]) -> Option<us
             None
         }
     }
+}
+
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+
+/// Opens console device `name` (an NT name such as `\??\CONOUT$`) with
+/// `access`.
+pub(crate) fn open_device(name: &str, access: u32, inherit: bool) -> Result<usize, i32> {
+    let name: alloc::vec::Vec<u16> = name.encode_utf16().collect();
+    let us = crate::nt::UnicodeString::new(&name);
+    let oa = crate::nt::ObjectAttributes::new(&us, inherit);
+    let mut iosb = IoStatus::default();
+    let mut h = 0;
+    // SAFETY: valid attributes and out pointers. Share read/write,
+    // FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT.
+    let s = unsafe { crate::nt::NtCreateFile(&mut h, access | 0x0010_0000, &oa, &mut iosb, core::ptr::null(), 0, 3, 1, 0x20, 0, 0) };
+    if s < 0 { Err(s) } else { Ok(h) }
+}
+
+/// Runs `f` with a handle to the process's console: ConsoleHandle, or
+/// `CONIN$` opened for the call when that is not a console's.
+pub(crate) fn with_console<R>(mut f: impl FnMut(usize) -> Result<R, i32>) -> Result<R, i32> {
+    let h = console_handle();
+    if h != 0 {
+        match f(h) {
+            Err(s) if not_console(s) => {}
+            r => return r,
+        }
+    }
+    let h = open_device("\\??\\CONIN$", GENERIC_READ | GENERIC_WRITE, false)?;
+    let r = f(h);
+    // SAFETY: our handle.
+    unsafe { crate::nt::NtClose(h) };
+    r
 }
 
 #[unsafe(no_mangle)]
@@ -56,7 +109,7 @@ pub extern "system" fn SetConsoleMode(h: usize, mode: u32) -> i32 {
 
 fn get_cp(code: u32) -> u32 {
     let mut out = [0u8; 4];
-    match request(console_handle(), code, &[], &mut out) {
+    match with_console(|h| request(h, code, &[], &mut out)) {
         Ok(_) => u32::from_le_bytes(out),
         Err(_) => 0,
     }
@@ -73,7 +126,7 @@ pub extern "system" fn GetConsoleCP() -> u32 {
 }
 
 fn set_cp(code: u32, cp: u32) -> i32 {
-    match request(console_handle(), code, &cp.to_le_bytes(), &mut []) {
+    match with_console(|h| request(h, code, &cp.to_le_bytes(), &mut [])) {
         Ok(_) => 1,
         Err(s) => fail(s),
     }
@@ -93,8 +146,8 @@ pub extern "system" fn SetConsoleCP(cp: u32) -> i32 {
 pub unsafe extern "system" fn WriteConsoleW(h: usize, buf: *const u16, n: u32, written: *mut u32, _reserved: usize) -> i32 {
     // SAFETY: the caller's buffer of `n` characters.
     let text = unsafe { core::slice::from_raw_parts(buf, n as usize) };
-    // In pieces the kernel takes (a request is at most 64 KiB), never
-    // between the two halves of a surrogate pair.
+    // In pieces of at most 64 KiB, never between the two halves of a
+    // surrogate pair.
     let mut done = 0usize;
     loop {
         let mut end = (done + MAX_WRITE_CHARS).min(text.len());
@@ -120,9 +173,8 @@ pub unsafe extern "system" fn WriteConsoleW(h: usize, buf: *const u16, n: u32, w
     1
 }
 
-/// Characters one console write hands the kernel at most (its request
-/// limit is 64 KiB).
-const MAX_WRITE_CHARS: usize = 16 * 1024;
+/// Characters one console write hands the kernel at most.
+const MAX_WRITE_CHARS: usize = 32 * 1024;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WriteConsoleA(h: usize, buf: *const u8, n: u32, written: *mut u32, reserved: usize) -> i32 {
@@ -377,34 +429,11 @@ pub extern "system" fn SetConsoleCtrlHandler(handler: usize, add: i32) -> i32 {
     i32::from(ok)
 }
 
-/// Sends a request to the process's console, through a handle opened for
-/// it when the process has none of its own (its standard handles are
-/// redirected).
-fn to_console(code: u32, input: &[u8]) -> Result<usize, i32> {
-    if let Ok(n) = request(console_handle(), code, input, &mut []) {
-        return Ok(n);
-    }
-    let name: alloc::vec::Vec<u16> = "\\??\\CONIN$".encode_utf16().collect();
-    let us = crate::nt::UnicodeString::new(&name);
-    let oa = crate::nt::ObjectAttributes::new(&us, false);
-    let mut iosb = IoStatus::default();
-    let mut h = 0;
-    // SAFETY: valid attributes and out pointers. GENERIC_READ, share
-    // read/write, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT.
-    let s = unsafe { crate::nt::NtCreateFile(&mut h, 0x8010_0000, &oa, &mut iosb, core::ptr::null(), 0, 3, 1, 0x20, 0, 0) };
-    if s < 0 {
-        return Err(s);
-    }
-    let r = request(h, code, input, &mut []);
-    // SAFETY: our handle.
-    unsafe { crate::nt::NtClose(h) };
-    r
-}
-
-/// Registers [`CtrlRoutine`] with the console (at process start).
+/// Registers [`CtrlRoutine`] with the console (at process start, and
+/// when the process gets a console).
 pub fn init() {
     let routine = CtrlRoutine as *const () as usize as u64;
-    let _ = to_console(C::SET_CTRL_ROUTINE, &routine.to_le_bytes());
+    let _ = with_console(|h| request(h, C::SET_CTRL_ROUTINE, &routine.to_le_bytes(), &mut []));
 }
 
 #[unsafe(no_mangle)]
@@ -412,7 +441,7 @@ pub extern "system" fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32 {
     let mut input = [0u8; 12];
     input[..4].copy_from_slice(&event.to_le_bytes());
     input[4..].copy_from_slice(&u64::from(group).to_le_bytes());
-    match to_console(C::GENERATE_CTRL_EVENT, &input) {
+    match with_console(|h| request(h, C::GENERATE_CTRL_EVENT, &input, &mut [])) {
         Ok(_) => 1,
         Err(s) => fail(s),
     }
@@ -434,20 +463,6 @@ pub unsafe extern "system" fn GetConsoleScreenBufferInfo(h: usize, info: *mut C:
         }
         None => 0,
     }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn SetConsoleTitleW(title: *const u16) -> i32 {
-    let t = crate::file::wide_z(title);
-    // SAFETY: the title's units as bytes.
-    let bytes = unsafe { core::slice::from_raw_parts(t.as_ptr() as *const u8, t.len() * 2) };
-    i32::from(on_console(console_handle(), C::SET_TITLE, bytes, &mut []).is_some())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetConsoleWindow() -> usize {
-    // The system console has no window.
-    0
 }
 
 #[unsafe(no_mangle)]

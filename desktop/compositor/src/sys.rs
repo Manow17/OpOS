@@ -171,6 +171,7 @@ unsafe extern "system" {
     fn SetEvent(h: usize) -> i32;
     fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, env: usize, dir: *const u16, si: *mut u8, pi: *mut usize) -> i32;
     fn GetExitCodeProcess(h: usize, code: *mut u32) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, sa: usize, disp: u32, flags: u32, template: usize) -> usize;
 }
 
 #[link(name = "win32u", kind = "raw-dylib")]
@@ -223,6 +224,30 @@ pub fn spawn(command: &str) -> usize {
     }
     close(pi[1]);
     pi[0]
+}
+
+/// The whole of file `path` (None if it cannot be read).
+pub fn read_file(path: &str) -> Option<alloc::vec::Vec<u8>> {
+    let w = wide(path);
+    // GENERIC_READ, share read/write, OPEN_EXISTING.
+    // SAFETY: a terminated name.
+    let h = unsafe { CreateFileW(w.as_ptr(), 0x8000_0000, 3, 0, 3, 0, 0) };
+    if h == usize::MAX || h == 0 {
+        return None;
+    }
+    let mut data = alloc::vec::Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut n = 0u32;
+        // SAFETY: our handle and a buffer.
+        let ok = unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, 0) };
+        if ok == 0 || n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n as usize]);
+    }
+    close(h);
+    Some(data)
 }
 
 /// The exit code of an ended process (None while it runs).
