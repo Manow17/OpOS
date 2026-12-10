@@ -110,7 +110,7 @@ const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
 const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg"];
 /// The desktop's programs (Phase 5), packed into the initrd.
-const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad"];
+const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc"];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -148,7 +148,7 @@ fn build() -> Result<Binaries, String> {
     }
     step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
     let mut packages =
-        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad"];
+        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc"];
     for (package, _) in SYSTEM_DLLS {
         packages.extend(["--package", package]);
     }
@@ -277,6 +277,11 @@ fn test() -> Result<(), String> {
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-winabi"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("snap tiling tests failed".into());
+    }
+    step("App logic tests on the host (the Calculator's exact decimals and keys, the File Manager's sorting, names and paths, image shrinking)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-applib"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("app logic tests failed".into());
     }
 
     let bins = build()?;

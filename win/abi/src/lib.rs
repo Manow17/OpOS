@@ -16,9 +16,12 @@
 //! * [`theme`]: the dark glass theme's colours, sizes and animations.
 //! * [`snap`]: snap tiling's zones and keys, shared by user32's move loop
 //!   and the desktop shell.
+//! * [`find`]: WIN32_FIND_DATAW, filled by kernel32 and read by comdlg32
+//!   and OpOS's programs.
 
 #![no_std]
 
+pub mod find;
 pub mod frame;
 pub mod snap;
 pub mod theme;

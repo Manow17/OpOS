@@ -31,6 +31,9 @@ const BUILT_IN: &[(&str, &str, bool, &str)] = &[
     ("Task Manager", "taskmgr.exe", true, "OpOS Task Manager"),
     ("Settings", "settings.exe", true, "OpOS Settings"),
     ("Notepad", "notepad.exe", true, "Notepad"),
+    ("File Manager", "files.exe", true, "OpOS File Manager"),
+    ("Image Viewer", "viewer.exe", true, "OpOS Image Viewer"),
+    ("Calculator", "calc.exe", true, "OpOS Calculator"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

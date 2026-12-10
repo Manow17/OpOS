@@ -46,7 +46,7 @@ const SCROLL_LINES: u32 = 300;
 
 /// The QEMU key for character `c` and whether Shift goes with it (a US
 /// keyboard).
-fn qcode(c: char) -> Option<(String, bool)> {
+pub(crate) fn qcode(c: char) -> Option<(String, bool)> {
     let plain = |s: &str| Some((String::from(s), false));
     let shifted = |s: &str| Some((String::from(s), true));
     match c {
@@ -68,6 +68,9 @@ fn qcode(c: char) -> Option<(String, bool)> {
         '_' => shifted("minus"),
         '"' => shifted("apostrophe"),
         '%' => shifted("5"),
+        '+' => shifted("equal"),
+        '*' => shifted("8"),
+        '@' => shifted("2"),
         _ => None,
     }
 }

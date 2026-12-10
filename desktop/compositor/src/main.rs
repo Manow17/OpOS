@@ -32,6 +32,7 @@ mod appscene;
 mod desktop;
 mod display;
 mod notescene;
+mod filescene;
 mod pointer;
 mod scenes;
 mod selftest;

@@ -51,7 +51,7 @@ const END_TASK: &str = "End task";
 /// How far inside a message box's client area the masks stop: its
 /// caption is glass (a blur of what is under it, here the list's
 /// numbers), and its rim and corners blend with what is under them.
-const BOX_INSET: i32 = 8;
+pub(crate) const BOX_INSET: i32 = 8;
 const SETTINGS: &str = "Settings";
 /// The accent the scene chooses (the fifth, Rose).
 const ROSE: usize = 4;
@@ -86,7 +86,7 @@ impl Run<'_> {
     }
 
     /// Clicks the middle of `r` in window `title`'s client area.
-    fn click_in(&mut self, title: &str, r: [i32; 4]) {
+    pub(crate) fn click_in(&mut self, title: &str, r: [i32; 4]) {
         let Some(c) = self.win.client_of(title) else {
             self.fail(&format!("{title} has no window to click"));
             return;
@@ -182,7 +182,7 @@ impl Run<'_> {
 
 /// What of rectangle `m` is outside rectangle `hole` (at most four
 /// rectangles).
-fn minus(m: [i32; 4], hole: [i32; 4]) -> alloc::vec::Vec<[i32; 4]> {
+pub(crate) fn minus(m: [i32; 4], hole: [i32; 4]) -> alloc::vec::Vec<[i32; 4]> {
     if hole[0] >= m[2] || hole[2] <= m[0] || hole[1] >= m[3] || hole[3] <= m[1] {
         return alloc::vec![m];
     }

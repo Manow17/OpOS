@@ -541,7 +541,7 @@ tests of Phase 4 are.
     and baseline JPEG (own decoders).
     *Exit:* scripted sessions; decoders tested on the host against images
     with known pixels.
-    *(decoders done; the three apps open)* `opos-image` (`desktop/image`,
+    *(done)* `opos-image` (`desktop/image`,
     no_std) decodes BMP (every header from the 12-byte core one to V5, 1
     to 32 bits, RLE4, RLE8, bit fields, both row orders), PNG (every
     colour type and depth, PLTE, tRNS, the five filters, Adam7) over its
@@ -558,11 +558,34 @@ tests of Phase 4 are.
     3); every truncation and 144,000 mutated files give errors without a
     panic or an allocation beyond the limits (16384 pixels each way, 2^25
     in all by default). A 1920x1080 image decodes natively in 1.4-2.2 ms
-    (BMP), 22 ms (PNG) and 13 ms (JPEG 4:2:0). Left for the apps:
-    gdi32's `LoadImage` from files (user32 has no `LoadImage` or
+    (BMP), 22 ms (PNG) and 13 ms (JPEG 4:2:0). The three apps are no_std
+    Rust on `desktop/winapp`, pinned in the dock, with what they decide in
+    `opos-applib` (`desktop/applib`), tested on the host: the
+    Calculator's exact decimal arithmetic (32 significant digits, 16
+    shown; checked against 128-bit integers, long division and known
+    roots), its keys and rules, the File Manager's order, sizes, dates,
+    names and paths, and the viewer's shrinking (exact area averaging,
+    checked against a direct 2-D reference). `files.exe` browses drives
+    and folders in a sortable list (a small list view on an owner-drawn
+    list box, shared with Task Manager), opens files by a small
+    association table (images in the viewer, text in Notepad, programs
+    run), makes, renames in place, deletes (asking first) and copies, cuts
+    and pastes files through the clipboard as Windows's Explorer does
+    (CF_HDROP with "Preferred DropEffect"); `viewer.exe` shows BMP, PNG
+    and JPEG fit to the window (never enlarged) or at 100 %, steps through
+    its folder, opens files through comdlg32's Open dialog and says in a
+    message box why it cannot open a file;
+    `calc.exe` is a standard-mode calculator typed into from the keyboard,
+    with copy and paste. The GUI test opens the File Manager from the
+    launcher, browses into a folder, makes, renames and deletes folders,
+    copies and moves files (and the harness reads the disk afterwards),
+    opens a text file in Notepad and a JPEG in the viewer from it, steps
+    to the next pictures and a broken one, opens another picture through
+    the Open dialog, and types sums into the Calculator: 15 screenshots.
+    Left: gdi32's `LoadImage` from files (user32 has no `LoadImage` or
     `LoadBitmap` yet, and Windows keeps a file's own bit depth for
-    LR_CREATEDIBSECTION, which a decoder to 32 bits does not), the File
-    Manager, the Image Viewer and the Calculator, after pieces 11 and 12.
+    LR_CREATEDIBSECTION, which a decoder to 32 bits does not), drag and
+    drop between programs, file icons and thumbnails.
 14. **Settings and Task Manager.** The process list and CPU times
     (`NtQuerySystemInformation` classes, `GetProcessTimes`), ending
     programs, display and theme settings kept in the registry.

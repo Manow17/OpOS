@@ -34,7 +34,7 @@
 
 use crate::image_check::FileDisk;
 use crate::qemu;
-use opos_storage::opfs::{FormatOptions, Kind, Opfs};
+use opos_storage::opfs::{FormatOptions, Ino, Kind, Opfs};
 use opos_storage::{Part, gpt};
 use std::collections::BTreeMap;
 use std::fs;
@@ -393,7 +393,7 @@ pub fn build_program(src: &Path, name: &str, out: &Path) -> Result<Option<(Strin
 }
 
 /// Builds a GPT disk image with one OpFS partition holding `files` in
-/// `\ctests`.
+/// `\ctests` (a name with backslashes goes in folders made for it).
 pub fn make_disk(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
     let data: u64 = files.iter().map(|(_, d)| d.len() as u64).sum();
     let size = ((data * 2 + (64 << 20)) >> 20 << 20).max(128 << 20);
@@ -411,7 +411,16 @@ pub fn make_disk(path: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String>
     let root = fs.resolve("/").map_err(e)?;
     let dir = fs.create(root, "ctests", Kind::Dir).map_err(e)?;
     for (name, data) in files {
-        let ino = fs.create(dir, name, Kind::File).map_err(e)?;
+        let mut parts: Vec<&str> = name.split('\\').collect();
+        let file = parts.pop().unwrap_or_default();
+        let mut at = dir;
+        for p in parts {
+            at = match fs.lookup(at, p).map_err(e)? {
+                Some((ino, Kind::Dir)) => ino,
+                _ => fs.create(at, p, Kind::Dir).map_err(e)?,
+            };
+        }
+        let ino = fs.create(at, file, Kind::File).map_err(e)?;
         fs.write(ino, 0, data).map_err(e)?;
     }
     fs.commit().map_err(e)?;
@@ -424,8 +433,9 @@ fn clock() -> u64 {
     opos_storage::time::UNIX_EPOCH + secs * 10_000_000
 }
 
-/// Reads `\ctests\<name>` from (a copy of) the image.
-fn read_disk(image: &Path, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+/// Mounts (a copy of) the image's OpFS volume, checks it with fsck, and
+/// gives `f` the volume and `\ctests`.
+fn with_disk<T>(image: &Path, f: impl FnOnce(&mut Opfs<Part<FileDisk>>, Ino) -> Result<T, String>) -> Result<T, String> {
     let copy = image.with_extension("read.img");
     fs::copy(image, &copy).map_err(|e| format!("copying {}: {e}", image.display()))?;
     let result = (|| {
@@ -434,12 +444,22 @@ fn read_disk(image: &Path, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>
         let p = table.partitions.iter().find(|p| p.type_guid == gpt::OPFS).ok_or("no OpFS partition")?;
         let part = Part { disk, start: p.first_lba, len: p.sectors() };
         let e = |e| format!("OpFS: {e:?}");
-        let mut f = Opfs::mount(part, clock).map_err(e)?;
-        let errors = f.fsck().map_err(e)?;
+        let mut v = Opfs::mount(part, clock).map_err(e)?;
+        let errors = v.fsck().map_err(e)?;
         if !errors.is_empty() {
             return Err(format!("fsck of the test disk found: {}", errors.join("; ")));
         }
-        let dir = f.resolve("/ctests").map_err(e)?;
+        let dir = v.resolve("/ctests").map_err(e)?;
+        f(&mut v, dir)
+    })();
+    let _ = fs::remove_file(&copy);
+    result
+}
+
+/// Reads `\ctests\<name>` from (a copy of) the image.
+fn read_disk(image: &Path, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    with_disk(image, |f, dir| {
+        let e = |e| format!("OpFS: {e:?}");
         let mut out = BTreeMap::new();
         for name in names {
             if let Some((ino, Kind::File)) = f.lookup(dir, name).map_err(e)? {
@@ -450,9 +470,42 @@ fn read_disk(image: &Path, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>
             }
         }
         Ok(out)
-    })();
-    let _ = fs::remove_file(&copy);
-    result
+    })
+}
+
+/// Everything in `\ctests\<folder>` on (a copy of) the image, folders
+/// within it too: paths below it (backslashes between names), with a
+/// file's contents or None for a folder.
+pub fn read_tree(image: &Path, folder: &str) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
+    with_disk(image, |f, dir| {
+        let e = |e| format!("OpFS: {e:?}");
+        let start = match f.lookup(dir, folder).map_err(e)? {
+            Some((ino, Kind::Dir)) => ino,
+            _ => return Err(format!("no folder \\ctests\\{folder} on the test disk")),
+        };
+        let mut out = BTreeMap::new();
+        let mut todo = vec![(String::new(), start)];
+        while let Some((prefix, at)) = todo.pop() {
+            let mut cookie = 0;
+            while let Some((entry, next)) = f.readdir(at, cookie).map_err(e)? {
+                cookie = next;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                let path = if prefix.is_empty() { entry.name.clone() } else { format!("{prefix}\\{}", entry.name) };
+                if entry.kind == Kind::Dir {
+                    todo.push((path.clone(), entry.ino));
+                    out.insert(path, None);
+                } else {
+                    let size = f.stat(entry.ino).map_err(e)?.size;
+                    let mut buf = vec![0u8; size as usize];
+                    f.read(entry.ino, 0, &mut buf).map_err(e)?;
+                    out.insert(path, Some(buf));
+                }
+            }
+        }
+        Ok(out)
+    })
 }
 
 /// The first line where two outputs differ, for the report.

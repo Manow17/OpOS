@@ -216,8 +216,9 @@ pub(crate) fn shot_masked(name: &str, masks: &[[i32; 4]]) {
 /// test; with programs, the windows scene, the input scene, the text
 /// scene, the controls scene, the menus and dialogs scene, the theme scene
 /// (themescene.rs), the shell scene (shellscene.rs), the Terminal scene
-/// (termscene.rs) and the Task Manager and Settings scene (appscene.rs)
-/// after them.
+/// (termscene.rs), the Task Manager and Settings scene (appscene.rs), the
+/// Notepad scene (notescene.rs) and the File Manager, Image Viewer and
+/// Calculator scene (filescene.rs) after them.
 pub fn run_tests(programs: &str) -> u32 {
     let mut programs = programs.split_whitespace();
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
@@ -294,6 +295,10 @@ pub fn run_tests(programs: &str) -> u32 {
     if !apps.is_empty() {
         failures += crate::appscene::apps_scene(&mut d, apps);
         failures += crate::notescene::notepad_scene(&mut d, apps);
+        // The File Manager's, Image Viewer's and Calculator's scenes use
+        // the pictures beside tmtest.
+        let folder = apps.rsplit_once('\\').map_or("", |x| x.0);
+        failures += crate::filescene::files_scene(&mut d, folder);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures

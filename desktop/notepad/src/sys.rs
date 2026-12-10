@@ -41,8 +41,6 @@ unsafe extern "system" {
 
 #[link(name = "comdlg32", kind = "raw-dylib")]
 unsafe extern "system" {
-    pub fn GetOpenFileNameW(ofn: *mut Ofn) -> i32;
-    pub fn GetSaveFileNameW(ofn: *mut Ofn) -> i32;
     pub fn FindTextW(fr: *mut FindReplace) -> usize;
     pub fn ReplaceTextW(fr: *mut FindReplace) -> usize;
 }
@@ -56,33 +54,9 @@ pub struct Accel {
     pub cmd: u16,
 }
 
-/// OPENFILENAMEW.
-#[repr(C)]
-pub struct Ofn {
-    pub size: u32,
-    pub owner: usize,
-    pub instance: usize,
-    pub filter: *const u16,
-    pub custom_filter: *mut u16,
-    pub max_cust_filter: u32,
-    pub filter_index: u32,
-    pub file: *mut u16,
-    pub max_file: u32,
-    pub file_title: *mut u16,
-    pub max_file_title: u32,
-    pub initial_dir: *const u16,
-    pub title: *const u16,
-    pub flags: u32,
-    pub file_offset: u16,
-    pub file_extension: u16,
-    pub def_ext: *const u16,
-    pub cust_data: isize,
-    pub hook: Option<opos_winapp::dlg::DlgProc>,
-    pub template_name: *const u16,
-    pub reserved_ptr: usize,
-    pub reserved: u32,
-    pub flags_ex: u32,
-}
+// OPENFILENAMEW, GetOpenFileNameW, GetSaveFileNameW and the OFN_ flags:
+// winapp's, which the Image Viewer uses too.
+pub use opos_winapp::comdlg::{GetOpenFileNameW, GetSaveFileNameW, OFN_ENABLEHOOK, OFN_ENABLETEMPLATEHANDLE, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, Ofn};
 
 /// FINDREPLACEW.
 #[repr(C)]
@@ -99,15 +73,6 @@ pub struct FindReplace {
     pub hook: usize,
     pub template_name: *const u16,
 }
-
-pub const OFN_OVERWRITEPROMPT: u32 = 0x2;
-pub const OFN_HIDEREADONLY: u32 = 0x4;
-pub const OFN_NOCHANGEDIR: u32 = 0x8;
-pub const OFN_ENABLEHOOK: u32 = 0x20;
-pub const OFN_ENABLETEMPLATEHANDLE: u32 = 0x80;
-pub const OFN_PATHMUSTEXIST: u32 = 0x800;
-pub const OFN_FILEMUSTEXIST: u32 = 0x1000;
-pub const OFN_EXPLORER: u32 = 0x80000;
 
 pub const FR_DOWN: u32 = 0x1;
 pub const FR_MATCHCASE: u32 = 0x4;

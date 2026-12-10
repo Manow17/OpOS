@@ -180,3 +180,34 @@ pub fn bold_font(pixels: i32) -> usize {
     let f = unsafe { CreateFontW(-pixels, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, face.as_ptr()) };
     if f == 0 { gui_font() } else { f }
 }
+
+/// A font of the GUI font's family, `pixels` high (character height),
+/// of `weight` (400 regular, 700 bold).
+pub fn font(pixels: i32, weight: i32) -> usize {
+    let face = wide("Segoe UI");
+    // SAFETY: a terminated face name.
+    let f = unsafe { CreateFontW(-pixels, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 0, 0, face.as_ptr()) };
+    if f == 0 { gui_font() } else { f }
+}
+
+impl Dc {
+    /// How wide `text` is in the selected font.
+    pub fn text_width(&self, text: &str) -> i32 {
+        let t: Vec<u16> = text.encode_utf16().collect();
+        let mut size = [0i32; 2];
+        // SAFETY: the text and the out size live through the call.
+        unsafe { GetTextExtentPoint32W(self.0, t.as_ptr(), t.len() as i32, &mut size) };
+        size[0]
+    }
+}
+
+impl Dc {
+    /// A polygon filled with `fill` and outlined one pixel wide in
+    /// `outline`.
+    pub fn polygon_framed(&self, pts: &[[i32; 2]], fill: u32, outline: u32) {
+        // SAFETY: the points live through the call.
+        self.shape(Some(fill), Some((outline, 1)), || unsafe {
+            Polygon(self.0, pts.as_ptr(), pts.len() as i32);
+        });
+    }
+}

@@ -48,7 +48,7 @@ const STEADY: u32 = 0xFFFF_FFFF;
 
 impl Run<'_> {
     /// A key with Ctrl held (`shift`: and Shift).
-    fn ctrl(&mut self, key: &str, shift: bool) {
+    pub(crate) fn ctrl(&mut self, key: &str, shift: bool) {
         if shift {
             self.keys(&format!("key:ctrl:down key:shift:down key:{key} key:shift:up key:ctrl:up"), 6);
         } else {
@@ -58,7 +58,7 @@ impl Run<'_> {
 
     /// Frames until a window titled `title` shows, then until the scene
     /// is quiet.
-    fn shows(&mut self, title: &str, what: &str) -> bool {
+    pub(crate) fn shows(&mut self, title: &str, what: &str) -> bool {
         let ok = self.until(what, |s| s.win.shown(title));
         self.settle();
         ok

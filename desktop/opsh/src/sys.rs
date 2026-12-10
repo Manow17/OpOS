@@ -5,6 +5,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use opos_winabi::find::FindDataW;
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -40,8 +41,8 @@ unsafe extern "system" {
     fn SetCurrentDirectoryW(path: *const u16) -> i32;
     fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, part: usize) -> u32;
     fn GetFileAttributesW(name: *const u16) -> u32;
-    fn FindFirstFileW(pattern: *const u16, data: *mut u8) -> usize;
-    fn FindNextFileW(h: usize, data: *mut u8) -> i32;
+    fn FindFirstFileW(pattern: *const u16, data: *mut FindDataW) -> usize;
+    fn FindNextFileW(h: usize, data: *mut FindDataW) -> i32;
     fn FindClose(h: usize) -> i32;
     fn DeleteFileW(name: *const u16) -> i32;
     fn CreateDirectoryW(name: *const u16, sa: usize) -> i32;
@@ -386,22 +387,20 @@ pub struct Entry {
 /// error if there are none.
 pub fn find(pattern: &str) -> Result<Vec<Entry>, u32> {
     let n = wide(pattern);
-    let mut data = [0u8; 592]; // WIN32_FIND_DATAW
+    let mut data = FindDataW::ZERO;
     // SAFETY: a terminated pattern and a WIN32_FIND_DATAW.
-    let h = unsafe { FindFirstFileW(n.as_ptr(), data.as_mut_ptr()) };
+    let h = unsafe { FindFirstFileW(n.as_ptr(), &mut data) };
     if h == INVALID_HANDLE {
         return Err(last_error());
     }
     let mut out = Vec::new();
     loop {
-        let u32_at = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-        let name: Vec<u16> = data[44..564].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
-        let name = String::from_utf16_lossy(&name);
+        let name = String::from_utf16_lossy(data.name());
         if name != "." && name != ".." {
-            out.push(Entry { name, attributes: u32_at(0), size: u64::from(u32_at(28)) << 32 | u64::from(u32_at(32)) });
+            out.push(Entry { name, attributes: data.attributes, size: data.size() });
         }
         // SAFETY: our find handle and a WIN32_FIND_DATAW.
-        if unsafe { FindNextFileW(h, data.as_mut_ptr()) } == 0 {
+        if unsafe { FindNextFileW(h, &mut data) } == 0 {
             break;
         }
     }

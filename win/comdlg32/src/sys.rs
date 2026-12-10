@@ -92,21 +92,8 @@ pub struct Rect {
 }
 
 /// WIN32_FIND_DATAW (its FILETIMEs are pairs of DWORDs: 4-aligned, so
-/// the name starts at byte 44).
-#[repr(C)]
-pub struct FindData {
-    pub attributes: u32,
-    pub created: [u32; 2],
-    pub accessed: [u32; 2],
-    pub written: [u32; 2],
-    pub size_high: u32,
-    pub size_low: u32,
-    pub reserved: [u32; 2],
-    pub name: [u16; 260],
-    pub alternate: [u16; 14],
-}
-
-const _: () = assert!(core::mem::offset_of!(FindData, name) == 44 && size_of::<FindData>() == 592);
+/// the name starts at byte 44; the declaration checks its layout).
+pub use opos_winabi::find::FindDataW as FindData;
 
 /// DRAWITEMSTRUCT.
 #[repr(C)]

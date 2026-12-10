@@ -139,3 +139,56 @@ pub fn paint(h: usize, f: impl FnOnce(crate::gdi::Dc, [i32; 4])) {
     // SAFETY: the PAINTSTRUCT BeginPaint filled.
     unsafe { EndPaint(h, &ps) };
 }
+
+/// Runs the message loop until WM_QUIT, with accelerator table `accel`
+/// for window `h` (its WM_COMMANDs go to `h`); keys of messages `skip`
+/// says yes to are not taken as accelerators (keys typed into an edit
+/// box). Returns WM_QUIT's code.
+pub fn run_loop_accel(h: usize, accel: usize, skip: impl Fn(&Msg) -> bool) -> u32 {
+    let mut msg = Msg::default();
+    // SAFETY: a MSG.
+    while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+        // SAFETY: the message just taken.
+        unsafe {
+            if accel != 0 && !skip(&msg) && TranslateAcceleratorW(h, accel, &msg) != 0 {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    msg.wparam as u32
+}
+
+/// An accelerator table of `(flags, key, command)` (FVIRTKEY added).
+pub fn accelerators(keys: &[(u8, u16, u16)]) -> usize {
+    let v: alloc::vec::Vec<Accel> = keys.iter().map(|&(f, k, c)| Accel { virt: f | FVIRTKEY, key: k, cmd: c }).collect();
+    // SAFETY: the table lives through the call.
+    unsafe { CreateAcceleratorTableW(v.as_ptr(), v.len() as i32) }
+}
+
+/// A menu bar of popups: each a title and its items (`(text, command)`,
+/// command 0 a separator); 0 on failure.
+pub fn menu_bar(popups: &[(&str, &[(&str, usize)])]) -> usize {
+    // SAFETY: plain calls with terminated strings.
+    unsafe {
+        let bar = CreateMenu();
+        if bar == 0 {
+            return 0;
+        }
+        for (title, items) in popups {
+            let p = CreatePopupMenu();
+            for &(text, id) in items.iter() {
+                if id == 0 {
+                    AppendMenuW(p, MF_SEPARATOR, 0, core::ptr::null());
+                } else {
+                    let t = wide(text);
+                    AppendMenuW(p, MF_STRING, id, t.as_ptr());
+                }
+            }
+            let t = wide(title);
+            AppendMenuW(bar, MF_POPUP, p, t.as_ptr());
+        }
+        bar
+    }
+}

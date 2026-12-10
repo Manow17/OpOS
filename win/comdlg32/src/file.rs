@@ -405,20 +405,18 @@ fn list(folder: &[u16], pats: &[Vec<u16>], hidden: bool) -> Vec<Entry> {
     let mut dirs = Vec::new();
     let mut files = Vec::new();
     let spec = z(&join(folder, &[u16::from(b'*')]));
-    // SAFETY: a zeroed WIN32_FIND_DATAW is valid.
-    let mut fd: FindData = unsafe { core::mem::zeroed() };
+    let mut fd = FindData::ZERO;
     // SAFETY: a NUL-terminated pattern and an out buffer.
     let h = unsafe { FindFirstFileW(spec.as_ptr(), &mut fd) };
     if h != INVALID_HANDLE_VALUE {
         loop {
-            let n = fd.name.iter().position(|c| *c == 0).unwrap_or(260);
-            let name = fd.name[..n].to_vec();
+            let name = fd.name().to_vec();
             let skip = name == [DOT] || name == [DOT, DOT] || (!hidden && fd.attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0);
             if !skip {
                 if fd.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
                     dirs.push(Entry { name, dir: true, size: 0 });
                 } else if pats.is_empty() || pats.iter().any(|p| matches(&name, p)) {
-                    files.push(Entry { name, dir: false, size: (u64::from(fd.size_high) << 32) | u64::from(fd.size_low) });
+                    files.push(Entry { name, dir: false, size: fd.size() });
                 }
             }
             // SAFETY: the search handle and buffer.

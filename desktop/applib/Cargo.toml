@@ -1,0 +1,11 @@
+[package]
+name = "opos-applib"
+description = "What the File Manager, the Image Viewer and the Calculator compute apart from the system: exact decimal arithmetic and the Calculator's keys, file lists, image shrinking (no_std, tested on the host)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+doctest = false

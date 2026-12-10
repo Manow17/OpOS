@@ -150,7 +150,11 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     // So is the Task Manager scene's, as tmtest.exe (the name typed in
     // Task Manager's list).
     let tm = ctests::build_program(&src, "tmtest", &out.join("programs"))?.map(|(_, data)| (String::from("tmtest.exe"), data));
+    // The File Manager and Image Viewer scenes' pictures, in
+    // \ctests\pictures.
+    let pictures = read_pictures()?;
     let mut disks = Vec::new();
+    let mut disk_image = None;
     let programs = match (&program, &input, &text, &theme, &snap, &ctl, &term, &dlg, &tm) {
         (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te), Some(dl), Some(tm)) => {
             Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone(), sn.0.clone(), c.0.clone(), te.0.clone(), dl.0.clone(), tm.0.clone()])
@@ -159,8 +163,11 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     };
     if let (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te), Some(dl), Some(tm)) = (&program, &input, &text, &theme, &snap, &ctl, &term, &dlg, &tm) {
         let image = dir.join(format!("gui{tag}-nvme.img"));
-        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone(), te.clone(), dl.clone(), tm.clone()])?;
-        disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
+        let mut files = vec![p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone(), te.clone(), dl.clone(), tm.clone()];
+        files.extend(pictures.iter().map(|(n, d)| (format!("pictures\\{n}"), d.clone())));
+        ctests::make_disk(&image, &files)?;
+        disks.push(qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme });
+        disk_image = Some(image);
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
     }
@@ -179,8 +186,21 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     })?;
     cmd.args(qemu::usb_args_on(display));
     let mut s = Session::start(cmd, None, false)?;
-    let outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), display);
+    let mut outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), display);
+    // OpOS shuts down (writing its volumes out) before the File Manager's
+    // work is read from the disk.
+    if outcome.is_ok() && disk_image.is_some() {
+        let down = s.send_serial("reboot\n").is_ok() && s.wait_exit(Duration::from_secs(30)).is_some();
+        if !down {
+            outcome = Err("OpOS did not shut down after the desktop's test".into());
+        }
+    }
     let (lines, stderr) = s.finish();
+    if let (Ok(_), Some(image)) = (&outcome, &disk_image) {
+        if let Err(e) = check_pictures(image, &pictures) {
+            outcome = Err(e);
+        }
+    }
     let log = dir.join(format!("gui{tag}-serial.log"));
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
     let summary = outcome.map_err(|e| {
@@ -415,6 +435,63 @@ const APP_SCENES: &[&str] = &[
     "notepad-create",
 ];
 
+/// The File Manager, Image Viewer and Calculator scene's screenshots
+/// (after Notepad's).
+const FILE_SCENES: &[&str] = &[
+    "files-drives",
+    "files-pictures",
+    "files-new-folder",
+    "files-renamed",
+    "files-pasted",
+    "files-notepad",
+    "files-delete",
+    "viewer-fit",
+    "viewer-actual",
+    "viewer-next",
+    "viewer-error",
+    "viewer-alpha",
+    "viewer-open",
+    "calc-result",
+    "calc-functions",
+];
+
+/// The pictures of `desktop/tests/pictures` (see
+/// tools/gen_app_images.py): names and contents.
+fn read_pictures() -> Result<Vec<(String, Vec<u8>)>, String> {
+    let dir = crate::root().join("desktop/tests/pictures");
+    let mut out = Vec::new();
+    for name in ["badge.png", "canyon.jpg", "mosaic.bmp", "notes.txt", "torn.png"] {
+        out.push((name.to_string(), crate::read(&dir.join(name))?));
+    }
+    Ok(out)
+}
+
+/// Checks what the File Manager scene left in `\ctests\pictures` on the
+/// disk, read after OpOS shut down: the folder made and renamed
+/// (Holiday) with a copy of badge.png and notes.txt moved into it, the
+/// folder deleted (Old) gone, the other pictures as they were.
+fn check_pictures(image: &Path, pictures: &[(String, Vec<u8>)]) -> Result<(), String> {
+    let got = ctests::read_tree(image, "pictures")?;
+    let original = |n: &str| pictures.iter().find(|p| p.0 == n).map(|p| p.1.clone());
+    let mut want: std::collections::BTreeMap<String, Option<Vec<u8>>> = std::collections::BTreeMap::new();
+    for n in ["badge.png", "canyon.jpg", "mosaic.bmp", "torn.png"] {
+        want.insert(n.into(), original(n));
+    }
+    want.insert("Holiday".into(), None);
+    want.insert("Holiday\\badge.png".into(), original("badge.png"));
+    want.insert("Holiday\\notes.txt".into(), original("notes.txt"));
+    if got == want {
+        return Ok(());
+    }
+    let describe = |m: &std::collections::BTreeMap<String, Option<Vec<u8>>>| {
+        m.iter().map(|(k, v)| match v {
+            Some(d) => format!("{k} ({} bytes)", d.len()),
+            None => format!("{k}\\"),
+        }).collect::<Vec<_>>().join(", ")
+    };
+    Err(format!("after the File Manager scene \\ctests\\pictures holds {}; expected {}", describe(&got), describe(&want)))
+}
+
 /// The grey the harness paints masked rectangles with.
 const MASK: [u8; 3] = [0x80, 0x80, 0x80];
 
@@ -470,6 +547,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             scenes.extend(SHELL_SCENES);
             scenes.extend(TERMINAL_SCENES);
             scenes.extend(APP_SCENES);
+            scenes.extend(FILE_SCENES);
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -592,6 +670,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         if let Err(e) = check_apps(&s.lines) {
             failures.push(e);
         }
+        if let Err(e) = check_files(&s.lines) {
+            failures.push(e);
+        }
     }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);
     if let (Some(a), Some(b)) = (get("damage"), get("damage-full")) {
@@ -664,6 +745,58 @@ fn check_apps(lines: &[String]) -> Result<(), String> {
     let want = ["Lagoon, accent 4c8dff, animations on", "Lagoon, accent d84f7a, animations on", "Lagoon, accent d84f7a, animations off", "Dusk, accent 4c8dff, animations on"];
     if got != want {
         return Err(format!("Settings applied {got:?}, expected {want:?}"));
+    }
+    Ok(())
+}
+
+/// Checks what the File Manager, Image Viewer and Calculator logged in
+/// their scene, in order: the folders made, renamed and deleted (asked
+/// first), the files pasted, the pictures shown and the one refused, the
+/// sums and the copy and paste.
+fn check_files(lines: &[String]) -> Result<(), String> {
+    let pick = |prefix: &str| -> Vec<String> { lines.iter().filter_map(|l| l.split_once(prefix).map(|x| x.1.trim().to_string())).collect() };
+    // Paths on the test disk: its letter, from the first folder shown.
+    let files = pick("files: ");
+    let root = files.iter().find_map(|l| l.strip_prefix("showing ")?.split_once("\\ctests").map(|x| x.0.to_string()));
+    let Some(root) = root else { return Err(format!("the File Manager did not show \\ctests: {files:?}")) };
+    let pics = format!("{root}\\ctests\\pictures");
+    let want_files = [
+        format!("made folder {pics}\\New folder"),
+        format!("renamed {pics}\\New folder to {pics}\\Trips (new folder)"),
+        format!("renamed {pics}\\Trips to {pics}\\Holiday"),
+        format!("copied {pics}\\badge.png to the clipboard"),
+        format!("pasted {pics}\\badge.png to {pics}\\Holiday\\badge.png"),
+        format!("cut {pics}\\notes.txt to the clipboard"),
+        format!("moved {pics}\\notes.txt to {pics}\\Holiday\\notes.txt"),
+        format!("open {pics}\\Holiday\\notes.txt with notepad.exe {pics}\\Holiday\\notes.txt"),
+        format!("made folder {pics}\\New folder"),
+        format!("renamed {pics}\\New folder to {pics}\\Old (new folder)"),
+        "delete Old? yes".to_string(),
+        format!("deleted {pics}\\Old"),
+        format!("open {pics}\\canyon.jpg with viewer.exe {pics}\\canyon.jpg"),
+    ];
+    let got_files: Vec<&String> = files.iter().filter(|l| !l.starts_with("showing ")).collect();
+    if got_files.iter().map(|s| s.as_str()).ne(want_files.iter().map(|s| s.as_str())) {
+        return Err(format!("the File Manager logged {got_files:?}, expected {want_files:?}"));
+    }
+    let viewer = pick("viewer: ");
+    let open_chose = format!("Open chose {pics}\\mosaic.bmp");
+    let want_viewer = [
+        "showing canyon.jpg 960x640 (2 of 4)",
+        "actual size canyon.jpg",
+        "showing mosaic.bmp 240x160 (3 of 4)",
+        "cannot open torn.png: the file is cut short",
+        "showing badge.png 200x200 (1 of 4)",
+        open_chose.as_str(),
+        "showing mosaic.bmp 240x160 (3 of 4)",
+    ];
+    if viewer.iter().map(|s| s.as_str()).ne(want_viewer) {
+        return Err(format!("the Image Viewer logged {viewer:?}, expected {want_viewer:?}"));
+    }
+    let calc = pick("calc: ");
+    let want_calc = ["ready", "0.3 * 3 = 0.9", "sqr(sqrt(2)) = 2", "copied 2", "pasted 2"];
+    if calc.iter().map(|s| s.as_str()).ne(want_calc) {
+        return Err(format!("the Calculator logged {calc:?}, expected {want_calc:?}"));
     }
     Ok(())
 }

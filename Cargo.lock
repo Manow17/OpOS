@@ -13,6 +13,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-applib"
+version = "0.1.0"
+
+[[package]]
 name = "opos-boot"
 version = "0.1.0"
 dependencies = [
@@ -22,6 +26,18 @@ dependencies = [
 [[package]]
 name = "opos-bootinfo"
 version = "0.1.0"
+
+[[package]]
+name = "opos-calc"
+version = "0.1.0"
+dependencies = [
+ "opos-applib",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gfx",
+ "opos-winabi",
+ "opos-winapp",
+]
 
 [[package]]
 name = "opos-comdlg32"
@@ -66,6 +82,17 @@ name = "opos-dllrt"
 version = "0.1.0"
 dependencies = [
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-files"
+version = "0.1.0"
+dependencies = [
+ "opos-applib",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-winabi",
+ "opos-winapp",
 ]
 
 [[package]]
@@ -165,6 +192,7 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
+ "opos-winabi",
 ]
 
 [[package]]
@@ -279,6 +307,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-viewer"
+version = "0.1.0"
+dependencies = [
+ "opos-applib",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gfx",
+ "opos-image",
+ "opos-winabi",
+ "opos-winapp",
+]
+
+[[package]]
 name = "opos-win32u"
 version = "0.1.0"
 dependencies = [
@@ -295,6 +336,7 @@ version = "0.1.0"
 name = "opos-winapp"
 version = "0.1.0"
 dependencies = [
+ "opos-gfx",
  "opos-winabi",
 ]
 

@@ -29,6 +29,7 @@ use opos_dllmem as _;
 use opos_dllrt as _;
 use opos_winapp::app::{self, State};
 use opos_winapp::gdi::{self, Dc, Offscreen, mix};
+use opos_winapp::listview::{self, Column};
 use opos_winapp::say;
 use opos_winapp::sys::*;
 use procs::{Proc, Sampler};
@@ -66,8 +67,19 @@ const TEXT: u32 = 0x1B1F26;
 const TEXT_DIM: u32 = 0x5F6875;
 const LINE: u32 = 0xD8DCE2;
 const GRID: u32 = 0xEEF0F3;
-const HEADER: u32 = 0xF3F4F6;
 const WINDOW: u32 = 0xFFFFFF;
+
+/// The list's columns (the layout's, which the compositor's test reads
+/// too).
+const COLS: [Column; 5] = {
+    let mut out = [Column { title: "", width: 0, right: false }; 5];
+    let mut i = 0;
+    while i < 5 {
+        out[i] = Column { title: COLUMNS[i].0, width: COLUMNS[i].1, right: COLUMNS[i].2 };
+        i += 1;
+    }
+    out
+};
 const MEMORY_COLOUR: u32 = 0x8E5FD8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,18 +222,10 @@ impl TaskManager {
     /// process's row, redrawn; and the status line.
     fn sync_list(&mut self) {
         let list = self.list;
+        listview::set_count(list, self.rows.len());
         // SAFETY: plain messages to our own list box (none of them sends
         // anything back to this window).
         unsafe {
-            let mut n = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
-            while n < self.rows.len() {
-                SendMessageW(list, LB_ADDSTRING, 0, 0);
-                n += 1;
-            }
-            while n > self.rows.len() {
-                n -= 1;
-                SendMessageW(list, LB_DELETESTRING, n, 0);
-            }
             let sel = self.selected.and_then(|pid| self.rows.iter().position(|p| p.pid == pid));
             SendMessageW(list, LB_SETCURSEL, sel.map_or(usize::MAX, |i| i), 0);
             InvalidateRect(list, core::ptr::null(), 0);
@@ -264,27 +268,7 @@ impl TaskManager {
         self.graph(d, l.memory_graph, "Memory", &mem, &self.memory, MEMORY_COLOUR);
         // The headings.
         let hr = l.header;
-        d.fill(hr, HEADER);
-        d.frame(hr, LINE);
-        d.font(gdi::gui_font());
-        for (i, (x0, x1)) in Layout::columns(hr[2] - hr[0]).into_iter().enumerate() {
-            let (name, _, right) = COLUMNS[i];
-            let r = [hr[0] + x0 + 6, hr[1], hr[0] + x1 - 6, hr[3]];
-            let sorted = self.sort.column == i;
-            d.text(name, r, if sorted { TEXT } else { TEXT_DIM }, if right { DT_RIGHT } else { DT_LEFT });
-            if i > 0 {
-                d.fill([hr[0] + x0, hr[1] + 5, hr[0] + x0 + 1, hr[3] - 5], LINE);
-            }
-            if sorted {
-                // A small triangle: pointing up for ascending, down for
-                // descending; left of a number's heading, right of the
-                // name's.
-                let cx = if right { r[0] + 4 } else { r[2] - 4 };
-                let cy = (hr[1] + hr[3]) / 2;
-                let pts = if self.sort.descending { [[cx - 4, cy - 2], [cx + 5, cy - 2], [cx, cy + 3]] } else { [[cx - 4, cy + 3], [cx + 5, cy + 3], [cx, cy - 2]] };
-                d.polygon(&pts, TEXT_DIM);
-            }
-        }
+        listview::headings(d, hr, &COLS, &Layout::columns(hr[2] - hr[0]), (self.sort.column, self.sort.descending));
         d.font(old);
     }
 
@@ -342,13 +326,9 @@ impl TaskManager {
         // less its border on the left.
         let l = self.layout();
         let outer = l.list[2] - l.list[0];
-        let (inner, _) = app::client_size(self.list);
-        let bar = if self.scrolls() { layout::SCROLL } else { 0 };
-        let border = ((outer - inner - bar) / 2).max(0);
-        for (i, (x0, x1)) in Layout::columns(outer).into_iter().enumerate() {
-            let cr = [r[0] + x0 - border + 6, r[1], r[0] + x1 - border - 6, r[3]];
-            d.text(&cells[i], cr, colour, if COLUMNS[i].2 { DT_RIGHT } else { DT_LEFT });
-        }
+        let border = listview::border(self.list, outer, self.scrolls());
+        let texts: Vec<&str> = cells.iter().map(String::as_str).collect();
+        listview::cells(d, r, &COLS, &Layout::columns(outer), border, &texts, colour, 0);
         if di.state & ODS_FOCUS != 0 && !selected {
             d.frame(r, self.accent);
         }

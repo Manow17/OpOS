@@ -851,37 +851,12 @@ pub extern "system" fn RemoveDirectoryA(name: *const u8) -> i32 {
 
 // ---------------------------------------------------- directory search ----
 
-/// FILETIME: two 32-bit halves, so 4-byte aligned (a u64 field would move
-/// everything after it in the structures below).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct FileTime {
-    low: u32,
-    high: u32,
-}
-
-impl FileTime {
-    fn of(t: u64) -> FileTime {
-        FileTime { low: t as u32, high: (t >> 32) as u32 }
-    }
-}
+// FILETIME (two 32-bit halves, so 4-byte aligned: a u64 field would move
+// everything after it) and WIN32_FIND_DATAW are opos_winabi's, which
+// comdlg32 and the programs read.
+use opos_winabi::find::{FileTime, FindDataW};
 
 const _: () = assert!(size_of::<FindDataW>() == 592 && size_of::<FindDataA>() == 320);
-
-/// WIN32_FIND_DATAW (592 bytes).
-#[repr(C)]
-pub struct FindDataW {
-    attributes: u32,
-    creation: FileTime,
-    access: FileTime,
-    write: FileTime,
-    size_high: u32,
-    size_low: u32,
-    reserved0: u32,
-    reserved1: u32,
-    name: [u16; 260],
-    alternate: [u16; 14],
-}
 
 /// WIN32_FIND_DATAA (320 bytes).
 #[repr(C)]

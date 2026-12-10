@@ -55,7 +55,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::SURFACE_DAMAGE => surface_damage(f, p),
         abi::GET_DC_INFO => get_dc_info(f, p),
         abi::UPDATE => update(f),
-        abi::ACTIVATION => activation(f),
+        abi::ACTIVATION => activation(f, p),
         abi::INPUT => input_call(f),
         abi::SEND_INPUT => send_input(f),
         abi::FRAME_STATE => frame_state(f, p),
@@ -805,7 +805,7 @@ fn update(f: &InterruptFrame) -> SysResult {
 }
 
 /// NtUserActivation(op, hwnd, out*).
-fn activation(f: &InterruptFrame) -> SysResult {
+fn activation(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (op, h, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?);
     let me = tid();
     let v: u64 = {
@@ -821,11 +821,16 @@ fn activation(f: &InterruptFrame) -> SysResult {
                 let old = m.thread_ui(me).active;
                 m.set_thread_ui(me, |t| t.active = target);
                 // The foreground follows if this thread has it, nobody
-                // has, or this thread got the last input (Windows's
-                // rule for SetForegroundWindow: the desktop shell opens
-                // its launcher after the Win key this way).
+                // has, this thread got the last input, or the foreground
+                // process started this one (Windows's rules for
+                // SetForegroundWindow: the desktop shell opens its
+                // launcher after the Win key this way, and a program
+                // another starts, as the File Manager starts the Image
+                // Viewer, comes to the front).
                 let was = m.fg_thread;
-                if was == me || was == 0 || (target != 0 && m.input_thread == me) {
+                let fg_pid = if m.foreground == 0 { None } else { m.window(u64::from(m.foreground)).ok().map(|w| w.pid) };
+                let started_by_fg = target != 0 && p.parent != 0 && fg_pid == Some(p.parent);
+                if was == me || was == 0 || (target != 0 && m.input_thread == me) || started_by_fg {
                     if was != 0 && was != me {
                         event(was, abi::EV_DEACTIVATE, 0, me);
                     }

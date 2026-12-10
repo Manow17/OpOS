@@ -2044,7 +2044,11 @@ button, a hot key) may take the foreground with SetForegroundWindow or
 SetActiveWindow on its own window, as Windows lets the process that
 received the last input event: the shell's launcher takes the keyboard
 after the Win key, and the dock's click restores and activates another
-program's window.
+program's window. Since piece 13 a process started by the foreground
+process may take it too (another of Windows's documented conditions):
+the Image Viewer the File Manager starts comes to the front with the
+keyboard, as on Windows. The foreground's process is that of the
+foreground window, the starter the process's parent.
 
 **Snapping.** The rectangles are what is seen of the window (its frame's
 border included, its invisible sizing area added back by
@@ -2072,7 +2076,8 @@ under `HKLM\SOFTWARE\OpOS\Shell\Programs`: each subkey is a program
 named after it, with `Command` (the command line, REG_SZ) and `Pinned`
 (anything but 0 pins it to the dock), plus a built-in table for OpOS's
 own desktop programs (the Terminal since piece 12, Task Manager and
-Settings since piece 14, all pinned). A built-in
+Settings since piece 14, the File Manager, the Image Viewer and the
+Calculator since piece 13, all pinned). A built-in
 program also names the class of its windows: those windows are the
 program's whoever made them (the Terminal's window belongs to the
 `terminal.exe` that kernel32 starts for the console, not to the one the
@@ -2417,7 +2422,14 @@ Windows's raw input.
   (`mask=x0,y0,x1,y1,...`, from the programs' own layout files, which it
   includes with `#[path]`), and the harness paints them one grey before
   it compares the screenshot or writes the reference, so the rest of the
-  window is still compared exactly.
+  window is still compared exactly. The File Manager's dates (piece 13)
+  are masked the same way, and so is all of a window over them but its
+  client area's inside: glass captions blur what is under them.
+* **The disk afterwards** (piece 13). After the File Manager's scene
+  OpOS shuts down (`reboot`, which writes its volumes out) and the
+  harness reads the test disk's OpFS volume (fsck first): the folders the
+  scene made, renamed and deleted and the files it copied and moved must
+  be there, or gone, with the right contents.
 * **Both display back ends** (piece 15). The screenshot scenes run twice:
   on QEMU's standard VGA (the firmware's framebuffer) and on
   `virtio-gpu-pci` alone (OpOS's virtio-gpu driver, with the USB devices
@@ -3111,6 +3123,153 @@ no per-process disk or network columns, no "more details" tree of apps
 and background processes; End task asks before every process
 (Windows 11's asks only in some cases, such as a system process or a
 process tree).
+
+### File Manager, Image Viewer and Calculator (piece 13, second part, built)
+
+Three more desktop programs, no_std Rust on `desktop/winapp` like Task
+Manager and Settings: `files.exe` (`desktop/files`), `viewer.exe`
+(`desktop/viewer`) and `calc.exe` (`desktop/calc`), pinned in the dock
+and listed in the launcher. What they decide is in `opos-applib`
+(`desktop/applib`, no_std, no dependencies), which the host tests check
+(`cargo test -p opos-applib`, a step of `cargo xtask test`): the
+Calculator's arithmetic and keys, the File Manager's order, sizes, dates,
+names and paths, the association table and the viewer's shrinking. The
+programs themselves are windows, messages and drawing around it.
+
+**Shared pieces in `opos-winapp`.** `listview` is the small part of a
+list view the two list programs need (there is no comctl32): an
+owner-drawn LISTBOX holding only a count of items, headings the parent
+draws above it (the sorted one darker with a triangle; a click on one is
+the program's to sort by), columns of fixed widths but one that takes
+the rest, with a scroll bar's room kept so rows and headings line up.
+Task Manager's list now uses it, pixel for pixel as before. `canvas` is a
+32-bit DIB section in a memory DC that `opos_gfx` paints into (the
+Calculator's and the viewer's windows are drawn there and copied with
+BitBlt); `clip` puts text and files on the clipboard; `fs` lists folders
+(FindFirstFileW), reads files, makes, renames, copies and deletes them;
+`comdlg` declares OPENFILENAMEW (Notepad's dialogs use it too) and runs
+a plain Open dialog. WIN32_FIND_DATAW is declared once, in
+`opos_winabi::find`, for kernel32 (which fills it), comdlg32, `fs` and
+opsh: its FILETIMEs are pairs of DWORDs, 4-byte aligned, so the name
+starts at byte 44 (with `u64` FILETIMEs it would start at 48 and a
+reader would lose two characters of every name, as comdlg32's own copy
+once did); the declaration checks its offsets and size when it is
+compiled.
+
+**The Calculator** (standard mode, OpOS's own layout: a 4 × 6 grid of
+keys under an expression line and the number) is drawn whole into a
+canvas: rounded keys with anti-aliased edges, √ and ⌫ drawn as strokes,
+text through gdi32; hover and pressed keys with TrackMouseEvent and
+capture. Keys: the digits, `.` or `,`, `+ - * /` (and `x`), `=` or Enter,
+`%`, `@` (√), `r` (1/x), `q` (x²), F9 (±), Backspace, Delete (CE),
+Escape (C), Ctrl+C and Ctrl+V; a right click offers Copy and Paste. Its
+rules (`opos_applib::calc`):
+
+* Left to right, as a pocket calculator: 2 + 3 × 4 = 20; operators
+  pressed in a row keep the last; = repeats the last operation (2 + 3 = =
+  gives 8); 5 + = gives 10.
+* Functions (1/x, x², √x, ±) work on the number shown at once and are
+  written out in the expression line, nested: `5 + sqrt(9)`, `sqr(3)`,
+  `1/(4)`, `negate(2)`. % after + or − is that percentage of the first
+  operand (200 + 10 % is 200 + 20), otherwise ÷ 100.
+* Typing takes 16 digits and one point; C clears everything, CE the
+  number shown, ⌫ the last typed character.
+* Errors ("Cannot divide by zero", "Result is undefined" for 0 ÷ 0,
+  "Invalid input" for the root of a negative number, "Overflow" past
+  10^10000) show until a digit, the point, C, CE or ⌫ starts again.
+* Copy gives the number shown without separators; paste takes a number
+  (spaces, thousands commas and an exponent allowed) as the next operand
+  and refuses anything else.
+
+The arithmetic (`opos_applib::decimal`) is decimal throughout: a sign, an
+integer coefficient of at most 32 digits and a power of ten, computed on
+256-bit integers. Sums, differences and products are exact whenever the
+result has at most 32 significant digits (always, for numbers typed into
+the Calculator); otherwise (quotients, roots, long products) the exact
+result is rounded once to 32 significant digits, halves away from zero,
+the digits beyond computed first. So 0.1 + 0.2 is 0.3 exactly, and 0.1 +
+0.2 × 3 shows 0.9 (a binary double gives 0.9000000000000001). The display
+shows 16 significant digits, rounded the same way, with an exponent
+(`1.234e+20`) when the number does not fit plainly; numbers range to
+10^±9999 (smaller ones become 0). The host tests check it against exact
+references: random sums and products against 128-bit integers, quotients
+against long division, roots against known digits of √2, √3 and √10.
+
+**The Image Viewer** opens a file given on its command line (`viewer
+PATH`, as the File Manager starts it) with `opos-image`, fit to the window
+(F, Ctrl+0) or at 100 % (1, Ctrl+1) with scroll bars, the wheel and
+dragging to move around; Right, Page Down or Space shows the next image
+of its folder, Left, Page Up or Backspace the one before, in the File
+Manager's order, round from the last to the first. A bar under the image
+gives its size, format, file size, zoom and place in the folder. A file
+it cannot open (unreadable, not BMP, PNG or JPEG, damaged, cut short, too
+large: more than 256 MB or the decoder's limits) gets a message box that
+says why ("Image Viewer cannot open torn.png. The file is cut short.").
+**Scaling quality**: Fit never enlarges, so an image that fits is shown
+pixel for pixel; a larger one is shrunk by exact area averaging (a box
+filter as wide as the shrink: each pixel of the result is the mean of the
+part of the image it covers, every source pixel weighted by how much of
+it falls inside, in premultiplied alpha, rounded once). Every source
+pixel counts, so thin lines and fine detail do not shimmer or drop out
+as with bilinear sampling, and nothing rings as with wider filters; a
+flat colour stays exactly that colour. The shrunk image is kept until
+the window's size changes. Transparent images are drawn over an 8-pixel
+checkerboard. File > Open (Ctrl+O) is comdlg32's Open dialog (Explorer
+style) in the shown image's folder, offering all the pictures it can
+show (`*.bmp;*.dib;*.png;*.jpg;*.jpeg;*.jpe;*.jfif`, the default), BMP,
+PNG, JPEG or all files; the dialog runs outside the window's state, as
+the message boxes do, so the viewer keeps painting under it, and it
+leaves the current directory alone (OFN_NOCHANGEDIR).
+
+**The File Manager** shows a folder in an owner-drawn list (Name, Size,
+Type, Date modified; a heading or the View menu sorts by it, again the
+other way; size and date start descending), folders before files, names
+in natural order (`file2` before `file10`, case ignored), sizes in bytes
+below 1 KB and else in KB, MB, GB or TB of 1024 with three significant
+digits (cut, not rounded), dates in UTC (OpOS has no time zones). Without a folder on its command line it starts
+at the drives (GetLogicalDrives).
+Back (Alt+Left, Backspace), Up (Alt+Up; a drive's root goes up to the
+drives) and an address box (Ctrl+L, Alt+D, F4; a relative path, `..` and
+a file's path work) move around; typed letters find a name. Enter or a
+double click opens: drives and folders in the window, files with their
+program by a small table (`opos_applib::assoc`; OpOS keeps no
+associations in the registry yet):
+
+| Extensions | Type shown | Opened by |
+| --- | --- | --- |
+| exe | Application | itself, started in its folder |
+| bmp, dib, png, jpg, jpeg, jpe, jfif | Bitmap / PNG / JPEG image | `viewer.exe "PATH"` |
+| txt, log, ini, inf, csv, md, c, h, rs, json, xml, toml, rc | Text document, ... | `notepad.exe "PATH"` |
+| dll, ttf, anything else | Application extension, Font file, "XYZ file" | nothing (a message says so) |
+
+New folder (Ctrl+Shift+N) makes "New folder" ("New folder (2)" if taken)
+and opens its name for typing at once; Rename (F2) edits a name in place,
+the part before the extension selected: Enter or clicking elsewhere
+keeps it, Escape does not. Spaces around a name and dots and spaces at
+its end are dropped (Windows drops them too); an empty name, one with
+`\ / : * ? " < > |` or a control character, one over 255 characters or
+one already there gets a message, and the old name stays. Delete asks first
+(MessageBox, Yes and No) and then deletes, folders with everything in
+them: OpOS has no Recycle Bin, and the question says so. Copy, Cut and
+Paste use the clipboard as Windows's Explorer does, so other programs
+can paste what it copies: CF_HDROP (a 20-byte DROPFILES header, then
+the full paths in UTF-16, each ended by a NUL and the list by another)
+and the registered format "Preferred DropEffect" (a DWORD: 1 copied, 2
+cut). A copy into the folder it came from is named "NAME - Copy.ext",
+then "NAME - Copy (2).ext"; folders copy with everything in them, and a
+folder cannot go into itself; cut files move when pasted (renamed within
+a drive, copied then deleted across drives) and the clipboard is emptied
+after. Several rows can be selected (Shift and Ctrl with the arrows or
+the mouse; Ctrl+A) for these. Questions and errors are asked outside the
+window's state, as Task Manager's are.
+
+Where they deliberately differ from Windows: the File Manager has one
+view (details), no tree of folders, no icons from the files themselves
+(its own small drawings of a drive, a folder, a program, an image, a
+text and other files), no drag and drop, search, properties or Recycle
+Bin; the Image Viewer zooms only to fit and 100 % and does not rotate
+or print; the Calculator has only the standard mode, without memory keys
+or history.
 
 ## Testing
 
