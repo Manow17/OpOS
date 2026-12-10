@@ -301,8 +301,11 @@ fn class_style(hwnd: usize) -> u32 {
 ///
 /// Measured: without DCX_CACHE or DCX_USESTYLE, a window whose class has
 /// no DC of its own gets none; DCX_PARENTCLIP (and CS_PARENTDC with
-/// DCX_USESTYLE) clips to the parent's visible area instead of the
-/// window's.
+/// DCX_USESTYLE, unless the window has WS_CLIPSIBLINGS or
+/// WS_CLIPCHILDREN) clips to the parent's visible area instead of the
+/// window's, children included even if the parent has WS_CLIPCHILDREN
+/// (win/tests/c/wndparentdc.c; the standard controls' classes all have
+/// CS_PARENTDC).
 pub fn get_dc(hwnd: usize, clip: Option<&Rgn>, flags: u32) -> usize {
     if hwnd == 0 {
         // SAFETY: a plain call.
@@ -327,13 +330,13 @@ pub fn get_dc(hwnd: usize, clip: Option<&Rgn>, flags: u32) -> usize {
         if w.style & 0x0400_0000 != 0 {
             kflags |= DCX_CLIPSIBLINGS;
         }
-        parent_clip |= cs & CS_PARENTDC != 0;
+        parent_clip |= cs & CS_PARENTDC != 0 && w.style & 0x0600_0000 == 0;
     }
     let Some((info, rects)) = dc_info(hwnd, kflags) else { return 0 };
     let mut vis = Rgn::from_rects(&rects);
     if parent_clip && w.style & window::WS_CHILD != 0 && w.parent != 0 {
         // The parent's visible client area, in this DC's coordinates.
-        if let (Some((pi, prects)), Some(p)) = (dc_info(w.parent as usize, 0), query(w.parent as usize)) {
+        if let (Some((pi, prects)), Some(p)) = (dc_info(w.parent as usize, abi::DCX_KEEP_CHILDREN), query(w.parent as usize)) {
             let mut pv = Rgn::from_rects(&prects);
             pv.offset(p.client[0] - info.screen_x, p.client[1] - info.screen_y);
             let _ = pi;

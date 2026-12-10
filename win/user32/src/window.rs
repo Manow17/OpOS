@@ -47,6 +47,7 @@ pub const WM_GETTEXT: u32 = 0x000D;
 pub const WM_GETTEXTLENGTH: u32 = 0x000E;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_SHOWWINDOW: u32 = 0x0018;
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_CHILDACTIVATE: u32 = 0x0022;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_WINDOWPOSCHANGING: u32 = 0x0046;
@@ -1810,6 +1811,12 @@ pub extern "system" fn MoveWindow(hwnd: usize, x: i32, y: i32, cx: i32, cy: i32,
 /// The message's pointers are valid.
 pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isize {
     match msg {
+        WM_SETTINGCHANGE => {
+            // The desktop's settings (the controls' accent) may have
+            // changed.
+            crate::shell::desktop_changed();
+            0
+        }
         WM_NCCREATE => {
             if lp != 0 {
                 // SAFETY: the CREATESTRUCT of the message.

@@ -274,6 +274,7 @@ pub fn shell(op: u32, hwnd: usize, a: usize, b: usize) -> Result<u64, i32> {
 
 // ------------------------------------------------------------ registry ----
 
+pub const HKEY_CURRENT_USER: usize = 0x8000_0001;
 pub const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 const KEY_READ: u32 = 0x2_0019;
 const REG_SZ: u32 = 1;
@@ -325,6 +326,16 @@ impl Key {
             REG_DWORD if data.len() >= 4 => Some(alloc::format!("{}", u32::from_le_bytes([data[0], data[1], data[2], data[3]]))),
             _ => None,
         }
+    }
+
+    /// A REG_DWORD value.
+    pub fn dword(&self, name: &str) -> Option<u32> {
+        let n = wide(name);
+        let mut v = 0u32;
+        let (mut kind, mut len) = (0u32, 4u32);
+        // SAFETY: a terminated name, 4 bytes for the value.
+        let s = unsafe { RegQueryValueExW(self.0, n.as_ptr(), 0, &mut kind, (&raw mut v).cast(), &mut len) };
+        (s == 0 && kind == REG_DWORD && len == 4).then_some(v)
     }
 }
 

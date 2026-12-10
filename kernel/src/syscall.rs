@@ -77,6 +77,10 @@ type SysResult = Result<NtStatus, NtStatus>;
 extern "C" fn opos_syscall_dispatch(frame: *mut InterruptFrame) {
     // SAFETY: the entry code passes the frame it built on this stack.
     let frame = unsafe { &mut *frame };
+    // The entry code leaves interrupts off so that the time in user mode
+    // is charged before anything can switch this thread out.
+    sched::enter_from_user();
+    crate::arch::cpu::enable_interrupts();
     CALLS.fetch_add(1, Ordering::Relaxed);
     let status = dispatch(frame);
     // A call that loaded a whole register context (NtContinue) keeps RAX.
@@ -261,6 +265,7 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_CANCEL_IO_FILE => completion::cancel(f, p),
         sys::NT_CANCEL_IO_FILE_EX => completion::cancel_ex(f, p),
         sys::NT_FLUSH_VIRTUAL_MEMORY => section::flush_virtual_memory(f, p),
+        sys::NT_OPEN_PROCESS => process::open_process(f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }
@@ -271,6 +276,35 @@ fn object(p: &Arc<Process>, h: u64) -> Result<Object, NtStatus> {
         CURRENT_THREAD => Ok(Object::Thread(sched::current())),
         _ => p.handles.lock().get(h).ok_or(INVALID_HANDLE),
     }
+}
+
+/// Process access rights (winnt.h) the kernel checks on process handles.
+pub const PROCESS_TERMINATE: u32 = 0x1;
+pub const PROCESS_QUERY_INFORMATION: u32 = 0x400;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const SYNCHRONIZE: u32 = 0x10_0000;
+/// Either query right (a handle with PROCESS_QUERY_INFORMATION has the
+/// limited one too, as on Windows).
+pub const PROCESS_QUERY_ANY: u32 = PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+
+/// Handle `h`'s object and the access it grants (the pseudo handles grant
+/// everything).
+fn object_access(p: &Arc<Process>, h: u64) -> Result<(Object, u32), NtStatus> {
+    match h {
+        CURRENT_PROCESS | CURRENT_THREAD => Ok((object(p, h)?, proc::handle::ALL_ACCESS)),
+        _ => p.handles.lock().get_with_access(h).ok_or(INVALID_HANDLE),
+    }
+}
+
+/// The process handle `h` names, if the handle grants one of the rights
+/// in `any` (STATUS_ACCESS_DENIED otherwise).
+fn process_with(p: &Arc<Process>, h: u64, any: u32) -> Result<Arc<Process>, NtStatus> {
+    let (o, access) = object_access(p, h)?;
+    let Object::Process(q) = o else { return Err(OBJECT_TYPE_MISMATCH) };
+    if access & any == 0 {
+        return Err(ACCESS_DENIED);
+    }
+    Ok(q)
 }
 
 /// Only the caller's own process is supported as a target for now.
@@ -308,11 +342,13 @@ fn terminate_process(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             proc::terminate_others(p, status);
             return Ok(SUCCESS);
         }
-        _ => match object(p, h)? {
-            Object::Process(q) => q,
-            _ => return Err(OBJECT_TYPE_MISMATCH),
-        },
+        _ => process_with(p, h, PROCESS_TERMINATE)?,
     };
+    // A process that has already ended is refused (as on Windows; its exit
+    // status stays).
+    if target.has_exited() {
+        return Err(PROCESS_IS_TERMINATING);
+    }
     // For the caller's own process this also kills the caller, which then
     // exits on its way back to user mode.
     proc::terminate(&target, status);
@@ -529,9 +565,10 @@ fn create_process(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 
 fn query_exit_status(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, out) = (arg(f, 0)?, arg(f, 1)?);
-    let status = match object(p, h)? {
-        Object::Thread(t) => t.user.as_ref().map_or(STILL_ACTIVE, |u| u.exit_status()),
-        Object::Process(q) => q.exit_status(),
+    let status = match object_access(p, h)? {
+        (Object::Thread(t), _) => t.user.as_ref().map_or(STILL_ACTIVE, |u| u.exit_status()),
+        (Object::Process(q), access) if access & PROCESS_QUERY_ANY != 0 => q.exit_status(),
+        (Object::Process(_), _) => return Err(ACCESS_DENIED),
         _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     write(out, status)?;

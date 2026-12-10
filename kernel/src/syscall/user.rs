@@ -921,6 +921,14 @@ fn shell(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             0
         }
         abi::SH_GET_COMPOSE => u64::from(WM.lock().window(h)?.compose),
+        abi::SH_DESKTOP => {
+            let ds = abi::DS_ACCENT | abi::DS_NO_ANIMATIONS;
+            match b {
+                0 => u64::from(crate::gui::paint::desktop()),
+                1 if a as u32 & !ds == 0 && a >> 32 == 0 => u64::from(crate::gui::paint::set_desktop(a as u32)),
+                _ => return Err(INVALID_PARAMETER),
+            }
+        }
         abi::SH_WORK_AREA => {
             if b == 1 {
                 let r = read_struct::<[i32; 4]>(a)?;

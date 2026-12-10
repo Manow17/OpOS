@@ -77,6 +77,7 @@ services! {
     NtCancelTimer = NT_CANCEL_TIMER(timer, state);
     NtQuerySystemTime = NT_QUERY_SYSTEM_TIME(time);
     NtQuerySystemInformation = NT_QUERY_SYSTEM_INFORMATION(class, buffer, length, out_length);
+    NtOpenProcess = NT_OPEN_PROCESS(out, access, attributes, client_id);
     NtFlushProcessWriteBuffers = NT_FLUSH_PROCESS_WRITE_BUFFERS();
     NtQueryVolumeInformationFile = NT_QUERY_VOLUME_INFORMATION_FILE(file, iosb, buffer, length, class);
     NtDeviceIoControlFile = NT_DEVICE_IO_CONTROL_FILE(file, event, apc, apc_context, iosb, code, input, input_length, output, output_length);

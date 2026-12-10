@@ -1,0 +1,16 @@
+[package]
+name = "opos-psapi"
+description = "OpOS psapi.dll: the process status functions, forwarded to kernel32's K32 ones (as Windows's psapi.dll does)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "psapi"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-dllrt = { path = "../dllrt" }

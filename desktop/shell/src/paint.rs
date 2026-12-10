@@ -236,13 +236,16 @@ pub fn tile_color(name: &str) -> u32 {
 }
 
 /// A program's tile: a rounded square in its colour, a lighter rim, and
-/// the first letter of its name.
+/// the first letter of its name (of its first two words if it has more
+/// than one: "Task Manager" is TM, beside the Terminal's T).
 pub fn tile(p: &mut Painter, img: &mut Image, r: Rect, name: &str) {
     let radius = (r.width() as u32) / 4;
     p.round(img, r, radius, tile_color(name));
     p.rim(img, r, radius, 0x40FF_FFFF);
-    let letter: alloc::string::String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    let ppem = (r.height() as u32) * 9 / 20;
+    let initial = |w: &str| -> alloc::string::String { w.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_default() };
+    let words: alloc::vec::Vec<&str> = name.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).take(2).collect();
+    let letter: alloc::string::String = if words.len() == 2 { words.iter().map(|w| initial(w)).collect() } else { initial(name) };
+    let ppem = (r.height() as u32) * if letter.chars().count() > 1 { 7 } else { 9 } / 20;
     let w = p.width(&letter, ppem, true);
     let base = r.y0 + (r.height() + ppem as i32 * 7 / 10) / 2;
     p.text(img, &letter, r.x0 + (r.width() - w) / 2, base, ppem, true, 0xFFFF_FFFF, r);

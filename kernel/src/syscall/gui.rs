@@ -212,11 +212,11 @@ fn read_scene(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let list = match scene {
         Ok(list) => list,
         Err(n) => {
-            uaccess::copy_to_user(out, bytes_of(&abi::SceneHeader { serial, count: n as u32, reserved: 0 }))?;
+            uaccess::copy_to_user(out, bytes_of(&abi::SceneHeader { serial, count: n as u32, desktop: paint::desktop() }))?;
             return Err(BUFFER_TOO_SMALL);
         }
     };
-    let header = abi::SceneHeader { serial, count: list.len() as u32, reserved: 0 };
+    let header = abi::SceneHeader { serial, count: list.len() as u32, desktop: paint::desktop() };
     uaccess::copy_to_user(out, bytes_of(&header))?;
     for (i, e) in list.iter().enumerate() {
         uaccess::copy_to_user(entries + (i * size_of::<abi::SceneWindow>()) as u64, bytes_of(e))?;

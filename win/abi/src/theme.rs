@@ -37,8 +37,26 @@ pub const BUTTON_HOVER: u32 = 0x24FF_FFFF;
 pub const BUTTON_PRESSED: u32 = 0x14FF_FFFF;
 pub const CLOSE_HOVER: u32 = 0xFFC4_2B1C;
 pub const CLOSE_PRESSED: u32 = 0xFFA0_2418;
-/// The accent (the icon's bar, selections, progress).
+/// The accent (the icon's bar, selections, progress), unless the
+/// desktop's settings choose another (`user::DS_ACCENT`).
 pub const ACCENT: u32 = 0xFF4C_8DFF;
+/// The accents Settings offers (0xRRGGBB), the theme's own first.
+pub const ACCENTS: [(&str, u32); 6] = [("Blue", 0x4C_8DFF), ("Teal", 0x1F_A8A0), ("Green", 0x3F_A858), ("Amber", 0xD8_8A1F), ("Rose", 0xD8_4F7A), ("Violet", 0x8E_5FD8)];
+
+/// Where the desktop's settings are kept, under HKEY_CURRENT_USER:
+/// [`WALLPAPER_VALUE`], [`ACCENT_VALUE`] and [`ANIMATIONS_VALUE`]
+/// (REG_DWORD each). Settings writes them; the shell reads them when it
+/// starts and on WM_SETTINGCHANGE, and gives the accent and the
+/// animations to the kernel (NtUserShell `SH_DESKTOP`), where the
+/// compositor and user32's controls find them.
+pub const SETTINGS_KEY: &str = "Software\\OpOS\\Desktop";
+/// The wallpaper: an index into `opos_gfx::wallpaper::ALL` (0, the
+/// default, when missing).
+pub const WALLPAPER_VALUE: &str = "Wallpaper";
+/// The accent colour, 0xRRGGBB (0 or missing: [`ACCENT`]).
+pub const ACCENT_VALUE: &str = "AccentColor";
+/// Whether windows and the shell's panels animate (0: no; missing: yes).
+pub const ANIMATIONS_VALUE: &str = "Animations";
 /// Window and control backgrounds and text of the dark theme (for the
 /// shell's windows and piece 11's controls).
 pub const SURFACE: u32 = 0xFF1E_2430;

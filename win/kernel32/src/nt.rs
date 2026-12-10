@@ -9,6 +9,8 @@ unsafe extern "system" {
     pub fn NtWriteFile(file: usize, event: usize, apc: usize, apc_context: usize, iosb: *mut IoStatus, buffer: *const u8, length: u32, offset: *const i64, key: usize) -> i32;
     pub fn NtReadFile(file: usize, event: usize, apc: usize, apc_context: usize, iosb: *mut IoStatus, buffer: *mut u8, length: u32, offset: *const i64, key: usize) -> i32;
     pub fn NtTerminateProcess(process: usize, status: i32) -> i32;
+    pub fn NtOpenProcess(out: *mut usize, access: u32, attributes: *const ObjectAttributes, client_id: *const crate::procinfo::ClientIdArg) -> i32;
+    pub fn NtQuerySystemInformation(class: u32, buffer: *mut u8, length: u32, out_length: *mut u32) -> i32;
     pub fn NtFlushInstructionCache(process: usize, base: usize, size: usize) -> i32;
     pub fn NtFlushProcessWriteBuffers() -> i32;
     pub fn NtSetInformationThread(thread: usize, class: u32, buffer: *mut u8, length: u32) -> i32;

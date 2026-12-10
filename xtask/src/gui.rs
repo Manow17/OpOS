@@ -69,8 +69,19 @@
 //!   program (`desktop/tests/programs/termtest.c`, put on the disk as
 //!   `termtest.exe`) and redirections writing files, `dir`, the program's
 //!   colours, cursor moves and scrolling, 300 lines scrolled.
-//!   Without a toolchain the windows, input, text, controls, dialogs, theme,
-//!   shell and Terminal scenes are skipped.
+//! * The Task Manager and Settings scenes (after the Terminal's) start a
+//!   ninth program (`desktop/tests/programs/tmtest.c`, put on the disk as
+//!   `tmtest.exe`), find it in Task Manager's list and end it there
+//!   (answering Yes to the box that asks first);
+//!   then choose a wallpaper, an accent and no animations in Settings,
+//!   restart the shell and see them kept, and restore the defaults. Task
+//!   Manager and Settings log what they did; the harness checks it.
+//!   What changes from run to run (Task Manager's graphs and numbers,
+//!   Settings' version and up time) the compositor names in the shot
+//!   line (`mask=x0,y0,x1,y1,...`, screen rectangles): the harness paints
+//!   those rectangles grey before comparing or writing the reference.
+//!   Without a toolchain the windows, input, text, controls, dialogs,
+//!   theme, shell, Terminal, Task Manager and Settings scenes are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 //! * **Both display back ends.** The scenes run twice, on QEMU's standard
@@ -127,16 +138,19 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     // toolchain built it.
     let term = ctests::build_program(&src, "termtest", &out.join("programs"))?.map(|(_, data)| (String::from("termtest.exe"), data));
     let dlg = ctests::build_program(&src, "windlg", &out.join("programs"))?;
+    // So is the Task Manager scene's, as tmtest.exe (the name typed in
+    // Task Manager's list).
+    let tm = ctests::build_program(&src, "tmtest", &out.join("programs"))?.map(|(_, data)| (String::from("tmtest.exe"), data));
     let mut disks = Vec::new();
-    let programs = match (&program, &input, &text, &theme, &snap, &ctl, &term, &dlg) {
-        (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te), Some(dl)) => {
-            Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone(), sn.0.clone(), c.0.clone(), te.0.clone(), dl.0.clone()])
+    let programs = match (&program, &input, &text, &theme, &snap, &ctl, &term, &dlg, &tm) {
+        (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te), Some(dl), Some(tm)) => {
+            Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone(), sn.0.clone(), c.0.clone(), te.0.clone(), dl.0.clone(), tm.0.clone()])
         }
         _ => None,
     };
-    if let (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te), Some(dl)) = (&program, &input, &text, &theme, &snap, &ctl, &term, &dlg) {
+    if let (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c), Some(te), Some(dl), Some(tm)) = (&program, &input, &text, &theme, &snap, &ctl, &term, &dlg, &tm) {
         let image = dir.join(format!("gui{tag}-nvme.img"));
-        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone(), te.clone(), dl.clone()])?;
+        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone(), te.clone(), dl.clone(), tm.clone()])?;
         disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
@@ -373,13 +387,39 @@ const TERMINAL_SCENES: &[&str] = &["terminal-start", "terminal-files", "terminal
 /// The menus and dialogs scenes, in order.
 const DIALOG_SCENES: &[&str] = &["menus", "menus-system", "dialog", "msgbox-info", "msgbox-question", "msgbox-error"];
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 8]>, display: qemu::Display) -> Result<String, String> {
+/// The Task Manager and Settings scene's screenshots (after the
+/// Terminal's).
+const APP_SCENES: &[&str] = &["taskmgr", "taskmgr-confirm", "taskmgr-ended", "settings-wallpaper", "settings-accent", "settings-restarted"];
+
+/// The grey the harness paints masked rectangles with.
+const MASK: [u8; 3] = [0x80, 0x80, 0x80];
+
+/// Paints the rectangles a shot line names (`mask=x0,y0,x1,y1,...`,
+/// screen coordinates) grey: what changes from run to run.
+fn apply_masks(img: &mut Rgb, line: &str) -> Result<(), String> {
+    let Some(v) = field(line, "mask") else { return Ok(()) };
+    if v.is_empty() || v.len() % 4 != 0 {
+        return Err(format!("bad mask= in {line:?}"));
+    }
+    for r in v.chunks(4) {
+        let (x0, y0) = (r[0].max(0), r[1].max(0));
+        let (x1, y1) = (r[2].min(i64::from(img.width)), r[3].min(i64::from(img.height)));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                img.set(x as u32, y as u32, MASK);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 9]>, display: qemu::Display) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
     let mut scenes: Vec<&str> = SCENES.to_vec();
     match program {
-        Some([p, i, t, th, sn, c, te, dl]) => {
+        Some([p, i, t, th, sn, c, te, dl, tm]) => {
             let letter = s
                 .lines
                 .iter()
@@ -397,7 +437,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 }
             }
             s.send_serial(&format!(
-                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te} {letter}\\ctests\\{dl}\n"
+                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te} {letter}\\ctests\\{dl} {letter}\\ctests\\{tm}\n"
             ))?;
             scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
             scenes.extend(["controls", "controls-dropped"]);
@@ -405,6 +445,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             scenes.extend(["theme", "theme-hover", "theme-pressed", "theme-maximized"]);
             scenes.extend(SHELL_SCENES);
             scenes.extend(TERMINAL_SCENES);
+            scenes.extend(APP_SCENES);
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -480,6 +521,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             Ok(false) => {}
             Err(e) => failures.push(format!("{name}: {e}")),
         }
+        if let Err(e) = apply_masks(&mut img, &line) {
+            failures.push(format!("{name}: {e}"));
+        }
         if bless && name != "damage-full" {
             fs::create_dir_all(golden).map_err(|e| e.to_string())?;
             let p = golden.join(format!("{name}.png"));
@@ -519,6 +563,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             failures.push(e);
         }
         if let Err(e) = check_shell_program(&s.lines) {
+            failures.push(e);
+        }
+        if let Err(e) = check_apps(&s.lines) {
             failures.push(e);
         }
     }
@@ -568,12 +615,33 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
             scenes.len() - 1,
             if program.is_some() {
-                " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps)"
+                " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, and Settings' choices took effect, outlasted the shell and were put back)"
             } else {
                 ""
             }
         )
     })
+}
+
+/// Checks what Task Manager and Settings logged in the apps scene: Task
+/// Manager ended tmtest.exe; Settings chose the second wallpaper, the
+/// Rose accent, no animations, then the defaults.
+fn check_apps(lines: &[String]) -> Result<(), String> {
+    // Asked, answered Yes, then ended.
+    let asked = lines.iter().position(|l| l.contains("taskmgr: end tmtest.exe? yes"));
+    let ended = lines.iter().position(|l| l.contains("taskmgr: ended tmtest.exe"));
+    match (asked, ended) {
+        (Some(a), Some(e)) if a < e => {}
+        (None, _) => return Err("Task Manager did not ask before ending tmtest.exe (or was not answered Yes)".into()),
+        (_, None) => return Err("Task Manager did not say it ended tmtest.exe".into()),
+        _ => return Err("Task Manager ended tmtest.exe before it asked".into()),
+    }
+    let got: Vec<&str> = lines.iter().filter_map(|l| l.split_once("settings: wallpaper ").map(|x| x.1.trim())).collect();
+    let want = ["Lagoon, accent 4c8dff, animations on", "Lagoon, accent d84f7a, animations on", "Lagoon, accent d84f7a, animations off", "Dusk, accent 4c8dff, animations on"];
+    if got != want {
+        return Err(format!("Settings applied {got:?}, expected {want:?}"));
+    }
+    Ok(())
 }
 
 /// Checks what the theme scene's program (wintheme.c) printed: the

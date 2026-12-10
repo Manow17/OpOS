@@ -271,11 +271,14 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
         return;
     }
     let cpu = percpu::ready().then(percpu::this);
+    let from_user = frame.cs & 3 == 3;
     if let Some(c) = cpu {
         c.stats.interrupts.fetch_add(1, Ordering::Relaxed);
         sched::end_idle(c);
+        if from_user {
+            sched::enter_from_user();
+        }
     }
-    let from_user = frame.cs & 3 == 3;
     match vector {
         14 if from_user => crate::proc::user_page_fault(frame, cpu::read_cr2()),
         // Double fault and machine check are never the program's fault.

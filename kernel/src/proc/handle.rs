@@ -16,6 +16,10 @@ pub const MAX_HANDLES: usize = 16 * 1024;
 pub const INHERIT: u8 = 1;
 pub const PROTECT_FROM_CLOSE: u8 = 2;
 
+/// The access a handle grants when nothing narrower was asked for (every
+/// right; only process handles opened by id are checked for now).
+pub const ALL_ACCESS: u32 = u32::MAX;
+
 #[derive(Clone)]
 pub enum Object {
     Process(Arc<Process>),
@@ -43,9 +47,10 @@ pub enum Object {
 
 /// A free slot links to the next free one, so freeing never allocates. A
 /// used slot keeps its handle flags ([`INHERIT`]: child processes created
-/// with inheritance get it; [`PROTECT_FROM_CLOSE`]).
+/// with inheritance get it; [`PROTECT_FROM_CLOSE`]) and the access the
+/// handle grants.
 enum Slot {
-    Used(Object, u8),
+    Used(Object, u8, u32),
     Free(Option<usize>),
 }
 
@@ -83,6 +88,12 @@ impl HandleTable {
 
     /// [`insert`](Self::insert) with handle flags.
     pub fn insert_flags(&mut self, object: Object, flags: u8) -> Result<u64, (NtStatus, Object)> {
+        self.insert_access(object, flags, ALL_ACCESS)
+    }
+
+    /// [`insert`](Self::insert) with handle flags and the access the
+    /// handle grants.
+    pub fn insert_access(&mut self, object: Object, flags: u8, access: u32) -> Result<u64, (NtStatus, Object)> {
         let i = match self.free {
             Some(i) => {
                 let Slot::Free(next) = self.slots[i] else { unreachable!("free list points at a used slot") };
@@ -103,14 +114,22 @@ impl HandleTable {
             }
             None => return Err((INSUFFICIENT_RESOURCES, object)),
         };
-        self.slots[i] = Slot::Used(object, flags);
+        self.slots[i] = Slot::Used(object, flags, access);
         self.used += 1;
         Ok((i as u64 + 1) * 4)
     }
 
     pub fn get(&self, h: u64) -> Option<Object> {
         match self.slots.get(index(h)?)? {
-            Slot::Used(o, _) => Some(o.clone()),
+            Slot::Used(o, _, _) => Some(o.clone()),
+            Slot::Free(_) => None,
+        }
+    }
+
+    /// The handle's object and the access it grants.
+    pub fn get_with_access(&self, h: u64) -> Option<(Object, u32)> {
+        match self.slots.get(index(h)?)? {
+            Slot::Used(o, _, a) => Some((o.clone(), *a)),
             Slot::Free(_) => None,
         }
     }
@@ -118,15 +137,16 @@ impl HandleTable {
     /// The handle's flags.
     pub fn flags(&self, h: u64) -> Option<u8> {
         match self.slots.get(index(h)?)? {
-            Slot::Used(_, f) => Some(*f),
+            Slot::Used(_, f, _) => Some(*f),
             Slot::Free(_) => None,
         }
     }
 
+
     /// Changes the handle's flags; false if there is no such handle.
     pub fn set_flags(&mut self, h: u64, flags: u8) -> bool {
         match index(h).and_then(|i| self.slots.get_mut(i)) {
-            Some(Slot::Used(_, f)) => {
+            Some(Slot::Used(_, f, _)) => {
                 *f = flags;
                 true
             }
@@ -140,7 +160,7 @@ impl HandleTable {
         if matches!(slot, Slot::Free(_)) {
             return None;
         }
-        let Slot::Used(o, _) = core::mem::replace(slot, Slot::Free(self.free)) else { unreachable!() };
+        let Slot::Used(o, _, _) = core::mem::replace(slot, Slot::Free(self.free)) else { unreachable!() };
         self.free = Some(i);
         self.used -= 1;
         Some(o)
@@ -149,7 +169,7 @@ impl HandleTable {
     /// A new table holding this one's inheritable handles at the same
     /// values (a child created with handle inheritance, as on Windows).
     pub fn inherited(&self) -> Result<HandleTable, NtStatus> {
-        let inheritable = |s: &Slot| matches!(s, Slot::Used(_, f) if f & INHERIT != 0);
+        let inheritable = |s: &Slot| matches!(s, Slot::Used(_, f, _) if f & INHERIT != 0);
         let len = self.slots.iter().rposition(inheritable).map_or(0, |i| i + 1);
         let mut slots = Vec::new();
         if !pmm::user_headroom((len * size_of::<Slot>()).div_ceil(PAGE_SIZE as usize) + 1) || slots.try_reserve_exact(len).is_err() {
@@ -158,9 +178,9 @@ impl HandleTable {
         let mut used = 0;
         for s in &self.slots[..len] {
             slots.push(match s {
-                Slot::Used(o, f) if f & INHERIT != 0 => {
+                Slot::Used(o, f, a) if f & INHERIT != 0 => {
                     used += 1;
-                    Slot::Used(o.clone(), *f)
+                    Slot::Used(o.clone(), *f, *a)
                 }
                 _ => Slot::Free(None),
             });

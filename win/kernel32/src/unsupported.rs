@@ -23,10 +23,6 @@ macro_rules! failing {
 }
 
 failing! {
-    /// `GetProcessTimes`: processor time is not accounted.
-    GetProcessTimes -> i32 = 0;
-    /// `GetThreadTimes`: see [`GetProcessTimes`].
-    GetThreadTimes -> i32 = 0;
     /// `SetSystemTime`: the clock cannot be set.
     SetSystemTime -> i32 = 0;
     /// `GetDiskFreeSpaceExW`: disk space is not reported.

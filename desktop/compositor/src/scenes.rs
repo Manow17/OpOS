@@ -29,14 +29,19 @@
 //! the windows scene (`windows`, `windows-moved`), the input scene
 //! (`input-start`, `input-moved`, `input-sized`, `input-typed`), the text
 //! scene (`text`), the controls scene (`controls`, `controls-dropped`),
+//! the menus and dialogs scene (`menus`, `menus-system`, `dialog`,
+//! `msgbox-info`, `msgbox-question`, `msgbox-error`),
 //! the theme scene (`theme`, `theme-hover`, `theme-pressed`,
 //! `theme-maximized`) and the shell scene (`shell`, `shell-launcher`,
 //! `shell-launched`, `shell-snap-preview`, `shell-snap-left`,
 //! `shell-snap-corner`, `shell-key-down`, `shell-key-left`,
 //! `shell-key-right`, `shell-key-up`, `shell-toast`, `shell-toast-gone`,
-//! `shell-minimized`, `shell-restored`) follow; see [`windows_scene`],
-//! [`input_scene`], [`text_scene`], [`controls_scene`], `themescene.rs`
-//! and `shellscene.rs`.
+//! `shell-minimized`, `shell-restored`), the Terminal scene and the Task
+//! Manager and Settings scene (`taskmgr`, `taskmgr-ended`,
+//! `settings-wallpaper`, `settings-accent`, `settings-restarted`) follow;
+//! see [`windows_scene`], [`input_scene`], [`text_scene`],
+//! [`controls_scene`], [`dialogs_scene`], `themescene.rs`,
+//! `shellscene.rs`, `termscene.rs` and `appscene.rs`.
 //!
 //! After the shots the compositor checks wheel turns, then measures
 //! input-to-present latency over 30 injected moves (from the driver's
@@ -193,11 +198,26 @@ pub(crate) fn shot(name: &str) {
     sys::read_line();
 }
 
-/// `opcomp test [painter [input [text [theme [snap [controls [termtest [dialogs]]]]]]]]`:
-/// the screenshot scenes and the frame-time test; with programs, the
-/// windows scene, the input scene, the text scene, the controls scene, the
-/// theme scene (themescene.rs), the shell scene (shellscene.rs) and the
-/// Terminal scene (termscene.rs) after them.
+/// [`shot`] with rectangles (screen, `[left, top, right, bottom]`) whose
+/// pixels change from run to run: the harness paints them over in one
+/// grey before it compares the screenshot (or writes the reference).
+pub(crate) fn shot_masked(name: &str, masks: &[[i32; 4]]) {
+    let mut m = alloc::string::String::new();
+    for r in masks {
+        use core::fmt::Write as _;
+        let _ = write!(m, "{}{},{},{},{}", if m.is_empty() { " mask=" } else { "," }, r[0], r[1], r[2], r[3]);
+    }
+    say!("OPOS-GUI-SHOT {name}{}{m}", crate::display::plane_note());
+    sys::read_line();
+}
+
+/// `opcomp test [painter [input [text [theme [snap [controls [termtest
+/// [dialogs [tmtest]]]]]]]]]`: the screenshot scenes and the frame-time
+/// test; with programs, the windows scene, the input scene, the text
+/// scene, the controls scene, the menus and dialogs scene, the theme scene
+/// (themescene.rs), the shell scene (shellscene.rs), the Terminal scene
+/// (termscene.rs) and the Task Manager and Settings scene (appscene.rs)
+/// after them.
 pub fn run_tests(programs: &str) -> u32 {
     let mut programs = programs.split_whitespace();
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
@@ -207,6 +227,7 @@ pub fn run_tests(programs: &str) -> u32 {
     let controls = programs.next().unwrap_or("");
     let term = programs.next().unwrap_or("");
     let dialogs = programs.next().unwrap_or("");
+    let apps = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -269,6 +290,9 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !term.is_empty() {
         failures += crate::termscene::terminal_scene(&mut d, term);
+    }
+    if !apps.is_empty() {
+        failures += crate::appscene::apps_scene(&mut d, apps);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures

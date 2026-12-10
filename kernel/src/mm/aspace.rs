@@ -102,10 +102,24 @@ fn pte_flags(p: u32, allow_write: bool) -> u64 {
 // ------------------------------------------------------- commit charge ----
 
 static CHARGED: AtomicU64 = AtomicU64::new(0);
+/// The most pages ever committed at once, and page faults taken by all
+/// address spaces.
+static PEAK_CHARGED: AtomicU64 = AtomicU64::new(0);
+static FAULTS: AtomicU64 = AtomicU64::new(0);
 
 /// (pages committed system-wide, the most that may be).
 pub fn commit_stats() -> (u64, u64) {
     (CHARGED.load(Ordering::Relaxed), pmm::commit_limit_frames() as u64)
+}
+
+/// The most pages committed at once since boot.
+pub fn peak_commit() -> u64 {
+    PEAK_CHARGED.load(Ordering::Relaxed)
+}
+
+/// Page faults taken in user address spaces since boot.
+pub fn total_faults() -> u64 {
+    FAULTS.load(Ordering::Relaxed)
 }
 
 fn charge(pages: u64) -> Result<(), NtStatus> {
@@ -113,10 +127,11 @@ fn charge(pages: u64) -> Result<(), NtStatus> {
         return Ok(());
     }
     let limit = pmm::commit_limit_frames() as u64;
-    CHARGED
+    let old = CHARGED
         .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(pages).filter(|&n| n <= limit))
-        .map(|_| ())
-        .map_err(|_| COMMITMENT_LIMIT)
+        .map_err(|_| COMMITMENT_LIMIT)?;
+    PEAK_CHARGED.fetch_max(old + pages, Ordering::Relaxed);
+    Ok(())
 }
 
 fn uncharge(pages: u64) {
@@ -226,6 +241,30 @@ pub struct AddressSpace {
     reserved: AtomicU64,
     /// Pages charged against the commit limit for this address space.
     charged: AtomicU64,
+    /// The most `charged` and `reserved` have been, and the most pages
+    /// seen resident by [`counters`](Self::counters).
+    peak_charged: AtomicU64,
+    peak_reserved: AtomicU64,
+    peak_resident: AtomicU64,
+    /// Page faults taken (every fault the handler saw, resolved or not).
+    faults: AtomicU64,
+}
+
+/// What a process's memory looks like (GetProcessMemoryInfo, the process
+/// list): bytes, except `faults`.
+#[derive(Clone, Copy, Default)]
+pub struct Counters {
+    pub faults: u64,
+    pub virtual_size: u64,
+    pub peak_virtual_size: u64,
+    /// Pages mapped (present in the page tables), and those of them that
+    /// are the process's alone.
+    pub working_set: u64,
+    pub peak_working_set: u64,
+    pub private_working_set: u64,
+    /// Charged against the commit limit.
+    pub commit: u64,
+    pub peak_commit: u64,
 }
 
 /// Pages released per batch.
@@ -285,6 +324,10 @@ impl AddressSpace {
             active_cpus: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
             charged: AtomicU64::new(0),
+            peak_charged: AtomicU64::new(0),
+            peak_reserved: AtomicU64::new(0),
+            peak_resident: AtomicU64::new(0),
+            faults: AtomicU64::new(0),
         }))
     }
 
@@ -299,8 +342,71 @@ impl AddressSpace {
 
     fn charge(&self, pages: u64) -> Result<(), NtStatus> {
         charge(pages)?;
-        self.charged.fetch_add(pages, Ordering::Relaxed);
+        let now = self.charged.fetch_add(pages, Ordering::Relaxed) + pages;
+        self.peak_charged.fetch_max(now, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn note_reserved(&self) {
+        self.peak_reserved.fetch_max(self.reserved.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// The address space's counters. The working set is counted from the
+    /// page tables (present user pages; private ones are frames nothing
+    /// else maps), under the regions lock so no table goes meanwhile.
+    pub fn counters(&self) -> Counters {
+        let (resident, private) = {
+            let _regions = self.regions.lock();
+            let table = |e: u64| (HHDM + (e & ADDR_MASK)) as *const u64;
+            let (mut resident, mut private) = (0u64, 0u64);
+            // SAFETY: our own page tables, which only teardown frees (after
+            // detaching them under this lock).
+            unsafe {
+                let pml4 = (HHDM + self.pml4) as *const u64;
+                for i in 0..256 {
+                    let e4 = pml4.add(i).read();
+                    if e4 & PRESENT == 0 {
+                        continue;
+                    }
+                    for j in 0..512 {
+                        let e3 = table(e4).add(j).read();
+                        if e3 & PRESENT == 0 {
+                            continue;
+                        }
+                        for k in 0..512 {
+                            let e2 = table(e3).add(k).read();
+                            if e2 & PRESENT == 0 {
+                                continue;
+                            }
+                            for l in 0..512 {
+                                let e1 = table(e2).add(l).read();
+                                if e1 & PRESENT != 0 {
+                                    resident += 1;
+                                    if pmm::frame_refs(e1 & ADDR_MASK) == 1 {
+                                        private += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (resident, private)
+        };
+        let peak = self.peak_resident.fetch_max(resident, Ordering::Relaxed).max(resident);
+        let page = PAGE_SIZE;
+        let commit = self.charged.load(Ordering::Relaxed);
+        let reserved = self.reserved.load(Ordering::Relaxed);
+        Counters {
+            faults: self.faults.load(Ordering::Relaxed),
+            virtual_size: reserved,
+            peak_virtual_size: self.peak_reserved.load(Ordering::Relaxed).max(reserved),
+            working_set: resident * page,
+            peak_working_set: peak * page,
+            private_working_set: private * page,
+            commit: commit * page,
+            peak_commit: self.peak_charged.load(Ordering::Relaxed).max(commit) * page,
+        }
     }
 
     fn uncharge(&self, pages: u64) {
@@ -482,6 +588,7 @@ impl AddressSpace {
                 pages.resize(n, if commit { COMMITTED | pidx } else { pidx });
                 regions.insert(start, Region { start, end: start + len, kind, pages, dying: false, alloc_prot: protect, copies: 0 });
                 self.reserved.fetch_add(len, Ordering::Relaxed);
+                self.note_reserved();
                 Ok((start, len))
             } else {
                 // Commit inside an existing reservation.
@@ -675,6 +782,7 @@ impl AddressSpace {
         self.charge(copies)?;
         regions.insert(start, Region { start, end, kind: Kind::Image(image.clone()), pages, dying: false, alloc_prot: prot::EXECUTE_WRITECOPY, copies });
         self.reserved.fetch_add(end - start, Ordering::Relaxed);
+        self.note_reserved();
         Ok(())
     }
 
@@ -713,6 +821,7 @@ impl AddressSpace {
         let alloc_prot = view.prot;
         regions.insert(start, Region { start, end: start + len, kind: Kind::View(view), pages: state, dying: false, alloc_prot, copies });
         self.reserved.fetch_add(len, Ordering::Relaxed);
+        self.note_reserved();
         Ok(start)
     }
 
@@ -786,6 +895,8 @@ impl AddressSpace {
     /// which sleeps: only when `can_sleep` (no spinlock is held), else the
     /// fault fails with an in-page error.
     pub fn handle_fault(&self, addr: u64, err: u64, can_sleep: bool) -> Fault {
+        self.faults.fetch_add(1, Ordering::Relaxed);
+        FAULTS.fetch_add(1, Ordering::Relaxed);
         // Each read brings a page in; a racing unmap or another fault can
         // only make the next round find something else.
         for _ in 0..4 {

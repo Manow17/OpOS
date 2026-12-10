@@ -24,9 +24,24 @@ pub struct Stats {
     pub idle_since: AtomicU64,
     /// TSC when the CPU came online.
     pub online_tsc: AtomicU64,
+    /// TSC ticks this CPU spent running user code (counted when a thread
+    /// enters the kernel from user mode).
+    pub user_tsc: AtomicU64,
+    /// TSC when this CPU last went to user mode, 0 while it is in the
+    /// kernel.
+    pub user_since: AtomicU64,
 }
 
 impl Stats {
+    /// User time so far, including a stretch in user mode still going on.
+    pub fn user_ticks(&self) -> u64 {
+        let done = self.user_tsc.load(Ordering::Relaxed);
+        match self.user_since.load(Ordering::Relaxed) {
+            0 => done,
+            since => done + cpu::rdtsc().saturating_sub(since),
+        }
+    }
+
     /// Idle time so far, including a halt that is still in progress.
     pub fn idle_ticks(&self) -> u64 {
         let idle = self.idle_tsc.load(Ordering::Relaxed);

@@ -91,6 +91,25 @@ pub struct Process {
     pub group: AtomicU64,
     /// The id of the process that created it (0 for the kernel).
     pub parent: u64,
+    /// When it was made and when it ended (UTC FILETIMEs; 0 while it runs).
+    pub created: u64,
+    pub exit_time: AtomicU64,
+    /// Kernel and user time (TSC ticks) and context switches of its
+    /// threads that have ended (changed under the threads lock, as the
+    /// list of live threads is).
+    dead_kernel: AtomicU64,
+    dead_user: AtomicU64,
+    dead_switches: AtomicU64,
+    /// Most threads it had at once.
+    peak_threads: AtomicUsize,
+}
+
+/// What a process has used of the processor: (kernel, user) TSC ticks
+/// and context switches of all its threads, live and ended.
+pub struct ProcessTimes {
+    pub kernel: u64,
+    pub user: u64,
+    pub switches: u64,
 }
 
 impl Process {
@@ -108,6 +127,46 @@ impl Process {
 
     pub fn thread_count(&self) -> usize {
         self.live.load(Ordering::Relaxed)
+    }
+
+    /// Most threads the process had at once.
+    pub fn peak_threads(&self) -> usize {
+        self.peak_threads.load(Ordering::Relaxed)
+    }
+
+    /// The live threads, in the order they were made.
+    pub fn threads(&self) -> Vec<Arc<Thread>> {
+        self.threads.lock().clone()
+    }
+
+    /// Processor time of all the process's threads, live and ended.
+    pub fn times(&self) -> ProcessTimes {
+        let threads = self.threads.lock();
+        let mut t = ProcessTimes {
+            kernel: self.dead_kernel.load(Ordering::Relaxed),
+            user: self.dead_user.load(Ordering::Relaxed),
+            switches: self.dead_switches.load(Ordering::Relaxed),
+        };
+        for th in threads.iter() {
+            let (k, u) = th.times();
+            t.kernel += k;
+            t.user += u;
+            t.switches += th.switches.load(Ordering::Relaxed);
+        }
+        t
+    }
+
+    /// The program's Win32 path: a disk program's own, a boot program's
+    /// in `C:\Windows\System32`, where programs see the system's files.
+    pub fn image_path(&self) -> String {
+        let name = &self.image.name;
+        if name.contains(':') {
+            name.clone()
+        } else if name.to_ascii_lowercase().ends_with(".exe") {
+            format!("C:\\Windows\\System32\\{name}")
+        } else {
+            format!("C:\\Windows\\System32\\{name}.exe")
+        }
     }
 }
 
@@ -158,8 +217,12 @@ impl UserThread {
     }
 }
 
-static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static PROCESSES: SpinLock<Vec<Arc<Process>>> = SpinLock::new(Vec::new());
+/// Every process that still exists as an object: the live ones and those
+/// that have exited while something (a handle) still holds them.
+/// Kept with their ids, so a lookup upgrades only the one it returns (an
+/// Arc dropped under the lock could be a process's last).
+static ALL: SpinLock<Vec<(u64, alloc::sync::Weak<Process>)>> = SpinLock::new(Vec::new());
 
 /// Live processes.
 pub fn processes() -> Vec<Arc<Process>> {
@@ -168,6 +231,12 @@ pub fn processes() -> Vec<Arc<Process>> {
 
 pub fn find(pid: u64) -> Option<Arc<Process>> {
     PROCESSES.lock().iter().find(|p| p.pid == pid).cloned()
+}
+
+/// The process with id `pid`, live or exited, as long as it exists (what
+/// NtOpenProcess can open).
+pub fn find_any(pid: u64) -> Option<Arc<Process>> {
+    ALL.lock().iter().find(|(id, _)| *id == pid).and_then(|(_, w)| w.upgrade())
 }
 
 /// Starts boot program `name` with `arg` as the entry argument.
@@ -380,7 +449,7 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
     };
     let (peb, _) = aspace.allocate(0, PAGE_SIZE, MEM_RESERVE | MEM_COMMIT, prot::READWRITE, Kind::Private)?;
     let p = Arc::new(Process {
-        pid: NEXT_PID.fetch_add(1, Ordering::Relaxed) * 4,
+        pid: sched::new_client_id(),
         name: String::from(image.name.rsplit('\\').next().unwrap_or(&image.name)),
         aspace,
         image: image.clone(),
@@ -403,6 +472,12 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         console: SpinLock::new(None),
         group: AtomicU64::new(0),
         parent: params.as_ref().map_or(0, |pp| pp.parent),
+        created: crate::time::now_filetime(),
+        exit_time: AtomicU64::new(0),
+        dead_kernel: AtomicU64::new(0),
+        dead_user: AtomicU64::new(0),
+        dead_switches: AtomicU64::new(0),
+        peak_threads: AtomicUsize::new(0),
     });
     // Its own group unless it joins its parent's; attached before it runs.
     let group = params.as_ref().map_or(0, |pp| pp.group);
@@ -411,6 +486,11 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         let _ = crate::wincon::attach(&p, c);
     }
     PROCESSES.lock().push(p.clone());
+    {
+        let mut all = ALL.lock();
+        all.retain(|(_, w)| w.strong_count() > 0);
+        all.push((p.pid, Arc::downgrade(&p)));
+    }
     let fail = |p: &Arc<Process>, e: NtStatus| {
         PROCESSES.lock().retain(|x| !Arc::ptr_eq(x, p));
         p.terminating.store(true, Ordering::Release);
@@ -616,7 +696,8 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
             return Err(e);
         }
         threads.push(t.clone());
-        p.live.fetch_add(1, Ordering::AcqRel);
+        let live = p.live.fetch_add(1, Ordering::AcqRel) + 1;
+        p.peak_threads.fetch_max(live, Ordering::Relaxed);
     }
     if run {
         sched::start(t.clone());
@@ -675,8 +756,15 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
         crate::io::thread_ending(&p, &t);
         // Its windows go, and messages sent to it are answered.
         crate::gui::thread_ending(&t);
+        t.exit_time.store(crate::time::now_filetime(), Ordering::Relaxed);
         let last = {
             let mut threads = p.threads.lock();
+            // Its time so far stays the process's (the little it runs
+            // from here on is not counted).
+            let (k, us) = t.times();
+            p.dead_kernel.fetch_add(k, Ordering::Relaxed);
+            p.dead_user.fetch_add(us, Ordering::Relaxed);
+            p.dead_switches.fetch_add(t.switches.load(Ordering::Relaxed), Ordering::Relaxed);
             threads.retain(|x| !Arc::ptr_eq(x, &t));
             let last = p.live.fetch_sub(1, Ordering::AcqRel) == 1;
             // The first termination decides the exit status. terminate()
@@ -707,6 +795,7 @@ fn finish_process(p: &Arc<Process>, status: NtStatus) {
     let objects = p.handles.lock().take_all();
     drop(objects);
     PROCESSES.lock().retain(|x| !Arc::ptr_eq(x, p));
+    p.exit_time.store(crate::time::now_filetime(), Ordering::Relaxed);
     // Logged before anyone waiting for the exit can run.
     kprintln!("process {} ({}) exited: {:#010x} {}", p.pid, p.name, status as u32, crate::ntstatus::name(status));
     p.exit_status.store(status, Ordering::Release);
@@ -812,6 +901,7 @@ pub fn on_return_to_user() {
             exit_current_thread(status);
         }
         if !suspended {
+            sched::leave_to_user();
             return;
         }
         wait_while_suspended();

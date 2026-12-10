@@ -31,7 +31,7 @@ use crate::ntstatus::*;
 use crate::sched::WaitQueue;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use opos_gdi::region::Op;
 use opos_gdi::{Rect as GRect, Rgn};
 use opos_winabi::gui::{SCENE_ACTIVE, SCENE_DAMAGE, SCENE_DRAWN, SCENE_LEGACY, SceneWindow};
@@ -77,6 +77,8 @@ pub struct ThreadUi {
 }
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+/// The desktop's settings (`DS_*`, NtUserShell SH_DESKTOP).
+static SETTINGS: AtomicU32 = AtomicU32::new(0);
 static SCENE_WAITERS: WaitQueue = WaitQueue::new();
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 /// The desktop's compositor waiting for the scene or the cursor
@@ -95,6 +97,21 @@ pub fn changed() {
 pub fn wait_desktop(cursor: u64, scene: u64, deadline: Option<u64>) -> bool {
     let r = DESKTOP_WAITERS.wait_timeout(|| serial() > scene || super::router::cursor_serial() > cursor, deadline, crate::proc::current_killed);
     matches!(r, crate::sched::WaitResult::Satisfied)
+}
+
+/// The desktop's settings (`DS_*`).
+pub fn desktop() -> u32 {
+    SETTINGS.load(Ordering::Acquire)
+}
+
+/// Sets the desktop's settings; the compositor sees them with the next
+/// scene. Returns them as they were.
+pub fn set_desktop(v: u32) -> u32 {
+    let old = SETTINGS.swap(v, Ordering::AcqRel);
+    if old != v {
+        changed();
+    }
+    old
 }
 
 pub fn serial() -> u64 {
@@ -328,7 +345,7 @@ impl Wm {
         if rgn.is_empty() {
             return rgn;
         }
-        let clip_children = flags & abi::DCX_CLIPCHILDREN != 0 || w.style & WS_CLIPCHILDREN != 0;
+        let clip_children = flags & abi::DCX_CLIPCHILDREN != 0 || (w.style & WS_CLIPCHILDREN != 0 && flags & abi::DCX_KEEP_CHILDREN == 0);
         if clip_children {
             for &c in &w.children {
                 if let Some(cw) = self.get(u64::from(c)) {

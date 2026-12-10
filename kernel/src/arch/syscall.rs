@@ -62,7 +62,8 @@ opos_syscall_entry:
     pushq %r15
     cld
     movq %rsp, %rdi
-    sti
+    # Interrupts stay off until the dispatcher has charged the time spent
+    # in user mode (it enables them).
     call opos_syscall_dispatch
     cli
     # A call that loaded a whole context returns with iretq, which keeps

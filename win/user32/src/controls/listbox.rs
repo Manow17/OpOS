@@ -606,14 +606,14 @@ fn paint(h: usize, hdc: usize) {
         let it = &s.items[i];
         let sel = it.sel && show_sel;
         if sel {
-            let col = if s.focused || s.combo != 0 { draw::SELECTION } else { draw::SELECTION_INACTIVE };
+            let col = if s.focused || s.combo != 0 { draw::selection() } else { draw::SELECTION_INACTIVE };
             c.fill([r[0], r[1], r[2], r[3]], col);
         }
         let color = if sel && (s.focused || s.combo != 0) { draw::cref(draw::SELECTION_TEXT) } else { fg };
         let text: Vec<u16> = if strings(style) { it.text.clone() } else { Vec::new() };
         c.text(font, color, [r[0] + 3, r[1], r[2] - 2, r[3]], &text, draw::DT_SINGLELINE | draw::DT_VCENTER | draw::DT_NOPREFIX | draw::DT_EXPANDTABS);
         if s.focused && i == s.caret && !single(style) {
-            c.frame([r[0], r[1], r[2], r[3]], draw::ACCENT);
+            c.frame([r[0], r[1], r[2], r[3]], draw::accent());
         }
     }
     c.blit(hdc, 0, 0);

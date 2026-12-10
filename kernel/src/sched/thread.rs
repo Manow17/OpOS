@@ -68,6 +68,17 @@ pub struct Thread {
     pub run_tsc: AtomicU64,
     pub(super) slice_start: AtomicU64,
     pub switches: AtomicU64,
+    /// TSC ticks spent in user mode (the rest of `run_tsc` is kernel
+    /// time), counted when the thread enters the kernel from user mode.
+    pub user_tsc: AtomicU64,
+    /// TSC when the thread last went to user mode, 0 while it is in the
+    /// kernel.
+    pub user_since: AtomicU64,
+    /// When the thread was made (a UTC FILETIME; 0 for the boot threads,
+    /// made before the clock).
+    pub created: u64,
+    /// When it ended (a UTC FILETIME; 0 while it runs).
+    pub exit_time: AtomicU64,
     /// Incremented at the start of every timed wait or sleep; a timer entry
     /// only wakes the thread if its sequence number is still current.
     pub(super) wait_seq: AtomicU64,
@@ -113,6 +124,10 @@ impl Thread {
             run_tsc: AtomicU64::new(0),
             slice_start: AtomicU64::new(0),
             switches: AtomicU64::new(0),
+            user_tsc: AtomicU64::new(0),
+            user_since: AtomicU64::new(0),
+            created: if crate::time::tsc_hz() == 0 { 0 } else { crate::time::now_filetime() },
+            exit_time: AtomicU64::new(0),
             wait_seq: AtomicU64::new(0),
             timer_cpu: AtomicUsize::new(usize::MAX),
             user,
@@ -127,6 +142,11 @@ impl Thread {
 
     pub fn is_user(&self) -> bool {
         self.user.is_some()
+    }
+
+    /// True for a CPU's idle thread.
+    pub fn is_idle(&self) -> bool {
+        self.is_idle
     }
 
     pub fn state(&self) -> State {
@@ -162,6 +182,24 @@ impl Thread {
         } else {
             done
         }
+    }
+
+    /// TSC ticks spent in user mode, including a stretch in user mode that
+    /// is still going on.
+    pub fn user_time(&self) -> u64 {
+        let done = self.user_tsc.load(Ordering::Relaxed);
+        let since = self.user_since.load(Ordering::Relaxed);
+        if since != 0 && self.state() == State::Running {
+            done + crate::arch::cpu::rdtsc().saturating_sub(since)
+        } else {
+            done
+        }
+    }
+
+    /// (kernel, user) TSC ticks: the time spent running, split by mode.
+    pub fn times(&self) -> (u64, u64) {
+        let user = self.user_time();
+        (self.run_time().saturating_sub(user), user)
     }
 
     /// Blocks until the thread has exited.

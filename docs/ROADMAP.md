@@ -547,6 +547,35 @@ tests of Phase 4 are.
     (`NtQuerySystemInformation` classes, `GetProcessTimes`), ending
     programs, display and theme settings kept in the registry.
     *Exit:* scripted sessions.
+    *(done)* The kernel times every
+    thread exactly, its user-mode part at the user/kernel transitions (a
+    TSC read at each); process and thread ids follow Windows's (steps of
+    4; 0 idle, 4 System); handles keep the access they were granted, and
+    `OpenProcess`, `TerminateProcess` on another process and the query
+    services check it. `NtQuerySystemInformation` gives Windows's
+    SystemBasicInformation, SystemPerformanceInformation,
+    SystemProcessInformation (its entries, thread entries and extension,
+    its order) and SystemProcessorPerformanceInformation, with the lengths
+    Windows accepts; kernel32 adds `GetProcessTimes`, `GetThreadTimes`,
+    `GetSystemTimes`, `K32EnumProcesses`, `K32GetProcessMemoryInfo`,
+    `K32GetPerformanceInfo`, `GlobalMemoryStatusEx`,
+    `QueryFullProcessImageName` and the image-name functions, and
+    `psapi.dll` forwards to them; `procinfo.c` and `cputimes.c` compare
+    them with Windows byte for byte (printing relations where ids, times
+    and sizes differ). Task Manager (`taskmgr.exe`) lists the processes
+    in an owner-drawn list box with CPU, memory and threads, sorted by any
+    column and sampled once a second, draws CPU and memory graphs with
+    gdi32, finds a process by its typed name and ends it. Settings
+    (`settings.exe`) chooses the wallpaper (four), the accent colour (six)
+    and whether windows animate, keeps them under
+    `HKCU\Software\OpOS\Desktop` and applies them at once (the shell
+    redraws, user32's controls in every program take the accent, the
+    compositor stops animating), and shows the display's size and the
+    system's processors, memory, version and up time. Both are pinned in
+    the dock. The GUI test finds a program in Task Manager's list and
+    ends it (answering the box that asks first), then chooses a wallpaper, an accent and no animations,
+    restarts the shell and sees them kept, and restores the defaults.
+    Left: a light theme (the theme has none).
 15. **Second display back end and the exit tests.** virtio-gpu in 2D
     mode (scan-out resource, transfers and flushes of damaged rectangles,
     a hardware cursor plane) behind the same display interface; real

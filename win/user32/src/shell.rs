@@ -1,9 +1,11 @@
 //! What the desktop shell needs from user32: hot keys (RegisterHotKey,
 //! UnregisterHotKey), the shell hook (RegisterShellHookWindow,
-//! DeregisterShellHookWindow), the work area, and the snap preview the
-//! move loop shows (all through win32u's NtUserShell).
+//! DeregisterShellHookWindow), the work area, the snap preview the
+//! move loop shows, and the desktop's settings the controls draw with
+//! (all through win32u's NtUserShell).
 
 use crate::sys::*;
+use core::sync::atomic::{AtomicU32, Ordering};
 use opos_winabi::user as abi;
 
 #[link(name = "win32u", kind = "raw-dylib")]
@@ -16,6 +18,51 @@ fn call(op: u32, hwnd: usize, a: usize, b: usize) -> Result<u64, ()> {
     // SAFETY: the kernel checks the arguments; `out` is a valid u64.
     let s = unsafe { NtUserShell(op as usize, hwnd, a, b, &mut out as *mut u64 as usize) };
     check(s).map(|_| out)
+}
+
+/// The desktop's settings (`DS_*`) as this process last read them (not
+/// yet read: `UNREAD`, which no settings are).
+static DESKTOP: AtomicU32 = AtomicU32::new(UNREAD);
+const UNREAD: u32 = u32::MAX;
+
+/// The desktop's settings (`DS_*`): read from the kernel when first asked
+/// for, again by [`desktop_changed`].
+pub fn desktop() -> u32 {
+    let v = DESKTOP.load(Ordering::Relaxed);
+    if v != UNREAD {
+        return v;
+    }
+    let v = call(abi::SH_DESKTOP, 0, 0, 0).map_or(0, |v| v as u32);
+    DESKTOP.store(v, Ordering::Relaxed);
+    v
+}
+
+/// The accent colour (0xRRGGBB) the desktop's settings choose.
+pub fn accent() -> u32 {
+    abi::accent_of(desktop())
+}
+
+/// WM_SETTINGCHANGE: reads the desktop's settings again; if the controls'
+/// colours changed, this process's windows are drawn again (each
+/// top-level window gets the message, but the first one to take it
+/// redraws them all).
+pub fn desktop_changed() {
+    let old = DESKTOP.load(Ordering::Relaxed);
+    let v = call(abi::SH_DESKTOP, 0, 0, 0).map_or(0, |v| v as u32);
+    DESKTOP.store(v, Ordering::Relaxed);
+    if old == UNREAD || (old ^ v) & abi::DS_ACCENT == 0 {
+        return;
+    }
+    // SAFETY: a plain call.
+    let me = unsafe { GetCurrentProcessId() };
+    for h in crate::window::list(0, 0, false) {
+        let mut pid = 0;
+        // SAFETY: a valid out pointer.
+        unsafe { crate::window::GetWindowThreadProcessId(h, &mut pid) };
+        if pid == me {
+            crate::paint::invalidate(h, None, abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME | abi::RDW_ALLCHILDREN);
+        }
+    }
 }
 
 /// The work area (where windows are maximized and snapped), on the

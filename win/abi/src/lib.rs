@@ -108,7 +108,9 @@ pub mod gui {
     pub struct SceneHeader {
         pub serial: u64,
         pub count: u32,
-        pub reserved: u32,
+        /// The desktop's settings (`user::DS_*`, NtUserShell
+        /// SH_DESKTOP).
+        pub desktop: u32,
     }
 
     /// Most damage rectangles a scene entry carries (more become their
@@ -618,6 +620,22 @@ pub mod user {
     /// SHELL: reads `hwnd`'s compose value (SH_SET_COMPOSE's `a`) into
     /// `out`.
     pub const SH_GET_COMPOSE: u32 = 8;
+    /// SHELL: the desktop's settings (`DS_*`): `b` = 1 sets them to `a`
+    /// (any process may: Settings does, and the shell when it starts,
+    /// from the registry), 0 reads them; `out` gets them as they were.
+    /// The compositor finds them in each SceneHeader, user32's controls
+    /// read them when they first draw and again on WM_SETTINGCHANGE.
+    pub const SH_DESKTOP: u32 = 9;
+    /// Desktop settings: the accent colour (0xRRGGBB; 0 is the theme's
+    /// own, [`theme::ACCENT`](crate::theme::ACCENT)).
+    pub const DS_ACCENT: u32 = 0x00FF_FFFF;
+    /// Desktop settings: windows and the shell's panels appear, close,
+    /// minimize and restore at once, without animations.
+    pub const DS_NO_ANIMATIONS: u32 = 1 << 24;
+    /// The accent colour (0xRRGGBB) of desktop settings `ds`.
+    pub const fn accent_of(ds: u32) -> u32 {
+        if ds & DS_ACCENT == 0 { crate::theme::ACCENT & 0xFF_FFFF } else { ds & DS_ACCENT }
+    }
 
     /// CLIPBOARD: OpenClipboard(`a` = hwnd, 0 for none): the calling
     /// thread opens it (again, with the same window: `out` gets 2, else
@@ -855,6 +873,11 @@ pub mod user {
     pub const DCX_CLIPCHILDREN: u32 = 0x8;
     pub const DCX_CLIPSIBLINGS: u32 = 0x10;
     pub const DCX_INTERSECTRGN: u32 = 0x80;
+    /// OpOS's own: the window's children stay in its visible area even
+    /// if it has WS_CLIPCHILDREN (the parent's area a CS_PARENTDC or
+    /// DCX_PARENTCLIP DC of a child gets; measured: the parent's
+    /// WS_CLIPCHILDREN does not take the children out of it).
+    pub const DCX_KEEP_CHILDREN: u32 = 0x8000_0000;
 
     /// What GET_DC_INFO says about a DC.
     #[repr(C)]
@@ -1546,9 +1569,16 @@ pub mod sys {
     /// IO_STATUS_BLOCK*): writes the pages views of a file wrote in the
     /// range back to the file (FlushViewOfFile).
     pub const NT_FLUSH_VIRTUAL_MEMORY: u32 = 88;
+    /// NtOpenProcess(out handle, access, object attributes* or 0 (only
+    /// OBJ_INHERIT is looked at), CLIENT_ID*): a process by its id, with
+    /// the access asked for (generic rights mapped, MAXIMUM_ALLOWED gives
+    /// all). The idle process (0) and an id no process has are
+    /// STATUS_INVALID_CID, the System process (4) STATUS_ACCESS_DENIED. A
+    /// process that has exited can be opened while handles to it remain.
+    pub const NT_OPEN_PROCESS: u32 = 89;
 
     /// One past the highest system call number.
-    pub const COUNT: u32 = 89;
+    pub const COUNT: u32 = 90;
 
     /// Set in `eax` together with the service number when the arguments
     /// are passed as a block: `rdx` points at an array of 64-bit values and
@@ -2152,6 +2182,7 @@ pub mod dll {
     pub const VERSION: u64 = 0x7FFA_8000_0000;
     pub const WIN32U: u64 = 0x7FFA_9000_0000;
     pub const GDI32: u64 = 0x7FFA_A000_0000;
+    pub const PSAPI: u64 = 0x7FFA_B000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2166,6 +2197,7 @@ pub mod dll {
         ("version.dll", VERSION),
         ("win32u.dll", WIN32U),
         ("gdi32.dll", GDI32),
+        ("psapi.dll", PSAPI),
     ];
 }
 

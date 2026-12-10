@@ -111,6 +111,10 @@ enables the local APIC and timer and becomes that CPU's idle thread.
 * The timer is tickless. It is only armed for the next sleeper deadline or
   when another thread waits for the CPU, so an idle CPU takes no timer
   interrupts at all.
+* Processor time is measured, not sampled (there is no tick to sample
+  at): each run of a thread is timed with the TSC at the context
+  switches, and its user-mode part at the user/kernel transitions
+  (see "Process information, Task Manager and Settings").
 * An idle CPU steals unpinned threads from busy CPUs before it halts. When a
   CPU requeues a preempted thread, it nudges an idle CPU to take it.
 * Context switches happen with interrupts off. A per-thread `on_cpu` flag
@@ -1825,7 +1829,12 @@ being drawn.
   rectangles (clipped by siblings and children as the styles and flags
   say, by the parent with DCX_PARENTCLIP, by a region or the update
   region); gdi32 makes a DC on those pixels. Cached DCs are released
-  with `ReleaseDC`; class and own DCs (CS_OWNDC, CS_CLASSDC) stay.
+  with `ReleaseDC`; class and own DCs (CS_OWNDC, CS_CLASSDC) stay. A
+  child whose class has CS_PARENTDC (every standard control's) and
+  that has neither WS_CLIPSIBLINGS nor WS_CLIPCHILDREN gets its
+  parent's visible client area, the children left in even when the
+  parent has WS_CLIPCHILDREN (`DCX_KEEP_CHILDREN`, OpOS's own flag to
+  the kernel), as measured (`wndparentdc.c`).
 * **Activation and focus.** The kernel keeps each thread's active and
   focus window and the foreground window; user32 sends WM_NCACTIVATE,
   WM_ACTIVATE, WM_ACTIVATEAPP, WM_SETFOCUS and WM_KILLFOCUS in the
@@ -2062,7 +2071,8 @@ rectangle, as Windows does.
 under `HKLM\SOFTWARE\OpOS\Shell\Programs`: each subkey is a program
 named after it, with `Command` (the command line, REG_SZ) and `Pinned`
 (anything but 0 pins it to the dock), plus a built-in table for OpOS's
-own desktop programs (the Terminal, pinned, since piece 12). A built-in
+own desktop programs (the Terminal since piece 12, Task Manager and
+Settings since piece 14, all pinned). A built-in
 program also names the class of its windows: those windows are the
 program's whoever made them (the Terminal's window belongs to the
 `terminal.exe` that kernel32 starts for the console, not to the one the
@@ -2074,6 +2084,17 @@ belongs to a program when its process is one the shell started for that
 program; other windows get a dock item of their own. Programs started
 by bare name (`opshell`) come from the initrd: CreateProcess searches
 the initrd's programs last, as Windows searches the system directory.
+The dock's active item is the one of the foreground window's last
+owner (since piece 14): a program's message box or dialog, which has no
+dock item of its own, keeps the program's bar.
+
+**Settings.** The shell draws the wallpaper and its accents as the
+desktop's settings say (see "Process information, Task Manager and
+Settings"): it reads them from the registry when it starts, gives the
+accent and the animations to the kernel, and reads them again on
+WM_SETTINGCHANGE. A dock tile shows a program's first letter, or the
+first letters of its first two words (TM for Task Manager, beside the
+Terminal's T).
 
 **Toasts.** A program raises one by sending WM_COPYDATA to the shell's
 main window (class `OpShell`, `FindWindow`), dwData 1, the title and the
@@ -2390,6 +2411,13 @@ Windows's raw input.
   The figures are OPOS-METRIC lines (they never fail the suite); the
   60 fps exit criterion is read from them on a quiet host, like the other
   performance targets.
+* **Masks** (piece 14). Some windows show what changes from run to run:
+  Task Manager's graphs and its list's numbers, Settings' up time and
+  version. The compositor names those screen rectangles in the shot line
+  (`mask=x0,y0,x1,y1,...`, from the programs' own layout files, which it
+  includes with `#[path]`), and the harness paints them one grey before
+  it compares the screenshot or writes the reference, so the rest of the
+  window is still compared exactly.
 * **Both display back ends** (piece 15). The screenshot scenes run twice:
   on QEMU's standard VGA (the firmware's framebuffer) and on
   `virtio-gpu-pci` alone (OpOS's virtio-gpu driver, with the USB devices
@@ -2841,6 +2869,115 @@ Where opsh deliberately differs from cmd.exe:
   them, writing into the pipe, and read no input.
 * Its own commands give 0 or 1; a program that cannot be found gives 9009
   ("opsh: NAME: no such program").
+
+### Process information, Task Manager and Settings (piece 14 built)
+
+**What the kernel counts.** Every thread's processor time is exact, not
+sampled: the scheduler adds each run (TSC at switch-in to switch-out) to
+the thread's run time, and the user-mode part is timed at the mode
+changes. The system call entry no longer enables interrupts in assembly:
+the Rust dispatcher first calls `sched::enter_from_user` (one `rdtsc`; the
+stretch since the last return to user mode goes to the thread's and the
+CPU's user time) and then enables them; interrupts and exceptions from
+user mode do the same, and `on_return_to_user` takes the second
+timestamp (`leave_to_user`) as the last thing before `sysret`/`iretq`.
+Only the owning CPU writes these counters, with interrupts off, so they
+are plain loads and stores (no locked instructions); other CPUs read
+them. Kernel time is run time less user time; the idle threads' run time
+is the CPU's idle time. A thread's times go to its process when it
+exits, so a process's times keep its dead threads'. Windows samples at
+its 15.625 ms clock tick instead (its times come in multiples of
+156,250); OpOS's are exact, and the C tests print only relations that
+hold for both.
+
+| Path | What it costs |
+| --- | --- |
+| A system call round trip (`user_syscall_round_trip_ns`, QEMU/TCG) | Two TSC reads and about ten plain loads and stores more than before. Measured back to back against 289c34e, the builds run one after the other (A B C C B A, twice) on a quiet host: 282-295 ns before, 330-343 ns with the accounting (+50 ns, +17 %), 295-309 ns with the accounting but its two TSC reads replaced by loads. On a busy host: 511-520, 589-608 and 538-548 ns (+80 ns, +15 %). About two thirds of the cost are the two TSC reads (under TCG each is a call into the emulator); the rest is less than a third read. Keeping one stamp (the CPU's, not also the thread's) saved nothing measurable. |
+
+**Ids and access.** Process and thread ids come from one counter in steps
+of 4 from 8 (Windows's CIDs: 0 is the idle process, 4 the System
+process). Handles now keep the access they were granted (`Slot::Used`
+carries it; `DuplicateHandle` and inheritance copy it): `OpenProcess`
+(NtOpenProcess, service 89) maps the generic rights, grants what was
+asked (PROCESS_QUERY_INFORMATION brings PROCESS_QUERY_LIMITED_INFORMATION),
+and the process services check it: TerminateProcess needs
+PROCESS_TERMINATE, the query services one of the two query rights,
+waiting SYNCHRONIZE. Handles made by the system itself (CreateProcess's,
+GetCurrentProcess) have every right. A process that has exited can still
+be opened while a handle to it remains; ids 0 and 4 are refused as
+Windows refuses them (87 and 5).
+
+**The information classes.** NtQuerySystemInformation's
+SystemProcessInformation (5) writes Windows's 0x100-byte entries (with
+the 0x50-byte thread entries and the 0x170-byte extension after them),
+the names after each entry with their MaximumLength rounded up to 8, in
+Windows's order: the idle process (no name; one thread per CPU), System
+(the kernel's own threads), then the processes in the order they were
+made. Exited processes are not listed. SystemPerformanceInformation (2)
+and SystemProcessorPerformanceInformation (8, kernel time including
+idle, as on Windows) follow the lengths Windows accepts, measured with
+probes: 2 takes 312 to 376 bytes, 8 any non-zero multiple of 48; a buffer
+not 4-aligned is STATUS_DATATYPE_MISALIGNMENT. NtQueryInformationProcess
+adds times (4), VM counters (3: 88, 96 or 112 bytes from a walk of the
+address space's page tables: the working set is the present pages, the
+private ones those with one reference), the image's native and Win32
+paths (27, 43); NtQueryInformationThread its times (1). kernel32 builds
+OpenProcess, GetProcessTimes, GetThreadTimes, GetSystemTimes,
+K32EnumProcesses, K32GetProcessMemoryInfo, K32GetPerformanceInfo,
+GlobalMemoryStatusEx, QueryFullProcessImageName and
+K32GetProcessImageFileName / K32GetModuleFileNameEx on them; `psapi.dll`
+(`win/psapi`, base 0x7FFA_B000_0000) forwards its names to kernel32's
+K32 functions, as Windows's does. `procinfo.c` and `cputimes.c` compare
+all of it with Windows.
+
+**Desktop settings.** Settings writes three REG_DWORD values under
+`HKEY_CURRENT_USER\Software\OpOS\Desktop` (`theme::SETTINGS_KEY`):
+`Wallpaper` (an index into `opos_gfx::wallpaper::ALL`: Dusk, Lagoon,
+Ember, Graphite), `AccentColor` (0xRRGGBB; 0 is the theme's) and
+`Animations`. The accent and the animations are also one kernel word,
+`NtUserShell(SH_DESKTOP)` (`DS_ACCENT`, `DS_NO_ANIMATIONS`; any process
+may set it), which the kernel hands the compositor in every scene header
+(`SceneHeader::desktop`); setting it bumps the scene's serial. The shell
+sets it from the registry when it starts, so the choices outlast the
+desktop; Settings sets it too and then broadcasts WM_SETTINGCHANGE
+(PostMessage to HWND_BROADCAST). Who uses what:
+
+| Setting | Used by | How it changes live |
+| --- | --- | --- |
+| Wallpaper | the shell, which draws it (`opos_gfx::wallpaper::draw`, integers only, the same pixels everywhere) | WM_SETTINGCHANGE: the shell reads the registry again and repaints its wallpaper window |
+| Accent | the shell (the dock's active bar and dots, the launcher's selection and caret, toasts), user32's controls (checked boxes, default and pushed buttons, focus rings, selections), Task Manager's selected row | the shell on WM_SETTINGCHANGE; user32 reads the word when a control first draws and again in DefWindowProc's WM_SETTINGCHANGE, and then invalidates every window of its process (the first top-level window to get the broadcast does it for all) |
+| Animations | the compositor: off, every opening, closing, minimizing, restoring and snap-preview animation takes one frame | the next scene header |
+
+The theme has no light variant, so Settings offers none. The display's
+size is shown read-only: the display keeps the firmware's mode.
+
+**Task Manager** (`taskmgr.exe`, `desktop/taskmgr`, no_std Rust on the
+shared `desktop/winapp` crate) is built from standard controls: an
+owner-drawn list box (LBS_OWNERDRAWFIXED | LBS_WANTKEYBOARDINPUT) under
+headings it draws itself, a push button, a static control, and two
+graphs drawn with gdi32 (Polygon for the area, Polyline for the line,
+off the screen and copied with BitBlt). It samples once a second:
+SystemProcessInformation for the processes, SystemProcessorPerformance-
+Information for the processors' busy share, GlobalMemoryStatusEx for
+memory; a process's CPU is its threads' time since the last sample over
+all the processors' time since then (the idle process shows the idle
+share, as Windows's does). A heading sorts (again: the other way);
+letters typed in the list find a process by name (WM_CHARTOITEM, letters
+within a second add up); End task or Delete asks first (MessageBox,
+Yes and No, No the default; asked outside the window's state, so the
+window keeps sampling and painting under the modal box), then opens the
+process with PROCESS_TERMINATE | SYNCHRONIZE, ends it with exit code 1 and waits up to
+a second for it before sampling again, so the list does not show it
+going. **Settings** (`settings.exe`, `desktop/settings`) draws the
+wallpapers' pictures and the accents' swatches as owner-drawn buttons
+and shows the processors, memory, version and up time.
+
+Where they deliberately differ from Windows: one page each, no tabs
+(Windows's Task Manager has Processes, Performance, Details and more);
+no per-process disk or network columns, no "more details" tree of apps
+and background processes; End task asks before every process
+(Windows 11's asks only in some cases, such as a system process or a
+process tree).
 
 ## Testing
 

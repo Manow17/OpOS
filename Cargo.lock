@@ -148,10 +148,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-psapi"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-rtl"
 version = "0.1.0"
 dependencies = [
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-settings"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gfx",
+ "opos-winabi",
+ "opos-winapp",
 ]
 
 [[package]]
@@ -168,6 +186,16 @@ dependencies = [
 [[package]]
 name = "opos-storage"
 version = "0.1.0"
+
+[[package]]
+name = "opos-taskmgr"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-winabi",
+ "opos-winapp",
+]
 
 [[package]]
 name = "opos-terminal"
@@ -242,6 +270,13 @@ dependencies = [
 [[package]]
 name = "opos-winabi"
 version = "0.1.0"
+
+[[package]]
+name = "opos-winapp"
+version = "0.1.0"
+dependencies = [
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-winrunner"

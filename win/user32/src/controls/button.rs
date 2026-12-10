@@ -531,7 +531,7 @@ fn paint(h: usize, hdc: usize, action: u32) {
         let (fill, edge, fg) = if disabled {
             (draw::DISABLED_FACE, draw::DISABLED_BORDER, draw::DISABLED_TEXT)
         } else if default || (style & BS_PUSHLIKE != 0 && check != 0) {
-            (if pushed { draw::ACCENT_PRESSED } else { draw::ACCENT }, if pushed { draw::ACCENT_PRESSED } else { draw::ACCENT }, draw::ACCENT_TEXT)
+            (if pushed { draw::accent_pressed() } else { draw::accent() }, if pushed { draw::accent_pressed() } else { draw::accent() }, draw::ACCENT_TEXT)
         } else {
             (if on { draw::FACE_PRESSED } else { draw::FACE }, draw::BORDER, draw::TEXT)
         };
@@ -541,7 +541,7 @@ fn paint(h: usize, hdc: usize, action: u32) {
             if default {
                 c.rim([2, 2, w - 2, ht - 2], 2, draw::ACCENT_TEXT);
             } else {
-                c.ring(r, opos_winabi::theme::BUTTON_RADIUS as i32, 2, draw::ACCENT);
+                c.ring(r, opos_winabi::theme::BUTTON_RADIUS as i32, 2, draw::accent());
             }
         }
         let flags = align(style, draw::DT_CENTER, draw::DT_VCENTER) | prefix;
@@ -578,7 +578,7 @@ fn paint(h: usize, hdc: usize, action: u32) {
         let (face, edge) = if disabled {
             (draw::DISABLED_FACE, draw::DISABLED_BORDER)
         } else if on {
-            (if pushed { draw::ACCENT_PRESSED } else { draw::ACCENT }, if pushed { draw::ACCENT_PRESSED } else { draw::ACCENT })
+            (if pushed { draw::accent_pressed() } else { draw::accent() }, if pushed { draw::accent_pressed() } else { draw::accent() })
         } else {
             (if pushed { draw::FACE_PRESSED } else { 0xFFFFFF }, draw::BORDER_STRONG)
         };

@@ -89,6 +89,9 @@ struct Win {
     minimized: bool,
     /// The snap preview shown under it while it is dragged.
     preview: Option<Preview>,
+    /// How many times the program's pixels were copied in (the test
+    /// scenes wait for a window to be drawn again).
+    updates: u32,
 }
 
 /// A snap preview: a glass layer growing from the window to where it
@@ -181,6 +184,8 @@ pub struct Windows {
     frame: u64,
     /// The cursor: where, and whether a button is held.
     cursor: Option<(i32, i32, bool)>,
+    /// The desktop's settings (`user::DS_*`) as the last scene had them.
+    desktop: u32,
 }
 
 /// Copies rectangle `r` (surface coordinates) of a surface into `img` at
@@ -313,7 +318,15 @@ impl Windows {
             screen,
             frame: 0,
             cursor: None,
+            desktop: 0,
         }
+    }
+
+    /// Frames of an animation that takes `n` frames: one when the
+    /// desktop's settings say windows go without animations.
+    fn quick(&self) -> impl Fn(u32) -> u32 + use<> {
+        let off = self.desktop & ua::DS_NO_ANIMATIONS != 0;
+        move |n| if off { 1 } else { n }
     }
 
     /// The serial of the scene last read (OpWaitDesktop waits for the
@@ -402,6 +415,23 @@ impl Windows {
         self.find(title).map(|w| (w.e.client[2] - w.e.client[0], w.e.client[3] - w.e.client[1]))
     }
 
+    /// The client area, on the screen, of the window whose text starts
+    /// with `title`, as the scene last showed it.
+    pub fn client_of(&self, title: &str) -> Option<[i32; 4]> {
+        self.find(title).map(|w| w.e.client)
+    }
+
+    /// How many times the pixels of the window whose text starts with
+    /// `title` were copied in since it appeared.
+    pub fn updates_of(&self, title: &str) -> Option<u32> {
+        self.find(title).map(|w| w.updates)
+    }
+
+    /// The desktop's settings (`user::DS_*`) as the last scene had them.
+    pub fn desktop(&self) -> u32 {
+        self.desktop
+    }
+
     /// The whole text of the window whose text starts with `title`.
     pub fn title_of(&self, title: &str) -> Option<alloc::string::String> {
         self.find(title).map(|w| alloc::string::String::from_utf16_lossy(&w.title))
@@ -456,6 +486,7 @@ impl Windows {
             return None;
         }
         self.serial = h.serial;
+        self.desktop = h.desktop;
         Some(self.buf[..(h.count as usize).min(self.buf.len())].to_vec())
     }
 
@@ -499,6 +530,7 @@ impl Windows {
     /// `e` asks.
     fn preview(&mut self, scene: &mut Scene, i: usize, e: &SceneWindow) -> bool {
         let frame = self.frame;
+        let quick = self.quick();
         let w = &mut self.wins[i];
         let want = rect_of(e.preview);
         match (&mut w.preview, want.is_empty()) {
@@ -525,7 +557,7 @@ impl Windows {
                 scene.set_rect(layer, want);
                 scene.set_glass(layer, Rect::new(0, 0, want.width(), want.height()));
                 let fade = p.is_none();
-                *p = Some(Preview { layer, to: want, from, fade, anim: Anim::new(frame, t::PREVIEW_FRAMES, Ease::OutCubic) });
+                *p = Some(Preview { layer, to: want, from, fade, anim: Anim::new(frame, quick(t::PREVIEW_FRAMES), Ease::OutCubic) });
                 true
             }
         }
@@ -534,6 +566,7 @@ impl Windows {
     fn apply(&mut self, scene: &mut Scene, list: &[SceneWindow]) -> bool {
         let mut changed = false;
         let frame = self.frame;
+        let quick = self.quick();
         let screen = self.screen;
         for e in list {
             let dock = self.dock_of(e);
@@ -568,9 +601,10 @@ impl Windows {
                     title,
                     text_serial: Some(e.text_serial),
                     hover: 0,
-                    motion: (tr != ua::TRANSITION_NONE).then(|| Motion { kind: Kind::Open, anim: Anim::new(frame, frames(tr, true), Ease::OutCubic) }),
+                    motion: (tr != ua::TRANSITION_NONE).then(|| Motion { kind: Kind::Open, anim: Anim::new(frame, quick(frames(tr, true)), Ease::OutCubic) }),
                     minimized: false,
                     preview: None,
+                    updates: 0,
                 };
                 Self::shape(scene, &w);
                 // Opening: drawn from the first frame of the motion.
@@ -599,7 +633,7 @@ impl Windows {
                 if !w.minimized {
                     w.minimized = true;
                     w.hover = 0;
-                    w.motion = Some(Motion { kind: Kind::Minimize, anim: Anim::new(frame, t::MINIMIZE_FRAMES, Ease::InOutCubic) });
+                    w.motion = Some(Motion { kind: Kind::Minimize, anim: Anim::new(frame, quick(t::MINIMIZE_FRAMES), Ease::InOutCubic) });
                     changed = true;
                 }
                 w.e.style = e.style;
@@ -643,7 +677,7 @@ impl Windows {
                 Self::shape(scene, w);
                 if restoring {
                     w.minimized = false;
-                    w.motion = Some(Motion { kind: Kind::Restore, anim: Anim::new(frame, t::RESTORE_FRAMES, Ease::OutCubic) });
+                    w.motion = Some(Motion { kind: Kind::Restore, anim: Anim::new(frame, quick(t::RESTORE_FRAMES), Ease::OutCubic) });
                     scene.set_visible(w.body, true);
                     if let Some(s) = w.shadow {
                         scene.set_visible(s, true);
@@ -655,7 +689,7 @@ impl Windows {
             if restoring {
                 // Restored to the same size: the same surface.
                 w.minimized = false;
-                w.motion = Some(Motion { kind: Kind::Restore, anim: Anim::new(frame, t::RESTORE_FRAMES, Ease::OutCubic) });
+                w.motion = Some(Motion { kind: Kind::Restore, anim: Anim::new(frame, quick(t::RESTORE_FRAMES), Ease::OutCubic) });
                 scene.set_visible(w.body, true);
                 if let Some(s) = w.shadow {
                     scene.set_visible(s, true);
@@ -710,6 +744,7 @@ impl Windows {
             let w = &mut self.wins[i];
             let n = (e.damage_count as usize).min(abi::SCENE_DAMAGE);
             if n > 0 {
+                w.updates = w.updates.wrapping_add(1);
                 let (dx, dy) = (w.geo.window.x0 - w.geo.visible.x0, w.geo.window.y0 - w.geo.visible.y0);
                 let (body, view, inner, alpha) = (w.body, w.view, w.geo.inner, w.alpha());
                 if let Some(img) = scene.image_mut(body) {
@@ -747,7 +782,7 @@ impl Windows {
                     shadow_r: shadow_radius(&w.geo, w.e.compose),
                     active: w.shadow_active(),
                     transition: tr,
-                    anim: Anim::new(frame, frames(tr, false), Ease::InCubic),
+                    anim: Anim::new(frame, quick(frames(tr, false)), Ease::InCubic),
                 });
             }
             changed = true;

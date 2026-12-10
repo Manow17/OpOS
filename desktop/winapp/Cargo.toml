@@ -1,0 +1,15 @@
+[package]
+name = "opos-winapp"
+description = "What OpOS's own Win32 desktop programs (Task Manager, Settings) share: the system's functions, the heap, logging, drawing helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }

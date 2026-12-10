@@ -158,7 +158,15 @@ impl CpuSched {
     }
 }
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// Thread and process ids come from one counter, in steps of 4, as
+/// Windows hands out both from one table: an id names a process or a
+/// thread, never both. 0 is the idle process and 4 the System process.
+static NEXT_ID: AtomicU64 = AtomicU64::new(8);
+
+/// A new thread or process id (a multiple of 4, never 0 or 4).
+pub fn new_client_id() -> u64 {
+    NEXT_ID.fetch_add(4, Ordering::Relaxed)
+}
 static THREADS: SpinLock<Vec<Weak<Thread>>> = SpinLock::new(Vec::new());
 
 /// Dead threads waiting for the reaper (see [`finish_switch`]).
@@ -261,7 +269,7 @@ pub fn spawn_with<F: FnOnce() + Send + 'static>(name: &str, priority: u8, pin: O
         assert!(percpu::get(c).is_some_and(|p| p.online.load(Ordering::Acquire)), "CPU {c} is not online");
     }
     let stack = kstack::alloc().expect("out of memory for a kernel stack");
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = new_client_id();
     let t = Arc::new(Thread::new(id, name, priority, pin, false, Some(stack), Some(Box::new(f)), None));
     t.last_cpu.store(cpu_index(), Ordering::Relaxed);
     prepare_stack(&t);
@@ -275,7 +283,7 @@ pub fn spawn_with<F: FnOnce() + Send + 'static>(name: &str, priority: u8, pin: O
 /// there is no memory for a kernel stack.
 pub fn new_user_thread(name: &str, priority: u8, user: crate::proc::UserThread) -> Option<Arc<Thread>> {
     let stack = kstack::alloc()?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = new_client_id();
     let t = Arc::new(Thread::new(id, name, priority, None, false, Some(stack), None, Some(user)));
     t.last_cpu.store(cpu_index(), Ordering::Relaxed);
     prepare_stack(&t);
@@ -305,7 +313,7 @@ pub fn init_bsp() {
     let cpu = percpu::this();
     let s = &cpu.sched;
     let kmain = Arc::new(Thread::new(
-        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        new_client_id(),
         "kmain",
         DEFAULT_PRIORITY,
         None,
@@ -322,7 +330,7 @@ pub fn init_bsp() {
 
     let idle_stack = kstack::alloc().expect("out of memory for the idle stack");
     let idle = Arc::new(Thread::new(
-        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        new_client_id(),
         "idle0",
         0,
         Some(cpu.index),
@@ -351,7 +359,7 @@ pub fn init_ap(cpu: &'static PerCpu) {
     // SAFETY: own CPU, interrupts disabled.
     let stack = unsafe { (*cpu.boot_stack.get()).take() };
     let idle = Arc::new(Thread::new(
-        NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        new_client_id(),
         &format!("idle{}", cpu.index),
         0,
         Some(cpu.index),
@@ -808,6 +816,44 @@ pub(crate) fn on_reschedule_ipi() {
         s.need_resched.store(true, Ordering::Relaxed);
     }
     rearm(cpu);
+}
+
+/// Called with interrupts off on every entry to the kernel from user mode
+/// (system calls, interrupts and exceptions): the stretch in user mode
+/// that ends here goes to the running thread's and this CPU's user time.
+#[inline]
+pub fn enter_from_user() {
+    // Only this CPU writes its counters, and the running thread's, and
+    // only with interrupts off: plain loads and stores, no locked
+    // instructions (this runs on every system call). Other CPUs only read
+    // them.
+    let cpu = percpu::this();
+    let since = cpu.stats.user_since.load(Ordering::Relaxed);
+    if since == 0 {
+        return;
+    }
+    cpu.stats.user_since.store(0, Ordering::Relaxed);
+    let spent = cpu::rdtsc().saturating_sub(since);
+    let add = |c: &core::sync::atomic::AtomicU64| c.store(c.load(Ordering::Relaxed).wrapping_add(spent), Ordering::Relaxed);
+    add(&cpu.stats.user_tsc);
+    // SAFETY: own CPU, interrupts disabled.
+    if let Some(t) = unsafe { (*cpu.sched.current.get()).as_deref() } {
+        add(&t.user_tsc);
+        t.user_since.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Called with interrupts off right before the running thread returns to
+/// user mode: its user time starts counting.
+#[inline]
+pub fn leave_to_user() {
+    let cpu = percpu::this();
+    let now = cpu::rdtsc();
+    cpu.stats.user_since.store(now, Ordering::Relaxed);
+    // SAFETY: own CPU, interrupts disabled.
+    if let Some(t) = unsafe { (*cpu.sched.current.get()).as_deref() } {
+        t.user_since.store(now, Ordering::Relaxed);
+    }
 }
 
 /// Accounts the end of a halt period (called on interrupt entry and after `hlt`).

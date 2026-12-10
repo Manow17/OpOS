@@ -179,6 +179,15 @@ unsafe extern "system" {
     pub fn OpReadScene(handle: usize, after: u64, header: *mut u8, entries: *mut u8, capacity: u32, timeout: *const i64) -> i32;
     pub fn OpMapSurface(handle: usize, hwnd: usize, out: *mut u8) -> i32;
     pub fn OpWaitDesktop(handle: usize, cursor: u64, scene: u64, timeout: *const i64) -> i32;
+    fn NtUserShell(op: usize, hwnd: usize, a: usize, b: usize, out: usize) -> i32;
+}
+
+/// Sets the desktop's settings (`user::DS_*`, NtUserShell SH_DESKTOP);
+/// whether the kernel took them.
+pub fn set_desktop_settings(v: u32) -> bool {
+    let mut out = 0u64;
+    // SAFETY: plain values and a valid out pointer.
+    unsafe { NtUserShell(opos_winabi::user::SH_DESKTOP as usize, 0, v as usize, 1, (&raw mut out) as usize) >= 0 }
 }
 
 /// Unmaps a view this process mapped.

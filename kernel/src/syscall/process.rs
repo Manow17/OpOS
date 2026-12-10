@@ -282,9 +282,158 @@ fn tls_information(p: &Arc<Process>, buf: u64, len: u32) -> SysResult {
     })
 }
 
+const PROCESS_VM_COUNTERS: u32 = 3;
+const PROCESS_TIMES: u32 = 4;
+const PROCESS_IMAGE_FILE_NAME: u32 = 27;
+const PROCESS_IMAGE_FILE_NAME_WIN32: u32 = 43;
+
+/// TSC ticks to 100 ns units (FILETIME's).
+pub fn ticks_100ns(ticks: u64) -> u64 {
+    crate::time::ticks_to_ns(ticks) / 100
+}
+
+/// Writes `data` (all of it) and its length, or fails with
+/// STATUS_INFO_LENGTH_MISMATCH when `len` is not one of the sizes `fits`
+/// accepts (the out length untouched, as Windows leaves it).
+fn reply(buf: u64, len: u32, out_len: u64, data: &[u8]) -> SysResult {
+    uaccess::copy_to_user(buf, &data[..(len as usize).min(data.len())])?;
+    if out_len != 0 {
+        write::<u32>(out_len, (len as usize).min(data.len()) as u32)?;
+    }
+    Ok(SUCCESS)
+}
+
+/// A UNICODE_STRING followed by its text and a NUL, its buffer pointing
+/// after it (ProcessImageFileName*'s layout); needs 16 + 2 (n + 1) bytes,
+/// else STATUS_INFO_LENGTH_MISMATCH with the length needed.
+fn reply_string(buf: u64, len: u32, out_len: u64, text: &str) -> SysResult {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let need = 16 + 2 * (units.len() + 1);
+    if (len as usize) < need {
+        if out_len != 0 {
+            write::<u32>(out_len, need as u32)?;
+        }
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    let mut b = alloc::vec![0u8; need];
+    let n = (units.len() * 2) as u16;
+    b[0..2].copy_from_slice(&n.to_le_bytes());
+    b[2..4].copy_from_slice(&(n + 2).to_le_bytes());
+    b[8..16].copy_from_slice(&(buf + 16).to_le_bytes());
+    for (i, u) in units.iter().enumerate() {
+        b[16 + 2 * i..18 + 2 * i].copy_from_slice(&u.to_le_bytes());
+    }
+    reply(buf, len, out_len, &b)
+}
+
+/// A Win32 path `X:\rest` as the kernel's device path
+/// (`\Device\HarddiskVolumeN\rest`, N counting drives from A).
+pub fn native_path(win32: &str) -> String {
+    let b = win32.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        let n = b[0].to_ascii_uppercase() - b'A' + 1;
+        alloc::format!("\\Device\\HarddiskVolume{n}{}", &win32[2..])
+    } else {
+        String::from(win32)
+    }
+}
+
+/// NtOpenProcess(out handle, access, object attributes* or 0, CLIENT_ID*).
+pub fn open_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
+    const OBJ_INHERIT: u32 = 2;
+    let (out, access, oa, cid) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)?);
+    write::<u64>(out, 0)?;
+    let inherit = oa != 0 && read::<u32>(oa + 0x18)? & OBJ_INHERIT != 0;
+    if cid == 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let pid = read::<u64>(cid)?;
+    // The rights asked for, with the generic ones mapped as Windows maps
+    // them for processes.
+    let mut granted = access & 0x01FF_FFFF & !MAXIMUM_ALLOWED;
+    if access & GENERIC_READ != 0 {
+        granted |= 0x0002_0410;
+    }
+    if access & GENERIC_WRITE != 0 {
+        granted |= 0x0002_0BEB;
+    }
+    if access & GENERIC_EXECUTE != 0 {
+        granted |= 0x0012_1000;
+    }
+    if access & (GENERIC_ALL | MAXIMUM_ALLOWED) != 0 {
+        granted |= PROCESS_ALL_ACCESS;
+    }
+    if granted & super::PROCESS_QUERY_INFORMATION != 0 {
+        granted |= super::PROCESS_QUERY_LIMITED_INFORMATION;
+    }
+    let q = match pid {
+        0 => return Err(INVALID_CID),
+        // The System process: not for programs.
+        4 => return Err(ACCESS_DENIED),
+        _ => proc::find_any(pid).ok_or(INVALID_CID)?,
+    };
+    if granted == 0 {
+        return Err(ACCESS_DENIED);
+    }
+    let r = p.handles.lock().insert_access(Object::Process(q), if inherit { crate::proc::handle::INHERIT } else { 0 }, granted);
+    let h = r.map_err(|(e, o)| {
+        drop(o);
+        e
+    })?;
+    if let Err(e) = write(out, h) {
+        let o = p.handles.lock().remove(h);
+        drop(o);
+        return Err(e);
+    }
+    Ok(SUCCESS)
+}
+
 pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, class, buf, len, out_len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
-    let Object::Process(q) = object(p, h)? else { return Err(OBJECT_TYPE_MISMATCH) };
+    let q = super::process_with(p, h, super::PROCESS_QUERY_ANY)?;
+    match class {
+        PROCESS_TIMES => {
+            if len != 32 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let t = q.times();
+            let mut b = [0u8; 32];
+            b[0..8].copy_from_slice(&q.created.to_le_bytes());
+            b[8..16].copy_from_slice(&q.exit_time.load(core::sync::atomic::Ordering::Relaxed).to_le_bytes());
+            b[16..24].copy_from_slice(&ticks_100ns(t.kernel).to_le_bytes());
+            b[24..32].copy_from_slice(&ticks_100ns(t.user).to_le_bytes());
+            return reply(buf, len, out_len, &b);
+        }
+        PROCESS_VM_COUNTERS => {
+            // VM_COUNTERS, VM_COUNTERS_EX (PrivateUsage) and _EX2
+            // (PrivateWorkingSetSize, SharedCommitUsage), by exact size.
+            if !matches!(len, 88 | 96 | 112) {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let c = q.aspace.counters();
+            let mut b = [0u8; 112];
+            let mut put = |at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            put(0, c.peak_virtual_size);
+            put(8, c.virtual_size);
+            put(16, c.faults.min(u64::from(u32::MAX)));
+            put(24, c.peak_working_set);
+            put(32, c.working_set);
+            put(72, c.commit);
+            put(80, c.peak_commit);
+            put(88, c.commit);
+            put(96, c.private_working_set);
+            return reply(buf, len, out_len, &b);
+        }
+        PROCESS_IMAGE_FILE_NAME_WIN32 => return reply_string(buf, len, out_len, &q.image_path()),
+        PROCESS_IMAGE_FILE_NAME => return reply_string(buf, len, out_len, &native_path(&q.image_path())),
+        _ => {}
+    }
     if class == PROCESS_DEFAULT_HARD_ERROR_MODE {
         if len != 4 {
             return Err(INFO_LENGTH_MISMATCH);

@@ -999,7 +999,7 @@ fn paint(h: usize, hdc: usize) {
     if s.border {
         c.frame([0, 0, w, ht], if disabled { draw::DISABLED_BORDER } else { draw::BORDER });
         if s.focused && !disabled {
-            c.fill([0, ht - 2, w, ht], draw::ACCENT);
+            c.fill([0, ht - 2, w, ht], draw::accent());
         }
     }
     let (sa, sb) = s.sel();
@@ -1023,7 +1023,7 @@ fn paint(h: usize, hdc: usize) {
             // The selection's part of this line.
             let (la, lb) = (sa.clamp(l.start, l.start + l.len) - l.start, sb.clamp(l.start, l.start + l.len) - l.start);
             if show_sel && la < lb {
-                let col = if s.focused { draw::SELECTION } else { draw::SELECTION_INACTIVE };
+                let col = if s.focused { draw::selection() } else { draw::SELECTION_INACTIVE };
                 c.fill([x0 + at(la), y, x0 + at(lb), y + s.line_h], col);
             }
             let sel_fg = if s.focused { draw::cref(draw::SELECTION_TEXT) } else { fg };

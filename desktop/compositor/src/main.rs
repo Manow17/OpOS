@@ -28,6 +28,7 @@
 
 extern crate alloc;
 
+mod appscene;
 mod desktop;
 mod display;
 mod pointer;

@@ -8,7 +8,7 @@
 //! * the wallpaper ("Desktop", class `OpShell`, the one FindWindow finds):
 //!   the whole screen, kept at the bottom of the z-order, never
 //!   activated. It is also the shell's main window: hot keys, the shell
-//!   hook and WM_COPYDATA come to it;
+//!   hook, WM_COPYDATA and WM_SETTINGCHANGE come to it;
 //! * the dock: topmost, never activated, glass with rounded corners,
 //!   rising from the bottom edge when it first appears. It holds the
 //!   launcher's button, the pinned programs, the programs that run (each
@@ -29,6 +29,14 @@
 //!   WM_COPYDATA to the shell (`opshell notify TITLE BODY` does);
 //! * the notifications panel: the toasts so far, newest first, opened by
 //!   the bell or Win+N.
+//!
+//! The desktop's settings (the wallpaper, the accent colour, whether
+//! windows animate) are in the registry (`theme::SETTINGS_KEY`, which
+//! Settings writes). The shell reads them when it starts and again when
+//! WM_SETTINGCHANGE comes (Settings broadcasts it): it draws the
+//! wallpaper and its accents with them, and gives the accent and the
+//! animations to the kernel (NtUserShell `SH_DESKTOP`) for the compositor
+//! and user32's controls.
 //!
 //! Ctrl+Alt+End ends the shell (and with it `opcomp desktop`).
 //!
@@ -70,6 +78,21 @@ const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 const GW_OWNER: u32 = 4;
 
+/// The window at the end of `h`'s chain of owners (`h` if it has none).
+fn root_owner(h: usize) -> usize {
+    let mut cur = h;
+    // Owner chains are short; the bound only guards against a loop.
+    for _ in 0..16 {
+        // SAFETY: a plain call.
+        let o = unsafe { GetWindow(cur, GW_OWNER) };
+        if o == 0 {
+            break;
+        }
+        cur = o;
+    }
+    cur
+}
+
 const SWP_NOSIZE: u32 = 0x1;
 const SWP_NOMOVE: u32 = 0x2;
 const SWP_NOZORDER: u32 = 0x4;
@@ -83,6 +106,7 @@ const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
 const WM_WINDOWPOSCHANGING: u32 = 0x0046;
 const WM_COPYDATA: u32 = 0x004A;
@@ -221,7 +245,43 @@ struct Shell {
     unread: bool,
     /// The panel's "Clear" (panel coordinates).
     clear_rect: Rect,
+    look: Look,
     wallpaper: Image,
+}
+
+/// The desktop's settings as the shell last read them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Look {
+    /// An index into `opos_gfx::wallpaper::ALL`.
+    wallpaper: usize,
+    /// What the kernel gets (`user::DS_*`).
+    ds: u32,
+}
+
+impl Look {
+    /// The settings in the registry (the defaults for those missing).
+    fn read() -> Look {
+        let k = Key::open(HKEY_CURRENT_USER, t::SETTINGS_KEY);
+        let get = |name: &str| k.as_ref().and_then(|k| k.dword(name));
+        let wallpaper = get(t::WALLPAPER_VALUE).map_or(0, |i| i as usize);
+        let mut ds = get(t::ACCENT_VALUE).unwrap_or(0) & ua::DS_ACCENT;
+        if get(t::ANIMATIONS_VALUE) == Some(0) {
+            ds |= ua::DS_NO_ANIMATIONS;
+        }
+        Look { wallpaper: wallpaper.min(opos_gfx::wallpaper::ALL.len() - 1), ds }
+    }
+
+    /// The accent colour, opaque (0xFFRRGGBB).
+    fn accent(&self) -> u32 {
+        0xFF00_0000 | ua::accent_of(self.ds)
+    }
+
+    /// Gives the accent and the animations to the kernel.
+    fn publish(&self) {
+        if let Err(s) = shell(ua::SH_DESKTOP, 0, self.ds as usize, 1) {
+            say!("opshell: SH_DESKTOP failed: {:#010x}", s as u32);
+        }
+    }
 }
 
 /// The state: taken by the handler that runs.
@@ -270,45 +330,6 @@ fn set_work_area(r: [i32; 4]) {
     let mut r = r;
     // SAFETY: a RECT.
     unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, r.as_mut_ptr().cast(), 0) };
-}
-
-/// A wallpaper: a deep blue-violet gradient with soft glows of light,
-/// in integers (the same pixels everywhere).
-fn wallpaper(w: i32, h: i32) -> Image {
-    let mut img = Image::new(w as u32, h as u32, 0xFF00_0000);
-    // (x, y, radius) in thousandths of the width, colour, strength /256.
-    const GLOWS: [(i64, i64, i64, u32, i64); 3] = [(220, 180, 560, 0x3F6F_D8, 150), (820, 520, 520, 0x8E4F_C8, 120), (560, 80, 300, 0x2FA0_B4, 70)];
-    let (top, bottom) = (0x1B2A_4Au32, 0x0B0E_1Au32);
-    let ch = |c: u32, s: u32| i64::from((c >> s) & 0xFF);
-    let (w64, h64) = (i64::from(w), i64::from(h));
-    for y in 0..h64 {
-        let row = img.row_mut(y as u32);
-        for (x, p) in row.iter_mut().enumerate() {
-            let x = x as i64;
-            // The base: from the top-left to the bottom-right.
-            let k = ((x * 1000 / w64.max(1)) + (y * 1000 / h64.max(1)) * 2) / 3;
-            let mut c = [0i64; 3];
-            for (i, s) in [16, 8, 0].into_iter().enumerate() {
-                c[i] = (ch(top, s) * (1000 - k) + ch(bottom, s) * k) / 1000;
-            }
-            for &(gx, gy, gr, col, strength) in &GLOWS {
-                let (dx, dy) = (x - gx * w64 / 1000, y - gy * w64 / 1000);
-                let r = gr * w64 / 1000;
-                let d2 = dx * dx + dy * dy;
-                if d2 >= r * r {
-                    continue;
-                }
-                // (1 - d²/r²)², in 1/65536.
-                let f = 65536 - d2 * 65536 / (r * r);
-                let f = f * f / 65536 * strength / 256;
-                for (i, s) in [16, 8, 0].into_iter().enumerate() {
-                    c[i] += (ch(col, s) - c[i]) * f / 65536;
-                }
-            }
-            *p = 0xFF00_0000 | ((c[0].clamp(0, 255) as u32) << 16) | ((c[1].clamp(0, 255) as u32) << 8) | c[2].clamp(0, 255) as u32;
-        }
-    }
-    img
 }
 
 impl Shell {
@@ -365,7 +386,9 @@ impl Shell {
         match code {
             ua::HSHELL_WINDOWCREATED => self.add_window(h),
             ua::HSHELL_WINDOWDESTROYED => self.windows.retain(|w| w.hwnd != h),
-            ua::HSHELL_WINDOWACTIVATED => self.active = h,
+            // An owned window (a dialog, a message box) stands for its
+            // owner's: the program stays the active one in the dock.
+            ua::HSHELL_WINDOWACTIVATED => self.active = root_owner(h),
             ua::HSHELL_REDRAW => {
                 if let Some(w) = self.windows.iter_mut().find(|w| w.hwnd == h) {
                     w.title = window_text(h);
@@ -474,7 +497,7 @@ impl Shell {
                     self.painter.rim(&mut img, rc, 10, 0x30FF_FFFF);
                     paint::bell_glyph(&mut img, rc.x0 + 9, rc.y0 + 9, 22, 0xFFE6_E9F0);
                     if self.unread {
-                        self.painter.round(&mut img, Rect::new(rc.x1 - 12, rc.y0 + 3, 9, 9), 5, t::ACCENT);
+                        self.painter.round(&mut img, Rect::new(rc.x1 - 12, rc.y0 + 3, 9, 9), 5, self.look.accent());
                     }
                 }
                 Item::Program(i) => {
@@ -492,7 +515,7 @@ impl Shell {
                 // SAFETY: a plain call.
                 let active = ws.contains(&self.active) && unsafe { IsIconic(self.active) } == 0;
                 let pw = if active { 16 } else { 6 };
-                let color = if active { t::ACCENT } else { 0xB0FF_FFFF };
+                let color = if active { self.look.accent() } else { 0xB0FF_FFFF };
                 self.painter.round(&mut img, Rect::new(rc.x0 + (rc.width() - pw) / 2, rc.y1 + 3, pw, 4), 2, color);
             }
         }
@@ -742,11 +765,11 @@ impl Shell {
         let clip = Rect::from_edges(tx, field.y0, field.x1 - 12, field.y1);
         if self.query.is_empty() {
             self.painter.text(&mut img, "Type to search programs", tx, base, t::SEARCH_PPEM, false, 0xFF7F_8899, clip);
-            paint::fill(&mut img, Rect::new(tx - 1, field.y0 + 11, 2, 22), t::ACCENT);
+            paint::fill(&mut img, Rect::new(tx - 1, field.y0 + 11, 2, 22), self.look.accent());
         } else {
             let q = self.query.clone();
             let end = self.painter.text(&mut img, &q, tx, base, t::SEARCH_PPEM, false, WHITE, clip);
-            paint::fill(&mut img, Rect::new(end.min(clip.x1) + 1, field.y0 + 11, 2, 22), t::ACCENT);
+            paint::fill(&mut img, Rect::new(end.min(clip.x1) + 1, field.y0 + 11, 2, 22), self.look.accent());
         }
         // The list.
         if self.matches.is_empty() {
@@ -758,7 +781,7 @@ impl Shell {
         for (k, i) in rows.into_iter().enumerate() {
             let r = Rect::new(8, L_LIST + k as i32 * L_ROW, w - 16, L_ROW);
             if self.first + k == self.selected {
-                self.painter.round(&mut img, r, 8, t::ITEM_SELECTED);
+                self.painter.round(&mut img, r, 8, (self.look.accent() & 0xFF_FFFF) | (t::ITEM_SELECTED & 0xFF00_0000));
             }
             let p = self.programs[i].clone();
             paint::tile(&mut self.painter, &mut img, Rect::new(r.x0 + 10, r.y0 + 6, 28, 28), &p.name);
@@ -844,7 +867,7 @@ impl Shell {
         let all = Rect::new(0, 0, w, hh);
         self.painter.rim(&mut img, all, t::PANEL_RADIUS, RIM);
         let icon = Rect::new(16, 18, 32, 32);
-        self.painter.round(&mut img, icon, 8, t::ACCENT);
+        self.painter.round(&mut img, icon, 8, self.look.accent());
         paint::bell_glyph(&mut img, icon.x0 + 6, icon.y0 + 6, 20, 0xFFFF_FFFF);
         let clip = Rect::from_edges(60, 0, w - 16, hh);
         self.painter.text(&mut img, &title, 60, 37, t::SHELL_TITLE_PPEM, true, WHITE, clip);
@@ -938,6 +961,25 @@ impl Shell {
         unsafe { EndPaint(h, &ps) };
     }
 
+    /// WM_SETTINGCHANGE: the desktop's settings again, from the registry.
+    fn settings_changed(&mut self) {
+        let look = Look::read();
+        if look == self.look {
+            return;
+        }
+        look.publish();
+        if look.wallpaper != self.look.wallpaper {
+            self.wallpaper = opos_gfx::wallpaper::draw(look.wallpaper, self.w as u32, self.h as u32);
+            invalidate(self.main);
+        }
+        if look.ds != self.look.ds {
+            for h in [self.dock, self.launcher, self.panel] {
+                invalidate(h);
+            }
+        }
+        self.look = look;
+    }
+
     fn hot_key(&mut self, id: i32) {
         if let Some(&(_, vk)) = HK_SNAP.iter().find(|k| k.0 == id) {
             // SAFETY: plain calls.
@@ -987,6 +1029,7 @@ impl Shell {
             WM_PAINT => self.paint(h),
             ua_hotkey if ua_hotkey == ua::WM_HOTKEY && h == self.main => self.hot_key(wp as i32),
             WM_COPYDATA if h == self.main => return Some(self.copy_data(lp)),
+            WM_SETTINGCHANGE if h == self.main => self.settings_changed(),
             WM_CLOSE if h == self.main => {
                 // SAFETY: a plain call.
                 unsafe { PostQuitMessage(0) };
@@ -1121,8 +1164,10 @@ pub fn run() -> u32 {
         RegisterShellHookWindow(main);
         RegisterWindowMessageW(wide("SHELLHOOK").as_ptr())
     };
+    let look = Look::read();
+    look.publish();
     let t0 = now_us();
-    let wallpaper = wallpaper(w, h);
+    let wallpaper = opos_gfx::wallpaper::draw(look.wallpaper, w as u32, h as u32);
     let wallpaper_us = now_us() - t0;
     let programs = programs::load();
     let s = Shell {
@@ -1154,6 +1199,7 @@ pub fn run() -> u32 {
         notes: Vec::new(),
         unread: false,
         clear_rect: Rect::EMPTY,
+        look,
         wallpaper,
     };
     let n = s.programs.len();

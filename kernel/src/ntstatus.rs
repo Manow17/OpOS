@@ -18,6 +18,7 @@ pub const SINGLE_STEP: NtStatus = s(0x8000_0004);
 pub const NOT_IMPLEMENTED: NtStatus = s(0xC000_0002);
 pub const ACCESS_VIOLATION: NtStatus = s(0xC000_0005);
 pub const INVALID_HANDLE: NtStatus = s(0xC000_0008);
+pub const INVALID_CID: NtStatus = s(0xC000_000B);
 pub const INVALID_PARAMETER: NtStatus = s(0xC000_000D);
 pub const NO_MEMORY: NtStatus = s(0xC000_0017);
 pub const CONFLICTING_ADDRESSES: NtStatus = s(0xC000_0018);

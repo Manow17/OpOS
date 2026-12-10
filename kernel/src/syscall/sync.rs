@@ -270,7 +270,11 @@ pub fn cancel_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 
 /// What a wait on handle `h` waits for.
 pub(super) fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
-    Ok(match object(p, h)? {
+    let (o, access) = super::object_access(p, h)?;
+    Ok(match o {
+        // A process handle must grant SYNCHRONIZE (a handle opened by id
+        // may not).
+        Object::Process(_) if access & super::SYNCHRONIZE == 0 => return Err(ACCESS_DENIED),
         Object::Event(e) => Waitable::Event(e),
         Object::Mutant(m) => Waitable::Mutant(m),
         Object::Semaphore(s) => Waitable::Semaphore(s),
@@ -457,11 +461,30 @@ pub fn test_alert(f: &mut InterruptFrame, _p: &Arc<Process>) -> SysResult {
     Ok(SUCCESS)
 }
 
+const THREAD_TIMES: u32 = 1;
+
 /// NtQueryInformationThread(thread, class, out, length, out length):
-/// ThreadBasicInformation (class 0) only.
+/// ThreadBasicInformation (class 0) and ThreadTimes (1).
 pub fn query_information_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, class, buf, len, out_len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
     let t = thread(p, h)?;
+    if class == THREAD_TIMES {
+        // KERNEL_USER_TIMES: creation, exit, kernel and user time.
+        if len != 32 {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        let (k, u) = t.times();
+        let mut b = [0u8; 32];
+        b[0..8].copy_from_slice(&t.created.to_le_bytes());
+        b[8..16].copy_from_slice(&t.exit_time.load(core::sync::atomic::Ordering::Relaxed).to_le_bytes());
+        b[16..24].copy_from_slice(&super::process::ticks_100ns(k).to_le_bytes());
+        b[24..32].copy_from_slice(&super::process::ticks_100ns(u).to_le_bytes());
+        crate::mm::uaccess::copy_to_user(buf, &b)?;
+        if out_len != 0 {
+            write::<u32>(out_len, 32)?;
+        }
+        return Ok(SUCCESS);
+    }
     if class != 0 {
         return Err(INVALID_INFO_CLASS);
     }
@@ -556,12 +579,12 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let source = process_object(p, sp)?;
     let own = Arc::ptr_eq(&source, p);
     // The pseudo handles stand for the caller's process and thread.
-    let (o, flags) = match sh {
-        CURRENT_PROCESS | CURRENT_THREAD if own => (object(p, sh)?, 0),
+    let (o, flags, access) = match sh {
+        CURRENT_PROCESS | CURRENT_THREAD if own => (object(p, sh)?, 0, handle::ALL_ACCESS),
         _ => {
             let table = source.handles.lock();
-            let o = table.get(sh).ok_or(INVALID_HANDLE)?;
-            (o, table.flags(sh).unwrap_or(0))
+            let (o, access) = table.get_with_access(sh).ok_or(INVALID_HANDLE)?;
+            (o, table.flags(sh).unwrap_or(0), access)
         }
     };
     // DUPLICATE_CLOSE_SOURCE closes the source handle whatever happens
@@ -592,7 +615,7 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     } else {
         0
     };
-    let r = target.handles.lock().insert_flags(o, new_flags);
+    let r = target.handles.lock().insert_access(o, new_flags, access);
     let h = match r {
         Ok(h) => h,
         Err((e, o)) => {

@@ -14,7 +14,8 @@
 //! * [`shadow`]: soft shadows of rounded rectangles;
 //! * [`anim`]: easing curves and animations counted in frames;
 //! * [`paint`]: shapes drawn into images (rounded rectangles, rims,
-//!   coverage masks, the caption buttons' glyphs).
+//!   coverage masks, the caption buttons' glyphs);
+//! * [`wallpaper`]: the desktop's wallpapers.
 //!
 //! Everything is integer arithmetic, so a frame comes out the same on every
 //! machine and in every build: screenshots can be compared exactly.
@@ -36,6 +37,7 @@ pub mod rect;
 pub mod region;
 pub mod scene;
 pub mod shadow;
+pub mod wallpaper;
 
 pub use image::{Image, Target};
 pub use rect::Rect;

@@ -395,7 +395,7 @@ fn paint(h: usize, hdc: usize) {
     c.fill(field, face);
     c.frame(field, if disabled { draw::DISABLED_BORDER } else { draw::BORDER });
     if s.focused && !disabled {
-        c.fill([0, fh - 2, w, fh], draw::ACCENT);
+        c.fill([0, fh - 2, w, fh], draw::accent());
     }
     if s.kind != CBS_SIMPLE {
         let b = button_rect(h, s);
@@ -411,7 +411,7 @@ fn paint(h: usize, hdc: usize) {
         let t = item_text(s, cur);
         let chosen = s.focused && !s.dropped && !disabled;
         if chosen {
-            c.fill(ir, draw::SELECTION);
+            c.fill(ir, draw::selection());
         }
         let color = if disabled {
             draw::DISABLED_TEXT

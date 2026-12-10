@@ -107,9 +107,29 @@ pub const DEFAULT_GUI_FONT: i32 = 17;
 
 // The theme's colours for the controls (0xRRGGBB). Controls sit on the
 // light client areas programs paint with the system colours, so they are
-// light, with the theme's accent for what is on, chosen or focused.
-pub const ACCENT: u32 = opos_winabi::theme::ACCENT & 0xFF_FFFF;
-pub const ACCENT_PRESSED: u32 = 0x3A74DB;
+// light, with the accent for what is on, chosen or focused.
+
+/// The accent: the theme's, unless the desktop's settings choose another
+/// (Settings).
+pub fn accent() -> u32 {
+    crate::shell::accent()
+}
+
+/// The accent of a pushed button: the theme's own for its accent, else
+/// the accent a sixth darker.
+pub fn accent_pressed() -> u32 {
+    let a = accent();
+    if a == opos_winabi::theme::ACCENT & 0xFF_FFFF {
+        return 0x3A74DB;
+    }
+    let ch = |s: u32| (((a >> s) & 0xFF) * 5 / 6) << s;
+    ch(16) | ch(8) | ch(0)
+}
+
+/// The background of selected items and text (the accent).
+pub fn selection() -> u32 {
+    accent()
+}
 pub const ACCENT_TEXT: u32 = 0xFFFFFF;
 pub const FACE: u32 = 0xFBFBFC;
 pub const FACE_PRESSED: u32 = 0xE3E6EB;
@@ -123,7 +143,6 @@ pub const TRACK: u32 = 0xEEF0F3;
 pub const THUMB: u32 = 0xBFC4CC;
 pub const THUMB_PRESSED: u32 = 0x8F97A4;
 pub const ARROW: u32 = 0x6B7380;
-pub const SELECTION: u32 = ACCENT;
 pub const SELECTION_TEXT: u32 = 0xFFFFFF;
 pub const SELECTION_INACTIVE: u32 = 0xD5DCE8;
 
@@ -481,5 +500,5 @@ pub fn chevron(c: &mut Canvas, r: [i32; 4], size: i32, dir: u32, color: u32) {
 /// Draws the 1-pixel focus rectangle of the theme (an accent rim) around
 /// `r`.
 pub fn focus_rim(c: &mut Canvas, r: [i32; 4]) {
-    c.rim(r, 3, ACCENT);
+    c.rim(r, 3, accent());
 }

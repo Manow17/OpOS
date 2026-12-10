@@ -1,0 +1,20 @@
+[package]
+name = "opos-settings"
+description = "settings.exe: Settings, the desktop's appearance and what the system is"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "settings"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+opos-gfx = { path = "../gfx" }
+opos-winabi = { path = "../../win/abi" }
+opos-dllrt = { path = "../../win/dllrt" }
+opos-dllmem = { path = "../../win/dllmem" }
+opos-winapp = { path = "../winapp" }

@@ -26,7 +26,11 @@ pub const KEY: &str = "SOFTWARE\\OpOS\\Shell\\Programs";
 
 /// OpOS's own desktop programs: (name, command, pinned, the class of the
 /// windows that are the program's, whichever process made them).
-const BUILT_IN: &[(&str, &str, bool, &str)] = &[("Terminal", "terminal.exe", true, "OpOS Terminal")];
+const BUILT_IN: &[(&str, &str, bool, &str)] = &[
+    ("Terminal", "terminal.exe", true, "OpOS Terminal"),
+    ("Task Manager", "taskmgr.exe", true, "OpOS Task Manager"),
+    ("Settings", "settings.exe", true, "OpOS Settings"),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
