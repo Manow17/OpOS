@@ -43,6 +43,11 @@
 //!   (`desktop/tests/programs/wintext.c`): OpOS's fonts drawn through
 //!   gdi32 and user32. The program also times glyph rasterization and
 //!   TextOut (OPOS-METRIC text_glyphs, text_textout).
+//! * The controls scenes are a sixth program's window
+//!   (`desktop/tests/programs/winctl.c`): user32's standard controls in
+//!   their main states (`controls`, with the focus in an edit control's
+//!   selection), then with a drop-down list combo box's list dropped
+//!   over them (`controls-dropped`).
 //! * The shell scenes are the desktop shell (opshell.exe, from the
 //!   initrd) with a fifth program (`desktop/tests/programs/winsnap.c`),
 //!   which the harness registers in the registry as the program
@@ -52,7 +57,7 @@
 //!   minimized into the dock and restored from it; a toast comes and
 //!   goes. The program prints the system commands it gets; the harness
 //!   checks them.
-//!   Without a toolchain the windows, input, text, theme and shell scenes
+//!   Without a toolchain the windows, input, text, controls, theme and shell scenes
 //!   are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
@@ -104,14 +109,17 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     let text = ctests::build_program(&src, "wintext", &out.join("programs"))?;
     let theme = ctests::build_program(&src, "wintheme", &out.join("programs"))?;
     let snap = ctests::build_program(&src, "winsnap", &out.join("programs"))?;
+    let ctl = ctests::build_program(&src, "winctl", &out.join("programs"))?;
     let mut disks = Vec::new();
-    let programs = match (&program, &input, &text, &theme, &snap) {
-        (Some(p), Some(i), Some(t), Some(th), Some(sn)) => Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone(), sn.0.clone()]),
+    let programs = match (&program, &input, &text, &theme, &snap, &ctl) {
+        (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c)) => {
+            Some([p.0.clone(), i.0.clone(), t.0.clone(), th.0.clone(), sn.0.clone(), c.0.clone()])
+        }
         _ => None,
     };
-    if let (Some(p), Some(i), Some(t), Some(th), Some(sn)) = (&program, &input, &text, &theme, &snap) {
+    if let (Some(p), Some(i), Some(t), Some(th), Some(sn), Some(c)) = (&program, &input, &text, &theme, &snap, &ctl) {
         let image = dir.join(format!("gui{tag}-nvme.img"));
-        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone()])?;
+        ctests::make_disk(&image, &[p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone()])?;
         disks.push(qemu::Disk { path: image, bus: qemu::Bus::Nvme });
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
@@ -343,13 +351,13 @@ const SHELL_SCENES: &[&str] = &[
     "shell-restored",
 ];
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 5]>, display: qemu::Display) -> Result<String, String> {
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 6]>, display: qemu::Display) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
     let mut scenes: Vec<&str> = SCENES.to_vec();
     match program {
-        Some([p, i, t, th, sn]) => {
+        Some([p, i, t, th, sn, c]) => {
             let letter = s
                 .lines
                 .iter()
@@ -367,9 +375,10 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 }
             }
             s.send_serial(&format!(
-                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn}\n"
+                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c}\n"
             ))?;
             scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
+            scenes.extend(["controls", "controls-dropped"]);
             scenes.extend(["theme", "theme-hover", "theme-pressed", "theme-maximized"]);
             scenes.extend(SHELL_SCENES);
         }
@@ -535,7 +544,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
             scenes.len() - 1,
             if program.is_some() {
-                " (with five Windows programs' windows, one of them text, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps)"
+                " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps)"
             } else {
                 ""
             }

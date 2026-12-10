@@ -60,17 +60,7 @@ pub struct Rect {
     bottom: i32,
 }
 
-#[repr(C)]
-#[derive(Default)]
-struct TextMetric {
-    height: i32,
-    ascent: i32,
-    descent: i32,
-    int_lead: i32,
-    ext_lead: i32,
-    ave: i32,
-    rest: [u32; 9],
-}
+use crate::controls::draw::TextMetric;
 
 /// DRAWTEXTPARAMS.
 #[repr(C)]
@@ -344,8 +334,8 @@ fn draw_text(hdc: usize, text: &[u16], rc: &mut Rect, mut flags: u32, params: Op
     if unsafe { GetTextMetricsW(hdc, &mut tm) } == 0 {
         return 0;
     }
-    let m = Measure { hdc, tab: tab_chars * tm.ave, expand: flags & DT_EXPANDTABS != 0 };
-    let line_h = tm.height + if flags & DT_EXTERNALLEADING != 0 { tm.ext_lead } else { 0 };
+    let m = Measure { hdc, tab: tab_chars * tm.ave_char_width, expand: flags & DT_EXPANDTABS != 0 };
+    let line_h = tm.height + if flags & DT_EXTERNALLEADING != 0 { tm.external_leading } else { 0 };
     let chars = prefixes(text, flags & DT_NOPREFIX == 0);
     let width = rc.right - rc.left - lm - rm;
     let single = flags & DT_SINGLELINE != 0;

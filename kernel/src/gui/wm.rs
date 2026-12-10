@@ -347,9 +347,17 @@ impl Wm {
                     None => c.atom == l.atom,
                 }
         };
-        // A local class of the module, then an application global class.
-        let local = self.classes.iter().position(|c| c.as_ref().is_some_and(|c| matches(c) && c.info.style & CS_GLOBALCLASS == 0 && c.info.instance == l.instance));
-        local.or_else(|| self.classes.iter().position(|c| c.as_ref().is_some_and(|c| matches(c) && c.info.style & CS_GLOBALCLASS != 0)))
+        let system = |c: &Class| c.info.flags & abi::SYSTEM_CLASS != 0;
+        // Instance 0 asks for user32's own classes.
+        if l.instance == 0 {
+            return self.classes.iter().position(|c| c.as_ref().is_some_and(|c| matches(c) && system(c)));
+        }
+        // A local class of the module, then an application global class,
+        // then one of user32's.
+        let local = self.classes.iter().position(|c| c.as_ref().is_some_and(|c| matches(c) && !system(c) && c.info.style & CS_GLOBALCLASS == 0 && c.info.instance == l.instance));
+        local
+            .or_else(|| self.classes.iter().position(|c| c.as_ref().is_some_and(|c| matches(c) && !system(c) && c.info.style & CS_GLOBALCLASS != 0)))
+            .or_else(|| self.classes.iter().position(|c| c.as_ref().is_some_and(|c| matches(c) && system(c))))
     }
 
     pub fn class(&self, i: usize) -> &Class {
@@ -363,9 +371,15 @@ impl Wm {
         }
         // A global class clashes with any class of the name, a local one
         // with the module's own and the global ones.
+        // user32's own classes clash only with each other (a program's class
+        // of the name is found first).
         let global = info.style & CS_GLOBALCLASS != 0;
+        let sys = info.flags & abi::SYSTEM_CLASS != 0;
         let clash = self.classes.iter().flatten().any(|c| {
-            c.pid == pid && atom::same_name(&c.name, name) && (global || c.info.style & CS_GLOBALCLASS != 0 || c.info.instance == info.instance)
+            c.pid == pid
+                && atom::same_name(&c.name, name)
+                && (sys == (c.info.flags & abi::SYSTEM_CLASS != 0))
+                && (sys || global || c.info.style & CS_GLOBALCLASS != 0 || c.info.instance == info.instance)
         });
         if clash {
             return Err(werr(ERROR_CLASS_ALREADY_EXISTS));
@@ -402,11 +416,8 @@ impl Wm {
         Ok(())
     }
 
-    /// GetClassInfoEx: instance 0 asks for the system classes (none yet).
+    /// GetClassInfoEx: instance 0 asks for user32's own classes.
     pub fn class_info(&self, l: &Lookup) -> Result<abi::ClassInfo, NtStatus> {
-        if l.instance == 0 {
-            return Err(werr(ERROR_CLASS_DOES_NOT_EXIST));
-        }
         let i = self.class_index(l).ok_or(werr(ERROR_CLASS_DOES_NOT_EXIST))?;
         Ok(self.class(i).info)
     }
@@ -588,8 +599,8 @@ impl Wm {
             parent,
             owner,
             children: Vec::new(),
-            wndproc: c.info.wndproc,
-            unicode: c.info.flags & abi::UNICODE != 0,
+            wndproc: if p.flags & abi::CREATE_ANSI != 0 && c.info.wndproc_ansi != 0 { c.info.wndproc_ansi } else { c.info.wndproc },
+            unicode: c.info.flags & abi::UNICODE != 0 && !(p.flags & abi::CREATE_ANSI != 0 && c.info.wndproc_ansi != 0),
             instance: p.instance,
             id: p.menu,
             user_data: 0,

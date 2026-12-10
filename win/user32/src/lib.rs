@@ -12,6 +12,8 @@
 //!   colours, FillRect and the rectangle helpers.
 //! * [`focus`]: activation and keyboard focus.
 //! * [`text`]: DrawText and DrawTextEx.
+//! * [`controls`]: the standard controls (BUTTON, STATIC, EDIT, LISTBOX,
+//!   COMBOBOX, SCROLLBAR).
 //!
 //! A string table is kept in blocks of 16 strings: string `id` is number
 //! `id % 16` of RT_STRING resource `id / 16 + 1` (of the low 16 bits of
@@ -22,8 +24,11 @@
 
 extern crate alloc;
 
+pub mod caret;
 pub mod class;
+pub mod controls;
 pub mod focus;
+pub mod icon;
 pub mod input;
 pub mod keyboard;
 pub mod message;
@@ -103,6 +108,7 @@ pub extern "system" fn DllMain(module: usize, reason: u32, _reserved: usize) -> 
         1 => {
             MODULE.store(module, core::sync::atomic::Ordering::Relaxed);
             message::process_attach();
+            controls::register();
         }
         3 => message::thread_detach(),
         _ => {}

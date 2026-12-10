@@ -27,6 +27,7 @@ extern crate alloc;
 pub mod blit;
 pub mod dc;
 pub mod draw;
+pub mod enumfont;
 pub mod font;
 pub mod obj;
 pub mod state;

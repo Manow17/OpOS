@@ -143,7 +143,7 @@ fn register_class(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         return Err(werr(wm::ERROR_INVALID_PARAMETER));
     }
     let name = read_units(name, len as u32 as usize)?;
-    if info.instance == 0 {
+    if info.instance == 0 && info.flags & abi::SYSTEM_CLASS == 0 {
         info.instance = exe_base(p);
     }
     let a = WM.lock().register_class(p.pid, &info, &name)?;
@@ -1195,8 +1195,10 @@ fn timer(f: &InterruptFrame) -> SysResult {
         (w.queue.clone(), w.hwnd)
     };
     let r = match op {
-        abi::TIMER_SET => queue::set_timer(&q, hwnd, id, elapse as u32 as u64, proc_)?,
-        abi::TIMER_KILL => u64::from(queue::kill_timer(&q, hwnd, id)),
+        abi::TIMER_SET => queue::set_timer(&q, hwnd, id, elapse as u32 as u64, proc_, false)?,
+        abi::TIMER_KILL => u64::from(queue::kill_timer(&q, hwnd, id, false)),
+        abi::TIMER_SET_SYSTEM => queue::set_timer(&q, hwnd, id, elapse as u32 as u64, proc_, true)?,
+        abi::TIMER_KILL_SYSTEM => u64::from(queue::kill_timer(&q, hwnd, id, true)),
         _ => return Err(INVALID_PARAMETER),
     };
     put(out, r)?;

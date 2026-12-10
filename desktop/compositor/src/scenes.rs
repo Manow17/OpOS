@@ -25,16 +25,18 @@
 //!   something other than the background (`exclude=`) and whether the
 //!   cursor must be the only other thing on the screen (`bbox`).
 //!
-//! With programs (`opcomp test painter input text theme snap`), the windows
-//! scene (`windows`, `windows-moved`), the input scene (`input-start`,
-//! `input-moved`, `input-sized`, `input-typed`), the text scene (`text`),
+//! With programs (`opcomp test painter input text theme snap controls`),
+//! the windows scene (`windows`, `windows-moved`), the input scene
+//! (`input-start`, `input-moved`, `input-sized`, `input-typed`), the text
+//! scene (`text`), the controls scene (`controls`, `controls-dropped`),
 //! the theme scene (`theme`, `theme-hover`, `theme-pressed`,
 //! `theme-maximized`) and the shell scene (`shell`, `shell-launcher`,
 //! `shell-launched`, `shell-snap-preview`, `shell-snap-left`,
 //! `shell-snap-corner`, `shell-key-down`, `shell-key-left`,
 //! `shell-key-right`, `shell-key-up`, `shell-toast`, `shell-toast-gone`,
 //! `shell-minimized`, `shell-restored`) follow; see [`windows_scene`],
-//! [`input_scene`], [`text_scene`], `themescene.rs` and `shellscene.rs`.
+//! [`input_scene`], [`text_scene`], [`controls_scene`], `themescene.rs`
+//! and `shellscene.rs`.
 //!
 //! After the shots the compositor checks wheel turns, then measures
 //! input-to-present latency over 30 injected moves (from the driver's
@@ -191,16 +193,17 @@ pub(crate) fn shot(name: &str) {
     sys::read_line();
 }
 
-/// `opcomp test [painter [input [text [theme]]]]`: the screenshot scenes
-/// and the frame-time test; with programs, the windows scene, the input
-/// scene, the text scene and the theme scene (themescene.rs) after
-/// them.
+/// `opcomp test [painter [input [text [theme [snap [controls]]]]]]`: the
+/// screenshot scenes and the frame-time test; with programs, the windows
+/// scene, the input scene, the text scene, the controls scene, the theme
+/// scene (themescene.rs) and the shell scene (shellscene.rs) after them.
 pub fn run_tests(programs: &str) -> u32 {
     let mut programs = programs.split_whitespace();
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
     let text = programs.next().unwrap_or("");
     let theme = programs.next().unwrap_or("");
     let snap = programs.next().unwrap_or("");
+    let controls = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -248,6 +251,9 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !text.is_empty() {
         failures += text_scene(&mut d, text);
+    }
+    if !controls.is_empty() {
+        failures += controls_scene(&mut d, controls);
     }
     if !theme.is_empty() {
         failures += crate::themescene::theme_scene(&mut d, theme);
@@ -1013,6 +1019,99 @@ pub fn text_scene(d: &mut Display, program: &str) -> u32 {
     let g = s.compose(&mut d.target());
     d.present(&g);
     shot("text");
+    sys::set_event(close);
+    let mut code = None;
+    for _ in 0..60 * 30 {
+        d.wait_frame();
+        win.update(&mut s, None, d.frame);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+        code = sys::exit_code(proc_);
+        if code.is_some() {
+            break;
+        }
+    }
+    win.clear(&mut s);
+    sys::close(proc_);
+    match code {
+        Some(0) => 0,
+        Some(c) => {
+            say!("opcomp: FAILED: {program} exited with {c:#x}");
+            1
+        }
+        None => {
+            say!("opcomp: FAILED: {program} did not end");
+            1
+        }
+    }
+}
+
+/// Applies the scene until `e` is set (a program's sign), failing after
+/// two minutes or if the program ends first.
+fn until_set(d: &mut Display, s: &mut Scene, win: &mut Windows, e: usize, proc_: usize, program: &str, what: &str) -> bool {
+    let mut frames = 0;
+    while !sys::signalled(e) {
+        if let Some(code) = sys::exit_code(proc_) {
+            say!("opcomp: FAILED: {program} ended before {what} (exit {code:#x})");
+            return false;
+        }
+        frames += 1;
+        if frames > 60 * 120 {
+            say!("opcomp: FAILED: {program} did not {what} in two minutes");
+            return false;
+        }
+        d.wait_frame();
+        win.update(s, None, d.frame);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+    }
+    true
+}
+
+/// The controls scene: a Windows program's window of user32's standard
+/// controls (`program`, a command line; desktop/tests/programs/winctl.c)
+/// in their main states, shown once it is drawn (`OPOS-GUI-SHOT
+/// controls`); then the program drops a combo box's list, a window of its
+/// own over the others (`controls-dropped`). The program sets
+/// `OpGuiCtlPainted` and `OpGuiCtlDropped` when it has drawn each, drops
+/// the list at `OpGuiCtlDrop` and closes its window at `OpGuiCtlClose`.
+pub fn controls_scene(d: &mut Display, program: &str) -> u32 {
+    let (w, h) = (d.width(), d.height());
+    let mut s = Scene::new(w, h, DESK);
+    let mut win = Windows::new(d.handle, Rect::new(0, 0, w as i32, h as i32));
+    let painted = sys::named_event("OpGuiCtlPainted");
+    let drop = sys::named_event("OpGuiCtlDrop");
+    let dropped = sys::named_event("OpGuiCtlDropped");
+    let close = sys::named_event("OpGuiCtlClose");
+    if painted == 0 || drop == 0 || dropped == 0 || close == 0 {
+        say!("opcomp: FAILED: cannot make the controls scene's events");
+        return 1;
+    }
+    let proc_ = sys::spawn(program);
+    if proc_ == 0 {
+        say!("opcomp: FAILED: cannot start {program}");
+        return 1;
+    }
+    d.wait_frame();
+    let g = s.compose_full(&mut d.target());
+    d.present(&g);
+    if !until_set(d, &mut s, &mut win, painted, proc_, program, "draw its window") {
+        return 1;
+    }
+    settle(d, &mut s, &mut win);
+    d.wait_frame();
+    let g = s.compose(&mut d.target());
+    d.present(&g);
+    shot("controls");
+    sys::set_event(drop);
+    if !until_set(d, &mut s, &mut win, dropped, proc_, program, "drop its combo box's list") {
+        return 1;
+    }
+    settle(d, &mut s, &mut win);
+    d.wait_frame();
+    let g = s.compose(&mut d.target());
+    d.present(&g);
+    shot("controls-dropped");
     sys::set_event(close);
     let mut code = None;
     for _ in 0..60 * 30 {

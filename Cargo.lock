@@ -173,6 +173,7 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-gdi",
+ "opos-gfx",
  "opos-rtl",
  "opos-winabi",
 ]

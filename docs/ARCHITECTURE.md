@@ -2019,6 +2019,121 @@ Where the shell deliberately differs from Windows:
   reserves many for Explorer); the shell takes Win+arrows, Win+N, the
   Win key alone and Ctrl+Alt+End.
 
+### Standard controls (piece 11, part 1 built)
+
+user32's standard control classes live in `win/user32/src/controls/`:
+`Button`, `Static`, `Edit`, `ListBox`, `ComboBox` with its `ComboLBox`
+list, and `ScrollBar`. Everything about them is user32's, in the thread
+that owns the control, as on Windows; the kernel only learned what they
+need from the window manager.
+
+| Part | Where | Notes |
+| --- | --- | --- |
+| The classes | registered by every process as user32 attaches, as *system* classes (`abi::SYSTEM_CLASS`): an instance of 0 finds them, a module's own class of the same name comes first; class styles, extra bytes and cursors as `GetClassInfoEx` gives them on Windows 11 | each class has two procedures, ANSI and Unicode (`CreateWindowExA` gives the ANSI one, so `IsWindowUnicode` is FALSE), both entries to one worker that takes the message's kind; `procs::call` hands a message of the other kind straight to the worker, so the controls read and write the caller's kind of text (LB_ADDSTRING, EM_REPLACESEL, CB_GETLBTEXT...) without a conversion layer |
+| A control's state | a `Box` its extra bytes point to (offset 0), made on WM_NCCREATE and freed on WM_NCDESTROY | a subclassed control keeps working: the state goes with the window, not the procedure |
+| Drawing | into a canvas (a 32-bit DIB section in a memory DC), the theme's shapes (`controls/draw.rs`: rounded rectangles, rims, rings, discs, check marks, chevrons) and gdi32 text, then one copy to the window | the colours a program chooses through WM_CTLCOLOR* (brush, text colour, background mode) are used as on Windows; the shapes are OpOS's (below) |
+| The caret | `caret.rs`: one per thread, drawn by inverting its rectangle; hidden while BeginPaint/EndPaint paint under it and put back after; blinking by the system timer | `SetCaretBlinkTime(INFINITE)` keeps it steady (the GUI test does) |
+| System timers | WM_SYSTIMER (0x118), as Windows: the caret's blink (id 0xFFFF) and a scroll bar's or list's repeat while the mouse holds an arrow (id 0xFFFE) | programs do not see them as WM_TIMER |
+| Windows' own scroll bars (WS_HSCROLL, WS_VSCROLL) | `controls/scrollbar.rs`: the bars' ranges per window in user32, drawn in the non-client area by DefWindowProc's WM_NCPAINT, shown and hidden by changing the style quietly and SetWindowPos with SWP_FRAMECHANGED; a press on one is WM_SYSCOMMAND SC_HSCROLL/SC_VSCROLL and a modal loop, as Windows does | `SetScrollInfo`, `GetScrollInfo`, `SetScrollPos`, `SetScrollRange`, `ShowScrollBar`, `EnableScrollBar`, `GetScrollBarInfo`, `ScrollWindow(Ex)`, `ScrollDC`; the edit control and the list box keep theirs through the same code |
+| A combo box's drop-down list | a `ComboLBox` window that is a *child of the desktop* (WS_CHILD with the desktop as its parent, as on Windows: `GetParent` gives the desktop), hidden until it drops, then topmost and no longer than its items; the kernel gives it a surface as any window whose parent is the desktop, and it never takes activation | it has the capture while dropped, so a press anywhere comes to it first; a press outside closes it |
+
+**How the behaviour was found.** Six C programs (`win/tests/c/ctl*.c`)
+run on Windows and in OpOS and are compared byte for byte. They print
+what each control sends its parent (`helpers/ctllog.h`: WM_COMMAND
+notifications, WM_CTLCOLOR*, the owner-draw messages, WM_PARENTNOTIFY,
+the scroll messages) and, by subclassing the controls, what each control
+sends itself, with the return value of every call. Input goes in as
+messages (WM_LBUTTONDOWN, WM_KEYDOWN, WM_CHAR...), not through the
+system's input, so the order is the control's own. What the programs
+found is written at the top of each control's file; a few things worth
+knowing:
+
+* Buttons: BM_GETSTATE holds two undocumented bits Windows shows (0x20
+  while held, 0x40 while the mouse holds it); a press sends the button
+  BM_SETSTATE, the release BM_SETSTATE, BM_SETCHECK for automatic
+  buttons, releases the capture and only then tells BN_CLICKED.
+* Edit controls: the format rectangle, margins from the font (a third
+  and a half of the average width), EN_UPDATE before the scroll
+  notifications before EN_CHANGE, a single level of undo, the caret
+  hidden at (-20000, -20000) when it is out of sight, EM_FMTLINES' soft
+  breaks (CR CR LF).
+* List boxes: WM_COMPAREITEM in a binary search for sorted owner-drawn
+  items, WM_DELETEITEM for each item that goes (on LB_RESETCONTENT and
+  destruction only for owner-drawn ones), LBN_SETFOCUS and
+  LBN_KILLFOCUS even without LBS_NOTIFY, the scroll bar taken off and on
+  while the frame is worked out.
+* Combo boxes: the list's and the edit field's notifications come to
+  the combo box as WM_COMMAND (and the list's owner-draw messages, passed
+  on as the combo box's own); the edit field tells its losing the focus
+  with message 0x167 and asks CB_GETEXTENDEDUI and CB_GETDROPPEDSTATE
+  before handing Up and Down to the combo box; losing the focus sends
+  CBN_SELENDCANCEL even when the list is closed; closing the list sets
+  the combo box's own size again (a SetWindowPos that changes nothing,
+  so the parent sees only WM_WINDOWPOSCHANGING).
+* A child whose frame changes (SWP_FRAMECHANGED), and a child that
+  appears in a parent that clips its children, get WM_NCPAINT and
+  WM_ERASEBKGND at once (piece 3's window code painted them later). A
+  client edge goes around the client area and its scroll bars.
+
+**Fonts for dialogs.** `GetDialogBaseUnits` answers Windows's 8 by 16
+rather than the units of OpOS's system font (whose letters average a
+little narrower, 7): programs size windows by these units, and with
+Windows's they get the sizes they were designed for, which OpOS's text
+fits. `EnumFontFamilies(Ex)` (gdi32's `enumfont.rs`) enumerates the faces
+gdi32 has, by family and character set (from the OS/2 code page bits),
+with the metrics Windows gives them (each face realized at the cell
+height of a 32-pixel em; `fontenum.c`).
+
+**Deliberate differences in how the controls look.** Sizes, positions
+and every rectangle a program can ask for (GetComboBoxInfo, the format
+rectangle, item rectangles, GetScrollBarInfo, the window sizes controls
+choose) are Windows's; the drawing is the theme's (light controls with
+the accent colour for what is on, chosen or focused):
+
+* Push buttons are rounded rectangles (the theme's button radius) with
+  a one-pixel rim; the default button is filled with the accent; the
+  focus is a ring inside the button, not a dotted rectangle; pushed
+  buttons darken.
+* Check boxes are rounded squares and radio buttons circles, filled with
+  the accent when checked, with a drawn check mark or dot; an
+  indeterminate check box shows a bar. Group boxes are a rounded rim with
+  the caption over it.
+* Edit controls and combo boxes have a one-pixel frame and, when they
+  have the focus, an accent line along their bottom edge (Windows 11's
+  look) instead of the classic sunken 3D border; selections are the
+  accent (a lighter grey-blue without the focus).
+* A combo box's button is a chevron without a button face; a drop-down
+  list's field is a light face like a button's and shows the selection
+  in the accent while it has the focus.
+* List boxes draw their selection in the accent and the caret item with
+  an accent rim.
+* Scroll bars are thin: a rounded thumb on a light track, chevrons for
+  arrows, no 3D buttons.
+* Static frames and etched lines use the system colours as Windows does;
+  SS_SUNKEN and the etched styles' client edge are drawn flat.
+* The dotted focus rectangle that `DrawFocusRect` draws for programs is
+  Windows's (every other pixel inverted).
+
+**Part 2's design (dialogs, menus, accelerators, MessageBox, the
+clipboard; not built).** The same rule holds: everything in user32, in
+the owning thread, measured on Windows with C programs that log what is
+sent and returned, drawn with the theme.
+
+| Part | Where | Plan |
+| --- | --- | --- |
+| Dialogs (`DialogBox(Param)`, `CreateDialog(Param)`, the `Indirect` forms, `EndDialog`) | `user32/src/dialog.rs`: the `#32770` system class (DLGWINDOWEXTRA 30 bytes: DWLP_MSGRESULT, DWLP_DLGPROC, DWLP_USER) and `DefDlgProc` | Templates (DLGTEMPLATE and DLGTEMPLATEEX) read from resources with the loader's resource lookup; dialog units mapped with the template's font (DS_SETFONT) by Windows's rule (the average width of the 52 letters, the font's height), so `MapDialogRect` and every control's rectangle are Windows's; controls made in template order (z-order and tab order); WM_SETFONT to each, WM_INITDIALOG with the focus rule (its return value), DS_CENTER/DS_MODALFRAME/DS_3DLOOK as styles only. A modal dialog runs its own loop (owner disabled, WM_ENTERIDLE, ends on EndDialog), as Windows does. |
+| The dialog manager's keyboard (`IsDialogMessage`, `GetNextDlgTabItem`, `GetNextDlgGroupItem`, `DM_GETDEFID`/`DM_SETDEFID`, `CheckRadioButton`, `CheckDlgButton`, `GetDlgItemText`/`Int` and the rest) | `dialog.rs` | Built on what the controls already answer: WM_GETDLGCODE (with the message in lParam, which makes a multi-line edit leave Tab and Return to the dialog), DLGC_DEFPUSHBUTTON/UNDEFPUSHBUTTON (the default button moved with BM_SETSTYLE), DLGC_RADIOBUTTON for the arrows in a group, mnemonics found from the controls' text (`&`) with WM_GETDLGCODE's DLGC_STATIC going to the next control. WM_CHANGEUISTATE/WM_UPDATEUISTATE for hiding focus rectangles and underlines until a key is used. |
+| Menus (`CreateMenu`, `LoadMenu`, `SetMenu`, `TrackPopupMenu(Ex)`, `GetMenuItemInfo` and the rest) | `user32/src/menu.rs`: menu handles are user32 objects per process; the menu bar is part of the non-client area | The frame metrics gain the menu bar's height (`frame::size` with a menu, wrapping bars as Windows computes them); WM_NCCALCSIZE, WM_NCHITTEST (HTMENU) and the compositor-drawn caption stay as they are, the bar is drawn by user32 under it. Popups are WS_POPUP windows of class `#32768` (topmost, WS_EX_TOOLWINDOW, no activation, as the combo box's list), tracked by a modal loop with the capture: WM_INITMENU, WM_INITMENUPOPUP, WM_MENUSELECT, WM_ENTERMENULOOP/WM_EXITMENULOOP, WM_COMMAND or WM_SYSCOMMAND. The system menu (Alt+Space, the icon) and SC_KEYMENU from piece 5's WM_SYSCHAR open the bar. Theme look: rounded popups with the compositor's shadow, the accent for the chosen item. |
+| Accelerators (`LoadAccelerators`, `CreateAcceleratorTable`, `TranslateAccelerator`) | `user32/src/accel.rs` | Tables from RT_ACCELERATOR resources; WM_COMMAND with HIWORD 1 (WM_SYSCOMMAND for system menu items), WM_INITMENU first when the item is on the menu bar, as measured. |
+| `MessageBox(Ex)`, `MessageBoxIndirect` | `dialog.rs` | An in-memory dialog template built by user32 (the text measured with DrawText to size the box, Windows's button sets and return values, MB_DEFBUTTONn, MB_TOPMOST, the icons drawn by OpOS), run by `DialogBoxIndirect`; MessageBeep a no-op. |
+| The clipboard (`OpenClipboard`, `SetClipboardData`, `GetClipboardData`, `EnumClipboardFormats`, `RegisterClipboardFormat`, `AddClipboardFormatListener`) | the kernel's window manager keeps the clipboard (one per desktop: the owner, the formats and their data copied into kernel memory, as the global atom table is), user32 converts | CF_TEXT, CF_OEMTEXT and CF_UNICODETEXT synthesized from one another and CF_LOCALE as Windows does, delayed rendering (WM_RENDERFORMAT, WM_RENDERALLFORMATS), WM_CLIPBOARDUPDATE, `GetClipboardSequenceNumber`. Then the edit control's WM_CUT, WM_COPY and WM_PASTE (no-ops now) work, with EN_UPDATE/EN_CHANGE as for typing. |
+
+Exit for part 2: C programs compared with Windows for each (dialog
+creation order and units, the dialog manager's keys, menu messages and
+item rectangles, accelerators, MessageBox's layout and return values, the
+clipboard between two processes), and screenshots of a dialog, a menu
+bar with an open popup and a message box.
+
 ### Input (pieces 2, 5 and 9 built)
 
 Drivers put events into the kernel's raw input queue
@@ -2263,6 +2378,20 @@ Windows's raw input.
   opaque and transparent, and laid out by DrawText; before it draws, the
   program times rasterization and TextOut into a memory DC
   (OPOS-METRIC `text_glyphs`, `text_textout`).
+* **The standard controls** (piece 11). The `controls` scene runs
+  `desktop/tests/programs/winctl.c`, a dialog-like window of user32's
+  controls in their main states (push buttons default, normal, pushed
+  and disabled; check boxes, a three-state one and radio buttons; group
+  boxes; static text, frames and an etched line; edit controls with
+  text, a focused selection and its steady caret, a password, read-only,
+  disabled and several lines with a scroll bar; list boxes with a
+  selection, an extended selection, owner-drawn items and disabled;
+  simple, drop-down, drop-down list and disabled combo boxes; scroll
+  bars), and `controls-dropped` the same after the program gave a
+  drop-down list combo box the focus and dropped its list (a window of
+  its own, a child of the desktop, over the others). The program sets a
+  named event when it has drawn each, drops the list when the compositor
+  sets another and closes at a third.
 * **The theme** (piece 7). The last scenes run
   `desktop/tests/programs/wintheme.c`, two overlapping windows over a
   busy wallpaper (diagonal bands and rings, an image layer of the
@@ -2427,7 +2556,7 @@ font and no other third-party font or code is used.
 
 Left out: kerning and other OpenType layout (GPOS, GSUB), font fallback
 for characters a font lacks (they get its missing glyph),
-`GetOutlineTextMetrics`, `GetGlyphOutline`, `EnumFontFamilies`, vertical fonts and escapement
+`GetOutlineTextMetrics`, `GetGlyphOutline`, vertical fonts and escapement
 (lfEscapement and lfOrientation are kept but text is drawn level),
 ClearType's coloured sub-pixel coverage, DrawText's handling of other
 control characters (drawn as the font's glyphs), DT_EDITCONTROL's hiding

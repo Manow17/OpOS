@@ -46,6 +46,7 @@ use opos_winabi::user as abi;
 
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_TIMER: u32 = 0x0113;
+pub const WM_SYSTIMER: u32 = 0x0118;
 pub const WM_PAINT: u32 = 0x000F;
 const WM_NCMOUSEHOVER: u32 = 0x02A0;
 const WM_MOUSEHOVER: u32 = 0x02A1;
@@ -227,6 +228,9 @@ struct Timer {
     proc: u64,
     /// Its being due was reported as new input.
     announced: bool,
+    /// A system timer (user32's own, as for the caret's blinking): it
+    /// makes WM_SYSTIMER, and its ids are apart from the program's.
+    system: bool,
 }
 
 struct State {
@@ -664,12 +668,12 @@ static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(0x7FFF);
 /// thread timer, `hwnd` 0): a timer with the same window and id is
 /// replaced. Returns the timer's id (thread timers get one of their own
 /// unless `id` names one of the thread's).
-pub fn set_timer(q: &Arc<Queue>, hwnd: u32, id: u64, elapse_ms: u64, proc: u64) -> Result<u64, NtStatus> {
+pub fn set_timer(q: &Arc<Queue>, hwnd: u32, id: u64, elapse_ms: u64, proc: u64, system: bool) -> Result<u64, NtStatus> {
     let period = ms_to_ticks(elapse_ms.clamp(TIMER_MIN_MS, TIMER_MAX_MS));
     let mut g = dispatcher::lock();
     let st = q.st.get(&mut g);
     let t = now();
-    if let Some(x) = st.timers.iter_mut().find(|x| x.hwnd == hwnd && x.id == id && (hwnd != 0 || id != 0)) {
+    if let Some(x) = st.timers.iter_mut().find(|x| x.hwnd == hwnd && x.id == id && x.system == system && (hwnd != 0 || id != 0)) {
         x.period = period;
         x.due = t + period;
         x.proc = proc;
@@ -682,22 +686,22 @@ pub fn set_timer(q: &Arc<Queue>, hwnd: u32, id: u64, elapse_ms: u64, proc: u64) 
         loop {
             let n = NEXT_TIMER_ID.fetch_sub(1, Ordering::Relaxed);
             let n = 0x100 + n % 0x7F00;
-            if !st.timers.iter().any(|x| x.hwnd == 0 && x.id == n) {
+            if !st.timers.iter().any(|x| x.hwnd == 0 && x.id == n && !x.system) {
                 break n;
             }
         }
     };
     st.timers.try_reserve(1).map_err(|_| NO_MEMORY)?;
-    st.timers.insert(0, Timer { hwnd, id, period, due: t + period, proc, announced: false });
+    st.timers.insert(0, Timer { hwnd, id, period, due: t + period, proc, announced: false, system });
     Ok(id)
 }
 
 /// KillTimer: false if there is no such timer.
-pub fn kill_timer(q: &Arc<Queue>, hwnd: u32, id: u64) -> bool {
+pub fn kill_timer(q: &Arc<Queue>, hwnd: u32, id: u64, system: bool) -> bool {
     let mut g = dispatcher::lock();
     let st = q.st.get(&mut g);
     let before = st.timers.len();
-    st.timers.retain(|x| !(x.hwnd == hwnd && x.id == id));
+    st.timers.retain(|x| !(x.hwnd == hwnd && x.id == id && x.system == system));
     st.timers.len() != before
 }
 
@@ -870,9 +874,10 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
         if f.paint && st.paints > 0 && f.kind(abi::QS_PAINT) && f.msg_ok(WM_PAINT) && f.hwnds.as_ref().is_none_or(|v| !v.is_empty()) {
             return Ok(Got::Paint);
         }
-        if f.kind(abi::QS_TIMER) && f.msg_ok(WM_TIMER) {
-            if let Some(x) = st.timers.iter_mut().find(|x| x.due <= t && f.hwnd_ok(x.hwnd)) {
-                let m = abi::Message { hwnd: u64::from(x.hwnd), message: WM_TIMER, time: ms_now(), wparam: x.id, lparam: x.proc, pt_x: 0, pt_y: 0 };
+        if f.kind(abi::QS_TIMER) {
+            if let Some(x) = st.timers.iter_mut().find(|x| x.due <= t && f.hwnd_ok(x.hwnd) && f.msg_ok(if x.system { WM_SYSTIMER } else { WM_TIMER })) {
+                let message = if x.system { WM_SYSTIMER } else { WM_TIMER };
+                let m = abi::Message { hwnd: u64::from(x.hwnd), message, time: ms_now(), wparam: x.id, lparam: x.proc, pt_x: 0, pt_y: 0 };
                 if remove {
                     x.due = t + x.period;
                     x.announced = false;

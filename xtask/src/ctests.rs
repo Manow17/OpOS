@@ -159,7 +159,9 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
     fs::create_dir_all(&obj).map_err(|e| format!("creating {}: {e}", obj.display()))?;
     match &t.kind {
         Recipe::Msvc(vcvars, flag) => {
-            let mut script = format!("@echo off\r\ncall \"{}\" >nul\r\n", vcvars.display());
+            // From the sources' folder: files a resource script names
+            // (icons, bitmaps) are found there.
+            let mut script = format!("@echo off\r\ncall \"{}\" >nul\r\ncd /d \"{}\"\r\n", vcvars.display(), src.display());
             for p in progs {
                 let cpp = if is_cpp(src, p) { "/EHsc " } else { "" };
                 // A resource script is compiled by rc into a .res that the
@@ -209,6 +211,9 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
                         .args(["-O", "coff", "-o"])
                         .arg(&res)
                         .arg(&rc)
+                        .arg("-I")
+                        .arg(src)
+                        .current_dir(src)
                         .env("PATH", &path)
                         .output()
                         .map_err(|e| format!("running windres: {e}"))?;

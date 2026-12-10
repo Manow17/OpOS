@@ -414,7 +414,7 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         parent: if parent == HWND_MESSAGE { abi::MESSAGE_PARENT } else { parent as u64 },
         menu: menu as u64,
         instance: instance as u64,
-        flags: if legacy() { abi::LEGACY_FRAME } else { 0 },
+        flags: if legacy() { abi::LEGACY_FRAME } else { 0 } | if ansi { abi::CREATE_ANSI } else { 0 },
         ..Default::default()
     };
     // SAFETY: a valid parameter block.
@@ -580,6 +580,8 @@ pub fn destroy(hwnd: usize) -> i32 {
         }
     }
     for h in post {
+        crate::caret::window_destroyed(h);
+        crate::controls::scrollbar::window_destroyed(h);
         crate::paint::forget_window(h);
         crate::minmax::forget(h);
     }
@@ -655,10 +657,24 @@ pub extern "system" fn EnableWindow(hwnd: usize, enable: i32) -> i32 {
     if was_disabled == (enable == 0) {
         return i32::from(was_disabled);
     }
+    // Disabling (measured, ctlbutton.c): WM_CANCELMODE, then the focus
+    // leaves the window or its descendant that has it, then WM_ENABLE.
+    if enable == 0 {
+        send(hwnd, WM_CANCELMODE, 0, 0, false);
+    }
+    if enable == 0 {
+        let f = crate::focus::focus();
+        if f != 0 && (f == hwnd || IsChild(hwnd, f) != 0) {
+            crate::focus::set_focus(0);
+        }
+    }
+    let Some(i) = query(hwnd) else { return 0 };
     set_style_quietly(hwnd, if enable != 0 { i.style & !WS_DISABLED } else { i.style | WS_DISABLED });
     send(hwnd, WM_ENABLE, usize::from(enable != 0), 0, false);
     i32::from(was_disabled)
 }
+
+pub const WM_CANCELMODE: u32 = 0x001F;
 
 const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
@@ -1673,7 +1689,9 @@ const CS_HREDRAW: u32 = 0x2;
 ///   clips its children) and all of the child; a child that goes or
 ///   moves: the parent where it was and no longer is; a moving child
 ///   keeps its pixels. The parent is erased now, the child when it
-///   paints.
+///   paints; but in a parent that clips its children, an appearing child
+///   gets WM_NCPAINT and WM_ERASEBKGND now, as does a child whose frame
+///   changes (SWP_FRAMECHANGED, win/tests/c/ctllist.c).
 /// * A class with CS_HREDRAW or CS_VREDRAW repaints all of its client
 ///   area when its width or height changes.
 fn repaint(hwnd: usize, before: &abi::WindowInfo, on_before: bool, on_after: bool, moved: bool, sized: bool, framed: bool) -> Option<(usize, bool, usize)> {
@@ -1719,11 +1737,14 @@ fn repaint(hwnd: usize, before: &abi::WindowInfo, on_before: bool, on_after: boo
     let (old_r, new_r) = (rel(before.window), rel(now.window));
     let erase_parent = abi::RDW_INVALIDATE | abi::RDW_ERASE;
     if on_after && !on_before {
+        invalidate(hwnd, None, all);
         if p.style & WS_CLIPCHILDREN == 0 {
             invalidate(parent, Some(&Rgn::rect(new_r)), erase_parent);
+            return Some((parent, false, 1));
         }
-        invalidate(hwnd, None, all);
-        return Some((parent, false, 1));
+        // (Measured: in a parent that clips its children the child gets
+        // its WM_NCPAINT and WM_ERASEBKGND now.)
+        return Some((hwnd, false, 1));
     }
     if on_before && !on_after {
         invalidate(parent, Some(&Rgn::rect(old_r)), erase_parent);
@@ -1732,6 +1753,14 @@ fn repaint(hwnd: usize, before: &abi::WindowInfo, on_before: bool, on_after: boo
     let uncovered = Rgn::combine(&Rgn::rect(old_r), &Rgn::rect(new_r), Op::Diff);
     if moved && !sized {
         crate::paint::move_bits(hwnd, [before.window[0], before.window[1]]);
+    }
+    if framed && !sized {
+        // A new frame: the child's frame and background now (measured).
+        invalidate(hwnd, None, abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME);
+        if !uncovered.is_empty() {
+            invalidate(parent, Some(&uncovered), erase_parent);
+        }
+        return Some((hwnd, true, 1));
     }
     if sized || framed {
         invalidate(hwnd, Some(&gained()), abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME);
@@ -1894,6 +1923,19 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             0
         }
         0x0011 | 0x0013 => 1, // WM_QUERYENDSESSION, WM_QUERYOPEN
+        crate::controls::WM_SYSTIMER => {
+            if wp == crate::caret::TIMER_ID {
+                crate::caret::blink(hwnd);
+            }
+            0
+        }
+        WM_CANCELMODE => {
+            if crate::input::capture() == hwnd {
+                crate::input::set_capture(0);
+            }
+            0
+        }
+        crate::controls::WM_CTLCOLORMSGBOX..=crate::controls::WM_CTLCOLORSTATIC => crate::controls::def_ctlcolor(msg, wp),
         crate::movesize::WM_SYSCOMMAND => crate::movesize::sys_command(hwnd, wp, lp),
         crate::movesize::WM_KEYDOWN | crate::movesize::WM_KEYUP | crate::movesize::WM_SYSKEYDOWN | crate::movesize::WM_SYSKEYUP | crate::movesize::WM_SYSCHAR => {
             crate::movesize::key(hwnd, msg, wp, lp)
@@ -1912,4 +1954,23 @@ pub unsafe extern "system" fn DefWindowProcW(hwnd: usize, msg: u32, wp: usize, l
 pub unsafe extern "system" fn DefWindowProcA(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize {
     // SAFETY: forwarded.
     unsafe { def_proc(hwnd, msg, wp, lp, true) }
+}
+
+/// Moves a window by `(dx, dy)` with no WM_WINDOWPOSCHANGING or
+/// WM_WINDOWPOSCHANGED, only WM_MOVE (measured: ScrollWindowEx's
+/// SW_SCROLLCHILDREN moves the children so).
+pub(crate) fn shift_quietly(hwnd: usize, dx: i32, dy: i32) {
+    let Some(i) = query(hwnd) else { return };
+    let (w, c, o) = rel_rects(&i);
+    let off = |r: [i32; 4]| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy];
+    store_rects(hwnd, off(w), off(c), o, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
+    send(hwnd, WM_MOVE, 0, makelong(c[0] + dx, c[1] + dy), false);
+}
+
+/// Sets the stored extended style without messages (the controls'
+/// own changes at creation).
+pub(crate) fn set_ex_style_quietly(hwnd: usize, ex: u32) {
+    let mut out = [0u64; 2];
+    // SAFETY: a valid out pair.
+    unsafe { NtUserWindowLong(hwnd, GWL_EXSTYLE as isize as usize, ex as usize, (8 | abi::LONG_SET) as usize, out.as_mut_ptr() as usize) };
 }

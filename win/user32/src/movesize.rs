@@ -344,6 +344,8 @@ pub fn sys_command(hwnd: usize, wp: usize, lp: isize) -> isize {
         SC_CLOSE => {
             send(hwnd, window::WM_CLOSE, 0, 0, false);
         }
+        // SC_HSCROLL and SC_VSCROLL: the low bits are the hit test.
+        0xF080 | 0xF070 => crate::controls::scrollbar::track_window_bar(hwnd, (wp & 0xF) as isize, lp),
         _ => {}
     }
     0

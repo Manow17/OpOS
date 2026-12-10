@@ -99,7 +99,7 @@ unsafe extern "system" {
 }
 
 /// The rectangles of a region handle (None if it is not one).
-fn region_of(h: usize) -> Option<Rgn> {
+pub(crate) fn region_of(h: usize) -> Option<Rgn> {
     // SAFETY: a size query.
     let need = unsafe { GetRegionData(h, 0, core::ptr::null_mut()) };
     if need < 32 {
@@ -121,7 +121,7 @@ fn region_of(h: usize) -> Option<Rgn> {
 }
 
 /// Sets region handle `h` to `r`; returns its complexity (0 on failure).
-fn set_region(h: usize, r: &Rgn) -> i32 {
+pub(crate) fn set_region(h: usize, r: &Rgn) -> i32 {
     let rects: Vec<Rect> = r.rects().collect();
     let mut data = vec![0u8; 32 + 16 * rects.len()];
     let put = |d: &mut [u8], at: usize, v: i32| d[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -155,7 +155,7 @@ fn set_region(h: usize, r: &Rgn) -> i32 {
 /// The window's update state: (flags, bounds, rectangles in client
 /// coordinates); `op` is UPD_GET or UPD_BEGIN (which takes the region and
 /// the erase, frame and internal-paint marks).
-fn update_state(hwnd: usize, op: u32) -> Option<(u32, Rect, Vec<Rect>)> {
+pub(crate) fn update_state(hwnd: usize, op: u32) -> Option<(u32, Rect, Vec<Rect>)> {
     let mut cap = 16usize;
     loop {
         let mut buf = vec![Rect::default(); cap];
@@ -540,6 +540,7 @@ pub unsafe extern "system" fn BeginPaint(hwnd: usize, ps: *mut PaintStruct) -> u
         send(hwnd, WM_NCPAINT, 1, 0, false);
     }
     let area = Rgn::from_rects(&rects);
+    crate::caret::paint_begin(hwnd);
     let hdc = dc_for(hwnd, &area);
     let erase = if flags & abi::UPDATE_ERASE != 0 && hdc != 0 { send(hwnd, WM_ERASEBKGND, hdc, 0, false) == 0 } else { false };
     let b = if area.is_empty() { Rect::default() } else { bounds };
@@ -560,6 +561,7 @@ pub unsafe extern "system" fn EndPaint(hwnd: usize, ps: *const PaintStruct) -> i
     // SAFETY: the caller's PAINTSTRUCT.
     let hdc = unsafe { (*ps).hdc };
     release_dc(hwnd, hdc);
+    crate::caret::paint_end(hwnd);
     1
 }
 
@@ -904,7 +906,9 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
         fill(&r, sys_brush(COLOR_BTNFACE));
     }
     if ex & WS_EX_CLIENTEDGE != 0 {
-        let e = Rect::new(client.left - frame::CX_EDGE, client.top - frame::CX_EDGE, client.right + frame::CX_EDGE, client.bottom + frame::CX_EDGE);
+        // Around the client area and its scroll bars (what is inside the
+        // frame, of which the edge is the innermost part).
+        let e = Rect::new(inner.left - frame::CX_EDGE, inner.top - frame::CX_EDGE, inner.right + frame::CX_EDGE, inner.bottom + frame::CX_EDGE);
         let edge = |r: Rect, tl: u32, br: u32| {
             fill(&Rect::new(r.left, r.top, r.right - 1, r.top + 1), sys_brush(tl));
             fill(&Rect::new(r.left, r.top, r.left + 1, r.bottom - 1), sys_brush(tl));
@@ -914,6 +918,7 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
         edge(e, COLOR_BTNSHADOW, COLOR_BTNHIGHLIGHT);
         edge(Rect::new(e.left + 1, e.top + 1, e.right - 1, e.bottom - 1), COLOR_3DDKSHADOW, COLOR_3DLIGHT);
     }
+    crate::controls::scrollbar::nc_paint(hwnd, hdc);
     release_dc(hwnd, hdc);
 }
 
@@ -1022,6 +1027,42 @@ pub extern "system" fn GetSysColorBrush(i: i32) -> usize {
 
 fn brush_arg(b: usize) -> usize {
     brush_of(b)
+}
+
+/// The dotted focus rectangle: every other pixel of a one-pixel ring
+/// inverted (so drawing it again takes it away), as Windows draws it.
+///
+/// # Safety
+/// `r` points at a RECT.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DrawFocusRect(hdc: usize, r: *const [i32; 4]) -> i32 {
+    if r.is_null() {
+        return 0;
+    }
+    // SAFETY: the caller's RECT.
+    let r = unsafe { r.read_unaligned() };
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return 1;
+    }
+    let dot = |x: i32, y: i32| {
+        if (x + y) & 1 == 0 {
+            // SAFETY: a plain call on the caller's DC.
+            unsafe { crate::controls::draw::PatBlt(hdc, x, y, 1, 1, crate::controls::draw::DSTINVERT) };
+        }
+    };
+    for x in r[0]..r[2] {
+        dot(x, r[1]);
+        if r[3] - 1 > r[1] {
+            dot(x, r[3] - 1);
+        }
+    }
+    for y in r[1] + 1..r[3] - 1 {
+        dot(r[0], y);
+        if r[2] - 1 > r[0] {
+            dot(r[2] - 1, y);
+        }
+    }
+    1
 }
 
 /// # Safety

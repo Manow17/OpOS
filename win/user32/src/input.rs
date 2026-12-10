@@ -1045,6 +1045,12 @@ pub fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isize> {
             0
         }
         WM_NCLBUTTONDOWN => {
+            // A press on a scroll bar: WM_SYSCOMMAND 0xF080 + the hit test
+            // (measured: SC_HSCROLL's value for both bars).
+            if wp as isize == HTHSCROLL || wp as isize == HTVSCROLL {
+                send(hwnd, crate::movesize::WM_SYSCOMMAND, 0xF080 + wp, lp);
+                return Some(0);
+            }
             crate::movesize::nc_button_down(hwnd, wp as isize, lp);
             0
         }

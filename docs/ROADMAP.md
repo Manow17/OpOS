@@ -452,6 +452,23 @@ tests of Phase 4 are.
     `IsDialogMessage`), `MessageBox`, the clipboard.
     *Exit:* C programs compared with Windows (notification order, control
     return values); screenshots.
+    *(part 1 done: the controls)* user32's `Button`, `Static`, `Edit`,
+    `ListBox`, `ComboBox` (simple, drop-down, drop-down list, with its
+    `ComboLBox` list a child of the desktop) and `ScrollBar` classes,
+    registered as system classes with an ANSI and a Unicode procedure
+    each; windows' own scroll bars (WS_HSCROLL, WS_VSCROLL) and the
+    scroll functions; the caret; `GetDialogBaseUnits`; gdi32's
+    `EnumFontFamilies(Ex)`; `DrawFocusRect`. Six C programs (`ctlbutton`,
+    `ctlstatic`, `ctledit`, `ctllist`, `ctlcombo`, `ctlscroll`) print every
+    notification, WM_CTLCOLOR*, owner-draw message and the messages each
+    control sends itself, with every return value, and match Windows in
+    all four builds, as does `fontenum`; the GUI test's `controls` and
+    `controls-dropped` scenes show every control in its main states, drawn
+    with the piece 7 theme (ARCHITECTURE lists how the look differs from
+    Windows on purpose). Part 2 is open: menus and accelerators, dialogs
+    from resources (`DialogBox`, `CreateDialog`, `IsDialogMessage`, the
+    dialog manager's keyboard), `MessageBox` and the clipboard (the edit
+    control's WM_CUT, WM_COPY and WM_PASTE do nothing until then).
 12. **Terminal and Notepad.** The Terminal hosts consoles (the console
     functions Phase 4 deferred: cursor, colours, scrolling, several
     consoles) and a user-mode command shell; Notepad on the `EDIT`

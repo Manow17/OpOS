@@ -934,3 +934,137 @@ pub unsafe extern "system" fn EnumSystemLocalesEx(f: Option<EnumLocalesEx>, _fla
     unsafe { f(name.as_ptr(), 2, param) };
     1
 }
+
+// ------------------------------------------------------------ lstr* ----
+
+/// The length of a NUL-terminated string (0 for null).
+unsafe fn len_z<T: Copy + Default + PartialEq>(p: *const T) -> usize {
+    if p.is_null() {
+        return 0;
+    }
+    let mut n = 0;
+    // SAFETY: the caller's terminated string.
+    while unsafe { p.add(n).read() } != T::default() {
+        n += 1;
+    }
+    n
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrlenW(s: *const u16) -> i32 {
+    // SAFETY: the caller's string.
+    unsafe { len_z(s) as i32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrlenA(s: *const u8) -> i32 {
+    // SAFETY: the caller's string.
+    unsafe { len_z(s) as i32 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcpyW(d: *mut u16, s: *const u16) -> *mut u16 {
+    if d.is_null() || s.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: the caller's buffers; the terminator copied too.
+    unsafe { core::ptr::copy(s, d, len_z(s) + 1) };
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcpyA(d: *mut u8, s: *const u8) -> *mut u8 {
+    if d.is_null() || s.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: as above.
+    unsafe { core::ptr::copy(s, d, len_z(s) + 1) };
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcpynW(d: *mut u16, s: *const u16, n: i32) -> *mut u16 {
+    if d.is_null() || s.is_null() || n <= 0 {
+        return d;
+    }
+    // SAFETY: at most n - 1 units and a NUL into the caller's buffer.
+    unsafe {
+        let k = len_z(s).min(n as usize - 1);
+        core::ptr::copy(s, d, k);
+        d.add(k).write(0);
+    }
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcpynA(d: *mut u8, s: *const u8, n: i32) -> *mut u8 {
+    if d.is_null() || s.is_null() || n <= 0 {
+        return d;
+    }
+    // SAFETY: as above.
+    unsafe {
+        let k = len_z(s).min(n as usize - 1);
+        core::ptr::copy(s, d, k);
+        d.add(k).write(0);
+    }
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcatW(d: *mut u16, s: *const u16) -> *mut u16 {
+    if d.is_null() || s.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: the caller's buffers.
+    unsafe { core::ptr::copy(s, d.add(len_z(d)), len_z(s) + 1) };
+    d
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcatA(d: *mut u8, s: *const u8) -> *mut u8 {
+    if d.is_null() || s.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: as above.
+    unsafe { core::ptr::copy(s, d.add(len_z(d)), len_z(s) + 1) };
+    d
+}
+
+/// lstrcmp and lstrcmpi: CompareString in the user's locale, as -1, 0, 1.
+unsafe fn lstr_compare_w(a: *const u16, b: *const u16, flags: u32) -> i32 {
+    let e: [u16; 1] = [0];
+    let (a, b) = (if a.is_null() { e.as_ptr() } else { a }, if b.is_null() { e.as_ptr() } else { b });
+    // SAFETY: two terminated strings.
+    unsafe { CompareStringW(0x0400, flags, a, -1, b, -1) - 2 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpW(a: *const u16, b: *const u16) -> i32 {
+    // SAFETY: forwarded.
+    unsafe { lstr_compare_w(a, b, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpiW(a: *const u16, b: *const u16) -> i32 {
+    // SAFETY: forwarded.
+    unsafe { lstr_compare_w(a, b, NORM_IGNORECASE) }
+}
+
+unsafe fn lstr_compare_a(a: *const u8, b: *const u8, flags: u32) -> i32 {
+    let e: [u8; 1] = [0];
+    let (a, b) = (if a.is_null() { e.as_ptr() } else { a }, if b.is_null() { e.as_ptr() } else { b });
+    // SAFETY: two terminated strings.
+    unsafe { CompareStringA(0x0400, flags, a, -1, b, -1) - 2 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpA(a: *const u8, b: *const u8) -> i32 {
+    // SAFETY: forwarded.
+    unsafe { lstr_compare_a(a, b, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcmpiA(a: *const u8, b: *const u8) -> i32 {
+    // SAFETY: forwarded.
+    unsafe { lstr_compare_a(a, b, NORM_IGNORECASE) }
+}

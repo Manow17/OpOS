@@ -79,6 +79,11 @@ pub unsafe fn call(proc: usize, proc_unicode: bool, hwnd: usize, msg: u32, wp: u
         // SAFETY: as for the caller.
         return unsafe { call(p, u, hwnd, msg, wp, lp, msg_unicode) };
     }
+    // The controls' procedures take either kind themselves.
+    if let Some(w) = crate::controls::dual(proc) {
+        // SAFETY: as for the caller.
+        return unsafe { w(hwnd, msg, wp, lp, !msg_unicode) };
+    }
     // SAFETY: the caller's procedure.
     let f: WndProc = unsafe { core::mem::transmute::<usize, WndProc>(proc) };
     if proc_unicode == msg_unicode {

@@ -845,6 +845,13 @@ pub mod user {
     /// [`ClassInfo::flags`], [`WindowInfo::flags`]: the window procedure
     /// takes Unicode messages.
     pub const UNICODE: u32 = 1;
+    /// [`ClassInfo::flags`] when registering: one of user32's own classes
+    /// (BUTTON, EDIT and the rest), which every module of the process finds
+    /// after its own classes.
+    pub const SYSTEM_CLASS: u32 = 4;
+    /// [`CreateParams::flags`] (in): CreateWindowExA makes the window (a
+    /// system class's window then gets its ANSI procedure).
+    pub const CREATE_ANSI: u32 = 0x40;
     /// [`WindowInfo::flags`]: DestroyWindow has begun on the window.
     pub const DESTROYING: u32 = 2;
     /// [`WindowInfo::flags`]: the window is a message-only window.
@@ -900,6 +907,9 @@ pub mod user {
 
     pub const TIMER_SET: u32 = 0;
     pub const TIMER_KILL: u32 = 1;
+    /// A system timer (WM_SYSTIMER), apart from the program's timers.
+    pub const TIMER_SET_SYSTEM: u32 = 2;
+    pub const TIMER_KILL_SYSTEM: u32 = 3;
 
     /// POST_MESSAGE: the first argument is a thread id.
     pub const POST_THREAD: u32 = 1;
@@ -1035,6 +1045,9 @@ pub mod user {
         pub icon_small: u64,
         pub atom: u32,
         pub reserved: u32,
+        /// For a [`SYSTEM_CLASS`]: the procedure windows made by an ANSI
+        /// CreateWindowEx get (0: the one procedure).
+        pub wndproc_ansi: u64,
     }
 
     /// NtUserCreateWindow's parameters (in) and results (out).
