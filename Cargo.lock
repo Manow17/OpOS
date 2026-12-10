@@ -89,6 +89,13 @@ name = "opos-hive"
 version = "0.1.0"
 
 [[package]]
+name = "opos-image"
+version = "0.1.0"
+dependencies = [
+ "opos-gfx",
+]
+
+[[package]]
 name = "opos-kernel"
 version = "0.1.0"
 dependencies = [

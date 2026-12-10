@@ -461,6 +461,28 @@ tests of Phase 4 are.
     and baseline JPEG (own decoders).
     *Exit:* scripted sessions; decoders tested on the host against images
     with known pixels.
+    *(decoders done; the three apps open)* `opos-image` (`desktop/image`,
+    no_std) decodes BMP (every header from the 12-byte core one to V5, 1
+    to 32 bits, RLE4, RLE8, bit fields, both row orders), PNG (every
+    colour type and depth, PLTE, tRNS, the five filters, Adam7) over its
+    own inflate with every CRC, the zlib header and Adler-32 checked, and
+    baseline JPEG (Huffman, 4:4:4, 4:2:2, 4:2:0 and other sampling
+    factors, restart markers, separate scans, greyscale, YCbCr, RGB) into
+    straight or premultiplied BGRA; progressive and arithmetic-coded
+    JPEGs are refused with an error. Where a format leaves a choice the
+    decoders do what Windows's (WIC) does, measured with a probe
+    (`desktop/image/tools/wicimg.c`). The 23 host tests check files made
+    with known pixels by the tests' own encoders and by Windows's
+    encoders: BMP and PNG decode to them exactly, JPEG stays within 4 per
+    channel of Windows's decoding of the same 14 files (measured: at most
+    3); every truncation and 144,000 mutated files give errors without a
+    panic or an allocation beyond the limits (16384 pixels each way, 2^25
+    in all by default). A 1920x1080 image decodes natively in 1.4-2.2 ms
+    (BMP), 22 ms (PNG) and 13 ms (JPEG 4:2:0). Left for the apps:
+    gdi32's `LoadImage` from files (user32 has no `LoadImage` or
+    `LoadBitmap` yet, and Windows keeps a file's own bit depth for
+    LR_CREATEDIBSECTION, which a decoder to 32 bits does not), the File
+    Manager, the Image Viewer and the Calculator, after pieces 11 and 12.
 14. **Settings and Task Manager.** The process list and CPU times
     (`NtQuerySystemInformation` classes, `GetProcessTimes`), ending
     programs, display and theme settings kept in the registry.

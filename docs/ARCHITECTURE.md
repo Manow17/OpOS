@@ -2433,6 +2433,81 @@ ClearType's coloured sub-pixel coverage, DrawText's handling of other
 control characters (drawn as the font's glyphs), DT_EDITCONTROL's hiding
 of a partly visible last line, and right-to-left reading.
 
+### Image decoders (piece 13, first part, built)
+
+`opos-image` (`desktop/image`, no_std with `alloc`, tested on the host) is
+the decoding the Image Viewer and the File Manager (the rest of piece 13)
+will use. It depends on `opos-gfx` only for its pixel type.
+
+```
+ bytes ──► format(): "BM", the PNG signature, FF D8 FF
+   bmp::decode ── headers, colour table, rows or RLE ───────────────┐
+   png::decode ── chunks (CRC) ─► inflate::zlib ─► unfilter ─► rows ─┼─► Image
+   jpeg::decode ─ markers ─► Huffman ─► IDCT ─► planes ─► upsample, ─┘   straight BGRA
+                                                  YCbCr to RGB         │ into_gfx()
+                                                                       ▼
+                                                     opos_gfx::Image (premultiplied)
+```
+
+* **One output format.** `Image` holds straight (not premultiplied)
+  `0xAARRGGBB` pixels, rows top-down, the layout of a 32-bit DIB, and
+  says whether any pixel is not opaque; `into_gfx` premultiplies with
+  `opos-gfx`'s exact rounding (and only when there is alpha). `info`
+  reads a file's format and size from its header alone (also for
+  progressive JPEGs, which do not decode).
+* **Written from the specifications**, not from another decoder:
+  Microsoft's bitmap structures, PNG (ISO/IEC 15948, W3C), RFC 1950 and
+  1951, ITU T.81 and JFIF 1.02. The inflater decodes Huffman codes
+  through a 10-bit table and walks the canonical code for longer ones;
+  the JPEG decoder through a 9-bit table and T.81's MAXCODE walk. The
+  inverse DCT is OpOS's own: the 8-point transform split into an even
+  part (three multiplications for the 2/6 rotation) and an odd part,
+  constants in 13 bits, columns then rows with one extra bit between
+  them, within 1 of the exact transform (4 % of samples differ).
+* **Where a format leaves a choice, Windows's** (measured with WIC
+  through `desktop/image/tools/wicimg.c`): 5- and 6-bit bit fields are
+  widened by repeating their bits, 32-bit BI_RGB pixels are opaque,
+  pixels RLE skips and colour indices past the table are opaque black,
+  top-down RLE is accepted, 16-bit PNG samples keep their high byte, and
+  JPEG chroma is upsampled by linear interpolation at JFIF's centred
+  positions (3/4 and 1/4), as WIC does: its decoding and OpOS's differ by
+  at most 3 per channel on the test files, from the IDCT's and the colour
+  conversion's rounding.
+* **Untrusted input.** Every read is bounds-checked; truncated data is
+  `Error::Truncated`, broken rules `Error::Corrupt(why)`, valid files
+  with features left out `Error::Unsupported(what)`. `Limits` (16384
+  pixels each way and 2^25 pixels in all by default, enough for 8K) are
+  checked against the header before anything the image's size is
+  allocated, and so is what the data could hold: a bitmap's rows must
+  all be there, a PNG's compressed data cannot expand more than 1032
+  times, a JPEG needs at least two bits a block. Inflate writes into a
+  buffer of exactly the rows' size and fails past it. Large buffers are
+  allocated with `try_reserve` (`Error::OutOfMemory`). Peak memory while
+  decoding: the image (4 bytes a pixel) plus, for PNG, its inflated rows
+  (up to 8 bytes a pixel for 16-bit RGBA) and a copy of the compressed
+  data, for JPEG its component planes (up to 3 bytes a pixel, padded to
+  whole MCUs). JPEG coefficients are clamped to the range 8-bit samples
+  can produce, so no sum in the IDCT can overflow.
+* **Tests** (`desktop/image/src/tests`): the tests' own encoders (BMP of
+  every kind, DEFLATE with stored, fixed and dynamic blocks, PNG with
+  every filter and Adam7, baseline JPEG with any sampling, restart
+  intervals and separate scans) make files from known pixels; files
+  Windows encoded from known pixels, and Windows's decoding of the JPEG
+  files, are committed in `desktop/image/testdata` and made again by an
+  ignored test (`make_testdata`) that drives the probe. JPEG's tolerance
+  against Windows (4 per channel, mean 0.5) and its reasons are written
+  at `JPEG_TOLERANCE`. A fuzz loop mutates 24 files of all kinds (making
+  PNG CRCs right again half the time) under a counting allocator.
+
+Left out: progressive, arithmetic-coded, lossless, hierarchical, 12-bit
+and CMYK JPEGs (refused), OS/2 2.x bitmaps and BI_JPEG/BI_PNG, colour
+management (gamma, chromaticities, ICC profiles; samples are taken as
+sRGB), Exif orientation, 16-bit output, other formats (GIF, ICO, TIFF,
+WebP), and decoding part of an image or a smaller version of it. gdi32's
+`LoadImage` from files is the apps' work: Windows keeps a bitmap file's
+own depth for LR_CREATEDIBSECTION, so it will take the DIB as it is
+rather than this decoder's 32-bit pixels.
+
 ## Testing
 
 `cargo xtask test` first runs the host tests:
@@ -2457,6 +2532,11 @@ of a partly visible last line, and right-to-left reading.
   clipped to the pixel) for random polygons, holes, overlapping and
   self-crossing contours and curves; the committed fonts must be the
   generator's output byte for byte, and the reader must read them.
+- the image decoders' tests (`opos-image`): BMP, PNG and inflate against
+  known pixels and data, files Windows encoded from known pixels (exact
+  for BMP and PNG), JPEG within a stated tolerance of Windows's own
+  decoding, and truncated and mutated files (errors, no panic, no
+  allocation beyond the limits).
 
 `cargo test --release -p opos-rtl` (not part of `cargo xtask test`) runs
 the Windows layer's algorithm tests on the host, many of them differential

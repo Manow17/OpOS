@@ -261,6 +261,11 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("font tests failed".into());
     }
+    step("Image decoder tests on the host (BMP, PNG with its inflate, baseline JPEG; files Windows encoded; truncated and mutated files)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-image"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("image decoder tests failed".into());
+    }
     step("Snap tiling tests on the host (halves and quarters of the work area, drag zones, Win+arrow keys, dragging out)");
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-winabi"]).status().map_err(|e| e.to_string())?;
     if !status.success() {

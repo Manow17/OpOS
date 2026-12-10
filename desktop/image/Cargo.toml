@@ -1,0 +1,13 @@
+[package]
+name = "opos-image"
+description = "OpOS's own image decoders: BMP, PNG (with its own inflate) and baseline JPEG (no_std, tested on the host)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-gfx = { path = "../gfx" }
