@@ -248,8 +248,12 @@ impl Painter {
     }
 
     /// Draws the rim (1-pixel border) of `r` with corners of `radius`
-    /// (this painter's radius or none), only on rows `[y0, y1)`.
-    fn rim(&self, img: &mut Image, r: Rect, rounded: bool, color: u32, y0: i32, y1: i32) {
+    /// (this painter's radius or none), only on rows `[y0, y1)`: with
+    /// `inside` empty, the straight parts and the corners' pixels outside
+    /// `inner`; else only the corners' pixels inside both `inner` and
+    /// `inside` (see [`Painter::rim_inside`]).
+    #[allow(clippy::too_many_arguments)]
+    fn rim(&self, img: &mut Image, r: Rect, rounded: bool, color: u32, y0: i32, y1: i32, inner: Rect, inside: Rect) {
         let c = paint::tint(color, 255);
         let rows = Rect::from_edges(r.x0, y0.max(r.y0), r.x1, y1.min(r.y1));
         if rows.is_empty() {
@@ -257,11 +261,14 @@ impl Painter {
         }
         let k = if rounded { t::WINDOW_RADIUS as i32 + 1 } else { 0 };
         let line = |img: &mut Image, l: Rect| paint::fill(img, l.intersect(&rows), c);
+        let outside = inside.is_empty();
         // Straight parts.
-        line(img, Rect::from_edges(r.x0 + k, r.y0, r.x1 - k, r.y0 + 1));
-        line(img, Rect::from_edges(r.x0 + k, r.y1 - 1, r.x1 - k, r.y1));
-        line(img, Rect::from_edges(r.x0, r.y0 + k, r.x0 + 1, r.y1 - k));
-        line(img, Rect::from_edges(r.x1 - 1, r.y0 + k, r.x1, r.y1 - k));
+        if outside {
+            line(img, Rect::from_edges(r.x0 + k, r.y0, r.x1 - k, r.y0 + 1));
+            line(img, Rect::from_edges(r.x0 + k, r.y1 - 1, r.x1 - k, r.y1));
+            line(img, Rect::from_edges(r.x0, r.y0 + k, r.x0 + 1, r.y1 - k));
+            line(img, Rect::from_edges(r.x1 - 1, r.y0 + k, r.x1, r.y1 - k));
+        }
         if k == 0 {
             return;
         }
@@ -277,6 +284,13 @@ impl Painter {
                 for i in 0..k {
                     let x = dx + i;
                     if x < 0 || x >= img.width as i32 {
+                        continue;
+                    }
+                    // Blended over what is there: the frame's own pixels
+                    // (set just before) outside, the program's (copied
+                    // just before) inside.
+                    let program = inner.contains_point(x, y);
+                    if program == outside || (program && !inside.contains_point(x, y)) {
                         continue;
                     }
                     let cov = u32::from(m.at((sx + i) as u32, (sy + j) as u32));
@@ -308,9 +322,30 @@ impl Painter {
         }
         if !g.maximized {
             let border = if look.active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE };
-            self.rim(img, all, g.rounded, border, g.caption.y1, all.y1);
+            self.rim(img, all, g.rounded, border, g.caption.y1, all.y1, g.inner, Rect::EMPTY);
         }
         self.caption(img, g, look, title);
+    }
+
+    /// Draws the rim where a corner's curve crosses the client area, over
+    /// the program's pixels in `area` (body image coordinates), which must
+    /// have just been copied from its surface: the rim is blended over
+    /// them, so it is drawn once after each copy and never again over the
+    /// same pixels (the frame is drawn again in place when the look or
+    /// caption changes, and the program paints when it likes; blending
+    /// twice, or not at all, would make the corners depend on which came
+    /// last).
+    pub fn rim_inside(&self, img: &mut Image, g: &Geometry, look: &Look, area: Rect) {
+        if !g.framed || g.maximized || !g.rounded {
+            return;
+        }
+        let area = area.intersect(&g.inner);
+        if area.is_empty() {
+            return;
+        }
+        let all = Rect::new(0, 0, img.width as i32, img.height as i32);
+        let border = if look.active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE };
+        self.rim(img, all, g.rounded, border, g.caption.y1, all.y1, g.inner, area);
     }
 
     /// Draws the caption bar (glass tint, rim, icon, title, buttons).
@@ -323,7 +358,7 @@ impl Painter {
         paint::set(img, cap, tint);
         if !g.maximized {
             let border = if look.active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE };
-            self.rim(img, Rect::new(0, 0, img.width as i32, img.height as i32), g.rounded, border, cap.y0, cap.y1);
+            self.rim(img, Rect::new(0, 0, img.width as i32, img.height as i32), g.rounded, border, cap.y0, cap.y1, g.inner, Rect::EMPTY);
         }
         let glyph = if look.active { t::GLYPH_ACTIVE } else { t::GLYPH_INACTIVE };
         // The buttons' row: the system menu button's, else the frame's.
@@ -391,6 +426,15 @@ impl Painter {
             paint::blend_mask(img, gx, gy, &mark, paint::tint(gc, k));
         }
     }
+}
+
+/// The squares at a body image's four corners (`g.visible`'s size) where
+/// the rim's curves lie: what [`Painter::rim_inside`] must draw again after
+/// the frame is drawn in place with another look.
+pub fn rim_corners(g: &Geometry) -> [Rect; 4] {
+    let (w, h) = (g.visible.width(), g.visible.height());
+    let k = t::WINDOW_RADIUS as i32 + 1;
+    [Rect::from_edges(0, 0, k, k), Rect::from_edges(w - k, 0, w, k), Rect::from_edges(0, h - k, k, h), Rect::from_edges(w - k, h - k, w, h)]
 }
 
 /// A window's body image: transparent, the size of its visible part.

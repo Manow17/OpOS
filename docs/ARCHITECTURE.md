@@ -1818,7 +1818,12 @@ non-client metrics, so programs see the frames Windows 11 gives them at
   the window's surface, copied rectangle by rectangle as before; the
   rest is drawn by `desktop/compositor/src/theme.rs`: the frame in the
   theme's frame colour (94 % opaque), a one-pixel rim (white at 25 %
-  active, 14 % inactive) following the rounded corners (radius 8), and
+  active, 14 % inactive) following the rounded corners (radius 8; where
+  a corner's curve crosses the client area the rim is blended over the
+  program's pixels exactly once: after each copy of them, and, when the
+  frame is drawn again in place for a new look or caption, over the
+  corners' pixels copied again, so the corners do not depend on whether
+  the program painted before or after the change), and
   the caption: a dark tint (66 % active, 56 % inactive) over the blurred
   backdrop (the caption is the layer's glass area), the window's icon in
   the system-menu button's place, the title in Op Sans at 12 pixels

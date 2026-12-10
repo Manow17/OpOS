@@ -520,31 +520,38 @@ information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
 Last run (2026-12-10, Phase 5 piece 11 part 1, the standard controls,
-on main 85ab4bc; QEMU 11.1 on Windows 11): 150/150 host tests, 111/111
-kernel tests, the shell session, and the desktop screenshot test on both
-display back ends with `cargo xtask guitest` (35 scenes on each, the two
-new ones `controls` and `controls-dropped` among them, each equal to its
-reference image); 372 of the 376 Windows C and C++ program builds (96
-programs, seven of them new: `ctlbutton`, `ctlstatic`, `ctledit`,
-`ctllist`, `ctlcombo`, `ctlscroll`, `fontenum`) compared and all equal
-to Windows's, the other 4 `indrag`'s (the host drags outlines); 0
-compiler warnings. **Inside a whole `cargo xtask test` the framebuffer
-desktop step did not pass:** a few anti-aliased corner pixels of the
-snap test window were 1-6 levels off in `shell-toast` and
-`shell-toast-gone` (22 each), twice; the same happens on 85ab4bc
-without this piece (there also in `shell-key-left` and
-`shell-key-right`), and the scenes pass when the desktop step runs on its
-own, so the virtio-gpu desktop and the C programs were run separately
-(`cargo xtask guitest`, `cargo xtask ctest`); install / boot from disk /
-power-cut recovery, which has no command of its own, did not run on this
-commit (it passed in this piece's run on 1c1dee5, before the rebase). The two reference images
-of the controls are new (both looked at before they were blessed); no
-earlier reference image changed. System call round trip 324-327 ns. Text
-on the framebuffer: a glyph rasterized in 192 µs, a 44-character TextOut
-with its glyphs cached 36.3 µs, GetTextExtentPoint32 of it 4.9 µs; the
-compositor's animation at 60.0 fps with no tick missed (compose 1.8 ms,
-present 0.15 ms on the framebuffer and 0.28 ms on virtio-gpu); a whole
-frame composed in 7.2 ms; the C builds ran in 122 s in OpOS.
+and the fix that makes the shell scenes reliable, on main c3acdcb; QEMU
+11.1 on Windows 11): **all steps passed: 173/173 host tests, 111/111
+kernel tests, the shell session, the desktop screenshot test on both
+display back ends (35 scenes on each, the two new ones `controls` and
+`controls-dropped` among them, each equal to its reference image), and
+install / boot from disk / power-cut recovery (fsck clean on the host
+and in OpOS, every synced file complete, registry kept). 372 of the 376
+Windows C and C++ program builds (96 programs, seven of them new:
+`ctlbutton`, `ctlstatic`, `ctledit`, `ctllist`, `ctlcombo`, `ctlscroll`,
+`fontenum`) were compared and all matched Windows; the 4 `indrag` builds
+were not compared (the host drags outlines, or was in use). 0 compiler
+warnings.** Before the fix, a whole `cargo xtask test` on a busy host
+failed the desktop step on a few corner pixels of the snap test window
+(`shell-toast`, `shell-toast-gone`, on 85ab4bc also `shell-key-left` and
+`shell-key-right`): the compositor blended the window rim's corner
+curves over the program's pixels whenever it drew the frame again in
+place, and not after copying newly painted pixels, so the corners
+depended on whether the program painted before or after a change of
+look; now the rim is blended over the program's pixels exactly once
+after each copy (ARCHITECTURE, "Theme, decorations and animations").
+Nine reference images changed at window corners only (`input-sized`,
+`input-typed`, `shell-snap-left`, `shell-snap-corner`, `shell-key-down`,
+`shell-key-left`, `shell-key-right`, `shell-toast`, `shell-toast-gone`:
+22-33 pixels each, at most 6 levels, 36 on the purple input window); the
+two of the controls are new; each was looked at before it was blessed.
+The host was busy (system call round trip 598-613 ns). Text on the
+framebuffer: a glyph rasterized in 192 µs, a 44-character TextOut with
+its glyphs cached 38.4 µs, GetTextExtentPoint32 of it 5.1 µs; the
+compositor's animation at 60.0 fps with no tick missed (compose 1.9 ms,
+present 0.16 ms on the framebuffer and 0.44 ms on virtio-gpu); a whole
+frame composed in 8.0 ms; boot 1847 ms, boot from disk 1498 ms, the 376
+C builds 142.9 s in OpOS.
 
 The run before:
 (2026-12-10, Phase 5 piece 13 part 1, the image decoders, on

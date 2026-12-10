@@ -466,6 +466,8 @@ impl Windows {
         let (dx, dy) = (geo.window.x0 - geo.visible.x0, geo.window.y0 - geo.visible.y0);
         copy(view, &mut img, Rect::new(0, 0, view.width, view.height), dx, dy, geo.inner, alpha);
         painter.frame(&mut img, geo, look, title);
+        let all = Rect::new(0, 0, img.width as i32, img.height as i32);
+        painter.rim_inside(&mut img, geo, look, all);
         img
     }
 
@@ -679,12 +681,22 @@ impl Windows {
                     w.geo = geo;
                     w.look = look;
                     let (painter, title) = (&mut self.painter, &w.title);
+                    let (dx, dy) = (geo.window.x0 - geo.visible.x0, geo.window.y0 - geo.visible.y0);
+                    let corners = theme::rim_corners(&geo);
                     if let Some(img) = scene.image_mut(w.body) {
                         painter.frame(img, &geo, &look, title);
+                        // The program's pixels under the corners' rim:
+                        // copied again and the rim drawn once over them in
+                        // the new look (not over the old rim).
+                        for c in corners {
+                            copy(&w.view, img, c.offset(-dx, -dy), dx, dy, geo.inner, w.e.compose & ua::CA_ALPHA != 0);
+                            painter.rim_inside(img, &geo, &look, c);
+                        }
                     }
                     let all = Rect::new(0, 0, geo.visible.width(), geo.visible.height());
                     let mut nc = Vec::new();
                     all.subtract(&geo.inner, |r| nc.push(r));
+                    nc.extend(corners.iter().map(|c| c.intersect(&geo.inner)).filter(|c| !c.is_empty()));
                     for r in nc {
                         scene.damage_content(w.body, r);
                     }
@@ -703,6 +715,8 @@ impl Windows {
                 if let Some(img) = scene.image_mut(body) {
                     for d in &e.damage[..n] {
                         copy(&view, img, rect_of(*d), dx, dy, inner, alpha);
+                        // The rim over the corners' new pixels.
+                        self.painter.rim_inside(img, &w.geo, &w.look, rect_of(*d).offset(dx, dy));
                     }
                 }
                 for d in &e.damage[..n] {
