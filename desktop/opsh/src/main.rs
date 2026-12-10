@@ -2,7 +2,9 @@
 //! lines from its console (or from a file or pipe), runs its own commands
 //! (`builtin.rs`: cd, dir, type, echo, set, cls, copy, del, md, rd,
 //! title, help, exit) and starts programs, with pipes, redirections and
-//! `%NAME%` variables (`line.rs`).
+//! `%NAME%` variables (`line.rs`). It waits for the programs it starts,
+//! except a Windows GUI program alone on its line (`notepad file.txt`),
+//! which runs on by itself as at cmd.exe's prompt.
 //!
 //! * `opsh`: reads commands until `exit` or the end of its input;
 //! * `opsh /c LINE`: runs LINE and ends with its exit code.
@@ -241,6 +243,13 @@ impl Shell {
             }
         }
         for (i, p) in processes {
+            // A GUI program alone on the line runs on by itself, as at
+            // cmd.exe's prompt: the shell comes back at once, with 0.
+            if n == 1 && sys::is_gui(p) {
+                sys::close(p);
+                results[i] = Some(0);
+                continue;
+            }
             results[i] = Some(sys::wait(p));
         }
         results[n - 1].unwrap_or(1)

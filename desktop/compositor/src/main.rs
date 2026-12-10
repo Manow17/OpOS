@@ -31,6 +31,7 @@ extern crate alloc;
 mod appscene;
 mod desktop;
 mod display;
+mod notescene;
 mod pointer;
 mod scenes;
 mod selftest;

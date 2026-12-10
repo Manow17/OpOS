@@ -75,9 +75,15 @@ fn qcode(c: char) -> Option<(String, bool)> {
 impl Run<'_> {
     /// Types `line` and Enter, a few keys at a time.
     fn type_line(&mut self, line: &str) {
+        self.type_text(line, true);
+    }
+
+    /// Types `text` (and Enter if `enter`), a few keys at a time.
+    pub fn type_text(&mut self, text: &str, enter: bool) {
         let mut spec = String::new();
         let mut n = 0;
-        for c in line.chars().map(Some).chain([None]) {
+        let end = if enter { Some(None) } else { None };
+        for c in text.chars().map(Some).chain(end) {
             let (q, shift) = match c {
                 Some(c) => match qcode(c) {
                     Some(k) => k,
@@ -102,6 +108,9 @@ impl Run<'_> {
                 spec.clear();
                 n = 0;
             }
+        }
+        if n > 0 {
+            self.keys(spec.trim_end(), n);
         }
     }
 

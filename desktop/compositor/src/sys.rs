@@ -221,18 +221,36 @@ pub fn signalled(h: usize) -> bool {
 /// Starts `command` (a program path and its arguments); the process
 /// handle, or 0.
 pub fn spawn(command: &str) -> usize {
+    spawn_with(command, 0)
+}
+
+/// Starts a console program with a console no Terminal shows
+/// (CREATE_NO_WINDOW); the process handle, or 0.
+pub fn spawn_hidden(command: &str) -> usize {
+    spawn_with(command, 0x0800_0000)
+}
+
+fn spawn_with(command: &str, flags: u32) -> usize {
     let mut cmd = wide(command);
     let mut si = [0u8; 104]; // STARTUPINFOW
     si[0] = 104;
     let mut pi = [0usize; 3]; // PROCESS_INFORMATION (handles, then ids)
     // SAFETY: a writable command line, a STARTUPINFOW and room for the
     // PROCESS_INFORMATION.
-    let ok = unsafe { CreateProcessW(core::ptr::null(), cmd.as_mut_ptr(), 0, 0, 1, 0, 0, core::ptr::null(), si.as_mut_ptr(), pi.as_mut_ptr()) };
+    let ok = unsafe { CreateProcessW(core::ptr::null(), cmd.as_mut_ptr(), 0, 0, 1, flags, 0, core::ptr::null(), si.as_mut_ptr(), pi.as_mut_ptr()) };
     if ok == 0 {
         return 0;
     }
     close(pi[1]);
     pi[0]
+}
+
+/// Sets the desktop's caret blink time (NtUserShell SH_CARET_BLINK;
+/// 0xFFFFFFFF: steady carets, as the scenes want them).
+pub fn set_caret_blink(ms: u32) {
+    let mut out = 0u64;
+    // SAFETY: plain values and a valid out pointer.
+    unsafe { NtUserShell(opos_winabi::user::SH_CARET_BLINK as usize, 0, ms as usize, 1, (&raw mut out) as usize) };
 }
 
 /// The whole of file `path` (None if it cannot be read).

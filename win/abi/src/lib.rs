@@ -626,6 +626,14 @@ pub mod user {
     /// The compositor finds them in each SceneHeader, user32's controls
     /// read them when they first draw and again on WM_SETTINGCHANGE.
     pub const SH_DESKTOP: u32 = 9;
+    /// SHELL: the caret blink time in milliseconds (0xFFFFFFFF: a steady
+    /// caret), one for the desktop as on Windows: `b` = 1 sets it to `a`
+    /// (any process may: SetCaretBlinkTime), 0 reads it; `out` gets it as
+    /// it was. User32 reads it when a caret's timer starts and at each
+    /// blink, so a change reaches every process's caret.
+    pub const SH_CARET_BLINK: u32 = 10;
+    /// The caret blink time before anyone sets it (Windows's default).
+    pub const DEFAULT_CARET_BLINK: u32 = 530;
     /// Desktop settings: the accent colour (0xRRGGBB; 0 is the theme's
     /// own, [`theme::ACCENT`](crate::theme::ACCENT)).
     pub const DS_ACCENT: u32 = 0x00FF_FFFF;
@@ -2183,6 +2191,7 @@ pub mod dll {
     pub const WIN32U: u64 = 0x7FFA_9000_0000;
     pub const GDI32: u64 = 0x7FFA_A000_0000;
     pub const PSAPI: u64 = 0x7FFA_B000_0000;
+    pub const COMDLG32: u64 = 0x7FFA_C000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2198,6 +2207,7 @@ pub mod dll {
         ("win32u.dll", WIN32U),
         ("gdi32.dll", GDI32),
         ("psapi.dll", PSAPI),
+        ("comdlg32.dll", COMDLG32),
     ];
 }
 

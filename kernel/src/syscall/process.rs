@@ -285,6 +285,7 @@ fn tls_information(p: &Arc<Process>, buf: u64, len: u32) -> SysResult {
 const PROCESS_VM_COUNTERS: u32 = 3;
 const PROCESS_TIMES: u32 = 4;
 const PROCESS_IMAGE_FILE_NAME: u32 = 27;
+const PROCESS_IMAGE_INFORMATION: u32 = 37;
 const PROCESS_IMAGE_FILE_NAME_WIN32: u32 = 43;
 
 /// TSC ticks to 100 ns units (FILETIME's).
@@ -431,6 +432,17 @@ pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<P
             return reply(buf, len, out_len, &b);
         }
         PROCESS_IMAGE_FILE_NAME_WIN32 => return reply_string(buf, len, out_len, &q.image_path()),
+        // SECTION_IMAGE_INFORMATION: exactly its size, 4-aligned (as
+        // measured on Windows, procimage.c).
+        PROCESS_IMAGE_INFORMATION => {
+            if len != 0x40 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            if buf % 4 != 0 {
+                return Err(DATATYPE_MISALIGNMENT);
+            }
+            return reply(buf, len, out_len, &q.image.info);
+        }
         PROCESS_IMAGE_FILE_NAME => return reply_string(buf, len, out_len, &native_path(&q.image_path())),
         _ => {}
     }

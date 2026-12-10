@@ -6,6 +6,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtQueryInformationProcess(process: usize, class: u32, buf: *mut u8, len: u32, out: *mut u32) -> i32;
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetCommandLineW() -> *const u16;
@@ -310,6 +315,19 @@ pub fn start(command: &str, std: Option<[usize; 3]>) -> Result<usize, u32> {
     }
     close(pi[1]);
     Ok(pi[0])
+}
+
+/// Whether `process` runs a Windows GUI program: its image's subsystem
+/// (NtQueryInformationProcess's ProcessImageInformation, which also
+/// knows the boot programs, which are not files).
+pub fn is_gui(process: usize) -> bool {
+    const PROCESS_IMAGE_INFORMATION: u32 = 37;
+    const IMAGE_SUBSYSTEM_WINDOWS_GUI: u64 = 2;
+    // SECTION_IMAGE_INFORMATION: 0x40 bytes, the subsystem at 0x20.
+    let mut info = [0u64; 8];
+    // SAFETY: an 8-aligned buffer of the length given.
+    let s = unsafe { NtQueryInformationProcess(process, PROCESS_IMAGE_INFORMATION, info.as_mut_ptr().cast(), 0x40, core::ptr::null_mut()) };
+    s >= 0 && info[4] & 0xFFFF_FFFF == IMAGE_SUBSYSTEM_WINDOWS_GUI
 }
 
 /// Waits for a process to end; its exit code.

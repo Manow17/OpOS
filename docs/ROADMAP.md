@@ -492,7 +492,7 @@ tests of Phase 4 are.
     consoles) and a user-mode command shell; Notepad on the `EDIT`
     control with the common file dialogs.
     *Exit:* scripted sessions (QMP typing, screenshots, files written).
-    *(Terminal and command shell done; Notepad open)* Consoles are kernel
+    *(done)* Consoles are kernel
     objects with screen buffers kept by `opos-console` (`win/console`,
     no_std, Windows 11's rules measured with probes); a console of its own
     (CREATE_NEW_CONSOLE, AllocConsole, a console program started by a GUI
@@ -513,10 +513,30 @@ tests of Phase 4 are.
     ARCHITECTURE.md). The GUI test opens the Terminal from the launcher,
     types commands (a pipe and redirections writing files, `dir`, a
     console program's colours, cursor moves and scrolling, 300 lines
-    scrolled) and compares screenshots. Left: Notepad and the common
-    file dialogs (after piece 11's controls), selecting and copying text
-    in the Terminal (the clipboard), re-wrapping lines when a buffer's
-    width changes, batch files.
+    scrolled) and compares screenshots. Part 2: `comdlg32.dll`
+    (`win/comdlg32`) has GetOpenFileName, GetSaveFileName, GetFileTitle,
+    FindText, ReplaceText (A and W) and CommDlgExtendedError on user32's
+    dialog manager, with Windows's control ids; `cdlgfile` (over 40 cases
+    of the old-style dialog, the one Windows lets a program drive without
+    writing the registry: errors, default extensions, offsets, titles,
+    filters, the prompts, buffers too small, the current directory) and
+    `cdlgfind` (every control of Find and Replace, their flags and
+    errors) match Windows byte for byte; the Explorer style's hook
+    templates, CDN_* and CDM_* follow the documentation. `notepad.exe`
+    (`desktop/notepad`) edits text in user32's EDIT control with Windows
+    Notepad's menus and keys (Open, Save, Save As with an Encoding box,
+    Undo, Cut, Copy, Paste, Find, Replace, Go To, Word Wrap, a font,
+    zoom, a status bar), asks before unsaved changes are lost, reads
+    UTF-8 with or without a byte order mark, UTF-16 and the ANSI code
+    page with any line endings, and saves new files as UTF-8 with CR LF.
+    It is pinned in the dock; opsh starts it with a file
+    (`notepad file.txt`) without waiting, as cmd does. The caret blink
+    time became the desktop's. The GUI test types into Notepad, saves
+    through Save As and checks the file's bytes, opens it through Open,
+    finds, cuts and pastes, sees the question on closing, and starts it
+    through opsh (eight new screenshots). Left: selecting and copying
+    text in the Terminal, re-wrapping lines when a buffer's width
+    changes, batch files.
 13. **File Manager, Image Viewer, Calculator.** Image decoding of BMP, PNG
     and baseline JPEG (own decoders).
     *Exit:* scripted sessions; decoders tested on the host against images

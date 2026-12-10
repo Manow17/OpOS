@@ -293,6 +293,7 @@ pub fn run_tests(programs: &str) -> u32 {
     }
     if !apps.is_empty() {
         failures += crate::appscene::apps_scene(&mut d, apps);
+        failures += crate::notescene::notepad_scene(&mut d, apps);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures

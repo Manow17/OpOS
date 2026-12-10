@@ -7,15 +7,17 @@
 //! of the window (WM_SYSTIMER, which DefWindowProc handles: programs see
 //! no WM_TIMER). Painting hides it: BeginPaint takes it off the window and
 //! EndPaint puts it back, as on Windows, so that inverting never meets
-//! stale pixels. SetCaretBlinkTime(INFINITE) makes it steady (the GUI
-//! scenes use that, so that screenshots do not depend on the blink).
+//! stale pixels. The blink time is the desktop's, as on Windows (the
+//! kernel keeps it): a caret's timer reads it when it starts and at each
+//! blink, so SetCaretBlinkTime in any process reaches every caret.
+//! SetCaretBlinkTime(INFINITE) makes them steady (the GUI scenes use
+//! that, so that screenshots do not depend on the blink).
 
 use crate::sys::*;
 use alloc::vec::Vec;
 
 /// The system timer id the caret blinks with (Windows's is 0xFFFF).
 pub const TIMER_ID: usize = 0xFFFF;
-const DEFAULT_BLINK: u32 = 530;
 const INFINITE: u32 = 0xFFFF_FFFF;
 
 struct Caret {
@@ -34,7 +36,8 @@ struct Caret {
 }
 
 static CARETS: Lock<Vec<Caret>> = Lock::new(Vec::new());
-static BLINK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(DEFAULT_BLINK);
+/// The blink time this process's caret timer was started with.
+static BLINK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(opos_winabi::user::DEFAULT_CARET_BLINK);
 
 const PATINVERT_DST: u32 = 0x0055_0009; // DSTINVERT
 
@@ -77,7 +80,8 @@ fn show_now(on: bool) {
 }
 
 fn start_timer(hwnd: usize) {
-    let t = BLINK.load(core::sync::atomic::Ordering::Relaxed);
+    let t = crate::shell::caret_blink();
+    BLINK.store(t, core::sync::atomic::Ordering::Relaxed);
     if t == INFINITE {
         return;
     }
@@ -95,6 +99,16 @@ fn stop_timer(hwnd: usize) {
 /// WM_SYSTIMER of the caret's timer (DefWindowProc): the blink.
 pub fn blink(hwnd: usize) {
     let state = with(|c| c.filter(|c| c.hwnd == hwnd && c.hidden == 0 && !c.painting).map(|c| c.drawn));
+    if crate::shell::caret_blink() != BLINK.load(core::sync::atomic::Ordering::Relaxed) {
+        // Another process changed the blink time: start again with it,
+        // the caret shown.
+        stop_timer(hwnd);
+        if state.is_some() {
+            show_now(true);
+        }
+        start_timer(hwnd);
+        return;
+    }
     if let Some(drawn) = state {
         show_now(!drawn);
     }
@@ -238,13 +252,13 @@ pub unsafe extern "system" fn GetCaretPos(p: *mut [i32; 2]) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCaretBlinkTime() -> u32 {
-    BLINK.load(core::sync::atomic::Ordering::Relaxed)
+    crate::shell::caret_blink()
 }
 
-/// Sets the blink time for this process (INFINITE: a steady caret).
+/// Sets the desktop's blink time (INFINITE: steady carets).
 #[unsafe(no_mangle)]
 pub extern "system" fn SetCaretBlinkTime(ms: u32) -> i32 {
-    BLINK.store(ms, core::sync::atomic::Ordering::Relaxed);
+    crate::shell::set_caret_blink(ms);
     let h = with(|c| c.filter(|c| c.hidden == 0).map(|c| c.hwnd));
     if let Some(h) = h {
         stop_timer(h);

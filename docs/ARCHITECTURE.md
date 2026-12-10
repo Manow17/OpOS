@@ -2131,7 +2131,7 @@ need from the window manager.
 | The classes | registered by every process as user32 attaches, as *system* classes (`abi::SYSTEM_CLASS`): an instance of 0 finds them, a module's own class of the same name comes first; class styles, extra bytes and cursors as `GetClassInfoEx` gives them on Windows 11 | each class has two procedures, ANSI and Unicode (`CreateWindowExA` gives the ANSI one, so `IsWindowUnicode` is FALSE), both entries to one worker that takes the message's kind; `procs::call` hands a message of the other kind straight to the worker, so the controls read and write the caller's kind of text (LB_ADDSTRING, EM_REPLACESEL, CB_GETLBTEXT...) without a conversion layer |
 | A control's state | a `Box` its extra bytes point to (offset 0), made on WM_NCCREATE and freed on WM_NCDESTROY | a subclassed control keeps working: the state goes with the window, not the procedure |
 | Drawing | into a canvas (a 32-bit DIB section in a memory DC), the theme's shapes (`controls/draw.rs`: rounded rectangles, rims, rings, discs, check marks, chevrons) and gdi32 text, then one copy to the window | the colours a program chooses through WM_CTLCOLOR* (brush, text colour, background mode) are used as on Windows; the shapes are OpOS's (below) |
-| The caret | `caret.rs`: one per thread, drawn by inverting its rectangle; hidden while BeginPaint/EndPaint paint under it and put back after; blinking by the system timer | `SetCaretBlinkTime(INFINITE)` keeps it steady (the GUI test does) |
+| The caret | `caret.rs`: one per thread, drawn by inverting its rectangle; hidden while BeginPaint/EndPaint paint under it and put back after; blinking by the system timer at the desktop's blink time (the kernel's, `NtUserShell(SH_CARET_BLINK)`, since piece 12 part 2) | `SetCaretBlinkTime(INFINITE)` keeps every caret steady (the GUI test does) |
 | System timers | WM_SYSTIMER (0x118), as Windows: the caret's blink (id 0xFFFF) and a scroll bar's or list's repeat while the mouse holds an arrow (id 0xFFFE) | programs do not see them as WM_TIMER |
 | Windows' own scroll bars (WS_HSCROLL, WS_VSCROLL) | `controls/scrollbar.rs`: the bars' ranges per window in user32, drawn in the non-client area by DefWindowProc's WM_NCPAINT, shown and hidden by changing the style quietly and SetWindowPos with SWP_FRAMECHANGED; a press on one is WM_SYSCOMMAND SC_HSCROLL/SC_VSCROLL and a modal loop, as Windows does | `SetScrollInfo`, `GetScrollInfo`, `SetScrollPos`, `SetScrollRange`, `ShowScrollBar`, `EnableScrollBar`, `GetScrollBarInfo`, `ScrollWindow(Ex)`, `ScrollDC`; the edit control and the list box keep theirs through the same code |
 | A combo box's drop-down list | a `ComboLBox` window that is a *child of the desktop* (WS_CHILD with the desktop as its parent, as on Windows: `GetParent` gives the desktop), hidden until it drops, then topmost and no longer than its items; the kernel gives it a surface as any window whose parent is the desktop, and it never takes activation | it has the capture while dropped, so a press anywhere comes to it first; a press outside closes it |
@@ -2826,8 +2826,8 @@ one console's trouble cannot stop another's window.
   leaves the console as it was.
 * **Closing** the window sends CTRL_CLOSE_EVENT to the processes
   attached; those still there three seconds later are ended.
-* Not done: selecting and copying text (the clipboard comes with piece
-  11), find, fonts and font sizes, colour schemes of its own, blinking,
+* Not done: selecting, copying and pasting text (the clipboard is
+  there since piece 11; the Terminal does not use it yet), find, fonts and font sizes, colour schemes of its own, blinking,
   bold faces, wide (East Asian) characters and characters outside the
   Basic Multilingual Plane.
 
@@ -2843,7 +2843,9 @@ commands are cd, dir, type, echo, set, cls, copy, del, md, rd, title,
 help and exit; anything else is a program, started with CreateProcess
 (found in the program's directory, the current directory, `PATH`, then
 the boot programs) with its handles; opsh waits for every program of a
-pipeline and `%ERRORLEVEL%` is the last one's exit code. While a command
+pipeline and `%ERRORLEVEL%` is the last one's exit code, except a
+Windows GUI program alone on its line (`notepad file.txt`), which runs on
+by itself as at cmd.exe's prompt (`%ERRORLEVEL%` 0). While a command
 runs the console's title is "opsh - COMMAND", as cmd's is; `title` sets
 the first part. Ctrl+C and Ctrl+Break end the program running, not opsh.
 
@@ -2869,6 +2871,137 @@ Where opsh deliberately differs from cmd.exe:
   them, writing into the pipe, and read no input.
 * Its own commands give 0 or 1; a program that cannot be found gives 9009
   ("opsh: NAME: no such program").
+
+### Notepad and the common dialogs (piece 12, part 2, built)
+
+**comdlg32.dll** (`win/comdlg32`, no_std Rust over kernel32, user32 and
+gdi32, base 0x7FFA_C000_0000) has GetOpenFileName, GetSaveFileName,
+GetFileTitle, FindText and ReplaceText (ANSI and Unicode) and
+CommDlgExtendedError. Every dialog is an in-memory DLGTEMPLATE run by
+user32's dialog manager (`DialogBoxIndirectParam` for the file dialogs,
+`CreateDialogIndirectParam` for the modeless Find and Replace), in "MS
+Shell Dlg" at 8 points, with the control ids of Windows's `dlgs.h`, so
+that hooks and programs that drive the dialogs by id work.
+
+* **The file dialog** is OpOS's own design: a "Look in" box (an
+  owner-drawn drop-down list of the drives, from GetLogicalDrives, and
+  the current folder's path, indented by level), an Up button, the
+  folder's list (owner-drawn: folders first, then the files the type
+  filter lets through, with their sizes; hidden files only with
+  OFN_FORCESHOWHIDDEN), the file name box, the type filter, "Open as
+  read-only", Open or Save, Cancel and Help. Selecting a file puts its
+  name in the box; a double click or Enter goes into a folder or chooses
+  the file. What is typed is taken as Windows takes it: a pattern
+  (`*.log`) filters the list, a folder (also a whole path, `..`, `/` for
+  `\`) is gone into, anything else is the file, relative to the folder
+  shown.
+* **What was compared with Windows.** Windows's dialog can be driven on
+  the host without changing its settings only in the old style (a hook
+  without OFN_EXPLORER): the Explorer and Vista styles show a shell view
+  that writes shell bags and recent-file lists to the registry. Checked
+  with read-only `reg query` before and after: the old style with
+  OFN_DONTADDTORECENT changes nothing. So `cdlgfile.c` (43 cases, driven
+  by a hook and a thread timer typing into the name box and pressing
+  OK, answering the message boxes by their buttons) compares the old
+  style byte for byte: the errors before the dialog, the default
+  extension, OFN_EXTENSIONDIFFERENT, nFileOffset and nFileExtension,
+  lpstrFileTitle and its cutting, nFilterIndex and lpstrCustomFilter,
+  the prompts (path or file not there, create, read-only, overwrite:
+  their captions and buttons; Windows 11 shows them as task dialogs whose
+  text cannot be read from outside), FILEOKSTRING's timing, a buffer too
+  small, the current directory afterwards, the ANSI calls. The old
+  style's quirks (`a.` becomes `a..txt`; a cut title leaves
+  nFileExtension 0; lpstrInitialDir wins over lpstrFile's folder) are
+  kept only in that style; for the Explorer style OpOS follows the
+  documentation: CDN_* notifications (INITDONE, FOLDERCHANGE, SELCHANGE,
+  TYPECHANGE, HELP, FILEOK) to the hook's child dialog, which is the
+  program's template (OFN_ENABLETEMPLATE or OFN_ENABLETEMPLATEHANDLE) or
+  an empty one, placed under the dialog's own controls, and CDM_*
+  messages (GETSPEC, GETFILEPATH, GETFOLDERPATH, SETCONTROLTEXT,
+  HIDECONTROL, SETDEFEXT).
+* **Find and Replace** match Windows's dialogs control for control:
+  `cdlgfind.c` lists every control's class, id, style, extended style,
+  visibility, state, text and rectangle for several flag combinations
+  and checks the flags and texts the owner gets with FINDMSGSTRING, and
+  the errors.
+* **kernel32** gained GetLogicalDrives, GetLogicalDriveStrings and
+  GetDriveType (a drive is there when its root can be opened).
+* Not built: several files at once, the old style's own templates
+  (OFN_ENABLETEMPLATE without OFN_EXPLORER uses OpOS's dialog), the
+  places bar, sizing the dialog, shortcuts, network paths, ChooseFont,
+  ChooseColor, PrintDlg and PageSetupDlg.
+
+**Notepad** (`notepad.exe`, `desktop/notepad`, no_std Rust on
+`desktop/winapp`, whose new `dlg` module writes dialog templates in
+memory) is a window of class `Notepad` with a menu bar (CreateMenu and
+AppendMenu), an accelerator table, user32's multi-line EDIT control (id
+15, as Windows's) and a status bar it paints itself: the caret's line and
+column, the zoom, the line endings and the encoding. The title is the
+file's name, after a `*` while there are unsaved changes (EM_GETMODIFY,
+looked at after every message), and " - Notepad".
+
+* **Menus.** File: New, New Window, Open, Save, Save As, Exit. Edit:
+  Undo, Cut, Copy, Paste, Delete (the control's own messages), Find,
+  Find Next, Find Previous, Replace (FindText and ReplaceText, modeless:
+  the message loop gives the open one its keys with IsDialogMessage
+  before the accelerators), Go To (its own dialog; a line past the last
+  is refused with a message box), Select All, Time/Date (F5). Format:
+  Word Wrap (the control is made again without ES_AUTOHSCROLL and
+  WS_HSCROLL, keeping the text, selection and modified flag), Font (Op
+  Mono, Consolas's stand-in, the default, or Op Sans). View: Zoom (10 %
+  to 500 %), Status Bar. WM_INITMENUPOPUP grays what cannot be done now;
+  an accelerator of a grayed item does nothing, as on Windows.
+* **Unsaved changes.** New, Open, Exit and closing the window ask first
+  ("Do you want to save changes to PATH?", Save, Don't Save, Cancel), a
+  dialog of Notepad's own like Windows's Notepad's task dialog.
+* **Files.** Open and Save As are comdlg32's dialogs in the Explorer
+  style ("Text Documents (*.txt)" and "All Files", default extension
+  `txt`, starting in the folder of the last file). Save As adds an
+  Encoding box under the dialog's own controls, a hook template given
+  with OFN_ENABLETEMPLATEHANDLE, as Windows's Notepad adds it. Reading:
+  a byte order mark says UTF-8, UTF-16 LE or UTF-16 BE; without one,
+  valid UTF-8 is UTF-8 and anything else is the ANSI code page
+  (MultiByteToWideChar). The first line break found (CR LF, LF or CR) is
+  the file's line ending; every line break becomes CR LF for the control,
+  and NUL characters spaces. Saving writes the file's own encoding and
+  line endings back unless Save As chose another encoding (characters the
+  ANSI code page lacks: a warning first). **New files are UTF-8 without a
+  byte order mark with CR LF line endings**: UTF-8 is what Windows's
+  Notepad has saved by default since 2019, and CR LF is what every
+  Windows program reads.
+* **The command line.** `notepad PATH` opens PATH (`.txt` added when the
+  name has no extension and the file is not there as given); for a file
+  that is not there it asks whether to make it (Yes makes it empty, No
+  leaves an untitled window, Cancel ends Notepad).
+* The settings (word wrap, status bar, font, zoom) last as long as the
+  window; they are not kept in the registry. Not built: printing and
+  Page Setup, ChooseFont's full dialog, drag and drop, right-to-left
+  reading order, opening files over the size the EDIT control handles
+  comfortably (it lays out every line again after each change).
+
+**The rest of piece 12, part 2:**
+
+* The dock pins Notepad (a fourth tile) and the launcher lists it.
+* opsh no longer waits for a Windows GUI program alone on its line
+  (`notepad file.txt`): as at cmd.exe's prompt the shell comes back at
+  once with 0. It asks the kernel for the program's subsystem:
+  NtQueryInformationProcess's ProcessImageInformation (37), new, gives
+  Windows's SECTION_IMAGE_INFORMATION (0x40 bytes, the layout measured
+  with a probe; exactly that length, 4-aligned) from the image's own
+  headers, also for the boot programs, which are not files; `procimage`
+  compares every field with Windows.
+* The caret blink time is the desktop's, as on Windows: the kernel keeps
+  it (`NtUserShell(SH_CARET_BLINK)`, 530 ms until set), user32 reads it
+  when a caret's timer starts and at each blink, so SetCaretBlinkTime in
+  one process (the GUI scenes make carets steady) reaches every caret.
+* The Notepad scenes (after Settings') start Notepad from the launcher,
+  type two lines, save them through Save As (the compositor reads the
+  file back and checks its bytes), open the file through Open, find a
+  word with Find, cut and paste, see the question before unsaved changes
+  are lost, save again (bytes checked), start Notepad through `opsh /c
+  notepad PATH` (opsh must end at once with 0 while Notepad shows the
+  file), and for a missing file (Notepad offers to make it; it must be
+  made empty).
 
 ### Process information, Task Manager and Settings (piece 14 built)
 
@@ -2921,7 +3054,7 @@ not 4-aligned is STATUS_DATATYPE_MISALIGNMENT. NtQueryInformationProcess
 adds times (4), VM counters (3: 88, 96 or 112 bytes from a walk of the
 address space's page tables: the working set is the present pages, the
 private ones those with one reference), the image's native and Win32
-paths (27, 43); NtQueryInformationThread its times (1). kernel32 builds
+paths (27, 43), and since piece 12 part 2 the image's information (37); NtQueryInformationThread its times (1). kernel32 builds
 OpenProcess, GetProcessTimes, GetThreadTimes, GetSystemTimes,
 K32EnumProcesses, K32GetProcessMemoryInfo, K32GetPerformanceInfo,
 GlobalMemoryStatusEx, QueryFullProcessImageName and

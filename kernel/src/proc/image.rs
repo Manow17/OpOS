@@ -55,6 +55,9 @@ pub struct Image {
     pub stack_reserve: u64,
     pub heap_reserve: u64,
     pub heap_commit: u64,
+    /// SECTION_IMAGE_INFORMATION, what NtQueryInformationProcess's
+    /// ProcessImageInformation gives (see [`image_information`]).
+    pub info: [u8; 0x40],
     frames: Vec<u64>,
     prots: Vec<u32>,
     /// Keeps a disk image's file open (no write sharing) while in use.
@@ -339,6 +342,31 @@ fn pe_error(name: &str, e: PeError) -> NtStatus {
     }
 }
 
+/// SECTION_IMAGE_INFORMATION (0x40 bytes) of an image whose headers are
+/// `h`, entry point `entry` and file `file_size` bytes long: the layout
+/// measured on Windows 11 (win/tests/c/procimage.c), every field from the
+/// image's own headers. The flags byte at 0x33 stays 0.
+fn image_information(h: &pe::Headers, entry: u64, file_size: u64) -> [u8; 0x40] {
+    let mut b = [0u8; 0x40];
+    let mut put = |at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+    put(0x00, &entry.to_le_bytes());
+    put(0x10, &h.stack_reserve.to_le_bytes());
+    put(0x18, &h.stack_commit.to_le_bytes());
+    put(0x20, &u32::from(h.subsystem).to_le_bytes());
+    put(0x24, &h.minor_subsystem_version.to_le_bytes());
+    put(0x26, &h.major_subsystem_version.to_le_bytes());
+    put(0x28, &h.major_os_version.to_le_bytes());
+    put(0x2A, &h.minor_os_version.to_le_bytes());
+    put(0x2C, &h.characteristics.to_le_bytes());
+    put(0x2E, &h.dll_characteristics.to_le_bytes());
+    put(0x30, &0x8664u16.to_le_bytes());
+    put(0x32, &[u8::from(h.size_of_code != 0)]);
+    put(0x34, &h.loader_flags.to_le_bytes());
+    put(0x38, &(file_size.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+    put(0x3C, &h.checksum.to_le_bytes());
+    b
+}
+
 /// Parses the image in `src` and lays it out into a fresh template at
 /// `base` (None = the preferred base).
 fn build(name: &str, src: &(impl Source + ?Sized), base: Option<u64>) -> Result<Image, NtStatus> {
@@ -389,12 +417,14 @@ fn build(name: &str, src: &(impl Source + ?Sized), base: Option<u64>) -> Result<
             }
         }
     }
+    let entry = if h.entry_rva == 0 { 0 } else { base + u64::from(h.entry_rva) };
     let mut image = Image {
         name: String::from(name),
         base,
         preferred,
         size: pages as u64 * PAGE_SIZE,
-        entry: if h.entry_rva == 0 { 0 } else { base + u64::from(h.entry_rva) },
+        entry,
+        info: image_information(&h, entry, src.len()),
         is_dll: h.is_dll(),
         imports: h.dir(pe::DIR_IMPORT).1 != 0,
         subsystem: h.subsystem,

@@ -59,12 +59,12 @@ const ROSE: usize = 4;
 impl Run<'_> {
     /// Opens the launcher, types `what` and Enter; frames until a window
     /// titled `title` shows, then until the scene is quiet.
-    fn launch(&mut self, what: &str, title: &str) -> bool {
+    pub(crate) fn launch(&mut self, what: &str, title: &str) -> bool {
         self.find(what) && self.start(title)
     }
 
     /// Opens the launcher with the Win key and types `what` into it.
-    fn find(&mut self, what: &str) -> bool {
+    pub(crate) fn find(&mut self, what: &str) -> bool {
         self.keys("key:meta_l", 2);
         if !self.until("the launcher did not open", |s| s.win.shown("Launcher")) {
             return false;
@@ -78,7 +78,7 @@ impl Run<'_> {
     }
 
     /// Enter in the launcher: frames until window `title` shows.
-    fn start(&mut self, title: &str) -> bool {
+    pub(crate) fn start(&mut self, title: &str) -> bool {
         self.keys("key:ret", 2);
         let ok = self.until(&format!("{title} did not open"), |s| s.win.shown(title));
         self.settle();
@@ -104,7 +104,7 @@ impl Run<'_> {
     }
 
     /// Alt+F4 to window `title`; frames until it has gone.
-    fn close(&mut self, title: &str) {
+    pub(crate) fn close(&mut self, title: &str) {
         self.keys("key:alt:down key:f4 key:alt:up", 4);
         self.until(&format!("{title} did not close"), |s| s.win.style_of(title).is_none());
         self.settle();
@@ -112,7 +112,7 @@ impl Run<'_> {
 
     /// Ends the shell `shell` (`opshell exit`): frames until it has
     /// exited and its windows have gone.
-    fn end_shell(&mut self, shell: usize) {
+    pub(crate) fn end_shell(&mut self, shell: usize) {
         let exit = sys::spawn("opshell exit");
         let mut code = None;
         for _ in 0..MAX_FRAMES {
@@ -138,7 +138,7 @@ impl Run<'_> {
 
     /// Starts the shell; frames until its dock shows and the scene is
     /// quiet. The process handle, or 0.
-    fn start_shell(&mut self) -> usize {
+    pub(crate) fn start_shell(&mut self) -> usize {
         let shell = sys::spawn("opshell");
         if shell == 0 {
             self.fail("cannot start opshell");

@@ -1,8 +1,8 @@
 //! What the desktop shell needs from user32: hot keys (RegisterHotKey,
 //! UnregisterHotKey), the shell hook (RegisterShellHookWindow,
 //! DeregisterShellHookWindow), the work area, the snap preview the
-//! move loop shows, and the desktop's settings the controls draw with
-//! (all through win32u's NtUserShell).
+//! move loop shows, the desktop's settings the controls draw with and
+//! the caret blink time (all through win32u's NtUserShell).
 
 use crate::sys::*;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -18,6 +18,16 @@ fn call(op: u32, hwnd: usize, a: usize, b: usize) -> Result<u64, ()> {
     // SAFETY: the kernel checks the arguments; `out` is a valid u64.
     let s = unsafe { NtUserShell(op as usize, hwnd, a, b, &mut out as *mut u64 as usize) };
     check(s).map(|_| out)
+}
+
+/// The caret blink time, one for the desktop (SH_CARET_BLINK).
+pub fn caret_blink() -> u32 {
+    call(abi::SH_CARET_BLINK, 0, 0, 0).map_or(abi::DEFAULT_CARET_BLINK, |v| v as u32)
+}
+
+/// Sets the caret blink time for the whole desktop.
+pub fn set_caret_blink(ms: u32) {
+    let _ = call(abi::SH_CARET_BLINK, 0, ms as usize, 1);
 }
 
 /// The desktop's settings (`DS_*`) as this process last read them (not

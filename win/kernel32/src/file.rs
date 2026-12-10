@@ -1,6 +1,6 @@
 //! Standard handles and file I/O on handles.
 
-use crate::error::{SetLastError, fail};
+use crate::error::{GetLastError, SetLastError, fail};
 use crate::nt::{IoStatus, NtClose, params};
 use opos_winabi::params as PP;
 
@@ -602,6 +602,95 @@ pub extern "system" fn GetFileAttributesW(name: *const u16) -> u32 {
 pub extern "system" fn GetFileAttributesA(name: *const u8) -> u32 {
     let w = ansi_arg(name);
     GetFileAttributesW(w.as_ptr())
+}
+
+/// GetLogicalDrives: a bit per drive letter whose root opens (A is bit
+/// 0). OpOS has no mount manager to ask, so each letter's root is tried;
+/// the last error is left as it was.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetLogicalDrives() -> u32 {
+    let saved = GetLastError();
+    let mut mask = 0;
+    for i in 0..26u16 {
+        if basic_of(&[u16::from(b'A') + i, u16::from(b':'), u16::from(b'\\')]).is_ok() {
+            mask |= 1 << i;
+        }
+    }
+    SetLastError(saved);
+    mask
+}
+
+/// GetLogicalDriveStringsW: "A:\", "C:\"... each ended by a NUL and the
+/// list by another. Returns the characters written without the last NUL,
+/// or the size needed (with it) when `len` is too small.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetLogicalDriveStringsW(len: u32, buf: *mut u16) -> u32 {
+    let mask = GetLogicalDrives();
+    let mut v: Vec<u16> = Vec::new();
+    for i in 0..26u16 {
+        if mask & (1 << i) != 0 {
+            v.extend_from_slice(&[u16::from(b'A') + i, u16::from(b':'), u16::from(b'\\'), 0]);
+        }
+    }
+    if v.len() as u32 + 1 > len || buf.is_null() {
+        return v.len() as u32 + 1;
+    }
+    v.push(0);
+    // SAFETY: the caller's buffer holds `len` characters, more than `v`.
+    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len()) };
+    v.len() as u32 - 1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetLogicalDriveStringsA(len: u32, buf: *mut u8) -> u32 {
+    let mut w = [0u16; 26 * 4 + 1];
+    let n = GetLogicalDriveStringsW(w.len() as u32, w.as_mut_ptr());
+    if n + 1 > len || buf.is_null() {
+        return n + 1;
+    }
+    for (i, c) in w[..n as usize + 1].iter().enumerate() {
+        // SAFETY: as above; drive strings are ASCII.
+        unsafe { buf.add(i).write(*c as u8) };
+    }
+    n
+}
+
+/// GetDriveTypeW: DRIVE_FIXED (3) for a root that opens, DRIVE_NO_ROOT_DIR
+/// (1) otherwise (and for a path that is not a drive's root); NULL is the
+/// current directory's drive. OpOS does not tell removable disks from the
+/// others here.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetDriveTypeW(root: *const u16) -> u32 {
+    let saved = GetLastError();
+    let mut path: Vec<u16> = if root.is_null() {
+        let mut b = [0u16; 3];
+        let mut cur = [0u16; 260];
+        if GetCurrentDirectoryW(260, cur.as_mut_ptr()) < 2 || cur[1] != u16::from(b':') {
+            return 1;
+        }
+        b[0] = cur[0];
+        b[1] = cur[1];
+        b[2] = u16::from(b'\\');
+        b.to_vec()
+    } else {
+        wide_z(root).to_vec()
+    };
+    if path.len() == 2 {
+        path.push(u16::from(b'\\'));
+    }
+    let is_root = path.len() == 3 && path[1] == u16::from(b':') && (path[2] == u16::from(b'\\') || path[2] == u16::from(b'/'));
+    let t = if is_root && basic_of(&path).is_ok() { 3 } else { 1 };
+    SetLastError(saved);
+    t
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn GetDriveTypeA(root: *const u8) -> u32 {
+    if root.is_null() {
+        return GetDriveTypeW(core::ptr::null());
+    }
+    let w = ansi_arg(root);
+    GetDriveTypeW(w.as_ptr())
 }
 
 /// SetFileAttributesW: FileBasicInformation with only the attributes set

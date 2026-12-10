@@ -24,6 +24,16 @@ name = "opos-bootinfo"
 version = "0.1.0"
 
 [[package]]
+name = "opos-comdlg32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-compositor"
 version = "0.1.0"
 dependencies = [
@@ -128,6 +138,16 @@ name = "opos-msvcrt"
 version = "0.1.0"
 dependencies = [
  "opos-crt",
+]
+
+[[package]]
+name = "opos-notepad"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-winabi",
+ "opos-winapp",
 ]
 
 [[package]]

@@ -80,8 +80,17 @@
 //!   Settings' version and up time) the compositor names in the shot
 //!   line (`mask=x0,y0,x1,y1,...`, screen rectangles): the harness paints
 //!   those rectangles grey before comparing or writing the reference.
+//! * The Notepad scenes (after Settings') start Notepad from the
+//!   launcher, type two lines, save them through comdlg32's Save As
+//!   dialog into tmtest.exe's directory (the compositor checks the
+//!   file's bytes), open the file again through Open, find a word through
+//!   Find, cut and paste, see the question before unsaved changes are
+//!   lost, save; then start Notepad through `opsh /c notepad PATH`, which
+//!   must not wait for it, and for a missing file (Notepad offers to make
+//!   it).
 //!   Without a toolchain the windows, input, text, controls, dialogs,
-//!   theme, shell, Terminal, Task Manager and Settings scenes are skipped.
+//!   theme, shell, Terminal, Task Manager, Settings and Notepad scenes are
+//!   skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 //! * **Both display back ends.** The scenes run twice, on QEMU's standard
@@ -389,7 +398,22 @@ const DIALOG_SCENES: &[&str] = &["menus", "menus-system", "dialog", "msgbox-info
 
 /// The Task Manager and Settings scene's screenshots (after the
 /// Terminal's).
-const APP_SCENES: &[&str] = &["taskmgr", "taskmgr-confirm", "taskmgr-ended", "settings-wallpaper", "settings-accent", "settings-restarted"];
+const APP_SCENES: &[&str] = &[
+    "taskmgr",
+    "taskmgr-confirm",
+    "taskmgr-ended",
+    "settings-wallpaper",
+    "settings-accent",
+    "settings-restarted",
+    "notepad-start",
+    "notepad-typed",
+    "notepad-saveas",
+    "notepad-open",
+    "notepad-find",
+    "notepad-edited",
+    "notepad-prompt",
+    "notepad-create",
+];
 
 /// The grey the harness paints masked rectangles with.
 const MASK: [u8; 3] = [0x80, 0x80, 0x80];
@@ -615,7 +639,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
             scenes.len() - 1,
             if program.is_some() {
-                " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, and Settings' choices took effect, outlasted the shell and were put back)"
+                " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, Settings' choices took effect, outlasted the shell and were put back, and Notepad saved, opened, found, edited and asked through comdlg32's dialogs)"
             } else {
                 ""
             }
