@@ -1155,23 +1155,38 @@ pub extern "system" fn GetWindowTextLengthA(hwnd: usize) -> i32 {
 }
 
 /// SetWindowText. For a window that does not exist Windows sets
-/// ERROR_INVALID_WINDOW_HANDLE but returns TRUE; so does OpOS.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn SetWindowTextW(hwnd: usize, text: *const u16) -> i32 {
-    if !exists(hwnd) {
+/// ERROR_INVALID_WINDOW_HANDLE but returns TRUE; so does OpOS. Another
+/// process's window gets no WM_SETTEXT: only the text the system keeps
+/// for it changes (what GetWindowText from outside reads), as
+/// documented and measured (`win/tests/c/apporder.c`: an edit control
+/// keeps its own text and says nothing).
+unsafe fn set_text(hwnd: usize, text: usize, ansi: bool) -> i32 {
+    let Some(i) = query(hwnd) else {
         set_error(ERROR_INVALID_WINDOW_HANDLE);
         return 1;
+    };
+    if !same_process(&i) {
+        let t = if text == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: the caller's string.
+            unsafe { if ansi { to_wide(bytes_z(text as *const u8)) } else { wide_z(text as *const u16).to_vec() } }
+        };
+        return i32::from(set_kernel_text(hwnd, &t));
     }
-    i32::from(send(hwnd, WM_SETTEXT, 0, text as isize, false) != 0)
+    i32::from(send(hwnd, WM_SETTEXT, 0, text as isize, ansi) != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SetWindowTextW(hwnd: usize, text: *const u16) -> i32 {
+    // SAFETY: forwarded.
+    unsafe { set_text(hwnd, text as usize, false) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn SetWindowTextA(hwnd: usize, text: *const u8) -> i32 {
-    if !exists(hwnd) {
-        set_error(ERROR_INVALID_WINDOW_HANDLE);
-        return 1;
-    }
-    i32::from(send(hwnd, WM_SETTEXT, 0, text as isize, true) != 0)
+    // SAFETY: forwarded.
+    unsafe { set_text(hwnd, text as usize, true) }
 }
 
 // --------------------------------------------------------- properties ----

@@ -88,9 +88,26 @@
 //!   lost, save; then start Notepad through `opsh /c notepad PATH`, which
 //!   must not wait for it, and for a missing file (Notepad offers to make
 //!   it).
+//! * The real programs' scenes (after the File Manager's, Image Viewer's
+//!   and Calculator's) are three ordinary Win32 GUI programs
+//!   (`desktop/tests/apps`, each built with another toolchain: Orbits
+//!   with MSVC /MT, Swatches with MinGW-w64 UCRT, Order with MSVC /MD),
+//!   registered for the launcher (Orbits, Swatches) or started through
+//!   `opsh /c` (Order): Orbits paused at frame 0 (`orbits`), Swatches
+//!   after its accelerators, with its About box and asking before it
+//!   closes (`swatches`, `swatches-about`, `swatches-save`), Order
+//!   refusing an order and filled in from its mnemonics
+//!   (`order-invalid`, `order`). They also hold Phase 5's frame-time
+//!   tests (OPOS-METRIC frame_time, see desktop/compositor/src/
+//!   realscene.rs): the GDI animation, a window dragged and sized, the
+//!   open, minimize, restore and close animations, Notepad scrolled.
+//!   Their input comes paced (`OPOS-INJECT-PACED count gap_ms spec`: the
+//!   harness injects `spec` `count` times, `gap_ms` apart), and Orbits
+//!   measures itself: the harness reports its last measurement
+//!   (gdi_program). The programs' logs are checked (`check_programs`).
 //!   Without a toolchain the windows, input, text, controls, dialogs,
-//!   theme, shell, Terminal, Task Manager, Settings and Notepad scenes are
-//!   skipped.
+//!   theme, shell, Terminal, Task Manager, Settings, Notepad and real
+//!   programs' scenes are skipped.
 //! * `OPOS_GUI_BLESS=1` writes the reference images instead of comparing;
 //!   look at them before committing them.
 //! * **Both display back ends.** The scenes run twice, on QEMU's standard
@@ -153,6 +170,9 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     // The File Manager and Image Viewer scenes' pictures, in
     // \ctests\pictures.
     let pictures = read_pictures()?;
+    // The real programs' scene: three ordinary GUI programs, each built
+    // with another toolchain where there is one, and a long text file.
+    let apps = real_programs(&out.join("programs"))?;
     let mut disks = Vec::new();
     let mut disk_image = None;
     let programs = match (&program, &input, &text, &theme, &snap, &ctl, &term, &dlg, &tm) {
@@ -165,6 +185,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         let image = dir.join(format!("gui{tag}-nvme.img"));
         let mut files = vec![p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone(), te.clone(), dl.clone(), tm.clone()];
         files.extend(pictures.iter().map(|(n, d)| (format!("pictures\\{n}"), d.clone())));
+        files.extend(apps.iter().cloned());
         ctests::make_disk(&image, &files)?;
         disks.push(qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme });
         disk_image = Some(image);
@@ -214,6 +235,10 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
             println!("    [{backend}] {m}");
             report.push_str(&format!("  [{backend}] {m}\n"));
         }
+    }
+    if let Some(m) = orbits_metric(&lines) {
+        println!("    [{backend}] {m}");
+        report.push_str(&format!("  [{backend}] {m}\n"));
     }
     Ok(report)
 }
@@ -455,6 +480,29 @@ const FILE_SCENES: &[&str] = &[
     "calc-functions",
 ];
 
+/// The real programs' scene's files (desktop/tests/apps): Orbits built
+/// with MSVC /MT, Swatches with MinGW-w64 UCRT, Order with MSVC /MD (each
+/// with the first toolchain when its own is missing), under the names
+/// the scene uses, and `long.txt`, 2000 lines for Notepad to scroll.
+fn real_programs(out: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let src = ctests::apps_dir();
+    let mut files = Vec::new();
+    for (name, tool) in [("orbits", "mt"), ("swatches", "mingw-ucrt"), ("order", "md")] {
+        if let Some((_, data)) = ctests::build_program_with(&src, name, out, tool)? {
+            files.push((format!("{name}.exe"), data));
+        }
+    }
+    let mut text = String::new();
+    for i in 1..=2000 {
+        text.push_str(&format!("Line {i:04}: the quick brown fox jumps over the lazy dog, {} times.\r\n", i % 97));
+    }
+    files.push(("long.txt".into(), text.into_bytes()));
+    Ok(files)
+}
+
+/// The real programs' scene's screenshots (after the File Manager's).
+const PROGRAM_SCENES: &[&str] = &["orbits", "swatches", "swatches-about", "swatches-save", "order-invalid", "order"];
+
 /// The pictures of `desktop/tests/pictures` (see
 /// tools/gen_app_images.py): names and contents.
 fn read_pictures() -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -528,13 +576,19 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 .and_then(|l| l.split_whitespace().next().map(String::from))
                 .ok_or("the windows scene's disk was not mounted")?;
             // The shell scene's program: registered for the launcher,
-            // pinned to the dock.
-            let key = "HKLM\\SOFTWARE\\OpOS\\Shell\\Programs\\SnapTest";
-            for (name, value) in [("Command", format!("{letter}\\ctests\\{sn}")), ("Pinned", "1".into())] {
-                s.send_serial(&format!("reg set {key} {name} {value}\n"))?;
+            // pinned to the dock; the real programs' scene's two, for the
+            // launcher.
+            let progs = "HKLM\\SOFTWARE\\OpOS\\Shell\\Programs";
+            for (key, name, value) in [
+                ("SnapTest", "Command", format!("{letter}\\ctests\\{sn}")),
+                ("SnapTest", "Pinned", "1".into()),
+                ("Orbits", "Command", format!("{letter}\\ctests\\orbits.exe")),
+                ("Swatches", "Command", format!("{letter}\\ctests\\swatches.exe")),
+            ] {
+                s.send_serial(&format!("reg set {progs}\\{key} {name} {value}\n"))?;
                 let l = s.wait_for(|l| l.contains("OPOS-REG"), secs(20)).ok_or("the kernel shell did not answer `reg set`")?;
                 if !l.contains(&format!("OPOS-REG set {name}")) {
-                    return Err(format!("registering the shell scene's program: {}", l.trim()));
+                    return Err(format!("registering {key} for the launcher: {}", l.trim()));
                 }
             }
             s.send_serial(&format!(
@@ -548,6 +602,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             scenes.extend(TERMINAL_SCENES);
             scenes.extend(APP_SCENES);
             scenes.extend(FILE_SCENES);
+            scenes.extend(PROGRAM_SCENES);
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -563,12 +618,29 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
     loop {
         let line = s
             .wait_for(
-                |l| l.contains("OPOS-GUI-SHOT") || l.contains("OPOS-GUI-DONE") || l.contains("OPOS-RUN") || l.contains("OPOS-INJECT "),
+                |l| {
+                    l.contains("OPOS-GUI-SHOT") || l.contains("OPOS-GUI-DONE") || l.contains("OPOS-RUN") || l.contains("OPOS-INJECT ") || l.contains("OPOS-INJECT-PACED ")
+                },
                 secs(300),
             )
             .ok_or("opcomp.exe stopped showing scenes")?;
         if line.contains("OPOS-RUN") {
             return Err(format!("opcomp.exe ended early: {}", line.trim()));
+        }
+        // `OPOS-INJECT-PACED count gap_ms spec`: the frame-time tests'
+        // input, paced.
+        if let Some((_, rest)) = line.split_once("OPOS-INJECT-PACED ") {
+            let mut f = rest.trim().splitn(3, ' ');
+            let (count, gap, spec) = (f.next(), f.next(), f.next());
+            let (Some(count), Some(gap), Some(spec)) = (count.and_then(|c| c.parse::<u32>().ok()), gap.and_then(|g| g.parse::<u64>().ok()), spec) else {
+                return Err(format!("bad paced injection: {}", line.trim()));
+            };
+            qmp.inject_paced(spec, count, Duration::from_millis(gap)).map_err(|e| format!("injecting {spec:?} {count} times: {e}"))?;
+            for _ in 0..count {
+                pointer.inject(spec);
+            }
+            injected += count;
+            continue;
         }
         if let Some((_, spec)) = line.split_once("OPOS-INJECT ") {
             let spec = spec.trim();
@@ -673,6 +745,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         if let Err(e) = check_files(&s.lines) {
             failures.push(e);
         }
+        if let Err(e) = check_programs(&s.lines) {
+            failures.push(e);
+        }
     }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);
     if let (Some(a), Some(b)) = (get("damage"), get("damage-full")) {
@@ -720,12 +795,79 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
             scenes.len() - 1,
             if program.is_some() {
-                " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, Settings' choices took effect, outlasted the shell and were put back, and Notepad saved, opened, found, edited and asked through comdlg32's dialogs)"
+                " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, Settings' choices took effect, outlasted the shell and were put back, Notepad saved, opened, found, edited and asked through comdlg32's dialogs, and three ordinary GUI programs built with MSVC and MinGW animated, took menu and accelerator commands, asked to save and took an order through a dialog)"
             } else {
                 ""
             }
         )
     })
+}
+
+/// Checks what the real programs logged in their scene: Orbits paused,
+/// started again, ran and measured itself, and ended; Swatches took its
+/// accelerators, showed its About box, repainted as it was sized, asked
+/// before closing and was told No; Order refused an order with no name,
+/// then took the order its mnemonics filled in.
+fn check_programs(lines: &[String]) -> Result<(), String> {
+    let has = |what: &str| lines.iter().any(|l| l.contains(what));
+    let count = |what: &str| lines.iter().filter(|l| l.contains(what)).count();
+    let mut missing = Vec::new();
+    for want in [
+        "orbits: WM_CREATE",
+        "orbits: shown",
+        "orbits: restarted",
+        "orbits: resumed at frame 0",
+        "orbits: exit 0",
+        "swatches: chose",
+        "swatches: view large",
+        "swatches: about box closed (1)",
+        "swatches: WM_CLOSE: asked to save, answer 7",
+        "swatches: exit 0",
+        "order: invalid: ",
+        "order: MessageBox returned 1",
+        "order: name is \"Ada\"",
+        "order: quantity is \"3\"",
+        "order: ordered 3 large (Cheese) for Ada, Courier, gift wrapped, total $40.20",
+    ] {
+        if !has(want) {
+            missing.push(want);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!("the real programs did not log {missing:?}"));
+    }
+    if !lines.iter().any(|l| l.contains("orbits: frames ") && l.contains(" fps;")) {
+        return Err("Orbits did not report its frame rate".into());
+    }
+    if count("swatches: added ") != 2 {
+        return Err(format!("Swatches added {} swatches, not 2", count("swatches: added ")));
+    }
+    // Sized by 60 moves: it is told of many sizes along the way.
+    if count("swatches: WM_SIZE 0 ") < 10 {
+        return Err(format!("Swatches was told of {} sizes while it was sized", count("swatches: WM_SIZE 0 ")));
+    }
+    Ok(())
+}
+
+/// The frame rate Orbits measured itself (its last "frames A to B: ..."
+/// line), as an OPOS-METRIC-like report line: frames a second, its
+/// timer's interval, and its drawing and copying times (average and
+/// longest, ms).
+fn orbits_metric(lines: &[String]) -> Option<String> {
+    let l = lines.iter().rev().find(|l| l.contains("orbits: frames ") && l.contains(" fps;"))?;
+    let rest = l.split_once("orbits: frames ")?.1;
+    let num = |s: &str, after: &str| -> Option<String> { Some(s.split_once(after)?.1.split(|c: char| c != '.' && !c.is_ascii_digit()).next()?.to_string()) };
+    let fps = rest.split_once(": ")?.1.split_whitespace().next()?.to_string();
+    Some(format!(
+        "gdi_program frames={} fps={fps} timer_ms={} timer_max_ms={} draw_ms={} draw_max_ms={} copy_ms={} copy_max_ms={}",
+        rest.split(':').next()?.replace(" to ", "-"),
+        num(rest, "timer every ")?,
+        num(rest.split_once("timer every ")?.1, "(longest ")?,
+        num(rest, "drawing ")?,
+        num(rest.split_once("drawing ")?.1, "(longest ")?,
+        num(rest, "copying ")?,
+        num(rest.split_once("copying ")?.1, "(longest ")?,
+    ))
 }
 
 /// Checks what Task Manager and Settings logged in the apps scene: Task

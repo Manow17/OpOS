@@ -1774,6 +1774,21 @@ the same code:
   full opacity, away from its rounded corners) and draws from there
   upwards, so what opaque windows hide is not drawn. The result goes to
   the display with one present per frame.
+* A glass layer's blurred backdrop is kept from one frame to the next
+  (piece 15) while nothing below it changes: every change to a layer
+  (geometry, opacity, content, its image handed out for drawing) bumps
+  its version, and a kept backdrop carries a stamp of the background,
+  the blur and the ids and versions of the layers below. A frame whose
+  damage in the glass is the layer's own (its content changes, or it
+  grows in an animation) takes its pixels from there. On a miss over an
+  unchanged backdrop, and for a scaled layer with nothing kept, the whole
+  glass area at full size is blurred, so the frames after it find theirs
+  inside; when something below changed, only the damage is (the
+  launcher's pop gains nothing: its own shadow, under its glass, grows
+  with it every frame). The
+  blur of a pixel depends only on the screen around it, so the kept
+  pixels equal fresh ones (host tests compose every frame of a pop
+  against the reference).
 
 Window surfaces (piece 4) are described under "Surfaces, painting and
 gdi32" below. Still planned: surfaces that present whole frames (games,
@@ -1854,7 +1869,18 @@ being drawn.
   Windows), which pixels lines, polygons and rectangles cover (Windows's
   rules, measured), pixel formats and colour conversion, and the binary
   and ternary raster operations. The kernel uses the same region code for
-  update regions.
+  update regions. Blits go a pixel at a time through the general raster
+  operation, except two fast ways (piece 15): a plain copy (SRCCOPY, no
+  stretch or mirror) between bitmaps of one byte-sized format copies
+  rows, and a solid PATCOPY (or BLACKNESS, WHITENESS) fills rows of a
+  32-bit bitmap, both with SSE2 loops (`opos_gdi::rows`), because the
+  DLL's `memmove` and `memset` (`rep movsb`, `rep stosb`) are run a
+  byte at a time under QEMU's TCG. A copy within one bitmap goes bottom
+  first when it moves down, and through a clip of one rectangle only
+  (else the general way, which copies the source first). Ellipses are
+  drawn from the ellipse's equation; Windows flattens them into Bézier
+  polygons drawn with its line and fill rules, and the outlines differ
+  by a pixel here and there (Orbits' frames, `apporbits.c`).
 * **Frames.** The compositor draws top-level windows' frames and
   captions; see "Theme, decorations and animations" below.
 
@@ -2606,6 +2632,67 @@ Windows's raw input.
   breaks, ellipses, the modified string). The glyphs' own pixels are not
   compared (Windows's rasterizer and hinting differ); the `text` scene
   shows them.
+* **Ordinary GUI programs** (piece 15). Three programs in
+  `desktop/tests/apps` are written the way any Win32 program is, with
+  nothing of OpOS or of the tests in them: Orbits (`orbits.c`, a GDI
+  animation on a 16 ms timer, each frame drawn whole into a DIB section
+  and copied to the window: fills, pixels, lines, ellipses, a polygon
+  with a hatched brush, a polyline, masked and stretched blits, text),
+  Swatches (`swatches.c`, a window with a menu, accelerators, a status
+  line, an About box from the resource script and a question when it
+  closes with changes) and Order (`order.c`, a dialog from a template
+  with edit, radio, list box, combo box and check box controls,
+  mnemonics, and a message box when what was entered is wrong). Each has
+  its own icon (`tools/gen_app_icons.py`). They say what they do on
+  their standard output when they have one ("swatches: added Teal (7
+  swatches)"). They are tested twice:
+  - in the C comparisons (`win/tests/c/app*.c`): a driver program, built
+    with each toolchain, starts the program built with the same one,
+    reads its output from a pipe and works it from outside with
+    messages (`win/tests/c/helpers/appdrive.h`: WM_COMMAND for menu
+    commands and buttons, WM_SETTEXT, list and combo box messages,
+    message boxes answered by their buttons' ids), waiting for each
+    action's line before the next, and prints what it can read back:
+    the lines, window and control texts, menu states, the saved file,
+    and Orbits' frames saved as BMP files, as hashes of bands of rows.
+    Windows draws an ellipse as Bézier curves made into a polygon and
+    OpOS from the ellipse's equation, and their outlines differ by a
+    pixel here and there, so the box around Orbits' ellipses is left out
+    (and the output says so); every other pixel must match. Text is left
+    out too (OpOS draws its own fonts).
+  - in the GUI test (the real programs' scene, `realscene.rs`): the
+    harness builds Orbits with MSVC `/MT`, Swatches with MinGW UCRT and
+    Order with MSVC `/MD`, registers the first two for the launcher, and
+    the scene starts them as a person would (the launcher, and opsh's
+    `/c`), drives them by keys and the mouse, and compares six
+    screenshots with reference images; the harness checks their lines.
+* **Frame-time tests** (piece 15, Phase 5's exit). Each is an
+  OPOS-METRIC `frame_time` line from the compositor (`Timing` in
+  `themescene.rs`): `frames` composed, `missed` ticks of the frame clock
+  between the first and the last (a frame that took two ticks misses
+  one), `fps` = frames over the ticks they spanned times 60,
+  `compose_us_avg`, `_p99` and `_max`; where the test is about a
+  program's picture or a window's place, `updates` (frames that showed a
+  new picture from the program, counted where the compositor copies a
+  window's damage in or maps its new surface) and `update_fps`. The
+  timed animations of the theme and the shell (`open`, `close`,
+  `minimize`, `restore`, `dock`, `toast-in`, `toast-out`,
+  `launcher-open`, `launcher-close`, `minimize-dock`, `restore-dock`)
+  report the frames of the animation. The real programs' scene adds a
+  GDI animation shown by the compositor (`gdi-animation`, four seconds
+  of Orbits), a drag (`drag`: 60 moves of the caption, 16 ms apart) and
+  a size (`resize`: 60 moves of the bottom-right corner) of Swatches,
+  opening, minimizing, restoring and closing real programs, and 40
+  wheel notches in Notepad (`scroll`). Input that must come at a pace
+  is asked for with `OPOS-INJECT-PACED count gap_ms spec`: the harness
+  sends `count` injections `gap_ms` apart from when the line arrives,
+  without waiting for the guest between them. Orbits measures itself
+  as well (how often its timer came, how long drawing a frame and
+  copying it to the window took) and logs it; the harness reports it as
+  `gdi_program`. Like every figure they never fail the suite; the 60 fps
+  criterion is read from them (STATUS's measurements say which reach
+  60 fps; its last run, how the slow spots were measured: three builds
+  alternated A B C C B A under one host load).
 
 ### Fonts and text (piece 6 built)
 

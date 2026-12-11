@@ -31,6 +31,8 @@ use crate::scenes::{avg, pct, shot};
 use crate::theme::{HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
 use crate::windows::Windows;
 use crate::{say, sys};
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use opos_gfx::{Content, Image, Rect, Scene};
 use opos_winabi::frame::WS_MAXIMIZE;
@@ -73,6 +75,59 @@ pub struct Frame {
     pub changed: bool,
     pub compose_us: u64,
     pub skipped: u64,
+    /// When its tick began (performance counter).
+    pub start: u64,
+}
+
+/// The frame times of one frame-time test: OPOS-METRIC frame_time, the
+/// figures every such test reports on both display back ends.
+#[derive(Default)]
+pub struct Timing {
+    first: u64,
+    last: u64,
+    frames: u32,
+    missed: u64,
+    compose: Vec<u64>,
+    /// Frames that showed what the test is about (the program's new
+    /// picture, the window where the drag put it), when it counts them.
+    pub updates: u32,
+}
+
+impl Timing {
+    pub fn add(&mut self, f: &Frame) {
+        if self.frames == 0 {
+            self.first = f.start;
+        } else {
+            // Ticks missed between the first frame and this one.
+            self.missed += f.skipped;
+        }
+        self.last = f.start;
+        self.frames += 1;
+        self.compose.push(f.compose_us);
+    }
+
+    /// Frames a second between the first frame's tick and the last's.
+    fn rate(&self, n: u32) -> f64 {
+        let span = self.last.saturating_sub(self.first);
+        if self.frames < 2 || span == 0 { 0.0 } else { f64::from(n.saturating_sub(1)) * sys::frequency() as f64 / span as f64 }
+    }
+
+    /// Prints OPOS-METRIC frame_time test=`test`: the frames composed,
+    /// the ticks missed between them, frames a second, the time to
+    /// compose one, and with `counted` the frames that showed something
+    /// new (`updates`, `update_fps`).
+    pub fn report(&self, test: &str, counted: bool) {
+        let extra = if counted { format!(" updates={} update_fps={:.1}", self.updates, self.rate(self.updates)) } else { String::new() };
+        say!(
+            "OPOS-METRIC frame_time test={test} frames={} missed={} fps={:.1} compose_us_avg={} compose_us_p99={} compose_us_max={}{extra}",
+            self.frames,
+            self.missed,
+            self.rate(self.frames),
+            avg(&self.compose),
+            pct(&self.compose, 99),
+            pct(&self.compose, 100)
+        );
+    }
 }
 
 /// A scene of windows driven by injected input, one frame at a time (the
@@ -108,7 +163,7 @@ impl Run<'_> {
         let g = self.s.compose(&mut self.d.target());
         let compose_us = sys::us(sys::now() - t0);
         self.d.present(&g);
-        Frame { changed: changed || !g.is_empty(), compose_us, skipped: f.skipped }
+        Frame { changed: changed || !g.is_empty(), compose_us, skipped: f.skipped, start: f.start }
     }
 
     pub fn fail(&mut self, what: &str) {
@@ -176,7 +231,7 @@ impl Run<'_> {
 
     /// Times an animation that `start` sets off: frames until one begins
     /// (ten seconds at most), then until none is left; prints
-    /// OPOS-METRIC gui_anim.
+    /// OPOS-METRIC gui_anim and frame_time (test=`kind`).
     pub fn timed(&mut self, kind: &str, start: impl FnOnce(&mut Self)) {
         start(self);
         let mut n = 0;
@@ -193,9 +248,11 @@ impl Run<'_> {
             }
         }
         let (mut us, mut skipped) = (Vec::new(), 0);
+        let mut timing = Timing::default();
         if let Some(f) = first {
             us.push(f.compose_us);
             skipped += f.skipped;
+            timing.add(&f);
         }
         while self.win.animating() {
             if us.len() as u32 > MAX_FRAMES {
@@ -205,7 +262,9 @@ impl Run<'_> {
             let f = self.frame();
             us.push(f.compose_us);
             skipped += f.skipped;
+            timing.add(&f);
         }
+        timing.report(kind, false);
         say!(
             "OPOS-METRIC gui_anim kind={kind} frames={} skipped={skipped} compose_us_avg={} compose_us_p50={} compose_us_max={}",
             us.len(),

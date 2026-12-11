@@ -648,9 +648,43 @@ tests of Phase 4 are.
     with both steps under the same host load, presenting the GUI test's
     animation took 0.34 ms a frame on virtio-gpu against 0.18 ms on the
     framebuffer (the device's transfers and flushes 0.17 ms), a whole
-    frame 1.21 against 0.92 ms; no tick missed on either. Still open:
-    real MSVC and MinGW GUI programs, the frame-time tests at 60+ fps and
-    the review of the phase.
+    frame 1.21 against 0.92 ms; no tick missed on either.
+    *(real programs and frame-time tests done)* Three ordinary Win32 GUI
+    programs (`desktop/tests/apps`, nothing of OpOS in them): Orbits, a
+    GDI animation; Swatches, a window with a menu, accelerators, an About
+    box and a question before closing; Order, a dialog with a message box.
+    Drivers in `win/tests/c` (`app*.c`) start each, built four ways, on
+    Windows and on OpOS, work it with messages and print what it did and
+    drew (Orbits' frames as hashes of rows), byte for byte the same; the
+    GUI test starts them from the launcher and opsh, drives them by keys
+    and the mouse, and compares six screenshots on both back ends. They
+    found: `wsprintfA`/`W` and `IsDBCSLeadByte(Ex)` missing, the `#` flag
+    with a width placed wrong, SetWindowText of another process's window
+    sending WM_SETTEXT (Windows sets the text), `/MD` GUI programs failing
+    to start (`_get_narrow_winmain_command_line` and the wide one missing
+    from the CRT), the edit control ignoring the mouse wheel (Notepad
+    did not scroll), and ellipses drawn differently from Windows's
+    Bézier polygons (outlines a pixel apart: left out of the comparison).
+    Frame-time tests (OPOS-METRIC `frame_time`: frames, ticks missed,
+    fps, compose times, and how many frames showed something new) cover
+    the compositor's and the theme's animations, the dock, toasts and
+    the launcher, a real program's GDI animation, a drag and a size of
+    60 paced mouse moves, opening, minimizing, restoring and closing real
+    programs, and Notepad scrolled by the wheel. On a busy host under
+    TCG the animation, the dock, toasts, minimizing and restoring, the
+    GDI animation (Orbits at 58-59 fps by its own count), the drag and
+    the scroll reach 60.0 fps with no tick missed; sizing 55-58 fps;
+    opening and closing windows (16-53 fps) and the launcher's pop
+    (24-27 fps) do not, their frames drawing whole windows scaled, faded
+    and blurred in 13-45 ms. The slow spots worked on, measured A B C C
+    B A on one host load: gdi32 copies and fills rows with SSE2 (TCG runs
+    `rep movsb` a byte at a time), which took Orbits from 17.6 to 58-59
+    fps and the Terminal's slowest redraw from 56-63 to 7-14 ms; a glass
+    layer's blurred backdrop is kept while nothing below it changes,
+    which halves composing where a program draws under its own glass
+    caption (5.6 to 3.0 ms) but cannot help the launcher's pop, whose own
+    shadow under its glass changes every frame. Still open: the review
+    of the phase.
 
 **Change to the original plan:** the GPU compositor moves to Phase 8.
 Compositing on a GPU needs a GPU driver and OpOS's own graphics layer,

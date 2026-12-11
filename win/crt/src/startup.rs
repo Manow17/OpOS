@@ -380,6 +380,52 @@ accessor! {
     __p__wpgmptr -> *mut u16 = _wpgmptr;
 }
 
+/// What follows the program's name in `line`: the name ends at the first
+/// character up to a space outside quotes (a quote toggles, anywhere in
+/// the name), and all such characters after it are skipped (measured on
+/// Windows: `"a.exe"x y` gives `y`, a leading space an empty name, a
+/// control character counts as a space; trailing spaces stay).
+///
+/// # Safety
+/// `line` is NUL-terminated.
+unsafe fn after_program<C: Copy + Into<u32>>(line: *const C) -> *const C {
+    let at = |i: usize| -> u32 {
+        // SAFETY: up to the terminating NUL.
+        unsafe { (*line.add(i)).into() }
+    };
+    let mut i = 0;
+    let mut quoted = false;
+    loop {
+        match at(i) {
+            0 => break,
+            0x22 => quoted = !quoted,
+            c if !quoted && c <= 0x20 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    while at(i) != 0 && at(i) <= 0x20 {
+        i += 1;
+    }
+    // SAFETY: within the string.
+    unsafe { line.add(i) }
+}
+
+/// `_get_narrow_winmain_command_line`: the command line a `WinMain`
+/// gets, the program's name taken off (the start-up code of MSVC's `/MD`
+/// GUI programs asks for it).
+#[unsafe(no_mangle)]
+pub extern "C" fn _get_narrow_winmain_command_line() -> *mut u8 {
+    // SAFETY: the process's command line, set at attach.
+    unsafe { if _acmdln.is_null() { null_mut() } else { after_program(_acmdln) as *mut u8 } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _get_wide_winmain_command_line() -> *mut u16 {
+    // SAFETY: as above.
+    unsafe { if _wcmdln.is_null() { null_mut() } else { after_program(_wcmdln) as *mut u16 } }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _get_pgmptr(out: *mut *mut u8) -> i32 {
     if out.is_null() {

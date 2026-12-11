@@ -55,6 +55,12 @@
 //!   page of the visible lines) and the widest line's pixels (a page of
 //!   the rectangle's width); bringing the caret into view from the side
 //!   leaves a quarter of the width beyond it.
+//! * The mouse wheel scrolls a multi-line control that has a vertical
+//!   scroll bar three lines a notch (40 units a line; what is short of a
+//!   line is kept, for every edit control, until the wheel turns the
+//!   other way), up at most a page at a time; with Ctrl or Shift, and in
+//!   a single-line control, it goes to the parent (piece 15: Notepad did
+//!   not scroll by the wheel).
 
 use super::draw::{self, Canvas, Measure};
 use super::*;
@@ -764,6 +770,34 @@ fn scroll_lines(h: usize, s: &mut Edit, d: isize) -> isize {
     moved
 }
 
+/// What the wheel has turned short of a line, kept for the next turn:
+/// one for all edit controls (measured: part of a notch on one counts on
+/// the next), dropped when the wheel turns the other way.
+static WHEEL_REST: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+/// The wheel turned by `delta` (WHEEL_DELTA, 120, a notch): three lines
+/// a notch, 40 units a line, the rest kept; up, at most a page (the
+/// visible lines less one) at a time, down as far as it goes (measured on
+/// Windows 11 with the classic edit control, `ctledit.c`). Only a
+/// multi-line edit with a vertical scroll bar scrolls.
+fn wheel(h: usize, s: &mut Edit, delta: i32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    const PER_LINE: i32 = 120 / 3;
+    let mut rest = WHEEL_REST.load(Relaxed);
+    if rest != 0 && (rest < 0) != (delta < 0) {
+        rest = 0;
+    }
+    rest += delta;
+    let mut lines = rest / PER_LINE;
+    WHEEL_REST.store(rest - lines * PER_LINE, Relaxed);
+    if lines > 0 {
+        lines = lines.min(s.visible_lines().saturating_sub(1).max(1) as i32);
+    }
+    if lines != 0 {
+        scroll_lines(h, s, -lines as isize);
+    }
+}
+
 fn scroll_px(h: usize, s: &mut Edit, d: i32) -> i32 {
     let new = (s.xoff + d).clamp(0, s.widest.max(0));
     let moved = new - s.xoff;
@@ -1290,6 +1324,17 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 return 0;
             }
             vscroll(h, s, lo(wp as isize) as u16 as u32, hi(wp as isize))
+        }
+        WM_MOUSEWHEEL => {
+            // With Ctrl or Shift, and in one line, the parent's (passed up).
+            if !multi(style) || wp & (MK_CONTROL | MK_SHIFT) != 0 {
+                // SAFETY: forwarded.
+                return unsafe { crate::window::def_proc(h, msg, wp, lp, ansi) };
+            }
+            if style & WS_VSCROLL != 0 {
+                wheel(h, s, (wp >> 16) as i16 as i32);
+            }
+            1
         }
         WM_HSCROLL => hscroll(h, s, lo(wp as isize) as u16 as u32, hi(wp as isize)),
         WM_UNDO | EM_UNDO => {

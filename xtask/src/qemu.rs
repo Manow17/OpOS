@@ -592,6 +592,28 @@ impl Qmp {
         self.execute("input-send-event", &format!("{{\"events\": [{}]{routed}}}", events.join(", "))).map(|_| ())
     }
 
+    /// `count` injections of `spec` (pointer and key tokens, no device),
+    /// `gap` apart, paced from the first (a slow command does not push
+    /// the later ones back): for the frame-time tests, input as a person's
+    /// hand gives it. The PS/2 mouse gets the pointer events, chosen once.
+    pub fn inject_paced(&mut self, spec: &str, count: u32, gap: std::time::Duration) -> Result<(), String> {
+        let events = input_events(spec)?;
+        if spec.split_whitespace().any(|t| ["rel:", "btn:", "wheel:"].iter().any(|p| t.starts_with(p))) {
+            self.select_mouse("PS/2 Mouse")?;
+        }
+        let args = format!("{{\"events\": [{}]}}", events.join(", "));
+        let start = std::time::Instant::now();
+        for i in 0..count {
+            let due = start + gap * i;
+            let now = std::time::Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+            self.execute("input-send-event", &args)?;
+        }
+        Ok(())
+    }
+
     /// Makes the mouse named `name` (in `info mice`) the one relative
     /// events and buttons sent without a device go to, and checks with
     /// `query-mice` that it is. Nothing to do when QEMU has no such mouse

@@ -445,6 +445,32 @@ int main(void)
     type(m1, "x");
     printf("first %lld\n", (long long)SendMessageA(m1, EM_GETFIRSTVISIBLELINE, 0, 0));
     sel(m1);
+    printf("-- the mouse wheel\n");
+    {
+        static const struct {
+            int which, delta, keys;
+        } turns[] = {
+            {0, -120, 0}, {0, -60, 0}, {0, -60, 0}, {0, 240, 0}, {0, -120, MK_CONTROL}, {0, -120, MK_SHIFT}, {0, -360, 0}, {0, -30, 0},
+            {0, -30, 0}, {0, -30, 0}, {0, -30, 0}, {0, -100, 0}, {0, 50, 0}, {0, -60, 0}, {1, -20, 0}, {0, -20, 0}, {1, -120, 0},
+            {1, -12000, 0}, {1, -120, 0}, {1, 50, 0}, {1, -50, MK_LBUTTON}, {2, -120, 0},
+        };
+        char many[600] = "";
+        int i;
+        HWND to[3] = {m1, m2, e1};
+        for (i = 0; i < 40; i++)
+            sprintf(many + strlen(many), "%d\r\n", i);
+        SetWindowTextA(m1, many);
+        SetWindowTextA(m2, many);
+        SendMessageA(m1, EM_SCROLL, SB_TOP, 0);
+        SendMessageA(m2, EM_SCROLL, SB_TOP, 0);
+        for (i = 0; i < (int)(sizeof turns / sizeof turns[0]); i++) {
+            char what[64];
+            sprintf(what, "WM_MOUSEWHEEL %d keys %d", turns[i].delta, turns[i].keys);
+            cl_send(to[turns[i].which], what, WM_MOUSEWHEEL, MAKEWPARAM(turns[i].keys, turns[i].delta), MAKELPARAM(200, 60));
+            printf("first %lld / %lld\n", (long long)SendMessageA(m1, EM_GETFIRSTVISIBLELINE, 0, 0),
+                   (long long)SendMessageA(m2, EM_GETFIRSTVISIBLELINE, 0, 0));
+        }
+    }
     printf("-- tab stops\n");
     SetWindowTextA(m1, "a\tb\tc\r\n\tx");
     positions(m1, 8);

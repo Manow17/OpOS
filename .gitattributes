@@ -6,3 +6,4 @@ win/tests/c/*.in binary
 win/tests/c/*.pipe binary
 desktop/image/testdata/* binary
 desktop/tests/pictures/* binary
+desktop/tests/apps/*.ico binary

@@ -299,6 +299,8 @@ pub fn run_tests(programs: &str) -> u32 {
         // the pictures beside tmtest.
         let folder = apps.rsplit_once('\\').map_or("", |x| x.0);
         failures += crate::filescene::files_scene(&mut d, folder);
+        // The real programs (and the frame-time tests), beside tmtest.
+        failures += crate::realscene::programs_scene(&mut d, folder);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures

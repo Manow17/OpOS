@@ -346,6 +346,12 @@ impl Windows {
         self.wins.first().map(|w| w.e.rect)
     }
 
+    /// The window rectangle (the kernel's, its sizing border included) of
+    /// the window whose text starts with `title`.
+    pub fn rect_of(&self, title: &str) -> Option<[i32; 4]> {
+        self.find(title).map(|w| w.e.rect)
+    }
+
     /// The window whose text starts with `title`.
     fn find(&self, title: &str) -> Option<&Win> {
         self.wins.iter().find(|w| {
@@ -422,7 +428,8 @@ impl Windows {
     }
 
     /// How many times the pixels of the window whose text starts with
-    /// `title` were copied in since it appeared.
+    /// `title` were copied in since it appeared (each damage reported, and
+    /// each new surface when its size changed).
     pub fn updates_of(&self, title: &str) -> Option<u32> {
         self.find(title).map(|w| w.updates)
     }
@@ -669,6 +676,8 @@ impl Windows {
                 unmap(&w.view);
                 w.view = view;
                 w.generation = view.generation;
+                // The program's picture at its new size.
+                w.updates = w.updates.wrapping_add(1);
                 w.e = *e;
                 w.geo = geo;
                 w.look = look;

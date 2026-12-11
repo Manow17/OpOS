@@ -18,7 +18,16 @@
 //! A program `x.c` with an `x.rc` beside it gets those resources (MSVC:
 //! `rc` makes a `.res` linked with it; MinGW: `windres -O coff` makes an
 //! object). A `// libs: version user32` line links those import libraries
-//! with every toolchain.
+//! with every toolchain; `// subsystem: windows` makes it a GUI program
+//! (`/SUBSYSTEM:WINDOWS`, `-mwindows`).
+//!
+//! A program with an `// app: orbits` line drives one of the real GUI
+//! programs of `desktop/tests/apps` (helpers/appdrive.h): the program is
+//! built with the same toolchain, as `orbits-mt.exe` and so on, and goes
+//! beside it. When programs differ from Windows, the files they left on
+//! the OpOS disk (frames a program saved, say) are copied to
+//! `build/ctests/diff/opos-files`, beside the run on Windows's in
+//! `build/ctests/host`.
 //!
 //! A program that cannot be compared in a given run on Windows says so with
 //! an `OPOS-CTEST-NOT-COMPARED: why` line on its standard error (wndshow.c,
@@ -154,6 +163,29 @@ fn resource_script(src: &Path, p: &str) -> Option<PathBuf> {
     Some(src.join(format!("{p}.rc"))).filter(|r| r.is_file())
 }
 
+/// Whether program `p` says `// subsystem: windows`: a GUI program, linked
+/// for the Windows subsystem (MinGW's `-mwindows`, MSVC's
+/// `/SUBSYSTEM:WINDOWS`), as its developer would build it.
+fn gui_subsystem(src: &Path, p: &str) -> Result<bool, String> {
+    let path = source(src, p);
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(text.lines().any(|l| l.trim().strip_prefix("// subsystem:").is_some_and(|s| s.trim() == "windows")))
+}
+
+/// The real programs of `desktop/tests/apps` that program `p` drives, from
+/// its `// app: name` lines: each is built with the same toolchain as `p`
+/// and put beside it (`name-<toolchain>.exe`).
+fn apps(src: &Path, p: &str) -> Result<Vec<String>, String> {
+    let path = source(src, p);
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    Ok(text.lines().filter_map(|l| l.trim().strip_prefix("// app:")).flat_map(|l| l.split_whitespace().map(String::from)).collect())
+}
+
+/// The folder of the real GUI programs (desktop/tests/apps).
+pub fn apps_dir() -> PathBuf {
+    crate::root().join("desktop/tests/apps")
+}
+
 fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<(), String> {
     let obj = out.join("obj");
     fs::create_dir_all(&obj).map_err(|e| format!("creating {}: {e}", obj.display()))?;
@@ -180,8 +212,9 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
                 for l in libs(src, p)? {
                     extra.push_str(&format!(" {l}.lib"));
                 }
+                let link = if gui_subsystem(src, p)? { " /link /SUBSYSTEM:WINDOWS" } else { "" };
                 script.push_str(&format!(
-                    "cl /nologo /O2 {flag} {cpp}\"{}\"{extra} /Fe:\"{}\" /Fo:\"{}\" >\"{}\" || exit /b 1\r\n",
+                    "cl /nologo /O2 {flag} {cpp}\"{}\"{extra} /Fe:\"{}\" /Fo:\"{}\"{link} >\"{}\" || exit /b 1\r\n",
                     source(src, p).display(),
                     out.join(format!("{p}-{}.exe", t.name)).display(),
                     obj.join(format!("{p}-{}.obj", t.name)).display(),
@@ -230,6 +263,7 @@ fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<()
                     .arg(&file)
                     .args(&objects)
                     .args(libs(src, p)?.iter().map(|l| format!("-l{l}")))
+                    .args(if gui_subsystem(src, p)? { &["-mwindows"][..] } else { &[][..] })
                     .env("PATH", &path)
                     .output()
                     .map_err(|e| format!("running {driver}: {e}"))?;
@@ -384,8 +418,14 @@ fn outcomes(stems: &[String], read: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> 
 /// and contents, or None without a toolchain. For the desktop test's
 /// programs.
 pub fn build_program(src: &Path, name: &str, out: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    build_program_with(src, name, out, "")
+}
+
+/// [`build_program`] with toolchain `prefer` (`mt`, `md`, `mingw-msvcrt`,
+/// `mingw-ucrt`) when it is present, else the first.
+pub fn build_program_with(src: &Path, name: &str, out: &Path, prefer: &str) -> Result<Option<(String, Vec<u8>)>, String> {
     let tools = toolchains();
-    let Some(t) = tools.first() else { return Ok(None) };
+    let Some(t) = tools.iter().find(|t| t.name == prefer).or(tools.first()) else { return Ok(None) };
     compile(t, &[name.to_string()], src, out)?;
     let file = format!("{name}-{}.exe", t.name);
     let data = crate::read(&out.join(&file))?;
@@ -473,6 +513,28 @@ fn read_disk(image: &Path, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>
     })
 }
 
+/// The files in `\ctests` on (a copy of) the image that are not in
+/// `known`: what the programs wrote there (frames saved by the GDI
+/// program, for one), kept when a comparison fails.
+fn left_files(image: &Path, known: &[String]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    with_disk(image, |f, dir| {
+        let e = |e| format!("OpFS: {e:?}");
+        let mut out = Vec::new();
+        let mut cookie = 0;
+        while let Some((entry, next)) = f.readdir(dir, cookie).map_err(e)? {
+            cookie = next;
+            if entry.kind != Kind::File || known.iter().any(|k| k.eq_ignore_ascii_case(&entry.name)) {
+                continue;
+            }
+            let size = f.stat(entry.ino).map_err(e)?.size;
+            let mut buf = vec![0u8; size as usize];
+            f.read(entry.ino, 0, &mut buf).map_err(e)?;
+            out.push((entry.name, buf));
+        }
+        Ok(out)
+    })
+}
+
 /// Everything in `\ctests\<folder>` on (a copy of) the image, folders
 /// within it too: paths below it (backslashes between names), with a
 /// file's contents or None for a folder.
@@ -553,9 +615,23 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
 
     // Build. Each program is run once per toolchain it is built with, as
     // `<program>-<toolchain>`.
+    // The real GUI programs the drivers among them start (`// app:`), each
+    // built with the driver's toolchain.
+    let app_src = apps_dir();
+    let mut app_files: Vec<String> = Vec::new();
     for t in &tools {
         let mine: Vec<String> = progs.iter().filter(|p| builds(p, t)).cloned().collect();
         compile(t, &mine, &src, &work)?;
+        let mut wanted: Vec<String> = Vec::new();
+        for p in &mine {
+            wanted.extend(apps(&src, p)?);
+        }
+        wanted.sort();
+        wanted.dedup();
+        if !wanted.is_empty() {
+            compile(t, &wanted, &app_src, &work)?;
+            app_files.extend(wanted.iter().map(|a| format!("{a}-{}.exe", t.name)));
+        }
     }
     let mut stems = Vec::new();
     let mut list = String::from("# Generated by cargo xtask test.
@@ -575,6 +651,9 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     let mut files: Vec<(String, Vec<u8>)> = vec![("tests.txt".into(), list.into_bytes()), ("runtests.exe".into(), crate::read(runner)?)];
     for s in &stems {
         files.push((format!("{s}.exe"), crate::read(&work.join(format!("{s}.exe")))?));
+    }
+    for a in &app_files {
+        files.push((a.clone(), crate::read(&work.join(a))?));
     }
     let helpers = build_helpers(&tools, &src.join("helpers"), &work.join("helpers"))?;
     if !helpers.is_empty() {
@@ -712,6 +791,17 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         }
     }
     if !bad.is_empty() {
+        // What the programs left on the disk, to be looked at beside
+        // what they left on Windows (in `host`).
+        let mut known: Vec<String> = disk_files.iter().map(|(n, _)| n.clone()).collect();
+        known.extend(names.iter().cloned());
+        if let Ok(left) = left_files(&image, &known) {
+            let dir = diff.join("opos-files");
+            let _ = fs::create_dir_all(&dir);
+            for (n, data) in left {
+                let _ = fs::write(dir.join(n), data);
+            }
+        }
         return Err(format!(
             "{} of {} Windows C programs differ from Windows (outputs in {}):\n  {}",
             bad.len(),

@@ -34,6 +34,7 @@ mod display;
 mod notescene;
 mod filescene;
 mod pointer;
+mod realscene;
 mod scenes;
 mod selftest;
 mod shellscene;

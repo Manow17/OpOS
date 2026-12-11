@@ -1,0 +1,61 @@
+/* Resources of Swatches: its icon, menu bar, accelerators and About box. */
+#include <windows.h>
+#include "swatches.h"
+
+IDI_APP ICON "swatches.ico"
+
+IDR_MENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&New Palette\tCtrl+N", IDM_NEW
+        MENUITEM "&Save\tCtrl+S", IDM_SAVE
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit", IDM_EXIT
+    END
+    POPUP "&Edit"
+    BEGIN
+        MENUITEM "&Add Swatch\tIns", IDM_ADD
+        MENUITEM "&Remove Swatch\tDel", IDM_REMOVE
+        MENUITEM SEPARATOR
+        MENUITEM "&Next\tRight", IDM_NEXT
+        MENUITEM "&Previous\tLeft", IDM_PREV
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "&Small\tCtrl+1", IDM_SMALL
+        MENUITEM "&Medium\tCtrl+2", IDM_MEDIUM
+        MENUITEM "&Large\tCtrl+3", IDM_LARGE
+        MENUITEM SEPARATOR
+        MENUITEM "Status &Bar", IDM_STATUS, CHECKED
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About Swatches...\tF1", IDM_ABOUT
+    END
+END
+
+IDR_ACCEL ACCELERATORS
+BEGIN
+    "N", IDM_NEW, VIRTKEY, CONTROL
+    "S", IDM_SAVE, VIRTKEY, CONTROL
+    VK_INSERT, IDM_ADD, VIRTKEY
+    VK_DELETE, IDM_REMOVE, VIRTKEY
+    VK_RIGHT, IDM_NEXT, VIRTKEY
+    VK_LEFT, IDM_PREV, VIRTKEY
+    "1", IDM_SMALL, VIRTKEY, CONTROL
+    "2", IDM_MEDIUM, VIRTKEY, CONTROL
+    "3", IDM_LARGE, VIRTKEY, CONTROL
+    VK_F1, IDM_ABOUT, VIRTKEY
+END
+
+IDD_ABOUT DIALOGEX 0, 0, 200, 76
+STYLE DS_MODALFRAME | DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "About Swatches"
+FONT 9, "Segoe UI"
+BEGIN
+    ICON            IDI_APP, -1, 10, 10, 21, 20
+    LTEXT           "Swatches 1.0", -1, 42, 10, 150, 9
+    LTEXT           "A small palette editor: add, remove and pick colours.", -1, 42, 22, 150, 18
+    DEFPUSHBUTTON   "OK", IDOK, 140, 54, 50, 14
+END

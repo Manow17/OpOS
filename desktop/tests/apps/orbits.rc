@@ -1,0 +1,38 @@
+/* Resources of Orbits: its icon, menu bar and accelerators. */
+#include <windows.h>
+#include "orbits.h"
+
+IDI_APP ICON "orbits.ico"
+
+IDR_MENU MENU
+BEGIN
+    POPUP "&File"
+    BEGIN
+        MENUITEM "&Save Frame\tCtrl+S", IDM_SAVE
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit", IDM_EXIT
+    END
+    POPUP "&Animation"
+    BEGIN
+        MENUITEM "&Pause\tSpace", IDM_PAUSE
+        MENUITEM "&Step\tRight", IDM_STEP
+        MENUITEM "&Restart\tHome", IDM_RESTART
+    END
+    POPUP "&View"
+    BEGIN
+        MENUITEM "&Labels\tL", IDM_LABELS, CHECKED
+    END
+    POPUP "&Help"
+    BEGIN
+        MENUITEM "&About Orbits...", IDM_ABOUT
+    END
+END
+
+IDR_ACCEL ACCELERATORS
+BEGIN
+    "S", IDM_SAVE, VIRTKEY, CONTROL
+    VK_SPACE, IDM_PAUSE, VIRTKEY
+    VK_RIGHT, IDM_STEP, VIRTKEY
+    VK_HOME, IDM_RESTART, VIRTKEY
+    "L", IDM_LABELS, VIRTKEY
+END

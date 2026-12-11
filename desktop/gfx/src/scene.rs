@@ -16,7 +16,14 @@
 //!   [`crate::blur`] defines it on the whole screen), and the result is
 //!   the layer's pixel. A change behind glass reaches the glass's pixels
 //!   up to the blur's reach, so the damage grows by that much inside glass
-//!   areas before a frame is drawn.
+//!   areas before a frame is drawn. A glass layer's blurred backdrop is
+//!   kept between frames while nothing below it changes (each layer has a
+//!   version, bumped by every change): a frame whose damage in the glass
+//!   is the layer's own (its content, or its size in an animation) takes
+//!   its backdrop from there. A layer whose damage moves over an unchanged
+//!   backdrop, and a scaled one with nothing kept, has its whole glass
+//!   area blurred, at full size, so that the next frames find theirs in
+//!   it; when the backdrop changed, only the damage is blurred.
 //! * **Shadows** ([`Content::Shadow`]) are drawn from tables, not images.
 //! * **Scaling.** A layer with a destination rectangle (`dest`) is drawn
 //!   into it instead of its own rectangle, its image sampled bilinearly
@@ -63,6 +70,9 @@ pub struct Layer {
     pub opaque: Option<Rect>,
     /// Drawn scaled into this screen rectangle instead of `rect`.
     pub dest: Option<Rect>,
+    /// Bumped by every change (the scene's counter): what a kept blurred
+    /// backdrop of a glass layer above depends on.
+    version: u64,
 }
 
 pub use crate::pixel::lerp;
@@ -125,6 +135,16 @@ impl Layer {
         self.to_screen(self.glass).intersect(&self.extent())
     }
 
+    /// The glass area on the screen as it is at full size (where a scaled
+    /// layer is going), and as it is now.
+    fn full_glass_area(&self) -> Rect {
+        let g = self.glass_area();
+        if g.is_empty() || self.dest.is_none() {
+            return g;
+        }
+        g.bounds(&self.glass.offset(self.rect.x0, self.rect.y0).intersect(&self.rect))
+    }
+
     /// True if the layer hides everything below it in `r`.
     fn covers_opaquely(&self, r: &Rect) -> bool {
         if !self.shows() || self.opacity != 255 || self.dest.is_some() {
@@ -169,6 +189,8 @@ pub struct ComposeStats {
     pub layers_hidden: u32,
     /// Glass pixels whose backdrop was blurred.
     pub blur_pixels: u64,
+    /// Glass pixels whose blurred backdrop was kept from an earlier frame.
+    pub blur_kept_pixels: u64,
     /// Pixels composed behind glass to be blurred.
     pub backdrop_pixels: u64,
 }
@@ -176,6 +198,15 @@ pub struct ComposeStats {
 /// The blurred backdrop of a glass layer over a rectangle.
 struct Blurred {
     layer: usize,
+    rect: Rect,
+    pixels: Vec<u32>,
+}
+
+/// A glass layer's blurred backdrop kept for the next frames: the layer's
+/// id, the stamp of everything below it when it was made.
+struct Kept {
+    id: u32,
+    stamp: u64,
     rect: Rect,
     pixels: Vec<u32>,
 }
@@ -191,6 +222,10 @@ pub struct Scene {
     blur_radius: u32,
     damage: Region,
     next_id: u32,
+    /// The last version given to a changed layer.
+    version: u64,
+    /// Glass layers' blurred backdrops, kept between frames.
+    kept: Vec<Kept>,
     pub stats: ComposeStats,
     /// Buffers kept between frames: a blur's backdrop is a megabyte or
     /// more, and fresh memory each frame costs its page faults.
@@ -224,6 +259,8 @@ impl Scene {
             blur_radius: BLUR_RADIUS,
             damage: Region::new(),
             next_id: 1,
+            version: 0,
+            kept: Vec::new(),
             stats: ComposeStats::default(),
             scratch: RefCell::new(Scratch::default()),
         };
@@ -294,6 +331,30 @@ impl Scene {
         }
     }
 
+    /// Marks layer `i` changed.
+    fn bump(&mut self, i: usize) {
+        self.version += 1;
+        self.layers[i].version = self.version;
+    }
+
+    /// What glass layer `i`'s backdrop depends on: the background, the
+    /// blur and the layers below, each with its version (FNV-1a).
+    fn below_stamp(&self, i: usize) -> u64 {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01B3);
+            }
+        };
+        mix(u64::from(self.background));
+        mix(u64::from(self.blur_radius));
+        for l in &self.layers[..i] {
+            mix(u64::from(l.id));
+            mix(l.version);
+        }
+        h
+    }
+
     fn damage_layer_extent(&mut self, i: usize) {
         if self.layers[i].shows() {
             let e = self.layers[i].extent();
@@ -305,8 +366,9 @@ impl Scene {
     pub fn add(&mut self, rect: Rect, content: Content, opacity: u8, radius: u32) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content, glass: Rect::EMPTY, opaque: None, dest: None });
+        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content, glass: Rect::EMPTY, opaque: None, dest: None, version: 0 });
         let i = self.layers.len() - 1;
+        self.bump(i);
         self.ensure_tables(i);
         self.damage_layer_extent(i);
         id
@@ -324,6 +386,7 @@ impl Scene {
         let Some(i) = self.index(id) else { return false };
         self.damage_layer_extent(i);
         f(&mut self.layers[i]);
+        self.bump(i);
         self.ensure_tables(i);
         self.damage_layer_extent(i);
         true
@@ -407,6 +470,7 @@ impl Scene {
     /// [`damage_content`](Self::damage_content).
     pub fn image_mut(&mut self, id: u32) -> Option<&mut Image> {
         let i = self.index(id)?;
+        self.bump(i);
         match &mut self.layers[i].content {
             Content::Image(img) => Some(img),
             _ => None,
@@ -416,6 +480,7 @@ impl Scene {
     /// Marks `r` (in the layer's own coordinates) as changed.
     pub fn damage_content(&mut self, id: u32, r: Rect) {
         let Some(i) = self.index(id) else { return };
+        self.bump(i);
         let l = &self.layers[i];
         if l.shows() {
             let s = match l.dest {
@@ -451,18 +516,43 @@ impl Scene {
         }
         let mut stats = ComposeStats::default();
         // Each glass layer's backdrop, blurred once for all the damage in
-        // its glass area.
+        // its glass area, or kept from an earlier frame.
+        let mut kept = core::mem::take(&mut self.kept);
         let mut cache = Vec::new();
+        let mut stamps = Vec::new();
         for (i, l) in self.layers.iter().enumerate() {
             let a = l.glass_area().intersect(&screen);
             if a.is_empty() {
                 continue;
             }
             let q = damage.rects().iter().fold(Rect::EMPTY, |acc, d| acc.bounds(&d.intersect(&a)));
-            if !q.is_empty() {
-                let pixels = self.blurred(i, q, &mut stats);
-                cache.push(Blurred { layer: i, rect: q, pixels });
+            if q.is_empty() {
+                continue;
             }
+            let stamp = self.below_stamp(i);
+            let old = kept.iter().position(|k| k.id == l.id).map(|n| kept.swap_remove(n));
+            let b = match old {
+                Some(k) if k.stamp == stamp && k.rect.contains(&q) => {
+                    stats.blur_kept_pixels += q.area();
+                    Blurred { layer: i, rect: k.rect, pixels: k.pixels }
+                }
+                old => {
+                    // The whole glass area when the backdrop is the same
+                    // and only the damage moved, or when a scaled layer
+                    // (growing or shrinking in an animation) has nothing
+                    // kept; only the damage when the backdrop changed
+                    // (a layer below moved: the pop's own shadow grows
+                    // with it, and its backdrop is new every frame).
+                    let same = old.as_ref().is_some_and(|k| k.stamp == stamp);
+                    let rect = if same || (old.is_none() && l.dest.is_some()) { q.bounds(&l.full_glass_area().intersect(&screen)) } else { q };
+                    if let Some(k) = old {
+                        self.scratch.borrow_mut().spare.push(k.pixels);
+                    }
+                    Blurred { layer: i, rect, pixels: self.blurred(i, rect, &mut stats) }
+                }
+            };
+            cache.push(b);
+            stamps.push((l.id, stamp));
         }
         for r in damage.rects() {
             stats.rects += 1;
@@ -470,7 +560,20 @@ impl Scene {
             self.render(self.layers.len(), *r, t, &cache, &mut stats);
         }
         self.stats = stats;
-        self.scratch.borrow_mut().spare.extend(cache.into_iter().map(|b| b.pixels));
+        // Kept for the next frames: this frame's, and the earlier ones of
+        // glass layers that are still there and had no damage.
+        let mut sc = self.scratch.borrow_mut();
+        for k in kept {
+            if self.layers.iter().any(|l| l.id == k.id && !l.glass.is_empty()) {
+                self.kept.push(k);
+            } else {
+                sc.spare.push(k.pixels);
+            }
+        }
+        for (b, (id, stamp)) in cache.into_iter().zip(stamps) {
+            self.kept.push(Kept { id, stamp, rect: b.rect, pixels: b.pixels });
+        }
+        drop(sc);
         damage
     }
 
@@ -1076,6 +1179,66 @@ mod tests {
         assert!((after >> 16) & 0xFF > (after & 0xFF), "red shows through the glass's edge: {after:08x}");
         let want = reference(&s);
         assert!(buf == want);
+    }
+
+    #[test]
+    fn a_kept_backdrop_serves_while_nothing_below_changes() {
+        let mut s = Scene::new(W, H, 0x000000);
+        let mut img = Image::new(W, H, 0xFF00_0000);
+        for y in 0..H {
+            for x in 0..W {
+                img.put(x, y, if (x / 3 + y / 5) % 2 == 0 { 0xFF30_C0F0 } else { 0xFF20_1008 });
+            }
+        }
+        let back = s.add(Rect::new(0, 0, W as i32, H as i32), Content::Image(img), 255, 0);
+        let mut panel = Image::new(60, 40, 0x6020_2020);
+        panel.fill_rect(Rect::new(8, 8, 20, 6), 0xFFFF_FFFF);
+        let glass = s.add(Rect::new(18, 16, 60, 40), Content::Image(panel), 230, 6);
+        s.set_glass(glass, Rect::new(0, 0, 60, 40));
+        let mut buf = vec![0u32; (W * H) as usize];
+        // A pop: drawn scaled, growing to full size; every frame as the
+        // reference says, the later ones from the kept backdrop.
+        let mut kept = 0;
+        for k in 0..6 {
+            let (w, h) = (48 + 2 * k, 32 + 8 * k / 5);
+            let (x, y) = (18 + (60 - w) / 2, 16 + (40 - h) / 2);
+            s.set_dest(glass, Some(Rect::new(x, y, w, h)));
+            s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+            assert!(buf == reference(&s), "frame {k} of the pop");
+            kept += s.stats.blur_kept_pixels;
+            if k > 0 {
+                assert!(s.stats.blur_pixels == 0, "frame {k} blurred again");
+            }
+        }
+        s.set_dest(glass, None);
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        assert!(buf == reference(&s), "at full size");
+        assert!(kept > 0 && s.stats.blur_kept_pixels > 0, "the kept backdrop was used");
+        // The panel's own content changes: still kept.
+        if let Some(img) = s.image_mut(glass) {
+            img.fill_rect(Rect::new(30, 20, 10, 10), 0xFF80_FF80);
+        }
+        s.damage_content(glass, Rect::new(30, 20, 10, 10));
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        assert!(buf == reference(&s), "after the panel's change");
+        assert!(s.stats.blur_pixels == 0 && s.stats.blur_kept_pixels > 0);
+        // A change below: blurred again, and it shows.
+        if let Some(img) = s.image_mut(back) {
+            img.fill_rect(Rect::new(30, 30, 12, 12), 0xFFFF_0000);
+        }
+        s.damage_content(back, Rect::new(30, 30, 12, 12));
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        assert!(buf == reference(&s), "after the change below");
+        assert!(s.stats.blur_pixels > 0);
+        // A layer added between them, then removed: blurred again each
+        // time.
+        let mid = s.add(Rect::new(40, 30, 10, 10), Content::Solid(0xFF00_FF00), 255, 0);
+        s.place_below(mid, glass);
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        assert!(buf == reference(&s), "with a layer between");
+        s.remove(mid);
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        assert!(buf == reference(&s), "with the layer between gone");
     }
 }
 

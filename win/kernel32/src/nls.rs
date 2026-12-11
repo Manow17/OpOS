@@ -88,6 +88,24 @@ pub unsafe extern "system" fn GetCPInfo(cp: u32, info: *mut CpInfo) -> i32 {
     1
 }
 
+/// Whether `byte` begins a two-byte character in the ANSI code page: never,
+/// since the code pages OpOS has are single-byte (or UTF-8, which has no
+/// DBCS lead bytes). MinGW's start-up code for `WinMain` asks while it
+/// skips the program's name in the command line.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsDBCSLeadByte(_byte: u8) -> i32 {
+    0
+}
+
+/// [`IsDBCSLeadByte`] for code page `cp`.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsDBCSLeadByteEx(cp: u32, _byte: u8) -> i32 {
+    if !N::supported(resolve_cp(cp)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+    }
+    0
+}
+
 /// CPINFOEXW.
 #[repr(C)]
 pub struct CpInfoEx {

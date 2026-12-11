@@ -27,7 +27,7 @@
 //!   no bits it describes the bitmap (32 bpp as BI_BITFIELDS).
 
 use crate::dc::touched;
-use crate::draw::{Ink, brush_ink, target};
+use crate::draw::{Ink, Target, brush_ink, target};
 use crate::state::*;
 use crate::sys::{self, ERROR_INVALID_PARAMETER};
 use alloc::vec::Vec;
@@ -584,6 +584,12 @@ fn blit(
     let (sw, sh) = src.map_or((dw, dh), |(_, r)| (r.width(), r.height()));
     let conv_src = src.map(|(s, _)| s);
     let mut conv = conv_src.map(|s| Conv::new(s.bits.kind, s.pal, t.bits.kind, t.pal, text, bk, s.bk));
+    let plain = rop::table(rop3) == 0xCC && sw == dw && sh == dh && !flip.0 && !flip.1;
+    if fast(t, &area, dst_rect, src, plain && conv.as_ref().is_some_and(|c| c.same), rop3, ink) {
+        let b = area.bounds();
+        p.bounds = if p.bounds.is_empty() { b } else { p.bounds.union(&b) };
+        return;
+    }
     // A blit within one bitmap reads a copy of the source.
     let snapshot: Option<Vec<u32>> = match src {
         Some((s, r)) if s.bits.base == t.bits.base => {
@@ -611,7 +617,6 @@ fn blit(
         2 => Some(false), // WHITEONBLACK: OR
         _ => None,
     };
-    let plain = rop::table(rop3) == 0xCC && sw == dw && sh == dh && !flip.0 && !flip.1;
     for r in area.rects() {
         for y in r.top..r.bottom {
             let i = y - dst_rect.top;
@@ -658,6 +663,61 @@ fn blit(
     }
     let b = area.bounds();
     p.bounds = if p.bounds.is_empty() { b } else { p.bounds.union(&b) };
+}
+
+/// The fast ways of [`blit`], which does a pixel at a time: a plain copy
+/// (SRCCOPY, no stretching, no conversion: `copy`) between bitmaps of one
+/// byte-sized format, a row at a time; and a solid fill (PATCOPY with a
+/// solid brush, BLACKNESS, WHITENESS) of a 32 bpp bitmap. Rows are copied
+/// with SSE2 loops (`opos_gdi::rows`), which an emulator runs much faster
+/// than the DLL's byte-wise `memmove`. Returns false to leave the blit to
+/// the general loop: a copy within one bitmap through a clip of more than
+/// one rectangle (where one rectangle's writes could reach another's
+/// source) is one.
+fn fast(t: &Target, area: &Rgn, dst_rect: Rect, src: Option<(&Source, Rect)>, copy: bool, rop3: u32, ink: &Ink) -> bool {
+    let bits = &t.bits;
+    match src {
+        Some((s, sr)) if copy && s.bits.bpp == bits.bpp && bits.bpp >= 8 => {
+            let same = s.bits.base == bits.base;
+            if same && area.count() > 1 {
+                return false;
+            }
+            let px = (bits.bpp / 8) as usize;
+            let (dx, dy) = (sr.left - dst_rect.left, sr.top - dst_rect.top);
+            for r in area.rects() {
+                let n = r.width() as usize * px;
+                // Within one bitmap, rows moving down go bottom first.
+                let down = same && dy < 0;
+                for k in 0..r.height() {
+                    let y = if down { r.bottom - 1 - k } else { r.top + k };
+                    let d = bits.base.wrapping_offset((y + t.oy) as isize * bits.stride).wrapping_add((r.left + t.ox) as usize * px);
+                    let sp = s.bits.base.wrapping_offset((y + dy + s.oy) as isize * s.bits.stride).wrapping_add((r.left + dx + s.ox) as usize * px);
+                    // SAFETY: the rectangle is inside the clip, so inside
+                    // the target, and its source inside the clipped source
+                    // rectangle; `copy` copes with overlap.
+                    unsafe { opos_gdi::rows::copy(d, sp, n) };
+                }
+            }
+            true
+        }
+        None if bits.bpp == 32 => {
+            let v = match (rop::table(rop3), ink) {
+                (0xF0, Ink::Solid(v)) => *v,
+                (0x00, _) => 0,
+                (0xFF, _) => u32::MAX,
+                _ => return false,
+            };
+            for r in area.rects() {
+                for y in r.top..r.bottom {
+                    let d = bits.base.wrapping_offset((y + t.oy) as isize * bits.stride).wrapping_add((r.left + t.ox) as usize * 4);
+                    // SAFETY: inside the clip, so inside the target.
+                    unsafe { opos_gdi::rows::fill32(d as *mut u32, r.width() as usize, v) };
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Normalises a destination extent: (start, size, mirrored). StretchBlt's

@@ -6,7 +6,9 @@
 //!   (GetRegionData lists the same rectangles in the same order);
 //! * [`raster`]: which pixels lines, polygons and rectangles cover;
 //! * [`pixel`]: pixel formats of bitmaps and DIBs, colour conversion;
-//! * [`rop`]: the binary and ternary raster operations.
+//! * [`rop`]: the binary and ternary raster operations;
+//! * `rows`: SSE2 row copies and fills for gdi32's fast blits (not in
+//!   the kernel, which has no SSE).
 //!
 //! Everything is integer arithmetic (the kernel has no floating point).
 
@@ -20,5 +22,7 @@ pub mod pixel;
 pub mod raster;
 pub mod region;
 pub mod rop;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub mod rows;
 
 pub use region::{Rect, Rgn};

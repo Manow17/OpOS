@@ -1,0 +1,34 @@
+/* Resources of Order: its icon and its dialog, which is its main window. */
+#include <windows.h>
+#include "order.h"
+
+IDI_APP ICON "order.ico"
+
+IDD_ORDER DIALOGEX 0, 0, 250, 214
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Order"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "&Name:", -1, 10, 12, 44, 8
+    EDITTEXT        IDC_NAME, 58, 10, 182, 13, ES_AUTOHSCROLL
+    LTEXT           "&Quantity:", -1, 10, 30, 44, 8
+    EDITTEXT        IDC_QTY, 58, 28, 40, 13, ES_NUMBER
+    LTEXT           "(1 to 20)", -1, 104, 30, 60, 8
+    GROUPBOX        "Size", -1, 10, 48, 80, 60
+    AUTORADIOBUTTON "&Small", IDC_SMALL, 18, 60, 64, 10, WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "&Medium", IDC_MEDIUM, 18, 74, 64, 10
+    AUTORADIOBUTTON "&Large", IDC_LARGE, 18, 88, 64, 10
+    LTEXT           "&Toppings:", -1, 100, 48, 60, 8, WS_GROUP
+    LISTBOX         IDC_TOPPINGS, 100, 58, 140, 50, LBS_MULTIPLESEL | LBS_NOTIFY | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "&Delivery:", -1, 10, 118, 44, 8
+    COMBOBOX        IDC_DELIVERY, 58, 116, 90, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "&Gift wrap", IDC_GIFT, 158, 117, 80, 10
+    AUTOCHECKBOX    "Send a &receipt to:", IDC_RECEIPT, 10, 138, 80, 10
+    EDITTEXT        IDC_EMAIL, 92, 136, 148, 13, ES_AUTOHSCROLL | WS_DISABLED
+    LTEXT           "Total:", -1, 10, 162, 30, 8
+    LTEXT           "$0.00", IDC_TOTAL, 42, 162, 80, 8
+    PUSHBUTTON      "&Reset", IDC_RESET, 10, 190, 50, 14
+    DEFPUSHBUTTON   "Order", IDOK, 136, 190, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 190, 190, 50, 14
+END

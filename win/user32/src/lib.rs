@@ -17,6 +17,8 @@
 //! * [`dialog`]: dialog boxes, the dialog manager; [`msgbox`]: MessageBox.
 //! * [`menu`]: menus, the menu bar, popup menus, accelerators;
 //!   [`clipboard`]: the clipboard.
+//! * [`wsprintf`]: `wsprintfA`/`W` and `wvsprintfA`/`W` (the variadic
+//!   two are assembly trampolines below, exported by name in build.rs).
 //!
 //! A string table is kept in blocks of 16 strings: string `id` is number
 //! `id % 16` of RT_STRING resource `id / 16 + 1` (of the low 16 bits of
@@ -47,6 +49,7 @@ pub mod shell;
 pub mod sys;
 pub mod text;
 pub mod window;
+pub mod wsprintf;
 
 use opos_dllmem as _;
 use opos_dllrt as _;
@@ -220,3 +223,33 @@ pub unsafe extern "system" fn LoadStringA(module: usize, id: u32, buffer: *mut u
     unsafe { buffer.add(n).write(0) };
     n as i32
 }
+
+// `wsprintfA(buffer, format, ...)` and `wsprintfW`: the variadic register
+// arguments go to their home slots, which makes all the variadic arguments
+// consecutive on the stack, and `wvsprintf` gets a pointer to the first
+// (as msvcrt's printf does; see win/msvcrt/src/lib.rs).
+macro_rules! wsprintf_entry {
+    ($name:literal, $target:path) => {
+        core::arch::global_asm!(
+            ".text",
+            concat!(".globl ", $name),
+            concat!(".def ", $name, "; .scl 2; .type 32; .endef"),
+            concat!(".seh_proc ", $name),
+            concat!($name, ":"),
+            "mov [rsp + 24], r8",
+            "mov [rsp + 32], r9",
+            "sub rsp, 40",
+            ".seh_stackalloc 40",
+            ".seh_endprologue",
+            "lea r8, [rsp + 64]",
+            "call {target}",
+            "add rsp, 40",
+            "ret",
+            ".seh_endproc",
+            target = sym $target,
+        );
+    };
+}
+
+wsprintf_entry!("wsprintfA", wsprintf::wvsprintfA);
+wsprintf_entry!("wsprintfW", wsprintf::wvsprintfW);
