@@ -376,6 +376,15 @@ impl Canvas {
         // SAFETY: two valid DCs.
         unsafe { BitBlt(hdc, x, y, self.w, self.h, self.dc, 0, 0, SRCCOPY) };
     }
+
+    /// Copies the part `r` (left, top, right, bottom) of the canvas to the
+    /// same place in `hdc`.
+    pub fn blit_part(&self, hdc: usize, r: [i32; 4]) {
+        if r[2] > r[0] && r[3] > r[1] {
+            // SAFETY: two valid DCs.
+            unsafe { BitBlt(hdc, r[0], r[1], r[2] - r[0], r[3] - r[1], self.dc, r[0], r[1], SRCCOPY) };
+        }
+    }
 }
 
 impl Drop for Canvas {

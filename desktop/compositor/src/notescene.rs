@@ -21,7 +21,12 @@
 //!   last line (`notepad-edited`);
 //! * Alt+F4 asks whether to save the changes (`notepad-prompt`); Escape
 //!   (Cancel) keeps the window; Ctrl+S saves (the bytes are checked
-//!   again) and Alt+F4 closes it without asking;
+//!   again);
+//! * Format > Font opens comdlg32's Font dialog (`notepad-font`); two
+//!   Tabs, "16" and Enter choose 16 points (`notepad-font-chosen`);
+//! * File > Page Setup: there is no printer, and a box says so
+//!   (`notepad-pagesetup`); N answers No; Alt+F4 closes Notepad without
+//!   asking;
 //! * `opsh /c notepad PATH` (a console with no Terminal): opsh ends at
 //!   once, with 0, while Notepad shows the file; Alt+F4 closes it;
 //! * `opsh /c notepad NAME` of a file that is not there: Notepad asks
@@ -168,6 +173,28 @@ pub fn notepad_scene(d: &mut Display, program: &str) -> u32 {
     r.ctrl("s", false);
     r.shows(NOTES, "Save did not take the marker away");
     r.file_holds(&path, b"from Notepad.\r\nSecond line\r\nHello ", "Save did not write the edited text");
+
+    // Format > Font: the size box (two Tabs on) takes 16.
+    r.keys("key:alt:down key:o key:alt:up key:f", 6);
+    if r.shows("Font", "Format > Font did not open the Font dialog") {
+        shot("notepad-font");
+        r.keys("key:tab key:tab", 4);
+        r.type_text("16", true);
+        r.gone("Font", "the Font dialog did not close");
+        shot("notepad-font-chosen");
+    }
+
+    // File > Page Setup: no printer. The box's caption is Notepad's
+    // title, so it is told by the number of windows.
+    let before = r.win.count();
+    r.keys("key:alt:down key:f key:alt:up key:u", 6);
+    if r.until("Page Setup did not say that there is no printer", |s| s.win.count() > before) {
+        r.settle();
+        shot("notepad-pagesetup");
+        r.keys("type:n", 2);
+        r.until("the printer box did not close", |s| s.win.count() == before);
+        r.settle();
+    }
     r.close(NOTES);
 
     // opsh starts Notepad with a file and does not wait for it.

@@ -1000,32 +1000,66 @@ pub unsafe extern "system" fn lstrcpyA(d: *mut u8, s: *const u8) -> *mut u8 {
     d
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn lstrcpynW(d: *mut u16, s: *const u16, n: i32) -> *mut u16 {
+/// Whether the page holding `addr` can be read (committed, and neither
+/// PAGE_NOACCESS nor a guard page).
+fn page_readable(addr: usize) -> bool {
+    let mut m = crate::memory::MemoryBasicInformation::default();
+    let mut written = 0usize;
+    // SAFETY: a query into a local structure of its size.
+    let s = unsafe {
+        crate::nt::NtQueryVirtualMemory(usize::MAX, addr, 0, (&raw mut m).cast(), core::mem::size_of_val(&m), &mut written)
+    };
+    const MEM_COMMIT: u32 = 0x1000;
+    const PAGE_NOACCESS: u32 = 0x1;
+    const PAGE_GUARD: u32 = 0x100;
+    s >= 0 && m.state == MEM_COMMIT && m.protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.protect != 0
+}
+
+/// lstrcpyn's copy (measured on Windows 11 with a source that ends at an
+/// unreadable page): up to n units are copied one by one, the NUL with
+/// them when it comes; when n units were copied without one, the last is
+/// made the NUL. So the source is read as far as its n-th unit. Windows
+/// catches an access violation in the lstr* functions: the copy stops
+/// where the source could not be read, with what was copied left
+/// unterminated, and the answer is NULL. Here the page the source goes on
+/// into is checked at each page boundary (the first page is taken as
+/// readable, as the caller's pointer).
+unsafe fn copy_n<T: Copy + Default + PartialEq>(d: *mut T, s: *const T, n: i32) -> *mut T {
     if d.is_null() || s.is_null() || n <= 0 {
         return d;
     }
-    // SAFETY: at most n - 1 units and a NUL into the caller's buffer.
-    unsafe {
-        let k = len_z(s).min(n as usize - 1);
-        core::ptr::copy(s, d, k);
-        d.add(k).write(0);
+    let n = n as usize;
+    let size = core::mem::size_of::<T>();
+    for k in 0..n {
+        let at = s as usize + k * size;
+        if k > 0 && at % 4096 < size && !page_readable(at) {
+            return core::ptr::null_mut();
+        }
+        // SAFETY: the caller's source, read no further than n units and
+        // only on readable pages; the destination holds n units.
+        unsafe {
+            let c = s.add(k).read();
+            d.add(k).write(c);
+            if c == T::default() {
+                return d;
+            }
+        }
     }
+    // SAFETY: the destination holds n units.
+    unsafe { d.add(n - 1).write(T::default()) };
     d
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn lstrcpynW(d: *mut u16, s: *const u16, n: i32) -> *mut u16 {
+    // SAFETY: the caller's buffers.
+    unsafe { copy_n(d, s, n) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn lstrcpynA(d: *mut u8, s: *const u8, n: i32) -> *mut u8 {
-    if d.is_null() || s.is_null() || n <= 0 {
-        return d;
-    }
-    // SAFETY: as above.
-    unsafe {
-        let k = len_z(s).min(n as usize - 1);
-        core::ptr::copy(s, d, k);
-        d.add(k).write(0);
-    }
-    d
+    // SAFETY: the caller's buffers.
+    unsafe { copy_n(d, s, n) }
 }
 
 #[unsafe(no_mangle)]

@@ -61,9 +61,19 @@ unsafe extern "system" {
     pub fn DrawTextW(dc: usize, text: *const u16, len: i32, r: *mut Rect, format: u32) -> i32;
     pub fn GetSysColor(index: i32) -> u32;
     pub fn InvalidateRect(h: usize, r: *const Rect, erase: i32) -> i32;
-    pub fn GetWindow(h: usize, cmd: u32) -> usize;
     pub fn MessageBeep(kind: u32) -> i32;
     pub fn SendNotifyMessageW(h: usize, msg: u32, wp: usize, lp: isize) -> i32;
+    pub fn MapDialogRect(h: usize, r: *mut Rect) -> i32;
+    pub fn SetCapture(h: usize) -> usize;
+    pub fn ReleaseCapture() -> i32;
+    pub fn BeginPaint(h: usize, ps: *mut PaintStruct) -> usize;
+    pub fn EndPaint(h: usize, ps: *const PaintStruct) -> i32;
+    pub fn CallWindowProcW(proc_: usize, h: usize, msg: u32, wp: usize, lp: isize) -> isize;
+    pub fn DrawFocusRect(dc: usize, r: *const Rect) -> i32;
+    pub fn GetDC(h: usize) -> usize;
+    pub fn ReleaseDC(h: usize, dc: usize) -> i32;
+    pub fn GetWindow(h: usize, cmd: u32) -> usize;
+    pub fn SetDlgItemInt(h: usize, id: i32, v: u32, signed: i32) -> i32;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -80,6 +90,9 @@ unsafe extern "system" {
     pub fn Polygon(dc: usize, pts: *const [i32; 2], n: i32) -> i32;
     pub fn MoveToEx(dc: usize, x: i32, y: i32, old: *mut [i32; 2]) -> i32;
     pub fn LineTo(dc: usize, x: i32, y: i32) -> i32;
+    pub fn SetDIBitsToDevice(
+        dc: usize, x: i32, y: i32, w: u32, h: u32, sx: i32, sy: i32, start: u32, lines: u32, bits: *const u8, bmi: *const u8, usage: u32,
+    ) -> i32;
 }
 
 #[repr(C)]
@@ -89,6 +102,35 @@ pub struct Rect {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+/// PAINTSTRUCT.
+#[repr(C)]
+#[derive(Default)]
+pub struct PaintStruct {
+    pub dc: usize,
+    pub erase: i32,
+    pub paint: Rect,
+    pub restore: i32,
+    pub inc_update: i32,
+    pub reserved: [u8; 32],
+}
+
+/// BITMAPINFOHEADER.
+#[repr(C)]
+#[derive(Default)]
+pub struct BitmapInfoHeader {
+    pub size: u32,
+    pub width: i32,
+    pub height: i32,
+    pub planes: u16,
+    pub bit_count: u16,
+    pub compression: u32,
+    pub size_image: u32,
+    pub x_ppm: i32,
+    pub y_ppm: i32,
+    pub clr_used: u32,
+    pub clr_important: u32,
 }
 
 /// WIN32_FIND_DATAW (its FILETIMEs are pairs of DWORDs: 4-aligned, so
@@ -150,6 +192,18 @@ pub const WM_MEASUREITEM: u32 = 0x002C;
 pub const WM_CHARTOITEM: u32 = 0x002F;
 pub const WM_VKEYTOITEM: u32 = 0x002E;
 pub const WM_USER: u32 = 0x0400;
+pub const WM_PAINT: u32 = 0x000F;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_KILLFOCUS: u32 = 0x0008;
+pub const WM_GETDLGCODE: u32 = 0x0087;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
+pub const MK_LBUTTON: usize = 0x1;
+pub const DLGC_WANTARROWS: isize = 0x1;
 pub const WM_NEXTDLGCTL: u32 = 0x0028;
 pub const DM_SETDEFID: u32 = 0x0401;
 pub const EM_SETSEL: u32 = 0x00B1;
@@ -160,12 +214,14 @@ pub const BM_GETCHECK: u32 = 0x00F0;
 pub const LB_ADDSTRING: u32 = 0x0180;
 pub const LB_RESETCONTENT: u32 = 0x0184;
 pub const LB_SETCURSEL: u32 = 0x0186;
+pub const LB_GETSEL: u32 = 0x0187;
 pub const LB_GETCURSEL: u32 = 0x0188;
 pub const LB_GETCOUNT: u32 = 0x018B;
 pub const LB_SETTOPINDEX: u32 = 0x0197;
 pub const LB_GETITEMDATA: u32 = 0x0199;
 pub const LB_SETITEMDATA: u32 = 0x019A;
 pub const LB_SETCARETINDEX: u32 = 0x019E;
+pub const LB_GETCARETINDEX: u32 = 0x019F;
 pub const CB_ADDSTRING: u32 = 0x0143;
 pub const CB_GETCURSEL: u32 = 0x0147;
 pub const CB_GETITEMDATA: u32 = 0x0150;

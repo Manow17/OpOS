@@ -30,7 +30,8 @@
 //! (`input-start`, `input-moved`, `input-sized`, `input-typed`), the text
 //! scene (`text`), the controls scene (`controls`, `controls-dropped`),
 //! the menus and dialogs scene (`menus`, `menus-system`, `dialog`,
-//! `msgbox-info`, `msgbox-question`, `msgbox-error`),
+//! `msgbox-info`, `msgbox-question`, `msgbox-error`, `comdlg-color`,
+//! `comdlg-font`, `comdlg-open-several`, `comdlg-print`),
 //! the theme scene (`theme`, `theme-hover`, `theme-pressed`,
 //! `theme-maximized`) and the shell scene (`shell`, `shell-launcher`,
 //! `shell-launched`, `shell-snap-preview`, `shell-snap-left`,
@@ -1110,14 +1111,27 @@ fn until_set(d: &mut Display, s: &mut Scene, win: &mut Windows, e: usize, proc_:
 }
 
 /// The menus and dialogs scenes, in order.
-const DIALOG_SCENES: [&str; 6] = ["menus", "menus-system", "dialog", "msgbox-info", "msgbox-question", "msgbox-error"];
+const DIALOG_SCENES: [&str; 10] = [
+    "menus",
+    "menus-system",
+    "dialog",
+    "msgbox-info",
+    "msgbox-question",
+    "msgbox-error",
+    "comdlg-color",
+    "comdlg-font",
+    "comdlg-open-several",
+    "comdlg-print",
+];
 
 /// The menus and dialogs scenes: a Windows program's window (`program`, a
 /// command line; desktop/tests/programs/windlg.c) with its menu bar's
 /// File menu and the Recent submenu open (`menus`), its system menu open
 /// (`menus-system`), a dialog from a resource template (`dialog`) and
 /// three message boxes (`msgbox-info`, `msgbox-question`,
-/// `msgbox-error`). The program sets `OpGuiDlgReady<n>` when state n is
+/// `msgbox-error`), and comdlg32's Color, Font and Open (several files
+/// chosen) dialogs and PrintDlg's box with no printer (`comdlg-color`,
+/// `comdlg-font`, `comdlg-open-several`, `comdlg-print`). The program sets `OpGuiDlgReady<n>` when state n is
 /// drawn, closes it at `OpGuiDlgNext<n>`, and ends after the last.
 pub fn dialogs_scene(d: &mut Display, program: &str) -> u32 {
     let (w, h) = (d.width(), d.height());

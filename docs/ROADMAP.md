@@ -971,12 +971,19 @@ fail the suite.
       snapshots of very wide buffers). *Exit:* the GUI test selects text
       in the Terminal, pastes it into Notepad and saves it (the file read
       back); the console C programs extended where Windows refuses.
-    - *d. The common dialogs.* Several files at once
+    - *d. The common dialogs (built).* Several files at once
       (OFN_ALLOWMULTISELECT, in both styles' result formats), ChooseFont,
       ChooseColor, PrintDlg and PageSetupDlg (with no printers, answered
       as Windows answers then); Notepad's font through ChooseFont and its
       Page Setup; the comdlg32 findings and `lstrcpyn`. *Exit:* C programs
-      compared with Windows; screenshots of each dialog.
+      compared with Windows; screenshots of each dialog. *Done:*
+      `cdlgfile.c` (several files, the error orders, GetFileTitle),
+      `cdlgfont.c`, `cdlgcolor.c`, `cdlgprint.c` (Windows with its print
+      spooler stopped), `cdlgfind.c` and `lstrcpyn.c` match Windows; the
+      GUI test shows the Color, Font, several-files Open and no-printer
+      dialogs (`comdlg-color`, `comdlg-font`, `comdlg-open-several`,
+      `comdlg-print`) and Notepad's Font and Page Setup
+      (`notepad-font`, `notepad-font-chosen`, `notepad-pagesetup`).
     - *e. Files and the kernel's findings.* `CopyFile(Ex)` (attributes
       and times copied, the progress routine, cancelling,
       COPY_FILE_FAIL_IF_EXISTS), `MoveFileEx` with MOVEFILE_COPY_ALLOWED,

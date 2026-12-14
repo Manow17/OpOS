@@ -2989,9 +2989,10 @@ Where opsh deliberately differs from cmd.exe:
 
 **comdlg32.dll** (`win/comdlg32`, no_std Rust over kernel32, user32 and
 gdi32, base 0x7FFA_C000_0000) has GetOpenFileName, GetSaveFileName,
-GetFileTitle, FindText and ReplaceText (ANSI and Unicode) and
+GetFileTitle, FindText and ReplaceText, and since Phase 6's piece 10d
+ChooseFont, ChooseColor, PrintDlg and PageSetupDlg (ANSI and Unicode) and
 CommDlgExtendedError. Every dialog is an in-memory DLGTEMPLATE run by
-user32's dialog manager (`DialogBoxIndirectParam` for the file dialogs,
+user32's dialog manager (`DialogBoxIndirectParam` for the modal ones,
 `CreateDialogIndirectParam` for the modeless Find and Replace), in "MS
 Shell Dlg" at 8 points, with the control ids of Windows's `dlgs.h`, so
 that hooks and programs that drive the dialogs by id work.
@@ -3037,12 +3038,63 @@ that hooks and programs that drive the dialogs by id work.
   visibility, state, text and rectangle for several flag combinations
   and checks the flags and texts the owner gets with FINDMSGSTRING, and
   the errors.
+* **Several files at once** (piece 10d): with OFN_ALLOWMULTISELECT the
+  list takes an extended selection and the name box shows the names
+  chosen (separated by spaces in the old style, each in quotes in the
+  Explorer style); names typed are split the same way. The result is
+  the old style's (the folder, a space and the names separated by
+  spaces, one NUL; nFileOffset the first name) or the Explorer style's
+  (the folder, NUL, each name, NUL, and a second NUL), each name checked
+  with OFN_FILEMUSTEXIST; a buffer too small gets the size needed in
+  its first two bytes. One name gives the single-file result (with a
+  second NUL in the Explorer style). The old style is compared with
+  Windows in `cdlgfile.c`; its hook also gets LBSELCHSTRING
+  (CD_LBSELADD, CD_LBSELSUB) as the documentation says (not compared).
+* **The Font dialog** (`font.rs`) is Windows's control for control
+  (`cdlgfont.c` compares its controls' classes, ids, styles and
+  rectangles, every list after each step, and the results, with OpOS's
+  three fonts loaded privately on Windows): the faces from
+  EnumFontFamiliesEx, each face's own styles and then those Windows
+  simulates ("Oblique", "Bold", "Bold Oblique"), the sizes (with
+  CF_LIMITSIZE's range), the effects and the sixteen colours, the
+  scripts, the sample (painted over the Sample group in the chosen
+  font). OK checks the size ("Size must be a number.", "Size must be
+  between 8 and 12 points.") and returns the LOGFONT (lfItalic 255,
+  OUT_STROKE_PRECIS, CLIP_STROKE_PRECIS, DRAFT_QUALITY, the face's pitch
+  and family), iPointSize, nFontType (SIMULATED_FONTTYPE for a simulated
+  style) and CF_NOFACESEL, CF_NOSTYLESEL or CF_NOSIZESEL for what is
+  not chosen. The quirks are Windows's: a face of one style starts with
+  that style alone; a face chosen in the list takes the style asked
+  for; without CF_INITTOLOGFONTSTRUCT the starting LOGFONT is written
+  to the caller at once.
+* **The Color dialog** (`color.rs`): the 48 basic colours (Windows's,
+  measured cell by cell), 16 custom ones (Add to Custom Colors fills
+  them column by column and writes lpCustColors at once), and fully
+  open the spectrum (hue across, saturation down, drawn once into a DIB)
+  with its cross, the luminosity bar with its arrow, and the Hue, Sat,
+  Lum, Red, Green and Blue boxes. HLS and RGB convert by Microsoft's
+  published method (HLSMAX 240), which `cdlgcolor.c` shows Windows
+  uses: every number typed, clicked or out of range gives the same
+  boxes on both. COLOROKSTRING lets the hook refuse OK; SETRGBSTRING
+  sets the colour.
+* **PrintDlg and PageSetupDlg** (`print.rs`): OpOS has no printers yet,
+  so they answer as Windows does with none installed (measured with the
+  host's print spooler stopped, `cdlgprint.c`): the structure's checks
+  (PDERR_INITFAILURE for pages or margins that do not fit,
+  PDERR_RETDEFFAILURE), then a message box offering to install a
+  printer (its caption the owner's text or "Printing Error"; No is the
+  only answer OpOS can act on), then the hook and template checks, and
+  PDERR_NODEFAULTPRN. Nothing in the structure changes.
 * **kernel32** gained GetLogicalDrives, GetLogicalDriveStrings and
   GetDriveType (a drive is there when its root can be opened).
-* Not built: several files at once, the old style's own templates
-  (OFN_ENABLETEMPLATE without OFN_EXPLORER uses OpOS's dialog), the
-  places bar, sizing the dialog, shortcuts, network paths, ChooseFont,
-  ChooseColor, PrintDlg and PageSetupDlg.
+  `lstrcpyn` reads as far as Windows does (up to n units, the last made
+  the NUL) and, like Windows, answers NULL when the source cannot be
+  read, leaving what was copied unterminated (`lstrcpyn.c` puts the
+  source against a guard page).
+* Not built: the old style's own templates (OFN_ENABLETEMPLATE without
+  OFN_EXPLORER uses OpOS's dialog), the places bar, sizing the dialog,
+  shortcuts, network paths, Windows 11's "Show more fonts" link,
+  printers.
 
 **Notepad** (`notepad.exe`, `desktop/notepad`, no_std Rust on
 `desktop/winapp`, whose new `dlg` module writes dialog templates in
@@ -3053,15 +3105,18 @@ column, the zoom, the line endings and the encoding. The title is the
 file's name, after a `*` while there are unsaved changes (EM_GETMODIFY,
 looked at after every message), and " - Notepad".
 
-* **Menus.** File: New, New Window, Open, Save, Save As, Exit. Edit:
+* **Menus.** File: New, New Window, Open, Save, Save As, Page Setup and
+  Print (PageSetupDlg and PrintDlg, which say there is no printer),
+  Exit. Edit:
   Undo, Cut, Copy, Paste, Delete (the control's own messages), Find,
   Find Next, Find Previous, Replace (FindText and ReplaceText, modeless:
   the message loop gives the open one its keys with IsDialogMessage
   before the accelerators), Go To (its own dialog; a line past the last
   is refused with a message box), Select All, Time/Date (F5). Format:
   Word Wrap (the control is made again without ES_AUTOHSCROLL and
-  WS_HSCROLL, keeping the text, selection and modified flag), Font (Op
-  Mono, Consolas's stand-in, the default, or Op Sans). View: Zoom (10 %
+  WS_HSCROLL, keeping the text, selection and modified flag), Font
+  (ChooseFont with CF_INITTOLOGFONTSTRUCT: face, style and size; Op
+  Mono, Consolas's stand-in, at 11 points to begin with). View: Zoom (10 %
   to 500 %), Status Bar. WM_INITMENUPOPUP grays what cannot be done now;
   an accelerator of a grayed item does nothing, as on Windows.
 * **Unsaved changes.** New, Open, Exit and closing the window ask first

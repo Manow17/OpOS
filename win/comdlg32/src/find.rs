@@ -24,9 +24,12 @@
 //!   always set); lpstrFindWhat and lpstrReplaceWith get the boxes' text
 //!   then too. Cancel and the close button send FR_DIALOGTERM (the three
 //!   cleared) and the dialog goes.
-//! * Errors: lStructSize not sizeof(FINDREPLACE): CDERR_STRUCTSIZE;
+//!   A button never clears FR_DIALOGTERM: a FINDREPLACE used again after
+//!   its dialog was closed reports it with every button.
+//! * Errors, in this order: lStructSize not sizeof(FINDREPLACE):
+//!   CDERR_STRUCTSIZE; hwndOwner not a window: CDERR_DIALOGFAILURE;
 //!   lpstrFindWhat NULL or wFindWhatLen 0: FRERR_BUFFERLENGTHZERO;
-//!   hwndOwner not a window: CDERR_DIALOGFAILURE. ReplaceText takes a
+//!   FR_ENABLEHOOK without a hook: CDERR_NOHOOK. ReplaceText takes a
 //!   wReplaceWithLen of 0.
 //!
 //! A hook (FR_ENABLEHOOK) is asked about every message first, as the
@@ -170,17 +173,17 @@ fn make(fr: *mut FindReplace, replace: bool, ansi: bool) -> usize {
         crate::set_error(crate::file::CDERR_STRUCTSIZE);
         return 0;
     }
+    // SAFETY: a plain call.
+    if unsafe { IsWindow(f.owner) } == 0 {
+        crate::set_error(crate::file::CDERR_DIALOGFAILURE);
+        return 0;
+    }
     if f.find_what == 0 || f.find_len == 0 {
         crate::set_error(FRERR_BUFFERLENGTHZERO);
         return 0;
     }
     if f.flags & FR_ENABLEHOOK != 0 && f.hook == 0 {
         crate::set_error(crate::file::CDERR_NOHOOK);
-        return 0;
-    }
-    // SAFETY: a plain call.
-    if unsafe { IsWindow(f.owner) } == 0 {
-        crate::set_error(crate::file::CDERR_DIALOGFAILURE);
         return 0;
     }
     let what = text_at(f.find_what, ansi);
@@ -270,7 +273,9 @@ fn press(h: usize, what: u32) {
     let Some(s) = state(h) else { return };
     // SAFETY: the caller's structure.
     let f = unsafe { &mut *s.fr };
-    let mut flags = f.flags & !(FR_FINDNEXT | FR_REPLACE | FR_REPLACEALL | FR_DIALOGTERM);
+    // FR_DIALOGTERM stays set once it was (a FINDREPLACE used again after
+    // its dialog closed keeps it, as on Windows).
+    let mut flags = f.flags & !(FR_FINDNEXT | FR_REPLACE | FR_REPLACEALL);
     if what != FR_DIALOGTERM {
         flags &= !(FR_WHOLEWORD | FR_MATCHCASE | FR_DOWN);
         // SAFETY: plain calls.

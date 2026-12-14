@@ -3,9 +3,10 @@
    8, whose dialog units both systems compute the same), the focus, what
    the owner gets with FINDMSGSTRING for each button (flags and texts),
    Find Next enabled by the text, Cancel and WM_CLOSE (FR_DIALOGTERM),
-   the hide and disable flags, a hook, a hook that destroys the dialog in
+   FR_DIALOGTERM kept when the FINDREPLACE is used again, the hide and
+   disable flags, a hook, a hook that destroys the dialog in
    WM_INITDIALOG (FindText returns NULL with no error, and the heap stays
-   whole), the ANSI calls and the errors.
+   whole), the ANSI calls and the errors and their order.
    Buttons are pressed with WM_COMMAND, as a click sends it. */
 // libs: user32 comdlg32
 #define _CRT_SECURE_NO_WARNINGS
@@ -147,6 +148,10 @@ int main(void)
     click(IDOK);
     click(IDCANCEL);
     printf(" after Cancel: window %d flags %08lx\n", IsWindow(dlg), fr.Flags);
+    dlg = FindTextW(&fr);
+    printf("FindText again with the same FINDREPLACE (FR_DIALOGTERM still set) -> %d\n", dlg != NULL);
+    click(IDOK);
+    click(IDCANCEL);
 
     reset(FR_MATCHCASE | FR_HIDEWHOLEWORD, L"");
     dlg = ReplaceTextW(&fr);
@@ -232,6 +237,39 @@ int main(void)
     bad.lpstrFindWhat = NULL;
     r = ReplaceTextW(&bad);
     printf("lpstrFindWhat NULL -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
+    /* The order of the checks: the owner comes right after the size. */
+    bad = fr;
+    bad.hwndOwner = (HWND)0x1234;
+    bad.wFindWhatLen = 0;
+    r = FindTextW(&bad);
+    printf("a bad owner and wFindWhatLen 0 -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
+    bad = fr;
+    bad.hwndOwner = (HWND)0x1234;
+    bad.Flags |= FR_ENABLEHOOK;
+    bad.lpfnHook = NULL;
+    r = FindTextW(&bad);
+    printf("a bad owner and FR_ENABLEHOOK without a hook -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
+    bad = fr;
+    bad.hwndOwner = (HWND)0x1234;
+    bad.lpstrFindWhat = NULL;
+    r = FindTextW(&bad);
+    printf("a bad owner and lpstrFindWhat NULL -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
+    bad = fr;
+    bad.wFindWhatLen = 0;
+    bad.Flags |= FR_ENABLEHOOK;
+    bad.lpfnHook = NULL;
+    r = FindTextW(&bad);
+    printf("wFindWhatLen 0 and FR_ENABLEHOOK without a hook -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
+    bad = fr;
+    bad.lStructSize = 10;
+    bad.wFindWhatLen = 0;
+    r = FindTextW(&bad);
+    printf("lStructSize 10 and wFindWhatLen 0 -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
+    bad = fr;
+    bad.Flags |= FR_ENABLEHOOK;
+    bad.lpfnHook = NULL;
+    r = FindTextW(&bad);
+    printf("FR_ENABLEHOOK without a hook -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
     bad = fr;
     bad.wReplaceWithLen = 0;
     r = ReplaceTextW(&bad);

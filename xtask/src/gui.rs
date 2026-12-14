@@ -62,8 +62,11 @@
 //!   menu bar's File menu open from the keyboard with the Recent submenu
 //!   open from it (`menus`), its system menu (`menus-system`), a dialog
 //!   from a resource template with the focus in an edit control
-//!   (`dialog`), and three message boxes (`msgbox-info`,
-//!   `msgbox-question`, `msgbox-error`).
+//!   (`dialog`), three message boxes (`msgbox-info`,
+//!   `msgbox-question`, `msgbox-error`), and comdlg32's Color dialog
+//!   fully open (`comdlg-color`), Font dialog (`comdlg-font`), Open
+//!   dialog with several files chosen (`comdlg-open-several`) and the box
+//!   PrintDlg shows with no printer (`comdlg-print`).
 //! * The Terminal scenes (after the shell's) open the Terminal from the
 //!   launcher and type commands into opsh: a pipe through a seventh
 //!   program (`desktop/tests/programs/termtest.c`, put on the disk as
@@ -85,7 +88,8 @@
 //!   dialog into tmtest.exe's directory (the compositor checks the
 //!   file's bytes), open the file again through Open, find a word through
 //!   Find, cut and paste, see the question before unsaved changes are
-//!   lost, save; then start Notepad through `opsh /c notepad PATH`, which
+//!   lost, save, choose a font through ChooseFont, see that Page Setup
+//!   has no printer; then start Notepad through `opsh /c notepad PATH`, which
 //!   must not wait for it, and for a missing file (Notepad offers to make
 //!   it).
 //! * The real programs' scenes (after the File Manager's, Image Viewer's
@@ -439,7 +443,18 @@ const SHELL_SCENES: &[&str] = &[
 /// The Terminal scene's screenshots (after the shell's).
 const TERMINAL_SCENES: &[&str] = &["terminal-start", "terminal-files", "terminal-colors", "terminal-scrolled"];
 /// The menus and dialogs scenes, in order.
-const DIALOG_SCENES: &[&str] = &["menus", "menus-system", "dialog", "msgbox-info", "msgbox-question", "msgbox-error"];
+const DIALOG_SCENES: &[&str] = &[
+    "menus",
+    "menus-system",
+    "dialog",
+    "msgbox-info",
+    "msgbox-question",
+    "msgbox-error",
+    "comdlg-color",
+    "comdlg-font",
+    "comdlg-open-several",
+    "comdlg-print",
+];
 
 /// The Task Manager and Settings scene's screenshots (after the
 /// Terminal's).
@@ -457,6 +472,9 @@ const APP_SCENES: &[&str] = &[
     "notepad-find",
     "notepad-edited",
     "notepad-prompt",
+    "notepad-font",
+    "notepad-font-chosen",
+    "notepad-pagesetup",
     "notepad-create",
 ];
 

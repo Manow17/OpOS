@@ -15,7 +15,16 @@
    boxes with Windows's captions and buttons), the current directory
    after OK, and the errors before a dialog shows. Not printed: the
    dialog's own controls and look (OpOS's dialog is its own), the
-   current directory after Cancel (Windows leaves it in capitals). */
+   current directory after Cancel (Windows leaves it in capitals).
+
+   Several files (OFN_ALLOWMULTISELECT, the old style's results): names
+   typed with spaces between them or chosen in the list (lst1 takes an
+   extended selection; edt1 shows them), the buffer as written (each NUL
+   shown as |, the buffer filled with # first, so one NUL and two can be
+   told apart), the offsets, a buffer too small, a missing file. The
+   current directory after them is not printed (Windows sets it from the
+   folder's short name, in capitals); names with spaces are not used (the
+   old style gives their short names, which OpOS's disks do not have). */
 // libs: user32 comdlg32
 #define _CRT_SECURE_NO_WARNINGS
 #define UNICODE
@@ -24,6 +33,7 @@
 #include <dlgs.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 static wchar_t cwd[MAX_PATH];
 static size_t cwdlen;
@@ -127,6 +137,21 @@ static void CALLBACK tick(HWND h, UINT m, UINT_PTR id, DWORD t)
         CheckDlgButton(dlg, chx1, BST_CHECKED);
         return;
     }
+    if (s[0] == 'L') {
+        HWND l = GetDlgItem(dlg, lst1);
+        for (const wchar_t *q = s + 1; *q; q += wcslen(q) + 1)
+            SendMessageW(l, LB_SETSEL, TRUE, SendMessageW(l, LB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)q));
+        SendMessageW(dlg, WM_COMMAND, MAKEWPARAM(lst1, LBN_SELCHANGE), (LPARAM)l);
+        wchar_t t[200];
+        GetDlgItemTextW(dlg, edt1, t, 200);
+        printf("  chosen in the list, edt1 '%ls'\n", t);
+        return;
+    }
+    if (s[0] == 'O') {
+        printf("  press OK\n");
+        PostMessageW(dlg, WM_COMMAND, MAKEWPARAM(IDOK, BN_CLICKED), (LPARAM)GetDlgItem(dlg, IDOK));
+        return;
+    }
     if (s[0] == '^') {
         reject = 1;
         return;
@@ -150,7 +175,20 @@ static void dump(OPENFILENAMEW *o)
         printf(" title '%s' filter %lu flags %08lx\n", a->lpstrFileTitle ? a->lpstrFileTitle : "(none)", a->nFilterIndex, a->Flags);
         return;
     }
-    if (o->lpstrFile && o->nMaxFile < 40) {
+    if (o->Flags & OFN_ALLOWMULTISELECT && o->lpstrFile && o->nMaxFile >= cwdlen + 20) {
+        const wchar_t *p = o->lpstrFile;
+        printf("    files '");
+        if (!_wcsnicmp(p, cwd, cwdlen)) {
+            printf("<cwd>");
+            p += cwdlen;
+        }
+        for (int i = 0; p + i < o->lpstrFile + o->nMaxFile; i++) {
+            printf("%lc", p[i] ? p[i] : '|');
+            if (p[i] == '#' || (!p[i] && i > 0 && !p[i - 1]))
+                break;
+        }
+        printf("'");
+    } else if (o->lpstrFile && o->nMaxFile < cwdlen + 20) {
         printf("    first word c+%d", (int)(*(WORD *)o->lpstrFile - cwdlen));
     } else {
         printf("    file '");
@@ -205,6 +243,10 @@ static void run(const char *what, int save, DWORD flags, const wchar_t *filter, 
     o.lpstrFilter = filter;
     o.nFilterIndex = index;
     o.lpstrDefExt = defext;
+    if (flags & OFN_ALLOWMULTISELECT) {
+        wmemset(file, L'#', MAX_PATH);
+        file[MAX_PATH - 1] = 0;
+    }
     wcscpy(file, init ? init : L"");
     o.lpstrFile = file;
     o.nMaxFile = maxfile ? maxfile : MAX_PATH;
@@ -223,6 +265,12 @@ static void run(const char *what, int save, DWORD flags, const wchar_t *filter, 
     BOOL r = save ? GetSaveFileNameW(&o) : GetOpenFileNameW(&o);
     DWORD e = CommDlgExtendedError();
     printf("  -> %d error %#lx\n", r, e);
+    if (flags & OFN_ALLOWMULTISELECT) {
+        if (r || e)
+            dump(&o);
+        SetCurrentDirectoryW(cwd);
+        return;
+    }
     dump(&o);
     if (r) {
         wchar_t cur[MAX_PATH];
@@ -301,6 +349,26 @@ int main(void)
     run("open: OFN_NOCHANGEDIR", 0, OFN_NOCHANGEDIR, flt, 1, NULL, NULL, dir, 0, S(L"sub\\c.txt"));
     run("save: OFN_NOCHANGEDIR", 1, OFN_NOCHANGEDIR, flt, 1, NULL, NULL, dir, 0, S(L"sub\\c.txt"));
 
+    /* Several files (the old style). */
+    {
+        HANDLE f = CreateFileW(L"cd\\c.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CloseHandle(f);
+    }
+    DWORD M = OFN_ALLOWMULTISELECT;
+    run("several: typed a.txt b.log", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"a.txt b.log"));
+    run("several: typed a.txt alone", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"a.txt"));
+    run("several: typed in quotes (not valid in the old style)", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"\"a.txt\" \"b.log\"", L"!1"));
+    run("several: a.txt and c.txt chosen in the list", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"La.txt\0c.txt\0", L"O"));
+    run("several: a.txt alone chosen in the list", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"La.txt\0", L"O"));
+    run("several: zz.txt not there, must exist", 0, M | OFN_FILEMUSTEXIST, flt, 3, NULL, NULL, dir, 0, S(L"a.txt zz.txt", L"!1"));
+    run("several: sub\\c.txt a.txt, kept as typed", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"sub\\c.txt a.txt"));
+    run("several: lpstrFile of the current directory's length and 10", 0, M, flt, 3, NULL, NULL, dir, (int)cwdlen + 10, S(L"a.txt b.log"));
+    run("several: a.txt twice", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"a.txt a.txt"));
+    run("several: *.txt, then two chosen in the list", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"*.txt", L"La.txt\0c.txt\0", L"O"));
+    run("several: save", 1, M, flt, 3, NULL, NULL, dir, 0, S(L"a.txt b.log"));
+    run("several: read-only checked", 0, M, flt, 3, NULL, NULL, dir, 0, S(L"#", L"a.txt b.log"));
+    run("several: new names, OFN_HIDEREADONLY", 0, M | OFN_HIDEREADONLY, flt, 3, NULL, NULL, dir, 0, S(L"new1.txt new2.txt"));
+
     /* The ANSI calls. */
     {
         static char af[MAX_PATH], at[MAX_PATH];
@@ -363,6 +431,32 @@ int main(void)
         o.nMaxFile = 0;
         r = GetOpenFileNameW(&o);
         printf("nMaxFile 0 -> %d error %#lx\n", r, CommDlgExtendedError());
+        /* The order of the checks: nMaxFile before the hook and the
+           template; the hook before the template. */
+        o.lpstrFile = NULL;
+        o.nMaxFile = 0;
+        r = GetOpenFileNameW(&o);
+        printf("lpstrFile NULL and nMaxFile 0 -> %d error %#lx\n", r, CommDlgExtendedError());
+        o.lpstrFile = file;
+        o.Flags = OFN_ENABLEHOOK;
+        o.lpfnHook = NULL;
+        r = GetOpenFileNameW(&o);
+        printf("nMaxFile 0 and OFN_ENABLEHOOK without a hook -> %d error %#lx\n", r, CommDlgExtendedError());
+        o.Flags = OFN_ENABLETEMPLATE;
+        r = GetOpenFileNameW(&o);
+        printf("nMaxFile 0 and OFN_ENABLETEMPLATE without a template -> %d error %#lx\n", r, CommDlgExtendedError());
+        o.nMaxFile = MAX_PATH;
+        o.Flags = OFN_ENABLETEMPLATEHANDLE | OFN_ENABLEHOOK;
+        o.lpfnHook = hook;
+        o.hInstance = NULL;
+        r = GetOpenFileNameW(&o);
+        printf("OFN_ENABLETEMPLATEHANDLE with hInstance NULL -> %d error %#lx\n", r, CommDlgExtendedError());
+        o.Flags = OFN_ENABLETEMPLATEHANDLE | OFN_ENABLEHOOK;
+        o.lpfnHook = NULL;
+        r = GetOpenFileNameW(&o);
+        printf("OFN_ENABLETEMPLATEHANDLE with hInstance NULL and no hook -> %d error %#lx\n", r, CommDlgExtendedError());
+        o.Flags = OFN_ENABLEHOOK | OFN_DONTADDTORECENT;
+        o.lpfnHook = hook;
         o.lStructSize = OPENFILENAME_SIZE_VERSION_400W;
         o.nMaxFile = MAX_PATH;
         o.lpstrInitialDir = dir;
@@ -383,6 +477,15 @@ int main(void)
         printf(", too small %d", r);
         r = GetFileTitleW(L"abc", t, 64);
         printf(", %d '%ls'\n", r, t);
+        const wchar_t *names[] = {L"C:\\nosuchdir\\", L"C:\\nosuchdir\\a*b", L"a/b", L"C:\\nosuchdir\\a<b.txt", L"nosuchdir\\.", L"nosuchdir\\x\\\\", L""};
+        for (int i = 0; i < 7; i++) {
+            wmemset(t, L'#', 63);
+            t[63] = 0;
+            r = GetFileTitleW(names[i], t, 64);
+            printf("GetFileTitle('%ls'): %d '%.12ls'\n", names[i], r, t);
+        }
+        r = GetFileTitleW(L"C:\\x\\abc.txt", NULL, 0);
+        printf("GetFileTitle into NULL: %d\n", r);
         char ta[64];
         r = GetFileTitleA("x\\y.z", ta, 64);
         printf("GetFileTitleA: %d '%s'\n", r, ta);

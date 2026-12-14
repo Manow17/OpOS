@@ -18,14 +18,15 @@
 //! old style; where the documentation says the newer styles differ, OpOS
 //! follows the documentation for them (`legacy` below):
 //!
-//! * Errors before the dialog shows: lStructSize neither
+//! * Errors before the dialog shows, in this order: lStructSize neither
 //!   sizeof(OPENFILENAME) (152) nor OPENFILENAME_SIZE_VERSION_400 (136):
-//!   CDERR_STRUCTSIZE; OFN_ENABLEHOOK without a hook: CDERR_NOHOOK;
+//!   CDERR_STRUCTSIZE; nMaxFile 0 (lpstrFile NULL too):
+//!   CDERR_INITIALIZATION; OFN_ENABLEHOOK without a hook: CDERR_NOHOOK;
+//!   OFN_ENABLETEMPLATEHANDLE with hInstance NULL: CDERR_LOCKRESFAILURE;
 //!   OFN_ENABLETEMPLATE whose template is not found:
-//!   CDERR_FINDRESFAILURE; nMaxFile 0: CDERR_INITIALIZATION; a starting
-//!   lpstrFile with a character no file name may hold:
-//!   FNERR_INVALIDFILENAME (nothing else changed). lpstrFile NULL is
-//!   allowed (nothing is written to it).
+//!   CDERR_FINDRESFAILURE; a starting lpstrFile with a character no file
+//!   name may hold: FNERR_INVALIDFILENAME (nothing else changed).
+//!   lpstrFile NULL with a size is allowed (nothing is written to it).
 //! * What is typed (OK, or Enter in the name box): `/` is `\`; a name
 //!   with `*` or `?` becomes the list's pattern (its folder part is gone
 //!   to first); a folder is gone into; `..` goes up; otherwise it is the
@@ -69,8 +70,21 @@
 //!   nFileExtension 0; the starting folder is lpstrInitialDir even when
 //!   lpstrFile names another (the other styles go to lpstrFile's folder).
 //!
-//! Not built: several files at once (OFN_ALLOWMULTISELECT gives one, with
-//! the list's double NUL), the old style's own templates
+//! * Several files (OFN_ALLOWMULTISELECT): the list takes an extended
+//!   selection, whose files go into the name box (the old style:
+//!   separated by spaces; the Explorer style: in quotes when there are
+//!   several). What is typed is split the same way; one name is taken as
+//!   above. Several are written as `write_multi` says: measured in the old
+//!   style (the folder with its backslash, a space before each name, one
+//!   NUL; no title, nFileExtension 0, OFN_READONLY not reported; names
+//!   kept as typed, `sub\c.txt` and repeats too; OFN_FILEMUSTEXIST checks
+//!   each), the Explorer style's as documented (the folder, each name
+//!   after a NUL, two NULs). One file is a whole path, with one NUL in the
+//!   old style and two in the Explorer style. Windows's old style gives
+//!   names with spaces in their short (8.3) form; OpOS's disks have no
+//!   short names, so such a name is returned as it is.
+//!
+//! Not built: the old style's own templates
 //! (OFN_ENABLETEMPLATE without OFN_EXPLORER: OpOS's dialog is used), the
 //! places bar, sizing, shortcuts, network paths, share violations.
 
@@ -106,6 +120,7 @@ pub const CDERR_STRUCTSIZE: u32 = 0x1;
 pub const CDERR_INITIALIZATION: u32 = 0x2;
 pub const CDERR_FINDRESFAILURE: u32 = 0x6;
 pub const CDERR_LOADRESFAILURE: u32 = 0x7;
+pub const CDERR_LOCKRESFAILURE: u32 = 0x8;
 pub const CDERR_NOHOOK: u32 = 0xB;
 pub const CDERR_DIALOGFAILURE: u32 = 0xFFFF;
 pub const FNERR_INVALIDFILENAME: u32 = 0x3002;
@@ -201,6 +216,11 @@ struct Dlg {
     ansi: bool,
     save: bool,
     legacy: bool,
+    /// OFN_ALLOWMULTISELECT: the list takes several files.
+    multi: bool,
+    /// How many files the list had selected (the old style's LBSELCHSTRING
+    /// tells whether one was added or taken away).
+    selected: usize,
     flags: u32,
     hook: Option<DlgProc>,
     /// The Explorer style's hook dialog (a child of this one).
@@ -493,6 +513,10 @@ fn run(ofn: *mut Ofn, save: bool, ansi: bool) -> i32 {
         crate::set_error(CDERR_STRUCTSIZE);
         return 0;
     }
+    if o.max_file == 0 {
+        crate::set_error(CDERR_INITIALIZATION);
+        return 0;
+    }
     if o.flags & OFN_ENABLEHOOK != 0 && o.hook == 0 {
         crate::set_error(CDERR_NOHOOK);
         return 0;
@@ -502,7 +526,7 @@ fn run(ofn: *mut Ofn, save: bool, ansi: bool) -> i32 {
     if o.flags & OFN_ENABLETEMPLATEHANDLE != 0 {
         child_tpl = o.instance;
         if child_tpl == 0 {
-            crate::set_error(CDERR_LOADRESFAILURE);
+            crate::set_error(CDERR_LOCKRESFAILURE);
             return 0;
         }
     } else if o.flags & OFN_ENABLETEMPLATE != 0 {
@@ -521,10 +545,6 @@ fn run(ofn: *mut Ofn, save: bool, ansi: bool) -> i32 {
             return 0;
         }
         child_tpl = p as usize;
-    }
-    if o.file != 0 && o.max_file == 0 {
-        crate::set_error(CDERR_INITIALIZATION);
-        return 0;
     }
     let start = if o.file != 0 { text_at(o.file, ansi) } else { Vec::new() };
     if o.flags & OFN_NOVALIDATE == 0 && invalid(&start) {
@@ -555,6 +575,8 @@ fn run(ofn: *mut Ofn, save: bool, ansi: bool) -> i32 {
         ansi,
         save,
         legacy,
+        multi: o.flags & OFN_ALLOWMULTISELECT != 0,
+        selected: 0,
         flags: o.flags,
         hook: if o.flags & OFN_ENABLEHOOK != 0 {
             // SAFETY: the caller's hook procedure (LPOFNHOOKPROC has the
@@ -634,7 +656,13 @@ fn template(caption: &[u16], save: bool, flags: u32) -> Vec<u32> {
         tpl::LISTBOX,
         LST1 as u16,
         &[],
-        tab | tpl::WS_VSCROLL | tpl::WS_BORDER | tpl::LBS_NOTIFY | tpl::LBS_OWNERDRAWFIXED | tpl::LBS_HASSTRINGS | tpl::LBS_NOINTEGRALHEIGHT,
+        tab | tpl::WS_VSCROLL
+            | tpl::WS_BORDER
+            | tpl::LBS_NOTIFY
+            | tpl::LBS_OWNERDRAWFIXED
+            | tpl::LBS_HASSTRINGS
+            | tpl::LBS_NOINTEGRALHEIGHT
+            | if flags & OFN_ALLOWMULTISELECT != 0 { tpl::LBS_EXTENDEDSEL } else { 0 },
         0,
         7,
         26,
@@ -952,6 +980,10 @@ fn command(h: usize, id: i32, code: u32) {
         }
         (LST1, LBN_SELCHANGE) => {
             let Some(d) = state(h) else { return };
+            if d.multi {
+                multi_selchange(h);
+                return;
+            }
             // SAFETY: plain calls.
             let sel = unsafe { SendDlgItemMessageW(h, LST1, LB_GETCURSEL, 0, 0) };
             if sel < 0 {
@@ -1065,8 +1097,12 @@ fn ok(h: usize) {
         let Some(d) = state(h) else { return };
         // SAFETY: plain calls.
         let (focus, list) = unsafe { (GetFocus(), GetDlgItem(h, LST1)) };
-        // SAFETY: as above.
-        let sel = unsafe { SendDlgItemMessageW(h, LST1, LB_GETCURSEL, 0, 0) };
+        // SAFETY: as above (in a list of several, the caret's item, if it
+        // is selected).
+        let sel = unsafe {
+            let c = SendDlgItemMessageW(h, LST1, LB_GETCURSEL, 0, 0);
+            if d.multi && c >= 0 && SendDlgItemMessageW(h, LST1, LB_GETSEL, c as usize, 0) <= 0 { -1 } else { c }
+        };
         if sel >= 0 && (focus == list || typed.is_empty()) {
             // SAFETY: as above.
             let i = unsafe { SendDlgItemMessageW(h, LST1, LB_GETITEMDATA, sel as usize, 0) } as usize;
@@ -1081,6 +1117,17 @@ fn ok(h: usize) {
         return;
     }
     let Some(d) = state(h) else { return };
+    let mut typed = typed;
+    if d.multi {
+        let names = split_names(&typed, d.legacy);
+        if names.len() > 1 {
+            multi_ok(h, names);
+            return;
+        }
+        if let Some(one) = names.into_iter().next() {
+            typed = one;
+        }
+    }
     let flags = d.flags;
     let legacy = d.legacy;
     if flags & OFN_NOVALIDATE == 0 && invalid(&typed) {
@@ -1234,7 +1281,9 @@ fn write_results(d: &mut Dlg, h: usize, path: &[u16]) -> bool {
         }
     }
     // The path.
-    let multi = o.flags & OFN_ALLOWMULTISELECT != 0;
+    // In a dialog of several files one file is still a whole path, ended
+    // by two NULs in the Explorer style and by one in the old (measured).
+    let multi = o.flags & OFN_ALLOWMULTISELECT != 0 && !d.legacy;
     let need = len_u + 1 + usize::from(multi);
     if o.file == 0 {
         return false;
@@ -1253,6 +1302,187 @@ fn write_results(d: &mut Dlg, h: usize, path: &[u16]) -> bool {
     }
     put(o.file, path, o.max_file as usize, ansi, multi);
     false
+}
+
+/// The names typed in a dialog of several files: the old style's are
+/// separated by spaces; the Explorer style's are in quotes (`"a.txt"
+/// "b.txt"`), and text with no quote is one name, spaces and all.
+fn split_names(t: &[u16], legacy: bool) -> Vec<Vec<u16>> {
+    let q = u16::from(b'"');
+    if legacy {
+        return t.split(|c| *c == 32).filter(|s| !s.is_empty()).map(|s| s.to_vec()).collect();
+    }
+    if !t.contains(&q) {
+        return vec![t.to_vec()];
+    }
+    t.split(|c| *c == q).enumerate().filter(|(i, s)| i % 2 == 1 && !s.is_empty()).map(|(_, s)| s.to_vec()).collect()
+}
+
+/// The list's selection changed in a dialog of several files: the name
+/// box gets the selected files (the old style: separated by spaces; the
+/// Explorer style: one name alone, several each in quotes); the old
+/// style's hook gets LBSELCHSTRING with CD_LBSELADD, CD_LBSELSUB or
+/// CD_LBSELNOITEMS, the Explorer style's CDN_SELCHANGE.
+fn multi_selchange(h: usize) {
+    let Some(d) = state(h) else { return };
+    // SAFETY: a plain call.
+    let l = unsafe { GetDlgItem(h, LST1) };
+    // SAFETY: plain calls on our list.
+    let n = unsafe { SendMessageW(l, LB_GETCOUNT, 0, 0) }.max(0) as usize;
+    let mut names: Vec<Vec<u16>> = Vec::new();
+    for k in 0..n {
+        // SAFETY: as above.
+        if unsafe { SendMessageW(l, LB_GETSEL, k, 0) } > 0 {
+            // SAFETY: as above.
+            let i = unsafe { SendMessageW(l, LB_GETITEMDATA, k, 0) } as usize;
+            if let Some(e) = d.entries.get(i).filter(|e| !e.dir) {
+                names.push(e.name.clone());
+            }
+        }
+    }
+    let mut text: Vec<u16> = Vec::new();
+    if d.legacy || names.len() == 1 {
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                text.push(32);
+            }
+            text.extend_from_slice(name);
+        }
+    } else {
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                text.push(32);
+            }
+            text.push(u16::from(b'"'));
+            text.extend_from_slice(name);
+            text.push(u16::from(b'"'));
+        }
+    }
+    if !names.is_empty() {
+        let s = z(&text);
+        // SAFETY: NUL-terminated text.
+        unsafe { SetDlgItemTextW(h, EDT1, s.as_ptr()) };
+    }
+    let before = d.selected;
+    d.selected = names.len();
+    let (legacy, lbselch, ofn_hook) = (d.legacy, d.lbselch, d.hook.is_some());
+    if legacy && ofn_hook {
+        // SAFETY: a plain call.
+        let caret = unsafe { SendMessageW(l, LB_GETCARETINDEX, 0, 0) };
+        let code: isize = if names.is_empty() {
+            -1 // CD_LBSELNOITEMS
+        } else if names.len() >= before {
+            2 // CD_LBSELADD
+        } else {
+            1 // CD_LBSELSUB
+        };
+        if let Some(d) = state(h) {
+            call_hook(d, h, lbselch, LST1 as usize, (caret & 0xFFFF) | (code << 16));
+        }
+    } else {
+        notify(h, CDN_SELCHANGE);
+    }
+}
+
+/// OK with several names: each must be a name a file may have, and be
+/// there with OFN_FILEMUSTEXIST; then the folder and the names are
+/// written (as `write_multi` says), the hook is asked, and the dialog
+/// ends.
+fn multi_ok(h: usize, names: Vec<Vec<u16>>) {
+    let Some(d) = state(h) else { return };
+    let flags = d.flags;
+    let folder = d.folder.clone();
+    for n in &names {
+        if flags & OFN_NOVALIDATE == 0 && invalid(n) {
+            message(h, &format!("{}\nThe file name is not valid.", lossy(n)), None, MB_OK | MB_ICONEXCLAMATION);
+            return;
+        }
+        if flags & OFN_FILEMUSTEXIST != 0 {
+            let (p, _) = resolve(&folder, n);
+            if !exists(&p) {
+                message(h, &format!("{}\nFile not found.\nCheck the file name and try again.", lossy(n)), None, MB_OK | MB_ICONEXCLAMATION);
+                return;
+            }
+        }
+    }
+    let Some(d) = state(h) else { return };
+    let too_small = write_multi(d, h, &names);
+    let refused = if d.legacy {
+        if d.hook.is_some() {
+            let (msg, ofn) = (d.fileok, d.ofn as isize);
+            call_hook(d, h, msg, 0, ofn) != 0
+        } else {
+            false
+        }
+    } else {
+        notify(h, CDN_FILEOK) != 0
+    };
+    if refused {
+        return;
+    }
+    if too_small {
+        crate::set_error(FNERR_BUFFERTOOSMALL);
+        finish(h, 2);
+        return;
+    }
+    finish(h, 1);
+}
+
+/// Writes several files (measured in the old style; the Explorer style as
+/// documented): the old style writes the folder with its backslash, then
+/// each name after a space, and one NUL (`C:\dir\ a.txt b.txt`); the
+/// Explorer style the folder, each name after a NUL, and two NULs at the
+/// end (`C:\dir`, `a.txt`, `b.txt`). nFileOffset is where the first name
+/// starts, nFileExtension 0; the file title is not written. A buffer too
+/// small gets the size needed in its first WORD (both offsets 0); whether
+/// it was.
+fn write_multi(d: &mut Dlg, h: usize, names: &[Vec<u16>]) -> bool {
+    let ansi = d.ansi;
+    // SAFETY: the caller's structure.
+    let o = unsafe { &mut *d.ofn };
+    let mut out: Vec<u16> = d.folder.clone();
+    let first;
+    if d.legacy {
+        if out.last() != Some(&BS) {
+            out.push(BS);
+        }
+        for n in names {
+            out.push(32);
+            out.extend_from_slice(n);
+        }
+        first = d.folder.len() + usize::from(d.folder.last() != Some(&BS)) + 1;
+    } else {
+        first = out.len() + 1;
+        for n in names {
+            out.push(0);
+            out.extend_from_slice(n);
+        }
+        out.push(0);
+    }
+    // The whole thing and the offset of the first name, in the caller's
+    // units (bytes for the ANSI calls).
+    let (len_u, first_u) = if ansi { (to_ansi(&out).len(), to_ansi(&out[..first]).len()) } else { (out.len(), first) };
+    o.filter_index = filter_index(d, h);
+    o.file_offset = first_u as u16;
+    o.file_extension = 0;
+    if o.file == 0 {
+        return false;
+    }
+    if len_u + 1 > o.max_file as usize {
+        o.file_offset = 0;
+        let n = (len_u + 1) as u16;
+        // SAFETY: the caller's buffer holds at least one character.
+        unsafe { (o.file as *mut u8).cast::<[u8; 2]>().write_unaligned(n.to_le_bytes()) };
+        return true;
+    }
+    put(o.file, &out, o.max_file as usize, ansi, false);
+    false
+}
+
+/// Writes `s` and a NUL to the caller's buffer of `max` characters (bytes
+/// for the ANSI calls), cut to fit.
+pub fn put_text(p: usize, s: &[u16], max: usize, ansi: bool) {
+    put(p, s, max, ansi, false);
 }
 
 /// Writes `s` and a NUL (two with `double`) to the caller's buffer of
@@ -1509,11 +1739,29 @@ pub extern "system" fn GetSaveFileNameA(ofn: *mut Ofn) -> i32 {
     run(ofn, true, true)
 }
 
-/// GetFileTitle: the name after the last `\`, `/` or `:`; 0, or the size
-/// needed (with the NUL) when `len` is too small.
+/// GetFileTitle (measured on Windows 11 with names that are not there):
+/// the last component after a `\` or `:`, a trailing `\` or `\.`
+/// dropped first (`C:\x\` gives `x`); `/` is no separator, and the
+/// characters are not checked (`a*b`, `a<b.txt`). 0, or the size needed
+/// (with the NUL) when `len` is too small or the buffer NULL; -10 for an
+/// empty name, -6 for one ending in two backslashes. (For a file that is there, Windows gives the shell's
+/// display name, without the extension when Explorer hides extensions;
+/// for a drive, its label: OpOS gives the name.)
 fn file_title(name: &[u16], out: usize, len: u16, ansi: bool) -> i16 {
-    let i = name.iter().rposition(|c| *c == BS || *c == u16::from(b'/') || *c == COLON).map_or(0, |i| i + 1);
-    let t = &name[i..];
+    let mut n = name;
+    if n.len() > 1 && n.last() == Some(&BS) {
+        n = &n[..n.len() - 1];
+        if n.last() == Some(&BS) {
+            return -6;
+        }
+    } else if n.len() > 2 && n.ends_with(&[BS, DOT]) {
+        n = &n[..n.len() - 2];
+    }
+    let i = n.iter().rposition(|c| *c == BS || *c == COLON).map_or(0, |i| i + 1);
+    let t = &n[i..];
+    if t.is_empty() {
+        return -10;
+    }
     let need = if ansi { to_ansi(t).len() + 1 } else { t.len() + 1 };
     if (len as usize) < need || out == 0 {
         return need as i16;

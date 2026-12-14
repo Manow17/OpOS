@@ -38,6 +38,7 @@ pub const LBS_NOTIFY: u32 = 0x1;
 pub const LBS_OWNERDRAWFIXED: u32 = 0x10;
 pub const LBS_HASSTRINGS: u32 = 0x40;
 pub const LBS_NOINTEGRALHEIGHT: u32 = 0x100;
+pub const LBS_EXTENDEDSEL: u32 = 0x800;
 pub const CBS_DROPDOWNLIST: u32 = 0x3;
 pub const CBS_OWNERDRAWFIXED: u32 = 0x10;
 pub const CBS_HASSTRINGS: u32 = 0x200;

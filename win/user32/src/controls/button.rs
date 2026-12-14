@@ -627,6 +627,19 @@ fn paint(h: usize, hdc: usize, action: u32) {
         }
     }
     let _ = action;
+    if kind(style) == BS_GROUPBOX {
+        // A group box leaves its inside alone, as Windows's does (what
+        // the parent paints there stays: ChooseFont's sample is painted
+        // inside its Sample group): only the bands holding the frame and
+        // the title are copied.
+        let band = opos_winabi::theme::BUTTON_RADIUS as i32 + 1;
+        let top = draw::metrics(font).height.max(band);
+        c.blit_part(hdc, [0, 0, w, top + band]);
+        c.blit_part(hdc, [0, ht - band, w, ht]);
+        c.blit_part(hdc, [0, 0, band, ht]);
+        c.blit_part(hdc, [w - band, 0, w, ht]);
+        return;
+    }
     c.blit(hdc, 0, 0);
 }
 

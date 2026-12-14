@@ -43,6 +43,210 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn FindTextW(fr: *mut FindReplace) -> usize;
     pub fn ReplaceTextW(fr: *mut FindReplace) -> usize;
+    fn ChooseFontW(cf: *mut ChooseFont) -> i32;
+    fn PageSetupDlgW(p: *mut PageSetup) -> i32;
+    fn PrintDlgW(p: *mut PrintDlg) -> i32;
+}
+
+#[link(name = "gdi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    pub fn CreateFontIndirectW(lf: *const LogFont) -> usize;
+}
+
+/// LOGFONTW.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LogFont {
+    pub height: i32,
+    pub width: i32,
+    pub escapement: i32,
+    pub orientation: i32,
+    pub weight: i32,
+    pub italic: u8,
+    pub underline: u8,
+    pub strikeout: u8,
+    pub charset: u8,
+    pub out_precision: u8,
+    pub clip_precision: u8,
+    pub quality: u8,
+    pub pitch_and_family: u8,
+    pub face: [u16; 32],
+}
+
+impl LogFont {
+    /// `face` at `height` (a LOGFONT's lfHeight), regular.
+    pub fn new(face: &str, height: i32) -> LogFont {
+        let mut f = [0u16; 32];
+        for (d, c) in f.iter_mut().zip(face.encode_utf16().take(31)) {
+            *d = c;
+        }
+        LogFont {
+            height,
+            width: 0,
+            escapement: 0,
+            orientation: 0,
+            weight: 400,
+            italic: 0,
+            underline: 0,
+            strikeout: 0,
+            charset: 1, // DEFAULT_CHARSET
+            out_precision: 0,
+            clip_precision: 0,
+            quality: 0,
+            pitch_and_family: 0,
+            face: f,
+        }
+    }
+}
+
+/// CHOOSEFONTW.
+#[repr(C)]
+struct ChooseFont {
+    size: u32,
+    owner: usize,
+    dc: usize,
+    log_font: *mut LogFont,
+    point_size: i32,
+    flags: u32,
+    colors: u32,
+    cust_data: isize,
+    hook: usize,
+    template_name: usize,
+    instance: usize,
+    style: usize,
+    font_type: u16,
+    missing: u16,
+    size_min: i32,
+    size_max: i32,
+}
+
+const CF_SCREENFONTS: u32 = 0x1;
+const CF_INITTOLOGFONTSTRUCT: u32 = 0x40;
+const CF_NOVERTFONTS: u32 = 0x100_0000;
+
+/// Format > Font: comdlg32's Font dialog, starting from `lf`; the font
+/// chosen, or None.
+pub fn choose_font(owner: usize, lf: &LogFont) -> Option<LogFont> {
+    let mut l = *lf;
+    let mut c = ChooseFont {
+        size: size_of::<ChooseFont>() as u32,
+        owner,
+        dc: 0,
+        log_font: &mut l,
+        point_size: 0,
+        flags: CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOVERTFONTS,
+        colors: 0,
+        cust_data: 0,
+        hook: 0,
+        template_name: 0,
+        instance: 0,
+        style: 0,
+        font_type: 0,
+        missing: 0,
+        size_min: 0,
+        size_max: 0,
+    };
+    // SAFETY: a CHOOSEFONTW and its LOGFONT, which outlive the call.
+    (unsafe { ChooseFontW(&mut c) } != 0).then_some(l)
+}
+
+/// PAGESETUPDLGW.
+#[repr(C)]
+struct PageSetup {
+    size: u32,
+    owner: usize,
+    dev_mode: usize,
+    dev_names: usize,
+    flags: u32,
+    paper: [i32; 2],
+    min_margin: [i32; 4],
+    margin: [i32; 4],
+    instance: usize,
+    cust_data: isize,
+    setup_hook: usize,
+    paint_hook: usize,
+    template_name: usize,
+    template: usize,
+}
+
+/// PRINTDLGW.
+#[repr(C)]
+struct PrintDlg {
+    size: u32,
+    owner: usize,
+    dev_mode: usize,
+    dev_names: usize,
+    dc: usize,
+    flags: u32,
+    from_page: u16,
+    to_page: u16,
+    min_page: u16,
+    max_page: u16,
+    copies: u16,
+    instance: usize,
+    cust_data: isize,
+    print_hook: usize,
+    setup_hook: usize,
+    print_template_name: usize,
+    setup_template_name: usize,
+    print_template: usize,
+    setup_template: usize,
+}
+
+/// File > Page Setup: comdlg32's dialog, margins of 20 mm. With no
+/// printer (OpOS has none yet) it says so and nothing is set.
+pub fn page_setup(owner: usize) {
+    const PSD_MARGINS: u32 = 0x2;
+    const PSD_INHUNDREDTHSOFMILLIMETERS: u32 = 0x8;
+    let mut p = PageSetup {
+        size: size_of::<PageSetup>() as u32,
+        owner,
+        dev_mode: 0,
+        dev_names: 0,
+        flags: PSD_MARGINS | PSD_INHUNDREDTHSOFMILLIMETERS,
+        paper: [0; 2],
+        min_margin: [0; 4],
+        margin: [2000; 4],
+        instance: 0,
+        cust_data: 0,
+        setup_hook: 0,
+        paint_hook: 0,
+        template_name: 0,
+        template: 0,
+    };
+    // SAFETY: a PAGESETUPDLGW.
+    unsafe { PageSetupDlgW(&mut p) };
+}
+
+/// File > Print: comdlg32's dialog. With no printer it says so, and
+/// nothing is printed.
+pub fn print(owner: usize) {
+    const PD_NOSELECTION: u32 = 0x4;
+    const PD_NOPAGENUMS: u32 = 0x8;
+    let mut p = PrintDlg {
+        size: size_of::<PrintDlg>() as u32,
+        owner,
+        dev_mode: 0,
+        dev_names: 0,
+        dc: 0,
+        flags: PD_NOSELECTION | PD_NOPAGENUMS,
+        from_page: 0,
+        to_page: 0,
+        min_page: 0,
+        max_page: 0,
+        copies: 1,
+        instance: 0,
+        cust_data: 0,
+        print_hook: 0,
+        setup_hook: 0,
+        print_template_name: 0,
+        setup_template_name: 0,
+        print_template: 0,
+        setup_template: 0,
+    };
+    // SAFETY: a PRINTDLGW. (Printing would follow, to the printer
+    // chosen; OpOS has none.)
+    unsafe { PrintDlgW(&mut p) };
 }
 
 /// ACCEL.

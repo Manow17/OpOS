@@ -98,6 +98,7 @@ pub unsafe extern "system" fn VirtualProtect(addr: usize, size: usize, protect: 
 
 /// MEMORY_BASIC_INFORMATION.
 #[repr(C)]
+#[derive(Default)]
 pub struct MemoryBasicInformation {
     pub base: usize,
     pub allocation_base: usize,

@@ -7,16 +7,18 @@
 //!
 //! * File: New, New Window, Open, Save, Save As (comdlg32's dialogs; Save
 //!   As adds an Encoding box below the dialog's own controls, a hook
-//!   template in the Explorer style), Exit. New, Open, Exit and closing
-//!   the window ask first when there are unsaved changes: Save, Don't
-//!   Save or Cancel.
+//!   template in the Explorer style), Page Setup and Print (comdlg32's
+//!   PageSetupDlg and PrintDlg: OpOS has no printers yet, and they say
+//!   so as Windows does), Exit. New, Open, Exit and closing the window
+//!   ask first when there are unsaved changes: Save, Don't Save or
+//!   Cancel.
 //! * Edit: Undo, Cut, Copy, Paste and Delete (the control's own), Find,
 //!   Find Next, Find Previous and Replace (comdlg32's FindText and
 //!   ReplaceText, modeless: the message loop gives them their keys),
 //!   Go To, Select All, Time/Date.
 //! * Format: Word Wrap (the control made again, with or without
-//!   ES_AUTOHSCROLL), the font: Op Mono (Consolas's stand-in, the default)
-//!   or Op Sans.
+//!   ES_AUTOHSCROLL), Font (comdlg32's ChooseFont: the face, style and
+//!   size; Op Mono, Consolas's stand-in, at 11 points to begin with).
 //! * View: Zoom In, Zoom Out, Restore Default Zoom (10% to 500%), Status
 //!   Bar.
 //!
@@ -73,8 +75,9 @@ const ID_EDIT: usize = 15;
 const STATUS_H: i32 = 24;
 /// The client area of a new window.
 const CLIENT: (i32, i32) = (760, 500);
-/// The font's character height at 100% (Consolas at 11 points).
-const FONT_PX: u32 = 15;
+/// The font Notepad starts with: Op Mono (Consolas's stand-in) at 11
+/// points, 15 pixels at 96 dots an inch.
+const FONT_PX: i32 = 15;
 
 const CMD_NEW: u16 = 0x101;
 const CMD_NEW_WINDOW: u16 = 0x102;
@@ -82,6 +85,8 @@ const CMD_OPEN: u16 = 0x103;
 const CMD_SAVE: u16 = 0x104;
 const CMD_SAVE_AS: u16 = 0x105;
 const CMD_EXIT: u16 = 0x106;
+const CMD_PAGE_SETUP: u16 = 0x107;
+const CMD_PRINT: u16 = 0x108;
 const CMD_UNDO: u16 = 0x110;
 const CMD_CUT: u16 = 0x111;
 const CMD_COPY: u16 = 0x112;
@@ -95,8 +100,7 @@ const CMD_GOTO: u16 = 0x119;
 const CMD_SELECT_ALL: u16 = 0x11A;
 const CMD_TIME_DATE: u16 = 0x11B;
 const CMD_WRAP: u16 = 0x120;
-const CMD_FONT_MONO: u16 = 0x121;
-const CMD_FONT_SANS: u16 = 0x122;
+const CMD_FONT: u16 = 0x121;
 const CMD_ZOOM_IN: u16 = 0x130;
 const CMD_ZOOM_OUT: u16 = 0x131;
 const CMD_ZOOM_RESET: u16 = 0x132;
@@ -140,7 +144,6 @@ const CF_UNICODETEXT: u32 = 13;
 const FVIRTKEY: u8 = 0x1;
 const FSHIFT: u8 = 0x4;
 const FCONTROL: u8 = 0x8;
-const FIXED_PITCH_MODERN: u32 = 0x31;
 
 // The status bar's colours (0xRRGGBB), as Task Manager's headings.
 const TEXT: u32 = 0x1B1F26;
@@ -183,7 +186,8 @@ struct Notepad {
     encoding: Encoding,
     eol: Eol,
     wrap: bool,
-    mono: bool,
+    /// The font chosen (its height at 100%).
+    lf: sys::LogFont,
     zoom: u32,
     /// The unsaved-changes marker the title shows.
     modified: bool,
@@ -212,7 +216,8 @@ fn run() -> u32 {
     FIND_MSG.store(unsafe { sys::RegisterWindowMessageW(name.as_ptr()) }, Ordering::Relaxed);
     let menu = menus();
     let accel = accelerators();
-    let font = make_font(true, 100);
+    let lf = sys::LogFont::new("Op Mono", -FONT_PX);
+    let font = make_font(&lf, 100);
     let main = create_main(menu);
     if main == 0 {
         say!("notepad: cannot create its window");
@@ -250,7 +255,7 @@ fn run() -> u32 {
         encoding: Encoding::Utf8,
         eol: Eol::Crlf,
         wrap: false,
-        mono: true,
+        lf,
         zoom: 100,
         modified: false,
         folder: None,
@@ -310,13 +315,13 @@ fn make_edit(main: usize, wrap: bool, font: usize) -> usize {
     e
 }
 
-/// The font (`mono`: Op Mono, else Op Sans) at `zoom` percent.
-fn make_font(mono: bool, zoom: u32) -> usize {
-    let px = ((FONT_PX * zoom + 50) / 100).max(4) as i32;
-    let face = wide(if mono { "Consolas" } else { "Segoe UI" });
-    let pitch = if mono { FIXED_PITCH_MODERN } else { 0 };
-    // SAFETY: a terminated face name.
-    let f = unsafe { CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, pitch, face.as_ptr()) };
+/// The font `lf` at `zoom` percent.
+fn make_font(lf: &sys::LogFont, zoom: u32) -> usize {
+    let mut l = *lf;
+    let px = ((lf.height.unsigned_abs() * zoom + 50) / 100).max(4) as i32;
+    l.height = if lf.height > 0 { px } else { -px };
+    // SAFETY: a LOGFONT.
+    let f = unsafe { sys::CreateFontIndirectW(&l) };
     if f == 0 { gdi::gui_font() } else { f }
 }
 
@@ -352,6 +357,9 @@ fn menus() -> usize {
         (CMD_SAVE, "&Save\tCtrl+S"),
         (CMD_SAVE_AS, "Save &As...\tCtrl+Shift+S"),
         (0, ""),
+        (CMD_PAGE_SETUP, "Page Set&up..."),
+        (CMD_PRINT, "&Print...\tCtrl+P"),
+        (0, ""),
         (CMD_EXIT, "E&xit"),
     ]);
     let edit = popup(&[
@@ -371,9 +379,7 @@ fn menus() -> usize {
         (CMD_SELECT_ALL, "Select &All\tCtrl+A"),
         (CMD_TIME_DATE, "Time/&Date\tF5"),
     ]);
-    let fonts = popup(&[(CMD_FONT_MONO, "Op &Mono"), (CMD_FONT_SANS, "Op &Sans")]);
-    let format = popup(&[(CMD_WRAP, "&Word Wrap")]);
-    add_popup(format, fonts, "&Font");
+    let format = popup(&[(CMD_WRAP, "&Word Wrap"), (CMD_FONT, "&Font...")]);
     let zoom = popup(&[(CMD_ZOOM_IN, "Zoom &In\tCtrl+Plus"), (CMD_ZOOM_OUT, "Zoom &Out\tCtrl+Minus"), (CMD_ZOOM_RESET, "&Restore Default Zoom\tCtrl+0")]);
     let view = popup(&[]);
     add_popup(view, zoom, "&Zoom");
@@ -400,6 +406,7 @@ fn accelerators() -> usize {
         a(ctrl, u16::from(b'O'), CMD_OPEN),
         a(ctrl, u16::from(b'S'), CMD_SAVE),
         a(ctrl | FSHIFT, u16::from(b'S'), CMD_SAVE_AS),
+        a(ctrl, u16::from(b'P'), CMD_PRINT),
         a(ctrl, u16::from(b'F'), CMD_FIND),
         a(FVIRTKEY, 0x72, CMD_FIND_NEXT),          // F3
         a(FVIRTKEY | FSHIFT, 0x72, CMD_FIND_PREV), // Shift+F3
@@ -629,6 +636,8 @@ impl Notepad {
             CMD_SAVE_AS => {
                 self.save_as();
             }
+            CMD_PAGE_SETUP => sys::page_setup(self.main),
+            CMD_PRINT => sys::print(self.main),
             CMD_EXIT => {
                 // SAFETY: our window.
                 unsafe { PostMessageW(self.main, WM_CLOSE, 0, 0) };
@@ -677,9 +686,11 @@ impl Notepad {
                 send(e, EM_REPLACESEL, 1, t.as_ptr() as isize);
             }
             CMD_WRAP => self.set_wrap(!self.wrap),
-            CMD_FONT_MONO | CMD_FONT_SANS => {
-                self.mono = id == CMD_FONT_MONO;
-                self.new_font();
+            CMD_FONT => {
+                if let Some(lf) = sys::choose_font(self.main, &self.lf) {
+                    self.lf = lf;
+                    self.new_font();
+                }
             }
             CMD_ZOOM_IN | CMD_ZOOM_OUT | CMD_ZOOM_RESET => {
                 self.zoom = match id {
@@ -728,8 +739,6 @@ impl Notepad {
         };
         check(CMD_WRAP, self.wrap);
         check(CMD_STATUS, SHOW_STATUS.load(Ordering::Relaxed));
-        check(CMD_FONT_MONO, self.mono);
-        check(CMD_FONT_SANS, !self.mono);
     }
 
     fn set_text(&mut self, t: &[u16]) {
@@ -928,7 +937,7 @@ impl Notepad {
     }
 
     fn new_font(&mut self) {
-        let f = make_font(self.mono, self.zoom);
+        let f = make_font(&self.lf, self.zoom);
         send(self.edit(), WM_SETFONT, f, 1);
         if self.font != gdi::gui_font() {
             // SAFETY: our font, no longer selected.

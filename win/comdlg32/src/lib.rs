@@ -1,5 +1,4 @@
-//! OpOS's comdlg32.dll: the common dialogs a text editor and a file
-//! viewer need.
+//! OpOS's comdlg32.dll: the common dialogs.
 //!
 //! * [`file`]: `GetOpenFileName(A/W)` and `GetSaveFileName(A/W)`, OpOS's
 //!   own file dialog (a folder's list, the "Look in" box of drives and
@@ -8,6 +7,11 @@
 //!   flags, hooks and errors of Windows's; `GetFileTitle(A/W)`.
 //! * [`find`]: `FindText(A/W)` and `ReplaceText(A/W)`, the modeless Find
 //!   and Replace dialogs that send FINDMSGSTRING to their owner.
+//! * [`font`]: `ChooseFont(A/W)`, the Font dialog of the installed faces.
+//! * [`color`]: `ChooseColor(A/W)`, the basic colours, the custom ones
+//!   and, opened fully, the spectrum and the HSL and RGB boxes.
+//! * [`print`]: `PrintDlg(A/W)` and `PageSetupDlg(A/W)`, which answer as
+//!   Windows answers when no printer is installed.
 //! * `CommDlgExtendedError`: the error of the last call that failed (0
 //!   after Cancel).
 //!
@@ -17,8 +21,11 @@
 
 extern crate alloc;
 
+mod color;
 mod file;
 mod find;
+mod font;
+mod print;
 mod sys;
 mod tpl;
 
