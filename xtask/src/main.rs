@@ -293,7 +293,7 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("crypto tests failed".into());
     }
-    step("Network stack tests on the host (every header rule, fragments in every order, DHCP on simulated time, two stacks on a bad link, a million mutated packets of each protocol)");
+    step("Network stack tests on the host (every header rule, fragments in every order, DHCP on simulated time, TCP scripted segment by segment, two stacks on a bad link with UDP and TCP, a million mutated packets of each protocol)");
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-net"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("network stack tests failed".into());
@@ -566,13 +566,14 @@ const NET_RUNS: [(netpeer::Model, netpeer::Model); 2] = [(netpeer::Model::Virtio
 /// The network step: the stack's self-tests (`opos.netstep`) on a machine
 /// with one device on the harness's frame-level peer and one on QEMU's
 /// user-mode network (slirp), whose 10.0.2.2 reaches the harness's UDP
-/// echo service on the host's 127.0.0.1.
+/// echo and TCP services on the host's 127.0.0.1.
 fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
     let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
     for (run, (on_peer, on_slirp)) in NET_RUNS.iter().enumerate() {
-        step(&format!("Network in QEMU: IPv4, ARP, ICMP, UDP, DHCP and loopback against the network peer ({}) and slirp ({}), UDP echo on the host", on_peer.name(), on_slirp.name()));
+        step(&format!("Network in QEMU: IPv4, ARP, ICMP, UDP, TCP, DHCP and loopback against the network peer ({}) and slirp ({}), UDP echo and TCP services on the host", on_peer.name(), on_slirp.name()));
         let echo = netsvc::UdpEcho::start()?;
+        let tcp = netsvc::TcpService::start()?;
         let port = qemu::free_port()?;
         let mut cmd = q.command(&qemu::Machine {
             iso: Some(iso.to_path_buf()),
@@ -581,8 +582,9 @@ fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) ->
             cpus: TEST_CPUS,
             headless: true,
             cmdline: Some(format!(
-                "opos.test opos.netstep opos.netpeer opos.expect_nics=2 opos.udpecho={} opos.peer_model={} opos.slirp_model={}{}",
+                "opos.test opos.netstep opos.netpeer opos.expect_nics=2 opos.udpecho={} opos.tcpsvc={} opos.peer_model={} opos.slirp_model={}{}",
                 echo.port,
+                tcp.port,
                 on_peer.name(),
                 on_slirp.name(),
                 only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+")))
@@ -624,12 +626,13 @@ fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) ->
             ));
         }
         report.push_str(&format!(
-            "network tests ({} to the peer, {} on slirp): {pass} passed, 0 failed ({scripts} network peer scripts: {} frames sent to the guest, {} received; {retyped} verdicts typed again; {} datagrams echoed on the host)\n",
+            "network tests ({} to the peer, {} on slirp): {pass} passed, 0 failed ({scripts} network peer scripts: {} frames sent to the guest, {} received; {retyped} verdicts typed again; {} datagrams echoed on the host, {} TCP connections served)\n",
             on_peer.name(),
             on_slirp.name(),
             peer.sent,
             peer.received,
-            echo.echoed.load(std::sync::atomic::Ordering::Relaxed)
+            echo.echoed.load(std::sync::atomic::Ordering::Relaxed),
+            tcp.served.load(std::sync::atomic::Ordering::Relaxed)
         ));
         for l in &lines {
             if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {

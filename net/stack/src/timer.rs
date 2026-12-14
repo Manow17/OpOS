@@ -21,6 +21,9 @@ pub enum Kind {
     Dhcp(u32),
     /// Reassembly timeouts.
     Reassembly,
+    /// The TCP socket in this slot (its connection's timers, or a close
+    /// to carry out).
+    Tcp(u32),
 }
 
 #[derive(Default)]

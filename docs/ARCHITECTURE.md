@@ -4056,7 +4056,7 @@ is left on the gateway's subnet. Windows's "weak host" receive is off
 (netsh says so on the build PC): a datagram is taken only on the
 interface whose address it is for.
 
-### Protocols (piece 2 built IPv4, ARP, ICMP, UDP and the DHCP client)
+### Protocols (piece 2 built IPv4, ARP, ICMP, UDP and the DHCP client, piece 3 TCP's connections)
 
 Written from the RFCs named in the roadmap's pieces; the values Windows
 uses where an RFC leaves a choice were read from the build PC
@@ -4207,6 +4207,101 @@ or are measured with probes in the pieces:
   has. They serve the tests and the shell's `ping`, which prints what
   Windows's ping prints. Programs get sockets in piece 5.
 
+**What piece 3 built** (`net/stack/src/tcp/`: `seg.rs` the segment
+format, `conn.rs` one connection, `cc.rs` congestion control, `mod.rs`
+the timing, counters and sequence numbers; the sockets in `stack.rs`).
+A connection does no I/O, as the rest of the stack: each call carries the
+time and leaves the segments to send in a context the stack turns into
+datagrams. Addresses are `SockAddr` (an `IpAddr` of either family and a
+port) everywhere, and the checksum's pseudo-header is written for both;
+only IPv4 reaches TCP until piece 8.
+
+* **The state machine** is RFC 9293's, all eleven states, with
+  simultaneous open (SYN-SENT to SYN-RECEIVED on a SYN) and simultaneous
+  close (CLOSING), and the segment-arrival steps in the RFC's order. In
+  SYN-SENT an ACK outside ISS..SND.NXT draws a RST (unless it is one), a
+  RST counts only with an acceptable ACK, and a SYN without an ACK means
+  a simultaneous open. In the synchronized states the sequence check is
+  the RFC's four cases (a zero window takes only a segment at RCV.NXT); a
+  segment that fails it draws an ACK (not when it is a RST).
+* **RFC 5961:** a RST is acted on only when its sequence number is
+  exactly RCV.NXT; one elsewhere in the window draws a challenge ACK, one
+  outside is dropped. A SYN in a synchronized state always draws a
+  challenge ACK (never a reset). An ACK is acceptable from SND.UNA minus
+  the largest window the peer has offered up to SND.NXT; one outside that
+  (too old, or for data never sent) is dropped with a challenge ACK.
+  Challenge ACKs come
+  from one bucket for the stack: ten, one more each 500 ms (RFC 5961's
+  example of ten in five seconds; Windows's figure is not visible).
+* **Initial sequence numbers (RFC 6528):** a keyed hash of the four-tuple
+  (ChaCha20 under a 256-bit secret from the kernel's generator, the
+  addresses and ports chained through it) plus a clock that ticks every
+  4 µs. **Ephemeral ports (RFC 6056):** its first algorithm, a random
+  port from 49152-65535 that no other TCP socket holds, as UDP does.
+* **Retransmission (RFC 6298):** SRTT and RTTVAR with K = 4 and the
+  RFC's gains, an RTO of at least 300 ms and at most 60 s (Windows's
+  minimum; its initial 1 s), doubled on each timeout; Karn's rule (no
+  sample from a segment sent twice); 3 s after a SYN was sent again.
+  Retries before the connection ends with a timeout: SYN four (connect
+  gives up after 1 + 2 + 4 + 8 + 16 s, as Windows 11's "Max SYN
+  Retransmissions 4"), SYN-ACK two, data five (`TcpMaxDataRetransmissions`
+  and `TcpMaxConnectResponseRetransmissions`'s documented defaults; not
+  measured). A timeout sends again from the oldest unacknowledged byte
+  (go-back-N; SACK comes with piece 4).
+* **Congestion control** (`cc.rs`): the `Congestion` trait (window,
+  threshold, and what happens on an ACK, entering and leaving recovery, a
+  partial ACK, a timeout) and RFC 5681's Reno with RFC 6582's NewReno
+  recovery: slow start and congestion avoidance (counted in bytes), an
+  initial window of RFC 5681's two to four segments (piece 4 brings
+  Windows's ten with CUBIC), fast retransmit on the third duplicate ACK,
+  the window inflated per duplicate and deflated on a partial ACK. The
+  window does not restart after idle (Windows: "Congestion Window
+  Restart disabled").
+* **Flow control:** the receive window is the free part of the receive
+  buffer (64 KiB, at most 65,535 until window scaling), never shrunk
+  (the right edge never moves left), and opened by the receiver's side of
+  RFC 9293's silly-window avoidance (a full segment or half the buffer).
+  The sender's side: send a segment when it is full, when it holds all
+  that is queued and Nagle allows, or when it is at least half the
+  largest window the peer has offered. A zero window starts the persist
+  timer: one-byte probes on the RTO's back-off, which never end the
+  connection while they are answered.
+* **Delayed ACKs:** every second full segment at once, otherwise after
+  40 ms (Windows 11's "Delayed Ack timeout 40ms, frequency 2"); at once
+  for out-of-order data, for a segment that fills a hole, for a FIN and
+  for a window update. **Nagle** (on unless TCP_NODELAY): a short
+  segment waits while data is unacknowledged.
+* **Out of order:** data inside the window is kept in at most 256
+  separate ranges per connection (a segment that would make more is
+  dropped), merged as holes fill, and acknowledged at once with a
+  duplicate ACK.
+* **Options:** MSS sent on SYN and SYN-ACK (the interface's MTU less 40:
+  1460 on Ethernet); 536 when the peer sends none (RFC 9293), at least 64
+  whatever it says. Other options are skipped (window scale, SACK and
+  timestamps are piece 4).
+* **Closing:** FIN after the queued data; FIN-WAIT-2 waits 120 s for the
+  peer's FIN once the socket is closed; TIME-WAIT is 2 MSL = 120 s
+  (`TcpTimedWaitDelay`'s default) and is taken back early (oldest first)
+  when the stack runs out of room for a new connection. Closing a socket
+  with unread data, or getting data after it was closed, resets the
+  connection (RFC 9293 3.10.4 and 2525). **Keep-alives** (when asked
+  for): after two hours idle, then each second, ten unanswered and the
+  connection ends (`KeepAliveTime`, `KeepAliveInterval` and Windows's ten
+  probes). ICMP port, protocol and host unreachable end a connection
+  only in SYN-SENT (RFC 5461's advice); elsewhere they are soft errors.
+* **Listeners:** a backlog of up to 200 (Windows's cap), a connection
+  joining the accept queue once established. A SYN to a full backlog is
+  refused with a RST (as Windows refuses one); half-open connections are
+  limited to 1,024 for the stack, the oldest dropped first (no SYN
+  cookies). A closed listener resets the connections not yet accepted.
+  A port held by a listener on 0.0.0.0 and one on a specific address may
+  coexist; a SYN goes to the connection, then the specific listener, then
+  the wildcard. A segment for nothing draws RFC 9293's RST.
+* **Sockets inside the kernel** (`net::TcpSocket`): bind, listen, accept,
+  connect, send and receive with timeouts, shutdown, abort, close (which
+  finishes on its own); the shell's `net` lists TCP connections with
+  their state and the counters. Programs get them in piece 5.
+
 ### Sockets: AFD endpoints
 
 A socket is a file object opened with `NtCreateFile` on
@@ -4342,7 +4437,7 @@ panic, no hang and no allocation beyond these limits:
 | TCP listen queue | the program's backlog (capped), and 1,024 half-open connections in all, the oldest dropped first |
 | TCP out of order | only within the receive window, and at most 256 separate ranges per connection |
 | TCP RST and SYN | in-window but not exact: a challenge ACK, rate-limited |
-| TCP retransmissions | data retransmitted at most as often as Windows (measured), then the connection ends with a timeout |
+| TCP retransmissions | SYN four times, SYN-ACK twice, data five times (Windows's defaults), each after the RTO doubles (60 s at most); then the connection ends with a timeout |
 | UDP | each socket's queue holds what SO_RCVBUF allows; the rest is dropped |
 | NDP | messages need hop limit 255; router advertisements only from link-local addresses; 8 routers, 16 prefixes and 16 addresses per interface, 3 DNS servers |
 | DHCP | the reply must match the transaction id and hardware address; options walked within the message (option overload followed once); lease times put in order (T1 below T2 below the lease) |
@@ -4376,7 +4471,7 @@ RNG provider handle or the RNG pseudo-handle, and
 `BCryptOpen`/`CloseAlgorithmProvider`, their errors as measured on
 Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
 
-### Testing the network (piece 1 built the peer and named every run's devices, piece 2 the network step)
+### Testing the network (piece 1 built the peer and named every run's devices, piece 2 the network step, piece 3 the peer's TCP and the TCP service)
 
 * **Host tests** (`cargo xtask test`'s host step): `opos-net`, `opos-dns`,
   `opos-http`, `opos-crypto` and `opos-pkg`. Scripted exchanges are
@@ -4486,6 +4581,47 @@ Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
   round, so each model meets both peers. The tests of pieces 1 and 9
   stay on the self-tests' machine; each `Wire` they drive keeps the stack
   off its interface while it lives.
+* **What piece 3 built.** `opos-net`'s TCP host tests (53 more, 113 in
+  all, and a replay test that runs only when asked): unit tests of the
+  segment format, sequence arithmetic, Reno and the sequence numbers;
+  `tests/tcp_scripted.rs`, about forty exchanges written out segment by
+  segment against one stack (every opening and closing path, simultaneous
+  open and close, TIME-WAIT and its reuse, each RST and SYN rule with its
+  challenge ACK, SYN-SENT's rules, the SYN, SYN-ACK and data back-offs to
+  their timeouts with the times written out, RTT samples, delayed ACKs,
+  Nagle, silly-window avoidance on both sides, zero-window probes,
+  keep-alives, the MSS option, out-of-order data and its range limit, fast
+  retransmit and NewReno, a window that never shrinks, closes with unread
+  data or data after close, FIN-WAIT-2's timeout, aborts, a closed
+  listener, a full backlog, the half-open limit, port sharing, ICMP
+  errors, 200 KB over loopback); `tests/tcp_two_stacks.rs`, two stacks on
+  the lossy link (each seed one of four plans: losses up to 5%,
+  duplicates up to 5%, frames held back 20-60 ms so that many pass them,
+  the rest delayed up to 3 ms; and a random program on each side
+  writing and reading in random sizes, shutting down and closing), 2,000
+  seeds in release builds (150 in debug; `OPOS_TCP_RUNS` for more,
+  `OPOS_TCP_SEED` and `OPOS_TCP_TRACE` to replay one segment by segment),
+  every stream byte-exact both ways and every connection closed, and the
+  test checks that retransmission, fast retransmit, timeouts, persist
+  probes and out-of-order data all happened; and a million mutated TCP
+  segments (to a listener and to a connection, rebuilt as they die) in
+  `tests/mutated.rs`. The peer gained a TCP endpoint of its own
+  (`netpeer/tcp.rs`: segments, checksum and options written apart from
+  `opos-net`) and scripts: `tcp-sink` (accepts, loses the data segments
+  it is told to the first time they come, checks the stream), `tcp-source`
+  (connects to the guest and sends in swapped pairs with every fifth
+  segment twice), `tcp-zero-window` (closes its window for 3 s, counts
+  the probes), `tcp-rst` (RSTs outside the window, inside it and exact),
+  `tcp-refuse` (a RST for the guest's SYN, a SYN to a closed port) and
+  `tcp-syn-late` (ignores SYNs, timing them). `netsvc.rs` gained the TCP
+  service: one port on 127.0.0.1 whose connections choose `echo`,
+  `source N` or `sink N` in a first line, passed as `opos.tcpsvc`. The
+  network step's `NET_TESTS` gained ten (`kernel/src/tests/nettcp.rs`):
+  16 MiB each way at once on loopback, 500 connections on loopback,
+  refused connections, TIME-WAIT and aborts, and against the peer: three
+  segments lost, reordered and duplicated segments, a zero window, RSTs,
+  refusals and SYNs sent again 1 s and 2 s apart; and through slirp to
+  the host: echo, a 64 MiB source and a 64 MiB sink.
 * **Winsock against Windows.** The C programs (`win/tests/c/sock*.c`,
   `wsa*.c`, `dns*.c`, `iphlp*.c`) run as the earlier ones do, on the
   Windows host and in OpOS, and must print the same bytes. Most talk to
@@ -4517,8 +4653,8 @@ host load (A B B A for a change, as before):
 | `kernel_random` | the kernel generator's MB a second (piece 1) |
 | `net_ping` | echo round trips: to the peer, to slirp's gateway, on loopback (µs) |
 | `net_udp_rr` | UDP request and response round trips (peer, loopback) |
-| `net_tcp` | MB a second each way: loopback (the stack alone), through slirp to the host, to the peer's sink; processor time per MB (from the threads' exact times); retransmissions |
-| `net_tcp_connect` | connections set up and closed a second on loopback |
+| `net_tcp` | MB a second each way: loopback (the stack alone, both ways at once), through slirp to the host (a 64 MiB source and sink); retransmissions (piece 3; the peer's sink and processor time per MB with piece 4) |
+| `net_tcp_connect` | connections set up, one byte sent and closed a second on loopback (piece 3) |
 | `net_dhcp` | link up to lease (peer, slirp) |
 | `net_dns` | a query answered by the peer, cold and cached |
 | `winsock_loopback` | a C program's MB a second and round trips over loopback on OpOS and on Windows, side by side for scale (not compared) |

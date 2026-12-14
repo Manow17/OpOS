@@ -28,6 +28,7 @@ mod display;
 mod input;
 mod net;
 mod netstack;
+mod nettcp;
 mod objects;
 mod sections;
 mod usb;
@@ -215,6 +216,16 @@ const NET_TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_dhcp_lease_times", netstack::net_dhcp_lease_times),
     ("net_dhcp_init_reboot", netstack::net_dhcp_init_reboot),
     ("net_slirp", netstack::net_slirp),
+    ("net_tcp_loopback", nettcp::net_tcp_loopback),
+    ("net_tcp_connect_rate", nettcp::net_tcp_connect_rate),
+    ("net_tcp_states", nettcp::net_tcp_states),
+    ("net_tcp_peer_loss", nettcp::net_tcp_peer_loss),
+    ("net_tcp_peer_reorder", nettcp::net_tcp_peer_reorder),
+    ("net_tcp_peer_zero_window", nettcp::net_tcp_peer_zero_window),
+    ("net_tcp_peer_rst", nettcp::net_tcp_peer_rst),
+    ("net_tcp_peer_refused", nettcp::net_tcp_peer_refused),
+    ("net_tcp_peer_syn_retries", nettcp::net_tcp_peer_syn_retries),
+    ("net_tcp_slirp", nettcp::net_tcp_slirp),
 ];
 
 /// spin.exe's thread, once it runs user code.

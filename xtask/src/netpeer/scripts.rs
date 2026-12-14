@@ -47,7 +47,7 @@ pub fn frag_byte(i: usize) -> u8 {
 }
 
 impl Peer {
-    fn next_id(&mut self) -> u16 {
+    pub(super) fn next_id(&mut self) -> u16 {
         self.ip.id = self.ip.id.wrapping_add(1);
         self.ip.id
     }
@@ -55,7 +55,7 @@ impl Peer {
     /// Waits up to `timeout` for a frame `want` accepts (it may queue
     /// frames to send), answering ARP requests for the peer's address on
     /// the way. Ok(None) when the time is up.
-    fn wait<T>(&mut self, timeout: Duration, mut want: impl FnMut(&mut IpState, &[u8], &mut Vec<Vec<u8>>) -> Option<T>) -> Result<Option<T>, String> {
+    pub(super) fn wait<T>(&mut self, timeout: Duration, mut want: impl FnMut(&mut IpState, &[u8], &mut Vec<Vec<u8>>) -> Option<T>) -> Result<Option<T>, String> {
         let end = Instant::now() + timeout;
         loop {
             let left = end.saturating_duration_since(Instant::now());
@@ -236,7 +236,10 @@ impl Peer {
                 self.send_all(pieces.into_iter().map(|p| ether(GUEST_MAC, PEER_MAC, 0x0800, &p)))?;
                 Ok(format!("sent {k} fragments"))
             }
-            _ => Err(format!("network peer: unknown script {script:?}")),
+            _ => match self.run_tcp(words, script) {
+                Some(r) => r,
+                None => Err(format!("network peer: unknown script {script:?}")),
+            },
         }
     }
 

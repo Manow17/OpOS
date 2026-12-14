@@ -11,7 +11,10 @@
 //! * [`stack`]: interfaces, addresses (probed and announced as RFC 5227
 //!   says), the routing table by longest prefix, IPv4 in and out with
 //!   fragmentation, ICMP (echo, errors sent rate-limited and received),
-//!   UDP sockets, the loopback interface.
+//!   UDP and TCP sockets, the loopback interface.
+//! * [`tcp`]: TCP (RFC 9293): the segment format, one connection's state
+//!   machine with its timers, and congestion control behind an interface.
+//!   The stack owns TCP's sockets: listeners, demultiplexing, ports.
 //! * [`timer`]: the stack's deadlines in one heap.
 //!
 //! The crate does no I/O and reads no clock: frames, time and calls come
@@ -30,11 +33,12 @@ pub mod arp;
 pub mod dhcp;
 pub mod frag;
 pub mod stack;
+pub mod tcp;
 pub mod timer;
 pub mod wire;
 
 #[cfg(test)]
 mod tests;
 
-pub use addr::{Ipv4, Mac};
+pub use addr::{IpAddr, Ipv4, Mac, SockAddr};
 pub use stack::{Driver, Error, Event, Stack, Timing};

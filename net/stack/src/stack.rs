@@ -1,19 +1,24 @@
 //! The stack: interfaces and their addresses, the routing table, ARP,
-//! IPv4 in and out (fragmentation and reassembly), ICMP, UDP sockets, the
-//! DHCP client's glue and the loopback interface.
+//! IPv4 in and out (fragmentation and reassembly), ICMP, UDP sockets, TCP
+//! sockets (listeners, connections and their demultiplexing; the
+//! protocol itself is [`crate::tcp`]), the DHCP client's glue and the
+//! loopback interface.
 //!
 //! Everything comes in through calls that carry the time (µs on the
 //! caller's monotonic clock) and a [`Driver`] for frames out; nothing
 //! blocks, nothing reads a clock. After each call the caller asks for
 //! [`Stack::next_deadline`] and calls [`Stack::poll`] then.
 
-use crate::addr::{BROADCAST_MAC, Ipv4, Mac};
+use crate::addr::{BROADCAST_MAC, IpAddr, Ipv4, Mac, SockAddr};
 use crate::arp::{Cache, Resolve, Work};
 use crate::dhcp::{self, Action, Client};
 use crate::frag::{self, Outcome, Reassembly};
+use crate::tcp::seg::{self as tseg, SegError, Segment};
+use crate::tcp::{self, Conn, State as TcpState};
 use crate::timer::{Kind, Timers};
 use crate::wire::{self, Arp, ArpError, ETHER_HEADER, Ether, IP_HEADER, Icmp, IcmpError, IpError, IpHeader, Udp, UdpError};
-use alloc::collections::VecDeque;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use opos_crypto::rng::Generator;
 
@@ -73,6 +78,7 @@ pub struct Timing {
     /// Loopback datagrams handled per poll.
     pub loopback_budget: usize,
     pub dhcp: dhcp::Timing,
+    pub tcp: tcp::Timing,
 }
 
 impl Default for Timing {
@@ -93,6 +99,7 @@ impl Default for Timing {
             max_sockets: 1024,
             loopback_budget: 64,
             dhcp: dhcp::Timing::default(),
+            tcp: tcp::Timing::default(),
         }
     }
 }
@@ -156,9 +163,24 @@ pub enum Drop {
     LoopbackFull,
     /// Dropped because its interface went down.
     LinkDown,
+    TcpShort,
+    TcpOffset,
+    TcpChecksum,
+    TcpBadOption,
+    TcpBadPort,
+    /// TCP to a broadcast address.
+    TcpBroadcast,
+    /// For no connection or listener (answered with a RST).
+    TcpNoSocket,
+    /// A SYN for a listener whose backlog is full (answered with a RST).
+    TcpBacklogFull,
+    /// A half-open connection dropped for a newer one (the limit).
+    TcpHalfOpenDropped,
+    /// No socket left for a new connection.
+    TcpNoMemory,
 }
 
-pub const DROP_KINDS: usize = Drop::LinkDown as usize + 1;
+pub const DROP_KINDS: usize = Drop::TcpNoMemory as usize + 1;
 
 /// Counters of the whole stack.
 #[derive(Clone, Debug)]
@@ -185,6 +207,7 @@ pub struct Stats {
     pub udp_out: u64,
     pub loopback_packets: u64,
     pub conflicts: u64,
+    pub tcp: tcp::Stats,
 }
 
 impl Default for Stats {
@@ -212,6 +235,7 @@ impl Default for Stats {
             udp_out: 0,
             loopback_packets: 0,
             conflicts: 0,
+            tcp: tcp::Stats::default(),
         }
     }
 }
@@ -365,6 +389,20 @@ pub enum Error {
     ConnectionReset { from: Ipv4 },
     /// Another ICMP error about an earlier datagram.
     Unreachable { from: Ipv4, kind: u8, code: u8 },
+    /// TCP: the peer answered the SYN with a RST (WSAECONNREFUSED).
+    Refused,
+    /// TCP: the peer reset the connection (WSAECONNRESET).
+    Reset,
+    /// TCP: SYNs, data or keep-alives went unanswered (WSAETIMEDOUT).
+    TimedOut,
+    /// TCP: this side ended the connection with a RST.
+    Aborted,
+    /// TCP: not connected (yet, or any more).
+    NotConnected,
+    /// TCP: already connected, or connecting.
+    IsConnected,
+    /// TCP: the write side was shut down.
+    Shutdown,
 }
 
 /// A socket's handle: a slot and its generation.
@@ -411,9 +449,41 @@ struct EchoSock {
     events: VecDeque<EchoEvent>,
 }
 
+/// A listener's queues.
+struct Listener {
+    backlog: usize,
+    /// Established connections not yet accepted.
+    queue: VecDeque<SocketId>,
+    /// Its half-open connections.
+    pending: usize,
+}
+
+enum TcpKind {
+    /// Opened (and perhaps bound), neither connecting nor listening.
+    Fresh,
+    Listen(Listener),
+    /// A connection; `parent` is the listener of one not yet accepted,
+    /// `queued` once it is in that listener's queue.
+    Conn { conn: Conn, parent: Option<SocketId>, queued: bool },
+}
+
+struct TcpSock {
+    /// The address and port bound (or the connection's).
+    local: Option<SockAddr>,
+    kind: TcpKind,
+    nodelay: bool,
+    keepalive: bool,
+    rcvbuf: usize,
+    sndbuf: usize,
+    /// Closed by [`Stack::close`], which has no driver to send with: the
+    /// next poll does it.
+    close_pending: bool,
+}
+
 enum Sock {
     Udp(UdpSock),
     Echo(EchoSock),
+    Tcp(Box<TcpSock>),
 }
 
 struct Slot {
@@ -429,6 +499,31 @@ pub struct SocketInfo {
     pub remote: Option<(Ipv4, u16)>,
     pub queued: usize,
     pub dropped: u64,
+}
+
+/// A TCP socket, for listings (as `netstat` shows them).
+#[derive(Clone, Debug)]
+pub struct TcpInfo {
+    pub id: SocketId,
+    pub local: Option<SockAddr>,
+    pub remote: Option<SockAddr>,
+    pub state: TcpState,
+    /// Closed by its owner, finishing on its own.
+    pub orphan: bool,
+    pub unread: usize,
+    pub unsent: usize,
+    /// Out-of-order data kept: bytes and separate ranges.
+    pub out_of_order: usize,
+    pub ooo_ranges: usize,
+    pub accept_queue: usize,
+    pub mss: u32,
+    pub cwnd: u32,
+    pub snd_wnd: u32,
+    pub rcv_wnd: u32,
+    pub srtt_us: Option<u64>,
+    pub rto_us: u64,
+    pub retransmitted: u64,
+    pub error: Option<Error>,
 }
 
 /// Where a received datagram may go.
@@ -483,6 +578,15 @@ pub struct Stack {
     events: VecDeque<Event>,
     ip_id: u16,
     readable: bool,
+    /// RFC 6528's secret for initial sequence numbers.
+    tcp_secret: [u8; 32],
+    challenge: tcp::Limiter,
+    /// Connections by (local, remote), listeners by local address.
+    tcp_conns: BTreeMap<(SockAddr, SockAddr), u32>,
+    tcp_listeners: BTreeMap<SockAddr, u32>,
+    /// Half-open connections of listeners, oldest first (stale entries
+    /// are skipped).
+    half_open: VecDeque<SocketId>,
     pub stats: Stats,
 }
 
@@ -493,6 +597,8 @@ impl Stack {
     pub fn new(seed: [u8; 32], timing: Timing) -> Stack {
         let mut rng = Generator::new(&seed);
         let ip_id = rng.next_u32() as u16;
+        let mut tcp_secret = [0u8; 32];
+        rng.fill(&mut tcp_secret);
         let mut s = Stack {
             timing,
             rng,
@@ -506,6 +612,11 @@ impl Stack {
             events: VecDeque::new(),
             ip_id,
             readable: false,
+            tcp_secret,
+            challenge: tcp::Limiter::new(timing.tcp.challenge_burst),
+            tcp_conns: BTreeMap::new(),
+            tcp_listeners: BTreeMap::new(),
+            half_open: VecDeque::new(),
             stats: Stats::default(),
         };
         let mut lo = s.new_iface(LOOPBACK, IfKind::Loopback, [0; 6], LOOPBACK_MTU, true);
@@ -718,6 +829,10 @@ impl Stack {
             .filter_map(|s| match &s.sock {
                 Some(Sock::Udp(u)) => Some(u.queued),
                 Some(Sock::Echo(e)) => Some(e.events.iter().map(|e| if let EchoEvent::Reply { data, .. } = e { data.len() } else { 0 }).sum()),
+                Some(Sock::Tcp(t)) => match &t.kind {
+                    TcpKind::Conn { conn, .. } => Some(conn.unread() + conn.unsent() + conn.out_of_order_bytes()),
+                    _ => None,
+                },
                 None => None,
             })
             .sum();
@@ -749,6 +864,7 @@ impl Stack {
                         }
                     }
                 }
+                Kind::Tcp(slot) => self.tcp_timer(now, drv, slot as usize),
                 Kind::Reassembly => {
                     for e in self.reasm.expire(now) {
                         self.stats.drops[Drop::ReassemblyTimeout as usize] += 1;
@@ -1165,6 +1281,7 @@ impl Stack {
     fn deliver(&mut self, now: u64, drv: &mut dyn Driver, i: usize, h: &IpHeader, header: &[u8], payload: &[u8], link_broadcast: bool, scope: Scope) {
         match h.protocol {
             wire::PROTO_UDP => self.udp_input(now, drv, i, h, header, payload, link_broadcast, scope),
+            tseg::PROTO_TCP => self.tcp_input(now, drv, h, payload, scope),
             wire::PROTO_ICMP if scope != Scope::DhcpOnly => self.icmp_input(now, drv, i, h, payload, scope),
             _ if scope == Scope::Local => {
                 self.dropped(Drop::IpUnknownProtocol);
@@ -1205,7 +1322,7 @@ impl Stack {
                 }
             }
             wire::ICMP_UNREACHABLE | wire::ICMP_TIME_EXCEEDED | wire::ICMP_PARAMETER_PROBLEM => {
-                if !self.icmp_error_input(h.src, m.kind, m.code, m.data) {
+                if !self.icmp_error_input(now, drv, h.src, m.kind, m.code, m.data) {
                     self.dropped(Drop::IcmpUnmatched);
                 }
             }
@@ -1219,7 +1336,7 @@ impl Stack {
     /// An ICMP error that quotes one of our datagrams: passed to the
     /// socket it came from (RFC 1122 3.2.2; RFC 5927's check that the
     /// quote matches a socket and came from our address).
-    fn icmp_error_input(&mut self, from: Ipv4, kind: u8, code: u8, quote: &[u8]) -> bool {
+    fn icmp_error_input(&mut self, now: u64, drv: &mut dyn Driver, from: Ipv4, kind: u8, code: u8, quote: &[u8]) -> bool {
         // The quoted header need not be whole or checksummed right (a
         // router may have changed it); its length and addresses must hold.
         let Some(&first) = quote.first() else { return false };
@@ -1249,6 +1366,18 @@ impl Stack {
                     }
                 }
                 false
+            }
+            tseg::PROTO_TCP => {
+                let (sport, dport) = (u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]]));
+                let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
+                let key = (SockAddr::v4(src, sport), SockAddr::v4(dst, dport));
+                let Some(&slot) = self.tcp_conns.get(&key) else { return false };
+                // Protocol and port unreachable are hard errors (RFC 1122
+                // 4.2.3.9); fragmentation needed waits for path MTU
+                // discovery (piece 4).
+                let hard = kind == wire::ICMP_UNREACHABLE && (code == wire::UNREACH_PROTOCOL || code == wire::UNREACH_PORT);
+                let err = Error::Unreachable { from, kind, code };
+                self.with_conn(now, drv, slot as usize, |c, _| c.icmp_error(seq, err, hard)).unwrap_or(false)
             }
             wire::PROTO_ICMP if t[0] == wire::ICMP_ECHO_REQUEST => {
                 let (ident, seq) = (u16::from_be_bytes([t[4], t[5]]), u16::from_be_bytes([t[6], t[7]]));
@@ -1564,13 +1693,22 @@ impl Stack {
     fn udp(&mut self, id: SocketId) -> Result<&mut UdpSock, Error> {
         match self.slot(id)? {
             Sock::Udp(u) => Ok(u),
-            Sock::Echo(_) => Err(Error::BadSocket),
+            _ => Err(Error::BadSocket),
         }
     }
 
+    /// Closes a socket. A TCP socket's connection closes gracefully on its
+    /// own afterwards (the next poll starts it; [`tcp_close`](Self::tcp_close)
+    /// does it at once).
     pub fn close(&mut self, id: SocketId) {
-        if let Some(s) = self.sockets.get_mut(id.slot as usize).filter(|s| s.generation == id.generation) {
-            s.sock = None;
+        let Some(s) = self.sockets.get_mut(id.slot as usize).filter(|s| s.generation == id.generation) else { return };
+        match &mut s.sock {
+            Some(Sock::Tcp(t)) => {
+                t.close_pending = true;
+                s.generation = s.generation.wrapping_add(1);
+                self.timers.arm(Kind::Tcp(id.slot), 0);
+            }
+            _ => s.sock = None,
         }
     }
 
@@ -1580,7 +1718,7 @@ impl Stack {
             .filter_map(|s| match &s.sock {
                 Some(Sock::Udp(u)) => Some(SocketInfo { udp: true, local: u.local, remote: u.remote, queued: u.queued, dropped: u.dropped }),
                 Some(Sock::Echo(e)) => Some(SocketInfo { udp: false, local: None, remote: None, queued: e.events.len(), dropped: u64::from(e.ident) }),
-                None => None,
+                Some(Sock::Tcp(_)) | None => None,
             })
             .collect()
     }
@@ -1744,7 +1882,7 @@ impl Stack {
         }
         let ident = match self.slot(id)? {
             Sock::Echo(e) => e.ident,
-            Sock::Udp(_) => return Err(Error::BadSocket),
+            _ => return Err(Error::BadSocket),
         };
         let mut rest = [0u8; 4];
         rest[..2].copy_from_slice(&ident.to_be_bytes());
@@ -1761,14 +1899,640 @@ impl Stack {
     pub fn echo_recv(&mut self, id: SocketId) -> Result<EchoEvent, Error> {
         match self.slot(id)? {
             Sock::Echo(e) => e.events.pop_front().ok_or(Error::WouldBlock),
-            Sock::Udp(_) => Err(Error::BadSocket),
+            _ => Err(Error::BadSocket),
         }
     }
 
     pub fn echo_ident(&mut self, id: SocketId) -> Result<u16, Error> {
         match self.slot(id)? {
             Sock::Echo(e) => Ok(e.ident),
-            Sock::Udp(_) => Err(Error::BadSocket),
+            _ => Err(Error::BadSocket),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- TCP ----
+
+/// What a TCP call on a socket may need from a [`Stack`]'s settings.
+#[derive(Clone, Copy)]
+struct TcpOpts {
+    nodelay: bool,
+    keepalive: bool,
+    rcvbuf: usize,
+    sndbuf: usize,
+}
+
+impl Stack {
+    fn tcp_sock(&mut self, id: SocketId) -> Result<&mut TcpSock, Error> {
+        match self.slot(id)? {
+            Sock::Tcp(t) => Ok(t),
+            _ => Err(Error::BadSocket),
+        }
+    }
+
+    fn has_room(&self) -> bool {
+        self.sockets.len() < self.timing.max_sockets || self.sockets.iter().any(|s| s.sock.is_none())
+    }
+
+    /// Frees the closed connection that has waited longest in TIME-WAIT,
+    /// when the socket table is full.
+    fn reclaim_time_wait(&mut self) -> bool {
+        let victim = self
+            .sockets
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| match &s.sock {
+                Some(Sock::Tcp(t)) => match &t.kind {
+                    TcpKind::Conn { conn, .. } if conn.state == TcpState::TimeWait && conn.orphan => Some((conn.deadline().unwrap_or(0), k)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .min();
+        match victim {
+            Some((_, k)) => {
+                self.tcp_free(k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn tcp_port_used(&self, addr: IpAddr, port: u16, any_addr: bool) -> bool {
+        self.sockets.iter().any(|s| match &s.sock {
+            Some(Sock::Tcp(t)) => t.local.is_some_and(|l| l.port == port && (any_addr || l.addr == addr || l.addr.is_unspecified() || addr.is_unspecified())),
+            _ => false,
+        })
+    }
+
+    /// A port no TCP socket uses, at random from the dynamic range (RFC
+    /// 6056's first algorithm).
+    fn tcp_ephemeral(&mut self) -> Result<u16, Error> {
+        let span = u64::from(EPHEMERAL.end() - EPHEMERAL.start()) + 1;
+        for _ in 0..span.min(4096) {
+            let p = EPHEMERAL.start() + self.rng.below(span) as u16;
+            if !self.tcp_port_used(IpAddr::UNSPECIFIED_V4, p, true) {
+                return Ok(p);
+            }
+        }
+        EPHEMERAL.clone().find(|&p| !self.tcp_port_used(IpAddr::UNSPECIFIED_V4, p, true)).ok_or(Error::AddrInUse)
+    }
+
+    /// A TCP socket.
+    pub fn tcp_open(&mut self) -> Result<SocketId, Error> {
+        if !self.has_room() {
+            self.reclaim_time_wait();
+        }
+        let t = self.timing.tcp;
+        self.new_socket(Sock::Tcp(Box::new(TcpSock { local: None, kind: TcpKind::Fresh, nodelay: false, keepalive: false, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, close_pending: false })))
+    }
+
+    /// Binds to an address of ours (or 0.0.0.0) and a port (0: one from
+    /// the dynamic range).
+    pub fn tcp_bind(&mut self, id: SocketId, local: SockAddr) -> Result<SockAddr, Error> {
+        let t = self.tcp_sock(id)?;
+        if t.local.is_some() || !matches!(t.kind, TcpKind::Fresh) {
+            return Err(Error::Invalid);
+        }
+        let IpAddr::V4(a) = local.addr else { return Err(Error::AddrNotAvailable) };
+        if !a.is_unspecified() && !self.ifaces.iter().any(|f| f.is_local(a)) {
+            return Err(Error::AddrNotAvailable);
+        }
+        let port = if local.port == 0 {
+            self.tcp_ephemeral()?
+        } else if self.tcp_port_used(local.addr, local.port, false) {
+            return Err(Error::AddrInUse);
+        } else {
+            local.port
+        };
+        let bound = SockAddr { addr: local.addr, port };
+        self.tcp_sock(id)?.local = Some(bound);
+        Ok(bound)
+    }
+
+    /// Listens, with a backlog of `backlog` connections (at most the
+    /// design's cap) waiting to be accepted.
+    pub fn tcp_listen(&mut self, id: SocketId, backlog: usize) -> Result<(), Error> {
+        let max = self.timing.tcp.backlog_max;
+        let t = self.tcp_sock(id)?;
+        let local = match &mut t.kind {
+            TcpKind::Listen(l) => {
+                l.backlog = backlog.clamp(1, max);
+                return Ok(());
+            }
+            TcpKind::Conn { .. } => return Err(Error::IsConnected),
+            TcpKind::Fresh => t.local.ok_or(Error::Invalid)?,
+        };
+        t.kind = TcpKind::Listen(Listener { backlog: backlog.clamp(1, max), queue: VecDeque::new(), pending: 0 });
+        self.tcp_listeners.insert(local, id.slot);
+        Ok(())
+    }
+
+    /// The next connection a listener has established, and its peer.
+    pub fn tcp_accept(&mut self, id: SocketId) -> Result<(SocketId, SockAddr), Error> {
+        loop {
+            let t = self.tcp_sock(id)?;
+            let TcpKind::Listen(l) = &mut t.kind else { return Err(Error::Invalid) };
+            let child = l.queue.pop_front().ok_or(Error::WouldBlock)?;
+            if let Ok(Sock::Tcp(c)) = self.slot(child) {
+                if let TcpKind::Conn { conn, parent, queued } = &mut c.kind {
+                    *parent = None;
+                    *queued = false;
+                    return Ok((child, conn.remote));
+                }
+            }
+        }
+    }
+
+    fn tcp_opts(t: &TcpSock) -> TcpOpts {
+        TcpOpts { nodelay: t.nodelay, keepalive: t.keepalive, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf }
+    }
+
+    /// Starts an active open (the SYN goes now); the connection is
+    /// established when [`tcp_state`](Self::tcp_state) says so.
+    pub fn tcp_connect(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, remote: SockAddr) -> Result<(), Error> {
+        let t = self.tcp_sock(id)?;
+        match &t.kind {
+            TcpKind::Fresh => {}
+            TcpKind::Conn { .. } => return Err(Error::IsConnected),
+            TcpKind::Listen(_) => return Err(Error::Invalid),
+        }
+        let (bound, opts) = (t.local, Self::tcp_opts(t));
+        let IpAddr::V4(dst) = remote.addr else { return Err(Error::NoRoute) };
+        if remote.port == 0 || dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() {
+            return Err(Error::AddrNotAvailable);
+        }
+        let from = bound.and_then(|l| l.addr.v4()).filter(|a| !a.is_unspecified());
+        let (i, _, src) = match self.route(dst, from) {
+            Ok(r) => r,
+            Err(e) => {
+                self.dropped(Drop::NoRoute);
+                return Err(e);
+            }
+        };
+        let port = match bound {
+            Some(l) => l.port,
+            None => self.tcp_ephemeral()?,
+        };
+        let local = SockAddr::v4(src, port);
+        if self.tcp_conns.contains_key(&(local, remote)) {
+            return Err(Error::AddrInUse);
+        }
+        let mss = (self.ifaces[i].mtu - IP_HEADER - tseg::HEADER).min(65_535) as u16;
+        let iss = tcp::isn(&self.tcp_secret, local, remote, now);
+        let mut tt = self.timing.tcp;
+        tt.rcvbuf = opts.rcvbuf;
+        tt.sndbuf = opts.sndbuf;
+        let mut out = Vec::new();
+        let mut conn = {
+            let mut ctx = tcp::Ctx { now, t: &tt, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp };
+            Conn::connect(local, remote, iss, mss, &mut ctx)
+        };
+        conn.nodelay = opts.nodelay;
+        conn.keepalive = opts.keepalive;
+        let t = self.tcp_sock(id)?;
+        t.local = Some(local);
+        t.kind = TcpKind::Conn { conn, parent: None, queued: false };
+        self.tcp_conns.insert((local, remote), id.slot);
+        self.tcp_flush(now, drv, out);
+        self.tcp_after(id.slot as usize);
+        Ok(())
+    }
+
+    /// Runs `f` on the connection in `slot`, then sends what it left and
+    /// looks after it (wake-ups, its timer, a listener's queue, freeing).
+    fn with_conn<R>(&mut self, now: u64, drv: &mut dyn Driver, slot: usize, f: impl FnOnce(&mut Conn, &mut tcp::Ctx) -> R) -> Option<R> {
+        let mut out = Vec::new();
+        let r = {
+            let Some(Some(Sock::Tcp(t))) = self.sockets.get_mut(slot).map(|s| &mut s.sock) else { return None };
+            let TcpKind::Conn { conn, .. } = &mut t.kind else { return None };
+            let mut ctx = tcp::Ctx { now, t: &self.timing.tcp, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp };
+            f(conn, &mut ctx)
+        };
+        self.tcp_flush(now, drv, out);
+        self.tcp_after(slot);
+        Some(r)
+    }
+
+    fn tcp_after(&mut self, slot: usize) {
+        let Some(s) = self.sockets.get_mut(slot) else { return };
+        let generation = s.generation;
+        let Some(Sock::Tcp(t)) = &mut s.sock else { return };
+        let TcpKind::Conn { conn, parent, queued } = &mut t.kind else { return };
+        let notify = core::mem::take(&mut conn.notify);
+        let (state, deadline, orphan, key, parent, was_queued) = (conn.state, conn.deadline(), conn.orphan, (conn.local, conn.remote), *parent, *queued);
+        let promote = parent.is_some() && !was_queued && !matches!(state, TcpState::SynReceived | TcpState::Closed);
+        if promote {
+            *queued = true;
+        }
+        if notify {
+            self.readable = true;
+        }
+        if let Some(d) = deadline {
+            self.timers.arm(Kind::Tcp(slot as u32), d);
+        }
+        let me = SocketId { slot: slot as u32, generation };
+        if let Some(p) = parent {
+            if state == TcpState::Closed {
+                // It ended before it was accepted.
+                self.listener_forget(p, me, was_queued);
+                self.tcp_free(slot);
+                return;
+            }
+            if promote {
+                if let Ok(Sock::Tcp(l)) = self.slot(p) {
+                    if let TcpKind::Listen(l) = &mut l.kind {
+                        l.pending = l.pending.saturating_sub(1);
+                        l.queue.push_back(me);
+                    }
+                }
+                self.readable = true;
+            }
+        }
+        if state == TcpState::Closed {
+            if self.tcp_conns.get(&key) == Some(&(slot as u32)) {
+                self.tcp_conns.remove(&key);
+            }
+            if orphan {
+                self.tcp_free(slot);
+            }
+        }
+    }
+
+    fn listener_forget(&mut self, listener: SocketId, child: SocketId, queued: bool) {
+        if let Ok(Sock::Tcp(l)) = self.slot(listener) {
+            if let TcpKind::Listen(l) = &mut l.kind {
+                if queued {
+                    l.queue.retain(|&c| c != child);
+                } else {
+                    l.pending = l.pending.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn tcp_free(&mut self, slot: usize) {
+        let Some(s) = self.sockets.get_mut(slot) else { return };
+        if let Some(Sock::Tcp(t)) = &s.sock {
+            match &t.kind {
+                TcpKind::Conn { conn, .. } => {
+                    let key = (conn.local, conn.remote);
+                    if self.tcp_conns.get(&key) == Some(&(slot as u32)) {
+                        self.tcp_conns.remove(&key);
+                    }
+                }
+                TcpKind::Listen(_) => {
+                    if let Some(l) = t.local {
+                        if self.tcp_listeners.get(&l) == Some(&(slot as u32)) {
+                            self.tcp_listeners.remove(&l);
+                        }
+                    }
+                }
+                TcpKind::Fresh => {}
+            }
+        }
+        s.sock = None;
+        s.generation = s.generation.wrapping_add(1);
+        self.timers.cancel(Kind::Tcp(slot as u32));
+    }
+
+    /// Puts segments in datagrams.
+    fn tcp_flush(&mut self, now: u64, drv: &mut dyn Driver, segs: Vec<tcp::Seg>) {
+        for s in segs {
+            let (IpAddr::V4(src), IpAddr::V4(dst)) = (s.src.addr, s.dst.addr) else { continue };
+            let hl = s.head.len();
+            let mut hdr = [0u8; tseg::MAX_HEADER];
+            s.head.write(&mut hdr[..hl], s.src.addr, s.dst.addr, &s.data);
+            let parts: [&[u8]; 2] = [&hdr[..hl], &s.data];
+            let _ = self.send(now, drv, Some(src), dst, tseg::PROTO_TCP, false, hl + s.data.len(), &|off, buf| copy_parts(&parts, off, buf));
+        }
+    }
+
+    fn tcp_timer(&mut self, now: u64, drv: &mut dyn Driver, slot: usize) {
+        let pending = matches!(self.sockets.get(slot).and_then(|s| s.sock.as_ref()), Some(Sock::Tcp(t)) if t.close_pending);
+        if pending {
+            self.tcp_close_slot(now, drv, slot);
+        } else {
+            self.with_conn(now, drv, slot, |c, ctx| c.timer(ctx));
+        }
+    }
+
+    /// The answer of a closed port (RFC 9293 3.10.7.1).
+    fn tcp_reset(&mut self, now: u64, drv: &mut dyn Driver, local: SockAddr, remote: SockAddr, s: &Segment) {
+        if s.has(tseg::RST) {
+            return;
+        }
+        let (seq, ack, flags) = if s.has(tseg::ACK) { (s.ack, 0, tseg::RST) } else { (0, s.seq.wrapping_add(s.len()), tseg::RST | tseg::ACK) };
+        let head = tseg::Header { src_port: local.port, dst_port: remote.port, seq, ack, flags, window: 0, mss: None };
+        self.stats.tcp.resets_out += 1;
+        self.stats.tcp.segs_out += 1;
+        self.tcp_flush(now, drv, alloc::vec![tcp::Seg { src: local, dst: remote, head, data: Vec::new() }]);
+    }
+
+    fn tcp_input(&mut self, now: u64, drv: &mut dyn Driver, h: &IpHeader, payload: &[u8], scope: Scope) {
+        if scope != Scope::Local {
+            return self.dropped(Drop::TcpBroadcast);
+        }
+        let (src, dst) = (IpAddr::V4(h.src), IpAddr::V4(h.dst));
+        let s = match Segment::parse(payload, src, dst) {
+            Ok(s) => s,
+            Err(e) => {
+                return self.dropped(match e {
+                    SegError::TooShort => Drop::TcpShort,
+                    SegError::Offset => Drop::TcpOffset,
+                    SegError::Checksum => Drop::TcpChecksum,
+                    SegError::BadOption => Drop::TcpBadOption,
+                    SegError::Port => Drop::TcpBadPort,
+                });
+            }
+        };
+        self.stats.tcp.segs_in += 1;
+        self.stats.ip_delivered += 1;
+        let local = SockAddr { addr: dst, port: s.dst_port };
+        let remote = SockAddr { addr: src, port: s.src_port };
+        if let Some(&slot) = self.tcp_conns.get(&(local, remote)) {
+            self.with_conn(now, drv, slot as usize, |c, ctx| c.input(&s, ctx));
+            return;
+        }
+        let wild = SockAddr { addr: IpAddr::UNSPECIFIED_V4, port: s.dst_port };
+        if let Some(&slot) = self.tcp_listeners.get(&local).or_else(|| self.tcp_listeners.get(&wild)) {
+            return self.tcp_listen_input(now, drv, slot as usize, local, remote, &s);
+        }
+        self.dropped(Drop::TcpNoSocket);
+        self.tcp_reset(now, drv, local, remote, &s);
+    }
+
+    /// RFC 9293 3.10.7.2, LISTEN: a SYN makes a half-open connection.
+    fn tcp_listen_input(&mut self, now: u64, drv: &mut dyn Driver, slot: usize, local: SockAddr, remote: SockAddr, s: &Segment) {
+        if s.has(tseg::RST) {
+            return;
+        }
+        if s.has(tseg::ACK) {
+            return self.tcp_reset(now, drv, local, remote, s);
+        }
+        if !s.has(tseg::SYN) {
+            return;
+        }
+        let generation = self.sockets[slot].generation;
+        let lid = SocketId { slot: slot as u32, generation };
+        let Ok(Sock::Tcp(t)) = self.slot(lid) else { return };
+        let opts = Self::tcp_opts(t);
+        let TcpKind::Listen(l) = &t.kind else { return };
+        if l.queue.len() + l.pending >= l.backlog {
+            // Windows refuses a full backlog with a RST.
+            self.dropped(Drop::TcpBacklogFull);
+            return self.tcp_reset(now, drv, local, remote, s);
+        }
+        // The limit on half-open connections: the oldest goes.
+        let max = self.timing.tcp.half_open_max;
+        loop {
+            self.half_open.retain(|&c| matches!(self.sockets.get(c.slot as usize), Some(Slot { generation, sock: Some(Sock::Tcp(t)) }) if *generation == c.generation && matches!(&t.kind, TcpKind::Conn { conn, .. } if conn.state == TcpState::SynReceived)));
+            if self.half_open.len() < max {
+                break;
+            }
+            let Some(old) = self.half_open.pop_front() else { break };
+            self.dropped(Drop::TcpHalfOpenDropped);
+            self.with_conn(now, drv, old.slot as usize, |c, _| c.forget());
+        }
+        if !self.has_room() && !self.reclaim_time_wait() {
+            return self.dropped(Drop::TcpNoMemory);
+        }
+        let (IpAddr::V4(ours), IpAddr::V4(theirs)) = (local.addr, remote.addr) else { return };
+        let Ok((i, _, _)) = self.route(theirs, Some(ours)) else { return self.dropped(Drop::NoRoute) };
+        let mss = (self.ifaces[i].mtu - IP_HEADER - tseg::HEADER).min(65_535) as u16;
+        let iss = tcp::isn(&self.tcp_secret, local, remote, now);
+        let mut tt = self.timing.tcp;
+        tt.rcvbuf = opts.rcvbuf;
+        tt.sndbuf = opts.sndbuf;
+        let mut out = Vec::new();
+        let mut conn = {
+            let mut ctx = tcp::Ctx { now, t: &tt, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp };
+            Conn::accept(local, remote, s, iss, mss, &mut ctx)
+        };
+        conn.nodelay = opts.nodelay;
+        conn.keepalive = opts.keepalive;
+        let sock = TcpSock { local: Some(local), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, close_pending: false };
+        let Ok(id) = self.new_socket(Sock::Tcp(Box::new(sock))) else { return self.dropped(Drop::TcpNoMemory) };
+        self.tcp_conns.insert((local, remote), id.slot);
+        if let Ok(Sock::Tcp(t)) = self.slot(lid) {
+            if let TcpKind::Listen(l) = &mut t.kind {
+                l.pending += 1;
+            }
+        }
+        self.half_open.push_back(id);
+        self.tcp_flush(now, drv, out);
+        self.tcp_after(id.slot as usize);
+    }
+
+    fn conn_slot(&mut self, id: SocketId) -> Result<usize, Error> {
+        match &self.tcp_sock(id)?.kind {
+            TcpKind::Conn { .. } => Ok(id.slot as usize),
+            _ => Err(Error::NotConnected),
+        }
+    }
+
+    /// Queues data; returns how much the send buffer took (WouldBlock when
+    /// it is full).
+    pub fn tcp_send(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, data: &[u8]) -> Result<usize, Error> {
+        let k = self.conn_slot(id)?;
+        self.with_conn(now, drv, k, |c, ctx| c.send(data, ctx)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// Reads received data; Ok(0) at the end of the stream.
+    pub fn tcp_recv(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, buf: &mut [u8]) -> Result<usize, Error> {
+        let k = self.conn_slot(id)?;
+        self.with_conn(now, drv, k, |c, ctx| c.recv(buf, ctx)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// Shuts the write side (a FIN after the data).
+    pub fn tcp_shutdown(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId) -> Result<(), Error> {
+        let k = self.conn_slot(id)?;
+        self.with_conn(now, drv, k, |c, ctx| c.shutdown(ctx)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// Resets the connection (a RST now; SO_LINGER of zero).
+    pub fn tcp_abort(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId) -> Result<(), Error> {
+        let k = self.conn_slot(id)?;
+        self.with_conn(now, drv, k, |c, ctx| c.abort(ctx));
+        Ok(())
+    }
+
+    /// Closes a TCP socket now: a listener resets the connections it has
+    /// not handed out; a connection closes gracefully (or is reset when
+    /// data was left unread) and finishes on its own.
+    pub fn tcp_close(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId) -> Result<(), Error> {
+        self.tcp_sock(id)?;
+        let s = &mut self.sockets[id.slot as usize];
+        s.generation = s.generation.wrapping_add(1);
+        self.tcp_close_slot(now, drv, id.slot as usize);
+        Ok(())
+    }
+
+    fn tcp_close_slot(&mut self, now: u64, drv: &mut dyn Driver, slot: usize) {
+        let what = {
+            let Some(Some(Sock::Tcp(t))) = self.sockets.get_mut(slot).map(|s| &mut s.sock) else { return };
+            t.close_pending = false;
+            match &t.kind {
+                TcpKind::Fresh => 0,
+                TcpKind::Listen(_) => 1,
+                TcpKind::Conn { .. } => 2,
+            }
+        };
+        match what {
+            0 => self.tcp_free(slot),
+            1 => {
+                let children: Vec<usize> = self
+                    .sockets
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| matches!(&s.sock, Some(Sock::Tcp(t)) if matches!(&t.kind, TcpKind::Conn { parent: Some(p), .. } if p.slot as usize == slot)))
+                    .map(|(k, _)| k)
+                    .collect();
+                for c in children {
+                    self.with_conn(now, drv, c, |conn, ctx| {
+                        conn.orphan = true;
+                        conn.abort(ctx)
+                    });
+                }
+                self.tcp_free(slot);
+            }
+            _ => {
+                self.with_conn(now, drv, slot, |c, ctx| c.close(ctx));
+            }
+        }
+    }
+
+    pub fn tcp_state(&mut self, id: SocketId) -> Result<TcpState, Error> {
+        Ok(match &self.tcp_sock(id)?.kind {
+            TcpKind::Fresh => TcpState::Closed,
+            TcpKind::Listen(_) => TcpState::Listen,
+            TcpKind::Conn { conn, .. } => conn.state,
+        })
+    }
+
+    /// Something to read, a connection to accept, the end of the stream or
+    /// an error.
+    pub fn tcp_readable(&mut self, id: SocketId) -> bool {
+        match self.tcp_sock(id).map(|t| &t.kind) {
+            Ok(TcpKind::Listen(l)) => !l.queue.is_empty(),
+            Ok(TcpKind::Conn { conn, .. }) => conn.unread() > 0 || conn.at_eof() || conn.error.is_some() || conn.state == TcpState::Closed,
+            _ => false,
+        }
+    }
+
+    /// Room to send, or an error (connected, or the connect failed).
+    pub fn tcp_writable(&mut self, id: SocketId) -> bool {
+        match self.tcp_sock(id).map(|t| &t.kind) {
+            Ok(TcpKind::Conn { conn, .. }) => conn.error.is_some() || conn.state == TcpState::Closed || (matches!(conn.state, TcpState::Established | TcpState::CloseWait) && conn.send_space() > 0),
+            _ => false,
+        }
+    }
+
+    /// TCP_NODELAY: Nagle off.
+    pub fn tcp_set_nodelay(&mut self, id: SocketId, on: bool) -> Result<(), Error> {
+        let t = self.tcp_sock(id)?;
+        t.nodelay = on;
+        if let TcpKind::Conn { conn, .. } = &mut t.kind {
+            conn.nodelay = on;
+        }
+        Ok(())
+    }
+
+    /// SO_KEEPALIVE.
+    pub fn tcp_set_keepalive(&mut self, now: u64, id: SocketId, on: bool) -> Result<(), Error> {
+        let timing = self.timing.tcp;
+        let t = self.tcp_sock(id)?;
+        t.keepalive = on;
+        if let TcpKind::Conn { conn, .. } = &mut t.kind {
+            conn.set_keepalive(on, now, &timing);
+            if let Some(d) = conn.deadline() {
+                self.timers.arm(Kind::Tcp(id.slot), d);
+            }
+        }
+        Ok(())
+    }
+
+    /// SO_RCVBUF and SO_SNDBUF, before the socket connects or listens.
+    pub fn tcp_set_buffers(&mut self, id: SocketId, rcvbuf: usize, sndbuf: usize) -> Result<(), Error> {
+        let t = self.tcp_sock(id)?;
+        if !matches!(t.kind, TcpKind::Fresh) || rcvbuf == 0 || sndbuf == 0 {
+            return Err(Error::Invalid);
+        }
+        t.rcvbuf = rcvbuf.min(1 << 24);
+        t.sndbuf = sndbuf.min(1 << 24);
+        Ok(())
+    }
+
+    fn tcp_info_of(id: SocketId, t: &TcpSock) -> TcpInfo {
+        let mut i = TcpInfo {
+            id,
+            local: t.local,
+            remote: None,
+            state: TcpState::Closed,
+            orphan: t.close_pending,
+            unread: 0,
+            unsent: 0,
+            out_of_order: 0,
+            ooo_ranges: 0,
+            accept_queue: 0,
+            mss: 0,
+            cwnd: 0,
+            snd_wnd: 0,
+            rcv_wnd: 0,
+            srtt_us: None,
+            rto_us: 0,
+            retransmitted: 0,
+            error: None,
+        };
+        match &t.kind {
+            TcpKind::Fresh => {}
+            TcpKind::Listen(l) => {
+                i.state = TcpState::Listen;
+                i.accept_queue = l.queue.len();
+            }
+            TcpKind::Conn { conn: c, .. } => {
+                i.remote = Some(c.remote);
+                i.state = c.state;
+                i.orphan |= c.orphan;
+                i.unread = c.unread();
+                i.unsent = c.unsent();
+                i.out_of_order = c.out_of_order_bytes();
+                i.ooo_ranges = c.out_of_order_ranges();
+                i.mss = c.mss;
+                i.cwnd = c.cwnd();
+                i.snd_wnd = c.snd_wnd;
+                i.rcv_wnd = c.rcv_wnd();
+                i.srtt_us = c.srtt;
+                i.rto_us = c.rto;
+                i.retransmitted = c.retransmitted;
+                i.error = c.error;
+            }
+        }
+        i
+    }
+
+    pub fn tcp_info(&mut self, id: SocketId) -> Result<TcpInfo, Error> {
+        let t = self.tcp_sock(id)?;
+        Ok(Self::tcp_info_of(id, t))
+    }
+
+    /// Every TCP socket, with connections still closing.
+    pub fn tcp_sockets(&self) -> Vec<TcpInfo> {
+        self.sockets
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| match &s.sock {
+                Some(Sock::Tcp(t)) => Some(Self::tcp_info_of(SocketId { slot: k as u32, generation: s.generation }, t)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The connection of a socket, for tests that look inside.
+    pub fn tcp_conn(&mut self, id: SocketId) -> Option<&Conn> {
+        match &self.tcp_sock(id).ok()?.kind {
+            TcpKind::Conn { conn, .. } => Some(conn),
+            _ => None,
         }
     }
 }

@@ -338,7 +338,20 @@ fn net_stack() {
                 out.push(format!("  echo socket (identifier {})", k.dropped));
             }
         }
+        for t in s.tcp_sockets() {
+            let a = |x: Option<opos_net::SockAddr>| x.map_or(String::from("*"), |a| format!("{a}"));
+            let detail = match t.state {
+                opos_net::tcp::State::Listen => format!("{} waiting to be accepted", t.accept_queue),
+                _ => format!("{} unread, {} unsent, MSS {}, RTO {} ms{}", t.unread, t.unsent, t.mss, t.rto_us / 1000, t.error.map(|e| format!(", {e:?}")).unwrap_or_default()),
+            };
+            out.push(format!("  TCP {} {} {}{} ({detail})", a(t.local), a(t.remote), t.state.name(), if t.orphan { " (closed)" } else { "" }));
+        }
         let st = &s.stats;
+        let tc = &st.tcp;
+        out.push(format!(
+            "  TCP: {} in, {} out, {} active opens, {} passive opens, {} retransmitted ({} fast, {} timeouts), {} resets in, {} out, {} challenge ACKs, {} timed out",
+            tc.segs_in, tc.segs_out, tc.active_opens, tc.passive_opens, tc.retransmits, tc.fast_retransmits, tc.timeouts, tc.resets_in, tc.resets_out, tc.challenge_acks, tc.timed_out
+        ));
         out.push(format!(
             "  IPv4: {} in, {} delivered, {} out, {} fragments in, {} reassembled, {} fragments out; ICMP {} in, {} out ({} errors); UDP {} in, {} out; ARP {} in, {} requests, {} replies, {} probes, {} announcements; {} conflicts",
             st.ip_in, st.ip_delivered, st.ip_out, st.fragments_in, st.reassembled, st.fragments_out, st.icmp_in, st.icmp_out, st.icmp_errors_out, st.udp_in, st.udp_out, st.arp_in, st.arp_requests_out, st.arp_replies_out, st.arp_probes_out, st.arp_announcements_out, st.conflicts

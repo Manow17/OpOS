@@ -12,8 +12,9 @@
 //!   wakes it). With nothing to do and no deadline it does not run.
 //! * Each interface has a LUID, a GUID and its configuration in the
 //!   registry ([`config`]); the DHCP client's leases are written there.
-//! * [`UdpSocket`] and [`Pinger`] are the kernel's own sockets (the tests
-//!   and the shell's `ping`); programs get sockets in Phase 6 piece 5.
+//! * [`UdpSocket`], [`TcpSocket`] and [`Pinger`] are the kernel's own
+//!   sockets (the tests and the shell's `ping`); programs get sockets in
+//!   Phase 6 piece 5.
 //!
 //! Nothing that can wait for another process runs under the lock: events
 //! (leases for the registry, wake-ups of waiting sockets) are collected
@@ -30,8 +31,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use opos_net::stack::{Datagram, EchoEvent, Error, Event, SocketId, Stack, Timing};
-use opos_net::{Driver, Ipv4};
+use opos_net::stack::{Datagram, EchoEvent, Error, Event, SocketId, Stack, TcpInfo, Timing};
+use opos_net::tcp::State;
+use opos_net::{Driver, Ipv4, SockAddr};
 
 pub use config::Identity;
 
@@ -379,5 +381,156 @@ impl Pinger {
 impl Drop for Pinger {
     fn drop(&mut self) {
         with(|s, _, _| s.close(self.0));
+    }
+}
+
+/// Waits until `f` gives an answer or `timeout_ms` passes, waking when a
+/// socket may have changed. `f` runs with the stack's lock taken and
+/// returns None to wait on.
+pub fn wait_for<R>(timeout_ms: u64, mut f: impl FnMut(&mut Stack, &mut dyn Driver, u64) -> Option<R>) -> Option<R> {
+    let deadline = crate::arch::cpu::rdtsc().saturating_add(time::us_to_ticks(timeout_ms * 1000));
+    loop {
+        let seen = SOCKET_SEQ.load(Ordering::Acquire);
+        if let Some(r) = with(&mut f)? {
+            return Some(r);
+        }
+        if !wait_socket(seen, deadline) && crate::arch::cpu::rdtsc() >= deadline {
+            return None;
+        }
+    }
+}
+
+/// A TCP socket inside the kernel (the tests).
+pub struct TcpSocket(SocketId);
+
+impl TcpSocket {
+    pub fn open() -> Result<TcpSocket, Error> {
+        with(|s, _, _| s.tcp_open()).unwrap_or(Err(Error::NoBuffers)).map(TcpSocket)
+    }
+
+    /// The stack's id of it, for a test that drives two sockets under one
+    /// lock.
+    pub fn id(&self) -> SocketId {
+        self.0
+    }
+
+    pub fn bind(&self, addr: Ipv4, port: u16) -> Result<SockAddr, Error> {
+        with(|s, _, _| s.tcp_bind(self.0, SockAddr::v4(addr, port))).unwrap_or(Err(Error::BadSocket))
+    }
+
+    pub fn listen(&self, backlog: usize) -> Result<(), Error> {
+        with(|s, _, _| s.tcp_listen(self.0, backlog)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    pub fn set_nodelay(&self, on: bool) -> Result<(), Error> {
+        with(|s, _, _| s.tcp_set_nodelay(self.0, on)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// The next connection, waiting up to `timeout_ms`.
+    pub fn accept(&self, timeout_ms: u64) -> Result<(TcpSocket, SockAddr), Error> {
+        wait_for(timeout_ms, |s, _, _| match s.tcp_accept(self.0) {
+            Err(Error::WouldBlock) => None,
+            r => Some(r),
+        })
+        .unwrap_or(Err(Error::TimedOut))
+        .map(|(id, from)| (TcpSocket(id), from))
+    }
+
+    /// Connects, waiting up to `timeout_ms` for the connection (or its
+    /// failure).
+    pub fn connect(&self, addr: Ipv4, port: u16, timeout_ms: u64) -> Result<(), Error> {
+        with(|s, d, now| s.tcp_connect(now, d, self.0, SockAddr::v4(addr, port))).unwrap_or(Err(Error::BadSocket))?;
+        wait_for(timeout_ms, |s, _, _| match s.tcp_state(self.0) {
+            Ok(State::SynSent | State::SynReceived) => None,
+            Ok(State::Closed) => Some(Err(s.tcp_info(self.0).ok().and_then(|i| i.error).unwrap_or(Error::NotConnected))),
+            Ok(_) => Some(Ok(())),
+            Err(e) => Some(Err(e)),
+        })
+        .unwrap_or(Err(Error::TimedOut))
+    }
+
+    /// Queues all of `data`, waiting for room up to `timeout_ms` in all.
+    pub fn send_all(&self, data: &[u8], timeout_ms: u64) -> Result<(), Error> {
+        let mut done = 0;
+        let r = wait_for(timeout_ms, |s, d, now| {
+            loop {
+                if done == data.len() {
+                    return Some(Ok(()));
+                }
+                match s.tcp_send(now, d, self.0, &data[done..]) {
+                    Ok(n) => done += n,
+                    Err(Error::WouldBlock) => return None,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        });
+        r.unwrap_or(Err(Error::TimedOut))
+    }
+
+    /// Reads what has come (Ok(0) at the end of the stream), waiting up to
+    /// `timeout_ms` for something.
+    pub fn recv(&self, buf: &mut [u8], timeout_ms: u64) -> Result<usize, Error> {
+        // At most 64 KiB under the lock at a time.
+        let n = buf.len().min(65_536);
+        let mut tmp = alloc::vec![0u8; n];
+        let r = wait_for(timeout_ms, |s, d, now| match s.tcp_recv(now, d, self.0, &mut tmp) {
+            Err(Error::WouldBlock) => None,
+            r => Some(r),
+        })
+        .unwrap_or(Err(Error::WouldBlock))?;
+        buf[..r].copy_from_slice(&tmp[..r]);
+        Ok(r)
+    }
+
+    /// Reads to the end of the stream (at most `limit` bytes).
+    pub fn recv_to_end(&self, limit: usize, timeout_ms: u64) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        let mut buf = alloc::vec![0u8; 65_536];
+        let deadline = crate::arch::cpu::rdtsc().saturating_add(time::us_to_ticks(timeout_ms * 1000));
+        loop {
+            let left = time::ticks_to_us(deadline.saturating_sub(crate::arch::cpu::rdtsc())) / 1000;
+            if left == 0 {
+                return Err(Error::TimedOut);
+            }
+            match self.recv(&mut buf, left) {
+                Ok(0) => return Ok(out),
+                Ok(n) if out.len() + n <= limit => out.extend_from_slice(&buf[..n]),
+                Ok(_) => return Err(Error::MessageSize),
+                Err(Error::WouldBlock) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Shuts the write side (a FIN after the data).
+    pub fn shutdown(&self) -> Result<(), Error> {
+        with(|s, d, now| s.tcp_shutdown(now, d, self.0)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// Resets the connection.
+    pub fn abort(&self) {
+        with(|s, d, now| s.tcp_abort(now, d, self.0));
+    }
+
+    pub fn state(&self) -> Option<State> {
+        with(|s, _, _| s.tcp_state(self.0).ok()).flatten()
+    }
+
+    pub fn info(&self) -> Option<TcpInfo> {
+        with(|s, _, _| s.tcp_info(self.0).ok()).flatten()
+    }
+
+    /// Waits up to `timeout_ms` for the connection to reach `want` (or
+    /// Closed).
+    pub fn wait_state(&self, timeout_ms: u64, want: impl Fn(State) -> bool) -> Option<State> {
+        wait_for(timeout_ms, |s, _, _| s.tcp_state(self.0).ok().filter(|&st| want(st) || st == State::Closed))
+    }
+}
+
+impl Drop for TcpSocket {
+    /// Closes it: the connection finishes gracefully on its own (or is
+    /// reset when data was left unread).
+    fn drop(&mut self) {
+        with(|s, d, now| s.tcp_close(now, d, self.0));
     }
 }

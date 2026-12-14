@@ -1,4 +1,4 @@
-//! IPv4 and Ethernet addresses.
+//! IP and Ethernet addresses.
 
 use core::fmt;
 
@@ -133,6 +133,84 @@ impl fmt::Display for Ipv4 {
 impl fmt::Debug for Ipv4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
+    }
+}
+
+/// An address of either family. Structures that outlive a datagram (TCP's
+/// connections, from piece 3) take this, so IPv6 (piece 8) changes no
+/// structure; for now only IPv4 is routed.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IpAddr {
+    V4(Ipv4),
+    V6([u8; 16]),
+}
+
+impl IpAddr {
+    pub const UNSPECIFIED_V4: IpAddr = IpAddr::V4(Ipv4::UNSPECIFIED);
+
+    pub fn v4(self) -> Option<Ipv4> {
+        match self {
+            IpAddr::V4(a) => Some(a),
+            IpAddr::V6(_) => None,
+        }
+    }
+
+    pub fn is_unspecified(self) -> bool {
+        match self {
+            IpAddr::V4(a) => a.is_unspecified(),
+            IpAddr::V6(a) => a == [0; 16],
+        }
+    }
+}
+
+impl From<Ipv4> for IpAddr {
+    fn from(a: Ipv4) -> IpAddr {
+        IpAddr::V4(a)
+    }
+}
+
+impl fmt::Display for IpAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IpAddr::V4(a) => fmt::Display::fmt(a, f),
+            IpAddr::V6(a) => {
+                for (k, w) in a.chunks_exact(2).enumerate() {
+                    if k > 0 {
+                        f.write_str(":")?;
+                    }
+                    write!(f, "{:x}", u16::from_be_bytes([w[0], w[1]]))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl fmt::Debug for IpAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// An address and a port.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SockAddr {
+    pub addr: IpAddr,
+    pub port: u16,
+}
+
+impl SockAddr {
+    pub const fn v4(addr: Ipv4, port: u16) -> SockAddr {
+        SockAddr { addr: IpAddr::V4(addr), port }
+    }
+}
+
+impl fmt::Display for SockAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.addr {
+            IpAddr::V4(a) => write!(f, "{a}:{}", self.port),
+            IpAddr::V6(_) => write!(f, "[{}]:{}", self.addr, self.port),
+        }
     }
 }
 

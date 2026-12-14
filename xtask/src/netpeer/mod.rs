@@ -46,6 +46,7 @@ pub mod frame;
 pub mod ip;
 pub mod ipv4;
 mod scripts;
+pub mod tcp;
 
 use crate::qemu::Qmp;
 use frame::{Decoder, Ether, GUEST_MAC, PEER_MAC};

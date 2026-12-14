@@ -98,6 +98,12 @@ fn take_lease(i: u32, terms: &str) -> Result<u64, String> {
     Ok(ms_since(t))
 }
 
+/// For the TCP tests: the peer's queue emptied and 192.0.2.15 leased.
+pub(super) fn peer_ready() -> Result<(), String> {
+    let i = peer_side()?;
+    leased(i)
+}
+
 /// Makes sure the peer's interface holds 192.0.2.15 with a long lease.
 fn leased(i: u32) -> Result<(), String> {
     let long = net::with(|s, _, _| s.interface(i).and_then(|f| f.lease.as_ref()).is_some_and(|l| l.addr == GUEST_IP && l.lease_s >= 3600)).unwrap_or(false);

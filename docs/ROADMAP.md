@@ -723,7 +723,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 2, 9, 10a, 10b, 10c, 10d and 10e done)
+## Phase 6: networking (in progress: pieces 1, 2, 3, 9, 10a, 10b, 10c, 10d and 10e done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -840,7 +840,7 @@ fail the suite.
    (declined), INIT-REBOOT after the link goes down and up, two stacks on
    a lossy simulated link, and the loopback interface without a device.
    Details in [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
-3. **TCP: connections and reliable transfer.** RFC 9293's state machine
+3. **TCP: connections and reliable transfer.** *Done.* RFC 9293's state machine
    (simultaneous open and close, TIME_WAIT, the rules for RST),
    sequence checks with RFC 5961's challenge ACKs, initial sequence
    numbers by RFC 6528, ephemeral ports by RFC 6056 from Windows's range
@@ -862,6 +862,30 @@ fail the suite.
    source and sink); OPOS-METRIC `net_tcp` (MB a second each way: loopback
    and through slirp) and `net_tcp_connect` (connections a second on
    loopback).
+   *Built as planned, with these differences:* the initial congestion
+   window is RFC 5681's two to four segments (Windows's ten comes with
+   CUBIC in piece 4), and a timeout sends again from the first
+   unacknowledged byte (go-back-N, until SACK). Where `netsh` shows no
+   value the documented defaults of the `Tcpip\Parameters` values are
+   used, not measured: data retransmitted five times, a SYN-ACK twice,
+   TIME-WAIT 120 s, FIN-WAIT-2 120 s, keep-alives after two hours, then
+   ten a second apart. A SYN to a full backlog (200 at most) is refused
+   with a RST, as Windows is said to (not measured); half-open
+   connections are 1,024 for the stack, the oldest dropped first.
+   Challenge ACKs: a bucket of ten, one more each 500 ms (RFC 5961's
+   example; Windows's figure is not visible). Ephemeral ports by RFC
+   6056's first algorithm (random), as UDP's. ICMP unreachable ends a
+   connection only in SYN-SENT (RFC 5461); TCP's datagrams go with DF
+   clear until path MTU discovery (piece 4). Loopback's MSS is 65,495
+   (its MTU of 65,535 less 40), so with a 64 KiB window and
+   no window scaling one segment is in flight there. The two-stack test
+   allows fifteen retransmissions rather than five, since over 2,000
+   seeds one segment lost six times running is expected, and checks that
+   every recovery mechanism ran. `net_tcp` is measured on loopback with
+   both directions at once and through slirp; the peer's sink as a
+   throughput figure and processor time per MB are left for piece 4. The
+   shell's `net` lists TCP connections and counters. Details in
+   [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
 4. **TCP: throughput and recovery.** Window scaling and timestamps (RFC
    7323; timestamps answered but not offered, Windows's "allowed"), SACK
    (RFC 2018) with SACK-based loss recovery (RFC 6675) and proportional

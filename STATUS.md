@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-14 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) in progress: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); piece 1 (virtio-net, the network device interface, the kernel's random numbers and the test network) is built; piece 10d (the rest of comdlg32) built; piece 10a (ellipses and curves as Windows draws them, CS_PARENTDC, the review's user32 and gdi32 findings) built; piece 10e (CopyFile, SetFileTime and the kernel's findings) built; piece 9 (the e1000e) built; piece 2 (IPv4, ARP, ICMP, UDP, the DHCP client and loopback in the kernel, with the network step on slirp) built; piece 10b (the light theme) built; piece 10c (selecting, copying and pasting in the Terminal, the console's findings) built
+**Last updated:** 2026-12-14 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) in progress: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); piece 1 (virtio-net, the network device interface, the kernel's random numbers and the test network) is built; piece 10d (the rest of comdlg32) built; piece 10a (ellipses and curves as Windows draws them, CS_PARENTDC, the review's user32 and gdi32 findings) built; piece 10e (CopyFile, SetFileTime and the kernel's findings) built; piece 9 (the e1000e) built; piece 2 (IPv4, ARP, ICMP, UDP, the DHCP client and loopback in the kernel, with the network step on slirp) built; piece 10b (the light theme) built; piece 10c (selecting, copying and pasting in the Terminal, the console's findings) built; piece 3 (TCP: connections and reliable transfer, in the kernel) built
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -11,7 +11,7 @@ partial or missing.
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
 execution policy allows scripts):
 
-1. **340 host unit tests** (the counts below as the run of Phase 6 piece 2, rebased on pieces 10a, 10e and 9, printed them).
+1. **400 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them).
    - 31 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
@@ -29,8 +29,11 @@ execution policy allows scripts):
      checks (right, wrong header, wrong segment, both, no UDP checksum,
      padding after the datagram, a frame too short); since piece 2 the peer's
      own IPv4, ICMP, UDP and DHCP encoders and reassembly, slirp's QEMU
-     arguments on either model, and the harness's UDP echo service.
-   - 60 for the protocol stack (`opos-net`, Phase 6 piece 2, run in
+     arguments on either model, and the harness's UDP echo service; since
+     piece 3 the peer's own TCP segments (checksum over the
+     pseudo-header, options, sequence order across the wrap) and the
+     harness's TCP service (echo, source and sink, a wrong byte reported).
+   - 113 for the protocol stack (`opos-net`, Phase 6 pieces 2 and 3, run in
      release by their own step): hand-made packets for every rule of the
      Ethernet, ARP, IPv4, ICMP and UDP headers (each refusal counted under
      its reason), addresses and masks, fragments of one datagram in all 24
@@ -48,9 +51,24 @@ execution policy allows scripts):
      link, clean (everything delivered once) and losing 5% and duplicating
      3% (200 seeded runs: only what was sent arrives, intact); and a million mutated packets of each
      protocol (ARP, IPv4 with ICMP, UDP, fragments, DHCP) that may only be
-     dropped, counted and bounded. The network peer's own IPv4, ARP, ICMP,
-     UDP and DHCP encoders and the harness's UDP echo service are among
-     the harness's tests.
+     dropped, counted and bounded. Since piece 3, TCP: the segment format
+     and sequence arithmetic, Reno's window, the sequence numbers; 41
+     exchanges written out segment by segment (every opening and closing
+     path with simultaneous open and close, TIME-WAIT, each RST and SYN
+     rule with RFC 5961's challenge ACKs, SYN-SENT's rules, the SYN,
+     SYN-ACK and data back-offs to their timeouts at 1, 2, 4, 8 and 16 s
+     and 300 ms doubling, RTT samples, delayed ACKs, Nagle, silly-window
+     avoidance, zero-window probes, keep-alives, MSS, out-of-order data
+     and its 256-range limit, fast retransmit and NewReno, closes with
+     unread data, FIN-WAIT-2's timeout, listeners' backlog and half-open
+     limits, ICMP errors, 200 KB on loopback); two stacks on a link that
+     loses up to 5%, duplicates and reorders, each side a random program
+     of writes, reads, shutdowns and closes (2,000 seeds, every stream
+     byte-exact both ways and every connection closed; tens of thousands
+     of seeds passed while it was built); and a million mutated TCP
+     segments. The network peer's own IPv4, ARP, ICMP, UDP, DHCP and TCP
+     encoders and the harness's UDP echo and TCP services are among the
+     harness's tests.
    - 15 for `opos-crypto` (Phase 6 piece 1): ChaCha20 against every test
      vector of RFC 8439's sections 2.1-2.4 and appendices A.1 (all five)
      and A.2 (the third), the keystream however the data is cut, the
@@ -376,7 +394,7 @@ execution policy allows scripts):
    network devices: one on the harness's frame-level peer (192.0.2.0/24, the
    peer at 192.0.2.1 as router and DHCP server, scripted through
    `OPOS-NETPEER` lines) and one on QEMU's slirp (10.0.2.0/24), with the
-   harness's UDP echo service on the host's 127.0.0.1. Its 12 tests: the
+   harness's UDP echo and TCP services on the host's 127.0.0.1. Its 22 tests: the
    loopback interface and both Ethernet interfaces with their LUIDs,
    GUIDs and registry keys; ping of 127.0.0.1, UDP between two sockets,
    a 60,000-byte datagram and port unreachable on loopback; a lease from
@@ -391,8 +409,16 @@ execution policy allows scripts):
    left with `DhcpIPAddress` 0.0.0.0); the link down and up with
    INIT-REBOOT asking for the last address; and through slirp a lease of
    10.0.2.15, UDP to the host's echo service through 10.0.2.2 and ping of
-   the gateway. The first run has virtio-net on the peer and the e1000e
-   on slirp, the second the other way round.
+   the gateway; and since piece 3 TCP: 16 MiB each way at once on
+   loopback, 500 connections opened and closed on loopback, a refused
+   connection, TIME-WAIT and an abort; against the peer's own TCP three
+   segments lost and sent again, segments reordered and duplicated, a
+   window closed for 3 s and probed, RSTs outside the window (ignored),
+   inside it (a challenge ACK) and exact (reset), a refused SYN and a SYN
+   to a closed port answered, two SYNs ignored and the third sent 1 s and
+   2 s later; and through slirp the host's TCP service: echo, a 64 MiB
+   source and a 64 MiB sink. The first run has virtio-net on the peer and
+   the e1000e on slirp, the second the other way round.
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
    the emulated PS/2 keyboard, runs `run hello`, `net` (the virtio-net on a
@@ -859,7 +885,31 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-14, Phase 6 piece 2, IPv4 and the network step,
+Last run (2026-12-14, Phase 6 piece 3, TCP, on piece 10c; QEMU 11.1 on Windows 11): **400/400
+host tests (57 new: 53 of `opos-net`, 4 of the harness), 123/123 kernel
+tests, the network step twice with 22/22 each (10 new for TCP;
+virtio-net on the peer and the e1000e on slirp, then the other way
+round), the shell session, the desktop screenshot test on both display
+back ends (100 scenes on each, each equal to its reference image;
+`settings-wallpaper`, `settings-accent` and `settings-light` changed:
+Settings shows 494 MB of memory where it showed 495, the kernel being
+larger by TCP, the only pixels that differ from piece 10c's images),
+and install / boot from disk / power-cut recovery (fsck clean, all 85
+synced files complete, registry kept) passed. 502 of the 534 Windows C
+and C++ program builds matched Windows; the other 32 were not compared,
+each for a reason the host gave (someone was using its mouse, keyboard
+or desktop: `indrag`, `insend`, `menutrack`, `wndminmax`, `wndshow`,
+`wndtopmost`; its keyboard layout was US-International: `inkeys`, and
+`clipbrd`'s locale). 0 compiler warnings.** The figures, on a busy
+host: the system call round trip 592-598 ns; boot to `OPOS-READY`
+2.42 s; TCP on loopback 34.9-35.3 MB/s each way with both directions
+at once (one segment of 65,495 bytes in a 64 KiB window: no window
+scaling until piece 4) and 3,244-3,446 connections a second; through
+slirp to the host 19-24 MB/s out and 57-62 MB/s in. The run before on
+cbc1376 (the same code, a less busy moment) gave loopback 34-54 MB/s,
+2,865-4,337 connections a second and slirp 29-53 out, 86-101 in.
+
+The run before (2026-12-14, Phase 6 piece 2, IPv4 and the network step,
 rebased on pieces 10a, 10e and 9; QEMU 11.1 on Windows 11): **340/340
 host tests (65 new: 60 of `opos-net`, 5 of the harness), 123/123 kernel
 tests (virtio-net and the e1000e each on a peer of its own), the new
@@ -1305,6 +1355,8 @@ and has a regression test. The most serious:
 | The kernel's ChaCha20 generator (`kernel_random`) | 59-68 MB/s |
 | Echo round trips (`net_ping`, Phase 6 piece 2; two network steps after the rebase on piece 9, each model on the peer's link once and on slirp once, a busy host) | loopback (32 bytes, 200 times) 48-55 µs on average, 22-25 µs at least; to the peer (56 bytes, 100 times) through virtio-net 236-648 µs, through the e1000e 391-424 µs (90-229 µs at least on either); the peer's to the guest 99-504 µs; slirp's gateway (20 times) through virtio-net 104-117 µs, through the e1000e 694-702 µs (45-55 µs at least; the gap is not examined: piece 9's adaptive interrupt throttling is the likely cause). Before the rebase, virtio-net on both links in five runs: loopback 48-68, the peer 357-378, slirp 100-143 µs |
 | UDP request and response (`net_udp_rr`, same runs) | loopback (4 bytes, 500 times) 67-76 µs; the peer's echo (64 bytes, 300 times) through virtio-net 142-357 µs, through the e1000e 318-576 µs; the host's echo service through slirp (24 bytes, 100 times) through virtio-net 195-199 µs, through the e1000e 228-631 µs |
+| TCP throughput (`net_tcp`, Phase 6 piece 3; two network steps, each model on slirp once, a busy host) | loopback, 16 MiB each way at once on one CPU: 34.9-35.3 MB/s each way (34-54 in an earlier run; MSS 65,495 and a 64 KiB window, so one segment in flight until window scaling); through slirp to the host's service, 64 MiB each way: out 19-24 MB/s, in 57-62 MB/s (earlier run 29-53 and 86-101), no retransmissions, smoothed RTT 2.3-3.0 ms |
+| TCP connections on loopback (`net_tcp_connect`, same runs) | 3,244-3,446 a second (connect, accept, one byte, both closed; 2,865-4,337 in the earlier run) |
 | DHCP, link up or DISCOVER to a lease (`net_dhcp`, same runs) | peer 3,020-3,027 ms, slirp 3,017-3,023 ms, the same on either model: the three ARP probes a second apart before the address is used are 3 s of it |
 | Idle CPU (shell waiting for input, 3 s) | 100.0 % on all 4 CPUs, 1 timer interrupt in total |
 | QEMU host CPU while OpOS idles | 0.5-1 % of one host core |
@@ -1365,6 +1417,7 @@ measured.
 | e1000e (Phase 6 piece 9) | Intel's 82574L from its datasheet: the reset sequence, the MAC address from the receive address registers (or the NVM), the link set up through the PHY's auto-negotiation and read from STATUS, rings of 256 descriptors (legacy receive, legacy and extended transmit) with 2 KiB buffers, the receive filter (own address, broadcast, all multicast), IPv4/TCP/UDP checksums filled in on transmit through context descriptors and checked on receive, MSI-X (receive, transmit, link change) with the receive interrupt throttled adaptively (none for a frame or two at a time, 8,000 a second for batches). Every descriptor the device writes back is checked (length, end of packet, frame errors). The interface gained checksum requests with a software fallback, checksum verdicts and the filter. | every network test on both devices, `net_checksum_offload`, `net_receive_filter`, `net_full_receive_ring_holds_frames`, `net_e1000e_interrupt_throttling` |
 | Network devices (Phase 6 piece 1) | The network device interface (`drivers/net.rs`: receive and transmit rings of 2 KiB DMA buffers, borrowed received frames, frames written straight into transmit buffers and padded to 60 bytes, the MAC address, the link and its changes, counters, test hooks), the list of interfaces ("Ethernet", index 2 on), the `net` thread draining them with interrupts off while it works, and virtio-net (one receive and one transmit queue, MSI-X, VIRTIO_NET_F_MAC and F_STATUS) checking every length and buffer the device reports. `net` in the kernel shell. The harness's frame-level peer on QEMU's `-netdev stream`; every QEMU run names its network devices (`-nic none` otherwise). | `net_interface_is_listed`, `net_frames_of_every_length`, `net_frames_burst`, `net_link_down_and_up`, `net_device_reports_are_checked`; the peer's host tests; `net` in the shell step |
 | IPv4 stack (Phase 6 piece 2) | `opos-net` (`net/stack`, no_std, no unsafe code) in the kernel behind one lock, run by the `net` thread with its timers: Ethernet II; ARP (RFC 826: 512 entries per interface, three tries a second apart, three packets held per address and 64 in all, reachable 15-45 s then stale, the merge rule); conflict detection and defence (RFC 5227 with Windows's three probes a second apart); IPv4 (RFC 791 and 1122: every header field checked, martian sources dropped, source routes dropped, TTL 128, routing by longest prefix then metric, fragmentation, reassembly within 64 datagrams, 64 fragments each, 1 MiB and 60 s, overlaps dropping the datagram); ICMP (echo, destination unreachable, time exceeded, parameter problem, errors rate-limited and quoting at most 548 bytes; errors received reach the socket); UDP (RFC 768: 64 KiB receive buffers, ephemeral ports 49152-65535 at random, broadcast by option); the loopback interface (127.0.0.0/8, MTU 65535); UDP and echo sockets inside the kernel; `ping` in the kernel shell with Windows's output; `net` lists addresses, neighbours, routes, sockets and counters. | 60 `opos-net` host tests (a million mutated packets per protocol, two stacks on a lossy link); `net_stack_interfaces`, `net_loopback`, `net_arp_both_ways`, `net_ping_both_ways`, `net_udp_echo`, `net_fragments`, `net_icmp_errors`, `net_slirp` in the network step; `net` and `ping` in the shell step |
+| TCP (Phase 6 piece 3) | `opos-net`'s TCP (`net/stack/src/tcp/`), written from RFC 9293: all eleven states with simultaneous open and close, TIME-WAIT of 120 s; RFC 5961's checks (RSTs exact or challenged, SYNs challenged, ACKs in range; challenge ACKs ten per 5 s); sequence numbers by RFC 6528 (ChaCha20 over the four-tuple and a 4 µs clock); ephemeral ports 49152-65535 at random (RFC 6056); RFC 6298's timer with Windows 11's 1 s initial and 300 ms minimum RTO, Karn's rule, SYN sent again four times, SYN-ACK twice, data five times; Reno with NewReno recovery behind a congestion-control interface (piece 4 adds CUBIC); the receive window never shrinking, silly-window avoidance both sides, zero-window probes; delayed ACKs every second segment or 40 ms; Nagle; keep-alives (two hours, then ten a second apart); MSS option (1460 on Ethernet, 536 by default); out-of-order data in up to 256 ranges; listeners with a backlog of up to 200 and 1,024 half-open connections; RST on close with unread data; ICMP unreachable ending a connect. Addresses of either family in every structure (IPv4 only until piece 8). TCP sockets inside the kernel (`net::TcpSocket`); `net` lists connections and counters. | 53 `opos-net` host tests (41 scripted exchanges, two stacks on a lossy link over 2,000 seeds, a million mutated segments); `net_tcp_loopback`, `net_tcp_connect_rate`, `net_tcp_states`, `net_tcp_peer_loss`, `net_tcp_peer_reorder`, `net_tcp_peer_zero_window`, `net_tcp_peer_rst`, `net_tcp_peer_refused`, `net_tcp_peer_syn_retries`, `net_tcp_slirp` in the network step |
 | DHCP client (Phase 6 piece 2) | RFC 2131 and 2132: DISCOVER with back-off (4, 8 ... 64 s, ±1 s), REQUEST, the offered address probed before use and DECLINEd on a conflict (ten seconds before trying again), renewal at T1 to the server and rebinding at T2 by broadcast (half the time left, at least 60 s), expiry, NAK, INIT-REBOOT with the last address when the link comes back or at boot; the subnet mask, routers, DNS servers, domain and lease times taken; the lease written where Windows writes it (`Tcpip\Parameters\Interfaces\{GUID}`: `DhcpIPAddress`, `DhcpSubnetMask`, `DhcpServer`, `DhcpDefaultGateway`, `DhcpNameServer`, `Lease`, `LeaseObtainedTime`, `T1`, `T2`, `LeaseTerminatesTime`), static `IPAddress`, `SubnetMask` and `DefaultGateway` read from there when `EnableDHCP` is 0. Each interface's identity as Windows keeps it: a key under the network class with `NetCfgInstanceId` (a random GUID), `NetLuidIndex` and `*IfType`, the connection's name, the LUID (type 6, indices from 32768; loopback type 24, index 0), the host name "OPOS". | DHCP host tests on simulated time; `net_dhcp_lease`, `net_arp_conflict`, `net_dhcp_lease_times`, `net_dhcp_init_reboot`, `net_slirp` in the network step |
 | Disk drivers | AHCI (SATA), NVMe and virtio-blk. Interrupt completion, a 30 s timeout that stops the device before the buffer is released, scatter lists from any kernel buffer (unaligned ones bounced), 32-bit DMA bounce buffers, FLUSH. | `disks_read_write_flush` on each controller type |
 | Partitions | GPT read and write with CRC checks and a fallback to the backup when the primary is damaged or unreadable; protective MBR; bounds on everything a table claims. | storage host tests, `volumes_partition_format_mount` |

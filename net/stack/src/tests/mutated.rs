@@ -1,4 +1,5 @@
-//! Mutated and truncated packets of every protocol through a whole stack:
+//! Mutated and truncated packets of every protocol (TCP's segments too)
+//! through a whole stack:
 //! no panic, every call returns, and nothing the stack keeps grows beyond
 //! its limits. Checksums are put right after most mutations, so the
 //! mutations reach the parsers behind them. A million packets of each
@@ -58,6 +59,18 @@ fn fix(f: &mut [u8]) {
             t[3] = 0;
             let c = csum(t);
             t[2..4].copy_from_slice(&c.to_be_bytes());
+        }
+        6 if t.len() >= 20 => {
+            t[16] = 0;
+            t[17] = 0;
+            let mut ps = Vec::new();
+            ps.extend_from_slice(&src.0);
+            ps.extend_from_slice(&dst.0);
+            ps.extend_from_slice(&[0, 6]);
+            ps.extend_from_slice(&(t.len() as u16).to_be_bytes());
+            ps.extend_from_slice(t);
+            let c = csum(&ps);
+            t[16..18].copy_from_slice(&c.to_be_bytes());
         }
         17 if t.len() >= 8 => {
             let len = usize::from(u16::from_be_bytes([t[4], t[5]]));
@@ -273,4 +286,100 @@ fn mutated_dhcp() {
         }
     }
     check_limits(&s);
+}
+
+/// TCP's limits: sockets, buffers, out-of-order ranges, half-open
+/// connections.
+fn check_tcp(s: &Stack) {
+    let t = &s.timing;
+    let socks = s.tcp_sockets();
+    assert!(socks.len() <= t.max_sockets, "{} TCP sockets", socks.len());
+    let half = socks.iter().filter(|i| i.state == crate::tcp::State::SynReceived).count();
+    assert!(half <= t.tcp.half_open_max);
+    for i in &socks {
+        assert!(i.unread + i.out_of_order <= t.tcp.rcvbuf, "{i:?}");
+        assert!(i.ooo_ranges <= t.tcp.ooo_ranges, "{i:?}");
+        assert!(i.unsent <= t.tcp.sndbuf, "{i:?}");
+    }
+}
+
+#[test]
+fn mutated_tcp() {
+    use crate::addr::SockAddr;
+    use crate::tcp::State;
+    let (mut s, mut w) = stack(false);
+    let l = s.tcp_open().unwrap();
+    s.tcp_bind(l, SockAddr::v4(Ipv4::UNSPECIFIED, 7)).unwrap();
+    s.tcp_listen(l, 8).unwrap();
+    // A connection of ours to the peer's port 80, kept going: (socket,
+    // our port, the peer's next sequence number, ours).
+    let connect = |s: &mut Stack, w: &mut Wire, t: u64| -> (crate::stack::SocketId, u16, u32, u32) {
+        let id = s.tcp_open().unwrap();
+        s.tcp_connect(t, w, id, SockAddr::v4(PEER, 80)).unwrap();
+        let syn = seen_tcp(&w.take().pop().unwrap());
+        let sa = tcp(PEER, 80, ME, syn.sport, 5000, syn.seq.wrapping_add(1), F_SYN | F_ACK, 30_000, &[2, 4, 5, 0xB4, 1, 3, 3, 7, 4, 2, 1, 1], &[]);
+        s.receive(t, w, IF, &ip_frame(OUR_MAC, PEER, ME, 6, &sa));
+        w.frames.clear();
+        (id, syn.sport, 5001, syn.seq.wrapping_add(1))
+    };
+    let mut conn = connect(&mut s, &mut w, 1_000_000);
+    let bases_for = |(_, port, them, us): (crate::stack::SocketId, u16, u32, u32)| -> Vec<Vec<u8>> {
+        let seg = |seq: u32, ack: u32, flags: u8, opts: &[u8], data: &[u8]| ip_frame(OUR_MAC, PEER, ME, 6, &tcp(PEER, 80, ME, port, seq, ack, flags, 30_000, opts, data));
+        let to7 = |sport: u16, seq: u32, ack: u32, flags: u8, opts: &[u8]| ip_frame(OUR_MAC, PEER, ME, 6, &tcp(PEER, sport, ME, 7, seq, ack, flags, 8000, opts, &[]));
+        vec![
+            seg(them, us, F_ACK | F_PSH, &[], &[0x41; 700]),
+            seg(them.wrapping_add(3000), us, F_ACK, &[], &[0x42; 1460]),
+            seg(them.wrapping_add(700), us, F_ACK | F_FIN, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2], &[0x43; 300]),
+            seg(them, us, F_ACK, &[], &[]),
+            seg(them, us.wrapping_add(1), F_ACK, &[], &[]),
+            seg(them, 0, F_RST, &[], &[]),
+            seg(them.wrapping_add(100), 0, F_RST, &[], &[]),
+            seg(them, us, F_SYN, &[2, 4, 2, 0], &[]),
+            to7(2000, 77, 0, F_SYN, &[2, 4, 5, 0xB4]),
+            to7(2001, 88, 0, F_SYN, &[2, 4, 5, 0xB4, 3, 3, 9, 0]),
+            to7(2000, 78, 1, F_ACK, &[]),
+            ip_frame(OUR_MAC, PEER, ME, 6, &tcp(PEER, 3000, ME, 9, 5, 0, F_SYN, 100, &[], b"to a closed port")),
+        ]
+    };
+    let mut bases = bases_for(conn);
+    let mut r = Rng(0x7C9);
+    let mut t = 1_000_000;
+    let mut buf = vec![0u8; 65_536];
+    for n in 0..PER_PROTOCOL {
+        let k = r.below(bases.len());
+        let f = mutate(&mut r, &bases[k], 34);
+        s.receive(t, &mut w, IF, &f);
+        t += 1 + r.below(2000) as u64;
+        if n % 64 == 0 {
+            s.poll(t, &mut w);
+            w.frames.clear();
+            // Read, write, accept and close, so every path stays busy;
+            // a connection that ended is made again.
+            let id = conn.0;
+            while s.tcp_recv(t, &mut w, id, &mut buf).is_ok_and(|k| k > 0) {}
+            let _ = s.tcp_send(t, &mut w, id, &[0x55; 3000]);
+            while let Ok((a, _)) = s.tcp_accept(l) {
+                if r.below(2) == 0 {
+                    let _ = s.tcp_close(t, &mut w, a);
+                } else {
+                    let _ = s.tcp_abort(t, &mut w, a);
+                    let _ = s.tcp_close(t, &mut w, a);
+                }
+            }
+            if !matches!(s.tcp_state(id), Ok(State::Established)) || n % 4096 == 0 {
+                let _ = s.tcp_close(t, &mut w, id);
+                conn = connect(&mut s, &mut w, t);
+            } else if let Some(c) = s.tcp_conn(id) {
+                conn.2 = c.rcv_nxt;
+                conn.3 = c.snd_una;
+            }
+            bases = bases_for(conn);
+            w.frames.clear();
+            check_limits(&s);
+            check_tcp(&s);
+        }
+    }
+    check_limits(&s);
+    check_tcp(&s);
+    assert!(s.stats.tcp.segs_in > PER_PROTOCOL as u64 / 4, "{:?}", s.stats.tcp);
 }

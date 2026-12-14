@@ -6,6 +6,8 @@
 mod dhcp_states;
 mod mutated;
 mod scripted;
+mod tcp_scripted;
+mod tcp_two_stacks;
 mod two_stacks;
 
 use crate::addr::{Ipv4, Mac};
@@ -130,6 +132,94 @@ pub fn arp(op: u16, sha: Mac, spa: Ipv4, tha: Mac, tpa: Ipv4) -> Vec<u8> {
     a.extend_from_slice(&tha);
     a.extend_from_slice(&tpa.0);
     a
+}
+
+/// A TCP segment with its checksum; `opts` must be a multiple of four
+/// bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn tcp(src: Ipv4, sport: u16, dst: Ipv4, dport: u16, seq: u32, ack: u32, flags: u8, win: u16, opts: &[u8], data: &[u8]) -> Vec<u8> {
+    assert_eq!(opts.len() % 4, 0);
+    let mut t = Vec::new();
+    t.extend_from_slice(&sport.to_be_bytes());
+    t.extend_from_slice(&dport.to_be_bytes());
+    t.extend_from_slice(&seq.to_be_bytes());
+    t.extend_from_slice(&ack.to_be_bytes());
+    t.push((((20 + opts.len()) / 4) as u8) << 4);
+    t.push(flags);
+    t.extend_from_slice(&win.to_be_bytes());
+    t.extend_from_slice(&[0, 0, 0, 0]);
+    t.extend_from_slice(opts);
+    t.extend_from_slice(data);
+    let c = csum(&[&tcp_pseudo(src, dst, t.len())[..], &t].concat());
+    t[16..18].copy_from_slice(&c.to_be_bytes());
+    t
+}
+
+fn tcp_pseudo(src: Ipv4, dst: Ipv4, len: usize) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&src.0);
+    p.extend_from_slice(&dst.0);
+    p.extend_from_slice(&[0, 6]);
+    p.extend_from_slice(&(len as u16).to_be_bytes());
+    p
+}
+
+/// TCP's flags, as the tests write them.
+pub const F_FIN: u8 = 1;
+pub const F_SYN: u8 = 2;
+pub const F_RST: u8 = 4;
+pub const F_PSH: u8 = 8;
+pub const F_ACK: u8 = 16;
+
+/// A TCP segment taken apart (its checksum checked).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TcpSeen {
+    pub src: Ipv4,
+    pub dst: Ipv4,
+    pub sport: u16,
+    pub dport: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub win: u16,
+    pub mss: Option<u16>,
+    pub data: Vec<u8>,
+}
+
+pub fn seen_tcp(f: &[u8]) -> TcpSeen {
+    let ip = seen(f);
+    assert_eq!((ip.ty, ip.proto), (0x0800, 6), "not TCP");
+    let t = &ip.payload;
+    assert_eq!(csum(&[&tcp_pseudo(ip.src, ip.dst, t.len())[..], t].concat()), 0, "TCP checksum");
+    let off = usize::from(t[12] >> 4) * 4;
+    let mut mss = None;
+    let mut k = 20;
+    while k < off {
+        match t[k] {
+            0 => break,
+            1 => k += 1,
+            kind => {
+                let len = usize::from(t[k + 1]);
+                if kind == 2 {
+                    mss = Some(u16::from_be_bytes([t[k + 2], t[k + 3]]));
+                }
+                k += len;
+            }
+        }
+    }
+    let be32 = |a: usize| u32::from_be_bytes([t[a], t[a + 1], t[a + 2], t[a + 3]]);
+    TcpSeen {
+        src: ip.src,
+        dst: ip.dst,
+        sport: u16::from_be_bytes([t[0], t[1]]),
+        dport: u16::from_be_bytes([t[2], t[3]]),
+        seq: be32(4),
+        ack: be32(8),
+        flags: t[13],
+        win: u16::from_be_bytes([t[14], t[15]]),
+        mss,
+        data: t[off..].to_vec(),
+    }
 }
 
 pub fn ip_frame(dst_mac: Mac, src: Ipv4, dst: Ipv4, proto: u8, payload: &[u8]) -> Vec<u8> {
