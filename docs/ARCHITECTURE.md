@@ -1,4 +1,4 @@
-# OpOS architecture (Phase 5)
+# OpOS architecture (Phase 5; Phase 6 planned)
 
 ## Boot flow
 
@@ -3371,6 +3371,512 @@ text and other files), no drag and drop, search, properties or Recycle
 Bin; the Image Viewer zooms only to fit and 100 % and does not rotate
 or print; the Calculator has only the standard mode, without memory keys
 or history.
+
+## Networking (Phase 6)
+
+This section is the design the pieces of Phase 6 follow (their order is in
+[ROADMAP.md](ROADMAP.md#phase-6-networking)). All of it is *planned*;
+each piece marks what it built, as Phase 5's did.
+
+### Where the stack runs
+
+The split is Windows's own: the protocols and the socket objects in the
+kernel (Windows's `tcpip.sys` and `afd.sys`), Winsock in user mode.
+
+```
+ program ── ws2_32.dll (Berkeley and WSA* calls, select, WSAPoll)
+            mswsock.dll (AcceptEx, ConnectEx, TransmitFile, ...)
+            wsock32.dll (forwarders)    iphlpapi.dll (adapters, routes, ICMP)
+            dnsapi.dll: the stub resolver (opos-dns), a cache per process
+                        │
+   NtCreateFile(\Device\Afd\Endpoint), NtDeviceIoControlFile, NtReadFile,
+   NtWriteFile, waits, APCs, completion ports: existing system calls only
+ ───────────────────────────────────────────────────────────────────────────
+ kernel/src/net: AFD endpoints (file objects, io::Irp), interfaces and their
+   configuration (registry), the `net` thread, the in-kernel test sockets
+ opos-net (net/stack, no_std): Ethernet, ARP, IPv4, IPv6, ICMP, ICMPv6, NDP,
+   SLAAC, MLD, UDP, TCP, DHCP; no I/O of its own: frames, time and calls in,
+   frames, deadlines and socket events out
+ kernel/src/drivers: net.rs (the device interface), virtio_net.rs, e1000e.rs
+```
+
+Why the kernel:
+
+* **A SOCKET is an NT file handle.** Programs wait on sockets, duplicate
+  them into other processes (WSADuplicateSocket, DuplicateHandle), pass
+  them to children by inheritance (a socket as a child's standard input),
+  call ReadFile and WriteFile on them, bind them to completion ports and
+  cancel their I/O with CancelIoEx. All of that is already the kernel's
+  (`io::FileIo`, `io::Irp`, `io::Port`; see
+  [File objects, overlapped I/O and completion ports](#file-objects-overlapped-io-and-completion-ports)):
+  a socket that is a file object gets it for nothing. A stack in user mode
+  would need a handle namespace of its own and would have to forward each
+  of these.
+* **One stack serves every process.** Ports, routes, the neighbour cache
+  and every connection's state are shared. In user mode that is a server
+  process and an IPC round trip on every call, which is the reason the
+  window manager is in the kernel too: OpOS has no fast IPC.
+* **The protocols run when nobody calls.** Retransmissions, ACKs,
+  keep-alives and leases must run while programs are blocked or not
+  running; the kernel's threads and deadline timers do that.
+* **One address space from interrupt to socket.** A received frame is
+  copied once into its socket's buffer; nothing crosses a process.
+
+The cost is that hostile input is parsed in the kernel. The protocols are
+therefore a crate apart (`opos-net`, `#![forbid(unsafe_code)]`, no_std
+with alloc) that knows nothing of the kernel and is tested on the host the
+way OpFS is: scripted exchanges, two stacks over a simulated link, and
+millions of mutated packets (see "Hostile packets"). It uses no floating
+point (the kernel is soft-float): CUBIC's cube root and its window curve
+are computed in fixed point.
+
+Two services that are user mode on Windows live in the kernel's stack:
+the **DHCP client** (Windows's is the DHCP Client service) and IPv6
+**autoconfiguration** (in the kernel on Windows too). OpOS has no
+services yet, and an interface needs its address before any program runs.
+The **DNS resolver** stays in user mode, in `dnsapi.dll`, as Windows's
+DNS client is; without a service there is no cache shared between
+processes (each process keeps its own).
+
+### Network devices
+
+`kernel/src/drivers/net.rs` is the interface the stack sees:
+
+* a device has a MAC address, an MTU (1500; no jumbo frames), a link state
+  (up or down, with a speed), a receive filter (its own address,
+  broadcast, the multicast groups the stack joins; all multicast when the
+  device cannot list them), and the offloads it offers (IPv4, TCP and UDP
+  checksums on transmit and their check on receive);
+* **receive:** the driver keeps its ring full of 2 KiB DMA buffers (two
+  per page frame, so each is physically contiguous). When the `net` thread
+  drains it, each frame is handed to the stack as a borrowed slice with
+  what the device reported (length, checksum verdict) and the buffer goes
+  back on the ring at once; the stack copies what it keeps;
+* **transmit:** the stack asks for a free slot (a DMA buffer of 2 KiB),
+  writes the frame into it (headers and payload, the payload copied from
+  the socket's send buffer) and submits it with the offloads it wants;
+  completed slots are reclaimed when the thread next runs. A full ring
+  makes the stack hold the packet (bounded) or drop it, as a busy wire
+  would;
+* **interrupts** do no protocol work: the handler masks the device's
+  interrupts and wakes the `net` thread, which drains receive and transmit
+  rings up to a budget per device (so one busy device cannot starve the
+  others) and unmasks when they are empty; after unmasking it looks at the
+  rings once more, so a frame that arrived in between is not left
+  waiting for the next one.
+
+Everything a device reports is checked as input is: a used length larger
+than the buffer, a descriptor index out of range or a status the driver
+did not ask for is counted and dropped, never followed. Memory a device
+may still write (rings, receive buffers) is freed only after the device is
+reset, never because a command timed out (the Phase 5 review found that
+mistake in the storage drivers).
+
+Two devices are driven:
+
+* **virtio-net** (`virtio-net-pci` with `disable-legacy=on`), on the virtio
+  1.x transport virtio-blk and virtio-gpu share: one receive and one
+  transmit split queue, MSI-X, VIRTIO_NET_F_MAC and F_STATUS (link
+  changes come as a configuration interrupt), the 12-byte header every
+  buffer starts with; later VIRTIO_NET_F_CSUM and F_GUEST_CSUM (checksum
+  offload), F_MRG_RXBUF (frames over several buffers, so buffers can be
+  large) and the control queue for the receive filter.
+* **e1000e**: Intel's 82574L, from Intel's 82574 GbE Controller Family
+  datasheet. Why this model: it is what QEMU's q35 machine (the one OpOS
+  runs on) adds when nothing else is asked for; it is PCI Express with
+  MSI-X and MSI; its datasheet is public; and its descriptor formats are
+  the 8254x family's, so the classic `e1000` could share most of the
+  driver later. The classic 82540EM (QEMU's `e1000`, VirtualBox's and
+  VMware's usual NIC) has no MSI: it interrupts through a PCI interrupt
+  pin, whose routing to the IO-APIC is in ACPI's `_PRT` objects, which
+  need the AML interpreter OpOS does not have. It is left until that
+  exists (or a polled mode is worth it). `igb` (82576) is a server part
+  with many queues and virtual functions: more than Phase 6 needs. One
+  receive and one transmit queue, MSI-X vectors for receive, transmit and
+  "other" (link changes), interrupt throttling (ITR), checksum offload
+  through context descriptors, the MAC address from the receive address
+  registers the device loads from its NVM, the link from the STATUS
+  register and the PHY.
+
+Not planned in Phase 6: several queues per device with receive-side
+scaling, segmentation offload (TSO) and receive coalescing, VLANs,
+Wi-Fi, USB network adapters.
+
+### Buffers and copies
+
+* **Receive:** device buffer → (one copy by the `net` thread) → the
+  socket's receive buffer (TCP's byte ring, or UDP's queue of datagrams)
+  → (one copy, outside the stack's lock, see below) → the program.
+* **Send:** the program → (one copy) → the socket's send buffer → (one
+  copy as each segment is built) → the device's slot. TCP keeps the bytes
+  in its send buffer until they are acknowledged, so a retransmission
+  copies them again; there is no list of packets in flight.
+* Socket buffers have Windows's default sizes (SO_RCVBUF and SO_SNDBUF, to
+  be measured in piece 5) and the receive window grows by auto-tuning (piece
+  4) up to a cap. They are charged to the process, as pipe quotas are, and
+  all of the stack's buffers together (socket buffers, reassembly, held
+  packets) stay under one eighth of RAM: beyond that, received data that
+  would need more memory is dropped and the sender retransmits.
+* Packets in the stack are never chains of buffers: a frame is parsed as
+  a borrowed slice and built in place in a transmit slot. The loopback
+  interface queues whole frames (owned copies) for the `net` thread, so
+  a send on loopback never re-enters the stack from inside itself.
+
+### The network thread, locking and timers
+
+* **One stack, one lock, one thread** (for Phase 6). The whole of
+  `opos-net`'s state is one object behind a sleeping mutex. The `net`
+  kernel thread (above user threads' priority) drains the devices, the
+  loopback queue and the expired timers, all under that lock. A program's
+  send takes the lock in its own thread, appends to the send buffer and
+  lets TCP transmit at once, so a send costs no thread switch. Splitting
+  the lock (per connection) and one thread per queue and processor come
+  later, when the figures show contention.
+* **Nothing that can fault or wait for another process runs under the
+  lock.** Data for a program is copied out of the socket's buffer into a
+  kernel buffer under the lock (at most 64 KiB at a time) and written into
+  the program's memory after the lock is released; requests that complete
+  (`io::Irp`: their status block, event, APC or completion packet) are
+  collected while the lock is held and completed after it is released.
+  The same holds for user memory read by a send. (Writing into another
+  process's memory can fault and read a file from disk; the Phase 5 review
+  found the spin-lock version of this mistake in the window manager.)
+* **Time** is the kernel's monotonic clock (the TSC) in microseconds,
+  passed into `opos-net` with each call; the crate never reads a clock, so
+  the host tests run it on simulated time and every timer can be tested
+  exactly. The crate keeps its deadlines (retransmission, delayed ACK,
+  persist, keep-alive, TIME_WAIT, neighbour and ARP resolution and
+  ageing, reassembly, DHCP's T1, T2 and lease, router and prefix
+  lifetimes, DAD) in one binary heap with lazy removal and returns the
+  earliest after every call; the `net` thread sleeps until then or until
+  it is woken. With no traffic and no deadline it does not run: an idle
+  network costs no timer interrupts, as the rest of the kernel.
+
+### Interfaces, addresses and configuration
+
+Each device is an interface with an index (the loopback interface is 1,
+as on Windows), a LUID, a GUID (made the first time a MAC address is seen
+and kept in the registry) and a name ("Ethernet", "Ethernet 2", ...;
+"Loopback Pseudo-Interface 1"). Its configuration is read from where
+Windows keeps it,
+`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{GUID}`
+(`EnableDHCP`, `IPAddress`, `SubnetMask`, `DefaultGateway`, `NameServer`),
+and the DHCP client writes its results there under Windows's names
+(`DhcpIPAddress`, `DhcpSubnetMask`, `DhcpDefaultGateway`,
+`DhcpNameServer`, `Lease`, `LeaseObtainedTime`, ...), so the last address
+is known for INIT-REBOOT. The host name is the registry's `Hostname` value
+under `Tcpip\Parameters` (sent in DHCP's option 12). Booted from the ISO
+the registry is volatile, so this lasts until the next boot.
+
+The kernel shell's `net` command shows interfaces, addresses, routes,
+neighbours, sockets and counters; `ping` sends echoes. Programs get the
+same through iphlpapi (piece 11).
+
+### Protocols
+
+Written from the RFCs named in the roadmap's pieces; the values Windows
+uses where an RFC leaves a choice were read from the build PC
+(`netsh interface tcp show global` and `show supplemental`, Windows 11)
+or are measured with probes in the pieces:
+
+* **IPv4:** TTL 128; a routing table by longest prefix (connected
+  networks, the default gateway, host routes); fragmentation on output
+  when DF is clear, reassembly on input; options are skipped, never
+  acted on (source routes are dropped); broadcasts to the interface's
+  subnet and 255.255.255.255 are received.
+* **ARP:** requests for addresses being resolved are retried three times
+  a second apart; a reply that answers nothing asked is not cached unless
+  an entry exists (no cache poisoning by unsolicited replies); probes and
+  announcements by RFC 5227 when an address is configured; a conflict
+  declines a DHCP address.
+* **ICMP:** echo answered; destination unreachable, time exceeded and
+  parameter problem sent (rate-limited) and received (passed to the
+  connection they quote, after the checks of RFC 5927).
+* **UDP:** checksums verified (a zero checksum on IPv4 accepted, as RFC 768
+  allows), port unreachable sent for closed ports (rate-limited),
+  broadcast with SO_BROADCAST.
+* **TCP:** RFC 9293 with RFC 5961's challenge ACKs (rate-limited), RFC
+  6528's sequence numbers (a keyed hash of the connection's addresses and
+  ports with a secret from the kernel's generator, plus a clock), RFC
+  6056's port choice, RFC 6298's timer with a 1 s initial and 300 ms
+  minimum RTO, delayed ACKs (every second segment, 40 ms), Nagle, the MSS
+  option, window scaling, SACK, timestamps when the peer offers them
+  (Windows 11 "allows" them and does not offer), CUBIC with HyStart++, an
+  initial window of ten segments, PRR, RACK-TLP, path MTU discovery,
+  keep-alives (Windows's two hours and one second, to be measured), SYN
+  retransmitted four times (Windows 11's "Max SYN Retransmissions"),
+  receive-window auto-tuning. Not planned: ECN (off on Windows), TCP Fast
+  Open (on in Windows 11, rarely used by programs), SYN cookies, MD5 and
+  TCP-AO signatures.
+* **DHCP (v4):** the client of RFC 2131 with the options programs and the
+  stack need (subnet mask 1, router 3, DNS servers 6, host name 12,
+  domain name 15, lease 51, message type 53, server 54, parameter list 55,
+  T1 58, T2 59, client identifier 61); broadcast replies asked for (the
+  stack has no address yet); retransmissions with RFC 2131's randomised
+  back-off.
+* **IPv6:** hop limit 128; extension headers in RFC 8200's order with
+  unknown options handled by their two high bits; type 0 routing headers
+  dropped (RFC 5095); fragments; neighbour discovery with the neighbour
+  cache's five states; router lists and the default router; prefixes and
+  their lifetimes; SLAAC with three DAD probes (Windows's setting) and
+  interface identifiers that are random but kept per interface and prefix
+  (RFC 7217's aim; Windows also randomises them), RDNSS. Not planned:
+  temporary addresses (RFC 8981; on in Windows), DHCPv6, multicast
+  routing, mobile IPv6.
+* **Multicast** is joined only for what the stack itself needs (all-nodes,
+  solicited-node groups, with MLDv2 reports). IP_ADD_MEMBERSHIP and IGMP
+  for programs are left for later.
+
+### Sockets: AFD endpoints
+
+A socket is a file object opened with `NtCreateFile` on
+`\Device\Afd\Endpoint`, with the address family, type and protocol in its
+extended-attribute buffer (Windows passes them the same way, in its own
+layout); `kernel/src/net/afd.rs` keeps the endpoint. Every other call is
+`NtDeviceIoControlFile` with OpOS's own control codes in
+`opos_winabi::afd` (as the console's are in `opos_winabi::console`): bind,
+connect, listen, accept, receive, send, receive-from, send-to,
+disconnect, poll, event select, enumerate events, options, names,
+address-list sort, transmit file. `NtReadFile` and `NtWriteFile` on a
+socket are receive and send. No new system calls.
+
+* **The endpoint** holds the family, type and protocol, its state
+  (open, bound, listening, connecting, connected, closing), a reference to
+  its protocol control block in `opos-net` (an index with a generation, so
+  a stale one is never followed), its options, its readiness (readable,
+  writable, out-of-band data, accept, connect, close, connect failed,
+  address list changed), the event-select record (an event object, the
+  events asked for, the events and errors recorded since the last
+  WSAEnumNetworkEvents), and the requests waiting on it.
+* **Requests that wait** (a receive with no data, a send with a full
+  buffer, an accept with nothing queued, a connect in progress, a poll)
+  are `io::Irp`s owned by the endpoint (`io::Owner`), so completion,
+  cancellation (CancelIo, CancelIoEx, a thread or process ending),
+  completion ports, APCs and `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` behave
+  as they already do for pipes. A request on a non-blocking socket that
+  would wait fails at once (WSAEWOULDBLOCK). Data that is there completes
+  the call at once, reported the way Windows reports it (the pieces
+  measure it).
+* **Accept** makes a new endpoint and a handle in the caller's process;
+  AcceptEx takes a socket the program made and may also receive the first
+  data. The listen backlog is the program's value, capped as Windows caps
+  SOMAXCONN.
+* **Poll** (select and WSAPoll) is one request over many handles with a
+  timeout: it registers on each endpoint and completes at the first change
+  of readiness or at the timeout, and cleans up every registration
+  whichever way it ends.
+* **Closing.** When the last handle to a socket closes (closesocket is
+  CloseHandle in the end), the endpoint closes: gracefully (queued data,
+  then FIN) unless SO_LINGER says otherwise (a zero timeout resets the
+  connection); its waiting requests complete as cancelled; a socket
+  duplicated into another process lives until both have closed it. The
+  connection may outlive the endpoint (FIN_WAIT, TIME_WAIT) inside the
+  stack.
+* **Addresses** are SOCKADDR_IN and SOCKADDR_IN6 as Windows lays them out,
+  their lengths checked before anything is read.
+
+Windows's own AFD control codes are private to its Winsock DLLs, so OpOS's
+need not match them. Programs that open `\Device\Afd` themselves to call
+its poll control code directly (libuv, which Node.js uses, and Rust's
+`mio`, under Tokio) will not work: that interface's layout is documented
+only by third-party projects, so it is left out until it can be measured
+on Windows without them.
+
+### Winsock and iphlpapi
+
+* **ws2_32.dll** keeps the process's Winsock state (WSAStartup's count,
+  the version asked for, WSANOTINITIALISED before it), turns each call
+  into control codes on the socket's handle, and maps the statuses that
+  come back to WSA errors with a table measured on Windows (as
+  `opos_rtl::error` maps NTSTATUS to Win32 errors), kept in the thread's
+  last error as Windows does (WSAGetLastError is GetLastError). Its
+  Berkeley functions keep Windows's export ordinals (some programs import
+  them by number; the ordinals are read from the host's DLL as `dumpbin
+  /exports` shows them). Blocking calls issue the request and wait on its
+  event; SO_RCVTIMEO and SO_SNDTIMEO are that wait's timeout followed by a
+  cancel. `fd_set` is Windows's (a count and an array of handles,
+  FD_SETSIZE 64 unless the program defines it), and select ignores
+  `nfds`. WSAAsyncSelect is WSAEventSelect plus a helper thread of ws2_32
+  that posts the window messages, so the kernel never calls user32.
+  Name resolution calls into dnsapi. No layered service providers:
+  WSAEnumProtocols lists the built-in TCP, UDP (IPv4 and IPv6) entries.
+* **mswsock.dll** has the extension functions (AcceptEx, ConnectEx,
+  DisconnectEx, TransmitFile, GetAcceptExSockaddrs, WSARecvMsg), which
+  programs usually get through WSAIoctl's SIO_GET_EXTENSION_FUNCTION_POINTER
+  rather than by import; both work.
+* **wsock32.dll** is Winsock 1.1's DLL: forwarders to ws2_32 (and to
+  mswsock for the functions it had).
+* **iphlpapi.dll** asks the kernel for interfaces, addresses, routes,
+  neighbours and connection tables through control codes on a handle of
+  `\Device\Afd` (no socket needed) and fills Windows's structures
+  (IP_ADAPTER_ADDRESSES, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, ...) with
+  Windows's rules for buffer sizes and errors. IcmpSendEcho is an echo
+  request the stack sends and matches on behalf of the caller (programs
+  get no raw sockets: SOCK_RAW fails with WSAEACCES, as it does for a
+  program that is not an administrator on Windows).
+
+### Name resolution
+
+`dnsapi.dll` holds the stub resolver; its message code is `opos-dns`
+(`net/dns`, no_std, tested on the host):
+
+* **Order of sources**, as Windows: `localhost` and the computer's own
+  name are answered without a query (Windows gives `::1` and `127.0.0.1`
+  for localhost), then the hosts file, then the per-process cache, then
+  DNS. A single-label name gets the connection's DNS suffix (DHCP's option
+  15). LLMNR, mDNS and NetBIOS names are not planned.
+* **Queries** go over UDP to the servers configured for the interfaces
+  (static, DHCP's option 6, IPv6's RDNSS), from a random source port with a
+  random id; an answer counts only if it comes from that server's address
+  and port to that port with that id and repeats the question. A
+  truncated answer is asked again over TCP. Each server is tried with
+  Windows's timeouts (measured in piece 7) before the next. EDNS(0)
+  advertises 1232 bytes (the size the DNS community settled on in 2020 to
+  avoid fragments).
+* **The cache** keeps answers (and negative answers, RFC 2308) no longer
+  than their TTLs, at most 256 names per process.
+* **getaddrinfo** returns IPv6 and IPv4 results sorted by RFC 6724's rules
+  (Windows's order), using the stack's source address choice through
+  SIO_ADDRESS_LIST_SORT; with AI_NUMERICHOST, AI_PASSIVE, AI_CANONNAME,
+  AI_ADDRCONFIG and AI_V4MAPPED as Windows treats them, and EAI_* errors
+  that are WSA errors, as on Windows.
+
+### Hostile packets
+
+Every parser takes its input as hostile: lengths and offsets are checked
+before they are used (slices with `get`, no indexing that can panic),
+nothing recurses, every loop is bounded by the input's size, and every
+table has a size limit with a rule for what happens when it is full. The
+host tests feed each parser mutated and truncated packets (with valid
+checksums, so the mutations reach the parsers behind them) and require no
+panic, no hang and no allocation beyond these limits:
+
+| What | Limit |
+| --- | --- |
+| Frames | 14 to 1514 bytes received (virtual devices and slirp do not pad short frames to 60), padded to 60 when sent; anything else is dropped and counted |
+| ARP and neighbour caches | 512 entries per interface, stale ones evicted first; 3 packets held per address being resolved, 64 in all |
+| IPv4 and IPv6 reassembly | 64 datagrams at once, 64 fragments and 64 KiB each, 1 MiB in all; 60 s to finish; overlapping fragments drop the datagram; IPv6's header chain must be whole in the first fragment |
+| IPv6 extension headers | 8 at most, options walked within their header's length |
+| ICMP and ICMPv6 errors sent | rate-limited by a token bucket per interface; never in answer to an ICMP error, a broadcast or multicast, or a non-first fragment |
+| ICMP errors received | acted on only when the quoted header matches a connection (and, for TCP, a sequence number in flight); a path MTU below 576 (IPv4) or 1280 (IPv6) is ignored |
+| TCP listen queue | the program's backlog (capped), and 1,024 half-open connections in all, the oldest dropped first |
+| TCP out of order | only within the receive window, and at most 256 separate ranges per connection |
+| TCP RST and SYN | in-window but not exact: a challenge ACK, rate-limited |
+| TCP retransmissions | data retransmitted at most as often as Windows (measured), then the connection ends with a timeout |
+| UDP | each socket's queue holds what SO_RCVBUF allows; the rest is dropped |
+| NDP | messages need hop limit 255; router advertisements only from link-local addresses; 8 routers, 16 prefixes and 16 addresses per interface, 3 DNS servers |
+| DHCP | the reply must match the transaction id and hardware address; options walked within the message (option overload followed once); lease times put in order (T1 below T2 below the lease) |
+| DNS | 512 bytes over UDP without EDNS(0), 1232 with it, 65,535 over TCP; names of 255 bytes and labels of 63; compression pointers only to earlier bytes; 64 records read per section; CNAME chains of 8 |
+| HTTP (the store) | headers 64 KiB and 100 lines at most; a body no longer than its catalogue entry says; timeouts on every read |
+| Memory | socket buffers charged to their process; everything the stack holds under one eighth of RAM |
+
+Random numbers that an attacker must not guess (sequence numbers, ports,
+DNS ids, DHCP transaction ids, interface identifiers) come from the
+kernel's ChaCha20 generator, seeded from RDSEED and RDRAND where the
+processor has them and from TSC jitter otherwise.
+
+### Testing the network
+
+* **Host tests** (`cargo xtask test`'s host step): `opos-net`, `opos-dns`,
+  `opos-http`, `opos-crypto` and `opos-pkg`. Scripted exchanges are
+  written out packet by packet (the bytes sent, the bytes expected). Two
+  `opos-net` stacks are joined by a simulated link with a seeded random
+  plan of losses, duplicates, reordering and delays, on simulated time,
+  and must deliver byte-exact streams; a failing seed is printed so it
+  can be replayed. Mutated packets of every protocol go through a whole
+  stack. Crypto is checked against the RFCs' and NIST's vectors.
+* **Two peers in QEMU.** The network step runs QEMU with two devices: one
+  on `-netdev stream` to the harness's **peer** (`xtask/src/netpeer/`), one
+  on `-netdev user` (**slirp**, QEMU's user-mode network: an independent
+  TCP/IP implementation with its own DHCP server, which reaches the host's
+  real sockets through 10.0.2.2 and the host's port forwards). Then the
+  same run with the two device models swapped, so both drivers meet both
+  peers. Nothing needs installing or changing on the host (no TAP device,
+  no bridge, no firewall rule).
+* **The peer** reads and writes Ethernet frames on a TCP connection from
+  QEMU (each frame preceded by its length as four big-endian bytes). The
+  link is lossless and ordered, so frames are lost, duplicated, delayed or
+  reordered only where a script says so: the tests are deterministic. Its
+  encoders and decoders are written apart from `opos-net`'s, from the
+  RFCs, as the harness's PNG reader is apart from `opos-image`; it has
+  scripts for each protocol (exact frames to send, frames expected with
+  the fields that must match), a DHCP server, a DNS server (UDP and TCP),
+  router advertisements and a scripted TCP endpoint. A test in the guest
+  asks for a script with an `OPOS-NETPEER <script>` line on the serial
+  port; the harness runs it and answers on the serial port with its
+  verdict, as it injects input for `OPOS-INJECT`.
+* **Services on the host** (`xtask/src/netsvc.rs`, Rust's standard
+  library, on 127.0.0.1 ports chosen at run time): TCP echo, a TCP source
+  and sink of a given size, UDP echo, and an HTTP server for the store's
+  test repository. The guest reaches them through slirp at 10.0.2.2; the
+  harness passes the ports on the kernel command line and in the C tests'
+  arguments.
+* **Every QEMU run names its network devices.** The q35 machine adds an
+  e1000e on slirp when nothing is said, so the runs that need no network
+  get `-nic none`, and only the network step, the C tests and the
+  desktop's store scenes get devices.
+* **Winsock against Windows.** The C programs (`win/tests/c/sock*.c`,
+  `wsa*.c`, `dns*.c`, `iphlp*.c`) run as the earlier ones do, on the
+  Windows host and in OpOS, and must print the same bytes. Most talk to
+  themselves over loopback (127.0.0.1 and ::1, both ends in one program or
+  between processes). Those that need a remote end take `%PEER%` and port
+  arguments from `tests.txt`, which the harness fills with 127.0.0.1 on
+  Windows and 10.0.2.2 in OpOS, its services running for both. They print
+  nothing that depends on the machine: no addresses or ports the system
+  chose, no times, no sizes that depend on buffering (relations instead,
+  as the window tests print). On the host they listen only on loopback
+  addresses: a program listening on the wildcard address makes Windows's
+  firewall ask the user, and answering would change the host's settings
+  (binding to the wildcard address without listening is fine). Anything
+  that depends on the host's adapters, DNS or firewall is printed as a
+  relation or reported as NOT-COMPARED with its reason.
+* **The store** (piece 12) is tested in the desktop step: the harness
+  signs a test repository with a test key (its private half is in the
+  repository, trusted only by test images) and serves it over HTTP.
+
+### What is measured
+
+OPOS-METRIC lines, never pass or fail, compared across runs on the same
+host load (A B B A for a change, as before):
+
+| Metric | What |
+| --- | --- |
+| `net_frames` | frames and MB a second each way between a device and the peer; interrupts per thousand frames (each device) |
+| `net_ping` | echo round trips: to the peer, to slirp's gateway, on loopback (µs) |
+| `net_udp_rr` | UDP request and response round trips (peer, loopback) |
+| `net_tcp` | MB a second each way: loopback (the stack alone), through slirp to the host, to the peer's sink; processor time per MB (from the threads' exact times); retransmissions |
+| `net_tcp_connect` | connections set up and closed a second on loopback |
+| `net_dhcp` | link up to lease (peer, slirp) |
+| `net_dns` | a query answered by the peer, cold and cached |
+| `winsock_loopback` | a C program's MB a second and round trips over loopback on OpOS and on Windows, side by side for scale (not compared) |
+| `store_install` | the test package downloaded, verified and installed |
+
+Under TCG these say how the code compares with itself across changes,
+not what hardware would do (QEMU's slirp in particular is slower than a
+real network); STATUS.md gives them with the host's load.
+
+### Out of scope, and where it goes
+
+* **TLS** (1.3 and 1.2) is not in Phase 6. It will live in user mode,
+  never in the kernel: the protocol in a no_std crate of its own on
+  `opos-crypto`'s primitives (which Phase 6 starts with ChaCha20, SHA-512
+  and Ed25519), behind Windows's interfaces for it: Schannel through
+  SSPI (`secur32.dll`'s AcquireCredentialsHandle,
+  InitializeSecurityContext, EncryptMessage, DecryptMessage),
+  `bcrypt.dll` for the primitives and `crypt32.dll` for certificates and
+  their chains against a root store; WinHTTP (and later WinINet) on top.
+  The plan puts it in the first pieces of Phase 11, since the browser is
+  its first large user; the App Store's downloads move to HTTPS then
+  (they are already signed). It can be moved earlier, as a phase of its
+  own, if programs that download need it before the browser.
+* **Later phases or later work:** HTTP/2 and HTTP/3, QUIC, the browser's
+  own HTTP stack (Phase 11 and on), SMB and network drives, named pipes
+  and RPC over the network, the Windows Filtering Platform and a firewall,
+  IPsec, VPNs, Wi-Fi and Bluetooth (drivers and their security), proxies,
+  multicast for programs, raw sockets, several queues per device, the
+  classic `e1000`, DHCPv6 and IPv6 temporary addresses, Windows
+  installers (`.msi`, and setup programs, which need shell32, ole32 and
+  comctl32 first).
 
 ## Testing
 

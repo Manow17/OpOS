@@ -725,23 +725,381 @@ programs, and adds virtio-gpu's 2D mode as a second display back end
 ## Phase 6: networking
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
-DNS), Winsock subset, App Store/installer.
+DNS), Winsock subset, App Store/installer, and what Phase 5 left.
 
-Left from Phase 5, to be done alongside (none of it is in Phase 5's exit
-criteria):
+The design these pieces follow (why the stack runs in the kernel, the
+network devices, buffers, the network thread, locking and timers, sockets
+as AFD file objects behind Winsock, name resolution, the limits that hold
+against hostile packets, how the tests reach a network, what is measured)
+is in [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6). Each piece is
+one session of work and ends with its own tests passing in QEMU under
+`cargo xtask test`, 0 compiler warnings, STATUS.md updated and a commit.
+The protocols live in no_std crates tested on the host first, as OpFS and
+the compositor are: scripted exchanges written out packet by packet, two
+stacks joined by a simulated link that loses, duplicates, reorders and
+delays (seeded, so every failure can be replayed), and mutated packets that
+must give errors without a panic, a loop or an allocation beyond the
+limits. In QEMU the stack meets two peers: QEMU's user-mode network
+(slirp, an independent TCP/IP implementation that reaches the host's own
+sockets) and the harness's own frame-level peer on a `-netdev stream`
+socket, which sends exact frames, loses and reorders only where a script
+says so, and serves DHCP, DNS and router advertisements deterministically.
+Nothing is installed on the host. Winsock is tested as user32 and gdi32
+are: C programs, built four ways, whose output is compared byte for byte
+with Windows. Throughput and latency are OPOS-METRIC figures; they never
+fail the suite.
 
-- `CopyFile` and `SetFileTime` (the installer needs both).
-- Ellipses as Windows draws them (Bézier polygons; outlines differ by a
-  pixel here and there), then without the mask in `apporbits`.
-- BeginPaint in a CS_PARENTDC child whose whole client area is invalid
-  (Windows then clips to the parent's whole client area; to the update
-  region otherwise, as OpOS does), and GetDCEx without DCX_USESTYLE.
-- A light theme.
-- Selecting and copying text in the Terminal.
-- comdlg32: several files at once (OFN_ALLOWMULTISELECT), `ChooseFont`,
-  `ChooseColor`, `PrintDlg` and `PageSetupDlg`.
-- What the Phase 5 review found and left (STATUS.md, "Review of Phase
-  5").
+1. **virtio-net, the network device interface and the test network.**
+   The kernel's random numbers: an entropy pool fed by RDSEED, RDRAND and
+   TSC jitter drives a ChaCha20 generator (RFC 8439) in a new crate,
+   `opos-crypto` (`crypto/`, no_std, tested on the host against the RFC's
+   vectors); the stack needs it for sequence numbers, ports, DNS ids and
+   DHCP transaction ids, and `RtlGenRandom` and `BCryptGenRandom` move to
+   it through a system service (today they use RDRAND or, without it, a
+   generator that is not secure). `kernel/src/drivers/net.rs`: the network
+   device interface (receive and transmit rings of DMA buffers, the MAC
+   address, link state, the multicast filter, offloads) and the list of
+   interfaces; the `net` kernel thread that drains them. virtio-net on the
+   shared virtio 1.x transport: one receive and one transmit split queue,
+   MSI-X, the MAC and link status (VIRTIO_NET_F_STATUS), interrupts
+   suppressed while the thread drains the queues; no offloads yet. The
+   harness: every QEMU run names its network devices (the q35 machine
+   otherwise adds an e1000e on slirp to every run: runs that need no
+   network get `-nic none`), and `xtask/src/netpeer/` is the frame-level
+   peer on `-netdev stream`, with its own encoders and decoders written
+   apart from the stack's. The kernel shell's `net` command lists
+   interfaces and counters.
+   *Exit:* kernel self-tests against the peer: frames of every length from
+   14 to 1514 bytes received and from 60 to 1514 sent, byte for byte, a
+   burst of 20,000 frames each way (the rings wrap; nothing is lost on a
+   stream link), the link taken down and up with QMP `set_link`, a
+   device-reported length larger than its buffer (made by a test hook)
+   refused and counted; host tests of ChaCha20 and
+   of the peer's framing; OPOS-METRIC `net_frames` (frames and MB a
+   second each way, interrupts per thousand frames).
+2. **IPv4, ARP, ICMP, UDP, DHCP and loopback.** The stack's crate
+   `opos-net` (`net/stack`, no_std with alloc, `#![forbid(unsafe_code)]`)
+   and its kernel side (`kernel/src/net/`): Ethernet II; ARP (RFC 826) with
+   a bounded cache, a few packets held per address being resolved,
+   announcements and conflict probes (RFC 5227); IPv4 (RFC 791 and 1122:
+   every header field checked, TTL 128 as Windows, a routing table by
+   longest prefix, fragmentation, reassembly within the limits of the
+   design); ICMP (echo, destination unreachable, time exceeded, errors
+   rate-limited); UDP (RFC 768); the loopback interface (127.0.0.0/8); and
+   the DHCP client (RFC 2131 and 2132: discover, offer, request,
+   acknowledge; renewing at T1, rebinding at T2, expiry, NAK, DECLINE after
+   a conflict, INIT-REBOOT with the last address), which keeps its results
+   where Windows keeps them
+   (`HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{GUID}`),
+   as static configuration is read from there. UDP sockets inside the
+   kernel for the tests; `ping` in the kernel shell.
+   *Exit:* host tests: hand-made packets for every header rule, fragments
+   in every order (overlaps drop the datagram), the DHCP client's states on
+   simulated time, and a million mutated packets of each protocol; kernel
+   tests against the peer (ARP both ways and a conflict, ping both ways,
+   UDP echo, fragments, ICMP errors, and DHCP with leases of a few seconds:
+   lease, renew, rebind, expiry, NAK) and against slirp (a lease of
+   10.0.2.15, UDP to the harness's echo service on the host through
+   10.0.2.2); OPOS-METRIC `net_ping` and `net_udp_rr` (round trips),
+   `net_dhcp` (link up to lease).
+3. **TCP: connections and reliable transfer.** RFC 9293's state machine
+   (simultaneous open and close, TIME_WAIT, the rules for RST),
+   sequence checks with RFC 5961's challenge ACKs, initial sequence
+   numbers by RFC 6528, ephemeral ports by RFC 6056 from Windows's range
+   49152-65535, the retransmission timer of RFC 6298 with Windows 11's
+   values (1 s initial, 300 ms minimum), SYN retransmitted four times as
+   Windows does, the flow-control window and persist probes, delayed ACKs
+   (every second segment, 40 ms, as Windows 11), Nagle, keep-alives, the
+   MSS option, a bounded listen backlog and SYN queue; TCP sockets inside
+   the kernel. IPv4 only until piece 8, but every structure takes
+   addresses of either family. Congestion control is RFC 5681's slow start
+   and congestion avoidance, behind an interface piece 4 extends.
+   *Exit:* host tests: two stacks joined by the simulated link (losses,
+   duplicates, reordering, delay; thousands of seeded runs) deliver
+   byte-exact streams both ways and close cleanly; scripted cases for
+   every state and RST rule (the segments sent and expected, written
+   out); mutated segments; kernel tests against the peer's scripted TCP
+   (losses it chooses, a zero window, RSTs in and out of the window) and
+   through slirp to the harness's TCP services on the host (echo, a 64 MiB
+   source and sink); OPOS-METRIC `net_tcp` (MB a second each way: loopback
+   and through slirp) and `net_tcp_connect` (connections a second on
+   loopback).
+4. **TCP: throughput and recovery.** Window scaling and timestamps (RFC
+   7323; timestamps answered but not offered, Windows's "allowed"), SACK
+   (RFC 2018) with SACK-based loss recovery (RFC 6675) and proportional
+   rate reduction (RFC 6937), CUBIC (RFC 9438, Windows's default) in fixed
+   point with HyStart++ (RFC 9406) and an initial window of ten segments
+   (RFC 6928), RACK-TLP (RFC 8985, which Windows 11 uses), path MTU
+   discovery (RFC 1191, checking ICMP against the connection as RFC 5927
+   says), receive-window auto-tuning; checksum offload in virtio-net
+   (VIRTIO_NET_F_CSUM and F_GUEST_CSUM) and merged receive buffers.
+   *Exit:* host tests: the simulated link at several delays and loss rates
+   (throughput within stated bounds of the model; CUBIC's window against
+   the RFC's equation; SACK blocks and each recovery step scripted); kernel
+   tests with the peer (chosen losses, a path MTU of 1280 announced by
+   ICMP) and through slirp; OPOS-METRIC throughput before and after,
+   measured A B B A, and retransmissions per MB.
+5. **Sockets and ws2_32's Berkeley calls.** AFD endpoints: a socket is a
+   file object (`\Device\Afd\Endpoint`), so a SOCKET is an NT handle that
+   works with CloseHandle, DuplicateHandle, inheritance, waits,
+   ReadFile/WriteFile and completion ports as on Windows; OpOS's own
+   control codes in `opos_winabi::afd` through `NtDeviceIoControlFile` (no
+   new system calls); requests that wait are `io::Irp`s; socket buffers
+   are charged to the process. `ws2_32.dll` (`win/ws2_32`, with Windows's
+   ordinals) and `wsock32.dll` forwarding to it: WSAStartup and WSACleanup,
+   socket, bind, listen, accept, connect, send, recv, sendto, recvfrom,
+   shutdown, closesocket, getsockname, getpeername, the common options
+   (SO_REUSEADDR and SO_EXCLUSIVEADDRUSE with Windows's meaning, SO_LINGER,
+   SO_RCVBUF, SO_SNDBUF, SO_RCVTIMEO, SO_SNDTIMEO, SO_KEEPALIVE,
+   SO_BROADCAST, SO_ERROR, SO_TYPE, TCP_NODELAY), ioctlsocket (FIONBIO,
+   FIONREAD, SIOCATMARK), select with Windows's `fd_set`, blocking and
+   non-blocking calls with Windows's errors, the byte-order and address
+   conversions (`inet_addr`, `inet_ntoa`, `inet_pton`, `inet_ntop`),
+   WSAGetLastError.
+   *Exit:* C programs (`sock*.c`) on 127.0.0.1 and against the harness's
+   services print, in all four builds, what they print on Windows: each
+   call's result and error in order, both ends of connections in one
+   program and between processes (a socket handle inherited), select's
+   sets, graceful and abortive closes, linger; kernel tests of the control
+   codes with hostile arguments; OPOS-METRIC `winsock_loopback` (a C
+   program's MB a second and round trips, on OpOS and on Windows, reported
+   side by side, not compared).
+6. **Winsock's asynchronous calls and mswsock.** WSASocket, WSASend,
+   WSARecv, WSASendTo and WSARecvFrom with events, completion routines and
+   completion ports; WSAGetOverlappedResult; CancelIo(Ex) on sockets;
+   SetFileCompletionNotificationModes; WSAEventSelect and
+   WSAEnumNetworkEvents; WSAAsyncSelect (window messages posted by a
+   helper thread of ws2_32); WSAPoll; WSAIoctl (extension function
+   pointers, SIO_KEEPALIVE_VALS, FIONBIO, FIONREAD, SIO_ADDRESS_LIST_SORT);
+   WSADuplicateSocket; WSAEnumProtocols; `mswsock.dll`: AcceptEx,
+   GetAcceptExSockaddrs, ConnectEx, DisconnectEx, TransmitFile,
+   WSARecvMsg and WSASendMsg.
+   *Exit:* C programs compared with Windows: the order of completions and
+   network events, what each call reports while pending, after a cancel
+   and after the peer closes; an IOCP echo server on AcceptEx serving many
+   clients at once; WSAAsyncSelect's messages in a window's log.
+7. **Name resolution.** `opos-dns` (`net/dns`, no_std): DNS messages (RFC
+   1035, AAAA by RFC 3596, EDNS(0) by RFC 6891) parsed as hostile input,
+   and the stub resolver: random ids and source ports (RFC 5452), answers
+   accepted only from the server asked and for the question asked, CNAME
+   chains, retries across the configured servers, TCP when an answer is
+   truncated (RFC 7766), negative answers, a cache per process bounded by
+   TTLs; the hosts file (`C:\Windows\System32\drivers\etc\hosts`) and
+   `localhost` and the computer's own name answered as Windows answers
+   them; the servers from DHCP and router advertisements through a control
+   code. `dnsapi.dll` (`DnsQuery_A`, `_W` and `_UTF8`, `DnsRecordListFree`,
+   `DnsFree`) holds the resolver; ws2_32 adds getaddrinfo, GetAddrInfoW,
+   GetAddrInfoExW, freeaddrinfo, FreeAddrInfoW, getnameinfo,
+   GetNameInfoW, gethostbyname, gethostbyaddr and gethostname, with
+   results ordered by RFC 6724 as Windows orders them.
+   *Exit:* host tests (names, compression, every truncation, mutated
+   messages, pointer loops); tests against the peer's DNS server (A, AAAA,
+   CNAME, NXDOMAIN, SERVFAIL and the next server, a lost reply retried, a
+   truncated answer fetched over TCP, spoofed replies with the wrong id,
+   port or question ignored); C programs compared with Windows for what
+   does not depend on the host's DNS (numeric names, localhost, the hints
+   and flags, errors, getnameinfo); OPOS-METRIC `net_dns`.
+8. **IPv6.** IPv6 (RFC 8200: extension headers, fragments with RFC 5722's
+   and RFC 7112's rules), ICMPv6 (RFC 4443), neighbour discovery (RFC
+   4861: the neighbour cache with unreachability detection, routers,
+   prefixes, redirects), stateless address autoconfiguration with
+   duplicate address detection (RFC 4862; three attempts, as Windows) and
+   stable random interface identifiers, DNS servers from router
+   advertisements (RFC 8106), MLDv2 reports for the groups neighbour
+   discovery joins, path MTU discovery (RFC 8201), source address
+   selection (RFC 6724), `::1`; TCP and UDP over IPv6; dual-stack sockets
+   (AF_INET6, IPV6_V6ONLY on by default as on Windows, IPv4-mapped
+   addresses).
+   *Exit:* host tests as for IPv4 (hostile chains of extension headers,
+   every fragment rule); kernel tests against the peer (an advertisement
+   gives an address, a duplicate address is detected, an unreachable
+   neighbour, a redirect, a smaller path MTU, fragments) and through slirp
+   (an address from its advertisement, TCP to the host's services over
+   IPv6); C programs on `::1` and on dual-stack sockets compared with
+   Windows.
+9. **e1000e.** Intel's 82574L (QEMU's `e1000e`, the default network
+   device of the q35 machine), from Intel's datasheet: reset, the MAC
+   address from the receive address registers, receive and transmit
+   descriptor rings, MSI-X with interrupt throttling, the link through the
+   PHY and the link-change interrupt, checksum offload. Why this model,
+   and not QEMU's `e1000` (82540EM), is in the design: the 82540EM
+   interrupts only through a PCI interrupt pin, which needs ACPI's routing
+   tables and so an AML interpreter OpOS lacks.
+   *Exit:* every network kernel test of the earlier pieces runs on both
+   devices (as the desktop scenes run on both display back ends); tests of
+   its own (a burst larger than the ring, link changes, throttling);
+   OPOS-METRIC figures for each device. It can start as soon as piece 1 is
+   done.
+10. **What Phase 5 left.** Five parts in five sessions, none touching the
+    network's files, so they can run at any time alongside the others
+    (none of it is in Phase 5's exit criteria):
+    - *a. gdi32 and user32.* Ellipses (and the ellipses of round
+      rectangles) as Windows draws them, Bézier curves made into polygons,
+      then `apporbits` without its mask; BeginPaint in a CS_PARENTDC child
+      whose whole client area is invalid (Windows then clips to the
+      parent's whole client area; to the update region otherwise, as OpOS
+      does); GetDCEx without DCX_USESTYLE; the user32 and gdi32 findings
+      the Phase 5 review left (STATUS.md, "Review of Phase 5"). *Exit:*
+      `gdidraw` compares ellipses' pixels exactly; `apporbits` compares
+      every pixel; C programs for each finding, failing first.
+    - *b. A light theme.* The compositor's frames, captions, glass and
+      shadows, user32's controls, menus and dialogs, the shell and the
+      apps in light colours; Settings chooses light or dark and keeps it
+      where Windows does (`AppsUseLightTheme` and `SystemUsesLightTheme`
+      under `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`),
+      applied at once with WM_SETTINGCHANGE ("ImmersiveColorSet").
+      *Exit:* the theme, controls, menus and shell scenes in the light
+      theme too (reference images), and a switch while programs run.
+    - *c. Terminal selection.* Selecting with the mouse (and the
+      keyboard's mark mode), copying (Enter, Ctrl+C with a selection,
+      Ctrl+Shift+C) and pasting (Ctrl+V, the right button) through the
+      clipboard; the console findings of the review (rectangles
+      Read/WriteConsoleOutput accept, the alternate screen not resized,
+      snapshots of very wide buffers). *Exit:* the GUI test selects text
+      in the Terminal, pastes it into Notepad and saves it (the file read
+      back); the console C programs extended where Windows refuses.
+    - *d. The common dialogs.* Several files at once
+      (OFN_ALLOWMULTISELECT, in both styles' result formats), ChooseFont,
+      ChooseColor, PrintDlg and PageSetupDlg (with no printers, answered
+      as Windows answers then); Notepad's font through ChooseFont and its
+      Page Setup; the comdlg32 findings and `lstrcpyn`. *Exit:* C programs
+      compared with Windows; screenshots of each dialog.
+    - *e. Files and the kernel's findings.* `CopyFile(Ex)` (attributes
+      and times copied, the progress routine, cancelling,
+      COPY_FILE_FAIL_IF_EXISTS), `MoveFileEx` with MOVEFILE_COPY_ALLOWED,
+      `SetFileTime` (the installer needs these), the File Manager keeping
+      the times as Explorer does; the kernel's findings (whose clipboard,
+      atom or hot key a call touches, NtDuplicateObject's access and
+      PROCESS_DUP_HANDLE, the clipboard's rendering count, activation
+      waking MsgWaitForMultipleObjects, QS_HOTKEY, limits on
+      SendNotifyMessage queues and clipboard data) and the drivers' (a
+      USB disk's stalled data stage, the PS/2 mouse getting back in step,
+      a stale device handle, memory freed after a command timed out).
+      *Exit:* `copyfile.c` and `filetime.c` compared with Windows; a test
+      that failed first for each finding where one can be made.
+11. **iphlpapi and the network tools.** `iphlpapi.dll`:
+    GetAdaptersAddresses, GetAdaptersInfo, GetNetworkParams, GetIfTable2
+    and GetIfEntry2, GetIpForwardTable2, GetBestRoute2,
+    GetExtendedTcpTable and GetExtendedUdpTable, if_nametoindex and
+    if_indextoname, the ConvertInterface* functions (LUID, index, name,
+    GUID), IcmpCreateFile, IcmpSendEcho(2) and Icmp6SendEcho2,
+    NotifyIpInterfaceChange; OpOS's own `ping.exe`, `ipconfig.exe` and
+    `netstat.exe` on them, console programs with Windows's main options;
+    a Network page in Settings (addresses, DHCP or a static address, DNS
+    servers).
+    *Exit:* C programs compared with Windows for what does not depend on
+    the host's adapters (errors, buffer-size rules, the loopback
+    interface's entries, echoes to 127.0.0.1 and `::1`); the GUI test runs
+    ping, ipconfig and netstat in the Terminal (screenshots: the test
+    network's addresses are fixed); a static address set in Settings takes
+    effect and survives a reboot.
+12. **App Store and installer.** Packages are ZIP files (PKWARE's
+    APPNOTE; stored and deflated entries, the inflate moved out of
+    `opos-image` into a crate both use) holding a manifest and the app's
+    files, signed with Ed25519 (RFC 8032, over SHA-512 of FIPS 180-4,
+    both in `opos-crypto`); the catalogue is signed the same way; the keys
+    a system trusts are in its registry. `opos-http` (`net/http`, no_std,
+    no I/O of its own) is a small HTTP/1.1 client (RFC 9112: GET,
+    Content-Length and chunked bodies, redirects on the same host only)
+    run over Winsock; repositories can also be folders (`file:`), on a
+    disk or a USB stick. `opos-pkg` (`desktop/pkg`) installs into
+    `C:\Program Files\<name>` through a staging folder (an interrupted
+    install never leaves half an app), registers the app with the launcher
+    and under `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` as
+    Windows lists installed programs, updates and removes it;
+    `store.exe` (browse, search, install, update, remove, progress) and
+    `oppkg.exe` (the same from the command line). Plain HTTP is safe
+    enough here because every byte is checked against a signature; HTTPS
+    waits for TLS (see the design's "Out of scope").
+    *Exit:* host tests (RFC 8032's and NIST's vectors, ZIP's corner cases
+    and mutated archives, mutated HTTP responses, signatures over altered
+    bytes refused); the GUI test: the harness serves a repository signed
+    with the test key over HTTP on the host, the store installs a test
+    app, the launcher starts it, an update installs, removing leaves
+    nothing behind (the disk read back afterwards); a tampered package and
+    a catalogue signed by another key are refused with a message;
+    OPOS-METRIC `store_install`.
+13. **Exit tests and the review of the phase.** Ordinary Winsock programs
+    in `net/tests/apps`, with nothing of OpOS in them: an echo server on a
+    completion port, a chat server on select with its clients, and an
+    HTTP/1.1 downloader on getaddrinfo and WSAPoll; built four ways, run
+    against the harness's services and the peer, their output compared
+    with Windows. The figures on both network devices. A correctness
+    review of the whole phase (the kernel's side and AFD by hand; the
+    stack, the drivers, the Winsock DLLs, the resolver, the store and the
+    leftovers by review agents) and a fuzzing campaign of every parser of
+    packets and messages with a generator of our own; every finding fixed
+    with a test that fails first, or listed in STATUS.md.
+    *Exit:* Phase 6's exit criteria.
+
+**Order and parallel sessions.** Each arrow is "must be merged first".
+
+```
+ 1 ──► 2 ──► 3 ──┬──► 4
+                 └──► 5 ──┬──► 6
+                          ├──► 7 ──┬──► 11 ◄── 8
+                          │        └──► 12 ◄── 10e
+                          └──► 8
+ 1 ──► 9
+ 10a, 10b, 10c, 10d, 10e: from the start, any time
+ 13: after all the others
+```
+
+- At the start, three to six sessions at once: piece 1 and the five parts
+  of piece 10. The parts touch different files (gdi32 and user32's
+  painting; the compositor's theme, user32's colours, the shell and
+  Settings; the Terminal and the console; comdlg32 and Notepad; kernel32's
+  files, the kernel's window manager and the storage and input drivers),
+  and none touches the network's. The exception is user32's controls,
+  where 10a fixes findings and 10b changes colours: run 10b after 10a, or
+  both at once and merge those files by hand.
+- After piece 1: pieces 2 and 9 together (9 touches only
+  `kernel/src/drivers/e1000e.rs`, the device table and the harness's list
+  of devices).
+- After piece 3: pieces 4 and 5 together (4 stays inside `net/stack`'s TCP
+  and the virtio-net driver; 5 is `kernel/src/net/afd.rs`,
+  `opos_winabi::afd`, `win/ws2_32` and `win/wsock32`).
+- After piece 5: pieces 6, 7 and 8 together (6: ws2_32's asynchronous
+  calls, `win/mswsock`, AFD's waiting requests; 7: `net/dns`,
+  `win/dnsapi`, ws2_32's resolver file; 8: `net/stack`'s IPv6 and AFD's
+  addresses). All three add exports to ws2_32: those lines are merged by
+  hand, as with Phase 5's parallel pieces.
+- Pieces 11 and 12 together, once their pieces are in.
+- Piece 13 alone, last.
+
+The longest chain is 1, 2, 3, 5, then 7 or 8, then 11 or 12, then 13:
+seven sessions one after another. With the others run alongside, the
+phase's seventeen sessions (piece 10 is five) take seven rounds.
+
+*Exit criteria:*
+- Both network devices (virtio-net and e1000e) pass the same frame, IPv4,
+  IPv6, UDP and TCP tests in QEMU, against the harness's peer and against
+  slirp.
+- The stack's host tests pass: byte-exact streams over the simulated link
+  for every seed run, every scripted exchange, and the mutated packets of
+  every protocol (Ethernet, ARP, IPv4 with fragments, ICMP, UDP, TCP,
+  IPv6 with its extension headers, ICMPv6 and NDP, DHCP, DNS, HTTP, ZIP)
+  without a panic, a hang or an allocation beyond the limits.
+- An address comes from DHCP (slirp's and the peer's, through renewal,
+  rebinding and expiry) and from SLAAC with duplicate address detection;
+  names resolve through the peer's DNS server, also over TCP.
+- Winsock: the C programs of pieces 5-8 and 11 (Berkeley calls, select,
+  WSAPoll, WSAEventSelect, WSAAsyncSelect, overlapped I/O with events,
+  completion routines and completion ports, AcceptEx, ConnectEx and
+  TransmitFile, getaddrinfo and getnameinfo, IPv6 and dual-stack sockets,
+  iphlpapi) and the three ordinary programs of piece 13 print in all four
+  builds what they print on Windows, except builds the harness reports as
+  not compared, each with its reason.
+- The App Store installs, starts, updates and removes a signed app from a
+  repository served over HTTP, and refuses tampered and wrongly signed
+  ones.
+- OPOS-METRIC figures are reported for raw frames, ping and UDP round
+  trips, TCP on loopback, through slirp and to the peer on each device,
+  connections a second, DHCP and DNS times, Winsock on loopback next to
+  Windows's, and the store's install time. They have no pass mark: the
+  phase records them, and STATUS.md says what they show.
+- Everything piece 10 lists from Phase 5 is done, and the review's
+  findings are fixed or listed in STATUS.md.
 
 ## Phase 7: audio and game input
 
