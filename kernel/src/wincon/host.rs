@@ -52,9 +52,11 @@ impl Console {
         }
     }
 
-    /// The state of the screen buffer shown and the cells of `rows` rows
-    /// from `first_row` rows below the window's top (above it if
-    /// negative), cut to the buffer and to `out`.
+    /// The state of the screen buffer shown and the cells the request
+    /// asks for: `rows` rows from `first_row` rows below the window's top
+    /// (above it if negative), each `cols` cells from `first_col` columns
+    /// right of the window's left edge (or buffer coordinates with
+    /// HOST_ABSOLUTE), cut to the buffer and to `out`.
     fn snapshot(&self, req: C::HostRequest, out: &mut [u8]) -> Result<usize, NtStatus> {
         let head = size_of::<C::HostState>();
         if out.len() < head {
@@ -74,9 +76,7 @@ impl Console {
             flags |= C::HOST_ALTERNATE;
         }
         let (w, h) = i.size;
-        let first = (i32::from(i.window.top) + i32::from(req.first_row)).clamp(0, i32::from(h)) as i16;
-        let fit = ((out.len() - head) / (4 * w as usize)) as i16;
-        let rows = req.rows.max(0).min(h - first).min(fit);
+        let v = screen.host_view(req.first_row, req.rows, req.first_col, req.cols, req.flags & C::HOST_ABSOLUTE != 0, (out.len() - head) / 4);
         let state = C::HostState {
             serial: screen.serial().wrapping_add(switches << 40),
             processes,
@@ -87,17 +87,19 @@ impl Console {
             cursor_size: screen.cursor_size,
             cursor_visible: u32::from(screen.cursor_visible),
             attributes: i.attr,
-            first_row: first,
-            rows,
-            _pad: 0,
+            first_row: v.first_row,
+            rows: v.rows,
+            first_col: v.first_col,
             title_serial,
             colors: screen.colors,
-            _pad2: 0,
+            cols: v.cols,
+            _pad: 0,
         };
         out[..head].copy_from_slice(bytes_of(&state));
         let mut at = head;
-        for y in first..first + rows {
-            for c in screen.row(y) {
+        let (x0, x1) = (v.first_col as usize, v.first_col as usize + v.cols as usize);
+        for y in v.first_row..v.first_row + v.rows {
+            for c in &screen.row(y)[x0..x1] {
                 out[at..at + 2].copy_from_slice(&c.ch.to_le_bytes());
                 out[at + 2..at + 4].copy_from_slice(&c.attr.to_le_bytes());
                 at += 4;

@@ -2,6 +2,9 @@
 //! one key event for each WM_KEYDOWN (with the character TranslateMessage
 //! made of it, if any) and each WM_KEYUP, the virtual key, scan code and
 //! the state of the shift keys and locks, as Windows's console makes them.
+//! Pasted text becomes key events too: a press and a release for each
+//! character, with the key and shift state that type it on a US
+//! keyboard, and one Enter for each line break.
 
 use crate::sys::{self, Msg};
 use alloc::vec::Vec;
@@ -25,9 +28,9 @@ const SCROLLLOCK_ON: u32 = 0x40;
 const CAPSLOCK_ON: u32 = 0x80;
 const ENHANCED_KEY: u32 = 0x100;
 
-const VK_SHIFT: i32 = 0x10;
-const VK_CONTROL: i32 = 0x11;
-const VK_MENU: i32 = 0x12;
+pub const VK_SHIFT: i32 = 0x10;
+pub const VK_CONTROL: i32 = 0x11;
+pub const VK_MENU: i32 = 0x12;
 const VK_CAPITAL: i32 = 0x14;
 const VK_NUMLOCK: i32 = 0x90;
 const VK_SCROLL: i32 = 0x91;
@@ -49,7 +52,7 @@ fn record(down: bool, vk: u16, scan: u16, ch: u16, state: u32) -> Record {
     r
 }
 
-fn pressed(vk: i32) -> bool {
+pub fn pressed(vk: i32) -> bool {
     // SAFETY: a plain call.
     unsafe { sys::GetKeyState(vk) < 0 }
 }
@@ -84,6 +87,62 @@ fn control_state(enhanced: bool) -> u32 {
         s |= ENHANCED_KEY;
     }
     s
+}
+
+/// Takes away the character TranslateMessage posted for key message `m`
+/// (the Terminal keeps the key for itself).
+pub fn drop_char(hwnd: usize, m: u32) {
+    let want = if m == WM_KEYDOWN { WM_CHAR } else { WM_SYSCHAR };
+    let mut next = Msg::default();
+    // SAFETY: a MSG to fill.
+    unsafe { sys::PeekMessageW(&mut next, hwnd, want, want, PM_REMOVE) };
+}
+
+/// `text` as typed keys: a press and a release for each character; CR LF,
+/// CR and LF each one Enter.
+pub fn text_records(text: &[u16]) -> Vec<Record> {
+    const VK_RETURN: u16 = 0x0D;
+    const MAPVK_VK_TO_VSC: u32 = 0;
+    let locks = control_state(false) & (NUMLOCK_ON | SCROLLLOCK_ON | CAPSLOCK_ON);
+    let mut out = Vec::with_capacity(text.len() * 2);
+    let mut i = 0;
+    while i < text.len() {
+        let mut ch = text[i];
+        i += 1;
+        if ch == u16::from(b'\n') || ch == u16::from(b'\r') {
+            if ch == u16::from(b'\r') && text.get(i) == Some(&u16::from(b'\n')) {
+                i += 1;
+            }
+            ch = u16::from(b'\r');
+        }
+        let (vk, state) = if ch == u16::from(b'\r') {
+            (VK_RETURN, 0)
+        } else {
+            // SAFETY: a plain call.
+            let k = unsafe { sys::VkKeyScanW(ch) };
+            if k == -1 {
+                (0, 0)
+            } else {
+                let shifts = (k >> 8) as u32;
+                let mut st = 0;
+                if shifts & 1 != 0 {
+                    st |= SHIFT_PRESSED;
+                }
+                if shifts & 2 != 0 {
+                    st |= LEFT_CTRL_PRESSED;
+                }
+                if shifts & 4 != 0 {
+                    st |= LEFT_ALT_PRESSED;
+                }
+                ((k & 0xFF) as u16, st)
+            }
+        };
+        // SAFETY: a plain call.
+        let scan = if vk == 0 { 0 } else { (unsafe { sys::MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) }) as u16 };
+        out.push(record(true, vk, scan, ch, state | locks));
+        out.push(record(false, vk, scan, ch, state | locks));
+    }
+    out
 }
 
 /// What the key events of a window have typed.

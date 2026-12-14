@@ -378,16 +378,33 @@ fn copy_cut<T: Copy + Default>(name: &[T], out: *mut T, size: u32) -> u32 {
     n as u32
 }
 
+/// Copies `name` and a NUL into `out` (`size` units) if they fit; if not,
+/// nothing is written and the call fails with ERROR_INSUFFICIENT_BUFFER
+/// (as K32GetProcessImageFileName does on Windows, unlike
+/// GetModuleFileName, which cuts).
+fn copy_whole<T: Copy + Default>(name: &[T], out: *mut T, size: u32) -> u32 {
+    if (size as usize) <= name.len() {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    // SAFETY: the caller's buffer of `size` units, more than the name.
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
+        out.add(name.len()).write(T::default());
+    }
+    name.len() as u32
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn K32GetProcessImageFileNameW(h: usize, out: *mut u16, size: u32) -> u32 {
     let Some(name) = image_name(h, true) else { return 0 };
-    copy_cut(&name, out, size)
+    copy_whole(&name, out, size)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn K32GetProcessImageFileNameA(h: usize, out: *mut u8, size: u32) -> u32 {
     let Some(name) = image_name(h, true) else { return 0 };
-    copy_cut(&crate::nls::to_ansi(&name), out, size)
+    copy_whole(&crate::nls::to_ansi(&name), out, size)
 }
 
 /// K32GetModuleFileNameEx for a process's program (module NULL); another

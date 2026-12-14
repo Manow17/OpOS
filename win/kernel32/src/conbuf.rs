@@ -256,14 +256,21 @@ pub struct CharInfo {
     pub attr: u16,
 }
 
-/// The part of the caller's array a region at `coord` covers: columns and
-/// rows from `coord` on (none if `coord` is outside the array).
+/// The part of the caller's array a region at `coord` covers: the region
+/// cut to the array as Windows cuts it, columns and rows from `coord` on
+/// (none if `coord` is outside the array or the cut leaves nothing).
 fn array_part(size: C::Coord, at: C::Coord, region: C::SmallRect) -> (usize, usize) {
     if at.x < 0 || at.y < 0 || at.x >= size.x || at.y >= size.y {
         return (0, 0);
     }
-    let w = (i32::from(region.right) - i32::from(region.left) + 1).min(i32::from(size.x - at.x)).max(0);
-    let h = (i32::from(region.bottom) - i32::from(region.top) + 1).min(i32::from(size.y - at.y)).max(0);
+    let r = opos_console::Rect::new(region.left, region.top, region.right, region.bottom);
+    let c = opos_console::cut_region(r, (size.x, size.y), (at.x, at.y));
+    let w = i32::from(c.right) - i32::from(c.left) + 1;
+    let h = i32::from(c.bottom) - i32::from(c.top) + 1;
+    // Windows refuses the rest; nothing outside the array is read.
+    if w <= 0 || h <= 0 || w > i32::from(size.x - at.x) || h > i32::from(size.y - at.y) {
+        return (0, 0);
+    }
     (w as usize, h as usize)
 }
 

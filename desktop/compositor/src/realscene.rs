@@ -218,14 +218,14 @@ pub fn programs_scene(d: &mut Display, folder: &str) -> u32 {
             r.fail(&format!("the drag moved Swatches by ({}, {}), not (300, 120)", v2.x0 - v.x0, v2.y0 - v.y0));
         }
 
-        // The size: 60 moves of (3, 2) on the bottom-right corner (of the
+        // The size: 60 moves of (3, 1) on the bottom-right corner (of the
         // window's rectangle, where its sizing border is).
         let wr = r.win.rect_of(SWATCHES).unwrap_or([0; 4]);
         let (cx, cy) = (wr[2] - 4, wr[3] - 4);
         r.move_to(cx, cy);
         r.button(true);
         let mut seen = r.win.updates_of(SWATCHES).unwrap_or(0);
-        r.paced("resize", 60, 16, "rel:3:2", |s| (s.c.x, s.c.y) == (cx + 180, cy + 120), |s| {
+        r.paced("resize", 60, 16, "rel:3:1", |s| (s.c.x, s.c.y) == (cx + 180, cy + 60), |s| {
             let now = s.win.updates_of(SWATCHES).unwrap_or(0);
             let new = now != seen;
             seen = now;
@@ -234,8 +234,8 @@ pub fn programs_scene(d: &mut Display, folder: &str) -> u32 {
         r.button(false);
         r.settle();
         let wr2 = r.win.rect_of(SWATCHES).unwrap_or(wr);
-        if (wr2[2] - wr[2], wr2[3] - wr[3]) != (180, 120) {
-            r.fail(&format!("the size grew Swatches by ({}, {}), not (180, 120)", wr2[2] - wr[2], wr2[3] - wr[3]));
+        if (wr2[2] - wr[2], wr2[3] - wr[3]) != (180, 60) {
+            r.fail(&format!("the size grew Swatches by ({}, {}), not (180, 60)", wr2[2] - wr[2], wr2[3] - wr[3]));
         }
 
         // Minimized into the dock, restored from it.

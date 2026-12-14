@@ -258,6 +258,12 @@ fn make(system: bool, size: (i16, i16), window: (i16, i16), title: &[u16]) -> Re
     Ok(c)
 }
 
+/// The window of the Terminal that shows `p`'s console (what
+/// GetConsoleWindow answers), 0 if it has none.
+pub fn window_of(p: &Process) -> u64 {
+    of(p).map_or(0, |c| c.state.lock().window)
+}
+
 /// The console with id `id`, if it still exists.
 pub fn find(id: u64) -> Option<Arc<Console>> {
     CONSOLES.lock().iter().filter_map(Weak::upgrade).find(|c| c.id == id)

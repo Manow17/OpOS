@@ -723,7 +723,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 2, 9, 10d and 10e done)
+## Phase 6: networking (in progress: pieces 1, 2, 9, 10a, 10b, 10c, 10d and 10e done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -1044,6 +1044,30 @@ fail the suite.
       snapshots of very wide buffers). *Exit:* the GUI test selects text
       in the Terminal, pastes it into Notepad and saves it (the file read
       back); the console C programs extended where Windows refuses.
+      *Done:* the Terminal selects with the mouse (along the lines, Alt
+      for a block, Shift+click, a double click for a word) and in mark
+      mode (Ctrl+Shift+M, as Windows Terminal), shows "Select - " and
+      "Mark - " in its caption as Windows's console does, copies (Enter,
+      Ctrl+C with a selection, Ctrl+Shift+C, the right button) and pastes
+      (Ctrl+V, Ctrl+Shift+V, Shift+Insert, the right button); the GUI
+      test selects "title pasted", pastes it into Notepad, saves and
+      reads `pasted.txt` back, pastes into the Terminal and runs it, then
+      the same through mark mode and a double-clicked word
+      (`terminal-select`, `terminal-mark`). Read/WriteConsoleOutput follow
+      Windows's rules from 1082 measured cases (`conscroll` extended,
+      matching Windows; 8 corners at rows near -32768 left out and
+      listed in STATUS); the alternate screen is resized with the window
+      and the Terminal's snapshot carries only the columns shown
+      (`opos-console` host tests); GetDriveTypeW of subpaths
+      (`fileattrs`) and K32GetProcessImageFileName with a small buffer
+      (`procinfo`) match Windows; each failed on the base first. A
+      program a console program starts comes to the front when its
+      Terminal is in front (`notepad` typed in the Terminal), as conhost
+      lets it on Windows. The extra Notepad window moves the cascaded
+      windows of the later scenes one step (26 pixels, or from the
+      eighth step back to the first; their reference images written
+      again), and Swatches' resize drag is 60 pixels shorter so that it
+      stays on the screen.
     - *d. The common dialogs (built).* Several files at once
       (OFN_ALLOWMULTISELECT, in both styles' result formats), ChooseFont,
       ChooseColor, PrintDlg and PageSetupDlg (with no printers, answered

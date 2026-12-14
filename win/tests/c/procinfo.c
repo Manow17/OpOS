@@ -262,6 +262,35 @@ static void check_child(HANDLE *workers)
     DWORD g = K32GetProcessImageFileNameW(lim, buf, MAX_PATH);
     printf("  K32GetProcessImageFileNameW: length %s, a device path %d, the program's name %d\n", g == wcslen(buf) ? "right" : "wrong", wcsncmp(buf, L"\\Device\\", 8) == 0,
            _wcsicmp(base_name(buf), my_name) == 0);
+    {
+        /* Too small a buffer: nothing written, ERROR_INSUFFICIENT_BUFFER
+           (GetModuleFileName cuts instead). */
+        DWORD len = g;
+        DWORD sizes[] = {0, 1, 5, len, len + 1};
+        static const char *names[] = {"0", "1", "5", "the length", "the length + 1"};
+        for (int i = 0; i < 5; i++) {
+            WCHAR w[MAX_PATH + 2];
+            char a[MAX_PATH + 2];
+            for (int k = 0; k < MAX_PATH + 2; k++) {
+                w[k] = 0xEEEE;
+                a[k] = (char)0xEE;
+            }
+            SetLastError(1234);
+            DWORD rw = K32GetProcessImageFileNameW(lim, w, sizes[i]);
+            DWORD ew = GetLastError();
+            SetLastError(1234);
+            DWORD ra = K32GetProcessImageFileNameA(lim, a, sizes[i]);
+            DWORD ea = GetLastError();
+            int tw = 0, ta = 0;
+            for (int k = 0; k < MAX_PATH + 2; k++) {
+                if (w[k] != 0xEEEE) tw = k + 1;
+                if ((unsigned char)a[k] != 0xEE) ta = k + 1;
+            }
+            printf("  K32GetProcessImageFileName, size %s: W %s error %lu, %s written; A %s error %lu, %s written\n", names[i], rw == len ? "the length" : rw ? "other" : "0", ew,
+                   tw == 0 ? "nothing" : tw == (int)len + 1 ? "the name and NUL" : "other", ra == len ? "the length" : ra ? "other" : "0", ea,
+                   ta == 0 ? "nothing" : ta == (int)len + 1 ? "the name and NUL" : "other");
+        }
+    }
     g = K32GetModuleFileNameExW(lim, NULL, buf, MAX_PATH);
     printf("  K32GetModuleFileNameExW(NULL): the program's path %d\n", g && _wcsicmp(buf, my_path) == 0);
 

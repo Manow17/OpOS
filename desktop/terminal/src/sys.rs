@@ -1,6 +1,7 @@
 //! What the Terminal needs from the system: ntdll (its console host
-//! handle), kernel32 (processes, the heap, time, debug output), user32
-//! (its window) and gdi32 (copying its pixels to the window).
+//! handle), kernel32 (processes, the heap, time, debug output, global
+//! memory for the clipboard), user32 (its window, the mouse, the
+//! clipboard) and gdi32 (copying its pixels to the window).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -25,6 +26,11 @@ unsafe extern "system" {
     fn QueryPerformanceCounter(counter: *mut i64) -> i32;
     fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
     fn OutputDebugStringA(s: *const u8);
+    fn GlobalAlloc(flags: u32, bytes: usize) -> usize;
+    fn GlobalLock(h: usize) -> *mut u8;
+    fn GlobalUnlock(h: usize) -> i32;
+    fn GlobalFree(h: usize) -> usize;
+    fn GlobalSize(h: usize) -> usize;
 }
 
 /// WNDCLASSW.
@@ -88,6 +94,71 @@ unsafe extern "system" {
     pub fn MsgWaitForMultipleObjects(count: u32, handles: *const usize, all: i32, ms: u32, mask: u32) -> u32;
     pub fn SetTimer(h: usize, id: usize, ms: u32, f: usize) -> usize;
     pub fn KillTimer(h: usize, id: usize) -> i32;
+    pub fn SetCapture(h: usize) -> usize;
+    pub fn ReleaseCapture() -> i32;
+    pub fn VkKeyScanW(ch: u16) -> i16;
+    pub fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
+    fn OpenClipboard(h: usize) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(format: u32, h: usize) -> usize;
+    fn GetClipboardData(format: u32) -> usize;
+}
+
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 2;
+
+/// Puts `text` on the clipboard as CF_UNICODETEXT (window `hwnd` owns it
+/// for the time it is open); false if the clipboard could not be had.
+pub fn copy_text(hwnd: usize, text: &[u16]) -> bool {
+    // SAFETY: plain calls; the global block is written within its size.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let mut ok = false;
+        let h = GlobalAlloc(GMEM_MOVEABLE, (text.len() + 1) * 2);
+        if h != 0 {
+            let p = GlobalLock(h) as *mut u16;
+            if !p.is_null() {
+                core::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
+                p.add(text.len()).write(0);
+                GlobalUnlock(h);
+                ok = SetClipboardData(CF_UNICODETEXT, h) != 0;
+            }
+            if !ok {
+                GlobalFree(h);
+            }
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// The clipboard's CF_UNICODETEXT (up to its NUL, at most `max` units),
+/// if it has any.
+pub fn paste_text(hwnd: usize, max: usize) -> Option<Vec<u16>> {
+    // SAFETY: plain calls; the global block is read within its size.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let mut out = None;
+        if h != 0 {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let units = (GlobalSize(h) / 2).min(max);
+                let s = core::slice::from_raw_parts(p, units);
+                let n = s.iter().position(|&c| c == 0).unwrap_or(units);
+                out = Some(s[..n].to_vec());
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]

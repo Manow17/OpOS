@@ -1,9 +1,10 @@
-/* GetFileAttributesExA/W and GetFullPathNameA. Only paths the program
-   makes itself, and their relation to the current directory, are
-   printed. */
+/* GetFileAttributesExA/W, GetFullPathNameA and GetDriveType of roots,
+   folders and files. Only paths the program makes itself, and their
+   relation to the current directory, are printed. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
 
 static unsigned long long ft(FILETIME t)
 {
@@ -43,6 +44,99 @@ static void full(const char *what, const char *name, DWORD size)
     if (n && n < size)
         printf(", [%s], file part %s", buf, part == NULL ? "NULL" : part == (char *)1 ? "untouched" : part);
     printf("\n");
+}
+
+/* b = a, then the text of b2, then c. */
+static void make(wchar_t *b, const wchar_t *a, const wchar_t *b2, const wchar_t *c)
+{
+    wcscpy(b, a);
+    wcscat(b, b2);
+    wcscat(b, c);
+}
+
+/* GetDriveTypeW of `p` and the last error it leaves (1234 before). */
+static void drive_type(const char *what, const wchar_t *p)
+{
+    SetLastError(1234);
+    UINT t = GetDriveTypeW(p);
+    printf("GetDriveTypeW %s: %u error %lu\n", what, t, GetLastError());
+}
+
+static void drive_types(void)
+{
+    wchar_t cur[MAX_PATH], b[MAX_PATH + 40];
+    GetCurrentDirectoryW(MAX_PATH, cur);
+    CreateDirectoryW(L"gdtsub", NULL);
+    CreateDirectoryW(L"gdtsub\\inner", NULL);
+    HANDLE h = CreateFileW(L"gdtsub\\file.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CloseHandle(h);
+    /* A drive letter that is not there. */
+    DWORD drives = GetLogicalDrives();
+    wchar_t none = L'Z';
+    while (none > L'D' && (drives & (1u << (none - L'A'))))
+        none--;
+    drive_type("NULL", NULL);
+    drive_type("empty", L"");
+    drive_type("\\", L"\\");
+    drive_type("/", L"/");
+    drive_type(".", L".");
+    drive_type(".\\", L".\\");
+    drive_type("folder", L"gdtsub");
+    drive_type("folder\\", L"gdtsub\\");
+    drive_type("folder/", L"gdtsub/");
+    drive_type("FOLDER\\", L"GDTSUB\\");
+    drive_type("folder.\\", L"gdtsub.\\");
+    drive_type("folder\\inner\\", L"gdtsub\\inner\\");
+    drive_type("folder\\inner\\..\\", L"gdtsub\\inner\\..\\");
+    drive_type("file", L"gdtsub\\file.txt");
+    drive_type("file\\", L"gdtsub\\file.txt\\");
+    drive_type("missing\\", L"gdtsub\\none\\");
+    drive_type("missing", L"gdtsub\\none");
+    drive_type("pattern\\", L"gdt*\\");
+    make(b, L"", cur, L"\\gdtsub\\");
+    drive_type("full folder\\", b);
+    make(b, L"", cur, L"\\gdtsub");
+    drive_type("full folder", b);
+    make(b, L"", cur, L"\\gdtsub\\\\");
+    drive_type("full folder\\\\", b);
+    make(b, L"", cur, L"\\gdtsub\\file.txt\\");
+    drive_type("full file\\", b);
+    make(b, L"?", L"", L":"); b[0] = cur[0];
+    drive_type("X:", b);
+    make(b, L"?", L"", L":\\"); b[0] = cur[0];
+    drive_type("X:\\", b);
+    make(b, L"?", L"", L":/"); b[0] = cur[0];
+    drive_type("X:/", b);
+    make(b, L"?", L"", L":\\.\\"); b[0] = cur[0];
+    drive_type("X:\\.\\", b);
+    make(b, L"?", L"", L":\\."); b[0] = cur[0];
+    drive_type("X:\\.", b);
+    make(b, L"?", L"", L":\\\\"); b[0] = cur[0];
+    drive_type("X:\\\\", b);
+    make(b, L"?", L"", L":nonexistent\\"); b[0] = cur[0];
+    drive_type("X:relative\\", b);
+    make(b, L"\\\\?\\?", L"", L":\\"); b[4] = cur[0];
+    drive_type("\\\\?\\X:\\", b);
+    make(b, L"\\\\.\\?", L"", L":\\"); b[4] = cur[0];
+    drive_type("\\\\.\\X:\\", b);
+    make(b, L"\\\\?\\?", L"", L":"); b[4] = cur[0];
+    drive_type("\\\\?\\X:", b);
+    make(b, L"?", L"", L":\\"); b[0] = none;
+    drive_type("no such drive", b);
+    make(b, L"?", L"", L":"); b[0] = none;
+    drive_type("no such drive, no \\", b);
+    drive_type("1:\\", L"1:\\");
+    {
+        static const char *as[] = {"gdtsub\\", "gdtsub", "gdtsub\\file.txt\\", "\\"};
+        for (int i = 0; i < 4; i++) {
+            SetLastError(1234);
+            UINT t = GetDriveTypeA(as[i]);
+            printf("GetDriveTypeA %s: %u error %lu\n", as[i], t, GetLastError());
+        }
+    }
+    DeleteFileW(L"gdtsub\\file.txt");
+    RemoveDirectoryW(L"gdtsub\\inner");
+    RemoveDirectoryW(L"gdtsub");
 }
 
 int main(void)
@@ -144,5 +238,6 @@ int main(void)
     SetFileAttributesA(ro, FILE_ATTRIBUTE_NORMAL);
     DeleteFileA(ro);
     RemoveDirectoryA(dir);
+    drive_types();
     return 0;
 }

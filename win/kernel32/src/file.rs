@@ -691,33 +691,60 @@ pub extern "system" fn GetLogicalDriveStringsA(len: u32, buf: *mut u8) -> u32 {
     n
 }
 
-/// GetDriveTypeW: DRIVE_FIXED (3) for a root that opens, DRIVE_NO_ROOT_DIR
-/// (1) otherwise (and for a path that is not a drive's root); NULL is the
-/// current directory's drive. OpOS does not tell removable disks from the
-/// others here.
+/// GetDriveTypeW, with Windows's rules (measured): NULL is the current
+/// directory's drive and `X:` the drive's root; otherwise the full path
+/// must end in a separator, and any folder or file that opens then answers
+/// for its drive (DRIVE_FIXED, 3: OpOS does not tell removable disks from
+/// the others here), DRIVE_NO_ROOT_DIR (1) otherwise. For a folder that
+/// is not a root, Windows looks for a mount point there and leaves its
+/// last error (ERROR_NOT_A_REPARSE_POINT, 4390) behind.
 #[unsafe(no_mangle)]
 pub extern "system" fn GetDriveTypeW(root: *const u16) -> u32 {
+    const ERROR_NOT_A_REPARSE_POINT: u32 = 4390;
+    const DIRECTORY: u32 = 0x10;
     let saved = GetLastError();
     let mut path: Vec<u16> = if root.is_null() {
-        let mut b = [0u16; 3];
         let mut cur = [0u16; 260];
         if GetCurrentDirectoryW(260, cur.as_mut_ptr()) < 2 || cur[1] != u16::from(b':') {
             return 1;
         }
-        b[0] = cur[0];
-        b[1] = cur[1];
-        b[2] = u16::from(b'\\');
-        b.to_vec()
+        alloc::vec![cur[0], cur[1], u16::from(b'\\')]
     } else {
         wide_z(root).to_vec()
     };
-    if path.len() == 2 {
+    let sep = |c: u16| c == u16::from(b'\\') || c == u16::from(b'/');
+    if path.len() == 2 && path[1] == u16::from(b':') {
         path.push(u16::from(b'\\'));
     }
-    let is_root = path.len() == 3 && path[1] == u16::from(b':') && (path[2] == u16::from(b'\\') || path[2] == u16::from(b'/'));
-    let t = if is_root && basic_of(&path).is_ok() { 3 } else { 1 };
-    SetLastError(saved);
-    t
+    // The full path must end in a separator (`X:\.` does, `.` does not).
+    let full = match crate::path::full_path(&path) {
+        Ok(f) if f.last().is_some_and(|&c| sep(c)) => f,
+        _ => {
+            SetLastError(saved);
+            return 1;
+        }
+    };
+    // \\?\X:\ and \\.\X:\ are roots too.
+    let bare = if full.len() >= 4 && sep(full[0]) && sep(full[1]) && sep(full[3]) { &full[4..] } else { &full[..] };
+    let is_root = bare.len() == 3 && bare[1] == u16::from(b':') && sep(bare[2]);
+    // A file answers too (`file.txt\`): open it without the separator.
+    let mut open = &full[..];
+    if !is_root {
+        while open.len() > 1 && open.last().is_some_and(|&c| sep(c)) {
+            open = &open[..open.len() - 1];
+        }
+    }
+    match basic_of(open) {
+        Ok(b) => {
+            let attributes = u32::from_le_bytes(b[32..36].try_into().unwrap());
+            SetLastError(if !is_root && attributes & DIRECTORY != 0 { ERROR_NOT_A_REPARSE_POINT } else { saved });
+            3
+        }
+        Err(_) => {
+            SetLastError(saved);
+            1
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

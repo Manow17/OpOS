@@ -53,6 +53,7 @@ fn win32(e: Error) -> u32 {
         Error::Overflow => 534,
         Error::InvalidFunction => 1,
         Error::NoMemory => 8,
+        Error::Exception => 574,
     }
 }
 
@@ -379,31 +380,35 @@ impl Console {
         Ok(r)
     }
 
-    /// WriteConsoleOutput: `cells` are the caller's from the region's
-    /// place in its array on, cut to the array (see the request).
+    /// WriteConsoleOutput: `cells` are the caller's block, the region cut
+    /// to its array (`opos_console::cut_region`) from `coord` on, row
+    /// after row.
     fn write_output(&self, b: &Arc<Buffer>, req: C::OutputRegion, cells: &[u8], out: &mut [u8]) -> Result<usize, NtStatus> {
         let (array, coord) = ((req.buffer_size.x, req.buffer_size.y), (req.buffer_coord.x, req.buffer_coord.y));
         let region = rect(req.region);
         let mut s = b.screen.lock();
         let reply = match s.plan_write(region, array, coord) {
             Ok(t) => {
-                // The block the caller sent: from `coord` on, as wide as
-                // the region or what is left of the array.
-                let sent_cols = (i32::from(region.right) - i32::from(region.left) + 1).min(i32::from(array.0) - i32::from(coord.0)).max(0) as usize;
+                let c = opos_console::cut_region(region, array, coord);
+                let sent_cols = (i32::from(c.right) - i32::from(c.left) + 1).max(0) as usize;
                 let at = |col: i32, row: i32| -> Cell {
                     let i = (row as usize * sent_cols + col as usize) * 4;
                     cells.get(i..i + 4).map_or(Cell { ch: 0x20, attr: 0 }, |c| Cell { ch: u16::from_le_bytes([c[0], c[1]]), attr: u16::from_le_bytes([c[2], c[3]]) })
                 };
-                let (w, h) = (t.rect.width() as i32, t.rect.height() as i32);
-                let (dx, dy) = (i32::from(t.at.0) - i32::from(coord.0), i32::from(t.at.1) - i32::from(coord.1));
-                let mut block = Vec::new();
-                block.try_reserve_exact((w * h) as usize).map_err(|_| NO_MEMORY)?;
-                for row in 0..h {
-                    for col in 0..w {
-                        block.push(at(dx + col, dy + row));
+                // A region right of or below the buffer writes nothing.
+                let (bw, bh) = s.size();
+                if t.rect.right < bw && t.rect.bottom < bh && t.rect.left >= 0 && t.rect.top >= 0 {
+                    let (w, h) = (t.rect.width() as i32, t.rect.height() as i32);
+                    let (dx, dy) = (i32::from(t.at.0) - i32::from(coord.0), i32::from(t.at.1) - i32::from(coord.1));
+                    let mut block = Vec::new();
+                    block.try_reserve_exact((w * h) as usize).map_err(|_| NO_MEMORY)?;
+                    for row in 0..h {
+                        for col in 0..w {
+                            block.push(at(dx + col, dy + row));
+                        }
                     }
+                    s.write_rect(t.rect, &block);
                 }
-                s.write_rect(t.rect, &block);
                 C::OutputReply { error: 0, rect: small(t.rect), at: C::Coord { x: t.at.0, y: t.at.1 } }
             }
             Err((e, r)) => C::OutputReply { error: win32(e), rect: small(r), at: req.buffer_coord },

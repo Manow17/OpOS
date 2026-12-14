@@ -1,6 +1,6 @@
 /* Console screen buffers: ScrollConsoleScreenBuffer, ReadConsoleOutput and
-   WriteConsoleOutput, buffer sizes and windows, and writing without
-   wrapping. Works on a screen buffer of its own (CreateConsoleScreenBuffer),
+   WriteConsoleOutput (also the rectangles they refuse), buffer sizes and
+   windows, and writing without wrapping. Works on a screen buffer of its own (CreateConsoleScreenBuffer),
    200x12 with a 40x8 window: Windows will not make a screen buffer narrower
    than the console's window. */
 #include <windows.h>
@@ -99,6 +99,85 @@ static void scroll(const char *what, SHORT l, SHORT t, SHORT r, SHORT bt, const 
 static void show_rect(const char *what, BOOL ok, SMALL_RECT r) {
     DWORD e = GetLastError();
     printf("%s: %d err %lu -> %d %d %d %d\n", what, ok, ok ? 0 : e, r.Left, r.Top, r.Right, r.Bottom);
+}
+
+/* The rectangles Read/WriteConsoleOutput refuse: region, array size and
+   the place in it, read then written (the error and the rectangle handed
+   back). The array is the middle of a larger one, so that no case reads
+   or writes outside memory of ours. Left out: a place or array height
+   near -32768, where Windows's read succeeds writing above the array,
+   and an array with exactly 32767 cells of room to the right or below the
+   place, where Windows's read succeeds and copies nothing. */
+static CHAR_INFO edge_cells[4 * 65536];
+
+static void edge(const char *what, SHORT ax, SHORT ay, SHORT cx, SHORT cy, SHORT l, SHORT t, SHORT r, SHORT bt) {
+    for (int w = 0; w < 2; w++) {
+        COORD bs = {ax, ay}, bc = {cx, cy};
+        SMALL_RECT rr = {l, t, r, bt};
+        CHAR_INFO *mid = edge_cells + 65536;
+        char name[96];
+        SetLastError(0);
+        BOOL ok = w ? WriteConsoleOutputW(b, mid, bs, bc, &rr) : ReadConsoleOutputW(b, mid, bs, bc, &rr);
+        snprintf(name, sizeof name, "%s %s", w ? "write" : "read", what);
+        show_rect(name, ok, rr);
+    }
+}
+
+static void edges(void) {
+    edge("array 0 wide", 0, 4, 0, 0, 0, 0, 3, 3);
+    edge("array -1 wide", -1, 4, 0, 0, 0, 0, 3, 3);
+    edge("array -1 wide at -2", -1, 4, -2, 0, 0, 0, 3, 3);
+    edge("place -1", 6, 4, -1, 0, 0, 0, 3, 3);
+    edge("place y -1", 6, 4, 0, -1, 0, 0, 3, 3);
+    edge("place past the array", 6, 4, 6, 0, 0, 0, 3, 3);
+    edge("place below the array", 6, 4, 0, 4, 0, 0, 3, 3);
+    edge("empty across", 6, 4, 0, 0, 5, 0, 3, 3);
+    edge("empty down", 6, 4, 0, 0, 0, 5, 3, 3);
+    edge("width -1, two rows", 6, 4, 0, 0, 5, 1, 3, 2);
+    edge("width 0", 6, 4, 0, 0, 5, 1, 4, 2);
+    edge("all negative", 6, 4, 0, 0, -5, -5, -1, -1);
+    edge("left of the buffer", 6, 4, 0, 0, -5, 0, -1, 2);
+    edge("above the buffer", 6, 4, 0, 0, 0, -5, 2, -1);
+    edge("right of the buffer", 6, 4, 0, 0, W, 0, W + 3, 3);
+    edge("below the buffer", 6, 4, 0, 0, 0, H, 3, H + 3);
+    edge("huge width", 6, 4, 0, 0, -32768, 0, 32767, 2);
+    edge("huge height", 6, 4, 0, 0, 0, -32768, 2, 32767);
+    edge("width 32773", 6, 4, 0, 0, -5, 1, 32767, 2);
+    edge("width 65535", 6, 4, 0, 0, -32767, 1, 32767, 2);
+    edge("right edge wraps", 6, 4, 0, 0, 5, 1, -32768, 2);
+    edge("left 32766", 6, 4, 0, 0, 32766, 1, -32768, 2);
+    edge("left 32760", 6, 4, 0, 0, 32760, 0, 32767, 3);
+    edge("left 32767", 6, 4, 0, 0, 32767, 0, 32767, 3);
+    edge("one cell above left", 6, 4, 0, 0, -1, -1, -1, -1);
+    edge("corner -32768", 6, 4, 0, 0, -32768, -32768, -32768, -32768);
+    edge("array 32766 wide", 32766, 1, 0, 0, 0, 0, 3, 0);
+    edge("array 2x32767 at 32766", 2, 32767, 0, 32766, 0, 0, 3, 0);
+    edge("array -32768 wide", -32768, 1, 0, 0, 0, 0, 3, 0);
+    edge("array -32768 at 1", -32768, 4, 1, 0, 2, 1, 5, 2);
+    edge("array -32768 at 5", -32768, 4, 5, 0, 2, 1, 5, 2);
+    edge("array 1x1", 1, 1, 0, 0, 0, 0, W - 1, H - 1);
+    edge("array 400x400 at 100,100", 400, 400, 100, 100, 0, 0, W - 1, H - 1);
+    {
+        CHAR_INFO a[4];
+        COORD s = {2, 2}, o = {0, 0};
+        SMALL_RECT r = {5, 0, 3, 1};
+        SetLastError(0);
+        BOOL ok = ReadConsoleOutputA(b, a, s, o, &r);
+        show_rect("read ansi empty", ok, r);
+        r.Left = 5; r.Top = 0; r.Right = 3; r.Bottom = 1;
+        SetLastError(0);
+        ok = WriteConsoleOutputA(b, a, s, o, &r);
+        show_rect("write ansi empty", ok, r);
+        r.Left = 0; r.Top = 0; r.Right = 1; r.Bottom = 1;
+        o.X = 3;
+        SetLastError(0);
+        ok = ReadConsoleOutputA(b, a, s, o, &r);
+        show_rect("read ansi place past", ok, r);
+        r.Left = 0; r.Top = 0; r.Right = 1; r.Bottom = 1;
+        SetLastError(0);
+        ok = WriteConsoleOutputA(b, a, s, o, &r);
+        show_rect("write ansi place past", ok, r);
+    }
 }
 
 int main(void) {
@@ -246,6 +325,11 @@ int main(void) {
         printf("ansi read %d %02x/%x %02x/%x %02x/%x\n", ok, (unsigned char)a[0].Char.AsciiChar, a[0].Attributes, (unsigned char)a[1].Char.AsciiChar,
                a[1].Attributes, (unsigned char)a[2].Char.AsciiChar, a[2].Attributes);
     }
+
+    /* What they refuse. */
+    pattern();
+    edges();
+    dump("after the refused rectangles", 0, 12, 0, 3);
 
     /* Sizes and windows. */
     pattern();

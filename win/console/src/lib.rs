@@ -142,6 +142,10 @@ pub enum Error {
     InvalidFunction,
     /// ERROR_NOT_ENOUGH_MEMORY (8).
     NoMemory,
+    /// ERROR_UNHANDLED_EXCEPTION (574): what Windows's console answers
+    /// when the empty rectangle it hands back would start left of or
+    /// above -32768.
+    Exception,
 }
 
 /// What a write did besides changing cells.
@@ -172,6 +176,16 @@ pub struct Info {
     pub attr: u16,
     pub window: Rect,
     pub max_window: (i16, i16),
+}
+
+/// The cells a host's snapshot copies: `rows` rows from buffer row
+/// `first_row`, each `cols` cells from buffer column `first_col` on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    pub first_row: i16,
+    pub rows: i16,
+    pub first_col: i16,
+    pub cols: i16,
 }
 
 /// What the alternate screen (DECSET 1049) keeps of the main one.
@@ -281,6 +295,22 @@ impl Screen {
     pub fn row(&self, y: i16) -> &[Cell] {
         let i = self.idx(0, y);
         &self.cells[i..i + self.width as usize]
+    }
+
+    /// Which cells a host's snapshot copies: `rows` rows from `first_row`
+    /// and `cols` columns from `first_col` (counted from the window's top
+    /// left, or buffer coordinates if `absolute`), cut to the buffer and
+    /// to `room` cells. Only the columns asked for are copied, so a very
+    /// wide buffer still gives every row the window shows.
+    pub fn host_view(&self, first_row: i16, rows: i16, first_col: i16, cols: i16, absolute: bool, room: usize) -> View {
+        let (w, h) = (i32::from(self.width), i32::from(self.height));
+        let (dy, dx) = if absolute { (0, 0) } else { (i32::from(self.window.top), i32::from(self.window.left)) };
+        let top = (dy + i32::from(first_row)).clamp(0, h);
+        let left = (dx + i32::from(first_col)).clamp(0, w);
+        let cols = i32::from(cols).max(0).min(w - left);
+        let fit = if cols == 0 { 0 } else { (room / cols as usize).min(h as usize) as i32 };
+        let rows = i32::from(rows).max(0).min(h - top).min(fit);
+        View { first_row: top as i16, rows: rows as i16, first_col: left as i16, cols: cols as i16 }
     }
 
     /// Takes the rectangle of cells changed since the last call.
@@ -577,47 +607,79 @@ impl Screen {
         self.cells[start..start + count].iter().map(|c| if attr { c.attr } else { c.ch }).collect()
     }
 
-    /// Where ReadConsoleOutput moves cells: `region` cut to the caller's
-    /// array (`array` columns x rows, its cell `coord` taking the region's
-    /// top left) and to the buffer. On an error, the rectangle Windows
-    /// hands back.
+    /// Where ReadConsoleOutput moves cells (measured on Windows 11, 1082
+    /// cases): `region` is first cut to the caller's array
+    /// ([`cut_region`]), then refused when it is empty (an empty width or
+    /// height: ERROR_INVALID_FUNCTION; a negative one: ERROR_ARITHMETIC_
+    /// OVERFLOW, the cut rectangle handed back when it holds -2 cells, an
+    /// empty one otherwise), when `coord` is negative (87, the cut
+    /// rectangle), wider than 32767 cells or outside the buffer (87, an
+    /// empty rectangle), or when `coord` is right of the array (87, the
+    /// rectangle cut to the buffer). Widths are 16-bit numbers there, as
+    /// on Windows. On an error, the rectangle Windows hands back.
     pub fn plan_read(&self, region: Rect, array: (i16, i16), coord: (i16, i16)) -> Result<Transfer, (Error, Rect)> {
-        let none = Rect::new(region.left, region.top, region.left.wrapping_sub(1), region.top.wrapping_sub(1));
-        if region.is_empty() {
-            return Err((Error::Overflow, none));
+        let c = cut_region(region, array, coord);
+        let (w, h) = (i32::from(c.right) - i32::from(c.left) + 1, i32::from(c.bottom) - i32::from(c.top) + 1);
+        let (w16, h16) = (i32::from(w as i16), i32::from(h as i16));
+        if w16 == 0 || h16 == 0 {
+            return Err(empty(Error::InvalidFunction, c));
         }
-        if coord.0 < 0 || coord.1 < 0 || coord.0 >= array.0 || coord.1 >= array.1 {
-            return Err((Error::InvalidFunction, none));
+        if w < 0 || h < 0 || w16 == -1 || h16 == -1 {
+            if w16 * h16 == -2 {
+                return Err((Error::Overflow, c));
+            }
+            return Err(empty(Error::Overflow, c));
         }
-        self.plan(region, array, coord).ok_or((Error::InvalidParameter, none))
+        if coord.0 < 0 || coord.1 < 0 {
+            return Err((Error::InvalidParameter, c));
+        }
+        if w16 < 0 || h16 < 0 {
+            return Err(empty(Error::InvalidParameter, c));
+        }
+        let clipped = self.clip(c).ok_or_else(|| empty(Error::InvalidParameter, c))?;
+        if coord.0 >= array.0 {
+            return Err((Error::InvalidParameter, clipped));
+        }
+        Ok(Transfer { rect: clipped, at: at_in_array(c, clipped, coord) })
     }
 
-    /// Where WriteConsoleOutput moves cells (see [`plan_read`](Self::plan_read)).
+    /// Where WriteConsoleOutput moves cells (measured as ReadConsoleOutput
+    /// was): an empty region (16-bit widths) or no room in the array from
+    /// `coord` on is refused with 87 and the region as it was; then the
+    /// region is cut to the array, refused if that makes it negative
+    /// (534, an empty rectangle), if `coord` is outside the array (87, the
+    /// cut rectangle) or if it lies left of or above the buffer (87, an
+    /// empty rectangle). A region right of or below the buffer writes
+    /// nothing and succeeds, handing back the cut region (the transfer's
+    /// rectangle is then outside the buffer).
     pub fn plan_write(&self, region: Rect, array: (i16, i16), coord: (i16, i16)) -> Result<Transfer, (Error, Rect)> {
-        let none = Rect::new(region.left, region.top, region.left.wrapping_sub(1), region.top.wrapping_sub(1));
-        if coord.0 < 0 || coord.1 < 0 || coord.0 >= array.0 || coord.1 >= array.1 {
+        let w16 = (i32::from(region.right) - i32::from(region.left) + 1) as i16;
+        let h16 = (i32::from(region.bottom) - i32::from(region.top) + 1) as i16;
+        let aw16 = (i32::from(array.0) - i32::from(coord.0)) as i16;
+        let ah16 = (i32::from(array.1) - i32::from(coord.1)) as i16;
+        if w16 <= 0 || h16 <= 0 || aw16 <= 0 || ah16 <= 0 {
             return Err((Error::InvalidParameter, region));
         }
-        if region.is_empty() {
-            return Err((Error::Overflow, none));
+        let c = cut_region(region, array, coord);
+        if i32::from(c.right) < i32::from(c.left) || i32::from(c.bottom) < i32::from(c.top) {
+            return Err(empty(Error::Overflow, c));
         }
-        self.plan(region, array, coord).ok_or((Error::InvalidParameter, none))
+        if coord.0 < 0 || coord.1 < 0 || coord.0 >= array.0 {
+            return Err((Error::InvalidParameter, c));
+        }
+        if c.right < 0 || c.bottom < 0 {
+            return Err(empty(Error::InvalidParameter, c));
+        }
+        match self.clip(c) {
+            Some(clipped) => Ok(Transfer { rect: clipped, at: at_in_array(c, clipped, coord) }),
+            None => Ok(Transfer { rect: c, at: coord }),
+        }
     }
 
-    fn plan(&self, region: Rect, array: (i16, i16), coord: (i16, i16)) -> Option<Transfer> {
-        let cols = (i32::from(region.right) - i32::from(region.left) + 1).min(i32::from(array.0 - coord.0));
-        let rows = (i32::from(region.bottom) - i32::from(region.top) + 1).min(i32::from(array.1 - coord.1));
-        let (l, t) = (i32::from(region.left), i32::from(region.top));
-        let (r, b) = (l + cols - 1, t + rows - 1);
-        let (nl, nt) = (l.max(0), t.max(0));
-        let (nr, nb) = (r.min(i32::from(self.width) - 1), b.min(i32::from(self.height) - 1));
-        if nr < nl || nb < nt {
-            return None;
-        }
-        Some(Transfer {
-            rect: Rect::new(nl as i16, nt as i16, nr as i16, nb as i16),
-            at: ((i32::from(coord.0) + nl - l) as i16, (i32::from(coord.1) + nt - t) as i16),
-        })
+    /// `r` cut to the buffer, if anything is left.
+    fn clip(&self, r: Rect) -> Option<Rect> {
+        let c = Rect::new(r.left.max(0), r.top.max(0), r.right.min(self.width - 1), r.bottom.min(self.height - 1));
+        (c.left <= c.right && c.top <= c.bottom).then_some(c)
     }
 
     /// The cells of `r` (inside the buffer), row after row.
@@ -793,10 +855,28 @@ impl Screen {
     /// The host changed the window's size (the Terminal's window was
     /// resized): the buffer is at least that large; the window keeps its
     /// bottom row where it can (so the cursor stays in it) and starts at
-    /// the left edge.
+    /// the left edge. On the alternate screen, the main screen kept aside
+    /// takes the new size too, and the alternate screen becomes exactly
+    /// the window's size (it has no rows beyond the window, as on
+    /// Windows).
     pub fn host_resize(&mut self, cols: i16, rows: i16, keep_width: bool) -> Result<(), Error> {
         let cols = cols.max(1);
         let rows = rows.max(1);
+        if let Some(mut main) = self.alt.take() {
+            // The main screen in its place for a moment.
+            self.swap_saved(&mut main);
+            let r = self.host_resize(cols, rows, keep_width);
+            self.swap_saved(&mut main);
+            self.alt = Some(main);
+            r?;
+            self.largest = (self.largest.0.max(cols), self.largest.1.max(rows));
+            self.resize(cols, rows)?;
+            self.window = Rect::new(0, 0, cols - 1, rows - 1);
+            self.vt.margins = None;
+            self.pending_wrap = false;
+            self.touch_all();
+            return Ok(());
+        }
         let w = if keep_width { self.width.max(cols) } else { cols };
         let h = self.height.max(rows);
         self.largest = (self.largest.0.max(cols), self.largest.1.max(rows));
@@ -807,6 +887,51 @@ impl Screen {
         self.vt.margins = None;
         self.touch_all();
         Ok(())
+    }
+}
+
+/// ReadConsoleOutput's and WriteConsoleOutput's first step, as Windows
+/// takes it: a region wider (in 16 bits) than the caller's array has
+/// columns from `coord` on is cut to them, its right edge computed in 32
+/// bits and kept in 16 (so a negative room wraps); the same for rows.
+pub fn cut_region(region: Rect, array: (i16, i16), coord: (i16, i16)) -> Rect {
+    let mut r = region;
+    let aw = i32::from(array.0) - i32::from(coord.0);
+    let ah = i32::from(array.1) - i32::from(coord.1);
+    if i32::from((i32::from(r.right) - i32::from(r.left) + 1) as i16) > aw {
+        r.right = (i32::from(r.left) + aw - 1) as i16;
+    }
+    if i32::from((i32::from(r.bottom) - i32::from(r.top) + 1) as i16) > ah {
+        r.bottom = (i32::from(r.top) + ah - 1) as i16;
+    }
+    r
+}
+
+/// The error with the empty rectangle Windows hands back for `r`: its
+/// left and top, ending one before them (ERROR_UNHANDLED_EXCEPTION and
+/// `r` itself when that would wrap).
+fn empty(e: Error, r: Rect) -> (Error, Rect) {
+    if r.left == i16::MIN || r.top == i16::MIN {
+        return (Error::Exception, r);
+    }
+    (e, Rect::new(r.left, r.top, r.left - 1, r.top - 1))
+}
+
+/// Where in the caller's array the cut region `c`'s part `clipped` starts.
+fn at_in_array(c: Rect, clipped: Rect, coord: (i16, i16)) -> (i16, i16) {
+    ((i32::from(coord.0) + i32::from(clipped.left) - i32::from(c.left)) as i16, (i32::from(coord.1) + i32::from(clipped.top) - i32::from(c.top)) as i16)
+}
+
+impl Screen {
+    /// Exchanges the screen's cells, size, cursor, window and attribute
+    /// with those kept in `s`.
+    fn swap_saved(&mut self, s: &mut Saved) {
+        core::mem::swap(&mut self.width, &mut s.width);
+        core::mem::swap(&mut self.height, &mut s.height);
+        core::mem::swap(&mut self.cells, &mut s.cells);
+        core::mem::swap(&mut self.cursor, &mut s.cursor);
+        core::mem::swap(&mut self.window, &mut s.window);
+        core::mem::swap(&mut self.attr, &mut s.attr);
     }
 }
 

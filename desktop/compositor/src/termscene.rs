@@ -14,6 +14,17 @@
 //!   shout.txt`), show it (`type`) and list the directory (`dir`): the
 //!   scene reads shout.txt itself and checks it holds the line in
 //!   capitals (`terminal-files`);
+//! * selecting (`cls` and three `echo` lines first; the caption shows
+//!   "Select - " or "Mark - " while selecting, as Windows's console does):
+//!   the left button dragged over "title pasted" selects it
+//!   (`terminal-select`) and Enter copies it; `notepad` starts Notepad,
+//!   Ctrl+V pastes it there and Save As writes `pasted.txt`, which the
+//!   scene reads back; Notepad closes, and Ctrl+V in the Terminal types
+//!   the line, which opsh runs (the caption becomes "pasted"). Ctrl+Shift+M
+//!   starts mark mode at the cursor; Up, Home and Shift+End select the
+//!   line "title marked" (`terminal-mark`), Ctrl+C copies it, the right
+//!   button pastes it and opsh runs it. A double click selects the word
+//!   "copied", Ctrl+Shift+C copies it, "title " and Ctrl+V run it;
 //! * `cls` and `termtest`: colours, VT renditions, a box drawn by moving
 //!   the cursor, lines moved by ScrollConsoleScreenBuffer
 //!   (`terminal-colors`);
@@ -126,6 +137,136 @@ impl Run<'_> {
     }
 }
 
+/// The Terminal's cells, in pixels (Op Mono at 16 pixels), and the room
+/// around them (`grid.rs`).
+const CELL: (i32, i32) = (9, 19);
+const PAD: i32 = 8;
+
+impl Run<'_> {
+    /// The middle of cell (`x`, `y`) of the Terminal titled `title`, on
+    /// the screen.
+    fn cell(&mut self, title: &str, x: i32, y: i32) -> (i32, i32) {
+        match self.win.client_of(title) {
+            Some(c) => (c[0] + PAD + x * CELL.0 + CELL.0 / 2, c[1] + PAD + y * CELL.1 + CELL.1 / 2),
+            None => {
+                self.fail(&format!("no window titled {title:?}"));
+                (0, 0)
+            }
+        }
+    }
+
+    /// Frames until the caption of the Terminal is `title` exactly.
+    fn captioned(&mut self, title: &str) -> bool {
+        let ok = self.until(&format!("the Terminal's caption did not become {title:?}"), |s| s.win.title_of(title).as_deref() == Some(title));
+        self.settle();
+        ok
+    }
+
+    /// The selection steps (after `cls`, the three `echo` lines and
+    /// `title sel`): the screen's rows are the prompt with each command,
+    /// its output and an empty line.
+    fn selecting(&mut self, dir: &str) {
+        // The mouse: "title pasted" (row 1, 12 characters), Enter copies.
+        let from = self.cell("sel", 0, 1);
+        let to = self.cell("sel", 11, 1);
+        self.move_to(from.0, from.1);
+        self.button(true);
+        self.move_to(to.0, to.1);
+        self.button(false);
+        if !self.captioned("Select - sel") {
+            return;
+        }
+        shot("terminal-select");
+        self.keys("key:ret", 2);
+        self.captioned("sel");
+
+        // Into Notepad, saved and read back.
+        self.type_line("notepad");
+        if !self.shows("Untitled - Notepad", "notepad from opsh did not open Notepad") {
+            return;
+        }
+        self.ctrl("v", false);
+        self.shows("*Untitled - Notepad", "Ctrl+V did not paste into Notepad");
+        self.ctrl("s", false);
+        if self.shows("Save As", "Save As did not open") {
+            self.type_text(&format!("{dir}\\work\\pasted.txt"), true);
+            self.until("Save As did not close", |s| !s.win.shown("Save As"));
+        }
+        self.shows("pasted.txt - Notepad", "Notepad's title did not become the file's name");
+        let path = format!("{dir}\\work\\pasted.txt");
+        match sys::read_file(&path) {
+            Some(b) if b == b"title pasted" => {}
+            Some(b) => {
+                say!("opcomp: terminal scene: {path} holds {:?}", String::from_utf8_lossy(&b));
+                self.fail("the text copied from the Terminal is not what Notepad saved");
+            }
+            None => self.fail("Notepad did not save pasted.txt"),
+        }
+        self.close("pasted.txt - Notepad");
+
+        // Back in the Terminal (a click without a drag selects nothing),
+        // Ctrl+V types the line and opsh runs it.
+        let at = self.cell("sel", 40, 20);
+        self.move_to(at.0, at.1);
+        self.button(true);
+        self.button(false);
+        self.ctrl("v", false);
+        self.keys("key:ret", 2);
+        if !self.captioned("pasted") {
+            return;
+        }
+
+        // Mark mode: from the cursor (the prompt after `notepad` and
+        // `title pasted`, row 15) up to "title marked" (row 4), the whole
+        // line (three arrows at a time: QEMU's PS/2 keyboard keeps 16
+        // bytes of scan codes, four for each press and release of an
+        // extended key).
+        self.ctrl("m", true);
+        if !self.captioned("Mark - pasted") {
+            return;
+        }
+        for _ in 0..3 {
+            self.keys("key:up key:up key:up", 6);
+        }
+        self.keys("key:up key:up key:home", 6);
+        self.keys("key:shift:down key:end key:shift:up", 4);
+        self.settle();
+        shot("terminal-mark");
+        self.ctrl("c", false);
+        self.captioned("pasted");
+        let at = self.cell("pasted", 40, 20);
+        self.move_to(at.0, at.1);
+        // The pasted line shows before Enter goes (the mouse and the
+        // keyboard are separate devices). The press and the release go
+        // apart: in one injection the mouse would report neither.
+        let want = self.c.events + 2;
+        say!("OPOS-INJECT btn:right:down");
+        say!("OPOS-INJECT btn:right:up");
+        self.until("the right click did not come", |s| s.c.events >= want && s.c.buttons == 0);
+        self.settle();
+        self.keys("key:ret", 2);
+        if !self.captioned("marked") {
+            return;
+        }
+
+        // A double click on "copied" (row 7, columns 6 to 11).
+        let w = self.cell("marked", 8, 7);
+        self.double_click(w.0, w.1);
+        if !self.captioned("Select - marked") {
+            return;
+        }
+        self.ctrl("c", true);
+        self.captioned("marked");
+        self.type_text("title ", false);
+        self.ctrl("v", false);
+        self.keys("key:ret", 2);
+        self.captioned("copied");
+        // The pointer back out of the way, where the scene keeps it.
+        self.move_to(1200, 40);
+        self.settle();
+    }
+}
+
 pub fn terminal_scene(d: &mut Display, program: &str) -> u32 {
     let (w, h) = (d.width() as i32, d.height() as i32);
     let mut s = Scene::new(w as u32, h as u32, t::DESKTOP);
@@ -183,6 +324,14 @@ pub fn terminal_scene(d: &mut Display, program: &str) -> u32 {
         None => r.fail("the redirection did not write shout.txt"),
     }
     shot("terminal-files");
+
+    // Selecting, copying and pasting.
+    for l in ["cls", "echo title pasted", "echo title marked", "echo it is copied now", "title sel"] {
+        r.type_line(l);
+    }
+    r.titled("sel");
+    r.selecting(dir);
+
 
     // Colours, cursor movement and scrolling by a console program.
     for l in ["cls", "..\\termtest.exe", "title colours"] {

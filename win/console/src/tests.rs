@@ -263,6 +263,49 @@ fn rectangles_of_cells() {
     assert_eq!(s.plan_write(r(0, 6, 3, 6), (6, 4), (7, 0)), Err((Error::InvalidParameter, r(0, 6, 3, 6))));
 }
 
+/// The rectangles Read/WriteConsoleOutput refuse, as Windows 11 refused
+/// them (the region, the array's size and the place in it; the error and
+/// the rectangle handed back). Each line is a case of the probe.
+#[test]
+fn rectangles_windows_refuses() {
+    let s = screen();
+    let r = |l, t, rr, b| Rect::new(l, t, rr, b);
+    use Error::*;
+    let read = |reg, a, c| s.plan_read(reg, a, c).map(|t| t.rect);
+    let write = |reg, a, c| s.plan_write(reg, a, c).map(|t| t.rect);
+    // An array with no room: 1 for none, 534 for less than none.
+    assert_eq!(read(r(0, 0, 3, 3), (0, 4), (0, 0)), Err((InvalidFunction, r(0, 0, -1, -1))));
+    assert_eq!(read(r(0, 0, 3, 3), (-1, 4), (0, 0)), Err((Overflow, r(0, 0, -1, -1))));
+    assert_eq!(write(r(0, 0, 3, 3), (-1, 4), (0, 0)), Err((InvalidParameter, r(0, 0, 3, 3))));
+    // A negative place: cut first, then refused.
+    assert_eq!(read(r(0, 0, 3, 3), (-1, 4), (-2, 0)), Err((InvalidParameter, r(0, 0, 0, 3))));
+    assert_eq!(write(r(0, 0, 3, 3), (-1, 4), (-2, 0)), Err((InvalidParameter, r(0, 0, 0, 3))));
+    assert_eq!(read(r(0, 0, 3, 3), (6, 4), (0, -1)), Err((InvalidParameter, r(0, 0, 3, 3))));
+    // Empty regions: a width of -1 over two rows keeps the region.
+    assert_eq!(read(r(5, 1, 3, 2), (6, 4), (0, 0)), Err((Overflow, r(5, 1, 3, 2))));
+    assert_eq!(read(r(5, 0, 3, 3), (6, 4), (0, 0)), Err((Overflow, r(5, 0, 4, -1))));
+    assert_eq!(read(r(5, 1, 4, 2), (6, 4), (0, 0)), Err((InvalidFunction, r(5, 1, 4, 0))));
+    assert_eq!(write(r(5, 0, 3, 3), (6, 4), (0, 0)), Err((InvalidParameter, r(5, 0, 3, 3))));
+    // Outside the buffer: left and above refused; right and below, a
+    // write succeeds and writes nothing.
+    assert_eq!(read(r(-5, -5, -1, -1), (6, 4), (0, 0)), Err((InvalidParameter, r(-5, -5, -6, -6))));
+    assert_eq!(write(r(-5, -5, -1, -1), (6, 4), (0, 0)), Err((InvalidParameter, r(-5, -5, -6, -6))));
+    assert_eq!(read(r(W, 0, W + 3, 3), (6, 4), (0, 0)), Err((InvalidParameter, r(W, 0, W - 1, -1))));
+    assert_eq!(write(r(W, 0, W + 3, 3), (6, 4), (0, 0)), Ok(r(W, 0, W + 3, 3)));
+    assert_eq!(write(r(0, H, 3, H + 3), (6, 4), (0, 0)), Ok(r(0, H, 3, H + 3)));
+    // Widths past 16 bits.
+    assert_eq!(read(r(-32768, 0, 32767, 2), (6, 4), (0, 0)), Err((Exception, r(-32768, 0, 32767, 2))));
+    assert_eq!(write(r(-32768, 0, 32767, 2), (6, 4), (0, 0)), Err((InvalidParameter, r(-32768, 0, 32767, 2))));
+    assert_eq!(read(r(-5, 1, 32767, 2), (6, 4), (0, 0)), Err((InvalidParameter, r(-5, 1, -6, 0))));
+    assert_eq!(read(r(-32767, 1, 32767, 2), (6, 4), (0, 0)), Err((Overflow, r(-32767, 1, 32767, 2))));
+    assert_eq!(read(r(5, 1, -32768, 2), (6, 4), (0, 0)), Ok(r(5, 1, 10, 2)));
+    assert_eq!(write(r(32766, 1, -32768, 2), (6, 4), (0, 0)), Err((Overflow, r(32766, 1, 32765, 0))));
+    // The array's room wrapping: the cut right edge kept in 16 bits.
+    assert_eq!(read(r(2, 1, 5, 2), (-32768, 4), (5, 0)), Err((InvalidParameter, r(2, 1, 199, 2))));
+    assert_eq!(write(r(2, 1, 5, 2), (-32768, 4), (5, 0)), Err((InvalidParameter, r(2, 1, 32764, 2))));
+    assert_eq!(write(r(2, 1, 5, 2), (-32768, 4), (1, 0)), Err((Overflow, r(2, 1, 1, 0))));
+}
+
 #[test]
 fn sizes_and_windows() {
     let mut s = screen();
@@ -614,4 +657,52 @@ fn alternate_screen() {
     assert_eq!(s.size(), (W, H));
     assert_eq!(text(&s, 0), "main");
     assert_eq!(s.cursor(), (4, 0));
+}
+
+/// The Terminal's window resized while a program shows the alternate
+/// screen: the alternate screen is the window's new size at once, and the
+/// main screen comes back with the new size too (its window as wide as
+/// the Terminal's, its text in place).
+#[test]
+fn alternate_screen_resized_with_the_window() {
+    let mut s = Screen::new(100, 30, (100, 30), 7).unwrap();
+    s.mode = 7;
+    put(&mut s, "main line\r\n");
+    put(&mut s, "\x1b[?1049h");
+    assert_eq!(s.size(), (100, 30));
+    s.host_resize(120, 40, false).unwrap();
+    assert_eq!(s.size(), (120, 40), "the alternate screen is the window's size");
+    assert_eq!(win(&s), (0, 0, 119, 39));
+    put(&mut s, "\x1b[40;120Hz");
+    assert_eq!(s.cell(119, 39).ch, u16::from(b'z'));
+    s.host_resize(80, 20, false).unwrap();
+    assert_eq!(s.size(), (80, 20), "smaller: no rows beyond the window");
+    assert_eq!(win(&s), (0, 0, 79, 19));
+    put(&mut s, "\x1b[?1049l");
+    assert_eq!(s.size().0, 80, "the main screen took the new width");
+    assert_eq!(win(&s).2 - win(&s).0 + 1, 80);
+    assert_eq!(win(&s).3 - win(&s).1 + 1, 20);
+    assert_eq!(text(&s, 0), "main line");
+    assert_eq!(s.cursor(), (0, 1));
+}
+
+/// A snapshot of a very wide buffer copies only the window's columns, so
+/// every row the Terminal shows fits in its reply.
+#[test]
+fn host_view_of_a_very_wide_buffer() {
+    let mut s = Screen::new(32766, 40, (100, 30), 7).unwrap();
+    s.largest = (32766, 40);
+    s.set_window(true, Rect::new(500, 5, 599, 34)).unwrap();
+    let room = 200_000 / 4;
+    let v = s.host_view(0, 30, 0, 100, false, room);
+    assert_eq!(v, View { first_row: 5, rows: 30, first_col: 500, cols: 100 });
+    // Rows above the window (scrolled back), cut to the buffer.
+    let v = s.host_view(-10, 30, 0, 100, false, room);
+    assert_eq!(v, View { first_row: 0, rows: 30, first_col: 500, cols: 100 });
+    // Absolute: a selection's rows and columns, cut to the buffer's edge.
+    let v = s.host_view(38, 5, 32760, 20, true, room);
+    assert_eq!(v, View { first_row: 38, rows: 2, first_col: 32760, cols: 6 });
+    // Whole rows of the widest buffer: only as many as fit.
+    let v = s.host_view(0, 30, -500, 32766, false, room);
+    assert_eq!(v, View { first_row: 5, rows: 1, first_col: 0, cols: 32766 });
 }

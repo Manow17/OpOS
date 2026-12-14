@@ -445,7 +445,7 @@ const SHELL_SCENES: &[&str] = &[
 ];
 
 /// The Terminal scene's screenshots (after the shell's).
-const TERMINAL_SCENES: &[&str] = &["terminal-start", "terminal-files", "terminal-colors", "terminal-scrolled"];
+const TERMINAL_SCENES: &[&str] = &["terminal-start", "terminal-files", "terminal-select", "terminal-mark", "terminal-colors", "terminal-scrolled"];
 /// The menus and dialogs scenes, in order.
 const DIALOG_SCENES: &[&str] = &[
     "menus",

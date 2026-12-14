@@ -9,7 +9,8 @@
 //!   and ends. The launcher and the dock start the Terminal this way.
 //!
 //! Each console has its own Terminal process and window; there are no
-//! tabs.
+//! tabs. Text is selected with the mouse or the keyboard (`select.rs`)
+//! and copied and pasted through the clipboard.
 
 #![no_std]
 #![no_main]
@@ -18,6 +19,7 @@ extern crate alloc;
 
 mod grid;
 mod keys;
+mod select;
 mod sys;
 mod term;
 

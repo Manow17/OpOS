@@ -127,7 +127,7 @@ impl Run<'_> {
     /// Double-clicks at (x, y) on the screen: the four button changes
     /// asked for at once (one at a time, waiting for each, they can take
     /// longer than the double-click time under emulation).
-    fn double_click(&mut self, x: i32, y: i32) {
+    pub(crate) fn double_click(&mut self, x: i32, y: i32) {
         self.move_to(x, y);
         let want = self.c.events + 4;
         for b in ["down", "up", "down", "up"] {

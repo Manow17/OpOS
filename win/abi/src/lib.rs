@@ -2174,7 +2174,18 @@ pub mod console {
         /// rows above it), and how many.
         pub first_row: i16,
         pub rows: i16,
+        /// The first column to copy, counted from the window's left edge,
+        /// and how many: only these columns of each row are sent, so a
+        /// very wide buffer still gives every row asked for.
+        pub first_col: i16,
+        pub cols: i16,
+        /// HOST_ABSOLUTE: `first_row` and `first_col` are buffer
+        /// coordinates, not counted from the window.
+        pub flags: u32,
     }
+
+    /// HostRequest's flags.
+    pub const HOST_ABSOLUTE: u32 = 1;
 
     /// What a Terminal draws: the active screen buffer's state.
     #[repr(C)]
@@ -2193,15 +2204,17 @@ pub mod console {
         pub cursor_size: u32,
         pub cursor_visible: u32,
         pub attributes: u16,
-        /// The rows whose cells follow (the first one's buffer row).
+        /// The rows whose cells follow (the first one's buffer row), each
+        /// `cols` cells from buffer column `first_col` on.
         pub first_row: i16,
         pub rows: i16,
-        pub _pad: u16,
+        pub first_col: i16,
         /// Changes with the title.
         pub title_serial: u32,
         pub colors: [u32; 16],
+        pub cols: i16,
         /// (Named, so that no byte of the struct is padding.)
-        pub _pad2: u32,
+        pub _pad: u16,
     }
 
     /// READ_CONSOLE_W control (CONSOLE_READCONSOLE_CONTROL).
@@ -2276,7 +2289,7 @@ mod tests {
     /// padding, whose bytes would be whatever was on the kernel's stack.
     #[test]
     fn host_state_has_no_padding() {
-        let fields = 8 + 4 + 4 + size_of::<Coord>() * 2 + size_of::<SmallRect>() + 4 + 4 + 2 * 4 + 4 + 4 * 16 + 4;
+        let fields = 8 + 4 + 4 + size_of::<Coord>() * 2 + size_of::<SmallRect>() + 4 + 4 + 2 * 4 + 4 + 4 * 16 + 2 * 2;
         let tail = size_of::<HostState>() - fields;
         assert_eq!(tail, 0, "{tail} bytes of padding");
     }

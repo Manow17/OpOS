@@ -837,6 +837,15 @@ fn update(f: &InterruptFrame) -> SysResult {
 fn activation(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (op, h, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?);
     let me = tid();
+    // A program started by a console program whose Terminal is in front
+    // (`notepad` typed in the Terminal) counts as started by the foreground
+    // process, as conhost hands the foreground to the processes of the
+    // console in front.
+    let starter_console = if op == abi::ACT_SET_ACTIVE && p.parent != 0 {
+        crate::proc::find(p.parent).map_or(0, |q| crate::wincon::window_of(&q))
+    } else {
+        0
+    };
     let v: u64 = {
         let mut m = WM.lock();
         let target = if h == 0 { 0 } else { m.window(h)?.hwnd };
@@ -855,10 +864,13 @@ fn activation(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                 // SetForegroundWindow: the desktop shell opens its
                 // launcher after the Win key this way, and a program
                 // another starts, as the File Manager starts the Image
-                // Viewer, comes to the front).
+                // Viewer, or a console program in the Terminal starts
+                // Notepad, comes to the front).
                 let was = m.fg_thread;
                 let fg_pid = if m.foreground == 0 { None } else { m.window(u64::from(m.foreground)).ok().map(|w| w.pid) };
-                let started_by_fg = target != 0 && p.parent != 0 && fg_pid == Some(p.parent);
+                let started_by_fg = target != 0
+                    && p.parent != 0
+                    && (fg_pid == Some(p.parent) || (starter_console != 0 && starter_console == u64::from(m.foreground)));
                 if was == me || was == 0 || (target != 0 && m.input_thread == me) || started_by_fg {
                     if was != 0 && was != me {
                         event(was, abi::EV_DEACTIVATE, 0, me);

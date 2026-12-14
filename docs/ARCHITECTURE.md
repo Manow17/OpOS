@@ -1173,7 +1173,11 @@ console IOCTLs (`opos_winabi::console`). Handles come from
   with the new process (`CREATE_CONSOLE_ID`). The Terminal opens the host
   side, which is signaled whenever something it shows changes, and asks
   for a snapshot (`HOST_SNAPSHOT`: the active buffer's size, cursor,
-  window, colour table, title serial and the cells of the rows it draws);
+  window, colour table, title serial and the cells of the rows and
+  columns it draws, counted from the window's top left or, with
+  HOST_ABSOLUTE, in buffer coordinates: only the columns asked for come,
+  so the rows of a buffer 32766 columns wide still all fit, and a
+  selection's text is read the same way);
   it feeds typed keys in as INPUT_RECORDs (`HOST_WRITE_INPUT`), sets the
   window's size (`HOST_RESIZE`), and on closing sends CTRL_CLOSE_EVENT and
   later ends what is left (`HOST_CLOSE`).
@@ -1185,14 +1189,23 @@ console IOCTLs (`opos_winabi::console`). Handles come from
   (CR, LF, BS, TAB, BEL with processed output, other control characters
   shown as code page 437's pictures, wrapping or not), fills, characters
   and attributes written and read back, ScrollConsoleScreenBuffer with
-  clipping and fill, Read/WriteConsoleOutput with their rectangle rules,
+  clipping and fill, Read/WriteConsoleOutput with their rectangle rules
+  (`cut_region`, `plan_read` and `plan_write`, from 1082 measured cases:
+  the region is cut to the caller's array with 16-bit widths and a right
+  edge kept in 16 bits; then empty, negative, outside and wrapping
+  regions and places outside the array are refused in Windows's order,
+  with its errors 1, 87, 534 and 574 and the rectangle it hands back;
+  a write right of or below the buffer succeeds and writes nothing;
+  kernel32 reads or fills only the cut block of the caller's array),
   sizes and windows (fewer rows drop rows from the top so that the text
   and the cursor stay, as Windows's copy does), and with
   ENABLE_VIRTUAL_TERMINAL_PROCESSING the VT subset programs use: SGR
   (reported as legacy attributes; 256 and direct colours matched against
   the PC's sixteen text-mode colours, as Windows does), cursor movement,
   erasing, inserting and deleting, scroll margins, saved cursors, the
-  alternate screen, titles and the deferred wrap. CreateConsoleScreenBuffer
+  alternate screen (as large as the window: the Terminal's resizing
+  resizes it and the main screen kept aside alike), titles and the
+  deferred wrap. CreateConsoleScreenBuffer
   makes more buffers; SetConsoleActiveScreenBuffer picks the one shown;
   when the last handle to the shown one (other than the first) closes,
   the first is shown again.
@@ -1230,8 +1243,18 @@ window per console (no tabs, no shared host); SetConsoleScreenBufferSize
 does not re-wrap lines when the width changes (Windows joins wrapped
 lines again); the maximum window follows the Terminal's window, not a
 screen and font; no console aliases, command history, ReadConsole
-control-key masks, fonts (SetCurrentConsoleFontEx), selection modes or
-mouse input records yet.
+control-key masks, fonts (SetCurrentConsoleFontEx), mouse input records
+or GetConsoleSelectionInfo yet (the Terminal selects text itself, not
+through the console). Two measured corners (8 of the 1082 cases) are
+not reproduced: with a place at row -32768, Windows's ReadConsoleOutput
+succeeds for some array heights and writes outside the caller's array,
+where OpOS refuses it as any negative place (87); with an array -32768
+rows high and a place 5 or more rows down, Windows refuses both calls
+(87), where OpOS cuts the region as for a place nearer the top. A third,
+measured after the 1082: when the array has exactly 32767 cells of room
+to the right of the place or below it, Windows's ReadConsoleOutput
+succeeds and hands back the right rectangle but copies no cells (32766
+and less copy as usual); OpOS copies them.
 
 ### File objects, overlapped I/O and completion ports
 
@@ -2239,7 +2262,11 @@ program's window. Since piece 13 a process started by the foreground
 process may take it too (another of Windows's documented conditions):
 the Image Viewer the File Manager starts comes to the front with the
 keyboard, as on Windows. The foreground's process is that of the
-foreground window, the starter the process's parent.
+foreground window, the starter the process's parent. Since piece 10c a
+process started by a console program whose Terminal window is the
+foreground window may take it too: `notepad` typed in the Terminal comes
+to the front, as on Windows, where conhost hands the foreground to the
+processes of the console in front.
 
 **Snapping.** The rectangles are what is seen of the window (its frame's
 border included, its invisible sizing area added back by
@@ -2778,7 +2805,14 @@ Windows's raw input.
   program (`desktop/tests/programs/termtest.c`, put on the disk as
   `termtest.exe` whatever toolchain built it, so the typed name is the
   same) into another file, `type` and `dir` (`terminal-files`; the scene
-  reads the file itself and checks its text); `cls` and termtest drawing
+  reads the file itself and checks its text); since Phase 6 piece 10c a
+  drag over "title pasted" (`terminal-select`), Enter to copy it,
+  `notepad` typed in, Ctrl+V and Ctrl+S there, the file saved and read
+  back by the scene, the text pasted into the Terminal and run, a line
+  marked with the keyboard (`terminal-mark`), copied with Ctrl+C and
+  pasted with the right button, and a double-clicked word copied with
+  Ctrl+Shift+C (each step waits for the caption: "Select - ", "Mark - "
+  or the title the pasted command set); `cls` and termtest drawing
   colours, VT renditions, a box placed with cursor moves and text moved by
   ScrollConsoleScreenBuffer (`terminal-colors`); 300 lines scrolled
   through the window (`terminal-scrolled`, OPOS-METRIC `terminal_scroll`);
@@ -3077,9 +3111,32 @@ one console's trouble cannot stop another's window.
   character's cell ~1.4 ms in all.
 * **Updating.** The Terminal waits (MsgWaitForMultipleObjects) on its host
   handle and its messages; when the handle is signaled it takes a
-  snapshot, at most one every 16 ms. The window's caption is the
-  console's title, set when the picture that goes with it has been
-  painted.
+  snapshot of the cells it shows, at most one every 16 ms. The window's
+  caption is the console's title, set when the picture that goes with it
+  has been painted.
+* **Selecting** (piece 10c; `select.rs`), as Windows's console and
+  Windows Terminal do, in buffer coordinates (so the selection stays on
+  its text when the wheel scrolls): dragging with the left button
+  selects along the lines (Alt: a block of columns), Shift+click extends
+  the selection, a double click takes a word (characters between spaces
+  and Windows Terminal's delimiters). Ctrl+Shift+M (Windows Terminal's
+  key, so Ctrl+M stays a CR for programs) starts mark mode at the
+  cursor: the arrows, Home, End, Page Up and Page Down move the mark,
+  with Shift they extend the selection, and the view scrolls to keep it
+  shown. Selected cells are drawn in reverse video; the caption is
+  "Select - " or "Mark - " and the title meanwhile, as Windows's console
+  shows it (the GUI test waits for those captions). Enter, Ctrl+C with
+  something selected, Ctrl+Shift+C and the right button copy: each
+  row's part, its trailing spaces dropped, rows joined by CR LF, as
+  CF_UNICODETEXT; Escape ends the selection, other keys end it and are
+  typed; in mark mode every key is the Terminal's. A key the Terminal
+  keeps takes its WM_CHAR and its release with it. Resizing the window
+  ends a selection.
+* **Pasting**: Ctrl+V, Ctrl+Shift+V, Shift+Insert and the right button
+  with nothing selected type the clipboard's text (at most 64K
+  characters) as KEY_EVENT records, a press and a release per
+  character with the key and shift state VkKeyScan gives (none for
+  characters it has no key for), CR LF, CR and LF each one Enter.
 * **Keys** become KEY_EVENT records: each WM_KEYDOWN with the character
   TranslateMessage made of it and each WM_KEYUP, with the virtual key,
   the scan code and the state of Shift, Ctrl, Alt and the locks, as
@@ -3092,8 +3149,9 @@ one console's trouble cannot stop another's window.
   leaves the console as it was.
 * **Closing** the window sends CTRL_CLOSE_EVENT to the processes
   attached; those still there three seconds later are ended.
-* Not done: selecting, copying and pasting text (the clipboard is
-  there since piece 11; the Terminal does not use it yet), find, fonts and font sizes, colour schemes of its own, blinking,
+* Not done: find, a selection colour of its own (reverse video), the
+  view following a mouse drag past the window's edge, fonts and font
+  sizes, colour schemes of its own, blinking,
   bold faces, wide (East Asian) characters and characters outside the
   Basic Multilingual Plane.
 
