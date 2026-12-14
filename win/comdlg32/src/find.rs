@@ -91,6 +91,10 @@ struct Find {
     replace: bool,
     hook: Option<DlgProc>,
     msg: u32,
+    /// While CreateDialogIndirectParam runs: set once WM_INITDIALOG has
+    /// handed the state to the dialog, which frees it when it goes (a hook
+    /// may destroy the dialog before CreateDialogIndirectParam returns).
+    taken: *mut bool,
 }
 
 fn w(s: &str) -> Vec<u16> {
@@ -185,7 +189,9 @@ fn make(fr: *mut FindReplace, replace: bool, ansi: bool) -> usize {
         // SAFETY: a NUL-terminated name.
         unsafe { RegisterWindowMessageW(n.as_ptr()) }
     };
+    let mut taken = false;
     let st = Box::new(Find {
+        taken: &raw mut taken,
         fr,
         ansi,
         replace,
@@ -203,11 +209,17 @@ fn make(fr: *mut FindReplace, replace: bool, ansi: bool) -> usize {
     // SAFETY: an in-memory template; the state is freed when the dialog
     // goes (WM_DESTROY).
     let h = unsafe { CreateDialogIndirectParamW(crate::module(), t.as_ptr() as *const u8, f.owner, proc_, p as isize) };
-    if h == 0 {
+    if h != 0 {
+        if let Some(s) = state(h) {
+            s.taken = core::ptr::null_mut();
+        }
+    } else if !taken {
         // SAFETY: not handed to any window.
         drop(unsafe { Box::from_raw(p) });
         crate::set_error(crate::file::CDERR_DIALOGFAILURE);
     }
+    // (Taken and gone: the hook destroyed the dialog in WM_INITDIALOG,
+    // which freed the state. Windows returns NULL with no error then.)
     h
 }
 
@@ -289,6 +301,10 @@ unsafe extern "system" fn proc_(h: usize, msg: u32, wp: usize, lp: isize) -> isi
         // SAFETY: the state given to CreateDialogIndirectParam.
         unsafe { SetWindowLongPtrW(h, DWLP_USER, lp) };
         let Some(s) = state(h) else { return 1 };
+        if !s.taken.is_null() {
+            // SAFETY: `make`'s flag, alive while it waits for the dialog.
+            unsafe { *s.taken = true };
+        }
         // SAFETY: the caller's structure.
         let f = unsafe { &*s.fr };
         let what = z(&text_at(f.find_what, s.ansi));

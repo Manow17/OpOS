@@ -3,7 +3,9 @@
    8, whose dialog units both systems compute the same), the focus, what
    the owner gets with FINDMSGSTRING for each button (flags and texts),
    Find Next enabled by the text, Cancel and WM_CLOSE (FR_DIALOGTERM),
-   the hide and disable flags, a hook, the ANSI calls and the errors.
+   the hide and disable flags, a hook, a hook that destroys the dialog in
+   WM_INITDIALOG (FindText returns NULL with no error, and the heap stays
+   whole), the ANSI calls and the errors.
    Buttons are pressed with WM_COMMAND, as a click sends it. */
 // libs: user32 comdlg32
 #define _CRT_SECURE_NO_WARNINGS
@@ -12,12 +14,22 @@
 #include <commdlg.h>
 #include <dlgs.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 static UINT findmsg;
 static HWND owner, dlg;
 static FINDREPLACEW fr;
 static wchar_t what[80], with[80];
 static int ansi;
+
+static UINT_PTR CALLBACK destroying_hook(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_INITDIALOG) {
+        DestroyWindow(h);
+        return TRUE;
+    }
+    return 0;
+}
 
 static void list(HWND d)
 {
@@ -194,8 +206,16 @@ int main(void)
     }
 
     FINDREPLACEW bad;
-    reset(FR_DOWN, L"x");
     HWND r;
+    reset(FR_DOWN | FR_ENABLEHOOK, L"x");
+    bad = fr;
+    bad.lpfnHook = destroying_hook;
+    r = FindTextW(&bad);
+    printf("a hook that destroys the dialog in WM_INITDIALOG -> %d error %#lx\n", r != NULL, CommDlgExtendedError());
+    for (int i = 0; i < 64; i++)
+        free(malloc(48 + i));
+    printf("  the heap after it: %d\n", HeapValidate(GetProcessHeap(), 0, NULL));
+    reset(FR_DOWN, L"x");
     bad = fr;
     bad.lStructSize = 10;
     r = FindTextW(&bad);
