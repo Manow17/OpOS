@@ -17,6 +17,13 @@ name = "opos-applib"
 version = "0.1.0"
 
 [[package]]
+name = "opos-bcrypt"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-boot"
 version = "0.1.0"
 dependencies = [
@@ -72,6 +79,10 @@ dependencies = [
  "opos-rtl",
  "opos-winabi",
 ]
+
+[[package]]
+name = "opos-crypto"
+version = "0.1.0"
 
 [[package]]
 name = "opos-dllmem"
@@ -142,6 +153,7 @@ version = "0.1.0"
 dependencies = [
  "opos-bootinfo",
  "opos-console",
+ "opos-crypto",
  "opos-gdi",
  "opos-hive",
  "opos-rtl",

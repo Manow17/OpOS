@@ -35,19 +35,9 @@ fn phys_slice(phys: u64, len: u64) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(phys_to_virt(phys) as *const u8, len as usize) }
 }
 
-/// Some entropy for GUIDs: the TSC, mixed with RDRAND when there is one.
+/// Some entropy for GUIDs: the kernel's generator.
 fn seed() -> u64 {
-    let mut s = crate::arch::cpu::rdtsc().rotate_left(17) ^ crate::time::now_filetime();
-    if crate::arch::cpu::cpuid(1, 0).ecx & (1 << 30) != 0 {
-        let mut r: u64 = 0;
-        let mut ok: u8 = 0;
-        // SAFETY: RDRAND is supported (CPUID.1:ECX.30).
-        unsafe { core::arch::asm!("rdrand {}", "setc {}", out(reg) r, out(reg_byte) ok, options(nomem, nostack)) };
-        if ok != 0 {
-            s ^= r;
-        }
-    }
-    s
+    crate::random::u64()
 }
 
 /// Installs OpOS on `disk`, erasing it.

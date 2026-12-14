@@ -21,7 +21,12 @@ pub fn init() {
         outb(COM1, 0x01); // divisor 1 = 115200 baud
         outb(COM1 + 1, 0x00);
         outb(COM1 + 3, 0x03); // 8N1, DLAB off
-        outb(COM1 + 2, 0x07); // enable and clear FIFOs, interrupt on every received byte
+        // Enable and clear the FIFOs; interrupt at 14 bytes, or when bytes
+        // have waited four character times (the timeout interrupt). A FIFO
+        // that interrupts at every byte refuses the next one until the
+        // kernel has read it, and QEMU's stdio on Windows drops what the
+        // UART refuses: with 14 the kernel may be that much later.
+        outb(COM1 + 2, 0xC7);
         outb(COM1 + 4, 0x1E); // loopback mode for a self-test
         outb(COM1, 0xAE);
         let ok = inb(COM1) == 0xAE;

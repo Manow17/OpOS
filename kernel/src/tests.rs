@@ -26,6 +26,7 @@ type TestResult = Result<(), String>;
 mod asyncio;
 mod display;
 mod input;
+mod net;
 mod objects;
 mod sections;
 mod usb;
@@ -182,6 +183,13 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("usb_storage_commands", usb_storage::usb_storage_commands),
     ("disk_speeds_compared", usb_storage::disk_speeds_compared),
     ("usb_disk_unplugged_and_back", usb_storage::usb_disk_unplugged_and_back),
+    // Phase 6: networking.
+    ("kernel_random_numbers", net::kernel_random_numbers),
+    ("net_interface_is_listed", net::net_interface_is_listed),
+    ("net_frames_of_every_length", net::net_frames_of_every_length),
+    ("net_frames_burst", net::net_frames_burst),
+    ("net_link_down_and_up", net::net_link_down_and_up),
+    ("net_device_reports_are_checked", net::net_device_reports_are_checked),
 ];
 
 /// spin.exe's thread, once it runs user code.

@@ -722,7 +722,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking
+## Phase 6: networking (in progress: piece 1 done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -750,7 +750,7 @@ with Windows. Throughput and latency are OPOS-METRIC figures; they never
 fail the suite.
 
 1. **virtio-net, the network device interface and the test network.**
-   The kernel's random numbers: an entropy pool fed by RDSEED, RDRAND and
+   *Done.* The kernel's random numbers: an entropy pool fed by RDSEED, RDRAND and
    TSC jitter drives a ChaCha20 generator (RFC 8439) in a new crate,
    `opos-crypto` (`crypto/`, no_std, tested on the host against the RFC's
    vectors); the stack needs it for sequence numbers, ports, DNS ids and
@@ -777,6 +777,19 @@ fail the suite.
    refused and counted; host tests of ChaCha20 and
    of the peer's framing; OPOS-METRIC `net_frames` (frames and MB a
    second each way, interrupts per thousand frames).
+   *Built as planned, with these differences:* there was no
+   `BCryptGenRandom` to move, so a small `bcrypt.dll` was added (the RNG
+   provider only, compared with Windows by `bcryptrng.c`); `OpGenRandom`
+   is system service 90. The peer runs on the kernel self-tests' machine
+   (and the shell's, for `net`); the network step with slirp and both
+   device models comes with pieces 2 and 9. The peer's verdicts go back
+   on the serial port with their length, and are asked for again when
+   QEMU's serial input cut them short (the kernel's UART now interrupts
+   at 14 bytes or on its timeout). Tests also cover frames under 60 bytes
+   sent (padded), 13- and 1515-byte frames refused, lengths shorter than
+   a header and buffers the device does not hold, and 500 round trips
+   through the peer's echo (OPOS-METRIC `net_frame_rtt`). Details in
+   [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
 2. **IPv4, ARP, ICMP, UDP, DHCP and loopback.** The stack's crate
    `opos-net` (`net/stack`, no_std with alloc, `#![forbid(unsafe_code)]`)
    and its kernel side (`kernel/src/net/`): Ethernet II; ARP (RFC 826) with

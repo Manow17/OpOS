@@ -113,7 +113,8 @@ pub extern "C" fn srand(seed: u32) {
     state::thread().rand = seed;
 }
 
-/// `rand_s`: a random number ([`opos_rtl::random`]). 0, or EINVAL for a null
+/// `rand_s`: a random number from the kernel's generator
+/// ([`opos_dllrt::gen_random`]). 0, or EINVAL for a null
 /// pointer (after the invalid-parameter handler).
 ///
 /// # Safety
@@ -125,8 +126,10 @@ pub unsafe extern "C" fn rand_s(out: *mut u32) -> i32 {
         set_errno(EINVAL);
         return EINVAL;
     }
+    let mut b = [0u8; 4];
+    opos_dllrt::gen_random(&mut b);
     // SAFETY: the caller's out pointer.
-    unsafe { *out = (opos_rtl::random::next_u64() >> 16) as u32 };
+    unsafe { *out = u32::from_le_bytes(b) };
     0
 }
 

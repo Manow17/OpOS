@@ -3,6 +3,7 @@
 pub mod ahci;
 pub mod block;
 pub mod dma;
+pub mod net;
 pub mod nvme;
 pub mod pci;
 pub mod ps2;
@@ -11,3 +12,4 @@ pub mod usb;
 pub mod virtio;
 pub mod virtio_blk;
 pub mod virtio_gpu;
+pub mod virtio_net;

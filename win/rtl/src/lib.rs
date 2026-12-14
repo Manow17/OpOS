@@ -23,7 +23,6 @@
 //! | [`cxxeh`] | MSVC C++ exception metadata (FH3 and FH4) |
 //! | [`undname`] | readable names of MSVC-decorated types (`type_info::name`) |
 //! | [`cmdline`] | command line to `argv` (the Microsoft quoting rules) |
-//! | [`random`] | random bytes (RDRAND, else a xorshift generator) |
 //! | [`apiset`] | API set names (`api-ms-win-*`) to the DLLs that implement them |
 //! | [`verinfo`] | version resources (`GetFileVersionInfo`, `VerQueryValue`) |
 
@@ -43,7 +42,6 @@ pub mod nls;
 pub mod num;
 pub mod path;
 pub mod pe;
-pub mod random;
 pub mod scan;
 pub mod sort;
 pub mod time;

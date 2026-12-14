@@ -1,0 +1,10 @@
+[package]
+name = "opos-crypto"
+description = "Cryptographic primitives of OpOS, written from their specifications and tested on the host against them: ChaCha20 (RFC 8439) and the generator the kernel's random numbers come from"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

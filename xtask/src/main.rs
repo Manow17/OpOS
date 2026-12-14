@@ -6,6 +6,7 @@ mod gui;
 mod image_check;
 mod initrd;
 mod iso;
+mod netpeer;
 mod png;
 mod qemu;
 mod win32;
@@ -126,6 +127,7 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-gdi32", "gdi32"),
     ("opos-psapi", "psapi"),
     ("opos-comdlg32", "comdlg32"),
+    ("opos-bcrypt", "bcrypt"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled
@@ -233,7 +235,7 @@ fn ctest() -> Result<(), String> {
 }
 
 fn test() -> Result<(), String> {
-    step("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer)");
+    step("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer, the network peer's framing)");
     let status = cargo().args(["test", "--quiet", "--package", "xtask"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("host unit tests failed".into());
@@ -283,6 +285,11 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("app logic tests failed".into());
     }
+    step("Crypto tests on the host (ChaCha20 against RFC 8439's vectors, the entropy pool and the generator)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-crypto"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("crypto tests failed".into());
+    }
 
     let bins = build()?;
     let runner = bins.runner.clone();
@@ -330,9 +337,9 @@ fn test() -> Result<(), String> {
     report.push('\n');
 
     // 3. The shell, driven over the serial port and the PS/2 keyboard.
-    step("Interactive shell: serial input, PS/2 keyboard, idle measurement, reboot");
+    step("Interactive shell: serial input, PS/2 keyboard, `net`, idle measurement, reboot");
     let port = qemu::free_port()?;
-    let cmd = q.command(&qemu::Machine {
+    let mut cmd = q.command(&qemu::Machine {
         iso: Some(iso.clone()),
         disks: Vec::new(),
         memory_mb: TEST_MEMORY_MB,
@@ -344,6 +351,9 @@ fn test() -> Result<(), String> {
         qmp_port: None,
         vars: dir.join("shell-vars.fd"),
     })?;
+    // A network device for `net` to list (its peer only listens).
+    let peer = netpeer::Peer::listen()?;
+    cmd.args(peer.qemu_args());
     let mut s = qemu::Session::start(cmd, Some(port), false)?;
     let outcome = interactive(&mut s, &mut report);
     let (lines, stderr) = s.finish();
@@ -384,10 +394,13 @@ fn test() -> Result<(), String> {
 /// keys, moves, clicks, wheel turns and absolute positions with
 /// `OPOS-INJECT <spec>` lines, which the harness injects into the PS/2 or
 /// USB devices with `input-send-event` (and USB devices are unplugged and
-/// plugged back the same way).
+/// plugged back the same way). A virtio-net is linked to the harness's
+/// network peer ([`netpeer`]): the network tests ask for its scripts with
+/// `OPOS-NETPEER <script>` lines and get the verdict typed back on the
+/// serial port.
 fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
-    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 6 USB devices with a USB disk, a second display on virtio-gpu)"));
+    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 6 USB devices with a USB disk, a second display on virtio-gpu, virtio-net to the network peer)"));
     let disks = test_disks(dir, "test")?;
     // The USB disk (usb-storage on the xHCI controller), counted with the
     // others.
@@ -403,7 +416,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.inject opos.usb opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1{}", disks.len() + 1, only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
+        cmdline: Some(format!("opos.test opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics=1{}", disks.len() + 1, only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
@@ -415,16 +428,41 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     cmd.args(qemu::usb_storage_args(&usb_disk));
     // A virtio-gpu next to the VGA, for the driver's self-tests.
     cmd.args(qemu::second_gpu_args());
+    // A virtio-net on a stream link to the harness's peer.
+    let mut peer = netpeer::Peer::listen()?;
+    cmd.args(peer.qemu_args());
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
     let mut injected = 0;
+    let mut scripts = 0;
+    let mut retyped = 0;
     let result = match qemu::Qmp::connect(port) {
         Ok(mut qmp) => {
             let end = Instant::now() + secs(300);
             loop {
                 let left = end.saturating_duration_since(Instant::now());
-                let line = s.wait_for(|l| l.contains("OPOS-TEST-RESULT") || l.contains("OPOS-INJECT "), left);
+                let line = s.wait_for(|l| l.contains("OPOS-TEST-RESULT") || l.contains("OPOS-INJECT ") || l.contains("OPOS-NETPEER"), left);
                 match line {
+                    Some(l) if l.contains("OPOS-NETPEER-AGAIN") && !l.contains("OPOS-TEST-RESULT") => {
+                        // The guest got the verdict cut short: type it again.
+                        retyped += 1;
+                        if let Err(e) = s.send_serial(&format!("netpeer: {}\n", peer.last_verdict)) {
+                            problems.push(format!("answering the network peer again: {e}"));
+                        }
+                    }
+                    Some(l) if l.contains("OPOS-NETPEER ") && !l.contains("OPOS-TEST-RESULT") => {
+                        let script = l.split_once("OPOS-NETPEER ").map_or("", |x| x.1.trim()).to_string();
+                        match peer.answer(&script, &mut qmp) {
+                            Ok(verdict) => {
+                                println!("  > network peer: {script}: {verdict}");
+                                scripts += 1;
+                                if let Err(e) = s.send_serial(&format!("netpeer: {verdict}\n")) {
+                                    problems.push(format!("answering the network script {script:?}: {e}"));
+                                }
+                            }
+                            Err(e) => problems.push(e),
+                        }
+                    }
                     Some(l) if !l.contains("OPOS-TEST-RESULT") => {
                         let spec = l.split_once("OPOS-INJECT ").map_or("", |x| x.1.trim());
                         match qmp.inject(spec) {
@@ -444,6 +482,9 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     let status = s.wait_exit(secs(15));
     let (lines, stderr) = s.finish();
     write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
+    if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
+        problems.push(format!("network peer: {why}"));
+    }
     let Some(result) = result else {
         if !stderr.trim().is_empty() {
             eprintln!("qemu stderr:
@@ -465,7 +506,10 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     if injected == 0 && only.is_none() {
         return Err("the kernel's input test asked for no input to inject".into());
     }
-    report.push_str(&format!("kernel self-tests: {pass} passed, 0 failed ({injected} input injections)\n"));
+    report.push_str(&format!(
+        "kernel self-tests: {pass} passed, 0 failed ({injected} input injections, {scripts} network peer scripts: {} frames sent to the guest, {} received, {} of them not test frames (EtherTypes {:04x?}, sent while the firmware ran), {retyped} verdicts typed again)\n",
+        peer.sent, peer.received, peer.foreign, peer.foreign_types
+    ));
     // Metrics come from the kernel and from user programs ("[name:pid] ...").
     for l in &lines {
         if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
@@ -607,6 +651,16 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
     console_input(s)?;
     println!("    console input (line with echo, raw, ReadFile, Ctrl+C handler and default): ok");
 
+    s.send_serial("net\n")?;
+    let line = s.wait_for(|l| l.contains("transmit buffers free"), secs(15)).ok_or("`net` printed no interface")?;
+    let out = s.lines.iter().rev().take(6).cloned().collect::<Vec<_>>();
+    let listed = out.iter().any(|l| l.trim().starts_with("2 Ethernet: virtio-net") && l.contains("MAC 52:54:00:12:34:56") && l.contains("MTU 1500"));
+    let up = out.iter().any(|l| l.trim().starts_with("link up"));
+    if !listed || !up || !line.contains("0 link changes") {
+        return Err(format!("`net` printed {:?}", out.iter().rev().collect::<Vec<_>>()));
+    }
+    println!("    net: the virtio-net interface listed, link up");
+
     s.send_serial("cpus\n")?;
     let line = s.wait_for(|l| l.starts_with("CPUs online:"), secs(15)).ok_or("`cpus` printed nothing")?;
     if !line.contains(&format!("{TEST_CPUS}/{TEST_CPUS}")) {
@@ -635,7 +689,7 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
     s.send_serial("reboot\n")?;
     s.wait_exit(secs(20)).ok_or("`reboot` did not reset the machine")?;
     println!("    reboot: ok");
-    report.push_str("shell: serial input, PS/2 keyboard, `run hello`, console input and Ctrl+C in a Windows program, `cpus`, `stat` and `reboot` work\n");
+    report.push_str("shell: serial input, PS/2 keyboard, `run hello`, console input and Ctrl+C in a Windows program, `net`, `cpus`, `stat` and `reboot` work\n");
     report.push_str(&idle);
     report.push('\n');
     Ok(())

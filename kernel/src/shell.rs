@@ -67,6 +67,7 @@ const HELP: &[(&str, &str)] = &[
     ("ps", "list processes"),
     ("kill PID", "terminate a process"),
     ("disks", "list disks and their partitions"),
+    ("net", "list network interfaces and their counters"),
     ("vol", "list mounted volumes"),
     ("dir PATH", "list a directory, e.g. dir C:\\"),
     ("type PATH", "print the start of a file"),
@@ -128,6 +129,7 @@ fn execute(cmd: &str) {
             power::reboot();
         }
         "disks" => disks(),
+        "net" => net(),
         "vol" => {
             for v in crate::fs::volumes() {
                 kprintln!("  {}", crate::fs::describe(&v));
@@ -252,6 +254,48 @@ fn disks() {
             Ok(None) => kprintln!("    no GPT"),
             Err(e) => kprintln!("    partition table: {:?}", e),
         }
+    }
+}
+
+fn net() {
+    use crate::drivers::net::{self, Filter};
+    let list = net::interfaces();
+    if list.is_empty() {
+        kprintln!("  no network interfaces");
+    }
+    for i in list {
+        let d = &i.dev;
+        let link = d.link();
+        let speed = if link.mbps == 0 { alloc::string::String::new() } else { alloc::format!(", {} Mb/s", link.mbps) };
+        kprintln!("  {} {}: {}, MAC {}, MTU {}", i.index, i.name, d.describe(), net::mac_string(&d.mac()), net::MTU);
+        let o = d.offloads();
+        let offloads = [(o.tx_ipv4_checksum, "IPv4 checksum"), (o.tx_l4_checksum, "TCP/UDP checksum"), (o.rx_checksum, "receive checksum")];
+        let offered: alloc::vec::Vec<&str> = offloads.iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect();
+        kprintln!(
+            "    link {}{speed}; filter: {}; offloads: {}",
+            if link.up { "up" } else { "down" },
+            match d.filter() {
+                Filter::Everything => "every frame",
+            },
+            if offered.is_empty() { alloc::string::String::from("none") } else { offered.join(", ") }
+        );
+        let c = d.counters().snapshot();
+        kprintln!(
+            "    received {} frames, {} bytes, {} errors, {} unclaimed",
+            c.rx_frames,
+            c.rx_bytes,
+            c.rx_errors,
+            i.unclaimed.load(core::sync::atomic::Ordering::Relaxed)
+        );
+        kprintln!(
+            "    sent {} frames, {} bytes, {} refused, {} ring full, {} bad completions",
+            c.tx_frames,
+            c.tx_bytes,
+            c.tx_errors,
+            c.tx_full,
+            c.tx_bad_completions
+        );
+        kprintln!("    {} interrupts, {} link changes, {} of {} transmit buffers free", c.interrupts, c.link_changes, d.tx_free(), d.tx_capacity());
     }
 }
 

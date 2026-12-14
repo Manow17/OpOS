@@ -43,6 +43,7 @@ fn main(arg: u64) -> u32 {
     t.run("registry_services", registry);
     t.run("bad_parameters_rejected", bad_parameters);
     t.run("unknown_syscalls_rejected", unknown_syscalls);
+    t.run("random_bytes_from_the_kernel", random_bytes);
     t.run("stack_grows_on_demand", stack_growth);
     t.run("image_data_is_copy_on_write", copy_on_write);
     t.run("syscall_round_trip", syscall_latency);
@@ -630,9 +631,37 @@ fn bad_parameters() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// OpGenRandom (opos_winabi::sys::OP_GEN_RANDOM, 90).
+const OP_GEN_RANDOM: u32 = 90;
+
+fn random_bytes() -> Result<(), &'static str> {
+    let mut a = [0u8; 64];
+    let mut b = [0u8; 64];
+    // SAFETY: the kernel checks every buffer.
+    unsafe {
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, a.as_mut_ptr() as usize, a.len(), 0) == status::SUCCESS, "64 bytes refused");
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, b.as_mut_ptr() as usize, b.len(), 0) == status::SUCCESS, "64 more bytes refused");
+        ensure!(a != b && a.iter().any(|&x| x != 0), "the same bytes twice, or none");
+        // Nothing asked for: no buffer needed.
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, 0, 0, 0) == status::SUCCESS, "0 bytes refused");
+        // Buffers the caller may not write.
+        let av = status::ACCESS_VIOLATION;
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, 0, 16, 0) == av, "a null buffer accepted");
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, 0xFFFF_8000_0000_1000, 16, 0) == av, "a kernel buffer accepted");
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, usize::MAX - 7, 16, 0) == av, "a buffer that wraps accepted");
+        let code = random_bytes as fn() -> Result<(), &'static str> as usize & !0xFFF;
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, code, 16, 0) == av, "read-only code pages written");
+        // A length over 32 bits is cut to its low 32 (a ULONG): 16 here.
+        let mut c = [0u8; 32];
+        ensure!(opos_raw_syscall(OP_GEN_RANDOM, c.as_mut_ptr() as usize, (1usize << 32) + 16, 0) == status::SUCCESS, "a long length refused");
+        ensure!(c[16..] == [0u8; 16] && c[..16] != [0u8; 16], "more or fewer than 16 bytes written");
+    }
+    Ok(())
+}
+
 fn unknown_syscalls() -> Result<(), &'static str> {
-    // 90 is the first number after the last service (opos_winabi::sys::COUNT).
-    for n in [90u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
+    // 91 is the first number after the last service (opos_winabi::sys::COUNT).
+    for n in [91u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
         // SAFETY: the kernel must reject unknown service numbers.
         ensure!(unsafe { opos_raw_syscall(n, 0, 0, 0) } == status::INVALID_SYSTEM_SERVICE, "unknown service accepted");
     }

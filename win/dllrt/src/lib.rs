@@ -64,6 +64,15 @@ pub unsafe fn syscall4(number: u32, a: usize, b: usize, c: usize, d: usize) -> i
     status as i32
 }
 
+/// Fills `buf` with bytes from the kernel's ChaCha20 generator
+/// (`OpGenRandom`), the source of `RtlGenRandom` and `rand_s`.
+pub fn gen_random(buf: &mut [u8]) {
+    for chunk in buf.chunks_mut(1 << 30) {
+        // SAFETY: a writable buffer of that length.
+        unsafe { syscall4(sys::OP_GEN_RANDOM, chunk.as_mut_ptr() as usize, chunk.len(), 0, 0) };
+    }
+}
+
 /// Writes text to the kernel log (one line per `\n`).
 pub fn debug_print(s: &str) {
     // SAFETY: a valid buffer.

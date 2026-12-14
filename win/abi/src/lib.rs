@@ -1587,9 +1587,14 @@ pub mod sys {
     /// STATUS_INVALID_CID, the System process (4) STATUS_ACCESS_DENIED. A
     /// process that has exited can be opened while handles to it remain.
     pub const NT_OPEN_PROCESS: u32 = 89;
+    /// OpGenRandom(buffer, length): fills the caller's buffer with bytes
+    /// from the kernel's ChaCha20 generator (`RtlGenRandom`, `rand_s`).
+    /// STATUS_ACCESS_VIOLATION if the buffer is not writable (bytes before
+    /// the bad page may have been written).
+    pub const OP_GEN_RANDOM: u32 = 90;
 
     /// One past the highest system call number.
-    pub const COUNT: u32 = 90;
+    pub const COUNT: u32 = 91;
 
     /// Set in `eax` together with the service number when the arguments
     /// are passed as a block: `rdx` points at an array of 64-bit values and
@@ -2197,6 +2202,7 @@ pub mod dll {
     pub const GDI32: u64 = 0x7FFA_A000_0000;
     pub const PSAPI: u64 = 0x7FFA_B000_0000;
     pub const COMDLG32: u64 = 0x7FFA_C000_0000;
+    pub const BCRYPT: u64 = 0x7FFA_D000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2213,6 +2219,7 @@ pub mod dll {
         ("gdi32.dll", GDI32),
         ("psapi.dll", PSAPI),
         ("comdlg32.dll", COMDLG32),
+        ("bcrypt.dll", BCRYPT),
     ];
 }
 

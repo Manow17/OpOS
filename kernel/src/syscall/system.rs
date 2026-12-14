@@ -391,6 +391,22 @@ pub fn flush_instruction_cache(_f: &crate::arch::idt::InterruptFrame, _p: &Arc<P
 
 /// NtFlushProcessWriteBuffers: every other CPU takes an interrupt (which
 /// drains its store buffer) before the call returns.
+/// OpGenRandom(buffer, length).
+pub fn gen_random(f: &crate::arch::idt::InterruptFrame, _p: &Arc<Process>) -> SysResult {
+    let (buffer, length) = (arg(f, 0)?, arg(f, 1)? as u32 as u64);
+    let mut chunk = [0u8; 256];
+    let mut done = 0u64;
+    while done < length {
+        let n = (length - done).min(chunk.len() as u64) as usize;
+        crate::random::fill(&mut chunk[..n]);
+        let to = buffer.checked_add(done).ok_or(ACCESS_VIOLATION)?;
+        copy_to_user(to, &chunk[..n])?;
+        done += n as u64;
+    }
+    chunk.fill(0);
+    Ok(SUCCESS)
+}
+
 pub fn flush_process_write_buffers(_f: &crate::arch::idt::InterruptFrame, _p: &Arc<Process>) -> SysResult {
     crate::smp::serialize_all_cpus();
     Ok(SUCCESS)

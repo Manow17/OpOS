@@ -4,7 +4,9 @@
 //! negotiation, and split virtqueues ("Split Virtqueues").
 //!
 //! virtio-blk keeps one request in flight on its own queue code; virtio-gpu
-//! uses [`SplitQueue`] for batches of descriptor chains.
+//! uses [`SplitQueue`] for batches of descriptor chains; virtio-net keeps
+//! its queues full of one-descriptor buffers, takes used elements one at a
+//! time and suppresses interrupts in both directions while it drains.
 
 use super::block;
 use super::dma::DmaBuffer;
@@ -33,6 +35,7 @@ pub const C_DRIVER_FEATURE_SELECT: u64 = 8;
 pub const C_DRIVER_FEATURE: u64 = 12;
 pub const C_CONFIG_MSIX: u64 = 16;
 pub const C_STATUS: u64 = 20;
+pub const C_CONFIG_GENERATION: u64 = 21;
 pub const C_QUEUE_SELECT: u64 = 22;
 pub const C_QUEUE_SIZE: u64 = 24;
 pub const C_QUEUE_MSIX: u64 = 26;
@@ -204,6 +207,13 @@ const USED_OFF: usize = 8192;
 /// Largest queue that fits that layout.
 pub const MAX_QUEUE: u16 = 256;
 
+/// The driver ring's flag asking the device not to interrupt
+/// (VIRTQ_AVAIL_F_NO_INTERRUPT; a hint the device may ignore).
+pub const AVAIL_F_NO_INTERRUPT: u16 = 1;
+/// The device ring's flag saying the device needs no notification
+/// (VIRTQ_USED_F_NO_NOTIFY).
+pub const USED_F_NO_NOTIFY: u16 = 1;
+
 /// A split virtqueue whose descriptors the driver lays out itself (chains
 /// of fixed places): it pushes chain heads, notifies, and reads back how
 /// far the device has come.
@@ -271,4 +281,93 @@ impl SplitQueue {
     pub fn all_used(&self) -> bool {
         self.mem.read::<u16>(USED_OFF + 2) == self.avail_idx
     }
+
+    /// The next used element (the chain's head as the device reports it,
+    /// and the bytes it says it wrote), taken; None when the device has
+    /// given back nothing more. The values are the device's: check them.
+    pub fn pop_used(&mut self) -> Option<(u32, u32)> {
+        let device = self.mem.read::<u16>(USED_OFF + 2);
+        if device == self.used_idx {
+            return None;
+        }
+        // The element is read only after the index that covers it.
+        fence(Ordering::Acquire);
+        let at = USED_OFF + 4 + usize::from(self.used_idx % self.size) * 8;
+        let id = self.mem.read::<u32>(at);
+        let len = self.mem.read::<u32>(at + 4);
+        self.used_idx = self.used_idx.wrapping_add(1);
+        Some((id, len))
+    }
+
+    /// The next used element without taking it.
+    pub fn peek_used(&self) -> Option<(u32, u32)> {
+        if !self.has_used() {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let at = USED_OFF + 4 + usize::from(self.used_idx % self.size) * 8;
+        Some((self.mem.read::<u32>(at), self.mem.read::<u32>(at + 4)))
+    }
+
+    /// Whether the device has used elements not taken yet.
+    pub fn has_used(&self) -> bool {
+        self.mem.read::<u16>(USED_OFF + 2) != self.used_idx
+    }
+
+    /// Overwrites the head or the length of the next used element the
+    /// device has written (a test hook: a device reporting wrong values).
+    /// False if there is none.
+    pub fn corrupt_next_used(&self, id: Option<u32>, len: Option<u32>) -> bool {
+        if !self.has_used() {
+            return false;
+        }
+        let at = USED_OFF + 4 + usize::from(self.used_idx % self.size) * 8;
+        if let Some(id) = id {
+            self.mem.write::<u32>(at, id);
+        }
+        if let Some(len) = len {
+            self.mem.write::<u32>(at + 4, len);
+        }
+        true
+    }
+
+    /// Publishes the pushed chains without notifying.
+    pub fn publish(&self) {
+        fence(Ordering::SeqCst);
+        self.mem.write::<u16>(AVAIL_OFF + 2, self.avail_idx);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Notifies the device unless it said it needs no notification;
+    /// returns whether it did. Call after [`publish`](Self::publish).
+    pub fn kick(&self) -> bool {
+        if self.mem.read::<u16>(USED_OFF) & USED_F_NO_NOTIFY != 0 {
+            return false;
+        }
+        mmio_w16(self.notify, self.index);
+        true
+    }
+
+    /// Asks the device to interrupt (true) or not (false) when it uses
+    /// buffers. A full fence follows, so a check of the used ring after
+    /// turning interrupts on sees what the device wrote before it read the
+    /// flag.
+    pub fn set_interrupts(&self, on: bool) {
+        self.mem.write::<u16>(AVAIL_OFF, if on { 0 } else { AVAIL_F_NO_INTERRUPT });
+        fence(Ordering::SeqCst);
+    }
+
+    /// The address of the driver ring's flags (for an interrupt handler
+    /// that turns the queue's interrupts off without taking its lock).
+    pub fn avail_flags_address(&self) -> u64 {
+        self.mem.ptr() as u64 + AVAIL_OFF as u64
+    }
+}
+
+/// Turns a queue's interrupts off through the address
+/// [`SplitQueue::avail_flags_address`] gave (interrupt handlers).
+pub fn mask_queue(avail_flags: u64) {
+    // SAFETY: the flags of a live queue's driver ring (the queue memory is
+    // never freed while its device can interrupt).
+    unsafe { (avail_flags as *mut u16).write_volatile(AVAIL_F_NO_INTERRUPT) };
 }

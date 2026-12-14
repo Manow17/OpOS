@@ -121,6 +121,11 @@ impl Qemu {
             };
             c.arg("-device").arg(device);
         }
+        // Every run names its network devices: without this the q35
+        // machine adds an e1000e on QEMU's user-mode network. Runs that
+        // want a network add `-netdev` and `-device` arguments of their own
+        // ([`crate::netpeer::qemu_args`]).
+        c.args(["-nic", "none"]);
         c.args(["-serial", "stdio", "-no-reboot"]);
         if let Ok(accel) = env::var("OPOS_ACCEL") {
             c.args(["-accel", &accel]);

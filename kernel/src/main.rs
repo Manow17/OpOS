@@ -29,6 +29,7 @@ mod power;
 mod probe;
 mod registry;
 mod proc;
+mod random;
 mod sched;
 mod serial;
 mod shell;
@@ -134,6 +135,13 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     bsp.stats.online_tsc.store(cpu::rdtsc(), Ordering::Relaxed);
     bsp.online.store(true, Ordering::Release);
     kok!("Interrupts: local APIC ({:?}), {} IO-APIC(s), timer {:?}", apic_mode, ioapics, timer_mode);
+    let r = random::init();
+    kok!(
+        "Random: ChaCha20 seeded from {} bytes of RDSEED, {} of RDRAND and {} TSC jitter samples",
+        r.rdseed_bytes,
+        r.rdrand_bytes,
+        r.jitter_samples
+    );
 
     let started = smp::start_aps();
     kok!(
@@ -193,6 +201,9 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         kprintln!("  {}", fs::describe(&v));
     }
     registry::init();
+    // Network devices, and the thread that drains them.
+    drivers::virtio_net::init();
+    drivers::net::start();
     // USB controllers start here; their devices are enumerated by the USB
     // thread while boot goes on.
     drivers::usb::init();

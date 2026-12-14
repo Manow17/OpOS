@@ -3375,8 +3375,10 @@ or history.
 ## Networking (Phase 6)
 
 This section is the design the pieces of Phase 6 follow (their order is in
-[ROADMAP.md](ROADMAP.md#phase-6-networking)). All of it is *planned*;
-each piece marks what it built, as Phase 5's did.
+[ROADMAP.md](ROADMAP.md#phase-6-networking)). It was written as a plan;
+each piece marks what it built, as Phase 5's did. Piece 1 built the
+network devices' interface, virtio-net, the `net` thread, the kernel's
+random numbers and the harness's frame-level peer (marked below).
 
 ### Where the stack runs
 
@@ -3438,7 +3440,7 @@ The **DNS resolver** stays in user mode, in `dnsapi.dll`, as Windows's
 DNS client is; without a service there is no cache shared between
 processes (each process keeps its own).
 
-### Network devices
+### Network devices (piece 1 built the interface and virtio-net)
 
 `kernel/src/drivers/net.rs` is the interface the stack sees:
 
@@ -3502,6 +3504,57 @@ Not planned in Phase 6: several queues per device with receive-side
 scaling, segmentation offload (TSO) and receive coalescing, VLANs,
 Wi-Fi, USB network adapters.
 
+**What piece 1 built.** The interface is the `net::Device` trait:
+`describe`, `mac`, `link` (up or down and the speed, 0 when the device
+does not say), `offloads`, `filter`, `counters` (received and sent frames
+and bytes, device reports refused, frames refused, ring full, bad
+completions, interrupts, link changes), `receive(budget, f)` (each frame
+a borrowed slice; the buffer goes back on the ring as soon as `f`
+returns), `transmit(len, fill)` (the frame written by `fill` straight
+into a transmit buffer, zeroed up to 60 bytes; never waits: `Full`,
+`Length` for less than 14 or more than 1514 bytes, `LinkDown`, `Dead`),
+`reclaim`, `tx_free`, `tx_capacity`, `wait_tx(deadline)` (sleeps on the
+transmit interrupt, which is on only while someone waits), `rearm`,
+`take_link_event` and `inject_fault` (the drivers' test hooks: a
+received length or buffer the device did not report). Only what virtio-net
+needs today is in the enums: the receive filter has one value
+(`Everything`: without its control queue virtio-net passes every frame)
+and the checksum verdict one (`NotChecked`); the others come with
+checksum offload and filtering devices (pieces 4 and 9).
+`Interface::send_wait` sends with a deadline (reclaiming, then sleeping
+for a buffer). Interfaces are numbered from 2 (1 is kept for loopback)
+and named "Ethernet", "Ethernet 2", ... in the order their devices are
+found; the LUID, the GUID and the registry come with the stack (piece 2).
+
+virtio-net (`kernel/src/drivers/virtio_net.rs`, PCI 1AF4:1041, also 1000
+when legacy is disabled) negotiates VERSION_1, MAC, STATUS and
+SPEED_DUPLEX when offered (QEMU's device has no speed to report). Both
+queues are up to 256 entries of one descriptor each: buffer `i` belongs
+to descriptor `i`, two 2 KiB buffers per page. MSI-X entry 0 is receive,
+1 transmit, 2 configuration changes (one vector for all when a device has
+fewer entries). The receive handler writes VIRTQ_AVAIL_F_NO_INTERRUPT
+into the receive queue's driver ring (no lock: it is one word of DMA
+memory) and wakes the `net` thread; `rearm` clears it with a full fence
+and looks at the used ring and the configuration flag once more. The
+driver notifies the device only when its used ring does not say
+VIRTQ_USED_F_NO_NOTIFY (QEMU sets it while its transmit bottom half
+runs, so a burst costs few exits). A configuration interrupt only sets a
+flag: the thread reads the status under the configuration generation and
+reports a change once. A used element is refused and counted when its
+buffer is not one the device holds, when its length cannot hold the
+12-byte header and an Ethernet header, is longer than the buffer or than
+1514 bytes of frame, or when the header names a segmentation offload that
+was not negotiated; the buffer (if it is a real one) goes back on the
+ring. The shared transport (`virtio.rs`) gained what this needs:
+`pop_used`, `peek_used`, `publish` and `kick` apart, `set_interrupts`,
+`mask_queue` for interrupt handlers, and the configuration generation.
+
+Measured (OPOS-METRIC `net_frames`, QEMU/TCG): 20,000 frames of 1514
+bytes come in at about 65,000 a second (98 MB/s) with 8 interrupts per
+thousand frames, and go out at about 24,000 a second (36 MB/s; the test
+writes every byte of every frame) with 2 per thousand; a 60-byte frame
+goes to the peer and back in about 210 µs on average.
+
 ### Buffers and copies
 
 * **Receive:** device buffer → (one copy by the `net` thread) → the
@@ -3522,7 +3575,7 @@ Wi-Fi, USB network adapters.
   interface queues whole frames (owned copies) for the `net` thread, so
   a send on loopback never re-enters the stack from inside itself.
 
-### The network thread, locking and timers
+### The network thread, locking and timers (piece 1 built the thread)
 
 * **One stack, one lock, one thread** (for Phase 6). The whole of
   `opos-net`'s state is one object behind a sleeping mutex. The `net`
@@ -3551,6 +3604,15 @@ Wi-Fi, USB network adapters.
   earliest after every call; the `net` thread sleeps until then or until
   it is woken. With no traffic and no deadline it does not run: an idle
   network costs no timer interrupts, as the rest of the kernel.
+* **Piece 1** built the thread (`net::start`, priority 11, above user
+  threads and below the display and raw input threads at 12) and its
+  wake-up (`net::wake`, safe in interrupt handlers: a flag and a wait
+  queue). It drains each interface in turn, receive up to `BUDGET` (64)
+  frames into the interface's `Sink` (the stack from piece 2; a test's
+  while it runs; with none the frame is counted as unclaimed), reclaims
+  transmissions, reports link changes, and goes round again while any
+  device had a full budget or `rearm` found more. There is no stack, lock
+  or timer heap yet.
 
 ### Interfaces, addresses and configuration
 
@@ -3569,7 +3631,8 @@ under `Tcpip\Parameters` (sent in DHCP's option 12). Booted from the ISO
 the registry is volatile, so this lasts until the next boot.
 
 The kernel shell's `net` command shows interfaces, addresses, routes,
-neighbours, sockets and counters; `ping` sends echoes. Programs get the
+neighbours, sockets and counters (piece 1: the interfaces, their devices,
+links and counters); `ping` sends echoes. Programs get the
 same through iphlpapi (piece 11).
 
 ### Protocols
@@ -3775,7 +3838,28 @@ DNS ids, DHCP transaction ids, interface identifiers) come from the
 kernel's ChaCha20 generator, seeded from RDSEED and RDRAND where the
 processor has them and from TSC jitter otherwise.
 
-### Testing the network
+**The kernel's random numbers (piece 1 built).** `opos-crypto`
+(`crypto/`, no_std, `#![forbid(unsafe_code)]`) has ChaCha20 as RFC 8439
+defines it (tested on the host against the RFC's quarter-round, block and
+encryption vectors, sections 2.1-2.4 and appendices A.1 and A.2) and the
+generator: a `Pool` that XORs each 32-byte piece of input into a 256-bit
+key and replaces the key with the first half of a ChaCha20 block under it
+(one-way; each bit of input reaches the whole key), and a fast-key-erasure
+`Generator` (eight blocks per refill under the key and a zero nonce, the
+first 32 bytes the next key at once, every byte wiped from the buffer as
+it is handed out). `kernel/src/random.rs` seeds it at boot from up to 64
+bytes each of RDSEED and RDRAND, 4,096 TSC deltas around a small piece of
+work whose length depends on the last delta, and the time of day; it
+reseeds itself (hardware bits and 64 more deltas) after each MiB of
+output. `random::fill`, `u64` serve the kernel (the installer's GUIDs
+already); `OpGenRandom` (system service 90) serves user mode: advapi32's
+`RtlGenRandom` (`SystemFunction036`), the C runtimes' `rand_s` and a new
+`bcrypt.dll` (`BCryptGenRandom` with the system's preferred generator, an
+RNG provider handle or the RNG pseudo-handle, and
+`BCryptOpen`/`CloseAlgorithmProvider`, their errors as measured on
+Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
+
+### Testing the network (piece 1 built the peer and named every run's devices)
 
 * **Host tests** (`cargo xtask test`'s host step): `opos-net`, `opos-dns`,
   `opos-http`, `opos-crypto` and `opos-pkg`. Scripted exchanges are
@@ -3814,7 +3898,29 @@ processor has them and from TSC jitter otherwise.
 * **Every QEMU run names its network devices.** The q35 machine adds an
   e1000e on slirp when nothing is said, so the runs that need no network
   get `-nic none`, and only the network step, the C tests and the
-  desktop's store scenes get devices.
+  desktop's store scenes get devices. (Piece 1: `qemu::Qemu::command`
+  always passes `-nic none`; the runs that want devices add `-netdev` and
+  `-device` arguments of their own.)
+* **What piece 1 built.** `xtask/src/netpeer/` (`frame.rs`: the stream's
+  framing, Ethernet II headers, the test frames' pattern; `mod.rs`: the
+  peer and its scripts; both host-tested, the peer against a client that
+  plays QEMU). QEMU connects to the peer with `-netdev
+  stream,server=off,addr.host=127.0.0.1` and the guest's device is
+  `virtio-net-pci,id=opos-net0,disable-legacy=on,mac=52:54:00:12:34:56`.
+  For now the peer is on the kernel self-tests' machine (and the
+  interactive shell's, for `net`); the network step with slirp and the
+  swapped device models comes with piece 2 and piece 9. Scripts so far:
+  `rx-lengths`, `tx-lengths`, `rx-burst`, `tx-burst`, `echo`, `link
+  up|down` (QMP `set_link` on `opos-net0`), `expect-none` and `drain` (each
+  network test starts by emptying the peer's queue, so a failed test does
+  not spoil the next). Frames that are not test frames (EtherType 0x88B5)
+  are skipped and counted: the firmware's own network drivers send a few
+  (IPv6 and the like) before OpOS starts. The verdict goes back on the
+  serial port as `netpeer: <verdict> |<length>`: QEMU's serial input on
+  Windows drops bytes the UART refuses, so the guest checks the length
+  and asks again with `OPOS-NETPEER-AGAIN` (and the kernel's UART now
+  interrupts at 14 bytes or after its character timeout rather than at
+  every byte, so it refuses far fewer).
 * **Winsock against Windows.** The C programs (`win/tests/c/sock*.c`,
   `wsa*.c`, `dns*.c`, `iphlp*.c`) run as the earlier ones do, on the
   Windows host and in OpOS, and must print the same bytes. Most talk to
@@ -3841,7 +3947,9 @@ host load (A B B A for a change, as before):
 
 | Metric | What |
 | --- | --- |
-| `net_frames` | frames and MB a second each way between a device and the peer; interrupts per thousand frames (each device) |
+| `net_frames` | frames and MB a second each way between a device and the peer; interrupts per thousand frames (each device) (piece 1) |
+| `net_frame_rtt` | a 60-byte frame to the peer's echo and back, 500 times (µs) (piece 1) |
+| `kernel_random` | the kernel generator's MB a second (piece 1) |
 | `net_ping` | echo round trips: to the peer, to slirp's gateway, on loopback (µs) |
 | `net_udp_rr` | UDP request and response round trips (peer, loopback) |
 | `net_tcp` | MB a second each way: loopback (the stack alone), through slirp to the host, to the peer's sink; processor time per MB (from the threads' exact times); retransmissions |

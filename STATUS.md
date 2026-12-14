@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-14 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) is planned: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6), none built yet
+**Last updated:** 2026-12-14 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) in progress: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); piece 1 (virtio-net, the network device interface, the kernel's random numbers and the test network) is built
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -11,14 +11,28 @@ partial or missing.
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
 execution policy allows scripts):
 
-1. **236 host unit tests.**
-   - 18 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
+1. **267 host unit tests** (the counts below as the run of Phase 6 piece 1 printed them).
+   - 24 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
      dynamic deflate blocks, checksums, damaged files), and for the specs
      of injected input that become QMP `input-send-event` commands (also
      routed to one USB device, and USB devices unplugged and plugged in),
-     and for the USB disk's QEMU arguments.
+     and for the USB disk's QEMU arguments; since Phase 6 piece 1 also
+     the network peer's own encoders (QEMU's stream framing cut at every
+     size, broken lengths refused, Ethernet headers, the test frames and
+     the byte-for-byte check of frames the guest sent, padding included),
+     the virtio-net device's QEMU arguments, and the peer against a client
+     that plays QEMU over a real connection.
+   - 15 for `opos-crypto` (Phase 6 piece 1): ChaCha20 against every test
+     vector of RFC 8439's sections 2.1-2.4 and appendices A.1 (all five)
+     and A.2 (the third), the keystream however the data is cut, the
+     32-bit block counter never wrapping; the generator's output being the
+     keystream after its next key, the same however it is asked for,
+     every byte wiped from its buffer once handed out, reseeding, the
+     pool spreading each input bit over about half the key, a million
+     bytes and 100,000 words looking uniform, and bounded draws without
+     bias.
    - 61 for the storage crate (GPT, OpFS, FAT). Among them:
      - a model-based random test that checks OpFS against an in-memory
        model;
@@ -32,7 +46,7 @@ execution policy allows scripts):
      kind of cell, random edits against a model, damaged files (which may
      not make the reader allocate more than the file holds), and hives
      exchanged with Windows through `RegLoadAppKey`.
-   - 32 for the compositing library (`opos-gfx`): blending of every
+   - 33 for the compositing library (`opos-gfx`): blending of every
      channel value against a plain reference, the SSE2 code bit for bit
      against the scalar code, regions against a pixel model, the coverage
      of rounded corners against the exact area, random scene edits for
@@ -51,7 +65,7 @@ execution policy allows scripts):
      piece 15 a glass layer's kept backdrop (every frame of a pop, a
      change of the panel's own content, a change below it, a layer put
      between them and taken away, each against the reference).
-   - 12 for GDI's algorithms (`opos-gdi`, shared by gdi32 and the
+   - 14 for GDI's algorithms (`opos-gdi`, shared by gdi32 and the
      kernel): random region operations against a pixel model, the
      rectangles Windows lists for two overlapping rectangles, lines'
      pixels and end points, a triangle's pixels and the two fill modes as
@@ -61,7 +75,7 @@ execution policy allows scripts):
      15 the SSE2 row copy (lengths either side of its 16- and 64-byte
      steps, overlapping forwards and backwards, against `copy_within`)
      and row fill (nothing written past either end).
-   - 11 for text (`opos-font`, `opos-fontgen`): the rasterizer's coverage
+   - 14 for text (`opos-font`, `opos-fontgen`): the rasterizer's coverage
      of every pixel against the exact area computed another way (the
      polygon clipped to the pixel) for random simple polygons,
      rectangles and pixel-aligned edges, holes and windings, overlapping
@@ -70,7 +84,7 @@ execution policy allows scripts):
      stay inside their cell and their lines reach its edges where they
      join the next cell's; the committed font files must be what the
      generator writes, byte for byte, and the reader must read them.
-   - 23 for the image decoders (`opos-image`):
+   - 25 for the image decoders (`opos-image`):
      - BMP of every header (core, info, V2-V5), depth (1 to 32 bits),
        compression (RLE4, RLE8, bit fields, alpha bit fields) and row
        order, against the pixels the files were made from;
@@ -92,11 +106,11 @@ execution policy allows scripts):
        refused; every truncation of 24 files and 144,000 mutated ones
        (CRCs made right again half the time) give errors, never a panic
        or an allocation beyond the limits.
-   - 4 for snap tiling (`opos-winabi`): the halves and the quarters tile
+   - 5 for snap tiling (`opos-winabi`): the halves and the quarters tile
      the work area exactly, what a drag does at every edge and corner
      zone, the Win+arrow keys walked through every state and back, and a
      window dragged out of a snap keeping the place it was grabbed by.
-   - 19 for console screen buffers (`opos-console`, which the kernel's
+   - 20 for console screen buffers (`opos-console`, which the kernel's
      consoles and kernel32 share), each case as measured on Windows:
      writing with and without processed output and wrapping, tabs and
      backspaces at the edges, full lines and the deferred wrap, scrolling
@@ -112,7 +126,7 @@ execution policy allows scripts):
      Calculator's decimals (32 digits, 16 shown, rounding) and keys, the
      File Manager's sorting (natural order), sizes, dates, names and
      paths, and shrinking pictures to fit (exact area averages).
-2. **111 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+2. **117 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe, virtio-blk and USB mass
    storage, the last on an xHCI USB controller with six devices (a
@@ -253,9 +267,38 @@ execution policy allows scripts):
    times and hidden, every cursor command taken, no error response, both
    resources gone with their objects), with OPOS-METRIC
    `virtio_gpu_flush` and `virtio_gpu_cursor`.
+   Phase 6 piece 1 added six. The kernel's random numbers: two draws
+   differ, 1.25 MiB of output has every byte value within 1/8 of its
+   expected count, and the generator has reseeded itself after a MiB
+   (OPOS-METRIC `kernel_random`); `utest.exe` checks `OpGenRandom` from
+   user mode (two fills differ, 0 bytes need no buffer, a null, kernel,
+   wrapping or read-only buffer gives STATUS_ACCESS_VIOLATION, a length is
+   a ULONG). The other five run against the
+   harness's frame-level network peer: QEMU's `-netdev stream` links a
+   virtio-net (`opos.expect_nics=1`) to it, the tests ask for its scripts
+   with `OPOS-NETPEER` lines and read its verdicts from the serial port.
+   The interface (index 2, "Ethernet", the harness's MAC address, the link
+   up, every transmit buffer free, no errors); frames of every length from
+   14 to 1514 bytes received from the peer and sent to it, byte for byte
+   (the 46 under 60 bytes arriving padded with zeros), lengths of 0, 13,
+   1515 and 2048 bytes refused with nothing sent, every frame and byte
+   counted; 20,000 frames of 1514 bytes each way, in order and none lost
+   (the 256-entry rings wrap about eighty times), then 500 round trips of
+   a 60-byte frame through the peer's echo (OPOS-METRIC `net_frames`,
+   `net_frame_rtt`); the link taken down and up with QMP `set_link`
+   (each change seen through the configuration interrupt, the sink told
+   once, a frame refused while it is down and none reaching the peer,
+   echoes both ways afterwards); and the driver's test hook making the
+   device report a length beyond its buffer, far beyond it, beyond the
+   longest frame, shorter than an Ethernet header, shorter than its own
+   header, and a buffer that does not exist: each entry refused and
+   counted, the good frame after it handed on, and 600 frames afterwards
+   (more than the ring holds) all arriving, so no buffer was lost.
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
-   the emulated PS/2 keyboard, runs `run hello`, `cpus` and `stat`, measures
+   the emulated PS/2 keyboard, runs `run hello`, `net` (the virtio-net on a
+   link to a peer that only listens: listed with its MAC address, MTU and
+   the link up), `cpus` and `stat`, measures
    idle CPU time and QEMU's host CPU use, and checks that `reboot` resets the
    machine. It runs the Windows program `w32conin.exe` and types at it: a
    40,000-character console write, line and raw console reads, ReadFile,
@@ -501,8 +544,8 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-7. **Windows C and C++ programs compared with Windows.** 123 programs in
-   `win/tests/c` (110 C, 13 C++), each built up to five ways (MSVC `/MT` and
+7. **Windows C and C++ programs compared with Windows.** 125 programs in
+   `win/tests/c` (112 C, 13 C++; Phase 6 piece 1 added `bcryptrng.c`), each built up to five ways (MSVC `/MT` and
    `/MD`, MSVC `/MD` with the older layout of the C++ exception tables
    (`/d2FH4-`, C++ programs only), MinGW-w64 with MSVCRT and with UCRT;
    seh.c, unwind.c, faults.c and badframes.c only with MSVC, as MinGW's C
@@ -515,8 +558,8 @@ execution policy allows scripts):
    with `/MD`; locale.c with `/MD` and MinGW, as a
    static runtime has its own locale code; a program may carry an `.rc`
    file, compiled with rc.exe or windres), run on the Windows host and in
-   OpOS; stdout, stderr and exit code must match byte for byte (482
-   comparisons). `OPOS_CTEST_ONLY=name,name cargo xtask ctest` runs just
+   OpOS; stdout, stderr and exit code must match byte for byte (490
+   builds). `OPOS_CTEST_ONLY=name,name cargo xtask ctest` runs just
    the programs named. They
    cover: argv splitting and the command line, printf, the scanf family
    (strings, files and standard input), strtod and number formatting,
@@ -1078,6 +1121,9 @@ and has a regression test. The most serious:
 | Disks compared, the same requests on each (4 MiB written in 128 KiB pieces and flushed / read; a 4 KiB read; a 4 KiB write and its flush) | NVMe ~470-750 / 920-1680 MiB/s, 53-115 µs, 2.0-2.1 ms; virtio-blk ~720-1060 / 1520-3240 MiB/s, 53-115 µs, 1.9-2.2 ms; SATA ~680-1030 / 1770-3420 MiB/s, 48-105 µs, 2.0 ms; USB ~550-880 / 990-1950 MiB/s, 59-130 µs, 1.9-2.1 ms (six runs, the lower figures on a busy host, the highest on a quiet one; one run wrote the USB disk at 107 MiB/s, its flush waiting on the busy host). A USB command is three bulk transfers, each with its interrupt; a flush is the host's own, about the same on all |
 | USB disk unplugged / plugged back | a read in progress fails ~1 ms after QEMU's `device_del`; the disk is back with its volume mounted ~25-30 ms after `device_add` |
 | OpFS, 16 MiB sequential write + sync / read | ~59-78 / ~63-93 MiB/s (every block goes through the journaled block cache; last run 62-75 / 64-75) |
+| virtio-net to the harness's peer, 20,000 frames of 1514 bytes each way (`net_frames`; Phase 6 piece 1, three runs, system-call round trip 670-690 ns: a busy host) | received 59,500-64,700 frames a second (90-98 MB/s) with 7.7-7.8 interrupts per thousand frames; sent 23,700-23,900 a second (36 MB/s; the test writes every byte of each frame) with 2.0-2.1 interrupts per thousand; the peer took 0.31-0.34 s to write its 20,000 and saw the guest's arrive over 0.82-0.83 s |
+| A 60-byte frame to the peer's echo and back (`net_frame_rtt`, 500 round trips) | 206-214 µs on average, 159-167 µs at least, 11-13 ms at most |
+| The kernel's ChaCha20 generator (`kernel_random`) | 59-68 MB/s |
 | Idle CPU (shell waiting for input, 3 s) | 100.0 % on all 4 CPUs, 1 timer interrupt in total |
 | QEMU host CPU while OpOS idles | 0.5-1 % of one host core |
 | User-mode system call round trip (`NtGetCurrentProcessorNumber`) | ~0.33-0.34 µs on a quiet host since piece 14 times user and kernel mode exactly (two TSC reads a round trip; 0.28-0.30 µs before, measured back to back; ~0.34 before the quadword user copies and register arguments of Phase 5 piece 4); ~0.6 µs when the host is busy (0.51-0.52 before piece 14) |
@@ -1133,6 +1179,8 @@ measured.
 | Scheduler | Preemptive, 32 priorities, per-CPU run queues, 3 ms time slices, priority preemption, work stealing, idle CPUs halt. Kernel and user threads share it. | `time_slices_share_a_cpu`, `higher_priority_wakeup_preempts`, `lower_priority_waiter_no_timer_storm`, `token_ring_across_cpus`, `sleepers_wake_in_deadline_order`, `wakeup_latency`, `user_cpu_hog_is_preempted_and_killed` |
 | Synchronisation | Spinlocks (interrupt-safe), wait queues with timeouts, sleeping mutex, semaphore. | `mutex_counter_is_exact`, `semaphore_producer_consumer`, `spinlock_exclusion_and_irq_restore` |
 | PCI | Enumeration through ECAM (ACPI MCFG) or ports 0xCF8/0xCFC, across bridges; BAR sizing; MSI and MSI-X with masked entries. | `pci_devices_enumerated`, `device_interrupt_vectors_dispatch` |
+| Random numbers | `opos-crypto` (`crypto/`): ChaCha20 (RFC 8439), an entropy pool compressed with its block function and a fast-key-erasure generator. The kernel seeds it from RDSEED, RDRAND and TSC jitter and reseeds after every MiB; `OpGenRandom` (service 90) gives its bytes to `RtlGenRandom`, `rand_s` and `bcrypt.dll`'s `BCryptGenRandom` (preferred generator, provider handles and the RNG pseudo-handle, with Windows's errors); the installer's GUIDs come from it. | the crate's 15 host tests; `kernel_random_numbers`; `bcryptrng` and `cxxrt` (`rand_s`) compared with Windows |
+| Network devices (Phase 6 piece 1) | The network device interface (`drivers/net.rs`: receive and transmit rings of 2 KiB DMA buffers, borrowed received frames, frames written straight into transmit buffers and padded to 60 bytes, the MAC address, the link and its changes, counters, test hooks), the list of interfaces ("Ethernet", index 2 on), the `net` thread draining them with interrupts off while it works, and virtio-net (one receive and one transmit queue, MSI-X, VIRTIO_NET_F_MAC and F_STATUS) checking every length and buffer the device reports. `net` in the kernel shell. The harness's frame-level peer on QEMU's `-netdev stream`; every QEMU run names its network devices (`-nic none` otherwise). | `net_interface_is_listed`, `net_frames_of_every_length`, `net_frames_burst`, `net_link_down_and_up`, `net_device_reports_are_checked`; the peer's host tests; `net` in the shell step |
 | Disk drivers | AHCI (SATA), NVMe and virtio-blk. Interrupt completion, a 30 s timeout that stops the device before the buffer is released, scatter lists from any kernel buffer (unaligned ones bounced), 32-bit DMA bounce buffers, FLUSH. | `disks_read_write_flush` on each controller type |
 | Partitions | GPT read and write with CRC checks and a fallback to the backup when the primary is damaged or unreadable; protective MBR; bounds on everything a table claims. | storage host tests, `volumes_partition_format_mount` |
 | OpFS | The project's own file system: extents, NT times and attributes, case-insensitive case-preserving names, CRC-32C on metadata, an ordered-mode metadata journal, orphan list, bounded transaction steps with undo, read-only after a failed commit, torn-write-safe superblocks, recount and repair of free counts on mount, `fsck`. | storage host tests (model test, crash and torn-write tests, fault injection, crafted images), `files_on_every_volume`, `parallel_file_stress_and_remount`, `file_throughput`, power-cut test |
@@ -1211,6 +1259,7 @@ measured.
 | Timer precision | Not measured on real hardware. In QEMU on Windows, timer-driven wake-ups land up to ~2 ms late. |
 | TSC | Assumed invariant and synchronised across CPUs. Neither is checked yet. |
 | Scheduler | No CPU affinity masks (only "pinned to one CPU"), no priority inheritance, no load balancing beyond stealing by idle CPUs, no per-thread CPU-time limits. User threads all run at one priority. |
+| Network devices | virtio-net only (e1000e is piece 9), without offloads (checksums, merged receive buffers: piece 4) and without its control queue, so it passes every frame (no receive filter). A device that stops answering is not detected (no transmit timeout or reset yet). Interfaces have an index and a name but no LUID, GUID or registry configuration (piece 2). The network peer runs on the kernel self-tests' machine only; the network step with slirp and both device models swapped comes with pieces 2 and 9. A frame is refused while the link is down rather than queued. `RtlGenRandom`'s callers in other DLLs reach the kernel once per call (no per-process buffer). |
 | Disk drivers | One command in flight per queue (no queue depth). Device interrupts all go to the boot CPU (no interrupt remapping). A timed-out device goes offline instead of being reset and retried. No ATAPI (the CD drive is not usable after boot), no TRIM, no hot-plug of PCI disks (USB disks come and go). |
 | OpFS | No shared page cache: each volume has its own block cache, and every write goes through it. `fsck` checks but does not repair. Programs cannot create hard links; on a volume crafted to have them, deleting or renaming through one name can act on another name of the same file. A write longer than 1 MiB that fails with "too many extents" after its first step keeps the steps already written. File data overwritten in place is not journaled (ordered mode, as ext4 by default). No online resize, quotas, compression, alternate streams or security descriptors. |
 | FAT | No journal: a crash can lose or leak clusters. Volumes that need more than 64 MiB of allocation table in memory (more than 16 million clusters) are not mounted, and all FAT volumes together keep at most an eighth of RAM for their tables. FileInternalInformation changes when a file is renamed (as with Windows' FAT driver). |
@@ -1271,7 +1320,7 @@ Everything else in the specification is not started. Planned phases are in
 | Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
 | Desktop | The review of Phase 5 (the rest of piece 15 of the roadmap; pieces 1-14, the display foundation, the PS/2 mouse with the raw input queue, windows and messages, surfaces, painting and gdi32 core, input routing, text, the theme with decorations and animations, the desktop shell, xHCI with USB HID, USB mass storage, the standard controls, menus, dialogs, MessageBox and the clipboard, piece 12's Terminal, command shell, Notepad and common dialogs, Settings and Task Manager, piece 13's image decoders, File Manager, Image Viewer and Calculator and piece 15's virtio-gpu display back end, real MSVC and MinGW GUI programs and frame-time tests are in Works) | 5 |
 | Apps | App Store/installer: signed packages over HTTP or from a folder (planned, Phase 6 piece 12) | 6 |
-| Networking | virtio-net and e1000e, the TCP/IP stack in the kernel (ARP, IPv4, IPv6 with NDP and SLAAC, ICMP, UDP, TCP, DHCP), AFD socket objects, Winsock (ws2_32, mswsock, wsock32), DNS (dnsapi), iphlpapi: planned in Phase 6's pieces 1-9, 11 and 13. TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
+| Networking | e1000e, the TCP/IP stack in the kernel (ARP, IPv4, IPv6 with NDP and SLAAC, ICMP, UDP, TCP, DHCP), loopback, AFD socket objects, Winsock (ws2_32, mswsock, wsock32), DNS (dnsapi), iphlpapi, the network step with slirp: planned in Phase 6's pieces 2-9, 11 and 13 (piece 1, virtio-net and the device interface, is built; nothing receives its frames yet but the tests). TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
 | Audio & input | HD Audio driver, mixer, Windows audio APIs, XInput | 7 |
 | GPU | GPU drivers beyond the firmware framebuffer, own graphics layer | 8 |
 | Gaming | Direct3D 9/10/11/12 translation, Game Mode | 9 |

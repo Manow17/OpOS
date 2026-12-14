@@ -266,6 +266,7 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_CANCEL_IO_FILE_EX => completion::cancel_ex(f, p),
         sys::NT_FLUSH_VIRTUAL_MEMORY => section::flush_virtual_memory(f, p),
         sys::NT_OPEN_PROCESS => process::open_process(f, p),
+        sys::OP_GEN_RANDOM => system::gen_random(f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
 }

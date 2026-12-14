@@ -37,7 +37,8 @@ pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -
 }
 
 /// `SystemFunction036`, better known as `RtlGenRandom`: fills the buffer
-/// with random bytes (the C runtime's `rand_s` asks for it). Returns TRUE.
+/// with random bytes from the kernel's ChaCha20 generator (the C runtime's
+/// `rand_s` asks for it). Returns TRUE.
 ///
 /// # Safety
 /// `buffer` has `length` writable bytes.
@@ -45,7 +46,7 @@ pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -
 pub unsafe extern "system" fn SystemFunction036(buffer: *mut u8, length: u32) -> u8 {
     if !buffer.is_null() {
         // SAFETY: the caller's buffer.
-        opos_rtl::random::fill(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) });
+        opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) });
     }
     1
 }
