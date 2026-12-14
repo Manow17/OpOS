@@ -664,6 +664,11 @@ pub fn paint_need(q: &Arc<Queue>, more: bool) {
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(0x7FFF);
 
+/// The most timers a thread may have. Windows stops a process at its quota
+/// of 10000 USER objects (windows, menus, timers...): ERROR_NO_MORE_USER_HANDLES.
+/// Below the 0x7F00 ids thread timers are given, so a free id is always found.
+const MAX_TIMERS: usize = 10_000;
+
 /// SetTimer on `q` (the thread of window `hwnd`, or the caller for a
 /// thread timer, `hwnd` 0): a timer with the same window and id is
 /// replaced. Returns the timer's id (thread timers get one of their own
@@ -679,6 +684,9 @@ pub fn set_timer(q: &Arc<Queue>, hwnd: u32, id: u64, elapse_ms: u64, proc: u64, 
         x.proc = proc;
         x.announced = false;
         return Ok(id);
+    }
+    if st.timers.len() >= MAX_TIMERS {
+        return Err(abi::win32_error(1158)); // ERROR_NO_MORE_USER_HANDLES
     }
     let id = if hwnd != 0 {
         id
