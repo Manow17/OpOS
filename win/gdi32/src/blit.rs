@@ -307,6 +307,16 @@ impl DibDesc {
         self.stride * self.rows() as usize
     }
 
+    /// The pixels of a buffer holding `n` scanlines of this DIB (a band:
+    /// its row k is scanline `start + k`, counted from the bottom for a
+    /// bottom-up DIB, from the top for a top-down one; `buf`: the lowest
+    /// address).
+    pub fn band(&self, buf: *mut u8, n: i32) -> Bits {
+        let mut b = DibDesc { palette: Vec::new(), ..*self };
+        b.height = if self.height < 0 { -n } else { n };
+        b.bits(buf)
+    }
+
     /// The pixels of a buffer laid out as this DIB (`buf`: the lowest
     /// address).
     pub fn bits(&self, buf: *mut u8) -> Bits {
@@ -724,10 +734,43 @@ fn fast(t: &Target, area: &Rgn, dst_rect: Rect, src: Option<(&Source, Rect)>, co
 /// negative sizes cover `x + w + 1 ..= x`; PatBlt's and BitBlt's `x + w ..
 /// x - 1` (`plus_one` false).
 fn extent(x: i32, w: i32, plus_one: bool) -> (i32, i32, bool) {
+    // (Saturating: coordinates near the ends of the 32-bit range must not
+    // wrap round into the bitmap.)
     if w < 0 {
-        (x + w + i32::from(plus_one), -w, true)
+        (x.saturating_add(w).saturating_add(i32::from(plus_one)), w.saturating_neg(), true)
     } else {
         (x, w, false)
+    }
+}
+
+/// The rectangle at `x`, `y` of `w` x `h` (non-negative), its far edges
+/// held at the end of the 32-bit range.
+fn rect_at(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect::new(x, y, x.saturating_add(w), y.saturating_add(h))
+}
+
+/// The destination of the source rectangle `s` cut to `c`: cut by the
+/// same amounts on the same sides when not stretched, else in proportion
+/// (measured on StretchBlt).
+fn cut_destination(d: Rect, s: Rect, c: Rect) -> Rect {
+    let (wn, hn, swn, shn) = (d.width(), d.height(), s.width(), s.height());
+    if swn == wn && shn == hn {
+        Rect::new(
+            d.left.saturating_add(c.left.saturating_sub(s.left)),
+            d.top.saturating_add(c.top.saturating_sub(s.top)),
+            d.right.saturating_sub(s.right.saturating_sub(c.right)),
+            d.bottom.saturating_sub(s.bottom.saturating_sub(c.bottom)),
+        )
+    } else {
+        let scale = |d0: i32, dn: i32, s0: i32, sn: i32, v: i32| {
+            (i64::from(d0) + (i64::from(v) - i64::from(s0)) * i64::from(dn) / i64::from(sn.max(1))).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+        };
+        Rect::new(
+            scale(d.left, wn, s.left, swn, c.left),
+            scale(d.top, hn, s.top, shn, c.top),
+            scale(d.left, wn, s.left, swn, c.right),
+            scale(d.top, hn, s.top, shn, c.bottom),
+        )
     }
 }
 
@@ -750,9 +793,9 @@ fn stretch(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: 
             };
             let Some(t) = target(gi, ddc) else { return 1 };
             let (dx, dy) = ddc.offset();
-            let (x0, wn, fx) = extent(x + dx, w, stretched);
-            let (y0, hn, fy) = extent(y + dy, h, stretched);
-            let mut drect = Rect::new(x0, y0, x0 + wn, y0 + hn);
+            let (x0, wn, fx) = extent(x.saturating_add(dx), w, stretched);
+            let (y0, hn, fy) = extent(y.saturating_add(dy), h, stretched);
+            let mut drect = rect_at(x0, y0, wn, hn);
             let mut flip = (fx, fy);
             let ink = brush_ink(gi, ddc, &t, ddc.brush, true);
             let source;
@@ -760,10 +803,10 @@ fn stretch(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: 
             if let Some(sdc) = sdc {
                 let Some(st) = target(gi, sdc) else { return 0 };
                 let (ox, oy) = sdc.offset();
-                let (sx0, swn, sfx) = extent(sx + ox, if stretched { sw } else { w }, stretched);
-                let (sy0, shn, sfy) = extent(sy + oy, if stretched { sh } else { h }, stretched);
+                let (sx0, swn, sfx) = extent(sx.saturating_add(ox), if stretched { sw } else { w }, stretched);
+                let (sy0, shn, sfy) = extent(sy.saturating_add(oy), if stretched { sh } else { h }, stretched);
                 flip = (fx != sfx, fy != sfy);
-                srect = Rect::new(sx0, sy0, sx0 + swn, sy0 + shn);
+                srect = rect_at(sx0, sy0, swn, shn);
                 // The source as far as its bitmap goes; the destination is
                 // cut by the same amounts, on the same sides (measured).
                 let room = Rect::new(-st.ox, -st.oy, st.bits.width - st.ox, st.bits.height - st.oy);
@@ -771,22 +814,7 @@ fn stretch(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: 
                 if c.is_empty() {
                     return 1;
                 }
-                if swn == wn && shn == hn {
-                    drect = Rect::new(
-                        drect.left + (c.left - srect.left),
-                        drect.top + (c.top - srect.top),
-                        drect.right - (srect.right - c.right),
-                        drect.bottom - (srect.bottom - c.bottom),
-                    );
-                } else {
-                    let scale = |d0: i32, dn: i32, s0: i32, sn: i32, v: i32| d0 + ((i64::from(v - s0) * i64::from(dn)) / i64::from(sn.max(1))) as i32;
-                    drect = Rect::new(
-                        scale(drect.left, wn, srect.left, swn, c.left),
-                        scale(drect.top, hn, srect.top, shn, c.top),
-                        scale(drect.left, wn, srect.left, swn, c.right),
-                        scale(drect.top, hn, srect.top, shn, c.bottom),
-                    );
-                }
+                drect = cut_destination(drect, srect, c);
                 srect = c;
                 source = Some(Source { bits: st.bits, pal: st.pal, ox: st.ox, oy: st.oy, bk: sdc.a.bk });
             } else {
@@ -945,16 +973,18 @@ pub unsafe extern "system" fn GetDIBits(hdc: usize, hbm: usize, start: u32, line
         if bits.is_null() {
             return h;
         }
-        let out = d.bits(bits);
-        let first = start as i32;
-        let n = (lines as i32).min(d.rows() - first).max(0);
+        // The buffer holds the band only: scanlines start..start + n.
+        let first = start.min(i32::MAX as u32) as i32;
+        let n = (lines.min(i32::MAX as u32) as i32).min(d.rows().saturating_sub(first)).max(0);
+        let out = d.band(bits, n);
         let mut conv = Conv::new(b.bits.kind, &b.palette, d.kind, &d.palette, 0, 0xFF_FFFF, 0xFF_FFFF);
         let width = out.width.min(w);
         for k in 0..n {
             // DIB scanline `first + k` (numbered from the bottom for a
-            // bottom-up DIB) and the bitmap row it shows.
+            // bottom-up DIB), its row in the band and the bitmap row it
+            // shows.
             let line = first + k;
-            let (orow, brow) = if d.height > 0 { (d.rows() - 1 - line, h - 1 - line) } else { (line, line) };
+            let (orow, brow) = if d.height > 0 { (n - 1 - k, h - 1 - line) } else { (k, line) };
             if brow < 0 || brow >= h {
                 continue;
             }
@@ -973,14 +1003,16 @@ pub unsafe extern "system" fn GetDIBits(hdc: usize, hbm: usize, start: u32, line
 /// Copies DIB rows into a bitmap: scanlines `start..start + lines` of the
 /// DIB (bottom-up numbering for bottom-up DIBs).
 fn dib_to_bitmap(b: &Bitmap, d: &DibDesc, bits: *const u8, start: u32, lines: u32) -> i32 {
-    let src = d.bits(bits as *mut u8);
+    // The buffer holds the band only: scanlines start..start + n.
+    let first = start.min(i32::MAX as u32) as i32;
+    let n = (lines.min(i32::MAX as u32) as i32).min(d.rows().saturating_sub(first)).max(0);
+    let src = d.band(bits as *mut u8, n);
     let mut conv = Conv::new(d.kind, &d.palette, b.bits.kind, &b.palette, 0, 0xFF_FFFF, 0xFF_FFFF);
     let h = b.bits.height;
-    let n = (lines as i32).min(d.rows() - start as i32).max(0);
     let width = src.width.min(b.bits.width);
     for k in 0..n {
-        let line = start as i32 + k;
-        let (srow, brow) = if d.height > 0 { (d.rows() - 1 - line, h - 1 - line) } else { (line, line) };
+        let line = first + k;
+        let (srow, brow) = if d.height > 0 { (n - 1 - k, h - 1 - line) } else { (k, line) };
         if brow < 0 || brow >= h {
             continue;
         }
@@ -1034,7 +1066,14 @@ pub unsafe extern "system" fn CreateDIBitmap(hdc: usize, bih: *const u8, init: u
 
 /// A blit from a DIB in memory (StretchDIBits, SetDIBitsToDevice).
 #[allow(clippy::too_many_arguments)]
-fn dib_blit(hdc: usize, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const u8, bmi: *const u8, usage: u32, rop3: u32) -> i32 {
+///
+/// `band`: the buffer holds only scanlines `start..start + lines` of the
+/// DIB (SetDIBitsToDevice); the source rectangle is in the whole DIB's
+/// coordinates, and only its part inside the band is drawn.
+fn dib_blit(
+    hdc: usize, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const u8, bmi: *const u8, usage: u32, rop3: u32,
+    band: Option<(u32, u32)>,
+) -> i32 {
     with(|g| {
         let pal = dc_palette(g, hdc);
         // SAFETY: the caller's BITMAPINFO.
@@ -1043,25 +1082,38 @@ fn dib_blit(hdc: usize, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i3
             let gi: &Gdi = g;
             let Some(dc) = gi.dc(hdc) else { return 0 };
             let Some(t) = target(gi, dc) else { return d.rows() };
-            let src_bits = d.bits(bits as *mut u8);
+            // The rows the buffer holds, from the whole DIB's top: `skip`
+            // rows of the DIB above the buffer's first.
+            let (src_bits, skip) = match band {
+                None => (d.bits(bits as *mut u8), 0),
+                Some((start, lines)) => {
+                    let first = start.min(i32::MAX as u32) as i32;
+                    let n = (lines.min(i32::MAX as u32) as i32).min(d.rows().saturating_sub(first)).max(0);
+                    let skip = if d.height > 0 { d.rows() - first - n } else { first };
+                    (d.band(bits as *mut u8, n), skip)
+                }
+            };
             // Source rows from the top: a bottom-up DIB's y counts from its
             // bottom edge.
-            let top = if d.height > 0 { d.rows() - sy - sh.abs() } else { sy };
+            let top = if d.height > 0 { d.rows().saturating_sub(sy).saturating_sub(sh.saturating_abs()) } else { sy };
             let (dx, dy) = dc.offset();
-            let (x0, wn, fx) = extent(x + dx, w, true);
-            let (y0, hn, fy) = extent(y + dy, h, true);
-            let mut drect = Rect::new(x0, y0, x0 + wn, y0 + hn);
+            let (x0, wn, fx) = extent(x.saturating_add(dx), w, true);
+            let (y0, hn, fy) = extent(y.saturating_add(dy), h, true);
+            let mut drect = rect_at(x0, y0, wn, hn);
             let (sx0, swn, sfx) = extent(sx, sw, true);
-            let shn = sh.abs();
-            let mut srect = Rect::new(sx0, top, sx0 + swn, top + shn);
+            let shn = sh.saturating_abs();
+            // In the buffer's rows.
+            let mut srect = rect_at(sx0, top.saturating_sub(skip), swn, shn);
             let c = srect.intersect(&Rect::new(0, 0, src_bits.width, src_bits.height));
             if c.is_empty() {
-                return d.rows();
+                // Nothing of the source is in the DIB (or the band): Windows
+                // returns 0 from StretchDIBits (measured).
+                return if band.is_some() { d.rows() } else { 0 };
             }
-            if swn == wn && shn == hn {
-                drect = Rect::new(drect.left + (c.left - srect.left), drect.top + (c.top - srect.top), drect.right - (srect.right - c.right), drect.bottom - (srect.bottom - c.bottom));
-                srect = c;
-            }
+            // Stretched too: the destination is cut in proportion, so that
+            // nothing outside the DIB is read.
+            drect = cut_destination(drect, srect, c);
+            srect = c;
             let ink = brush_ink(gi, dc, &t, dc.brush, true);
             let s = Source { bits: src_bits, pal: &d.palette, ox: 0, oy: 0, bk: 0xFF_FFFF };
             let mut p = crate::draw::Paint::new(t, &dc.eff, dc.a.rop2 as u32);
@@ -1082,7 +1134,7 @@ pub unsafe extern "system" fn StretchDIBits(
     if bits.is_null() {
         return 0;
     }
-    dib_blit(hdc, x, y, w, h, sx, sy, sw, sh, bits, bmi, usage, rop3)
+    dib_blit(hdc, x, y, w, h, sx, sy, sw, sh, bits, bmi, usage, rop3, None)
 }
 
 /// # Safety
@@ -1095,9 +1147,7 @@ pub unsafe extern "system" fn SetDIBitsToDevice(
     if bits.is_null() {
         return 0;
     }
-    // The band holds scanlines start..start+lines; for the common case of
-    // the whole image in one band this is the whole DIB.
-    let _ = (start, lines);
-    let r = dib_blit(hdc, x, y, w as i32, h as i32, sx, sy, w as i32, h as i32, bits, bmi, usage, rop::SRCCOPY);
+    let (w, h) = (w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32);
+    let r = dib_blit(hdc, x, y, w, h, sx, sy, w, h, bits, bmi, usage, rop::SRCCOPY, Some((start, lines)));
     if r == 0 { 0 } else { lines as i32 }
 }

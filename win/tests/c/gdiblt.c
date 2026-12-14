@@ -5,6 +5,11 @@
    enlarging, shrinking and mirroring in the stretch modes, GetDIBits and
    SetDIBits in every format (also bottom-up), GetPixel and SetPixel on
    palette bitmaps, CreateCompatibleDC/Bitmap, and the pixels read back.
+   Bands: GetDIBits, SetDIBits and SetDIBitsToDevice with a start line, a
+   buffer only as long as the band (scanline start + k is its row k,
+   counted from the bottom for bottom-up DIBs), guard words after it.
+   StretchDIBits stretching a source rectangle that goes past the DIB, and
+   blits at coordinates near the ends of the 32-bit range.
    Pictures are printed as hex values per pixel.
    Colours that are not in an 8 bpp palette are left out: Windows maps them
    through an approximate table (measured: (0,8,8) becomes dark blue), while
@@ -239,5 +244,84 @@ int main(void)
     printf("GetPixel 8 bpp %06lx %06lx\n", GetPixel(d8, 0, 0), GetPixel(d8, 1, 0));
     printf("GetPixel 16 bpp %06lx\n", GetPixel(d16, 0, 0));
     raw("16 bpp pixel", (unsigned char *)b16, 2);
+
+    printf("-- bands\n");
+    {
+        /* A 2 x 4 bitmap whose row y (from the top) is blue (y + 1) * 16. */
+        void *bb;
+        HBITMAP bm;
+        HDC bd = mk(32, 2, 4, &bb, &bm, NULL, 0);
+        for (int y = 0; y < 4; y++)
+            for (int x = 0; x < 2; x++)
+                SetPixel(bd, x, y, RGB(0, x, (y + 1) * 16));
+        HDC m = CreateCompatibleDC(bd);
+        for (int td = 0; td < 2; td++) {
+            struct {
+                BITMAPINFOHEADER h;
+                RGBQUAD c[4];
+            } bi;
+            DWORD buf[4 + 4];
+            memset(&bi, 0, sizeof bi);
+            bi.h.biSize = sizeof bi.h;
+            bi.h.biWidth = 2;
+            bi.h.biHeight = td ? -4 : 4;
+            bi.h.biPlanes = 1;
+            bi.h.biBitCount = 32;
+            memset(buf, 0xEE, sizeof buf);
+            HBITMAP c = CreateCompatibleBitmap(bd, 2, 4);
+            int r = GetDIBits(bd, bm, 1, 2, buf, (BITMAPINFO *)&bi, DIB_RGB_COLORS);
+            printf("%s GetDIBits(start 1, 2 lines): %d ->", td ? "top-down" : "bottom-up", r);
+            for (int i = 0; i < 8; i++)
+                printf(" %06lx", buf[i] & 0xFFFFFF);
+            printf("\n");
+            DWORD in[4 + 4] = {0x0A0000, 0x0B0000, 0x0C0000, 0x0D0000, 0x0E0000, 0x0E0000, 0x0E0000, 0x0E0000};
+            SelectObject(m, c);
+            PatBlt(m, 0, 0, 2, 4, WHITENESS);
+            SelectObject(m, GetStockObject(DEFAULT_GUI_FONT));
+            r = SetDIBits(bd, c, 1, 2, in, (BITMAPINFO *)&bi, DIB_RGB_COLORS);
+            SelectObject(m, c);
+            printf("  SetDIBits(start 1, 2 lines): %d -> rows from the top:", r);
+            for (int y = 0; y < 4; y++)
+                printf(" %06lx", GetPixel(m, 0, y));
+            printf("\n");
+            PatBlt(m, 0, 0, 2, 4, WHITENESS);
+            r = SetDIBitsToDevice(m, 0, 0, 2, 4, 0, 0, 1, 2, in, (BITMAPINFO *)&bi, DIB_RGB_COLORS);
+            printf("  SetDIBitsToDevice(start 1, 2 lines): %d -> rows from the top:", r);
+            for (int y = 0; y < 4; y++)
+                printf(" %06lx", GetPixel(m, 0, y));
+            printf("\n");
+            SelectObject(m, GetStockObject(DEFAULT_GUI_FONT));
+            DeleteObject(c);
+        }
+        DeleteDC(m);
+
+        /* StretchDIBits doubling a 2 x 2 source rectangle that starts a
+           pixel left of the DIB and below it. */
+        struct {
+            BITMAPINFOHEADER h;
+            RGBQUAD c[4];
+        } bi;
+        DWORD px[4] = {0x000011, 0x000022, 0x000033, 0x000044};
+        memset(&bi, 0, sizeof bi);
+        bi.h.biSize = sizeof bi.h;
+        bi.h.biWidth = 2;
+        bi.h.biHeight = 2;
+        bi.h.biPlanes = 1;
+        bi.h.biBitCount = 32;
+        void *tb;
+        HBITMAP tm;
+        HDC t = mk(32, 6, 6, &tb, &tm, NULL, 0);
+        PatBlt(t, 0, 0, 6, 6, WHITENESS);
+        int r = StretchDIBits(t, 0, 0, 4, 4, -1, -1, 2, 2, px, (BITMAPINFO *)&bi, DIB_RGB_COLORS, SRCCOPY);
+        printf("StretchDIBits of a rectangle past the DIB: %d\n", r);
+        show(" the target", t, 6, 6);
+        /* Far away: nothing to draw, and nothing read. */
+        PatBlt(t, 0, 0, 6, 6, WHITENESS);
+        printf("BitBlt from 2^31 - 2: %d\n", BitBlt(t, 0, 0, 4, 4, bd, 0x7FFFFFFE, 0x7FFFFFFE, SRCCOPY));
+        printf("BitBlt to 2^31 - 2: %d\n", BitBlt(t, 0x7FFFFFFE, 0x7FFFFFFE, 4, 4, bd, 0, 0, SRCCOPY));
+        printf("StretchBlt of width -2^31: %d\n", StretchBlt(t, 0, 0, 4, 4, bd, 0, 0, (int)0x80000000, 2, SRCCOPY));
+        printf("StretchDIBits from 2^31 - 2: %d\n", StretchDIBits(t, 0, 0, 4, 4, 0x7FFFFFFE, 0x7FFFFFFE, 4, 4, px, (BITMAPINFO *)&bi, DIB_RGB_COLORS, SRCCOPY));
+        show(" the target", t, 6, 6);
+    }
     return 0;
 }
