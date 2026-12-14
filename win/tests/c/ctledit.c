@@ -501,6 +501,52 @@ int main(void)
     cl_send(m2, "WM_HSCROLL left", WM_HSCROLL, SB_LEFT, 0);
     scrollinfo(m2, SB_HORZ);
 
+    printf("-- EM_REPLACESEL past the limit\n");
+    {
+        static const char *names[] = {"rs0", "rs1", "rs2", "rs3", "rs4", "rs5", "rs6", "rm0", "rm1", "rm2", "rm3", "rm4", "rm5", "rm6"};
+        int sub = cl_sub_on;
+        cl_sub_on = 0;
+        for (int ml = 0; ml < 2; ml++) {
+            for (int k = 0; k < 7; k++) {
+                HWND r = cl_make("EDIT", "", WS_CHILD | WS_VISIBLE | (ml ? ES_MULTILINE : ES_AUTOHSCROLL), 10, 220, 300, ml ? 60 : 24, 320 + ml * 7 + k,
+                                 names[ml * 7 + k]);
+                SendMessageA(r, WM_SETFONT, (WPARAM)mono, FALSE);
+                SendMessageA(r, EM_LIMITTEXT, 10, 0);
+                SendMessageA(r, WM_SETTEXT, 0, (LPARAM)(k < 2 || k == 5 ? "abcdef" : k == 6 ? "abcdefghijkl" : "0123456789"));
+                if (k == 3 || k == 4) {
+                    SendMessageA(r, EM_SETSEL, 0, 1);
+                    cl_send(r, "EM_REPLACESEL TRUE \"Q\" (fits)", EM_REPLACESEL, TRUE, (LPARAM) "Q");
+                }
+                SendMessageA(r, EM_SETMODIFY, FALSE, 0);
+                if (k == 6) {
+                    /* The text is past the limit already: nothing fits. */
+                    SendMessageA(r, EM_SETSEL, 0, 2);
+                    cl_send(r, "EM_REPLACESEL TRUE \"LONGER\" at 0-2, past the limit", EM_REPLACESEL, TRUE, (LPARAM) "LONGER");
+                } else if (k == 5) {
+                    SendMessageA(r, EM_SETSEL, 2, 4);
+                    cl_send(r, "EM_REPLACESEL TRUE \"XY\" at 2-4 (fits)", EM_REPLACESEL, TRUE, (LPARAM) "XY");
+                } else if (k < 2) {
+                    SendMessageA(r, EM_SETSEL, 2, 4);
+                    cl_send(r, k ? "EM_REPLACESEL FALSE \"WXYZ1234\" at 2-4" : "EM_REPLACESEL TRUE \"WXYZ1234\" at 2-4", EM_REPLACESEL, k == 0,
+                            (LPARAM) "WXYZ1234");
+                } else {
+                    SendMessageA(r, EM_SETSEL, 5, 5);
+                    cl_send(r, k != 3 ? "EM_REPLACESEL TRUE \"xyz\" at 5, full" : "EM_REPLACESEL FALSE \"xyz\" at 5, full", EM_REPLACESEL, k != 3,
+                            (LPARAM) "xyz");
+                }
+                text(r);
+                sel_only(r);
+                cl_send(r, "EM_GETMODIFY", EM_GETMODIFY, 0, 0);
+                cl_send(r, "EM_CANUNDO", EM_CANUNDO, 0, 0);
+                cl_send(r, "EM_UNDO", EM_UNDO, 0, 0);
+                text(r);
+                sel_only(r);
+                DestroyWindow(r);
+            }
+        }
+        cl_sub_on = sub;
+    }
+
     printf("-- focus\n");
     SetFocus(e1);
     SetFocus(NULL);

@@ -3,6 +3,11 @@
 //! the kernel; class names are atoms of the window manager's own atom
 //! table, the one RegisterWindowMessage uses (measured on Windows: a class
 //! and a registered message of the same name have the same number).
+//!
+//! A class's menu name is copied when it is registered or set, in both
+//! kinds: each caller reads it back in its own kind (an ANSI class read
+//! with GetClassInfoW gives wide text, measured). Resource ids are kept as
+//! they are.
 
 use crate::procs;
 use crate::sys::*;
@@ -45,6 +50,58 @@ pub struct WndClass {
 }
 
 const GCLP_WNDPROC: i32 = -24;
+const GCLP_MENUNAME: i32 = -8;
+
+// --------------------------------------------------------- menu names ----
+
+/// A class's menu name, copied in both kinds. The kernel keeps the address
+/// of `ansi`; the copies are never freed (Windows's old name stays
+/// readable after SetClassLongPtr, measured).
+struct MenuName {
+    ansi: Vec<u8>,
+    wide: Vec<u16>,
+}
+
+static MENU_NAMES: Lock<Vec<MenuName>> = Lock::new(Vec::new());
+
+/// Copies a caller's menu name of kind `ansi` and gives the value the
+/// kernel keeps for it.
+///
+/// # Safety
+/// `p` is a resource id or a terminated string of that kind.
+unsafe fn keep_menu_name(p: usize, ansi: bool) -> u64 {
+    if p < 0x10000 {
+        return p as u64;
+    }
+    let m = if ansi {
+        // SAFETY: the caller's string.
+        let b = unsafe { bytes_z(p as *const u8) };
+        let mut a = b.to_vec();
+        a.push(0);
+        MenuName { ansi: a, wide: to_wide_z(b) }
+    } else {
+        // SAFETY: the caller's string.
+        let w = unsafe { wide_z(p as *const u16) };
+        let mut v = w.to_vec();
+        v.push(0);
+        MenuName { ansi: to_ansi_z(w), wide: v }
+    };
+    let key = m.ansi.as_ptr() as u64;
+    MENU_NAMES.with(|t| t.push(m));
+    key
+}
+
+/// The menu name the kernel keeps, as a caller of kind `ansi` sees it.
+fn menu_name_for(v: u64, ansi: bool) -> u64 {
+    if v < 0x10000 {
+        return v;
+    }
+    MENU_NAMES.with(|t| {
+        t.iter()
+            .find(|m| m.ansi.as_ptr() as u64 == v)
+            .map_or(v, |m| if ansi { m.ansi.as_ptr() as u64 } else { m.wide.as_ptr() as u64 })
+    })
+}
 
 fn register(c: &WndClassEx, ansi: bool) -> u16 {
     if c.class_name == 0 || c.wndproc == 0 {
@@ -74,7 +131,8 @@ fn register(c: &WndClassEx, ansi: bool) -> u16 {
         icon: c.icon as u64,
         cursor: c.cursor as u64,
         background: c.background as u64,
-        menu_name: c.menu_name as u64,
+        // SAFETY: the caller's menu name.
+        menu_name: unsafe { keep_menu_name(c.menu_name, ansi) },
         icon_small: c.icon_small as u64,
         ..Default::default()
     };
@@ -182,6 +240,7 @@ unsafe fn info_of(instance: usize, name: usize, ansi: bool) -> Option<abi::Class
     check(s).ok()?;
     // A system class with an ANSI procedure gives it to ANSI callers
     // (#32770: DefDlgProcA, measured).
+    info.menu_name = menu_name_for(info.menu_name, ansi);
     info.wndproc = if ansi && info.wndproc_ansi != 0 { info.wndproc_ansi } else { procs::visible(info.wndproc as usize, info.flags & abi::UNICODE != 0, !ansi) as u64 };
     Some(info)
 }
@@ -278,6 +337,10 @@ fn class_long(hwnd: usize, index: i32, value: usize, set: bool, size: u32, ansi:
     } else if ansi {
         flags |= abi::LONG_ANSI;
     }
+    if index == GCLP_MENUNAME && set {
+        // SAFETY: the caller's menu name.
+        v = unsafe { keep_menu_name(value, ansi) } as usize;
+    }
     let mut out = [0u64; 2];
     // SAFETY: a valid out pair.
     let s = unsafe { NtUserClassLong(hwnd, index as isize as usize, v, flags as usize, out.as_mut_ptr() as usize) };
@@ -286,6 +349,9 @@ fn class_long(hwnd: usize, index: i32, value: usize, set: bool, size: u32, ansi:
     }
     if index == GCLP_WNDPROC {
         return procs::visible(out[0] as usize, out[1] != 0, !ansi);
+    }
+    if index == GCLP_MENUNAME {
+        return menu_name_for(out[0], ansi) as usize;
     }
     out[0] as usize
 }

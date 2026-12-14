@@ -24,7 +24,8 @@
 //!   and when the list box goes.
 //! * The messages for many selections answer LB_ERR in a single-selection
 //!   list box, and LB_SETCURSEL and LB_SETCARETINDEX the other way round.
-//!   LB_SETSEL moves the caret and the anchor to its item.
+//!   LB_SETSEL moves the caret and the anchor to its item, and scrolls it
+//!   into view.
 //! * A press selects (with Shift and Ctrl in an extended list, toggles in
 //!   a multiple one), takes the capture and follows the mouse; the release
 //!   lets it go and sends LBN_SELCHANGE (LBN_DBLCLK after a double click,
@@ -139,6 +140,153 @@ pub struct Item {
     height: i32,
 }
 
+/// The items. A no-data list box (LBS_NODATA, given its count by
+/// LB_SETCOUNT) keeps only how many there are and which are selected:
+/// nothing an item with a single selection, a bit an item with several
+/// (Windows keeps nothing and a byte, measured), so that counts of
+/// millions cost little.
+#[derive(Default)]
+pub struct Items {
+    list: Vec<Item>,
+    /// The no-data count (`list` is then empty).
+    count: Option<usize>,
+    /// The no-data selection: the one item, or a bit an item.
+    one: Option<usize>,
+    bits: Vec<u64>,
+    many: bool,
+}
+
+impl Items {
+    pub fn len(&self) -> usize {
+        self.count.unwrap_or(self.list.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// A no-data list of `n` items, none selected; `many` for several
+    /// selections.
+    fn set_count(&mut self, n: usize, many: bool) {
+        self.list = Vec::new();
+        self.count = Some(n);
+        self.one = None;
+        self.bits = if many { alloc::vec![0; n.div_ceil(64)] } else { Vec::new() };
+        self.many = many;
+    }
+
+    fn clear(&mut self) {
+        *self = Items::default();
+    }
+
+    fn insert(&mut self, i: usize, it: Item) {
+        self.list.insert(i, it);
+    }
+
+    fn remove(&mut self, i: usize) {
+        let Some(n) = self.count else {
+            self.list.remove(i);
+            return;
+        };
+        if self.many {
+            for k in i..n - 1 {
+                let b = self.sel(k + 1);
+                self.set_sel(k, b);
+            }
+            self.set_sel(n - 1, false);
+            self.bits.truncate((n - 1).div_ceil(64));
+        } else {
+            self.one = match self.one {
+                Some(j) if j == i => None,
+                Some(j) if j > i => Some(j - 1),
+                o => o,
+            };
+        }
+        self.count = Some(n - 1);
+    }
+
+    pub fn sel(&self, i: usize) -> bool {
+        if self.count.is_none() {
+            return self.list.get(i).is_some_and(|it| it.sel);
+        }
+        if self.many { self.bits.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0) } else { self.one == Some(i) }
+    }
+
+    fn set_sel(&mut self, i: usize, on: bool) {
+        if self.count.is_none() {
+            if let Some(it) = self.list.get_mut(i) {
+                it.sel = on;
+            }
+        } else if self.many {
+            if let Some(w) = self.bits.get_mut(i / 64) {
+                if on {
+                    *w |= 1 << (i % 64);
+                } else {
+                    *w &= !(1 << (i % 64));
+                }
+            }
+        } else if on {
+            self.one = Some(i);
+        } else if self.one == Some(i) {
+            self.one = None;
+        }
+    }
+
+    /// The first selected item from `i` on.
+    fn next_sel(&self, i: usize) -> Option<usize> {
+        if self.count.is_none() {
+            return self.list.iter().skip(i).position(|it| it.sel).map(|k| k + i);
+        }
+        if !self.many {
+            return self.one.filter(|&j| j >= i);
+        }
+        let mut w = i / 64;
+        let mut word = self.bits.get(w)? & (!0u64 << (i % 64));
+        loop {
+            if word != 0 {
+                return Some(w * 64 + word.trailing_zeros() as usize);
+            }
+            w += 1;
+            word = *self.bits.get(w)?;
+        }
+    }
+
+    fn sel_count(&self) -> usize {
+        if self.count.is_none() {
+            return self.list.iter().filter(|it| it.sel).count();
+        }
+        if self.many { self.bits.iter().map(|w| w.count_ones() as usize).sum() } else { usize::from(self.one.is_some()) }
+    }
+
+    pub fn data(&self, i: usize) -> usize {
+        self.list.get(i).map_or(0, |it| it.data)
+    }
+
+    fn set_data(&mut self, i: usize, v: usize) {
+        if let Some(it) = self.list.get_mut(i) {
+            it.data = v;
+        }
+    }
+
+    pub fn text(&self, i: usize) -> &[u16] {
+        self.list.get(i).map_or(&[], |it| &it.text[..])
+    }
+
+    fn height(&self, i: usize) -> Option<i32> {
+        self.list.get(i).map(|it| it.height)
+    }
+
+    fn set_height(&mut self, i: usize, h: i32) {
+        if let Some(it) = self.list.get_mut(i) {
+            it.height = h;
+        }
+    }
+
+    fn iter_mut(&mut self) -> core::slice::IterMut<'_, Item> {
+        self.list.iter_mut()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Track {
     None,
@@ -147,7 +295,7 @@ enum Track {
 }
 
 pub struct List {
-    pub items: Vec<Item>,
+    pub items: Items,
     font: usize,
     pub item_h: i32,
     pub top: usize,
@@ -193,7 +341,7 @@ fn columns(style: u32) -> bool {
 
 impl List {
     fn height_of(&self, style: u32, i: usize) -> i32 {
-        if variable(style) { self.items.get(i).map_or(self.item_h, |it| it.height) } else { self.item_h }
+        if variable(style) { self.items.height(i).unwrap_or(self.item_h) } else { self.item_h }
     }
 
     /// Items per column (several columns).
@@ -239,7 +387,7 @@ impl List {
     }
 
     fn selected(&self) -> isize {
-        self.items.iter().position(|it| it.sel).map_or(-1, |i| i as isize)
+        self.items.next_sel(0).map_or(-1, |i| i as isize)
     }
 }
 
@@ -492,14 +640,14 @@ fn show_item(h: usize, s: &mut List, i: usize) {
 
 fn draw_owner(h: usize, s: &List, hdc: usize, i: usize, action: u32, state: u32) {
     let (r, _) = item_rect(h, s, i);
-    let data = s.items.get(i).map_or(0, |it| it.data);
+    let data = s.items.data(i);
     let d = DrawItem { ctl_type: ODT_LISTBOX, ctl_id: ctl_id(h, s), item_id: i as u32, action, state, hwnd: h, hdc, rect: r, data };
     send(owner_of(h, s), WM_DRAWITEM, ctl_id(h, s) as usize, &d as *const DrawItem as isize);
 }
 
 fn item_state(h: usize, s: &List, i: usize, focus: bool) -> u32 {
     let mut st = 0;
-    if s.items.get(i).is_some_and(|it| it.sel) {
+    if s.items.sel(i) {
         st |= ODS_SELECTED;
     }
     if focus {
@@ -603,14 +751,13 @@ fn paint(h: usize, hdc: usize) {
             }
             break;
         }
-        let it = &s.items[i];
-        let sel = it.sel && show_sel;
+        let sel = s.items.sel(i) && show_sel;
         if sel {
             let col = if s.focused || s.combo != 0 { draw::selection() } else { draw::SELECTION_INACTIVE };
             c.fill([r[0], r[1], r[2], r[3]], col);
         }
         let color = if sel && (s.focused || s.combo != 0) { draw::cref(draw::SELECTION_TEXT) } else { fg };
-        let text: Vec<u16> = if strings(style) { it.text.clone() } else { Vec::new() };
+        let text: Vec<u16> = if strings(style) { s.items.text(i).to_vec() } else { Vec::new() };
         c.text(font, color, [r[0] + 3, r[1], r[2] - 2, r[3]], &text, draw::DT_SINGLELINE | draw::DT_VCENTER | draw::DT_NOPREFIX | draw::DT_EXPANDTABS);
         if s.focused && i == s.caret && !single(style) {
             c.frame([r[0], r[1], r[2], r[3]], draw::accent());
@@ -625,11 +772,20 @@ fn paint(h: usize, hdc: usize) {
 /// owner-drawn items that change are drawn now.
 fn select_only(h: usize, s: &mut List, i: Option<usize>) -> bool {
     let mut changed = Vec::new();
-    for (k, it) in s.items.iter_mut().enumerate() {
-        let want = Some(k) == i;
-        if it.sel != want {
-            it.sel = want;
-            changed.push(k);
+    let mut k = 0;
+    while let Some(j) = s.items.next_sel(k) {
+        if Some(j) != i {
+            changed.push(j);
+        }
+        k = j + 1;
+    }
+    for &j in &changed {
+        s.items.set_sel(j, false);
+    }
+    if let Some(i) = i {
+        if !s.items.sel(i) {
+            s.items.set_sel(i, true);
+            changed.push(i);
         }
     }
     for &k in &changed {
@@ -645,8 +801,8 @@ fn set_range(h: usize, s: &mut List, a: usize, b: usize, on: bool) {
     }
     let (a, b) = (a.min(b), a.max(b).min(n - 1));
     for k in a..=b {
-        if s.items[k].sel != on {
-            s.items[k].sel = on;
+        if s.items.sel(k) != on {
+            s.items.set_sel(k, on);
             owner_now(h, s, k, ODA_SELECT, false);
         }
     }
@@ -675,8 +831,8 @@ fn key_select(h: usize, s: &mut List, i: usize) {
             let a = if s.anchor < 0 { i } else { s.anchor as usize };
             for k in 0..s.items.len() {
                 let want = k >= a.min(i) && k <= a.max(i);
-                if s.items[k].sel != want {
-                    s.items[k].sel = want;
+                if s.items.sel(k) != want {
+                    s.items.set_sel(k, want);
                     owner_now(h, s, k, ODA_SELECT, false);
                 }
             }
@@ -684,8 +840,8 @@ fn key_select(h: usize, s: &mut List, i: usize) {
             let len = s.items.len();
             for k in 0..len {
                 let want = k == i;
-                if s.items[k].sel != want {
-                    s.items[k].sel = want;
+                if s.items.sel(k) != want {
+                    s.items.set_sel(k, want);
                     owner_now(h, s, k, ODA_SELECT, false);
                 }
             }
@@ -701,7 +857,7 @@ fn key_select(h: usize, s: &mut List, i: usize) {
 /// combo box list following the mouse).
 pub fn hover(h: usize, i: usize) {
     let Some(s) = list(h) else { return };
-    if i < s.items.len() && (s.caret != i || !s.items[i].sel) {
+    if i < s.items.len() && (s.caret != i || !s.items.sel(i)) {
         click_select(h, s, i, 0, true);
     }
 }
@@ -724,7 +880,7 @@ fn click_select(h: usize, s: &mut List, i: usize, keys: usize, first: bool) {
         s.anchor = i as isize;
     } else if style & LBS_MULTIPLESEL != 0 {
         if first {
-            s.items[i].sel = !s.items[i].sel;
+            s.items.set_sel(i, !s.items.sel(i));
             owner_now(h, s, i, ODA_SELECT, false);
             s.anchor = i as isize;
         }
@@ -733,20 +889,20 @@ fn click_select(h: usize, s: &mut List, i: usize, keys: usize, first: bool) {
         let keep = keys & MK_CONTROL != 0;
         for k in 0..s.items.len() {
             let inside = k >= a.min(i) && k <= a.max(i);
-            let want = if inside { true } else if keep { s.items[k].sel } else { false };
-            if s.items[k].sel != want {
-                s.items[k].sel = want;
+            let want = if inside { true } else if keep { s.items.sel(k) } else { false };
+            if s.items.sel(k) != want {
+                s.items.set_sel(k, want);
                 owner_now(h, s, k, ODA_SELECT, false);
             }
         }
     } else if keys & MK_CONTROL != 0 {
         if first {
-            s.items[i].sel = !s.items[i].sel;
-            s.press_sel = s.items[i].sel;
+            s.items.set_sel(i, !s.items.sel(i));
+            s.press_sel = s.items.sel(i);
             owner_now(h, s, i, ODA_SELECT, false);
             s.anchor = i as isize;
-        } else if s.items[i].sel != s.press_sel {
-            s.items[i].sel = s.press_sel;
+        } else if s.items.sel(i) != s.press_sel {
+            s.items.set_sel(i, s.press_sel);
             owner_now(h, s, i, ODA_SELECT, false);
         }
     } else {
@@ -756,8 +912,8 @@ fn click_select(h: usize, s: &mut List, i: usize, keys: usize, first: bool) {
         let a = s.anchor.max(0) as usize;
         for k in 0..s.items.len() {
             let want = k >= a.min(i) && k <= a.max(i);
-            if s.items[k].sel != want {
-                s.items[k].sel = want;
+            if s.items.sel(k) != want {
+                s.items.set_sel(k, want);
                 owner_now(h, s, k, ODA_SELECT, false);
             }
         }
@@ -781,9 +937,9 @@ fn insert(h: usize, s: &mut List, at: Option<usize>, text: Vec<u16>, data: usize
                 let mid = (lo + hi) / 2;
                 let m = mid as usize;
                 let less = if strings(style) {
-                    compare_nocase(&s.items[m].text, &text) == core::cmp::Ordering::Less
+                    compare_nocase(s.items.text(m), &text) == core::cmp::Ordering::Less
                 } else {
-                    compare(h, s, m as u32, s.items[m].data, u32::MAX, data) < 0
+                    compare(h, s, m as u32, s.items.data(m), u32::MAX, data) < 0
                 };
                 if less {
                     lo = mid + 1;
@@ -799,9 +955,7 @@ fn insert(h: usize, s: &mut List, at: Option<usize>, text: Vec<u16>, data: usize
     s.items.insert(i, item);
     if variable(style) {
         let ht = measure(h, s, i as u32, data);
-        if let Some(it) = s.items.get_mut(i) {
-            it.height = ht;
-        }
+        s.items.set_height(i, ht);
     }
     update_bars(h);
     redraw(h);
@@ -809,7 +963,7 @@ fn insert(h: usize, s: &mut List, at: Option<usize>, text: Vec<u16>, data: usize
 }
 
 fn remove(h: usize, s: &mut List, i: usize) {
-    let data = s.items[i].data;
+    let data = s.items.data(i);
     delete_item(h, s, i, data);
     let Some(s) = list(h) else { return };
     if i < s.items.len() {
@@ -833,7 +987,7 @@ fn reset(h: usize, s: &mut List) {
     let style = style(h);
     if owner(style) && style & LBS_NODATA == 0 {
         for i in (0..s.items.len()).rev() {
-            let data = s.items[i].data;
+            let data = s.items.data(i);
             delete_item(h, s, i, data);
         }
     }
@@ -859,11 +1013,11 @@ fn find(h: usize, s: &List, start: isize, text: &[u16], exact: bool, data: usize
     for k in 0..n {
         let i = (first + k) % n;
         let hit = if strings(style) {
-            if exact { eq_nocase(&s.items[i].text, text) } else { starts_nocase(&s.items[i].text, text) }
+            if exact { eq_nocase(s.items.text(i), text) } else { starts_nocase(s.items.text(i), text) }
         } else if style & LBS_SORT != 0 {
-            compare(h, s, u32::MAX, data, i as u32, s.items[i].data) == 0
+            compare(h, s, u32::MAX, data, i as u32, s.items.data(i)) == 0
         } else {
-            s.items[i].data == data
+            s.items.data(i) == data
         };
         if hit {
             return i as isize;
@@ -879,7 +1033,7 @@ fn new_list(h: usize) -> List {
     let (cw, _) = client_size(h);
     let tm = draw::metrics(0);
     List {
-        items: Vec::new(),
+        items: Items::default(),
         font: 0,
         item_h: tm.height.max(1),
         top: 0,
@@ -939,7 +1093,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
         WM_NCDESTROY => {
             if owner(style) && style & LBS_NODATA == 0 {
                 for i in (0..n).rev() {
-                    let data = s.items[i].data;
+                    let data = s.items.data(i);
                     delete_item(h, s, i, data);
                 }
             }
@@ -1151,7 +1305,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 VK_SPACE => {
                     if style & LBS_MULTIPLESEL != 0 {
                         focus_off(h, s);
-                        s.items[c].sel = !s.items[c].sel;
+                        s.items.set_sel(c, !s.items.sel(c));
                         owner_now(h, s, c, ODA_SELECT, false);
                         s.anchor = c as isize;
                         focus_on(h, s);
@@ -1254,8 +1408,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 None
             };
             if style & LBS_NODATA != 0 {
-                s.items.clear();
-                s.items.push(Item { height: s.item_h, ..Default::default() });
+                s.items.set_count(1, !single(style));
                 redraw(h);
                 return 0;
             }
@@ -1282,7 +1435,14 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             if style & LBS_NODATA == 0 {
                 return LB_ERR;
             }
-            s.items = alloc::vec![Item { height: s.item_h, ..Default::default() }; wp];
+            // The count is a 32-bit number (measured: 2^32 + 5 makes 5);
+            // past 2^31 - 1 Windows's own list box breaks, so it is
+            // refused.
+            let count = wp as u32;
+            if count > i32::MAX as u32 {
+                return LB_ERR;
+            }
+            s.items.set_count(count as usize, !single(style));
             // The caret goes to the first item, the anchor goes (measured).
             s.caret = 0;
             s.anchor = -1;
@@ -1300,11 +1460,11 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             if !strings(style) {
                 if lp != 0 {
                     // SAFETY: the caller's buffer holds the data.
-                    unsafe { (lp as *mut usize).write_unaligned(s.items[wp].data) };
+                    unsafe { (lp as *mut usize).write_unaligned(s.items.data(wp)) };
                 }
                 return size_of::<usize>() as isize;
             }
-            let t = s.items[wp].text.clone();
+            let t = s.items.text(wp).to_vec();
             // SAFETY: the caller's buffer has room for the text.
             unsafe { text_out(lp, ansi, &t) }
         }
@@ -1315,13 +1475,13 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             if !strings(style) {
                 return size_of::<usize>() as isize;
             }
-            text_len(&s.items[wp].text, ansi)
+            text_len(s.items.text(wp), ansi)
         }
         LB_GETITEMDATA => {
             if wp >= n {
                 return LB_ERR;
             }
-            s.items[wp].data as isize
+            s.items.data(wp) as isize
         }
         LB_SETITEMDATA => {
             if wp as isize == -1 {
@@ -1333,7 +1493,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             if wp >= n {
                 return LB_ERR;
             }
-            s.items[wp].data = lp as usize;
+            s.items.set_data(wp, lp as usize);
             1
         }
         LB_FINDSTRING | LB_FINDSTRINGEXACT => {
@@ -1355,7 +1515,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 s.caret = i;
                 focus_on(h, s);
             } else {
-                s.items[i].sel = true;
+                s.items.set_sel(i, true);
                 set_caret(h, s, i);
             }
             show_item(h, s, i);
@@ -1398,8 +1558,8 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             let on = wp != 0;
             if lp == -1 || lp as u32 == u32::MAX {
                 for k in 0..n {
-                    if s.items[k].sel != on {
-                        s.items[k].sel = on;
+                    if s.items.sel(k) != on {
+                        s.items.set_sel(k, on);
                         owner_now(h, s, k, ODA_SELECT, false);
                     }
                 }
@@ -1411,12 +1571,14 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 return LB_ERR;
             }
             focus_off(h, s);
-            if s.items[i].sel != on {
-                s.items[i].sel = on;
+            if s.items.sel(i) != on {
+                s.items.set_sel(i, on);
                 owner_now(h, s, i, ODA_SELECT, false);
             }
             s.caret = i;
             s.anchor = i as isize;
+            // Its item comes into view (measured: the top index follows).
+            show_item(h, s, i);
             focus_on(h, s);
             redraw(h);
             0
@@ -1425,28 +1587,26 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             if wp >= n {
                 return LB_ERR;
             }
-            isize::from(s.items[wp].sel)
+            isize::from(s.items.sel(wp))
         }
         LB_GETSELCOUNT => {
             if single(style) {
                 return LB_ERR;
             }
-            s.items.iter().filter(|it| it.sel).count() as isize
+            s.items.sel_count() as isize
         }
         LB_GETSELITEMS => {
             if single(style) {
                 return LB_ERR;
             }
             let mut k = 0;
-            for (i, it) in s.items.iter().enumerate() {
-                if k >= wp {
-                    break;
-                }
-                if it.sel {
-                    // SAFETY: the caller's array of `wp` ints.
-                    unsafe { (lp as *mut i32).add(k).write_unaligned(i as i32) };
-                    k += 1;
-                }
+            let mut from = 0;
+            while k < wp {
+                let Some(i) = s.items.next_sel(from) else { break };
+                // SAFETY: the caller's array of `wp` ints.
+                unsafe { (lp as *mut i32).add(k).write_unaligned(i as i32) };
+                k += 1;
+                from = i + 1;
             }
             k as isize
         }
@@ -1513,7 +1673,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
         }
         LB_GETITEMHEIGHT => {
             if variable(style) && wp < n {
-                s.items[wp].height as isize
+                s.items.height(wp).unwrap_or(s.item_h) as isize
             } else {
                 s.item_h as isize
             }
@@ -1527,7 +1687,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 if wp >= n {
                     return LB_ERR;
                 }
-                s.items[wp].height = ht;
+                s.items.set_height(wp, ht);
             } else {
                 s.item_h = ht;
                 for it in s.items.iter_mut() {

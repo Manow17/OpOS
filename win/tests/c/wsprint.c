@@ -1,8 +1,9 @@
 /* user32's wsprintfA, wsprintfW, wvsprintfA and wvsprintfW (added when
    the real GUI programs of the desktop's exit tests needed them): flags,
    widths, precisions, sizes, both kinds of characters and strings, NULL
-   strings, unknown types, the 1024-character limit, and the counts
-   returned. Each result is printed with its count; wide results as
+   strings, unknown types, the 1024-character limit (where a number cut
+   by it stays backwards), widths and precisions that wrap at 32 bits, the
+   zero flag on strings and with a precision, and the counts returned. Each result is printed with its count; wide results as
    hexadecimal units where they are not ASCII. */
 // libs: user32
 #include <windows.h>
@@ -45,6 +46,142 @@ static int va_w(WCHAR *out, const WCHAR *fmt, ...)
     n = wvsprintfW(out, fmt, a);
     va_end(a);
     return n;
+}
+
+/* Runs of more than three of one character as [count*'c']. */
+static void rle(int n, const char *b)
+{
+    printf("%d ", n);
+    while (*b) {
+        int k = 1;
+        while (b[k] == b[0])
+            k++;
+        if (k > 3)
+            printf("[%d*'%c']", k, b[0]);
+        else
+            printf("%.*s", k, b);
+        b += k;
+    }
+    printf("\n");
+}
+
+static void cut(const char *fmt, ...)
+{
+    char out[1100];
+    va_list a;
+    int n;
+    va_start(a, fmt);
+    n = wvsprintfA(out, fmt, a);
+    va_end(a);
+    printf("%-22s ", fmt);
+    rle(n, out);
+}
+
+static void cut_w(const WCHAR *fmt, ...)
+{
+    WCHAR out[1100];
+    char narrow[1100];
+    va_list a;
+    int n, i;
+    va_start(a, fmt);
+    n = wvsprintfW(out, fmt, a);
+    va_end(a);
+    for (i = 0; out[i]; i++)
+        narrow[i] = out[i] < 127 ? (char)out[i] : '?';
+    narrow[i] = 0;
+    printf("W %-20ls ", fmt);
+    rle(n, narrow);
+}
+
+/* Widths and precisions at and past the limit and past 32 bits. */
+static void limits(void)
+{
+    printf("-- widths and precisions at the limit and past 32 bits\n");
+    cut("%1023d", 5);
+    cut("%1024d", 5);
+    cut("%1025d", 5);
+    cut("%2000d", 5);
+    cut("%1022d", -5);
+    cut("%1024d", -5);
+    cut("%01023d", -5);
+    cut("%01024d", -5);
+    cut("%01025d", -5);
+    cut("%02000d", 5);
+    cut("%-02000dY", -5);
+    cut("%.1022d", -5);
+    cut("%.1023d", -5);
+    cut("%.1024d", -5);
+    cut("%.2000d", 5);
+    cut("%#1022x", 5);
+    cut("%#1023x", 5);
+    cut("%#2000x", 5);
+    cut("%#01023x", 5);
+    cut("%#01024x", 5);
+    cut("%-1023dX", 5);
+    cut("%-1024dX", 5);
+    cut("ab%-1025dX", 5);
+    cut("ab%1025d", 5);
+    cut("ab%1022d", 5);
+    cut("ab%1021d", 55);
+    cut("ab%.1021d", 55);
+    cut("ab%.1022d", 55);
+    cut("%2000s", "abc");
+    cut("%-2000sX", "abc");
+    cut("ab%1021s", "xy");
+    cut("ab%.3s|%1019s", "xyz", "pq");
+    cut("%65536d", 5);
+    cut("%2147483647d", 5);
+    cut("%2147483648d", 5);
+    cut("%4294967291d", 5);
+    cut("%04294967291d", 5);
+    cut("%4294967295d", 5);
+    cut("%4294967296d", 5);
+    cut("%4294967301d", 5);
+    cut("%-4294967295dX", 5);
+    cut("%-4294967296dX", 5);
+    cut("%99999999999999999999d", 5);
+    cut("%.4294967295d", 5);
+    cut("%.4294967297d", 5);
+    cut("%.2147483647s", "abc");
+    cut("%.2147483648s", "abc");
+    cut("%.4294967295s", "abc");
+    cut("%.4294967296s", "abc");
+    cut("%.4294967298s", "abc");
+    cut("%.99999s", "abc");
+    printf("-- the zero flag and precision\n");
+    cut("%05.3d", 5);
+    cut("%5.3d", -5);
+    cut("%010.3d", -5);
+    cut("%-05.3dX", 5);
+    cut("%05.0d|", 0);
+    cut("%.0d|", 0);
+    cut("%05.3s|", "abcdef");
+    cut("%05s|", "ab");
+    cut("%-05s|", "ab");
+    cut("%-05c|", 'q');
+    cut("%-05dX", -5);
+    cut("%-0#6xX", 5);
+    cut("%-02000dY", 5);
+    cut("%0-6x|", 0x2b);
+    cut("%0#6x|", 0x2b);
+    cut("%#-06x|", 0x2b);
+    cut("%-##6x|", 0x2b);
+    cut("%#006x|", 0x2b);
+    cut("%#05.3x", 5);
+    cut("%#5.3x", 5);
+    cut("%5.3u", 5);
+    cut("%05.3u", 5);
+    cut("%05c|", 'q');
+    cut("%05p", 5);
+    cut("%5p", 5);
+    cut("%.3p", 5);
+    cut("%5.3p", 5);
+    cut("%5.20p", 5);
+    cut_w(L"%#1023x", 5);
+    cut_w(L"%01025d", -5);
+    cut_w(L"%05s|", L"ab");
+    cut_w(L"%.4294967298s", L"wide");
+    cut_w(L"%4294967301d", 5);
 }
 
 int main(void)
@@ -124,5 +261,6 @@ int main(void)
     printf("%d %d %c\n", n, (int)strlen(a), a[n - 1]);
     n = wsprintfA(a, "%1500d", 5);
     printf("%d %d\n", n, (int)strlen(a));
+    limits();
     return 0;
 }

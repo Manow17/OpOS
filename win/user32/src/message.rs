@@ -10,7 +10,7 @@
 //! data arrive with a copy of the data, which [`incoming`] points lParam
 //! at, and what the procedure writes there goes back to the sender.
 
-use crate::procs::{self, WM_GETTEXT, WM_SETTEXT};
+use crate::procs::{self, WM_GETTEXT, WM_SETTEXT, WM_SETTINGCHANGE};
 use crate::sys::*;
 use alloc::boxed::Box;
 use alloc::vec;
@@ -167,7 +167,7 @@ unsafe fn incoming(c: &abi::MsgCall) {
         let len = c.out_len as usize;
         let cs = if ansi { 1 } else { 2 };
         match msg {
-            WM_SETTEXT => call(if len == 0 { 0 } else { buf as isize }),
+            WM_SETTEXT | WM_SETTINGCHANGE => call(if len == 0 { 0 } else { buf as isize }),
             WM_GETTEXT => match procs::text_room(wp, cs) {
                 // The sender's wParam, whatever it is: a buffer larger than
                 // a message can carry back is answered with 0, as Windows

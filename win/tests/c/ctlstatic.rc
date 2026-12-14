@@ -1,8 +1,11 @@
 /* Resources of ctlstatic.c: an icon (32x32 and 16x16 images, made by
-   tools/gen_ctl_images.py) by name and by number, and a 24x12 bitmap. */
+   tools/gen_ctl_images.py) by name and by number, a 24x12 bitmap, and a
+   24-bit icon and bitmap whose headers give a colour table (biClrUsed). */
 #include <windows.h>
 
 TESTICON ICON "ctlstatic.ico"
 201 ICON "ctlstatic.ico"
 TESTBMP BITMAP "ctlstatic.bmp"
 202 BITMAP "ctlstatic.bmp"
+USEDICON ICON "ctlused.ico"
+USEDBMP BITMAP "ctlused.bmp"

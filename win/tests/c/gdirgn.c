@@ -2,8 +2,9 @@
    COPY) with the rectangles Windows stores (GetRegionData lists them in
    bands, top to bottom, left to right), the complexity each call returns,
    boxes, hit tests, offsets, equality, polygon regions in both fill modes
-   (the same pixels as a filled polygon), and the errors of bad handles and
-   modes.
+   (the same pixels as a filled polygon), elliptic and rounded-rectangle
+   regions (the pixels Ellipse and RoundRect fill with the NULL pen), and
+   the errors of bad handles and modes.
 
    The bounding box of a polygon region is not printed: Windows's can reach
    below the region's last rectangle when the polygon ends in a spike too
@@ -182,5 +183,47 @@ int main(void)
     printf("GetObjectType %lu\n", GetObjectType(d));
     printf("DeleteObject %d\n", DeleteObject(a));
     printf("DeleteObject %d\n", DeleteObject(b));
+
+    printf("-- elliptic regions\n");
+    {
+        static const int er[][4] = {{0, 0, 1, 1}, {0, 0, 2, 2}, {0, 0, 3, 3}, {5, 5, 15, 13}, {3, 4, 40, 9}, {30, 30, 2, 1}, {-7, -3, 9, 22}};
+        for (int i = 0; i < 7; i++) {
+            char name[64];
+            HRGN e = CreateEllipticRgn(er[i][0], er[i][1], er[i][2], er[i][3]);
+            sprintf(name, "CreateEllipticRgn %d %d %d %d", er[i][0], er[i][1], er[i][2], er[i][3]);
+            show_bound = er[i][2] - er[i][0] > 2;
+            show(name, e);
+            DeleteObject(e);
+        }
+        show_bound = 1;
+        unsigned h = 2166136261u;
+        for (int w = 1; w <= 30; w++)
+            for (int hh = 1; hh <= 30; hh++) {
+                HRGN e = CreateEllipticRgn(2, 3, 2 + w, 3 + hh);
+                char buf[4096];
+                DWORD n = GetRegionData(e, sizeof buf, (RGNDATA *)buf);
+                RGNDATA *d = (RGNDATA *)buf;
+                RECT *rc = (RECT *)d->Buffer;
+                for (DWORD k = 0; n && k < d->rdh.nCount; k++) {
+                    h = (h ^ (unsigned)rc[k].left) * 16777619u;
+                    h = (h ^ (unsigned)rc[k].top) * 16777619u;
+                    h = (h ^ (unsigned)rc[k].right) * 16777619u;
+                    h = (h ^ (unsigned)rc[k].bottom) * 16777619u;
+                }
+                DeleteObject(e);
+            }
+        printf("every elliptic region up to 30 x 30: %08x\n", h);
+    }
+    printf("-- rounded-rectangle regions\n");
+    {
+        static const int rr[][6] = {{0, 0, 20, 10, 6, 4}, {0, 0, 20, 10, 40, 40}, {0, 0, 20, 10, 0, 5}, {0, 0, 31, 17, -12, 30}, {2, 2, 4, 4, 2, 2}};
+        for (int i = 0; i < 5; i++) {
+            char name[64];
+            HRGN e = CreateRoundRectRgn(rr[i][0], rr[i][1], rr[i][2], rr[i][3], rr[i][4], rr[i][5]);
+            sprintf(name, "CreateRoundRectRgn %d %d %d %d %d %d", rr[i][0], rr[i][1], rr[i][2], rr[i][3], rr[i][4], rr[i][5]);
+            show(name, e);
+            DeleteObject(e);
+        }
+    }
     return 0;
 }

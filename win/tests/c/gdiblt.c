@@ -9,7 +9,11 @@
    buffer only as long as the band (scanline start + k is its row k,
    counted from the bottom for bottom-up DIBs), guard words after it.
    StretchDIBits stretching a source rectangle that goes past the DIB, and
-   blits at coordinates near the ends of the 32-bit range.
+   blits at coordinates near the ends of the 32-bit range. DIB pattern
+   brushes of 16, 24 and 32 bits whose header gives a colour table
+   (biClrUsed): the table is read as pixels. GetDIBits with a
+   BITMAPCOREHEADER (what it writes into the 12-byte header, the table of
+   RGBTRIPLEs, and nothing past them).
    Pictures are printed as hex values per pixel.
    Colours that are not in an 8 bpp palette are left out: Windows maps them
    through an approximate table (measured: (0,8,8) becomes dark blue), while
@@ -64,6 +68,82 @@ static const RGBQUAD pal16[16] = {{0, 0, 0, 0},       {0, 0, 128, 0},     {0, 12
                                   {255, 0, 0, 0},     {255, 0, 255, 0},   {255, 255, 0, 0}, {255, 255, 255, 0}};
 static const RGBQUAD pal2[2] = {{0, 0, 0, 0}, {255, 255, 255, 0}};
 static const RGBQUAD pal2b[2] = {{255, 0, 0, 0}, {0, 255, 255, 0}};
+
+/* A 2x2 DIB pattern brush of `bpp` bits from a packed DIB: the header,
+   the masks with BI_BITFIELDS, `used` colours (0xAA0000 + i), then bytes
+   0x10, 0x13, ... */
+static void dib_pattern(int bpp, DWORD comp, int used)
+{
+    static BYTE buf[2048];
+    BITMAPINFOHEADER *h = (BITMAPINFOHEADER *)buf;
+    int at = 40;
+    memset(buf, 0, sizeof buf);
+    h->biSize = 40;
+    h->biWidth = 2;
+    h->biHeight = -2;
+    h->biPlanes = 1;
+    h->biBitCount = (WORD)bpp;
+    h->biCompression = comp;
+    h->biClrUsed = used;
+    if (comp == BI_BITFIELDS) {
+        DWORD m16[3] = {0xF800, 0x7E0, 0x1F}, m32[3] = {0xFF0000, 0xFF00, 0xFF};
+        memcpy(buf + at, bpp == 16 ? m16 : m32, 12);
+        at += 12;
+    }
+    for (int i = 0; i < used; i++) {
+        DWORD c = 0xAA0000 + i;
+        memcpy(buf + at, &c, 4);
+        at += 4;
+    }
+    for (int i = 0; i < 64; i++)
+        buf[at + i] = (BYTE)(0x10 + i * 3);
+    HBRUSH br = CreateDIBPatternBrushPt(buf, DIB_RGB_COLORS);
+    BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), 2, -2, 1, 32, BI_RGB}};
+    DWORD *bits;
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP b = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    SelectObject(dc, b);
+    SelectObject(dc, br);
+    PatBlt(dc, 0, 0, 2, 2, PATCOPY);
+    GdiFlush();
+    printf("%d bits, compression %lu, %d colours: brush %d, %06lx %06lx %06lx %06lx\n", bpp, comp, used, br != NULL, bits[0] & 0xFFFFFF,
+           bits[1] & 0xFFFFFF, bits[2] & 0xFFFFFF, bits[3] & 0xFFFFFF);
+    DeleteDC(dc);
+    DeleteObject(b);
+    DeleteObject(br);
+}
+
+/* GetDIBits into a BITMAPCOREHEADER of `bpp` bits (0: describe), with
+   guard bytes after the header and table. */
+static void core_bits(HDC dc, HBITMAP b, int bpp)
+{
+    BYTE buf[1100];
+    BYTE bits[64];
+    memset(buf, 0xEE, sizeof buf);
+    memset(bits, 0xCC, sizeof bits);
+    BITMAPCOREHEADER *c = (BITMAPCOREHEADER *)buf;
+    c->bcSize = 12;
+    c->bcWidth = 4;
+    c->bcHeight = 2;
+    c->bcPlanes = 1;
+    c->bcBitCount = (WORD)bpp;
+    SetLastError(0);
+    int r = GetDIBits(dc, b, 0, 2, bpp ? bits : NULL, (BITMAPINFO *)buf, DIB_RGB_COLORS);
+    printf("core %2d bits: %d (error %lu) header", bpp, r, GetLastError());
+    for (int k = 0; k < 12; k++)
+        printf(" %02x", buf[k]);
+    /* (At 8 bits only the first 10 colours and no pixels: OpOS's 256-colour
+       table differs from Windows's past them, as STATUS says.) */
+    int ncol = bpp && bpp <= 8 ? (bpp == 8 ? 10 : 1 << bpp) : 0;
+    printf(" | table");
+    for (int k = 12; k < 12 + 3 * ncol && k < 12 + 48; k++)
+        printf(" %02x", buf[k]);
+    int past = 12 + 3 * (bpp && bpp <= 8 ? 1 << bpp : 0);
+    printf(" | past it %02x %02x %02x %02x | bits", buf[past], buf[past + 1], buf[past + 2], buf[past + 3]);
+    for (int k = 0; k < 28 && bpp != 8; k++)
+        printf(" %02x", bits[k]);
+    printf("\n");
+}
 
 int main(void)
 {
@@ -322,6 +402,29 @@ int main(void)
         printf("StretchBlt of width -2^31: %d\n", StretchBlt(t, 0, 0, 4, 4, bd, 0, 0, (int)0x80000000, 2, SRCCOPY));
         printf("StretchDIBits from 2^31 - 2: %d\n", StretchDIBits(t, 0, 0, 4, 4, 0x7FFFFFFE, 0x7FFFFFFE, 4, 4, px, (BITMAPINFO *)&bi, DIB_RGB_COLORS, SRCCOPY));
         show(" the target", t, 6, 6);
+    }
+    printf("-- DIB pattern brushes with biClrUsed\n");
+    for (int u = 0; u <= 2; u++) {
+        dib_pattern(24, BI_RGB, u);
+        dib_pattern(32, BI_RGB, u);
+        dib_pattern(16, BI_RGB, u);
+        dib_pattern(16, BI_BITFIELDS, u);
+        dib_pattern(32, BI_BITFIELDS, u);
+    }
+    dib_pattern(24, BI_RGB, 300);
+    printf("-- GetDIBits with a BITMAPCOREHEADER\n");
+    {
+        BITMAPINFO bi = {{sizeof(BITMAPINFOHEADER), 4, -2, 1, 32, BI_RGB}};
+        DWORD *px;
+        HDC dc = CreateCompatibleDC(NULL);
+        HBITMAP b = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+        DWORD cols[8] = {0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF, 0, 0x808080, 0xC0C0C0, 0x800000};
+        memcpy(px, cols, sizeof cols);
+        int bpps[] = {0, 1, 4, 8, 16, 24, 32};
+        for (int i = 0; i < 7; i++)
+            core_bits(dc, b, bpps[i]);
+        DeleteDC(dc);
+        DeleteObject(b);
     }
     return 0;
 }

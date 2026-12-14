@@ -112,8 +112,12 @@ impl Choices {
         if let Err(s) = shell(ua::SH_DESKTOP, 0, self.desktop() as usize, 1) {
             say!("settings: SH_DESKTOP failed: {:#010x}", s as u32);
         }
+        // Sent, not posted: WM_SETTINGCHANGE cannot be posted (measured:
+        // ERROR_MESSAGE_SYNC_ONLY, as for any message whose lParam may
+        // point at a string). A hung window is not waited for.
+        const SMTO_ABORTIFHUNG: u32 = 2;
         // SAFETY: a plain call.
-        unsafe { PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0) };
+        unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
         say!(
             "settings: wallpaper {}, accent {:06x}, animations {}",
             wallpaper::ALL[self.wallpaper].name,

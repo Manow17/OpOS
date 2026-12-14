@@ -533,8 +533,12 @@ pub fn pattern_of(b: &Bitmap) -> Pattern {
 pub unsafe fn pattern_of_packed(dib: *const u8, usage: u32) -> Option<Pattern> {
     // SAFETY: the caller's packed DIB.
     let d = unsafe { parse(dib, usage, &DEFAULT_PALETTE) }?;
-    // SAFETY: the bits follow the header and colour table.
-    let bits = d.bits(unsafe { dib.add(d.header + d.table) } as *mut u8);
+    // The bits follow the header and the colour table of a palette image
+    // or the masks; a 16, 24 or 32-bit image's biClrUsed colours are not
+    // skipped (measured: they are read as its first pixels).
+    let table = if d.bpp > 8 && d.compression == 0 { 0 } else { d.table };
+    // SAFETY: the bits follow the header and that table.
+    let bits = d.bits(unsafe { dib.add(d.header + table) } as *mut u8);
     let mut pixels = Vec::new();
     for y in 0..bits.height {
         for x in 0..bits.width {
@@ -696,8 +700,10 @@ fn fast(t: &Target, area: &Rgn, dst_rect: Rect, src: Option<(&Source, Rect)>, co
             let (dx, dy) = (sr.left - dst_rect.left, sr.top - dst_rect.top);
             for r in area.rects() {
                 let n = r.width() as usize * px;
-                // Within one bitmap, rows moving down go bottom first.
-                let down = same && dy < 0;
+                // Within one bitmap, rows moving down go bottom first: down
+                // in the bitmap, where two DCs on one surface (a window's
+                // and its child's) have origins of their own.
+                let down = same && dy + s.oy < t.oy;
                 for k in 0..r.height() {
                     let y = if down { r.bottom - 1 - k } else { r.top + k };
                     let d = bits.base.wrapping_offset((y + t.oy) as isize * bits.stride).wrapping_add((r.left + t.ox) as usize * px);
@@ -906,6 +912,21 @@ fn table_for(b: &Bitmap, bpp: u32) -> Vec<u32> {
 unsafe fn write_info(bmi: *mut u8, d: &DibDesc, table: &[u32]) {
     // SAFETY: the caller's BITMAPINFO.
     unsafe {
+        if d.header == 12 {
+            // BITMAPCOREHEADER: no more fields; a table of RGBTRIPLEs
+            // (measured: nothing written past it, nor past the header for
+            // 16 bits and more).
+            if d.bpp <= 8 {
+                for (i, &c) in table.iter().enumerate() {
+                    let (r, g, b) = pixel::rgb(c);
+                    let at = bmi.add(12 + 3 * i);
+                    at.write(b as u8);
+                    at.add(1).write(g as u8);
+                    at.add(2).write(r as u8);
+                }
+            }
+            return;
+        }
         (bmi.add(20) as *mut u32).write_unaligned(d.size() as u32);
         (bmi.add(32) as *mut u32).write_unaligned(0);
         let hs = d.header;
@@ -936,8 +957,25 @@ pub unsafe extern "system" fn GetDIBits(hdc: usize, hbm: usize, start: u32, line
         }
         let Some(b) = g.bitmap(hbm) else { return 0 };
         // SAFETY: the caller's header.
-        let bpp_asked = unsafe { (bmi.add(14) as *const u16).read_unaligned() };
+        let core = unsafe { (bmi as *const u32).read_unaligned() } == 12;
+        // SAFETY: the caller's header (BITMAPCOREHEADER's bcBitCount is at
+        // 10, BITMAPINFOHEADER's biBitCount at 14).
+        let bpp_asked = unsafe { (bmi.add(if core { 10 } else { 14 }) as *const u16).read_unaligned() };
         let (w, h) = (b.bits.width, b.bits.height);
+        if bpp_asked == 0 && core {
+            // Describe the bitmap in the 12 bytes there are (measured: 24
+            // bits for a 32-bit bitmap).
+            let bpp = if b.bits.bpp <= 8 { b.bits.bpp } else { 24 };
+            // SAFETY: the caller's header.
+            unsafe {
+                let w16 = |at: usize, v: u16| (bmi.add(at) as *mut u16).write_unaligned(v);
+                w16(4, w as u16);
+                w16(6, h as u16);
+                w16(8, 1);
+                w16(10, bpp as u16);
+            }
+            return 1;
+        }
         if bpp_asked == 0 {
             // Describe the bitmap.
             let bpp = b.bits.bpp;

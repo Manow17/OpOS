@@ -795,7 +795,7 @@ fn update(f: &InterruptFrame) -> SysResult {
                 match op {
                     abi::UPD_BEGIN => m.paint_state(hwnd, |w| {
                         w.update = Rgn::empty();
-                        w.paint &= !(abi::UPDATE_ERASE | abi::UPDATE_INTERNAL | abi::UPDATE_FRAME);
+                        w.paint &= !(abi::UPDATE_ERASE | abi::UPDATE_INTERNAL | abi::UPDATE_FRAME | abi::UPDATE_WHOLE);
                     }),
                     abi::UPD_TAKE_NC => m.paint_state(hwnd, |w| w.paint &= !(abi::UPDATE_ERASE | abi::UPDATE_FRAME)),
                     _ => {}
@@ -1377,6 +1377,7 @@ fn timer(f: &InterruptFrame) -> SysResult {
 const WM_CREATE: u32 = 0x0001;
 const WM_SETTEXT: u32 = 0x000C;
 const WM_GETTEXT: u32 = 0x000D;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_WINDOWPOSCHANGING: u32 = 0x0046;
 const WM_WINDOWPOSCHANGED: u32 = 0x0047;
@@ -1393,7 +1394,8 @@ const HWND_BROADCAST: u64 = 0xFFFF;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Marshal {
     None,
-    /// A string (WM_SETTEXT).
+    /// A string (WM_SETTEXT, WM_SETTINGCHANGE: measured, copied to another
+    /// process, and never posted, even with no string).
     Text,
     /// A buffer of wParam characters filled by the receiver (WM_GETTEXT).
     GetText,
@@ -1407,7 +1409,7 @@ enum Marshal {
 
 fn marshal_of(msg: u32) -> Marshal {
     match msg {
-        WM_SETTEXT => Marshal::Text,
+        WM_SETTEXT | WM_SETTINGCHANGE => Marshal::Text,
         WM_GETTEXT => Marshal::GetText,
         WM_COPYDATA => Marshal::CopyData,
         WM_GETMINMAXINFO => Marshal::Fixed(40),

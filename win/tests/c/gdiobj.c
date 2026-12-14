@@ -3,7 +3,9 @@
    GetObjectType, what SelectObject returns and refuses, GetCurrentObject,
    deleting objects (also while selected), DC defaults and attributes
    (colours, modes, GetDeviceCaps of a memory DC), and the errors of bad
-   handles. Handle values are not printed: they differ between runs. */
+   handles; the stock 1x1 bitmap, which is in every new memory DC at once
+   and goes back into any of them. Handle values are not printed: they
+   differ between runs. */
 // libs: gdi32 user32
 #include <windows.h>
 #include <stdio.h>
@@ -195,5 +197,26 @@ int main(void)
        both), OpOS at once. Either is printed as one. */
     DWORD t5 = GetObjectType(m5);
     printf("bitmap deleted while selected, its DC gone: freed or still a bitmap %d\n", t5 == 0 || t5 == OBJ_BITMAP);
+
+    printf("-- the stock bitmap in several DCs\n");
+    {
+        HDC a = CreateCompatibleDC(NULL), b = CreateCompatibleDC(NULL), c = CreateCompatibleDC(NULL);
+        HBITMAP one = CreateBitmap(4, 4, 1, 1, NULL), two = CreateBitmap(4, 4, 1, 1, NULL);
+        HGDIOBJ stock = GetCurrentObject(a, OBJ_BITMAP);
+        printf("the same in each: %d %d\n", GetCurrentObject(b, OBJ_BITMAP) == stock, GetCurrentObject(c, OBJ_BITMAP) == stock);
+        printf("into a: the stock one out %d\n", SelectObject(a, one) == stock);
+        printf("into b: the stock one out %d\n", SelectObject(b, two) == stock);
+        printf("the stock one back into a: %d\n", SelectObject(a, stock) == one);
+        printf("the stock one back into b: %d\n", SelectObject(b, stock) == two);
+        printf("one into c: %d\n", SelectObject(c, one) == stock);
+        printf("one into a while in c: %d\n", SelectObject(a, one) != NULL);
+        printf("the stock one into c again: %d\n", SelectObject(c, stock) == one);
+        printf("one into a now: %d\n", SelectObject(a, one) == stock);
+        DeleteDC(a);
+        DeleteDC(b);
+        DeleteDC(c);
+        DeleteObject(one);
+        DeleteObject(two);
+    }
     return 0;
 }

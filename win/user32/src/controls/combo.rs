@@ -1369,12 +1369,9 @@ unsafe fn fill_info(h: usize, p: *mut u8) -> bool {
 /// `info` points at a COMBOBOXINFO.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetComboBoxInfo(h: usize, info: *mut u8) -> i32 {
-    let mut name = [0u16; 16];
-    // SAFETY: a buffer of 16 units.
-    let n = unsafe { crate::class::GetClassNameW(h, name.as_mut_ptr(), 16) };
-    let combo_class: Vec<u16> = "ComboBox".encode_utf16().collect();
-    if n <= 0 || !eq_nocase(&name[..n as usize], &combo_class) {
-        crate::sys::set_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+    // A combo box or a superclass of one (by its state, not its name).
+    // (Measured: another window gives 0 and leaves the last error alone.)
+    if !super::is::<Combo>(h) {
         return 0;
     }
     // SAFETY: as for the caller.

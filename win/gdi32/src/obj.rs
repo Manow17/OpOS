@@ -368,7 +368,8 @@ pub fn poly_region(pts: &[(i32, i32)], counts: &[i32], mode: FillMode) -> Rgn {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateEllipticRgn(l: i32, t: i32, r: i32, b: i32) -> usize {
-    new_region(crate::draw::ellipse_region(Rect::new(l, t, r, b).ordered()))
+    // Measured: the pixels Ellipse fills with the NULL pen.
+    new_region(curve_region(opos_gdi::curve::ellipse_lines(l, t, r, b, false)))
 }
 
 /// # Safety
@@ -385,7 +386,16 @@ pub unsafe extern "system" fn CreateEllipticRgnIndirect(r: *const Rect) -> usize
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> usize {
-    new_region(crate::draw::round_rect_region(Rect::new(l, t, r, b).ordered(), w, h))
+    // Measured: the pixels RoundRect fills with the NULL pen.
+    new_region(curve_region(opos_gdi::curve::round_rect(l, t, r, b, w, h, false)))
+}
+
+/// The pixels inside a curve made into lines (an empty region for none).
+fn curve_region(pts: Option<alloc::vec::Vec<(i64, i64)>>) -> Rgn {
+    match pts {
+        Some(p) => raster::polygons(&[p], raster::FillMode::Winding),
+        None => Rgn::empty(),
+    }
 }
 
 #[unsafe(no_mangle)]

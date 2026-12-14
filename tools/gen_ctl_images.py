@@ -1,7 +1,10 @@
 """Writes the small images the control tests take as resources:
 win/tests/c/ctlstatic.ico (a 32x32 and a 16x16 image, 4 bits per pixel,
 with an AND mask) and win/tests/c/ctlstatic.bmp (24x12, 24 bits per
-pixel). The pictures are simple patterns made here, so that drawing them
+pixel), and win/tests/c/ctlused.ico (16x16, 24 bits per pixel) and
+ctlused.bmp (8x6, 24 bits per pixel), whose headers have biClrUsed set
+and a colour table of that many entries before the bits (which a reader
+must skip although the image has no palette). The pictures are simple patterns made here, so that drawing them
 can be checked pixel by pixel.
 
     python tools/gen_ctl_images.py
@@ -99,6 +102,68 @@ def write_bitmap(path):
         f.write(head + info + bytes(bits))
 
 
+# The colour table of the images with biClrUsed: not used by any pixel.
+UNUSED_TABLE = [(0x11, 0x22, 0x33), (0x44, 0x55, 0x66), (0x77, 0x88, 0x99)]
+
+
+def used_icon(path):
+    size = 16
+    used = len(UNUSED_TABLE)
+    stride = ((size * 24 + 31) // 32) * 4
+    xor = bytearray()
+    and_bits = bytearray()
+    mstride = ((size + 31) // 32) * 4
+    for y in range(size - 1, -1, -1):
+        row = bytearray(stride)
+        mrow = bytearray(mstride)
+        for x in range(size):
+            # Quadrants of red, green, blue and yellow, a white diagonal,
+            # and a transparent square in the middle.
+            if x == y:
+                bgr = (255, 255, 255)
+            elif x < 8 and y < 8:
+                bgr = (0, 0, 255)
+            elif y < 8:
+                bgr = (0, 255, 0)
+            elif x < 8:
+                bgr = (255, 0, 0)
+            else:
+                bgr = (0, 255, 255)
+            if 6 <= x < 10 and 6 <= y < 10 and x != y:
+                bgr = (0, 0, 0)
+                mrow[x // 8] |= 0x80 >> (x % 8)
+            row[3 * x:3 * x + 3] = bytes(bgr)
+        xor += row
+        and_bits += mrow
+    header = struct.pack("<IiiHHIIiiII", 40, size, 2 * size, 1, 24, 0, 0, 0, 0, used, 0)
+    table = b"".join(struct.pack("<BBBB", b, g, r, 0) for (b, g, r) in UNUSED_TABLE)
+    data = header + table + bytes(xor) + bytes(and_bits)
+    out = struct.pack("<HHH", 0, 1, 1)
+    out += struct.pack("<BBBBHHII", size, size, 0, 0, 1, 24, len(data), 6 + 16)
+    with open(path, "wb") as f:
+        f.write(out + data)
+
+
+def used_bitmap(path):
+    w, h = 8, 6
+    stride = (w * 3 + 3) & ~3
+    bits = bytearray()
+    for y in range(h - 1, -1, -1):
+        row = bytearray(stride)
+        for x in range(w):
+            row[3 * x:3 * x + 3] = bytes([x * 30, y * 40, 255 if (x + y) % 2 else 0])
+        bits += row
+    used = 2
+    table = b"".join(struct.pack("<BBBB", b, g, r, 0) for (b, g, r) in UNUSED_TABLE[:used])
+    info = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(bits), 0, 0, used, 0)
+    off = 14 + len(info) + len(table)
+    head = struct.pack("<2sIHHI", b"BM", off + len(bits), 0, 0, off)
+    with open(path, "wb") as f:
+        f.write(head + info + table + bytes(bits))
+
+
 if __name__ == "__main__":
     write_icon(os.path.join(OUT, "ctlstatic.ico"))
     write_bitmap(os.path.join(OUT, "ctlstatic.bmp"))
+    used_icon(os.path.join(OUT, "ctlused.ico"))
+    used_bitmap(os.path.join(OUT, "ctlused.bmp"))

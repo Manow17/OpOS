@@ -1,6 +1,8 @@
 /* Controls at the edges of their contents: a list box's caret and anchor
    when the item under the caret goes (LB_DELETESTRING, and LB_SETCOUNT
-   shrinking a no-data list), then Space and the arrows on it; an edit
+   shrinking a no-data list), then Space and the arrows on it; no-data
+   list boxes of ten and a hundred million items (LB_SETCOUNT keeps no
+   data for them, and its count is a 32-bit number); an edit
    control whose parent empties it in EN_MAXTEXT while EM_REPLACESEL
    waits to insert what fits. */
 // libs: user32
@@ -90,6 +92,36 @@ int main(void)
     SendMessageA(lb, WM_KEYDOWN, VK_SPACE, 0);
     lbstate(lb, "no data after Space");
     DestroyWindow(lb);
+
+    printf("-- no-data list boxes of many items\n");
+    for (int m = 0; m < 2; m++) {
+        const char *kind = m ? "extended" : "single";
+        lb = CreateWindowExA(0, "ListBox", "", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NODATA | LBS_OWNERDRAWFIXED | LBS_NOINTEGRALHEIGHT |
+                             (m ? LBS_EXTENDEDSEL : 0), 0, 0, 100, 200, p, (HMENU)6, 0, 0);
+        WPARAM counts[] = {10000000, 100000000, (WPARAM)0x100000005ULL, 3};
+        for (int i = 0; i < 4; i++) {
+            LRESULT r = SendMessageA(lb, LB_SETCOUNT, counts[i], 0);
+            printf("%s LB_SETCOUNT %llx -> %lld:", kind, (unsigned long long)counts[i], (long long)r);
+            printf(" count %lld", (long long)SendMessageA(lb, LB_GETCOUNT, 0, 0));
+            if (m) {
+                int items[4] = {-1, -1, -1, -1};
+                printf(" setsel %lld", (long long)SendMessageA(lb, LB_SETSEL, TRUE, 9999999));
+                printf(" setsel %lld", (long long)SendMessageA(lb, LB_SETSEL, TRUE, 2));
+                printf(" selcount %lld", (long long)SendMessageA(lb, LB_GETSELCOUNT, 0, 0));
+                printf(" items %lld", (long long)SendMessageA(lb, LB_GETSELITEMS, 4, (LPARAM)items));
+                printf(": %d %d %d", items[0], items[1], items[2]);
+                printf(" getsel %lld", (long long)SendMessageA(lb, LB_GETSEL, 9999999, 0));
+                printf(" %lld", (long long)SendMessageA(lb, LB_GETSEL, 6, 0));
+            } else {
+                printf(" setcursel %lld", (long long)SendMessageA(lb, LB_SETCURSEL, 9999999, 0));
+                printf(" cur %lld", (long long)SendMessageA(lb, LB_GETCURSEL, 0, 0));
+                printf(" getsel %lld", (long long)SendMessageA(lb, LB_GETSEL, 9999999, 0));
+            }
+            printf(" caret %lld", (long long)SendMessageA(lb, LB_GETCARETINDEX, 0, 0));
+            printf(" top %lld\n", (long long)SendMessageA(lb, LB_GETTOPINDEX, 0, 0));
+        }
+        DestroyWindow(lb);
+    }
 
     printf("-- emptied in EN_MAXTEXT\n");
     for (int ml = 0; ml < 2; ml++) {

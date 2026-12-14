@@ -1,8 +1,10 @@
 /* Window classes: RegisterClass(Ex) and its errors, GetClassInfo(Ex),
    the class longs and words, class extra bytes, class names, CS_GLOBALCLASS,
    UnregisterClass, and how class names share the atom table of
-   RegisterWindowMessage. Prints results and last errors only (no handles,
-   atoms or addresses). */
+   RegisterWindowMessage. Also the menu name: RegisterClass copies it and
+   gives it back as a copy in the caller's kind (an ANSI class read with
+   GetClassInfoW gives wide text). Prints results and last errors only (no
+   handles, atoms or addresses). */
 // libs: user32
 #include <windows.h>
 #include <stdio.h>
@@ -40,6 +42,97 @@ static const char *kind(LONG_PTR p)
     if (((ULONG_PTR)p >> 16) == 0xFFFF)
         return "a handle";
     return p ? "something else" : "null";
+}
+
+static const char *text_a(const char *p)
+{
+    if (!p)
+        return "(null)";
+    if (IS_INTRESOURCE(p))
+        return "(an id)";
+    return p;
+}
+
+static const WCHAR *text_w(const WCHAR *p)
+{
+    if (!p)
+        return L"(null)";
+    if (IS_INTRESOURCE(p))
+        return L"(an id)";
+    return p;
+}
+
+/* The class menu name is copied: changing the caller's buffer after
+   RegisterClass changes nothing, and each kind of caller reads it in its
+   own kind. */
+static void menu_names(HINSTANCE exe)
+{
+    char buf[32];
+    WCHAR wbuf[32];
+    WNDCLASSA c = {0}, o;
+    WNDCLASSW cw = {0}, ow;
+    HWND w;
+    printf("-- menu names\n");
+    lstrcpyA(buf, "MENUONE");
+    c.lpfnWndProc = DefWindowProcA;
+    c.lpszClassName = "WcMenuA";
+    c.lpszMenuName = buf;
+    show("RegisterClassA with a menu name", RegisterClassA(&c) != 0);
+    lstrcpyA(buf, "XXXXXXX");
+    GetClassInfoA(exe, "WcMenuA", &o);
+    printf("A class, GetClassInfoA: same pointer %d text %s\n", o.lpszMenuName == buf, text_a(o.lpszMenuName));
+    GetClassInfoW(exe, L"WcMenuA", &ow);
+    printf("A class, GetClassInfoW: same pointer %d text %ls\n", (void *)ow.lpszMenuName == (void *)buf, text_w(ow.lpszMenuName));
+    w = CreateWindowA("WcMenuA", "", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    printf("A class, GetClassLongPtrA: %s\n", text_a((const char *)GetClassLongPtrA(w, GCLP_MENUNAME)));
+    printf("A class, GetClassLongPtrW: %ls\n", text_w((const WCHAR *)GetClassLongPtrW(w, GCLP_MENUNAME)));
+    {
+        WNDCLASSEXA ea = {sizeof ea};
+        GetClassInfoExA(exe, "WcMenuA", &ea);
+        printf("A class, GetClassInfoExA: %s\n", text_a(ea.lpszMenuName));
+    }
+    SetLastError(0);
+    printf("SetClassLongPtrA, old: %s\n", text_a((const char *)SetClassLongPtrA(w, GCLP_MENUNAME, (LONG_PTR)"SETNAME")));
+    GetClassInfoA(exe, "WcMenuA", &o);
+    printf("after it, GetClassInfoA: %s\n", text_a(o.lpszMenuName));
+    GetClassInfoW(exe, L"WcMenuA", &ow);
+    printf("after it, GetClassInfoW: %ls\n", text_w(ow.lpszMenuName));
+    printf("SetClassLongPtrW, old: %ls\n", text_w((const WCHAR *)SetClassLongPtrW(w, GCLP_MENUNAME, (LONG_PTR)L"WIDENAME")));
+    printf("after it, GetClassLongPtrA: %s\n", text_a((const char *)GetClassLongPtrA(w, GCLP_MENUNAME)));
+    printf("SetClassLongPtrW an id, old: %ls\n", text_w((const WCHAR *)SetClassLongPtrW(w, GCLP_MENUNAME, 7)));
+    printf("after it: %p\n", (void *)GetClassLongPtrA(w, GCLP_MENUNAME));
+    DestroyWindow(w);
+
+    lstrcpyW(wbuf, L"WMENU");
+    cw.lpfnWndProc = DefWindowProcW;
+    cw.lpszClassName = L"WcMenuW";
+    cw.lpszMenuName = wbuf;
+    show("RegisterClassW with a menu name", RegisterClassW(&cw) != 0);
+    lstrcpyW(wbuf, L"YYYYY");
+    GetClassInfoW(exe, L"WcMenuW", &ow);
+    printf("W class, GetClassInfoW: same pointer %d text %ls\n", ow.lpszMenuName == wbuf, text_w(ow.lpszMenuName));
+    GetClassInfoA(exe, "WcMenuW", &o);
+    printf("W class, GetClassInfoA: %s\n", text_a(o.lpszMenuName));
+
+    c.lpszClassName = "WcMenuId";
+    c.lpszMenuName = MAKEINTRESOURCEA(42);
+    RegisterClassA(&c);
+    GetClassInfoA(exe, "WcMenuId", &o);
+    printf("an id: %p\n", (void *)o.lpszMenuName);
+    GetClassInfoW(exe, L"WcMenuId", &ow);
+    printf("an id, read as W: %p\n", (void *)ow.lpszMenuName);
+    c.lpszClassName = "WcMenuNull";
+    c.lpszMenuName = NULL;
+    RegisterClassA(&c);
+    GetClassInfoA(exe, "WcMenuNull", &o);
+    printf("none: %p\n", (void *)o.lpszMenuName);
+    c.lpszClassName = "WcMenuEmpty";
+    c.lpszMenuName = "";
+    RegisterClassA(&c);
+    GetClassInfoA(exe, "WcMenuEmpty", &o);
+    printf("empty: %s '%s'\n", o.lpszMenuName ? "not null" : "null", o.lpszMenuName ? o.lpszMenuName : "");
+    GetClassInfoW(exe, L"WcMenuEmpty", &ow);
+    printf("empty, read as W: %s '%ls'\n", ow.lpszMenuName ? "not null" : "null", ow.lpszMenuName ? ow.lpszMenuName : L"");
 }
 
 int main(void)
@@ -200,5 +293,6 @@ int main(void)
     show("missing", UnregisterClassA("WcMissing", exe));
     SetLastError(0);
     show("RegisterWindowMessage still same", RegisterWindowMessageW(L"WcMain") == msg);
+    menu_names(exe);
     return 0;
 }

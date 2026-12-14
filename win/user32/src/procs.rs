@@ -4,7 +4,7 @@
 //!
 //! Every window procedure takes either ANSI or Unicode messages (as its
 //! class or SetWindowLongPtrA/W said). A message reaches it in its own
-//! kind: text in WM_SETTEXT, WM_GETTEXT, WM_NCCREATE/WM_CREATE's
+//! kind: text in WM_SETTEXT, WM_SETTINGCHANGE, WM_GETTEXT, WM_NCCREATE/WM_CREATE's
 //! CREATESTRUCT and the character of WM_CHAR and its kin is converted.
 //! When GetWindowLongPtrA asks for a Unicode procedure (or W for an ANSI
 //! one), Windows returns a handle in 0xFFFF0000-0xFFFFFFFF instead, which
@@ -21,6 +21,7 @@ pub const WM_CREATE: u32 = 0x0001;
 pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_GETTEXT: u32 = 0x000D;
 pub const WM_GETTEXTLENGTH: u32 = 0x000E;
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_NCCREATE: u32 = 0x0081;
 /// The bytes a copy of a WM_GETTEXT buffer of `wp` characters of `cs`
 /// bytes takes (with a terminator), if no larger than what a message can
@@ -101,7 +102,7 @@ pub unsafe fn call(proc: usize, proc_unicode: bool, hwnd: usize, msg: u32, wp: u
     // the call returns.
     unsafe {
         match msg {
-            WM_SETTEXT if lp != 0 => {
+            WM_SETTEXT | WM_SETTINGCHANGE if lp != 0 => {
                 if msg_unicode {
                     let a = sys::to_ansi_z(sys::wide_z(lp as *const u16));
                     f(hwnd, msg, wp, a.as_ptr() as isize)

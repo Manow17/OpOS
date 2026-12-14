@@ -18,9 +18,8 @@
 //!   caret); the other values are unsigned and stop at the end. A
 //!   multi-line control does not scroll to the new caret.
 //! * Each change sends EN_UPDATE, then EN_HSCROLL or EN_VSCROLL if the
-//!   caret is scrolled into view, then EN_CHANGE. Past the limit, EN_MAXTEXT
-//!   (twice for EM_REPLACESEL, which leaves the selection where it was if
-//!   nothing fits).
+//!   caret is scrolled into view, then EN_CHANGE. Past the limit,
+//!   EN_MAXTEXT (EM_REPLACESEL: see `replace_sel`).
 //! * Undo is one level: undoing selects what it put back; undoing again
 //!   redoes. Typing at the end of what was typed adds to the same undo.
 //! * The clipboard (win/tests/c/ctlclip.c): WM_COPY puts the selection
@@ -605,6 +604,76 @@ fn maxtext_keeps(h: usize, s: &Edit) -> bool {
     let before = s.text.clone();
     notify(h, EN_MAXTEXT);
     ed(h).is_some_and(|s| s.text == before)
+}
+
+/// EM_REPLACESEL (measured): past the limit what fits goes in, with
+/// EN_MAXTEXT before the change in a single-line edit (the parent may
+/// change the text then: nothing is inserted) and after it in a multi-line
+/// one; when nothing fits there is only EN_MAXTEXT, the text, selection
+/// and modified flag stay, and the undo goes; but a single-line edit whose
+/// text is past the limit already deletes a selection then, with no
+/// undo, keeping the selection's numbers (a single-line edit after a
+/// second EN_MAXTEXT, a multi-line one before two). A multi-line edit deletes
+/// the selection first, as a change of its own (EN_UPDATE and EN_CHANGE),
+/// and then inserts, so undoing takes back the insertion only.
+fn replace_sel(h: usize, s: &mut Edit, style: u32, mut t: Vec<u16>, undoable: bool) {
+    let (a, b) = s.sel();
+    let fit = room(s, b - a);
+    let over = t.len() > fit;
+    let mut s = s;
+    if over {
+        if !multi(style) {
+            if !maxtext_keeps(h, s) {
+                return;
+            }
+            let Some(again) = ed(h) else { return };
+            s = again;
+        }
+        t.truncate(fit);
+        if t.is_empty() && a < b {
+            // The text is past the limit already: the selection goes, with
+            // no undo, and keeps its numbers.
+            if !multi(style) {
+                if !maxtext_keeps(h, s) {
+                    return;
+                }
+                let Some(again) = ed(h) else { return };
+                s = again;
+            }
+            replace(h, s, a, b, &[], false, false);
+            let Some(again) = ed(h) else { return };
+            let len = again.text.len();
+            again.anchor = a.min(len);
+            again.caret = b.min(len);
+            place_caret(h, again);
+            if multi(style) {
+                notify(h, EN_MAXTEXT);
+                notify(h, EN_MAXTEXT);
+            }
+            return;
+        }
+        if t.is_empty() && a == b {
+            s.undo = None;
+            s.typing = false;
+            if multi(style) {
+                notify(h, EN_MAXTEXT);
+            }
+            return;
+        }
+    }
+    if multi(style) && a < b {
+        replace(h, s, a, b, &[], false, false);
+        let Some(again) = ed(h) else { return };
+        s = again;
+        if !t.is_empty() {
+            replace(h, s, a, a, &t, undoable, false);
+        }
+    } else {
+        replace(h, s, a, b, &t, undoable, false);
+    }
+    if over && multi(style) {
+        notify(h, EN_MAXTEXT);
+    }
 }
 
 /// Types `t` over the selection (WM_CHAR).
@@ -1349,8 +1418,10 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
         }
         WM_HSCROLL => hscroll(h, s, lo(wp as isize) as u16 as u32, hi(wp as isize)),
         WM_UNDO | EM_UNDO => {
+            // A multi-line edit with nothing to undo answers 0 (measured).
+            let had = s.undo.is_some();
             undo(h, s);
-            1
+            isize::from(had || !multi(style))
         }
         WM_CLEAR => {
             if style & ES_READONLY == 0 {
@@ -1414,30 +1485,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             // SAFETY: the message's string.
             let mut t = unsafe { text_arg(lp, ansi) };
             cased(style, &mut t);
-            let (a, b) = s.sel();
-            let fit = room(s, b - a);
-            if t.len() > fit {
-                // (Twice, measured.)
-                if !maxtext_keeps(h, s) {
-                    return 1;
-                }
-                let Some(s) = ed(h) else { return 1 };
-                if !maxtext_keeps(h, s) {
-                    return 1;
-                }
-                let Some(s) = ed(h) else { return 1 };
-                t.truncate(fit);
-                let keep = t.is_empty();
-                replace(h, s, a, b, &t, wp != 0, false);
-                if keep {
-                    let len = s.text.len();
-                    s.anchor = a.min(len);
-                    s.caret = b.min(len);
-                    place_caret(h, s);
-                }
-            } else {
-                replace(h, s, a, b, &t, wp != 0, false);
-            }
+            replace_sel(h, s, style, t, wp != 0);
             1
         }
         EM_GETRECT => {

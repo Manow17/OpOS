@@ -572,7 +572,7 @@ impl Tracker {
             }
             return;
         }
-        let hdc = crate::paint::get_dc(l.hwnd, None, crate::paint::DCX_WINDOW | crate::paint::DCX_CACHE);
+        let hdc = crate::paint::get_dc(l.hwnd, None, crate::paint::DCX_WINDOW | crate::paint::DCX_CACHE | crate::paint::DCX_SYSTEM);
         if hdc == 0 {
             return;
         }

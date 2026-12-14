@@ -889,6 +889,10 @@ pub mod user {
     /// DCX_PARENTCLIP DC of a child gets; measured: the parent's
     /// WS_CLIPCHILDREN does not take the children out of it).
     pub const DCX_KEEP_CHILDREN: u32 = 0x8000_0000;
+    /// OpOS's own: only the flags given clip, not the window's
+    /// WS_CLIPCHILDREN and WS_CLIPSIBLINGS (GetDCEx without DCX_USESTYLE;
+    /// measured: a child with WS_CLIPSIBLINGS then keeps its siblings).
+    pub const DCX_NO_STYLE: u32 = 0x4000_0000;
 
     /// What GET_DC_INFO says about a DC.
     #[repr(C)]
@@ -946,6 +950,12 @@ pub mod user {
     pub const UPDATE_INTERNAL: u32 = 4;
     /// The region is not empty.
     pub const UPDATE_REGION: u32 = 8;
+    /// The region is the whole client area, made so by one invalidation
+    /// that covered all of it (measured: BeginPaint then clips a
+    /// CS_PARENTDC child to its parent's area; rectangles that only
+    /// together cover the client area do not count, and validating any
+    /// part ends it).
+    pub const UPDATE_WHOLE: u32 = 16;
 
     /// RedrawWindow flags the kernel looks at.
     pub const RDW_INVALIDATE: u32 = 0x1;

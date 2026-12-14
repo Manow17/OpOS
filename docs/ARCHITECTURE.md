@@ -1863,7 +1863,15 @@ being drawn.
   that has neither WS_CLIPSIBLINGS nor WS_CLIPCHILDREN gets its
   parent's visible client area, the children left in even when the
   parent has WS_CLIPCHILDREN (`DCX_KEEP_CHILDREN`, OpOS's own flag to
-  the kernel), as measured (`wndparentdc.c`).
+  the kernel), as measured (`wndparentdc.c`). BeginPaint in such a child
+  clips to the parent's whole client area only while one invalidation
+  covered the child's whole client area (the kernel's `UPDATE_WHOLE`:
+  InvalidateRect with NULL or a rectangle as large, the whole region, the
+  parent's invalidation over the child, showing it; partial rectangles
+  that add up to the whole do not count, and validating any part ends
+  it), else to the update region. GetDCEx without DCX_USESTYLE takes
+  nothing from the window's styles (`DCX_NO_STYLE`); user32's own frame
+  and menu DCs keep the styles (`DCX_SYSTEM`, user32's own flag).
 * **Activation and focus.** The kernel keeps each thread's active and
   focus window and the foreground window; user32 sends WM_NCACTIVATE,
   WM_ACTIVATE, WM_ACTIVATEAPP, WM_SETFOCUS and WM_KILLFOCUS in the
@@ -1875,6 +1883,7 @@ being drawn.
   handle), memory DCs, DIB sections and device-dependent bitmaps of 1,
   4, 8, 16, 24 and 32 bits, pens, brushes (solid, hatched, pattern),
   regions, the raster operations, lines, rectangles, polygons, ellipses,
+  round rectangles, Bézier curves (`PolyBezier`, `PolyBezierTo`),
   `BitBlt`, `StretchBlt`, `PatBlt`, `StretchDIBits`,
   `SetDIBitsToDevice`, `GetDIBits`/`SetDIBits`, clipping and the MM_TEXT
   origins. Its algorithms are in
@@ -1891,10 +1900,28 @@ being drawn.
   DLL's `memmove` and `memset` (`rep movsb`, `rep stosb`) are run a
   byte at a time under QEMU's TCG. A copy within one bitmap goes bottom
   first when it moves down, and through a clip of one rectangle only
-  (else the general way, which copies the source first). Ellipses are
-  drawn from the ellipse's equation; Windows flattens them into Bézier
-  polygons drawn with its line and fill rules, and the outlines differ
-  by a pixel here and there (Orbits' frames, `apporbits.c`).
+  (else the general way, which copies the source first); "down" is
+  counted in the bitmap, where two DCs on one surface (a window's and
+  its child's) have origins of their own (`gdisurface.c`).
+* **Curves, as Windows draws them** (Phase 6 piece 10a, `opos_gdi::curve`,
+  all measured with GetPath in sixteenths of a pixel). An ellipse is
+  four Bézier curves around a box in 28.4 fixed point (with a pen: the
+  corners times 16, the right and bottom one pixel in; without one: 4/16
+  out at the top left, 12/16 in at the bottom right), the control points
+  `ceil(rx * k)` across and `floor(ry * k)` down with k = 4(√2 - 1)/3 as
+  the 32-bit fraction 2372044938/2^32; a round rectangle the same
+  corners scaled to the box, joined by lines. Curves become polygons by
+  Windows's adaptive forward differencing (split while a second
+  difference exceeds 1023/16, the points rounded half up). The fill is
+  the polygon rule on that polygon; the outline is drawn per segment
+  with GIQ lines in sixteenths: a pixel is lit when the segment meets
+  the diamond |u| + |v| < 8 around its centre (its bottom and right
+  corners in, 45° lines on a diamond's edge counting its south-west or
+  south-east edges) and the end's diamond is not. Whole-pixel lines are
+  this rule's special case, so lines too go through it, walking only
+  the rows the clip shows (a line of 2^27 pixels costs what is visible;
+  longer ones Windows refuses, and so does OpOS). Elliptic and
+  round-rectangle regions are the fills without a pen.
 * **Frames.** The compositor draws top-level windows' frames and
   captions; see "Theme, decorations and animations" below.
 
@@ -2174,7 +2201,7 @@ need from the window manager.
 | Part | Where | Notes |
 | --- | --- | --- |
 | The classes | registered by every process as user32 attaches, as *system* classes (`abi::SYSTEM_CLASS`): an instance of 0 finds them, a module's own class of the same name comes first; class styles, extra bytes and cursors as `GetClassInfoEx` gives them on Windows 11 | each class has two procedures, ANSI and Unicode (`CreateWindowExA` gives the ANSI one, so `IsWindowUnicode` is FALSE), both entries to one worker that takes the message's kind; `procs::call` hands a message of the other kind straight to the worker, so the controls read and write the caller's kind of text (LB_ADDSTRING, EM_REPLACESEL, CB_GETLBTEXT...) without a conversion layer |
-| A control's state | a `Box` its extra bytes point to (offset 0), made on WM_NCCREATE and freed on WM_NCDESTROY | a subclassed control keeps working: the state goes with the window, not the procedure |
+| A control's state | a `Box` its extra bytes point to (offset 0), made on WM_NCCREATE and freed on WM_NCDESTROY, and kept in user32's table of controls with its type | a subclassed control keeps working: the state goes with the window, not the procedure; a superclass (another class name, the control's procedure) is that control to GetComboBoxInfo and the SB_CTL functions; what a program writes into the extra bytes is never taken for a state |
 | Drawing | into a canvas (a 32-bit DIB section in a memory DC), the theme's shapes (`controls/draw.rs`: rounded rectangles, rims, rings, discs, check marks, chevrons) and gdi32 text, then one copy to the window | the colours a program chooses through WM_CTLCOLOR* (brush, text colour, background mode) are used as on Windows; the shapes are OpOS's (below) |
 | The caret | `caret.rs`: one per thread, drawn by inverting its rectangle; hidden while BeginPaint/EndPaint paint under it and put back after; blinking by the system timer at the desktop's blink time (the kernel's, `NtUserShell(SH_CARET_BLINK)`, since piece 12 part 2) | `SetCaretBlinkTime(INFINITE)` keeps every caret steady (the GUI test does) |
 | System timers | WM_SYSTIMER (0x118), as Windows: the caret's blink (id 0xFFFF) and a scroll bar's or list's repeat while the mouse holds an arrow (id 0xFFFE) | programs do not see them as WM_TIMER |
@@ -2669,11 +2696,9 @@ Windows's raw input.
     action's line before the next, and prints what it can read back:
     the lines, window and control texts, menu states, the saved file,
     and Orbits' frames saved as BMP files, as hashes of bands of rows.
-    Windows draws an ellipse as Bézier curves made into a polygon and
-    OpOS from the ellipse's equation, and their outlines differ by a
-    pixel here and there, so the box around Orbits' ellipses is left out
-    (and the output says so); every other pixel must match. Text is left
-    out too (OpOS draws its own fonts).
+    Every pixel must match (since Phase 6 piece 10a also Orbits'
+    ellipses, drawn as Windows draws them). Text is left out (OpOS draws
+    its own fonts).
   - in the GUI test (the real programs' scene, `realscene.rs`): the
     harness builds Orbits with MSVC `/MT`, Swatches with MinGW UCRT and
     Order with MSVC `/MD`, registers the first two for the launcher, and

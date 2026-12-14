@@ -1,21 +1,26 @@
-//! Drawing with pens and brushes: lines, polylines, rectangles, polygons,
-//! ellipses, rounded rectangles, regions, pixels.
+//! Drawing with pens and brushes: lines, polylines, Bézier curves,
+//! rectangles, polygons, ellipses, rounded rectangles, regions, pixels.
 //!
 //! Which pixels a line, a polygon or a rectangle covers is measured
-//! (`opos_gdi::raster`). Pens wider than one pixel are the outline of the
-//! widened path, filled once: a band of the pen's width along each
-//! segment, and for round caps and joins (CreatePen's) a disc of the pen's
-//! width at each point; this matches Windows exactly for rectangles and
-//! straight lines (measured with width 3), and is close for slanted ones.
-//! Ellipses and rounded rectangles are drawn from the ellipse equation and
-//! are not measured against Windows (their pixels can differ). Styled
-//! cosmetic pens (dashes, dots) use 18/6 dashes and 3/3 dots, not
-//! measured either.
+//! (`opos_gdi::raster`). Ellipses, rounded rectangles and Bézier curves
+//! are made into lines in 1/16 pixel as Windows makes them
+//! (`opos_gdi::curve`): the brush fills the polygon by the polygon rule,
+//! the pen draws each line by the line rule, so cosmetic pens and the
+//! NULL pen give Windows's pixels (and R2_XORPEN's: the fill and the
+//! outline overlap, a pixel two lines draw changes twice). Pens wider than
+//! one pixel are the outline of the widened path, filled once: a band of
+//! the pen's width along each segment, and for round caps and joins
+//! (CreatePen's) a disc of the pen's width at each point; this matches
+//! Windows exactly for rectangles and straight lines (measured with width
+//! 3), and is close for slanted ones and curves. Styled cosmetic pens
+//! (dashes, dots) use 18/6 dashes and 3/3 dots, not measured. Shapes far
+//! larger than the clip cost only what the clip shows.
 
 use crate::dc::touched;
 use crate::state::*;
 use alloc::vec::Vec;
 use opos_gdi::pixel::{self, Bits, Kind};
+use opos_gdi::curve;
 use opos_gdi::raster;
 use opos_gdi::region::Op;
 use opos_gdi::rop;
@@ -295,10 +300,10 @@ fn disc(x: i32, y: i32, w: i32) -> Rgn {
     })
 }
 
-/// The band of width `w` along segment a-b (1/16 pixel corners), extended
-/// by `ext` sixteenths at both ends.
-fn band(a: (i32, i32), b: (i32, i32), w: i32, ext: i64) -> Rgn {
-    let (dx, dy) = (i64::from(b.0 - a.0), i64::from(b.1 - a.1));
+/// The band of width `w` along segment a-b (points in 1/16 pixel),
+/// extended by `ext` sixteenths at both ends.
+fn band(a: (i64, i64), b: (i64, i64), w: i32, ext: i64, clip: Option<Rect>) -> Rgn {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len16 = isqrt(i128::from(dx * dx + dy * dy) * 256) as i64;
     if len16 == 0 {
         return Rgn::empty();
@@ -307,13 +312,19 @@ fn band(a: (i32, i32), b: (i32, i32), w: i32, ext: i64) -> Rgn {
     let round = |v: i64| if v >= 0 { (v + len16 / 2) / len16 } else { -((-v + len16 / 2) / len16) };
     let (nx, ny) = (round(-dy * 128 * i64::from(w)), round(dx * 128 * i64::from(w)));
     let (ex, ey) = (round(dx * 16 * ext), round(dy * 16 * ext));
-    let (ax, ay) = (i64::from(a.0) * 16 - ex, i64::from(a.1) * 16 - ey);
-    let (bx, by) = (i64::from(b.0) * 16 + ex, i64::from(b.1) * 16 + ey);
-    raster::polygon(&[(ax + nx, ay + ny), (bx + nx, by + ny), (bx - nx, by - ny), (ax - nx, ay - ny)], raster::FillMode::Winding)
+    let (ax, ay) = (a.0 - ex, a.1 - ey);
+    let (bx, by) = (b.0 + ex, b.1 + ey);
+    raster::polygons_in(&[[(ax + nx, ay + ny), (bx + nx, by + ny), (bx - nx, by - ny), (ax - nx, ay - ny)]], raster::FillMode::Winding, clip)
 }
 
-/// The pixels a wide pen covers along a path (device coordinates).
-pub fn wide_region(pts: &[(i32, i32)], closed: bool, pen: &PenInfo) -> Rgn {
+/// The pixel a point in 1/16 pixel is nearest to (halves down).
+fn px_of(v: i64) -> i32 {
+    (v - 8).div_euclid(16) as i32 + i32::from((v - 8).rem_euclid(16) != 0)
+}
+
+/// The pixels a wide pen covers along a path (device coordinates in 1/16
+/// pixel), within `clip` when given.
+pub fn wide_region(pts: &[(i64, i64)], closed: bool, pen: &PenInfo, clip: Option<Rect>) -> Rgn {
     let w = pen.width;
     let mut out = Rgn::empty();
     let n = pts.len();
@@ -323,9 +334,15 @@ pub fn wide_region(pts: &[(i32, i32)], closed: bool, pen: &PenInfo) -> Rgn {
         let (a, b) = (pts[i], pts[(i + 1) % n]);
         let is_end = !closed && (i == 0 || i + 1 == segs);
         let e = if is_end { ext } else { 0 };
-        out = Rgn::combine(&out, &band(a, b, w, e), Op::Or);
+        out = Rgn::combine(&out, &band(a, b, w, e, clip), Op::Or);
     }
-    for (i, &p) in pts.iter().enumerate() {
+    for (i, &p16) in pts.iter().enumerate() {
+        let p = (px_of(p16.0), px_of(p16.1));
+        if let Some(c) = clip
+            && (p.0 < c.left - w || p.0 >= c.right + w || p.1 < c.top - w || p.1 >= c.bottom + w)
+        {
+            continue;
+        }
         let end = !closed && (i == 0 || i + 1 == n);
         let round = if end { pen.round_caps } else { pen.round_joins };
         if round || n == 1 {
@@ -342,15 +359,22 @@ pub fn wide_region(pts: &[(i32, i32)], closed: bool, pen: &PenInfo) -> Rgn {
 
 /// Draws a path (device coordinates) with the pen.
 pub fn stroke(p: &mut Paint, pts: &[(i32, i32)], closed: bool, pen: &PenInfo, bk: Option<u32>) {
+    let v: Vec<(i64, i64)> = pts.iter().map(|&(x, y)| (i64::from(x) * 16, i64::from(y) * 16)).collect();
+    stroke16(p, &v, closed, pen, bk);
+}
+
+/// Draws a path in 1/16 pixel (device coordinates) with the pen.
+pub fn stroke16(p: &mut Paint, pts: &[(i64, i64)], closed: bool, pen: &PenInfo, bk: Option<u32>) {
     if pen.null || pts.len() < 2 {
         return;
     }
+    let clip = p.clip.bounds();
     if pen.width > 1 {
-        let r = wide_region(pts, closed, pen);
+        let r = wide_region(pts, closed, pen, Some(clip));
         p.fill(&r, &Ink::Solid(pen.px));
         return;
     }
-    let dashes: &[u32] = match pen.style {
+    let dashes: &[u64] = match pen.style {
         1 => &[18, 6],
         2 => &[3, 3],
         3 => &[9, 6, 3, 6],
@@ -358,24 +382,54 @@ pub fn stroke(p: &mut Paint, pts: &[(i32, i32)], closed: bool, pen: &PenInfo, bk
         8 => &[1, 1],
         _ => &[],
     };
+    // Windows leaves out a line 2^27 pixels long or longer (measured).
+    let segs: Vec<[(i64, i64); 2]> = (0..if closed { pts.len() } else { pts.len() - 1 })
+        .map(|i| [pts[i], pts[(i + 1) % pts.len()]])
+        .filter(|s| (s[1].0 - s[0].0).abs() < TOO_LONG && (s[1].1 - s[0].1).abs() < TOO_LONG)
+        .collect();
     if dashes.is_empty() {
-        raster::polyline(pts, closed, |x, y| p.plot(x, y, pen.px));
+        for seg in &segs {
+            raster::line16(seg[0], seg[1], Some(clip), |s| {
+                if let raster::Step::Pixel(x, y) = s {
+                    p.plot(x, y, pen.px)
+                }
+            });
+        }
         return;
     }
+    let period: u64 = dashes.iter().sum();
     let (mut k, mut left) = (0usize, dashes[0]);
-    raster::polyline(pts, closed, |x, y| {
-        if k % 2 == 0 {
-            p.plot(x, y, pen.px);
-        } else if let Some(b) = bk {
-            p.plot(x, y, b);
+    let mut each = |s: raster::Step| {
+        let n = match s {
+            raster::Step::Pixel(x, y) => {
+                if k % 2 == 0 {
+                    p.plot(x, y, pen.px);
+                } else if let Some(b) = bk {
+                    p.plot(x, y, b);
+                }
+                1
+            }
+            raster::Step::Skip(n) => n % period,
+        };
+        let mut n = n;
+        while n > 0 {
+            let t = n.min(left);
+            left -= t;
+            n -= t;
+            if left == 0 {
+                k = (k + 1) % dashes.len();
+                left = dashes[k];
+            }
         }
-        left -= 1;
-        if left == 0 {
-            k = (k + 1) % dashes.len();
-            left = dashes[k];
-        }
-    });
+    };
+    for seg in &segs {
+        raster::line16(seg[0], seg[1], Some(clip), &mut each);
+    }
 }
+
+/// 2^27 pixels in 1/16 pixel: Windows draws no line (and no polygon) that
+/// long.
+const TOO_LONG: i64 = 1 << 31;
 
 // ------------------------------------------------------ the drawing ----
 
@@ -607,6 +661,14 @@ pub unsafe extern "system" fn PolyPolygon(hdc: usize, pts: *const (i32, i32), co
     if counts.iter().any(|&c| c < 2) {
         return 0;
     }
+    // Windows refuses a polygon 2^27 pixels wide or tall (measured).
+    let span = |f: fn(&(i32, i32)) -> i32| {
+        let (lo, hi) = all.iter().map(f).fold((i32::MAX, i32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+        i64::from(hi) - i64::from(lo)
+    };
+    if span(|p| p.0) * 16 >= TOO_LONG || span(|p| p.1) * 16 >= TOO_LONG {
+        return 0;
+    }
     shape(hdc, |dc, _pen| {
         let dev = to_dev(dc, &all);
         let mut lists = Vec::new();
@@ -616,59 +678,9 @@ pub unsafe extern "system" fn PolyPolygon(hdc: usize, pts: *const (i32, i32), co
             at += c as usize;
         }
         let l16: Vec<Vec<(i64, i64)>> = lists.iter().map(|l| l.iter().map(|&(x, y)| (i64::from(x) * 16, i64::from(y) * 16)).collect()).collect();
-        let fill = raster::polygons(&l16, crate::obj::mode_of(dc.a.fill));
+        let fill = raster::polygons_in(&l16, crate::obj::mode_of(dc.a.fill), Some(dc.eff.bounds()));
         (fill, lists, None)
     })
-}
-
-/// The pixels of the ellipse inside [l, r) x [t, b): those whose centres
-/// lie in the ellipse through the middles of the outer pixels.
-pub fn ellipse_region(rc: Rect) -> Rgn {
-    let (a2, b2) = (i64::from(rc.width() - 1), i64::from(rc.height() - 1));
-    if rc.is_empty() {
-        return Rgn::empty();
-    }
-    let (cx2, cy2) = (i64::from(rc.left + rc.right - 1), i64::from(rc.top + rc.bottom - 1));
-    if a2 == 0 || b2 == 0 {
-        return Rgn::rect(rc);
-    }
-    Rgn::from_rows(rc.top, rc.bottom, |y, spans| {
-        // (2x - cx2)^2 b2^2 + (2y - cy2)^2 a2^2 <= a2^2 b2^2
-        let dy = 2 * i64::from(y) - cy2;
-        let room = i128::from(a2 * a2) * i128::from(b2 * b2) - i128::from(dy * dy) * i128::from(a2 * a2);
-        if room < 0 {
-            return;
-        }
-        // largest u = |2x - cx2| with u^2 b2^2 <= room
-        let mut u = (isqrt(room) / i128::from(b2)) as i64;
-        while u > 0 && i128::from(u * u) * i128::from(b2 * b2) > room {
-            u -= 1;
-        }
-        while i128::from((u + 1) * (u + 1)) * i128::from(b2 * b2) <= room {
-            u += 1;
-        }
-        // 2x in [cx2 - u, cx2 + u]
-        let x0 = (cx2 - u + 1).div_euclid(2);
-        let x1 = (cx2 + u).div_euclid(2) + 1;
-        if x0 < x1 {
-            spans.push((x0 as i32, x1 as i32));
-        }
-    })
-}
-
-/// A rounded rectangle's pixels: corners are quarter ellipses of w x h.
-pub fn round_rect_region(rc: Rect, w: i32, h: i32) -> Rgn {
-    let w = w.abs().min(rc.width());
-    let h = h.abs().min(rc.height());
-    if w < 2 || h < 2 {
-        return Rgn::rect(rc);
-    }
-    let mut out = Rgn::rect(Rect::new(rc.left + w / 2, rc.top, rc.right - w / 2, rc.bottom));
-    out = Rgn::combine(&out, &Rgn::rect(Rect::new(rc.left, rc.top + h / 2, rc.right, rc.bottom - h / 2)), Op::Or);
-    for (x, y) in [(rc.left, rc.top), (rc.right - w, rc.top), (rc.left, rc.bottom - h), (rc.right - w, rc.bottom - h)] {
-        out = Rgn::combine(&out, &ellipse_region(Rect::new(x, y, x + w, y + h)), Op::Or);
-    }
-    out
 }
 
 /// The pixels of `r` with a 4-neighbour outside `r` (an outline `w` x `h`
@@ -683,27 +695,104 @@ fn edge_of(r: &Rgn, w: i32, h: i32) -> Rgn {
     Rgn::combine(r, &inner, Op::Diff)
 }
 
-fn curved(hdc: usize, l: i32, t: i32, r: i32, b: i32, make: impl Fn(Rect) -> Rgn) -> i32 {
-    shape(hdc, |dc, pen| {
-        let rc = figure_rect(dc, pen, l, t, r, b);
-        let all = make(rc);
-        if pen.null {
-            return (all, Vec::new(), None);
+/// Draws an ellipse or rounded rectangle made into lines by `make` (in
+/// 1/16 pixel; given whether a pen is selected, as Windows's box depends
+/// on it): the brush fills the polygon, then the pen draws its lines.
+fn curved(hdc: usize, make: impl Fn(&Dc, &PenInfo) -> Option<Vec<(i64, i64)>>) -> i32 {
+    draw(hdc, 0, |g, dc, p| {
+        let Some(p) = p else { return 1 };
+        let pen = pen_info(g, dc, &p.t);
+        let Some(pts) = make(dc, &pen) else { return 1 };
+        let brush = brush_ink(g, dc, &p.t, dc.brush, false);
+        if !matches!(brush, Ink::None) {
+            let fill = raster::polygons_in(&[&pts[..]], raster::FillMode::Winding, Some(dc.eff.bounds()));
+            p.fill(&fill, &brush);
         }
-        let w = pen.width.max(1);
-        let edge = edge_of(&all, w, w);
-        (Rgn::combine(&all, &edge, Op::Diff), Vec::new(), Some(edge))
+        let bk = bk_px(dc, &p.t);
+        stroke16(p, &pts, true, &pen, bk);
+        1
     })
+}
+
+/// The device corners of a figure (logical corners moved by the DC's
+/// origins); PS_INSIDEFRAME pens wider than a pixel shrink it so the pen
+/// lies inside.
+fn figure_corners(dc: &Dc, pen: &PenInfo, l: i32, t: i32, r: i32, b: i32) -> (i32, i32, i32, i32) {
+    let rc = figure_rect(dc, pen, l, t, r, b);
+    (rc.left, rc.top, rc.right, rc.bottom)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Ellipse(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
-    curved(hdc, l, t, r, b, ellipse_region)
+    curved(hdc, |dc, pen| {
+        let (l, t, r, b) = figure_corners(dc, pen, l, t, r, b);
+        curve::ellipse_lines(l, t, r, b, !pen.null)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn RoundRect(hdc: usize, l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> i32 {
-    curved(hdc, l, t, r, b, |rc| round_rect_region(rc, w, h))
+    curved(hdc, |dc, pen| {
+        let (l, t, r, b) = figure_corners(dc, pen, l, t, r, b);
+        curve::round_rect(l, t, r, b, w, h, !pen.null)
+    })
+}
+
+/// Bézier curves through `pts` (device coordinates; the first point, then
+/// three for each curve) made into lines, in 1/16 pixel.
+fn bezier_lines(pts: &[(i32, i32)]) -> Vec<(i64, i64)> {
+    let s = |p: (i32, i32)| (i64::from(p.0) * 16, i64::from(p.1) * 16);
+    let mut out = alloc::vec![s(pts[0])];
+    for c in pts[1..].chunks_exact(3) {
+        let last = *out.last().unwrap_or(&s(pts[0]));
+        curve::flatten([last, s(c[0]), s(c[1]), s(c[2])], &mut out);
+    }
+    out
+}
+
+/// # Safety
+/// `pts` holds `n` POINTs.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PolyBezier(hdc: usize, pts: *const (i32, i32), n: u32) -> i32 {
+    if n < 4 || n % 3 != 1 {
+        return 0;
+    }
+    // SAFETY: as documented.
+    let v = unsafe { points(pts, n as i32) };
+    draw(hdc, 0, |g, dc, p| {
+        if let Some(p) = p {
+            let pen = pen_info(g, dc, &p.t);
+            let bk = bk_px(dc, &p.t);
+            stroke16(p, &bezier_lines(&to_dev(dc, &v)), false, &pen, bk);
+        }
+        1
+    })
+}
+
+/// # Safety
+/// `pts` holds `n` POINTs.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn PolyBezierTo(hdc: usize, pts: *const (i32, i32), n: u32) -> i32 {
+    if n < 3 || n % 3 != 0 {
+        return 0;
+    }
+    // SAFETY: as documented.
+    let v = unsafe { points(pts, n as i32) };
+    let last = v[v.len() - 1];
+    let ok = draw(hdc, 0, |g, dc, p| {
+        if let Some(p) = p {
+            let pen = pen_info(g, dc, &p.t);
+            let bk = bk_px(dc, &p.t);
+            let mut all = alloc::vec![dc.a.pos];
+            all.extend_from_slice(&v);
+            stroke16(p, &bezier_lines(&to_dev(dc, &all)), false, &pen, bk);
+        }
+        1
+    });
+    if ok != 0 {
+        set_pos(hdc, last);
+    }
+    ok
 }
 
 // ---------------------------------------------------------- regions ----

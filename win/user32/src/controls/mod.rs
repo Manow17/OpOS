@@ -15,7 +15,11 @@
 //! and written in the caller's kind without a conversion layer.
 //!
 //! A control keeps its state in memory its window's extra bytes point to
-//! (allocated on WM_NCCREATE, freed on WM_NCDESTROY), talks to its parent
+//! (allocated on WM_NCCREATE, freed on WM_NCDESTROY), and user32 also
+//! keeps, for each such window, the state and its kind: a control is
+//! known by what its procedure made, not by its class name (a superclass
+//! of a scroll bar or combo box is one, measured), and what a program
+//! writes into the extra bytes is never taken for a state. It talks to its parent
 //! with WM_COMMAND notifications and WM_CTLCOLOR* in Windows's order, and
 //! draws itself through [`draw`]: the theme's shapes into a canvas, text
 //! with gdi32, then one copy to the window. How it looks differs from
@@ -216,16 +220,26 @@ pub fn entry_of(worker: Worker) -> usize {
 
 // -------------------------------------------------------------- state ----
 
-/// The state a control keeps (allocated on WM_NCCREATE).
-pub fn state<T>(h: usize) -> Option<&'static mut T> {
-    let p = crate::window::GetWindowLongPtrW(h, 0) as *mut T;
-    // SAFETY: the pointer `attach` stored, or 0; the control's state lives
-    // until WM_NCDESTROY, and only its own thread uses it.
-    (!p.is_null()).then(|| unsafe { &mut *p })
+/// The controls of this process: window, state, the state's kind.
+static STATES: crate::sys::Lock<alloc::collections::BTreeMap<usize, (usize, core::any::TypeId)>> =
+    crate::sys::Lock::new(alloc::collections::BTreeMap::new());
+
+/// The state a control keeps (allocated on WM_NCCREATE), if `h` is a
+/// control whose state is a `T`.
+pub fn state<T: 'static>(h: usize) -> Option<&'static mut T> {
+    let p = STATES.with(|m| m.get(&h).filter(|e| e.1 == core::any::TypeId::of::<T>()).map(|e| e.0))? as *mut T;
+    // SAFETY: the state `attach` made for this window with this type; it
+    // lives until WM_NCDESTROY, and only its own thread uses it.
+    Some(unsafe { &mut *p })
+}
+
+/// Whether `h` is a control whose state is a `T` (whatever its class).
+pub fn is<T: 'static>(h: usize) -> bool {
+    STATES.with(|m| m.get(&h).is_some_and(|e| e.1 == core::any::TypeId::of::<T>()))
 }
 
 /// Allocates a control's state and stores the pointer in its window.
-pub fn attach<T>(h: usize, v: T) -> bool {
+pub fn attach<T: 'static>(h: usize, v: T) -> bool {
     let p = Box::into_raw(Box::new(v));
     crate::window::SetWindowLongPtrW(h, 0, p as isize);
     if crate::window::GetWindowLongPtrW(h, 0) != p as usize {
@@ -233,17 +247,25 @@ pub fn attach<T>(h: usize, v: T) -> bool {
         drop(unsafe { Box::from_raw(p) });
         return false;
     }
+    let old = STATES.with(|m| m.insert(h, (p as usize, core::any::TypeId::of::<T>())));
+    debug_assert!(old.is_none());
     true
 }
 
 /// Frees a control's state (WM_NCDESTROY).
-pub fn detach<T>(h: usize) {
-    let p = crate::window::GetWindowLongPtrW(h, 0) as *mut T;
-    if !p.is_null() {
-        crate::window::SetWindowLongPtrW(h, 0, 0);
-        // SAFETY: the box `attach` made.
-        drop(unsafe { Box::from_raw(p) });
-    }
+pub fn detach<T: 'static>(h: usize) {
+    let Some(p) = STATES.with(|m| {
+        let e = m.get(&h).filter(|e| e.1 == core::any::TypeId::of::<T>()).map(|e| e.0);
+        if e.is_some() {
+            m.remove(&h);
+        }
+        e
+    }) else {
+        return;
+    };
+    crate::window::SetWindowLongPtrW(h, 0, 0);
+    // SAFETY: the box `attach` made.
+    drop(unsafe { Box::from_raw(p as *mut T) });
 }
 
 // --------------------------------------------------------- the parent ----

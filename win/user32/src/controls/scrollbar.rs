@@ -1010,11 +1010,10 @@ fn ctl_bar_of(h: usize) -> Option<Bar> {
     if is_scrollbar(h) { ctl(h).map(|s| s.bar) } else { None }
 }
 
+/// A scroll bar control, or a superclass of one (measured: Windows knows
+/// one by its procedure, not its class name).
 fn is_scrollbar(h: usize) -> bool {
-    let mut name = [0u16; 16];
-    // SAFETY: a buffer of 16 units.
-    let n = unsafe { crate::class::GetClassNameW(h, name.as_mut_ptr(), 16) };
-    n == 9 && eq_nocase(&name[..9], &"ScrollBar".encode_utf16().collect::<alloc::vec::Vec<u16>>())
+    super::is::<Ctl>(h)
 }
 
 #[unsafe(no_mangle)]

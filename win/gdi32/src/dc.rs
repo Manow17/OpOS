@@ -54,8 +54,12 @@ fn add_dc(g: &mut Gdi, dc: Dc) -> usize {
             s.selected += 1;
         }
     }
-    if let Some(b) = g.bitmap_mut(bitmap as usize) {
-        b.dc = h;
+    // The stock 1x1 bitmap is in every new memory DC at once: it is not
+    // recorded as being in one (measured: it goes back into any of them).
+    if bitmap != g.default_bitmap {
+        if let Some(b) = g.bitmap_mut(bitmap as usize) {
+            b.dc = h;
+        }
     }
     h as usize
 }
@@ -308,7 +312,9 @@ pub extern "system" fn SelectObject(hdc: usize, h: usize) -> usize {
                 }
                 let r = Rect::new(0, 0, b.bits.width, b.bits.height);
                 let old = dc.bitmap;
-                g.bitmap_mut(h).unwrap().dc = hdc as u32;
+                if h32 != g.default_bitmap {
+                    g.bitmap_mut(h).unwrap().dc = hdc as u32;
+                }
                 if old != h32 {
                     g.unbind_bitmap(old as usize);
                 }
@@ -779,7 +785,9 @@ pub extern "system" fn RestoreDC(hdc: usize, level: i32) -> i32 {
         }
         if new_bitmap != old_bitmap && g.bitmap(new_bitmap as usize).is_some_and(|b| b.dc == 0) {
             let r = bitmap_rect(g, new_bitmap);
-            g.bitmap_mut(new_bitmap as usize).unwrap().dc = hdc as u32;
+            if new_bitmap != g.default_bitmap {
+                g.bitmap_mut(new_bitmap as usize).unwrap().dc = hdc as u32;
+            }
             g.unbind_bitmap(old_bitmap as usize);
             let dc = g.dc_mut(hdc).unwrap();
             dc.bitmap = new_bitmap;

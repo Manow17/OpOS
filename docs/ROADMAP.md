@@ -954,7 +954,14 @@ fail the suite.
       does); GetDCEx without DCX_USESTYLE; the user32 and gdi32 findings
       the Phase 5 review left (STATUS.md, "Review of Phase 5"). *Exit:*
       `gdidraw` compares ellipses' pixels exactly; `apporbits` compares
-      every pixel; C programs for each finding, failing first.
+      every pixel; C programs for each finding, failing first. *Done:*
+      `gdidraw` (ellipses of every size to 40, large ones, round
+      rectangles, Béziers, huge shapes), `gdirgn`, `wndparentdc` and
+      `apporbits` (no mask) match Windows; the findings with `wndclass`,
+      `wsprint`, `ctlstatic`, `ctledit`, `ctlbounds`, `ctlsuper`,
+      `msgsetting`, `gdiblt`, `gdiobj` and `gdisurface`, each failing on
+      the base first; a forged WM_DESTROYCLIPBOARD frees on Windows too
+      (`clipbrd` records it).
     - *b. A light theme.* The compositor's frames, captions, glass and
       shadows, user32's controls, menus and dialogs, the shell and the
       apps in light colours; Settings chooses light or dark and keeps it

@@ -3,16 +3,54 @@
    area, children included, also when the parent has WS_CLIPCHILDREN or
    a DC of its own; the child's own WS_CLIPSIBLINGS or WS_CLIPCHILDREN
    turns that off. The standard controls' classes all have CS_PARENTDC.
-   Not printed, where OpOS differs: BeginPaint's clip for such a child
-   (Windows gives it the whole parent area, OpOS only the update region)
-   and GetDCEx without DCX_USESTYLE on a child with WS_CLIPSIBLINGS
-   (Windows leaves the siblings in, OpOS takes them out). */
+   BeginPaint in such a child clips to the update region, unless the
+   whole client area is invalid: then to the parent's whole client area
+   (both with and without the parent's WS_CLIPCHILDREN). GetDCEx without
+   DCX_USESTYLE takes nothing from the window's style: a child with
+   WS_CLIPSIBLINGS keeps its siblings. The DCs' areas are printed as the
+   rectangles of their system regions (GetRandomRgn), in client
+   coordinates. */
 // libs: user32 gdi32
 #include <windows.h>
 #include <stdio.h>
 #ifndef DCX_USESTYLE
 #define DCX_USESTYLE 0x00010000L
 #endif
+
+static void rects(const char *what, HWND h, HDC dc)
+{
+    HRGN g = CreateRectRgn(0, 0, 0, 0);
+    POINT o = {0, 0};
+    char buf[2048];
+    RGNDATA *d = (RGNDATA *)buf;
+    int n = GetRandomRgn(dc, g, SYSRGN);
+    ClientToScreen(h, &o);
+    OffsetRgn(g, -o.x, -o.y);
+    printf("  %s:", what);
+    if (n == 1 && GetRegionData(g, sizeof buf, d)) {
+        RECT *r = (RECT *)d->Buffer;
+        for (DWORD i = 0; i < d->rdh.nCount; i++)
+            printf(" (%ld,%ld)-(%ld,%ld)", r[i].left, r[i].top, r[i].right, r[i].bottom);
+    } else
+        printf(" GetRandomRgn %d", n);
+    printf("\n");
+    DeleteObject(g);
+}
+
+static LRESULT CALLBACK kid_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC d = BeginPaint(h, &ps);
+        printf("  WM_PAINT kid rcPaint %ld %ld %ld %ld\n", ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
+        rects("BeginPaint's area", h, d);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    if (m == WM_ERASEBKGND)
+        return 1;
+    return DefWindowProcA(h, m, w, l);
+}
 
 static LRESULT CALLBACK parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -66,6 +104,30 @@ static void one(const char *what, const char *parent_class, DWORD parent_style, 
     d = GetDC(sib);
     clip("GetDC(sibling)", d);
     ReleaseDC(sib, d);
+    d = GetDCEx(kid, NULL, DCX_CACHE);
+    rects("GetDCEx(kid, DCX_CACHE)'s area", kid, d);
+    ReleaseDC(kid, d);
+    d = GetDCEx(kid, NULL, DCX_CACHE | DCX_USESTYLE);
+    rects("GetDCEx(kid, DCX_CACHE | DCX_USESTYLE)'s area", kid, d);
+    ReleaseDC(kid, d);
+    printf("  the kid's whole client area invalid\n");
+    pump();
+    ValidateRect(w, NULL);
+    InvalidateRect(kid, NULL, TRUE);
+    UpdateWindow(kid);
+    printf("  part of it\n");
+    {
+        RECT r = {5, 4, 15, 12};
+        InvalidateRect(kid, &r, TRUE);
+        UpdateWindow(kid);
+    }
+    printf("  all of it as rectangles\n");
+    {
+        RECT r1 = {0, 0, 40, 15}, r2 = {0, 15, 40, 30};
+        InvalidateRect(kid, &r1, TRUE);
+        InvalidateRect(kid, &r2, TRUE);
+        UpdateWindow(kid);
+    }
     DestroyWindow(w);
     pump();
 }
@@ -81,7 +143,7 @@ int main(void)
     c.lpszClassName = "OwnParent";
     c.style = CS_OWNDC;
     RegisterClassA(&c);
-    c.lpfnWndProc = DefWindowProcA;
+    c.lpfnWndProc = kid_proc;
     c.lpszClassName = "Kid";
     c.style = CS_PARENTDC;
     RegisterClassA(&c);
@@ -94,7 +156,7 @@ int main(void)
     one("plain parent", "Parent", 0, 0, 1);
     one("parent WS_CLIPCHILDREN", "Parent", WS_CLIPCHILDREN, 0, 1);
     one("parent WS_CLIPCHILDREN, CS_OWNDC", "OwnParent", WS_CLIPCHILDREN, 0, 1);
-    one("kid WS_CLIPSIBLINGS", "Parent", 0, WS_CLIPSIBLINGS, 0);
+    one("kid WS_CLIPSIBLINGS", "Parent", 0, WS_CLIPSIBLINGS, 1);
     one("kid WS_CLIPCHILDREN", "Parent", WS_CLIPCHILDREN, WS_CLIPCHILDREN, 1);
     printf("done\n");
     return 0;

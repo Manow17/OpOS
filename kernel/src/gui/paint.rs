@@ -272,9 +272,13 @@ impl Wm {
             None => Rgn::rect(full),
         };
         let style = self.get(u64::from(h)).map_or(0, |w| w.style);
+        let whole = !full.is_empty() && a.count() == 1 && a.bounds() == full;
         let a2 = a.clone();
         self.paint_state(h, |w| {
             w.update = Rgn::combine(&w.update, &a2, Op::Or);
+            if whole {
+                w.paint |= abi::UPDATE_WHOLE;
+            }
             if flags & abi::RDW_ERASE != 0 && !a2.is_empty() {
                 w.paint |= abi::UPDATE_ERASE;
             }
@@ -317,6 +321,8 @@ impl Wm {
                 None => w.update = Rgn::empty(),
                 Some(r) => w.update = Rgn::combine(&w.update, r, Op::Diff),
             }
+            // Validating any part (or all) ends "the whole client area".
+            w.paint &= !abi::UPDATE_WHOLE;
             if w.update.is_empty() {
                 w.paint &= !abi::UPDATE_ERASE;
             }
@@ -384,7 +390,8 @@ impl Wm {
         if rgn.is_empty() {
             return rgn;
         }
-        let clip_children = flags & abi::DCX_CLIPCHILDREN != 0 || (w.style & WS_CLIPCHILDREN != 0 && flags & abi::DCX_KEEP_CHILDREN == 0);
+        let style = if flags & abi::DCX_NO_STYLE != 0 { 0 } else { w.style };
+        let clip_children = flags & abi::DCX_CLIPCHILDREN != 0 || (style & WS_CLIPCHILDREN != 0 && flags & abi::DCX_KEEP_CHILDREN == 0);
         if clip_children {
             for &c in &w.children {
                 if let Some(cw) = self.get(u64::from(c)) {
@@ -394,7 +401,7 @@ impl Wm {
                 }
             }
         }
-        let clip_siblings = flags & abi::DCX_CLIPSIBLINGS != 0 || (w.style & wm::WS_CLIPSIBLINGS != 0 && w.parent != DESKTOP);
+        let clip_siblings = flags & abi::DCX_CLIPSIBLINGS != 0 || (style & wm::WS_CLIPSIBLINGS != 0 && w.parent != DESKTOP);
         if clip_siblings && w.parent != DESKTOP {
             if let Some(sibs) = self.children(w.parent) {
                 for &s in sibs {

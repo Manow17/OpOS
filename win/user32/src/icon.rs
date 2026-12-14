@@ -176,8 +176,10 @@ fn decode_dib(b: &[u8], rows: i32) -> Option<(i32, i32, Vec<u32>, usize, bool)> 
         used = 1 << bpp;
     }
     let pal_at = hs + if compression == 3 { 12 } else { 0 };
-    let palette: Vec<u32> = (0..used).map(|i| u32_at(b, pal_at + i * 4) & 0xFF_FFFF).collect();
-    let bits_at = pal_at + if bpp <= 8 { used * 4 } else { 0 };
+    let palette: Vec<u32> = if bpp <= 8 { (0..used.min(256)).map(|i| u32_at(b, pal_at + i * 4) & 0xFF_FFFF).collect() } else { Vec::new() };
+    // A colour table comes before the bits at any depth (biClrUsed of a
+    // 16, 24 or 32-bit image: a table the pixels do not use).
+    let bits_at = pal_at.checked_add(used.checked_mul(4)?)?;
     let stride = ((w as usize * bpp as usize + 31) / 32) * 4;
     let top_down = i32_at(b, 8) < 0;
     let mut px = vec![0u32; (w * rows) as usize];
@@ -435,7 +437,8 @@ unsafe fn load_bitmap(module: usize, name: usize, flags: u32, ansi: bool) -> usi
     if used == 0 && bpp <= 8 {
         used = 1 << bpp;
     }
-    let bits_at = hs + if compression == 3 { 12 } else { 0 } + if bpp <= 8 { used * 4 } else { 0 };
+    // A colour table comes before the bits at any depth.
+    let bits_at = (hs + if compression == 3 { 12 } else { 0 }).saturating_add(used.saturating_mul(4));
     let Some(bits) = b.get(bits_at..) else { return 0 };
     // SAFETY: the resource's header and bits.
     unsafe {

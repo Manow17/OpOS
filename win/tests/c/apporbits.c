@@ -4,12 +4,10 @@
    its labels off, each saved as a BMP file (File, Save Frame) whose
    pixels are printed as hashes of bands of rows; everything GDI drew in
    them (fills, pixels, lines, a polygon with a hatched brush, a polyline,
-   masked blits, stretched blits) must be the same as on Windows. Text is
-   left out: OpOS draws its own fonts. So is the box of the sun, the
-   orbits and the planets, all ellipses: Windows draws an ellipse as
-   Bezier curves made into a polygon, OpOS from the ellipse's equation,
-   and their outlines differ by a pixel here and there (measured: the
-   rest of the frame is the same). Then the animation
+   the sun, the orbits and the planets, all ellipses, masked blits,
+   stretched blits) must be the same as on Windows, every pixel. Text is
+   left out: OpOS draws its own fonts (the frames are saved with the
+   labels off). Then the animation
    runs again until the program reports its frame rate (the figures vary
    and are not printed) and it is closed from its menu.
 
@@ -42,15 +40,8 @@ static void menu(HWND w, int id)
     PostMessageA(w, WM_COMMAND, MAKEWPARAM(id, 0), 0);
 }
 
-/* How far the ellipses reach from the centre of the orbits (orbits.c's
-   render: the outer orbit's radii and the largest planet). */
-#define REACH_X (222 + 15 + 1)
-#define REACH_Y (132 + 15 + 1)
-
 /* Prints file `name` (beside this program) as a BMP's size and the
-   hashes of its pixels, 16 rows at a time, top first, with the box of
-   the ellipses (around the centre of the orbits, cx and cy as orbits.c
-   has them) blacked out. */
+   hashes of its pixels, 16 rows at a time, top first. */
 static void print_bmp(App *a, const char *name)
 {
     char dir[MAX_PATH], suffix[32], path[MAX_PATH];
@@ -75,14 +66,6 @@ static void print_bmp(App *a, const char *name)
     SetFilePointer(f, fh.bfOffBits, NULL, FILE_BEGIN);
     ReadFile(f, px, stride * h, &got, NULL);
     CloseHandle(f);
-    {
-        int cx = w / 2, cy = h / 2 - 6, x0 = cx - REACH_X, x1 = cx + REACH_X, y0 = cy - REACH_Y, y1 = cy + REACH_Y, r;
-        x0 = x0 < 0 ? 0 : x0;
-        x1 = x1 > w ? w : x1;
-        printf("  (left out: x %d to %d, y %d to %d)\n", x0, x1 - 1, y0, y1 - 1);
-        for (r = y0 < 0 ? 0 : y0; r < y1 && r < h; r++)
-            memset(px + (size_t)(h - 1 - r) * stride + (size_t)x0 * 4, 0, (size_t)(x1 - x0) * 4);
-    }
     for (y = 0; y < h; y += 16) {
         unsigned hash = 2166136261u;
         int r, end = y + 16 < h ? y + 16 : h;

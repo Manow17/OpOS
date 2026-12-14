@@ -44,6 +44,9 @@ pub const DCX_INTERSECTRGN: u32 = 0x80;
 pub const DCX_EXCLUDEUPDATE: u32 = 0x100;
 pub const DCX_INTERSECTUPDATE: u32 = 0x200;
 pub const DCX_USESTYLE: u32 = 0x1_0000;
+/// user32's own DCs (frames, menus, moving pixels): the window's
+/// WS_CLIPCHILDREN and WS_CLIPSIBLINGS clip, CS_PARENTDC does not.
+pub const DCX_SYSTEM: u32 = 0x2000_0000;
 
 const RDW_UPDATENOW: u32 = 0x100;
 const RDW_ERASENOW: u32 = 0x200;
@@ -305,7 +308,8 @@ fn class_style(hwnd: usize) -> u32 {
 /// WS_CLIPCHILDREN) clips to the parent's visible area instead of the
 /// window's, children included even if the parent has WS_CLIPCHILDREN
 /// (win/tests/c/wndparentdc.c; the standard controls' classes all have
-/// CS_PARENTDC).
+/// CS_PARENTDC); without DCX_USESTYLE the window's own WS_CLIPCHILDREN
+/// and WS_CLIPSIBLINGS do not clip either.
 pub fn get_dc(hwnd: usize, clip: Option<&Rgn>, flags: u32) -> usize {
     if hwnd == 0 {
         // SAFETY: a plain call.
@@ -322,6 +326,9 @@ pub fn get_dc(hwnd: usize, clip: Option<&Rgn>, flags: u32) -> usize {
         return 0;
     }
     let mut kflags = flags & (DCX_WINDOW | DCX_CLIPCHILDREN | DCX_CLIPSIBLINGS);
+    if flags & (DCX_USESTYLE | DCX_SYSTEM) == 0 {
+        kflags |= abi::DCX_NO_STYLE;
+    }
     let mut parent_clip = flags & DCX_PARENTCLIP != 0;
     if flags & DCX_USESTYLE != 0 {
         if w.style & 0x0200_0000 != 0 {
@@ -479,7 +486,7 @@ pub extern "system" fn GetDCEx(hwnd: usize, rgn: usize, flags: u32) -> usize {
     }
     let takes = flags & (DCX_INTERSECTRGN | DCX_EXCLUDERGN) != 0 && rgn != 0;
     let clip = if takes { Some(region_of(rgn).unwrap_or_else(Rgn::empty)) } else { None };
-    let h = get_dc(hwnd, clip.as_ref(), flags);
+    let h = get_dc(hwnd, clip.as_ref(), flags & !DCX_SYSTEM);
     if h != 0 && takes {
         // The region is the system's now; it goes with the DC.
         DCS.with(|d| {
@@ -545,7 +552,9 @@ pub unsafe extern "system" fn BeginPaint(hwnd: usize, ps: *mut PaintStruct) -> u
     }
     let area = Rgn::from_rects(&rects);
     crate::caret::paint_begin(hwnd);
-    let hdc = dc_for(hwnd, &area);
+    // The whole client area invalid at once: the DC GetDC gives (a
+    // CS_PARENTDC child's covers its parent's client area).
+    let hdc = if flags & abi::UPDATE_WHOLE != 0 { get_dc(hwnd, None, DCX_USESTYLE) } else { dc_for(hwnd, &area) };
     let erase = if flags & abi::UPDATE_ERASE != 0 && hdc != 0 { send(hwnd, WM_ERASEBKGND, hdc, 0, false) == 0 } else { false };
     let b = if area.is_empty() { Rect::default() } else { bounds };
     // SAFETY: the caller's PAINTSTRUCT.
@@ -848,8 +857,8 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
     }
     let clip = if rgn > 1 { region_of(rgn) } else { None };
     let hdc = match &clip {
-        Some(r) => get_dc(hwnd, Some(r), DCX_WINDOW | DCX_CACHE | DCX_INTERSECTRGN),
-        None => get_dc(hwnd, None, DCX_WINDOW | DCX_CACHE),
+        Some(r) => get_dc(hwnd, Some(r), DCX_WINDOW | DCX_CACHE | DCX_INTERSECTRGN | DCX_SYSTEM),
+        None => get_dc(hwnd, None, DCX_WINDOW | DCX_CACHE | DCX_SYSTEM),
     };
     if hdc == 0 {
         return;
@@ -969,7 +978,7 @@ pub fn move_bits(hwnd: usize, from: [i32; 2]) {
     let Some(i) = query(hwnd) else { return };
     let top = window::top_level(hwnd);
     let Some(t) = query(top) else { return };
-    let hdc = get_dc(top, None, DCX_WINDOW | DCX_CACHE);
+    let hdc = get_dc(top, None, DCX_WINDOW | DCX_CACHE | DCX_SYSTEM);
     if hdc == 0 {
         return;
     }

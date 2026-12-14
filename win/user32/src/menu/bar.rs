@@ -354,7 +354,7 @@ pub fn redraw(hwnd: usize) {
     if bar_of(hwnd).is_none() || !window::visible(hwnd) {
         return;
     }
-    let hdc = crate::paint::get_dc(hwnd, None, crate::paint::DCX_WINDOW | crate::paint::DCX_CACHE);
+    let hdc = crate::paint::get_dc(hwnd, None, crate::paint::DCX_WINDOW | crate::paint::DCX_CACHE | crate::paint::DCX_SYSTEM);
     if hdc != 0 {
         paint(hwnd, hdc);
         crate::paint::release_dc(hwnd, hdc);
@@ -672,9 +672,8 @@ pub fn class_menu(hwnd: usize) -> usize {
         return 0;
     }
     let instance = crate::class::GetClassLongPtrW(hwnd, -16); // GCLP_HMODULE
-    // The name is as the class was registered: an A class's is ANSI.
-    let ansi = window::IsWindowUnicode(hwnd) == 0;
-    let m = load(instance, name, ansi);
+    // GetClassLongPtrW gives the name in wide text whatever the class.
+    let m = load(instance, name, false);
     if m != 0 {
         window::SetWindowLongPtrW(hwnd, opos_winabi::user::GWLP_MENU, m as isize);
         with(|t| {

@@ -4,7 +4,8 @@
    and their return values, and the sizes icon and bitmap controls take;
    and the resource functions behind them: LoadIcon, LoadImage,
    LoadBitmap, GetIconInfo, CopyImage, DestroyIcon, and the pixels
-   DrawIconEx and DrawIcon draw (the icon and bitmap are made by
+   DrawIconEx and DrawIcon draw (24-bit images with a colour table too;
+   the icon and bitmap are made by
    tools/gen_ctl_images.py). */
 // libs: user32 gdi32
 #include "helpers/ctllog.h"
@@ -164,6 +165,30 @@ int main(void)
     print_pixels(bits, 36, 36);
     free_dib(dc);
     DestroyIcon(s16);
+
+    printf("-- 24 bits with a colour table (biClrUsed)\n");
+    {
+        HICON ui = (HICON)LoadImageA(exe, "USEDICON", IMAGE_ICON, 16, 16, 0);
+        icon_info("LoadImage USEDICON", ui);
+        dc = dib_dc(20, 20, 0x00336699, &bits);
+        printf("DrawIconEx: %d\n", DrawIconEx(dc, 2, 2, ui, 16, 16, 0, NULL, DI_NORMAL));
+        print_pixels(bits, 20, 20);
+        free_dib(dc);
+        DestroyIcon(ui);
+        for (int k = 0; k < 2; k++) {
+            HBITMAP ub = k ? (HBITMAP)LoadImageA(exe, "USEDBMP", IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION) : LoadBitmapA(exe, "USEDBMP");
+            bitmap_info(k ? "LoadImage USEDBMP DIB section" : "LoadBitmap USEDBMP", ub);
+            dc = dib_dc(8, 6, 0, &bits);
+            HDC s2 = CreateCompatibleDC(NULL);
+            HGDIOBJ o2 = SelectObject(s2, ub);
+            BitBlt(dc, 0, 0, 8, 6, s2, 0, 0, SRCCOPY);
+            SelectObject(s2, o2);
+            DeleteDC(s2);
+            print_pixels(bits, 8, 6);
+            free_dib(dc);
+            DeleteObject(ub);
+        }
+    }
 
     printf("-- the bitmap's pixels\n");
     dc = dib_dc(24, 12, 0, &bits);

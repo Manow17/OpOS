@@ -128,6 +128,7 @@ unsafe extern "system" {
     pub fn PostQuitMessage(code: i32);
     pub fn PostMessageW(h: usize, m: u32, wp: usize, lp: isize) -> i32;
     pub fn SendMessageW(h: usize, m: u32, wp: usize, lp: isize) -> isize;
+    pub fn SendMessageTimeoutW(h: usize, m: u32, wp: usize, lp: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
     pub fn BeginPaint(h: usize, ps: *mut PaintStruct) -> usize;
     pub fn EndPaint(h: usize, ps: *const PaintStruct) -> i32;
     pub fn InvalidateRect(h: usize, r: *const [i32; 4], erase: i32) -> i32;

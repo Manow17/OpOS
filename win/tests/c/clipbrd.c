@@ -6,8 +6,9 @@
    their conversions in the clipboard locale's code pages, what
    GetClipboardData gives (the setter's own handle, or a fixed copy),
    delayed rendering (WM_RENDERFORMAT, WM_RENDERALLFORMATS when the owner
-   goes, the delayed formats it leaves behind), WM_DESTROYCLIPBOARD, the
-   handles the clipboard frees, the sequence number, format listeners,
+   goes, the delayed formats it leaves behind), WM_DESTROYCLIPBOARD (and
+   one another thread sends by itself, which frees nothing), the handles
+   the clipboard frees, the sequence number, format listeners,
    the viewer chain, and another process (this program started again as
    "clipbrd child") reading, emptying, promising and rendering.
 
@@ -362,6 +363,13 @@ static DWORD WINAPI other_thread(LPVOID p)
     return 0;
 }
 
+/* Sends the owner a WM_DESTROYCLIPBOARD of its own (no EmptyClipboard). */
+static DWORD WINAPI forge_thread(LPVOID p)
+{
+    SendMessageW((HWND)p, WM_DESTROYCLIPBOARD, 0, 0);
+    return 0;
+}
+
 /* -------------------------------------------------------------- main */
 
 int main(int argc, char **argv)
@@ -688,6 +696,25 @@ int main(int argc, char **argv)
     CloseClipboard();
     seq_expect("no owner", 4 + 1 + 3);
     updates_expect("no owner", 1);
+
+    printf("-- WM_DESTROYCLIPBOARD sent by another thread, not by EmptyClipboard\n");
+    fresh(w1);
+    {
+        HGLOBAL kept = mem_w(L"kept");
+        SetClipboardData(CF_UNICODETEXT, kept);
+        CloseClipboard();
+        HANDLE t = CreateThread(NULL, 0, forge_thread, w1, 0, NULL);
+        while (MsgWaitForMultipleObjects(1, &t, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+            pump();
+        CloseHandle(t);
+        SetLastError(0);
+        UINT kf = GlobalFlags(kept);
+        printf("the handle given: flags %#x (error %lu)\n", kf, GetLastError());
+        open_(NULL);
+        units("the text", GetClipboardData(CF_UNICODETEXT));
+        CloseClipboard();
+    }
+    reset();
 
     printf("-- enumerating\n");
     fresh(w1);
