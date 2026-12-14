@@ -29,6 +29,7 @@ mod power;
 mod probe;
 mod registry;
 mod proc;
+mod net;
 mod random;
 mod sched;
 mod serial;
@@ -204,6 +205,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     // Network devices, and the thread that drains them.
     drivers::virtio_net::init();
     drivers::e1000e::init();
+    net::init();
     drivers::net::start();
     // USB controllers start here; their devices are enumerated by the USB
     // thread while boot goes on.

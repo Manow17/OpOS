@@ -1,0 +1,13 @@
+[package]
+name = "opos-net"
+description = "The OpOS network stack's protocols (Ethernet, ARP, IPv4, ICMP, UDP, the DHCP client, loopback), written from the RFCs: no I/O of its own, tested on the host on simulated time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opos-crypto = { path = "../../crypto" }
+
+[lib]
+bench = false

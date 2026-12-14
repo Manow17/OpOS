@@ -1,0 +1,383 @@
+//! The kernel side of the network stack: `opos-net`'s [`Stack`] under one
+//! sleeping lock, fed by the `net` thread.
+//!
+//! * Each network device's interface (`drivers::net`) gets the stack as its
+//!   [`Sink`]: received frames go to [`Stack::receive`], link changes to
+//!   [`Stack::set_link`]. Frames the stack sends go straight into the
+//!   device's transmit ring ([`Devices`]); a full ring drops the frame, as
+//!   a busy wire would.
+//! * The `net` thread calls [`poll`] after draining the devices: the
+//!   stack's timers and the loopback interface's queue run, and the thread
+//!   sleeps until the stack's next deadline (or until a device or a caller
+//!   wakes it). With nothing to do and no deadline it does not run.
+//! * Each interface has a LUID, a GUID and its configuration in the
+//!   registry ([`config`]); the DHCP client's leases are written there.
+//! * [`UdpSocket`] and [`Pinger`] are the kernel's own sockets (the tests
+//!   and the shell's `ping`); programs get sockets in Phase 6 piece 5.
+//!
+//! Nothing that can wait for another process runs under the lock: events
+//! (leases for the registry, wake-ups of waiting sockets) are collected
+//! while it is held and handled after it is released.
+
+pub mod config;
+
+use crate::drivers::net::{self as dev, Interface, Link, RxInfo, Sink, TxError};
+use crate::sched::{Mutex, WaitQueue};
+use crate::sync::SpinLock;
+use crate::time;
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use opos_net::stack::{Datagram, EchoEvent, Error, Event, SocketId, Stack, Timing};
+use opos_net::{Driver, Ipv4};
+
+pub use config::Identity;
+
+struct Net {
+    stack: Stack,
+    devs: Vec<Arc<Interface>>,
+    /// Interfaces a test has taken over (the stack treats them as down).
+    paused: Vec<u32>,
+    ids: Vec<Identity>,
+}
+
+static NET: Mutex<Option<Net>> = Mutex::new(None);
+static READY: AtomicBool = AtomicBool::new(false);
+/// When the `net` thread means to wake up next (TSC; u64::MAX: never).
+static SLEEP_UNTIL: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Bumped when a socket may have become readable.
+static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
+static SOCKET_WAIT: WaitQueue = WaitQueue::new();
+/// The stack's events, numbered, for whoever waits on them.
+static EVENTS: SpinLock<VecDeque<(u64, Event)>> = SpinLock::new(VecDeque::new());
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static EVENT_WAIT: WaitQueue = WaitQueue::new();
+/// When each interface's link came up and when it got its lease (µs).
+static TIMES: SpinLock<Vec<(u32, u64, Option<u64>)>> = SpinLock::new(Vec::new());
+
+/// Frames out, into the devices' rings.
+struct Devices<'a>(&'a [Arc<Interface>]);
+
+impl Driver for Devices<'_> {
+    fn transmit(&mut self, iface: u32, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool {
+        let Some(i) = self.0.iter().find(|i| i.index == iface) else { return false };
+        match i.dev.transmit(len, fill) {
+            Ok(()) => true,
+            Err(TxError::Full) => i.dev.reclaim() > 0 && i.dev.transmit(len, fill).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+/// The stack as each interface's sink.
+struct StackSink;
+
+impl Sink for StackSink {
+    fn frame(&self, iface: &Interface, frame: &[u8], _info: RxInfo) {
+        with(|s, d, now| s.receive(now, d, iface.index, frame));
+    }
+
+    fn link(&self, iface: &Interface, link: Link) {
+        if link.up {
+            stamp(iface.index, true);
+        }
+        with(|s, d, now| s.set_link(now, d, iface.index, link.up));
+    }
+}
+
+fn stamp(index: u32, link_up: bool) {
+    let now = time::now_us();
+    let mut t = TIMES.lock();
+    match t.iter_mut().find(|e| e.0 == index) {
+        Some(e) if link_up => *e = (index, now, None),
+        Some(e) => e.2 = Some(now),
+        None => t.push((index, now, (!link_up).then_some(now))),
+    }
+}
+
+/// Microseconds from the link coming up (or the client starting) to the
+/// interface's last lease.
+pub fn lease_time_us(index: u32) -> Option<u64> {
+    TIMES.lock().iter().find(|e| e.0 == index).and_then(|e| e.2.map(|l| l.saturating_sub(e.1)))
+}
+
+/// Builds the stack: loopback, then an interface for each network device,
+/// with its identity and configuration from the registry.
+pub fn init() {
+    let mut seed = [0u8; 32];
+    crate::random::fill(&mut seed);
+    let mut stack = Stack::new(seed, Timing::default());
+    let devs = dev::interfaces();
+    let hostname = config::hostname();
+    let now = time::now_us();
+    let mut ids = alloc::vec![config::loopback()];
+    let mut starts = Vec::new();
+    for i in &devs {
+        let id = config::adapter(i.index, &i.name, i.dev.mac(), &i.dev.describe());
+        let up = i.dev.link().up;
+        stack.add_ethernet(i.index, i.dev.mac(), up);
+        let set = config::settings(&id.guid);
+        for (a, p) in &set.addresses {
+            let _ = stack.add_address(now, i.index, *a, *p, set.gateway);
+        }
+        starts.push((i.index, set.dhcp, set.last_lease));
+        kprintln!("  {} {}: LUID {:#x}, GUID {}, {}", i.index, i.name, id.luid, id.guid, if set.dhcp { "DHCP" } else { "static" });
+        ids.push(id);
+    }
+    {
+        let mut d = Devices(&devs);
+        for (index, dhcp, last) in starts {
+            if dhcp {
+                stamp(index, true);
+                stack.enable_dhcp(now, &mut d, index, hostname.as_bytes(), last);
+            }
+        }
+    }
+    let n = devs.len();
+    *NET.lock() = Some(Net { stack, devs: devs.clone(), paused: Vec::new(), ids });
+    for i in &devs {
+        i.set_sink(Some(Arc::new(StackSink)));
+    }
+    READY.store(true, Ordering::Release);
+    kok!("Network: IPv4 stack on {n} interface(s) and loopback (127.0.0.1), host name {hostname}");
+    dev::wake();
+}
+
+/// Runs `f` on the stack, under its lock, with the devices as its driver
+/// and the time; then handles what it left: events, sockets to wake, an
+/// earlier deadline for the `net` thread. None before [`init`].
+pub fn with<R>(f: impl FnOnce(&mut Stack, &mut dyn Driver, u64) -> R) -> Option<R> {
+    if !READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let mut events = Vec::new();
+    let (r, readable, next) = {
+        let mut g = NET.lock();
+        let net = g.as_mut()?;
+        let now = time::now_us();
+        let mut d = Devices(&net.devs);
+        let r = f(&mut net.stack, &mut d, now);
+        while let Some(e) = net.stack.take_event() {
+            let forgot = match &e {
+                Event::Unbound { iface, .. } | Event::Declined { iface, .. } => net.stack.interface(*iface).and_then(|i| i.dhcp.as_ref()).is_some_and(|c| c.last_addr.is_none()),
+                _ => false,
+            };
+            let guid = match &e {
+                Event::Leased { iface, .. } | Event::Unbound { iface, .. } | Event::Declined { iface, .. } | Event::Conflict { iface, .. } | Event::AddressReady { iface, .. } => {
+                    net.ids.iter().find(|i| i.index == *iface).map(|i| i.guid.clone()).unwrap_or_default()
+                }
+            };
+            events.push((e, guid, forgot, now));
+        }
+        (r, net.stack.take_readable(), net.stack.next_deadline())
+    };
+    if readable {
+        SOCKET_SEQ.fetch_add(1, Ordering::AcqRel);
+        SOCKET_WAIT.wake_all();
+    }
+    if let Some(n) = next {
+        if time::us_to_ticks(n) < SLEEP_UNTIL.load(Ordering::Acquire) {
+            dev::wake();
+        }
+    }
+    for (e, guid, forgot, now) in events {
+        handle_event(&e, &guid, forgot, now);
+        let seq = EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut log = EVENTS.lock();
+        if log.len() >= 256 {
+            log.pop_front();
+        }
+        log.push_back((seq, e));
+        drop(log);
+        EVENT_WAIT.wake_all();
+    }
+    Some(r)
+}
+
+fn name_of(index: u32) -> String {
+    dev::interfaces().into_iter().find(|i| i.index == index).map_or_else(|| alloc::format!("interface {index}"), |i| i.name.clone())
+}
+
+/// Logs an event and keeps leases in the registry (outside the lock).
+fn handle_event(e: &Event, guid: &str, forgot: bool, now: u64) {
+    match e {
+        Event::Leased { iface, lease, renewed } => {
+            if !renewed {
+                stamp(*iface, false);
+                let gw = lease.gateway().map(|g| alloc::format!(", gateway {g}")).unwrap_or_default();
+                kprintln!("Network: {}: {}/{} from {} for {} s{gw}", name_of(*iface), lease.addr, lease.prefix, lease.server, lease.lease_s);
+            }
+            config::store_lease(guid, lease, now);
+        }
+        Event::Unbound { iface, addr } => {
+            kprintln!("Network: {}: address {addr} gone", name_of(*iface));
+            if forgot {
+                config::clear_lease(guid);
+            }
+        }
+        Event::Declined { iface, addr } => {
+            kwarn!("Network: {}: {addr} is in use by another host; declined", name_of(*iface));
+            config::clear_lease(guid);
+        }
+        Event::Conflict { iface, addr, mac, defended } => {
+            kwarn!("Network: {}: {} also claims {addr}{}", name_of(*iface), dev::mac_string(mac), if *defended { " (defended)" } else { "" });
+        }
+        Event::AddressReady { iface, addr } => kprintln!("Network: {}: {addr} ready", name_of(*iface)),
+    }
+}
+
+/// The `net` thread's call after draining the devices: runs the stack's
+/// timers and loopback queue; returns when it wants to run again (TSC).
+pub fn poll() -> Option<u64> {
+    let next = with(|s, d, now| {
+        s.poll(now, d);
+        s.next_deadline()
+    })
+    .flatten();
+    let tsc = next.map(time::us_to_ticks);
+    SLEEP_UNTIL.store(tsc.unwrap_or(u64::MAX), Ordering::Release);
+    tsc
+}
+
+/// Takes an interface away from the stack for a test that drives its
+/// device directly (the stack treats it as down: no address, no DHCP,
+/// nothing sent).
+pub fn pause(index: u32) {
+    with(|s, d, now| s.set_link(now, d, index, false));
+    if let Some(n) = NET.lock().as_mut() {
+        if !n.paused.contains(&index) {
+            n.paused.push(index);
+        }
+    }
+}
+
+/// Gives the interface back to the stack (its sink, and its link as it
+/// is now).
+pub fn resume(index: u32) {
+    let Some(iface) = dev::interfaces().into_iter().find(|i| i.index == index) else { return };
+    if let Some(n) = NET.lock().as_mut() {
+        n.paused.retain(|&p| p != index);
+    }
+    iface.set_sink(Some(Arc::new(StackSink)));
+    let up = iface.dev.link().up;
+    if up {
+        stamp(index, true);
+    }
+    with(|s, d, now| s.set_link(now, d, index, up));
+}
+
+pub fn identities() -> Vec<Identity> {
+    NET.lock().as_ref().map(|n| n.ids.clone()).unwrap_or_default()
+}
+
+/// The interface's first usable address and its prefix.
+pub fn address(index: u32) -> Option<(Ipv4, u8)> {
+    with(|s, _, _| s.interface(index).and_then(|i| i.addrs.iter().find(|a| a.usable()).map(|a| (a.ip, a.prefix)))).flatten()
+}
+
+// ------------------------------------------------------------- events ----
+
+/// The number of the last event so far.
+pub fn event_seq() -> u64 {
+    EVENT_SEQ.load(Ordering::Acquire)
+}
+
+/// Waits up to `timeout_ms` for an event after number `after` that
+/// `pick` accepts.
+pub fn wait_event(after: u64, timeout_ms: u64, pick: impl Fn(&Event) -> bool) -> Option<Event> {
+    let deadline = crate::arch::cpu::rdtsc().saturating_add(time::us_to_ticks(timeout_ms * 1000));
+    let find = || EVENTS.lock().iter().find(|(n, e)| *n > after && pick(e)).map(|(_, e)| e.clone());
+    let mut found = None;
+    EVENT_WAIT.wait_timeout(
+        || {
+            found = find();
+            found.is_some()
+        },
+        Some(deadline),
+        || false,
+    );
+    found
+}
+
+// ------------------------------------------------------------ sockets ----
+
+fn wait_socket(seen: u64, deadline: u64) -> bool {
+    SOCKET_WAIT.wait_timeout(|| SOCKET_SEQ.load(Ordering::Acquire) != seen, Some(deadline), || false) == crate::sched::WaitResult::Satisfied
+}
+
+/// A UDP socket inside the kernel.
+pub struct UdpSocket(SocketId);
+
+impl UdpSocket {
+    pub fn open() -> Result<UdpSocket, Error> {
+        with(|s, _, _| s.udp_open()).unwrap_or(Err(Error::NoBuffers)).map(UdpSocket)
+    }
+
+    pub fn bind(&self, addr: Ipv4, port: u16) -> Result<(Ipv4, u16), Error> {
+        with(|s, _, _| s.udp_bind(self.0, addr, port)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    pub fn send_to(&self, addr: Ipv4, port: u16, data: &[u8]) -> Result<usize, Error> {
+        with(|s, d, now| s.udp_send_to(now, d, self.0, addr, port, data)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// The next datagram (or the error an ICMP message left), waiting up
+    /// to `timeout_ms`.
+    pub fn recv(&self, timeout_ms: u64) -> Result<Datagram, Error> {
+        let deadline = crate::arch::cpu::rdtsc().saturating_add(time::us_to_ticks(timeout_ms * 1000));
+        loop {
+            let seen = SOCKET_SEQ.load(Ordering::Acquire);
+            match with(|s, _, _| s.udp_recv(self.0)).unwrap_or(Err(Error::BadSocket)) {
+                Err(Error::WouldBlock) => {
+                    if !wait_socket(seen, deadline) && crate::arch::cpu::rdtsc() >= deadline {
+                        return Err(Error::WouldBlock);
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(&mut self) {
+        with(|s, _, _| s.close(self.0));
+    }
+}
+
+/// An echo socket (the shell's `ping`, the tests).
+pub struct Pinger(SocketId);
+
+impl Pinger {
+    pub fn open() -> Result<Pinger, Error> {
+        with(|s, _, _| s.echo_open()).unwrap_or(Err(Error::NoBuffers)).map(Pinger)
+    }
+
+    pub fn send(&self, dst: Ipv4, seq: u16, data: &[u8], df: bool) -> Result<(), Error> {
+        with(|s, d, now| s.echo_send(now, d, self.0, dst, seq, data, df)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// The next reply or error, waiting up to `timeout_ms`.
+    pub fn recv(&self, timeout_ms: u64) -> Option<EchoEvent> {
+        let deadline = crate::arch::cpu::rdtsc().saturating_add(time::us_to_ticks(timeout_ms * 1000));
+        loop {
+            let seen = SOCKET_SEQ.load(Ordering::Acquire);
+            match with(|s, _, _| s.echo_recv(self.0))? {
+                Ok(e) => return Some(e),
+                Err(_) => {
+                    if !wait_socket(seen, deadline) && crate::arch::cpu::rdtsc() >= deadline {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Pinger {
+    fn drop(&mut self) {
+        with(|s, _, _| s.close(self.0));
+    }
+}

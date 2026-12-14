@@ -3518,9 +3518,12 @@ This section is the design the pieces of Phase 6 follow (their order is in
 [ROADMAP.md](ROADMAP.md#phase-6-networking)). It was written as a plan;
 each piece marks what it built, as Phase 5's did. Piece 1 built the
 network devices' interface, virtio-net, the `net` thread, the kernel's
-random numbers and the harness's frame-level peer; piece 9 the e1000e,
-checksum offload and the receive filter in the interface, and a peer for
-each device model (marked below).
+random numbers and the harness's frame-level peer; piece 2 the stack's
+crate `opos-net` with IPv4, ARP, ICMP, UDP, the DHCP client and loopback,
+its kernel side, the interfaces' identities and configuration in the
+registry, and the network step with slirp; piece 9 the e1000e, checksum
+offload and the receive filter in the interface, and a peer for each
+device model (marked below).
 
 ### Where the stack runs
 
@@ -3812,7 +3815,7 @@ virtio-net's.
   interface queues whole frames (owned copies) for the `net` thread, so
   a send on loopback never re-enters the stack from inside itself.
 
-### The network thread, locking and timers (piece 1 built the thread)
+### The network thread, locking and timers (piece 1 built the thread, piece 2 the lock and the timers)
 
 * **One stack, one lock, one thread** (for Phase 6). The whole of
   `opos-net`'s state is one object behind a sleeping mutex. The `net`
@@ -3848,10 +3851,31 @@ virtio-net's.
   frames into the interface's `Sink` (the stack from piece 2; a test's
   while it runs; with none the frame is counted as unclaimed), reclaims
   transmissions, reports link changes, and goes round again while any
-  device had a full budget or `rearm` found more. There is no stack, lock
-  or timer heap yet.
+  device had a full budget or `rearm` found more.
+* **Piece 2** put the stack behind the lock: `kernel/src/net/mod.rs`
+  keeps `opos-net`'s `Stack` and the interfaces in one `sched::Mutex`.
+  Each device's interface has the stack as its `Sink` (a received frame
+  takes the lock once; a link change goes to `Stack::set_link`); frames
+  the stack sends are written straight into the device's transmit slot
+  under the lock (`Devices`, the stack's `Driver`: a full ring is
+  reclaimed once, then the frame is dropped and counted). After draining
+  the devices the thread calls `net::poll`: the timers that are due and
+  up to 64 loopback datagrams run, and the thread sleeps until the
+  stack's next deadline (`WaitQueue::wait_timeout`) or until a device or
+  a caller wakes it; a call that makes an earlier deadline than the one
+  the thread sleeps for wakes it. With nothing to do and no deadline it
+  sleeps without a timer. `net::with` is the one way in: it runs a
+  closure on the stack and then, with the lock released, writes leases to
+  the registry, logs, wakes waiting sockets (one wait queue and a
+  sequence number for the kernel's own sockets) and records events for
+  whoever waits on them (`net::wait_event`). The timer heap is
+  `opos_net::timer`: one deadline per owner (an interface's neighbour
+  cache, its addresses, its DHCP client, reassembly), lazy removal, and
+  the heap rebuilt if stale entries ever outnumber live ones eightfold.
+  The tests of piece 1, which drive a device directly, take the
+  interface away from the stack while they run (`net::pause`, `resume`).
 
-### Interfaces, addresses and configuration
+### Interfaces, addresses and configuration (piece 2 built)
 
 Each device is an interface with an index (the loopback interface is 1,
 as on Windows), a LUID, a GUID (made the first time a MAC address is seen
@@ -3872,7 +3896,41 @@ neighbours, sockets and counters (piece 1: the interfaces, their devices,
 links and counters); `ping` sends echoes. Programs get the
 same through iphlpapi (piece 11).
 
-### Protocols
+**What piece 2 built** (`kernel/src/net/config.rs`). An adapter is found
+by its MAC address under the network class,
+`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\NNNN`,
+whose values are Windows's (`NetCfgInstanceId`, the GUID, upper-case
+and random, version 4, from the kernel's generator; `NetLuidIndex`;
+`*IfType` 6; `DriverDesc`) and OpOS's own `OpOSMacAddress` (how the key
+is found again; Windows finds its adapters by their device instance).
+The first time a MAC is seen the key is made, with the connection's
+name under `Control\Network\{4D36E972-...}\{GUID}\Connection\Name`.
+The LUID is the interface type in bits 48-63 and the index in bits
+24-47, as NET_LUID packs them; Ethernet indices start at 32768 (the build
+PC's `netsh interface ipv4 show interface` shows "ethernet_32768"), the
+loopback interface is type 24, index 0. The interface's key under
+`Tcpip\Parameters\Interfaces\{GUID}` is made with `EnableDHCP` 1 when
+missing; `IPAddress`, `SubnetMask` and `DefaultGateway` (REG_MULTI_SZ)
+configure it by hand when `EnableDHCP` is 0, and `DhcpIPAddress` is read
+back at boot for INIT-REBOOT. A lease is written as Windows writes it
+(`DhcpIPAddress`, `DhcpSubnetMask`, `DhcpSubnetMaskOpt`, `DhcpServer`,
+`DhcpDefaultGateway`, `DhcpNameServer` space-separated, `DhcpDomain`,
+`Lease`, and `LeaseObtainedTime`, `T1`, `T2`, `LeaseTerminatesTime` in
+seconds since 1970); a lease that ends (expiry, NAK, DECLINE) leaves
+`DhcpIPAddress` "0.0.0.0", as Windows does, while one lost to a down
+link is kept. The host name is `Tcpip\Parameters\Hostname`, written
+as "OPOS" (with `NV Hostname`) when there is none. The kernel prints
+each interface's LUID and GUID at boot.
+
+Addresses have an origin (loopback, by hand, DHCP) and a state: tentative
+while they are probed, preferred, or duplicate when another host has
+them. Routes have an origin too, and connected routes go with the
+address that made them; a route through a gateway goes when no address
+is left on the gateway's subnet. Windows's "weak host" receive is off
+(netsh says so on the build PC): a datagram is taken only on the
+interface whose address it is for.
+
+### Protocols (piece 2 built IPv4, ARP, ICMP, UDP and the DHCP client)
 
 Written from the RFCs named in the roadmap's pieces; the values Windows
 uses where an RFC leaves a choice were read from the build PC
@@ -3926,6 +3984,102 @@ or are measured with probes in the pieces:
 * **Multicast** is joined only for what the stack itself needs (all-nodes,
   solicited-node groups, with MLDv2 reports). IP_ADD_MEMBERSHIP and IGMP
   for programs are left for later.
+
+**What piece 2 built** (`net/stack`, `opos-net`; `wire.rs` the formats,
+`arp.rs`, `frag.rs`, `dhcp.rs`, `timer.rs`, `stack.rs`):
+
+* **Ethernet:** frames for our MAC or broadcast, EtherTypes 0x0800 and
+  0x0806; frames from our own MAC are dropped (a reflection).
+* **ARP:** requests for an address are sent three times a second apart
+  (`netsh`: retransmission 1000 ms); then the held packets (three per
+  address, the oldest dropped first; 64 in all) are dropped, and an echo
+  request among them tells its echo socket "host unreachable" from this
+  host, as Windows's ping prints it. An answer keeps an entry reachable
+  for a random time between 15 and 45 s (Windows's base reachable time
+  30 s), then stale: still used, and the first use sends a unicast
+  request; three unanswered and it goes. The merge rule of RFC 826
+  updates an entry for any sender, but only a request for one of our
+  addresses makes one; announcements (sender and target the same) and
+  packets that claim our own addresses make none and are not answered.
+  512 entries per interface, stale ones evicted first. Packets waiting
+  for an address are kept whole and fragmented when they go.
+* **Address conflicts (RFC 5227):** a new address is tentative: three
+  probes a second apart (Windows's "DAD transmits 3" and its
+  retransmission time; RFC 5227's random waits are not used), used one
+  second after the last, then announced twice two seconds apart. A
+  probe or claim from another host while it is tentative makes a DHCP
+  address declined and a static one a duplicate (never used). An address
+  in use is defended with one announcement at most every ten seconds and
+  never given up (RFC 5227's third choice); each claim is an event and a
+  warning on the console.
+* **IPv4:** every header field checked (version, header length, total
+  length against what came, which may be followed by link padding, the
+  checksum, the reserved flag, a fragment ending past 65,535 bytes,
+  options walked within the header); a malformed option draws a
+  parameter problem pointing at it; loose and strict source routes are
+  dropped (Windows's "dontforward" would deliver them; the design keeps
+  them out). Martian sources on a wire (0/8, 127/8, multicast, broadcast,
+  reserved, our subnet's broadcast) are dropped. TTL 128, identifiers
+  from a counter with a random start, DF clear unless asked for. Routes
+  by longest prefix, then metric, then interface index; our own
+  addresses and 127/8 go through the loopback interface; the limited
+  broadcast goes out of the source address's interface. Fragments of
+  the largest multiple of eight that fits the MTU.
+* **Reassembly** within the limits of "Hostile packets": fragments kept
+  sorted, an exact copy ignored, any other overlap or two different ends
+  drop the datagram and the fragments that follow it until its time is
+  up; after 60 s a datagram whose first fragment came draws ICMP time
+  exceeded (code 1).
+* **ICMP:** echo answered from the address it was sent to (not when sent
+  to a broadcast address, as Windows); destination unreachable (protocol,
+  port), time exceeded and parameter problem sent, never about an ICMP
+  error, a broadcast (IP or link), a fragment after the first or a source
+  that is not one host's, quoting up to 548 bytes of the datagram, from
+  a bucket of ten per interface refilled one per 100 ms. Errors received
+  are passed to the socket they quote (the quote's source must be ours
+  and its ports or echo identifier a socket's): a UDP socket reports
+  port unreachable once as "connection reset" (Windows's WSAECONNRESET
+  on UDP) and other errors as unreachable; an echo socket hears them
+  with the sequence number. Redirects, timestamps and address masks are
+  not acted on.
+* **UDP:** checksums checked (zero accepted) and always sent; a datagram
+  whose UDP length is shorter than its IP payload ends where the UDP
+  length says. A datagram goes to the most specific socket: connected,
+  then bound to the address, then bound to 0.0.0.0; broadcasts reach
+  sockets bound to 0.0.0.0. Each socket queues 64 KiB of data; more is
+  dropped and counted. Ephemeral ports are drawn at random from
+  49152-65535 (RFC 6056's first algorithm). Sending to a broadcast
+  address needs the broadcast option. Sockets are slots with a
+  generation, so a closed socket's handle never reaches a new one.
+* **The loopback interface** (index 1, 127.0.0.1/8, "Loopback
+  Pseudo-Interface 1") carries whole datagrams of up to 65,535 bytes
+  (its MTU; Windows's is larger still) in a queue of 1,024 datagrams or
+  8 MiB that the `net` thread empties: a send never re-enters the stack.
+* **The DHCP client** (`dhcp.rs`, a state machine that returns actions
+  for the stack): DISCOVER with the broadcast flag, the client identifier
+  (type 1 and the MAC), the host name and the parameter list (mask,
+  router, DNS, domain), padded to BOOTP's 300 bytes; retransmitted after
+  4, 8, 16, 32 and 64 s, each ±1 s at random (RFC 2131 4.1), with one
+  transaction id per exchange; the first valid offer is requested; the
+  ACK's address is probed (above), then bound, or declined (DECLINE with
+  the address and the server, ten seconds before DISCOVER again).
+  RENEWING at T1 unicast to the server, REBINDING at T2 broadcast, the
+  next request at half the time left and at least 60 s apart (RFC 2131
+  4.4.5); the lease counts from the REQUEST that obtained it; at expiry
+  the address goes and the client starts again from DISCOVER. A NAK
+  takes the address away at once. A link that goes down takes the
+  address away but keeps it for INIT-REBOOT when the link comes back
+  (REQUEST with the address, no server identifier, two tries, then
+  DISCOVER). Replies count only with our transaction id and hardware
+  address, a usable address and (for offers) a server identifier; a
+  reply sent to the address being offered (not yet ours) is taken
+  while the client is acquiring. Lease times are put in order (T1 < T2 <
+  lease, else 0.5 and 0.875 of it); a missing mask is the address's
+  class's, a mask that is not contiguous drops the reply.
+* **Sockets inside the kernel** (`net::UdpSocket`, `net::Pinger`): bind,
+  send, receive with a timeout; echo sockets with an identifier no other
+  has. They serve the tests and the shell's `ping`, which prints what
+  Windows's ping prints. Programs get sockets in piece 5.
 
 ### Sockets: AFD endpoints
 
@@ -4096,7 +4250,7 @@ RNG provider handle or the RNG pseudo-handle, and
 `BCryptOpen`/`CloseAlgorithmProvider`, their errors as measured on
 Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
 
-### Testing the network (piece 1 built the peer and named every run's devices)
+### Testing the network (piece 1 built the peer and named every run's devices, piece 2 the network step)
 
 * **Host tests** (`cargo xtask test`'s host step): `opos-net`, `opos-dns`,
   `opos-http`, `opos-crypto` and `opos-pkg`. Scripted exchanges are
@@ -4173,6 +4327,39 @@ Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
   RFC 791, 768 and 1071 apart from the kernel's) before sending it back,
   its verdict listing `ok`, `bad-ip`, `bad-l4` for each. The shell step's
   machine keeps one virtio-net.
+* **What piece 2 built.** `opos-net`'s host tests (60): every IPv4,
+  ARP, UDP and DHCP rule with packets written out by the tests' own
+  encoders; fragments in all 24 orders of four, overlaps, limits and the
+  60-second timeout with its ICMP error; ARP resolution, holding,
+  retries, ageing and poisoning attempts; probes, announcements, defence
+  and duplicates; ICMP errors sent, rate-limited and matched; UDP
+  delivery, buffers, ports, broadcasts and loopback; the DHCP client on
+  simulated time against a server written in the tests (the exchange
+  field by field, back-off, renewal at T1, rebinding at T2, expiry, NAK,
+  DECLINE after a conflict, INIT-REBOOT, replies that are not ours); two
+  stacks on a link that loses 5% of frames, duplicates 3% and reorders
+  and delays them, on 200 seeds, every datagram that arrives one that
+  was sent; and a million mutated or truncated packets of each of ARP,
+  IPv4/ICMP, UDP, fragments and DHCP (release builds; checksums put right
+  after seven mutations in eight) through a whole stack, its tables and
+  buffers checked against their limits as it goes. The peer gained its
+  own encoders above Ethernet (`ip.rs`: checksum, ARP, IPv4 with
+  fragments and reassembly, ICMP, UDP, a DHCP server) and scripts
+  (`scripts.rs`: `dhcp lease|renew|rebind|silent|nak|reboot|conflict`,
+  `arp-ask`, `arp-unsolicited`, `ping-guest`, `serve`, `udp-closed`,
+  `proto-unknown`, `icmp-burst`, `frags`); it is 192.0.2.1 on
+  192.0.2.0/24 (TEST-NET-1) and answers ARP for its address in all of
+  them. `xtask/src/netsvc.rs` has the UDP echo service. The **network
+  step** is its own QEMU run (`opos.netstep`, after the kernel
+  self-tests): the device on the peer's link (`opos-net0`, MAC
+  52:54:00:12:34:56) and one on slirp (`-netdev user`, `opos-net1`, MAC
+  52:54:00:12:34:57, link 1 as piece 9 numbers them), the echo service's
+  port in `opos.udpecho`; it runs only the stack's twelve tests
+  (`NET_TESTS`). It runs twice (`NET_RUNS` in `xtask/src/main.rs`):
+  virtio-net on the peer's link and e1000e on slirp, then the other way
+  round, so each model meets both peers. The tests of pieces 1 and 9
+  stay on the self-tests' machine; each `Wire` they drive keeps the stack
+  off its interface while it lives.
 * **Winsock against Windows.** The C programs (`win/tests/c/sock*.c`,
   `wsa*.c`, `dns*.c`, `iphlp*.c`) run as the earlier ones do, on the
   Windows host and in OpOS, and must print the same bytes. Most talk to

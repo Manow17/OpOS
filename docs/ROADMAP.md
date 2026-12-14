@@ -722,7 +722,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 10d and 10e done)
+## Phase 6: networking (in progress: pieces 1, 2, 9, 10d and 10e done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -790,7 +790,7 @@ fail the suite.
    a header and buffers the device does not hold, and 500 round trips
    through the peer's echo (OPOS-METRIC `net_frame_rtt`). Details in
    [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
-2. **IPv4, ARP, ICMP, UDP, DHCP and loopback.** The stack's crate
+2. **IPv4, ARP, ICMP, UDP, DHCP and loopback.** *Done.* The stack's crate
    `opos-net` (`net/stack`, no_std with alloc, `#![forbid(unsafe_code)]`)
    and its kernel side (`kernel/src/net/`): Ethernet II; ARP (RFC 826) with
    a bounded cache, a few packets held per address being resolved,
@@ -815,6 +815,30 @@ fail the suite.
    10.0.2.15, UDP to the harness's echo service on the host through
    10.0.2.2); OPOS-METRIC `net_ping` and `net_udp_rr` (round trips),
    `net_dhcp` (link up to lease).
+   *Built as planned, with these differences:* the network step
+   (`cargo xtask nettest`, also run by `cargo xtask test`) is a machine of
+   its own with two devices, one on the peer and one on slirp, and a UDP
+   echo service of the harness on 127.0.0.1; it runs twice, virtio-net on
+   the peer and the e1000e on slirp, then the other way round. The tests
+   of pieces 1 and 9 stay on the self-tests' machine and keep the stack
+   off the devices they drive. Each
+   interface also gets its LUID, GUID and registry keys (piece 1 left
+   them): Windows's values and places, OpOS's own `OpOSMacAddress` to find
+   the adapter's key again. Conflict detection uses Windows's values
+   (three probes a second apart, the address used a second after the
+   last) rather than RFC 5227's random waits, and an address in use is
+   defended without ever being given up. Datagrams with the reserved flag
+   or a source route are dropped (Windows would deliver a source-routed
+   one). ICMP errors: a bucket of ten, one more each 100 ms (Windows's
+   figure is not visible). Redirects are ignored. The DHCP client sends
+   no RELEASE or INFORM, counts a lease from the REQUEST that got it, and
+   gives up INIT-REBOOT after two tries. The socket buffers' memory is
+   the stack's own bounded limits, not yet charged to processes (piece
+   5). Also tested: the shell's `ping` (Windows's output), a lease's
+   values in the registry, an offered address another host answers for
+   (declined), INIT-REBOOT after the link goes down and up, two stacks on
+   a lossy simulated link, and the loopback interface without a device.
+   Details in [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
 3. **TCP: connections and reliable transfer.** RFC 9293's state machine
    (simultaneous open and close, TIME_WAIT, the rules for RST),
    sequence checks with RFC 5961's challenge ACKs, initial sequence

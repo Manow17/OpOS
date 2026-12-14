@@ -156,6 +156,7 @@ dependencies = [
  "opos-crypto",
  "opos-gdi",
  "opos-hive",
+ "opos-net",
  "opos-rtl",
  "opos-storage",
  "opos-winabi",
@@ -177,6 +178,13 @@ name = "opos-msvcrt"
 version = "0.1.0"
 dependencies = [
  "opos-crt",
+]
+
+[[package]]
+name = "opos-net"
+version = "0.1.0"
+dependencies = [
+ "opos-crypto",
 ]
 
 [[package]]

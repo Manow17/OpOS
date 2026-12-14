@@ -15,6 +15,7 @@ opos-hive = { path = "../hive" }
 opos-gdi = { path = "../win/gdi" }
 opos-console = { path = "../win/console" }
 opos-crypto = { path = "../crypto" }
+opos-net = { path = "../net/stack" }
 
 [[bin]]
 name = "opos-kernel"

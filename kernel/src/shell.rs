@@ -67,7 +67,8 @@ const HELP: &[(&str, &str)] = &[
     ("ps", "list processes"),
     ("kill PID", "terminate a process"),
     ("disks", "list disks and their partitions"),
-    ("net", "list network interfaces and their counters"),
+    ("net", "network interfaces, addresses, routes, neighbours, sockets, counters"),
+    ("ping ADDR [-n N] [-l SIZE]", "send echo requests, as Windows's ping"),
     ("vol", "list mounted volumes"),
     ("dir PATH", "list a directory, e.g. dir C:\\"),
     ("type PATH", "print the start of a file"),
@@ -130,6 +131,7 @@ fn execute(cmd: &str) {
         }
         "disks" => disks(),
         "net" => net(),
+        "ping" => ping(args),
         "vol" => {
             for v in crate::fs::volumes() {
                 kprintln!("  {}", crate::fs::describe(&v));
@@ -297,6 +299,120 @@ fn net() {
             c.tx_bad_completions
         );
         kprintln!("    {} interrupts, {} link changes, {} of {} transmit buffers free", c.interrupts, c.link_changes, d.tx_free(), d.tx_capacity());
+    }
+    net_stack();
+}
+
+/// The protocol stack's side of `net`.
+fn net_stack() {
+    use alloc::format;
+    let ids = crate::net::identities();
+    let lines = crate::net::with(|s, _, now| {
+        let mut out: Vec<String> = Vec::new();
+        for f in s.interfaces() {
+            let id = ids.iter().find(|i| i.index == f.index);
+            out.push(format!("  {} {}: LUID {:#x}, GUID {}", f.index, id.map_or("?", |i| i.name.as_str()), id.map_or(0, |i| i.luid), id.map_or("?", |i| i.guid.as_str())));
+            for a in &f.addrs {
+                out.push(format!("    {}/{} {:?} ({:?})", a.ip, a.prefix, a.origin, a.state));
+            }
+            if let Some(c) = &f.dhcp {
+                let lease = match &f.lease {
+                    Some(l) => format!(", lease {} s from {}, T1 in {} s", l.lease_s, l.server, l.t1_at().saturating_sub(now) / 1_000_000),
+                    None => String::new(),
+                };
+                out.push(format!("    DHCP {}{lease}", c.state.name()));
+            }
+            for (ip, e) in f.arp.iter() {
+                out.push(format!("    neighbour {ip} {} {:?}", crate::drivers::net::mac_string(&e.mac), e.state));
+            }
+        }
+        for r in s.routes() {
+            let via = r.gateway.map_or(String::from("on link"), |g| format!("via {g}"));
+            out.push(format!("  route {}/{} {via} on {} (metric {})", r.dest, r.prefix, r.iface, r.metric));
+        }
+        for k in s.sockets() {
+            let addr = |a: Option<(opos_net::Ipv4, u16)>| a.map_or(String::from("*"), |(a, p)| format!("{a}:{p}"));
+            if k.udp {
+                out.push(format!("  UDP {} {} ({} bytes queued, {} dropped)", addr(k.local), addr(k.remote), k.queued, k.dropped));
+            } else {
+                out.push(format!("  echo socket (identifier {})", k.dropped));
+            }
+        }
+        let st = &s.stats;
+        out.push(format!(
+            "  IPv4: {} in, {} delivered, {} out, {} fragments in, {} reassembled, {} fragments out; ICMP {} in, {} out ({} errors); UDP {} in, {} out; ARP {} in, {} requests, {} replies, {} probes, {} announcements; {} conflicts",
+            st.ip_in, st.ip_delivered, st.ip_out, st.fragments_in, st.reassembled, st.fragments_out, st.icmp_in, st.icmp_out, st.icmp_errors_out, st.udp_in, st.udp_out, st.arp_in, st.arp_requests_out, st.arp_replies_out, st.arp_probes_out, st.arp_announcements_out, st.conflicts
+        ));
+        out.push(format!("  dropped: {} ({} buffered bytes)", st.total_drops(), s.buffered()));
+        out
+    });
+    for l in lines.unwrap_or_default() {
+        kprintln!("{l}");
+    }
+}
+
+/// `ping ADDR [-n N] [-l SIZE]`: echo requests a second apart, printed as
+/// Windows's ping prints them.
+fn ping(args: &str) {
+    use opos_net::stack::EchoEvent;
+    let mut words = args.split_whitespace();
+    let (mut target, mut count, mut size) = (None, 4u32, 32usize);
+    while let Some(w) = words.next() {
+        match w {
+            "-n" => count = words.next().and_then(|n| n.parse().ok()).unwrap_or(0),
+            "-l" => size = words.next().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX),
+            a => target = opos_net::Ipv4::parse(a),
+        }
+    }
+    let Some(dst) = target.filter(|_| (1..=1000).contains(&count) && size <= 65_500) else {
+        kprintln!("usage: ping ADDR [-n COUNT (1-1000)] [-l SIZE (0-65500)]");
+        return;
+    };
+    let Ok(p) = crate::net::Pinger::open() else {
+        kprintln!("ping: no echo socket");
+        return;
+    };
+    kprintln!("Pinging {dst} with {size} bytes of data:");
+    let data: alloc::vec::Vec<u8> = (0..size).map(|i| b'a' + (i % 23) as u8).collect();
+    let (mut got, mut min, mut max, mut sum) = (0u32, u64::MAX, 0u64, 0u64);
+    for seq in 0..count {
+        let t = crate::arch::cpu::rdtsc();
+        if let Err(e) = p.send(dst, seq as u16, &data, false) {
+            kprintln!("PING: transmit failed ({e:?}).");
+        } else {
+            match p.recv(4_000) {
+                Some(EchoEvent::Reply { from, data: d, ttl, .. }) => {
+                    let ms = time::ticks_to_us(crate::arch::cpu::rdtsc() - t) / 1000;
+                    let shown = if ms == 0 { alloc::string::String::from("<1ms") } else { alloc::format!("={ms}ms") };
+                    kprintln!("Reply from {from}: bytes={} time{shown} TTL={ttl}", d.len());
+                    got += 1;
+                    min = min.min(ms);
+                    max = max.max(ms);
+                    sum += ms;
+                }
+                Some(EchoEvent::Error { from, kind, code, .. }) => {
+                    let what = match (kind, code) {
+                        (3, 0) => "Destination net unreachable.",
+                        (3, 1) => "Destination host unreachable.",
+                        (3, 3) => "Destination port unreachable.",
+                        (11, _) => "TTL expired in transit.",
+                        _ => "Error.",
+                    };
+                    kprintln!("Reply from {from}: {what}");
+                }
+                None => kprintln!("Request timed out."),
+            }
+        }
+        let spent = time::ticks_to_us(crate::arch::cpu::rdtsc() - t) / 1000;
+        if seq + 1 < count && spent < 1000 {
+            sched::sleep_ms(1000 - spent);
+        }
+    }
+    kprintln!("\nPing statistics for {dst}:");
+    kprintln!("    Packets: Sent = {count}, Received = {got}, Lost = {} ({}% loss),", count - got, (count - got) * 100 / count);
+    if got > 0 {
+        kprintln!("Approximate round trip times in milli-seconds:");
+        kprintln!("    Minimum = {min}ms, Maximum = {max}ms, Average = {}ms", sum / u64::from(got));
     }
 }
 

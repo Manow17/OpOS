@@ -31,6 +31,9 @@
 //! line's first word (`OPOS-NETPEER@1 <script>`; no `@` is peer 0), and
 //! every device model in [`MODELS`] runs the same tests.
 //!
+//! The scripts above Ethernet (ARP, IPv4, ICMP, UDP, DHCP) are in
+//! [`scripts`], with the peer's own encoders in [`ip`].
+//!
 //! The scripts that expect frames skip any that are not test frames
 //! (EtherType 0x88B5), counting them in [`Peer::foreign`]: the firmware's
 //! own network drivers send a few while the machine boots.
@@ -40,7 +43,9 @@
 //! `OPOS-NETPEER-AGAIN` line ([`Peer::last_verdict`]).
 
 pub mod frame;
+pub mod ip;
 pub mod ipv4;
+mod scripts;
 
 use crate::qemu::Qmp;
 use frame::{Decoder, Ether, GUEST_MAC, PEER_MAC};
@@ -62,6 +67,14 @@ pub enum Model {
 pub const MODELS: [Model; 2] = [Model::VirtioNet, Model::E1000e];
 
 impl Model {
+    /// What the kernel's driver calls itself (`net` and the tests).
+    pub fn name(self) -> &'static str {
+        match self {
+            Model::VirtioNet => "virtio-net",
+            Model::E1000e => "e1000e",
+        }
+    }
+
     /// QEMU's `-device` argument for this model.
     fn device(self, netdev: &str, id: &str, mac: [u8; 6]) -> String {
         let mac = mac.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":");
@@ -104,6 +117,8 @@ pub struct Peer {
     pub foreign_types: std::collections::BTreeSet<u16>,
     /// The last verdict, for the guest to ask for again.
     pub last_verdict: String,
+    /// The IP side's state (the DHCP server's lease, reassembly).
+    ip: scripts::IpState,
 }
 
 impl Peer {
@@ -179,6 +194,7 @@ impl Peer {
             foreign: 0,
             foreign_types: Default::default(),
             last_verdict: String::new(),
+            ip: Default::default(),
         })
     }
 
@@ -398,7 +414,7 @@ impl Peer {
                 }
                 Ok(format!("drained {n}"))
             }
-            _ => Err(format!("network peer: unknown script {script:?}")),
+            _ => self.run_ip(&words, script),
         }
     }
 
@@ -439,6 +455,18 @@ pub fn parse_request(line: &str) -> Option<(usize, String)> {
     Some((peer, script.trim().to_string()))
 }
 
+/// The network step's link to QEMU's user-mode network: link 1 (QEMU id
+/// `opos-net1`, the guest's address 52:54:00:12:34:57), beside the peer's
+/// link 0.
+pub const SLIRP_LINK: usize = 1;
+
+/// QEMU arguments: QEMU's user-mode network (slirp: 10.0.2.0/24, its
+/// DHCP server leases 10.0.2.15, the host's 127.0.0.1 is 10.0.2.2) and a
+/// device of `model` on it.
+pub fn slirp_args(model: Model) -> Vec<String> {
+    vec!["-netdev".into(), "user,id=slirp0".into(), "-device".into(), model.device("slirp0", &device_id(SLIRP_LINK), guest_mac(SLIRP_LINK))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +490,13 @@ mod tests {
         assert_eq!(parse_request("OPOS-NETPEER-AGAIN"), None);
         assert_eq!(parse_request("OPOS-NETPEER@x drain"), None);
         assert_eq!(parse_request("nothing"), None);
+    }
+
+    #[test]
+    fn slirp_has_a_link_of_its_own() {
+        assert_eq!(guest_mac(SLIRP_LINK), [0x52, 0x54, 0x00, 0x12, 0x34, 0x57]);
+        assert_eq!(slirp_args(Model::VirtioNet), ["-netdev", "user,id=slirp0", "-device", "virtio-net-pci,netdev=slirp0,id=opos-net1,disable-legacy=on,mac=52:54:00:12:34:57"]);
+        assert_eq!(slirp_args(Model::E1000e)[3], "e1000e,netdev=slirp0,id=opos-net1,mac=52:54:00:12:34:57");
     }
 
     #[test]

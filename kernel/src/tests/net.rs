@@ -128,13 +128,33 @@ impl Model {
     }
 }
 
-/// A device on a link to one of the harness's peers.
+/// Keeps the protocol stack off an interface while a test drives its
+/// device directly (so nothing the stack sends, such as its DHCP
+/// requests, mixes with the test's frames or counters).
+struct StackAside(u32);
+
+impl StackAside {
+    fn new(index: u32) -> StackAside {
+        crate::net::pause(index);
+        StackAside(index)
+    }
+}
+
+impl Drop for StackAside {
+    fn drop(&mut self) {
+        crate::net::resume(self.0);
+    }
+}
+
+/// A device on a link to one of the harness's peers, the stack kept off
+/// it while the `Wire` lives.
 struct Wire {
     iface: Arc<Interface>,
     link: usize,
     model: Model,
     /// The guest's address on this link.
     mac: [u8; 6],
+    _aside: StackAside,
 }
 
 impl Wire {
@@ -180,7 +200,8 @@ fn wires() -> Result<Vec<Wire>, String> {
         }
         let link = usize::from(mac[5].wrapping_sub(GUEST_MAC[5]));
         let Some(model) = Model::of(link) else { continue };
-        out.push(Wire { iface, link, model, mac });
+        let _aside = StackAside::new(iface.index);
+        out.push(Wire { iface, link, model, mac, _aside });
     }
     out.sort_by_key(|w| w.link);
     for (link, w) in out.iter().enumerate() {
@@ -225,10 +246,22 @@ fn serial_line(deadline: u64) -> Option<String> {
     }
 }
 
+/// Asks the first peer (link 0) for a script: the network step's tests
+/// (`netstack.rs`) have one peer.
+pub(super) fn ask(script: &str) {
+    while crate::input::try_read_byte().is_some() {}
+    kprintln!("OPOS-NETPEER {script}");
+}
+
+pub(super) fn peer(script: &str, timeout_ms: u64) -> Result<String, String> {
+    ask(script);
+    verdict(timeout_ms)
+}
+
 /// The verdict of the script asked for last. It comes as `netpeer: <text>
 /// |<length of text>`; a line that does not add up was cut short by the
 /// serial port, and is asked for again.
-fn verdict(timeout_ms: u64) -> Result<String, String> {
+pub(super) fn verdict(timeout_ms: u64) -> Result<String, String> {
     let mut deadline = cpu::rdtsc() + time::us_to_ticks(timeout_ms * 1000);
     let mut garbled = Vec::new();
     for _ in 0..8 {

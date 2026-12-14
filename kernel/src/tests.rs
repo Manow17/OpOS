@@ -27,6 +27,7 @@ mod asyncio;
 mod display;
 mod input;
 mod net;
+mod netstack;
 mod objects;
 mod sections;
 mod usb;
@@ -198,6 +199,24 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_e1000e_interrupt_throttling", net::net_e1000e_interrupt_throttling),
 ];
 
+/// The network step's tests (`opos.netstep`: a device on the harness's
+/// peer and one on slirp), in an order that builds on itself (each still
+/// takes the lease it needs when run alone).
+const NET_TESTS: &[(&str, fn() -> TestResult)] = &[
+    ("net_stack_interfaces", netstack::net_stack_interfaces),
+    ("net_loopback", netstack::net_loopback),
+    ("net_dhcp_lease", netstack::net_dhcp_lease),
+    ("net_arp_both_ways", netstack::net_arp_both_ways),
+    ("net_ping_both_ways", netstack::net_ping_both_ways),
+    ("net_udp_echo", netstack::net_udp_echo),
+    ("net_fragments", netstack::net_fragments),
+    ("net_icmp_errors", netstack::net_icmp_errors),
+    ("net_arp_conflict", netstack::net_arp_conflict),
+    ("net_dhcp_lease_times", netstack::net_dhcp_lease_times),
+    ("net_dhcp_init_reboot", netstack::net_dhcp_init_reboot),
+    ("net_slirp", netstack::net_slirp),
+];
+
 /// spin.exe's thread, once it runs user code.
 fn running_thread(p: &Arc<proc::Process>) -> Result<Arc<sched::Thread>, String> {
     let t = proc::threads_of(p).into_iter().next().ok_or("spin.exe has no thread")?;
@@ -271,9 +290,11 @@ pub fn run_all() -> ! {
     // tests named, for working on one part.
     let only = fwcfg::value("opos.only");
     let chosen = |name: &str| only.is_none_or(|o| o.split('+').any(|x| x == name));
-    kprintln!("OPOS-TEST-BEGIN count={}", TESTS.iter().filter(|(n, _)| chosen(n)).count());
+    // The network step's machine runs the network tests, and only them.
+    let table = if fwcfg::has_flag("opos.netstep") { NET_TESTS } else { TESTS };
+    kprintln!("OPOS-TEST-BEGIN count={}", table.iter().filter(|(n, _)| chosen(n)).count());
     let (mut pass, mut fail) = (0, 0);
-    for (name, test) in TESTS.iter().filter(|(n, _)| chosen(n)) {
+    for (name, test) in table.iter().filter(|(n, _)| chosen(n)) {
         let start = time::now_us();
         let result = test();
         let us = time::now_us().saturating_sub(start);

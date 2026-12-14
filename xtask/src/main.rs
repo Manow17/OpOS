@@ -7,6 +7,7 @@ mod image_check;
 mod initrd;
 mod iso;
 mod netpeer;
+mod netsvc;
 mod png;
 mod qemu;
 mod win32;
@@ -27,6 +28,7 @@ commands:
   test             host unit tests + boot the ISO in QEMU and run the kernel self-tests
   ctest            only the Windows C program comparison (built, run on Windows and in OpOS)
   ktest            only the kernel self-tests in QEMU
+  nettest          only the network step in QEMU (the network peer and slirp)
   guitest          only the desktop's screenshot and frame-time tests in QEMU,
                    on the standard VGA and on virtio-gpu
                    (OPOS_GUI_BLESS=1 writes new reference images)
@@ -62,6 +64,7 @@ fn main() -> ExitCode {
         "test" => test().map(|_| ()),
         "ctest" => ctest(),
         "ktest" => ktest(),
+        "nettest" => nettest(),
         "guitest" => guitest(),
         "run" => run(rest),
         "help" | "-h" | "--help" => {
@@ -235,7 +238,7 @@ fn ctest() -> Result<(), String> {
 }
 
 fn test() -> Result<(), String> {
-    step("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer, the network peer's framing)");
+    step("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer, the network peer's framing and encoders, the UDP echo service)");
     let status = cargo().args(["test", "--quiet", "--package", "xtask"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("host unit tests failed".into());
@@ -290,6 +293,11 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("crypto tests failed".into());
     }
+    step("Network stack tests on the host (every header rule, fragments in every order, DHCP on simulated time, two stacks on a bad link, a million mutated packets of each protocol)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-net"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("network stack tests failed".into());
+    }
 
     let bins = build()?;
     let runner = bins.runner.clone();
@@ -302,6 +310,9 @@ fn test() -> Result<(), String> {
     // 1. In-kernel self-tests on the shipped image, with a blank disk on
     // each kind of controller.
     kernel_tests(&q, &iso, &dir, &mut report)?;
+
+    // 1b. The network: the stack against the harness's peer and slirp.
+    network_tests(&q, &iso, &dir, &mut report)?;
 
     // 2. Normal boot: time to OPOS-READY.
     step("Normal boot in QEMU (boot-time measurement)");
@@ -436,16 +447,68 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         cmd.args(peer.qemu_args());
         peers.push(peer);
     }
-    // The verdict last typed, for OPOS-NETPEER-AGAIN.
-    let mut last_verdict = String::new();
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
-    let mut injected = 0;
-    let mut scripts = 0;
-    let mut retyped = 0;
-    let result = match qemu::Qmp::connect(port) {
+    let (result, injected, scripts, retyped) = serve_guest_tests(&mut s, port, &mut peers, secs(300), &mut problems);
+    let status = s.wait_exit(secs(15));
+    let (lines, stderr) = s.finish();
+    write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
+    for peer in &peers {
+        if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
+            problems.push(format!("network peer {} ({:?}): {why}", peer.link, peer.model));
+        }
+    }
+    let Some(result) = result else {
+        if !stderr.trim().is_empty() {
+            eprintln!("qemu stderr:
+{}", stderr.trim());
+        }
+        return Err(format!("the self-tests did not finish (log: {}) {}", dir.join("test-serial.log").display(), problems.join("; ")));
+    };
+    let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
+    let code = status.and_then(|s| s.code());
+    if fail != 0 || pass == 0 || code != Some(33) || !problems.is_empty() {
+        if !stderr.trim().is_empty() {
+            eprintln!("qemu stderr:\n{}", stderr.trim());
+        }
+        return Err(format!(
+            "kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33){}",
+            problems.iter().map(|p| format!("\n  {p}")).collect::<String>()
+        ));
+    }
+    if injected == 0 && only.is_none() {
+        return Err("the kernel's input test asked for no input to inject".into());
+    }
+    let links: Vec<String> = peers
+        .iter()
+        .map(|p| format!("{:?}: {} frames sent to the guest, {} received, {} of them not test frames (EtherTypes {:04x?})", p.model, p.sent, p.received, p.foreign, p.foreign_types))
+        .collect();
+    report.push_str(&format!(
+        "kernel self-tests: {pass} passed, 0 failed ({injected} input injections, {scripts} network peer scripts; {}; {retyped} verdicts typed again)\n",
+        links.join("; ")
+    ));
+    // Metrics come from the kernel and from user programs ("[name:pid] ...").
+    for l in &lines {
+        if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
+            report.push_str(&format!("  {metric}\n"));
+        }
+    }
+
+    Ok(())
+}
+
+/// Serves a self-test run until its OPOS-TEST-RESULT line: input to
+/// inject (`OPOS-INJECT`) and network peer scripts (`OPOS-NETPEER` for
+/// peer 0, `OPOS-NETPEER@n` for peer n; typed again on
+/// `OPOS-NETPEER-AGAIN`). Returns the result line, the
+/// injections, the scripts and the verdicts typed again.
+fn serve_guest_tests(s: &mut qemu::Session, qmp_port: u16, peers: &mut [netpeer::Peer], timeout: Duration, problems: &mut Vec<String>) -> (Option<String>, u32, u32, u32) {
+    let (mut injected, mut scripts, mut retyped) = (0, 0, 0);
+    // The verdict last typed, for OPOS-NETPEER-AGAIN.
+    let mut last_verdict = String::new();
+    let result = match qemu::Qmp::connect(qmp_port) {
         Ok(mut qmp) => {
-            let end = Instant::now() + secs(300);
+            let end = Instant::now() + timeout;
             loop {
                 let left = end.saturating_duration_since(Instant::now());
                 let line = s.wait_for(|l| l.contains("OPOS-TEST-RESULT") || l.contains("OPOS-INJECT ") || l.contains("OPOS-NETPEER"), left);
@@ -491,50 +554,98 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
             None
         }
     };
-    let status = s.wait_exit(secs(15));
-    let (lines, stderr) = s.finish();
-    write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
-    for peer in &peers {
-        if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
-            problems.push(format!("network peer {} ({:?}): {why}", peer.link, peer.model));
-        }
-    }
-    let Some(result) = result else {
-        if !stderr.trim().is_empty() {
-            eprintln!("qemu stderr:
-{}", stderr.trim());
-        }
-        return Err(format!("the self-tests did not finish (log: {}) {}", dir.join("test-serial.log").display(), problems.join("; ")));
-    };
-    let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
-    let code = status.and_then(|s| s.code());
-    if fail != 0 || pass == 0 || code != Some(33) || !problems.is_empty() {
-        if !stderr.trim().is_empty() {
-            eprintln!("qemu stderr:\n{}", stderr.trim());
-        }
-        return Err(format!(
-            "kernel self-tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33){}",
-            problems.iter().map(|p| format!("\n  {p}")).collect::<String>()
-        ));
-    }
-    if injected == 0 && only.is_none() {
-        return Err("the kernel's input test asked for no input to inject".into());
-    }
-    let links: Vec<String> = peers
-        .iter()
-        .map(|p| format!("{:?}: {} frames sent to the guest, {} received, {} of them not test frames (EtherTypes {:04x?})", p.model, p.sent, p.received, p.foreign, p.foreign_types))
-        .collect();
-    report.push_str(&format!(
-        "kernel self-tests: {pass} passed, 0 failed ({injected} input injections, {scripts} network peer scripts; {}; {retyped} verdicts typed again)\n",
-        links.join("; ")
-    ));
-    // Metrics come from the kernel and from user programs ("[name:pid] ...").
-    for l in &lines {
-        if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
-            report.push_str(&format!("  {metric}\n"));
-        }
-    }
+    (result, injected, scripts, retyped)
+}
 
+/// The device models of the network step's runs: (the peer's link,
+/// slirp). With a second model (piece 9) the step runs twice, swapped.
+/// The network step's runs: the device model on the peer's link and the
+/// one on slirp, each model on each link once.
+const NET_RUNS: [(netpeer::Model, netpeer::Model); 2] = [(netpeer::Model::VirtioNet, netpeer::Model::E1000e), (netpeer::Model::E1000e, netpeer::Model::VirtioNet)];
+
+/// The network step: the stack's self-tests (`opos.netstep`) on a machine
+/// with one device on the harness's frame-level peer and one on QEMU's
+/// user-mode network (slirp), whose 10.0.2.2 reaches the harness's UDP
+/// echo service on the host's 127.0.0.1.
+fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
+    let secs = Duration::from_secs;
+    let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
+    for (run, (on_peer, on_slirp)) in NET_RUNS.iter().enumerate() {
+        step(&format!("Network in QEMU: IPv4, ARP, ICMP, UDP, DHCP and loopback against the network peer ({}) and slirp ({}), UDP echo on the host", on_peer.name(), on_slirp.name()));
+        let echo = netsvc::UdpEcho::start()?;
+        let port = qemu::free_port()?;
+        let mut cmd = q.command(&qemu::Machine {
+            iso: Some(iso.to_path_buf()),
+            disks: Vec::new(),
+            memory_mb: TEST_MEMORY_MB,
+            cpus: TEST_CPUS,
+            headless: true,
+            cmdline: Some(format!(
+                "opos.test opos.netstep opos.netpeer opos.expect_nics=2 opos.udpecho={} opos.peer_model={} opos.slirp_model={}{}",
+                echo.port,
+                on_peer.name(),
+                on_slirp.name(),
+                only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+")))
+            )),
+            debug_exit: true,
+            monitor_port: None,
+            qmp_port: Some(port),
+            vars: dir.join("net-vars.fd"),
+        })?;
+        let mut peer = netpeer::Peer::listen_for(0, *on_peer)?;
+        cmd.args(peer.qemu_args());
+        cmd.args(netpeer::slirp_args(*on_slirp));
+        let mut s = qemu::Session::start(cmd, None, true)?;
+        let mut problems = Vec::new();
+        let (result, _, scripts, retyped) = serve_guest_tests(&mut s, port, std::slice::from_mut(&mut peer), secs(600), &mut problems);
+        let status = s.wait_exit(secs(15));
+        let (lines, stderr) = s.finish();
+        let log = dir.join(format!("net-serial-{run}.log"));
+        write(&log, lines.join("\n").as_bytes())?;
+        if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
+            problems.push(format!("network peer: {why}"));
+        }
+        let Some(result) = result else {
+            if !stderr.trim().is_empty() {
+                eprintln!("qemu stderr:\n{}", stderr.trim());
+            }
+            return Err(format!("the network tests did not finish (log: {}) {}", log.display(), problems.join("; ")));
+        };
+        let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
+        let code = status.and_then(|s| s.code());
+        if fail != 0 || pass == 0 || code != Some(33) || !problems.is_empty() {
+            if !stderr.trim().is_empty() {
+                eprintln!("qemu stderr:\n{}", stderr.trim());
+            }
+            return Err(format!(
+                "network tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33) (log: {}){}",
+                log.display(),
+                problems.iter().map(|p| format!("\n  {p}")).collect::<String>()
+            ));
+        }
+        report.push_str(&format!(
+            "network tests ({} to the peer, {} on slirp): {pass} passed, 0 failed ({scripts} network peer scripts: {} frames sent to the guest, {} received; {retyped} verdicts typed again; {} datagrams echoed on the host)\n",
+            on_peer.name(),
+            on_slirp.name(),
+            peer.sent,
+            peer.received,
+            echo.echoed.load(std::sync::atomic::Ordering::Relaxed)
+        ));
+        for l in &lines {
+            if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
+                report.push_str(&format!("  {metric}\n"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn nettest() -> Result<(), String> {
+    let iso = make_iso()?;
+    let q = qemu::locate()?;
+    let mut report = String::new();
+    network_tests(&q, &iso, &out_dir(), &mut report)?;
+    print!("{report}");
     Ok(())
 }
 
@@ -671,13 +782,30 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
 
     s.send_serial("net\n")?;
     let line = s.wait_for(|l| l.contains("transmit buffers free"), secs(15)).ok_or("`net` printed no interface")?;
-    let out = s.lines.iter().rev().take(6).cloned().collect::<Vec<_>>();
+    s.wait_for(|l| l.trim().starts_with("dropped: "), secs(15)).ok_or("`net` printed nothing of the stack")?;
+    let end = s.lines.iter().rposition(|l| l.contains("transmit buffers free")).map_or(s.lines.len(), |p| p + 1);
+    let out = s.lines[..end].iter().rev().take(6).cloned().collect::<Vec<_>>();
     let listed = out.iter().any(|l| l.trim().starts_with("2 Ethernet: virtio-net") && l.contains("MAC 52:54:00:12:34:56") && l.contains("MTU 1500"));
     let up = out.iter().any(|l| l.trim().starts_with("link up"));
     if !listed || !up || !line.contains("0 link changes") {
         return Err(format!("`net` printed {:?}", out.iter().rev().collect::<Vec<_>>()));
     }
-    println!("    net: the virtio-net interface listed, link up");
+    // The stack's side: loopback's address, the Ethernet interface's
+    // identity and its DHCP client (the peer only listens: no lease).
+    let stack = &s.lines[end..];
+    let has = |f: &dyn Fn(&str) -> bool| stack.iter().any(|l| f(l.trim()));
+    if !has(&|l| l.starts_with("127.0.0.1/8 Loopback")) || !has(&|l| l.starts_with("2 Ethernet: LUID 0x6") && l.contains("GUID {")) || !has(&|l| l.starts_with("DHCP ")) || !has(&|l| l.starts_with("route 127.0.0.0/8")) {
+        return Err(format!("`net` printed {stack:?} for the stack"));
+    }
+    println!("    net: the virtio-net interface listed, link up; loopback, the interface's LUID and GUID, DHCP");
+
+    s.send_serial("ping 127.0.0.1 -n 2\n")?;
+    let line = s.wait_for(|l| l.contains("Packets: Sent ="), secs(20)).ok_or("`ping` printed no statistics")?;
+    let replies = s.lines.iter().filter(|l| l.contains("Reply from 127.0.0.1: bytes=32 time") && l.trim_end().ends_with("TTL=128")).count();
+    if !line.contains("Sent = 2, Received = 2, Lost = 0 (0% loss)") || replies != 2 {
+        return Err(format!("`ping 127.0.0.1 -n 2` printed {line:?} with {replies} replies"));
+    }
+    println!("    ping 127.0.0.1: two replies");
 
     s.send_serial("cpus\n")?;
     let line = s.wait_for(|l| l.starts_with("CPUs online:"), secs(15)).ok_or("`cpus` printed nothing")?;

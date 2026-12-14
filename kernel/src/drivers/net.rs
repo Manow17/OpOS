@@ -15,8 +15,10 @@
 //!   ([`Device::rearm`] looks at the rings once more afterwards, so a frame
 //!   that came in between is not left waiting).
 //! * Received frames go to the interface's [`Sink`] (the protocol stack,
-//!   from Phase 6 piece 2; a test while it runs); with none they are
-//!   counted and dropped.
+//!   `crate::net`; a test while it runs); with none they are counted and
+//!   dropped. After draining the devices the thread runs the stack's
+//!   timers and loopback queue (`crate::net::poll`) and sleeps until the
+//!   stack's next deadline or until it is woken.
 //!
 //! Everything a device reports is checked as hostile input: a length
 //! larger than the buffer or shorter than an Ethernet header, an unknown
@@ -398,8 +400,8 @@ pub fn start() {
 
 fn net_thread() {
     loop {
-        WAITERS.wait_until(|| WORK.swap(false, Ordering::AcqRel));
         WAKEUPS.fetch_add(1, Ordering::Relaxed);
+        WORK.store(false, Ordering::Release);
         let mut again = false;
         for iface in interfaces() {
             iface.drains.fetch_add(1, Ordering::Relaxed);
@@ -407,9 +409,13 @@ fn net_thread() {
                 again = true;
             }
         }
-        if again {
-            WORK.store(true, Ordering::Release);
+        // The protocol stack's timers and loopback queue, and when it
+        // wants to run next.
+        let next = crate::net::poll();
+        if again || next.is_some_and(|d| d <= crate::arch::cpu::rdtsc()) {
+            continue;
         }
+        WAITERS.wait_timeout(|| WORK.load(Ordering::Acquire), next, || false);
     }
 }
 
