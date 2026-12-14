@@ -190,6 +190,10 @@ int main(void)
     SetLastError(0);
     printf("DeleteDC again %d error %lu\n", DeleteDC(mem), GetLastError());
     printf("ReleaseDC %d\n", ReleaseDC(NULL, screen));
-    printf("bitmap deleted with its DC: type %lu\n", GetObjectType(m5));
+    /* A bitmap deleted while selected: Windows frees it some milliseconds
+       after its DC goes, or keeps it (here, 3 s later and more: measured
+       both), OpOS at once. Either is printed as one. */
+    DWORD t5 = GetObjectType(m5);
+    printf("bitmap deleted while selected, its DC gone: freed or still a bitmap %d\n", t5 == 0 || t5 == OBJ_BITMAP);
     return 0;
 }

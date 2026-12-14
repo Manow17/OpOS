@@ -119,19 +119,21 @@ pub unsafe extern "system" fn CreateICA(driver: *const u8, device: *const u8, po
 /// Deselects everything a DC holds (before it goes).
 fn release_objects(g: &mut Gdi, dc: &Dc) {
     for o in [dc.pen, dc.brush, dc.font, dc.palette] {
-        if let Some(s) = g.slot_mut(o as usize) {
-            s.selected = s.selected.saturating_sub(1);
-        }
+        g.deselect(o as usize);
     }
-    if let Some(b) = g.bitmap_mut(dc.bitmap as usize) {
-        b.dc = 0;
-    }
+    g.unbind_bitmap(dc.bitmap as usize);
 }
 
 fn delete(g: &mut Gdi, h: usize) -> bool {
     let Some(Obj::Dc(dc)) = g.remove(h) else { return false };
     report(&dc);
     release_objects(g, &dc);
+    // The objects its saved states held (counted as selected by SaveDC).
+    for st in &dc.saved {
+        for o in [st.pen, st.brush, st.font, st.palette] {
+            g.deselect(o as usize);
+        }
+    }
     g.dirty_dcs.retain(|&d| d as usize != h);
     true
 }
@@ -306,10 +308,10 @@ pub extern "system" fn SelectObject(hdc: usize, h: usize) -> usize {
                 }
                 let r = Rect::new(0, 0, b.bits.width, b.bits.height);
                 let old = dc.bitmap;
-                if let Some(ob) = g.bitmap_mut(old as usize) {
-                    ob.dc = 0;
-                }
                 g.bitmap_mut(h).unwrap().dc = hdc as u32;
+                if old != h32 {
+                    g.unbind_bitmap(old as usize);
+                }
                 let dc = g.dc_mut(hdc).unwrap();
                 dc.bitmap = h32;
                 dc.vis = Rgn::rect(r);
@@ -329,12 +331,10 @@ pub extern "system" fn SelectObject(hdc: usize, h: usize) -> usize {
         };
         let old = core::mem::replace(slot, h32);
         if old != h32 {
-            if let Some(s) = g.slot_mut(old as usize) {
-                s.selected = s.selected.saturating_sub(1);
-            }
             if let Some(s) = g.slot_mut(h) {
                 s.selected += 1;
             }
+            g.deselect(old as usize);
         }
         old as usize
     })
@@ -348,12 +348,10 @@ pub extern "system" fn SelectPalette(hdc: usize, pal: usize, _background: i32) -
         }
         let Some(dc) = g.dc_mut(hdc) else { return 0 };
         let old = core::mem::replace(&mut dc.palette, pal as u32);
-        if let Some(s) = g.slot_mut(old as usize) {
-            s.selected = s.selected.saturating_sub(1);
-        }
         if let Some(s) = g.slot_mut(pal) {
             s.selected += 1;
         }
+        g.deselect(old as usize);
         old as usize
     })
 }
@@ -777,16 +775,12 @@ pub extern "system" fn RestoreDC(hdc: usize, level: i32) -> i32 {
             release.extend([d.pen, d.brush, d.font, d.palette]);
         }
         for o in release {
-            if let Some(sl) = g.slot_mut(o as usize) {
-                sl.selected = sl.selected.saturating_sub(1);
-            }
+            g.deselect(o as usize);
         }
         if new_bitmap != old_bitmap && g.bitmap(new_bitmap as usize).is_some_and(|b| b.dc == 0) {
             let r = bitmap_rect(g, new_bitmap);
-            if let Some(b) = g.bitmap_mut(old_bitmap as usize) {
-                b.dc = 0;
-            }
             g.bitmap_mut(new_bitmap as usize).unwrap().dc = hdc as u32;
+            g.unbind_bitmap(old_bitmap as usize);
             let dc = g.dc_mut(hdc).unwrap();
             dc.bitmap = new_bitmap;
             dc.vis = Rgn::rect(r);

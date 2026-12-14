@@ -326,6 +326,8 @@ pub struct Slot {
     pub stock: bool,
     /// How many DCs have it selected (pens, brushes, fonts, palettes).
     pub selected: u32,
+    /// DeleteObject came while it was selected: it goes when deselected.
+    pub doomed: bool,
     pub obj: Option<Obj>,
 }
 
@@ -355,7 +357,7 @@ impl Gdi {
                 if self.slots.len() >= 0xFFFF {
                     return 0;
                 }
-                self.slots.push(Slot { uniq: 0, stock: false, selected: 0, obj: None });
+                self.slots.push(Slot { uniq: 0, stock: false, selected: 0, doomed: false, obj: None });
                 self.slots.len() as u32 - 1
             }
         };
@@ -363,6 +365,7 @@ impl Gdi {
         s.uniq = (s.uniq % 0x7F) + 1;
         s.stock = false;
         s.selected = 0;
+        s.doomed = false;
         s.obj = Some(obj);
         (u32::from(s.uniq) << 24) | (code << 16) | index
     }
@@ -401,6 +404,26 @@ impl Gdi {
     /// The font table.
     pub fn fonts(&mut self) -> &mut crate::font::Fonts {
         self.fonts.get_or_insert_with(crate::font::Fonts::new)
+    }
+
+    /// One DC fewer has object `h` (a pen, brush, font or palette)
+    /// selected; it goes if DeleteObject came meanwhile and no DC has it.
+    pub fn deselect(&mut self, h: usize) {
+        let Some(s) = self.slot_mut(h) else { return };
+        s.selected = s.selected.saturating_sub(1);
+        if s.selected == 0 && s.doomed {
+            self.remove(h);
+        }
+    }
+
+    /// Bitmap `h` is no longer selected into a DC; it goes if DeleteObject
+    /// came meanwhile.
+    pub fn unbind_bitmap(&mut self, h: usize) {
+        let Some(b) = self.bitmap_mut(h) else { return };
+        b.dc = 0;
+        if self.slot(h).is_some_and(|s| s.doomed && s.selected == 0) {
+            self.remove(h);
+        }
     }
 
     /// Takes an object out of the table (its handle becomes invalid).
@@ -518,7 +541,7 @@ pub fn init() {
         let mut g =
             Gdi { slots: Vec::new(), free: Vec::new(), stock: [0; 20], default_bitmap: 0, screen: sys::screen_size(), dirty_dcs: Vec::new(), fonts: None };
         // Slot 0 is never used, so no handle is 0.
-        g.slots.push(Slot { uniq: 0, stock: true, selected: 0, obj: None });
+        g.slots.push(Slot { uniq: 0, stock: true, selected: 0, doomed: false, obj: None });
         let mut st = [0u32; 20];
         st[0] = g.stock_of(solid(0xFF_FFFF));
         st[1] = g.stock_of(solid(0xC0_C0C0));

@@ -3,8 +3,11 @@
 //! GetObject, DeleteObject, GetStockObject).
 //!
 //! Measured on Windows 11: DeleteObject of an object that is selected
-//! into a DC returns TRUE and leaves it alone (it stays valid, also after
-//! it is deselected and the DC deleted); DeleteObject of a stock object
+//! into a DC returns TRUE and leaves it valid while it is selected; once
+//! it is deselected (or its DC deleted) Windows frees it some milliseconds
+//! later (199 of 200 gone after 500 ms in one program) or keeps it (still
+//! there seconds later in another); OpOS frees it at once, so that such
+//! objects cannot fill the handle table. DeleteObject of a stock object
 //! returns TRUE and does nothing; CreatePen accepts any style.
 
 use crate::state::*;
@@ -172,12 +175,15 @@ pub extern "system" fn DeleteObject(h: usize) -> i32 {
         if s.stock {
             return 1;
         }
-        match s.obj.as_ref() {
+        let in_use = match s.obj.as_ref() {
             Some(Obj::Dc(_)) => return 0,
-            Some(Obj::Bitmap(b)) if b.dc != 0 => return 1,
-            _ => {}
-        }
-        if s.selected > 0 {
+            Some(Obj::Bitmap(b)) => b.dc != 0,
+            _ => false,
+        };
+        if in_use || s.selected > 0 {
+            if let Some(s) = g.slot_mut(h) {
+                s.doomed = true;
+            }
             return 1;
         }
         g.remove(h);
