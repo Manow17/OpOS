@@ -276,6 +276,7 @@ fn net() {
             if link.up { "up" } else { "down" },
             match d.filter() {
                 Filter::Everything => "every frame",
+                Filter::OwnAndMulticast => "own address, broadcast, all multicast",
             },
             if offered.is_empty() { alloc::string::String::from("none") } else { offered.join(", ") }
         );

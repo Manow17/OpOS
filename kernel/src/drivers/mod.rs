@@ -3,6 +3,7 @@
 pub mod ahci;
 pub mod block;
 pub mod dma;
+pub mod e1000e;
 pub mod net;
 pub mod nvme;
 pub mod pci;

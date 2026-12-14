@@ -3518,7 +3518,9 @@ This section is the design the pieces of Phase 6 follow (their order is in
 [ROADMAP.md](ROADMAP.md#phase-6-networking)). It was written as a plan;
 each piece marks what it built, as Phase 5's did. Piece 1 built the
 network devices' interface, virtio-net, the `net` thread, the kernel's
-random numbers and the harness's frame-level peer (marked below).
+random numbers and the harness's frame-level peer; piece 9 the e1000e,
+checksum offload and the receive filter in the interface, and a peer for
+each device model (marked below).
 
 ### Where the stack runs
 
@@ -3580,7 +3582,7 @@ The **DNS resolver** stays in user mode, in `dnsapi.dll`, as Windows's
 DNS client is; without a service there is no cache shared between
 processes (each process keeps its own).
 
-### Network devices (piece 1 built the interface and virtio-net)
+### Network devices (piece 1 built the interface and virtio-net, piece 9 the e1000e)
 
 `kernel/src/drivers/net.rs` is the interface the stack sees:
 
@@ -3660,7 +3662,8 @@ received length or buffer the device did not report). Only what virtio-net
 needs today is in the enums: the receive filter has one value
 (`Everything`: without its control queue virtio-net passes every frame)
 and the checksum verdict one (`NotChecked`); the others come with
-checksum offload and filtering devices (pieces 4 and 9).
+checksum offload and filtering devices (pieces 4 and 9; piece 9's are
+below).
 `Interface::send_wait` sends with a deadline (reclaiming, then sleeping
 for a buffer). Interfaces are numbered from 2 (1 is kept for loopback)
 and named "Ethernet", "Ethernet 2", ... in the order their devices are
@@ -3689,11 +3692,105 @@ ring. The shared transport (`virtio.rs`) gained what this needs:
 `pop_used`, `peek_used`, `publish` and `kick` apart, `set_interrupts`,
 `mask_queue` for interrupt handlers, and the configuration generation.
 
-Measured (OPOS-METRIC `net_frames`, QEMU/TCG): 20,000 frames of 1514
-bytes come in at about 65,000 a second (98 MB/s) with 8 interrupts per
-thousand frames, and go out at about 24,000 a second (36 MB/s; the test
-writes every byte of every frame) with 2 per thousand; a 60-byte frame
-goes to the peer and back in about 210 µs on average.
+**What piece 9 added to the interface.** `Filter::OwnAndMulticast` (the
+device's own address, broadcast and every multicast frame: a device that
+filters, before the stack names its groups). `Checksum::Checked { ipv4,
+l4 }`, each `Option<bool>`: whether the device found the IPv4 header's and
+the TCP or UDP checksum right, `None` where it did not look
+(`NotChecked` when it looked at neither, as for frames that are not IP).
+`TxChecksum { ipv4_header, l4 }` asks for checksums on a frame sent:
+`ipv4_header` is where the IPv4 header starts, `l4` an `L4Checksum {
+start, offset }` (offset 16 for TCP, 6 for UDP) whose field holds the
+pseudo-header's sum beforehand (folded, not complemented), the convention
+Intel's devices and virtio's `VIRTIO_NET_F_CSUM` share.
+`Device::transmit_with(len, csum, fill)` sends with them; its default
+fills them in software (`net::complete_checksums`, with UDP's zero sent
+as 0xFFFF), so the stack may always ask and a device that offers the
+offload in `offloads` overrides it. `Interface::send_wait_with` is
+`send_wait` with checksums. `Fault::RxError` makes a device report a
+receive error (a hook virtio-net does not have; the e1000e has no
+`RxUnknownBuffer`, its descriptors naming no buffers: a hook a driver
+lacks answers false).
+
+**The e1000e** (`kernel/src/drivers/e1000e.rs`, PCI 8086:10D3 and 10F6),
+from Intel's 82574 datasheet. Set-up follows its initialisation
+sequence: interrupts masked (IMC), receive and transmit off, a global
+reset (CTRL.RST), the interrupts masked again, the NVM's automatic read
+waited for (EECD.AUTO_RD), bus mastering on; the MAC address from receive
+address 0 (RAL0/RAH0, loaded from the NVM by the reset), or from NVM
+words 0-2 through EERD when its valid bit is clear; CTRL.SLU with speed
+and duplex from the PHY's auto-negotiation, no flow control (FCAL, FCAH,
+FCT, FCTTV zero, CTRL.RFCE and TFCE clear), no VLANs; the PHY's
+identifier read through MDIC at MDIO address 1 (QEMU's answers
+0x01410CB1) and auto-negotiation turned on if it was off. Both rings are
+256 16-byte descriptors in one page, buffer `i` of 2 KiB belonging to
+descriptor `i` (two per page).
+
+* **Receive:** legacy descriptors (RFCTL.EXSTEN clear), RCTL.BSIZE 2048,
+  no long frames, the CRC stripped (SECRC), BAM and MPE (the filter
+  above), RXCSUM.IPOFLD and TUOFLD. The device holds every descriptor but
+  the one before the next to be read (RDT is written once per batch). The
+  thread takes descriptors while their DD bit is set and refuses (counts
+  in `rx_errors`, hands nothing on) a descriptor without EOP and the rest
+  of its frame, one with a frame error (CE, SE, SEQ, CXE, RXE), and a
+  length under 14 or over 1514 bytes or the buffer. The checksum verdict
+  comes from IPCS, TCPCS and UDPCS with IPE and TCPE (`NotChecked` when
+  IXSM is set or none was checked). QEMU's e1000e pads frames shorter than
+  60 bytes with zeros to 60, as a frame on a real wire would be: the tests
+  expect that of this device.
+* **Transmit:** a frame without checksums is one legacy descriptor (EOP,
+  IFCS, RS). A frame with them is an extended data descriptor (DTYP 1,
+  DEXT, POPTS.IXSM and TXSM) after a context descriptor (IPCSS, IPCSO,
+  IPCSE from the header's IHL, TUCSS, TUCSO, TUCSE 0 for the frame's end,
+  TUCMD.IP and TCP), written only when the context differs from the one
+  the device holds. A frame's descriptors are reclaimed together when its
+  data descriptor's DD is set, and its bytes live in its first
+  descriptor's buffer. Offsets the context's byte fields cannot hold go
+  to the software fallback. TIPG is the datasheet's copper value
+  (8, 8, 6), TCTL collision threshold 15 and distance 63.
+* **Interrupts:** MSI-X entries 0 (receive queue 0), 1 (transmit queue 0)
+  and 2 ("other": the link status change), through IVAR, with EIAC so a
+  cause clears itself when its message is sent; CTRL_EXT.PBA_CLR and
+  DRV_LOAD set. The receive handler masks RXQ0 (IMC) and wakes the
+  thread; `rearm` clears a cause left from while it was masked, unmasks
+  it and looks at the next descriptor once more. Sending a message also
+  masks its cause when CTRL_EXT.IAME is clear (QEMU does so; the driver
+  found it when the link's second change never came), so the "other"
+  handler unmasks its causes after it has read and cleared ICR. The
+  transmit cause stays masked unless a sender waits. The receive
+  interrupt is throttled adaptively (EITR of the receive vector, and
+  ITR): to 8,000 a second (488 units of 256 ns) once the thread finds 32
+  frames or more at once, not at all again when it finds two or fewer.
+  A fixed 8,000 a second made a lone frame wait for its interval to end
+  (and the host's timers are coarser than 125 µs): a 60-byte round trip
+  averaged 586 µs on the e1000e against 115 µs on virtio-net in the same
+  run; adaptive, the two are within 10% of each other, and a burst takes
+  fewer interrupts (8.5-12.5 per thousand frames rather than 13.7-14.9). The driver masking the
+  interrupt while it drains already holds a burst to about 600 interrupts
+  a second unthrottled, so throttling matters only below that. The
+  datasheet's interval is a minimum gap between interrupts; under QEMU a
+  burst throttled to 250 a second took more interrupts than its intervals
+  (32 for 24), as if the message postponed to an interval's end were
+  followed at once by the next, so the test allows two an interval.
+* **Link:** STATUS.LU and SPEED (10, 100 or 1000 Mb/s; 0 while down). The
+  "other" handler only notes a change; the thread reads STATUS and reports
+  it once.
+
+The e1000e takes an MMIO write (TDT) per frame sent, which QEMU handles at
+once; it sends about two thirds as many frames a second as virtio-net,
+whose notifications are suppressed while QEMU's transmit half runs, and
+needs no transmit interrupts at all in a burst (QEMU has finished each
+frame by the time the write returns).
+
+Measured (OPOS-METRIC `net_frames`, QEMU/TCG): on virtio-net 20,000
+frames of 1514 bytes come in at about 65,000 a second (98 MB/s) with 8
+interrupts per thousand frames, and go out at about 24,000 a second
+(36 MB/s; the test writes every byte of every frame) with 2 per thousand;
+a 60-byte frame goes to the peer and back in about 210 µs on average. On
+the e1000e, in the same runs, frames come in as fast (about 64,500 a
+second) with 8.5-12.5 interrupts per thousand, go out at about 15,500 a
+second (23 MB/s) with none, and the round trip is within 10% of
+virtio-net's.
 
 ### Buffers and copies
 
@@ -4061,6 +4158,21 @@ Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
   and asks again with `OPOS-NETPEER-AGAIN` (and the kernel's UART now
   interrupts at 14 bytes or after its character timeout rather than at
   every byte, so it refuses far fewer).
+* **What piece 9 changed.** One peer for each device model the harness
+  tests (`netpeer::MODELS`: virtio-net and e1000e), each on its own
+  stream link: link `n`'s device is `opos-net<n>` on backend `peer<n>`,
+  with the harness's MAC address plus `n` in its last byte (52:54:00:12:34:56
+  and :57), which is how the guest's tests find a device's peer. A test
+  names the peer after the first word, `OPOS-NETPEER@<n> <script>` (no `@`
+  is peer 0). The kernel self-tests' machine has both devices
+  (`opos.expect_nics=2`) and every network test runs on each, as the
+  desktop's scenes run on both display back ends. New scripts: `rx-to MAC
+  SEQ LEN` (a test frame to another address, broadcast or a multicast
+  group) and `echo-ipv4 N`, which checks each IPv4 frame's header, TCP and
+  UDP checksums with the peer's own code (`netpeer/ipv4.rs`, written from
+  RFC 791, 768 and 1071 apart from the kernel's) before sending it back,
+  its verdict listing `ok`, `bad-ip`, `bad-l4` for each. The shell step's
+  machine keeps one virtio-net.
 * **Winsock against Windows.** The C programs (`win/tests/c/sock*.c`,
   `wsa*.c`, `dns*.c`, `iphlp*.c`) run as the earlier ones do, on the
   Windows host and in OpOS, and must print the same bytes. Most talk to

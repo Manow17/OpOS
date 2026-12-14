@@ -203,6 +203,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     registry::init();
     // Network devices, and the thread that drains them.
     drivers::virtio_net::init();
+    drivers::e1000e::init();
     drivers::net::start();
     // USB controllers start here; their devices are enumerated by the USB
     // thread while boot goes on.

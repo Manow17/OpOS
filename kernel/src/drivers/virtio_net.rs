@@ -343,6 +343,8 @@ impl VirtioNet {
                 }
                 ring.q.corrupt_next_used(Some(BOGUS_ID), None);
             }
+            // Refused by inject_fault: the used ring has no error field.
+            Fault::RxError => {}
         }
         *slot = None;
     }
@@ -517,6 +519,9 @@ impl Device for VirtioNet {
     }
 
     fn inject_fault(&self, fault: Fault) -> bool {
+        if fault == Fault::RxError {
+            return false;
+        }
         *self.fault.lock() = Some(fault);
         true
     }

@@ -930,7 +930,7 @@ fail the suite.
    (an address from its advertisement, TCP to the host's services over
    IPv6); C programs on `::1` and on dual-stack sockets compared with
    Windows.
-9. **e1000e.** Intel's 82574L (QEMU's `e1000e`, the default network
+9. **e1000e.** *Done.* Intel's 82574L (QEMU's `e1000e`, the default network
    device of the q35 machine), from Intel's datasheet: reset, the MAC
    address from the receive address registers, receive and transmit
    descriptor rings, MSI-X with interrupt throttling, the link through the
@@ -943,6 +943,31 @@ fail the suite.
    its own (a burst larger than the ring, link changes, throttling);
    OPOS-METRIC figures for each device. It can start as soon as piece 1 is
    done.
+   *Built as planned, with these differences:* checksum offload needed a
+   way to ask for it, so the device interface (`drivers/net.rs`) gained
+   `TxChecksum` and `Device::transmit_with`, whose default fills the
+   checksums in software (the stack may always ask), the verdict
+   `Checksum::Checked`, the filter `OwnAndMulticast` and the hook
+   `Fault::RxError`; virtio-net refuses that hook and the shell names the
+   filter, the only lines outside the e1000e, the device table and the
+   harness. Both devices are on the kernel self-tests' one machine, each on
+   a link to a peer of its own (`OPOS-NETPEER@<link>`), rather than the
+   device models swapped across two runs; the peer gained `rx-to` and
+   `echo-ipv4` (with its own IPv4, TCP and UDP checksum checks). Every
+   network test runs on both devices, and four new ones were added:
+   checksum offload (and the software fallback on virtio-net), the
+   receive filter, a full receive ring (the `net` thread held while three
+   rings' worth arrive; the plan's "burst larger than the ring", on both
+   devices) and the e1000e's throttling (fixed at 100 interrupts a second
+   against a burst unthrottled). The throttling is adaptive (none while
+   frames come one or two at a time, 8,000 a second for batches): fixed
+   at 8,000, a lone frame's round trip took five times virtio-net's.
+   QEMU's e1000e pads received frames under 60 bytes, as
+   a real wire does: the tests expect that of it. Under QEMU a throttled
+   burst takes up to two interrupts an interval, not one: the test allows
+   that. The PHY is read for its identifier and auto-negotiation; the link
+   is STATUS's. The network step with slirp still comes with piece 2.
+   Details in [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
 10. **What Phase 5 left.** Five parts in five sessions, none touching the
     network's files, so they can run at any time alongside the others
     (none of it is in Phase 5's exit criteria):

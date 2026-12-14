@@ -136,12 +136,18 @@ pub fn test_seq(frame: &[u8]) -> Option<u32> {
 
 /// Why a frame the guest sent is not the test frame expected: None when it
 /// is (`len` bytes, padded with zeros to [`MIN_TX_FRAME`]).
+#[cfg(test)]
 pub fn check_sent(frame: &[u8], seq: u32, len: usize) -> Option<String> {
+    check_sent_by(frame, GUEST_MAC, seq, len)
+}
+
+/// [`check_sent`] for a guest whose address is `guest`.
+pub fn check_sent_by(frame: &[u8], guest: [u8; 6], seq: u32, len: usize) -> Option<String> {
     let want_len = len.max(MIN_TX_FRAME);
     if frame.len() != want_len {
         return Some(format!("frame {seq}: {} bytes, expected {want_len}", frame.len()));
     }
-    let want = test_frame(PEER_MAC, GUEST_MAC, seq, len);
+    let want = test_frame(PEER_MAC, guest, seq, len);
     if let Some(k) = (0..len).find(|&k| frame[k] != want[k]) {
         return Some(format!("frame {seq} ({len} bytes): byte {k} is {:#04x}, expected {:#04x}", frame[k], want[k]));
     }

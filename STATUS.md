@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-14 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) in progress: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); piece 1 (virtio-net, the network device interface, the kernel's random numbers and the test network) is built; piece 10d (the rest of comdlg32) built; piece 10a (ellipses and curves as Windows draws them, CS_PARENTDC, the review's user32 and gdi32 findings) built; piece 10e (CopyFile, SetFileTime and the kernel's findings) built
+**Last updated:** 2026-12-14 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) in progress: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); piece 1 (virtio-net, the network device interface, the kernel's random numbers and the test network) is built; piece 10d (the rest of comdlg32) built; piece 10a (ellipses and curves as Windows draws them, CS_PARENTDC, the review's user32 and gdi32 findings) built; piece 10e (CopyFile, SetFileTime and the kernel's findings) built; piece 9 (the e1000e) built
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -11,8 +11,8 @@ partial or missing.
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
 execution policy allows scripts):
 
-1. **273 host unit tests** (the counts below as the run of Phase 6 piece 10a printed them).
-   - 24 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
+1. **275 host unit tests** (the counts below as the runs of Phase 6 pieces 10a and 9 printed them).
+   - 26 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
      dynamic deflate blocks, checksums, damaged files), and for the specs
@@ -23,7 +23,11 @@ execution policy allows scripts):
      size, broken lengths refused, Ethernet headers, the test frames and
      the byte-for-byte check of frames the guest sent, padding included),
      the virtio-net device's QEMU arguments, and the peer against a client
-     that plays QEMU over a real connection.
+     that plays QEMU over a real connection; since piece 9 also the
+     e1000e's QEMU arguments on the second link, the guest's requests
+     naming their peer, and the peer's own IPv4, TCP and UDP checksum
+     checks (right, wrong header, wrong segment, both, no UDP checksum,
+     padding after the datagram, a frame too short).
    - 15 for `opos-crypto` (Phase 6 piece 1): ChaCha20 against every test
      vector of RFC 8439's sections 2.1-2.4 and appendices A.1 (all five)
      and A.2 (the third), the keystream however the data is cut, the
@@ -131,7 +135,7 @@ execution policy allows scripts):
      Calculator's decimals (32 digits, 16 shown, rounding) and keys, the
      File Manager's sorting (natural order), sizes, dates, names and
      paths, and shrinking pictures to fit (exact area averages).
-2. **119 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+2. **123 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe, virtio-blk and USB mass
    storage, the last on an xHCI USB controller with six devices (a
@@ -313,6 +317,31 @@ execution policy allows scripts):
    its first byte and a packet's worth of junk, and must report no
    button; the USB keyboard's handle kept from before an unplug must not
    reset a pipe of the slot's next device.
+   Phase 6 piece 9 put an e1000e (Intel 82574L) beside the virtio-net,
+   each on a link to a peer of its own (`opos.expect_nics=2`; the tests
+   name the peer with `OPOS-NETPEER@<link>` and find a device's link by
+   its MAC address, 52:54:00:12:34:56 and :57), and every network test
+   above runs on both: the e1000e listed as "Ethernet 2", index 3, at
+   1000 Mb/s, with its filter and all three offloads; its received frames
+   under 60 bytes padded to 60, as QEMU's device pads them; its hooks a
+   length beyond the buffer, far beyond it, beyond the longest frame,
+   shorter than a header, of zero bytes, and a receive error (virtio-net:
+   the lengths and a buffer that does not exist). Piece 9 added four.
+   Checksum offload on both devices: UDP and TCP in IPv4 sent with their
+   checksums left to the device (virtio-net: to the interface's software
+   fallback) and frames with a wrong IPv4 and a wrong UDP checksum sent
+   as they are; the peer checks each with its own code (`ok ok bad-ip
+   bad-l4`) and sends them back, and the e1000e says which received
+   checksums are right and which wrong (virtio-net: not checked). The
+   receive filter: frames to another address, broadcast, a multicast
+   group and the device's own address; virtio-net passes all four, the
+   e1000e the last three. A full receive ring: the first frame holds the
+   `net` thread for 500 ms while the peer sends 800 (more than three
+   rings), all arriving in order with no error. The e1000e's throttling:
+   8,000 frames not throttled, throttled adaptively and fixed at 100
+   interrupts a second (at most two an interval, a rate well under the
+   unthrottled burst's), every frame arriving (OPOS-METRIC
+   `net_e1000e_itr`).
 3. **A normal boot** that measures the time to `OPOS-READY`.
 4. **A scripted shell session.** The harness types on the serial port and on
    the emulated PS/2 keyboard, runs `run hello`, `net` (the virtio-net on a
@@ -1142,7 +1171,9 @@ and has a regression test. The most serious:
 | USB disk unplugged / plugged back | a read in progress fails ~1 ms after QEMU's `device_del`; the disk is back with its volume mounted ~25-30 ms after `device_add` |
 | OpFS, 16 MiB sequential write + sync / read | ~59-78 / ~63-93 MiB/s (every block goes through the journaled block cache; last run 62-75 / 64-75) |
 | virtio-net to the harness's peer, 20,000 frames of 1514 bytes each way (`net_frames`; Phase 6 piece 1, three runs, system-call round trip 670-690 ns: a busy host) | received 59,500-64,700 frames a second (90-98 MB/s) with 7.7-7.8 interrupts per thousand frames; sent 23,700-23,900 a second (36 MB/s; the test writes every byte of each frame) with 2.0-2.1 interrupts per thousand; the peer took 0.31-0.34 s to write its 20,000 and saw the guest's arrive over 0.82-0.83 s |
-| A 60-byte frame to the peer's echo and back (`net_frame_rtt`, 500 round trips) | 206-214 µs on average, 159-167 µs at least, 11-13 ms at most |
+| A 60-byte frame to the peer's echo and back (`net_frame_rtt`, 500 round trips) | 206-214 µs on average, 159-167 µs at least, 11-13 ms at most (virtio-net, piece 1); in piece 9's runs virtio-net 115-241 µs and the e1000e 229-249 µs on average (about the same in each run once its throttling was adaptive; 586 µs with a fixed 8,000 interrupts a second) |
+| e1000e to the harness's peer, 20,000 frames of 1514 bytes each way (`net_frames device=e1000e`; Phase 6 piece 9, five runs, system-call round trip 380-610 ns: a busy host) | received 61,700-87,100 frames a second (93-132 MB/s; virtio-net 64,100-88,000 in the same runs) with 8.5-12.5 interrupts per thousand frames adaptive (13.7-14.9 with a fixed 8,000 a second); sent 14,800-33,000 a second (22-50 MB/s; virtio-net 22,500-50,200: the e1000e takes an MMIO write per frame), with no transmit interrupt at all |
+| e1000e receive throttling, 8,000 frames of 1514 bytes (`net_e1000e_itr`) | not throttled 72-76 interrupts in 124-127 ms; adaptive 66-86; fixed at 100 a second 20 in 126-131 ms |
 | The kernel's ChaCha20 generator (`kernel_random`) | 59-68 MB/s |
 | Idle CPU (shell waiting for input, 3 s) | 100.0 % on all 4 CPUs, 1 timer interrupt in total |
 | QEMU host CPU while OpOS idles | 0.5-1 % of one host core |
@@ -1200,6 +1231,7 @@ measured.
 | Synchronisation | Spinlocks (interrupt-safe), wait queues with timeouts, sleeping mutex, semaphore. | `mutex_counter_is_exact`, `semaphore_producer_consumer`, `spinlock_exclusion_and_irq_restore` |
 | PCI | Enumeration through ECAM (ACPI MCFG) or ports 0xCF8/0xCFC, across bridges; BAR sizing; MSI and MSI-X with masked entries. | `pci_devices_enumerated`, `device_interrupt_vectors_dispatch` |
 | Random numbers | `opos-crypto` (`crypto/`): ChaCha20 (RFC 8439), an entropy pool compressed with its block function and a fast-key-erasure generator. The kernel seeds it from RDSEED, RDRAND and TSC jitter and reseeds after every MiB; `OpGenRandom` (service 90) gives its bytes to `RtlGenRandom`, `rand_s` and `bcrypt.dll`'s `BCryptGenRandom` (preferred generator, provider handles and the RNG pseudo-handle, with Windows's errors); the installer's GUIDs come from it. | the crate's 15 host tests; `kernel_random_numbers`; `bcryptrng` and `cxxrt` (`rand_s`) compared with Windows |
+| e1000e (Phase 6 piece 9) | Intel's 82574L from its datasheet: the reset sequence, the MAC address from the receive address registers (or the NVM), the link set up through the PHY's auto-negotiation and read from STATUS, rings of 256 descriptors (legacy receive, legacy and extended transmit) with 2 KiB buffers, the receive filter (own address, broadcast, all multicast), IPv4/TCP/UDP checksums filled in on transmit through context descriptors and checked on receive, MSI-X (receive, transmit, link change) with the receive interrupt throttled adaptively (none for a frame or two at a time, 8,000 a second for batches). Every descriptor the device writes back is checked (length, end of packet, frame errors). The interface gained checksum requests with a software fallback, checksum verdicts and the filter. | every network test on both devices, `net_checksum_offload`, `net_receive_filter`, `net_full_receive_ring_holds_frames`, `net_e1000e_interrupt_throttling` |
 | Network devices (Phase 6 piece 1) | The network device interface (`drivers/net.rs`: receive and transmit rings of 2 KiB DMA buffers, borrowed received frames, frames written straight into transmit buffers and padded to 60 bytes, the MAC address, the link and its changes, counters, test hooks), the list of interfaces ("Ethernet", index 2 on), the `net` thread draining them with interrupts off while it works, and virtio-net (one receive and one transmit queue, MSI-X, VIRTIO_NET_F_MAC and F_STATUS) checking every length and buffer the device reports. `net` in the kernel shell. The harness's frame-level peer on QEMU's `-netdev stream`; every QEMU run names its network devices (`-nic none` otherwise). | `net_interface_is_listed`, `net_frames_of_every_length`, `net_frames_burst`, `net_link_down_and_up`, `net_device_reports_are_checked`; the peer's host tests; `net` in the shell step |
 | Disk drivers | AHCI (SATA), NVMe and virtio-blk. Interrupt completion, a 30 s timeout that stops the device before the buffer is released, scatter lists from any kernel buffer (unaligned ones bounced), 32-bit DMA bounce buffers, FLUSH. | `disks_read_write_flush` on each controller type |
 | Partitions | GPT read and write with CRC checks and a fallback to the backup when the primary is damaged or unreadable; protective MBR; bounds on everything a table claims. | storage host tests, `volumes_partition_format_mount` |
@@ -1279,7 +1311,7 @@ measured.
 | Timer precision | Not measured on real hardware. In QEMU on Windows, timer-driven wake-ups land up to ~2 ms late. |
 | TSC | Assumed invariant and synchronised across CPUs. Neither is checked yet. |
 | Scheduler | No CPU affinity masks (only "pinned to one CPU"), no priority inheritance, no load balancing beyond stealing by idle CPUs, no per-thread CPU-time limits. User threads all run at one priority. |
-| Network devices | virtio-net only (e1000e is piece 9), without offloads (checksums, merged receive buffers: piece 4) and without its control queue, so it passes every frame (no receive filter). A device that stops answering is not detected (no transmit timeout or reset yet). Interfaces have an index and a name but no LUID, GUID or registry configuration (piece 2). The network peer runs on the kernel self-tests' machine only; the network step with slirp and both device models swapped comes with pieces 2 and 9. A frame is refused while the link is down rather than queued. `RtlGenRandom`'s callers in other DLLs reach the kernel once per call (no per-process buffer). |
+| Network devices | virtio-net without offloads (checksums, merged receive buffers: piece 4) and without its control queue, so it passes every frame (no receive filter). The e1000e lets every multicast frame through (the stack names no groups yet), has no receive-side scaling, segmentation offload or VLANs, takes one MMIO write per frame sent (no batching), and counts no transmit errors the device reports (excess or late collisions) or missed frames (MPC). The classic `e1000` (82540EM) needs legacy interrupts and so ACPI's `_PRT` (an AML interpreter). A device that stops answering is not detected (no transmit timeout or reset yet). Interfaces have an index and a name but no LUID, GUID or registry configuration (piece 2). The network peer runs on the kernel self-tests' machine only; the network step with slirp and both device models swapped comes with pieces 2 and 9. A frame is refused while the link is down rather than queued. `RtlGenRandom`'s callers in other DLLs reach the kernel once per call (no per-process buffer). |
 | Disk drivers | One command in flight per queue (no queue depth). Device interrupts all go to the boot CPU (no interrupt remapping). A timed-out device goes offline instead of being reset and retried. No ATAPI (the CD drive is not usable after boot), no TRIM, no hot-plug of PCI disks (USB disks come and go). |
 | OpFS | No shared page cache: each volume has its own block cache, and every write goes through it. `fsck` checks but does not repair. Programs cannot create hard links; on a volume crafted to have them, deleting or renaming through one name can act on another name of the same file. A write longer than 1 MiB that fails with "too many extents" after its first step keeps the steps already written. File data overwritten in place is not journaled (ordered mode, as ext4 by default). No online resize, quotas, compression, alternate streams or security descriptors. |
 | FAT | No journal: a crash can lose or leak clusters. Volumes that need more than 64 MiB of allocation table in memory (more than 16 million clusters) are not mounted, and all FAT volumes together keep at most an eighth of RAM for their tables. FileInternalInformation changes when a file is renamed (as with Windows' FAT driver). |
@@ -1339,7 +1371,7 @@ Everything else in the specification is not started. Planned phases are in
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as does `SetSystemTime` (`GetProcessTimes` and `GetThreadTimes` work since piece 14); `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
 | Apps | App Store/installer: signed packages over HTTP or from a folder (planned, Phase 6 piece 12) | 6 |
-| Networking | e1000e, the TCP/IP stack in the kernel (ARP, IPv4, IPv6 with NDP and SLAAC, ICMP, UDP, TCP, DHCP), loopback, AFD socket objects, Winsock (ws2_32, mswsock, wsock32), DNS (dnsapi), iphlpapi, the network step with slirp: planned in Phase 6's pieces 2-9, 11 and 13 (piece 1, virtio-net and the device interface, is built; nothing receives its frames yet but the tests). TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
+| Networking | The TCP/IP stack in the kernel (ARP, IPv4, IPv6 with NDP and SLAAC, ICMP, UDP, TCP, DHCP), loopback, AFD socket objects, Winsock (ws2_32, mswsock, wsock32), DNS (dnsapi), iphlpapi, the network step with slirp: planned in Phase 6's pieces 2-8, 11 and 13 (piece 1, virtio-net and the device interface, and piece 9, the e1000e, are built; nothing receives their frames yet but the tests). TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
 | Audio & input | HD Audio driver, mixer, Windows audio APIs, XInput | 7 |
 | GPU | GPU drivers beyond the firmware framebuffer, own graphics layer | 8 |
 | Gaming | Direct3D 9/10/11/12 translation, Game Mode | 9 |

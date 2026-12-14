@@ -65,20 +65,109 @@ pub struct Offloads {
     pub rx_checksum: bool,
 }
 
-/// Which received frames the device lets through. Devices that filter by
-/// their own address, broadcast and the multicast groups the stack joins
-/// come with the e1000e and virtio-net's control queue (pieces 4 and 9).
+/// Which received frames the device lets through. Filtering by the
+/// multicast groups the stack joins comes with the stack's groups (and
+/// virtio-net's control queue, piece 4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     /// Every frame (the device cannot filter; the stack does).
     Everything,
+    /// Frames to the device's own address, broadcast frames and every
+    /// multicast frame (a device that filters, before the stack names its
+    /// groups).
+    OwnAndMulticast,
 }
 
-/// What the device says about a received frame's checksums (verdicts come
-/// with checksum offload, piece 4).
+/// What the device says about a received frame's checksums.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Checksum {
+    /// The device checked nothing (no offload, or not an IP frame).
     NotChecked,
+    /// The device checked: per field, whether the checksum was right
+    /// (None where it did not check, e.g. a protocol it does not know).
+    Checked { ipv4: Option<bool>, l4: Option<bool> },
+}
+
+/// Checksums a frame asks the device to fill in as it is sent
+/// ([`Device::transmit_with`]). Offsets count from the start of the frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxChecksum {
+    /// The IPv4 header starting here gets its header checksum (the field
+    /// is ignored beforehand).
+    pub ipv4_header: Option<u16>,
+    /// A TCP or UDP checksum.
+    pub l4: Option<L4Checksum>,
+}
+
+/// A TCP or UDP checksum to fill in: the ones' complement sum from `start`
+/// to the end of the frame, written at `start + offset`. Beforehand the
+/// field holds the sum of the pseudo-header (folded, not complemented), as
+/// Intel's and virtio's devices both expect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L4Checksum {
+    pub start: u16,
+    /// 16 for TCP, 6 for UDP.
+    pub offset: u16,
+}
+
+impl L4Checksum {
+    pub fn is_tcp(&self) -> bool {
+        self.offset == 16
+    }
+}
+
+/// The ones' complement sum of `bytes` (big-endian 16-bit words, an odd
+/// last byte padded with zero), not folded.
+pub fn ones_sum(bytes: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    let mut words = bytes.chunks_exact(2);
+    for w in &mut words {
+        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([w[0], w[1]])));
+        if sum >= 0xFFFF_0000 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+    }
+    if let [b] = words.remainder() {
+        sum = sum.wrapping_add(u32::from(*b) << 8);
+    }
+    sum
+}
+
+/// Folds a sum to 16 bits.
+pub fn fold(mut sum: u32) -> u16 {
+    while sum > 0xFFFF {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    sum as u16
+}
+
+/// Fills in the checksums `csum` asks for, in software (for devices that
+/// cannot; the frame is the stack's own, but offsets beyond it are
+/// ignored rather than followed).
+pub fn complete_checksums(frame: &mut [u8], csum: TxChecksum) {
+    if let Some(ip) = csum.ipv4_header {
+        let ip = usize::from(ip);
+        if let Some(&vihl) = frame.get(ip) {
+            let end = ip + usize::from(vihl & 0xF) * 4;
+            if end >= ip + 20 && end <= frame.len() {
+                frame[ip + 10..ip + 12].fill(0);
+                let c = !fold(ones_sum(&frame[ip..end]));
+                frame[ip + 10..ip + 12].copy_from_slice(&c.to_be_bytes());
+            }
+        }
+    }
+    if let Some(l4) = csum.l4 {
+        let (start, at) = (usize::from(l4.start), usize::from(l4.start) + usize::from(l4.offset));
+        if at + 2 <= frame.len() {
+            // The field holds the pseudo-header's sum: it is summed too.
+            let mut c = !fold(ones_sum(&frame[start..]));
+            if c == 0 && !l4.is_tcp() {
+                // UDP sends a computed zero as all ones (zero means none).
+                c = 0xFFFF;
+            }
+            frame[at..at + 2].copy_from_slice(&c.to_be_bytes());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -106,6 +195,9 @@ pub enum Fault {
     RxLength(u32),
     /// The next received frame is reported in a buffer that does not exist.
     RxUnknownBuffer,
+    /// The device marks the next received frame bad (a CRC, symbol or
+    /// sequence error).
+    RxError,
 }
 
 /// A device's counters, kept by its driver.
@@ -182,6 +274,15 @@ pub trait Device: Send + Sync {
     /// Sends a frame of `len` bytes, which `fill` writes into a transmit
     /// buffer (zeroed beyond `len` up to [`MIN_TX_FRAME`]). Never waits.
     fn transmit(&self, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError>;
+    /// [`transmit`](Self::transmit) with the checksums `csum` asks for
+    /// filled in: by the device when its [`offloads`](Self::offloads) say
+    /// it can, in software otherwise.
+    fn transmit_with(&self, len: usize, csum: TxChecksum, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
+        self.transmit(len, &mut |b| {
+            fill(b);
+            complete_checksums(b, csum);
+        })
+    }
     /// Takes back the transmit buffers the device has finished with;
     /// returns how many.
     fn reclaim(&self) -> usize;
@@ -230,9 +331,15 @@ impl Interface {
 
     /// Sends a frame, waiting up to `timeout_us` for a transmit buffer.
     pub fn send_wait(&self, len: usize, timeout_us: u64, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
+        self.send_wait_with(len, TxChecksum::default(), timeout_us, fill)
+    }
+
+    /// [`send_wait`](Self::send_wait) with checksums filled in.
+    pub fn send_wait_with(&self, len: usize, csum: TxChecksum, timeout_us: u64, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
         let deadline = crate::arch::cpu::rdtsc().saturating_add(crate::time::us_to_ticks(timeout_us));
         loop {
-            match self.dev.transmit(len, fill) {
+            let r = if csum == TxChecksum::default() { self.dev.transmit(len, fill) } else { self.dev.transmit_with(len, csum, fill) };
+            match r {
                 Err(TxError::Full) => {
                     if self.dev.reclaim() == 0 && !self.dev.wait_tx(deadline) {
                         return Err(TxError::Full);

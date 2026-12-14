@@ -394,13 +394,14 @@ fn test() -> Result<(), String> {
 /// keys, moves, clicks, wheel turns and absolute positions with
 /// `OPOS-INJECT <spec>` lines, which the harness injects into the PS/2 or
 /// USB devices with `input-send-event` (and USB devices are unplugged and
-/// plugged back the same way). A virtio-net is linked to the harness's
-/// network peer ([`netpeer`]): the network tests ask for its scripts with
-/// `OPOS-NETPEER <script>` lines and get the verdict typed back on the
-/// serial port.
+/// plugged back the same way). Each network device model
+/// ([`netpeer::MODELS`]: virtio-net and e1000e) is linked to a network peer
+/// of its own ([`netpeer`]): the network tests ask for its scripts with
+/// `OPOS-NETPEER@<link> <script>` lines and get the verdict typed back on
+/// the serial port.
 fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
-    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 6 USB devices with a USB disk, a second display on virtio-gpu, virtio-net to the network peer)"));
+    step(&format!("Kernel self-tests in QEMU ({TEST_CPUS} CPUs, {TEST_MEMORY_MB} MiB, TCG, 3 disks, 6 USB devices with a USB disk, a second display on virtio-gpu, virtio-net and e1000e to network peers)"));
     let disks = test_disks(dir, "test")?;
     // The USB disk (usb-storage on the xHCI controller), counted with the
     // others.
@@ -416,7 +417,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
-        cmdline: Some(format!("opos.test opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics=1{}", disks.len() + 1, only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
+        cmdline: Some(format!("opos.test opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{}", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
@@ -428,9 +429,15 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     cmd.args(qemu::usb_storage_args(&usb_disk));
     // A virtio-gpu next to the VGA, for the driver's self-tests.
     cmd.args(qemu::second_gpu_args());
-    // A virtio-net on a stream link to the harness's peer.
-    let mut peer = netpeer::Peer::listen()?;
-    cmd.args(peer.qemu_args());
+    // Each network device model on a stream link to a peer of its own.
+    let mut peers = Vec::new();
+    for (link, model) in netpeer::MODELS.into_iter().enumerate() {
+        let peer = netpeer::Peer::listen_for(link, model)?;
+        cmd.args(peer.qemu_args());
+        peers.push(peer);
+    }
+    // The verdict last typed, for OPOS-NETPEER-AGAIN.
+    let mut last_verdict = String::new();
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
     let mut injected = 0;
@@ -446,15 +453,20 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
                     Some(l) if l.contains("OPOS-NETPEER-AGAIN") && !l.contains("OPOS-TEST-RESULT") => {
                         // The guest got the verdict cut short: type it again.
                         retyped += 1;
-                        if let Err(e) = s.send_serial(&format!("netpeer: {}\n", peer.last_verdict)) {
+                        if let Err(e) = s.send_serial(&format!("netpeer: {last_verdict}\n")) {
                             problems.push(format!("answering the network peer again: {e}"));
                         }
                     }
-                    Some(l) if l.contains("OPOS-NETPEER ") && !l.contains("OPOS-TEST-RESULT") => {
-                        let script = l.split_once("OPOS-NETPEER ").map_or("", |x| x.1.trim()).to_string();
+                    Some(l) if netpeer::parse_request(&l).is_some() && !l.contains("OPOS-TEST-RESULT") => {
+                        let (link, script) = netpeer::parse_request(&l).unwrap_or_default();
+                        let Some(peer) = peers.get_mut(link) else {
+                            problems.push(format!("the guest asked for network peer {link}, which does not exist"));
+                            continue;
+                        };
                         match peer.answer(&script, &mut qmp) {
                             Ok(verdict) => {
-                                println!("  > network peer: {script}: {verdict}");
+                                println!("  > network peer {link} ({:?}): {script}: {verdict}", peer.model);
+                                last_verdict = verdict.clone();
                                 scripts += 1;
                                 if let Err(e) = s.send_serial(&format!("netpeer: {verdict}\n")) {
                                     problems.push(format!("answering the network script {script:?}: {e}"));
@@ -482,8 +494,10 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     let status = s.wait_exit(secs(15));
     let (lines, stderr) = s.finish();
     write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
-    if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
-        problems.push(format!("network peer: {why}"));
+    for peer in &peers {
+        if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
+            problems.push(format!("network peer {} ({:?}): {why}", peer.link, peer.model));
+        }
     }
     let Some(result) = result else {
         if !stderr.trim().is_empty() {
@@ -506,9 +520,13 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     if injected == 0 && only.is_none() {
         return Err("the kernel's input test asked for no input to inject".into());
     }
+    let links: Vec<String> = peers
+        .iter()
+        .map(|p| format!("{:?}: {} frames sent to the guest, {} received, {} of them not test frames (EtherTypes {:04x?})", p.model, p.sent, p.received, p.foreign, p.foreign_types))
+        .collect();
     report.push_str(&format!(
-        "kernel self-tests: {pass} passed, 0 failed ({injected} input injections, {scripts} network peer scripts: {} frames sent to the guest, {} received, {} of them not test frames (EtherTypes {:04x?}, sent while the firmware ran), {retyped} verdicts typed again)\n",
-        peer.sent, peer.received, peer.foreign, peer.foreign_types
+        "kernel self-tests: {pass} passed, 0 failed ({injected} input injections, {scripts} network peer scripts; {}; {retyped} verdicts typed again)\n",
+        links.join("; ")
     ));
     // Metrics come from the kernel and from user programs ("[name:pid] ...").
     for l in &lines {

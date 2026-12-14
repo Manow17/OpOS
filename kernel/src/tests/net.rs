@@ -1,14 +1,22 @@
 //! Self-tests of the network devices against the harness's frame-level
-//! peer (`xtask/src/netpeer`), on a lossless, ordered QEMU stream link.
+//! peers (`xtask/src/netpeer`), on lossless, ordered QEMU stream links.
 //!
-//! A test asks for a peer script with an `OPOS-NETPEER <script>` line; the
-//! harness runs it and types `netpeer: <verdict>` back on the serial port,
-//! which the test reads from the shell's input stream (the shell does not
-//! run during the self-tests).
+//! The harness gives the machine one device of each model it tests
+//! (virtio-net and e1000e), each on a link to a peer of its own; the
+//! guest's address on link `n` is the harness's address with `n` added to
+//! its last byte, which is how a test finds a device's peer. Every test
+//! below runs on every device (as the desktop's scenes run on both display
+//! back ends), except the one named for e1000e.
 //!
-//! * `net_interface_is_listed`: the interfaces the harness asked for, the
-//!   first with Windows's name and index, the harness's MAC address, the
-//!   link up, an MTU of 1500 and every transmit buffer free.
+//! A test asks for a peer script with an `OPOS-NETPEER@<link> <script>`
+//! line; the harness runs it and types `netpeer: <verdict>` back on the
+//! serial port, which the test reads from the shell's input stream (the
+//! shell does not run during the self-tests).
+//!
+//! * `net_interface_is_listed`: the interfaces the harness asked for, with
+//!   Windows's names and indexes, the harness's MAC addresses, the link up,
+//!   the filter and offloads each model has, and every transmit buffer
+//!   free.
 //! * `net_frames_of_every_length`: test frames of every length from 14 to
 //!   1514 bytes received and sent, byte for byte (those under 60 bytes
 //!   arrive at the peer padded with zeros); 13- and 1515-byte frames
@@ -16,18 +24,35 @@
 //! * `net_frames_burst`: 20,000 frames of 1514 bytes each way, in order,
 //!   none lost (both rings wrap many times); round trips through the
 //!   peer's echo. OPOS-METRIC `net_frames` (frames and MB a second each
-//!   way, interrupts per thousand frames) and `net_frame_rtt`.
+//!   way, interrupts per thousand frames) and `net_frame_rtt`, per device.
 //! * `net_link_down_and_up`: QMP `set_link` takes the link down and up; the
-//!   change comes as a configuration interrupt, the sink hears of it,
-//!   frames are refused while it is down and flow again afterwards.
+//!   change comes as an interrupt, the sink hears of it, frames are refused
+//!   while it is down and flow again afterwards.
 //! * `net_device_reports_are_checked`: a test hook makes the device report
 //!   a length beyond its buffer, beyond the longest frame, shorter than a
-//!   header, and a buffer that does not exist: each refused and counted,
-//!   never handed on, and the ring keeps all its buffers.
+//!   header, a buffer that does not exist (virtio-net) and a receive error
+//!   (e1000e): each refused and counted, never handed on, and the ring
+//!   keeps all its buffers.
+//! * `net_checksum_offload`: UDP and TCP in IPv4 sent with their checksums
+//!   left to the device (or, without the offload, to the interface's
+//!   software fallback), and frames with a wrong IPv4 or UDP checksum: the
+//!   peer checks each with its own code and sends it back, and a device
+//!   that checks received checksums says which are wrong.
+//! * `net_receive_filter`: frames to another address, to broadcast, to a
+//!   multicast group and to the device's own address; each device passes
+//!   what its filter says.
+//! * `net_full_receive_ring_holds_frames`: the `net` thread is held while
+//!   the peer sends three rings' worth of frames; the device stops taking
+//!   them when its ring is full and nothing is lost.
+//! * `net_e1000e_interrupt_throttling`: the e1000e's receive interrupts
+//!   fixed at 100 a second keep to that interval during a burst, a rate
+//!   well under the one the burst takes unthrottled (the driver's adaptive
+//!   throttling is measured too); every frame arrives (OPOS-METRIC
+//!   `net_e1000e_itr`).
 
 use super::TestResult;
 use crate::arch::cpu;
-use crate::drivers::net::{self, Checksum, Fault, Interface, Link, RxInfo, Sink, TxError};
+use crate::drivers::net::{self, Checksum, Fault, Interface, L4Checksum, Link, RxInfo, Sink, TxChecksum, TxError};
 use crate::drivers::virtio_net::{BUF, NET_HDR};
 use crate::sched::{Mutex, WaitQueue, WaitResult};
 use crate::{fwcfg, time};
@@ -37,14 +62,17 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-/// The guest's address, as the harness gives it to QEMU.
+/// The guest's address on link 0, as the harness gives it to QEMU.
 const GUEST_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-/// The peer's address.
+/// The peers' address.
 const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x5E, 0x00, 0x00, 0x01];
 const ETHERTYPE_TEST: u16 = 0x88B5;
 const BURST: u32 = 20_000;
 const BURST_LEN: usize = 1514;
 const ROUND_TRIPS: u32 = 500;
+/// The e1000e's receive buffers (the descriptor reports the frame's length
+/// alone: no header in front of it).
+const E1000E_BUF: usize = 2048;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -61,10 +89,116 @@ macro_rules! check {
 
 // ------------------------------------------------------ the peer's side ----
 
-/// Asks the harness for a peer script.
-fn ask(script: &str) {
-    while crate::input::try_read_byte().is_some() {}
-    kprintln!("OPOS-NETPEER {script}");
+/// The device models the harness links to peers, in link order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Model {
+    VirtioNet,
+    E1000e,
+}
+
+impl Model {
+    fn of(link: usize) -> Option<Model> {
+        [Model::VirtioNet, Model::E1000e].get(link).copied()
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Model::VirtioNet => "virtio-net",
+            Model::E1000e => "e1000e",
+        }
+    }
+
+    /// The shortest frame the device hands on: QEMU's e1000e pads shorter
+    /// ones with zeros to 60 bytes, as a frame on a real wire would be
+    /// (virtio-net passes them as they are).
+    fn rx_min(self) -> usize {
+        match self {
+            Model::VirtioNet => 14,
+            Model::E1000e => 60,
+        }
+    }
+
+    /// Bytes the device reports in front of a received frame, and its
+    /// receive buffers' size (what the length hooks are measured against).
+    fn rx_layout(self) -> (usize, usize) {
+        match self {
+            Model::VirtioNet => (NET_HDR, BUF),
+            Model::E1000e => (0, E1000E_BUF),
+        }
+    }
+}
+
+/// A device on a link to one of the harness's peers.
+struct Wire {
+    iface: Arc<Interface>,
+    link: usize,
+    model: Model,
+    /// The guest's address on this link.
+    mac: [u8; 6],
+}
+
+impl Wire {
+    /// Asks this link's peer for a script.
+    fn ask(&self, script: &str) {
+        while crate::input::try_read_byte().is_some() {}
+        kprintln!("OPOS-NETPEER@{} {script}", self.link);
+    }
+
+    fn peer(&self, script: &str, timeout_ms: u64) -> Result<String, String> {
+        self.ask(script);
+        verdict(timeout_ms)
+    }
+
+    fn expected(&self, seq: u32, len: usize) -> Vec<u8> {
+        let mut f = alloc::vec![0u8; len];
+        test_frame(&mut f, self.mac, PEER_MAC, seq);
+        f
+    }
+
+    /// Test frame `seq` of `len` bytes as this device hands it on (padded
+    /// to [`Model::rx_min`]).
+    fn expected_rx(&self, seq: u32, len: usize) -> Vec<u8> {
+        let mut f = self.expected(seq, len);
+        f.resize(len.max(self.model.rx_min()), 0);
+        f
+    }
+
+    fn send(&self, seq: u32, len: usize) -> Result<(), String> {
+        self.iface.send_wait(len, 10_000_000, &mut |b| test_frame(b, PEER_MAC, self.mac, seq)).map_err(|e| format!("sending frame {seq} ({len} bytes): {e:?}"))
+    }
+}
+
+/// The devices on the peers' links, by link. Each must be there: the
+/// harness asked for one of each model.
+fn wires() -> Result<Vec<Wire>, String> {
+    check!(fwcfg::has_flag("opos.netpeer"), "the harness did not link network devices to its peers (no opos.netpeer)");
+    let mut out: Vec<Wire> = Vec::new();
+    for iface in net::interfaces() {
+        let mac = iface.dev.mac();
+        if mac[..5] != GUEST_MAC[..5] {
+            continue;
+        }
+        let link = usize::from(mac[5].wrapping_sub(GUEST_MAC[5]));
+        let Some(model) = Model::of(link) else { continue };
+        out.push(Wire { iface, link, model, mac });
+    }
+    out.sort_by_key(|w| w.link);
+    for (link, w) in out.iter().enumerate() {
+        check!(w.link == link, "no device on the peer's link {link}");
+    }
+    let names: Vec<&str> = out.iter().map(|w| w.model.name()).collect();
+    check!(names == ["virtio-net", "e1000e"], "devices on the peers' links: {names:?}, expected virtio-net and e1000e");
+    Ok(out)
+}
+
+/// Runs `f` on every device, each after its peer's queue is emptied of
+/// whatever an earlier test left in it.
+fn each_wire(mut f: impl FnMut(&Wire) -> TestResult) -> TestResult {
+    for w in wires()? {
+        let r = w.peer("drain 200", 60_000).and_then(|v| if v.starts_with("drained ") { Ok(()) } else { Err(format!("drain: the peer says {v:?}")) });
+        r.and_then(|()| f(&w)).map_err(|e| format!("{} ({}): {e}", w.model.name(), w.iface.name))?;
+    }
+    Ok(())
 }
 
 /// One line from the serial port: None if none comes by `deadline`, or
@@ -116,11 +250,6 @@ fn verdict(timeout_ms: u64) -> Result<String, String> {
     Err(format!("the network peer's verdict never came whole: {garbled:?}"))
 }
 
-fn peer(script: &str, timeout_ms: u64) -> Result<String, String> {
-    ask(script);
-    verdict(timeout_ms)
-}
-
 /// Byte `k` (`k` >= 18) of test frame `seq`: the rule the peer uses
 /// (`xtask/src/netpeer/frame.rs`), written again here.
 fn pattern_byte(seq: u32, k: usize) -> u8 {
@@ -139,12 +268,6 @@ fn test_frame(out: &mut [u8], dst: [u8; 6], src: [u8; 6], seq: u32) {
     }
 }
 
-fn expected(seq: u32, len: usize) -> Vec<u8> {
-    let mut f = alloc::vec![0u8; len];
-    test_frame(&mut f, GUEST_MAC, PEER_MAC, seq);
-    f
-}
-
 fn seq_of(frame: &[u8]) -> Option<u32> {
     let s = frame.get(14..18)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
@@ -152,18 +275,28 @@ fn seq_of(frame: &[u8]) -> Option<u32> {
 
 // ------------------------------------------------------------- sinks ----
 
-/// Keeps every frame and link change.
+/// Keeps every frame (with what the device said about it) and link change.
 struct Collect {
-    frames: Mutex<Vec<Vec<u8>>>,
+    frames: Mutex<Vec<(Vec<u8>, RxInfo)>>,
     links: Mutex<Vec<Link>>,
     count: AtomicUsize,
     link_count: AtomicUsize,
     waiters: WaitQueue,
+    /// While set, the first frame holds the `net` thread for this many
+    /// milliseconds.
+    hold_ms: AtomicU64,
 }
 
 impl Collect {
     fn new() -> Arc<Collect> {
-        Arc::new(Collect { frames: Mutex::new(Vec::new()), links: Mutex::new(Vec::new()), count: AtomicUsize::new(0), link_count: AtomicUsize::new(0), waiters: WaitQueue::new() })
+        Arc::new(Collect {
+            frames: Mutex::new(Vec::new()),
+            links: Mutex::new(Vec::new()),
+            count: AtomicUsize::new(0),
+            link_count: AtomicUsize::new(0),
+            waiters: WaitQueue::new(),
+            hold_ms: AtomicU64::new(0),
+        })
     }
 
     /// Waits until `n` frames have come in all.
@@ -177,20 +310,26 @@ impl Collect {
         self.waiters.wait_timeout(|| self.link_count.load(Ordering::Acquire) >= n, Some(deadline), || false) == WaitResult::Satisfied
     }
 
-    fn take(&self) -> Vec<Vec<u8>> {
+    fn take_all(&self) -> Vec<(Vec<u8>, RxInfo)> {
         let v = core::mem::take(&mut *self.frames.lock());
         self.count.store(0, Ordering::Release);
         v
+    }
+
+    /// The frames, after checking that the device checked no checksum of
+    /// any (test frames are not IP).
+    fn take(&self) -> Vec<Vec<u8>> {
+        self.take_all().into_iter().map(|(f, i)| if i.checksum == Checksum::NotChecked { f } else { Vec::new() }).collect()
     }
 }
 
 impl Sink for Collect {
     fn frame(&self, _iface: &Interface, frame: &[u8], info: RxInfo) {
-        // No checksum offload was negotiated: the device checks nothing.
-        if info.checksum != Checksum::NotChecked {
-            return;
+        let hold = self.hold_ms.swap(0, Ordering::AcqRel);
+        if hold != 0 {
+            crate::sched::sleep_ms(hold);
         }
-        self.frames.lock().push(frame.to_vec());
+        self.frames.lock().push((frame.to_vec(), info));
         self.count.fetch_add(1, Ordering::AcqRel);
         self.waiters.wake_all();
     }
@@ -206,12 +345,31 @@ impl Sink for Collect {
 /// number, a sample of bytes in every frame and every byte of every 100th.
 struct Burst {
     len: usize,
+    n: u32,
+    mac: [u8; 6],
     next: AtomicU32,
     first: AtomicU64,
     last: AtomicU64,
     bad: Mutex<Option<String>>,
     failed: AtomicU32,
     waiters: WaitQueue,
+}
+
+impl Burst {
+    fn new(mac: [u8; 6], n: u32, len: usize) -> Arc<Burst> {
+        Arc::new(Burst { len, n, mac, next: AtomicU32::new(0), first: AtomicU64::new(0), last: AtomicU64::new(0), bad: Mutex::new(None), failed: AtomicU32::new(0), waiters: WaitQueue::new() })
+    }
+
+    /// Waits for the whole burst; the frames that came.
+    fn wait(&self, timeout_ms: u64) -> Result<u32, String> {
+        let deadline = cpu::rdtsc() + time::us_to_ticks(timeout_ms * 1000);
+        let done = || self.next.load(Ordering::Acquire) >= self.n || self.failed.load(Ordering::Acquire) != 0;
+        self.waiters.wait_timeout(done, Some(deadline), || false);
+        match self.bad.lock().take() {
+            Some(bad) => Err(bad),
+            None => Ok(self.next.load(Ordering::Acquire)),
+        }
+    }
 }
 
 impl Sink for Burst {
@@ -223,9 +381,9 @@ impl Sink for Burst {
         }
         self.last.store(now, Ordering::Relaxed);
         let full = seq % 100 == 0;
-        let sample = [18usize, 19, 100, 777, self.len - 2, self.len - 1];
+        let sample = [18usize, 19, 100, 777, self.len - 2, self.len - 1].map(|k| k.min(self.len - 1));
         let ok = f.len() == self.len
-            && f[..6] == GUEST_MAC
+            && f[..6] == self.mac
             && f[6..12] == PEER_MAC
             && seq_of(f) == Some(seq)
             && if full { (18..f.len()).all(|k| f[k] == pattern_byte(seq, k)) } else { sample.iter().all(|&k| f[k] == pattern_byte(seq, k)) };
@@ -233,7 +391,7 @@ impl Sink for Burst {
             *self.bad.lock() = Some(format!("burst frame {seq}: {} bytes, sequence {:?}, not the frame sent", f.len(), seq_of(f)));
         }
         self.next.store(seq + 1, Ordering::Release);
-        if seq + 1 == BURST || !ok {
+        if seq + 1 == self.n || !ok {
             self.waiters.wake_all();
         }
     }
@@ -257,34 +415,19 @@ impl Drop for SinkGuard<'_> {
     }
 }
 
-/// The interface on the peer's link (the first), with the peer's queue
-/// emptied of whatever an earlier test left in it.
-fn peer_interface() -> Result<Arc<Interface>, String> {
-    check!(fwcfg::has_flag("opos.netpeer"), "the harness did not link a network device to its peer (no opos.netpeer)");
-    let list = net::interfaces();
-    let iface = list.into_iter().next().ok_or_else(|| String::from("no network interface"))?;
-    let v = peer("drain 200", 60_000)?;
-    check!(v.starts_with("drained "), "drain: the peer says {v:?}");
-    Ok(iface)
-}
-
 /// Brings the link back up if a test fails while it is down.
-struct LinkGuard<'a>(&'a Interface);
+struct LinkGuard<'a>(&'a Wire);
 
 impl Drop for LinkGuard<'_> {
     fn drop(&mut self) {
-        if !self.0.dev.link().up {
-            let _ = peer("link up", 30_000);
+        if !self.0.iface.dev.link().up {
+            let _ = self.0.peer("link up", 30_000);
             let deadline = cpu::rdtsc() + time::us_to_ticks(5_000_000);
-            while !self.0.dev.link().up && cpu::rdtsc() < deadline {
+            while !self.0.iface.dev.link().up && cpu::rdtsc() < deadline {
                 crate::sched::sleep_ms(5);
             }
         }
     }
-}
-
-fn send(iface: &Interface, seq: u32, len: usize) -> Result<(), String> {
-    iface.send_wait(len, 10_000_000, &mut |b| test_frame(b, PEER_MAC, GUEST_MAC, seq)).map_err(|e| format!("sending frame {seq} ({len} bytes): {e:?}"))
 }
 
 /// `a` per second when `n` took `ticks`, in hundredths.
@@ -332,231 +475,440 @@ pub fn net_interface_is_listed() -> TestResult {
         let n: usize = n.parse().map_err(|_| "bad opos.expect_nics")?;
         check!(list.len() == n, "{} network interface(s), expected {n}", list.len());
     }
-    let iface = peer_interface()?;
-    check!(iface.index == net::LOOPBACK_INDEX + 1 && iface.name == "Ethernet", "first interface: {} {:?}", iface.index, iface.name);
-    for (k, i) in list.iter().enumerate().skip(1) {
-        check!(i.name == format!("Ethernet {}", k + 1) && i.index == iface.index + k as u32, "interface {k}: {} {:?}", i.index, i.name);
+    for (k, i) in list.iter().enumerate() {
+        let name = if k == 0 { String::from("Ethernet") } else { format!("Ethernet {}", k + 1) };
+        check!(i.name == name && i.index == net::LOOPBACK_INDEX + 1 + k as u32, "interface {k}: {} {:?}", i.index, i.name);
     }
-    let d = &iface.dev;
-    check!(d.describe().starts_with("virtio-net "), "device {:?}", d.describe());
-    check!(d.mac() == GUEST_MAC, "MAC {} (the harness gave {})", net::mac_string(&d.mac()), net::mac_string(&GUEST_MAC));
-    check!(d.link().up, "the link is down");
-    check!(d.filter() == net::Filter::Everything && d.offloads() == net::Offloads::default(), "filter or offloads");
-    let free = d.tx_capacity();
-    check!((2..=256).contains(&free) && d.tx_free() <= free, "{} of {free} transmit buffers free", d.tx_free());
-    let c = d.counters().snapshot();
-    check!(c.rx_errors == 0 && c.tx_errors == 0 && c.tx_bad_completions == 0, "errors before any test: {c:?}");
-    kprintln!("  {} {}: {}, MAC {}, link up, {} transmit buffers", iface.index, iface.name, d.describe(), net::mac_string(&d.mac()), free);
-    Ok(())
+    each_wire(|w| {
+        let d = &w.iface.dev;
+        check!(d.describe().starts_with(&format!("{} ", w.model.name())), "device {:?}", d.describe());
+        let link = d.link();
+        check!(link.up, "the link is down");
+        let all = net::Offloads { tx_ipv4_checksum: true, tx_l4_checksum: true, rx_checksum: true };
+        match w.model {
+            Model::VirtioNet => check!(d.filter() == net::Filter::Everything && d.offloads() == net::Offloads::default(), "filter {:?}, offloads {:?}", d.filter(), d.offloads()),
+            Model::E1000e => {
+                check!(d.filter() == net::Filter::OwnAndMulticast && d.offloads() == all, "filter {:?}, offloads {:?}", d.filter(), d.offloads());
+                check!(link.mbps == 1000, "the link says {} Mb/s", link.mbps);
+            }
+        }
+        let free = d.tx_capacity();
+        check!((2..=256).contains(&free) && d.tx_free() <= free, "{} of {free} transmit buffers free", d.tx_free());
+        let c = d.counters().snapshot();
+        check!(c.rx_errors == 0 && c.tx_errors == 0 && c.tx_bad_completions == 0, "errors before any test: {c:?}");
+        kprintln!("  {} {}: {}, MAC {}, link up, {} Mb/s, {} transmit buffers", w.iface.index, w.iface.name, d.describe(), net::mac_string(&d.mac()), link.mbps, free);
+        Ok(())
+    })
 }
 
 pub fn net_frames_of_every_length() -> TestResult {
-    let iface = peer_interface()?;
-    let c0 = iface.dev.counters().snapshot();
-    let sink = Collect::new();
-    let _guard = SinkGuard::set(&iface, sink.clone());
+    each_wire(|w| {
+        let iface = &w.iface;
+        let c0 = iface.dev.counters().snapshot();
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(iface, sink.clone());
 
-    // Received: every length from 14 (a bare header) to 1514.
-    let v = peer("rx-lengths 14 1514", 120_000)?;
-    check!(v == "sent 1501", "rx-lengths: the peer says {v:?}");
-    check!(sink.wait_frames(1501, 60_000), "only {} of 1501 frames arrived", sink.count.load(Ordering::Acquire));
-    let frames = sink.take();
-    for (i, f) in frames.iter().enumerate() {
-        let len = 14 + i;
-        check!(*f == expected(len as u32, len), "received frame {i}: {} bytes, expected the {len}-byte test frame", f.len());
-    }
+        // Received: every length from 14 (a bare header) to 1514.
+        let v = w.peer("rx-lengths 14 1514", 120_000)?;
+        check!(v == "sent 1501", "rx-lengths: the peer says {v:?}");
+        check!(sink.wait_frames(1501, 60_000), "only {} of 1501 frames arrived", sink.count.load(Ordering::Acquire));
+        let frames = sink.take();
+        for (i, f) in frames.iter().enumerate() {
+            let len = 14 + i;
+            check!(*f == w.expected_rx(len as u32, len), "received frame {i}: {} bytes, expected the {len}-byte test frame (an empty one: the device checked a checksum)", f.len());
+        }
 
-    // Sent: every length, those under 60 bytes padded by the driver.
-    ask("tx-lengths 14 1514");
-    for len in 14..=1514usize {
-        send(&iface, len as u32, len)?;
-    }
-    let v = verdict(120_000)?;
-    check!(v == "ok 1501", "tx-lengths: the peer says {v:?}");
+        // Sent: every length, those under 60 bytes padded by the driver.
+        w.ask("tx-lengths 14 1514");
+        for len in 14..=1514usize {
+            w.send(len as u32, len)?;
+        }
+        let v = verdict(120_000)?;
+        check!(v == "ok 1501", "tx-lengths: the peer says {v:?}");
 
-    // Lengths no frame may have are refused, and nothing leaves.
-    for len in [0usize, 13, 1515, 2048] {
-        let r = iface.dev.transmit(len, &mut |b| b.fill(0xEE));
-        check!(r == Err(TxError::Length), "a {len}-byte frame: {r:?}");
-    }
-    let v = peer("expect-none 300", 30_000)?;
-    check!(v == "none", "after the refused frames the peer says {v:?}");
-    let c1 = iface.dev.counters().snapshot();
-    check!(c1.rx_frames - c0.rx_frames == 1501 && c1.tx_frames - c0.tx_frames == 1501, "counted {} received and {} sent", c1.rx_frames - c0.rx_frames, c1.tx_frames - c0.tx_frames);
-    let bytes: u64 = (14..=1514u64).sum();
-    let padded: u64 = (14..=1514u64).map(|l| l.max(60)).sum();
-    check!(c1.rx_bytes - c0.rx_bytes == bytes && c1.tx_bytes - c0.tx_bytes == padded, "byte counts {} and {}", c1.rx_bytes - c0.rx_bytes, c1.tx_bytes - c0.tx_bytes);
-    check!(c1.rx_errors == c0.rx_errors && c1.tx_errors - c0.tx_errors == 4, "errors: {c1:?}");
-    Ok(())
+        // Lengths no frame may have are refused, and nothing leaves.
+        for len in [0usize, 13, 1515, 2048] {
+            let r = iface.dev.transmit(len, &mut |b| b.fill(0xEE));
+            check!(r == Err(TxError::Length), "a {len}-byte frame: {r:?}");
+        }
+        let v = w.peer("expect-none 300", 30_000)?;
+        check!(v == "none", "after the refused frames the peer says {v:?}");
+        let c1 = iface.dev.counters().snapshot();
+        check!(c1.rx_frames - c0.rx_frames == 1501 && c1.tx_frames - c0.tx_frames == 1501, "counted {} received and {} sent", c1.rx_frames - c0.rx_frames, c1.tx_frames - c0.tx_frames);
+        let bytes: u64 = (14..=1514u64).map(|l| l.max(w.model.rx_min() as u64)).sum();
+        let padded: u64 = (14..=1514u64).map(|l| l.max(60)).sum();
+        check!(c1.rx_bytes - c0.rx_bytes == bytes && c1.tx_bytes - c0.tx_bytes == padded, "byte counts {} and {}", c1.rx_bytes - c0.rx_bytes, c1.tx_bytes - c0.tx_bytes);
+        check!(c1.rx_errors == c0.rx_errors && c1.tx_errors - c0.tx_errors == 4, "errors: {c1:?}");
+        Ok(())
+    })
 }
 
 pub fn net_frames_burst() -> TestResult {
-    let iface = peer_interface()?;
-    let d = &iface.dev;
-    let ring = d.tx_capacity();
+    each_wire(|w| {
+        let iface = &w.iface;
+        let d = &iface.dev;
+        let ring = d.tx_capacity();
 
-    // Received.
-    let burst = Arc::new(Burst {
-        len: BURST_LEN,
-        next: AtomicU32::new(0),
-        first: AtomicU64::new(0),
-        last: AtomicU64::new(0),
-        bad: Mutex::new(None),
-        failed: AtomicU32::new(0),
-        waiters: WaitQueue::new(),
-    });
-    let c0 = d.counters().snapshot();
-    let wake0 = net::wakeups();
-    let rx_verdict = {
-        let _guard = SinkGuard::set(&iface, burst.clone());
-        let v = peer(&format!("rx-burst {BURST} {BURST_LEN}"), 300_000)?;
-        let deadline = cpu::rdtsc() + time::us_to_ticks(120_000_000);
-        let done = || burst.next.load(Ordering::Acquire) >= BURST || burst.failed.load(Ordering::Acquire) != 0;
-        burst.waiters.wait_timeout(done, Some(deadline), || false);
-        v
-    };
-    if let Some(bad) = burst.bad.lock().take() {
-        return Err(bad);
-    }
-    let got = burst.next.load(Ordering::Acquire);
-    check!(got == BURST, "{got} of {BURST} frames arrived (peer: {rx_verdict:?})");
-    let c1 = d.counters().snapshot();
-    check!(c1.rx_errors == c0.rx_errors, "{} receive errors in the burst", c1.rx_errors - c0.rx_errors);
-    let rx_ticks = burst.last.load(Ordering::Relaxed) - burst.first.load(Ordering::Relaxed);
-    let rx_irqs = c1.interrupts - c0.interrupts;
-    let rx_wakeups = net::wakeups() - wake0;
+        // Received.
+        let burst = Burst::new(w.mac, BURST, BURST_LEN);
+        let c0 = d.counters().snapshot();
+        let wake0 = net::wakeups();
+        let (rx_verdict, got) = {
+            let _guard = SinkGuard::set(iface, burst.clone());
+            let v = w.peer(&format!("rx-burst {BURST} {BURST_LEN}"), 300_000)?;
+            (v, burst.wait(120_000)?)
+        };
+        check!(got == BURST, "{got} of {BURST} frames arrived (peer: {rx_verdict:?})");
+        let c1 = d.counters().snapshot();
+        check!(c1.rx_errors == c0.rx_errors, "{} receive errors in the burst", c1.rx_errors - c0.rx_errors);
+        let rx_ticks = burst.last.load(Ordering::Relaxed) - burst.first.load(Ordering::Relaxed);
+        let rx_irqs = c1.interrupts - c0.interrupts;
+        let rx_wakeups = net::wakeups() - wake0;
 
-    // Sent.
-    let c1 = d.counters().snapshot();
-    ask(&format!("tx-burst {BURST} {BURST_LEN}"));
-    let t0 = cpu::rdtsc();
-    for seq in 0..BURST {
-        send(&iface, seq, BURST_LEN)?;
-    }
-    // Until the device has finished with every buffer.
-    let deadline = cpu::rdtsc() + time::us_to_ticks(30_000_000);
-    while d.tx_free() < ring {
-        d.reclaim();
-        check!(cpu::rdtsc() < deadline, "the device kept {} transmit buffers", ring - d.tx_free());
-        crate::sched::yield_now();
-    }
-    let tx_ticks = cpu::rdtsc() - t0;
-    let v = verdict(300_000)?;
-    check!(v.starts_with(&format!("ok {BURST} in ")), "tx-burst: the peer says {v:?}");
-    let c2 = d.counters().snapshot();
-    let tx_irqs = c2.interrupts - c1.interrupts;
-    check!(c2.tx_frames - c1.tx_frames == u64::from(BURST) && c2.tx_bad_completions == 0, "sent {}, bad completions {}", c2.tx_frames - c1.tx_frames, c2.tx_bad_completions);
-
-    // Round trips through the peer's echo.
-    let sink = Collect::new();
-    let (mut sum, mut min, mut max) = (0u64, u64::MAX, 0u64);
-    {
-        let _guard = SinkGuard::set(&iface, sink.clone());
-        ask(&format!("echo {ROUND_TRIPS}"));
-        for seq in 0..ROUND_TRIPS {
-            let t = cpu::rdtsc();
-            send(&iface, seq, 60)?;
-            check!(sink.wait_frames(seq as usize + 1, 10_000), "echo {seq} did not come back");
-            let us = time::ticks_to_ns(cpu::rdtsc() - t) / 1000;
-            sum += us;
-            min = min.min(us);
-            max = max.max(us);
+        // Sent.
+        let c1 = d.counters().snapshot();
+        w.ask(&format!("tx-burst {BURST} {BURST_LEN}"));
+        let t0 = cpu::rdtsc();
+        for seq in 0..BURST {
+            w.send(seq, BURST_LEN)?;
         }
-        let v = verdict(30_000)?;
-        check!(v == format!("echoed {ROUND_TRIPS}"), "echo: the peer says {v:?}");
-    }
-    for (i, f) in sink.take().iter().enumerate() {
-        check!(f.len() == 60 && f[..6] == GUEST_MAC && f[6..12] == PEER_MAC && seq_of(f) == Some(i as u32), "echo {i} came back as {} bytes, sequence {:?}", f.len(), seq_of(f));
-    }
+        // Until the device has finished with every buffer.
+        let deadline = cpu::rdtsc() + time::us_to_ticks(30_000_000);
+        while d.tx_free() < ring {
+            d.reclaim();
+            check!(cpu::rdtsc() < deadline, "the device kept {} transmit buffers", ring - d.tx_free());
+            crate::sched::yield_now();
+        }
+        let tx_ticks = cpu::rdtsc() - t0;
+        let v = verdict(300_000)?;
+        check!(v.starts_with(&format!("ok {BURST} in ")), "tx-burst: the peer says {v:?}");
+        let c2 = d.counters().snapshot();
+        let tx_irqs = c2.interrupts - c1.interrupts;
+        check!(c2.tx_frames - c1.tx_frames == u64::from(BURST) && c2.tx_bad_completions == 0, "sent {}, bad completions {}", c2.tx_frames - c1.tx_frames, c2.tx_bad_completions);
 
-    let mb = |n: u64, ticks: u64| hundredths(per_second_x100(n * BURST_LEN as u64, ticks) / 1_000_000);
-    let n = u64::from(BURST);
-    kprintln!(
-        "OPOS-METRIC net_frames device=virtio-net frames={n} len={BURST_LEN} rx_fps={} rx_mbps={} rx_irq_per_1000={} rx_wakeups={rx_wakeups} tx_fps={} tx_mbps={} tx_irq_per_1000={} tx_ring={ring} peer_rx=\"{}\" peer_tx=\"{}\"",
-        per_second_x100(n, rx_ticks) / 100,
-        mb(n, rx_ticks),
-        hundredths(rx_irqs * 100_000 / n),
-        per_second_x100(n, tx_ticks) / 100,
-        mb(n, tx_ticks),
-        hundredths(tx_irqs * 100_000 / n),
-        rx_verdict,
-        v
-    );
-    kprintln!("OPOS-METRIC net_frame_rtt device=virtio-net len=60 n={ROUND_TRIPS} avg_us={} min_us={min} max_us={max}", sum / u64::from(ROUND_TRIPS));
-    Ok(())
+        // Round trips through the peer's echo.
+        let sink = Collect::new();
+        let (mut sum, mut min, mut max) = (0u64, u64::MAX, 0u64);
+        {
+            let _guard = SinkGuard::set(iface, sink.clone());
+            w.ask(&format!("echo {ROUND_TRIPS}"));
+            for seq in 0..ROUND_TRIPS {
+                let t = cpu::rdtsc();
+                w.send(seq, 60)?;
+                check!(sink.wait_frames(seq as usize + 1, 10_000), "echo {seq} did not come back");
+                let us = time::ticks_to_ns(cpu::rdtsc() - t) / 1000;
+                sum += us;
+                min = min.min(us);
+                max = max.max(us);
+            }
+            let v = verdict(30_000)?;
+            check!(v == format!("echoed {ROUND_TRIPS}"), "echo: the peer says {v:?}");
+        }
+        for (i, f) in sink.take().iter().enumerate() {
+            check!(f.len() == 60 && f[..6] == w.mac && f[6..12] == PEER_MAC && seq_of(f) == Some(i as u32), "echo {i} came back as {} bytes, sequence {:?}", f.len(), seq_of(f));
+        }
+
+        let mb = |n: u64, ticks: u64| hundredths(per_second_x100(n * BURST_LEN as u64, ticks) / 1_000_000);
+        let n = u64::from(BURST);
+        let device = w.model.name();
+        kprintln!(
+            "OPOS-METRIC net_frames device={device} frames={n} len={BURST_LEN} rx_fps={} rx_mbps={} rx_irq_per_1000={} rx_wakeups={rx_wakeups} tx_fps={} tx_mbps={} tx_irq_per_1000={} tx_ring={ring} peer_rx=\"{}\" peer_tx=\"{}\"",
+            per_second_x100(n, rx_ticks) / 100,
+            mb(n, rx_ticks),
+            hundredths(rx_irqs * 100_000 / n),
+            per_second_x100(n, tx_ticks) / 100,
+            mb(n, tx_ticks),
+            hundredths(tx_irqs * 100_000 / n),
+            rx_verdict,
+            v
+        );
+        kprintln!("OPOS-METRIC net_frame_rtt device={device} len=60 n={ROUND_TRIPS} avg_us={} min_us={min} max_us={max}", sum / u64::from(ROUND_TRIPS));
+        Ok(())
+    })
 }
 
 pub fn net_link_down_and_up() -> TestResult {
-    let iface = peer_interface()?;
-    let d = &iface.dev;
-    let c0 = d.counters().snapshot();
-    let sink = Collect::new();
-    let _guard = SinkGuard::set(&iface, sink.clone());
-    let _link = LinkGuard(&iface);
+    each_wire(|w| {
+        let iface = &w.iface;
+        let d = &iface.dev;
+        let c0 = d.counters().snapshot();
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(iface, sink.clone());
+        let _link = LinkGuard(w);
 
-    let v = peer("link down", 30_000)?;
-    check!(v == "link down", "the peer says {v:?}");
-    check!(sink.wait_links(1, 5_000), "the sink heard of no link change");
-    check!(!d.link().up, "the device still says the link is up");
-    check!(*sink.links.lock() == [Link { up: false, mbps: d.link().mbps }], "link events {:?}", sink.links.lock().clone());
-    let r = d.transmit(60, &mut |b| test_frame(b, PEER_MAC, GUEST_MAC, 1));
-    check!(r == Err(TxError::LinkDown), "sending on a down link: {r:?}");
-    let v = peer("expect-none 300", 30_000)?;
-    check!(v == "none", "while the link was down the peer says {v:?}");
+        let v = w.peer("link down", 30_000)?;
+        check!(v == "link down", "the peer says {v:?}");
+        check!(sink.wait_links(1, 5_000), "the sink heard of no link change");
+        check!(!d.link().up, "the device still says the link is up");
+        check!(*sink.links.lock() == [Link { up: false, mbps: d.link().mbps }], "link events {:?}", sink.links.lock().clone());
+        let r = d.transmit(60, &mut |b| test_frame(b, PEER_MAC, w.mac, 1));
+        check!(r == Err(TxError::LinkDown), "sending on a down link: {r:?}");
+        let v = w.peer("expect-none 300", 30_000)?;
+        check!(v == "none", "while the link was down the peer says {v:?}");
 
-    let v = peer("link up", 30_000)?;
-    check!(v == "link up", "the peer says {v:?}");
-    check!(sink.wait_links(2, 5_000), "the sink did not hear that the link came back");
-    check!(d.link().up && sink.links.lock().last() == Some(&Link { up: true, mbps: d.link().mbps }), "link events {:?}", sink.links.lock().clone());
+        let v = w.peer("link up", 30_000)?;
+        check!(v == "link up", "the peer says {v:?}");
+        check!(sink.wait_links(2, 5_000), "the sink did not hear that the link came back");
+        check!(d.link().up && sink.links.lock().last() == Some(&Link { up: true, mbps: d.link().mbps }), "link events {:?}", sink.links.lock().clone());
 
-    // Frames flow again both ways.
-    ask("echo 3");
-    for seq in 0..3 {
-        send(&iface, 100 + seq, 100)?;
-    }
-    let v = verdict(30_000)?;
-    check!(v == "echoed 3", "echo after the link came back: {v:?}");
-    check!(sink.wait_frames(3, 5_000), "{} of 3 echoes came back", sink.count.load(Ordering::Acquire));
-    let c1 = d.counters().snapshot();
-    check!(c1.link_changes - c0.link_changes == 2, "{} link changes counted", c1.link_changes - c0.link_changes);
-    check!(c1.tx_errors - c0.tx_errors == 1, "{} refused frames counted", c1.tx_errors - c0.tx_errors);
-    Ok(())
+        // Frames flow again both ways.
+        w.ask("echo 3");
+        for seq in 0..3 {
+            w.send(100 + seq, 100)?;
+        }
+        let v = verdict(30_000)?;
+        check!(v == "echoed 3", "echo after the link came back: {v:?}");
+        check!(sink.wait_frames(3, 5_000), "{} of 3 echoes came back", sink.count.load(Ordering::Acquire));
+        let c1 = d.counters().snapshot();
+        check!(c1.link_changes - c0.link_changes == 2, "{} link changes counted", c1.link_changes - c0.link_changes);
+        check!(c1.tx_errors - c0.tx_errors == 1, "{} refused frames counted", c1.tx_errors - c0.tx_errors);
+        Ok(())
+    })
 }
 
 pub fn net_device_reports_are_checked() -> TestResult {
-    let iface = peer_interface()?;
-    let d = &iface.dev;
-    let sink = Collect::new();
-    let _guard = SinkGuard::set(&iface, sink.clone());
-    let cases = [
-        ("beyond its buffer", Fault::RxLength(BUF as u32 + 1)),
-        ("far beyond its buffer", Fault::RxLength(u32::MAX)),
-        ("beyond the longest frame", Fault::RxLength((NET_HDR + 1515) as u32)),
-        ("shorter than an Ethernet header", Fault::RxLength((NET_HDR + 13) as u32)),
-        ("shorter than the device's header", Fault::RxLength(3)),
-        ("in a buffer that does not exist", Fault::RxUnknownBuffer),
-    ];
-    for (i, (what, fault)) in cases.iter().enumerate() {
-        let before = d.counters().snapshot();
-        check!(d.inject_fault(*fault), "the driver has no hook for {fault:?}");
-        // The faulty report, then a good frame after it.
-        let len = 200 + i;
-        let v = peer(&format!("rx-lengths {len} {}", len + 1), 30_000)?;
-        check!(v == "sent 2", "the peer says {v:?}");
-        check!(sink.wait_frames(1, 5_000), "{what}: the good frame after the bad one did not arrive");
-        crate::sched::sleep_ms(20);
-        let frames = sink.take();
-        check!(frames.len() == 1 && frames[0] == expected(len as u32 + 1, len + 1), "{what}: {} frame(s) handed on, the first {} bytes", frames.len(), frames.first().map_or(0, Vec::len));
-        let after = d.counters().snapshot();
-        check!(after.rx_errors - before.rx_errors == 1, "{what}: {} errors counted", after.rx_errors - before.rx_errors);
-        check!(after.rx_frames - before.rx_frames == 1, "{what}: {} frames counted", after.rx_frames - before.rx_frames);
+    each_wire(|w| {
+        let iface = &w.iface;
+        let d = &iface.dev;
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(iface, sink.clone());
+        let (hdr, buf) = w.model.rx_layout();
+        let cases = [
+            ("beyond its buffer", Fault::RxLength(buf as u32 + 1)),
+            ("far beyond its buffer", Fault::RxLength(u32::MAX)),
+            ("beyond the longest frame", Fault::RxLength((hdr + 1515) as u32)),
+            ("shorter than an Ethernet header", Fault::RxLength((hdr + 13) as u32)),
+            ("shorter than the device's header", Fault::RxLength(3)),
+            ("of zero bytes", Fault::RxLength(0)),
+            ("in a buffer that does not exist", Fault::RxUnknownBuffer),
+            ("with a receive error", Fault::RxError),
+        ];
+        for (i, (what, fault)) in cases.iter().enumerate() {
+            // Each driver has the hooks its device's reports can carry:
+            // virtio-net's used ring names buffers, the e1000e's
+            // descriptors have error bits.
+            let has = match (w.model, fault) {
+                (Model::VirtioNet, Fault::RxError) => false,
+                (Model::E1000e, Fault::RxUnknownBuffer) => false,
+                _ => true,
+            };
+            check!(d.inject_fault(*fault) == has, "{what}: the driver's hook for {fault:?} says {}", !has);
+            if !has {
+                continue;
+            }
+            let before = d.counters().snapshot();
+            // The faulty report, then a good frame after it.
+            let len = 200 + i;
+            let v = w.peer(&format!("rx-lengths {len} {}", len + 1), 30_000)?;
+            check!(v == "sent 2", "the peer says {v:?}");
+            check!(sink.wait_frames(1, 5_000), "{what}: the good frame after the bad one did not arrive");
+            crate::sched::sleep_ms(20);
+            let frames = sink.take();
+            check!(frames.len() == 1 && frames[0] == w.expected(len as u32 + 1, len + 1), "{what}: {} frame(s) handed on, the first {} bytes", frames.len(), frames.first().map_or(0, Vec::len));
+            let after = d.counters().snapshot();
+            check!(after.rx_errors - before.rx_errors == 1, "{what}: {} errors counted", after.rx_errors - before.rx_errors);
+            check!(after.rx_frames - before.rx_frames == 1, "{what}: {} frames counted", after.rx_frames - before.rx_frames);
+        }
+        // The ring kept every buffer: more frames than it holds still arrive.
+        let v = w.peer("rx-burst 600 300", 60_000)?;
+        check!(v.starts_with("sent 600"), "the peer says {v:?}");
+        check!(sink.wait_frames(600, 30_000), "{} of 600 frames arrived after the faults", sink.count.load(Ordering::Acquire));
+        for (i, f) in sink.take().iter().enumerate() {
+            check!(*f == w.expected(i as u32, 300), "frame {i} after the faults differs");
+        }
+        Ok(())
+    })
+}
+
+/// The sum of an IPv4 pseudo-header (folded, not complemented), as the
+/// checksum field holds it before a device completes the checksum.
+fn pseudo_sum(ip: &[u8], proto: u8, l4_len: usize) -> u16 {
+    let mut p = [0u8; 12];
+    p[..8].copy_from_slice(&ip[12..20]);
+    p[9] = proto;
+    p[10..].copy_from_slice(&(l4_len as u16).to_be_bytes());
+    net::fold(net::ones_sum(&p))
+}
+
+/// A UDP (17) or TCP (6) segment in IPv4 from the guest to the peer, with
+/// the IPv4 checksum field holding 0xDEAD and the TCP or UDP one the
+/// pseudo-header's sum: what a device that completes them expects.
+fn ipv4_frame(w: &Wire, proto: u8, id: u16) -> Vec<u8> {
+    let l4_head = if proto == 6 { 20 } else { 8 };
+    let payload = 32 + usize::from(id) % 7;
+    let total = 20 + l4_head + payload;
+    let mut f = alloc::vec![0u8; 14 + total];
+    f[..6].copy_from_slice(&PEER_MAC);
+    f[6..12].copy_from_slice(&w.mac);
+    f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut f[14..34];
+    ip.copy_from_slice(&[0x45, 0, 0, 0, 0, 0, 0x40, 0, 128, proto, 0xDE, 0xAD, 10, 0, 0, 2, 10, 0, 0, 1]);
+    ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&id.to_be_bytes());
+    let l4 = &mut f[34..];
+    l4[..4].copy_from_slice(&[0xC0, 0x00, 0x00, 0x07]); // 49152 -> 7
+    if proto == 6 {
+        l4[4..8].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        l4[12] = 5 << 4;
+        l4[13] = 0x18; // PSH, ACK
+        l4[14..16].copy_from_slice(&0xFAF0u16.to_be_bytes());
+    } else {
+        l4[4..6].copy_from_slice(&((l4_head + payload) as u16).to_be_bytes());
     }
-    // The ring kept every buffer: more frames than it holds still arrive.
-    let v = peer("rx-burst 600 300", 60_000)?;
-    check!(v.starts_with("sent 600"), "the peer says {v:?}");
-    check!(sink.wait_frames(600, 30_000), "{} of 600 frames arrived after the faults", sink.count.load(Ordering::Acquire));
-    for (i, f) in sink.take().iter().enumerate() {
-        check!(*f == expected(i as u32, 300), "frame {i} after the faults differs");
+    for (k, b) in l4[l4_head..].iter_mut().enumerate() {
+        *b = (k as u8).wrapping_mul(13).wrapping_add(id as u8);
     }
+    let field = 34 + if proto == 6 { 16 } else { 6 };
+    let ps = pseudo_sum(&f[14..34], proto, l4_head + payload);
+    f[field..field + 2].copy_from_slice(&ps.to_be_bytes());
+    f
+}
+
+pub fn net_checksum_offload() -> TestResult {
+    each_wire(|w| {
+        let iface = &w.iface;
+        let d = &iface.dev;
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(iface, sink.clone());
+        let both = |l4: u16| TxChecksum { ipv4_header: Some(14), l4: Some(L4Checksum { start: 34, offset: l4 }) };
+        // 1 and 2: UDP and TCP with both checksums left to the device (or
+        // to the software fallback); 3 and 4: an IPv4 checksum and a UDP
+        // checksum that are wrong, sent as they are.
+        let udp = ipv4_frame(w, 17, 1);
+        let tcp = ipv4_frame(w, 6, 2);
+        let mut bad_ip = ipv4_frame(w, 17, 3);
+        net::complete_checksums(&mut bad_ip, both(6));
+        bad_ip[24] ^= 0x10;
+        let mut bad_udp = ipv4_frame(w, 17, 4);
+        net::complete_checksums(&mut bad_udp, both(6));
+        bad_udp[40] ^= 0x01;
+        w.ask("echo-ipv4 4");
+        let sends: [(&[u8], TxChecksum); 4] = [(&udp, both(6)), (&tcp, both(16)), (&bad_ip, TxChecksum::default()), (&bad_udp, TxChecksum::default())];
+        for (i, (frame, csum)) in sends.iter().enumerate() {
+            iface.send_wait_with(frame.len(), *csum, 10_000_000, &mut |b| b.copy_from_slice(frame)).map_err(|e| format!("sending IPv4 frame {i}: {e:?}"))?;
+        }
+        // Longer than the peer waits for a frame (60 s), so a verdict that
+        // comes late is not taken for the next script's.
+        let v = verdict(90_000)?;
+        check!(v == "echoed 4: ok ok bad-ip bad-l4", "the peer found {v:?} (expected the device's checksums right and the wrong ones wrong)");
+        check!(sink.wait_frames(4, 5_000), "{} of 4 IPv4 frames came back", sink.count.load(Ordering::Acquire));
+        let back = sink.take_all();
+        for (i, (f, _)) in back.iter().enumerate() {
+            check!(f.len() >= 60 && f[..6] == w.mac && f[14..16] == [0x45, 0] && f[18..20] == (i as u16 + 1).to_be_bytes(), "echo {i}: {} bytes, not frame {}", f.len(), i + 1);
+        }
+        let got: Vec<Checksum> = back.iter().map(|(_, i)| i.checksum).collect();
+        if d.offloads().rx_checksum {
+            let good = Checksum::Checked { ipv4: Some(true), l4: Some(true) };
+            check!(got[0] == good && got[1] == good, "the device says {:?} of the good frames", &got[..2]);
+            check!(matches!(got[2], Checksum::Checked { ipv4: Some(false), .. }), "the device says {:?} of the frame with a wrong IPv4 checksum", got[2]);
+            check!(got[3] == Checksum::Checked { ipv4: Some(true), l4: Some(false) }, "the device says {:?} of the frame with a wrong UDP checksum", got[3]);
+        } else {
+            check!(got.iter().all(|c| *c == Checksum::NotChecked), "a device without the offload says {got:?}");
+        }
+        Ok(())
+    })
+}
+
+pub fn net_receive_filter() -> TestResult {
+    each_wire(|w| {
+        let d = &w.iface.dev;
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(&w.iface, sink.clone());
+        let own = net::mac_string(&w.mac);
+        let sent = [("02:00:5e:00:00:99", 1u32, "another address"), ("ff:ff:ff:ff:ff:ff", 2, "broadcast"), ("01:00:5e:00:00:fb", 3, "a multicast group"), (own.as_str(), 4, "its own address")];
+        for (dst, seq, _) in sent {
+            let v = w.peer(&format!("rx-to {dst} {seq} 64"), 30_000)?;
+            check!(v == "sent 1", "rx-to {dst}: the peer says {v:?}");
+        }
+        let want: &[u32] = match d.filter() {
+            net::Filter::Everything => &[1, 2, 3, 4],
+            net::Filter::OwnAndMulticast => &[2, 3, 4],
+        };
+        check!(sink.wait_frames(want.len(), 5_000), "{} of {} frames came", sink.count.load(Ordering::Acquire), want.len());
+        crate::sched::sleep_ms(100);
+        let got: Vec<u32> = sink.take().iter().filter_map(|f| seq_of(f)).collect();
+        let what = |s: &u32| sent.iter().find(|x| x.1 == *s).map_or("?", |x| x.2);
+        check!(got == want, "with filter {:?} the device passed frames to {:?}", d.filter(), got.iter().map(what).collect::<Vec<_>>());
+        Ok(())
+    })
+}
+
+pub fn net_full_receive_ring_holds_frames() -> TestResult {
+    // The first frame holds the `net` thread inside the sink for 500 ms
+    // while the peer sends three rings' worth (each device's ring has at
+    // most 256 buffers): the device fills its ring and stops taking
+    // frames, QEMU holds the rest, and none is lost.
+    const N: u32 = 3 * 256 + 32;
+    each_wire(|w| {
+        let d = &w.iface.dev;
+        let c0 = d.counters().snapshot();
+        let sink = Collect::new();
+        sink.hold_ms.store(500, Ordering::Release);
+        let _guard = SinkGuard::set(&w.iface, sink.clone());
+        let v = w.peer(&format!("rx-burst {N} 100"), 60_000)?;
+        check!(v.starts_with(&format!("sent {N}")), "the peer says {v:?}");
+        check!(sink.wait_frames(N as usize, 30_000), "{} of {N} frames arrived", sink.count.load(Ordering::Acquire));
+        for (i, f) in sink.take().iter().enumerate() {
+            check!(*f == w.expected(i as u32, 100), "frame {i} of {N} differs (sequence {:?})", seq_of(f));
+        }
+        let c1 = d.counters().snapshot();
+        check!(c1.rx_errors == c0.rx_errors && c1.rx_frames - c0.rx_frames == u64::from(N), "counted {} frames, {} errors", c1.rx_frames - c0.rx_frames, c1.rx_errors - c0.rx_errors);
+        Ok(())
+    })
+}
+
+pub fn net_e1000e_interrupt_throttling() -> TestResult {
+    // The same burst with the receive interrupt not throttled, with the
+    // driver's adaptive throttling (8,000 a second once frames come in
+    // batches) and fixed at 100 a second (an interval of 10 ms). Fixed, the
+    // interrupts keep to the interval, a rate well under the one the burst
+    // takes unthrottled (the driver masks the interrupt while it drains, so
+    // that rate is far from 8,000), and every frame arrives each time. The
+    // datasheet's interval is a minimum gap, but under QEMU a burst takes
+    // more interrupts than intervals (as if a message postponed to an
+    // interval's end were followed at once by the next): two an interval
+    // are allowed.
+    const RATE: u32 = 100;
+    const N: u32 = 8000;
+    use crate::drivers::e1000e::set_rx_interrupt_rate;
+    let w = wires()?.into_iter().find(|w| w.model == Model::E1000e).ok_or("no e1000e")?;
+    let v = w.peer("drain 200", 60_000)?;
+    check!(v.starts_with("drained "), "drain: the peer says {v:?}");
+    let d = &w.iface.dev;
+    let mut figures = Vec::new();
+    let mut unthrottled_rate = 0;
+    for rate in [Some(0), None, Some(RATE)] {
+        check!(set_rx_interrupt_rate(w.mac, rate), "the driver did not set the rate");
+        let burst = Burst::new(w.mac, N, 1514);
+        let c0 = d.counters().snapshot();
+        let got = {
+            let _guard = SinkGuard::set(&w.iface, burst.clone());
+            let v = w.peer(&format!("rx-burst {N} 1514"), 120_000)?;
+            check!(v.starts_with(&format!("sent {N}")), "the peer says {v:?}");
+            burst.wait(60_000)?
+        };
+        let irqs = d.counters().snapshot().interrupts - c0.interrupts;
+        let us = time::ticks_to_us(burst.last.load(Ordering::Relaxed) - burst.first.load(Ordering::Relaxed)).max(1);
+        let name = match rate {
+            None => String::from("adaptive"),
+            Some(0) => String::from("unthrottled"),
+            Some(r) => format!("rate{r}"),
+        };
+        check!(got == N, "{got} of {N} frames arrived ({name})");
+        figures.push(format!("{name}_irqs={irqs} {name}_us={us}"));
+        match rate {
+            Some(0) => unthrottled_rate = irqs * 1_000_000 / us,
+            Some(rate) => {
+                // Two per interval, and the first of the burst and one
+                // either side of it.
+                let bound = 2 * (us * u64::from(rate)).div_ceil(1_000_000) + 3;
+                check!(irqs <= bound, "{irqs} interrupts in {us} us at {rate} a second (at most {bound})");
+                check!(unthrottled_rate > 3 * u64::from(rate), "not throttled the burst took only {unthrottled_rate} interrupts a second: {rate} a second proves nothing");
+            }
+            None => {}
+        }
+    }
+    check!(set_rx_interrupt_rate(w.mac, None), "the driver did not make the rate adaptive again");
+    kprintln!("OPOS-METRIC net_e1000e_itr frames={N} len=1514 {}", figures.join(" "));
     Ok(())
 }

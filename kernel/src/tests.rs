@@ -192,6 +192,10 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_frames_burst", net::net_frames_burst),
     ("net_link_down_and_up", net::net_link_down_and_up),
     ("net_device_reports_are_checked", net::net_device_reports_are_checked),
+    ("net_checksum_offload", net::net_checksum_offload),
+    ("net_receive_filter", net::net_receive_filter),
+    ("net_full_receive_ring_holds_frames", net::net_full_receive_ring_holds_frames),
+    ("net_e1000e_interrupt_throttling", net::net_e1000e_interrupt_throttling),
 ];
 
 /// spin.exe's thread, once it runs user code.
