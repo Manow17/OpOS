@@ -92,6 +92,11 @@ struct Edge {
     hi: f64,
 }
 
+/// The most points an outline is fitted to the grid with, and the most
+/// edges one axis may have (real glyphs have a few dozen).
+const MAX_HINTED_POINTS: usize = 2048;
+const MAX_EDGES: usize = 256;
+
 /// The outline as line segments (curves in eight pieces), for winding
 /// tests.
 fn polygon(o: &Outline) -> Vec<[f64; 4]> {
@@ -132,6 +137,10 @@ fn inside(segs: &[[f64; 4]], x: f64, y: f64) -> bool {
 /// whose outer side is ink anyway (the end of a stroke inside another one)
 /// is no edge.
 fn edges(o: &Outline, horizontal: bool, min_len: f64) -> Vec<Edge> {
+    let mut found = raw_edges(o, horizontal, min_len);
+    if found.len() > MAX_EDGES {
+        return Vec::new();
+    }
     let segs = polygon(o);
     // Sampled along the edge: visible where at least two of five points
     // just outside it are not ink.
@@ -147,7 +156,6 @@ fn edges(o: &Outline, horizontal: bool, min_len: f64) -> Vec<Edge> {
             .count();
         seen >= 2 || (e.lo == e.hi && seen > 0)
     };
-    let mut found = raw_edges(o, horizontal, min_len);
     found.retain(|e| visible(e));
     found
 }
@@ -291,6 +299,16 @@ fn fit_axis(edges: &[Edge], s: f64, max_thick: f64, slack: f64, anchors: &dyn Fn
 /// Fits `o` (font units) to the pixel grid at `sx`, `sy` pixels per unit:
 /// returns the outline in pixels (y up, origin unchanged).
 pub fn fit(o: &Outline, zones: &Zones, sx: f64, sy: f64, upem: f64) -> Outline {
+    // Finding edges and stems takes time growing with the square of their
+    // number: an outline larger than any real glyph is only scaled.
+    if o.points().count() > MAX_HINTED_POINTS {
+        let mut out = o.clone();
+        for p in out.contours.iter_mut().flatten() {
+            p.x *= sx;
+            p.y *= sy;
+        }
+        return out;
+    }
     let min_len = upem / 64.0;
     // Vertical: zones and horizontal stems.
     let h = edges(o, true, min_len);

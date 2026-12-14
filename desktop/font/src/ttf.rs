@@ -213,6 +213,10 @@ pub struct Font {
 
 const MAX_DEPTH: u32 = 8;
 const MAX_POINTS: usize = 0x10000;
+/// The most components (at every level together) one glyph's outline
+/// takes: composites of composites can otherwise multiply into billions
+/// of empty components (a hostile font hung whoever measured it).
+const MAX_COMPONENTS: u32 = 4096;
 
 impl Font {
     pub fn parse(data: Data) -> Result<Font, Error> {
@@ -310,7 +314,7 @@ impl Font {
         } else {
             // No OS/2: what Windows falls back to (hhea's extents).
             m.win_ascent = m.ascender.max(0) as u16;
-            m.win_descent = (-m.descender).max(0) as u16;
+            m.win_descent = (-i32::from(m.descender)).max(0) as u16;
             m.weight = if m.mac_style & 1 != 0 { 700 } else { 400 };
             m.break_char = 0x20;
         }
@@ -505,7 +509,8 @@ impl Font {
     /// offsets on whole pixels.
     pub fn outline(&self, gid: u16, round: Option<f64>) -> Outline {
         let mut o = Outline::default();
-        if self.add_glyph(gid, &mut o, 0, round).is_none() {
+        let mut budget = MAX_COMPONENTS;
+        if self.add_glyph(gid, &mut o, 0, round, &mut budget).is_none() {
             return Outline::default();
         }
         o
@@ -520,10 +525,11 @@ impl Font {
         Some([i16_at(g, 2)?, i16_at(g, 4)?, i16_at(g, 6)?, i16_at(g, 8)?])
     }
 
-    fn add_glyph(&self, gid: u16, o: &mut Outline, depth: u32, round: Option<f64>) -> Option<()> {
+    fn add_glyph(&self, gid: u16, o: &mut Outline, depth: u32, round: Option<f64>, budget: &mut u32) -> Option<()> {
         if depth > MAX_DEPTH {
             return None;
         }
+        *budget = budget.checked_sub(1)?;
         let g = self.glyph_data(gid)?;
         if g.is_empty() {
             return Some(());
@@ -573,7 +579,7 @@ impl Font {
                 at += 8;
             }
             let mut part = Outline::default();
-            self.add_glyph(comp, &mut part, depth + 1, round)?;
+            self.add_glyph(comp, &mut part, depth + 1, round, budget)?;
             for p in part.contours.iter_mut().flatten() {
                 let (x, y) = (p.x, p.y);
                 p.x = a * x + c * y;

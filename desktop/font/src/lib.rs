@@ -28,4 +28,6 @@ pub use raster::{Bitmap, Lines};
 pub use ttf::{Data, Font, Outline, Point};
 
 #[cfg(test)]
+mod hostile;
+#[cfg(test)]
 mod tests;
