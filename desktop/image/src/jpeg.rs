@@ -4,8 +4,9 @@
 //!   (extended sequential, which only adds tables a baseline decoder
 //!   handles anyway) with 8-bit samples.
 //! * One component (greyscale) or three (YCbCr as JFIF defines it; RGB
-//!   when an Adobe APP14 segment says "no transform" or the components
-//!   are named R, G and B).
+//!   when an Adobe APP14 segment says "no transform" and there is no JFIF
+//!   APP0 segment, or there is neither and the components are named R, G
+//!   and B: as Windows's decoder does).
 //! * Sampling factors 1-4 where each component's factors divide the
 //!   largest ones: 4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1 and the rest.
 //! * Interleaved and non-interleaved scans (each component in its own
@@ -313,6 +314,7 @@ pub fn decode(d: &[u8], limits: &Limits) -> Result<Image, Error> {
     let mut restart = 0usize;
     let mut frame: Option<Frame> = None;
     let mut adobe: Option<u8> = None;
+    let mut jfif = false;
     let mut pos = 2;
     loop {
         let (m, at) = next_marker(d, pos)?;
@@ -353,6 +355,7 @@ pub fn decode(d: &[u8], limits: &Limits) -> Result<Image, Error> {
                 let f = frame.as_mut().ok_or(Error::Corrupt("scan before the frame header"))?;
                 pos = scan(seg, d, pos, f, &qt, &qt_set, &dc, &ac, restart)?;
             }
+            0xE0 => jfif |= seg.starts_with(b"JFIF\0"),
             0xEE => {
                 if seg.len() >= 12 && seg.starts_with(b"Adobe") {
                     adobe = Some(seg[11]);
@@ -365,7 +368,7 @@ pub fn decode(d: &[u8], limits: &Limits) -> Result<Image, Error> {
     if f.comps.iter().any(|c| !c.done) {
         return Err(Error::Corrupt("a component is in no scan"));
     }
-    output(&f, adobe)
+    output(&f, adobe, jfif)
 }
 
 fn parse_frame(seg: &[u8], limits: &Limits, rest: usize) -> Result<Frame, Error> {
@@ -716,7 +719,7 @@ fn upsample(c: &Component, fx: usize, fy: usize, y: usize, out: &mut [u8], tmp: 
 }
 
 /// Upsamples and converts the planes to the image.
-fn output(f: &Frame, adobe: Option<u8>) -> Result<Image, Error> {
+fn output(f: &Frame, adobe: Option<u8>, jfif: bool) -> Result<Image, Error> {
     let (w, h) = (f.width, f.height);
     let mut img = Image::new(w as u32, h as u32, 0)?;
     let n = f.comps.len();
@@ -725,7 +728,7 @@ fn output(f: &Frame, adobe: Option<u8>) -> Result<Image, Error> {
     for _ in 0..n {
         rows.push(crate::alloc_filled(w, 0u8)?);
     }
-    let rgb = n == 3 && (adobe == Some(0) || (adobe.is_none() && f.comps.iter().map(|c| c.id).eq(*b"RGB")));
+    let rgb = n == 3 && ((adobe == Some(0) && !jfif) || (adobe.is_none() && f.comps.iter().map(|c| c.id).eq(*b"RGB")));
     for y in 0..h {
         for (c, row) in f.comps.iter().zip(rows.iter_mut()) {
             let (fx, fy) = (f.hmax / c.h, f.vmax / c.v);

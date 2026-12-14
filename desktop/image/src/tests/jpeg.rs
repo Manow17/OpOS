@@ -254,3 +254,19 @@ fn bad_files() {
     f[at + 5..at + 9].copy_from_slice(&[0x0F, 0xA0, 0x0F, 0xA0]);
     assert_eq!(decode(&f), Err(Error::Truncated));
 }
+
+/// A JFIF segment and an Adobe segment saying "no transform": Windows's
+/// decoder takes the JFIF one (YCbCr), found by fuzzing against it.
+#[test]
+fn jfif_with_adobe_no_transform_is_ycbcr_as_windows_decodes_it() {
+    let j = Jpeg { width: 16, height: 16, rgb: picture(16, 16, 5), sampling: vec![(1, 1); 3], quality: 90, restart: 0, separate: false, rgb_space: true };
+    let a = j.file();
+    let mut f = a[..2].to_vec();
+    f.extend_from_slice(&[0xFF, 0xE0, 0, 16]);
+    f.extend_from_slice(b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0");
+    f.extend_from_slice(&a[2..]);
+    let mut g = f.clone();
+    let at = g.windows(5).position(|w| w == b"Adobe").unwrap();
+    g[at + 11] = 1; // YCbCr
+    assert_eq!(decode(&f).unwrap().pixels, decode(&g).unwrap().pixels);
+}
