@@ -281,7 +281,14 @@ fn destroy_window(f: &InterruptFrame) -> SysResult {
         abi::DESTROY_FREE => {
             let gone = {
                 let mut m = WM.lock();
-                let hwnd = m.window(h)?.hwnd;
+                // Only the window's own thread frees it (user32 does at the
+                // end of DestroyWindow, or when creating it failed): no
+                // other thread or process may take its windows away.
+                let w = m.window(h)?;
+                if w.tid != me {
+                    return Err(werr(wm::ERROR_ACCESS_DENIED));
+                }
+                let hwnd = w.hwnd;
                 m.free(hwnd)
             };
             for (q, x) in &gone {
