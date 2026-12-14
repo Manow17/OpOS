@@ -815,10 +815,13 @@ fn remove(h: usize, s: &mut List, i: usize) {
     if i < s.items.len() {
         s.items.remove(i);
     }
+    // A caret past the end goes to the last item; the anchor goes
+    // (measured).
     let n = s.items.len();
-    if s.caret >= n && n > 0 && s.caret > i {
-        s.caret -= 1;
+    if s.caret >= n {
+        s.caret = n.saturating_sub(1);
     }
+    s.anchor = -1;
     let style = style(h);
     let (_, ch) = client_size(h);
     s.top = s.top.min(s.max_top(style, ch));
@@ -1280,6 +1283,11 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 return LB_ERR;
             }
             s.items = alloc::vec![Item { height: s.item_h, ..Default::default() }; wp];
+            // The caret goes to the first item, the anchor goes (measured).
+            s.caret = 0;
+            s.anchor = -1;
+            let (_, ch) = client_size(h);
+            s.top = s.top.min(s.max_top(style, ch));
             update_bars(h);
             redraw(h);
             0

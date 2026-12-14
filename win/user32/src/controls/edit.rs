@@ -597,6 +597,16 @@ fn room(s: &Edit, taken: usize) -> usize {
     (s.limit).saturating_sub(s.text.len() - taken)
 }
 
+/// Sends EN_MAXTEXT; false if the parent changed the text meanwhile (as
+/// SetWindowText in its handler does). Windows then leaves the parent's
+/// text as it is, with nothing inserted (measured); going on would use
+/// positions in the text that was there before.
+fn maxtext_keeps(h: usize, s: &Edit) -> bool {
+    let before = s.text.clone();
+    notify(h, EN_MAXTEXT);
+    ed(h).is_some_and(|s| s.text == before)
+}
+
 /// Types `t` over the selection (WM_CHAR).
 fn type_text(h: usize, s: &mut Edit, t: &[u16]) {
     let (a, b) = s.sel();
@@ -650,10 +660,11 @@ fn paste(h: usize, s: &mut Edit, style: u32) {
     let over = t.len() > fit;
     if over {
         t.truncate(fit);
-        if !multi(style) {
-            notify(h, EN_MAXTEXT);
+        if !multi(style) && !maxtext_keeps(h, s) {
+            return;
         }
     }
+    let Some(s) = ed(h) else { return };
     replace(h, s, a, b, &t, true, false);
     if over && multi(style) {
         notify(h, EN_MAXTEXT);
@@ -1406,8 +1417,15 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             let (a, b) = s.sel();
             let fit = room(s, b - a);
             if t.len() > fit {
-                notify(h, EN_MAXTEXT);
-                notify(h, EN_MAXTEXT);
+                // (Twice, measured.)
+                if !maxtext_keeps(h, s) {
+                    return 1;
+                }
+                let Some(s) = ed(h) else { return 1 };
+                if !maxtext_keeps(h, s) {
+                    return 1;
+                }
+                let Some(s) = ed(h) else { return 1 };
                 t.truncate(fit);
                 let keep = t.is_empty();
                 replace(h, s, a, b, &t, wp != 0, false);
