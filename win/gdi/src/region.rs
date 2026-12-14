@@ -239,12 +239,26 @@ impl Rgn {
 
     /// The region from rectangles in any order (ExtCreateRegion): their
     /// union.
+    ///
+    /// Made band by band (each rectangle's edges put in order first, as
+    /// for [`Rgn::rect`]): between each two rectangle edges, the spans of
+    /// the rectangles that cover those rows (time `n` x bands, where adding
+    /// the rectangles one by one took time cubic in `n` for a grid).
     pub fn from_rects(rects: &[Rect]) -> Rgn {
-        let mut acc = Rgn::empty();
-        for r in rects {
-            acc = Rgn::combine(&acc, &Rgn::rect(*r), Op::Or);
+        let mut rs: Vec<Rect> = rects.iter().map(|r| r.ordered()).filter(|r| !r.is_empty()).collect();
+        rs.sort_unstable_by_key(|r| r.left);
+        let mut ys: Vec<i32> = rs.iter().flat_map(|r| [r.top, r.bottom]).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        let mut b = RgnBuilder::default();
+        let mut spans = Vec::new();
+        for w in ys.windows(2) {
+            let (y0, y1) = (w[0], w[1]);
+            spans.clear();
+            spans.extend(rs.iter().filter(|r| r.top <= y0 && y1 <= r.bottom).map(|r| (r.left, r.right)));
+            b.push(y0, y1, &spans);
         }
-        acc
+        b.finish()
     }
 }
 
@@ -362,6 +376,47 @@ mod tests {
         let side = Rgn::combine(&Rgn::rect(Rect::new(0, 0, 10, 10)), &Rgn::rect(Rect::new(10, 0, 20, 10)), Op::Or);
         let all = Rgn::combine(&side, &Rgn::rect(Rect::new(0, 10, 20, 20)), Op::Or);
         assert_eq!(all.rects().collect::<Vec<_>>(), [Rect::new(0, 0, 20, 20)]);
+    }
+
+    #[test]
+    fn a_list_of_rectangles_is_their_union() {
+        let mut seed = 7u32;
+        let mut rnd = |n: i32| {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345);
+            ((seed >> 16) % n as u32) as i32
+        };
+        for round in 0..50 {
+            let mut v = Vec::new();
+            for _ in 0..round {
+                let x = rnd(40) - 5;
+                let y = rnd(40) - 5;
+                // Some empty and some upside down (as callers may pass).
+                v.push(Rect::new(x, y, x + rnd(20) - 2, y + rnd(20) - 2));
+            }
+            let mut fold = Rgn::empty();
+            for r in &v {
+                fold = Rgn::combine(&fold, &Rgn::rect(*r), Op::Or);
+            }
+            let got = Rgn::from_rects(&v);
+            assert!(canonical(&got));
+            assert_eq!(got.rects().collect::<Vec<_>>(), fold.rects().collect::<Vec<_>>(), "round {round}");
+        }
+    }
+
+    /// A system call reads up to 4096 rectangles from a program into a
+    /// region. Strips across and down make a grid of 2048 x 2048 cells;
+    /// adding them one by one took time cubic in their number.
+    #[test]
+    fn a_grid_of_strips_is_made_quickly() {
+        let mut v = Vec::new();
+        for i in 0..2048 {
+            v.push(Rect::new(2 * i, 0, 2 * i + 1, 4096));
+            v.push(Rect::new(0, 2 * i, 4096, 2 * i + 1));
+        }
+        let t = std::time::Instant::now();
+        let r = Rgn::from_rects(&v);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "took {:?}", t.elapsed());
+        assert_eq!(r.bands().len(), 4096);
     }
 
     #[test]
