@@ -9,9 +9,19 @@
 //!   it checks the results and prints what each costs (an OPOS-METRIC
 //!   line). The behaviour itself is compared with Windows by the C tests
 //!   (win/tests/c/wnd*.c and msg*.c).
+//! * `clipboard_limits_and_rendering`: the clipboard refuses data past its
+//!   limit and formats past their number, renders only for the thread that
+//!   has it open, and a thread that ends stops rendering (Phase 6, piece
+//!   10e: the Phase 5 review's findings).
+//! * `gui_calls_touch_only_their_own`: w32own.exe calls the window
+//!   manager's services as a hostile program could (another thread's
+//!   clipboard owner, the user atom table, renderings, notifications
+//!   without end); see that program.
 
 use super::TestResult;
 use crate::gui::atom::{self, AtomTable};
+use crate::gui::clipboard::Clipboard;
+use opos_winabi::user as abi;
 use alloc::format;
 use alloc::vec::Vec;
 
@@ -54,6 +64,64 @@ pub fn atom_tables_count_and_compare() -> TestResult {
     check!(t.add(&[]).is_err());
     check!(t.add(&[u16::from(b'x'); atom::MAX_NAME]).is_ok());
     check!(t.add(&[u16::from(b'y'); atom::MAX_NAME + 1]).is_err());
+    Ok(())
+}
+
+pub fn clipboard_limits_and_rendering() -> TestResult {
+    let mut c = Clipboard::new();
+    c.limit = 1000;
+    let set = |c: &mut Clipboard, format: u32, len: usize| {
+        let s = abi::ClipSet { format, kind: abi::CK_DATA, handle: 1, data: 0, len: len as u64 };
+        c.set(&s, alloc::vec![0u8; len], 1)
+    };
+    check!(c.open(7, 0).is_ok());
+    // The limit is on everything held; a format set again is replaced.
+    check!(set(&mut c, 0x200, 600).is_ok());
+    check!(set(&mut c, 0x201, 400).is_ok());
+    check!(set(&mut c, 0x202, 1).is_err());
+    check!(set(&mut c, 0x201, 401).is_err());
+    check!(set(&mut c, 0x201, 300).is_ok());
+    check!(set(&mut c, 0x202, 100).is_ok());
+    // The number of formats.
+    c.limit = usize::MAX;
+    let mut refused = None;
+    for f in 0..crate::gui::clipboard::MAX_FORMATS as u32 + 5 {
+        if set(&mut c, 0x1_0000 + f, 0).is_err() {
+            refused = Some(f);
+            break;
+        }
+    }
+    check!(refused == Some(crate::gui::clipboard::MAX_FORMATS as u32 - 3));
+    let mut c = Clipboard::new();
+    check!(c.open(7, 0).is_ok());
+    // Rendering: only the thread that has it open; a set meanwhile leaves
+    // the sequence number; the thread's end ends its renderings.
+    check!(c.begin_render(8).is_err());
+    check!(c.begin_render(7).is_ok());
+    let before = c.sequence;
+    check!(set(&mut c, 0x203, 1).is_ok());
+    check!(c.sequence == before);
+    c.thread_gone(7);
+    check!(c.open(9, 0).is_ok());
+    check!(set(&mut c, 0x203, 2).is_ok());
+    check!(c.sequence == before.wrapping_add(1));
+    // Ending a rendering one never began changes nothing.
+    c.end_render(9);
+    check!(c.begin_render(9).is_ok());
+    c.end_render(5);
+    check!(set(&mut c, 0x203, 3).is_ok());
+    check!(c.sequence == before.wrapping_add(1));
+    c.end_render(9);
+    check!(set(&mut c, 0x203, 4).is_ok());
+    check!(c.sequence == before.wrapping_add(2));
+    Ok(())
+}
+
+pub fn gui_calls_touch_only_their_own() -> TestResult {
+    let status = super::run_user("w32own.exe", 0, 120_000)?;
+    if status != 0 {
+        return Err(format!("w32own.exe: {} check(s) failed (status {:#x})", status, status as u32));
+    }
     Ok(())
 }
 

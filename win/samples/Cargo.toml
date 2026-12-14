@@ -33,3 +33,9 @@ name = "w32msg"
 path = "src/bin/w32msg.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "w32own"
+path = "src/bin/w32own.rs"
+test = false
+bench = false

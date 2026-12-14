@@ -563,20 +563,24 @@ const DUPLICATE_CLOSE_SOURCE: u32 = 1;
 const DUPLICATE_SAME_ACCESS: u32 = 2;
 const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
 
-fn process_object(p: &Arc<Process>, h: u64) -> Result<Arc<Process>, NtStatus> {
-    match object(p, h)? {
-        Object::Process(q) => Ok(q),
-        _ => Err(OBJECT_TYPE_MISMATCH),
-    }
-}
+/// The right a process handle needs to be the source or the target of
+/// NtDuplicateObject.
+const PROCESS_DUP_HANDLE: u32 = 0x40;
 
 /// NtDuplicateObject(source process, source handle, target process, out
-/// target handle* or 0, access, attributes, options). Access rights are
-/// not checked, so every duplicate has the source's access.
+/// target handle* or 0, access, attributes, options). Both process
+/// handles need PROCESS_DUP_HANDLE. A copy of a process handle has the
+/// access asked for (generic rights mapped; the source's with
+/// DUPLICATE_SAME_ACCESS), as on Windows (`duphandle.c`); OpOS checks no
+/// other kind's access, so other copies keep the source's.
 pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (sp, sh, tp, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
     let (attrs, options) = (arg(f, 5)? as u32, arg(f, 6)? as u32);
-    let source = process_object(p, sp)?;
+    // The copy's place is cleared first, whatever fails next.
+    if out != 0 {
+        write::<u64>(out, 0)?;
+    }
+    let source = super::process_with(p, sp, PROCESS_DUP_HANDLE)?;
     let own = Arc::ptr_eq(&source, p);
     // The pseudo handles stand for the caller's process and thread.
     let (o, flags, access) = match sh {
@@ -595,18 +599,19 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         let closed = source.handles.lock().remove(sh);
         drop(closed);
     }
-    if out != 0 {
-        write::<u64>(out, 0)?;
-    }
     if tp == 0 && out == 0 {
         return Ok(SUCCESS);
     }
-    let target = process_object(p, tp)?;
+    let target = super::process_with(p, tp, PROCESS_DUP_HANDLE)?;
     // A section handle carries its access (Windows checks it when mapping),
     // so a copy with other access is a handle of its own.
     let o = match o {
         Object::Section(h) if options & DUPLICATE_SAME_ACCESS == 0 => super::section::with_access(&h, arg(f, 4)? as u32),
         o => o,
+    };
+    let access = match &o {
+        Object::Process(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::process::process_access(arg(f, 4)? as u32),
+        _ => access,
     };
     let new_flags = if options & DUPLICATE_SAME_ATTRIBUTES != 0 {
         flags & handle::INHERIT

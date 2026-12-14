@@ -33,8 +33,6 @@ failing! {
     GetFileInformationByHandleEx -> i32 = 0;
     /// `SetFileInformationByHandle`: not supported.
     SetFileInformationByHandle -> i32 = 0;
-    /// `SetFileTime`: file times cannot be set.
-    SetFileTime -> i32 = 0;
     /// `GetTempPathW`: there is no temporary directory.
     GetTempPathW -> u32 = 0;
     /// `CreateSymbolicLinkW`: file systems here have no links.

@@ -97,6 +97,15 @@ pub fn raw_input_ring_and_ps2_decoding() -> TestResult {
     check!(m.add(0x08, t).is_none() && m.add(9, t).is_none());
     let later = t + time::us_to_ticks(60_000);
     check!(feed(&mut m, &[0x08, 4, 0, 0], later) == [(4, 0, 0, 0, 0)], "a stale half packet was not dropped");
+    // A packet that lost its first byte (0x08 of 08 09 0A 00): its motion
+    // bytes are not taken for a packet with the left button down, and the
+    // stream is in step again two packets later. (Phase 5 review.)
+    let mut m = ps2::Packet::new(4);
+    let got = feed(&mut m, &[0x08, 1, 0, 0, 0x09, 0x0A, 0x00, 0x08, 2, 0, 0, 0x08, 3, 0, 0, 0x08, 4, 0, 0], t);
+    check!(got == [(1, 0, 0, 0, 0), (2, 0, 0, 0, 0), (3, 0, 0, 0, 0), (4, 0, 0, 0, 0)], "a packet out of step: {got:?}");
+    // Out of step with a whole packet's worth of junk first.
+    let got = feed(&mut m, &[0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x08, 5, 0, 0, 0x09, 0, 0, 0, 0x08, 0, 0, 0], t);
+    check!(got == [(5, 0, 0, 0, 0), (0, 0, LD, 0, 1), (0, 0, LU, 0, 0)], "junk then packets: {got:?}");
     // Three-byte packets (no wheel).
     let mut m3 = ps2::Packet::new(3);
     check!(feed(&mut m3, &[0x0C, 0, 1], t) == [(0, -1, abi::MOUSE_MIDDLE_DOWN, 0, 4)], "three-byte packet");

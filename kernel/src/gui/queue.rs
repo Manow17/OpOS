@@ -60,6 +60,12 @@ const QS_INPUT: u32 = abi::QS_KEY | abi::QS_MOUSEMOVE | abi::QS_MOUSEBUTTON;
 const QS_ANY: u32 = abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE | abi::QS_TIMER | abi::QS_SENDMESSAGE | abi::QS_PAINT | QS_INPUT | QS_EVENT;
 /// Most messages a queue holds (Windows's default USERPostMessageLimit).
 pub const POST_LIMIT: usize = 10_000;
+/// Most messages sent to a thread without waiting for the answer
+/// (SendNotifyMessage, SendMessageCallback) that it holds, and the most
+/// data they carry: more is ERROR_NOT_ENOUGH_QUOTA. (Windows takes at
+/// least 300000 without a limit of its own.)
+pub const SENT_LIMIT: usize = 100_000;
+pub const SENT_DATA_LIMIT: usize = 64 << 20;
 /// SetTimer's limits (USER_TIMER_MINIMUM, USER_TIMER_MAXIMUM).
 pub const TIMER_MIN_MS: u64 = 10;
 pub const TIMER_MAX_MS: u64 = 0x7FFF_FFFF;
@@ -189,6 +195,11 @@ impl Sent {
         Arc::new(Self { hwnd, msg, wparam, lparam, kind, ansi, data, sender, target, st: DCell::new(SentState { phase: Phase::Queued, result: 0, reply: Vec::new() }) })
     }
 
+    /// The bytes of data it carries.
+    fn data_len(&self) -> usize {
+        self.data.as_ref().map_or(0, Vec::len)
+    }
+
     /// The ISMEX_* flags of the message.
     fn ismex(&self, g: &mut Guard) -> u32 {
         let kind = match self.kind {
@@ -270,6 +281,11 @@ struct State {
     last_input: Option<Input>,
     hover: Option<Hover>,
     events: VecDeque<Event>,
+    /// The bytes of data `sent` carries.
+    sent_bytes: usize,
+    /// How many of `posted` are WM_HOTKEY (which also make QS_HOTKEY, as
+    /// on Windows, whoever posted them).
+    hot: usize,
 }
 
 pub struct Queue {
@@ -337,6 +353,8 @@ fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
             last_input: None,
             hover: None,
             events: VecDeque::new(),
+            sent_bytes: 0,
+            hot: 0,
         }),
         alive: AtomicBool::new(true),
     })
@@ -358,6 +376,9 @@ impl State {
         let mut b = 0;
         if !self.posted.is_empty() || self.quit.is_some() {
             b |= abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE;
+        }
+        if self.hot > 0 {
+            b |= abi::QS_HOTKEY;
         }
         if !self.sent.is_empty() || !self.callbacks.is_empty() {
             b |= abi::QS_SENDMESSAGE;
@@ -453,7 +474,13 @@ pub fn post(q: &Arc<Queue>, hwnd: u32, msg: u32, wparam: u64, lparam: u64) -> Re
     }
     st.posted.try_reserve(1).map_err(|_| NO_MEMORY)?;
     st.posted.push_back(Posted { hwnd, msg, wparam, lparam, time: ms_now(), pt: super::router::position() });
-    st.arrived(abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE);
+    let hot = if msg == abi::WM_HOTKEY {
+        st.hot += 1;
+        abi::QS_HOTKEY
+    } else {
+        0
+    };
+    st.arrived(abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE | hot);
     update(&mut g, q);
     Ok(())
 }
@@ -611,6 +638,7 @@ pub fn forget_window(q: &Arc<Queue>, hwnd: u32) {
     let mut g = dispatcher::lock();
     let st = q.st.get(&mut g);
     st.posted.retain(|m| m.hwnd != hwnd);
+    st.hot = st.posted.iter().filter(|m| m.msg == abi::WM_HOTKEY).count();
     st.timers.retain(|t| t.hwnd != hwnd);
     // Key messages go to the focus window as it is when they are taken. A
     // mouse message dropped with a leave for another window passes it on
@@ -806,7 +834,8 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                 return Ok(Got::None);
             }
             let deadline = st.next_due();
-            if wait(g, q, abi::QS_VALID, true, deadline)? == THREAD_IS_TERMINATING {
+            // (Activation by another thread wakes it too.)
+            if wait(g, q, abi::QS_VALID | QS_EVENT, true, deadline)? == THREAD_IS_TERMINATING {
                 return Err(THREAD_IS_TERMINATING);
             }
             continue;
@@ -824,6 +853,7 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                     return Ok(Got::TooSmall(need));
                 }
                 let s = st.sent.pop_front().unwrap();
+                st.sent_bytes -= s.data_len();
                 st.receiving.try_reserve(1).map_err(|_| NO_MEMORY)?;
                 st.receiving.push(s.clone());
                 s.st.get(&mut g).phase = Phase::Taken;
@@ -834,12 +864,17 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
         if let Some(e) = st.events.pop_front() {
             return Ok(Got::Event(e));
         }
-        if f.kind(abi::QS_POSTMESSAGE) {
-            if let Some(i) = st.posted.iter().position(|m| f.hwnd_ok(m.hwnd) && f.msg_ok(m.msg)) {
+        // (PM_QS_HOTKEY alone finds WM_HOTKEY among the posted messages.)
+        let hot_only = !f.kind(abi::QS_POSTMESSAGE);
+        if f.kind(abi::QS_POSTMESSAGE | abi::QS_HOTKEY) {
+            if let Some(i) = st.posted.iter().position(|m| f.hwnd_ok(m.hwnd) && f.msg_ok(m.msg) && (!hot_only || m.msg == abi::WM_HOTKEY)) {
                 let m = if remove { st.posted.remove(i).unwrap() } else { st.posted[i] };
                 if remove {
                     st.last_time = m.time;
                     st.last_pt = m.pt;
+                    if m.msg == abi::WM_HOTKEY {
+                        st.hot -= 1;
+                    }
                 }
                 return Ok(Got::Posted(abi::Message { hwnd: u64::from(m.hwnd), message: m.msg, time: m.time, wparam: m.wparam, lparam: m.lparam, pt_x: m.pt.0, pt_y: m.pt.1 }));
             }
@@ -952,7 +987,11 @@ pub fn send(me: &Arc<Queue>, s: Arc<Sent>, deadline: Option<u64>, block: bool, d
             return Err(abi::win32_error(1400)); // ERROR_INVALID_WINDOW_HANDLE
         }
         let st = target.st.get(&mut g);
+        if !matches!(s.kind, SentKind::Send) && (st.sent.len() >= SENT_LIMIT || st.sent_bytes + s.data_len() > SENT_DATA_LIMIT) {
+            return Err(abi::win32_error(1816)); // ERROR_NOT_ENOUGH_QUOTA
+        }
         st.sent.try_reserve(1).map_err(|_| NO_MEMORY)?;
+        st.sent_bytes += s.data_len();
         st.sent.push_back(s.clone());
         st.arrived(abi::QS_SENDMESSAGE);
         update(&mut g, &target);
@@ -990,6 +1029,7 @@ pub fn send_wait(me: &Arc<Queue>, data_cap: usize) -> Result<Sending, NtStatus> 
                 return Ok(Sending::TooSmall(need));
             }
             let s = st.sent.pop_front().unwrap();
+            st.sent_bytes -= s.data_len();
             st.receiving.try_reserve(1).map_err(|_| NO_MEMORY)?;
             st.receiving.push(s.clone());
             s.st.get(&mut g).phase = Phase::Taken;
@@ -1016,7 +1056,12 @@ fn abandon(g: &mut Guard, s: &Arc<Sent>) {
     let phase = s.st.get(g).phase;
     match phase {
         Phase::Queued => {
-            s.target.st.get(g).sent.retain(|x| !Arc::ptr_eq(x, s));
+            let t = s.target.st.get(g);
+            let before = t.sent.len();
+            t.sent.retain(|x| !Arc::ptr_eq(x, s));
+            if t.sent.len() != before {
+                t.sent_bytes -= s.data_len();
+            }
             s.st.get(g).phase = Phase::Abandoned;
         }
         Phase::Taken => s.st.get(g).phase = Phase::Abandoned,
@@ -1116,7 +1161,10 @@ pub fn msg_wait(me: &Arc<Queue>, objects: &[Waitable], all: bool, deadline: Opti
         let t = now();
         let st = me.st.get(&mut g);
         st.refresh(t);
-        st.mask = mask;
+        // Activation by another thread wakes the wait whatever the mask, as
+        // on Windows (user32 then acts on it as the thread looks at its
+        // queue).
+        st.mask = mask | QS_EVENT;
         st.mask_new = flags & abi::MWMO_INPUTAVAILABLE == 0;
         let timer = if mask & abi::QS_TIMER != 0 { st.next_due() } else { None };
         update(&mut g, me);
@@ -1133,6 +1181,12 @@ pub fn msg_wait(me: &Arc<Queue>, objects: &[Waitable], all: bool, deadline: Opti
         let s = r?;
         if s == TIMEOUT && deadline.is_none_or(|d| now() < d) {
             continue; // a timer became due: look again
+        }
+        // An activation event wakes one wait (the thread acts on it when
+        // it next looks at its queue).
+        if s == WAIT_0 && !all {
+            let mut g = dispatcher::lock();
+            me.st.get(&mut g).new_wait &= !QS_EVENT;
         }
         // Index 0 is the queue: input is reported after the handles.
         let n = objects.len() as NtStatus;
@@ -1157,9 +1211,11 @@ pub fn thread_ending(q: &Arc<Queue>) {
     q.alive.store(false, Ordering::Release);
     let st = q.st.get(&mut g);
     let sent: Vec<Arc<Sent>> = st.sent.drain(..).collect();
+    st.sent_bytes = 0;
     let receiving: Vec<Arc<Sent>> = core::mem::take(&mut st.receiving);
     let outgoing: Vec<Outgoing> = core::mem::take(&mut st.outgoing);
     st.posted.clear();
+    st.hot = 0;
     st.callbacks.clear();
     st.timers.clear();
     st.input.clear();

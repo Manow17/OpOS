@@ -421,6 +421,7 @@ unsafe extern "system" {
     pub fn RemoveDirectoryW(name: *const u16) -> i32;
     pub fn DeleteFileW(name: *const u16) -> i32;
     pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    pub fn CopyFileW(from: *const u16, to: *const u16, fail_if_exists: i32) -> i32;
     pub fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, env: usize, dir: *const u16, si: *mut u8, pi: *mut usize) -> i32;
 }
 

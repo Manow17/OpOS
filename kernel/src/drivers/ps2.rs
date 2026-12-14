@@ -59,9 +59,18 @@ impl KeyState {
 }
 
 /// A mouse packet being assembled.
+///
+/// A byte lost on the way (the controller's buffer overran, say) puts the
+/// stream out of step: a motion byte with bit 3 set would be taken for a
+/// packet's first byte, and its low bits for buttons. A wheel mouse's
+/// fourth byte is a count from -8 to 7, so a packet whose fourth byte is
+/// not is out of step; the bytes are then taken again only where a whole
+/// packet lines up with the first byte (bit 3 set) of the next, and
+/// nothing is reported meanwhile. (A three-byte mouse has no such check:
+/// it gets back in step at a pause, as both do.)
 #[derive(Clone, Copy)]
 pub struct Packet {
-    bytes: [u8; 4],
+    bytes: [u8; 8],
     len: usize,
     /// 3 (standard) or 4 (wheel) bytes; 0 while there is no mouse.
     size: usize,
@@ -70,6 +79,13 @@ pub struct Packet {
     /// TSC of the last byte: a packet whose bytes are further apart than
     /// [`PACKET_GAP_US`] is dropped (the mouse and the driver lost step).
     last: u64,
+    /// Out of step: looking for packets that line up.
+    lost: bool,
+}
+
+/// Whether `b` can be a wheel mouse's fourth byte (-8 to 7).
+fn wheel_ok(b: u8) -> bool {
+    (-8..=7).contains(&(b as i8))
 }
 
 /// Longest pause between two bytes of one packet.
@@ -77,7 +93,13 @@ const PACKET_GAP_US: u64 = 50_000;
 
 impl Packet {
     pub const fn new(size: usize) -> Self {
-        Self { bytes: [0; 4], len: 0, size, buttons: 0, last: 0 }
+        Self { bytes: [0; 8], len: 0, size, buttons: 0, last: 0, lost: false }
+    }
+
+    /// Drops the first `n` bytes held.
+    fn shift(&mut self, n: usize) {
+        self.bytes.copy_within(n..self.len, 0);
+        self.len -= n;
     }
 
     /// Adds a byte that arrived at TSC `now`; returns the decoded packet
@@ -88,9 +110,19 @@ impl Packet {
             return None;
         }
         if self.len > 0 && now.saturating_sub(self.last) > time::us_to_ticks(PACKET_GAP_US) {
+            // After a pause the next byte starts a packet.
             self.len = 0;
+            self.lost = false;
         }
         self.last = now;
+        if self.lost {
+            if self.len == self.bytes.len() {
+                self.shift(1);
+            }
+            self.bytes[self.len] = b;
+            self.len += 1;
+            return self.search();
+        }
         // The first byte of every packet has bit 3 set: wait for one.
         if self.len == 0 && b & 0x08 == 0 {
             return None;
@@ -100,8 +132,39 @@ impl Packet {
         if self.len < self.size {
             return None;
         }
+        if self.size == 4 && !wheel_ok(self.bytes[3]) {
+            self.lost = true;
+            self.shift(1);
+            return self.search();
+        }
         self.len = 0;
-        let b0 = self.bytes[0];
+        let p = self.bytes;
+        self.decode(p)
+    }
+
+    /// Out of step: the first packet held that lines up with the next
+    /// one's first byte, if there is one now (the bytes before it go).
+    fn search(&mut self) -> Option<(i32, i32, u16, i16, u32)> {
+        loop {
+            while self.len > 0 && self.bytes[0] & 0x08 == 0 {
+                self.shift(1);
+            }
+            if self.len < self.size + 1 {
+                return None;
+            }
+            if self.bytes[self.size] & 0x08 != 0 && (self.size == 3 || wheel_ok(self.bytes[3])) {
+                let p = self.bytes;
+                self.shift(self.size);
+                self.lost = false;
+                return self.decode(p);
+            }
+            self.shift(1);
+        }
+    }
+
+    /// The report of packet `p` (its first `size` bytes).
+    fn decode(&mut self, p: [u8; 8]) -> Option<(i32, i32, u16, i16, u32)> {
+        let b0 = p[0];
         // Nine-bit two's complement deltas (sign in byte 0); an overflow
         // bit means the motion was too large to count: take the limit.
         let axis = |v: u8, sign: bool, overflow: bool| match (overflow, sign) {
@@ -109,12 +172,12 @@ impl Packet {
             (true, false) => 255,
             (false, s) => i32::from(v) - if s { 256 } else { 0 },
         };
-        let dx = axis(self.bytes[1], b0 & 0x10 != 0, b0 & 0x40 != 0);
+        let dx = axis(p[1], b0 & 0x10 != 0, b0 & 0x40 != 0);
         // The mouse counts up as positive; the screen counts down.
-        let dy = -axis(self.bytes[2], b0 & 0x20 != 0, b0 & 0x80 != 0);
+        let dy = -axis(p[2], b0 & 0x20 != 0, b0 & 0x80 != 0);
         // The wheel byte counts towards the user as positive; Windows
         // reports turns away from the user as positive, WHEEL_DELTA each.
-        let dz = if self.size == 4 { i32::from(self.bytes[3] as i8) } else { 0 };
+        let dz = if self.size == 4 { i32::from(p[3] as i8) } else { 0 };
         let wheel = (-dz * i32::from(abi::WHEEL_DELTA)) as i16;
         let buttons = b0 & 0x07;
         let changed = buttons ^ self.buttons;

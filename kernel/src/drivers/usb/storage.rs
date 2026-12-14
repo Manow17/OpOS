@@ -37,6 +37,7 @@ use crate::sched::{self, Mutex};
 use crate::sync::SpinLock;
 use crate::{arch::cpu, time};
 use alloc::format;
+use core::mem::ManuallyDrop;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -118,7 +119,9 @@ pub struct Transport {
     pub bulk_in: u8,
     pub bulk_out: u8,
     pub max_lun: u8,
-    io: Mutex<Io>,
+    /// Never freed when the device is [stuck](Device::stuck): the
+    /// controller may still move data into the bounce buffers.
+    io: ManuallyDrop<Mutex<Io>>,
     /// Commands sent, and reset recoveries done.
     pub commands: AtomicU64,
     pub recoveries: AtomicUsize,
@@ -132,6 +135,15 @@ struct Io {
     wrap: DmaBuffer,
 }
 
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if !self.dev.stuck.load(Ordering::Acquire) {
+            // SAFETY: dropped once, here; the transport is going away.
+            unsafe { ManuallyDrop::drop(&mut self.io) };
+        }
+    }
+}
+
 impl Transport {
     fn new(dev: Arc<Device>, interface: u8, bulk_in: u8, bulk_out: u8, max_lun: u8) -> Result<Transport, UsbError> {
         let limit = dev.ctrl.dma_limit();
@@ -143,7 +155,7 @@ impl Transport {
             bulk_in,
             bulk_out,
             max_lun,
-            io: Mutex::new(Io { tag: 0, data, wrap }),
+            io: ManuallyDrop::new(Mutex::new(Io { tag: 0, data, wrap })),
             commands: AtomicU64::new(0),
             recoveries: AtomicUsize::new(0),
         })
@@ -220,15 +232,17 @@ impl Transport {
             return Err(UsbError::Protocol);
         }
         let mut moved = 0;
-        let mut stalled = false;
+        let mut stalled = None;
         if len > 0 {
             let dci = if input { self.bulk_in } else { self.bulk_out };
             match self.dev.bulk(dci, io.data.phys(), len, block::TIMEOUT_MS) {
                 Ok(n) => moved = n,
                 // The device ends the data stage early: the CSW follows.
+                // What went over the bus before the stall is all that
+                // can have moved, whatever the CSW says.
                 Err(UsbError::Stall) => {
+                    stalled = Some(self.dev.moved(dci));
                     self.dev.clear_halt(dci)?;
-                    stalled = true;
                 }
                 Err(e) => return Err(e),
             }
@@ -253,8 +267,10 @@ impl Transport {
         if status > 1 || residue as usize > len {
             return Err(UsbError::Protocol);
         }
-        if stalled {
-            moved = len - residue as usize;
+        if let Some(on_bus) = stalled {
+            // A CSW that says more moved than did (a residue of 0 after a
+            // stall) would hand back what the bounce buffer held before.
+            moved = (len - residue as usize).min(on_bus);
         }
         Ok(Outcome { status, residue, moved })
     }

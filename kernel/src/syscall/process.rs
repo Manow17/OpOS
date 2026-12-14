@@ -339,24 +339,16 @@ pub fn native_path(win32: &str) -> String {
     }
 }
 
-/// NtOpenProcess(out handle, access, object attributes* or 0, CLIENT_ID*).
-pub fn open_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+/// The rights a process handle asked for `access` grants: the generic
+/// ones mapped as Windows maps them for processes (OpenProcess,
+/// DuplicateHandle).
+pub(super) fn process_access(access: u32) -> u32 {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const GENERIC_EXECUTE: u32 = 0x2000_0000;
     const GENERIC_ALL: u32 = 0x1000_0000;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
-    const OBJ_INHERIT: u32 = 2;
-    let (out, access, oa, cid) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)?);
-    write::<u64>(out, 0)?;
-    let inherit = oa != 0 && read::<u32>(oa + 0x18)? & OBJ_INHERIT != 0;
-    if cid == 0 {
-        return Err(INVALID_PARAMETER);
-    }
-    let pid = read::<u64>(cid)?;
-    // The rights asked for, with the generic ones mapped as Windows maps
-    // them for processes.
     let mut granted = access & 0x01FF_FFFF & !MAXIMUM_ALLOWED;
     if access & GENERIC_READ != 0 {
         granted |= 0x0002_0410;
@@ -373,6 +365,20 @@ pub fn open_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> S
     if granted & super::PROCESS_QUERY_INFORMATION != 0 {
         granted |= super::PROCESS_QUERY_LIMITED_INFORMATION;
     }
+    granted
+}
+
+/// NtOpenProcess(out handle, access, object attributes* or 0, CLIENT_ID*).
+pub fn open_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
+    const OBJ_INHERIT: u32 = 2;
+    let (out, access, oa, cid) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)?);
+    write::<u64>(out, 0)?;
+    let inherit = oa != 0 && read::<u32>(oa + 0x18)? & OBJ_INHERIT != 0;
+    if cid == 0 {
+        return Err(INVALID_PARAMETER);
+    }
+    let pid = read::<u64>(cid)?;
+    let granted = process_access(access);
     let q = match pid {
         0 => return Err(INVALID_CID),
         // The System process: not for programs.

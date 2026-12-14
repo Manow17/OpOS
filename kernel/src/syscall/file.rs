@@ -484,7 +484,7 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     let how = Access { rights, share, nt: true, max_allowed: access & MAXIMUM_ALLOWED != 0 };
     // (The path the open file keeps is checked against the user budget
     // inside, once its real length is known.)
-    let (file, opened) = fs::open_at(&t.vol, t.root.as_deref(), &t.rel, disp, want_dir, options & FILE_DIRECTORY_FILE != 0, how).map_err(|e| match e {
+    let (file, opened) = fs::open_with(&t.vol, t.root.as_deref(), &t.rel, disp, want_dir, options & FILE_DIRECTORY_FILE != 0, how, attributes).map_err(|e| match e {
         // A trailing `\` on something that is not a directory.
         Error::NotADirectory if trailing => OBJECT_NAME_INVALID,
         e => status_of(e),
@@ -496,6 +496,12 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
         // (FILE_ATTRIBUTE_READONLY gives 0x21). A directory is not.
         let archive = if file.dir { 0 } else { FILE_ATTRIBUTE_ARCHIVE };
         let _ = file.set_basic(Some((attributes & 0x27) | archive), [None; 4]);
+    } else if opened == Opened::Overwritten && attributes & 0x27 != 0 {
+        // An overwritten file keeps its attributes and takes those given,
+        // and is marked for archiving (CREATE_ALWAYS, as NTFS does).
+        if let Ok(i) = file.info() {
+            let _ = file.set_basic(Some(i.attributes | (attributes & 0x27) | FILE_ATTRIBUTE_ARCHIVE), [None; 4]);
+        }
     }
     if delete_on_close {
         // The checks FileDispositionInformation makes (root, read-only,
@@ -773,9 +779,16 @@ fn name_info(file: &fs::File) -> Vec<u8> {
 pub fn query_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, iosb, out, len, class) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32 as usize, arg(f, 4)? as u32);
     if let Object::Pipe(end) = object(p, h)? {
-        // FilePipeInformation, FilePipeLocalInformation.
+        // FilePipeInformation, FilePipeLocalInformation; a pipe's
+        // FileBasicInformation has no times (GetFileTime gives zeros, as
+        // on Windows) and FILE_ATTRIBUTE_NORMAL.
         probe_iosb(iosb)?;
         let b: Vec<u8> = match class {
+            4 => {
+                let mut b = vec![0u8; 40];
+                put_u32(&mut b, 32, FILE_ATTRIBUTE_NORMAL);
+                b
+            }
             23 => super::pipe::pipe_information(&end).to_vec(),
             24 => super::pipe::pipe_local_information(&end).to_vec(),
             _ => return Err(INVALID_PARAMETER),
@@ -873,6 +886,16 @@ pub fn set_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
     let o = object(p, h)?;
     // FileCompletionInformation and FileIoCompletionNotificationInformation
     // on any file object; FilePipeInformation on pipes.
+    // A pipe takes FileBasicInformation and changes nothing (SetFileTime
+    // on a pipe succeeds on Windows).
+    if matches!((&o, class), (Object::Pipe(_), 4)) {
+        probe_iosb(iosb)?;
+        if len < 36 {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        let _ = io_status(iosb, SUCCESS, 0);
+        return Ok(SUCCESS);
+    }
     if matches!(class, 30 | 41) || matches!((&o, class), (Object::Pipe(_), 23)) {
         let io = super::completion::file_io(&o).ok_or(OBJECT_TYPE_MISMATCH)?;
         probe_iosb(iosb)?;
@@ -912,15 +935,32 @@ pub fn set_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
     }
     match class {
         4 => {
-            // FileBasicInformation: 0 leaves a time (or the attributes) as is.
+            // FileBasicInformation: 0 leaves a time (or the attributes) as
+            // is; -1 leaves it and keeps it from changing through this
+            // handle from now on, -2 lets it change again; a time set keeps
+            // it too (as NTFS does: SetFileTime then WriteFile leaves the
+            // time given). Other negative times are refused.
             require(&file, FILE_WRITE_ATTRIBUTES)?;
-            let t = |o: u64| -> Result<Option<u64>, NtStatus> {
-                let v = read::<i64>(info + o)?;
-                Ok((v > 0).then_some(v as u64))
-            };
-            let times = [t(0)?, t(8)?, t(16)?, t(24)?];
+            let mut v = [0i64; 4];
+            for (i, t) in v.iter_mut().enumerate() {
+                *t = read::<i64>(info + 8 * i as u64)?;
+                if *t < -2 {
+                    return Err(INVALID_PARAMETER);
+                }
+            }
+            let times = v.map(|t| (t > 0).then_some(t as u64));
             let attrs = read::<u32>(info + 32)?;
             file.set_basic((attrs != 0).then_some(attrs & !FILE_ATTRIBUTE_NORMAL), times).map_err(status_of)?;
+            // Only the write time changes by itself here.
+            match v[2] {
+                -1 => {
+                    let now = file.info().map_err(status_of)?.written;
+                    file.kept_write_time.store(now.max(1), Ordering::Release);
+                }
+                -2 => file.kept_write_time.store(0, Ordering::Release),
+                t if t > 0 => file.kept_write_time.store(t as u64, Ordering::Release),
+                _ => {}
+            }
         }
         10 | 65 => {
             // FileRenameInformation(Ex): ReplaceIfExists (a BOOLEAN, or

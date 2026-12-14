@@ -26,7 +26,10 @@
 //!   "Preferred DropEffect" telling copied from cut (`opos_winapp::clip`).
 //!   A copy into the folder it came from is named "NAME - Copy"; cut files
 //!   move when pasted (within a drive by renaming them), and the clipboard
-//!   is emptied after.
+//!   is emptied after. As in Explorer, a file copied (or moved to another
+//!   drive) keeps its attributes and its last write time ("Date
+//!   modified"), and a file or folder that cannot be renamed for any reason
+//!   but another drive is left where it is.
 //! * Several rows can be selected (Shift and Ctrl with the mouse or the
 //!   arrows; Ctrl+A for all) to copy, cut or delete together.
 //!
@@ -720,7 +723,7 @@ impl Files {
             let target_name = if fs::exists(&paths::join(&dest, &name)) { paths::copy_name(&name, dir, |n| fs::exists(&paths::join(&dest, n))) } else { name.clone() };
             let target = paths::join(&dest, &target_name);
             let r = if moving {
-                fs::rename(src, &target).or_else(|_| fs::copy(src, &target).and_then(|_| fs::remove(src)))
+                fs::move_to(src, &target)
             } else {
                 fs::copy(src, &target).map(|_| ())
             };

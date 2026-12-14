@@ -722,7 +722,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: piece 1 done)
+## Phase 6: networking (in progress: pieces 1, 10d and 10e done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -1003,7 +1003,16 @@ fail the suite.
       USB disk's stalled data stage, the PS/2 mouse getting back in step,
       a stale device handle, memory freed after a command timed out).
       *Exit:* `copyfile.c` and `filetime.c` compared with Windows; a test
-      that failed first for each finding where one can be made.
+      that failed first for each finding where one can be made. *Done:*
+      `copyfile.c` (attributes and times, the progress routine's calls,
+      cancelling and stopping, every error measured) and `filetime.c`
+      (SetFileTime's 0, -1 and -2, writes after an explicit time, access
+      rights, pipes) match Windows, and so do `msgwake.c` (QS_HOTKEY, a
+      hot key of another thread's window, activation waking
+      MsgWaitForMultipleObjects) and `duphandle.c` (PROCESS_DUP_HANDLE,
+      the access of copies); `w32own.exe` and the kernel self-tests check
+      the rest, each failing first. A stalled data stage and memory kept
+      after a timeout were checked by reading: QEMU cannot make either.
 11. **iphlpapi and the network tools.** `iphlpapi.dll`:
     GetAdaptersAddresses, GetAdaptersInfo, GetNetworkParams, GetIfTable2
     and GetIfEntry2, GetIpForwardTable2, GetBestRoute2,

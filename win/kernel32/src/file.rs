@@ -207,12 +207,48 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: 
             // CREATE_NEW on an existing file is ERROR_FILE_EXISTS.
             if s as u32 == 0xC000_0035 {
                 SetLastError(ERROR_FILE_EXISTS);
+            } else if let Some(e) = (s as u32 == 0xC000_0033).then(|| trailing_error(name, creation)).flatten() {
+                SetLastError(e);
             } else {
                 fail(s);
             }
             INVALID_HANDLE_VALUE
         }
     }
+}
+
+/// What CreateFile answers for a name ending in `\` that the kernel
+/// refused (STATUS_OBJECT_NAME_INVALID), as measured on Windows: a file
+/// there is ERROR_DIRECTORY whatever the disposition, a folder
+/// ERROR_PATH_NOT_FOUND (it is opened only with
+/// FILE_FLAG_BACKUP_SEMANTICS); nothing there is ERROR_FILE_NOT_FOUND
+/// for OPEN_EXISTING and TRUNCATE_EXISTING and ERROR_DIRECTORY for the
+/// dispositions that create, and a missing folder on the way
+/// ERROR_PATH_NOT_FOUND. None for other names.
+fn trailing_error(name: &[u16], creation: u32) -> Option<u32> {
+    const ERROR_DIRECTORY: u32 = 267;
+    let sep = |c: &u16| *c == u16::from(b'\\') || *c == u16::from(b'/');
+    if !name.last().is_some_and(sep) {
+        return None;
+    }
+    let mut stripped = name;
+    while stripped.last().is_some_and(sep) {
+        stripped = &stripped[..stripped.len() - 1];
+    }
+    if stripped.is_empty() || stripped.last() == Some(&u16::from(b':')) {
+        return None;
+    }
+    let saved = GetLastError();
+    let r = basic_of(stripped);
+    SetLastError(saved);
+    Some(match r {
+        Ok(b) if u32::from_le_bytes(b[32..36].try_into().unwrap()) & 0x10 != 0 => ERROR_PATH_NOT_FOUND,
+        Ok(_) => ERROR_DIRECTORY,
+        Err(s) if s != -1 && crate::error::from_status(s) == ERROR_FILE_NOT_FOUND => {
+            if matches!(creation, 3 | 5) { ERROR_FILE_NOT_FOUND } else { ERROR_DIRECTORY }
+        }
+        Err(_) => ERROR_PATH_NOT_FOUND,
+    })
 }
 
 /// SECURITY_ATTRIBUTES.
@@ -1133,15 +1169,22 @@ const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
 const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x4;
 const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
-/// Renames or moves a file or directory within a volume. Moving to another
-/// volume (MOVEFILE_COPY_ALLOWED) and moves at the next boot are not
-/// supported yet: they fail with ERROR_NOT_SAME_DEVICE and
-/// ERROR_INVALID_PARAMETER.
+/// Renames or moves a file or directory within a volume; with
+/// MOVEFILE_COPY_ALLOWED a file goes to another volume by a copy (with
+/// its attributes and write time, the progress routine called as by
+/// CopyFileEx) and the source is then deleted, as on Windows. A folder
+/// does not (ERROR_NOT_SAME_DEVICE). Moves at the next boot are not
+/// supported (ERROR_INVALID_PARAMETER); with no destination (and no
+/// MOVEFILE_DELAY_UNTIL_REBOOT) Windows answers ERROR_PATH_NOT_FOUND.
 #[unsafe(no_mangle)]
-pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
-    if flags & !(MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH) != 0 || to.is_null() {
+pub unsafe extern "system" fn MoveFileWithProgressW(from: *const u16, to: *const u16, progress: crate::copy::ProgressRoutine, data: usize, flags: u32) -> i32 {
+    if flags & !(MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH) != 0 {
         let _ = MOVEFILE_DELAY_UNTIL_REBOOT;
         SetLastError(crate::error::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if to.is_null() {
+        SetLastError(ERROR_PATH_NOT_FOUND);
         return 0;
     }
     let target = match nt_path(wide_z(to)) {
@@ -1173,8 +1216,20 @@ pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32)
         // SAFETY: as above.
         unsafe { NtFlushBuffersFile(h, &mut iosb) };
     }
+    // STATUS_NOT_SAME_DEVICE: a file may go by a copy.
+    if s as u32 == 0xC000_00D4 && flags & MOVEFILE_COPY_ALLOWED != 0 && !matches!(standard(h), Ok((_, _, true))) {
+        CloseHandle(h);
+        // SAFETY: the caller's names and routine.
+        return unsafe { crate::copy::move_by_copy(from, to, progress, data, flags & MOVEFILE_REPLACE_EXISTING != 0) };
+    }
     CloseHandle(h);
     if s < 0 { fail(s) } else { 1 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
+    // SAFETY: no routine.
+    unsafe { MoveFileWithProgressW(from, to, None, 0, flags) }
 }
 
 #[unsafe(no_mangle)]
@@ -1183,9 +1238,16 @@ pub extern "system" fn MoveFileW(from: *const u16, to: *const u16) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32 {
+pub unsafe extern "system" fn MoveFileWithProgressA(from: *const u8, to: *const u8, progress: crate::copy::ProgressRoutine, data: usize, flags: u32) -> i32 {
     let (f, t) = (ansi_arg(from), ansi_arg(to));
-    MoveFileExW(f.as_ptr(), if to.is_null() { core::ptr::null() } else { t.as_ptr() }, flags)
+    // SAFETY: forwarded with our strings.
+    unsafe { MoveFileWithProgressW(f.as_ptr(), if to.is_null() { core::ptr::null() } else { t.as_ptr() }, progress, data, flags) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32 {
+    // SAFETY: no routine.
+    unsafe { MoveFileWithProgressA(from, to, None, 0, flags) }
 }
 
 #[unsafe(no_mangle)]

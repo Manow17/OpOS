@@ -32,6 +32,13 @@
 //!   and the formats synthesized from them; if anything went, the
 //!   sequence number grows by one and the viewer and listeners are told.
 //!   Destroying the window that has the clipboard open closes it.
+//!
+//! What OpOS adds, for programs that call the system calls themselves:
+//! only the thread that has the clipboard open renders a delayed format
+//! (and the rendering ends with that thread), only a window's own thread
+//! disowns it, and the clipboard holds at most [`MAX_TOTAL`] bytes in at
+//! most [`MAX_FORMATS`] formats (more is ERROR_NOT_ENOUGH_MEMORY, as for
+//! an item over [`MAX_ITEM`]).
 
 use super::queue;
 use super::wm::Wm;
@@ -48,8 +55,16 @@ const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 
 /// The largest item the clipboard keeps.
 pub const MAX_ITEM: usize = 256 << 20;
+/// The most the clipboard keeps in all (its items' data).
+pub const MAX_TOTAL: usize = MAX_ITEM;
+/// The most formats it holds (Windows's formats are 16-bit numbers, and
+/// fewer than 17000 of them can be registered).
+pub const MAX_FORMATS: usize = 20_000;
+/// The most renderings under way at once (nested GetClipboardData).
+const MAX_RENDERING: usize = 64;
 
 const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_FOUND: u32 = 1168;
 const ERROR_CLIPBOARD_NOT_OPEN: u32 = 1418;
@@ -80,16 +95,21 @@ pub struct Clipboard {
     pub sequence: u32,
     /// Something changed since it was opened.
     changed: bool,
-    /// Delayed formats being rendered (sets then change nothing).
-    rendering: u32,
+    /// The threads rendering a delayed format, one entry a rendering
+    /// (sets then change nothing). A thread that ends stops rendering.
+    rendering: Vec<u64>,
     pub listeners: Vec<u32>,
     pub viewer: u32,
     next_id: u64,
+    /// [`MAX_TOTAL`] (smaller in the self-tests).
+    pub limit: usize,
+    /// The bytes of data the items hold.
+    bytes: usize,
 }
 
 impl Clipboard {
     pub const fn new() -> Self {
-        Clipboard { open_tid: 0, open_hwnd: 0, owner: 0, items: Vec::new(), sequence: 1, changed: false, rendering: 0, listeners: Vec::new(), viewer: 0, next_id: 1 }
+        Clipboard { open_tid: 0, open_hwnd: 0, owner: 0, items: Vec::new(), sequence: 1, changed: false, rendering: Vec::new(), listeners: Vec::new(), viewer: 0, next_id: 1, limit: MAX_TOTAL, bytes: 0 }
     }
 
     fn find(&self, format: u32) -> Option<usize> {
@@ -142,6 +162,7 @@ impl Clipboard {
             let mut d = Vec::new();
             if d.try_reserve_exact(4).is_ok() {
                 d.extend_from_slice(&lcid.to_le_bytes());
+                self.bytes += d.len();
                 let id = self.new_id();
                 self.items.push(Item { format: CF_LOCALE, kind: abi::CK_DATA, id, data: Arc::new(d), pid: 0, handle: 0 });
                 self.sequence = self.sequence.wrapping_add(1);
@@ -173,6 +194,15 @@ impl Clipboard {
         if !matches!(s.kind, abi::CK_DATA | abi::CK_DELAYED | abi::CK_RAW) {
             return Err(werr(ERROR_INVALID_PARAMETER));
         }
+        // The limits: what stays (all but the format replaced) and this.
+        let at = self.find(s.format);
+        if at.is_none() && self.items.len() >= MAX_FORMATS {
+            return Err(werr(ERROR_NOT_ENOUGH_MEMORY));
+        }
+        let kept = self.bytes - at.map_or(0, |i| self.items[i].data.len());
+        if kept.saturating_add(data.len()) > self.limit {
+            return Err(werr(ERROR_NOT_ENOUGH_MEMORY));
+        }
         if matches!(s.format, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT | CF_LOCALE) {
             for i in 0..self.items.len() {
                 if self.items[i].kind == abi::CK_SYNTH {
@@ -181,15 +211,17 @@ impl Clipboard {
             }
         }
         let id = self.new_id();
+        let len = data.len();
         let item = Item { format: s.format, kind: s.kind, id, data: Arc::new(data), pid, handle: s.handle };
-        match self.find(s.format) {
+        match at {
             Some(i) => self.items[i] = item,
             None => {
                 self.items.try_reserve(1).map_err(|_| NO_MEMORY)?;
                 self.items.push(item);
             }
         }
-        if self.rendering == 0 {
+        self.bytes = kept + len;
+        if self.rendering.is_empty() {
             self.sequence = self.sequence.wrapping_add(1);
             self.changed = true;
         }
@@ -238,13 +270,23 @@ impl Clipboard {
         }
     }
 
-    pub fn begin_render(&mut self) -> u32 {
-        self.rendering += 1;
-        self.owner
+    /// Thread `tid`, which has the clipboard open, asks the owner to render
+    /// a delayed format: the owner.
+    pub fn begin_render(&mut self, tid: u64) -> Result<u32, NtStatus> {
+        self.opened_by(tid)?;
+        if self.rendering.len() >= MAX_RENDERING {
+            return Err(werr(ERROR_NOT_ENOUGH_MEMORY));
+        }
+        self.rendering.try_reserve(1).map_err(|_| NO_MEMORY)?;
+        self.rendering.push(tid);
+        Ok(self.owner)
     }
 
-    pub fn end_render(&mut self) {
-        self.rendering = self.rendering.saturating_sub(1);
+    /// Thread `tid`'s rendering ended (nothing if it had none).
+    pub fn end_render(&mut self, tid: u64) {
+        if let Some(i) = self.rendering.iter().rposition(|&t| t == tid) {
+            self.rendering.remove(i);
+        }
     }
 
     /// The window is going (freed without messages): it no longer owns,
@@ -269,12 +311,14 @@ impl Clipboard {
         }
     }
 
-    /// Thread `tid` ended: it no longer has the clipboard open.
+    /// Thread `tid` ended: it no longer has the clipboard open, nor
+    /// renders.
     pub fn thread_gone(&mut self, tid: u64) {
         if self.open_tid == tid {
             self.open_tid = 0;
             self.open_hwnd = 0;
         }
+        self.rendering.retain(|&t| t != tid);
     }
 
     /// Process `pid` ended: its handles mean nothing any more.
@@ -336,6 +380,7 @@ pub fn empty(m: &mut Wm, tid: u64) -> Result<(), NtStatus> {
     let c = &mut m.clip;
     c.opened_by(tid)?;
     c.items.clear();
+    c.bytes = 0;
     c.owner = c.open_hwnd;
     c.sequence = c.sequence.wrapping_add(1);
     c.changed = true;

@@ -639,8 +639,17 @@ impl Controller {
 
     /// Runs a command and waits for its completion; returns the slot ID
     /// field of the completion (for Enable Slot).
-    pub fn command(&self, mut t: Trb) -> Result<u8, UsbError> {
+    pub fn command(&self, t: Trb) -> Result<u8, UsbError> {
+        self.command_unless(t, &AtomicBool::new(false))
+    }
+
+    /// [`command`](Self::command), unless `gone` is set once the command
+    /// lock is held ([`UsbError::Gone`]).
+    fn command_unless(&self, mut t: Trb, gone: &AtomicBool) -> Result<u8, UsbError> {
         let _g = self.cmd_lock.lock();
+        if gone.load(Ordering::Acquire) {
+            return Err(UsbError::Gone);
+        }
         self.cmd_done.store(false, Ordering::Release);
         {
             let mut ring = self.cmd_ring.lock();
@@ -762,14 +771,24 @@ impl Controller {
     }
 
     /// Disables the device's slot (the controller stops all its
-    /// endpoints) and takes it out of the slot table.
+    /// endpoints) and takes it out of the slot table. When the controller
+    /// may still use the device's memory (the Disable Slot failed, or the
+    /// device is [stuck](Device::stuck)), the device is never freed: its
+    /// contexts, rings and buffers stay where the controller might write.
     pub fn free_slot(&self, d: &Arc<Device>) {
         d.gone.store(true, Ordering::Release);
-        let _ = self.command(Trb { control: trb_type(TRB_DISABLE_SLOT) | (u32::from(d.slot) << 24), ..Trb::default() });
+        let disabled = self.command(Trb { control: trb_type(TRB_DISABLE_SLOT) | (u32::from(d.slot) << 24), ..Trb::default() });
+        if disabled.is_err() {
+            d.stuck.store(true, Ordering::Release);
+        }
         let taken = self.slots.lock()[usize::from(d.slot)].take();
         self.dcbaa.write::<u64>(usize::from(d.slot) * 8, 0);
         // Wake anyone still waiting for a transfer of the device.
         d.wait.wake_all();
+        if d.stuck.load(Ordering::Acquire) {
+            kwarn!("xHCI {}: slot {} could not be stopped; its memory is kept", self.function.addr, d.slot);
+            core::mem::forget(d.clone());
+        }
         drop(taken);
     }
 
@@ -872,6 +891,10 @@ pub struct Device {
     /// Held during a control transfer; its buffer bounces the data.
     ep0: Mutex<DmaBuffer>,
     pub gone: AtomicBool,
+    /// The controller may still use the device's memory: a command for its
+    /// slot timed out, or an endpoint could not be stopped after a
+    /// transfer timed out. The device is then gone, and never freed.
+    pub stuck: AtomicBool,
     /// Hub ports whose status changed (bit n for port n).
     pub hub_changed: AtomicU64,
     /// Endpoints (by DCI) whose pipe failed and must be reset.
@@ -881,6 +904,40 @@ pub struct Device {
 const CONTROL_TIMEOUT_US: u64 = 5_000_000;
 
 impl Device {
+    /// Runs a command for this device's slot, unless the device has gone:
+    /// its slot may be another device's by now (a handle kept past an
+    /// unplug, or a transfer that timed out as it went). Checked under the
+    /// command lock, which the Disable Slot that frees the slot also takes
+    /// (after marking the device gone), so no command of a gone device
+    /// reaches the slot's next device.
+    fn slot_command(&self, t: Trb) -> Result<u8, UsbError> {
+        let r = self.ctrl.command_unless(t, &self.gone);
+        if r == Err(UsbError::Timeout) {
+            // The controller may still run it, on this device's contexts.
+            self.give_up();
+        }
+        r
+    }
+
+    /// Takes the device out of use when the controller may still use its
+    /// memory: no transfer or command is sent for it again, and its memory
+    /// (and that of a class driver's buffers handed to it, see
+    /// [`stuck`](Self::stuck)) is never freed.
+    fn give_up(&self) {
+        self.stuck.store(true, Ordering::Release);
+        self.gone.store(true, Ordering::Release);
+        self.wait.wake_all();
+    }
+
+    /// Rings the doorbell of endpoint `dci`, unless the device has gone (a
+    /// doorbell of the slot's next device would only make it look at its
+    /// own rings).
+    fn doorbell(&self, dci: u8) {
+        if !self.gone.load(Ordering::Acquire) {
+            self.ctrl.ring_doorbell(self.slot, dci);
+        }
+    }
+
     fn new(ctrl: &'static Controller, slot: u8, at: &super::Attach) -> Result<Device, UsbError> {
         let page = || DmaBuffer::new_below(4096, ctrl.limit).ok_or(UsbError::NoMemory);
         let d = Device {
@@ -899,6 +956,7 @@ impl Device {
             wait: WaitQueue::new(),
             ep0: Mutex::new(page()?),
             gone: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
             hub_changed: AtomicU64::new(0),
             broken: AtomicU32::new(0),
         };
@@ -968,7 +1026,7 @@ impl Device {
             ic.write::<u32>(s + 8, u32::from(hub) | (u32::from(port) << 8));
         }
         self.write_ep0_context(&ic, self.default_mps());
-        self.ctrl.command(Trb {
+        self.slot_command(Trb {
             param: ic.phys(),
             control: trb_type(TRB_ADDRESS_DEVICE) | (u32::from(self.slot) << 24),
             ..Trb::default()
@@ -986,7 +1044,7 @@ impl Device {
         unsafe { core::ptr::write_bytes(ic.ptr(), 0, ic.len()) };
         ic.write::<u32>(self.in_off(0) + 4, 0b10);
         self.write_ep0_context(&ic, mps);
-        self.ctrl.command(Trb {
+        self.slot_command(Trb {
             param: ic.phys(),
             control: trb_type(TRB_EVALUATE_CONTEXT) | (u32::from(self.slot) << 24),
             ..Trb::default()
@@ -1030,7 +1088,7 @@ impl Device {
         for (i, v) in slot.iter().enumerate() {
             ic.write::<u32>(s + i * 4, *v);
         }
-        self.ctrl.command(Trb {
+        self.slot_command(Trb {
             param: ic.phys(),
             control: trb_type(TRB_CONFIGURE_ENDPOINT) | (u32::from(self.slot) << 24),
             ..Trb::default()
@@ -1087,7 +1145,7 @@ impl Device {
             ic.write::<u32>(s + i * 4, *v);
         }
         self.write_ep_context(&ic, &cfg, deq);
-        self.ctrl.command(Trb {
+        self.slot_command(Trb {
             param: ic.phys(),
             control: trb_type(TRB_CONFIGURE_ENDPOINT) | (u32::from(self.slot) << 24),
             ..Trb::default()
@@ -1186,6 +1244,13 @@ impl Device {
         Ok(self.run(dci, &trbs[..n], true, timeout_ms.saturating_mul(1000))? as usize)
     }
 
+    /// Data bytes the last transfer on endpoint `dci` moved, also when it
+    /// ended with a stall (the controller says how far it got); 0 after a
+    /// timeout.
+    pub fn moved(&self, dci: u8) -> usize {
+        self.done.get(usize::from(dci)).map_or(0, |d| d.moved.load(Ordering::Acquire) as usize)
+    }
+
     /// Brings bulk or interrupt endpoint `dci` back after the device
     /// stalled it, or both sides of it in step after a class reset: the
     /// controller's side with Reset Endpoint when it is halted, otherwise
@@ -1219,6 +1284,7 @@ impl Device {
             return Err(UsbError::TooLong);
         }
         self.done[i].done.store(false, Ordering::Release);
+        self.done[i].moved.store(0, Ordering::Relaxed);
         {
             let mut g = self.eps[i].lock();
             let ep = g.as_mut().ok_or(UsbError::NoEndpoint)?;
@@ -1241,7 +1307,7 @@ impl Device {
                 Kind::Pipe { .. } => return Err(UsbError::NoEndpoint),
             }
         }
-        self.ctrl.ring_doorbell(self.slot, dci);
+        self.doorbell(dci);
         let deadline = cpu::rdtsc() + time::us_to_ticks(timeout_us);
         let done = &self.done[i];
         self.wait.wait_timeout(|| done.done.load(Ordering::Acquire) || self.gone.load(Ordering::Acquire), Some(deadline), || false);
@@ -1253,7 +1319,12 @@ impl Device {
             if self.gone.load(Ordering::Acquire) {
                 return Err(UsbError::Gone);
             }
-            let _ = self.reset_endpoint(dci);
+            if self.reset_endpoint(dci).is_err() {
+                // The controller may still move the transfer's data: its
+                // buffers must stay as they are.
+                kwarn!("USB slot {}: endpoint {dci} could not be stopped after a timeout", self.slot);
+                self.give_up();
+            }
             return Err(UsbError::Timeout);
         }
         let code = done.code.load(Ordering::Acquire) as u8;
@@ -1274,10 +1345,10 @@ impl Device {
         let ep = u32::from(dci) << 16;
         match self.endpoint_state(dci) {
             EP_STATE_HALTED => {
-                self.ctrl.command(Trb { control: trb_type(TRB_RESET_ENDPOINT) | slot | ep, ..Trb::default() })?;
+                self.slot_command(Trb { control: trb_type(TRB_RESET_ENDPOINT) | slot | ep, ..Trb::default() })?;
             }
             EP_STATE_RUNNING => {
-                self.ctrl.command(Trb { control: trb_type(TRB_STOP_ENDPOINT) | slot | ep, ..Trb::default() })?;
+                self.slot_command(Trb { control: trb_type(TRB_STOP_ENDPOINT) | slot | ep, ..Trb::default() })?;
             }
             _ => {}
         }
@@ -1292,7 +1363,7 @@ impl Device {
             }
             e.ring.enqueue_pointer()
         };
-        self.ctrl.command(Trb { param: deq, control: trb_type(TRB_SET_TR_DEQUEUE) | slot | ep, ..Trb::default() })?;
+        self.slot_command(Trb { param: deq, control: trb_type(TRB_SET_TR_DEQUEUE) | slot | ep, ..Trb::default() })?;
         Ok(())
     }
 
@@ -1307,7 +1378,7 @@ impl Device {
             e.kind = Kind::Pipe { buf, len: u32::from(len), driver, errors: 0, armed: false, reports: 0 };
             arm(e);
         }
-        self.ctrl.ring_doorbell(self.slot, dci);
+        self.doorbell(dci);
         Ok(())
     }
 
@@ -1331,7 +1402,7 @@ impl Device {
             arm(e);
         }
         self.broken.fetch_and(!(1 << dci), Ordering::AcqRel);
-        self.ctrl.ring_doorbell(self.slot, dci);
+        self.doorbell(dci);
         Ok(())
     }
 
@@ -1363,7 +1434,7 @@ impl Device {
                 let Some(k) = p.trbs[..p.count].iter().position(|t| t.0 == trb) else { return };
                 let ok = code == CC_SUCCESS || code == CC_SHORT_PACKET;
                 let (_, len, data) = p.trbs[k];
-                if data && ok {
+                if data && (ok || code == CC_STALL) {
                     let before: u32 = p.trbs[..k].iter().map(|t| t.1).sum();
                     p.moved = before + len - residual.min(len);
                 }
@@ -1392,7 +1463,7 @@ impl Device {
                         super::pipe_report(self, driver, data);
                         arm(e);
                         drop(g);
-                        self.ctrl.ring_doorbell(self.slot, dci);
+                        self.doorbell(dci);
                     }
                     CC_STOPPED | CC_STOPPED_LENGTH => {}
                     _ => {

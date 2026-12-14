@@ -22,7 +22,9 @@
 //!   and its pipe is reset once as after a failed transfer.
 //! * `usb_devices_come_and_go`: the harness unplugs and plugs back the
 //!   keyboard (a root port) and the tablet (behind the hub); each is
-//!   detached and enumerated again, and works afterwards.
+//!   detached and enumerated again, and works afterwards. A handle to the
+//!   keyboard kept from before cannot command its slot (the new
+//!   keyboard's): resetting its pipe through it fails as gone.
 
 use super::TestResult;
 use crate::arch::cpu;
@@ -600,6 +602,7 @@ pub fn usb_devices_come_and_go() -> TestResult {
     let tablet = find(&before, Role::Tablet, "tablet")?.clone();
     let (enumerated0, detached0) = (usb::ENUMERATED.load(Ordering::Relaxed), usb::DETACHED.load(Ordering::Relaxed));
     let has = |d: &[Info], role| d.iter().any(|i| i.role == role);
+    let old = usb::device(kbd.controller, kbd.slot).ok_or("the keyboard's device is gone")?;
 
     // The keyboard leaves its root port and comes back.
     kprintln!("OPOS-INJECT unplug:usb-kbd");
@@ -608,6 +611,13 @@ pub fn usb_devices_come_and_go() -> TestResult {
     let d = wait_devices("the keyboard did not come back", |d| has(d, Role::Keyboard))?;
     let k2 = find(&d, Role::Keyboard, "keyboard")?;
     check!(k2.root_port == kbd.root_port && k2.depth == 0, "the keyboard came back at {}", usb::path(k2));
+    // The old handle: its slot is the new keyboard's (or free); resetting
+    // its interrupt pipe (DCI 3) would stop the new keyboard's and point it
+    // at the old ring.
+    check!(old.gone.load(Ordering::Acquire), "the old keyboard is not gone");
+    let r = old.reset_endpoint(3);
+    check!(r == Err(UsbError::Gone), "a pipe reset through the old keyboard's handle gave {r:?} (slot {} then, {} now)", kbd.slot, k2.slot);
+    drop(old);
 
     // The tablet leaves the hub's port 1 and comes back.
     kprintln!("OPOS-INJECT unplug:usb-tablet");

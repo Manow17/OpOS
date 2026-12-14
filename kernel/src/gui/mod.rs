@@ -14,11 +14,14 @@ pub mod router;
 pub mod wm;
 
 /// Called as user thread `t` ends: its windows go, and messages sent to it
-/// are answered with 0.
+/// are answered with 0. A thread without a queue may still have had the
+/// clipboard open, or been rendering a format: no more.
 pub fn thread_ending(t: &crate::sched::Thread) {
     let Some(u) = t.user.as_ref() else { return };
     if let Some(q) = u.queue.get() {
         wm::thread_ending(t.id);
         queue::thread_ending(q);
+    } else {
+        wm::WM.lock().clip.thread_gone(t.id);
     }
 }

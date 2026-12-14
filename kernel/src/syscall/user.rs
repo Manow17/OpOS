@@ -1006,9 +1006,11 @@ fn shell(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             let hwnd = if h == 0 { 0 } else { m.window(h)?.hwnd };
             // Every hot key registered with this window (or thread) and
             // id goes: registering an id again keeps the first key too,
-            // as on Windows (`wndtopmost.c`).
+            // as on Windows (`wndtopmost.c`). Only the thread that
+            // registered a key removes it: another thread's window's are
+            // ERROR_HOTKEY_NOT_REGISTERED to it (`msgwake.c`).
             let before = m.hotkeys.len();
-            m.hotkeys.retain(|k| !(k.hwnd == hwnd && k.id == a as i32 && (hwnd != 0 || k.tid == me)));
+            m.hotkeys.retain(|k| !(k.hwnd == hwnd && k.id == a as i32 && k.tid == me));
             if m.hotkeys.len() == before {
                 return Err(werr(ERROR_HOTKEY_NOT_REGISTERED));
             }
@@ -1060,7 +1062,13 @@ fn clipboard(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                 if op == abi::CB_CLOSE {
                     clipboard::close(&mut m, me, b as u32)?
                 } else {
-                    let hwnd = window(&m, a)?;
+                    // Only a window's own thread disowns it (as it is
+                    // destroyed).
+                    let w = m.window(a)?;
+                    if w.tid != me {
+                        return Err(ACCESS_DENIED);
+                    }
+                    let hwnd = w.hwnd;
                     clipboard::disown(&mut m, hwnd, b as u32)
                 }
             };
@@ -1100,9 +1108,9 @@ fn clipboard(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         abi::CB_RENDER => {
             let mut m = WM.lock();
             if a == 1 {
-                u64::from(m.clip.begin_render())
+                u64::from(m.clip.begin_render(me)?)
             } else {
-                m.clip.end_render();
+                m.clip.end_render(me);
                 0
             }
         }
@@ -1843,6 +1851,10 @@ fn atom_call(f: &InterruptFrame) -> SysResult {
                 Some(n) => u64::from(t.find(n).unwrap_or(0)),
                 None => name & 0xFFFF,
             },
+            // The user table's atoms (registered messages and clipboard
+            // formats) are never deleted, as on Windows: no process takes
+            // away another's.
+            abi::ATOM_DELETE if table != abi::ATOM_GLOBAL => return Err(ACCESS_DENIED),
             abi::ATOM_DELETE => u64::from(t.delete(name as u16)),
             _ => return Err(INVALID_PARAMETER),
         }

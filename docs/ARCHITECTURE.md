@@ -533,7 +533,15 @@ and SBC-3 (`kernel/src/drivers/usb/`); mass storage is piece 10.
   through a page-sized bounce buffer, and the thread waits for it (5 s at
   most). An endpoint that stalls is reset (Reset Endpoint) and one that
   times out is stopped (Stop Endpoint); either way Set TR Dequeue Pointer
-  then moves it past the failed transfer. An *interrupt pipe* keeps one
+  then moves it past the failed transfer. A device marked gone (unplugged)
+  sends no command and rings no doorbell: the check is made under the
+  command lock that the Disable Slot freeing its slot also takes, so a
+  handle kept past an unplug cannot reach the slot's next device. If the
+  controller may still use a device's memory (a command for its slot
+  timed out, an endpoint could not be stopped after a transfer timed
+  out, or Disable Slot failed), the device is given up: gone at once,
+  and its contexts, rings and buffers (the mass storage driver's bounce
+  buffers too) are never freed. An *interrupt pipe* keeps one
   buffer queued on an IN endpoint: each completion hands the report to
   the class driver in the interrupt handler and queues the buffer again,
   so a key reaches the raw input queue without a thread switch. A *bulk
@@ -591,7 +599,10 @@ and SBC-3 (`kernel/src/drivers/usb/`); mass storage is piece 10.
   OUT pipe, the data on the pipe of its direction, and a 13-byte CSW on
   the bulk IN pipe, one command at a time per device, the data through a
   128 KiB bounce buffer below the controller's DMA limit. A data stage the
-  device stalls is cleared and the CSW read anyway, a stalled CSW cleared
+  device stalls is cleared and the CSW read anyway (the bytes counted as
+  moved are what the CSW's residue says, but never more than went over
+  the bus before the stall, so a device that claims all of it cannot
+  hand back the bounce buffer's old contents), a stalled CSW cleared
   and read once more; a CBW not taken, a CSW that is not valid (13 bytes,
   signature, tag) or not meaningful (status, residue), a phase error or
   a timeout gets the reset recovery (Bulk-Only Mass Storage Reset, both
@@ -1039,8 +1050,11 @@ no kernel object until a thread really has to sleep.
 
 Threads: `NtCreateThreadEx` (also suspended; see
 [APCs, suspension and the thread pool](#apcs-suspension-and-the-thread-pool)),
-ThreadBasicInformation, `NtDuplicateObject` (also between processes, with
-DUPLICATE_CLOSE_SOURCE closing the source first, and always) and the
+ThreadBasicInformation, `NtDuplicateObject` (also between processes, which
+needs PROCESS_DUP_HANDLE on both process handles, with
+DUPLICATE_CLOSE_SOURCE closing the source first, and always; a copy of a
+process handle gets the access asked for unless DUPLICATE_SAME_ACCESS;
+the result is NULL when the call fails) and the
 handle flags (inherit, protect from close). A thread killed before it ever
 ran is started so that it can end. TLS and fiber-local slots are cleared in
 every thread when freed (`TlsFree` through the kernel's
@@ -1368,11 +1382,43 @@ shell has `reg list|get|set|flush`.
 
 ### kernel32
 
+**Copies and file times** (`win/kernel32/src/copy.rs`, Phase 6 piece
+10e, measured with `copyfile.c` and `filetime.c`). `CopyFileEx` opens the
+source for reading (others may read too) and makes the copy with the
+source's attributes and FILE_ATTRIBUTE_ARCHIVE (CREATE_NEW with
+COPY_FILE_FAIL_IF_EXISTS, else CREATE_ALWAYS, whose rules then apply: a
+hidden or system file is not overwritten), sets its size first, and
+copies 1 MiB at a time. The progress routine is called as on Windows:
+once with CALLBACK_STREAM_SWITCH before any data (also for an empty
+file), then with CALLBACK_CHUNK_FINISHED after each MiB; PROGRESS_CANCEL
+deletes the copy, PROGRESS_STOP deletes it too except at the stream
+switch, PROGRESS_QUIET stops the calls, and the cancel flag is read after
+each call; any of those ends with ERROR_REQUEST_ABORTED. The copy gets
+the source's last-write time (creation and access times are its own, as
+on Windows) and the call clears the last error. `MoveFileEx` renames;
+across volumes with MOVEFILE_COPY_ALLOWED a file is copied and the
+source deleted (a directory gives ERROR_NOT_SAME_DEVICE; not compared
+with Windows, whose build PC has one volume).
+`SetFileTime` passes the times to `NtSetInformationFile`
+(FileBasicInformation): 0 leaves a time, -1 holds the times the
+handle's own writes would change until -2 lets them change again, an
+explicit last-write time also holds against later writes, and other
+negative values are refused. The kernel keeps the held write time on the
+open file (`kernel/src/fs`), restored after each write or size change
+through that handle. CREATE_ALWAYS over a file keeps its attributes
+and adds the new ones and FILE_ATTRIBUTE_ARCHIVE, and refuses a hidden
+or system file the call does not name; a rename sets
+FILE_ATTRIBUTE_ARCHIVE on a file (OpFS); a name ending in `\` gives
+Windows's errors (ERROR_DIRECTORY for a file, ERROR_PATH_NOT_FOUND for
+a directory). The File Manager copies with `CopyFile` and moves with
+`MoveFileEx`, so it keeps times as Explorer does.
+
 kernel32 covers what the test programs, the C runtimes and MSVC's static
 CRT import: files and directories
 (`CreateFile`, `FindFirstFile` with DOS wildcards translated as Windows
-does, attributes, `MoveFileEx` on one volume, `ReadFile`/`WriteFile` also
-with an OVERLAPPED on a synchronous handle), paths (`GetFullPathName`, DOS
+does, attributes, `MoveFileEx`, `ReadFile`/`WriteFile` also
+with an OVERLAPPED on a synchronous handle; see below for copies and
+file times), paths (`GetFullPathName`, DOS
 device names), processes and threads, synchronisation objects and waits,
 TLS and fiber-local storage, environment, console, heaps and virtual
 memory, file mappings (`CreateFileMapping`, `OpenFileMapping`,
@@ -1603,7 +1649,17 @@ The kernel keeps the objects; user32 sends the messages.
   `GetQueueStatus` and the waits see. `PeekMessage`'s order is Windows's:
   replies of callbacks, sent messages, posted messages that match the
   filter, WM_QUIT once no posted message is left (whatever the filter),
-  then a due timer.
+  then a due timer. A posted WM_HOTKEY sets QS_HOTKEY as well as
+  QS_POSTMESSAGE (PM_QS_HOTKEY alone finds it), whoever posted it. A
+  thread activated by another wakes from `WaitMessage` and
+  `MsgWaitForMultipleObjects` whatever their masks, as on Windows (an
+  internal bit, never seen by `GetQueueStatus`). A queue holds at most
+  10,000 posted messages, and 100,000 sent messages that nobody waits for
+  (`SendNotifyMessage`, `SendMessageCallback`) or 64 MiB of their data;
+  past those the call fails with ERROR_NOT_ENOUGH_QUOTA (Windows was not
+  seen to stop such sends: 300,000 went in). Hot keys, clipboard calls
+  (CB_DISOWN, CB_RENDER) and the user atom table's ATOM_DELETE act only
+  on what is the calling thread's, as on Windows.
 * **No call from the kernel into user mode.** A message sent to a window
   of the calling thread comes back from `NtUserSendMessage` as "call this
   procedure yourself"; one sent to another thread is queued there and the
@@ -2302,7 +2358,7 @@ must be shared between processes: the clipboard.
 | Dialogs (`DialogBox(Param)`, `CreateDialog(Param)`, the `Indirect` forms, `EndDialog`, `DefDlgProc`) | `user32/src/dialog.rs`: the `#32770` system class (registered at attach; 30 extra bytes, all the program's: DWLP_MSGRESULT, DWLP_DLGPROC, DWLP_USER); the dialog manager's own state (font, base units, default id, saved focus, EndDialog's result, the owner it disabled) is a user32 table by handle, dropped with the window | DLGTEMPLATE and DLGTEMPLATEEX from resources or memory (menu, class, title, DS_SETFONT and DS_SHELLFONT, 0x7FFF for the message font, ordinal classes 0x80-0x85, ordinal titles, creation data). Creation in Windows's order: the window hidden, DWLP_DLGPROC set after CreateWindowEx, WM_SETFONT to the dialog and each item, WM_INITDIALOG (wParam the first tab stop), the focus, WM_CHANGEUISTATE (UIS_INITIALIZE), then shown; DS_3DLOOK always, WS_EX_CONTROLPARENT for top-level and DS_CONTROL dialogs, WS_BORDER items get WS_EX_CLIENTEDGE. Dialog units from the template's font measured through gdi32 (the average width of the 52 letters, the height) and MulDiv for all geometry, so `MapDialogRect` and every item's rectangle are Windows's; a face gdi32 does not know gives the system font's 8x16. DefDlgProc: DWLP_MSGRESULT, the procedure's own value for the messages that return one, WM_CLOSE as IDCANCEL, focus saved and restored, DM_GETDEFID/DM_SETDEFID/DM_REPOSITION, WM_NEXTDLGCTL. The modal loop shows the dialog when the queue first empties, sends WM_ENTERIDLE (MSGF_DIALOGBOX) unless DS_NOIDLEMSG, passes keys through IsDialogMessage, and ends on EndDialog (or WM_QUIT, which it posts again). |
 | The dialog manager's keyboard (`IsDialogMessage`, `GetNextDlgTabItem`, `GetNextDlgGroupItem`, `Get/SetDlgItemText`, `Get/SetDlgItemInt`, `CheckDlgButton`, `IsDlgButtonChecked`, `CheckRadioButton`, `SendDlgItemMessage`) | `dialog.rs` | Tab and Shift+Tab, the arrows within a group, Return (the default button, or the focused push button), Escape (IDCANCEL) and mnemonics (Alt or alone, a static's or group box's going to the next tab stop; hidden controls answer, disabled ones do not), by the controls' WM_GETDLGCODE answers; the default button's look follows the focus with Windows's WM_GETDLGCODE and BM_SETSTYLE sequence. Nested DS_CONTROL dialogs join the outer one's tab order, groups and mnemonics (how piece 12's file dialog templates will plug in). The UI state (WM_CHANGEUISTATE, WM_UPDATEUISTATE, WM_QUERYUISTATE) for every window, from DefWindowProc. |
 | `MessageBox(Ex)`, `MessageBoxIndirect` | `user32/src/msgbox.rs` | An in-memory DLGTEMPLATE with Windows's controls (the buttons, the icon static id 20, the text static id 0xFFFF), button sets, ids and return values (MB_OK's button is IDCANCEL answering IDOK; Escape and the close button only with a Cancel button), MB_DEFBUTTONn, MB_HELP (WM_HELP), MB_TASKMODAL; run by `DialogBoxIndirectParamW` with a procedure that lays it out in pixels from the text (DrawText) with Windows 11's margins; the system menu's Close grayed when there is no Cancel. The icons are drawn by OpOS. |
-| The clipboard (`OpenClipboard`, `EmptyClipboard`, `SetClipboardData`, `GetClipboardData`, `EnumClipboardFormats`, `RegisterClipboardFormat`, the listeners and the viewer chain) | the kernel's window manager keeps it (`kernel/src/gui/clipboard.rs`, one per desktop, under the window manager's lock, service `NtUserClipboard`); `user32/src/clipboard.rs` converts and sends | The kernel keeps the opener (thread and window), the owner, the formats in order with their data copied into kernel memory (delayed and synthesized formats name no data), the sequence number and whether the open session changed anything. CloseClipboard of a changed session adds CF_LOCALE (from the closing thread's input language) and then whichever of CF_TEXT, CF_OEMTEXT and CF_UNICODETEXT are missing, as synthesized formats, and posts WM_CLIPBOARDUPDATE; whatever must be *sent* (WM_DESTROYCLIPBOARD, WM_RENDERFORMAT, WM_RENDERALLFORMATS when the owner is destroyed, WM_DRAWCLIPBOARD, WM_CHANGECBCHAIN) is sent by user32, the kernel telling it to whom. user32 converts text by CF_LOCALE's code pages, gives a program its own handle back only while one of its windows owns the clipboard (else a fixed copy), and frees the handles it gave when their item leaves the clipboard. kernel32's moveable memory (`win/kernel32/src/global.rs`): a moveable handle points into a handle table and ends in 8, the pointer it locks to is 16-aligned, flags and lock counts as `GlobalFlags` shows them on Windows. The edit control's WM_CUT, WM_COPY and WM_PASTE use CF_TEXT or CF_UNICODETEXT by the control's kind, with EN_UPDATE and EN_CHANGE as for typing. |
+| The clipboard (`OpenClipboard`, `EmptyClipboard`, `SetClipboardData`, `GetClipboardData`, `EnumClipboardFormats`, `RegisterClipboardFormat`, the listeners and the viewer chain) | the kernel's window manager keeps it (`kernel/src/gui/clipboard.rs`, one per desktop, under the window manager's lock, service `NtUserClipboard`); `user32/src/clipboard.rs` converts and sends | The kernel keeps the opener (thread and window), the owner, the formats in order with their data copied into kernel memory (delayed and synthesized formats name no data), the sequence number and whether the open session changed anything, and at most 20,000 formats and 256 MiB of data (more is ERROR_NOT_ENOUGH_MEMORY). Only the thread that has it open renders a delayed format (WM_RENDERFORMAT's answer keeps the sequence number); a thread that ends while rendering ends its rendering. CloseClipboard of a changed session adds CF_LOCALE (from the closing thread's input language) and then whichever of CF_TEXT, CF_OEMTEXT and CF_UNICODETEXT are missing, as synthesized formats, and posts WM_CLIPBOARDUPDATE; whatever must be *sent* (WM_DESTROYCLIPBOARD, WM_RENDERFORMAT, WM_RENDERALLFORMATS when the owner is destroyed, WM_DRAWCLIPBOARD, WM_CHANGECBCHAIN) is sent by user32, the kernel telling it to whom. user32 converts text by CF_LOCALE's code pages, gives a program its own handle back only while one of its windows owns the clipboard (else a fixed copy), and frees the handles it gave when their item leaves the clipboard. kernel32's moveable memory (`win/kernel32/src/global.rs`): a moveable handle points into a handle table and ends in 8, the pointer it locks to is 16-aligned, flags and lock counts as `GlobalFlags` shows them on Windows. The edit control's WM_CUT, WM_COPY and WM_PASTE use CF_TEXT or CF_UNICODETEXT by the control's kind, with EN_UPDATE and EN_CHANGE as for typing. |
 
 **How the behaviour was found.** C programs run on Windows and in OpOS
 and are compared byte for byte: `menudata` (every data call, item
@@ -2341,7 +2397,11 @@ Windows's raw input.
   status says which device each byte came from. A mouse packet becomes
   one event (motion, button transitions, wheel); a packet whose bytes
   are more than 50 ms apart is dropped, and the driver waits for a byte
-  with bit 3 set to find the start of the next one. Keys also feed the
+  with bit 3 set to find the start of the next one. A four-byte packet
+  whose wheel byte is not a count from -8 to 7 shows a lost byte: the
+  driver then reports nothing until a whole packet lines up with the
+  first byte (bit 3 set) of the next, so a lost byte costs a packet or
+  two, never phantom buttons. Keys also feed the
   kernel shell's input stream (US layout), except while a compositor
   owns the display: then they reach only the raw input queue, and the
   shell gets them back with the screen.

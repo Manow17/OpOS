@@ -159,6 +159,7 @@ impl Access {
 
 /// FILE_ATTRIBUTE_READONLY.
 const ATTR_READONLY: u32 = 0x01;
+const ATTR_ARCHIVE: u32 = 0x20;
 
 /// The key of a node that no longer names a file (after a FAT rename that
 /// failed half-way): it finds nothing on either file system.
@@ -715,6 +716,10 @@ pub struct File {
     /// such a handle closes).
     modified: AtomicBool,
     closed: AtomicBool,
+    /// The last write time this handle keeps (0: none): set explicitly
+    /// through it (FileBasicInformation, a time or -1), writes and size
+    /// changes through it leave the time as it is, as NTFS does.
+    pub kept_write_time: AtomicU64,
 }
 
 impl Drop for File {
@@ -778,6 +783,15 @@ pub fn open_as(vol: &Arc<Volume>, path: &str, disp: Disposition, dir: Option<boo
 /// identity under the volume lock, so a rename in between cannot send it
 /// elsewhere. An empty `path` opens `root`'s own file again (ReOpenFile).
 pub fn open_at(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposition, dir: Option<bool>, create_dir: bool, access: Access) -> Result<(Arc<File>, Opened)> {
+    open_with(vol, root, path, disp, dir, create_dir, access, 0)
+}
+
+/// [`open_at`] with the attributes the caller gives a file it makes: with
+/// [`Disposition::OverwriteIf`] an existing hidden or system file is not
+/// overwritten unless they say so too (Windows's ERROR_ACCESS_DENIED for
+/// CREATE_ALWAYS).
+#[allow(clippy::too_many_arguments)]
+pub fn open_with(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposition, dir: Option<bool>, create_dir: bool, access: Access, attributes: u32) -> Result<(Arc<File>, Opened)> {
     let names = components(path);
     let mut guard = vol.fs.lock();
     let base: Option<(u64, Arc<str>)> = match root {
@@ -803,6 +817,8 @@ pub fn open_at(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposi
         _ => Ok(()),
     };
     let truncates = matches!(disp, Disposition::Overwrite | Disposition::OverwriteIf | Disposition::Supersede);
+    // HIDDEN and SYSTEM that CREATE_ALWAYS must repeat to overwrite.
+    let kept_from = |old: u32| if disp == Disposition::OverwriteIf && old & 0x6 & !attributes != 0 { Err(Error::AccessDenied) } else { Ok(()) };
     // A new object must be what was asked for: a directory is never made
     // as a file.
     let may_create = || if dir == Some(true) && !create_dir { Err(Error::InvalidName) } else { Ok(()) };
@@ -851,8 +867,11 @@ pub fn open_at(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposi
                 (None, Disposition::Open | Disposition::Overwrite) => return Err(Error::NotFound),
                 (Some((ino, d)), _) => {
                     check_kind(d)?;
-                    let readonly = f.stat(ino)?.attributes & ATTR_READONLY != 0;
-                    admit(u64::from(ino), d, readonly, &mut access)?;
+                    let old = f.stat(ino)?.attributes;
+                    if !d {
+                        kept_from(old)?;
+                    }
+                    admit(u64::from(ino), d, old & ATTR_READONLY != 0, &mut access)?;
                     let opened = if truncates {
                         if d {
                             return Err(Error::IsADirectory);
@@ -899,6 +918,9 @@ pub fn open_at(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposi
                 (None, Disposition::Open | Disposition::Overwrite) => return Err(Error::NotFound),
                 (Some(mut n), _) => {
                     check_kind(n.dir)?;
+                    if !n.dir {
+                        kept_from(u32::from(n.attributes))?;
+                    }
                     admit(fat_key(&n), n.dir, u32::from(n.attributes) & ATTR_READONLY != 0, &mut access)?;
                     let opened = if truncates {
                         if n.dir {
@@ -952,6 +974,7 @@ pub fn open_at(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Disposi
         fio: crate::io::FileIo::new(true),
         modified: AtomicBool::new(opened != Opened::Opened),
         closed: AtomicBool::new(false),
+        kept_write_time: AtomicU64::new(0),
     });
     Ok((file, opened))
 }
@@ -1152,11 +1175,31 @@ impl File {
     /// pages back, holding [`File::data_lock`]).
     pub fn write_direct(&self, offset: u64, data: &[u8]) -> Result<usize> {
         self.modified.store(true, Ordering::Release);
-        match &mut *self.volume.fs.lock() {
+        let mut fs = self.volume.fs.lock();
+        let n = match &mut *fs {
             FsKind::Opfs(f) => f.write(self.ino(), offset, data),
             FsKind::Fat(f) => {
                 let mut n = self.fat_node(f)?;
                 f.write(&mut n, offset, data)
+            }
+        }?;
+        self.keep_write_time(&mut fs)?;
+        Ok(n)
+    }
+
+    /// Puts back the write time this handle keeps, if it keeps one, after
+    /// the file system changed it (a write or a size change).
+    fn keep_write_time(&self, fs: &mut FsKind) -> Result<()> {
+        let t = self.kept_write_time.load(Ordering::Acquire);
+        if t == 0 {
+            return Ok(());
+        }
+        let times = [None, None, Some(t), None];
+        match fs {
+            FsKind::Opfs(f) => f.set_info(self.ino(), None, times),
+            FsKind::Fat(f) => {
+                let mut n = self.fat_node(f)?;
+                f.set_info(&mut n, None, None, None, Some(t))
             }
         }
     }
@@ -1241,6 +1284,7 @@ impl File {
             fio: crate::io::FileIo::new(true),
             modified: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            kept_write_time: AtomicU64::new(0),
         })
     }
 
@@ -1258,13 +1302,15 @@ impl File {
     /// section that extends the file it maps).
     pub fn set_size_locked(&self, size: u64) -> Result<()> {
         self.modified.store(true, Ordering::Release);
-        match &mut *self.volume.fs.lock() {
+        let mut fs = self.volume.fs.lock();
+        match &mut *fs {
             FsKind::Opfs(f) => f.truncate(self.ino(), size),
             FsKind::Fat(f) => {
                 let mut n = self.fat_node(f)?;
                 f.truncate(&mut n, u32::try_from(size).map_err(|_| Error::TooLarge)?)
             }
-        }
+        }?;
+        self.keep_write_time(&mut fs)
     }
 
     /// Sets attributes and times [created, accessed, written, changed]
@@ -1351,6 +1397,14 @@ impl File {
                 let new_path: Arc<str> = Arc::from(join_path("", &tnames)?);
                 f.rename(fd, fname, td, tname, replace)?;
                 *self.node.path.lock() = new_path;
+                // A file renamed is marked for archiving, as NTFS does (a
+                // directory is not).
+                if !self.dir {
+                    let a = f.stat(self.ino())?.attributes;
+                    if a & ATTR_ARCHIVE == 0 {
+                        f.set_info(self.ino(), Some(a | ATTR_ARCHIVE), [None; 4])?;
+                    }
+                }
                 Ok(())
             }
             FsKind::Fat(f) => {

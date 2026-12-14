@@ -15,6 +15,7 @@ use opos_dllrt as _;
 pub mod child;
 pub mod conbuf;
 pub mod console;
+pub mod copy;
 pub mod dllpath;
 pub mod env;
 pub mod error;

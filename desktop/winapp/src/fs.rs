@@ -167,42 +167,31 @@ pub fn remove(path: &str) -> Result<(), u32> {
     Ok(())
 }
 
-/// Copies file `from` to `to`, which must not exist.
+/// Copies file `from` to `to`, which must not exist, as Explorer does
+/// (CopyFile: the attributes and the last write time go with the data; a
+/// copy that fails leaves nothing).
 pub fn copy_file(from: &str, to: &str) -> Result<(), u32> {
     let (f, t) = (wide(from), wide(to));
-    // SAFETY: terminated paths; both handles are closed below.
-    unsafe {
-        let src = CreateFileW(f.as_ptr(), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
-        if src == INVALID_HANDLE || src == 0 {
-            return Err(last_error());
-        }
-        let dst = CreateFileW(t.as_ptr(), GENERIC_WRITE, 0, 0, CREATE_NEW, 0, 0);
-        if dst == INVALID_HANDLE || dst == 0 {
-            let e = last_error();
-            CloseHandle(src);
-            return Err(e);
-        }
-        let mut buf = alloc::vec![0u8; 64 * 1024];
-        let r = loop {
-            let mut n = 0u32;
-            if ReadFile(src, buf.as_mut_ptr(), buf.len() as u32, &mut n, 0) == 0 {
-                break Err(last_error());
-            }
-            if n == 0 {
-                break Ok(());
-            }
-            let mut w = 0u32;
-            if WriteFile(dst, buf.as_ptr(), n, &mut w, 0) == 0 || w != n {
-                break Err(last_error());
-            }
+    // SAFETY: terminated paths.
+    if unsafe { CopyFileW(f.as_ptr(), t.as_ptr(), 1) } == 0 { Err(last_error()) } else { Ok(()) }
+}
+
+/// Moves file or folder `from` to `to`, which must not exist: a file
+/// with MoveFileEx (to another drive by a copy that keeps its attributes
+/// and times, then the original deleted), a folder by renaming it, or, to
+/// another drive only, by copying it all and then deleting it.
+pub fn move_to(from: &str, to: &str) -> Result<(), u32> {
+    const MOVEFILE_COPY_ALLOWED: u32 = 2;
+    const ERROR_NOT_SAME_DEVICE: u32 = 17;
+    if is_dir(from) {
+        return match rename(from, to) {
+            Err(ERROR_NOT_SAME_DEVICE) => copy(from, to).and_then(|_| remove(from)),
+            r => r,
         };
-        CloseHandle(src);
-        CloseHandle(dst);
-        if r.is_err() {
-            DeleteFileW(t.as_ptr());
-        }
-        r
     }
+    let (f, t) = (wide(from), wide(to));
+    // SAFETY: terminated paths.
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_COPY_ALLOWED) } == 0 { Err(last_error()) } else { Ok(()) }
 }
 
 /// Copies file or folder `from` (with everything in it) to `to`, which
