@@ -79,13 +79,26 @@ impl Painter {
     #[allow(clippy::too_many_arguments)]
     pub fn text(&mut self, img: &mut Image, text: &str, x: i32, y: i32, ppem: u32, bold: bool, color: u32, clip: Rect) -> i32 {
         let room = clip.x1 - x;
-        let mut chars: Vec<char> = text.chars().collect();
-        let w = |p: &mut Painter, cs: &[char]| -> i32 { cs.iter().map(|&c| p.glyph(bold, ppem, c).map_or(0, |g| g.1)).sum() };
-        if w(self, &chars) > room {
-            let dots = w(self, &['\u{2026}']);
-            while !chars.is_empty() && w(self, &chars) + dots > room {
-                chars.pop();
+        // One pass, which stops at the first character past the room: the
+        // longest start that fits with an ellipsis after it is kept (a
+        // toast's text may be megabytes long; measuring it again for each
+        // character taken off took time quadratic in its length).
+        let dots = self.glyph(bold, ppem, '\u{2026}').map_or(0, |g| g.1);
+        let mut chars: Vec<char> = Vec::new();
+        let (mut width, mut fits, mut over) = (0i32, 0usize, false);
+        for c in text.chars() {
+            if width.saturating_add(dots) <= room {
+                fits = chars.len();
             }
+            width = width.saturating_add(self.glyph(bold, ppem, c).map_or(0, |g| g.1));
+            chars.push(c);
+            if width > room {
+                over = true;
+                break;
+            }
+        }
+        if over {
+            chars.truncate(fits);
             while chars.last() == Some(&' ') {
                 chars.pop();
             }
