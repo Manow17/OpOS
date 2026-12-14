@@ -607,6 +607,18 @@ static void window_menus(void)
     wl_on = 0;
     ShowWindow(w, SW_SHOWNA);
     UpdateWindow(w);
+    /* Windows sends no WM_ERASEBKGND from SetMenu for a window shown a
+       moment before (about half the time within 15 ms, measured); 20 ms
+       later it always does, as OpOS does. */
+    {
+        DWORD t0 = GetTickCount();
+        MSG pm;
+        while (GetTickCount() - t0 < 250) {
+            while (PeekMessageA(&pm, NULL, 0, 0, PM_REMOVE))
+                DispatchMessageA(&pm);
+            Sleep(10);
+        }
+    }
     wl_on = 1;
     printf(" shown\n");
     bar_rects(w, bar, 3);

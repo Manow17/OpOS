@@ -15,6 +15,10 @@ int main(void)
 {
     if (!setup())
         return 0;
+    /* With the host's Caps Lock on, Windows types Shift+A as "a" (OpOS
+       starts with it off). */
+    if (GetKeyState(VK_CAPITAL) & 1)
+        stop("Caps Lock is on at the host");
     state("start");
 
     printf("-- move into a's client (200, 150)\n");

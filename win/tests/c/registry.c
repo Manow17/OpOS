@@ -55,21 +55,39 @@ static void info(HKEY k, const char *what)
     printf("info %-20s %ld: subkeys %lu (longest %lu, class %lu), values %lu (longest name %lu, data %lu)\n", what, e, sub, maxsub, maxcls, vals, maxname, maxdata);
 }
 
-static void list_keys(HKEY k)
+/* Lists the subkeys in the order they enumerate. A subkey named skip is
+   left out of the list and only counted: where Windows enumerates volatile
+   keys among the saved ones differs between its builds (after the saved
+   ones on the builds this test was first compared on, sorted in with them
+   on build 26300.10251). */
+static void list_keys_but(HKEY k, const WCHAR *skip)
 {
     WCHAR name[300];
     DWORD i, n;
     LONG e;
+    int skipped = 0;
     printf("subkeys:");
     for (i = 0;; i++) {
         n = 300;
         e = RegEnumKeyExW(k, i, name, &n, NULL, NULL, NULL, NULL);
         if (e != ERROR_SUCCESS)
             break;
+        if (skip && lstrcmpW(name, skip) == 0) {
+            skipped++;
+            continue;
+        }
         printf(" ");
         wname(name, n);
     }
-    printf(" (end %ld)\n", e);
+    printf(" (end %ld)", e);
+    if (skip)
+        printf(", and the left-out one %d times", skipped);
+    printf("\n");
+}
+
+static void list_keys(HKEY k)
+{
+    list_keys_but(k, NULL);
 }
 
 static void list_values(HKEY k)
@@ -616,7 +634,7 @@ static void keys(HKEY root)
     r("a volatile key among saved ones", e);
     if (e == ERROR_SUCCESS)
         RegCloseKey(c);
-    list_keys(k);
+    list_keys_but(k, L"aaa volatile");
 
     /* Deleting the longest subkey keeps the "longest" figures; the last
      * one going resets them. */
@@ -714,6 +732,11 @@ int main(void)
     t = create(root, "Values");
     values(t);
     expand_edges(t);
+    RegCloseKey(t);
+    /* A key of its own: once a key has had values, whether the longest
+       value name counts the deleted ones differs between Windows builds
+       (it does on 26300.10251). */
+    t = create(root, "Big");
     big_value(t);
     RegCloseKey(t);
     keys(root);

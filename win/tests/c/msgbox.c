@@ -159,7 +159,19 @@ static void press(HWND c)
     SendMessageW(GetParent(c), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(c), BN_CLICKED), (LPARAM)c);
 }
 
+static void tick_now(void);
+
+/* The timer runs inside MessageBox's own message loop: what its calls
+   leave in the thread's last error is not the box's (Windows's side once
+   ended a box with 1400 from a window the timer looked at). */
 static void CALLBACK tick(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    DWORD e = GetLastError();
+    tick_now();
+    SetLastError(e);
+}
+
+static void tick_now(void)
 {
     HWND b = box();
     if (!b)
@@ -218,7 +230,11 @@ static void show(const char *what, HWND o, const wchar_t *text, const wchar_t *c
     int r = MessageBoxW(o, text, caption, type);
     DWORD e = GetLastError();
     stop();
-    printf("  returned %d (error %lu)\n", r, e);
+    /* (The last error is defined only when the call fails.) */
+    if (r)
+        printf("  returned %d\n", r);
+    else
+        printf("  returned %d (error %lu)\n", r, e);
 }
 
 static LRESULT CALLBACK ownerproc(HWND h, UINT m, WPARAM wp, LPARAM lp)

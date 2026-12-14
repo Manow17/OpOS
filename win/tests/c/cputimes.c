@@ -3,7 +3,10 @@
    and exit times of threads and processes; the times the process list
    reports. Windows counts these times in clock ticks (15.625 ms) and
    OpOS exactly, so only relations are printed, with wide margins. The
-   spinning loops look at the clock rarely (GetTickCount is a system call
+   loops run until the thread itself has had so much processor time, not
+   for a span of wall time: on a busy host a thread can get far less than
+   the wall time it waits (Windows's side gave a 300 ms spinner under
+   150 ms). They look at the times rarely (GetThreadTimes is a system call
    in OpOS), so that they stay in user mode. */
 #include <windows.h>
 #include <stdio.h>
@@ -23,14 +26,19 @@ static void thread_times(HANDLE t, ULONGLONG *k, ULONGLONG *u)
     *u = ft(uu);
 }
 
-/* Computes for `ms` milliseconds of wall time. */
+/* Computes until the calling thread's user time has grown by `ms`
+   milliseconds (30 s of wall time at most). */
 static void spin(DWORD ms)
 {
+    HANDLE me = GetCurrentThread();
+    ULONGLONG k, u0, u;
+    thread_times(me, &k, &u0);
     DWORD t0 = GetTickCount();
     do {
         for (int i = 0; i < 200000; i++)
             sink += i ^ (sink >> 3);
-    } while (GetTickCount() - t0 < ms);
+        thread_times(me, &k, &u);
+    } while (u - u0 < (ULONGLONG)ms * 10000 && GetTickCount() - t0 < 30000);
 }
 
 static DWORD WINAPI spinner(LPVOID arg)
@@ -55,28 +63,33 @@ int main(void)
     printf("process created in the last minute: %d, not in the future: %d, exit time 0: %d\n", now - ft(pc) < 600000000ULL, ft(pc) <= now, ft(px) == 0);
     printf("thread created after the process: %d, exit time 0: %d\n", ft(tc) >= ft(pc), ft(tx) == 0);
 
-    /* Computing: user time grows by most of the wall time, kernel time
-       hardly. */
+    /* Computing: user time grows no faster than the wall clock (a clock
+       tick's slack for Windows), kernel time hardly. */
     ULONGLONG k0, u0, k1, u1;
     thread_times(me, &k0, &u0);
-    spin(400);
+    DWORD w0 = GetTickCount();
+    spin(300);
+    DWORD wall = GetTickCount() - w0;
     thread_times(me, &k1, &u1);
     ULONGLONG du = u1 - u0, dk = k1 - k0;
-    printf("computing 400 ms: user time grew at least 250 ms %d, at most 600 ms %d, kernel time grew less than 100 ms %d\n", du >= 2500000, du <= 6000000, dk < 1000000);
+    printf("computing until 300 ms of user time: it took at least 280 ms %d, user time grew at most 450 ms %d, kernel time grew less than 100 ms %d\n", wall >= 280, du <= 4500000,
+           dk < 1000000);
 
-    /* System calls: kernel time grows more than user time. */
+    /* System calls: kernel time grows. Windows counts much of this loop as
+       user time too (15 to 171 ms of it for 156 ms of kernel time, measured),
+       so the relation is a loose one. */
     DWORD t0 = GetTickCount();
-    while (GetTickCount() - t0 < 400) {
+    ULONGLONG k2, u2;
+    do {
         for (int i = 0; i < 20; i++) {
             HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
             SetEvent(e);
             WaitForSingleObject(e, 0);
             CloseHandle(e);
         }
-    }
-    ULONGLONG k2, u2;
-    thread_times(me, &k2, &u2);
-    printf("system calls for 400 ms: kernel time grew more than user time %d, by at least 100 ms %d\n", k2 - k1 > u2 - u1, k2 - k1 >= 1000000);
+        thread_times(me, &k2, &u2);
+    } while (k2 - k1 < 1500000 && GetTickCount() - t0 < 30000);
+    printf("system calls until 150 ms of kernel time: kernel time grew more than a third of user time %d, it got there %d\n", (k2 - k1) * 3 > u2 - u1, k2 - k1 >= 1500000);
 
     /* Sleeping: neither grows much; the processors' idle time does. */
     FILETIME si0, sk0, su0, si1, sk1, su1;

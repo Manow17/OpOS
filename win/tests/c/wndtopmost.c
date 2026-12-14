@@ -42,9 +42,25 @@ static void order(const char *what)
     printf("\n");
 }
 
+static int topmost(HWND h)
+{
+    return (GetWindowLongA(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+}
+
 static void pos(int i, HWND after, const char *what)
 {
+    HWND above = GetWindow(w[i], GW_HWNDPREV);
     BOOL ok = SetWindowPos(w[i], after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    /* HWND_TOP puts a window that is not topmost above every other one
+       that is not. Windows once left it where it was, under a window of
+       its own (a video playing in the host's foreground); such a run is
+       not compared. */
+    HWND now = GetWindow(w[i], GW_HWNDPREV);
+    static int told;
+    if (after == HWND_TOP && ok && !topmost(w[i]) && now && now == above && !topmost(now) && !told) {
+        told = 1;
+        fprintf(stderr, "OPOS-CTEST-NOT-COMPARED: Windows left %s where it was for HWND_TOP (the host's foreground program?)\n", names[i]);
+    }
     char b[64];
     snprintf(b, sizeof b, "%s %s (%d)", names[i], what, ok);
     order(b);

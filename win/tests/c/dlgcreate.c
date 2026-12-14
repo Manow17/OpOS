@@ -62,7 +62,21 @@ static LRESULT CALLBACK logdlg(HWND h, UINT m, WPARAM wp, LPARAM lp)
         dl_print("dlg", h, m, 0, 0);
         break;
     }
-    return DefDlgProcW(h, m, wp, lp);
+    LRESULT r = DefDlgProcW(h, m, wp, lp);
+    /* UIS_INITIALIZE hides the focus rectangles and the mnemonics' lines
+       when the host's last input came from the mouse, and shows them
+       (sending no WM_UPDATEUISTATE) when it came from the keyboard; OpOS
+       has no keyboard input before the test, so the second case is not
+       compared. */
+    if (m == WM_CHANGEUISTATE && LOWORD(wp) == UIS_INITIALIZE && !(GetWindowLongW(h, GWL_STYLE) & WS_CHILD)) {
+        static int told;
+        LRESULT ui = SendMessageW(h, WM_QUERYUISTATE, 0, 0);
+        if ((ui & (UISF_HIDEFOCUS | UISF_HIDEACCEL)) != (UISF_HIDEFOCUS | UISF_HIDEACCEL) && !told) {
+            told = 1;
+            fprintf(stderr, "OPOS-CTEST-NOT-COMPARED: the host's last input came from the keyboard (dialogs show keyboard cues)\n");
+        }
+    }
+    return r;
 }
 
 /* Controls of the creation test: superclasses that print what they are
