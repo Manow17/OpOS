@@ -92,6 +92,7 @@ impl Console {
             _pad: 0,
             title_serial,
             colors: screen.colors,
+            _pad2: 0,
         };
         out[..head].copy_from_slice(bytes_of(&state));
         let mut at = head;

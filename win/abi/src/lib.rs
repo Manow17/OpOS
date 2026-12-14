@@ -2167,6 +2167,8 @@ pub mod console {
         /// Changes with the title.
         pub title_serial: u32,
         pub colors: [u32; 16],
+        /// (Named, so that no byte of the struct is padding.)
+        pub _pad2: u32,
     }
 
     /// READ_CONSOLE_W control (CONSOLE_READCONSOLE_CONTROL).
@@ -2228,4 +2230,19 @@ pub mod status {
     pub const ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
     pub const STACK_BUFFER_OVERRUN: i32 = 0xC000_0409u32 as i32;
     pub const ASSERTION_FAILURE: i32 = 0xC000_0420u32 as i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::console::*;
+    use core::mem::size_of;
+
+    /// The kernel copies a HostState to user memory whole: it must have no
+    /// padding, whose bytes would be whatever was on the kernel's stack.
+    #[test]
+    fn host_state_has_no_padding() {
+        let fields = 8 + 4 + 4 + size_of::<Coord>() * 2 + size_of::<SmallRect>() + 4 + 4 + 2 * 4 + 4 + 4 * 16 + 4;
+        let tail = size_of::<HostState>() - fields;
+        assert_eq!(tail, 0, "{tail} bytes of padding");
+    }
 }
