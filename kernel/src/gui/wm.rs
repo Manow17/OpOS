@@ -68,6 +68,11 @@ fn werr(e: u32) -> NtStatus {
     abi::win32_error(e)
 }
 
+/// How deep windows nest: a top-level window and 49 children each inside
+/// the last (measured: the 50th child, and SetParent below the 49th, fail
+/// with ERROR_INVALID_PARAMETER). Painting and destroying walk the tree.
+const MAX_DEPTH: usize = 50;
+
 const DESKTOP_INDEX: u16 = 1;
 const MESSAGE_INDEX: u16 = 2;
 /// The desktop window and the parent of message-only windows.
@@ -281,6 +286,33 @@ impl Wm {
 
     pub fn window_mut(&mut self, h: u64) -> Result<&mut Window, NtStatus> {
         self.get_mut(h).ok_or(werr(ERROR_INVALID_WINDOW_HANDLE))
+    }
+
+    /// How deep `h` is: 1 for a top-level window, 0 for the desktop.
+    fn depth(&self, h: u32) -> usize {
+        let mut n = 0;
+        let mut cur = h;
+        while let Some(w) = self.get(u64::from(cur)) {
+            n += 1;
+            if n > MAX_DEPTH {
+                break;
+            }
+            cur = w.parent;
+        }
+        n
+    }
+
+    /// How many levels `h` and its descendants take (1: no children).
+    fn height(&self, h: u32) -> usize {
+        let mut most = 0;
+        let mut stack = alloc::vec![(h, 1usize)];
+        while let Some((x, d)) = stack.pop() {
+            most = most.max(d);
+            if let Some(kids) = self.children(x) {
+                stack.extend(kids.iter().map(|&c| (c, d + 1)));
+            }
+        }
+        most
     }
 
     /// Whether `h` names the desktop or the message-only windows' parent.
@@ -522,6 +554,9 @@ impl Wm {
         } else if p.parent != 0 {
             let given = self.window(p.parent).map(|w| w.hwnd).or_else(|e| if Self::is_root(p.parent) { Ok(p.parent as u32) } else { Err(e) })?;
             if child {
+                if self.depth(given) >= MAX_DEPTH {
+                    return Err(werr(ERROR_INVALID_PARAMETER));
+                }
                 (given, 0, u64::from(given))
             } else {
                 let owner = if given == DESKTOP || given == MESSAGE_ROOT { 0 } else { self.root(given) };
@@ -1085,13 +1120,16 @@ impl Wm {
         } else {
             self.window(parent)?.hwnd
         };
-        // Not into itself or a descendant.
+        // Not into itself or a descendant, nor deeper than windows go.
         let mut x = new;
         while let Some(p) = self.get(u64::from(x)) {
             if p.hwnd == hwnd {
                 return Err(werr(ERROR_INVALID_PARAMETER));
             }
             x = p.parent;
+        }
+        if self.depth(new) + self.height(hwnd) > MAX_DEPTH {
+            return Err(werr(ERROR_INVALID_PARAMETER));
         }
         self.children_mut(new).unwrap().try_reserve(1).map_err(|_| NO_MEMORY)?;
         self.children_mut(old).unwrap().retain(|&x| x != hwnd);

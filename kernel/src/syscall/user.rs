@@ -426,6 +426,19 @@ fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                         // The window given becomes the owner (CreateWindowEx
                         // takes its top-level window instead).
                         let owner = if value == 0 || wm::Wm::is_root(value) { 0 } else { m.window(value)?.hwnd };
+                        // An owner chain that comes back to the window
+                        // would be a loop: Windows refuses it (error 87).
+                        let me = m.window(h)?.hwnd;
+                        let mut o = owner;
+                        for _ in 0..=u16::MAX {
+                            if o == 0 {
+                                break;
+                            }
+                            if o == me {
+                                return Err(werr(87));
+                            }
+                            o = m.get(u64::from(o)).map_or(0, |x| x.owner);
+                        }
                         m.window_mut(h)?.owner = owner;
                     }
                     (old, false)

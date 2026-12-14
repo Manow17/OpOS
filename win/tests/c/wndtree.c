@@ -2,7 +2,8 @@
    z-order of new windows, IsChild, GetDlgItem and GetDlgCtrlID,
    EnumWindows, EnumChildWindows, EnumThreadWindows, FindWindow(Ex) with
    classes, titles and message-only windows, SetParent and its messages,
-   GWLP_HWNDPARENT. Only this program's windows are printed, by name. */
+   GWLP_HWNDPARENT (owner loops refused), how deep children nest. Only
+   this program's windows are printed, by name. */
 // libs: user32
 #include "helpers/wndlog.h"
 
@@ -189,6 +190,58 @@ int main(void)
     printf("  b owner %s\n", wl(GetWindow(b, GW_OWNER)));
 
     wl_on = 0;
+    printf("-- owner loops\n");
+    {
+        HWND o1 = wl_make("o1", 0, WS_POPUP, 0, 0, 1, 1, b, 0);
+        HWND o2 = wl_make("o2", 0, WS_POPUP, 0, 0, 1, 1, o1, 0);
+        LONG_PTR r;
+        DWORD e;
+        SetLastError(0);
+        r = SetWindowLongPtrA(b, GWLP_HWNDPARENT, (LONG_PTR)b);
+        e = GetLastError();
+        printf("  b owned by itself: %d (error %lu), b owner %s\n", r != 0, e, wl(GetWindow(b, GW_OWNER)));
+        SetLastError(0);
+        r = SetWindowLongPtrA(b, GWLP_HWNDPARENT, (LONG_PTR)o2);
+        e = GetLastError();
+        printf("  b owned by o2 (o2 by o1, o1 by b): %d (error %lu), b owner %s\n", r != 0, e, wl(GetWindow(b, GW_OWNER)));
+        SetLastError(0);
+        r = SetWindowLongPtrA(o1, GWLP_HWNDPARENT, (LONG_PTR)o2);
+        e = GetLastError();
+        printf("  o1 owned by o2 (o2 by o1): %d (error %lu), o1 owner %s\n", r != 0, e, wl(GetWindow(o1, GW_OWNER)));
+        printf("  root owner of o2: %s\n", wl(GetAncestor(o2, GA_ROOTOWNER)));
+        DestroyWindow(o2);
+        DestroyWindow(o1);
+    }
+    printf("-- nesting\n");
+    {
+        HWND top = CreateWindowExA(0, "STATIC", "top", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+        HWND deepest = top, c;
+        int n = 0;
+        DWORD e = 0;
+        for (; n < 200; n++) {
+            SetLastError(0);
+            c = CreateWindowExA(0, "STATIC", "c", WS_CHILD | WS_VISIBLE, 0, 0, 50, 50, deepest, NULL, NULL, NULL);
+            if (!c) {
+                e = GetLastError();
+                break;
+            }
+            deepest = c;
+        }
+        printf("  nested children made: %d, then error %lu\n", n, e);
+        HWND q = CreateWindowExA(0, "STATIC", "q", WS_CHILD | WS_VISIBLE, 0, 0, 5, 5, top, NULL, NULL, NULL);
+        SetLastError(0);
+        c = SetParent(q, deepest);
+        e = GetLastError();
+        printf("  SetParent below the deepest: %d (error %lu)\n", c != NULL, e);
+        SetLastError(0);
+        c = SetParent(q, GetParent(deepest));
+        e = GetLastError();
+        printf("  SetParent beside it: %d (error %lu)\n", c != NULL, e);
+        printf("  RedrawWindow, all children: %d\n", RedrawWindow(top, NULL, NULL, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW));
+        printf("  validated, all children: %d\n", RedrawWindow(top, NULL, NULL, RDW_VALIDATE | RDW_ALLCHILDREN));
+        DestroyWindow(top);
+        printf("  all gone: %d\n", !IsWindow(deepest) && !IsWindow(q));
+    }
     DestroyWindow(a);
     DestroyWindow(b);
     DestroyWindow(m);
