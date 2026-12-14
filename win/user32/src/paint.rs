@@ -832,14 +832,24 @@ fn colorref(argb: u32, under: u32) -> u32 {
 /// in the button-face colour, and a client edge (WS_EX_CLIENTEDGE) as a
 /// sunken 3-D edge.
 ///
+/// Whether `hwnd` is a child window whose frame DefWindowProc draws in
+/// the theme's colours (a caption, or a border wider than a control's):
+/// what a change of the light or dark mode draws again.
+pub fn theme_framed(hwnd: usize) -> bool {
+    let Some(i) = query(hwnd) else { return false };
+    let (b, _) = opos_winabi::frame::size(i.style, i.ex_style, window::legacy());
+    i.style & window::WS_CHILD != 0 && (i.style & WS_CAPTION == WS_CAPTION || b > 1)
+}
+
 /// A child window's frame is drawn here: a border without a caption is a
 /// one-pixel outline in the window-frame colour (a control's), the rest
 /// of the frame is the theme's frame colour, and a caption is the theme's
 /// caption bar with the window's text (no caption buttons are drawn,
-/// though they are hit-tested).
+/// though they are hit-tested), in the apps' mode (light or dark) as the
+/// compositor draws top-level windows' frames.
 pub fn def_nc_paint(hwnd: usize, rgn: usize) {
     use opos_winabi::frame;
-    use opos_winabi::theme as t;
+    let t = abi::apps_palette(crate::shell::desktop());
     let Some(i) = query(hwnd) else { return };
     let (w, c) = (i.window, i.client);
     if c == w {
@@ -880,7 +890,7 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
     let caption = style & WS_CAPTION == WS_CAPTION;
     if child && (b > 0 || caption) {
         let active = frame_active(hwnd);
-        let frame_c = colorref(if active { t::FRAME_ACTIVE } else { t::FRAME_INACTIVE } | 0xFF00_0000, 0);
+        let frame_c = colorref(if active { t.frame_active } else { t.frame_inactive } | 0xFF00_0000, 0);
         let outer = Rgn::combine(&all, &Rgn::rect(inner), Op::Diff);
         if b == 1 && !caption {
             // A control's border.
@@ -891,7 +901,7 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
             for r in outer.rects() {
                 fill_color(&r, frame_c);
             }
-            let rim = colorref(if active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE }, frame_c.swap_bytes() >> 8);
+            let rim = colorref(if active { t.border_active } else { t.border_inactive }, frame_c.swap_bytes() >> 8);
             for r in [Rect::new(0, 0, ww, 1), Rect::new(0, wh - 1, ww, wh), Rect::new(0, 0, 1, wh), Rect::new(ww - 1, 0, ww, wh)] {
                 fill_color(&r, rim);
             }
@@ -899,7 +909,7 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
         if caption && inner.top > b {
             let bar = Rect::new(b, b, ww - b, inner.top);
             let under = frame_c.swap_bytes() >> 8;
-            fill_color(&bar, colorref(if active { t::CAPTION_ACTIVE } else { t::CAPTION_INACTIVE }, under));
+            fill_color(&bar, colorref(if active { t.caption_active } else { t.caption_inactive }, under));
             let mut text = [0u16; 256];
             let mut len = 0usize;
             // SAFETY: a buffer of 256 units and an out length.
@@ -907,7 +917,7 @@ pub fn def_nc_paint(hwnd: usize, rgn: usize) {
             let mut tr = Rect::new(bar.left + 8, bar.top, bar.right - 8, bar.bottom);
             // SAFETY: our DC; the text and rectangle are valid.
             unsafe {
-                SetTextColor(hdc, colorref(if active { t::TEXT_ACTIVE } else { t::TEXT_INACTIVE }, 0));
+                SetTextColor(hdc, colorref(if active { t.text_active } else { t.text_inactive }, 0));
                 SetBkMode(hdc, TRANSPARENT);
                 crate::text::DrawTextW(hdc, text.as_ptr(), len.min(256) as i32, (&raw mut tr).cast(), DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             }

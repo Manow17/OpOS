@@ -53,14 +53,18 @@ pub fn accent() -> u32 {
 }
 
 /// WM_SETTINGCHANGE: reads the desktop's settings again; if the controls'
-/// colours changed, this process's windows are drawn again (each
+/// accent changed, this process's windows are drawn again (each
 /// top-level window gets the message, but the first one to take it
-/// redraws them all).
+/// redraws them all); if only the apps' light or dark mode changed, only
+/// the child windows whose frames are in the theme's colours (a
+/// caption): the controls' colours are the system colours, the same in
+/// both modes, and the top-level frames are the compositor's.
 pub fn desktop_changed() {
     let old = DESKTOP.load(Ordering::Relaxed);
     let v = call(abi::SH_DESKTOP, 0, 0, 0).map_or(0, |v| v as u32);
     DESKTOP.store(v, Ordering::Relaxed);
-    if old == UNREAD || (old ^ v) & abi::DS_ACCENT == 0 {
+    let accent = (old ^ v) & abi::DS_ACCENT != 0;
+    if old == UNREAD || !accent && (old ^ v) & abi::DS_LIGHT_APPS == 0 {
         return;
     }
     // SAFETY: a plain call.
@@ -69,8 +73,17 @@ pub fn desktop_changed() {
         let mut pid = 0;
         // SAFETY: a valid out pointer.
         unsafe { crate::window::GetWindowThreadProcessId(h, &mut pid) };
-        if pid == me {
+        if pid != me {
+            continue;
+        }
+        if accent {
             crate::paint::invalidate(h, None, abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME | abi::RDW_ALLCHILDREN);
+            continue;
+        }
+        for c in crate::window::list(h, 0, true) {
+            if crate::paint::theme_framed(c) {
+                crate::paint::invalidate(c, None, abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME | abi::RDW_ALLCHILDREN);
+            }
         }
     }
 }

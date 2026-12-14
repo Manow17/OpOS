@@ -2144,6 +2144,74 @@ compositor's `theme.rs`; animations are `opos_gfx::anim`; glass and
 shadows are layer properties of `opos_gfx::Scene` (`set_glass`,
 `Content::Shadow`).
 
+### The light and dark modes (Phase 6 piece 10b built)
+
+OpOS has two modes, dark (its default) and light, and keeps the choice
+where Windows does: `AppsUseLightTheme` and `SystemUsesLightTheme`
+(REG_DWORD, 1 light, 0 dark; measured on the host, which keeps both as
+REG_DWORD) under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`.
+As on Windows the first is programs' windows and the second the shell.
+
+```
+ Settings (Light / Dark) or `opshell mode light|dark`
+   ├─► registry: AppsUseLightTheme, SystemUsesLightTheme
+   ├─► kernel: SH_DESKTOP, DS_LIGHT_APPS (1 << 25), DS_LIGHT_SYSTEM (1 << 26)
+   │      └─► scene header ─► opcomp: every frame and shadow drawn again
+   └─► WM_SETTINGCHANGE "ImmersiveColorSet" to every top-level window
+          ├─► opshell: reads the registry, draws its windows again
+          ├─► user32 (DefWindowProc): child captions drawn again
+          └─► OpOS's apps (the Image Viewer): their own surfaces
+```
+
+* **Palettes.** `opos_winabi::theme::Palette` holds every colour that
+  differs between the modes: the frame's (caption tint, frame, rim, text,
+  glyphs, button fills, the icon's face, the shadows' strength), the
+  shell's (dock and panel tints, rims, separators, hover, pressed and
+  selected items, buttons, the search field, text) and the Image Viewer's
+  surfaces. `DARK` is the theme's constants as they were, so the dark
+  mode looks exactly as before (its reference images did not change);
+  `LIGHT` is light frosted glass (the caption `#F3F5F8` at 89 % over the
+  blurred backdrop, 80 % inactive), dark text and glyphs (`#1B1F26`),
+  rims and hover fills of black at low alpha (22 % active, 14 %
+  inactive; hover 8 %), softer shadows (35 % active, 20 % inactive, the
+  same blur and offset). The close button's red, the accent and the
+  geometry are the same in both. `user::apps_palette(ds)` and
+  `user::system_palette(ds)` pick one from the desktop settings.
+* **Who follows which.** The compositor draws frames, captions and
+  shadows in the apps' mode, and the shadows of the shell's floating
+  windows (composed with `CA_SHADOW`, which have no frame) in the
+  system's: the mode is part of the frame's look (`Look::light`), so a
+  change of the desktop settings is a change of every window's look and
+  takes the path a new active state takes (the frame drawn again in
+  place, the corners' rim over freshly copied pixels, the shadow layer
+  given its new strength). The shell reads both values when it starts and
+  on every WM_SETTINGCHANGE, draws the dock, the launcher, toasts and the
+  panel in the system's mode, and gives the kernel both bits with the
+  accent and the animations. When the values are missing the shell
+  writes them as 0, so programs that read them (as Windows programs do to
+  follow the system) find the dark mode shown; on Windows a missing
+  value means light.
+* **Programs' client areas do not change.** The system colours
+  (`GetSysColor`) stay Windows's light ones in both modes, as on Windows
+  (the host, in dark mode, answers `COLOR_WINDOW` FFFFFF and
+  `COLOR_BTNFACE` F0F0F0), so user32's controls, menus and dialogs, which
+  were already light in OpOS's dark theme, look the same in both; only
+  their theme-coloured parts follow the apps' mode (a child window's
+  frame and caption, drawn by DefWindowProc's WM_NCPAINT, again when
+  WM_SETTINGCHANGE changes the mode). The Image Viewer, OpOS's one app
+  with dark surfaces of its own, takes light ones in the light mode. The
+  Terminal keeps its console colours (the console's palette is the
+  program's, as Windows Terminal's scheme is its own).
+* **Switching.** Settings' Mode (two radio buttons, Light and Dark;
+  neither is checked when the registry gives the two values different
+  modes, Windows's "Custom") writes both values, sets the kernel's bits
+  and broadcasts WM_SETTINGCHANGE with lParam "ImmersiveColorSet", the
+  string Windows sends when the mode changes (other choices still send
+  0). `opshell mode light|dark` does the same from a command line (the
+  GUI tests switch the mode with it while programs run). Restore defaults
+  is dark.
+
 ### Desktop shell (piece 8 built)
 
 The desktop shell is `opshell.exe` (`desktop/shell`, no_std Rust over

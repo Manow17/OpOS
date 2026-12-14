@@ -1,5 +1,5 @@
-//! The dark glass theme: how a window's frame, caption and caption
-//! buttons are drawn.
+//! The glass theme: how a window's frame, caption and caption buttons
+//! are drawn, in the dark or the light mode.
 //!
 //! A decorated window is two layers: its shadow, and its body, an image
 //! of the window's visible part (the window rectangle less its invisible
@@ -9,7 +9,8 @@
 //! bars). The caption is glass: it is translucent and the scene blurs
 //! what lies behind it. The frame's sizes and the caption buttons' places
 //! come from `opos_winabi::frame`, which user32's metrics and hit test use
-//! too; the colours and the look are OpOS's own (`opos_winabi::theme`).
+//! too; the colours and the look are OpOS's own (`opos_winabi::theme`'s
+//! palettes: the desktop settings' `DS_LIGHT_APPS` chooses one).
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -20,7 +21,7 @@ use opos_gfx::{Image, Rect};
 use opos_winabi::frame::{self, Buttons, WS_CAPTION, WS_MAXIMIZE, WS_MAXIMIZEBOX, WS_MINIMIZE, WS_MINIMIZEBOX};
 use opos_winabi::gui::{SCENE_LEGACY, SceneWindow};
 use opos_winabi::theme as t;
-use opos_winabi::user::{FRAME_ACTIVE, FRAME_BUTTON, FRAME_BUTTON_SHIFT, FRAME_PRESSED};
+use opos_winabi::user::{CA_SHADOW, DS_LIGHT_APPS, DS_LIGHT_SYSTEM, FRAME_ACTIVE, FRAME_BUTTON, FRAME_BUTTON_SHIFT, FRAME_PRESSED};
 
 static OP_SANS: &[u8] = include_bytes!("../../fonts/OpSans-Regular.ttf");
 
@@ -130,6 +131,8 @@ impl Geometry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Look {
     pub active: bool,
+    /// The light mode's colours (else the dark mode's).
+    pub light: bool,
     /// The caption button under the cursor (hit code, 0: none).
     pub hover: u8,
     /// The caption button held down and drawn pressed (0: none).
@@ -137,20 +140,31 @@ pub struct Look {
 }
 
 impl Look {
-    pub fn of(e: &SceneWindow, hover: u8) -> Look {
+    /// The look of `e` under desktop settings `ds`: the apps' mode, or
+    /// for the shell's floating windows (composed with a shadow of their
+    /// own, `CA_SHADOW`: they have no frame, only that shadow) the
+    /// shell's.
+    pub fn of(e: &SceneWindow, hover: u8, ds: u32) -> Look {
         let held = ((e.frame & FRAME_BUTTON) >> FRAME_BUTTON_SHIFT) as u8;
-        Look { active: e.frame & FRAME_ACTIVE != 0, hover, pressed: if e.frame & FRAME_PRESSED != 0 { held } else { 0 } }
+        let mode = if e.compose & CA_SHADOW != 0 { DS_LIGHT_SYSTEM } else { DS_LIGHT_APPS };
+        Look { active: e.frame & FRAME_ACTIVE != 0, light: ds & mode != 0, hover, pressed: if e.frame & FRAME_PRESSED != 0 { held } else { 0 } }
+    }
+
+    fn colors(&self) -> &'static t::Palette {
+        t::palette(self.light)
     }
 }
 
 /// The shadow a window casts (None: it casts none; else the corner
-/// radius of its shape), as a layer: (rectangle, content).
-pub fn shadow(visible: Rect, radius: Option<u32>, active: bool) -> Option<(Rect, Shadow)> {
+/// radius of its shape), as a layer: (rectangle, content), in the light
+/// mode's or the dark mode's strength.
+pub fn shadow(visible: Rect, radius: Option<u32>, active: bool, light: bool) -> Option<(Rect, Shadow)> {
     let radius = radius?;
     if visible.is_empty() {
         return None;
     }
-    let (blur, dy, alpha) = if active { t::SHADOW_ACTIVE } else { t::SHADOW_INACTIVE };
+    let p = t::palette(light);
+    let (blur, dy, alpha) = if active { p.shadow_active } else { p.shadow_inactive };
     let reach = Shadow::reach(blur);
     let r = Rect::from_edges(visible.x0 - reach, visible.y0 - reach, visible.x1 + reach, visible.y1 + reach + dy);
     let local = visible.offset(-r.x0, -r.y0);
@@ -323,7 +337,8 @@ impl Painter {
             return;
         }
         let all = Rect::new(0, 0, img.width as i32, img.height as i32);
-        let fill = paint::tint(if look.active { t::FRAME_ACTIVE } else { t::FRAME_INACTIVE }, 255);
+        let p = look.colors();
+        let fill = paint::tint(if look.active { p.frame_active } else { p.frame_inactive }, 255);
         let mut pieces = Vec::new();
         all.subtract(&g.inner, |r| pieces.push(r));
         for r in pieces {
@@ -334,7 +349,7 @@ impl Painter {
             }
         }
         if !g.maximized {
-            let border = if look.active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE };
+            let border = if look.active { p.border_active } else { p.border_inactive };
             self.rim(img, all, g.rounded, border, g.caption.y1, all.y1, g.inner, Rect::EMPTY);
         }
         self.caption(img, g, look, title);
@@ -357,7 +372,8 @@ impl Painter {
             return;
         }
         let all = Rect::new(0, 0, img.width as i32, img.height as i32);
-        let border = if look.active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE };
+        let p = look.colors();
+        let border = if look.active { p.border_active } else { p.border_inactive };
         self.rim(img, all, g.rounded, border, g.caption.y1, all.y1, g.inner, area);
     }
 
@@ -367,13 +383,14 @@ impl Painter {
         if cap.is_empty() {
             return;
         }
-        let tint = paint::tint(if look.active { t::CAPTION_ACTIVE } else { t::CAPTION_INACTIVE }, 255);
+        let p = look.colors();
+        let tint = paint::tint(if look.active { p.caption_active } else { p.caption_inactive }, 255);
         paint::set(img, cap, tint);
         if !g.maximized {
-            let border = if look.active { t::BORDER_ACTIVE } else { t::BORDER_INACTIVE };
+            let border = if look.active { p.border_active } else { p.border_inactive };
             self.rim(img, Rect::new(0, 0, img.width as i32, img.height as i32), g.rounded, border, cap.y0, cap.y1, g.inner, Rect::EMPTY);
         }
-        let glyph = if look.active { t::GLYPH_ACTIVE } else { t::GLYPH_INACTIVE };
+        let glyph = if look.active { p.glyph_active } else { p.glyph_inactive };
         // The buttons' row: the system menu button's, else the frame's.
         let row = g.buttons.close.or(g.buttons.sysmenu).map_or(cap.y1 - frame::CY_SIZE - 1, |b| b[1]);
         let mut left = g.inner.x0 + 8;
@@ -381,7 +398,7 @@ impl Painter {
             // The icon: a window, its title bar in the accent colour.
             let (ix, iy) = (s[0] + (s[2] - s[0] - 14) / 2, s[1] + (s[3] - s[1] - 12) / 2);
             let accent = paint::tint(t::ACCENT, 255);
-            let face = paint::tint(t::SURFACE_RAISED, 255);
+            let face = paint::tint(p.icon_face, 255);
             paint::blend_mask(img, ix, iy, &self.icon, face);
             paint::fill(img, Rect::new(ix + 1, iy + 1, 12, 3), accent);
             paint::blend_mask(img, ix, iy, &self.icon_rim, paint::tint(glyph, 200));
@@ -390,7 +407,7 @@ impl Painter {
         // The title, up to the first button.
         let right = [g.buttons.minimize, g.buttons.maximize, g.buttons.close].iter().flatten().map(|b| b[0]).min().unwrap_or(cap.x1 - 8) - 8;
         let text: Vec<u32> = char::decode_utf16(title.iter().copied()).map(|c| u32::from(c.unwrap_or('\u{FFFD}'))).collect();
-        let color = if look.active { t::TEXT_ACTIVE } else { t::TEXT_INACTIVE };
+        let color = if look.active { p.text_active } else { p.text_inactive };
         let clip = Rect::from_edges(left, cap.y0, right, cap.y1);
         if clip.width() > 0 {
             self.text(img, &text, left, row + t::CAPTION_BASELINE, clip, color);
@@ -416,8 +433,8 @@ impl Painter {
             let fill = match (code, state) {
                 (HTCLOSE, 1) => Some(t::CLOSE_HOVER),
                 (HTCLOSE, 2) => Some(t::CLOSE_PRESSED),
-                (_, 1) => Some(t::BUTTON_HOVER),
-                (_, 2) => Some(t::BUTTON_PRESSED),
+                (_, 1) => Some(p.button_hover),
+                (_, 2) => Some(p.button_pressed),
                 _ => None,
             };
             let r = Rect::from_edges(b[0] + 1, b[1] + 1, b[2] - 1, b[3] - 1);

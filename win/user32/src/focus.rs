@@ -92,6 +92,11 @@ pub enum How {
     /// A click (WA_CLICKACTIVE): the thread takes the foreground, whoever
     /// had it.
     Click,
+    /// SetForegroundWindow on a window of this thread: as `Plain`, but
+    /// the kernel is asked even when the window is the thread's active
+    /// one already, if it is not the foreground (another thread's window
+    /// took it).
+    Foreground,
     /// Another thread gave this one the foreground (SetForegroundWindow):
     /// the kernel moved it already; the thread that had it is given.
     Given(u64),
@@ -107,7 +112,7 @@ pub fn set_active(new: usize) -> usize {
 pub fn activate(new: usize, how: How) -> usize {
     let old = active();
     let given = matches!(how, How::Given(_));
-    if new == old && !given && (how != How::Click || foreground() == new) {
+    if new == old && !given && (how == How::Plain || foreground() == new) {
         return old;
     }
     let me = u64::from(current_tid());
@@ -297,7 +302,7 @@ pub extern "system" fn SetFocus(hwnd: usize) -> usize {
 pub extern "system" fn SetForegroundWindow(hwnd: usize) -> i32 {
     let Some(i) = query(hwnd) else { return 0 };
     if i.thread == current_tid() {
-        set_active(window::top_level(hwnd));
+        activate(window::top_level(hwnd), How::Foreground);
         return 1;
     }
     let mine = active();

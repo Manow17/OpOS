@@ -20,8 +20,12 @@
 //!   draw the wallpaper and give the kernel the accent and no animations
 //!   again; the launcher, opened and given "settings", shows the accent
 //!   (`settings-restarted`);
-//! * Settings again: Restore defaults puts everything back (the kernel
-//!   has the default settings again); it closes and the shell ends.
+//! * Settings again: a click on Light puts programs and the shell in the
+//!   light mode at once, while Settings and the shell run: Settings'
+//!   frame, the dock (`settings-light`; the shell scene checks that a new
+//!   shell finds the mode in the registry); then Restore defaults puts
+//!   everything back (the kernel has the default settings again, dark);
+//!   it closes and the shell ends.
 //!
 //! What changes from run to run is blanked in the screenshots (`mask=`):
 //! Task Manager's graphs and the list's numbers, Settings' version and
@@ -284,8 +288,17 @@ pub fn apps_scene(d: &mut Display, program: &str) -> u32 {
     r.find("settings");
     shot_masked("settings-restarted", &[]);
 
-    // Everything back as it was.
+    // The light mode, chosen while Settings and the shell run (no other
+    // window opens for it: each overlapped window opened moves the next
+    // one's default place, and the later scenes' windows must stay where
+    // they were).
     r.start(SETTINGS);
+    r.click_in(SETTINGS, st::MODE_LIGHT);
+    r.settings_become("the kernel did not get the light mode", rose | ua::DS_NO_ANIMATIONS | ua::DS_LIGHT_APPS | ua::DS_LIGHT_SYSTEM);
+    let masks = r.settings_masks();
+    shot_masked("settings-light", &masks);
+
+    // Everything back as it was.
     r.click_in(SETTINGS, st::RESTORE);
     r.settings_become("Restore defaults did not give the kernel the default settings", 0);
     r.close(SETTINGS);

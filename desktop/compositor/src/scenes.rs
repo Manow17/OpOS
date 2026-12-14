@@ -28,18 +28,23 @@
 //! With programs (`opcomp test painter input text theme snap controls`),
 //! the windows scene (`windows`, `windows-moved`), the input scene
 //! (`input-start`, `input-moved`, `input-sized`, `input-typed`), the text
-//! scene (`text`), the controls scene (`controls`, `controls-dropped`),
-//! the menus and dialogs scene (`menus`, `menus-system`, `dialog`,
-//! `msgbox-info`, `msgbox-question`, `msgbox-error`, `comdlg-color`,
-//! `comdlg-font`, `comdlg-open-several`, `comdlg-print`),
-//! the theme scene (`theme`, `theme-hover`, `theme-pressed`,
+//! scene (`text`), the controls scene (`controls`, `controls-light`,
+//! `controls-dropped`),
+//! the menus and dialogs scene (`menus`, `menus-light`, `menus-system`,
+//! `dialog`, `dialog-light`, `msgbox-info`, `msgbox-question`,
+//! `msgbox-error`, `comdlg-color`, `comdlg-font`, `comdlg-open-several`,
+//! `comdlg-print`), the theme scene (`theme`, `theme-light`,
+//! `theme-light-hover`, `theme-hover`, `theme-pressed`,
 //! `theme-maximized`) and the shell scene (`shell`, `shell-launcher`,
 //! `shell-launched`, `shell-snap-preview`, `shell-snap-left`,
 //! `shell-snap-corner`, `shell-key-down`, `shell-key-left`,
 //! `shell-key-right`, `shell-key-up`, `shell-toast`, `shell-toast-gone`,
-//! `shell-minimized`, `shell-restored`), the Terminal scene and the Task
+//! `shell-minimized`, `shell-restored`, `shell-light`,
+//! `shell-light-launcher`, `shell-light-toast`, `shell-light-restarted`),
+//! the Terminal scene and the Task
 //! Manager and Settings scene (`taskmgr`, `taskmgr-ended`,
-//! `settings-wallpaper`, `settings-accent`, `settings-restarted`) follow;
+//! `settings-wallpaper`, `settings-accent`, `settings-restarted`,
+//! `settings-light`) follow;
 //! see [`windows_scene`], [`input_scene`], [`text_scene`],
 //! [`controls_scene`], [`dialogs_scene`], `themescene.rs`,
 //! `shellscene.rs`, `termscene.rs` and `appscene.rs`.
@@ -1088,6 +1093,46 @@ pub fn text_scene(d: &mut Display, program: &str) -> u32 {
     }
 }
 
+/// Puts programs and the shell in the light or the dark mode
+/// (`opshell mode`, as `Run::mode`), applying the scene meanwhile: until
+/// it has ended and the compositor has the mode, then until the scene is
+/// quiet. Whether it went well.
+fn switch_mode(d: &mut Display, s: &mut Scene, win: &mut Windows, light: bool) -> bool {
+    let modes = opos_winabi::user::DS_LIGHT_APPS | opos_winabi::user::DS_LIGHT_SYSTEM;
+    let want = if light { modes } else { 0 };
+    let p = sys::spawn(if light { "opshell mode light" } else { "opshell mode dark" });
+    if p == 0 {
+        say!("opcomp: FAILED: cannot start opshell mode");
+        return false;
+    }
+    let mut code = None;
+    for _ in 0..60 * 30 {
+        d.wait_frame();
+        win.update(s, None, d.frame);
+        let g = s.compose(&mut d.target());
+        d.present(&g);
+        code = sys::exit_code(p);
+        if code.is_some() && win.desktop() & modes == want {
+            break;
+        }
+    }
+    sys::close(p);
+    if code != Some(0) || win.desktop() & modes != want {
+        say!("opcomp: FAILED: opshell mode {} (exit {code:?}): the compositor has desktop settings {:#x}", if light { "light" } else { "dark" }, win.desktop());
+        return false;
+    }
+    settle(d, s, win);
+    true
+}
+
+/// Shows shot `name` of the scene as it is now.
+fn shot_now(d: &mut Display, s: &mut Scene, name: &str) {
+    d.wait_frame();
+    let g = s.compose(&mut d.target());
+    d.present(&g);
+    shot(name);
+}
+
 /// Applies the scene until `e` is set (a program's sign), failing after
 /// two minutes or if the program ends first.
 fn until_set(d: &mut Display, s: &mut Scene, win: &mut Windows, e: usize, proc_: usize, program: &str, what: &str) -> bool {
@@ -1132,7 +1177,10 @@ const DIALOG_SCENES: [&str; 10] = [
 /// `msgbox-error`), and comdlg32's Color, Font and Open (several files
 /// chosen) dialogs and PrintDlg's box with no printer (`comdlg-color`,
 /// `comdlg-font`, `comdlg-open-several`, `comdlg-print`). The program sets `OpGuiDlgReady<n>` when state n is
-/// drawn, closes it at `OpGuiDlgNext<n>`, and ends after the last.
+/// drawn, closes it at `OpGuiDlgNext<n>`, and ends after the last. The
+/// open menus and the dialog are shown in the light mode too
+/// (`menus-light`, `dialog-light`: `opshell mode light` while they are
+/// open, then dark again).
 pub fn dialogs_scene(d: &mut Display, program: &str) -> u32 {
     let (w, h) = (d.width(), d.height());
     let mut s = Scene::new(w, h, DESK);
@@ -1164,6 +1212,17 @@ pub fn dialogs_scene(d: &mut Display, program: &str) -> u32 {
         let g = s.compose(&mut d.target());
         d.present(&g);
         shot(name);
+        // The menus and the dialog in the light mode too, switched while
+        // they are open.
+        if matches!(*name, "menus" | "dialog") {
+            if !switch_mode(d, &mut s, &mut win, true) {
+                return 1;
+            }
+            shot_now(d, &mut s, &alloc::format!("{name}-light"));
+            if !switch_mode(d, &mut s, &mut win, false) {
+                return 1;
+            }
+        }
         sys::set_event(next[k]);
     }
     let mut code = None;
@@ -1199,7 +1258,8 @@ pub fn dialogs_scene(d: &mut Display, program: &str) -> u32 {
 /// controls (`program`, a command line; desktop/tests/programs/winctl.c)
 /// in their main states, shown once it is drawn (`OPOS-GUI-SHOT
 /// controls`); then the program drops a combo box's list, a window of its
-/// own over the others (`controls-dropped`). The program sets
+/// own over the others (`controls-dropped`); in between, the controls in
+/// the light mode (`controls-light`). The program sets
 /// `OpGuiCtlPainted` and `OpGuiCtlDropped` when it has drawn each, drops
 /// the list at `OpGuiCtlDrop` and closes its window at `OpGuiCtlClose`.
 pub fn controls_scene(d: &mut Display, program: &str) -> u32 {
@@ -1230,6 +1290,14 @@ pub fn controls_scene(d: &mut Display, program: &str) -> u32 {
     let g = s.compose(&mut d.target());
     d.present(&g);
     shot("controls");
+    // The light mode, switched while the program runs; then dark again.
+    if !switch_mode(d, &mut s, &mut win, true) {
+        return 1;
+    }
+    shot_now(d, &mut s, "controls-light");
+    if !switch_mode(d, &mut s, &mut win, false) {
+        return 1;
+    }
     sys::set_event(drop);
     if !until_set(d, &mut s, &mut win, dropped, proc_, program, "drop its combo box's list") {
         return 1;

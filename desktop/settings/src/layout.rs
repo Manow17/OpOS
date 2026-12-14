@@ -36,6 +36,12 @@ pub const fn accent(i: usize) -> [i32; 4] {
     [x, y, x + SWATCH, y + SWATCH]
 }
 
+/// "Mode": light or dark, two radio buttons right of the accents (the
+/// title on the accents' title's line).
+pub const MODE_X: i32 = 420;
+pub const MODE_LIGHT: [i32; 4] = [MODE_X, ACCENT_TITLE + TITLE_HEIGHT + 12, MODE_X + 80, ACCENT_TITLE + TITLE_HEIGHT + 36];
+pub const MODE_DARK: [i32; 4] = [MODE_X + 90, ACCENT_TITLE + TITLE_HEIGHT + 12, MODE_X + 170, ACCENT_TITLE + TITLE_HEIGHT + 36];
+
 /// "Animations": a check box.
 pub const ANIMATIONS: [i32; 4] = [MARGIN, 252, MARGIN + 360, 276];
 

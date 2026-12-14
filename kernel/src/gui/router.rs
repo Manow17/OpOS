@@ -383,11 +383,15 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
     }
     MK.store(s.mk(), Ordering::Release);
     let (alt, ctrl) = if up { (alt_before, ctrl_before) } else { (s.down(VK_MENU), s.down(VK_CONTROL)) };
-    if vk != VK_PACKET && hot_key(m, vk, up, was) {
-        return;
+    match if vk == VK_PACKET { Hot::No } else { hot_key(m, vk, up, was) } {
+        Hot::Taken => return,
+        // The Win key alone fired as it went up: the hot key's thread got
+        // the last input (it may take the foreground, as on Windows), and
+        // the key-up still goes to the foreground thread.
+        Hot::Fired => {}
+        // The key goes to the foreground thread: the last input is its.
+        Hot::No => m.input_thread = m.fg_thread,
     }
-    // The key goes to the foreground thread: the last input is its.
-    m.input_thread = m.fg_thread;
     let s = &mut m.input;
     let sys = (alt && !ctrl) || vk == VK_F10;
     let context = s.down(VK_MENU) && !s.down(VK_CONTROL);
@@ -432,10 +436,20 @@ fn mods(s: &State) -> u32 {
     m
 }
 
+/// What a key did as a hot key.
+enum Hot {
+    /// It is none.
+    No,
+    /// It fired, and the key goes no further.
+    Taken,
+    /// The Win key alone fired as it went up; the key-up goes on.
+    Fired,
+}
+
 /// Key `vk` went down (`up` false; `was` down already: a repeat) or up:
-/// if that is a hot key, posts its WM_HOTKEY and returns true (the key
-/// goes no further).
-fn hot_key(m: &mut Wm, vk: u8, up: bool, was: bool) -> bool {
+/// if that is a hot key, posts its WM_HOTKEY and notes its thread as the
+/// one that got the last input.
+fn hot_key(m: &mut Wm, vk: u8, up: bool, was: bool) -> Hot {
     let win = vk == VK_LWIN || vk == VK_RWIN;
     let fire = |m: &Wm, mods: u32, key: u8| -> bool {
         let Some(k) = m.hotkeys.iter().find(|k| k.vk == key && k.mods & 0xF == mods && !(was && !up && k.mods & abi::MOD_NOREPEAT != 0)) else {
@@ -457,22 +471,23 @@ fn hot_key(m: &mut Wm, vk: u8, up: bool, was: bool) -> bool {
             m.input.win_alone = false;
             if fire(m, 0, VK_LWIN) {
                 note(m, 0, VK_LWIN);
+                return Hot::Fired;
             }
         }
-        return false;
+        return Hot::No;
     }
     if win {
         m.input.win_alone = !was || m.input.win_alone;
-        return false;
+        return Hot::No;
     }
     m.input.win_alone = false;
     let k = generic(vk);
     let mods = mods(&m.input);
-    let fired = fire(m, mods, k);
-    if fired {
+    if fire(m, mods, k) {
         note(m, mods, k);
+        return Hot::Taken;
     }
-    fired
+    Hot::No
 }
 
 /// Button transitions in the order they are reported: (transition bit,

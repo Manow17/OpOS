@@ -618,7 +618,8 @@ tests of Phase 4 are.
     the dock. The GUI test finds a program in Task Manager's list and
     ends it (answering the box that asks first), then chooses a wallpaper, an accent and no animations,
     restarts the shell and sees them kept, and restores the defaults.
-    Left: a light theme (the theme has none).
+    Left: a light theme (the theme has none; built in Phase 6 piece
+    10b).
 15. **Second display back end and the exit tests.** virtio-gpu in 2D
     mode (scan-out resource, transfers and flushes of damaged rectangles,
     a hardware cursor plane) behind the same display interface; real
@@ -1019,6 +1020,22 @@ fail the suite.
       applied at once with WM_SETTINGCHANGE ("ImmersiveColorSet").
       *Exit:* the theme, controls, menus and shell scenes in the light
       theme too (reference images), and a switch while programs run.
+      *Done:* two palettes in `opos_winabi::theme` (the dark one the
+      theme's colours as they were: no dark reference image changed),
+      two desktop-settings bits (`DS_LIGHT_APPS`, `DS_LIGHT_SYSTEM`) the
+      compositor, user32 and the apps read; Settings' Mode (Light, Dark)
+      and `opshell mode light|dark` write both values, set the bits and
+      broadcast "ImmersiveColorSet"; the shell reads them at start (and
+      writes them as dark when missing). The GUI test switches while the
+      programs run: `theme-light`, `theme-light-hover`, `controls-light`,
+      `menus-light`, `dialog-light`, `shell-light`,
+      `shell-light-launcher`, `shell-light-toast`, `viewer-light`,
+      `settings-light` (chosen in Settings) and, after a new shell read
+      the registry, `shell-light-restarted`. user32's controls, menus and dialogs
+      were light already and stay so (the system colours are Windows's
+      light ones in both modes, as on Windows); their theme-coloured part
+      (a child window's caption) follows the mode. The Terminal keeps its
+      console colours.
     - *c. Terminal selection.* Selecting with the mouse (and the
       keyboard's mark mode), copying (Enter, Ctrl+C with a selection,
       Ctrl+Shift+C) and pasting (Ctrl+V, the right button) through the

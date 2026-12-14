@@ -112,7 +112,7 @@ struct Ghost {
     visible: Rect,
     /// The corner radius of its shadow (None: it casts none).
     shadow_r: Option<u32>,
-    active: bool,
+    cast: Cast,
     /// How it goes (`user::TRANSITION_*`).
     transition: u32,
     anim: Anim,
@@ -211,11 +211,19 @@ fn copy(view: &SceneSurface, img: &mut Image, r: Rect, dx: i32, dy: i32, room: R
     }
 }
 
+/// How a shadow looks: the active window's (else an inactive one's), in
+/// the light mode's strength (else the dark mode's).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Cast {
+    active: bool,
+    light: bool,
+}
+
 impl Win {
-    /// Whether its shadow is the active window's (the shell's floating
-    /// windows always cast that one).
-    fn shadow_active(&self) -> bool {
-        self.look.active || self.e.compose & ua::CA_SHADOW != 0
+    /// Its shadow: the active window's (the shell's floating windows
+    /// always cast that one), in its look's mode.
+    fn cast(&self) -> Cast {
+        Cast { active: self.look.active || self.e.compose & ua::CA_SHADOW != 0, light: self.look.light }
     }
 
     fn alpha(&self) -> bool {
@@ -272,7 +280,7 @@ fn pose(kind: Kind, tr: u32, visible: Rect, dock: Rect, screen: Rect, a: &Anim, 
 /// unscaled) at `opacity`, its shadow (of corner radius `shadow_r`)
 /// following.
 #[allow(clippy::too_many_arguments)]
-fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, shadow_r: Option<u32>, active: bool, dest: Rect, opacity: u8) {
+fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, shadow_r: Option<u32>, cast: Cast, dest: Rect, opacity: u8) {
     let d = if dest == visible { None } else { Some(dest) };
     if scene.layer(body).is_some_and(|l| l.dest != d) {
         scene.set_dest(body, d);
@@ -281,7 +289,7 @@ fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, shado
         scene.set_opacity(body, opacity);
     }
     if let Some(sid) = shadow {
-        set_shadow(scene, sid, dest, shadow_r, active);
+        set_shadow(scene, sid, dest, shadow_r, cast);
         if scene.layer(sid).is_some_and(|l| l.opacity != opacity) {
             scene.set_opacity(sid, opacity);
         }
@@ -289,8 +297,8 @@ fn place(scene: &mut Scene, body: u32, shadow: Option<u32>, visible: Rect, shado
 }
 
 /// Gives a shadow layer the shadow of a window drawn at `visible`.
-fn set_shadow(scene: &mut Scene, sid: u32, visible: Rect, shadow_r: Option<u32>, active: bool) {
-    let Some((r, sh)) = theme::shadow(visible, shadow_r, active) else {
+fn set_shadow(scene: &mut Scene, sid: u32, visible: Rect, shadow_r: Option<u32>, cast: Cast) {
+    let Some((r, sh)) = theme::shadow(visible, shadow_r, cast.active, cast.light) else {
         if scene.layer(sid).is_some_and(|l| l.visible) {
             scene.set_visible(sid, false);
         }
@@ -529,7 +537,7 @@ impl Windows {
         if let Some(sid) = w.shadow
             && w.motion.is_none()
         {
-            set_shadow(scene, sid, g.visible, shadow_radius(g, c), w.shadow_active());
+            set_shadow(scene, sid, g.visible, shadow_radius(g, c), w.cast());
         }
     }
 
@@ -586,7 +594,7 @@ impl Windows {
                 // A new window: it opens.
                 let Some(view) = map(self.display, e.hwnd) else { continue };
                 let title = window_text(e.hwnd);
-                let look = Look::of(e, 0);
+                let look = Look::of(e, 0, self.desktop);
                 let alpha = e.compose & ua::CA_ALPHA != 0;
                 let img = Self::build(&mut self.painter, &geo, &look, &title, &view, alpha);
                 let body = scene.add(geo.visible, Content::Image(img), 0, body_radius(&geo, e.compose));
@@ -619,7 +627,7 @@ impl Windows {
                     Some(m) => pose(Kind::Open, tr, geo.visible, dock, screen, &m.anim, frame),
                     None => (geo.visible, 255),
                 };
-                place(scene, w.body, w.shadow, geo.visible, shadow_radius(&geo, e.compose), w.shadow_active(), dest, op);
+                place(scene, w.body, w.shadow, geo.visible, shadow_radius(&geo, e.compose), w.cast(), dest, op);
                 w.generation = view.generation;
                 self.wins.push(w);
                 let last = self.wins.len() - 1;
@@ -656,7 +664,7 @@ impl Windows {
                 w.title = window_text(e.hwnd);
                 w.text_serial = Some(e.text_serial);
             }
-            let look = Look::of(e, w.hover);
+            let look = Look::of(e, w.hover, self.desktop);
             if e.generation != w.generation {
                 if !drawn {
                     // A new surface (the window changed size): until it is
@@ -789,7 +797,7 @@ impl Windows {
                     shadow: w.shadow,
                     visible: w.geo.visible,
                     shadow_r: shadow_radius(&w.geo, w.e.compose),
-                    active: w.shadow_active(),
+                    cast: w.cast(),
                     transition: tr,
                     anim: Anim::new(frame, quick(frames(tr, false)), Ease::InCubic),
                 });
@@ -879,15 +887,15 @@ impl Windows {
                 r if r.is_empty() => default_dock,
                 r => r,
             };
-            let (shadow_r, active) = (shadow_radius(&w.geo, w.e.compose), w.shadow_active());
+            let (shadow_r, cast) = (shadow_radius(&w.geo, w.e.compose), w.cast());
             let (dest, op) = pose(m.kind, transition(w.e.compose), w.geo.visible, dock, screen, &m.anim, frame);
             let before = scene.layer(w.body).map(|l| (l.dest, l.opacity));
-            place(scene, w.body, w.shadow, w.geo.visible, shadow_r, active, dest, op);
+            place(scene, w.body, w.shadow, w.geo.visible, shadow_r, cast, dest, op);
             if m.anim.done(frame) {
                 w.motion = None;
-                place(scene, w.body, w.shadow, w.geo.visible, shadow_r, active, w.geo.visible, 255);
+                place(scene, w.body, w.shadow, w.geo.visible, shadow_r, cast, w.geo.visible, 255);
                 if let Some(s) = w.shadow {
-                    set_shadow(scene, s, w.geo.visible, shadow_r, active);
+                    set_shadow(scene, s, w.geo.visible, shadow_r, cast);
                 }
                 if m.kind == Kind::Minimize {
                     scene.set_visible(w.body, false);
@@ -918,7 +926,7 @@ impl Windows {
             } else {
                 appear(g.transition, v, screen, ONE - t_)
             };
-            place(scene, g.body, g.shadow, v, g.shadow_r, g.active, dest, op);
+            place(scene, g.body, g.shadow, v, g.shadow_r, g.cast, dest, op);
             changed = true;
             i += 1;
         }

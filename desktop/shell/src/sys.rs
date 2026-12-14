@@ -92,6 +92,7 @@ unsafe extern "system" {
     pub fn DispatchMessageW(m: *const Msg) -> isize;
     pub fn PostMessageW(h: usize, m: u32, wp: usize, lp: isize) -> i32;
     pub fn SendMessageW(h: usize, m: u32, wp: usize, lp: isize) -> isize;
+    pub fn SendMessageTimeoutW(h: usize, m: u32, wp: usize, lp: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
     pub fn PostQuitMessage(code: i32);
     pub fn BeginPaint(h: usize, ps: *mut PaintStruct) -> usize;
     pub fn EndPaint(h: usize, ps: *const PaintStruct) -> i32;
@@ -131,6 +132,8 @@ unsafe extern "system" {
     fn RegEnumKeyExW(key: usize, index: u32, name: *mut u16, len: *mut u32, reserved: usize, class: usize, class_len: usize, time: usize) -> i32;
     fn RegQueryValueExW(key: usize, name: *const u16, reserved: usize, kind: *mut u32, data: *mut u8, len: *mut u32) -> i32;
     fn RegCloseKey(key: usize) -> i32;
+    fn RegCreateKeyExW(key: usize, sub: *const u16, reserved: u32, class: usize, options: u32, access: u32, sa: usize, out: *mut usize, disposition: *mut u32) -> i32;
+    fn RegSetValueExW(key: usize, name: *const u16, reserved: u32, kind: u32, data: *const u8, len: u32) -> i32;
 }
 
 #[link(name = "win32u", kind = "raw-dylib")]
@@ -277,6 +280,7 @@ pub fn shell(op: u32, hwnd: usize, a: usize, b: usize) -> Result<u64, i32> {
 pub const HKEY_CURRENT_USER: usize = 0x8000_0001;
 pub const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 const KEY_READ: u32 = 0x2_0019;
+const KEY_ALL_ACCESS: u32 = 0xF_003F;
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
 const REG_DWORD: u32 = 4;
@@ -291,6 +295,23 @@ impl Key {
         // SAFETY: a terminated path and an out handle.
         let s = unsafe { RegOpenKeyExW(root, p.as_ptr(), 0, KEY_READ, &mut k) };
         (s == 0).then_some(Key(k))
+    }
+
+    /// Opens `path` under `root` to change it, making it (and the keys
+    /// above it) if need be.
+    pub fn create(root: usize, path: &str) -> Option<Key> {
+        let p = wide(path);
+        let (mut k, mut disposition) = (0usize, 0u32);
+        // SAFETY: a terminated path and out values.
+        let s = unsafe { RegCreateKeyExW(root, p.as_ptr(), 0, 0, 0, KEY_ALL_ACCESS, 0, &mut k, &mut disposition) };
+        (s == 0).then_some(Key(k))
+    }
+
+    /// Sets a REG_DWORD value; whether it was set.
+    pub fn set_dword(&self, name: &str, v: u32) -> bool {
+        let n = wide(name);
+        // SAFETY: a terminated name, 4 bytes of data.
+        unsafe { RegSetValueExW(self.0, n.as_ptr(), 0, REG_DWORD, (&raw const v).cast(), 4) == 0 }
     }
 
     pub fn sub(&self, path: &str) -> Option<Key> {

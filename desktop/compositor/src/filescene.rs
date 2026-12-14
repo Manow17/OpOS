@@ -25,7 +25,8 @@
 //!   (`viewer-next`), then torn.png, which it cannot open: a message box
 //!   says why (`viewer-error`); Enter closes the box, and Right wraps
 //!   round to badge.png, transparent over a checkerboard
-//!   (`viewer-alpha`); Ctrl+O shows the Open dialog in the pictures'
+//!   (`viewer-alpha`), and in the light mode (`viewer-light`, switched
+//!   with `opshell mode` while it runs); Ctrl+O shows the Open dialog in the pictures'
 //!   folder (`viewer-open`), where "mosaic.bmp" and Enter open that
 //!   picture; Alt+F4 closes the viewer, the close button the File
 //!   Manager;
@@ -284,6 +285,13 @@ pub fn files_scene(d: &mut Display, folder: &str) -> u32 {
         let masks = r.date_masks(&pictures);
         let masks = r.masks_under(masks, &badge);
         shot_masked("viewer-alpha", &masks);
+        // The Image Viewer in the light mode (switched while it and the
+        // File Manager run), then dark again.
+        r.mode(true);
+        let masks = r.date_masks(&pictures);
+        let masks = r.masks_under(masks, &badge);
+        shot_masked("viewer-light", &masks);
+        r.mode(false);
 
         // Open: the dialog starts in the pictures' folder.
         r.ctrl("o", false);

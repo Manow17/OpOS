@@ -438,6 +438,10 @@ const SHELL_SCENES: &[&str] = &[
     "shell-toast-gone",
     "shell-minimized",
     "shell-restored",
+    "shell-light",
+    "shell-light-launcher",
+    "shell-light-toast",
+    "shell-light-restarted",
 ];
 
 /// The Terminal scene's screenshots (after the shell's).
@@ -445,8 +449,10 @@ const TERMINAL_SCENES: &[&str] = &["terminal-start", "terminal-files", "terminal
 /// The menus and dialogs scenes, in order.
 const DIALOG_SCENES: &[&str] = &[
     "menus",
+    "menus-light",
     "menus-system",
     "dialog",
+    "dialog-light",
     "msgbox-info",
     "msgbox-question",
     "msgbox-error",
@@ -465,6 +471,7 @@ const APP_SCENES: &[&str] = &[
     "settings-wallpaper",
     "settings-accent",
     "settings-restarted",
+    "settings-light",
     "notepad-start",
     "notepad-typed",
     "notepad-saveas",
@@ -493,6 +500,7 @@ const FILE_SCENES: &[&str] = &[
     "viewer-next",
     "viewer-error",
     "viewer-alpha",
+    "viewer-light",
     "viewer-open",
     "calc-result",
     "calc-functions",
@@ -613,9 +621,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te} {letter}\\ctests\\{dl} {letter}\\ctests\\{tm}\n"
             ))?;
             scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
-            scenes.extend(["controls", "controls-dropped"]);
+            scenes.extend(["controls", "controls-light", "controls-dropped"]);
             scenes.extend(DIALOG_SCENES);
-            scenes.extend(["theme", "theme-hover", "theme-pressed", "theme-maximized"]);
+            scenes.extend(["theme", "theme-light", "theme-light-hover", "theme-hover", "theme-pressed", "theme-maximized"]);
             scenes.extend(SHELL_SCENES);
             scenes.extend(TERMINAL_SCENES);
             scenes.extend(APP_SCENES);
@@ -890,7 +898,7 @@ fn orbits_metric(lines: &[String]) -> Option<String> {
 
 /// Checks what Task Manager and Settings logged in the apps scene: Task
 /// Manager ended tmtest.exe; Settings chose the second wallpaper, the
-/// Rose accent, no animations, then the defaults.
+/// Rose accent, no animations, the light mode, then the defaults.
 fn check_apps(lines: &[String]) -> Result<(), String> {
     // Asked, answered Yes, then ended.
     let asked = lines.iter().position(|l| l.contains("taskmgr: end tmtest.exe? yes"));
@@ -902,7 +910,13 @@ fn check_apps(lines: &[String]) -> Result<(), String> {
         _ => return Err("Task Manager ended tmtest.exe before it asked".into()),
     }
     let got: Vec<&str> = lines.iter().filter_map(|l| l.split_once("settings: wallpaper ").map(|x| x.1.trim())).collect();
-    let want = ["Lagoon, accent 4c8dff, animations on", "Lagoon, accent d84f7a, animations on", "Lagoon, accent d84f7a, animations off", "Dusk, accent 4c8dff, animations on"];
+    let want = [
+        "Lagoon, accent 4c8dff, animations on, mode dark",
+        "Lagoon, accent d84f7a, animations on, mode dark",
+        "Lagoon, accent d84f7a, animations off, mode dark",
+        "Lagoon, accent d84f7a, animations off, mode light",
+        "Dusk, accent 4c8dff, animations on, mode dark",
+    ];
     if got != want {
         return Err(format!("Settings applied {got:?}, expected {want:?}"));
     }

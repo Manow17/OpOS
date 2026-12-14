@@ -6,19 +6,25 @@
 //!   (`opos_gfx::wallpaper`, drawn small), the chosen one ringed in the
 //!   accent colour;
 //! * Accent colour: the theme's accents as round swatches;
+//! * Mode: light or dark, for programs and the shell at once (neither is
+//!   checked when the registry gives them different modes, as Windows's
+//!   "Custom");
 //! * Animations: whether windows and the shell's panels animate;
 //! * Display: the screen's size and colours, read-only (OpOS takes the
 //!   firmware's mode when it starts);
 //! * System: processors, memory, OpOS's version, how long it has run.
 //!
 //! A choice takes effect at once and is kept: Settings writes it to the
-//! registry (`theme::SETTINGS_KEY` under HKEY_CURRENT_USER), gives the
-//! accent and the animations to the kernel (NtUserShell `SH_DESKTOP`, for
-//! the compositor and user32's controls) and broadcasts WM_SETTINGCHANGE:
-//! the shell draws the new wallpaper and accents, every program's
-//! controls take the new accent. The shell reads the registry when it
-//! starts, so the choices outlast it. Restore defaults puts everything
-//! back.
+//! registry (`theme::SETTINGS_KEY` under HKEY_CURRENT_USER; the mode where
+//! Windows keeps it, `AppsUseLightTheme` and `SystemUsesLightTheme` under
+//! `theme::PERSONALIZE_KEY`), gives the accent, the animations and the
+//! modes to the kernel (NtUserShell `SH_DESKTOP`, for the compositor and
+//! user32's controls) and broadcasts WM_SETTINGCHANGE (with
+//! "ImmersiveColorSet" when the mode changed, as Windows does): the shell
+//! draws the new wallpaper, accents and mode, every program's controls
+//! take the new accent, the compositor draws every frame in the new mode.
+//! The shell reads the registry when it starts, so the choices outlast
+//! it. Restore defaults puts everything back (dark, OpOS's default).
 
 #![no_std]
 #![no_main]
@@ -54,6 +60,8 @@ const ID_WALLPAPER: usize = 200;
 const ID_ACCENT: usize = 300;
 const ID_ANIMATIONS: usize = 400;
 const ID_RESTORE: usize = 401;
+const ID_LIGHT: usize = 402;
+const ID_DARK: usize = 403;
 const TIMER: usize = 1;
 const ODT_BUTTON: u32 = 4;
 /// Not resizable: no thick frame, no maximize box.
@@ -71,25 +79,45 @@ struct Choices {
     /// 0xRRGGBB; 0 is the theme's own.
     accent: u32,
     animations: bool,
+    /// The light mode for programs (`AppsUseLightTheme`) and for the
+    /// shell (`SystemUsesLightTheme`).
+    light_apps: bool,
+    light_system: bool,
 }
 
 impl Choices {
-    const DEFAULT: Choices = Choices { wallpaper: 0, accent: 0, animations: true };
+    const DEFAULT: Choices = Choices { wallpaper: 0, accent: 0, animations: true, light_apps: false, light_system: false };
 
     /// The choices kept in the registry (the defaults for those missing).
     fn read() -> Choices {
         let k = Key::open(HKEY_CURRENT_USER, t::SETTINGS_KEY);
         let get = |name: &str| k.as_ref().and_then(|k| k.dword(name));
+        let p = Key::open(HKEY_CURRENT_USER, t::PERSONALIZE_KEY);
+        let light = |name: &str| p.as_ref().and_then(|k| k.dword(name)).is_some_and(|v| v != 0);
         Choices {
             wallpaper: get(t::WALLPAPER_VALUE).map_or(0, |v| (v as usize).min(wallpaper::ALL.len() - 1)),
             accent: get(t::ACCENT_VALUE).unwrap_or(0) & ua::DS_ACCENT,
             animations: get(t::ANIMATIONS_VALUE) != Some(0),
+            light_apps: light(t::APPS_LIGHT_VALUE),
+            light_system: light(t::SYSTEM_LIGHT_VALUE),
         }
     }
 
     /// What the kernel keeps of them (`DS_*`).
     fn desktop(&self) -> u32 {
-        self.accent | if self.animations { 0 } else { ua::DS_NO_ANIMATIONS }
+        let mut ds = self.accent | if self.animations { 0 } else { ua::DS_NO_ANIMATIONS };
+        if self.light_apps {
+            ds |= ua::DS_LIGHT_APPS;
+        }
+        if self.light_system {
+            ds |= ua::DS_LIGHT_SYSTEM;
+        }
+        ds
+    }
+
+    /// Light or dark for both (None: each its own, "Custom").
+    fn mode(&self) -> Option<bool> {
+        (self.light_apps == self.light_system).then_some(self.light_apps)
     }
 
     /// The accent colour they choose (0xRRGGBB).
@@ -98,8 +126,9 @@ impl Choices {
     }
 
     /// Keeps them and makes them take effect: the registry, the kernel,
-    /// WM_SETTINGCHANGE to every top-level window.
-    fn apply(&self) {
+    /// WM_SETTINGCHANGE to every top-level window ("ImmersiveColorSet"
+    /// if the mode changed from `old`'s).
+    fn apply(&self, old: &Choices) {
         match Key::create(HKEY_CURRENT_USER, t::SETTINGS_KEY) {
             Some(k) => {
                 let ok = k.set_dword(t::WALLPAPER_VALUE, self.wallpaper as u32) && k.set_dword(t::ACCENT_VALUE, self.accent) && k.set_dword(t::ANIMATIONS_VALUE, u32::from(self.animations));
@@ -109,6 +138,13 @@ impl Choices {
             }
             None => say!("settings: cannot open HKEY_CURRENT_USER\\{}", t::SETTINGS_KEY),
         }
+        let mode_changed = (self.light_apps, self.light_system) != (old.light_apps, old.light_system);
+        if mode_changed {
+            let ok = Key::create(HKEY_CURRENT_USER, t::PERSONALIZE_KEY).is_some_and(|k| k.set_dword(t::APPS_LIGHT_VALUE, u32::from(self.light_apps)) && k.set_dword(t::SYSTEM_LIGHT_VALUE, u32::from(self.light_system)));
+            if !ok {
+                say!("settings: cannot write the mode to HKEY_CURRENT_USER\\{}", t::PERSONALIZE_KEY);
+            }
+        }
         if let Err(s) = shell(ua::SH_DESKTOP, 0, self.desktop() as usize, 1) {
             say!("settings: SH_DESKTOP failed: {:#010x}", s as u32);
         }
@@ -116,13 +152,20 @@ impl Choices {
         // ERROR_MESSAGE_SYNC_ONLY, as for any message whose lParam may
         // point at a string). A hung window is not waited for.
         const SMTO_ABORTIFHUNG: u32 = 2;
-        // SAFETY: a plain call.
-        unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
+        let what = wide(t::COLOR_SET_CHANGE);
+        let lp = if mode_changed { what.as_ptr() as isize } else { 0 };
+        // SAFETY: a plain call; the string lives through it.
+        unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, lp, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
         say!(
-            "settings: wallpaper {}, accent {:06x}, animations {}",
+            "settings: wallpaper {}, accent {:06x}, animations {}, mode {}",
             wallpaper::ALL[self.wallpaper].name,
             self.accent_rgb(),
-            if self.animations { "on" } else { "off" }
+            if self.animations { "on" } else { "off" },
+            match self.mode() {
+                Some(true) => "light",
+                Some(false) => "dark",
+                None => "custom",
+            }
         );
     }
 }
@@ -132,6 +175,8 @@ struct Settings {
     wallpapers: Vec<usize>,
     accents: Vec<usize>,
     animations: usize,
+    /// The mode's radio buttons: Light, Dark.
+    modes: [usize; 2],
     choices: Choices,
     previews: Vec<Image>,
     bold: usize,
@@ -162,13 +207,18 @@ fn run() -> u32 {
     let wallpapers: Vec<usize> = (0..wallpaper::ALL.len()).map(|i| app::control(main, "BUTTON", wallpaper::ALL[i].name, BS_OWNERDRAW | WS_TABSTOP, 0, ID_WALLPAPER + i, layout::wallpaper(i))).collect();
     let accents: Vec<usize> = (0..t::ACCENTS.len()).map(|i| app::control(main, "BUTTON", t::ACCENTS[i].0, BS_OWNERDRAW | WS_TABSTOP, 0, ID_ACCENT + i, layout::accent(i))).collect();
     let animations = app::control(main, "BUTTON", "Animate windows and the shell's panels", BS_AUTOCHECKBOX | WS_TABSTOP, 0, ID_ANIMATIONS, layout::ANIMATIONS);
-    let restore = app::control(main, "BUTTON", "Restore defaults", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_RESTORE, layout::RESTORE);
-    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || restore == 0 {
+    let modes = [
+        app::control(main, "BUTTON", "Light", BS_RADIOBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_LIGHT, layout::MODE_LIGHT),
+        app::control(main, "BUTTON", "Dark", BS_RADIOBUTTON, 0, ID_DARK, layout::MODE_DARK),
+    ];
+    let restore = app::control(main, "BUTTON", "Restore defaults", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_RESTORE, layout::RESTORE);
+    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 {
         say!("settings: cannot create its controls");
         return 1;
     }
     // SAFETY: a plain message to our own check box.
     unsafe { SendMessageW(animations, BM_SETCHECK, usize::from(choices.animations), 0) };
+    check_modes(&modes, &choices);
     let (pw, ph) = (layout::PREVIEW.0 as u32 - 8, layout::PREVIEW.1 as u32 - 8);
     let (total, _) = memory();
     // SAFETY: plain calls.
@@ -178,6 +228,7 @@ fn run() -> u32 {
         wallpapers,
         accents,
         animations,
+        modes,
         choices,
         previews: (0..wallpaper::ALL.len()).map(|i| wallpaper::draw(i, pw, ph)).collect(),
         bold: gdi::bold_font(13),
@@ -194,6 +245,16 @@ fn run() -> u32 {
     }
     say!("settings: ready");
     app::run_loop()
+}
+
+/// Checks the radio button of `c`'s mode (neither when the two modes
+/// differ).
+fn check_modes(modes: &[usize; 2], c: &Choices) {
+    let mode = c.mode();
+    for (h, light) in [(modes[0], true), (modes[1], false)] {
+        // SAFETY: a plain message to our own radio button.
+        unsafe { SendMessageW(h, BM_SETCHECK, usize::from(mode == Some(light)), 0) };
+    }
 }
 
 /// Copies `img` to `hdc` at (x, y).
@@ -215,14 +276,21 @@ impl Settings {
         d.fill([0, 0, w, h], WINDOW);
         let old = d.font(self.title);
         let m = layout::MARGIN;
-        for (y, title) in [(layout::WALLPAPER_TITLE, "Wallpaper"), (layout::ACCENT_TITLE, "Accent colour"), (layout::DISPLAY_TITLE, "Display"), (layout::SYSTEM_TITLE, "System")] {
-            d.text(title, [m, y, w - m, y + layout::TITLE_HEIGHT], TEXT, DT_LEFT);
+        for (x, y, title) in [
+            (m, layout::WALLPAPER_TITLE, "Wallpaper"),
+            (m, layout::ACCENT_TITLE, "Accent colour"),
+            (layout::MODE_X, layout::ACCENT_TITLE, "Mode"),
+            (m, layout::DISPLAY_TITLE, "Display"),
+            (m, layout::SYSTEM_TITLE, "System"),
+        ] {
+            let right = if x == m && y == layout::ACCENT_TITLE { layout::MODE_X - 12 } else { w - m };
+            d.text(title, [x, y, right, y + layout::TITLE_HEIGHT], TEXT, DT_LEFT);
         }
         d.font(gdi::gui_font());
         // The chosen accent's name, after the swatches.
         let last = layout::accent(t::ACCENTS.len() - 1);
         let name = t::ACCENTS.iter().find(|a| a.1 == self.choices.accent_rgb()).map_or("Custom", |a| a.0);
-        d.text(name, [last[2] + 16, last[1], w - m, last[3]], TEXT_DIM, DT_LEFT);
+        d.text(name, [last[2] + 16, last[1], layout::MODE_X - 12, last[3]], TEXT_DIM, DT_LEFT);
         // Display.
         let y = layout::DISPLAY_TITLE + layout::TITLE_HEIGHT;
         let (sw, sh) = self.screen;
@@ -289,8 +357,9 @@ impl Settings {
         if c == self.choices {
             return;
         }
-        self.choices = c;
-        c.apply();
+        let old = core::mem::replace(&mut self.choices, c);
+        c.apply(&old);
+        check_modes(&self.modes, &c);
         // SAFETY: plain calls.
         unsafe {
             SendMessageW(self.animations, BM_SETCHECK, usize::from(c.animations), 0);
@@ -330,6 +399,9 @@ impl Settings {
                 } else if id == ID_ANIMATIONS {
                     // SAFETY: a plain message to our own check box.
                     c.animations = unsafe { SendMessageW(self.animations, BM_GETCHECK, 0, 0) } == 1;
+                } else if id == ID_LIGHT || id == ID_DARK {
+                    c.light_apps = id == ID_LIGHT;
+                    c.light_system = id == ID_LIGHT;
                 } else if id == ID_RESTORE {
                     c = Choices::DEFAULT;
                 } else {
@@ -342,6 +414,7 @@ impl Settings {
                 let c = Choices::read();
                 if c != self.choices {
                     self.choices = c;
+                    check_modes(&self.modes, &c);
                     // SAFETY: plain calls.
                     unsafe {
                         SendMessageW(self.animations, BM_SETCHECK, usize::from(c.animations), 0);

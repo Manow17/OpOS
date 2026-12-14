@@ -959,7 +959,7 @@ fn shell(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         }
         abi::SH_GET_COMPOSE => u64::from(WM.lock().window(h)?.compose),
         abi::SH_DESKTOP => {
-            let ds = abi::DS_ACCENT | abi::DS_NO_ANIMATIONS;
+            let ds = abi::DS_ALL;
             match b {
                 0 => u64::from(crate::gui::paint::desktop()),
                 1 if a as u32 & !ds == 0 && a >> 32 == 0 => u64::from(crate::gui::paint::set_desktop(a as u32)),

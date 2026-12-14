@@ -32,11 +32,13 @@
 //!
 //! The desktop's settings (the wallpaper, the accent colour, whether
 //! windows animate) are in the registry (`theme::SETTINGS_KEY`, which
-//! Settings writes). The shell reads them when it starts and again when
-//! WM_SETTINGCHANGE comes (Settings broadcasts it): it draws the
-//! wallpaper and its accents with them, and gives the accent and the
-//! animations to the kernel (NtUserShell `SH_DESKTOP`) for the compositor
-//! and user32's controls.
+//! Settings writes), and so are the light and dark modes, where Windows
+//! keeps them (`theme::PERSONALIZE_KEY`: `AppsUseLightTheme`,
+//! `SystemUsesLightTheme`). The shell reads them when it starts and again
+//! when WM_SETTINGCHANGE comes (Settings broadcasts it): it draws the
+//! wallpaper and its accents with them, its own windows in the system's
+//! mode, and gives the accent, the animations and the modes to the kernel
+//! (NtUserShell `SH_DESKTOP`) for the compositor and user32's controls.
 //!
 //! Ctrl+Alt+End ends the shell (and with it `opcomp desktop`).
 //!
@@ -166,10 +168,6 @@ const L_HEIGHT: i32 = L_LIST + L_ROW * L_ROWS as i32 + 10;
 const TOAST_GAP: i32 = 10;
 const MAX_TOASTS: usize = 3;
 const NOTE_HEIGHT: i32 = 68;
-/// Secondary text on glass, and the glass's rim.
-const DIM: u32 = 0xFFB4_BCCB;
-const RIM: u32 = 0x30FF_FFFF;
-const WHITE: u32 = 0xFFF0_F3F8;
 
 #[repr(C)]
 struct WindowPos {
@@ -259,7 +257,8 @@ struct Look {
 }
 
 impl Look {
-    /// The settings in the registry (the defaults for those missing).
+    /// The settings in the registry (the defaults for those missing):
+    /// OpOS's own, and the light and dark modes where Windows keeps them.
     fn read() -> Look {
         let k = Key::open(HKEY_CURRENT_USER, t::SETTINGS_KEY);
         let get = |name: &str| k.as_ref().and_then(|k| k.dword(name));
@@ -268,7 +267,13 @@ impl Look {
         if get(t::ANIMATIONS_VALUE) == Some(0) {
             ds |= ua::DS_NO_ANIMATIONS;
         }
+        ds |= read_modes();
         Look { wallpaper: wallpaper.min(opos_gfx::wallpaper::ALL.len() - 1), ds }
+    }
+
+    /// The shell's colours (`SystemUsesLightTheme`).
+    fn colors(&self) -> &'static t::Palette {
+        ua::system_palette(self.ds)
     }
 
     /// The accent colour, opaque (0xFFRRGGBB).
@@ -280,6 +285,34 @@ impl Look {
     fn publish(&self) {
         if let Err(s) = shell(ua::SH_DESKTOP, 0, self.ds as usize, 1) {
             say!("opshell: SH_DESKTOP failed: {:#010x}", s as u32);
+        }
+    }
+}
+
+/// The light and dark modes as the registry keeps them, as desktop
+/// settings (`DS_LIGHT_APPS`, `DS_LIGHT_SYSTEM`; missing values are dark,
+/// OpOS's default).
+pub fn read_modes() -> u32 {
+    let k = Key::open(HKEY_CURRENT_USER, t::PERSONALIZE_KEY);
+    let light = |name: &str| k.as_ref().and_then(|k| k.dword(name)).is_some_and(|v| v != 0);
+    let mut ds = 0;
+    if light(t::APPS_LIGHT_VALUE) {
+        ds |= ua::DS_LIGHT_APPS;
+    }
+    if light(t::SYSTEM_LIGHT_VALUE) {
+        ds |= ua::DS_LIGHT_SYSTEM;
+    }
+    ds
+}
+
+/// Writes the modes the registry lacks as dark (0), OpOS's default, so
+/// that programs that read them, as Windows programs do to follow the
+/// system, find what is shown (a missing value means light on Windows).
+fn keep_modes() {
+    let Some(k) = Key::create(HKEY_CURRENT_USER, t::PERSONALIZE_KEY) else { return };
+    for name in [t::APPS_LIGHT_VALUE, t::SYSTEM_LIGHT_VALUE] {
+        if k.dword(name).is_none() && !k.set_dword(name, 0) {
+            say!("opshell: cannot write {name}");
         }
     }
 }
@@ -474,28 +507,29 @@ impl Shell {
         let r = self.dock_rect;
         let (w, h) = (r.width(), r.height());
         let mut img = Image::new(w.max(1) as u32, h.max(1) as u32, 0);
-        paint::clear(&mut img, t::DOCK_TINT);
-        self.painter.rim(&mut img, Rect::new(0, 0, w, h), t::DOCK_RADIUS, RIM);
+        let p = self.look.colors();
+        paint::clear(&mut img, p.dock_tint);
+        self.painter.rim(&mut img, Rect::new(0, 0, w, h), t::DOCK_RADIUS, p.rim);
         for &x in &self.seps {
-            paint::fill(&mut img, Rect::new(x, t::DOCK_PAD + 8, 1, t::DOCK_ICON - 16), 0x30FF_FFFF);
+            paint::fill(&mut img, Rect::new(x, t::DOCK_PAD + 8, 1, t::DOCK_ICON - 16), p.separator);
         }
         let items = self.items.clone();
         for (it, rc) in items {
             if self.pressed == Some(it) {
-                self.painter.round(&mut img, rc.inflate(4), 12, 0x14FF_FFFF);
+                self.painter.round(&mut img, rc.inflate(4), 12, p.item_pressed);
             } else if self.hover == Some(it) {
-                self.painter.round(&mut img, rc.inflate(4), 12, t::ITEM_HOVER);
+                self.painter.round(&mut img, rc.inflate(4), 12, p.item_hover);
             }
             match it {
                 Item::Launcher => {
-                    self.painter.round(&mut img, rc, 10, 0x2EFF_FFFF);
-                    self.painter.rim(&mut img, rc, 10, 0x30FF_FFFF);
-                    paint::grid_glyph(&mut img, rc.x0 + 10, rc.y0 + 10, 20, 0xFFE6_E9F0);
+                    self.painter.round(&mut img, rc, 10, p.button);
+                    self.painter.rim(&mut img, rc, 10, p.button_rim);
+                    paint::grid_glyph(&mut img, rc.x0 + 10, rc.y0 + 10, 20, p.button_glyph);
                 }
                 Item::Bell => {
-                    self.painter.round(&mut img, rc, 10, 0x2EFF_FFFF);
-                    self.painter.rim(&mut img, rc, 10, 0x30FF_FFFF);
-                    paint::bell_glyph(&mut img, rc.x0 + 9, rc.y0 + 9, 22, 0xFFE6_E9F0);
+                    self.painter.round(&mut img, rc, 10, p.button);
+                    self.painter.rim(&mut img, rc, 10, p.button_rim);
+                    paint::bell_glyph(&mut img, rc.x0 + 9, rc.y0 + 9, 22, p.button_glyph);
                     if self.unread {
                         self.painter.round(&mut img, Rect::new(rc.x1 - 12, rc.y0 + 3, 9, 9), 5, self.look.accent());
                     }
@@ -515,7 +549,7 @@ impl Shell {
                 // SAFETY: a plain call.
                 let active = ws.contains(&self.active) && unsafe { IsIconic(self.active) } == 0;
                 let pw = if active { 16 } else { 6 };
-                let color = if active { self.look.accent() } else { 0xB0FF_FFFF };
+                let color = if active { self.look.accent() } else { p.running };
                 self.painter.round(&mut img, Rect::new(rc.x0 + (rc.width() - pw) / 2, rc.y1 + 3, pw, 4), 2, color);
             }
         }
@@ -752,50 +786,51 @@ impl Shell {
     fn draw_launcher(&mut self) -> Image {
         let (w, h) = (t::LAUNCHER_WIDTH, L_HEIGHT);
         let mut img = Image::new(w as u32, h as u32, 0);
-        paint::clear(&mut img, t::PANEL_TINT);
+        let p = self.look.colors();
+        paint::clear(&mut img, p.panel_tint);
         let all = Rect::new(0, 0, w, h);
-        self.painter.rim(&mut img, all, t::PANEL_RADIUS, RIM);
+        self.painter.rim(&mut img, all, t::PANEL_RADIUS, p.rim);
         // The search field: a magnifier, what was typed and the caret.
         let field = Rect::new(L_MARGIN, L_MARGIN, w - 2 * L_MARGIN, L_SEARCH);
-        self.painter.round(&mut img, field, 10, 0x16FF_FFFF);
-        self.painter.rim(&mut img, field, 10, 0x28FF_FFFF);
-        paint::magnifier_glyph(&mut img, field.x0 + 13, field.y0 + 12, 20, DIM);
+        self.painter.round(&mut img, field, 10, p.field);
+        self.painter.rim(&mut img, field, 10, p.field_rim);
+        paint::magnifier_glyph(&mut img, field.x0 + 13, field.y0 + 12, 20, p.shell_dim);
         let tx = field.x0 + 44;
         let base = field.y0 + 29;
         let clip = Rect::from_edges(tx, field.y0, field.x1 - 12, field.y1);
         if self.query.is_empty() {
-            self.painter.text(&mut img, "Type to search programs", tx, base, t::SEARCH_PPEM, false, 0xFF7F_8899, clip);
+            self.painter.text(&mut img, "Type to search programs", tx, base, t::SEARCH_PPEM, false, p.placeholder, clip);
             paint::fill(&mut img, Rect::new(tx - 1, field.y0 + 11, 2, 22), self.look.accent());
         } else {
             let q = self.query.clone();
-            let end = self.painter.text(&mut img, &q, tx, base, t::SEARCH_PPEM, false, WHITE, clip);
+            let end = self.painter.text(&mut img, &q, tx, base, t::SEARCH_PPEM, false, p.shell_text, clip);
             paint::fill(&mut img, Rect::new(end.min(clip.x1) + 1, field.y0 + 11, 2, 22), self.look.accent());
         }
         // The list.
         if self.matches.is_empty() {
             let msg = if self.programs.is_empty() { "No programs are registered" } else { "No programs match" };
             let mw = self.painter.width(msg, t::SHELL_PPEM, false);
-            self.painter.text(&mut img, msg, (w - mw) / 2, L_LIST + 46, t::SHELL_PPEM, false, DIM, all);
+            self.painter.text(&mut img, msg, (w - mw) / 2, L_LIST + 46, t::SHELL_PPEM, false, p.shell_dim, all);
         }
         let rows: Vec<usize> = self.matches.iter().copied().skip(self.first).take(L_ROWS).collect();
         for (k, i) in rows.into_iter().enumerate() {
             let r = Rect::new(8, L_LIST + k as i32 * L_ROW, w - 16, L_ROW);
             if self.first + k == self.selected {
-                self.painter.round(&mut img, r, 8, (self.look.accent() & 0xFF_FFFF) | (t::ITEM_SELECTED & 0xFF00_0000));
+                self.painter.round(&mut img, r, 8, (self.look.accent() & 0xFF_FFFF) | (p.item_selected_alpha << 24));
             }
-            let p = self.programs[i].clone();
-            paint::tile(&mut self.painter, &mut img, Rect::new(r.x0 + 10, r.y0 + 6, 28, 28), &p.name);
+            let prog = self.programs[i].clone();
+            paint::tile(&mut self.painter, &mut img, Rect::new(r.x0 + 10, r.y0 + 6, 28, 28), &prog.name);
             let hint = if !self.windows_of(Item::Program(i)).is_empty() {
                 "Running"
-            } else if p.pinned {
+            } else if prog.pinned {
                 "Pinned"
             } else {
                 ""
             };
             let hw = self.painter.width(hint, t::SHELL_PPEM, false);
-            self.painter.text(&mut img, hint, r.x1 - 14 - hw, r.y0 + 25, t::SHELL_PPEM, false, DIM, r);
+            self.painter.text(&mut img, hint, r.x1 - 14 - hw, r.y0 + 25, t::SHELL_PPEM, false, p.shell_dim, r);
             let name_clip = Rect::from_edges(r.x0, r.y0, r.x1 - 24 - hw, r.y1);
-            self.painter.text(&mut img, &p.name, r.x0 + 50, r.y0 + 26, t::SHELL_TITLE_PPEM, false, WHITE, name_clip);
+            self.painter.text(&mut img, &prog.name, r.x0 + 50, r.y0 + 26, t::SHELL_TITLE_PPEM, false, p.shell_text, name_clip);
         }
         img
     }
@@ -863,15 +898,16 @@ impl Shell {
         let (title, body) = (toast.title.clone(), toast.body.clone());
         let (w, hh) = t::TOAST_SIZE;
         let mut img = Image::new(w as u32, hh as u32, 0);
-        paint::clear(&mut img, t::PANEL_TINT);
+        let p = self.look.colors();
+        paint::clear(&mut img, p.panel_tint);
         let all = Rect::new(0, 0, w, hh);
-        self.painter.rim(&mut img, all, t::PANEL_RADIUS, RIM);
+        self.painter.rim(&mut img, all, t::PANEL_RADIUS, p.rim);
         let icon = Rect::new(16, 18, 32, 32);
         self.painter.round(&mut img, icon, 8, self.look.accent());
         paint::bell_glyph(&mut img, icon.x0 + 6, icon.y0 + 6, 20, 0xFFFF_FFFF);
         let clip = Rect::from_edges(60, 0, w - 16, hh);
-        self.painter.text(&mut img, &title, 60, 37, t::SHELL_TITLE_PPEM, true, WHITE, clip);
-        self.painter.text(&mut img, &body, 60, 59, t::SHELL_PPEM, false, DIM, clip);
+        self.painter.text(&mut img, &title, 60, 37, t::SHELL_TITLE_PPEM, true, p.shell_text, clip);
+        self.painter.text(&mut img, &body, 60, 59, t::SHELL_PPEM, false, p.shell_dim, clip);
         Some(img)
     }
 
@@ -902,21 +938,22 @@ impl Shell {
         let r = self.panel_rect();
         let (w, h) = (r.width(), r.height());
         let mut img = Image::new(w.max(1) as u32, h.max(1) as u32, 0);
-        paint::clear(&mut img, t::PANEL_TINT);
+        let p = self.look.colors();
+        paint::clear(&mut img, p.panel_tint);
         let all = Rect::new(0, 0, w, h);
-        self.painter.rim(&mut img, all, t::PANEL_RADIUS, RIM);
-        self.painter.text(&mut img, "Notifications", 20, 38, t::SHELL_TITLE_PPEM + 1, true, WHITE, all);
+        self.painter.rim(&mut img, all, t::PANEL_RADIUS, p.rim);
+        self.painter.text(&mut img, "Notifications", 20, 38, t::SHELL_TITLE_PPEM + 1, true, p.shell_text, all);
         self.clear_rect = Rect::EMPTY;
         if self.notes.is_empty() {
             let msg = "No notifications";
             let mw = self.painter.width(msg, t::SHELL_PPEM, false);
-            self.painter.text(&mut img, msg, (w - mw) / 2, h / 2, t::SHELL_PPEM, false, DIM, all);
+            self.painter.text(&mut img, msg, (w - mw) / 2, h / 2, t::SHELL_PPEM, false, p.shell_dim, all);
             return img;
         }
         let cw = self.painter.width("Clear", t::SHELL_PPEM, false);
         self.clear_rect = Rect::new(w - 20 - cw - 8, 20, cw + 16, 26);
-        self.painter.round(&mut img, self.clear_rect, 6, 0x1CFF_FFFF);
-        self.painter.text(&mut img, "Clear", w - 20 - cw, 38, t::SHELL_PPEM, false, WHITE, all);
+        self.painter.round(&mut img, self.clear_rect, 6, p.clear);
+        self.painter.text(&mut img, "Clear", w - 20 - cw, 38, t::SHELL_PPEM, false, p.shell_text, all);
         let mut y = 60;
         let notes: Vec<(String, String)> = self.notes.iter().rev().cloned().collect();
         for (title, body) in notes {
@@ -924,10 +961,10 @@ impl Shell {
                 break;
             }
             let card = Rect::new(12, y, w - 24, NOTE_HEIGHT);
-            self.painter.round(&mut img, card, 10, 0x14FF_FFFF);
+            self.painter.round(&mut img, card, 10, p.card);
             let clip = Rect::from_edges(card.x0 + 12, card.y0, card.x1 - 12, card.y1);
-            self.painter.text(&mut img, &title, card.x0 + 14, card.y0 + 28, t::SHELL_TITLE_PPEM, true, WHITE, clip);
-            self.painter.text(&mut img, &body, card.x0 + 14, card.y0 + 50, t::SHELL_PPEM, false, DIM, clip);
+            self.painter.text(&mut img, &title, card.x0 + 14, card.y0 + 28, t::SHELL_TITLE_PPEM, true, p.shell_text, clip);
+            self.painter.text(&mut img, &body, card.x0 + 14, card.y0 + 50, t::SHELL_PPEM, false, p.shell_dim, clip);
             y += NOTE_HEIGHT + 8;
         }
         img
@@ -973,7 +1010,7 @@ impl Shell {
             invalidate(self.main);
         }
         if look.ds != self.look.ds {
-            for h in [self.dock, self.launcher, self.panel] {
+            for h in [self.dock, self.launcher, self.panel].into_iter().chain(self.toasts.iter().map(|t| t.hwnd)) {
                 invalidate(h);
             }
         }
@@ -1164,6 +1201,7 @@ pub fn run() -> u32 {
         RegisterShellHookWindow(main);
         RegisterWindowMessageW(wide("SHELLHOOK").as_ptr())
     };
+    keep_modes();
     let look = Look::read();
     look.publish();
     let t0 = now_us();

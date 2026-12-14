@@ -152,3 +152,177 @@ pub const POP_SCALE: u32 = 63_570;
 /// many frames.
 pub const PREVIEW_TINT: u32 = 0x404C_8DFF;
 pub const PREVIEW_FRAMES: u32 = 8;
+
+/// Where Windows keeps the light and dark modes, under HKEY_CURRENT_USER,
+/// and so OpOS too (REG_DWORD each, 1 light, 0 dark, as on Windows):
+/// [`APPS_LIGHT_VALUE`] for programs' windows (the compositor's frames
+/// and captions, user32's theme-coloured parts, OpOS's own apps) and
+/// [`SYSTEM_LIGHT_VALUE`] for the shell (the dock, the launcher, toasts
+/// and the notification panel). Settings writes both; the shell reads
+/// them when it starts and on WM_SETTINGCHANGE and gives them to the
+/// kernel with the other desktop settings (`user::DS_LIGHT_APPS`,
+/// `user::DS_LIGHT_SYSTEM`). Missing, OpOS is dark (its own default;
+/// Windows's is light).
+pub const PERSONALIZE_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+pub const APPS_LIGHT_VALUE: &str = "AppsUseLightTheme";
+pub const SYSTEM_LIGHT_VALUE: &str = "SystemUsesLightTheme";
+/// The string WM_SETTINGCHANGE's lParam points at when the mode changes
+/// (Windows's).
+pub const COLOR_SET_CHANGE: &str = "ImmersiveColorSet";
+
+/// The colours of one mode (straight `0xAARRGGBB`): the window frames'
+/// (the compositor's), the shell's panels', and the surfaces of OpOS's
+/// own apps that are not Windows's system colours (the Image Viewer's).
+/// [`DARK`] is the theme's constants above; [`LIGHT`] the light mode's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Palette {
+    pub caption_active: u32,
+    pub caption_inactive: u32,
+    pub frame_active: u32,
+    pub frame_inactive: u32,
+    pub border_active: u32,
+    pub border_inactive: u32,
+    pub text_active: u32,
+    pub text_inactive: u32,
+    pub glyph_active: u32,
+    pub glyph_inactive: u32,
+    pub button_hover: u32,
+    pub button_pressed: u32,
+    /// The face of the window drawn as the system menu's icon.
+    pub icon_face: u32,
+    /// Shadows: as [`SHADOW_ACTIVE`] and [`SHADOW_INACTIVE`].
+    pub shadow_active: (u32, i32, u8),
+    pub shadow_inactive: (u32, i32, u8),
+    /// The shell: glass tints of the dock and of the other panels, their
+    /// rim, the dock's separators.
+    pub dock_tint: u32,
+    pub panel_tint: u32,
+    pub rim: u32,
+    pub separator: u32,
+    /// An item under the cursor, held down, and the selected one (its
+    /// alpha over the accent).
+    pub item_hover: u32,
+    pub item_pressed: u32,
+    pub item_selected_alpha: u32,
+    /// The dock's own buttons (the launcher's, the bell): their face,
+    /// rim and glyph.
+    pub button: u32,
+    pub button_rim: u32,
+    pub button_glyph: u32,
+    /// The mark under a running program's icon when it is not the
+    /// foreground one (that one's is the accent).
+    pub running: u32,
+    /// The launcher's search field and its empty text.
+    pub field: u32,
+    pub field_rim: u32,
+    pub placeholder: u32,
+    /// Text on the shell's glass, and secondary text.
+    pub shell_text: u32,
+    pub shell_dim: u32,
+    /// A notification's card in the panel, and the panel's Clear.
+    pub card: u32,
+    pub clear: u32,
+    /// The Image Viewer: its background, bar, text and the bar's line.
+    pub surface: u32,
+    pub surface_raised: u32,
+    pub surface_text: u32,
+    pub surface_text_dim: u32,
+    pub surface_line: u32,
+    /// The checkerboard behind transparent pictures.
+    pub check_light: u32,
+    pub check_dark: u32,
+}
+
+/// The dark mode: OpOS's own default.
+pub const DARK: Palette = Palette {
+    caption_active: CAPTION_ACTIVE,
+    caption_inactive: CAPTION_INACTIVE,
+    frame_active: FRAME_ACTIVE,
+    frame_inactive: FRAME_INACTIVE,
+    border_active: BORDER_ACTIVE,
+    border_inactive: BORDER_INACTIVE,
+    text_active: TEXT_ACTIVE,
+    text_inactive: TEXT_INACTIVE,
+    glyph_active: GLYPH_ACTIVE,
+    glyph_inactive: GLYPH_INACTIVE,
+    button_hover: BUTTON_HOVER,
+    button_pressed: BUTTON_PRESSED,
+    icon_face: SURFACE_RAISED,
+    shadow_active: SHADOW_ACTIVE,
+    shadow_inactive: SHADOW_INACTIVE,
+    dock_tint: DOCK_TINT,
+    panel_tint: PANEL_TINT,
+    rim: 0x30FF_FFFF,
+    separator: 0x30FF_FFFF,
+    item_hover: ITEM_HOVER,
+    item_pressed: 0x14FF_FFFF,
+    item_selected_alpha: ITEM_SELECTED >> 24,
+    button: 0x2EFF_FFFF,
+    button_rim: 0x30FF_FFFF,
+    button_glyph: 0xFFE6_E9F0,
+    running: 0xB0FF_FFFF,
+    field: 0x16FF_FFFF,
+    field_rim: 0x28FF_FFFF,
+    placeholder: 0xFF7F_8899,
+    shell_text: 0xFFF0_F3F8,
+    shell_dim: 0xFFB4_BCCB,
+    card: 0x14FF_FFFF,
+    clear: 0x1CFF_FFFF,
+    surface: SURFACE,
+    surface_raised: SURFACE_RAISED,
+    surface_text: SURFACE_TEXT,
+    surface_text_dim: SURFACE_TEXT_DIM,
+    surface_line: 0xFF34_3D4D,
+    check_light: 0xFF3A_404C,
+    check_dark: 0xFF30_353F,
+};
+
+/// The light mode: frosted light glass, dark text and glyphs, rims and
+/// hover fills of black at low alpha, softer shadows.
+pub const LIGHT: Palette = Palette {
+    caption_active: 0xE4F3_F5F8,
+    caption_inactive: 0xCCF8_F9FB,
+    frame_active: 0xF0F3_F5F8,
+    frame_inactive: 0xF0F8_F9FB,
+    border_active: 0x3800_0000,
+    border_inactive: 0x2400_0000,
+    text_active: 0xFF1B_1F26,
+    text_inactive: 0xFF8A_909A,
+    glyph_active: 0xFF1B_1F26,
+    glyph_inactive: 0xFF8C_929E,
+    button_hover: 0x1400_0000,
+    button_pressed: 0x0C00_0000,
+    icon_face: 0xFFFF_FFFF,
+    shadow_active: (7, 6, 88),
+    shadow_inactive: (5, 3, 52),
+    dock_tint: 0xC8F3_F5F8,
+    panel_tint: 0xE4F3_F5F8,
+    rim: 0x2800_0000,
+    separator: 0x2400_0000,
+    item_hover: 0x1400_0000,
+    item_pressed: 0x0C00_0000,
+    item_selected_alpha: 0x38,
+    button: 0x9CFF_FFFF,
+    button_rim: 0x1C00_0000,
+    button_glyph: 0xFF2A_303A,
+    running: 0x9040_4650,
+    field: 0xB4FF_FFFF,
+    field_rim: 0x2200_0000,
+    placeholder: 0xFF7A_828E,
+    shell_text: 0xFF1B_1F26,
+    shell_dim: 0xFF5F_6875,
+    card: 0x9CFF_FFFF,
+    clear: 0x1200_0000,
+    surface: 0xFFF3_F4F7,
+    surface_raised: 0xFFFB_FBFC,
+    surface_text: 0xFF1B_1F26,
+    surface_text_dim: 0xFF5F_6875,
+    surface_line: 0xFFD8_DCE2,
+    check_light: 0xFFFF_FFFF,
+    check_dark: 0xFFE3_E6EB,
+};
+
+/// The palette of the light (true) or dark mode.
+pub const fn palette(light: bool) -> &'static Palette {
+    if light { &LIGHT } else { &DARK }
+}

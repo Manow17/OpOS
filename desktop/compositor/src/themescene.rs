@@ -10,6 +10,9 @@
 //!
 //! * `theme`: both windows once they have opened (the open animation is
 //!   timed);
+//! * `theme-light`, `theme-light-hover`: the same in the light mode
+//!   (`opshell mode light`, as the programs run), the cursor away and then
+//!   over Front's close button; then the dark mode again;
 //! * `theme-hover`: the cursor over Front's close button, which lights up
 //!   (the compositor's own hover);
 //! * `theme-pressed`: the left button held on Front's maximize button,
@@ -37,6 +40,7 @@ use alloc::vec::Vec;
 use opos_gfx::{Content, Image, Rect, Scene};
 use opos_winabi::frame::WS_MAXIMIZE;
 use opos_winabi::gui::{self as abi, CursorInfo};
+use opos_winabi::user as ua;
 
 const FRONT: &str = "Front";
 const BACK: &str = "Back";
@@ -218,6 +222,28 @@ impl Run<'_> {
         self.until("the left button did not change", |s| s.c.buttons == want);
     }
 
+    /// Puts programs and the shell in the light or the dark mode as a
+    /// user could from a command line (`opshell mode`: the registry, the
+    /// kernel's desktop settings, WM_SETTINGCHANGE "ImmersiveColorSet" to
+    /// every top-level window): frames until it has ended and the
+    /// compositor has the mode, then until the scene is quiet.
+    pub fn mode(&mut self, light: bool) {
+        let modes = ua::DS_LIGHT_APPS | ua::DS_LIGHT_SYSTEM;
+        let want = if light { modes } else { 0 };
+        let p = sys::spawn(if light { "opshell mode light" } else { "opshell mode dark" });
+        if p == 0 {
+            self.fail("cannot start opshell mode");
+            return;
+        }
+        self.until("opshell mode did not end", |_| sys::exit_code(p).is_some());
+        if sys::exit_code(p) != Some(0) {
+            self.fail("opshell mode failed");
+        }
+        sys::close(p);
+        self.until("the compositor did not get the mode", |s| s.win.desktop() & modes == want);
+        self.settle();
+    }
+
     /// Clicks caption button `code` of window `title`.
     pub fn click(&mut self, title: &str, code: u8) {
         let Some((x, y)) = self.win.button_center(title, code) else {
@@ -315,6 +341,17 @@ pub fn theme_scene(d: &mut Display, program: &str) -> u32 {
         r.fail("the program's two windows are not both shown");
     }
     shot("theme");
+
+    // The light mode, switched while the program runs.
+    r.mode(true);
+    shot("theme-light");
+    if let Some((x, y)) = r.win.button_center(FRONT, HTCLOSE) {
+        r.move_to(x, y);
+    }
+    r.until("the close button did not light up", |s| s.win.look_of(FRONT) == Some((HTCLOSE, 0)));
+    r.settle();
+    shot("theme-light-hover");
+    r.mode(false);
 
     // Hover: Front's close button lights up.
     if let Some((x, y)) = r.win.button_center(FRONT, HTCLOSE) {

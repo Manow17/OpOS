@@ -6,7 +6,12 @@
 //!   it, as do the GUI tests' shell scenes);
 //! * `opshell notify TITLE [BODY]`: asks the running shell for a toast
 //!   (WM_COPYDATA to its main window; quote words with spaces);
-//! * `opshell exit`: tells the running shell to end.
+//! * `opshell exit`: tells the running shell to end;
+//! * `opshell mode light|dark`: puts programs and the shell in the light
+//!   or the dark mode, as Settings does: the registry's
+//!   `AppsUseLightTheme` and `SystemUsesLightTheme`, the kernel's desktop
+//!   settings, and WM_SETTINGCHANGE ("ImmersiveColorSet") to every
+//!   top-level window (no shell need run).
 
 #![no_std]
 #![no_main]
@@ -72,6 +77,37 @@ fn running_shell() -> Option<usize> {
     (h != 0).then_some(h)
 }
 
+/// `opshell mode light|dark`.
+fn mode(args: &[String]) -> u32 {
+    use opos_winabi::theme as t;
+    use opos_winabi::user as ua;
+    let light = match args.first().map(String::as_str) {
+        Some("light") => true,
+        Some("dark") => false,
+        _ => {
+            say!("usage: opshell mode light|dark");
+            return 1;
+        }
+    };
+    let ok = sys::Key::create(sys::HKEY_CURRENT_USER, t::PERSONALIZE_KEY).is_some_and(|k| k.set_dword(t::APPS_LIGHT_VALUE, u32::from(light)) && k.set_dword(t::SYSTEM_LIGHT_VALUE, u32::from(light)));
+    if !ok {
+        say!("opshell: cannot write HKEY_CURRENT_USER\\{}", t::PERSONALIZE_KEY);
+        return 1;
+    }
+    let modes = ua::DS_LIGHT_APPS | ua::DS_LIGHT_SYSTEM;
+    let ds = sys::shell(ua::SH_DESKTOP, 0, 0, 0).map_or(0, |v| v as u32) & !modes;
+    if let Err(s) = sys::shell(ua::SH_DESKTOP, 0, (ds | if light { modes } else { 0 }) as usize, 1) {
+        say!("opshell: SH_DESKTOP failed: {:#010x}", s as u32);
+        return 1;
+    }
+    let what = sys::wide(t::COLOR_SET_CHANGE);
+    // SAFETY: a terminated string living through the call
+    // (HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG).
+    unsafe { sys::SendMessageTimeoutW(0xFFFF, 0x001A, 0, what.as_ptr() as isize, 2, 1000, core::ptr::null_mut()) };
+    say!("opshell: the {} mode", if light { "light" } else { "dark" });
+    0
+}
+
 fn notify(args: &[String]) -> u32 {
     let Some(title) = args.first() else {
         say!("usage: opshell notify TITLE [BODY]");
@@ -96,6 +132,7 @@ pub extern "system" fn start() -> ! {
     let code = match args.first().map(String::as_str) {
         None => shell::run(),
         Some("notify") => notify(&args[1..]),
+        Some("mode") => mode(&args[1..]),
         Some("exit") => match running_shell() {
             Some(h) => {
                 // SAFETY: a plain call (WM_CLOSE).
@@ -105,7 +142,7 @@ pub extern "system" fn start() -> ! {
             None => 1,
         },
         Some(other) => {
-            say!("opshell: unknown command {other:?} (opshell, opshell notify TITLE [BODY], opshell exit)");
+            say!("opshell: unknown command {other:?} (opshell, opshell notify TITLE [BODY], opshell exit, opshell mode light|dark)");
             1
         }
     };

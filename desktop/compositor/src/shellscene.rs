@@ -32,8 +32,15 @@
 //! * the window's minimize button sends it into its dock icon (timed:
 //!   `minimize-dock`; `shell-minimized`), and a click on the icon brings
 //!   it back (timed: `restore-dock`; `shell-restored`);
+//! * the light mode (`opshell mode light`, while the shell and the window
+//!   run): the window's frame and the dock light (`shell-light`), the
+//!   launcher with "snap" typed (`shell-light-launcher`) and a toast
+//!   (`shell-light-toast`);
 //! * Alt+F4 closes the window and `opshell exit` ends the shell, which
-//!   gives the work area back.
+//!   gives the work area back; with the kernel's settings cleared, a new
+//!   shell must find the light mode in the registry
+//!   (`shell-light-restarted`: the wallpaper and the dock); `opshell mode
+//!   dark` and `opshell exit` end the scene.
 //!
 //! Every rectangle a snap must give is checked against
 //! `opos_winabi::snap` with the work area the dock leaves. gdi32 reports
@@ -45,13 +52,14 @@ use crate::display::Display;
 use crate::pointer::Pointer;
 use crate::scenes::shot;
 use crate::theme::HTMINBUTTON;
-use crate::themescene::{MAX_FRAMES, Run};
+use crate::themescene::Run;
 use crate::windows::Windows;
 use crate::{say, sys};
 use opos_gfx::{Rect, Scene};
 use opos_winabi::frame::WS_MAXIMIZE;
 use opos_winabi::snap::{self, Zone};
 use opos_winabi::theme as t;
+use opos_winabi::user as ua;
 
 const WINDOW: &str = "Snap Test";
 const WS_MINIMIZE: u32 = 0x2000_0000;
@@ -271,30 +279,52 @@ pub fn shell_scene(d: &mut Display, program: &str) -> u32 {
     r.settle_painted();
     shot("shell-restored");
 
+    // The light mode while the shell and the window run: the dock, the
+    // window's frame, the launcher, a toast.
+    r.move_to(420, 300);
+    r.mode(true);
+    shot("shell-light");
+    r.keys("key:meta_l", 2);
+    r.until("the launcher did not open in the light mode", |s| s.win.shown("Launcher"));
+    r.settle();
+    r.keys("type:snap", 8);
+    r.until("the launcher did not take what was typed", |s| s.win.title_of("Launcher").as_deref() == Some("Launcher - snap"));
+    r.settle();
+    shot("shell-light-launcher");
+    r.keys("key:esc", 2);
+    r.until("the launcher did not close", |s| !s.win.shown("Launcher"));
+    r.settle();
+    let notify = sys::spawn("opshell notify \"Backup complete\" \"2,418 files were copied to the USB drive.\"");
+    r.until("no toast in the light mode", |s| s.win.shown("Notification"));
+    r.settle();
+    shot("shell-light-toast");
+    if notify != 0 {
+        sys::close(notify);
+    }
+    r.until("the toast did not go", |s| !s.win.shown("Notification"));
+    r.settle();
+
     // The end: the window closes, the shell ends.
     r.keys("key:alt:down key:f4 key:alt:up", 4);
     r.until("Alt+F4 did not close the window", |s| s.win.style_of(WINDOW).is_none());
-    let exit = sys::spawn("opshell exit");
-    let mut code = None;
-    for _ in 0..MAX_FRAMES {
-        r.frame();
-        code = sys::exit_code(shell);
-        if code.is_some() && r.win.count() == 0 && !r.win.animating() {
-            break;
-        }
+    r.end_shell(shell);
+
+    // The mode is kept: with the kernel's settings cleared, a new shell
+    // finds it in the registry (AppsUseLightTheme, SystemUsesLightTheme).
+    if !sys::set_desktop_settings(0) {
+        r.fail("cannot clear the desktop's settings");
     }
-    if exit != 0 {
-        sys::close(exit);
+    r.frame();
+    let shell = r.start_shell();
+    if shell == 0 {
+        return r.failures;
     }
-    sys::close(shell);
-    match code {
-        Some(0) => {}
-        Some(c) => r.fail(&alloc::format!("opshell exited with {c:#x}")),
-        None => r.fail("the shell did not end"),
-    }
-    if r.win.count() != 0 {
-        r.fail("windows are left after the shell ended");
-    }
+    let modes = ua::DS_LIGHT_APPS | ua::DS_LIGHT_SYSTEM;
+    r.until("the new shell did not give the kernel the mode kept in the registry", |s| s.win.desktop() & modes == modes);
+    r.settle();
+    shot("shell-light-restarted");
+    r.mode(false);
+    r.end_shell(shell);
     r.win.clear(&mut r.s);
     r.failures
 }

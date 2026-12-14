@@ -230,6 +230,7 @@ pub const WS_VISIBLE: u32 = 0x1000_0000;
 pub const WS_VSCROLL: u32 = 0x0020_0000;
 pub const WS_BORDER: u32 = 0x0080_0000;
 pub const WS_TABSTOP: u32 = 0x0001_0000;
+pub const WS_GROUP: u32 = 0x0002_0000;
 pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_EX_CLIENTEDGE: u32 = 0x200;
@@ -248,6 +249,7 @@ pub const SRCCOPY: u32 = 0x00CC_0020;
 
 pub const BS_PUSHBUTTON: u32 = 0x0;
 pub const BS_AUTOCHECKBOX: u32 = 0x3;
+pub const BS_RADIOBUTTON: u32 = 0x4;
 pub const BS_GROUPBOX: u32 = 0x7;
 pub const BS_OWNERDRAW: u32 = 0xB;
 pub const BN_CLICKED: u32 = 0;

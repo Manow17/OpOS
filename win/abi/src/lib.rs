@@ -643,9 +643,27 @@ pub mod user {
     /// Desktop settings: windows and the shell's panels appear, close,
     /// minimize and restore at once, without animations.
     pub const DS_NO_ANIMATIONS: u32 = 1 << 24;
+    /// Desktop settings: programs' windows are in the light mode
+    /// (`AppsUseLightTheme`): the compositor's frames and captions,
+    /// user32's theme-coloured parts, OpOS's own apps.
+    pub const DS_LIGHT_APPS: u32 = 1 << 25;
+    /// Desktop settings: the shell is in the light mode
+    /// (`SystemUsesLightTheme`): the dock, the launcher, toasts, the
+    /// notification panel.
+    pub const DS_LIGHT_SYSTEM: u32 = 1 << 26;
+    /// Every desktop setting there is (SH_DESKTOP refuses others).
+    pub const DS_ALL: u32 = DS_ACCENT | DS_NO_ANIMATIONS | DS_LIGHT_APPS | DS_LIGHT_SYSTEM;
     /// The accent colour (0xRRGGBB) of desktop settings `ds`.
     pub const fn accent_of(ds: u32) -> u32 {
         if ds & DS_ACCENT == 0 { crate::theme::ACCENT & 0xFF_FFFF } else { ds & DS_ACCENT }
+    }
+    /// The palette of programs' windows under desktop settings `ds`.
+    pub const fn apps_palette(ds: u32) -> &'static crate::theme::Palette {
+        crate::theme::palette(ds & DS_LIGHT_APPS != 0)
+    }
+    /// The palette of the shell under desktop settings `ds`.
+    pub const fn system_palette(ds: u32) -> &'static crate::theme::Palette {
+        crate::theme::palette(ds & DS_LIGHT_SYSTEM != 0)
     }
 
     /// CLIPBOARD: OpenClipboard(`a` = hwnd, 0 for none): the calling

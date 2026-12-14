@@ -1,8 +1,9 @@
 //! viewer.exe: the Image Viewer.
 //!
 //! `viewer [FILE]` shows a BMP, PNG or JPEG file, decoded by OpOS's own
-//! decoders (`opos-image`), on a dark background; transparent parts show
-//! a checkerboard.
+//! decoders (`opos-image`), on a dark background (a light one in the
+//! light mode: `AppsUseLightTheme`, read again on WM_SETTINGCHANGE);
+//! transparent parts show a checkerboard.
 //!
 //! * **Zoom.** Fit to window (F, the default for each image) shows an
 //!   image that fits at 100 % and shrinks a larger one to fit, never
@@ -77,12 +78,6 @@ const ID_ACTUAL: u16 = 21;
 const ID_CLOSE: u16 = 30;
 
 // Colours (0xRRGGBB).
-const BACKGROUND: u32 = t::SURFACE & 0xFF_FFFF;
-const BAR_COLOUR: u32 = t::SURFACE_RAISED & 0xFF_FFFF;
-const TEXT: u32 = t::SURFACE_TEXT & 0xFF_FFFF;
-const TEXT_DIM: u32 = t::SURFACE_TEXT_DIM & 0xFF_FFFF;
-const CHECK_LIGHT: u32 = 0xFF3A_404C;
-const CHECK_DARK: u32 = 0xFF30_353F;
 const CHECK: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,6 +120,8 @@ struct Viewer {
     /// The Open dialog to show once the handler is done.
     ask_open: bool,
     big: usize,
+    /// The colours of the apps' mode (light or dark).
+    colors: &'static t::Palette,
 }
 
 static STATE: State<Viewer> = State::new();
@@ -193,6 +190,7 @@ fn run() -> u32 {
         pending: None,
         ask_open: false,
         big: gdi::font(17, 400),
+        colors: opos_winabi::user::apps_palette(desktop_settings()),
     });
     if let Some(p) = paths::first_argument(&arguments()) {
         let full = paths::normalize(&p, None).unwrap_or(p);
@@ -401,7 +399,8 @@ impl Viewer {
             self.canvas = Canvas::new(cw as u32, ch as u32);
         }
         let Some(mut canvas) = self.canvas.take() else { return };
-        canvas.img.fill_rect(Rect::new(0, 0, cw, ch), opaque(BACKGROUND));
+        let p = self.colors;
+        canvas.img.fill_rect(Rect::new(0, 0, cw, ch), opaque(p.surface & 0xFF_FFFF));
         let mut message: Option<(String, String)> = None;
         if let Some(img) = &self.image {
             let (dw, dh, pixels): (u32, u32, &[u32]) = match self.zoom {
@@ -422,7 +421,7 @@ impl Viewer {
             let place = |d: u32, c: i32, s: i32| if (d as i32) <= c { (c - d as i32) / 2 } else { -s };
             let (x, y) = (place(dw, cw, self.scroll.0), place(dh, ch, self.scroll.1));
             if img.alpha {
-                scale::checker(&mut canvas.img.pixels, cw as u32, ch as u32, [x, y, x + dw as i32, y + dh as i32], CHECK, CHECK_LIGHT, CHECK_DARK);
+                scale::checker(&mut canvas.img.pixels, cw as u32, ch as u32, [x, y, x + dw as i32, y + dh as i32], CHECK, p.check_light, p.check_dark);
             }
             scale::draw_over(&mut canvas.img.pixels, cw as u32, ch as u32, pixels, dw, dh, x, y);
         } else if let Some(why) = &self.error {
@@ -436,9 +435,9 @@ impl Viewer {
             let d = canvas.dc();
             let old = d.font(self.big);
             let mid = ch / 2;
-            d.text(&line1, [0, mid - 28, cw, mid], TEXT, DT_CENTER);
+            d.text(&line1, [0, mid - 28, cw, mid], p.surface_text & 0xFF_FFFF, DT_CENTER);
             d.font(gdi::gui_font());
-            d.text(&line2, [0, mid + 2, cw, mid + 24], TEXT_DIM, DT_CENTER);
+            d.text(&line2, [0, mid + 2, cw, mid + 24], p.surface_text_dim & 0xFF_FFFF, DT_CENTER);
             d.font(old);
         }
         self.canvas = Some(canvas);
@@ -453,8 +452,9 @@ impl Viewer {
         let Some(off) = Offscreen::new(dc.0, r) else { return };
         let d = off.dc;
         let local = [0, 0, w, BAR];
-        d.fill(local, BAR_COLOUR);
-        d.hline(0, w, 0, 0x343D4D);
+        let p = self.colors;
+        d.fill(local, p.surface_raised & 0xFF_FFFF);
+        d.hline(0, w, 0, p.surface_line & 0xFF_FFFF);
         let old = d.font(gdi::gui_font());
         let left = match &self.image {
             Some(img) => {
@@ -470,9 +470,9 @@ impl Viewer {
             None if self.error.is_some() => String::from("Cannot show this file"),
             None => String::new(),
         };
-        d.text(&left, [12, 0, w - 120, BAR], TEXT, DT_LEFT);
+        d.text(&left, [12, 0, w - 120, BAR], p.surface_text & 0xFF_FFFF, DT_LEFT);
         if self.path.is_some() {
-            d.text(&format!("{} of {}", self.place.0 + 1, self.place.1), [w - 160, 0, w - 12, BAR], TEXT_DIM, DT_RIGHT);
+            d.text(&format!("{} of {}", self.place.0 + 1, self.place.1), [w - 160, 0, w - 12, BAR], p.surface_text_dim & 0xFF_FFFF, DT_RIGHT);
         }
         d.font(old);
     }
@@ -567,6 +567,17 @@ impl Viewer {
                 }
             }
             WM_COMMAND => self.command(loword(wp) as u16),
+            WM_SETTINGCHANGE => {
+                // The light or dark mode may have changed.
+                let colors = opos_winabi::user::apps_palette(desktop_settings());
+                if colors != self.colors {
+                    self.colors = colors;
+                    self.compose();
+                    // SAFETY: a plain call.
+                    unsafe { InvalidateRect(self.main, core::ptr::null(), 0) };
+                }
+                return None;
+            }
             WM_SETFOCUS => {
                 // SAFETY: a plain call.
                 unsafe { SetFocus(self.view) };
