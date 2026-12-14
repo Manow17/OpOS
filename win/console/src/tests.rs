@@ -75,6 +75,22 @@ fn tabs_and_backspaces_at_the_edges() {
 }
 
 #[test]
+fn tabs_in_the_widest_buffer() {
+    // Windows takes a width of 32766 but not 32767 (error 87), and a TAB
+    // at column 32760 of the widest buffer goes to the next line.
+    let mut s = Screen::new(80, 25, (80, 25), 7).unwrap();
+    s.set_size(i16::MAX - 1, 100).unwrap();
+    s.set_cursor(32760, 0).unwrap();
+    put(&mut s, "\tA");
+    assert_eq!(s.cursor(), (1, 1));
+    s.mode |= mode::VT;
+    s.set_cursor(32760, 3).unwrap();
+    put(&mut s, "\t");
+    assert_eq!(s.cursor(), (32765, 3));
+    assert_eq!(s.set_size(i16::MAX, 100), Err(Error::InvalidParameter));
+}
+
+#[test]
 fn full_lines() {
     let mut s = screen();
     rep(&mut s, '=', W as usize);

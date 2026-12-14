@@ -181,7 +181,7 @@ impl Screen {
             }
             0x09 => {
                 self.pending_wrap = false;
-                self.cursor.0 = ((self.cursor.0 / 8 + 1) * 8).min(self.width - 1);
+                self.cursor.0 = ((i32::from(self.cursor.0) / 8 + 1) * 8).min(i32::from(self.width) - 1) as i16;
             }
             0x0A..=0x0C => {
                 if self.mode & mode::NO_AUTO_RETURN == 0 {

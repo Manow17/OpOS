@@ -428,9 +428,10 @@ impl Screen {
                     }
                     0x09 => {
                         let (x, y) = self.cursor;
-                        let target = (x / 8 + 1) * 8;
-                        self.blank(y, x, target.min(self.width) - 1, self.attr);
-                        if target >= self.width {
+                        // (In i32: the stop after column 32760 is 32768.)
+                        let target = (i32::from(x) / 8 + 1) * 8;
+                        self.blank(y, x, target.min(i32::from(self.width)) as i16 - 1, self.attr);
+                        if target >= i32::from(self.width) {
                             if wrap {
                                 self.cursor.0 = 0;
                                 self.newline_legacy();
@@ -438,7 +439,7 @@ impl Screen {
                                 self.cursor.0 = self.width - 1;
                             }
                         } else {
-                            self.cursor.0 = target;
+                            self.cursor.0 = target as i16;
                         }
                     }
                     0x0A => {
@@ -684,8 +685,9 @@ impl Screen {
     /// left if it would stick out; the text keeps its place (Windows
     /// re-wraps lines to a new width; OpOS does not), the cursor is
     /// brought into the buffer.
+    /// Windows refuses a width of 32767 (error 87) and takes 32766.
     pub fn set_size(&mut self, w: i16, h: i16) -> Result<(), Error> {
-        if w <= 0 || h <= 0 || w < self.window.width() || h < self.window.height() {
+        if w <= 0 || h <= 0 || w == i16::MAX || w < self.window.width() || h < self.window.height() {
             return Err(Error::InvalidParameter);
         }
         self.resize(w, h)
