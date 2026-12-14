@@ -90,7 +90,9 @@ pub fn sample_at(i: i32, src: i32, dst: i32) -> (i32, i32, u32) {
 
 impl Layer {
     fn shows(&self) -> bool {
-        self.visible && self.opacity > 0 && !self.screen_rect().is_empty()
+        // (An image with no pixels shows nothing, scaled or not.)
+        let empty = matches!(&self.content, Content::Image(i) if i.width == 0 || i.height == 0);
+        self.visible && self.opacity > 0 && !empty && !self.screen_rect().is_empty()
     }
 
     /// Where the layer is drawn: its rectangle, or its destination.
@@ -1239,6 +1241,26 @@ mod tests {
         s.remove(mid);
         s.compose(&mut Target::new(W, H, W as usize, &mut buf));
         assert!(buf == reference(&s), "with the layer between gone");
+    }
+
+    /// An image with no pixels (a window sized to 0 wide or high) shows
+    /// nothing, also scaled and behind glass (it made the scaled row code
+    /// index an empty image: the compositor panicked when such a window
+    /// was minimized).
+    #[test]
+    fn an_empty_image_shows_nothing_even_scaled() {
+        for (iw, ih) in [(60u32, 0u32), (0, 40), (0, 0)] {
+            let mut s = Scene::new(W, H, 0xFF20_3040);
+            let id = s.add(Rect::new(10, 10, iw as i32, ih as i32), Content::Image(Image::new(iw, ih, 0)), 255, 4);
+            s.set_glass(id, Rect::new(0, 0, 20, 20));
+            let mut buf = vec![0u32; (W * H) as usize];
+            for dest in [None, Some(Rect::new(20, 20, 50, 30)), Some(Rect::new(0, 0, 1, 1))] {
+                s.set_dest(id, dest);
+                s.damage_all();
+                s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+                assert!(buf.iter().all(|&p| p == 0xFF20_3040), "{iw}x{ih} image, dest {dest:?}");
+            }
+        }
     }
 }
 
