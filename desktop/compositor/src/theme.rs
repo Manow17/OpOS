@@ -55,8 +55,15 @@ pub struct Geometry {
     pub style: u32,
 }
 
+/// How far past the screen a window's body image goes: its rounded
+/// corners and frame stay out of sight while the image stays the size of
+/// the screen, however large the window (a popup may be 65535 pixels a
+/// side on Windows: 16 GiB as an image).
+const OFF_SCREEN: i32 = 256;
+
 impl Geometry {
-    pub fn of(e: &SceneWindow) -> Geometry {
+    /// The geometry of `e` shown on `screen`.
+    pub fn of(e: &SceneWindow, screen: Rect) -> Geometry {
         let legacy = e.flags & SCENE_LEGACY != 0;
         let (style, ex) = (e.style, e.ex_style);
         let (b, top) = frame::size(style, ex, legacy);
@@ -69,7 +76,8 @@ impl Geometry {
         } else {
             let inv = frame::invisible(style, ex, legacy);
             Rect::from_edges(w.x0 + inv, w.y0, w.x1 - inv, w.y1 - inv)
-        };
+        }
+        .intersect(&screen.inflate(OFF_SCREEN));
         // Inside the frame, and the client area wherever WM_NCCALCSIZE put
         // it.
         let framed_in = Rect::from_edges(w.x0 + b, w.y0 + top, w.x1 - b, w.y1 - b);

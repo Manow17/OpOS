@@ -578,7 +578,7 @@ impl Windows {
         for e in list {
             let dock = self.dock_of(e);
             let drawn = e.flags & abi::SCENE_DRAWN != 0;
-            let geo = Geometry::of(e);
+            let geo = Geometry::of(e, screen);
             let Some(i) = self.wins.iter().position(|w| w.hwnd == e.hwnd) else {
                 if !drawn || geo.minimized {
                     continue;
