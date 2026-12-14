@@ -31,7 +31,8 @@ use crate::ntstatus::*;
 use crate::sched::WaitQueue;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::SpinLock;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use opos_gdi::region::Op;
 use opos_gdi::{Rect as GRect, Rgn};
 use opos_winabi::gui::{SCENE_ACTIVE, SCENE_DAMAGE, SCENE_DRAWN, SCENE_LEGACY, SceneWindow};
@@ -59,8 +60,46 @@ pub struct Surface {
 
 impl Drop for Surface {
     fn drop(&mut self) {
-        if let Some(p) = crate::proc::find(self.pid) {
-            for b in self.retired.iter().copied().chain((self.base != 0).then_some(self.base)) {
+        for b in self.retired.iter().copied().chain((self.base != 0).then_some(self.base)) {
+            retire(self.pid, b);
+        }
+    }
+}
+
+/// Views of surfaces to unmap (process, base). Unmapping a view sends a
+/// TLB shootdown, which other processors answer only with interrupts on:
+/// one spinning for the window manager's lock (interrupts off) would never
+/// answer a shootdown sent by the processor holding it. Surfaces go while
+/// that lock is held, so their views wait here for [`unmap_retired`].
+static TO_UNMAP: SpinLock<Vec<(u64, u64)>> = SpinLock::new(Vec::new());
+static UNMAP_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn retire(pid: u64, base: u64) {
+    let mut l = TO_UNMAP.lock();
+    // (Out of memory: the view stays mapped until the process ends.)
+    if l.try_reserve(1).is_ok() {
+        l.push((pid, base));
+        UNMAP_PENDING.store(true, Ordering::Release);
+    }
+}
+
+/// Unmaps the views of surfaces that went. Called with no spinlock held:
+/// after each GUI system call, and as a thread's windows go.
+pub fn unmap_retired() {
+    if !UNMAP_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    loop {
+        let batch = {
+            let mut l = TO_UNMAP.lock();
+            UNMAP_PENDING.store(false, Ordering::Release);
+            core::mem::take(&mut *l)
+        };
+        if batch.is_empty() {
+            return;
+        }
+        for (pid, b) in batch {
+            if let Some(p) = crate::proc::find(pid) {
                 drop(p.aspace.unmap_view(b));
             }
         }
@@ -486,10 +525,7 @@ fn new_surface(pid: u64, w: i32, h: i32, old: Option<alloc::boxed::Box<Surface>>
             o.base = 0;
         }
         while retired.len() > 2 {
-            let b = retired.remove(0);
-            if let Some(p) = crate::proc::find(pid) {
-                drop(p.aspace.unmap_view(b));
-            }
+            retire(pid, retired.remove(0));
         }
     }
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) as u32;

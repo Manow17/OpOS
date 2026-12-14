@@ -18,6 +18,16 @@ const NO_SUCH_DEVICE: NtStatus = 0xC000_000Eu32 as NtStatus;
 
 #[inline(never)]
 pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let r = call(number, f, p);
+    // Window surfaces that went under the window manager's lock (only
+    // these calls free or replace surfaces; a thread's windows going
+    // empties the list too). Here, not after every system call: the
+    // check alone added 25-30 ns to a round trip under TCG.
+    crate::gui::paint::unmap_retired();
+    r
+}
+
+fn call(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
     match number {
         abi::OP_OPEN_DISPLAY => open_display(f, p),
         abi::OP_QUERY_DISPLAY => query_display(f, p),

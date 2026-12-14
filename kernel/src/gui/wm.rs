@@ -1159,6 +1159,7 @@ pub fn thread_ending(tid: u64) {
     for (q, h) in &gone {
         queue::forget_window(q, *h);
     }
+    super::paint::unmap_retired();
 }
 
 /// Called as process `pid` ends: its classes go.
