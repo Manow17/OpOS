@@ -237,3 +237,24 @@ fn limits() {
     assert_eq!(r, Err(Error::Corrupt("not enough image data")));
     assert!(peak < 1 << 16, "{peak}");
 }
+
+/// Limits raised to their largest: the PNG size sums overflowed (a panic
+/// with overflow checks). Found by fuzzing.
+#[test]
+fn the_largest_limits_never_panic() {
+    let x = crate::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX };
+    for il in [0u8, 1] {
+        let ihdr = [0x7F, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 16, 6, 0, 0, il];
+        let chunks: [(&[u8], &[u8]); 3] = [(b"IHDR", &ihdr), (b"IDAT", &[0x78, 1, 3, 0, 0, 0, 0, 1]), (b"IEND", &[])];
+        let mut f = crate::png::SIGNATURE.to_vec();
+        for (kind, data) in chunks {
+            f.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let at = f.len();
+            f.extend_from_slice(kind);
+            f.extend_from_slice(data);
+            let c = crate::crc::crc32(&f[at..]);
+            f.extend_from_slice(&c.to_be_bytes());
+        }
+        assert!(std::panic::catch_unwind(|| crate::decode_with(&f, &x)).is_ok_and(|r| r.is_err()));
+    }
+}

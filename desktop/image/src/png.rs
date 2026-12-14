@@ -227,7 +227,11 @@ pub fn decode(d: &[u8], limits: &Limits) -> Result<Image, Error> {
 
     // Inflate the rows of every pass at once.
     let passes = passes(&h);
-    let raw_len: usize = passes.iter().map(|p| p.5 * (1 + h.row_bytes(p.4))).sum();
+    // (Checked: with limits raised far enough the sizes overflow.)
+    let raw_len = passes
+        .iter()
+        .try_fold(0usize, |n, p| h.row_bytes(p.4).checked_add(1).and_then(|r| p.5.checked_mul(r)).and_then(|r| n.checked_add(r)))
+        .ok_or(Error::TooLarge)?;
     // DEFLATE cannot expand by more than 1032 times (258 bytes in 2 bits):
     // refuse before allocating for data that cannot be there.
     if idat.len().saturating_mul(1032).saturating_add(64) < raw_len {
