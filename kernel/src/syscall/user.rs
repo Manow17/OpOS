@@ -344,6 +344,9 @@ fn query_window(f: &InterruptFrame) -> SysResult {
     Ok(SUCCESS)
 }
 
+/// A dialog's procedure among its window bytes (64-bit).
+const DWLP_DLGPROC: i32 = 8;
+
 fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, index, value, flags, out) = (arg(f, 0)?, arg(f, 1)? as i32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
     let (set, size, ansi) = long_flags(flags)?;
@@ -352,6 +355,12 @@ fn window_long(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         let w = m.window(h)?;
         let same = w.pid == p.pid;
         let child = w.style & (wm::WS_CHILD | wm::WS_POPUP) == wm::WS_CHILD;
+        // A dialog's procedure (DWLP_DLGPROC) is neither read nor set from
+        // another process (measured: 0 with ERROR_ACCESS_DENIED both ways;
+        // its DWLP_USER may be).
+        if index == DWLP_DLGPROC && !same && m.class(w.class).name.iter().copied().eq("#32770".encode_utf16()) {
+            return Err(werr(wm::ERROR_ACCESS_DENIED));
+        }
         if index == abi::INDEX_FLAGS {
             let w = m.window_mut(h)?;
             let old = w.flags;
@@ -1396,6 +1405,16 @@ fn sync_only(msg: u32) -> bool {
     marshal_of(msg) != Marshal::None || msg == WM_CREATE || msg == WM_NCCREATE
 }
 
+/// Whether message `msg` may go to another process: not WM_CREATE and
+/// WM_NCCREATE, whose CREATESTRUCT (and the strings it points to) is not
+/// copied, nor a WM_GETTEXT whose buffer is larger than a reply may be.
+fn travels(m: Marshal, msg: u32, wp: u64, ansi: bool) -> bool {
+    match m {
+        Marshal::GetText => wp.checked_add(1).and_then(|n| n.checked_mul(if ansi { 1 } else { 2 })).is_some_and(|n| n <= MAX_REPLY as u64),
+        _ => msg != WM_CREATE && msg != WM_NCCREATE,
+    }
+}
+
 const ERROR_MESSAGE_SYNC_ONLY: u32 = 1159;
 const ERROR_TIMEOUT: u32 = 1460;
 
@@ -1575,6 +1594,13 @@ fn send_message(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             let notify = c.flags & (abi::SEND_NOTIFY | abi::SEND_CALLBACK) != 0;
             if notify && sync_only(c.message) {
                 return Err(werr(ERROR_MESSAGE_SYNC_ONLY));
+            }
+            if tpid != p.pid && !travels(m, c.message, c.wparam, ansi) {
+                // A pointer that would mean nothing in the receiver, or a
+                // buffer larger than a message carries back: the send
+                // fails (Windows: 0, the last error 0) and the receiver
+                // never sees it.
+                return Err(werr(0));
             }
             let data = if tpid != p.pid && m != Marshal::None { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
             let is_hung = (c.flags & (abi::SEND_ABORT_IF_HUNG | abi::SEND_NO_TIMEOUT_IF_NOT_HUNG) != 0) && queue::hung(&tq);

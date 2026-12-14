@@ -4,7 +4,13 @@
    points at data (WM_SETTEXT, WM_GETTEXT in both character sets,
    WM_COPYDATA, WM_GETMINMAXINFO written back), a send the child answers by
    sending back to the parent, posted messages both ways, and what one
-   process may not do to another's window. */
+   process may not do to another's window. It also sends what the child
+   must survive: WM_GETTEXT with a buffer size too large to copy, and
+   WM_CREATE and WM_NCCREATE whose lParam points nowhere (Windows answers
+   each with a failed send, error 0, and the child carries on); and it
+   dispatches a posted WM_TIMER whose lParam is no timer's procedure, which
+   Windows does not call. The child's dialog: its DWLP_DLGPROC can be
+   neither read nor set from here, its DWLP_USER can. */
 // libs: user32
 #include <windows.h>
 #include <stdio.h>
@@ -56,6 +62,11 @@ static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcA(h, m, wp, lp);
 }
 
+static INT_PTR CALLBACK child_dlg(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    return m == WM_INITDIALOG;
+}
+
 static int child(void)
 {
     WNDCLASSA c = {0};
@@ -65,6 +76,17 @@ static int child(void)
     HWND h = CreateWindowExA(0, "MpChild", "mp child", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
     if (!h)
         return 1;
+    struct {
+        DLGTEMPLATE t;
+        WORD menu, cls, title[10];
+    } tpl;
+    memset(&tpl, 0, sizeof tpl);
+    tpl.t.style = WS_POPUP;
+    tpl.t.cx = 20;
+    tpl.t.cy = 10;
+    memcpy(tpl.title, L"mp dialog", 10 * sizeof(WORD));
+    if (!CreateDialogIndirectParamW(NULL, &tpl.t, NULL, child_dlg, 0))
+        return 2;
     MSG m;
     while (GetMessageA(&m, NULL, 0, 0) > 0)
         DispatchMessageA(&m);
@@ -72,6 +94,32 @@ static int child(void)
 }
 
 /* ----------------------------------------------------------- parent */
+
+static int fake_calls;
+
+static VOID CALLBACK fake_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    fake_calls++;
+}
+
+/* A send whose data cannot travel: the result, what came back, and whether
+   the child still answers. */
+static void hostile(const char *what, HWND h, UINT msg, WPARAM wp, LPARAM lp, int wide)
+{
+    DWORD_PTR res = 12345;
+    LRESULT r;
+    DWORD e;
+    SetLastError(0);
+    if (wide)
+        r = SendMessageTimeoutW(h, msg, wp, lp, SMTO_ABORTIFHUNG, 5000, &res);
+    else
+        r = SendMessageTimeoutA(h, msg, wp, lp, SMTO_ABORTIFHUNG, 5000, &res);
+    e = GetLastError();
+    printf("%s: %lld, result %llu (error %lu)\n", what, (long long)r, (unsigned long long)res, e);
+    res = 0;
+    r = SendMessageTimeoutA(h, WM_USER + 1, 4, 0, SMTO_ABORTIFHUNG, 5000, &res);
+    printf("  the child still answers: %lld %llu\n", (long long)r, (unsigned long long)res);
+}
 
 static LRESULT CALLBACK parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -174,6 +222,35 @@ int main(int argc, char **argv)
     check("SendMessageTimeout", SendMessageTimeoutA(h, WM_USER + 1, 5, 0, SMTO_ABORTIFHUNG, 5000, &res));
     printf("  result %llu\n", (unsigned long long)res);
 
+    printf("-- sends the child must survive\n");
+    {
+        WCHAR *big = (WCHAR *)VirtualAlloc(NULL, 1 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        hostile("WM_GETTEXT (W, 1 << 63)", h, WM_GETTEXT, (WPARAM)1 << 63, (LPARAM)big, 1);
+        printf("  first unit %04x\n", big[0]);
+        hostile("WM_GETTEXT (A, -1)", h, WM_GETTEXT, (WPARAM)-1, (LPARAM)big, 0);
+        hostile("WM_GETTEXT (W, 0x40000000)", h, WM_GETTEXT, 0x40000000, (LPARAM)big, 1);
+        printf("  first unit %04x\n", big[0]);
+        hostile("WM_NCCREATE, lParam 0x10", h, WM_NCCREATE, 0, 0x10, 1);
+        hostile("WM_CREATE (A), lParam 0x10", h, WM_CREATE, 0, 0x10, 0);
+        VirtualFree(big, 0, MEM_RELEASE);
+    }
+
+    printf("-- a posted WM_TIMER with no timer behind it\n");
+    {
+        MSG t;
+        PostMessageA(me, WM_TIMER, 7, (LPARAM)fake_timer);
+        PostThreadMessageA(GetCurrentThreadId(), WM_TIMER, 8, (LPARAM)fake_timer);
+        while (PeekMessageA(&t, NULL, WM_TIMER, WM_TIMER, PM_REMOVE))
+            printf("  dispatched timer %llu: %lld\n", (unsigned long long)t.wParam, (long long)DispatchMessageA(&t));
+        printf("  the procedure was called %d times\n", fake_calls);
+        SetTimer(me, 3, 1000000, fake_timer);
+        KillTimer(me, 3);
+        PostMessageA(me, WM_TIMER, 3, (LPARAM)fake_timer);
+        while (PeekMessageA(&t, NULL, WM_TIMER, WM_TIMER, PM_REMOVE))
+            printf("  dispatched timer %llu after KillTimer: %lld\n", (unsigned long long)t.wParam, (long long)DispatchMessageA(&t));
+        printf("  the procedure was called %d times\n", fake_calls);
+    }
+
     printf("-- posts\n");
     SetLastError(0);
     check("PostMessage", PostMessageA(h, WM_USER + 4, 9, (LPARAM)me));
@@ -194,6 +271,26 @@ int main(int argc, char **argv)
     check("SetWindowLongPtr GWLP_USERDATA", SetWindowLongPtrA(h, GWLP_USERDATA, 5));
     SetLastError(0);
     check("GetWindowLongPtr GWLP_USERDATA", GetWindowLongPtrA(h, GWLP_USERDATA));
+
+    printf("-- the child's dialog\n");
+    {
+        HWND d = FindWindowA("#32770", "mp dialog");
+        LONG_PTR r;
+        DWORD e;
+        printf("  found: %d\n", d != NULL);
+        SetLastError(0);
+        r = GetWindowLongPtrA(d, DWLP_DLGPROC);
+        e = GetLastError();
+        printf("  get DWLP_DLGPROC: nonzero %d (error %lu)\n", r != 0, e);
+        SetLastError(0);
+        r = SetWindowLongPtrA(d, DWLP_DLGPROC, (LONG_PTR)parent_proc);
+        e = GetLastError();
+        printf("  set DWLP_DLGPROC: nonzero %d (error %lu)\n", r != 0, e);
+        SetLastError(0);
+        r = SetWindowLongPtrA(d, DWLP_USER, 0x5678);
+        e = GetLastError();
+        printf("  set DWLP_USER: %lld (error %lu), now %llx\n", (long long)r, e, (unsigned long long)GetWindowLongPtrA(d, DWLP_USER));
+    }
 
     printf("-- closing\n");
     SetLastError(0);

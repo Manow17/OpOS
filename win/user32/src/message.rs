@@ -168,14 +168,20 @@ unsafe fn incoming(c: &abi::MsgCall) {
         let cs = if ansi { 1 } else { 2 };
         match msg {
             WM_SETTEXT => call(if len == 0 { 0 } else { buf as isize }),
-            WM_GETTEXT => {
-                let mut tmp = vec![0u8; (wp + 1) * cs];
-                let r = call(tmp.as_mut_ptr() as isize);
-                let n = ((r.max(0) as usize) + 1).min(wp);
-                tmp.truncate(n * cs);
-                reply = tmp;
-                r
-            }
+            WM_GETTEXT => match procs::text_room(wp, cs) {
+                // The sender's wParam, whatever it is: a buffer larger than
+                // a message can carry back is answered with 0, as Windows
+                // does (it once wrapped to a few bytes the text overran).
+                Some(room) => {
+                    let mut tmp = vec![0u8; room];
+                    let r = call(tmp.as_mut_ptr() as isize);
+                    let n = ((r.max(0) as usize) + 1).min(wp);
+                    tmp.truncate(n * cs);
+                    reply = tmp;
+                    r
+                }
+                None => 0,
+            },
             WM_COPYDATA => {
                 if len >= 24 {
                     // SAFETY: our copy: COPYDATASTRUCT, then the data.
@@ -519,7 +525,13 @@ unsafe fn dispatch(m: *const Msg, ansi: bool) -> isize {
     // SAFETY: the caller's MSG.
     let m = unsafe { m.read() };
     if m.message == WM_TIMER && m.lparam != 0 {
-        // SAFETY: the timer procedure SetTimer was given.
+        // Only a procedure a live SetTimer of this process was given is
+        // called (as on Windows): anyone may post a WM_TIMER, with any
+        // lParam.
+        if !timer_proc_live(m.lparam as usize) {
+            return 0;
+        }
+        // SAFETY: a timer procedure SetTimer was given.
         return unsafe { core::mem::transmute::<isize, TimerProc>(m.lparam)(m.hwnd, m.message, m.wparam, GetTickCount()) };
     }
     if m.hwnd == 0 {
@@ -595,6 +607,20 @@ pub extern "system" fn GetMessageExtraInfo() -> isize {
 
 // ----------------------------------------------------------- timers ----
 
+/// The timers of this process that have a procedure: (window, id,
+/// procedure). DispatchMessage calls a WM_TIMER's lParam only if it is
+/// one of these procedures.
+static TIMER_PROCS: Lock<Vec<(usize, usize, usize)>> = Lock::new(Vec::new());
+
+fn timer_proc_live(p: usize) -> bool {
+    TIMER_PROCS.with(|t| t.iter().any(|e| e.2 == p))
+}
+
+/// Forgets the timers of a window that is gone.
+pub fn forget_timers(hwnd: usize) {
+    TIMER_PROCS.with(|t| t.retain(|e| e.0 != hwnd));
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn SetTimer(hwnd: usize, id: usize, elapse: u32, proc_: usize) -> usize {
     let mut out = 0u64;
@@ -603,6 +629,14 @@ pub extern "system" fn SetTimer(hwnd: usize, id: usize, elapse: u32, proc_: usiz
     if check(s).is_err() {
         return 0;
     }
+    // A thread timer's id is the one returned; a window's is its own.
+    let tid = if hwnd == 0 { out as usize } else { id };
+    TIMER_PROCS.with(|t| {
+        t.retain(|e| (e.0, e.1) != (hwnd, tid));
+        if proc_ != 0 {
+            t.push((hwnd, tid, proc_));
+        }
+    });
     out as usize
 }
 
@@ -613,6 +647,9 @@ pub extern "system" fn KillTimer(hwnd: usize, id: usize) -> i32 {
     let s = unsafe { NtUserTimer(abi::TIMER_KILL as usize, hwnd, id, 0, 0, &mut out as *mut u64 as usize) };
     if check(s).is_err() {
         return 0;
+    }
+    if out != 0 {
+        TIMER_PROCS.with(|t| t.retain(|e| (e.0, e.1) != (hwnd, id)));
     }
     out as i32
 }

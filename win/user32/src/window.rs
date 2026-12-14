@@ -598,6 +598,7 @@ pub fn destroy(hwnd: usize) -> i32 {
         crate::paint::forget_window(h);
         crate::minmax::forget(h);
         crate::dialog::forget(h);
+        message::forget_timers(h);
     }
     // SAFETY: plain values.
     unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0) };

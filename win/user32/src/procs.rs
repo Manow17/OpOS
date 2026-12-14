@@ -22,6 +22,13 @@ pub const WM_SETTEXT: u32 = 0x000C;
 pub const WM_GETTEXT: u32 = 0x000D;
 pub const WM_GETTEXTLENGTH: u32 = 0x000E;
 pub const WM_NCCREATE: u32 = 0x0081;
+/// The bytes a copy of a WM_GETTEXT buffer of `wp` characters of `cs`
+/// bytes takes (with a terminator), if no larger than what a message can
+/// carry between processes (16 MiB); None for a larger one.
+pub fn text_room(wp: usize, cs: usize) -> Option<usize> {
+    wp.checked_add(1)?.checked_mul(cs).filter(|&n| n <= 16 << 20)
+}
+
 const WM_CHAR: u32 = 0x0102;
 const WM_DEADCHAR: u32 = 0x0103;
 const WM_SYSCHAR: u32 = 0x0106;
@@ -106,6 +113,11 @@ pub unsafe fn call(proc: usize, proc_unicode: bool, hwnd: usize, msg: u32, wp: u
             WM_GETTEXT => {
                 if wp == 0 || lp == 0 {
                     return f(hwnd, msg, wp, lp);
+                }
+                // A buffer too large to make a copy of is refused (as on
+                // Windows: 0).
+                if text_room(wp, 2).is_none() {
+                    return 0;
                 }
                 if msg_unicode {
                     // A Unicode caller, an ANSI procedure: it is given room
