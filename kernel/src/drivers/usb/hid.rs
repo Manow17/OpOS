@@ -272,7 +272,7 @@ impl Field {
     /// The field's value in `report` (without the report ID byte).
     pub fn get(&self, report: &[u8]) -> Option<i32> {
         let size = u32::from(self.size);
-        if size == 0 || size > 32 || (self.offset + size).div_ceil(8) as usize > report.len() {
+        if size == 0 || size > 32 || (u64::from(self.offset) + u64::from(size)).div_ceil(8) > report.len() as u64 {
             return None;
         }
         let mut v: u64 = 0;
@@ -329,6 +329,11 @@ struct Globals {
     count: u32,
     id: u8,
 }
+
+/// The longest input report looked into, in bits: an interrupt
+/// transfer's packet is at most 1024 bytes. Fields past it cannot be read,
+/// and a descriptor's Report Count (up to 2^32 - 1) is not followed past it.
+const MAX_REPORT_BITS: u32 = 1024 * 8;
 
 /// Finds the pointer fields of a report descriptor: the first report
 /// with X and Y in an application collection of a mouse or a pointer.
@@ -387,16 +392,20 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                 let base = offsets[id];
                 if !constant && variable && app_ok && g.size > 0 {
                     for k in 0..g.count {
+                        let Some(offset) = k.checked_mul(g.size).and_then(|o| o.checked_add(base)).filter(|o| o.saturating_add(g.size) <= MAX_REPORT_BITS)
+                        else {
+                            break;
+                        };
                         let usage = if !usages.is_empty() {
                             Some(usages[(k as usize).min(usages.len() - 1)])
                         } else {
-                            usage_min.map(|m| (m + k).min(usage_max.unwrap_or(u32::MAX)))
+                            usage_min.map(|m| m.saturating_add(k).min(usage_max.unwrap_or(u32::MAX)))
                         };
                         let Some(u) = usage else { continue };
                         let page = if u > 0xFFFF { u >> 16 } else { g.page };
                         let id_ = u & 0xFFFF;
                         let field = Field {
-                            offset: base + k * g.size,
+                            offset,
                             size: g.size.min(32) as u8,
                             min: g.min,
                             max: g.max,

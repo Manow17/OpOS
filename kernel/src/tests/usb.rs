@@ -148,6 +148,27 @@ pub fn usb_hid_reports_decode() -> TestResult {
     ] {
         check!(hid::parse(d).is_none(), "{what} was taken for a pointer");
     }
+    // Fields 2^32 bits on (offsets wrapped round to the start, and reading
+    // one indexed past the report), and an item of 2^32 - 1 buttons
+    // (looked at one by one).
+    const FAR: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
+        0x75, 0x08, 0x97, 0xFF, 0xFF, 0xFF, 0x1F, 0x81, 0x01, // 2^32 - 8 bits of padding
+        0x09, 0x30, 0x09, 0x31, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, 0xC0, // relative X and Y
+    ];
+    if let Some(l) = hid::parse(FAR) {
+        let _ = hid::Pointer::new(l, 0).decode(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        return Err("fields past any report were taken".into());
+    }
+    const MANY: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x75, 0x01, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x02, //
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0,
+    ];
+    let t0 = crate::time::now_us();
+    check!(hid::parse(MANY).is_none(), "a pointer with its axes past 2^32 - 1 buttons was taken");
+    let us = crate::time::now_us() - t0;
+    check!(us < 1_000_000, "an item of 2^32 - 1 buttons took {} ms", us / 1000);
 
     // A boot keyboard: its reports become set 1 scan codes in the raw
     // input queue (and characters for the shell).
