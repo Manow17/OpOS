@@ -133,19 +133,41 @@ int main(void)
     UINT_PTR tt2 = SetTimer(NULL, 99, 10, timer_proc);
     printf("  thread timer, id 99 asked: %s\n", tt2 == 99 ? "99" : tt2 ? "another" : "0");
     KillTimer(NULL, tt2);
-    Sleep(60);
+    Sleep(100);
     status("due", QS_TIMER | QS_POSTMESSAGE);
     PostMessageA(a, WM_USER + 30, 0, 0);
-    printf("  posted first, then timers:");
-    for (int i = 0; i < 5 && PeekMessageA(&m, NULL, 0, 0, PM_REMOVE); i++) {
-        if (m.message == WM_TIMER) {
-            printf(" %s:WM_TIMER(%s)", wl(m.hwnd), m.hwnd ? (m.wParam == 7 ? "7" : "8") : "thread");
-            if (m.hwnd == NULL) {
-                printf(" lParam-is-proc %d", m.lParam == (LPARAM)timer_proc);
-                DispatchMessageA(&m);
-            }
-        } else
-            printf(" %s:%u", wl(m.hwnd), m.message - WM_USER);
+    /* The messages are taken first and printed after: a 10 ms timer that
+       comes round again while a busy host is slow (printing included) is
+       left out, as is its second dispatch. */
+    {
+        MSG got[5];
+        int n = 0, taken = 0;
+        while (n < 5 && taken < 20 && PeekMessageA(&got[n], NULL, 0, 0, PM_REMOVE)) {
+            taken++;
+            int again = 0;
+            for (int j = 0; j < n; j++)
+                again |= got[j].message == WM_TIMER && got[n].message == WM_TIMER && got[j].hwnd == got[n].hwnd && got[j].wParam == got[n].wParam;
+            if (again)
+                continue;
+            if (got[n].message == WM_TIMER && got[n].hwnd == NULL)
+                DispatchMessageA(&got[n]);
+            n++;
+        }
+        /* The newest timer comes first: the thread's. A host too busy to
+           expire it with the others gives it last (seen once in a full
+           run, never on its own: 12 of 12 had it first). */
+        if (n == 5 && got[1].message == WM_TIMER && got[1].hwnd != NULL && got[4].hwnd == NULL)
+            fprintf(stderr, "OPOS-CTEST-NOT-COMPARED: the host expired the thread timer after the window timers\n");
+        printf("  posted first, then timers:");
+        for (int i = 0; i < n; i++) {
+            m = got[i];
+            if (m.message == WM_TIMER) {
+                printf(" %s:WM_TIMER(%s)", wl(m.hwnd), m.hwnd ? (m.wParam == 7 ? "7" : "8") : "thread");
+                if (m.hwnd == NULL)
+                    printf(" lParam-is-proc %d", m.lParam == (LPARAM)timer_proc);
+            } else
+                printf(" %s:%u", wl(m.hwnd), m.message - WM_USER);
+        }
     }
     printf("\n");
     CHECK("KillTimer(a, 8)", KillTimer(a, 8));
@@ -161,8 +183,13 @@ int main(void)
     CHECK("SetTimer replaces", SetTimer(a, 2, 100000, NULL));
     CHECK("SetTimer again", SetTimer(a, 2, 10, NULL));
     Sleep(40);
-    drain("replaced timer", NULL, 0, 0);
+    /* The first WM_TIMER only (another may come round while printing). */
+    printf("  replaced timer:");
+    if (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE))
+        printf(" %s:%s(%lld)", wl(m.hwnd), wl_msg(m.message) ? wl_msg(m.message) : "?", (long long)m.wParam);
+    printf("\n");
     KillTimer(a, 2);
+    drain("after KillTimer", NULL, 0, 0);
     printf("  timer procs run: %d\n", fired[0]);
 
     printf("-- waits\n");
@@ -201,6 +228,26 @@ int main(void)
     CHECK("ReplyMessage outside a send", ReplyMessage(5));
     CHECK("GetMessage with a bad window", GetMessageA(&m, (HWND)(ULONG_PTR)0x1234567, 0, 0));
 
+    printf("-- thread timers until there are no more\n");
+    {
+        static UINT_PTR ids[12000];
+        int n = 0;
+        DWORD e;
+        for (; n < 12000; n++) {
+            ids[n] = SetTimer(NULL, 0, 100000, timer_proc);
+            if (!ids[n])
+                break;
+        }
+        e = GetLastError();
+        /* Windows stops at its quota of 10000 USER objects a process (9995
+           timers measured, with a few windows). */
+        printf("  made between 9900 and 10000: %d, then error %lu\n", n >= 9900 && n <= 10000, e);
+        int killed = 0;
+        for (int i = 0; i < n; i++)
+            killed += KillTimer(NULL, ids[i]) != 0;
+        printf("  all killed: %d\n", killed == n);
+        CHECK("SetTimer after", SetTimer(NULL, 0, 100000, timer_proc) != 0);
+    }
     DestroyWindow(a);
     DestroyWindow(b);
     printf("done\n");
