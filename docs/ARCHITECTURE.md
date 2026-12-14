@@ -1,4 +1,4 @@
-# OpOS architecture (Phase 4; Phase 5 in progress)
+# OpOS architecture (Phase 5)
 
 ## Boot flow
 
@@ -1620,7 +1620,12 @@ The kernel keeps the objects; user32 sends the messages.
   NCCALCSIZE_PARAMS, RECTs of sizing): into the receiver's buffer before
   the call, and what the receiver wrote back into the sender's memory
   after it. Such messages cannot be posted (ERROR_MESSAGE_SYNC_ONLY).
-  Within a process lParam is passed as it is.
+  Within a process lParam is passed as it is. A send whose data cannot
+  cross fails as on Windows (0, last error 0) before the receiver sees
+  it: WM_CREATE and WM_NCCREATE (their CREATESTRUCT is not copied) and a
+  WM_GETTEXT whose buffer is larger than a reply carries (16 MiB). A
+  dialog's DWLP_DLGPROC is neither read nor set from another process,
+  and only a window's own thread frees it.
 * **ANSI and Unicode.** Every procedure takes one kind; user32 converts
   text messages, CREATESTRUCT names and characters on the way, and shows
   a procedure of the other kind as a handle (0xFFFFxxxx) that
@@ -1634,8 +1639,17 @@ The kernel keeps the objects; user32 sends the messages.
   window's procedure, so a run of sends within a thread makes no system
   call; the entry is dropped whenever a thread of the process changes a
   window procedure or a window is freed.
+* **Limits, as Windows's:** windows nest 50 deep (a top-level window and
+  49 children; more is ERROR_INVALID_PARAMETER), so the walks over a
+  window's children stay shallow; an owner chain may not come back to
+  the window (error 87); a thread has at most 10000 timers
+  (ERROR_NO_MORE_USER_HANDLES, Windows's quota of USER objects).
 * Lock order: the window manager's lock, then the dispatcher lock.
-  Nothing is copied to user memory while either is held.
+  Nothing is copied to user memory while either is held, and no view is
+  unmapped: unmapping sends a TLB shootdown, which a processor spinning
+  for the lock (interrupts off) would never answer. A surface's views
+  that go under the lock wait in a list that `paint::unmap_retired`
+  empties after each GUI system call and as a thread's windows go.
 
 ### Display device and frame clock
 

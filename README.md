@@ -5,52 +5,36 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 4 (Windows base) is complete; Phase 5 (desktop)
-> has begun.**
+> **Current state: Phase 5 (desktop) is complete; Phase 6 (networking)
+> is next.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe,
 > virtio and USB disks, its own journaling file system (OpFS) and FAT, and it
 > installs itself to a disk and boots from it. It runs unmodified Windows
-> console programs built with MSVC and MinGW: its own `ntdll`, `kernel32`,
-> `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`, `vcruntime140_1`,
-> `version`, `user32` and `gdi32` load them and their DLLs, and 83 C and C++ test
-> programs, each built up to five ways,
-> print byte for byte what they print on Windows. It has a registry with
-> Windows-format hive files, synchronisation objects, threads with APCs
-> and suspension, the Windows thread pool, anonymous and named pipes,
-> overlapped I/O with completion routines and completion ports, shared
-> memory and files mapped into memory, `CreateProcess`, console input,
-> resources and version information, the C runtimes' stdio, `scanf`, C99
-> math and eleven locales, structured exception handling
-> (`__try`/`__except`/`__finally`, vectored handlers, faults such as
-> access violations) and C++ exceptions (`try`/`catch`, destructors while
-> unwinding, `std::exception_ptr`, exceptions across threads and
-> `std::async`) in MSVC `/MT` and `/MD` and MinGW `-static` programs.
-> The first pieces of the desktop are there: a user-mode software
-> compositor (`opcomp.exe`) owns the firmware framebuffer, composes layers
-> with rounded corners, translucency and damage tracking, and paces its
-> frames on a 60 Hz frame clock; the PS/2 keyboard and wheel mouse and
-> USB keyboards, mice and tablets (on an xHCI controller, also behind
-> hubs) feed a raw input queue, and the compositor's cursor follows the
-> mouse.
-> Windows and messages work as on Windows (the kernel half of the window
-> manager and `user32`): classes, windows with global HWNDs, message
-> queues, messages sent and posted between threads and processes, timers
-> and `MsgWaitForMultipleObjects`, checked against Windows by C programs
-> that print message sequences. Windows are on the screen: each top-level
-> window has a surface that `gdi32` draws into in the program's own
-> process and the compositor shows; showing, moving and activating
-> windows, update regions, WM_PAINT and window DCs follow Windows's
-> order, and lines, rectangles, polygons, regions and bitmaps of every
-> depth come out pixel for pixel as on Windows. Input reaches windows: a
-> raw input thread in the kernel routes keys and mouse messages, with hit
-> testing, capture, activation by a click, the US keyboard layout and
-> `SendInput`, and windows can be dragged and sized by their frames.
-> Screenshots taken over QEMU's QMP, with input injected the same way, are
-> compared with reference images, among them a Windows program's windows
-> and another one dragged, sized and typed into.
-> **Not yet:** text, window frames and the theme, the
-> desktop shell, networking, sound.
+> console and GUI programs built with MSVC and MinGW: its own `ntdll`,
+> `kernel32`, `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`,
+> `vcruntime140_1`, `version`, `user32`, `gdi32`, `comdlg32` and `psapi`
+> load them and their DLLs, and 124 C and C++ test programs, each built up
+> to five ways, print byte for byte what they print on Windows. It has a
+> registry with Windows-format hive files, synchronisation objects,
+> threads with APCs and suspension, the Windows thread pool, pipes,
+> overlapped I/O and completion ports, mapped files, `CreateProcess`,
+> consoles, resources, the C runtimes' stdio, `scanf`, C99 math and
+> eleven locales, structured exception handling and C++ exceptions.
+> The desktop: a user-mode compositor (`opcomp.exe`) on the firmware
+> framebuffer or virtio-gpu draws a dark glass theme with rounded
+> corners, shadows, blur and animations at 60 frames a second; a shell
+> with a centre dock, a searchable launcher, snap tiling and
+> notifications; the PS/2 and USB (xHCI) keyboard, mouse and tablet.
+> Windows, messages, painting, text, input, standard controls, menus,
+> dialogs, the clipboard and the common file dialogs work as on Windows,
+> checked against Windows by C programs and by real GUI programs
+> compared byte for byte and by screenshots. The built-in apps are a
+> Terminal with its own command shell, Notepad, a File Manager, an Image
+> Viewer (BMP, PNG and JPEG decoders of its own), a Calculator, Settings
+> and a Task Manager.
+> **Not yet:** networking, sound, GPU acceleration, real hardware (OpOS
+> has only run in QEMU).
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.

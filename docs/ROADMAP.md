@@ -158,7 +158,7 @@ change notifications; console APIs beyond the basics (cursor positioning,
 filling, scrolling, several consoles), which the Phase 5 Terminal hosts
 (done in Phase 5 piece 12).
 
-## Phase 5: desktop (in progress)
+## Phase 5: desktop (done)
 
 Compositor (software first, then GPU), window manager, dark glass theme,
 rounded corners, animations, centre dock, searchable launcher, snap tiling,
@@ -683,8 +683,37 @@ tests of Phase 4 are.
     layer's blurred backdrop is kept while nothing below it changes,
     which halves composing where a program draws under its own glass
     caption (5.6 to 3.0 ms) but cannot help the launcher's pop, whose own
-    shadow under its glass changes every frame. Still open: the review
-    of the phase.
+    shadow under its glass changes every frame.
+    *(review done)* A correctness review of the whole phase (the kernel's
+    window manager and GUI system calls, the drivers, the compositor,
+    graphics, theme, shell and font, the image decoders fuzzed with a
+    generator of our own, user32 and its controls, gdi32, comdlg32, the
+    console, the apps and the harness) found and fixed 28 faults, each
+    with a test that failed first where one could be made: among them a
+    message to another process that overran its heap, owner loops and deep
+    window trees that hung or overflowed the kernel, surfaces unmapped
+    under a spin lock (a TLB shootdown that could never be answered), a
+    USB report descriptor that panicked the interrupt path, DIB transfers
+    out of their buffers, double frees and panics in the dialogs and
+    controls, quadratic and cubic loops on a program's input, hostile
+    fonts, and colours of one kind of JPEG; the C tests that varied with
+    the host are deterministic or say when they cannot be compared. What
+    it found and left is in [STATUS.md](../STATUS.md#review-of-phase-5).
+    *Exit criteria:* GUI `.exe` files (ordinary MSVC and MinGW programs)
+    open windows and behave as on Windows, compared byte for byte and by
+    screenshots. The frame-time tests reach 60 fps under TCG for the
+    animations that run while a person works (the compositor's and the
+    theme's animations, the dock, toasts, minimizing and restoring into
+    the dock, a program's GDI animation, dragging, scrolling); sizing
+    reaches 55-60, and opening and closing windows (16-60 across the
+    runs), minimizing and restoring a program's window in place (46-60)
+    and the launcher's pop (24-51) do not always, their frames composing
+    whole windows scaled, faded and blurred in 13-45 ms under emulation. The same pop frame composed
+    natively on the build PC (the same `opos-gfx` code, 1280 x 800) takes
+    2.4 ms on average (3.1 ms at most), against 34-38 ms under TCG: about
+    fifteen times, which puts every frame well inside 16.7 ms at native
+    speed. OpOS has not run on hardware, so this rests on that
+    measurement, not on a run.
 
 **Change to the original plan:** the GPU compositor moves to Phase 8.
 Compositing on a GPU needs a GPU driver and OpOS's own graphics layer,
@@ -697,6 +726,22 @@ programs, and adds virtio-gpu's 2D mode as a second display back end
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer.
+
+Left from Phase 5, to be done alongside (none of it is in Phase 5's exit
+criteria):
+
+- `CopyFile` and `SetFileTime` (the installer needs both).
+- Ellipses as Windows draws them (Bézier polygons; outlines differ by a
+  pixel here and there), then without the mask in `apporbits`.
+- BeginPaint in a CS_PARENTDC child whose whole client area is invalid
+  (Windows then clips to the parent's whole client area; to the update
+  region otherwise, as OpOS does), and GetDCEx without DCX_USESTYLE.
+- A light theme.
+- Selecting and copying text in the Terminal.
+- comdlg32: several files at once (OFN_ALLOWMULTISELECT), `ChooseFont`,
+  `ChooseColor`, `PrintDlg` and `PageSetupDlg`.
+- What the Phase 5 review found and left (STATUS.md, "Review of Phase
+  5").
 
 ## Phase 7: audio and game input
 

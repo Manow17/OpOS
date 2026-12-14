@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-11 · **Version:** 0.1.0 · **Phase:** 5 (desktop), in progress: pieces 1-11 of 15 (display foundation; PS/2 mouse and the raw input queue; windows and messages; surfaces, painting and gdi32 core; input routing; text; theme, decorations and animations; desktop shell; xHCI and USB HID; USB mass storage; standard controls, menus, dialogs and the clipboard), pieces 12 (the Terminal, the command shell, Notepad and the common file dialogs) and 13 (the image decoders, the File Manager, the Image Viewer and the Calculator), piece 14 (Settings and Task Manager) and piece 15's virtio-gpu display back end (part 1), real GUI programs and frame-time tests (part 2) done; the review of the phase is left
+**Last updated:** 2026-12-14 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) is next
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -687,7 +687,40 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-11, Phase 5 piece 15 part 2, real GUI programs and
+Last run (2026-12-14, the review of Phase 5, on the review's branch at
+ffdc2bf; QEMU 11.1 on Windows 11): **246/246 host tests (new: regions of
+many rectangles, hostile fonts, the console's widest buffer and its
+snapshot's padding, PNG at its largest limits, a JFIF and Adobe JPEG),
+111/111 kernel tests (`usb_hid_reports_decode` with two hostile report
+descriptors), the shell session, the desktop screenshot test on both
+display back ends (80 scenes on each, each equal to its reference image;
+`taskmgr-ended` changed: the list box's caret moves to the new last row
+when the last goes, as on Windows), and install / boot from disk /
+power-cut recovery (fsck clean on the host and in OpOS, all 95 synced
+files complete, registry kept) passed. 465 of the 486 Windows C and C++
+program builds (124 programs, one new: `ctlbounds`) matched Windows; the
+other 21 were not compared, each for a reason the host gave: someone was
+using its mouse and keyboard (`indrag`, `insend`, `menutrack`), its
+keyboard layout was US-International (`inkeys`, and `clipbrd`'s locale),
+`indrag`'s outline drag, and `dlgkeys`' dialog losing the focus to
+another program. 0 compiler warnings.** The figures, with someone using
+the host: the system call round trip 344 and 469 ns (two runs in one
+boot; under the same load, A B B A, the final code and the same code
+without the review's deferred unmapping could not be told apart:
+340-476 against 332-473 ns); OpFS wrote 44-55 and read 49-60 MiB/s. The
+compositor's animation at 60.0 fps with no tick missed (compose 2.3 ms,
+present 0.18 ms on the framebuffer and 0.36 ms on virtio-gpu); a whole
+frame composed in 10.0 and 9.5 ms. At 60.0 fps with no tick missed on
+both back ends: the dock, toasts, minimizing and restoring into the dock
+and in place, Orbits' GDI animation (its pictures at 57.5 and 58.7 a
+second, 58.9 fps by its own count), dragging, sizing (the program
+repainting at 47 a second) and Notepad's scroll; below it, opening
+(24-47 fps) and closing (38-60) windows, minimizing and restoring a
+program's window (51-60) and the launcher (33-51). A program's 300 lines
+in the Terminal reached the screen in 51 and 67 ms; boot 2328 ms, install
+1778 ms, boot from disk 1824 ms.
+
+The run before (2026-12-11, Phase 5 piece 15 part 2, real GUI programs and
 frame-time tests, on main 38f2b5a; QEMU 11.1 on Windows 11): **236/236
 host tests (3 new: gdi32's SSE2 row copy and fill, a glass layer's kept
 backdrop), 111/111 kernel tests, the shell session, the desktop
@@ -740,49 +773,120 @@ in 16.2 and 14.5 ms; a program's 300 lines in the Terminal reached the
 screen in 74 and 75 ms; boot 2031 ms, install 2402 ms, boot from disk
 1535 ms.
 
-The run before (2026-12-10, Phase 5 piece 13 part 2, File Manager, Image
-Viewer and Calculator, on main 2701381 (Notepad); QEMU 11.1 on Windows
-11): **233/233 host tests (38 new: the Calculator's decimals and keys,
-the File Manager's sorting, names and paths, image shrinking, in
-`opos-applib`), 111/111 kernel tests, the shell session, the desktop
-screenshot test on both display back ends (74 scenes on each, this
-piece's fifteen among them: `files-drives`, `files-pictures`,
-`files-new-folder`, `files-renamed`, `files-pasted`, `files-notepad`,
-`files-delete`, `viewer-fit`, `viewer-actual`, `viewer-next`,
-`viewer-error`, `viewer-alpha`, `viewer-open`, `calc-result` and
-`calc-functions`; each equal to its reference image; the three programs'
-log lines as expected, and the File Manager's folder and copies read
-back from the disk after OpOS shut down), and install / boot from disk /
-power-cut recovery (fsck clean on the host and in OpOS, all 85 synced
-files complete, registry kept) passed. 461 of the 464 Windows C and C++
-program builds (118 programs, none new) matched Windows or were not
-compared (`indrag`'s four builds); three builds of `menudata` differed on
-Windows's side: Windows sent no WM_ERASEBKGND inside SetMenu, but its /MD
-build did in the same run, as OpOS did in all four (the variation the
-runs before found). 0 compiler warnings.** The run on 57e27f2 before the
-rebase also had `insend` (the host's Caps Lock), `dlgcreate` (Windows
-sent no WM_UPDATEUISTATE for UIS_INITIALIZE, which depends on whether the
-last input came from the keyboard) and once `msgbox`'s /MT build
-(MessageBox's last error 1400 on Windows) differ on Windows's side; run
-on their own, `dlgcreate`, `menudata` and `msgbox` matched in all their
-builds. The 14 shell, 4 Terminal, 3 Task Manager and 3 Settings reference
-images and Notepad's eight changed in the dock (three more pinned tiles
-after Notepad's: seven); `notepad-open` and `notepad-saveas` also in
-their dialog's list, which shows the `pictures` folder the harness now
-puts in `\ctests`; nothing else differs from 2701381 above the dock.
-This piece's twelve earlier images were made again (Notepad's scene,
-before them, moves the cascade of new windows) and three are new; each
-was looked at with its masks before it was blessed. Since the rebase the
-File Manager finds the drives with GetLogicalDrives, the Image Viewer
-has File > Open (comdlg32), the File Manager's text files open in
-Notepad, and WIN32_FIND_DATAW is declared once (`opos_winabi::find`) for
-kernel32, comdlg32, the File Manager and opsh. The host was busy (system
-call round trip 605-607 ns; OpFS wrote 30-36 and read 30-36 MiB/s); on a
-quiet host, 330-343 ns. The compositor's animation at 60.0 fps with no
-tick missed (compose 3.5 and 3.3 ms, present 0.25 ms on the framebuffer
-and 0.51 ms on virtio-gpu); a whole frame composed in 13.8 and 18.2 ms;
-a program's 300 lines in the Terminal reached the screen in 112 and 117
-ms; boot 2066 ms, install 2487 ms, boot from disk 1584 ms.
+### Review of Phase 5
+
+A correctness review went through all of Phase 5 (`git diff
+17c410c..d43004c`, 24 commits, about 123,000 lines): the kernel's window
+manager and GUI system calls by hand, and the drivers, the compositor
+with opos-gfx, the theme, the shell and opos-font, user32 and its
+controls, gdi32, comdlg32 with the console, the Terminal, opsh, psapi and
+the apps, and the harness each by a review agent; the image decoders were
+fuzzed with a generator of our own (33.6 million decodes of each
+format). Every finding was checked by reading
+the code and, wherever one could be made, by a test that failed first,
+with Windows's behaviour measured on the host by small C programs. 28
+faults were fixed, in 21 commits (9b07410 to ffdc2bf):
+
+- **Between processes.** WM_GETTEXT sent to another process with a huge
+  buffer size overran the receiver's heap, and WM_CREATE/WM_NCCREATE made
+  it read a CREATESTRUCT at the sender's address (both now fail as on
+  Windows: 0, last error 0); DispatchMessage called any posted
+  WM_TIMER's lParam (Windows only calls a live timer's procedure); a
+  dialog's DWLP_DLGPROC could be read and replaced from another process;
+  any thread could free any window.
+- **The window manager.** An owner loop made by GWLP_HWNDPARENT hung the
+  kernel in GetAncestor; window trees nested without limit and overflowed
+  the kernel stack when invalidated (now 50 deep, as Windows); thread
+  timers without limit, whose ids running out looped for ever (now 10000,
+  ERROR_NO_MORE_USER_HANDLES); surfaces were unmapped with the window
+  manager's spin lock held, a TLB shootdown that a processor waiting for
+  the lock could never answer; a program's update and clip areas of up
+  to 4096 rectangles were built in cubic time (70 s for a grid on the
+  host); 4 bytes of kernel stack went to the Terminal with each console
+  snapshot.
+- **Drivers.** A USB HID report descriptor with offsets past 2^32 bits
+  panicked the xHCI interrupt path, and one with a Report Count of
+  2^32 - 1 walked it field by field.
+- **gdi32.** GetDIBits, SetDIBits and SetDIBitsToDevice with a start
+  line wrote and read past a buffer holding only the band; StretchDIBits
+  read outside the DIB when stretching a rectangle that went past it;
+  coordinates near the ends of the 32-bit range wrapped into the bitmap;
+  objects deleted while selected were never freed and could fill the
+  handle table.
+- **Controls and dialogs.** A list box caret left past the end panicked on
+  Space; the edit control panicked when its parent changed the text in
+  EN_MAXTEXT; FindText freed its state twice when a hook destroyed the
+  dialog in WM_INITDIALOG; a TAB near column 32767 of the widest console
+  overflowed, and SetConsoleScreenBufferSize took a width of 32767
+  (Windows refuses it).
+- **Desktop.** A scaled layer with an empty image panicked the
+  compositor; a huge window (Windows allows popups of 65535 pixels a
+  side) made it allocate an image of its whole size; the shell measured
+  a long toast in quadratic time; hostile fonts overflowed (a descender
+  of -32768), fanned out (composites of composites) and stalled the
+  hinter (glyphs of thousands of edges); a JPEG with both JFIF and Adobe
+  "no transform" segments decoded as RGB where Windows decodes YCbCr; PNG
+  sizes overflowed with the decoder's limits raised to their largest.
+
+The C tests that varied with the host were settled: `cputimes` runs its
+loops for processor time, not wall time; `registry` no longer depends on
+two things the host's Windows changed in build 26300.10251; `menudata`
+waits a frame after showing its window; `msgqueue`'s timers are taken
+before they are printed; `gdiobj` accepts both of Windows's answers for a
+bitmap deleted while selected; `dlgcreate`, `insend`, `wndtopmost` and
+`msgqueue` say when the host made a run that cannot be compared (the last
+input from the keyboard, Caps Lock, a window left in place, a timer
+expired late), and `msgbox` keeps MessageBox's own last error. `clipbrd`
+already says so when something else uses the host's clipboard; neither
+it nor `ctlscroll`'s MinGW builds nor `insend`'s extra WM_NCHITTEST
+differed in the review's runs. The list box's caret now moves to the new
+last item when the last goes, as on Windows, so the `taskmgr-ended`
+reference image shows its outline on `taskmgr.exe`. Two open questions
+stay open: the virtio-gpu console that stayed unflushed for over 5 s once
+in piece 15 did not come back in the review's runs (the harness still
+dumps the threads if it does), and exact user and kernel time accounting
+stays as it is (two `rdtsc` a system call, +17% on a quiet host's round
+trip); the host was busy throughout the review, so it was not measured
+again.
+
+Found and not fixed (verified by reading the code; none is in the
+phase's exit criteria):
+
+- Kernel: CB_DISOWN, CB_RENDER, ATOM_DELETE on the user atom table and
+  SH_UNREGISTER_HOTKEY do not check whose clipboard, atom or hot key they
+  touch; NtDuplicateObject ignores the access asked for and
+  PROCESS_DUP_HANDLE; the clipboard's "rendering" count sticks when the
+  rendering thread dies; SendInput keeps at most 1024 records;
+  MsgWaitForMultipleObjects and WaitMessage do not wake for activation
+  events; WM_HOTKEY sets QS_POSTMESSAGE, not QS_HOTKEY; SendNotifyMessage
+  queues and clipboard data have no limit; a region from a program is cut
+  to 4096 rectangles.
+- Drivers: a USB disk that stalls its data and then reports success
+  returns the bounce buffer's old contents; a PS/2 mouse packet that
+  loses its first byte shows as phantom buttons until the stream is in
+  step again; a stale device handle can send commands to a slot that was
+  given to a new device; memory handed to a device is freed when a
+  command times out.
+- user32: RegisterClass keeps the caller's menu name pointer; a forged
+  WM_DESTROYCLIPBOARD frees the clipboard's memory; `wsprintf` does not
+  cut widths as Windows does; an icon's biClrUsed is ignored;
+  EM_REPLACESEL past the limit differs in its notifications, modified
+  flag and undo; LB_SETCOUNT takes 40 bytes an item and huge counts
+  fail; superclassed combo boxes and scroll bars are not recognised;
+  WM_SETTINGCHANGE's string is not copied between processes.
+- gdi32: GetDIBits with a BITMAPCOREHEADER writes BITMAPINFOHEADER
+  fields; the stock 1x1 bitmap is recorded as selected into one DC;
+  huge coordinates are rasterized whole (slow, much memory); the fast
+  copy between two DCs on one surface ignores their origins; a DIB
+  pattern brush of 16, 24 or 32 bits skips biClrUsed colours.
+- comdlg32, the console and the apps: `lstrcpyn` reads past n;
+  Read/WriteConsoleOutput accept rectangles Windows refuses; the File
+  Manager's cut copies and deletes on any error; the alternate screen is
+  not resized with the window; small differences in errors and orders
+  (comdlg32, FindText's FR_DIALOGTERM, GetDriveTypeW of subpaths,
+  K32GetProcessImageFileName with a small buffer, GetFileTitleW); the
+  Terminal's snapshot of very wide buffers; Notepad's abort on huge
+  files.
 
 ### Review of Phase 4
 
@@ -1142,7 +1246,7 @@ measured.
 | Task Manager and Settings | One page each: no tabs, no per-process disk, network or GPU columns, no tree of apps and background processes, no priorities or affinity; Settings has no light theme (the theme has none), no display modes (the display keeps the firmware's), no sounds, mouse or keyboard settings. Wallpapers are OpOS's own four; no picture files. |
 | File Manager, Image Viewer and Calculator | The File Manager has one view (details) without a folder tree, file icons or thumbnails, drag and drop, search, properties or a Recycle Bin; File associations are its own table (images in the Image Viewer, text in Notepad), not the registry's. A copy gets the time it was made, not its original's last-write time as Windows's CopyFile keeps (kernel32 has no CopyFile or SetFileTime yet). The Image Viewer zooms only to fit and 100 %, does not rotate or print and reads whole files (256 MB at most). The Calculator has only the standard mode, without memory keys or history. Dates are UTC (no time zones). |
 | Windows and messages | No dialogs, menus, hooks, MDI (WS_EX_MDICHILD is refused), `BroadcastSystemMessage`. Frames and metrics are those of 96 DPI only. A `SendMessage` within a thread makes a system call to find the window's procedure (Windows reads it from memory shared with the kernel): see Measurements. `HWND_BROADCAST` sends with a 5-second timeout per window. Atom names compare without case for ASCII and Latin-1 only. kernel32 has no `GlobalAddAtom` family yet (the global atom table exists for property names). At most 65,533 windows at a time. |
-| Window surfaces and painting | A program that paints its own frame in WM_NCPAINT on a top-level window is not shown doing so (the compositor draws frames), except in the room WM_NCCALCSIZE gave its client area. Window tests compare client areas' pixels only. No `ScrollWindow(Ex)`, `ScrollDC`, `LockWindowUpdate`, `ExcludeUpdateRgn`, WM_SYNCPAINT or WM_PRINT. A class or own DC is rebuilt when it is fetched again, not when the window moves under it. BeginPaint on a child whose class has CS_PARENTDC clips to the update region (Windows gives it the parent's whole client area); `GetDCEx` without DCX_USESTYLE still takes out a window's siblings or children when its style says so (Windows does not). `GetDC(NULL)` gives a DC with no pixels (programs never draw on the screen; the compositor does). The surface is the window's size at 32 bits whatever the program asks; DPI is 96. A window's old surface stays mapped in its process for two resizes. |
+| Window surfaces and painting | A program that paints its own frame in WM_NCPAINT on a top-level window is not shown doing so (the compositor draws frames), except in the room WM_NCCALCSIZE gave its client area. Window tests compare client areas' pixels only. No `ScrollWindow(Ex)`, `ScrollDC`, `LockWindowUpdate`, `ExcludeUpdateRgn`, WM_SYNCPAINT or WM_PRINT. A class or own DC is rebuilt when it is fetched again, not when the window moves under it. BeginPaint on a child whose class has CS_PARENTDC clips to the update region, as Windows does while part of the child is invalid; when the whole child is, Windows gives it the parent's whole client area (measured: with and without WS_CLIPCHILDREN) and OpOS still the child's; `GetDCEx` without DCX_USESTYLE still takes out a window's siblings or children when its style says so (Windows does not). `GetDC(NULL)` gives a DC with no pixels (programs never draw on the screen; the compositor does). The surface is the window's size at 32 bits whatever the program asks; DPI is 96. A window's old surface stays mapped in its process for two resizes. |
 | Input routing | The US keyboard layout only: no other layouts, dead keys, IMEs or `LoadKeyboardLayout` (`ActivateKeyboardLayout` keeps the US one). No hooks (`SetWindowsHookEx`), `AttachThreadInput`, raw input for programs (`RegisterRawInputDevices`), `BlockInput` or `ClipCursor` (accepted, does nothing). Programs' own cursors and every system cursor but the arrow are recorded, not drawn (the compositor draws the arrow, or nothing). DefWindowProc does not track the mouse leaving the frame itself (Windows posts WM_NCMOUSELEAVE after a click on the caption); no WM_MOUSEMOVE is made up when a window moves under a still cursor; outline dragging is not done. `indrag`'s moves and sizes have not been compared with Windows (the build PC drags outlines). `GetKeyState` and `GetAsyncKeyState` are system calls (~0.9 µs; Windows reads shared memory in ~1-3 ns). |
 | Activation and focus | Only the rules measured with OpOS's own windows: when the active window hides or goes and neither its owner nor the next window below it in the z-order is one of the thread's windows that can take it, the foreground goes to nobody (Windows gives it to that window or another program's, at its own pace); `SetForegroundWindow` for another thread's window changes the state only (no messages to that thread); no foreground lock (any program may take the foreground with `SetForegroundWindow`; a window that activates itself takes it only if its thread has it, nobody has it, its thread got the last input or the foreground process started its process), no `AllowSetForegroundWindow`, `LockSetForegroundWindow`, `AttachThreadInput` or flashing. There is no topmost band: HWND_TOPMOST and HWND_NOTOPMOST act as HWND_TOP. |
 | Standard controls | Not done: `EM_SETHANDLE`/`EM_GETHANDLE` (the edit keeps its text itself), `LB_DIR`/`CB_DIR` (LB_ERR), the edit control's IME and right-to-left text, the combo box's `WM_MOUSEWHEEL`, ComboBoxEx and the common controls (comctl32). The look is the theme's, not Windows's (ARCHITECTURE lists the differences); an edit control draws the DEL character as the font's glyph, where Windows's falls back to another font. Some edges are not measured: whether BM_SETCHECK moves WS_TABSTOP between radio buttons, a drop-down combo box's selection while its list is dragged over, its notifications for CB_SHOWDROPDOWN FALSE. |
@@ -1182,4 +1286,4 @@ Everything else in the specification is not started. Planned phases are in
 | Idle CPU < 1 % | Guest CPUs 100 % idle with no timer ticks. QEMU itself uses ~0.5-1 % of a host core. |
 | Disk < 2 GB | 16 MiB ISO. |
 | Boot < 5 s | ~1.8 s from the ISO and ~1.4 s from an installed disk, in QEMU/TCG including firmware. Real hardware not measured. |
-| GUI at 60 fps (Phase 5's exit) | In QEMU/TCG on a busy host: the compositor's own animation, the dock, toasts, minimizing and restoring windows (into the dock too), a real program's GDI animation (58-59 fps by its own count, its pictures shown at 57.5-57.7 a second), dragging a window and scrolling Notepad by the wheel reach 60.0 fps with no tick missed; sizing a window 55-58 fps. Opening and closing windows, a real program starting and the launcher's pop do not (16-53 fps): each frame draws whole windows scaled, faded and blurred, 13-45 ms under TCG. Not measured on real hardware. |
+| GUI at 60 fps (Phase 5's exit) | In QEMU/TCG on a busy host: the compositor's own animation, the dock, toasts, minimizing and restoring windows (into the dock too), a real program's GDI animation (58-59 fps by its own count, its pictures shown at 57.5-57.7 a second), dragging a window and scrolling Notepad by the wheel reach 60.0 fps with no tick missed; sizing a window 55-60 fps. Opening and closing windows, a real program starting, minimizing and restoring a real program's window in place (46-60 fps in the review's runs) and the launcher's pop do not always (16-60 fps): each frame draws whole windows scaled, faded and blurred, 13-45 ms under TCG. The launcher's pop frame composed natively on the build PC by the same code takes 2.4 ms on average (3.1 ms at most) against 34-38 ms under TCG, so these frames would fit at native speed; OpOS has not run on real hardware to show it. |
