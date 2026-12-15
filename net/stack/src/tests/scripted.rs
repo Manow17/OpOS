@@ -603,3 +603,25 @@ fn link_down_takes_addresses_and_neighbours_away() {
     assert_eq!(seen(&w.take().pop().unwrap()).src, ME);
     assert!(s.routes().iter().any(|r| r.prefix == 0 && r.gateway == Some(PEER)));
 }
+
+#[test]
+fn echo_requests_carry_the_ttl_and_source_asked_for() {
+    use crate::stack::EchoOptions;
+    let (mut s, mut w) = stack(false);
+    let e = s.echo_open().unwrap();
+    s.echo_send_with(1, &mut w, e, IpAddr::from(PEER), 3, b"ttl", EchoOptions { ttl: Some(5), df: true, src: None }).unwrap();
+    let f = seen(&w.take()[0]);
+    assert_eq!((f.ttl, f.df, f.src, f.dst), (5, true, ME, PEER));
+    assert_eq!(f.payload[8..], *b"ttl");
+    // Without options: the stack's TTL (Windows's 128).
+    s.echo_send_with(2, &mut w, e, IpAddr::from(PEER), 4, b"", EchoOptions::default()).unwrap();
+    let f = seen(&w.take()[0]);
+    assert_eq!((f.ttl, f.df), (128, false));
+    // A source that is ours is used; one that is not is refused.
+    s.echo_send_with(3, &mut w, e, IpAddr::from(PEER), 5, b"", EchoOptions { src: Some(IpAddr::from(ME)), ..EchoOptions::default() }).unwrap();
+    assert_eq!(seen(&w.take()[0]).src, ME);
+    assert_eq!(s.echo_send_with(4, &mut w, e, IpAddr::from(PEER), 6, b"", EchoOptions { src: Some(IpAddr::from(Ipv4::new(192, 0, 2, 77))), ..EchoOptions::default() }), Err(Error::AddrNotAvailable));
+    assert!(w.take().is_empty());
+    // TTL 0 is not sent.
+    assert_eq!(s.echo_send_with(5, &mut w, e, IpAddr::from(PEER), 7, b"", EchoOptions { ttl: Some(0), ..EchoOptions::default() }), Err(Error::Invalid));
+}

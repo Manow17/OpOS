@@ -23,9 +23,13 @@
 //! * Settings again: a click on Light puts programs and the shell in the
 //!   light mode at once, while Settings and the shell run: Settings'
 //!   frame, the dock (`settings-light`; the shell scene checks that a new
-//!   shell finds the mode in the registry); then Restore defaults puts
-//!   everything back (the kernel has the default settings again, dark);
-//!   it closes and the shell ends.
+//!   shell finds the mode in the registry); its Network button shows the
+//!   network page: the adapter's state on the test network
+//!   (`settings-network`); Manual, an address and a gateway typed, Apply:
+//!   the adapter has the static address at once (`settings-network-static`);
+//!   Automatic (DHCP) and Apply give it DHCP again, and Back the first
+//!   page; then Restore defaults puts everything back (the kernel has the
+//!   default settings again, dark); it closes and the shell ends.
 //!
 //! What changes from run to run is blanked in the screenshots (`mask=`):
 //! Task Manager's graphs and the list's numbers, Settings' version and
@@ -297,6 +301,29 @@ pub fn apps_scene(d: &mut Display, program: &str) -> u32 {
     r.settings_become("the kernel did not get the light mode", rose | ua::DS_NO_ANIMATIONS | ua::DS_LIGHT_APPS | ua::DS_LIGHT_SYSTEM);
     let masks = r.settings_masks();
     shot_masked("settings-light", &masks);
+
+    // The network page: the state, then a static address and DHCP again.
+    r.click_in(SETTINGS, st::NETWORK);
+    r.settle();
+    shot_masked("settings-network", &[]);
+    r.click_in(SETTINGS, st::NET_MANUAL);
+    r.click_in(SETTINGS, st::net_field(0));
+    r.keys("key:end key:shift:down key:home key:shift:up", 4);
+    r.type_text("10.0.2.77", false);
+    r.click_in(SETTINGS, st::net_field(2));
+    r.type_text("10.0.2.2", false);
+    r.click_in(SETTINGS, st::NET_APPLY);
+    // The address is probed for 3 s (RFC 5227's three probes) before it
+    // is used, and its gateway with it; the page reads the state each
+    // second.
+    r.wait_ms(4500);
+    r.settle();
+    shot_masked("settings-network-static", &[]);
+    r.click_in(SETTINGS, st::NET_AUTO);
+    r.click_in(SETTINGS, st::NET_APPLY);
+    r.settle();
+    r.click_in(SETTINGS, st::NET_BACK);
+    r.settle();
 
     // Everything back as it was.
     r.click_in(SETTINGS, st::RESTORE);

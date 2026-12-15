@@ -1627,15 +1627,21 @@ impl Stack {
     }
 
     /// An ICMPv6 echo request (see [`Stack::echo_send`]).
-    pub(super) fn echo6_send(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, dst: Ipv6, seq: u16, data: &[u8]) -> Result<(), Error> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn echo6_send(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, dst: Ipv6, seq: u16, data: &[u8], o: super::EchoOptions) -> Result<(), Error> {
         if data.len() > 65_535 - 8 {
             return Err(Error::MessageSize);
         }
+        let from = match o.src {
+            None => None,
+            Some(IpAddr::V6(a)) => Some(a),
+            Some(IpAddr::V4(_)) => return Err(Error::Invalid),
+        };
         let ident = match self.slot(id)? {
             Sock::Echo(e) => e.ident,
             _ => return Err(Error::BadSocket),
         };
-        let (i, hop, src) = match self.route6(dst, None) {
+        let (i, hop, src) = match self.route6(dst, from) {
             Ok(r) => r,
             Err(e) => {
                 self.dropped(Drop::NoRoute);
@@ -1647,7 +1653,7 @@ impl Stack {
         rest[2..].copy_from_slice(&seq.to_be_bytes());
         let msg = ip6::icmp6(src, dst, ip6::ECHO_REQUEST, 0, rest, data);
         self.stats.icmp6_out += 1;
-        let head = H6::new(src, dst, ip6::NH_ICMP6, self.hop_limit6(i), msg.len());
+        let head = H6::new(src, dst, ip6::NH_ICMP6, o.ttl.unwrap_or_else(|| self.hop_limit6(i)), msg.len());
         self.send6_on(now, drv, i, hop, head, &|off, buf| copy_parts(&[&msg], off, buf), true)
     }
 

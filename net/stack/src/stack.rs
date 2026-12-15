@@ -551,6 +551,27 @@ pub struct SocketId {
     generation: u32,
 }
 
+impl SocketId {
+    /// Whether `now` is this socket's id now: the same, or the one a
+    /// connection has after its program closed it (`tcp_close` gives it
+    /// the next generation while it finishes). A socket made later in the
+    /// slot has a later generation still.
+    pub fn is_or_closed(self, now: SocketId) -> bool {
+        now == self || now == self.closed()
+    }
+
+    /// The id a connection has once its program closed it.
+    pub fn closed(self) -> SocketId {
+        SocketId { slot: self.slot, generation: self.generation.wrapping_add(1) }
+    }
+
+    /// The slot: one socket at a time has it, and a socket made in it
+    /// later has a later generation.
+    pub fn slot(self) -> u32 {
+        self.slot
+    }
+}
+
 /// A received UDP datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
@@ -572,6 +593,17 @@ pub enum EchoEvent {
     /// sent on (the next hop's address never resolved: host unreachable
     /// from this host). ICMPv6's types and codes for IPv6.
     Error { from: IpAddr, kind: u8, code: u8, seq: u16 },
+}
+
+/// Options of an echo request (IcmpSendEcho's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EchoOptions {
+    /// The TTL or hop limit (None: the stack's own).
+    pub ttl: Option<u8>,
+    /// IPv4's "don't fragment".
+    pub df: bool,
+    /// The source address (None: the route's); it must be one of ours.
+    pub src: Option<IpAddr>,
 }
 
 /// A socket's address family: IPv4, or IPv6 with or without IPv4 (a
@@ -727,6 +759,7 @@ pub struct SocketInfo {
 #[derive(Clone, Debug)]
 pub struct TcpInfo {
     pub id: SocketId,
+    pub family: Family,
     pub local: Option<SockAddr>,
     pub remote: Option<SockAddr>,
     pub state: TcpState,
@@ -958,6 +991,22 @@ impl Stack {
         if let Some(c) = self.ifi(index).and_then(|i| self.ifaces[i].dhcp.as_mut()) {
             c.last_addr = None;
         }
+    }
+
+    /// Stops using DHCP on the interface (a static address replaces it):
+    /// the client stops, and the lease's address (bound or still being
+    /// checked), its routes and the lease go.
+    pub fn disable_dhcp(&mut self, now: u64, drv: &mut dyn Driver, index: u32) {
+        let Some(i) = self.ifi(index) else { return };
+        let Some(mut c) = self.ifaces[i].dhcp.take() else { return };
+        let actions = c.stop();
+        self.dhcp_actions(now, drv, i, actions);
+        let tentative: Vec<Ipv4> = self.ifaces[i].addrs.iter().filter(|a| a.origin == Origin::Dhcp).map(|a| a.ip).collect();
+        for ip in tentative {
+            self.drop_address(i, ip);
+        }
+        self.routes.retain(|r| !(r.iface == index && r.origin == Origin::Dhcp));
+        self.ifaces[i].lease = None;
     }
 
     /// Adds an address by hand; it is probed before it is used. `gateway`
@@ -1924,6 +1973,12 @@ impl Stack {
     /// never needed.
     #[allow(clippy::too_many_arguments)]
     fn send_l4(&mut self, now: u64, drv: &mut dyn Driver, from: Option<Ipv4>, dst: Ipv4, proto: u8, df: bool, len: usize, fill: Fill, l4: Option<usize>) -> Result<(), Error> {
+        self.send_ttl(now, drv, from, dst, proto, df, len, fill, l4, self.timing.ttl)
+    }
+
+    /// [`send_l4`](Self::send_l4) with the TTL given.
+    #[allow(clippy::too_many_arguments)]
+    fn send_ttl(&mut self, now: u64, drv: &mut dyn Driver, from: Option<Ipv4>, dst: Ipv4, proto: u8, df: bool, len: usize, fill: Fill, l4: Option<usize>, ttl: u8) -> Result<(), Error> {
         let (i, hop, src) = match self.route(dst, from) {
             Ok(r) => r,
             Err(e) => {
@@ -1931,7 +1986,7 @@ impl Stack {
                 return Err(e);
             }
         };
-        let mut head = IpHeader::new(src, dst, proto, self.timing.ttl, len);
+        let mut head = IpHeader::new(src, dst, proto, ttl, len);
         head.df = df;
         self.send_on(now, drv, i, hop, head, fill, l4)
     }
@@ -2115,6 +2170,19 @@ impl Stack {
                 Some(Sock::Udp(u)) => Some(SocketInfo { udp: true, local: u.local, remote: u.remote, queued: u.queued, dropped: u.dropped }),
                 Some(Sock::Echo(e)) => Some(SocketInfo { udp: false, local: None, remote: None, queued: e.events.len(), dropped: u64::from(e.ident) }),
                 Some(Sock::Tcp(_)) | None => None,
+            })
+            .collect()
+    }
+
+    /// Every bound UDP socket: its id, family and address (netstat,
+    /// GetExtendedUdpTable).
+    pub fn udp_bound(&self) -> Vec<(SocketId, Family, SockAddr)> {
+        self.sockets
+            .iter()
+            .enumerate()
+            .filter_map(|(k, s)| match &s.sock {
+                Some(Sock::Udp(u)) => u.local.map(|l| (SocketId { slot: k as u32, generation: s.generation }, u.family, l)),
+                _ => None,
             })
             .collect()
     }
@@ -2413,9 +2481,31 @@ impl Stack {
     /// as needed).
     #[allow(clippy::too_many_arguments)]
     pub fn echo_send(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, dst: IpAddr, seq: u16, data: &[u8], df: bool) -> Result<(), Error> {
+        self.echo_send_with(now, drv, id, dst, seq, data, EchoOptions { df, ..EchoOptions::default() })
+    }
+
+    /// [`echo_send`](Self::echo_send) with IcmpSendEcho's options: the TTL
+    /// (hop limit), "don't fragment" (IPv4) and the source address, which
+    /// must be one of ours.
+    #[allow(clippy::too_many_arguments)]
+    pub fn echo_send_with(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, dst: IpAddr, seq: u16, data: &[u8], o: EchoOptions) -> Result<(), Error> {
+        if o.ttl == Some(0) {
+            return Err(Error::Invalid);
+        }
         let dst = match dst {
             IpAddr::V4(d) => d,
-            IpAddr::V6(d) => return self.echo6_send(now, drv, id, d, seq, data),
+            IpAddr::V6(d) => return self.echo6_send(now, drv, id, d, seq, data, o),
+        };
+        let src = match o.src {
+            None => None,
+            Some(IpAddr::V4(a)) if a.is_unspecified() => None,
+            Some(IpAddr::V4(a)) => {
+                if !a.is_loopback() && !self.ifaces.iter().any(|f| f.is_local(a)) {
+                    return Err(Error::AddrNotAvailable);
+                }
+                Some(a)
+            }
+            Some(IpAddr::V6(_)) => return Err(Error::Invalid),
         };
         if data.len() > wire::MAX_DATAGRAM - IP_HEADER - 8 {
             return Err(Error::MessageSize);
@@ -2433,7 +2523,8 @@ impl Stack {
         hdr[2..4].copy_from_slice(&c.to_be_bytes());
         let parts: [&[u8]; 2] = [&hdr, data];
         self.stats.icmp_out += 1;
-        self.send(now, drv, None, dst, wire::PROTO_ICMP, df, 8 + data.len(), &|off, buf| copy_parts(&parts, off, buf))
+        let ttl = o.ttl.unwrap_or(self.timing.ttl);
+        self.send_ttl(now, drv, src, dst, wire::PROTO_ICMP, o.df, 8 + data.len(), &|off, buf| copy_parts(&parts, off, buf), None, ttl)
     }
 
     pub fn echo_recv(&mut self, id: SocketId) -> Result<EchoEvent, Error> {
@@ -3173,6 +3264,7 @@ impl Stack {
     fn tcp_info_of(id: SocketId, t: &TcpSock) -> TcpInfo {
         let mut i = TcpInfo {
             id,
+            family: t.family,
             local: t.local,
             remote: None,
             state: TcpState::Closed,

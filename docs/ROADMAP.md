@@ -1306,6 +1306,31 @@ fail the suite.
     ping, ipconfig and netstat in the Terminal (screenshots: the test
     network's addresses are fixed); a static address set in Settings takes
     effect and survives a reboot.
+    *Built as planned, with these differences:* the kernel's new control
+    codes are NET_STATE, NET_SOCKETS, NET_ECHO, NET_WAIT_CHANGE and
+    NET_CONFIGURE (80-84), on any AFD socket; iphlpapi's echo handles are
+    AFD sockets, and NotifyIpInterfaceChange's thread waits on
+    NET_WAIT_CHANGE in steps of 100 ms (to see a cancel). The routes
+    iphlpapi reports are drawn in Windows's shape from the stack's
+    addresses, gateways and router advertisements, not read from its
+    table. Not done: GetAdaptersAddresses lists no multicast or anycast
+    addresses and no WINS servers; the module table classes carry no
+    module information; IcmpSendEcho's TOS is not sent; `ipconfig` has
+    no `/release`, `/renew` or DNS cache options. The static address is
+    shown surviving a reboot by the install test (`settings /network
+    static`, the Network page's code without its window, then `net`
+    before and after the reboot); the GUI test sets one through the page
+    itself. The desktop's machine now has a virtio-net adapter on slirp,
+    and the kernel takes `opos.ipv6secret=` for the stable IPv6
+    addresses' secret, so the screenshots' addresses are fixed. Found and
+    fixed: GetExtendedTcpTable listed a connection its program had closed
+    (FIN_WAIT_2) under no process, as `tcp_close` gives the socket a new
+    generation; the owner is now matched across it
+    (`SocketId::is_or_closed`), and the owners are kept one a slot of
+    the stack's (a list scanned at each socket made was the first
+    version). Settings' first page has a Network button
+    (its reference images written again). Details in
+    [ARCHITECTURE.md](ARCHITECTURE.md#iphlpapi-the-network-tools-and-the-network-page-piece-11-built).
 12. **App Store and installer.** Packages are ZIP files (PKWARE's
     APPNOTE; stored and deflated entries, the inflate moved out of
     `opos-image` into a crate both use) holding a manifest and the app's

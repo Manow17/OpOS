@@ -950,3 +950,21 @@ fn a_default_router_is_chosen_where_the_source_lives() {
     s.echo_send(now, &mut w, e, IpAddr::V6(a("fec0:1::5")), 2, b"x", false).unwrap();
     assert_eq!(w.frames.pop().unwrap().0, other);
 }
+
+#[test]
+fn echo_requests_carry_the_hop_limit_asked_for() {
+    use crate::stack::EchoOptions;
+    let (mut s, mut w, now, g) = advertised();
+    let peer = a("2001:db8:1::1");
+    s.add_neighbour6(IF, peer, PEER_MAC);
+    let e = s.echo_open().unwrap();
+    s.echo_send_with(now, &mut w, e, IpAddr::V6(peer), 1, b"hop", EchoOptions { ttl: Some(3), ..EchoOptions::default() }).unwrap();
+    let x = icmps(&w.take()).into_iter().find(|x| x.1 == 128).expect("an echo request");
+    assert_eq!((x.0.hop, x.0.src, x.0.dst), (3, g, peer));
+    s.echo_send_with(now, &mut w, e, IpAddr::V6(peer), 2, b"hop", EchoOptions::default()).unwrap();
+    let x = icmps(&w.take()).into_iter().find(|x| x.1 == 128).expect("an echo request");
+    assert_eq!(x.0.hop, s.interface(IF).unwrap().v6.hop_limit);
+    // A source that is not ours is refused.
+    let r = s.echo_send_with(now, &mut w, e, IpAddr::V6(peer), 3, b"", EchoOptions { src: Some(IpAddr::V6(a("2001:db8:1::77"))), ..EchoOptions::default() });
+    assert_eq!(r, Err(Error::AddrNotAvailable));
+}

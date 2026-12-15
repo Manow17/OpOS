@@ -195,6 +195,7 @@ unsafe extern "system" {
     pub fn RegQueryValueExW(key: usize, name: *const u16, reserved: usize, kind: *mut u32, data: *mut u8, len: *mut u32) -> i32;
     pub fn RegSetValueExW(key: usize, name: *const u16, reserved: u32, kind: u32, data: *const u8, len: u32) -> i32;
     pub fn RegCloseKey(key: usize) -> i32;
+    pub fn RegFlushKey(key: usize) -> i32;
 }
 
 #[link(name = "win32u", kind = "raw-dylib")]
@@ -235,6 +236,7 @@ pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 pub const WS_EX_CLIENTEDGE: u32 = 0x200;
 pub const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
+pub const SW_HIDE: i32 = 0;
 pub const SW_SHOW: i32 = 5;
 pub const IDC_ARROW: usize = 32512;
 pub const COLOR_WINDOW: i32 = 5;

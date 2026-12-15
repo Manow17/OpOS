@@ -15,6 +15,10 @@
 //!   DISCONNECT, KEEPALIVE_VALS) short, at kernel addresses, with
 //!   handles of the wrong kind, lengths that overflow and sockets in the
 //!   wrong state;
+//! * piece 11's codes (NET_STATE, NET_SOCKETS, NET_ECHO, NET_WAIT_CHANGE,
+//!   NET_CONFIGURE) short, at kernel and unmapped addresses, with echo
+//!   data too long or at a kernel address, an unknown family, and the
+//!   loopback or an unknown interface to configure;
 //! * NtReadFile on a socket without an offset (Windows's
 //!   ERROR_INVALID_PARAMETER for ReadFile without an OVERLAPPED);
 //! * sockets until the buffers' charge runs out, then all closed and one
@@ -90,6 +94,13 @@ const ACCEPT_INTO: u32 = code(17);
 const CONNECT_EX: u32 = code(18);
 const DISCONNECT: u32 = code(19);
 const KEEPALIVE_VALS: u32 = code(20);
+const NET_STATE: u32 = code(80);
+const NET_SOCKETS: u32 = code(81);
+const NET_ECHO: u32 = code(82);
+const NET_WAIT_CHANGE: u32 = code(83);
+const NET_CONFIGURE: u32 = code(84);
+/// The longest echo request's data.
+const MAX_ECHO: u32 = 65_535;
 const OPT_NONBLOCKING: u32 = 15;
 const OPT_RCVBUF: u32 = 4;
 const EV_RECEIVE: u32 = 1;
@@ -584,6 +595,66 @@ const BIG_LEN: usize = 1 << 20;
 static mut BIG: [u8; BIG_LEN] = [0; BIG_LEN];
 
 /// Sockets until their buffers' charge runs out; all closed, one more.
+/// An echo request (opos_winabi::afd::EchoRequest, 64 bytes) to
+/// 127.0.0.1 with `len` bytes at `data`.
+fn echo_request(family: u16, data: usize, len: u32) -> [u8; 64] {
+    let mut r = [0u8; 64];
+    r[0..2].copy_from_slice(&family.to_le_bytes());
+    r[4..8].copy_from_slice(&1000u32.to_le_bytes());
+    r[12..16].copy_from_slice(&len.to_le_bytes());
+    r[16..24].copy_from_slice(&(data as u64).to_le_bytes());
+    r[24..28].copy_from_slice(&[127, 0, 0, 1]);
+    r
+}
+
+fn net_codes() {
+    let s = open(2);
+    let mut o = [0u8; 4096];
+    let op = o.as_mut_ptr() as usize;
+    for c in [NET_STATE, NET_SOCKETS] {
+        status(ctl(s, c, 0, 0, op, 31), INVALID_PARAMETER, b"NET_STATE or NET_SOCKETS into 31 bytes");
+        status(ctl(s, c, 0, 0, KERNEL, 4096), ACCESS_VIOLATION, b"NET_STATE or NET_SOCKETS into a kernel address");
+        status(ctl(s, c, 0, 0, UNMAPPED, 4096), ACCESS_VIOLATION, b"NET_STATE or NET_SOCKETS into an unmapped address");
+        status(ctl(s, c, 0, 0, op, 32), SUCCESS, b"NET_STATE or NET_SOCKETS into the header's 32 bytes");
+        check(u32::from_le_bytes([o[0], o[1], o[2], o[3]]) >= 32, b"the header gives the room needed");
+    }
+    status(ctl(s, NET_STATE, 0, 0, op, 4096), SUCCESS, b"NET_STATE into 4096 bytes");
+    check(u32::from_le_bytes([o[4], o[5], o[6], o[7]]) >= 1, b"NET_STATE lists the loopback interface");
+    // NET_ECHO.
+    let data = [0x5Au8; 16];
+    let good = echo_request(2, data.as_ptr() as usize, 16);
+    status(ctl(s, NET_ECHO, good.as_ptr() as usize, 63, op, 4096), INVALID_PARAMETER, b"NET_ECHO with 63 bytes of request");
+    status(ctl(s, NET_ECHO, KERNEL, 64, op, 4096), ACCESS_VIOLATION, b"NET_ECHO's request at a kernel address");
+    status(ctl(s, NET_ECHO, good.as_ptr() as usize, 64, op, 39), INVALID_PARAMETER, b"NET_ECHO's reply into 39 bytes");
+    status(ctl(s, NET_ECHO, good.as_ptr() as usize, 64, KERNEL, 4096), ACCESS_VIOLATION, b"NET_ECHO's reply to a kernel address");
+    let long = echo_request(2, data.as_ptr() as usize, MAX_ECHO + 1);
+    status(ctl(s, NET_ECHO, long.as_ptr() as usize, 64, op, 4096), INVALID_PARAMETER, b"NET_ECHO with too much data");
+    let kernel = echo_request(2, KERNEL, 16);
+    status(ctl(s, NET_ECHO, kernel.as_ptr() as usize, 64, op, 4096), ACCESS_VIOLATION, b"NET_ECHO's data at a kernel address");
+    let family = echo_request(99, data.as_ptr() as usize, 16);
+    status(ctl(s, NET_ECHO, family.as_ptr() as usize, 64, op, 4096), INVALID_PARAMETER, b"NET_ECHO to family 99");
+    let huge = echo_request(2, 0, 0x7FFF_FFFF);
+    status(ctl(s, NET_ECHO, huge.as_ptr() as usize, 64, op, 4096), INVALID_PARAMETER, b"NET_ECHO with 2 GiB of data");
+    status(ctl(s, NET_ECHO, good.as_ptr() as usize, 64, op, 4096), SUCCESS, b"NET_ECHO to 127.0.0.1");
+    check(o[0..4] == [0, 0, 0, 0] && o[16..20] == [127, 0, 0, 1] && o[40..56] == data, b"NET_ECHO's reply: success, from 127.0.0.1, the data");
+    // NET_WAIT_CHANGE.
+    let w = [0u8; 12];
+    status(ctl(s, NET_WAIT_CHANGE, w.as_ptr() as usize, 11, op, 8), INVALID_PARAMETER, b"NET_WAIT_CHANGE with 11 bytes in");
+    status(ctl(s, NET_WAIT_CHANGE, w.as_ptr() as usize, 12, op, 7), INVALID_PARAMETER, b"NET_WAIT_CHANGE into 7 bytes");
+    status(ctl(s, NET_WAIT_CHANGE, KERNEL, 12, op, 8), ACCESS_VIOLATION, b"NET_WAIT_CHANGE from a kernel address");
+    status(ctl(s, NET_WAIT_CHANGE, w.as_ptr() as usize, 12, KERNEL, 8), ACCESS_VIOLATION, b"NET_WAIT_CHANGE into a kernel address");
+    status(ctl(s, NET_WAIT_CHANGE, w.as_ptr() as usize, 12, op, 8), SUCCESS, b"NET_WAIT_CHANGE, no time to wait");
+    // NET_CONFIGURE.
+    let one = 1u32.to_le_bytes();
+    status(ctl(s, NET_CONFIGURE, one.as_ptr() as usize, 3, 0, 0), INVALID_PARAMETER, b"NET_CONFIGURE with 3 bytes");
+    status(ctl(s, NET_CONFIGURE, KERNEL, 4, 0, 0), ACCESS_VIOLATION, b"NET_CONFIGURE from a kernel address");
+    status(ctl(s, NET_CONFIGURE, one.as_ptr() as usize, 4, 0, 0), INVALID_PARAMETER, b"NET_CONFIGURE of the loopback interface");
+    let unknown = 999_999u32.to_le_bytes();
+    status(ctl(s, NET_CONFIGURE, unknown.as_ptr() as usize, 4, 0, 0), INVALID_PARAMETER, b"NET_CONFIGURE of an unknown interface");
+    // SAFETY: our handle.
+    unsafe { CloseHandle(s) };
+}
+
 fn charges() {
     let mut hs = [0usize; 1024];
     let mut n = 0;
@@ -623,6 +694,7 @@ pub extern "system" fn start() -> ! {
     polls();
     asynchronous();
     connection();
+    net_codes();
     charges();
     let failures = FAILURES.load(Ordering::Relaxed) as u32;
     out(if failures == 0 { b"w32afd: all checks passed\r\n" } else { b"w32afd: some checks FAILED\r\n" });

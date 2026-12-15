@@ -71,13 +71,18 @@
 //!   launcher and type commands into opsh: a pipe through a seventh
 //!   program (`desktop/tests/programs/termtest.c`, put on the disk as
 //!   `termtest.exe`) and redirections writing files, `dir`, the program's
-//!   colours, cursor moves and scrolling, 300 lines scrolled.
+//!   colours, cursor moves and scrolling, the network tools (`ping`,
+//!   `ipconfig /all`, `netstat -rn` on the test network: the machine has
+//!   a virtio-net adapter on QEMU's user-mode network, whose addresses
+//!   are fixed, and `opos.ipv6secret` fixes its IPv6 addresses; the
+//!   round-trip and lease times are masked), 300 lines scrolled.
 //! * The Task Manager and Settings scenes (after the Terminal's) start a
 //!   ninth program (`desktop/tests/programs/tmtest.c`, put on the disk as
 //!   `tmtest.exe`), find it in Task Manager's list and end it there
 //!   (answering Yes to the box that asks first);
 //!   then choose a wallpaper, an accent and no animations in Settings,
-//!   restart the shell and see them kept, and restore the defaults. Task
+//!   restart the shell and see them kept, see the Network page and set a
+//!   static address there (then DHCP again), and restore the defaults. Task
 //!   Manager and Settings log what they did; the harness checks it.
 //!   What changes from run to run (Task Manager's graphs and numbers,
 //!   Settings' version and up time) the compositor names in the shot
@@ -203,13 +208,18 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         memory_mb,
         cpus,
         headless: true,
-        cmdline: None,
+        // The IPv6 addresses' secret, fixed: the network tools' and
+        // Settings' screenshots show the addresses.
+        cmdline: Some(String::from("opos.ipv6secret=opos-desktop-test")),
         debug_exit: false,
         monitor_port: None,
         qmp_port: Some(port),
         vars: dir.join(format!("gui{tag}-vars.fd")),
     })?;
     cmd.args(qemu::usb_args_on(display));
+    // A network adapter on QEMU's user-mode network, whose addresses are
+    // fixed (10.0.2.15 by DHCP, the MAC chosen here).
+    cmd.args(crate::netpeer::slirp_args(crate::netpeer::Model::VirtioNet));
     let mut s = Session::start(cmd, None, false)?;
     let mut outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), display);
     // OpOS shuts down (writing its volumes out) before the File Manager's
@@ -445,7 +455,8 @@ const SHELL_SCENES: &[&str] = &[
 ];
 
 /// The Terminal scene's screenshots (after the shell's).
-const TERMINAL_SCENES: &[&str] = &["terminal-start", "terminal-files", "terminal-select", "terminal-mark", "terminal-colors", "terminal-scrolled"];
+const TERMINAL_SCENES: &[&str] =
+    &["terminal-start", "terminal-files", "terminal-select", "terminal-mark", "terminal-colors", "terminal-ping", "terminal-ipconfig", "terminal-netstat", "terminal-scrolled"];
 /// The menus and dialogs scenes, in order.
 const DIALOG_SCENES: &[&str] = &[
     "menus",
@@ -472,6 +483,8 @@ const APP_SCENES: &[&str] = &[
     "settings-accent",
     "settings-restarted",
     "settings-light",
+    "settings-network",
+    "settings-network-static",
     "notepad-start",
     "notepad-typed",
     "notepad-saveas",

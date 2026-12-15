@@ -54,7 +54,7 @@ use crate::ntstatus::NtStatus;
 use crate::proc::Process;
 use crate::sched::Mutex;
 use crate::sync::SpinLock;
-use alloc::collections::VecDeque;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -284,6 +284,9 @@ pub struct Endpoint {
     me: Weak<Endpoint>,
     /// Whose commit the buffers are charged to.
     owner: Weak<AddressSpace>,
+    /// The process that made it (netstat's and GetExtendedTcpTable's
+    /// owner).
+    pub pid: u32,
 }
 
 /// How a call on an endpoint ended.
@@ -423,9 +426,30 @@ static AGAIN: AtomicBool = AtomicBool::new(false);
 static PAGES: AtomicU64 = AtomicU64::new(0);
 
 fn register(id: SocketId, ep: &Weak<Endpoint>) {
-    let mut r = REGISTRY.lock();
-    r.retain(|(_, w)| w.strong_count() > 0);
-    r.push((id, ep.clone()));
+    let pid = ep.upgrade().map_or(SYSTEM_PID, |e| e.pid);
+    {
+        let mut r = REGISTRY.lock();
+        r.retain(|(_, w)| w.strong_count() > 0);
+        r.push((id, ep.clone()));
+    }
+    OWNERS.lock().insert(id.slot(), (id, pid, crate::time::now_filetime()));
+}
+
+/// Who made the socket in each of the stack's slots that an endpoint has
+/// had, and when (FILETIME): kept after the endpoint is closed, while its
+/// connection finishes (Windows still lists a closed connection in
+/// FIN_WAIT_2 under its process), until a socket made in the same slot
+/// takes its place. At most one entry a slot, so making a socket costs a
+/// lookup, however many have been made.
+static OWNERS: SpinLock<BTreeMap<u32, (SocketId, u32, u64)>> = SpinLock::new(BTreeMap::new());
+
+/// The owner and creation time of each socket in `live` (the stack's
+/// sockets now) that an endpoint made. A socket is matched with
+/// [`SocketId::is_or_closed`]: a connection its program closed is still
+/// its program's while it finishes.
+pub fn owners(live: &[SocketId]) -> Vec<(SocketId, u32, u64)> {
+    let o = OWNERS.lock();
+    live.iter().filter_map(|&id| o.get(&id.slot()).filter(|x| x.0.is_or_closed(id)).copied()).collect()
 }
 
 fn unregister(id: SocketId) {
@@ -616,12 +640,21 @@ pub fn open(packet: abi::OpenPacket, synchronous: bool, owner: Option<&Arc<Proce
         Proto::Udp => s.udp_open_in(family),
     })?
     .map_err(|e| status_of(e, false))?;
-    Endpoint::make(proto, packet.family, sock, Opts::default(), Phase::Open, synchronous, owner.map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default())
+    Endpoint::make(proto, packet.family, sock, Opts::default(), Phase::Open, synchronous, owner_of(owner))
 }
+
+/// Whose an endpoint made for `p` is: its address space (charged for the
+/// buffers) and its process id.
+fn owner_of(p: Option<&Arc<Process>>) -> (Weak<AddressSpace>, u32) {
+    (p.map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default(), p.map_or(SYSTEM_PID, |p| p.pid as u32))
+}
+
+/// The owner of the kernel's own sockets (Windows's System process).
+pub const SYSTEM_PID: u32 = 4;
 
 impl Endpoint {
     #[allow(clippy::too_many_arguments)]
-    fn make(proto: Proto, family: i32, sock: SocketId, opts: Opts, phase: Phase, synchronous: bool, owner: Weak<AddressSpace>) -> Result<Arc<Endpoint>, NtStatus> {
+    fn make(proto: Proto, family: i32, sock: SocketId, opts: Opts, phase: Phase, synchronous: bool, (owner, pid): (Weak<AddressSpace>, u32)) -> Result<Arc<Endpoint>, NtStatus> {
         let pages = buffer_pages(&opts);
         if let Err(e) = charge(&owner, pages) {
             let _ = with(|s, d, now| match proto {
@@ -667,6 +700,7 @@ impl Endpoint {
             flags: SpinLock::new(Flags { sock: Some(sock), phase, shut_recv: false, was_connected: connected, held: 0, queued: 0, limit: send_limit(&opts) }),
             me: me.clone(),
             owner,
+            pid,
         });
         register(sock, &ep.me);
         Ok(ep)
@@ -896,7 +930,7 @@ impl Endpoint {
             // An accept re-enables FD_ACCEPT (while more wait).
             events::after_accept(self, &mut i);
             if let Some((child, from)) = next? {
-                let ep = self.child(&i, child, owner.map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default())?;
+                let ep = self.child(&i, child, owner_of(owner))?;
                 self.sync(&i);
                 return Ok(Outcome::Accepted(ep, self.wire(from)?));
             }
@@ -924,7 +958,7 @@ impl Endpoint {
 
     /// The endpoint of an accepted connection: the listener's options and
     /// selection (WSAEventSelect's or WSAAsyncSelect's, measured).
-    fn child(&self, i: &Inner, sock: SocketId, owner: Weak<AddressSpace>) -> Result<Arc<Endpoint>, NtStatus> {
+    fn child(&self, i: &Inner, sock: SocketId, owner: (Weak<AddressSpace>, u32)) -> Result<Arc<Endpoint>, NtStatus> {
         let mut o = i.opts;
         o.error = 0;
         let ep = Endpoint::make(Proto::Tcp, self.family, sock, o, Phase::Connected, false, owner)?;
@@ -1545,7 +1579,7 @@ impl Endpoint {
             };
             i.accepts.pop_front();
             let p = irp.process();
-            let ep = match self.child(i, next.0, p.as_ref().map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default()) {
+            let ep = match self.child(i, next.0, owner_of(p.as_ref())) {
                 Ok(ep) => ep,
                 Err(e) => {
                     irp.complete(e, &[], 0);

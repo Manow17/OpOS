@@ -4723,14 +4723,15 @@ on Windows without them.
   getsockopt, setsockopt, recv and recvfrom are its own code, which
   imports ws2_32's by ordinal (Winsock 1.1's IP-level option numbers
   differ; OpOS has none yet, so they pass the call on).
-* **iphlpapi.dll** asks the kernel for interfaces, addresses, routes,
-  neighbours and connection tables through control codes on a handle of
-  `\Device\Afd` (no socket needed) and fills Windows's structures
-  (IP_ADAPTER_ADDRESSES, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, ...) with
-  Windows's rules for buffer sizes and errors. IcmpSendEcho is an echo
-  request the stack sends and matches on behalf of the caller (programs
-  get no raw sockets: SOCK_RAW fails with WSAEACCES, as it does for a
-  program that is not an administrator on Windows).
+* **iphlpapi.dll** asks the kernel for interfaces, addresses, routes
+  and connection tables through control codes on an AFD socket of its
+  own and fills Windows's structures (IP_ADAPTER_ADDRESSES, MIB_IF_ROW2,
+  MIB_IPFORWARD_ROW2, ...) with Windows's rules for buffer sizes and
+  errors. IcmpSendEcho is an echo request the stack sends and matches on
+  behalf of the caller (programs get no raw sockets: SOCK_RAW fails with
+  WSAEACCES, as it does for a program that is not an administrator on
+  Windows). Built by piece 11: see
+  [iphlpapi, the network tools and the Network page](#iphlpapi-the-network-tools-and-the-network-page-piece-11-built).
 
 ### Name resolution (piece 7 built)
 
@@ -4852,6 +4853,125 @@ SERVFAIL and the next server, a lost reply retried at 1 s, a truncated
 answer over TCP, forged answers (another id, source port, question,
 source address) ignored, the cache's countdown, getaddrinfo with the
 lease's server and suffix on a machine with slirp's server as well.
+
+### iphlpapi, the network tools and the Network page (piece 11 built)
+
+**The kernel's side** (`kernel/src/net/view.rs`, the codes in
+`opos_winabi::afd`). Five control codes on any AFD socket, numbered 80-84
+apart from the sockets' 1-20 and the resolver's 64:
+
+* `NET_STATE`: a 32-byte header (the room needed, the counts, a change
+  counter) and fixed-size records of the interfaces (index, type, LUID,
+  GUID, MAC, MTU, flags, speed, gateway, DHCP server and lease times as
+  FILETIMEs, counters, the connection's name, the adapter's description,
+  the DNS suffix), their addresses (with Windows's prefix and suffix
+  origins and DAD states: loopback 2/2, by hand 1/1, DHCP 3/3, IPv6
+  link-local 2/5, SLAAC 4/5), routes and DNS servers (DHCP's, then the
+  registry's `NameServer`, then RDNSS). The routes are drawn in Windows's
+  shape from what the stack knows, not read from its table: the loopback
+  interface's 127.0.0.0/8, 127.0.0.1/32, 127.255.255.255/32, 224.0.0.0/4
+  and 255.255.255.255/32 (protocol 2, metric 256, the host routes marked
+  loopback), each address's subnet, host and broadcast routes, the
+  default route through the gateway (protocol 3, metric 0, immortal with
+  the lease's lifetime under DHCP), and for IPv6 ::1/128, fe80::/64, each
+  address's /128, the router advertisements' prefixes and routers and
+  ff00::/8, sorted by family, destination and prefix. The answer is cut
+  to the caller's room; the header always fits and says how much is
+  needed, which is how iphlpapi grows its buffer.
+* `NET_SOCKETS`: TCP sockets other than closed or only bound ones, and
+  bound UDP sockets, with their process and creation time. AFD records
+  who made each stack socket (`afd::owners`); a connection its program
+  closed keeps its process while it finishes (`SocketId::is_or_closed`:
+  `tcp_close` gives the connection the next generation), as Windows still
+  lists a closed connection in FIN_WAIT_2 under its process; one in
+  TIME_WAIT has none (0), and a socket the kernel made has the System
+  process's 4.
+* `NET_ECHO`: an echo request (family, destination, source, TTL or hop
+  limit, DF, timeout, data of up to 65,535 bytes) sent through the
+  kernel's pinger (`Stack::echo_send_with`, which now takes the TTL and
+  the source) and its reply, matched by sequence number, waited for until
+  the timeout (killable). The reply's status is Windows's IP_STATUS
+  (success, timed out, unreachable codes from ICMP errors, packet too
+  big); a source that is not the machine's is STATUS_INVALID_ADDRESS_COMPONENT
+  (iphlpapi's ERROR_INVALID_NETNAME).
+* `NET_WAIT_CHANGE`: waits (at most 60 s, killable) until the change
+  counter moves past what the caller saw; the counter moves after each
+  of the stack's events and link changes.
+* `NET_CONFIGURE`: applies an interface's configuration as the registry
+  holds it: with `EnableDHCP` 1 the static addresses go and the DHCP
+  client starts; with 0 the client stops (`Stack::disable_dhcp`, which
+  takes its address and routes away) and `IPAddress`, `SubnetMask` and
+  `DefaultGateway` are added. The loopback interface and unknown indexes
+  are STATUS_INVALID_PARAMETER. The same values are read at boot, so a
+  configuration applied and saved is the one the next boot has.
+
+**iphlpapi.dll** (`win/iphlpapi`, at 0x7FFB_2000_0000) reads those
+answers and lays out Windows's structures in two passes (measure, then
+write), so every size rule is exact: GetAdaptersAddresses (IPv6
+addresses first, the loopback interface last with its site-local DNS
+servers fec0:0:0:ffff::1-3 in zone 1, prefixes from the on-link routes,
+gateways from the default routes; GAA_FLAG_SKIP_FRIENDLY_NAME is ignored,
+as by Windows 11), GetAdaptersInfo (IPv4 adapters only, lease times as
+time_t), GetNetworkParams (600 bytes and 48 per further DNS server),
+GetIfTable2(Ex) and GetIfEntry2(Ex) (the LUID wins over the index),
+FreeMibTable, GetIpForwardTable2, GetBestRoute2 (longest prefix, then
+metric, with the source address chosen as the stack chooses it; a source
+not the machine's is ERROR_INVALID_NETNAME), GetExtendedTcpTable and
+GetExtendedUdpTable (every table class, sorted by local address and port
+when asked, the module classes' rows without module information),
+if_nametoindex and if_indextoname, the ConvertInterface* family (names
+like "ethernet_32768" made from the LUID alone, as Windows makes them,
+even for interfaces that do not exist; aliases found by a case-insensitive
+prefix, as measured), IcmpCreateFile and Icmp6CreateFile (an AFD socket
+of the family), IcmpSendEcho, IcmpSendEcho2(Ex), Icmp6SendEcho2 (with an
+event or an APC routine the call returns ERROR_IO_PENDING and a thread
+of iphlpapi's waits for the reply, then sets the event or queues the APC
+to the caller's thread), IcmpParseReplies and Icmp6ParseReplies,
+NotifyIpInterfaceChange (the initial notification on the calling thread
+before it returns, once per family; later ones from a thread that waits
+on NET_WAIT_CHANGE) and CancelMibChangeNotify2. Every rule was measured
+on Windows 11 by probes and is kept by the `iphlp*.c` tests: which
+argument errors come first, ERROR_BUFFER_OVERFLOW against
+ERROR_INSUFFICIENT_BUFFER, what is written on failure (a short ICMP
+reply buffer gets IP_GENERAL_FAILURE in its status; a timeout of 0 gets
+nothing), which last-error values `if_nametoindex` and
+`if_indextoname` leave. `OpOSConfigureInterface(index)` is OpOS's own
+export, for Settings: NET_CONFIGURE.
+
+**The tools** (`desktop/nettools`, console programs on the public calls
+only, so they run on Windows too): `ping` (-t, -a, -n, -l, -f, -i, -v,
+-w, -4, -6; Ctrl+Break shows the statistics and goes on, Ctrl+C shows
+them and stops; Windows's lines and statistics), `ipconfig` and
+`ipconfig /all` (the labels dotted to column 37 as Windows's are; the
+loopback interface left out; lease times from GetAdaptersInfo, as OpOS
+has no time zones, in UTC), `netstat` (-a, -n, -o, -p, -r as `route
+print` lays it out, -e, an interval). They are OpOS's own programs: the
+first line of `ipconfig` says "OpOS IP Configuration", the usage texts
+are shorter, and `ipconfig /release`, `/renew` and the DNS cache
+options are not there (Settings changes the configuration). Without
+`-n`, netstat names remote addresses through the resolver and ports
+through the services table; local addresses stay numeric.
+
+**Settings' Network page** (`desktop/settings/src/network.rs`): the
+first adapter's state (from GetAdaptersAddresses: connected or not, the
+MAC, IPv4 addresses with their masks, gateways, DNS servers, IPv6
+addresses, refreshed every second) and its IPv4 configuration:
+Automatic (DHCP) or Manual (address, mask, gateway) and DNS servers.
+Apply checks what was typed (a unicast address, a contiguous mask, not
+the subnet's own or broadcast address, a gateway on the subnet, at
+most three DNS servers), writes Windows's values (`EnableDHCP`;
+`IPAddress`, `SubnetMask`, `DefaultGateway` as REG_MULTI_SZ, "0.0.0.0"
+under DHCP; `NameServer` comma-separated), saves the hive at once
+(RegFlushKey) and calls `OpOSConfigureInterface`. `settings /network
+dhcp` and `settings /network static ADDRESS MASK [GATEWAY] [DNS,...]`
+do the same without a window. Tests: the five `iphlp*.c` programs
+compared with Windows; `w32afd.exe` throws hostile arguments at the five
+codes; the GUI test's `terminal-ping`, `terminal-ipconfig`,
+`terminal-netstat`, `settings-network` and `settings-network-static`
+(the desktop's machine has a virtio-net adapter on slirp, and
+`opos.ipv6secret` on the command line fixes the stable IPv6 addresses'
+secret); the install test sets a static address through `settings
+/network static`, sees it in `net` at once and again after a reboot.
 
 ### Hostile packets
 

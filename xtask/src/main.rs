@@ -29,6 +29,8 @@ commands:
   ctest            only the Windows C program comparison (built, run on Windows and in OpOS)
   ktest            only the kernel self-tests in QEMU
   nettest          only the network step in QEMU (the network peer and slirp)
+  installtest      only the install, power cut and recovery step in QEMU
+                   (with Settings' static address kept across a reboot)
   guitest          only the desktop's screenshot and frame-time tests in QEMU,
                    on the standard VGA and on virtio-gpu
                    (OPOS_GUI_BLESS=1 writes new reference images)
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
         "ktest" => ktest(),
         "nettest" => nettest(),
         "guitest" => guitest(),
+        "installtest" => installtest(),
         "run" => run(rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
@@ -114,7 +117,7 @@ const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
 const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w32own", "w32afd", "w32dns"];
 /// The desktop's programs (Phase 5), packed into the initrd.
-const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc"];
+const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat"];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -135,6 +138,7 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-wsock32", "wsock32"),
     ("opos-dnsapi", "dnsapi"),
     ("opos-mswsock", "mswsock"),
+    ("opos-iphlpapi", "iphlpapi"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled
@@ -157,7 +161,7 @@ fn build() -> Result<Binaries, String> {
     }
     step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
     let mut packages =
-        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc"];
+        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc", "--package", "opos-nettools"];
     for (package, _) in SYSTEM_DLLS {
         packages.extend(["--package", package]);
     }
@@ -663,6 +667,17 @@ fn nettest() -> Result<(), String> {
     Ok(())
 }
 
+fn installtest() -> Result<(), String> {
+    let iso = make_iso()?;
+    let q = qemu::locate()?;
+    let dir = out_dir();
+    let mut report = String::new();
+    step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
+    install_and_crash(&q, &iso, &dir, &mut report)?;
+    print!("{report}");
+    Ok(())
+}
+
 fn ktest() -> Result<(), String> {
     let iso = make_iso()?;
     let q = qemu::locate()?;
@@ -856,7 +871,7 @@ fn interactive(s: &mut qemu::Session, report: &mut String) -> Result<(), String>
 }
 
 fn session(q: &qemu::Qemu, iso: Option<&Path>, disk: &Path, vars: &Path) -> Result<qemu::Session, String> {
-    let cmd = q.command(&qemu::Machine {
+    let mut cmd = q.command(&qemu::Machine {
         iso: iso.map(Path::to_path_buf),
         disks: vec![qemu::Disk { path: disk.to_path_buf(), bus: qemu::Bus::Nvme }],
         memory_mb: TEST_MEMORY_MB,
@@ -868,7 +883,23 @@ fn session(q: &qemu::Qemu, iso: Option<&Path>, disk: &Path, vars: &Path) -> Resu
         qmp_port: None,
         vars: vars.to_path_buf(),
     })?;
+    // A network adapter on QEMU's user-mode network: the Network settings
+    // step sets it a static address.
+    cmd.args(netpeer::slirp_args(netpeer::Model::VirtioNet));
     qemu::Session::start(cmd, None, false)
+}
+
+/// The static address the install test sets through Settings (on slirp's
+/// 10.0.2.0/24).
+const STATIC_ADDRESS: &str = "10.0.2.50";
+
+/// `net`'s report (the lines from the adapter's to the stack's last).
+fn net_report(s: &mut qemu::Session) -> Result<Vec<String>, String> {
+    let secs = Duration::from_secs;
+    let from = s.lines.len();
+    s.send_serial("net\n")?;
+    s.wait_for(|l| l.trim().starts_with("dropped: "), secs(15)).ok_or("`net` printed nothing of the stack")?;
+    Ok(s.lines[from..].to_vec())
 }
 
 fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
@@ -976,6 +1007,22 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
     if let Err(e) = checks {
         return Err(fail(format!("registry after the power cut: {e}"), s, "recovery-serial.log"));
     }
+    // Settings' network configuration, as its Network page applies it
+    // (`settings /network static`): it takes effect at once, and the
+    // reboot below must keep it.
+    s.send_serial(&format!("run settings.exe /network static {STATIC_ADDRESS} 255.255.255.0 10.0.2.2 10.0.2.3\n"))?;
+    match s.wait_for(|l| l.contains("OPOS-RUN settings.exe"), secs(30)) {
+        Some(l) if l.contains("exit=0x00000000") => {}
+        other => return Err(fail(format!("`settings /network static` gave {:?}", other.map(|l| l.trim().to_string())), s, "recovery-serial.log")),
+    }
+    let applied = format!("static {STATIC_ADDRESS}/24, gateway 10.0.2.2");
+    if !s.lines.iter().any(|l| l.contains("Network: ") && l.contains(&applied)) {
+        return Err(fail("Settings' static address was not applied".into(), s, "recovery-serial.log"));
+    }
+    let now = net_report(&mut s)?;
+    if !now.iter().any(|l| l.trim().starts_with(&format!("{STATIC_ADDRESS}/24 Manual"))) || now.iter().any(|l| l.trim().starts_with("10.0.2.15/")) {
+        return Err(fail(format!("after Settings' static address `net` printed {now:?}"), s, "recovery-serial.log"));
+    }
     s.send_serial("reboot\n")?;
     s.wait_exit(secs(30)).ok_or("`reboot` after the recovery check did not reset the machine")?;
     let (lines, _) = s.finish();
@@ -989,13 +1036,20 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
     if let Err(e) = checks {
         return Err(fail(format!("registry after a reboot: {e}"), s, "reboot-serial.log"));
     }
+    // The static address again, from the registry at boot; no DHCP.
+    let after = net_report(&mut s)?;
+    let kept = after.iter().any(|l| l.trim().starts_with(&format!("{STATIC_ADDRESS}/24 Manual"))) && !after.iter().any(|l| l.trim().starts_with("10.0.2.15/") || l.trim().starts_with("DHCP "));
+    if !kept || !s.lines.iter().any(|l| l.contains("Ethernet: LUID") && l.trim_end().ends_with(", static")) {
+        return Err(fail(format!("after the reboot Settings' static address is not kept: `net` printed {after:?}"), s, "reboot-serial.log"));
+    }
     let (lines, _) = s.finish();
     write(&dir.join("reboot-serial.log"), lines.join("\n").as_bytes())?;
     println!("    registry: a flushed value survived the power cut, an unflushed one the reboot");
+    println!("    network: Settings' static address {STATIC_ADDRESS}/24 took effect at once and was kept across the reboot");
     let line = line.trim();
     println!("    OpOS: {}", line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1));
     report.push_str(&format!(
-        "install: {install_ms} ms to a blank NVMe disk; boot from it {boot_ms} ms; power cut after {synced} synced files: host replayed {} transaction(s), fsck clean; OpOS {}; registry kept across the power cut and a reboot\n",
+        "install: {install_ms} ms to a blank NVMe disk; boot from it {boot_ms} ms; power cut after {synced} synced files: host replayed {} transaction(s), fsck clean; OpOS {}; registry kept across the power cut and a reboot; Settings' static address applied and kept across the reboot\n",
         r.replayed,
         line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1)
     ));

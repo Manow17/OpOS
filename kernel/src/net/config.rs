@@ -259,9 +259,17 @@ pub fn ipv6_enabled() -> bool {
 }
 
 /// The secret key of the stable interface identifiers (RFC 7217), made
-/// the first time it is asked for.
+/// the first time it is asked for. `opos.ipv6secret=TEXT` on the command
+/// line gives it instead (the desktop's test, whose screenshots show the
+/// addresses).
 pub fn ipv6_secret() -> [u8; 32] {
     let mut s = [0u8; 32];
+    if let Some(v) = crate::fwcfg::value("opos.ipv6secret").filter(|v| !v.is_empty()) {
+        for (i, b) in s.iter_mut().enumerate() {
+            *b = v.as_bytes()[i % v.len()];
+        }
+        return s;
+    }
     let Some(k) = create_path(TCPIP6_KEY) else {
         crate::random::fill(&mut s);
         return s;

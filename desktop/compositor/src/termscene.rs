@@ -28,6 +28,12 @@
 //! * `cls` and `termtest`: colours, VT renditions, a box drawn by moving
 //!   the cursor, lines moved by ScrollConsoleScreenBuffer
 //!   (`terminal-colors`);
+//! * the network tools on the test network (QEMU's user-mode network:
+//!   10.0.2.15 from DHCP, gateway 10.0.2.2, IPv6 addresses from a fixed
+//!   secret): `ping` to 127.0.0.1 and ::1, the round-trip times blanked
+//!   (`terminal-ping`); `ipconfig /all`, the lease's times blanked
+//!   (`terminal-ipconfig`); `netstat -rn`, the routing table
+//!   (`terminal-netstat`);
 //! * `termtest lines 300`: the Terminal scrolls 300 lines through its
 //!   window; the frames from Enter until it shows the end are timed,
 //!   OPOS-METRIC terminal_scroll (`terminal-scrolled`);
@@ -43,7 +49,7 @@
 
 use crate::display::Display;
 use crate::pointer::Pointer;
-use crate::scenes::{avg, pct, shot};
+use crate::scenes::{avg, pct, shot, shot_masked};
 use crate::themescene::{MAX_FRAMES, Run};
 use crate::windows::Windows;
 use crate::{say, sys};
@@ -152,6 +158,52 @@ impl Run<'_> {
                 self.fail(&format!("no window titled {title:?}"));
                 (0, 0)
             }
+        }
+    }
+
+    /// Cells `x0..x1` of row `y` of the Terminal titled `title`, on the
+    /// screen (a mask).
+    fn cells(&mut self, title: &str, x0: i32, x1: i32, y: i32) -> [i32; 4] {
+        match self.win.client_of(title) {
+            Some(c) => [c[0] + PAD + x0 * CELL.0, c[1] + PAD + y * CELL.1, c[0] + PAD + x1 * CELL.0, c[1] + PAD + (y + 1) * CELL.1],
+            None => [0; 4],
+        }
+    }
+
+    /// The network tools (after `colours`): each run after `cls`, so
+    /// their lines start at the top.
+    fn network_tools(&mut self) {
+        // ping: rows 3 and 4 and 14 hold the replies' times, 9 and 19 the
+        // statistics' (a round trip through loopback may take a
+        // millisecond).
+        for l in ["cls", "ping -n 2 127.0.0.1", "ping -n 1 ::1", "title ping"] {
+            self.type_line(l);
+        }
+        if !self.titled("ping") {
+            return;
+        }
+        let masks = [
+            self.cells("ping", 31, 60, 3),
+            self.cells("ping", 31, 60, 4),
+            self.cells("ping", 4, 60, 9),
+            self.cells("ping", 16, 60, 14),
+            self.cells("ping", 4, 60, 19),
+        ];
+        shot_masked("terminal-ping", &masks);
+        // ipconfig /all: rows 19 and 20 hold the lease's times.
+        for l in ["cls", "ipconfig /all", "title ipconfig"] {
+            self.type_line(l);
+        }
+        if !self.titled("ipconfig") {
+            return;
+        }
+        let masks = [self.cells("ipconfig", 39, 90, 19), self.cells("ipconfig", 39, 90, 20)];
+        shot_masked("terminal-ipconfig", &masks);
+        for l in ["cls", "netstat -rn", "title netstat"] {
+            self.type_line(l);
+        }
+        if self.titled("netstat") {
+            shot("terminal-netstat");
         }
     }
 
@@ -339,6 +391,9 @@ pub fn terminal_scene(d: &mut Display, program: &str) -> u32 {
     }
     r.titled("colours");
     shot("terminal-colors");
+
+    // The network tools.
+    r.network_tools();
 
     // A full screen of text and more, timed from Enter to its end.
     r.type_line(&format!("..\\termtest.exe lines {SCROLL_LINES}"));

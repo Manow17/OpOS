@@ -2254,6 +2254,7 @@ pub mod dll {
     pub const WSOCK32: u64 = 0x7FFA_F000_0000;
     pub const MSWSOCK: u64 = 0x7FFB_0000_0000;
     pub const DNSAPI: u64 = 0x7FFB_1000_0000;
+    pub const IPHLPAPI: u64 = 0x7FFB_2000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2275,6 +2276,7 @@ pub mod dll {
         ("wsock32.dll", WSOCK32),
         ("dnsapi.dll", DNSAPI),
         ("mswsock.dll", MSWSOCK),
+        ("iphlpapi.dll", IPHLPAPI),
     ];
 }
 

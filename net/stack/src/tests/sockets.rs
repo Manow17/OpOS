@@ -243,3 +243,37 @@ fn a_listener_binds_beside_a_connection_in_time_wait() {
     let other = s.tcp_open().unwrap();
     assert_eq!(s.tcp_bind(other, from), Err(Error::AddrInUse));
 }
+
+/// Piece 11: a connection its program closed keeps being listed while it
+/// finishes (FIN-WAIT, TIME-WAIT) under an id the old one recognises,
+/// so the connection tables can still name its process; a socket made
+/// later in the same slot is not mistaken for it.
+#[test]
+fn a_closed_connection_is_recognised_by_its_old_id() {
+    let (mut s, mut w, mut now) = (Stack::new([5; 32], Timing::default()), Wire::default(), 1);
+    let l = s.tcp_open().unwrap();
+    let at = s.tcp_bind(l, SockAddr::v4(LO, 0)).unwrap();
+    s.tcp_listen(l, 5).unwrap();
+    let c = s.tcp_open().unwrap();
+    s.tcp_connect(now, &mut w, c, at).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    let (d, _) = s.tcp_accept(l).unwrap();
+    s.tcp_close(now, &mut w, d).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    let finishing: Vec<_> = s.tcp_sockets().into_iter().filter(|t| t.local == Some(at) && t.remote.is_some()).collect();
+    assert_eq!(finishing.len(), 1);
+    assert_eq!(finishing[0].state, State::FinWait2);
+    assert_ne!(finishing[0].id, d);
+    assert!(d.is_or_closed(finishing[0].id));
+    assert!(!c.is_or_closed(finishing[0].id));
+    // Both closed: the slot freed, then used again.
+    s.tcp_close(now, &mut w, c).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    s.close(l);
+    for _ in 0..200 {
+        now += 1_000_000;
+        s.poll(now, &mut w);
+    }
+    let fresh: Vec<SocketId> = (0..8).map(|_| s.tcp_open().unwrap()).collect();
+    assert!(fresh.iter().all(|f| !d.is_or_closed(*f)));
+}

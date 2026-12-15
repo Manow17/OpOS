@@ -59,3 +59,30 @@ pub const UP_TIME: [i32; 4] = [VALUE_X, SYSTEM_TITLE + TITLE_HEIGHT + 3 * LINE, 
 
 /// Restore defaults.
 pub const RESTORE: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 30, CLIENT.0 - MARGIN, CLIENT.1 - MARGIN];
+
+/// The Network page's button, above Restore defaults.
+pub const NETWORK: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 68, CLIENT.0 - MARGIN, CLIENT.1 - MARGIN - 38];
+
+/// The Network page: its title, the adapter's name, its state (label and
+/// value rows from [`NET_STATUS`]), "IP assignment" with DHCP and Manual,
+/// the fields, a message line, Back and Apply.
+pub const NET_TITLE: i32 = 14;
+pub const NET_ADAPTER: i32 = 44;
+pub const NET_STATUS: i32 = 72;
+pub const NET_VALUE_X: i32 = 160;
+/// What the state's rows cover (redrawn when the state changes).
+pub const NET_STATUS_AREA: [i32; 4] = [0, NET_STATUS, CLIENT.0, NET_STATUS + 6 * LINE];
+pub const NET_ASSIGN_TITLE: i32 = 214;
+pub const NET_AUTO: [i32; 4] = [MARGIN, 244, MARGIN + 170, 268];
+pub const NET_MANUAL: [i32; 4] = [MARGIN + 180, 244, MARGIN + 300, 268];
+
+/// Field `i` (address, mask, gateway, DNS servers); its label is left of
+/// it.
+pub const fn net_field(i: usize) -> [i32; 4] {
+    let y = 280 + i as i32 * 32;
+    [NET_VALUE_X, y, NET_VALUE_X + 200, y + 24]
+}
+
+pub const NET_MESSAGE: [i32; 4] = [MARGIN, 412, CLIENT.0 - MARGIN, 434];
+pub const NET_BACK: [i32; 4] = [MARGIN, CLIENT.1 - MARGIN - 30, MARGIN + 150, CLIENT.1 - MARGIN];
+pub const NET_APPLY: [i32; 4] = RESTORE;

@@ -25,6 +25,7 @@
 
 pub mod afd;
 pub mod config;
+pub mod view;
 
 use crate::drivers::net::{self as dev, Checksum, Interface, L4Checksum, Link, RxInfo, Sink, TxChecksum, TxError};
 use crate::sched::{Mutex, WaitQueue};
@@ -35,7 +36,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use opos_net::stack::{Datagram, EchoEvent, Error, Event, Family, SocketId, Stack, TcpInfo, Timing};
+use opos_net::stack::{Datagram, EchoEvent, EchoOptions, Error, Event, Family, SocketId, Stack, TcpInfo, Timing};
 use opos_net::tcp::State;
 use opos_net::{Driver, IpAddr, Ipv4, Ipv6, SockAddr};
 
@@ -105,6 +106,7 @@ impl Sink for StackSink {
             stamp(iface.index, true);
         }
         with(|s, d, now| s.set_link(now, d, iface.index, link.up));
+        view::changed();
     }
 }
 
@@ -214,6 +216,7 @@ pub fn with<R>(f: impl FnOnce(&mut Stack, &mut dyn Driver, u64) -> R) -> Option<
     }
     for (e, guid, forgot, now) in events {
         handle_event(&e, &guid, forgot, now);
+        view::changed();
         let seq = EVENT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         let mut log = EVENTS.lock();
         if log.len() >= 256 {
@@ -505,6 +508,28 @@ impl Pinger {
     pub fn send(&self, dst: impl Into<IpAddr>, seq: u16, data: &[u8], df: bool) -> Result<(), Error> {
         let dst = dst.into();
         with(|s, d, now| s.echo_send(now, d, self.0, dst, seq, data, df)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// [`send`](Self::send) with IcmpSendEcho's options.
+    pub fn send_with(&self, dst: impl Into<IpAddr>, seq: u16, data: &[u8], o: EchoOptions) -> Result<(), Error> {
+        let dst = dst.into();
+        with(|s, d, now| s.echo_send_with(now, d, self.0, dst, seq, data, o)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// [`recv`](Self::recv) for a program's thread: gives up when the
+    /// thread is being killed.
+    pub fn recv_killable(&self, timeout_ms: u64) -> Option<EchoEvent> {
+        let deadline = crate::arch::cpu::rdtsc().saturating_add(time::us_to_ticks(timeout_ms * 1000));
+        loop {
+            let seen = SOCKET_SEQ.load(Ordering::Acquire);
+            if let Ok(e) = with(|s, _, _| s.echo_recv(self.0))? {
+                return Some(e);
+            }
+            let r = SOCKET_WAIT.wait_timeout(|| SOCKET_SEQ.load(Ordering::Acquire) != seen, Some(deadline), crate::proc::current_killed);
+            if r != crate::sched::WaitResult::Satisfied && (crate::arch::cpu::rdtsc() >= deadline || crate::proc::current_killed()) {
+                return None;
+            }
+        }
     }
 
     /// The next reply or error, waiting up to `timeout_ms`.

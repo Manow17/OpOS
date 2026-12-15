@@ -405,6 +405,48 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             let info = crate::net::resolver_info();
             reply(p, ep, iosb, event, apc, apc_context, out, &info.to_bytes())
         }
+        abi::NET_STATE | abi::NET_SOCKETS => {
+            need(out_len, abi::NetHeader::SIZE)?;
+            let room = out_len.min(16 << 20);
+            probe_write(out, room)?;
+            let b = if code == abi::NET_STATE { crate::net::view::state(room) } else { crate::net::view::sockets(room) };
+            reply(p, ep, iosb, event, apc, apc_context, out, &b)
+        }
+        abi::NET_ECHO => {
+            need(in_len, abi::EchoRequest::SIZE)?;
+            need(out_len, abi::EchoReply::SIZE)?;
+            let mut rb = [0u8; abi::EchoRequest::SIZE];
+            uaccess::copy_from_user(&mut rb, inp)?;
+            let req = abi::EchoRequest::decode(&rb);
+            let len = req.data_len as usize;
+            if len > abi::MAX_ECHO {
+                return Err(INVALID_PARAMETER);
+            }
+            let mut data = alloc::vec![0u8; len];
+            if len > 0 {
+                uaccess::copy_from_user(&mut data, req.data)?;
+            }
+            let room = out_len.min(abi::EchoReply::SIZE + abi::MAX_ECHO);
+            probe_write(out, room)?;
+            let (r, got) = crate::net::view::echo(&req, &data)?;
+            let mut b = alloc::vec![0u8; abi::EchoReply::SIZE];
+            r.encode(&mut b);
+            b.extend_from_slice(&got[..got.len().min(room - abi::EchoReply::SIZE)]);
+            reply(p, ep, iosb, event, apc, apc_context, out, &b)
+        }
+        abi::NET_WAIT_CHANGE => {
+            need(in_len, 12)?;
+            need(out_len, 8)?;
+            probe_write(out, 8)?;
+            let (seen, ms) = (read::<u64>(inp)?, read::<u32>(inp + 8)?);
+            let now = crate::net::view::wait_change(seen, ms);
+            reply(p, ep, iosb, event, apc, apc_context, out, &now.to_le_bytes())
+        }
+        abi::NET_CONFIGURE => {
+            need(in_len, 4)?;
+            let index = read::<u32>(inp)?;
+            done(p, ep, iosb, event, apc, apc_context, crate::net::view::configure(index))
+        }
         abi::EVENT_SELECT => {
             need(in_len, 16)?;
             let (h, mask, flags) = (read::<u64>(inp)?, read::<u32>(inp + 8)?, read::<u32>(inp + 12)?);

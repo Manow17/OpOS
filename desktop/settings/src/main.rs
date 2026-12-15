@@ -12,7 +12,10 @@
 //! * Animations: whether windows and the shell's panels animate;
 //! * Display: the screen's size and colours, read-only (OpOS takes the
 //!   firmware's mode when it starts);
-//! * System: processors, memory, OpOS's version, how long it has run.
+//! * System: processors, memory, OpOS's version, how long it has run;
+//! * Network (a page of its own, from the Network button or
+//!   `settings network`): the network adapter's state, DHCP or a static
+//!   IPv4 address, and DNS servers (`network.rs`).
 //!
 //! A choice takes effect at once and is kept: Settings writes it to the
 //! registry (`theme::SETTINGS_KEY` under HKEY_CURRENT_USER; the mode where
@@ -25,6 +28,9 @@
 //! take the new accent, the compositor draws every frame in the new mode.
 //! The shell reads the registry when it starts, so the choices outlast
 //! it. Restore defaults puts everything back (dark, OpOS's default).
+//!
+//! `settings /network dhcp` and `settings /network static ADDRESS MASK
+//! [GATEWAY] [DNS,...]` apply a network configuration without the window.
 
 #![no_std]
 #![no_main]
@@ -32,8 +38,10 @@
 extern crate alloc;
 
 mod layout;
+mod network;
 
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use opos_dllmem as _;
 use opos_dllrt as _;
@@ -62,6 +70,13 @@ const ID_ANIMATIONS: usize = 400;
 const ID_RESTORE: usize = 401;
 const ID_LIGHT: usize = 402;
 const ID_DARK: usize = 403;
+const ID_NETWORK: usize = 404;
+const ID_BACK: usize = 405;
+const ID_AUTO: usize = 406;
+const ID_MANUAL: usize = 407;
+const ID_APPLY: usize = 408;
+/// The network page's fields: address, mask, gateway, DNS servers.
+const ID_FIELD: usize = 410;
 const TIMER: usize = 1;
 const ODT_BUTTON: u32 = 4;
 /// Not resizable: no thick frame, no maximize box.
@@ -71,6 +86,7 @@ const TEXT: u32 = 0x1B1F26;
 const TEXT_DIM: u32 = 0x5F6875;
 const LINE: u32 = 0xD8DCE2;
 const WINDOW: u32 = 0xFFFFFF;
+const ERROR: u32 = 0xC42B1C;
 
 /// The choices.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -184,6 +200,22 @@ struct Settings {
     cpus: u32,
     memory: u64,
     screen: (i32, i32),
+    /// The appearance page's controls (hidden on the network page).
+    appearance: Vec<usize>,
+    net: Net,
+    /// The network page shows.
+    network_page: bool,
+}
+
+/// The network page's controls and what it shows.
+struct Net {
+    controls: Vec<usize>,
+    auto: usize,
+    manual: usize,
+    fields: [usize; 4],
+    adapter: Option<network::Adapter>,
+    message: String,
+    error: bool,
 }
 
 static STATE: State<Settings> = State::new();
@@ -194,6 +226,10 @@ pub extern "system" fn start() -> ! {
 }
 
 fn run() -> u32 {
+    let args = arguments();
+    if let Some(rest) = args.strip_prefix("/network") {
+        return network::command(rest);
+    }
     if !app::register(CLASS, wndproc) {
         say!("settings: cannot register its window class");
         return 1;
@@ -212,7 +248,21 @@ fn run() -> u32 {
         app::control(main, "BUTTON", "Dark", BS_RADIOBUTTON, 0, ID_DARK, layout::MODE_DARK),
     ];
     let restore = app::control(main, "BUTTON", "Restore defaults", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_RESTORE, layout::RESTORE);
-    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 {
+    let network = app::control(main, "BUTTON", "Network...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_NETWORK, layout::NETWORK);
+    let net = Net {
+        controls: Vec::new(),
+        auto: app::control(main, "BUTTON", "Automatic (DHCP)", BS_RADIOBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_AUTO, layout::NET_AUTO),
+        manual: app::control(main, "BUTTON", "Manual", BS_RADIOBUTTON, 0, ID_MANUAL, layout::NET_MANUAL),
+        fields: core::array::from_fn(|i| app::control(main, "EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP, WS_EX_CLIENTEDGE, ID_FIELD + i, layout::net_field(i))),
+        adapter: None,
+        message: String::new(),
+        error: false,
+    };
+    let back = app::control(main, "BUTTON", "Back", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_BACK, layout::NET_BACK);
+    let apply = app::control(main, "BUTTON", "Apply", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_APPLY, layout::NET_APPLY);
+    let mut net = net;
+    net.controls = alloc::vec![net.auto, net.manual, net.fields[0], net.fields[1], net.fields[2], net.fields[3], back, apply];
+    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 || network == 0 || net.controls.contains(&0) {
         say!("settings: cannot create its controls");
         return 1;
     }
@@ -223,6 +273,12 @@ fn run() -> u32 {
     let (total, _) = memory();
     // SAFETY: plain calls.
     let screen = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
+    let mut appearance: Vec<usize> = wallpapers.iter().chain(&accents).copied().collect();
+    appearance.extend([animations, modes[0], modes[1], restore, network]);
+    for &h in &net.controls {
+        // SAFETY: a plain call on our own control.
+        unsafe { ShowWindow(h, SW_HIDE) };
+    }
     STATE.set(Settings {
         main,
         wallpapers,
@@ -236,7 +292,13 @@ fn run() -> u32 {
         cpus: processors(),
         memory: total,
         screen,
+        appearance,
+        net,
+        network_page: false,
     });
+    if args.eq_ignore_ascii_case("network") {
+        STATE.with(|s| s.show_network(true));
+    }
     // SAFETY: plain calls.
     unsafe {
         SetTimer(main, TIMER, 1000, 0);
@@ -270,8 +332,141 @@ fn blit(hdc: usize, img: &Image, x: i32, y: i32) {
     unsafe { SetDIBitsToDevice(hdc, x, y, img.width, img.height, 0, 0, 0, img.height, img.pixels.as_ptr().cast(), bmi.as_ptr(), 0) };
 }
 
+/// The text of edit control `h`.
+fn text_of(h: usize) -> String {
+    let mut b = [0u16; 128];
+    // SAFETY: a buffer of 128 characters.
+    let n = unsafe { GetWindowTextW(h, b.as_mut_ptr(), b.len() as i32) }.max(0) as usize;
+    String::from_utf16_lossy(&b[..n.min(b.len())])
+}
+
+fn set_text(h: usize, s: &str) {
+    let w = wide(s);
+    // SAFETY: a terminated string.
+    unsafe { SetWindowTextW(h, w.as_ptr()) };
+}
+
 impl Settings {
+    /// Shows the network page (or the appearance page again).
+    fn show_network(&mut self, on: bool) {
+        self.network_page = on;
+        let (show, hide) = if on { (&self.net.controls, &self.appearance) } else { (&self.appearance, &self.net.controls) };
+        // SAFETY: plain calls on our own controls.
+        unsafe {
+            for &h in hide {
+                ShowWindow(h, SW_HIDE);
+            }
+            for &h in show {
+                ShowWindow(h, SW_SHOW);
+            }
+        }
+        if on {
+            self.net.adapter = network::adapter();
+            self.net.message.clear();
+            let (dhcp, ip, mask, gw, dns) = self.net.adapter.as_ref().map_or((true, String::new(), String::new(), String::new(), String::new()), |a| network::stored(&a.guid));
+            // A static address not kept yet: the one the adapter has.
+            let current = self.net.adapter.as_ref().and_then(|a| a.v4.first().copied());
+            let ip = if ip.is_empty() { current.map(|c| network::v4_text(c.0)).unwrap_or_default() } else { ip };
+            let mask = if mask.is_empty() { current.map(|c| network::v4_text(network::mask_of(c.1))).unwrap_or_default() } else { mask };
+            for (h, t) in self.net.fields.iter().zip([ip.as_str(), mask.as_str(), gw.as_str(), dns.as_str()]) {
+                set_text(*h, t);
+            }
+            self.choose_dhcp(dhcp);
+            // SAFETY: a plain call.
+            unsafe { SetFocus(if dhcp { self.net.auto } else { self.net.manual }) };
+        }
+        // SAFETY: a plain call.
+        unsafe { InvalidateRect(self.main, core::ptr::null(), 0) };
+    }
+
+    /// Checks DHCP or Manual; the address fields are for Manual.
+    fn choose_dhcp(&self, dhcp: bool) {
+        // SAFETY: plain calls on our own controls.
+        unsafe {
+            SendMessageW(self.net.auto, BM_SETCHECK, usize::from(dhcp), 0);
+            SendMessageW(self.net.manual, BM_SETCHECK, usize::from(!dhcp), 0);
+            for &h in &self.net.fields[..3] {
+                EnableWindow(h, i32::from(!dhcp));
+            }
+        }
+    }
+
+    fn apply_network(&mut self) {
+        // SAFETY: a plain message to our own radio button.
+        let dhcp = unsafe { SendMessageW(self.net.auto, BM_GETCHECK, 0, 0) } == 1;
+        let [ip, mask, gw, dns] = self.net.fields.map(text_of);
+        let result = match (&self.net.adapter, network::validate(dhcp, &ip, &mask, &gw, &dns)) {
+            (None, _) => Err(String::from("There is no network adapter.")),
+            (_, Err(e)) => Err(String::from(e)),
+            (Some(a), Ok(c)) => network::apply(a.index, &a.guid, &c).map(|()| c),
+        };
+        match result {
+            Ok(c) => {
+                self.net.error = false;
+                self.net.message = if c.dhcp {
+                    String::from("Saved: the adapter gets its address from DHCP.")
+                } else {
+                    format!("Saved: the adapter has {} now and when OpOS starts.", network::v4_text(c.address))
+                };
+                say!("settings: network: {}", self.net.message);
+            }
+            Err(e) => {
+                self.net.error = true;
+                say!("settings: network: {e}");
+                self.net.message = e;
+            }
+        }
+        self.net.adapter = network::adapter();
+        // SAFETY: a plain call.
+        unsafe { InvalidateRect(self.main, core::ptr::null(), 0) };
+    }
+
+    fn paint_network(&self, d: Dc) {
+        let (w, h) = layout::CLIENT;
+        let m = layout::MARGIN;
+        d.fill([0, 0, w, h], WINDOW);
+        let old = d.font(self.title);
+        d.text("Network", [m, layout::NET_TITLE, w - m, layout::NET_TITLE + layout::TITLE_HEIGHT], TEXT, DT_LEFT);
+        d.text("IP assignment", [m, layout::NET_ASSIGN_TITLE, w - m, layout::NET_ASSIGN_TITLE + layout::TITLE_HEIGHT], TEXT, DT_LEFT);
+        d.font(gdi::gui_font());
+        let y = layout::NET_ADAPTER;
+        let Some(a) = &self.net.adapter else {
+            d.text("There is no network adapter.", [m, y, w - m, y + layout::LINE], TEXT_DIM, DT_LEFT);
+            d.font(old);
+            return;
+        };
+        d.text(&format!("{} ({})", a.name, a.description), [m, y, w - m, y + layout::LINE], TEXT_DIM, DT_LEFT);
+        let v4: Vec<String> = a.v4.iter().map(|(ip, p)| format!("{} / {}", network::v4_text(*ip), network::v4_text(network::mask_of(*p)))).collect();
+        let v4 = if v4.is_empty() { String::from("None") } else { format!("{}{}", v4.join(", "), if a.dhcp { " (DHCP)" } else { " (manual)" }) };
+        let list = |v: &[String]| if v.is_empty() { String::from("None") } else { v.join(", ") };
+        let rows = [
+            ("Status", String::from(if a.up { "Connected" } else { "Not connected" })),
+            ("Physical address", a.mac.clone()),
+            ("IPv4 address", v4),
+            ("Default gateway", list(&a.gateways)),
+            ("DNS servers", list(&a.dns)),
+            ("IPv6 address", list(&a.v6)),
+        ];
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let ry = layout::NET_STATUS + i as i32 * layout::LINE;
+            d.text(label, [m, ry, layout::NET_VALUE_X, ry + layout::LINE], TEXT_DIM, DT_LEFT);
+            d.text(value, [layout::NET_VALUE_X, ry, w - m, ry + layout::LINE], TEXT, DT_LEFT);
+        }
+        for (i, label) in ["IP address", "Subnet mask", "Default gateway", "DNS servers"].iter().enumerate() {
+            let r = layout::net_field(i);
+            d.text(label, [m, r[1] + 4, r[0] - 8, r[3]], TEXT, DT_LEFT);
+        }
+        let r = layout::net_field(3);
+        d.text("Commas between servers", [r[2] + 12, r[1] + 4, w - m, r[3]], TEXT_DIM, DT_LEFT);
+        d.text(&self.net.message, layout::NET_MESSAGE, if self.net.error { ERROR } else { TEXT }, DT_LEFT);
+        d.font(old);
+    }
+
     fn paint(&self, d: Dc) {
+        if self.network_page {
+            self.paint_network(d);
+            return;
+        }
         let (w, h) = layout::CLIENT;
         d.fill([0, 0, w, h], WINDOW);
         let old = d.font(self.title);
@@ -373,6 +568,15 @@ impl Settings {
     fn handle(&mut self, h: usize, m: u32, wp: usize, lp: isize) -> Option<isize> {
         match m {
             WM_PAINT => app::paint(h, |dc, _| self.paint(dc)),
+            WM_TIMER if wp == TIMER && self.network_page => {
+                // The adapter's state, if it changed (DHCP, the link).
+                let a = network::adapter();
+                if a != self.net.adapter {
+                    self.net.adapter = a;
+                    // SAFETY: a plain call.
+                    unsafe { InvalidateRect(self.main, &layout::NET_STATUS_AREA, 0) };
+                }
+            }
             WM_TIMER if wp == TIMER => {
                 // Only the up time changes.
                 // SAFETY: a plain call.
@@ -387,6 +591,13 @@ impl Settings {
                 self.draw_button(di);
                 return Some(1);
             }
+            WM_COMMAND if hiword(wp) == BN_CLICKED && matches!(loword(wp) as usize, ID_NETWORK | ID_BACK | ID_AUTO | ID_MANUAL | ID_APPLY) => match loword(wp) as usize {
+                ID_NETWORK => self.show_network(true),
+                ID_BACK => self.show_network(false),
+                ID_AUTO => self.choose_dhcp(true),
+                ID_MANUAL => self.choose_dhcp(false),
+                _ => self.apply_network(),
+            },
             WM_COMMAND if hiword(wp) == BN_CLICKED => {
                 let id = loword(wp) as usize;
                 let mut c = self.choices;

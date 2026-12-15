@@ -191,6 +191,15 @@ impl Run<'_> {
 
     /// Frames until nothing has changed for six of them and nothing
     /// animates.
+    /// Frames for `ms` milliseconds, for what the scene cannot see
+    /// change (a program's state that comes in time).
+    pub fn wait_ms(&mut self, ms: u64) {
+        let end = sys::now() + ms * sys::frequency() / 1000;
+        while sys::now() < end {
+            self.frame();
+        }
+    }
+
     pub fn settle(&mut self) {
         let mut quiet = 0;
         for _ in 0..MAX_FRAMES {

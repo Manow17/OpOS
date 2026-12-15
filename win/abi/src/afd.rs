@@ -103,6 +103,534 @@ pub const INFO: u32 = code(14);
 /// sockets' own codes, which grow from 15.
 pub const RESOLVER: u32 = code(64);
 
+// Piece 11: iphlpapi. These work on any socket, as RESOLVER does, and are
+// numbered apart from the sockets' own codes (1-20) and RESOLVER (64).
+
+/// out: [`NetHeader`], then its interfaces ([`NetInterface`]), addresses
+/// ([`NetAddress`]), routes ([`NetRoute`]) and DNS servers
+/// ([`NetServer`]), each record [`NetHeader::RECORD`]-aligned at its own
+/// size. The header always fits (the buffer must hold it); records that
+/// do not fit are left out, and `needed` says how many bytes all of them
+/// take. Routes are as Windows lists them (connected, host and broadcast
+/// routes of every address, multicast and limited broadcast routes of
+/// every interface, default routes).
+pub const NET_STATE: u32 = code(80);
+/// out: [`NetHeader`] (only `needed` and `sockets`), then the TCP
+/// connections and listeners and the bound UDP sockets
+/// ([`NetSocket`]), with their owners' process ids.
+pub const NET_SOCKETS: u32 = code(81);
+/// in: [`EchoRequest`]. out: [`EchoReply`], then the reply's data (as much
+/// as fits). Waits in the call for the reply, an error or the timeout.
+pub const NET_ECHO: u32 = code(82);
+/// in: u64, the last change number seen, then u32 milliseconds to wait at
+/// most. out: u64, the change number now (the same: nothing changed in
+/// that time). A change is an address coming or going, a lease, a link,
+/// a configuration applied.
+pub const NET_WAIT_CHANGE: u32 = code(83);
+/// in: u32, an interface index: applies the interface's TCP/IP
+/// configuration as the registry now has it (`EnableDHCP`, `IPAddress`,
+/// `SubnetMask`, `DefaultGateway`; `NameServer` is read when used), as
+/// Windows does when its adapter's settings are changed.
+pub const NET_CONFIGURE: u32 = code(84);
+
+/// Little-endian fields of the records below, read and written at fixed
+/// offsets (the records cross the system call as bytes).
+fn put(b: &mut [u8], at: usize, v: &[u8]) {
+    b[at..at + v.len()].copy_from_slice(v);
+}
+fn get<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
+    let mut o = [0u8; N];
+    o.copy_from_slice(&b[at..at + N]);
+    o
+}
+fn get_u16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes(get(b, at))
+}
+fn get_u32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(get(b, at))
+}
+fn get_u64(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(get(b, at))
+}
+/// ASCII text in a fixed field, zero-padded (cut to the field).
+fn put_text(b: &mut [u8], at: usize, len: usize, t: &[u8]) {
+    let n = t.len().min(len);
+    b[at..at + n].copy_from_slice(&t[..n]);
+    b[at + n..at + len].fill(0);
+}
+fn get_text<const N: usize>(b: &[u8], at: usize) -> ([u8; N], usize) {
+    let t: [u8; N] = get(b, at);
+    let n = t.iter().position(|&c| c == 0).unwrap_or(N);
+    (t, n)
+}
+
+/// [`NET_STATE`]'s and [`NET_SOCKETS`]'s header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetHeader {
+    /// Bytes the whole answer takes.
+    pub needed: u32,
+    pub interfaces: u32,
+    pub addresses: u32,
+    pub routes: u32,
+    pub servers: u32,
+    pub sockets: u32,
+    /// The change number now (as [`NET_WAIT_CHANGE`] gives it).
+    pub change: u64,
+}
+
+impl NetHeader {
+    pub const SIZE: usize = 32;
+    pub fn encode(&self, b: &mut [u8]) {
+        for (k, v) in [self.needed, self.interfaces, self.addresses, self.routes, self.servers, self.sockets].iter().enumerate() {
+            put(b, 4 * k, &v.to_le_bytes());
+        }
+        put(b, 24, &self.change.to_le_bytes());
+    }
+    pub fn decode(b: &[u8]) -> NetHeader {
+        NetHeader { needed: get_u32(b, 0), interfaces: get_u32(b, 4), addresses: get_u32(b, 8), routes: get_u32(b, 12), servers: get_u32(b, 16), sockets: get_u32(b, 20), change: get_u64(b, 24) }
+    }
+}
+
+/// An interface ([`NET_STATE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetInterface {
+    pub index: u32,
+    /// IF_TYPE_* (6 Ethernet, 24 loopback).
+    pub if_type: u32,
+    pub luid: u64,
+    /// The interface's GUID as Windows lays one out in memory.
+    pub guid: [u8; 16],
+    pub mac: [u8; 8],
+    pub mac_len: u32,
+    pub mtu: u32,
+    /// [`IF_UP`] and the others.
+    pub flags: u32,
+    /// The link's speed in megabits a second (0: unknown).
+    pub mbps: u32,
+    /// The IPv4 default gateway (static, or the lease's router; zeros:
+    /// none).
+    pub gateway: [u8; 4],
+    /// The DHCP server of the lease (zeros: none).
+    pub dhcp_server: [u8; 4],
+    /// When the lease was obtained and when it ends (FILETIME; 0: no
+    /// lease, u64::MAX: never ends).
+    pub lease_obtained: u64,
+    pub lease_expires: u64,
+    pub rx_bytes: u64,
+    pub rx_frames: u64,
+    pub tx_bytes: u64,
+    pub tx_frames: u64,
+    pub rx_errors: u64,
+    pub tx_errors: u64,
+    pub tx_discards: u64,
+    /// The connection's name ("Ethernet"), ASCII.
+    pub name: [u8; 64],
+    pub name_len: usize,
+    /// What the device is ("virtio-net 00:03.0").
+    pub description: [u8; 96],
+    pub description_len: usize,
+    /// The interface's DNS suffix (static `Domain`, else DHCP's).
+    pub suffix: [u8; 88],
+    pub suffix_len: usize,
+}
+
+/// [`NetInterface::flags`]: the link is up.
+pub const IF_UP: u32 = 1;
+/// DHCP is on (the registry's `EnableDHCP`).
+pub const IF_DHCP: u32 = 2;
+/// IPv4 runs on it.
+pub const IF_IPV4: u32 = 4;
+/// IPv6 runs on it.
+pub const IF_IPV6: u32 = 8;
+/// The DNS servers are static (the registry's `NameServer`).
+pub const IF_STATIC_DNS: u32 = 16;
+
+impl NetInterface {
+    pub const SIZE: usize = 384;
+    pub const fn zeroed() -> NetInterface {
+        NetInterface {
+            index: 0,
+            if_type: 0,
+            luid: 0,
+            guid: [0; 16],
+            mac: [0; 8],
+            mac_len: 0,
+            mtu: 0,
+            flags: 0,
+            mbps: 0,
+            gateway: [0; 4],
+            dhcp_server: [0; 4],
+            lease_obtained: 0,
+            lease_expires: 0,
+            rx_bytes: 0,
+            rx_frames: 0,
+            tx_bytes: 0,
+            tx_frames: 0,
+            rx_errors: 0,
+            tx_errors: 0,
+            tx_discards: 0,
+            name: [0; 64],
+            name_len: 0,
+            description: [0; 96],
+            description_len: 0,
+            suffix: [0; 88],
+            suffix_len: 0,
+        }
+    }
+    pub fn set_name(&mut self, t: &[u8]) {
+        let n = t.len().min(self.name.len());
+        self.name = [0; 64];
+        self.name[..n].copy_from_slice(&t[..n]);
+        self.name_len = n;
+    }
+    pub fn set_description(&mut self, t: &[u8]) {
+        let n = t.len().min(self.description.len());
+        self.description = [0; 96];
+        self.description[..n].copy_from_slice(&t[..n]);
+        self.description_len = n;
+    }
+    pub fn set_suffix(&mut self, t: &[u8]) {
+        let n = t.len().min(self.suffix.len());
+        self.suffix = [0; 88];
+        self.suffix[..n].copy_from_slice(&t[..n]);
+        self.suffix_len = n;
+    }
+    pub fn name(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+    pub fn description(&self) -> &[u8] {
+        &self.description[..self.description_len]
+    }
+    pub fn suffix(&self) -> &[u8] {
+        &self.suffix[..self.suffix_len]
+    }
+    pub fn encode(&self, b: &mut [u8]) {
+        put(b, 0, &self.index.to_le_bytes());
+        put(b, 4, &self.if_type.to_le_bytes());
+        put(b, 8, &self.luid.to_le_bytes());
+        put(b, 16, &self.guid);
+        put(b, 32, &self.mac);
+        put(b, 40, &self.mac_len.to_le_bytes());
+        put(b, 44, &self.mtu.to_le_bytes());
+        put(b, 48, &self.flags.to_le_bytes());
+        put(b, 52, &self.mbps.to_le_bytes());
+        put(b, 56, &self.gateway);
+        put(b, 60, &self.dhcp_server);
+        for (k, v) in [self.lease_obtained, self.lease_expires, self.rx_bytes, self.rx_frames, self.tx_bytes, self.tx_frames, self.rx_errors, self.tx_errors, self.tx_discards].iter().enumerate() {
+            put(b, 64 + 8 * k, &v.to_le_bytes());
+        }
+        put_text(b, 136, 64, self.name());
+        put_text(b, 200, 96, self.description());
+        put_text(b, 296, 88, self.suffix());
+    }
+    pub fn decode(b: &[u8]) -> NetInterface {
+        let (name, name_len) = get_text::<64>(b, 136);
+        let (description, description_len) = get_text::<96>(b, 200);
+        let (suffix, suffix_len) = get_text::<88>(b, 296);
+        let q = |k: usize| get_u64(b, 64 + 8 * k);
+        NetInterface {
+            index: get_u32(b, 0),
+            if_type: get_u32(b, 4),
+            luid: get_u64(b, 8),
+            guid: get(b, 16),
+            mac: get(b, 32),
+            mac_len: get_u32(b, 40).min(8),
+            mtu: get_u32(b, 44),
+            flags: get_u32(b, 48),
+            mbps: get_u32(b, 52),
+            gateway: get(b, 56),
+            dhcp_server: get(b, 60),
+            lease_obtained: q(0),
+            lease_expires: q(1),
+            rx_bytes: q(2),
+            rx_frames: q(3),
+            tx_bytes: q(4),
+            tx_frames: q(5),
+            rx_errors: q(6),
+            tx_errors: q(7),
+            tx_discards: q(8),
+            name,
+            name_len,
+            description,
+            description_len,
+            suffix,
+            suffix_len,
+        }
+    }
+}
+
+/// A unicast address ([`NET_STATE`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetAddress {
+    pub iface: u32,
+    /// AF_INET (2) or AF_INET6 (23); an IPv4 address is in `addr[..4]`.
+    pub family: u16,
+    pub prefix: u8,
+    /// NL_DAD_STATE: 1 tentative, 2 duplicate, 3 deprecated, 4 preferred.
+    pub dad: u8,
+    /// NL_PREFIX_ORIGIN and NL_SUFFIX_ORIGIN (Windows's numbers).
+    pub prefix_origin: u8,
+    pub suffix_origin: u8,
+    /// Seconds left (u32::MAX: for ever).
+    pub valid: u32,
+    pub preferred: u32,
+    pub addr: [u8; 16],
+}
+
+impl NetAddress {
+    pub const SIZE: usize = 40;
+    pub fn encode(&self, b: &mut [u8]) {
+        put(b, 0, &self.iface.to_le_bytes());
+        put(b, 4, &self.family.to_le_bytes());
+        put(b, 6, &[self.prefix, self.dad, self.prefix_origin, self.suffix_origin, 0, 0]);
+        put(b, 12, &self.valid.to_le_bytes());
+        put(b, 16, &self.preferred.to_le_bytes());
+        put(b, 20, &self.addr);
+        put(b, 36, &[0; 4]);
+    }
+    pub fn decode(b: &[u8]) -> NetAddress {
+        NetAddress { iface: get_u32(b, 0), family: get_u16(b, 4), prefix: b[6], dad: b[7], prefix_origin: b[8], suffix_origin: b[9], valid: get_u32(b, 12), preferred: get_u32(b, 16), addr: get(b, 20) }
+    }
+}
+
+/// A route ([`NET_STATE`]), as MIB_IPFORWARD_ROW2 has it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetRoute {
+    pub iface: u32,
+    pub family: u16,
+    pub prefix: u8,
+    /// NL_ROUTE_ORIGIN: 0 manual, 1 well known, 2 DHCP, 3 router
+    /// advertisement.
+    pub origin: u8,
+    /// NL_ROUTE_PROTOCOL (MIB_IPPROTO_*: 2 local, 3 network management).
+    pub protocol: u32,
+    pub metric: u32,
+    /// [`ROUTE_LOOPBACK`] and the others.
+    pub flags: u32,
+    pub valid: u32,
+    pub preferred: u32,
+    pub dest: [u8; 16],
+    pub next_hop: [u8; 16],
+}
+
+/// [`NetRoute::flags`]: the route's packets stay on this host.
+pub const ROUTE_LOOPBACK: u32 = 1;
+pub const ROUTE_IMMORTAL: u32 = 2;
+pub const ROUTE_AUTOCONF: u32 = 4;
+
+impl NetRoute {
+    pub const SIZE: usize = 64;
+    pub fn encode(&self, b: &mut [u8]) {
+        put(b, 0, &self.iface.to_le_bytes());
+        put(b, 4, &self.family.to_le_bytes());
+        put(b, 6, &[self.prefix, self.origin]);
+        for (k, v) in [self.protocol, self.metric, self.flags, self.valid, self.preferred].iter().enumerate() {
+            put(b, 8 + 4 * k, &v.to_le_bytes());
+        }
+        put(b, 28, &self.dest);
+        put(b, 44, &self.next_hop);
+        put(b, 60, &[0; 4]);
+    }
+    pub fn decode(b: &[u8]) -> NetRoute {
+        NetRoute {
+            iface: get_u32(b, 0),
+            family: get_u16(b, 4),
+            prefix: b[6],
+            origin: b[7],
+            protocol: get_u32(b, 8),
+            metric: get_u32(b, 12),
+            flags: get_u32(b, 16),
+            valid: get_u32(b, 20),
+            preferred: get_u32(b, 24),
+            dest: get(b, 28),
+            next_hop: get(b, 44),
+        }
+    }
+}
+
+/// A DNS server of an interface ([`NET_STATE`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetServer {
+    pub iface: u32,
+    pub family: u16,
+    /// [`SERVER_STATIC`] and the others.
+    pub origin: u16,
+    pub addr: [u8; 16],
+}
+
+pub const SERVER_STATIC: u16 = 0;
+pub const SERVER_DHCP: u16 = 1;
+pub const SERVER_ROUTER: u16 = 2;
+
+impl NetServer {
+    pub const SIZE: usize = 24;
+    pub fn encode(&self, b: &mut [u8]) {
+        put(b, 0, &self.iface.to_le_bytes());
+        put(b, 4, &self.family.to_le_bytes());
+        put(b, 6, &self.origin.to_le_bytes());
+        put(b, 8, &self.addr);
+    }
+    pub fn decode(b: &[u8]) -> NetServer {
+        NetServer { iface: get_u32(b, 0), family: get_u16(b, 4), origin: get_u16(b, 6), addr: get(b, 8) }
+    }
+}
+
+/// A TCP connection or listener, or a bound UDP socket ([`NET_SOCKETS`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetSocket {
+    /// IPPROTO_TCP or IPPROTO_UDP.
+    pub protocol: u8,
+    /// AF_INET or AF_INET6.
+    pub family: u8,
+    /// MIB_TCP_STATE (TCP only): 2 listen, 5 established, ...
+    pub state: u8,
+    pub pid: u32,
+    pub local: [u8; 16],
+    pub remote: [u8; 16],
+    pub local_port: u16,
+    pub remote_port: u16,
+    pub local_scope: u32,
+    pub remote_scope: u32,
+    /// When the socket was made (FILETIME; 0: unknown).
+    pub created: u64,
+}
+
+impl NetSocket {
+    pub const SIZE: usize = 64;
+    pub fn encode(&self, b: &mut [u8]) {
+        put(b, 0, &[self.protocol, self.family, self.state, 0]);
+        put(b, 4, &self.pid.to_le_bytes());
+        put(b, 8, &self.local);
+        put(b, 24, &self.remote);
+        put(b, 40, &self.local_port.to_le_bytes());
+        put(b, 42, &self.remote_port.to_le_bytes());
+        put(b, 44, &self.local_scope.to_le_bytes());
+        put(b, 48, &self.remote_scope.to_le_bytes());
+        put(b, 52, &[0; 4]);
+        put(b, 56, &self.created.to_le_bytes());
+    }
+    pub fn decode(b: &[u8]) -> NetSocket {
+        NetSocket {
+            protocol: b[0],
+            family: b[1],
+            state: b[2],
+            pid: get_u32(b, 4),
+            local: get(b, 8),
+            remote: get(b, 24),
+            local_port: get_u16(b, 40),
+            remote_port: get_u16(b, 42),
+            local_scope: get_u32(b, 44),
+            remote_scope: get_u32(b, 48),
+            created: get_u64(b, 56),
+        }
+    }
+}
+
+/// [`NET_ECHO`]'s request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EchoRequest {
+    /// AF_INET or AF_INET6.
+    pub family: u32,
+    pub timeout_ms: u32,
+    /// The TTL or hop limit (0: the system's).
+    pub ttl: u8,
+    pub tos: u8,
+    /// IP_FLAG_DF (2): don't fragment.
+    pub flags: u8,
+    pub data_len: u32,
+    /// The data to send (the caller's memory).
+    pub data: u64,
+    pub dst: [u8; 16],
+    /// The source (zeros: the route's).
+    pub src: [u8; 16],
+    pub scope: u32,
+}
+
+/// [`EchoRequest::flags`]: don't fragment.
+pub const ECHO_DF: u8 = 2;
+/// Most data one echo carries.
+pub const MAX_ECHO: usize = 65_535;
+
+impl EchoRequest {
+    pub const SIZE: usize = 64;
+    pub fn encode(&self, b: &mut [u8]) {
+        put(b, 0, &self.family.to_le_bytes());
+        put(b, 4, &self.timeout_ms.to_le_bytes());
+        put(b, 8, &[self.ttl, self.tos, self.flags, 0]);
+        put(b, 12, &self.data_len.to_le_bytes());
+        put(b, 16, &self.data.to_le_bytes());
+        put(b, 24, &self.dst);
+        put(b, 40, &self.src);
+        put(b, 56, &self.scope.to_le_bytes());
+        put(b, 60, &[0; 4]);
+    }
+    pub fn decode(b: &[u8]) -> EchoRequest {
+        EchoRequest { family: get_u32(b, 0), timeout_ms: get_u32(b, 4), ttl: b[8], tos: b[9], flags: b[10], data_len: get_u32(b, 12), data: get_u64(b, 16), dst: get(b, 24), src: get(b, 40), scope: get_u32(b, 56) }
+    }
+}
+
+/// [`NET_ECHO`]'s answer (the reply's data follows it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EchoReply {
+    /// IP_STATUS: 0 success, 11010 timed out, 11003 host unreachable, ...
+    pub status: u32,
+    /// Milliseconds from the request to the reply.
+    pub rtt_ms: u32,
+    /// The reply's TTL (hop limit), TOS and flags.
+    pub ttl: u8,
+    pub tos: u8,
+    pub flags: u8,
+    /// Bytes of data in the reply (of which as many as fit follow).
+    pub data_len: u32,
+    /// Who answered (the destination, or the router that sent an error).
+    pub from: [u8; 16],
+    pub scope: u32,
+}
+
+impl EchoReply {
+    pub const SIZE: usize = 40;
+    pub fn encode(&self, b: &mut [u8]) {
+        put(b, 0, &self.status.to_le_bytes());
+        put(b, 4, &self.rtt_ms.to_le_bytes());
+        put(b, 8, &[self.ttl, self.tos, self.flags, 0]);
+        put(b, 12, &self.data_len.to_le_bytes());
+        put(b, 16, &self.from);
+        put(b, 32, &self.scope.to_le_bytes());
+        put(b, 36, &[0; 4]);
+    }
+    pub fn decode(b: &[u8]) -> EchoReply {
+        EchoReply { status: get_u32(b, 0), rtt_ms: get_u32(b, 4), ttl: b[8], tos: b[9], flags: b[10], data_len: get_u32(b, 12), from: get(b, 16), scope: get_u32(b, 32) }
+    }
+}
+
+/// IP_STATUS values (ipexport.h).
+pub mod ip_status {
+    pub const SUCCESS: u32 = 0;
+    pub const BUF_TOO_SMALL: u32 = 11001;
+    pub const DEST_NET_UNREACHABLE: u32 = 11002;
+    pub const DEST_HOST_UNREACHABLE: u32 = 11003;
+    pub const DEST_PROT_UNREACHABLE: u32 = 11004;
+    pub const DEST_PORT_UNREACHABLE: u32 = 11005;
+    pub const NO_RESOURCES: u32 = 11006;
+    pub const BAD_OPTION: u32 = 11007;
+    pub const HW_ERROR: u32 = 11008;
+    pub const PACKET_TOO_BIG: u32 = 11009;
+    pub const REQ_TIMED_OUT: u32 = 11010;
+    pub const BAD_REQ: u32 = 11011;
+    pub const BAD_ROUTE: u32 = 11012;
+    pub const TTL_EXPIRED_TRANSIT: u32 = 11013;
+    pub const TTL_EXPIRED_REASSEM: u32 = 11014;
+    pub const PARAM_PROBLEM: u32 = 11015;
+    pub const SOURCE_QUENCH: u32 = 11016;
+    pub const BAD_DESTINATION: u32 = 11018;
+    /// IPv6's "destination unreachable" (no further detail), "time
+    /// exceeded" and a header error.
+    pub const DEST_UNREACHABLE: u32 = 11040;
+    pub const TIME_EXCEEDED: u32 = 11041;
+    pub const BAD_HEADER: u32 = 11042;
+    pub const GENERAL_FAILURE: u32 = 11050;
+}
+
 // Piece 6: Winsock's asynchronous calls and mswsock.
 
 /// in: [`EventSelect`]. WSAEventSelect (and WSAAsyncSelect's part in the
@@ -652,7 +1180,7 @@ mod tests {
 
     #[test]
     fn codes_are_distinct_and_neither_method() {
-        let all = [BIND, CONNECT, LISTEN, ACCEPT, RECV, SEND, SHUTDOWN, GET_NAME, GET_PEER, GET_OPTION, SET_OPTION, POLL, CLOSE, INFO, EVENT_SELECT, ENUM_EVENTS, ACCEPT_INTO, CONNECT_EX, DISCONNECT, KEEPALIVE_VALS];
+        let all = [BIND, CONNECT, LISTEN, ACCEPT, RECV, SEND, SHUTDOWN, GET_NAME, GET_PEER, GET_OPTION, SET_OPTION, POLL, CLOSE, INFO, EVENT_SELECT, ENUM_EVENTS, ACCEPT_INTO, CONNECT_EX, DISCONNECT, KEEPALIVE_VALS, RESOLVER, NET_STATE, NET_SOCKETS, NET_ECHO, NET_WAIT_CHANGE, NET_CONFIGURE];
         for (i, a) in all.iter().enumerate() {
             assert_eq!(a & 3, 3);
             assert_eq!(a >> 16, DEVICE_TYPE);
@@ -666,5 +1194,57 @@ mod tests {
         assert_eq!(wsa_error(status::CONNECTION_REFUSED), wsa::WSAECONNREFUSED);
         assert_eq!(wsa_error(status::OBJECT_TYPE_MISMATCH), wsa::WSAENOTSOCK);
         assert_eq!(wsa_error(0x1234_5678), wsa::WSAEINVAL);
+    }
+
+    /// Every record reads back what was written, in exactly its size.
+    #[test]
+    fn records_round_trip() {
+        let mut i = NetInterface::zeroed();
+        i.index = 2;
+        i.if_type = 6;
+        i.luid = 0x0006_0080_0000_0000;
+        i.guid = [7; 16];
+        i.mac = [0x52, 0x54, 0, 0x12, 0x34, 0x56, 0, 0];
+        i.mac_len = 6;
+        i.mtu = 1500;
+        i.flags = IF_UP | IF_DHCP;
+        i.gateway = [10, 0, 2, 2];
+        i.lease_expires = u64::MAX;
+        i.tx_discards = 9;
+        i.set_name(b"Ethernet");
+        i.set_description(&[b'x'; 200]);
+        i.set_suffix(b"example");
+        let mut b = [0xEEu8; NetInterface::SIZE];
+        i.encode(&mut b);
+        assert_eq!(NetInterface::decode(&b), i);
+        assert_eq!(i.description().len(), 96);
+        let a = NetAddress { iface: 1, family: 23, prefix: 128, dad: 4, prefix_origin: 2, suffix_origin: 2, valid: u32::MAX, preferred: 5, addr: [1; 16] };
+        let mut b = [0xEEu8; NetAddress::SIZE];
+        a.encode(&mut b);
+        assert_eq!(NetAddress::decode(&b), a);
+        let r = NetRoute { iface: 1, family: 2, prefix: 8, origin: 1, protocol: 2, metric: 256, flags: ROUTE_LOOPBACK, valid: 1, preferred: 2, dest: [127; 16], next_hop: [3; 16] };
+        let mut b = [0xEEu8; NetRoute::SIZE];
+        r.encode(&mut b);
+        assert_eq!(NetRoute::decode(&b), r);
+        let v = NetServer { iface: 2, family: 2, origin: SERVER_DHCP, addr: [10, 0, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
+        let mut b = [0xEEu8; NetServer::SIZE];
+        v.encode(&mut b);
+        assert_eq!(NetServer::decode(&b), v);
+        let k = NetSocket { protocol: 6, family: 23, state: 5, pid: 44, local: [1; 16], remote: [2; 16], local_port: 80, remote_port: 50000, local_scope: 3, remote_scope: 4, created: 99 };
+        let mut b = [0xEEu8; NetSocket::SIZE];
+        k.encode(&mut b);
+        assert_eq!(NetSocket::decode(&b), k);
+        let e = EchoRequest { family: 2, timeout_ms: 4000, ttl: 128, tos: 0, flags: ECHO_DF, data_len: 32, data: 0x1234_5678_9ABC, dst: [9; 16], src: [8; 16], scope: 0 };
+        let mut b = [0xEEu8; EchoRequest::SIZE];
+        e.encode(&mut b);
+        assert_eq!(EchoRequest::decode(&b), e);
+        let e = EchoReply { status: 11010, rtt_ms: 3, ttl: 64, tos: 0, flags: 0, data_len: 32, from: [5; 16], scope: 1 };
+        let mut b = [0xEEu8; EchoReply::SIZE];
+        e.encode(&mut b);
+        assert_eq!(EchoReply::decode(&b), e);
+        let h = NetHeader { needed: 1000, interfaces: 2, addresses: 4, routes: 12, servers: 3, sockets: 0, change: 77 };
+        let mut b = [0xEEu8; NetHeader::SIZE];
+        h.encode(&mut b);
+        assert_eq!(NetHeader::decode(&b), h);
     }
 }

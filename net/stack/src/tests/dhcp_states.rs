@@ -411,3 +411,50 @@ fn a_forgotten_address_is_not_asked_for_again() {
     let m = client_msg(&w.take().into_iter().find(|f| f[12..14] == [8, 0]).unwrap()).unwrap();
     assert_eq!(m.kind(), 1);
 }
+
+#[test]
+fn turning_dhcp_off_takes_its_address_and_route_away() {
+    let (mut s, mut w) = client();
+    let server = Server::new(3600);
+    leased(&mut s, &mut w, &server);
+    assert!(s.routes().iter().any(|r| r.iface == IF && r.prefix == 0));
+    // A static address replaces it (Settings' Manual): the client stops,
+    // the lease's address and routes go, and nothing is sent any more.
+    s.disable_dhcp(6 * SEC, &mut w, IF);
+    w.take();
+    let i = s.interface(IF).unwrap();
+    assert!(i.dhcp.is_none() && i.lease.is_none());
+    assert!(i.addrs.is_empty(), "{:?}", i.addrs);
+    assert!(!s.routes().iter().any(|r| r.iface == IF), "{:?}", s.routes());
+    assert!(matches!(s.take_event(), Some(Event::Unbound { addr, .. }) if addr == ME));
+    let static_ip = Ipv4::new(192, 0, 2, 50);
+    s.add_address(6 * SEC, IF, static_ip, 24, Some(PEER)).unwrap();
+    let (_, log) = run(&mut s, &mut w, 6 * SEC, 600 * SEC, &mut |_, _| vec![]);
+    assert!(log.is_empty(), "DHCP messages after it was turned off: {log:?}");
+    let i = s.interface(IF).unwrap();
+    assert_eq!((i.addrs.len(), i.addrs[0].ip, i.addrs[0].usable()), (1, static_ip, true));
+    assert!(s.routes().iter().any(|r| r.iface == IF && r.prefix == 0 && r.gateway == Some(PEER)));
+    // Turned off twice, or on an interface without it: nothing happens.
+    s.disable_dhcp(601 * SEC, &mut w, IF);
+    s.disable_dhcp(601 * SEC, &mut w, 99);
+    assert_eq!(s.interface(IF).unwrap().addrs.len(), 1);
+}
+
+#[test]
+fn turning_dhcp_off_while_it_probes_drops_the_tentative_address() {
+    let (mut s, mut w) = client();
+    let server = Server::new(3600);
+    s.enable_dhcp(0, &mut w, IF, b"OPOS-TEST", None);
+    // Offer and ACK, but stop while the address is still being checked.
+    let (_, _) = run(&mut s, &mut w, 0, SEC / 2, &mut |_, m| match m.kind() {
+        1 => vec![server.reply(m, 2)],
+        3 => vec![server.reply(m, 5)],
+        _ => vec![],
+    });
+    assert!(s.interface(IF).unwrap().addrs.iter().any(|a| !a.usable()));
+    s.disable_dhcp(SEC, &mut w, IF);
+    assert!(s.interface(IF).unwrap().addrs.is_empty());
+    let (_, log) = run(&mut s, &mut w, SEC, 100 * SEC, &mut |_, _| vec![]);
+    assert!(log.is_empty());
+    assert!(s.interface(IF).unwrap().addrs.is_empty());
+}
