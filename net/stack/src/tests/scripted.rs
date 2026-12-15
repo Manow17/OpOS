@@ -521,7 +521,11 @@ fn ports_and_broadcasts() {
     for f in w.take() {
         assert_eq!((seen(&f).dst_mac, seen(&f).src), (BCAST, ME));
     }
-    assert_eq!(s.udp_send_to(1, &mut w, id, PEER, 0, b"b"), Err(Error::Invalid));
+    // Port 0 may be sent to, as on Windows (the peer answers it with
+    // ICMP port unreachable).
+    assert_eq!(s.udp_send_to(1, &mut w, id, PEER, 0, b"b"), Ok(1));
+    assert_eq!(w.take().len(), 1);
+    assert_eq!(s.udp_send_to(1, &mut w, id, Ipv4::UNSPECIFIED, 9, b"b"), Err(Error::Invalid));
     assert_eq!(s.udp_send_to(1, &mut w, id, PEER, 9, &vec![0; 65_508]), Err(Error::MessageSize));
     s.close(id);
     assert_eq!(s.udp_send_to(1, &mut w, id, PEER, 9, b"b"), Err(Error::BadSocket));

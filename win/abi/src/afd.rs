@@ -1,0 +1,380 @@
+//! Sockets between ws2_32 and the kernel (Phase 6 piece 5): OpOS's own
+//! AFD interface. Windows's AFD control codes are private to its Winsock
+//! DLLs, so these need not match them; the file object, the system calls
+//! and the NTSTATUS values are Windows's.
+//!
+//! * A socket is a file object opened with `NtCreateFile` on
+//!   [`ENDPOINT`], with an extended attribute named [`EA_NAME`] whose value
+//!   is an [`OpenPacket`] (family, type, protocol). It is opened for
+//!   asynchronous I/O (Winsock's sockets are overlapped).
+//! * Every call is `NtDeviceIoControlFile` with one of the codes below.
+//!   Buffers are read and written by the kernel, which checks every length
+//!   before reading anything. Requests that cannot finish at once return
+//!   STATUS_PENDING and complete later like any other I/O on the file
+//!   (event, APC, completion port); on a non-blocking socket
+//!   ([`OPT_NONBLOCKING`]) they fail at once with
+//!   STATUS_DEVICE_NOT_READY instead.
+//! * `NtReadFile` and `NtWriteFile` on a socket are [`RECV`] and [`SEND`]
+//!   without flags.
+//! * Addresses are SOCKADDR_IN as Windows lays it out (16 bytes: family,
+//!   port in network order, address, zeros). IPv6 comes with piece 8.
+//!
+//! [`wsa_error`] is the table that turns the statuses the kernel returns
+//! into Winsock's errors.
+
+/// The device a socket is opened on.
+pub const ENDPOINT: &str = "\\Device\\Afd\\Endpoint";
+/// The name of the extended attribute that carries the [`OpenPacket`].
+pub const EA_NAME: &[u8] = b"OpOSAfdOpenPacket";
+
+/// What a socket is (the value of the [`EA_NAME`] attribute).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpenPacket {
+    /// AF_INET (2).
+    pub family: i32,
+    /// SOCK_STREAM (1) or SOCK_DGRAM (2).
+    pub kind: i32,
+    /// IPPROTO_TCP (6) or IPPROTO_UDP (17).
+    pub protocol: i32,
+    pub flags: u32,
+}
+
+pub const AF_INET: i32 = 2;
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+
+/// FILE_DEVICE_NETWORK, the device type of the codes.
+pub const DEVICE_TYPE: u32 = 0x12;
+
+const fn code(function: u32) -> u32 {
+    (DEVICE_TYPE << 16) | (function << 2) | 3
+}
+
+/// in: a SOCKADDR (at least 16 bytes, at most [`MAX_ADDRESS`]). out: the
+/// SOCKADDR_IN bound (16 bytes). Port 0 picks one.
+pub const BIND: u32 = code(1);
+/// in: a SOCKADDR. TCP: pending until connected (STATUS_DEVICE_NOT_READY
+/// on a non-blocking socket, the connection under way). UDP: sets the peer
+/// at once; family AF_UNSPEC (0) forgets it.
+pub const CONNECT: u32 = code(2);
+/// in: u32 backlog.
+pub const LISTEN: u32 = code(3);
+/// out: [`AcceptReply`]. Pending until a connection comes.
+pub const ACCEPT: u32 = code(4);
+/// in: [`Transfer`]. Information: bytes received. A datagram longer than
+/// the buffer: STATUS_BUFFER_OVERFLOW, the part that fits given.
+pub const RECV: u32 = code(5);
+/// in: [`Transfer`]. Information: bytes sent.
+pub const SEND: u32 = code(6);
+/// in: u32 how (0 receive, 1 send, 2 both).
+pub const SHUTDOWN: u32 = code(7);
+/// out: SOCKADDR_IN, the socket's own address.
+pub const GET_NAME: u32 = code(8);
+/// out: SOCKADDR_IN, the peer's.
+pub const GET_PEER: u32 = code(9);
+/// in: u32 option ([`OPT_REUSEADDR`] and the others). out: i32 value.
+pub const GET_OPTION: u32 = code(10);
+/// in: [`OptionRequest`].
+pub const SET_OPTION: u32 = code(11);
+/// in: [`PollRequest`] then `count` [`PollEntry`]s; out: the same, with
+/// each entry's `revents`. Information: entries with events. Pending
+/// until one has (unless `wait` is 0); a cancel ends it with
+/// STATUS_CANCELLED.
+pub const POLL: u32 = code(12);
+/// No buffers. Before closesocket: with SO_LINGER on and a timeout, waits
+/// up to that long for queued data to be sent (the close is abortive if it
+/// is not).
+pub const CLOSE: u32 = code(13);
+/// out: [`Info`].
+pub const INFO: u32 = code(14);
+
+/// Largest address buffer accepted.
+pub const MAX_ADDRESS: usize = 128;
+/// Size of SOCKADDR_IN.
+pub const SOCKADDR_IN: usize = 16;
+/// Most entries in one poll.
+pub const MAX_POLL: usize = 1024;
+/// Most bytes one send hands the kernel at once.
+pub const MAX_SEND: usize = 64 << 20;
+
+/// [`ACCEPT`]'s answer: the new socket's handle in the caller's process,
+/// and its peer's address.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AcceptReply {
+    pub handle: u64,
+    pub addr: [u8; SOCKADDR_IN],
+}
+
+/// [`RECV`] and [`SEND`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Transfer {
+    /// MSG_OOB 1, MSG_PEEK 2, MSG_DONTROUTE 4, MSG_WAITALL 8.
+    pub flags: u32,
+    /// The length of the address at `addr` (send), or 0.
+    pub addr_len: u32,
+    pub buffer: u64,
+    pub length: u64,
+    /// Send: the destination's SOCKADDR, or 0. Receive: where the
+    /// sender's SOCKADDR_IN goes, or 0.
+    pub addr: u64,
+    /// Receive: an i32 that holds the size of the buffer at `addr` and
+    /// gets the length written there, or 0.
+    pub addr_len_ptr: u64,
+}
+
+pub const MSG_OOB: u32 = 1;
+pub const MSG_PEEK: u32 = 2;
+pub const MSG_DONTROUTE: u32 = 4;
+pub const MSG_WAITALL: u32 = 8;
+
+/// [`SET_OPTION`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OptionRequest {
+    pub option: u32,
+    pub value: i32,
+}
+
+/// The options the kernel keeps (ws2_32 maps Winsock's names, levels and
+/// lengths onto these). BOOL options are 0 or 1.
+pub const OPT_REUSEADDR: u32 = 1;
+pub const OPT_EXCLUSIVEADDRUSE: u32 = 2;
+/// l_onoff in the low 16 bits, l_linger in the high 16.
+pub const OPT_LINGER: u32 = 3;
+pub const OPT_RCVBUF: u32 = 4;
+pub const OPT_SNDBUF: u32 = 5;
+/// Milliseconds (ws2_32 does the waiting).
+pub const OPT_RCVTIMEO: u32 = 6;
+pub const OPT_SNDTIMEO: u32 = 7;
+pub const OPT_KEEPALIVE: u32 = 8;
+pub const OPT_BROADCAST: u32 = 9;
+pub const OPT_NODELAY: u32 = 10;
+/// The socket's pending error (a Winsock error number).
+pub const OPT_ERROR: u32 = 11;
+pub const OPT_OOBINLINE: u32 = 12;
+pub const OPT_DEBUG: u32 = 13;
+pub const OPT_DONTROUTE: u32 = 14;
+/// FIONBIO.
+pub const OPT_NONBLOCKING: u32 = 15;
+/// Get only: FIONREAD.
+pub const OPT_READABLE: u32 = 16;
+/// Get only: SIOCATMARK (1: no urgent data waits).
+pub const OPT_ATMARK: u32 = 17;
+/// Get only: listening.
+pub const OPT_ACCEPTCONN: u32 = 18;
+pub const OPT_LAST: u32 = 18;
+
+/// [`POLL`]'s header.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PollRequest {
+    /// 0: report what is ready now and never wait.
+    pub wait: u32,
+    pub count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PollEntry {
+    /// A socket of the caller's.
+    pub handle: u64,
+    /// The events asked for.
+    pub events: u32,
+    /// The events that happened (of those asked for).
+    pub revents: u32,
+}
+
+/// Data to receive (or an error to report: a datagram's ICMP error).
+pub const EV_RECEIVE: u32 = 0x1;
+/// Urgent data (never: OpOS keeps no urgent data).
+pub const EV_OOB: u32 = 0x2;
+/// Room to send.
+pub const EV_SEND: u32 = 0x4;
+/// The peer's FIN.
+pub const EV_DISCONNECT: u32 = 0x8;
+/// The connection was reset or aborted.
+pub const EV_ABORT: u32 = 0x10;
+/// The socket was closed while the poll waited.
+pub const EV_CLOSE: u32 = 0x20;
+/// Connected.
+pub const EV_CONNECT: u32 = 0x40;
+/// A connection to accept.
+pub const EV_ACCEPT: u32 = 0x80;
+/// The connection failed.
+pub const EV_CONNECT_FAIL: u32 = 0x100;
+pub const EV_ALL: u32 = 0x1FF;
+
+/// [`INFO`]: what the socket is and where it stands.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Info {
+    pub family: i32,
+    pub kind: i32,
+    pub protocol: i32,
+    /// [`STATE_OPEN`] and the others.
+    pub state: u32,
+}
+
+pub const STATE_OPEN: u32 = 0;
+pub const STATE_BOUND: u32 = 1;
+pub const STATE_LISTENING: u32 = 2;
+pub const STATE_CONNECTING: u32 = 3;
+pub const STATE_CONNECTED: u32 = 4;
+/// A connection that failed or ended.
+pub const STATE_CLOSED: u32 = 5;
+
+/// The statuses the kernel's endpoints return (Windows's values).
+pub mod status {
+    pub const SUCCESS: i32 = 0;
+    pub const PENDING: i32 = 0x103;
+    pub const BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
+    pub const INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+    pub const INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+    pub const ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
+    pub const ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
+    pub const BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    pub const OBJECT_TYPE_MISMATCH: i32 = 0xC000_0024u32 as i32;
+    pub const NO_MEMORY: i32 = 0xC000_0017u32 as i32;
+    pub const INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32;
+    pub const DEVICE_NOT_READY: i32 = 0xC000_00A3u32 as i32;
+    pub const IO_TIMEOUT: i32 = 0xC000_00B5u32 as i32;
+    pub const PIPE_DISCONNECTED: i32 = 0xC000_00B0u32 as i32;
+    pub const NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+    pub const INVALID_DEVICE_REQUEST: i32 = 0xC000_0010u32 as i32;
+    pub const CANCELLED: i32 = 0xC000_0120u32 as i32;
+    pub const CONNECTION_IN_USE: i32 = 0xC000_0108u32 as i32;
+    pub const LOCAL_DISCONNECT: i32 = 0xC000_013Bu32 as i32;
+    pub const REMOTE_DISCONNECT: i32 = 0xC000_013Cu32 as i32;
+    pub const INVALID_CONNECTION: i32 = 0xC000_0140u32 as i32;
+    pub const INVALID_BUFFER_SIZE: i32 = 0xC000_0206u32 as i32;
+    pub const INVALID_ADDRESS_COMPONENT: i32 = 0xC000_0207u32 as i32;
+    pub const ADDRESS_ALREADY_EXISTS: i32 = 0xC000_020Au32 as i32;
+    pub const CONNECTION_RESET: i32 = 0xC000_020Du32 as i32;
+    pub const CONNECTION_REFUSED: i32 = 0xC000_0236u32 as i32;
+    pub const CONNECTION_ACTIVE: i32 = 0xC000_023Bu32 as i32;
+    pub const NETWORK_UNREACHABLE: i32 = 0xC000_023Cu32 as i32;
+    pub const HOST_UNREACHABLE: i32 = 0xC000_023Du32 as i32;
+    pub const PROTOCOL_UNREACHABLE: i32 = 0xC000_023Eu32 as i32;
+    pub const PORT_UNREACHABLE: i32 = 0xC000_023Fu32 as i32;
+    pub const CONNECTION_ABORTED: i32 = 0xC000_0241u32 as i32;
+    /// An address of a family other than AF_INET (OpOS's use: Winsock's
+    /// WSAEAFNOSUPPORT).
+    pub const INVALID_ADDRESS: i32 = 0xC000_0141u32 as i32;
+}
+
+/// Winsock's errors.
+pub mod wsa {
+    pub const WSAEINTR: i32 = 10004;
+    pub const WSAEBADF: i32 = 10009;
+    pub const WSAEACCES: i32 = 10013;
+    pub const WSAEFAULT: i32 = 10014;
+    pub const WSAEINVAL: i32 = 10022;
+    pub const WSAEMFILE: i32 = 10024;
+    pub const WSAEWOULDBLOCK: i32 = 10035;
+    pub const WSAEINPROGRESS: i32 = 10036;
+    pub const WSAEALREADY: i32 = 10037;
+    pub const WSAENOTSOCK: i32 = 10038;
+    pub const WSAEDESTADDRREQ: i32 = 10039;
+    pub const WSAEMSGSIZE: i32 = 10040;
+    pub const WSAEPROTOTYPE: i32 = 10041;
+    pub const WSAENOPROTOOPT: i32 = 10042;
+    pub const WSAEPROTONOSUPPORT: i32 = 10043;
+    pub const WSAESOCKTNOSUPPORT: i32 = 10044;
+    pub const WSAEOPNOTSUPP: i32 = 10045;
+    pub const WSAEPFNOSUPPORT: i32 = 10046;
+    pub const WSAEAFNOSUPPORT: i32 = 10047;
+    pub const WSAEADDRINUSE: i32 = 10048;
+    pub const WSAEADDRNOTAVAIL: i32 = 10049;
+    pub const WSAENETDOWN: i32 = 10050;
+    pub const WSAENETUNREACH: i32 = 10051;
+    pub const WSAENETRESET: i32 = 10052;
+    pub const WSAECONNABORTED: i32 = 10053;
+    pub const WSAECONNRESET: i32 = 10054;
+    pub const WSAENOBUFS: i32 = 10055;
+    pub const WSAEISCONN: i32 = 10056;
+    pub const WSAENOTCONN: i32 = 10057;
+    pub const WSAESHUTDOWN: i32 = 10058;
+    pub const WSAETIMEDOUT: i32 = 10060;
+    pub const WSAECONNREFUSED: i32 = 10061;
+    pub const WSAEHOSTUNREACH: i32 = 10065;
+    pub const WSASYSNOTREADY: i32 = 10091;
+    pub const WSAVERNOTSUPPORTED: i32 = 10092;
+    pub const WSANOTINITIALISED: i32 = 10093;
+    pub const WSA_IO_PENDING: i32 = 997;
+    pub const WSA_OPERATION_ABORTED: i32 = 995;
+}
+
+/// The Winsock error for a status an endpoint returned (WSAEINVAL for any
+/// the table does not list). STATUS_CANCELLED is WSAEINTR, what a blocking
+/// call that was cancelled reports.
+pub fn wsa_error(st: i32) -> i32 {
+    use status::*;
+    use wsa::*;
+    match st {
+        SUCCESS => 0,
+        PENDING => WSA_IO_PENDING,
+        BUFFER_OVERFLOW | INVALID_BUFFER_SIZE => WSAEMSGSIZE,
+        INVALID_HANDLE | OBJECT_TYPE_MISMATCH | INVALID_DEVICE_REQUEST => WSAENOTSOCK,
+        ACCESS_VIOLATION | BUFFER_TOO_SMALL => WSAEFAULT,
+        ACCESS_DENIED => WSAEACCES,
+        NO_MEMORY | INSUFFICIENT_RESOURCES => WSAENOBUFS,
+        DEVICE_NOT_READY => WSAEWOULDBLOCK,
+        IO_TIMEOUT => WSAETIMEDOUT,
+        PIPE_DISCONNECTED => WSAESHUTDOWN,
+        NOT_SUPPORTED => WSAEOPNOTSUPP,
+        CANCELLED => WSAEINTR,
+        CONNECTION_IN_USE => WSAEALREADY,
+        LOCAL_DISCONNECT | CONNECTION_ABORTED => WSAECONNABORTED,
+        REMOTE_DISCONNECT | CONNECTION_RESET | PORT_UNREACHABLE => WSAECONNRESET,
+        INVALID_CONNECTION => WSAENOTCONN,
+        INVALID_ADDRESS_COMPONENT => WSAEADDRNOTAVAIL,
+        ADDRESS_ALREADY_EXISTS => WSAEADDRINUSE,
+        CONNECTION_REFUSED => WSAECONNREFUSED,
+        CONNECTION_ACTIVE => WSAEISCONN,
+        NETWORK_UNREACHABLE | PROTOCOL_UNREACHABLE => WSAENETUNREACH,
+        HOST_UNREACHABLE => WSAEHOSTUNREACH,
+        INVALID_ADDRESS => WSAEAFNOSUPPORT,
+        _ => WSAEINVAL,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::size_of;
+
+    /// The kernel copies these whole to user memory: no padding.
+    #[test]
+    fn the_structures_have_no_padding() {
+        assert_eq!(size_of::<OpenPacket>(), 16);
+        assert_eq!(size_of::<AcceptReply>(), 24);
+        assert_eq!(size_of::<Transfer>(), 40);
+        assert_eq!(size_of::<OptionRequest>(), 8);
+        assert_eq!(size_of::<PollRequest>(), 8);
+        assert_eq!(size_of::<PollEntry>(), 16);
+        assert_eq!(size_of::<Info>(), 16);
+    }
+
+    #[test]
+    fn codes_are_distinct_and_neither_method() {
+        let all = [BIND, CONNECT, LISTEN, ACCEPT, RECV, SEND, SHUTDOWN, GET_NAME, GET_PEER, GET_OPTION, SET_OPTION, POLL, CLOSE, INFO];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a & 3, 3);
+            assert_eq!(a >> 16, DEVICE_TYPE);
+            assert!(all[i + 1..].iter().all(|b| b != a));
+        }
+    }
+
+    #[test]
+    fn statuses_map_to_winsock_errors() {
+        assert_eq!(wsa_error(status::DEVICE_NOT_READY), wsa::WSAEWOULDBLOCK);
+        assert_eq!(wsa_error(status::CONNECTION_REFUSED), wsa::WSAECONNREFUSED);
+        assert_eq!(wsa_error(status::OBJECT_TYPE_MISMATCH), wsa::WSAENOTSOCK);
+        assert_eq!(wsa_error(0x1234_5678), wsa::WSAEINVAL);
+    }
+}

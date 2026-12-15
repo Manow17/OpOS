@@ -131,7 +131,10 @@ enables the local APIC and timer and becomes that CPU's idle thread.
 
 Blocking primitives (`sched/wait.rs`) are a wait queue, a sleeping mutex and
 a counting semaphore. A wait queue checks its condition and enqueues the
-waiter under one lock, so no wake-up can be lost.
+waiter under one lock, so no wake-up can be lost. The mutex's `try_lock`
+gives a guard only when it took the lock (until Phase 6 piece 5 a failed
+`try_lock` made a guard and dropped it, unlocking the holder's lock; the
+sockets' service, the first heavy user, showed it).
 
 ## User mode
 
@@ -3994,8 +3997,14 @@ virtio-net's.
   the devices the thread calls `net::poll`: the timers that are due and
   up to 64 loopback datagrams run, and the thread sleeps until the
   stack's next deadline (`WaitQueue::wait_timeout`) or until a device or
-  a caller wakes it; a call that makes an earlier deadline than the one
-  the thread sleeps for wakes it. With nothing to do and no deadline it
+  a caller wakes it; a call that makes a deadline earlier than the one
+  the thread sleeps for wakes it (`net::wake_needed`). The thread stores
+  that time under the stack's lock at the end of its pass, so a call
+  after the pass compares with the time it will sleep to (until piece 5
+  it stored it after the release, and a datagram queued between the two
+  waited for the next timer; waking the thread for any work already due
+  instead cost loopback TCP two thirds of its speed, the thread taking
+  the lock for one pass after another during a transfer). With nothing to do and no deadline it
   sleeps without a timer. `net::with` is the one way in: it runs a
   closure on the stack and then, with the lock released, writes leases to
   the registry, logs, wakes waiting sockets (one wait queue and a
@@ -4388,7 +4397,7 @@ socket interface piece 5 builds on is unchanged).
   received, PAWS drops, segments without timestamps, path MTU updates
   and refusals, and receive-buffer growth.
 
-### Sockets: AFD endpoints
+### Sockets: AFD endpoints (piece 5 built the endpoints, their control codes and the poll; piece 6 adds event select and the other waiting requests)
 
 A socket is a file object opened with `NtCreateFile` on
 `\Device\Afd\Endpoint`, with the address family, type and protocol in its
@@ -4400,6 +4409,67 @@ connect, listen, accept, receive, send, receive-from, send-to,
 disconnect, poll, event select, enumerate events, options, names,
 address-list sort, transmit file. `NtReadFile` and `NtWriteFile` on a
 socket are receive and send. No new system calls.
+
+What piece 5 built (`kernel/src/net/afd.rs`, `kernel/src/syscall/socket.rs`,
+`opos_winabi::afd`): the open packet (an extended attribute named
+`OpOSAfdOpenPacket`: family, type, protocol, flags), and the codes BIND,
+CONNECT, LISTEN, ACCEPT, RECV, SEND (both with a `Transfer`: flags, buffer,
+the address and its length for the datagram calls), SHUTDOWN, GET_NAME,
+GET_PEER, GET_OPTION, SET_OPTION (the options the kernel keeps, numbered by
+OpOS; ws2_32 maps Winsock's levels, names and lengths onto them), POLL,
+CLOSE (SO_LINGER's wait) and INFO (family, type, protocol, state). Every
+length is checked before anything is read; a socket's code on a handle that
+is not a socket is STATUS_INVALID_DEVICE_REQUEST (ws2_32's WSAENOTSOCK). An
+address of another family than AF_INET is STATUS_INVALID_ADDRESS
+(WSAEAFNOSUPPORT) until piece 8.
+
+* **The service.** The stack lists the sockets whose state changed
+  (`Stack::take_ready`, at most 1,024, then "any may have"); `net::with`
+  hands the list to `afd::note_ready`, and `afd::service` (run by the
+  `net` thread after each poll and by every socket call once it has
+  released its locks) moves on each such endpoint's waiting requests and
+  polls. An endpoint's own lock is a sleeping mutex taken before the
+  stack's, never after; the service only tries it, and an endpoint whose
+  lock is held is looked at again by the holder's own call to the
+  service. Data is copied out of the stack under its lock into a kernel
+  buffer, and the caller's memory is written after.
+* **Readiness** is read from the stack when asked (a poll), not kept:
+  receive (data, or an ICMP error a datagram socket will report), send
+  (the endpoint holds less than SO_SNDBUF; a datagram socket always), disconnect (the
+  peer's FIN), abort (a reset, an aborted connection), connect, connect
+  failed, accept, and close (the endpoint went while the poll waited).
+  ws2_32's select maps them onto its three sets (write: send only;
+  connect stays set while connected and says nothing about room).
+* **Errors as Windows reports them**, measured: a receive whose buffer
+  cannot be written while data waits aborts the connection
+  (WSAECONNABORTED here, WSAECONNRESET at the peer); data that comes after
+  SD_RECEIVE aborts it too; a reset after the peer's FIN is an abort; a
+  datagram socket reports one WSAECONNRESET for each ICMP port
+  unreachable it was sent (up to 16 kept); a connect that failed is tried
+  again with a new connection on the same address when the program
+  connects again; a non-blocking connect's failure stays in SO_ERROR, a
+  blocking one's does not.
+* **Sending.** What the stack's send buffer does not take, the endpoint
+  holds, and the send is done, while the endpoint holds less than
+  SO_SNDBUF; a send is taken whole however large (measured: a non-blocking
+  send of 4,000,000 bytes on loopback is taken, the next is
+  WSAEWOULDBLOCK until the peer reads; up to 4 MiB here). Past that a
+  blocking send waits until less than SO_SNDBUF is held ahead of it, and
+  SO_SNDBUF 0 makes every send wait for the stack. Before a send is
+  refused or made to wait, the loopback queue (the `net` thread's work)
+  runs in the call: Windows delivers on loopback within the send, so a
+  sender there fills its peer's buffer before its own counts as full. A shutdown of sending
+  goes after the sends held; a graceful close leaves them to the service,
+  which gives them to the stack and then closes the connection (measured:
+  the peer reads them all after closesocket returned). SO_LINGER with a
+  timeout waits for the endpoint's sends to reach the stack, not for the
+  peer's acknowledgment: Windows returns at once when what is left fits
+  its transport's buffer, then resets the connection if the time runs out.
+* **Charging.** SO_RCVBUF and SO_SNDBUF (64 KiB each by default, as on
+  Windows, any value kept as set) are charged to the process that made the
+  socket, as commit (`AddressSpace::charge_kernel`), and all sockets
+  together to at most an eighth of memory; a size larger than the default
+  grows the stack's buffers (up to 4 MiB each), a smaller one leaves them.
 
 * **The endpoint** holds the family, type and protocol, its state
   (open, bound, listening, connecting, connected, closing), a reference to
@@ -4429,10 +4499,14 @@ socket are receive and send. No new system calls.
 * **Closing.** When the last handle to a socket closes (closesocket is
   CloseHandle in the end), the endpoint closes: gracefully (queued data,
   then FIN) unless SO_LINGER says otherwise (a zero timeout resets the
-  connection); its waiting requests complete as cancelled; a socket
-  duplicated into another process lives until both have closed it. The
-  connection may outlive the endpoint (FIN_WAIT, TIME_WAIT) inside the
-  stack.
+  connection; a timeout is waited for by closesocket's CLOSE code, and
+  the close is abortive if the data was not sent by then); its waiting
+  requests complete as cancelled, except a receive, which ends with
+  STATUS_CONNECTION_ABORTED and resets the connection, as Windows does
+  (measured: WSAECONNABORTED in the thread that waited, WSAECONNRESET at
+  the peer); a socket duplicated into another process lives until both
+  have closed it. The connection may outlive the endpoint (FIN_WAIT,
+  TIME_WAIT) inside the stack.
 * **Addresses** are SOCKADDR_IN and SOCKADDR_IN6 as Windows lays them out,
   their lengths checked before anything is read.
 
@@ -4443,7 +4517,7 @@ its poll control code directly (libuv, which Node.js uses, and Rust's
 only by third-party projects, so it is left out until it can be measured
 on Windows without them.
 
-### Winsock and iphlpapi
+### Winsock and iphlpapi (piece 5 built ws2_32's Berkeley calls and wsock32)
 
 * **ws2_32.dll** keeps the process's Winsock state (WSAStartup's count,
   the version asked for, WSANOTINITIALISED before it), turns each call
@@ -4453,9 +4527,15 @@ on Windows without them.
   last error as Windows does (WSAGetLastError is GetLastError). Its
   Berkeley functions keep Windows's export ordinals (some programs import
   them by number; the ordinals are read from the host's DLL as `dumpbin
-  /exports` shows them). Blocking calls issue the request and wait on its
-  event; SO_RCVTIMEO and SO_SNDTIMEO are that wait's timeout followed by a
-  cancel. `fd_set` is Windows's (a count and an array of handles,
+  /exports` shows them; `win/ws2_32/build.rs` lists every export with its
+  number, so none gets one of the linker's choosing). Blocking calls issue
+  the request with the thread's own event (kept in the TEB's WinSockData)
+  and wait on it; SO_RCVTIMEO and SO_SNDTIMEO are that wait's timeout
+  followed by a cancel (WSAETIMEDOUT), and so is select's timeout. The
+  option table (levels, names, which kind of socket has each, BOOL,
+  BOOLEAN and int lengths) and the conversions (`inet_addr`'s BSD forms,
+  `inet_pton`'s strict ones, RFC 5952 text with Windows's choice of when
+  an IPv4 part is written) are Windows's as `sock*.c` measured them. `fd_set` is Windows's (a count and an array of handles,
   FD_SETSIZE 64 unless the program defines it), and select ignores
   `nfds`. WSAAsyncSelect is WSAEventSelect plus a helper thread of ws2_32
   that posts the window messages, so the kernel never calls user32.
@@ -4465,8 +4545,11 @@ on Windows without them.
   DisconnectEx, TransmitFile, GetAcceptExSockaddrs, WSARecvMsg), which
   programs usually get through WSAIoctl's SIO_GET_EXTENSION_FUNCTION_POINTER
   rather than by import; both work.
-* **wsock32.dll** is Winsock 1.1's DLL: forwarders to ws2_32 (and to
-  mswsock for the functions it had).
+* **wsock32.dll** is Winsock 1.1's DLL: forwarders to ws2_32 with its own
+  ordinals (and to mswsock for the functions it had, from piece 6);
+  getsockopt, setsockopt, recv and recvfrom are its own code, which
+  imports ws2_32's by ordinal (Winsock 1.1's IP-level option numbers
+  differ; OpOS has none yet, so they pass the call on).
 * **iphlpapi.dll** asks the kernel for interfaces, addresses, routes,
   neighbours and connection tables through control codes on a handle of
   `\Device\Afd` (no socket needed) and fills Windows's structures
@@ -4771,7 +4854,7 @@ host load (A B B A for a change, as before):
 | `net_tcp_connect` | connections set up, one byte sent and closed a second on loopback (piece 3) |
 | `net_dhcp` | link up to lease (peer, slirp) |
 | `net_dns` | a query answered by the peer, cold and cached |
-| `winsock_loopback` | a C program's MB a second and round trips over loopback on OpOS and on Windows, side by side for scale (not compared) |
+| `winsock_loopback` | a C program's (`sockperf.c`) MB a second over a 32 MiB TCP transfer and TCP and UDP round trips (µs) over 127.0.0.1, on OpOS and on Windows; the C-test harness takes the lines out of the comparison and reports both sides, for scale (not compared) (piece 5) |
 | `store_install` | the test package downloaded, verified and installed |
 
 Under TCG these say how the code compares with itself across changes,

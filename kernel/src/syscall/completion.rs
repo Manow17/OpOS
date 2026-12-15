@@ -31,6 +31,7 @@ pub fn file_io(o: &Object) -> Option<&FileIo> {
         Object::Pipe(e) => Some(&e.io),
         Object::Console(c) => Some(&c.io),
         Object::Null(io) => Some(io),
+        Object::Socket(s) => Some(&s.io),
         _ => None,
     }
 }

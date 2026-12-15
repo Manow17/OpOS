@@ -13,6 +13,7 @@ mod key;
 mod pipe;
 mod process;
 pub mod section;
+mod socket;
 mod sync;
 mod system;
 mod user;
@@ -29,6 +30,8 @@ use crate::{percpu, time};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use opos_winabi::sys;
+
+pub use socket::insert_socket;
 
 pub const NT_TERMINATE_PROCESS: u32 = 0;
 pub const NT_TERMINATE_THREAD: u32 = 1;

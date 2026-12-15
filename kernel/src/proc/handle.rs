@@ -43,6 +43,8 @@ pub enum Object {
     Null(Arc<crate::io::FileIo>),
     /// The display device (gui::display).
     Display(Arc<crate::gui::display::DisplayHandle>),
+    /// A socket (`\Device\Afd\Endpoint`).
+    Socket(Arc<crate::net::afd::Endpoint>),
 }
 
 /// A free slot links to the next free one, so freeing never allocates. A

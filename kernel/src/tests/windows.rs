@@ -17,6 +17,9 @@
 //!   manager's services as a hostile program could (another thread's
 //!   clipboard owner, the user atom table, renderings, notifications
 //!   without end); see that program.
+//! * `sockets_refuse_hostile_arguments`: w32afd.exe calls the AFD control
+//!   codes with hostile arguments (Phase 6 piece 5), see that program;
+//!   when it has ended no socket is left and nothing stays charged.
 
 use super::TestResult;
 use crate::gui::atom::{self, AtomTable};
@@ -128,5 +131,27 @@ pub fn gui_calls_touch_only_their_own() -> TestResult {
 pub fn windows_and_messages_from_user_mode() -> TestResult {
     let status = super::run_user("w32msg.exe", 0, 60_000)?;
     check!(status == 0);
+    Ok(())
+}
+
+pub fn sockets_refuse_hostile_arguments() -> TestResult {
+    let (before, charged) = (crate::net::afd::count(), crate::net::afd::charged_pages());
+    let status = super::run_user("w32afd.exe", 0, 120_000)?;
+    if status != 0 {
+        return Err(format!("w32afd.exe: {} check(s) failed (status {:#x})", status, status as u32));
+    }
+    // The handles close as the process goes, which may be just after its
+    // exit status is known.
+    let mut tries = 0;
+    let (mut after, mut left) = (crate::net::afd::count(), crate::net::afd::charged_pages());
+    let mut draining = crate::net::afd::draining();
+    while (after != before || left != charged || draining != 0) && tries < 200 {
+        crate::sched::sleep_ms(10);
+        tries += 1;
+        (after, left, draining) = (crate::net::afd::count(), crate::net::afd::charged_pages(), crate::net::afd::draining());
+    }
+    if after != before || left != charged || draining != 0 {
+        return Err(format!("sockets left: {after} (before {before}), pages charged: {left} (before {charged}), bytes of closed sockets unsent: {draining}"));
+    }
     Ok(())
 }

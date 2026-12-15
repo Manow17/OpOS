@@ -35,6 +35,14 @@
 //! the summary lists such builds and why, and they are not counted as
 //! matching (OpOS's outputs for them go to `build/ctests/not-compared`).
 //!
+//! The socket programs (`sock*.c`, Phase 6 piece 5) reach services on
+//! the host ([`crate::netsvc`]: a UDP echo and the TCP service, on
+//! 127.0.0.1) through `netsvc.txt` ("address tcp-port udp-port"):
+//! 127.0.0.1 on Windows, 10.0.2.2 in OpOS, whose QEMU has a virtio-net
+//! device on QEMU's user-mode network (slirp). A program's standard output
+//! lines that start with `OPOS-METRIC ` are measurements: they are taken
+//! out before the comparison and reported for both sides.
+//!
 //! Both runs use the same runner (`runtests.exe`, win/runner), which starts
 //! each program with `CreateProcessW` and its output redirected to files.
 //! For OpOS the programs, the runner and its list go on an OpFS disk image;
@@ -42,7 +50,7 @@
 //! back here with the same file-system code the kernel uses.
 
 use crate::image_check::FileDisk;
-use crate::qemu;
+use crate::{netpeer, netsvc, qemu};
 use opos_storage::opfs::{FormatOptions, Ino, Kind, Opfs};
 use opos_storage::{Part, gpt};
 use std::collections::BTreeMap;
@@ -570,6 +578,20 @@ pub fn read_tree(image: &Path, folder: &str) -> Result<BTreeMap<String, Option<V
     })
 }
 
+/// A program's `OPOS-METRIC ` lines (without the prefix) and the rest of
+/// its standard output.
+fn take_metrics(out: &[u8]) -> (Vec<String>, Vec<u8>) {
+    let mut metrics = Vec::new();
+    let mut rest = Vec::new();
+    for line in out.split_inclusive(|&b| b == b'\n') {
+        match line.strip_prefix(b"OPOS-METRIC ") {
+            Some(m) => metrics.push(String::from_utf8_lossy(m).trim_end().to_string()),
+            None => rest.extend_from_slice(line),
+        }
+    }
+    (metrics, rest)
+}
+
 /// The first line where two outputs differ, for the report.
 fn first_difference(a: &[u8], b: &[u8]) -> String {
     let (a, b) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
@@ -649,6 +671,10 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         }
     }
     let mut files: Vec<(String, Vec<u8>)> = vec![("tests.txt".into(), list.into_bytes()), ("runtests.exe".into(), crate::read(runner)?)];
+    // The host's services, for both runs.
+    let echo = netsvc::UdpEcho::start()?;
+    let tcp = netsvc::TcpService::start()?;
+    files.push(("netsvc.txt".into(), format!("127.0.0.1 {} {}\n", tcp.port, echo.port).into_bytes()));
     for s in &stems {
         files.push((format!("{s}.exe"), crate::read(&work.join(format!("{s}.exe")))?));
     }
@@ -700,6 +726,11 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     // host's copy goes on the test disk, next to the programs, and nowhere
     // else (not in the OS image; Windows runs the programs with its own).
     let mut disk_files = files.clone();
+    for (name, data) in disk_files.iter_mut() {
+        if name == "netsvc.txt" {
+            *data = format!("10.0.2.2 {} {}\n", tcp.port, echo.port).into_bytes();
+        }
+    }
     if tools.iter().any(|t| t.name.starts_with("md")) {
         if let Some(dll) = host_msvcp140() {
             disk_files.push(("msvcp140.dll".into(), dll));
@@ -707,7 +738,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     }
     let image = dir.join("ctest-nvme.img");
     make_disk(&image, &disk_files)?;
-    let cmd = q.command(&qemu::Machine {
+    let mut cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
         disks: vec![qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme }],
         memory_mb,
@@ -719,6 +750,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         qmp_port: None,
         vars: dir.join("ctest-vars.fd"),
     })?;
+    cmd.args(netpeer::slirp_args(netpeer::Model::VirtioNet));
     let mut s = qemu::Session::start(cmd, None, false)?;
     let secs = Duration::from_secs;
     let log = dir.join("ctest-serial.log");
@@ -735,7 +767,12 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     };
     let t0 = std::time::Instant::now();
     s.send_serial(&format!("run {letter}\\ctests\\runtests.exe\n"))?;
-    match s.wait_for(|l| l.contains("OPOS-RUN runtests.exe") || l.contains("cannot start"), secs(1200)) {
+    match s.wait_for(|l| l.contains("OPOS-RUN runtests.exe") || l.contains("cannot start") || l.contains("KERNEL PANIC"), secs(1200)) {
+        Some(l) if l.contains("KERNEL PANIC") => {
+            // The message and backtrace follow.
+            s.wait_for(|_| false, secs(3));
+            return Err(fail("OpOS panicked".into(), s));
+        }
         Some(l) if l.contains("exit=0x00000000") => {}
         Some(l) => return Err(fail(format!("the runner failed in OpOS: {}", l.trim()), s)),
         None => return Err(fail("the runner did not finish in OpOS".into(), s)),
@@ -760,8 +797,17 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     let diff = work.join("diff");
     let mut bad = Vec::new();
     let mut not_compared = Vec::new();
+    let mut metrics = Vec::new();
     for st in &stems {
         let (want, have) = (&expected[st], &got[st]);
+        let (want_metrics, want_stdout) = take_metrics(&want.stdout);
+        let (have_metrics, have_stdout) = take_metrics(&have.stdout);
+        for m in &want_metrics {
+            metrics.push(format!("{st} Windows: {m}"));
+        }
+        for m in &have_metrics {
+            metrics.push(format!("{st} OpOS: {m}"));
+        }
         if let Some(why) = String::from_utf8_lossy(&want.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)) {
             not_compared.push(format!("{st}: {}", why.trim()));
             // OpOS's outputs are kept, to be looked at.
@@ -775,8 +821,8 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         if want.exit != have.exit {
             why.push(format!("exit: Windows {}, OpOS {}", want.exit, have.exit));
         }
-        if want.stdout != have.stdout {
-            why.push(format!("stdout differs at {}", first_difference(&want.stdout, &have.stdout)));
+        if want_stdout != have_stdout {
+            why.push(format!("stdout differs at {}", first_difference(&want_stdout, &have_stdout)));
         }
         if want.stderr != have.stderr {
             why.push(format!("stderr differs at {}", first_difference(&want.stderr, &have.stderr)));
@@ -818,6 +864,14 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     );
     if !not_compared.is_empty() {
         summary.push_str(&format!("; NOT COMPARED ({}): {}", not_compared.len(), not_compared.join("; ")));
+    }
+    summary.push_str(&format!(
+        "; host services: {} datagrams echoed, {} TCP connections served",
+        echo.echoed.load(std::sync::atomic::Ordering::Relaxed),
+        tcp.served.load(std::sync::atomic::Ordering::Relaxed)
+    ));
+    for m in &metrics {
+        summary.push_str(&format!("\n    OPOS-METRIC {m}"));
     }
     println!("    {summary}");
     Ok(summary + "\n")

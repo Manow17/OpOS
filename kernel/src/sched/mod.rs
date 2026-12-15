@@ -19,7 +19,7 @@ pub mod thread;
 pub mod wait;
 
 pub use thread::{State, Thread};
-pub use wait::{Mutex, Semaphore, WaitQueue, WaitResult, block_releasing};
+pub use wait::{Mutex, MutexGuard, Semaphore, WaitQueue, WaitResult, block_releasing};
 
 use crate::arch::{apic, cpu, vectors};
 use crate::mm::kstack;

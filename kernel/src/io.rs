@@ -373,6 +373,12 @@ impl Irp {
         })
     }
 
+    /// The process that made the request (None for the kernel's own, or
+    /// once it has ended).
+    pub fn process(&self) -> Option<Arc<Process>> {
+        self.process.upgrade()
+    }
+
     /// The data a [`detached`](Self::detached) read received.
     pub fn kernel_data(&self) -> Vec<u8> {
         self.kernel_data.lock().clone()

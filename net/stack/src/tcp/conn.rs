@@ -2023,6 +2023,16 @@ impl Conn {
 
     // ---------------------------------------------------------- calls ----
 
+    /// Copies received data into `buf` without taking it (MSG_PEEK).
+    pub fn peek(&self, buf: &mut [u8]) -> usize {
+        let n = buf.len().min(self.rcvbuf.len());
+        let (a, b) = self.rcvbuf.as_slices();
+        let na = n.min(a.len());
+        buf[..na].copy_from_slice(&a[..na]);
+        buf[na..n].copy_from_slice(&b[..n - na]);
+        n
+    }
+
     /// Copies received data into `buf`. Ok(0) at the end of the stream.
     pub fn recv(&mut self, buf: &mut [u8], ctx: &mut Ctx) -> Result<usize, Error> {
         if !self.rcvbuf.is_empty() {

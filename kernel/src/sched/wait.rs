@@ -194,7 +194,9 @@ impl<T> Mutex<T> {
     }
 
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        self.try_acquire().then_some(MutexGuard { m: self, _marker: PhantomData })
+        // Not `then_some`: that builds the guard either way, and dropping
+        // it unlocks the mutex its holder still holds.
+        if self.try_acquire() { Some(MutexGuard { m: self, _marker: PhantomData }) } else { None }
     }
 }
 

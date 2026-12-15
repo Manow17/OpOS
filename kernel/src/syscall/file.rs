@@ -428,8 +428,10 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     }
     let name = read_unicode(name_ptr)?;
     if root == 0 {
+        let synchronous = options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0;
         let pipe = match crate::npfs::pipe_name(&name) {
             Some(pipe) => Some(super::pipe::open(pipe, access, options)?),
+            None if name.eq_ignore_ascii_case(opos_winabi::afd::ENDPOINT) => Some(super::socket::create(p, arg(f, 9)?, arg(f, 10)? as u32 as usize, synchronous)?),
             None => device(p, &name, access, options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT) != 0)?,
         };
         if let Some(o) = pipe {
@@ -563,6 +565,7 @@ pub fn read_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysR
         (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)? as u32 as usize, arg(f, 7)?);
     let file = match object(p, h)? {
         Object::Pipe(end) => return super::pipe::read_pipe(p, &end, event, apc, apc_context, iosb, buf, len),
+        Object::Socket(s) => return super::socket::read_file(p, &s, event, apc, apc_context, iosb, buf, len, off_ptr),
         Object::Console(c) => return console_read(p, &c, event, apc, apc_context, iosb, buf, len),
         // The null device is always at its end.
         Object::Null(io) => {
@@ -631,6 +634,7 @@ pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> Sys
     let file = match object(p, h)? {
         Object::Console(c) => return console_write(p, &c, event, apc, apc_context, iosb, buf, len),
         Object::Pipe(end) => return super::pipe::write_pipe(p, &end, event, apc, apc_context, iosb, buf, len),
+        Object::Socket(s) => return super::socket::write_file(p, &s, event, apc, apc_context, iosb, buf, len, off_ptr),
         Object::Null(io) => {
             probe_iosb(iosb)?;
             let event = io_event(p, event)?;

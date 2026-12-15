@@ -18,9 +18,12 @@
 //!   and the desktop shell.
 //! * [`find`]: WIN32_FIND_DATAW, filled by kernel32 and read by comdlg32
 //!   and OpOS's programs.
+//! * [`afd`]: sockets: the AFD control codes between ws2_32 and the
+//!   kernel, and the table of their statuses' Winsock errors.
 
 #![no_std]
 
+pub mod afd;
 pub mod find;
 pub mod frame;
 pub mod snap;
@@ -1685,6 +1688,9 @@ pub mod teb {
     pub const TLS_SLOT_COUNT: usize = 64;
     pub const TLS_LINKS: usize = 0x1680;
     pub const HARD_ERROR_MODE: usize = 0x16B0;
+    /// WinSockData: ws2_32's per-thread state (OpOS: the thread's event
+    /// for blocking socket calls).
+    pub const WINSOCK_DATA: usize = 0x1738;
     pub const GUARANTEED_STACK_BYTES: usize = 0x1748;
     pub const WAITING_ON_LOADER_LOCK: usize = 0x1760;
     pub const TLS_EXPANSION_SLOTS: usize = 0x1780;
@@ -2244,6 +2250,8 @@ pub mod dll {
     pub const PSAPI: u64 = 0x7FFA_B000_0000;
     pub const COMDLG32: u64 = 0x7FFA_C000_0000;
     pub const BCRYPT: u64 = 0x7FFA_D000_0000;
+    pub const WS2_32: u64 = 0x7FFA_E000_0000;
+    pub const WSOCK32: u64 = 0x7FFA_F000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2261,6 +2269,8 @@ pub mod dll {
         ("psapi.dll", PSAPI),
         ("comdlg32.dll", COMDLG32),
         ("bcrypt.dll", BCRYPT),
+        ("ws2_32.dll", WS2_32),
+        ("wsock32.dll", WSOCK32),
     ];
 }
 

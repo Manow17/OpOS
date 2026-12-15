@@ -723,7 +723,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 2, 3, 9, 10a, 10b, 10c, 10d and 10e done)
+## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 9, 10a, 10b, 10c, 10d and 10e done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -939,7 +939,7 @@ fail the suite.
    design) and a connection is larger now: indexing sockets by port is
    left for later. Details in
    [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
-5. **Sockets and ws2_32's Berkeley calls.** AFD endpoints: a socket is a
+5. **Sockets and ws2_32's Berkeley calls.** *Done.* AFD endpoints: a socket is a
    file object (`\Device\Afd\Endpoint`), so a SOCKET is an NT handle that
    works with CloseHandle, DuplicateHandle, inheritance, waits,
    ReadFile/WriteFile and completion ports as on Windows; OpOS's own
@@ -964,6 +964,33 @@ fail the suite.
    codes with hostile arguments; OPOS-METRIC `winsock_loopback` (a C
    program's MB a second and round trips, on OpOS and on Windows, reported
    side by side, not compared).
+   *Built as planned, with these differences:* the control codes are
+   BIND, CONNECT, LISTEN, ACCEPT, RECV, SEND, SHUTDOWN, GET_NAME,
+   GET_PEER, GET_OPTION, SET_OPTION, POLL, CLOSE and INFO (event select,
+   the address list and the other waiting requests come with piece 6);
+   readiness is read from the stack when a poll asks, and the stack lists
+   the sockets that changed for the kernel's service to move their
+   requests on (`Stack::take_ready`). The stack learnt Windows's
+   SO_REUSEADDR and SO_EXCLUSIVEADDRUSE sharing rules for a second bind
+   (measured: a second socket with SO_REUSEADDR where the first has not is
+   WSAEACCES, both with it share, anything else is WSAEADDRINUSE), one
+   ICMP error reported per datagram sent (up to 16 kept), sending to port
+   0, peeking and disconnecting a datagram socket. SO_RCVBUF and SO_SNDBUF
+   are kept as set and charged (a value above 64 KiB grows the stack's
+   buffers, up to 4 MiB; a smaller one leaves them), all sockets together
+   at most an eighth of memory. As on Windows, a send is taken whole
+   (into the endpoint, beyond what the stack's buffer takes) while less
+   than SO_SNDBUF is held, and the sends held still go after a graceful
+   close; SO_LINGER's timeout waits for them to reach the stack. OOB data is not kept (SIOCATMARK is always
+   1, MSG_OOB sends are refused), SO_DONTROUTE and SO_DEBUG are kept and
+   do nothing, as on Windows. wsock32's getsockopt and setsockopt pass
+   the call on (Winsock 1.1's IP-level numbers matter once there are
+   IP-level options). The kernel tests of hostile arguments are a program,
+   `w32afd.exe`, that calls `NtCreateFile` and `NtDeviceIoControlFile`
+   itself (kernel test `sockets_refuse_hostile_arguments`); the C tests'
+   harness gives OpOS a virtio-net device on slirp and the programs the
+   host's UDP echo and TCP service in `netsvc.txt`. Details in
+   [ARCHITECTURE.md](ARCHITECTURE.md#sockets-afd-endpoints-piece-5-built-the-endpoints-their-control-codes-and-the-poll-piece-6-adds-event-select-and-the-other-waiting-requests).
 6. **Winsock's asynchronous calls and mswsock.** WSASocket, WSASend,
    WSARecv, WSASendTo and WSARecvFrom with events, completion routines and
    completion ports; WSAGetOverlappedResult; CancelIo(Ex) on sockets;

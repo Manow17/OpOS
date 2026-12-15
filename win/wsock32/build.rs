@@ -1,0 +1,50 @@
+//! Link settings of wsock32.dll (Winsock 1.1): no default libraries, our
+//! own entry point and preferred base (see opos_winabi::dll). As on
+//! Windows, most of its calls are forwarders to ws2_32 with wsock32's own
+//! ordinals (which differ from ws2_32's from 10 on); getsockopt,
+//! setsockopt, recv and recvfrom are its own code (lib.rs). Forwarders to
+//! calls ws2_32 does not have yet (WSAAsyncSelect, the database calls,
+//! mswsock's) come with the pieces that add them.
+
+/// wsock32's name and ordinal, forwarded to ws2_32's call of that name.
+const FORWARDED: &[(&str, u32)] = &[
+    ("accept", 1),
+    ("bind", 2),
+    ("closesocket", 3),
+    ("connect", 4),
+    ("getpeername", 5),
+    ("getsockname", 6),
+    ("htonl", 8),
+    ("htons", 9),
+    ("inet_addr", 10),
+    ("inet_ntoa", 11),
+    ("ioctlsocket", 12),
+    ("listen", 13),
+    ("ntohl", 14),
+    ("ntohs", 15),
+    ("select", 18),
+    ("send", 19),
+    ("sendto", 20),
+    ("shutdown", 22),
+    ("socket", 23),
+    ("WSAGetLastError", 111),
+    ("WSASetLastError", 112),
+    ("WSAStartup", 115),
+    ("WSACleanup", 116),
+    ("__WSAFDIsSet", 151),
+];
+
+/// wsock32's own calls.
+const OWN: &[(&str, u32)] = &[("getsockopt", 7), ("recv", 16), ("recvfrom", 17), ("setsockopt", 21), ("DllMain", 1143), ("_fltused", 1144)];
+
+fn main() {
+    for arg in ["/NODEFAULTLIB", "/DYNAMICBASE", "/HIGHENTROPYVA", "/SUBSYSTEM:CONSOLE", "/ENTRY:DllMain", "/BASE:0x7FFAF0000000"] {
+        println!("cargo:rustc-cdylib-link-arg={arg}");
+    }
+    for (name, ordinal) in FORWARDED {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=ws2_32.{name},@{ordinal}");
+    }
+    for (name, ordinal) in OWN {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name},@{ordinal}");
+    }
+}

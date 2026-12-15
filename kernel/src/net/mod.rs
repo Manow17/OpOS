@@ -20,6 +20,7 @@
 //! (leases for the registry, wake-ups of waiting sockets) are collected
 //! while it is held and handled after it is released.
 
+pub mod afd;
 pub mod config;
 
 use crate::drivers::net::{self as dev, Checksum, Interface, L4Checksum, Link, RxInfo, Sink, TxChecksum, TxError};
@@ -47,7 +48,9 @@ struct Net {
 
 static NET: Mutex<Option<Net>> = Mutex::new(None);
 static READY: AtomicBool = AtomicBool::new(false);
-/// When the `net` thread means to wake up next (TSC; u64::MAX: never).
+/// When the `net` thread means to wake up next (TSC; u64::MAX: never),
+/// stored under the stack's lock at the end of its pass, so that every
+/// later call compares with the time the thread will sleep to.
 static SLEEP_UNTIL: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Bumped when a socket may have become readable.
 static SOCKET_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -186,6 +189,9 @@ pub fn with<R>(f: impl FnOnce(&mut Stack, &mut dyn Driver, u64) -> R) -> Option<
             };
             events.push((e, guid, forgot, now));
         }
+        if net.stack.has_ready() {
+            afd::note_ready(&mut net.stack);
+        }
         (r, net.stack.take_readable(), net.stack.next_deadline())
     };
     if readable {
@@ -193,7 +199,7 @@ pub fn with<R>(f: impl FnOnce(&mut Stack, &mut dyn Driver, u64) -> R) -> Option<
         SOCKET_WAIT.wake_all();
     }
     if let Some(n) = next {
-        if time::us_to_ticks(n) < SLEEP_UNTIL.load(Ordering::Acquire) {
+        if wake_needed(time::us_to_ticks(n), SLEEP_UNTIL.load(Ordering::Acquire)) {
             dev::wake();
         }
     }
@@ -243,16 +249,31 @@ fn handle_event(e: &Event, guid: &str, forgot: bool, now: u64) {
     }
 }
 
+/// Whether work due at `due` (TSC) must wake the `net` thread, which
+/// last said it would sleep until `sleep_until`: work due before that. A
+/// deadline equal to it does not (the thread's own pass makes one, and
+/// would wake itself for ever), nor does a later one (the thread looks
+/// again when it wakes). A pass that left loopback work stores 0 and runs
+/// again at once.
+pub fn wake_needed(due: u64, sleep_until: u64) -> bool {
+    due < sleep_until
+}
+
 /// The `net` thread's call after draining the devices: runs the stack's
 /// timers and loopback queue; returns when it wants to run again (TSC).
 pub fn poll() -> Option<u64> {
-    let next = with(|s, d, now| {
+    let tsc = with(|s, d, now| {
         s.poll(now, d);
-        s.next_deadline()
+        let tsc = s.next_deadline().map(time::us_to_ticks);
+        // Under the lock: work a call adds after this pass compares with
+        // this time (stored after the release, a datagram queued between
+        // the two was compared with the time before and waited for the
+        // next timer).
+        SLEEP_UNTIL.store(tsc.unwrap_or(u64::MAX), Ordering::Release);
+        tsc
     })
     .flatten();
-    let tsc = next.map(time::us_to_ticks);
-    SLEEP_UNTIL.store(tsc.unwrap_or(u64::MAX), Ordering::Release);
+    afd::service();
     tsc
 }
 

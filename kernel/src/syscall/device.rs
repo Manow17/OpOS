@@ -19,6 +19,14 @@ const MAX_IO: usize = 1024 * 1024;
 pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, event, apc, iosb, code) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 4)?, arg(f, 5)? as u32);
     let (inp, in_len, out, out_len) = (arg(f, 6)?, arg(f, 7)? as u32 as usize, arg(f, 8)?, arg(f, 9)? as u32 as usize);
+    if let Object::Socket(s) = object(p, h)? {
+        return super::socket::control(p, &s, event, apc, arg(f, 3)?, iosb, code, inp, in_len, out, out_len);
+    }
+    // A socket's code on anything else (ws2_32's calls on a handle that is
+    // not a socket: WSAENOTSOCK).
+    if code >> 16 == opos_winabi::afd::DEVICE_TYPE {
+        return Err(INVALID_DEVICE_REQUEST);
+    }
     probe_iosb(iosb)?;
     if apc != 0 || event != 0 {
         return Err(NOT_SUPPORTED);
@@ -73,7 +81,9 @@ pub fn query_volume_information(f: &crate::arch::idt::InterruptFrame, p: &Arc<Pr
                 Object::File(_) => FILE_DEVICE_DISK,
                 Object::Console(_) => FILE_DEVICE_CONSOLE,
                 Object::Null(_) => FILE_DEVICE_NULL,
-                Object::Pipe(_) | Object::PipeRoot => FILE_DEVICE_NAMED_PIPE,
+                // Sockets are on a named-pipe-like device for GetFileType
+                // (measured: FILE_TYPE_PIPE).
+                Object::Pipe(_) | Object::PipeRoot | Object::Socket(_) => FILE_DEVICE_NAMED_PIPE,
                 _ => return Err(OBJECT_TYPE_MISMATCH),
             };
             let mut b = vec![0u8; 8];
@@ -129,7 +139,7 @@ pub fn query_volume_information(f: &crate::arch::idt::InterruptFrame, p: &Arc<Pr
             }
         }
         (Object::File(_), _) => return Err(INVALID_INFO_CLASS),
-        (Object::Console(_) | Object::Null(_) | Object::Pipe(_) | Object::PipeRoot, _) => return Err(INVALID_DEVICE_REQUEST),
+        (Object::Console(_) | Object::Null(_) | Object::Pipe(_) | Object::PipeRoot | Object::Socket(_), _) => return Err(INVALID_DEVICE_REQUEST),
         _ => return Err(OBJECT_TYPE_MISMATCH),
     };
     // A fixed part that does not fit is an error; a name that does not fit

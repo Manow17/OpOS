@@ -248,6 +248,8 @@ pub struct AddressSpace {
     peak_resident: AtomicU64,
     /// Page faults taken (every fault the handler saw, resolved or not).
     faults: AtomicU64,
+    /// Torn down: kernel memory is no longer charged to it.
+    torn: core::sync::atomic::AtomicBool,
 }
 
 /// What a process's memory looks like (GetProcessMemoryInfo, the process
@@ -328,6 +330,7 @@ impl AddressSpace {
             peak_reserved: AtomicU64::new(0),
             peak_resident: AtomicU64::new(0),
             faults: AtomicU64::new(0),
+            torn: core::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -345,6 +348,28 @@ impl AddressSpace {
         let now = self.charged.fetch_add(pages, Ordering::Relaxed) + pages;
         self.peak_charged.fetch_max(now, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Charges `pages` of kernel memory that the process's objects hold
+    /// (socket buffers) to its commit, as Windows charges pool quota to the
+    /// process that made the object. Fails with STATUS_COMMITMENT_LIMIT,
+    /// or once the address space is torn down.
+    pub fn charge_kernel(&self, pages: u64) -> Result<(), NtStatus> {
+        let _regions = self.regions.lock();
+        if self.torn.load(Ordering::Relaxed) {
+            return Err(crate::ntstatus::PROCESS_IS_TERMINATING);
+        }
+        self.charge(pages)
+    }
+
+    /// Gives back what [`charge_kernel`](Self::charge_kernel) took (nothing
+    /// once torn down: teardown released the whole charge).
+    pub fn uncharge_kernel(&self, pages: u64) {
+        let _regions = self.regions.lock();
+        if !self.torn.load(Ordering::Relaxed) {
+            let n = pages.min(self.charged.load(Ordering::Relaxed));
+            self.uncharge(n);
+        }
     }
 
     fn note_reserved(&self) {
@@ -1156,6 +1181,7 @@ impl AddressSpace {
             // its region gone.
             self.reserved.store(0, Ordering::Relaxed);
             uncharge(self.charged.swap(0, Ordering::Relaxed));
+            self.torn.store(true, Ordering::Relaxed);
             core::mem::take(&mut *regions)
         };
         drop(regions); // only frees memory

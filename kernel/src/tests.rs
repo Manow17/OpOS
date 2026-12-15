@@ -199,6 +199,8 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_full_receive_ring_holds_frames", net::net_full_receive_ring_holds_frames),
     ("net_virtio_merged_buffers", net::net_virtio_merged_buffers),
     ("net_e1000e_interrupt_throttling", net::net_e1000e_interrupt_throttling),
+    ("sockets_refuse_hostile_arguments", windows::sockets_refuse_hostile_arguments),
+    ("net_wake_when_due_by_sleep_time", net_wake_when_due_by_sleep_time),
 ];
 
 /// The network step's tests (`opos.netstep`: a device on the harness's
@@ -1018,8 +1020,24 @@ fn mutex_counter_is_exact() -> TestResult {
     check!(total == THREADS * ITERS, "counter is {total}, expected {}", THREADS * ITERS);
     let held = m.lock();
     check!(m.try_lock().is_none(), "try_lock succeeded on a held mutex");
+    // A failed try_lock leaves the lock with its holder.
+    check!(m.try_lock().is_none(), "a failed try_lock released the holder's lock");
     drop(held);
     check!(m.try_lock().is_some(), "try_lock failed on a free mutex");
+    Ok(())
+}
+
+/// The `net` thread is woken for work due before the time it means to
+/// sleep to, and not for a deadline equal to its own or later (the
+/// thread stores that time under the stack's lock, so a call after its
+/// pass compares with the time it will sleep to).
+fn net_wake_when_due_by_sleep_time() -> TestResult {
+    use crate::net::wake_needed;
+    check!(wake_needed(5, 10), "work due before the thread wakes does not wake it");
+    check!(wake_needed(0, u64::MAX), "work while the thread sleeps without a deadline does not wake it");
+    check!(!wake_needed(10, 10), "a deadline equal to the thread's own wakes it (it would wake itself for ever)");
+    check!(!wake_needed(11, 10), "work due after the thread's own deadline wakes it early");
+    check!(!wake_needed(0, 0), "loopback work wakes a thread that runs again at once");
     Ok(())
 }
 

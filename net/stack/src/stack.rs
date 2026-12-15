@@ -65,6 +65,8 @@ pub const LOOPBACK_QUEUE: usize = 1024;
 pub const LOOPBACK_BYTES: usize = 8 << 20;
 /// Events kept for the caller.
 pub const MAX_EVENTS: usize = 256;
+/// Most sockets [`Stack::take_ready`] lists.
+pub const READY_MAX: usize = 1024;
 /// Ephemeral ports, as Windows's dynamic range.
 pub const EPHEMERAL: core::ops::RangeInclusive<u16> = 49152..=65535;
 
@@ -440,7 +442,7 @@ pub enum Error {
 }
 
 /// A socket's handle: a slot and its generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SocketId {
     slot: u32,
     generation: u32,
@@ -474,8 +476,36 @@ struct UdpSock {
     broadcast: bool,
     queue: VecDeque<Datagram>,
     queued: usize,
-    error: Option<Error>,
+    /// Errors ICMP messages left, each reported once (before any
+    /// datagram), as Windows reports one for each message.
+    errors: VecDeque<Error>,
     dropped: u64,
+    share: Share,
+}
+
+/// Most ICMP errors a UDP socket keeps for its next receives.
+pub const UDP_ERRORS: usize = 16;
+
+/// How a socket shares its address and port with others bound to them
+/// (Windows's SO_REUSEADDR and SO_EXCLUSIVEADDRUSE): a second socket may
+/// bind to an address and port in use only if both have `reuse`; if the
+/// second has `reuse` and the first does not, it is refused with
+/// [`Error::Access`], otherwise with [`Error::AddrInUse`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Share {
+    pub reuse: bool,
+    pub exclusive: bool,
+}
+
+impl Share {
+    /// Why a socket with `self` may not bind where one with `first` is.
+    fn conflict(self, first: Share) -> Option<Error> {
+        match (self.reuse, first.reuse) {
+            (true, true) => None,
+            (true, false) => Some(Error::Access),
+            _ => Some(Error::AddrInUse),
+        }
+    }
 }
 
 struct EchoSock {
@@ -504,6 +534,7 @@ enum TcpKind {
 struct TcpSock {
     /// The address and port bound (or the connection's).
     local: Option<SockAddr>,
+    share: Share,
     kind: TcpKind,
     nodelay: bool,
     keepalive: bool,
@@ -625,6 +656,12 @@ pub struct Stack {
     events: VecDeque<Event>,
     ip_id: u16,
     readable: bool,
+    /// Sockets whose state changed (something to read or accept, room to
+    /// send, connected, closed, an error), for whoever waits on them; at
+    /// most [`READY_MAX`], beyond which `ready_overflow` says that any
+    /// socket may have changed.
+    ready: Vec<SocketId>,
+    ready_overflow: bool,
     /// RFC 6528's secret for initial sequence numbers.
     tcp_secret: [u8; 32],
     challenge: tcp::Limiter,
@@ -663,6 +700,8 @@ impl Stack {
             events: VecDeque::new(),
             ip_id,
             readable: false,
+            ready: Vec::new(),
+            ready_overflow: false,
             tcp_secret,
             challenge: tcp::Limiter::new(timing.tcp.challenge_burst),
             tcp_conns: BTreeMap::new(),
@@ -870,6 +909,46 @@ impl Stack {
     /// Whether a socket became readable since the last call.
     pub fn take_readable(&mut self) -> bool {
         core::mem::take(&mut self.readable)
+    }
+
+    /// The sockets whose state changed since the last call (each at most
+    /// once), and whether more changed than were listed (then any socket
+    /// may have).
+    pub fn take_ready(&mut self) -> (Vec<SocketId>, bool) {
+        (core::mem::take(&mut self.ready), core::mem::take(&mut self.ready_overflow))
+    }
+
+    /// Whether [`Stack::take_ready`] has anything to give.
+    pub fn has_ready(&self) -> bool {
+        !self.ready.is_empty() || self.ready_overflow
+    }
+
+    /// [`Stack::take_ready`] without allocating: adds to `out` the sockets
+    /// it lacks and returns whether more changed than were listed. Both
+    /// lists keep their memory.
+    pub fn take_ready_into(&mut self, out: &mut Vec<SocketId>) -> bool {
+        for id in self.ready.drain(..) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        core::mem::take(&mut self.ready_overflow)
+    }
+
+    fn mark_ready(&mut self, id: SocketId) {
+        self.readable = true;
+        if self.ready.contains(&id) {
+            return;
+        }
+        if self.ready.len() >= READY_MAX {
+            self.ready_overflow = true;
+        } else {
+            self.ready.push(id);
+        }
+    }
+
+    fn id_of(&self, slot: usize) -> SocketId {
+        SocketId { slot: slot as u32, generation: self.sockets.get(slot).map_or(0, |s| s.generation) }
     }
 
     /// Memory the stack holds for packets (reassembly, held packets, the
@@ -1416,13 +1495,17 @@ impl Stack {
             wire::PROTO_UDP => {
                 let (sport, dport) = (u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]]));
                 let err = if kind == wire::ICMP_UNREACHABLE && code == wire::UNREACH_PORT { Error::ConnectionReset { from } } else { Error::Unreachable { from, kind, code } };
-                for s in self.sockets.iter_mut() {
-                    if let Some(Sock::Udp(u)) = &mut s.sock {
+                for k in 0..self.sockets.len() {
+                    if let Some(Sock::Udp(u)) = &mut self.sockets[k].sock {
                         let local_ok = u.local.is_some_and(|(a, p)| p == sport && (a.is_unspecified() || a == src));
                         let remote_ok = u.remote.is_none_or(|r| r == (dst, dport));
                         if local_ok && remote_ok {
-                            u.error = Some(err);
-                            self.readable = true;
+                            if u.errors.len() >= UDP_ERRORS {
+                                u.errors.pop_front();
+                            }
+                            u.errors.push_back(err);
+                            let id = self.id_of(k);
+                            self.mark_ready(id);
                             return true;
                         }
                     }
@@ -1520,7 +1603,8 @@ impl Stack {
             }
             sock.queued += u.data.len();
             sock.queue.push_back(Datagram { from: h.src, port: u.src_port, to: h.dst, iface: index, data: u.data.to_vec() });
-            self.readable = true;
+            let id = self.id_of(k);
+            self.mark_ready(id);
             self.stats.ip_delivered += 1;
         }
     }
@@ -1820,7 +1904,7 @@ impl Stack {
     }
 
     pub fn udp_open(&mut self) -> Result<SocketId, Error> {
-        self.new_socket(Sock::Udp(UdpSock { local: None, remote: None, broadcast: false, queue: VecDeque::new(), queued: 0, error: None, dropped: 0 }))
+        self.new_socket(Sock::Udp(UdpSock { local: None, remote: None, broadcast: false, queue: VecDeque::new(), queued: 0, errors: VecDeque::new(), dropped: 0, share: Share::default() }))
     }
 
     fn port_taken(&self, addr: Ipv4, port: u16) -> bool {
@@ -1828,6 +1912,26 @@ impl Stack {
             Some(Sock::Udp(u)) => u.local.is_some_and(|(a, p)| p == port && (a == addr || a.is_unspecified() || addr.is_unspecified())),
             _ => false,
         })
+    }
+
+    /// Why a UDP socket sharing as `share` may not bind to `addr` and
+    /// `port` (None: it may).
+    fn udp_conflict(&self, me: SocketId, addr: Ipv4, port: u16, share: Share) -> Option<Error> {
+        self.sockets.iter().enumerate().filter(|(k, _)| *k != me.slot as usize).find_map(|(_, s)| match &s.sock {
+            Some(Sock::Udp(u)) if u.local.is_some_and(|(a, p)| p == port && (a == addr || a.is_unspecified() || addr.is_unspecified())) => share.conflict(u.share),
+            _ => None,
+        })
+    }
+
+    /// SO_REUSEADDR and SO_EXCLUSIVEADDRUSE of a UDP or TCP socket, before
+    /// it binds.
+    pub fn set_share(&mut self, id: SocketId, share: Share) -> Result<(), Error> {
+        match self.slot(id)? {
+            Sock::Udp(u) => u.share = share,
+            Sock::Tcp(t) => t.share = share,
+            Sock::Echo(_) => return Err(Error::BadSocket),
+        }
+        Ok(())
     }
 
     /// Binds to `addr` (0.0.0.0 for any) and `port` (0 for an ephemeral
@@ -1852,8 +1956,9 @@ impl Stack {
             }
             found.or_else(|| EPHEMERAL.clone().find(|&p| !self.port_taken(addr, p))).ok_or(Error::AddrInUse)?
         } else {
-            if self.port_taken(addr, port) {
-                return Err(Error::AddrInUse);
+            let share = self.udp(id)?.share;
+            if let Some(e) = self.udp_conflict(id, addr, port, share) {
+                return Err(e);
             }
             port
         };
@@ -1874,6 +1979,31 @@ impl Stack {
         Ok(())
     }
 
+    /// Forgets the peer (connect to AF_UNSPEC).
+    pub fn udp_disconnect(&mut self, id: SocketId) -> Result<(), Error> {
+        self.udp(id)?.remote = None;
+        Ok(())
+    }
+
+    pub fn udp_remote(&mut self, id: SocketId) -> Result<Option<(Ipv4, u16)>, Error> {
+        Ok(self.udp(id)?.remote)
+    }
+
+    /// The next datagram, left where it is (MSG_PEEK), or the error an
+    /// ICMP message left (then taken, as a receive takes it).
+    pub fn udp_peek(&mut self, id: SocketId) -> Result<Datagram, Error> {
+        let u = self.udp(id)?;
+        if let Some(e) = u.errors.pop_front() {
+            return Err(e);
+        }
+        u.queue.front().cloned().ok_or(Error::WouldBlock)
+    }
+
+    /// Bytes queued in all datagrams (FIONREAD).
+    pub fn udp_queued(&mut self, id: SocketId) -> Result<usize, Error> {
+        Ok(self.udp(id)?.queued)
+    }
+
     pub fn udp_set_broadcast(&mut self, id: SocketId, on: bool) -> Result<(), Error> {
         self.udp(id)?.broadcast = on;
         Ok(())
@@ -1889,7 +2019,7 @@ impl Stack {
         if data.len() > wire::MAX_DATAGRAM - IP_HEADER - wire::UDP_HEADER {
             return Err(Error::MessageSize);
         }
-        if port == 0 || dst.is_unspecified() {
+        if dst.is_unspecified() {
             return Err(Error::Invalid);
         }
         let sock = self.udp(id)?;
@@ -1929,7 +2059,7 @@ impl Stack {
     /// once, before any datagram, as Windows does).
     pub fn udp_recv(&mut self, id: SocketId) -> Result<Datagram, Error> {
         let u = self.udp(id)?;
-        if let Some(e) = u.error.take() {
+        if let Some(e) = u.errors.pop_front() {
             return Err(e);
         }
         let d = u.queue.pop_front().ok_or(Error::WouldBlock)?;
@@ -1938,7 +2068,7 @@ impl Stack {
     }
 
     pub fn udp_readable(&mut self, id: SocketId) -> bool {
-        self.udp(id).is_ok_and(|u| u.error.is_some() || !u.queue.is_empty())
+        self.udp(id).is_ok_and(|u| !u.errors.is_empty() || !u.queue.is_empty())
     }
 
     /// An echo socket: its requests carry a random identifier no other
@@ -2063,6 +2193,15 @@ impl Stack {
         })
     }
 
+    /// Why a TCP socket sharing as `share` may not bind to `addr` and
+    /// `port` (None: it may).
+    fn tcp_conflict(&self, me: SocketId, addr: IpAddr, port: u16, share: Share) -> Option<Error> {
+        self.sockets.iter().enumerate().filter(|(k, _)| *k != me.slot as usize).find_map(|(_, s)| match &s.sock {
+            Some(Sock::Tcp(t)) if t.local.is_some_and(|l| l.port == port && (l.addr == addr || l.addr.is_unspecified() || addr.is_unspecified())) => share.conflict(t.share),
+            _ => None,
+        })
+    }
+
     /// A port no TCP socket uses, at random from the dynamic range (RFC
     /// 6056's first algorithm).
     fn tcp_ephemeral(&mut self) -> Result<u16, Error> {
@@ -2082,7 +2221,7 @@ impl Stack {
             self.reclaim_time_wait();
         }
         let t = self.timing.tcp;
-        self.new_socket(Sock::Tcp(Box::new(TcpSock { local: None, kind: TcpKind::Fresh, nodelay: false, keepalive: false, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, fixed: false, close_pending: false })))
+        self.new_socket(Sock::Tcp(Box::new(TcpSock { local: None, share: Share::default(), kind: TcpKind::Fresh, nodelay: false, keepalive: false, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, fixed: false, close_pending: false })))
     }
 
     /// Binds to an address of ours (or 0.0.0.0) and a port (0: one from
@@ -2098,9 +2237,11 @@ impl Stack {
         }
         let port = if local.port == 0 {
             self.tcp_ephemeral()?
-        } else if self.tcp_port_used(local.addr, local.port, false) {
-            return Err(Error::AddrInUse);
         } else {
+            let share = self.tcp_sock(id)?.share;
+            if let Some(e) = self.tcp_conflict(id, local.addr, local.port, share) {
+                return Err(e);
+            }
             local.port
         };
         let bound = SockAddr { addr: local.addr, port };
@@ -2290,13 +2431,13 @@ impl Stack {
         if promote {
             *queued = true;
         }
+        let me = SocketId { slot: slot as u32, generation };
         if notify {
-            self.readable = true;
+            self.mark_ready(me);
         }
         if let Some(d) = deadline {
             self.timers.arm(Kind::Tcp(slot as u32), d);
         }
-        let me = SocketId { slot: slot as u32, generation };
         if let Some(p) = parent {
             if state == TcpState::Closed {
                 // It ended before it was accepted.
@@ -2311,7 +2452,7 @@ impl Stack {
                         l.queue.push_back(me);
                     }
                 }
-                self.readable = true;
+                self.mark_ready(p);
             }
         }
         if state == TcpState::Closed {
@@ -2481,7 +2622,7 @@ impl Stack {
         };
         conn.nodelay = opts.nodelay;
         conn.keepalive = opts.keepalive;
-        let sock = TcpSock { local: Some(local), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, fixed: opts.fixed, close_pending: false };
+        let sock = TcpSock { local: Some(local), share: Share::default(), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, fixed: opts.fixed, close_pending: false };
         let Ok(id) = self.new_socket(Sock::Tcp(Box::new(sock))) else { return self.dropped(Drop::TcpNoMemory) };
         self.tcp_conns.insert((local, remote), id.slot);
         if let Ok(Sock::Tcp(t)) = self.slot(lid) {
@@ -2512,6 +2653,14 @@ impl Stack {
     pub fn tcp_recv(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, buf: &mut [u8]) -> Result<usize, Error> {
         let k = self.conn_slot(id)?;
         self.with_conn(now, drv, k, |c, ctx| c.recv(buf, ctx)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    /// Copies received data into `buf` and leaves it there (MSG_PEEK).
+    pub fn tcp_peek(&mut self, id: SocketId, buf: &mut [u8]) -> Result<usize, Error> {
+        match &self.tcp_sock(id)?.kind {
+            TcpKind::Conn { conn, .. } => Ok(conn.peek(buf)),
+            _ => Err(Error::NotConnected),
+        }
     }
 
     /// Shuts the write side (a FIN after the data).

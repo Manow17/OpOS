@@ -6,6 +6,7 @@
 mod dhcp_states;
 mod mutated;
 mod scripted;
+mod sockets;
 mod tcp_recovery;
 mod tcp_scripted;
 mod tcp_throughput;

@@ -1,0 +1,614 @@
+//! OpOS's ws2_32.dll (Phase 6 piece 5): Winsock 2's Berkeley calls on the
+//! kernel's sockets. A SOCKET is an NT handle to a file object on
+//! `\Device\Afd\Endpoint` (see `opos_winabi::afd` and the kernel's
+//! `net::afd`); every call here is `NtDeviceIoControlFile` with one of
+//! OpOS's own control codes, so the handle also works with CloseHandle,
+//! DuplicateHandle, inheritance, waits, ReadFile/WriteFile and completion
+//! ports.
+//!
+//! * [`conv`]: byte order and address text (no WSAStartup needed).
+//! * [`opts`]: getsockopt and setsockopt: Winsock's levels, names and
+//!   lengths onto the kernel's options.
+//! * [`select`]: `select` and `__WSAFDIsSet` on the kernel's POLL.
+//! * Here: WSAStartup and WSACleanup, the error (the thread's last error,
+//!   as on Windows), and the calls on sockets.
+//!
+//! Blocking: the kernel's sockets never block in a system call. A call
+//! whose request is left pending waits here on the thread's event (one
+//! for each thread, kept in the TEB's WinSockData), for SO_RCVTIMEO or
+//! SO_SNDTIMEO when they are set (then cancels the request and fails with
+//! WSAETIMEDOUT, as Windows does). A blocking call whose socket is closed
+//! by another thread ends with WSAECONNABORTED (a receive) or WSAEINTR (an
+//! accept, a select), as measured.
+//!
+//! The exports and their ordinals (Windows's) are listed in build.rs,
+//! which pieces 6, 7 and 8 extend. What Windows does is measured by
+//! `win/tests/c/sock*.c`; where it decides something it is noted.
+
+#![no_std]
+
+mod conv;
+mod opts;
+mod select;
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
+use opos_dllmem as _;
+use opos_dllrt as _;
+use opos_winabi::afd::{self as abi, status as st, wsa};
+use opos_winabi::teb as T;
+
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtCreateFile(out: *mut usize, access: u32, oa: *const ObjectAttributes, iosb: *mut [u64; 2], size: usize, attributes: u32, share: u32, disposition: u32, options: u32, ea: *const u8, ea_len: u32) -> i32;
+    fn NtDeviceIoControlFile(h: usize, event: usize, apc: usize, ctx: usize, iosb: *mut [u64; 2], code: u32, inp: *const u8, in_len: u32, out: *mut u8, out_len: u32) -> i32;
+    fn NtWaitForSingleObject(h: usize, alertable: u8, timeout: *const i64) -> i32;
+    fn NtCancelIoFileEx(h: usize, request: *mut [u64; 2], iosb: *mut [u64; 2]) -> i32;
+    fn NtCreateEvent(out: *mut usize, access: u32, oa: usize, kind: u32, initial: u8) -> i32;
+    fn NtClose(h: usize) -> i32;
+}
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    max: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root: usize,
+    name: *const UnicodeString,
+    attributes: u32,
+    sd: usize,
+    qos: usize,
+}
+
+pub const SOCKET_ERROR: i32 = -1;
+pub const INVALID_SOCKET: usize = usize::MAX;
+const STATUS_PENDING: i32 = 0x103;
+const STATUS_TIMEOUT: i32 = 0x102;
+
+/// The DLL entry point: a thread that ends closes its event.
+#[unsafe(no_mangle)]
+pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) -> i32 {
+    const DLL_THREAD_DETACH: u32 = 3;
+    if reason == DLL_THREAD_DETACH {
+        let e = teb_get(T::WINSOCK_DATA);
+        if e != 0 {
+            teb_set(T::WINSOCK_DATA, 0);
+            // SAFETY: the thread's own event.
+            unsafe { NtClose(e) };
+        }
+    }
+    1
+}
+
+fn teb() -> *mut u8 {
+    let teb: *mut u8;
+    // SAFETY: GS points at the TEB in user mode.
+    unsafe { asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags)) };
+    teb
+}
+
+fn teb_get(at: usize) -> usize {
+    // SAFETY: a field of the running thread's TEB.
+    unsafe { (teb().add(at) as *const usize).read() }
+}
+
+fn teb_set(at: usize, v: usize) {
+    // SAFETY: as above.
+    unsafe { (teb().add(at) as *mut usize).write(v) }
+}
+
+/// Sets the thread's last error (WSAGetLastError is GetLastError).
+pub fn set_error(e: i32) {
+    // SAFETY: the TEB's LastErrorValue.
+    unsafe { (teb().add(T::LAST_ERROR_VALUE) as *mut u32).write(e as u32) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn WSAGetLastError() -> i32 {
+    // SAFETY: as above.
+    unsafe { (teb().add(T::LAST_ERROR_VALUE) as *const u32).read() as i32 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn WSASetLastError(e: i32) {
+    set_error(e);
+}
+
+/// What a call returns when it fails with `e`.
+fn fail<T: Failure>(e: i32) -> T {
+    set_error(e);
+    T::FAILED
+}
+
+trait Failure {
+    const FAILED: Self;
+}
+
+impl Failure for i32 {
+    const FAILED: i32 = SOCKET_ERROR;
+}
+
+impl Failure for usize {
+    const FAILED: usize = INVALID_SOCKET;
+}
+
+/// Ends an exported call: the value, or the error set and the failure
+/// value.
+fn done<T: Failure>(r: Result<T, i32>) -> T {
+    r.unwrap_or_else(fail)
+}
+
+// ------------------------------------------------------------ startup ----
+
+/// WSAStartup calls not yet matched by WSACleanup.
+static STARTED: AtomicU32 = AtomicU32::new(0);
+
+/// Fails with WSANOTINITIALISED before WSAStartup.
+fn started() -> Result<(), i32> {
+    if STARTED.load(Ordering::Acquire) == 0 { Err(wsa::WSANOTINITIALISED) } else { Ok(()) }
+}
+
+/// WSADATA on x64.
+#[repr(C)]
+pub struct WsaData {
+    version: u16,
+    high_version: u16,
+    max_sockets: u16,
+    max_udp_dg: u16,
+    vendor_info: usize,
+    description: [u8; 257],
+    system_status: [u8; 129],
+}
+
+/// Measured: major version 0 is refused (but WSADATA is filled for 2.2);
+/// 1.x gives 1.0 or 1.1 with Winsock 1's limits; 2.x and later give at
+/// most 2.2, with no limits.
+///
+/// # Safety
+/// `data` is NULL or writable for a WSADATA.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WSAStartup(requested: u16, data: *mut WsaData) -> i32 {
+    if data.is_null() {
+        return wsa::WSAEFAULT;
+    }
+    let (major, minor) = (requested & 0xFF, requested >> 8);
+    let version = match major {
+        0 => 0x0202,
+        1 => (minor.min(1) << 8) | 1,
+        2 => (minor.min(2) << 8) | 2,
+        _ => 0x0202,
+    };
+    let mut d = WsaData { version, high_version: 0x0202, max_sockets: 0, max_udp_dg: 0, vendor_info: 0, description: [0; 257], system_status: [0; 129] };
+    if major == 1 {
+        d.max_sockets = 32767;
+        d.max_udp_dg = 65467;
+    }
+    d.description[..11].copy_from_slice(b"WinSock 2.0");
+    d.system_status[..7].copy_from_slice(b"Running");
+    // SAFETY: the caller's WSADATA.
+    unsafe { data.write(d) };
+    if major == 0 {
+        return wsa::WSAVERNOTSUPPORTED;
+    }
+    STARTED.fetch_add(1, Ordering::AcqRel);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn WSACleanup() -> i32 {
+    match STARTED.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
+        Ok(_) => 0,
+        Err(_) => fail(wsa::WSANOTINITIALISED),
+    }
+}
+
+// --------------------------------------------------------- the kernel ----
+
+/// The running thread's event for blocking calls.
+fn event() -> Result<usize, i32> {
+    let e = teb_get(T::WINSOCK_DATA);
+    if e != 0 {
+        return Ok(e);
+    }
+    let mut h = 0;
+    // SAFETY: a new notification event, not signaled.
+    let s = unsafe { NtCreateEvent(&mut h, 0x1F_0003, 0, 0, 0) };
+    if s < 0 {
+        return Err(st::INSUFFICIENT_RESOURCES);
+    }
+    teb_set(T::WINSOCK_DATA, h);
+    Ok(h)
+}
+
+/// How a call waits for a request left pending.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// Until it completes.
+    Forever,
+    /// For SO_RCVTIMEO, if set.
+    Recv,
+    /// For SO_SNDTIMEO, if set.
+    Send,
+    /// For this many milliseconds (select).
+    Ms(u64),
+}
+
+/// A control code on `s` that completes in the call (an option, a name):
+/// no event, so a request the thread has pending keeps its signal.
+fn quick(s: usize, code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
+    let mut iosb = [0u64; 2];
+    // SAFETY: our buffers, of the lengths given.
+    let r = unsafe { NtDeviceIoControlFile(s, 0, 0, 0, &mut iosb, code, inp.as_ptr(), inp.len() as u32, out.as_mut_ptr(), out.len() as u32) };
+    if r < 0 { Err(r) } else { Ok(iosb[1]) }
+}
+
+/// A kernel option of `s`.
+fn get(s: usize, option: u32) -> Result<i32, i32> {
+    let mut v = [0u8; 4];
+    quick(s, abi::GET_OPTION, &option.to_le_bytes(), &mut v)?;
+    Ok(i32::from_le_bytes(v))
+}
+
+fn put(s: usize, option: u32, value: i32) -> Result<(), i32> {
+    let mut r = [0u8; 8];
+    r[..4].copy_from_slice(&option.to_le_bytes());
+    r[4..].copy_from_slice(&value.to_le_bytes());
+    quick(s, abi::SET_OPTION, &r, &mut []).map(|_| ())
+}
+
+/// A control code on `s` that may be left pending: the status and
+/// information it ends with.
+///
+/// # Safety
+/// `inp` and `out` are readable and writable for their lengths (or the
+/// kernel's check of them is what the caller wants).
+unsafe fn call(s: usize, code: u32, inp: *const u8, in_len: usize, out: *mut u8, out_len: usize, wait: Wait) -> (i32, u64) {
+    let ev = match event() {
+        Ok(e) => e,
+        Err(e) => return (e, 0),
+    };
+    let mut iosb = [0u64; 2];
+    // SAFETY: the caller's buffers; the status block lives until the
+    // request has completed (we wait for it below).
+    let r = unsafe { NtDeviceIoControlFile(s, ev, 0, 0, &mut iosb, code, inp, in_len as u32, out, out_len as u32) };
+    if r != STATUS_PENDING {
+        // SAFETY: written by the call when it succeeded.
+        return (r, if r >= 0 { unsafe { core::ptr::read_volatile(&iosb[1]) } } else { 0 });
+    }
+    let ms: i64 = match wait {
+        Wait::Forever => 0,
+        Wait::Recv => i64::from(get(s, abi::OPT_RCVTIMEO).unwrap_or(0)),
+        Wait::Send => i64::from(get(s, abi::OPT_SNDTIMEO).unwrap_or(0)),
+        Wait::Ms(ms) => ms as i64,
+    };
+    let mut timed_out = false;
+    if ms > 0 {
+        let timeout = -ms * 10_000;
+        // SAFETY: our event.
+        if unsafe { NtWaitForSingleObject(ev, 0, &timeout) } == STATUS_TIMEOUT {
+            let mut i2 = [0u64; 2];
+            // SAFETY: the request is ours; then it completes (cancelled,
+            // or done meanwhile).
+            unsafe {
+                NtCancelIoFileEx(s, &mut iosb, &mut i2);
+                NtWaitForSingleObject(ev, 0, core::ptr::null());
+            }
+            timed_out = true;
+        }
+    } else {
+        // SAFETY: our event.
+        unsafe { NtWaitForSingleObject(ev, 0, core::ptr::null()) };
+    }
+    // SAFETY: written before the event was set.
+    let (status, info) = unsafe { (core::ptr::read_volatile(&iosb[0]) as u32 as i32, core::ptr::read_volatile(&iosb[1])) };
+    if timed_out && status == st::CANCELLED && matches!(wait, Wait::Recv | Wait::Send) {
+        return (st::IO_TIMEOUT, 0);
+    }
+    (status, info)
+}
+
+/// The Winsock error for a status.
+fn wsa_of(status: i32) -> i32 {
+    abi::wsa_error(status)
+}
+
+/// A call's result: its information, or its error.
+fn check((status, info): (i32, u64)) -> Result<u64, i32> {
+    if status < 0 { Err(wsa_of(status)) } else { Ok(info) }
+}
+
+// ----------------------------------------------------------- sockets ----
+
+const AF_UNSPEC: i32 = 0;
+const AF_INET: i32 = 2;
+const SOCK_STREAM: i32 = 1;
+const SOCK_DGRAM: i32 = 2;
+const IPPROTO_TCP: i32 = 6;
+const IPPROTO_UDP: i32 = 17;
+
+/// The kind of socket `socket()` makes (measured: type 0 takes the
+/// protocol's; a protocol of another type, or unknown, is
+/// WSAEPROTONOSUPPORT; an unknown type WSAESOCKTNOSUPPORT; AF_UNSPEC with
+/// no protocol WSAEINVAL; any other family but AF_INET
+/// WSAEAFNOSUPPORT).
+fn kind_of(af: i32, kind: i32, protocol: i32) -> Result<(i32, i32), i32> {
+    match af {
+        AF_INET => {}
+        AF_UNSPEC if protocol == 0 => return Err(wsa::WSAEINVAL),
+        AF_UNSPEC => {}
+        _ => return Err(wsa::WSAEAFNOSUPPORT),
+    }
+    match (kind, protocol) {
+        (SOCK_STREAM | 0, 0 | IPPROTO_TCP) => Ok((SOCK_STREAM, IPPROTO_TCP)),
+        (SOCK_DGRAM | 0, 0 | IPPROTO_UDP) => Ok((SOCK_DGRAM, IPPROTO_UDP)),
+        (SOCK_STREAM | SOCK_DGRAM | 0, _) => Err(wsa::WSAEPROTONOSUPPORT),
+        _ => Err(wsa::WSAESOCKTNOSUPPORT),
+    }
+}
+
+fn open(af: i32, kind: i32, protocol: i32) -> Result<usize, i32> {
+    started()?;
+    let (kind, protocol) = kind_of(af, kind, protocol)?;
+    // FILE_FULL_EA_INFORMATION: one entry, the open packet.
+    let name = abi::EA_NAME;
+    let mut ea = [0u8; 64];
+    ea[5] = name.len() as u8;
+    ea[6..8].copy_from_slice(&16u16.to_le_bytes());
+    ea[8..8 + name.len()].copy_from_slice(name);
+    let v = 9 + name.len();
+    ea[v..v + 4].copy_from_slice(&AF_INET.to_le_bytes());
+    ea[v + 4..v + 8].copy_from_slice(&kind.to_le_bytes());
+    ea[v + 8..v + 12].copy_from_slice(&protocol.to_le_bytes());
+    let path: [u16; 20] = {
+        let mut p = [0u16; 20];
+        for (k, c) in abi::ENDPOINT.bytes().enumerate() {
+            p[k] = u16::from(c);
+        }
+        p
+    };
+    let us = UnicodeString { length: 40, max: 40, buffer: path.as_ptr() };
+    // OBJ_INHERIT | OBJ_CASE_INSENSITIVE: a socket's handle is inheritable
+    // (measured).
+    let oa = ObjectAttributes { length: 48, root: 0, name: &us, attributes: 0x42, sd: 0, qos: 0 };
+    let mut h = 0;
+    let mut iosb = [0u64; 2];
+    // SAFETY: our structures; GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+    // shared, FILE_OPEN_IF, asynchronous (overlapped) I/O.
+    let s = unsafe { NtCreateFile(&mut h, 0xC010_0000, &oa, &mut iosb, 0, 0, 3, 3, 0, ea.as_ptr(), (v + 16) as u32) };
+    if s < 0 {
+        return Err(if s == st::INSUFFICIENT_RESOURCES { wsa::WSAENOBUFS } else { wsa_of(s) });
+    }
+    Ok(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn socket(af: i32, kind: i32, protocol: i32) -> usize {
+    done(open(af, kind, protocol))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn closesocket(s: usize) -> i32 {
+    done((|| {
+        started()?;
+        // A handle that is not a socket is refused and left open
+        // (measured).
+        check(unsafe { call(s, abi::CLOSE, core::ptr::null(), 0, core::ptr::null_mut(), 0, Wait::Forever) })?;
+        // SAFETY: the caller's socket.
+        unsafe { NtClose(s) };
+        Ok(0)
+    })())
+}
+
+/// The address at `name` for bind, connect and sendto: at least
+/// SOCKADDR_IN's 16 bytes (measured: WSAEFAULT); its family is checked
+/// by the kernel.
+fn address_len(name: *const u8, len: i32) -> Result<usize, i32> {
+    if name.is_null() || len < abi::SOCKADDR_IN as i32 {
+        return Err(wsa::WSAEFAULT);
+    }
+    Ok((len as usize).min(abi::MAX_ADDRESS))
+}
+
+/// # Safety
+/// `name` is NULL or readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn bind(s: usize, name: *const u8, len: i32) -> i32 {
+    done((|| {
+        started()?;
+        let n = address_len(name, len)?;
+        let mut out = [0u8; 16];
+        // SAFETY: the caller's address.
+        check(unsafe { call(s, abi::BIND, name, n, out.as_mut_ptr(), 16, Wait::Forever) })?;
+        Ok(0)
+    })())
+}
+
+/// # Safety
+/// `name` is NULL or readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn connect(s: usize, name: *const u8, len: i32) -> i32 {
+    done((|| {
+        started()?;
+        let n = address_len(name, len)?;
+        // SAFETY: the caller's address.
+        check(unsafe { call(s, abi::CONNECT, name, n, core::ptr::null_mut(), 0, Wait::Forever) })?;
+        Ok(0)
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn listen(s: usize, backlog: i32) -> i32 {
+    done((|| {
+        started()?;
+        let b = (backlog.max(0) as u32).to_le_bytes();
+        check(unsafe { call(s, abi::LISTEN, b.as_ptr(), 4, core::ptr::null_mut(), 0, Wait::Forever) })?;
+        Ok(0)
+    })())
+}
+
+/// # Safety
+/// `addr` and `len` are NULL or writable (`addr` for `*len` bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn accept(s: usize, addr: *mut u8, len: *mut i32) -> usize {
+    done((|| {
+        started()?;
+        // SAFETY: the caller's length.
+        if !len.is_null() && unsafe { *len } < abi::SOCKADDR_IN as i32 {
+            return Err(wsa::WSAEFAULT);
+        }
+        let mut reply = [0u8; 24];
+        check(unsafe { call(s, abi::ACCEPT, core::ptr::null(), 0, reply.as_mut_ptr(), 24, Wait::Forever) })?;
+        let h = u64::from_le_bytes(reply[..8].try_into().unwrap_or([0; 8])) as usize;
+        if !addr.is_null() && !len.is_null() {
+            // SAFETY: the caller's buffer of `*len` bytes, at least 16.
+            unsafe {
+                core::ptr::copy_nonoverlapping(reply[8..].as_ptr(), addr, 16);
+                *len = 16;
+            }
+        }
+        Ok(h)
+    })())
+}
+
+/// A RECV or SEND.
+fn transfer(s: usize, code: u32, flags: i32, buf: usize, len: i32, addr: usize, addr_len: u32, addr_len_ptr: usize) -> Result<i32, i32> {
+    started()?;
+    if len < 0 {
+        return Err(wsa::WSAEFAULT);
+    }
+    let mut t = [0u8; 40];
+    t[0..4].copy_from_slice(&(flags as u32).to_le_bytes());
+    t[4..8].copy_from_slice(&addr_len.to_le_bytes());
+    t[8..16].copy_from_slice(&(buf as u64).to_le_bytes());
+    t[16..24].copy_from_slice(&(len as u64).to_le_bytes());
+    t[24..32].copy_from_slice(&(addr as u64).to_le_bytes());
+    t[32..40].copy_from_slice(&(addr_len_ptr as u64).to_le_bytes());
+    let wait = if code == abi::RECV { Wait::Recv } else { Wait::Send };
+    let n = check(unsafe { call(s, code, t.as_ptr(), 40, core::ptr::null_mut(), 0, wait) })?;
+    Ok(n as i32)
+}
+
+/// # Safety
+/// `buf` is readable for `len` bytes (or the kernel's check of it is what
+/// the caller wants).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
+    done(transfer(s, abi::SEND, flags, buf as usize, len, 0, 0, 0))
+}
+
+/// # Safety
+/// As for [`send`]; `to` is NULL or readable for `to_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn sendto(s: usize, buf: *const u8, len: i32, flags: i32, to: *const u8, to_len: i32) -> i32 {
+    done((|| {
+        let n = if to.is_null() { 0 } else { address_len(to, to_len)? };
+        transfer(s, abi::SEND, flags, buf as usize, len, to as usize, n as u32, 0)
+    })())
+}
+
+/// # Safety
+/// `buf` is writable for `len` bytes (or the kernel's check of it is what
+/// the caller wants).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32 {
+    done(transfer(s, abi::RECV, flags, buf as usize, len, 0, 0, 0))
+}
+
+/// Measured: an address without its length, a length without the
+/// address or a length under 16 is WSAEFAULT, and nothing is taken.
+///
+/// # Safety
+/// As for [`recv`]; `from` and `from_len` are NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn recvfrom(s: usize, buf: *mut u8, len: i32, flags: i32, from: *mut u8, from_len: *mut i32) -> i32 {
+    done((|| {
+        started()?;
+        if from.is_null() != from_len.is_null() || (!from_len.is_null() && unsafe { *from_len } < abi::SOCKADDR_IN as i32) {
+            return Err(wsa::WSAEFAULT);
+        }
+        transfer(s, abi::RECV, flags, buf as usize, len, from as usize, 0, from_len as usize)
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn shutdown(s: usize, how: i32) -> i32 {
+    done((|| {
+        started()?;
+        let b = (how as u32).to_le_bytes();
+        check(unsafe { call(s, abi::SHUTDOWN, b.as_ptr(), 4, core::ptr::null_mut(), 0, Wait::Forever) })?;
+        Ok(0)
+    })())
+}
+
+/// GET_NAME or GET_PEER into the caller's buffer.
+fn name_of(s: usize, code: u32, name: *mut u8, len: *mut i32) -> Result<i32, i32> {
+    started()?;
+    // SAFETY: the caller's length.
+    if name.is_null() || len.is_null() || unsafe { *len } < abi::SOCKADDR_IN as i32 {
+        return Err(wsa::WSAEFAULT);
+    }
+    let mut a = [0u8; 16];
+    quick(s, code, &[], &mut a).map_err(wsa_of)?;
+    // SAFETY: the caller's buffer of at least 16 bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(a.as_ptr(), name, 16);
+        *len = 16;
+    }
+    Ok(0)
+}
+
+/// # Safety
+/// `name` and `len` are NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn getsockname(s: usize, name: *mut u8, len: *mut i32) -> i32 {
+    done(name_of(s, abi::GET_NAME, name, len))
+}
+
+/// # Safety
+/// `name` and `len` are NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn getpeername(s: usize, name: *mut u8, len: *mut i32) -> i32 {
+    done(name_of(s, abi::GET_PEER, name, len))
+}
+
+const FIONBIO: i32 = 0x8004_667Eu32 as i32;
+const FIONREAD: i32 = 0x4004_667F;
+const SIOCATMARK: i32 = 0x4004_7307;
+
+/// # Safety
+/// `arg` is NULL or a writable u_long.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ioctlsocket(s: usize, cmd: i32, arg: *mut u32) -> i32 {
+    done((|| {
+        started()?;
+        // A handle that is not a socket first (measured: WSAENOTSOCK).
+        info(s)?;
+        if arg.is_null() {
+            return Err(wsa::WSAEFAULT);
+        }
+        match cmd {
+            // SAFETY: the caller's u_long.
+            FIONBIO => put(s, abi::OPT_NONBLOCKING, i32::from(unsafe { *arg } != 0)).map_err(wsa_of)?,
+            FIONREAD | SIOCATMARK => {
+                let v = get(s, if cmd == FIONREAD { abi::OPT_READABLE } else { abi::OPT_ATMARK }).map_err(wsa_of)?;
+                // SAFETY: as above.
+                unsafe { *arg = v as u32 };
+            }
+            _ => return Err(wsa::WSAEOPNOTSUPP),
+        }
+        Ok(0)
+    })())
+}
+
+/// What a socket is (and whether `s` is one: WSAENOTSOCK if not).
+fn info(s: usize) -> Result<abi::Info, i32> {
+    let mut b = [0u8; 16];
+    quick(s, abi::INFO, &[], &mut b).map_err(wsa_of)?;
+    let i = |k: usize| i32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+    Ok(abi::Info { family: i(0), kind: i(4), protocol: i(8), state: i(12) as u32 })
+}

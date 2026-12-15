@@ -1,0 +1,57 @@
+//! Link settings of ws2_32.dll: no default libraries, our own entry point
+//! and preferred base (see opos_winabi::dll), and the exports with
+//! Windows's ordinals (programs may import by ordinal; wsock32.lib
+//! does). Pieces 6, 7 and 8 add their calls to [`EXPORTS`].
+//!
+//! Every function the DLL exports must be listed: one left out would get
+//! a number of the linker's choosing, which could be one of Windows's.
+//! What is not Windows's (the entry point, the compiler's marker) is
+//! numbered after Windows's last (WEP, 500).
+
+/// Name and Windows's ordinal.
+const EXPORTS: &[(&str, u32)] = &[
+    ("accept", 1),
+    ("bind", 2),
+    ("closesocket", 3),
+    ("connect", 4),
+    ("getpeername", 5),
+    ("getsockname", 6),
+    ("getsockopt", 7),
+    ("htonl", 8),
+    ("htons", 9),
+    ("ioctlsocket", 10),
+    ("inet_addr", 11),
+    ("inet_ntoa", 12),
+    ("listen", 13),
+    ("ntohl", 14),
+    ("ntohs", 15),
+    ("recv", 16),
+    ("recvfrom", 17),
+    ("select", 18),
+    ("send", 19),
+    ("sendto", 20),
+    ("setsockopt", 21),
+    ("shutdown", 22),
+    ("socket", 23),
+    ("InetNtopW", 34),
+    ("InetPtonW", 35),
+    ("WSAGetLastError", 111),
+    ("WSASetLastError", 112),
+    ("WSAStartup", 115),
+    ("WSACleanup", 116),
+    ("__WSAFDIsSet", 151),
+    ("inet_ntop", 194),
+    ("inet_pton", 195),
+    // Not Windows's.
+    ("DllMain", 501),
+    ("_fltused", 502),
+];
+
+fn main() {
+    for arg in ["/NODEFAULTLIB", "/DYNAMICBASE", "/HIGHENTROPYVA", "/SUBSYSTEM:CONSOLE", "/ENTRY:DllMain", "/BASE:0x7FFAE0000000"] {
+        println!("cargo:rustc-cdylib-link-arg={arg}");
+    }
+    for (name, ordinal) in EXPORTS {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name},@{ordinal}");
+    }
+}

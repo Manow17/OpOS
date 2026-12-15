@@ -288,6 +288,7 @@ pub(super) fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
         Object::File(file) => Waitable::Event(file.fio.event.clone()),
         Object::Pipe(end) => Waitable::Event(end.io.event.clone()),
         Object::Null(io) => Waitable::Event(io.event.clone()),
+        Object::Socket(s) => Waitable::Event(s.io.event.clone()),
         Object::Port(port) => Waitable::Port(port.0.clone()),
         _ => return Err(OBJECT_TYPE_MISMATCH),
     })
