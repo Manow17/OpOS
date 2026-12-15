@@ -342,7 +342,32 @@ fn net_stack() {
             let a = |x: Option<opos_net::SockAddr>| x.map_or(String::from("*"), |a| format!("{a}"));
             let detail = match t.state {
                 opos_net::tcp::State::Listen => format!("{} waiting to be accepted", t.accept_queue),
-                _ => format!("{} unread, {} unsent, MSS {}, RTO {} ms{}", t.unread, t.unsent, t.mss, t.rto_us / 1000, t.error.map(|e| format!(", {e:?}")).unwrap_or_default()),
+                _ => {
+                    let mut opts = String::new();
+                    if let Some((ours, theirs)) = t.wscale {
+                        opts.push_str(&format!(", shifts {ours}/{theirs}"));
+                    }
+                    if t.sack {
+                        opts.push_str(", SACK");
+                    }
+                    if t.timestamps {
+                        opts.push_str(", timestamps");
+                    }
+                    format!(
+                        "{} unread, {} unsent, MSS {}, RTO {} ms, {} {} cwnd {} ssthresh {}, buffers {}/{}{opts}{}",
+                        t.unread,
+                        t.unsent,
+                        t.mss,
+                        t.rto_us / 1000,
+                        t.congestion,
+                        t.phase,
+                        t.cwnd,
+                        t.ssthresh,
+                        t.rcvbuf,
+                        t.sndbuf,
+                        t.error.map(|e| format!(", {e:?}")).unwrap_or_default()
+                    )
+                }
             };
             out.push(format!("  TCP {} {} {}{} ({detail})", a(t.local), a(t.remote), t.state.name(), if t.orphan { " (closed)" } else { "" }));
         }
@@ -351,6 +376,10 @@ fn net_stack() {
         out.push(format!(
             "  TCP: {} in, {} out, {} active opens, {} passive opens, {} retransmitted ({} fast, {} timeouts), {} resets in, {} out, {} challenge ACKs, {} timed out",
             tc.segs_in, tc.segs_out, tc.active_opens, tc.passive_opens, tc.retransmits, tc.fast_retransmits, tc.timeouts, tc.resets_in, tc.resets_out, tc.challenge_acks, tc.timed_out
+        ));
+        out.push(format!(
+            "  TCP recovery: {} SACK recoveries, {} tail-loss probes ({} repaired a loss), {} D-SACKs in, {} PAWS drops, {} without timestamps, path MTU {} updated ({} refused), {} receive buffers grown",
+            tc.sack_recoveries, tc.tlp_probes, tc.tlp_recoveries, tc.dsacks_in, tc.paws_drops, tc.no_timestamp, tc.pmtu_updates, tc.pmtu_refused, tc.rcvbuf_grown
         ));
         out.push(format!(
             "  IPv4: {} in, {} delivered, {} out, {} fragments in, {} reassembled, {} fragments out; ICMP {} in, {} out ({} errors); UDP {} in, {} out; ARP {} in, {} requests, {} replies, {} probes, {} announcements; {} conflicts",

@@ -10,70 +10,70 @@ use crate::addr::SockAddr;
 use crate::stack::{Drop, Error, SocketId};
 use crate::tcp::{self, State};
 
-const PEER_PORT: u16 = 80;
-const MS: u64 = 1000;
+pub(super) const PEER_PORT: u16 = 80;
+pub(super) const MS: u64 = 1000;
 
-fn mss_opt(m: u16) -> [u8; 4] {
+pub(super) fn mss_opt(m: u16) -> [u8; 4] {
     let b = m.to_be_bytes();
     [2, 4, b[0], b[1]]
 }
 
-struct H {
-    s: Stack,
-    w: Wire,
-    now: u64,
+pub(super) struct H {
+    pub(super) s: Stack,
+    pub(super) w: Wire,
+    pub(super) now: u64,
 }
 
 /// A connection the tests hold: its socket, our port, and the next
 /// sequence numbers each way.
 #[derive(Clone, Copy, Debug)]
-struct C {
-    id: SocketId,
-    port: u16,
+pub(super) struct C {
+    pub(super) id: SocketId,
+    pub(super) port: u16,
     /// Our next sequence number (what the peer acknowledges).
-    us: u32,
+    pub(super) us: u32,
 }
 
 impl H {
-    fn new() -> H {
+    pub(super) fn new() -> H {
         H::with(|_| {})
     }
 
-    fn with(f: impl FnOnce(&mut tcp::Timing)) -> H {
+    pub(super) fn with(f: impl FnOnce(&mut tcp::Timing)) -> H {
         let (mut s, w) = stack(false);
         f(&mut s.timing.tcp);
         H { s, w, now: 0 }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn seg(&mut self, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, win: u16, opts: &[u8], data: &[u8]) {
+    pub(super) fn seg(&mut self, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, win: u16, opts: &[u8], data: &[u8]) {
         let p = tcp(PEER, sport, ME, dport, seq, ack, flags, win, opts, data);
         let f = ip_frame(OUR_MAC, PEER, ME, 6, &p);
         self.s.receive(self.now, &mut self.w, IF, &f);
     }
 
     /// A segment from the peer on connection `c`.
-    fn to(&mut self, c: &C, seq: u32, ack: u32, flags: u8, win: u16, data: &[u8]) {
+    pub(super) fn to(&mut self, c: &C, seq: u32, ack: u32, flags: u8, win: u16, data: &[u8]) {
         self.seg(PEER_PORT, c.port, seq, ack, flags, win, &[], data);
     }
 
-    fn out(&mut self) -> Vec<TcpSeen> {
+    pub(super) fn out(&mut self) -> Vec<TcpSeen> {
         self.w.take().iter().map(|f| seen_tcp(f)).collect()
     }
 
-    fn one(&mut self) -> TcpSeen {
+    pub(super) fn one(&mut self) -> TcpSeen {
         let v = self.out();
         assert_eq!(v.len(), 1, "expected one segment: {v:#?}");
         v.into_iter().next().unwrap()
     }
 
-    fn none(&mut self) {
+    pub(super) fn none(&mut self) {
         let v = self.out();
         assert!(v.is_empty(), "expected nothing: {v:#?}");
     }
 
     /// Runs the stack's timers up to `t`.
-    fn run_to(&mut self, t: u64) {
+    pub(super) fn run_to(&mut self, t: u64) {
         while let Some(d) = self.s.next_deadline() {
             if d > t {
                 break;
@@ -85,17 +85,17 @@ impl H {
         self.s.poll(t, &mut self.w);
     }
 
-    fn after(&mut self, us: u64) {
+    pub(super) fn after(&mut self, us: u64) {
         let t = self.now + us;
         self.run_to(t);
     }
 
-    fn state(&mut self, c: &C) -> State {
+    pub(super) fn state(&mut self, c: &C) -> State {
         self.s.tcp_state(c.id).unwrap()
     }
 
     /// Connects to the peer's port 80; returns the socket and our SYN.
-    fn connect(&mut self) -> (SocketId, TcpSeen) {
+    pub(super) fn connect(&mut self) -> (SocketId, TcpSeen) {
         let id = self.s.tcp_open().unwrap();
         self.s.tcp_connect(self.now, &mut self.w, id, SockAddr::v4(PEER, PEER_PORT)).unwrap();
         let syn = self.one();
@@ -104,7 +104,7 @@ impl H {
 
     /// An active open answered by a SYN-ACK from `iss` with `win` and an
     /// MSS option of 1460.
-    fn active(&mut self, iss: u32, win: u16) -> C {
+    pub(super) fn active(&mut self, iss: u32, win: u16) -> C {
         let (id, syn) = self.connect();
         self.seg(PEER_PORT, syn.sport, iss, syn.seq.wrapping_add(1), F_SYN | F_ACK, win, &mss_opt(1460), &[]);
         let ack = self.one();
@@ -116,7 +116,7 @@ impl H {
 
     /// A listener on port 7 that accepts a connection from the peer's
     /// port 80, whose SYN starts at `iss`.
-    fn passive(&mut self, iss: u32, win: u16) -> (SocketId, C) {
+    pub(super) fn passive(&mut self, iss: u32, win: u16) -> (SocketId, C) {
         let l = self.s.tcp_open().unwrap();
         self.s.tcp_bind(l, SockAddr::v4(Ipv4::UNSPECIFIED, 7)).unwrap();
         self.s.tcp_listen(l, 5).unwrap();
@@ -132,11 +132,11 @@ impl H {
         (l, c)
     }
 
-    fn send(&mut self, c: &C, data: &[u8]) -> usize {
+    pub(super) fn send(&mut self, c: &C, data: &[u8]) -> usize {
         self.s.tcp_send(self.now, &mut self.w, c.id, data).unwrap()
     }
 
-    fn recv(&mut self, c: &C) -> Result<Vec<u8>, Error> {
+    pub(super) fn recv(&mut self, c: &C) -> Result<Vec<u8>, Error> {
         let mut b = vec![0u8; 70_000];
         let n = self.s.tcp_recv(self.now, &mut self.w, c.id, &mut b)?;
         b.truncate(n);
@@ -144,7 +144,7 @@ impl H {
     }
 
     /// TCP connections the stack still has (closed sockets finishing too).
-    fn listed(&self) -> usize {
+    pub(super) fn listed(&self) -> usize {
         self.s.tcp_sockets().len()
     }
 }
@@ -689,8 +689,9 @@ fn the_peers_mss_sizes_our_segments() {
     h.s.tcp_set_nodelay(c.id, true).unwrap();
     h.send(&c, &[1u8; 450]);
     let v = h.out();
-    // RFC 5681's initial window for an MSS of 100 is four segments.
-    assert_eq!(v.iter().map(|s| s.data.len()).collect::<Vec<_>>(), vec![100, 100, 100, 100]);
+    // RFC 6928's initial window for an MSS of 100 is ten segments: all
+    // of it goes.
+    assert_eq!(v.iter().map(|s| s.data.len()).collect::<Vec<_>>(), vec![100, 100, 100, 100, 50]);
     // A silly MSS is raised to 64.
     let (id2, syn2) = h.connect();
     h.seg(PEER_PORT, syn2.sport, 50, syn2.seq + 1, F_SYN | F_ACK, 60_000, &mss_opt(1), &[]);

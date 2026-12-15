@@ -713,8 +713,12 @@ impl E1000e {
         }
         let offload = csum != TxChecksum::default();
         // Offsets the context's byte fields cannot hold are done in
-        // software.
-        let fits = csum.ipv4_header.is_none_or(|o| o + 10 < 256) && csum.l4.is_none_or(|l| l.start + l.offset < 256);
+        // software, and so is a TCP or UDP checksum in a frame the driver
+        // pads to 60 bytes: QEMU's e1000e counts the padding as part of
+        // the segment (its pseudo-header takes the frame's length, not
+        // the IPv4 header's), so a pure ACK would go out with a wrong
+        // checksum (found by Phase 6 piece 4, the first to offload TCP).
+        let fits = csum.ipv4_header.is_none_or(|o| o + 10 < 256) && csum.l4.is_none_or(|l| l.start + l.offset < 256 && len >= MIN_TX_FRAME);
         if offload && !fits {
             return self.send(len, TxChecksum::default(), &mut |b| {
                 fill(b);

@@ -197,6 +197,7 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_checksum_offload", net::net_checksum_offload),
     ("net_receive_filter", net::net_receive_filter),
     ("net_full_receive_ring_holds_frames", net::net_full_receive_ring_holds_frames),
+    ("net_virtio_merged_buffers", net::net_virtio_merged_buffers),
     ("net_e1000e_interrupt_throttling", net::net_e1000e_interrupt_throttling),
 ];
 
@@ -220,11 +221,14 @@ const NET_TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_tcp_connect_rate", nettcp::net_tcp_connect_rate),
     ("net_tcp_states", nettcp::net_tcp_states),
     ("net_tcp_peer_loss", nettcp::net_tcp_peer_loss),
+    ("net_tcp_peer_sink", nettcp::net_tcp_peer_sink),
     ("net_tcp_peer_reorder", nettcp::net_tcp_peer_reorder),
     ("net_tcp_peer_zero_window", nettcp::net_tcp_peer_zero_window),
     ("net_tcp_peer_rst", nettcp::net_tcp_peer_rst),
     ("net_tcp_peer_refused", nettcp::net_tcp_peer_refused),
     ("net_tcp_peer_syn_retries", nettcp::net_tcp_peer_syn_retries),
+    ("net_tcp_peer_sack", nettcp::net_tcp_peer_sack),
+    ("net_tcp_peer_pmtu", nettcp::net_tcp_peer_pmtu),
     ("net_tcp_slirp", nettcp::net_tcp_slirp),
 ];
 

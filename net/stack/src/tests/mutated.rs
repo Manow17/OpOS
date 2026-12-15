@@ -326,7 +326,19 @@ fn mutated_tcp() {
     let bases_for = |(_, port, them, us): (crate::stack::SocketId, u16, u32, u32)| -> Vec<Vec<u8>> {
         let seg = |seq: u32, ack: u32, flags: u8, opts: &[u8], data: &[u8]| ip_frame(OUR_MAC, PEER, ME, 6, &tcp(PEER, 80, ME, port, seq, ack, flags, 30_000, opts, data));
         let to7 = |sport: u16, seq: u32, ack: u32, flags: u8, opts: &[u8]| ip_frame(OUR_MAC, PEER, ME, 6, &tcp(PEER, sport, ME, 7, seq, ack, flags, 8000, opts, &[]));
+        // SACK blocks for data in flight, and D-SACK below the ACK.
+        let sack = |blocks: &[(u32, u32)]| {
+            let mut o = vec![1, 1, 5, 2 + 8 * blocks.len() as u8];
+            for (l, r) in blocks {
+                o.extend_from_slice(&us.wrapping_add(*l).to_be_bytes());
+                o.extend_from_slice(&us.wrapping_add(*r).to_be_bytes());
+            }
+            o
+        };
         vec![
+            seg(them, us, F_ACK, &sack(&[(1460, 2920), (4380, 5840)]), &[]),
+            seg(them, us.wrapping_add(1460), F_ACK, &sack(&[(0, 1460), (2920, 4380), (5840, 7300)]), &[]),
+            to7(2002, 99, 0, F_SYN, &[2, 4, 5, 0xB4, 4, 2, 8, 10, 0, 0, 0, 5, 0, 0, 0, 0, 1, 3, 3, 7]),
             seg(them, us, F_ACK | F_PSH, &[], &[0x41; 700]),
             seg(them.wrapping_add(3000), us, F_ACK, &[], &[0x42; 1460]),
             seg(them.wrapping_add(700), us, F_ACK | F_FIN, &[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2], &[0x43; 300]),

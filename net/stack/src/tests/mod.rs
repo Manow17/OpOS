@@ -6,7 +6,9 @@
 mod dhcp_states;
 mod mutated;
 mod scripted;
+mod tcp_recovery;
 mod tcp_scripted;
+mod tcp_throughput;
 mod tcp_two_stacks;
 mod two_stacks;
 
@@ -183,6 +185,16 @@ pub struct TcpSeen {
     pub flags: u8,
     pub win: u16,
     pub mss: Option<u16>,
+    pub wscale: Option<u8>,
+    pub sack_ok: bool,
+    /// (TSval, TSecr).
+    pub ts: Option<(u32, u32)>,
+    pub sack: Vec<(u32, u32)>,
+    /// The options as they were sent.
+    pub opts: Vec<u8>,
+    /// The datagram's DF bit and total length.
+    pub df: bool,
+    pub ip_len: usize,
     pub data: Vec<u8>,
 }
 
@@ -192,7 +204,8 @@ pub fn seen_tcp(f: &[u8]) -> TcpSeen {
     let t = &ip.payload;
     assert_eq!(csum(&[&tcp_pseudo(ip.src, ip.dst, t.len())[..], t].concat()), 0, "TCP checksum");
     let off = usize::from(t[12] >> 4) * 4;
-    let mut mss = None;
+    let be32 = |a: usize| u32::from_be_bytes([t[a], t[a + 1], t[a + 2], t[a + 3]]);
+    let (mut mss, mut wscale, mut sack_ok, mut ts, mut sack) = (None, None, false, None, Vec::new());
     let mut k = 20;
     while k < off {
         match t[k] {
@@ -200,14 +213,23 @@ pub fn seen_tcp(f: &[u8]) -> TcpSeen {
             1 => k += 1,
             kind => {
                 let len = usize::from(t[k + 1]);
-                if kind == 2 {
-                    mss = Some(u16::from_be_bytes([t[k + 2], t[k + 3]]));
+                match (kind, len) {
+                    (2, 4) => mss = Some(u16::from_be_bytes([t[k + 2], t[k + 3]])),
+                    (3, 3) => wscale = Some(t[k + 2]),
+                    (4, 2) => sack_ok = true,
+                    (8, 10) => ts = Some((be32(k + 2), be32(k + 6))),
+                    (5, _) => {
+                        assert_eq!((len - 2) % 8, 0, "SACK option of {len} bytes");
+                        for b in 0..(len - 2) / 8 {
+                            sack.push((be32(k + 2 + 8 * b), be32(k + 6 + 8 * b)));
+                        }
+                    }
+                    _ => panic!("option {kind} of {len} bytes"),
                 }
                 k += len;
             }
         }
     }
-    let be32 = |a: usize| u32::from_be_bytes([t[a], t[a + 1], t[a + 2], t[a + 3]]);
     TcpSeen {
         src: ip.src,
         dst: ip.dst,
@@ -218,6 +240,13 @@ pub fn seen_tcp(f: &[u8]) -> TcpSeen {
         flags: t[13],
         win: u16::from_be_bytes([t[14], t[15]]),
         mss,
+        wscale,
+        sack_ok,
+        ts,
+        sack,
+        opts: t[20..off].to_vec(),
+        df: ip.df,
+        ip_len: 20 + t.len(),
         data: t[off..].to_vec(),
     }
 }

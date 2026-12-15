@@ -1,4 +1,4 @@
-//! Self-tests of TCP (Phase 6 piece 3), run by the harness's network step
+//! Self-tests of TCP (Phase 6 pieces 3 and 4), run by the harness's network step
 //! after the stack's: on loopback, against the network peer's scripted TCP
 //! (192.0.2.1, which loses, reorders and resets as its scripts say), and
 //! through slirp to the harness's TCP service on the host's 127.0.0.1 (the
@@ -12,6 +12,8 @@
 //!   on the side that closes first.
 //! * `net_tcp_peer_loss`: 200,000 bytes to the peer, which loses three
 //!   segments; they are sent again and the stream arrives whole.
+//! * `net_tcp_peer_sink`: 16 MiB to the peer, which loses nothing.
+//!   OPOS-METRIC `net_tcp` (peer).
 //! * `net_tcp_peer_reorder`: 300,000 bytes from the peer in swapped and
 //!   duplicated segments.
 //! * `net_tcp_peer_zero_window`: the peer closes its window; the guest
@@ -22,8 +24,17 @@
 //!   guest's RST|ACK to a SYN for a closed port.
 //! * `net_tcp_peer_syn_retries`: the peer ignores two SYNs; the third, 1 s
 //!   and 2 s later, gets through.
+//! * `net_tcp_peer_sack` (piece 4): 2,000,000 bytes to the peer with SACK
+//!   and a window shift agreed; it loses seven segments and each is sent
+//!   again exactly once.
+//! * `net_tcp_peer_pmtu` (piece 4): 1,000,000 bytes to the peer behind a
+//!   path MTU of 1280 that ICMP announces; every datagram has DF, the MSS
+//!   falls to 1240 and the stream arrives whole.
 //! * `net_tcp_slirp`: echo, a 64 MiB source and a 64 MiB sink through
 //!   slirp to the host. OPOS-METRIC `net_tcp` (slirp).
+//!
+//! Every `net_tcp` figure comes with the processor time per MB (busy time
+//! over all CPUs) and the retransmissions per MB.
 
 use super::TestResult;
 use super::net::{ask, verdict};
@@ -74,10 +85,43 @@ fn us_since(t: u64) -> u64 {
     time::ticks_to_us(cpu::rdtsc() - t).max(1)
 }
 
+/// Processor time spent by all CPUs (not idle) from when it was made.
+struct CpuMeter {
+    t: u64,
+    idle: u64,
+    cpus: u64,
+}
+
+impl CpuMeter {
+    fn start() -> CpuMeter {
+        let idle = crate::percpu::online().map(|c| c.stats.idle_ticks()).sum();
+        CpuMeter { t: cpu::rdtsc(), idle, cpus: crate::percpu::online_count() as u64 }
+    }
+
+    /// Microseconds of processor time per MB (10^6 bytes) of `bytes`.
+    fn us_per_mb(&self, bytes: usize) -> u64 {
+        let elapsed = cpu::rdtsc().saturating_sub(self.t) * self.cpus;
+        let idle: u64 = crate::percpu::online().map(|c| c.stats.idle_ticks()).sum::<u64>().saturating_sub(self.idle);
+        let busy_us = time::ticks_to_us(elapsed.saturating_sub(idle));
+        busy_us * 1_000_000 / (bytes as u64).max(1)
+    }
+}
+
+/// `n` per MB (10^6 bytes) of `bytes`, with two decimals.
+fn per_mb(n: u64, bytes: usize) -> String {
+    let centi = n * 100_000_000 / (bytes as u64).max(1);
+    format!("{}.{:02}", centi / 100, centi % 100)
+}
+
 /// Megabytes (10^6 bytes) a second, with two decimals.
 fn mbps(bytes: usize, us: u64) -> String {
     let centi = bytes as u64 * 100 / us.max(1);
     format!("{}.{:02}", centi / 100, centi % 100)
+}
+
+/// Segments the stack has sent again (all connections).
+fn retransmits() -> u64 {
+    net::with(|s, _, _| s.stats.tcp.retransmits).unwrap_or(0)
 }
 
 fn e(what: &str) -> impl Fn(Error) -> String + '_ {
@@ -117,6 +161,8 @@ pub fn net_tcp_loopback() -> TestResult {
     let mut done_us = [0u64; 2];
     let mut chunk = alloc::vec![0u8; 16_384];
     let mut rbuf = alloc::vec![0u8; 65_536];
+    let rx0 = retransmits();
+    let meter = CpuMeter::start();
     let t = cpu::rdtsc();
     let r = net::wait_for(120_000, |s, d, now| {
         let mut progress = true;
@@ -166,14 +212,15 @@ pub fn net_tcp_loopback() -> TestResult {
         (done_us[0] != 0 && done_us[1] != 0).then_some(Ok(()))
     });
     r.ok_or_else(|| format!("stalled: sent {sent:?}, received {got:?}"))??;
+    let cpu_us = meter.us_per_mb(2 * LEN);
+    let rx = retransmits() - rx0;
     check!(got == [LEN, LEN], "received {got:?}");
-    let (ra, rb) = (a.info().map_or(0, |i| i.retransmitted), b.info().map_or(0, |i| i.retransmitted));
     let mss = a.info().map_or(0, |i| i.mss);
     kprintln!(
-        "OPOS-METRIC net_tcp target=loopback out_mbps={} in_mbps={} len={LEN} mss={mss} retransmitted={} (both ways at once on one CPU)",
+        "OPOS-METRIC net_tcp target=loopback out_mbps={} in_mbps={} len={LEN} mss={mss} cpu_us_per_mb={cpu_us} retransmits_per_mb={} (both ways at once on one CPU)",
         mbps(LEN, done_us[1]),
         mbps(LEN, done_us[0]),
-        ra + rb
+        per_mb(rx, 2 * LEN)
     );
     drop(a);
     drop(b);
@@ -259,6 +306,78 @@ pub fn net_tcp_peer_loss() -> TestResult {
     Ok(())
 }
 
+/// 16 MiB to the peer's sink, which loses nothing and acknowledges every
+/// segment. OPOS-METRIC `net_tcp` (peer).
+pub fn net_tcp_peer_sink() -> TestResult {
+    const LEN: usize = 16 << 20;
+    peer_ready()?;
+    ask(&format!("tcp-sink 5008 {LEN} -"));
+    let s = TcpSocket::open().map_err(e("open"))?;
+    s.connect(PEER_IP, 5008, 10_000).map_err(e("connect"))?;
+    let rx0 = retransmits();
+    let meter = CpuMeter::start();
+    let t = cpu::rdtsc();
+    send_and_close(&s, LEN, 120_000)?;
+    let us = us_since(t);
+    let cpu_us = meter.us_per_mb(LEN);
+    let rx = retransmits() - rx0;
+    let v = verdict(60_000)?;
+    check!(v.starts_with(&format!("received {LEN} bytes, 0 dropped,")) && v.ends_with("closed"), "the peer says {v:?}");
+    let info = s.info().ok_or("no socket")?;
+    kprintln!(
+        "OPOS-METRIC net_tcp target=peer out_mbps={} len={LEN} mss={} srtt_us={:?} cpu_us_per_mb={cpu_us} retransmits_per_mb={}",
+        mbps(LEN, us),
+        info.mss,
+        info.srtt_us,
+        per_mb(rx, LEN)
+    );
+    Ok(())
+}
+
+/// Chosen losses with SACK and window scaling agreed: each lost segment
+/// is sent again once (RFC 6675 and RACK repair exactly what is missing).
+pub fn net_tcp_peer_sack() -> TestResult {
+    const LEN: usize = 2_000_000;
+    const DROPS: &str = "5,6,40,41,42,300,800";
+    peer_ready()?;
+    ask(&format!("tcp-sink-sack 5009 {LEN} {DROPS}"));
+    let s = TcpSocket::open().map_err(e("open"))?;
+    s.connect(PEER_IP, 5009, 10_000).map_err(e("connect"))?;
+    let rx0 = retransmits();
+    send_and_close(&s, LEN, 60_000)?;
+    let rx = retransmits() - rx0;
+    let v = verdict(30_000)?;
+    check!(v.starts_with(&format!("received {LEN} bytes, 7 dropped, 7 retransmitted,")) && v.ends_with("closed"), "the peer says {v:?}");
+    let info = s.info().ok_or("no socket")?;
+    check!(info.sack && info.wscale.is_some_and(|w| w.1 == 4) && !info.timestamps, "agreed: SACK {}, shifts {:?}, timestamps {}", info.sack, info.wscale, info.timestamps);
+    // Seven segments sent again, and only those (TcpInfo counts bytes).
+    check!(rx == 7 && info.retransmitted == 7 * u64::from(info.mss), "retransmitted {rx} segments, {} bytes", info.retransmitted);
+    kprintln!("  tcp-sink-sack: {v}; srtt {:?} us, cwnd {}, ssthresh {}", info.srtt_us, info.cwnd, info.ssthresh);
+    Ok(())
+}
+
+/// A path MTU of 1280 announced by ICMP "fragmentation needed": the
+/// segments that were too big go again in 1240-byte pieces, and every
+/// datagram carries DF. Runs after the other tests to the peer (the path
+/// MTU is kept for 10 minutes).
+pub fn net_tcp_peer_pmtu() -> TestResult {
+    const LEN: usize = 1_000_000;
+    peer_ready()?;
+    let updates0 = net::with(|s, _, _| s.stats.tcp.pmtu_updates).unwrap_or(0);
+    ask(&format!("tcp-sink-pmtu 5010 {LEN} 1280"));
+    let s = TcpSocket::open().map_err(e("open"))?;
+    s.connect(PEER_IP, 5010, 10_000).map_err(e("connect"))?;
+    send_and_close(&s, LEN, 60_000)?;
+    let v = verdict(30_000)?;
+    let ok = v.starts_with(&format!("received {LEN} bytes, ")) && v.ends_with(" too big, 0 without DF, largest 1280, closed");
+    check!(ok && !v.contains(", 0 too big"), "the peer says {v:?}");
+    let info = s.info().ok_or("no socket")?;
+    let updates = net::with(|s, _, _| s.stats.tcp.pmtu_updates).unwrap_or(0) - updates0;
+    check!(info.mss == 1240 && updates >= 1, "mss {} after the ICMP, {updates} path MTU updates", info.mss);
+    kprintln!("  tcp-sink-pmtu: {v}; retransmitted {}", info.retransmitted);
+    Ok(())
+}
+
 pub fn net_tcp_peer_reorder() -> TestResult {
     peer_ready()?;
     let l = TcpSocket::open().map_err(e("open"))?;
@@ -340,15 +459,16 @@ pub fn net_tcp_slirp() -> TestResult {
     let s = TcpSocket::open().map_err(e("open"))?;
     s.set_nodelay(true).map_err(e("nodelay"))?;
     s.connect(SLIRP_HOST, port, 10_000).map_err(e("connect"))?;
-    s.send_all(b"echo\n", 5_000).map_err(e("send"))?;
+    let echo_err = |what: &str, err: Error| format!("echo: {what}: {err:?}; {:?}", s.info());
+    s.send_all(b"echo\n", 5_000).map_err(|err| echo_err("the request", err))?;
     let mut sent = Vec::new();
     for k in 0..50 {
         let line = format!("line {k} through slirp and back\n");
-        s.send_all(line.as_bytes(), 5_000).map_err(e("send"))?;
+        s.send_all(line.as_bytes(), 5_000).map_err(|err| echo_err(&format!("line {k}"), err))?;
         sent.extend_from_slice(line.as_bytes());
     }
     let big: Vec<u8> = (0..100_000).map(pattern).collect();
-    s.send_all(&big, 10_000).map_err(e("send"))?;
+    s.send_all(&big, 10_000).map_err(|err| echo_err("100,000 bytes", err))?;
     sent.extend_from_slice(&big);
     s.shutdown().map_err(e("shutdown"))?;
     let back = s.recv_to_end(sent.len() + 1, 30_000).map_err(e("echo"))?;
@@ -358,7 +478,8 @@ pub fn net_tcp_slirp() -> TestResult {
     const LEN: usize = 64 << 20;
     let s = TcpSocket::open().map_err(e("open"))?;
     s.connect(SLIRP_HOST, port, 10_000).map_err(e("connect"))?;
-    s.send_all(format!("source {LEN}\n").as_bytes(), 5_000).map_err(e("send"))?;
+    s.send_all(format!("source {LEN}\n").as_bytes(), 5_000).map_err(e("send source"))?;
+    let meter = CpuMeter::start();
     let t = cpu::rdtsc();
     let mut buf = alloc::vec![0u8; 65_536];
     let mut k = 0;
@@ -376,12 +497,15 @@ pub fn net_tcp_slirp() -> TestResult {
         }
     }
     let in_us = us_since(t);
+    let in_cpu = meter.us_per_mb(LEN);
     check!(k == LEN, "source: {k} bytes of {LEN}");
     drop(s);
     // 64 MiB to the host.
     let s = TcpSocket::open().map_err(e("open"))?;
     s.connect(SLIRP_HOST, port, 10_000).map_err(e("connect"))?;
-    s.send_all(format!("sink {LEN}\n").as_bytes(), 5_000).map_err(e("send"))?;
+    s.send_all(format!("sink {LEN}\n").as_bytes(), 5_000).map_err(e("send sink"))?;
+    let rx0 = retransmits();
+    let meter = CpuMeter::start();
     let t = cpu::rdtsc();
     let mut k = 0;
     while k < LEN {
@@ -393,15 +517,17 @@ pub fn net_tcp_slirp() -> TestResult {
     s.shutdown().map_err(e("shutdown"))?;
     let answer = s.recv_to_end(64, 60_000).map_err(e("the sink's answer"))?;
     let out_us = us_since(t);
+    let out_cpu = meter.us_per_mb(LEN);
+    let rx = retransmits() - rx0;
     check!(answer == format!("ok {LEN}\n").as_bytes(), "the host says {:?}", String::from_utf8_lossy(&answer));
     let info = s.info().ok_or("no socket")?;
     kprintln!(
-        "OPOS-METRIC net_tcp target=slirp out_mbps={} in_mbps={} len={LEN} mss={} srtt_us={:?} retransmitted={}",
+        "OPOS-METRIC net_tcp target=slirp out_mbps={} in_mbps={} len={LEN} mss={} srtt_us={:?} out_cpu_us_per_mb={out_cpu} in_cpu_us_per_mb={in_cpu} retransmits_per_mb={}",
         mbps(LEN, out_us),
         mbps(LEN, in_us),
         info.mss,
         info.srtt_us,
-        info.retransmitted
+        per_mb(rx, LEN)
     );
     Ok(())
 }

@@ -14,6 +14,8 @@
 //! | `tcp-rst PORT` | accepts; sends a RST outside the window (nothing must come back), one inside it but not exact (a challenge ACK must), then an exact one; a segment for the connection then draws a RST; "ignored, challenged, reset" |
 //! | `tcp-refuse PORT CLOSED` | answers the guest's SYN to PORT with a RST; then sends a SYN to the guest's CLOSED port; "refused, rst-ack" |
 //! | `tcp-syn-late PORT N` | ignores the guest's first N SYNs, then accepts and closes as `tcp-sink` does; "syns at T0 T1 ... ms, closed" |
+//! | `tcp-sink-sack PORT LEN DROPS` | `tcp-sink` with SACK (RFC 2018) and a window shift of 4 (RFC 7323) agreed, which the guest's SYN must offer: each ACK names the out-of-order data in SACK blocks, the latest first; "received LEN bytes, K dropped, R retransmitted, B with SACK blocks, closed" |
+//! | `tcp-sink-pmtu PORT LEN MTU` | `tcp-sink` behind a link of MTU bytes: a data segment in a longer datagram is lost and answered with ICMP "fragmentation needed" naming MTU (RFC 1191); every data segment must have DF set; "received LEN bytes, N too big, D without DF, largest L, closed" (L: the longest datagram that came through) |
 
 use super::Peer;
 use super::frame::{GUEST_MAC, PEER_MAC};
@@ -47,6 +49,9 @@ pub struct Tcp {
     pub flags: u8,
     pub win: u16,
     pub mss: Option<u16>,
+    /// Options after MSS: as sent, their bytes (padded here to a 4-byte
+    /// boundary); as read, every option but MSS and the padding, in order.
+    pub opts: Vec<u8>,
     pub data: Vec<u8>,
 }
 
@@ -54,6 +59,39 @@ impl Tcp {
     pub fn has(&self, f: u8) -> bool {
         self.flags & f != 0
     }
+
+    /// The value of option `kind` (the bytes after its kind and length).
+    pub fn opt(&self, kind: u8) -> Option<&[u8]> {
+        let mut k = 0;
+        while k + 1 < self.opts.len() {
+            let len = usize::from(self.opts[k + 1]).max(2);
+            if self.opts[k] == kind {
+                return self.opts.get(k + 2..k + len);
+            }
+            k += len;
+        }
+        None
+    }
+}
+
+/// SACK-permitted (RFC 2018 2) and a window shift (RFC 7323 2.2) as option
+/// bytes.
+pub fn sack_permitted() -> [u8; 2] {
+    [4, 2]
+}
+
+pub fn window_shift(shift: u8) -> [u8; 3] {
+    [3, 3, shift]
+}
+
+/// A SACK option naming `blocks` (left edge, right edge).
+pub fn sack_option(blocks: &[(u32, u32)]) -> Vec<u8> {
+    let mut o = vec![5, 2 + 8 * blocks.len() as u8];
+    for (l, r) in blocks {
+        o.extend_from_slice(&l.to_be_bytes());
+        o.extend_from_slice(&r.to_be_bytes());
+    }
+    o
 }
 
 fn pseudo(src: Ip, dst: Ip, len: usize) -> Vec<u8> {
@@ -68,7 +106,8 @@ fn pseudo(src: Ip, dst: Ip, len: usize) -> Vec<u8> {
 
 /// The segment's bytes (the IPv4 payload), checksummed.
 pub fn tcp_bytes(src: Ip, dst: Ip, t: &Tcp) -> Vec<u8> {
-    let opt_len = if t.mss.is_some() { 4 } else { 0 };
+    let pad = (4 - t.opts.len() % 4) % 4;
+    let opt_len = if t.mss.is_some() { 4 } else { 0 } + pad + t.opts.len();
     let mut b = Vec::with_capacity(20 + opt_len + t.data.len());
     b.extend_from_slice(&t.sport.to_be_bytes());
     b.extend_from_slice(&t.dport.to_be_bytes());
@@ -82,6 +121,8 @@ pub fn tcp_bytes(src: Ip, dst: Ip, t: &Tcp) -> Vec<u8> {
         b.extend_from_slice(&[2, 4]);
         b.extend_from_slice(&m.to_be_bytes());
     }
+    b.extend(std::iter::repeat_n(1u8, pad));
+    b.extend_from_slice(&t.opts);
     b.extend_from_slice(&t.data);
     let c = checksum(&[&pseudo(src, dst, b.len()), &b]);
     b[16..18].copy_from_slice(&c.to_be_bytes());
@@ -99,6 +140,7 @@ pub fn parse_tcp(p: &Ipv4) -> Option<Tcp> {
         return None;
     }
     let mut mss = None;
+    let mut opts = Vec::new();
     let mut k = 20;
     while k < off {
         match b[k] {
@@ -111,13 +153,15 @@ pub fn parse_tcp(p: &Ipv4) -> Option<Tcp> {
                 }
                 if kind == 2 && len == 4 {
                     mss = Some(u16::from_be_bytes([b[k + 2], b[k + 3]]));
+                } else {
+                    opts.extend_from_slice(&b[k..k + len]);
                 }
                 k += len;
             }
         }
     }
     let be32 = |a: usize| u32::from_be_bytes([b[a], b[a + 1], b[a + 2], b[a + 3]]);
-    Some(Tcp { sport: u16::from_be_bytes([b[0], b[1]]), dport: u16::from_be_bytes([b[2], b[3]]), seq: be32(4), ack: be32(8), flags: b[13], win: u16::from_be_bytes([b[14], b[15]]), mss, data: b[off..].to_vec() })
+    Some(Tcp { sport: u16::from_be_bytes([b[0], b[1]]), dport: u16::from_be_bytes([b[2], b[3]]), seq: be32(4), ack: be32(8), flags: b[13], win: u16::from_be_bytes([b[14], b[15]]), mss, opts, data: b[off..].to_vec() })
 }
 
 /// `a` before `b`, modulo 2^32.
@@ -136,9 +180,65 @@ struct Ep {
     rcv: u32,
 }
 
+/// How [`Peer::tcp_read`] treats the guest's stream.
+struct Rules<'a> {
+    /// Data segments lost the first time they come (numbered from 0).
+    drops: &'a [usize],
+    /// The window offered (scaled by the shift agreed, if any).
+    win: u16,
+    /// More bytes than this fail the script.
+    limit: usize,
+    /// ACKs carry SACK blocks.
+    sack: bool,
+    /// Datagrams longer than this are lost and answered with ICMP.
+    mtu: Option<usize>,
+}
+
+/// What [`Peer::tcp_read`] saw.
+#[derive(Default)]
+struct Seen {
+    got: Vec<u8>,
+    dropped: usize,
+    again: usize,
+    /// ACKs sent with SACK blocks.
+    sacks: usize,
+    /// Datagrams over the MTU, data segments without DF, and the longest
+    /// datagram taken.
+    too_big: usize,
+    no_df: usize,
+    largest: usize,
+}
+
+/// The SACK blocks for out-of-order data `ooo` (sequence -> bytes): its
+/// ranges joined, the one holding `latest` first, then the highest (RFC
+/// 2018 4), four at most.
+fn sack_blocks(ooo: &BTreeMap<u32, Vec<u8>>, latest: Option<u32>) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for (s, d) in ooo {
+        let e = s.wrapping_add(d.len() as u32);
+        match ranges.last_mut() {
+            Some(r) if !before(r.1, *s) => {
+                if before(r.1, e) {
+                    r.1 = e;
+                }
+            }
+            _ => ranges.push((*s, e)),
+        }
+    }
+    ranges.reverse();
+    if let Some(l) = latest {
+        if let Some(i) = ranges.iter().position(|r| !before(l, r.0) && before(l, r.1)) {
+            let r = ranges.remove(i);
+            ranges.insert(0, r);
+        }
+    }
+    ranges.truncate(4);
+    ranges
+}
+
 impl Ep {
     fn seg(&self, seq: u32, flags: u8, win: u16, data: &[u8]) -> Tcp {
-        Tcp { sport: self.port, dport: self.guest, seq, ack: if flags & ACK != 0 { self.rcv } else { 0 }, flags, win, mss: None, data: data.to_vec() }
+        Tcp { sport: self.port, dport: self.guest, seq, ack: if flags & ACK != 0 { self.rcv } else { 0 }, flags, win, mss: None, opts: Vec::new(), data: data.to_vec() }
     }
 }
 
@@ -176,28 +276,58 @@ impl Peer {
     /// at once, losing the data segments numbered in `drops` the first
     /// time; `win` is the window offered. Returns the bytes, the segments
     /// lost and the retransmissions seen.
-    fn tcp_read_to_fin(&mut self, ep: &mut Ep, drops: &[usize], win: u16, mut got: Vec<u8>, limit: usize) -> Result<Result<(Vec<u8>, usize, usize), String>, String> {
+    fn tcp_read_to_fin(&mut self, ep: &mut Ep, drops: &[usize], win: u16, got: Vec<u8>, limit: usize) -> Result<Result<(Vec<u8>, usize, usize), String>, String> {
+        let rules = Rules { drops, win, limit, sack: false, mtu: None };
+        Ok(self.tcp_read(ep, &rules, got)?.map(|s| (s.got, s.dropped, s.again)))
+    }
+
+    /// [`tcp_read_to_fin`](Self::tcp_read_to_fin) under `rules`.
+    fn tcp_read(&mut self, ep: &mut Ep, rules: &Rules, got: Vec<u8>) -> Result<Result<Seen, String>, String> {
+        let mut seen = Seen { got, ..Seen::default() };
         let mut ooo: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
         let mut fin_at: Option<u32> = None;
         let mut highest = ep.rcv;
-        let (mut index, mut dropped, mut again) = (0usize, 0usize, 0usize);
+        let mut index = 0usize;
         let mut lost: Vec<u32> = Vec::new();
         loop {
-            let Some(t) = self.tcp_next(ep.port, WAIT)? else { return Ok(Err(format!("fail stalled after {} bytes", got.len()))) };
+            let port = ep.port;
+            let next = self.wait(WAIT, |_, f, _| {
+                let p = parse_ipv4(f).filter(|p| p.src == GUEST_IP && p.dst == PEER_IP)?;
+                let t = parse_tcp(&p).filter(|t| t.dport == port)?;
+                Some((t, p.df, p.header.len() + p.payload.len(), p))
+            })?;
+            let Some((t, df, size, ip)) = next else { return Ok(Err(format!("fail stalled after {} bytes", seen.got.len()))) };
             if t.sport != ep.guest {
                 continue;
             }
             if t.has(RST) {
-                return Ok(Err(format!("fail RST after {} bytes", got.len())));
+                return Ok(Err(format!("fail RST after {} bytes", seen.got.len())));
             }
+            if !t.data.is_empty() && !df {
+                seen.no_df += 1;
+            }
+            if let Some(mtu) = rules.mtu.filter(|m| size > *m) {
+                // Lost on the narrow link; the router says why (RFC 1191 4:
+                // the next hop's MTU in the low 16 bits).
+                seen.too_big += 1;
+                let mut quote = ip.header.clone();
+                quote.extend_from_slice(&ip.payload[..8]);
+                let rest = [0, 0, (mtu >> 8) as u8, mtu as u8];
+                let id = self.next_id();
+                let f = ether(GUEST_MAC, PEER_MAC, 0x0800, &ipv4(PEER_IP, GUEST_IP, 1, id, false, 0, &icmp(3, 4, rest, &quote)));
+                self.send_all(std::iter::once(f))?;
+                continue;
+            }
+            seen.largest = seen.largest.max(size);
             let end = t.seq.wrapping_add(t.data.len() as u32);
+            let mut latest = None;
             if !t.data.is_empty() {
                 if before(t.seq, highest) {
-                    again += 1;
+                    seen.again += 1;
                 } else {
-                    if drops.contains(&index) && !lost.contains(&t.seq) {
+                    if rules.drops.contains(&index) && !lost.contains(&t.seq) {
                         lost.push(t.seq);
-                        dropped += 1;
+                        seen.dropped += 1;
                         index += 1;
                         highest = end;
                         continue;
@@ -206,6 +336,7 @@ impl Peer {
                     highest = end;
                 }
                 ooo.insert(t.seq, t.data.clone());
+                latest = Some(t.seq);
             }
             if t.has(FIN) {
                 fin_at = Some(end);
@@ -215,22 +346,26 @@ impl Peer {
                 let d = ooo.remove(&s).unwrap_or_default();
                 let skip = ep.rcv.wrapping_sub(s) as usize;
                 if skip < d.len() {
-                    got.extend_from_slice(&d[skip..]);
+                    seen.got.extend_from_slice(&d[skip..]);
                     ep.rcv = ep.rcv.wrapping_add((d.len() - skip) as u32);
                 }
             }
             ooo.retain(|s, d| before(ep.rcv, s.wrapping_add(d.len() as u32)));
-            if got.len() > limit {
-                return Ok(Err(format!("fail more than {limit} bytes")));
+            if seen.got.len() > rules.limit {
+                return Ok(Err(format!("fail more than {} bytes", rules.limit)));
             }
             let fin = fin_at == Some(ep.rcv);
             if fin {
                 ep.rcv = ep.rcv.wrapping_add(1);
             }
-            let a = ep.seg(ep.snd, ACK, win, &[]);
+            let mut a = ep.seg(ep.snd, ACK, rules.win, &[]);
+            if rules.sack && !ooo.is_empty() {
+                a.opts = sack_option(&sack_blocks(&ooo, latest));
+                seen.sacks += 1;
+            }
             self.tcp_send(&a)?;
             if fin {
-                return Ok(Ok((got, dropped, again)));
+                return Ok(Ok(seen));
             }
         }
     }
@@ -442,9 +577,9 @@ impl Peer {
             "tcp-refuse" => (|| {
                 let (port, closed) = (num(1)? as u16, num(2)? as u16);
                 let Some(syn) = self.tcp_next(port, WAIT)? else { return Ok("fail no SYN".into()) };
-                let r = Tcp { sport: port, dport: syn.sport, seq: 0, ack: syn.seq.wrapping_add(1), flags: RST | ACK, win: 0, mss: None, data: Vec::new() };
+                let r = Tcp { sport: port, dport: syn.sport, seq: 0, ack: syn.seq.wrapping_add(1), flags: RST | ACK, win: 0, mss: None, opts: Vec::new(), data: Vec::new() };
                 self.tcp_send(&r)?;
-                let s = Tcp { sport: 40_001, dport: closed, seq: 777, ack: 0, flags: SYN, win: 1000, mss: Some(1460), data: Vec::new() };
+                let s = Tcp { sport: 40_001, dport: closed, seq: 777, ack: 0, flags: SYN, win: 1000, mss: Some(1460), opts: Vec::new(), data: Vec::new() };
                 self.tcp_send(&s)?;
                 Ok(match self.tcp_next(40_001, Duration::from_secs(5))? {
                     Some(t) if t.flags == RST | ACK && t.ack == 778 && t.seq == 0 => "refused, rst-ack".into(),
@@ -480,6 +615,50 @@ impl Peer {
                 }
                 Ok(format!("syns at {} ms, closed", at.iter().map(|t| (t - t0).to_string()).collect::<Vec<_>>().join(" ")))
             })(),
+            "tcp-sink-sack" => (|| {
+                let (port, len) = (num(1)? as u16, num(2)?);
+                let drops: Vec<usize> = words.get(3).filter(|w| **w != "-").map(|w| w.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+                let Some(syn) = self.tcp_next(port, WAIT)? else { return Ok(format!("fail no SYN to port {port}")) };
+                if syn.flags != SYN || syn.opt(4).is_none() || syn.opt(3).is_none() {
+                    return Ok(format!("fail SYN without SACK permitted or a window shift: {syn:?}"));
+                }
+                let mut ep = Ep { port, guest: syn.sport, snd: PEER_ISS.wrapping_add(1), rcv: syn.seq.wrapping_add(1) };
+                let mut sa = ep.seg(PEER_ISS, SYN | ACK, 65_535, &[]);
+                sa.mss = Some(1460);
+                sa.opts = [&sack_permitted()[..], &window_shift(4)].concat();
+                self.tcp_send(&sa)?;
+                let rules = Rules { drops: &drops, win: 65_535, limit: len, sack: true, mtu: None };
+                let seen = match self.tcp_read(&mut ep, &rules, Vec::new())? {
+                    Ok(x) => x,
+                    Err(v) => return Ok(v),
+                };
+                if seen.got.len() != len || seen.got.iter().enumerate().any(|(k, &b)| b != pattern(k)) {
+                    return Ok(format!("fail received {} bytes of {len}, or different ones", seen.got.len()));
+                }
+                if let Err(v) = self.tcp_close_after(&mut ep)? {
+                    return Ok(v);
+                }
+                Ok(format!("received {len} bytes, {} dropped, {} retransmitted, {} with SACK blocks, closed", seen.dropped, seen.again, seen.sacks))
+            })(),
+            "tcp-sink-pmtu" => (|| {
+                let (port, len, mtu) = (num(1)? as u16, num(2)?, num(3)?);
+                let mut ep = match self.tcp_accept(port, 65_535)? {
+                    Ok(ep) => ep,
+                    Err(v) => return Ok(v),
+                };
+                let rules = Rules { drops: &[], win: 65_535, limit: len, sack: false, mtu: Some(mtu) };
+                let seen = match self.tcp_read(&mut ep, &rules, Vec::new())? {
+                    Ok(x) => x,
+                    Err(v) => return Ok(v),
+                };
+                if seen.got.len() != len || seen.got.iter().enumerate().any(|(k, &b)| b != pattern(k)) {
+                    return Ok(format!("fail received {} bytes of {len}, or different ones", seen.got.len()));
+                }
+                if let Err(v) = self.tcp_close_after(&mut ep)? {
+                    return Ok(v);
+                }
+                Ok(format!("received {len} bytes, {} too big, {} without DF, largest {}, closed", seen.too_big, seen.no_df, seen.largest))
+            })(),
             _ => return None,
         };
         Some(r)
@@ -492,7 +671,7 @@ mod tests {
 
     #[test]
     fn segments_round_trip_with_their_checksum() {
-        let t = Tcp { sport: 80, dport: 49152, seq: 0xFFFF_FFF0, ack: 7, flags: SYN | ACK, win: 1000, mss: Some(1460), data: b"hi".to_vec() };
+        let t = Tcp { sport: 80, dport: 49152, seq: 0xFFFF_FFF0, ack: 7, flags: SYN | ACK, win: 1000, mss: Some(1460), opts: Vec::new(), data: b"hi".to_vec() };
         let b = tcp_bytes(PEER_IP, GUEST_IP, &t);
         let p = |payload: Vec<u8>| Ipv4 { src: PEER_IP, dst: GUEST_IP, proto: 6, ttl: 64, id: 0, df: false, mf: false, offset: 0, payload, header: Vec::new() };
         assert_eq!(parse_tcp(&p(b.clone())), Some(t));
@@ -503,6 +682,36 @@ mod tests {
         let mut q = p(b);
         q.src = [192, 0, 2, 2];
         assert_eq!(parse_tcp(&q), None);
+    }
+
+    #[test]
+    fn options_after_mss_are_padded_and_read_back() {
+        let mut t = Tcp { sport: 80, dport: 49152, seq: 1, ack: 2, flags: ACK, win: 10, mss: Some(1460), opts: [&sack_permitted()[..], &window_shift(4)].concat(), data: Vec::new() };
+        let b = tcp_bytes(PEER_IP, GUEST_IP, &t);
+        assert_eq!(b[12] >> 4, 8);
+        assert_eq!(&b[24..32], &[1, 1, 1, 4, 2, 3, 3, 4]);
+        let p = Ipv4 { src: PEER_IP, dst: GUEST_IP, proto: 6, ttl: 64, id: 0, df: false, mf: false, offset: 0, payload: b, header: Vec::new() };
+        let r = parse_tcp(&p).unwrap();
+        assert_eq!((r.opt(4), r.opt(3), r.opt(5)), (Some(&[][..]), Some(&[4u8][..]), None));
+        t.mss = None;
+        t.opts = sack_option(&[(5, 9)]);
+        let p = Ipv4 { payload: tcp_bytes(PEER_IP, GUEST_IP, &t), ..p };
+        assert_eq!(parse_tcp(&p).unwrap().opt(5), Some(&[0, 0, 0, 5, 0, 0, 0, 9][..]));
+    }
+
+    #[test]
+    fn sack_blocks_join_ranges_and_put_the_latest_first() {
+        let mut ooo = BTreeMap::new();
+        ooo.insert(100u32, vec![0; 10]);
+        ooo.insert(110, vec![0; 10]);
+        ooo.insert(200, vec![0; 10]);
+        ooo.insert(300, vec![0; 10]);
+        assert_eq!(sack_blocks(&ooo, Some(110)), [(100, 120), (300, 310), (200, 210)]);
+        assert_eq!(sack_blocks(&ooo, None), [(300, 310), (200, 210), (100, 120)]);
+        for k in 0..6 {
+            ooo.insert(1000 + k * 100, vec![0; 1]);
+        }
+        assert_eq!(sack_blocks(&ooo, Some(200)).len(), 4);
     }
 
     #[test]

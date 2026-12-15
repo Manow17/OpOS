@@ -886,7 +886,7 @@ fail the suite.
    throughput figure and processor time per MB are left for piece 4. The
    shell's `net` lists TCP connections and counters. Details in
    [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
-4. **TCP: throughput and recovery.** Window scaling and timestamps (RFC
+4. **TCP: throughput and recovery.** *Done.* Window scaling and timestamps (RFC
    7323; timestamps answered but not offered, Windows's "allowed"), SACK
    (RFC 2018) with SACK-based loss recovery (RFC 6675) and proportional
    rate reduction (RFC 6937), CUBIC (RFC 9438, Windows's default) in fixed
@@ -901,6 +901,44 @@ fail the suite.
    tests with the peer (chosen losses, a path MTU of 1280 announced by
    ICMP) and through slirp; OPOS-METRIC throughput before and after,
    measured A B B A, and retransmissions per MB.
+   *Built as planned, with these differences:* segments in flight are a
+   scoreboard (one record per segment), so a peer without SACK gets
+   NewReno on it with PRR instead of the window's inflation, and a
+   timeout resends what the scoreboard marks lost (all of it) rather than
+   going back by bytes. D-SACK (RFC 2883) is sent as well as read: RACK's
+   reordering window widens on it. Tail-loss probes run only with SACK
+   agreed (RFC 8985 needs it), and a probe that repaired a loss reduces
+   the window. HyStart++ runs in the first slow start only (RFC 9406's
+   advice), not after a timeout. A path MTU below 576 is ignored (RFC
+   1191 allows 68; ARCHITECTURE's rule for hostile ICMP), an MTU of 0
+   picks RFC 1191's next plateau, and path MTUs are kept per destination
+   for 10 minutes. Auto-tuning grows buffers up to 16 MiB within a budget
+   of 64 MiB for the whole stack; charging buffers to processes comes with
+   piece 5's sockets. Loopback computes and checks no TCP checksum.
+   virtio-net negotiates VIRTIO_NET_F_CSUM and F_GUEST_CSUM, but QEMU
+   offers them only over a backend that carries virtio's header (tap),
+   which the harness cannot use without installing a TAP driver: over
+   `user` and `stream` the checksum paths are written and checked by
+   their parsing rules but not run; merged buffers run in every test and
+   are forced by `net_virtio_merged_buffers` (256-byte buffers). TCP's
+   checksum is offloaded on the e1000e, which found a fault in piece 9's
+   driver: QEMU counts the padding of a frame under 60 bytes as part of
+   the segment, so such frames now get their checksum in software
+   (`net_checksum_offload` gained the short frames, failing first). The
+   kernel tests cover chosen losses with and without SACK, window scaling
+   and path MTU against the peer; timestamps, TLP, RACK's timer and the
+   recovery steps are covered by the host tests only (the peer does not
+   speak timestamps, and slirp speaks neither SACK nor scaling). Several
+   host tests were written alongside the code rather than before it. A
+   WIP measurement commit (the peer's sink and the per-MB figures) gave
+   the A builds. Measured A B B A: loopback 30% faster with a quarter
+   less processor time per MB; the QEMU links (no loss, the peer's and
+   slirp's windows unscaled) level, except the peer's sink on
+   virtio-net, 13% lower with the window always full; connections on
+   loopback 14% slower, since opening one scans every socket (piece 3's
+   design) and a connection is larger now: indexing sockets by port is
+   left for later. Details in
+   [ARCHITECTURE.md](ARCHITECTURE.md#networking-phase-6).
 5. **Sockets and ws2_32's Berkeley calls.** AFD endpoints: a socket is a
    file object (`\Device\Afd\Endpoint`), so a SOCKET is an NT handle that
    works with CloseHandle, DuplicateHandle, inheritance, waits,

@@ -3751,9 +3751,12 @@ Two devices are driven:
   1.x transport virtio-blk and virtio-gpu share: one receive and one
   transmit split queue, MSI-X, VIRTIO_NET_F_MAC and F_STATUS (link
   changes come as a configuration interrupt), the 12-byte header every
-  buffer starts with; later VIRTIO_NET_F_CSUM and F_GUEST_CSUM (checksum
-  offload), F_MRG_RXBUF (frames over several buffers, so buffers can be
-  large) and the control queue for the receive filter.
+  buffer starts with; since piece 4 VIRTIO_NET_F_CSUM and F_GUEST_CSUM
+  (checksum offload, when the device offers them: QEMU does only over a
+  backend that carries the header, such as tap, so the harness's `user`
+  and `stream` links never see it) and F_MRG_RXBUF (a frame spread over
+  several buffers, gathered by the driver; tested by posting 256-byte
+  buffers); later the control queue for the receive filter.
 * **e1000e**: Intel's 82574L, from Intel's 82574 GbE Controller Family
   datasheet. Why this model: it is what QEMU's q35 machine (the one OpOS
   runs on) adds when nothing else is asked for; it is PCI Express with
@@ -3779,7 +3782,8 @@ Wi-Fi, USB network adapters.
 `describe`, `mac`, `link` (up or down and the speed, 0 when the device
 does not say), `offloads`, `filter`, `counters` (received and sent frames
 and bytes, device reports refused, frames refused, ring full, bad
-completions, interrupts, link changes), `receive(budget, f)` (each frame
+completions, interrupts, link changes; since piece 4 frames gathered
+from several buffers), `receive(budget, f)` (each frame
 a borrowed slice; the buffer goes back on the ring as soon as `f`
 returns), `transmit(len, fill)` (the frame written by `fill` straight
 into a transmit buffer, zeroed up to 60 bytes; never waits: `Full`,
@@ -3787,7 +3791,9 @@ into a transmit buffer, zeroed up to 60 bytes; never waits: `Full`,
 `reclaim`, `tx_free`, `tx_capacity`, `wait_tx(deadline)` (sleeps on the
 transmit interrupt, which is on only while someone waits), `rearm`,
 `take_link_event` and `inject_fault` (the drivers' test hooks: a
-received length or buffer the device did not report). Only what virtio-net
+received length or buffer the device did not report; piece 4 added
+`set_rx_buffer_length`, which makes virtio-net post short buffers).
+Only what virtio-net
 needs today is in the enums: the receive filter has one value
 (`Everything`: without its control queue virtio-net passes every frame)
 and the checksum verdict one (`NotChecked`); the others come with
@@ -4056,7 +4062,7 @@ is left on the gateway's subnet. Windows's "weak host" receive is off
 (netsh says so on the build PC): a datagram is taken only on the
 interface whose address it is for.
 
-### Protocols (piece 2 built IPv4, ARP, ICMP, UDP and the DHCP client, piece 3 TCP's connections)
+### Protocols (piece 2 built IPv4, ARP, ICMP, UDP and the DHCP client, piece 3 TCP's connections, piece 4 TCP's throughput and recovery)
 
 Written from the RFCs named in the roadmap's pieces; the values Windows
 uses where an RFC leaves a choice were read from the build PC
@@ -4247,16 +4253,16 @@ only IPv4 reaches TCP until piece 8.
   Retransmissions 4"), SYN-ACK two, data five (`TcpMaxDataRetransmissions`
   and `TcpMaxConnectResponseRetransmissions`'s documented defaults; not
   measured). A timeout sends again from the oldest unacknowledged byte
-  (go-back-N; SACK comes with piece 4).
+  (piece 4: only what the scoreboard holds as lost, which after a
+  timeout is everything not acknowledged).
 * **Congestion control** (`cc.rs`): the `Congestion` trait (window,
   threshold, and what happens on an ACK, entering and leaving recovery, a
   partial ACK, a timeout) and RFC 5681's Reno with RFC 6582's NewReno
   recovery: slow start and congestion avoidance (counted in bytes), an
-  initial window of RFC 5681's two to four segments (piece 4 brings
-  Windows's ten with CUBIC), fast retransmit on the third duplicate ACK,
-  the window inflated per duplicate and deflated on a partial ACK. The
-  window does not restart after idle (Windows: "Congestion Window
-  Restart disabled").
+  initial window of RFC 5681's two to four segments (piece 4 brought
+  Windows's ten with CUBIC, and PRR in place of the window's inflation),
+  fast retransmit on the third duplicate ACK. The window does not
+  restart after idle (Windows: "Congestion Window Restart disabled").
 * **Flow control:** the receive window is the free part of the receive
   buffer (64 KiB, at most 65,535 until window scaling), never shrunk
   (the right edge never moves left), and opened by the receiver's side of
@@ -4277,8 +4283,7 @@ only IPv4 reaches TCP until piece 8.
   duplicate ACK.
 * **Options:** MSS sent on SYN and SYN-ACK (the interface's MTU less 40:
   1460 on Ethernet); 536 when the peer sends none (RFC 9293), at least 64
-  whatever it says. Other options are skipped (window scale, SACK and
-  timestamps are piece 4).
+  whatever it says. Other options were skipped until piece 4 (below).
 * **Closing:** FIN after the queued data; FIN-WAIT-2 waits 120 s for the
   peer's FIN once the socket is closed; TIME-WAIT is 2 MSL = 120 s
   (`TcpTimedWaitDelay`'s default) and is taken back early (oldest first)
@@ -4301,6 +4306,87 @@ only IPv4 reaches TCP until piece 8.
   connect, send and receive with timeouts, shutdown, abort, close (which
   finishes on its own); the shell's `net` lists TCP connections with
   their state and the counters. Programs get them in piece 5.
+
+**What piece 4 built** (TCP's throughput and recovery, all in
+`net/stack/src/tcp/` and `stack.rs`, written from the RFCs; the kernel
+socket interface piece 5 builds on is unchanged).
+
+* **Options (RFC 7323, RFC 2018):** a SYN offers MSS, a window shift and
+  SACK-permitted, laid out as Windows lays them (MSS, NOP, window scale,
+  NOP, NOP, SACK-permitted); timestamps are answered when the peer's SYN
+  offers them and never offered (Windows 11's "allowed"). The shift is
+  the smallest that lets the largest receive buffer auto-tuning may reach
+  (16 MiB) be offered: 8. A SYN's window is never scaled, and scaling
+  holds only when both sides sent the option. With timestamps: TS.Recent
+  is updated only by a segment covering Last.ACK.sent, PAWS drops a
+  segment whose TSval went back (with an ACK), a segment without a
+  timestamp is dropped (not a RST), and RTT samples come from TSecr (every
+  ACK, Karn's rule not needed); the clock is the connection's own
+  microseconds over 1,000 plus an offset from its ISS. SACK blocks
+  (three with timestamps, four without) name the out-of-order ranges, the
+  one just changed first, then the others by recency; a duplicate
+  segment is reported as a D-SACK (RFC 2883).
+* **The scoreboard** replaces go-back-N: each segment in flight is a
+  record (start, length, time sent, times sent, SACKed, lost), so
+  retransmission resends exactly what is lost and a segment resplits when
+  the MSS shrinks. The pipe is RFC 6675's: bytes sent less those SACKed
+  and those deemed lost, plus those sent again. A peer without SACK gets
+  NewReno (RFC 6582) on the same scoreboard: the third duplicate ACK
+  marks the first segment lost, a partial ACK the next, and each
+  duplicate ACK counts a segment as delivered for PRR.
+* **Loss detection, RACK-TLP (RFC 8985):** a segment sent before the most
+  recently delivered one, by more than the reordering window, is lost;
+  the window is a quarter of the minimum RTT (0 in recovery until
+  reordering is seen), widened by each D-SACK round and kept 16 rounds; a
+  timer fires for segments still within it. A tail-loss probe goes after
+  2·SRTT (plus 200 ms for a single segment, the delayed-ACK allowance)
+  when SACK is on: new data if the window allows, else the last segment
+  again; a probe that repaired a loss counts as a congestion event (RFC
+  8985 7.4).
+* **Recovery (RFC 6937's PRR)** paces what is sent during recovery:
+  proportionally to what is delivered while the pipe is above ssthresh,
+  then slow start up to it (the "SSRB" bound); the first segment of
+  recovery goes at once. Recovery ends when the ACK passes the point it
+  began at; the window then is ssthresh, and that ACK grows nothing.
+* **CUBIC (RFC 9438)** is the controller (`Timing::congestion`; Reno
+  stays for tests): β 0.7, C 0.4, fast convergence, the Reno-friendly
+  estimate (α = 3(1-β)/(1+β)), K and W(t) in fixed point (an integer cube
+  root by bisection over 128-bit values, time in microseconds); a timeout
+  starts again from slow start with W_max and K kept as the RFC says.
+  **HyStart++ (RFC 9406)** leaves the first slow start when a round's
+  minimum RTT rises by an eighth (clamped to 4-16 ms), with conservative
+  slow start (growth divided by 4) for five rounds before avoidance, and
+  back to slow start if the RTT falls again. The initial window is ten
+  segments (RFC 6928's min(10·MSS, max(2·MSS, 14,600))).
+* **Path MTU discovery (RFC 1191, RFC 5927's checks):** every TCP datagram
+  carries DF. ICMP "fragmentation needed" is believed only when the
+  quoted segment's sequence number is in flight for a connection, the
+  MTU is below the quoted datagram's size and at least 576 (an MTU of 0,
+  from routers older than RFC 1191, picks the next plateau of its section
+  7). The stack keeps the path MTU per destination (256 entries, 10
+  minutes, the oldest dropped first) and new connections take it at once;
+  a connection's MSS falls, and segments in flight that no longer fit
+  are sent again in pieces at once, without a congestion response.
+* **Buffers that tune themselves:** the receive buffer starts at 64 KiB
+  and, once a round trip as the receiver measures it (the time a window's
+  worth takes to arrive, or TSecr), doubles towards twice what the
+  program read in the last round when that was over half the buffer
+  (Dynamic Right-Sizing's rule); the send buffer grows to twice the
+  congestion window. Both stop at their maximum (16 MiB) and come out of
+  a budget for the whole stack (64 MiB beyond the starting sizes),
+  returned when a connection ends. A program that sets SO_RCVBUF or
+  SO_SNDBUF fixes that buffer, as on Windows.
+* **Checksum offload:** TCP's checksum is left to the device when it can
+  do it (`Driver::transmit_l4`, falling back to software), a received
+  segment whose checksum the device checked is not summed again
+  (`Stack::receive_checked`), and loopback computes and checks no TCP
+  checksum (nothing between the two ends can damage it).
+* `TcpInfo` and the shell's `net` show the threshold, the controller and
+  its phase (slow start, conservative slow start, avoidance, recovery),
+  the buffers, the shifts, SACK and timestamps; the counters gained SACK
+  recoveries, tail-loss probes and the losses they repaired, D-SACKs
+  received, PAWS drops, segments without timestamps, path MTU updates
+  and refusals, and receive-buffer growth.
 
 ### Sockets: AFD endpoints
 
@@ -4471,7 +4557,7 @@ RNG provider handle or the RNG pseudo-handle, and
 `BCryptOpen`/`CloseAlgorithmProvider`, their errors as measured on
 Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
 
-### Testing the network (piece 1 built the peer and named every run's devices, piece 2 the network step, piece 3 the peer's TCP and the TCP service)
+### Testing the network (piece 1 built the peer and named every run's devices, piece 2 the network step, piece 3 the peer's TCP and the TCP service, piece 4 the link model and the peer's SACK and path MTU)
 
 * **Host tests** (`cargo xtask test`'s host step): `opos-net`, `opos-dns`,
   `opos-http`, `opos-crypto` and `opos-pkg`. Scripted exchanges are
@@ -4622,6 +4708,34 @@ Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
   segments lost, reordered and duplicated segments, a zero window, RSTs,
   refusals and SYNs sent again 1 s and 2 s apart; and through slirp to
   the host: echo, a 64 MiB source and a 64 MiB sink.
+* **Piece 4** added host tests in `tests/tcp_recovery.rs` (the options
+  offered and answered, scaling both ways, timestamps with PAWS and RTT
+  from TSecr, SACK blocks with D-SACK and their limit with timestamps,
+  SACK recovery under PRR ACK by ACK, RACK's timer and its reordering
+  window, a tail-loss probe, a timeout forgetting SACKs, NewReno with PRR
+  over two holes, a path MTU of 1280 with the refused ICMP cases, and a
+  driver that finishes checksums as a device would) and
+  `tests/tcp_throughput.rs`: a link model (a rate, a one-way delay, a
+  drop-tail queue and random loss, on simulated time) on which a bulk
+  transfer must reach three quarters of the rate at RTTs of 2, 20 and
+  100 ms, half of Mathis's figure with delayed ACKs (MSS/RTT·√(3/4p))
+  at 0.1% and 1% loss, sending again at most one and a half times what
+  was lost, and on a 100 ms path at least five times what fixed 64 KiB
+  buffers allow, the receive buffer growing past the path's
+  bandwidth-delay product (auto-tuning).
+  `cc.rs` checks CUBIC's K and window every 100 ms against the RFC's
+  equation computed in floating point, fast convergence, timeouts, the
+  Reno-friendly region and HyStart++'s exits. The mutated segments
+  include SACK blocks and a SYN with timestamps. The peer's TCP gained
+  options (SACK-permitted, window shift, SACK blocks) and two scripts:
+  `tcp-sink-sack` (agrees SACK and a shift of 4, loses chosen segments,
+  names out-of-order data in SACK blocks, counts what is sent again) and
+  `tcp-sink-pmtu` (a link of a given MTU: longer datagrams are lost and
+  answered with ICMP "fragmentation needed", DF checked on every data
+  segment). `NET_TESTS` gained `net_tcp_peer_sink` (16 MiB, the
+  throughput figure), `net_tcp_peer_sack` and `net_tcp_peer_pmtu`; the
+  kernel step gained `net_virtio_merged_buffers` and short frames in
+  `net_checksum_offload`.
 * **Winsock against Windows.** The C programs (`win/tests/c/sock*.c`,
   `wsa*.c`, `dns*.c`, `iphlp*.c`) run as the earlier ones do, on the
   Windows host and in OpOS, and must print the same bytes. Most talk to
@@ -4653,7 +4767,7 @@ host load (A B B A for a change, as before):
 | `kernel_random` | the kernel generator's MB a second (piece 1) |
 | `net_ping` | echo round trips: to the peer, to slirp's gateway, on loopback (µs) |
 | `net_udp_rr` | UDP request and response round trips (peer, loopback) |
-| `net_tcp` | MB a second each way: loopback (the stack alone, both ways at once), through slirp to the host (a 64 MiB source and sink); retransmissions (piece 3; the peer's sink and processor time per MB with piece 4) |
+| `net_tcp` | MB a second each way: loopback (the stack alone, both ways at once), to the peer's sink (16 MiB), through slirp to the host (a 64 MiB source and sink); processor time per MB (busy microseconds over all CPUs per 10^6 bytes) and retransmissions per MB (piece 3; the peer's sink and the per-MB figures since piece 4) |
 | `net_tcp_connect` | connections set up, one byte sent and closed a second on loopback (piece 3) |
 | `net_dhcp` | link up to lease (peer, slirp) |
 | `net_dns` | a query answered by the peer, cold and cached |

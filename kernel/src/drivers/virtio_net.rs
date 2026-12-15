@@ -1,16 +1,33 @@
 //! virtio-net over modern virtio-pci (OASIS virtio 1.x, "Network Device"):
 //! one receive and one transmit split queue, MSI-X, the MAC address
 //! (VIRTIO_NET_F_MAC) and the link status (VIRTIO_NET_F_STATUS, changes
-//! come as a configuration interrupt). No offloads yet: every buffer starts
-//! with the 12-byte header, all zero on transmit.
+//! come as a configuration interrupt). Every buffer starts with the
+//! 12-byte header. Three offloads are taken when the device offers them
+//! (QEMU offers the checksum ones only over a backend that carries the
+//! header itself, such as tap: not over `user` or `stream`):
+//!
+//! * **Checksums sent** (VIRTIO_NET_F_CSUM): a TCP or UDP checksum the
+//!   stack leaves to the device goes as NEEDS_CSUM with its start and
+//!   offset; the IPv4 header's checksum is always done here.
+//! * **Checksums received** (VIRTIO_NET_F_GUEST_CSUM): DATA_VALID marks a
+//!   frame whose TCP or UDP checksum the device checked; NEEDS_CSUM marks
+//!   one that never had its checksum finished (from another guest on the
+//!   host), which is finished here, its start and offset checked first.
+//! * **Merged receive buffers** (VIRTIO_NET_F_MRG_RXBUF): the device may
+//!   spread a frame over several buffers, the first one's header saying
+//!   how many. The parts are gathered into one frame (copied: a frame of
+//!   one buffer, the usual case, is handed on in place).
 //!
 //! * **Receive:** the queue is kept full of 2 KiB buffers, one descriptor
 //!   each (two buffers per page, so each is physically contiguous; a frame
 //!   of 1514 bytes and its header fit). The `net` thread takes used
 //!   buffers, checks what the device says about them (the buffer must be
-//!   one on the ring, the length must hold a header and an Ethernet header
-//!   and fit the buffer, no segmentation offload it did not ask for), hands
-//!   the frame on and puts the buffer straight back.
+//!   one on the ring, the length must hold a header and fit the buffer,
+//!   the frame must hold an Ethernet header and be no longer than the
+//!   longest, no segmentation offload it did not ask for, a buffer count
+//!   the ring can hold), hands the frame on and puts the buffers straight
+//!   back. A test can make the driver post shorter buffers, so frames
+//!   must be spread ([`Device::set_rx_buffer_length`]).
 //! * **Transmit:** a free buffer gets the header and the frame (padded to
 //!   60 bytes), goes on the queue, and the device is notified unless it
 //!   said it needs no notification. Finished buffers are reclaimed by the
@@ -24,7 +41,7 @@
 //! found at boot and live as long as the system.
 
 use super::dma::DmaBuffer;
-use super::net::{self, Checksum, Counters, Device, Fault, Filter, HEADER, Link, MAX_FRAME, MIN_TX_FRAME, Offloads, RxInfo, TxError};
+use super::net::{self, Checksum, Counters, Device, Fault, Filter, HEADER, L4Checksum, Link, MAX_FRAME, MIN_TX_FRAME, Offloads, RxInfo, TxChecksum, TxError};
 use super::pci::{Bar, Function};
 use super::virtio::{C_CONFIG_GENERATION, DESC_WRITE, F_VERSION_1, SplitQueue, Transport, mask_queue, mmio_r8, mmio_r16, mmio_r32};
 use crate::sched::{Mutex, WaitQueue, WaitResult};
@@ -35,12 +52,21 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+const F_CSUM: u64 = 1 << 0;
+const F_GUEST_CSUM: u64 = 1 << 1;
 const F_MAC: u64 = 1 << 5;
+const F_MRG_RXBUF: u64 = 1 << 15;
 const F_STATUS: u64 = 1 << 16;
 const F_SPEED_DUPLEX: u64 = 1 << 63;
 const S_LINK_UP: u16 = 1;
+/// virtio_net_hdr flags: the checksum from csum_start is left to finish;
+/// the device checked the checksum.
+const HDR_F_NEEDS_CSUM: u8 = 1;
+const HDR_F_DATA_VALID: u8 = 2;
+/// The shortest receive buffer the test hook posts.
+const MIN_RX_BUF: usize = 64;
 
 /// virtio_net_hdr with num_buffers (always there in virtio 1.x).
 pub const NET_HDR: usize = 12;
@@ -59,6 +85,8 @@ struct Ring {
     pages: Vec<DmaBuffer>,
     /// Buffers the device holds.
     in_flight: Vec<bool>,
+    /// A frame gathered from several buffers.
+    scratch: Vec<u8>,
 }
 
 impl Ring {
@@ -68,7 +96,7 @@ impl Ring {
         for _ in 0..n.div_ceil(2) {
             pages.push(DmaBuffer::new(4096)?);
         }
-        Some(Ring { q, pages, in_flight: vec![false; n] })
+        Some(Ring { q, pages, in_flight: vec![false; n], scratch: Vec::new() })
     }
 
     fn phys(&self, i: u16) -> u64 {
@@ -82,9 +110,10 @@ impl Ring {
         unsafe { core::slice::from_raw_parts_mut(page.ptr().add(usize::from(i) % 2 * BUF), BUF) }
     }
 
-    /// Puts receive buffer `i` on the ring (published later).
-    fn post_rx(&mut self, i: u16) {
-        self.q.set_desc(i, self.phys(i), BUF as u32, DESC_WRITE, 0);
+    /// Puts receive buffer `i` on the ring, `len` bytes of it (published
+    /// later).
+    fn post_rx(&mut self, i: u16, len: u32) {
+        self.q.set_desc(i, self.phys(i), len, DESC_WRITE, 0);
         self.in_flight[usize::from(i)] = true;
         self.q.push(i);
     }
@@ -101,6 +130,12 @@ pub struct VirtioNet {
     mac: [u8; 6],
     has_status: bool,
     mbps: u32,
+    /// The offloads taken (see the module's documentation).
+    tx_csum: bool,
+    rx_csum: bool,
+    merged: bool,
+    /// Bytes of each receive buffer posted (the test hook shortens it).
+    rx_post: AtomicU32,
     rx: Mutex<Ring>,
     tx: SpinLock<Tx>,
     rx_size: u16,
@@ -172,11 +207,13 @@ pub fn init() -> usize {
         match probe(&f) {
             Ok(d) => {
                 let iface = net::register(d.clone());
+                let taken = [(d.merged, ", merged buffers"), (d.tx_csum, ", checksums sent"), (d.rx_csum, ", checksums received")];
+                let extra: String = taken.iter().filter(|t| t.0).map(|t| t.1).collect();
                 kok!(
                     "Network: {} is {} ({}), MAC {}, link {}",
                     iface.name,
                     d.describe(),
-                    format!("{} + {} buffers", d.rx_size, d.tx_size),
+                    format!("{} + {} buffers{extra}", d.rx_size, d.tx_size),
                     net::mac_string(&d.mac),
                     if d.link().up { "up" } else { "down" }
                 );
@@ -214,7 +251,7 @@ pub fn probe(f: &Function) -> Result<Arc<VirtioNet>, &'static str> {
     if offered & F_VERSION_1 == 0 {
         return failed("device does not offer VIRTIO_F_VERSION_1");
     }
-    let wanted = offered & (F_VERSION_1 | F_MAC | F_STATUS | F_SPEED_DUPLEX);
+    let wanted = offered & (F_VERSION_1 | F_MAC | F_STATUS | F_SPEED_DUPLEX | F_CSUM | F_GUEST_CSUM | F_MRG_RXBUF);
     if !t.set_features(wanted) {
         return failed("device rejected the feature set");
     }
@@ -243,7 +280,7 @@ pub fn probe(f: &Function) -> Result<Arc<VirtioNet>, &'static str> {
     let (Some(mut rx), Some(tx)) = (Ring::new(rxq), Ring::new(txq)) else { return failed("out of memory") };
     let (rx_size, tx_size) = (rx.q.size, tx.q.size);
     for i in 0..rx_size {
-        rx.post_rx(i);
+        rx.post_rx(i, BUF as u32);
     }
     let (rx_flags, tx_flags) = (rx.q.avail_flags_address(), tx.q.avail_flags_address());
     let d = Arc::new(VirtioNet {
@@ -252,6 +289,10 @@ pub fn probe(f: &Function) -> Result<Arc<VirtioNet>, &'static str> {
         mac,
         has_status: wanted & F_STATUS != 0,
         mbps,
+        tx_csum: wanted & F_CSUM != 0,
+        rx_csum: wanted & F_GUEST_CSUM != 0,
+        merged: wanted & F_MRG_RXBUF != 0,
+        rx_post: AtomicU32::new(BUF as u32),
         rx: Mutex::new(rx),
         tx: SpinLock::new(Tx { ring: tx, free: (0..tx_size).rev().collect() }),
         rx_size,
@@ -328,6 +369,79 @@ impl VirtioNet {
         n
     }
 
+    /// Takes receive buffer `id` back from the device; None if the device
+    /// named one it does not hold (the buffer behind an id the fault hook
+    /// made up goes back on the ring).
+    fn take_rx(&self, ring: &mut Ring, id: u32, post: u32) -> Option<u16> {
+        if id >= u32::from(ring.q.size) || !ring.in_flight[id as usize] {
+            if let Some(real) = self.hidden.lock().take() {
+                ring.in_flight[usize::from(real)] = false;
+                ring.post_rx(real, post);
+            }
+            return None;
+        }
+        ring.in_flight[id as usize] = false;
+        Some(id as u16)
+    }
+
+    /// What header `hdr` says of the checksums of `frame` (one whose
+    /// checksum was left to finish is finished); None if it says what
+    /// cannot be.
+    fn rx_checksum(&self, hdr: &[u8; NET_HDR], frame: &mut [u8]) -> Option<RxInfo> {
+        if !self.rx_csum {
+            return Some(RxInfo { checksum: Checksum::NotChecked });
+        }
+        let checked = RxInfo { checksum: Checksum::Checked { ipv4: None, l4: Some(true) } };
+        if hdr[0] & HDR_F_NEEDS_CSUM != 0 {
+            let start = u16::from_le_bytes([hdr[6], hdr[7]]);
+            let offset = u16::from_le_bytes([hdr[8], hdr[9]]);
+            if usize::from(start) < HEADER || usize::from(start) + usize::from(offset) + 2 > frame.len() {
+                return None;
+            }
+            net::complete_checksums(frame, TxChecksum { ipv4_header: None, l4: Some(L4Checksum { start, offset }) });
+            return Some(checked);
+        }
+        Some(if hdr[0] & HDR_F_DATA_VALID != 0 { checked } else { RxInfo { checksum: Checksum::NotChecked } })
+    }
+
+    /// Sends a frame of `len` bytes after header `hdr`.
+    fn send(&self, len: usize, hdr: [u8; NET_HDR], fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
+        if self.dead.load(Ordering::Acquire) {
+            return Err(TxError::Dead);
+        }
+        if !(HEADER..=MAX_FRAME).contains(&len) {
+            Counters::add(&self.counters.tx_errors, 1);
+            return Err(TxError::Length);
+        }
+        if !self.link_up.load(Ordering::Acquire) {
+            Counters::add(&self.counters.tx_errors, 1);
+            return Err(TxError::LinkDown);
+        }
+        let mut tx = self.tx.lock();
+        if tx.free.is_empty() {
+            Self::reclaim_locked(&mut tx, &self.counters);
+        }
+        let Some(i) = tx.free.pop() else {
+            Counters::add(&self.counters.tx_full, 1);
+            return Err(TxError::Full);
+        };
+        let wire = len.max(MIN_TX_FRAME);
+        let buf = tx.ring.buffer(i);
+        buf[..NET_HDR].copy_from_slice(&hdr);
+        // Zero padding adds nothing to a checksum the device finishes.
+        buf[NET_HDR + len..NET_HDR + wire].fill(0);
+        fill(&mut buf[NET_HDR..NET_HDR + len]);
+        let phys = tx.ring.phys(i);
+        tx.ring.q.set_desc(i, phys, (NET_HDR + wire) as u32, 0, 0);
+        tx.ring.in_flight[usize::from(i)] = true;
+        tx.ring.q.push(i);
+        tx.ring.q.publish();
+        tx.ring.q.kick();
+        Counters::add(&self.counters.tx_frames, 1);
+        Counters::add(&self.counters.tx_bytes, wire as u64);
+        Ok(())
+    }
+
     /// Applies a fault the test asked for to the next used receive element.
     fn apply_fault(&self, ring: &mut Ring) {
         let mut slot = self.fault.lock();
@@ -364,7 +478,7 @@ impl Device for VirtioNet {
     }
 
     fn offloads(&self) -> Offloads {
-        Offloads::default()
+        Offloads { tx_ipv4_checksum: false, tx_l4_checksum: self.tx_csum, rx_checksum: self.rx_csum }
     }
 
     fn filter(&self) -> Filter {
@@ -381,37 +495,79 @@ impl Device for VirtioNet {
             return 0;
         }
         let mut ring = self.rx.lock();
+        let post = self.rx_post.load(Ordering::Relaxed);
         let mut taken = 0;
         let mut posted = false;
         while taken < budget {
             self.apply_fault(&mut ring);
             let Some((id, len)) = ring.q.pop_used() else { break };
             taken += 1;
-            if id >= u32::from(ring.q.size) || !ring.in_flight[id as usize] {
+            posted = true;
+            let Some(id) = self.take_rx(&mut ring, id, post) else {
                 Counters::add(&self.counters.rx_errors, 1);
-                // The buffer behind a made-up id goes back on the ring.
-                if let Some(real) = self.hidden.lock().take() {
-                    ring.in_flight[usize::from(real)] = false;
-                    ring.post_rx(real);
-                    posted = true;
-                }
                 continue;
-            }
-            let id = id as u16;
-            ring.in_flight[usize::from(id)] = false;
+            };
             let len = len as usize;
+            let most = usize::from(ring.q.size);
             let buf = ring.buffer(id);
             // gso_type (byte 1) must be VIRTIO_NET_HDR_GSO_NONE: no
-            // segmentation offload was negotiated.
-            if len < NET_HDR + HEADER || len > BUF || len - NET_HDR > MAX_FRAME || buf[1] != 0 {
+            // segmentation offload was negotiated. The buffer count is
+            // there only with merged buffers.
+            let parts = if self.merged && len >= NET_HDR { usize::from(u16::from_le_bytes([buf[10], buf[11]])) } else { 1 };
+            if len < NET_HDR || len > BUF || buf[1] != 0 || parts == 0 || parts > most {
                 Counters::add(&self.counters.rx_errors, 1);
-            } else {
-                Counters::add(&self.counters.rx_frames, 1);
-                Counters::add(&self.counters.rx_bytes, (len - NET_HDR) as u64);
-                f(&buf[NET_HDR..len], RxInfo { checksum: Checksum::NotChecked });
+                ring.post_rx(id, post);
+                continue;
             }
-            ring.post_rx(id);
-            posted = true;
+            let hdr: [u8; NET_HDR] = buf[..NET_HDR].try_into().unwrap();
+            if parts == 1 {
+                let frame = &mut buf[NET_HDR..len];
+                match self.rx_checksum(&hdr, frame).filter(|_| (HEADER..=MAX_FRAME).contains(&frame.len())) {
+                    Some(info) => {
+                        Counters::add(&self.counters.rx_frames, 1);
+                        Counters::add(&self.counters.rx_bytes, frame.len() as u64);
+                        f(frame, info);
+                    }
+                    None => Counters::add(&self.counters.rx_errors, 1),
+                }
+                ring.post_rx(id, post);
+                continue;
+            }
+            // A frame in several buffers: the rest come next on the used
+            // ring. Each is taken and put back whatever it holds.
+            let mut frame = core::mem::take(&mut ring.scratch);
+            frame.clear();
+            frame.extend_from_slice(&ring.buffer(id)[NET_HDR..len]);
+            ring.post_rx(id, post);
+            let mut good = true;
+            for _ in 1..parts {
+                let Some((id, len)) = ring.q.pop_used() else {
+                    good = false;
+                    break;
+                };
+                taken += 1;
+                let Some(id) = self.take_rx(&mut ring, id, post) else {
+                    good = false;
+                    continue;
+                };
+                let len = len as usize;
+                if len > BUF || frame.len() + len > MAX_FRAME {
+                    good = false;
+                } else if good {
+                    frame.extend_from_slice(&ring.buffer(id)[..len]);
+                }
+                ring.post_rx(id, post);
+            }
+            match self.rx_checksum(&hdr, &mut frame).filter(|_| good && (HEADER..=MAX_FRAME).contains(&frame.len())) {
+                Some(info) => {
+                    Counters::add(&self.counters.rx_frames, 1);
+                    Counters::add(&self.counters.rx_merged, 1);
+                    Counters::add(&self.counters.rx_bytes, frame.len() as u64);
+                    f(&frame, info);
+                }
+                None => Counters::add(&self.counters.rx_errors, 1),
+            }
+            ring.scratch = frame;
         }
         if posted {
             ring.q.publish();
@@ -421,39 +577,24 @@ impl Device for VirtioNet {
     }
 
     fn transmit(&self, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
-        if self.dead.load(Ordering::Acquire) {
-            return Err(TxError::Dead);
+        self.send(len, [0; NET_HDR], fill)
+    }
+
+    fn transmit_with(&self, len: usize, csum: TxChecksum, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
+        // The device finishes a TCP or UDP checksum that lies inside the
+        // frame; the rest is done here.
+        let device = csum.l4.filter(|l| self.tx_csum && usize::from(l.start) >= HEADER && usize::from(l.start) + usize::from(l.offset) + 2 <= len);
+        let mut hdr = [0u8; NET_HDR];
+        if let Some(l) = device {
+            hdr[0] = HDR_F_NEEDS_CSUM;
+            hdr[6..8].copy_from_slice(&l.start.to_le_bytes());
+            hdr[8..10].copy_from_slice(&l.offset.to_le_bytes());
         }
-        if !(HEADER..=MAX_FRAME).contains(&len) {
-            Counters::add(&self.counters.tx_errors, 1);
-            return Err(TxError::Length);
-        }
-        if !self.link_up.load(Ordering::Acquire) {
-            Counters::add(&self.counters.tx_errors, 1);
-            return Err(TxError::LinkDown);
-        }
-        let mut tx = self.tx.lock();
-        if tx.free.is_empty() {
-            Self::reclaim_locked(&mut tx, &self.counters);
-        }
-        let Some(i) = tx.free.pop() else {
-            Counters::add(&self.counters.tx_full, 1);
-            return Err(TxError::Full);
-        };
-        let wire = len.max(MIN_TX_FRAME);
-        let buf = tx.ring.buffer(i);
-        buf[..NET_HDR].fill(0);
-        buf[NET_HDR + len..NET_HDR + wire].fill(0);
-        fill(&mut buf[NET_HDR..NET_HDR + len]);
-        let phys = tx.ring.phys(i);
-        tx.ring.q.set_desc(i, phys, (NET_HDR + wire) as u32, 0, 0);
-        tx.ring.in_flight[usize::from(i)] = true;
-        tx.ring.q.push(i);
-        tx.ring.q.publish();
-        tx.ring.q.kick();
-        Counters::add(&self.counters.tx_frames, 1);
-        Counters::add(&self.counters.tx_bytes, wire as u64);
-        Ok(())
+        let here = TxChecksum { ipv4_header: csum.ipv4_header, l4: if device.is_some() { None } else { csum.l4 } };
+        self.send(len, hdr, &mut |b| {
+            fill(b);
+            net::complete_checksums(b, here);
+        })
     }
 
     fn reclaim(&self) -> usize {
@@ -523,6 +664,15 @@ impl Device for VirtioNet {
             return false;
         }
         *self.fault.lock() = Some(fault);
+        true
+    }
+
+    fn set_rx_buffer_length(&self, len: usize) -> bool {
+        if !self.merged {
+            return false;
+        }
+        let len = if len == 0 { BUF } else { len.clamp(MIN_RX_BUF, BUF) };
+        self.rx_post.store(len as u32, Ordering::Relaxed);
         true
     }
 }

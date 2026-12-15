@@ -22,7 +22,7 @@
 
 pub mod config;
 
-use crate::drivers::net::{self as dev, Interface, Link, RxInfo, Sink, TxError};
+use crate::drivers::net::{self as dev, Checksum, Interface, L4Checksum, Link, RxInfo, Sink, TxChecksum, TxError};
 use crate::sched::{Mutex, WaitQueue};
 use crate::sync::SpinLock;
 use crate::time;
@@ -71,14 +71,27 @@ impl Driver for Devices<'_> {
             Err(_) => false,
         }
     }
+
+    fn transmit_l4(&mut self, iface: u32, len: usize, start: usize, offset: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool {
+        let Some(i) = self.0.iter().find(|i| i.index == iface) else { return false };
+        let (Ok(start), Ok(offset)) = (u16::try_from(start), u16::try_from(offset)) else { return false };
+        // The device finishes the checksum if it can, the driver if not.
+        let csum = TxChecksum { ipv4_header: None, l4: Some(L4Checksum { start, offset }) };
+        match i.dev.transmit_with(len, csum, fill) {
+            Ok(()) => true,
+            Err(TxError::Full) => i.dev.reclaim() > 0 && i.dev.transmit_with(len, csum, fill).is_ok(),
+            Err(_) => false,
+        }
+    }
 }
 
 /// The stack as each interface's sink.
 struct StackSink;
 
 impl Sink for StackSink {
-    fn frame(&self, iface: &Interface, frame: &[u8], _info: RxInfo) {
-        with(|s, d, now| s.receive(now, d, iface.index, frame));
+    fn frame(&self, iface: &Interface, frame: &[u8], info: RxInfo) {
+        let l4_ok = matches!(info.checksum, Checksum::Checked { l4: Some(true), .. });
+        with(|s, d, now| s.receive_checked(now, d, iface.index, frame, l4_ok));
     }
 
     fn link(&self, iface: &Interface, link: Link) {

@@ -519,7 +519,9 @@ pub fn net_interface_is_listed() -> TestResult {
         check!(link.up, "the link is down");
         let all = net::Offloads { tx_ipv4_checksum: true, tx_l4_checksum: true, rx_checksum: true };
         match w.model {
-            Model::VirtioNet => check!(d.filter() == net::Filter::Everything && d.offloads() == net::Offloads::default(), "filter {:?}, offloads {:?}", d.filter(), d.offloads()),
+            // The checksum offloads come only over a backend that carries
+            // virtio's header (not the harness's `stream` link).
+            Model::VirtioNet => check!(d.filter() == net::Filter::Everything && !d.offloads().tx_ipv4_checksum, "filter {:?}, offloads {:?}", d.filter(), d.offloads()),
             Model::E1000e => {
                 check!(d.filter() == net::Filter::OwnAndMulticast && d.offloads() == all, "filter {:?}, offloads {:?}", d.filter(), d.offloads());
                 check!(link.mbps == 1000, "the link says {} Mb/s", link.mbps);
@@ -767,8 +769,12 @@ fn pseudo_sum(ip: &[u8], proto: u8, l4_len: usize) -> u16 {
 /// the IPv4 checksum field holding 0xDEAD and the TCP or UDP one the
 /// pseudo-header's sum: what a device that completes them expects.
 fn ipv4_frame(w: &Wire, proto: u8, id: u16) -> Vec<u8> {
+    ipv4_frame_of(w, proto, id, 32 + usize::from(id) % 7)
+}
+
+/// [`ipv4_frame`] with `payload` bytes after the TCP or UDP header.
+fn ipv4_frame_of(w: &Wire, proto: u8, id: u16, payload: usize) -> Vec<u8> {
     let l4_head = if proto == 6 { 20 } else { 8 };
-    let payload = 32 + usize::from(id) % 7;
     let total = 20 + l4_head + payload;
     let mut f = alloc::vec![0u8; 14 + total];
     f[..6].copy_from_slice(&PEER_MAC);
@@ -806,7 +812,10 @@ pub fn net_checksum_offload() -> TestResult {
         let both = |l4: u16| TxChecksum { ipv4_header: Some(14), l4: Some(L4Checksum { start: 34, offset: l4 }) };
         // 1 and 2: UDP and TCP with both checksums left to the device (or
         // to the software fallback); 3 and 4: an IPv4 checksum and a UDP
-        // checksum that are wrong, sent as they are.
+        // checksum that are wrong, sent as they are; 5: a TCP segment of
+        // one byte, shorter than the 60 bytes a frame is padded to (the
+        // padding is not part of the segment), and 6: the same with only
+        // the TCP checksum left to the device, as TCP sends.
         let udp = ipv4_frame(w, 17, 1);
         let tcp = ipv4_frame(w, 6, 2);
         let mut bad_ip = ipv4_frame(w, 17, 3);
@@ -815,22 +824,32 @@ pub fn net_checksum_offload() -> TestResult {
         let mut bad_udp = ipv4_frame(w, 17, 4);
         net::complete_checksums(&mut bad_udp, both(6));
         bad_udp[40] ^= 0x01;
-        w.ask("echo-ipv4 4");
-        let sends: [(&[u8], TxChecksum); 4] = [(&udp, both(6)), (&tcp, both(16)), (&bad_ip, TxChecksum::default()), (&bad_udp, TxChecksum::default())];
+        let short = ipv4_frame_of(w, 6, 5, 1);
+        let mut short_l4 = ipv4_frame_of(w, 6, 6, 3);
+        net::complete_checksums(&mut short_l4, TxChecksum { ipv4_header: Some(14), l4: None });
+        let l4_only = TxChecksum { ipv4_header: None, l4: Some(L4Checksum { start: 34, offset: 16 }) };
+        w.ask("echo-ipv4 6");
+        let sends: [(&[u8], TxChecksum); 6] = [(&udp, both(6)), (&tcp, both(16)), (&bad_ip, TxChecksum::default()), (&bad_udp, TxChecksum::default()), (&short, both(16)), (&short_l4, l4_only)];
         for (i, (frame, csum)) in sends.iter().enumerate() {
             iface.send_wait_with(frame.len(), *csum, 10_000_000, &mut |b| b.copy_from_slice(frame)).map_err(|e| format!("sending IPv4 frame {i}: {e:?}"))?;
         }
         // Longer than the peer waits for a frame (60 s), so a verdict that
         // comes late is not taken for the next script's.
         let v = verdict(90_000)?;
-        check!(v == "echoed 4: ok ok bad-ip bad-l4", "the peer found {v:?} (expected the device's checksums right and the wrong ones wrong)");
-        check!(sink.wait_frames(4, 5_000), "{} of 4 IPv4 frames came back", sink.count.load(Ordering::Acquire));
+        check!(v == "echoed 6: ok ok bad-ip bad-l4 ok ok", "the peer found {v:?} (expected the device's checksums right and the wrong ones wrong)");
+        check!(sink.wait_frames(6, 5_000), "{} of 6 IPv4 frames came back", sink.count.load(Ordering::Acquire));
         let back = sink.take_all();
         for (i, (f, _)) in back.iter().enumerate() {
             check!(f.len() >= 60 && f[..6] == w.mac && f[14..16] == [0x45, 0] && f[18..20] == (i as u16 + 1).to_be_bytes(), "echo {i}: {} bytes, not frame {}", f.len(), i + 1);
         }
         let got: Vec<Checksum> = back.iter().map(|(_, i)| i.checksum).collect();
-        if d.offloads().rx_checksum {
+        if d.offloads().rx_checksum && w.model == Model::VirtioNet {
+            // virtio-net checks TCP and UDP only, and passes a frame it
+            // found wrong without a word.
+            let fine = |c: &Checksum| matches!(c, Checksum::NotChecked | Checksum::Checked { ipv4: None, l4: Some(true) });
+            check!(fine(&got[0]) && fine(&got[1]) && fine(&got[2]), "the device says {:?} of the frames whose TCP or UDP checksum is right", &got[..3]);
+            check!(got[3] == Checksum::NotChecked, "the device says {:?} of the frame with a wrong UDP checksum", got[3]);
+        } else if d.offloads().rx_checksum {
             let good = Checksum::Checked { ipv4: Some(true), l4: Some(true) };
             check!(got[0] == good && got[1] == good, "the device says {:?} of the good frames", &got[..2]);
             check!(matches!(got[2], Checksum::Checked { ipv4: Some(false), .. }), "the device says {:?} of the frame with a wrong IPv4 checksum", got[2]);
@@ -887,6 +906,49 @@ pub fn net_full_receive_ring_holds_frames() -> TestResult {
         let c1 = d.counters().snapshot();
         check!(c1.rx_errors == c0.rx_errors && c1.rx_frames - c0.rx_frames == u64::from(N), "counted {} frames, {} errors", c1.rx_frames - c0.rx_frames, c1.rx_errors - c0.rx_errors);
         Ok(())
+    })
+}
+
+pub fn net_virtio_merged_buffers() -> TestResult {
+    // virtio-net with merged receive buffers, its buffers posted 256 bytes
+    // long: once a burst has cycled the ring, a frame of every length
+    // arrives whole, those over 244 bytes (256 less the header) gathered
+    // from two to six buffers.
+    const POST: usize = 256;
+    each_wire(|w| {
+        if w.model != Model::VirtioNet {
+            return Ok(());
+        }
+        let d = &w.iface.dev;
+        check!(d.set_rx_buffer_length(POST), "the driver cannot post shorter buffers (were merged buffers negotiated?)");
+        let r = (|| {
+            let sink = Collect::new();
+            let _guard = SinkGuard::set(&w.iface, sink.clone());
+            let v = w.peer("rx-burst 300 60", 60_000)?;
+            check!(v.starts_with("sent 300"), "the peer says {v:?}");
+            check!(sink.wait_frames(300, 30_000), "{} of 300 frames arrived", sink.count.load(Ordering::Acquire));
+            sink.take();
+            let c0 = d.counters().snapshot();
+            let v = w.peer("rx-lengths 14 1514", 120_000)?;
+            check!(v == "sent 1501", "rx-lengths: the peer says {v:?}");
+            check!(sink.wait_frames(1501, 60_000), "only {} of 1501 frames arrived", sink.count.load(Ordering::Acquire));
+            for (i, f) in sink.take().iter().enumerate() {
+                let len = 14 + i;
+                check!(*f == w.expected_rx(len as u32, len), "received frame {i}: {} bytes, expected the {len}-byte test frame", f.len());
+            }
+            let c1 = d.counters().snapshot();
+            let spread = (14..=1514).filter(|l| l + NET_HDR > POST).count() as u64;
+            check!(c1.rx_merged - c0.rx_merged == spread, "{} frames came in several buffers, expected {spread}", c1.rx_merged - c0.rx_merged);
+            check!(c1.rx_errors == c0.rx_errors && c1.rx_frames - c0.rx_frames == 1501, "counted {} frames, {} errors", c1.rx_frames - c0.rx_frames, c1.rx_errors - c0.rx_errors);
+            Ok(())
+        })();
+        // Full buffers again, the ring cycled for the tests after this.
+        d.set_rx_buffer_length(0);
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(&w.iface, sink.clone());
+        let v = w.peer("rx-burst 300 60", 60_000)?;
+        check!(v.starts_with("sent 300") && sink.wait_frames(300, 30_000), "after the test: {v:?}, {} of 300 frames", sink.count.load(Ordering::Acquire));
+        r
     })
 }
 

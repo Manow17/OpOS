@@ -6,9 +6,11 @@
 //!   challenge ACKs, data in both directions with the flow-control window,
 //!   persist probes, delayed ACKs, Nagle, out-of-order data, closing
 //!   (simultaneous closes too) and TIME-WAIT, the retransmission timer of
-//!   RFC 6298, keep-alives.
-//! * [`cc`]: congestion control behind an interface (RFC 5681 here; CUBIC
-//!   and the rest come with piece 4).
+//!   RFC 6298, keep-alives; window scaling and timestamps (RFC 7323), SACK
+//!   (RFC 2018, 2883), RACK-TLP (RFC 8985), RFC 6675's recovery with PRR
+//!   (RFC 6937), path MTU discovery (RFC 1191) and buffer auto-tuning.
+//! * [`cc`]: congestion control behind an interface: CUBIC (RFC 9438) with
+//!   HyStart++ (RFC 9406), and RFC 5681's Reno.
 //!
 //! A connection does no I/O: calls carry the time, segments to send are
 //! collected in a [`Ctx`] and the stack (`stack.rs`) puts them in
@@ -54,10 +56,22 @@ pub struct Timing {
     pub keepalive_interval_us: u64,
     pub keepalive_probes: u32,
     /// Socket buffers (SO_RCVBUF and SO_SNDBUF; Windows's are measured by
-    /// piece 5). The receive window is the free part of the receive
-    /// buffer, at most 65,535 bytes until window scaling (piece 4).
+    /// piece 5): where they start. The receive window is the free part of
+    /// the receive buffer.
     pub rcvbuf: usize,
     pub sndbuf: usize,
+    /// How far auto-tuning may grow them (a program that sets a buffer
+    /// fixes it, as on Windows), and the growth allowed for all
+    /// connections together.
+    pub rcvbuf_max: usize,
+    pub sndbuf_max: usize,
+    pub autotune_total: u64,
+    /// The congestion controller.
+    pub congestion: Cc,
+    /// Tail-loss probes (RFC 8985 7; on in Windows 11), and the worst
+    /// delayed-ACK time they allow for (WCDelAckT).
+    pub tlp: bool,
+    pub tlp_delack_us: u64,
     /// The largest listen backlog (SOMAXCONN's 200, as Windows caps it).
     pub backlog_max: usize,
     /// Half-open connections in all; beyond this the oldest is dropped.
@@ -88,6 +102,14 @@ impl Default for Timing {
             keepalive_probes: 10,
             rcvbuf: 65_535,
             sndbuf: 65_536,
+            // Windows's "normal" auto-tuning: up to a window field of
+            // 65,535 at a shift of 8 (16 MiB less 256 bytes).
+            rcvbuf_max: 65_535 << 8,
+            sndbuf_max: 16 << 20,
+            autotune_total: 64 << 20,
+            congestion: Cc::Cubic,
+            tlp: true,
+            tlp_delack_us: 200_000,
             backlog_max: 200,
             half_open_max: 1024,
             ooo_ranges: 256,
@@ -96,6 +118,13 @@ impl Default for Timing {
             challenge_interval_us: 500_000,
         }
     }
+}
+
+/// The congestion controllers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cc {
+    Cubic,
+    Reno,
 }
 
 /// A segment to send.
@@ -158,6 +187,21 @@ pub struct Stats {
     /// Connections that ended by a timeout of retransmissions, SYNs or
     /// keep-alives.
     pub timed_out: u64,
+    /// Recoveries that SACK drove (of `fast_retransmits`).
+    pub sack_recoveries: u64,
+    /// Tail-loss probes sent, and those that repaired a loss.
+    pub tlp_probes: u64,
+    pub tlp_recoveries: u64,
+    /// D-SACK blocks received (something was sent needlessly).
+    pub dsacks_in: u64,
+    /// Segments dropped by PAWS, and for lacking timestamps.
+    pub paws_drops: u64,
+    pub no_timestamp: u64,
+    /// Path MTUs learned from ICMP, and those refused (RFC 5927's checks).
+    pub pmtu_updates: u64,
+    pub pmtu_refused: u64,
+    /// Receive buffers grown by auto-tuning.
+    pub rcvbuf_grown: u64,
 }
 
 /// What a connection's calls need besides itself.
@@ -167,6 +211,8 @@ pub struct Ctx<'a> {
     pub out: &'a mut Vec<Seg>,
     pub challenge: &'a mut Limiter,
     pub stats: &'a mut Stats,
+    /// Buffer growth charged by auto-tuning, for all connections.
+    pub tuned: &'a mut u64,
 }
 
 /// RFC 6528's initial sequence number: a clock ticking every 4 µs plus a

@@ -219,6 +219,8 @@ pub struct Counters {
     /// Interrupts taken (all of the device's vectors).
     pub interrupts: AtomicU64,
     pub link_changes: AtomicU64,
+    /// Frames that came spread over more than one receive buffer.
+    pub rx_merged: AtomicU64,
 }
 
 /// A copy of [`Counters`] at one moment.
@@ -234,6 +236,7 @@ pub struct Snapshot {
     pub tx_bad_completions: u64,
     pub interrupts: u64,
     pub link_changes: u64,
+    pub rx_merged: u64,
 }
 
 impl Counters {
@@ -250,6 +253,7 @@ impl Counters {
             tx_bad_completions: r(&self.tx_bad_completions),
             interrupts: r(&self.interrupts),
             link_changes: r(&self.link_changes),
+            rx_merged: r(&self.rx_merged),
         }
     }
 
@@ -304,6 +308,12 @@ pub trait Device: Send + Sync {
     /// Makes the device report `fault` (test hooks); false if the driver
     /// has no such hook.
     fn inject_fault(&self, fault: Fault) -> bool;
+    /// Makes the driver post receive buffers of `len` bytes from now on
+    /// (0: its own size), so frames must spread over several (a test
+    /// hook); false if the driver cannot.
+    fn set_rx_buffer_length(&self, _len: usize) -> bool {
+        false
+    }
 }
 
 /// Where an interface's received frames and link changes go.

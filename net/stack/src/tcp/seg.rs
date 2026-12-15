@@ -5,7 +5,8 @@
 //! The parser takes its input as hostile: the data offset must lie within
 //! the segment, options are walked within the header (a length under two
 //! or past the end drops the segment, as do known options of the wrong
-//! length), ports of zero are refused.
+//! length), ports of zero are refused. SACK blocks (RFC 2018) are read up
+//! to four, their length a multiple of eight plus two.
 
 use crate::addr::IpAddr;
 use crate::wire::{finish, pseudo_sum, sum};
@@ -57,14 +58,28 @@ pub fn within(lo: u32, x: u32, hi: u32) -> bool {
 
 // ---------------------------------------------------------- options ----
 
-/// The options of a segment. Only the MSS is acted on in piece 3; window
-/// scaling, SACK and timestamps are read (and ignored) until piece 4.
+/// SACK blocks a segment carries at most (RFC 2018: four fit in the
+/// option space, three beside timestamps).
+pub const MAX_SACK: usize = 4;
+
+/// The options of a segment: the MSS (RFC 9293 3.7.1), the window scale
+/// and timestamps (RFC 7323), SACK-permitted and SACK blocks (RFC 2018).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
     pub mss: Option<u16>,
     pub wscale: Option<u8>,
     pub sack_ok: bool,
+    /// (TSval, TSecr).
     pub timestamp: Option<(u32, u32)>,
+    /// SACK blocks: `sack[..sack_n]`, each (left edge, right edge).
+    pub sack: [(u32, u32); MAX_SACK],
+    pub sack_n: u8,
+}
+
+impl Options {
+    pub fn sack_blocks(&self) -> &[(u32, u32)] {
+        &self.sack[..usize::from(self.sack_n).min(MAX_SACK)]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,8 +176,15 @@ fn parse_options(o: &[u8]) -> Result<Options, SegError> {
                     OPT_WSCALE if len == 3 => opts.wscale = Some(body[0]),
                     OPT_SACK_OK if len == 2 => opts.sack_ok = true,
                     OPT_TIMESTAMP if len == 10 => opts.timestamp = Some((be32(body, 0), be32(body, 4))),
-                    OPT_MSS | OPT_WSCALE | OPT_SACK_OK | OPT_TIMESTAMP => return Err(SegError::BadOption),
-                    // SACK blocks (piece 4) and unknown kinds are skipped.
+                    OPT_SACK if len >= 10 && (len - 2) % 8 == 0 && (len - 2) / 8 <= MAX_SACK => {
+                        let n = (len - 2) / 8;
+                        for k in 0..n {
+                            opts.sack[k] = (be32(body, 8 * k), be32(body, 8 * k + 4));
+                        }
+                        opts.sack_n = n as u8;
+                    }
+                    OPT_MSS | OPT_WSCALE | OPT_SACK_OK | OPT_TIMESTAMP | OPT_SACK => return Err(SegError::BadOption),
+                    // Unknown kinds are skipped.
                     _ => {}
                 }
                 at += len;
@@ -176,6 +198,13 @@ impl<'a> Segment<'a> {
     /// Checks the header and the checksum of the TCP segment `p` that came
     /// from `src` to `dst`.
     pub fn parse(p: &'a [u8], src: IpAddr, dst: IpAddr) -> Result<Segment<'a>, SegError> {
+        Segment::parse_checked(p, src, dst, false)
+    }
+
+    /// [`parse`](Self::parse), without summing the segment again when
+    /// `verified` (the network device checked its checksum, or it came
+    /// over the loopback interface).
+    pub fn parse_checked(p: &'a [u8], src: IpAddr, dst: IpAddr, verified: bool) -> Result<Segment<'a>, SegError> {
         if p.len() < HEADER {
             return Err(SegError::TooShort);
         }
@@ -183,7 +212,7 @@ impl<'a> Segment<'a> {
         if off < HEADER || off > p.len() {
             return Err(SegError::Offset);
         }
-        if finish(sum(p, pseudo(src, dst, p.len()))) != 0 {
+        if !verified && finish(sum(p, pseudo(src, dst, p.len()))) != 0 {
             return Err(SegError::Checksum);
         }
         let (src_port, dst_port) = (be16(p, 0), be16(p, 2));
@@ -197,8 +226,10 @@ impl<'a> Segment<'a> {
 
 // ----------------------------------------------------------- output ----
 
-/// The header of a segment to send.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The header of a segment to send. Options are written in this order,
+/// each word-aligned with NOPs as Windows lays them out: MSS, window scale,
+/// SACK-permitted, timestamps, SACK blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Header {
     pub src_port: u16,
     pub dst_port: u16,
@@ -208,20 +239,81 @@ pub struct Header {
     pub window: u16,
     /// Sent on SYNs (RFC 9293 3.7.1).
     pub mss: Option<u16>,
+    /// Our shift (RFC 7323 2), on SYNs.
+    pub wscale: Option<u8>,
+    /// SACK-permitted (RFC 2018 2), on SYNs.
+    pub sack_ok: bool,
+    /// (TSval, TSecr) (RFC 7323 3).
+    pub ts: Option<(u32, u32)>,
+    /// SACK blocks: `sack[..sack_n]`.
+    pub sack: [(u32, u32); MAX_SACK],
+    pub sack_n: u8,
 }
 
 impl Header {
+    /// The length of the options (a multiple of four).
+    pub fn options_len(&self) -> usize {
+        let mut n = 0;
+        if self.mss.is_some() {
+            n += 4;
+        }
+        if self.wscale.is_some() {
+            n += 4;
+        }
+        // SACK-permitted and timestamps share a word's padding.
+        n += if self.ts.is_some() { 12 } else { 4 * usize::from(self.sack_ok) };
+        if self.sack_n > 0 {
+            n += 4 + 8 * usize::from(self.sack_n).min(MAX_SACK);
+        }
+        n
+    }
+
     pub fn len(&self) -> usize {
-        HEADER + if self.mss.is_some() { 4 } else { 0 }
+        HEADER + self.options_len()
     }
 
     pub fn is_empty(&self) -> bool {
         false
     }
 
-    /// Writes the header (with its checksum over `data`) into `out`, which
-    /// is `self.len()` bytes long.
-    pub fn write(&self, out: &mut [u8], src: IpAddr, dst: IpAddr, data: &[u8]) {
+    fn write_options(&self, o: &mut [u8]) {
+        let mut at = 0;
+        let mut put = |b: &[u8]| {
+            o[at..at + b.len()].copy_from_slice(b);
+            at += b.len();
+        };
+        if let Some(m) = self.mss {
+            let m = m.to_be_bytes();
+            put(&[OPT_MSS, 4, m[0], m[1]]);
+        }
+        if let Some(s) = self.wscale {
+            put(&[OPT_NOP, OPT_WSCALE, 3, s]);
+        }
+        match (self.sack_ok, self.ts) {
+            (true, Some(_)) => put(&[OPT_SACK_OK, 2]),
+            (true, None) => put(&[OPT_NOP, OPT_NOP, OPT_SACK_OK, 2]),
+            (false, Some(_)) => put(&[OPT_NOP, OPT_NOP]),
+            (false, None) => {}
+        }
+        if let Some((v, e)) = self.ts {
+            put(&[OPT_TIMESTAMP, 10]);
+            put(&v.to_be_bytes());
+            put(&e.to_be_bytes());
+        }
+        let n = usize::from(self.sack_n).min(MAX_SACK);
+        if n > 0 {
+            put(&[OPT_NOP, OPT_NOP, OPT_SACK, (2 + 8 * n) as u8]);
+            for &(l, r) in &self.sack[..n] {
+                put(&l.to_be_bytes());
+                put(&r.to_be_bytes());
+            }
+        }
+    }
+
+    /// Writes the header into `out`, which is `self.len()` bytes long,
+    /// with its checksum over `data` (`csum`), or with the sum of the
+    /// pseudo-header alone for a device to finish (`!csum`).
+    pub fn write_with(&self, out: &mut [u8], src: IpAddr, dst: IpAddr, data: &[u8], csum: bool) {
         let hl = self.len();
         out[0..2].copy_from_slice(&self.src_port.to_be_bytes());
         out[2..4].copy_from_slice(&self.dst_port.to_be_bytes());
@@ -231,13 +323,15 @@ impl Header {
         out[13] = self.flags;
         out[14..16].copy_from_slice(&self.window.to_be_bytes());
         out[16..20].fill(0);
-        if let Some(m) = self.mss {
-            out[20] = OPT_MSS;
-            out[21] = 4;
-            out[22..24].copy_from_slice(&m.to_be_bytes());
-        }
-        let c = finish(sum(data, sum(&out[..hl], pseudo(src, dst, hl + data.len()))));
+        self.write_options(&mut out[HEADER..hl]);
+        let p = pseudo(src, dst, hl + data.len());
+        let c = if csum { finish(sum(data, sum(&out[..hl], p))) } else { !finish(p) };
         out[16..18].copy_from_slice(&c.to_be_bytes());
+    }
+
+    /// Writes the header with its checksum over `data`.
+    pub fn write(&self, out: &mut [u8], src: IpAddr, dst: IpAddr, data: &[u8]) {
+        self.write_with(out, src, dst, data, true);
     }
 }
 
@@ -267,7 +361,7 @@ mod tests {
 
     #[test]
     fn header_round_trip() {
-        let h = Header { src_port: 80, dst_port: 49152, seq: 0x1234_5678, ack: 0x9ABC_DEF0, flags: SYN | ACK, window: 65535, mss: Some(1460) };
+        let h = Header { src_port: 80, dst_port: 49152, seq: 0x1234_5678, ack: 0x9ABC_DEF0, flags: SYN | ACK, window: 65535, mss: Some(1460), ..Header::default() };
         let b = seg(&h, b"hi");
         let s = Segment::parse(&b, S, D).unwrap();
         assert_eq!((s.src_port, s.dst_port, s.seq, s.ack, s.flags, s.window, s.opts.mss, s.data), (80, 49152, 0x1234_5678, 0x9ABC_DEF0, SYN | ACK, 65535, Some(1460), &b"hi"[..]));
@@ -280,7 +374,7 @@ mod tests {
     }
 
     fn with_options(o: &[u8]) -> Result<Options, SegError> {
-        let h = Header { src_port: 1, dst_port: 2, seq: 0, ack: 0, flags: ACK, window: 0, mss: None };
+        let h = Header { src_port: 1, dst_port: 2, seq: 0, ack: 0, flags: ACK, window: 0, ..Header::default() };
         let mut b = seg(&h, &[]);
         let pad = (4 - o.len() % 4) % 4;
         b.extend_from_slice(o);
@@ -296,17 +390,52 @@ mod tests {
     #[test]
     fn options_are_walked_within_the_header() {
         let o = with_options(&[1, 1, 2, 4, 0x05, 0xB4, 3, 3, 7, 4, 2, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2]).unwrap();
-        assert_eq!(o, Options { mss: Some(1460), wscale: Some(7), sack_ok: true, timestamp: Some((1, 2)) });
+        assert_eq!(o, Options { mss: Some(1460), wscale: Some(7), sack_ok: true, timestamp: Some((1, 2)), ..Options::default() });
         // Unknown kinds are skipped; an end stops the walk.
         assert_eq!(with_options(&[30, 3, 9, 0, 2, 0]).unwrap(), Options::default());
-        for bad in [&[2u8, 0][..], &[2, 1], &[2, 9, 0, 0], &[2, 3, 1], &[3, 4, 1, 1], &[4, 3, 0], &[8, 9, 0, 0, 0, 0, 0, 0, 0], &[30]] {
+        // SACK blocks: one to four, eight bytes each.
+        let o = with_options(&[1, 1, 5, 18, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0, 40]).unwrap();
+        assert_eq!(o.sack_blocks(), &[(10, 20), (30, 40)]);
+        for bad in [&[2u8, 0][..], &[2, 1], &[2, 9, 0, 0], &[2, 3, 1], &[3, 4, 1, 1], &[4, 3, 0], &[8, 9, 0, 0, 0, 0, 0, 0, 0], &[30], &[5, 2], &[5, 9, 0, 0, 0, 0, 0, 0, 0], &[5, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0]] {
             assert_eq!(with_options(bad).err(), Some(SegError::BadOption), "{bad:?}");
         }
     }
 
     #[test]
+    fn options_are_written_word_aligned_as_windows_lays_them_out() {
+        // A SYN: MSS, NOP, window scale, NOP, NOP, SACK-permitted.
+        let syn = Header { src_port: 1, dst_port: 2, flags: SYN, mss: Some(1460), wscale: Some(8), sack_ok: true, ..Header::default() };
+        let b = seg(&syn, &[]);
+        assert_eq!(&b[20..], &[2, 4, 5, 0xB4, 1, 3, 3, 8, 1, 1, 4, 2]);
+        // A SYN-ACK answering timestamps: SACK-permitted beside them.
+        let sa = Header { flags: SYN | ACK, ts: Some((7, 9)), ..syn };
+        let b = seg(&sa, &[]);
+        assert_eq!(&b[20..], &[2, 4, 5, 0xB4, 1, 3, 3, 8, 4, 2, 8, 10, 0, 0, 0, 7, 0, 0, 0, 9]);
+        let o = Segment::parse(&b, S, D).unwrap().opts;
+        assert_eq!((o.mss, o.wscale, o.sack_ok, o.timestamp), (Some(1460), Some(8), true, Some((7, 9))));
+        // Timestamps and three SACK blocks fill the forty bytes.
+        let mut a = Header { src_port: 1, dst_port: 2, flags: ACK, ts: Some((1, 2)), sack_n: 3, ..Header::default() };
+        a.sack[..3].copy_from_slice(&[(10, 20), (30, 40), (50, 60)]);
+        assert_eq!(a.len(), MAX_HEADER);
+        let b = seg(&a, b"x");
+        let s = Segment::parse(&b, S, D).unwrap();
+        assert_eq!((s.opts.timestamp, s.opts.sack_blocks(), s.data), (Some((1, 2)), &[(10, 20), (30, 40), (50, 60)][..], &b"x"[..]));
+        // The pseudo-header's sum alone, for a device to finish.
+        let mut part = vec![0u8; a.len() + 1];
+        let (hd, body) = part.split_at_mut(a.len());
+        body[0] = b'x';
+        a.write_with(hd, S, D, body, false);
+        let field = u16::from_be_bytes([part[16], part[17]]);
+        assert_eq!(field, !finish(pseudo(S, D, part.len())));
+        part[16] = 0;
+        part[17] = 0;
+        let c = finish(sum(&part, pseudo(S, D, part.len())));
+        assert_eq!(&b[16..18], &c.to_be_bytes());
+    }
+
+    #[test]
     fn malformed_headers() {
-        let h = Header { src_port: 80, dst_port: 81, seq: 1, ack: 2, flags: ACK, window: 3, mss: None };
+        let h = Header { src_port: 80, dst_port: 81, seq: 1, ack: 2, flags: ACK, window: 3, ..Header::default() };
         let b = seg(&h, b"data");
         assert_eq!(Segment::parse(&b[..19], S, D).err(), Some(SegError::TooShort));
         let mut off = b.clone();
@@ -316,5 +445,10 @@ mod tests {
         assert_eq!(Segment::parse(&off[..24], S, D).err(), Some(SegError::Offset));
         let zero = seg(&Header { src_port: 0, ..h }, &[]);
         assert_eq!(Segment::parse(&zero, S, D).err(), Some(SegError::Port));
+        // A checksum the device verified is not summed again.
+        let mut bad = b.clone();
+        bad[21] ^= 1;
+        assert_eq!(Segment::parse(&bad, S, D).err(), Some(SegError::Checksum));
+        assert!(Segment::parse_checked(&bad, S, D, true).is_ok());
     }
 }

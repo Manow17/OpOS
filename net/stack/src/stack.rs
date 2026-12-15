@@ -28,6 +28,27 @@ pub trait Driver {
     /// with index `iface`; `fill` writes it. False if it was not sent (the
     /// ring is full, the link is down).
     fn transmit(&mut self, iface: u32, len: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool;
+
+    /// [`transmit`](Self::transmit) of a frame whose TCP or UDP checksum is
+    /// left to finish: the ones'-complement sum of the frame from byte
+    /// `start` to its end, written at `start + offset`, where the frame
+    /// holds the pseudo-header's sum beforehand (what checksum offload in
+    /// Intel's and virtio's devices does). The default finishes it here.
+    fn transmit_l4(&mut self, iface: u32, len: usize, start: usize, offset: usize, fill: &mut dyn FnMut(&mut [u8])) -> bool {
+        self.transmit(iface, len, &mut |b| {
+            fill(b);
+            finish_l4(b, start, offset);
+        })
+    }
+}
+
+/// Finishes a checksum left to the device (see [`Driver::transmit_l4`]) in
+/// software.
+pub fn finish_l4(frame: &mut [u8], start: usize, offset: usize) {
+    if start + offset + 2 <= frame.len() {
+        let c = wire::finish(wire::sum(&frame[start..], 0));
+        frame[start + offset..start + offset + 2].copy_from_slice(&c.to_be_bytes());
+    }
 }
 
 /// The loopback interface's index, as on Windows.
@@ -77,6 +98,13 @@ pub struct Timing {
     pub max_sockets: usize,
     /// Loopback datagrams handled per poll.
     pub loopback_budget: usize,
+    /// Path MTUs learned from ICMP (RFC 1191): the smallest taken (RFC
+    /// 5927's caution; below it the message is ignored), how long one is
+    /// kept before the interface's MTU is tried again, and how many
+    /// destinations are remembered.
+    pub pmtu_min: u32,
+    pub pmtu_age_us: u64,
+    pub pmtu_entries: usize,
     pub dhcp: dhcp::Timing,
     pub tcp: tcp::Timing,
 }
@@ -98,6 +126,9 @@ impl Default for Timing {
             udp_rcvbuf: 65_536,
             max_sockets: 1024,
             loopback_budget: 64,
+            pmtu_min: 576,
+            pmtu_age_us: 600_000_000,
+            pmtu_entries: 256,
             dhcp: dhcp::Timing::default(),
             tcp: tcp::Timing::default(),
         }
@@ -306,6 +337,9 @@ pub struct Route {
 pub struct Held {
     head: IpHeader,
     payload: Vec<u8>,
+    /// The offset of a TCP checksum left to finish (see
+    /// [`Driver::transmit_l4`]).
+    l4: Option<usize>,
 }
 
 /// An ICMP error rate limiter.
@@ -475,6 +509,8 @@ struct TcpSock {
     keepalive: bool,
     rcvbuf: usize,
     sndbuf: usize,
+    /// SO_RCVBUF or SO_SNDBUF was set: the buffers do not grow.
+    fixed: bool,
     /// Closed by [`Stack::close`], which has no driver to send with: the
     /// next poll does it.
     close_pending: bool,
@@ -518,8 +554,19 @@ pub struct TcpInfo {
     pub accept_queue: usize,
     pub mss: u32,
     pub cwnd: u32,
+    pub ssthresh: u32,
+    /// The controller's name and where it is (slow start, recovery...).
+    pub congestion: &'static str,
+    pub phase: &'static str,
     pub snd_wnd: u32,
     pub rcv_wnd: u32,
+    /// The buffers' sizes now (auto-tuning grows them).
+    pub rcvbuf: usize,
+    pub sndbuf: usize,
+    /// Window shifts (ours, theirs), SACK and timestamps, as agreed.
+    pub wscale: Option<(u8, u8)>,
+    pub sack: bool,
+    pub timestamps: bool,
     pub srtt_us: Option<u64>,
     pub rto_us: u64,
     pub retransmitted: u64,
@@ -587,6 +634,10 @@ pub struct Stack {
     /// Half-open connections of listeners, oldest first (stale entries
     /// are skipped).
     half_open: VecDeque<SocketId>,
+    /// Buffer growth auto-tuning has given connections (bytes).
+    tcp_tuned: u64,
+    /// Path MTUs by destination: (MTU, when learned).
+    pmtu: BTreeMap<Ipv4, (u32, u64)>,
     pub stats: Stats,
 }
 
@@ -616,6 +667,8 @@ impl Stack {
             challenge: tcp::Limiter::new(timing.tcp.challenge_burst),
             tcp_conns: BTreeMap::new(),
             tcp_listeners: BTreeMap::new(),
+            tcp_tuned: 0,
+            pmtu: BTreeMap::new(),
             half_open: VecDeque::new(),
             stats: Stats::default(),
         };
@@ -884,7 +937,9 @@ impl Stack {
             let Some(p) = self.loopback.pop_front() else { break };
             self.loopback_bytes -= p.len();
             self.stats.loopback_packets += 1;
-            self.ip_input(now, drv, 0, &p, false);
+            // Loopback's TCP checksums are never computed (nothing but
+            // this stack sees them), so they are not checked either.
+            self.ip_input(now, drv, 0, &p, false, true);
         }
     }
 
@@ -1012,7 +1067,7 @@ impl Stack {
                     let len = hdr.len() + msg.len();
                     if to.is_broadcast() {
                         let head = IpHeader::new(from, to, wire::PROTO_UDP, self.timing.ttl, len);
-                        self.emit(now, drv, i, BROADCAST_MAC, head, &fill);
+                        self.emit(now, drv, i, BROADCAST_MAC, head, &fill, None);
                     } else {
                         let _ = self.send(now, drv, Some(from), to, wire::PROTO_UDP, false, len, &fill);
                     }
@@ -1162,7 +1217,7 @@ impl Stack {
             self.timers.arm(Kind::Arp(index), t);
         }
         for h in held {
-            self.emit(now, drv, i, a.sha, h.head, &|off, buf| copy_parts(&[&h.payload], off, buf));
+            self.emit(now, drv, i, a.sha, h.head, &|off, buf| copy_parts(&[&h.payload], off, buf), h.l4);
         }
         if for_us && a.op == wire::ARP_REQUEST {
             let mac = self.ifaces[i].mac;
@@ -1185,6 +1240,12 @@ impl Stack {
 
     /// A frame received on the Ethernet interface `index`.
     pub fn receive(&mut self, now: u64, drv: &mut dyn Driver, index: u32, frame: &[u8]) {
+        self.receive_checked(now, drv, index, frame, false);
+    }
+
+    /// [`receive`](Self::receive) of a frame whose TCP or UDP checksum the
+    /// device has verified (`l4_ok`), so TCP does not sum it again.
+    pub fn receive_checked(&mut self, now: u64, drv: &mut dyn Driver, index: u32, frame: &[u8], l4_ok: bool) {
         self.stats.frames_in += 1;
         let Some(i) = self.ifi(index).filter(|&i| self.ifaces[i].kind == IfKind::Ethernet && self.ifaces[i].up) else {
             return self.dropped(Drop::LinkDown);
@@ -1200,12 +1261,12 @@ impl Stack {
         }
         match e.ethertype {
             wire::ETHERTYPE_ARP => self.arp_input(now, drv, i, e.payload),
-            wire::ETHERTYPE_IPV4 => self.ip_input(now, drv, i, e.payload, link_broadcast),
+            wire::ETHERTYPE_IPV4 => self.ip_input(now, drv, i, e.payload, link_broadcast, l4_ok),
             _ => self.dropped(Drop::EtherUnknownType),
         }
     }
 
-    fn ip_input(&mut self, now: u64, drv: &mut dyn Driver, i: usize, packet: &[u8], link_broadcast: bool) {
+    fn ip_input(&mut self, now: u64, drv: &mut dyn Driver, i: usize, packet: &[u8], link_broadcast: bool, l4_ok: bool) {
         self.stats.ip_in += 1;
         let (h, payload) = match IpHeader::parse(packet) {
             Ok(x) => x,
@@ -1260,7 +1321,7 @@ impl Stack {
                     hh.header_len = IP_HEADER;
                     hh.total_len = IP_HEADER + data.len();
                     hh.write(&mut hb);
-                    self.deliver(now, drv, i, &hh, &hb, &data, link_broadcast, scope);
+                    self.deliver(now, drv, i, &hh, &hb, &data, link_broadcast, scope, false);
                 }
                 Outcome::Dropped(why) => self.dropped(match why {
                     frag::Why::Overlap => Drop::ReassemblyOverlap,
@@ -1274,14 +1335,14 @@ impl Stack {
             }
             return;
         }
-        self.deliver(now, drv, i, &h, header, payload, link_broadcast, scope);
+        self.deliver(now, drv, i, &h, header, payload, link_broadcast, scope, l4_ok);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn deliver(&mut self, now: u64, drv: &mut dyn Driver, i: usize, h: &IpHeader, header: &[u8], payload: &[u8], link_broadcast: bool, scope: Scope) {
+    fn deliver(&mut self, now: u64, drv: &mut dyn Driver, i: usize, h: &IpHeader, header: &[u8], payload: &[u8], link_broadcast: bool, scope: Scope, l4_ok: bool) {
         match h.protocol {
             wire::PROTO_UDP => self.udp_input(now, drv, i, h, header, payload, link_broadcast, scope),
-            tseg::PROTO_TCP => self.tcp_input(now, drv, h, payload, scope),
+            tseg::PROTO_TCP => self.tcp_input(now, drv, h, payload, scope, l4_ok),
             wire::PROTO_ICMP if scope != Scope::DhcpOnly => self.icmp_input(now, drv, i, h, payload, scope),
             _ if scope == Scope::Local => {
                 self.dropped(Drop::IpUnknownProtocol);
@@ -1322,7 +1383,7 @@ impl Stack {
                 }
             }
             wire::ICMP_UNREACHABLE | wire::ICMP_TIME_EXCEEDED | wire::ICMP_PARAMETER_PROBLEM => {
-                if !self.icmp_error_input(now, drv, h.src, m.kind, m.code, m.data) {
+                if !self.icmp_error_input(now, drv, h.src, m.kind, m.code, m.rest, m.data) {
                     self.dropped(Drop::IcmpUnmatched);
                 }
             }
@@ -1336,7 +1397,8 @@ impl Stack {
     /// An ICMP error that quotes one of our datagrams: passed to the
     /// socket it came from (RFC 1122 3.2.2; RFC 5927's check that the
     /// quote matches a socket and came from our address).
-    fn icmp_error_input(&mut self, now: u64, drv: &mut dyn Driver, from: Ipv4, kind: u8, code: u8, quote: &[u8]) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn icmp_error_input(&mut self, now: u64, drv: &mut dyn Driver, from: Ipv4, kind: u8, code: u8, rest: [u8; 4], quote: &[u8]) -> bool {
         // The quoted header need not be whole or checksummed right (a
         // router may have changed it); its length and addresses must hold.
         let Some(&first) = quote.first() else { return false };
@@ -1372,9 +1434,14 @@ impl Stack {
                 let seq = u32::from_be_bytes([t[4], t[5], t[6], t[7]]);
                 let key = (SockAddr::v4(src, sport), SockAddr::v4(dst, dport));
                 let Some(&slot) = self.tcp_conns.get(&key) else { return false };
+                if kind == wire::ICMP_UNREACHABLE && code == wire::UNREACH_FRAG_NEEDED {
+                    let total = usize::from(u16::from_be_bytes([quote[2], quote[3]]));
+                    let df = quote[6] & 0x40 != 0;
+                    let mtu = u32::from(u16::from_be_bytes([rest[2], rest[3]]));
+                    return self.pmtu_input(now, drv, slot as usize, dst, seq, mtu, total, df);
+                }
                 // Protocol and port unreachable are hard errors (RFC 1122
-                // 4.2.3.9); fragmentation needed waits for path MTU
-                // discovery (piece 4).
+                // 4.2.3.9).
                 let hard = kind == wire::ICMP_UNREACHABLE && (code == wire::UNREACH_PROTOCOL || code == wire::UNREACH_PORT);
                 let err = Error::Unreachable { from, kind, code };
                 self.with_conn(now, drv, slot as usize, |c, _| c.icmp_error(seq, err, hard)).unwrap_or(false)
@@ -1559,6 +1626,15 @@ impl Stack {
     /// `dst`, routed.
     #[allow(clippy::too_many_arguments)]
     fn send(&mut self, now: u64, drv: &mut dyn Driver, from: Option<Ipv4>, dst: Ipv4, proto: u8, df: bool, len: usize, fill: Fill) -> Result<(), Error> {
+        self.send_l4(now, drv, from, dst, proto, df, len, fill, None)
+    }
+
+    /// [`send`](Self::send) of a payload whose TCP checksum, at offset
+    /// `l4` in it, holds only the pseudo-header's sum: the device (or
+    /// [`Driver::transmit_l4`]'s default) finishes it; on loopback it is
+    /// never needed.
+    #[allow(clippy::too_many_arguments)]
+    fn send_l4(&mut self, now: u64, drv: &mut dyn Driver, from: Option<Ipv4>, dst: Ipv4, proto: u8, df: bool, len: usize, fill: Fill, l4: Option<usize>) -> Result<(), Error> {
         let (i, hop, src) = match self.route(dst, from) {
             Ok(r) => r,
             Err(e) => {
@@ -1568,11 +1644,12 @@ impl Stack {
         };
         let mut head = IpHeader::new(src, dst, proto, self.timing.ttl, len);
         head.df = df;
-        self.send_on(now, drv, i, hop, head, fill)
+        self.send_on(now, drv, i, hop, head, fill, l4)
     }
 
     /// Sends on interface `i` towards `hop`, resolving its MAC.
-    fn send_on(&mut self, now: u64, drv: &mut dyn Driver, i: usize, hop: Ipv4, mut head: IpHeader, fill: Fill) -> Result<(), Error> {
+    #[allow(clippy::too_many_arguments)]
+    fn send_on(&mut self, now: u64, drv: &mut dyn Driver, i: usize, hop: Ipv4, mut head: IpHeader, fill: Fill, l4: Option<usize>) -> Result<(), Error> {
         if IP_HEADER + (head.total_len - IP_HEADER) > wire::MAX_DATAGRAM {
             return Err(Error::MessageSize);
         }
@@ -1598,21 +1675,21 @@ impl Stack {
         }
         let f = &self.ifaces[i];
         if hop.is_broadcast() || f.is_subnet_broadcast(hop) {
-            self.emit(now, drv, i, BROADCAST_MAC, head, fill);
+            self.emit(now, drv, i, BROADCAST_MAC, head, fill, l4);
             return Ok(());
         }
         let retry = now + self.timing.arp_retry_us;
         let index = f.index;
         match self.ifaces[i].arp.resolve(now, hop, retry) {
-            Resolve::Known(mac) => self.emit(now, drv, i, mac, head, fill),
+            Resolve::Known(mac) => self.emit(now, drv, i, mac, head, fill, l4),
             Resolve::KnownProbe(mac) => {
-                self.emit(now, drv, i, mac, head, fill);
+                self.emit(now, drv, i, mac, head, fill, l4);
                 self.send_arp_request(drv, i, hop, Some(mac));
                 self.timers.arm(Kind::Arp(index), retry);
             }
             r @ (Resolve::Pending | Resolve::Start) => {
                 let start = matches!(r, Resolve::Start);
-                let held = Held { head, payload: materialize(payload_len, fill) };
+                let held = Held { head, payload: materialize(payload_len, fill), l4 };
                 if self.ifaces[i].arp.hold(hop, held).is_some() {
                     self.dropped(Drop::ArpHoldFull);
                 }
@@ -1627,10 +1704,29 @@ impl Stack {
 
     /// Puts a datagram on the wire to `mac`, in fragments if it is longer
     /// than the MTU.
-    fn emit(&mut self, _now: u64, drv: &mut dyn Driver, i: usize, mac: Mac, head: IpHeader, fill: Fill) {
+    #[allow(clippy::too_many_arguments)]
+    fn emit(&mut self, _now: u64, drv: &mut dyn Driver, i: usize, mac: Mac, head: IpHeader, fill: Fill, l4: Option<usize>) {
         let f = &self.ifaces[i];
         let (index, src_mac, mtu) = (f.index, f.mac, f.mtu);
         let payload_len = head.total_len - IP_HEADER;
+        if let Some(off) = l4 {
+            // A checksum for the device to finish: never in fragments.
+            if head.total_len > mtu {
+                self.stats.drops[Drop::TooBigDf as usize] += 1;
+                return;
+            }
+            let ok = drv.transmit_l4(index, ETHER_HEADER + head.total_len, ETHER_HEADER + IP_HEADER, off, &mut |b| {
+                wire::write_ether(b, mac, src_mac, wire::ETHERTYPE_IPV4);
+                head.write(&mut b[ETHER_HEADER..]);
+                fill(0, &mut b[ETHER_HEADER + IP_HEADER..ETHER_HEADER + IP_HEADER + payload_len]);
+            });
+            if ok {
+                self.stats.frames_out += 1;
+            } else {
+                self.stats.drops[Drop::TxRefused as usize] += 1;
+            }
+            return;
+        }
         let mut send = |h: IpHeader, off: usize, n: usize| -> bool {
             drv.transmit(index, ETHER_HEADER + IP_HEADER + n, &mut |b| {
                 wire::write_ether(b, mac, src_mac, wire::ETHERTYPE_IPV4);
@@ -1820,7 +1916,7 @@ impl Stack {
         let len = hdr.len() + data.len();
         let head = IpHeader::new(src, dst, wire::PROTO_UDP, self.timing.ttl, len);
         self.stats.udp_out += 1;
-        self.send_on(now, drv, i, hop, head, &|off, buf| copy_parts(&parts, off, buf))?;
+        self.send_on(now, drv, i, hop, head, &|off, buf| copy_parts(&parts, off, buf), None)?;
         Ok(data.len())
     }
 
@@ -1920,6 +2016,8 @@ struct TcpOpts {
     keepalive: bool,
     rcvbuf: usize,
     sndbuf: usize,
+    /// The program set the buffers: no auto-tuning.
+    fixed: bool,
 }
 
 impl Stack {
@@ -1984,7 +2082,7 @@ impl Stack {
             self.reclaim_time_wait();
         }
         let t = self.timing.tcp;
-        self.new_socket(Sock::Tcp(Box::new(TcpSock { local: None, kind: TcpKind::Fresh, nodelay: false, keepalive: false, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, close_pending: false })))
+        self.new_socket(Sock::Tcp(Box::new(TcpSock { local: None, kind: TcpKind::Fresh, nodelay: false, keepalive: false, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, fixed: false, close_pending: false })))
     }
 
     /// Binds to an address of ours (or 0.0.0.0) and a port (0: one from
@@ -2045,7 +2143,71 @@ impl Stack {
     }
 
     fn tcp_opts(t: &TcpSock) -> TcpOpts {
-        TcpOpts { nodelay: t.nodelay, keepalive: t.keepalive, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf }
+        TcpOpts { nodelay: t.nodelay, keepalive: t.keepalive, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, fixed: t.fixed }
+    }
+
+    /// The timing a new connection gets: the socket's buffers, fixed when
+    /// the program set them.
+    fn conn_timing(&self, opts: &TcpOpts) -> tcp::Timing {
+        let mut tt = self.timing.tcp;
+        tt.rcvbuf = opts.rcvbuf;
+        tt.sndbuf = opts.sndbuf;
+        if opts.fixed {
+            tt.rcvbuf_max = opts.rcvbuf;
+            tt.sndbuf_max = opts.sndbuf;
+        }
+        tt
+    }
+
+    /// The path MTU known for `dst`, if one was learned and has not aged.
+    fn path_mtu_for(&mut self, now: u64, dst: Ipv4) -> Option<u32> {
+        let age = self.timing.pmtu_age_us;
+        match self.pmtu.get(&dst) {
+            Some(&(m, at)) if now.saturating_sub(at) < age => Some(m),
+            Some(_) => {
+                self.pmtu.remove(&dst);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// ICMP "fragmentation needed" quoting one of our TCP segments (RFC
+    /// 1191, with RFC 5927's checks: the quote names a connection and a
+    /// sequence number in flight, was sent with DF, and the MTU is smaller
+    /// than the datagram and not below the minimum). The MTU is kept for
+    /// the destination and every connection to it shrinks its segments.
+    #[allow(clippy::too_many_arguments)]
+    fn pmtu_input(&mut self, now: u64, drv: &mut dyn Driver, slot: usize, dst: Ipv4, seq: u32, mtu: u32, total: usize, df: bool) -> bool {
+        let in_flight = matches!(self.sockets.get(slot).and_then(|s| s.sock.as_ref()), Some(Sock::Tcp(t)) if matches!(&t.kind, TcpKind::Conn { conn, .. } if conn.in_flight(seq)));
+        if !in_flight {
+            return false;
+        }
+        // An MTU of zero comes from routers older than RFC 1191: the next
+        // plateau below the datagram (its section 7).
+        let mtu = if mtu == 0 {
+            const PLATEAUS: [u32; 10] = [32_000, 17_914, 8166, 4352, 2002, 1492, 1006, 508, 296, 68];
+            PLATEAUS.iter().copied().find(|&p| (p as usize) < total).unwrap_or(68)
+        } else {
+            mtu
+        };
+        if !df || mtu < self.timing.pmtu_min || mtu as usize >= total {
+            self.stats.tcp.pmtu_refused += 1;
+            return true;
+        }
+        if self.pmtu.len() >= self.timing.pmtu_entries && !self.pmtu.contains_key(&dst) {
+            // Full: the oldest goes.
+            if let Some(old) = self.pmtu.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
+                self.pmtu.remove(&old);
+            }
+        }
+        self.pmtu.insert(dst, (mtu, now));
+        self.stats.tcp.pmtu_updates += 1;
+        let slots: Vec<usize> = self.tcp_conns.iter().filter(|((_, r), _)| r.addr == IpAddr::V4(dst)).map(|(_, &k)| k as usize).collect();
+        for k in slots {
+            self.with_conn(now, drv, k, |c, ctx| c.path_mtu(mtu, ctx));
+        }
+        true
     }
 
     /// Starts an active open (the SYN goes now); the connection is
@@ -2080,13 +2242,16 @@ impl Stack {
         }
         let mss = (self.ifaces[i].mtu - IP_HEADER - tseg::HEADER).min(65_535) as u16;
         let iss = tcp::isn(&self.tcp_secret, local, remote, now);
-        let mut tt = self.timing.tcp;
-        tt.rcvbuf = opts.rcvbuf;
-        tt.sndbuf = opts.sndbuf;
+        let tt = self.conn_timing(&opts);
+        let pmtu = self.path_mtu_for(now, dst);
         let mut out = Vec::new();
         let mut conn = {
-            let mut ctx = tcp::Ctx { now, t: &tt, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp };
-            Conn::connect(local, remote, iss, mss, &mut ctx)
+            let mut ctx = tcp::Ctx { now, t: &tt, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp, tuned: &mut self.tcp_tuned };
+            let mut c = Conn::connect(local, remote, iss, mss, &mut ctx);
+            if let Some(m) = pmtu {
+                c.path_mtu(m, &mut ctx);
+            }
+            c
         };
         conn.nodelay = opts.nodelay;
         conn.keepalive = opts.keepalive;
@@ -2106,7 +2271,7 @@ impl Stack {
         let r = {
             let Some(Some(Sock::Tcp(t))) = self.sockets.get_mut(slot).map(|s| &mut s.sock) else { return None };
             let TcpKind::Conn { conn, .. } = &mut t.kind else { return None };
-            let mut ctx = tcp::Ctx { now, t: &self.timing.tcp, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp };
+            let mut ctx = tcp::Ctx { now, t: &self.timing.tcp, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp, tuned: &mut self.tcp_tuned };
             f(conn, &mut ctx)
         };
         self.tcp_flush(now, drv, out);
@@ -2180,6 +2345,7 @@ impl Stack {
                     if self.tcp_conns.get(&key) == Some(&(slot as u32)) {
                         self.tcp_conns.remove(&key);
                     }
+                    self.tcp_tuned = self.tcp_tuned.saturating_sub(conn.tuned);
                 }
                 TcpKind::Listen(_) => {
                     if let Some(l) = t.local {
@@ -2196,15 +2362,16 @@ impl Stack {
         self.timers.cancel(Kind::Tcp(slot as u32));
     }
 
-    /// Puts segments in datagrams.
+    /// Puts segments in datagrams, with DF set (path MTU discovery, RFC
+    /// 1191) and the checksum left for the device to finish.
     fn tcp_flush(&mut self, now: u64, drv: &mut dyn Driver, segs: Vec<tcp::Seg>) {
         for s in segs {
             let (IpAddr::V4(src), IpAddr::V4(dst)) = (s.src.addr, s.dst.addr) else { continue };
             let hl = s.head.len();
             let mut hdr = [0u8; tseg::MAX_HEADER];
-            s.head.write(&mut hdr[..hl], s.src.addr, s.dst.addr, &s.data);
+            s.head.write_with(&mut hdr[..hl], s.src.addr, s.dst.addr, &s.data, false);
             let parts: [&[u8]; 2] = [&hdr[..hl], &s.data];
-            let _ = self.send(now, drv, Some(src), dst, tseg::PROTO_TCP, false, hl + s.data.len(), &|off, buf| copy_parts(&parts, off, buf));
+            let _ = self.send_l4(now, drv, Some(src), dst, tseg::PROTO_TCP, true, hl + s.data.len(), &|off, buf| copy_parts(&parts, off, buf), Some(16));
         }
     }
 
@@ -2223,18 +2390,18 @@ impl Stack {
             return;
         }
         let (seq, ack, flags) = if s.has(tseg::ACK) { (s.ack, 0, tseg::RST) } else { (0, s.seq.wrapping_add(s.len()), tseg::RST | tseg::ACK) };
-        let head = tseg::Header { src_port: local.port, dst_port: remote.port, seq, ack, flags, window: 0, mss: None };
+        let head = tseg::Header { src_port: local.port, dst_port: remote.port, seq, ack, flags, window: 0, ..tseg::Header::default() };
         self.stats.tcp.resets_out += 1;
         self.stats.tcp.segs_out += 1;
         self.tcp_flush(now, drv, alloc::vec![tcp::Seg { src: local, dst: remote, head, data: Vec::new() }]);
     }
 
-    fn tcp_input(&mut self, now: u64, drv: &mut dyn Driver, h: &IpHeader, payload: &[u8], scope: Scope) {
+    fn tcp_input(&mut self, now: u64, drv: &mut dyn Driver, h: &IpHeader, payload: &[u8], scope: Scope, l4_ok: bool) {
         if scope != Scope::Local {
             return self.dropped(Drop::TcpBroadcast);
         }
         let (src, dst) = (IpAddr::V4(h.src), IpAddr::V4(h.dst));
-        let s = match Segment::parse(payload, src, dst) {
+        let s = match Segment::parse_checked(payload, src, dst, l4_ok) {
             Ok(s) => s,
             Err(e) => {
                 return self.dropped(match e {
@@ -2301,17 +2468,20 @@ impl Stack {
         let Ok((i, _, _)) = self.route(theirs, Some(ours)) else { return self.dropped(Drop::NoRoute) };
         let mss = (self.ifaces[i].mtu - IP_HEADER - tseg::HEADER).min(65_535) as u16;
         let iss = tcp::isn(&self.tcp_secret, local, remote, now);
-        let mut tt = self.timing.tcp;
-        tt.rcvbuf = opts.rcvbuf;
-        tt.sndbuf = opts.sndbuf;
+        let tt = self.conn_timing(&opts);
+        let pmtu = self.path_mtu_for(now, theirs);
         let mut out = Vec::new();
         let mut conn = {
-            let mut ctx = tcp::Ctx { now, t: &tt, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp };
-            Conn::accept(local, remote, s, iss, mss, &mut ctx)
+            let mut ctx = tcp::Ctx { now, t: &tt, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp, tuned: &mut self.tcp_tuned };
+            let mut c = Conn::accept(local, remote, s, iss, mss, &mut ctx);
+            if let Some(m) = pmtu {
+                c.path_mtu(m, &mut ctx);
+            }
+            c
         };
         conn.nodelay = opts.nodelay;
         conn.keepalive = opts.keepalive;
-        let sock = TcpSock { local: Some(local), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, close_pending: false };
+        let sock = TcpSock { local: Some(local), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, fixed: opts.fixed, close_pending: false };
         let Ok(id) = self.new_socket(Sock::Tcp(Box::new(sock))) else { return self.dropped(Drop::TcpNoMemory) };
         self.tcp_conns.insert((local, remote), id.slot);
         if let Ok(Sock::Tcp(t)) = self.slot(lid) {
@@ -2460,6 +2630,7 @@ impl Stack {
         }
         t.rcvbuf = rcvbuf.min(1 << 24);
         t.sndbuf = sndbuf.min(1 << 24);
+        t.fixed = true;
         Ok(())
     }
 
@@ -2477,8 +2648,16 @@ impl Stack {
             accept_queue: 0,
             mss: 0,
             cwnd: 0,
+            ssthresh: 0,
+            congestion: "",
+            phase: "",
             snd_wnd: 0,
             rcv_wnd: 0,
+            rcvbuf: t.rcvbuf,
+            sndbuf: t.sndbuf,
+            wscale: None,
+            sack: false,
+            timestamps: false,
             srtt_us: None,
             rto_us: 0,
             retransmitted: 0,
@@ -2500,8 +2679,16 @@ impl Stack {
                 i.ooo_ranges = c.out_of_order_ranges();
                 i.mss = c.mss;
                 i.cwnd = c.cwnd();
+                i.ssthresh = c.ssthresh();
+                i.congestion = c.congestion();
+                i.phase = c.phase();
                 i.snd_wnd = c.snd_wnd;
                 i.rcv_wnd = c.rcv_wnd();
+                i.rcvbuf = c.rcvbuf_cap;
+                i.sndbuf = c.sndbuf_cap;
+                i.wscale = c.wscale;
+                i.sack = c.sack_ok;
+                i.timestamps = c.ts_ok;
                 i.srtt_us = c.srtt;
                 i.rto_us = c.rto;
                 i.retransmitted = c.retransmitted;
