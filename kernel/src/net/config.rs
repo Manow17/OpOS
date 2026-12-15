@@ -231,6 +231,20 @@ pub fn hostname() -> String {
     }
 }
 
+/// The interface's static DNS servers (`NameServer`: addresses separated
+/// by commas or spaces, as Windows writes them) and DNS suffix (`Domain`).
+pub fn name_servers(guid: &str) -> (Vec<Ipv4>, Vec<u8>) {
+    let Some(k) = open(&interface_key(guid)) else { return (Vec::new(), Vec::new()) };
+    let servers = strings(&k, "NameServer")
+        .iter()
+        .flat_map(|s| s.split([',', ' ']).filter_map(|a| Ipv4::parse(a.trim())).collect::<Vec<_>>())
+        .filter(|a| !a.is_unspecified())
+        .take(opos_net::dhcp::MAX_DNS)
+        .collect();
+    let domain = strings(&k, "Domain").into_iter().next().map(String::into_bytes).unwrap_or_default();
+    (servers, domain)
+}
+
 /// Seconds since 1970 now (DHCP's times in the registry are these).
 fn unix_now() -> u32 {
     (crate::time::now_filetime() / 10_000_000).saturating_sub(11_644_473_600) as u32

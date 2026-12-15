@@ -29,6 +29,7 @@
 
 mod conv;
 mod opts;
+mod resolver;
 mod select;
 
 use core::arch::asm;

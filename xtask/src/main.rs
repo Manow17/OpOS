@@ -112,7 +112,7 @@ struct Binaries {
 /// Boot programs packed into the initrd (freestanding, no imports).
 const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
-const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w32own", "w32afd"];
+const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w32own", "w32afd", "w32dns"];
 /// The desktop's programs (Phase 5), packed into the initrd.
 const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc"];
 /// The system DLLs, packed into the initrd (the "known DLLs").
@@ -133,6 +133,7 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-bcrypt", "bcrypt"),
     ("opos-ws2_32", "ws2_32"),
     ("opos-wsock32", "wsock32"),
+    ("opos-dnsapi", "dnsapi"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled
@@ -299,6 +300,11 @@ fn test() -> Result<(), String> {
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-net"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("network stack tests failed".into());
+    }
+    step("DNS tests on the host (names, compression, every truncation, mutated messages, pointer loops; the resolver against scripted servers on simulated time; the cache, the hosts file, RFC 6724's order)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-dns"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("DNS tests failed".into());
     }
 
     let bins = build()?;

@@ -27,6 +27,7 @@ mod asyncio;
 mod display;
 mod input;
 mod net;
+mod netdns;
 mod netstack;
 mod nettcp;
 mod objects;
@@ -232,6 +233,7 @@ const NET_TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_tcp_peer_sack", nettcp::net_tcp_peer_sack),
     ("net_tcp_peer_pmtu", nettcp::net_tcp_peer_pmtu),
     ("net_tcp_slirp", nettcp::net_tcp_slirp),
+    ("net_dns_peer", netdns::net_dns_peer),
 ];
 
 /// spin.exe's thread, once it runs user code.

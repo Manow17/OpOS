@@ -1005,7 +1005,7 @@ fail the suite.
    network events, what each call reports while pending, after a cancel
    and after the peer closes; an IOCP echo server on AcceptEx serving many
    clients at once; WSAAsyncSelect's messages in a window's log.
-7. **Name resolution.** `opos-dns` (`net/dns`, no_std): DNS messages (RFC
+7. **Name resolution.** *Done.* `opos-dns` (`net/dns`, no_std): DNS messages (RFC
    1035, AAAA by RFC 3596, EDNS(0) by RFC 6891) parsed as hostile input,
    and the stub resolver: random ids and source ports (RFC 5452), answers
    accepted only from the server asked and for the question asked, CNAME
@@ -1026,6 +1026,40 @@ fail the suite.
    port or question ignored); C programs compared with Windows for what
    does not depend on the host's DNS (numeric names, localhost, the hints
    and flags, errors, getnameinfo); OPOS-METRIC `net_dns`.
+   *Built as planned, with these differences:* measured first on Windows
+   11 (`dnsquery.c` with its own DNS server on 127.0.0.1 named in
+   DnsQuery's pExtra, `dnsgai.c`, and probes of the retry schedule), and
+   built to what Windows did where it differs from the plan's words: an
+   answer that stops at an alias is returned as the chain, without asking
+   for the alias (Windows does not chase it); one id and one source port
+   serve all of a query's retries (Windows keeps them; each query still
+   gets fresh random ones); Windows's schedule (1 s, 3 s, 7 s, timeout at
+   11 s) except its extra send to the second server 25 ms after the first;
+   a SERVFAIL leaves the query's error SERVFAIL even when the other server
+   only stays silent. With servers on several interfaces a negative answer
+   rules out only that interface's servers (Windows's documented
+   multi-homed rule; found when the harness put slirp's server first).
+   Queries carry EDNS(0) with 1232 bytes although Windows sends none (with
+   the FORMERR fallback). The server list comes through a control code
+   numbered 64 (`afd::RESOLVER`, apart from piece 6's sequence), on any
+   socket's handle; router advertisements' servers wait for piece 8 (the
+   structure carries IPv6 addresses). dnsapi speaks to AFD itself rather
+   than through ws2_32, and ws2_32 resolves through `DnsQuery_UTF8`. The
+   cache is per process (no DNS client service yet). Services come from a
+   built-in copy of the services file's common entries (no file read).
+   GetAddrInfoExW with an OVERLAPPED completes before it returns (the
+   result, event and routine as Windows delivers them, then
+   WSA_IO_PENDING); FreeAddrInfoExW was added with it (GetHostNameW was
+   not). The C programs print
+   relations for what depends on the machine (the computer's name and
+   addresses, IPv6 addresses until piece 8). The peer's DNS server
+   (`xtask/src/netpeer/dns.rs`, script `dns-serve`) is its own code, and
+   the guest side is `w32dns.exe` (kernel test `net_dns_peer`), which
+   prints the metric. Found and not fixed (outside this piece): the stack
+   refuses to bind a listener on a port that has a connection in
+   TIME_WAIT, which Windows allows (`dnsquery.c`'s server now lets the
+   client close first). Details in
+   [ARCHITECTURE.md](ARCHITECTURE.md#name-resolution-piece-7-built).
 8. **IPv6.** IPv6 (RFC 8200: extension headers, fragments with RFC 5722's
    and RFC 7112's rules), ICMPv6 (RFC 4443), neighbour discovery (RFC
    4861: the neighbour cache with unreachability detection, routers,

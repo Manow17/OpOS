@@ -4559,31 +4559,122 @@ on Windows without them.
   get no raw sockets: SOCK_RAW fails with WSAEACCES, as it does for a
   program that is not an administrator on Windows).
 
-### Name resolution
+### Name resolution (piece 7 built)
 
-`dnsapi.dll` holds the stub resolver; its message code is `opos-dns`
-(`net/dns`, no_std, tested on the host):
+`dnsapi.dll` (`win/dnsapi`, at 0x7FFB_1000_0000) holds the stub
+resolver; its messages, cache, hosts file, address order and the resolver
+itself are `opos-dns` (`net/dns`, no_std, `forbid(unsafe_code)`, tested on
+the host with a simulated transport and clock). ws2_32's resolver calls
+(`win/ws2_32/src/resolver.rs`) ask dnsapi through `DnsQuery_UTF8`; dnsapi
+imports nothing of ws2_32 (it speaks to AFD endpoints itself), so neither
+DLL loads the other in a cycle. Windows measured with `dnsquery.c` and
+`dnsgai.c` (each with its own DNS server on 127.0.0.1, named in DnsQuery's
+pExtra) and with probes in the session's scratchpad:
 
-* **Order of sources**, as Windows: `localhost` and the computer's own
-  name are answered without a query (Windows gives `::1` and `127.0.0.1`
-  for localhost), then the hosts file, then the per-process cache, then
-  DNS. A single-label name gets the connection's DNS suffix (DHCP's option
-  15). LLMNR, mDNS and NetBIOS names are not planned.
-* **Queries** go over UDP to the servers configured for the interfaces
-  (static, DHCP's option 6, IPv6's RDNSS), from a random source port with a
-  random id; an answer counts only if it comes from that server's address
-  and port to that port with that id and repeats the question. A
-  truncated answer is asked again over TCP. Each server is tried with
-  Windows's timeouts (measured in piece 7) before the next. EDNS(0)
-  advertises 1232 bytes (the size the DNS community settled on in 2020 to
-  avoid fragments).
-* **The cache** keeps answers (and negative answers, RFC 2308) no longer
-  than their TTLs, at most 256 names per process.
-* **getaddrinfo** returns IPv6 and IPv4 results sorted by RFC 6724's rules
-  (Windows's order), using the stack's source address choice through
-  SIO_ADDRESS_LIST_SORT; with AI_NUMERICHOST, AI_PASSIVE, AI_CANONNAME,
-  AI_ADDRCONFIG and AI_V4MAPPED as Windows treats them, and EAI_* errors
-  that are WSA errors, as on Windows.
+* **Messages** (RFC 1035, AAAA by RFC 3596, EDNS(0)'s OPT by RFC 6891)
+  are parsed as hostile input: every length and offset checked, at most 64
+  records a section, a compression pointer only to an offset below every
+  one read so far for that name (so no loop and no forward reference),
+  names of at most 255 bytes and labels of 63, one OPT only in the
+  additional section, owned by the root, and the message read to its
+  exact end. Names are kept uncompressed in wire form and compared without
+  case.
+* **Order of sources**, as Windows: the empty name (the computer's
+  addresses; loopback's when it has no other, as offline); an address as
+  text (itself, TTL 604800; IPv4 text asked as AAAA is
+  ERROR_INVALID_NAME); `localhost` and any name under it (127.0.0.1 and
+  ::1, TTL 1200, the name as given), the computer's own name with or
+  without the suffix (its addresses) and the reverse names of its
+  addresses (its name, with the owner's final dot added), all in the
+  question section (Section 0) as Windows marks them; then the hosts file
+  (`C:\Windows\System32\drivers\etc\hosts`, re-read when what the
+  process read is a second old, at most 1 MiB); then the process's cache;
+  then DNS. A single-label name without a final dot gets the DNS suffix
+  (the registry's `Domain`, else DHCP's option 15, the first interface's
+  that has one). LLMNR, mDNS and NetBIOS names are not planned.
+* **The servers** come from the kernel through AFD's `RESOLVER` control
+  code (numbered 64, apart from piece 6's codes; any socket's handle):
+  each interface's static `NameServer`, else its lease's option 6, in
+  interface order, each tagged with its interface; the usable addresses
+  (loopback flagged); the host name; the suffix; asked again when what
+  the process has is a second old. IPv6 servers (RDNSS)
+  come with piece 8; the structure already carries IPv6 addresses.
+* **A query** has one random id and one socket bound to a random port of
+  the dynamic range (RFC 5452; a port in use is tried again, then the
+  stack's choice) for all its retries, as Windows keeps them. A datagram
+  counts only if it comes from the address and port of a server this
+  query asked (and that has not failed), is a response with the id and
+  repeats the question (name ignoring case, type, class); anything else
+  is dropped and the wait goes on. The schedule is Windows's: the first
+  adapter's first server; after 1 s each adapter's first; after 3 s and
+  7 s every server; ERROR_TIMEOUT (1460) after 11 s (Windows measured
+  with two silent servers also sends to the second server 25 ms after the
+  first; OpOS does not). SERVFAIL, REFUSED and NOTIMP take that server out
+  and the next is asked at once; when all fail the first server's code is
+  the error (9002, 9005...), even if another server only stayed silent.
+  NXDOMAIN (9003) and an answer without records of the type (9501) end the
+  query when all servers are one adapter's; with several adapters they
+  rule out that adapter's servers only, the others are asked at once and
+  their records win (Windows's documented rule for multi-homed machines;
+  it matters in the harness, where slirp's server says NXDOMAIN to names
+  only the peer knows). A truncated answer is asked again over TCP of the
+  same server (RFC 7766, as Windows); DNS_QUERY_ACCEPT_TRUNCATED_RESPONSE
+  takes it as it is, and a truncated answer with no records is then
+  DNS_ERROR_BAD_PACKET (9502), as measured. A FORMERR to a query with
+  EDNS(0) is asked again without it. Queries advertise EDNS(0) with 1232
+  bytes (Windows 11 measured sends no OPT record; the larger answers over
+  UDP are worth it, and the FORMERR fallback covers old servers).
+* **CNAME chains** are followed within the answer (at most 8, loops
+  refused); an answer that stops at an alias is the chain, without a
+  query for the alias, as Windows does (the server asked recursed). The
+  records keep the answer's order; one RRset's records get the smallest
+  TTL of the set, as Windows reports them.
+* **The cache** is the process's (Windows's DNS client is a service with
+  one cache for the machine; OpOS has no services yet), shared by its
+  threads under a lock held only to look or store: answers no longer than
+  their TTL (at most a day), negative answers for the SOA's TTL or
+  minimum, whichever is less (RFC 2308; at most 15 minutes, none without
+  an SOA), 256 names, the expired evicted first, then the soonest to
+  expire. A cached answer's TTL counts down.
+* **DNS_RECORD lists** are Windows's x64 layout, each record one heap
+  block with its strings (ANSI, UTF-8 or UTF-16 as the call was; the
+  charset in Flags); wDataLength as Windows reports it (A 4, AAAA 16, PTR
+  and CNAME 8, MX 16, TXT 8 + 8 a string). DnsRecordListFree and DnsFree
+  free them; a NULL results pointer is allowed.
+* **getaddrinfo, GetAddrInfoW and GetAddrInfoExW** follow Windows's
+  rules as `dnsgai.c` measured them: WSANOTINITIALISED before WSAStartup;
+  numeric hosts with ai_flags 4 (AI_NUMERICHOST); `inet_addr`'s BSD forms
+  ("127.1", "0x7f.1") only with AI_NUMERICHOST, otherwise a DNS name;
+  IPv4 text with AF_INET6 only with AI_V4MAPPED; a numeric scope ("%5")
+  on IPv6 text; no node: loopback, or the unspecified addresses with
+  AI_PASSIVE (IPv6 first); AI_CANONNAME with no node is WSAEINVAL;
+  services from Windows's services file as a built-in table (tcp and
+  udp), numbers read as `strtol` reads them ("65536" is 0, "-1" 65535,
+  "80 " an error); WSAESOCKTNOSUPPORT, WSAEAFNOSUPPORT and
+  WSATYPE_NOT_FOUND where Windows gives them; the canonical name is the
+  computer's for localhost, the text itself for numbers (GetAddrInfoW's
+  with the port, as measured). Results are sorted by RFC 6724's rules 1,
+  2, 5, 6, 8 and 9 (rule 9 also between IPv4 addresses, as Windows) with
+  the default policy table, the source of each destination from the
+  interfaces' addresses. GetAddrInfoExW with an OVERLAPPED completes
+  before it returns: it sets the result, signals the event, calls the
+  completion routine and returns WSA_IO_PENDING; FreeAddrInfoExW frees.
+* **getnameinfo and GetNameInfoW**: the computer's own addresses and
+  loopback are its name; others are a PTR query; NI_NUMERICHOST,
+  NI_NAMEREQD, NI_NOFQDN, NI_NUMERICSERV and NI_DGRAM as Windows; a
+  buffer too small is error 122 (ERROR_INSUFFICIENT_BUFFER), as measured.
+  **gethostbyname**, **gethostbyaddr** and **gethostname**: the `hostent`
+  is the thread's, as on Windows (the last result of each thread, freed
+  by its next; slots for 128 threads at once, kept by the TEB's thread
+  id).
+
+`net_dns_peer` (the network step) runs `w32dns.exe` against the peer's
+DNS server on 192.0.2.1 and 192.0.2.2 (`xtask/src/netpeer/dns.rs`, its
+own encoder, written apart from `opos-dns`): A, AAAA, a chain, NXDOMAIN,
+SERVFAIL and the next server, a lost reply retried at 1 s, a truncated
+answer over TCP, forged answers (another id, source port, question,
+source address) ignored, the cache's countdown, getaddrinfo with the
+lease's server and suffix on a machine with slirp's server as well.
 
 ### Hostile packets
 
@@ -4853,7 +4944,7 @@ host load (A B B A for a change, as before):
 | `net_tcp` | MB a second each way: loopback (the stack alone, both ways at once), to the peer's sink (16 MiB), through slirp to the host (a 64 MiB source and sink); processor time per MB (busy microseconds over all CPUs per 10^6 bytes) and retransmissions per MB (piece 3; the peer's sink and the per-MB figures since piece 4) |
 | `net_tcp_connect` | connections set up, one byte sent and closed a second on loopback (piece 3) |
 | `net_dhcp` | link up to lease (peer, slirp) |
-| `net_dns` | a query answered by the peer, cold and cached |
+| `net_dns` | a query answered by the peer, cold and from the process's cache (µs, printed by `w32dns.exe`) (piece 7) |
 | `winsock_loopback` | a C program's (`sockperf.c`) MB a second over a 32 MiB TCP transfer and TCP and UDP round trips (µs) over 127.0.0.1, on OpOS and on Windows; the C-test harness takes the lines out of the comparison and reports both sides, for scale (not compared) (piece 5) |
 | `store_install` | the test package downloaded, verified and installed |
 

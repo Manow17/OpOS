@@ -90,6 +90,12 @@ pub const POLL: u32 = code(12);
 pub const CLOSE: u32 = code(13);
 /// out: [`Info`].
 pub const INFO: u32 = code(14);
+/// out: [`ResolverInfo`] (Phase 6 piece 7): what dnsapi's resolver needs
+/// from the stack: the DNS servers of the interfaces (static ones from the
+/// registry, else DHCP's), every usable address, the host name and the
+/// first DNS suffix. Works on any socket. Numbered apart from the
+/// sockets' own codes, which grow from 15.
+pub const RESOLVER: u32 = code(64);
 
 /// Largest address buffer accepted.
 pub const MAX_ADDRESS: usize = 128;
@@ -219,6 +225,126 @@ pub struct Info {
     /// [`STATE_OPEN`] and the others.
     pub state: u32,
 }
+
+/// Servers and addresses [`RESOLVER`] reports at most.
+pub const RESOLVER_SERVERS: usize = 8;
+pub const RESOLVER_ADDRESSES: usize = 32;
+
+/// A DNS server of an interface.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResolverServer {
+    pub iface: u32,
+    /// AF_INET (2) or AF_INET6 (23); an IPv4 address is in `addr[..4]`.
+    pub family: u32,
+    pub addr: [u8; 16],
+}
+
+/// A usable address of an interface.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResolverAddress {
+    pub iface: u32,
+    pub family: u16,
+    pub prefix: u8,
+    /// [`ADDRESS_LOOPBACK`].
+    pub flags: u8,
+    pub addr: [u8; 16],
+}
+
+/// The address is the loopback interface's.
+pub const ADDRESS_LOOPBACK: u8 = 1;
+
+/// [`RESOLVER`]'s answer. Text is ASCII, not terminated.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ResolverInfo {
+    pub servers: u32,
+    pub addresses: u32,
+    pub host_len: u32,
+    pub suffix_len: u32,
+    pub server: [ResolverServer; RESOLVER_SERVERS],
+    pub address: [ResolverAddress; RESOLVER_ADDRESSES],
+    pub host: [u8; 64],
+    pub suffix: [u8; 256],
+}
+
+impl ResolverInfo {
+    pub const fn zeroed() -> ResolverInfo {
+        ResolverInfo {
+            servers: 0,
+            addresses: 0,
+            host_len: 0,
+            suffix_len: 0,
+            server: [ResolverServer { iface: 0, family: 0, addr: [0; 16] }; RESOLVER_SERVERS],
+            address: [ResolverAddress { iface: 0, family: 0, prefix: 0, flags: 0, addr: [0; 16] }; RESOLVER_ADDRESSES],
+            host: [0; 64],
+            suffix: [0; 256],
+        }
+    }
+
+    /// The bytes as they cross the system call (the struct has no
+    /// padding).
+    pub fn to_bytes(&self) -> [u8; core::mem::size_of::<ResolverInfo>()] {
+        let mut b = [0u8; core::mem::size_of::<ResolverInfo>()];
+        let mut at = 0;
+        let mut put = |x: &[u8]| {
+            b[at..at + x.len()].copy_from_slice(x);
+            at += x.len();
+        };
+        for v in [self.servers, self.addresses, self.host_len, self.suffix_len] {
+            put(&v.to_le_bytes());
+        }
+        for s in &self.server {
+            put(&s.iface.to_le_bytes());
+            put(&s.family.to_le_bytes());
+            put(&s.addr);
+        }
+        for a in &self.address {
+            put(&a.iface.to_le_bytes());
+            put(&a.family.to_le_bytes());
+            put(&[a.prefix, a.flags]);
+            put(&a.addr);
+        }
+        put(&self.host);
+        put(&self.suffix);
+        b
+    }
+
+    pub fn from_bytes(b: &[u8; core::mem::size_of::<ResolverInfo>()]) -> ResolverInfo {
+        let mut r = ResolverInfo::zeroed();
+        let mut at = 0;
+        let mut take = |n: usize| {
+            let s = &b[at..at + n];
+            at += n;
+            s
+        };
+        let u32_of = |s: &[u8]| u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        r.servers = u32_of(take(4));
+        r.addresses = u32_of(take(4));
+        r.host_len = u32_of(take(4));
+        r.suffix_len = u32_of(take(4));
+        for s in r.server.iter_mut() {
+            s.iface = u32_of(take(4));
+            s.family = u32_of(take(4));
+            s.addr.copy_from_slice(take(16));
+        }
+        for a in r.address.iter_mut() {
+            a.iface = u32_of(take(4));
+            let f = take(2);
+            a.family = u16::from_le_bytes([f[0], f[1]]);
+            let pf = take(2);
+            a.prefix = pf[0];
+            a.flags = pf[1];
+            a.addr.copy_from_slice(take(16));
+        }
+        r.host.copy_from_slice(take(64));
+        r.suffix.copy_from_slice(take(256));
+        r
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<ResolverInfo>() == 16 + 24 * RESOLVER_SERVERS + 24 * RESOLVER_ADDRESSES + 64 + 256);
 
 pub const STATE_OPEN: u32 = 0;
 pub const STATE_BOUND: u32 = 1;

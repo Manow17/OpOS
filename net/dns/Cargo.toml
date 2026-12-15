@@ -1,0 +1,10 @@
+[package]
+name = "opos-dns"
+description = "OpOS's DNS: messages (RFC 1035, 3596, 6891) parsed as hostile input, the stub resolver (RFC 5452, 7766, 2308), the hosts file and RFC 6724's address order; no I/O of its own, tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

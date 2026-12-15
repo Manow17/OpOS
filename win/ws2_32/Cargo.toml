@@ -16,3 +16,4 @@ bench = false
 opos-dllrt = { path = "../dllrt" }
 opos-dllmem = { path = "../dllmem" }
 opos-winabi = { path = "../abi" }
+opos-dns = { path = "../../net/dns" }

@@ -45,3 +45,9 @@ name = "w32afd"
 path = "src/bin/w32afd.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "w32dns"
+path = "src/bin/w32dns.rs"
+test = false
+bench = false

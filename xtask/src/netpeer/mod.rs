@@ -32,7 +32,8 @@
 //! every device model in [`MODELS`] runs the same tests.
 //!
 //! The scripts above Ethernet (ARP, IPv4, ICMP, UDP, DHCP) are in
-//! [`scripts`], with the peer's own encoders in [`ip`].
+//! [`scripts`], with the peer's own encoders in [`ip`]; TCP in [`tcp`], DNS (a
+//! server for UDP and TCP, on two addresses) in [`dns`].
 //!
 //! The scripts that expect frames skip any that are not test frames
 //! (EtherType 0x88B5), counting them in [`Peer::foreign`]: the firmware's
@@ -42,6 +43,7 @@
 //! a line QEMU's serial input cut short; it then asks for it again with an
 //! `OPOS-NETPEER-AGAIN` line ([`Peer::last_verdict`]).
 
+mod dns;
 pub mod frame;
 pub mod ip;
 pub mod ipv4;

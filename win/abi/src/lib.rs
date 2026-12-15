@@ -2252,6 +2252,8 @@ pub mod dll {
     pub const BCRYPT: u64 = 0x7FFA_D000_0000;
     pub const WS2_32: u64 = 0x7FFA_E000_0000;
     pub const WSOCK32: u64 = 0x7FFA_F000_0000;
+    /// (0x7FFB_0000_0000 is left for mswsock, Phase 6 piece 6.)
+    pub const DNSAPI: u64 = 0x7FFB_1000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2271,6 +2273,7 @@ pub mod dll {
         ("bcrypt.dll", BCRYPT),
         ("ws2_32.dll", WS2_32),
         ("wsock32.dll", WSOCK32),
+        ("dnsapi.dll", DNSAPI),
     ];
 }
 

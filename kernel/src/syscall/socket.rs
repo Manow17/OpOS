@@ -319,6 +319,13 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             b[12..16].copy_from_slice(&i.state.to_le_bytes());
             reply(p, ep, iosb, event, apc, apc_context, out, &b)
         }
+        abi::RESOLVER => {
+            const LEN: usize = core::mem::size_of::<abi::ResolverInfo>();
+            need(out_len, LEN)?;
+            probe_write(out, LEN)?;
+            let info = crate::net::resolver_info();
+            reply(p, ep, iosb, event, apc, apc_context, out, &info.to_bytes())
+        }
         _ => Err(INVALID_DEVICE_REQUEST),
     }
 }

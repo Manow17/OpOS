@@ -313,6 +313,67 @@ pub fn address(index: u32) -> Option<(Ipv4, u8)> {
     with(|s, _, _| s.interface(index).and_then(|i| i.addrs.iter().find(|a| a.usable()).map(|a| (a.ip, a.prefix)))).flatten()
 }
 
+/// What dnsapi's resolver needs (`afd::RESOLVER`, Phase 6 piece 7): each
+/// interface's DNS servers (the registry's static `NameServer` if set, as
+/// on Windows, else the DHCP lease's), in interface order; every usable
+/// address; the host name; the first DNS suffix (static `Domain`, else
+/// DHCP's option 15).
+pub fn resolver_info() -> opos_winabi::afd::ResolverInfo {
+    use opos_winabi::afd::{ADDRESS_LOOPBACK, RESOLVER_ADDRESSES, RESOLVER_SERVERS, ResolverAddress, ResolverInfo, ResolverServer};
+    const AF_INET: u32 = 2;
+    let ids = identities();
+    let mut leases: Vec<(u32, Vec<Ipv4>, Vec<u8>)> = Vec::new();
+    let mut addrs: Vec<(u32, Ipv4, u8, bool)> = Vec::new();
+    with(|s, _, _| {
+        for i in s.interfaces() {
+            if let Some(l) = &i.lease {
+                leases.push((i.index, l.dns.clone(), l.domain.clone()));
+            } else {
+                leases.push((i.index, Vec::new(), Vec::new()));
+            }
+            for a in i.addrs.iter().filter(|a| a.usable()) {
+                addrs.push((i.index, a.ip, a.prefix, i.kind == opos_net::stack::IfKind::Loopback));
+            }
+        }
+    });
+    let mut info = ResolverInfo::zeroed();
+    let mut suffix: Option<Vec<u8>> = None;
+    leases.sort_by_key(|l| l.0);
+    for (index, dns, domain) in leases {
+        let guid = ids.iter().find(|i| i.index == index).map(|i| i.guid.clone());
+        let (static_dns, static_domain) = guid.as_deref().map(config::name_servers).unwrap_or_default();
+        let servers = if static_dns.is_empty() { dns } else { static_dns };
+        for d in servers {
+            if (info.servers as usize) < RESOLVER_SERVERS {
+                let mut addr = [0u8; 16];
+                addr[..4].copy_from_slice(&d.0);
+                info.server[info.servers as usize] = ResolverServer { iface: index, family: AF_INET, addr };
+                info.servers += 1;
+            }
+        }
+        let domain = if static_domain.is_empty() { domain } else { static_domain };
+        if suffix.is_none() && !domain.is_empty() {
+            suffix = Some(domain);
+        }
+    }
+    for (index, ip, prefix, lo) in addrs.into_iter().take(RESOLVER_ADDRESSES) {
+        let mut addr = [0u8; 16];
+        addr[..4].copy_from_slice(&ip.0);
+        info.address[info.addresses as usize] = ResolverAddress { iface: index, family: AF_INET as u16, prefix, flags: if lo { ADDRESS_LOOPBACK } else { 0 }, addr };
+        info.addresses += 1;
+    }
+    let host = config::hostname();
+    let h = &host.as_bytes()[..host.len().min(info.host.len())];
+    info.host[..h.len()].copy_from_slice(h);
+    info.host_len = h.len() as u32;
+    if let Some(d) = suffix {
+        let d = &d[..d.len().min(info.suffix.len())];
+        info.suffix[..d.len()].copy_from_slice(d);
+        info.suffix_len = d.len() as u32;
+    }
+    info
+}
+
 // ------------------------------------------------------------- events ----
 
 /// The number of the last event so far.

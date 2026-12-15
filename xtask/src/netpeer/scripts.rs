@@ -236,7 +236,7 @@ impl Peer {
                 self.send_all(pieces.into_iter().map(|p| ether(GUEST_MAC, PEER_MAC, 0x0800, &p)))?;
                 Ok(format!("sent {k} fragments"))
             }
-            _ => match self.run_tcp(words, script) {
+            _ => match self.run_tcp(words, script).or_else(|| self.run_dns(words)) {
                 Some(r) => r,
                 None => Err(format!("network peer: unknown script {script:?}")),
             },
