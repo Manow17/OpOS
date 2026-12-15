@@ -201,6 +201,24 @@ impl Local {
     }
 }
 
+/// The order RFC 6724 puts the IPv6 addresses `addrs` in (an IPv4-mapped
+/// one as its IPv4 address), as indices into `addrs`: SIO_ADDRESS_LIST_SORT.
+pub(crate) fn rfc6724_order(addrs: &[[u8; 16]]) -> Vec<usize> {
+    let me = local();
+    let dests: Vec<Addr> = addrs.iter().map(|a| Addr::V6(*a)).map(|a| a.mapped_v4().map_or(a, Addr::V4)).collect();
+    let mut cands: Vec<Candidate> = dests.iter().map(|a| Candidate { dest: *a, source: me.source(a) }).collect();
+    order::sort(&mut cands);
+    let mut used = alloc::vec![false; dests.len()];
+    cands
+        .iter()
+        .map(|c| {
+            let k = (0..dests.len()).find(|&k| !used[k] && dests[k] == c.dest).unwrap_or(0);
+            used[k] = true;
+            k
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------- DNS ----
 
 /// What dnsapi found: addresses, the canonical name, aliases, whether the

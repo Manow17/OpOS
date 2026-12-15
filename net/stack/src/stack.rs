@@ -1096,6 +1096,12 @@ impl Stack {
         (core::mem::take(&mut self.ready), core::mem::take(&mut self.ready_overflow))
     }
 
+    /// Datagrams waiting on the loopback interface (the next poll
+    /// delivers them).
+    pub fn loopback_queued(&self) -> usize {
+        self.loopback.len()
+    }
+
     /// Whether [`Stack::take_ready`] has anything to give.
     pub fn has_ready(&self) -> bool {
         !self.ready.is_empty() || self.ready_overflow
@@ -3128,6 +3134,22 @@ impl Stack {
         let t = self.tcp_sock(id)?;
         t.keepalive = on;
         if let TcpKind::Conn { conn, .. } = &mut t.kind {
+            conn.set_keepalive(on, now, &timing);
+            if let Some(d) = conn.deadline() {
+                self.timers.arm(Kind::Tcp(id.slot), d);
+            }
+        }
+        Ok(())
+    }
+
+    /// SIO_KEEPALIVE_VALS: keep-alives on or off, with this connection's
+    /// idle time and probe interval (microseconds).
+    pub fn tcp_set_keepalive_times(&mut self, now: u64, id: SocketId, on: bool, idle_us: u64, interval_us: u64) -> Result<(), Error> {
+        let timing = self.timing.tcp;
+        let t = self.tcp_sock(id)?;
+        t.keepalive = on;
+        if let TcpKind::Conn { conn, .. } = &mut t.kind {
+            conn.set_keepalive_times(idle_us, interval_us);
             conn.set_keepalive(on, now, &timing);
             if let Some(d) = conn.deadline() {
                 self.timers.arm(Kind::Tcp(id.slot), d);

@@ -723,7 +723,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 7, 8, 9, 10a, 10b, 10c, 10d and 10e done)
+## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 6, 7, 8, 9, 10a, 10b, 10c, 10d and 10e done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -990,7 +990,7 @@ fail the suite.
    itself (kernel test `sockets_refuse_hostile_arguments`); the C tests'
    harness gives OpOS a virtio-net device on slirp and the programs the
    host's UDP echo and TCP service in `netsvc.txt`. Details in
-   [ARCHITECTURE.md](ARCHITECTURE.md#sockets-afd-endpoints-piece-5-built-the-endpoints-their-control-codes-and-the-poll-piece-6-adds-event-select-and-the-other-waiting-requests).
+   [ARCHITECTURE.md](ARCHITECTURE.md#sockets-afd-endpoints-piece-5-built-the-endpoints-their-control-codes-and-the-poll-piece-6-event-select-and-the-other-waiting-requests).
 6. **Winsock's asynchronous calls and mswsock.** WSASocket, WSASend,
    WSARecv, WSASendTo and WSARecvFrom with events, completion routines and
    completion ports; WSAGetOverlappedResult; CancelIo(Ex) on sockets;
@@ -1005,6 +1005,47 @@ fail the suite.
    network events, what each call reports while pending, after a cancel
    and after the peer closes; an IOCP echo server on AcceptEx serving many
    clients at once; WSAAsyncSelect's messages in a window's log.
+   *Built as planned, with these differences:* the kernel's new control
+   codes are EVENT_SELECT, ENUM_EVENTS, ACCEPT_INTO (AcceptEx),
+   CONNECT_EX, DISCONNECT (DisconnectEx and TransmitFile's end) and
+   KEEPALIVE_VALS; overlapped receives and sends are RECV and SEND with
+   a vector of WSABUFs and an "overlapped" flag (a non-blocking socket's
+   overlapped request waits instead of failing). WSAEventSelect's record
+   is kept in the kernel and follows Windows's measured rules (FD_READ
+   again after a read that leaves data, FD_WRITE after a send that would
+   block once all that was sent is acknowledged, FD_CLOSE when the
+   peer's FIN arrives, data unread or not, accepted sockets inheriting
+   the selection). WSAAsyncSelect is not WSAEventSelect plus a thread:
+   ws2_32's helper thread waits on the kernel's POLL over every socket
+   selected that way and keeps Windows's re-enabling rules itself (an
+   event posted once until its re-enabling call). TransmitFile is
+   mswsock's own code: it reads the file into a buffer and sends head,
+   file and tail as one SEND (at most 64 MiB a call). The extension
+   functions WSAIoctl hands out are mswsock's exports without names
+   (measured: they are not its named exports, and ConnectEx,
+   DisconnectEx, WSARecvMsg and WSASendMsg have no names).
+   SIO_ADDRESS_LIST_SORT is WSAEINVAL on an IPv4 socket, as on Windows,
+   and sorts an IPv6 socket's list in RFC 6724's order with the
+   resolver's code; WSAEnumProtocols lists the TCP/IP
+   provider's TCP and UDP entries over IPv4 and IPv6 (Windows also lists
+   layered RSVP entries). Built before piece 8 and rebased onto it:
+   AcceptEx, ConnectEx and the message calls take IPv6 and dual-stack
+   sockets. The stack gained small
+   accessors for the endpoints (per-connection keep-alive times for
+   SIO_KEEPALIVE_VALS, whether the peer's FIN came, the bytes in a send
+   buffer, the loopback queue's length); a receive that would wait, and
+   a poll, run the loopback queue first, as Windows delivers on loopback
+   within the send. Found, not fixed (the stack's, for a later piece): on loopback a small
+   send can wait for the delayed acknowledgment of the one before it
+   (Nagle), where Windows delivers at once; two cases of `sockovl.c` wait
+   for the data before their receive. Not done: GetAddrInfoExW with an
+   OVERLAPPED still finishes before it returns (piece 7). Found and
+   fixed outside the plan, as the desktop test failed now and then: user32
+   gave a window holding the mouse capture no double clicks (a list box
+   holds it from a click's down to its up, and a double click's second
+   down can be queued before the up is handled; `insend.c`'s new case
+   is not yet compared with Windows, the host being in use). Details in
+   [ARCHITECTURE.md](ARCHITECTURE.md#winsock-and-iphlpapi-piece-5-built-ws2_32s-berkeley-calls-and-wsock32-piece-6-the-asynchronous-calls-and-mswsock).
 7. **Name resolution.** *Done.* `opos-dns` (`net/dns`, no_std): DNS messages (RFC
    1035, AAAA by RFC 3596, EDNS(0) by RFC 6891) parsed as hostile input,
    and the stub resolver: random ids and source ports (RFC 5452), answers

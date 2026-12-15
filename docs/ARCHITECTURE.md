@@ -4493,7 +4493,7 @@ neighbour cache, `stack/v6.rs` the rest; `addr.rs` gained `Ipv6`):
   honours `DisabledComponents` (bit 0x10: no IPv6 on the network
   interfaces).
 
-### Sockets: AFD endpoints (piece 5 built the endpoints, their control codes and the poll; piece 6 adds event select and the other waiting requests)
+### Sockets: AFD endpoints (piece 5 built the endpoints, their control codes and the poll; piece 6 event select and the other waiting requests)
 
 A socket is a file object opened with `NtCreateFile` on
 `\Device\Afd\Endpoint`, with the address family, type and protocol in its
@@ -4571,6 +4571,52 @@ the socket's family needs is STATUS_BUFFER_TOO_SMALL (WSAEFAULT).
   together to at most an eighth of memory; a size larger than the default
   grows the stack's buffers (up to 4 MiB each), a smaller one leaves them.
 
+What piece 6 added (`kernel/src/net/afd/events.rs`, `mswsock.rs`):
+
+* **Overlapped transfers.** RECV and SEND take a vector of WSABUFs
+  (`XFER_VECTOR`) and say when the caller has an OVERLAPPED
+  (`XFER_OVERLAPPED`): such a request waits even on a non-blocking
+  socket, as on Windows. Cancelling one receive cancels every receive
+  waiting on the socket (measured); a receive pending when the socket
+  closes ends with STATUS_CONNECTION_ABORTED (kernel32's 1236), and the
+  peer gets a reset. A truncated datagram completes with
+  STATUS_BUFFER_OVERFLOW (WSAEMSGSIZE). A receive that would wait, and a
+  poll, first let the loopback queue run, since Windows delivers on
+  loopback within the send.
+* **The event-select record** (EVENT_SELECT, ENUM_EVENTS) lives in the
+  endpoint: from the first selection on, events are recorded whether
+  selected or not, and enumeration clears only the selected ones. FD_READ
+  is recorded on each arrival and again after a receive or peek that
+  leaves data; FD_ACCEPT likewise; FD_WRITE with the connection, a
+  datagram socket's bind, and after a send that would block once all that
+  was sent is acknowledged; FD_CONNECT with its error when a connect ends;
+  FD_CLOSE when the peer's FIN arrives (0) or the connection resets
+  (WSAECONNABORTED). Each change found by the service (`events::observe`)
+  sets the event when the recorded events meet the selected ones.
+  Selecting makes the socket non-blocking (FIONBIO 0 is then
+  WSAEINVAL); accepted sockets inherit the selection; closing signals
+  nothing. WSAAsyncSelect selects through the same code with
+  `SELECT_ASYNC` and no event.
+* **AcceptEx** (ACCEPT_INTO) names the accept socket, which must be a
+  fresh TCP socket (or one DisconnectEx left for reuse); it is always
+  left pending, takes the next connection into that socket's endpoint
+  (and the first data if the buffer has room for it), and writes the
+  local and remote SOCKADDRs at the start of their slots after the data
+  (in the accept socket's family: an IPv4 peer of a dual-stack listener
+  is IPv4-mapped).
+  The socket has no names until SO_UPDATE_ACCEPT_CONTEXT. Closing the
+  listener or the accept socket cancels it. **ConnectEx** (CONNECT_EX)
+  needs a bound socket, connects, sends its data and completes with the
+  bytes sent; the peer's name waits for SO_UPDATE_CONNECT_CONTEXT.
+  **DisconnectEx** (DISCONNECT) shuts the sending side; with
+  TF_REUSE_SOCKET it completes once the connection has ended, and the
+  endpoint goes back to bound with its old names, ready for AcceptEx or
+  ConnectEx. **SIO_KEEPALIVE_VALS** (KEEPALIVE_VALS) sets the connection's
+  own keep-alive times in the stack.
+* **Readiness** reports the peer's FIN as soon as it arrives (disconnect,
+  with data still unread), and a connection closed without an error is
+  not an abort (WSAPoll: POLLHUP without POLLERR).
+
 * **The endpoint** holds the family, type and protocol, its state
   (open, bound, listening, connecting, connected, closing), a reference to
   its protocol control block in `opos-net` (an index with a generation, so
@@ -4617,7 +4663,7 @@ its poll control code directly (libuv, which Node.js uses, and Rust's
 only by third-party projects, so it is left out until it can be measured
 on Windows without them.
 
-### Winsock and iphlpapi (piece 5 built ws2_32's Berkeley calls and wsock32)
+### Winsock and iphlpapi (piece 5 built ws2_32's Berkeley calls and wsock32, piece 6 the asynchronous calls and mswsock)
 
 * **ws2_32.dll** keeps the process's Winsock state (WSAStartup's count,
   the version asked for, WSANOTINITIALISED before it), turns each call
@@ -4642,14 +4688,36 @@ on Windows without them.
   BOOLEAN on UDP and a BOOL on TCP, and an AF_INET socket keeps it
   without effect). `fd_set` is Windows's (a count and an array of handles,
   FD_SETSIZE 64 unless the program defines it), and select ignores
-  `nfds`. WSAAsyncSelect is WSAEventSelect plus a helper thread of ws2_32
-  that posts the window messages, so the kernel never calls user32.
-  Name resolution calls into dnsapi. No layered service providers:
-  WSAEnumProtocols lists the built-in TCP, UDP (IPv4 and IPv6) entries.
+  `nfds`. Since piece 6 the overlapped calls (`overlapped.rs`) issue
+  the request with the caller's OVERLAPPED as its status block, its
+  event (none to the port when the handle's low bit is set), a
+  completion routine as an APC, or the socket's completion port, and
+  report WSA_IO_PENDING; WSAGetOverlappedResult reads the status block.
+  WSAAsyncSelect (`asyncsel.rs`) is a helper thread of ws2_32: it waits
+  on one kernel POLL over every socket selected that way (cancelled and
+  issued again when the table changes), posts the messages with user32's
+  PostMessageW (loaded when first needed, so the kernel never calls
+  user32) in Windows's order (FD_CONNECT, FD_ACCEPT, FD_READ, FD_OOB,
+  FD_WRITE, FD_CLOSE), and keeps Windows's rule that a message is not
+  posted again until its re-enabling call (a receive, an accept, a send
+  that would block, WSAAsyncSelect itself). WSAPoll (`poll.rs`) is the
+  same POLL with entries that are not sockets reported as POLLNVAL. The
+  rest of WSAIoctl, WSADuplicateSocket (the handle duplicated into the
+  other process, in dwProviderReserved) and WSAEnumProtocols are in
+  `ioctl.rs`. Name resolution calls into dnsapi. No layered service
+  providers: WSAEnumProtocols lists the built-in TCP and UDP entries,
+  IPv4's then IPv6's.
 * **mswsock.dll** has the extension functions (AcceptEx, ConnectEx,
-  DisconnectEx, TransmitFile, GetAcceptExSockaddrs, WSARecvMsg), which
-  programs usually get through WSAIoctl's SIO_GET_EXTENSION_FUNCTION_POINTER
-  rather than by import; both work.
+  DisconnectEx, TransmitFile, GetAcceptExSockaddrs, WSARecvMsg,
+  WSASendMsg), which programs usually get through WSAIoctl's
+  SIO_GET_EXTENSION_FUNCTION_POINTER rather than by import; both work.
+  As measured, the pointers WSAIoctl gives are not mswsock's named
+  exports (AcceptEx, GetAcceptExSockaddrs, TransmitFile and WSARecvEx
+  are exported by name with Windows's ordinals): they are exports without
+  names, which ws2_32 looks up by ordinal. TransmitFile reads the file
+  into a buffer and sends head, file and tail as one SEND (the kernel
+  copies what it sends in the call); with TF_DISCONNECT it then issues
+  the DISCONNECT with the caller's OVERLAPPED.
 * **wsock32.dll** is Winsock 1.1's DLL: forwarders to ws2_32 with its own
   ordinals (and to mswsock for the functions it had, from piece 6);
   getsockopt, setsockopt, recv and recvfrom are its own code, which

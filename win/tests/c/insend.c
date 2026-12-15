@@ -2,10 +2,11 @@
    windows get for it, in order, with what DefWindowProc answers for hit
    tests, cursors and activation by a click: mouse moves into a window and
    a child, clicks (WM_PARENTNOTIFY, WM_MOUSEACTIVATE), a right click
-   (WM_CONTEXTMENU), the wheels, a double click and a third click,
-   activation of another window by a click, capture, hover and leave
-   tracking, and keys with the characters TranslateMessage makes of them
-   (shift, repeat, VK_PACKET, scan codes, extended keys). Moving and
+   (WM_CONTEXTMENU), the wheels, a double click and a third click, a
+   double click while the window has the capture, activation of another
+   window by a click, capture, hover and leave tracking, and keys with
+   the characters TranslateMessage makes of them (shift, repeat,
+   VK_PACKET, scan codes, extended keys). Moving and
    sizing windows by their frames is indrag.c; the guards that keep the
    input off other programs' windows are in helpers/insend.h. */
 // libs: user32
@@ -63,6 +64,21 @@ int main(void)
     mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
     mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
     pump_until(WM_LBUTTONUP);
+    /* The four changes reach the queue before a handles the first: the
+       second down comes while a has the capture (a list box takes it on
+       a button down), and is still a double click. */
+    printf("-- a double click while a has the capture (250, 180)\n");
+    move_to(co.x + 250, co.y + 180);
+    pump_until(WM_MOUSEMOVE);
+    SetCapture(a);
+    mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+    mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+    mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+    mouse(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+    pump_until(WM_LBUTTONUP);
+    pump_until(WM_LBUTTONUP);
+    ReleaseCapture();
+    drain(100);
     state("before b");
 
     printf("-- onto b's client and click (activation by a click)\n");

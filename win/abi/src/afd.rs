@@ -103,6 +103,34 @@ pub const INFO: u32 = code(14);
 /// sockets' own codes, which grow from 15.
 pub const RESOLVER: u32 = code(64);
 
+// Piece 6: Winsock's asynchronous calls and mswsock.
+
+/// in: [`EventSelect`]. WSAEventSelect (and WSAAsyncSelect's part in the
+/// kernel: the socket made non-blocking, and inherited by accepted
+/// sockets). A mask of 0 ends the selection; the socket stays
+/// non-blocking. While a socket is selected, FIONBIO 0 is refused.
+pub const EVENT_SELECT: u32 = code(15);
+/// in: u64, an event handle to reset, or 0. out: [`NetworkEvents`]: the
+/// network events recorded of those selected (each reported once).
+pub const ENUM_EVENTS: u32 = code(16);
+/// AcceptEx, on the listener. in: [`AcceptInto`]. Pending (always) until a
+/// connection comes for the accept socket, and with `recv_len` until its
+/// first data (or its end) came too. Information: bytes received. The
+/// buffer gets the data, then the local address in a slot of `local_len`
+/// bytes, then the peer's in one of `remote_len`.
+pub const ACCEPT_INTO: u32 = code(17);
+/// ConnectEx, on a bound socket. in: [`ConnectData`] followed by the
+/// SOCKADDR. Pending (always) until connected and the data handed to the
+/// connection. Information: bytes of data sent.
+pub const CONNECT_EX: u32 = code(18);
+/// DisconnectEx. in: [`Disconnect`]. Ends sending; with
+/// [`TF_REUSE_SOCKET`] waits until the connection has closed at both ends,
+/// then the socket can be given to AcceptEx or ConnectEx again.
+/// Information: [`Disconnect::info`].
+pub const DISCONNECT: u32 = code(19);
+/// SIO_KEEPALIVE_VALS. in: [`KeepAlive`].
+pub const KEEPALIVE_VALS: u32 = code(20);
+
 /// Largest address buffer accepted.
 pub const MAX_ADDRESS: usize = 128;
 /// Size of SOCKADDR_IN.
@@ -150,6 +178,14 @@ pub const MSG_OOB: u32 = 1;
 pub const MSG_PEEK: u32 = 2;
 pub const MSG_DONTROUTE: u32 = 4;
 pub const MSG_WAITALL: u32 = 8;
+/// [`Transfer::flags`]: `buffer` is an array of `length` WSABUFs (16 bytes
+/// each on x64: u32 length, padding, u64 pointer), at most [`MAX_BUFFERS`].
+pub const XFER_VECTOR: u32 = 0x1000_0000;
+/// [`Transfer::flags`]: an overlapped call: it waits (STATUS_PENDING) even
+/// on a non-blocking socket, as Windows's overlapped calls do.
+pub const XFER_OVERLAPPED: u32 = 0x2000_0000;
+/// Most WSABUFs in one transfer.
+pub const MAX_BUFFERS: usize = 1024;
 
 /// [`SET_OPTION`].
 #[repr(C)]
@@ -189,7 +225,14 @@ pub const OPT_ACCEPTCONN: u32 = 18;
 /// IPV6_V6ONLY of an AF_INET6 socket (on by default; set only before
 /// the socket is bound).
 pub const OPT_V6ONLY: u32 = 19;
-pub const OPT_LAST: u32 = 19;
+/// Set only: SO_UPDATE_ACCEPT_CONTEXT (the value is ignored): a socket
+/// AcceptEx connected reports its names from now on.
+pub const OPT_UPDATE_ACCEPT_CONTEXT: u32 = 20;
+/// Set only: SO_UPDATE_CONNECT_CONTEXT, the same after ConnectEx.
+pub const OPT_UPDATE_CONNECT_CONTEXT: u32 = 21;
+/// Get only: SO_CONNECT_TIME, whole seconds connected, or -1.
+pub const OPT_CONNECT_TIME: u32 = 22;
+pub const OPT_LAST: u32 = 22;
 
 /// [`POLL`]'s header.
 #[repr(C)]
@@ -230,6 +273,95 @@ pub const EV_ACCEPT: u32 = 0x80;
 /// The connection failed.
 pub const EV_CONNECT_FAIL: u32 = 0x100;
 pub const EV_ALL: u32 = 0x1FF;
+/// The entry names no socket (with [`POLL_INVALID`]; never asked for).
+pub const EV_INVALID: u32 = 0x200;
+
+/// [`EVENT_SELECT`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EventSelect {
+    /// An event handle (0 with [`SELECT_ASYNC`]).
+    pub event: u64,
+    /// FD_* bits.
+    pub mask: u32,
+    pub flags: u32,
+}
+
+/// [`EventSelect::flags`]: WSAAsyncSelect (ws2_32's helper thread posts the
+/// messages; the kernel only keeps the socket selected).
+pub const SELECT_ASYNC: u32 = 1;
+
+/// FD_READ and the other network events (Winsock's bits).
+pub const FD_READ: u32 = 0x01;
+pub const FD_WRITE: u32 = 0x02;
+pub const FD_OOB: u32 = 0x04;
+pub const FD_ACCEPT: u32 = 0x08;
+pub const FD_CONNECT: u32 = 0x10;
+pub const FD_CLOSE: u32 = 0x20;
+/// Every bit WSAEventSelect takes (FD_MAX_EVENTS is 10).
+pub const FD_ALL: u32 = 0x3FF;
+
+/// [`ENUM_EVENTS`]'s answer: WSANETWORKEVENTS's layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NetworkEvents {
+    pub events: u32,
+    /// The error of each event, by its bit's number.
+    pub errors: [i32; 10],
+}
+
+/// [`ACCEPT_INTO`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AcceptInto {
+    /// The accept socket (a handle of the caller's, new and unbound).
+    pub socket: u64,
+    pub buffer: u64,
+    pub recv_len: u32,
+    pub local_len: u32,
+    pub remote_len: u32,
+    pub reserved: u32,
+}
+
+/// [`CONNECT_EX`]'s header (the SOCKADDR follows it).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectData {
+    pub data: u64,
+    pub length: u64,
+}
+
+/// [`DISCONNECT`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Disconnect {
+    /// [`TF_REUSE_SOCKET`].
+    pub flags: u32,
+    pub reserved: u32,
+    /// The information the request completes with (TransmitFile's bytes).
+    pub info: u64,
+}
+
+/// TF_DISCONNECT and TF_REUSE_SOCKET (Windows's values).
+pub const TF_DISCONNECT: u32 = 1;
+pub const TF_REUSE_SOCKET: u32 = 2;
+
+/// [`KEEPALIVE_VALS`]: struct tcp_keepalive.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeepAlive {
+    pub on: u32,
+    /// Milliseconds idle before the first probe.
+    pub time: u32,
+    /// Milliseconds between probes.
+    pub interval: u32,
+}
+
+/// [`POLL`]'s `wait` field: bit 0 waits; with [`POLL_INVALID`] an entry
+/// that names no socket reports [`EV_INVALID`] instead of failing the call
+/// (WSAPoll's POLLNVAL), unless none names one.
+pub const POLL_WAIT: u32 = 1;
+pub const POLL_INVALID: u32 = 2;
 
 /// [`INFO`]: what the socket is and where it stands.
 #[repr(C)]
@@ -448,7 +580,17 @@ pub mod wsa {
     pub const WSAVERNOTSUPPORTED: i32 = 10092;
     pub const WSANOTINITIALISED: i32 = 10093;
     pub const WSA_IO_PENDING: i32 = 997;
+    pub const WSA_IO_INCOMPLETE: i32 = 996;
     pub const WSA_OPERATION_ABORTED: i32 = 995;
+    pub const WSA_INVALID_HANDLE: i32 = 6;
+    pub const WSA_INVALID_PARAMETER: i32 = 87;
+}
+
+/// The Winsock error for the status of an overlapped request
+/// (WSAGetOverlappedResult, completion routines): as [`wsa_error`], except
+/// that a cancelled request is WSA_OPERATION_ABORTED (measured).
+pub fn wsa_overlapped_error(st: i32) -> i32 {
+    if st == status::CANCELLED { wsa::WSA_OPERATION_ABORTED } else { wsa_error(st) }
 }
 
 /// The Winsock error for a status an endpoint returned (WSAEINVAL for any
@@ -500,11 +642,17 @@ mod tests {
         assert_eq!(size_of::<PollRequest>(), 8);
         assert_eq!(size_of::<PollEntry>(), 16);
         assert_eq!(size_of::<Info>(), 16);
+        assert_eq!(size_of::<EventSelect>(), 16);
+        assert_eq!(size_of::<NetworkEvents>(), 44);
+        assert_eq!(size_of::<AcceptInto>(), 32);
+        assert_eq!(size_of::<ConnectData>(), 16);
+        assert_eq!(size_of::<Disconnect>(), 16);
+        assert_eq!(size_of::<KeepAlive>(), 12);
     }
 
     #[test]
     fn codes_are_distinct_and_neither_method() {
-        let all = [BIND, CONNECT, LISTEN, ACCEPT, RECV, SEND, SHUTDOWN, GET_NAME, GET_PEER, GET_OPTION, SET_OPTION, POLL, CLOSE, INFO];
+        let all = [BIND, CONNECT, LISTEN, ACCEPT, RECV, SEND, SHUTDOWN, GET_NAME, GET_PEER, GET_OPTION, SET_OPTION, POLL, CLOSE, INFO, EVENT_SELECT, ENUM_EVENTS, ACCEPT_INTO, CONNECT_EX, DISCONNECT, KEEPALIVE_VALS];
         for (i, a) in all.iter().enumerate() {
             assert_eq!(a & 3, 3);
             assert_eq!(a >> 16, DEVICE_TYPE);

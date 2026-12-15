@@ -49,6 +49,9 @@ const SO_ERROR: i32 = 0x1007;
 const SO_TYPE: i32 = 0x1008;
 const SO_PROTOCOL_INFOA: i32 = 0x2004;
 const SO_PROTOCOL_INFOW: i32 = 0x2005;
+const SO_UPDATE_ACCEPT_CONTEXT: i32 = 0x700B;
+const SO_CONNECT_TIME: i32 = 0x700C;
+const SO_UPDATE_CONNECT_CONTEXT: i32 = 0x7010;
 const TCP_NODELAY: i32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +67,9 @@ enum Kind {
     Type,
     /// SO_PROTOCOL_INFOA or W.
     ProtocolInfo(bool),
+    /// SO_UPDATE_ACCEPT_CONTEXT, SO_UPDATE_CONNECT_CONTEXT: set only, the
+    /// value (the listener, or none) not needed.
+    Update,
 }
 
 /// Who has an option.
@@ -107,6 +113,11 @@ const OPTIONS: &[Opt] = &[
     o(SOL_SOCKET, SO_TYPE, Kind::Type, 0, For::Both, false),
     o(SOL_SOCKET, SO_PROTOCOL_INFOA, Kind::ProtocolInfo(false), 0, For::Both, false),
     o(SOL_SOCKET, SO_PROTOCOL_INFOW, Kind::ProtocolInfo(true), 0, For::Both, false),
+    // mswsock's (piece 6): seconds connected (-1 if not), and the calls
+    // that give a socket of AcceptEx or ConnectEx its names.
+    o(SOL_SOCKET, SO_CONNECT_TIME, Kind::Int, abi::OPT_CONNECT_TIME, For::Tcp, false),
+    o(SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, Kind::Update, abi::OPT_UPDATE_ACCEPT_CONTEXT, For::Tcp, true),
+    o(SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, Kind::Update, abi::OPT_UPDATE_CONNECT_CONTEXT, For::Tcp, true),
     o(IPPROTO_TCP, TCP_NODELAY, Kind::Boolean, abi::OPT_NODELAY, For::Tcp, true),
     o(IPPROTO_IPV6, IPV6_V6ONLY, Kind::Bool, abi::OPT_V6ONLY, For::Tcp, true),
     o(IPPROTO_IPV6, IPV6_V6ONLY, Kind::Boolean, abi::OPT_V6ONLY, For::Udp, true),
@@ -134,14 +145,25 @@ fn find(tcp: bool, level: i32, name: i32, set: bool) -> Result<&'static Opt, i32
 }
 
 /// WSAPROTOCOL_INFOA (372 bytes) or W (628), as Windows's TCP/IP
-/// provider fills it for the socket.
-fn protocol_info(tcp: bool, v6: bool, wide: bool, out: &mut [u8; 628]) -> usize {
+/// provider fills it for the socket; `listed` as WSAEnumProtocols and
+/// WSADuplicateSocket fill it (measured: a UDP entry's message size is
+/// 65527 there, and in an IPv6 socket's SO_PROTOCOL_INFO; 65467 in an
+/// IPv4 one's).
+pub(crate) fn protocol_info(tcp: bool, v6: bool, wide: bool, out: &mut [u8; 628], listed: bool) -> usize {
     let put = |out: &mut [u8; 628], at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
     // XP1_*: TCP is connection-oriented and graceful; UDP connectionless,
     // with broadcast and multipoint.
     put(out, 0, if tcp { 0x0002_0066 } else { 0x0002_0609 });
     // PFL_MATCHES_PROTOCOL_ZERO.
     put(out, 16, 8);
+    // The provider: MSAFD Tcpip, {e70f1aa0-ab8b-11cf-8ca3-00805f48a192}
+    // over IPv4, {f9eab0c0-26d4-11d0-bbbf-00aa006c34e4} over IPv6
+    // (measured, `sockioctl.c`).
+    out[20..36].copy_from_slice(if v6 {
+        &[0xC0, 0xB0, 0xEA, 0xF9, 0xD4, 0x26, 0xD0, 0x11, 0xBB, 0xBF, 0x00, 0xAA, 0x00, 0x6C, 0x34, 0xE4]
+    } else {
+        &[0xA0, 0x1A, 0x0F, 0xE7, 0x8B, 0xAB, 0xCF, 0x11, 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92]
+    });
     put(out, 36, if tcp { 1001 } else { 1002 });
     put(out, 40, 1);
     put(out, 72, 2);
@@ -151,7 +173,7 @@ fn protocol_info(tcp: bool, v6: bool, wide: bool, out: &mut [u8; 628]) -> usize 
     put(out, 84, if v6 { 28 } else { 16 });
     put(out, 88, if tcp { 1 } else { 2 });
     put(out, 92, if tcp { 6 } else { 17 });
-    put(out, 108, if tcp { 0 } else { 65467 });
+    put(out, 108, if tcp { 0 } else if listed || v6 { 65527 } else { 65467 });
     let name: &[u8] = match (tcp, v6) {
         (true, false) => b"MSAFD Tcpip [TCP/IP]",
         (false, false) => b"MSAFD Tcpip [UDP/IP]",
@@ -221,12 +243,13 @@ fn get_opt(s: usize, level: i32, name: i32, val: *mut u8, len: *mut i32) -> Resu
         }
         Kind::ProtocolInfo(wide) => {
             let mut b = [0u8; 628];
-            let n = protocol_info(tcp, i.family == abi::AF_INET6, wide, &mut b);
+            let n = protocol_info(tcp, i.family == abi::AF_INET6, wide, &mut b, false);
             if (have as usize) < n || have < 0 {
                 return Err(wsa::WSAEFAULT);
             }
             write(&b[..n], n, n as i32);
         }
+        Kind::Update => return Err(wsa::WSAENOPROTOOPT),
     }
     Ok(0)
 }
@@ -234,6 +257,12 @@ fn get_opt(s: usize, level: i32, name: i32, val: *mut u8, len: *mut i32) -> Resu
 fn set_opt(s: usize, level: i32, name: i32, val: *const u8, len: i32) -> Result<i32, i32> {
     started()?;
     let i = info(s)?;
+    if level == SOL_SOCKET && matches!(name, SO_UPDATE_ACCEPT_CONTEXT | SO_UPDATE_CONNECT_CONTEXT) {
+        // Measured: SO_UPDATE_CONNECT_CONTEXT takes no value.
+        let opt = find(i.kind == abi::SOCK_STREAM, level, name, true)?;
+        put(s, opt.kernel, 1).map_err(wsa_of)?;
+        return Ok(0);
+    }
     if val.is_null() {
         return Err(wsa::WSAEFAULT);
     }
@@ -272,7 +301,7 @@ fn set_opt(s: usize, level: i32, name: i32, val: *const u8, len: i32) -> Result<
             let old = get(s, abi::OPT_LINGER).map_err(wsa_of)? as u32;
             ((old & 0xFFFF_0000) | u32::from(!on)) as i32
         }
-        Kind::Type | Kind::ProtocolInfo(_) => return Err(wsa::WSAENOPROTOOPT),
+        Kind::Type | Kind::ProtocolInfo(_) | Kind::Update => return Err(wsa::WSAENOPROTOOPT),
     };
     put(s, opt.kernel, value).map_err(wsa_of)?;
     Ok(0)

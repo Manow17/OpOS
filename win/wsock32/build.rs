@@ -2,9 +2,10 @@
 //! own entry point and preferred base (see opos_winabi::dll). As on
 //! Windows, most of its calls are forwarders to ws2_32 with wsock32's own
 //! ordinals (which differ from ws2_32's from 10 on); getsockopt,
-//! setsockopt, recv and recvfrom are its own code (lib.rs). Forwarders to
-//! calls ws2_32 does not have yet (WSAAsyncSelect, the database calls,
-//! mswsock's) come with the pieces that add them.
+//! setsockopt, recv and recvfrom are its own code (lib.rs). AcceptEx,
+//! GetAcceptExSockaddrs, TransmitFile and WSARecvEx are forwarded to
+//! mswsock (piece 6). Forwarders to calls ws2_32 does not have yet (the
+//! database calls) come with the pieces that add them.
 
 /// wsock32's name and ordinal, forwarded to ws2_32's call of that name.
 const FORWARDED: &[(&str, u32)] = &[
@@ -32,7 +33,11 @@ const FORWARDED: &[(&str, u32)] = &[
     ("WSAStartup", 115),
     ("WSACleanup", 116),
     ("__WSAFDIsSet", 151),
+    ("WSAAsyncSelect", 101),
 ];
+
+/// wsock32's name and ordinal, forwarded to mswsock's call of that name.
+const MSWSOCK: &[(&str, u32)] = &[("WSARecvEx", 1107), ("TransmitFile", 1140), ("AcceptEx", 1141), ("GetAcceptExSockaddrs", 1142)];
 
 /// wsock32's own calls.
 const OWN: &[(&str, u32)] = &[("getsockopt", 7), ("recv", 16), ("recvfrom", 17), ("setsockopt", 21), ("DllMain", 1143), ("_fltused", 1144)];
@@ -43,6 +48,9 @@ fn main() {
     }
     for (name, ordinal) in FORWARDED {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=ws2_32.{name},@{ordinal}");
+    }
+    for (name, ordinal) in MSWSOCK {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=mswsock.{name},@{ordinal}");
     }
     for (name, ordinal) in OWN {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name},@{ordinal}");

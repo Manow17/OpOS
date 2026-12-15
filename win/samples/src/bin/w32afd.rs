@@ -11,6 +11,10 @@
 //!   handles, and an unknown code;
 //! * POLL with no entries, too many, lengths that disagree, another
 //!   object's handle and a closed one;
+//! * piece 6's codes (EVENT_SELECT, ENUM_EVENTS, ACCEPT_INTO, CONNECT_EX,
+//!   DISCONNECT, KEEPALIVE_VALS) short, at kernel addresses, with
+//!   handles of the wrong kind, lengths that overflow and sockets in the
+//!   wrong state;
 //! * NtReadFile on a socket without an offset (Windows's
 //!   ERROR_INVALID_PARAMETER for ReadFile without an OVERLAPPED);
 //! * sockets until the buffers' charge runs out, then all closed and one
@@ -80,6 +84,12 @@ const GET_OPTION: u32 = code(10);
 const SET_OPTION: u32 = code(11);
 const POLL: u32 = code(12);
 const INFO: u32 = code(14);
+const EVENT_SELECT: u32 = code(15);
+const ENUM_EVENTS: u32 = code(16);
+const ACCEPT_INTO: u32 = code(17);
+const CONNECT_EX: u32 = code(18);
+const DISCONNECT: u32 = code(19);
+const KEEPALIVE_VALS: u32 = code(20);
 const OPT_NONBLOCKING: u32 = 15;
 const OPT_RCVBUF: u32 = 4;
 const EV_RECEIVE: u32 = 1;
@@ -97,6 +107,7 @@ const DEVICE_NOT_READY: i32 = 0xC000_00A3u32 as i32;
 const INVALID_CONNECTION: i32 = 0xC000_0140u32 as i32;
 const INVALID_ADDRESS: i32 = 0xC000_0141u32 as i32;
 const NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+const CANCELLED: i32 = 0xC000_0120u32 as i32;
 
 /// An address no program may hand the kernel.
 const KERNEL: usize = 0xFFFF_8000_0000_1000;
@@ -380,6 +391,104 @@ fn polls() {
     }
 }
 
+/// Piece 6's codes with hostile arguments.
+fn asynchronous() {
+    let s = open(1);
+    let u = open(2);
+    // SAFETY: plain call.
+    let ev = unsafe { CreateEventW(0, 1, 0, 0) };
+    let sel = |h: usize, mask: u32, flags: u32| {
+        let mut r = [0u8; 16];
+        r[0..8].copy_from_slice(&(h as u64).to_le_bytes());
+        r[8..12].copy_from_slice(&mask.to_le_bytes());
+        r[12..16].copy_from_slice(&flags.to_le_bytes());
+        r
+    };
+    let r = sel(ev, 1, 0);
+    status(ctl(s, EVENT_SELECT, r.as_ptr() as usize, 8, 0, 0), INVALID_PARAMETER, b"EVENT_SELECT with 8 bytes");
+    status(ctl(s, EVENT_SELECT, KERNEL, 16, 0, 0), ACCESS_VIOLATION, b"EVENT_SELECT from a kernel address");
+    let r = sel(s, 1, 0);
+    status(ctl(s, EVENT_SELECT, r.as_ptr() as usize, 16, 0, 0), OBJECT_TYPE_MISMATCH, b"EVENT_SELECT with a socket for the event");
+    let r = sel(0x1234, 1, 0);
+    status(ctl(s, EVENT_SELECT, r.as_ptr() as usize, 16, 0, 0), INVALID_HANDLE, b"EVENT_SELECT with a handle that is not open");
+    let r = sel(ev, 0x400, 0);
+    status(ctl(s, EVENT_SELECT, r.as_ptr() as usize, 16, 0, 0), INVALID_PARAMETER, b"EVENT_SELECT of an unknown event");
+    let r = sel(ev, 1, 0);
+    status(ctl(s, EVENT_SELECT, r.as_ptr() as usize, 16, 0, 0), SUCCESS, b"EVENT_SELECT");
+    let mut o = [0u8; 64];
+    let op = o.as_mut_ptr() as usize;
+    status(ctl(s, ENUM_EVENTS, 0, 0, op, 43), INVALID_PARAMETER, b"ENUM_EVENTS into 43 bytes");
+    status(ctl(s, ENUM_EVENTS, 0, 0, KERNEL, 44), ACCESS_VIOLATION, b"ENUM_EVENTS into a kernel address");
+    let h = (s as u64).to_le_bytes();
+    status(ctl(s, ENUM_EVENTS, h.as_ptr() as usize, 8, op, 44), OBJECT_TYPE_MISMATCH, b"ENUM_EVENTS resetting a socket");
+    status(ctl(s, ENUM_EVENTS, 0, 0, op, 44), SUCCESS, b"ENUM_EVENTS");
+    let r = sel(0, 0, 0);
+    status(ctl(s, EVENT_SELECT, r.as_ptr() as usize, 16, 0, 0), SUCCESS, b"EVENT_SELECT of nothing");
+    // ACCEPT_INTO.
+    let into = |target: usize, buf: usize, recv: u32, local: u32, remote: u32| {
+        let mut r = [0u8; 32];
+        r[0..8].copy_from_slice(&(target as u64).to_le_bytes());
+        r[8..16].copy_from_slice(&(buf as u64).to_le_bytes());
+        r[16..20].copy_from_slice(&recv.to_le_bytes());
+        r[20..24].copy_from_slice(&local.to_le_bytes());
+        r[24..28].copy_from_slice(&remote.to_le_bytes());
+        r
+    };
+    let t = open(1);
+    let r = into(t, op, 0, 32, 32);
+    status(ctl(s, ACCEPT_INTO, r.as_ptr() as usize, 31, 0, 0), INVALID_PARAMETER, b"ACCEPT_INTO with 31 bytes");
+    let r = into(t, KERNEL, 0, 32, 32);
+    status(ctl(s, ACCEPT_INTO, r.as_ptr() as usize, 32, 0, 0), ACCESS_VIOLATION, b"ACCEPT_INTO into a kernel address");
+    let r = into(t, op, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
+    status(ctl(s, ACCEPT_INTO, r.as_ptr() as usize, 32, 0, 0), INVALID_PARAMETER, b"ACCEPT_INTO with lengths that overflow");
+    let r = into(ev, op, 0, 32, 32);
+    status(ctl(s, ACCEPT_INTO, r.as_ptr() as usize, 32, 0, 0), OBJECT_TYPE_MISMATCH, b"ACCEPT_INTO an event");
+    let r = into(t, op, 0, 32, 32);
+    status(ctl(s, ACCEPT_INTO, r.as_ptr() as usize, 32, 0, 0), INVALID_PARAMETER, b"ACCEPT_INTO from a socket not listening");
+    let r = into(u, op, 0, 32, 32);
+    status(ctl(s, ACCEPT_INTO, r.as_ptr() as usize, 32, 0, 0), INVALID_PARAMETER, b"ACCEPT_INTO a datagram socket");
+    // CONNECT_EX.
+    let a = loopback(9);
+    let mut c = [0u8; 32];
+    c[16..32].copy_from_slice(&a);
+    status(ctl(t, CONNECT_EX, c.as_ptr() as usize, 16, 0, 0), INVALID_PARAMETER, b"CONNECT_EX without an address");
+    status(ctl(t, CONNECT_EX, KERNEL, 32, 0, 0), ACCESS_VIOLATION, b"CONNECT_EX from a kernel address");
+    c[0..8].copy_from_slice(&(KERNEL as u64).to_le_bytes());
+    c[8..16].copy_from_slice(&16u64.to_le_bytes());
+    status(ctl(t, CONNECT_EX, c.as_ptr() as usize, 32, 0, 0), ACCESS_VIOLATION, b"CONNECT_EX with data at a kernel address");
+    c[0..16].fill(0);
+    status(ctl(t, CONNECT_EX, c.as_ptr() as usize, 32, 0, 0), INVALID_PARAMETER, b"CONNECT_EX on a socket not bound");
+    // DISCONNECT, KEEPALIVE_VALS.
+    let d = [0u8; 16];
+    status(ctl(t, DISCONNECT, d.as_ptr() as usize, 8, 0, 0), INVALID_PARAMETER, b"DISCONNECT with 8 bytes");
+    status(ctl(t, DISCONNECT, d.as_ptr() as usize, 16, 0, 0), INVALID_CONNECTION, b"DISCONNECT of a socket not connected");
+    status(ctl(u, DISCONNECT, d.as_ptr() as usize, 16, 0, 0), NOT_SUPPORTED, b"DISCONNECT of a datagram socket");
+    let k = [1u32, 1000, 1000];
+    status(ctl(t, KEEPALIVE_VALS, k.as_ptr() as usize, 8, 0, 0), INVALID_PARAMETER, b"KEEPALIVE_VALS with 8 bytes");
+    status(ctl(u, KEEPALIVE_VALS, k.as_ptr() as usize, 12, 0, 0), NOT_SUPPORTED, b"KEEPALIVE_VALS on a datagram socket");
+    status(ctl(t, KEEPALIVE_VALS, k.as_ptr() as usize, 12, 0, 0), SUCCESS, b"KEEPALIVE_VALS");
+    // An ACCEPT_INTO that waits, cancelled by closing the accept socket.
+    let a0 = loopback(0);
+    let mut bound = [0u8; 16];
+    status(ctl(s, BIND, a0.as_ptr() as usize, 16, bound.as_mut_ptr() as usize, 16), SUCCESS, b"BIND for ACCEPT_INTO");
+    let backlog = 2u32.to_le_bytes();
+    status(ctl(s, LISTEN, backlog.as_ptr() as usize, 4, 0, 0), SUCCESS, b"LISTEN for ACCEPT_INTO");
+    let r = into(t, op, 0, 32, 32);
+    let mut iosb = [0u64; 2];
+    status(ctl_with(s, ev, ACCEPT_INTO, r.as_ptr() as usize, 32, 0, 0, &mut iosb), PENDING, b"ACCEPT_INTO waits");
+    status(ctl(s, ACCEPT_INTO, r.as_ptr() as usize, 32, 0, 0), INVALID_PARAMETER, b"ACCEPT_INTO the same socket again");
+    // SAFETY: plain calls.
+    unsafe { CloseHandle(t) };
+    check(unsafe { WaitForSingleObject(ev, 5000) } == 0, b"closing the accept socket ends the ACCEPT_INTO");
+    check(iosb[0] as i32 == CANCELLED, b"the ACCEPT_INTO is cancelled");
+    // SAFETY: our handles.
+    unsafe {
+        CloseHandle(s);
+        CloseHandle(u);
+        CloseHandle(ev);
+    }
+}
+
 /// A connection on 127.0.0.1 through the codes, a poll that waits for it
 /// and one that waits for data.
 fn connection() {
@@ -512,6 +621,7 @@ pub extern "system" fn start() -> ! {
     opens();
     codes();
     polls();
+    asynchronous();
     connection();
     charges();
     let failures = FAILURES.load(Ordering::Relaxed) as u32;

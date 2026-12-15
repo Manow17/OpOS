@@ -677,6 +677,30 @@ fn keep_alives_probe_an_idle_connection_and_end_a_dead_one() {
     assert_eq!(h.recv(&c), Err(Error::TimedOut));
 }
 
+#[test]
+fn keep_alive_times_set_for_one_connection() {
+    // SIO_KEEPALIVE_VALS: 2 s idle, probes 500 ms apart, on this
+    // connection only.
+    let mut h = H::with(|t| t.keepalive_probes = 2);
+    let c = h.active(1000, 8192);
+    h.s.tcp_set_keepalive_times(h.now, c.id, true, 2000 * MS, 500 * MS).unwrap();
+    h.after(2000 * MS - 1);
+    h.none();
+    h.after(1);
+    let k = h.one();
+    assert_eq!((k.seq, k.flags, k.data.len()), (c.us - 1, F_ACK, 0));
+    h.after(500 * MS);
+    let _ = h.one();
+    h.after(500 * MS);
+    h.none();
+    assert_eq!(h.recv(&c), Err(Error::TimedOut));
+    // Off: no probes at all.
+    let d = h.active(2000, 8192);
+    h.s.tcp_set_keepalive_times(h.now, d.id, false, 2000 * MS, 500 * MS).unwrap();
+    h.after(10_000 * MS);
+    h.none();
+}
+
 // ------------------------------------------------------------ data ----
 
 #[test]

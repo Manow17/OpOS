@@ -134,6 +134,7 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ws2_32", "ws2_32"),
     ("opos-wsock32", "wsock32"),
     ("opos-dnsapi", "dnsapi"),
+    ("opos-mswsock", "mswsock"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled

@@ -67,6 +67,17 @@ fn request(p: &Arc<Process>, ep: &Endpoint, event: u64, apc: u64, apc_context: u
 
 /// Ends a socket call whose request came to `outcome`.
 fn finish(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>, addr: (u64, u64)) -> SysResult {
+    finish_into(p, ep, irp, outcome, addr, None)
+}
+
+/// [`finish`], with a receive's data going to `vector`'s buffers when it
+/// has several.
+fn finish_into(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>, addr: (u64, u64), vector: Option<&[(u64, usize)]>) -> SysResult {
+    finish_with(p, ep, irp, outcome, addr, vector, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_with(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>, addr: (u64, u64), vector: Option<&[(u64, usize)]>, no_wait: bool) -> SysResult {
     let r = match outcome {
         Err(e) => {
             irp.discard();
@@ -75,7 +86,23 @@ fn finish(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outco
         Ok(Outcome::Done(status, info)) => result(irp.complete_here(status, info)),
         Ok(Outcome::Data { status, data, from }) => {
             if !data.is_empty() {
-                if let Err(e) = uaccess::copy_to_user(irp.buffer, &data) {
+                let copied = match vector {
+                    None => uaccess::copy_to_user(irp.buffer, &data),
+                    Some(v) => {
+                        let mut at = 0;
+                        let mut r = Ok(());
+                        for &(b, len) in v {
+                            if at >= data.len() {
+                                break;
+                            }
+                            let n = len.min(data.len() - at);
+                            r = r.and(uaccess::copy_to_user(b, &data[at..at + n]));
+                            at += n;
+                        }
+                        r
+                    }
+                };
+                if let Err(e) = copied {
                     irp.discard();
                     return Err(e);
                 }
@@ -115,7 +142,9 @@ fn finish(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outco
             irp.cancel_if_requested();
             // What came while the endpoint was locked, before waiting.
             afd::service();
-            if ep.io.is_synchronous() {
+            // A poll never waits here: ws2_32 waits for it (with select's
+            // timeout), whatever the socket it was made on.
+            if ep.io.is_synchronous() && !no_wait {
                 let (status, _) = irp.wait()?;
                 result(status)
             } else {
@@ -140,6 +169,26 @@ fn transfer(inp: u64, in_len: usize) -> Result<abi::Transfer, NtStatus> {
         addr: read::<u64>(inp + 24)?,
         addr_len_ptr: read::<u64>(inp + 32)?,
     })
+}
+
+/// The WSABUFs of a transfer with [`abi::XFER_VECTOR`]: `count` of them at
+/// `at` (u32 length, padding, u64 pointer each).
+fn buffers(at: u64, count: u64) -> Result<Vec<(u64, usize)>, NtStatus> {
+    let count = usize::try_from(count).map_err(|_| INVALID_PARAMETER)?;
+    if count > abi::MAX_BUFFERS {
+        return Err(INVALID_PARAMETER);
+    }
+    let mut raw = alloc::vec![0u8; count * 16];
+    uaccess::copy_from_user(&mut raw, at)?;
+    let mut v = Vec::with_capacity(count);
+    let mut total = 0usize;
+    for k in 0..count {
+        let len = u32::from_le_bytes(raw[16 * k..16 * k + 4].try_into().unwrap_or([0; 4])) as usize;
+        let ptr = u64::from_le_bytes(raw[16 * k + 8..16 * k + 16].try_into().unwrap_or([0; 8]));
+        total = total.checked_add(len).filter(|&t| t <= i32::MAX as usize).ok_or(INVALID_PARAMETER)?;
+        v.push((ptr, len));
+    }
+    Ok(v)
 }
 
 /// A SOCKADDR of the caller's.
@@ -170,10 +219,14 @@ fn user_data(buf: u64, len: u64) -> Result<Vec<u8>, NtStatus> {
     Ok(data)
 }
 
-/// A receive into the caller's `buf`.
+/// A receive into the caller's `buf` (or buffers).
 #[allow(clippy::too_many_arguments)]
 fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context: u64, iosb: u64, t: abi::Transfer) -> SysResult {
-    let len = usize::try_from(t.length.min(i32::MAX as u64)).unwrap_or(0);
+    let vector = if t.flags & abi::XFER_VECTOR != 0 { Some(buffers(t.buffer, t.length)?) } else { None };
+    let len = match &vector {
+        Some(v) => v.iter().map(|b| b.1).sum(),
+        None => usize::try_from(t.length.min(i32::MAX as u64)).unwrap_or(0),
+    };
     if t.addr != 0 {
         let need = ep.address_len();
         if t.addr_len_ptr == 0 {
@@ -184,7 +237,11 @@ fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context:
         }
         probe_write(t.addr, need)?;
     }
-    if probe_write(t.buffer, len).is_err() {
+    let writable = match &vector {
+        Some(v) => v.iter().all(|&(b, l)| probe_write(b, l).is_ok()),
+        None => probe_write(t.buffer, len).is_ok(),
+    };
+    if !writable {
         // Measured: Windows takes the data and fails to copy it: the
         // connection is aborted; with nothing to take the call fails.
         if ep.proto == afd::Proto::Tcp && ep.get_option(abi::OPT_READABLE).unwrap_or(0) > 0 {
@@ -193,18 +250,38 @@ fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context:
         }
         return Err(ACCESS_VIOLATION);
     }
-    let irp = request(p, ep, event, apc, apc_context, iosb, t.buffer, len)?;
-    let o = ep.recv(&irp, t.flags, len, t.addr, t.addr_len_ptr);
-    finish(p, ep, &irp, o, (t.addr, t.addr_len_ptr))
+    let buffer = if vector.is_some() { 0 } else { t.buffer };
+    let irp = request(p, ep, event, apc, apc_context, iosb, buffer, len)?;
+    let flags = t.flags & !(abi::XFER_VECTOR | abi::XFER_OVERLAPPED);
+    let args = afd::RecvArgs { flags, len, addr: t.addr, addr_len: t.addr_len_ptr, vector: vector.clone(), overlapped: t.flags & abi::XFER_OVERLAPPED != 0 };
+    let o = ep.recv(&irp, args);
+    finish_into(p, ep, &irp, o, (t.addr, t.addr_len_ptr), vector.as_deref())
 }
 
 /// A send of the caller's `buf`.
 #[allow(clippy::too_many_arguments)]
 fn send(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context: u64, iosb: u64, t: abi::Transfer) -> SysResult {
     let to = if t.addr != 0 { Some(user_address(t.addr, t.addr_len as usize)?) } else { None };
-    let data = user_data(t.buffer, t.length)?;
+    let data = if t.flags & abi::XFER_VECTOR != 0 {
+        let v = buffers(t.buffer, t.length)?;
+        let total: usize = v.iter().map(|b| b.1).sum();
+        if total > abi::MAX_SEND {
+            return Err(INSUFFICIENT_RESOURCES);
+        }
+        let mut data = user_data(0, 0)?;
+        if data.try_reserve_exact(total).is_err() || !crate::mm::pmm::user_headroom(total.div_ceil(4096) + 1) {
+            return Err(INSUFFICIENT_RESOURCES);
+        }
+        for (b, l) in v {
+            data.extend_from_slice(&user_data(b, l as u64)?);
+        }
+        data
+    } else {
+        user_data(t.buffer, t.length)?
+    };
     let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
-    let o = ep.send(&irp, t.flags, data, to.as_deref());
+    let flags = t.flags & !(abi::XFER_VECTOR | abi::XFER_OVERLAPPED);
+    let o = ep.send(&irp, flags, data, to.as_deref(), t.flags & abi::XFER_OVERLAPPED != 0);
     finish(p, ep, &irp, o, (0, 0))
 }
 
@@ -328,7 +405,70 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             let info = crate::net::resolver_info();
             reply(p, ep, iosb, event, apc, apc_context, out, &info.to_bytes())
         }
+        abi::EVENT_SELECT => {
+            need(in_len, 16)?;
+            let (h, mask, flags) = (read::<u64>(inp)?, read::<u32>(inp + 8)?, read::<u32>(inp + 12)?);
+            // WSAAsyncSelect's part has no event; WSAEventSelect's needs one.
+            let chosen = if flags & abi::SELECT_ASYNC != 0 || mask == 0 { None } else { Some(event_object(p, h)?) };
+            done(p, ep, iosb, event, apc, apc_context, ep.event_select(chosen, mask))
+        }
+        abi::ENUM_EVENTS => {
+            need(out_len, core::mem::size_of::<abi::NetworkEvents>())?;
+            probe_write(out, core::mem::size_of::<abi::NetworkEvents>())?;
+            let h = if in_len >= 8 { read::<u64>(inp)? } else { 0 };
+            let reset = if h != 0 { Some(event_object(p, h)?) } else { None };
+            let n = ep.enum_events(reset);
+            let mut b = [0u8; 44];
+            b[..4].copy_from_slice(&n.events.to_le_bytes());
+            for (k, e) in n.errors.iter().enumerate() {
+                b[4 + 4 * k..8 + 4 * k].copy_from_slice(&e.to_le_bytes());
+            }
+            reply(p, ep, iosb, event, apc, apc_context, out, &b)
+        }
+        abi::ACCEPT_INTO => {
+            need(in_len, 32)?;
+            let (h, buf) = (read::<u64>(inp)?, read::<u64>(inp + 8)?);
+            let (recv_len, local_len, remote_len) = (read::<u32>(inp + 16)? as usize, read::<u32>(inp + 20)? as usize, read::<u32>(inp + 24)? as usize);
+            let total = recv_len.checked_add(local_len).and_then(|t| t.checked_add(remote_len)).filter(|&t| t <= i32::MAX as usize).ok_or(INVALID_PARAMETER)?;
+            probe_write(buf, total)?;
+            let target = match object(p, h)? {
+                Object::Socket(t) => t,
+                _ => return Err(OBJECT_TYPE_MISMATCH),
+            };
+            let irp = request(p, ep, event, apc, apc_context, iosb, buf, recv_len)?;
+            let o = ep.accept_into(&irp, &target, buf, recv_len, local_len, remote_len);
+            finish(p, ep, &irp, o, (0, 0))
+        }
+        abi::CONNECT_EX => {
+            need(in_len, 16 + abi::SOCKADDR_IN)?;
+            let (data_at, data_len) = (read::<u64>(inp)?, read::<u64>(inp + 8)?);
+            let a = user_address(inp + 16, in_len - 16)?;
+            let data = user_data(data_at, data_len)?;
+            let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
+            let o = ep.connect_ex(&irp, &a, data);
+            finish(p, ep, &irp, o, (0, 0))
+        }
+        abi::DISCONNECT => {
+            need(in_len, 16)?;
+            let (flags, info) = (read::<u32>(inp)?, read::<u64>(inp + 8)?);
+            let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
+            let o = ep.disconnect(&irp, flags, info);
+            finish(p, ep, &irp, o, (0, 0))
+        }
+        abi::KEEPALIVE_VALS => {
+            need(in_len, 12)?;
+            let k = abi::KeepAlive { on: read::<u32>(inp)?, time: read::<u32>(inp + 4)?, interval: read::<u32>(inp + 8)? };
+            done(p, ep, iosb, event, apc, apc_context, ep.keepalive_vals(k))
+        }
         _ => Err(INVALID_DEVICE_REQUEST),
+    }
+}
+
+/// The event a handle names (not reset).
+fn event_object(p: &Arc<Process>, h: u64) -> Result<Arc<crate::proc::event::Event>, NtStatus> {
+    match object(p, h)? {
+        Object::Event(e) => Ok(e),
+        _ => Err(OBJECT_TYPE_MISMATCH),
     }
 }
 
@@ -343,6 +483,9 @@ fn poll(p: &Arc<Process>, ep: &Endpoint, event: u64, apc: u64, apc_context: u64,
     probe_write(out, in_len)?;
     let mut request_bytes = alloc::vec![0u8; in_len];
     uaccess::copy_from_user(&mut request_bytes, inp)?;
+    // With POLL_INVALID an entry that names no socket is reported as such
+    // (WSAPoll's POLLNVAL), unless no entry names one.
+    let lenient = wait & abi::POLL_INVALID != 0;
     let mut eps = Vec::with_capacity(count);
     for k in 0..count {
         let at = 8 + k * 16;
@@ -351,13 +494,19 @@ fn poll(p: &Arc<Process>, ep: &Endpoint, event: u64, apc: u64, apc_context: u64,
         if events & !abi::EV_ALL != 0 {
             return Err(INVALID_PARAMETER);
         }
-        match object(p, h)? {
-            Object::Socket(s) => eps.push((s, events)),
-            _ => return Err(OBJECT_TYPE_MISMATCH),
+        match object(p, h) {
+            Ok(Object::Socket(s)) => eps.push((Some(s), events)),
+            Ok(_) if lenient => eps.push((None, events)),
+            Err(_) if lenient => eps.push((None, events)),
+            Ok(_) => return Err(OBJECT_TYPE_MISMATCH),
+            Err(e) => return Err(e),
         }
     }
+    if eps.iter().all(|(e, _)| e.is_none()) {
+        return Err(INVALID_HANDLE);
+    }
     let irp = request(p, ep, event, apc, apc_context, iosb, out, in_len)?;
-    let o = afd::poll(&irp, eps, request_bytes.clone(), wait != 0);
+    let o = afd::poll(&irp, eps, request_bytes.clone(), wait & abi::POLL_WAIT != 0);
     match o {
         Ok(Outcome::Polled(revents, n)) => {
             let answer = afd::poll_answer(&request_bytes, &revents);
@@ -367,6 +516,6 @@ fn poll(p: &Arc<Process>, ep: &Endpoint, event: u64, apc: u64, apc_context: u64,
             }
             result(irp.complete_here(SUCCESS, u64::from(n)))
         }
-        o => finish(p, ep, &irp, o, (0, 0)),
+        o => finish_with(p, ep, &irp, o, (0, 0), None, true),
     }
 }

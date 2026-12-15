@@ -931,6 +931,15 @@ pub unsafe fn take(c: &abi::MsgCall) -> Took {
         } else {
             out.lparam = makelong(x, y);
         }
+        // The capture's window gets double clicks too, by its class (a
+        // list box holds the capture from a click's down to its up, and a
+        // double click's second down can be queued before it lets go).
+        if is_down(msg) && removed {
+            let dbl_ok = crate::class::GetClassLongW(hwnd, GCL_STYLE) & CS_DBLCLKS != 0;
+            if double_click(msg, hwnd, m.time, x, y, dbl_ok) {
+                out.message = msg + 2;
+            }
+        }
         return Took::Msg(out);
     }
     let wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;

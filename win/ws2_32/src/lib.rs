@@ -13,6 +13,17 @@
 //! * Here: WSAStartup and WSACleanup, the error (the thread's last error,
 //!   as on Windows), and the calls on sockets.
 //!
+//! Piece 6 (Winsock's asynchronous calls) is in files of its own:
+//!
+//! * [`overlapped`]: WSASocket, WSARecv, WSASend and the rest of the
+//!   overlapped calls, WSAGetOverlappedResult, Winsock's events;
+//! * [`events`]: WSAEventSelect and WSAEnumNetworkEvents (the kernel
+//!   records the events);
+//! * [`asyncsel`]: WSAAsyncSelect, whose messages a helper thread posts;
+//! * [`poll`]: WSAPoll;
+//! * [`ioctl`]: WSAIoctl, WSADuplicateSocket and WSAEnumProtocols
+//!   (mswsock.dll holds the extension functions).
+//!
 //! Blocking: the kernel's sockets never block in a system call. A call
 //! whose request is left pending waits here on the thread's event (one
 //! for each thread, kept in the TEB's WinSockData), for SO_RCVTIMEO or
@@ -27,8 +38,13 @@
 
 #![no_std]
 
+mod asyncsel;
 mod conv;
+mod events;
+mod ioctl;
 mod opts;
+mod overlapped;
+mod poll;
 mod resolver;
 mod select;
 
@@ -47,6 +63,23 @@ unsafe extern "system" {
     fn NtCancelIoFileEx(h: usize, request: *mut [u64; 2], iosb: *mut [u64; 2]) -> i32;
     fn NtCreateEvent(out: *mut usize, access: u32, oa: usize, kind: u32, initial: u8) -> i32;
     fn NtClose(h: usize) -> i32;
+}
+
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CreateEventW(sa: usize, manual: i32, initial: i32, name: usize) -> usize;
+    fn SetEvent(h: usize) -> i32;
+    fn ResetEvent(h: usize) -> i32;
+    fn CloseHandle(h: usize) -> i32;
+    fn WaitForSingleObject(h: usize, ms: u32) -> u32;
+    fn WaitForMultipleObjectsEx(n: u32, h: *const usize, all: i32, ms: u32, alertable: i32) -> u32;
+    fn LoadLibraryW(name: *const u16) -> usize;
+    fn GetProcAddress(m: usize, name: *const u8) -> usize;
+    fn CreateThread(sa: usize, stack: usize, start: usize, arg: usize, flags: u32, id: *mut u32) -> usize;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> usize;
+    fn GetCurrentProcess() -> usize;
+    fn DuplicateHandle(from: usize, h: usize, to: usize, out: *mut usize, access: u32, inherit: i32, options: u32) -> i32;
+    fn SwitchToThread() -> i32;
 }
 
 #[repr(C)]
@@ -278,8 +311,9 @@ unsafe fn call(s: usize, code: u32, inp: *const u8, in_len: usize, out: *mut u8,
     // request has completed (we wait for it below).
     let r = unsafe { NtDeviceIoControlFile(s, ev, 0, 0, &mut iosb, code, inp, in_len as u32, out, out_len as u32) };
     if r != STATUS_PENDING {
-        // SAFETY: written by the call when it succeeded.
-        return (r, if r >= 0 { unsafe { core::ptr::read_volatile(&iosb[1]) } } else { 0 });
+        // SAFETY: written by the call unless it failed (a warning, such as
+        // a datagram cut short, has its count too).
+        return (r, if (r as u32) >> 30 != 3 { unsafe { core::ptr::read_volatile(&iosb[1]) } } else { 0 });
     }
     let ms: i64 = match wait {
         Wait::Forever => 0,
@@ -354,6 +388,12 @@ fn kind_of(af: i32, kind: i32, protocol: i32) -> Result<(i32, i32), i32> {
 }
 
 fn open(af: i32, kind: i32, protocol: i32) -> Result<usize, i32> {
+    open_with(af, kind, protocol, true, true)
+}
+
+/// A new socket: `overlapped` (Winsock's sockets are, unless WSASocket
+/// is asked otherwise: then its I/O is synchronous), `inherit`able.
+fn open_with(af: i32, kind: i32, protocol: i32, overlapped: bool, inherit: bool) -> Result<usize, i32> {
     started()?;
     let (kind, protocol) = kind_of(af, kind, protocol)?;
     // FILE_FULL_EA_INFORMATION: one entry, the open packet.
@@ -378,12 +418,14 @@ fn open(af: i32, kind: i32, protocol: i32) -> Result<usize, i32> {
     let us = UnicodeString { length: 40, max: 40, buffer: path.as_ptr() };
     // OBJ_INHERIT | OBJ_CASE_INSENSITIVE: a socket's handle is inheritable
     // (measured).
-    let oa = ObjectAttributes { length: 48, root: 0, name: &us, attributes: 0x42, sd: 0, qos: 0 };
+    let oa = ObjectAttributes { length: 48, root: 0, name: &us, attributes: if inherit { 0x42 } else { 0x40 }, sd: 0, qos: 0 };
     let mut h = 0;
     let mut iosb = [0u64; 2];
     // SAFETY: our structures; GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
-    // shared, FILE_OPEN_IF, asynchronous (overlapped) I/O.
-    let s = unsafe { NtCreateFile(&mut h, 0xC010_0000, &oa, &mut iosb, 0, 0, 3, 3, 0, ea.as_ptr(), (v + 16) as u32) };
+    // shared, FILE_OPEN_IF, asynchronous (overlapped) I/O or
+    // FILE_SYNCHRONOUS_IO_NONALERT.
+    let options = if overlapped { 0 } else { 0x20 };
+    let s = unsafe { NtCreateFile(&mut h, 0xC010_0000, &oa, &mut iosb, 0, 0, 3, 3, options, ea.as_ptr(), (v + 16) as u32) };
     if s < 0 {
         return Err(if s == st::INSUFFICIENT_RESOURCES { wsa::WSAENOBUFS } else { wsa_of(s) });
     }
@@ -402,6 +444,7 @@ pub extern "system" fn closesocket(s: usize) -> i32 {
         // A handle that is not a socket is refused and left open
         // (measured).
         check(unsafe { call(s, abi::CLOSE, core::ptr::null(), 0, core::ptr::null_mut(), 0, Wait::Forever) })?;
+        asyncsel::forget(s);
         // SAFETY: the caller's socket.
         unsafe { NtClose(s) };
         Ok(0)
@@ -473,8 +516,12 @@ pub unsafe extern "system" fn accept(s: usize, addr: *mut u8, len: *mut i32) -> 
             return Err(wsa::WSAEFAULT);
         }
         let mut reply = [0u8; core::mem::size_of::<abi::AcceptReply>()];
-        check(unsafe { call(s, abi::ACCEPT, core::ptr::null(), 0, reply.as_mut_ptr(), reply.len(), Wait::Forever) })?;
+        let r = check(unsafe { call(s, abi::ACCEPT, core::ptr::null(), 0, reply.as_mut_ptr(), reply.len(), Wait::Forever) });
+        // An accept re-enables FD_ACCEPT (WSAAsyncSelect).
+        asyncsel::reenable(s, abi::FD_ACCEPT);
+        r?;
         let h = u64::from_le_bytes(reply[..8].try_into().unwrap_or([0; 8])) as usize;
+        asyncsel::inherit(s, h);
         if !addr.is_null() && !len.is_null() {
             let n = abi::address_len(i32::from(u16::from_le_bytes([reply[8], reply[9]])));
             // SAFETY: the caller's buffer of `*len` bytes, at least the
@@ -502,8 +549,19 @@ fn transfer(s: usize, code: u32, flags: i32, buf: usize, len: i32, addr: usize, 
     t[24..32].copy_from_slice(&(addr as u64).to_le_bytes());
     t[32..40].copy_from_slice(&(addr_len_ptr as u64).to_le_bytes());
     let wait = if code == abi::RECV { Wait::Recv } else { Wait::Send };
-    let n = check(unsafe { call(s, code, t.as_ptr(), 40, core::ptr::null_mut(), 0, wait) })?;
-    Ok(n as i32)
+    let r = check(unsafe { call(s, code, t.as_ptr(), 40, core::ptr::null_mut(), 0, wait) });
+    reenable_after(s, code, &r);
+    Ok(r? as i32)
+}
+
+/// WSAAsyncSelect's re-enabling calls: a receive re-enables FD_READ (and
+/// FD_OOB), a send that would block FD_WRITE.
+fn reenable_after(s: usize, code: u32, r: &Result<u64, i32>) {
+    if code == abi::RECV {
+        asyncsel::reenable(s, abi::FD_READ | abi::FD_OOB);
+    } else if *r == Err(wsa::WSAEWOULDBLOCK) {
+        asyncsel::reenable(s, abi::FD_WRITE);
+    }
 }
 
 /// # Safety

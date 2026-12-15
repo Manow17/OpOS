@@ -37,8 +37,16 @@
 //!   Windows) are charged to the process that made the socket, and all
 //!   sockets together to at most an eighth of memory.
 //!
+//! * Piece 6 adds what Winsock's asynchronous calls need ([`events`]:
+//!   WSAEventSelect's network events; [`mswsock`]: AcceptEx, ConnectEx and
+//!   DisconnectEx), receives and sends over several buffers, and overlapped
+//!   calls, which wait even on a non-blocking socket.
+//!
 //! Windows's behaviour the C programs `win/tests/c/sock*.c` measured is
 //! noted where it decides something.
+
+mod events;
+mod mswsock;
 
 use crate::io::{FileIo, Irp, Owner};
 use crate::mm::aspace::AddressSpace;
@@ -99,6 +107,8 @@ struct Opts {
     /// IPV6_V6ONLY of an AF_INET socket: kept, and nothing else
     /// (measured; an AF_INET6 socket's is the stack's).
     v6only: bool,
+    /// SIO_KEEPALIVE_VALS's idle time and interval (milliseconds).
+    keepalive_times: Option<(u32, u32)>,
 }
 
 /// SO_RCVBUF and SO_SNDBUF by default (measured: 65,536 each).
@@ -127,6 +137,7 @@ impl Default for Opts {
             nonblocking: false,
             error: 0,
             v6only: true,
+            keepalive_times: None,
         }
     }
 }
@@ -163,6 +174,37 @@ struct PendRecv {
     /// Where the sender's address and its length go (UDP), or 0.
     addr: u64,
     addr_len: u64,
+    /// The caller's buffers (address, length) when there are several.
+    vector: Option<Vec<(u64, usize)>>,
+    /// AcceptEx's first receive: where the addresses go after the data.
+    accept: Option<mswsock::AcceptAddrs>,
+}
+
+/// A receive's arguments (beyond its request).
+pub struct RecvArgs {
+    pub flags: u32,
+    pub len: usize,
+    /// Where a pending UDP receive's sender and its length go, or 0.
+    pub addr: u64,
+    pub addr_len: u64,
+    pub vector: Option<Vec<(u64, usize)>>,
+    /// An overlapped call: it waits even on a non-blocking socket.
+    pub overlapped: bool,
+}
+
+/// What waits on a listener: an accept, or an AcceptEx.
+enum PendAccept {
+    Plain(Arc<Irp>),
+    Into(alloc::boxed::Box<mswsock::Into>),
+}
+
+impl PendAccept {
+    fn irp(&self) -> &Arc<Irp> {
+        match self {
+            PendAccept::Plain(irp) => irp,
+            PendAccept::Into(x) => &x.irp,
+        }
+    }
 }
 
 /// A send the endpoint holds until the stack takes it: with its request
@@ -201,13 +243,34 @@ struct Inner {
     sends: VecDeque<PendSend>,
     /// A shutdown of sending waits for the sends held.
     fin_pending: bool,
-    accepts: VecDeque<Arc<Irp>>,
+    accepts: VecDeque<PendAccept>,
     /// Connections taken from the stack that no accept took (its request
     /// was cancelled meanwhile).
     held: VecDeque<(SocketId, SockAddr)>,
     polls: Vec<Weak<PollWait>>,
     /// Pages charged for the buffers.
     pages: u64,
+    /// WSAEventSelect or WSAAsyncSelect.
+    select: Option<events::Select>,
+    /// The network events recorded for WSAEventSelect.
+    ev: events::Record,
+    /// AcceptEx: the request that waits to connect this (accept) socket.
+    accept_into: Option<Weak<Irp>>,
+    /// A socket AcceptEx connected reports no names, and one ConnectEx
+    /// connected no peer, until SO_UPDATE_ACCEPT_CONTEXT
+    /// (SO_UPDATE_CONNECT_CONTEXT); measured.
+    hide_name: bool,
+    hide_peer: bool,
+    /// ConnectEx's data, sent once connected.
+    connect_data: Option<Vec<u8>>,
+    /// DisconnectEx with TF_REUSE_SOCKET, waiting for both ends to close,
+    /// and the information it completes with.
+    disconnect: Option<(Arc<Irp>, u64)>,
+    /// After DisconnectEx(TF_REUSE_SOCKET): the old peer (still reported,
+    /// measured); the socket may be given to AcceptEx or ConnectEx again.
+    reused: Option<SockAddr>,
+    /// When the connection was made (microseconds), for SO_CONNECT_TIME.
+    connected_at: Option<u64>,
 }
 
 /// A socket.
@@ -447,6 +510,21 @@ struct Drain {
 
 static DRAINS: SpinLock<Vec<Drain>> = SpinLock::new(Vec::new());
 
+/// Runs the loopback interface's queue (the `net` thread's work) before a
+/// receive that found nothing waits or fails: Windows delivers on loopback
+/// within the send (measured: an overlapped receive right after the
+/// peer's send completes at once). Whether anything was delivered.
+fn loopback_moved() -> bool {
+    with(|s, d, now| {
+        let queued = s.loopback_queued() > 0;
+        if queued {
+            s.poll(now, d);
+        }
+        queued
+    })
+    .unwrap_or(false)
+}
+
 /// Gives the stack more of the closed sockets' data.
 fn drain() {
     let mut list = core::mem::take(&mut *DRAINS.lock());
@@ -576,6 +654,15 @@ impl Endpoint {
                 held: VecDeque::new(),
                 polls: Vec::new(),
                 pages,
+                select: None,
+                ev: events::Record::default(),
+                accept_into: None,
+                hide_name: false,
+                hide_peer: false,
+                connect_data: None,
+                disconnect: None,
+                reused: None,
+                connected_at: connected.then(crate::time::now_us),
             }),
             flags: SpinLock::new(Flags { sock: Some(sock), phase, shut_recv: false, was_connected: connected, held: 0, queued: 0, limit: send_limit(&opts) }),
             me: me.clone(),
@@ -673,6 +760,10 @@ impl Endpoint {
         .map_err(|e| status_of(e, false))?;
         i.phase = Phase::Bound;
         i.bound = Some(bound);
+        if proto == Proto::Udp {
+            // Measured: a datagram socket's FD_WRITE comes with its bind.
+            events::record(&mut i, abi::FD_WRITE, 0);
+        }
         self.sync(&i);
         drop(i);
         self.wire(bound)
@@ -720,6 +811,7 @@ impl Endpoint {
             r.map_err(|e| status_of(e, false))?;
             if i.phase == Phase::Open {
                 i.phase = Phase::Bound;
+                events::record(&mut i, abi::FD_WRITE, 0);
             }
             self.sync(&i);
             return Ok(Outcome::Done(st::SUCCESS, 0));
@@ -740,7 +832,7 @@ impl Endpoint {
         let o = i.opts;
         with(|s, d, now| {
             let _ = s.tcp_set_nodelay(id, o.nodelay);
-            let _ = s.tcp_set_keepalive(now, id, o.keepalive);
+            set_keepalive(s, now, id, &o);
             // Only sizes the program set (they end the stack's own tuning
             // of the buffers, as setting SO_RCVBUF does on Windows).
             if o.rcvbuf != DEFAULT_BUFFER || o.sndbuf != DEFAULT_BUFFER {
@@ -800,7 +892,10 @@ impl Endpoint {
             return Err(st::INVALID_PARAMETER);
         }
         if i.accepts.is_empty() {
-            if let Some((child, from)) = self.next_connection(&mut i)? {
+            let next = self.next_connection(&mut i);
+            // An accept re-enables FD_ACCEPT (while more wait).
+            events::after_accept(self, &mut i);
+            if let Some((child, from)) = next? {
                 let ep = self.child(&i, child, owner.map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default())?;
                 self.sync(&i);
                 return Ok(Outcome::Accepted(ep, self.wire(from)?));
@@ -810,7 +905,7 @@ impl Endpoint {
             return Err(st::DEVICE_NOT_READY);
         }
         irp.set_owner(self.owner_dyn());
-        i.accepts.push_back(irp.clone());
+        i.accepts.push_back(PendAccept::Plain(irp.clone()));
         Ok(Outcome::Pending)
     }
 
@@ -827,28 +922,49 @@ impl Endpoint {
         }
     }
 
-    /// The endpoint of an accepted connection: the listener's options.
+    /// The endpoint of an accepted connection: the listener's options and
+    /// selection (WSAEventSelect's or WSAAsyncSelect's, measured).
     fn child(&self, i: &Inner, sock: SocketId, owner: Weak<AddressSpace>) -> Result<Arc<Endpoint>, NtStatus> {
         let mut o = i.opts;
         o.error = 0;
         let ep = Endpoint::make(Proto::Tcp, self.family, sock, o, Phase::Connected, false, owner)?;
         let _ = with(|s, _, now| {
             let _ = s.tcp_set_nodelay(sock, o.nodelay);
-            let _ = s.tcp_set_keepalive(now, sock, o.keepalive);
+            set_keepalive(s, now, sock, &o);
         });
+        if let Some(sel) = &i.select {
+            let mut c = ep.inner.lock();
+            c.select = Some(sel.clone());
+            events::start(&ep, &mut c);
+            ep.sync(&c);
+        }
         Ok(ep)
     }
 
     // ------------------------------------------------------- receive ----
 
-    /// RECV of up to `len` bytes into `irp`'s buffer; `addr` and `addr_len`
-    /// (user addresses, or 0) take the sender of a pending UDP receive.
-    pub fn recv(&self, irp: &Arc<Irp>, flags: u32, len: usize, addr: u64, addr_len: u64) -> Result<Outcome, NtStatus> {
+    /// RECV of up to `a.len` bytes into `irp`'s buffer (or `a.vector`'s).
+    pub fn recv(&self, irp: &Arc<Irp>, a: RecvArgs) -> Result<Outcome, NtStatus> {
         let mut i = self.state();
+        let r = self.recv_in(&mut i, irp, a);
+        // Any receive re-enables FD_READ (and records it again while data
+        // is left; measured, a peek too).
+        events::after_read(self, &mut i);
+        r
+    }
+
+    fn recv_in(&self, i: &mut Inner, irp: &Arc<Irp>, a: RecvArgs) -> Result<Outcome, NtStatus> {
+        let (flags, len) = (a.flags, a.len);
         let known = abi::MSG_OOB | abi::MSG_PEEK | abi::MSG_WAITALL;
         if flags & !known != 0 {
             return Err(st::NOT_SUPPORTED);
         }
+        let nonblocking = i.opts.nonblocking && !a.overlapped;
+        let pend = |i: &mut Inner, got: Vec<u8>, a: RecvArgs| {
+            irp.set_owner(self.owner_dyn());
+            i.recvs.push_back(PendRecv { irp: irp.clone(), flags, got, addr: a.addr, addr_len: a.addr_len, vector: a.vector, accept: None });
+            Ok(Outcome::Pending)
+        };
         match self.proto {
             Proto::Udp => {
                 // Measured: MSG_OOB and MSG_WAITALL are refused on UDP.
@@ -862,12 +978,16 @@ impl Endpoint {
                     return Err(st::PIPE_DISCONNECTED);
                 }
                 if i.recvs.is_empty() {
-                    match self.udp_take(&i, flags, len)? {
+                    let mut taken = self.udp_take(i, flags, len)?;
+                    if taken.is_none() && loopback_moved() {
+                        taken = self.udp_take(i, flags, len)?;
+                    }
+                    match taken {
                         Some(o) => return Ok(o),
-                        None if i.opts.nonblocking => return Err(st::DEVICE_NOT_READY),
+                        None if nonblocking => return Err(st::DEVICE_NOT_READY),
                         None => {}
                     }
-                } else if i.opts.nonblocking {
+                } else if nonblocking {
                     return Err(st::DEVICE_NOT_READY);
                 }
             }
@@ -879,25 +999,23 @@ impl Endpoint {
                     return Err(st::INVALID_PARAMETER);
                 }
                 if i.recvs.is_empty() {
-                    match self.tcp_take(&mut i, flags, len)? {
-                        Taken::Data(d) if flags & abi::MSG_WAITALL != 0 && d.len() < len && !i.opts.nonblocking => {
-                            irp.set_owner(self.owner_dyn());
-                            i.recvs.push_back(PendRecv { irp: irp.clone(), flags, got: d, addr, addr_len });
-                            return Ok(Outcome::Pending);
-                        }
+                    let mut taken = self.tcp_take(i, flags, len)?;
+                    if matches!(taken, Taken::Block) && loopback_moved() {
+                        taken = self.tcp_take(i, flags, len)?;
+                    }
+                    match taken {
+                        Taken::Data(d) if flags & abi::MSG_WAITALL != 0 && d.len() < len && !nonblocking => return pend(i, d, a),
                         Taken::Data(d) => return Ok(Outcome::Data { status: st::SUCCESS, data: d, from: None }),
                         Taken::Eof => return Ok(Outcome::Data { status: st::SUCCESS, data: Vec::new(), from: None }),
-                        Taken::Block if i.opts.nonblocking => return Err(st::DEVICE_NOT_READY),
+                        Taken::Block if nonblocking => return Err(st::DEVICE_NOT_READY),
                         Taken::Block => {}
                     }
-                } else if i.opts.nonblocking {
+                } else if nonblocking {
                     return Err(st::DEVICE_NOT_READY);
                 }
             }
         }
-        irp.set_owner(self.owner_dyn());
-        i.recvs.push_back(PendRecv { irp: irp.clone(), flags, got: Vec::new(), addr, addr_len });
-        Ok(Outcome::Pending)
+        pend(i, Vec::new(), a)
     }
 
     /// Takes (or peeks at) up to `len` bytes of a connection.
@@ -966,8 +1084,9 @@ impl Endpoint {
 
     // ---------------------------------------------------------- send ----
 
-    /// SEND of `data` (to `to`, a SOCKADDR, for UDP).
-    pub fn send(&self, irp: &Arc<Irp>, flags: u32, data: Vec<u8>, to: Option<&[u8]>) -> Result<Outcome, NtStatus> {
+    /// SEND of `data` (to `to`, a SOCKADDR, for UDP); `overlapped`: the
+    /// request waits even on a non-blocking socket.
+    pub fn send(&self, irp: &Arc<Irp>, flags: u32, data: Vec<u8>, to: Option<&[u8]>, overlapped: bool) -> Result<Outcome, NtStatus> {
         if flags & !(abi::MSG_OOB | abi::MSG_DONTROUTE) != 0 {
             return Err(st::NOT_SUPPORTED);
         }
@@ -976,7 +1095,16 @@ impl Endpoint {
             return Err(st::NOT_SUPPORTED);
         }
         let mut i = self.state();
-        let id = Self::sock(&i)?;
+        let r = self.send_in(&mut i, irp, data, to, overlapped);
+        if matches!(r, Err(st::DEVICE_NOT_READY)) {
+            // FD_WRITE comes again once there is room.
+            events::send_blocked(&mut i);
+        }
+        r
+    }
+
+    fn send_in(&self, i: &mut Inner, irp: &Arc<Irp>, data: Vec<u8>, to: Option<&[u8]>, overlapped: bool) -> Result<Outcome, NtStatus> {
+        let id = Self::sock(i)?;
         if self.proto == Proto::Udp {
             if i.shut_send {
                 return Err(st::PIPE_DISCONNECTED);
@@ -995,11 +1123,14 @@ impl Endpoint {
             .map_err(|e| status_of(e, false))?;
             if i.phase == Phase::Open {
                 i.phase = Phase::Bound;
-                self.sync(&i);
+                events::record(i, abi::FD_WRITE, 0);
+                self.sync(i);
             }
             return Ok(Outcome::Done(st::SUCCESS, n as u64));
         }
-        if i.phase != Phase::Connected {
+        // Measured: while DisconnectEx(TF_REUSE_SOCKET) waits, the socket
+        // is not connected.
+        if i.phase != Phase::Connected || i.disconnect.is_some() {
             return Err(st::INVALID_CONNECTION);
         }
         if i.shut_send {
@@ -1021,7 +1152,7 @@ impl Endpoint {
         // is taken whole, the next refused until the peer reads).
         let limit = send_limit(&i.opts);
         if queued(&i.sends) >= limit {
-            self.settle(&mut i);
+            self.settle(i);
             if i.sends.is_empty() {
                 done = Self::push(id, &data, done)?;
                 if done == total {
@@ -1031,10 +1162,10 @@ impl Endpoint {
         }
         if queued(&i.sends) < limit && total - done <= MAX_BUFFER {
             i.sends.push_back(PendSend { irp: None, data, done });
-            self.sync(&i);
+            self.sync(i);
             return Ok(Outcome::Done(st::SUCCESS, total as u64));
         }
-        if i.opts.nonblocking {
+        if i.opts.nonblocking && !overlapped {
             if done > 0 {
                 return Ok(Outcome::Done(st::SUCCESS, done as u64));
             }
@@ -1042,7 +1173,7 @@ impl Endpoint {
         }
         irp.set_owner(self.owner_dyn());
         i.sends.push_back(PendSend { irp: Some(irp.clone()), data, done });
-        self.sync(&i);
+        self.sync(i);
         Ok(Outcome::Pending)
     }
 
@@ -1119,7 +1250,7 @@ impl Endpoint {
     /// GET_NAME: the socket's own address.
     pub fn name(&self) -> Result<WireAddr, NtStatus> {
         let i = self.inner.lock();
-        if i.phase == Phase::Open {
+        if i.phase == Phase::Open || i.hide_name {
             return Err(st::INVALID_PARAMETER);
         }
         let id = Self::sock(&i)?;
@@ -1134,6 +1265,12 @@ impl Endpoint {
     /// GET_PEER: the peer's address.
     pub fn peer(&self) -> Result<WireAddr, NtStatus> {
         let i = self.state();
+        if i.hide_peer {
+            return Err(st::INVALID_CONNECTION);
+        }
+        if let Some(old) = i.reused {
+            return self.wire(old);
+        }
         let id = Self::sock(&i)?;
         let a = match self.proto {
             Proto::Tcp if i.phase == Phase::Connected => with(|s, _, _| s.tcp_info(id).ok().and_then(|t| t.remote))?,
@@ -1176,6 +1313,10 @@ impl Endpoint {
                     Err(e) => return Err(status_of(e, false)),
                 }
             }
+            abi::OPT_CONNECT_TIME => match (i.phase, i.connected_at) {
+                (Phase::Connected, Some(t)) => ((crate::time::now_us().saturating_sub(t)) / 1_000_000).min(i32::MAX as u64) as i32,
+                _ => -1,
+            },
             abi::OPT_ATMARK => match self.proto {
                 Proto::Tcp => 1,
                 Proto::Udp => return Err(st::INVALID_PARAMETER),
@@ -1230,7 +1371,8 @@ impl Endpoint {
             abi::OPT_KEEPALIVE => {
                 i.opts.keepalive = on;
                 if proto == Proto::Tcp {
-                    let _ = with(|s, _, now| s.tcp_set_keepalive(now, id, on));
+                    let o = i.opts;
+                    let _ = with(|s, _, now| set_keepalive(s, now, id, &o));
                 }
             }
             abi::OPT_BROADCAST => {
@@ -1249,9 +1391,16 @@ impl Endpoint {
             abi::OPT_OOBINLINE => i.opts.oobinline = on,
             abi::OPT_DEBUG => i.opts.debug = on,
             abi::OPT_DONTROUTE => i.opts.dontroute = on,
+            // Measured: a selected socket stays non-blocking.
+            abi::OPT_NONBLOCKING if !on && i.select.is_some() => return Err(st::INVALID_PARAMETER),
             abi::OPT_NONBLOCKING => i.opts.nonblocking = on,
             abi::OPT_V6ONLY if self.family != abi::AF_INET6 => i.opts.v6only = on,
             abi::OPT_V6ONLY => with(|s, _, _| s.set_v6only(id, on))?.map_err(|e| status_of(e, false))?,
+            abi::OPT_UPDATE_ACCEPT_CONTEXT => {
+                i.hide_name = false;
+                i.hide_peer = false;
+            }
+            abi::OPT_UPDATE_CONNECT_CONTEXT => i.hide_peer = false,
             _ => return Err(st::INVALID_PARAMETER),
         }
         Ok(())
@@ -1309,8 +1458,10 @@ impl Endpoint {
                 }
             }
             self.progress_sends(&mut i);
+            mswsock::progress_disconnect(self, &mut i);
         }
         self.progress_recvs(&mut i);
+        events::observe(self, &mut i);
         self.sync(&i);
         let polls: Vec<Weak<PollWait>> = i.polls.clone();
         drop(i);
@@ -1337,12 +1488,30 @@ impl Endpoint {
             Ok(()) => {
                 i.phase = Phase::Connected;
                 i.was_connected = true;
+                i.connected_at = Some(crate::time::now_us());
+                // Measured: FD_CONNECT, then FD_WRITE.
+                events::record(i, abi::FD_CONNECT, 0);
+                events::record(i, abi::FD_WRITE, 0);
+                // ConnectEx's data goes now; its request reports it sent.
+                let sent = match i.connect_data.take() {
+                    Some(d) => {
+                        let n = d.len();
+                        let done = Self::push(id, &d, 0).unwrap_or(0);
+                        if done < n {
+                            i.sends.push_back(PendSend { irp: None, data: d, done });
+                        }
+                        n as u64
+                    }
+                    None => 0,
+                };
                 if let Some(irp) = i.connect.take() {
-                    irp.complete(st::SUCCESS, &[], 0);
+                    irp.complete(st::SUCCESS, &[], sent);
                 }
             }
             Err(e) => {
                 i.phase = Phase::Failed;
+                i.connect_data = None;
+                events::record(i, abi::FD_CONNECT, abi::wsa_error(e));
                 match i.connect.take() {
                     Some(irp) => {
                         irp.complete(e, &[], 0);
@@ -1356,15 +1525,23 @@ impl Endpoint {
     }
 
     fn progress_accepts(&self, i: &mut Inner) {
-        while let Some(irp) = i.accepts.front().cloned() {
+        let mut took = false;
+        while let Some(front) = i.accepts.front() {
+            let irp = front.irp().clone();
             let next = match self.next_connection(i) {
                 Ok(Some(c)) => c,
-                Ok(None) => return,
+                Ok(None) => break,
                 Err(e) => {
                     i.accepts.pop_front();
                     irp.complete(e, &[], 0);
                     continue;
                 }
+            };
+            took = true;
+            let Some(PendAccept::Plain(_)) = i.accepts.front() else {
+                let Some(PendAccept::Into(into)) = i.accepts.pop_front() else { unreachable!() };
+                mswsock::accept_into_done(self, i, *into, next);
+                continue;
             };
             i.accepts.pop_front();
             let p = irp.process();
@@ -1396,6 +1573,9 @@ impl Endpoint {
             };
             let reply = accept_reply(handle, &peer);
             irp.complete(st::SUCCESS, &reply, reply.len() as u64);
+        }
+        if took {
+            events::after_accept(self, i);
         }
     }
 
@@ -1456,18 +1636,18 @@ impl Endpoint {
                             continue;
                         }
                         let r = i.recvs.pop_front().unwrap_or_else(|| unreachable!());
-                        r.irp.complete(st::SUCCESS, &r.got, r.got.len() as u64);
+                        deliver(r, st::SUCCESS);
                     }
                     Ok(Taken::Eof) => {
                         let r = i.recvs.pop_front().unwrap_or_else(|| unreachable!());
-                        r.irp.complete(st::SUCCESS, &r.got, r.got.len() as u64);
+                        deliver(r, st::SUCCESS);
                     }
                     Err(e) => {
                         let r = i.recvs.pop_front().unwrap_or_else(|| unreachable!());
                         if r.got.is_empty() {
                             r.irp.complete(e, &[], 0);
                         } else {
-                            r.irp.complete(st::SUCCESS, &r.got, r.got.len() as u64);
+                            deliver(r, st::SUCCESS);
                         }
                     }
                 },
@@ -1476,11 +1656,12 @@ impl Endpoint {
                     match r {
                         Ok(None) => return,
                         Ok(Some(Outcome::Data { status, data, from })) => {
-                            let r = i.recvs.pop_front().unwrap_or_else(|| unreachable!());
+                            let mut r = i.recvs.pop_front().unwrap_or_else(|| unreachable!());
                             if let (Some(from), Some(p)) = (from, r.irp.process()) {
                                 write_address(&p, r.addr, r.addr_len, from.bytes());
                             }
-                            r.irp.complete(status, &data, data.len() as u64);
+                            r.got = data;
+                            deliver(r, status);
                         }
                         Ok(Some(_)) => return,
                         Err(e) => {
@@ -1512,6 +1693,46 @@ impl Endpoint {
     }
 }
 
+/// Completes a pending receive with what it got: into its buffer, its
+/// buffers (WSABUFs) or AcceptEx's buffer (the data, then the addresses).
+fn deliver(r: PendRecv, status: NtStatus) {
+    let n = r.got.len() as u64;
+    if r.vector.is_none() && r.accept.is_none() {
+        r.irp.complete(status, &r.got, n);
+        return;
+    }
+    if let Some(p) = r.irp.process() {
+        if let Some(v) = &r.vector {
+            scatter(&p, v, &r.got);
+        }
+        if let Some(a) = &r.accept {
+            a.write(&p, &r.got);
+        }
+    }
+    r.irp.complete(status, &[], n);
+}
+
+/// Writes `data` across the buffers `v` (address, length) of `p`.
+pub fn scatter(p: &Arc<Process>, v: &[(u64, usize)], data: &[u8]) {
+    let mut at = 0;
+    for &(addr, len) in v {
+        if at >= data.len() {
+            break;
+        }
+        let n = len.min(data.len() - at);
+        let _ = p.aspace.write_bytes(addr, &data[at..at + n]);
+        at += n;
+    }
+}
+
+/// SO_KEEPALIVE (and SIO_KEEPALIVE_VALS's times) on a connection.
+fn set_keepalive(s: &mut Stack, now: u64, id: SocketId, o: &Opts) {
+    let _ = match o.keepalive_times {
+        Some((t, v)) => s.tcp_set_keepalive_times(now, id, o.keepalive, u64::from(t) * 1000, u64::from(v) * 1000),
+        None => s.tcp_set_keepalive(now, id, o.keepalive),
+    };
+}
+
 /// Writes a pending receive's sender into its process.
 fn write_address(p: &Arc<Process>, addr: u64, addr_len: u64, from: &[u8]) {
     if addr != 0 {
@@ -1537,7 +1758,14 @@ impl Owner for Endpoint {
             true
         } else if let Some(k) = i.recvs.iter().position(|r| Arc::ptr_eq(&r.irp, irp)) {
             i.recvs.remove(k);
-            true
+            // Measured: cancelling one receive cancels every receive that
+            // waits on the socket.
+            let rest: Vec<PendRecv> = i.recvs.drain(..).collect();
+            drop(i);
+            for r in rest {
+                r.irp.complete(st::CANCELLED, &[], 0);
+            }
+            return true;
         } else if let Some(k) = i.sends.iter().position(|r| r.irp.as_ref().is_some_and(|x| Arc::ptr_eq(x, irp))) {
             // A send the stack took part of goes on (the stream has its
             // start); the request ends.
@@ -1547,8 +1775,11 @@ impl Owner for Endpoint {
                 i.sends.remove(k);
             }
             true
-        } else if let Some(k) = i.accepts.iter().position(|r| Arc::ptr_eq(r, irp)) {
+        } else if let Some(k) = i.accepts.iter().position(|r| Arc::ptr_eq(r.irp(), irp)) {
             i.accepts.remove(k);
+            true
+        } else if i.disconnect.as_ref().is_some_and(|(d, _)| Arc::ptr_eq(d, irp)) {
+            i.disconnect = None;
             true
         } else {
             false
@@ -1565,8 +1796,10 @@ impl Drop for Endpoint {
         let sock = i.sock.take();
         let recvs: Vec<PendRecv> = i.recvs.drain(..).collect();
         let sends: Vec<PendSend> = i.sends.drain(..).collect();
-        let accepts: Vec<Arc<Irp>> = i.accepts.drain(..).collect();
+        let accepts: Vec<Arc<Irp>> = i.accepts.drain(..).map(|a| a.irp().clone()).collect();
         let connect = i.connect.take();
+        let accept_into = i.accept_into.take().and_then(|w| w.upgrade());
+        let disconnect = i.disconnect.take();
         let held: Vec<(SocketId, SockAddr)> = i.held.drain(..).collect();
         let polls = core::mem::take(&mut i.polls);
         let reset = i.opts.linger_on() && i.opts.linger_secs() == 0;
@@ -1623,6 +1856,14 @@ impl Drop for Endpoint {
         if let Some(c) = connect {
             c.complete(st::CANCELLED, &[], 0);
         }
+        if let Some((d, _)) = disconnect {
+            d.complete(st::CANCELLED, &[], 0);
+        }
+        // Measured: an AcceptEx waiting to connect this socket is
+        // cancelled (its listener holds it).
+        if let Some(irp) = accept_into {
+            irp.cancel();
+        }
         for p in polls {
             if let Some(p) = p.upgrade() {
                 p.evaluate();
@@ -1637,7 +1878,9 @@ impl Drop for Endpoint {
 /// A poll waiting for any of its endpoints.
 pub struct PollWait {
     irp: Arc<Irp>,
-    entries: Vec<(Weak<Endpoint>, u32)>,
+    /// Each entry's endpoint (None: it names no socket) and the events it
+    /// waits for.
+    entries: Vec<(Option<Weak<Endpoint>>, u32)>,
     /// The request as given (header and entries), for the answer.
     request: Vec<u8>,
     taken: SpinLock<bool>,
@@ -1702,10 +1945,14 @@ fn events_of(s: &mut Stack, proto: Proto, f: &Flags) -> u32 {
                     Tcp::Closed if !f.was_connected && f.phase == Phase::Connecting => abi::EV_CONNECT_FAIL,
                     state => {
                         let mut e = 0;
-                        if c.error.is_some() || state == Tcp::Closed {
+                        if c.error.is_some() {
                             // Measured: a reset connection is readable and
                             // writable.
                             e |= abi::EV_ABORT | abi::EV_SEND;
+                        } else if state == Tcp::Closed {
+                            // Closed without an error: both FINs went
+                            // (measured by WSAPoll: POLLHUP, no POLLERR).
+                            e |= abi::EV_DISCONNECT | abi::EV_SEND;
                         } else {
                             e |= abi::EV_CONNECT;
                             // Writable unless the endpoint's buffer is full
@@ -1717,7 +1964,9 @@ fn events_of(s: &mut Stack, proto: Proto, f: &Flags) -> u32 {
                         if c.unread() > 0 && !f.shut_recv {
                             e |= abi::EV_RECEIVE;
                         }
-                        if c.at_eof() {
+                        // The peer's FIN, data before it unread or not
+                        // (measured: FD_CLOSE comes with FD_READ).
+                        if c.fin_received() {
                             e |= abi::EV_DISCONNECT;
                         }
                         e
@@ -1729,16 +1978,20 @@ fn events_of(s: &mut Stack, proto: Proto, f: &Flags) -> u32 {
 }
 
 /// Each entry's events of those it asks for (EV_CLOSE for an endpoint
-/// that has closed).
-fn readiness(entries: &[(Weak<Endpoint>, u32)]) -> Result<Vec<u32>, NtStatus> {
-    let snap: Vec<Option<(Proto, Flags)>> = entries.iter().map(|(w, _)| w.upgrade().map(|e| (e.proto, *e.flags.lock()))).collect();
+/// that has closed, EV_INVALID for an entry that names no socket).
+fn readiness(entries: &[(Option<Weak<Endpoint>>, u32)]) -> Result<Vec<u32>, NtStatus> {
+    // What a send on loopback queued is there already on Windows (a
+    // datagram sent to oneself is readable when sendto returns).
+    loopback_moved();
+    let snap: Vec<Option<Option<(Proto, Flags)>>> = entries.iter().map(|(w, _)| w.as_ref().map(|w| w.upgrade().map(|e| (e.proto, *e.flags.lock())))).collect();
     with(|s, _, _| {
         entries
             .iter()
             .zip(&snap)
             .map(|((_, want), f)| match f {
-                Some((proto, f)) => events_of(s, *proto, f) & want,
-                None => abi::EV_CLOSE,
+                Some(Some((proto, f))) => events_of(s, *proto, f) & want,
+                Some(None) => abi::EV_CLOSE,
+                None => abi::EV_INVALID,
             })
             .collect()
     })
@@ -1747,11 +2000,11 @@ fn readiness(entries: &[(Weak<Endpoint>, u32)]) -> Result<Vec<u32>, NtStatus> {
 /// POLL over `endpoints` (each with the events it waits for); `request`
 /// is the caller's request (header and entries), returned with each
 /// entry's events. With `wait` 0 it answers at once.
-pub fn poll(irp: &Arc<Irp>, endpoints: Vec<(Arc<Endpoint>, u32)>, request: Vec<u8>, wait: bool) -> Result<Outcome, NtStatus> {
+pub fn poll(irp: &Arc<Irp>, endpoints: Vec<(Option<Arc<Endpoint>>, u32)>, request: Vec<u8>, wait: bool) -> Result<Outcome, NtStatus> {
     if endpoints.is_empty() || endpoints.len() > abi::MAX_POLL || request.len() != 8 + 16 * endpoints.len() {
         return Err(st::INVALID_PARAMETER);
     }
-    let entries: Vec<(Weak<Endpoint>, u32)> = endpoints.iter().map(|(e, w)| (Arc::downgrade(e), *w)).collect();
+    let entries: Vec<(Option<Weak<Endpoint>>, u32)> = endpoints.iter().map(|(e, w)| (e.as_ref().map(Arc::downgrade), *w)).collect();
     let now = readiness(&entries)?;
     let n = now.iter().filter(|&&e| e != 0).count() as u32;
     if n > 0 || !wait {
@@ -1761,7 +2014,9 @@ pub fn poll(irp: &Arc<Irp>, endpoints: Vec<(Arc<Endpoint>, u32)>, request: Vec<u
     let w: Weak<dyn Owner> = Arc::downgrade(&pw) as Weak<dyn Owner>;
     irp.set_owner(w);
     for (e, _) in &endpoints {
-        e.watch(&pw);
+        if let Some(e) = e {
+            e.watch(&pw);
+        }
     }
     drop(endpoints);
     // Something may have changed before the poll was registered; and an

@@ -262,6 +262,9 @@ pub struct Conn {
     persist_at: Option<u64>,
     delack_at: Option<u64>,
     keepalive_at: Option<u64>,
+    /// SIO_KEEPALIVE_VALS: this connection's idle time and probe interval
+    /// (microseconds), in place of the stack's.
+    keepalive_times: Option<(u64, u64)>,
     /// TIME-WAIT's end, or a closed socket's FIN-WAIT-2 limit.
     wait_at: Option<u64>,
     /// The tail-loss probe's timer, and RACK's reordering timer.
@@ -384,6 +387,7 @@ impl Conn {
             persist_at: None,
             delack_at: None,
             keepalive_at: None,
+            keepalive_times: None,
             wait_at: None,
             pto_at: None,
             reo_at: None,
@@ -495,6 +499,11 @@ impl Conn {
         self.sndbuf.len()
     }
 
+    /// Bytes in the send buffer: not yet sent or not yet acknowledged.
+    pub fn send_buffered(&self) -> usize {
+        self.sndbuf.len()
+    }
+
     pub fn send_space(&self) -> usize {
         self.sndbuf_cap.saturating_sub(self.sndbuf.len())
     }
@@ -502,6 +511,11 @@ impl Conn {
     /// The peer has closed its side and everything before its FIN was read.
     pub fn at_eof(&self) -> bool {
         self.fin_rcvd && self.rcvbuf.is_empty()
+    }
+
+    /// The peer's FIN has come (data before it may still be unread).
+    pub fn fin_received(&self) -> bool {
+        self.fin_rcvd
     }
 
     /// The write side is shut down.
@@ -884,7 +898,7 @@ impl Conn {
         self.last_heard = ctx.now;
         self.ka_sent = 0;
         if self.keepalive && self.keepalive_at.is_some() {
-            self.keepalive_at = Some(ctx.now + ctx.t.keepalive_idle_us);
+            self.keepalive_at = Some(ctx.now + self.ka_idle(ctx.t));
         }
         match self.state {
             State::Closed | State::Listen => {}
@@ -981,7 +995,7 @@ impl Conn {
         self.rack.fack = self.snd_una;
         self.notify = true;
         if self.keepalive {
-            self.keepalive_at = Some(ctx.now + ctx.t.keepalive_idle_us);
+            self.keepalive_at = Some(ctx.now + self.ka_idle(ctx.t));
         }
     }
 
@@ -2011,7 +2025,7 @@ impl Conn {
         }
         if self.snd_una != self.snd_max {
             // Data is outstanding: its retransmissions do the job.
-            self.keepalive_at = Some(ctx.now + ctx.t.keepalive_idle_us);
+            self.keepalive_at = Some(ctx.now + self.ka_idle(ctx.t));
             return;
         }
         if self.ka_sent >= ctx.t.keepalive_probes {
@@ -2024,7 +2038,11 @@ impl Conn {
         // <SEQ=SND.NXT-1><ACK=RCV.NXT> with no data (RFC 9293 3.8.4).
         let seq = self.snd_max.wrapping_sub(1);
         self.emit(ctx, seq, ACK, Vec::new());
-        self.keepalive_at = Some(ctx.now + ctx.t.keepalive_interval_us);
+        self.keepalive_at = Some(ctx.now + self.keepalive_times.map_or(ctx.t.keepalive_interval_us, |t| t.1));
+    }
+
+    fn ka_idle(&self, t: &Timing) -> u64 {
+        self.keepalive_times.map_or(t.keepalive_idle_us, |k| k.0)
     }
 
     // ---------------------------------------------------------- calls ----
@@ -2191,6 +2209,12 @@ impl Conn {
     pub fn set_keepalive(&mut self, on: bool, now: u64, t: &Timing) {
         self.keepalive = on;
         self.ka_sent = 0;
-        self.keepalive_at = (on && matches!(self.state, State::Established | State::CloseWait)).then_some(now + t.keepalive_idle_us);
+        self.keepalive_at = (on && matches!(self.state, State::Established | State::CloseWait)).then_some(now + self.ka_idle(t));
+    }
+
+    /// SIO_KEEPALIVE_VALS: the idle time and interval of this connection's
+    /// keep-alives (microseconds, at least a millisecond each).
+    pub fn set_keepalive_times(&mut self, idle_us: u64, interval_us: u64) {
+        self.keepalive_times = Some((idle_us.max(1000), interval_us.max(1000)));
     }
 }
