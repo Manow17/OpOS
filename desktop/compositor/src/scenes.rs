@@ -218,13 +218,14 @@ pub(crate) fn shot_masked(name: &str, masks: &[[i32; 4]]) {
 }
 
 /// `opcomp test [painter [input [text [theme [snap [controls [termtest
-/// [dialogs [tmtest]]]]]]]]]`: the screenshot scenes and the frame-time
+/// [dialogs [tmtest [store]]]]]]]]]]`: the screenshot scenes and the frame-time
 /// test; with programs, the windows scene, the input scene, the text
 /// scene, the controls scene, the menus and dialogs scene, the theme scene
 /// (themescene.rs), the shell scene (shellscene.rs), the Terminal scene
 /// (termscene.rs), the Task Manager and Settings scene (appscene.rs), the
 /// Notepad scene (notescene.rs) and the File Manager, Image Viewer and
-/// Calculator scene (filescene.rs) after them.
+/// Calculator scene (filescene.rs) after them, and the App Store's scene
+/// (storescene.rs) when given its repositories' base URL.
 pub fn run_tests(programs: &str) -> u32 {
     let mut programs = programs.split_whitespace();
     let (program, input) = (programs.next().unwrap_or(""), programs.next().unwrap_or(""));
@@ -235,6 +236,7 @@ pub fn run_tests(programs: &str) -> u32 {
     let term = programs.next().unwrap_or("");
     let dialogs = programs.next().unwrap_or("");
     let apps = programs.next().unwrap_or("");
+    let store = programs.next().unwrap_or("");
     let mut d = match Display::acquire() {
         Ok(d) => d,
         Err(s) => {
@@ -307,6 +309,10 @@ pub fn run_tests(programs: &str) -> u32 {
         failures += crate::filescene::files_scene(&mut d, folder);
         // The real programs (and the frame-time tests), beside tmtest.
         failures += crate::realscene::programs_scene(&mut d, folder);
+    }
+    if !store.is_empty() {
+        // The App Store (the repositories' base URL).
+        failures += crate::storescene::store_scene(&mut d, store);
     }
     say!("OPOS-GUI-DONE failures={failures}");
     failures

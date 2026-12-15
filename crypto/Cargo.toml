@@ -1,6 +1,6 @@
 [package]
 name = "opos-crypto"
-description = "Cryptographic primitives of OpOS, written from their specifications and tested on the host against them: ChaCha20 (RFC 8439) and the generator the kernel's random numbers come from"
+description = "Cryptographic primitives of OpOS, written from their specifications and tested on the host against them: ChaCha20 (RFC 8439) and the generator the kernel's random numbers come from, SHA-512 (FIPS 180-4) and Ed25519 (RFC 8032)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -10,6 +10,7 @@ mod netpeer;
 mod netsvc;
 mod png;
 mod qemu;
+mod store;
 mod win32;
 
 use std::env;
@@ -42,6 +43,14 @@ commands:
       --disk F[:bus]  attach disk image F (created at 2 GiB if missing);
                    bus is nvme (default), sata or virtio; repeatable
       --from-disk  boot from the first disk instead of the ISO
+  store-key new FILE      make an App Store signing key pair: the private half
+                          goes to FILE (outside the repository), the public
+                          half is printed (for desktop/pkg/keys/release.pub)
+  store-key public FILE   print the public half of a private key file
+  store-pack FOLDER OUT   make a package (a ZIP file) of FOLDER, whose
+                          opos-package.txt manifest is checked
+  store-sign REPO KEY     sign the packages in folder REPO and write its signed
+                          catalogue (catalog.txt, catalog.sig)
   help             show this text
 
 environment:
@@ -70,6 +79,9 @@ fn main() -> ExitCode {
         "guitest" => guitest(),
         "installtest" => installtest(),
         "run" => run(rest),
+        "store-key" => store::key_command(rest),
+        "store-pack" => store::pack_command(rest),
+        "store-sign" => store::sign_command(rest),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             Ok(())
@@ -117,7 +129,7 @@ const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
 const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w32own", "w32afd", "w32dns"];
 /// The desktop's programs (Phase 5), packed into the initrd.
-const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat"];
+const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat", "store", "oppkg"];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -161,7 +173,7 @@ fn build() -> Result<Binaries, String> {
     }
     step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
     let mut packages =
-        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc", "--package", "opos-nettools"];
+        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc", "--package", "opos-nettools", "--package", "opos-store", "--package", "opos-oppkg", "--package", "opos-storeapp"];
     for (package, _) in SYSTEM_DLLS {
         packages.extend(["--package", package]);
     }
@@ -296,7 +308,7 @@ fn test() -> Result<(), String> {
     if !status.success() {
         return Err("app logic tests failed".into());
     }
-    step("Crypto tests on the host (ChaCha20 against RFC 8439's vectors, the entropy pool and the generator)");
+    step("Crypto tests on the host (ChaCha20 against RFC 8439's vectors, the entropy pool and the generator; SHA-512 against NIST's examples and Windows's digests; Ed25519 against RFC 8032's vectors, altered bits refused)");
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-crypto"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("crypto tests failed".into());
@@ -305,6 +317,16 @@ fn test() -> Result<(), String> {
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-net"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("network stack tests failed".into());
+    }
+    step("HTTP client tests on the host (every split of each response, chunked and Content-Length bodies, redirects, limits, mutated responses)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-http"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("HTTP client tests failed".into());
+    }
+    step("Package tests on the host (inflate, ZIP corner cases and mutated archives, signatures over altered bytes, the installer cut short after every step, tampered repositories)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-inflate", "--package", "opos-pkg"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("package tests failed".into());
     }
     step("DNS tests on the host (names, compression, every truncation, mutated messages, pointer loops; the resolver against scripted servers on simulated time; the cache, the hosts file, RFC 6724's order)");
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-dns"]).status().map_err(|e| e.to_string())?;

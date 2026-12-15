@@ -1,0 +1,390 @@
+//! Installing, updating and removing apps, so that an interruption at
+//! any point (a power cut, the process ended) never leaves half an app.
+//!
+//! Everything goes through a [`System`]: the files under the folder apps
+//! go in (`C:\Program Files`) and the registry. The store and `oppkg`
+//! give it kernel32's files and advapi32's registry; the host tests give
+//! it a system in memory that can stop after any operation.
+//!
+//! The folders are what counts; the registry is made to agree with them:
+//!
+//! * **Install** writes the package's files into `<root>\.opos-staging\
+//!   <name>`, the manifest (`opos-package.txt`) last, and only then
+//!   renames that folder to `<root>\<name>` (a rename is one step on
+//!   OpFS and FAT: the app is there whole or not at all). Then it writes
+//!   the registry: the app's Uninstall key, as Windows lists installed
+//!   programs, and the launcher's entry.
+//! * **Update** does the same, but first renames the old version's folder
+//!   to `<root>\.opos-old\<name>`, then moves the new one in, writes the
+//!   registry, and deletes the old folder.
+//! * **Remove** renames `<root>\<name>` to `<root>\.opos-removing\<name>`
+//!   (the app is gone at once), deletes its registry keys, then the
+//!   folder.
+//!
+//! [`Installer::recover`], run before every operation (and when the
+//! store starts), finishes or undoes whatever an interruption left:
+//! staging folders are deleted; an old version whose new one never moved
+//! in is moved back; an old version whose new one did is deleted; a
+//! folder being removed is deleted, and its registry keys with it; and
+//! for every app folder the registry's entries are written again from its
+//! manifest when they are missing or name another version, and entries
+//! whose folder is gone are deleted.
+
+use crate::manifest::{MANIFEST, Manifest, Version};
+use crate::zip;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+/// A registry value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegValue {
+    Sz(String),
+    Dword(u32),
+}
+
+/// The files and registry the installer works on. Paths are Windows
+/// paths; registry keys are under HKEY_LOCAL_MACHINE. Errors are text
+/// for the user.
+pub trait System {
+    /// Whether `path` exists, and whether it is a folder.
+    fn exists(&mut self, path: &str) -> Option<bool>;
+    /// The names in folder `dir`, and whether each is a folder.
+    fn list(&mut self, dir: &str) -> Result<Vec<(String, bool)>, String>;
+    fn read(&mut self, path: &str, max: u64) -> Result<Vec<u8>, String>;
+    /// Makes folder `path` (its parent exists); fine if it exists.
+    fn make_dir(&mut self, path: &str) -> Result<(), String>;
+    /// Writes file `path` (new, or replacing one), and flushes it.
+    fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String>;
+    /// Renames a file or folder; fails if `to` exists.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
+    /// Deletes a file, or a folder and all in it; fine if it is missing.
+    fn remove_tree(&mut self, path: &str) -> Result<(), String>;
+    /// Makes key `key` (and those above it) and sets `values` in it.
+    fn reg_write(&mut self, key: &str, values: &[(&str, RegValue)]) -> Result<(), String>;
+    fn reg_read(&mut self, key: &str, name: &str) -> Option<RegValue>;
+    /// The subkeys of `key` (none when it is missing).
+    fn reg_subkeys(&mut self, key: &str) -> Vec<String>;
+    /// The values of `key` (none when it is missing).
+    fn reg_values(&mut self, key: &str) -> Vec<(String, RegValue)>;
+    /// Deletes `key` and its subkeys; fine if it is missing.
+    fn reg_delete(&mut self, key: &str) -> Result<(), String>;
+    /// Today's date (year, month, day), for InstallDate.
+    fn today(&mut self) -> (u16, u8, u8);
+}
+
+/// Where Windows lists installed programs (under HKLM).
+pub const UNINSTALL: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+/// Where the launcher finds programs (under HKLM; see the shell's
+/// programs.rs).
+pub const LAUNCHER: &str = "SOFTWARE\\OpOS\\Shell\\Programs";
+/// The folder apps go in.
+pub const PROGRAM_FILES: &str = "C:\\Program Files";
+
+const STAGING: &str = ".opos-staging";
+const OLD: &str = ".opos-old";
+const REMOVING: &str = ".opos-removing";
+
+/// A package checked and unpacked: its manifest and files (paths with
+/// `\`, folders ending in `\`), the manifest last.
+#[derive(Clone, Debug)]
+pub struct Package {
+    pub manifest: Manifest,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+impl Package {
+    /// Unpacks the ZIP archive `bytes` (whose signature the caller has
+    /// checked): every entry, the manifest at its root, the command among
+    /// the files.
+    pub fn unpack(bytes: &[u8]) -> Result<Package, String> {
+        let a = zip::read(bytes, &zip::Limits::DEFAULT).map_err(|e| e.to_string())?;
+        let mi = a.find(MANIFEST).ok_or("the package has no manifest (opos-package.txt)")?;
+        let manifest = Manifest::parse(&a.extract(mi).map_err(|e| e.to_string())?).map_err(|e| format!("its manifest: {e}"))?;
+        if a.find(&manifest.command).is_none_or(|i| a.entries[i].dir) {
+            return Err(format!("the program {} is not in the package", manifest.command));
+        }
+        let mut files = Vec::new();
+        let mut last = None;
+        for i in 0..a.entries.len() {
+            let data = a.extract(i).map_err(|e| e.to_string())?;
+            let path = a.entries[i].name.replace('/', "\\");
+            if i == mi {
+                last = Some((path, data));
+            } else {
+                files.push((path, data));
+            }
+        }
+        files.extend(last);
+        Ok(Package { manifest, files })
+    }
+
+    /// The bytes of the files.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.1.len() as u64).sum()
+    }
+}
+
+/// An app the registry lists as installed by the store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub name: String,
+    pub version: Version,
+    pub display: String,
+    pub publisher: String,
+    pub folder: String,
+    /// The repository it came from (empty for a package file).
+    pub repository: String,
+}
+
+/// The installer over a [`System`].
+pub struct Installer<'a> {
+    pub sys: &'a mut dyn System,
+    pub root: String,
+}
+
+fn sz(s: &str) -> RegValue {
+    RegValue::Sz(s.to_string())
+}
+
+impl<'a> Installer<'a> {
+    pub fn new(sys: &'a mut dyn System) -> Installer<'a> {
+        Installer { sys, root: PROGRAM_FILES.to_string() }
+    }
+
+    fn at(&self, parts: &[&str]) -> String {
+        let mut p = self.root.clone();
+        for x in parts {
+            p.push('\\');
+            p.push_str(x);
+        }
+        p
+    }
+
+    /// The apps the registry lists, by name.
+    pub fn installed(&mut self) -> Vec<Installed> {
+        let mut v = Vec::new();
+        for k in self.sys.reg_subkeys(UNINSTALL) {
+            let key = format!("{UNINSTALL}\\{k}");
+            let get = |s: &mut dyn System, n: &str| match s.reg_read(&key, n) {
+                Some(RegValue::Sz(t)) => t,
+                _ => String::new(),
+            };
+            if !get(self.sys, "OpOSPackage").eq_ignore_ascii_case(&k) {
+                continue;
+            }
+            let Ok(version) = Version::parse(&get(self.sys, "DisplayVersion")) else { continue };
+            v.push(Installed {
+                version,
+                display: get(self.sys, "DisplayName"),
+                publisher: get(self.sys, "Publisher"),
+                folder: get(self.sys, "InstallLocation"),
+                repository: get(self.sys, "OpOSRepository"),
+                name: k,
+            });
+        }
+        v.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        v
+    }
+
+    /// Finishes or undoes what an interrupted operation left (see the
+    /// module's description). Returns what it did, one line each.
+    pub fn recover(&mut self) -> Result<Vec<String>, String> {
+        let mut did = Vec::new();
+        if self.sys.exists(&self.root) != Some(true) {
+            return Ok(did);
+        }
+        let staging = self.at(&[STAGING]);
+        if self.sys.exists(&staging).is_some() {
+            self.sys.remove_tree(&staging)?;
+            did.push("deleted an unfinished installation".into());
+        }
+        let old = self.at(&[OLD]);
+        if self.sys.exists(&old) == Some(true) {
+            for (n, _) in self.sys.list(&old)? {
+                let (o, live) = (self.at(&[OLD, &n]), self.at(&[&n]));
+                if self.sys.exists(&live).is_some() {
+                    self.sys.remove_tree(&o)?;
+                    did.push(format!("{n}: deleted the version an update replaced"));
+                } else {
+                    self.sys.rename(&o, &live)?;
+                    did.push(format!("{n}: put back the version an unfinished update had moved"));
+                }
+            }
+            self.sys.remove_tree(&old)?;
+        }
+        let removing = self.at(&[REMOVING]);
+        if self.sys.exists(&removing).is_some() {
+            self.sys.remove_tree(&removing)?;
+            did.push("finished removing an app".into());
+        }
+        // The registry from the folders.
+        for (n, dir) in self.sys.list(&self.root)? {
+            if !dir || n.starts_with('.') {
+                continue;
+            }
+            let Ok(text) = self.sys.read(&self.at(&[&n, MANIFEST]), crate::manifest::MAX_MANIFEST) else { continue };
+            let Ok(m) = Manifest::parse(&text) else { continue };
+            if !m.name.eq_ignore_ascii_case(&n) {
+                continue;
+            }
+            let key = format!("{UNINSTALL}\\{n}");
+            let listed = matches!(self.sys.reg_read(&key, "OpOSPackage"), Some(RegValue::Sz(p)) if p == n);
+            let same = matches!(self.sys.reg_read(&key, "DisplayVersion"), Some(RegValue::Sz(v)) if v == m.version.to_string());
+            if !listed || !same {
+                let repository = match self.sys.reg_read(&key, "OpOSRepository") {
+                    Some(RegValue::Sz(r)) => r,
+                    _ => String::new(),
+                };
+                let size = self.folder_size(&self.at(&[&n]));
+                self.register(&m, &repository, size)?;
+                did.push(format!("{n}: registered {} again", m.version));
+            }
+        }
+        for i in self.installed() {
+            if self.sys.exists(&self.at(&[&i.name])) != Some(true) {
+                self.unregister(&i.name)?;
+                did.push(format!("{}: removed the entries of an app that is gone", i.name));
+            }
+        }
+        Ok(did)
+    }
+
+    fn folder_size(&mut self, dir: &str) -> u64 {
+        let mut total = 0;
+        let mut todo = alloc::vec![dir.to_string()];
+        while let Some(d) = todo.pop() {
+            for (n, is_dir) in self.sys.list(&d).unwrap_or_default() {
+                let p = format!("{d}\\{n}");
+                if is_dir {
+                    todo.push(p);
+                } else {
+                    total += self.sys.read(&p, u64::MAX).map_or(0, |b| b.len() as u64);
+                }
+            }
+        }
+        total
+    }
+
+    /// The launcher's entry and the Uninstall key for `m`.
+    fn register(&mut self, m: &Manifest, repository: &str, size: u64) -> Result<(), String> {
+        let folder = self.at(&[&m.name]);
+        let program = format!("{folder}\\{}", m.command.replace('/', "\\"));
+        let (y, mo, d) = self.sys.today();
+        let launcher = format!("{LAUNCHER}\\{}", m.display);
+        if let Some(RegValue::Sz(owner)) = self.sys.reg_read(&launcher, "Package") {
+            if !owner.eq_ignore_ascii_case(&m.name) {
+                return Err(format!("the launcher already has a program called {} (from {owner})", m.display));
+            }
+        }
+        // An update may change the display name: the old entry goes.
+        if let Some(RegValue::Sz(old)) = self.sys.reg_read(&format!("{UNINSTALL}\\{}", m.name), "OpOSLauncher") {
+            if old != m.display {
+                self.drop_launcher(&old, &m.name)?;
+            }
+        }
+        self.sys.reg_write(&launcher, &[("Command", sz(&format!("\"{program}\""))), ("Package", sz(&m.name))])?;
+        let uninstall = format!("oppkg.exe remove \"{}\"", m.name);
+        self.sys.reg_write(
+            &format!("{UNINSTALL}\\{}", m.name),
+            &[
+                ("DisplayName", sz(&m.display)),
+                ("DisplayVersion", sz(&m.version.to_string())),
+                ("Publisher", sz(&m.publisher)),
+                ("InstallLocation", sz(&folder)),
+                ("DisplayIcon", sz(&program)),
+                ("UninstallString", sz(&uninstall)),
+                ("QuietUninstallString", sz(&uninstall)),
+                ("InstallDate", sz(&format!("{y:04}{mo:02}{d:02}"))),
+                ("EstimatedSize", RegValue::Dword(size.div_ceil(1024).min(u64::from(u32::MAX)) as u32)),
+                ("NoModify", RegValue::Dword(1)),
+                ("NoRepair", RegValue::Dword(1)),
+                ("OpOSPackage", sz(&m.name)),
+                ("OpOSLauncher", sz(&m.display)),
+                ("OpOSRepository", sz(repository)),
+            ],
+        )
+    }
+
+    fn drop_launcher(&mut self, display: &str, name: &str) -> Result<(), String> {
+        let key = format!("{LAUNCHER}\\{display}");
+        if matches!(self.sys.reg_read(&key, "Package"), Some(RegValue::Sz(p)) if p.eq_ignore_ascii_case(name)) {
+            self.sys.reg_delete(&key)?;
+        }
+        Ok(())
+    }
+
+    fn unregister(&mut self, name: &str) -> Result<(), String> {
+        let key = format!("{UNINSTALL}\\{name}");
+        if let Some(RegValue::Sz(display)) = self.sys.reg_read(&key, "OpOSLauncher") {
+            self.drop_launcher(&display, name)?;
+        }
+        self.sys.reg_delete(&key)
+    }
+
+    /// Installs `p` (or updates the installed version to it).
+    /// `progress` hears the bytes written so far.
+    pub fn install(&mut self, p: &Package, repository: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        self.recover()?;
+        let name = &p.manifest.name;
+        // Checked before anything changes: the launcher's name is free.
+        if let Some(RegValue::Sz(owner)) = self.sys.reg_read(&format!("{LAUNCHER}\\{}", p.manifest.display), "Package") {
+            if !owner.eq_ignore_ascii_case(name) {
+                return Err(format!("the launcher already has a program called {} (from {owner})", p.manifest.display));
+            }
+        }
+        self.sys.make_dir(&self.root)?;
+        let staging_root = self.at(&[STAGING]);
+        self.sys.make_dir(&staging_root)?;
+        let staging = self.at(&[STAGING, name]);
+        self.sys.make_dir(&staging)?;
+        let total = p.size();
+        let mut done = 0;
+        for (path, data) in &p.files {
+            let full = format!("{staging}\\{}", path.trim_end_matches('\\'));
+            // Folders above the file, then the file.
+            let mut at = staging.clone();
+            let parts: Vec<&str> = path.trim_end_matches('\\').split('\\').collect();
+            for (i, part) in parts.iter().enumerate() {
+                at = format!("{at}\\{part}");
+                if i + 1 < parts.len() || path.ends_with('\\') {
+                    self.sys.make_dir(&at)?;
+                }
+            }
+            if !path.ends_with('\\') {
+                self.sys.write(&full, data)?;
+            }
+            done += data.len() as u64;
+            progress(done, total);
+        }
+        let live = self.at(&[name]);
+        if self.sys.exists(&live).is_some() {
+            self.sys.make_dir(&self.at(&[OLD]))?;
+            self.sys.rename(&live, &self.at(&[OLD, name]))?;
+            self.sys.rename(&staging, &live)?;
+            self.register(&p.manifest, repository, total)?;
+            self.sys.remove_tree(&self.at(&[OLD]))?;
+        } else {
+            self.sys.rename(&staging, &live)?;
+            self.register(&p.manifest, repository, total)?;
+        }
+        self.sys.remove_tree(&staging_root)?;
+        Ok(())
+    }
+
+    /// Removes app `name`.
+    pub fn remove(&mut self, name: &str) -> Result<(), String> {
+        self.recover()?;
+        let live = self.at(&[name]);
+        let known = self.installed().iter().any(|i| i.name.eq_ignore_ascii_case(name));
+        if !known || self.sys.exists(&live) != Some(true) {
+            return Err(format!("{name} is not installed"));
+        }
+        let gone = self.at(&[REMOVING]);
+        self.sys.make_dir(&gone)?;
+        self.sys.rename(&live, &self.at(&[REMOVING, name]))?;
+        self.unregister(name)?;
+        self.sys.remove_tree(&gone)?;
+        Ok(())
+    }
+}

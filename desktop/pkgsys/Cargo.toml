@@ -1,0 +1,17 @@
+[package]
+name = "opos-pkgsys"
+description = "The system under opos-pkg for store.exe and oppkg.exe: kernel32's files, advapi32's registry, Winsock connections, the store's settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[dependencies]
+opos-winapp = { path = "../winapp" }
+opos-pkg = { path = "../pkg" }
+opos-http = { path = "../../net/http" }

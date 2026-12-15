@@ -10,6 +10,8 @@
 //!   guest's FIN), `source N` (N bytes of [`pattern`], then FIN) or
 //!   `sink N` (reads to the guest's FIN, then answers `ok N` if it got
 //!   N bytes of the pattern, or `bad ...`).
+//! * [`HttpRepo`]: an HTTP/1.1 server of the App Store's test
+//!   repositories (the GUI test's store scenes).
 
 use crate::netpeer::tcp::pattern;
 use std::io::{Read, Write};
@@ -177,6 +179,98 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
     }
 }
 
+/// An HTTP/1.1 server for the store's test repositories: GET of the paths
+/// in its map (Content-Length bodies; signature files chunked, to
+/// exercise the client's chunked reading; `/update/catalog.txt`
+/// redirected to `catalog-now.txt`), 404 for anything else. One request
+/// per connection, then the server closes. Listens on 127.0.0.1 only,
+/// for as long as the value lives.
+pub struct HttpRepo {
+    pub port: u16,
+    /// Requests answered (any status).
+    pub served: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl HttpRepo {
+    pub fn start(files: std::collections::BTreeMap<String, Vec<u8>>) -> Result<HttpRepo, String> {
+        let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("HTTP repository on 127.0.0.1: {e}"))?;
+        let port = l.local_addr().map_err(|e| e.to_string())?.port();
+        l.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let files = Arc::new(files);
+        let served = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (n, halt) = (served.clone(), stop.clone());
+        thread::spawn(move || {
+            while !halt.load(Ordering::Relaxed) {
+                match l.accept() {
+                    Ok((s, _)) => {
+                        let (n, files) = (n.clone(), files.clone());
+                        thread::spawn(move || {
+                            if http_serve(s, &files).is_ok() {
+                                n.fetch_add(1, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Ok(HttpRepo { port, served, stop })
+    }
+}
+
+impl Drop for HttpRepo {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// One request of [`HttpRepo`].
+fn http_serve(mut s: TcpStream, files: &std::collections::BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
+    s.set_nonblocking(false)?;
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut head = Vec::new();
+    let mut b = [0u8; 1024];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = s.read(&mut b)?;
+        if n == 0 || head.len() > 16 * 1024 {
+            return Err(std::io::Error::other("no request"));
+        }
+        head.extend_from_slice(&b[..n]);
+    }
+    let text = String::from_utf8_lossy(&head);
+    let mut words = text.split_whitespace();
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let mut out = Vec::new();
+    if method != "GET" {
+        out.extend_from_slice(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    } else if path == "/update/catalog.txt" {
+        out.extend_from_slice(b"HTTP/1.1 302 Found\r\nLocation: catalog-now.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    } else if let Some(body) = files.get(path) {
+        if path.ends_with(".sig") {
+            out.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            for c in body.chunks(37) {
+                out.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+                out.extend_from_slice(c);
+                out.extend_from_slice(b"\r\n");
+            }
+            out.extend_from_slice(b"0\r\n\r\n");
+        } else {
+            out.extend_from_slice(format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
+            out.extend_from_slice(body);
+        }
+    } else {
+        out.extend_from_slice(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot found");
+    }
+    s.write_all(&out)?;
+    s.flush()?;
+    let _ = s.shutdown(Shutdown::Write);
+    // Let the client read to the close before the socket goes.
+    let _ = s.read(&mut b);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +338,24 @@ mod tests {
             assert_eq!(&b[..len], &d[..]);
         }
         assert_eq!(e.echoed.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn the_http_repository_serves_its_files() {
+        let mut files = std::collections::BTreeMap::new();
+        files.insert("/r/a.txt".to_string(), b"hello".to_vec());
+        files.insert("/r/a.txt.sig".to_string(), vec![b'x'; 100]);
+        let h = HttpRepo::start(files).unwrap();
+        let get = |path: &str| {
+            let mut s = TcpStream::connect(("127.0.0.1", h.port)).unwrap();
+            s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
+            let mut v = Vec::new();
+            s.read_to_end(&mut v).unwrap();
+            String::from_utf8_lossy(&v).to_string()
+        };
+        assert!(get("/r/a.txt").ends_with("Content-Length: 5\r\nConnection: close\r\n\r\nhello"));
+        assert!(get("/r/a.txt.sig").contains("Transfer-Encoding: chunked"));
+        assert!(get("/nothing").starts_with("HTTP/1.1 404"));
+        assert!(get("/update/catalog.txt").contains("Location: catalog-now.txt"));
     }
 }

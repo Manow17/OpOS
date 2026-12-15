@@ -155,11 +155,20 @@ name = "opos-hive"
 version = "0.1.0"
 
 [[package]]
+name = "opos-http"
+version = "0.1.0"
+
+[[package]]
 name = "opos-image"
 version = "0.1.0"
 dependencies = [
  "opos-gfx",
+ "opos-inflate",
 ]
+
+[[package]]
+name = "opos-inflate"
+version = "0.1.0"
 
 [[package]]
 name = "opos-iphlpapi"
@@ -247,12 +256,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-oppkg"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-pkg",
+ "opos-pkgsys",
+ "opos-winapp",
+]
+
+[[package]]
 name = "opos-opsh"
 version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-pkg"
+version = "0.1.0"
+dependencies = [
+ "opos-crypto",
+ "opos-http",
+ "opos-inflate",
+]
+
+[[package]]
+name = "opos-pkgsys"
+version = "0.1.0"
+dependencies = [
+ "opos-http",
+ "opos-pkg",
+ "opos-winapp",
 ]
 
 [[package]]
@@ -294,6 +332,28 @@ dependencies = [
 [[package]]
 name = "opos-storage"
 version = "0.1.0"
+
+[[package]]
+name = "opos-store"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gfx",
+ "opos-pkg",
+ "opos-pkgsys",
+ "opos-winabi",
+ "opos-winapp",
+]
+
+[[package]]
+name = "opos-storeapp"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-winapp",
+]
 
 [[package]]
 name = "opos-taskmgr"
@@ -438,6 +498,8 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "opos-crypto",
  "opos-gfx",
+ "opos-pkg",
  "opos-storage",
 ]

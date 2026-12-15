@@ -5,7 +5,8 @@
 //!   BI_RLE8, BI_BITFIELDS and BI_ALPHABITFIELDS; top-down and bottom-up);
 //! * [`png`]: PNG (every colour type and bit depth, PLTE and tRNS, the five
 //!   filters, Adam7 interlacing), over [`inflate`] (DEFLATE and zlib) and
-//!   [`crc`] (the chunks' CRC-32);
+//!   [`crc`] (the chunks' CRC-32), both from `opos-inflate`, which the
+//!   package installer's ZIP reader shares;
 //! * [`jpeg`]: baseline sequential JPEG (SOF0, and SOF1 with 8-bit
 //!   samples): Huffman coding, any sampling factors that divide the
 //!   largest (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1...), restart markers,
@@ -37,8 +38,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod bmp;
-pub mod crc;
 pub mod inflate;
+pub use opos_inflate::crc;
 pub mod jpeg;
 pub mod png;
 

@@ -723,7 +723,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 6, 7, 8, 9, 10a, 10b, 10c, 10d and 10e done)
+## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 6, 7, 8, 9, 10a, 10b, 10c, 10d, 10e, 11 and 12 done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -1357,6 +1357,27 @@ fail the suite.
     nothing behind (the disk read back afterwards); a tampered package and
     a catalogue signed by another key are refused with a message;
     OPOS-METRIC `store_install`.
+    *Built as planned, with these differences:* the keys a system trusts
+    are the registry's (`HKLM\SOFTWARE\OpOS\Store\TrustedKeys`) and
+    also the release key built into `opos-pkg` from
+    `desktop/pkg/keys/release.pub`, which holds no key yet: the user makes
+    it offline (`cargo xtask store-key new`) and commits its public half;
+    the test key's private half is in `desktop/pkg/keys` under a name that
+    says it is not secret, trusted only by the images the harness tests.
+    Two more crates than planned: `opos-inflate` (`desktop/inflate`, the
+    inflate both `opos-image` and `opos-pkg` use) and `opos-pkgsys`
+    (`desktop/pkgsys`, the installer's files and registry on kernel32 and
+    advapi32 and HTTP over Winsock, shared by `store.exe` and
+    `oppkg.exe`). `opos-pkg` writes ZIP files too (its own deflate: LZ77
+    and fixed Huffman codes), for `cargo xtask store-pack`, which with
+    `store-sign` makes and signs a repository. The ZIP reader takes `\`
+    in names as `/`, because Windows PowerShell 5.1's `Compress-Archive`
+    writes them. The store installs on its window's thread, painting the
+    progress as it goes (the window does not answer while a package
+    downloads). The kernel's default environment gained `ProgramFiles`.
+    The test app is a small Rust program, `helloapp.exe`, that shows the
+    version its manifest gives. The App Store is in the launcher, not
+    pinned.
 13. **Exit tests and the review of the phase.** Ordinary Winsock programs
     in `net/tests/apps`, with nothing of OpOS in them: an echo server on a
     completion port, a chat server on select with its clients, and an

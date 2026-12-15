@@ -68,6 +68,7 @@ pub fn default_environment(system_drive: char) -> Vec<u16> {
         alloc::format!("PATH={system_drive}:\\Windows\\System32"),
         alloc::string::String::from("PATHEXT=.COM;.EXE;.BAT;.CMD"),
         alloc::string::String::from("PROCESSOR_ARCHITECTURE=AMD64"),
+        alloc::format!("ProgramFiles={system_drive}:\\Program Files"),
         alloc::format!("SystemDrive={system_drive}:"),
         alloc::format!("SystemRoot={system_drive}:\\Windows"),
         alloc::format!("TEMP={system_drive}:\\Temp"),

@@ -34,6 +34,7 @@ const BUILT_IN: &[(&str, &str, bool, &str)] = &[
     ("File Manager", "files.exe", true, "OpOS File Manager"),
     ("Image Viewer", "viewer.exe", true, "OpOS Image Viewer"),
     ("Calculator", "calc.exe", true, "OpOS Calculator"),
+    ("App Store", "store.exe", false, "OpOS Store"),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

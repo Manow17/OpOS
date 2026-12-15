@@ -1,4 +1,4 @@
-//! CRC-32 as PNG's chunks use it (ISO 3309 / ITU-T V.42: the reflected
+//! CRC-32 as PNG's chunks and ZIP's entries use it (ISO 3309 / ITU-T V.42: the reflected
 //! polynomial 0xEDB88320, starting from and finished with all ones),
 //! eight bytes at a time through eight tables made at compile time.
 

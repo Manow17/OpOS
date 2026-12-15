@@ -1,0 +1,4 @@
+# The public half of OpOS's store TEST key (TEST-KEY-NOT-SECRET.seed). Test
+# images add it to HKLM\SOFTWARE\OpOS\Store\TrustedKeys for their run; nothing
+# else trusts it.
+d77d3b109456ca79bd972db55fbf42de02240b129d44aa0208345e2ce9723dc8

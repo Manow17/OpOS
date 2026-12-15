@@ -484,6 +484,11 @@ fn clock() -> u64 {
 /// Mounts (a copy of) the image's OpFS volume, checks it with fsck, and
 /// gives `f` the volume and `\ctests`.
 fn with_disk<T>(image: &Path, f: impl FnOnce(&mut Opfs<Part<FileDisk>>, Ino) -> Result<T, String>) -> Result<T, String> {
+    with_disk_at(image, "/ctests", f)
+}
+
+/// The same with folder `at` (from the root, `/` between names).
+fn with_disk_at<T>(image: &Path, at: &str, f: impl FnOnce(&mut Opfs<Part<FileDisk>>, Ino) -> Result<T, String>) -> Result<T, String> {
     let copy = image.with_extension("read.img");
     fs::copy(image, &copy).map_err(|e| format!("copying {}: {e}", image.display()))?;
     let result = (|| {
@@ -497,7 +502,7 @@ fn with_disk<T>(image: &Path, f: impl FnOnce(&mut Opfs<Part<FileDisk>>, Ino) -> 
         if !errors.is_empty() {
             return Err(format!("fsck of the test disk found: {}", errors.join("; ")));
         }
-        let dir = v.resolve("/ctests").map_err(e)?;
+        let dir = v.resolve(at).map_err(e)?;
         f(&mut v, dir)
     })();
     let _ = fs::remove_file(&copy);
@@ -571,6 +576,37 @@ pub fn read_tree(image: &Path, folder: &str) -> Result<BTreeMap<String, Option<V
                     let mut buf = vec![0u8; size as usize];
                     f.read(entry.ino, 0, &mut buf).map_err(e)?;
                     out.insert(path, Some(buf));
+                }
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Everything under folder `folder` at the root of the image's volume
+/// (as [`read_tree`]); an error if the folder is missing.
+pub fn read_root_tree(image: &Path, folder: &str) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
+    with_disk_at(image, "/", |f, root| {
+        let e = |e| format!("OpFS: {e:?}");
+        let start = match f.lookup(root, folder).map_err(e)? {
+            Some((ino, Kind::Dir)) => ino,
+            _ => return Err(format!("no folder \\{folder} on the test disk")),
+        };
+        let mut out = BTreeMap::new();
+        let mut todo = vec![(String::new(), start)];
+        while let Some((prefix, at)) = todo.pop() {
+            let mut cookie = 0;
+            while let Some((entry, next)) = f.readdir(at, cookie).map_err(e)? {
+                cookie = next;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                let path = if prefix.is_empty() { entry.name.clone() } else { format!("{prefix}\\{}", entry.name) };
+                if entry.kind == Kind::Dir {
+                    todo.push((path.clone(), entry.ino));
+                    out.insert(path, None);
+                } else {
+                    out.insert(path, Some(Vec::new()));
                 }
             }
         }

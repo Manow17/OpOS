@@ -1,0 +1,15 @@
+[package]
+name = "opos-pkg"
+description = "OpOS's packages and their installer: ZIP archives (PKWARE APPNOTE, stored and deflated), manifests and catalogues, Ed25519 signatures, installing into Program Files through a staging folder with recovery after an interruption, repositories over HTTP or in folders; no I/O of its own, tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-crypto = { path = "../../crypto" }
+opos-http = { path = "../../net/http" }
+opos-inflate = { path = "../inflate" }

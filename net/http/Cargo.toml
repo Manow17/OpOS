@@ -1,0 +1,10 @@
+[package]
+name = "opos-http"
+description = "OpOS's small HTTP/1.1 client for the App Store (RFC 9110 and 9112: GET, Content-Length and chunked bodies, same-host redirects); responses parsed as hostile input; no I/O of its own, tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

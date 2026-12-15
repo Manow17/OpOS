@@ -201,6 +201,15 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     } else {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
     }
+    // The store's scenes: the test repositories over HTTP on the host
+    // (127.0.0.1 only, while this run lasts), reached through slirp.
+    let repo = match &disk_image {
+        Some(_) => {
+            let exe = crate::read(&crate::root().join("target").join(crate::USER_TARGET).join("release").join("helloapp.exe"))?;
+            Some(crate::netsvc::HttpRepo::start(crate::store::test_repositories(&exe)?)?)
+        }
+        None => None,
+    };
     let port = qemu::free_port()?;
     let mut cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
@@ -220,8 +229,9 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     // A network adapter on QEMU's user-mode network, whose addresses are
     // fixed (10.0.2.15 by DHCP, the MAC chosen here).
     cmd.args(crate::netpeer::slirp_args(crate::netpeer::Model::VirtioNet));
+    let base = repo.as_ref().map(|r| format!("http://10.0.2.2:{}/", r.port));
     let mut s = Session::start(cmd, None, false)?;
-    let mut outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), display);
+    let mut outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), base.as_deref(), display);
     // OpOS shuts down (writing its volumes out) before the File Manager's
     // work is read from the disk.
     if outcome.is_ok() && disk_image.is_some() {
@@ -232,10 +242,12 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     }
     let (lines, stderr) = s.finish();
     if let (Ok(_), Some(image)) = (&outcome, &disk_image) {
-        if let Err(e) = check_pictures(image, &pictures) {
+        if let Err(e) = check_pictures(image, &pictures).and_then(|()| check_program_files(image)) {
             outcome = Err(e);
         }
     }
+    let served = repo.as_ref().map_or(0, |r| r.served.load(std::sync::atomic::Ordering::Relaxed));
+    drop(repo);
     let log = dir.join(format!("gui{tag}-serial.log"));
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
     let summary = outcome.map_err(|e| {
@@ -244,6 +256,9 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     })?;
     let backend = display.backend();
     let mut report = format!("{summary}\n");
+    if served > 0 {
+        println!("    [{backend}] the store's test repository answered {served} HTTP requests");
+    }
     for l in &lines {
         if let Some((_, m)) = l.split_once("OPOS-METRIC ") {
             println!("    [{backend}] {m}");
@@ -519,6 +534,58 @@ const FILE_SCENES: &[&str] = &[
     "calc-functions",
 ];
 
+/// The App Store's scene's screenshots (after the real programs').
+const STORE_SCENES: &[&str] = &[
+    "store-browse",
+    "store-installed",
+    "store-app",
+    "store-update",
+    "store-updated",
+    "store-tampered",
+    "store-badkey",
+    "store-remove",
+    "store-removed",
+    "store-launcher-gone",
+];
+
+/// Checks what the App Store's scene logged: the catalogue loaded, Hello
+/// App 1.0 installed (with its install time measured) and started from
+/// the launcher as 1.0, updated to 1.1 and started as 1.1, the tampered
+/// package and the other key's catalogue refused, Hello App removed.
+fn check_store(lines: &[String]) -> Result<(), String> {
+    let has = |what: &str| lines.iter().any(|l| l.contains(what));
+    let mut missing = Vec::new();
+    for want in [
+        "store: catalogue: 2 apps, 0 installed",
+        "store: installed Hello 1.0",
+        "OPOS-METRIC store_install",
+        "storeapp: version 1.0 running from C:\\Program Files\\Hello",
+        "store: catalogue: 2 apps, 1 installed",
+        "store: updated Hello 1.1",
+        "storeapp: version 1.1 running from C:\\Program Files\\Hello",
+        "store: refused: Tampered App 1.0 was refused: the package is not the one the signed catalogue lists",
+        "store: refused: The catalogue was refused: it is signed by a key this system does not trust",
+        "store: remove Hello? yes",
+        "store: removed Hello",
+    ] {
+        if !has(want) {
+            missing.push(want);
+        }
+    }
+    if has("store: installed Tampered") {
+        return Err("the store installed the tampered package".into());
+    }
+    if missing.is_empty() { Ok(()) } else { Err(format!("the App Store's scene did not log: {missing:?}")) }
+}
+
+/// After the store's scene removed the app it installed, `\Program Files`
+/// on the disk read back holds nothing: no app's folder, no staging or
+/// leftover folder.
+fn check_program_files(image: &Path) -> Result<(), String> {
+    let got = ctests::read_root_tree(image, "Program Files")?;
+    if got.is_empty() { Ok(()) } else { Err(format!("after the store removed its app \\Program Files still holds {:?}", got.keys().collect::<Vec<_>>())) }
+}
+
 /// The real programs' scene's files (desktop/tests/apps): Orbits built
 /// with MSVC /MT, Swatches with MinGW-w64 UCRT, Order with MSVC /MD (each
 /// with the first toolchain when its own is missing), under the names
@@ -601,7 +668,8 @@ fn apply_masks(img: &mut Rgb, line: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 9]>, display: qemu::Display) -> Result<String, String> {
+#[allow(clippy::too_many_arguments)]
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 9]>, store: Option<&str>, display: qemu::Display) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
@@ -630,8 +698,23 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                     return Err(format!("registering {key} for the launcher: {}", l.trim()));
                 }
             }
+            // The store's: the main test repository, and the test key
+            // trusted (by this run's system only).
+            if let Some(base) = store {
+                for (key, name, value) in [
+                    ("HKLM\\SOFTWARE\\OpOS\\Store".to_string(), "Repository".to_string(), format!("{base}main/")),
+                    (format!("HKLM\\{}", opos_pkg::sign::TRUSTED_KEYS), opos_pkg::sign::TEST_KEY_NAME.to_string(), crate::store::test_public_hex()),
+                ] {
+                    s.send_serial(&format!("reg set {key} {name} {value}\n"))?;
+                    let l = s.wait_for(|l| l.contains("OPOS-REG"), secs(20)).ok_or("the kernel shell did not answer `reg set`")?;
+                    if !l.contains(&format!("OPOS-REG set {name}")) {
+                        return Err(format!("setting the store's {name}: {}", l.trim()));
+                    }
+                }
+            }
             s.send_serial(&format!(
-                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te} {letter}\\ctests\\{dl} {letter}\\ctests\\{tm}\n"
+                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te} {letter}\\ctests\\{dl} {letter}\\ctests\\{tm}{}\n",
+                store.map_or(String::new(), |b| format!(" {b}"))
             ))?;
             scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
             scenes.extend(["controls", "controls-light", "controls-dropped"]);
@@ -642,6 +725,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             scenes.extend(APP_SCENES);
             scenes.extend(FILE_SCENES);
             scenes.extend(PROGRAM_SCENES);
+            if store.is_some() {
+                scenes.extend(STORE_SCENES);
+            }
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -786,6 +872,11 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         }
         if let Err(e) = check_programs(&s.lines) {
             failures.push(e);
+        }
+        if store.is_some() {
+            if let Err(e) = check_store(&s.lines) {
+                failures.push(e);
+            }
         }
     }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);

@@ -1,0 +1,12 @@
+# The public half of the OpOS store's RELEASE key (an Ed25519 public key, 64 hex
+# digits on the first line that is not a comment). Every OpOS build trusts the key
+# written here, besides the keys in HKLM\SOFTWARE\OpOS\Store\TrustedKeys.
+#
+# No release key exists yet. Its owner makes it offline, on a machine of their
+# own, with
+#
+#     cargo xtask store-key new D:\somewhere\outside\the\repository\release.seed
+#
+# which writes the private half to that file and prints the public half. Only the
+# public half goes here (a line of 64 hex digits below these comments); the
+# private half must never be committed. See keys/README.md.

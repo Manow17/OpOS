@@ -4973,6 +4973,163 @@ codes; the GUI test's `terminal-ping`, `terminal-ipconfig`,
 secret); the install test sets a static address through `settings
 /network static`, sees it in `net` at once and again after a reboot.
 
+### The App Store and the installer (piece 12 built)
+
+```
+ store.exe (window)   oppkg.exe (console)          both user mode, on Win32
+          └──────┬──────┘
+ opos-pkgsys (desktop/pkgsys): the System and Connector below on kernel32,
+   advapi32 and ws2_32; the store's settings and trusted keys from HKLM
+ opos-pkg (desktop/pkg, no_std + alloc): ZIP read and write, deflate,
+   manifests and catalogues, signatures, repositories (http: and folders),
+   the installer and its recovery; no I/O of its own
+ opos-http (net/http, no_std + alloc): an HTTP/1.1 client with no I/O of
+   its own: requests out, bytes in, a response or an error
+ opos-inflate (desktop/inflate): inflate, zlib, CRC-32, Adler-32 (moved out
+   of opos-image, which uses it)
+ opos-crypto (crypto/): SHA-512 (FIPS 180-4), Ed25519 (RFC 8032)
+```
+
+**Crypto.** `sha512.rs` is FIPS 180-4's SHA-512, checked against NIST's
+examples, a million `a`s, and 21 digests Windows's own SHA512 class
+computed over lengths around the padding's edges. `ed25519.rs` is RFC
+8032's Ed25519: the field modulo 2^255-19 in five 51-bit limbs with
+128-bit products, points in extended coordinates with the RFC's
+addition and doubling formulas, the constants (d, sqrt(-1), the base
+point) computed once from their definitions and checked against the
+RFC's decimal values. Signing handles secrets in constant time: scalar
+multiplication is double-and-add-always with a masked select, scalars are
+reduced modulo L bit by bit with a masked subtraction, and the expanded
+secret is wiped when the key is dropped. Verification refuses S at or
+above L and a non-canonical point encoding, and checks the cofactored
+equation [8][S]B = [8]R + [8][k]A. Tested with RFC 8032's vectors (TEST
+1, 2, 3, 1024 and SHA(abc)) and with every single-bit change to the key,
+message and signature refused.
+
+**Formats.** A package is a ZIP file (PKWARE's APPNOTE: stored and
+deflated entries, no encryption, no ZIP64, no multi-disk) holding
+`opos-package.txt` and the app's files:
+
+```
+name=Hello                 the folder under Program Files; letters, digits, - _ .
+version=1.1                numbers separated by dots, compared as numbers (1.2 = 1.2.0)
+display=Hello App          the launcher's and Uninstall key's name
+publisher=OpOS tests
+command=helloapp.exe       what the launcher starts, a file in the package
+description=The App Store's test app.
+```
+
+The reader takes the central directory as the truth and checks each
+entry's local header against it: names relative, no `.` or `..` component, no device names (`CON`,
+`NUL`, `COM1` ...), no characters Windows refuses, none ending in a dot or
+a space, at most 160 characters (so
+`C:\Program Files\<name>\` plus the name stays under MAX_PATH); no two
+entries with one name (ignoring case) or overlapping data; sizes and
+CRC-32 checked as each entry is extracted; 4,096 entries, 128 MiB an
+entry and 256 MiB in all at most. Backslashes in names are taken as
+slashes, because Windows PowerShell 5.1's `Compress-Archive` writes them.
+The writer (`store-pack`) uses its own deflate: LZ77 on hash chains and
+one block of the fixed Huffman codes, which every inflater reads; dates
+are a fixed 2026-01-01 so a package is the same bytes every time.
+
+A repository is a folder, on a web server or a disk, with `catalog.txt`,
+`catalog.sig` and each package with its signature beside it:
+
+```
+opos-catalogue 1
+[Hello]
+version=1.1
+display=Hello App
+publisher=OpOS tests
+description=The App Store's test app.
+file=hello-1.1.zip
+size=5723
+sha512=<128 hex digits>
+```
+
+**Signatures and trust.** A signature file is text: `opos-signature 1`,
+`key <64 hex digits>`, `signature <128 hex digits>`. What is signed is
+`OpOS signed file 1\0`, the kind (`catalogue` or `package`), `\0`, and
+the SHA-512 of the file, so a package's signature never passes for a
+catalogue's. The store downloads the catalogue (1 MiB at most) and its
+signature, refuses it unless the key is one this system trusts and the
+signature verifies, and only then reads it. A package must have the size
+and SHA-512 the signed catalogue gives, then its own signature must
+verify by a trusted key, then its manifest's name and version must be
+the catalogue's. Nothing is unpacked before all of that.
+
+The keys a system trusts are the REG_SZ values (64 hex digits each, any
+value name) of `HKLM\SOFTWARE\OpOS\Store\TrustedKeys`, and the release
+key built into `opos-pkg` from `desktop/pkg/keys/release.pub` when that
+file holds one. The repository's file holds no key yet: the user makes
+the real key offline (`cargo xtask store-key new FILE`, which refuses to
+write inside the repository) and commits only its public half. The test
+key (`desktop/pkg/keys/TEST-KEY-NOT-SECRET.seed`, public half
+`test.pub`) is public by design: the harness writes it into the
+registry of the images it tests and nothing else trusts it.
+`cargo xtask store-pack` and `store-sign` make and sign packages and
+catalogues; `desktop/pkg/keys/README.md` says how.
+
+**HTTP.** `opos-http` is sans-I/O: `request()` makes the bytes of a GET
+(Host, `Connection: close`, no body), a `Parser` is fed what the socket
+gives and returns the status, headers and body. It reads RFC 9112's
+message framing: Content-Length (one value, or repeated equal values),
+chunked (chunk extensions skipped, trailers read and dropped), or the
+body to the connection's close; a response with both Transfer-Encoding
+and Content-Length, an unknown transfer coding, 101, or bytes after the
+end of the message is refused; 1xx responses are skipped. Limits: the
+head 64 KiB and 100 lines, the body the caller's limit (a catalogue's 1
+MiB, a package's size from the catalogue). `get()` follows 301, 302,
+303, 307 and 308 to the same host and port only, five at most. The
+store's connector (`opos-pkgsys`) is Winsock: getaddrinfo, connect, and
+15-second send and receive timeouts. Repositories can be `file:` paths
+or plain folder paths too, read with the same size limits.
+
+**Installing.** `opos-pkg`'s installer works through a `System` trait
+(files and registry), so the host tests run it on a system in memory
+that can stop after any operation, and the store and `oppkg` on kernel32
+and advapi32. The folders are the truth and the registry follows them:
+
+* **Install** unpacks into `<Program Files>\.opos-staging\<name>`, the
+  manifest last, and renames the folder to `<Program Files>\<name>`: a
+  rename is one step, so the app is there whole or not at all. Then the
+  registry: `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\<name>`
+  with Windows's values (DisplayName, DisplayVersion, Publisher,
+  InstallLocation, DisplayIcon, UninstallString and QuietUninstallString
+  as `oppkg.exe remove "<name>"`, InstallDate, EstimatedSize, NoModify,
+  NoRepair) and OpOS's (OpOSPackage, OpOSLauncher, OpOSRepository), and
+  the launcher's entry `HKLM\SOFTWARE\OpOS\Shell\Programs\<display>`
+  (Command, Package). An app whose display name another program already
+  has in the launcher is refused before anything changes.
+* **Update** moves the old folder to `.opos-old\<name>`, the new one in,
+  writes the registry, deletes the old folder.
+* **Remove** renames the folder to `.opos-removing\<name>` (the app is
+  gone at once), deletes its keys, then the folder.
+* **Recover**, before every operation and when the store or `oppkg`
+  starts, finishes or undoes what an interruption left: staging deleted,
+  an old version moved back if its new one never arrived or deleted if
+  it did, a removal finished, and the registry rewritten from each app
+  folder's manifest (and entries without a folder deleted). The host
+  test cuts the power after every single operation of an install, an
+  update and a removal and checks that recovery leaves either the old
+  state or the new one, never a mix.
+
+`%ProgramFiles%` (`C:\Program Files`, set by the kernel's default
+environment since this piece) is the root.
+
+**The programs.** `store.exe` lists the catalogue (name, version, status
+as installed, update available or not installed, publisher), filters it
+as the search box is typed in, shows the chosen app's description, and
+installs, updates and removes with a progress bar (downloading,
+checking, installing); refusals are shown in red in the details and in a
+message box. It reads its repository from `HKLM\SOFTWARE\OpOS\Store`
+value `Repository` (or `/repo URL` on its command line). It runs the
+install on its window's thread, painting the progress synchronously:
+the window does not answer while a package downloads. `oppkg.exe`:
+`list`, `search TEXT`, `installed`, `install NAME|FILE.zip`, `update
+[NAME]`, `remove NAME`, `recover`, `keys`, each taking `/repo URL`; exit
+code 0, 1 (refused or failed) or 2 (usage).
+
 ### Hostile packets
 
 Every parser takes its input as hostile: lengths and offsets are checked
@@ -4999,7 +5156,8 @@ panic, no hang and no allocation beyond these limits:
 | NDP | messages need hop limit 255 and code 0; router advertisements only from link-local addresses; an option of length 0 refuses the message; 8 routers, 16 prefixes, 16 addresses, 32 groups and 256 redirects per interface, 8 DNS servers |
 | DHCP | the reply must match the transaction id and hardware address; options walked within the message (option overload followed once); lease times put in order (T1 below T2 below the lease) |
 | DNS | 512 bytes over UDP without EDNS(0), 1232 with it, 65,535 over TCP; names of 255 bytes and labels of 63; compression pointers only to earlier bytes; 64 records read per section; CNAME chains of 8 |
-| HTTP (the store) | headers 64 KiB and 100 lines at most; a body no longer than its catalogue entry says; timeouts on every read |
+| HTTP (the store) | the head 64 KiB and 100 lines at most, a chunked body's size lines and trailer the same; a body no longer than the caller allows (the catalogue 1 MiB, a package its catalogue entry's size); five redirects, to the same host and port only; 15-second send and receive timeouts |
+| ZIP (the store) | 4,096 entries, 128 MiB an entry, 256 MiB in all; names of 160 characters; entries' data in order and not overlapping; each entry inflated into exactly its stated size |
 | Memory | socket buffers charged to their process; everything the stack holds under one eighth of RAM |
 
 Random numbers that an attacker must not guess (sequence numbers, ports,
@@ -5224,7 +5382,19 @@ Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
   relation or reported as NOT-COMPARED with its reason.
 * **The store** (piece 12) is tested in the desktop step: the harness
   signs a test repository with a test key (its private half is in the
-  repository, trusted only by test images) and serves it over HTTP.
+  repository, trusted only by test images) and serves it over HTTP
+  (`netsvc::HttpRepo`, on 127.0.0.1 only and only for the step; package
+  signatures sent chunked, one catalogue behind a redirect, which slirp
+  reaches as 10.0.2.2). It writes the repository's address and the test
+  key into the guest's registry with the kernel shell's `reg set`, and
+  the compositor's `store` scene drives `store.exe`: install Hello App
+  1.0, start it from the launcher (it shows the version it was installed
+  as), update it to 1.1 from a second repository, try a tampered package
+  (refused, with a message box), open a third repository whose catalogue
+  another key signed (refused, the message in the window), remove the
+  app, and look for it in the launcher (gone). Afterwards the harness
+  reads the disk image back and requires `C:\Program Files` to be empty,
+  and checks the store's log lines.
 
 ### What is measured
 
@@ -5243,7 +5413,7 @@ host load (A B B A for a change, as before):
 | `net_dhcp` | link up to lease (peer, slirp) |
 | `net_dns` | a query answered by the peer, cold and from the process's cache (µs, printed by `w32dns.exe`) (piece 7) |
 | `winsock_loopback` | a C program's (`sockperf.c`) MB a second over a 32 MiB TCP transfer and TCP and UDP round trips (µs) over 127.0.0.1, on OpOS and on Windows; the C-test harness takes the lines out of the comparison and reports both sides, for scale (not compared) (piece 5) |
-| `store_install` | the test package downloaded, verified and installed |
+| `store_install` | the test package downloaded, verified and installed: bytes and milliseconds, printed by `store.exe` (piece 12) |
 
 Under TCG these say how the code compares with itself across changes,
 not what hardware would do (QEMU's slirp in particular is slower than a

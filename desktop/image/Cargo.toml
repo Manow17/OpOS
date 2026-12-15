@@ -11,3 +11,4 @@ bench = false
 
 [dependencies]
 opos-gfx = { path = "../gfx" }
+opos-inflate = { path = "../inflate" }
