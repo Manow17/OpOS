@@ -58,17 +58,17 @@ fn a_second_bind_follows_windowss_sharing_rules() {
             let (a, b) = (s.udp_open().unwrap(), s.udp_open().unwrap());
             s.set_share(a, share(m1)).unwrap();
             s.set_share(b, share(m2)).unwrap();
-            let (_, port) = s.udp_bind(a, LO, 0).unwrap();
-            assert_eq!(s.udp_bind(b, LO, port).err(), *want, "UDP {m1} then {m2}");
+            let port = s.udp_bind(a, SockAddr::v4(LO, 0)).unwrap().port;
+            assert_eq!(s.udp_bind(b, SockAddr::v4(LO, port)).err(), *want, "UDP {m1} then {m2}");
             s.close(a);
             s.close(b);
         }
     }
     // A socket's own binding is not a conflict, and another port is free.
     let a = s.udp_open().unwrap();
-    let (_, port) = s.udp_bind(a, LO, 0).unwrap();
+    let port = s.udp_bind(a, SockAddr::v4(LO, 0)).unwrap().port;
     let b = s.udp_open().unwrap();
-    assert!(s.udp_bind(b, LO, if port == 65_535 { 65_534 } else { port + 1 }).is_ok());
+    assert!(s.udp_bind(b, SockAddr::v4(LO, if port == 65_535 { 65_534 } else { port + 1 })).is_ok());
 }
 
 #[test]
@@ -95,9 +95,9 @@ fn the_ready_list_names_the_sockets_that_changed() {
     assert_eq!(ready.iter().filter(|&&r| r == d).count(), 1, "listed once");
 
     let u = s.udp_open().unwrap();
-    let (_, port) = s.udp_bind(u, LO, 0).unwrap();
+    let port = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap().port;
     let v = s.udp_open().unwrap();
-    s.udp_send_to(now, &mut w, v, LO, port, b"dgram").unwrap();
+    s.udp_send_to(now, &mut w, v, SockAddr::v4(LO, port), b"dgram").unwrap();
     settle(&mut s, &mut w, &mut now);
     assert!(s.has_ready());
     // Added to what the caller already holds, without repeats; the stack's
@@ -115,7 +115,7 @@ fn a_thousand_sockets_that_changed_are_each_listed() {
     let mut socks: Vec<(SocketId, u16)> = Vec::new();
     for _ in 0..crate::stack::READY_MAX + 5 {
         let u = s.udp_open().unwrap_or_else(|_| panic!("socket {}", socks.len()));
-        let (_, p) = s.udp_bind(u, LO, 0).unwrap();
+        let p = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap().port;
         socks.push((u, p));
         if socks.len() == 1000 {
             break;
@@ -124,7 +124,7 @@ fn a_thousand_sockets_that_changed_are_each_listed() {
     let tx = s.udp_open().unwrap();
     // Fewer than the limit (the socket table holds 1,024): each is listed.
     for (_, p) in &socks {
-        s.udp_send_to(now, &mut w, tx, LO, *p, b"x").unwrap();
+        s.udp_send_to(now, &mut w, tx, SockAddr::v4(LO, *p), b"x").unwrap();
         settle(&mut s, &mut w, &mut now);
     }
     let (ready, overflow) = s.take_ready();
@@ -154,12 +154,12 @@ fn peeking_leaves_the_data() {
     assert_eq!(s.tcp_peek(l, &mut b), Err(Error::NotConnected));
 
     let u = s.udp_open().unwrap();
-    let (_, port) = s.udp_bind(u, LO, 0).unwrap();
+    let port = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap().port;
     assert_eq!(s.udp_peek(u), Err(Error::WouldBlock));
-    s.udp_send_to(now, &mut w, c, LO, 9, b"").unwrap_err();
+    s.udp_send_to(now, &mut w, c, SockAddr::v4(LO, 9), b"").unwrap_err();
     let v = s.udp_open().unwrap();
-    s.udp_send_to(now, &mut w, v, LO, port, b"one").unwrap();
-    s.udp_send_to(now, &mut w, v, LO, port, b"three").unwrap();
+    s.udp_send_to(now, &mut w, v, SockAddr::v4(LO, port), b"one").unwrap();
+    s.udp_send_to(now, &mut w, v, SockAddr::v4(LO, port), b"three").unwrap();
     settle(&mut s, &mut w, &mut now);
     assert_eq!(s.udp_queued(u), Ok(8));
     assert_eq!(s.udp_peek(u).unwrap().data, b"one");
@@ -172,23 +172,74 @@ fn peeking_leaves_the_data() {
 fn each_icmp_error_is_reported_once_and_port_zero_can_be_sent_to() {
     let (mut s, mut w, mut now) = (Stack::new([4; 32], Timing::default()), Wire::default(), 1);
     let u = s.udp_open().unwrap();
-    s.udp_bind(u, LO, 0).unwrap();
+    s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap();
     let gone = s.udp_open().unwrap();
-    let (_, closed) = s.udp_bind(gone, LO, 0).unwrap();
+    let closed = s.udp_bind(gone, SockAddr::v4(LO, 0)).unwrap().port;
     s.close(gone);
-    s.udp_send_to(now, &mut w, u, LO, closed, b"lost").unwrap();
-    s.udp_send_to(now, &mut w, u, LO, closed, b"lost").unwrap();
+    s.udp_send_to(now, &mut w, u, SockAddr::v4(LO, closed), b"lost").unwrap();
+    s.udp_send_to(now, &mut w, u, SockAddr::v4(LO, closed), b"lost").unwrap();
     settle(&mut s, &mut w, &mut now);
     assert!(matches!(s.udp_recv(u), Err(Error::ConnectionReset { .. })));
     assert!(matches!(s.udp_recv(u), Err(Error::ConnectionReset { .. })));
     assert_eq!(s.udp_recv(u), Err(Error::WouldBlock));
     // Port 0: sent, and nobody has it.
-    assert_eq!(s.udp_send_to(now, &mut w, u, LO, 0, b"zero"), Ok(4));
+    assert_eq!(s.udp_send_to(now, &mut w, u, SockAddr::v4(LO, 0), b"zero"), Ok(4));
     settle(&mut s, &mut w, &mut now);
     assert!(matches!(s.udp_recv(u), Err(Error::ConnectionReset { .. })));
     // A connected socket forgets its peer.
-    s.udp_connect(u, LO, 9).unwrap();
-    assert_eq!(s.udp_remote(u), Ok(Some((LO, 9))));
+    s.udp_connect(u, SockAddr::v4(LO, 9)).unwrap();
+    assert_eq!(s.udp_remote(u), Ok(Some(SockAddr::v4(LO, 9))));
     s.udp_disconnect(u).unwrap();
     assert_eq!(s.udp_remote(u), Ok(None));
+}
+
+/// Piece 7 found it: a listener closed after its server closed a
+/// connection first (that connection now in TIME-WAIT) can be opened again
+/// on the same port, as on Windows; a connection still open keeps the port.
+#[test]
+fn a_listener_binds_beside_a_connection_in_time_wait() {
+    let (mut s, mut w, mut now) = (Stack::new([5; 32], Timing::default()), Wire::default(), 1);
+    let l = s.tcp_open().unwrap();
+    let at = s.tcp_bind(l, SockAddr::v4(LO, 0)).unwrap();
+    s.tcp_listen(l, 5).unwrap();
+    let c = s.tcp_open().unwrap();
+    s.tcp_connect(now, &mut w, c, at).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    let (d, _) = s.tcp_accept(l).unwrap();
+    s.close(l);
+    // The accepted connection, open, still holds the port.
+    let again = s.tcp_open().unwrap();
+    assert_eq!(s.tcp_bind(again, at), Err(Error::AddrInUse));
+    s.close(again);
+    // The server closes first, then the client: the server's side waits
+    // in TIME-WAIT, closed by its program.
+    s.tcp_close(now, &mut w, d).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    s.tcp_close(now, &mut w, c).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    let waiting = s.tcp_sockets().into_iter().filter(|t| t.local == Some(at)).collect::<Vec<_>>();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].orphan && waiting[0].state == State::TimeWait);
+    // A new listener on the same port works.
+    let l2 = s.tcp_open().unwrap();
+    assert_eq!(s.tcp_bind(l2, at), Ok(at));
+    s.tcp_listen(l2, 5).unwrap();
+    let c2 = s.tcp_open().unwrap();
+    s.tcp_connect(now, &mut w, c2, at).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    assert!(s.tcp_accept(l2).is_ok());
+    // A connection in TIME-WAIT that its program has not closed still
+    // holds its port.
+    let c3 = s.tcp_open().unwrap();
+    let from = s.tcp_bind(c3, SockAddr::v4(LO, 0)).unwrap();
+    s.tcp_connect(now, &mut w, c3, at).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    let (d3, _) = s.tcp_accept(l2).unwrap();
+    s.tcp_shutdown(now, &mut w, c3).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    s.tcp_shutdown(now, &mut w, d3).unwrap();
+    settle(&mut s, &mut w, &mut now);
+    assert_eq!(s.tcp_sockets().into_iter().find(|t| t.id == c3).unwrap().state, State::TimeWait);
+    let other = s.tcp_open().unwrap();
+    assert_eq!(s.tcp_bind(other, from), Err(Error::AddrInUse));
 }

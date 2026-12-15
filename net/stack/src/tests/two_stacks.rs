@@ -67,8 +67,8 @@ fn one_run(seed: u64, loss: u64, dup: u64) -> (usize, usize) {
     b.poll(0, &mut wb);
     let sa = a.udp_open().unwrap();
     let sb = b.udp_open().unwrap();
-    a.udp_bind(sa, Ipv4::UNSPECIFIED, 1111).unwrap();
-    b.udp_bind(sb, Ipv4::UNSPECIFIED, 2222).unwrap();
+    a.udp_bind(sa, SockAddr::v4(Ipv4::UNSPECIFIED, 1111)).unwrap();
+    b.udp_bind(sb, SockAddr::v4(Ipv4::UNSPECIFIED, 2222)).unwrap();
     let ea = a.echo_open().unwrap();
     let mut link = Link { rng: Rng(seed | 1), loss, dup, flight: BTreeMap::new(), seq: 0 };
     let mut sent_ab = BTreeSet::new();
@@ -83,14 +83,14 @@ fn one_run(seed: u64, loss: u64, dup: u64) -> (usize, usize) {
         let mut d = vec![(k % 251) as u8; len];
         d[..len.min(4)].copy_from_slice(&k.to_be_bytes()[..len.min(4)]);
         if k % 2 == 0 {
-            a.udp_send_to(t, &mut wa, sa, B, 2222, &d).unwrap();
+            a.udp_send_to(t, &mut wa, sa, SockAddr::v4(B, 2222), &d).unwrap();
             sent_ab.insert(d);
         } else {
-            b.udp_send_to(t, &mut wb, sb, A, 1111, &d).unwrap();
+            b.udp_send_to(t, &mut wb, sb, SockAddr::v4(A, 1111), &d).unwrap();
             sent_ba.insert(d);
         }
         if k % 10 == 0 {
-            a.echo_send(t, &mut wa, ea, B, k as u16, &[7; 2000], false).unwrap();
+            a.echo_send(t, &mut wa, ea, IpAddr::from(B), k as u16, &[7; 2000], false).unwrap();
         }
         // Let the link run for a while.
         let until = t + 20_000;
@@ -128,7 +128,7 @@ fn one_run(seed: u64, loss: u64, dup: u64) -> (usize, usize) {
         while let Ok(e) = a.echo_recv(ea) {
             match e {
                 EchoEvent::Reply { from, data, .. } => {
-                    assert_eq!((from, data.len()), (B, 2000), "seed {seed}");
+                    assert_eq!((from, data.len()), (IpAddr::V4(B), 2000), "seed {seed}");
                     assert!(data.iter().all(|&x| x == 7), "seed {seed}: echo data changed");
                     pings += 1;
                 }

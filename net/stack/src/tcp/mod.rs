@@ -226,11 +226,20 @@ pub fn isn(secret: &[u8; 32], local: SockAddr, remote: SockAddr, now_us: u64) ->
     for a in [local.addr, remote.addr] {
         match a {
             IpAddr::V4(v) => id.extend_from_slice(&v.0),
-            IpAddr::V6(v) => id.extend_from_slice(&v),
+            IpAddr::V6(v) => id.extend_from_slice(&v.0),
         }
     }
     id.extend_from_slice(&local.port.to_be_bytes());
     id.extend_from_slice(&remote.port.to_be_bytes());
+    let out = keyed_hash(secret, &id);
+    let f = u32::from_le_bytes([out[32], out[33], out[34], out[35]]);
+    ((now_us / 4) as u32).wrapping_add(f)
+}
+
+/// The keyed hash [`isn`] uses (also RFC 7217's pseudo-random function
+/// for IPv6 interface identifiers): ChaCha20 blocks chained over `id` in
+/// 12-byte nonces under `secret`; the last block.
+pub fn keyed_hash(secret: &[u8; 32], id: &[u8]) -> [u8; 64] {
     let mut key = *secret;
     let mut out = [0u8; 64];
     for (k, chunk) in id.chunks(12).enumerate() {
@@ -241,8 +250,7 @@ pub fn isn(secret: &[u8; 32], local: SockAddr, remote: SockAddr, now_us: u64) ->
         out = opos_crypto::chacha20::block(&key, (k as u32) << 8 | id.len() as u32, &nonce);
         key.copy_from_slice(&out[..32]);
     }
-    let f = u32::from_le_bytes([out[32], out[33], out[34], out[35]]);
-    ((now_us / 4) as u32).wrapping_add(f)
+    out
 }
 
 #[cfg(test)]
@@ -261,8 +269,8 @@ mod tests {
         assert_ne!(x, isn(&secret, b, a, 0));
         assert_ne!(x, isn(&[8; 32], a, b, 0));
         assert_eq!(isn(&secret, a, b, 4_000), x.wrapping_add(1000));
-        let v6 = SockAddr { addr: IpAddr::V6([1; 16]), port: 80 };
-        assert_ne!(isn(&secret, a, v6, 0), isn(&secret, a, SockAddr { addr: IpAddr::V6([2; 16]), port: 80 }, 0));
+        let v6 = SockAddr { addr: IpAddr::V6(crate::addr::Ipv6([1; 16])), port: 80 };
+        assert_ne!(isn(&secret, a, v6, 0), isn(&secret, a, SockAddr { addr: IpAddr::V6(crate::addr::Ipv6([2; 16])), port: 80 }, 0));
     }
 
     #[test]

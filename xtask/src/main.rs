@@ -579,9 +579,10 @@ fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) ->
     let secs = Duration::from_secs;
     let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
     for (run, (on_peer, on_slirp)) in NET_RUNS.iter().enumerate() {
-        step(&format!("Network in QEMU: IPv4, ARP, ICMP, UDP, TCP, DHCP and loopback against the network peer ({}) and slirp ({}), UDP echo and TCP services on the host", on_peer.name(), on_slirp.name()));
+        step(&format!("Network in QEMU: IPv4, IPv6, ARP, neighbour discovery, ICMP, UDP, TCP, DHCP, SLAAC and loopback against the network peer ({}) and slirp ({}), UDP echo and TCP services on the host", on_peer.name(), on_slirp.name()));
         let echo = netsvc::UdpEcho::start()?;
         let tcp = netsvc::TcpService::start()?;
+        let tcp6 = netsvc::TcpService::start6()?;
         let port = qemu::free_port()?;
         let mut cmd = q.command(&qemu::Machine {
             iso: Some(iso.to_path_buf()),
@@ -590,9 +591,10 @@ fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) ->
             cpus: TEST_CPUS,
             headless: true,
             cmdline: Some(format!(
-                "opos.test opos.netstep opos.netpeer opos.expect_nics=2 opos.udpecho={} opos.tcpsvc={} opos.peer_model={} opos.slirp_model={}{}",
+                "opos.test opos.netstep opos.netpeer opos.expect_nics=2 opos.udpecho={} opos.tcpsvc={} opos.tcpsvc6={} opos.peer_model={} opos.slirp_model={}{}",
                 echo.port,
                 tcp.port,
+                tcp6.port,
                 on_peer.name(),
                 on_slirp.name(),
                 only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+")))
@@ -640,7 +642,7 @@ fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) ->
             peer.sent,
             peer.received,
             echo.echoed.load(std::sync::atomic::Ordering::Relaxed),
-            tcp.served.load(std::sync::atomic::Ordering::Relaxed)
+            tcp.served.load(std::sync::atomic::Ordering::Relaxed) + tcp6.served.load(std::sync::atomic::Ordering::Relaxed)
         ));
         for l in &lines {
             if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {

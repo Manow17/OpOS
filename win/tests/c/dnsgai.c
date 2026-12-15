@@ -66,8 +66,8 @@ static void gai(const char *node, const char *service, int flags, int family, in
    which families. */
 static void gai_own(const char *node, int family)
 {
-    /* IPv6's addresses are not compared (Windows has them, OpOS's IPv6 is
-       Phase 6 piece 8), nor the computer's name. */
+    /* Which addresses, not compared (they are the host's), nor the
+       computer's name. */
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = family;
@@ -82,8 +82,7 @@ static void gai_own(const char *node, int family)
         if (a->ai_flags != 0 || a->ai_socktype != SOCK_STREAM || a->ai_protocol != 0)
             other++;
     }
-    (void)v6;
-    printf("getaddrinfo(%s, family %d) = %d: %s IPv4, odd entries %d\n", node == me ? "the computer's name" : node[0] ? node : "\"\"", family, r, v4 ? "some" : "no", other);
+    printf("getaddrinfo(%s, family %d) = %d: %s IPv4, %s IPv6, odd entries %d\n", node == me ? "the computer's name" : node[0] ? node : "\"\"", family, r, v4 ? "some" : "no", v6 ? "some" : "no", other);
     if (res)
         freeaddrinfo(res);
 }
@@ -171,6 +170,7 @@ int main(void)
     gai(NULL, NULL, AI_PASSIVE, AF_INET, 0, 0);
     gai_own("", AF_UNSPEC);
     gai_own("", AF_INET);
+    gai_own("", AF_INET6);
     gai_own(me, AF_INET);
 
     /* localhost. */

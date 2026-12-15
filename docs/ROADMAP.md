@@ -723,7 +723,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 9, 10a, 10b, 10c, 10d and 10e done)
+## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 7, 8, 9, 10a, 10b, 10c, 10d and 10e done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -1042,7 +1042,7 @@ fail the suite.
    Queries carry EDNS(0) with 1232 bytes although Windows sends none (with
    the FORMERR fallback). The server list comes through a control code
    numbered 64 (`afd::RESOLVER`, apart from piece 6's sequence), on any
-   socket's handle; router advertisements' servers wait for piece 8 (the
+   socket's handle; router advertisements' servers came with piece 8 (the
    structure carries IPv6 addresses). dnsapi speaks to AFD itself rather
    than through ws2_32, and ws2_32 resolves through `DnsQuery_UTF8`. The
    cache is per process (no DNS client service yet). Services come from a
@@ -1056,11 +1056,12 @@ fail the suite.
    (`xtask/src/netpeer/dns.rs`, script `dns-serve`) is its own code, and
    the guest side is `w32dns.exe` (kernel test `net_dns_peer`), which
    prints the metric. Found and not fixed (outside this piece): the stack
-   refuses to bind a listener on a port that has a connection in
+   refused to bind a listener on a port that has a connection in
    TIME_WAIT, which Windows allows (`dnsquery.c`'s server now lets the
-   client close first). Details in
+   client close first; piece 8 fixed the stack). Details in
    [ARCHITECTURE.md](ARCHITECTURE.md#name-resolution-piece-7-built).
 8. **IPv6.** IPv6 (RFC 8200: extension headers, fragments with RFC 5722's
+8. **IPv6.** *Done.* IPv6 (RFC 8200: extension headers, fragments with RFC 5722's
    and RFC 7112's rules), ICMPv6 (RFC 4443), neighbour discovery (RFC
    4861: the neighbour cache with unreachability detection, routers,
    prefixes, redirects), stateless address autoconfiguration with
@@ -1078,6 +1079,28 @@ fail the suite.
    (an address from its advertisement, TCP to the host's services over
    IPv6); C programs on `::1` and on dual-stack sockets compared with
    Windows.
+   *Built as planned, with these differences:* IPv6 is turned on per
+   interface (`Stack::enable_ipv6`, with the secret of RFC 7217's
+   identifiers, kept in the registry as
+   `Tcpip6\Parameters\OpOSStableSecret`; `DisabledComponents` bit 0x10
+   turns it off as on Windows), so the IPv4 host tests are unchanged. A duplicate address is
+   formed again with the next DAD counter up to three more times (RFC
+   7217's IDGEN_RETRIES), then the address is left duplicate. IPv6's
+   checksums are computed in software (no device offload yet). An
+   address's scope id is filled in for link-local addresses given to
+   programs and not read from theirs (the link-local route takes the
+   interface that knows the neighbour, else the first). QEMU's slirp sends
+   no RDNSS option, so the slirp test checks its router instead; RDNSS is
+   tested against the peer. RDNSS servers reach piece 7's resolver
+   (`afd::RESOLVER`, after each interface's IPv4 servers) with the IPv6
+   addresses, and getaddrinfo gives the computer's link-local addresses
+   their interface as scope id. Sockets are now indexed by port in the
+   stack (the IPv4 connect rate's cost from piece 4). Fixed for piece 7:
+   a listener may bind a port whose closed connection waits in TIME-WAIT,
+   as on Windows. Default routers on several interfaces: the one on the
+   interface whose address is nearest the destination (the network step
+   has the peer's router and slirp's). Details in
+   [ARCHITECTURE.md](ARCHITECTURE.md#protocols-piece-2-built-ipv4-arp-icmp-udp-and-the-dhcp-client-piece-3-tcps-connections-piece-4-tcps-throughput-and-recovery).
 9. **e1000e.** *Done.* Intel's 82574L (QEMU's `e1000e`, the default network
    device of the q35 machine), from Intel's datasheet: reset, the MAC
    address from the receive address registers, receive and transmit

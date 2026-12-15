@@ -148,7 +148,7 @@ pub fn pseudo(src: IpAddr, dst: IpAddr, len: usize) -> u32 {
                     m[12..].copy_from_slice(&v.0);
                     m
                 }
-                IpAddr::V6(v) => v,
+                IpAddr::V6(v) => v.0,
             };
             let mut acc = sum(&bytes(src), 0);
             acc = sum(&bytes(dst), acc);

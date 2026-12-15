@@ -32,6 +32,9 @@ pub mod addr;
 pub mod arp;
 pub mod dhcp;
 pub mod frag;
+pub mod frag6;
+pub mod ip6;
+pub mod nd;
 pub mod stack;
 pub mod tcp;
 pub mod timer;
@@ -40,5 +43,5 @@ pub mod wire;
 #[cfg(test)]
 mod tests;
 
-pub use addr::{IpAddr, Ipv4, Mac, SockAddr};
+pub use addr::{IpAddr, Ipv4, Ipv6, Mac, SockAddr};
 pub use stack::{Driver, Error, Event, Stack, Timing};

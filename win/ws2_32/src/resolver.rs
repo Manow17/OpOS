@@ -139,10 +139,12 @@ struct Local {
     host: Vec<u8>,
     /// Usable addresses with prefixes, loopback ones marked.
     addrs: Vec<(Addr, u8, bool)>,
+    /// Each address's interface index.
+    ifaces: Vec<u32>,
 }
 
 fn local() -> Local {
-    let mut l = Local { host: Vec::new(), addrs: Vec::new() };
+    let mut l = Local { host: Vec::new(), addrs: Vec::new(), ifaces: Vec::new() };
     let Ok(s) = open(AF_INET, SOCK_DGRAM, IPPROTO_UDP) else { return l };
     let mut b = [0u8; core::mem::size_of::<abi::ResolverInfo>()];
     let r = quick(s, abi::RESOLVER, &[], &mut b);
@@ -155,6 +157,7 @@ fn local() -> Local {
     for a in &i.address[..(i.addresses as usize).min(i.address.len())] {
         let addr = if a.family == AF_INET as u16 { Addr::V4([a.addr[0], a.addr[1], a.addr[2], a.addr[3]]) } else { Addr::V6(a.addr) };
         l.addrs.push((addr, a.prefix, a.flags & abi::ADDRESS_LOOPBACK != 0));
+        l.ifaces.push(a.iface);
     }
     l
 }
@@ -182,6 +185,15 @@ impl Local {
             best.get_or_insert((*a, *p));
         }
         best
+    }
+
+    /// The scope id Windows gives a result: an address of ours that is
+    /// link-local carries its interface's index.
+    fn scope(&self, a: &Addr) -> u32 {
+        match a {
+            Addr::V6(b) if b[0] == 0xFE && b[1] & 0xC0 == 0x80 => self.addrs.iter().position(|(x, _, _)| x == a).map_or(0, |k| self.ifaces[k]),
+            _ => 0,
+        }
     }
 
     fn is_own(&self, a: &Addr) -> bool {
@@ -532,7 +544,7 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Hints, wide: bool
     }
     let mut cands: Vec<Candidate> = found.iter().map(|a| Candidate { dest: *a, source: me.source(a) }).collect();
     order::sort(&mut cands);
-    r.entries = cands.into_iter().map(|c| Entry { addr: c.dest, scope: 0, flags: 0 }).collect();
+    r.entries = cands.into_iter().map(|c| Entry { addr: c.dest, scope: me.scope(&c.dest), flags: 0 }).collect();
     if hints.flags & AI_CANONNAME != 0 {
         r.canon = if is_local { Some(me.host.clone()) } else { canon };
     }

@@ -12,9 +12,12 @@
 //!   wakes it). With nothing to do and no deadline it does not run.
 //! * Each interface has a LUID, a GUID and its configuration in the
 //!   registry ([`config`]); the DHCP client's leases are written there.
+//! * IPv6 runs on every Ethernet interface (unless the registry turns it
+//!   off, [`config::ipv6_enabled`]): a link-local address at once, the
+//!   rest from router advertisements; `::1` on loopback.
 //! * [`UdpSocket`], [`TcpSocket`] and [`Pinger`] are the kernel's own
-//!   sockets (the tests and the shell's `ping`); programs get sockets in
-//!   Phase 6 piece 5.
+//!   sockets (the tests and the shell's `ping`); programs' sockets are
+//!   [`afd`]'s.
 //!
 //! Nothing that can wait for another process runs under the lock: events
 //! (leases for the registry, wake-ups of waiting sockets) are collected
@@ -32,9 +35,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use opos_net::stack::{Datagram, EchoEvent, Error, Event, SocketId, Stack, TcpInfo, Timing};
+use opos_net::stack::{Datagram, EchoEvent, Error, Event, Family, SocketId, Stack, TcpInfo, Timing};
 use opos_net::tcp::State;
-use opos_net::{Driver, Ipv4, SockAddr};
+use opos_net::{Driver, IpAddr, Ipv4, Ipv6, SockAddr};
 
 pub use config::Identity;
 
@@ -144,12 +147,17 @@ pub fn init() {
         kprintln!("  {} {}: LUID {:#x}, GUID {}, {}", i.index, i.name, id.luid, id.guid, if set.dhcp { "DHCP" } else { "static" });
         ids.push(id);
     }
+    let v6 = config::ipv6_enabled();
     {
         let mut d = Devices(&devs);
+        let secret = if v6 { config::ipv6_secret() } else { [0; 32] };
         for (index, dhcp, last) in starts {
             if dhcp {
                 stamp(index, true);
                 stack.enable_dhcp(now, &mut d, index, hostname.as_bytes(), last);
+            }
+            if v6 {
+                stack.enable_ipv6(now, &mut d, index, secret);
             }
         }
     }
@@ -159,7 +167,7 @@ pub fn init() {
         i.set_sink(Some(Arc::new(StackSink)));
     }
     READY.store(true, Ordering::Release);
-    kok!("Network: IPv4 stack on {n} interface(s) and loopback (127.0.0.1), host name {hostname}");
+    kok!("Network: {} stack on {n} interface(s) and loopback (127.0.0.1{}), host name {hostname}", if v6 { "IPv4 and IPv6" } else { "IPv4" }, if v6 { ", ::1" } else { "" });
     dev::wake();
 }
 
@@ -186,6 +194,7 @@ pub fn with<R>(f: impl FnOnce(&mut Stack, &mut dyn Driver, u64) -> R) -> Option<
                 Event::Leased { iface, .. } | Event::Unbound { iface, .. } | Event::Declined { iface, .. } | Event::Conflict { iface, .. } | Event::AddressReady { iface, .. } => {
                     net.ids.iter().find(|i| i.index == *iface).map(|i| i.guid.clone()).unwrap_or_default()
                 }
+                _ => String::new(),
             };
             events.push((e, guid, forgot, now));
         }
@@ -246,6 +255,13 @@ fn handle_event(e: &Event, guid: &str, forgot: bool, now: u64) {
             kwarn!("Network: {}: {} also claims {addr}{}", name_of(*iface), dev::mac_string(mac), if *defended { " (defended)" } else { "" });
         }
         Event::AddressReady { iface, addr } => kprintln!("Network: {}: {addr} ready", name_of(*iface)),
+        Event::Address6Ready { iface, addr } => kprintln!("Network: {}: {addr} ready", name_of(*iface)),
+        Event::Address6Gone { iface, addr } => kprintln!("Network: {}: address {addr} gone", name_of(*iface)),
+        Event::Duplicate6 { iface, addr, in_use } => kwarn!("Network: {}: another host has {addr}{}", name_of(*iface), if *in_use { " (in use here)" } else { "; trying another" }),
+        Event::Dns6 { iface, servers } => {
+            let list: Vec<String> = servers.iter().map(|s| alloc::format!("{s}")).collect();
+            kprintln!("Network: {}: IPv6 DNS servers [{}]", name_of(*iface), list.join(", "));
+        }
     }
 }
 
@@ -315,39 +331,49 @@ pub fn address(index: u32) -> Option<(Ipv4, u8)> {
 
 /// What dnsapi's resolver needs (`afd::RESOLVER`, Phase 6 piece 7): each
 /// interface's DNS servers (the registry's static `NameServer` if set, as
-/// on Windows, else the DHCP lease's), in interface order; every usable
-/// address; the host name; the first DNS suffix (static `Domain`, else
-/// DHCP's option 15).
+/// on Windows, else the DHCP lease's; then, since piece 8, those of its
+/// router advertisements' RDNSS options), in interface order; every usable
+/// address, IPv4 and IPv6; the host name; the first DNS suffix (static
+/// `Domain`, else DHCP's option 15).
 pub fn resolver_info() -> opos_winabi::afd::ResolverInfo {
     use opos_winabi::afd::{ADDRESS_LOOPBACK, RESOLVER_ADDRESSES, RESOLVER_SERVERS, ResolverAddress, ResolverInfo, ResolverServer};
     const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
     let ids = identities();
-    let mut leases: Vec<(u32, Vec<Ipv4>, Vec<u8>)> = Vec::new();
-    let mut addrs: Vec<(u32, Ipv4, u8, bool)> = Vec::new();
+    let mut leases: Vec<(u32, Vec<Ipv4>, Vec<u8>, Vec<Ipv6>)> = Vec::new();
+    let mut addrs: Vec<(u32, IpAddr, u8, bool)> = Vec::new();
     with(|s, _, _| {
         for i in s.interfaces() {
+            let rdnss = i.v6.dns_servers();
             if let Some(l) = &i.lease {
-                leases.push((i.index, l.dns.clone(), l.domain.clone()));
+                leases.push((i.index, l.dns.clone(), l.domain.clone(), rdnss));
             } else {
-                leases.push((i.index, Vec::new(), Vec::new()));
+                leases.push((i.index, Vec::new(), Vec::new(), rdnss));
             }
+            let lo = i.kind == opos_net::stack::IfKind::Loopback;
             for a in i.addrs.iter().filter(|a| a.usable()) {
-                addrs.push((i.index, a.ip, a.prefix, i.kind == opos_net::stack::IfKind::Loopback));
+                addrs.push((i.index, IpAddr::V4(a.ip), a.prefix, lo));
+            }
+            for a in i.v6.addrs.iter().filter(|a| a.usable()) {
+                addrs.push((i.index, IpAddr::V6(a.ip), a.prefix, lo));
             }
         }
     });
     let mut info = ResolverInfo::zeroed();
     let mut suffix: Option<Vec<u8>> = None;
     leases.sort_by_key(|l| l.0);
-    for (index, dns, domain) in leases {
+    for (index, dns, domain, rdnss) in leases {
         let guid = ids.iter().find(|i| i.index == index).map(|i| i.guid.clone());
         let (static_dns, static_domain) = guid.as_deref().map(config::name_servers).unwrap_or_default();
         let servers = if static_dns.is_empty() { dns } else { static_dns };
-        for d in servers {
+        let servers = servers.into_iter().map(|d| {
+            let mut addr = [0u8; 16];
+            addr[..4].copy_from_slice(&d.0);
+            (AF_INET, addr)
+        });
+        for (family, addr) in servers.chain(rdnss.into_iter().map(|d| (AF_INET6, d.0))) {
             if (info.servers as usize) < RESOLVER_SERVERS {
-                let mut addr = [0u8; 16];
-                addr[..4].copy_from_slice(&d.0);
-                info.server[info.servers as usize] = ResolverServer { iface: index, family: AF_INET, addr };
+                info.server[info.servers as usize] = ResolverServer { iface: index, family, addr };
                 info.servers += 1;
             }
         }
@@ -357,9 +383,15 @@ pub fn resolver_info() -> opos_winabi::afd::ResolverInfo {
         }
     }
     for (index, ip, prefix, lo) in addrs.into_iter().take(RESOLVER_ADDRESSES) {
-        let mut addr = [0u8; 16];
-        addr[..4].copy_from_slice(&ip.0);
-        info.address[info.addresses as usize] = ResolverAddress { iface: index, family: AF_INET as u16, prefix, flags: if lo { ADDRESS_LOOPBACK } else { 0 }, addr };
+        let (family, addr) = match ip {
+            IpAddr::V4(v) => {
+                let mut addr = [0u8; 16];
+                addr[..4].copy_from_slice(&v.0);
+                (AF_INET, addr)
+            }
+            IpAddr::V6(v) => (AF_INET6, v.0),
+        };
+        info.address[info.addresses as usize] = ResolverAddress { iface: index, family: family as u16, prefix, flags: if lo { ADDRESS_LOOPBACK } else { 0 }, addr };
         info.addresses += 1;
     }
     let host = config::hostname();
@@ -372,6 +404,18 @@ pub fn resolver_info() -> opos_winabi::afd::ResolverInfo {
         info.suffix_len = d.len() as u32;
     }
     info
+}
+
+/// The interface's IPv6 addresses that are ready (link-local first), with
+/// their prefixes.
+pub fn addresses6(index: u32) -> Vec<(Ipv6, u8)> {
+    with(|s, _, _| s.interface(index).map(|i| i.v6.addrs.iter().filter(|a| a.usable()).map(|a| (a.ip, a.prefix)).collect())).flatten().unwrap_or_default()
+}
+
+/// Every DNS server known (DHCP's, then router advertisements'), for the
+/// resolver.
+pub fn dns_servers() -> Vec<IpAddr> {
+    with(|s, _, _| s.dns_servers()).unwrap_or_default()
 }
 
 // ------------------------------------------------------------- events ----
@@ -409,15 +453,21 @@ pub struct UdpSocket(SocketId);
 
 impl UdpSocket {
     pub fn open() -> Result<UdpSocket, Error> {
-        with(|s, _, _| s.udp_open()).unwrap_or(Err(Error::NoBuffers)).map(UdpSocket)
+        Self::open_in(Family::V4)
     }
 
-    pub fn bind(&self, addr: Ipv4, port: u16) -> Result<(Ipv4, u16), Error> {
-        with(|s, _, _| s.udp_bind(self.0, addr, port)).unwrap_or(Err(Error::BadSocket))
+    pub fn open_in(family: Family) -> Result<UdpSocket, Error> {
+        with(|s, _, _| s.udp_open_in(family)).unwrap_or(Err(Error::NoBuffers)).map(UdpSocket)
     }
 
-    pub fn send_to(&self, addr: Ipv4, port: u16, data: &[u8]) -> Result<usize, Error> {
-        with(|s, d, now| s.udp_send_to(now, d, self.0, addr, port, data)).unwrap_or(Err(Error::BadSocket))
+    pub fn bind(&self, addr: impl Into<IpAddr>, port: u16) -> Result<SockAddr, Error> {
+        let a = SockAddr { addr: addr.into(), port };
+        with(|s, _, _| s.udp_bind(self.0, a)).unwrap_or(Err(Error::BadSocket))
+    }
+
+    pub fn send_to(&self, addr: impl Into<IpAddr>, port: u16, data: &[u8]) -> Result<usize, Error> {
+        let a = SockAddr { addr: addr.into(), port };
+        with(|s, d, now| s.udp_send_to(now, d, self.0, a, data)).unwrap_or(Err(Error::BadSocket))
     }
 
     /// The next datagram (or the error an ICMP message left), waiting up
@@ -452,7 +502,8 @@ impl Pinger {
         with(|s, _, _| s.echo_open()).unwrap_or(Err(Error::NoBuffers)).map(Pinger)
     }
 
-    pub fn send(&self, dst: Ipv4, seq: u16, data: &[u8], df: bool) -> Result<(), Error> {
+    pub fn send(&self, dst: impl Into<IpAddr>, seq: u16, data: &[u8], df: bool) -> Result<(), Error> {
+        let dst = dst.into();
         with(|s, d, now| s.echo_send(now, d, self.0, dst, seq, data, df)).unwrap_or(Err(Error::BadSocket))
     }
 
@@ -500,7 +551,11 @@ pub struct TcpSocket(SocketId);
 
 impl TcpSocket {
     pub fn open() -> Result<TcpSocket, Error> {
-        with(|s, _, _| s.tcp_open()).unwrap_or(Err(Error::NoBuffers)).map(TcpSocket)
+        Self::open_in(Family::V4)
+    }
+
+    pub fn open_in(family: Family) -> Result<TcpSocket, Error> {
+        with(|s, _, _| s.tcp_open_in(family)).unwrap_or(Err(Error::NoBuffers)).map(TcpSocket)
     }
 
     /// The stack's id of it, for a test that drives two sockets under one
@@ -509,8 +564,9 @@ impl TcpSocket {
         self.0
     }
 
-    pub fn bind(&self, addr: Ipv4, port: u16) -> Result<SockAddr, Error> {
-        with(|s, _, _| s.tcp_bind(self.0, SockAddr::v4(addr, port))).unwrap_or(Err(Error::BadSocket))
+    pub fn bind(&self, addr: impl Into<IpAddr>, port: u16) -> Result<SockAddr, Error> {
+        let a = SockAddr { addr: addr.into(), port };
+        with(|s, _, _| s.tcp_bind(self.0, a)).unwrap_or(Err(Error::BadSocket))
     }
 
     pub fn listen(&self, backlog: usize) -> Result<(), Error> {
@@ -533,8 +589,9 @@ impl TcpSocket {
 
     /// Connects, waiting up to `timeout_ms` for the connection (or its
     /// failure).
-    pub fn connect(&self, addr: Ipv4, port: u16, timeout_ms: u64) -> Result<(), Error> {
-        with(|s, d, now| s.tcp_connect(now, d, self.0, SockAddr::v4(addr, port))).unwrap_or(Err(Error::BadSocket))?;
+    pub fn connect(&self, addr: impl Into<IpAddr>, port: u16, timeout_ms: u64) -> Result<(), Error> {
+        let a = SockAddr { addr: addr.into(), port };
+        with(|s, d, now| s.tcp_connect(now, d, self.0, a)).unwrap_or(Err(Error::BadSocket))?;
         wait_for(timeout_ms, |s, _, _| match s.tcp_state(self.0) {
             Ok(State::SynSent | State::SynReceived) => None,
             Ok(State::Closed) => Some(Err(s.tcp_info(self.0).ok().and_then(|i| i.error).unwrap_or(Error::NotConnected))),

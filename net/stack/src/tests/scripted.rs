@@ -19,7 +19,7 @@ fn arp_requests_for_us_are_answered_and_learnt() {
     let e = s.interface(IF).unwrap().arp.get(PEER).unwrap();
     assert_eq!(e.mac, PEER_MAC);
     let id = s.udp_open().unwrap();
-    s.udp_send_to(2, &mut w, id, PEER, 7, b"x").unwrap();
+    s.udp_send_to(2, &mut w, id, SockAddr::v4(PEER, 7), b"x").unwrap();
     assert_eq!(seen(&w.take()[0]).dst_mac, PEER_MAC);
     // Requests for other addresses get nothing, and teach nothing.
     let other = eth(BCAST, OTHER_MAC, 0x0806, &arp(1, OTHER_MAC, Ipv4::new(192, 0, 2, 9), [0; 6], Ipv4::new(192, 0, 2, 7)));
@@ -33,7 +33,7 @@ fn sending_resolves_holds_and_releases() {
     let (mut s, mut w) = stack(true);
     let id = s.udp_open().unwrap();
     for k in 0..5u8 {
-        s.udp_send_to(10, &mut w, id, PEER, 7, &[k]).unwrap();
+        s.udp_send_to(10, &mut w, id, SockAddr::v4(PEER, 7), &[k]).unwrap();
     }
     // One request, broadcast, asking for the peer from our address.
     let out = w.take();
@@ -54,7 +54,7 @@ fn sending_resolves_holds_and_releases() {
 fn unanswered_requests_are_retried_three_times_then_fail() {
     let (mut s, mut w) = stack(true);
     let e = s.echo_open().unwrap();
-    s.echo_send(0, &mut w, e, Ipv4::new(192, 0, 2, 99), 1, b"abc", false).unwrap();
+    s.echo_send(0, &mut w, e, IpAddr::from(Ipv4::new(192, 0, 2, 99)), 1, b"abc", false).unwrap();
     assert_eq!(w.take().len(), 1);
     let mut times = Vec::new();
     for t in (0..=5_000_000).step_by(100_000) {
@@ -69,7 +69,7 @@ fn unanswered_requests_are_retried_three_times_then_fail() {
     assert_eq!(times, [1_000_000, 2_000_000], "two retransmissions a second apart");
     // Then ping hears "host unreachable" from this host.
     match s.echo_recv(e) {
-        Ok(EchoEvent::Error { from, kind: 3, code: 1, seq: 1 }) => assert_eq!(from, ME),
+        Ok(EchoEvent::Error { from, kind: 3, code: 1, seq: 1 }) => assert_eq!(from, IpAddr::V4(ME)),
         other => panic!("{other:?}"),
     }
     assert_eq!(s.stats.dropped(Drop::ArpUnresolved), 1);
@@ -157,7 +157,7 @@ fn a_probe_answered_makes_the_address_a_duplicate() {
     assert!(w.take().is_empty(), "a duplicate address is neither probed nor announced");
     // Nothing is sent from it.
     let id = s.udp_open().unwrap();
-    assert_eq!(s.udp_send_to(5_000_000, &mut w, id, PEER, 7, b"x"), Err(Error::NoRoute));
+    assert_eq!(s.udp_send_to(5_000_000, &mut w, id, SockAddr::v4(PEER, 7), b"x"), Err(Error::NoRoute));
 }
 
 // ------------------------------------------------------------ IPv4 ----
@@ -236,7 +236,7 @@ fn header_rules_are_counted() {
     let mut padded = good.clone();
     padded.extend_from_slice(&[0; 20]);
     let id = s.udp_open().unwrap();
-    s.udp_bind(id, Ipv4::UNSPECIFIED, 7).unwrap();
+    s.udp_bind(id, SockAddr::v4(Ipv4::UNSPECIFIED, 7)).unwrap();
     send(&mut s, &mut w, &padded);
     assert_eq!(s.udp_recv(id).unwrap().data, b"x");
 }
@@ -265,7 +265,7 @@ fn longest_prefix_wins() {
     s.add_route(Ipv4::new(198, 51, 100, 7), 32, Some(PEER), IF, 10).unwrap();
     let id = s.udp_open().unwrap();
     for (dst, mac) in [(Ipv4::new(198, 51, 100, 1), OTHER_MAC), (Ipv4::new(198, 51, 100, 7), PEER_MAC), (Ipv4::new(203, 0, 113, 1), PEER_MAC), (r2, OTHER_MAC)] {
-        s.udp_send_to(1, &mut w, id, dst, 9, b"r").unwrap();
+        s.udp_send_to(1, &mut w, id, SockAddr::v4(dst, 9), b"r").unwrap();
         let f = seen(&w.take()[0]);
         assert_eq!((f.dst, f.dst_mac, f.src, f.ttl), (dst, mac, ME, 128), "{dst}");
     }
@@ -275,7 +275,7 @@ fn longest_prefix_wins() {
     s2.add_address(0, IF, ME, 24, None).unwrap();
     s2.poll(0, &mut w);
     let id = s2.udp_open().unwrap();
-    assert_eq!(s2.udp_send_to(1, &mut w, id, Ipv4::new(203, 0, 113, 1), 9, b"r"), Err(Error::NoRoute));
+    assert_eq!(s2.udp_send_to(1, &mut w, id, SockAddr::v4(Ipv4::new(203, 0, 113, 1), 9), b"r"), Err(Error::NoRoute));
 }
 
 #[test]
@@ -283,7 +283,7 @@ fn large_datagrams_go_in_fragments() {
     let (mut s, mut w) = stack(false);
     let id = s.udp_open().unwrap();
     let data: Vec<u8> = (0..4000u32).map(|i| (i * 13) as u8).collect();
-    s.udp_send_to(1, &mut w, id, PEER, 7, &data).unwrap();
+    s.udp_send_to(1, &mut w, id, SockAddr::v4(PEER, 7), &data).unwrap();
     let frags: Vec<Seen> = w.take().iter().map(|f| seen(f)).collect();
     assert_eq!(frags.len(), 3);
     assert_eq!(frags.iter().map(|f| (f.offset, f.mf, f.payload.len())).collect::<Vec<_>>(), [(0, true, 1480), (1480, true, 1480), (2960, false, 1048)]);
@@ -295,8 +295,8 @@ fn large_datagrams_go_in_fragments() {
     assert_eq!(whole, expect);
     // Echo with "don't fragment" that does not fit is refused.
     let e = s.echo_open().unwrap();
-    assert_eq!(s.echo_send(1, &mut w, e, PEER, 1, &[0; 1473], true), Err(Error::MessageSize));
-    s.echo_send(1, &mut w, e, PEER, 1, &[0; 1472], true).unwrap();
+    assert_eq!(s.echo_send(1, &mut w, e, IpAddr::from(PEER), 1, &[0; 1473], true), Err(Error::MessageSize));
+    s.echo_send(1, &mut w, e, IpAddr::from(PEER), 1, &[0; 1472], true).unwrap();
     assert_eq!(w.take()[0].len(), 1514);
 }
 
@@ -304,7 +304,7 @@ fn large_datagrams_go_in_fragments() {
 fn fragments_are_reassembled_in_any_order() {
     let (mut s, mut w) = stack(false);
     let id = s.udp_open().unwrap();
-    s.udp_bind(id, Ipv4::UNSPECIFIED, 4000).unwrap();
+    s.udp_bind(id, SockAddr::v4(Ipv4::UNSPECIFIED, 4000)).unwrap();
     let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
     let dgram = udp(PEER, 5, ME, 4000, &data);
     let pieces: Vec<(usize, &[u8])> = dgram.chunks(1000).enumerate().map(|(k, c)| (k * 1000, c)).collect();
@@ -423,12 +423,12 @@ fn closed_ports_and_unknown_protocols_draw_errors_rate_limited() {
 fn icmp_errors_reach_the_socket_they_quote() {
     let (mut s, mut w) = stack(false);
     let id = s.udp_open().unwrap();
-    s.udp_send_to(1, &mut w, id, PEER, 9, b"hello").unwrap();
+    s.udp_send_to(1, &mut w, id, SockAddr::v4(PEER, 9), b"hello").unwrap();
     let sent = seen(&w.take()[0]);
     let mut quote = ip(ME, PEER, 17, sent.id, 0, 128, &sent.payload);
     quote.truncate(28);
     s.receive(2, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 1, &icmp(3, 3, [0; 4], &quote)));
-    assert_eq!(s.udp_recv(id), Err(Error::ConnectionReset { from: PEER }));
+    assert_eq!(s.udp_recv(id), Err(Error::ConnectionReset { from: IpAddr::V4(PEER) }));
     assert_eq!(s.udp_recv(id), Err(Error::WouldBlock));
     // One that quotes another port, or a source not ours, is not matched.
     let mut other = quote.clone();
@@ -440,12 +440,12 @@ fn icmp_errors_reach_the_socket_they_quote() {
     assert_eq!(s.stats.dropped(Drop::IcmpUnmatched), 2);
     // Echo sockets hear errors about their requests.
     let e = s.echo_open().unwrap();
-    s.echo_send(4, &mut w, e, Ipv4::new(203, 0, 113, 9), 5, b"q", false).unwrap();
+    s.echo_send(4, &mut w, e, IpAddr::from(Ipv4::new(203, 0, 113, 9)), 5, b"q", false).unwrap();
     let req = seen(&w.take()[0]);
     let mut q = ip(ME, req.dst, 1, req.id, 0, 1, &req.payload);
     q.truncate(28);
     s.receive(5, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 1, &icmp(11, 0, [0; 4], &q)));
-    assert_eq!(s.echo_recv(e), Ok(EchoEvent::Error { from: PEER, kind: 11, code: 0, seq: 5 }));
+    assert_eq!(s.echo_recv(e), Ok(EchoEvent::Error { from: IpAddr::V4(PEER), kind: 11, code: 0, seq: 5 }));
 }
 
 // ------------------------------------------------------------- UDP ----
@@ -454,21 +454,21 @@ fn icmp_errors_reach_the_socket_they_quote() {
 fn datagrams_reach_the_most_specific_socket() {
     let (mut s, mut w) = stack(false);
     let any = s.udp_open().unwrap();
-    s.udp_bind(any, Ipv4::UNSPECIFIED, 53).unwrap();
+    s.udp_bind(any, SockAddr::v4(Ipv4::UNSPECIFIED, 53)).unwrap();
     let conn = s.udp_open().unwrap();
-    assert_eq!(s.udp_bind(conn, ME, 53), Err(Error::AddrInUse));
-    s.udp_bind(conn, Ipv4::UNSPECIFIED, 54).unwrap();
-    s.udp_connect(conn, PEER, 1000).unwrap();
+    assert_eq!(s.udp_bind(conn, SockAddr::v4(ME, 53)), Err(Error::AddrInUse));
+    s.udp_bind(conn, SockAddr::v4(Ipv4::UNSPECIFIED, 54)).unwrap();
+    s.udp_connect(conn, SockAddr::v4(PEER, 1000)).unwrap();
     s.receive(1, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 17, &udp(PEER, 1000, ME, 53, b"to any")));
     s.receive(1, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 17, &udp(PEER, 1000, ME, 54, b"to conn")));
     s.receive(1, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 17, &udp(PEER, 1001, ME, 54, b"other peer")));
     assert_eq!(s.udp_recv(any).unwrap().data, b"to any");
     let d = s.udp_recv(conn).unwrap();
-    assert_eq!((d.from, d.port, d.to, d.iface, d.data.as_slice()), (PEER, 1000, ME, IF, &b"to conn"[..]));
+    assert_eq!((d.from, d.port, d.to, d.iface, d.data.as_slice()), (IpAddr::V4(PEER), 1000, IpAddr::V4(ME), IF, &b"to conn"[..]));
     assert_eq!(s.udp_recv(conn), Err(Error::WouldBlock));
     // Broadcasts reach sockets bound to the wildcard address.
     s.receive(2, &mut w, IF, &ip_frame(BCAST, PEER, Ipv4::BROADCAST, 17, &udp(PEER, 1, Ipv4::BROADCAST, 53, b"all")));
-    assert_eq!(s.udp_recv(any).unwrap().to, Ipv4::BROADCAST);
+    assert_eq!(s.udp_recv(any).unwrap().to, IpAddr::V4(Ipv4::BROADCAST));
     // Bad lengths and checksums are dropped; a zero checksum is fine.
     let mut u = udp(PEER, 1, ME, 53, b"zero");
     u[6..8].fill(0);
@@ -488,7 +488,7 @@ fn datagrams_reach_the_most_specific_socket() {
 fn receive_buffers_are_bounded() {
     let (mut s, mut w) = stack(false);
     let id = s.udp_open().unwrap();
-    s.udp_bind(id, Ipv4::UNSPECIFIED, 9).unwrap();
+    s.udp_bind(id, SockAddr::v4(Ipv4::UNSPECIFIED, 9)).unwrap();
     let data = [0u8; 1000];
     for _ in 0..100 {
         s.receive(1, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 17, &udp(PEER, 1, ME, 9, &data)));
@@ -507,28 +507,28 @@ fn ports_and_broadcasts() {
     let mut seen_ports = std::collections::BTreeSet::new();
     for _ in 0..200 {
         let id = s.udp_open().unwrap();
-        let (_, p) = s.udp_bind(id, Ipv4::UNSPECIFIED, 0).unwrap();
+        let p = s.udp_bind(id, SockAddr::v4(Ipv4::UNSPECIFIED, 0)).unwrap().port;
         assert!(crate::stack::EPHEMERAL.contains(&p));
         assert!(seen_ports.insert(p), "port {p} twice");
     }
     let id = s.udp_open().unwrap();
-    assert_eq!(s.udp_bind(id, Ipv4::new(192, 0, 2, 99), 5), Err(Error::AddrNotAvailable));
-    assert_eq!(s.udp_send_to(1, &mut w, id, Ipv4::BROADCAST, 9, b"b"), Err(Error::Access));
-    assert_eq!(s.udp_send_to(1, &mut w, id, Ipv4::new(192, 0, 2, 255), 9, b"b"), Err(Error::Access));
+    assert_eq!(s.udp_bind(id, SockAddr::v4(Ipv4::new(192, 0, 2, 99), 5)), Err(Error::AddrNotAvailable));
+    assert_eq!(s.udp_send_to(1, &mut w, id, SockAddr::v4(Ipv4::BROADCAST, 9), b"b"), Err(Error::Access));
+    assert_eq!(s.udp_send_to(1, &mut w, id, SockAddr::v4(Ipv4::new(192, 0, 2, 255), 9), b"b"), Err(Error::Access));
     s.udp_set_broadcast(id, true).unwrap();
-    s.udp_send_to(1, &mut w, id, Ipv4::BROADCAST, 9, b"b").unwrap();
-    s.udp_send_to(1, &mut w, id, Ipv4::new(192, 0, 2, 255), 9, b"b").unwrap();
+    s.udp_send_to(1, &mut w, id, SockAddr::v4(Ipv4::BROADCAST, 9), b"b").unwrap();
+    s.udp_send_to(1, &mut w, id, SockAddr::v4(Ipv4::new(192, 0, 2, 255), 9), b"b").unwrap();
     for f in w.take() {
         assert_eq!((seen(&f).dst_mac, seen(&f).src), (BCAST, ME));
     }
     // Port 0 may be sent to, as on Windows (the peer answers it with
     // ICMP port unreachable).
-    assert_eq!(s.udp_send_to(1, &mut w, id, PEER, 0, b"b"), Ok(1));
+    assert_eq!(s.udp_send_to(1, &mut w, id, SockAddr::v4(PEER, 0), b"b"), Ok(1));
     assert_eq!(w.take().len(), 1);
-    assert_eq!(s.udp_send_to(1, &mut w, id, Ipv4::UNSPECIFIED, 9, b"b"), Err(Error::Invalid));
-    assert_eq!(s.udp_send_to(1, &mut w, id, PEER, 9, &vec![0; 65_508]), Err(Error::MessageSize));
+    assert_eq!(s.udp_send_to(1, &mut w, id, SockAddr::v4(Ipv4::UNSPECIFIED, 9), b"b"), Err(Error::Invalid));
+    assert_eq!(s.udp_send_to(1, &mut w, id, SockAddr::v4(PEER, 9), &vec![0; 65_508]), Err(Error::MessageSize));
     s.close(id);
-    assert_eq!(s.udp_send_to(1, &mut w, id, PEER, 9, b"b"), Err(Error::BadSocket));
+    assert_eq!(s.udp_send_to(1, &mut w, id, SockAddr::v4(PEER, 9), b"b"), Err(Error::BadSocket));
     // A new socket in the same slot is not the old one.
     let id2 = s.udp_open().unwrap();
     assert_ne!(id, id2);
@@ -542,37 +542,37 @@ fn loopback_carries_datagrams_and_echoes() {
     let (mut s, mut w) = stack(false);
     let a = s.udp_open().unwrap();
     let b = s.udp_open().unwrap();
-    s.udp_bind(a, Ipv4::LOCALHOST, 7000).unwrap();
-    let (_, bp) = s.udp_bind(b, Ipv4::UNSPECIFIED, 0).unwrap();
+    s.udp_bind(a, SockAddr::v4(Ipv4::LOCALHOST, 7000)).unwrap();
+    let bp = s.udp_bind(b, SockAddr::v4(Ipv4::UNSPECIFIED, 0)).unwrap().port;
     let big = vec![0x5A; 60_000];
-    s.udp_send_to(1, &mut w, b, Ipv4::LOCALHOST, 7000, &big).unwrap();
+    s.udp_send_to(1, &mut w, b, SockAddr::v4(Ipv4::LOCALHOST, 7000), &big).unwrap();
     // Nothing happens until the stack is polled (the net thread's job):
     // a send never re-enters the stack.
     assert_eq!(s.udp_recv(a), Err(Error::WouldBlock));
     assert_eq!(s.next_deadline(), Some(0));
     s.poll(1, &mut w);
     let d = s.udp_recv(a).unwrap();
-    assert_eq!((d.from, d.port, d.data.len()), (Ipv4::LOCALHOST, bp, 60_000));
+    assert_eq!((d.from, d.port, d.data.len()), (IpAddr::V4(Ipv4::LOCALHOST), bp, 60_000));
     assert!(w.take().is_empty(), "nothing on the wire");
     // Our own Ethernet address is reached through loopback too.
     let c = s.udp_open().unwrap();
-    s.udp_bind(c, ME, 7001).unwrap();
-    s.udp_send_to(2, &mut w, b, ME, 7001, b"self").unwrap();
+    s.udp_bind(c, SockAddr::v4(ME, 7001)).unwrap();
+    s.udp_send_to(2, &mut w, b, SockAddr::v4(ME, 7001), b"self").unwrap();
     s.poll(2, &mut w);
-    assert_eq!(s.udp_recv(c).unwrap().from, ME);
+    assert_eq!(s.udp_recv(c).unwrap().from, IpAddr::V4(ME));
     // Ping 127.0.0.1 and ourselves.
     let e = s.echo_open().unwrap();
     for (dst, seq) in [(Ipv4::LOCALHOST, 1), (Ipv4::new(127, 9, 9, 9), 2), (ME, 3)] {
-        s.echo_send(3, &mut w, e, dst, seq, b"ping", false).unwrap();
+        s.echo_send(3, &mut w, e, IpAddr::from(dst), seq, b"ping", false).unwrap();
         s.poll(3, &mut w);
         s.poll(3, &mut w);
-        assert_eq!(s.echo_recv(e), Ok(EchoEvent::Reply { from: dst, seq, ttl: 128, data: b"ping".to_vec() }));
+        assert_eq!(s.echo_recv(e), Ok(EchoEvent::Reply { from: IpAddr::V4(dst), seq, ttl: 128, data: b"ping".to_vec() }));
     }
     // A closed port on loopback: port unreachable back to the sender.
-    s.udp_send_to(4, &mut w, b, Ipv4::LOCALHOST, 9999, b"?").unwrap();
+    s.udp_send_to(4, &mut w, b, SockAddr::v4(Ipv4::LOCALHOST, 9999), b"?").unwrap();
     s.poll(4, &mut w);
     s.poll(4, &mut w);
-    assert_eq!(s.udp_recv(b), Err(Error::ConnectionReset { from: Ipv4::LOCALHOST }));
+    assert_eq!(s.udp_recv(b), Err(Error::ConnectionReset { from: IpAddr::V4(Ipv4::LOCALHOST) }));
     assert!(w.take().is_empty());
 }
 
@@ -581,7 +581,7 @@ fn a_full_ring_drops_the_frame() {
     let (mut s, mut w) = stack(false);
     w.refuse = true;
     let id = s.udp_open().unwrap();
-    s.udp_send_to(1, &mut w, id, PEER, 9, b"x").unwrap();
+    s.udp_send_to(1, &mut w, id, SockAddr::v4(PEER, 9), b"x").unwrap();
     assert_eq!(s.stats.dropped(Drop::TxRefused), 1);
 }
 
@@ -589,17 +589,17 @@ fn a_full_ring_drops_the_frame() {
 fn link_down_takes_addresses_and_neighbours_away() {
     let (mut s, mut w) = stack(true);
     let id = s.udp_open().unwrap();
-    s.udp_send_to(1, &mut w, id, PEER, 9, b"held").unwrap();
+    s.udp_send_to(1, &mut w, id, SockAddr::v4(PEER, 9), b"held").unwrap();
     s.set_link(2, &mut w, IF, false);
     assert_eq!(s.stats.dropped(Drop::LinkDown), 1);
-    assert_eq!(s.udp_send_to(3, &mut w, id, PEER, 9, b"x"), Err(Error::NoRoute));
+    assert_eq!(s.udp_send_to(3, &mut w, id, SockAddr::v4(PEER, 9), b"x"), Err(Error::NoRoute));
     s.receive(3, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 1, &echo(8, 1, 1, b"")));
     w.take();
     // Up again: the static address is probed (none here) and comes back.
     s.set_link(4, &mut w, IF, true);
     s.poll(4, &mut w);
     s.add_neighbour(IF, PEER, PEER_MAC);
-    s.udp_send_to(5, &mut w, id, PEER, 9, b"x").unwrap();
+    s.udp_send_to(5, &mut w, id, SockAddr::v4(PEER, 9), b"x").unwrap();
     assert_eq!(seen(&w.take().pop().unwrap()).src, ME);
     assert!(s.routes().iter().any(|r| r.prefix == 0 && r.gateway == Some(PEER)));
 }

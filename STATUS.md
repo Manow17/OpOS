@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-15 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) in progress: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); piece 1 (virtio-net, the network device interface, the kernel's random numbers and the test network) is built; piece 10d (the rest of comdlg32) built; piece 10a (ellipses and curves as Windows draws them, CS_PARENTDC, the review's user32 and gdi32 findings) built; piece 10e (CopyFile, SetFileTime and the kernel's findings) built; piece 9 (the e1000e) built; piece 2 (IPv4, ARP, ICMP, UDP, the DHCP client and loopback in the kernel, with the network step on slirp) built; piece 10b (the light theme) built; piece 10c (selecting, copying and pasting in the Terminal, the console's findings) built; piece 3 (TCP: connections and reliable transfer, in the kernel) built; piece 4 (TCP's throughput and recovery: window scaling, timestamps, SACK, PRR, RACK-TLP, CUBIC with HyStart++, path MTU discovery, auto-tuning, virtio-net's offloads) built; piece 5 (sockets as AFD endpoints, ws2_32's Berkeley calls, wsock32) built; piece 7 (name resolution: `opos-dns`, dnsapi, ws2_32's getaddrinfo family) built
+**Last updated:** 2026-12-15 · **Version:** 0.1.0 · **Phase:** 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 6 (networking) in progress: thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); piece 1 (virtio-net, the network device interface, the kernel's random numbers and the test network) is built; piece 10d (the rest of comdlg32) built; piece 10a (ellipses and curves as Windows draws them, CS_PARENTDC, the review's user32 and gdi32 findings) built; piece 10e (CopyFile, SetFileTime and the kernel's findings) built; piece 9 (the e1000e) built; piece 2 (IPv4, ARP, ICMP, UDP, the DHCP client and loopback in the kernel, with the network step on slirp) built; piece 10b (the light theme) built; piece 10c (selecting, copying and pasting in the Terminal, the console's findings) built; piece 3 (TCP: connections and reliable transfer, in the kernel) built; piece 4 (TCP's throughput and recovery: window scaling, timestamps, SACK, PRR, RACK-TLP, CUBIC with HyStart++, path MTU discovery, auto-tuning, virtio-net's offloads) built; piece 5 (sockets as AFD endpoints, ws2_32's Berkeley calls, wsock32) built; piece 7 (name resolution: `opos-dns`, dnsapi, ws2_32's getaddrinfo family) built; piece 8 (IPv6: neighbour discovery, SLAAC, MLDv2, path MTU, RFC 6724, dual-stack sockets through AFD and ws2_32) built
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -11,7 +11,7 @@ partial or missing.
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
 execution policy allows scripts):
 
-1. **458 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer).
+1. **497 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer; piece 8 added 37 to `opos-net`, now 179, and 2 to the harness's peer).
    - 31 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
@@ -66,9 +66,26 @@ execution policy allows scripts):
      of writes, reads, shutdowns and closes (2,000 seeds, every stream
      byte-exact both ways and every connection closed; tens of thousands
      of seeds passed while it was built); and a million mutated TCP
-     segments. The network peer's own IPv4, ARP, ICMP, UDP, DHCP and TCP
-     encoders and the harness's UDP echo and TCP services are among the
-     harness's tests.
+     segments. Since piece 8, IPv6: addresses as RFC 4291 reads and RFC
+     5952 writes them; the header chain and every fragment rule; 18
+     exchanges written out packet by packet (an advertisement giving an
+     address after three probes, MLD and router solicitations; a duplicate
+     by advertisement and by another host's probe, identifiers formed
+     again three times and given up; an unreachable neighbour reported to
+     an echo and a UDP socket; unreachability detection's delay and three
+     probes; redirects obeyed only from the router; packet too big and the
+     MSS; fragments in three orders, copies, overlaps, a short middle
+     fragment, a cut chain, a lone first fragment's time exceeded; hostile
+     extension headers drawing the parameter problems RFC 8200 asks for
+     and no error about an error; echoes, port unreachable and its rate
+     limit; MLD queries; lifetimes; RFC 6724's destination order;
+     dual-stack UDP and TCP sockets, a listener beside a connection in
+     TIME-WAIT); TCP between two stacks over IPv6 (40
+     seeded runs, neighbours found over the same bad link); and a million
+     mutated packets each of ICMPv6 with neighbour discovery, extension
+     headers with UDP and TCP, and fragments. The network peer's own IPv4,
+     IPv6, ARP, ICMP, UDP, DHCP and TCP encoders and the harness's UDP echo
+     and TCP services are among the harness's tests.
    - 23 for the DNS messages and resolver (`opos-dns`, Phase 6 piece 7,
      run in release by their own step): names (text, escapes, limits),
      compression pointers followed only backwards (every pointer target
@@ -414,7 +431,8 @@ execution policy allows scripts):
    network devices: one on the harness's frame-level peer (192.0.2.0/24, the
    peer at 192.0.2.1 as router and DHCP server, scripted through
    `OPOS-NETPEER` lines) and one on QEMU's slirp (10.0.2.0/24), with the
-   harness's UDP echo and TCP services on the host's 127.0.0.1. Its 26 tests: the
+   harness's UDP echo and TCP services on the host's 127.0.0.1 (and since
+   piece 8 a TCP service on its ::1). Its 36 tests: the
    loopback interface and both Ethernet interfaces with their LUIDs,
    GUIDs and registry keys; ping of 127.0.0.1, UDP between two sockets,
    a 60,000-byte datagram and port unreachable on loopback; a lease from
@@ -448,7 +466,20 @@ execution policy allows scripts):
    server, a lost reply retried at 1 s, a truncated answer over TCP, four
    forged answers ignored, the cache's TTL counting down, getaddrinfo and
    gethostbyname with the lease's server and suffix while slirp's server
-   is listed too). The
+   is listed too); and
+   since piece 8 IPv6: a link-local address on both devices (not formed
+   from the MAC address), ::1 on loopback (ping, UDP, TCP, a dual-stack
+   listener taking 127.0.0.1); the peer's router advertisement giving an
+   address on 2001:db8:1::/64 after three probes from ::, its DNS server
+   and the router; echoes and UDP to the peer (found by neighbour
+   discovery), small and fragmented, and the peer's echoes to the guest;
+   the peer's fragments forward and reverse reassembled, overlapping ones
+   dropped; a neighbour that never answers (three solicitations, then
+   address unreachable to the echo socket); the router's redirect obeyed;
+   packet too big lowering the path MTU (the next echo in fragments of at
+   most 1,280 bytes); an address the peer defends given up and another
+   formed; and through slirp an address from its advertisement and TCP to
+   the host's ::1 service through fec0::2 (echo and 16 MiB). The
    first run has virtio-net on the peer and the e1000e on slirp, the
    second the other way round.
 3. **A normal boot** that measures the time to `OPOS-READY`.
@@ -730,8 +761,8 @@ execution policy allows scripts):
    - boots OpOS from the disk again and runs `verify`;
    - checks that a registry value flushed before the power cut survived it,
      and that one never flushed survived a `reboot`.
-7. **Windows C and C++ programs compared with Windows.** 136 programs in
-   `win/tests/c` (123 C, 13 C++; Phase 6 piece 1 added `bcryptrng.c`, piece 10d `cdlgfont.c`, `cdlgcolor.c`, `cdlgprint.c` and `lstrcpyn.c`, piece
+7. **Windows C and C++ programs compared with Windows.** 150 programs in
+   `win/tests/c` (137 C, 13 C++; Phase 6 piece 8 added `sock6.c`; pieces 5 and 7 the socket and name-resolution programs (`sock*.c`, `dns*.c`), not counted here before; piece 1 added `bcryptrng.c`, piece 10d `cdlgfont.c`, `cdlgcolor.c`, `cdlgprint.c` and `lstrcpyn.c`, piece
    10a `ctlsuper.c`, `msgsetting.c` and `gdisurface.c`, piece 10e `copyfile.c`, `filetime.c`, `msgwake.c` and `duphandle.c`), each built up to five ways (MSVC `/MT` and
    `/MD`, MSVC `/MD` with the older layout of the C++ exception tables
    (`/d2FH4-`, C++ programs only), MinGW-w64 with MSVCRT and with UCRT;
@@ -917,7 +948,31 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-15, Phase 6 piece 7, name resolution, on piece 5;
+Last run (2026-12-15, Phase 6 piece 8, IPv6, on piece 7; QEMU 11.1 on
+Windows 11, the host in use): **497/497 host tests (39 new: 37 of
+`opos-net`, 2 of the peer's IPv6), 126/126 kernel tests (`w32afd.exe`
+now opens AF_INET6 and takes ACCEPT's 40-byte reply), the network step
+twice with 36/36 each (the ten `net6_*` tests new; `net6_slaac` also
+checks the resolver's server list), the shell session (guest CPUs 100%
+idle), the desktop screenshot test on both display back ends (the
+Settings scenes' references made again: the memory figure is 493 MB, one
+less with the larger kernel), and install / boot from disk / power-cut
+recovery (fsck clean, all 85 synced files complete, registry kept)
+passed. 558 of the 590 Windows C and C++ program builds matched Windows
+and none differed, all 4 of `sock6` and those of `dnsgai` (with its IPv6
+lines back) among them; the other 32 were not compared, each for a reason
+the host gave (its keyboard's language and layout, someone using its
+mouse, keyboard or desktop). The whole run stopped once at that step on
+an internal compiler error of MinGW's gcc in its own `avx512vlintrin.h`
+while building the unchanged `sockproc.c`; the step passed when run
+again alone. 0 compiler warnings.** The figures, on a busy host: the
+system call round trip 443-462 ns; boot to `OPOS-READY` 2.37 s; TCP on
+loopback 61 MB/s each way, 3,345-3,356 connections a second (A B B A
+against piece 7 in one sitting: piece 7 2,353-2,517, piece 8
+2,684-2,760, TCP 45-47 MB/s both); IPv6 ping on loopback 84-115 µs, to
+the peer 872-984 µs; TCP from the host's ::1 through slirp 61-78 MB/s.
+
+The run before (2026-12-15, Phase 6 piece 7, name resolution, on piece 5;
 QEMU 11.1 on Windows 11, the host in use): **458/458 host tests (24
 new: the 23 of `opos-dns`, 1 of the peer's DNS server), 126/126 kernel
 tests, the network step twice with 26/26 each (`net_dns_peer` new), the
@@ -935,7 +990,7 @@ cache (before the configuration and hosts file were kept for a second,
 the cached figure was 711-771 µs); TCP on loopback in the network step
 85-87 MB/s each way.
 
-The run before (2026-12-15, Phase 6 piece 5, sockets and ws2_32's Berkeley
+The run before that (2026-12-15, Phase 6 piece 5, sockets and ws2_32's Berkeley
 calls, on piece 4; QEMU 11.1 on Windows 11): **434/434 host tests (8
 new: 5 of `opos-net`, 3 of `opos-winabi`), 126/126 kernel tests
 (`sockets_refuse_hostile_arguments` and `net_wake_when_due_by_sleep_time`
@@ -954,7 +1009,7 @@ network step 68-73 MB/s each way, 6,047-6,105 connections a second
 (the A B B A row of the measurements compares it with piece 4); Winsock
 as its row gives it.
 
-The run before that (2026-12-15, Phase 6 piece 4, TCP's throughput and recovery, on
+Earlier (2026-12-15, Phase 6 piece 4, TCP's throughput and recovery, on
 piece 3; QEMU 11.1 on Windows 11): **426/426 host tests (26 new: 24 of
 `opos-net`, 2 of the harness's peer), 124/124 kernel tests
 (`net_virtio_merged_buffers` new, `net_checksum_offload` with short
@@ -1448,6 +1503,7 @@ and has a regression test. The most serious:
 | TCP before and after piece 4 (`net_tcp`, `net_tcp_connect`; A B B A in one sitting on a quiet host, each a network step of two runs; A = piece 3 with the peer's sink and the per-MB figures, B = piece 4) | loopback A 59.5-63.6 MB/s each way, B 78.3-88.0 (+30%: window scaling), processor time 7,872-8,416 µs per MB against 5,687-6,392; the peer's sink (16 MiB) on virtio-net A 26.3-27.5 MB/s, B 23.1-23.4 (B keeps the peer's whole 64 KiB window in flight, its RTT 1.8-1.9 ms against 0.7-0.8: with the send buffer fixed at 64 KiB as A's it matched A), on the e1000e A 22.6-24.5, B 24.0-25.2; through slirp (no SACK, no scaling) level: out 60-65 MB/s on the e1000e and 43-45 on virtio-net, in 93-145 on both; processor time per MB level outside loopback; no retransmissions in any run. Connections on loopback A 7,073-7,363 a second, B 6,042-6,351 (-14%: opening a connection scans every socket, as since piece 3, and a connection grew from 424 to 760 bytes; a host benchmark of the stack alone gives the same, growing with the sockets held). An earlier A B B A on a busy host gave the same pattern at half the figures |
 | Winsock on loopback (`winsock_loopback`, `sockperf.c`, Phase 6 piece 5; all four builds, run alone twice on a quiet host; OpOS under QEMU's TCG, Windows native, side by side, not compared) | OpOS: TCP 223-274 MB/s (32 MiB, one thread sending 64 KiB pieces, another receiving), one-byte TCP round trips (TCP_NODELAY) 54.6-57.8 µs, 32-byte UDP round trips 41.6-42.9 µs; Windows: 1,719-3,851 MB/s, 13.9-14.0 µs, 7.3-7.5 µs. Inside the whole run, with the other C programs, OpOS's TCP figure falls to 76-94 MB/s. On piece 3, before piece 4's window scaling, OpOS measured 84-105 MB/s, 109-112 µs and 87-95 µs |
 | TCP on loopback before and after piece 5 (`net_tcp`, `net_tcp_connect`, `net_udp_rr`; A B B A in one sitting on a quiet host, each a network step of two runs; A = piece 4, B = piece 5) | loopback TCP A 77.3-90.3 MB/s each way, B 71.5-81.5; processor time 5,541-6,475 µs per MB against 6,143-7,002; connections A 6,199-6,531 a second, B 5,558-6,062; UDP round trips A 36-39 µs, B 39-46. With the endpoints' readiness hand-over (`afd::note_ready` and `afd::service`) switched off B matched A (84.9-86.8 MB/s, 6,415-6,621 connections, 37-38 µs); making the hand-over allocate nothing brought UDP back (39-40 µs) and left TCP about 10% behind, not found further. Waking the `net` thread for any work already due, tried first for the wake race, made B 25 MB/s (3 times the processor time: the thread took the stack's lock for pass after pass) |
+| TCP on loopback before and after piece 8 (`net_tcp`, `net_tcp_connect`; A B B A in one sitting on a busy host, each a network step of two runs; A = piece 7, B = piece 8) | connections A 2,353-2,517 a second, B 2,684-2,760 (TCP sockets indexed by port); loopback TCP A 44.9-46.7 MB/s each way, B 45.2-46.8 |
 | DHCP, link up or DISCOVER to a lease (`net_dhcp`, same runs) | peer 3,020-3,027 ms, slirp 3,017-3,023 ms, the same on either model: the three ARP probes a second apart before the address is used are 3 s of it |
 | Idle CPU (shell waiting for input, 3 s) | 100.0 % on all 4 CPUs, 1 timer interrupt in total |
 | QEMU host CPU while OpOS idles | 0.5-1 % of one host core |
@@ -1512,6 +1568,7 @@ measured.
 | TCP throughput and recovery (Phase 6 piece 4) | Window scaling (our shift 8, a SYN's window never scaled) and timestamps answered but not offered (RFC 7323: PAWS, TS.Recent by Last.ACK.sent, RTT from TSecr); SACK (RFC 2018, D-SACK of RFC 2883 sent and read) on a scoreboard of segments, with RFC 6675's pipe and PRR (RFC 6937); NewReno with PRR for peers without SACK; RACK-TLP (RFC 8985: time-based loss detection, a reordering window widened by D-SACK, tail-loss probes at 2·SRTT); CUBIC (RFC 9438) in fixed point with HyStart++ (RFC 9406) and an initial window of ten segments (RFC 6928); path MTU discovery (RFC 1191 with RFC 5927's checks, DF on every TCP datagram, a cache per destination, segments in flight resplit); receive and send buffers auto-tuned to 16 MiB within 64 MiB for the stack (fixed when a program sets them); TCP's checksum left to the device (the e1000e; virtio-net when offered), not summed again when the device checked it, and not at all on loopback. virtio-net: VIRTIO_NET_F_CSUM, F_GUEST_CSUM (when offered) and F_MRG_RXBUF. `net` shows each connection's controller, phase, window, threshold, buffers and options, and the recovery counters. | 15 host tests of options and recovery steps (`tcp_recovery.rs`), 3 against a link model at three RTTs and two loss rates (`tcp_throughput.rs`), CUBIC and HyStart++ against the RFCs' equations (`cc.rs`), mutated SACK and timestamp segments; `net_virtio_merged_buffers`, short frames in `net_checksum_offload`; `net_tcp_peer_sink`, `net_tcp_peer_sack`, `net_tcp_peer_pmtu` and slirp in the network step |
 | Sockets and Winsock (Phase 6 piece 5) | A socket is a kernel file object, `\Device\Afd\Endpoint` opened with an extended attribute naming family, type and protocol (AF_INET, TCP and UDP); OpOS's own control codes (device type 0x12): bind, connect, listen, accept, receive, send, shutdown, the two names, options, poll, close and the socket's kind, each checked for hostile arguments. Requests that wait are `Irp`s, so cancelling, completion ports and the file's event work as for pipes; NtReadFile and NtWriteFile work on sockets. The stack lists the sockets that changed and a service moves their requests on. Windows's behaviour as measured: SO_REUSEADDR and SO_EXCLUSIVEADDRUSE sharing, one ICMP error reported per datagram sent, a receive whose buffer cannot be written aborting the connection, data after SD_RECEIVE aborting it, a non-blocking connect's error kept in SO_ERROR, a send taken whole while less than SO_SNDBUF is held, and the held data sent after a graceful close. SO_RCVBUF and SO_SNDBUF are charged to the process's commit (all sockets together at most an eighth of memory). ws2_32.dll with Windows's ordinals: socket, bind, connect, listen, accept, send, sendto, recv, recvfrom, shutdown, closesocket, getsockname, getpeername, getsockopt and setsockopt (the common SOL_SOCKET and TCP options), ioctlsocket (FIONBIO, FIONREAD, SIOCATMARK), select, the byte-order and address conversions (inet_addr, inet_ntoa, inet_pton, inet_ntop and the W forms, IPv6 text included), WSAStartup, WSACleanup, WSAGetLastError, WSASetLastError; SO_RCVTIMEO and SO_SNDTIMEO. wsock32.dll forwards to it with its own ordinals. | 11 C programs (`sockconv`, `sockstart`, `socktcp`, `sockopt`, `socknb`, `sockselect`, `sockudp`, `sockclose`, `sockproc`, `socksvc` against the harness's services on the host, `sockperf`) in all builds; `sockets_refuse_hostile_arguments` (`w32afd.exe`); 5 `opos-net` host tests of the sharing rules, datagram errors and readiness |
 | Name resolution (Phase 6 piece 7) | `opos-dns` (no_std, no unsafe code): DNS messages (RFC 1035, AAAA, EDNS(0)) parsed as hostile input, compression pointers only backwards; a stub resolver with a random id and source port per query, answers taken only from a server asked and for the question asked, Windows's retry schedule (1 s, 3 s, 7 s, timeout at 11 s), SERVFAIL moving to the next server, negative answers ruling out one interface's servers, TCP for truncated answers, CNAME chains within an answer, negative answers kept by RFC 2308; a per-process cache bounded by TTLs; the hosts file; RFC 6724's order. `dnsapi.dll`: DnsQuery_A, DnsQuery_W, DnsQuery_UTF8 (Windows's DNS_RECORD lists, its options, its answers for the empty name, numeric names, localhost, the computer's name and its reverse names, its errors), DnsRecordListFree, DnsFree. The servers, addresses, host name and DNS suffix from the kernel (`afd::RESOLVER`: the registry's `NameServer` and `Domain`, else DHCP's options 6 and 15). ws2_32 (Windows's ordinals): getaddrinfo, GetAddrInfoW, GetAddrInfoExW, freeaddrinfo, FreeAddrInfoW, FreeAddrInfoExW, getnameinfo, GetNameInfoW, gethostbyname, gethostbyaddr, gethostname, with Windows's hints, flags, services and errors as measured | 2 C programs (`dnsquery` with its own DNS server on 127.0.0.1, `dnsgai`) in all builds; `net_dns_peer` (`w32dns.exe` against the peer's DNS server: A, AAAA, CNAME, NXDOMAIN, SERVFAIL and the next server, a lost reply, TCP, spoofed replies, the cache, getaddrinfo with the lease's server and suffix); 23 `opos-dns` host tests and 1 of the peer's server |
+| IPv6 (Phase 6 piece 8) | `opos-net`'s IPv6 (`net/stack/src/ip6.rs`, `frag6.rs`, `nd.rs`, `stack/v6.rs`): RFC 8200's header chain and fragments (RFC 5722 overlaps dropped, RFC 7112's whole chain in the first fragment, atomic fragments), ICMPv6 (RFC 4443, errors rate-limited, never about an error), neighbour discovery (RFC 4861: the cache's five states with unreachability detection, routers, prefixes, redirects from the router only), SLAAC with DAD (RFC 4862; three probes as Windows, RFC 7217 identifiers from a secret kept in the registry, formed again up to three times), RDNSS (RFC 8106) to the resolver, MLDv2 reports, path MTU (RFC 8201), RFC 6724's source and destination selection, ::1; TCP and UDP over both families; AF_INET6 sockets through AFD and ws2_32, IPV6_V6ONLY on by default, IPv4-mapped addresses on dual-stack sockets; `ping` and `net` in the shell. `DisabledComponents` bit 0x10 turns it off | 37 `opos-net` host tests (18 scripted exchanges, IPv6 TCP between two stacks over a bad link, a million mutated packets each of ND/ICMPv6, extension headers and fragments), 10 network-step tests against the peer and slirp in both device orders, `sock6.c` in all builds, `dnsgai.c`'s IPv6 lines |
 | DHCP client (Phase 6 piece 2) | RFC 2131 and 2132: DISCOVER with back-off (4, 8 ... 64 s, ±1 s), REQUEST, the offered address probed before use and DECLINEd on a conflict (ten seconds before trying again), renewal at T1 to the server and rebinding at T2 by broadcast (half the time left, at least 60 s), expiry, NAK, INIT-REBOOT with the last address when the link comes back or at boot; the subnet mask, routers, DNS servers, domain and lease times taken; the lease written where Windows writes it (`Tcpip\Parameters\Interfaces\{GUID}`: `DhcpIPAddress`, `DhcpSubnetMask`, `DhcpServer`, `DhcpDefaultGateway`, `DhcpNameServer`, `Lease`, `LeaseObtainedTime`, `T1`, `T2`, `LeaseTerminatesTime`), static `IPAddress`, `SubnetMask` and `DefaultGateway` read from there when `EnableDHCP` is 0. Each interface's identity as Windows keeps it: a key under the network class with `NetCfgInstanceId` (a random GUID), `NetLuidIndex` and `*IfType`, the connection's name, the LUID (type 6, indices from 32768; loopback type 24, index 0), the host name "OPOS". | DHCP host tests on simulated time; `net_dhcp_lease`, `net_arp_conflict`, `net_dhcp_lease_times`, `net_dhcp_init_reboot`, `net_slirp` in the network step |
 | Disk drivers | AHCI (SATA), NVMe and virtio-blk. Interrupt completion, a 30 s timeout that stops the device before the buffer is released, scatter lists from any kernel buffer (unaligned ones bounced), 32-bit DMA bounce buffers, FLUSH. | `disks_read_write_flush` on each controller type |
 | Partitions | GPT read and write with CRC checks and a fallback to the backup when the primary is damaged or unreadable; protective MBR; bounds on everything a table claims. | storage host tests, `volumes_partition_format_mount` |
@@ -1651,7 +1708,7 @@ Everything else in the specification is not started. Planned phases are in
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as does `SetSystemTime` (`GetProcessTimes` and `GetThreadTimes` work since piece 14); `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
 | Apps | App Store/installer: signed packages over HTTP or from a folder (planned, Phase 6 piece 12) | 6 |
-| Networking | IPv6 with NDP and SLAAC, Winsock's asynchronous calls and mswsock, WSAEventSelect and WSAAsyncSelect, WSAIoctl, IP-level socket options, iphlpapi: planned in Phase 6's pieces 6, 8, 11 and 13 (pieces 1-5, 7 and 9, virtio-net with the device interface, IPv4 with ARP, ICMP, UDP, DHCP and loopback, TCP with its throughput and recovery, sockets with ws2_32's Berkeley calls, name resolution, and the e1000e, are built: see Works). Not in piece 7: DNS servers from router advertisements and IPv6 results of the computer's own name (piece 8), a cache shared by processes (no DNS client service), DnsQuery's other functions (DnsQueryEx, DnsModifyRecordsInSet...), GetHostNameW, the services file read from disk (a built-in table), LLMNR, mDNS and NetBIOS names; the stack refuses to bind a listener on a port with a connection in TIME_WAIT, which Windows allows. Not in piece 5: out-of-band data (SIOCATMARK always says none; MSG_OOB sends are refused), WSASocket and the WSA* calls. Not in piece 4: virtio-net's checksum offloads run only over a tap backend (not in the harness), the control queue and its receive filter, TCP segmentation offload, ECN, timestamps offered on active opens (Windows does not offer them either). Not in piece 2: DHCPRELEASE and DHCPINFORM, ICMP redirects (ignored), forwarding between interfaces, joining multicast groups. TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
+| Networking | Winsock's asynchronous calls and mswsock, WSAEventSelect and WSAAsyncSelect, WSAIoctl, IP-level socket options, iphlpapi: planned in Phase 6's pieces 6, 11 and 13 (pieces 1-5 and 7-9, virtio-net with the device interface, IPv4 with ARP, ICMP, UDP, DHCP and loopback, TCP with its throughput and recovery, sockets with ws2_32's Berkeley calls, name resolution, IPv6, and the e1000e, are built: see Works). Not in piece 8: scope ids in programs' addresses are not read (a link-local destination goes out of the interface that knows the neighbour, else the first), IPv6 checksum offload, DHCPv6, temporary addresses (RFC 8981), IPv6 static addresses and routes from the registry, multicast sockets. Not in piece 7: a cache shared by processes (no DNS client service), DnsQuery's other functions (DnsQueryEx, DnsModifyRecordsInSet...), GetHostNameW, the services file read from disk (a built-in table), LLMNR, mDNS and NetBIOS names. Not in piece 5: out-of-band data (SIOCATMARK always says none; MSG_OOB sends are refused), WSASocket and the WSA* calls. Not in piece 4: virtio-net's checksum offloads run only over a tap backend (not in the harness), the control queue and its receive filter, TCP segmentation offload, ECN, timestamps offered on active opens (Windows does not offer them either). Not in piece 2: DHCPRELEASE and DHCPINFORM, ICMP redirects (ignored), forwarding between interfaces, joining multicast groups. TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
 | Audio & input | HD Audio driver, mixer, Windows audio APIs, XInput | 7 |
 | GPU | GPU drivers beyond the firmware framebuffer, own graphics layer | 8 |
 | Gaming | Direct3D 9/10/11/12 translation, Game Mode | 9 |

@@ -2,14 +2,19 @@
 //! IPv4 in and out (fragmentation and reassembly), ICMP, UDP sockets, TCP
 //! sockets (listeners, connections and their demultiplexing; the
 //! protocol itself is [`crate::tcp`]), the DHCP client's glue and the
-//! loopback interface.
+//! loopback interface. IPv6 (neighbour discovery, autoconfiguration, MLD,
+//! ICMPv6, its routing and source address selection) is in [`v6`]; the
+//! sockets take addresses of either family, and an IPv6 socket that is
+//! not IPV6_V6ONLY also takes IPv4's (a dual-stack socket).
 //!
 //! Everything comes in through calls that carry the time (µs on the
 //! caller's monotonic clock) and a [`Driver`] for frames out; nothing
 //! blocks, nothing reads a clock. After each call the caller asks for
 //! [`Stack::next_deadline`] and calls [`Stack::poll`] then.
 
-use crate::addr::{BROADCAST_MAC, IpAddr, Ipv4, Mac, SockAddr};
+pub mod v6;
+
+use crate::addr::{BROADCAST_MAC, IpAddr, Ipv4, Ipv6, Mac, SockAddr};
 use crate::arp::{Cache, Resolve, Work};
 use crate::dhcp::{self, Action, Client};
 use crate::frag::{self, Outcome, Reassembly};
@@ -18,7 +23,7 @@ use crate::tcp::{self, Conn, State as TcpState};
 use crate::timer::{Kind, Timers};
 use crate::wire::{self, Arp, ArpError, ETHER_HEADER, Ether, IP_HEADER, Icmp, IcmpError, IpError, IpHeader, Udp, UdpError};
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use opos_crypto::rng::Generator;
 
@@ -107,6 +112,20 @@ pub struct Timing {
     pub pmtu_min: u32,
     pub pmtu_age_us: u64,
     pub pmtu_entries: usize,
+    /// IPv6: duplicate address detection's solicitations (Windows's "DAD
+    /// transmits" is 3), the retransmission interval of solicitations
+    /// (RFC 4861's RetransTimer), router solicitations and their interval
+    /// (RFC 4861 10), the most random delay before the first of each,
+    /// MLD's unsolicited reports (its robustness) and their interval, the
+    /// smallest path MTU taken (RFC 8201: the minimum MTU).
+    pub dad_transmits: u8,
+    pub nd_retrans_us: u64,
+    pub router_solicits: u8,
+    pub router_solicit_interval_us: u64,
+    pub max_start_delay_us: u64,
+    pub mld_robustness: u8,
+    pub mld_interval_us: u64,
+    pub pmtu6_min: u32,
     pub dhcp: dhcp::Timing,
     pub tcp: tcp::Timing,
 }
@@ -131,6 +150,14 @@ impl Default for Timing {
             pmtu_min: 576,
             pmtu_age_us: 600_000_000,
             pmtu_entries: 256,
+            dad_transmits: 3,
+            nd_retrans_us: 1_000_000,
+            router_solicits: 3,
+            router_solicit_interval_us: 4_000_000,
+            max_start_delay_us: 1_000_000,
+            mld_robustness: 2,
+            mld_interval_us: 1_000_000,
+            pmtu6_min: 1280,
             dhcp: dhcp::Timing::default(),
             tcp: tcp::Timing::default(),
         }
@@ -211,9 +238,40 @@ pub enum Drop {
     TcpHalfOpenDropped,
     /// No socket left for a new connection.
     TcpNoMemory,
+    Ip6Short,
+    Ip6Version,
+    /// A payload length beyond the packet, or a jumbogram.
+    Ip6Length,
+    /// A source no host may have on a link (multicast, loopback,
+    /// IPv4-mapped).
+    Ip6MartianSource,
+    Ip6NotForUs,
+    /// For a tentative address of ours (RFC 4862 5.4: only neighbour
+    /// discovery may use it).
+    Ip6Tentative,
+    /// An extension header beyond the packet, or too many.
+    Ip6Chain,
+    /// Answered with a parameter problem (a bad header field, an unknown
+    /// next header or option, an incomplete first fragment).
+    Ip6Problem,
+    /// An unknown option whose high bits say to drop silently.
+    Ip6Option,
+    Icmp6Short,
+    Icmp6Checksum,
+    /// A neighbour discovery or MLD message that fails RFC 4861's or RFC
+    /// 3810's checks (hop limit, code, length, options, addresses).
+    NdInvalid,
+    /// A redirect not from the router in use for its destination.
+    NdRedirectRefused,
+    /// Held for neighbour discovery's answer that never came, or pushed
+    /// out of the hold.
+    NdUnresolved,
+    NdHoldFull,
+    /// A UDP datagram without a checksum (RFC 8200 8.1 requires one).
+    Udp6NoChecksum,
 }
 
-pub const DROP_KINDS: usize = Drop::TcpNoMemory as usize + 1;
+pub const DROP_KINDS: usize = Drop::Udp6NoChecksum as usize + 1;
 
 /// Counters of the whole stack.
 #[derive(Clone, Debug)]
@@ -240,6 +298,22 @@ pub struct Stats {
     pub udp_out: u64,
     pub loopback_packets: u64,
     pub conflicts: u64,
+    pub ip6_in: u64,
+    pub ip6_delivered: u64,
+    pub ip6_out: u64,
+    pub fragments6_in: u64,
+    pub reassembled6: u64,
+    pub fragments6_out: u64,
+    pub icmp6_in: u64,
+    pub icmp6_out: u64,
+    pub icmp6_errors_out: u64,
+    pub solicits_out: u64,
+    pub adverts_out: u64,
+    pub router_solicits_out: u64,
+    pub router_adverts_in: u64,
+    pub redirects_in: u64,
+    pub mld_reports_out: u64,
+    pub dad_conflicts: u64,
     pub tcp: tcp::Stats,
 }
 
@@ -268,6 +342,22 @@ impl Default for Stats {
             udp_out: 0,
             loopback_packets: 0,
             conflicts: 0,
+            ip6_in: 0,
+            ip6_delivered: 0,
+            ip6_out: 0,
+            fragments6_in: 0,
+            reassembled6: 0,
+            fragments6_out: 0,
+            icmp6_in: 0,
+            icmp6_out: 0,
+            icmp6_errors_out: 0,
+            solicits_out: 0,
+            adverts_out: 0,
+            router_solicits_out: 0,
+            router_adverts_in: 0,
+            redirects_in: 0,
+            mld_reports_out: 0,
+            dad_conflicts: 0,
             tcp: tcp::Stats::default(),
         }
     }
@@ -364,6 +454,8 @@ pub struct Interface {
     /// The DHCP client's lease, once bound.
     pub lease: Option<dhcp::Lease>,
     bucket: Bucket,
+    /// IPv6 on this interface.
+    pub v6: v6::V6,
 }
 
 impl Interface {
@@ -397,6 +489,16 @@ pub enum Event {
     Declined { iface: u32, addr: Ipv4 },
     /// A static address passed its probes.
     AddressReady { iface: u32, addr: Ipv4 },
+    /// An IPv6 address passed duplicate address detection.
+    Address6Ready { iface: u32, addr: Ipv6 },
+    /// Another host has an IPv6 address we tried (or holds one we use:
+    /// `in_use`).
+    Duplicate6 { iface: u32, addr: Ipv6, in_use: bool },
+    /// An IPv6 address's valid lifetime ran out, or its link went down.
+    Address6Gone { iface: u32, addr: Ipv6 },
+    /// The DNS servers router advertisements gave the interface changed
+    /// (RFC 8106).
+    Dns6 { iface: u32, servers: Vec<Ipv6> },
 }
 
 /// Errors of the socket calls.
@@ -422,9 +524,10 @@ pub enum Error {
     NoBuffers,
     /// An earlier datagram drew ICMP port unreachable from `from`
     /// (Windows's WSAECONNRESET on UDP).
-    ConnectionReset { from: Ipv4 },
-    /// Another ICMP error about an earlier datagram.
-    Unreachable { from: Ipv4, kind: u8, code: u8 },
+    ConnectionReset { from: IpAddr },
+    /// Another ICMP error about an earlier datagram (ICMPv6's types and
+    /// codes when `from` is an IPv6 address).
+    Unreachable { from: IpAddr, kind: u8, code: u8 },
     /// TCP: the peer answered the SYN with a RST (WSAECONNREFUSED).
     Refused,
     /// TCP: the peer reset the connection (WSAECONNRESET).
@@ -451,10 +554,10 @@ pub struct SocketId {
 /// A received UDP datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Datagram {
-    pub from: Ipv4,
+    pub from: IpAddr,
     pub port: u16,
     /// The address it was sent to (one of ours, or a broadcast).
-    pub to: Ipv4,
+    pub to: IpAddr,
     pub iface: u32,
     pub data: Vec<u8>,
 }
@@ -462,17 +565,68 @@ pub struct Datagram {
 /// What an echo socket hears.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EchoEvent {
-    Reply { from: Ipv4, seq: u16, ttl: u8, data: Vec<u8> },
+    /// `ttl`: the hop limit, for an IPv6 reply.
+    Reply { from: IpAddr, seq: u16, ttl: u8, data: Vec<u8> },
     /// An ICMP error about one of its requests (destination unreachable,
     /// time exceeded, parameter problem), or a request that could not be
     /// sent on (the next hop's address never resolved: host unreachable
-    /// from this host).
-    Error { from: Ipv4, kind: u8, code: u8, seq: u16 },
+    /// from this host). ICMPv6's types and codes for IPv6.
+    Error { from: IpAddr, kind: u8, code: u8, seq: u16 },
+}
+
+/// A socket's address family: IPv4, or IPv6 with or without IPv4 (a
+/// dual-stack socket, IPV6_V6ONLY off; Windows has it on by default).
+/// A dual-stack socket's IPv4 addresses are IPv4 addresses here: the
+/// socket layer shows them as IPv4-mapped ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    V4,
+    V6 { only: bool },
+}
+
+impl Family {
+    /// Whether a socket of this family may use `a`.
+    pub fn takes(self, a: IpAddr) -> bool {
+        matches!((self, a), (Family::V4, IpAddr::V4(_)) | (Family::V6 { .. }, IpAddr::V6(_)) | (Family::V6 { only: false }, IpAddr::V4(_)))
+    }
+
+    /// The address a socket bound to `local` takes datagrams and
+    /// connections for: `dst`.
+    fn accepts(self, local: IpAddr, dst: IpAddr) -> bool {
+        if local.is_unspecified() {
+            match local {
+                IpAddr::V4(_) => matches!(dst, IpAddr::V4(_)),
+                IpAddr::V6(_) => self.takes(dst),
+            }
+        } else {
+            local == dst
+        }
+    }
+
+    /// Whether two sockets bound to `a` (of family `self`) and `b` (of
+    /// `fb`) take some address in common.
+    fn overlaps(self, a: IpAddr, fb: Family, b: IpAddr) -> bool {
+        match (a.is_unspecified(), b.is_unspecified()) {
+            (false, false) => a == b,
+            (true, false) => self.accepts(a, b),
+            (false, true) => fb.accepts(b, a),
+            (true, true) => {
+                let all = |f: Family, x: IpAddr| match x {
+                    IpAddr::V4(_) => (true, false),
+                    IpAddr::V6(_) => (f == Family::V6 { only: false }, true),
+                };
+                let (a4, a6) = all(self, a);
+                let (b4, b6) = all(fb, b);
+                (a4 && b4) || (a6 && b6)
+            }
+        }
+    }
 }
 
 struct UdpSock {
-    local: Option<(Ipv4, u16)>,
-    remote: Option<(Ipv4, u16)>,
+    family: Family,
+    local: Option<SockAddr>,
+    remote: Option<SockAddr>,
     broadcast: bool,
     queue: VecDeque<Datagram>,
     queued: usize,
@@ -532,6 +686,7 @@ enum TcpKind {
 }
 
 struct TcpSock {
+    family: Family,
     /// The address and port bound (or the connection's).
     local: Option<SockAddr>,
     share: Share,
@@ -562,8 +717,8 @@ struct Slot {
 #[derive(Clone, Debug)]
 pub struct SocketInfo {
     pub udp: bool,
-    pub local: Option<(Ipv4, u16)>,
-    pub remote: Option<(Ipv4, u16)>,
+    pub local: Option<SockAddr>,
+    pub remote: Option<SockAddr>,
     pub queued: usize,
     pub dropped: u64,
 }
@@ -649,10 +804,18 @@ pub struct Stack {
     ifaces: Vec<Interface>,
     routes: Vec<Route>,
     reasm: Reassembly,
+    reasm6: crate::frag6::Reassembly,
     timers: Timers,
     loopback: VecDeque<Vec<u8>>,
     loopback_bytes: usize,
     sockets: Vec<Slot>,
+    /// Empty slots, to reuse without a search.
+    free: Vec<u32>,
+    /// Bound UDP and TCP sockets by local port (a TCP listener's
+    /// connections too), so binding and demultiplexing look at one port's
+    /// sockets rather than all of them.
+    udp_ports: BTreeMap<u16, BTreeSet<u32>>,
+    tcp_ports: BTreeMap<u16, BTreeSet<u32>>,
     events: VecDeque<Event>,
     ip_id: u16,
     readable: bool,
@@ -674,7 +837,10 @@ pub struct Stack {
     /// Buffer growth auto-tuning has given connections (bytes).
     tcp_tuned: u64,
     /// Path MTUs by destination: (MTU, when learned).
-    pmtu: BTreeMap<Ipv4, (u32, u64)>,
+    pmtu: BTreeMap<IpAddr, (u32, u64)>,
+    /// The time of the last call that carried one (for choices made
+    /// without it, such as whether an address is deprecated).
+    now_hint: u64,
     pub stats: Stats,
 }
 
@@ -693,10 +859,14 @@ impl Stack {
             ifaces: Vec::new(),
             routes: Vec::new(),
             reasm: Reassembly::default(),
+            reasm6: Default::default(),
             timers: Timers::default(),
             loopback: VecDeque::new(),
             loopback_bytes: 0,
             sockets: Vec::new(),
+            free: Vec::new(),
+            udp_ports: BTreeMap::new(),
+            tcp_ports: BTreeMap::new(),
             events: VecDeque::new(),
             ip_id,
             readable: false,
@@ -708,6 +878,7 @@ impl Stack {
             tcp_listeners: BTreeMap::new(),
             tcp_tuned: 0,
             pmtu: BTreeMap::new(),
+            now_hint: 0,
             half_open: VecDeque::new(),
             stats: Stats::default(),
         };
@@ -715,11 +886,12 @@ impl Stack {
         lo.addrs.push(Address { ip: Ipv4::LOCALHOST, prefix: 8, origin: Origin::Loopback, state: AddrState::Preferred, announce_left: 0, announce_next: 0, last_defended: None });
         s.ifaces.push(lo);
         s.routes.push(Route { dest: Ipv4::new(127, 0, 0, 0), prefix: 8, gateway: None, iface: LOOPBACK, metric: 75, origin: Origin::Loopback, connected: false });
+        s.loopback6();
         s
     }
 
     fn new_iface(&self, index: u32, kind: IfKind, mac: Mac, mtu: usize, up: bool) -> Interface {
-        Interface { index, kind, mac, mtu, up, addrs: Vec::new(), gateway: None, arp: Cache::default(), dhcp: None, lease: None, bucket: Bucket { tokens: self.timing.icmp_burst, at: 0 } }
+        Interface { index, kind, mac, mtu, up, addrs: Vec::new(), gateway: None, arp: Cache::default(), dhcp: None, lease: None, bucket: Bucket { tokens: self.timing.icmp_burst, at: 0 }, v6: v6::V6::new(mtu, self.timing.ttl) }
     }
 
     // ------------------------------------------------------ interfaces ----
@@ -750,6 +922,10 @@ impl Stack {
 
     pub fn reassembly(&self) -> &Reassembly {
         &self.reasm
+    }
+
+    pub fn reassembly6(&self) -> &crate::frag6::Reassembly {
+        &self.reasm6
     }
 
     /// Uses DHCP on the interface (starting it if the link is up), with the
@@ -841,6 +1017,7 @@ impl Stack {
         }
         self.ifaces[i].up = up;
         if !up {
+            self.link_down6(i);
             let held = self.ifaces[i].arp.flush();
             self.stats.drops[Drop::LinkDown as usize] += held.len() as u64;
             if let Some(c) = self.ifaces[i].dhcp.as_mut() {
@@ -868,6 +1045,7 @@ impl Stack {
             if self.ifaces[i].dhcp.is_some() {
                 self.restart_dhcp(now, drv, index);
             }
+            self.start6(now, drv, i);
         }
     }
 
@@ -968,7 +1146,8 @@ impl Stack {
                 None => None,
             })
             .sum();
-        self.reasm.bytes() + held + self.loopback_bytes + socks
+        let held6: usize = self.ifaces.iter().flat_map(|f| f.v6.nd.iter()).flat_map(|(_, e)| e.held.iter()).map(|h| h.len()).sum();
+        self.reasm.bytes() + self.reasm6.bytes() + held + held6 + self.loopback_bytes + socks
     }
 
     // ------------------------------------------------------------ time ----
@@ -984,6 +1163,7 @@ impl Stack {
 
     /// Runs the timers due at `now` and the loopback queue.
     pub fn poll(&mut self, now: u64, drv: &mut dyn Driver) {
+        self.now_hint = now;
         while let Some(kind) = self.timers.pop_due(now) {
             match kind {
                 Kind::Arp(index) => self.arp_timer(now, drv, index),
@@ -997,6 +1177,9 @@ impl Stack {
                     }
                 }
                 Kind::Tcp(slot) => self.tcp_timer(now, drv, slot as usize),
+                Kind::Nd(index) => self.nd_timer(now, drv, index),
+                Kind::Addr6(index) => self.addr6_timer(now, drv, index),
+                Kind::Reassembly6 => self.reassembly6_timer(now, drv),
                 Kind::Reassembly => {
                     for e in self.reasm.expire(now) {
                         self.stats.drops[Drop::ReassemblyTimeout as usize] += 1;
@@ -1018,7 +1201,11 @@ impl Stack {
             self.stats.loopback_packets += 1;
             // Loopback's TCP checksums are never computed (nothing but
             // this stack sees them), so they are not checked either.
-            self.ip_input(now, drv, 0, &p, false, true);
+            if p.first().is_some_and(|b| b >> 4 == 6) {
+                self.ip6_input(now, drv, 0, &p, [0; 6], false, true);
+            } else {
+                self.ip_input(now, drv, 0, &p, false, true);
+            }
         }
     }
 
@@ -1044,7 +1231,7 @@ impl Stack {
                         if h.head.protocol == wire::PROTO_ICMP && self.ifaces[i].is_local(h.head.src) {
                             if let Ok(icmp) = Icmp::parse(&h.payload) {
                                 if icmp.kind == wire::ICMP_ECHO_REQUEST {
-                                    let ev = EchoEvent::Error { from: h.head.src, kind: wire::ICMP_UNREACHABLE, code: wire::UNREACH_HOST, seq: icmp.seq() };
+                                    let ev = EchoEvent::Error { from: IpAddr::V4(h.head.src), kind: wire::ICMP_UNREACHABLE, code: wire::UNREACH_HOST, seq: icmp.seq() };
                                     self.echo_event(icmp.ident(), ev);
                                 }
                             }
@@ -1332,7 +1519,9 @@ impl Stack {
         let Some(e) = Ether::parse(frame) else { return self.dropped(Drop::EtherShort) };
         let mac = self.ifaces[i].mac;
         let link_broadcast = e.dst == BROADCAST_MAC;
-        if e.dst != mac && !link_broadcast {
+        let link_multicast = !link_broadcast && e.dst[0] & 1 != 0;
+        let joined = link_multicast && e.ethertype == crate::ip6::ETHERTYPE_IPV6 && self.ifaces[i].v6.listens(e.dst);
+        if e.dst != mac && !link_broadcast && !joined {
             return self.dropped(Drop::EtherNotForUs);
         }
         if e.src == mac {
@@ -1341,6 +1530,7 @@ impl Stack {
         match e.ethertype {
             wire::ETHERTYPE_ARP => self.arp_input(now, drv, i, e.payload),
             wire::ETHERTYPE_IPV4 => self.ip_input(now, drv, i, e.payload, link_broadcast, l4_ok),
+            crate::ip6::ETHERTYPE_IPV6 if self.ifaces[i].v6.enabled => self.ip6_input(now, drv, i, e.payload, e.src, link_broadcast || link_multicast, l4_ok),
             _ => self.dropped(Drop::EtherUnknownType),
         }
     }
@@ -1421,7 +1611,7 @@ impl Stack {
     fn deliver(&mut self, now: u64, drv: &mut dyn Driver, i: usize, h: &IpHeader, header: &[u8], payload: &[u8], link_broadcast: bool, scope: Scope, l4_ok: bool) {
         match h.protocol {
             wire::PROTO_UDP => self.udp_input(now, drv, i, h, header, payload, link_broadcast, scope),
-            tseg::PROTO_TCP => self.tcp_input(now, drv, h, payload, scope, l4_ok),
+            tseg::PROTO_TCP => self.tcp_input(now, drv, IpAddr::V4(h.src), IpAddr::V4(h.dst), payload, scope == Scope::Local, l4_ok),
             wire::PROTO_ICMP if scope != Scope::DhcpOnly => self.icmp_input(now, drv, i, h, payload, scope),
             _ if scope == Scope::Local => {
                 self.dropped(Drop::IpUnknownProtocol);
@@ -1456,7 +1646,7 @@ impl Stack {
                 let _ = self.send(now, drv, Some(h.dst), h.src, wire::PROTO_ICMP, false, len, &|off, buf| copy_parts(&parts, off, buf));
             }
             wire::ICMP_ECHO_REPLY => {
-                let ev = EchoEvent::Reply { from: h.src, seq: m.seq(), ttl: h.ttl, data: m.data.to_vec() };
+                let ev = EchoEvent::Reply { from: IpAddr::V4(h.src), seq: m.seq(), ttl: h.ttl, data: m.data.to_vec() };
                 if !self.echo_event(m.ident(), ev) {
                     self.dropped(Drop::IcmpUnmatched);
                 }
@@ -1494,23 +1684,9 @@ impl Stack {
         match quote[9] {
             wire::PROTO_UDP => {
                 let (sport, dport) = (u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]]));
+                let from = IpAddr::V4(from);
                 let err = if kind == wire::ICMP_UNREACHABLE && code == wire::UNREACH_PORT { Error::ConnectionReset { from } } else { Error::Unreachable { from, kind, code } };
-                for k in 0..self.sockets.len() {
-                    if let Some(Sock::Udp(u)) = &mut self.sockets[k].sock {
-                        let local_ok = u.local.is_some_and(|(a, p)| p == sport && (a.is_unspecified() || a == src));
-                        let remote_ok = u.remote.is_none_or(|r| r == (dst, dport));
-                        if local_ok && remote_ok {
-                            if u.errors.len() >= UDP_ERRORS {
-                                u.errors.pop_front();
-                            }
-                            u.errors.push_back(err);
-                            let id = self.id_of(k);
-                            self.mark_ready(id);
-                            return true;
-                        }
-                    }
-                }
-                false
+                self.udp_error(IpAddr::V4(src), sport, IpAddr::V4(dst), dport, err)
             }
             tseg::PROTO_TCP => {
                 let (sport, dport) = (u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]]));
@@ -1521,17 +1697,17 @@ impl Stack {
                     let total = usize::from(u16::from_be_bytes([quote[2], quote[3]]));
                     let df = quote[6] & 0x40 != 0;
                     let mtu = u32::from(u16::from_be_bytes([rest[2], rest[3]]));
-                    return self.pmtu_input(now, drv, slot as usize, dst, seq, mtu, total, df);
+                    return self.pmtu_input(now, drv, slot as usize, IpAddr::V4(dst), seq, mtu, total, df);
                 }
                 // Protocol and port unreachable are hard errors (RFC 1122
                 // 4.2.3.9).
                 let hard = kind == wire::ICMP_UNREACHABLE && (code == wire::UNREACH_PROTOCOL || code == wire::UNREACH_PORT);
-                let err = Error::Unreachable { from, kind, code };
+                let err = Error::Unreachable { from: IpAddr::V4(from), kind, code };
                 self.with_conn(now, drv, slot as usize, |c, _| c.icmp_error(seq, err, hard)).unwrap_or(false)
             }
             wire::PROTO_ICMP if t[0] == wire::ICMP_ECHO_REQUEST => {
                 let (ident, seq) = (u16::from_be_bytes([t[4], t[5]]), u16::from_be_bytes([t[6], t[7]]));
-                self.echo_event(ident, EchoEvent::Error { from, kind, code, seq })
+                self.echo_event(ident, EchoEvent::Error { from: IpAddr::V4(from), kind, code, seq })
             }
             _ => false,
         }
@@ -1562,51 +1738,74 @@ impl Stack {
         if scope == Scope::DhcpOnly {
             return self.dropped(Drop::IpNotForUs);
         }
-        // The most specific socket: connected, then bound to the address,
-        // then bound to the wildcard address.
-        let mut best: Option<(usize, u8)> = None;
-        for (k, s) in self.sockets.iter().enumerate() {
-            let Some(Sock::Udp(sock)) = &s.sock else { continue };
-            let Some((la, lp)) = sock.local else { continue };
-            if lp != u.dst_port {
-                continue;
+        let index = self.ifaces[i].index;
+        if !self.udp_deliver(i, index, IpAddr::V4(h.src), u.src_port, IpAddr::V4(h.dst), u.dst_port, u.data, scope == Scope::Broadcast) {
+            self.dropped(Drop::UdpNoPort);
+            if scope == Scope::Local {
+                let whole = [header, payload].concat();
+                self.icmp_error(now, drv, i, wire::ICMP_UNREACHABLE, wire::UNREACH_PORT, [0; 4], &whole, link_broadcast);
             }
-            let addr_ok = la.is_unspecified() || la == h.dst || (scope == Scope::Broadcast && self.ifaces[i].is_local(la));
+        }
+    }
+
+    /// Queues a datagram on the most specific socket bound to `dport`:
+    /// connected to the sender, then bound to `dst`, then bound to the
+    /// unspecified address (of `dst`'s family, or a dual-stack socket's
+    /// [::]). False when there is none.
+    #[allow(clippy::too_many_arguments)]
+    fn udp_deliver(&mut self, i: usize, index: u32, src: IpAddr, sport: u16, dst: IpAddr, dport: u16, data: &[u8], broadcast: bool) -> bool {
+        let mut best: Option<(usize, u8)> = None;
+        for (k, sock) in self.udp_on(dport) {
+            let Some(l) = sock.local else { continue };
+            let addr_ok = sock.family.accepts(l.addr, dst) || (broadcast && l.addr.v4().is_some_and(|a| self.ifaces[i].is_local(a)));
             if !addr_ok {
                 continue;
             }
             let score = match sock.remote {
-                Some(r) if r == (h.src, u.src_port) => 3,
+                Some(r) if r == (SockAddr { addr: src, port: sport }) => 3,
                 Some(_) => continue,
-                None if !la.is_unspecified() => 2,
+                None if !l.addr.is_unspecified() => 2,
                 None => 1,
             };
             if best.is_none_or(|(_, b)| score > b) {
                 best = Some((k, score));
             }
         }
-        let Some((k, _)) = best else {
-            self.dropped(Drop::UdpNoPort);
-            if scope == Scope::Local {
-                let whole = [header, payload].concat();
-                self.icmp_error(now, drv, i, wire::ICMP_UNREACHABLE, wire::UNREACH_PORT, [0; 4], &whole, link_broadcast);
-            }
-            return;
-        };
+        let Some((k, _)) = best else { return false };
         let rcvbuf = self.timing.udp_rcvbuf;
-        let index = self.ifaces[i].index;
         if let Some(Sock::Udp(sock)) = &mut self.sockets[k].sock {
-            if sock.queued + u.data.len() > rcvbuf {
+            if sock.queued + data.len() > rcvbuf {
                 sock.dropped += 1;
                 self.stats.drops[Drop::UdpBufferFull as usize] += 1;
-                return;
+                return true;
             }
-            sock.queued += u.data.len();
-            sock.queue.push_back(Datagram { from: h.src, port: u.src_port, to: h.dst, iface: index, data: u.data.to_vec() });
+            sock.queued += data.len();
+            sock.queue.push_back(Datagram { from: src, port: sport, to: dst, iface: index, data: data.to_vec() });
             let id = self.id_of(k);
             self.mark_ready(id);
-            self.stats.ip_delivered += 1;
+            if src.is_v6() {
+                self.stats.ip6_delivered += 1;
+            } else {
+                self.stats.ip_delivered += 1;
+            }
         }
+        true
+    }
+
+    /// An ICMP or ICMPv6 error (`err`) about a UDP datagram we sent from
+    /// `src`:`sport` to `dst`:`dport`: kept for the socket that sent it.
+    fn udp_error(&mut self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16, err: Error) -> bool {
+        let found = self.udp_on(sport).find(|(_, u)| u.local.is_some_and(|l| u.family.accepts(l.addr, src)) && u.remote.is_none_or(|r| r == SockAddr { addr: dst, port: dport })).map(|(k, _)| k);
+        let Some(k) = found else { return false };
+        if let Some(Sock::Udp(u)) = &mut self.sockets[k].sock {
+            if u.errors.len() >= UDP_ERRORS {
+                u.errors.pop_front();
+            }
+            u.errors.push_back(err);
+        }
+        let id = self.id_of(k);
+        self.mark_ready(id);
+        true
     }
 
     // ---------------------------------------------------------- output ----
@@ -1853,8 +2052,9 @@ impl Stack {
     // --------------------------------------------------------- sockets ----
 
     fn new_socket(&mut self, sock: Sock) -> Result<SocketId, Error> {
-        if let Some(k) = self.sockets.iter().position(|s| s.sock.is_none()) {
-            let s = &mut self.sockets[k];
+        while let Some(k) = self.free.pop() {
+            let k = k as usize;
+            let Some(s) = self.sockets.get_mut(k).filter(|s| s.sock.is_none()) else { continue };
             s.generation = s.generation.wrapping_add(1);
             s.sock = Some(sock);
             return Ok(SocketId { slot: k as u32, generation: s.generation });
@@ -1888,7 +2088,17 @@ impl Stack {
                 s.generation = s.generation.wrapping_add(1);
                 self.timers.arm(Kind::Tcp(id.slot), 0);
             }
-            _ => s.sock = None,
+            other => {
+                let port = match other {
+                    Some(Sock::Udp(u)) => u.local.map(|l| l.port),
+                    _ => None,
+                };
+                s.sock = None;
+                self.free.push(id.slot);
+                if let Some(p) = port {
+                    self.port_index(false, p, id.slot, false);
+                }
+            }
         }
     }
 
@@ -1903,22 +2113,77 @@ impl Stack {
             .collect()
     }
 
+    /// An IPv4 UDP socket.
     pub fn udp_open(&mut self) -> Result<SocketId, Error> {
-        self.new_socket(Sock::Udp(UdpSock { local: None, remote: None, broadcast: false, queue: VecDeque::new(), queued: 0, errors: VecDeque::new(), dropped: 0, share: Share::default() }))
+        self.udp_open_in(Family::V4)
     }
 
-    fn port_taken(&self, addr: Ipv4, port: u16) -> bool {
-        self.sockets.iter().any(|s| match &s.sock {
-            Some(Sock::Udp(u)) => u.local.is_some_and(|(a, p)| p == port && (a == addr || a.is_unspecified() || addr.is_unspecified())),
-            _ => false,
+    /// A UDP socket of `family`.
+    pub fn udp_open_in(&mut self, family: Family) -> Result<SocketId, Error> {
+        self.new_socket(Sock::Udp(UdpSock { family, local: None, remote: None, broadcast: false, queue: VecDeque::new(), queued: 0, errors: VecDeque::new(), dropped: 0, share: Share::default() }))
+    }
+
+    /// IPV6_V6ONLY of an IPv6 socket that is not bound yet (UDP or TCP).
+    pub fn set_v6only(&mut self, id: SocketId, only: bool) -> Result<(), Error> {
+        let (family, bound) = match self.slot(id)? {
+            Sock::Udp(u) => (&mut u.family, u.local.is_some()),
+            Sock::Tcp(t) => (&mut t.family, t.local.is_some() || !matches!(t.kind, TcpKind::Fresh)),
+            Sock::Echo(_) => return Err(Error::BadSocket),
+        };
+        if *family == Family::V4 || bound {
+            return Err(Error::Invalid);
+        }
+        *family = Family::V6 { only };
+        Ok(())
+    }
+
+    /// A socket's family.
+    pub fn family(&mut self, id: SocketId) -> Result<Family, Error> {
+        match self.slot(id)? {
+            Sock::Udp(u) => Ok(u.family),
+            Sock::Tcp(t) => Ok(t.family),
+            Sock::Echo(_) => Err(Error::BadSocket),
+        }
+    }
+
+    /// Whether `a` is one of this host's addresses a socket may bind to
+    /// (usable, on an interface; or the unspecified address).
+    pub fn is_bindable(&self, a: IpAddr) -> bool {
+        match a {
+            IpAddr::V4(v) => v.is_unspecified() || self.ifaces.iter().any(|f| f.is_local(v)),
+            IpAddr::V6(v) => v.is_unspecified() || self.ifaces.iter().any(|f| f.v6.is_local(v)),
+        }
+    }
+
+    fn port_index(&mut self, tcp: bool, port: u16, slot: u32, add: bool) {
+        let map = if tcp { &mut self.tcp_ports } else { &mut self.udp_ports };
+        if add {
+            map.entry(port).or_default().insert(slot);
+        } else if let Some(set) = map.get_mut(&port) {
+            set.remove(&slot);
+            if set.is_empty() {
+                map.remove(&port);
+            }
+        }
+    }
+
+    /// The UDP sockets bound to `port`.
+    fn udp_on(&self, port: u16) -> impl Iterator<Item = (usize, &UdpSock)> {
+        self.udp_ports.get(&port).into_iter().flatten().filter_map(|&k| match &self.sockets.get(k as usize)?.sock {
+            Some(Sock::Udp(u)) => Some((k as usize, u)),
+            _ => None,
         })
+    }
+
+    fn port_taken(&self, family: Family, addr: IpAddr, port: u16) -> bool {
+        self.udp_on(port).any(|(_, u)| u.local.is_some_and(|l| family.overlaps(addr, u.family, l.addr)))
     }
 
     /// Why a UDP socket sharing as `share` may not bind to `addr` and
     /// `port` (None: it may).
-    fn udp_conflict(&self, me: SocketId, addr: Ipv4, port: u16, share: Share) -> Option<Error> {
-        self.sockets.iter().enumerate().filter(|(k, _)| *k != me.slot as usize).find_map(|(_, s)| match &s.sock {
-            Some(Sock::Udp(u)) if u.local.is_some_and(|(a, p)| p == port && (a == addr || a.is_unspecified() || addr.is_unspecified())) => share.conflict(u.share),
+    fn udp_conflict(&self, me: SocketId, family: Family, addr: IpAddr, port: u16, share: Share) -> Option<Error> {
+        self.udp_on(port).filter(|(k, _)| *k != me.slot as usize).find_map(|(_, u)| match u.local {
+            Some(l) if family.overlaps(addr, u.family, l.addr) => share.conflict(u.share),
             _ => None,
         })
     }
@@ -1934,48 +2199,71 @@ impl Stack {
         Ok(())
     }
 
-    /// Binds to `addr` (0.0.0.0 for any) and `port` (0 for an ephemeral
-    /// port, chosen at random as RFC 6056's first algorithm does); returns
-    /// the address and port bound.
-    pub fn udp_bind(&mut self, id: SocketId, addr: Ipv4, port: u16) -> Result<(Ipv4, u16), Error> {
-        if self.udp(id)?.local.is_some() {
+    /// A port from the dynamic range at random (RFC 6056's first
+    /// algorithm) that `free` accepts.
+    fn ephemeral(&mut self, free: impl Fn(&Stack, u16) -> bool) -> Result<u16, Error> {
+        let span = u64::from(EPHEMERAL.end() - EPHEMERAL.start()) + 1;
+        for _ in 0..span.min(4096) {
+            let p = EPHEMERAL.start() + self.rng.below(span) as u16;
+            if free(self, p) {
+                return Ok(p);
+            }
+        }
+        EPHEMERAL.clone().find(|&p| free(self, p)).ok_or(Error::AddrInUse)
+    }
+
+    /// Binds to `local`: an address of ours or the unspecified address of
+    /// the socket's family (or 0.0.0.0 on a dual-stack socket), and a port
+    /// (0: an ephemeral one); returns what was bound.
+    pub fn udp_bind(&mut self, id: SocketId, local: SockAddr) -> Result<SockAddr, Error> {
+        let u = self.udp(id)?;
+        if u.local.is_some() {
             return Err(Error::Invalid);
         }
-        if !addr.is_unspecified() && !self.ifaces.iter().any(|f| f.is_local(addr)) {
+        let family = u.family;
+        if !family.takes(local.addr) || !self.is_bindable(local.addr) {
             return Err(Error::AddrNotAvailable);
         }
-        let port = if port == 0 {
-            let span = u64::from(EPHEMERAL.end() - EPHEMERAL.start()) + 1;
-            let mut found = None;
-            for _ in 0..span.min(4096) {
-                let p = EPHEMERAL.start() + self.rng.below(span) as u16;
-                if !self.port_taken(addr, p) {
-                    found = Some(p);
-                    break;
-                }
-            }
-            found.or_else(|| EPHEMERAL.clone().find(|&p| !self.port_taken(addr, p))).ok_or(Error::AddrInUse)?
+        let port = if local.port == 0 {
+            self.ephemeral(|s, p| !s.port_taken(family, local.addr, p))?
         } else {
             let share = self.udp(id)?.share;
-            if let Some(e) = self.udp_conflict(id, addr, port, share) {
+            if let Some(e) = self.udp_conflict(id, family, local.addr, local.port, share) {
                 return Err(e);
             }
-            port
+            local.port
         };
-        self.udp(id)?.local = Some((addr, port));
-        Ok((addr, port))
+        let bound = SockAddr { addr: local.addr, port };
+        self.udp(id)?.local = Some(bound);
+        self.port_index(false, port, id.slot, true);
+        Ok(bound)
+    }
+
+    /// The unspecified address a socket of `family` binds to on its own.
+    fn any_of(family: Family, toward: IpAddr) -> IpAddr {
+        match (family, toward) {
+            (Family::V4, _) => IpAddr::UNSPECIFIED_V4,
+            // A dual-stack socket sending to IPv4 first is bound to [::],
+            // as Windows binds it, and takes both families.
+            (Family::V6 { .. }, _) => IpAddr::UNSPECIFIED_V6,
+        }
     }
 
     /// Fixes the peer: only its datagrams are received, and sends without
     /// an address go to it.
-    pub fn udp_connect(&mut self, id: SocketId, addr: Ipv4, port: u16) -> Result<(), Error> {
-        if port == 0 || addr.is_unspecified() {
+    pub fn udp_connect(&mut self, id: SocketId, remote: SockAddr) -> Result<(), Error> {
+        if remote.port == 0 || remote.addr.is_unspecified() {
             return Err(Error::Invalid);
         }
-        if self.udp(id)?.local.is_none() {
-            self.udp_bind(id, Ipv4::UNSPECIFIED, 0)?;
+        let u = self.udp(id)?;
+        let family = u.family;
+        if !family.takes(remote.addr) || u.local.is_some_and(|l| !l.addr.is_unspecified() && l.addr.is_v6() != remote.addr.is_v6()) {
+            return Err(Error::AddrNotAvailable);
         }
-        self.udp(id)?.remote = Some((addr, port));
+        if u.local.is_none() {
+            self.udp_bind(id, SockAddr { addr: Self::any_of(family, remote.addr), port: 0 })?;
+        }
+        self.udp(id)?.remote = Some(remote);
         Ok(())
     }
 
@@ -1985,7 +2273,7 @@ impl Stack {
         Ok(())
     }
 
-    pub fn udp_remote(&mut self, id: SocketId) -> Result<Option<(Ipv4, u16)>, Error> {
+    pub fn udp_remote(&mut self, id: SocketId) -> Result<Option<SockAddr>, Error> {
         Ok(self.udp(id)?.remote)
     }
 
@@ -2009,13 +2297,28 @@ impl Stack {
         Ok(())
     }
 
-    pub fn udp_local(&mut self, id: SocketId) -> Result<Option<(Ipv4, u16)>, Error> {
+    pub fn udp_local(&mut self, id: SocketId) -> Result<Option<SockAddr>, Error> {
         Ok(self.udp(id)?.local)
     }
 
     /// Sends a datagram (binding the socket to an ephemeral port first if
     /// it is not bound).
-    pub fn udp_send_to(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, dst: Ipv4, port: u16, data: &[u8]) -> Result<usize, Error> {
+    pub fn udp_send_to(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, to: SockAddr, data: &[u8]) -> Result<usize, Error> {
+        let sock = self.udp(id)?;
+        let family = sock.family;
+        if !family.takes(to.addr) {
+            return Err(Error::AddrNotAvailable);
+        }
+        if let Some(l) = sock.local {
+            if !l.addr.is_unspecified() && l.addr.is_v6() != to.addr.is_v6() {
+                return Err(Error::AddrNotAvailable);
+            }
+        }
+        let dst = match to.addr {
+            IpAddr::V4(d) => d,
+            IpAddr::V6(d) => return self.udp6_send(now, drv, id, d, to.port, data),
+        };
+        let port = to.port;
         if data.len() > wire::MAX_DATAGRAM - IP_HEADER - wire::UDP_HEADER {
             return Err(Error::MessageSize);
         }
@@ -2027,10 +2330,11 @@ impl Stack {
             return Err(Error::Access);
         }
         if sock.local.is_none() {
-            self.udp_bind(id, Ipv4::UNSPECIFIED, 0)?;
+            self.udp_bind(id, SockAddr { addr: Self::any_of(family, to.addr), port: 0 })?;
         }
-        let Some((la, lp)) = self.udp(id)?.local else { return Err(Error::Invalid) };
-        let from = (!la.is_unspecified()).then_some(la);
+        let Some(l) = self.udp(id)?.local else { return Err(Error::Invalid) };
+        let lp = l.port;
+        let from = l.addr.v4().filter(|a| !a.is_unspecified());
         let (i, hop, src) = match self.route(dst, from) {
             Ok(r) => r,
             Err(e) => {
@@ -2051,8 +2355,8 @@ impl Stack {
     }
 
     pub fn udp_send(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, data: &[u8]) -> Result<usize, Error> {
-        let (a, p) = self.udp(id)?.remote.ok_or(Error::Invalid)?;
-        self.udp_send_to(now, drv, id, a, p, data)
+        let to = self.udp(id)?.remote.ok_or(Error::Invalid)?;
+        self.udp_send_to(now, drv, id, to, data)
     }
 
     /// The next datagram, or the error an ICMP message left (reported
@@ -2102,7 +2406,11 @@ impl Stack {
     /// Sends an echo request with `data` (at most 65,507 bytes; fragmented
     /// as needed).
     #[allow(clippy::too_many_arguments)]
-    pub fn echo_send(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, dst: Ipv4, seq: u16, data: &[u8], df: bool) -> Result<(), Error> {
+    pub fn echo_send(&mut self, now: u64, drv: &mut dyn Driver, id: SocketId, dst: IpAddr, seq: u16, data: &[u8], df: bool) -> Result<(), Error> {
+        let dst = match dst {
+            IpAddr::V4(d) => d,
+            IpAddr::V6(d) => return self.echo6_send(now, drv, id, d, seq, data),
+        };
         if data.len() > wire::MAX_DATAGRAM - IP_HEADER - 8 {
             return Err(Error::MessageSize);
         }
@@ -2159,7 +2467,7 @@ impl Stack {
     }
 
     fn has_room(&self) -> bool {
-        self.sockets.len() < self.timing.max_sockets || self.sockets.iter().any(|s| s.sock.is_none())
+        self.sockets.len() < self.timing.max_sockets || !self.free.is_empty()
     }
 
     /// Frees the closed connection that has waited longest in TIME-WAIT,
@@ -2186,66 +2494,63 @@ impl Stack {
         }
     }
 
-    fn tcp_port_used(&self, addr: IpAddr, port: u16, any_addr: bool) -> bool {
-        self.sockets.iter().any(|s| match &s.sock {
-            Some(Sock::Tcp(t)) => t.local.is_some_and(|l| l.port == port && (any_addr || l.addr == addr || l.addr.is_unspecified() || addr.is_unspecified())),
-            _ => false,
-        })
-    }
-
-    /// Why a TCP socket sharing as `share` may not bind to `addr` and
-    /// `port` (None: it may).
-    fn tcp_conflict(&self, me: SocketId, addr: IpAddr, port: u16, share: Share) -> Option<Error> {
-        self.sockets.iter().enumerate().filter(|(k, _)| *k != me.slot as usize).find_map(|(_, s)| match &s.sock {
-            Some(Sock::Tcp(t)) if t.local.is_some_and(|l| l.port == port && (l.addr == addr || l.addr.is_unspecified() || addr.is_unspecified())) => share.conflict(t.share),
+    /// The TCP sockets bound to `port` (a listener's connections too).
+    fn tcp_on(&self, port: u16) -> impl Iterator<Item = (usize, &TcpSock)> {
+        self.tcp_ports.get(&port).into_iter().flatten().filter_map(|&k| match &self.sockets.get(k as usize)?.sock {
+            Some(Sock::Tcp(t)) => Some((k as usize, &**t)),
             _ => None,
         })
     }
 
-    /// A port no TCP socket uses, at random from the dynamic range (RFC
-    /// 6056's first algorithm).
-    fn tcp_ephemeral(&mut self) -> Result<u16, Error> {
-        let span = u64::from(EPHEMERAL.end() - EPHEMERAL.start()) + 1;
-        for _ in 0..span.min(4096) {
-            let p = EPHEMERAL.start() + self.rng.below(span) as u16;
-            if !self.tcp_port_used(IpAddr::UNSPECIFIED_V4, p, true) {
-                return Ok(p);
-            }
-        }
-        EPHEMERAL.clone().find(|&p| !self.tcp_port_used(IpAddr::UNSPECIFIED_V4, p, true)).ok_or(Error::AddrInUse)
+    /// Why a TCP socket of `family` sharing as `share` may not bind to
+    /// `addr` and `port` (None: it may). A connection the program has
+    /// closed that waits in TIME-WAIT holds nothing (measured: Windows
+    /// binds a listener beside it).
+    fn tcp_conflict(&self, me: SocketId, family: Family, addr: IpAddr, port: u16, share: Share) -> Option<Error> {
+        let lingering = |t: &TcpSock| matches!(&t.kind, TcpKind::Conn { conn, .. } if conn.orphan && conn.state == TcpState::TimeWait);
+        self.tcp_on(port).filter(|(k, t)| *k != me.slot as usize && !lingering(t)).find_map(|(_, t)| match t.local {
+            Some(l) if family.overlaps(addr, t.family, l.addr) => share.conflict(t.share),
+            _ => None,
+        })
     }
 
-    /// A TCP socket.
+    /// An IPv4 TCP socket.
     pub fn tcp_open(&mut self) -> Result<SocketId, Error> {
+        self.tcp_open_in(Family::V4)
+    }
+
+    /// A TCP socket of `family`.
+    pub fn tcp_open_in(&mut self, family: Family) -> Result<SocketId, Error> {
         if !self.has_room() {
             self.reclaim_time_wait();
         }
         let t = self.timing.tcp;
-        self.new_socket(Sock::Tcp(Box::new(TcpSock { local: None, share: Share::default(), kind: TcpKind::Fresh, nodelay: false, keepalive: false, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, fixed: false, close_pending: false })))
+        self.new_socket(Sock::Tcp(Box::new(TcpSock { family, local: None, share: Share::default(), kind: TcpKind::Fresh, nodelay: false, keepalive: false, rcvbuf: t.rcvbuf, sndbuf: t.sndbuf, fixed: false, close_pending: false })))
     }
 
-    /// Binds to an address of ours (or 0.0.0.0) and a port (0: one from
-    /// the dynamic range).
+    /// Binds to an address of ours (or the unspecified address of the
+    /// socket's family) and a port (0: one from the dynamic range).
     pub fn tcp_bind(&mut self, id: SocketId, local: SockAddr) -> Result<SockAddr, Error> {
         let t = self.tcp_sock(id)?;
         if t.local.is_some() || !matches!(t.kind, TcpKind::Fresh) {
             return Err(Error::Invalid);
         }
-        let IpAddr::V4(a) = local.addr else { return Err(Error::AddrNotAvailable) };
-        if !a.is_unspecified() && !self.ifaces.iter().any(|f| f.is_local(a)) {
+        let family = t.family;
+        if !family.takes(local.addr) || !self.is_bindable(local.addr) {
             return Err(Error::AddrNotAvailable);
         }
         let port = if local.port == 0 {
-            self.tcp_ephemeral()?
+            self.ephemeral(|s, p| !s.tcp_ports.contains_key(&p))?
         } else {
             let share = self.tcp_sock(id)?.share;
-            if let Some(e) = self.tcp_conflict(id, local.addr, local.port, share) {
+            if let Some(e) = self.tcp_conflict(id, family, local.addr, local.port, share) {
                 return Err(e);
             }
             local.port
         };
         let bound = SockAddr { addr: local.addr, port };
         self.tcp_sock(id)?.local = Some(bound);
+        self.port_index(true, port, id.slot, true);
         Ok(bound)
     }
 
@@ -2301,7 +2606,7 @@ impl Stack {
     }
 
     /// The path MTU known for `dst`, if one was learned and has not aged.
-    fn path_mtu_for(&mut self, now: u64, dst: Ipv4) -> Option<u32> {
+    fn path_mtu_for(&mut self, now: u64, dst: IpAddr) -> Option<u32> {
         let age = self.timing.pmtu_age_us;
         match self.pmtu.get(&dst) {
             Some(&(m, at)) if now.saturating_sub(at) < age => Some(m),
@@ -2319,7 +2624,7 @@ impl Stack {
     /// than the datagram and not below the minimum). The MTU is kept for
     /// the destination and every connection to it shrinks its segments.
     #[allow(clippy::too_many_arguments)]
-    fn pmtu_input(&mut self, now: u64, drv: &mut dyn Driver, slot: usize, dst: Ipv4, seq: u32, mtu: u32, total: usize, df: bool) -> bool {
+    fn pmtu_input(&mut self, now: u64, drv: &mut dyn Driver, slot: usize, dst: IpAddr, seq: u32, mtu: u32, total: usize, df: bool) -> bool {
         let in_flight = matches!(self.sockets.get(slot).and_then(|s| s.sock.as_ref()), Some(Sock::Tcp(t)) if matches!(&t.kind, TcpKind::Conn { conn, .. } if conn.in_flight(seq)));
         if !in_flight {
             return false;
@@ -2332,23 +2637,48 @@ impl Stack {
         } else {
             mtu
         };
-        if !df || mtu < self.timing.pmtu_min || mtu as usize >= total {
+        let min = if dst.is_v6() { self.timing.pmtu6_min } else { self.timing.pmtu_min };
+        if !df || mtu < min || mtu as usize >= total {
             self.stats.tcp.pmtu_refused += 1;
             return true;
         }
+        self.learn_pmtu(now, dst, mtu);
+        self.stats.tcp.pmtu_updates += 1;
+        let slots: Vec<usize> = self.tcp_conns.iter().filter(|((_, r), _)| r.addr == dst).map(|(_, &k)| k as usize).collect();
+        for k in slots {
+            self.with_conn(now, drv, k, |c, ctx| c.path_mtu(mtu, ctx));
+        }
+        true
+    }
+
+    /// Keeps a path MTU for `dst` (the oldest goes when the table is full).
+    fn learn_pmtu(&mut self, now: u64, dst: IpAddr, mtu: u32) {
         if self.pmtu.len() >= self.timing.pmtu_entries && !self.pmtu.contains_key(&dst) {
-            // Full: the oldest goes.
             if let Some(old) = self.pmtu.iter().min_by_key(|(_, v)| v.1).map(|(k, _)| *k) {
                 self.pmtu.remove(&old);
             }
         }
         self.pmtu.insert(dst, (mtu, now));
-        self.stats.tcp.pmtu_updates += 1;
-        let slots: Vec<usize> = self.tcp_conns.iter().filter(|((_, r), _)| r.addr == IpAddr::V4(dst)).map(|(_, &k)| k as usize).collect();
-        for k in slots {
-            self.with_conn(now, drv, k, |c, ctx| c.path_mtu(mtu, ctx));
+    }
+
+    /// The interface, its MTU and the source address to reach `dst` from
+    /// (`from`, if the caller chose one).
+    fn route_any(&self, dst: IpAddr, from: Option<IpAddr>) -> Result<(usize, usize, IpAddr), Error> {
+        match dst {
+            IpAddr::V4(d) => {
+                let (i, _, src) = self.route(d, from.and_then(|a| a.v4()).filter(|a| !a.is_unspecified()))?;
+                Ok((i, self.ifaces[i].mtu, IpAddr::V4(src)))
+            }
+            IpAddr::V6(d) => {
+                let (i, _, src) = self.route6(d, from.and_then(|a| a.v6()).filter(|a| !a.is_unspecified()))?;
+                Ok((i, self.ifaces[i].v6.mtu, IpAddr::V6(src)))
+            }
         }
-        true
+    }
+
+    /// The MSS a connection over an interface of `mtu` offers.
+    fn mss_for(mtu: usize, v6: bool) -> u16 {
+        (mtu - if v6 { crate::ip6::HEADER } else { IP_HEADER } - tseg::HEADER).min(65_535) as u16
     }
 
     /// Starts an active open (the SYN goes now); the connection is
@@ -2360,13 +2690,17 @@ impl Stack {
             TcpKind::Conn { .. } => return Err(Error::IsConnected),
             TcpKind::Listen(_) => return Err(Error::Invalid),
         }
-        let (bound, opts) = (t.local, Self::tcp_opts(t));
-        let IpAddr::V4(dst) = remote.addr else { return Err(Error::NoRoute) };
-        if remote.port == 0 || dst.is_unspecified() || dst.is_broadcast() || dst.is_multicast() {
+        let (bound, opts, family) = (t.local, Self::tcp_opts(t), t.family);
+        let dst = remote.addr;
+        let bad = match dst {
+            IpAddr::V4(d) => d.is_unspecified() || d.is_broadcast() || d.is_multicast(),
+            IpAddr::V6(d) => d.is_unspecified() || d.is_multicast(),
+        };
+        if remote.port == 0 || bad || !family.takes(dst) || bound.is_some_and(|l| !l.addr.is_unspecified() && l.addr.is_v6() != dst.is_v6()) {
             return Err(Error::AddrNotAvailable);
         }
-        let from = bound.and_then(|l| l.addr.v4()).filter(|a| !a.is_unspecified());
-        let (i, _, src) = match self.route(dst, from) {
+        let from = bound.map(|l| l.addr).filter(|a| !a.is_unspecified());
+        let (i, mtu, src) = match self.route_any(dst, from) {
             Ok(r) => r,
             Err(e) => {
                 self.dropped(Drop::NoRoute);
@@ -2375,13 +2709,14 @@ impl Stack {
         };
         let port = match bound {
             Some(l) => l.port,
-            None => self.tcp_ephemeral()?,
+            None => self.ephemeral(|s, p| !s.tcp_ports.contains_key(&p))?,
         };
-        let local = SockAddr::v4(src, port);
+        let local = SockAddr { addr: src, port };
         if self.tcp_conns.contains_key(&(local, remote)) {
             return Err(Error::AddrInUse);
         }
-        let mss = (self.ifaces[i].mtu - IP_HEADER - tseg::HEADER).min(65_535) as u16;
+        let _ = i;
+        let mss = Self::mss_for(mtu, dst.is_v6());
         let iss = tcp::isn(&self.tcp_secret, local, remote, now);
         let tt = self.conn_timing(&opts);
         let pmtu = self.path_mtu_for(now, dst);
@@ -2399,6 +2734,9 @@ impl Stack {
         let t = self.tcp_sock(id)?;
         t.local = Some(local);
         t.kind = TcpKind::Conn { conn, parent: None, queued: false };
+        if bound.is_none() {
+            self.port_index(true, port, id.slot, true);
+        }
         self.tcp_conns.insert((local, remote), id.slot);
         self.tcp_flush(now, drv, out);
         self.tcp_after(id.slot as usize);
@@ -2479,6 +2817,17 @@ impl Stack {
 
     fn tcp_free(&mut self, slot: usize) {
         let Some(s) = self.sockets.get_mut(slot) else { return };
+        let port = match &s.sock {
+            Some(Sock::Tcp(t)) => t.local.map(|l| l.port),
+            _ => None,
+        };
+        if s.sock.is_some() {
+            self.free.push(slot as u32);
+        }
+        if let Some(p) = port {
+            self.port_index(true, p, slot as u32, false);
+        }
+        let s = &mut self.sockets[slot];
         if let Some(Sock::Tcp(t)) = &s.sock {
             match &t.kind {
                 TcpKind::Conn { conn, .. } => {
@@ -2507,7 +2856,12 @@ impl Stack {
     /// 1191) and the checksum left for the device to finish.
     fn tcp_flush(&mut self, now: u64, drv: &mut dyn Driver, segs: Vec<tcp::Seg>) {
         for s in segs {
-            let (IpAddr::V4(src), IpAddr::V4(dst)) = (s.src.addr, s.dst.addr) else { continue };
+            let (IpAddr::V4(src), IpAddr::V4(dst)) = (s.src.addr, s.dst.addr) else {
+                if let (IpAddr::V6(src), IpAddr::V6(dst)) = (s.src.addr, s.dst.addr) {
+                    self.tcp6_send(now, drv, src, dst, &s);
+                }
+                continue;
+            };
             let hl = s.head.len();
             let mut hdr = [0u8; tseg::MAX_HEADER];
             s.head.write_with(&mut hdr[..hl], s.src.addr, s.dst.addr, &s.data, false);
@@ -2537,11 +2891,13 @@ impl Stack {
         self.tcp_flush(now, drv, alloc::vec![tcp::Seg { src: local, dst: remote, head, data: Vec::new() }]);
     }
 
-    fn tcp_input(&mut self, now: u64, drv: &mut dyn Driver, h: &IpHeader, payload: &[u8], scope: Scope, l4_ok: bool) {
-        if scope != Scope::Local {
+    /// A segment from `src` to `dst`; `local`: sent to an address of ours
+    /// (not a broadcast or multicast).
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_input(&mut self, now: u64, drv: &mut dyn Driver, src: IpAddr, dst: IpAddr, payload: &[u8], local: bool, l4_ok: bool) {
+        if !local {
             return self.dropped(Drop::TcpBroadcast);
         }
-        let (src, dst) = (IpAddr::V4(h.src), IpAddr::V4(h.dst));
         let s = match Segment::parse_checked(payload, src, dst, l4_ok) {
             Ok(s) => s,
             Err(e) => {
@@ -2555,15 +2911,24 @@ impl Stack {
             }
         };
         self.stats.tcp.segs_in += 1;
-        self.stats.ip_delivered += 1;
+        if dst.is_v6() {
+            self.stats.ip6_delivered += 1;
+        } else {
+            self.stats.ip_delivered += 1;
+        }
         let local = SockAddr { addr: dst, port: s.dst_port };
         let remote = SockAddr { addr: src, port: s.src_port };
         if let Some(&slot) = self.tcp_conns.get(&(local, remote)) {
             self.with_conn(now, drv, slot as usize, |c, ctx| c.input(&s, ctx));
             return;
         }
-        let wild = SockAddr { addr: IpAddr::UNSPECIFIED_V4, port: s.dst_port };
-        if let Some(&slot) = self.tcp_listeners.get(&local).or_else(|| self.tcp_listeners.get(&wild)) {
+        // A listener on the address, then on the unspecified address of
+        // its family, then (for IPv4) a dual-stack listener on [::].
+        let wild = SockAddr { addr: dst.unspecified_like(), port: s.dst_port };
+        let dual = SockAddr { addr: IpAddr::UNSPECIFIED_V6, port: s.dst_port };
+        let dual_ok = |st: &Stack, k: u32| matches!(st.sockets.get(k as usize).and_then(|x| x.sock.as_ref()), Some(Sock::Tcp(t)) if t.family == Family::V6 { only: false });
+        let found = self.tcp_listeners.get(&local).or_else(|| self.tcp_listeners.get(&wild)).copied().or_else(|| self.tcp_listeners.get(&dual).copied().filter(|&k| !dst.is_v6() && dual_ok(self, k)));
+        if let Some(slot) = found {
             return self.tcp_listen_input(now, drv, slot as usize, local, remote, &s);
         }
         self.dropped(Drop::TcpNoSocket);
@@ -2584,7 +2949,7 @@ impl Stack {
         let generation = self.sockets[slot].generation;
         let lid = SocketId { slot: slot as u32, generation };
         let Ok(Sock::Tcp(t)) = self.slot(lid) else { return };
-        let opts = Self::tcp_opts(t);
+        let (opts, family) = (Self::tcp_opts(t), t.family);
         let TcpKind::Listen(l) = &t.kind else { return };
         if l.queue.len() + l.pending >= l.backlog {
             // Windows refuses a full backlog with a RST.
@@ -2605,12 +2970,11 @@ impl Stack {
         if !self.has_room() && !self.reclaim_time_wait() {
             return self.dropped(Drop::TcpNoMemory);
         }
-        let (IpAddr::V4(ours), IpAddr::V4(theirs)) = (local.addr, remote.addr) else { return };
-        let Ok((i, _, _)) = self.route(theirs, Some(ours)) else { return self.dropped(Drop::NoRoute) };
-        let mss = (self.ifaces[i].mtu - IP_HEADER - tseg::HEADER).min(65_535) as u16;
+        let Ok((_, mtu, _)) = self.route_any(remote.addr, Some(local.addr)) else { return self.dropped(Drop::NoRoute) };
+        let mss = Self::mss_for(mtu, remote.addr.is_v6());
         let iss = tcp::isn(&self.tcp_secret, local, remote, now);
         let tt = self.conn_timing(&opts);
-        let pmtu = self.path_mtu_for(now, theirs);
+        let pmtu = self.path_mtu_for(now, remote.addr);
         let mut out = Vec::new();
         let mut conn = {
             let mut ctx = tcp::Ctx { now, t: &tt, out: &mut out, challenge: &mut self.challenge, stats: &mut self.stats.tcp, tuned: &mut self.tcp_tuned };
@@ -2622,8 +2986,9 @@ impl Stack {
         };
         conn.nodelay = opts.nodelay;
         conn.keepalive = opts.keepalive;
-        let sock = TcpSock { local: Some(local), share: Share::default(), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, fixed: opts.fixed, close_pending: false };
+        let sock = TcpSock { family, local: Some(local), share: Share::default(), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, fixed: opts.fixed, close_pending: false };
         let Ok(id) = self.new_socket(Sock::Tcp(Box::new(sock))) else { return self.dropped(Drop::TcpNoMemory) };
+        self.port_index(true, local.port, id.slot, true);
         self.tcp_conns.insert((local, remote), id.slot);
         if let Ok(Sock::Tcp(t)) = self.slot(lid) {
             if let TcpKind::Listen(l) = &mut t.kind {

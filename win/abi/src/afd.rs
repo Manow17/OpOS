@@ -16,8 +16,12 @@
 //!   STATUS_DEVICE_NOT_READY instead.
 //! * `NtReadFile` and `NtWriteFile` on a socket are [`RECV`] and [`SEND`]
 //!   without flags.
-//! * Addresses are SOCKADDR_IN as Windows lays it out (16 bytes: family,
-//!   port in network order, address, zeros). IPv6 comes with piece 8.
+//! * Addresses are SOCKADDR_IN on an AF_INET socket (16 bytes: family,
+//!   port in network order, address, zeros) and SOCKADDR_IN6 on an
+//!   AF_INET6 one (28 bytes: family, port, flow information, address,
+//!   scope id), as Windows lays them out. An AF_INET6 socket with
+//!   [`OPT_V6ONLY`] off gives and takes IPv4 addresses as IPv4-mapped
+//!   IPv6 addresses (`::ffff:a.b.c.d`).
 //!
 //! [`wsa_error`] is the table that turns the statuses the kernel returns
 //! into Winsock's errors.
@@ -31,7 +35,7 @@ pub const EA_NAME: &[u8] = b"OpOSAfdOpenPacket";
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenPacket {
-    /// AF_INET (2).
+    /// AF_INET (2) or AF_INET6 (23).
     pub family: i32,
     /// SOCK_STREAM (1) or SOCK_DGRAM (2).
     pub kind: i32,
@@ -41,6 +45,7 @@ pub struct OpenPacket {
 }
 
 pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 23;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const IPPROTO_TCP: i32 = 6;
@@ -53,8 +58,9 @@ const fn code(function: u32) -> u32 {
     (DEVICE_TYPE << 16) | (function << 2) | 3
 }
 
-/// in: a SOCKADDR (at least 16 bytes, at most [`MAX_ADDRESS`]). out: the
-/// SOCKADDR_IN bound (16 bytes). Port 0 picks one.
+/// in: a SOCKADDR (at least the socket's address length, at most
+/// [`MAX_ADDRESS`]). out: the address bound (the socket's address
+/// length). Port 0 picks one.
 pub const BIND: u32 = code(1);
 /// in: a SOCKADDR. TCP: pending until connected (STATUS_DEVICE_NOT_READY
 /// on a non-blocking socket, the connection under way). UDP: sets the peer
@@ -71,9 +77,9 @@ pub const RECV: u32 = code(5);
 pub const SEND: u32 = code(6);
 /// in: u32 how (0 receive, 1 send, 2 both).
 pub const SHUTDOWN: u32 = code(7);
-/// out: SOCKADDR_IN, the socket's own address.
+/// out: the socket's own address (its address length).
 pub const GET_NAME: u32 = code(8);
-/// out: SOCKADDR_IN, the peer's.
+/// out: the peer's.
 pub const GET_PEER: u32 = code(9);
 /// in: u32 option ([`OPT_REUSEADDR`] and the others). out: i32 value.
 pub const GET_OPTION: u32 = code(10);
@@ -101,18 +107,25 @@ pub const RESOLVER: u32 = code(64);
 pub const MAX_ADDRESS: usize = 128;
 /// Size of SOCKADDR_IN.
 pub const SOCKADDR_IN: usize = 16;
+/// Size of SOCKADDR_IN6.
+pub const SOCKADDR_IN6: usize = 28;
+
+/// A socket's address length: SOCKADDR_IN's or SOCKADDR_IN6's.
+pub const fn address_len(family: i32) -> usize {
+    if family == AF_INET6 { SOCKADDR_IN6 } else { SOCKADDR_IN }
+}
 /// Most entries in one poll.
 pub const MAX_POLL: usize = 1024;
 /// Most bytes one send hands the kernel at once.
 pub const MAX_SEND: usize = 64 << 20;
 
 /// [`ACCEPT`]'s answer: the new socket's handle in the caller's process,
-/// and its peer's address.
+/// and its peer's address (the listener's address length, zeros after).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AcceptReply {
     pub handle: u64,
-    pub addr: [u8; SOCKADDR_IN],
+    pub addr: [u8; 32],
 }
 
 /// [`RECV`] and [`SEND`].
@@ -126,7 +139,7 @@ pub struct Transfer {
     pub buffer: u64,
     pub length: u64,
     /// Send: the destination's SOCKADDR, or 0. Receive: where the
-    /// sender's SOCKADDR_IN goes, or 0.
+    /// sender's address goes (the socket's address length), or 0.
     pub addr: u64,
     /// Receive: an i32 that holds the size of the buffer at `addr` and
     /// gets the length written there, or 0.
@@ -173,7 +186,10 @@ pub const OPT_READABLE: u32 = 16;
 pub const OPT_ATMARK: u32 = 17;
 /// Get only: listening.
 pub const OPT_ACCEPTCONN: u32 = 18;
-pub const OPT_LAST: u32 = 18;
+/// IPV6_V6ONLY of an AF_INET6 socket (on by default; set only before
+/// the socket is bound).
+pub const OPT_V6ONLY: u32 = 19;
+pub const OPT_LAST: u32 = 19;
 
 /// [`POLL`]'s header.
 #[repr(C)]
@@ -478,7 +494,7 @@ mod tests {
     #[test]
     fn the_structures_have_no_padding() {
         assert_eq!(size_of::<OpenPacket>(), 16);
-        assert_eq!(size_of::<AcceptReply>(), 24);
+        assert_eq!(size_of::<AcceptReply>(), 40);
         assert_eq!(size_of::<Transfer>(), 40);
         assert_eq!(size_of::<OptionRequest>(), 8);
         assert_eq!(size_of::<PollRequest>(), 8);

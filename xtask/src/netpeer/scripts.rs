@@ -33,11 +33,12 @@ pub struct IpState {
     pub terms: LeaseTerms,
     reasm: Reassembly,
     id: u16,
+    pub v6: super::ip6::State6,
 }
 
 impl Default for IpState {
     fn default() -> IpState {
-        IpState { terms: LeaseTerms { addr: GUEST_IP, lease: 3600, t1: 1800, t2: 3150 }, reasm: Reassembly::default(), id: 0x7000 }
+        IpState { terms: LeaseTerms { addr: GUEST_IP, lease: 3600, t1: 1800, t2: 3150 }, reasm: Reassembly::default(), id: 0x7000, v6: Default::default() }
     }
 }
 
@@ -236,7 +237,7 @@ impl Peer {
                 self.send_all(pieces.into_iter().map(|p| ether(GUEST_MAC, PEER_MAC, 0x0800, &p)))?;
                 Ok(format!("sent {k} fragments"))
             }
-            _ => match self.run_tcp(words, script).or_else(|| self.run_dns(words)) {
+            _ => match self.run_ip6(words, script).or_else(|| self.run_tcp(words, script)).or_else(|| self.run_dns(words)) {
                 Some(r) => r,
                 None => Err(format!("network peer: unknown script {script:?}")),
             },

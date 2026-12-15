@@ -1,7 +1,8 @@
 //! Services on the host for the guest to reach through QEMU's user-mode
 //! network (slirp), which carries the guest's 10.0.2.2 to the host's
-//! 127.0.0.1. They listen on 127.0.0.1 only (never the wildcard address:
-//! Windows's firewall would ask about it), on ports chosen at run time.
+//! 127.0.0.1 and its fec0::2 to the host's ::1. They listen on 127.0.0.1
+//! or ::1 only (never the wildcard address: Windows's firewall would ask
+//! about it), on ports chosen at run time.
 //!
 //! * [`UdpEcho`]: sends every datagram back to where it came from.
 //! * [`TcpService`]: a TCP port whose connections say what they want in a
@@ -62,7 +63,16 @@ pub struct TcpService {
 
 impl TcpService {
     pub fn start() -> Result<TcpService, String> {
-        let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("TCP service: {e}"))?;
+        Self::start_on("127.0.0.1:0")
+    }
+
+    /// The same service on the host's IPv6 loopback address.
+    pub fn start6() -> Result<TcpService, String> {
+        Self::start_on("[::1]:0")
+    }
+
+    fn start_on(addr: &str) -> Result<TcpService, String> {
+        let l = TcpListener::bind(addr).map_err(|e| format!("TCP service on {addr}: {e}"))?;
         let port = l.local_addr().map_err(|e| e.to_string())?.port();
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
         let served = Arc::new(AtomicU64::new(0));
@@ -182,6 +192,13 @@ mod tests {
     fn the_tcp_service_echoes_sources_and_sinks() {
         let svc = TcpService::start().unwrap();
         let mut c = connect(svc.port, "echo\nhello");
+        let six = TcpService::start6().unwrap();
+        let mut c6 = TcpStream::connect(("::1", six.port)).unwrap();
+        c6.write_all(b"echo\nsix").unwrap();
+        c6.shutdown(Shutdown::Write).unwrap();
+        let mut got6 = Vec::new();
+        c6.read_to_end(&mut got6).unwrap();
+        assert_eq!(got6, b"six");
         c.shutdown(Shutdown::Write).unwrap();
         let mut got = Vec::new();
         c.read_to_end(&mut got).unwrap();

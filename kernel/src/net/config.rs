@@ -17,6 +17,11 @@
 //!   `T2`, `LeaseTerminatesTime`), and reads `DhcpIPAddress` back at boot
 //!   for INIT-REBOOT.
 //! * The host name: `Services\Tcpip\Parameters\Hostname` (DHCP's option 12).
+//! * IPv6: `Services\Tcpip6\Parameters`: `DisabledComponents` as Windows
+//!   reads it (0x10 or 0xFF: no IPv6 on the network interfaces), and
+//!   OpOS's own `OpOSStableSecret` (REG_BINARY, 32 random bytes made at the
+//!   first boot), the secret key of RFC 7217's stable interface
+//!   identifiers.
 //!
 //! Booted from the ISO the registry lives in memory, so all of this lasts
 //! until the next boot; on an installed system it is saved with the hive.
@@ -32,6 +37,7 @@ use opos_net::dhcp::Lease;
 const CLASS_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
 const NETWORK_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
 pub const TCPIP_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters";
+pub const TCPIP6_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
 
 const REG_SZ: u32 = 1;
 const REG_BINARY: u32 = 3;
@@ -243,6 +249,31 @@ pub fn name_servers(guid: &str) -> (Vec<Ipv4>, Vec<u8>) {
         .collect();
     let domain = strings(&k, "Domain").into_iter().next().map(String::into_bytes).unwrap_or_default();
     (servers, domain)
+}
+
+/// Whether IPv6 runs on the network interfaces: not when
+/// `Tcpip6\Parameters\DisabledComponents` has bit 0x10 (as Windows reads
+/// it; 0xFF is what Microsoft documents for "off").
+pub fn ipv6_enabled() -> bool {
+    open(TCPIP6_KEY).and_then(|k| dword(&k, "DisabledComponents")).is_none_or(|d| d & 0x10 == 0)
+}
+
+/// The secret key of the stable interface identifiers (RFC 7217), made
+/// the first time it is asked for.
+pub fn ipv6_secret() -> [u8; 32] {
+    let mut s = [0u8; 32];
+    let Some(k) = create_path(TCPIP6_KEY) else {
+        crate::random::fill(&mut s);
+        return s;
+    };
+    match value(&k, "OpOSStableSecret") {
+        Some((REG_BINARY, v)) if v.len() == 32 => s.copy_from_slice(&v),
+        _ => {
+            crate::random::fill(&mut s);
+            let _ = registry::set_value(&k, &w("OpOSStableSecret"), REG_BINARY, &s);
+        }
+    }
+    s
 }
 
 /// Seconds since 1970 now (DHCP's times in the registry are these).

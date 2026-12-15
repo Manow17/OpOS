@@ -30,6 +30,7 @@ mod net;
 mod netdns;
 mod netstack;
 mod nettcp;
+mod netv6;
 mod objects;
 mod sections;
 mod usb;
@@ -233,6 +234,16 @@ const NET_TESTS: &[(&str, fn() -> TestResult)] = &[
     ("net_tcp_peer_sack", nettcp::net_tcp_peer_sack),
     ("net_tcp_peer_pmtu", nettcp::net_tcp_peer_pmtu),
     ("net_tcp_slirp", nettcp::net_tcp_slirp),
+    ("net6_link_local", netv6::net6_link_local),
+    ("net6_loopback", netv6::net6_loopback),
+    ("net6_slaac", netv6::net6_slaac),
+    ("net6_ping_both_ways", netv6::net6_ping_both_ways),
+    ("net6_fragments", netv6::net6_fragments),
+    ("net6_unreachable", netv6::net6_unreachable),
+    ("net6_redirect", netv6::net6_redirect),
+    ("net6_pmtu", netv6::net6_pmtu),
+    ("net6_dad", netv6::net6_dad),
+    ("net6_slirp", netv6::net6_slirp),
     ("net_dns_peer", netdns::net_dns_peer),
 ];
 

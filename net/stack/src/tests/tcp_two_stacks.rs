@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::addr::SockAddr;
-use crate::stack::{Error, SocketId};
+use crate::stack::{Error, Family, SocketId};
 use crate::tcp::State;
 use std::collections::BTreeMap;
 
@@ -143,8 +143,14 @@ impl App {
     }
 }
 
-/// One run; returns both stacks' TCP counters added up.
 fn one_run(seed: u64, plan: Plan) -> crate::tcp::Stats {
+    one_run_in(seed, plan, false)
+}
+
+/// One run, over IPv4 or IPv6 (2001:db8::1 and ::2, their neighbours
+/// found over the same bad link); returns both stacks' TCP counters added
+/// up.
+fn one_run_in(seed: u64, plan: Plan, v6: bool) -> crate::tcp::Stats {
     let mut r = Rng(seed.wrapping_mul(0x2545_F491) | 1);
     // Windows gives up after five retransmissions; six losses of one
     // segment in a row happen on these links now and then, so the limits
@@ -153,23 +159,33 @@ fn one_run(seed: u64, plan: Plan) -> crate::tcp::Stats {
     t.tcp.data_retries = 15;
     t.tcp.syn_retries = 15;
     t.tcp.synack_retries = 15;
+    t.dad_transmits = 0;
     let mut a = Stack::new([seed as u8; 32], t);
     let mut b = Stack::new([(seed >> 8) as u8 ^ 0x55; 32], t);
     let (mut wa, mut wb) = (Wire::default(), Wire::default());
     a.add_ethernet(IF, A_MAC, true);
     b.add_ethernet(IF, B_MAC, true);
-    a.add_address(0, IF, A, 24, None).unwrap();
-    b.add_address(0, IF, B, 24, None).unwrap();
+    let (a6, b6) = (Ipv6::new([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]), Ipv6::new([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]));
+    let family = if v6 { Family::V6 { only: true } } else { Family::V4 };
+    if v6 {
+        a.enable_ipv6(0, &mut wa, IF, [1; 32]);
+        b.enable_ipv6(0, &mut wb, IF, [2; 32]);
+        a.add_address6(0, IF, a6, 64).unwrap();
+        b.add_address6(0, IF, b6, 64).unwrap();
+    } else {
+        a.add_address(0, IF, A, 24, None).unwrap();
+        b.add_address(0, IF, B, 24, None).unwrap();
+    }
     a.poll(0, &mut wa);
     b.poll(0, &mut wb);
-    let l = a.tcp_open().unwrap();
-    a.tcp_bind(l, SockAddr::v4(Ipv4::UNSPECIFIED, 9)).unwrap();
+    let l = a.tcp_open_in(family).unwrap();
+    a.tcp_bind(l, if v6 { SockAddr::v6(Ipv6::UNSPECIFIED, 9) } else { SockAddr::v4(Ipv4::UNSPECIFIED, 9) }).unwrap();
     a.tcp_listen(l, 4).unwrap();
     let len_ab = r.below(300_001) as usize;
     let len_ba = r.below(300_001) as usize;
     let mut app_a = App::new(seed, 1, len_ab);
     let mut app_b = App::new(seed, 2, len_ba);
-    let cb = b.tcp_open().unwrap();
+    let cb = b.tcp_open_in(family).unwrap();
     // Small buffers now and then, so windows close and probes run.
     if r.chance(200) {
         b.tcp_set_buffers(cb, 500 + r.below(8000) as usize, 500 + r.below(8000) as usize).unwrap();
@@ -177,7 +193,7 @@ fn one_run(seed: u64, plan: Plan) -> crate::tcp::Stats {
     if r.chance(300) {
         b.tcp_set_nodelay(cb, true).unwrap();
     }
-    b.tcp_connect(1, &mut wb, cb, SockAddr::v4(A, 9)).unwrap();
+    b.tcp_connect(1, &mut wb, cb, if v6 { SockAddr::v6(a6, 9) } else { SockAddr::v4(A, 9) }).unwrap();
     app_b.id = Some(cb);
     let mut link = Link { rng: Rng(seed | 1), plan, flight: BTreeMap::new(), seq: 0, frames: 0 };
     let mut t = 1u64;
@@ -257,6 +273,19 @@ fn replay() {
 fn a_clean_link_carries_both_streams_and_closes() {
     for seed in 1..50 {
         one_run(seed, Plan { loss: 0, dup: 0, late: 0 });
+    }
+}
+
+#[test]
+fn ipv6_carries_both_streams_over_good_and_bad_links() {
+    for seed in 0..40 {
+        let plan = match seed % 4 {
+            0 => Plan { loss: 0, dup: 0, late: 0 },
+            1 => Plan { loss: 20, dup: 0, late: 20 },
+            2 => Plan { loss: 50, dup: 30, late: 10 },
+            _ => Plan { loss: 0, dup: 50, late: 50 },
+        };
+        one_run_in(5000 + seed, plan, true);
     }
 }
 

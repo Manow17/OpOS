@@ -325,13 +325,33 @@ fn net_stack() {
             for (ip, e) in f.arp.iter() {
                 out.push(format!("    neighbour {ip} {} {:?}", crate::drivers::net::mac_string(&e.mac), e.state));
             }
+            let v = &f.v6;
+            for a in &v.addrs {
+                let life = if a.valid_until == u64::MAX { String::new() } else { format!(", valid {} s, preferred {} s", a.valid_until.saturating_sub(now) / 1_000_000, a.preferred_until.saturating_sub(now) / 1_000_000) };
+                out.push(format!("    {}/{} {:?} ({:?}{life})", a.ip, a.prefix, a.origin, a.state));
+            }
+            if v.enabled {
+                out.push(format!("    IPv6 MTU {}, hop limit {}, reachable time {} ms, retransmission {} ms", v.mtu, v.hop_limit, v.reachable_us / 1000, v.retrans_us / 1000));
+            }
+            for r in &v.routers {
+                out.push(format!("    router {} for {} s", r.addr, r.until.saturating_sub(now) / 1_000_000));
+            }
+            for p in &v.prefixes {
+                out.push(format!("    on-link {}/{} for {} s", p.prefix, p.len, p.until.saturating_sub(now) / 1_000_000));
+            }
+            for (d, _) in &v.rdnss {
+                out.push(format!("    DNS server {d}"));
+            }
+            for (ip, e) in v.nd.iter() {
+                out.push(format!("    neighbour {ip} {} {}{}", crate::drivers::net::mac_string(&e.mac), e.state.name(), if e.router { " (router)" } else { "" }));
+            }
         }
         for r in s.routes() {
             let via = r.gateway.map_or(String::from("on link"), |g| format!("via {g}"));
             out.push(format!("  route {}/{} {via} on {} (metric {})", r.dest, r.prefix, r.iface, r.metric));
         }
         for k in s.sockets() {
-            let addr = |a: Option<(opos_net::Ipv4, u16)>| a.map_or(String::from("*"), |(a, p)| format!("{a}:{p}"));
+            let addr = |a: Option<opos_net::SockAddr>| a.map_or(String::from("*"), |a| format!("{a}"));
             if k.udp {
                 out.push(format!("  UDP {} {} ({} bytes queued, {} dropped)", addr(k.local), addr(k.remote), k.queued, k.dropped));
             } else {
@@ -385,6 +405,10 @@ fn net_stack() {
             "  IPv4: {} in, {} delivered, {} out, {} fragments in, {} reassembled, {} fragments out; ICMP {} in, {} out ({} errors); UDP {} in, {} out; ARP {} in, {} requests, {} replies, {} probes, {} announcements; {} conflicts",
             st.ip_in, st.ip_delivered, st.ip_out, st.fragments_in, st.reassembled, st.fragments_out, st.icmp_in, st.icmp_out, st.icmp_errors_out, st.udp_in, st.udp_out, st.arp_in, st.arp_requests_out, st.arp_replies_out, st.arp_probes_out, st.arp_announcements_out, st.conflicts
         ));
+        out.push(format!(
+            "  IPv6: {} in, {} delivered, {} out, {} fragments in, {} reassembled, {} fragments out; ICMPv6 {} in, {} out ({} errors); ND {} solicitations, {} advertisements, {} router solicitations, {} router advertisements in, {} redirects in; MLD {} reports; {} duplicate addresses",
+            st.ip6_in, st.ip6_delivered, st.ip6_out, st.fragments6_in, st.reassembled6, st.fragments6_out, st.icmp6_in, st.icmp6_out, st.icmp6_errors_out, st.solicits_out, st.adverts_out, st.router_solicits_out, st.router_adverts_in, st.redirects_in, st.mld_reports_out, st.dad_conflicts
+        ));
         out.push(format!("  dropped: {} ({} buffered bytes)", st.total_drops(), s.buffered()));
         out
     });
@@ -403,7 +427,7 @@ fn ping(args: &str) {
         match w {
             "-n" => count = words.next().and_then(|n| n.parse().ok()).unwrap_or(0),
             "-l" => size = words.next().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX),
-            a => target = opos_net::Ipv4::parse(a),
+            a => target = opos_net::Ipv4::parse(a).map(opos_net::IpAddr::V4).or_else(|| opos_net::Ipv6::parse(a).map(opos_net::IpAddr::V6)),
         }
     }
     let Some(dst) = target.filter(|_| (1..=1000).contains(&count) && size <= 65_500) else {
@@ -426,18 +450,28 @@ fn ping(args: &str) {
                 Some(EchoEvent::Reply { from, data: d, ttl, .. }) => {
                     let ms = time::ticks_to_us(crate::arch::cpu::rdtsc() - t) / 1000;
                     let shown = if ms == 0 { alloc::string::String::from("<1ms") } else { alloc::format!("={ms}ms") };
-                    kprintln!("Reply from {from}: bytes={} time{shown} TTL={ttl}", d.len());
+                    // Windows prints neither for IPv6.
+                    if dst.is_v6() {
+                        kprintln!("Reply from {from}: time{shown}");
+                    } else {
+                        kprintln!("Reply from {from}: bytes={} time{shown} TTL={ttl}", d.len());
+                    }
                     got += 1;
                     min = min.min(ms);
                     max = max.max(ms);
                     sum += ms;
                 }
                 Some(EchoEvent::Error { from, kind, code, .. }) => {
-                    let what = match (kind, code) {
-                        (3, 0) => "Destination net unreachable.",
-                        (3, 1) => "Destination host unreachable.",
-                        (3, 3) => "Destination port unreachable.",
-                        (11, _) => "TTL expired in transit.",
+                    let what = match (dst.is_v6(), kind, code) {
+                        (true, 1, 0) => "Destination net unreachable.",
+                        (true, 1, 4) => "Destination port unreachable.",
+                        (true, 1, _) => "Destination host unreachable.",
+                        (true, 3, _) => "TTL expired in transit.",
+                        (true, _, _) => "Error.",
+                        (_, 3, 0) => "Destination net unreachable.",
+                        (_, 3, 1) => "Destination host unreachable.",
+                        (_, 3, 3) => "Destination port unreachable.",
+                        (_, 11, _) => "TTL expired in transit.",
                         _ => "Error.",
                     };
                     kprintln!("Reply from {from}: {what}");

@@ -4229,7 +4229,7 @@ A connection does no I/O, as the rest of the stack: each call carries the
 time and leaves the segments to send in a context the stack turns into
 datagrams. Addresses are `SockAddr` (an `IpAddr` of either family and a
 port) everywhere, and the checksum's pseudo-header is written for both;
-only IPv4 reaches TCP until piece 8.
+since piece 8 both families reach TCP.
 
 * **The state machine** is RFC 9293's, all eleven states, with
   simultaneous open (SYN-SENT to SYN-RECEIVED on a SYN) and simultaneous
@@ -4296,7 +4296,9 @@ only IPv4 reaches TCP until piece 8.
 * **Closing:** FIN after the queued data; FIN-WAIT-2 waits 120 s for the
   peer's FIN once the socket is closed; TIME-WAIT is 2 MSL = 120 s
   (`TcpTimedWaitDelay`'s default) and is taken back early (oldest first)
-  when the stack runs out of room for a new connection. Closing a socket
+  when the stack runs out of room for a new connection. A closed socket
+  waiting in TIME-WAIT does not hold its port against a new bind (since
+  piece 8, as Windows: piece 7 found a listener refused beside one). Closing a socket
   with unread data, or getting data after it was closed, resets the
   connection (RFC 9293 3.10.4 and 2525). **Keep-alives** (when asked
   for): after two hours idle, then each second, ten unanswered and the
@@ -4397,6 +4399,100 @@ socket interface piece 5 builds on is unchanged).
   received, PAWS drops, segments without timestamps, path MTU updates
   and refusals, and receive-buffer growth.
 
+**What piece 8 built** (IPv6: `net/stack/src/ip6.rs` the formats and the
+walk of the extension headers, `frag6.rs` reassembly, `nd.rs` the
+neighbour cache, `stack/v6.rs` the rest; `addr.rs` gained `Ipv6`):
+
+* **Packets:** the fixed header (no jumbograms); extension headers walked
+  in RFC 8200's way: hop-by-hop options only first, unknown options by
+  their two high bits (skip, drop, parameter problem, parameter problem
+  unless multicast), a routing header with segments left a parameter
+  problem pointing at its type (type 0 included, RFC 5095), at most 8
+  headers, unknown next headers a parameter problem pointing at the field
+  that names them. ICMPv6 errors are never sent about an ICMPv6 error, a
+  redirect or a packet cut before its type, the chain read without
+  judging it (`ip6::upper`), and are rate-limited by the interface's
+  bucket. UDP over IPv6 needs its checksum (RFC 8200 8.1): a zero one is
+  dropped. Checksums of IPv6 traffic are computed in software (no device
+  offload yet).
+* **Fragments:** reassembly reuses IPv4's limits; an overlap drops the
+  whole packet silently (RFC 5722), a middle fragment whose length is not
+  a multiple of 8 is a parameter problem pointing at the payload length, a
+  first fragment without the whole header chain is code 3 (RFC 7112), a
+  fragment beyond 65,535 points at its offset, an atomic fragment is
+  delivered as is (RFC 6946); a first fragment left alone for 60 s is time
+  exceeded (code 1). Sending fragments to the path MTU with a random
+  identification per packet (RFC 7739).
+* **Neighbour discovery** (`nd.rs`): RFC 4861's five states, three
+  multicast solicitations a second apart while incomplete, stale after
+  the reachable time (random between half and one and a half times the
+  base, 30 s, or the advertisement's), five seconds of delay, then three
+  unicast probes; held packets (whole, before fragmentation) as ARP's;
+  when a neighbour never answers, an echo socket hears "address
+  unreachable" (type 1 code 3) from this host and a datagram socket the
+  same error, as Windows reports them. Advertisements' router, solicited
+  and override flags handled as the RFC's table; a router that stops
+  being one leaves the router list. Every message needs hop limit 255 and
+  code 0; router advertisements come from link-local addresses only; an
+  option of length 0 refuses the whole message.
+* **Routers and prefixes:** the default router list (8), on-link prefixes
+  (16) and their lifetimes, an advertisement's MTU (1280 up to the
+  device's), hop limit, reachable time and retransmission timer;
+  redirects (256 destinations) only from the current first-hop router for
+  that destination, to a link-local target or to the destination itself
+  (on-link). Next hop: a redirect, else the longest on-link prefix, else
+  the first default router that is not known to be unreachable.
+* **Addresses:** a link-local address on every Ethernet interface when
+  IPv6 is enabled on it (`Stack::enable_ipv6`, with a secret), SLAAC
+  addresses from prefixes with the A flag and length 64; interface
+  identifiers by RFC 7217 (a ChaCha20-keyed hash of the prefix, the MAC
+  address and the DAD counter with the secret), never a reserved one (RFC
+  5453), formed again up to three more times after a duplicate (RFC 7217's
+  IDGEN_RETRIES). Duplicate address detection by RFC 4862: three probes a
+  second apart (the setting the roadmap asked for) after a random delay
+  of up to a second, from ::, the address tentative meanwhile (it
+  receives nothing but neighbour discovery); a duplicate is an
+  advertisement for it or another host's probe. Lifetimes with the
+  two-hour rule; a deprecated address is used only when nothing better
+  is; when the valid lifetime ends the address goes (`Address6Gone`).
+  Router solicitations once the link-local address is ready, three, four
+  seconds apart, until an advertisement comes. `::1` on loopback.
+* **DNS servers** from RDNSS options (RFC 8106; 8 kept, each with its
+  lifetime) join DHCP's in `Stack::dns_servers`, for the resolver of
+  piece 7; `Event::Dns6` reports changes.
+* **MLDv2** (RFC 3810): reports to ff02::16 with the router alert, hop
+  limit 1, from the link-local address (from :: before it is ready, RFC
+  3590): CHANGE_TO_EXCLUDE twice a second apart on joining a group
+  (solicited-node groups of every address; all-nodes is never reported),
+  CHANGE_TO_INCLUDE on leaving, MODE_IS_EXCLUDE records in answer to a
+  query (which needs the router alert and hop limit 1), at a random time
+  within its maximum response delay.
+* **Path MTU** (RFC 8201): packet too big lowers the path MTU of the
+  destination (never below 1280; above the link's is ignored), TCP's
+  segments follow (MSS = path MTU - 60; a peer without the MSS option is
+  taken as 1220).
+* **Source and destination selection** (RFC 6724): rules 1, 2, 3, 5, 6 and
+  8 for the source (same address, scope, avoid deprecated, outgoing
+  interface, label, longest matching prefix), rules 1, 2, 3, 6, 8 and 9
+  to sort destinations (`Stack::sort_destinations`, for getaddrinfo),
+  with the default policy table, which is Windows's.
+* **Sockets:** `Family` is IPv4, or IPv6 with or without IPv4
+  (IPV6_V6ONLY, on by default as on Windows, set only before a bind). A
+  dual-stack socket's IPv4 peers are IPv4 addresses in the stack; AFD
+  maps them to `::ffff:a.b.c.d` for the program. A dual-stack TCP
+  listener on `[::]` takes IPv4 connections the IPv4 sockets do not; a
+  bind conflicts with another family's only where the two overlap. UDP
+  and TCP sockets are now indexed by port (`udp_ports`, `tcp_ports`), and
+  free sockets kept on a list, so a connect or a bind no longer looks at
+  every socket.
+* The shell's `net` shows each interface's IPv6 addresses (state and
+  lifetimes), MTU, routers, prefixes, DNS servers and neighbours, and
+  IPv6's counters; `ping` takes IPv6 addresses and prints as Windows's
+  does for them (no bytes or TTL). The registry keeps the secret
+  (`Tcpip6\Parameters\OpOSStableSecret`, made at the first boot) and
+  honours `DisabledComponents` (bit 0x10: no IPv6 on the network
+  interfaces).
+
 ### Sockets: AFD endpoints (piece 5 built the endpoints, their control codes and the poll; piece 6 adds event select and the other waiting requests)
 
 A socket is a file object opened with `NtCreateFile` on
@@ -4421,7 +4517,11 @@ CLOSE (SO_LINGER's wait) and INFO (family, type, protocol, state). Every
 length is checked before anything is read; a socket's code on a handle that
 is not a socket is STATUS_INVALID_DEVICE_REQUEST (ws2_32's WSAENOTSOCK). An
 address of another family than AF_INET is STATUS_INVALID_ADDRESS
-(WSAEAFNOSUPPORT) until piece 8.
+(WSAEAFNOSUPPORT). Since piece 8 a socket is AF_INET or AF_INET6: an
+AF_INET6 socket's addresses are SOCKADDR_IN6 (28 bytes, ACCEPT's reply
+40 bytes), IPv4-mapped addresses on a socket with OPT_V6ONLY off, a
+link-local address's scope id its interface; an address shorter than
+the socket's family needs is STATUS_BUFFER_TOO_SMALL (WSAEFAULT).
 
 * **The service.** The stack lists the sockets whose state changed
   (`Stack::take_ready`, at most 1,024, then "any may have"); `net::with`
@@ -4535,7 +4635,12 @@ on Windows without them.
   option table (levels, names, which kind of socket has each, BOOL,
   BOOLEAN and int lengths) and the conversions (`inet_addr`'s BSD forms,
   `inet_pton`'s strict ones, RFC 5952 text with Windows's choice of when
-  an IPv4 part is written) are Windows's as `sock*.c` measured them. `fd_set` is Windows's (a count and an array of handles,
+  an IPv4 part is written) are Windows's as `sock*.c` measured them
+  (since piece 8 `sock6.c`: AF_INET6 sockets take and give SOCKADDR_IN6,
+  shorter buffers are WSAEFAULT, an address of the other family
+  WSAEFAULT or WSAEAFNOSUPPORT as Windows says; IPV6_V6ONLY reads as a
+  BOOLEAN on UDP and a BOOL on TCP, and an AF_INET socket keeps it
+  without effect). `fd_set` is Windows's (a count and an array of handles,
   FD_SETSIZE 64 unless the program defines it), and select ignores
   `nfds`. WSAAsyncSelect is WSAEventSelect plus a helper thread of ws2_32
   that posts the window messages, so the kernel never calls user32.
@@ -4597,8 +4702,12 @@ pExtra) and with probes in the session's scratchpad:
   each interface's static `NameServer`, else its lease's option 6, in
   interface order, each tagged with its interface; the usable addresses
   (loopback flagged); the host name; the suffix; asked again when what
-  the process has is a second old. IPv6 servers (RDNSS)
-  come with piece 8; the structure already carries IPv6 addresses.
+  the process has is a second old. Since piece 8 each interface's
+  IPv6 servers from router advertisements (RDNSS) follow its IPv4 ones,
+  and its ready IPv6 addresses (::1 flagged loopback) follow its IPv4
+  ones, so getaddrinfo's RFC 6724 sort has both families' sources and
+  the computer's own name answers AAAA with them (a link-local one with
+  its interface as scope id, as Windows gives it).
 * **A query** has one random id and one socket bound to a random port of
   the dynamic range (RFC 5452; a port in use is tried again, then the
   stack's choice) for all its retries, as Windows keeps them. A datagram
@@ -4699,7 +4808,7 @@ panic, no hang and no allocation beyond these limits:
 | TCP RST and SYN | in-window but not exact: a challenge ACK, rate-limited |
 | TCP retransmissions | SYN four times, SYN-ACK twice, data five times (Windows's defaults), each after the RTO doubles (60 s at most); then the connection ends with a timeout |
 | UDP | each socket's queue holds what SO_RCVBUF allows; the rest is dropped |
-| NDP | messages need hop limit 255; router advertisements only from link-local addresses; 8 routers, 16 prefixes and 16 addresses per interface, 3 DNS servers |
+| NDP | messages need hop limit 255 and code 0; router advertisements only from link-local addresses; an option of length 0 refuses the message; 8 routers, 16 prefixes, 16 addresses, 32 groups and 256 redirects per interface, 8 DNS servers |
 | DHCP | the reply must match the transaction id and hardware address; options walked within the message (option overload followed once); lease times put in order (T1 below T2 below the lease) |
 | DNS | 512 bytes over UDP without EDNS(0), 1232 with it, 65,535 over TCP; names of 255 bytes and labels of 63; compression pointers only to earlier bytes; 64 records read per section; CNAME chains of 8 |
 | HTTP (the store) | headers 64 KiB and 100 lines at most; a body no longer than its catalogue entry says; timeouts on every read |

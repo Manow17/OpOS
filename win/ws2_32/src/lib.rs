@@ -327,6 +327,7 @@ fn check((status, info): (i32, u64)) -> Result<u64, i32> {
 
 const AF_UNSPEC: i32 = 0;
 const AF_INET: i32 = 2;
+const AF_INET6: i32 = 23;
 const SOCK_STREAM: i32 = 1;
 const SOCK_DGRAM: i32 = 2;
 const IPPROTO_TCP: i32 = 6;
@@ -335,11 +336,11 @@ const IPPROTO_UDP: i32 = 17;
 /// The kind of socket `socket()` makes (measured: type 0 takes the
 /// protocol's; a protocol of another type, or unknown, is
 /// WSAEPROTONOSUPPORT; an unknown type WSAESOCKTNOSUPPORT; AF_UNSPEC with
-/// no protocol WSAEINVAL; any other family but AF_INET
+/// no protocol WSAEINVAL; any other family but AF_INET and AF_INET6
 /// WSAEAFNOSUPPORT).
 fn kind_of(af: i32, kind: i32, protocol: i32) -> Result<(i32, i32), i32> {
     match af {
-        AF_INET => {}
+        AF_INET | AF_INET6 => {}
         AF_UNSPEC if protocol == 0 => return Err(wsa::WSAEINVAL),
         AF_UNSPEC => {}
         _ => return Err(wsa::WSAEAFNOSUPPORT),
@@ -362,7 +363,9 @@ fn open(af: i32, kind: i32, protocol: i32) -> Result<usize, i32> {
     ea[6..8].copy_from_slice(&16u16.to_le_bytes());
     ea[8..8 + name.len()].copy_from_slice(name);
     let v = 9 + name.len();
-    ea[v..v + 4].copy_from_slice(&AF_INET.to_le_bytes());
+    // AF_UNSPEC with a protocol makes an IPv4 socket.
+    let family = if af == AF_INET6 { AF_INET6 } else { AF_INET };
+    ea[v..v + 4].copy_from_slice(&family.to_le_bytes());
     ea[v + 4..v + 8].copy_from_slice(&kind.to_le_bytes());
     ea[v + 8..v + 12].copy_from_slice(&protocol.to_le_bytes());
     let path: [u16; 20] = {
@@ -406,8 +409,9 @@ pub extern "system" fn closesocket(s: usize) -> i32 {
 }
 
 /// The address at `name` for bind, connect and sendto: at least
-/// SOCKADDR_IN's 16 bytes (measured: WSAEFAULT); its family is checked
-/// by the kernel.
+/// SOCKADDR_IN's 16 bytes (measured: WSAEFAULT); its family, and
+/// SOCKADDR_IN6's 28 bytes on an AF_INET6 socket, are checked by the
+/// kernel (STATUS_BUFFER_TOO_SMALL: WSAEFAULT).
 fn address_len(name: *const u8, len: i32) -> Result<usize, i32> {
     if name.is_null() || len < abi::SOCKADDR_IN as i32 {
         return Err(wsa::WSAEFAULT);
@@ -422,9 +426,9 @@ pub unsafe extern "system" fn bind(s: usize, name: *const u8, len: i32) -> i32 {
     done((|| {
         started()?;
         let n = address_len(name, len)?;
-        let mut out = [0u8; 16];
+        let mut out = [0u8; abi::SOCKADDR_IN6];
         // SAFETY: the caller's address.
-        check(unsafe { call(s, abi::BIND, name, n, out.as_mut_ptr(), 16, Wait::Forever) })?;
+        check(unsafe { call(s, abi::BIND, name, n, out.as_mut_ptr(), out.len(), Wait::Forever) })?;
         Ok(0)
     })())
 }
@@ -459,17 +463,25 @@ pub unsafe extern "system" fn accept(s: usize, addr: *mut u8, len: *mut i32) -> 
     done((|| {
         started()?;
         // SAFETY: the caller's length.
-        if !len.is_null() && unsafe { *len } < abi::SOCKADDR_IN as i32 {
+        let have = if len.is_null() { None } else { Some(unsafe { *len }) };
+        // The socket's address length, when the buffer may be short of it.
+        let need = match have {
+            Some(n) if n < abi::SOCKADDR_IN6 as i32 => abi::address_len(info(s)?.family) as i32,
+            _ => abi::SOCKADDR_IN as i32,
+        };
+        if have.is_some_and(|n| n < need) {
             return Err(wsa::WSAEFAULT);
         }
-        let mut reply = [0u8; 24];
-        check(unsafe { call(s, abi::ACCEPT, core::ptr::null(), 0, reply.as_mut_ptr(), 24, Wait::Forever) })?;
+        let mut reply = [0u8; core::mem::size_of::<abi::AcceptReply>()];
+        check(unsafe { call(s, abi::ACCEPT, core::ptr::null(), 0, reply.as_mut_ptr(), reply.len(), Wait::Forever) })?;
         let h = u64::from_le_bytes(reply[..8].try_into().unwrap_or([0; 8])) as usize;
         if !addr.is_null() && !len.is_null() {
-            // SAFETY: the caller's buffer of `*len` bytes, at least 16.
+            let n = abi::address_len(i32::from(u16::from_le_bytes([reply[8], reply[9]])));
+            // SAFETY: the caller's buffer of `*len` bytes, at least the
+            // socket's address length.
             unsafe {
-                core::ptr::copy_nonoverlapping(reply[8..].as_ptr(), addr, 16);
-                *len = 16;
+                core::ptr::copy_nonoverlapping(reply[8..].as_ptr(), addr, n);
+                *len = n as i32;
             }
         }
         Ok(h)
@@ -521,7 +533,8 @@ pub unsafe extern "system" fn recv(s: usize, buf: *mut u8, len: i32, flags: i32)
 }
 
 /// Measured: an address without its length, a length without the
-/// address or a length under 16 is WSAEFAULT, and nothing is taken.
+/// address or a length under 16 is WSAEFAULT, and nothing is taken (under
+/// 28 on an AF_INET6 socket: the kernel's STATUS_BUFFER_TOO_SMALL).
 ///
 /// # Safety
 /// As for [`recv`]; `from` and `from_len` are NULL or writable.
@@ -553,12 +566,16 @@ fn name_of(s: usize, code: u32, name: *mut u8, len: *mut i32) -> Result<i32, i32
     if name.is_null() || len.is_null() || unsafe { *len } < abi::SOCKADDR_IN as i32 {
         return Err(wsa::WSAEFAULT);
     }
-    let mut a = [0u8; 16];
-    quick(s, code, &[], &mut a).map_err(wsa_of)?;
-    // SAFETY: the caller's buffer of at least 16 bytes.
+    let mut a = [0u8; abi::SOCKADDR_IN6];
+    let n = quick(s, code, &[], &mut a).map_err(wsa_of)? as usize;
+    // SAFETY: the caller's length.
+    if n > a.len() || unsafe { *len } < n as i32 {
+        return Err(wsa::WSAEFAULT);
+    }
+    // SAFETY: the caller's buffer of at least `n` bytes.
     unsafe {
-        core::ptr::copy_nonoverlapping(a.as_ptr(), name, 16);
-        *len = 16;
+        core::ptr::copy_nonoverlapping(a.as_ptr(), name, n);
+        *len = n as i32;
     }
     Ok(0)
 }

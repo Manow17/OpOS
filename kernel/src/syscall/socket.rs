@@ -82,10 +82,10 @@ fn finish(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outco
             }
             if let Some(from) = from {
                 if addr.0 != 0 {
-                    let _ = uaccess::copy_to_user(addr.0, &from);
+                    let _ = uaccess::copy_to_user(addr.0, from.bytes());
                 }
                 if addr.1 != 0 {
-                    let _ = uaccess::write::<i32>(addr.1, abi::SOCKADDR_IN as i32);
+                    let _ = uaccess::write::<i32>(addr.1, from.bytes().len() as i32);
                 }
             }
             result(irp.complete_here(status, data.len() as u64))
@@ -98,15 +98,13 @@ fn finish(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outco
                     return Err(e);
                 }
             };
-            let mut reply = [0u8; 24];
-            reply[..8].copy_from_slice(&h.to_le_bytes());
-            reply[8..].copy_from_slice(&peer);
+            let reply = afd::accept_reply(h, &peer);
             if let Err(e) = uaccess::copy_to_user(irp.buffer, &reply) {
                 drop(p.handles.lock().remove(h));
                 irp.discard();
                 return Err(e);
             }
-            result(irp.complete_here(SUCCESS, 24))
+            result(irp.complete_here(SUCCESS, reply.len() as u64))
         }
         Ok(Outcome::Polled(..)) => {
             irp.discard();
@@ -177,10 +175,14 @@ fn user_data(buf: u64, len: u64) -> Result<Vec<u8>, NtStatus> {
 fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context: u64, iosb: u64, t: abi::Transfer) -> SysResult {
     let len = usize::try_from(t.length.min(i32::MAX as u64)).unwrap_or(0);
     if t.addr != 0 {
-        if t.addr_len_ptr == 0 || read::<i32>(t.addr_len_ptr)? < abi::SOCKADDR_IN as i32 {
+        let need = ep.address_len();
+        if t.addr_len_ptr == 0 {
             return Err(INVALID_PARAMETER);
         }
-        probe_write(t.addr, abi::SOCKADDR_IN)?;
+        if read::<i32>(t.addr_len_ptr)? < need as i32 {
+            return Err(abi::status::BUFFER_TOO_SMALL);
+        }
+        probe_write(t.addr, need)?;
     }
     if probe_write(t.buffer, len).is_err() {
         // Measured: Windows takes the data and fails to copy it: the
@@ -257,11 +259,11 @@ fn done(p: &Arc<Process>, ep: &Endpoint, iosb: u64, event: u64, apc: u64, apc_co
 fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context: u64, iosb: u64, code: u32, inp: u64, in_len: usize, out: u64, out_len: usize) -> SysResult {
     match code {
         abi::BIND => {
-            need(out_len, abi::SOCKADDR_IN)?;
-            probe_write(out, abi::SOCKADDR_IN)?;
+            need(out_len, ep.address_len())?;
+            probe_write(out, ep.address_len())?;
             let a = user_address(inp, in_len)?;
             let bound = ep.bind(&a)?;
-            reply(p, ep, iosb, event, apc, apc_context, out, &bound)
+            reply(p, ep, iosb, event, apc, apc_context, out, bound.bytes())
         }
         abi::CONNECT => {
             let a = user_address(inp, in_len)?;
@@ -277,7 +279,7 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
         abi::ACCEPT => {
             need(out_len, core::mem::size_of::<abi::AcceptReply>())?;
             probe_write(out, core::mem::size_of::<abi::AcceptReply>())?;
-            let irp = request(p, ep, event, apc, apc_context, iosb, out, 24)?;
+            let irp = request(p, ep, event, apc, apc_context, iosb, out, core::mem::size_of::<abi::AcceptReply>())?;
             let o = ep.accept(&irp, Some(p));
             finish(p, ep, &irp, o, (0, 0))
         }
@@ -289,10 +291,10 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             done(p, ep, iosb, event, apc, apc_context, ep.shutdown(how))
         }
         abi::GET_NAME | abi::GET_PEER => {
-            need(out_len, abi::SOCKADDR_IN)?;
-            probe_write(out, abi::SOCKADDR_IN)?;
+            need(out_len, ep.address_len())?;
+            probe_write(out, ep.address_len())?;
             let a = if code == abi::GET_NAME { ep.name()? } else { ep.peer()? };
-            reply(p, ep, iosb, event, apc, apc_context, out, &a)
+            reply(p, ep, iosb, event, apc, apc_context, out, a.bytes())
         }
         abi::GET_OPTION => {
             need(in_len, 4)?;

@@ -12,8 +12,9 @@ mod tcp_scripted;
 mod tcp_throughput;
 mod tcp_two_stacks;
 mod two_stacks;
+mod v6;
 
-use crate::addr::{Ipv4, Mac};
+pub use crate::addr::{IpAddr, Ipv4, Ipv6, Mac, SockAddr};
 use crate::stack::{Driver, Stack, Timing};
 
 pub const OUR_MAC: Mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];

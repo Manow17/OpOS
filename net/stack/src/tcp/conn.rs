@@ -44,6 +44,7 @@ use alloc::vec::Vec;
 
 /// RFC 9293's default send MSS when the peer sends no option (IPv4).
 pub const DEFAULT_MSS: u32 = 536;
+pub const DEFAULT_MSS_V6: u32 = 1220;
 /// The smallest MSS taken from a peer (a smaller one is raised to this).
 pub const MIN_MSS: u32 = 64;
 /// The largest window field.
@@ -462,7 +463,10 @@ impl Conn {
     /// SACK and timestamps. Timestamps are taken only from a listener's
     /// SYN (we never offer them, so no other SYN can agree on them).
     fn syn_options(&mut self, s: &Segment, now: u64) {
-        self.peer_mss = s.opts.mss.map_or(DEFAULT_MSS, u32::from).max(MIN_MSS);
+        // Without the option: 536 over IPv4, 1220 over IPv6 (RFC 9293
+        // 3.7.1, RFC 8200 8.3).
+        let default = if self.remote.addr.is_v6() { DEFAULT_MSS_V6 } else { DEFAULT_MSS };
+        self.peer_mss = s.opts.mss.map_or(default, u32::from).max(MIN_MSS);
         self.mss = self.peer_mss.min(u32::from(self.our_mss)).min(self.path_mss);
         self.wscale = s.opts.wscale.map(|w| (self.our_shift, w.min(MAX_WSCALE)));
         self.sack_ok = s.opts.sack_ok;
@@ -1775,7 +1779,9 @@ impl Conn {
     /// now too big sent again, smaller, with no congestion response.
     /// True if the MSS fell.
     pub fn path_mtu(&mut self, mtu: u32, ctx: &mut Ctx) -> bool {
-        let path = mtu.saturating_sub(40).max(MIN_MSS);
+        // The IP and TCP headers: 40 bytes over IPv4, 60 over IPv6.
+        let headers = if self.remote.addr.is_v6() { 60 } else { 40 };
+        let path = mtu.saturating_sub(headers).max(MIN_MSS);
         if path >= self.path_mss {
             return false;
         }

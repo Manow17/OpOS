@@ -151,7 +151,7 @@ fn pings(dst: Ipv4, n: u16, size: usize, timeout_ms: u64) -> Result<Rtt, String>
         p.send(dst, seq, &data, false).map_err(|e| format!("echo {seq} to {dst}: {e:?}"))?;
         match p.recv(timeout_ms) {
             Some(EchoEvent::Reply { from, seq: s, data: d, ttl }) => {
-                check!(from == dst && s == seq && d == data, "echo {seq} to {dst}: a reply from {from}, sequence {s}, {} bytes (TTL {ttl})", d.len());
+                check!(from == opos_net::IpAddr::V4(dst) && s == seq && d == data, "echo {seq} to {dst}: a reply from {from}, sequence {s}, {} bytes (TTL {ttl})", d.len());
                 rtt.add(us_of(t));
             }
             other => return Err(format!("echo {seq} to {dst}: {other:?}")),
@@ -204,15 +204,15 @@ pub fn net_loopback() -> TestResult {
     // UDP between two sockets.
     let a = UdpSocket::open().map_err(|e| format!("{e:?}"))?;
     let b = UdpSocket::open().map_err(|e| format!("{e:?}"))?;
-    let (_, ap) = a.bind(Ipv4::LOCALHOST, 0).map_err(|e| format!("bind: {e:?}"))?;
-    let (_, bp) = b.bind(Ipv4::UNSPECIFIED, 0).map_err(|e| format!("bind: {e:?}"))?;
+    let ap = a.bind(Ipv4::LOCALHOST, 0).map_err(|e| format!("bind: {e:?}"))?.port;
+    let bp = b.bind(Ipv4::UNSPECIFIED, 0).map_err(|e| format!("bind: {e:?}"))?.port;
     check!(ap >= 49152 && bp >= 49152 && ap != bp, "ephemeral ports {ap} and {bp}");
     let mut rr = Rtt::new();
     for k in 0..500u32 {
         let t = cpu::rdtsc();
         b.send_to(Ipv4::LOCALHOST, ap, &k.to_be_bytes()).map_err(|e| format!("send: {e:?}"))?;
         let d = a.recv(2_000).map_err(|e| format!("request {k}: {e:?}"))?;
-        check!(d.data == k.to_be_bytes() && d.port == bp && d.from == Ipv4::LOCALHOST, "request {k}: {d:?}");
+        check!(d.data == k.to_be_bytes() && d.port == bp && d.from == opos_net::IpAddr::V4(Ipv4::LOCALHOST), "request {k}: {d:?}");
         a.send_to(d.from, d.port, &d.data).map_err(|e| format!("reply: {e:?}"))?;
         let r = b.recv(2_000).map_err(|e| format!("response {k}: {e:?}"))?;
         check!(r.data == k.to_be_bytes() && r.port == ap, "response {k}: {r:?}");
@@ -228,7 +228,7 @@ pub fn net_loopback() -> TestResult {
     // A closed port answers with port unreachable, which the sender hears.
     b.send_to(Ipv4::LOCALHOST, 9, b"anyone?").map_err(|e| format!("send: {e:?}"))?;
     let r = b.recv(2_000);
-    check!(r == Err(Error::ConnectionReset { from: Ipv4::LOCALHOST }), "after a datagram to a closed port: {r:?}");
+    check!(r == Err(Error::ConnectionReset { from: opos_net::IpAddr::V4(Ipv4::LOCALHOST) }), "after a datagram to a closed port: {r:?}");
     Ok(())
 }
 
@@ -303,7 +303,7 @@ pub fn net_udp_echo() -> TestResult {
     let i = peer_side()?;
     leased(i)?;
     let s = UdpSocket::open().map_err(|e| format!("{e:?}"))?;
-    let (_, port) = s.bind(Ipv4::UNSPECIFIED, 0).map_err(|e| format!("bind: {e:?}"))?;
+    let port = s.bind(Ipv4::UNSPECIFIED, 0).map_err(|e| format!("bind: {e:?}"))?.port;
     const N: u32 = 300;
     let sizes = [1472usize, 1473, 4000, 9000, 65_507];
     ask(&format!("serve {}", N + sizes.len() as u32));
@@ -313,7 +313,7 @@ pub fn net_udp_echo() -> TestResult {
         let msg: Vec<u8> = (0..64).map(|j| (k as usize + j) as u8).collect();
         s.send_to(PEER_IP, 7, &msg).map_err(|e| format!("send {k}: {e:?}"))?;
         let d = s.recv(5_000).map_err(|e| format!("echo {k}: {e:?}"))?;
-        check!(d.data == msg && d.from == PEER_IP && d.port == 7 && d.to == GUEST_IP && d.iface == i, "echo {k}: {} bytes from {}:{}", d.data.len(), d.from, d.port);
+        check!(d.data == msg && d.from == opos_net::IpAddr::V4(PEER_IP) && d.port == 7 && d.to == opos_net::IpAddr::V4(GUEST_IP) && d.iface == i, "echo {k}: {} bytes from {}:{}", d.data.len(), d.from, d.port);
         rr.add(us_of(t));
     }
     for &n in &sizes {
@@ -375,7 +375,7 @@ pub fn net_icmp_errors() -> TestResult {
     let r = s.recv(5_000);
     let v = verdict(30_000)?;
     check!(v == "served 1", "serve: the peer says {v:?}");
-    check!(r == Err(Error::ConnectionReset { from: PEER_IP }), "after port unreachable from the peer: {r:?}");
+    check!(r == Err(Error::ConnectionReset { from: opos_net::IpAddr::V4(PEER_IP) }), "after port unreachable from the peer: {r:?}");
     Ok(())
 }
 
@@ -472,7 +472,7 @@ pub fn net_slirp() -> TestResult {
         let msg = format!("datagram {k} through slirp");
         s.send_to(SLIRP_HOST, port, msg.as_bytes()).map_err(|e| format!("send {k}: {e:?}"))?;
         let d = s.recv(5_000).map_err(|e| format!("echo {k} from the host: {e:?}"))?;
-        check!(d.data == msg.as_bytes() && d.from == SLIRP_HOST && d.port == port && d.iface == i, "echo {k}: {d:?}");
+        check!(d.data == msg.as_bytes() && d.from == opos_net::IpAddr::V4(SLIRP_HOST) && d.port == port && d.iface == i, "echo {k}: {d:?}");
         rr.add(us_of(t));
     }
     let big: Vec<u8> = (0..8000u32).map(|j| (j * 11) as u8).collect();

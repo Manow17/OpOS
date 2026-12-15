@@ -32,8 +32,10 @@
 //! every device model in [`MODELS`] runs the same tests.
 //!
 //! The scripts above Ethernet (ARP, IPv4, ICMP, UDP, DHCP) are in
-//! [`scripts`], with the peer's own encoders in [`ip`]; TCP in [`tcp`], DNS (a
-//! server for UDP and TCP, on two addresses) in [`dns`].
+//! [`scripts`], with the peer's own encoders in [`ip`]; IPv6's (neighbour
+//! discovery, autoconfiguration, redirects, path MTU, fragments) in
+//! [`ip6`]; TCP in [`tcp`], DNS (a server for UDP and TCP, on two
+//! addresses) in [`dns`].
 //!
 //! The scripts that expect frames skip any that are not test frames
 //! (EtherType 0x88B5), counting them in [`Peer::foreign`]: the firmware's
@@ -46,6 +48,7 @@
 mod dns;
 pub mod frame;
 pub mod ip;
+pub mod ip6;
 pub mod ipv4;
 mod scripts;
 pub mod tcp;

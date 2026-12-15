@@ -242,7 +242,7 @@ fn opens() {
     let n = ea(NAME, &packet(2, 1, 0, 0)[..15], &mut b);
     status(open_raw(b.as_ptr() as usize, n as u32, &mut h), INVALID_PARAMETER, b"a value of 15 bytes");
     for (p, what) in [
-        (packet(23, 1, 0, 0), &b"family AF_INET6 (piece 8)"[..]),
+        (packet(6, 1, 0, 0), &b"family AF_IPX"[..]),
         (packet(0, 1, 0, 0), b"family AF_UNSPEC"),
         (packet(2, 3, 0, 0), b"type SOCK_RAW"),
         (packet(2, 1, 17, 0), b"TCP with IPPROTO_UDP"),
@@ -299,8 +299,8 @@ fn codes() {
     status(ctl(s, SHUTDOWN, n.as_ptr() as usize, 4, 0, 0), INVALID_PARAMETER, b"SHUTDOWN 7");
     status(ctl(s, SHUTDOWN, n.as_ptr() as usize, 2, 0, 0), INVALID_PARAMETER, b"SHUTDOWN with 2 bytes");
     status(ctl(s, LISTEN, n.as_ptr() as usize, 3, 0, 0), INVALID_PARAMETER, b"LISTEN with 3 bytes");
-    status(ctl(s, ACCEPT, 0, 0, op, 24), INVALID_PARAMETER, b"ACCEPT not listening");
-    status(ctl(s, ACCEPT, 0, 0, op, 23), INVALID_PARAMETER, b"ACCEPT into 23 bytes");
+    status(ctl(s, ACCEPT, 0, 0, op, 40), INVALID_PARAMETER, b"ACCEPT not listening");
+    status(ctl(s, ACCEPT, 0, 0, op, 39), INVALID_PARAMETER, b"ACCEPT into 39 bytes");
     let t = transfer(0, op, 64, 0, 0, 0);
     status(ctl(s, RECV, t.as_ptr() as usize, 39, 0, 0), INVALID_PARAMETER, b"RECV with 39 bytes");
     status(ctl(s, RECV, t.as_ptr() as usize, 41, 0, 0), INVALID_PARAMETER, b"RECV with 41 bytes");
@@ -409,8 +409,8 @@ fn connection() {
     check(unsafe { WaitForSingleObject(pe, 5000) } == 0, b"the poll completes");
     check(piosb[0] == 0 && piosb[1] == 1, b"the poll's status block: success, one entry");
     check(ans[20..24] == EV_ACCEPT.to_le_bytes(), b"the poll reports a connection");
-    let mut reply = [0u8; 24];
-    status(ctl(l, ACCEPT, 0, 0, reply.as_mut_ptr() as usize, 24), SUCCESS, b"ACCEPT");
+    let mut reply = [0u8; 40];
+    status(ctl(l, ACCEPT, 0, 0, reply.as_mut_ptr() as usize, 40), SUCCESS, b"ACCEPT");
     let s = u64::from_le_bytes(reply[0..8].try_into().unwrap_or([0; 8])) as usize;
     check(s != 0 && s % 4 == 0, b"ACCEPT gives a handle");
     check(reply[8] == 2 && reply[12..16] == [127, 0, 0, 1], b"ACCEPT gives the peer");

@@ -16,7 +16,11 @@
 //! * SO_LINGER keeps l_onoff as given (5 reads back as 5); SO_DONTLINGER
 //!   reads !l_onoff and sets l_onoff to its inverse, keeping l_linger;
 //! * SO_RCVBUF and SO_SNDBUF keep any value (65536 at first); SO_ERROR can
-//!   be set.
+//!   be set;
+//! * IPV6_V6ONLY (`sock6.c`) is on at first and may be set only before
+//!   the socket is bound (WSAEINVAL after); on UDP it is read as a
+//!   BOOLEAN (one byte, length 1), on TCP as a BOOL; an AF_INET socket
+//!   keeps it (1 at first, settable at any time) and nothing else.
 
 use super::{abi, done, get, info, put, started, wsa, wsa_of};
 
@@ -24,6 +28,8 @@ const SOL_SOCKET: i32 = 0xFFFF;
 const IPPROTO_IP: i32 = 0;
 const IPPROTO_TCP: i32 = 6;
 const IPPROTO_UDP: i32 = 17;
+const IPPROTO_IPV6: i32 = 41;
+const IPV6_V6ONLY: i32 = 27;
 
 const SO_DEBUG: i32 = 0x1;
 const SO_ACCEPTCONN: i32 = 0x2;
@@ -102,23 +108,26 @@ const OPTIONS: &[Opt] = &[
     o(SOL_SOCKET, SO_PROTOCOL_INFOA, Kind::ProtocolInfo(false), 0, For::Both, false),
     o(SOL_SOCKET, SO_PROTOCOL_INFOW, Kind::ProtocolInfo(true), 0, For::Both, false),
     o(IPPROTO_TCP, TCP_NODELAY, Kind::Boolean, abi::OPT_NODELAY, For::Tcp, true),
+    o(IPPROTO_IPV6, IPV6_V6ONLY, Kind::Bool, abi::OPT_V6ONLY, For::Tcp, true),
+    o(IPPROTO_IPV6, IPV6_V6ONLY, Kind::Boolean, abi::OPT_V6ONLY, For::Udp, true),
 ];
 
 /// The option, or the error for it on a socket of `tcp`'s kind.
 fn find(tcp: bool, level: i32, name: i32, set: bool) -> Result<&'static Opt, i32> {
     match level {
-        SOL_SOCKET | IPPROTO_IP => {}
+        SOL_SOCKET | IPPROTO_IP | IPPROTO_IPV6 => {}
         IPPROTO_TCP if tcp => {}
         IPPROTO_UDP if !tcp => {}
         _ => return Err(wsa::WSAEINVAL),
     }
-    let opt = OPTIONS.iter().find(|x| x.level == level && x.name == name).ok_or(wsa::WSAENOPROTOOPT)?;
-    let ok = match opt.of {
+    let of = |o: &Opt| match o.of {
         For::Both => true,
         For::Tcp => tcp,
         For::Udp => !tcp,
     };
-    if !ok || (set && !opt.settable) {
+    // The entry for the socket's type when the option has one per type.
+    let opt = OPTIONS.iter().find(|x| x.level == level && x.name == name && of(x)).or_else(|| OPTIONS.iter().find(|x| x.level == level && x.name == name)).ok_or(wsa::WSAENOPROTOOPT)?;
+    if !of(opt) || (set && !opt.settable) {
         return Err(wsa::WSAENOPROTOOPT);
     }
     Ok(opt)
@@ -126,7 +135,7 @@ fn find(tcp: bool, level: i32, name: i32, set: bool) -> Result<&'static Opt, i32
 
 /// WSAPROTOCOL_INFOA (372 bytes) or W (628), as Windows's TCP/IP
 /// provider fills it for the socket.
-fn protocol_info(tcp: bool, wide: bool, out: &mut [u8; 628]) -> usize {
+fn protocol_info(tcp: bool, v6: bool, wide: bool, out: &mut [u8; 628]) -> usize {
     let put = |out: &mut [u8; 628], at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
     // XP1_*: TCP is connection-oriented and graceful; UDP connectionless,
     // with broadcast and multipoint.
@@ -136,13 +145,19 @@ fn protocol_info(tcp: bool, wide: bool, out: &mut [u8; 628]) -> usize {
     put(out, 36, if tcp { 1001 } else { 1002 });
     put(out, 40, 1);
     put(out, 72, 2);
-    put(out, 76, 2);
-    put(out, 80, 16);
-    put(out, 84, 16);
+    // iAddressFamily, iMaxSockAddr, iMinSockAddr.
+    put(out, 76, if v6 { 23 } else { 2 });
+    put(out, 80, if v6 { 28 } else { 16 });
+    put(out, 84, if v6 { 28 } else { 16 });
     put(out, 88, if tcp { 1 } else { 2 });
     put(out, 92, if tcp { 6 } else { 17 });
     put(out, 108, if tcp { 0 } else { 65467 });
-    let name: &[u8] = if tcp { b"MSAFD Tcpip [TCP/IP]" } else { b"MSAFD Tcpip [UDP/IP]" };
+    let name: &[u8] = match (tcp, v6) {
+        (true, false) => b"MSAFD Tcpip [TCP/IP]",
+        (false, false) => b"MSAFD Tcpip [UDP/IP]",
+        (true, true) => b"MSAFD Tcpip [TCP/IPv6]",
+        (false, true) => b"MSAFD Tcpip [UDP/IPv6]",
+    };
     for (k, &c) in name.iter().enumerate() {
         if wide {
             out[116 + 2 * k] = c;
@@ -206,7 +221,7 @@ fn get_opt(s: usize, level: i32, name: i32, val: *mut u8, len: *mut i32) -> Resu
         }
         Kind::ProtocolInfo(wide) => {
             let mut b = [0u8; 628];
-            let n = protocol_info(tcp, wide, &mut b);
+            let n = protocol_info(tcp, i.family == abi::AF_INET6, wide, &mut b);
             if (have as usize) < n || have < 0 {
                 return Err(wsa::WSAEFAULT);
             }

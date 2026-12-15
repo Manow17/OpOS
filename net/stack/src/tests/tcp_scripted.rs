@@ -934,7 +934,7 @@ fn ports_are_not_shared() {
     assert!((49152..=65535).contains(&got.port));
     // TCP's ports are not UDP's.
     let u = h.s.udp_open().unwrap();
-    h.s.udp_bind(u, ME, 7).unwrap();
+    h.s.udp_bind(u, SockAddr::v4(ME, 7)).unwrap();
 }
 
 #[test]
@@ -947,7 +947,7 @@ fn icmp_port_unreachable_ends_a_connect() {
     h.s.receive(h.now, &mut h.w, IF, &ip_frame(OUR_MAC, PEER, ME, 1, &err));
     assert_eq!(h.s.tcp_state(id).unwrap(), State::Closed);
     let mut b = [0u8; 1];
-    assert_eq!(h.s.tcp_recv(h.now, &mut h.w, id, &mut b), Err(Error::Unreachable { from: PEER, kind: 3, code: 3 }));
+    assert_eq!(h.s.tcp_recv(h.now, &mut h.w, id, &mut b), Err(Error::Unreachable { from: IpAddr::V4(PEER), kind: 3, code: 3 }));
     // A quote with a sequence number not in flight is ignored.
     let (id2, syn2) = h.connect();
     let quoted = ip(ME, PEER, 6, 1, 0, 64, &tcp(ME, syn2.sport, PEER, 80, syn2.seq.wrapping_add(5), 0, F_SYN, 0, &[], &[]));

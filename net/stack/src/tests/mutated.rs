@@ -27,9 +27,57 @@ impl Rng {
     }
 }
 
+/// Puts the checksum of an Ethernet/IPv6 frame's ICMPv6 message, UDP
+/// datagram or TCP segment right, past whatever extension headers there
+/// are, where the lengths allow it (not in a fragment).
+fn fix6(f: &mut [u8]) {
+    if f.len() < 54 {
+        return;
+    }
+    let p = &mut f[14..];
+    let end = (40 + usize::from(u16::from_be_bytes([p[4], p[5]]))).min(p.len());
+    let (mut next, mut at) = (p[6], 40usize);
+    for _ in 0..10 {
+        match next {
+            0 | 43 | 60 if at + 2 <= end => {
+                next = p[at];
+                at += (usize::from(p[at + 1]) + 1) * 8;
+            }
+            _ => break,
+        }
+    }
+    if at > end {
+        return;
+    }
+    let field = match next {
+        58 => 2,
+        17 => 6,
+        6 => 16,
+        _ => return,
+    };
+    if end - at < field + 2 {
+        return;
+    }
+    let (src, dst): ([u8; 16], [u8; 16]) = (p[8..24].try_into().unwrap(), p[24..40].try_into().unwrap());
+    let t = &mut p[at..end];
+    t[field] = 0;
+    t[field + 1] = 0;
+    let mut ps = Vec::new();
+    ps.extend_from_slice(&src);
+    ps.extend_from_slice(&dst);
+    ps.extend_from_slice(&(t.len() as u32).to_be_bytes());
+    ps.extend_from_slice(&[0, 0, 0, next]);
+    ps.extend_from_slice(t);
+    let c = csum(&ps);
+    t[field..field + 2].copy_from_slice(&c.to_be_bytes());
+}
+
 /// Puts the checksums of an Ethernet/IPv4 frame right where the lengths
 /// allow it.
 fn fix(f: &mut [u8]) {
+    if f.len() >= 14 && f[12..14] == [0x86, 0xDD] {
+        return fix6(f);
+    }
     if f.len() < 34 || f[12..14] != [8, 0] {
         return;
     }
@@ -122,8 +170,16 @@ fn check_limits(s: &Stack) {
     assert!(i.arp.len() <= MAX_ENTRIES);
     assert!(i.arp.held() <= HELD_IN_ALL);
     assert!(s.reassembly().len() <= MAX_DATAGRAMS && s.reassembly().bytes() <= MAX_BYTES);
-    assert!(s.buffered() <= MAX_BYTES + HELD_IN_ALL * 1600 + 4 * 65_536 + (8 << 20), "{} bytes buffered", s.buffered());
+    assert!(s.reassembly6().len() <= MAX_DATAGRAMS && s.reassembly6().bytes() <= MAX_BYTES);
+    assert!(s.buffered() <= 2 * MAX_BYTES + HELD_IN_ALL * 1600 + HELD_IN_ALL * 65_576 + 4 * 65_536 + (8 << 20), "{} bytes buffered", s.buffered());
     assert!(i.addrs.len() <= crate::stack::MAX_ADDRESSES);
+    let v6 = &i.v6;
+    assert!(v6.nd.len() <= MAX_ENTRIES && v6.nd.held() <= HELD_IN_ALL);
+    assert!(v6.addrs.len() <= crate::stack::MAX_ADDRESSES);
+    assert!(v6.routers.len() <= crate::stack::v6::MAX_ROUTERS && v6.prefixes.len() <= crate::stack::v6::MAX_PREFIXES);
+    assert!(v6.rdnss.len() <= crate::ip6::MAX_RDNSS && v6.redirects.len() <= crate::stack::v6::MAX_REDIRECTS);
+    assert!(v6.groups.len() <= crate::stack::v6::MAX_GROUPS);
+    assert!((1280..=1500).contains(&v6.mtu));
 }
 
 /// Feeds `PER_PROTOCOL` mutations of `bases` to `s`, time going on.
@@ -149,7 +205,7 @@ fn feed(s: &mut Stack, w: &mut Wire, seed: u64, bases: &[Vec<u8>], keep: usize, 
 fn sockets(s: &mut Stack) {
     for port in [7u16, 53, 68, 4000] {
         let id = s.udp_open().unwrap();
-        let _ = s.udp_bind(id, Ipv4::UNSPECIFIED, port);
+        let _ = s.udp_bind(id, SockAddr::v4(Ipv4::UNSPECIFIED, port));
     }
 }
 
@@ -167,7 +223,7 @@ fn mutated_arp() {
     let mut k = 0u32;
     feed(&mut s, &mut w, 0xA11CE, &bases, 0, |s, w, t| {
         k += 1;
-        let _ = s.udp_send_to(t, w, id, Ipv4::from_u32(0xC000_0200 + (k % 200)), 9, b"x");
+        let _ = s.udp_send_to(t, w, id, SockAddr::v4(Ipv4::from_u32(0xC000_0200 + (k % 200)), 9), b"x");
     });
 }
 
@@ -286,6 +342,176 @@ fn mutated_dhcp() {
         }
     }
     check_limits(&s);
+}
+
+// ------------------------------------------------------------ IPv6 ----
+
+use super::v6::{icmp6, ip6, udp6, frame6, mcast_mac, solicited, ra, na, ns, opt_ll, opt_prefix, opt_mtu, opt_rdnss};
+use crate::stack::Family;
+
+const ME6: Ipv6 = Ipv6::new([0x2001, 0xdb8, 1, 0, 0, 0, 0, 0xF]);
+const PEER6: Ipv6 = Ipv6::new([0x2001, 0xdb8, 1, 0, 0, 0, 0, 1]);
+const LL_PEER: Ipv6 = Ipv6::new([0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+
+/// A stack with IPv6 on, 2001:db8:1::f/64 ready and IPv6 sockets on
+/// ports 7, 53 and 4000, and a TCP listener on [::]:80.
+fn stack6() -> (Stack, Wire) {
+    let mut s = Stack::new([6; 32], Timing { dad_transmits: 0, ..timing() });
+    let mut w = Wire::default();
+    s.add_ethernet(IF, OUR_MAC, true);
+    s.enable_ipv6(0, &mut w, IF, [5; 32]);
+    s.add_address6(0, IF, ME6, 64).unwrap();
+    s.poll(0, &mut w);
+    for port in [7u16, 53, 4000] {
+        let id = s.udp_open_in(Family::V6 { only: true }).unwrap();
+        s.udp_bind(id, SockAddr::v6(Ipv6::UNSPECIFIED, port)).unwrap();
+    }
+    let l = s.tcp_open_in(Family::V6 { only: false }).unwrap();
+    s.tcp_bind(l, SockAddr::v6(Ipv6::UNSPECIFIED, 80)).unwrap();
+    s.tcp_listen(l, 8).unwrap();
+    w.frames.clear();
+    (s, w)
+}
+
+fn to_me(next: u8, payload: &[u8]) -> Vec<u8> {
+    frame6(OUR_MAC, PEER_MAC, &ip6(PEER6, ME6, next, 64, payload))
+}
+
+#[test]
+fn mutated_icmpv6_and_neighbour_discovery() {
+    let (mut s, mut w) = stack6();
+    let e = s.echo_open().unwrap();
+    let ident = s.echo_ident(e).unwrap();
+    let mut quoted = ip6(ME6, PEER6, 17, 64, &udp6(ME6, 7, PEER6, 9, b"quoted"));
+    quoted.truncate(48);
+    let mut quoted_echo = ip6(ME6, PEER6, 58, 64, &icmp6(ME6, PEER6, 128, 0, &[(ident >> 8) as u8, ident as u8, 0, 1]));
+    quoted_echo.truncate(48);
+    let all = super::v6::a("ff02::1");
+    let ll = s.link_local_of(IF).unwrap();
+    let router_opts = [opt_ll(1, PEER_MAC), opt_mtu(1400), opt_prefix(super::v6::a("2001:db8:7::"), 64, 0xC0, 600, 300), opt_rdnss(600, &[PEER6])].concat();
+    let redirect = {
+        let mut b = vec![0, 0, 0, 0];
+        b.extend_from_slice(&super::v6::a("fe80::9").0);
+        b.extend_from_slice(&super::v6::a("2001:db8:9::9").0);
+        b.extend(opt_ll(2, OTHER_MAC));
+        b.extend_from_slice(&[4, 6, 0, 0, 0, 0, 0, 0]);
+        b.extend_from_slice(&quoted);
+        while b.len() % 8 != 4 {
+            b.push(0);
+        }
+        frame6(OUR_MAC, PEER_MAC, &ip6(LL_PEER, ll, 58, 255, &icmp6(LL_PEER, ll, 137, 0, &b)))
+    };
+    let mld_query = frame6(mcast_mac(all), PEER_MAC, &ip6(LL_PEER, all, 0, 1, &[vec![58, 0, 5, 2, 0, 0, 1, 0], icmp6(LL_PEER, all, 130, 0, &[vec![0x03, 0xE8, 0, 0], vec![0; 16], vec![0, 0, 0, 0]].concat())].concat()));
+    let bases = vec![
+        to_me(58, &icmp6(PEER6, ME6, 128, 0, &[0, 1, 0, 1, 0x61, 0x62])),
+        to_me(58, &icmp6(PEER6, ME6, 129, 0, &[(ident >> 8) as u8, ident as u8, 0, 1, 1, 2, 3])),
+        to_me(58, &icmp6(PEER6, ME6, 1, 4, &[vec![0; 4], quoted.clone()].concat())),
+        to_me(58, &icmp6(PEER6, ME6, 2, 0, &[vec![0, 0, 5, 0], quoted.clone()].concat())),
+        to_me(58, &icmp6(PEER6, ME6, 3, 0, &[vec![0; 4], quoted_echo.clone()].concat())),
+        to_me(58, &icmp6(PEER6, ME6, 4, 1, &[vec![0, 0, 0, 6], quoted.clone()].concat())),
+        ra(1800, 30_000, 1000, &router_opts),
+        na(PEER6, PEER_MAC, ME6, OUR_MAC, PEER6, 0x60, Some(PEER_MAC)),
+        na(LL_PEER, PEER_MAC, all, mcast_mac(all), ME6, 0x20, Some(PEER_MAC)),
+        ns(PEER6, PEER_MAC, solicited(ME6), mcast_mac(solicited(ME6)), ME6, Some(PEER_MAC)),
+        ns(Ipv6::UNSPECIFIED, PEER_MAC, solicited(ME6), mcast_mac(solicited(ME6)), ME6, None),
+        redirect,
+        mld_query,
+    ];
+    let u = s.udp_open_in(Family::V6 { only: true }).unwrap();
+    let mut k = 0u16;
+    feed(&mut s, &mut w, 0x1C36, &bases, 14, |s, w, t| {
+        // Sends to neighbours on and off the link now and then, so
+        // entries are being resolved, held packets wait and redirects are
+        // followed while it runs.
+        k = k.wrapping_add(1);
+        let to = Ipv6::new([0x2001, 0xdb8, 1 + (k % 9), 0, 0, 0, 0, k % 300]);
+        let _ = s.udp_send_to(t, w, u, SockAddr::v6(to, 9), &[0x41; 1400]);
+        let _ = s.echo_send(t, w, e, IpAddr::V6(super::v6::a("2001:db8:9::9")), k, b"x", false);
+        while s.echo_recv(e).is_ok() {}
+        while s.udp_recv(u).is_ok() {}
+        // The address back, if a mutated advertisement claimed it.
+        if s.source_address(IpAddr::V6(PEER6)).is_none() {
+            let _ = s.add_address6(t, IF, ME6, 64);
+        }
+    });
+    let st = &s.stats;
+    assert!(st.icmp6_in > PER_PROTOCOL as u64 / 2 && st.router_adverts_in > 0 && st.redirects_in > 0 && st.solicits_out > 0 && st.adverts_out > 0 && st.mld_reports_out > 0 && st.icmp6_errors_out > 0);
+}
+
+#[test]
+fn mutated_ipv6_extension_headers_udp_and_tcp() {
+    let (mut s, mut w) = stack6();
+    let dgram = udp6(PEER6, 1000, ME6, 7, b"echo me");
+    let hbh = |next: u8, opt: u8| vec![next, 0, opt, 2, 0, 0, 1, 0];
+    let syn = {
+        let mut t = vec![0x13, 0x88, 0, 80, 0, 0, 0, 1, 0, 0, 0, 0, 0x60, 0x02, 0xFF, 0xFF, 0, 0, 0, 0, 2, 4, 5, 0xA0];
+        let mut ps = Vec::new();
+        ps.extend_from_slice(&PEER6.0);
+        ps.extend_from_slice(&ME6.0);
+        ps.extend_from_slice(&(t.len() as u32).to_be_bytes());
+        ps.extend_from_slice(&[0, 0, 0, 6]);
+        ps.extend_from_slice(&t);
+        let c = csum(&ps);
+        t[16..18].copy_from_slice(&c.to_be_bytes());
+        t
+    };
+    let bases = vec![
+        to_me(17, &dgram),
+        to_me(17, &udp6(PEER6, 1000, ME6, 53, &[0x55; 300])),
+        to_me(17, &udp6(PEER6, 1000, ME6, 9999, b"closed")),
+        to_me(0, &[hbh(17, 0x1E), dgram.clone()].concat()),
+        to_me(60, &[hbh(60, 0x9E), hbh(17, 0x01), dgram.clone()].concat()),
+        to_me(43, &[vec![17, 2, 0, 1, 0, 0, 0, 0], ME6.0.to_vec(), dgram.clone()].concat()),
+        to_me(43, &[vec![17, 0, 4, 0, 0, 0, 0, 0], dgram.clone()].concat()),
+        to_me(44, &[vec![17, 0, 0, 0, 0, 0, 0, 9], dgram.clone()].concat()),
+        to_me(60, &[hbh(59, 0xC2), b"nothing after".to_vec()].concat()),
+        to_me(6, &syn),
+        to_me(60, &[hbh(6, 0x1E), syn.clone()].concat()),
+        frame6(mcast_mac(super::v6::a("ff02::1")), PEER_MAC, &ip6(PEER6, super::v6::a("ff02::1"), 17, 64, &udp6(PEER6, 1000, super::v6::a("ff02::1"), 7, b"all"))),
+    ];
+    feed(&mut s, &mut w, 0x6E7, &bases, 14, |s, w, t| {
+        while let Ok(l) = s.tcp_sockets().iter().find(|i| i.state == crate::tcp::State::Listen).map(|i| i.id).ok_or(()) {
+            match s.tcp_accept(l) {
+                Ok((c, _)) => {
+                    let _ = s.tcp_abort(t, w, c);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    check_tcp(&s);
+    let st = &s.stats;
+    assert!(st.tcp.segs_in > PER_PROTOCOL as u64 / 20 && st.ip6_delivered > PER_PROTOCOL as u64 / 20 && st.icmp6_errors_out > 0, "{st:?}");
+    assert!(st.dropped(crate::stack::Drop::Ip6Option) > 0 && st.dropped(crate::stack::Drop::Ip6Problem) + st.dropped(crate::stack::Drop::Ip6Chain) > 0, "{st:?}");
+}
+
+#[test]
+fn mutated_ipv6_fragments() {
+    let (mut s, mut w) = stack6();
+    let whole = udp6(PEER6, 5, ME6, 4000, &[0x33; 3000]);
+    let mut bases = Vec::new();
+    for id in 0..4u32 {
+        for (k, c) in whole.chunks(1232).enumerate() {
+            let more = u16::from((k + 1) * 1232 < whole.len());
+            let mut p = vec![17, 0];
+            p.extend_from_slice(&(((k * 1232 / 8) as u16) << 3 | more).to_be_bytes());
+            p.extend_from_slice(&id.to_be_bytes());
+            p.extend_from_slice(c);
+            bases.push(to_me(44, &p));
+        }
+    }
+    let mut r = Rng(0x6F6);
+    let n = bases.len();
+    feed(&mut s, &mut w, 0xF6A6, &bases, 14, |s, w, t| {
+        // Whole datagrams now and then, with identifications that change.
+        let id = 100 + r.below(500) as u32;
+        for b in &bases[..n / 4] {
+            let mut f = b.clone();
+            f[14 + 44..14 + 48].copy_from_slice(&id.to_be_bytes());
+            s.receive(t, w, IF, &f);
+        }
+    });
+    assert!(s.stats.reassembled6 > 0);
 }
 
 /// TCP's limits: sockets, buffers, out-of-order ranges, half-open

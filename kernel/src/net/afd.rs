@@ -52,7 +52,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use opos_net::stack::{Error, Share, SocketId, Stack};
 use opos_net::tcp::State as Tcp;
-use opos_net::{IpAddr, Ipv4, SockAddr};
+use opos_net::stack::Family;
+use opos_net::{IpAddr, Ipv4, Ipv6, SockAddr};
 use opos_winabi::afd::{self as abi, status as st};
 
 /// TCP or UDP.
@@ -95,6 +96,9 @@ struct Opts {
     nonblocking: bool,
     /// SO_ERROR (a Winsock error number).
     error: i32,
+    /// IPV6_V6ONLY of an AF_INET socket: kept, and nothing else
+    /// (measured; an AF_INET6 socket's is the stack's).
+    v6only: bool,
 }
 
 /// SO_RCVBUF and SO_SNDBUF by default (measured: 65,536 each).
@@ -122,6 +126,7 @@ impl Default for Opts {
             dontroute: false,
             nonblocking: false,
             error: 0,
+            v6only: true,
         }
     }
 }
@@ -209,6 +214,8 @@ struct Inner {
 pub struct Endpoint {
     pub io: FileIo,
     pub proto: Proto,
+    /// AF_INET or AF_INET6.
+    pub family: i32,
     inner: Mutex<Inner>,
     flags: SpinLock<Flags>,
     me: Weak<Endpoint>,
@@ -221,9 +228,9 @@ pub enum Outcome {
     /// Done, with this status and information.
     Done(NtStatus, u64),
     /// A receive's data (and, for UDP, the sender's address).
-    Data { status: NtStatus, data: Vec<u8>, from: Option<[u8; 16]> },
+    Data { status: NtStatus, data: Vec<u8>, from: Option<WireAddr> },
     /// A connection accepted: the new endpoint and its peer.
-    Accepted(Arc<Endpoint>, [u8; 16]),
+    Accepted(Arc<Endpoint>, WireAddr),
     /// A poll: each entry's events and how many had some.
     Polled(Vec<u32>, u32),
     /// Queued: the request completes later.
@@ -232,27 +239,73 @@ pub enum Outcome {
 
 // --------------------------------------------------------- addresses ----
 
-/// SOCKADDR_IN for `a` (IPv4 only until piece 8).
-pub fn sockaddr(a: SockAddr) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[0..2].copy_from_slice(&(abi::AF_INET as u16).to_le_bytes());
+/// An address as a program sees it: SOCKADDR_IN or SOCKADDR_IN6.
+#[derive(Clone, Copy, Debug)]
+pub struct WireAddr {
+    b: [u8; abi::SOCKADDR_IN6],
+    len: usize,
+}
+
+impl WireAddr {
+    pub fn bytes(&self) -> &[u8] {
+        &self.b[..self.len]
+    }
+}
+
+/// ACCEPT's answer: the handle and the peer's address.
+pub fn accept_reply(handle: u64, peer: &WireAddr) -> [u8; core::mem::size_of::<abi::AcceptReply>()] {
+    let mut r = [0u8; core::mem::size_of::<abi::AcceptReply>()];
+    r[..8].copy_from_slice(&handle.to_le_bytes());
+    r[8..8 + peer.len].copy_from_slice(peer.bytes());
+    r
+}
+
+/// `a` for a socket of `family` (AF_INET or AF_INET6): SOCKADDR_IN, or
+/// SOCKADDR_IN6 with an IPv4 address mapped and a link-local address's
+/// interface as its scope id (`scope`).
+pub fn sockaddr(a: SockAddr, family: i32, scope: u32) -> WireAddr {
+    let mut b = [0u8; abi::SOCKADDR_IN6];
+    b[0..2].copy_from_slice(&(family as u16).to_le_bytes());
     b[2..4].copy_from_slice(&a.port.to_be_bytes());
+    if family == abi::AF_INET6 {
+        let v6 = match a.addr {
+            IpAddr::V4(v) => Ipv6::v4_mapped(v),
+            IpAddr::V6(v) => v,
+        };
+        b[8..24].copy_from_slice(&v6.0);
+        if v6.is_link_local() {
+            b[24..28].copy_from_slice(&scope.to_le_bytes());
+        }
+        return WireAddr { b, len: abi::SOCKADDR_IN6 };
+    }
     if let IpAddr::V4(v) = a.addr {
         b[4..8].copy_from_slice(&v.0);
     }
-    b
+    WireAddr { b, len: abi::SOCKADDR_IN }
 }
 
-/// The address in a SOCKADDR buffer: at least 16 bytes, family AF_INET.
-/// AF_UNSPEC (0) gives None.
-pub fn parse_sockaddr(b: &[u8]) -> Result<Option<SockAddr>, NtStatus> {
-    if b.len() < abi::SOCKADDR_IN || b.len() > abi::MAX_ADDRESS {
+/// The address in a SOCKADDR buffer given to a socket of `family`: at
+/// least its address length, of its family (another family:
+/// STATUS_INVALID_ADDRESS, Winsock's WSAEAFNOSUPPORT). AF_UNSPEC (0)
+/// gives None. An IPv4-mapped IPv6 address is the IPv4 address (a
+/// dual-stack socket's).
+pub fn parse_sockaddr(b: &[u8], family: i32) -> Result<Option<SockAddr>, NtStatus> {
+    if b.len() > abi::MAX_ADDRESS {
         return Err(st::INVALID_PARAMETER);
     }
-    match u16::from_le_bytes([b[0], b[1]]) {
+    if b.len() < abi::address_len(family) {
+        return Err(st::BUFFER_TOO_SMALL);
+    }
+    let port = u16::from_be_bytes([b[2], b[3]]);
+    match i32::from(u16::from_le_bytes([b[0], b[1]])) {
         0 => Ok(None),
-        2 => Ok(Some(SockAddr::v4(Ipv4([b[4], b[5], b[6], b[7]]), u16::from_be_bytes([b[2], b[3]])))),
-        _ => Err(st::INVALID_ADDRESS),
+        f if f != family => Err(st::INVALID_ADDRESS),
+        abi::AF_INET => Ok(Some(SockAddr::v4(Ipv4([b[4], b[5], b[6], b[7]]), port))),
+        _ => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&b[8..24]);
+            Ok(Some(SockAddr { addr: IpAddr::V6(Ipv6(a)).unmapped(), port }))
+        }
     }
 }
 
@@ -471,23 +524,26 @@ fn stack_buffer(v: i32) -> usize {
 /// extended attribute), charged to `owner`.
 pub fn open(packet: abi::OpenPacket, synchronous: bool, owner: Option<&Arc<Process>>) -> Result<Arc<Endpoint>, NtStatus> {
     let proto = match (packet.family, packet.kind, packet.protocol) {
-        (abi::AF_INET, abi::SOCK_STREAM, 0 | abi::IPPROTO_TCP) => Proto::Tcp,
-        (abi::AF_INET, abi::SOCK_DGRAM, 0 | abi::IPPROTO_UDP) => Proto::Udp,
+        (abi::AF_INET | abi::AF_INET6, abi::SOCK_STREAM, 0 | abi::IPPROTO_TCP) => Proto::Tcp,
+        (abi::AF_INET | abi::AF_INET6, abi::SOCK_DGRAM, 0 | abi::IPPROTO_UDP) => Proto::Udp,
         _ => return Err(st::INVALID_PARAMETER),
     };
     if packet.flags != 0 {
         return Err(st::INVALID_PARAMETER);
     }
+    // IPV6_V6ONLY is on by default, as on Windows.
+    let family = if packet.family == abi::AF_INET6 { Family::V6 { only: true } } else { Family::V4 };
     let sock = with(|s, _, _| match proto {
-        Proto::Tcp => s.tcp_open(),
-        Proto::Udp => s.udp_open(),
+        Proto::Tcp => s.tcp_open_in(family),
+        Proto::Udp => s.udp_open_in(family),
     })?
     .map_err(|e| status_of(e, false))?;
-    Endpoint::make(proto, sock, Opts::default(), Phase::Open, synchronous, owner.map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default())
+    Endpoint::make(proto, packet.family, sock, Opts::default(), Phase::Open, synchronous, owner.map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default())
 }
 
 impl Endpoint {
-    fn make(proto: Proto, sock: SocketId, opts: Opts, phase: Phase, synchronous: bool, owner: Weak<AddressSpace>) -> Result<Arc<Endpoint>, NtStatus> {
+    #[allow(clippy::too_many_arguments)]
+    fn make(proto: Proto, family: i32, sock: SocketId, opts: Opts, phase: Phase, synchronous: bool, owner: Weak<AddressSpace>) -> Result<Arc<Endpoint>, NtStatus> {
         let pages = buffer_pages(&opts);
         if let Err(e) = charge(&owner, pages) {
             let _ = with(|s, d, now| match proto {
@@ -503,6 +559,7 @@ impl Endpoint {
         let ep = Arc::new_cyclic(|me| Endpoint {
             io: FileIo::new(synchronous),
             proto,
+            family,
             inner: Mutex::new(Inner {
                 sock: Some(sock),
                 phase,
@@ -571,14 +628,34 @@ impl Endpoint {
             Proto::Tcp => (abi::SOCK_STREAM, abi::IPPROTO_TCP),
             Proto::Udp => (abi::SOCK_DGRAM, abi::IPPROTO_UDP),
         };
-        abi::Info { family: abi::AF_INET, kind, protocol, state }
+        abi::Info { family: self.family, kind, protocol, state }
+    }
+
+    /// The length of the socket's addresses (SOCKADDR_IN's or
+    /// SOCKADDR_IN6's).
+    pub fn address_len(&self) -> usize {
+        abi::address_len(self.family)
+    }
+
+    /// `a` as the program sees it.
+    fn wire(&self, a: SockAddr) -> Result<WireAddr, NtStatus> {
+        let scope = match a.addr {
+            IpAddr::V6(v) if v.is_link_local() => with(|s, _, _| s.scope_of(v)).unwrap_or(0),
+            _ => 0,
+        };
+        Ok(sockaddr(a, self.family, scope))
+    }
+
+    /// A SOCKADDR the program gave.
+    fn parse(&self, b: &[u8]) -> Result<Option<SockAddr>, NtStatus> {
+        parse_sockaddr(b, self.family)
     }
 
     // ---------------------------------------------------------- bind ----
 
-    /// BIND: the address bound (SOCKADDR_IN).
-    pub fn bind(&self, addr: &[u8]) -> Result<[u8; 16], NtStatus> {
-        let a = parse_sockaddr(addr)?.ok_or(st::INVALID_ADDRESS)?;
+    /// BIND: the address bound.
+    pub fn bind(&self, addr: &[u8]) -> Result<WireAddr, NtStatus> {
+        let a = self.parse(addr)?.ok_or(st::INVALID_ADDRESS)?;
         let mut i = self.inner.lock();
         if i.phase != Phase::Open {
             return Err(st::INVALID_PARAMETER);
@@ -590,17 +667,15 @@ impl Endpoint {
             s.set_share(id, share)?;
             match proto {
                 Proto::Tcp => s.tcp_bind(id, a),
-                Proto::Udp => {
-                    let IpAddr::V4(v) = a.addr else { return Err(Error::AddrNotAvailable) };
-                    s.udp_bind(id, v, a.port).map(|(ip, p)| SockAddr::v4(ip, p))
-                }
+                Proto::Udp => s.udp_bind(id, a),
             }
         })?
         .map_err(|e| status_of(e, false))?;
         i.phase = Phase::Bound;
         i.bound = Some(bound);
         self.sync(&i);
-        Ok(sockaddr(bound))
+        drop(i);
+        self.wire(bound)
     }
 
     // -------------------------------------------------------- listen ----
@@ -628,20 +703,19 @@ impl Endpoint {
 
     /// CONNECT to the SOCKADDR in `addr`.
     pub fn connect(&self, irp: &Arc<Irp>, addr: &[u8]) -> Result<Outcome, NtStatus> {
-        let to = parse_sockaddr(addr)?;
+        let to = self.parse(addr)?;
         let mut i = self.state();
         let id = Self::sock(&i)?;
         if self.proto == Proto::Udp {
             let r = with(|s, _, _| match to {
                 None => s.udp_disconnect(id),
-                Some(SockAddr { addr: IpAddr::V4(v), port }) => {
-                    if v.is_unspecified() || port == 0 {
+                Some(to) => {
+                    if to.addr.is_unspecified() || to.port == 0 {
                         Err(Error::AddrNotAvailable)
                     } else {
-                        s.udp_connect(id, v, port)
+                        s.udp_connect(id, to)
                     }
                 }
-                Some(_) => Err(Error::AddrNotAvailable),
             })?;
             r.map_err(|e| status_of(e, false))?;
             if i.phase == Phase::Open {
@@ -657,10 +731,8 @@ impl Endpoint {
             Phase::Connecting => return Err(st::CONNECTION_IN_USE),
             Phase::Open | Phase::Bound | Phase::Failed => {}
         }
-        if let IpAddr::V4(v) = to.addr {
-            if v.is_unspecified() || to.port == 0 {
-                return Err(st::INVALID_ADDRESS_COMPONENT);
-            }
+        if to.addr.is_unspecified() || to.port == 0 {
+            return Err(st::INVALID_ADDRESS_COMPONENT);
         }
         // A socket whose connect failed tries again with a new connection
         // (measured: the second connect is under way, WSAEWOULDBLOCK).
@@ -697,8 +769,9 @@ impl Endpoint {
         let share = Share { reuse: i.opts.reuse, exclusive: i.opts.exclusive };
         let bound = i.bound;
         let id = with(|s, d, now| {
+            let family = s.family(old)?;
             let _ = s.tcp_close(now, d, old);
-            let id = s.tcp_open()?;
+            let id = s.tcp_open_in(family)?;
             let _ = s.set_share(id, share);
             if let Some(b) = bound {
                 if let Err(e) = s.tcp_bind(id, b) {
@@ -730,7 +803,7 @@ impl Endpoint {
             if let Some((child, from)) = self.next_connection(&mut i)? {
                 let ep = self.child(&i, child, owner.map(|p| Arc::downgrade(&p.aspace)).unwrap_or_default())?;
                 self.sync(&i);
-                return Ok(Outcome::Accepted(ep, sockaddr(from)));
+                return Ok(Outcome::Accepted(ep, self.wire(from)?));
             }
         }
         if i.opts.nonblocking {
@@ -758,7 +831,7 @@ impl Endpoint {
     fn child(&self, i: &Inner, sock: SocketId, owner: Weak<AddressSpace>) -> Result<Arc<Endpoint>, NtStatus> {
         let mut o = i.opts;
         o.error = 0;
-        let ep = Endpoint::make(Proto::Tcp, sock, o, Phase::Connected, false, owner)?;
+        let ep = Endpoint::make(Proto::Tcp, self.family, sock, o, Phase::Connected, false, owner)?;
         let _ = with(|s, _, now| {
             let _ = s.tcp_set_nodelay(sock, o.nodelay);
             let _ = s.tcp_set_keepalive(now, sock, o.keepalive);
@@ -875,7 +948,7 @@ impl Endpoint {
         let r = with(|s, _, _| if flags & abi::MSG_PEEK != 0 { s.udp_peek(id) } else { s.udp_recv(id) })?;
         match r {
             Ok(dg) => {
-                let from = sockaddr(SockAddr::v4(dg.from, dg.port));
+                let from = self.wire(SockAddr { addr: dg.from, port: dg.port })?;
                 let mut data = dg.data;
                 let status = if data.len() > len { st::BUFFER_OVERFLOW } else { st::SUCCESS };
                 data.truncate(len);
@@ -885,7 +958,7 @@ impl Endpoint {
             // The address of the host that sent the error (measured: the
             // address is filled in).
             Err(e @ (Error::ConnectionReset { from } | Error::Unreachable { from, .. })) => {
-                Ok(Some(Outcome::Data { status: status_of(e, false), data: Vec::new(), from: Some(sockaddr(SockAddr::v4(from, 0))) }))
+                Ok(Some(Outcome::Data { status: status_of(e, false), data: Vec::new(), from: Some(self.wire(SockAddr { addr: from, port: 0 })?) }))
             }
             Err(e) => Err(status_of(e, false)),
         }
@@ -908,20 +981,16 @@ impl Endpoint {
             if i.shut_send {
                 return Err(st::PIPE_DISCONNECTED);
             }
-            let dst = match to.map(parse_sockaddr).transpose()?.flatten() {
-                Some(SockAddr { addr: IpAddr::V4(v), port }) => Some((v, port)),
-                Some(_) => return Err(st::INVALID_ADDRESS_COMPONENT),
-                None => None,
-            };
+            let dst = to.map(|t| self.parse(t)).transpose()?.flatten();
             let n = with(|s, d, now| {
-                let (v, port) = match dst {
+                let to = match dst {
                     Some(t) => t,
                     None => s.udp_remote(id)?.ok_or(Error::NotConnected)?,
                 };
-                if v.is_unspecified() {
+                if to.addr.is_unspecified() {
                     return Err(Error::AddrNotAvailable);
                 }
-                s.udp_send_to(now, d, id, v, port, &data)
+                s.udp_send_to(now, d, id, to, &data)
             })?
             .map_err(|e| status_of(e, false))?;
             if i.phase == Phase::Open {
@@ -1048,7 +1117,7 @@ impl Endpoint {
     // --------------------------------------------------------- names ----
 
     /// GET_NAME: the socket's own address.
-    pub fn name(&self) -> Result<[u8; 16], NtStatus> {
+    pub fn name(&self) -> Result<WireAddr, NtStatus> {
         let i = self.inner.lock();
         if i.phase == Phase::Open {
             return Err(st::INVALID_PARAMETER);
@@ -1056,21 +1125,23 @@ impl Endpoint {
         let id = Self::sock(&i)?;
         let a = match self.proto {
             Proto::Tcp => with(|s, _, _| s.tcp_info(id).ok().and_then(|t| t.local))?.or(i.bound),
-            Proto::Udp => with(|s, _, _| s.udp_local(id).ok().flatten())?.map(|(a, p)| SockAddr::v4(a, p)),
+            Proto::Udp => with(|s, _, _| s.udp_local(id).ok().flatten())?,
         };
-        a.map(sockaddr).ok_or(st::INVALID_PARAMETER)
+        drop(i);
+        self.wire(a.ok_or(st::INVALID_PARAMETER)?)
     }
 
     /// GET_PEER: the peer's address.
-    pub fn peer(&self) -> Result<[u8; 16], NtStatus> {
+    pub fn peer(&self) -> Result<WireAddr, NtStatus> {
         let i = self.state();
         let id = Self::sock(&i)?;
         let a = match self.proto {
             Proto::Tcp if i.phase == Phase::Connected => with(|s, _, _| s.tcp_info(id).ok().and_then(|t| t.remote))?,
             Proto::Tcp => None,
-            Proto::Udp => with(|s, _, _| s.udp_remote(id).ok().flatten())?.map(|(a, p)| SockAddr::v4(a, p)),
+            Proto::Udp => with(|s, _, _| s.udp_remote(id).ok().flatten())?,
         };
-        a.map(sockaddr).ok_or(st::INVALID_CONNECTION)
+        drop(i);
+        self.wire(a.ok_or(st::INVALID_CONNECTION)?)
     }
 
     // ------------------------------------------------------- options ----
@@ -1097,6 +1168,14 @@ impl Endpoint {
             abi::OPT_DONTROUTE => b(o.dontroute),
             abi::OPT_NONBLOCKING => b(o.nonblocking),
             abi::OPT_ACCEPTCONN => b(i.phase == Phase::Listening),
+            abi::OPT_V6ONLY => {
+                let id = Self::sock(&i)?;
+                match with(|s, _, _| s.family(id))? {
+                    Ok(Family::V6 { only }) => b(only),
+                    Ok(Family::V4) => b(o.v6only),
+                    Err(e) => return Err(status_of(e, false)),
+                }
+            }
             abi::OPT_ATMARK => match self.proto {
                 Proto::Tcp => 1,
                 Proto::Udp => return Err(st::INVALID_PARAMETER),
@@ -1171,6 +1250,8 @@ impl Endpoint {
             abi::OPT_DEBUG => i.opts.debug = on,
             abi::OPT_DONTROUTE => i.opts.dontroute = on,
             abi::OPT_NONBLOCKING => i.opts.nonblocking = on,
+            abi::OPT_V6ONLY if self.family != abi::AF_INET6 => i.opts.v6only = on,
+            abi::OPT_V6ONLY => with(|s, _, _| s.set_v6only(id, on))?.map_err(|e| status_of(e, false))?,
             _ => return Err(st::INVALID_PARAMETER),
         }
         Ok(())
@@ -1306,10 +1387,15 @@ impl Endpoint {
                 // connection is closed with the endpoint.
                 None => 0,
             };
-            let mut reply = [0u8; 24];
-            reply[..8].copy_from_slice(&handle.to_le_bytes());
-            reply[8..].copy_from_slice(&sockaddr(next.1));
-            irp.complete(st::SUCCESS, &reply, 24);
+            let peer = match self.wire(next.1) {
+                Ok(a) => a,
+                Err(e) => {
+                    irp.complete(e, &[], 0);
+                    continue;
+                }
+            };
+            let reply = accept_reply(handle, &peer);
+            irp.complete(st::SUCCESS, &reply, reply.len() as u64);
         }
     }
 
@@ -1392,7 +1478,7 @@ impl Endpoint {
                         Ok(Some(Outcome::Data { status, data, from })) => {
                             let r = i.recvs.pop_front().unwrap_or_else(|| unreachable!());
                             if let (Some(from), Some(p)) = (from, r.irp.process()) {
-                                write_address(&p, r.addr, r.addr_len, &from);
+                                write_address(&p, r.addr, r.addr_len, from.bytes());
                             }
                             r.irp.complete(status, &data, data.len() as u64);
                         }
@@ -1427,12 +1513,12 @@ impl Endpoint {
 }
 
 /// Writes a pending receive's sender into its process.
-fn write_address(p: &Arc<Process>, addr: u64, addr_len: u64, from: &[u8; 16]) {
+fn write_address(p: &Arc<Process>, addr: u64, addr_len: u64, from: &[u8]) {
     if addr != 0 {
         let _ = p.aspace.write_bytes(addr, from);
     }
     if addr_len != 0 {
-        let _ = p.aspace.write_bytes(addr_len, &16i32.to_le_bytes());
+        let _ = p.aspace.write_bytes(addr_len, &(from.len() as i32).to_le_bytes());
     }
 }
 

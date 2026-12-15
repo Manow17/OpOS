@@ -24,6 +24,12 @@ pub enum Kind {
     /// The TCP socket in this slot (its connection's timers, or a close
     /// to carry out).
     Tcp(u32),
+    /// IPv6: the neighbour cache of the interface with this index; its
+    /// addresses (duplicate address detection, lifetimes), routers,
+    /// router solicitations and MLD reports; reassembly timeouts.
+    Nd(u32),
+    Addr6(u32),
+    Reassembly6,
 }
 
 #[derive(Default)]
