@@ -42,8 +42,8 @@ pub enum Repository {
 impl Repository {
     pub fn parse(s: &str) -> Result<Repository, String> {
         let s = s.trim();
-        if s.len() >= 5 && s[..5].eq_ignore_ascii_case("file:") {
-            let mut p = &s[5..];
+        // `get`: the text may start with characters of several bytes.
+        if let Some(mut p) = s.get(..5).filter(|h| h.eq_ignore_ascii_case("file:")).and(s.get(5..)) {
             if let Some(r) = p.strip_prefix("///") {
                 p = r;
             }

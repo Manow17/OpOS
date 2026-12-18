@@ -30,6 +30,9 @@ commands:
   ctest            only the Windows C program comparison (built, run on Windows and in OpOS)
   ktest            only the kernel self-tests in QEMU
   nettest          only the network step in QEMU (the network peer and slirp)
+  fuzz [SECS] [SEED]  the fuzzing campaign over the packet and message
+                   parsers (net/fuzz): SECS a target (default 600), from SEED
+                   (hex; default the clock); failing inputs go to build/fuzz
   installtest      only the install, power cut and recovery step in QEMU
                    (with Settings' static address kept across a reboot)
   guitest          only the desktop's screenshot and frame-time tests in QEMU,
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
         "nettest" => nettest(),
         "guitest" => guitest(),
         "installtest" => installtest(),
+        "fuzz" => fuzz(rest),
         "run" => run(rest),
         "store-key" => store::key_command(rest),
         "store-pack" => store::pack_command(rest),
@@ -257,6 +261,15 @@ fn ctest() -> Result<(), String> {
     ctests::run(&q, &iso, &out_dir(), &runner, TEST_MEMORY_MB, TEST_CPUS).map(|_| ())
 }
 
+/// `cargo xtask fuzz [SECS] [SEED]`: a long campaign (net/fuzz).
+fn fuzz(args: &[String]) -> Result<(), String> {
+    let secs = args.first().map_or("600".to_string(), |s| s.clone());
+    let seed = args.get(1).cloned().unwrap_or_else(|| format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)));
+    step(&format!("Fuzzing campaign: {secs} s a target, seed {seed}"));
+    let status = cargo().args(["run", "--quiet", "--release", "--package", "opos-fuzz", "--", "--secs", &secs, "--seed", &seed]).status().map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err("the fuzzing campaign found a failure (the input is in build/fuzz)".into()) }
+}
+
 fn test() -> Result<(), String> {
     step("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer, the network peer's framing and encoders, the UDP echo service)");
     let status = cargo().args(["test", "--quiet", "--package", "xtask"]).status().map_err(|e| e.to_string())?;
@@ -327,6 +340,15 @@ fn test() -> Result<(), String> {
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-inflate", "--package", "opos-pkg"]).status().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err("package tests failed".into());
+    }
+    step("Fuzzing on the host, a short fixed-seed campaign (Ethernet, ARP, IPv4 and fragments, ICMP, UDP, TCP, IPv6 and its extension headers, ICMPv6 and NDP, DHCP, DNS, HTTP, ZIP, inflate: no panic, hang or memory beyond the limits)");
+    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-fuzz"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("fuzzer tests failed".into());
+    }
+    let status = cargo().args(["run", "--quiet", "--release", "--package", "opos-fuzz", "--", "--secs", "2"]).status().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("the fuzzing campaign found a failure (the input is in build/fuzz)".into());
     }
     step("DNS tests on the host (names, compression, every truncation, mutated messages, pointer loops; the resolver against scripted servers on simulated time; the cache, the hosts file, RFC 6724's order)");
     let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-dns"]).status().map_err(|e| e.to_string())?;

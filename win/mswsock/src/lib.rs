@@ -22,10 +22,13 @@
 //! * TransmitFile sends the head, the file (from the OVERLAPPED's offset,
 //!   all of it or the bytes asked for) and the tail as one send, always
 //!   reported pending when it has an OVERLAPPED; with TF_DISCONNECT it
-//!   ends as DisconnectEx does;
+//!   sends all of it (even on a non-blocking socket), then ends as
+//!   DisconnectEx does;
 //! * WSARecvMsg (datagrams only: a stream socket or no message is
 //!   WSAEFAULT) reports a datagram cut short as WSAEMSGSIZE with MSG_TRUNC
-//!   in the message's flags and the control buffer's length 0; WSARecvEx
+//!   in the message's flags (overlapped: pending, MSG_TRUNC set when the
+//!   datagram was there at once; one that comes later needs the kernel to
+//!   write the flags) and the control buffer's length 0; WSARecvEx
 //!   returns the bytes of a datagram cut short with MSG_PARTIAL.
 //!
 //! The functions ws2_32's WSAIoctl hands out are exports without names
@@ -56,6 +59,8 @@ unsafe extern "system" {
     fn GetProcessHeap() -> usize;
     fn HeapAlloc(h: usize, flags: u32, size: usize) -> *mut u8;
     fn HeapFree(h: usize, flags: u32, p: *mut u8) -> i32;
+    fn SetEvent(h: usize) -> i32;
+    fn CreateThread(sa: usize, stack: usize, start: usize, arg: usize, flags: u32, id: *mut u32) -> usize;
 }
 
 #[link(name = "ws2_32", kind = "raw-dylib")]
@@ -418,20 +423,18 @@ pub unsafe extern "system" fn TransmitFile(s: usize, file: usize, len: u32, _per
         let count = count.max(1);
         let disconnecting = flags & (abi::TF_DISCONNECT | abi::TF_REUSE_SOCKET) != 0;
         let mut t = [0u8; 40];
-        t[0..4].copy_from_slice(&(abi::XFER_VECTOR | if ov.is_null() || disconnecting { 0 } else { abi::XFER_OVERLAPPED }).to_le_bytes());
+        // Overlapped (all of it, even on a non-blocking socket) with an
+        // OVERLAPPED, or before the end.
+        t[0..4].copy_from_slice(&(abi::XFER_VECTOR | if ov.is_null() && !disconnecting { 0 } else { abi::XFER_OVERLAPPED }).to_le_bytes());
         t[8..16].copy_from_slice(&(v.as_ptr() as u64).to_le_bytes());
         t[16..24].copy_from_slice(&(count as u64).to_le_bytes());
         // The kernel copies what it sends in the call: the file's buffer
         // can go once it returns.
         let r = if disconnecting {
-            // The data first (waited for), then the end, which the
-            // caller's request waits for.
-            // SAFETY: our request.
-            let sent = if v[0].len > 0 { unsafe { issue(s, abi::SEND, &t, core::ptr::null_mut()) } } else { Ok(Some(0)) };
-            sent.and_then(|sent| {
-                // SAFETY: the caller's OVERLAPPED.
-                unsafe { disconnect(s, ov, flags, sent.unwrap_or(0)) }
-            })
+            // The data first, then the end, which the caller's request
+            // waits for.
+            // SAFETY: our request; the caller's OVERLAPPED.
+            unsafe { send_then_disconnect(s, &t, v[0].len > 0, ov, flags) }
         } else {
             // SAFETY: our request; the caller's OVERLAPPED.
             unsafe { issue(s, abi::SEND, &t, ov) }
@@ -448,6 +451,130 @@ pub unsafe extern "system" fn TransmitFile(s: usize, file: usize, len: u32, _per
             _ => Err(wsa::WSA_IO_PENDING),
         }
     })())
+}
+
+/// TransmitFile's data sent before its end: the send's status block and
+/// event, kept until the send is done.
+struct Ending {
+    iosb: [u64; 2],
+    event: usize,
+    s: usize,
+    ov: *mut Overlapped,
+    flags: u32,
+}
+
+/// Ends the caller's TransmitFile request, as the kernel would, with a
+/// status it failed with (no port packet: a socket bound to a port gets
+/// none for such a failure).
+///
+/// # Safety
+/// `ov` is the caller's OVERLAPPED.
+unsafe fn fail_request(ov: *mut Overlapped, status: i32) {
+    // SAFETY: as the caller says.
+    unsafe {
+        core::ptr::write_volatile(&mut (*ov).internal_high, 0);
+        core::ptr::write_volatile(&mut (*ov).internal, status as u32 as u64);
+        let e = (*ov).event & !1;
+        if e != 0 {
+            SetEvent(e);
+        }
+    }
+}
+
+/// The DISCONNECT after the data, with the caller's OVERLAPPED, on a
+/// thread of its own when the data's send was left pending.
+unsafe extern "system" fn finish_ending(p: usize) -> u32 {
+    // SAFETY: the Ending send_then_disconnect left for this thread.
+    let e = unsafe { &mut *(p as *mut Ending) };
+    // SAFETY: our event; the status block is written before it is set.
+    let (status, sent) = unsafe {
+        WaitForSingleObject(e.event, u32::MAX);
+        (core::ptr::read_volatile(&e.iosb[0]) as u32 as i32, core::ptr::read_volatile(&e.iosb[1]))
+    };
+    // SAFETY: the caller's OVERLAPPED.
+    unsafe {
+        if status < 0 {
+            fail_request(e.ov, status);
+        } else if disconnect(e.s, e.ov, e.flags, sent).is_err() {
+            fail_request(e.ov, st::INVALID_CONNECTION);
+        }
+        CloseHandle(e.event);
+        HeapFree(GetProcessHeap(), 0, p as *mut u8);
+    }
+    0
+}
+
+/// TransmitFile with TF_DISCONNECT or TF_REUSE_SOCKET: sends all of the
+/// data (`t`, overlapped: on a non-blocking socket too), then the end.
+/// Without an OVERLAPPED both are waited for; with one, the end is the
+/// caller's request, issued at once when the data was taken at once, else
+/// once it has been (the call returns meanwhile).
+///
+/// # Safety
+/// `t` is a SEND's transfer of the caller's buffers; `ov` NULL or the
+/// caller's OVERLAPPED.
+unsafe fn send_then_disconnect(s: usize, t: &[u8; 40], any: bool, ov: *mut Overlapped, flags: u32) -> Result<Option<u64>, i32> {
+    if !any {
+        // SAFETY: as the caller says.
+        return unsafe { disconnect(s, ov, flags, 0) };
+    }
+    if ov.is_null() {
+        // SAFETY: our request, waited for.
+        let sent = unsafe { issue(s, abi::SEND, t, core::ptr::null_mut()) }?;
+        // SAFETY: as the caller says.
+        return unsafe { disconnect(s, ov, flags, sent.unwrap_or(0)) };
+    }
+    // SAFETY: plain calls.
+    let (heap, event) = unsafe { (GetProcessHeap(), CreateEventW(0, 1, 0, 0)) };
+    // SAFETY: as above.
+    let p = unsafe { HeapAlloc(heap, 0, core::mem::size_of::<Ending>()) } as *mut Ending;
+    if event == 0 || p.is_null() {
+        // SAFETY: what was made.
+        unsafe {
+            if event != 0 {
+                CloseHandle(event);
+            }
+            if !p.is_null() {
+                HeapFree(heap, 0, p.cast());
+            }
+        }
+        return Err(wsa::WSAENOBUFS);
+    }
+    // SAFETY: our block; the kernel copies the data in the call, and
+    // writes the status block (no port packet: no context) before it sets
+    // the event.
+    let r = unsafe {
+        p.write(Ending { iosb: [0; 2], event, s, ov, flags });
+        NtDeviceIoControlFile(s, event, 0, 0, &mut (*p).iosb, abi::SEND, t.as_ptr(), 40, core::ptr::null_mut(), 0)
+    };
+    if r == STATUS_PENDING {
+        // SAFETY: the caller's OVERLAPPED, pending until the thread ends
+        // the request.
+        unsafe { core::ptr::write_volatile(&mut (*ov).internal, STATUS_PENDING as u64) };
+        // SAFETY: the thread takes the block.
+        let th = unsafe { CreateThread(0, 0, finish_ending as *const () as usize, p as usize, 0, core::ptr::null_mut()) };
+        if th != 0 {
+            // SAFETY: our handle to the thread, which runs on.
+            unsafe { CloseHandle(th) };
+            return Ok(None);
+        }
+        // No thread: done here, waiting.
+        // SAFETY: as finish_ending's caller.
+        unsafe { finish_ending(p as usize) };
+        return Ok(None);
+    }
+    // SAFETY: our block and event (the send is done).
+    let sent = unsafe { (*p).iosb[1] };
+    // SAFETY: as above.
+    unsafe {
+        CloseHandle(event);
+        HeapFree(heap, 0, p.cast());
+    }
+    if r < 0 {
+        return Err(abi::wsa_error(r));
+    }
+    // SAFETY: the caller's OVERLAPPED.
+    unsafe { disconnect(s, ov, flags, sent) }
 }
 
 /// TransmitFile as WSAIoctl gives it.
@@ -505,7 +632,11 @@ pub unsafe extern "system" fn WSARecvMsg(s: usize, msg: *mut WsaMsg, received: *
         m.control.len = 0;
         let (name, name_len) = if m.name.is_null() { (core::ptr::null_mut(), core::ptr::null_mut()) } else { (m.name, &mut m.name_len as *mut i32) };
         let r = WSARecvFrom(s, m.buffers, m.count, received, &mut m.flags, name, name_len, ov, routine);
-        if r != 0 && WSAGetLastError() == wsa::WSAEMSGSIZE {
+        let e = if r != 0 { WSAGetLastError() } else { 0 };
+        // Overlapped, a datagram cut short is reported pending (measured);
+        // one that was there at once has its status already.
+        let cut = e == wsa::WSAEMSGSIZE || (e == wsa::WSA_IO_PENDING && !ov.is_null() && core::ptr::read_volatile(&(*ov).internal) as u32 as i32 == st::BUFFER_OVERFLOW);
+        if cut {
             m.flags = MSG_TRUNC;
         }
         r

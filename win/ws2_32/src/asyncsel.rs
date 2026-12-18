@@ -178,6 +178,11 @@ fn start_helper() -> Result<(), i32> {
     // SAFETY: the helper's entry point.
     let t = unsafe { CreateThread(0, 0, helper as *const () as usize, 0, 0, core::ptr::null_mut()) };
     if t == 0 {
+        // No helper: the next WSAAsyncSelect tries again.
+        WAKE.store(0, Ordering::Release);
+        // SAFETY: our event, which no helper waits on.
+        unsafe { super::CloseHandle(w) };
+        HELPER.store(false, Ordering::Release);
         return Err(wsa::WSAENOBUFS);
     }
     // SAFETY: our handle to the thread (it runs on).

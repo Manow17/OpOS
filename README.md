@@ -5,8 +5,8 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 5 (desktop) is complete; Phase 6 (networking)
-> is next.**
+> **Current state: Phase 6 (networking) is complete; Phase 7 (audio and
+> game input) is next.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe,
 > virtio and USB disks, its own journaling file system (OpFS) and FAT, and it
@@ -14,7 +14,7 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > console and GUI programs built with MSVC and MinGW: its own `ntdll`,
 > `kernel32`, `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`,
 > `vcruntime140_1`, `version`, `user32`, `gdi32`, `comdlg32` and `psapi`
-> load them and their DLLs, and 124 C and C++ test programs, each built up
+> load them and their DLLs, and 163 C and C++ test programs, each built up
 > to five ways, print byte for byte what they print on Windows. It has a
 > registry with Windows-format hive files, synchronisation objects,
 > threads with APCs and suspension, the Windows thread pool, pipes,
@@ -33,8 +33,16 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > Terminal with its own command shell, Notepad, a File Manager, an Image
 > Viewer (BMP, PNG and JPEG decoders of its own), a Calculator, Settings
 > and a Task Manager.
-> **Not yet:** networking, sound, GPU acceleration, real hardware (OpOS
-> has only run in QEMU).
+> The network: virtio-net and Intel e1000e drivers, its own TCP/IP stack
+> (IPv4 and IPv6, ARP and neighbour discovery, DHCP and SLAAC, UDP, and
+> TCP with window scaling, SACK, RACK-TLP and CUBIC), a DNS resolver, and
+> Windows's `ws2_32` with its asynchronous calls, `mswsock`, `dnsapi` and
+> `iphlpapi`, so ordinary Winsock programs (an IOCP echo server, a chat
+> server on select, an HTTP downloader) print what they print on
+> Windows; `ping`, `ipconfig` and `netstat`; and an App Store that
+> installs signed packages over HTTP.
+> **Not yet:** sound, GPU acceleration, TLS, real hardware (OpOS has only
+> run in QEMU).
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
 > remaining phases.

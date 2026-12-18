@@ -27,7 +27,7 @@
 //!   WSAEFAULT, protocols it has none of 0 entries.
 
 use super::overlapped::{Issued, Overlapped, issue};
-use super::{CloseHandle, DuplicateHandle, GetCurrentProcess, GetProcAddress, LoadLibraryW, OpenProcess, SetEvent, Wait, abi, done, get, info, opts, put, started, wsa, wsa_of};
+use super::{CloseHandle, DuplicateHandle, GetCurrentProcess, GetCurrentThread, GetProcAddress, LoadLibraryW, NtQueueApcThread, OpenProcess, SetEvent, Wait, abi, done, get, info, opts, put, started, wsa, wsa_of};
 extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -111,17 +111,26 @@ unsafe fn output(out: *mut u8, len: u32, v: &[u8]) -> Result<u32, i32> {
 }
 
 /// A control done in the call, reported through the caller's OVERLAPPED
-/// too (its status block, its event).
+/// too: its status block and its event, or with a completion routine
+/// (measured: the event is then left alone, the status block says 0
+/// bytes) the routine, queued to the thread.
 ///
 /// # Safety
-/// `ov` is NULL or the caller's OVERLAPPED.
-unsafe fn completed(ov: *mut Overlapped, n: u32) {
+/// `ov` is NULL or the caller's OVERLAPPED; `routine` 0 or the caller's
+/// completion routine.
+unsafe fn completed(ov: *mut Overlapped, n: u32, routine: usize) {
     if ov.is_null() {
         return;
     }
-    // SAFETY: the caller's OVERLAPPED.
+    // SAFETY: the caller's OVERLAPPED and routine; the APC calls the
+    // routine with the status block as the OVERLAPPED.
     unsafe {
         (*ov).internal = 0;
+        if routine != 0 {
+            (*ov).internal_high = 0;
+            NtQueueApcThread(GetCurrentThread(), super::overlapped::completion as *const () as usize, routine, ov as usize, 0);
+            return;
+        }
         (*ov).internal_high = u64::from(n);
         let e = (*ov).event & !1;
         if e != 0 {
@@ -246,7 +255,7 @@ pub unsafe extern "system" fn WSAIoctl(s: usize, code: u32, inp: *const u8, in_l
         }
         if code != SIO_KEEPALIVE_VALS {
             // SAFETY: the caller's OVERLAPPED.
-            unsafe { completed(ov, n) };
+            unsafe { completed(ov, n, routine) };
         }
         Ok(0)
     })())

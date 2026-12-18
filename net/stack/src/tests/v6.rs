@@ -918,6 +918,13 @@ fn tcp_over_ipv6_loopback_and_a_dual_stack_listener() {
     let c = s.tcp_open().unwrap();
     s.tcp_connect(now, &mut w, c, SockAddr::v4(Ipv4::LOCALHOST, p2)).unwrap();
     settle(&mut s, &mut w, &mut now);
+    // Refused three times, half a second apart, as on Windows.
+    assert_eq!(s.tcp_state(c), Ok(State::SynSent));
+    for _ in 0..2 {
+        now += 500_000;
+        s.poll(now, &mut w);
+        settle(&mut s, &mut w, &mut now);
+    }
     assert_eq!(s.tcp_info(c).unwrap().error, Some(Error::Refused));
     // A v6-only socket may not connect to IPv4.
     let c = s.tcp_open_in(Family::V6 { only: true }).unwrap();
@@ -967,4 +974,211 @@ fn echo_requests_carry_the_hop_limit_asked_for() {
     // A source that is not ours is refused.
     let r = s.echo_send_with(now, &mut w, e, IpAddr::V6(peer), 3, b"", EchoOptions { src: Some(IpAddr::V6(a("2001:db8:1::77"))), ..EchoOptions::default() });
     assert_eq!(r, Err(Error::AddrNotAvailable));
+}
+
+// ------------------------------------------------------ review fixes ----
+
+fn redirect(ll: Ipv6, target: Ipv6, dest: Ipv6, tlla: Option<Mac>) -> Vec<u8> {
+    let mut b = vec![0, 0, 0, 0];
+    b.extend_from_slice(&target.0);
+    b.extend_from_slice(&dest.0);
+    if let Some(m) = tlla {
+        b.extend(opt_ll(2, m));
+    }
+    let m = icmp6(router(), ll, 137, 0, &b);
+    frame6(OUR_MAC, ROUTER_MAC, &ip6(router(), ll, 58, 255, &m))
+}
+
+/// A router that fails unreachability detection stays on the default
+/// router list, ranked below the others (RFC 4861 6.3.6): with no other,
+/// off-link destinations still have a route.
+#[test]
+fn a_router_failing_nud_stays_on_the_list() {
+    let (mut s, mut w, mut now, _g) = advertised();
+    let e = s.echo_open().unwrap();
+    let dest = a("2001:db8:9::5");
+    // The entry learnt from the RA goes stale; a send probes it, unanswered.
+    s.echo_send(now, &mut w, e, IpAddr::V6(dest), 1, b"x", false).unwrap();
+    run_for(&mut s, &mut w, &mut now, 10 * SEC);
+    assert_eq!(s.interface(IF).unwrap().v6.routers.len(), 1);
+    assert!(s.source_address(IpAddr::V6(dest)).is_some());
+    // A second router, reachable: preferred to the failed one.
+    let r2 = a("fe80::2");
+    let mut b = vec![64, 0];
+    b.extend_from_slice(&1800u16.to_be_bytes());
+    b.extend_from_slice(&[0; 8]);
+    b.extend(opt_ll(1, OTHER_MAC));
+    let m = icmp6(r2, Ipv6::ALL_NODES, 134, 0, &b);
+    s.receive(now, &mut w, IF, &frame6(mcast_mac(Ipv6::ALL_NODES), OTHER_MAC, &ip6(r2, Ipv6::ALL_NODES, 58, 255, &m)));
+    w.take();
+    s.echo_send(now, &mut w, e, IpAddr::V6(dest), 2, b"x", false).unwrap();
+    let f = w.take();
+    assert_eq!(seen6(&f[0]).unwrap().dst_mac, OTHER_MAC);
+}
+
+/// A redirect whose target fails unreachability detection is forgotten:
+/// the destination goes back to the router.
+#[test]
+fn a_redirect_to_a_dead_target_is_forgotten() {
+    let (mut s, mut w, mut now, _g) = advertised();
+    let e = s.echo_open().unwrap();
+    let dest = a("2001:db8:9::5");
+    let better = a("fe80::5:5");
+    let ll = link_local(&s);
+    s.receive(now, &mut w, IF, &redirect(ll, better, dest, Some(OTHER_MAC)));
+    assert_eq!(s.stats.redirects_in, 1);
+    s.echo_send(now, &mut w, e, IpAddr::V6(dest), 1, b"x", false).unwrap();
+    w.take();
+    run_for(&mut s, &mut w, &mut now, 10 * SEC);
+    assert!(s.interface(IF).unwrap().v6.nd.get(better).is_none());
+    assert!(s.interface(IF).unwrap().v6.redirects.is_empty());
+    s.receive(now, &mut w, IF, &ra(1800, 0, 0, &opt_ll(1, ROUTER_MAC)));
+    w.take();
+    s.echo_send(now, &mut w, e, IpAddr::V6(dest), 2, b"x", false).unwrap();
+    let f = w.take();
+    assert_eq!(seen6(&f[0]).unwrap().dst_mac, ROUTER_MAC);
+}
+
+/// Neighbour discovery in fragments is refused (RFC 6980).
+#[test]
+fn a_fragmented_router_advertisement_is_refused() {
+    let (mut s, mut w) = stack6(0);
+    let mut now = 0;
+    run(&mut s, &mut w, &mut now, 2 * SEC);
+    let mut b = vec![64, 0];
+    b.extend_from_slice(&1800u16.to_be_bytes());
+    b.extend_from_slice(&[0; 8]);
+    b.extend(opt_prefix(a("2001:db8:7::"), 64, 0xC0, 3600, 1800));
+    let m = icmp6(router(), Ipv6::ALL_NODES, 134, 0, &b);
+    let cut = 24;
+    let f1 = [vec![58, 0, 0, 1], 77u32.to_be_bytes().to_vec(), m[..cut].to_vec()].concat();
+    let f2 = [vec![58, 0, 0, cut as u8], 77u32.to_be_bytes().to_vec(), m[cut..].to_vec()].concat();
+    for f in [f1, f2] {
+        s.receive(now, &mut w, IF, &frame6(mcast_mac(Ipv6::ALL_NODES), ROUTER_MAC, &ip6(router(), Ipv6::ALL_NODES, 44, 255, &f)));
+    }
+    assert_eq!(s.stats.reassembled6, 1);
+    assert!(s.interface(IF).unwrap().v6.routers.is_empty());
+    assert!(s.interface(IF).unwrap().v6.prefixes.is_empty());
+}
+
+/// The upper layer is found behind as many extension headers as the
+/// walk allows (eight).
+#[test]
+fn the_upper_layer_is_found_after_eight_headers() {
+    let mut p = Vec::new();
+    for k in 0..8 {
+        p.extend_from_slice(&[if k == 7 { 58 } else { 60 }, 0, 1, 4, 0, 0, 0, 0]);
+    }
+    p.extend_from_slice(&[1, 4, 0, 0, 0, 0, 0, 0]);
+    assert!(crate::ip6::walk(60, &p, false).is_ok());
+    assert_eq!(crate::ip6::upper(60, &p), Some((58, 64)));
+}
+
+/// A query for one group is answered after a random delay, with the
+/// group's current state (MODE_IS_EXCLUDE, RFC 3810 6.3).
+#[test]
+fn a_group_query_is_answered_later_with_the_current_state() {
+    let (mut s, mut w, mut now, g) = advertised();
+    run_for(&mut s, &mut w, &mut now, 10 * SEC);
+    let grp = solicited(g);
+    let m = icmp6(router(), grp, 130, 0, &[vec![0x27, 0x10, 0, 0], grp.0.to_vec(), vec![0, 0, 0, 0]].concat());
+    let p = ip6(router(), grp, 0, 1, &[vec![58, 0, 5, 2, 0, 0, 1, 0], m].concat());
+    s.receive(now, &mut w, IF, &frame6(mcast_mac(grp), ROUTER_MAC, &p));
+    s.poll(now, &mut w);
+    assert!(icmps(&w.take()).iter().all(|x| x.1 != 143), "answered at once");
+    let f = run_for(&mut s, &mut w, &mut now, 11 * SEC);
+    let r: Vec<_> = icmps(&f).into_iter().filter(|x| x.1 == 143).collect();
+    assert_eq!(r.len(), 1);
+    // One record: MODE_IS_EXCLUDE for the group.
+    assert_eq!((r[0].3[2..4].to_vec(), r[0].3[4]), (vec![0, 1], 2));
+    assert_eq!(&r[0].3[8..24], &grp.0);
+}
+
+/// A packet too big that quotes nothing a socket of ours sent does not
+/// lower the path MTU.
+#[test]
+fn a_packet_too_big_about_no_socket_is_ignored() {
+    let (mut s, mut w, now, g) = advertised();
+    let dest = a("2001:db8:9::5");
+    let quote = ip6(g, dest, 17, 64, &udp6(g, 1111, dest, 2222, &[0; 1300]));
+    let mut body = 1280u32.to_be_bytes().to_vec();
+    body.extend_from_slice(&quote[..1232]);
+    let m = icmp6(router(), g, 2, 0, &body);
+    s.receive(now, &mut w, IF, &frame6(OUR_MAC, ROUTER_MAC, &ip6(router(), g, 58, 64, &m)));
+    let e = s.echo_open().unwrap();
+    s.echo_send(now, &mut w, e, IpAddr::V6(dest), 1, &[0; 1400], false).unwrap();
+    assert_eq!(w.take().len(), 1, "the path MTU was lowered");
+    // The same about a socket that sent it: learnt.
+    let u = s.udp_open_in(crate::stack::Family::V6 { only: true }).unwrap();
+    s.udp_bind(u, crate::addr::SockAddr::v6(g, 1111)).unwrap();
+    s.receive(now, &mut w, IF, &frame6(OUR_MAC, ROUTER_MAC, &ip6(router(), g, 58, 64, &m)));
+    s.echo_send(now, &mut w, e, IpAddr::V6(dest), 2, &[0; 1400], false).unwrap();
+    assert_eq!(w.take().len(), 2);
+}
+
+/// An advertisement cannot take away the on-link prefix of an address
+/// set by hand.
+#[test]
+fn an_advertisement_leaves_a_manual_addresss_prefix() {
+    let (mut s, mut w, mut now, _g) = advertised();
+    let p7 = a("2001:db8:7::");
+    s.add_address6(now, IF, a("2001:db8:7::7"), 64).unwrap();
+    run_for(&mut s, &mut w, &mut now, 2 * SEC);
+    let held = |s: &Stack| s.interface(IF).unwrap().v6.prefixes.iter().any(|p| p.prefix == p7 && p.len == 64 && p.until == u64::MAX);
+    assert!(held(&s));
+    s.receive(now, &mut w, IF, &ra(1800, 0, 0, &opt_prefix(p7, 64, 0x80, 0, 0)));
+    assert!(held(&s), "valid 0 removed it");
+    s.receive(now, &mut w, IF, &ra(1800, 0, 0, &opt_prefix(p7, 64, 0x80, 10, 0)));
+    assert!(held(&s), "a short lifetime replaced it");
+}
+
+/// A preferred lifetime above the valid one voids the option's address
+/// part only (RFC 4862 5.5.3 c); its on-link part still counts (RFC 4861
+/// 6.3.4).
+#[test]
+fn preferred_above_valid_still_teaches_the_prefix_on_link() {
+    let (mut s, mut w) = stack6(0);
+    let mut now = 0;
+    run(&mut s, &mut w, &mut now, 2 * SEC);
+    s.receive(now, &mut w, IF, &ra(1800, 0, 0, &opt_prefix(prefix(), 64, 0xC0, 600, 1800)));
+    let v6 = &s.interface(IF).unwrap().v6;
+    assert!(v6.prefixes.iter().any(|p| p.prefix == prefix() && p.len == 64));
+    assert!(global(&s).is_none());
+}
+
+/// A full list of DNS servers: a new one replaces the one that would
+/// expire first.
+#[test]
+fn a_new_dns_server_replaces_the_soonest_to_expire() {
+    let (mut s, mut w, now, _g) = advertised();
+    let old: Vec<Ipv6> = (1..=8).map(|k| a(&format!("2001:db8::{k}"))).collect();
+    for (k, d) in old.iter().enumerate() {
+        s.receive(now, &mut w, IF, &ra(1800, 0, 0, &opt_rdnss(600 + k as u32, &[*d])));
+    }
+    assert_eq!(s.interface(IF).unwrap().v6.rdnss.len(), 8);
+    let new = a("2001:db8::99");
+    s.receive(now, &mut w, IF, &ra(1800, 0, 0, &opt_rdnss(3600, &[new])));
+    let v6 = &s.interface(IF).unwrap().v6;
+    let servers = v6.dns_servers();
+    assert_eq!(servers.len(), 8);
+    assert!(servers.contains(&new));
+    assert!(!servers.contains(&old[0]), "the soonest to expire stays");
+}
+
+/// An ICMPv6 error behind eight extension headers (one with an option
+/// that would draw a parameter problem) is not answered with an error.
+#[test]
+fn no_error_answers_an_error_behind_eight_headers() {
+    let (mut s, mut w, now, g) = advertised();
+    let src = a("2001:db8:1::1");
+    s.add_neighbour6(IF, src, OTHER_MAC);
+    let mut p = Vec::new();
+    for k in 0..8 {
+        // The last header's option is unknown, its high bits 10.
+        let opt = if k == 7 { 0x9E } else { 0x1E };
+        p.extend_from_slice(&[if k == 7 { 58 } else { 60 }, 0, opt, 2, 0, 0, 1, 0]);
+    }
+    p.extend(icmp6(src, g, 1, 4, &[vec![0; 4], vec![0x60; 48]].concat()));
+    s.receive(now, &mut w, IF, &frame6(OUR_MAC, OTHER_MAC, &ip6(src, g, 60, 64, &p)));
+    assert!(icmps(&w.take()).is_empty());
 }

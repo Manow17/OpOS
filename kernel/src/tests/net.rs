@@ -940,6 +940,19 @@ pub fn net_virtio_merged_buffers() -> TestResult {
             let spread = (14..=1514).filter(|l| l + NET_HDR > POST).count() as u64;
             check!(c1.rx_merged - c0.rx_merged == spread, "{} frames came in several buffers, expected {spread}", c1.rx_merged - c0.rx_merged);
             check!(c1.rx_errors == c0.rx_errors && c1.rx_frames - c0.rx_frames == 1501, "counted {} frames, {} errors", c1.rx_frames - c0.rx_frames, c1.rx_errors - c0.rx_errors);
+            // The device reports more than the buffer was posted with, on
+            // the first of a frame's three buffers: the frame is refused
+            // whole (one error), its other two are not read as frames, and
+            // the next frame comes.
+            check!(d.inject_fault(Fault::RxLength(POST as u32 + 1)), "the driver has no hook for the length");
+            let v = w.peer("rx-lengths 600 601", 30_000)?;
+            check!(v == "sent 2", "rx-lengths 600 601: the peer says {v:?}");
+            check!(sink.wait_frames(1, 5_000), "the frame after the refused one did not arrive");
+            crate::sched::sleep_ms(20);
+            let frames = sink.take();
+            check!(frames.len() == 1 && frames[0] == w.expected_rx(601, 601), "{} frame(s) handed on after the refused one, the first {} bytes", frames.len(), frames.first().map_or(0, Vec::len));
+            let c2 = d.counters().snapshot();
+            check!(c2.rx_errors - c1.rx_errors == 1 && c2.rx_frames - c1.rx_frames == 1, "counted {} frames, {} errors for one refused and one good", c2.rx_frames - c1.rx_frames, c2.rx_errors - c1.rx_errors);
             Ok(())
         })();
         // Full buffers again, the ring cycled for the tests after this.

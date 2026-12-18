@@ -672,6 +672,10 @@ struct UdpSock {
 /// Most ICMP errors a UDP socket keeps for its next receives.
 pub const UDP_ERRORS: usize = 16;
 
+/// What a queued datagram costs a UDP socket's receive buffer besides its
+/// data (about what its record takes).
+pub const DATAGRAM_COST: usize = 64;
+
 /// How a socket shares its address and port with others bound to them
 /// (Windows's SO_REUSEADDR and SO_EXCLUSIVEADDRUSE): a second socket may
 /// bind to an address and port in use only if both have `reuse`; if the
@@ -860,7 +864,7 @@ pub struct Stack {
     ready_overflow: bool,
     /// RFC 6528's secret for initial sequence numbers.
     tcp_secret: [u8; 32],
-    challenge: tcp::Limiter,
+    challenge: tcp::GlobalLimiter,
     /// Connections by (local, remote), listeners by local address.
     tcp_conns: BTreeMap<(SockAddr, SockAddr), u32>,
     tcp_listeners: BTreeMap<SockAddr, u32>,
@@ -886,6 +890,8 @@ impl Stack {
         let ip_id = rng.next_u32() as u16;
         let mut tcp_secret = [0u8; 32];
         rng.fill(&mut tcp_secret);
+        let mut challenge_key = [0u8; 32];
+        rng.fill(&mut challenge_key);
         let mut s = Stack {
             timing,
             rng,
@@ -906,7 +912,7 @@ impl Stack {
             ready: Vec::new(),
             ready_overflow: false,
             tcp_secret,
-            challenge: tcp::Limiter::new(timing.tcp.challenge_burst),
+            challenge: tcp::GlobalLimiter::new(challenge_key),
             tcp_conns: BTreeMap::new(),
             tcp_listeners: BTreeMap::new(),
             tcp_tuned: 0,
@@ -1010,7 +1016,8 @@ impl Stack {
     }
 
     /// Adds an address by hand; it is probed before it is used. `gateway`
-    /// becomes the default route through this interface.
+    /// becomes the default route through this interface (None keeps the
+    /// one an earlier address brought).
     pub fn add_address(&mut self, now: u64, index: u32, ip: Ipv4, prefix: u8, gateway: Option<Ipv4>) -> Result<(), Error> {
         let i = self.ifi(index).ok_or(Error::Invalid)?;
         if !ip.is_unicast() || !(1..=32).contains(&prefix) || self.ifaces[i].kind != IfKind::Ethernet {
@@ -1022,7 +1029,9 @@ impl Stack {
         if self.ifaces[i].addrs.len() >= MAX_ADDRESSES {
             return Err(Error::NoBuffers);
         }
-        self.ifaces[i].gateway = gateway.filter(|g| g.is_unicast());
+        if let Some(g) = gateway.filter(|g| g.is_unicast()) {
+            self.ifaces[i].gateway = Some(g);
+        }
         self.add_tentative(now, i, ip, prefix, Origin::Manual);
         Ok(())
     }
@@ -1406,6 +1415,15 @@ impl Stack {
                         self.ifaces[i].addrs.push(Address { ip: lease.addr, prefix: lease.prefix, origin: Origin::Dhcp, state: AddrState::Preferred, announce_left: 0, announce_next: 0, last_defended: None });
                         self.routes.push(Route { dest: lease.addr.network(lease.prefix), prefix: lease.prefix, gateway: None, iface: index, metric: 25, origin: Origin::Dhcp, connected: true });
                     }
+                    // A renewal with a new mask: the prefix and its route.
+                    let (ip, prefix) = (lease.addr, lease.prefix);
+                    if let Some(a) = self.ifaces[i].addrs.iter_mut().find(|a| a.ip == ip && a.prefix != prefix) {
+                        let old = core::mem::replace(&mut a.prefix, prefix);
+                        self.routes.retain(|r| !(r.iface == index && r.connected && r.origin == Origin::Dhcp && r.prefix == old && r.dest == ip.network(old)));
+                        if prefix < 32 && !self.routes.iter().any(|r| r.iface == index && r.dest == ip.network(prefix) && r.prefix == prefix && r.gateway.is_none()) {
+                            self.routes.push(Route { dest: ip.network(prefix), prefix, gateway: None, iface: index, metric: 25, origin: Origin::Dhcp, connected: true });
+                        }
+                    }
                     self.routes.retain(|r| !(r.iface == index && r.prefix == 0 && r.origin == Origin::Dhcp));
                     if let Some(g) = lease.gateway() {
                         self.set_default(index, g, Origin::Dhcp);
@@ -1523,8 +1541,17 @@ impl Stack {
                 }
             }
         }
+        // A probe for an address we hold is answered, so the prober finds
+        // it taken (RFC 5227 2.1.1).
+        if a.spa.is_unspecified() && a.op == wire::ARP_REQUEST && conflicts.is_empty() && self.ifaces[i].addrs.iter().any(|x| x.ip == a.tpa && x.usable()) {
+            let mac = self.ifaces[i].mac;
+            let reply = Arp { op: wire::ARP_REPLY, sha: mac, spa: a.tpa, tha: a.sha, tpa: Ipv4::UNSPECIFIED };
+            self.stats.arp_replies_out += 1;
+            self.send_arp(drv, i, a.sha, reply);
+            return;
+        }
         // Probes, and packets that claim one of our addresses, teach
-        // nothing and are not answered.
+        // nothing and are not answered otherwise.
         if a.spa.is_unspecified() || !conflicts.is_empty() || self.ifaces.iter().any(|f| f.addrs.iter().any(|x| x.ip == a.spa)) {
             return;
         }
@@ -1829,7 +1856,12 @@ impl Stack {
         let Some((k, _)) = best else { return false };
         let rcvbuf = self.timing.udp_rcvbuf;
         if let Some(Sock::Udp(sock)) = &mut self.sockets[k].sock {
-            if sock.queued + data.len() > rcvbuf {
+            // Each datagram kept is charged what keeping it costs besides
+            // its bytes, so empty ones cannot queue without end; the one
+            // arriving only its bytes, so that the largest (65,507 bytes)
+            // still fits an empty 64 KiB buffer, as on Windows.
+            let charged = sock.queued + sock.queue.len() * DATAGRAM_COST;
+            if charged + data.len() > rcvbuf {
                 sock.dropped += 1;
                 self.stats.drops[Drop::UdpBufferFull as usize] += 1;
                 return true;
@@ -1847,10 +1879,26 @@ impl Stack {
         true
     }
 
+    /// The UDP socket that may have sent a datagram from `src`:`sport` to
+    /// `dst`:`dport`.
+    fn udp_sender_slot(&self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16) -> Option<usize> {
+        self.udp_on(sport).find(|(_, u)| u.local.is_some_and(|l| u.family.accepts(l.addr, src)) && u.remote.is_none_or(|r| r == SockAddr { addr: dst, port: dport })).map(|(k, _)| k)
+    }
+
+    /// A UDP socket of ours may have sent that datagram.
+    pub(crate) fn udp_sender(&self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16) -> bool {
+        self.udp_sender_slot(src, sport, dst, dport).is_some()
+    }
+
+    /// An echo socket of `ident` is open.
+    pub(crate) fn echo_socket(&self, ident: u16) -> bool {
+        self.sockets.iter().any(|s| matches!(&s.sock, Some(Sock::Echo(e)) if e.ident == ident))
+    }
+
     /// An ICMP or ICMPv6 error (`err`) about a UDP datagram we sent from
     /// `src`:`sport` to `dst`:`dport`: kept for the socket that sent it.
     fn udp_error(&mut self, src: IpAddr, sport: u16, dst: IpAddr, dport: u16, err: Error) -> bool {
-        let found = self.udp_on(sport).find(|(_, u)| u.local.is_some_and(|l| u.family.accepts(l.addr, src)) && u.remote.is_none_or(|r| r == SockAddr { addr: dst, port: dport })).map(|(k, _)| k);
+        let found = self.udp_sender_slot(src, sport, dst, dport);
         let Some(k) = found else { return false };
         if let Some(Sock::Udp(u)) = &mut self.sockets[k].sock {
             if u.errors.len() >= UDP_ERRORS {
@@ -1882,7 +1930,7 @@ impl Stack {
         }) else {
             return;
         };
-        if link_broadcast || h.dst.is_broadcast() || h.dst.is_multicast() || self.ifaces[i].is_subnet_broadcast(h.dst) || h.frag_offset != 0 || !h.src.is_unicast() && !(h.src.is_loopback() && self.ifaces[i].kind == IfKind::Loopback) {
+        if link_broadcast || h.dst.is_broadcast() || h.dst.is_multicast() || self.ifaces[i].is_subnet_broadcast(h.dst) || h.frag_offset != 0 || self.ifaces[i].is_subnet_broadcast(h.src) || !h.src.is_unicast() && !(h.src.is_loopback() && self.ifaces[i].kind == IfKind::Loopback) {
             return;
         }
         if h.protocol == wire::PROTO_ICMP && payload.first().is_none_or(|&t| Icmp::is_error(t)) {
@@ -1922,7 +1970,7 @@ impl Stack {
             return Ok((0, dst, src));
         }
         let owner = |a: Ipv4| self.ifaces.iter().position(|f| f.is_local(a));
-        if dst.is_broadcast() {
+        if dst.is_broadcast() || dst.is_multicast() {
             // The interface of the source address, else the first one up
             // with an address.
             let i = match from.filter(|a| !a.is_unspecified()) {
@@ -2020,6 +2068,12 @@ impl Stack {
         let f = &self.ifaces[i];
         if hop.is_broadcast() || f.is_subnet_broadcast(hop) {
             self.emit(now, drv, i, BROADCAST_MAC, head, fill, l4);
+            return Ok(());
+        }
+        if hop.is_multicast() {
+            // The group's MAC: 01:00:5e and its low 23 bits (RFC 1112 6.4).
+            let g = hop.0;
+            self.emit(now, drv, i, [0x01, 0x00, 0x5e, g[1] & 0x7F, g[2], g[3]], head, fill, l4);
             return Ok(());
         }
         let retry = now + self.timing.arp_retry_us;
@@ -2400,7 +2454,7 @@ impl Stack {
             return Err(Error::Invalid);
         }
         let sock = self.udp(id)?;
-        if (dst.is_broadcast() || dst.is_multicast()) && !sock.broadcast {
+        if dst.is_broadcast() && !sock.broadcast {
             return Err(Error::Access);
         }
         if sock.local.is_none() {
@@ -2422,7 +2476,9 @@ impl Stack {
         let hdr = wire::udp_header(src, lp, dst, port, data);
         let parts: [&[u8]; 2] = [&hdr, data];
         let len = hdr.len() + data.len();
-        let head = IpHeader::new(src, dst, wire::PROTO_UDP, self.timing.ttl, len);
+        // Multicast stays on the link unless asked (RFC 1112 6.1).
+        let ttl = if dst.is_multicast() { 1 } else { self.timing.ttl };
+        let head = IpHeader::new(src, dst, wire::PROTO_UDP, ttl, len);
         self.stats.udp_out += 1;
         self.send_on(now, drv, i, hop, head, &|off, buf| copy_parts(&parts, off, buf), None)?;
         Ok(data.len())
@@ -2461,12 +2517,21 @@ impl Stack {
         self.new_socket(Sock::Echo(EchoSock { ident, events: VecDeque::new() }))
     }
 
+    /// Keeps an event for the echo socket of `ident`: at most 64, and
+    /// within a UDP socket's receive buffer in bytes (the oldest go).
     fn echo_event(&mut self, ident: u16, ev: EchoEvent) -> bool {
+        let cost = |ev: &EchoEvent| DATAGRAM_COST + if let EchoEvent::Reply { data, .. } = ev { data.len() } else { 0 };
+        let limit = self.timing.udp_rcvbuf;
         for s in self.sockets.iter_mut() {
             if let Some(Sock::Echo(e)) = &mut s.sock {
                 if e.ident == ident {
                     if e.events.len() >= 64 {
                         e.events.pop_front();
+                    }
+                    let mut held = e.events.iter().map(cost).sum::<usize>() + cost(&ev);
+                    while held > limit {
+                        let Some(old) = e.events.pop_front() else { break };
+                        held -= cost(&old);
                     }
                     e.events.push_back(ev);
                     self.readable = true;
@@ -2576,7 +2641,7 @@ impl Stack {
             .enumerate()
             .filter_map(|(k, s)| match &s.sock {
                 Some(Sock::Tcp(t)) => match &t.kind {
-                    TcpKind::Conn { conn, .. } if conn.state == TcpState::TimeWait && conn.orphan => Some((conn.deadline().unwrap_or(0), k)),
+                    TcpKind::Conn { conn, .. } if conn.state == TcpState::TimeWait && (conn.orphan || t.close_pending) => Some((conn.deadline().unwrap_or(0), k)),
                     _ => None,
                 },
                 _ => None,
@@ -2600,11 +2665,11 @@ impl Stack {
     }
 
     /// Why a TCP socket of `family` sharing as `share` may not bind to
-    /// `addr` and `port` (None: it may). A connection the program has
-    /// closed that waits in TIME-WAIT holds nothing (measured: Windows
-    /// binds a listener beside it).
+    /// `addr` and `port` (None: it may). A connection in TIME-WAIT holds
+    /// nothing, whether its program closed the socket or not (measured:
+    /// Windows 11 binds beside either).
     fn tcp_conflict(&self, me: SocketId, family: Family, addr: IpAddr, port: u16, share: Share) -> Option<Error> {
-        let lingering = |t: &TcpSock| matches!(&t.kind, TcpKind::Conn { conn, .. } if conn.orphan && conn.state == TcpState::TimeWait);
+        let lingering = |t: &TcpSock| matches!(&t.kind, TcpKind::Conn { conn, .. } if conn.state == TcpState::TimeWait);
         self.tcp_on(port).filter(|(k, t)| *k != me.slot as usize && !lingering(t)).find_map(|(_, t)| match t.local {
             Some(l) if family.overlaps(addr, t.family, l.addr) => share.conflict(t.share),
             _ => None,
@@ -2812,7 +2877,7 @@ impl Stack {
         if self.tcp_conns.contains_key(&(local, remote)) {
             return Err(Error::AddrInUse);
         }
-        let _ = i;
+        let loopback = self.ifaces[i].kind == IfKind::Loopback;
         let mss = Self::mss_for(mtu, dst.is_v6());
         let iss = tcp::isn(&self.tcp_secret, local, remote, now);
         let tt = self.conn_timing(&opts);
@@ -2828,6 +2893,7 @@ impl Stack {
         };
         conn.nodelay = opts.nodelay;
         conn.keepalive = opts.keepalive;
+        conn.loopback = loopback;
         let t = self.tcp_sock(id)?;
         t.local = Some(local);
         t.kind = TcpKind::Conn { conn, parent: None, queued: false };
@@ -2924,6 +2990,7 @@ impl Stack {
         if let Some(p) = port {
             self.port_index(true, p, slot as u32, false);
         }
+        let mut vacated = None;
         let s = &mut self.sockets[slot];
         if let Some(Sock::Tcp(t)) = &s.sock {
             match &t.kind {
@@ -2938,6 +3005,7 @@ impl Stack {
                     if let Some(l) = t.local {
                         if self.tcp_listeners.get(&l) == Some(&(slot as u32)) {
                             self.tcp_listeners.remove(&l);
+                            vacated = Some(l);
                         }
                     }
                 }
@@ -2947,6 +3015,14 @@ impl Stack {
         s.sock = None;
         s.generation = s.generation.wrapping_add(1);
         self.timers.cancel(Kind::Tcp(slot as u32));
+        // Another listener sharing the address (both with SO_REUSEADDR)
+        // takes over.
+        if let Some(l) = vacated {
+            let other = self.tcp_on(l.port).find(|(_, o)| o.local == Some(l) && matches!(o.kind, TcpKind::Listen(_))).map(|(k, _)| k as u32);
+            if let Some(k) = other {
+                self.tcp_listeners.insert(l, k);
+            }
+        }
     }
 
     /// Puts segments in datagrams, with DF set (path MTU discovery, RFC
@@ -3015,25 +3091,43 @@ impl Stack {
         }
         let local = SockAddr { addr: dst, port: s.dst_port };
         let remote = SockAddr { addr: src, port: s.src_port };
+        let mut iss_floor = None;
         if let Some(&slot) = self.tcp_conns.get(&(local, remote)) {
-            self.with_conn(now, drv, slot as usize, |c, ctx| c.input(&s, ctx));
-            return;
+            // A newer SYN for a connection in TIME-WAIT ends it and goes
+            // to the listener (RFC 9293 3.10.7.4, RFC 6191), the new
+            // connection's numbers above the old one's.
+            let reopen = matches!(self.sockets.get(slot as usize).and_then(|x| x.sock.as_ref()), Some(Sock::Tcp(t)) if matches!(&t.kind, TcpKind::Conn { conn, .. } if conn.reopens(&s)));
+            if !reopen || self.tcp_listener_for(local).is_none() {
+                self.with_conn(now, drv, slot as usize, |c, ctx| c.input(&s, ctx));
+                return;
+            }
+            iss_floor = self.with_conn(now, drv, slot as usize, |c, _| {
+                c.forget();
+                c.snd_max
+            });
         }
-        // A listener on the address, then on the unspecified address of
-        // its family, then (for IPv4) a dual-stack listener on [::].
-        let wild = SockAddr { addr: dst.unspecified_like(), port: s.dst_port };
-        let dual = SockAddr { addr: IpAddr::UNSPECIFIED_V6, port: s.dst_port };
-        let dual_ok = |st: &Stack, k: u32| matches!(st.sockets.get(k as usize).and_then(|x| x.sock.as_ref()), Some(Sock::Tcp(t)) if t.family == Family::V6 { only: false });
-        let found = self.tcp_listeners.get(&local).or_else(|| self.tcp_listeners.get(&wild)).copied().or_else(|| self.tcp_listeners.get(&dual).copied().filter(|&k| !dst.is_v6() && dual_ok(self, k)));
-        if let Some(slot) = found {
-            return self.tcp_listen_input(now, drv, slot as usize, local, remote, &s);
+        if let Some(slot) = self.tcp_listener_for(local) {
+            return self.tcp_listen_input(now, drv, slot as usize, local, remote, &s, iss_floor);
         }
         self.dropped(Drop::TcpNoSocket);
         self.tcp_reset(now, drv, local, remote, &s);
     }
 
+    /// The listener for a segment to `local`: one on the address, then on
+    /// the unspecified address of its family, then (for IPv4) a
+    /// dual-stack listener on [::].
+    fn tcp_listener_for(&self, local: SockAddr) -> Option<u32> {
+        let wild = SockAddr { addr: local.addr.unspecified_like(), port: local.port };
+        let dual = SockAddr { addr: IpAddr::UNSPECIFIED_V6, port: local.port };
+        let dual_ok = |k: u32| matches!(self.sockets.get(k as usize).and_then(|x| x.sock.as_ref()), Some(Sock::Tcp(t)) if t.family == Family::V6 { only: false });
+        self.tcp_listeners.get(&local).or_else(|| self.tcp_listeners.get(&wild)).copied().or_else(|| self.tcp_listeners.get(&dual).copied().filter(|&k| !local.addr.is_v6() && dual_ok(k)))
+    }
+
     /// RFC 9293 3.10.7.2, LISTEN: a SYN makes a half-open connection.
-    fn tcp_listen_input(&mut self, now: u64, drv: &mut dyn Driver, slot: usize, local: SockAddr, remote: SockAddr, s: &Segment) {
+    /// `iss_floor`: the last sequence number of a connection in TIME-WAIT
+    /// this one replaces (its ISN must be above it).
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_listen_input(&mut self, now: u64, drv: &mut dyn Driver, slot: usize, local: SockAddr, remote: SockAddr, s: &Segment, iss_floor: Option<u32>) {
         if s.has(tseg::RST) {
             return;
         }
@@ -3067,9 +3161,13 @@ impl Stack {
         if !self.has_room() && !self.reclaim_time_wait() {
             return self.dropped(Drop::TcpNoMemory);
         }
-        let Ok((_, mtu, _)) = self.route_any(remote.addr, Some(local.addr)) else { return self.dropped(Drop::NoRoute) };
+        let Ok((i, mtu, _)) = self.route_any(remote.addr, Some(local.addr)) else { return self.dropped(Drop::NoRoute) };
+        let loopback = self.ifaces[i].kind == IfKind::Loopback;
         let mss = Self::mss_for(mtu, remote.addr.is_v6());
-        let iss = tcp::isn(&self.tcp_secret, local, remote, now);
+        let mut iss = tcp::isn(&self.tcp_secret, local, remote, now);
+        if let Some(f) = iss_floor.filter(|&f| !tseg::gt(iss, f)) {
+            iss = f.wrapping_add(1 << 16);
+        }
         let tt = self.conn_timing(&opts);
         let pmtu = self.path_mtu_for(now, remote.addr);
         let mut out = Vec::new();
@@ -3083,6 +3181,7 @@ impl Stack {
         };
         conn.nodelay = opts.nodelay;
         conn.keepalive = opts.keepalive;
+        conn.loopback = loopback;
         let sock = TcpSock { family, local: Some(local), share: Share::default(), kind: TcpKind::Conn { conn, parent: Some(lid), queued: false }, nodelay: opts.nodelay, keepalive: opts.keepalive, rcvbuf: opts.rcvbuf, sndbuf: opts.sndbuf, fixed: opts.fixed, close_pending: false };
         let Ok(id) = self.new_socket(Sock::Tcp(Box::new(sock))) else { return self.dropped(Drop::TcpNoMemory) };
         self.port_index(true, local.port, id.slot, true);

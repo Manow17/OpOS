@@ -857,3 +857,73 @@ fn hostile_answers_to_the_resolver() {
         }
     }
 }
+
+// ------------------------------------------ piece 13's review findings ----
+
+#[test]
+fn answers_with_more_than_64_records_are_taken() {
+    // 70 A records: 64 kept, the answer still the server's (not a
+    // stranger's datagram, which would leave the query to time out).
+    let mut sim = Sim::new(Box::new(|_, q, _, _| {
+        let name = q.questions[0].name.clone();
+        let recs = (0..70u8).map(|k| Record { name: name.clone(), rtype: rtype::A, class: 1, ttl: 60, data: RData::A([192, 0, 2, k]) }).collect();
+        vec![reply(response(q, 0, recs, vec![]))]
+    }));
+    let a = resolver().resolve(&mut sim, &n("many.example"), rtype::A, false).unwrap();
+    assert_eq!(a_records(&a).len(), 64);
+    assert_eq!(sim.log.len(), 1);
+}
+
+#[test]
+fn the_cache_takes_a_clock_read_before_the_entry_was_stored() {
+    // Another thread stores between this one's clock read and its lookup.
+    let mut c = Cache::new();
+    let name = n("a.example");
+    c.put(5000, &name, rtype::A, Answer::Records(vec![rec("a.example", RData::A([1, 1, 1, 1]), 30)]), 30);
+    match c.get(4999, &name, rtype::A) {
+        Some(Answer::Records(v)) => assert_eq!(v[0].ttl, 30),
+        x => panic!("{x:?}"),
+    }
+}
+
+#[test]
+fn mapped_ipv4_destinations_compare_as_ipv4() {
+    // Otherwise a mapped address ties every IPv4 one on rule 9 while the
+    // IPv4 ones are ordered among themselves: no total order, and a sort
+    // of more than 20 may panic.
+    let dests = ["10.0.0.9", "10.1.0.9", "10.200.0.9", "192.0.2.1", "10.0.0.200"];
+    let mapped = |d: &str| format!("::ffff:{d}");
+    for a in dests {
+        for b in dests {
+            let src = Some(("10.0.0.5", 24));
+            let plain = order::compare(&cand(a, src), &cand(b, src));
+            assert_eq!(order::compare(&cand(&mapped(a), src), &cand(b, src)), plain, "{a} {b}");
+            assert_eq!(order::compare(&cand(a, src), &cand(&mapped(b), src)), plain, "{a} {b}");
+        }
+    }
+    // And a long mixed list sorts.
+    let mut v = Vec::new();
+    for k in 0..40u8 {
+        let d = format!("10.{}.{k}.1", k % 3);
+        v.push(cand(&if k % 2 == 0 { d } else { mapped(&d) }, Some(("10.0.0.5", 16))));
+    }
+    assert_eq!(sorted(v).len(), 40);
+}
+
+#[test]
+fn formerr_without_the_question_still_drops_edns() {
+    // Old servers answer EDNS(0) with a FORMERR that does not repeat the
+    // question (RFC 1035 does not ask it to).
+    let mut sim = Sim::new(Box::new(|_, q, _, _| {
+        if q.edns.is_some() {
+            let mut m = response(q, rcode::FORMERR, vec![], vec![]);
+            m.questions.clear();
+            vec![reply(m)]
+        } else {
+            vec![reply(simple(q))]
+        }
+    }));
+    let a = resolver().resolve(&mut sim, &n("old.example"), rtype::A, false).unwrap();
+    assert_eq!(a_records(&a), [[192, 0, 2, 13]]);
+    assert_eq!(sim.log.iter().map(|l| (l.1, l.4)).collect::<Vec<_>>(), [(S1, true), (S1, false)]);
+}

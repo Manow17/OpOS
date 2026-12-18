@@ -18,7 +18,13 @@
 //! * with an event or an APC routine the call returns 0 and
 //!   ERROR_IO_PENDING, and the event (or APC) comes when the reply is in
 //!   the buffer; IcmpParseReplies then gives the count (kept in the reply's
-//!   Reserved field until then).
+//!   Reserved field until then). A source not ours fails at once there too
+//!   (`iphlpecho.c`); a request that fails later leaves a reply of its
+//!   status (no replies) before the event;
+//! * an ICMP error about the request (TTL expired, unreachable) is a reply
+//!   (the count 1) whose status says so, from the router that sent it; a
+//!   timeout or a request that could not be sent is no reply (0, the
+//!   status as the error).
 
 use crate::nt::{self, AF_INET as SOCK_INET, AF_INET6 as SOCK_INET6};
 use crate::*;
@@ -92,20 +98,37 @@ fn echo(h: usize, req: &EchoRequest, data: &[u8]) -> Result<(EchoReply, Vec<u8>)
     Ok((reply, got))
 }
 
+/// Whether `r` is a reply IcmpSendEcho counts: the echo's, or an ICMP
+/// error about the request (not a timeout, nor a request the stack could
+/// not send: a packet too big for the link is the destination's when the
+/// stack refused it).
+fn counted(r: &EchoReply, dst: &[u8; 16]) -> bool {
+    use ip_status::*;
+    match r.status {
+        SUCCESS => true,
+        REQ_TIMED_OUT | GENERAL_FAILURE => false,
+        PACKET_TOO_BIG => r.from != *dst,
+        // The statuses of ICMP errors (IPv4's, then IPv6's own).
+        DEST_NET_UNREACHABLE..=SOURCE_QUENCH | DEST_UNREACHABLE..=BAD_HEADER => true,
+        _ => false,
+    }
+}
+
 /// Writes an IPv4 reply (ICMP_ECHO_REPLY and its data) at `p`; the
 /// return value IcmpSendEcho gives.
 ///
 /// # Safety
 /// `p` is writable for `size` bytes.
-unsafe fn write_reply4(p: *mut u8, size: usize, r: &EchoReply, data: &[u8], reserved: u16) -> u32 {
+unsafe fn write_reply4(p: *mut u8, size: usize, r: &EchoReply, data: &[u8], reserved: u16, dst: &[u8; 16]) -> u32 {
     let ok = r.status == ip_status::SUCCESS;
+    let count = counted(r, dst);
     let n = if ok { data.len().min(size - REPLY4) } else { 0 };
     let mut b = [0u8; REPLY4];
     b[0..4].copy_from_slice(&r.from[..4]);
     b[4..8].copy_from_slice(&r.status.to_le_bytes());
-    b[8..12].copy_from_slice(&(if ok { r.rtt_ms } else { 0 }).to_le_bytes());
+    b[8..12].copy_from_slice(&(if count { r.rtt_ms } else { 0 }).to_le_bytes());
     b[12..14].copy_from_slice(&(n as u16).to_le_bytes());
-    b[14..16].copy_from_slice(&(if ok { reserved } else { 0 }).to_le_bytes());
+    b[14..16].copy_from_slice(&(if count { reserved } else { 0 }).to_le_bytes());
     b[16..24].copy_from_slice(&(p as u64 + REPLY4 as u64).to_le_bytes());
     if ok {
         b[24] = r.ttl;
@@ -118,15 +141,16 @@ unsafe fn write_reply4(p: *mut u8, size: usize, r: &EchoReply, data: &[u8], rese
         write_bytes(p, &b);
         write_bytes(p.add(REPLY4), &data[..n]);
     }
-    u32::from(ok)
+    u32::from(count)
 }
 
 /// Writes an IPv6 reply (ICMPV6_ECHO_REPLY and its data) at `p`.
 ///
 /// # Safety
 /// `p` is writable for `size` bytes.
-unsafe fn write_reply6(p: *mut u8, size: usize, r: &EchoReply, data: &[u8]) -> u32 {
+unsafe fn write_reply6(p: *mut u8, size: usize, r: &EchoReply, data: &[u8], dst: &[u8; 16]) -> u32 {
     let ok = r.status == ip_status::SUCCESS;
+    let count = counted(r, dst);
     let n = if ok { data.len().min(size - REPLY6) } else { 0 };
     let mut b = [0u8; REPLY6];
     // IPV6_ADDRESS_EX (packed): port, flow information, the address as
@@ -134,13 +158,13 @@ unsafe fn write_reply6(p: *mut u8, size: usize, r: &EchoReply, data: &[u8]) -> u
     b[6..22].copy_from_slice(&r.from);
     b[22..26].copy_from_slice(&r.scope.to_le_bytes());
     b[28..32].copy_from_slice(&r.status.to_le_bytes());
-    b[32..36].copy_from_slice(&(if ok { r.rtt_ms } else { 0 }).to_le_bytes());
+    b[32..36].copy_from_slice(&(if count { r.rtt_ms } else { 0 }).to_le_bytes());
     // SAFETY: the caller's buffer.
     unsafe {
         write_bytes(p, &b);
         write_bytes(p.add(REPLY6), &data[..n]);
     }
-    u32::from(ok)
+    u32::from(count)
 }
 
 /// What a request asks, checked as Windows checks it.
@@ -164,12 +188,30 @@ struct Job {
 }
 
 /// Runs the echo and writes the reply; the count of replies (or 0 and
-/// the error).
-fn run(a: &Ask, keep_count: bool) -> Result<u32, u32> {
-    let (r, data) = echo(a.h, &a.req, &a.data)?;
+/// the error). `later`: the call has returned (an event or APC routine),
+/// so a request that fails still leaves a reply, of its error and no
+/// count, for the parse calls to find.
+fn run(a: &Ask, later: bool) -> Result<u32, u32> {
+    let (r, data) = match echo(a.h, &a.req, &a.data) {
+        Ok(x) => x,
+        Err(e) if later => (EchoReply { status: e, from: a.req.dst, ..EchoReply::default() }, Vec::new()),
+        Err(e) => return Err(e),
+    };
     // SAFETY: the caller's reply buffer, checked to be `size` bytes.
-    let n = unsafe { if a.v6 { write_reply6(a.reply, a.size, &r, &data) } else { write_reply4(a.reply, a.size, &r, &data, u16::from(keep_count)) } };
+    let n = unsafe { if a.v6 { write_reply6(a.reply, a.size, &r, &data, &a.req.dst) } else { write_reply4(a.reply, a.size, &r, &data, u16::from(later), &a.req.dst) } };
     if n == 0 { Err(r.status) } else { Ok(n) }
+}
+
+/// Whether `src` is unspecified or one of the stack's addresses of the
+/// family (an IPv4 loopback address always is); true when the stack
+/// cannot say.
+fn source_ours(v6: bool, src: &[u8; 16]) -> bool {
+    let len = if v6 { 16 } else { 4 };
+    if src[..len].iter().all(|&b| b == 0) || (!v6 && src[0] == 127) {
+        return true;
+    }
+    let family = if v6 { SOCK_INET6 } else { SOCK_INET } as u16;
+    nt::State::read().is_none_or(|s| s.addresses.iter().any(|a| a.family == family && a.addr[..len] == src[..len]))
 }
 
 unsafe extern "system" fn apc_trampoline(job: usize) {
@@ -248,6 +290,10 @@ fn send(v6: bool, h: usize, event: usize, apc: usize, apc_context: usize, src: [
             Ok(n) => n,
             Err(e) => fail(e),
         };
+    }
+    // Measured: a source not ours fails in the call, as without an event.
+    if !source_ours(v6, &src) {
+        return fail(ERROR_INVALID_NETNAME);
     }
     let mut thread = 0;
     if apc != 0 {

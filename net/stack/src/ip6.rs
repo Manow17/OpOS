@@ -234,7 +234,8 @@ fn walk_options(h: &[u8], base: usize, dst_multicast: bool, hop: bool, alert: &m
 /// fragment. For deciding whether an error may be sent about a packet.
 pub fn upper(first: u8, p: &[u8]) -> Option<(u8, usize)> {
     let (mut next, mut at) = (first, 0usize);
-    for _ in 0..MAX_HEADERS {
+    // As many headers as `walk` takes, then the upper layer's.
+    for _ in 0..=MAX_HEADERS {
         let len = match next {
             NH_HOP | NH_ROUTING | NH_DSTOPTS => (usize::from(*p.get(at + 1)?) + 1) * 8,
             NH_FRAGMENT => {

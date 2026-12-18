@@ -2,11 +2,14 @@
 //!
 //! * [`Win`]: `opos_pkg::install::System` on kernel32's files (written
 //!   whole and flushed with FlushFileBuffers before a rename makes them
-//!   count) and advapi32's registry (HKEY_LOCAL_MACHINE).
+//!   count) and advapi32's registry (HKEY_LOCAL_MACHINE); the installer's
+//!   lock is a named mutex ([`LOCK_NAME`]), which the system gives up for
+//!   a process that ends holding it.
 //! * [`Winsock`]: `opos_http::Connector` on ws2_32: getaddrinfo for the
 //!   host (IPv4 and IPv6), a blocking TCP socket, and SO_RCVTIMEO and
 //!   SO_SNDTIMEO on every connection, so a server that stops answering
-//!   ends the download with an error instead of a wait without end.
+//!   ends the download with an error instead of a wait without end; the
+//!   whole download's deadline is on GetTickCount64.
 //! * [`Store`]: the settings (`HKLM\SOFTWARE\OpOS\Store`: `Repository`,
 //!   the URL or folder of the repository) and the operations both
 //!   programs offer, with what they report.
@@ -32,6 +35,9 @@ unsafe extern "system" {
     fn FlushFileBuffers(h: usize) -> i32;
     fn GetEnvironmentVariableW(name: *const u16, buf: *mut u16, size: u32) -> u32;
     fn GetLocalTime(st: *mut [u16; 8]);
+    fn CreateMutexW(sa: usize, owner: i32, name: *const u16) -> usize;
+    fn ReleaseMutex(h: usize) -> i32;
+    fn Sleep(ms: u32);
 }
 
 #[link(name = "advapi32", kind = "raw-dylib")]
@@ -77,11 +83,16 @@ const CREATE_ALWAYS: u32 = 2;
 const INVALID_ATTRIBUTES: u32 = u32::MAX;
 const DIRECTORY: u32 = 0x10;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
 
 /// The store's settings key (under HKLM).
 pub const STORE_KEY: &str = "SOFTWARE\\OpOS\\Store";
 /// How long a receive or send may wait, in milliseconds.
 pub const TIMEOUT_MS: u32 = 15_000;
+/// The installer's lock: a mutex every process that installs opens.
+pub const LOCK_NAME: &str = "OpOS Store installer";
+const WAIT_ABANDONED: u32 = 0x80;
 
 fn last_error() -> u32 {
     // SAFETY: a plain call.
@@ -93,7 +104,11 @@ fn error(what: &str, path: &str, e: u32) -> String {
 }
 
 /// kernel32's files and advapi32's registry.
-pub struct Win;
+#[derive(Default)]
+pub struct Win {
+    /// The lock's mutex while held (0 otherwise).
+    lock: usize,
+}
 
 /// An open registry key, closed when dropped.
 struct Key(usize);
@@ -188,7 +203,20 @@ impl System for Win {
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        opos_winapp::fs::rename(from, to).map_err(|e| format!("cannot move {from} to {to}: {}", opos_winapp::fs::error_text(e)))
+        // A program that has just ended may hold its files a moment longer
+        // (its image until the last handle to its process closes): the
+        // move is tried again for up to 5 s while access is denied.
+        let mut tries = 0;
+        loop {
+            match opos_winapp::fs::rename(from, to) {
+                Err(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) if tries < 100 => {
+                    tries += 1;
+                    // SAFETY: plain call.
+                    unsafe { Sleep(50) };
+                }
+                r => return r.map_err(|e| format!("cannot move {from} to {to}: {}", opos_winapp::fs::error_text(e))),
+            }
+        }
     }
 
     fn remove_tree(&mut self, path: &str) -> Result<(), String> {
@@ -278,6 +306,39 @@ impl System for Win {
         // SAFETY: a SYSTEMTIME.
         unsafe { GetLocalTime(&mut st) };
         (st[0], st[1] as u8, st[3] as u8)
+    }
+
+    fn lock(&mut self) -> Result<(), String> {
+        let name = wide(LOCK_NAME);
+        // SAFETY: a terminated name.
+        let h = unsafe { CreateMutexW(0, 0, name.as_ptr()) };
+        if h == 0 {
+            return Err(format!("the installer's lock cannot be made: {}", opos_winapp::fs::error_text(last_error())));
+        }
+        // SAFETY: our handle. A mutex abandoned by a process that ended is
+        // ours now; recovery finishes what that process left.
+        match unsafe { WaitForSingleObject(h, 0) } {
+            0 | WAIT_ABANDONED => {
+                self.lock = h;
+                Ok(())
+            }
+            _ => {
+                // SAFETY: our handle.
+                unsafe { CloseHandle(h) };
+                Err("another installation is running; try again when it has finished".into())
+            }
+        }
+    }
+
+    fn unlock(&mut self) {
+        if self.lock != 0 {
+            // SAFETY: our mutex, held by this thread.
+            unsafe {
+                ReleaseMutex(self.lock);
+                CloseHandle(self.lock);
+            }
+            self.lock = 0;
+        }
     }
 }
 
@@ -394,6 +455,11 @@ impl Connection for Conn {
         let n = unsafe { recv(self.0.0, buf.as_mut_ptr(), buf.len().min(1 << 20) as i32, 0) };
         if n < 0 { Err(wsa_error()) } else { Ok(n as usize) }
     }
+
+    fn now_ms(&mut self) -> u64 {
+        // SAFETY: a plain call.
+        unsafe { GetTickCount64() }
+    }
 }
 
 /// The store's state shared by both programs: the repository, the keys,
@@ -404,13 +470,15 @@ pub struct Store {
     pub catalogue: Option<Catalogue>,
     /// What the last operation said went wrong.
     pub error: Option<String>,
+    /// Whether an older version may replace a newer one (`oppkg /force`).
+    pub allow_downgrade: bool,
 }
 
 impl Store {
     /// The settings from the registry; `repository` given on the command
     /// line takes the registry's place.
     pub fn new(repository: Option<&str>) -> Store {
-        let mut win = Win;
+        let mut win = Win::default();
         let configured = match repository {
             Some(r) => Some(r.to_string()),
             None => match win.reg_read(STORE_KEY, "Repository") {
@@ -423,24 +491,29 @@ impl Store {
             Some(Err(e)) => (None, Some(format!("The repository is not valid: {e}"))),
             None => (None, Some(format!("No repository is set (HKLM\\{STORE_KEY}, Repository)."))),
         };
-        Store { repository, trusted: opos_pkg::trusted_keys(&mut win), catalogue: None, error }
+        Store { repository, trusted: opos_pkg::trusted_keys(&mut win), catalogue: None, error, allow_downgrade: false }
+    }
+
+    /// The settings without the catalogue, for work on another thread.
+    pub fn settings(&self) -> Store {
+        Store { repository: self.repository.clone(), trusted: self.trusted.clone(), catalogue: None, error: None, allow_downgrade: self.allow_downgrade }
     }
 
     /// Finishes what an interrupted operation left; what it did.
     pub fn recover(&mut self) -> Vec<String> {
-        let mut win = Win;
+        let mut win = Win::default();
         installer(&mut win).recover().unwrap_or_else(|e| vec![format!("recovery failed: {e}")])
     }
 
     pub fn installed(&self) -> Vec<Installed> {
-        let mut win = Win;
+        let mut win = Win::default();
         installer(&mut win).installed()
     }
 
     /// Loads the catalogue; Err holds the message.
     pub fn load(&mut self) -> Result<&Catalogue, String> {
         let Some(repo) = self.repository.clone() else { return Err(self.error.clone().unwrap_or_default()) };
-        let (mut sock, mut win) = (Winsock, Win);
+        let (mut sock, mut win) = (Winsock, Win::default());
         let mut f = store::fetcher(&repo, &mut sock, &mut win);
         match store::load_catalogue(&mut *f, &self.trusted) {
             Ok((c, _key)) => {
@@ -462,7 +535,7 @@ impl Store {
     pub fn install(&mut self, app: &App, progress: &mut dyn FnMut(u8, u64, u64)) -> Result<(), String> {
         let repo = self.repository.clone().ok_or("No repository is set.")?;
         let package = {
-            let (mut sock, mut win) = (Winsock, Win);
+            let (mut sock, mut win) = (Winsock, Win::default());
             let mut f = store::fetcher(&repo, &mut sock, &mut win);
             let size = app.size;
             store::download(&mut *f, app, &self.trusted, &mut |n, t| progress(0, n, t.unwrap_or(size)))?
@@ -471,12 +544,14 @@ impl Store {
     }
 
     pub fn install_package(&mut self, p: &Package, repository: &str, progress: &mut dyn FnMut(u8, u64, u64)) -> Result<(), String> {
-        let mut win = Win;
-        installer(&mut win).install(p, repository, &mut |n, t| progress(1, n, t)).map_err(|e| format!("{} {} could not be installed: {e}", p.manifest.display, p.manifest.version))
+        let mut win = Win::default();
+        let mut i = installer(&mut win);
+        i.allow_downgrade = self.allow_downgrade;
+        i.install(p, repository, &mut |n, t| progress(1, n, t)).map_err(|e| format!("{} {} could not be installed: {e}", p.manifest.display, p.manifest.version))
     }
 
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
-        let mut win = Win;
+        let mut win = Win::default();
         installer(&mut win).remove(name)
     }
 }

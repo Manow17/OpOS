@@ -510,3 +510,138 @@ fn tcp_checksums_are_left_to_the_device_and_trusted_when_it_checked() {
     // Every TCP segment went with its checksum left to the device.
     assert_eq!(d.partial, d.frames.len());
 }
+
+// ------------------------------------------------------ review fixes ----
+
+/// A path MTU learned from one connection applies to a connection a
+/// listener makes later with the same peer: from its first segment.
+#[test]
+fn a_passive_connection_takes_the_path_mtu_already_learned() {
+    let mut h = H::new();
+    let _c = sack_conn(&mut h, 10);
+    let v = h.out();
+    h.after(10 * MS);
+    frag_needed(&mut h, &v[3], 1280, true);
+    let _ = h.out();
+    assert_eq!(h.s.stats.tcp.pmtu_updates, 1);
+    let (_l, p) = h.passive(5000, 65535);
+    assert_eq!(h.s.tcp_info(p.id).unwrap().mss, 1240);
+    h.send(&p, &vec![1u8; 3000]);
+    let segs = h.out();
+    assert!(!segs.is_empty() && segs.iter().all(|s| s.ip_len <= 1280), "{:?}", segs.iter().map(|s| s.ip_len).collect::<Vec<_>>());
+}
+
+/// A closed socket that gets old data again with a new FIN closes
+/// gracefully: the old bytes are not new data.
+#[test]
+fn a_closed_socket_takes_old_data_with_a_fin_gracefully() {
+    let mut h = H::new();
+    let c = h.active(1000, 65535);
+    h.to(&c, 1001, c.us, F_ACK, 65535, b"abc");
+    let _ = h.out();
+    assert_eq!(h.recv(&c).unwrap(), b"abc");
+    h.s.tcp_close(h.now, &mut h.w, c.id).unwrap();
+    let fin = h.one();
+    assert_eq!(fin.flags, F_ACK | F_FIN);
+    h.to(&c, 1001, c.us + 1, F_ACK | F_FIN, 65535, b"abc");
+    let r = h.one();
+    assert_eq!((r.flags, r.ack), (F_ACK, 1005));
+}
+
+/// A window probe the peer SACKs, then takes, leaves nothing on the
+/// scoreboard.
+#[test]
+fn a_sacked_window_probe_leaves_the_scoreboard_clean() {
+    let mut h = H::new();
+    let c = open_with(&mut h, 1000, 1460, 10 * MS, &SACK_OK);
+    h.send(&c, &[7u8; 3000]);
+    let _ = h.out();
+    h.to(&c, 1001, c.us + 1460, F_ACK, 0, &[]);
+    h.after(300 * MS);
+    let p = h.one();
+    assert_eq!(p.data.len(), 1);
+    h.seg(PEER_PORT, c.port, 1001, c.us + 1460, F_ACK, 0, &sack(&[(c.us + 1460, c.us + 1461)]), &[]);
+    h.to(&c, 1001, c.us + 1460, F_ACK, 4000, &[]);
+    let _ = h.out();
+    h.to(&c, 1001, c.us + 2920, F_ACK, 4000, &[]);
+    let _ = h.out();
+    h.to(&c, 1001, c.us + 3000, F_ACK, 4000, &[]);
+    let conn = h.s.tcp_conn(c.id).unwrap();
+    assert_eq!((conn.scoreboard(), conn.pipe()), ((0, 0), 0));
+}
+
+/// Flights of two segments over a 200 µs path; the peer echoes timestamps
+/// or not. Returns the tail-loss probes sent and the smoothed RTT.
+fn sub_ms_flights(with_ts: bool) -> (u64, Option<u64>) {
+    let mut h = H::new();
+    let l = h.s.tcp_open().unwrap();
+    h.s.tcp_bind(l, SockAddr::v4(Ipv4::UNSPECIFIED, 7)).unwrap();
+    h.s.tcp_listen(l, 5).unwrap();
+    let mut o = [&mss_opt(1460)[..], &SACK_OK].concat();
+    if with_ts {
+        o.extend(ts(5000, 0));
+    }
+    h.seg(PEER_PORT, 7, 100, 0, F_SYN, 65_535, &o, &[]);
+    let sa = h.one();
+    h.after(200);
+    let our0 = sa.ts.map(|t| t.0).unwrap_or(0);
+    let ack_opts = |val: u32| if with_ts { ts(5001, val) } else { vec![] };
+    h.seg(PEER_PORT, 7, 101, sa.seq + 1, F_ACK, 65_535, &ack_opts(our0), &[]);
+    let (id, _) = h.s.tcp_accept(l).unwrap();
+    let c = C { id, port: 7, us: sa.seq + 1 };
+    // Two full segments (the timestamps option takes 12 bytes of each).
+    let flight = if with_ts { 2 * 1448 } else { 2 * 1460 };
+    for _ in 0..200 {
+        h.send(&c, &vec![1u8; flight]);
+        let v = h.out();
+        assert!(!v.is_empty());
+        let first = v[0].ts.map(|t| t.0).unwrap_or(0);
+        h.after(200);
+        let last = v.last().unwrap();
+        let end = last.seq.wrapping_add(last.data.len() as u32);
+        h.seg(PEER_PORT, 7, 101, end, F_ACK, 65_535, &ack_opts(first), &[]);
+        let _ = h.out();
+        h.after(300);
+    }
+    (h.s.stats.tcp.tlp_probes, h.s.tcp_info(id).unwrap().srtt_us)
+}
+
+/// RTTs under a millisecond are measured in microseconds whether the
+/// peer uses timestamps or not, so the probe timeout is not zero.
+#[test]
+fn sub_millisecond_rtts_with_timestamps_draw_no_tail_loss_probes() {
+    for with_ts in [false, true] {
+        let (probes, srtt) = sub_ms_flights(with_ts);
+        assert_eq!(probes, 0, "timestamps {with_ts}");
+        assert!(srtt.is_some_and(|s| (150..=300).contains(&s)), "timestamps {with_ts}: srtt {srtt:?}");
+    }
+}
+
+/// A scaled window the peer fills to its edge (the field says 0) reopens
+/// with a window update as the program reads, even in small reads.
+#[test]
+fn small_reads_of_a_full_scaled_window_send_a_window_update() {
+    let mut h = H::new();
+    let c = open_with(&mut h, 1000, 65535, 10 * MS, &ws(0));
+    let mut seq = 1001u32;
+    let total = 65_280usize;
+    let mut sent = 0;
+    while sent < total {
+        let n = (total - sent).min(1460);
+        h.to(&c, seq, c.us, F_ACK, 65535, &vec![5u8; n]);
+        seq += n as u32;
+        sent += n;
+    }
+    h.after(50 * MS);
+    let acks = h.out();
+    assert_eq!(acks.last().map(|a| (a.ack, a.win)), Some((seq, 0)));
+    let mut buf = [0u8; 1000];
+    let mut updates = Vec::new();
+    let mut got = 0;
+    while let Ok(n @ 1..) = h.s.tcp_recv(h.now, &mut h.w, c.id, &mut buf) {
+        got += n;
+        updates.extend(h.out().into_iter().map(|s| (got, s.win)));
+    }
+    assert_eq!(got, total);
+    assert!(updates.first().is_some_and(|u| u.0 <= 3000 && u.1 > 0), "window updates {updates:?}");
+}

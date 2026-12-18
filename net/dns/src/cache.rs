@@ -60,7 +60,9 @@ impl Cache {
             self.entries.swap_remove(k);
             return None;
         }
-        let gone = ((now - e.stored) / 1000) as u32;
+        // `now` may be a little before `stored`: another thread stored
+        // the entry after this one read the clock.
+        let gone = (now.saturating_sub(e.stored) / 1000) as u32;
         Some(match &e.answer {
             Answer::Records(r) => Answer::Records(r.iter().map(|r| Record { ttl: r.ttl.saturating_sub(gone), ..r.clone() }).collect()),
             a => a.clone(),

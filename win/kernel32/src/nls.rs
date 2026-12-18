@@ -1022,8 +1022,9 @@ fn page_readable(addr: usize) -> bool {
 /// catches an access violation in the lstr* functions: the copy stops
 /// where the source could not be read, with what was copied left
 /// unterminated, and the answer is NULL. Here the page the source goes on
-/// into is checked at each page boundary (the first page is taken as
-/// readable, as the caller's pointer).
+/// into is checked at each page boundary, also one inside a unit (a wide
+/// source at an odd address; the first page is taken as readable, as the
+/// caller's pointer).
 unsafe fn copy_n<T: Copy + Default + PartialEq>(d: *mut T, s: *const T, n: i32) -> *mut T {
     if d.is_null() || s.is_null() || n <= 0 {
         return d;
@@ -1032,7 +1033,11 @@ unsafe fn copy_n<T: Copy + Default + PartialEq>(d: *mut T, s: *const T, n: i32) 
     let size = core::mem::size_of::<T>();
     for k in 0..n {
         let at = s as usize + k * size;
-        if k > 0 && at % 4096 < size && !page_readable(at) {
+        // The unit's last byte, and whether a page starts within the unit
+        // (after its first byte, or at it after the first unit).
+        let last = at + size - 1;
+        let new_page = last % 4096 < size && (k > 0 || at % 4096 != 0);
+        if new_page && !page_readable(last) {
             return core::ptr::null_mut();
         }
         // SAFETY: the caller's source, read no further than n units and

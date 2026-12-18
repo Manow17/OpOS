@@ -196,6 +196,9 @@ impl Connection for Conn<'_> {
             }
         }
     }
+    fn now_ms(&mut self) -> u64 {
+        0
+    }
 }
 
 fn script(responses: &[&[&[u8]]]) -> Script {
@@ -285,4 +288,65 @@ fn mutated_responses() {
         }
     }
 
+}
+
+/// Only a scheme before the first `/`, `?` or `#` makes a reference
+/// absolute.
+#[test]
+fn references_with_colons() {
+    let base = url("http://h:81/repo/catalog.txt");
+    assert_eq!(base.join("/x?u=http://a").unwrap().to_string(), "http://h:81/x?u=http://a");
+    assert_eq!(base.join("next?from=http://h/").unwrap().to_string(), "http://h:81/repo/next?from=http://h/");
+    assert_eq!(base.join("a/b://c").unwrap().to_string(), "http://h:81/repo/a/b://c");
+    assert_eq!(base.join("HTTP://other:81/x").unwrap().host, "other");
+    assert!(base.join("https://h:81/x").is_err());
+    assert!(base.join("mailto:x@h").is_err());
+}
+
+/// A server that sends a byte every `step` milliseconds of a head that
+/// never ends; the clock moves only as it does.
+struct Drip {
+    step: u64,
+    now: u64,
+    sent: usize,
+}
+
+struct DripConn<'a>(&'a mut Drip);
+
+impl Connector for Drip {
+    fn connect(&mut self, _host: &str, _port: u16) -> Result<Box<dyn Connection + '_>, String> {
+        Ok(Box::new(DripConn(self)))
+    }
+}
+
+impl Connection for DripConn<'_> {
+    fn send(&mut self, _data: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+    fn receive(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+        let head = b"HTTP/1.1 200 OK\r\nX: ";
+        self.0.now += self.0.step;
+        buf[0] = head.get(self.0.sent).copied().unwrap_or(b'a');
+        self.0.sent += 1;
+        Ok(1)
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.0.now
+    }
+}
+
+/// A server that drips its response ends the download at the deadline,
+/// which grows with the size allowed.
+#[test]
+fn slow_drip() {
+    let mut d = Drip { step: 1000, now: 5_000_000, sent: 0 };
+    assert_eq!(get(&mut d, &url("http://h/x"), Limits::with_body(1024), &mut |_, _| {}), Err(Error::TimedOut));
+    let secs = Limits::with_body(1024).time_ms / 1000;
+    assert!((d.sent as u64).abs_diff(secs) <= 1, "{} bytes in {secs} s", d.sent);
+    // A large download is given longer.
+    let big = Limits::with_body(256 << 20).time_ms;
+    assert!(big > 30 * 60 * 1000 && big < 4 * 3600 * 1000, "{big}");
+    // Bytes that come in time are not cut off.
+    let mut s = script(&[&[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", b"o", b"k"]]);
+    assert_eq!(get(&mut s, &url("http://h/x"), Limits::with_body(10), &mut |_, _| {}).unwrap(), b"ok");
 }

@@ -56,7 +56,7 @@ const REST: (i32, i32) = (1200, 40);
 
 impl Run<'_> {
     /// Frames until `done`, a minute at most (downloads and installs run
-    /// in the store's thread; the screen is quiet meanwhile).
+    /// on the store's worker thread, which posts its progress).
     fn wait_long(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> bool {
         for _ in 0..6 * MAX_FRAMES {
             if done(self) {

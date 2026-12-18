@@ -120,12 +120,12 @@ unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
 static ALLOC: ProcessHeap = ProcessHeap;
 
 /// A zeroed block the program frees through us.
-fn block(size: usize) -> *mut u8 {
+pub(crate) fn block(size: usize) -> *mut u8 {
     // SAFETY: HEAP_ZERO_MEMORY.
     unsafe { RtlAllocateHeap(process_heap(), 8, size) }
 }
 
-fn free_block(p: *mut u8) {
+pub(crate) fn free_block(p: *mut u8) {
     if !p.is_null() {
         // SAFETY: a block of ours.
         unsafe { RtlFreeHeap(process_heap(), 0, p) };
@@ -535,9 +535,10 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Hints, wide: bool
             continue;
         }
         match dns(node, qtype) {
-            // Addresses Windows makes itself (localhost, the computer's
-            // own name) are not subject to AI_ADDRCONFIG.
-            Ok(f) if f.local || config_ok(v4) => {
+            // The computer's own name is not subject to AI_ADDRCONFIG;
+            // localhost is (measured: with no IPv6 address on the host,
+            // Windows leaves ::1 out; with one, it lists it).
+            Ok(f) if config_ok(v4) || (f.local && !f.addrs.iter().all(Addr::is_loopback)) => {
                 is_local |= f.local;
                 if canon.is_none() {
                     canon = f.canon;
@@ -957,28 +958,15 @@ pub unsafe extern "system" fn GetNameInfoW(sa: *const u8, len: i32, host: *mut u
 
 // ------------------------------------------------------ gethostbyname ----
 
-/// The hostent each thread was last given (Windows keeps one per thread;
-/// it lasts until the thread's next call).
-static HOSTENTS: [core::sync::atomic::AtomicUsize; 128] = [const { core::sync::atomic::AtomicUsize::new(0) }; 128];
-static HOSTENT_OWNER: [core::sync::atomic::AtomicUsize; 128] = [const { core::sync::atomic::AtomicUsize::new(0) }; 128];
-
-fn thread_id() -> usize {
-    let teb: *const u8;
-    // SAFETY: GS points at the TEB; ClientId's thread is a field there.
-    unsafe {
-        asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
-        (teb.add(T::CLIENT_ID_THREAD) as *const usize).read()
-    }
-}
-
-/// Keeps `p` as this thread's hostent, freeing the one before.
+/// Keeps `p` as this thread's hostent (Windows keeps one per thread; it
+/// lasts until the thread's next call, or its end), freeing the one
+/// before. A thread with no ThreadData (no memory for it) keeps none: its
+/// hostents are never freed.
 fn keep_hostent(p: *mut u8) {
-    use core::sync::atomic::Ordering::*;
-    let me = thread_id();
-    let slot = (0..HOSTENTS.len()).find(|&k| HOSTENT_OWNER[k].load(Acquire) == me).or_else(|| (0..HOSTENTS.len()).find(|&k| HOSTENT_OWNER[k].compare_exchange(0, me, AcqRel, Acquire).is_ok()));
-    let k = slot.unwrap_or(me % HOSTENTS.len());
-    HOSTENT_OWNER[k].store(me, Release);
-    free_block(HOSTENTS[k].swap(p as usize, AcqRel) as *mut u8);
+    if let Ok(d) = super::thread_data() {
+        // SAFETY: the running thread's own block.
+        free_block(core::mem::replace(unsafe { &mut (*d).hostent }, p));
+    }
 }
 
 /// A HOSTENT (x64: name, aliases, type and length, address list) in one

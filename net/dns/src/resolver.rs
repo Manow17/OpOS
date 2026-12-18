@@ -286,7 +286,7 @@ impl Resolver {
                         self.stats.ignored += 1;
                         continue;
                     }
-                    let Some(mut msg) = Message::parse(&buf[..n.min(buf.len())]).ok().filter(|m| answers(m, id, name, qtype)) else {
+                    let Some(mut msg) = Message::parse(&buf[..n.min(buf.len())]).ok().filter(|m| answers(m, id, name, qtype) || (edns && bare_formerr(m, id))) else {
                         self.stats.ignored += 1;
                         continue;
                     };
@@ -416,18 +416,25 @@ impl Resolver {
     }
 }
 
+/// Whether `m` is a FORMERR to the query `id` that does not repeat the
+/// question: what old servers answer a query with EDNS(0) (RFC 1035 does
+/// not ask a FORMERR to carry the question).
+fn bare_formerr(m: &Message, id: u16) -> bool {
+    m.header.id == id && m.header.qr && m.header.opcode == 0 && m.questions.is_empty() && m.rcode() == rcode::FORMERR
+}
+
 /// The servers still to be asked: not failed, on an adapter not ruled out.
 fn live(servers: &[Server], failed: &[(Server, u16)], ruled_out: &[u32]) -> Vec<Server> {
     servers.iter().copied().filter(|s| !failed.iter().any(|(f, _)| f == s) && !ruled_out.contains(&s.adapter)).collect()
 }
 
 /// Whether `m` is a response to the query `id` for `name` and `qtype`.
+/// (Records beyond the 64 kept of a section do not make it a stranger's.)
 pub fn answers(m: &Message, id: u16, name: &Name, qtype: u16) -> bool {
     m.header.id == id
         && m.header.qr
         && m.header.opcode == 0
         && m.questions.len() == 1
-        && m.skipped == 0
         && m.questions[0].name == *name
         && m.questions[0].qtype == qtype
         && m.questions[0].qclass == message::CLASS_IN

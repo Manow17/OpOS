@@ -4236,7 +4236,10 @@ since piece 8 both families reach TCP.
   close (CLOSING), and the segment-arrival steps in the RFC's order. In
   SYN-SENT an ACK outside ISS..SND.NXT draws a RST (unless it is one), a
   RST counts only with an acceptable ACK, and a SYN without an ACK means
-  a simultaneous open. In the synchronized states the sequence check is
+  a simultaneous open. A refused SYN is sent twice more, 500 ms apart,
+  before the connect fails with WSAECONNREFUSED (since piece 13; Windows
+  11 tries for about 2 s, measured on 127.0.0.1). In the synchronized
+  states the sequence check is
   the RFC's four cases (a zero window takes only a segment at RCV.NXT); a
   segment that fails it draws an ACK (not when it is a RST).
 * **RFC 5961:** a RST is acted on only when its sequence number is
@@ -4246,8 +4249,14 @@ since piece 8 both families reach TCP.
   the largest window the peer has offered up to SND.NXT; one outside that
   (too old, or for data never sent) is dropped with a challenge ACK.
   Challenge ACKs come
-  from one bucket for the stack: ten, one more each 500 ms (RFC 5961's
-  example of ten in five seconds; Windows's figure is not visible).
+  from a bucket per connection: ten, one more each 500 ms (RFC 5961's
+  example of ten in five seconds; Windows's figure is not visible), and
+  from a limit for the stack of up to 1,000 a second whose size is drawn
+  anew each second (since piece 13: one bucket for the stack let an
+  off-path sender count another connection's challenge ACKs, RFC 5961's
+  CVE-2016-5696). A SYN that finds a connection in TIME-WAIT opens a new
+  one when its timestamp or sequence number is newer (RFC 6191), the new
+  ISN above the old connection's.
 * **Initial sequence numbers (RFC 6528):** a keyed hash of the four-tuple
   (ChaCha20 under a 256-bit secret from the kernel's generator, the
   addresses and ports chained through it) plus a clock that ticks every
@@ -4281,11 +4290,17 @@ since piece 8 both families reach TCP.
   largest window the peer has offered. A zero window starts the persist
   timer: one-byte probes on the RTO's back-off, which never end the
   connection while they are answered.
-* **Delayed ACKs:** every second full segment at once, otherwise after
+* **Delayed ACKs:** every second segment at once (RFC 5681 asks at least
+  every second full one; Windows counts segments too), otherwise after
   40 ms (Windows 11's "Delayed Ack timeout 40ms, frequency 2"); at once
   for out-of-order data, for a segment that fills a hole, for a FIN and
-  for a window update. **Nagle** (on unless TCP_NODELAY): a short
-  segment waits while data is unacknowledged.
+  for a window update; on loopback, for a short segment as soon as the
+  program has read all there is (since piece 13: Nagle's short segment
+  waited 40 ms for the delayed ACK of the one before, where Windows
+  delivers at once; an ACK at once for every loopback segment let each
+  short write go alone, nothing outstanding for Nagle to merge behind,
+  and bulk loopback TCP sent 2.5 times the segments). **Nagle** (on unless TCP_NODELAY): a
+  short segment waits while data is unacknowledged.
 * **Out of order:** data inside the window is kept in at most 256
   separate ranges per connection (a segment that would make more is
   dropped), merged as holes fill, and acknowledged at once with a
@@ -4296,9 +4311,10 @@ since piece 8 both families reach TCP.
 * **Closing:** FIN after the queued data; FIN-WAIT-2 waits 120 s for the
   peer's FIN once the socket is closed; TIME-WAIT is 2 MSL = 120 s
   (`TcpTimedWaitDelay`'s default) and is taken back early (oldest first)
-  when the stack runs out of room for a new connection. A closed socket
-  waiting in TIME-WAIT does not hold its port against a new bind (since
-  piece 8, as Windows: piece 7 found a listener refused beside one). Closing a socket
+  when the stack runs out of room for a new connection. A connection
+  in TIME-WAIT does not hold its port against a new bind, its socket
+  closed or not (since piece 8, as Windows: piece 7 found a listener
+  refused beside one; piece 13 measured the socket still open). Closing a socket
   with unread data, or getting data after it was closed, resets the
   connection (RFC 9293 3.10.4 and 2525). **Keep-alives** (when asked
   for): after two hours idle, then each second, ten unanswered and the

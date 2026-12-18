@@ -20,7 +20,7 @@
 //! * a socket made without WSA_FLAG_OVERLAPPED does its I/O synchronously:
 //!   an overlapped call on it waits until it is done.
 
-use super::{CloseHandle, CreateEventW, NtDeviceIoControlFile, ResetEvent, STATUS_PENDING, SetEvent, WaitForMultipleObjectsEx, WaitForSingleObject, Wait, abi, asyncsel, call, done, fail, info, open_with, started, wsa, wsa_of};
+use super::{CloseHandle, CreateEventW, NtDeviceIoControlFile, ResetEvent, STATUS_PENDING, SetEvent, Sleep, WaitForMultipleObjectsEx, WaitForSingleObject, Wait, abi, asyncsel, call, caller_flags, done, fail, info, open_with, started, wsa, wsa_of};
 use opos_winabi::afd::status as st;
 
 /// WSAOVERLAPPED.
@@ -45,7 +45,7 @@ const STATUS_CANCELLED: i32 = st::CANCELLED;
 /// The completion routine's APC: calls the caller's routine with the
 /// Winsock error, the bytes moved, the OVERLAPPED (whose first fields are
 /// the status block) and the flags.
-unsafe extern "system" fn completion(routine: usize, iosb: *mut [u64; 2], _reserved: usize) {
+pub(crate) unsafe extern "system" fn completion(routine: usize, iosb: *mut [u64; 2], _reserved: usize) {
     // SAFETY: the kernel passes the status block it completed.
     let (status, n) = unsafe { ((*iosb)[0] as u32 as i32, (*iosb)[1] as u32) };
     let error = if status == 0 { 0 } else { abi::wsa_overlapped_error(status) };
@@ -233,7 +233,7 @@ pub(crate) unsafe fn receive(s: usize, bufs: *const WsaBuf, count: u32, received
     let no_count = received.is_null() && ov.is_null();
     let received = if no_count { &mut scratch as *mut u32 } else { received };
     // SAFETY: the caller's flags.
-    let f = unsafe { flags.read() };
+    let f = caller_flags(unsafe { flags.read() })?;
     let t = transfer(f, bufs, count, from, 0, from_len, !ov.is_null());
     // SAFETY: the caller's buffers.
     let r = unsafe { issue(s, abi::RECV, t.as_ptr(), 40, core::ptr::null_mut(), 0, ov, routine, Wait::Recv) };
@@ -266,7 +266,7 @@ pub(crate) unsafe fn transmit(s: usize, bufs: *const WsaBuf, count: u32, sent: *
     } else {
         (to_len as usize).min(abi::MAX_ADDRESS) as u32
     };
-    let t = transfer(flags, bufs, count, to, to_len, 0, !ov.is_null());
+    let t = transfer(caller_flags(flags)?, bufs, count, to, to_len, 0, !ov.is_null());
     // SAFETY: the caller's buffers.
     let r = unsafe { issue(s, abi::SEND, t.as_ptr(), 40, core::ptr::null_mut(), 0, ov, routine, Wait::Send) };
     if matches!(r, Err(wsa::WSAEWOULDBLOCK)) {
@@ -358,16 +358,25 @@ pub unsafe extern "system" fn WSAGetOverlappedResult(s: usize, ov: *mut Overlapp
             return Err(wsa::WSAEFAULT);
         }
         // SAFETY: the caller's OVERLAPPED, which the kernel writes.
-        let pending = unsafe { core::ptr::read_volatile(&(*ov).internal) } == STATUS_PENDING as u64;
-        if pending {
-            if wait == 0 {
-                return Err(wsa::WSA_IO_INCOMPLETE);
+        let pending = || unsafe { core::ptr::read_volatile(&(*ov).internal) } == STATUS_PENDING as u64;
+        if pending() && wait == 0 {
+            return Err(wsa::WSA_IO_INCOMPLETE);
+        }
+        // SAFETY: as above.
+        let event = unsafe { (*ov).event } & !1;
+        let mut waits = 0u32;
+        // Until the request is done: the event (or the socket's handle) may
+        // also be signaled by another request.
+        while pending() {
+            if waits > 0 {
+                // SAFETY: a plain call (a signal left by another request
+                // stays: no spinning on it).
+                unsafe { Sleep(1) };
             }
-            // SAFETY: as above.
-            let event = unsafe { (*ov).event } & !1;
             // SAFETY: the OVERLAPPED's event, or the socket (signaled when
             // its I/O completes).
             unsafe { WaitForSingleObject(if event != 0 { event } else { s }, u32::MAX) };
+            waits += 1;
         }
         // SAFETY: written by the kernel.
         let (status, n) = unsafe { (core::ptr::read_volatile(&(*ov).internal) as u32 as i32, core::ptr::read_volatile(&(*ov).internal_high)) };

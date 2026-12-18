@@ -250,10 +250,13 @@ impl Endpoint {
             }
         }
         i.ev.recorded &= !events;
-        drop(i);
+        // Reset under the lock, as Windows does it in one step with the
+        // copy: an event recorded just after (which sets it under the same
+        // lock) is not lost.
         if let Some(e) = reset {
             e.reset();
         }
+        drop(i);
         out
     }
 }

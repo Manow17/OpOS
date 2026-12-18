@@ -20,9 +20,11 @@
 //!   written). A package that fails a check is refused: a message box
 //!   says why, and nothing is installed. Remove asks first. Enter in the
 //!   list installs or updates the chosen app, Delete removes it.
-//! * The work runs in the window's own thread; the progress bar and the
-//!   status line are drawn as the work goes (the window answers nothing
-//!   else meanwhile).
+//! * The work runs on a thread of its own, so the window stays live: the
+//!   thread posts its progress (the bar and the status line follow it)
+//!   and, at the end, what it did. Meanwhile the buttons are off, and
+//!   closing the window waits for the work to end (an install is never
+//!   cut short by the store itself).
 //!
 //! The store logs what it does ("store: ..."): the GUI test checks the
 //! log. The time an install takes (download, checks, files and
@@ -35,6 +37,7 @@ extern crate alloc;
 
 mod layout;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -58,16 +61,11 @@ pub extern "C" fn __CxxFrameHandler3() -> i32 {
     1
 }
 
-#[link(name = "user32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn GetDC(h: usize) -> usize;
-    fn ReleaseDC(h: usize, dc: usize) -> i32;
-}
-
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn QueryPerformanceCounter(c: *mut i64) -> i32;
     fn QueryPerformanceFrequency(f: *mut i64) -> i32;
+    fn CreateThread(sa: usize, stack: usize, start: extern "system" fn(usize) -> u32, parameter: usize, flags: u32, id: *mut u32) -> usize;
 }
 
 const CLASS: &str = "OpOS Store";
@@ -79,6 +77,10 @@ const EN_CHANGE: u32 = 0x300;
 const VK_RETURN: u32 = 0x0D;
 const VK_DELETE: u32 = 0x2E;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
+/// From the worker: progress (wParam the stage, lParam the percentage),
+/// and the end (lParam a `Box<Done>`).
+const WM_APP_PROGRESS: u32 = WM_APP + 1;
+const WM_APP_DONE: u32 = WM_APP + 2;
 const DT_WORDBREAK: u32 = 0x10;
 
 const TEXT: u32 = 0x1B1F26;
@@ -110,8 +112,12 @@ struct Ui {
     selected: Option<String>,
     /// What the status line says, and whether it is an error.
     status: (String, bool),
-    /// (stage, bytes, total) while working.
+    /// (stage, done, total) while working.
     progress: Option<(u8, u64, u64)>,
+    /// What the worker is doing ("Hello App 1.0"), while it works.
+    busy: Option<String>,
+    /// Whether the window closes when the work ends.
+    close_when_done: bool,
     accent: u32,
     bold: usize,
     title_font: usize,
@@ -181,6 +187,8 @@ fn run() -> u32 {
         selected: None,
         status: (String::new(), false),
         progress: None,
+        busy: None,
+        close_when_done: false,
         accent: opos_winabi::user::accent_of(desktop_settings()),
         bold: gdi::bold_font(13),
         title_font: gdi::bold_font(20),
@@ -266,7 +274,8 @@ impl Ui {
         let sel = self.selected.as_ref().and_then(|s| self.rows.iter().position(|&i| self.apps()[i].name == *s));
         let chosen = self.chosen();
         let st = chosen.as_ref().map(|a| self.status_of(a));
-        let enable = [st == Some(Status::NotInstalled), st == Some(Status::UpdateAvailable), matches!(st, Some(Status::Installed | Status::UpdateAvailable)), true];
+        let idle = self.busy.is_none();
+        let enable = [st == Some(Status::NotInstalled), st == Some(Status::UpdateAvailable), matches!(st, Some(Status::Installed | Status::UpdateAvailable)), true].map(|on| on && idle);
         // SAFETY: plain messages to our controls.
         unsafe {
             SendMessageW(self.list, LB_SETCURSEL, sel.map_or(usize::MAX, |i| i), 0);
@@ -373,50 +382,88 @@ impl Ui {
         (self.rows.len() as i32) * layout::ROW > l.list[3] - l.list[1] - 4
     }
 
-    /// Installs or updates the chosen app. Err holds the message for the
-    /// box.
+    /// Starts installing or updating the chosen app. Err holds the
+    /// message for the box.
     fn install(&mut self) -> Result<(), String> {
         let a = self.chosen().ok_or("Choose an app first.")?;
         let update = self.status_of(&a) == Status::UpdateAvailable;
-        let what = format!("{} {}", a.display, a.version);
-        let t0 = now_us();
-        let mut bottom = Bottom { main: self.main, accent: self.accent, progress: &mut self.progress, status: &mut self.status };
-        let r = self.store.install(&a, &mut |stage, n, total| bottom.show(stage, n, total, &what));
-        let us = now_us().saturating_sub(t0);
-        self.progress = None;
-        self.installed = self.store.installed();
-        match r {
-            Ok(()) => {
-                let verb = if update { "updated" } else { "installed" };
-                say!("store: {verb} {} {}", a.name, a.version);
-                if !update {
-                    say!("OPOS-METRIC store_install bytes={} ms={}.{:03}", a.size, us / 1000, us % 1000);
-                }
-                self.status = (format!("{} {what}.", if update { "Updated to" } else { "Installed" }), false);
-                Ok(())
-            }
-            Err(e) => {
-                say!("store: refused: {e}");
-                self.status = (format!("{what} was not installed."), true);
-                Err(e)
-            }
-        }
+        self.start(Work::Install { app: a, update })
     }
 
     fn remove(&mut self, a: &App) -> Result<(), String> {
-        let r = self.store.remove(&a.name);
+        self.start(Work::Remove(a.clone()))
+    }
+
+    /// Hands `work` to a thread of its own.
+    fn start(&mut self, work: Work) -> Result<(), String> {
+        let what = format!("{} {}", work.app().display, work.app().version);
+        let stage = if matches!(work, Work::Remove(_)) { 2 } else { 0 };
+        let job = Box::into_raw(Box::new(Job { main: self.main, store: self.store.settings(), work }));
+        // SAFETY: the thread takes the job; it is ours again if none starts.
+        let t = unsafe { CreateThread(0, 0, worker, job as usize, 0, core::ptr::null_mut()) };
+        if t == 0 {
+            // SAFETY: the Box above, which no thread took.
+            drop(unsafe { Box::from_raw(job) });
+            return Err("The App Store could not start its work.".into());
+        }
+        // SAFETY: the thread's handle, not needed.
+        unsafe { CloseHandle(t) };
+        self.busy = Some(what);
+        self.on_progress(stage, 0);
+        self.sync();
+        Ok(())
+    }
+
+    /// The worker's progress (stage 0 downloading, 1 installing, 2
+    /// removing): the bar and the status line again.
+    fn on_progress(&mut self, stage: u8, pct: u64) {
+        let Some(what) = &self.busy else { return };
+        self.status = match stage {
+            0 => (format!("Downloading {what}... {pct}%"), false),
+            1 => (format!("Installing {what}... {pct}%"), false),
+            _ => (format!("Removing {what}..."), false),
+        };
+        self.progress = (stage < 2).then_some((stage, pct, 100));
+        let (w, h) = app::client_size(self.main);
+        let r = [0, Layout::of(w, h).status[1], w, h];
+        // SAFETY: a plain call.
+        unsafe { InvalidateRect(self.main, &r, 0) };
+    }
+
+    /// The worker's end: what it did, logged and shown; the caption and
+    /// text of a box to show when it failed.
+    fn finish(&mut self, d: Done) -> Option<(&'static str, String)> {
+        self.busy = None;
+        self.progress = None;
         self.installed = self.store.installed();
-        match &r {
-            Ok(()) => {
+        let failed = match (d.work, d.result) {
+            (Work::Install { app: a, update }, Ok(())) => {
+                let verb = if update { "updated" } else { "installed" };
+                say!("store: {verb} {} {}", a.name, a.version);
+                if !update {
+                    say!("OPOS-METRIC store_install bytes={} ms={}.{:03}", a.size, d.us / 1000, d.us % 1000);
+                }
+                self.status = (format!("{} {} {}.", if update { "Updated to" } else { "Installed" }, a.display, a.version), false);
+                None
+            }
+            (Work::Install { app: a, .. }, Err(e)) => {
+                say!("store: refused: {e}");
+                self.status = (format!("{} {} was not installed.", a.display, a.version), true);
+                Some((NOT_INSTALLED, e))
+            }
+            (Work::Remove(a), Ok(())) => {
                 say!("store: removed {}", a.name);
                 self.status = (format!("Removed {}.", a.display), false);
+                None
             }
-            Err(e) => {
+            (Work::Remove(a), Err(e)) => {
                 say!("store: cannot remove {}: {e}", a.name);
                 self.status = (format!("{} was not removed.", a.display), true);
+                Some((NOT_REMOVED, e))
             }
-        }
-        r
+        };
+        self.sync();
+        failed
     }
 
     fn handle(&mut self, h: usize, m: u32, wp: usize, lp: isize) -> Option<isize> {
@@ -441,6 +488,7 @@ impl Ui {
                 }
                 _ => return None,
             },
+            WM_CLOSE if self.busy.is_some() => self.close_when_done = true,
             WM_SETFOCUS => {
                 // SAFETY: a plain call.
                 unsafe { SetFocus(self.list) };
@@ -464,36 +512,60 @@ impl Ui {
     }
 }
 
-/// The bottom line while work runs: drawn at once, since the work runs
-/// in the window's thread and no WM_PAINT comes until it ends.
-struct Bottom<'a> {
-    main: usize,
-    accent: u32,
-    progress: &'a mut Option<(u8, u64, u64)>,
-    status: &'a mut (String, bool),
+/// What the worker does.
+enum Work {
+    Install { app: App, update: bool },
+    Remove(App),
 }
 
-impl Bottom<'_> {
-    fn show(&mut self, stage: u8, n: u64, total: u64, what: &str) {
-        let pct = |n: u64, t: u64| if t == 0 { 100 } else { n.min(t) * 100 / t };
-        if self.progress.map(|(s, n0, t0)| (s, pct(n0, t0))) == Some((stage, pct(n, total))) {
-            return;
-        }
-        *self.progress = Some((stage, n, total));
-        *self.status = (format!("{} {what}... {}%", if stage == 0 { "Downloading" } else { "Installing" }, pct(n, total)), false);
-        let (w, h) = app::client_size(self.main);
-        let l = Layout::of(w, h);
-        // SAFETY: our window's device context, released below.
-        unsafe {
-            let dc = GetDC(self.main);
-            if dc != 0 {
-                if let Some(off) = Offscreen::new(dc, [0, l.status[1], w, h]) {
-                    paint_bottom(off.dc, &l, w, h, self.accent, *self.progress, self.status);
-                }
-                ReleaseDC(self.main, dc);
-            }
+impl Work {
+    fn app(&self) -> &App {
+        match self {
+            Work::Install { app, .. } | Work::Remove(app) => app,
         }
     }
+}
+
+/// The worker's job: the window to tell, the store's settings, the work.
+struct Job {
+    main: usize,
+    store: Store,
+    work: Work,
+}
+
+/// What the worker did, and how long it took (microseconds).
+struct Done {
+    work: Work,
+    result: Result<(), String>,
+    us: u64,
+}
+
+/// The worker thread: does `parameter`'s job (a `Box<Job>`), posting its
+/// progress and then a `Box<Done>` to the window.
+extern "system" fn worker(parameter: usize) -> u32 {
+    // SAFETY: the Box `Ui::start` gave this thread.
+    let Job { main, mut store, work } = *unsafe { Box::from_raw(parameter as *mut Job) };
+    let t0 = now_us();
+    let mut last = None;
+    let mut progress = |stage: u8, n: u64, total: u64| {
+        let pct = if total == 0 { 100 } else { n.min(total) * 100 / total };
+        if last != Some((stage, pct)) {
+            last = Some((stage, pct));
+            // SAFETY: a plain call.
+            unsafe { PostMessageW(main, WM_APP_PROGRESS, usize::from(stage), pct as isize) };
+        }
+    };
+    let result = match &work {
+        Work::Install { app, .. } => store.install(app, &mut progress),
+        Work::Remove(app) => store.remove(&app.name),
+    };
+    let done = Box::into_raw(Box::new(Done { work, result, us: now_us().saturating_sub(t0) }));
+    // SAFETY: the window takes the Box; it is ours again if the post fails.
+    if unsafe { PostMessageW(main, WM_APP_DONE, 0, done as isize) } == 0 {
+        // SAFETY: the Box above, which nobody took.
+        drop(unsafe { Box::from_raw(done) });
+    }
+    0
 }
 
 /// The progress bar and the status line.
@@ -577,28 +649,20 @@ unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isi
                 });
             }
             Action::Install => {
-                let can = STATE.with(|ui| ui.chosen().is_some_and(|a| ui.status_of(&a) != Status::Installed)).unwrap_or(false);
+                let can = STATE.with(|ui| ui.busy.is_none() && ui.chosen().is_some_and(|a| ui.status_of(&a) != Status::Installed)).unwrap_or(false);
                 if can {
-                    if let Some(Err(e)) = STATE.with(|ui| {
-                        let r = ui.install();
-                        ui.sync();
-                        r
-                    }) {
+                    if let Some(Err(e)) = STATE.with(|ui| ui.install()) {
                         message(h, NOT_INSTALLED, &e, MB_OK | MB_ICONERROR);
                     }
                 }
             }
             Action::Remove => {
-                let chosen = STATE.with(|ui| ui.chosen().filter(|a| ui.installed_of(&a.name).is_some())).flatten();
+                let chosen = STATE.with(|ui| ui.chosen().filter(|a| ui.busy.is_none() && ui.installed_of(&a.name).is_some())).flatten();
                 if let Some(a) = chosen {
                     let yes = message(h, REMOVE_APP, &format!("Remove {}?\n\nIts folder and everything in it are deleted.", a.display), MB_YESNO | MB_ICONEXCLAMATION | MB_DEFBUTTON2) == IDYES;
                     say!("store: remove {}? {}", a.name, if yes { "yes" } else { "no" });
                     if yes {
-                        if let Some(Err(e)) = STATE.with(|ui| {
-                            let r = ui.remove(&a);
-                            ui.sync();
-                            r
-                        }) {
+                        if let Some(Err(e)) = STATE.with(|ui| ui.remove(&a)) {
                             message(h, NOT_REMOVED, &e, MB_OK | MB_ICONERROR);
                         }
                     }
@@ -606,6 +670,34 @@ unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isi
             }
         }
         return ret;
+    }
+    match m {
+        WM_APP_PROGRESS => {
+            STATE.with(|ui| ui.on_progress(wp as u8, lp as u64));
+            return 0;
+        }
+        WM_APP_DONE => {
+            // SAFETY: the Box the worker posted, taken once.
+            let mut done = Some(unsafe { Box::from_raw(lp as *mut Done) });
+            match STATE.with(|ui| (done.take().and_then(|d| ui.finish(*d)), ui.close_when_done)) {
+                Some((failed, close)) => {
+                    if close {
+                        // SAFETY: our window.
+                        unsafe { DestroyWindow(h) };
+                    } else if let Some((caption, text)) = failed {
+                        message(h, caption, &text, MB_OK | MB_ICONERROR);
+                    }
+                }
+                // A handler further up has the state (never seen): later.
+                None => {
+                    let lp = done.map_or(0, |d| Box::into_raw(d) as isize);
+                    // SAFETY: the Box goes back into the queue.
+                    unsafe { PostMessageW(h, WM_APP_DONE, 0, lp) };
+                }
+            }
+            return 0;
+        }
+        _ => {}
     }
     if let Some(Some(r)) = STATE.with(|ui| ui.handle(h, m, wp, lp)) {
         return r;

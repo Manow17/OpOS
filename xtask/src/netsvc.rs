@@ -12,6 +12,8 @@
 //!   N bytes of the pattern, or `bad ...`).
 //! * [`HttpRepo`]: an HTTP/1.1 server of the App Store's test
 //!   repositories (the GUI test's store scenes).
+//! * [`HttpSite`]: a small web site with persistent connections, chunked
+//!   bodies and redirects (the C tests' HTTP downloader).
 
 use crate::netpeer::tcp::pattern;
 use std::io::{Read, Write};
@@ -271,6 +273,159 @@ fn http_serve(mut s: TcpStream, files: &std::collections::BTreeMap<String, Vec<u
     Ok(())
 }
 
+/// The C tests' web site (Phase 6 piece 13), for the HTTP downloader of
+/// `net/tests/apps`: HTTP/1.1 with persistent connections (requests are
+/// answered in turn until the client closes, says `Connection: close` or
+/// is quiet for 60 s). Listens on 127.0.0.1 and, on the same port when it
+/// is free there, on ::1 (Windows's `localhost` is ::1 first). Every
+/// answer is the same on every run (no dates), so what the downloader
+/// prints can be compared with Windows.
+///
+/// | Path | Answer |
+/// | --- | --- |
+/// | `/hello.txt` | 200, a line of text, Content-Length |
+/// | `/big.bin` | 200, 1 MiB of [`pattern`], Content-Length |
+/// | `/chunked.txt` | 200, chunked: chunks of 1 to 1,000 bytes, one with an extension, a trailer |
+/// | `/close.txt` | 200 without a length: the body ends when the server closes |
+/// | `/moved` | 301 to `http://<the request's Host>/hello.txt` |
+/// | `/found` | 302 to `big.bin` (relative) |
+/// | `/loop` | 302 to `/loop` |
+/// | anything else | 404 with a short body |
+pub struct HttpSite {
+    pub port: u16,
+    /// Requests answered.
+    pub served: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl HttpSite {
+    pub fn start() -> Result<HttpSite, String> {
+        let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("web site on 127.0.0.1: {e}"))?;
+        let port = l.local_addr().map_err(|e| e.to_string())?.port();
+        let l6 = TcpListener::bind(("::1", port)).ok();
+        let served = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        for l in std::iter::once(l).chain(l6) {
+            l.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let (n, halt) = (served.clone(), stop.clone());
+            thread::spawn(move || {
+                while !halt.load(Ordering::Relaxed) {
+                    match l.accept() {
+                        Ok((s, _)) => {
+                            let n = n.clone();
+                            thread::spawn(move || site_serve(s, &n));
+                        }
+                        Err(_) => thread::sleep(Duration::from_millis(20)),
+                    }
+                }
+            });
+        }
+        Ok(HttpSite { port, served, stop })
+    }
+}
+
+impl Drop for HttpSite {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The site's answer to `path` asked with `host` (the Host header).
+/// The bool: the connection ends after it.
+fn site_answer(path: &str, host: &str) -> (Vec<u8>, bool) {
+    let head = |status: &str, kind: &str, len: usize, extra: &str| format!("HTTP/1.1 {status}\r\nServer: opos-test-site\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\n{extra}\r\n").into_bytes();
+    let with_body = |mut h: Vec<u8>, body: &[u8]| {
+        h.extend_from_slice(body);
+        h
+    };
+    match path {
+        "/hello.txt" => {
+            let body = b"Hello from the test site.\n";
+            (with_body(head("200 OK", "text/plain", body.len(), ""), body), false)
+        }
+        "/big.bin" => {
+            let body: Vec<u8> = (0..1 << 20).map(pattern).collect();
+            (with_body(head("200 OK", "application/octet-stream", body.len(), ""), &body), false)
+        }
+        "/chunked.txt" => {
+            let mut out = b"HTTP/1.1 200 OK\r\nServer: opos-test-site\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            let text: Vec<u8> = (0..5000).map(|i| b"abcdefghijklmnopqrstuvwxyz\n"[i % 27]).collect();
+            let (mut at, mut size, mut k) = (0, 1, 0);
+            while at < text.len() {
+                let n = size.min(text.len() - at);
+                let ext = if k == 3 { ";note=\"an extension\"" } else { "" };
+                out.extend_from_slice(format!("{n:X}{ext}\r\n").as_bytes());
+                out.extend_from_slice(&text[at..at + n]);
+                out.extend_from_slice(b"\r\n");
+                at += n;
+                size = (size * 3 + 7) % 1000 + 1;
+                k += 1;
+            }
+            out.extend_from_slice(b"0\r\nX-Checked: yes\r\n\r\n");
+            (out, false)
+        }
+        "/close.txt" => {
+            let mut out = b"HTTP/1.1 200 OK\r\nServer: opos-test-site\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".to_vec();
+            for i in 0..300 {
+                out.extend_from_slice(format!("line {i} of a body that ends with the connection\n").as_bytes());
+            }
+            (out, true)
+        }
+        "/moved" => (head("301 Moved Permanently", "text/plain", 0, &format!("Location: http://{host}/hello.txt\r\n")), false),
+        "/found" => (head("302 Found", "text/plain", 0, "Location: big.bin\r\n"), false),
+        "/loop" => (head("302 Found", "text/plain", 0, "Location: /loop\r\n"), false),
+        _ => {
+            let body = b"Not found here.\n";
+            (with_body(head("404 Not Found", "text/plain", body.len(), ""), body), false)
+        }
+    }
+}
+
+/// One connection of [`HttpSite`]: its requests in turn.
+fn site_serve(mut s: TcpStream, served: &AtomicU64) {
+    let _ = s.set_nonblocking(false);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+    let mut pending: Vec<u8> = Vec::new();
+    let mut b = [0u8; 4096];
+    loop {
+        let end = loop {
+            if let Some(i) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            match s.read(&mut b) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => pending.extend_from_slice(&b[..n]),
+            }
+            if pending.len() > 16 * 1024 {
+                return;
+            }
+        };
+        let head: Vec<u8> = pending.drain(..end).collect();
+        let text = String::from_utf8_lossy(&head).into_owned();
+        let mut lines = text.split("\r\n");
+        let mut words = lines.next().unwrap_or("").split_whitespace();
+        let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let header = |name: &str| text.split("\r\n").skip(1).find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
+        let host = header("Host").unwrap_or_default();
+        let (out, mut close) = if method == "GET" {
+            site_answer(path, &host)
+        } else {
+            (b"HTTP/1.1 405 Method Not Allowed\r\nServer: opos-test-site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(), true)
+        };
+        close |= header("Connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+        if s.write_all(&out).is_err() {
+            return;
+        }
+        served.fetch_add(1, Ordering::Relaxed);
+        if close {
+            let _ = s.shutdown(Shutdown::Write);
+            // Let the client read to the close before the socket goes.
+            let _ = s.read(&mut b);
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +492,12 @@ mod tests {
             let (len, _) = c.recv_from(&mut b).unwrap();
             assert_eq!(&b[..len], &d[..]);
         }
+        // The service counts a datagram after its answer is sent, so the
+        // answer can come back before the count moves.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while e.echoed.load(Ordering::Relaxed) < 4 && std::time::Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(e.echoed.load(Ordering::Relaxed), 4);
     }
 
@@ -357,5 +518,22 @@ mod tests {
         assert!(get("/r/a.txt.sig").contains("Transfer-Encoding: chunked"));
         assert!(get("/nothing").starts_with("HTTP/1.1 404"));
         assert!(get("/update/catalog.txt").contains("Location: catalog-now.txt"));
+    }
+
+    #[test]
+    fn the_web_site_keeps_its_connections() {
+        let site = HttpSite::start().unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", site.port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: h:1\r\n\r\nGET /moved HTTP/1.1\r\nHost: h:1\r\n\r\nGET /chunked.txt HTTP/1.1\r\nHost: h:1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        let text = String::from_utf8_lossy(&got);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Hello from the test site.\nHTTP/1.1 301 Moved Permanently\r\n"));
+        assert!(text.contains("Location: http://h:1/hello.txt\r\n"));
+        assert!(text.contains(";note=\"an extension\"\r\n"));
+        assert!(text.ends_with("0\r\nX-Checked: yes\r\n\r\n"));
+        assert_eq!(site.served.load(Ordering::Relaxed), 3);
     }
 }

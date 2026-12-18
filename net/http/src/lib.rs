@@ -24,10 +24,14 @@
 //!   connection: the store's runs over Winsock, the tests' are scripted):
 //!   one request per connection, redirects (301, 302, 303, 307, 308)
 //!   followed five times at most and only on the same host and port,
-//!   any other status than 200 an error.
+//!   any other status than 200 an error. The whole exchange, redirects
+//!   included, must end by a deadline ([`Limits::time_ms`]), so a server
+//!   that sends a byte now and then cannot hold a download for ever.
 //!
-//! The crate does no I/O and reads no clock: timeouts belong to the
-//! connection (the store sets one on every receive). There is no TLS:
+//! The crate does no I/O and keeps no clock of its own: each receive's
+//! timeout belongs to the connection (the store sets one on every
+//! receive), and the deadline is read on the connection's clock
+//! ([`Connection::now_ms`]). There is no TLS:
 //! the store checks every byte it downloads against a signature, so
 //! plain HTTP cannot change what it installs; HTTPS comes with TLS (see
 //! ARCHITECTURE.md, networking's "Out of scope").
@@ -66,6 +70,8 @@ pub enum Error {
     RedirectElsewhere(String),
     /// More than [`MAX_REDIRECTS`] redirects.
     TooManyRedirects,
+    /// The response had not ended by the deadline.
+    TimedOut,
 }
 
 impl core::fmt::Display for Error {
@@ -80,6 +86,7 @@ impl core::fmt::Display for Error {
             Error::Status(s) => write!(f, "the server answered {s}"),
             Error::RedirectElsewhere(u) => write!(f, "redirected to another server ({u})"),
             Error::TooManyRedirects => f.write_str("too many redirects"),
+            Error::TimedOut => f.write_str("the server took too long"),
         }
     }
 }
@@ -97,13 +104,16 @@ pub struct Limits {
     pub lines: usize,
     /// Bytes of the body.
     pub body: u64,
+    /// Milliseconds the whole exchange may take, redirects included.
+    pub time_ms: u64,
 }
 
 impl Limits {
-    /// 64 KiB and 100 lines of head (ARCHITECTURE.md's limits) and a body
-    /// of at most `body` bytes.
+    /// 64 KiB and 100 lines of head (ARCHITECTURE.md's limits), a body of
+    /// at most `body` bytes, and a minute plus the time `body` bytes take
+    /// at 64 KB/s (70 minutes for the largest package).
     pub const fn with_body(body: u64) -> Limits {
-        Limits { head: 64 * 1024, lines: 100, body }
+        Limits { head: 64 * 1024, lines: 100, body, time_ms: 60_000 + body / 64 }
     }
 }
 
@@ -184,8 +194,14 @@ impl Url {
     /// bad).
     pub fn join(&self, reference: &str) -> Result<Url, Error> {
         let r = reference.trim();
-        if r.contains("://") {
-            return Url::parse(r);
+        // A scheme (RFC 3986 section 3.1) ends at a colon before any `/`,
+        // `?` or `#`; a colon after them is the path's or the query's.
+        let head = &r[..r.find(['/', '?', '#']).unwrap_or(r.len())];
+        if let Some((scheme, _)) = head.split_once(':') {
+            let mut c = scheme.bytes();
+            if c.next().is_some_and(|b| b.is_ascii_alphabetic()) && c.all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) {
+                return Url::parse(r);
+            }
         }
         if r.starts_with("//") {
             return Url::parse(&format!("http:{r}"));
@@ -568,6 +584,9 @@ pub trait Connection {
     /// Receives some bytes into `buf`: how many, 0 when the peer has
     /// closed. A receive that waits too long is an error.
     fn receive(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+    /// Milliseconds on a clock that never goes back, the same for every
+    /// connection of a connector.
+    fn now_ms(&mut self) -> u64;
 }
 
 /// Opens connections.
@@ -576,12 +595,14 @@ pub trait Connector {
 }
 
 /// Downloads `url`: the body of its 200 response, at most `limits.body`
-/// bytes, following redirects on the same host and port. `progress` hears
-/// the body's bytes so far and its length when known.
+/// bytes, by `limits.time_ms` after the first connection opened, following
+/// redirects on the same host and port. `progress` hears the body's bytes
+/// so far and its length when known.
 pub fn get(c: &mut dyn Connector, url: &Url, limits: Limits, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Vec<u8>, Error> {
     let mut url = url.clone();
+    let mut deadline = None;
     for _ in 0..=MAX_REDIRECTS {
-        let r = exchange(c, &url, limits, progress)?;
+        let r = exchange(c, &url, limits, &mut deadline, progress)?;
         match r.status {
             200 => return Ok(r.body),
             301 | 302 | 303 | 307 | 308 => {
@@ -598,9 +619,15 @@ pub fn get(c: &mut dyn Connector, url: &Url, limits: Limits, progress: &mut dyn 
     Err(Error::TooManyRedirects)
 }
 
-/// One request and its response.
-fn exchange(c: &mut dyn Connector, url: &Url, limits: Limits, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Response, Error> {
+/// One request and its response, by `deadline` (set from the first
+/// connection's clock when None).
+fn exchange(c: &mut dyn Connector, url: &Url, limits: Limits, deadline: &mut Option<u64>, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<Response, Error> {
     let mut conn = c.connect(&url.host, url.port).map_err(Error::Connection)?;
+    let now = conn.now_ms();
+    let end = *deadline.get_or_insert(now.saturating_add(limits.time_ms));
+    if now >= end {
+        return Err(Error::TimedOut);
+    }
     conn.send(&request(url)).map_err(Error::Connection)?;
     let mut p = Parser::new(limits);
     let mut buf = alloc::vec![0u8; 16 * 1024];
@@ -619,6 +646,9 @@ fn exchange(c: &mut dyn Connector, url: &Url, limits: Limits, progress: &mut dyn
         }
         if p.done() {
             break;
+        }
+        if conn.now_ms() >= end {
+            return Err(Error::TimedOut);
         }
     }
     p.finish()

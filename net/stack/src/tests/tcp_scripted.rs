@@ -405,9 +405,11 @@ fn syn_sent_takes_only_an_acceptable_ack() {
     // Neither SYN nor RST: dropped.
     h.seg(PEER_PORT, syn.sport, 5, syn.seq + 1, F_ACK, 1000, &[], &[]);
     h.none();
-    // A RST with the right ACK: refused.
-    h.seg(PEER_PORT, syn.sport, 0, syn.seq + 1, F_RST | F_ACK, 0, &[], &[]);
-    h.none();
+    // A RST with the right ACK: refused (after two more tries).
+    for _ in 0..3 {
+        h.seg(PEER_PORT, syn.sport, 0, syn.seq + 1, F_RST | F_ACK, 0, &[], &[]);
+        h.after(500 * MS);
+    }
     assert_eq!(h.s.tcp_state(id).unwrap(), State::Closed);
     let mut b = [0u8; 4];
     assert_eq!(h.s.tcp_recv(h.now, &mut h.w, id, &mut b), Err(Error::Refused));
@@ -1012,4 +1014,136 @@ fn loopback_connections() {
     }
     assert_eq!(got.len(), data.len());
     assert!(got == data);
+}
+
+// ------------------------------------------------------ review fixes ----
+
+/// Challenge ACKs are limited per connection (and by a global limit whose
+/// size is random), so spending one connection's says nothing about
+/// another's (CVE-2016-5696).
+#[test]
+fn challenge_acks_are_limited_per_connection() {
+    let mut h = H::new();
+    let a = h.active(1000, 8192);
+    let b = h.active(5000, 8192);
+    for k in 0..15u32 {
+        h.to(&a, 1001 + k, 0, F_SYN, 8192, &[]);
+    }
+    assert_eq!(h.out().len(), 10);
+    for k in 0..15u32 {
+        h.to(&b, 5001 + k, 0, F_SYN, 8192, &[]);
+    }
+    let v = h.out();
+    assert_eq!(v.len(), 10, "B's challenge ACKs depend on A's");
+    assert!(v.iter().all(|s| s.dport == PEER_PORT && s.ack == 5001 && s.sport != a.port));
+}
+
+/// A SYN for a connection in TIME-WAIT whose sequence number is above the
+/// old connection's opens a new one (RFC 9293 3.10.7.4, RFC 6191); an
+/// older one draws the TIME-WAIT's ACK.
+#[test]
+fn a_newer_syn_in_time_wait_opens_a_new_connection() {
+    let mut h = H::new();
+    let (_l, c) = h.passive(5000, 65535);
+    h.s.tcp_close(h.now, &mut h.w, c.id).unwrap();
+    let fin = h.one();
+    h.to(&c, 5001, fin.seq + 1, F_ACK | F_FIN, 65535, &[]);
+    assert_eq!(h.one().flags, F_ACK);
+    h.after(MS);
+    // Older than the old connection's last byte: TIME-WAIT's ACK.
+    h.seg(PEER_PORT, 7, 4000, 0, F_SYN, 65535, &mss_opt(1460), &[]);
+    let r = h.one();
+    assert_eq!((r.flags, r.ack), (F_ACK, 5002));
+    // Newer: a new connection, its ISN above everything the old one sent.
+    h.seg(PEER_PORT, 7, 900_000, 0, F_SYN, 65535, &mss_opt(1460), &[]);
+    let sa = h.one();
+    assert_eq!((sa.flags, sa.ack), (F_SYN | F_ACK, 900_001));
+    assert!(tcp::seg::gt(sa.seq, fin.seq));
+    h.seg(PEER_PORT, 7, 900_001, sa.seq + 1, F_ACK, 65535, &[], &[]);
+    h.none();
+    assert!(h.s.tcp_accept(_l).is_ok());
+}
+
+/// RFC 6298 5.7: after the SYN was sent again, data starts with an RTO of
+/// 3 s, not the SYN's backed-off one.
+#[test]
+fn data_after_retransmitted_syns_starts_with_an_rto_of_3_s() {
+    let mut h = H::new();
+    let (id, syn) = h.connect();
+    h.after(1000 * MS);
+    assert_eq!(h.one().flags, F_SYN);
+    h.after(2000 * MS);
+    assert_eq!(h.one().flags, F_SYN);
+    h.after(500 * MS);
+    h.seg(PEER_PORT, syn.sport, 1000, syn.seq + 1, F_SYN | F_ACK, 8192, &mss_opt(1460), &[]);
+    assert_eq!(h.one().flags, F_ACK);
+    let c = C { id, port: syn.sport, us: syn.seq + 1 };
+    h.send(&c, b"data");
+    assert_eq!(h.one().data, b"data");
+    h.after(2999 * MS);
+    h.none();
+    h.after(MS);
+    assert_eq!(h.one().data, b"data");
+}
+
+/// A refused SYN is tried twice more, half a second apart, before the
+/// connect fails (as Windows does).
+#[test]
+fn a_refused_connect_is_retried_twice() {
+    let mut h = H::new();
+    let (id, syn) = h.connect();
+    let rst = |h: &mut H| h.seg(PEER_PORT, syn.sport, 0, syn.seq + 1, F_RST | F_ACK, 0, &[], &[]);
+    for _ in 0..2 {
+        rst(&mut h);
+        h.none();
+        assert_eq!(h.s.tcp_state(id).unwrap(), State::SynSent);
+        h.after(499 * MS);
+        h.none();
+        h.after(MS);
+        let again = h.one();
+        assert_eq!((again.flags, again.seq), (F_SYN, syn.seq));
+    }
+    rst(&mut h);
+    h.none();
+    assert_eq!(h.s.tcp_state(id).unwrap(), State::Closed);
+    let mut b = [0u8; 4];
+    assert_eq!(h.s.tcp_recv(h.now, &mut h.w, id, &mut b), Err(Error::Refused));
+}
+
+/// A refused SYN whose retries go unanswered still fails as refused.
+#[test]
+fn a_refused_connect_whose_retries_go_unanswered_is_still_refused() {
+    let mut h = H::new();
+    let (id, syn) = h.connect();
+    h.seg(PEER_PORT, syn.sport, 0, syn.seq + 1, F_RST | F_ACK, 0, &[], &[]);
+    // The SYN goes again after 500 ms; unanswered for the RTO (1 s), the
+    // refusal stands: no back-off as for a lost SYN.
+    h.after(2_000 * MS);
+    assert_eq!(h.s.tcp_state(id).unwrap(), State::Closed);
+    let mut b = [0u8; 4];
+    assert_eq!(h.s.tcp_recv(h.now, &mut h.w, id, &mut b), Err(Error::Refused));
+}
+
+/// Over loopback a small write after a small write is not held by Nagle
+/// waiting on a delayed ACK: loopback ACKs at once.
+#[test]
+fn loopback_acks_at_once_so_nagle_does_not_wait() {
+    let (mut s, mut w) = stack(false);
+    let l = s.tcp_open().unwrap();
+    s.tcp_bind(l, SockAddr::v4(Ipv4::LOCALHOST, 5000)).unwrap();
+    s.tcp_listen(l, 4).unwrap();
+    let a = s.tcp_open().unwrap();
+    s.tcp_connect(0, &mut w, a, SockAddr::v4(Ipv4::LOCALHOST, 5000)).unwrap();
+    for _ in 0..10 {
+        s.poll(0, &mut w);
+    }
+    let (b, _) = s.tcp_accept(l).unwrap();
+    let mut buf = [0u8; 16];
+    for t in [1000, 2000] {
+        s.tcp_send(t, &mut w, a, b"x").unwrap();
+        for _ in 0..10 {
+            s.poll(t, &mut w);
+        }
+        assert_eq!(s.tcp_recv(t, &mut w, b, &mut buf), Ok(1), "at {t} µs");
+    }
 }

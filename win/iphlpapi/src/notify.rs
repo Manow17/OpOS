@@ -29,12 +29,15 @@ struct Watch {
     stop: AtomicBool,
     thread: usize,
     thread_id: u32,
+    /// The change number when the watch was asked for: a change after it
+    /// is told, even one before the thread starts.
+    seen: u64,
 }
 
 unsafe extern "system" fn watcher(p: usize) -> u32 {
     // SAFETY: the watch lives until its thread has ended (Cancel waits).
     let w = unsafe { &*(p as *const Watch) };
-    let mut seen = nt::change_now();
+    let mut seen = w.seen;
     while !w.stop.load(Ordering::Acquire) {
         let Some(now) = nt::wait_change(seen, 100) else { break };
         if now == seen || w.stop.load(Ordering::Acquire) {
@@ -79,6 +82,7 @@ pub unsafe extern "system" fn NotifyIpInterfaceChange(family: u16, callback: usi
         unsafe { handle.write_unaligned(0) };
         return ERROR_INVALID_PARAMETER;
     }
+    let seen = nt::change_now();
     if initial != 0 {
         // SAFETY: the program's callback.
         let cb: Callback = unsafe { core::mem::transmute(callback) };
@@ -87,7 +91,7 @@ pub unsafe extern "system" fn NotifyIpInterfaceChange(family: u16, callback: usi
             unsafe { cb(context, core::ptr::null(), MIB_INITIAL_NOTIFICATION) };
         }
     }
-    let w = Box::into_raw(Box::new(Watch { family, callback, context, stop: AtomicBool::new(false), thread: 0, thread_id: 0 }));
+    let w = Box::into_raw(Box::new(Watch { family, callback, context, stop: AtomicBool::new(false), thread: 0, thread_id: 0, seen }));
     let mut id = 0;
     // SAFETY: the watcher reads the watch, which outlives it.
     let t = unsafe { nt::CreateThread(0, 0, watcher, w as usize, 0, &mut id) };

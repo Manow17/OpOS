@@ -219,6 +219,11 @@ fn bad_names() {
         ("con", false),
         ("dir/NUL.txt", false),
         ("lpt1.log", false),
+        ("COM\u{b9}", false),
+        ("com\u{b2}.txt", false),
+        ("dir/lpt\u{b3}", false),
+        ("LPT\u{b9}.x", false),
+        ("com\u{b4}", true),
         ("trailing.", false),
         ("trailing ", false),
         ("x:y", false),
@@ -399,6 +404,9 @@ struct Mem {
     /// Operations left before the cut (None: no cut).
     left: Option<usize>,
     ops: usize,
+    /// Whether the installer's lock is held (by another process when a
+    /// test sets it).
+    locked: bool,
 }
 
 fn key(p: &str) -> String {
@@ -526,6 +534,17 @@ impl System for Mem {
     }
     fn today(&mut self) -> (u16, u8, u8) {
         (2026, 12, 15)
+    }
+    fn lock(&mut self) -> Result<(), String> {
+        if self.locked {
+            return Err("another installation is running".into());
+        }
+        self.locked = true;
+        Ok(())
+    }
+    fn unlock(&mut self) {
+        assert!(self.locked, "unlocked twice");
+        self.locked = false;
     }
 }
 
@@ -740,3 +759,136 @@ fn trusted_keys_from_the_registry() {
     assert_eq!(k[0].public, Keypair::from_seed(&test_seed()).public());
 }
 
+/// A signature whose hex holds a character of more than one byte: refused,
+/// never a panic.
+#[test]
+fn signature_hex_not_ascii() {
+    let data = b"x";
+    let sig = sign::sign(&test_seed(), Kind::Package, data);
+    let good = sig.lines().nth(2).unwrap().strip_prefix("signature ").unwrap().to_string();
+    // 128 bytes, the two-byte character straddling a pair of digits.
+    let mut hex = String::from("a\u{e9}");
+    hex.push_str(&good[3..]);
+    assert_eq!(hex.len(), 128);
+    let bad = sig.replace(&good, &hex);
+    assert_eq!(sign::verify(bad.as_bytes(), Kind::Package, data, &trusted()), Err(SignError::Malformed));
+}
+
+/// A folder under Program Files that the store did not install for this
+/// package is never replaced.
+#[test]
+fn foreign_folders_are_kept() {
+    let p = Package::unpack(&package("1.0", &[])).unwrap();
+    // A folder of the same name with no manifest, and one whose manifest
+    // names another package.
+    let other = MANIFEST_V1.replace("name=Hello", "name=Other");
+    for manifest in [None, Some(other.as_bytes())] {
+        let mut m = Mem::new();
+        m.make_dir("C:\\Program Files").unwrap();
+        m.make_dir("C:\\Program Files\\Hello").unwrap();
+        m.write("C:\\Program Files\\Hello\\user-data.db", b"precious").unwrap();
+        if let Some(t) = manifest {
+            m.write("C:\\Program Files\\Hello\\opos-package.txt", t).unwrap();
+        }
+        let before = m.tree("C:\\Program Files");
+        let e = Installer::new(&mut m).install(&p, "", &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("not installed by the store"), "{e}");
+        assert_eq!(m.tree("C:\\Program Files"), before);
+        assert!(m.reg_read(&format!("{UNINSTALL}\\Hello"), "DisplayVersion").is_none());
+    }
+}
+
+/// A launcher entry that is not this package's (a built-in one, or
+/// another package's) is neither taken over nor removed.
+#[test]
+fn launcher_names_of_others() {
+    let p = Package::unpack(&package("1.0", &[])).unwrap();
+    let launcher = format!("{LAUNCHER}\\Hello App");
+    for owner in [None, Some("Other")] {
+        let mut m = Mem::new();
+        let mut values = vec![("Command", RegValue::Sz("builtin.exe".into()))];
+        if let Some(o) = owner {
+            values.push(("Package", RegValue::Sz(o.into())));
+        }
+        m.reg_write(&launcher, &values).unwrap();
+        let e = Installer::new(&mut m).install(&p, "", &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("already has a program called Hello App"), "{e}");
+        assert_eq!(m.reg_read(&launcher, "Command"), Some(RegValue::Sz("builtin.exe".into())));
+        assert!(m.tree("C:\\Program Files").iter().all(|(k, _)| !k.starts_with("hello")));
+    }
+    // An update that renames its launcher entry to a taken name is
+    // refused too, and the taken entry kept.
+    let mut m = Mem::new();
+    Installer::new(&mut m).install(&p, "", &mut |_, _| {}).unwrap();
+    m.reg_write(&format!("{LAUNCHER}\\Renamed"), &[("Command", RegValue::Sz("builtin.exe".into()))]).unwrap();
+    let mut p2 = Package::unpack(&package("1.1", &[])).unwrap();
+    p2.manifest.display = "Renamed".into();
+    assert!(Installer::new(&mut m).install(&p2, "", &mut |_, _| {}).is_err());
+    assert_eq!(m.reg_read(&format!("{LAUNCHER}\\Renamed"), "Command"), Some(RegValue::Sz("builtin.exe".into())));
+    check_installed(&mut m, Some("1.0"));
+}
+
+/// An older version is not installed over a newer one unless asked to.
+#[test]
+fn downgrades() {
+    let mut m = Mem::new();
+    let p10 = Package::unpack(&package("1.0", &[])).unwrap();
+    let p11 = Package::unpack(&package("1.1", &[])).unwrap();
+    Installer::new(&mut m).install(&p11, "", &mut |_, _| {}).unwrap();
+    let e = Installer::new(&mut m).install(&p10, "", &mut |_, _| {}).unwrap_err();
+    assert!(e.contains("newer"), "{e}");
+    check_installed(&mut m, Some("1.1"));
+    // The same version again is a repair, and allowed.
+    Installer::new(&mut m).install(&p11, "", &mut |_, _| {}).unwrap();
+    let mut i = Installer::new(&mut m);
+    i.allow_downgrade = true;
+    i.install(&p10, "", &mut |_, _| {}).unwrap();
+    check_installed(&mut m, Some("1.0"));
+}
+
+/// While another process holds the installer's lock nothing changes.
+#[test]
+fn another_installer_running() {
+    let mut m = Mem::new();
+    let p = Package::unpack(&package("1.0", &[])).unwrap();
+    Installer::new(&mut m).install(&p, "", &mut |_, _| {}).unwrap();
+    m.make_dir("C:\\Program Files\\.opos-staging").unwrap();
+    m.locked = true;
+    let before = (m.files.clone(), m.reg.clone());
+    let p11 = Package::unpack(&package("1.1", &[])).unwrap();
+    assert!(Installer::new(&mut m).install(&p11, "", &mut |_, _| {}).unwrap_err().contains("another"));
+    assert!(Installer::new(&mut m).remove("Hello").is_err());
+    assert!(Installer::new(&mut m).recover().is_err());
+    assert!((m.files.clone(), m.reg.clone()) == before, "something changed");
+    // Every operation gives the lock back.
+    m.locked = false;
+    Installer::new(&mut m).install(&p11, "", &mut |_, _| {}).unwrap();
+    assert!(!m.locked);
+    Installer::new(&mut m).remove("Hello").unwrap();
+    assert!(!m.locked);
+    m.left = Some(3);
+    assert!(Installer::new(&mut m).install(&p11, "", &mut |_, _| {}).is_err());
+    assert!(!m.locked);
+}
+
+/// Registry keys that are not package names are not apps.
+#[test]
+fn bad_names_in_the_registry() {
+    let mut m = Mem::new();
+    m.make_dir("C:\\Program Files").unwrap();
+    m.make_dir("C:\\Program Files\\..").unwrap();
+    for (k, v) in [("OpOSPackage", ".."), ("DisplayVersion", "1.0")] {
+        m.reg_write(&format!("{UNINSTALL}\\.."), &[(k, RegValue::Sz(v.into()))]).unwrap();
+    }
+    assert!(Installer::new(&mut m).installed().is_empty());
+    let e = Installer::new(&mut m).remove("..").unwrap_err();
+    assert!(e.contains("not a valid package name"), "{e}");
+    assert!(Installer::new(&mut m).remove("..\\Windows").is_err());
+    assert_eq!(m.exists("C:\\Program Files\\.."), Some(true));
+}
+
+#[test]
+fn repository_names_not_ascii() {
+    assert!(Repository::parse("fil\u{20ac}x").is_err());
+    assert!(Repository::parse("\u{e9}\u{e9}\u{e9}").is_err());
+}

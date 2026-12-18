@@ -1,0 +1,20 @@
+[package]
+name = "opos-fuzz"
+description = "OpOS's fuzzing campaign: its own generator and mutator for every parser of packets and messages (Ethernet, ARP, IPv4 with fragments, ICMP, UDP, TCP, IPv6 with its extension headers, ICMPv6 and NDP, DHCP, DNS, HTTP, ZIP, inflate), run on the host; a panic, a hang or memory beyond a limit fails it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opos-net = { path = "../stack" }
+opos-dns = { path = "../dns" }
+opos-http = { path = "../http" }
+opos-pkg = { path = "../../desktop/pkg" }
+opos-inflate = { path = "../../desktop/inflate" }
+
+[[bin]]
+name = "opos-fuzz"
+path = "src/main.rs"
+test = true
+bench = false

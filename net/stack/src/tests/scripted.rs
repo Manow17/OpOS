@@ -493,12 +493,14 @@ fn receive_buffers_are_bounded() {
     for _ in 0..100 {
         s.receive(1, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 17, &udp(PEER, 1, ME, 9, &data)));
     }
-    assert_eq!(s.stats.dropped(Drop::UdpBufferFull), 100 - 65);
+    // Each datagram is charged its bytes and its record.
+    let fit = 65_536 / (1000 + crate::stack::DATAGRAM_COST);
+    assert_eq!(s.stats.dropped(Drop::UdpBufferFull), 100 - fit as u64);
     let mut n = 0;
     while s.udp_recv(id).is_ok() {
         n += 1;
     }
-    assert_eq!(n, 65);
+    assert_eq!(n, fit);
 }
 
 #[test]
@@ -624,4 +626,144 @@ fn echo_requests_carry_the_ttl_and_source_asked_for() {
     assert!(w.take().is_empty());
     // TTL 0 is not sent.
     assert_eq!(s.echo_send_with(5, &mut w, e, IpAddr::from(PEER), 7, b"", EchoOptions { ttl: Some(0), ..EchoOptions::default() }), Err(Error::Invalid));
+}
+
+// ------------------------------------------------------ review fixes ----
+
+/// Empty datagrams cost buffer too: a flood of them cannot queue without
+/// bound.
+#[test]
+fn empty_datagrams_are_charged_against_the_receive_buffer() {
+    let (mut s, mut w) = stack(false);
+    let id = s.udp_open().unwrap();
+    s.udp_bind(id, SockAddr::v4(Ipv4::UNSPECIFIED, 9)).unwrap();
+    let f = ip_frame(OUR_MAC, PEER, ME, 17, &udp(PEER, 1, ME, 9, &[]));
+    for _ in 0..10_000 {
+        s.receive(1, &mut w, IF, &f);
+    }
+    assert!(s.stats.dropped(Drop::UdpBufferFull) > 0);
+    assert_eq!(s.udp_queued(id), Ok(0));
+    let mut n = 0;
+    while s.udp_recv(id).is_ok() {
+        n += 1;
+    }
+    // Those kept are charged, the one arriving its bytes only.
+    assert_eq!(n, 65_536 / crate::stack::DATAGRAM_COST + 1);
+    // So the largest datagram still fits an empty buffer (as on Windows,
+    // whose default buffer is 64 KiB too), and a second does not.
+    let data = vec![5u8; 65_507];
+    let mut w2 = w;
+    for _ in 0..2 {
+        let _ = s.udp_send_to(2, &mut w2, id, SockAddr::v4(Ipv4::LOCALHOST, 9), &data);
+        s.poll(3, &mut w2);
+    }
+    assert_eq!(s.udp_recv(id).map(|d| d.data.len()), Ok(65_507));
+    assert!(s.udp_recv(id).is_err());
+}
+
+/// An ARP probe (sender 0.0.0.0, RFC 5227) for an address we hold is
+/// answered, so the prober finds it taken.
+#[test]
+fn an_arp_probe_for_our_address_is_answered() {
+    let (mut s, mut w) = stack(true);
+    s.receive(1, &mut w, IF, &eth(BCAST, OTHER_MAC, 0x0806, &arp(1, OTHER_MAC, Ipv4::UNSPECIFIED, [0; 6], ME)));
+    let out = w.take();
+    assert_eq!(out.len(), 1);
+    assert_eq!(seen_arp(&out[0]), (2, OUR_MAC, ME, OTHER_MAC, Ipv4::UNSPECIFIED));
+    assert!(s.interface(IF).unwrap().arp.get(Ipv4::UNSPECIFIED).is_none());
+    // A probe for another address: nothing.
+    s.receive(2, &mut w, IF, &eth(BCAST, OTHER_MAC, 0x0806, &arp(1, OTHER_MAC, Ipv4::UNSPECIFIED, [0; 6], Ipv4::new(192, 0, 2, 77))));
+    assert!(w.take().is_empty());
+}
+
+/// A second address added by hand without a gateway keeps the default
+/// route the first one brought.
+#[test]
+fn a_second_address_keeps_the_gateway() {
+    let mut s = Stack::new([7; 32], timing());
+    let mut w = Wire::default();
+    s.add_ethernet(IF, OUR_MAC, true);
+    s.add_address(0, IF, ME, 24, Some(PEER)).unwrap();
+    s.add_address(0, IF, Ipv4::new(198, 51, 100, 7), 24, None).unwrap();
+    for t in 0..20 {
+        s.poll(t * 1_000_000, &mut w);
+    }
+    assert!(s.routes().iter().any(|r| r.prefix == 0 && r.iface == IF && r.gateway == Some(PEER)), "routes: {:?}", s.routes());
+}
+
+/// Multicast goes to the group's MAC (01:00:5e and its low 23 bits, RFC
+/// 1112 6.4), not to the gateway, with a TTL of 1, and needs no
+/// SO_BROADCAST.
+#[test]
+fn multicast_goes_to_the_groups_mac_without_so_broadcast() {
+    let (mut s, mut w) = stack(false);
+    let id = s.udp_open().unwrap();
+    let ssdp = SockAddr::v4(Ipv4::new(239, 255, 255, 250), 1900);
+    assert_eq!(s.udp_send_to(1, &mut w, id, ssdp, b"M-SEARCH"), Ok(8));
+    let f = w.take();
+    assert_eq!(f.len(), 1);
+    let x = seen(&f[0]);
+    assert_eq!((x.dst_mac, x.dst), ([0x01, 0x00, 0x5e, 0x7f, 0xff, 0xfa], ssdp.addr.v4().unwrap()));
+    // A multicast TTL of 1 (RFC 1112 6.1; IP_MULTICAST_TTL's default).
+    assert_eq!(x.ttl, 1);
+    // The limited broadcast still needs it.
+    assert_eq!(s.udp_send_to(1, &mut w, id, SockAddr::v4(Ipv4::BROADCAST, 9), b"x"), Err(Error::Access));
+}
+
+/// No ICMP error about a datagram from a subnet's broadcast address (RFC
+/// 1122 3.2.2).
+#[test]
+fn no_icmp_error_to_a_subnet_broadcast_source() {
+    let (mut s, mut w) = stack(false);
+    // A header with a bad option (length 0) from 192.0.2.255.
+    let src = Ipv4::new(192, 0, 2, 255);
+    let mut p = vec![0x46, 0, 0, 32, 0, 1, 0, 0, 64, 17, 0, 0];
+    p.extend_from_slice(&src.0);
+    p.extend_from_slice(&ME.0);
+    p.extend_from_slice(&[7, 0, 0, 0]);
+    p.extend_from_slice(&[0; 8]);
+    let c = csum(&p[..24]);
+    p[10..12].copy_from_slice(&c.to_be_bytes());
+    s.receive(1, &mut w, IF, &eth(OUR_MAC, PEER_MAC, 0x0800, &p));
+    assert!(w.take().is_empty());
+}
+
+/// Two listeners sharing a port (SO_REUSEADDR): closing one leaves the
+/// other listening.
+#[test]
+fn closing_one_of_two_shared_listeners_leaves_the_other() {
+    let (mut s, mut w) = stack(false);
+    let a = s.tcp_open().unwrap();
+    let b = s.tcp_open().unwrap();
+    for id in [a, b] {
+        s.set_share(id, crate::stack::Share { reuse: true, exclusive: false }).unwrap();
+        s.tcp_bind(id, SockAddr::v4(Ipv4::UNSPECIFIED, 80)).unwrap();
+        s.tcp_listen(id, 5).unwrap();
+    }
+    s.close(b);
+    s.poll(1, &mut w);
+    w.take();
+    s.receive(2, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 6, &tcp(PEER, 4000, ME, 80, 1000, 0, F_SYN, 65535, &[], &[])));
+    let out = w.take();
+    assert_eq!(out.len(), 1);
+    assert_eq!(seen_tcp(&out[0]).flags, F_SYN | F_ACK);
+    assert_eq!(s.stats.dropped(Drop::TcpNoSocket), 0);
+}
+
+/// Echo replies kept for an echo socket are bounded in bytes too, as a
+/// UDP socket's datagrams are.
+#[test]
+fn echo_replies_kept_are_bounded_in_bytes() {
+    let (mut s, mut w) = stack(false);
+    let e = s.echo_open().unwrap();
+    let ident = s.echo_ident(e).unwrap();
+    let data = [7u8; 1400];
+    for k in 0..64 {
+        s.receive(1, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 1, &echo(0, ident, k, &data)));
+    }
+    let mut n = 0;
+    while s.echo_recv(e).is_ok() {
+        n += 1;
+    }
+    assert_eq!(n, 65_536 / (1400 + crate::stack::DATAGRAM_COST));
 }

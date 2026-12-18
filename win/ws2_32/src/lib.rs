@@ -26,7 +26,8 @@
 //!
 //! Blocking: the kernel's sockets never block in a system call. A call
 //! whose request is left pending waits here on the thread's event (one
-//! for each thread, kept in the TEB's WinSockData), for SO_RCVTIMEO or
+//! for each thread, in the [`ThreadData`] the TEB's WinSockData points
+//! at), for SO_RCVTIMEO or
 //! SO_SNDTIMEO when they are set (then cancels the request and fails with
 //! WSAETIMEDOUT, as Windows does). A blocking call whose socket is closed
 //! by another thread ends with WSAECONNABORTED (a receive) or WSAEINTR (an
@@ -63,6 +64,7 @@ unsafe extern "system" {
     fn NtCancelIoFileEx(h: usize, request: *mut [u64; 2], iosb: *mut [u64; 2]) -> i32;
     fn NtCreateEvent(out: *mut usize, access: u32, oa: usize, kind: u32, initial: u8) -> i32;
     fn NtClose(h: usize) -> i32;
+    fn NtQueueApcThread(thread: usize, routine: usize, a1: usize, a2: usize, a3: usize) -> i32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -78,8 +80,10 @@ unsafe extern "system" {
     fn CreateThread(sa: usize, stack: usize, start: usize, arg: usize, flags: u32, id: *mut u32) -> usize;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> usize;
     fn GetCurrentProcess() -> usize;
+    fn GetCurrentThread() -> usize;
     fn DuplicateHandle(from: usize, h: usize, to: usize, out: *mut usize, access: u32, inherit: i32, options: u32) -> i32;
     fn SwitchToThread() -> i32;
+    fn Sleep(ms: u32);
 }
 
 #[repr(C)]
@@ -104,19 +108,73 @@ pub const INVALID_SOCKET: usize = usize::MAX;
 const STATUS_PENDING: i32 = 0x103;
 const STATUS_TIMEOUT: i32 = 0x102;
 
-/// The DLL entry point: a thread that ends closes its event.
+/// The DLL entry point: a thread that ends frees its [`ThreadData`].
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) -> i32 {
     const DLL_THREAD_DETACH: u32 = 3;
     if reason == DLL_THREAD_DETACH {
-        let e = teb_get(T::WINSOCK_DATA);
-        if e != 0 {
+        let p = teb_get(T::WINSOCK_DATA) as *mut ThreadData;
+        if !p.is_null() {
             teb_set(T::WINSOCK_DATA, 0);
-            // SAFETY: the thread's own event.
-            unsafe { NtClose(e) };
+            // SAFETY: the thread's own block, which nothing else uses: its
+            // events and the hostent it was last given go with it.
+            unsafe {
+                let d = p.read();
+                for e in [d.event, d.quick] {
+                    if e != 0 {
+                        NtClose(e);
+                    }
+                }
+                resolver::free_block(d.hostent);
+                resolver::free_block(p.cast());
+            }
         }
     }
     1
+}
+
+/// What ws2_32 keeps for each thread (the TEB's WinSockData points at it;
+/// made on first use, freed when the thread ends).
+#[repr(C)]
+pub(crate) struct ThreadData {
+    /// The event blocking calls wait on.
+    event: usize,
+    /// The event of the calls done at once ([`quick`]): with no event the
+    /// kernel would signal the socket's handle, and the blocking calls'
+    /// event may be what a pending request of the thread signals.
+    quick: usize,
+    /// The hostent gethostbyname or gethostbyaddr last gave the thread
+    /// (it lasts until the thread's next call, as on Windows).
+    pub hostent: *mut u8,
+}
+
+/// The running thread's [`ThreadData`], made if it has none.
+pub(crate) fn thread_data() -> Result<*mut ThreadData, i32> {
+    let p = teb_get(T::WINSOCK_DATA) as *mut ThreadData;
+    if !p.is_null() {
+        return Ok(p);
+    }
+    let p = resolver::block(core::mem::size_of::<ThreadData>()) as *mut ThreadData;
+    if p.is_null() {
+        return Err(st::INSUFFICIENT_RESOURCES);
+    }
+    teb_set(T::WINSOCK_DATA, p as usize);
+    Ok(p)
+}
+
+/// The thread's event in `slot` of its [`ThreadData`], made if need be.
+fn thread_event(slot: fn(&mut ThreadData) -> &mut usize) -> Result<usize, i32> {
+    // SAFETY: the running thread's own block.
+    let e = slot(unsafe { &mut *thread_data()? });
+    if *e == 0 {
+        let mut h = 0;
+        // SAFETY: a new notification event, not signaled.
+        if unsafe { NtCreateEvent(&mut h, 0x1F_0003, 0, 0, 0) } < 0 {
+            return Err(st::INSUFFICIENT_RESOURCES);
+        }
+        *e = h;
+    }
+    Ok(*e)
 }
 
 fn teb() -> *mut u8 {
@@ -245,18 +303,7 @@ pub extern "system" fn WSACleanup() -> i32 {
 
 /// The running thread's event for blocking calls.
 fn event() -> Result<usize, i32> {
-    let e = teb_get(T::WINSOCK_DATA);
-    if e != 0 {
-        return Ok(e);
-    }
-    let mut h = 0;
-    // SAFETY: a new notification event, not signaled.
-    let s = unsafe { NtCreateEvent(&mut h, 0x1F_0003, 0, 0, 0) };
-    if s < 0 {
-        return Err(st::INSUFFICIENT_RESOURCES);
-    }
-    teb_set(T::WINSOCK_DATA, h);
-    Ok(h)
+    thread_event(|d| &mut d.event)
 }
 
 /// How a call waits for a request left pending.
@@ -272,13 +319,26 @@ enum Wait {
     Ms(u64),
 }
 
-/// A control code on `s` that completes in the call (an option, a name):
-/// no event, so a request the thread has pending keeps its signal.
+/// A control code on `s` that completes in the call (an option, a name),
+/// on the thread's event for such calls: with none the kernel would signal
+/// the socket's handle when it completes, which a request pending without
+/// an event of its own waits for (measured: Windows leaves it unsignaled);
+/// and a request the thread has pending keeps the signal of its event.
 fn quick(s: usize, code: u32, inp: &[u8], out: &mut [u8]) -> Result<u64, i32> {
+    let ev = thread_event(|d| &mut d.quick)?;
     let mut iosb = [0u64; 2];
     // SAFETY: our buffers, of the lengths given.
-    let r = unsafe { NtDeviceIoControlFile(s, 0, 0, 0, &mut iosb, code, inp.as_ptr(), inp.len() as u32, out.as_mut_ptr(), out.len() as u32) };
-    if r < 0 { Err(r) } else { Ok(iosb[1]) }
+    let mut r = unsafe { NtDeviceIoControlFile(s, ev, 0, 0, &mut iosb, code, inp.as_ptr(), inp.len() as u32, out.as_mut_ptr(), out.len() as u32) };
+    if r == STATUS_PENDING {
+        // Not expected of these codes; the status block lives until then.
+        // SAFETY: our event, set once the status block is written.
+        unsafe {
+            NtWaitForSingleObject(ev, 0, core::ptr::null());
+            r = core::ptr::read_volatile(&iosb[0]) as u32 as i32;
+        }
+    }
+    // SAFETY: written by the kernel.
+    if r < 0 { Err(r) } else { Ok(unsafe { core::ptr::read_volatile(&iosb[1]) }) }
 }
 
 /// A kernel option of `s`.
@@ -535,14 +595,22 @@ pub unsafe extern "system" fn accept(s: usize, addr: *mut u8, len: *mut i32) -> 
     })())
 }
 
+/// Refuses flags of the caller's that are the kernel's own bits of a
+/// transfer (measured: Windows refuses every flag it does not know with
+/// WSAEOPNOTSUPP; the kernel does so for the rest).
+pub(crate) fn caller_flags(flags: u32) -> Result<u32, i32> {
+    if flags & (abi::XFER_VECTOR | abi::XFER_OVERLAPPED) != 0 { Err(wsa::WSAEOPNOTSUPP) } else { Ok(flags) }
+}
+
 /// A RECV or SEND.
 fn transfer(s: usize, code: u32, flags: i32, buf: usize, len: i32, addr: usize, addr_len: u32, addr_len_ptr: usize) -> Result<i32, i32> {
     started()?;
+    let flags = caller_flags(flags as u32)?;
     if len < 0 {
         return Err(wsa::WSAEFAULT);
     }
     let mut t = [0u8; 40];
-    t[0..4].copy_from_slice(&(flags as u32).to_le_bytes());
+    t[0..4].copy_from_slice(&flags.to_le_bytes());
     t[4..8].copy_from_slice(&addr_len.to_le_bytes());
     t[8..16].copy_from_slice(&(buf as u64).to_le_bytes());
     t[16..24].copy_from_slice(&(len as u64).to_le_bytes());

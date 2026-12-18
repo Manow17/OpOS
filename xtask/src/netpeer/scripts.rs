@@ -244,7 +244,7 @@ impl Peer {
         }
     }
 
-    fn dhcp(&mut self, sub: &str, words: &[&str], script: &str) -> Result<String, String> {
+    pub(super) fn dhcp(&mut self, sub: &str, words: &[&str], script: &str) -> Result<String, String> {
         let num = |i: usize| -> Option<u32> { words.get(i).and_then(|w| w.parse().ok()) };
         let fail_none = |what: &str| Ok(format!("fail no {what} within {} s", WAIT.as_secs()));
         match sub {

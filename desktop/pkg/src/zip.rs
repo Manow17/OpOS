@@ -117,10 +117,11 @@ fn u32_at(d: &[u8], at: usize) -> Result<u32, ZipError> {
 }
 
 /// Windows's reserved device names, which no path component may be (with
-/// or without an extension).
+/// or without an extension). COM and LPT with a superscript 1, 2 or 3 are
+/// devices too.
 const RESERVED: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6",
-    "lpt7", "lpt8", "lpt9", "conin$", "conout$",
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "com\u{b9}", "com\u{b2}", "com\u{b3}", "lpt1",
+    "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "lpt\u{b9}", "lpt\u{b2}", "lpt\u{b3}", "conin$", "conout$",
 ];
 
 /// The longest path a package may hold, in characters (the app's folder

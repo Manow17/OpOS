@@ -303,15 +303,17 @@ fn disc(x: i32, y: i32, w: i32) -> Rgn {
 /// The band of width `w` along segment a-b (points in 1/16 pixel),
 /// extended by `ext` sixteenths at both ends.
 fn band(a: (i64, i64), b: (i64, i64), w: i32, ext: i64, clip: Option<Rect>) -> Rgn {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len16 = isqrt(i128::from(dx * dx + dy * dy) * 256) as i64;
+    // In 128 bits: the squares (and the products below) of a segment
+    // across the whole of the coordinates do not fit in 64.
+    let (dx, dy) = (i128::from(b.0) - i128::from(a.0), i128::from(b.1) - i128::from(a.1));
+    let len16 = isqrt((dx * dx + dy * dy) * 256);
     if len16 == 0 {
         return Rgn::empty();
     }
     // Half the width across, in 1/16: 8w * (-dy, dx) / len (len = len16/16).
-    let round = |v: i64| if v >= 0 { (v + len16 / 2) / len16 } else { -((-v + len16 / 2) / len16) };
-    let (nx, ny) = (round(-dy * 128 * i64::from(w)), round(dx * 128 * i64::from(w)));
-    let (ex, ey) = (round(dx * 16 * ext), round(dy * 16 * ext));
+    let round = |v: i128| (if v >= 0 { (v + len16 / 2) / len16 } else { -((-v + len16 / 2) / len16) }) as i64;
+    let (nx, ny) = (round(-dy * 128 * i128::from(w)), round(dx * 128 * i128::from(w)));
+    let (ex, ey) = (round(dx * 16 * i128::from(ext)), round(dy * 16 * i128::from(ext)));
     let (ax, ay) = (a.0 - ex, a.1 - ey);
     let (bx, by) = (b.0 + ex, b.1 + ey);
     raster::polygons_in(&[[(ax + nx, ay + ny), (bx + nx, by + ny), (bx - nx, by - ny), (ax - nx, ay - ny)]], raster::FillMode::Winding, clip)
@@ -370,6 +372,12 @@ pub fn stroke16(p: &mut Paint, pts: &[(i64, i64)], closed: bool, pen: &PenInfo, 
     }
     let clip = p.clip.bounds();
     if pen.width > 1 {
+        // Windows leaves out what is too long for its pens of one pixel;
+        // its wide pens fail even shorter lines, not always alike (not
+        // followed). Those lines are left out here too.
+        if pts.windows(2).chain(closed.then_some([pts[pts.len() - 1], pts[0]].as_slice())).any(|s| too_long(s[0], s[1])) {
+            return;
+        }
         let r = wide_region(pts, closed, pen, Some(clip));
         p.fill(&r, &Ink::Solid(pen.px));
         return;
@@ -385,7 +393,7 @@ pub fn stroke16(p: &mut Paint, pts: &[(i64, i64)], closed: bool, pen: &PenInfo, 
     // Windows leaves out a line 2^27 pixels long or longer (measured).
     let segs: Vec<[(i64, i64); 2]> = (0..if closed { pts.len() } else { pts.len() - 1 })
         .map(|i| [pts[i], pts[(i + 1) % pts.len()]])
-        .filter(|s| (s[1].0 - s[0].0).abs() < TOO_LONG && (s[1].1 - s[0].1).abs() < TOO_LONG)
+        .filter(|s| !too_long(s[0], s[1]))
         .collect();
     if dashes.is_empty() {
         for seg in &segs {
@@ -430,6 +438,12 @@ pub fn stroke16(p: &mut Paint, pts: &[(i64, i64)], closed: bool, pen: &PenInfo, 
 /// 2^27 pixels in 1/16 pixel: Windows draws no line (and no polygon) that
 /// long.
 const TOO_LONG: i64 = 1 << 31;
+
+/// Whether a segment (in 1/16 pixel) is 2^27 pixels long or longer
+/// across or down.
+fn too_long(a: (i64, i64), b: (i64, i64)) -> bool {
+    (b.0 - a.0).abs() >= TOO_LONG || (b.1 - a.1).abs() >= TOO_LONG
+}
 
 // ------------------------------------------------------ the drawing ----
 
@@ -703,6 +717,12 @@ fn curved(hdc: usize, make: impl Fn(&Dc, &PenInfo) -> Option<Vec<(i64, i64)>>) -
         let Some(p) = p else { return 1 };
         let pen = pen_info(g, dc, &p.t);
         let Some(pts) = make(dc, &pen) else { return 1 };
+        // Measured: a figure 2^27 pixels wide or tall is not drawn (and
+        // the call succeeds).
+        let span = |f: fn(&(i64, i64)) -> i64| pts.iter().map(f).max().unwrap_or(0) - pts.iter().map(f).min().unwrap_or(0);
+        if span(|p| p.0) >= TOO_LONG || span(|p| p.1) >= TOO_LONG {
+            return 1;
+        }
         let brush = brush_ink(g, dc, &p.t, dc.brush, false);
         if !matches!(brush, Ink::None) {
             let fill = raster::polygons_in(&[&pts[..]], raster::FillMode::Winding, Some(dc.eff.bounds()));
@@ -754,7 +774,7 @@ fn bezier_lines(pts: &[(i32, i32)]) -> Vec<(i64, i64)> {
 /// `pts` holds `n` POINTs.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn PolyBezier(hdc: usize, pts: *const (i32, i32), n: u32) -> i32 {
-    if n < 4 || n % 3 != 1 {
+    if n < 4 || n % 3 != 1 || i32::try_from(n).is_err() || pts.is_null() {
         return 0;
     }
     // SAFETY: as documented.
@@ -773,7 +793,7 @@ pub unsafe extern "system" fn PolyBezier(hdc: usize, pts: *const (i32, i32), n: 
 /// `pts` holds `n` POINTs.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn PolyBezierTo(hdc: usize, pts: *const (i32, i32), n: u32) -> i32 {
-    if n < 3 || n % 3 != 0 {
+    if n < 3 || n % 3 != 0 || i32::try_from(n).is_err() || pts.is_null() {
         return 0;
     }
     // SAFETY: as documented.

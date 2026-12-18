@@ -2,8 +2,10 @@
    a source with no terminator that ends where an unreadable page starts
    is copied as far as n allows. When the copy would read into that page,
    Windows catches the access violation: lstrcpyn returns NULL, with what
-   it copied left unterminated. Also the ordinary cases: a short source,
-   one cut to n - 1 characters, n of 1 and of 0. */
+   it copied left unterminated (also for a wide source at an odd
+   address, whose last unit is half on that page). Also the ordinary
+   cases: a short source, one cut to n - 1 characters, n of 1 and of
+   0. */
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <stdio.h>
@@ -59,6 +61,21 @@ int main(void)
     wmemset(d, L'#', 8);
     r = lstrcpynW(d, s5, 6);
     show_w("W, 5 readable, n 6:", r, d, 8);
+
+    /* A wide source at an odd address: its last unit has one byte before
+       the unreadable page and one in it. */
+    WCHAR *odd = (WCHAR *)(end - 7);
+    memcpy(end - 7, "a\0b\0c\0d", 7);
+    for (int n = 3; n <= 5; n++) {
+        char what[64];
+        wmemset(d, L'#', 8);
+        r = lstrcpynW(d, odd, n);
+        sprintf(what, "W, odd, 3.5 readable, n %d:", n);
+        show_w(what, r, d, 8);
+    }
+    wmemset(d, L'#', 8);
+    r = lstrcpynW(d, (WCHAR *)(end - 1), 2);
+    show_w("W, odd, 0.5 readable, n 2:", r, d, 8);
 
     char *a4 = end - 4;
     memcpy(a4, "wxyz", 4);

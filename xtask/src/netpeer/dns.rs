@@ -22,6 +22,7 @@
 //! | `time.peer.test` | A 198.51.100.6 (TTL 300) |
 //! | `short.opos.test` | A 198.51.100.7 (a single label with the lease's suffix) |
 //! | `end.peer.test` | A 127.0.0.1, and the script ends |
+//! | `http.peer.test` | A 10.0.2.2 (the host through slirp: the C tests' web site, [`Peer::serve_names`]); other types: no records, with an SOA |
 //! | anything else | NXDOMAIN with an SOA |
 
 use super::Peer;
@@ -170,7 +171,8 @@ impl Server {
             "a.peer.test" if q.qtype == A => plain(&[a([198, 51, 100, 1], 60)]),
             "six.peer.test" if q.qtype == AAAA => plain(&[rr(&q.name, AAAA, 60, vec![0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])]),
             "six.peer.test" => response(q, 0, false, &[], &[soa()]),
-            "a.peer.test" | "time.peer.test" | "short.opos.test" | "end.peer.test" if q.qtype != A => response(q, 0, false, &[], &[soa()]),
+            "http.peer.test" if q.qtype == A => plain(&[a([10, 0, 2, 2], 60)]),
+            "a.peer.test" | "time.peer.test" | "short.opos.test" | "end.peer.test" | "http.peer.test" if q.qtype != A => response(q, 0, false, &[], &[soa()]),
             "alias.peer.test" => {
                 let mut ans = vec![rr(&q.name, CNAME, 300, name_data("target.peer.test"))];
                 if q.qtype == A {
@@ -228,6 +230,26 @@ struct Conn {
 const ISS: u32 = 0xD45_0000;
 
 impl Peer {
+    /// Serves the guest on this link for as long as the link lasts, with
+    /// no script asking: leases it 192.0.2.15 for a day (this peer its
+    /// router and DNS server), then answers its DNS queries (the names
+    /// above). For runs whose guest asks for no scripts: the C tests, whose
+    /// HTTP downloader finds the host's web site as `http.peer.test`.
+    pub fn serve_names(mut self) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut queries = 0;
+            if let Err(e) = self.dhcp("lease", &["dhcp", "lease", "86400"], "dhcp lease 86400") {
+                return format!("network peer: {e}");
+            }
+            loop {
+                match self.dns_serve() {
+                    Ok(v) => queries += v.split_whitespace().nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0),
+                    Err(_) => return format!("network peer: served {queries}+ DNS queries"),
+                }
+            }
+        })
+    }
+
     pub(super) fn run_dns(&mut self, words: &[&str]) -> Option<Result<String, String>> {
         if words.first().copied()? != "dns-serve" {
             return None;

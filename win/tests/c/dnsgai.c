@@ -62,6 +62,39 @@ static void gai(const char *node, const char *service, int flags, int family, in
     }
 }
 
+/* localhost with AI_ADDRCONFIG: 127.0.0.1, and ::1 only when the
+   computer has an IPv6 address other than ::1 (which depends on the
+   host's network: printed as that relation). */
+static void addrconfig_localhost(void)
+{
+    struct addrinfo hints, *res = NULL, *own = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_flags = AI_ADDRCONFIG;
+    int r = getaddrinfo("localhost", NULL, &hints, &res);
+    int v4 = 0, v6 = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (a->ai_family == AF_INET && ((struct sockaddr_in *)a->ai_addr)->sin_addr.s_addr == htonl(INADDR_LOOPBACK))
+            v4++;
+        else if (a->ai_family == AF_INET6)
+            v6++;
+    }
+    if (res)
+        freeaddrinfo(res);
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET6;
+    /* Windows answers the computer's name with ::1 when it has no IPv6
+       address of its own: only other addresses count. */
+    int has6 = 0;
+    if (getaddrinfo(me, NULL, &hints, &own) == 0) {
+        for (struct addrinfo *a = own; a; a = a->ai_next)
+            if (a->ai_family == AF_INET6 && !IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)a->ai_addr)->sin6_addr))
+                has6 = 1;
+    }
+    if (own)
+        freeaddrinfo(own);
+    printf("getaddrinfo(localhost, NULL, AI_ADDRCONFIG) = %d: 127.0.0.1 %d time(s); ::1 %s\n", r, v4, (v6 > 0) == has6 ? "listed exactly when the computer has an IPv6 address" : has6 ? "missing though the computer has an IPv6 address" : "listed though the computer has no IPv6 address");
+}
+
 /* The computer's own addresses: only whether there are some, and of
    which families. */
 static void gai_own(const char *node, int family)
@@ -179,7 +212,7 @@ int main(void)
     gai("localhost", "80", 0, AF_INET6, SOCK_STREAM, 0);
     gai("localhost", "80", AI_CANONNAME, AF_UNSPEC, SOCK_STREAM, 0);
     gai("LocalHost.", NULL, AI_CANONNAME, AF_INET, 0, 0);
-    gai("localhost", NULL, AI_ADDRCONFIG, AF_UNSPEC, 0, 0);
+    addrconfig_localhost();
 
     /* Services. */
     gai("127.0.0.1", "http", 0, AF_UNSPEC, SOCK_STREAM, 0);

@@ -532,6 +532,66 @@ pub unsafe extern "system" fn GetFullPathNameA(name: *const u8, size: u32, buf: 
     a.len() as u32
 }
 
+/// The temporary folder: the first of TMP, TEMP and USERPROFILE that is
+/// set, else the Windows directory, as a full path; and whether it needs
+/// the backslash GetTempPath adds at the end. None when that variable is
+/// empty or not a path (measured: GetTempPathW then returns 1 and writes
+/// nothing).
+fn temp_dir() -> Option<(Vec<u16>, bool)> {
+    let var = ["TMP", "TEMP", "USERPROFILE"].iter().find_map(|n| crate::env::get(&n.encode_utf16().collect::<Vec<u16>>()));
+    let dir = var.unwrap_or_else(|| crate::dllpath::WINDOWS_DIR.encode_utf16().collect());
+    let full = crate::path::full_path(&dir).ok()?;
+    let bare = full.last() != Some(&u16::from(b'\\'));
+    Some((full, bare))
+}
+
+/// GetTempPathW, as measured on Windows 11 (`temppath.c`): the caller's
+/// buffer is cleared first; the path goes there if it fits with its NUL
+/// (else the size needed, with the NUL and the backslash to come), then the
+/// backslash if that fits too (else the size needed, the path left there
+/// without it).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetTempPathW(size: u32, buf: *mut u16) -> u32 {
+    let Some((path, bare)) = temp_dir() else { return 1 };
+    let size = if buf.is_null() { 0 } else { size as usize };
+    // SAFETY: the caller's buffer of `size` units.
+    let out: &mut [u16] = if size == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(buf, size) } };
+    out.fill(0);
+    let n = path.len();
+    if n >= size {
+        return (n + 1 + usize::from(bare)) as u32;
+    }
+    out[..n].copy_from_slice(&path);
+    if !bare {
+        return n as u32;
+    }
+    if n + 1 >= size {
+        return n as u32 + 2;
+    }
+    out[n] = u16::from(b'\\');
+    n as u32 + 1
+}
+
+/// GetTempPathA: GetTempPathW's path in the ANSI code page; sizes count
+/// bytes, and a buffer too small is left alone (measured).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetTempPathA(size: u32, buf: *mut u8) -> u32 {
+    let Some((mut path, bare)) = temp_dir() else { return 1 };
+    if bare {
+        path.push(u16::from(b'\\'));
+    }
+    let a = crate::nls::to_ansi(&path);
+    if buf.is_null() || (size as usize) <= a.len() {
+        return a.len() as u32 + 1;
+    }
+    // SAFETY: the caller's buffer of `size` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(a.as_ptr(), buf, a.len());
+        buf.add(a.len()).write(0);
+    }
+    a.len() as u32
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCurrentDirectoryW(size: u32, buf: *mut u16) -> u32 {
     let mut d = crate::path::current_dir();

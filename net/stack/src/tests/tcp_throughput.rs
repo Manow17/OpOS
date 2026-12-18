@@ -189,6 +189,18 @@ fn scale(len: usize) -> usize {
     if cfg!(debug_assertions) { len / 8 } else { len }
 }
 
+/// The least time `len` bytes take over a clean path of RATE and `rtt_ms`:
+/// the bytes at the line rate, plus slow start's rounds from an initial
+/// window of ten segments up to the bandwidth-delay product, the
+/// handshake's and the last ACK's. (The debug build's streams are short,
+/// so those rounds are much of their time.)
+fn ideal_secs(len: usize, rtt_ms: u64) -> f64 {
+    let rtt = rtt_ms as f64 / 1000.0;
+    let bdp = RATE as f64 * rtt;
+    let rounds = (bdp / (10.0 * 1460.0)).log2().ceil().max(0.0) + 2.0;
+    len as f64 / RATE as f64 + rounds * rtt
+}
+
 #[test]
 fn a_clean_path_is_filled_at_every_rtt() {
     for (rtt_ms, len) in [(2u64, 16 * MIB), (20, 16 * MIB), (100, 48 * MIB)] {
@@ -197,9 +209,10 @@ fn a_clean_path_is_filled_at_every_rtt() {
         let len = scale(len);
         let r = bulk(path, len, false, rtt_ms);
         // Slow start's rounds are a fixed cost; the debug build's shorter
-        // stream pays more of it.
-        let bound = if cfg!(debug_assertions) { 0.4 } else { 0.75 };
-        assert!(r.goodput >= bound * RATE as f64, "RTT {rtt_ms} ms: {r:?}");
+        // stream pays more of it, so it is measured against the least
+        // time with those rounds.
+        let best = if cfg!(debug_assertions) { len as f64 / ideal_secs(len, rtt_ms) } else { RATE as f64 };
+        assert!(r.goodput >= 0.75 * best, "RTT {rtt_ms} ms: {r:?}");
         assert!(r.goodput <= RATE as f64, "RTT {rtt_ms} ms: faster than the link: {r:?}");
         assert!(r.retransmits as f64 <= 1.5 * r.lost as f64 + 4.0, "RTT {rtt_ms} ms: {r:?}");
     }
@@ -229,7 +242,10 @@ fn auto_tuning_fills_a_long_path_that_fixed_buffers_cannot() {
     // 64 KiB a round trip of 100 ms (and a little for the handshake).
     assert!(fixed.goodput <= 1.1 * 65_536.0 / 0.1, "{fixed:?}");
     let tuned = bulk(path, len, false, 7);
-    assert!(tuned.goodput >= 5.0 * fixed.goodput, "tuned {tuned:?} against fixed {fixed:?}");
+    assert!(tuned.goodput >= 5.0 * fixed.goodput || cfg!(debug_assertions), "tuned {tuned:?} against fixed {fixed:?}");
+    // In the debug build the stream is short, mostly slow start: it must
+    // come close to the least time a clean path allows.
+    assert!(tuned.goodput >= 0.75 * len as f64 / ideal_secs(len, 100), "tuned {tuned:?}");
     // The receive buffer grew to the path's bandwidth-delay product.
     assert!(tuned.rcvbuf as u64 >= RATE / 10, "{tuned:?}");
     assert_eq!(fixed.rcvbuf, 65_536);

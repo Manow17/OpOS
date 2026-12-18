@@ -14,8 +14,9 @@
 //!
 //! `/repo URL` (or `--repo URL`) before the command takes another
 //! repository than the registry's (`HKLM\SOFTWARE\OpOS\Store`,
-//! `Repository`). Exit codes: 0 done, 1 failed (the reason on the
-//! standard error), 2 the command line was wrong.
+//! `Repository`). `/force` (or `--force`) anywhere lets `install` put an
+//! older version in place of a newer one. Exit codes: 0 done, 1 failed
+//! (the reason on the standard error), 2 the command line was wrong.
 
 #![no_std]
 #![no_main]
@@ -60,7 +61,7 @@ fn err(s: &str) {
     write_to(-12i32 as u32, s);
 }
 
-const USAGE: &str = "Usage: oppkg [/repo URL] list | search WORDS | installed | install NAME|FILE.zip | update [NAME] | remove NAME | recover | keys\n";
+const USAGE: &str = "Usage: oppkg [/repo URL] [/force] list | search WORDS | installed | install NAME|FILE.zip | update [NAME] | remove NAME | recover | keys\n";
 
 /// The command line's words, quotes taken off ("a b" is one word).
 fn words(line: &str) -> Vec<String> {
@@ -98,6 +99,9 @@ pub extern "system" fn start() -> ! {
 
 fn run() -> u32 {
     let mut args = words(&sys::arguments());
+    let n = args.len();
+    args.retain(|a| !(a.eq_ignore_ascii_case("/force") || a == "--force"));
+    let force = args.len() != n;
     let mut repo = None;
     if args.first().is_some_and(|a| a.eq_ignore_ascii_case("/repo") || a == "--repo") {
         if args.len() < 2 {
@@ -113,6 +117,7 @@ fn run() -> u32 {
     };
     let rest = &args[1..];
     let mut s = Store::new(repo.as_deref());
+    s.allow_downgrade = force;
     for line in s.recover() {
         out(&format!("recovered: {line}\n"));
     }
@@ -189,7 +194,7 @@ fn progress() -> impl FnMut(u8, u64, u64) {
 
 fn install(s: &mut Store, what: &str) -> Result<(), String> {
     if what.to_ascii_lowercase().ends_with(".zip") {
-        let mut win = Win;
+        let mut win = Win::default();
         use opos_pkg::install::System;
         let bytes = win.read(what, opos_pkg::manifest::MAX_PACKAGE)?;
         let sig = win.read(&format!("{what}.sig"), store::MAX_SIGNATURE)?;
@@ -201,7 +206,9 @@ fn install(s: &mut Store, what: &str) -> Result<(), String> {
     }
     let c = s.load()?.clone();
     let app = c.find(what).ok_or(format!("The repository has no app called {what}."))?.clone();
-    if store::status(&app, &s.installed()) == Status::Installed {
+    // An older version than the installed one is refused by the
+    // installer, unless /force.
+    if s.installed().iter().any(|i| i.name.eq_ignore_ascii_case(&app.name) && i.version == app.version) {
         out(&format!("{} {} is installed already.\n", app.display, app.version));
         return Ok(());
     }

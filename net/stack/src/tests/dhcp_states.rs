@@ -70,11 +70,12 @@ struct Server {
     t2: Option<u32>,
     addr: Ipv4,
     chaddr: Mac,
+    mask: [u8; 4],
 }
 
 impl Server {
     fn new(lease: u32) -> Server {
-        Server { lease, t1: None, t2: None, addr: ME, chaddr: OUR_MAC }
+        Server { lease, t1: None, t2: None, addr: ME, chaddr: OUR_MAC, mask: MASK }
     }
 
     /// A reply to `m`: a whole frame, broadcast.
@@ -99,7 +100,7 @@ impl Server {
         opt(54, &PEER.0);
         if kind != 6 {
             opt(51, &self.lease.to_be_bytes());
-            opt(1, &MASK);
+            opt(1, &self.mask);
             opt(3, &PEER.0);
             opt(6, &DNS.0);
             if let Some(t) = self.t1 {
@@ -457,4 +458,69 @@ fn turning_dhcp_off_while_it_probes_drops_the_tentative_address() {
     let (_, log) = run(&mut s, &mut w, SEC, 100 * SEC, &mut |_, _| vec![]);
     assert!(log.is_empty());
     assert!(s.interface(IF).unwrap().addrs.is_empty());
+}
+
+// ------------------------------------------------------ review fixes ----
+
+/// A server's reply, from 192.0.2.1, offering ME for an hour, with these
+/// options besides.
+fn reply(kind: u8, xid: u32, extra: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut opts: Vec<(u8, &[u8])> = vec![(crate::dhcp::OPT_LEASE, &[0, 0, 0x0e, 0x10]), (crate::dhcp::OPT_MASK, &MASK)];
+    opts.extend_from_slice(extra);
+    let mut m = crate::dhcp::build(kind, xid, 0, false, Ipv4::UNSPECIFIED, OUR_MAC, &opts);
+    m[0] = 2;
+    m[16..20].copy_from_slice(&ME.0);
+    m
+}
+
+/// A client bound by an ACK with `ack_opts` (after an offer from
+/// 192.0.2.1 with its server identifier); the lease.
+fn bound_by(ack_opts: &[(u8, &[u8])]) -> (crate::dhcp::Client, opos_crypto::rng::Generator) {
+    use crate::dhcp::{ACK, Action, Client, OFFER, OPT_SERVER};
+    let mut rng = opos_crypto::rng::Generator::new(&[5; 32]);
+    let mut c = Client::new(OUR_MAC, b"X", crate::dhcp::Timing::default());
+    c.start(0, &mut rng);
+    let xid = c.xid();
+    c.receive(1, &reply(OFFER, xid, &[(OPT_SERVER, &[192, 0, 2, 1])]), &mut rng);
+    let acts = c.receive(2, &reply(ACK, xid, ack_opts), &mut rng);
+    assert!(matches!(acts[..], [Action::Check(_)]), "{acts:?}");
+    let acts = c.checked(3, true, &mut rng);
+    assert!(acts.iter().any(|a| matches!(a, Action::Bind(_))), "{acts:?}");
+    (c, rng)
+}
+
+/// An ACK without a server identifier: renewing goes to the server that
+/// made the offer, not to 0.0.0.0.
+#[test]
+fn an_ack_without_a_server_identifier_renews_with_the_offers_server() {
+    let (mut c, mut rng) = bound_by(&[]);
+    assert_eq!(c.lease.as_ref().unwrap().server, Ipv4::new(192, 0, 2, 1));
+    let acts = c.timer(1800 * SEC + 10, &mut rng);
+    let to: Vec<Ipv4> = acts.iter().filter_map(|a| if let crate::dhcp::Action::Send { to, .. } = a { Some(*to) } else { None }).collect();
+    assert_eq!(to, vec![Ipv4::new(192, 0, 2, 1)]);
+}
+
+/// A T1 of zero would renew at once, and again after every ACK: RFC
+/// 2131's default (half the lease) is used instead.
+#[test]
+fn a_t1_of_zero_takes_the_default() {
+    let (c, _) = bound_by(&[(crate::dhcp::OPT_T1, &[0, 0, 0, 0])]);
+    let l = c.lease.as_ref().unwrap();
+    assert_eq!((l.t1_s, l.t2_s), (1800, 3150));
+}
+
+/// A renewal that brings a new mask changes the address's prefix and its
+/// connected route.
+#[test]
+fn a_renewal_with_a_new_mask_changes_the_prefix() {
+    let (mut s, mut w) = client();
+    let mut server = Server::new(3600);
+    let t = leased(&mut s, &mut w, &server);
+    server.mask = [255, 255, 0, 0];
+    run(&mut s, &mut w, t, t + 1801 * SEC, &mut |_, m| if m.kind() == 3 { vec![server.reply(m, 5)] } else { vec![] });
+    assert_eq!(state(&s), State::Bound);
+    let f = s.interface(IF).unwrap();
+    assert_eq!(f.addrs.iter().find(|a| a.ip == ME).map(|a| a.prefix), Some(16));
+    let connected: Vec<_> = s.routes().iter().filter(|r| r.iface == IF && r.connected).map(|r| (r.dest, r.prefix)).collect();
+    assert_eq!(connected, vec![(Ipv4::new(192, 0, 0, 0), 16)]);
 }

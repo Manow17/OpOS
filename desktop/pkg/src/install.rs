@@ -29,8 +29,15 @@
 //! for every app folder the registry's entries are written again from its
 //! manifest when they are missing or name another version, and entries
 //! whose folder is gone are deleted.
+//!
+//! What is not the store's is left alone: a folder under Program Files
+//! that does not hold the package's own manifest is never replaced or
+//! removed, and a launcher entry another program or package made is never
+//! taken over (the install is refused). An older version is not installed
+//! over a newer one unless [`Installer::allow_downgrade`] says so. One
+//! operation runs at a time: each holds [`System::lock`] throughout.
 
-use crate::manifest::{MANIFEST, Manifest, Version};
+use crate::manifest::{MANIFEST, MAX_MANIFEST, Manifest, Version, check_package_name};
 use crate::zip;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -71,6 +78,13 @@ pub trait System {
     fn reg_delete(&mut self, key: &str) -> Result<(), String>;
     /// Today's date (year, month, day), for InstallDate.
     fn today(&mut self) -> (u16, u8, u8);
+    /// Takes the installer's lock, shared by every process, or fails at
+    /// once when another holds it. By default there is no lock.
+    fn lock(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Gives the lock back.
+    fn unlock(&mut self) {}
 }
 
 /// Where Windows lists installed programs (under HKLM).
@@ -141,6 +155,8 @@ pub struct Installed {
 pub struct Installer<'a> {
     pub sys: &'a mut dyn System,
     pub root: String,
+    /// Whether an older version may replace a newer one.
+    pub allow_downgrade: bool,
 }
 
 fn sz(s: &str) -> RegValue {
@@ -149,7 +165,7 @@ fn sz(s: &str) -> RegValue {
 
 impl<'a> Installer<'a> {
     pub fn new(sys: &'a mut dyn System) -> Installer<'a> {
-        Installer { sys, root: PROGRAM_FILES.to_string() }
+        Installer { sys, root: PROGRAM_FILES.to_string(), allow_downgrade: false }
     }
 
     fn at(&self, parts: &[&str]) -> String {
@@ -170,7 +186,7 @@ impl<'a> Installer<'a> {
                 Some(RegValue::Sz(t)) => t,
                 _ => String::new(),
             };
-            if !get(self.sys, "OpOSPackage").eq_ignore_ascii_case(&k) {
+            if check_package_name(&k).is_err() || !get(self.sys, "OpOSPackage").eq_ignore_ascii_case(&k) {
                 continue;
             }
             let Ok(version) = Version::parse(&get(self.sys, "DisplayVersion")) else { continue };
@@ -187,9 +203,21 @@ impl<'a> Installer<'a> {
         v
     }
 
+    /// Runs `f` holding the lock.
+    fn locked<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, String>) -> Result<R, String> {
+        self.sys.lock()?;
+        let r = f(self);
+        self.sys.unlock();
+        r
+    }
+
     /// Finishes or undoes what an interrupted operation left (see the
     /// module's description). Returns what it did, one line each.
     pub fn recover(&mut self) -> Result<Vec<String>, String> {
+        self.locked(Self::recover_locked)
+    }
+
+    fn recover_locked(&mut self) -> Result<Vec<String>, String> {
         let mut did = Vec::new();
         if self.sys.exists(&self.root) != Some(true) {
             return Ok(did);
@@ -223,11 +251,7 @@ impl<'a> Installer<'a> {
             if !dir || n.starts_with('.') {
                 continue;
             }
-            let Ok(text) = self.sys.read(&self.at(&[&n, MANIFEST]), crate::manifest::MAX_MANIFEST) else { continue };
-            let Ok(m) = Manifest::parse(&text) else { continue };
-            if !m.name.eq_ignore_ascii_case(&n) {
-                continue;
-            }
+            let Some(m) = self.manifest_of(&n) else { continue };
             let key = format!("{UNINSTALL}\\{n}");
             let listed = matches!(self.sys.reg_read(&key, "OpOSPackage"), Some(RegValue::Sz(p)) if p == n);
             let same = matches!(self.sys.reg_read(&key, "DisplayVersion"), Some(RegValue::Sz(v)) if v == m.version.to_string());
@@ -266,24 +290,48 @@ impl<'a> Installer<'a> {
         total
     }
 
-    /// The launcher's entry and the Uninstall key for `m`.
+    /// The manifest in folder `name`, when it is the store's install of
+    /// package `name`.
+    fn manifest_of(&mut self, name: &str) -> Option<Manifest> {
+        let text = self.sys.read(&self.at(&[name, MANIFEST]), MAX_MANIFEST).ok()?;
+        Manifest::parse(&text).ok().filter(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Fails when the launcher has an entry `display` that is not package
+    /// `name`'s: a built-in one, another installer's or another package's.
+    fn launcher_free(&mut self, display: &str, name: &str) -> Result<(), String> {
+        let key = format!("{LAUNCHER}\\{display}");
+        let owner = match self.sys.reg_read(&key, "Package") {
+            Some(RegValue::Sz(p)) => p,
+            _ if self.sys.reg_values(&key).is_empty() && self.sys.reg_subkeys(&key).is_empty() => return Ok(()),
+            _ => String::new(),
+        };
+        if owner.eq_ignore_ascii_case(name) {
+            return Ok(());
+        }
+        let from = if owner.is_empty() { String::new() } else { format!(" (from {owner})") };
+        Err(format!("the launcher already has a program called {display}{from}"))
+    }
+
+    /// The launcher's entry and the Uninstall key for `m`. Install checks
+    /// first that the launcher's name is free; when recovery finds that
+    /// another program took it since, the app is listed without an entry.
     fn register(&mut self, m: &Manifest, repository: &str, size: u64) -> Result<(), String> {
         let folder = self.at(&[&m.name]);
         let program = format!("{folder}\\{}", m.command.replace('/', "\\"));
         let (y, mo, d) = self.sys.today();
         let launcher = format!("{LAUNCHER}\\{}", m.display);
-        if let Some(RegValue::Sz(owner)) = self.sys.reg_read(&launcher, "Package") {
-            if !owner.eq_ignore_ascii_case(&m.name) {
-                return Err(format!("the launcher already has a program called {} (from {owner})", m.display));
-            }
-        }
+        let own = self.launcher_free(&m.display, &m.name).is_ok();
         // An update may change the display name: the old entry goes.
         if let Some(RegValue::Sz(old)) = self.sys.reg_read(&format!("{UNINSTALL}\\{}", m.name), "OpOSLauncher") {
             if old != m.display {
                 self.drop_launcher(&old, &m.name)?;
             }
         }
-        self.sys.reg_write(&launcher, &[("Command", sz(&format!("\"{program}\""))), ("Package", sz(&m.name))])?;
+        if own {
+            // Package first: an entry cut short is still known as ours.
+            self.sys.reg_write(&launcher, &[("Package", sz(&m.name)), ("Command", sz(&format!("\"{program}\"")))])?;
+        }
         let uninstall = format!("oppkg.exe remove \"{}\"", m.name);
         self.sys.reg_write(
             &format!("{UNINSTALL}\\{}", m.name),
@@ -300,13 +348,16 @@ impl<'a> Installer<'a> {
                 ("NoModify", RegValue::Dword(1)),
                 ("NoRepair", RegValue::Dword(1)),
                 ("OpOSPackage", sz(&m.name)),
-                ("OpOSLauncher", sz(&m.display)),
+                ("OpOSLauncher", sz(if own { &m.display } else { "" })),
                 ("OpOSRepository", sz(repository)),
             ],
         )
     }
 
     fn drop_launcher(&mut self, display: &str, name: &str) -> Result<(), String> {
+        if display.is_empty() {
+            return Ok(());
+        }
         let key = format!("{LAUNCHER}\\{display}");
         if matches!(self.sys.reg_read(&key, "Package"), Some(RegValue::Sz(p)) if p.eq_ignore_ascii_case(name)) {
             self.sys.reg_delete(&key)?;
@@ -325,12 +376,22 @@ impl<'a> Installer<'a> {
     /// Installs `p` (or updates the installed version to it).
     /// `progress` hears the bytes written so far.
     pub fn install(&mut self, p: &Package, repository: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
-        self.recover()?;
+        self.locked(|s| s.install_locked(p, repository, progress))
+    }
+
+    fn install_locked(&mut self, p: &Package, repository: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
+        self.recover_locked()?;
         let name = &p.manifest.name;
-        // Checked before anything changes: the launcher's name is free.
-        if let Some(RegValue::Sz(owner)) = self.sys.reg_read(&format!("{LAUNCHER}\\{}", p.manifest.display), "Package") {
-            if !owner.eq_ignore_ascii_case(name) {
-                return Err(format!("the launcher already has a program called {} (from {owner})", p.manifest.display));
+        // Checked before anything changes: the launcher's name is free,
+        // and a folder already there is this package's, not newer.
+        self.launcher_free(&p.manifest.display, name)?;
+        let live = self.at(&[name]);
+        if self.sys.exists(&live).is_some() {
+            let Some(old) = self.manifest_of(name) else {
+                return Err(format!("{live} was not installed by the store, and is left as it is"));
+            };
+            if old.version > p.manifest.version && !self.allow_downgrade {
+                return Err(format!("version {} is installed, newer than {}", old.version, p.manifest.version));
             }
         }
         self.sys.make_dir(&self.root)?;
@@ -357,7 +418,6 @@ impl<'a> Installer<'a> {
             done += data.len() as u64;
             progress(done, total);
         }
-        let live = self.at(&[name]);
         if self.sys.exists(&live).is_some() {
             self.sys.make_dir(&self.at(&[OLD]))?;
             self.sys.rename(&live, &self.at(&[OLD, name]))?;
@@ -374,10 +434,15 @@ impl<'a> Installer<'a> {
 
     /// Removes app `name`.
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
-        self.recover()?;
+        check_package_name(name)?;
+        self.locked(|s| s.remove_locked(name))
+    }
+
+    fn remove_locked(&mut self, name: &str) -> Result<(), String> {
+        self.recover_locked()?;
         let live = self.at(&[name]);
         let known = self.installed().iter().any(|i| i.name.eq_ignore_ascii_case(name));
-        if !known || self.sys.exists(&live) != Some(true) {
+        if !known || self.sys.exists(&live) != Some(true) || self.manifest_of(name).is_none() {
             return Err(format!("{name} is not installed"));
         }
         let gone = self.at(&[REMOVING]);

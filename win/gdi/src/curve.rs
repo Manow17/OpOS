@@ -86,8 +86,12 @@ pub fn round_rect(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32, pen: bool) -> 
         let (l, t, r, b) = bx;
         return Some(alloc::vec![(r, t), (l, t), (l, b), (r, b)]);
     }
-    // round half up of aw (R - L) / (2 wl)
-    let radius = |a: i64, span: i64, whole: i64| (2 * a.min(whole) * span + 2 * whole).div_euclid(4 * whole);
+    // round half up of aw (R - L) / (2 wl), in 128 bits (a corner of 2^31
+    // pixels across a box of 2^36 sixteenths overflows 64)
+    let radius = |a: i64, span: i64, whole: i64| {
+        let (a, span, whole) = (i128::from(a.min(whole)), i128::from(span), i128::from(whole));
+        (2 * a * span + 2 * whole).div_euclid(4 * whole) as i64
+    };
     let rx = radius(i64::from(w.unsigned_abs()), bx.2 - bx.0, wl);
     let ry = radius(i64::from(h.unsigned_abs()), bx.3 - bx.1, hl);
     let mut out = Vec::new();
@@ -253,5 +257,19 @@ mod tests {
         rr.pop();
         assert_eq!(rr, e);
         assert_eq!(round_rect(0, 0, 20, 10, 0, 5, true).unwrap(), [(304, 0), (0, 0), (0, 144), (304, 144)]);
+    }
+
+    #[test]
+    fn huge_round_rects_have_their_corners() {
+        // Corners as large as the rectangle (the radii's products
+        // overflowed 64 bits): each half the box, rounded up, so the first
+        // arc runs from the right side's middle to the top's.
+        for (l, t, r, b) in [(-0x4000_0000, -0x4000_0000, 0x3FFF_FFFF, 0x3FFF_FFFF), (-0x4000_0000, 7, 0x3FFF_FFFF, 0x2000_0000), (0, 0, 20, 10)] {
+            let v = round_rect(l, t, r, b, i32::MAX, i32::MIN, true).unwrap();
+            let (l, t, r, b) = (16 * i64::from(l), 16 * i64::from(t), 16 * (i64::from(r) - 1), 16 * (i64::from(b) - 1));
+            let (rx, ry) = ((r - l + 1) / 2, (b - t + 1) / 2);
+            assert_eq!(v[0], (r, t + ry), "{l} {t} {r} {b}");
+            assert!(v.contains(&(r - rx, t)), "{l} {t} {r} {b}");
+        }
     }
 }

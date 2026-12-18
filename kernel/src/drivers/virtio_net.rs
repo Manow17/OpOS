@@ -85,8 +85,15 @@ struct Ring {
     pages: Vec<DmaBuffer>,
     /// Buffers the device holds.
     in_flight: Vec<bool>,
+    /// The length each receive buffer was posted with (the device may
+    /// write no more of it).
+    posted: Vec<u32>,
     /// A frame gathered from several buffers.
     scratch: Vec<u8>,
+    /// Receive buffers read in this batch, posted again at its end: until
+    /// then a used element naming one again is the device's mistake, not
+    /// a frame (a buffer posted at once would pass for one it holds).
+    later: Vec<u16>,
 }
 
 impl Ring {
@@ -96,7 +103,7 @@ impl Ring {
         for _ in 0..n.div_ceil(2) {
             pages.push(DmaBuffer::new(4096)?);
         }
-        Some(Ring { q, pages, in_flight: vec![false; n], scratch: Vec::new() })
+        Some(Ring { q, pages, in_flight: vec![false; n], posted: vec![0; n], scratch: Vec::new(), later: Vec::with_capacity(n) })
     }
 
     fn phys(&self, i: u16) -> u64 {
@@ -115,6 +122,7 @@ impl Ring {
     fn post_rx(&mut self, i: u16, len: u32) {
         self.q.set_desc(i, self.phys(i), len, DESC_WRITE, 0);
         self.in_flight[usize::from(i)] = true;
+        self.posted[usize::from(i)] = len;
         self.q.push(i);
     }
 }
@@ -509,14 +517,27 @@ impl Device for VirtioNet {
             };
             let len = len as usize;
             let most = usize::from(ring.q.size);
+            let room = (ring.posted[usize::from(id)] as usize).min(BUF);
             let buf = ring.buffer(id);
             // gso_type (byte 1) must be VIRTIO_NET_HDR_GSO_NONE: no
             // segmentation offload was negotiated. The buffer count is
-            // there only with merged buffers.
-            let parts = if self.merged && len >= NET_HDR { usize::from(u16::from_le_bytes([buf[10], buf[11]])) } else { 1 };
-            if len < NET_HDR || len > BUF || buf[1] != 0 || parts == 0 || parts > most {
+            // there only with merged buffers (the device wrote it whatever
+            // length it reports).
+            let parts = if self.merged { usize::from(u16::from_le_bytes([buf[10], buf[11]])) } else { 1 };
+            if len < NET_HDR || len > room || buf[1] != 0 || parts == 0 || parts > most {
                 Counters::add(&self.counters.rx_errors, 1);
-                ring.post_rx(id, post);
+                ring.later.push(id);
+                // The frame's other buffers are its, not frames: they go
+                // back on the ring unread.
+                if (2..=most).contains(&parts) {
+                    for _ in 1..parts {
+                        let Some((id, _)) = ring.q.pop_used() else { break };
+                        taken += 1;
+                        if let Some(id) = self.take_rx(&mut ring, id, post) {
+                            ring.later.push(id);
+                        }
+                    }
+                }
                 continue;
             }
             let hdr: [u8; NET_HDR] = buf[..NET_HDR].try_into().unwrap();
@@ -530,7 +551,7 @@ impl Device for VirtioNet {
                     }
                     None => Counters::add(&self.counters.rx_errors, 1),
                 }
-                ring.post_rx(id, post);
+                ring.later.push(id);
                 continue;
             }
             // A frame in several buffers: the rest come next on the used
@@ -538,7 +559,7 @@ impl Device for VirtioNet {
             let mut frame = core::mem::take(&mut ring.scratch);
             frame.clear();
             frame.extend_from_slice(&ring.buffer(id)[NET_HDR..len]);
-            ring.post_rx(id, post);
+            ring.later.push(id);
             let mut good = true;
             for _ in 1..parts {
                 let Some((id, len)) = ring.q.pop_used() else {
@@ -551,12 +572,12 @@ impl Device for VirtioNet {
                     continue;
                 };
                 let len = len as usize;
-                if len > BUF || frame.len() + len > MAX_FRAME {
+                if len > (ring.posted[usize::from(id)] as usize).min(BUF) || frame.len() + len > MAX_FRAME {
                     good = false;
                 } else if good {
                     frame.extend_from_slice(&ring.buffer(id)[..len]);
                 }
-                ring.post_rx(id, post);
+                ring.later.push(id);
             }
             match self.rx_checksum(&hdr, &mut frame).filter(|_| good && (HEADER..=MAX_FRAME).contains(&frame.len())) {
                 Some(info) => {
@@ -569,6 +590,12 @@ impl Device for VirtioNet {
             }
             ring.scratch = frame;
         }
+        let later = core::mem::take(&mut ring.later);
+        for &id in &later {
+            ring.post_rx(id, post);
+        }
+        ring.later = later;
+        ring.later.clear();
         if posted {
             ring.q.publish();
             ring.q.kick();

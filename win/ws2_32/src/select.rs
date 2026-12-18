@@ -81,7 +81,10 @@ pub unsafe extern "system" fn select(_nfds: i32, read: *mut u8, write: *mut u8, 
         } else {
             // SAFETY: the caller's timeval.
             let t = unsafe { timeout.read() };
-            Some((i64::from(t.sec) * 1000 + i64::from(t.usec) / 1000).max(0) as u64)
+            // Whole milliseconds, rounded up: a timeout under one is a wait
+            // too, not a poll.
+            let us = i64::from(t.sec) * 1_000_000 + i64::from(t.usec);
+            Some((us.max(0) as u64).div_ceil(1000))
         };
         let wait = ms != Some(0);
         req[0..4].copy_from_slice(&u32::from(wait).to_le_bytes());

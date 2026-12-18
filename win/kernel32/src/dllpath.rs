@@ -36,7 +36,9 @@ const SEARCH_FLAGS: u32 = SEARCH_DLL_LOAD_DIR | SEARCH_APPLICATION_DIR | SEARCH_
 pub const VALID_FLAGS: u32 = 0xFFFB;
 pub const DATA_FLAGS: u32 = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
 /// Where ntdll's loader takes the system DLLs from.
-const SYSTEM_DIR: &str = "C:\\Windows\\System32";
+pub const SYSTEM_DIR: &str = "C:\\Windows\\System32";
+/// The Windows directory (the system folder's parent).
+pub const WINDOWS_DIR: &str = "C:\\Windows";
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 const BS: u16 = b'\\' as u16;

@@ -139,6 +139,9 @@ unsafe fn transfer(src: usize, dst: usize, size: u64, progress: ProgressRoutine,
             return Err(Stop::Error(crate::error::GetLastError()));
         }
         if got == 0 {
+            // The source got shorter meanwhile: the copy is what was
+            // there, not the size it had with zeros after.
+            set(dst, 20, &done.to_le_bytes()).map_err(Stop::Status)?;
             break;
         }
         let mut put = 0u32;

@@ -195,7 +195,8 @@ fn each_icmp_error_is_reported_once_and_port_zero_can_be_sent_to() {
 
 /// Piece 7 found it: a listener closed after its server closed a
 /// connection first (that connection now in TIME-WAIT) can be opened again
-/// on the same port, as on Windows; a connection still open keeps the port.
+/// on the same port, as on Windows; a connection still open keeps the port,
+/// one in TIME-WAIT does not, closed or not.
 #[test]
 fn a_listener_binds_beside_a_connection_in_time_wait() {
     let (mut s, mut w, mut now) = (Stack::new([5; 32], Timing::default()), Wire::default(), 1);
@@ -228,8 +229,8 @@ fn a_listener_binds_beside_a_connection_in_time_wait() {
     s.tcp_connect(now, &mut w, c2, at).unwrap();
     settle(&mut s, &mut w, &mut now);
     assert!(s.tcp_accept(l2).is_ok());
-    // A connection in TIME-WAIT that its program has not closed still
-    // holds its port.
+    // A connection in TIME-WAIT that its program has not closed does not
+    // hold its port either (measured on Windows 11: bind succeeds).
     let c3 = s.tcp_open().unwrap();
     let from = s.tcp_bind(c3, SockAddr::v4(LO, 0)).unwrap();
     s.tcp_connect(now, &mut w, c3, at).unwrap();
@@ -241,7 +242,7 @@ fn a_listener_binds_beside_a_connection_in_time_wait() {
     settle(&mut s, &mut w, &mut now);
     assert_eq!(s.tcp_sockets().into_iter().find(|t| t.id == c3).unwrap().state, State::TimeWait);
     let other = s.tcp_open().unwrap();
-    assert_eq!(s.tcp_bind(other, from), Err(Error::AddrInUse));
+    assert_eq!(s.tcp_bind(other, from), Ok(from));
 }
 
 /// Piece 11: a connection its program closed keeps being listed while it

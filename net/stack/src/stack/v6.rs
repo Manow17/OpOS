@@ -85,6 +85,9 @@ impl Addr6 {
 pub struct Router6 {
     pub addr: Ipv6,
     pub until: u64,
+    /// Unreachability detection gave up on it: ranked below the others
+    /// until it is heard from again (RFC 4861 6.3.6).
+    pub unreachable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,6 +105,8 @@ pub struct Group {
     /// Unsolicited reports still to send, and when the next is due.
     reports_left: u8,
     next_report: u64,
+    /// When the answer to a query for this group is due.
+    query_report: Option<u64>,
 }
 
 /// An interface's IPv6 state.
@@ -404,7 +409,7 @@ impl Stack {
         if v6.groups.len() >= MAX_GROUPS {
             return;
         }
-        v6.groups.push(Group { addr: group, users: 1, reports_left: robustness, next_report: now });
+        v6.groups.push(Group { addr: group, users: 1, reports_left: robustness, next_report: now, query_report: None });
         self.timers.arm(Kind::Addr6(self.ifaces[i].index), now);
     }
 
@@ -483,10 +488,14 @@ impl Stack {
         let interval = t.mld_interval_us;
         let general = self.ifaces[i].v6.general_report.is_some_and(|g| g <= now);
         for g in self.ifaces[i].v6.groups.iter_mut() {
-            if general {
+            let queried = g.query_report.is_some_and(|q| q <= now);
+            if general || queried {
                 records.push((ip6::MODE_IS_EXCLUDE, g.addr));
             } else if g.reports_left > 0 && g.next_report <= now {
                 records.push((ip6::CHANGE_TO_EXCLUDE, g.addr));
+            }
+            if general || queried {
+                g.query_report = None;
             }
             if g.reports_left > 0 && g.next_report <= now {
                 g.reports_left -= 1;
@@ -561,6 +570,9 @@ impl Stack {
             if g.reports_left > 0 {
                 next = next.min(g.next_report);
             }
+            if let Some(q) = g.query_report {
+                next = next.min(q);
+            }
         }
         if let Some(g) = v6.general_report {
             next = next.min(g);
@@ -577,10 +589,14 @@ impl Stack {
         for w in work {
             match w {
                 nd::Work::Solicit(ip, mac) => self.send_ns(drv, i, ip, mac, false),
-                nd::Work::Failed(ip, held, router) => {
-                    if router {
-                        self.ifaces[i].v6.routers.retain(|r| r.addr != ip);
+                nd::Work::Failed(ip, held, _) => {
+                    // A router stays on the list, ranked lower (RFC 4861
+                    // 6.3.6); redirects to the neighbour are forgotten.
+                    let v6 = &mut self.ifaces[i].v6;
+                    for r in v6.routers.iter_mut().filter(|r| r.addr == ip) {
+                        r.unreachable = true;
                     }
+                    v6.redirects.retain(|_, hop| *hop != ip);
                     for p in held {
                         self.stats.drops[Drop::NdUnresolved as usize] += 1;
                         // RFC 4861 7.2.2: address unreachable, to the
@@ -660,8 +676,12 @@ impl Stack {
             if let Some(p) = v6.prefixes.iter().filter(|p| dst.same_prefix(p.prefix, p.len)).map(|p| p.len).max() {
                 offer(100 + u32::from(p), i, dst);
             }
+            // Reachable or probably so first, then any not being resolved
+            // now, then the first (RFC 4861 6.3.6).
             let failing = |r: &Router6| v6.nd.get(r.addr).is_some_and(|e| matches!(e.state, nd::State::Incomplete { .. }));
-            if let Some(r) = v6.routers.iter().find(|r| !failing(r)).or_else(|| v6.routers.first()) {
+            let known = |r: &Router6| v6.nd.get(r.addr).is_some_and(|e| !matches!(e.state, nd::State::Incomplete { .. }));
+            let good = |r: &&Router6| known(r) || (!r.unreachable && !failing(r));
+            if let Some(r) = v6.routers.iter().find(good).or_else(|| v6.routers.iter().find(|r| !failing(r))).or_else(|| v6.routers.first()) {
                 // Default routers on several interfaces: the one whose
                 // interface has the address closest to the destination
                 // (the source RFC 6724's rule 8 would pick), so the packet
@@ -898,6 +918,9 @@ impl Stack {
                     h2.write(&mut whole);
                     whole.extend_from_slice(&p2);
                     match ip6::walk(h2.next, &p2, h2.dst.is_multicast()) {
+                        // Neighbour discovery is never taken in fragments
+                        // (RFC 6980).
+                        Ok(c) if c.frag.is_none() && c.proto == ip6::NH_ICMP6 && p2.get(c.offset).is_some_and(|&t| (ip6::ROUTER_SOLICIT..=ip6::REDIRECT).contains(&t)) => self.dropped(Drop::NdInvalid),
                         Ok(c) if c.frag.is_none() => self.deliver6(now, drv, i, &h2, &p2, &c, to, src_mac, link_multicast, false, &whole),
                         _ => self.dropped(Drop::Ip6Chain),
                     }
@@ -1077,31 +1100,37 @@ impl Stack {
             let u = until(now, u32::from(ra.lifetime));
             if let Some(r) = v6.routers.iter_mut().find(|r| r.addr == router) {
                 r.until = u;
+                r.unreachable = false;
             } else if v6.routers.len() < MAX_ROUTERS {
-                v6.routers.push(Router6 { addr: router, until: u });
+                v6.routers.push(Router6 { addr: router, until: u, unreachable: false });
             }
         }
         v6.rs_left = 0;
         // Prefixes: on-link, and addresses (RFC 4862 5.5.3).
         for p in &opts.prefixes {
-            if p.prefix.is_link_local() || p.prefix.is_multicast() || p.preferred > p.valid {
+            if p.prefix.is_link_local() || p.prefix.is_multicast() {
                 continue;
             }
             let net = p.prefix.network(p.len);
             if p.on_link {
+                // (A prefix an address set by hand holds, for ever, stays.)
                 let v6 = &mut self.ifaces[i].v6;
                 if p.valid == 0 {
-                    v6.prefixes.retain(|x| !(x.prefix == net && x.len == p.len));
+                    v6.prefixes.retain(|x| !(x.prefix == net && x.len == p.len && x.until != u64::MAX));
                 } else {
                     let u = until(now, p.valid);
                     if let Some(x) = v6.prefixes.iter_mut().find(|x| x.prefix == net && x.len == p.len) {
-                        x.until = u;
+                        if x.until != u64::MAX {
+                            x.until = u;
+                        }
                     } else if v6.prefixes.len() < MAX_PREFIXES {
                         v6.prefixes.push(Prefix6 { prefix: net, len: p.len, until: u });
                     }
                 }
             }
-            if p.autonomous && p.len == 64 {
+            // A preferred lifetime above the valid one voids the address
+            // part only (RFC 4862 5.5.3 c).
+            if p.autonomous && p.len == 64 && p.preferred <= p.valid {
                 let existing = self.ifaces[i].v6.addrs.iter().position(|a| a.origin == Origin6::Slaac && a.ip.network(64) == net);
                 match existing {
                     None if p.valid > 0 => {
@@ -1140,6 +1169,10 @@ impl Stack {
                     r.1 = until(now, life);
                 } else if v6.rdnss.len() < ip6::MAX_RDNSS {
                     v6.rdnss.push((addr, until(now, life)));
+                } else if let Some(r) = v6.rdnss.iter_mut().min_by_key(|r| r.1).filter(|r| r.1 < until(now, life)) {
+                    // Full: the new one takes the place of the one that
+                    // would expire first (RFC 8106 5.3.1).
+                    *r = (addr, until(now, life));
                 }
             }
             let after = v6.dns_servers();
@@ -1257,8 +1290,9 @@ impl Stack {
             let at = now + delay;
             v6.general_report = Some(v6.general_report.map_or(at, |g| g.min(at)));
         } else if let Some(g) = v6.groups.iter_mut().find(|g| g.addr == group) {
-            g.reports_left = g.reports_left.max(1);
-            g.next_report = g.next_report.min(now + delay);
+            // The current state, after a random delay (RFC 3810 6.2).
+            let at = now + delay;
+            g.query_report = Some(g.query_report.map_or(at, |q| q.min(at)));
         }
         self.arm_addr6(i);
     }
@@ -1304,6 +1338,11 @@ impl Stack {
             ip6::NH_UDP => {
                 let (sport, dport) = (u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]]));
                 if too_big {
+                    // Only about a datagram a socket of ours could have
+                    // sent (RFC 8201 5.2's caution).
+                    if !self.udp_sender(IpAddr::V6(qh.src), sport, IpAddr::V6(qh.dst), dport) {
+                        return false;
+                    }
                     learn(self);
                     return true;
                 }
@@ -1325,10 +1364,10 @@ impl Stack {
                 self.with_conn(now, drv, slot as usize, |c, _| c.icmp_error(seq, err, hard)).unwrap_or(false)
             }
             ip6::NH_ICMP6 if t[0] == ip6::ECHO_REQUEST => {
-                if too_big {
+                let (ident, seq) = (u16::from_be_bytes([t[4], t[5]]), u16::from_be_bytes([t[6], t[7]]));
+                if too_big && self.echo_socket(ident) {
                     learn(self);
                 }
-                let (ident, seq) = (u16::from_be_bytes([t[4], t[5]]), u16::from_be_bytes([t[6], t[7]]));
                 self.echo_event(ident, EchoEvent::Error { from: fromip, kind, code, seq })
             }
             _ => false,

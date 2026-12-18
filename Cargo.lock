@@ -132,6 +132,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-fuzz"
+version = "0.1.0"
+dependencies = [
+ "opos-dns",
+ "opos-http",
+ "opos-inflate",
+ "opos-net",
+ "opos-pkg",
+]
+
+[[package]]
 name = "opos-gdi"
 version = "0.1.0"
 

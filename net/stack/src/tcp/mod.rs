@@ -44,6 +44,11 @@ pub struct Timing {
     pub syn_retries: u32,
     pub synack_retries: u32,
     pub data_retries: u32,
+    /// A SYN refused by a RST is sent again this many times, this far
+    /// apart, before the connect fails (measured: Windows 11 retries a
+    /// refused connect, about two seconds in all to 127.0.0.1).
+    pub refused_retries: u32,
+    pub refused_retry_us: u64,
     /// Delayed ACKs: at most this long, and every this many segments.
     pub delack_us: u64,
     pub delack_segments: u32,
@@ -78,10 +83,15 @@ pub struct Timing {
     pub half_open_max: usize,
     /// Separate ranges of out-of-order data a connection keeps.
     pub ooo_ranges: usize,
-    /// Challenge ACKs (RFC 5961 7): a bucket of this many for the whole
-    /// stack, one more each interval.
+    /// Challenge ACKs (RFC 5961 7): a bucket of this many for each
+    /// connection, one more each interval; and for the whole stack at most
+    /// `challenge_global` an interval of `challenge_global_us`, the exact
+    /// number drawn at random each time (so one connection's count says
+    /// nothing about another's: CVE-2016-5696).
     pub challenge_burst: u32,
     pub challenge_interval_us: u64,
+    pub challenge_global: u32,
+    pub challenge_global_us: u64,
 }
 
 impl Default for Timing {
@@ -93,6 +103,8 @@ impl Default for Timing {
             syn_retries: 4,
             synack_retries: 2,
             data_retries: 5,
+            refused_retries: 2,
+            refused_retry_us: 500_000,
             delack_us: 40_000,
             delack_segments: 2,
             time_wait_us: 120_000_000,
@@ -116,6 +128,8 @@ impl Default for Timing {
             // RFC 5961 7's example: ten in five seconds.
             challenge_burst: 10,
             challenge_interval_us: 500_000,
+            challenge_global: 1000,
+            challenge_global_us: 1_000_000,
         }
     }
 }
@@ -136,7 +150,7 @@ pub struct Seg {
     pub data: Vec<u8>,
 }
 
-/// A token bucket (the challenge-ACK limit).
+/// A token bucket (a connection's challenge-ACK limit).
 #[derive(Clone, Copy, Debug)]
 pub struct Limiter {
     tokens: u32,
@@ -159,6 +173,43 @@ impl Limiter {
             return false;
         }
         self.tokens -= 1;
+        true
+    }
+}
+
+/// The stack's challenge-ACK limit: each interval a budget drawn at random
+/// between half the maximum and all of it.
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalLimiter {
+    left: u32,
+    /// When the current interval ends (None: none started yet).
+    until: Option<u64>,
+    /// The draws: ChaCha20 blocks under the stack's key, counted.
+    key: [u8; 32],
+    draws: u32,
+}
+
+impl GlobalLimiter {
+    pub fn new(key: [u8; 32]) -> GlobalLimiter {
+        GlobalLimiter { left: 0, until: None, key, draws: 0 }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.draws = self.draws.wrapping_add(1);
+        let b = opos_crypto::chacha20::block(&self.key, self.draws, &[0; 12]);
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+
+    pub fn take(&mut self, now: u64, max: u32, every: u64) -> bool {
+        if self.until.is_none_or(|u| now >= u) {
+            self.until = Some(now + every.max(1));
+            let half = max / 2;
+            self.left = half + (self.next() % u64::from(max - half + 1)) as u32;
+        }
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
         true
     }
 }
@@ -209,7 +260,7 @@ pub struct Ctx<'a> {
     pub now: u64,
     pub t: &'a Timing,
     pub out: &'a mut Vec<Seg>,
-    pub challenge: &'a mut Limiter,
+    pub challenge: &'a mut GlobalLimiter,
     pub stats: &'a mut Stats,
     /// Buffer growth charged by auto-tuning, for all connections.
     pub tuned: &'a mut u64,
@@ -271,6 +322,20 @@ mod tests {
         assert_eq!(isn(&secret, a, b, 4_000), x.wrapping_add(1000));
         let v6 = SockAddr { addr: IpAddr::V6(crate::addr::Ipv6([1; 16])), port: 80 };
         assert_ne!(isn(&secret, a, v6, 0), isn(&secret, a, SockAddr { addr: IpAddr::V6(crate::addr::Ipv6([2; 16])), port: 80 }, 0));
+    }
+
+    #[test]
+    fn the_global_limit_is_random_between_half_and_all() {
+        let mut g = GlobalLimiter::new([7; 32]);
+        let mut seen = Vec::new();
+        for k in 0..20u64 {
+            let t = k * 1000;
+            let n = (0..200).take_while(|_| g.take(t, 100, 1000)).count();
+            assert!((50..=100).contains(&n), "{n}");
+            seen.push(n);
+        }
+        seen.dedup();
+        assert!(seen.len() > 5, "not random: {seen:?}");
     }
 
     #[test]

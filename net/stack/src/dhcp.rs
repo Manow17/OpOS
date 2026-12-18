@@ -375,10 +375,10 @@ impl Lease {
         if lease_s == INFINITE {
             (t1, t2) = (INFINITE, INFINITE);
         } else if let (Some(a), Some(b)) = (m.t1, m.t2) {
-            if a < b && b < lease_s {
+            if 0 < a && a < b && b < lease_s {
                 (t1, t2) = (a, b);
             }
-        } else if let Some(a) = m.t1.filter(|&a| a < t2) {
+        } else if let Some(a) = m.t1.filter(|&a| a > 0 && a < t2) {
             t1 = a;
         } else if let Some(b) = m.t2.filter(|&b| b > t1 && b < lease_s) {
             t2 = b;
@@ -578,7 +578,9 @@ impl Client {
     /// (broadcast), and when the one after it is due.
     fn send_extend(&mut self, now: u64, out: &mut Vec<Action>) {
         let Some(l) = &self.lease else { return };
-        let (to, until) = if self.state == State::Renewing { (l.server, l.t2_at()) } else { (Ipv4::BROADCAST, l.expires_at()) };
+        // Renewing goes to the server (broadcast if none is known).
+        let to = if l.server.is_unicast() { l.server } else { Ipv4::BROADCAST };
+        let (to, until) = if self.state == State::Renewing { (to, l.t2_at()) } else { (Ipv4::BROADCAST, l.expires_at()) };
         let msg = self.message(now, REQUEST, l.addr, false, &[]);
         out.push(Action::Send { msg, to, from: l.addr });
         let wait = (until.saturating_sub(now) / 2).max(self.timing.renew_min_us);
@@ -667,7 +669,11 @@ impl Client {
                 let want = if self.state == State::Requesting { self.offer.as_ref().map(|o| (o.addr, Some(o.server))) } else { self.last_addr.map(|a| (a, None)) };
                 if let Some((addr, server)) = want {
                     let from_server = server.is_none_or(|s| m.server.is_none_or(|ms| ms == s));
-                    if let Some(l) = Lease::from_message(&m, self.sent_at, true).filter(|l| l.addr == addr && from_server) {
+                    if let Some(mut l) = Lease::from_message(&m, self.sent_at, true).filter(|l| l.addr == addr && from_server) {
+                        // No server identifier: the offer's server.
+                        if let (None, Some(s)) = (m.server, server) {
+                            l.server = s;
+                        }
                         self.state = State::Checking;
                         self.next = None;
                         out.push(Action::Check(l.addr));
@@ -685,7 +691,10 @@ impl Client {
             (State::Renewing | State::Rebinding, ACK) => {
                 if let Some(cur) = &self.lease {
                     let from_server = self.state == State::Rebinding || m.server.is_none_or(|s| s == cur.server);
-                    if let Some(l) = Lease::from_message(&m, self.sent_at, true).filter(|l| l.addr == cur.addr && from_server) {
+                    if let Some(mut l) = Lease::from_message(&m, self.sent_at, true).filter(|l| l.addr == cur.addr && from_server) {
+                        if m.server.is_none() {
+                            l.server = cur.server;
+                        }
                         self.state = State::Bound;
                         self.next = Some(l.t1_at());
                         self.lease = Some(l.clone());

@@ -35,7 +35,7 @@
 
 use super::cc::{Ack, Congestion, Cubic, Reno};
 use super::seg::{ACK, FIN, Header, MAX_SACK, PSH, RST, SYN, Segment, ge, gt, le, lt, within};
-use super::{Cc, Ctx, Seg, Timing};
+use super::{Cc, Ctx, Limiter, Seg, Timing};
 use crate::addr::SockAddr;
 use crate::stack::Error;
 use alloc::boxed::Box;
@@ -59,6 +59,8 @@ const PAWS_IDLE_US: u64 = 24 * 24 * 3600 * 1_000_000;
 const MIN_RTT_WINDOW_US: u64 = 10_000_000;
 /// RFC 6675's DupThresh.
 const DUP_THRESH: u32 = 3;
+/// The RTO data starts with after the SYN was lost (RFC 6298 5.7).
+const SYN_LOST_RTO_US: u64 = 3_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -200,6 +202,10 @@ pub struct Conn {
     pub orphan: bool,
     pub nodelay: bool,
     pub keepalive: bool,
+    /// Over the loopback interface: the delayed ACK of a short segment
+    /// goes as soon as the program has read all there is (Nagle holds the
+    /// sender's next short segment until it), not 40 ms later.
+    pub loopback: bool,
     /// Something a waiting caller may care about changed (data, space,
     /// the state, an error).
     pub notify: bool,
@@ -226,6 +232,9 @@ pub struct Conn {
     pub rcv_nxt: u32,
     /// The right edge of the window last advertised (never moved left).
     rcv_adv: u32,
+    /// The right edge the last ACK sent actually said: below `rcv_adv` by
+    /// what the window field's scale drops.
+    rcv_edge_sent: u32,
     rcvbuf: VecDeque<u8>,
     pub rcvbuf_cap: usize,
     rcvbuf_max: usize,
@@ -277,6 +286,10 @@ pub struct Conn {
     rtt_probe: Option<(u32, u64)>,
     /// Retransmission timeouts in a row.
     retries: u32,
+    /// RSTs that refused our SYN, and whether the timer now sends it
+    /// again for one.
+    refusals: u32,
+    refused_retry: bool,
     syn_retransmitted: bool,
     persist_shift: u32,
     probes_unanswered: u32,
@@ -315,9 +328,14 @@ pub struct Conn {
     pub tuned: u64,
     /// Data segments received since the last ACK sent.
     unacked_segs: u32,
+    /// The last segment the delayed ACK waits on was shorter than the
+    /// MSS (one Nagle may be holding the next behind).
+    short_unacked: bool,
     /// An ACK must go out now (if no data segment carries it).
     ack_now: bool,
     ka_sent: u32,
+    /// This connection's challenge ACKs (RFC 5961 7).
+    challenge: Limiter,
     pub last_heard: u64,
     /// Bytes sent again, for this connection's figures.
     pub retransmitted: u64,
@@ -343,6 +361,7 @@ impl Conn {
             orphan: false,
             nodelay: false,
             keepalive: false,
+            loopback: false,
             notify: false,
             error: None,
             soft_error: None,
@@ -361,6 +380,7 @@ impl Conn {
             irs: 0,
             rcv_nxt: 0,
             rcv_adv: 0,
+            rcv_edge_sent: 0,
             rcvbuf: VecDeque::new(),
             rcvbuf_cap: t.rcvbuf,
             rcvbuf_max,
@@ -396,6 +416,8 @@ impl Conn {
             rto: t.rto_initial_us,
             rtt_probe: None,
             retries: 0,
+            refusals: 0,
+            refused_retry: false,
             syn_retransmitted: false,
             persist_shift: 0,
             probes_unanswered: 0,
@@ -422,8 +444,10 @@ impl Conn {
             space_at: now,
             tuned: 0,
             unacked_segs: 0,
+            short_unacked: false,
             ack_now: false,
             ka_sent: 0,
+            challenge: Limiter::new(t.challenge_burst),
             last_heard: now,
             retransmitted: 0,
         }
@@ -675,6 +699,8 @@ impl Conn {
             self.delack_at = None;
             self.ack_now = false;
             self.last_ack_sent = self.rcv_nxt;
+            let sent = if syn { u32::from(window) } else { u32::from(window) << self.rcv_shift() };
+            self.rcv_edge_sent = self.rcv_nxt.wrapping_add(sent);
         }
         if rst {
             ctx.stats.resets_out += 1;
@@ -712,10 +738,11 @@ impl Conn {
         self.emit(ctx, seq, RST, Vec::new());
     }
 
-    /// An ACK in answer to a segment RFC 5961 doubts, within the stack's
-    /// limit.
+    /// An ACK in answer to a segment RFC 5961 doubts, within the
+    /// connection's limit and then the stack's.
     fn challenge_ack(&mut self, ctx: &mut Ctx) {
-        if ctx.challenge.take(ctx.now, ctx.t.challenge_burst, ctx.t.challenge_interval_us) {
+        let t = ctx.t;
+        if self.challenge.take(ctx.now, t.challenge_burst, t.challenge_interval_us) && ctx.challenge.take(ctx.now, t.challenge_global, t.challenge_global_us) {
             ctx.stats.challenge_acks += 1;
             self.send_ack(ctx);
         } else {
@@ -939,7 +966,16 @@ impl Conn {
         if s.has(RST) {
             if ack_ok {
                 ctx.stats.resets_in += 1;
-                self.die(Some(Error::Refused));
+                if self.refusals < ctx.t.refused_retries {
+                    // Refused: the SYN goes again a little later, as
+                    // Windows sends it, before the connect fails.
+                    self.refusals += 1;
+                    self.refused_retry = true;
+                    self.rtt_probe = None;
+                    self.rto_at = Some(ctx.now + ctx.t.refused_retry_us);
+                } else {
+                    self.die(Some(Error::Refused));
+                }
             }
             return;
         }
@@ -981,10 +1017,10 @@ impl Conn {
                 self.rtt_sample(ctx.now.saturating_sub(t), ctx.t);
             }
         }
-        // RFC 6298 5.7: a SYN that was retransmitted and never timed
-        // leaves an RTO of at least 3 s for the data.
+        // RFC 6298 5.7: after a SYN was retransmitted (and never timed)
+        // the data starts with an RTO of 3 s, not the SYN's backed-off one.
         if self.syn_retransmitted && self.srtt.is_none() {
-            self.rto = self.rto.max(3_000_000).min(ctx.t.rto_max_us);
+            self.rto = SYN_LOST_RTO_US.clamp(ctx.t.rto_min_us, ctx.t.rto_max_us);
         }
         self.rto_at = None;
         self.cc = match ctx.t.congestion {
@@ -1181,6 +1217,10 @@ impl Conn {
                     if e.lost {
                         self.lost_bytes -= e.space();
                     }
+                    if e.sacked {
+                        self.sacked_bytes -= e.space();
+                        self.sacked_segs -= 1;
+                    }
                     self.snd_max = self.snd_una;
                 }
             }
@@ -1345,12 +1385,10 @@ impl Conn {
         if let Some((p, t)) = self.rtt_probe {
             if gt(a, p) {
                 self.rtt_probe = None;
-                // RFC 7323 4: with timestamps the echo times the segment.
-                let r = match tsecr {
-                    Some(e) if e != 0 => u64::from(self.tsval(ctx.now).wrapping_sub(e)) * 1000,
-                    _ => ctx.now.saturating_sub(t),
-                };
-                self.rtt_sample(r, ctx.t);
+                // Timed by the microsecond clock: timestamps tick in whole
+                // milliseconds, too coarse for a fast path (Karn's rule
+                // already keeps retransmitted segments out).
+                self.rtt_sample(ctx.now.saturating_sub(t), ctx.t);
             }
         }
         self.retries = 0;
@@ -1552,10 +1590,6 @@ impl Conn {
     /// Steps 7 and 8: data in order goes to the receive buffer (out of
     /// order, within the window, it waits), then the FIN.
     fn text(&mut self, seq: u32, data: &[u8], fin: bool, ctx: &mut Ctx) {
-        if self.orphan && !data.is_empty() {
-            self.abort(ctx);
-            return;
-        }
         let (mut seq, mut data, mut fin) = (seq, data, fin);
         if lt(seq, self.rcv_nxt) {
             let skip = self.rcv_nxt.wrapping_sub(seq) as usize;
@@ -1572,6 +1606,12 @@ impl Conn {
                 fin = false;
             }
             seq = self.rcv_nxt;
+        }
+        // New data for a closed socket ends the connection (old data sent
+        // again does not).
+        if self.orphan && !data.is_empty() {
+            self.abort(ctx);
+            return;
         }
         // Only what fits in the buffer is kept; a FIN beyond it waits for
         // its retransmission.
@@ -1637,8 +1677,10 @@ impl Conn {
                 _ => {}
             }
         } else if !data.is_empty() && !self.ack_now {
-            // Delayed ACKs: every second segment, else after 40 ms.
+            // Delayed ACKs: every second segment, else after 40 ms (over
+            // loopback, once the program has read it all: see `recv`).
             self.unacked_segs += 1;
+            self.short_unacked = (data.len() as u32) < self.mss;
             if self.unacked_segs >= ctx.t.delack_segments {
                 self.ack_now = true;
             } else if self.delack_at.is_none() {
@@ -1800,9 +1842,9 @@ impl Conn {
             return false;
         }
         self.path_mss = path;
-        if matches!(self.state, State::SynSent | State::SynReceived) {
-            // The peer's MSS is not known yet: the handshake's end applies
-            // the path's.
+        if self.state == State::SynSent {
+            // The peer's MSS is not known yet: its SYN-ACK applies the
+            // path's.
             return true;
         }
         let mss = path.min(self.peer_mss).min(u32::from(self.our_mss));
@@ -1811,13 +1853,17 @@ impl Conn {
         }
         self.mss = mss;
         let pmax = self.payload_max();
+        let mut marked = false;
         for e in self.sent.iter_mut() {
             if !e.sacked && !e.lost && e.len > pmax {
                 e.lost = true;
                 self.lost_bytes += e.space();
+                marked = true;
             }
         }
-        self.rtt_probe = None;
+        if marked {
+            self.rtt_probe = None;
+        }
         self.output_inner(ctx, false);
         true
     }
@@ -1920,10 +1966,26 @@ impl Conn {
         let t = *ctx.t;
         match self.state {
             State::SynSent | State::SynReceived => {
+                if core::mem::take(&mut self.refused_retry) {
+                    // A refused SYN again (not a loss: no back-off).
+                    ctx.stats.retransmits += 1;
+                    self.syn_segment(ctx);
+                    self.rto_at = Some(ctx.now + self.rto);
+                    return;
+                }
+                if self.refusals > 0 {
+                    // The SYN sent again after a refusal went unanswered:
+                    // the refusal stands (no back-off of a lost SYN).
+                    ctx.stats.timed_out += 1;
+                    self.die((!self.passive).then_some(Error::Refused));
+                    return;
+                }
                 let limit = if self.passive { t.synack_retries } else { t.syn_retries };
                 if self.retries >= limit {
                     ctx.stats.timed_out += 1;
-                    self.die(if self.passive { None } else { Some(Error::TimedOut) });
+                    // A connect that was refused before stays refused.
+                    let err = if self.refusals > 0 { Error::Refused } else { Error::TimedOut };
+                    self.die((!self.passive).then_some(err));
                     return;
                 }
                 self.retries += 1;
@@ -2071,6 +2133,14 @@ impl Conn {
                 self.grow_rcvbuf(ctx);
             }
             self.window_update(ctx);
+            if self.loopback && self.short_unacked && self.rcvbuf.is_empty() && self.delack_at.is_some() {
+                // A short segment, all read: the sender's next may wait on
+                // this ACK. (An ACK at once for every segment would let each
+                // short write go alone, nothing ever outstanding for Nagle
+                // to merge behind: bulk loopback sent 2.5 times the
+                // segments.)
+                self.send_ack(ctx);
+            }
             return Ok(n);
         }
         if let Some(e) = self.error {
@@ -2086,17 +2156,23 @@ impl Conn {
     }
 
     /// After a read: an ACK when the window opened enough to matter (two
-    /// segments or half the buffer), or opened at all from zero.
+    /// segments or half the buffer), or opened at all from zero. Both are
+    /// measured from the right edge the peer was last told (with a scaled
+    /// window that is what the field said, not `rcv_adv`).
     fn window_update(&mut self, ctx: &mut Ctx) {
         if !matches!(self.state, State::Established | State::FinWait1 | State::FinWait2) {
             return;
         }
-        let before = self.rcv_adv;
-        let was_zero = before == self.rcv_nxt;
-        self.advertise();
-        let grew = self.rcv_adv.wrapping_sub(before);
+        let was_zero = le(self.rcv_edge_sent, self.rcv_nxt);
+        let shift = self.rcv_shift();
+        let wnd = (self.advertise() >> shift) << shift;
+        let edge = self.rcv_nxt.wrapping_add(wnd);
+        if !gt(edge, self.rcv_edge_sent) {
+            return;
+        }
+        let grew = edge.wrapping_sub(self.rcv_edge_sent);
         let enough = ((self.rcvbuf_cap / 2) as u32).min(2 * self.mss);
-        if grew > 0 && (was_zero || grew >= enough) {
+        if was_zero || grew >= enough {
             self.send_ack(ctx);
         }
     }
@@ -2198,6 +2274,19 @@ impl Conn {
         }
         self.notify = true;
         true
+    }
+
+    /// A SYN that may open a new connection in place of this one in
+    /// TIME-WAIT (RFC 9293 3.10.7.4, RFC 6191): newer by its timestamp
+    /// when this connection used them, else by its sequence number.
+    pub fn reopens(&self, s: &Segment) -> bool {
+        if self.state != State::TimeWait || !s.has(SYN) || s.has(ACK) || s.has(RST) {
+            return false;
+        }
+        match s.opts.timestamp {
+            Some((v, _)) if self.ts_ok => gt(v, self.ts_recent),
+            _ => ge(s.seq, self.rcv_nxt),
+        }
     }
 
     /// `seq` is a sequence number sent and not yet acknowledged.

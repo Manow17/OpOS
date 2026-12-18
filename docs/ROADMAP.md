@@ -723,7 +723,7 @@ an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
 (piece 15).
 
-## Phase 6: networking (in progress: pieces 1, 2, 3, 4, 5, 6, 7, 8, 9, 10a, 10b, 10c, 10d, 10e, 11 and 12 done)
+## Phase 6: networking (done)
 
 virtio-net and Intel Ethernet drivers, TCP/IP (ARP, IPv4/IPv6, TCP, UDP, DHCP,
 DNS), Winsock subset, App Store/installer, and what Phase 5 left.
@@ -1372,9 +1372,10 @@ fail the suite.
     and fixed Huffman codes), for `cargo xtask store-pack`, which with
     `store-sign` makes and signs a repository. The ZIP reader takes `\`
     in names as `/`, because Windows PowerShell 5.1's `Compress-Archive`
-    writes them. The store installs on its window's thread, painting the
-    progress as it goes (the window does not answer while a package
-    downloads). The kernel's default environment gained `ProgramFiles`.
+    writes them. The store installed on its window's thread, painting the
+    progress as it went (the window did not answer while a package
+    downloaded); since piece 13 a worker thread installs and removes and
+    posts its progress to the window. The kernel's default environment gained `ProgramFiles`.
     The test app is a small Rust program, `helloapp.exe`, that shows the
     version its manifest gives. The App Store is in the launcher, not
     pinned.
@@ -1390,6 +1391,30 @@ fail the suite.
     packets and messages with a generator of our own; every finding fixed
     with a test that fails first, or listed in STATUS.md.
     *Exit:* Phase 6's exit criteria.
+    *Done.* `echoserv`, `chatsrv` with `chatcli`, and `httpget` match
+    Windows in all four builds (`netecho.c`, `netchat.c`, `nethttp.c`);
+    the C step's QEMU has the harness's peer on an e1000e beside slirp,
+    and the harness serves a small web site (`netsvc::HttpSite`) whose
+    name only the peer's DNS server knows. The review fixed about 70
+    faults, each with a test that failed first where one could be made
+    (the list, and what was left with its reason, is in STATUS.md's
+    "Review of Phase 6"); among them a passive TCP connection that
+    ignored the path MTU, timestamps that drove the RTT to 0, a
+    challenge-ACK side channel (CVE-2016-5696), empty UDP datagrams
+    queued without limit, routers dropped after one failed probe,
+    fragmented neighbour discovery obeyed, a socket's handle signalled by
+    getsockopt (and WSAGetOverlappedResult then reporting pending I/O
+    done), shared hostent slots freed by other threads, internal send
+    flags obeyed, a store that deleted foreign folders and waited for ever
+    on a slow server, and panics in gdi32's curves. The known items were
+    settled: refused connects are tried again as on Windows, loopback
+    acknowledges at once, the debug-build test failures and the flaky
+    tests' causes are fixed, kernel32 has GetTempPathA. `opos-fuzz`
+    (`net/fuzz`) is the fuzzing campaign: structure-aware generators and
+    mutations for each of the thirteen formats, the inputs that reach new
+    drop reasons, counters, events or errors kept, each input checked for
+    a panic, a hang and memory beyond its limit; `cargo xtask test` runs
+    it briefly with a fixed seed, `cargo xtask fuzz` for as long as asked.
 
 **Order and parallel sessions.** Each arrow is "must be merged first".
 

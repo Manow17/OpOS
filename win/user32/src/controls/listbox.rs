@@ -179,8 +179,27 @@ impl Items {
         *self = Items::default();
     }
 
+    /// Inserts an item; in a no-data list, one more item (the selection
+    /// after it moves along).
     fn insert(&mut self, i: usize, it: Item) {
-        self.list.insert(i, it);
+        let Some(n) = self.count else {
+            self.list.insert(i.min(self.list.len()), it);
+            return;
+        };
+        let i = i.min(n);
+        self.count = Some(n + 1);
+        if self.many {
+            self.bits.resize((n + 1).div_ceil(64), 0);
+            for k in (i + 1..=n).rev() {
+                let b = self.sel(k - 1);
+                self.set_sel(k, b);
+            }
+            self.set_sel(i, false);
+        } else if let Some(j) = self.one
+            && j >= i
+        {
+            self.one = Some(j + 1);
+        }
     }
 
     fn remove(&mut self, i: usize) {
@@ -313,10 +332,19 @@ pub struct List {
     search_at: u32,
     /// The combo box this is the drop-down list of.
     pub combo: usize,
+    /// LBS_NODATA as the list box was made (Windows keeps to it whatever
+    /// the style says later: measured).
+    nodata: bool,
 }
 
 pub fn list(h: usize) -> Option<&'static mut List> {
     state::<List>(h)
+}
+
+/// The window's style, with LBS_NODATA as the list box was made.
+fn style(h: usize) -> u32 {
+    let st = super::style(h) & !LBS_NODATA;
+    if list(h).is_some_and(|s| s.nodata) { st | LBS_NODATA } else { st }
 }
 
 fn single(style: u32) -> bool {
@@ -1029,7 +1057,7 @@ fn find(h: usize, s: &List, start: isize, text: &[u16], exact: bool, data: usize
 // ---------------------------------------------------------- the proc ----
 
 fn new_list(h: usize) -> List {
-    let st = style(h);
+    let st = super::style(h);
     let (cw, _) = client_size(h);
     let tm = draw::metrics(0);
     List {
@@ -1049,6 +1077,7 @@ fn new_list(h: usize) -> List {
         search: Vec::new(),
         search_at: 0,
         combo: 0,
+        nodata: st & LBS_NODATA != 0,
     }
 }
 
@@ -1408,9 +1437,23 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 None
             };
             if style & LBS_NODATA != 0 {
-                s.items.set_count(1, !single(style));
+                // Measured: on a no-data list box whose style still says
+                // so, the list becomes one item; once the style no longer
+                // does, an item with no data is added at the end or
+                // inserted.
+                if super::style(h) & LBS_NODATA != 0 {
+                    s.items.set_count(1, !single(style));
+                    redraw(h);
+                    return 0;
+                }
+                if s.items.count.is_none() {
+                    s.items.set_count(0, !single(style));
+                }
+                let i = at.unwrap_or(n);
+                s.items.insert(i, Item::default());
+                update_bars(h);
                 redraw(h);
-                return 0;
+                return i as isize;
             }
             let (text, data) = if strings(style) {
                 // SAFETY: the message's string.

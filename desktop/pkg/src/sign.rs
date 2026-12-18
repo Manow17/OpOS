@@ -151,7 +151,9 @@ pub fn verify<'k>(sig_file: &[u8], kind: Kind, data: &[u8], trusted: &'k [Truste
     }
     let mut sig = [0u8; 64];
     for (i, o) in sig.iter_mut().enumerate() {
-        *o = u8::from_str_radix(&sig_hex[i * 2..i * 2 + 2], 16).map_err(|_| SignError::Malformed)?;
+        // `get`: a character of several bytes can straddle a pair.
+        let pair = sig_hex.get(i * 2..i * 2 + 2).ok_or(SignError::Malformed)?;
+        *o = u8::from_str_radix(pair, 16).map_err(|_| SignError::Malformed)?;
     }
     let t = trusted.iter().find(|t| t.public == key).ok_or_else(|| SignError::Untrusted(hex(&key[..8])))?;
     if !ed25519::verify(&key, &message(kind, data), &sig) {

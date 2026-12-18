@@ -350,8 +350,10 @@ pub fn net_tcp_peer_sack() -> TestResult {
     check!(v.starts_with(&format!("received {LEN} bytes, 7 dropped, 7 retransmitted,")) && v.ends_with("closed"), "the peer says {v:?}");
     let info = s.info().ok_or("no socket")?;
     check!(info.sack && info.wscale.is_some_and(|w| w.1 == 4) && !info.timestamps, "agreed: SACK {}, shifts {:?}, timestamps {}", info.sack, info.wscale, info.timestamps);
-    // Seven segments sent again, and only those (TcpInfo counts bytes).
-    check!(rx == 7 && info.retransmitted == 7 * u64::from(info.mss), "retransmitted {rx} segments, {} bytes", info.retransmitted);
+    // Seven segments sent again, and only those (TcpInfo counts bytes:
+    // a dropped segment may be shorter than the MSS, as when Nagle's rule
+    // or a tail-loss probe sent a part segment).
+    check!(rx == 7 && info.retransmitted <= 7 * u64::from(info.mss), "retransmitted {rx} segments, {} bytes", info.retransmitted);
     kprintln!("  tcp-sink-sack: {v}; srtt {:?} us, cwnd {}, ssthresh {}", info.srtt_us, info.cwnd, info.ssthresh);
     Ok(())
 }

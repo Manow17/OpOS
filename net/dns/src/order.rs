@@ -79,9 +79,13 @@ pub fn scope(a: &Addr) -> u8 {
     }
 }
 
-/// Whether `a` should come before `b` (`Less`), after, or either.
+/// Whether `a` should come before `b` (`Less`), after, or either. An
+/// IPv4-mapped destination compares as the IPv4 address it holds (or the
+/// order would not be total: rule 9 only orders one family).
 pub fn compare(a: &Candidate, b: &Candidate) -> core::cmp::Ordering {
     use core::cmp::Ordering::*;
+    let plain = |c: &Candidate| Candidate { dest: c.dest.mapped_v4().map_or(c.dest, Addr::V4), source: c.source };
+    let (a, b) = (&plain(a), &plain(b));
     let prefer = |x: bool, y: bool| match (x, y) {
         (true, false) => Some(Less),
         (false, true) => Some(Greater),
