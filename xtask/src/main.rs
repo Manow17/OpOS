@@ -61,8 +61,10 @@ commands:
   store-key public FILE   print the public half of a private key file
   store-pack FOLDER OUT   make a package (a ZIP file) of FOLDER, whose
                           opos-package.txt manifest is checked
-  store-sign REPO KEY     sign the packages in folder REPO and write its signed
-                          catalogue (catalog.txt, catalog.sig)
+  store-sign REPO KEY [--name NAME] [--serial N]
+                          sign the packages in folder REPO and write its signed
+                          catalogue (catalog.txt, catalog.sig): NAME the first
+                          time, N higher each time (default: the time)
   help             show this text
 
 environment:

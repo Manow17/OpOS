@@ -10,6 +10,8 @@
 //!   versions.
 //! * [`sign`]: Ed25519 signatures (`opos-crypto`) of catalogues and
 //!   packages, and the keys a system trusts.
+//! * [`replay`]: the serial numbers of the catalogues a system has
+//!   accepted, so an old one is refused.
 //! * [`store`]: repositories over HTTP (`opos-http`) or in folders, and the
 //!   checks every downloaded byte passes.
 //! * [`install`]: installing, updating and removing apps through a
@@ -29,6 +31,7 @@ extern crate alloc;
 pub mod deflate;
 pub mod install;
 pub mod manifest;
+pub mod replay;
 pub mod sign;
 pub mod store;
 pub mod zip;

@@ -3,14 +3,16 @@
 //! every truncation and many mutations; manifests and catalogues;
 //! signatures over altered bytes, by other keys, of the other kind; the
 //! installer stopped after every single operation of an install, an
-//! update and a removal, then recovered; repositories whose catalogue or
-//! packages were tampered with.
+//! update and a removal, then recovered, or failed there once, or refused
+//! because the app runs; repositories whose catalogue or packages were
+//! tampered with; old catalogues replayed, and the memory that refuses
+//! them damaged, cut short or raced for.
 
-use crate::install::{Installer, Package, RegValue, System, LAUNCHER, UNINSTALL};
+use crate::install::{Installer, MoveError, Package, RegValue, System, LAUNCHER, UNINSTALL};
 use crate::manifest::{App, Catalogue, Manifest, Version};
 use crate::sign::{self, Kind, SignError, TrustedKey};
 use crate::store::{self, Fetcher, Repository, Status};
-use crate::{deflate, zip};
+use crate::{deflate, replay, zip};
 use opos_crypto::ed25519::Keypair;
 use opos_crypto::sha512::sha512;
 use std::collections::BTreeMap;
@@ -317,7 +319,7 @@ fn app(name: &str, version: &str, data: &[u8]) -> App {
 
 #[test]
 fn catalogues() {
-    let c = Catalogue { apps: vec![app("Hello", "1.0", b"x"), app("Other", "2.1.3", b"yy")] };
+    let c = Catalogue { repository: "Test apps".into(), serial: 7, apps: vec![app("Hello", "1.0", b"x"), app("Other", "2.1.3", b"yy")] };
     let text = c.write();
     assert_eq!(Catalogue::parse(text.as_bytes()).unwrap(), c);
     assert_eq!(store::search(&c, "hello").len(), 1);
@@ -332,8 +334,25 @@ fn catalogues() {
         ("size=2", "size=-2"),
         ("size=2", "size=999999999999999"),
         ("version=2.1.3", "version=2.x"),
+        // The serial and the repository's name: required, once, before the
+        // apps, and written one way only.
+        ("serial=7\n", ""),
+        ("serial=7", "serial="),
+        ("serial=7", "serial=07"),
+        ("serial=7", "serial=+7"),
+        ("serial=7", "serial=-7"),
+        ("serial=7", "serial=0x7"),
+        ("serial=7", "serial=7 8"),
+        ("serial=7", "serial=18446744073709551616"),
+        ("serial=7", "serial=7\nserial=8"),
+        ("repository=Test apps\n", ""),
+        ("repository=Test apps", "repository=Test\\apps"),
+        ("repository=Test apps", "repository= "),
+        ("serial=7", "serial=7\nexpires=1"),
+        ("size=2", "size=2\nserial=9"),
     ] {
         let t = text.replace(from, to);
+        assert_ne!(t, text, "{from:?} is not in the catalogue");
         assert!(Catalogue::parse(t.as_bytes()).is_err(), "{to:?}");
     }
     let t = text.replacen("sha512=", "sha512=0", 1);
@@ -407,6 +426,18 @@ struct Mem {
     /// Whether the installer's lock is held (by another process when a
     /// test sets it).
     locked: bool,
+    /// Whether the lock of the accepted catalogues' memory is held.
+    seen_locked: bool,
+    /// Data another process puts in the memory just before this one gets
+    /// its lock.
+    raced: Option<(String, RegValue)>,
+    /// Whether registry values exist but cannot be read.
+    unreadable: bool,
+    /// The one operation (counted from 0) that fails, those after it
+    /// working again.
+    fails: Option<usize>,
+    /// The folder of a running program: it cannot be moved.
+    running: Option<String>,
 }
 
 fn key(p: &str) -> String {
@@ -426,6 +457,9 @@ impl Mem {
 
     fn op(&mut self) -> Result<(), String> {
         self.ops += 1;
+        if self.fails == Some(self.ops - 1) {
+            return Err("the disk failed".into());
+        }
         match &mut self.left {
             Some(0) => Err("power cut".into()),
             Some(n) => {
@@ -480,11 +514,14 @@ impl System for Mem {
         self.files.insert(key(path), Some(data.to_vec()));
         Ok(())
     }
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
-        self.op()?;
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), MoveError> {
+        self.op().map_err(MoveError::Other)?;
         let (f, t) = (key(from), key(to));
+        if self.running.as_ref().is_some_and(|r| key(r) == f) {
+            return Err(MoveError::InUse);
+        }
         if !self.files.contains_key(&f) || self.files.contains_key(&t) || self.files.get(&key(parent(to))) != Some(&None) {
-            return Err(format!("cannot rename {from} to {to}"));
+            return Err(MoveError::Other(format!("cannot rename {from} to {to}")));
         }
         let moved: Vec<String> = self.files.keys().filter(|k| **k == f || k.starts_with(&(f.clone() + "\\"))).cloned().collect();
         for k in moved {
@@ -505,14 +542,19 @@ impl System for Mem {
         Ok(())
     }
     fn reg_write(&mut self, k: &str, values: &[(&str, RegValue)]) -> Result<(), String> {
+        assert!(k != replay::SEEN || self.seen_locked, "the memory written without its lock");
         for (n, v) in values {
             self.op()?;
             self.reg.entry(key(k)).or_insert_with(|| (k.to_string(), BTreeMap::new())).1.insert(key(n), (n.to_string(), v.clone()));
         }
         Ok(())
     }
-    fn reg_read(&mut self, k: &str, name: &str) -> Option<RegValue> {
-        self.reg.get(&key(k))?.1.get(&key(name)).map(|v| v.1.clone())
+    fn reg_query(&mut self, k: &str, name: &str) -> Result<Option<RegValue>, String> {
+        assert!(k != replay::SEEN || self.seen_locked, "the memory read without its lock");
+        if self.unreadable {
+            return Err("cannot read".into());
+        }
+        Ok(self.reg.get(&key(k)).and_then(|m| m.1.get(&key(name))).map(|v| v.1.clone()))
     }
     fn reg_subkeys(&mut self, k: &str) -> Vec<String> {
         let p = key(k) + "\\";
@@ -545,6 +587,18 @@ impl System for Mem {
     fn unlock(&mut self) {
         assert!(self.locked, "unlocked twice");
         self.locked = false;
+    }
+    fn lock_seen(&mut self) -> Result<(), String> {
+        assert!(!self.seen_locked, "locked twice");
+        self.seen_locked = true;
+        if let Some((name, v)) = self.raced.take() {
+            self.reg_write(replay::SEEN, &[(&name, v)])?;
+        }
+        Ok(())
+    }
+    fn unlock_seen(&mut self) {
+        assert!(self.seen_locked, "unlocked twice");
+        self.seen_locked = false;
     }
 }
 
@@ -671,9 +725,15 @@ impl Fetcher for Repo {
 
 /// A repository signed with `seed` holding Hello 1.1.
 fn repo(seed: &[u8; 32]) -> Repo {
-    let pkg = package("1.1", &[]);
-    let a = app("Hello", "1.1", &pkg);
-    let cat = Catalogue { apps: vec![a.clone()] }.write();
+    repo_of(seed, "Test apps", 7, "1.1")
+}
+
+/// Repository `name` signed with `seed`, its catalogue numbered `serial`,
+/// holding Hello `version`.
+fn repo_of(seed: &[u8; 32], name: &str, serial: u64, version: &str) -> Repo {
+    let pkg = package(version, &[]);
+    let a = app("Hello", version, &pkg);
+    let cat = Catalogue { repository: name.into(), serial, apps: vec![a.clone()] }.write();
     let mut r = BTreeMap::new();
     r.insert("catalog.sig".to_string(), sign::sign(seed, Kind::Catalogue, cat.as_bytes()).into_bytes());
     r.insert("catalog.txt".to_string(), cat.into_bytes());
@@ -686,8 +746,9 @@ fn repo(seed: &[u8; 32]) -> Repo {
 fn repositories() {
     let t = trusted();
     let mut good = repo(&test_seed());
-    let (c, by) = store::load_catalogue(&mut good, &t).unwrap();
-    assert_eq!(by, "test");
+    let signed = store::load_catalogue(&mut good, &t).unwrap();
+    assert_eq!(signed.key, "test");
+    let c = signed.unaccepted();
     let p = store::download(&mut good, &c.apps[0], &t, &mut |_, _| {}).unwrap();
     assert_eq!(p.manifest.version.to_string(), "1.1");
     assert_eq!(store::status(&c.apps[0], &[]), Status::NotInstalled);
@@ -891,4 +952,201 @@ fn bad_names_in_the_registry() {
 fn repository_names_not_ascii() {
     assert!(Repository::parse("fil\u{20ac}x").is_err());
     assert!(Repository::parse("\u{e9}\u{e9}\u{e9}").is_err());
+}
+
+/// Loads repository `name`'s catalogue `serial` (Hello `version` in it)
+/// from `at`, as the store does.
+fn load(m: &mut Mem, at: &str, name: &str, serial: u64, version: &str) -> Result<Catalogue, String> {
+    let mut r = repo_of(&test_seed(), name, serial, version);
+    let c = store::load_catalogue(&mut r, &trusted())?.accept(&Repository::parse(at).unwrap(), m);
+    assert!(!m.seen_locked, "the memory's lock was kept");
+    c
+}
+
+/// The memory's values, sorted.
+fn memory(m: &mut Mem) -> Vec<(String, RegValue)> {
+    m.reg_values(replay::SEEN)
+}
+
+const AT: &str = "http://apps.test/repo/";
+
+/// An older catalogue, validly signed, served again once a newer one has
+/// been accepted would hide the newer one's update: it is refused.
+#[test]
+fn a_replayed_catalogue_is_refused() {
+    let mut m = Mem::new();
+    Installer::new(&mut m).install(&Package::unpack(&package("1.0", &[])).unwrap(), AT, &mut |_, _| {}).unwrap();
+    let inst = Installer::new(&mut m).installed();
+    let c = load(&mut m, AT, "Test apps", 7, "1.1").unwrap();
+    assert_eq!(store::status(&c.apps[0], &inst), Status::UpdateAvailable);
+    let before = memory(&mut m);
+    let e = load(&mut m, AT, "Test apps", 6, "1.0").unwrap_err();
+    assert!(e.contains("older (serial 6)") && e.contains("(serial 7)"), "{e}");
+    // The same one again is accepted, another with its serial is not.
+    load(&mut m, AT, "Test apps", 7, "1.1").unwrap();
+    let e = load(&mut m, AT, "Test apps", 7, "1.0").unwrap_err();
+    assert!(e.contains("not the catalogue"), "{e}");
+    assert!(memory(&mut m) == before, "a refused catalogue changed the memory");
+    // The publisher goes back on purpose: the old content, a new serial.
+    load(&mut m, AT, "Test apps", 8, "1.0").unwrap();
+    assert!(load(&mut m, AT, "Test apps", 7, "1.1").is_err());
+    load(&mut m, AT, "Test apps", u64::MAX, "1.1").unwrap();
+    assert!(load(&mut m, AT, "Test apps", 0, "1.1").is_err());
+}
+
+/// Repositories at different places do not meet, though one key signs
+/// them; one's catalogue served at another's place is refused, whatever
+/// its serial. Spellings of one place are one memory.
+#[test]
+fn repositories_do_not_block_each_other() {
+    let mut m = Mem::new();
+    load(&mut m, "http://apps.test/main/", "Main", 100, "1.0").unwrap();
+    load(&mut m, "http://apps.test/beta/", "Beta", 2, "1.1").unwrap();
+    load(&mut m, "http://apps.test/Main/", "Capital", 1, "1.1").unwrap();
+    load(&mut m, "http://apps.test/main/", "Main", 100, "1.0").unwrap();
+    for serial in [1, 100, 1000] {
+        let e = load(&mut m, "http://apps.test/main/", "Beta", serial, "1.1").unwrap_err();
+        assert!(e.contains("belongs to the repository \"Beta\""), "{e}");
+    }
+    load(&mut m, "http://apps.test/main/", "Main", 101, "1.1").unwrap();
+    assert!(load(&mut m, "HTTP://Apps.Test:80/main", "Main", 100, "1.0").is_err());
+    // Two sticks that take the same drive letter in turn.
+    load(&mut m, "file:E:\\repo", "Stick one", 9, "1.1").unwrap();
+    load(&mut m, "file:E:\\repo", "Stick two", 3, "1.1").unwrap();
+    assert!(load(&mut m, "file:///e:/Repo/", "Stick one", 8, "1.0").is_err());
+    load(&mut m, "file:E:\\repo", "Stick one", 9, "1.1").unwrap();
+}
+
+/// Only a catalogue whose signature verified, by a trusted key, reaches
+/// the memory.
+#[test]
+fn unsigned_catalogues_are_not_remembered() {
+    let mut m = Mem::new();
+    load(&mut m, AT, "Test apps", 7, "1.1").unwrap();
+    let before = memory(&mut m);
+    // Numbered higher by another key, or by changing the signed text.
+    assert!(store::load_catalogue(&mut repo_of(&other_seed(), "Test apps", 99, "1.0"), &trusted()).is_err());
+    let mut changed = repo(&test_seed());
+    let text = String::from_utf8(changed.0["catalog.txt"].clone()).unwrap().replace("serial=7", "serial=99");
+    changed.0.insert("catalog.txt".into(), text.into_bytes());
+    assert!(store::load_catalogue(&mut changed, &trusted()).is_err());
+    assert!(memory(&mut m) == before);
+    load(&mut m, AT, "Test apps", 8, "1.1").unwrap();
+}
+
+/// A memory that does not read back refuses the repository's catalogues
+/// (as "nothing remembered" it would let a replay through), says which
+/// value it is, and leaves other repositories alone; once deleted, the
+/// next catalogue is remembered afresh.
+#[test]
+fn a_damaged_memory_refuses() {
+    let mut m = Mem::new();
+    load(&mut m, AT, "Test apps", 7, "1.1").unwrap();
+    let (name, good) = memory(&mut m).remove(0);
+    let RegValue::Sz(text) = good.clone() else { panic!("{good:?}") };
+    assert_eq!(name, replay::value_name(&Repository::parse(AT).unwrap(), "Test apps"));
+    let mut bad: Vec<RegValue> = ["", "7", "serial=7", "serial=7 sha512=00 repository=Test apps", "serial= sha512= repository="].iter().map(|s| RegValue::Sz(s.to_string())).collect();
+    bad.push(RegValue::Dword(7));
+    // Cut short anywhere before the name's first letter, or changed.
+    bad.extend((0..text.len() - "Test apps".len()).map(|n| RegValue::Sz(text[..n].into())));
+    for (from, to) in [("serial=7", "serial=x"), ("serial=7", "serial=07"), ("serial=7", "serial=99999999999999999999"), ("sha512=", "sha512=g"), ("sha512=", "sha256="), ("=Test", "=\\Test")] {
+        bad.push(RegValue::Sz(text.replacen(from, to, 1)));
+    }
+    for v in bad {
+        m.seen_locked = true;
+        m.reg_write(replay::SEEN, &[(&name, v.clone())]).unwrap();
+        m.seen_locked = false;
+        for serial in [6, 7, 8] {
+            let e = load(&mut m, AT, "Test apps", serial, "1.1").unwrap_err();
+            assert!(e.contains("damaged") && e.contains(&name), "{v:?}: {e}");
+        }
+        assert_eq!(memory(&mut m)[0].1, v, "a damaged memory was replaced");
+        load(&mut m, "http://other.test/", "Other", 1, "1.1").unwrap();
+        m.reg_delete(replay::SEEN).unwrap();
+        load(&mut m, AT, "Test apps", 7, "1.1").unwrap();
+        assert_eq!(memory(&mut m), [(name.clone(), good.clone())]);
+    }
+    m.unreadable = true;
+    assert!(load(&mut m, AT, "Test apps", 8, "1.1").unwrap_err().contains("damaged"));
+}
+
+/// The power cut as the memory is written: the catalogue is not used, the
+/// memory is the old one, and loading again works.
+#[test]
+fn a_cut_memory_keeps_the_old_serial() {
+    let mut m = Mem::new();
+    load(&mut m, AT, "Test apps", 7, "1.1").unwrap();
+    let before = memory(&mut m);
+    m.left = Some(0);
+    assert!(load(&mut m, AT, "Test apps", 8, "1.1").unwrap_err().contains("cannot remember"));
+    // One accepted already needs no writing.
+    load(&mut m, AT, "Test apps", 7, "1.1").unwrap();
+    m.left = None;
+    assert!(memory(&mut m) == before);
+    assert!(load(&mut m, AT, "Test apps", 6, "1.0").is_err());
+    load(&mut m, AT, "Test apps", 8, "1.1").unwrap();
+}
+
+/// Two programs load at once, and the other accepts a newer catalogue
+/// after this one fetched its own: this one's is refused, and the serial
+/// does not go down.
+#[test]
+fn two_programs_loading_at_once() {
+    let (mut m, mut other) = (Mem::new(), Mem::new());
+    load(&mut m, AT, "Test apps", 5, "1.0").unwrap();
+    load(&mut other, AT, "Test apps", 7, "1.1").unwrap();
+    let newer = memory(&mut other).remove(0);
+    m.raced = Some(newer.clone());
+    let e = load(&mut m, AT, "Test apps", 6, "1.0").unwrap_err();
+    assert!(e.contains("(serial 7)"), "{e}");
+    assert_eq!(memory(&mut m), [newer]);
+}
+
+/// An update or a removal while the app runs is refused, says so, and
+/// leaves the app whole and nothing beside it; both work once it ended.
+#[test]
+fn a_running_app_is_left_alone() {
+    let mut m = Mem::new();
+    let p10 = Package::unpack(&package("1.0", &[])).unwrap();
+    let p11 = Package::unpack(&package("1.1", &[])).unwrap();
+    Installer::new(&mut m).install(&p10, "", &mut |_, _| {}).unwrap();
+    m.running = Some("C:\\Program Files\\Hello".into());
+    let e = Installer::new(&mut m).install(&p11, "", &mut |_, _| {}).unwrap_err();
+    assert!(e.contains("Hello App is running"), "{e}");
+    check_installed(&mut m, Some("1.0"));
+    let e = Installer::new(&mut m).remove("Hello").unwrap_err();
+    assert!(e.contains("Hello App is running"), "{e}");
+    check_installed(&mut m, Some("1.0"));
+    m.running = None;
+    Installer::new(&mut m).install(&p11, "", &mut |_, _| {}).unwrap();
+    check_installed(&mut m, Some("1.1"));
+    Installer::new(&mut m).remove("Hello").unwrap();
+    check_installed(&mut m, None);
+}
+
+/// Any single step of an operation failing (and the disk working again
+/// after it) leaves the state before or the state after at once, with no
+/// recovery in between.
+#[test]
+fn a_failed_step_leaves_nothing_half_done() {
+    let p10 = Package::unpack(&package("1.0", &[])).unwrap();
+    let p11 = Package::unpack(&package("1.1", &[])).unwrap();
+    type Op = fn(&mut Mem, &Package) -> Result<(), String>;
+    let install: Op = |m, p| Installer::new(m).install(p, "", &mut |_, _| {});
+    let remove: Op = |m, _| Installer::new(m).remove("Hello");
+    let mut start = Mem::new();
+    for (what, p, op, before, after) in [("install", &p10, install, None, Some("1.0")), ("update", &p11, install, Some("1.0"), Some("1.1")), ("remove", &p11, remove, Some("1.1"), None)] {
+        let mut whole = start.clone();
+        whole.ops = 0;
+        op(&mut whole, p).unwrap();
+        for n in 0..whole.ops {
+            let mut m = start.clone();
+            (m.ops, m.fails) = (0, Some(n));
+            assert!(op(&mut m, p).is_err(), "{what} with step {n} failing succeeded");
+            let v = m.reg_read(&format!("{UNINSTALL}\\Hello"), "DisplayVersion").map(|v| if let RegValue::Sz(s) = v { s } else { panic!("{v:?}") });
+            assert!(v.as_deref() == before || v.as_deref() == after, "{what}, step {n}: version {v:?}");
+            check_installed(&mut m, v.as_deref());
+        }
+        start = whole;
+    }
 }

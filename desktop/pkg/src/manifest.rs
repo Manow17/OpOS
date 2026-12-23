@@ -5,7 +5,8 @@
 //! Both are UTF-8 lines of `key=value` (CRLF or LF), read as hostile
 //! input: a key twice, an unknown key, a value with control characters
 //! or a line too long is refused. A catalogue is a first line
-//! `opos-catalogue 1`, then one section per app headed `[name]`.
+//! `opos-catalogue 1`, the repository's name and the catalogue's serial
+//! number, then one section per app headed `[name]`.
 //!
 //! ```text
 //! name=Hello                     the package's name: its folder under
@@ -16,6 +17,14 @@
 //! command=hello.exe              what the launcher starts, in the package
 //! description=A small program.   optional
 //! ```
+//!
+//! ```text
+//! opos-catalogue 1
+//! repository=OpOS apps           the repository's name, always the same
+//! serial=1798761600              higher in every catalogue published (a u64)
+//! ```
+//!
+//! Both lines are required; `replay.rs` says what they are for.
 //!
 //! A catalogue's sections carry `version`, `display`, `publisher`,
 //! `description`, and the package's `file` (a file name in the
@@ -103,14 +112,28 @@ impl core::fmt::Display for Version {
 /// space, `.`, `-` and `_`, starting with a letter or digit, and a valid
 /// folder name.
 pub fn check_package_name(name: &str) -> Result<(), String> {
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || " .-_".contains(c))
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric());
-    if !ok || check_component(name).is_err() || name.starts_with(".opos") {
+    if !plain_name(name) || check_component(name).is_err() {
         return Err(format!("{name:?} is not a valid package name"));
     }
     Ok(())
+}
+
+/// Checks a repository's name: characters as in a package's name.
+pub fn check_repository_name(name: &str) -> Result<(), String> {
+    if plain_name(name) { Ok(()) } else { Err(format!("{name:?} is not a valid repository name")) }
+}
+
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || " .-_".contains(c)) && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+/// A catalogue's serial: a u64 in decimal, written one way only (digits,
+/// no leading zero).
+pub fn parse_serial(s: &str) -> Option<u64> {
+    if !s.bytes().all(|c| c.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// A value: no control characters, at most 256 characters.
@@ -237,15 +260,20 @@ pub struct App {
 /// A repository's catalogue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Catalogue {
+    /// The repository's name.
+    pub repository: String,
+    /// Higher in every catalogue the repository publishes.
+    pub serial: u64,
     pub apps: Vec<App>,
 }
 
+const CATALOGUE_KEYS: &[&str] = &["repository", "serial"];
 const APP_KEYS: &[&str] = &["version", "display", "publisher", "description", "file", "size", "sha512"];
 
 /// The largest package a catalogue may list.
 pub const MAX_PACKAGE: u64 = 256 << 20;
 
-fn hex64(s: &str) -> Option<[u8; 64]> {
+pub(crate) fn hex64(s: &str) -> Option<[u8; 64]> {
     if s.len() != 128 {
         return None;
     }
@@ -273,8 +301,17 @@ impl Catalogue {
         if ls.first().map(|l| l.trim()) != Some("opos-catalogue 1") {
             return Err("not an OpOS catalogue (version 1)".into());
         }
-        let mut apps: Vec<App> = Vec::new();
         let mut i = 1;
+        let mut f = Fields(Vec::new());
+        while i < ls.len() && !ls[i].trim_start().starts_with('[') {
+            f.take(ls[i], CATALOGUE_KEYS)?;
+            i += 1;
+        }
+        let repository = f.need("repository")?.to_string();
+        check_repository_name(&repository)?;
+        let serial = f.need("serial")?;
+        let serial = parse_serial(serial).ok_or(format!("{serial:?} is not a serial number"))?;
+        let mut apps: Vec<App> = Vec::new();
         while i < ls.len() {
             let head = ls[i].trim();
             let name = head.strip_prefix('[').and_then(|h| h.strip_suffix(']')).ok_or(format!("{head:?}: a section was expected"))?;
@@ -316,11 +353,11 @@ impl Catalogue {
                 sha512,
             });
         }
-        Ok(Catalogue { apps })
+        Ok(Catalogue { repository, serial, apps })
     }
 
     pub fn write(&self) -> String {
-        let mut s = String::from("opos-catalogue 1\n");
+        let mut s = format!("opos-catalogue 1\nrepository={}\nserial={}\n", self.repository, self.serial);
         for a in &self.apps {
             s += &format!(
                 "\n[{}]\nversion={}\ndisplay={}\npublisher={}\ndescription={}\nfile={}\nsize={}\nsha512={}\n",

@@ -3,8 +3,9 @@
 //! * [`Win`]: `opos_pkg::install::System` on kernel32's files (written
 //!   whole and flushed with FlushFileBuffers before a rename makes them
 //!   count) and advapi32's registry (HKEY_LOCAL_MACHINE); the installer's
-//!   lock is a named mutex ([`LOCK_NAME`]), which the system gives up for
-//!   a process that ends holding it.
+//!   lock and that of the accepted catalogues' memory are named mutexes
+//!   ([`LOCK_NAME`], [`SEEN_LOCK_NAME`]), which the system gives up for a
+//!   process that ends holding them.
 //! * [`Winsock`]: `opos_http::Connector` on ws2_32: getaddrinfo for the
 //!   host (IPv4 and IPv6), a blocking TCP socket, and SO_RCVTIMEO and
 //!   SO_SNDTIMEO on every connection, so a server that stops answering
@@ -24,7 +25,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_http::{Connection, Connector};
-use opos_pkg::install::{Installed, Installer, Package, RegValue, System};
+use opos_pkg::install::{Installed, Installer, MoveError, Package, RegValue, System};
 use opos_pkg::manifest::{App, Catalogue};
 use opos_pkg::sign::TrustedKey;
 use opos_pkg::store::{self, Repository};
@@ -83,6 +84,7 @@ const CREATE_ALWAYS: u32 = 2;
 const INVALID_ATTRIBUTES: u32 = u32::MAX;
 const DIRECTORY: u32 = 0x10;
 const ERROR_ALREADY_EXISTS: u32 = 183;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 
@@ -92,6 +94,10 @@ pub const STORE_KEY: &str = "SOFTWARE\\OpOS\\Store";
 pub const TIMEOUT_MS: u32 = 15_000;
 /// The installer's lock: a mutex every process that installs opens.
 pub const LOCK_NAME: &str = "OpOS Store installer";
+/// The lock of the accepted catalogues' memory, and how long another
+/// program may hold it (it does so for two registry calls).
+pub const SEEN_LOCK_NAME: &str = "OpOS Store catalogues";
+const SEEN_WAIT_MS: u32 = 10_000;
 const WAIT_ABANDONED: u32 = 0x80;
 
 fn last_error() -> u32 {
@@ -106,20 +112,57 @@ fn error(what: &str, path: &str, e: u32) -> String {
 /// kernel32's files and advapi32's registry.
 #[derive(Default)]
 pub struct Win {
-    /// The lock's mutex while held (0 otherwise).
-    lock: usize,
+    /// The locks while held.
+    lock: Option<Lock>,
+    seen: Option<Lock>,
+}
+
+/// A named mutex this thread holds, given back when dropped.
+struct Lock(usize);
+
+impl Lock {
+    /// Takes the mutex `name`, waiting `ms` at most: None when another
+    /// process still holds it then. One abandoned by a process that ended
+    /// is ours: what the installer's holder left is recovered, and the
+    /// memory's is one registry value, written or not.
+    fn take(name: &str, ms: u32) -> Result<Option<Lock>, String> {
+        let n = wide(name);
+        // SAFETY: a terminated name.
+        let h = unsafe { CreateMutexW(0, 0, n.as_ptr()) };
+        if h == 0 {
+            return Err(format!("the lock \"{name}\" cannot be made: {}", opos_winapp::fs::error_text(last_error())));
+        }
+        // SAFETY: our handle.
+        if matches!(unsafe { WaitForSingleObject(h, ms) }, 0 | WAIT_ABANDONED) {
+            return Ok(Some(Lock(h)));
+        }
+        // SAFETY: our handle.
+        unsafe { CloseHandle(h) };
+        Ok(None)
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // SAFETY: our mutex, held by this thread.
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
 }
 
 /// An open registry key, closed when dropped.
 struct Key(usize);
 
 impl Key {
-    fn open(path: &str) -> Option<Key> {
+    /// Opens a key to read it; Err holds the system's error.
+    fn open(path: &str) -> Result<Key, i32> {
         let p = wide(path);
         let mut k = 0usize;
         // SAFETY: a terminated path and an out handle.
         let s = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, p.as_ptr(), 0, KEY_READ, &mut k) };
-        (s == 0).then_some(Key(k))
+        if s == 0 { Ok(Key(k)) } else { Err(s) }
     }
 
     fn create(path: &str) -> Result<Key, String> {
@@ -202,7 +245,7 @@ impl System for Win {
         r
     }
 
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), MoveError> {
         // A program that has just ended may hold its files a moment longer
         // (its image until the last handle to its process closes): the
         // move is tried again for up to 5 s while access is denied.
@@ -214,7 +257,8 @@ impl System for Win {
                     // SAFETY: plain call.
                     unsafe { Sleep(50) };
                 }
-                r => return r.map_err(|e| format!("cannot move {from} to {to}: {}", opos_winapp::fs::error_text(e))),
+                Err(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) => return Err(MoveError::InUse),
+                r => return r.map_err(|e| MoveError::Other(format!("cannot move {from} to {to}: {}", opos_winapp::fs::error_text(e)))),
             }
         }
     }
@@ -243,22 +287,37 @@ impl System for Win {
         Ok(())
     }
 
-    fn reg_read(&mut self, key: &str, name: &str) -> Option<RegValue> {
-        let k = Key::open(key)?;
+    fn reg_query(&mut self, key: &str, name: &str) -> Result<Option<RegValue>, String> {
+        let error = |s: i32| format!("cannot read HKLM\\{key}\\{name} (error {s})");
+        let k = match Key::open(key) {
+            Ok(k) => k,
+            Err(ERROR_FILE_NOT_FOUND) => return Ok(None),
+            Err(s) => return Err(error(s)),
+        };
         let n = wide(name);
         let mut buf = vec![0u8; 4096];
         let (mut kind, mut len) = (0u32, buf.len() as u32);
         // SAFETY: a terminated name, a buffer of `len` bytes.
         let s = unsafe { RegQueryValueExW(k.0, n.as_ptr(), 0, &mut kind, buf.as_mut_ptr(), &mut len) };
-        if s != 0 {
-            return None;
+        match s {
+            0 => {}
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            s => return Err(error(s)),
         }
         buf.truncate((len as usize).min(4096));
-        reg_data(kind, &buf)
+        reg_data(kind, &buf).map(Some).ok_or_else(|| format!("HKLM\\{key}\\{name} is neither text nor a number"))
+    }
+
+    fn reg_flush(&mut self, key: &str) {
+        if let Ok(k) = Key::open(key) {
+            // SAFETY: our key. Should it fail, the system writes the
+            // registry out by itself some seconds later.
+            unsafe { RegFlushKey(k.0) };
+        }
     }
 
     fn reg_subkeys(&mut self, key: &str) -> Vec<String> {
-        let Some(k) = Key::open(key) else { return Vec::new() };
+        let Ok(k) = Key::open(key) else { return Vec::new() };
         let mut out = Vec::new();
         for i in 0.. {
             let mut buf = [0u16; 260];
@@ -273,7 +332,7 @@ impl System for Win {
     }
 
     fn reg_values(&mut self, key: &str) -> Vec<(String, RegValue)> {
-        let Some(k) = Key::open(key) else { return Vec::new() };
+        let Ok(k) = Key::open(key) else { return Vec::new() };
         let mut out = Vec::new();
         for i in 0..1024 {
             let mut name = [0u16; 260];
@@ -296,7 +355,7 @@ impl System for Win {
         let p = wide(key);
         // SAFETY: a terminated path.
         match unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, p.as_ptr()) } {
-            0 | 2 => Ok(()),
+            0 | ERROR_FILE_NOT_FOUND => Ok(()),
             s => Err(format!("cannot delete HKLM\\{key} (error {s})")),
         }
     }
@@ -309,36 +368,21 @@ impl System for Win {
     }
 
     fn lock(&mut self) -> Result<(), String> {
-        let name = wide(LOCK_NAME);
-        // SAFETY: a terminated name.
-        let h = unsafe { CreateMutexW(0, 0, name.as_ptr()) };
-        if h == 0 {
-            return Err(format!("the installer's lock cannot be made: {}", opos_winapp::fs::error_text(last_error())));
-        }
-        // SAFETY: our handle. A mutex abandoned by a process that ended is
-        // ours now; recovery finishes what that process left.
-        match unsafe { WaitForSingleObject(h, 0) } {
-            0 | WAIT_ABANDONED => {
-                self.lock = h;
-                Ok(())
-            }
-            _ => {
-                // SAFETY: our handle.
-                unsafe { CloseHandle(h) };
-                Err("another installation is running; try again when it has finished".into())
-            }
-        }
+        self.lock = Lock::take(LOCK_NAME, 0)?;
+        if self.lock.is_some() { Ok(()) } else { Err("another installation is running; try again when it has finished".into()) }
     }
 
     fn unlock(&mut self) {
-        if self.lock != 0 {
-            // SAFETY: our mutex, held by this thread.
-            unsafe {
-                ReleaseMutex(self.lock);
-                CloseHandle(self.lock);
-            }
-            self.lock = 0;
-        }
+        self.lock = None;
+    }
+
+    fn lock_seen(&mut self) -> Result<(), String> {
+        self.seen = Lock::take(SEEN_LOCK_NAME, SEEN_WAIT_MS)?;
+        if self.seen.is_some() { Ok(()) } else { Err("another program is checking a catalogue; try again".into()) }
+    }
+
+    fn unlock_seen(&mut self) {
+        self.seen = None;
     }
 }
 
@@ -494,9 +538,10 @@ impl Store {
         Store { repository, trusted: opos_pkg::trusted_keys(&mut win), catalogue: None, error, allow_downgrade: false }
     }
 
-    /// The settings without the catalogue, for work on another thread.
+    /// The settings without the catalogue (and what is wrong with them),
+    /// for work on another thread.
     pub fn settings(&self) -> Store {
-        Store { repository: self.repository.clone(), trusted: self.trusted.clone(), catalogue: None, error: None, allow_downgrade: self.allow_downgrade }
+        Store { repository: self.repository.clone(), trusted: self.trusted.clone(), catalogue: None, error: self.error.clone(), allow_downgrade: self.allow_downgrade }
     }
 
     /// Finishes what an interrupted operation left; what it did.
@@ -515,8 +560,10 @@ impl Store {
         let Some(repo) = self.repository.clone() else { return Err(self.error.clone().unwrap_or_default()) };
         let (mut sock, mut win) = (Winsock, Win::default());
         let mut f = store::fetcher(&repo, &mut sock, &mut win);
-        match store::load_catalogue(&mut *f, &self.trusted) {
-            Ok((c, _key)) => {
+        let signed = store::load_catalogue(&mut *f, &self.trusted);
+        drop(f);
+        match signed.and_then(|s| s.accept(&repo, &mut win)) {
+            Ok(c) => {
                 self.catalogue = Some(c);
                 self.error = None;
                 Ok(self.catalogue.as_ref().unwrap())

@@ -53,13 +53,38 @@ A repository is a folder: put it on an HTTP server, a disk or a USB stick.
 
 ```powershell
 cargo xtask store-pack path\to\app-folder repo\MyApp-1.0.zip
-cargo xtask store-sign repo D:\keys\opos-store-release.seed
+cargo xtask store-sign repo D:\keys\opos-store-release.seed --name "My apps"
 ```
 
 `store-pack` checks the folder's `opos-package.txt` (see
 `desktop/pkg/src/manifest.rs` for its keys) and writes the package;
 `store-sign` signs every package in the folder (`<file>.sig`) and writes the
-catalogue from their manifests (`catalog.txt`, `catalog.sig`). Point a
+catalogue from their manifests (`catalog.txt`, `catalog.sig`).
+
+The catalogue carries the repository's **name** and a **serial number**.
+A system remembers both for each repository it has loaded, and refuses a
+catalogue with a lower serial (an old one replayed to hide updates), a
+different one with the same serial, or one with another name:
+
+* `--name NAME` is needed the first time (1 to 64 letters, digits, spaces,
+  `.`, `-` and `_`); later the folder's `catalog.txt` says it. Give every
+  repository a name of its own: that is what keeps two repositories signed
+  with one key apart.
+* `--serial N` is optional. By default the serial is the time in seconds
+  since 1970, or one more than the folder's last catalogue's when that is
+  higher. `store-sign` refuses a serial that does not rise, so keep
+  `catalog.txt` in the folder; without it only the clock keeps the serials
+  rising.
+* **To go back** to older content on purpose, put the older packages in
+  the folder and sign it again: old content, higher serial. (Systems then
+  offer the older version to those who have not installed the app; a newer
+  one installed stays unless `oppkg /force install` replaces it.)
+* Should a repository's serials ever have to start again (its serial jumped
+  to the highest there is, or its name must change), publish it at a new
+  URL. On a single system, deleting `HKLM\SOFTWARE\OpOS\Store\Catalogues`
+  makes it forget what it has seen, and with it this protection.
+
+Point a
 system at it with `HKLM\SOFTWARE\OpOS\Store`, value `Repository`
 (`http://host/path/` or `file:E:\repo`), or `store.exe /repo URL`,
 `oppkg /repo URL list`.

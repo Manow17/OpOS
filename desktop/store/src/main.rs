@@ -9,9 +9,10 @@
 //!   left (`opos_pkg::install::Installer::recover`), then loads the
 //!   catalogue of the repository the registry names (`HKLM\SOFTWARE\
 //!   OpOS\Store`, `Repository`; `store.exe /repo URL` names another). A
-//!   catalogue that is not signed by a trusted key, or was changed after
-//!   it was signed, is refused: the list stays empty and the details say
-//!   why.
+//!   catalogue that is not signed by a trusted key, was changed after it
+//!   was signed, or is older than one accepted before, is refused: the
+//!   list stays empty and the details say why. Refresh loads it again; the
+//!   list stays as it was meanwhile.
 //! * Typing in the search box keeps the apps whose name, publisher or
 //!   description hold every word typed, and chooses the first.
 //! * Install and Update download the package (the progress bar fills as
@@ -20,11 +21,13 @@
 //!   written). A package that fails a check is refused: a message box
 //!   says why, and nothing is installed. Remove asks first. Enter in the
 //!   list installs or updates the chosen app, Delete removes it.
-//! * The work runs on a thread of its own, so the window stays live: the
-//!   thread posts its progress (the bar and the status line follow it)
-//!   and, at the end, what it did. Meanwhile the buttons are off, and
-//!   closing the window waits for the work to end (an install is never
-//!   cut short by the store itself).
+//! * All of that work (recovery and loading too: a server may take a
+//!   minute to fail) runs on a thread of its own, so the window stays
+//!   live: the thread posts its progress (the bar and the status line
+//!   follow it) and, at the end, what it did. Meanwhile the buttons are
+//!   off, and closing the window waits for the work to end (an install is
+//!   never cut short by the store itself). Only loading changes no files:
+//!   the caption says "Loading" then, and the window closes at once.
 //!
 //! The store logs what it does ("store: ..."): the GUI test checks the
 //! log. The time an install takes (download, checks, files and
@@ -45,7 +48,7 @@ use layout::{BUTTON_TEXT, COLUMNS, INSTALL, Layout, REFRESH, REMOVE, UPDATE};
 use opos_dllmem as _;
 use opos_dllrt as _;
 use opos_pkg::install::Installed;
-use opos_pkg::manifest::App;
+use opos_pkg::manifest::{App, Catalogue};
 use opos_pkg::store::{self, Status};
 use opos_pkgsys::Store;
 use opos_winapp::app::{self, State};
@@ -70,6 +73,8 @@ unsafe extern "system" {
 
 const CLASS: &str = "OpOS Store";
 const TITLE: &str = "App Store";
+/// The caption while a catalogue loads.
+const TITLE_LOADING: &str = "App Store - Loading";
 const ID_LIST: usize = 100;
 const ID_SEARCH: usize = 101;
 const ID_BUTTON: usize = 110;
@@ -81,6 +86,12 @@ const WM_CTLCOLOREDIT: u32 = 0x0133;
 /// and the end (lParam a `Box<Done>`).
 const WM_APP_PROGRESS: u32 = WM_APP + 1;
 const WM_APP_DONE: u32 = WM_APP + 2;
+/// The stages of the worker's work.
+const DOWNLOADING: u8 = 0;
+const INSTALLING: u8 = 1;
+const REMOVING: u8 = 2;
+const RECOVERING: u8 = 3;
+const LOADING: u8 = 4;
 const DT_WORDBREAK: u32 = 0x10;
 
 const TEXT: u32 = 0x1B1F26;
@@ -112,10 +123,13 @@ struct Ui {
     selected: Option<String>,
     /// What the status line says, and whether it is an error.
     status: (String, bool),
-    /// (stage, done, total) while working.
+    /// (stage, done, total) while downloading or installing.
     progress: Option<(u8, u64, u64)>,
-    /// What the worker is doing ("Hello App 1.0"), while it works.
+    /// While the worker works: the app it works on ("Hello App 1.0";
+    /// empty when it loads the catalogue).
     busy: Option<String>,
+    /// The stage it is at.
+    stage: u8,
     /// Whether the window closes when the work ends.
     close_when_done: bool,
     accent: u32,
@@ -172,30 +186,25 @@ fn run() -> u32 {
         say!("store: cannot create its controls");
         return 1;
     }
-    let mut store = Store::new(repository_argument().as_deref());
-    for line in store.recover() {
-        say!("store: recovered: {line}");
-    }
-    let mut ui = Ui {
+    STATE.set(Ui {
         main,
         list,
         search,
         buttons,
-        store,
+        store: Store::new(repository_argument().as_deref()),
         installed: Vec::new(),
         rows: Vec::new(),
         selected: None,
         status: (String::new(), false),
         progress: None,
         busy: None,
+        stage: LOADING,
         close_when_done: false,
         accent: opos_winabi::user::accent_of(desktop_settings()),
         bold: gdi::bold_font(13),
         title_font: gdi::bold_font(20),
-    };
-    ui.reload();
-    STATE.set(ui);
-    STATE.with(|ui| ui.sync());
+    });
+    STATE.with(|ui| ui.load(true));
     // SAFETY: plain calls on our window.
     unsafe {
         ShowWindow(main, SW_SHOW);
@@ -216,19 +225,29 @@ fn now_us() -> u64 {
 }
 
 impl Ui {
-    /// Reads what is installed and loads the catalogue again.
-    fn reload(&mut self) {
-        self.installed = self.store.installed();
-        match self.store.load() {
-            Ok(c) => {
-                say!("store: catalogue: {} apps, {} installed", c.apps.len(), self.installed.len());
-                self.status = (format!("{} apps", c.apps.len()), false);
+    /// Starts loading the catalogue, after recovery the first time.
+    fn load(&mut self, first: bool) {
+        if let Err(e) = self.start(Work::Load { recover: first }) {
+            self.loaded(Err(e), None);
+            self.sync();
+        }
+    }
+
+    /// Takes the catalogue loaded, or why there is none.
+    fn loaded(&mut self, r: Result<(), String>, c: Option<Catalogue>) {
+        self.status = match &r {
+            Ok(()) => {
+                let n = c.as_ref().map_or(0, |c| c.apps.len());
+                say!("store: catalogue: {n} apps, {} installed", self.installed.len());
+                (format!("{n} apps"), false)
             }
             Err(e) => {
                 say!("store: refused: {e}");
-                self.status = ("The catalogue could not be used.".into(), true);
+                ("The catalogue could not be used.".into(), true)
             }
-        }
+        };
+        self.store.catalogue = c;
+        self.store.error = r.err();
         self.filter();
     }
 
@@ -276,8 +295,10 @@ impl Ui {
         let st = chosen.as_ref().map(|a| self.status_of(a));
         let idle = self.busy.is_none();
         let enable = [st == Some(Status::NotInstalled), st == Some(Status::UpdateAvailable), matches!(st, Some(Status::Installed | Status::UpdateAvailable)), true].map(|on| on && idle);
-        // SAFETY: plain messages to our controls.
+        let title = wide(if !idle && matches!(self.stage, RECOVERING | LOADING) { TITLE_LOADING } else { TITLE });
+        // SAFETY: plain messages to our controls, a terminated caption.
         unsafe {
+            SetWindowTextW(self.main, title.as_ptr());
             SendMessageW(self.list, LB_SETCURSEL, sel.map_or(usize::MAX, |i| i), 0);
             InvalidateRect(self.list, core::ptr::null(), 0);
             for (b, on) in self.buttons.iter().zip(enable) {
@@ -396,8 +417,11 @@ impl Ui {
 
     /// Hands `work` to a thread of its own.
     fn start(&mut self, work: Work) -> Result<(), String> {
-        let what = format!("{} {}", work.app().display, work.app().version);
-        let stage = if matches!(work, Work::Remove(_)) { 2 } else { 0 };
+        let (what, stage) = match &work {
+            Work::Load { recover } => (String::new(), if *recover { RECOVERING } else { LOADING }),
+            Work::Install { app, .. } => (format!("{} {}", app.display, app.version), DOWNLOADING),
+            Work::Remove(app) => (format!("{} {}", app.display, app.version), REMOVING),
+        };
         let job = Box::into_raw(Box::new(Job { main: self.main, store: self.store.settings(), work }));
         // SAFETY: the thread takes the job; it is ours again if none starts.
         let t = unsafe { CreateThread(0, 0, worker, job as usize, 0, core::ptr::null_mut()) };
@@ -414,16 +438,17 @@ impl Ui {
         Ok(())
     }
 
-    /// The worker's progress (stage 0 downloading, 1 installing, 2
-    /// removing): the bar and the status line again.
+    /// The worker's progress: the bar and the status line again.
     fn on_progress(&mut self, stage: u8, pct: u64) {
         let Some(what) = &self.busy else { return };
+        self.stage = stage;
         self.status = match stage {
-            0 => (format!("Downloading {what}... {pct}%"), false),
-            1 => (format!("Installing {what}... {pct}%"), false),
-            _ => (format!("Removing {what}..."), false),
+            DOWNLOADING => (format!("Downloading {what}... {pct}%"), false),
+            INSTALLING => (format!("Installing {what}... {pct}%"), false),
+            REMOVING => (format!("Removing {what}..."), false),
+            _ => ("Loading the catalogue...".into(), false),
         };
-        self.progress = (stage < 2).then_some((stage, pct, 100));
+        self.progress = matches!(stage, DOWNLOADING | INSTALLING).then_some((stage, pct, 100));
         let (w, h) = app::client_size(self.main);
         let r = [0, Layout::of(w, h).status[1], w, h];
         // SAFETY: a plain call.
@@ -437,6 +462,10 @@ impl Ui {
         self.progress = None;
         self.installed = self.store.installed();
         let failed = match (d.work, d.result) {
+            (Work::Load { .. }, r) => {
+                self.loaded(r, d.catalogue);
+                None
+            }
             (Work::Install { app: a, update }, Ok(())) => {
                 let verb = if update { "updated" } else { "installed" };
                 say!("store: {verb} {} {}", a.name, a.version);
@@ -488,7 +517,7 @@ impl Ui {
                 }
                 _ => return None,
             },
-            WM_CLOSE if self.busy.is_some() => self.close_when_done = true,
+            WM_CLOSE if self.busy.is_some() && self.stage != LOADING => self.close_when_done = true,
             WM_SETFOCUS => {
                 // SAFETY: a plain call.
                 unsafe { SetFocus(self.list) };
@@ -514,16 +543,11 @@ impl Ui {
 
 /// What the worker does.
 enum Work {
+    /// Loads the catalogue, after finishing what an interrupted operation
+    /// left if `recover`.
+    Load { recover: bool },
     Install { app: App, update: bool },
     Remove(App),
-}
-
-impl Work {
-    fn app(&self) -> &App {
-        match self {
-            Work::Install { app, .. } | Work::Remove(app) => app,
-        }
-    }
 }
 
 /// The worker's job: the window to tell, the store's settings, the work.
@@ -533,10 +557,12 @@ struct Job {
     work: Work,
 }
 
-/// What the worker did, and how long it took (microseconds).
+/// What the worker did, the catalogue it loaded, and how long it took
+/// (microseconds).
 struct Done {
     work: Work,
     result: Result<(), String>,
+    catalogue: Option<Catalogue>,
     us: u64,
 }
 
@@ -556,10 +582,20 @@ extern "system" fn worker(parameter: usize) -> u32 {
         }
     };
     let result = match &work {
+        Work::Load { recover } => {
+            if *recover {
+                for line in store.recover() {
+                    say!("store: recovered: {line}");
+                }
+            }
+            // From here the window may close at any time.
+            progress(LOADING, 0, 1);
+            store.load().map(|_| ())
+        }
         Work::Install { app, .. } => store.install(app, &mut progress),
         Work::Remove(app) => store.remove(&app.name),
     };
-    let done = Box::into_raw(Box::new(Done { work, result, us: now_us().saturating_sub(t0) }));
+    let done = Box::into_raw(Box::new(Done { work, result, catalogue: store.catalogue.take(), us: now_us().saturating_sub(t0) }));
     // SAFETY: the window takes the Box; it is ours again if the post fails.
     if unsafe { PostMessageW(main, WM_APP_DONE, 0, done as isize) } == 0 {
         // SAFETY: the Box above, which nobody took.
@@ -644,8 +680,9 @@ unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isi
         match act {
             Action::Refresh => {
                 STATE.with(|ui| {
-                    ui.reload();
-                    ui.sync();
+                    if ui.busy.is_none() {
+                        ui.load(false);
+                    }
                 });
             }
             Action::Install => {
@@ -673,7 +710,15 @@ unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isi
     }
     match m {
         WM_APP_PROGRESS => {
-            STATE.with(|ui| ui.on_progress(wp as u8, lp as u64));
+            let close = STATE.with(|ui| {
+                ui.on_progress(wp as u8, lp as u64);
+                ui.close_when_done && ui.stage == LOADING
+            });
+            // Closed during recovery, which has ended.
+            if close == Some(true) {
+                // SAFETY: our window.
+                unsafe { DestroyWindow(h) };
+            }
             return 0;
         }
         WM_APP_DONE => {

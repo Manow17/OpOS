@@ -8,7 +8,9 @@
 //! `file:///E:/repo/`).
 //!
 //! * [`load_catalogue`]: the catalogue (at most 1 MiB) and its signature,
-//!   which a trusted key must have made, then the catalogue parsed.
+//!   which a trusted key must have made, then the catalogue parsed. It is
+//!   used only once [`Signed::accept`] has found that it is not older than
+//!   one the system accepted before (`replay.rs`).
 //! * [`download`]: an app's package, at most the size its catalogue entry
 //!   gives and exactly that size, whose SHA-512 must be the catalogue's;
 //!   then its own signature (a trusted key's), then the archive unpacked
@@ -19,6 +21,7 @@
 
 use crate::install::{Package, System};
 use crate::manifest::{App, CATALOGUE, CATALOGUE_SIG, Catalogue, MAX_CATALOGUE};
+use crate::replay;
 use crate::sign::{self, Kind, TrustedKey};
 use alloc::boxed::Box;
 use alloc::format;
@@ -124,14 +127,36 @@ pub fn fetcher<'a>(repo: &Repository, connector: &'a mut dyn Connector, sys: &'a
     }
 }
 
-/// The repository's catalogue, checked against `trusted`, and the name of
-/// the key that signed it.
-pub fn load_catalogue(f: &mut dyn Fetcher, trusted: &[TrustedKey]) -> Result<(Catalogue, String), String> {
+/// A catalogue a trusted key signed, which may still be an old one.
+#[derive(Debug)]
+pub struct Signed {
+    catalogue: Catalogue,
+    sha512: [u8; 64],
+    /// The name of the key that signed it.
+    pub key: String,
+}
+
+impl Signed {
+    /// The catalogue, once `sys` has found it no older than the last one
+    /// it accepted from `repo`, and remembered it.
+    pub fn accept(self, repo: &Repository, sys: &mut dyn System) -> Result<Catalogue, String> {
+        replay::accept(sys, repo, &self.catalogue, self.sha512).map_err(|e| format!("The catalogue was refused: {e}."))?;
+        Ok(self.catalogue)
+    }
+
+    /// The catalogue unaccepted, for tools that only look at it.
+    pub fn unaccepted(&self) -> &Catalogue {
+        &self.catalogue
+    }
+}
+
+/// The repository's catalogue, checked against `trusted`.
+pub fn load_catalogue(f: &mut dyn Fetcher, trusted: &[TrustedKey]) -> Result<Signed, String> {
     let text = f.fetch(CATALOGUE, MAX_CATALOGUE, &mut |_, _| {}).map_err(|e| format!("The catalogue could not be read: {e}"))?;
     let sig = f.fetch(CATALOGUE_SIG, MAX_SIGNATURE, &mut |_, _| {}).map_err(|e| format!("The catalogue's signature could not be read: {e}"))?;
     let key = sign::verify(&sig, Kind::Catalogue, &text, trusted).map_err(|e| format!("The catalogue was refused: {e}."))?;
-    let c = Catalogue::parse(&text).map_err(|e| format!("The catalogue was refused: {e}."))?;
-    Ok((c, key.name.clone()))
+    let catalogue = Catalogue::parse(&text).map_err(|e| format!("The catalogue was refused: {e}."))?;
+    Ok(Signed { catalogue, sha512: sha512(&text), key: key.name.clone() })
 }
 
 /// Downloads and checks `app`'s package.

@@ -16,10 +16,11 @@
 //!   bodies and redirects (the C tests' HTTP downloader).
 
 use crate::netpeer::tcp::pattern;
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -184,7 +185,10 @@ fn serve(mut s: TcpStream) -> std::io::Result<()> {
 /// An HTTP/1.1 server for the store's test repositories: GET of the paths
 /// in its map (Content-Length bodies; signature files chunked, to
 /// exercise the client's chunked reading; `/update/catalog.txt`
-/// redirected to `catalog-now.txt`), 404 for anything else. One request
+/// redirected to `catalog-now.txt`), 404 for anything else. Two
+/// repositories misbehave: a file of `/replay/` is answered from
+/// `/replay-old/` when it is asked for again, and `/slow/` answers with a
+/// byte every few seconds, for as long as the client stays. One request
 /// per connection, then the server closes. Listens on 127.0.0.1 only,
 /// for as long as the value lives.
 pub struct HttpRepo {
@@ -200,6 +204,7 @@ impl HttpRepo {
         let port = l.local_addr().map_err(|e| e.to_string())?.port();
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
         let files = Arc::new(files);
+        let replayed = Arc::new(Mutex::new(BTreeSet::new()));
         let served = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let (n, halt) = (served.clone(), stop.clone());
@@ -207,9 +212,9 @@ impl HttpRepo {
             while !halt.load(Ordering::Relaxed) {
                 match l.accept() {
                     Ok((s, _)) => {
-                        let (n, files) = (n.clone(), files.clone());
+                        let (n, files, replayed, halt) = (n.clone(), files.clone(), replayed.clone(), halt.clone());
                         thread::spawn(move || {
-                            if http_serve(s, &files).is_ok() {
+                            if http_serve(s, &files, &replayed, &halt).is_ok() {
                                 n.fetch_add(1, Ordering::Relaxed);
                             }
                         });
@@ -228,8 +233,9 @@ impl Drop for HttpRepo {
     }
 }
 
-/// One request of [`HttpRepo`].
-fn http_serve(mut s: TcpStream, files: &std::collections::BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
+/// One request of [`HttpRepo`]; `replayed` holds the files of `/replay/`
+/// asked for so far.
+fn http_serve(mut s: TcpStream, files: &std::collections::BTreeMap<String, Vec<u8>>, replayed: &Mutex<BTreeSet<String>>, stop: &AtomicBool) -> std::io::Result<()> {
     s.set_nonblocking(false)?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     let mut head = Vec::new();
@@ -243,8 +249,24 @@ fn http_serve(mut s: TcpStream, files: &std::collections::BTreeMap<String, Vec<u
     }
     let text = String::from_utf8_lossy(&head);
     let mut words = text.split_whitespace();
-    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let (method, mut path) = (words.next().unwrap_or(""), words.next().unwrap_or("").to_string());
+    if let Some(file) = path.strip_prefix("/replay/") {
+        if !replayed.lock().unwrap().insert(file.to_string()) {
+            path = format!("/replay-old/{file}");
+        }
+    }
+    let path = path.as_str();
     let mut out = Vec::new();
+    if method == "GET" && path.starts_with("/slow/") {
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n")?;
+        // Never quiet for as long as the store's receive timeout; ends
+        // when the client has gone.
+        while !stop.load(Ordering::Relaxed) {
+            s.write_all(b"#")?;
+            thread::sleep(Duration::from_secs(3));
+        }
+        return Ok(());
+    }
     if method != "GET" {
         out.extend_from_slice(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     } else if path == "/update/catalog.txt" {
@@ -506,6 +528,8 @@ mod tests {
         let mut files = std::collections::BTreeMap::new();
         files.insert("/r/a.txt".to_string(), b"hello".to_vec());
         files.insert("/r/a.txt.sig".to_string(), vec![b'x'; 100]);
+        files.insert("/replay/a.txt".to_string(), b"new".to_vec());
+        files.insert("/replay-old/a.txt".to_string(), b"old".to_vec());
         let h = HttpRepo::start(files).unwrap();
         let get = |path: &str| {
             let mut s = TcpStream::connect(("127.0.0.1", h.port)).unwrap();
@@ -518,6 +542,8 @@ mod tests {
         assert!(get("/r/a.txt.sig").contains("Transfer-Encoding: chunked"));
         assert!(get("/nothing").starts_with("HTTP/1.1 404"));
         assert!(get("/update/catalog.txt").contains("Location: catalog-now.txt"));
+        assert!(get("/replay/a.txt").ends_with("\r\n\r\nnew"));
+        assert!(get("/replay/a.txt").ends_with("\r\n\r\nold"));
     }
 
     #[test]

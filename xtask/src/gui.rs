@@ -547,12 +547,15 @@ const STORE_SCENES: &[&str] = &[
     "store-remove",
     "store-removed",
     "store-launcher-gone",
+    "store-loading",
 ];
 
 /// Checks what the App Store's scene logged: the catalogue loaded, Hello
 /// App 1.0 installed (with its install time measured) and started from
-/// the launcher as 1.0, updated to 1.1 and started as 1.1, the tampered
-/// package and the other key's catalogue refused, Hello App removed.
+/// the launcher as 1.0, its update and removal refused while it runs,
+/// updated to 1.1 and started as 1.1, the tampered package, the other
+/// key's catalogue and the replayed one refused (by the store and by
+/// oppkg), Hello App removed.
 fn check_store(lines: &[String]) -> Result<(), String> {
     let has = |what: &str| lines.iter().any(|l| l.contains(what));
     let mut missing = Vec::new();
@@ -561,11 +564,15 @@ fn check_store(lines: &[String]) -> Result<(), String> {
         "store: installed Hello 1.0",
         "OPOS-METRIC store_install",
         "storeapp: version 1.0 running from C:\\Program Files\\Hello",
+        "oppkg: Hello App 1.1 could not be installed: Hello App is running",
+        "oppkg: Hello App is running",
         "store: catalogue: 2 apps, 1 installed",
         "store: updated Hello 1.1",
         "storeapp: version 1.1 running from C:\\Program Files\\Hello",
         "store: refused: Tampered App 1.0 was refused: the package is not the one the signed catalogue lists",
         "store: refused: The catalogue was refused: it is signed by a key this system does not trust",
+        "store: refused: The catalogue was refused: it is older (serial 1) than one this system has accepted before (serial 2)",
+        "oppkg: The catalogue was refused: it is older (serial 1)",
         "store: remove Hello? yes",
         "store: removed Hello",
     ] {

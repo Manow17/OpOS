@@ -30,6 +30,12 @@
 //! manifest when they are missing or name another version, and entries
 //! whose folder is gone are deleted.
 //!
+//! An operation that fails without being cut short (the disk is full, a
+//! file is open) runs the same recovery before it reports the failure, so
+//! nothing half done waits for the next one. The usual case is an app that
+//! is running: its folder cannot be moved then ([`MoveError::InUse`]), and
+//! an update or removal is refused with the app as it was.
+//!
 //! What is not the store's is left alone: a folder under Program Files
 //! that does not hold the package's own manifest is never replaced or
 //! removed, and a launcher entry another program or package made is never
@@ -50,6 +56,24 @@ pub enum RegValue {
     Dword(u32),
 }
 
+/// Why a file or folder was not moved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveError {
+    /// It, or something in it, is open: a running program's file is.
+    InUse,
+    /// Anything else; text for the user.
+    Other(String),
+}
+
+impl From<MoveError> for String {
+    fn from(e: MoveError) -> String {
+        match e {
+            MoveError::InUse => "a file is in use".into(),
+            MoveError::Other(s) => s,
+        }
+    }
+}
+
 /// The files and registry the installer works on. Paths are Windows
 /// paths; registry keys are under HKEY_LOCAL_MACHINE. Errors are text
 /// for the user.
@@ -64,12 +88,22 @@ pub trait System {
     /// Writes file `path` (new, or replacing one), and flushes it.
     fn write(&mut self, path: &str, data: &[u8]) -> Result<(), String>;
     /// Renames a file or folder; fails if `to` exists.
-    fn rename(&mut self, from: &str, to: &str) -> Result<(), String>;
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), MoveError>;
     /// Deletes a file, or a folder and all in it; fine if it is missing.
     fn remove_tree(&mut self, path: &str) -> Result<(), String>;
     /// Makes key `key` (and those above it) and sets `values` in it.
     fn reg_write(&mut self, key: &str, values: &[(&str, RegValue)]) -> Result<(), String>;
-    fn reg_read(&mut self, key: &str, name: &str) -> Option<RegValue>;
+    /// Value `name` of `key`: None when there is none, Err when there is
+    /// one that cannot be read (or is of another type).
+    fn reg_query(&mut self, key: &str, name: &str) -> Result<Option<RegValue>, String>;
+    /// [`reg_query`](Self::reg_query) where a value that cannot be read is
+    /// as good as none.
+    fn reg_read(&mut self, key: &str, name: &str) -> Option<RegValue> {
+        self.reg_query(key, name).ok().flatten()
+    }
+    /// Has the registry with `key` in it written to the disk now, not
+    /// some seconds later.
+    fn reg_flush(&mut self, _key: &str) {}
     /// The subkeys of `key` (none when it is missing).
     fn reg_subkeys(&mut self, key: &str) -> Vec<String>;
     /// The values of `key` (none when it is missing).
@@ -85,6 +119,14 @@ pub trait System {
     }
     /// Gives the lock back.
     fn unlock(&mut self) {}
+    /// Takes the lock of the accepted catalogues' memory (`replay.rs`),
+    /// shared by every process, waiting while another holds it. By default
+    /// there is no lock.
+    fn lock_seen(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Gives that lock back.
+    fn unlock_seen(&mut self) {}
 }
 
 /// Where Windows lists installed programs (under HKLM).
@@ -209,6 +251,27 @@ impl<'a> Installer<'a> {
         let r = f(self);
         self.sys.unlock();
         r
+    }
+
+    /// Runs operation `f` holding the lock; when it fails, what it had
+    /// begun is finished or undone at once. (Should that fail too, the
+    /// next recovery does it.)
+    fn change(&mut self, f: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.locked(|s| {
+            let r = f(s);
+            if r.is_err() {
+                let _ = s.recover_locked();
+            }
+            r
+        })
+    }
+
+    /// Moves app `m`'s folder `live` to `to`: refused while the app runs.
+    fn move_away(&mut self, live: &str, to: &str, m: &Manifest) -> Result<(), String> {
+        self.sys.rename(live, to).map_err(|e| match e {
+            MoveError::InUse => format!("{} is running, or one of its files is open: close it and try again", m.display),
+            MoveError::Other(e) => e,
+        })
     }
 
     /// Finishes or undoes what an interrupted operation left (see the
@@ -376,7 +439,7 @@ impl<'a> Installer<'a> {
     /// Installs `p` (or updates the installed version to it).
     /// `progress` hears the bytes written so far.
     pub fn install(&mut self, p: &Package, repository: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
-        self.locked(|s| s.install_locked(p, repository, progress))
+        self.change(|s| s.install_locked(p, repository, progress))
     }
 
     fn install_locked(&mut self, p: &Package, repository: &str, progress: &mut dyn FnMut(u64, u64)) -> Result<(), String> {
@@ -386,13 +449,15 @@ impl<'a> Installer<'a> {
         // and a folder already there is this package's, not newer.
         self.launcher_free(&p.manifest.display, name)?;
         let live = self.at(&[name]);
+        let mut old = None;
         if self.sys.exists(&live).is_some() {
-            let Some(old) = self.manifest_of(name) else {
+            let Some(m) = self.manifest_of(name) else {
                 return Err(format!("{live} was not installed by the store, and is left as it is"));
             };
-            if old.version > p.manifest.version && !self.allow_downgrade {
-                return Err(format!("version {} is installed, newer than {}", old.version, p.manifest.version));
+            if m.version > p.manifest.version && !self.allow_downgrade {
+                return Err(format!("version {} is installed, newer than {}", m.version, p.manifest.version));
             }
+            old = Some(m);
         }
         self.sys.make_dir(&self.root)?;
         let staging_root = self.at(&[STAGING]);
@@ -418,9 +483,9 @@ impl<'a> Installer<'a> {
             done += data.len() as u64;
             progress(done, total);
         }
-        if self.sys.exists(&live).is_some() {
+        if let Some(old) = old {
             self.sys.make_dir(&self.at(&[OLD]))?;
-            self.sys.rename(&live, &self.at(&[OLD, name]))?;
+            self.move_away(&live, &self.at(&[OLD, name]), &old)?;
             self.sys.rename(&staging, &live)?;
             self.register(&p.manifest, repository, total)?;
             self.sys.remove_tree(&self.at(&[OLD]))?;
@@ -435,19 +500,19 @@ impl<'a> Installer<'a> {
     /// Removes app `name`.
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
         check_package_name(name)?;
-        self.locked(|s| s.remove_locked(name))
+        self.change(|s| s.remove_locked(name))
     }
 
     fn remove_locked(&mut self, name: &str) -> Result<(), String> {
         self.recover_locked()?;
         let live = self.at(&[name]);
         let known = self.installed().iter().any(|i| i.name.eq_ignore_ascii_case(name));
-        if !known || self.sys.exists(&live) != Some(true) || self.manifest_of(name).is_none() {
+        let Some(m) = self.manifest_of(name).filter(|_| known && self.sys.exists(&live) == Some(true)) else {
             return Err(format!("{name} is not installed"));
-        }
+        };
         let gone = self.at(&[REMOVING]);
         self.sys.make_dir(&gone)?;
-        self.sys.rename(&live, &self.at(&[REMOVING, name]))?;
+        self.move_away(&live, &self.at(&[REMOVING, name]), &m)?;
         self.unregister(name)?;
         self.sys.remove_tree(&gone)?;
         Ok(())

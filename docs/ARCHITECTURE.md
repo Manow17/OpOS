@@ -5081,6 +5081,9 @@ A repository is a folder, on a web server or a disk, with `catalog.txt`,
 
 ```
 opos-catalogue 1
+repository=OpOS apps       the repository's name, always the same
+serial=1798761600          higher in every catalogue it publishes (a u64)
+
 [Hello]
 version=1.1
 display=Hello App
@@ -5101,6 +5104,42 @@ signature verifies, and only then reads it. A package must have the size
 and SHA-512 the signed catalogue gives, then its own signature must
 verify by a trusted key, then its manifest's name and version must be
 the catalogue's. Nothing is unpacked before all of that.
+
+**Old catalogues.** A signature says who made a catalogue, not that it is
+the latest: whoever controls the server or the network could replay an
+old one and so hide updates. So `serial` and `repository` are required
+in the signed text, and a system remembers the last catalogue it
+accepted from each repository (`opos-pkg`'s `replay.rs`): a lower serial
+is refused, and so is a second catalogue with the same serial (the
+SHA-512 is remembered too).
+
+* *The key* is the repository's location as the settings or `/repo` give
+  it. No server has a say in it (a redirect moves a download, not the
+  key), so nothing sent can reach a fresh memory; and repositories at
+  different places cannot block each other, as they would with the
+  signing key as the key, since one key may sign several. The signed name
+  is remembered with it: with one key signing several repositories,
+  another one's catalogue served here would pass every other check, and
+  its serial could lock the real one out. For a folder the name is part
+  of the key instead, because sticks holding different repositories take
+  the same drive letter.
+* *The value*: `HKLM\SOFTWARE\OpOS\Store\Catalogues` holds one REG_SZ a
+  repository, `serial=N sha512=HEX repository=NAME`, named by the first
+  16 bytes of the key's SHA-512 (value names ignore case, locations do
+  not). One value is written whole or not at all, and flushed. It is
+  written before the catalogue is used, and only after its signature has
+  verified; if it cannot be written the catalogue is refused.
+* *Damage*: a value that does not read back exactly refuses that
+  repository's catalogues and names itself in the message, until someone
+  deletes it: read as "nothing remembered" it would let a replay in.
+* *Two programs*: `store.exe` and `oppkg` both load through
+  `Signed::accept`, which compares and writes holding the mutex `OpOS
+  Store catalogues`, so the serial never goes down.
+* *Going back on purpose* is publishing the older content with a higher
+  serial.
+* *Limits*: the first catalogue from a location is taken as it comes, and
+  a server that keeps serving the last accepted one is not noticed
+  (catalogues do not expire).
 
 The keys a system trusts are the REG_SZ values (64 hex digits each, any
 value name) of `HKLM\SOFTWARE\OpOS\Store\TrustedKeys`, and the release
@@ -5157,6 +5196,15 @@ and advapi32. The folders are the truth and the registry follows them:
   test cuts the power after every single operation of an install, an
   update and a removal and checks that recovery leaves either the old
   state or the new one, never a mix.
+* **Failures** that are no interruption (a full disk, a file in use) run
+  recovery before they are reported, so nothing half done waits for the
+  next operation; a host test fails every single operation once.
+* **An app that is running** cannot be updated or removed: the kernel
+  does not move a folder with a file open in it, and a running program's
+  file is. The move is tried for 5 seconds (a program that has just ended
+  may hold its file a moment longer); then the operation is refused with
+  "Hello App is running, or one of its files is open: close it and try
+  again", and the app is as it was.
 
 `%ProgramFiles%` (`C:\Program Files`, set by the kernel's default
 environment since this piece) is the root.
@@ -5167,9 +5215,15 @@ as the search box is typed in, shows the chosen app's description, and
 installs, updates and removes with a progress bar (downloading,
 checking, installing); refusals are shown in red in the details and in a
 message box. It reads its repository from `HKLM\SOFTWARE\OpOS\Store`
-value `Repository` (or `/repo URL` on its command line). It runs the
-install on its window's thread, painting the progress synchronously:
-the window does not answer while a package downloads. `oppkg.exe`:
+value `Repository` (or `/repo URL` on its command line). Everything that
+may take time runs on a worker thread that posts its progress to the
+window: recovery and loading the catalogue (at the start and on Refresh;
+a server may take a minute to fail), installs, updates and removals. The
+window answers meanwhile, with its buttons off; its caption says
+"Loading" while a catalogue loads, and a refreshed list stays until the
+new one is there. Closing it while a catalogue loads ends the program at
+once (nothing is half done then); during any other work it closes when
+the work has ended. `oppkg.exe`:
 `list`, `search TEXT`, `installed`, `install NAME|FILE.zip`, `update
 [NAME]`, `remove NAME`, `recover`, `keys`, each taking `/repo URL`; exit
 code 0, 1 (refused or failed) or 2 (usage).
@@ -5433,12 +5487,17 @@ Windows). The old generator of `opos-rtl` (RDRAND, else xorshift) is gone.
   key into the guest's registry with the kernel shell's `reg set`, and
   the compositor's `store` scene drives `store.exe`: install Hello App
   1.0, start it from the launcher (it shows the version it was installed
-  as), update it to 1.1 from a second repository, try a tampered package
-  (refused, with a message box), open a third repository whose catalogue
-  another key signed (refused, the message in the window), remove the
-  app, and look for it in the launcher (gone). Afterwards the harness
-  reads the disk image back and requires `C:\Program Files` to be empty,
-  and checks the store's log lines.
+  as), have `oppkg` refused its update and removal while it runs, update
+  it to 1.1 from a second repository, try a tampered package (refused,
+  with a message box), open a third repository whose catalogue another
+  key signed (refused, the message in the window), remove the app, and
+  look for it in the launcher (gone); then read a repository with
+  `oppkg` whose server goes back to its older catalogue (`/replay/`:
+  refused by the store and by `oppkg`), and open the store on one that
+  never ends its answer (`/slow/`: the window shows that it loads, and
+  closes when told to). Afterwards the harness reads the disk image back
+  and requires `C:\Program Files` to be empty, and checks the store's
+  log lines.
 
 ### What is measured
 
