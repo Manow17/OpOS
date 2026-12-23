@@ -172,6 +172,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         drivers::ps2::enable_irq();
     }
     let mouse = match drivers::ps2::mouse_id() {
+        Some(4) => ", PS/2 mouse with wheel and five buttons",
         Some(3) => ", PS/2 mouse with wheel",
         Some(_) => ", PS/2 mouse",
         None => "",

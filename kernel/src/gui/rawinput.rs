@@ -82,8 +82,8 @@ pub fn devices() -> Vec<RawDevice> {
     let ps2 = RawDevice { bus: u32::from(gabi::DEVICE_PS2), ..RawDevice::default() };
     if ps2::present() {
         out.push(RawDevice { handle: PS2_KEYBOARD, kind: TYPE_KEYBOARD, ..ps2 });
-        if ps2::mouse_id().is_some() {
-            out.push(RawDevice { handle: PS2_MOUSE, kind: TYPE_MOUSE, buttons: 3, ..ps2 });
+        if let Some(id) = ps2::mouse_id() {
+            out.push(RawDevice { handle: PS2_MOUSE, kind: TYPE_MOUSE, buttons: if id == 4 { 5 } else { 3 }, ..ps2 });
         }
     }
     out.extend_from_slice(&DEVICES.lock());

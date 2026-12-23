@@ -68,7 +68,7 @@ pub fn raw_input_ring_and_ps2_decoding() -> TestResult {
     check!(n == 3 && lost == 0 && out[0].sequence == 20, "the other reader read {n} ({lost} lost)");
 
     // Mouse packets (four bytes, wheel mouse).
-    let mut m = ps2::Packet::new(4);
+    let mut m = ps2::Packet::new(ps2::Kind::Wheel);
     let t = cpu::rdtsc();
     // Every packet the bytes complete (at most one is expected).
     let feed = |m: &mut ps2::Packet, bytes: &[u8], at: u64| -> Vec<(i32, i32, u16, i16, u32)> {
@@ -100,15 +100,24 @@ pub fn raw_input_ring_and_ps2_decoding() -> TestResult {
     // A packet that lost its first byte (0x08 of 08 09 0A 00): its motion
     // bytes are not taken for a packet with the left button down, and the
     // stream is in step again two packets later. (Phase 5 review.)
-    let mut m = ps2::Packet::new(4);
+    let mut m = ps2::Packet::new(ps2::Kind::Wheel);
     let got = feed(&mut m, &[0x08, 1, 0, 0, 0x09, 0x0A, 0x00, 0x08, 2, 0, 0, 0x08, 3, 0, 0, 0x08, 4, 0, 0], t);
     check!(got == [(1, 0, 0, 0, 0), (2, 0, 0, 0, 0), (3, 0, 0, 0, 0), (4, 0, 0, 0, 0)], "a packet out of step: {got:?}");
     // Out of step with a whole packet's worth of junk first.
     let got = feed(&mut m, &[0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x08, 5, 0, 0, 0x09, 0, 0, 0, 0x08, 0, 0, 0], t);
     check!(got == [(5, 0, 0, 0, 0), (0, 0, LD, 0, 1), (0, 0, LU, 0, 0)], "junk then packets: {got:?}");
     // Three-byte packets (no wheel).
-    let mut m3 = ps2::Packet::new(3);
+    let mut m3 = ps2::Packet::new(ps2::Kind::Standard);
     check!(feed(&mut m3, &[0x0C, 0, 1], t) == [(0, -1, abi::MOUSE_MIDDLE_DOWN, 0, 4)], "three-byte packet");
+    // Five buttons: the side buttons share the fourth byte with the wheel.
+    use abi::{MOUSE_BUTTON_4_DOWN as B4D, MOUSE_BUTTON_4_UP as B4U, MOUSE_BUTTON_5_DOWN as B5D, MOUSE_BUTTON_5_UP as B5U};
+    let mut m5 = ps2::Packet::new(ps2::Kind::FiveButtons);
+    let got = feed(&mut m5, &[0x08, 0, 0, 0x10, 0x09, 2, 0, 0x3F, 0x09, 0, 0, 0x21, 0x08, 0, 0, 0x00], t);
+    let want = [(0, 0, B4D, 0, 8), (2, 0, LD | B5D | W, 120, 25), (0, 0, B4U | W, -120, 17), (0, 0, LU | B5U, 0, 0)];
+    check!(got == want, "five-button packets: {got:?}");
+    // One that lost its first byte: in step again, with no button pressed.
+    let got = feed(&mut m5, &[9, 10, 0, 0x08, 1, 0, 0, 0x08, 2, 0, 0, 0x08, 3, 0, 0], t);
+    check!(!got.is_empty() && got.iter().all(|e| e.2 == 0 && e.4 == 0), "a five-button packet out of step: {got:?}");
 
     // Key prefixes.
     let mut k = ps2::RawKeys::new();
@@ -227,14 +236,14 @@ pub fn injected_input_arrives_in_order() -> TestResult {
     // A USB mouse becomes QEMU's first mouse when it is first polled: let
     // that happen before the harness chooses the PS/2 mouse for each step.
     check!(crate::drivers::usb::wait_idle(20_000), "USB devices were still being enumerated after 20 s");
-    check!(ps2::mouse_id() == Some(3), "the PS/2 mouse is {:?}, not a wheel mouse (ID 3)", ps2::mouse_id());
+    check!(ps2::mouse_id() == Some(4), "the PS/2 mouse is {:?}, not one with a wheel and five buttons (ID 4)", ps2::mouse_id());
     let (keys0, pointer0) = input::counts();
     let mut r = Reader::new();
     let mut seen = Vec::new();
     let mut wakes = Vec::new();
     use abi::{
-        MOUSE_LEFT_DOWN as LD, MOUSE_LEFT_UP as LU, MOUSE_MIDDLE_DOWN as MD, MOUSE_MIDDLE_UP as MU, MOUSE_RIGHT_DOWN as RD,
-        MOUSE_RIGHT_UP as RU, MOUSE_WHEEL as W,
+        MOUSE_BUTTON_4_DOWN as B4D, MOUSE_BUTTON_4_UP as B4U, MOUSE_BUTTON_5_DOWN as B5D, MOUSE_BUTTON_5_UP as B5U, MOUSE_LEFT_DOWN as LD,
+        MOUSE_LEFT_UP as LU, MOUSE_MIDDLE_DOWN as MD, MOUSE_MIDDLE_UP as MU, MOUSE_RIGHT_DOWN as RD, MOUSE_RIGHT_UP as RU, MOUSE_WHEEL as W,
     };
     let steps: &[(&str, &[Want])] = &[
         ("key:a:down", &[Want::Key(0x1E, 0)]),
@@ -246,6 +255,10 @@ pub fn injected_input_arrives_in_order() -> TestResult {
         ("rel:10:-5 btn:right:down", &[Want::Mouse(10, -5, RD, 0, 2)]),
         ("btn:middle:down", &[Want::Mouse(0, 0, MD, 0, 6)]),
         ("btn:right:up btn:middle:up", &[Want::Mouse(0, 0, RU | MU, 0, 0)]),
+        ("btn:side:down", &[Want::Mouse(0, 0, B4D, 0, 8)]),
+        ("rel:3:4 btn:extra:down", &[Want::Mouse(3, 4, B5D, 0, 24)]),
+        ("btn:side:up", &[Want::Mouse(0, 0, B4U, 0, 16)]),
+        ("btn:extra:up", &[Want::Mouse(0, 0, B5U, 0, 0)]),
         ("wheel:up", &[Want::Mouse(0, 0, W, 120, 0)]),
         ("wheel:down:3", &[Want::Mouse(0, 0, W, -360, 0)]),
         ("key:ctrl_r", &[Want::Key(0x1D, E0), Want::Key(0x1D, E0 | B)]),

@@ -1,6 +1,7 @@
 //! The i8042 PS/2 controller: the keyboard (scan code set 1, as the
 //! controller translates it) and the mouse on its auxiliary port (IRQ 12),
-//! with the IntelliMouse wheel extension (device ID 3, four-byte packets).
+//! with the IntelliMouse extensions: a wheel (device ID 3, four-byte
+//! packets) and the fourth and fifth buttons (ID 4).
 //!
 //! Every key and every mouse packet becomes an event of the raw input
 //! queue (`gui::input`): keys as make and break codes with their E0/E1
@@ -62,9 +63,9 @@ impl KeyState {
 ///
 /// A byte lost on the way (the controller's buffer overran, say) puts the
 /// stream out of step: a motion byte with bit 3 set would be taken for a
-/// packet's first byte, and its low bits for buttons. A wheel mouse's
-/// fourth byte is a count from -8 to 7, so a packet whose fourth byte is
-/// not is out of step; the bytes are then taken again only where a whole
+/// packet's first byte, and its low bits for buttons. Not every value can
+/// be a fourth byte ([`Kind::fourth_ok`]), so a packet with another there
+/// is out of step; the bytes are then taken again only where a whole
 /// packet lines up with the first byte (bit 3 set) of the next, and
 /// nothing is reported meanwhile. (A three-byte mouse has no such check:
 /// it gets back in step at a pause, as both do.)
@@ -72,9 +73,8 @@ impl KeyState {
 pub struct Packet {
     bytes: [u8; 8],
     len: usize,
-    /// 3 (standard) or 4 (wheel) bytes; 0 while there is no mouse.
-    size: usize,
-    /// Buttons held after the last packet (bit 0 left, 1 right, 2 middle).
+    kind: Kind,
+    /// Buttons held after the last packet (`BUTTON_*`).
     buttons: u8,
     /// TSC of the last byte: a packet whose bytes are further apart than
     /// [`PACKET_GAP_US`] is dropped (the mouse and the driver lost step).
@@ -83,17 +83,66 @@ pub struct Packet {
     lost: bool,
 }
 
-/// Whether `b` can be a wheel mouse's fourth byte (-8 to 7).
-fn wheel_ok(b: u8) -> bool {
-    (-8..=7).contains(&(b as i8))
+/// What the mouse sends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// No mouse: nothing.
+    None,
+    /// Three bytes: three buttons and the motion.
+    Standard,
+    /// And a fourth, the wheel's count from -8 to 7.
+    Wheel,
+    /// The count in the fourth byte's low half, buttons 4 and 5 above it.
+    FiveButtons,
+}
+
+impl Kind {
+    /// Of the mouse with device ID `id`.
+    fn of(id: u8) -> Kind {
+        match id {
+            3 => Kind::Wheel,
+            4 => Kind::FiveButtons,
+            _ => Kind::Standard,
+        }
+    }
+
+    /// Bytes of a packet.
+    const fn size(self) -> usize {
+        match self {
+            Kind::None => 0,
+            Kind::Standard => 3,
+            Kind::Wheel | Kind::FiveButtons => 4,
+        }
+    }
+
+    /// Whether `b` can be a packet's fourth byte. With five buttons the
+    /// top two bits are clear, and -8, a count no hand reaches in one
+    /// packet, is refused: a first byte with no button held looks like it.
+    fn fourth_ok(self, b: u8) -> bool {
+        match self {
+            Kind::Wheel => (-8..=7).contains(&(b as i8)),
+            Kind::FiveButtons => b & 0xC0 == 0 && b & 0x0F != 0x08,
+            Kind::None | Kind::Standard => true,
+        }
+    }
+
+    /// The wheel's count (positive towards the user) and the side buttons
+    /// (`BUTTON_4`, `BUTTON_5`) of fourth byte `b`.
+    fn fourth(self, b: u8) -> (i32, u8) {
+        match self {
+            Kind::Wheel => (i32::from(b as i8), 0),
+            Kind::FiveButtons => (i32::from((b << 4) as i8 >> 4), (b >> 1) & (abi::BUTTON_4 | abi::BUTTON_5) as u8),
+            Kind::None | Kind::Standard => (0, 0),
+        }
+    }
 }
 
 /// Longest pause between two bytes of one packet.
 const PACKET_GAP_US: u64 = 50_000;
 
 impl Packet {
-    pub const fn new(size: usize) -> Self {
-        Self { bytes: [0; 8], len: 0, size, buttons: 0, last: 0, lost: false }
+    pub const fn new(kind: Kind) -> Self {
+        Self { bytes: [0; 8], len: 0, kind, buttons: 0, last: 0, lost: false }
     }
 
     /// Drops the first `n` bytes held.
@@ -106,7 +155,8 @@ impl Packet {
     /// when it is complete: (dx, dy, button transitions, wheel, buttons
     /// held), or None if there is nothing to report.
     pub fn add(&mut self, b: u8, now: u64) -> Option<(i32, i32, u16, i16, u32)> {
-        if self.size == 0 {
+        let size = self.kind.size();
+        if size == 0 {
             return None;
         }
         if self.len > 0 && now.saturating_sub(self.last) > time::us_to_ticks(PACKET_GAP_US) {
@@ -129,10 +179,10 @@ impl Packet {
         }
         self.bytes[self.len] = b;
         self.len += 1;
-        if self.len < self.size {
+        if self.len < size {
             return None;
         }
-        if self.size == 4 && !wheel_ok(self.bytes[3]) {
+        if !self.kind.fourth_ok(self.bytes[3]) {
             self.lost = true;
             self.shift(1);
             return self.search();
@@ -145,16 +195,17 @@ impl Packet {
     /// Out of step: the first packet held that lines up with the next
     /// one's first byte, if there is one now (the bytes before it go).
     fn search(&mut self) -> Option<(i32, i32, u16, i16, u32)> {
+        let size = self.kind.size();
         loop {
             while self.len > 0 && self.bytes[0] & 0x08 == 0 {
                 self.shift(1);
             }
-            if self.len < self.size + 1 {
+            if self.len < size + 1 {
                 return None;
             }
-            if self.bytes[self.size] & 0x08 != 0 && (self.size == 3 || wheel_ok(self.bytes[3])) {
+            if self.bytes[size] & 0x08 != 0 && self.kind.fourth_ok(self.bytes[3]) {
                 let p = self.bytes;
-                self.shift(self.size);
+                self.shift(size);
                 self.lost = false;
                 return self.decode(p);
             }
@@ -162,7 +213,7 @@ impl Packet {
         }
     }
 
-    /// The report of packet `p` (its first `size` bytes).
+    /// The report of packet `p` (as many of its bytes as the kind has).
     fn decode(&mut self, p: [u8; 8]) -> Option<(i32, i32, u16, i16, u32)> {
         let b0 = p[0];
         // Nine-bit two's complement deltas (sign in byte 0); an overflow
@@ -177,9 +228,9 @@ impl Packet {
         let dy = -axis(p[2], b0 & 0x20 != 0, b0 & 0x80 != 0);
         // The wheel byte counts towards the user as positive; Windows
         // reports turns away from the user as positive, WHEEL_DELTA each.
-        let dz = if self.size == 4 { i32::from(p[3] as i8) } else { 0 };
+        let (dz, side) = self.kind.fourth(p[3]);
         let wheel = (-dz * i32::from(abi::WHEEL_DELTA)) as i16;
-        let buttons = b0 & 0x07;
+        let buttons = (b0 & 0x07) | side;
         let changed = buttons ^ self.buttons;
         self.buttons = buttons;
         let mut code = if wheel != 0 { abi::MOUSE_WHEEL } else { 0 };
@@ -187,6 +238,8 @@ impl Packet {
             (1, abi::MOUSE_LEFT_DOWN, abi::MOUSE_LEFT_UP),
             (2, abi::MOUSE_RIGHT_DOWN, abi::MOUSE_RIGHT_UP),
             (4, abi::MOUSE_MIDDLE_DOWN, abi::MOUSE_MIDDLE_UP),
+            (abi::BUTTON_4 as u8, abi::MOUSE_BUTTON_4_DOWN, abi::MOUSE_BUTTON_4_UP),
+            (abi::BUTTON_5 as u8, abi::MOUSE_BUTTON_5_DOWN, abi::MOUSE_BUTTON_5_UP),
         ] {
             if changed & bit != 0 {
                 code |= if buttons & bit != 0 { down } else { up };
@@ -240,7 +293,7 @@ struct State {
 
 impl State {
     const fn new() -> Self {
-        Self { keys: KeyState::new(), raw: RawKeys::new(), mouse: Packet::new(0) }
+        Self { keys: KeyState::new(), raw: RawKeys::new(), mouse: Packet::new(Kind::None) }
     }
 }
 
@@ -371,7 +424,8 @@ fn mouse_send_arg(byte: u8, arg: u8) -> bool {
 }
 
 /// Finds and sets up the mouse on the auxiliary port (with the keyboard
-/// port off); returns its device ID (0: standard, 3: with a wheel).
+/// port off); returns its device ID (0: standard, 3: with a wheel, 4: and
+/// five buttons).
 fn init_mouse() -> Option<u8> {
     // A controller with an auxiliary port turns its clock on (the
     // configuration bit clears); one without leaves the bit set.
@@ -384,17 +438,17 @@ fn init_mouse() -> Option<u8> {
         return None;
     }
     let _ = read_data();
-    // The IntelliMouse handshake: sample rates 200, 100, 80, then the
-    // device ID is 3 if the mouse has a wheel (and sends four bytes).
-    for rate in [200, 100, 80] {
-        if !mouse_send_arg(0xF3, rate) {
-            return None;
-        }
+    // The IntelliMouse handshakes: after sample rates 200, 100, 80 the
+    // device ID is 3 if the mouse has a wheel (and sends four bytes), and
+    // then after 200, 200, 80 it is 4 if it has a fourth and fifth button.
+    let id_after = |rates: [u8; 3]| -> Option<u8> {
+        let sent = rates.iter().all(|&r| mouse_send_arg(0xF3, r)) && mouse_send(0xF2);
+        if sent { read_data() } else { None }
+    };
+    let mut id = id_after([200, 100, 80])?;
+    if id == 3 {
+        id = id_after([200, 200, 80])?;
     }
-    if !mouse_send(0xF2) {
-        return None;
-    }
-    let id = read_data()?;
     // 100 reports per second, 8 counts per millimetre, 1:1 scaling, and
     // reporting on.
     if !(mouse_send_arg(0xF3, 100) && mouse_send_arg(0xE8, 3) && mouse_send(0xE6) && mouse_send(0xF4)) {
@@ -430,7 +484,7 @@ pub fn init(has_8042: Option<bool>) -> bool {
     match init_mouse() {
         Some(id) => {
             MOUSE_ID.store(id, Ordering::Relaxed);
-            STATE.lock().mouse = Packet::new(if id == 3 { 4 } else { 3 });
+            STATE.lock().mouse = Packet::new(Kind::of(id));
         }
         None => {
             let _ = command(0xA7);
@@ -485,7 +539,8 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Relaxed)
 }
 
-/// The mouse's device ID (3: it has a wheel), or None without a mouse.
+/// The mouse's device ID (3: it has a wheel, 4: and five buttons), or None
+/// without a mouse.
 pub fn mouse_id() -> Option<u8> {
     let id = MOUSE_ID.load(Ordering::Relaxed);
     (id != NO_MOUSE).then_some(id)
