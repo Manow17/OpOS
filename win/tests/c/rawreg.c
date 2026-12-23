@@ -276,6 +276,16 @@ static void device_list(void)
     CALL("no n, size 0", GetRawInputDeviceList(NULL, NULL, 0));
 }
 
+/* Whether a device is one that is plugged in. Windows lists a keyboard
+   without keys, "Microsoft Keyboard RID", beside them at times. */
+static BOOL plugged(HANDLE h)
+{
+    char name[512] = "";
+    UINT n = sizeof name;
+    GetRawInputDeviceInfoA(h, RIDI_DEVICENAME, name, &n);
+    return strchr(name, '#') != NULL;
+}
+
 /* RIDI_DEVICENAME's rules, with sizes told by the name's length L with
    its NUL. */
 static void device_name(HANDLE h)
@@ -365,7 +375,7 @@ static void information(void)
     for (DWORD type = RIM_TYPEMOUSE; type <= RIM_TYPEKEYBOARD; type++) {
         printf("== GetRawInputDeviceInfo: a %s\n", type == RIM_TYPEMOUSE ? "mouse" : "keyboard");
         for (int i = 0; i < devices; i++) {
-            if (list[i].dwType != type)
+            if (list[i].dwType != type || !plugged(list[i].hDevice))
                 continue;
             device_name(list[i].hDevice);
             device_info(list[i].hDevice);
