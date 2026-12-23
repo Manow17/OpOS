@@ -209,6 +209,12 @@ static void one_shot(const char *what, DWORD flags)
     IDirectSoundBuffer_Release(b);
 }
 
+static IDirectSoundBuffer *remade(IDirectSoundBuffer *b, DWORD bytes)
+{
+    IDirectSoundBuffer_Release(b);
+    return make(FLAGS, bytes, 48000, 2, 16);
+}
+
 int main(void)
 {
     DWORD p, w, s;
@@ -233,6 +239,28 @@ int main(void)
     play(b, 0, 0, 0);
     within("one-shot from now on, ends", until_end(b, p), 0, 900);
     show("ended", b);
+    /* Asked for just after the write cursor wrapped, also in the very pass
+       that brought it to 0, a whole round follows: Windows goes on from the
+       write cursor to the end. */
+    b = remade(b, SECOND / 4);
+    play(b, 0, 0, DSBPLAY_LOOPING);
+    for (int i = 0; i < 3; i++) {
+        DWORD before;
+        w = 0;
+        p = GetTickCount();
+        do {
+            Sleep(1);
+            before = w;
+            IDirectSoundBuffer_GetCurrentPosition(b, NULL, &w);
+        } while (w >= before && GetTickCount() - p < 5000);
+        IDirectSoundBuffer_Play(b, 0, 0, 0);
+        IDirectSoundBuffer_GetCurrentPosition(b, NULL, &w);
+        DWORD left = (SECOND / 4 - w) / (SECOND / 1000), from = now();
+        within("one-shot after the wrap, not cut short", until_end(b, from) + 1000 - left, 950, 1700);
+        IDirectSoundBuffer_Play(b, 0, 0, DSBPLAY_LOOPING);
+    }
+    stop(b);
+    b = remade(b, SECOND / 10);
     play(b, 0, 0, 0);
     moving(b);
     play(b, 0, 0, DSBPLAY_LOOPING);

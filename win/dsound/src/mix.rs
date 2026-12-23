@@ -200,8 +200,6 @@ pub struct Voice {
     end: Option<u64>,
     /// The next frame's place, a whole one unless resampling.
     place: Place,
-    /// The place of the last frame given, `begin` before the first.
-    last: Place,
     /// The next frame to read.
     fed: u64,
     /// Up to where `passed` has reported.
@@ -232,7 +230,6 @@ impl Voice {
             begin: 0,
             end: None,
             place: 0,
-            last: 0,
             fed: 0,
             told: 0,
             history: History::new(),
@@ -242,8 +239,9 @@ impl Voice {
     }
 
     /// Plays from the cursor on; a playing voice only starts or stops
-    /// looping, and then finishes the present lap. `at` is the stream's
-    /// frame at which the next `mix` begins.
+    /// looping, and then goes on to the end of the lap it reads in (as on
+    /// Windows: a whole lap more if the write cursor has just wrapped). `at`
+    /// is the stream's frame at which the next `mix` begins.
     pub fn play(&mut self, looping: bool, at: u64) {
         if self.length == 0 {
             return;
@@ -253,9 +251,10 @@ impl Voice {
             self.playing = true;
             self.fresh = true;
             self.start(whole(self.place));
+            self.end = None;
         }
-        self.end = (!looping).then(|| self.lap_end());
-        self.finish(); // the next frame may already have been due in the next lap
+        // One that already ends there may have read past its end: it keeps it.
+        self.end = (!looping).then(|| self.end.unwrap_or_else(|| self.lap_end()));
     }
 
     /// Mixes no more; the cursor stays at the next frame. What is already
@@ -337,7 +336,6 @@ impl Voice {
         }
         if due > 0 {
             self.place = from + due as Place * self.step;
-            self.last = self.place - self.step;
             self.history.push(Block { at, frames: due as u64, from, to: self.place, step: self.step });
         }
         self.finish();
@@ -400,7 +398,6 @@ impl Voice {
     fn start(&mut self, frame: u64) {
         self.begin = frame;
         self.place = place(frame);
-        self.last = self.place;
         self.fed = frame;
         self.resampling = false;
     }
@@ -419,9 +416,9 @@ impl Voice {
         }
     }
 
-    /// The end of the lap the last frame given lies in.
+    /// The end of the lap the next frame to read lies in.
     fn lap_end(&self) -> u64 {
-        (whole(self.last) / self.length + 1) * self.length
+        (self.fed / self.length + 1) * self.length
     }
 
     /// How many of the next `frames` the voice still has.

@@ -199,7 +199,6 @@ struct Model {
     playing: bool,
     end: f64,
     place: f64,
-    last: f64,
     begun: bool,
     ratio: f64,
     gains: [f32; 2],
@@ -210,17 +209,20 @@ struct Model {
 }
 
 impl Model {
-    fn lap_end(&self) -> f64 {
-        ((self.last / self.length).floor() + 1.0) * self.length
+    fn lap_end(&self, frame: f64) -> f64 {
+        ((frame / self.length).floor() + 1.0) * self.length
     }
 
-    fn play(&mut self, looping: bool) {
+    /// `read` is the frame up to which the voice has read.
+    fn play(&mut self, looping: bool, read: f64) {
         if !self.playing {
-            (self.playing, self.begun) = (true, false);
-            self.last = self.place;
+            (self.playing, self.begun, self.end) = (true, false, f64::INFINITY);
         }
-        self.end = if looping { f64::INFINITY } else { self.lap_end() };
-        self.finish();
+        if looping {
+            self.end = f64::INFINITY;
+        } else if self.end.is_infinite() {
+            self.end = self.lap_end(read);
+        }
     }
 
     fn finish(&mut self) {
@@ -235,9 +237,9 @@ impl Model {
     }
 
     fn seek(&mut self, frame: f64) {
-        (self.place, self.last, self.since) = (frame, frame, self.log.len());
+        (self.place, self.since) = (frame, self.log.len());
         if self.end.is_finite() {
-            self.end = self.lap_end();
+            self.end = self.lap_end(frame);
         }
     }
 
@@ -246,9 +248,9 @@ impl Model {
         self.finish();
         self.log.push((self.place, self.playing));
         self.playing.then(|| {
-            self.last = self.place;
+            let place = self.place;
             self.place += self.ratio;
-            self.last
+            place
         })
     }
 
@@ -273,7 +275,6 @@ fn any_sequence_of_calls_plays_as_the_model() {
             playing: false,
             end: f64::INFINITY,
             place: 0.0,
-            last: 0.0,
             begun: false,
             ratio: 1.0,
             gains: [1.0; 2],
@@ -287,8 +288,11 @@ fn any_sequence_of_calls_plays_as_the_model() {
                 match random.below(8) {
                     0 | 1 => {
                         let looping = random.below(2) == 0;
+                        // The filter's latency, 40 frames, is read ahead.
+                        let read = voice.fed as f64;
+                        assert!((model.place.floor()..model.place + 43.0).contains(&read), "{seed} {step}: {read} {}", model.place);
                         voice.play(looping, at as u64);
-                        model.play(looping);
+                        model.play(looping, read);
                     }
                     2 => {
                         voice.stop();
@@ -434,11 +438,11 @@ fn gains_move_in_a_line_and_the_first_block_has_none() {
 }
 
 #[test]
-fn looping_ends_with_the_present_lap() {
+fn looping_ends_with_the_lap_it_reads_in() {
     let mut random = Random(6);
     let memory = random.bytes(2 * 100);
     // Mixed frames, then play(false): where the sound ends.
-    for (mixed, ends) in [(0, 100), (1, 100), (99, 100), (100, 100), (101, 200), (250, 300)] {
+    for (mixed, ends) in [(0, 100), (1, 100), (99, 100), (100, 200), (101, 200), (250, 300)] {
         let mut voice = Voice::new(format(Sample::I16, 1, RATE), 200);
         voice.play(true, 0);
         let mut out = vec![0.0; 2 * mixed];
@@ -457,15 +461,26 @@ fn looping_ends_with_the_present_lap() {
         voice.mix(&memory, 500, &mut out);
         assert_eq!((out[0], out[198]), (i16_at(&memory, 0), i16_at(&memory, 99)));
     }
-    // Resampled: the place may be past the wrap with nothing of it given.
+    // Resampled at 1.5 frames each, with 60 read ahead: at frame 30 it reads
+    // in the first lap, at frames 90 and 100.5 in the second.
+    for (mixed, more) in [(20, 47), (60, 74), (67, 67)] {
+        let mut voice = Voice::new(format(Sample::I16, 1, 72_000), 200);
+        voice.play(true, 0);
+        voice.mix(&memory, 0, &mut vec![0.0; 2 * mixed]);
+        voice.play(false, mixed as u64);
+        voice.mix(&memory, mixed as u64, &mut vec![0.0; 2 * (more - 1)]);
+        assert!(voice.playing(), "{mixed}");
+        voice.mix(&memory, (mixed + more - 1) as u64, &mut [0.0; 200]);
+        assert!(!voice.playing(), "{mixed}");
+        assert_eq!(voice.heard((mixed + more) as u64), (0, false), "{mixed}");
+    }
+    // Asked again in its last frames, a one-shot sound ends where it would.
     let mut voice = Voice::new(format(Sample::I16, 1, 72_000), 200);
-    voice.play(true, 0);
-    voice.mix(&memory, 0, &mut [0.0; 2 * 67]);
-    voice.play(false, 67);
-    let mut out = [0.0; 200];
-    voice.mix(&memory, 67, &mut out);
-    assert_eq!(out, [0.0; 200]);
-    assert_eq!(voice.heard(67), (0, false));
+    voice.play(false, 0);
+    voice.mix(&memory, 0, &mut [0.0; 2 * 60]);
+    voice.play(false, 60);
+    voice.mix(&memory, 60, &mut [0.0; 2 * 7]);
+    assert!(!voice.playing());
 }
 
 fn passed(voice: &mut Voice, heard: u64, offsets: &[u32]) -> Vec<usize> {
