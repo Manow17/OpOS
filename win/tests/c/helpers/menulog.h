@@ -123,6 +123,33 @@ static void ml_name_tree(HMENU m, const char *name)
     }
 }
 
+/* Whether someone used the mouse or keyboard since ml_watch: the time of
+   the last input changed, or the cursor moved (SetCursorPos leaves that
+   time alone). Posted keys and menus that open or close change neither,
+   and a cursor at rest where a menu opens selects nothing. */
+static DWORD ml_input_time;
+static POINT ml_cursor;
+
+static DWORD ml_last_input(void)
+{
+    LASTINPUTINFO li = {sizeof li};
+    GetLastInputInfo(&li);
+    return li.dwTime;
+}
+
+static void ml_watch(void)
+{
+    ml_input_time = ml_last_input();
+    GetCursorPos(&ml_cursor);
+}
+
+static int ml_disturbed(void)
+{
+    POINT p = ml_cursor;
+    GetCursorPos(&p);
+    return ml_last_input() != ml_input_time || p.x != ml_cursor.x || p.y != ml_cursor.y;
+}
+
 static const char *ml_msg(UINT m)
 {
     switch (m) {
