@@ -956,9 +956,27 @@ enum Verdict {
     Differs(String),
 }
 
+/// Why a run on Windows cannot be compared, if it says so.
+fn why_not_compared(windows: &Outcome) -> Option<String> {
+    String::from_utf8_lossy(&windows.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)).map(|why| why.trim().to_string())
+}
+
+/// Windows's run that counts, and how OpOS's compares with it. `again` is
+/// Windows's second run, made because the first one differed: it counts if
+/// it can be compared. If it cannot, the difference stands.
+fn judge<'a>(first: &'a Outcome, again: Option<&'a Outcome>, opos: &Outcome) -> (&'a Outcome, Verdict) {
+    let Some(second) = again else { return (first, compare(first, opos)) };
+    let Some(why) = why_not_compared(second) else { return (second, compare(second, opos)) };
+    let verdict = match compare(first, opos) {
+        Verdict::Differs(what) => Verdict::Differs(format!("{what} (and Windows, asked again, could not be compared: {why})")),
+        verdict => verdict,
+    };
+    (first, verdict)
+}
+
 fn compare(windows: &Outcome, opos: &Outcome) -> Verdict {
-    if let Some(why) = String::from_utf8_lossy(&windows.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)) {
-        return Verdict::NotCompared(why.trim().to_string());
+    if let Some(why) = why_not_compared(windows) {
+        return Verdict::NotCompared(why);
     }
     let mut why = Vec::new();
     if windows.exit != opos.exit {
@@ -980,6 +998,9 @@ const MACHINES: usize = 4;
 /// How many programs run at once on Windows beside those that need the
 /// desktop.
 const BACKGROUND_LANES: usize = 3;
+/// How often Windows is asked again about a program that differs, while its
+/// answer cannot be compared (someone uses the PC).
+const ASK_AGAIN: usize = 2;
 /// When more programs than this differ from Windows, OpOS is at fault and
 /// running them again would only take time.
 const RUN_AGAIN_AT_MOST: usize = 40;
@@ -1183,11 +1204,15 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     // else runs: a busy PC, or its user, changes what some programs see
     // there (Windows merges key repeats that a program is slow to take).
     // OpOS's run stands: it must print what Windows does.
-    let differs: Vec<&Build> = builds.iter().filter(|b| !opos_only.contains_key(b.program) && matches!(compare(&expected[&b.stem], have[b.stem.as_str()].1), Verdict::Differs(_))).collect();
+    let mut differs: Vec<&Build> = builds.iter().filter(|b| !opos_only.contains_key(b.program) && matches!(compare(&expected[&b.stem], have[b.stem.as_str()].1), Verdict::Differs(_))).collect();
     let mut again: BTreeMap<String, Outcome> = BTreeMap::new();
-    if !differs.is_empty() && differs.len() <= RUN_AGAIN_AT_MOST {
+    for n in 1..=ASK_AGAIN {
+        if differs.is_empty() || differs.len() > RUN_AGAIN_AT_MOST {
+            break;
+        }
         println!("    running {} on Windows again, alone", differs.iter().map(|b| b.stem.as_str()).collect::<Vec<_>>().join(", "));
-        again = run_on_windows(&differs, &common, &work.join("host-again"), true)?.0;
+        again.extend(run_on_windows(&differs, &common, &work.join(format!("host-again-{n}")), true)?.0);
+        differs.retain(|b| why_not_compared(&again[&b.stem]).is_some());
     }
 
     let diff = work.join("diff");
@@ -1207,14 +1232,14 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
             }
             continue;
         }
-        let want = again.get(st).unwrap_or(&expected[st]);
+        let (want, verdict) = judge(&expected[st], again.get(st), have);
         for m in take_metrics(&want.stdout).0 {
             metrics.push(format!("{st} Windows{}: {m}", if kept.contains(st) { " (an earlier run)" } else { "" }));
         }
         for m in take_metrics(&have.stdout).0 {
             metrics.push(format!("{st} OpOS: {m}"));
         }
-        match compare(want, have) {
+        match verdict {
             Verdict::Same => {
                 if again.contains_key(st) {
                     second.push(st.as_str());
@@ -1224,7 +1249,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
                 }
             }
             Verdict::NotCompared(why) => {
-                not_compared.push(format!("{st}: {why}{}", if again.contains_key(st) { " (when run again after a difference)" } else { "" }));
+                not_compared.push(format!("{st}: {why}"));
                 // OpOS's outputs are kept, to be looked at.
                 let dir = work.join("not-compared");
                 let _ = fs::create_dir_all(&dir);
@@ -1237,7 +1262,11 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
                 let _ = fs::write(diff.join(format!("{st}.opos.out")), &have.stdout);
                 let _ = fs::write(diff.join(format!("{st}.windows.err")), &want.stderr);
                 let _ = fs::write(diff.join(format!("{st}.opos.err")), &have.stderr);
-                store.forget(st, &b.key);
+                // What Windows did in an earlier run stays known if it could
+                // not be asked again: OpOS did the same then.
+                if again.get(st).is_none_or(|o| why_not_compared(o).is_none()) {
+                    store.forget(st, &b.key);
+                }
                 bad.push(format!("{st}: {why}"));
                 bad_machines.insert(machine);
             }
@@ -1334,6 +1363,18 @@ mod tests {
         assert!(matches!(compare(&busy, &windows), Verdict::NotCompared(why) if why == "someone is typing"));
         // Only Windows can say so: OpOS always has the desktop to itself.
         assert!(matches!(compare(&windows, &busy), Verdict::Differs(_)));
+    }
+
+    #[test]
+    fn a_difference_stands_until_windows_takes_it_back() {
+        let o = |out: &str, err: &str| Outcome { exit: "exit=0".into(), stdout: out.into(), stderr: err.into() };
+        let (first, opos, busy) = (o("a", ""), o("b", ""), o("", "OPOS-CTEST-NOT-COMPARED: someone is typing\n"));
+        assert!(matches!(judge(&first, None, &opos).1, Verdict::Differs(_)));
+        let (counts, verdict) = judge(&first, Some(&opos), &opos);
+        assert!(counts.stdout == b"b" && matches!(verdict, Verdict::Same));
+        let (counts, verdict) = judge(&first, Some(&busy), &opos);
+        assert!(counts.stdout == b"a" && matches!(verdict, Verdict::Differs(why) if why.contains("someone is typing")));
+        assert!(matches!(judge(&busy, None, &opos).1, Verdict::NotCompared(_)));
     }
 
     #[test]
