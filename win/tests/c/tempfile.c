@@ -99,6 +99,7 @@ static void names(void)
     ansi("a backslash", "work\\", "abc", 1);
     ansi("a backslash", "work\\", "abc", 0);
     ansi("two backslashes", "work\\\\", "abc", 1);
+    ansi("a dot at the end", "work.", "abc", 0);
     ansi("a slash", "work/", "abc", 1);
     ansi("a slash", "work/", "abc", 0);
     ansi("this folder", ".", "abc", 0);
@@ -137,6 +138,7 @@ static void errors(void)
     ansi("a path as prefix", "work", "a\\b", 3);
     ansi("a path as prefix", "work", "a\\b", 0);
     ansi("no folder", "", "abc", 1);
+    ansi("a space", " ", "abc", 1);
     ansi("a NULL folder", NULL, "abc", 1);
     ansi("a missing drive", "Q:\\", "abc", 1);
     wide("a missing folder", L"nowhere", L"abc", 0);
