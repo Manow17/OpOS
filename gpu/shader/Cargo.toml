@@ -16,3 +16,7 @@ random = []
 [dependencies]
 opos-gputypes = { path = "../types" }
 opos-rtl = { path = "../../win/rtl" }
+
+[dev-dependencies]
+# Itself, so that its own tests always have the random shaders.
+opos-shader = { path = ".", features = ["random"] }
