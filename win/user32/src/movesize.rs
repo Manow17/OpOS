@@ -199,6 +199,13 @@ fn preview_rect(t: Target) -> [i32; 4] {
     }
 }
 
+/// The window starts to move or change its size. (That ends a ClipCursor,
+/// as on Windows.)
+fn begin(hwnd: usize) {
+    input::ClipCursor(core::ptr::null());
+    send(hwnd, WM_ENTERSIZEMOVE, 0, 0, false);
+}
+
 /// SC_MOVE and SC_SIZE: the loop (`edge` is WMSZ_* for sizing, 0 for
 /// moving) from screen point `start`.
 fn move_size(hwnd: usize, edge: usize, start: (i32, i32)) {
@@ -240,7 +247,7 @@ fn move_size(hwnd: usize, edge: usize, start: (i32, i32)) {
                     let y = y.max(crate::shell::work_area()[1]);
                     if !started {
                         started = true;
-                        send(hwnd, WM_ENTERSIZEMOVE, 0, 0, false);
+                        begin(hwnd);
                     }
                     crate::minmax::drag_out(hwnd, [x - origin[0], y - origin[1], x - origin[0] + w, y - origin[1] + h]);
                     let Some((r, _)) = rect_of(hwnd) else { break };
@@ -250,7 +257,7 @@ fn move_size(hwnd: usize, edge: usize, start: (i32, i32)) {
                 }
                 if !started {
                     started = true;
-                    send(hwnd, WM_ENTERSIZEMOVE, 0, 0, false);
+                    begin(hwnd);
                     if edge != 0 {
                         // Sized by hand: no longer snapped.
                         crate::minmax::forget_snap(hwnd);

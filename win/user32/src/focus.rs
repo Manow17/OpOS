@@ -95,7 +95,8 @@ pub enum How {
     /// SetForegroundWindow on a window of this thread: as `Plain`, but
     /// the kernel is asked even when the window is the thread's active
     /// one already, if it is not the foreground (another thread's window
-    /// took it).
+    /// took it). A process in front may move the foreground among its
+    /// threads.
     Foreground,
     /// Another thread gave this one the foreground (SetForegroundWindow):
     /// the kernel moved it already; the thread that had it is given.
@@ -131,7 +132,9 @@ pub fn activate(new: usize, how: How) -> usize {
         How::Given(t) => t,
         _ => foreground_thread(),
     };
-    let op = if how == How::Click { abi::ACT_TAKE_FOREGROUND } else { abi::ACT_SET_ACTIVE };
+    // SAFETY: a plain query.
+    let in_front = || query(foreground()).is_some_and(|i| i.process == unsafe { GetCurrentProcessId() });
+    let op = if how == How::Click || (how == How::Foreground && in_front()) { abi::ACT_TAKE_FOREGROUND } else { abi::ACT_SET_ACTIVE };
     if act(op, new).is_err() {
         return old;
     }
