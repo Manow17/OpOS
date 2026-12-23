@@ -4,7 +4,8 @@
 //!
 //! `audio/tests/sound/wasapiplay.c` plays, with a mode for each scenario;
 //! `wasapidevs.c` hears of another output being chosen, `wasapiother.c` of
-//! another process's session.
+//! another process's session, `wasapilost.c` ends the mixer until its
+//! streams are lost.
 //! Its samples are [`noise`], made here a second time. A sample that is not
 //! right is the host's fault only if the mixer, which counts the periods
 //! that were missed and says whose fault each was when the card stops, says
@@ -40,6 +41,11 @@ pub fn scenarios() -> Vec<Scenario> {
             programs: &["wasapiother"],
             expect: &["wasapiother: done"],
             ..Scenario::new("other", Opos::Shell(&[Do::Run("{wasapiother}")]), |_, _| Ok(vec!["another process's session announced, active and expired, as on Windows".into()]))
+        },
+        Scenario {
+            programs: &["wasapilost"],
+            expect: &["wasapilost: done"],
+            ..Scenario::new("lost", Opos::Shell(&[Do::Run("{wasapilost}")]), |_, _| Ok(vec!["the mixer ended until its streams were lost, and told of; a new one plays".into()]))
         },
         Scenario {
             seconds: 180,
