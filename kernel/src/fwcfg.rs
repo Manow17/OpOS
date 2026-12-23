@@ -14,7 +14,8 @@ const KEY_SIGNATURE: u16 = 0x0000;
 const KEY_FILE_DIR: u16 = 0x0019;
 
 pub const CMDLINE_FILE: &str = "opt/opos/cmdline";
-const CMDLINE_MAX: usize = 512;
+/// More than the longest list of tests anybody gives.
+const CMDLINE_MAX: usize = 8192;
 
 static PRESENT: RacyCell<bool> = RacyCell::new(false);
 static CMDLINE: RacyCell<([u8; CMDLINE_MAX], usize)> = RacyCell::new(([0; CMDLINE_MAX], 0));
@@ -44,12 +45,16 @@ pub fn init() {
     }
     // SAFETY: single-threaded boot.
     unsafe { *PRESENT.get() = true };
-    let mut buf = [0u8; CMDLINE_MAX];
-    if let Some(n) = read_file(CMDLINE_FILE, &mut buf) {
-        let text = &buf[..n];
-        let end = text.iter().position(|&b| b == 0).unwrap_or(n);
-        // SAFETY: single-threaded boot.
-        unsafe { *CMDLINE.get() = (buf, end) };
+    // SAFETY: single-threaded boot.
+    let (buf, end) = unsafe { &mut *CMDLINE.get() };
+    if let Some(size) = read_file(CMDLINE_FILE, buf) {
+        let text = &buf[..size.min(CMDLINE_MAX)];
+        *end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
+        if size > CMDLINE_MAX {
+            // Whole words only: half a flag may be another one.
+            *end = text.iter().rposition(u8::is_ascii_whitespace).unwrap_or(0);
+            kwarn!("the command line has {size} bytes; what is behind the first {end} is ignored");
+        }
     }
 }
 
@@ -58,7 +63,7 @@ pub fn present() -> bool {
     unsafe { *PRESENT.get() }
 }
 
-/// Reads fw_cfg file `name` into `buf`; returns the number of bytes read.
+/// Reads fw_cfg file `name` into `buf`, as much as fits; returns its size.
 pub fn read_file(name: &str, buf: &mut [u8]) -> Option<usize> {
     select(KEY_FILE_DIR);
     let mut word = [0u8; 4];
@@ -75,7 +80,7 @@ pub fn read_file(name: &str, buf: &mut [u8]) -> Option<usize> {
             select(key);
             let n = size.min(buf.len());
             read_bytes(&mut buf[..n]);
-            return Some(n);
+            return Some(size);
         }
     }
     None

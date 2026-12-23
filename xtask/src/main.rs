@@ -582,7 +582,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         cpus: TEST_CPUS,
         headless: true,
         scratch_disks: true,
-        cmdline: Some(format!("opos.test opos.fakes opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{}", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
+        cmdline: Some(format!("opos.test opos.fakes opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{} opos.long={:x<2000} opos.last", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))), "")),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),

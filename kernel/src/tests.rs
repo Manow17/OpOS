@@ -122,6 +122,7 @@ const TESTS: Tests = &[
     ("tlb_shootdown_waits_for_a_slow_cpu", tlb_shootdown_waits_for_a_slow_cpu),
     ("idle_cpus_stay_asleep", idle_cpus_stay_asleep),
     ("clock_calibration", clock_calibration),
+    ("long_command_line", long_command_line),
     ("keyboard_scancode_translation", keyboard_scancode_translation),
     // Phase 2: user mode.
     ("cpu_hardening_enabled", cpu_hardening_enabled),
@@ -1295,6 +1296,14 @@ fn tlb_shootdown_reaches_every_cpu() -> TestResult {
     check!(saw == n as u64, "only {saw} of {n} CPUs could read the page before unmap");
     check!(faulted == n as u64, "{} CPUs still read the page after unmap", n as u64 - faulted);
     check!(n == 1 || smp::shootdown_count() > before, "no shootdown was sent");
+    Ok(())
+}
+
+/// The harness puts `opos.last` behind a word of 2,000 characters.
+fn long_command_line() -> TestResult {
+    let Some(long) = fwcfg::value("opos.long") else { return Ok(()) };
+    check!(long.len() == 2000, "a word of 2000 characters has {}", long.len());
+    check!(fwcfg::has_flag("opos.last"), "the command line is cut");
     Ok(())
 }
 
