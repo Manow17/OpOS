@@ -721,7 +721,8 @@ Compositing on a GPU needs a GPU driver and OpOS's own graphics layer,
 which are Phase 8's work; Phase 5 keeps the compositor's renderer behind
 an interface so that the switch does not touch the window manager or the
 programs, and adds virtio-gpu's 2D mode as a second display back end
-(piece 15).
+(piece 15). (That interface was not built in Phase 5: Phase 8's first piece
+makes it.)
 
 ## Phase 6: networking (done)
 
@@ -1962,9 +1963,532 @@ sound and games need them: thread priorities (2), timer queues (3), COM
 
 ## Phase 8: GPU
 
-virtio-gpu 3D, then one real GPU family (one with public documentation
-first), and OpOS's own graphics layer. The desktop's compositor gets its
-GPU renderer here (moved from Phase 5).
+OpOS's own graphics layer, a software GPU behind it that is the reference
+for every picture, a shader form with its compilers, a driver for Intel's
+Xe-LP graphics, and the desktop drawn by the GPU. Phase 9's Direct3D sits
+on this layer.
+
+The phase is cut like Phase 7: twenty-four of its twenty-seven pieces start
+on the same day. What they share is written out in
+[ARCHITECTURE.md](ARCHITECTURE.md#gpu-phase-8), which is also the design
+they follow; the definitions there were compiled as they stand, each crate
+by itself.
+
+Four facts decided the plan ([measured](ARCHITECTURE.md#what-this-rests-on)
+before it was written):
+
+* QEMU's 3D device works on this PC, but only with virgl, whose commands
+  are described nowhere but in Mesa's and virglrenderer's code. **OpOS does
+  not use it**, and the line "virtio-gpu 3D" of the first roadmap is
+  replaced by a software GPU of OpOS's own.
+* No GPU that OpOS could drive is reachable from QEMU here. The Intel
+  driver is checked by a model written from the manuals, by Intel's own
+  assembler and by the software GPU. **It has not run on a chip when the
+  phase ends**, unless the owner agrees to piece 27.
+* Intel's Xe-LP is the only current family whose public manuals cover
+  everything, without firmware. The PC's UHD 770 belongs to it, but has no
+  manual of its own.
+* Windows's WARP and `iga64.dll` are on this PC and give reference pictures
+  and encodings without a GPU.
+
+Each piece is one session of work and ends with its own tests passing, 0
+compiler warnings and a commit. *Side by side* names the parts its subagents
+take. *Exit* is what must pass before it is merged. *Joined* are checks that
+need other pieces too: the piece writes them, they answer `OPOS-WAITS` until
+then ([how](ARCHITECTURE.md#what-tests-it)), and run by themselves once
+what they need is merged. Nothing is installed on the host, no driver,
+device or display setting is changed, and no test opens a window on it.
+
+1. **The ground.** The definitions of ARCHITECTURE.md's "The shared
+   interfaces" in files of their own, refusing honestly; every new crate as
+   an empty one that builds, with all its dependencies (so `Cargo.lock`
+   changes once); the shared lists below. The seam in the compositor:
+   `render.rs` with today's code as the CPU renderer, and all scenes and the
+   desktop drawing through it; what `Scene`, `Layer`, `Windows` and `Display`
+   gain. A simple `Crew` and a simple `Fence` that work. `DataSection`'s mark
+   (plain, resident, for the screen). The table of checks that wait. The
+   steps `gpu-kernel` and `gpu`, empty. `opos.gpu=`. No picture and no
+   behaviour changes.
+   *Side by side:* crates and lists; the compositor's seam; the harness.
+   *Exit:* the whole suite passes; the 127 reference pictures are untouched;
+   the definitions in the tree are the document's (a test compares them); a
+   check marked as ready that still refuses fails the run.
+2. **The GPU in the kernel.** `\Device\Gpu`: adapters, devices, memory as
+   sections, addresses, queues, jobs held until their waits are over, fences
+   with waits and events, figures, recovery; the test engine, which runs
+   small programs of its own (fill, copy, wait, write a value, fault, hang)
+   through page tables of its own. Its tests take the engine and a table of
+   such programs, so that piece 20 runs them over Xe's.
+   *Side by side:* memory and addresses; fences; queues and recovery; the
+   test engine; hostile programs.
+   *Exit:* kernel and user-mode tests: every code, its errors and wrong
+   lengths; 64 queues waiting on each other in random graphs end in an order
+   the fences allow; a program killed in each state of a job, also with its
+   handle duplicated elsewhere; a fault and a hang lose that device alone
+   while a second program draws on; one program's three resets shut out that
+   program alone. **Hostile calls:** sums that wrap or pass a section or the
+   address bits, unaligned values, counts above their limits, writing
+   through a read-only section, plain sections, handles that are closed, of
+   another type or another process's, the owner's codes from others, memory
+   closed under a job that waits, memory without end, CLOSE against SUBMIT
+   and WAIT on another thread; then 100,000 random calls from two processes
+   on four threads: no panic, no page of the other reachable, none leaked. A
+   system call's instructions, counted with `-icount`, unchanged within 1 in
+   100.
+3. **Memory for devices.** BARs of 4 GiB and more (today such a BAR
+   vanishes), mapping a part of a BAR, giving a mapping back, cache kinds in
+   programs' mappings (SEC_WRITECOMBINE, SEC_NOCACHE, PAGE_WRITECOMBINE), an
+   interrupt on a chosen processor.
+   *Side by side:* PCI and the kernel's mappings; sections and page tables;
+   C programs.
+   *Exit:* kernel tests with QEMU's `pci-testdev` at 8 GiB: found and mapped
+   (its memory is written and read in a machine of its own with
+   `membar-backed=on`, only where 12 GB are free, else "not compared"); an
+   interrupt sent to each of four processors arrives there; 10,000 mappings
+   made and given back leak nothing and a stale access faults; the page tables
+   show the kind asked for in every way of mapping, also after a change of
+   protection and a copy on write; C programs compared with Windows for
+   flags, errors and what VirtualQuery says.
+4. **The graphics layer.** `opos-gpu`: devices, memory and resources, heaps,
+   lists with their checks, queues, fences, chains; its two systems, OpOS and
+   the host; a back end `null` that checks and draws nothing.
+   *Side by side:* resources and heaps; lists and their checks; queues,
+   fences and lifetime; the two systems.
+   *Exit:* host tests: every command's rules, each with a list that breaks
+   it; resources live exactly as long as they must, over random schedules,
+   with either `Hold`; lists recorded on 16 threads at once. *Joined* (2):
+   the same tests in OpOS.
+5. **The shader form.** `opos-shader`: the builder, the checker, the text
+   form, the interpreter.
+   *Side by side:* form, checker and text with their fuzz target; the
+   interpreter's arithmetic; its memory, textures and barriers; a generator
+   of random valid shaders.
+   *Exit:* host tests: each operation at its edges against tables from WARP
+   (a compute shader run on Windows prints them): the exact ones bit for bit
+   (every NaN counts as one), the inexact ones within the functional
+   specification's error of the true value, WARP's answers too; text read
+   back gives the same shader; mutated text gives errors, no panic; a
+   million random shaders run without one.
+6. **Shader passes.** `opos-shader-passes`: folding, common expressions, dead
+   code, variables made values, what varies between lanes, last uses.
+   *Side by side:* the simplifications; the analyses.
+   *Exit:* each pass keeps the results of random shaders of exact operations
+   bit for bit; the analyses are checked against what the interpreter sees; a
+   figure for instructions saved on the test scenes' shaders (11's first
+   part). *Joined* (13): on the compositor's.
+7. **Textures.** `opos-texture`: every format's load and store, BC1 to BC7,
+   layouts, sampling (filters, anisotropy, wraps, borders, comparison, mip
+   choice, gather, cubes across their edges).
+   *Side by side:* formats; blocks; sampling; the WARP programs.
+   *Exit:* host tests against WARP's recorded results: loads and blocks
+   exact, stores exact, filtering within 1 in 255 or the specification's
+   bound; every 8 and 16-bit value there and back; mutated blocks decode to
+   something and read nothing outside.
+8. **The rasterizer.** `opos-raster`: fetching vertices, clipping, set-up,
+   bins, coverage, interpolation, depth and stencil, blending, 1 to 8
+   samples, counting.
+   *Side by side:* vertices and clipping; coverage and interpolation; depth,
+   stencil and blending; bins and threads.
+   *Exit:* host tests: coverage of a million random triangles on the 1/256
+   grid equals an exact reference in integers, and WARP's for a recorded
+   set; every blend and stencil state against a plain reference; the same
+   picture with 1 and 28 threads; no write outside a target (guard pages).
+9. **The x86-64 compiler.** `opos-jit`: an encoder for AVX2 and FMA, register
+   allocation, structured flow under masks, calls out for textures.
+   *Side by side:* the encoder; allocation and flow; arithmetic, with the
+   functions processors lack; memory and calls.
+   *Exit:* host tests: random shaders of exact operations give the
+   interpreter's bits; each inexact operation within the specification's
+   error; the encoder against `objdump` for every form; at least ten times
+   the interpreter's speed on the test scenes' shaders, both timed in turn
+   on one thread in one run. A C program's check of generated code
+   in OpOS under load on four threads.
+10. **The software GPU.** `opos-soft`, a back end: views, pipelines,
+    translating lists, copies, clears, resolves, queries, indirect draws,
+    compute groups with barriers, queue threads. It draws with 5, 7 and 8,
+    and with 9 when that is merged.
+    *Side by side:* copies, clears and queries; draws; compute; queues.
+    *Exit:* host tests, over the first parts of 4, 5, 7 and 8: every command
+    against a plain reference; groups of 1,024 threads with barriers; two
+    queues that wait for each other in turn. *Joined* (4, 7, 8, 11): every
+    scene within its tolerance of WARP; without AVX2 a few of them in OpOS.
+11. **Scenes and their references.** `opos-gpuscenes`: about sixty scenes
+    that together use every state the layer has; `warp.cpp`, which draws
+    them on Windows; the comparison; `gpuscenes.exe`; the `gpu` step with
+    `cargo xtask gputest` and `cargo xtask warp`.
+    *Side by side:* scenes of geometry and states; of textures and formats;
+    of shaders and compute; the Windows program; the step.
+    *Exit:* each scene is the same twice on WARP; a list says which scene
+    covers which state and what its reference is (WARP, or the plain one
+    written here where Direct3D 11 lacks the state), and no state is without
+    one; in every scene a changed pixel, a shifted triangle and a missing
+    draw are each caught; every tolerance above one step says why. *Joined*
+    (4, 10).
+12. **The compositor on every processor.** First measured apart: building
+    the windows' layers, composing, presenting. Then `compose_with`: bands
+    of damage and glass over a crew, and the copying of windows' pixels;
+    `opos-crew` tuned for OpOS (who wakes whom, what a waking costs).
+    `cargo xtask frames`.
+    *Side by side:* bands and glass; reading the windows; the crew; the
+    figures.
+    *Exit:* host tests: the same pixels bit for bit as one thread's, for
+    random scenes and 1 to 28 threads; the reference pictures untouched;
+    `cargo xtask frames`: opening, closing, minimizing and restoring a
+    window and the launcher's pop at 60 a second with at most one frame
+    missed in each. Sizing, animations that wait for a program to start, and
+    all figures with four processors are reported, not judged. An idle
+    desktop still sleeps.
+13. **The GPU renderer.** `opos-render-gpu`: textures for layers, uploads of
+    what changed, pipelines for pictures, shadows and blur, damage,
+    chains read where they lie; in the compositor, presenting from memory
+    and the way back to the CPU renderer.
+    *Side by side:* pictures and corners; shadows and blur; damage and
+    uploads; falling back.
+    *Exit:* host tests: the lists of all 127 pictures' scenes pass the layer's
+    checks over `null`; the shaders, run by the interpreter for random layers,
+    are within 2 in 255 of the CPU renderer. *Joined* (4, 10, 14): every
+    reference picture within 2 in 255 on the software adapter; the device
+    lost in the middle of an animation leaves no wrong picture; the option
+    and the registry's value choose the renderer.
+14. **The screen.** `Screen` with the framebuffer and virtio-gpu behind it,
+    the scan-out as a list of pages, any size on virtio-gpu;
+    `OpPresentMemory`; the console's side of both.
+    *Side by side:* the trait and the framebuffer; virtio-gpu;
+    presenting from memory.
+    *Exit:* kernel tests for each size from 640x480 to 3840x2160, also with
+    memory in pieces; every picture as before. *Joined* (2): presents
+    whose point comes late or never; the owner killed after a present: the
+    console comes back.
+15. **Windows that present pictures.** Chains in the kernel, their layers
+    in the compositor (`chains.rs`), resizing, chains nobody looks at,
+    chains whose program hangs or dies.
+    *Side by side:* the kernel's chains; the compositor; the test programs.
+    *Exit:* kernel tests over piece 1's `Fence` and memory made by the tests:
+    `interval`, when a present is due, a fifth present that waits, a new
+    chain in the old one's place, presents that go on without a compositor,
+    and hostile numbers in NewChain and Present (sizes that wrap or pass
+    the section, damage outside, serials that go back, another's window),
+    each an error. *Joined* (2, 4): programs that draw with the processor
+    into a chain; the compositor hashes each picture before and after it
+    reads it, and none changes; a `ready` that never comes leaves the
+    old picture and a desktop that answers; a window sized while it presents;
+    pictures a second as a figure.
+16. **Xe-LP's instructions.** `opos-xe-isa`: encoding, decoding, Intel's
+    notation; `cargo xtask xe-check`.
+    *Side by side:* arithmetic and regions; flow and messages; the check
+    against `iga64.dll`.
+    *Exit:* every one of `forms()` (each opcode with each number type and
+    operand kind the manual allows) encodes as `iga64` does and decodes back,
+    both ways, with every dependency mark;
+    random bytes give an error or an instruction that encodes to them.
+17. **Xe-LP's compiler.** `opos-xe-compiler`: payloads, selection, regions,
+    register allocation with spilling, flow, messages for textures, memory
+    and targets, dependency marks and their checker, 8 and 16 lanes.
+    *Side by side:* selection and arithmetic; payloads and messages;
+    allocation and spilling; dependency marks and their checker.
+    *Exit:* host tests: every scene's shaders (11's first part) compile at 8
+    and 16 lanes; the checker accepts all of them and refuses each with one
+    needed mark removed. *Joined* (16, 24): they run in the simulator with
+    the interpreter's results (exact operations bit for bit, the others
+    within their error, no 64-bit floats), and so do random shaders. It is
+    written for 8 lanes without spilling first and merged with both.
+18. **Xe-LP's state and commands.** `opos-xe-user`, a back end: surface and
+    sampler states, tiled layouts, pipelines, batches, copies, clears,
+    queries, compute.
+    *Side by side:* surfaces and layouts; the 3D pipeline's state; draws,
+    copies and compute; barriers and flushes.
+    *Exit:* host tests: each packet against the bytes piece 19 worked out from
+    the manual; layouts against its formulas; the start of a batch as the
+    manual asks for it. *Joined* (4, 10, 11, 16, 17, 19, 24): every scene's
+    batch, replayed from its bytes alone, gives the software GPU's picture.
+19. **The model of the engine.** `opos-xe-model`: registers, both page
+    tables with their address caches, execution lists, rings, contexts
+    interrupted at each new list, the commands decoded to named fields and
+    checked against the manual's rules, display registers, hangs and faults;
+    a recording of real registers as a start. `no_std`, so that the kernel's
+    test build can put it behind the real driver. For one packet of each
+    kind it also writes the bytes the manual asks for into a file of its own,
+    the one thing piece 18 reads of it.
+    Written from the manuals alone: the sessions of 19 and 24 do not read the
+    driver, the compiler or the back end, nor their sessions this code,
+    until all are done.
+    *Side by side:* registers and tables; lists and rings; the command
+    decoder; the display.
+    *Exit:* host tests written from the manual's own examples and rules; an
+    entry taken away without a flush is still used, and noticed; random
+    writes and batches give errors, no panic.
+20. **Xe-LP's kernel driver.** `opos-xe` and `kernel/src/drivers/xe.rs`:
+    finding the chip, waking it, memory kinds, workarounds with their places
+    in the manual, tables, contexts, submission, interrupts, resets, figures.
+    *Side by side:* starting and workarounds; tables; contexts and
+    submission; faults and resets.
+    *Exit:* host tests with a plain recorder of registers: the exact order of
+    writes the manual asks for. *Joined* (2, 19): in host tests, every
+    register write is allowed and awake, and 1,000 resets at random moments
+    lose no job of another device that had not begun; in QEMU with
+    `opos.xe=model`, piece 2's tests pass over this driver with Xe's own
+    commands. A machine without the chip behaves as before;
+    `opos.gpu=off`, `try` and an unproven chip do what the design says.
+21. **Xe-LP's screen.** `gpu/xe/engine/src/display.rs`: reading what the
+    firmware lit, flips, the vertical blank, the cursor plane where it has
+    room, going back to the console, EDID over AUX and GMBUS.
+    *Side by side:* planes and flips; the cursor and the vertical blank;
+    EDID and the console.
+    *Exit:* host tests with recorded registers: only a named list of
+    registers is ever written (the plane's control, stride and address, the
+    cursor's, the interrupt's, AUX's and GMBUS's); every way out leaves the
+    plane as the firmware did. *Joined* (14, 19, 20): piece 14's kernel
+    tests with `opos.xe=model`.
+22. **Starting from a USB stick, and the probe.** OpOS has only started from a
+    CD and from disks in QEMU. The ISO as a stick (`usb-storage` with
+    `bootindex`); `opos.probe`: a start that mounts nothing, writes to no
+    disk, reads the PCI list, the chip's identification and display
+    registers (a fixed list, each harmless by the manual), shows them on the
+    screen, one page a key, and as a code a phone's camera can photograph;
+    on the PC, `cargo xtask probe` turns the text into a recording
+    (`Model::recorded` reads it). README's page on starting a real PC, with
+    what can go wrong.
+    *Side by side:* the stick's image and the start; the probe; the code and
+    the reader; the page.
+    *Exit:* QEMU starts from the stick, installs from it and runs the
+    desktop; the probe's machine has three disks whose every byte is
+    unchanged after it; the recording read from a screenshot equals the
+    serial log's.
+23. **Changing the screen's size.** EDID; the size from the host's event,
+    from Settings and at the start from the registry; WM_DISPLAYCHANGE and
+    what windows, the dock, the wallpaper, the pointer and GDI do then;
+    EnumDisplaySettings, ChangeDisplaySettings and EnumDisplayDevices;
+    Settings' Display page.
+    *Side by side:* the kernel and the compositor; user32, gdi32 and the
+    shell; EDID with its fuzz target, and Settings; the harness's VNC client.
+    *Exit:* kernel tests of the window manager's side; C programs compared
+    with Windows (queries only: nothing changes the host's mode); hostile
+    EDID gives errors. *Joined* (14): the VNC client changes the size under
+    the desktop with windows open, fifty times, and the picture equals one
+    drawn from new.
+24. **The simulator of an execution unit.** `opos-xe-eu`: runs a compiled
+    shader's instructions and notes a value read before it was waited for;
+    `replay`, which draws a batch from its bytes: the state's fields, tiled
+    surfaces, vertex layouts and the shader in the simulator, over
+    `opos-raster`. Written from the manuals alone, like 19.
+    *Side by side:* regions and arithmetic; flow and masks; messages for
+    textures, memory and targets; the replay.
+    *Exit:* host tests from the manual's own examples; each arithmetic
+    form against plain Rust. *Joined* (16, 19): over `decode`; random
+    instructions give errors, no panic.
+25. **Programs and the exit tests.** In `gpu/tests/apps`: a scene of 1,000
+    lit cubes with textures and shadows, a compute program (particles), a
+    window that is sized while it draws; Task Manager's GPU column and page;
+    two programs drawing for two minutes while the desktop animates; every
+    check that waited for another piece, now run; all scenes in OpOS.
+    *Side by side:* one program each; Task Manager; the long runs.
+    *Exit:* the phase's exit criteria, `OPOS-WAITS` nowhere.
+26. **The review of the phase.** A correctness review (the kernel, the unsafe
+    code of the software GPU and the driver by hand; the rest by review
+    agents), a longer campaign of the new fuzz targets, the figures from a
+    quiet PC (system calls' too, before and after, A B B A). The Intel parts
+    are read once more against the manuals by someone who wrote neither side.
+    Every finding fixed with a test that fails first, or listed in STATUS.md.
+    It reads while 25 works, and fixes once 25 is merged.
+    *Side by side:* one reviewer for each part of the design.
+    *Exit:* every finding closed, STATUS.md and ARCHITECTURE.md as built.
+27. **First light on the PC**, *only with the owner's yes* and the owner at
+    the PC: the screen's cable in the mainboard's socket, the probe stick,
+    then OpOS with `opos.gpu=try` and the disks left alone. Each start is one
+    step further: the probe's registers; the screen alone (flips); a job of
+    nothing; a clear; a triangle; the scenes; the desktop. Between them the
+    session works from the recordings.
+    *Exit:* what ran and what did not, in STATUS.md. The phase does not wait
+    for it.
+
+**Order.** Round 1 is pieces 1 to 24, all started at once; round 2 is 25 and
+26. An arrow means "merged first":
+
+```
+ 1 ──► the first parts of 2, 4, 5, 7, 8, 11, 16 ──► every other piece's merge
+       (not its start)
+
+ 2 ──► joined checks of 4, 14, 15, 20      14 ──► those of 13, 21, 23
+ 5, 7, 8 ──► draws in 10                   9, 6 ──► speed in 10, better code in 17
+ 4, 10 ──► joined checks of 11, 13         16, 24 ──► those of 17
+ 4, 10, 11, 16, 17, 19, 24 ──► 18's scenes replayed
+ 16, 19 ──► joined checks of 24            19 ──► those of 20
+ 19, 20 ──► joined checks of 21            22 ──► 27
+
+ 2 to 24 ──► 25 ──► 26's fixes             26 and the owner's yes ──► 27
+```
+
+* **First parts.** The owners of what others call merge something simple and
+  whole within their first hour after piece 1: 2 OPEN, MEMORY and fences on
+  the software adapter; 4 the layer over `null`, with its host system; 5 the
+  builder, the checker and an interpreter of straight arithmetic; 7 the
+  layouts and the plain formats; 8 a slow rasterizer without bins; 11 the
+  scenes' shaders; 16 the encodings of Mov, Add, Mul, Mad and Send. The
+  others build against those.
+* **Before 1 is merged** the others do what needs nothing from it: read the
+  specifications and manuals, write the WARP programs and record what they
+  print, and write their cores. The crates of 5 to 9, 16 to 21 and 24 need
+  only the definitions, which the document has.
+* **The longest chain** is 1, then 5 with 7 and 8, then 10, then 25, then
+  26: five sessions deep.
+* **If fewer sessions run**, start them in this order: 1, 5, 4, 2, 8, 7, 10,
+  11, 14, 12, 9, 13, 15, 23, 16, 17, 19, 24, 20, 18, 6, 3, 21, 22.
+* **If the owner says no to Intel** (below), 16 to 21, 24 and 27 fall away
+  and nothing else changes: seventeen pieces start at once.
+
+**One PC for all.**
+
+* **Fifteen of the twenty-four need no QEMU for most of their work** (4 to
+  11, 16 to 21 and 24): `cargo test -p <crate>` on small crates. That is why
+  this phase can run wider than the last one.
+* **Disk.** A session that builds the system takes about 2.5 GB with full
+  test runs, one that only tests its crates well under 1 GB: about 40 GB in
+  all, of 55 GB free on 2026-12-23. The worktrees of finished sessions hold
+  86 GB of build output that can be made again; removing it is the owner's
+  or the coordinator's to decide, before round 1.
+* **Memory.** `CARGO_BUILD_JOBS=4`; no build or QEMU while less than 3 GB is
+  free. Tests that use all threads (8, 9, 12) take at most eight unless they
+  run alone.
+* While working: host tests, `OPOS_KTEST_ONLY`, `OPOS_CTEST_ONLY`, the `gpu`
+  step for one's own scenes.
+* Pieces 1, 2, 3, 12 and 14 change what everything runs on: one full run each
+  before merging. The others need none.
+* Whoever merges makes one full run for each batch: 1; the first parts; then
+  2, 3, 5, 7, 8, 14, 16; then 4, 6, 9, 10, 11, 12, 19; then 13, 15, 17, 20,
+  23, 24; then 18, 21, 22; then 25; then 26: about eight batches, thirteen
+  full runs. The GPU's kernel tests have a start of their own, since the
+  others already take 164 of their 300 seconds.
+* Figures taken while others work mean nothing. Piece 12's exit is measured by
+  the coordinator with the other sessions at rest; piece 26 takes the rest.
+* Subagents read, probe and write files of their own; the session alone
+  builds and runs QEMU.
+
+**Whose file is it.** Piece 1 creates every file below that does not exist.
+
+| Piece | Its own files |
+| --- | --- |
+| 1 | the shared lists; `win/abi`, `gpu/types`, `kernel/src/gui/{screen,mod}.rs`, `kernel/src/proc/`, `xtask/src/{main,qemu}.rs`, `xtask/src/gpu/waits.rs`, `desktop/compositor/src/render.rs`, every other file of the compositor not named below |
+| 2 | `kernel/src/gpu/{mod,memory,queue,fence,test}.rs`, `kernel/src/syscall/device.rs`, `kernel/src/tests/gpu.rs`, `win/samples/src/bin/w32gpu.rs` |
+| 3 | `kernel/src/mm/`, `kernel/src/drivers/pci.rs`, `kernel/src/irq.rs`, `kernel/src/syscall/section.rs`, `kernel/src/tests/devmem.rs`, `win/kernel32/src/memory.rs` |
+| 4 | `gpu/layer` |
+| 5 | `gpu/shader` |
+| 6 | `gpu/shader-passes` |
+| 7 | `gpu/texture` |
+| 8 | `gpu/raster` |
+| 9 | `gpu/jit` |
+| 10 | `gpu/soft` |
+| 11 | `gpu/scenes` with `gpu/scenes/shaders`, `xtask/src/gpu/{mod,scenes,warp}.rs` |
+| 12 | `desktop/gfx`, `desktop/crew`, `desktop/compositor/src/{cpu,windows}.rs`, `xtask/src/gpu/frames.rs` |
+| 13 | `desktop/render-gpu`, `desktop/compositor/src/gpu.rs`, `xtask/src/gpu/renderer.rs` |
+| 14 | `kernel/src/gui/display.rs`, `kernel/src/console.rs`, `kernel/src/drivers/{virtio,virtio_gpu}.rs`, `kernel/src/syscall/gui.rs`, `kernel/src/tests/{virtio_gpu,display}.rs`, `desktop/compositor/src/display.rs` |
+| 15 | `kernel/src/gpu/chain.rs`, `kernel/src/gui/{paint,wm}.rs`, `desktop/compositor/src/chains.rs`, `kernel/src/tests/chain.rs`, `xtask/src/gpu/chains.rs`, `gpu/tests/chains` |
+| 16 | `gpu/xe/isa`, `xtask/src/gpu/xecheck.rs` |
+| 17 | `gpu/xe/compiler` |
+| 18 | `gpu/xe/user` |
+| 19 | `gpu/xe/model` |
+| 20 | `gpu/xe/engine` but `display.rs`, `kernel/src/drivers/xe.rs`, `kernel/src/tests/xe.rs` |
+| 21 | `gpu/xe/engine/src/display.rs`, `kernel/src/drivers/xe_display.rs` |
+| 22 | `boot`, `bootinfo`, `kernel/src/hwprobe.rs`, `xtask/src/{iso,fat,image_check,stick,hwprobe}.rs`, README's page |
+| 23 | `kernel/src/gui/{resize,router}.rs`, `kernel/src/tests/modes.rs`, `desktop/edid`, `win/win32u`, `win/user32`, `win/gdi32`, `desktop/shell`, `desktop/settings`, `desktop/compositor/src/desktop.rs`, `xtask/src/gpu/{vnc,modes}.rs` |
+| 24 | `gpu/xe/eu` |
+| 25 | `gpu/tests/apps`, `desktop/taskmgr` |
+| 26 | whatever a finding touches |
+
+* **Shared lists, all filled in by piece 1:** `Cargo.toml`'s members and
+  every new crate's dependencies, the kernel's and the compositor's too;
+  `HOST_TESTS`, the programs of the initrd, the steps and commands of
+  `xtask`; `mod` lines and `init()` calls in the kernel's `main.rs`,
+  `drivers/mod.rs`, `gui/mod.rs` and `syscall.rs`, in `user32` and in the
+  compositor; the `Object` variants (`Gpu`, `Fence`), the path and the
+  dispatch lines in `proc/handle.rs`, `syscall/file.rs` and
+  `syscall/device.rs`, with chains' codes going to `chain.rs`;
+  `gpu::process_ending` in `finish_process`; the call `resize::changed` in
+  the window manager, for the work area and the windows; the three calls'
+  numbers behind a moved `user::END`, refusing, in the kernel's table and
+  win32u, two of them going to `resize.rs`; user32's exports of the display
+  functions in a `display.rs`; in `win/abi`, every new field and constant;
+  in the harness, `Machine` with a stick, a VNC port, `pci-testdev` and a
+  number of processors; the statuses missing from `ntstatus.rs` and
+  `error.rs` (STATUS_DEVICE_REMOVED); one list a file in
+  `kernel/src/tests.rs`; the kernel's feature `xe-model`; C programs are new
+  files in `win/tests/c`, each of one piece; one file a piece in `net/fuzz`
+  (shader text, blocks, EDID, Xe instructions, batches).
+* **Nobody fixes another's file.** In Phase 7 two sessions sometimes
+  repaired the same shared file in their own ways, and the merges paid for
+  it. Here, who finds a fault in a file that is not theirs writes a test or
+  two lines to its owner (`SendMessage`), goes on with a stand-in, and
+  leaves the file alone. When the owner's session has ended, the coordinator
+  names one who repairs it. The same holds for flaky tests and for the
+  harness, whose owner in this phase is piece 1, then piece 11.
+* **Files that several want:** `desktop/gfx/src/scene.rs` and the
+  compositor's `windows.rs` are 12's; 13, 15 and 23 need only what piece 1
+  adds to them. `kernel/src/gui/display.rs` is 14's; 21 comes to it only
+  through `Screen`. `wm.rs` is 15's; 23 works in `resize.rs`.
+* **Documents:** no piece of round 1 edits STATUS.md, ROADMAP.md or
+  ARCHITECTURE.md. Each leaves its text in its commit message; the merge of
+  its batch puts it in.
+
+**Leftovers of Phases 5 to 7** (STATUS.md):
+
+| Leftover | Here? |
+| --- | --- |
+| Opening and closing windows and the launcher's pop below 60 a second; composing on one thread | Yes: 12, for every machine; 13 for those with a GPU. An animation that waits for a program to start stays listed if it still misses frames |
+| No mode setting; Settings without display modes; the display event never tested; virtio-gpu without EDID | 14 and 23 |
+| Presents can tear and the frame clock is made up on real hardware | 14 and 21, on Xe |
+| Surfaces that present whole pictures (planned in Phase 5) | 15 |
+| Never started from USB; never on real hardware | 22 in QEMU; 27 with the owner's yes |
+| Task Manager without a GPU column | 25 |
+| "virtio-gpu 3D" of the first roadmap | Dropped: not used |
+| virtio-gpu's scan-out must be one contiguous block | 14: a new size must not fail for lack of one (a list of pages) |
+| The console once unflushed for 5 s on virtio-gpu | 14 owns the driver: looked for once more, else it stays listed |
+| Sound over HDMI | Not here: needs mode setting on real hardware |
+| Programs' own cursors, GetDC(NULL) with pixels, AlphaBlend and GradientFill, other sizes than 96 DPI, the desktop starting by itself, blur radius above 9 | Not here: the desktop's own list, no GPU needed |
+| Microphones, USB headsets, networking's and the store's items | Not here |
+
+**Decisions for the project's owner.** Work goes on with the defaults.
+
+| Question | Default |
+| --- | --- |
+| virgl, QEMU's 3D commands, known only from Mesa's and virglrenderer's MIT-licensed files? It would show the layer on a real card inside QEMU. | No: it breaks the rule that nothing is derived from Mesa, and its makers say it is no longer maintained. |
+| Intel Xe-LP as the first real GPU, although nothing can run on a chip in the tests? | Yes, against Rocket Lake's and Tiger Lake's manuals. The other way is to leave 16 to 21 and 24 out until there is a machine to try them on. |
+| The PC's UHD 770: Intel's terms allow software "intended to execute on the Intel product(s) referenced" in a manual, and no public manual names it. (Much of what is written for Rocket Lake comes from Tiger Lake's manual, so the question touches it too.) | Written for Rocket Lake, which is named. The UHD 770 stays marked "unproven" and off unless `opos.gpu=try` is given. Whether that is enough is the owner's to judge; this is no legal advice. |
+| Starting OpOS on this PC from a stick (piece 27)? It needs the owner there, the screen's cable moved to the mainboard, perhaps firmware settings (Secure Boot, the internal graphics). | No, until the owner says so. Piece 22 makes the stick and proves in QEMU that the probe writes to no disk. |
+| Turning the UHD 770 on in Windows's Device Manager, so that compiled shaders could run on it through Intel's own driver? | No: a device setting of the host. `iga64` and the simulator serve. |
+| Turning on the Windows Hypervisor Platform, so that QEMU runs near native speed? | No: a Windows feature. The figures stay TCG's. It would show the desktop at real speed, for the price of a restart. |
+| Removing the build folders of finished sessions (86 GB)? | Not done by any piece. Asked for before round 1: 55 GB free is enough, but not by much. |
+| How near must pictures be? | Coverage exact for corners on the grid; colours within one step of WARP unless a scene says why; the GPU renderer within 2 in 255 of the CPU's. |
+| The desktop drawn by the software GPU where there is no real one? | No: the CPU renderer is faster there. |
+
+*Exit criteria:*
+- Every scene drawn by the software GPU agrees with its reference (WARP's
+  picture, or the plain one where Direct3D 11 lacks the state) within its
+  tolerance, natively and, in a run of all of them, in OpOS; a list shows
+  that each state of the layer is used by a scene.
+- Random shaders of exact operations give the same bits in the interpreter,
+  the x86-64 compiler and, in the simulator, the Xe-LP compiler; each inexact
+  operation stays within the specification's error in all three.
+- The desktop draws through either renderer: the 127 reference pictures are
+  exact with the CPU's and within 2 in 255 with the GPU's.
+- `cargo xtask frames` passes on a quiet PC: windows open, close, minimize
+  and restore and the launcher pops at 60 frames a second in QEMU with
+  eight processors, at most one frame missed in each.
+- No hostile call or number reaches another program's memory, stops
+  another program's drawing or stops the compositor.
+- Three programs draw through the graphics layer in windows, are sized,
+  hung and killed, and the desktop and the other programs go on.
+- The screen's size changes while the desktop runs, from the host and from
+  Settings.
+- The Intel driver, its compiler and its back end pass their tests on the
+  model, in host tests and in QEMU, every instruction form agrees with
+  `iga64`, and every scene's batch, replayed from its bytes, gives the
+  picture. STATUS.md says that none of it has run on a chip, or, after
+  piece 27, exactly what has.
+- OpOS starts from a USB stick in QEMU, and the probe writes to no disk.
+- Damaged shader text, blocks, EDID, instructions and batches give errors
+  without a panic, a hang or an allocation beyond the limits.
+- OPOS-METRIC figures are reported for submission, scenes, fill rate,
+  triangles, compiling, both renderers and chains. They have no pass mark.
+- Every review finding is fixed or listed in STATUS.md.
 
 ## Phase 9: Direct3D and Game Mode
 

@@ -6758,6 +6758,1668 @@ without a controller shows.
 | `xinput_poll` | one XInputGetState (ns), on OpOS and on Windows (piece 11) |
 | `mm_timer` | the intervals of a 1 ms timeSetEvent timer (piece 15) |
 
+## GPU (Phase 8)
+
+*Planned.* The design the pieces of Phase 8 follow (their order is in
+[ROADMAP.md](ROADMAP.md#phase-8-gpu)). What they share is fixed here first,
+to the byte, so that twenty-four of them can be built at the same time
+([The shared interfaces](#the-shared-interfaces)). Phase 9's Direct3D 9, 11
+and 12 are written on the graphics layer described here, so it is cut to
+their needs.
+
+### What this rests on
+
+Checked on the build PC (Windows 11, QEMU 11.1.0, i7-14700K, RTX 3060)
+before the plan was written:
+
+| Question | Measured |
+| --- | --- |
+| Does QEMU's 3D device start here? | `virtio-gpu-gl-pci` starts with `-display egl-headless` and `sdl,gl=on`, not with `none` (no OpenGL) nor `sdl,gl=es` (it crashes); with `gtk` it warns that its console lacks DMABUF support. |
+| Does it draw? | Yes, with virgl: a script over qtest made a context, cleared a 64x64 target and read back exactly the colour asked for. The host's side is ANGLE over Direct3D 11 on the RTX 3060; the first read back took 0.75-0.8 s. ANGLE could not be moved to WARP or SwiftShader with `ANGLE_DEFAULT_PLATFORM`, so results depend on the host's card. |
+| Venus (Vulkan)? Native contexts? | No: "Render server support was not enabled in virglrenderer", "DRM native context support was not enabled". The device then answers nothing. |
+| Blobs? | The GL device offers them with `hostmem`; making one was not tried. The 2D device refuses: "need rutabaga or udmabuf". |
+| OpOS on the GL device? | No display: SET_SCANOUT is answered with an error, and the start took 21 s instead of 2. |
+| Faster than emulation (WHPX)? | "No accelerator found": the Windows feature is off, and turning it on is a change to the host. |
+| SIMD in OpOS under emulation | 120-160 million float additions with a multiplication a second and processor (natively 9,000-10,000), 190-355 million pixels of integer blending (2,800-2,900), 13 million gathered values (1,060). Four threads do four times the work of one. AVX2 and FMA work. |
+| Code a program makes itself | Runs: PAGE_READWRITE, then PAGE_EXECUTE_READ, FlushInstructionCache. |
+| A reference for pixels | WARP, Windows's software Direct3D (feature level 11.1), draws off the screen, the same twice. `fxc` and `dxc` are in the installed SDK. |
+| A reference for Intel's machine code | `iga64.dll`, Intel's own assembler, comes with the installed graphics driver, assembles and disassembles Xe-LP code, and does not need the GPU. |
+| The PC's own Intel GPU | A UHD Graphics 770 (8086:A780), **disabled** in Windows; OpenCL and Direct3D do not see it. |
+| Changes of the screen's size | A VNC client's resize request (`-vnc` with `-display none`) raises virtio-gpu's display event: OpOS logged 1600x900. No window is needed. |
+
+**virtio-gpu's 3D mode is therefore not used.** It runs on this host, but:
+the OASIS specification calls what SUBMIT_3D carries "an opaque command
+stream", and the stream, the capability sets and the shader text (TGSI) are
+described only by the headers and pages of Mesa and virglrenderer, from
+which OpOS derives nothing; Mesa's developers declared virgl unmaintained in
+2026; and Venus, whose commands follow a published standard, is not in this
+build. virtio-gpu stays what it is, a screen, and learns to change its size.
+
+What takes its place:
+
+* **A software GPU of OpOS's own**, behind the same graphics layer as the
+  real one. It is the reference: its picture of a scene is compared with
+  what WARP draws on Windows. It also serves machines whose GPU has no
+  driver, as WARP does on Windows. Under emulation it is slow (a shader of
+  20 operations over a full 1280x800 screen takes about a tenth of a second
+  on one processor), so in QEMU it proves that drawing is right, not fast.
+* **A test engine in the kernel**: a made-up GPU that fills, copies, waits,
+  faults and hangs through page tables of its own, so that submission,
+  fences and recovery are tested in QEMU as they would run on a card.
+* **A model of the real GPU's engine**, written from Intel's manuals by
+  another session than the driver, on which the driver runs in host tests.
+
+### The first real GPU
+
+| Family | Public | Missing | Verdict |
+| --- | --- | --- | --- |
+| **Intel Xe-LP** (Gen12: Tiger Lake, Rocket Lake) | All of it: 17 volumes for Tiger Lake (over 7,000 pages: registers, commands, structures, memory, 3D pipeline, instruction set, display, workarounds) and 5 more for Rocket Lake (configuration, display registers, display workarounds). Work is submitted by registers; the firmware files are for power saving and scheduling. | A manual for the 12th to 14th generation processors, whose GPU is the same family. | **First.** |
+| Intel Gen9 (Skylake), Gen11 (Ice Lake) | As complete | Old | Second choice |
+| Intel Arc (DG2) | 18 volumes | Starting the card and its firmware were not checked | Later: the same compiler and state serve most of it |
+| AMD (GCN, RDNA) | Instruction sets; packets of older chips | No register, packet or display manual was found for RDNA; every chip needs several signed firmware files | No |
+| NVIDIA (Turing and later) | Class headers | The instruction set; the GPU starts only through NVIDIA's signed firmware | No: the PC's RTX 3060 cannot be driven from public documents |
+| VMware SVGA, QXL | 2D | QEMU's have no 3D | No |
+
+**The target is Rocket Lake's GT1** (UHD 750: 32 execution units). Its own
+volumes cover its configuration and its display; everything about the engine
+comes from Tiger Lake's, the same architecture, and each workaround taken
+over says so ("Tiger Lake, assumed"). The build PC's UHD 770 has the same
+architecture and number of units, no manual of its own, and is taken as *the
+same until it shows otherwise*: the driver knows it by a table entry marked
+"unproven", which is used only with the boot option `opos.gpu=try`. Intel's
+terms allow software written from a manual for "the Intel product(s)
+referenced" in it, which the UHD 770 is not: a question for the project's
+owner (ROADMAP, "Decisions").
+
+**Nothing of it has run on the chip when the phase ends**, unless the owner
+says yes to starting OpOS on the PC. STATUS.md must say so in those words.
+
+### Where the parts run
+
+```
+ program ── d3d9, d3d11, d3d12 (Phase 9) ─┐      opcomp.exe: the GPU renderer
+                                          ▼      ▼
+                opos-gpu, the graphics layer (interface L)
+                 │ records commands, checks them, keeps memory alive
+        ┌────────┴── interface B: a back end ──┐
+        ▼                                      ▼
+  opos-soft: the software GPU          opos-xe-user: Xe-LP
+  opos-raster  opos-jit  opos-texture  opos-xe-compiler  opos-xe-isa
+        │  threads of the program              │ batches of commands
+ ───────┴──── interface D: \Device\Gpu ────────┴───────────────────────
+  kernel/src/gpu: devices, memory, addresses, queues, fences, chains
+        │ interface K: an engine
+        ├── test.rs, the test engine
+        └── drivers/xe.rs over opos-xe (tables, contexts, submission)
+  kernel/src/gui/display.rs ── interface S: a screen
+        ├── the firmware's framebuffer   ├── virtio-gpu   └── Xe's planes
+```
+
+* **As much as possible is in user mode**, as on Windows: a program's
+  shaders are compiled and its commands written in its own process. The
+  kernel gives memory and addresses, starts jobs, keeps fences and
+  recovers. It never looks into a job: the GPU's page tables keep one
+  process out of another's memory.
+* **Both back ends are libraries in the layer**, linked into whoever uses
+  it. A mistake in one ends that program.
+* **Everything that can be is a `no_std` crate tested on the host**, the
+  software GPU included: it runs natively in `cargo test`, sixty times
+  faster than in QEMU.
+
+### The kernel's part
+
+`\Device\Gpu` ([interface
+D](#interface-d-the-gpu-device-winabisrcgpurs-piece-2-chains-15)). A handle
+on which OPEN was called is a *device*: one adapter, one space of GPU
+addresses, up to 64 queues. It belongs to the process that called OPEN:
+closing it, or that process dying (even if another holds a duplicate of the
+handle), ends its jobs, waits until no engine can reach its memory, and
+frees it.
+
+* **Adapters.** Real ones first, in the order found; the software adapter
+  is always there and always last. The software adapter has memory, fences
+  and chains but no queues: its jobs run on threads of the program, which
+  signal the fences themselves. The test engine is listed only with
+  `opos.fakes`.
+* **Memory is a section** (`DataSection::resident`: its pages never move). A
+  program maps it with NtMapViewOfSection, shares it by duplicating the
+  handle and frees it by closing. Integrated GPUs of this family share the
+  processor's last-level cache, so the memory is ordinary cached memory;
+  other cache kinds are given at BIND for the GPU's side and, from piece 3,
+  as section attributes for the processor's (SEC_WRITECOMBINE, SEC_NOCACHE).
+  **Only such sections have pages a device may use**: a section is marked as
+  plain, resident or for the screen, and BIND, CHAIN and OpPresentMemory
+  refuse a plain one. A process may have at most half of the machine's
+  memory this way. Memory on a card is not in this phase; NewMemory has a
+  flag kept for it.
+* **Addresses are chosen by the program's library**, as Direct3D 12 needs:
+  BIND puts pages of a section at a GPU address, or takes them away. A
+  binding holds its section. Taking pages away clears their entries, then
+  flushes every engine that ran this space, with its address caches, and
+  waits for that; only then are the pages freed. Waiting for earlier jobs
+  alone would leave stale entries behind.
+* **Jobs.** SUBMIT names a queue, the address and length of commands, up to
+  eight fence points to wait for and eight to signal. The kernel holds a job
+  back until its waits are reached, then hands it to the engine; at most two
+  are in the hardware, so one is ready when the other ends. A queue runs its
+  jobs in order; different queues are only ordered by fences.
+* **Fences** are 64-bit counters that only grow, objects of their own that
+  processes share by handle. Programs and engines signal them; programs
+  wait for several, with a time limit, or have an event set. This is
+  Direct3D 12's fence and carries 9's and 11's queries. A job that failed
+  signals its fences too, so nobody hangs behind it: the device's STATE
+  says what happened.
+* **Recovery.** A job that has run for two seconds without ending is hung:
+  the engine is reset, that device is lost (every later SUBMIT, BIND and
+  QUEUE says so; its fences and chains go on) and the others go on. Jobs in
+  the hardware that had not begun run again. One that had begun cannot: it
+  may have blended or counted already. It ends, and its device is lost too.
+  A page fault of the GPU does the same as a hang, at once.
+  Resets are counted for the process that caused them: after three in a
+  minute it may not OPEN again. The adapter itself is given up only when a
+  reset fails, or an empty job hangs after one.
+* **Locks.** The window manager's lock, then the table of devices, a device,
+  a queue, a chain, a fence; an engine's own locks come last. Under the
+  window manager's lock a chain is only unlinked: the GPU thread signals its
+  fences and drops its sections, as `unmap_retired` does for surfaces.
+  `Done::done` may be called from an interrupt, so it only marks the job and
+  wakes the GPU thread (priority 16), which signals fences and starts what
+  waited.
+
+### Windows that present whole pictures
+
+A program that draws with the GPU does not draw into the window's surface:
+it makes a *chain* of two to four pictures for the window and presents
+them in turn (Direct3D's swap chain).
+
+* A present names the picture, a fence point that says when it is drawn,
+  and how many frames it must stay. **The kernel shows it to the compositor
+  only once that point is reached**, so a program whose GPU work hangs
+  leaves its last picture on the screen and nobody waits for it.
+* A present is *due* when its point is reached and the one before it has
+  stayed for its frames. Each time one becomes due the scene's serial rises,
+  so the compositor wakes; the kernel keeps a deadline on the frame clock
+  for the next one waiting.
+* The compositor asks for the picture that is due (SHOWN), draws from it
+  and says when it has finished with older ones (RELEASE); the kernel then
+  signals the chain's `released` fence, which is what the program waits
+  for. So nothing is copied and no picture changes while it is read.
+* A chain belongs to its window's client area. GDI drawing in the same
+  window is covered by it, as on Windows. A new chain takes the old one's
+  place when its first present is due.
+* **With nobody looking** (no compositor, a hidden or minimized window, a
+  compositor that crashed) the kernel retires presents itself on the frame
+  clock and signals `released`, so a program never waits for a compositor.
+  When the owner's handle goes, all it held counts as released.
+* **Nothing in a chain is trusted.** The kernel checks size, stride, offset,
+  format and damage against the section before the compositor sees them.
+* The CPU renderer reads the pictures too, as a layer whose pixels lie in
+  a mapped section (`Content::Frame`): programs with chains work on every
+  machine.
+
+### The screen
+
+`Backend` in `display.rs` becomes a trait, [interface
+S](#interface-s-a-screen-kernelsrcguiscreenrs-piece-14-xes-by-21), with the
+framebuffer and virtio-gpu behind it, and Xe's planes later.
+
+* **Presenting from memory** (`OpPresentMemory`): the compositor gives a
+  section instead of a pointer, a fence point to wait for and one to
+  signal. The call returns at once; one present may wait, a second blocks.
+  A screen that can flip shows that memory from the next vertical blank,
+  without a copy or a tear. For the others the display's thread copies the
+  damage from its pages once the point is reached, then signals `gone`.
+* **The frame clock** follows the screen's vertical blank interrupt where
+  there is one, else the timer, as today. Programs cannot tell.
+* **Modes.** virtio-gpu takes any size: its display event (the host's
+  window, or the harness's VNC client) or `OpSetMode` from Settings makes a
+  new scan-out, from a list of pages, so that it does not fail for want of
+  one free block. The scene's serial rises and `DisplayInfo`'s last word
+  counts the changes; the owner, seeing it move, asks for the display's data
+  again and draws everything; the window manager sends
+  WM_DISPLAYCHANGE, moves windows that would be lost and gives maximized
+  ones their new size. The mode is kept in the registry. The list comes from
+  the screen's EDID, written from VESA's standard. The firmware's
+  framebuffer has one mode.
+* **Xe's planes**: the driver keeps the mode the firmware lit. It reads the
+  pipe, the size and the plane from the registers, saves the plane's
+  control, stride and address, and changes only those (a flip; the address
+  is written last and arms the others), the cursor and the vertical blank
+  interrupt. The cursor plane is offered only where the firmware left it
+  room in the display's buffer. EDID is read over AUX (DisplayPort, Tiger
+  Lake's manual) or GMBUS (HDMI; only Skylake's manual describes it, so
+  unproven); without it, the lit mode is the only one. Setting other modes
+  needs clocks and voltage tables of each board: not in this phase, and so
+  neither is sound over HDMI.
+
+### The graphics layer
+
+[Interface
+L](#interface-l-the-graphics-layer-gpulayer-opos-gpu-piece-4-used-by-13-25-and-phase-9)
+has the shape of Direct3D 12, the lowest of the three it must carry:
+
+| Direct3D 12 | The layer | Direct3D 11 and 9 (Phase 9) |
+| --- | --- | --- |
+| Command lists, queues | `List`, `Queue` | The immediate context records a list and submits it at Flush, Present or when it waits |
+| Root signature, tables | 80 *root* words for each of graphics and compute: the 64 a program may have, and 16 for the translator (static samplers, its own constants). A shader finds a view at `root[table] + index` in the view heap; a root buffer is an address in two words | Each draw puts its bindings into a ring in the heap and one index into the root |
+| Heaps, placed resources | `Memory` and resources placed in it | A pool in the translator |
+| Pipeline states | `graphics()`, `compute()`: whole states, compiled at once | Combined from the separate states, kept by their hash |
+| Barriers, fences | the same | Written by the translator |
+| Shader bytecode (DXBC, DXIL, 9's) | OpOS's own form, below | |
+
+* **What a command may do is Direct3D 11.3's functional specification**
+  (Microsoft publishes it): the rasterization rules, filtering, blending,
+  what a shader's arithmetic gives. Where it allows a range, the software
+  GPU's answer is the layer's.
+* **Commands are Rust values** (`Command`), recorded into a list. `finish`
+  checks the list (states, sizes, formats) and has the back end translate
+  it, on the thread that recorded it. A list can be submitted many times.
+* **Lifetime.** A list holds what it names; a queue holds submitted lists
+  until their fence is reached. Phase 9's Direct3D 12, whose programs keep
+  things alive themselves, asks for lists that hold nothing
+  (`Hold::Nothing`).
+* **Errors.** Recording never fails: the first mistake is kept and comes
+  out of `finish`. A lost device fails every call with `Error::Lost`, and
+  fences count as reached.
+* **Which back end:** `Device::open` picks it by the adapter's kind:
+  `opos_soft::backend` or `opos_xe_user::backend`; the test engine gives
+  `Unsupported`.
+* **Not in this phase:** geometry, hull and domain shaders and stream
+  output (the enumerations have their places; `Info` says they are absent),
+  tiled resources, ray tracing, mesh shaders, video.
+
+### Shaders
+
+`opos-shader` is the one form every front end writes and every back end
+reads ([the shared
+form](#a-shaders-form-gputypessrcshaderrs-piece-1-opos-shader-passes-it-on)).
+
+* **Scalar and typed.** Every value is one number (Bool, I32, F32, I64,
+  F64). Both back ends run eight or sixteen lanes at a time, one value a
+  register, and DXIL is scalar already; vectors of the older bytecodes are
+  taken apart.
+* **Structured.** Blocks nest through `If` and `Loop`; there is no goto.
+  Each value is made once and seen in its block and those inside it; what
+  must cross blocks goes through *variables*. So a front end needs no phi
+  nodes and a back end no analysis of the graph: a variable is a register
+  written under the mask of the lanes that run.
+* **Meaning.** That of Direct3D's bytecode: denormal floats count as zero,
+  minimum and maximum give the number when one side is not one, conversion
+  to integers saturates and turns NaN into 0, shifts use five bits, an
+  integer divided by zero gives all ones, reads outside a view give 0 and
+  writes there do nothing. Direct3D 9's "zero times anything is zero" is an
+  operation of its own.
+* **What must be equal, and what may differ.** Add, Sub, Mul, Mad (rounded
+  after the multiplication and after the sum), Fma (rounded once),
+  comparisons, conversions and integers give the same bits everywhere; of
+  two zeros Min and Max give the first; all NaNs count as one. Only Rcp, Div,
+  Sqrt, Rsqrt, Exp2, Log2, Sin and Cos may differ, within the error the
+  functional specification allows. Phase 9 turns Direct3D's `mad`, which may
+  be either, into the one `Info::fused` names.
+* **Three ways to run it:** the interpreter, plain and slow, defines what
+  is right; `opos-jit` makes x86-64 code for eight lanes (AVX2 and FMA;
+  without them the interpreter serves); `opos-xe-compiler` makes Xe-LP code
+  for 8 and 16 lanes. Random shaders of the exact operations run through all
+  three and give the same bits; the inexact ones are checked one by one
+  against their bounds, since an error of one grows in the next.
+* **Passes** (`opos-shader-passes`) work on the shared form, before either
+  compiler: folding, dead code, variables that become values, common
+  expressions, which values are the same in all lanes, how long each lives.
+* **There is no shading language.** The compositor's shaders are Rust
+  functions over the `Builder`; a text form exists for tests and dumps.
+* **Compiled code is not kept on disk** in this phase.
+
+### The software GPU
+
+* **Memory** is the program's own mapping of the section; its "GPU address"
+  is the pointer. Textures are linear, laid out by `opos_texture::Layout`.
+* **Drawing.** Vertices are shaded eight at a time and kept for reuse,
+  clipped, and set up with 8 bits below the pixel, as Direct3D asks.
+  Triangles go into bins of 64x64 pixels, in order; the crew's threads each
+  take a bin, test coverage and depth, run the pixel shader on two quads at
+  once and blend. Within a bin the order is the program's, so the result
+  does not depend on the number of threads.
+* **Tolerance.** Coverage must equal WARP's where a scene gives its corners
+  on the grid of 1/256 pixel and nothing is clipped. Colours may differ by
+  one step of the format (floats: 1 in 255 of the value, or 1/255 near
+  zero). A scene that needs more says why beside it; at most one pixel in a
+  thousand may then differ by more, only on an edge, and the report lists
+  every such scene.
+* **Compute** runs groups on the crew. A barrier switches stacks between
+  the bundles of a group.
+* **Queues** are one thread each, which waits for fences, runs lists, and
+  signals through the kernel.
+* **Without AVX2 and FMA** the interpreter runs every shader.
+
+### Intel Xe-LP
+
+`opos-xe` (`gpu/xe/engine`) holds everything of the kernel driver that is
+not the kernel, over the traits `Mmio` and `Frames`; `drivers/xe.rs` joins
+it to PCI, interrupts and threads.
+
+* **Starting:** map 16 MiB of BAR 0 (registers in the first 2, the global
+  table in the last 8); clear the wake requests, then wake the common
+  domain (A188h, acknowledged in 130044h) and the render domain (A278h,
+  0D84h), and hold both while the driver runs, so that no register is lost to
+  power saving; read the units, stolen memory and the clock of timestamps
+  (0D00h); keep the global entries the firmware's picture uses; fill the 64
+  entries of memory kinds (MOCS); set the split of the L3 cache; apply the
+  manual's workarounds from a table that names each one's place in it.
+* **Memory kinds are a contract** between the kernel, which fills the table,
+  and the back end, which writes its numbers into its state: `mocs` below.
+  Number 61 is the hardware's own for pictures on the screen and keeps out
+  of the last-level cache; what the processor drew into such memory is
+  flushed before a flip.
+* **Addresses:** a page table of four levels for each device, 48 bits, like
+  the processor's. Taking pages away flushes the engines with their address
+  caches; the global table has a flush of its own (101008h).
+* **Submission:** a context for each queue (its image is first saved by the
+  hardware itself, as the manual says; the driver writes the ring's and the
+  tables' part), a ring, the execution list's queue (2510h) and its load
+  bit (2550h). A new list interrupts the one that runs: the driver allows
+  that between draws and between thread groups only, so no area to save
+  threads in is needed. Around each job the ring drops the address caches,
+  sets what a batch could have changed (the L3's split), writes the job's
+  start mark, starts the program's batch at its address, flushes, writes
+  the job's number and raises an interrupt.
+* **Reset:** stop the ring and its prefetching, ask for the reset, wait
+  (after a fault that the manual calls catastrophic the handshake is
+  skipped), then set up everything of "Starting" again. The firmware's
+  scheduler (GuC) is not used; that it is not needed is read out of the
+  manual's description of direct submission, not a sentence in it.
+* **A batch relies on nothing:** it begins with a flush that drops the
+  state, texture, constant and instruction caches, chooses the 3D pipeline,
+  sets the base addresses, the compute mode, the binding tables' pool, the
+  URB's and the constants' shares, and then all the state it uses.
+* **Views and samplers are bindless.** The surface and sampler bases are
+  one fixed region of 4 GiB for each device; heaps and a pool of border
+  colours are bound inside it, so a sampler copied to another heap keeps
+  its colour.
+* **Depth with stencil is two surfaces**, as the hardware wants it:
+  `Layout::stencil`, and `plane` 1 where a command or a view means it.
+* **No 64-bit floats:** the chip lacks part of them. `Info::doubles` is
+  false.
+* **The compiler** writes 128-bit instructions, never the short form, and
+  marks dependencies between them itself (Gen12's software scoreboard). A
+  wrong mark gives wrong results now and then on real hardware and none in
+  an interpreter, so a checker of its own proves for every program that
+  each value read has been waited for.
+* **Queues:** graphics and compute on the render engine, copies on the
+  copy engine.
+
+What checks it, without the chip:
+
+| Part | Checked against |
+| --- | --- |
+| Instruction encodings | `iga64.dll` in both directions: every form the compiler can emit |
+| Compiled shaders | a simulator of an execution unit (piece 24) runs them; results equal the interpreter's |
+| Commands and state | the model's decoder (19), which names every field, and its replay (24): the batch drawn from its own bytes, tiled surfaces and compiled shaders included, must give the software GPU's picture. The back end's author writes none of it |
+| Tables, contexts, submission, resets | the model of the engine: registers, both page tables, execution lists, faults and hangs; in host tests, and in QEMU with `opos.xe=model`, where the kernel's own driver runs on it |
+| The screen | the model's display registers, set as a firmware leaves them, there too |
+
+These find mistakes in the code. They do not find a mistake in how both
+sessions read the manual, nor what the manual leaves out. That is what the
+probe stick (piece 22) and the first light on the PC (piece 27) are for.
+
+### The compositor's renderers
+
+`desktop/compositor/src/render.rs` is the seam that Phase 5's plan named and
+never got (the scenes call `Scene::compose` and `present` in some thirty
+places): [interface
+R](#interface-r-a-renderer-desktopcompositorsrcrenderrs-piece-1-cpu-by-12-gpu-by-13).
+
+* **The CPU renderer** is today's code, spread over the crew's threads: the
+  damage is cut into bands, and glass is blurred in bands before them. It
+  gives the same pixels bit for bit whatever the number of threads. Reading
+  the windows' surfaces is spread too. It is what should bring the
+  animations that miss frames to 60 a second in QEMU: drawing is 13-45 ms on
+  one processor there. Four processors would make 45 ms into 11 at best, of
+  the 16.7 a frame has, with the presenting and the programs beside it, so
+  the frame-rate tests run with eight (the PC has 28 threads), and with four
+  for the figures.
+* **The GPU renderer** is a library of its own (`desktop/render-gpu`), so
+  that it is tested on the host. It keeps a texture for each layer's
+  picture, uploads what changed, and draws the damage with four pipelines:
+  pictures and colours with rounded corners, shadows, and the blur's two
+  passes. Its picture may differ from the CPU's by 2 in 255 in any channel;
+  the 127 reference pictures stay as they are.
+* **Chains** are read where they lie. `chains.rs` keeps the section and the
+  mapping of each picture until the renderer says it no longer reads it
+  (`released`), and only then sends RELEASE.
+* **The compositor has two devices:** the software adapter, opened on a
+  handle of its own, for SHOWN, LOOK and RELEASE, and the one the GPU
+  renderer draws with. Losing the second does not touch the first.
+* **Which one:** the GPU's where the adapter is real, the CPU's on the
+  software adapter. `opcomp --renderer=cpu|gpu`, or `Renderer` under
+  `HKLM\SOFTWARE\OpOS\Gpu`, says otherwise.
+
+### When the GPU is not there
+
+Each step falls back on the one below it, without a restart:
+
+| What fails | What happens |
+| --- | --- |
+| No adapter with a driver, or `opos.gpu=off` | The software adapter alone; the CPU renderer; the firmware's framebuffer or virtio-gpu, as today |
+| The engine does not start, but the screen's registers answer | As above; the plane still flips |
+| A program's job hangs or faults | That program's device is lost; it can open another |
+| The compositor's device is lost | The next frame is drawn by the CPU renderer. Nothing is lost: windows' pixels are in sections |
+| The compositor crashes | The kernel gives the screen back to the console, as today, from the memory it kept for it |
+| A panic | The console's picture is written into the memory on the screen; Xe's plane is pointed back at the firmware's |
+
+### The shared interfaces
+
+Piece 1 puts these definitions into the tree as they stand, each refusing
+honestly (`Error::Unsupported`, STATUS_NOT_SUPPORTED). A piece that needs
+one changed asks piece 1's session, or the coordinator once that has ended,
+and does not edit it itself.
+
+The crates depend on each other only in this direction, and piece 1 makes
+them so:
+
+```
+opos-winabi ─► opos-gputypes ─► opos-shader ─► opos-shader-passes, opos-jit, opos-texture
+opos-texture ─► opos-raster ─► opos-soft ◄─ opos-jit, opos-shader-passes
+opos-xe-isa, opos-shader-passes ─► opos-xe-compiler ─► opos-xe-user
+opos-soft, opos-xe-user, opos-crew ─► opos-gpu ─► opos-gpuscenes, opos-render-gpu, programs
+opos-shader ─► opos-scene-shaders ─► opos-gpuscenes, and the tests of the compilers
+opos-gputypes ─► opos-crew, opos-gfx ─► opos-render-gpu ─► the compositor
+opos-xe, opos-edid ─► the kernel; opos-xe ─► opos-xe-model ─► the kernel's test build
+opos-xe, opos-xe-isa, opos-raster, opos-xe-model ─► opos-xe-eu
+```
+
+#### Interface D: the GPU device (`win/abi/src/gpu.rs`; piece 2, chains 15)
+
+The rules are those of Phase 7's devices ([above](#the-interfaces)):
+always synchronous, exact lengths, reserved fields zero, CANCEL ends the
+waits of its handle. Times are in units of 100 ns. Before OPEN a handle
+answers ADAPTERS, FENCE, VALUE, SIGNAL, WAIT, EVENT, FIGURES and CANCEL;
+the others give STATUS_INVALID_DEVICE_STATE. SHOWN, RELEASE, LOOK and a high
+priority are the display's owner's: STATUS_ACCESS_DENIED for others.
+
+```rust
+pub const GPU: &str = "\\Device\\Gpu";
+pub const DEVICE_TYPE: u32 = 0x8003;
+const fn code(f: u32) -> u32 { (DEVICE_TYPE << 16) | (f << 2) | 3 }
+
+pub const MAX_ADAPTERS: usize = 4;
+pub const MAX_QUEUES: usize = 64; // of one device
+pub const MAX_POINTS: usize = 8; // fence points in one call
+pub const MAX_BUFFERS: usize = 4; // pictures of a chain
+pub const MAX_RECTS: usize = 16;
+
+pub const ADAPTERS: u32 = code(1); // out: Adapters
+pub const OPEN: u32 = code(2); // in: OpenAdapter, out: Adapter
+pub const MEMORY: u32 = code(3); // in: NewMemory, out: NewHandle (a section with resident pages)
+pub const BIND: u32 = code(4); // in: Bind
+pub const QUEUE: u32 = code(5); // in: NewQueue, out: QueueId
+pub const SUBMIT: u32 = code(6); // in: Submit
+pub const FENCE: u32 = code(7); // in: NewFence, out: NewHandle (a fence)
+pub const VALUE: u32 = code(8); // in: FencePoint, value 0; out: u64
+pub const SIGNAL: u32 = code(9); // in: FencePoint
+pub const WAIT: u32 = code(10); // in: WaitPoints, out: Waited
+pub const EVENT: u32 = code(11); // in: FenceEvent
+pub const STATE: u32 = code(12); // out: DeviceState
+pub const FIGURES: u32 = code(13); // in: AskFigures, out: Figures
+pub const CANCEL: u32 = code(14);
+pub const CHAIN: u32 = code(15); // in: NewChain, out: ChainId
+pub const PRESENT: u32 = code(16); // in: Present
+pub const SHOWN: u32 = code(17); // the display's owner. in: AskChain, out: Shown
+pub const RELEASE: u32 = code(18); // the display's owner. in: Release
+pub const LOOK: u32 = code(19); // the display's owner. in: Look, out: NewHandle (a section, read-only)
+
+pub const KIND_XE: u32 = 1;
+pub const KIND_TEST: u32 = 2; // the kernel's made-up GPU (opos.fakes)
+pub const KIND_SOFTWARE: u32 = 3; // no queues: jobs run in the program
+
+pub const ADAPTER_SCREEN: u32 = 1; // a screen hangs on it
+pub const ADAPTER_CACHED: u32 = 2; // it shares the processor's caches
+
+pub const QUEUE_GRAPHICS: u32 = 0; // graphics, compute and copies
+pub const QUEUE_COMPUTE: u32 = 1; // compute and copies
+pub const QUEUE_COPY: u32 = 2;
+
+pub const MEMORY_SCREEN: u32 = 1; // can be shown (what the screen's hardware asks)
+pub const MEMORY_CARD: u32 = 2; // kept for GPUs with memory of their own: refused
+
+pub const BIND_WRITE: u32 = 1; // the GPU may write
+pub const BIND_UNCACHED: u32 = 2; // the GPU does not keep it in its caches
+
+pub const PRESENT_NO_FLIP: u32 = 1; // never straight to the screen
+
+pub const DEVICE_WELL: u32 = 0;
+pub const DEVICE_HUNG: u32 = 1;
+pub const DEVICE_FAULT: u32 = 2;
+pub const DEVICE_GONE: u32 = 3; // the adapter was given up
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Adapter {
+    pub id: u32, // lasts while the system runs
+    pub kind: u32, // KIND_*
+    pub vendor: u32, // PCI's numbers; 0 without
+    pub device: u32,
+    pub revision: u32,
+    pub flags: u32, // ADAPTER_*
+    pub queues: [u32; 3], // engines behind each QUEUE_*
+    pub units: u32, // execution units; processors for software
+    pub memory: u64, // bytes one device may have
+    pub timer: u64, // timestamps a second; 0: none
+    pub address_bits: u32, // of GPU addresses
+    pub unproven: u32, // 1: taken for a relative of a documented chip
+    pub name: [u16; 64], // ends with 0
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Adapters { pub count: u32, pub reserved: u32, pub list: [Adapter; MAX_ADAPTERS] }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct OpenAdapter { pub id: u32, pub reserved: u32 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct NewMemory { pub size: u64, pub flags: u32, pub reserved: u32 } // whole pages, MEMORY_*
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct NewHandle { pub handle: u64, pub size: u64 } // a fence's size is 0
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Bind {
+    pub address: u64, // a GPU address; address, size and offset in whole pages
+    pub size: u64,
+    pub memory: u64, // a section made by MEMORY; 0 takes the pages away
+    pub offset: u64,
+    pub flags: u32, // BIND_*
+    pub reserved: u32,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct NewQueue { pub kind: u32, pub priority: u32 } // QUEUE_*; 0 ordinary, 1 high (the display's owner)
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct QueueId { pub queue: u32, pub reserved: u32 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct FencePoint { pub fence: u64, pub value: u64 } // fence 0: no point
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Submit {
+    pub queue: u32,
+    pub waits: u32, // used in `wait`
+    pub signals: u32, // used in `signal`
+    pub reserved: u32,
+    pub commands: u64, // a GPU address the engine starts at
+    pub length: u64, // bytes; 0: only waits and signals
+    pub wait: [FencePoint; MAX_POINTS],
+    pub signal: [FencePoint; MAX_POINTS],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct NewFence { pub value: u64 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct WaitPoints {
+    pub count: u32,
+    pub all: u32, // 1: all of them; 0: any
+    pub timeout: i64, // from now; negative: for ever
+    pub points: [FencePoint; MAX_POINTS],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Waited { pub index: u32, pub reserved: u32 } // the first reached; STATUS_TIMEOUT: none
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct FenceEvent { pub fence: u64, pub value: u64, pub event: u64 } // set once, at once if reached
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct DeviceState { pub state: u32, pub queue: u32, pub address: u64 } // DEVICE_*, of a fault
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct AskFigures { pub adapter: u32, pub reserved: u32, pub process: u64 } // 0: all processes
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Figures { pub busy: [u64; 3], pub memory: u64, pub jobs: u64, pub resets: u64 } // time by QUEUE_*
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct NewChain {
+    pub window: u64, // of the calling process
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32, // bytes, a multiple of 64
+    pub format: u32, // DXGI's numbers: 87, 88 (BGRA, BGRX), 28 (RGBA), 24, 10
+    pub buffers: u32, // 2 to MAX_BUFFERS
+    pub reserved: u32,
+    pub memory: [u64; MAX_BUFFERS], // sections made by MEMORY
+    pub offset: [u64; MAX_BUFFERS],
+    pub released: u64, // a fence, for the serials of presents that have left
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct ChainId { pub chain: u32, pub reserved: u32 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Present {
+    pub chain: u32,
+    pub buffer: u32,
+    pub interval: u32, // frames it stays at least; 0: the newest wins
+    pub flags: u32, // PRESENT_*
+    pub serial: u64, // grows with every present of the chain
+    pub ready: FencePoint, // when it is drawn
+    pub count: u32, // used in `damage`; 0: everything
+    pub reserved: u32,
+    pub damage: [[i32; 4]; MAX_RECTS],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct AskChain { pub window: u64 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Shown {
+    pub chain: u32, // 0: the window has none due
+    pub buffer: u32,
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: u32,
+    pub offset: u64,
+    pub count: u32, // damage since the serial released last; 0: everything
+    pub reserved: u32,
+    pub damage: [[i32; 4]; MAX_RECTS],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Release { pub chain: u32, pub reserved: u32, pub serial: u64 } // done with all up to it
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Look { pub chain: u32, pub buffer: u32 }
+```
+
+* The software adapter refuses BIND, QUEUE and SUBMIT with
+  STATUS_NOT_SUPPORTED; the rest works on it.
+* A signal may not lower a fence (STATUS_INVALID_PARAMETER); the same value
+  again is allowed. On a lost device, SUBMIT, BIND and QUEUE give
+  STATUS_DEVICE_REMOVED.
+* Sums are checked: an address, offset or length that wraps, passes its
+  section's end or the adapter's address bits, or is not in whole pages gives
+  STATUS_INVALID_PARAMETER; so do counts above their limits.
+* A present that becomes due raises the scene's serial as a surface's damage
+  does, so `OpWaitDesktop` wakes. `SceneWindow::reserved` becomes `chain`
+  (0: none), so SHOWN is asked only for windows that have one. The window's
+  process ending removes its chains; the sections live until the owner has
+  closed what LOOK gave it.
+* PRESENT with four pictures waiting blocks until one has gone.
+
+Three calls of win32u join the display's (`win/abi/src/lib.rs`, `mod gui`;
+numbers 0x102B to 0x102D, `user::END` moves behind them; the first is piece
+14's, the others 23's):
+
+```rust
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct PresentMemory {
+    pub memory: u64, // a section made with MEMORY_SCREEN
+    pub offset: u64,
+    pub stride: u32,
+    pub format: u32, // DXGI's 87 or 88
+    pub ready: super::gpu::FencePoint, // shown once it is reached
+    pub gone: super::gpu::FencePoint, // signalled when the screen no longer reads it
+    pub frame: u64, // the frame it was composed for
+    pub count: u32, // 0: everything
+    pub reserved: u32,
+    pub rects: [[i32; 4]; 16],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Mode { pub width: u32, pub height: u32, pub refresh_mhz: u32, pub flags: u32 } // 1: preferred, 2: current
+pub type OpPresentMemory = extern "system" fn(display: usize, present: *const PresentMemory) -> i32;
+pub type OpListModes = extern "system" fn(display: usize, modes: *mut Mode, room: u32, count: *mut u32) -> i32;
+pub type OpSetMode = extern "system" fn(display: usize, mode: *const Mode) -> i32; // any process; the owner hears of it
+```
+
+`DisplayInfo::flags` gains FLIP (8), VBLANK (16) and MODES (32), and its
+`reserved` becomes `mode_serial`, which grows with every change of the mode.
+
+#### Interface K: an engine (`kernel/src/gpu/mod.rs`; piece 2, engines by 2 and 20)
+
+```rust
+pub enum Outcome { Done, Fault { address: u64 }, Hung, Killed }
+#[derive(Clone, Copy)]
+pub struct Job { pub serial: u64, pub commands: u64, pub length: u64 }
+
+/// An adapter's driver.
+pub trait Engine: Send + Sync {
+    fn adapter(&self) -> abi::Adapter;
+    fn space(&self) -> Result<Arc<dyn Space>, NtStatus>;
+    fn queue(&self, kind: u32, priority: u32, space: Arc<dyn Space>, done: Arc<dyn Done>) -> Result<Arc<dyn Queue>, NtStatus>;
+    /// Time each kind of engine has worked, in units of 100 ns.
+    fn busy(&self) -> [u64; 3];
+    /// Starts the engine again. Jobs of queues not killed run again if they
+    /// had not begun; one that had ends as `Hung`, and its device is lost.
+    fn reset(&self) -> Result<(), NtStatus>;
+}
+/// A device's GPU addresses.
+pub trait Space: Send + Sync {
+    fn bind(&self, address: u64, frames: &[u64], flags: u32) -> Result<(), NtStatus>;
+    /// Returns once no engine can reach the pages any more, its address
+    /// caches included.
+    fn unbind(&self, address: u64, pages: u64);
+}
+pub trait Queue: Send + Sync {
+    /// Jobs it takes now.
+    fn room(&self) -> u32;
+    /// Starts a job whose waits are over. Never blocks.
+    fn submit(&self, job: Job) -> Result<(), NtStatus>;
+    /// Its jobs end as `Killed`; none is running when this returns.
+    fn kill(&self);
+}
+/// Told of each job once, in the queue's order; may be called from an interrupt.
+pub trait Done: Send + Sync { fn done(&self, serial: u64, outcome: Outcome); }
+
+pub fn add(engine: Arc<dyn Engine>) -> u32; // the adapter's id
+/// The process is going: its devices end (`finish_process` calls it, before the address space goes).
+pub fn process_ending(pid: u32);
+
+/// `kernel/src/gpu/fence.rs`, for chains (15) and the screen (14) too.
+pub struct Fence { value: u64 }
+impl Fence {
+    pub fn new(value: u64) -> Arc<Fence>;
+    pub fn value(&self) -> u64;
+    pub fn signal(&self, value: u64) -> Result<(), NtStatus>;
+    /// Calls `then` once when the value is reached: on the GPU thread, with no lock held.
+    pub fn when(self: &Arc<Self>, value: u64, then: Box<dyn FnOnce() + Send>);
+}
+/// The fence, or the section made by MEMORY with its frames, behind a handle of `process`.
+pub fn fence_of(process: &Process, handle: u64) -> Result<Arc<Fence>, NtStatus>;
+pub fn memory_of(process: &Process, handle: u64, write: bool) -> Result<(Arc<DataSection>, Arc<[u64]>), NtStatus>;
+```
+
+#### Interface S: a screen (`kernel/src/gui/screen.rs`; piece 14, Xe's by 21)
+
+```rust
+pub const FLIP: u32 = 1;
+pub const VBLANK: u32 = 2; // calls display::vblank(time) while asked to
+pub const CURSOR: u32 = 4;
+pub const MODES: u32 = 8;
+
+#[derive(Clone, Copy)]
+pub struct ScreenMode { pub width: u32, pub height: u32, pub refresh_mhz: u32 }
+/// Memory the processor draws into.
+#[derive(Clone, Copy)]
+pub struct Canvas { pub base: u64, pub stride: u32, pub format: u32, pub masks: [u32; 3] }
+/// Memory to show without a copy. Whoever flips keeps the frames alive.
+pub struct Picture<'a> { pub frames: &'a [u64], pub offset: u64, pub stride: u32, pub format: u32 }
+
+pub trait Screen: Send + Sync {
+    fn caps(&self) -> u32;
+    fn mode(&self) -> ScreenMode;
+    fn modes(&self) -> Vec<ScreenMode>; // the preferred one first
+    fn canvas(&self) -> Canvas;
+    /// Shows what was drawn on the canvas; returns once it is on the screen.
+    fn flush(&self, rects: &[[i32; 4]]) -> Result<(), NtStatus>;
+    /// Shows `picture` from the next vertical blank.
+    fn flip(&self, picture: &Picture) -> Result<(), NtStatus>;
+    /// Whether the last flip has happened.
+    fn flipped(&self) -> bool;
+    /// Back to the canvas (the console, a panic). May be called with interrupts off.
+    fn unflip(&self);
+    fn set_mode(&self, mode: ScreenMode) -> Result<(), NtStatus>;
+    fn vblank(&self, on: bool);
+    /// 64x64, premultiplied; None hides it.
+    fn cursor(&self, image: Option<&[u32; 4096]>, hot: [u32; 2]) -> Result<(), NtStatus>;
+    fn move_cursor(&self, x: i32, y: i32);
+}
+
+// kernel/src/gui/display.rs (14), called by 20, 21 and 23
+pub fn use_screen(screen: Arc<dyn Screen>); // takes the place of the one in use
+pub fn vblank(time: u64); // from an interrupt
+pub fn modes() -> Vec<ScreenMode>;
+pub fn set_mode(mode: ScreenMode) -> Result<(), NtStatus>; // then calls resize::changed
+
+// desktop/edid, opos-edid (23; `no_std`; for 14 and 21, which read the bytes). Empty until 23 is merged.
+pub fn edid_modes(edid: &[u8]) -> Vec<(u32, u32, u32)>; // width, height, refresh in mHz; the preferred one first
+```
+
+#### Shared words of the layer (`gpu/types`, `opos-gputypes`; piece 1)
+
+```rust
+/// DXGI's numbers, so that Phase 9 needs no table.
+#[repr(u16)] #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Unknown = 0,
+    Rgba32Float = 2, Rgba32Uint = 3, Rgba32Sint = 4,
+    Rgb32Float = 6, Rgb32Uint = 7, Rgb32Sint = 8,
+    Rgba16Float = 10, Rgba16Unorm = 11, Rgba16Uint = 12, Rgba16Snorm = 13, Rgba16Sint = 14,
+    Rg32Float = 16, Rg32Uint = 17, Rg32Sint = 18,
+    D32FloatS8 = 20, R32FloatX8 = 21, X32G8Uint = 22, // the last two: its depth, its stencil in a view
+    Rgb10a2Unorm = 24, Rgb10a2Uint = 25, R11g11b10Float = 26,
+    Rgba8Unorm = 28, Rgba8Srgb = 29, Rgba8Uint = 30, Rgba8Snorm = 31, Rgba8Sint = 32,
+    Rg16Float = 34, Rg16Unorm = 35, Rg16Uint = 36, Rg16Snorm = 37, Rg16Sint = 38,
+    D32Float = 40, R32Float = 41, R32Uint = 42, R32Sint = 43,
+    D24UnormS8 = 45, R24UnormX8 = 46, X24G8Uint = 47,
+    Rg8Unorm = 49, Rg8Uint = 50, Rg8Snorm = 51, Rg8Sint = 52,
+    R16Float = 54, D16Unorm = 55, R16Unorm = 56, R16Uint = 57, R16Snorm = 58, R16Sint = 59,
+    R8Unorm = 61, R8Uint = 62, R8Snorm = 63, R8Sint = 64, A8Unorm = 65,
+    Rgb9e5 = 67,
+    Bc1Unorm = 71, Bc1Srgb = 72, Bc2Unorm = 74, Bc2Srgb = 75, Bc3Unorm = 77, Bc3Srgb = 78,
+    Bc4Unorm = 80, Bc4Snorm = 81, Bc5Unorm = 83, Bc5Snorm = 84,
+    B5g6r5Unorm = 85, B5g5r5a1Unorm = 86,
+    Bgra8Unorm = 87, Bgrx8Unorm = 88, Bgra8Srgb = 91, Bgrx8Srgb = 93,
+    Bc6hUf16 = 95, Bc6hSf16 = 96, Bc7Unorm = 98, Bc7Srgb = 99,
+    Bgra4Unorm = 115,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error { Unsupported, Invalid(&'static str), NoMemory, Lost, Shader(&'static str), Os(i32) }
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dimension { D1, D2, D3, Cube }
+
+pub mod usage { // of a texture or buffer
+    pub const SAMPLED: u32 = 1;
+    pub const STORAGE: u32 = 2;
+    pub const TARGET: u32 = 4;
+    pub const DEPTH: u32 = 8;
+    pub const SCREEN: u32 = 16; // linear, as a chain or the screen wants it
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct TextureDesc {
+    pub dimension: Dimension,
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32, // 1 but for D3
+    pub layers: u32, // 6 a cube
+    pub mips: u32,
+    pub samples: u32, // 1, 2, 4 or 8
+    pub usage: u32,
+}
+/// Where a texture's parts lie in its memory.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Layout {
+    pub size: u64,
+    pub align: u64,
+    pub tiling: u32, // 0: linear; else the back end's own number
+    pub layer: u64, // bytes from one layer to the next
+    pub mips: Vec<MipPlace>,
+    pub stencil: Option<Box<Layout>>, // where stencil is a surface of its own; offsets from the texture's start
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct MipPlace { pub offset: u64, pub row: u32, pub slice: u64 } // bytes from row to row (of blocks), from depth to depth
+
+/// Memory the GPU and the program see.
+pub struct Memory { pub handle: u64, pub size: u64, pub cpu: *mut u8, pub address: u64 }
+unsafe impl Send for Memory {}
+unsafe impl Sync for Memory {}
+#[derive(Clone)]
+pub struct Buffer { pub memory: Arc<Memory>, pub offset: u64, pub size: u64 }
+#[derive(Clone)]
+pub struct Texture { pub memory: Arc<Memory>, pub offset: u64, pub desc: TextureDesc, pub layout: Arc<Layout> }
+
+pub const VIEW_BYTES: usize = 64; // one view in a view heap
+pub const SAMPLER_BYTES: usize = 16; // one sampler in a sampler heap
+pub const ROOT_WORDS: usize = 80;
+/// Kinds of memory in Xe-LP's state, numbers of the table the kernel fills.
+pub mod mocs {
+    pub const CACHED: u8 = 1;
+    pub const UNCACHED: u8 = 2;
+    pub const SCREEN: u8 = 61; // the hardware's own
+}
+
+#[derive(Clone)]
+pub enum ViewDesc {
+    Null(Dimension),
+    /// `stride` 0: typed by `format`, or raw with `Unknown`.
+    /// `counter`: a word that `Op::Counter` counts in.
+    Buffer { buffer: Buffer, stride: u32, format: Format, write: bool, counter: Option<Buffer> },
+    Texture { texture: Texture, format: Format, dimension: Dimension, mip: u32, mips: u32, layer: u32, layers: u32, plane: u8, swizzle: [u8; 4], write: bool }, // plane: 1 stencil; swizzle: 0-3 a channel, 4 zero, 5 one
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Filter { Point, Linear }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Wrap { Repeat, Mirror, Clamp, Border, MirrorOnce }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Compare { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct SamplerDesc {
+    pub min: Filter, pub mag: Filter, pub mip: Filter,
+    pub anisotropy: u32, // 1 to 16
+    pub wrap: [Wrap; 3],
+    pub bias: f32, pub min_lod: f32, pub max_lod: f32,
+    pub compare: Option<Compare>,
+    pub border: [f32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Topology { Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Element { pub slot: u32, pub format: Format, pub offset: u32, pub instances: u32, pub input: u32 } // instances 0: a vertex's; input: the shader's slot
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cull { None, Front, Back }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Raster { pub wire: bool, pub cull: Cull, pub front_ccw: bool, pub bias: i32, pub bias_clamp: f32, pub bias_slope: f32, pub clip_depth: bool }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StencilOp { Keep, Zero, Replace, IncClamp, DecClamp, Invert, IncWrap, DecWrap }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StencilFace { pub fail: StencilOp, pub depth_fail: StencilOp, pub pass: StencilOp, pub test: Compare }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Depth { pub test: Option<Compare>, pub write: bool, pub stencil: bool, pub read_mask: u8, pub write_mask: u8, pub front: StencilFace, pub back: StencilFace }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Factor { Zero, One, Src, InvSrc, SrcAlpha, InvSrcAlpha, Dst, InvDst, DstAlpha, InvDstAlpha, SrcAlphaSat, Constant, InvConstant, Src1, InvSrc1, Src1Alpha, InvSrc1Alpha }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlendOp { Add, Sub, RevSub, Min, Max }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Blend { pub src: Factor, pub dst: Factor, pub op: BlendOp, pub src_alpha: Factor, pub dst_alpha: Factor, pub op_alpha: BlendOp }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Target { pub format: Format, pub blend: Option<Blend>, pub logic: Option<u8>, pub mask: u8 } // logic: Direct3D 12's numbers; mask: red 1 ... alpha 8
+
+#[derive(Clone)]
+pub struct GraphicsDesc {
+    pub vertex: Arc<Shader>,
+    pub pixel: Option<Arc<Shader>>,
+    pub elements: Vec<Element>,
+    pub topology: Topology,
+    pub strip_cut: bool, // the highest index of its width starts a new strip
+    pub raster: Raster,
+    pub depth: Depth,
+    pub depth_format: Format, // Unknown: none
+    pub targets: Vec<Target>, // at most 8
+    pub alpha_to_coverage: bool,
+    pub samples: u32,
+    pub sample_mask: u32,
+}
+#[derive(Clone)]
+pub struct ComputeDesc { pub shader: Arc<Shader> }
+
+/// One part of a texture.
+#[derive(Clone)]
+pub struct Part { pub texture: Texture, pub mip: u32, pub layer: u32, pub plane: u8 } // plane: 0 colour or depth, 1 stencil
+#[derive(Clone)]
+pub struct Attachment { pub part: Part, pub format: Format, pub layers: u32 }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Viewport { pub x: f32, pub y: f32, pub width: f32, pub height: f32, pub near: f32, pub far: f32 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Area { pub x0: u32, pub y0: u32, pub z0: u32, pub x1: u32, pub y1: u32, pub z1: u32 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Use { Common, Target, DepthWrite, DepthRead, Sampled, Storage, CopyFrom, CopyTo, Vertex, Index, Constant, Indirect, Screen }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QueryKind { Samples, AnySample, Time, Statistics }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndirectArg { Draw, DrawIndexed, Dispatch, Root { compute: bool, first: u8, count: u8 }, Vertices { slot: u8 }, Indices } // Direct3D 12's layouts, one after another; a draw or dispatch comes last
+
+#[derive(Clone)]
+pub enum Command {
+    Pipeline(Arc<dyn Pipeline>),
+    /// GPU addresses of the view and the sampler heap.
+    Heaps { views: u64, samplers: u64 },
+    Root { compute: bool, first: u8, count: u8, words: [u32; 16] },
+    Vertices { slot: u32, address: u64, size: u32, stride: u32 },
+    Indices { address: u64, size: u32, wide: bool },
+    Viewports(Vec<Viewport>),
+    Scissors(Vec<[i32; 4]>),
+    BlendConstant([f32; 4]),
+    StencilRef(u8),
+    Targets { color: Vec<Option<Attachment>>, depth: Option<Attachment> },
+    ClearColor { target: Attachment, color: [f32; 4], areas: Vec<[i32; 4]> }, // no areas: all of it
+    ClearDepth { target: Attachment, depth: Option<f32>, stencil: Option<u8>, areas: Vec<[i32; 4]> },
+    Draw { vertices: u32, instances: u32, first: u32, first_instance: u32 },
+    DrawIndexed { indices: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
+    Dispatch { groups: [u32; 3] },
+    Indirect { layout: Arc<[IndirectArg]>, args: Buffer, stride: u32, most: u32, counter: Option<Buffer> }, // counter: how many, at most `most`
+    FillBuffer { to: Buffer, value: u32 },
+    CopyBuffer { from: Buffer, to: Buffer },
+    CopyTexture { from: Part, area: Area, to: Part, at: [u32; 3] },
+    Upload { from: Buffer, row: u32, slice: u32, to: Part, area: Area },
+    Download { from: Part, area: Area, to: Buffer, row: u32, slice: u32 },
+    Resolve { from: Part, to: Part, format: Format },
+    Barrier { buffer: Option<Buffer>, texture: Option<Texture>, before: Use, after: Use },
+    QueryBegin { kind: QueryKind, to: Buffer },
+    QueryEnd { kind: QueryKind, to: Buffer }, // u64 results; Statistics: Direct3D 11's eleven
+    Predicate { from: Option<Buffer>, equal_zero: bool }, // skips draws while the u64 is (not) zero
+    Marker(String),
+}
+
+/// What a back end made of a pipeline description.
+pub trait Pipeline: Send + Sync { fn any(&self) -> &dyn core::any::Any; }
+```
+
+#### Interface B: a back end (`gpu/types/src/backend.rs`; software 10, Xe 18, used by 4)
+
+```rust
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub name: String,
+    pub software: bool,
+    pub lanes: [u32; 2], // fewest and most a shader may see
+    pub max_texture: u32, // side
+    pub address_align: u64, // of Memory
+    pub geometry: bool, // geometry shaders and stream output
+    pub tessellation: bool,
+    pub doubles: bool,
+    pub fused: bool, // Fma is the fast one, else Mad
+    pub timer: u64, // timestamps a second
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Purpose { Data, Code, Views, Samplers } // a back end may keep heaps in a place of their own
+pub trait Backend: Send + Sync {
+    fn info(&self) -> &Info;
+    /// `usage` bits the format can have.
+    fn format(&self, format: Format) -> u32;
+    fn layout(&self, desc: &TextureDesc) -> Result<Layout, Error>;
+    /// Makes `memory` reachable and returns its GPU address.
+    fn bind(&self, memory: &Memory, purpose: Purpose, write: bool) -> Result<u64, Error>;
+    /// Called once nothing submitted uses it.
+    fn unbind(&self, memory: &Memory);
+    fn view(&self, desc: &ViewDesc, out: &mut [u8; VIEW_BYTES]) -> Result<(), Error>;
+    fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error>;
+    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error>;
+    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error>;
+    /// Called by `List::finish`, on its thread, with commands that were checked.
+    fn translate(&self, queue: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error>;
+    fn queue(&self, kind: u32) -> Result<Box<dyn BackQueue>, Error>;
+}
+/// A list as the back end runs it.
+pub trait Ready: Send + Sync { fn any(&self) -> &dyn core::any::Any; }
+pub trait BackQueue: Send + Sync {
+    /// Runs `lists` in order after `wait`, then signals. Does not block.
+    fn submit(&self, lists: &[Arc<dyn Ready>], wait: &[Point], signal: &[Point]) -> Result<(), Error>;
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Point { pub fence: u64, pub value: u64 } // a fence's handle
+
+/// The system under the layer: `\Device\Gpu` in OpOS, plain memory and
+/// threads in host tests (`opos-gpu`'s feature `host`).
+pub trait System: Send + Sync {
+    fn memory(&self, size: u64, flags: u32) -> Result<Memory, Error>; // mapped; its address is 0 until bound
+    fn import(&self, section: u64, size: u64, write: bool) -> Result<Memory, Error>; // made by MEMORY, here or in another process
+    fn free(&self, memory: &Memory);
+    fn bind(&self, memory: &Memory, address: u64, flags: u32) -> Result<(), Error>;
+    fn unbind(&self, address: u64, size: u64);
+    fn queue(&self, kind: u32) -> Result<u32, Error>;
+    fn submit(&self, queue: u32, commands: u64, length: u64, wait: &[Point], signal: &[Point]) -> Result<(), Error>;
+    fn fence(&self, value: u64) -> Result<u64, Error>;
+    fn close_fence(&self, fence: u64);
+    fn value(&self, fence: u64) -> u64;
+    fn signal(&self, point: Point) -> Result<(), Error>;
+    fn wait(&self, points: &[Point], all: bool, timeout: i64) -> Result<bool, Error>; // false: time is up
+    fn event(&self, point: Point, event: u64) -> Result<(), Error>;
+    fn state(&self) -> Option<abi::DeviceState>; // None: well
+    fn chain(&self, new: &abi::NewChain) -> Result<u32, Error>; // Unsupported on the host
+    fn present(&self, present: &abi::Present) -> Result<(), Error>;
+    fn crew(&self) -> Arc<dyn Crew>;
+}
+/// `opos_soft::backend` and `opos_xe_user::backend` have this form.
+pub type Open = fn(system: Arc<dyn System>, adapter: &abi::Adapter) -> Result<Arc<dyn Backend>, Error>;
+
+/// Threads that share a piece of work (`desktop/crew`, `opos-crew`; piece 12).
+pub trait Crew: Send + Sync {
+    fn threads(&self) -> usize;
+    /// Calls `work(i)` once for each `i` below `jobs`, on any thread, the
+    /// caller's included; returns when all are done. Not from inside `work`.
+    fn run(&self, jobs: usize, work: &(dyn Fn(usize) + Sync));
+}
+```
+
+#### Interface L: the graphics layer (`gpu/layer`, `opos-gpu`; piece 4, used by 13, 25 and Phase 9)
+
+```rust
+pub fn adapters() -> Vec<abi::Adapter>;
+
+/// One adapter opened. Everything made from it keeps it alive.
+#[derive(Clone)] pub struct Device { inner: Arc<Inner> }
+impl Device {
+    pub fn open(adapter: u32) -> Result<Device, Error>;
+    /// For host tests and for running over a given system and back end.
+    pub fn over(system: Arc<dyn System>, back: Arc<dyn Backend>) -> Device;
+    pub fn info(&self) -> &Info;
+    pub fn lost(&self) -> Option<abi::DeviceState>;
+
+    pub fn memory(&self, size: u64) -> Result<Arc<Memory>, Error>;
+    pub fn buffer(&self, size: u64) -> Result<Buffer, Error>;
+    pub fn texture(&self, desc: &TextureDesc) -> Result<Texture, Error>;
+    pub fn layout(&self, desc: &TextureDesc) -> Result<Layout, Error>;
+    pub fn place(&self, desc: &TextureDesc, memory: &Arc<Memory>, offset: u64) -> Result<Texture, Error>;
+    /// GPU memory of another process or device, by a section's handle.
+    pub fn import(&self, section: u64, size: u64, write: bool) -> Result<Arc<Memory>, Error>;
+
+    pub fn views(&self, count: u32) -> Result<ViewHeap, Error>;
+    pub fn samplers(&self, count: u32) -> Result<SamplerHeap, Error>;
+    pub fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error>;
+    pub fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error>;
+    pub fn list(&self, queue: u32, hold: Hold) -> List; // QUEUE_*
+    pub fn queue(&self, kind: u32) -> Result<Queue, Error>;
+    pub fn fence(&self, value: u64) -> Result<Fence, Error>;
+    /// A fence of another process or device, by its handle, which becomes the layer's.
+    pub fn import_fence(&self, handle: u64) -> Fence;
+    pub fn chain(&self, window: usize, width: u32, height: u32, format: Format, buffers: u32) -> Result<Chain, Error>;
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hold { Everything, Nothing }
+
+pub struct ViewHeap { inner: Arc<Memory> }
+impl ViewHeap {
+    pub fn address(&self) -> u64;
+    pub fn set(&self, index: u32, desc: &ViewDesc) -> Result<(), Error>;
+    pub fn copy(&self, index: u32, from: &ViewHeap, first: u32, count: u32);
+}
+pub struct SamplerHeap { inner: Arc<Memory> }
+impl SamplerHeap {
+    pub fn address(&self) -> u64;
+    pub fn set(&self, index: u32, desc: &SamplerDesc) -> Result<(), Error>;
+    pub fn copy(&self, index: u32, from: &SamplerHeap, first: u32, count: u32);
+}
+
+/// Records commands; the first mistake comes out of `finish`.
+pub struct List { commands: Vec<Command> }
+impl List {
+    pub fn push(&mut self, command: Command);
+    pub fn root(&mut self, compute: bool, first: u32, words: &[u32]);
+    pub fn root_address(&mut self, compute: bool, first: u32, address: u64);
+    pub fn targets(&mut self, color: &[&Texture], depth: Option<&Texture>); // mip 0, layer 0; viewport and scissor to their size
+    pub fn finish(self) -> Result<Finished, Error>;
+}
+#[derive(Clone)] pub struct Finished { ready: Arc<dyn Ready> }
+
+#[derive(Clone)] pub struct Queue { inner: Arc<Inner> }
+impl Queue {
+    pub fn submit(&self, lists: &[&Finished], wait: &[(&Fence, u64)], signal: &[(&Fence, u64)]) -> Result<(), Error>;
+    /// Until everything submitted so far is over.
+    pub fn idle(&self) -> Result<(), Error>;
+}
+#[derive(Clone)] pub struct Fence { inner: Arc<Inner> }
+impl Fence {
+    pub fn handle(&self) -> u64;
+    pub fn value(&self) -> u64;
+    pub fn signal(&self, value: u64) -> Result<(), Error>;
+    pub fn wait(&self, value: u64, timeout: i64) -> Result<bool, Error>;
+    pub fn event(&self, value: u64, event: usize) -> Result<(), Error>;
+}
+/// A window's pictures.
+pub struct Chain { inner: Arc<Inner> }
+impl Chain {
+    pub fn texture(&self, buffer: u32) -> &Texture;
+    /// Waits for a picture the screen is done with.
+    pub fn next(&mut self) -> Result<u32, Error>;
+    pub fn present(&mut self, buffer: u32, ready: (&Fence, u64), interval: u32) -> Result<(), Error>;
+}
+```
+
+#### A shader's form (`gpu/types/src/shader.rs`; piece 1, `opos-shader` passes it on)
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage { Vertex, Pixel, Compute, Hull, Domain, Geometry } // the last three: Phase 9
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Type { Bool, I32, F32, I64, F64 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct Value(pub u32); // index into Shader::values
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct Var(pub u32); // index into Shader::vars
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)] pub struct Block(pub u32); // index into Shader::blocks
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Shader {
+    pub stage: Stage,
+    pub values: Vec<Type>, // of each value
+    pub vars: Vec<Type>, // 0 when the shader starts
+    pub blocks: Vec<Vec<Inst>>, // the first is the shader's
+    pub inputs: Vec<Io>, // by slot
+    pub outputs: Vec<Io>, // by slot; a pixel shader's slots 0-7 are its targets, 8 its depth, 9 its coverage
+    pub group: [u32; 3], // threads of a compute group
+    pub shared: u32, // bytes shared by a group
+    pub scratch: u32, // bytes of each lane
+    pub early: bool, // depth and stencil are tested before a pixel shader with side effects
+    pub per_sample: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Io { pub mask: u8, pub kind: Interpolate, pub system: Option<Sys> } // mask: components used
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interpolate { Flat, Smooth, Linear, Centroid, LinearCentroid, Sample, LinearSample }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sys { Position, ClipDistance, CullDistance, PointSize, Layer, ViewportIndex }
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Inst { pub first: Value, pub count: u8, pub op: Op } // makes `count` values from `first` on
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Un { Neg, Abs, Not, Sqrt, Rsqrt, Rcp, Exp2, Log2, Sin, Cos, Fract, Floor, Ceil, Trunc, RoundEven, Saturate, CountBits, FirstLow, FirstHigh, FirstHighSigned, ReverseBits }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Bin { Add, Sub, Mul, MulLegacy, MulHigh, MulHighU, Div, DivU, RemU, Rem, Min, Max, MinU, MaxU, And, Or, Xor, Shl, Shr, ShrU }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tri { Mad, Fma, BitsU, Bits } // a*b+c, rounded twice, rounded once; Bits: value, first bit, width
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cmp { Eq, Ne, Lt, Le, LtU, LeU } // with NaN only Ne holds
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Conv { Bits, FloatToInt, FloatToUint, IntToFloat, UintToFloat, Widen, WidenU, Narrow, HalfToFloat, FloatToHalf, BoolToInt }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AtomicOp { Add, And, Or, Xor, Min, Max, MinU, MaxU, Swap, CompareSwap }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SysValue { VertexId, InstanceId, PositionX, PositionY, PositionZ, PositionW, FrontFace, SampleIndex, Coverage, PrimitiveId, GroupX, GroupY, GroupZ, LocalX, LocalY, LocalZ, LaneAlive }
+
+/// A view or sampler: `root[table] + index` in its heap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bound { pub table: u32, pub index: Value, pub varies: bool } // varies: differs between lanes
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place { View(Bound), Root(u32), Shared, Scratch } // Root: an address in root words n and n+1
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Lod { Auto, Bias(Value), Exact(Value), Gradient([Value; 3], [Value; 3]) }
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Op {
+    Const(Type, u64),
+    Unary(Un, Value), Binary(Bin, Value, Value), Ternary(Tri, Value, Value, Value),
+    Compare(Cmp, Value, Value), Select(Value, Value, Value), Convert(Conv, Type, Value),
+    Input { slot: u32, component: u32 }, // interpolated as its Io says
+    Output { slot: u32, component: u32, value: Value },
+    System(SysValue),
+    RootWord(u32),
+    Get(Var), Set(Var, Value),
+    /// `count` 32-bit values from byte `at`. A structured view takes element * stride + offset.
+    Load { from: Place, at: Value }, Store { to: Place, at: Value, values: [Value; 4], count: u8 },
+    Atomic { op: AtomicOp, on: Place, at: Value, value: Value, compare: Option<Value> }, // gives the old value
+    Sample { view: Bound, sampler: Bound, at: [Value; 4], lod: Lod, offset: [i8; 3], compare: Option<Value> }, // x, y, z, layer as the view's dimension needs; 4 values
+    Gather { view: Bound, sampler: Bound, at: [Value; 4], channel: u8, offset: [i8; 3], compare: Option<Value> },
+    Fetch { view: Bound, at: [Value; 4], lod: Value, sample: Value }, // whole texel coordinates; 4 values
+    Write { view: Bound, at: [Value; 4], values: [Value; 4] },
+    AtomicTexel { op: AtomicOp, view: Bound, at: [Value; 4], value: Value, compare: Option<Value> },
+    Counter { view: Bound, add: bool }, // one up: gives the old value; one down: gives the new
+    Size { view: Bound, lod: Value }, // width, height, depth or layers, mips
+    LodOf { view: Bound, sampler: Bound, at: [Value; 4] }, // clamped, unclamped
+    Slope { y: bool, fine: bool, value: Value },
+    Barrier { group: bool, memory: bool },
+    Discard(Value),
+    If { on: Value, then: Block, other: Option<Block> },
+    Loop(Block), Break, Continue, Return,
+}
+```
+
+#### Shaders (`gpu/shader`, `opos-shader`; piece 5, used by 6 to 11, 13, 17)
+
+```rust
+/// Writes a shader; blocks are closures. Types are checked as it goes.
+pub struct Builder { shader: Shader, open: Vec<Block> }
+impl Builder {
+    pub fn new(stage: Stage) -> Builder;
+    pub fn input(&mut self, slot: u32, component: u32, kind: Interpolate) -> Value;
+    pub fn output(&mut self, slot: u32, component: u32, system: Option<Sys>, value: Value);
+    pub fn f32(&mut self, v: f32) -> Value;
+    pub fn i32(&mut self, v: i32) -> Value;
+    pub fn var(&mut self, t: Type) -> Var;
+    pub fn op(&mut self, count: u8, op: Op) -> [Value; 4]; // the first `count` count
+    pub fn when(&mut self, on: Value, then: &mut dyn FnMut(&mut Builder), other: Option<&mut dyn FnMut(&mut Builder)>);
+    pub fn repeat(&mut self, body: &mut dyn FnMut(&mut Builder));
+    pub fn finish(self) -> Result<Shader, Error>;
+}
+pub fn check(shader: &Shader) -> Result<(), Error>;
+pub fn write(shader: &Shader) -> String;
+pub fn read(text: &str) -> Result<Shader, Error>;
+```
+
+**Running one** (`gpu/shader/src/run.rs`): how the software GPU calls the
+interpreter and the compiler's code alike. Lanes 0 to 3 are one quad (top
+left, top right, bottom left, bottom right), 4 to 7 the next.
+
+```rust
+pub const LANES: usize = 8;
+pub type Lanes = [u32; LANES]; // I32, F32 bits; Bool all ones or zero; 64-bit values take two
+
+#[repr(C)]
+pub struct Call {
+    pub live: u32, // lanes that run; pixel shaders run the others of a live quad too
+    pub helpers: u32, // of those, the ones whose writes and outputs do not count
+    pub killed: u32, // out: lanes discarded
+    pub reserved: u32,
+    pub inputs: *const Lanes, // slot * 4 + component, interpolated already
+    pub outputs: *mut Lanes, // slot * 4 + component
+    pub system: *const Lanes, // by SysValue
+    pub root: *const u32,
+    pub views: *const u8,
+    pub samplers: *const u8,
+    pub shared: *mut u8,
+    pub scratch: *mut u8, // lane by lane, Shader::scratch bytes each
+    pub help: *const Help,
+}
+/// What compiled code calls. `at`, `out` and the like have four Lanes.
+#[repr(C)]
+pub struct Help {
+    pub sample: unsafe extern "C" fn(call: *const Call, view: *const Lanes, sampler: *const Lanes, how: *const SampleHow, at: *const Lanes, lod: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes),
+    pub fetch: unsafe extern "C" fn(call: *const Call, view: *const Lanes, at: *const Lanes, lod: *const Lanes, sample: *const Lanes, live: u32, out: *mut Lanes),
+    pub write: unsafe extern "C" fn(call: *const Call, view: *const Lanes, at: *const Lanes, values: *const Lanes, live: u32),
+    pub atomic: unsafe extern "C" fn(call: *const Call, view: *const Lanes, op: u32, at: *const Lanes, value: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes),
+    pub size: unsafe extern "C" fn(call: *const Call, view: *const Lanes, lod: *const Lanes, live: u32, out: *mut Lanes),
+    pub barrier: unsafe extern "C" fn(call: *const Call),
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient)
+
+/// What the software GPU writes into a view heap: opos-texture fills it, the
+/// interpreter and compiled code read buffers through it.
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct SoftView { // what the software GPU writes into a view heap
+    pub base: u64, // of mip 0, layer 0 of the texture, or the buffer
+    pub layer: u64, // bytes from layer to layer
+    pub width: u32, pub height: u32, pub depth: u32, // of mip 0; a buffer's bytes in width
+    pub format: u16, pub dimension: u8, pub samples: u8, // dimension: 0 null, 1 buffer, 2 D1, 3 D2, 4 D3, 5 cube
+    pub first_mip: u8, pub mips: u8, pub swizzle: u16, // 3 bits a channel
+    pub first_layer: u32, pub layers: u32,
+    pub stride: u32, // of a structured buffer
+    pub write: u32,
+    pub texture_mips: u32, // the texture's own count, for its layout
+    pub counter: u64, // of a buffer; 0: none
+}
+
+/// A shader ready to run on eight lanes.
+pub trait Program: Send + Sync {
+    /// # Safety
+    /// `call`'s pointers are valid for what the shader declares.
+    unsafe fn run(&self, call: &mut Call);
+}
+pub fn interpret(shader: &Arc<Shader>) -> Arc<dyn Program>;
+```
+
+#### The software GPU's parts (pieces 7, 8 and 9, used by 10)
+
+```rust
+// gpu/jit, opos-jit
+pub fn compile(shader: &Shader) -> Result<Arc<dyn Program>, Error>; // Unsupported without AVX2 and FMA
+
+// gpu/shader-passes, opos-shader-passes (also used by 17)
+pub fn optimize(shader: &mut Shader);
+pub struct Facts { pub varies: Vec<bool>, pub last_use: Vec<u32> } // by value: differs between lanes; number of the instruction, counted in order
+pub fn facts(shader: &Shader) -> Facts;
+
+// gpu/texture, opos-texture
+// (SoftView is opos-shader's, in run.rs)
+pub fn layout(desc: &TextureDesc) -> Result<Layout, Error>; // linear: mips one after another, rows of 64 bytes
+pub fn load(format: Format, texel: &[u8]) -> [u32; 4]; // f32 bits, or integers
+pub fn store(format: Format, value: [u32; 4], texel: &mut [u8]);
+pub fn block(format: Format, block: &[u8]) -> [[u32; 4]; 16]; // BC1 to BC7
+pub fn pack_sampler(desc: &SamplerDesc, border: u32) -> [u8; SAMPLER_BYTES]; // border: index into borders()
+pub fn borders() -> &'static Borders;
+pub struct Borders { list: () }
+impl Borders { pub fn add(&self, color: [f32; 4]) -> u32; pub fn get(&self, index: u32) -> [f32; 4]; }
+pub static HELP: Help; // every function of Help but the barrier, which stops the program
+
+// gpu/raster, opos-raster
+/// A target's memory: one mip of `layers` layers.
+#[derive(Clone, Copy)]
+pub struct Plane { pub base: *mut u8, pub row: u32, pub layer: u64, pub layers: u32, pub width: u32, pub height: u32, pub samples: u32, pub format: Format }
+#[derive(Clone, Copy)]
+pub struct Stream { pub base: *const u8, pub size: u32, pub stride: u32 }
+pub struct Drawing<'a> {
+    pub state: &'a GraphicsDesc,
+    pub vertex: &'a dyn Program,
+    pub pixel: Option<&'a dyn Program>,
+    pub color: [Option<Plane>; 8],
+    pub depth: Option<Plane>,
+    pub viewports: &'a [Viewport],
+    pub scissors: &'a [[i32; 4]],
+    pub blend: [f32; 4],
+    pub stencil: u8,
+    pub streams: [Option<Stream>; 32],
+    pub indices: Option<(Stream, bool)>, // 32-bit ones?
+    pub first: u32, pub count: u32, pub base: i32, pub first_instance: u32, pub instances: u32,
+    pub root: &'a [u32; ROOT_WORDS],
+    pub views: *const u8, pub samplers: *const u8,
+    pub help: &'a Help,
+}
+#[derive(Clone, Copy, Default)]
+pub struct Counts { pub samples: u64, pub statistics: [u64; 11] }
+/// # Safety
+/// The memory named is valid and nobody else writes it.
+pub unsafe fn draw(d: &Drawing, crew: &dyn Crew) -> Counts;
+```
+
+#### Xe-LP's parts (`gpu/xe/*`; pieces 16 to 21 and 24)
+
+```rust
+// gpu/xe/isa, opos-xe-isa (16; used by 17 and 24): instructions as the manual names them
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum File { Null, Grf, Address, Accumulator, Flag, Ip }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Num { Ub, B, Uw, W, Ud, D, Uq, Q, Hf, F, Df }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Region { pub v: u8, pub w: u8, pub h: u8 } // <v;w,h>; a destination uses h alone
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Operand {
+    Reg { file: File, reg: u8, sub: u8, num: Num, region: Region, negate: bool, abs: bool }, // sub: in units of num
+    Imm { num: Num, bits: u64 },
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Depend { pub distance: u8, pub pipe: u8, pub token: Option<(u8, TokenUse)> } // Gen12 has one pipe: 0
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TokenUse { Set, WaitWrite, WaitRead }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opcode { Illegal, Sync, Mov, Sel, Movi, Not, And, Or, Xor, Shr, Shl, Asr, Ror, Rol, Cmp, Cmpn, Csel, Bfrev, Bfe, Bfi1, Bfi2, Jmpi, Brd, If, Brc, Else, Endif, While, Break, Cont, Halt, Call, Ret, Send, Sendc, Math, Add, Mul, Avg, Frc, Rndu, Rndd, Rnde, Rndz, Mac, Mach, Lzd, Fbh, Fbl, Cbit, Addc, Subb, Mad, Madm, Lrp, Nop }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Desc { Imm(u32), Address(u8) } // Address: in a0.n; the descriptor itself only in a0.0
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Message { pub unit: u8, pub descriptor: Desc, pub extended: Desc, pub end: bool, pub length: [u8; 2] } // registers of src0 and src1
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Instr {
+    pub op: Opcode,
+    pub lanes: u8, // 1 to 32
+    pub first_lane: u8,
+    pub no_mask: bool,
+    pub predicate: Option<(u8, bool, u8)>, // flag f0.0 to f1.1, inverted, how lanes combine
+    pub condition: Option<(u8, u8)>, // the test, the flag it writes
+    pub saturate: bool,
+    pub function: u8, // of Math and Sync
+    pub dst: Operand,
+    pub src: [Option<Operand>; 3],
+    pub message: Option<Message>,
+    pub jump: [i32; 2], // JIP and UIP, bytes from this instruction
+    pub depend: Depend,
+}
+pub fn encode(instr: &Instr) -> Result<[u8; 16], Error>;
+pub fn decode(bytes: &[u8; 16]) -> Result<Instr, Error>;
+pub fn show(instr: &Instr) -> String; // Intel's own notation
+pub fn forms() -> Vec<Instr>; // one of every form: each Opcode with each Num and operand kind the manual allows; the compiler makes no other
+
+// gpu/xe/compiler, opos-xe-compiler (17; used by 18)
+pub struct Key { pub stage: Stage, pub elements: Vec<Element>, pub inputs: Vec<u32>, pub targets: u8, pub samples: u32, pub dual: bool } // inputs: where a pixel shader finds each slot
+pub struct Kernel {
+    pub code: Vec<u8>, // all widths
+    pub starts: [Option<Start>; 3], // for 8, 16 and 32 lanes
+    pub scratch: u32, // bytes a thread
+    pub shared: u32,
+    pub barrier: bool,
+    pub inputs: Vec<u32>, // slots read, in the order they arrive
+    pub outputs: Vec<u32>, // slots written, in the order they leave
+    pub root: Vec<u32>, // root words pushed into registers, in order
+    pub uses: u32, // USES_*
+    pub barycentrics: u8, // 3DSTATE_WM's six bits, in its order: which sets arrive
+    pub local_ids: bool, // a compute thread gets its lanes' X, Y, Z: three registers a set of 16 lanes, 16 bits each
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Start { pub offset: u32, pub payload: u8 } // first instruction, first register after the header
+pub const USES_KILL: u32 = 1;
+pub const USES_DEPTH_OUT: u32 = 2;
+pub const USES_COVERAGE_OUT: u32 = 4;
+pub const USES_POSITION: u32 = 8;
+pub const USES_SAMPLE_RATE: u32 = 16;
+pub const USES_WRITES: u32 = 32; // side effects
+pub const USES_DEPTH_IN: u32 = 64;
+pub const USES_W_IN: u32 = 128;
+pub const USES_COVERAGE_IN: u32 = 256;
+pub const USES_VERTEX_ID: u32 = 512;
+pub const USES_INSTANCE_ID: u32 = 1024;
+pub const USES_PRIMITIVE_ID: u32 = 2048;
+pub fn compile_xe(shader: &Shader, key: &Key) -> Result<Kernel, Error>;
+
+// gpu/xe/engine, opos-xe (20; its model by 19, its planes by 21)
+pub trait Mmio: Send + Sync {
+    fn read(&self, reg: u32) -> u32;
+    fn write(&self, reg: u32, value: u32);
+}
+/// Pages of ordinary memory, and what the driver needs of its surroundings.
+pub trait Frames: Send + Sync {
+    fn take(&self) -> Option<u64>; // a zeroed page's physical address
+    fn give(&self, frame: u64);
+    fn read(&self, address: u64) -> u64; // eight bytes, aligned
+    fn write(&self, address: u64, value: u64);
+    fn flush(&self, address: u64, bytes: u64); // out of the processor's caches
+    fn now(&self) -> u64; // units of 100 ns
+}
+pub struct Xe { state: () }
+impl Xe {
+    pub fn start(mmio: Arc<dyn Mmio>, frames: Arc<dyn Frames>, table: Arc<GlobalTable>, device: u32, revision: u32) -> Result<Arc<Xe>, Error>;
+    /// From the interrupt; true: call `work` on the GPU thread.
+    pub fn interrupt(&self) -> bool;
+    /// Jobs that have ended: queue, serial, how.
+    pub fn work(&self, ended: &mut dyn FnMut(u32, u64, Result<(), XeFault>));
+    pub fn space(&self) -> Result<u32, Error>;
+    pub fn free_space(&self, space: u32);
+    pub fn bind(&self, space: u32, address: u64, frames: &[u64], flags: u32) -> Result<(), Error>;
+    pub fn unbind(&self, space: u32, address: u64, pages: u64);
+    pub fn queue(&self, space: u32, copy: bool, high: bool) -> Result<u32, Error>;
+    pub fn submit(&self, queue: u32, serial: u64, commands: u64, length: u64) -> Result<(), Error>;
+    pub fn kill(&self, queue: u32);
+    pub fn reset(&self) -> Result<(), Error>;
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum XeFault { Page(u64), Hung, Killed }
+/// The global table (20). Works without `Xe::start`, for the screen.
+pub struct GlobalTable { state: () }
+impl GlobalTable {
+    pub fn over(mmio: Arc<dyn Mmio>) -> Arc<GlobalTable>;
+    pub fn map(&self, frames: &[u64], screen: bool) -> Result<u32, Error>; // the address
+    pub fn unmap(&self, address: u32, pages: u32);
+}
+/// The planes the firmware lit (21, `display.rs`).
+pub struct Planes { state: () }
+impl Planes {
+    pub fn find(mmio: Arc<dyn Mmio>, table: Arc<GlobalTable>) -> Result<Planes, Error>;
+    pub fn mode(&self) -> (u32, u32, u32); // width, height, refresh in mHz
+    pub fn flip(&self, address: u32, stride: u32, format: u32); // DXGI's 87 or 88
+    pub fn flipped(&self) -> bool;
+    pub fn vblank(&self, on: bool);
+    /// From the interrupt, before `Xe::interrupt`; true: a vertical blank.
+    pub fn interrupt(&self) -> bool;
+    pub fn has_cursor(&self) -> bool;
+    pub fn cursor(&self, address: Option<u32>);
+    pub fn move_cursor(&self, x: i32, y: i32);
+    pub fn restore(&self); // everything as the firmware left it
+    pub fn edid(&self, now: &dyn Fn() -> u64) -> Option<Vec<u8>>;
+}
+
+// gpu/xe/model, opos-xe-model (19; `no_std`, in host tests and, with the feature `xe-model`, in the kernel): the other side of Mmio
+pub struct Model { state: () }
+impl Model {
+    /// `lit`: a firmware left a picture of this size on pipe A.
+    pub fn new(frames: Arc<dyn Frames>, device: u32, lit: Option<(u32, u32)>) -> Arc<Model>; // implements Mmio
+    /// Registers as the probe stick recorded them: a line `xe <device> <revision>`, then `<offset> <value>` a line, in hex.
+    pub fn recorded(frames: Arc<dyn Frames>, text: &str) -> Result<Arc<Model>, Error>;
+    /// Lets the engines work for `time`; the batches run are given to `seen`, decoded.
+    pub fn step(&self, time: u64, seen: &mut dyn FnMut(&[Packet]));
+    pub fn irq(&self) -> bool;
+    pub fn hang(&self, on: bool);
+}
+#[derive(Clone, PartialEq, Debug)]
+pub struct Packet { pub name: &'static str, pub address: u64, pub words: Vec<u32>, pub fields: Vec<(&'static str, u64)> } // fields: as the manual names them
+
+// gpu/xe/eu, opos-xe-eu (24; host tests only)
+/// Draws what a batch says, from its bytes alone: state, tiled surfaces, compiled shaders. Gives its targets' pixels, rows tight.
+pub fn replay(packets: &[Packet], memory: &dyn Frames, crew: &dyn Crew) -> Result<Vec<Vec<u8>>, Error>;
+/// Runs a compiled shader on one thread's registers. `send` gets the instruction, its two descriptors
+/// (read from a0 where they lie there), the registers and the lanes that run. Err also for a value read
+/// before it was waited for.
+pub fn execute(code: &[u8], start: u32, lanes: u32, registers: &mut [[u8; 32]; 128], send: &mut dyn FnMut(&Instr, [u32; 2], &mut [[u8; 32]; 128], u32)) -> Result<(), Error>; // lanes: a bit for each that starts
+```
+
+`opos-xe-user` (18) implements interface B; it shares that, the compiler's
+`Kernel` and `mocs` with the others, nothing else. `drivers/xe.rs` (20) owns
+the interrupt: it asks `Planes::interrupt` first (true:
+`display::vblank`), then `Xe::interrupt`.
+
+#### Interface R: a renderer (`desktop/compositor/src/render.rs`; piece 1, CPU by 12, GPU by 13)
+
+```rust
+pub trait Renderer {
+    fn name(&self) -> &'static str; // "cpu", "gpu"
+    /// Draws the scene's damage and shows it; returns what it covered.
+    /// Err: it cannot go on, and another renderer draws everything.
+    fn frame(&mut self, scene: &mut Scene, display: &mut Display, when: When) -> Result<Drawn, Lost>;
+    /// The newest present of this chain it no longer reads.
+    fn released(&mut self, chain: u32) -> u64;
+    /// The whole picture as it is on the screen, for screenshots and checks.
+    fn picture(&mut self, display: &Display, out: &mut Vec<u32>);
+}
+pub struct Lost;
+pub enum When { Tick, Now } // Now: between two frames, for the pointer
+pub struct Drawn { pub region: Region, pub compose: u64, pub present: u64 } // counter ticks
+/// `gpu::open(display)` where it is wanted and there, else `cpu::open(display)`; piece 1 makes both, the first giving None.
+pub fn choose(display: &Display, wish: Option<&str>) -> Box<dyn Renderer>;
+// display.rs: Display::present_memory(&mut self, p: &PresentMemory) -> i32
+// windows.rs: Windows::resize(&mut self, screen: [i32; 4])
+
+// desktop/gfx/src/scene.rs gains, for a renderer of its own:
+pub struct Frame { pub base: *const u32, pub width: u32, pub height: u32, pub stride: u32, pub format: u32, pub section: u64, pub offset: u64, pub opaque: bool, pub chain: u32, pub buffer: u32, pub serial: u64 }
+//   Content::Frame(Frame)            pixels in a chain's mapped picture (piece 15 fills it)
+//   Layer::version(&self) -> u64     changes with anything of the layer
+//   Layer::changed(&self) -> &Region what of its content changed since `Scene::seen`
+//   Scene::take_damage(&mut self) -> Region
+//   Scene::seen(&mut self)           a renderer has read every layer's changes
+//   Scene::background(&self) -> u32
+//   Scene::resize(&mut self, width: u32, height: u32)
+//   Scene::compose_with(&mut self, target: &mut Target, crew: &dyn Crew) -> Region
+```
+
+#### Test scenes (`gpu/scenes`, `opos-gpuscenes`; piece 11)
+
+Their shaders are a crate of their own (`gpu/scenes/shaders`,
+`opos-scene-shaders`: `pub fn all() -> Vec<(&'static str, Shader)>`), which
+the compilers' tests use.
+
+```rust
+pub struct Case {
+    pub name: &'static str, // also of its reference, gpu/scenes/warp/<name>.png or .raw
+    pub size: [u32; 2],
+    pub format: Format,
+    pub tolerance: Tolerance,
+    pub draw: fn(&Device, &mut List, &Texture) -> Result<Keep, Error>,
+}
+#[derive(Clone, Copy)]
+pub struct Tolerance { pub channel: u32, pub pixels: u32, pub why: &'static str } // steps of the format (floats: 1/255); pixels that may exceed it; {1, 0, ""} unless it says why
+pub type Keep = Vec<Box<dyn core::any::Any>>; // what must live until it is drawn
+pub fn cases() -> Vec<Case>;
+pub fn run(device: &Device, case: &Case) -> Result<Vec<u8>, Error>; // tight rows
+```
+
+### What tests it
+
+| Where | What |
+| --- | --- |
+| `cargo test` (no QEMU) | every crate of `gpu/`; all scenes on the software GPU against WARP's pictures; random shaders through the interpreter, the compiler and the simulator; the driver on the model |
+| step `gpu-kernel` (new: a start of its own, with `opos.fakes`) | the device's calls with the test engine: order, waits, faults, hangs, processes that die, hostile calls; modes; chains. Again with `opos.xe=model`: the same tests over Xe's driver, with its own commands for fill, copy, wait, fault and hang. A third start without AVX2 and FMA runs a few scenes |
+| step `gpu` (new) | `gpuscenes.exe` in OpOS on the software adapter, a third of the scenes (`OPOS_GPU_SCENES=all`: every one); windows with chains; the compositor's GPU renderer against the reference pictures; the harness's VNC client changing the size |
+| `cargo xtask warp` | draws every scene again with Direct3D 11 on WARP and says what differs from the stored pictures; run by hand when scenes change |
+| `cargo xtask xe-check` | every encoding against `iga64.dll`, where the host has Intel's driver, else "not compared" |
+| `cargo xtask frames` | the frame-rate tests alone: refused while the host is more than 10% busy, five runs with eight processors, the middle one judged |
+
+`gpu/scenes/windows/warp.cpp` draws the scenes on Windows, off the screen,
+with `D3D_DRIVER_TYPE_WARP`: it opens no window and never uses the PC's
+card. Its shaders are HLSL text beside each scene, built with the system's
+`d3dcompiler_47.dll`; nothing of either is in OpOS. Direct3D 11 has no view
+swizzles, partial depth clears, point sizes or 64-bit integers, and leaves
+the pattern of alpha to coverage open: scenes with those are compared with
+a small plain reference that piece 11 writes, and the list of states says
+which reference each has.
+
+**Checks that wait.** A check that needs a piece not yet merged stands in
+one table, `xtask/src/gpu/waits.rs`, with the pieces it needs; host tests
+carry `#[ignore = "waits: 10"]`. The merge of a piece marks it in the table.
+From then on the check runs, `Unsupported` is a failure, and the harness
+runs the ignored tests too. Every run lists what still waits, in the form
+`OPOS-WAITS <check>: <pieces>`; the phase ends with none.
+
+**Promises that are easy to forget**, and who tests them:
+
+| Promise | Piece |
+| --- | --- |
+| Two processes share memory and fences by handle; a device dies with its process though its handle was duplicated | 2 |
+| One program's resets shut out that program alone | 2 |
+| A program with a chain goes on without a compositor, hidden, and after the compositor crashed | 15 |
+| Every number in NewChain and Present is hostile | 15 |
+| A new chain takes the old one's place; GDI drawing stays under it; `interval`; the fifth present waits | 15 |
+| The compositor crashes after OpPresentMemory: the console comes back | 14 |
+| `opos.gpu=off`, `try` and "unproven" | 20 |
+| `--renderer`, the registry's `Renderer`, a device lost in an animation | 13 |
+| `Hold::Nothing` | 4 |
+| No AVX2: the interpreter serves | 10 |
+
+### What is measured (Phase 8)
+
+OPOS-METRIC lines without a pass mark, but for the frame rates in the
+phase's exit criteria: `gpu_submit` (a job of nothing, from the call to its
+fence), `gpu_scenes` (time a scene, natively and in OpOS), `soft_fill` and
+`soft_triangles`, `jit_compile` (time a shader, speed against the
+interpreter), `gui_*` for each renderer, `chain_latency` (from `ready` to
+the screen), `present_copy` against `present_flip`.
+
+### Out of scope, and where it goes
+
+| Left out | Where |
+| --- | --- |
+| Direct3D itself, DXBC and DXIL, geometry and tessellation, a shader cache on disk | Phase 9 |
+| Pictures of a full-screen program flipped straight to the screen | Phase 9 (Game Mode); PRESENT has what it needs |
+| Memory on graphics cards, Intel Arc | after Phase 9 |
+| Setting modes on real hardware, several screens, sound over HDMI | after the first light on a real PC |
+| Video decoding, Vulkan, OpenGL | no phase yet |
+| Other sizes than 96 DPI, colour management | the desktop's own leftovers |
+
 ## Testing
 
 `cargo xtask test` keeps the PC busy instead of waiting: the host tests
