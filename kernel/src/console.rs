@@ -1,15 +1,16 @@
-//! Text console on the linear framebuffer, or on virtio-gpu's scan-out.
+//! Text console on the screen's canvas (at first: the framebuffer).
 //!
 //! This is the boot/diagnostic console only. While a compositor owns the
 //! display (`gui::display`), the console is *suspended*: it draws nothing
 //! (the log still reaches the serial port), and when the display is given
 //! back it clears the screen and starts again at the top.
 //!
-//! On virtio-gpu the console draws into the scan-out's backing ([`attach`])
-//! and records the rows it touched; the display thread takes them
-//! ([`take_dirty`]) and has the device transfer and flush them.
+//! The display moves it from screen to screen, and to another size
+//! ([`attach`]). It records the rows it touched; where drawing alone shows
+//! nothing, the display thread takes them ([`take_dirty`]) and flushes them.
 
 use crate::font;
+use crate::gui::screen::Canvas;
 use crate::sync::SpinLock;
 use core::fmt;
 use opos_bootinfo::Framebuffer;
@@ -127,9 +128,28 @@ impl Surface {
         self.mark(y, y_end);
         for row in y..y_end {
             // SAFETY: row < height and the column range is clamped to width.
-            let line = unsafe { self.base.add(row * self.stride) };
-            for col in x..x_end {
-                unsafe { line.add(col).write(px) };
+            unsafe { core::slice::from_raw_parts_mut(self.base.add(row * self.stride + x), x_end.saturating_sub(x)) }.fill(px);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.fill_rect(0, 0, self.width, self.height, BG);
+    }
+
+    /// Copies the picture of `from`, which has the same size.
+    fn copy(&mut self, from: &Surface) {
+        let same = (from.shifts, from.bits) == (self.shifts, self.bits);
+        for y in 0..self.height {
+            if same {
+                // SAFETY: a row of each; two canvases never overlap.
+                unsafe { core::ptr::copy_nonoverlapping(from.base.add(y * from.stride), self.base.add(y * self.stride), self.width) };
+                continue;
+            }
+            for x in 0..self.width {
+                if let Some(rgb) = from.pixel(x, y) {
+                    let px = self.pack(rgb);
+                    self.write_px(x, y, px);
+                }
             }
         }
     }
@@ -183,6 +203,7 @@ pub struct Console {
 }
 
 impl Console {
+    /// Draws nothing yet: the surface is to be [`BG`].
     fn new(surface: Surface) -> Self {
         let scale = if surface.width >= 2400 {
             3
@@ -193,10 +214,13 @@ impl Console {
         };
         let cols = (surface.width.saturating_sub(2 * MARGIN) / (CELL_W * scale)).max(1);
         let rows = (surface.height.saturating_sub(2 * MARGIN) / (CELL_H * scale)).max(1);
-        let mut c = Self { surface, scale, cols, rows, col: 0, row: 0, fg: FG, suspended: false };
-        let (w, h) = (c.surface.width, c.surface.height);
-        c.surface.fill_rect(0, 0, w, h, BG);
-        c
+        Self { surface, scale, cols, rows, col: 0, row: 0, fg: FG, suspended: false }
+    }
+
+    /// Clears the screen, cursor home.
+    fn clear(&mut self) {
+        self.surface.clear();
+        (self.col, self.row) = (0, 0);
     }
 
     fn newline(&mut self) {
@@ -250,7 +274,7 @@ pub static CONSOLE: SpinLock<Option<Console>> = SpinLock::new(None);
 /// Starts the console on `fb`, which must be mapped at `virt`.
 pub fn init(fb: &Framebuffer, virt: u64) {
     // SAFETY: the loader maps the whole framebuffer at `virt`.
-    let surface = unsafe {
+    let mut surface = unsafe {
         Surface::new(
             virt as *mut u32,
             fb.width as usize,
@@ -259,34 +283,35 @@ pub fn init(fb: &Framebuffer, virt: u64) {
             [fb.red_mask, fb.green_mask, fb.blue_mask],
         )
     };
+    surface.clear();
     *CONSOLE.lock() = Some(Console::new(surface));
 }
 
-/// Moves the console onto a surface at `base` (virtio-gpu's scan-out):
-/// what it shows is copied there if the size is the same, else it starts
-/// a new screen; every row is then dirty. Starts the console if there was
-/// none.
-pub fn attach(base: u64, width: usize, height: usize, stride: usize, masks: [u32; 3]) {
-    // SAFETY: the caller's backing holds `stride * height` pixels.
-    let mut surface = unsafe { Surface::new(base as *mut u32, width, height, stride, masks) };
+/// Moves the console to `canvas`, or starts it there: what it shows goes
+/// along if the size is the same, else it starts a new screen; every row is
+/// then dirty. A suspended one draws nothing. Only the display calls this,
+/// before it uses the canvas itself.
+pub fn attach(canvas: &Canvas, width: usize, height: usize) {
+    // SAFETY: a canvas holds `stride * height` pixels.
+    let mut surface = unsafe { Surface::new(canvas.base as *mut u32, width, height, canvas.stride as usize, canvas.masks) };
+    let same = |c: &Console| (c.surface.width, c.surface.height) == (width, height);
+    // Cleared before the lock is taken: it takes a while.
+    if !CONSOLE.lock().as_ref().is_some_and(|c| c.suspended || same(c)) {
+        surface.clear();
+    }
     let mut guard = CONSOLE.lock();
     match guard.as_mut() {
-        Some(c) if c.surface.width == width && c.surface.height == height => {
-            for y in 0..height {
-                for x in 0..width {
-                    if let Some(rgb) = c.surface.pixel(x, y) {
-                        surface.put(x, y, rgb);
-                    }
-                }
+        Some(c) if same(c) => {
+            if !c.suspended {
+                surface.copy(&c.surface);
             }
-            surface.mark(0, height);
             c.surface = surface;
         }
-        _ => {
-            let mut c = Console::new(surface);
-            c.surface.mark(0, height);
-            *guard = Some(c);
-        }
+        Some(c) => *c = Console { fg: c.fg, suspended: c.suspended, ..Console::new(surface) },
+        None => *guard = Some(Console::new(surface)),
+    }
+    if let Some(c) = guard.as_mut() {
+        c.surface.mark(0, height);
     }
 }
 
@@ -296,6 +321,13 @@ pub fn take_dirty() -> Option<(usize, usize)> {
     let s = &mut g.as_mut()?.surface;
     let d = core::mem::replace(&mut s.dirty, (usize::MAX, 0));
     (d.0 < d.1).then_some(d)
+}
+
+/// Rows from [`take_dirty`] that could not be shown: they are taken again.
+pub fn mark_dirty(top: usize, bottom: usize) {
+    if let Some(c) = CONSOLE.lock().as_mut() {
+        c.surface.mark(top, bottom);
+    }
 }
 
 /// Runs `switch` (an address-space change) with the console locked, then
@@ -324,10 +356,7 @@ pub fn suspend() {
 pub fn resume() {
     if let Some(c) = CONSOLE.lock().as_mut() {
         c.suspended = false;
-        let (w, h) = (c.surface.width, c.surface.height);
-        c.surface.fill_rect(0, 0, w, h, BG);
-        c.col = 0;
-        c.row = 0;
+        c.clear();
     }
 }
 
@@ -342,10 +371,7 @@ pub fn clear() {
         if c.suspended {
             return;
         }
-        let (w, h) = (c.surface.width, c.surface.height);
-        c.surface.fill_rect(0, 0, w, h, BG);
-        c.col = 0;
-        c.row = 0;
+        c.clear();
     }
     crate::gui::display::console_written();
 }

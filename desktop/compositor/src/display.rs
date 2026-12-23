@@ -90,22 +90,47 @@ pub fn open(acquire: bool) -> Result<(usize, DisplayInfo), i32> {
     if s < 0 { Err(s) } else { Ok((h, info)) }
 }
 
+/// An all-black back buffer for a display, and a staging one if it needs it;
+/// None if its pixels are neither BGRX nor RGBX.
+fn buffers(info: &DisplayInfo) -> Option<(Vec<u32>, Option<Vec<u32>>)> {
+    let bgrx = info.format == abi::FORMAT_BGRX
+        || (info.format == abi::FORMAT_MASKS && info.red_mask == 0xFF_0000 && info.green_mask == 0xFF00 && info.blue_mask == 0xFF);
+    if !bgrx && info.format != abi::FORMAT_RGBX {
+        return None;
+    }
+    let n = info.width as usize * info.height as usize;
+    Some((vec![0u32; n], (!bgrx).then(|| vec![0u32; n])))
+}
+
 impl Display {
     /// Becomes the display's owner, with a back buffer of its size.
     pub fn acquire() -> Result<Display, i32> {
         let (handle, info) = open(true)?;
-        let bgrx = info.format == abi::FORMAT_BGRX
-            || (info.format == abi::FORMAT_MASKS && info.red_mask == 0xFF_0000 && info.green_mask == 0xFF00 && info.blue_mask == 0xFF);
-        if !bgrx && info.format != abi::FORMAT_RGBX {
+        let Some((back, staging)) = buffers(&info) else {
             sys::close(handle);
             return Err(0xC000_00BBu32 as i32); // STATUS_NOT_SUPPORTED
-        }
-        let n = info.width as usize * info.height as usize;
-        let staging = (!bgrx).then(|| vec![0u32; n]);
+        };
         if info.flags & abi::CURSOR_PLANE != 0 {
             PLANE.store(handle, Ordering::Release);
         }
-        Ok(Display { handle, info, back: vec![0u32; n], staging, frame: info.frame, frame_start: 0, renderer: RefCell::new(None) })
+        Ok(Display { handle, info, back, staging, frame: info.frame, frame_start: 0, renderer: RefCell::new(None) })
+    }
+
+    /// After the scene changed: asks for the display's data again if its mode
+    /// is another. True if so: the back buffer is new then, and everything is
+    /// to be drawn.
+    #[allow(dead_code)] // Phase 8's piece 23
+    pub fn refresh(&mut self) -> bool {
+        let mut info = DisplayInfo::default();
+        let mut n = 0u32;
+        // SAFETY: a valid out buffer of its size.
+        let s = unsafe { sys::OpQueryDisplay(self.handle, abi::INFO, (&raw mut info).cast(), size_of::<DisplayInfo>() as u32, &mut n) };
+        if s < 0 || info.mode_serial == self.info.mode_serial {
+            return false;
+        }
+        let Some((back, staging)) = buffers(&info) else { return false };
+        (self.info, self.back, self.staging) = (info, back, staging);
+        true
     }
 
     pub fn width(&self) -> u32 {

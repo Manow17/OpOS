@@ -1,5 +1,6 @@
-//! Self-tests of the display device (Phase 5): the frame clock, and the
-//! compositor process owning the display and presenting to it.
+//! Self-tests of the display device: the frame clock, and the compositor
+//! process owning the display and presenting to it (Phase 5); its screens and
+//! presents from memory (Phase 8, `screens.rs` and `processes.rs`).
 
 use super::TestResult;
 use crate::arch::cpu;
@@ -25,6 +26,12 @@ macro_rules! check {
         }
     };
 }
+
+mod processes;
+mod screens;
+
+pub use processes::TESTS as PRESENTS;
+pub use screens::TESTS as SCREENS;
 
 pub fn frame_clock_paces_waiters() -> TestResult {
     let Some(d) = display::get() else {
