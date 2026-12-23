@@ -86,10 +86,16 @@ impl Adjust {
 
     /// The program's frames that `ring` frames of the ring stand for.
     pub fn program(&self, ring: u64) -> u64 {
+        // A position read before another thread's write moved `heard` past
+        // it. The first mark may be no further than `heard` then, if that
+        // write gave the ring nothing: there is no line between the two.
+        if ring < self.heard.ring {
+            return self.heard.program;
+        }
         let mut from = self.heard;
         for to in &self.marks {
             if to.ring > ring {
-                return from.program + ring.saturating_sub(from.ring) * (to.program - from.program) / (to.ring - from.ring);
+                return from.program + (ring - from.ring) * (to.program - from.program) / (to.ring - from.ring);
             }
             from = *to;
         }
