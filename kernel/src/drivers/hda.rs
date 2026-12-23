@@ -623,7 +623,7 @@ impl Hda {
             self.regs.write(GCTL, self.regs.read::<u32>(GCTL) | GCTL_UNSOL);
         }
         let card = self.clone();
-        sched::spawn("hda", move || card.listen((jacks == Jacks::Ask).then_some(JACKS_MS)));
+        sched::spawn_with("hda", sched::SERVICE_PRIORITY, None, move || card.listen((jacks == Jacks::Ask).then_some(JACKS_MS)));
     }
 
     /// The jacks' thread, which looks at them after every report and, if
