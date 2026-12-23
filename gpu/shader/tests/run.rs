@@ -22,17 +22,18 @@ struct Bench {
     shared: Vec<u32>,
     scratch: Vec<u32>,
     killed: u32,
+    barrier: unsafe extern "C" fn(*const Call),
 }
 
 const NONE: SoftView = SoftView { base: 0, layer: 0, width: 0, height: 0, depth: 0, format: 0, dimension: 0, samples: 0, first_mip: 0, mips: 0, swizzle: 0, first_layer: 0, layers: 0, stride: 0, write: 0, texture_mips: 0, counter: 0 };
 
 impl Bench {
     fn new() -> Bench {
-        Bench { live: 0xff, helpers: 0, inputs: vec![[0; 8]; 8], outputs: [[0; 8]; 40], system: (0..17).map(|_| [0, 1, 2, 3, 4, 5, 6, 7]).collect(), root: [0; 80], views: vec![NONE; 4], shared: vec![0; 16], scratch: vec![0; 64], killed: 0 }
+        Bench { live: 0xff, helpers: 0, inputs: vec![[0; 8]; 8], outputs: [[0; 8]; 40], system: (0..17).map(|_| [0, 1, 2, 3, 4, 5, 6, 7]).collect(), root: [0; 80], views: vec![NONE; 4], shared: vec![0; 16], scratch: vec![0; 64], killed: 0, barrier: count }
     }
 
     fn run(&mut self, s: Shader) {
-        let help = Help { barrier: count, ..HELP };
+        let help = Help { barrier: self.barrier, ..HELP };
         let mut call = Call { live: self.live, helpers: self.helpers, killed: 0xdead, reserved: 0, inputs: self.inputs.as_ptr(), outputs: self.outputs.as_mut_ptr(), system: self.system.as_ptr(), root: self.root.as_ptr(), views: self.views.as_ptr().cast(), samplers: null(), shared: self.shared.as_mut_ptr().cast(), scratch: self.scratch.as_mut_ptr().cast(), help: &help };
         // SAFETY: all of it is there.
         unsafe { interpret(&Arc::new(s)).run(&mut call) };
@@ -211,4 +212,25 @@ fn moves_keep_denormals_and_nans() {
     b.inputs[0] = [1, 0x807f_ffff, 0xffa1_2345, 0x7f80_0001, 0, 0x8000_0000, 5, 6];
     b.run(text("shader vertex in 0 x flat out 0 xy flat var f32 0 { v0 f32 = input 0 x set x0 v0 v1 f32 = get x0 v2 bool = const true v3 f32 = select v2 v1 v0 v4 i32 = convert bits v3 output 0 x v4 output 0 y v3 }"));
     assert_eq!((b.outputs[0], b.outputs[1]), (b.inputs[0], b.inputs[0]));
+}
+
+/// The software GPU gives each bundle of a group a stack of 64 KiB and 4 KiB
+/// for each level of nesting; a quarter of the first is left to `Help`.
+#[test]
+fn deep_nesting_fits_the_stack_of_a_bundle() {
+    unsafe extern "C" fn here(call: *const Call) {
+        let local = 0u8;
+        // SAFETY: the test's shared memory.
+        unsafe { (*call).shared.cast::<u64>().write((&raw const local).addr() as u64) };
+    }
+    let depth = opos_shader::check::DEPTH;
+    let mut b = Bench::new();
+    b.barrier = here;
+    let open: String = (1..=depth).map(|n| format!("if v0 {n} {{\n")).collect();
+    let top = 0u8;
+    b.run(text(&format!("shader compute group 8 1 1 shared 64 0 {{ v0 bool = const true {open} barrier group memory {} }}", "} ".repeat(depth))));
+    let bottom = u64::from(b.shared[1]) << 32 | u64::from(b.shared[0]);
+    let used = (&raw const top).addr() as u64 - bottom;
+    println!("{used} bytes for {depth} levels");
+    assert!(used < 48 * 1024 + depth as u64 * 4096);
 }
