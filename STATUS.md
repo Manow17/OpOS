@@ -1701,6 +1701,10 @@ WAV file that QEMU's sound card writes; nothing was tried on real hardware.
   menus of 59 in a probe) and OpOS, which has no menu animation, does the
   same. What makes an animated menu do one or the other is only partly
   known: the time since the last menu counts.
+  It also says "not compared" when someone uses the PC's mouse or keyboard
+  while it runs, not only before (a mouse over a menu selects items); a
+  difference in an undisturbed run still fails (both tried, in all four
+  builds).
 - **Seen on the way and left:** A kernel panic ("TLB shootdown ...
   timed out") was seen once in piece 13's first full run and not in the
   two after it; its cause is unknown. kernel32 has no SetErrorMode, so a
