@@ -187,6 +187,7 @@ dependencies = [
  "opos-com",
  "opos-dllmem",
  "opos-dllrt",
+ "opos-rtl",
  "opos-winabi",
 ]
 
