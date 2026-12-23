@@ -1497,7 +1497,7 @@ pub extern "system" fn RtlExitUserProcess(status: u32) -> ! {
     // SAFETY: NULL = every thread of this process but the caller.
     unsafe { NtTerminateProcess(0, status as usize) };
     // SAFETY: no other thread is left.
-    unsafe { crate::sync::forget_waiters() };
+    unsafe { crate::sync::other_threads_ended(status) };
     heap::RtlUnlockHeap(heap);
     LdrShutdownProcess();
     loop {

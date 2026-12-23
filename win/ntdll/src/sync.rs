@@ -13,7 +13,7 @@
 //! All of these may wake spuriously; their callers loop, as the Windows
 //! documentation requires of WaitOnAddress users.
 
-use crate::nt::{NtAlertThreadByThreadId, NtWaitForAlertByThreadId};
+use crate::nt::{NtAlertThreadByThreadId, NtTerminateProcess, NtWaitForAlertByThreadId};
 use crate::teb;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -21,6 +21,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicU16
 pub const STATUS_SUCCESS: i32 = 0;
 pub const STATUS_TIMEOUT: i32 = 0x102;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+const CURRENT_PROCESS: usize = usize::MAX;
 
 // ------------------------------------------------------ WaitOnAddress ----
 
@@ -185,13 +186,19 @@ pub extern "system" fn RtlWakeAddressAll(addr: usize) {
     wake(addr, true);
 }
 
-/// Empties the table once ExitProcess has ended the other threads: they may
-/// have held a bucket's lock, and the waiters were on their stacks, which
-/// are gone.
+/// Set by [`other_threads_ended`]: [`ENDING`] and the status the process
+/// ends with.
+static EXIT: AtomicU64 = AtomicU64::new(0);
+const ENDING: u64 = 1 << 32;
+
+/// ExitProcess has ended the other threads and goes on to end the process
+/// with `status`. Empties the table: they may have held a bucket's lock, and
+/// the waiters were on their stacks, which are gone.
 ///
 /// # Safety
 /// The caller is the only thread of the process.
-pub unsafe fn forget_waiters() {
+pub unsafe fn other_threads_ended(status: u32) {
+    EXIT.store(ENDING | u64::from(status), Ordering::Release);
     for b in &TABLE {
         // SAFETY: nobody else is there to touch the list.
         unsafe { *b.head.get() = ptr::null_mut() };
@@ -199,10 +206,24 @@ pub unsafe fn forget_waiters() {
     }
 }
 
-/// Waits forever while the u32 at `a` equals `v`.
-fn wait_u32(a: &AtomicU32, v: u32) {
-    // SAFETY: both point at u32s.
-    unsafe { RtlWaitOnAddress(a.as_ptr() as usize, &raw const v as usize, 4, ptr::null()) };
+/// Waits while the `size` bytes at `lock`, a critical section's or an SRW
+/// lock's, equal those at `seen`: until its holder lets go.
+///
+/// In a process whose other threads were ended nobody will. As on Windows
+/// (measured, exitlock.c) it ends here and now, with the status it was
+/// ending with; the DLLs not detached yet never are. Every other wait goes
+/// on for ever there, and so it does here.
+///
+/// # Safety
+/// As for [`RtlWaitOnAddress`].
+unsafe fn wait_for_holder(lock: usize, seen: usize, size: usize) {
+    let exit = EXIT.load(Ordering::Acquire);
+    if exit & ENDING != 0 {
+        // SAFETY: ending our own process.
+        unsafe { NtTerminateProcess(CURRENT_PROCESS, exit as u32 as usize) };
+    }
+    // SAFETY: the caller's contract.
+    unsafe { RtlWaitOnAddress(lock, seen, size, ptr::null()) };
 }
 
 // ---------------------------------------------------- critical sections ----
@@ -224,11 +245,6 @@ impl CriticalSection {
         CriticalSection { debug_info: usize::MAX, lock_count: AtomicI32::new(-1), recursion_count: AtomicI32::new(0), owning_thread: AtomicUsize::new(0), lock_semaphore: 0, spin_count: 0 }
     }
 
-    fn word(&self) -> &AtomicU32 {
-        // SAFETY: an i32 field reinterpreted as u32 for the address wait.
-        unsafe { &*(self.lock_count.as_ptr() as *const AtomicU32) }
-    }
-
     pub fn enter(&self) {
         let me = teb::thread_id();
         if self.owning_thread.load(Ordering::Relaxed) == me {
@@ -243,10 +259,12 @@ impl CriticalSection {
             if spins == 0 {
                 // Contended: mark it so the owner wakes us, then sleep while
                 // it stays held.
-                let mut c = self.lock_count.swap(1, Ordering::Acquire);
+                let held = 1;
+                let mut c = self.lock_count.swap(held, Ordering::Acquire);
                 while c != -1 {
-                    wait_u32(self.word(), 1);
-                    c = self.lock_count.swap(1, Ordering::Acquire);
+                    // SAFETY: both point at i32s.
+                    unsafe { wait_for_holder(self.lock_count.as_ptr() as usize, &raw const held as usize, 4) };
+                    c = self.lock_count.swap(held, Ordering::Acquire);
                 }
                 break;
             }
@@ -378,7 +396,7 @@ impl SrwLock {
 
     fn wait(&self, seen: usize) {
         // SAFETY: both point at usizes.
-        unsafe { RtlWaitOnAddress(self.0.as_ptr() as usize, &raw const seen as usize, 8, ptr::null()) };
+        unsafe { wait_for_holder(self.0.as_ptr() as usize, &raw const seen as usize, 8) };
     }
     fn wake_all(&self) {
         RtlWakeAddressAll(self.0.as_ptr() as usize);
