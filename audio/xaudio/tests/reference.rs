@@ -185,7 +185,7 @@ fn anything(engine: &mut Engine, chance: &mut Chance, voices: &mut Vec<Voice>) {
         }
         4 if chance.below(4) == 0 => engine.destroy(voice).map(|_| voices.retain(|other| *other != voice)),
         5 => engine.effects(voice, effects()).map(drop),
-        6 => engine.source_rate(voice, rate),
+        6 => engine.source_rate(voice, rate, m & 1 == 0),
         7 => engine.flush(voice, &mut quiet),
         8 => engine.end_of_stream(voice),
         9..12 => {
@@ -365,6 +365,26 @@ fn a_submix_made_as_a_pass_starts_is_heard_in_it() {
         });
         assert_eq!(out, [0.5; 10], "pass {pass}");
     }
+}
+
+/// As Windows's 2.7 plays it: the new rate begins anew, on the line up from a
+/// zero, with the frame after the last one played.
+#[test]
+fn another_rate_with_a_buffer_queued() {
+    let mut engine = Engine::new();
+    engine.master(1, 2000, Vec::new()).unwrap();
+    let source = engine.source(&Format { rate: 2000, ..MONO }, 0, 2.0, None, Vec::new()).unwrap();
+    let ramp: Vec<f32> = (1..=100).map(|x| x as f32).collect();
+    engine.submit(source, buffer(&ramp, 1)).unwrap();
+    engine.set(source, Set::Start, 0).unwrap();
+    engine.start();
+    let mut out = [0.0; 20];
+    engine.run(&mut out, &mut |_, _| {});
+    assert_eq!(out[..], ramp[..20]);
+    assert_eq!(engine.source_rate(source, 1000, false), Err(Error::Invalid));
+    assert_eq!(engine.source_rate(source, 1000, true), Ok(()));
+    engine.run(&mut out, &mut |_, _| {});
+    assert_eq!(out[..5], [0.0, 10.5, 21.0, 21.5, 22.0]);
 }
 
 #[test]

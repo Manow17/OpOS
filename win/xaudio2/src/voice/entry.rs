@@ -557,12 +557,12 @@ unsafe extern "system" fn set_rate(this: Raw, rate: u32) -> i32 {
         return E_INVALID_CALL;
     }
     v.answer(v.instance().with(|engine, _| {
-        if !v.v7() && engine.state(v.id).is_some_and(|s| s.1 != 0) {
-            return Err(Error::Invalid);
+        let done = engine.source_rate(v.id, rate.clamp(abi::MIN_RATE, abi::MAX_RATE), v.v7());
+        // 2.7 tells it of a voice without pitch as well.
+        if done.is_ok() || v.v7() {
+            v.inner().source_rate = rate;
         }
-        engine.source_rate(v.id, rate.clamp(abi::MIN_RATE, abi::MAX_RATE))?;
-        v.inner().source_rate = rate;
-        Ok(())
+        done
     }))
 }
 

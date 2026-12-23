@@ -355,7 +355,7 @@ impl Player {
             "submit" => return self.submit(engine, voice, &words),
             "flush" => return Ok(engine.flush(voice, &mut |engine, event| self.happened(engine, event))?),
             "eos" => return Ok(engine.end_of_stream(voice)?),
-            "rate" => return Ok(engine.source_rate(voice, number(words[2]))?),
+            "rate" => return Ok(engine.source_rate(voice, number(words[2]), false)?),
             "matrix" => {
                 gains = floats(5);
                 Set::Matrix { to: to(words[2])?, from: number(words[3]), into: number(words[4]), gains: &gains }

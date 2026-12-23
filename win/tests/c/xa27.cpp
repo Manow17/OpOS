@@ -408,6 +408,21 @@ static void setters(void)
         v->GetVoiceDetails(&d);
         printf("  rate %u: %08lx, now %u\n", (unsigned)rates[i], (unsigned long)h, (unsigned)d.InputSampleRate);
     }
+    /* With a buffer queued too, and without pitch; in voices of their own, as
+       Windows's 2.7 crashes once one without pitch goes on after it. */
+    for (int i = 0; i < 2; i++) {
+        IXAudio2SourceVoice *other = NULL;
+        engine->CreateSourceVoice(&other, &f, i ? XAUDIO2_VOICE_NOPITCH : 0);
+        if (!other)
+            return;
+        XAUDIO2_BUFFER b = silence(480, 1);
+        other->SubmitSourceBuffer(&b);
+        HRESULT h = other->SetSourceSampleRate(22050);
+        XAUDIO2_VOICE_DETAILS d;
+        other->GetVoiceDetails(&d);
+        printf("  rate 22050, a buffer queued%s: %08lx, now %u\n", i ? ", no pitch" : "", (unsigned long)h, (unsigned)d.InputSampleRate);
+        other->DestroyVoice();
+    }
     answer("Start with a flag", v->Start(1));
     answer("Stop with a flag", v->Stop(1));
     answer("Stop playing tails", v->Stop(XAUDIO2_PLAY_TAILS));

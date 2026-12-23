@@ -260,11 +260,11 @@ impl Engine {
         Ok(old)
     }
 
-    /// A source's buffers have another rate from now on. Its queue must be
-    /// empty.
-    pub fn source_rate(&mut self, voice: Voice, rate: u32) -> Result<(), Error> {
+    /// A source's buffers have another rate from the next pass on. Its queue
+    /// must be empty, but for 2.7 (`queued`), where it is for those too.
+    pub fn source_rate(&mut self, voice: Voice, rate: u32, queued: bool) -> Result<(), Error> {
         let source = self.source_mut(voice)?;
-        if !source.pitched || !RATES.contains(&rate) || source.queue.state().1 > 0 {
+        if !source.pitched || !RATES.contains(&rate) || !queued && source.queue.state().1 > 0 {
             return Err(Error::Invalid);
         }
         source.rate = rate;
