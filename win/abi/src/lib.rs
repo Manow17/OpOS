@@ -1526,6 +1526,8 @@ pub mod sys {
     /// NtCreateTimer(out handle, access, object attributes, type (0
     /// notification, 1 synchronization)).
     pub const NT_CREATE_TIMER: u32 = 55;
+    /// Flag in NtCreateTimer's type (OpOS's own): a high-resolution timer.
+    pub const TIMER_HIGH_RESOLUTION: u32 = 0x8000_0000;
     /// NtOpenTimer(out handle, access, object attributes).
     pub const NT_OPEN_TIMER: u32 = 56;
     /// NtSetTimer(timer, due time*, APC routine or 0, APC context, resume,
