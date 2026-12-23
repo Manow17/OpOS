@@ -1,4 +1,4 @@
-# OpOS architecture (Phase 5; Phase 6 planned)
+# OpOS architecture (through Phase 6; Phase 7 planned)
 
 ## Boot flow
 
@@ -5457,6 +5457,288 @@ real network); STATUS.md gives them with the host's load.
   classic `e1000`, DHCPv6 and IPv6 temporary addresses, Windows
   installers (`.msi`, and setup programs, which need shell32, ole32 and
   comctl32 first).
+
+## Audio and game input (Phase 7)
+
+This section is the design the pieces of Phase 7 follow (their order is in
+[ROADMAP.md](ROADMAP.md#phase-7-audio-and-game-input)). It is a plan: none
+of it is built yet, and each piece marks what it built, as in the phases
+before. The interfaces A, B and C below are fixed here so that pieces on
+both sides of one can be written at the same time; a piece that must
+change one says so in this section.
+
+### Where the parts run
+
+```
+ program ── dsound.dll, winmm.dll, xaudio2_*.dll, mmdevapi + audioses
+                 │  opos-audioclient (one Rust library in each)
+                 │  interface B: a stream, its ring in shared memory
+ ───────────── kernel/src/audio/stream.rs ─────────────────────────────
+                 │  views of every ring, the clients' events
+ audiodg.exe: opos-audio (convert, resample, volumes, mix), one thread at 24
+                 │  interface A: the device's cyclic buffer, its position
+ ───────────── kernel/src/audio/, drivers/hda.rs ──────────────────────
+                 codec (opos-hda's paths) ── jack, HDMI, speakers
+
+ xinput*.dll, dinput8.dll, raw input ── interface C ── kernel/src/pads.rs
+                 ◄── usb/gamepad.rs (HID), xusb.rs, gip.rs ◄── xhci.rs
+```
+
+**The mixer is a user process**, as Windows's `audiodg.exe` is:
+
+* Windows's mix format is 32-bit float, and the kernel is built without
+  SSE (soft-float; kernel threads keep no vector state).
+* It reads memory that programs write while it reads. A mistake there ends
+  a process the kernel starts again, not the system.
+* What it needs is there: sections shared between processes, events, waits
+  with deadlines, and the example of the compositor, which owns the
+  display in the same way.
+
+**Streams are kernel objects**, not something agreed over a pipe: when a
+program dies its handles close, so the mixer learns of it at once; a
+program's identity needs no trust; and the kernel starts the mixer when
+the first stream opens (`audiodg.exe` from the initrd), with or without
+the desktop. If no mixer comes within two seconds the stream fails as if
+there were no device.
+
+**The audio DLLs do not sit on one another.** On Windows waveOut and
+DirectSound end in WASAPI. Here each links `opos-audioclient`, so they need
+neither COM nor each other and can be built side by side; no program can
+tell.
+
+### The driver
+
+From the High Definition Audio Specification 1.0a. The controller is PCI
+class 04/03: reset through GCTL, codecs found in STATESTS, verbs through
+CORB and RIRB (the immediate command registers only as a fallback), one
+output stream descriptor, a cyclic buffer listed page by page in the
+buffer descriptor list (so ordinary section pages serve, below 4 GiB when
+GCAP says the device has no 64-bit addresses), an interrupt per period,
+and MSI. The driver's interrupt handler only acknowledges, stamps the time
+and wakes the owner.
+
+What QEMU 11.1 has, tried before this plan through its qtest interface:
+
+* `intel-hda` (8086:2668) and `ich9-intel-hda` (8086:293e), four output
+  and four input streams, 64-bit addresses, one MSI capability and no
+  MSI-X.
+* Codecs `hda-output`, `hda-duplex` and `hda-micro`: one function group,
+  one converter on one pin, 16-bit samples only, 16 to 96 kHz. The
+  converter's amplifier has steps of 1 dB up to 0x4A, which is 0 dB; at
+  that setting, and with `mixer=off`, 14,400 random 48 kHz frames (and
+  13,230 at 44.1 kHz) reached the WAV file bit for bit from frame 0.
+* The position register moves in uneven lumps of milliseconds. Positions
+  given to programs are therefore interpolated between readings with the
+  TSC, and never go back.
+
+What real hardware needs beyond that, written from the specification and
+tested on graphs made by hand, since QEMU has none of it:
+
+* codecs of many widgets: `opos-hda` walks connection lists from each
+  output pin back to a converter through selectors and mixers, and sets
+  every amplifier, power state, EAPD and pin control on the way; pins are
+  chosen by their configuration defaults (speaker, headphone, line out,
+  digital);
+* jacks: unsolicited responses, and the speaker muted while headphones are
+  in;
+* 24 and 32-bit samples, which QEMU's codec refuses.
+
+Not in this phase: vendor-specific codec settings that no public document
+describes (some laptops stay silent without them), HDMI and DisplayPort
+audio (it needs the GPU driver, Phase 8), laptops whose sound goes through
+a DSP or SoundWire rather than HD Audio, USB headsets (isochronous
+transfers), more than two channels out, and recording.
+
+### The mixer and its deadlines
+
+* **Format:** 32-bit float, stereo, 48 kHz. Windows 11 on the build PC
+  answers the same from GetMixFormat, with a period of 10 ms (480 frames)
+  and a 1,056-frame buffer for an event-driven stream; programs see these
+  values here too. The one conversion to the device's integers is at the
+  end; samples beyond full scale saturate.
+* **Resampling** is per stream (`opos-audio`'s polyphase filter), only when
+  rates differ. A stream at the device's rate, at full volume and alone,
+  is passed on exactly: the tests rest on that.
+* **Latency:** the device's ring holds four periods, of which the mixer
+  keeps two filled ahead of the position: 20 ms, and up to 10 ms more in
+  the program's own ring. The target is 30 ms from a program's write to
+  the converter. IAudioClient3 reports 480 frames as its only period
+  (Windows on the build PC offers 128 to 480).
+* **A period:** woken by the device's interrupt, the mixer reads the
+  position, mixes what is due, and signals all programs' events in one
+  call. If it wakes late it mixes everything the ring now lacks, in one go.
+* **Deadlines:** its thread runs at 24, above every ordinary program
+  (which reaches 15 at most, or 16 to 23 through avrt with a bounded
+  share); everything it touches is committed and touched before it starts;
+  it allocates nothing and writes no log; the kernel paths it uses take
+  spinlocks or mutexes with priority inheritance. Its budget is a fifth of
+  a period for 32 resampled streams on the build PC's QEMU.
+* **Underruns** are heard as silence, never as old samples: the mixer
+  clears what the device has played. Each is counted with its cause. The
+  period interrupt carries a time stamp and so does the mixer's waking: an
+  interrupt that itself came late is the host's (QEMU stalled), one that
+  came on time while the mixer ran late is OpOS's fault, and only that
+  fails a test. (QEMU's instruction-counted clock, which would take the
+  host's load out altogether, was tried and stops with "Bad icount read"
+  while OpOS boots.)
+* **Idle:** ten seconds after the last stream stops, the device stops and
+  the mixer sleeps without a timer, so silence costs no processor time.
+
+### Interface A: the render device (`opos_winabi::audio`, piece 2)
+
+`\Device\Audio\Render`, opened with NtCreateFile by one process at a time
+(the mixer); OpOS's own control codes through NtDeviceIoControlFile, as
+AFD's:
+
+| Code | What it does |
+| --- | --- |
+| DEVICES | the outputs: an id that lasts, a name, its kind (speaker, headphones, line, digital, null), whether something is plugged in, rates and sample sizes; and a serial that moves when any of it changes |
+| OPEN | an output, a rate, a sample size, frames a period, periods: returns a section handle of the cyclic buffer |
+| START, STOP | |
+| WAIT | until the next period, a change of devices or a deadline: the position (64-bit frames since OPEN), the TSC it was read at, the interrupt's own time stamp, periods missed |
+| VOLUME | the output amplifier, in hundredths of a decibel |
+
+### Interface B: streams (`opos_winabi::audiostream`, piece 7)
+
+`\Device\Audio\Stream`: opening it makes one stream. Codes for a program:
+FORMAT (rate, channels, sample kind, frames of the ring, loopback, session
+id; returns a section handle), EVENT (the event to signal each period),
+START, STOP, RESET, VOLUME (per channel), INFO (the position with its
+time stamp, periods in which it had nothing to play). `\Device\Audio\Control`: sessions with
+their names, volumes and peaks, the master volume, the chosen output, and a
+wait for changes (Settings, the dock and the endpoint-volume interfaces).
+
+The section is one page of header and the ring after it. The header has
+two counters on cache lines of their own: frames written (only the program
+stores it) and frames read (only the mixer does). Both only grow; the place
+in the ring is the counter modulo its size.
+
+The mixer never trusts the page: format and size come from the kernel's
+copy, a counter that jumps back or too far counts as an empty ring, and
+samples that are not numbers become silence. Codes for the mixer alone:
+STREAMS (a wait for streams opened, changed and closed, with views of their
+rings) and SIGNAL (positions and peaks of all streams, and their events
+set, in one call a period).
+
+### Interface C: controllers (`opos_winabi::pads`, piece 5)
+
+`\Device\Pads`: LIST (slots, USB ids, names, kinds, and a serial that moves
+when one comes or goes), STATE (a slot's packet number, buttons, triggers
+and sticks in XInput's units), REPORT (its last raw report and its parsed
+descriptor, for DirectInput and HidP_*), RUMBLE (two motors), WAIT (until a
+serial or a packet number moves). Drivers fill the table from the xHCI
+interrupt handler, as they do the raw input queue. Reading a state is one
+system call. Slots 0 to 3 are XInput's; more controllers reach DirectInput
+and raw input only.
+
+HID pads differ in which button is which. The report descriptor says where
+the values are, a small table by USB id says which one is "A", and an
+unknown pad gets the order most of them use. Xbox pads are not HID
+devices: Xbox 360 pads speak the protocol of MS-XUSBI and later ones that
+of MS-GIPUSB, both Microsoft Open Specifications.
+
+### Which part of each API, and why
+
+2,801 programs and DLLs installed on the build PC, taken at random, were
+searched for the names of the APIs (totals only): `ole32` is named by 284 and
+CoCreateInstance by 150; `winmm` by 94, mostly for timeGetTime and
+timeBeginPeriod (37 and 38), waveOutOpen and PlaySoundW by 4 each;
+XAudio2, DirectSound, XInput, DirectInput and `hid` by about 5 to 11
+each. So COM and winmm's timers matter to ordinary programs, and
+the rest to games.
+
+| DLL | Built | Left out |
+| --- | --- | --- |
+| `ole32` | apartments, in-process classes, memory, GUIDs, PROPVARIANT, memory streams | proxies between apartments and processes, DCOM, class servers in `.exe`s, structured storage, OLE clipboard and drag and drop; `oleaut32` |
+| `mmdevapi`, `audioses` | shared mode, events or polling, conversion, clocks, sessions, volumes, meter, loopback | exclusive mode (refused as when Windows's setting forbids it), microphones, spatial audio, offload |
+| `winmm` | timers, waveOut, PlaySound, mmio, joysticks | recording, MIDI, mixers and CD audio (none present), MCI (its strings fail) |
+| `dsound` | software buffers, 3D, notifications | hardware buffers (Windows has had none since Vista), effects, recording |
+| `xaudio2_9`, `_8`, `_7` | the whole voice graph, X3DAudio, volume meter, reverb, ADPCM | xWMA; the reverb's sound is OpOS's own |
+| `xinput1_4`, `1_3`, `9_1_0` | everything a gamepad has | headset audio, wireless adapters, `xinput1_1` and `1_2` |
+| `dinput8` | keyboard, mouse, controllers, simple force feedback | `dinput.dll` (versions before 8), action mapping's screens |
+| `hid` | HidP_* on raw input's data | opening devices by path (`setupapi`) |
+
+Windows.Gaming.Input and GameInput wait: programs that use them fall back
+to XInput.
+
+New system DLLs' base addresses (`opos_winabi::dll`), reserved here:
+
+| DLL | Base | DLL | Base |
+| --- | --- | --- | --- |
+| `avrt` | `0x7FFB_3000_0000` | `xaudio2_7` | `0x7FFB_B000_0000` |
+| `ole32` | `0x7FFB_4000_0000` | `x3daudio1_7` | `0x7FFB_C000_0000` |
+| `winmm` | `0x7FFB_5000_0000` | `xinput1_4` | `0x7FFB_D000_0000` |
+| `mmdevapi` | `0x7FFB_6000_0000` | `xinput1_3` | `0x7FFB_E000_0000` |
+| `audioses` | `0x7FFB_7000_0000` | `xinput9_1_0` | `0x7FFB_F000_0000` |
+| `dsound` | `0x7FFB_8000_0000` | `dinput8` | `0x7FFC_0000_0000` |
+| `xaudio2_9` | `0x7FFB_9000_0000` | `hid` | `0x7FFC_1000_0000` |
+| `xaudio2_8` | `0x7FFB_A000_0000` | | |
+
+### Testing sound and controllers
+
+**In QEMU.** A run that wants sound gets `-audiodev wav` and an HD Audio
+controller with `hda-output`; no run uses the host's speakers (`cargo
+xtask run --sound` is the one exception, for a person). The harness must
+end such a run with QMP's `quit`: killed, QEMU leaves the WAV's lengths at
+0 and loses up to its last 4 KiB (seen in the trial). The checks, in order
+of strength:
+
+1. *Exact.* The test plays seeded random 16-bit samples; the harness makes
+   the same ones, finds them in the file and compares every one. Where a
+   run differs, the seed says which frames are missing or repeated, and
+   the gaps must match the glitches OpOS counted and their lengths.
+2. *Computed.* For volumes and mixes the harness runs `opos-audio` on the
+   host and compares its output, exactly.
+3. *Measured.* For resampled sound, the resampler's own bounds on tones:
+   frequency, level and noise by a Fourier transform; the system sounds are
+   recognised by correlation.
+
+QEMU's sound card runs on the machine's clock, so a stalled host makes
+gaps; those are the host's and reported as such, and an exact test then
+plays again, three times at most. Two suites side by side make that more
+likely, not wrong.
+
+**Against Windows, silently.** Programs that run on the host follow these
+rules (the harness refuses a program whose source calls what they
+forbid): buffers hold zeros (or carry AUDCLNT_BUFFERFLAGS_SILENT); no volume, mute
+or default device is ever set; WASAPI streams take
+AUDCLNT_STREAMFLAGS_NOPERSIST; never exclusive mode (it would silence
+whatever is playing) nor the communications role (it turns other programs down);
+never MessageBeep, Beep or a system sound. What is compared is what silence
+shows: formats, sizes, errors, the order of calls, events and callbacks,
+positions within a stated tolerance. A program that needs sound in the
+stream runs in OpOS only.
+
+XAudio2 is the exception where samples can be compared too: an effect on
+a submix voice notes what reaches it and passes on zeros, and the
+mastering voice's volume is 2^-20 besides. Tried on Windows 11: of 9,568
+samples at 48 kHz none differed from the input, in mono and stereo;
+4,800 frames at 44.1 kHz came out as 5,223.
+
+A host without an output device makes the comparisons NOT-COMPARED, as an
+idle desktop does for `insend`.
+
+**Controllers.** QEMU has no gamepad, and the host may get no driver, so
+the harness plays one over `-device usb-redir` and a local socket, written
+from the protocol's public description. In the trial OpOS enumerated such
+a pad and opened the interrupt pipe of such a mouse. It needs the
+capabilities for packet sizes, 64-bit ids and 32-bit bulk lengths, or
+QEMU refuses it on xHCI. Reports are sent when the test asks
+(`OPOS-INJECT pad0:...`), and rumble comes back to the harness, which says
+what it got.
+
+### What is measured (Phase 7)
+
+| Metric | What |
+| --- | --- |
+| `wake_latency` | from an event to a thread at 24 running, idle and with hogs on every processor (µs) (piece 1) |
+| `hda` | interrupts a second and how late they come (piece 2) |
+| `audio_mix` | time a period for 1, 8 and 32 streams, with and without resampling (piece 7) |
+| `audio_latency` | from a program's write to the converter's position (ms) (piece 7), and per API from the pieces 11 to 14 |
+| `audio_glitches` | periods missed, the host's and OpOS's own apart, over the run (piece 7) |
+| `pad_latency` | a report's arrival to the waiting program (µs) (piece 5) |
+| `xinput_poll` | one XInputGetState (ns), on OpOS and on Windows (piece 8) |
+| `mm_timer` | the intervals of a 1 ms timeSetEvent timer (piece 12) |
 
 ## Testing
 
