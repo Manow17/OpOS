@@ -143,11 +143,14 @@ int main(void)
     printf("ToAscii @: %d %04x\n", n, a2[0]);
     /* MapVirtualKey. */
     UINT vks[] = {'A', '1', VK_SHIFT, VK_LSHIFT, VK_RSHIFT, VK_CONTROL, VK_RCONTROL, VK_MENU, VK_RMENU, VK_RETURN, VK_LEFT, VK_DELETE, VK_NUMPAD0,
-                  VK_OEM_1, VK_OEM_PLUS, VK_SPACE, VK_F12, VK_PAUSE, VK_DIVIDE, VK_SNAPSHOT, VK_LWIN, VK_APPS, VK_NUMLOCK, VK_CAPITAL, VK_ESCAPE, 0};
+                  VK_OEM_1, VK_OEM_PLUS, VK_SPACE, VK_F12, VK_PAUSE, VK_DIVIDE, VK_SNAPSHOT, VK_LWIN, VK_APPS, VK_NUMLOCK, VK_CAPITAL, VK_ESCAPE,
+                  /* Media keys. */
+                  0xAC, 0xAD, 0xAE, 0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0xB7, 0};
     for (int i = 0; vks[i]; i++)
         printf("vk %02x: sc %02x  sc-ex %04x  char %08x\n", vks[i], MapVirtualKeyW(vks[i], MAPVK_VK_TO_VSC), MapVirtualKeyW(vks[i], MAPVK_VK_TO_VSC_EX),
                MapVirtualKeyW(vks[i], MAPVK_VK_TO_CHAR));
-    UINT scs[] = {0x1E, 0x02, 0x2A, 0x36, 0x1D, 0x38, 0x1C, 0x4B, 0x53, 0x52, 0x47, 0x3B, 0x57, 0x45, 0x46, 0x37, 0x35, 0x5B, 0x5D, 0x56, 0x29, 0xE01D, 0xE038, 0xE04B, 0xE01C, 0xE035, 0};
+    UINT scs[] = {0x1E, 0x02, 0x2A, 0x36, 0x1D, 0x38, 0x1C, 0x4B, 0x53, 0x52, 0x47, 0x3B, 0x57, 0x45, 0x46, 0x37, 0x35, 0x5B, 0x5D, 0x56, 0x29, 0xE01D, 0xE038, 0xE04B, 0xE01C, 0xE035,
+                  0xE010, 0xE019, 0xE020, 0xE021, 0xE022, 0xE024, 0xE02E, 0xE030, 0xE032, 0};
     for (int i = 0; scs[i]; i++)
         printf("sc %04x: vk %02x  vk-ex %02x\n", scs[i], MapVirtualKeyW(scs[i], MAPVK_VSC_TO_VK), MapVirtualKeyW(scs[i], MAPVK_VSC_TO_VK_EX));
     const char *chars = "aA1!@ \t\r\n;:'\"`~[{]}\\|,<.>/?-_=+\x7f\x01\x1b";

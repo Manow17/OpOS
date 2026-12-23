@@ -11,7 +11,8 @@
    where it left it and over one of its windows. Otherwise it stops making
    input and tells the harness not to compare the run. Keys are only
    letters, digits and arrows, each pressed and released in one SendInput
-   call; the cursor goes back where it was.
+   call; a mouse button still held when a test stops is released at once;
+   the cursor goes back where it was.
 
    Windows sends a mouse move without motion when a window changes under
    the cursor (OpOS does not yet): such moves, and the hit test and
@@ -24,11 +25,26 @@ static int W, H;
 static POINT saved, expect;
 static int stopped;
 
+/* The MOUSEEVENTF_*UP of the buttons the test holds down. */
+static volatile LONG held;
+
+/* Lets go of them, whatever has the foreground now: the host must not be
+   left with a button down. */
+static void release(void)
+{
+    INPUT in = {0};
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = InterlockedExchange(&held, 0);
+    if (in.mi.dwFlags)
+        SendInput(1, &in, sizeof in);
+}
+
 static void stop(const char *why)
 {
     if (!stopped)
         fprintf(stderr, "OPOS-CTEST-NOT-COMPARED: %s\n", why);
     stopped = 1;
+    release();
 }
 
 /* Whether input may be made: the test holds the foreground and the cursor
@@ -78,6 +94,9 @@ static void mouse(DWORD flags, int x, int y, int data)
     in.mi.dwFlags = flags;
     if (SendInput(1, &in, sizeof in) != 1)
         printf("SendInput failed: %lu\n", GetLastError());
+    /* (Each button's UP is the bit after its DOWN.) */
+    LONG down = flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN);
+    held = (held | down << 1) & ~(LONG)(flags & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEUP));
     if (flags & MOUSEEVENTF_ABSOLUTE) {
         expect.x = x;
         expect.y = y;
@@ -185,19 +204,12 @@ static DWORD WINAPI dragger(void *p)
     (void)p;
     Sleep(100);
     mouse(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
-    int down = !stopped;
     Sleep(150);
     move_to(expect.x + drag_dx / 2, expect.y + drag_dy / 2);
     Sleep(150);
     move_to(expect.x + drag_dx - drag_dx / 2, expect.y + drag_dy - drag_dy / 2);
     Sleep(150);
-    if (down) {
-        /* The button goes up whatever happened since it went down. */
-        INPUT in = {0};
-        in.type = INPUT_MOUSE;
-        in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-        SendInput(1, &in, sizeof in);
-    }
+    release();
     return 0;
 }
 
@@ -293,6 +305,7 @@ static int setup(void)
 static void finish(void)
 {
     wl_on = 0;
+    release();
     SetCursorPos(saved.x, saved.y);
     DestroyWindow(a);
     DestroyWindow(b);
