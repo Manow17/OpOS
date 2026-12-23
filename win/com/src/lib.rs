@@ -29,7 +29,7 @@ extern crate std;
 mod classes;
 mod factory;
 mod guid;
-mod hresult;
+pub mod hresult;
 mod memory;
 mod object;
 #[cfg(test)]
@@ -39,5 +39,5 @@ pub use classes::CLASSES;
 pub use factory::{Create, FactoryTable, IID_ICLASSFACTORY, get_class_object};
 pub use guid::{Guid, guid};
 pub use hresult::*;
-pub use memory::{alloc, free};
+pub use memory::{alloc, free, process_heap};
 pub use object::{Face, Head, IID_IUNKNOWN, Kind, UNKNOWN, Unknown, add_ref, query, release};

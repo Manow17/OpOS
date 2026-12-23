@@ -11,7 +11,8 @@ unsafe extern "system" {
     fn RtlFreeHeap(heap: usize, flags: u32, p: *mut c_void) -> u8;
 }
 
-fn process_heap() -> usize {
+/// The process heap, where all of it is.
+pub fn process_heap() -> usize {
     let teb: *const u8;
     // SAFETY: GS points at the TEB in user mode; the PEB pointer and the
     // process heap are fields there.
