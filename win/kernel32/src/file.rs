@@ -152,10 +152,6 @@ pub fn open(path: &[u16], access: u32, share: u32, disposition: u32, options: u3
 pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const SecurityAttributes, creation: u32, flags: u32, template: usize) -> usize {
     let _ = template;
     let name = wide_z(name);
-    if name.is_empty() {
-        SetLastError(ERROR_PATH_NOT_FOUND);
-        return INVALID_HANDLE_VALUE;
-    }
     // Win32 dispositions to NT ones.
     let disposition = match creation {
         1 => 2, // CREATE_NEW -> FILE_CREATE
@@ -1227,7 +1223,12 @@ fn find_first(spec: &[u16]) -> Result<(Box<Search>, (u32, [u64; 3], u64, Vec<u16
         Ok((h, _)) => h,
         Err(-1) => return Err(()),
         Err(s) => {
-            fail(s);
+            // A folder that is missing, or a file, is not a missing file.
+            SetLastError(match crate::error::from_status(s) {
+                ERROR_FILE_NOT_FOUND => ERROR_PATH_NOT_FOUND,
+                ERROR_INVALID_NAME if trailing_error(&dir, 3) == Some(ERROR_DIRECTORY) => ERROR_DIRECTORY,
+                e => e,
+            });
             return Err(());
         }
     };

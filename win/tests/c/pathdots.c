@@ -135,6 +135,34 @@ static void create(const char *name)
         CloseHandle(f);
 }
 
+/* Opens nothing: a wrong way to create is told before a wrong name. */
+static void open_as(const char *name, DWORD creation)
+{
+    char what[32];
+    HANDLE f;
+    sprintf(what, "open, creation %lu", creation);
+    SAY(what, name, (f = CreateFileA(name, GENERIC_READ, 0, NULL, creation, 0, NULL)) != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE)
+        CloseHandle(f);
+}
+
+/* This program with `dir` as its current directory: never run, only made. */
+static void start(const char *what, const char *program, DWORD flags, const char *dir)
+{
+    char me[MAX_PATH];
+    STARTUPINFOA si = {sizeof si};
+    PROCESS_INFORMATION pi;
+    BOOL started;
+    GetModuleFileNameA(NULL, me, MAX_PATH);
+    SAY(what, dir ? dir : "(NULL)", started = CreateProcessA(program ? program : me, NULL, NULL, NULL, FALSE, flags | CREATE_SUSPENDED, NULL, dir, &si, &pi));
+    if (started) {
+        TerminateProcess(pi.hProcess, 0);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
 /* Everything that takes a name, given a blank one. */
 static void taken(const char *name)
 {
@@ -149,6 +177,12 @@ static void taken(const char *name)
     SAY("copy to", name, CopyFileA("plain", name, FALSE));
     SAY("copy from", name, CopyFileA(name, "other", FALSE));
     find(name);
+    open_as(name, OPEN_EXISTING);
+    open_as(name, 0);
+    open_as(name, 99);
+    start("start in", NULL, 0, name);
+    start("start no program in", "nowhere.exe", 0, name);
+    start("start with wrong flags in", NULL, CREATE_NEW_CONSOLE | DETACHED_PROCESS, name);
 }
 
 static void files(void)
@@ -168,6 +202,17 @@ static void files(void)
     attributes("...");
     attributes("a\\.. ");
     find("a.\\b");
+    find("a..\\b");
+    find("nowhere\\b");
+    find("nowhere\\*");
+    find("nowhere\\x\\b");
+    find("a\\nothing");
+    find("a\\b\\c");
+    start("start in", NULL, 0, NULL);
+    start("start in", NULL, 0, "a.");
+    start("start in", NULL, 0, ". ");
+    start("start in", NULL, 0, "nowhere");
+    start("start in", NULL, 0, "a\\b");
     SAY("delete", "a.\\b", DeleteFileA("a.\\b"));
     SAY("remove folder", "a.", RemoveDirectoryA("a."));
     printf("== blank names\n");
