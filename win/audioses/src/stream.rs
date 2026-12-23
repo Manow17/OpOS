@@ -178,14 +178,18 @@ impl Inner {
         if let Side::Capture(p) = &self.side {
             p.starts(&self.stream);
         }
+        // Set before: what the mixer takes while START returns is not heard
+        // yet, and `position` on another thread must not say that it is. It
+        // does not take `run`, as the first START waits for the mixer.
+        self.running.store(true, Ordering::Release);
         if let Err(e) = self.stream.start() {
+            self.running.store(false, Ordering::Release);
             return hresult(e);
         }
         if let Some(e) = &run.event {
             ticker::leave(e);
         }
         let _ = self.started.compare_exchange(0, os::now().max(1), Ordering::AcqRel, Ordering::Acquire);
-        self.running.store(true, Ordering::Release);
         drop(run);
         session::changed();
         S_OK
