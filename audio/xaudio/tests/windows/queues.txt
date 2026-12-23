@@ -1,0 +1,805 @@
+scene refused_buffers
+x -1 lock t 1 1 1000 10
+r 6 88960001
+r 7 88960001
+r 8 88960001
+r 9 88960001
+s -1 a 0 0 0
+s -1 b 0 0 0
+s -1 a 2 1 0
+s -1 b 2 1 0
+end
+scene refused_play_regions
+x -1 lock t 1 1 1000 10
+r 5 88960001
+r 6 88960001
+r 7 88960001
+r 8 88960001
+s -1 a 0 0 0
+s -1 a 2 2 0
+end
+scene refused_loops
+x -1 lock t 1 1 1000 10
+r 5 88960001
+r 6 88960001
+r 7 88960001
+r 8 88960001
+r 9 88960001
+r 10 88960001
+s -1 a 0 0 0
+s -1 a 2 2 0
+end
+scene refused_loops_of_a_play_region
+x -1 lock t 1 1 1000 10
+r 5 88960001
+r 6 88960001
+r 7 88960001
+r 8 88960001
+s -1 a 0 0 0
+s -1 a 2 3 0
+end
+scene several_in_a_pass
+x -1 lock t 1 1 1000 10
+e 0 pass+
+s 0 a 1 4 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+s 1 a 1 4 10
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 buffer+ a 2
+e 1 buffer- a 2
+e 1 buffer+ a 3
+e 1 buffer- a 3
+e 1 buffer+ a 4
+e 1 voice- a 0
+t 1 t 10 39a00000 39b00000 39c00000 39d00000 39e00000 0 3b480000 3bc80000 3d7a0000 0
+e 1 pass-
+e 2 pass+
+s 2 a 4 1 20
+e 2 voice+ a 0
+e 2 buffer- a 4
+e 2 voice- a 0
+t 2 t 10 3c160000 3c960000 3ce10000 3d160000 3d3b8000 3d610000 3d834000 3d960000 3da8c000 3dbb8000
+e 2 pass-
+e 3 pass+
+s 3 a 0 0 30
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene ends_with_the_pass
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 buffer- a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+s 1 a 2 1 10
+e 1 voice+ a 0
+e 1 buffer+ a 2
+e 1 buffer- a 2
+e 1 stream- a 0
+e 1 voice- a 0
+t 1 t 10 0 3b480000 3bc80000 3c160000 3c480000 3c7a0000 3c960000 3caf0000 3cc80000 3ce10000
+e 1 pass-
+e 2 pass+
+s 2 a 0 0 0
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 10
+e 3 buffer+ a 3
+e 3 buffer- a 3
+e 3 voice- a 0
+t 3 t 10 0 3bc80000 3c480000 3c960000 3cc80000 0*5
+e 3 pass-
+end
+scene end_of_stream_in_the_middle
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+s 1 a 2 1 10
+e 1 stream- a 0
+s 1 a 2 1 10
+e 1 buffer+ a 2
+s 1 a 2 1 10
+e 1 voice- a 0
+s 1 a 2 1 5
+t 1 t 10 39a00000 39b00000 39c00000 39d00000 39e00000 0 3b480000 3bc80000 3c160000 3c480000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 12
+e 2 buffer- a 2
+e 2 voice- a 0
+t 2 t 10 3c7a0000 3c960000 3caf0000 3cc80000 0*6
+e 2 pass-
+e 3 pass+
+s 3 a 0 0 9
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene end_of_stream_marks_the_last
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 buffer- a 1
+e 0 buffer+ a 2
+e 0 buffer- a 2
+e 0 stream- a 0
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 0 3b480000 3bc80000 3c160000 3c480000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer+ a 3
+e 1 voice- a 0
+t 1 t 10 0 3bc80000 3c480000 3c960000 3cc80000 3cfa0000 3d160000 3d2f0000 3d480000 3d610000
+e 1 pass-
+e 2 pass+
+s 2 a 3 2 10
+e 2 voice+ a 4
+e 2 buffer- a 3
+e 2 buffer+ a 4
+e 2 buffer- a 4
+e 2 stream- a 0
+e 2 voice- a 0
+t 2 t 10 3d7a0000 3d898000 3d960000 3da28000 3daf0000 0 3c160000 3c960000 0*2
+e 2 pass-
+e 3 pass+
+s 3 a 0 0 0
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene end_of_stream_in_buffer-_waits
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 10
+e 0 buffer+ a 1
+e 0 buffer- a 1
+e 0 buffer+ a 2
+e 0 buffer- a 2
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 0 3b480000 3bc80000 0*2
+e 0 pass-
+e 1 pass+
+s 1 a 0 0 8
+e 1 voice+ a 20
+e 1 voice- a 0
+t 1 t 10 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+end
+scene loop_turns
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 loop a 1
+s 0 a 1 2 0
+e 0 loop a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 38800000 38c00000 39000000 38800000 38c00000
+e 0 pass-
+e 1 pass+
+s 1 a 1 2 10
+e 1 voice+ a 6
+e 1 buffer- a 1
+s 1 a 2 1 10
+e 1 buffer+ a 2
+e 1 buffer- a 2
+e 1 voice- a 0
+t 1 t 10 39000000 39200000 39400000 39600000 0 3b480000 3bc80000 0*3
+e 1 pass-
+e 2 pass+
+s 2 a 0 0 17
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene loop_of_one_frame
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 loop a 1
+e 0 loop a 1
+e 0 loop a 1
+e 0 loop a 1
+e 0 loop a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000*6 38c00000 39000000
+e 0 pass-
+e 1 pass+
+s 1 a 1 1 10
+e 1 voice+ a 14
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 39200000 39400000 39600000 0*7
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+end
+scene loop_ends_with_the_pass
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 loop a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 loop a 1
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 39200000 39400000 39600000 39800000 39900000 39200000 39400000 39600000 39800000 39900000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+end
+scene loop_of_length_0
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 loop a 1
+e 0 voice- a 0
+t 0 t 10 39200000 39400000 39600000 39800000 39900000 39a00000 39000000 39200000 39400000 39600000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 loop a 1
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 39800000 39900000 39a00000 39000000 39200000 39400000 39600000 39800000 39900000 39a00000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+end
+scene loop_left
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 loop a 1
+e 0 loop a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 38800000 38c00000 39000000 38800000 38c00000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 loop a 1
+e 1 loop a 1
+e 1 loop a 1
+e 1 loop a 1
+e 1 voice- a 0
+t 1 t 10 39000000 38800000 38c00000 39000000 38800000 38c00000 39000000 38800000 38c00000 39000000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 2
+e 2 buffer- a 1
+e 2 buffer+ a 2
+e 2 buffer- a 2
+e 2 voice- a 0
+t 2 t 10 38800000 38c00000 39000000 39200000 39400000 39600000 0 3b480000 3bc80000 0
+e 2 pass-
+e 3 pass+
+s 3 a 0 0 29
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene loop_left_in_its_callback
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 loop a 1
+e 0 buffer- a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000*2 38c00000 39000000 39200000 39400000 39600000 0
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 20
+e 1 voice- a 0
+t 1 t 10 silent
+e 1 pass-
+end
+scene loop_not_left
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 loop a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 38800000 38c00000 39000000 39200000 39400000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 buffer+ a 2
+e 1 loop a 2
+e 1 loop a 2
+e 1 voice- a 0
+t 1 t 10 39600000 0 3b480000 3bc80000 3c160000 3c480000 3bc80000 3c160000 3c480000 3bc80000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 8
+e 2 buffer- a 2
+e 2 voice- a 0
+t 2 t 10 3c160000 3c480000 3c7a0000 3c960000 3caf0000 3cc80000 0*4
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene flush_started
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+s 1 a 1 3 10
+e 1 buffer- a 2
+s 1 a 1 2 10
+e 1 buffer- a 3
+s 1 a 1 1 10
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 39a00000 39b00000 39c00000 39d00000 39e00000 39f00000 3a000000 3a080000 3a100000 3a180000
+e 1 pass-
+e 2 pass+
+s 2 a 1 1 20
+e 2 voice+ a 10
+e 2 buffer- a 1
+e 2 voice- a 0
+t 2 t 10 3a200000 3a280000 3a300000 3a380000 3a400000 0*5
+e 2 pass-
+e 3 pass+
+s 3 a 0 0 25
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene flush_before_the_next_begins
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 buffer- a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+e 1 buffer- a 2
+e 1 buffer- a 3
+e 1 voice+ a 20
+e 1 voice- a 0
+t 1 t 10 silent
+e 1 pass-
+e 2 pass+
+s 2 a 0 0 10
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+end
+scene flush_stopped
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+s 1 a 1 2 10
+e 1 buffer- a 1
+s 1 a 2 1 10
+e 1 buffer- a 2
+t 1 t 10 silent
+e 1 pass-
+e 2 pass+
+s 2 a 3 1 10
+t 2 t 10 silent
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 10
+e 3 buffer+ a 3
+e 3 buffer- a 3
+e 3 voice- a 0
+t 3 t 10 0 3bc80000 3c480000 3c960000 3cc80000 0*5
+e 3 pass-
+e 4 pass+
+s 4 a 0 0 15
+e 4 voice+ a 20
+e 4 voice- a 0
+t 4 t 10 silent
+e 4 pass-
+end
+scene flush_then_submit
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+e 1 buffer- a 1
+e 1 buffer- a 2
+e 1 buffer- a 3
+e 1 voice+ a 20
+e 1 voice- a 0
+t 1 t 10 silent
+e 1 pass-
+e 2 pass+
+s 2 a 0 0 10
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+end
+scene flush_in_the_pass
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 buffer- a 1
+s 0 a 2 2 0
+e 0 buffer+ a 2
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 0 3b480000 3bc80000 3c160000 3c480000
+e 0 pass-
+e 1 pass+
+s 1 a 2 2 10
+e 1 buffer- a 3
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 3c7a0000 3c960000 3caf0000 3cc80000 3ce10000 3cfa0000 3d098000 3d160000 3d228000 3d2f0000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 buffer- a 2
+e 2 voice- a 0
+t 2 t 10 3d3b8000 3d480000 3d548000 3d610000 3d6d8000 3d7a0000 3d834000 3d898000 3d8fc000 3d960000
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene flush_takes_what_its_callbacks_submit
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 1 pass+
+e 1 buffer- a 2
+e 1 buffer- a 3
+e 1 buffer- a 4
+s 1 a 1 2 10
+e 1 buffer- a 5
+e 1 voice+ a 10
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 39a00000 39b00000 39c00000 39d00000 39e00000 0*5
+e 1 pass-
+e 2 pass+
+s 2 a 0 0 15
+e 2 voice+ a 20
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+end
+scene flush_of_two_voices
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ c 0
+e 0 buffer+ c 4
+e 0 voice- c 0
+t 0 t 10 0 3c160000 3c960000 3ce10000 3d160000 3d3b8000 3d610000 3d834000 3d960000 3da8c000
+e 0 pass-
+e 1 pass+
+e 1 buffer- b 3
+e 1 buffer- a 1
+e 1 buffer- a 2
+e 1 voice+ c 0
+e 1 voice- c 0
+t 1 t 10 3dbb8000 3dce4000 3de10000 3df3c000 3e034000 3e0ca000 3e160000 3e1f6000 3e28c000 3e322000
+e 1 pass-
+e 2 pass+
+e 2 voice+ c 10
+e 2 buffer- c 4
+e 2 voice- c 0
+t 2 t 10 3e3b8000 3e44e000 3e4e4000 3e57a000 3e610000 0*5
+e 2 pass-
+end
+scene submit_in_callbacks
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 16
+e 0 buffer+ a 1
+e 0 buffer- a 1
+e 0 stream- a 0
+e 0 buffer+ a 2
+e 0 buffer- a 2
+e 0 buffer+ a 3
+e 0 buffer- a 3
+e 0 buffer+ a 4
+e 0 buffer- a 4
+e 0 buffer+ a 5
+e 0 voice- a 0
+s 0 a 5 1 8
+t 0 t 10 0 38000000 0 3b480000 0 3bc80000 0 3c160000 0 3c480000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 16
+e 1 buffer- a 5
+e 1 voice- a 0
+t 1 t 10 3cc80000 3d160000 0*8
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 20
+e 2 buffer+ a 6
+e 2 buffer- a 6
+e 2 voice- a 0
+t 2 t 10 0 3c7a0000 0*8
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene stop_in_buffer-
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 buffer- a 1
+e 0 buffer+ a 2
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 0 3b480000 3bc80000 3c160000 3c480000
+e 0 pass-
+e 1 pass+
+s 1 a 2 1 10
+t 1 t 10 silent
+e 1 pass-
+e 2 pass+
+s 2 a 2 1 10
+e 2 voice+ a 0
+e 2 buffer- a 2
+e 2 voice- a 0
+t 2 t 10 3c7a0000 3c960000 3caf0000 3cc80000 3ce10000 3cfa0000 3d098000 3d160000 3d228000 3d2f0000
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene count_at_twice_the_rate
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 buffer- a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38c00000 39200000 39600000 39900000 39b00000 39d00000 39f00000 3a080000
+e 0 pass-
+e 1 pass+
+s 1 a 2 1 21
+e 1 voice+ a 10
+e 1 buffer+ a 2
+e 1 buffer- a 2
+e 1 voice- a 0
+t 1 t 10 3a180000 0 3bc80000 3c480000 3c960000 3cc80000 3cfa0000 3d160000 3d2f0000 0
+e 1 pass-
+e 2 pass+
+s 2 a 0 0 36
+e 2 voice+ a 40
+e 2 voice- a 0
+t 2 t 10 silent
+e 2 pass-
+e 3 pass+
+s 3 a 0 0 36
+e 3 voice+ a 42
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene samples_u8
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3f220000 bed00000 3f520000 bc800000 bf800000 bf020000 bf620000 3f4a0000 3f2c0000 3ee80000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 bec00000 3f1e0000 3e380000 3e9c0000 bdd00000 bf4e0000 bef40000 3f5e0000 bf800000 beac0000
+e 1 pass-
+end
+scene samples_s24
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 bf3b42a4 bf767f30 bf1c0f5e befc6e40 bf5f1a70 be5d3ff8 3f50b758 bf305f58 3d60dea0 be13eee0
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 bf6e1c26 3e6ad190 3ee5f21c bf4fc20a bf28a554 3eba25cc 3e6b10c0 bf5f61fa 3f68b92a 3eecbb68
+e 1 pass-
+end
+scene samples_s32
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 bd867cbb beb2f3a3 bf759d5b 3f00d838 bf3c45de 3f786899 3f045c8c be9d0a25 bf0afadc bb9dada1
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 3e00a78d 3f143604 3f5c5ddb befc7a9d bf556f72 3ebf8a2b bf2f92b0 be909970 3d062493 3ed38237
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 buffer+ a 2
+e 2 buffer- a 2
+e 2 voice- a 0
+t 2 t 10 0 3c000000 3c800000 3cc00001 3d000000 3d200001 3d400001 3d600001 3d800000 3d900001
+e 2 pass-
+end
+scene samples_f32
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3f094378 3e3c4e99 bf5ef04c 3e66335d be47f1a3 3e06eeba be140ccf 3e37a54b bd793422 3f1dd1d0
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 t 10 3e008eb8 3f69e099 beb93c35 3ecd8a7f 3f643b61 3f0db071 3f7123ac 3d821708 be60ad8a be1dd9f5
+e 1 pass-
+end
+scene queue_full
+x -1 lock t 1 1 1000 10
+r 69 88960001
+s -1 a 1 64 0
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+r 72 88960001
+e 0 buffer- a 1
+r 74 88960001
+e 0 buffer+ a 2
+e 0 voice- a 0
+s 0 a 2 64 10
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 0
+e 0 pass-
+end
+scene engine_stopped
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 0 buffer- a 2
+s 0 a 1 3 10
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 buffer+ a 3
+e 1 voice- a 0
+t 1 t 10 39a00000 39b00000 39c00000 39d00000 39e00000 0 3bc80000 3c480000 3c960000 3cc80000
+e 1 pass-
+e 1 buffer- a 3
+e 1 buffer- a 4
+s 1 a 5 1 20
+e 2 pass+
+e 2 voice+ a 4
+e 2 buffer+ a 5
+e 2 buffer- a 5
+e 2 voice- a 0
+t 2 t 10 0 3c480000 3cc80000 3d160000 3d480000 3d7a0000 3d960000 3daf0000 0*2
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 20
+e 3 voice- a 0
+t 3 t 10 silent
+e 3 pass-
+end
+scene engine_stops_first
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 0 38000000 38800000 38c00000 39000000 39200000 39400000 39600000 39800000 39900000
+e 0 pass-
+e 0 buffer- a 2
+s 0 a 1 1 10
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 buffer+ a 3
+e 1 voice- a 0
+t 1 t 10 39a00000 39b00000 39c00000 39d00000 39e00000 0 3bc80000 3c480000 3c960000 3cc80000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 14
+e 2 buffer- a 3
+e 2 voice- a 0
+t 2 t 10 3cfa0000 3d160000 3d2f0000 0*7
+e 2 pass-
+end

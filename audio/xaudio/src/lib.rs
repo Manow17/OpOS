@@ -3,34 +3,48 @@
 //!
 //! The engine takes no locks, starts no thread and keeps no clock: the DLL
 //! (`win/xaudio2`) owns those, turns [`Error`] into XAudio2's codes and
-//! decodes ADPCM before [`Engine::submit`]. As [`Engine::run`] has the
-//! engine to itself, what a program calls from inside a callback has to
-//! wait in the DLL until the pass is over.
+//! decodes ADPCM before [`Engine::submit`].
 //!
-//! This is Phase 7 piece 1's engine: voices, routes, queues, operation
-//! sets, events and [`Engine::state`] are as they shall be, but every pass
-//! is silence. What would only be heard (volumes, matrices, filters,
-//! effects) is checked and then dropped. Piece 17 rewrites the inside.
+//! It does what Windows's XAudio2 2.9 was measured to do, down to the order of
+//! the additions: `tests/windows` has the program that recorded it, and
+//! `tests/recordings.rs` plays the same scenes here. The rules:
+//!
+//! * **A pass** ([`Engine::run`]): the source voices, the newest first, then
+//!   the submix voices by their stage, the newest first in each, then the
+//!   master. A started source tells of its own pass and its buffers, and all
+//!   of that before its effects run.
+//! * **When something acts.** Volumes, Start, Stop, Flush, Discontinuity and
+//!   what `commit` lets go wait for the start of the next pass, or of this one
+//!   if it is asked for in PassStart. A matrix and a filter act at once, and in
+//!   a callback buffers, ExitLoop, ratios and all about effects do too. While
+//!   the engine is stopped nothing waits.
+//! * **Where gains act.** A source's volume acts after its effects; that of a
+//!   submix or the master on what comes in, before them. Channel volumes and
+//!   matrices act last. Not done yet: on Windows new gains glide for 1 ms.
+//! * **Gains are one.** A route has one matrix, all its gains multiplied. Each
+//!   call works it out from what was set last, and that is what acts later: a
+//!   volume, then a matrix in the same pass, and the matrix is undone.
+//! * **Rates.** A source is converted to the rate of the voices it sends to
+//!   before its filter and effects, a submix after them.
 
 #![no_std]
 
 extern crate alloc;
 
-mod graph;
-mod source;
-#[cfg(test)]
-mod tests;
+mod engine;
+mod filter;
+mod levels;
+mod mix;
+mod queue;
+mod resample;
+mod voice;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
-use graph::{Change, Node, Voices};
+pub use engine::{Aside, Engine};
 use opos_audio::Sample;
-use source::Source;
 
-/// Passes a second.
+/// Passes a second, unless [`Engine::with_quantum`] says otherwise.
 pub const QUANTUM: usize = 100;
-/// The most buffers a source voice queues (XAUDIO2_MAX_QUEUED_BUFFERS).
-pub const MAX_BUFFERS: usize = 64;
 pub const MAX_CHANNELS: u32 = 64;
 pub const RATES: core::ops::RangeInclusive<u32> = 1000..=200_000;
 /// The bounds of a frequency ratio (XAUDIO2_MIN_FREQ_RATIO and MAX).
@@ -57,6 +71,8 @@ pub struct Format {
     pub channels: u32,
     pub rate: u32,
     pub sample: Sample,
+    /// Which speaker each channel is for (dwChannelMask); 0: the usual ones.
+    pub mask: u32,
 }
 
 /// XAUDIO2_SEND_DESCRIPTOR: where a voice's sound goes.
@@ -68,7 +84,7 @@ pub struct Route {
 }
 
 /// XAUDIO2_FILTER_PARAMETERS.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Filter {
     pub kind: u32,
     pub frequency: f32,
@@ -112,8 +128,7 @@ pub enum Set<'a> {
 
 /// What a program's callbacks are told, in XAudio2's order, from within
 /// `run`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Event {
+pub enum Event<'a> {
     PassStart,
     PassEnd,
     /// The bytes that must still be queued for this pass not to run dry.
@@ -123,6 +138,10 @@ pub enum Event {
     BufferEnd(Voice, usize),
     LoopEnd(Voice, usize),
     StreamEnd(Voice),
+    /// No callback of a program's, but the time a voice's effects run: call
+    /// [`Aside::run`], without locks that a program's effect could wait for.
+    /// If it is not called the engine does it afterwards.
+    Effects(&'a mut Aside),
 }
 
 /// Why a call was refused; the DLL has XAudio2's code for each.
@@ -139,8 +158,8 @@ pub enum Error {
     InUse,
     /// There is no mastering voice yet, or already one.
     Master,
-    /// [`MAX_BUFFERS`] are queued.
-    Full,
+    /// Not from inside a pass: destroying a voice, its routes, its effects.
+    Busy,
 }
 
 /// An effect in a voice's chain: one of XAudio2's own or the wrapper of a
@@ -148,115 +167,21 @@ pub enum Error {
 pub trait Effect {
     /// Channels in and out.
     fn channels(&self) -> (u32, u32);
-    /// Processes a pass; `on` false: passes it through. Whether `out`
-    /// holds sound.
-    fn run(&mut self, input: &[f32], out: &mut [f32], on: bool) -> bool;
+    /// The rate it will run at and the frames of a pass, when it joins a
+    /// voice and when the voice's new routes want another rate.
+    fn lock(&mut self, rate: u32, frames: u32) {
+        let _ = (rate, frames);
+    }
+    /// Processes a pass. `sound` false: the input is silent, and `input` holds
+    /// nothing of use. `on` false: the effect is disabled and shall pass its
+    /// input through. Whether `out` holds sound.
+    fn run(&mut self, input: &[f32], sound: bool, out: &mut [f32], on: bool) -> bool;
     fn parameters(&mut self, bytes: &[u8]);
-}
-
-/// The graph.
-#[derive(Default)]
-pub struct Engine {
-    voices: Voices,
-    /// What waits for `commit`, in the order it was asked for.
-    pending: Vec<(u32, Voice, Change)>,
-}
-
-impl Engine {
-    pub fn new() -> Engine {
-        Engine::default()
-    }
-
-    /// The mastering voice, of which there is one.
-    pub fn master(&mut self, channels: u32, rate: u32) -> Result<Voice, Error> {
-        if self.voices.master().is_some() {
-            return Err(Error::Master);
-        }
-        Ok(self.voices.add(Node::master(channels, rate)?))
-    }
-
-    /// A submix voice, which goes to the master until it is given other
-    /// outputs. Voices of a lower stage may send to it.
-    pub fn submix(&mut self, channels: u32, rate: u32, stage: u32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error> {
-        let master = self.voices.master().ok_or(Error::Master)?;
-        Ok(self.voices.add(Node::submix(channels, rate, stage, effects, master)?))
-    }
-
-    /// A source voice, stopped and with an empty queue, which goes to the
-    /// master until it is given other outputs.
-    pub fn source(&mut self, format: &Format, flags: u32, max_ratio: f32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error> {
-        let master = self.voices.master().ok_or(Error::Master)?;
-        Ok(self.voices.add(Node::source(format, flags, max_ratio, effects, master)?))
-    }
-
-    /// Ends a voice at once, without events for what it had queued.
-    pub fn destroy(&mut self, voice: Voice) -> Result<(), Error> {
-        self.voices.remove(voice)?;
-        self.pending.retain(|p| p.1 != voice);
-        Ok(())
-    }
-
-    /// Changes `voice` now (`operation` 0) or at `commit(operation)`. What
-    /// is wrong with it is said here in both cases.
-    pub fn set(&mut self, voice: Voice, what: Set, operation: u32) -> Result<(), Error> {
-        let Some(change) = self.voices.check(voice, &what)? else {
-            return Ok(());
-        };
-        if operation == 0 {
-            self.voices.apply(voice, change);
-        } else {
-            self.pending.push((operation, voice, change));
-        }
-        Ok(())
-    }
-
-    /// Does what was asked for with `operation` (0: with any), all of it
-    /// before the next pass.
-    pub fn commit(&mut self, operation: u32) {
-        for (set, voice, change) in core::mem::take(&mut self.pending) {
-            if operation == 0 || set == operation {
-                self.voices.apply(voice, change);
-            } else {
-                self.pending.push((set, voice, change));
-            }
-        }
-    }
-
-    /// Queues `buffer` on a source voice.
-    pub fn submit(&mut self, voice: Voice, buffer: Buffer) -> Result<(), Error> {
-        self.voices.source(voice)?.submit(&buffer)
-    }
-
-    /// Empties a source voice's queue, but for the buffer a started voice
-    /// is playing. The next pass tells the buffers' ends.
-    pub fn flush(&mut self, voice: Voice) -> Result<(), Error> {
-        self.voices.source(voice)?.flush();
-        Ok(())
-    }
-
-    /// The stream ends with the last buffer queued (Discontinuity).
-    pub fn end_of_stream(&mut self, voice: Voice) -> Result<(), Error> {
-        self.voices.source(voice)?.end_of_stream();
-        Ok(())
-    }
-
-    /// What is current (its context, 0: nothing), how many buffers are
-    /// queued with it, samples played since the stream began. None: not a
-    /// source voice.
-    pub fn state(&self, voice: Voice) -> Option<(usize, u32, u64)> {
-        self.voices.get(voice).ok()?.source.as_ref().map(Source::state)
-    }
-
-    /// One pass: the master's frames of a hundredth of a second.
-    pub fn run(&mut self, out: &mut [f32], event: &mut dyn FnMut(Event)) {
-        out.fill(0.0);
-        event(Event::PassStart);
-        // The time is what `out` lasts, so that a rate that is no multiple
-        // of 100 keeps its pitch whatever the DLL makes of its frames.
-        let seconds = self.voices.seconds(out.len());
-        for (voice, source) in self.voices.sources() {
-            source.pass(voice, seconds, event);
-        }
-        event(Event::PassEnd);
+    /// Its parameters, for GetEffectParameters.
+    fn read(&self, out: &mut [u8]) {
+        let _ = out;
     }
 }
+
+/// A voice's effects, in the order they run.
+pub type Effects = alloc::vec::Vec<Box<dyn Effect>>;

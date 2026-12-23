@@ -1,0 +1,671 @@
+scene filter_refused
+x -1 lock t 1 1 1000 10
+r 6 88960001
+r 7 88960001
+r 8 88960001
+r 9 88960001
+r 10 88960001
+r 11 88960001
+r 12 88960001
+r 13 88960001
+r 14 88960001
+end
+scene filter_unset
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3f22424f becf6c43 3f531d3b bc29dbbd bf7faa4f bf01d1e6 bf616b5b 3f4bfb9b 3f2ca898 3eeae0b8
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 bebf2eef 3f1e1914 3e38933d 3e9fe61c bdc7b5c5 bf4c8f4d bef33049 3f5fb186 bf7ed33a beaaecb6
+e 1 pass-
+end
+scene filter_low
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3d69a72b 3d77dd97 3e073291 3e33ed48 3dd60f70 bbdda310 be317ab0 be5ecf2a be3068f6 bda3330c
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 bd071308 3d7fe3c6 3e180ac6 3e6cb712 3e88a862 3e4bfd69 3dae2de1 3d86dc26 bd37a0a4 be2213eb
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 be950b98 becb70cc bed9e292 bed6bbcb bea68ef8 be9f08dc bead9d83 be83bf4a be6d2bcb be8d4371
+e 2 pass-
+end
+scene filter_band
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3e42b5f9 3c3d8050 3e741a8f 3e15190d be72fd35 bebded5b bf0e20a9 be171996 3e1aaa02 3e9e0465
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 3e1f6fe2 3ea2e6d5 3e92c862 3e8d1f29 3df400a8 be6715da bec2d573 bd831070 bebce50e bec19e43
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 bee2b01b beb55156 bdc097a4 3ca8141c 3ea0956b 3d48a2e8 bdc268b6 3e8b8f6a 3daf7d3c be172fa0
+e 2 pass-
+end
+scene filter_high
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3f22424f bf1863a0 3f418cc8 be9e57d8 bfa35e9b bee41bd6 bf1d369c 3fadebc5 3f7ecda9 3f0679a6
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 bf027f6c 3f0aa37c bdd6eb57 bd16f5f4 bf0588fe bf931e93 bf0426df 3f870e73 bf821b74 bcfbeb20
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 be5c76f4 3e973be7 3f5df30b 3ec3828e 3f7a2199 bf61d716 bef59b23 3f9ccd53 bf1f7ad7 bf471bde
+e 2 pass-
+end
+scene filter_notch
+x -1 lock t 2 2 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3f30dcc2 bee21749 3f4e432b 3d45a498 bfa3dc1f bf019a02 bf735545 3f793ee9 3f649a81 3ee8a6d8 bebc24fd 3f0e4819 3e933cf2 3e197a0c bd79ecd2 bf87f914 bef25c32 3f70466f bf7d3359 bef3975d
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 bef985a0 beaf14ae 3ef394d0 bd421ed8 3f3c49d4 bf795047 bf5f3338 3f921abc bf3b0e10 bf73b1b0 3f25d946 3dcd3298 bf18f6d7 3eca72ce bf77858f bdbe4dfe be5968c8 befd0aee bf0d2978 be753f52
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 3f83db74 3e2c8614 be7b16f0 bf08723c 3f226ca7 be9ec1ac bf0682f3 bf2a6bfc bf87e756 bd977e60 be3ec231 3f836424 3e540ba0 3e47d80d bef8a443 bf139983 bed543b8 3e6208f3 bc81cfb0 3e414197
+e 2 pass-
+end
+scene filter_low_one_pole
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3e42b5f9 3c3d8058 3e82d059 3e33f45e be34d484 be8d2eb8 beea1451 bda5dd06 3e15235b 3e7552c8
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 3d6410bc 3e65a106 3e581ce3 3e7737e4 3e0f18a8 be114de7 be77a04e 3dbe300a be6f3976 be870186
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 bec08b9d beb5bac7 be3a4cca be240ea5 3d738eb4 be827014 becf6e94 bd1aa5d0 be6edf4a bee56ede
+e 2 pass-
+end
+scene filter_high_one_pole
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3ee329a2 bed55846 3f11b50e be3e921a bf52752e be6cea28 bed8c265 3f60b73c 3f075fc1 3e606ea8
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 bedbb106 3ec961a5 bcfc4d30 3d9128a8 be72f38a bf283bd3 be6ec044 3f47eb85 bf4304dc bd8facc0
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 be864235 3d49e4e8 3eceaf8e 3d4f995e 3f033805 bf3bb23c beb3a72a 3f5b737e bee99423 bf00546d
+e 2 pass-
+end
+scene filter_changes
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3d69a72b 3d77dd97 3e073291 3e33ed48 3dd60f70 bbdda310 be317ab0 be5ecf2a be3068f6 bda3330c
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 be8307aa 3e894e3b 3e5c96ee 3e8c0ea7 3d5087f5 beeb0b90 beefee66 3eac75ad beecce68 bec546fd
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 3e360e03 3e0fc08a 3e59ab66 3e43d0da 3e9bb2ac 3d81f7f0 bd90ec56 3e1763b2 3af97e80 be21f21b
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 t 10 3edb4598 bdec38e8 be9be90c 3e75d6bc bf00ef56 3e03fb75 3c2b2e60 be0706fa bdf553e4 3dc20848
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 t 10 3fe5b028 3ea1061e bf3aeb4c bfbd8cbc 3f9348e8 3c48d360 be32e722 bf853bef bfbbf7d9 3e4a1f90
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 t 10 3f053ee2 3fc4713d 3f15b57e 3f241465 be7aeb04 be2671d4 be988361 3ee90dfc bdab7ee4 3ea12dfc
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 t 10 bb57da00 bf2c1bf7 bf627d79 bf26dfc6 3f2a0caa 3f517b38 be515920 3edc74c6 bf660bd0 bf6fbbf3
+e 6 pass-
+end
+scene filter_shut
+x -1 lock t 1 1 1000 10
+x -1 lock e 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 e 10 3b340000 3bf30000 3c580000 3c9e1b85 3ccdf677 3cf7bb54 3d0c777a 3d18307a 3d1f00d2 3d21536b
+t 0 t 10 3a100000 3afc0001 3b88cccd 3bebed0e 3c30c168 3c707f42 3c9862b2 3cb6c8bf 3cd1d421 3ce864ac
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 e 10 silent
+t 1 t 10 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 e 10 3b340000 3bf30000 3c580000 3c9e1b85 3ccdf677 3cf7bb54 3d0c777a 3d18307a 3d1f00d2 3d21536b
+t 2 t 10 3a100000 3afc0001 3b88cccd 3bebed0e 3c30c168 3c707f42 3c9862b2 3cb6c8bf 3cd1d421 3ce864ac
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 e 10 silent
+t 3 t 10 silent
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 e 10 3b340000 3bf30000 3c580000 3c9e1b85 3ccdf677 3cf7bb54 3d0c777a 3d18307a 3d1f00d2 3d21536b
+t 4 t 10 3a100000 3afc0001 3b88cccd 3bebed0e 3c30c168 3c707f42 3c9862b2 3cb6c8bf 3cd1d421 3ce864ac
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 e 10 silent
+t 5 t 10 silent
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 e 10 3b340000 3bf30000 3c580000 3c9e1b85 3ccdf677 3cf7bb54 3d0c777a 3d18307a 3d1f00d2 3d21536b
+t 6 t 10 3a100000 3afc0001 3b88cccd 3bebed0e 3c30c168 3c707f42 3c9862b2 3cb6c8bf 3cd1d421 3ce864ac
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 e 10 silent
+t 7 t 10 silent
+e 7 pass-
+e 8 pass+
+e 8 voice+ a 0
+e 8 voice- a 0
+t 8 e 10 3b340000 3bf30000 3c580000 3c9e1b85 3ccdf677 3cf7bb54 3d0c777a 3d18307a 3d1f00d2 3d21536b
+t 8 t 10 3a100000 3afc0001 3b88cccd 3bebed0e 3c30c168 3c707f42 3c9862b2 3cb6c8bf 3cd1d421 3ce864ac
+e 8 pass-
+end
+scene filter_not_shut
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3d69a72b 3d77dd97 3e073291 3e33ed48 3dd60f70 bbdda310 be317ab0 be5ecf2a be3068f6 bda3330c
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 3e9e0465*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 bf5e02ba bf08dae6 bbeb9e40 bead4bc9 3eafaa3f bf9bc30b bf7c26b0 3f172d50 bf6b1db4 bf96d3d6
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 t 10 3e633cf0 becc142d bf4a6fda bdb06428 bf953337 bee4f1fb bf0f02a6 bf49f248 bf5b4cae bf1435ce
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 t 10 3f74690c 3e46d31f bd30fcd8 bec67327 3f4334a4 be5af56a be50dc12 bf0b2a34 bf4310e2 bd48d838
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 t 10 be3836b4 3f690743 3e1cc094 3ea025c2 beea48fc beb37aa8 bee8cf2d 3ea043db be068a0a 3e9d27f9
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 t 10 bf1a1c82 bf6dde40 becc1018 be3eaac8 3fe3ac9d bdb5ed90 bf8eba75 400fe09f c01c4370 3f0389e8
+e 6 pass-
+end
+scene filter_unstable
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3f22424f bf38d749 3fc05504 bf8fb40c 3ea0bd80 bf9cdaa8 bde30aa0 3e754674 3eff9e3e 3ea86336
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 be93916a 3f6d163b beda9552 3f7d2383 bf4e2dcd 3dc8cad8 bf6d3bb9 3fb16e0a c009b7c8 3fb7b39e
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 c01ba286 3fd05ccc bfe76ea4 3fcde0ac bf916f30 3ec4cb20 bfc2166c 3fe28928 c015485e 3f8d0708
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 t 10 bf97e32c 3f86f128 bfcd20fc 3fc683e8 c01bc24a 3fed48d8 c0193376 3fd25fd8 c0244452 3feada70
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 t 10 bfa9b038 3fd8ec88 bfd10978 3f992b08 bf3b6640 3f2bba6c bf7c2db8 3e518df0 bfb7dff0 3f311dc8
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 t 10 bf9f3e40 3ff06a34 bfb43c28 3ffa5c9c c008ef52 3fd93ef4 c017e14c 401648de c01f7db8 402e884a
+e 5 pass-
+end
+scene filter_dies_away
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3e800000 3e000000 3d800000 3d000000 3c800000 3c000000 3b800000 3b000000 3a800000 3a000000
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 39800000 39000000 38800000 38000000 37800000 37000000 36800000 36000000 35800000 35000000
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 34800000 34000000 33800000 33000000 32800000 32000000 31800000 31000000 30800000 30000000
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 t 10 2f800000 2f000000 2e800000 2e000000 2d800000 2d000000 2c800000 2c000000 2b800000 2b000000
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 t 10 2a800000 2a000000 29800000 29000000 28800000 28000000 27800000 27000000 26800000 26000000
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 t 10 25800000 25000000 24800000 24000000 23800000 23000000 22800000 22000000 21800000 21000000
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 t 10 20800000 20000000 1f800000 1f000000 1e800000 1e000000 1d800000 1d000000 1c800000 1c000000
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 t 10 1b800000 1b000000 1a800000 1a000000 19800000 19000000 18800000 18000000 17800000 17000000
+e 7 pass-
+e 8 pass+
+e 8 voice+ a 0
+e 8 voice- a 0
+t 8 t 10 16800000 16000000 15800000 15000000 14800000 14000000 13800000 13000000 12800000 12000000
+e 8 pass-
+e 9 pass+
+e 9 voice+ a 0
+e 9 voice- a 0
+t 9 t 10 11800000 11000000 10800000 10000000 f800000 f000000 e800000 e000000 d800000 d000000
+e 9 pass-
+e 10 pass+
+e 10 voice+ a 0
+e 10 voice- a 0
+t 10 t 10 c800000 c000000 b800000 b000000 a800000 a000000 9800000 9000000 8800000 8000000
+e 10 pass-
+e 11 pass+
+e 11 voice+ a 0
+e 11 voice- a 0
+t 11 t 10 7800000 7000000 6800000 6000000 5800000 5000000 4800000 4000000 3800000 3000000
+e 11 pass-
+e 12 pass+
+e 12 voice+ a 0
+e 12 voice- a 0
+t 12 t 10 2800000 2000000 1800000 1000000 800000 0*5
+e 12 pass-
+e 13 pass+
+e 13 voice+ a 0
+e 13 voice- a 0
+t 13 t 10 0*10
+e 13 pass-
+e 14 pass+
+e 14 voice+ a 0
+e 14 voice- a 0
+t 14 t 10 0*10
+e 14 pass-
+e 15 pass+
+e 15 voice+ a 0
+e 15 voice- a 0
+t 15 t 10 0*10
+e 15 pass-
+e 16 pass+
+e 16 voice+ a 0
+e 16 voice- a 0
+t 16 t 10 0*10
+e 16 pass-
+e 17 pass+
+e 17 voice+ a 0
+e 17 voice- a 0
+t 17 t 10 0*10
+e 17 pass-
+e 18 pass+
+e 18 voice+ a 0
+e 18 voice- a 0
+t 18 t 10 0*10
+e 18 pass-
+e 19 pass+
+e 19 voice+ a 0
+e 19 voice- a 0
+t 19 t 10 0*10
+e 19 pass-
+end
+scene filter_forgets_when_dry
+x -1 lock t 1 1 1000 10
+x -1 lock e 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 0 t 10 3a200000 3ad80000 3b42cccd 3b92b334 3bc74313 3bfd1f14 3c196b3b 3c33b039 3c4d0236 3c65239a
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 20
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3cb2aca9 3ca0ce98 3c90b9ef 3c8240f0 3c6a74e3
+t 1 t 10 3c7bee22 3c88a68e 3c929c74 3c9bd9bb 3ca462c7 3ca73e5b 3ca5f4ce 3ca1b5d5 3c9b6b41 3c93c7e4
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 40
+e 2 voice- a 0
+t 2 e 10 silent
+t 2 t 10 silent
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 40
+e 3 voice- a 0
+t 3 e 10 silent
+t 3 t 10 silent
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 buffer+ a 2
+e 4 voice- a 0
+t 4 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 4 t 10 3a200000 3ad80000 3b42cccd 3b92b334 3bc74313 3bfd1f14 3c196b3b 3c33b039 3c4d0236 3c65239a
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+t 5 t 10 3c7bee22 3c88a68e 3c929c74 3c9bd9bb 3ca462c7 3cac3e5b 3cb374ce 3cba0f6e 3cc0180e 3cc598a9
+e 5 pass-
+end
+scene filter_remembers_a_stop
+x -1 lock t 1 1 1000 10
+x -1 lock e 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 0 t 10 3a200000 3ad80000 3b42cccd 3b92b334 3bc74313 3bfd1f14 3c196b3b 3c33b039 3c4d0236 3c65239a
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+t 1 t 10 3c7bee22 3c88a68e 3c929c74 3c9bd9bb 3ca462c7 3cac3e5b 3cb374ce 3cba0f6e 3cc0180e 3cc598a9
+e 1 pass-
+e 2 pass+
+t 2 t 10 silent
+e 2 pass-
+e 3 pass+
+t 3 t 10 silent
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 e 10 3cdea52c 3ce16174 3ce3d7b5 3ce60eef 3ce80d70 3ce9d8e4 3ceb7666 3cecea8f 3cee3980 3cef66f3
+t 4 t 10 3cca9b2a 3ccf2939 3cd34c1f 3cd70cb0 3cda733e 3cdd8792 3ce050f0 3ce2d610 3ce51d27 3ce72bea
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 e 10 3cf07641 3cf16a6d 3cf2462f 3cf30bf7 3cf3bdf8 3cf45e2c 3cf4ee5a 3cf5701d 3cf5e4e7 3cf64e03
+t 5 t 10 3ce90796 3ceab4f4 3cec3867 3ced95ea 3ceed120 3cefed56 3cf0ed8a 3cf1d474 3cf2a48b 3cf3600a
+e 5 pass-
+end
+scene filter_forgets_with_tails
+x -1 lock t 1 1 1000 10
+x -1 lock e 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 0 t 10 3a200000 3ad80000 3b42cccd 3b92b334 3bc74313 3bfd1f14 3c196b3b 3c33b039 3c4d0236 3c65239a
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+t 1 t 10 3c7bee22 3c88a68e 3c929c74 3c9bd9bb 3ca462c7 3cac3e5b 3cb374ce 3cba0f6e 3cc0180e 3cc598a9
+e 1 pass-
+e 2 pass+
+e 2 voice- a 0
+t 2 e 10 silent
+t 2 t 10 silent
+e 2 pass-
+e 3 pass+
+e 3 voice- a 0
+t 3 e 10 silent
+t 3 t 10 silent
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 4 t 10 3a200000 3ad80000 3b42cccd 3b92b334 3bc74313 3bfd1f14 3c196b3b 3c33b039 3c4d0236 3c65239a
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+t 5 t 10 3c7bee22 3c88a68e 3c929c74 3c9bd9bb 3ca462c7 3cac3e5b 3cb374ce 3cba0f6e 3cc0180e 3cc598a9
+e 5 pass-
+end
+scene filter_of_a_source
+x -1 lock t 1 1 1000 10
+x -1 lock e 1 1 1000 10
+x -1 lock g 1 1 1000 10
+x -1 lock h 1 1 1000 10
+x -1 param g 4
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 e 10 0 3c289df6 3dbbd556 3dd1abb9 3d6529cf 3c2b7434 3d0c750e 3d5ca52a 3df5e5f8 3e3c2208
+t 0 g 10 0 3c289df6 3dbbd556 3dd1abb9 3d6529cf 3c2b7434 3d0c750e 3d5ca52a 3df5e5f8 3e3c2208
+t 0 h 10 0 3cfcecf1 3e8ce000 3e9d40cb 3e2bdf5b 3d009727 3dd2af95 3e257be0 3eb86c7a 3f0d1986
+t 0 t 10 0 3c7cecf1 3e0965b4 3df5d4d2 3c936ee6 bd8510a8 bcd8a340 b9308800 3dbb0506 3e22aec6
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 e 10 3e55b58e 3e1bf90e 3e30da6f 3de85c48 ba8425c0 bdc2cea6 be2edd5e be6f7c8a bea95460 bebe44a2
+t 1 g 10 3e55b58e 3e1bf90e 3e30da6f 3de85c48 ba8425c0 bdc2cea6 be2edd5e be6f7c8a bea95460 bebe44a2
+t 1 h 10 3f20482a 3ee9f595 3f04a3d3 3eae4536 bb4638a0 be921afc bf032606 bf339d68 bf7dfe90 bf8eb37a
+t 1 t 10 3e197c63 3c6d6118 3c93ccf0 bdcb3867 be8c699c bec0a4a0 bed59575 bed49517 bee52bce bebea29f
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 e 10 bee96f08 beec5fea beefa432 beeb45f3 bed90806 bec7e978 bec1a5e2 be9d569b be5a6fa9 be15f14b
+t 2 g 10 bee96f08 beec5fea beefa432 beeb45f3 bed90806 bec7e978 bec1a5e2 be9d569b be5a6fa9 be15f14b
+t 2 h 10 bfaf1346 bfb147f0 bfb3bb26 bfb07476 bfa2c604 bf95ef1a bf913c6a bf6c01e8 bf23d3bf bee0e9f0
+t 2 t 10 beb8c048 be6065ea bdc2d410 3d060e48 3e3527d8 3e91cdd0 3ea8f966 3ee2488d 3f0cf87f 3f13bf20
+e 2 pass-
+end
+scene filter_of_a_send
+x -1 lock t 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 t 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 t 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 t 10 3bdea52c 3be16174 3be3d7b5 3be60eef 3be80d70 3be9d8e4 3beb7666 3becea8f 3bee3980 3bef66f3
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 t 10 3bf07641 3bf16a6d 3bf2462f 3bf30bf7 3bf3bdf8 3bf45e2c 3bf4ee5a 3bf5701d 3bf5e4e7 3bf64e03
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 t 10 3b76ac9c 3b7701bf 3b774e5f 3b779355 3b77d166 3b780942 3b783b88 3b7868c7 3b789180 3b78b626
+e 4 pass-
+end
+scene filter_of_a_submix
+x -1 lock u 1 1 2000 20
+x -1 lock e 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 0 u 20 0 39a00000 3a600000 3acd999a 3b1e3d71 3b5acac1 3b8db781 3baedd0b 3bd0abb7 3bf24712 3c09dcaf 3c1a316e 3c2a35da 3c39ae70 3c48b726 3c572257 3c650f83 3c725aa5 3c7f2426 3c85a76d
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+t 1 u 20 3c8b7d42 3c91077a 3c965535 3c9b5c3a 3ca02aaf 3ca4b7ce 3ca910a8 3cad2d9e 3cb11aaa 3cb4d11d 3cb85be2 3cbbb512 3cbee697 3cc1eb33 3cc4cbe1 3cc783f5 3cca1b8e 3ccc8e7e 3ccee41a 3cd118a5
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 e 10 3cdea52c 3ce16174 3ce3d7b5 3ce60eef 3ce80d70 3ce9d8e4 3ceb7666 3cecea8f 3cee3980 3cef66f3
+t 2 u 20 3cd332bc 3cd52f03 3cd71372 3cd8dd06 3cda911d 3cdc2d02 3cddb58d 3cdf284f 3ce089a3 3ce1d759 3ce3155e 3ce441ba 3ce55ff6 3ce66e4c 3ce76feb 3ce8633b 3ce94b19 3cea2616 3ceaf6c5 3cebbbdd
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 e 10 3cddb641 3ccdca6d 3cbf762f 3cb290c4 3ca6f57d 3c9c8357 3c931c9b 3c8aa68b 3c830916 3c785d27
+t 3 u 20 3cec77af 3ceb4911 3ce8921b 3ce4ce8e 3ce03421 3cdb1690 3cd59016 3ccfda5d 3cc9fed9 3cc4261b 3cbe4f95 3cb8988d 3cb2fab6 3cad8bc3 3ca84255 3ca32efb 3c9e46e5 3c999714 3c951448 3c90c8fe
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 e 10 3c6c0709 3c60ecbb 3c56eea8 3c4df064 3c45d85a 3c3e8f84 3c38012a 3c321aa6 3c2ccb2f 3c2803aa
+t 4 u 20 3c8caa1c 3c88c04c 3c8500f1 3c817358 3c7c1b18 3c75ab9e 3c6f85d3 3c69b491 3c6426ef 3c5ee66c 3c59e39c 3c5526e0 3c50a234 3c4c5d08 3c484aa8 3c4471b5 3c40c6b2 3c3d4f8b 3c3a01e0 3c36e2fc
+e 4 pass-
+end
+scene filter_of_a_silent_submix
+x -1 lock u 1 1 1000 10
+x -1 lock e 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 0 u 10 3a200000 3ad80000 3b42cccd 3b92b334 3bc74313 3bfd1f14 3c196b3b 3c33b039 3c4d0236 3c65239a
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 buffer- a 1
+e 1 voice- a 0
+t 1 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+t 1 u 10 3c7bee22 3c88a68e 3c929c74 3c9bd9bb 3ca462c7 3cac3e5b 3cb374ce 3cba0f6e 3cc0180e 3cc598a9
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 40
+e 2 voice- a 0
+t 2 e 10 silent
+t 2 u 10 silent
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 40
+e 3 voice- a 0
+t 3 e 10 silent
+t 3 u 10 silent
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 buffer+ a 2
+e 4 voice- a 0
+t 4 e 10 3b480000 3bbe0000 3c078000 3c2bf333 3c4cc147 3c6a478c 3c826cff 3c8e6218 3c992515 3ca2d493
+t 4 u 10 3a200000 3ad80000 3b42cccd 3b92b334 3bc74313 3bfd1f14 3c196b3b 3c33b039 3c4d0236 3c65239a
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 e 10 3cab8c1e 3cb36481 3cba740d 3cc0ced8 3cc686f5 3ccbaca9 3cd04e98 3cd479ef 3cd83a8a 3cdb9b15
+t 5 u 10 3c7bee22 3c88a68e 3c929c74 3c9bd9bb 3ca462c7 3cac3e5b 3cb374ce 3cba0f6e 3cc0180e 3cc598a9
+e 5 pass-
+end

@@ -1,0 +1,5791 @@
+scene vol-then-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+end
+scene matrix-then-vol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+end
+scene from-zero
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 0*10
+t 1 s 10 0*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3f000000*10
+t 4 s 10 3f000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3f000000*10
+t 5 s 10 3f000000*10
+e 5 pass-
+end
+scene zero-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 0*10
+t 4 s 10 0*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 0*10
+t 5 s 10 0*10
+e 5 pass-
+end
+scene zero-matrix-vol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+end
+scene from-zero-0
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 0*10
+t 1 s 10 0*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3f000000*10
+t 4 s 10 3f000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3f000000*10
+t 5 s 10 3f000000*10
+e 5 pass-
+end
+scene src-vol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+end
+scene src-vol-zero
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 0*10
+t 1 s 10 0*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3f000000*10
+t 4 s 10 3f000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3f000000*10
+t 5 s 10 3f000000*10
+e 5 pass-
+end
+scene while-zero
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 0*10
+t 1 s 10 0*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+end
+scene while-src-zero
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 0*10
+t 1 s 10 0*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+end
+scene src-zero-start
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 0*10
+t 0 s 10 0*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 0*10
+t 1 s 10 0*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+end
+scene same-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene other-voice
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene other-receiver
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3e800000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3e800000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e800000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e800000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e800000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene two-matrices
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene later-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene later-src-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e800000*10
+t 4 u 10 3d000000*10
+t 4 s 10 3d000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e800000*10
+t 5 u 10 3d000000*10
+t 5 s 10 3d000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e800000*10
+t 6 u 10 3d000000*10
+t 6 s 10 3d000000*10
+e 6 pass-
+end
+scene later-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3d000000*10
+t 4 s 10 3d000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3d000000*10
+t 5 s 10 3d000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3d000000*10
+t 6 s 10 3d000000*10
+e 6 pass-
+end
+scene levels-first
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3e800000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3e800000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e800000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e800000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e800000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene levels-last
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3e800000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3e800000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e800000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e800000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e800000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene vol-mat-vol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3e800000*10
+t 2 u 10 3d000000*10
+t 2 s 10 3d000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3e800000*10
+t 3 u 10 3d000000*10
+t 3 s 10 3d000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e800000*10
+t 4 u 10 3d000000*10
+t 4 s 10 3d000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e800000*10
+t 5 u 10 3d000000*10
+t 5 s 10 3d000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e800000*10
+t 6 u 10 3d000000*10
+t 6 s 10 3d000000*10
+e 6 pass-
+end
+scene vol-mat-mat
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene vol-mat-samevol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene vol-vol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3e000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3e000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene opset
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene stopped
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene before
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3d800000*10
+t 0 s 10 3d800000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3d800000*10
+t 1 s 10 3d800000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene in-pass
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene getter
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3f000000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+m a u 3e800000
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene null-dest-other-send
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 w 10 3e800000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3e800000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e800000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e800000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e800000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene in-vol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene in-vol-late
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene in-srcvol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene in-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene in-matrix-early
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene in-both-early
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene in-both-late
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene in-mat-vol
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene in-other-voice
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene in-levels
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene in-op
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene in-w
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene in-param-ratio
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-volume-is-in-a-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-matrix-is-in-a-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene pending-volume-is-in-channels
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-channels-are-in-a-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-receiver-is-in-a-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene two-sets-out-of-order
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene both-volumes-in-a-pass
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene pending-volume-set-again
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3f000000*10
+t 4 s 10 3f000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-volume-taken-back
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3f000000*10
+t 4 s 10 3f000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene volume-then-committed-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene pending-matrix-volume-commit
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene pending-matrix-commit-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3d800000*10
+t 2 s 10 3d800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene committed-volume-then-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene two-volumes-in-two-sets
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene matrix-and-volume-in-two-sets
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3d800000*10
+t 5 s 10 3d800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3d800000*10
+t 6 s 10 3d800000*10
+e 6 pass-
+end
+scene volume-and-matrix-in-two-sets
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene two-matrices-in-two-sets
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-volume-new-routes
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 silent
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 silent
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 silent
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 silent
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-receiver-new-routes
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 silent
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 silent
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 silent
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 silent
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-receiver-new-source
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ n 0
+e 3 buffer+ n 1
+e 3 voice- n 0
+e 3 voice+ b 40
+e 3 voice- b 0
+t 3 w 10 silent
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ n 0
+e 4 voice- n 0
+e 4 voice+ b 40
+e 4 voice- b 0
+t 4 w 10 silent
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ n 0
+e 5 voice- n 0
+e 5 voice+ b 40
+e 5 voice- b 0
+t 5 w 10 silent
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ n 0
+e 6 voice- n 0
+e 6 voice+ b 40
+e 6 voice- b 0
+t 6 w 10 silent
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-volume-matrix-stopped
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-receiver-volume-stopped
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene pending-matrix-volume-stopped
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3e800000*10
+t 3 u 10 3d800000*10
+t 3 s 10 3d800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3e800000*10
+t 4 u 10 3d800000*10
+t 4 s 10 3d800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3e800000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3e800000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene new-routes-drop-a-pending-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 silent
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 silent
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 silent
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 silent
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene new-routes-drop-a-pending-receiver
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 silent
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 silent
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 silent
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 silent
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene new-source-keeps-its-gains
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ n 0
+e 3 buffer+ n 1
+e 3 voice- n 0
+e 3 voice+ b 40
+e 3 voice- b 0
+t 3 w 10 silent
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ n 0
+e 4 voice- n 0
+e 4 voice+ b 40
+e 4 voice- b 0
+t 4 w 10 silent
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ n 0
+e 5 voice- n 0
+e 5 voice+ b 40
+e 5 voice- b 0
+t 5 w 10 silent
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ n 0
+e 6 voice- n 0
+e 6 voice+ b 40
+e 6 voice- b 0
+t 6 w 10 silent
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene new-routes-have-what-was-set
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3e000000*10
+t 2 s 10 3e000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 silent
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 silent
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 silent
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 silent
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene other-routes-keep-what-waits
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 a 10 3f000000*10
+t 3 w 10 3f000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 a 10 3f000000*10
+t 4 w 10 3f000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 a 10 3f000000*10
+t 5 w 10 3f000000*10
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 a 10 3f000000*10
+t 6 w 10 3f000000*10
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+end
+scene a-new-chain-drops-a-pending-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+x -1 lock w 1 1 1000 10
+x -1 lock a 1 1 1000 10
+e 0 pass+
+e 0 voice+ b 40
+e 0 voice- b 0
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 a 10 3f000000*10
+t 0 w 10 3f000000*10
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ b 40
+e 1 voice- b 0
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 a 10 3f000000*10
+t 1 w 10 3f000000*10
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ b 40
+e 2 voice- b 0
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 a 10 3f000000*10
+t 2 w 10 3f000000*10
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ b 40
+e 3 voice- b 0
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 w 10 3e000000*10
+t 3 u 10 3e000000*10
+t 3 s 10 3e000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ b 40
+e 4 voice- b 0
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 w 10 3e000000*10
+t 4 u 10 3e000000*10
+t 4 s 10 3e000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ b 40
+e 5 voice- b 0
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 w 10 3e000000*10
+t 5 u 10 3e000000*10
+t 5 s 10 3e000000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ b 40
+e 6 voice- b 0
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 w 10 3e000000*10
+t 6 u 10 3e000000*10
+t 6 s 10 3e000000*10
+e 6 pass-
+end
+scene same-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3f000000*10
+t 4 s 10 3f000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3f000000*10
+t 5 s 10 3f000000*10
+e 5 pass-
+end
+scene same-matrix-after
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+end
+scene pending-zero-hides-channels
+x -1 lock z 1 1 1000 10
+x -1 lock y 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 z 10 3f000000*10
+t 0 y 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 z 10 3f000000*10
+t 1 y 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 z 10 3f000000*10
+t 2 y 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 z 10 3f000000*10
+t 3 y 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 z 10 3f000000*10
+t 4 y 10 3f000000*10
+e 4 pass-
+end
+scene pending-zero-hides-channels-resampled
+x -1 lock z 1 1 1000 10
+x -1 lock y 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 z 10 0 3f000000*9
+t 0 y 10 0 3f000000*9
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 z 10 3f000000*10
+t 1 y 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 z 10 3f000000*10
+t 2 y 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 z 10 3f000000*10
+t 3 y 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 z 10 3f000000*10
+t 4 y 10 3f000000*10
+e 4 pass-
+end
+scene pending-zero-hides-channels-filtered
+x -1 lock z 1 1 1000 10
+x -1 lock y 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 z 10 3f800000*10
+t 0 y 10 3f800000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 z 10 3f800000*10
+t 1 y 10 3f800000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 z 10 3f800000*10
+t 2 y 10 3f800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 z 10 3f800000*10
+t 3 y 10 3f800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 z 10 3f800000*10
+t 4 y 10 3f800000*10
+e 4 pass-
+end
+scene pending-zero-from-a-callback
+x -1 lock z 1 1 1000 10
+x -1 lock y 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 z 10 3f800000*10
+t 0 y 10 3f800000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 z 10 3f800000*10
+t 1 y 10 3f800000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 z 10 3f800000*10
+t 2 y 10 3f800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 z 10 3f800000*10
+t 3 y 10 3f800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 z 10 3f800000*10
+t 4 y 10 3f800000*10
+e 4 pass-
+end
+scene v0-channels
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 0*10
+t 4 s 10 0*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 0*10
+t 5 s 10 0*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 0*10
+t 6 s 10 0*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 0*10
+t 7 s 10 0*10
+e 7 pass-
+end
+scene v0-channels-later
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene v0-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene w0-channels
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene w0-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene w0-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene v0-wvolume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene c0-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene c0-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene m0-volume
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene m0-channels
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene sub-w0
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene sub-w0-matrix
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3e800000*10
+t 2 s 10 3e800000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3e800000*10
+t 3 s 10 3e800000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene v0-channels-op
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3f000000*10
+t 4 s 10 3f000000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 0*10
+t 6 s 10 0*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 0*10
+t 7 s 10 0*10
+e 7 pass-
+end
+scene real0
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 0*10
+t 1 s 10 0*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 0*10
+t 2 s 10 0*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 0*10
+t 3 s 10 0*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
+scene v-0
+x -1 lock s 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+e 0 voice+ a 0
+e 0 buffer+ a 1
+e 0 voice- a 0
+t 0 u 10 3f000000*10
+t 0 s 10 3f000000*10
+e 0 pass-
+e 1 pass+
+e 1 voice+ a 0
+e 1 voice- a 0
+t 1 u 10 3f000000*10
+t 1 s 10 3f000000*10
+e 1 pass-
+e 2 pass+
+e 2 voice+ a 0
+e 2 voice- a 0
+t 2 u 10 3f000000*10
+t 2 s 10 3f000000*10
+e 2 pass-
+e 3 pass+
+e 3 voice+ a 0
+e 3 voice- a 0
+t 3 u 10 3f000000*10
+t 3 s 10 3f000000*10
+e 3 pass-
+e 4 pass+
+e 4 voice+ a 0
+e 4 voice- a 0
+t 4 u 10 3e800000*10
+t 4 s 10 3e800000*10
+e 4 pass-
+e 5 pass+
+e 5 voice+ a 0
+e 5 voice- a 0
+t 5 u 10 3e800000*10
+t 5 s 10 3e800000*10
+e 5 pass-
+e 6 pass+
+e 6 voice+ a 0
+e 6 voice- a 0
+t 6 u 10 3e800000*10
+t 6 s 10 3e800000*10
+e 6 pass-
+e 7 pass+
+e 7 voice+ a 0
+e 7 voice- a 0
+t 7 u 10 3e800000*10
+t 7 s 10 3e800000*10
+e 7 pass-
+end
