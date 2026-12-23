@@ -13,7 +13,10 @@
 //! * in an STA a time that runs out leaves the index alone, elsewhere it is
 //!   WAIT_TIMEOUT; an APC gives WAIT_IO_COMPLETION, with S_OK in an STA and
 //!   the last error elsewhere; and a wait that is impossible (a bad handle,
-//!   more than 63 of them) is RPC_S_CALLPENDING at once in an STA.
+//!   more than 63 of them) is RPC_S_CALLPENDING at once in an STA;
+//! * while a window keeps posting to itself or painting, neither the handles
+//!   nor the time are looked at: 3,000,000 messages made a wait of 100 ms last
+//!   6 seconds.
 //!
 //! A posted message that an earlier wait left alone is dispatched by the next
 //! one that may; on Windows that is a matter of luck.
