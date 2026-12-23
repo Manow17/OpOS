@@ -469,7 +469,7 @@ fn usb_pads_fill_the_slots(r: &Reader) -> TestResult {
     wait_devices(devices + 9)?;
     let full = r.until("eight pads", |l| l.present == 0xFF)?;
     // Pad n's left trigger is n + 1. All at once, 20 times over, the last
-    // values stay; the pad without a slot is polled by nobody.
+    // values stay; the pad without a slot has its reports read too.
     for round in 0..20 {
         tell(&each(&|n| format!("pad{n}:lt:{} pad{n}:rt:{round}", n + 1)));
     }
@@ -492,14 +492,19 @@ fn usb_pads_fill_the_slots(r: &Reader) -> TestResult {
         check!(full.pads[slot].product == product, "slot {slot} is a {:#x}, its reports are pad {n}'s", full.pads[slot].product);
     }
     // One goes out of the middle: the ninth, which waited, takes its slot
-    // as a new controller, and the others stay as they are.
+    // as a new controller, with what it said last while it waited, and the
+    // others stay as they are.
     let (n, ninth) = (owners[2], (0..9).find(|n| !owners.contains(n)).unwrap_or(0));
+    tell_waiting(ninth, "lt:200")?;
     tell(&format!("pad{n}:unplug"));
     let newest = full.pads.iter().map(|p| p.instance).max().unwrap_or(0);
     let now = r.until("the ninth pad's slot", |l| l.present == 0xFF && l.pads[2].instance > newest)?;
     check!((0..8).filter(|&s| s != 2).all(|s| now.pads[s].instance == full.pads[s].instance), "another controller changed");
-    tell(&format!("pad{ninth}:lt:200"));
-    check!(r.next(2, 0)?.left_trigger == 200, "slot 2 is not the ninth pad's");
+    let s = r.next(2, 0)?;
+    check!((s.left_trigger, s.right_trigger, s.reports) == (200, 19, 1), "slot 2 is not as the ninth pad said: {:x?}, {} reports", controls(&s), s.reports);
+    check!(r.bytes(2, 0)?.len() == now.pads[2].report as usize, "the ninth pad's report has {} bytes", r.bytes(2, 0)?.len());
+    tell(&format!("pad{ninth}:lt:201"));
+    check!(r.next(2, s.packet)?.left_trigger == 201);
     // Plugged back it is one too many now.
     wait_devices(devices + 8)?;
     tell(&format!("pad{n}:plug:old"));

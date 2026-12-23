@@ -27,6 +27,8 @@ pub struct Gamepad {
     slot: Option<u32>,
     /// What it needs for one, while all are taken.
     entry: Option<Box<Entry>>,
+    /// Its last report while it has no place, for the table when it gets one.
+    last: Vec<u8>,
 }
 
 /// A controller as the table wants it.
@@ -59,8 +61,13 @@ impl Gamepad {
                 ..abi::PadState::zeroed()
             };
         }
-        if let Some(slot) = self.slot {
-            pads::report(slot, self.state, data);
+        match self.slot {
+            Some(slot) => pads::report(slot, self.state, data),
+            // (Within the room made for it: nothing is allocated here.)
+            None => {
+                self.last.clear();
+                self.last.extend_from_slice(&data[..data.len().min(self.last.capacity())]);
+            }
         }
     }
 }
@@ -128,7 +135,8 @@ pub fn attach(dev: &Arc<Device>, iface: &Interface, info: &mut Info) -> Result<b
     let mps = usize::from(ep.max_packet & 0x7FF).max(1);
     let len = pad.report_bytes().next_multiple_of(mps).min(4096) as u16;
     let entry = slot.is_none().then(|| Box::new(entry));
-    if let Err(e) = dev.start_pipe(ep.dci(), len, Driver::Gamepad(Gamepad { pad, state: abi::PadState::zeroed(), slot, entry })) {
+    let last = Vec::with_capacity(if slot.is_none() { usize::from(len) } else { 0 });
+    if let Err(e) = dev.start_pipe(ep.dci(), len, Driver::Gamepad(Gamepad { pad, state: abi::PadState::zeroed(), slot, entry, last })) {
         slot.into_iter().for_each(pads::detach);
         return Err(e);
     }
@@ -156,6 +164,10 @@ pub fn check(dev: &Arc<Device>) {
         dev.with_driver(dci, |d| {
             if let Driver::Gamepad(g) = d {
                 (g.slot, g.entry) = (slot, entry);
+                // What it said before it had a slot.
+                if let Some(slot) = slot.filter(|_| !g.last.is_empty()) {
+                    pads::report(slot, g.state, &g.last);
+                }
             }
         });
     }
