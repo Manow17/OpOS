@@ -231,6 +231,11 @@ impl Instance {
                     (*next).reset_effects();
                 }
                 drop(Voice::end(&*object, next));
+                // The process ends, and took the thread out of the middle of
+                // a pass: the engine lets no voice go then. All of it stays.
+                if (*(*object).voices.get()).has(next.cast_const().cast()) {
+                    return;
+                }
             }
             drop(Box::from_raw((*object).engine.load(Ordering::Acquire)));
             drop(Box::from_raw(object));
