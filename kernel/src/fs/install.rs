@@ -6,7 +6,8 @@
 //! `\OPOS\KERNEL.ELF`, `\OPOS\INITRD.IMG`), so UEFI firmware can boot the
 //! disk. The OpFS volume receives the boot programs in `\OpOS\Programs`
 //! and the system sounds in `\Windows\Media`, where the registry names
-//! them (`opos_winabi::sounds`).
+//! them (`opos_winabi::sounds`), and an empty `\Temp`, which TEMP and TMP
+//! name.
 //!
 //! Everything on the target disk is lost. The disk OpOS is running from
 //! is refused.
@@ -14,6 +15,7 @@
 use super::{KernelDisk, PartDisk, clock, mount_disk, unmount_disk};
 use crate::drivers::block;
 use crate::mm::phys_to_virt;
+use crate::proc::params::TEMP_DIR;
 use alloc::format;
 use alloc::string::String;
 use opos_storage::fat::Fat;
@@ -99,6 +101,7 @@ pub fn install(disk: usize) -> Result<Report, String> {
     let mut sys = Opfs::format(part(1), &opts, clock).map_err(|e| format!("formatting OpFS: {e:?}"))?;
     let os = sys.create(opfs::ROOT, "OpOS", opfs::Kind::Dir).map_err(|e| format!("{e:?}"))?;
     let programs = sys.create(os, "Programs", opfs::Kind::Dir).map_err(|e| format!("{e:?}"))?;
+    sys.create(opfs::ROOT, TEMP_DIR, opfs::Kind::Dir).map_err(|e| format!("{e:?}"))?;
     let mut media = opfs::ROOT;
     for part in DIR_PARTS {
         media = sys.create(media, part, opfs::Kind::Dir).map_err(|e| format!("{e:?}"))?;

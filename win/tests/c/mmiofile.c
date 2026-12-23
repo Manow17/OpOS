@@ -282,9 +282,6 @@ static void renaming(void)
 
 int main(void)
 {
-    char temp[MAX_PATH];
-    GetTempPathA(sizeof temp, temp);
-    CreateDirectoryA(temp, NULL); /* OpOS names one that nothing makes yet */
     setvbuf(stdout, NULL, _IONBF, 0);
     GetModuleFileNameA(NULL, here, MAX_PATH);
     char *stem = strrchr(here, '\\') ? strrchr(here, '\\') + 1 : here;
