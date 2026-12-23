@@ -1,10 +1,10 @@
-//! DirectInput, `hid.dll` and raw input on real reports. Piece 12 owns this file.
+//! DirectInput's force feedback on real motors. (What DirectInput reads of
+//! a controller is in `usb.rs` and `xbox.rs`, with the other ways to read
+//! it.) Piece 12 owns this file.
 
-use super::{Scenario, program};
+use super::{Scenario, done, program};
 use crate::sound::Do;
 
 pub fn scenarios() -> Vec<Scenario> {
-    vec![program("usb", &["padusb"], &[Do::Run("{padusb}")], |_, log| {
-        log.after("padusb: done, ").map(|said| vec![said.to_string()]).ok_or("padusb did not finish".into())
-    })]
+    vec![program("rumble", &["padrumble"], &[Do::Run("{padrumble} hid ds4 dualsense xbox360 xbox360w xboxone xboxseries")], done)]
 }

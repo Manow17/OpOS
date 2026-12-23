@@ -2,13 +2,10 @@
    the model given as the argument:
    every button, trigger and stick value through all three DLLs, packet
    numbers, the guide button through ordinal 100, keystrokes, rumble,
-   capabilities, and the controller unplugged and plugged back.
-   The program asks the harness with OPOS-INJECT lines in OpOS's log. Runs
+   capabilities, and the controller unplugged and plugged back. Runs
    in the controllers' step (`cargo xtask pads`), in OpOS only. */
-#include <windows.h>
+#include "harness.h"
 #include <xinput.h>
-#include <stdio.h>
-#include <string.h>
 
 typedef DWORD (WINAPI *GET)(DWORD, XINPUT_STATE *);
 static const char *const NAMES[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
@@ -16,7 +13,7 @@ static const char *const NAMES[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1
 static HMODULE dll[DLLS];
 static GET get[DLLS];
 static DWORD user; /* the controller's */
-static char plug[40];
+static const char *model = "hid";
 static int failures;
 
 #define CHECK(ok, ...) \
@@ -27,14 +24,6 @@ static int failures;
             printf("\n"); \
         } \
     } while (0)
-
-/* Asks the harness to move the controller. */
-static void ask(const char *spec)
-{
-    char line[256];
-    snprintf(line, sizeof line, "OPOS-INJECT %s", spec);
-    OutputDebugStringA(line);
-}
 
 static DWORD connected(void)
 {
@@ -56,17 +45,12 @@ static DWORD connection(DWORD before, DWORD ms)
     return now;
 }
 
-/* Plugs the controller in; the users then. An Xbox One pad is there from its
-   first report on, so it reports until it is: a player touches it. */
-static DWORD plug_in(DWORD before)
+/* For plug_in: there are more users than `without` it. */
+static DWORD without;
+
+static int came(void)
 {
-    DWORD now = before;
-    ask(plug);
-    for (int i = 0; i < 50 && now == before; i++) {
-        ask("pad0:neutral");
-        now = connection(before, 200);
-    }
-    return now;
+    return connected() != without;
 }
 
 /* Asks for `spec` and waits until every DLL shows `want`. */
@@ -195,8 +179,12 @@ static void others(void)
         DWORD r = ((CAPS)(void *)GetProcAddress(dll[d], "XInputGetCapabilities"))(user, XINPUT_FLAG_GAMEPAD, &c);
         CHECK(r == 0 && c.Type == XINPUT_DEVTYPE_GAMEPAD && c.SubType == XINPUT_DEVSUBTYPE_GAMEPAD, "%s capabilities: %lu, %u, %u", NAMES[d], r, c.Type, c.SubType);
         SET set = (SET)(void *)GetProcAddress(dll[d], "XInputSetState");
-        DWORD on = set(user, &v), off = set(user, &none);
-        CHECK(on == 0 && off == 0, "%s rumble: %lu, %lu", NAMES[d], on, off);
+        /* (The HID model has no motors, which is no error.) */
+        int motors = strcmp(model, "hid") != 0;
+        r = set(user, &v);
+        CHECK(r == 0 && (!motors || motors_do(model, 30000, 60000)), "%s rumble: %lu", NAMES[d], r);
+        r = set(user, &none);
+        CHECK(r == 0 && (!motors || motors_do(model, 0, 0)), "%s rumble's end: %lu", NAMES[d], r);
     }
 }
 
@@ -206,13 +194,13 @@ static void unplugging(void)
     XINPUT_STATE s;
     DWORD with = connected();
     ask("pad0:a:down pad0:unplug");
-    DWORD without = connection(with, 10000);
+    without = connection(with, PATIENCE);
     CHECK(without == (with & ~(1u << user)), "users %lx, then %lx without it", with, without);
     for (int d = 0; d < DLLS; d++) {
         DWORD r = get[d](user, &s);
         CHECK(r == ERROR_DEVICE_NOT_CONNECTED, "%s without it: %lu", NAMES[d], r);
     }
-    CHECK(plug_in(without) == with, "it did not come back");
+    CHECK(plug_in(model, came) && connected() == with, "it did not come back");
     g.wButtons = XINPUT_GAMEPAD_B;
     expect("pad0:b:down", &g);
 }
@@ -227,14 +215,14 @@ int main(int argc, char **argv)
         dll[d] = LoadLibraryA(NAMES[d]);
         get[d] = (GET)(void *)GetProcAddress(dll[d], "XInputGetState");
     }
-    DWORD before = connected();
-    snprintf(plug, sizeof plug, "pad0:plug:%s", argc > 1 ? argv[1] : "hid");
-    DWORD came = plug_in(before) & ~before;
-    if (!came) {
+    if (argc > 1)
+        model = argv[1];
+    without = connected();
+    if (!plug_in(model, came)) {
         printf("no controller came\n");
         return 1;
     }
-    while (!(came >> user & 1))
+    for (DWORD now = connected() & ~without; !(now >> user & 1);)
         user++;
     for (int i = 0; i < (int)(sizeof sections / sizeof *sections); i++) {
         printf("%s\n", sections[i].name);

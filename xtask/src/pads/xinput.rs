@@ -16,5 +16,5 @@ pub fn scenarios() -> Vec<Scenario> {
 
 /// The program checks it all and ends with 1 if anything is wrong.
 fn every_control(_: &Recording, _: &Log) -> Result<Vec<String>, String> {
-    Ok(vec!["every control through XInput's three DLLs".into()])
+    Ok(vec!["every control and the motors through XInput's three DLLs".into()])
 }
