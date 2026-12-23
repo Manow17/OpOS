@@ -39,6 +39,7 @@ use crate::stream::{CreateStreamOnHGlobal, StreamTable};
 use crate::sys::*;
 pub use crate::table::own_class;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::offset_of;
@@ -245,8 +246,9 @@ pub fn sweep() {
 struct Interface {
     iid: Guid,
     number: u64,
-    /// Without references for IUnknown, which is the stub's own.
-    kept: Kept,
+    /// Without references for IUnknown, which is the stub's own. Shared, as
+    /// the stub's, with a thread that is just unmarshaling it.
+    kept: Arc<Kept>,
     /// The references that packets not yet used are good for.
     strong: u32,
     weak: u32,
@@ -258,7 +260,7 @@ struct Stub {
     home: Home,
     /// The object's IUnknown, which is what it is known by.
     object: usize,
-    kept: Kept,
+    kept: Arc<Kept>,
     /// CoLockObjectExternal calls not yet taken back; below 0, those too many
     /// took what packets were good for.
     locks: i64,
@@ -329,7 +331,7 @@ unsafe fn hold(object: *mut c_void, home: Home) -> Result<u64, i32> {
         return Ok(number);
     }
     let number = stubs.next();
-    stubs.list.push(Stub { number, home, object: address, kept: Kept::new(home, [Some(unknown), None]), locks: 0, held: 1, interfaces: Vec::new() });
+    stubs.list.push(Stub { number, home, object: address, kept: Arc::new(Kept::new(home, [Some(unknown), None])), locks: 0, held: 1, interfaces: Vec::new() });
     Ok(number)
 }
 
@@ -393,7 +395,7 @@ unsafe fn write_standard(stream: &Com, iid: &Guid, object: *mut c_void, number: 
     let at = match stub.interfaces.iter().position(|f| f.iid == *iid) {
         Some(at) => at,
         None => {
-            let kept = Kept::new(home, spare.take().unwrap_or_default());
+            let kept = Arc::new(Kept::new(home, spare.take().unwrap_or_default()));
             stub.interfaces.push(Interface { iid: *iid, number: next, kept, strong: 0, weak: 0 });
             stub.interfaces.len() - 1
         }
@@ -430,14 +432,14 @@ fn use_standard(packet: &Standard) -> Result<Com, i32> {
         let f = s.interfaces.iter_mut().find(|f| f.number == which)?;
         f.strong = f.strong.saturating_sub(packet.refs);
         s.held += 1;
-        // Held, the stub and so this pointer stay until `unhold`.
-        let kept = if f.iid == IID_IUNKNOWN { &s.kept } else { &f.kept };
-        kept.refs[0].as_ref().map(Com::raw)
+        // Another thread that gives the last packet back takes the stub away
+        // although it is held: its references stay until this one has its own.
+        Some(if f.iid == IID_IUNKNOWN { s.kept.clone() } else { f.kept.clone() })
     });
     drop(stubs);
-    let Some(pointer) = kept else { return Err(CO_E_OBJNOTCONNECTED) };
-    // SAFETY: the stub holds a reference to it.
-    let interface = unsafe { Com::share(pointer) }.ok_or(CO_E_OBJNOTCONNECTED);
+    let Some(kept) = kept else { return Err(CO_E_OBJNOTCONNECTED) };
+    let interface = kept.refs[0].clone().ok_or(CO_E_OBJNOTCONNECTED);
+    drop(kept);
     unhold(number, Went::Out);
     interface
 }
