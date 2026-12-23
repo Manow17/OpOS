@@ -460,6 +460,16 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     Ok(report)
 }
 
+/// Whether the kernel's `result` says that each of `tests` ran and passed: one
+/// whose name it does not know it leaves out.
+fn all_passed(tests: &[&str], result: &str) -> Result<(), String> {
+    let count = |key| crate::parse_kv(result, key);
+    if (count("pass"), count("fail")) == (Some(tests.len() as u64), Some(0)) {
+        return Ok(());
+    }
+    Err(format!("the kernel's tests ({} by name): {}", tests.len(), result.trim()))
+}
+
 /// How long a boot may take.
 const BOOT: Duration = Duration::from_secs(90);
 
@@ -477,12 +487,11 @@ impl Guest<'_> {
     fn run(&mut self, s: &Scenario, programs: &BTreeMap<&str, Program>) -> Result<(), String> {
         let limit = Duration::from_secs(s.seconds);
         let steps = match s.opos {
-            Opos::KernelTests(_) => {
+            Opos::KernelTests(tests) => {
                 self.wait("OPOS-TEST-BEGIN")?;
                 self.end = Instant::now() + limit;
                 let result = self.wait("OPOS-TEST-RESULT")?;
-                let count = |key| crate::parse_kv(&result, key).unwrap_or(0);
-                return if count("pass") > 0 && count("fail") == 0 { Ok(()) } else { Err(format!("the kernel's tests: {}", result.trim())) };
+                return all_passed(tests, &result);
             }
             Opos::Shell(steps) => steps,
         };
@@ -627,6 +636,15 @@ mod tests {
         // Two stops: either one counts.
         let twice = log(&[&format!("{STOPPED} 9 passes, missed host=0 own=1"), &format!("{STOPPED} 9 passes, missed host=0 own=0")]);
         assert!(blame(&twice, good()).is_err());
+    }
+
+    #[test]
+    fn a_kernel_test_that_is_not_there_is_missed() {
+        let result = |text: &str| all_passed(&["hda_outputs", "hda_silence"], text);
+        assert_eq!(result("OPOS-TEST-RESULT pass=2 fail=0"), Ok(()));
+        for bad in ["OPOS-TEST-RESULT pass=1 fail=0", "OPOS-TEST-RESULT pass=1 fail=1", "OPOS-TEST-RESULT pass=2 fail=1", "OPOS-TEST-RESULT"] {
+            assert!(result(bad).unwrap_err().contains(bad), "{bad}");
+        }
     }
 
     #[test]
