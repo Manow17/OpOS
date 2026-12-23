@@ -1,6 +1,6 @@
 [package]
 name = "opos-winmm"
-description = "OpOS winmm.dll: multimedia timers, waveOut, PlaySound, RIFF files and joysticks"
+description = "OpOS winmm.dll: multimedia timers, waveOut, PlaySound, RIFF files (mmio) and joysticks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,9 +13,10 @@ test = false
 bench = false
 
 [dependencies]
-opos-dllrt = { path = "../../win/dllrt" }
-opos-dllmem = { path = "../../win/dllmem" }
-opos-winabi = { path = "../../win/abi" }
-opos-audio = { path = "../../audio/dsp" }
+opos-winabi = { path = "../abi" }
+opos-rtl = { path = "../rtl" }
+opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }
 opos-audioclient = { path = "../../audio/client" }
 opos-pads = { path = "../../input/client" }
+opos-sounds = { path = "../../desktop/sounds" }

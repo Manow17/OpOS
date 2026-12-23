@@ -640,11 +640,12 @@ dependencies = [
 name = "opos-winmm"
 version = "0.1.0"
 dependencies = [
- "opos-audio",
  "opos-audioclient",
  "opos-dllmem",
  "opos-dllrt",
  "opos-pads",
+ "opos-rtl",
+ "opos-sounds",
  "opos-winabi",
 ]
 

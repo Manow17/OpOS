@@ -1,0 +1,12 @@
+/* Resources of mmplay.c: WAV files of 8 samples of silence (8000 Hz,
+   16-bit, mono), by name and by number and under the older type name, and
+   one that is no WAV file. */
+#include <windows.h>
+
+#define SILENT_WAV \
+    BEGIN "RIFF", 52L, "WAVE", "fmt ", 16L, 1, 1, 8000L, 16000L, 2, 16, "data", 16L, 0L, 0L, 0L, 0L END
+
+Silence WAVE SILENT_WAV
+101 WAVE SILENT_WAV
+Older SOUND SILENT_WAV
+Broken WAVE BEGIN "this is no WAV file, only text\0" END
