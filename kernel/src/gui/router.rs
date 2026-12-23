@@ -315,7 +315,7 @@ pub fn start() {
         s.y = h / 2;
         publish(s, 0);
     }
-    crate::sched::spawn_with("raw input", 12, None, move || {
+    crate::sched::spawn_with("raw input", crate::sched::SERVICE_PRIORITY, None, move || {
         let mut buf = [input::EMPTY; 32];
         loop {
             let n = reader.wait_read(&mut buf, None, || false);

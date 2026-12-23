@@ -593,7 +593,7 @@ pub fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    sched::spawn_with("net", 11, None, net_thread);
+    sched::spawn_with("net", sched::SERVICE_PRIORITY, None, net_thread);
 }
 
 fn net_thread() {

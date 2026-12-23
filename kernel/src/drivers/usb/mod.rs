@@ -389,7 +389,7 @@ pub fn init() -> usize {
         }
     }
     if n > 0 {
-        sched::spawn("usb", run);
+        sched::spawn_with("usb", sched::SERVICE_PRIORITY, None, run);
     } else {
         IDLE.store(true, Ordering::Release);
     }

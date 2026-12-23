@@ -169,7 +169,7 @@ pub fn init_virtio() -> Option<&'static Device> {
     DEVICE.store(d as *const Device as *mut Device, Ordering::Release);
     CONSOLE_FLUSH.store(true, Ordering::Release);
     d.flush_console();
-    crate::sched::spawn_with("display", 12, None, move || display_thread(d));
+    crate::sched::spawn_with("display", crate::sched::SERVICE_PRIORITY, None, move || display_thread(d));
     Some(d)
 }
 
