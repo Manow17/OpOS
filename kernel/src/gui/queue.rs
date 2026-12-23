@@ -372,7 +372,7 @@ pub fn current() -> Result<Arc<Queue>, NtStatus> {
     })
 }
 
-fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
+pub fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
     Arc::new(Queue {
         tid,
         pid,

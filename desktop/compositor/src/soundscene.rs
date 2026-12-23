@@ -10,8 +10,7 @@
 //!   (`sound-level`), then muted (`sound-level-muted`); up again unmutes,
 //!   and the level goes away by itself;
 //! * a program plays (the harness's `volplay.exe`): the panel lists it
-//!   (`sound-panel-programs`). Until the kernel knows the programs that
-//!   play, the scene prints `OPOS-WAITS` instead;
+//!   (`sound-panel-programs`);
 //! * the light mode: the level (`sound-light-level`) and the panel
 //!   (`sound-light-panel`), whose Settings button opens the Sound page
 //!   (`settings-sound-light`); then dark again (`settings-sound`), its
@@ -24,7 +23,7 @@ use crate::pointer::Pointer;
 use crate::scenes::shot;
 use crate::themescene::Run;
 use crate::windows::Windows;
-use crate::{say, sys};
+use crate::sys;
 use opos_gfx::volume::THUMB;
 use opos_gfx::{Rect, Scene};
 use opos_winabi::theme as t;
@@ -183,18 +182,9 @@ fn programs(r: &mut Run, folder: &str) {
         r.fail("cannot start the player");
         return r.close_panel();
     }
-    for _ in 0..300 {
-        r.frame();
-        if r.panel_height() > empty || sys::exit_code(process).is_some() {
-            break;
-        }
-    }
-    if r.panel_height() > empty {
-        r.settle();
-        shot("sound-panel-programs");
-    } else {
-        say!("OPOS-WAITS: the programs that play in the volume panel (pieces 5, 6 and 15)");
-    }
+    r.until("the panel did not list the player", |s| s.panel_height() > empty);
+    r.settle();
+    shot("sound-panel-programs");
     r.close_panel();
     r.until("the player did not end", |_| sys::exit_code(process).is_some());
     sys::close(process);

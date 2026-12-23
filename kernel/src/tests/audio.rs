@@ -13,6 +13,7 @@
 use super::{TestResult, Tests};
 use crate::audio::{self, Handle, Program, abi};
 use crate::arch::cpu;
+use crate::fwcfg;
 use crate::mm::pmm;
 use crate::ntstatus as nt;
 use crate::proc::event::Event;
@@ -667,10 +668,10 @@ fn audio_handles_in_every_order() -> TestResult {
 }
 
 fn audio_on_the_hda_card() -> TestResult {
-    let Some(card) = audio::outputs().into_iter().find(|o| o.kind != abi::KIND_NULL) else {
-        kprintln!("OPOS-WAITS: a sound card (HD Audio driver)");
-        return Ok(());
-    };
+    if !fwcfg::has_flag("opos.sound") {
+        return Ok(()); // only the sound step's machine has a card
+    }
+    let card = audio::outputs().into_iter().find(|o| o.kind != abi::KIND_NULL).ok_or("no sound card")?;
     play_on(card.id)?;
     kill_players_on(card.id)?;
     kill_mixer_on(card.id)

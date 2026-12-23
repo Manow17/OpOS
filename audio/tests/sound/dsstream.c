@@ -52,9 +52,9 @@ static BOOL CALLBACK need_a_card(GUID *id, const wchar_t *name, const wchar_t *m
         return TRUE;
     printf("dsstream: on \"%ls\"\n", name);
     if (wcsncmp(name, L"No sound card", 13) == 0) {
-        printf("OPOS-WAITS: the kernel's audio, its driver and the mixer (pieces 4 to 6)\n");
+        printf("dsstream: there is no sound card\n");
         fflush(stdout);
-        ExitProcess(0);
+        ExitProcess(1);
     }
     return FALSE;
 }

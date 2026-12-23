@@ -8,6 +8,7 @@
 //! | [`voice`] | one stream: its ring, its volumes, its resampler, what was mixed |
 //! | [`list`] | the streams of a pass, handed from the second thread to the first |
 //! | [`engine`] | the pass: what is due, the mix, what came too late |
+//! | [`faults`] | what came too late, kept for the log |
 //!
 //! Three rules hold everywhere here:
 //!
@@ -26,6 +27,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod engine;
+pub mod faults;
 pub mod list;
 pub mod shared;
 pub mod voice;
@@ -34,6 +36,7 @@ pub mod voice;
 mod tests;
 
 pub use engine::{Device, Engine, Report};
+pub use faults::{By, Fault, Faults};
 pub use list::{Entry, List, Mailbox};
 pub use shared::Shared;
 pub use voice::Voice;

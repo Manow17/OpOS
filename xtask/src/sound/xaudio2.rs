@@ -7,7 +7,7 @@
 //! out of it. A pass that came too late, which the engine counts itself, is
 //! the host's fault: the scenario is then played again.
 
-use super::{Do, Log, Opos, Recording, Scenario, host_stall, waits};
+use super::{Do, Log, Opos, Recording, Scenario, host_stall};
 
 type Checked = Result<Vec<String>, String>;
 
@@ -36,9 +36,6 @@ pub fn scenarios() -> Vec<Scenario> {
 
 /// The graphs with these seeds are in the recording, each in one piece.
 fn heard(r: &Recording, log: &Log, graphs: &[(u64, &str)]) -> Checked {
-    if r.is_silent() && !log.has("audiodg: ") {
-        return Err(waits("the kernel's audio, its driver and the mixer (pieces 4 to 6)"));
-    }
     let found = graphs.iter().map(|&(seed, dll)| {
         let at = r.find_exact(&graph(seed)).ok_or(format!("the graph played through {dll} is not in the recording in one piece"))?;
         Ok(format!("{dll}: {FRAMES} frames of a graph exact, from frame {at} of the WAV"))
@@ -55,7 +52,7 @@ fn late(log: &Log) -> bool {
 
 /// What the graph of `xa2graph.h` gives: stereo noise and mono noise, each
 /// a quarter as loud as it could be, added up.
-fn graph(seed: u64) -> Vec<i16> {
+pub(super) fn graph(seed: u64) -> Vec<i16> {
     let (stereo, mono) = (noise(seed, 2 * FRAMES), noise(seed + 1, FRAMES));
     stereo.iter().enumerate().map(|(i, s)| s + mono[i / 2]).collect()
 }
@@ -91,8 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn silence_waits_only_without_a_mixer() {
-        assert!(run(vec![0; 64], &[]).unwrap_err().contains("OPOS-WAITS"));
-        assert!(!run(vec![0; 64], &["audiodg: stopped after 9 passes, missed host=0 own=0"]).unwrap_err().contains("WAITS"));
+    fn silence_is_a_failure() {
+        assert!(run(vec![0; 64], &[]).unwrap_err().contains("not in the recording"));
     }
 }

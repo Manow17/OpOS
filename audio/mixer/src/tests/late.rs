@@ -1,7 +1,7 @@
 //! Late wakings: silence instead of old samples, counted and blamed.
 
 use super::rig::*;
-use crate::{Engine, PERIOD_TIME};
+use crate::{By, Engine, Fault, PERIOD_TIME};
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_winabi::audio::*;
@@ -33,7 +33,56 @@ fn a_late_mixer_is_heard_as_silence() {
         let sound: Vec<u8> = card.heard[..whole].chunks(1920).filter(|p| !silent(p)).flatten().copied().collect();
         assert!(sound == data[..sound.len()], "seed {seed}: samples lost or repeated");
         assert!(missed > 0 && (missed as usize).abs_diff(gaps) <= 1, "seed {seed}: {missed} counted, {gaps} heard");
+        // Each silent period was noted as that one.
+        let (faults, more) = engine.faults().all();
+        assert_eq!((faults.iter().map(|f| f.count).sum::<u64>(), more), (missed.into(), 0));
+        for (n, _) in card.heard[..whole].chunks(1920).enumerate().filter(|(_, p)| silent(p)) {
+            assert!(faults.iter().any(|f| f.by == By::Own && (f.first..=f.last).contains(&(n as u64))), "seed {seed}: the silence in period {n} was not noted");
+        }
     }
+}
+
+/// A program that writes nothing for a while: its stream's silence is noted
+/// with the periods it is in, the other stream has none.
+#[test]
+fn a_starved_stream_is_noted() {
+    let data = Random(5).bytes(48_000 * 4);
+    let mut programs: Vec<Program> = (1..=2).map(|id| Program::new(id, format(RATE, 2, SAMPLE_I16, 4800), data.clone())).collect();
+    let (mut card, mut engine) = (Card::new(BITS_16), Engine::new());
+    programs.iter_mut().for_each(|p| p.write(960 + 100 * u64::from(p.id - 1)));
+    let l = list(&programs, FULL);
+    card.start(&mut engine, &l);
+    programs[0].write(u64::MAX);
+    // Stream 2 has 1,060 frames: periods 0 and 1, and 100 frames of 2.
+    for turn in 0..20 {
+        if turn >= 5 {
+            programs[1].write(u64::MAX);
+        }
+        programs[0].write(u64::MAX);
+        card.play(480);
+        card.pass(&mut engine, &l);
+    }
+    let (faults, _) = engine.faults().all();
+    assert_eq!(faults, [Fault { by: By::Stream(2), first: 2, last: 6, count: 5 * 480 - 100 }]);
+}
+
+/// More faults than there is room for are counted; opening a device
+/// forgets them.
+#[test]
+fn faults_have_an_end() {
+    let (mut card, mut engine) = (Card::new(BITS_16), Engine::new());
+    let l = list(&[], FULL);
+    card.start(&mut engine, &l);
+    for _ in 0..300 {
+        card.play(480 * 2);
+        card.pass(&mut engine, &l);
+        card.play(480);
+        card.pass(&mut engine, &l);
+    }
+    let (kept, more) = engine.faults().all();
+    assert_eq!((kept.len(), more), (256, 44));
+    engine.open(card.device());
+    assert_eq!(engine.faults().all(), (&[][..], 0));
 }
 
 /// One pass `frames` after the last, of whose interrupts `late` came late;

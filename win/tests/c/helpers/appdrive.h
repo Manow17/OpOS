@@ -71,18 +71,19 @@ static void ad_where(char *dir, char *suffix)
     dir[base - me] = 0;
 }
 
-/* Starts program `name` (with this driver's toolchain), its standard
-   output and error into a pipe. */
-static void ad_start(App *a, const char *name)
+/* Starts program `name` (with this driver's toolchain) with the arguments
+   `args` in this program's directory, its standard output and error into a
+   pipe. */
+static void ad_run(App *a, const char *name, const char *args)
 {
-    char dir[MAX_PATH], suffix[32], exe[MAX_PATH], cmd[MAX_PATH + 2];
+    char dir[MAX_PATH], suffix[32], exe[MAX_PATH], cmd[2 * MAX_PATH + 1024];
     SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
     STARTUPINFOA si;
     HANDLE w;
     memset(a, 0, sizeof *a);
     ad_where(dir, suffix);
     sprintf(exe, "%s%s%s.exe", dir, name, suffix);
-    sprintf(cmd, "\"%s\"", exe);
+    sprintf(cmd, "\"%s\"%s%.1000s", exe, *args ? " " : "", args);
     if (!CreatePipe(&a->out, &w, &sa, 0))
         ad_fail(a, "CreatePipe");
     SetHandleInformation(a->out, HANDLE_FLAG_INHERIT, 0);
@@ -97,6 +98,11 @@ static void ad_start(App *a, const char *name)
         exit(1);
     }
     CloseHandle(w);
+}
+
+static void ad_start(App *a, const char *name)
+{
+    ad_run(a, name, "");
     printf("started %s\n", name);
 }
 
