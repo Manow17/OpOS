@@ -98,6 +98,7 @@ const TESTS: Tests = &[
     ("heap_large_aligned_allocations", heap_large_aligned_allocations),
     ("spinlock_exclusion_and_irq_restore", spinlock_exclusion_and_irq_restore),
     ("tsc_calibration_plausible", tsc_calibration_plausible),
+    ("tsc_calibration_when_the_host_stalls", tsc_calibration_when_the_host_stalls),
     ("glyph_rendering_matches_font", glyph_rendering_matches_font),
     ("acpi_tables_valid", acpi_tables_valid),
     ("acpi_cpu_count_matches_harness", acpi_cpu_count_matches_harness),
@@ -703,6 +704,25 @@ fn tsc_calibration_plausible() -> TestResult {
     time::busy_wait_us(5_000);
     let dt = time::now_us() - t0;
     check!((5_000..50_000).contains(&dt), "5 ms busy wait measured {dt} us");
+    Ok(())
+}
+
+/// Most rounds of a calibration may be held up by the host.
+fn tsc_calibration_when_the_host_stalls() -> TestResult {
+    let settled = |rounds: &[u64]| {
+        let mut left = rounds.iter().copied();
+        (time::settle(|| left.next().unwrap_or(1)), left.count())
+    };
+    let got = settled(&[34_240_000, 34_241_500, 1]);
+    check!(got == (34_240_000, 1), "a quiet machine: {got:?}");
+    let got = settled(&[40_314_000, 34_240_000, 41_174_400, 35_596_400, 34_239_000, 1]);
+    check!(got == (34_239_000, 1), "three rounds of five held up: {got:?}");
+    let mut n = 0;
+    let got = time::settle(|| {
+        n += 1;
+        n * 1000
+    });
+    check!(n == 20 && got == 11_000, "no two alike: {got} after {n}");
     Ok(())
 }
 

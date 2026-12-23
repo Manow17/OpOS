@@ -20,16 +20,14 @@ pub fn init() -> u64 {
     hz
 }
 
-/// Counts TSC ticks across three 10 ms PIT channel-2 one-shots and keeps
-/// the median.
+/// Counts TSC ticks across 10 ms PIT channel-2 one-shots.
 fn calibrate_with_pit() -> u64 {
     let count = (PIT_HZ * WINDOW_MS / 1000) as u16;
-    let mut samples = [0u64; 3];
     // SAFETY: PIT channel 2 and the port-0x61 gate are standard PC hardware.
     unsafe {
         let saved = inb(0x61);
         outb(0x61, (saved & !0x02) | 0x01); // gate on, speaker off
-        for s in samples.iter_mut() {
+        let ticks = settle(|| {
             outb(0x43, 0b1011_0000); // channel 2, lo/hi byte, mode 0, binary
             outb(0x42, count as u8);
             outb(0x42, (count >> 8) as u8);
@@ -42,12 +40,29 @@ fn calibrate_with_pit() -> u64 {
                     break;
                 }
             }
-            *s = rdtsc() - start;
-        }
+            rdtsc() - start
+        });
         outb(0x61, saved);
+        (ticks * 1000 / WINDOW_MS).max(1)
+    }
+}
+
+/// The first value two measurements agree on, to 1 in 2,000. Whatever
+/// holds the computer up during one (the host of a virtual machine, the
+/// firmware) lengthens it, each by another amount: when a machine is busy
+/// most can be wrong, and then their median is too. The median all the
+/// same if no two of 20 agree.
+pub fn settle(mut measure: impl FnMut() -> u64) -> u64 {
+    let mut samples = [0u64; 20];
+    for n in 0..samples.len() {
+        let new = measure();
+        if let Some(&same) = samples[..n].iter().find(|s| s.abs_diff(new) <= new / 2000) {
+            return new.min(same);
+        }
+        samples[n] = new;
     }
     samples.sort_unstable();
-    (samples[1] * 1000 / WINDOW_MS).max(1)
+    samples[samples.len() / 2]
 }
 
 pub fn tsc_hz() -> u64 {
