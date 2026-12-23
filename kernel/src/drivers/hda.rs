@@ -37,7 +37,7 @@ use crate::arch::cpu::rdtsc;
 use crate::audio::{self, Card};
 use crate::mm::PAGE_SIZE;
 use crate::ntstatus::{self, NtStatus};
-use crate::sched::{self, Mutex, WaitQueue};
+use crate::sched::{self, Mutex, WaitQueue, WaitResult};
 use crate::sync::SpinLock;
 use crate::{irq, time};
 use alloc::string::String;
@@ -480,7 +480,10 @@ impl Hda {
         self.immediate.store(true, Ordering::Relaxed);
     }
 
-    /// Takes every response out of the RIRB. True if one was unsolicited.
+    /// Takes every response out of the RIRB. True if one was unsolicited:
+    /// the caller then wakes `wake`, once it has let go of the rings. Nobody
+    /// else will, as the interrupt finds nothing left to do.
+    #[must_use]
     fn drain(&self, rings: &mut Rings) -> bool {
         // The status first: a response that comes after this look at the
         // write pointer sets it again. (QEMU also sends no further verb
@@ -513,16 +516,20 @@ impl Hda {
 
     /// Sends a command through the CORB and waits for the codec's answer.
     fn ask(&self, codec: u8, command: u32) -> Option<u32> {
-        {
+        let unsolicited = {
             let mut rings = self.rings.lock();
             // An answer that came too late for the last question goes now.
-            self.drain(&mut rings);
+            let unsolicited = self.drain(&mut rings);
             rings.answer = None;
             rings.asked = Some(codec);
             let at = (self.regs.read::<u16>(CORBWP) + 1) % rings.entries;
             self.rings_page.write(CORB + usize::from(at) * 4, command);
             fence(Ordering::SeqCst);
             self.regs.write(CORBWP, at);
+            unsolicited
+        };
+        if unsolicited {
+            self.wake.wake_all();
         }
         let mut answer = None;
         wait_ms(ANSWER_MS, || {
@@ -618,11 +625,20 @@ impl Hda {
         // What changed before the reports were on.
         self.look_at_jacks();
         loop {
-            self.wake.wait_until(|| !self.rings.lock().events.is_empty());
+            self.await_report(None);
+            self.look_at_jacks();
+        }
+    }
+
+    /// Waits until a jack has reported a change and its plug sits still, for
+    /// `ms` at most if that is given.
+    pub fn await_report(&self, ms: Option<u64>) {
+        let deadline = ms.map(|ms| rdtsc().saturating_add(time::us_to_ticks(ms * 1000)));
+        let reported = self.wake.wait_timeout(|| !self.rings.lock().events.is_empty(), deadline, || false);
+        if reported == WaitResult::Satisfied {
             // A plug makes contact several times on its way in.
             sched::sleep_ms(50);
             self.rings.lock().events.clear();
-            self.look_at_jacks();
         }
     }
 
@@ -794,6 +810,29 @@ impl Hda {
     pub fn record_periods(&self, room: usize) -> Vec<u64> {
         let new = Vec::with_capacity(room);
         core::mem::replace(&mut *self.times.lock(), new)
+    }
+
+    /// For the self-tests, as QEMU's codecs never report anything: an
+    /// unsolicited response that nobody has taken out of the RIRB yet. The
+    /// write pointer is the device's, so the reading goes back by one entry.
+    pub fn pretend_report(&self) {
+        const UNSOLICITED: u64 = 1 << (32 + 4);
+        let mut rings = self.rings.lock();
+        self.rings_page.write(RIRB + usize::from(rings.read) * 8, UNSOLICITED);
+        rings.read = (rings.read + rings.entries - 1) % rings.entries;
+    }
+
+    /// Asks each output's codec who made it, for the self-tests: a verb
+    /// whose answer is always the same and never 0.
+    pub fn vendors(&self) -> Vec<Option<u32>> {
+        let _control = self.control.lock();
+        let vendor = Verb::parameter(0, opos_hda::verb::parameter::VENDOR);
+        self.ports.iter().map(|p| self.wire(p).ask(vendor)).collect()
+    }
+
+    /// Whether verbs go through the rings.
+    pub fn uses_rings(&self) -> bool {
+        !self.immediate.load(Ordering::Relaxed)
     }
 
     /// The link's own clock, which the streams run on: 24 MHz, 32 bits

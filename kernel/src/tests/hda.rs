@@ -28,7 +28,10 @@
 //!   never written.
 //! * `hda_interrupts`: one for each period and how late they come
 //!   (OPOS-METRIC `hda`), none once the card has stopped.
+//! * `hda_jack_report`: a jack's report that a verb finds in the ring before
+//!   the interrupt does wakes who waits for it.
 
+use super::objects::eventually;
 use super::{TestResult, Tests};
 use crate::arch::cpu::rdtsc;
 use crate::audio::Card;
@@ -52,6 +55,7 @@ pub const TESTS: Tests = &[
     ("hda_ring_wraps", hda_ring_wraps),
     ("hda_positions", hda_positions),
     ("hda_interrupts", hda_interrupts),
+    ("hda_jack_report", hda_jack_report),
 ];
 
 macro_rules! check {
@@ -514,6 +518,26 @@ fn watch_positions(i: usize, card: &Arc<Hda>, rate: u32) -> TestResult {
     let slack = u64::from(rate) / 10;
     check!(end < due + slack, "{end} frames, the clock says {due}");
     check!(end + slack > due, "behind: {end} frames, the clock says {due}");
+    Ok(())
+}
+
+fn hda_jack_report() -> TestResult {
+    for (i, (card, _)) in cards()?.into_iter().enumerate() {
+        check!(card.uses_rings(), "card {i}: its command rings do not work");
+        // Long enough never to end by itself before it is looked at.
+        let waiter = {
+            let card = card.clone();
+            sched::spawn("hda report", move || card.await_report(Some(10_000)))
+        };
+        check!(eventually(5_000, || waiter.state() == sched::State::Blocked), "card {i}: the thread does not wait for a report");
+        // No interrupt comes for this one, so the next verb must find it, and
+        // has woken the thread when it returns.
+        card.pretend_report();
+        let vendors = card.vendors();
+        check!(waiter.state() != sched::State::Blocked, "card {i}: a report was taken out of the ring and nobody was woken");
+        check!(vendors.iter().all(|v| v.is_some_and(|v| v != 0)), "card {i}: the verb beside the report got {vendors:x?}");
+        waiter.join();
+    }
     Ok(())
 }
 

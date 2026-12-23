@@ -137,6 +137,7 @@ const HDA: Opos = Opos::KernelTests(&[
     "hda_ring_wraps",
     "hda_positions",
     "hda_interrupts",
+    "hda_jack_report",
 ]);
 
 pub fn scenarios() -> Vec<Scenario> {
