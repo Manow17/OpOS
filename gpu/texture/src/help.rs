@@ -1,36 +1,255 @@
-//! What compiled code calls for textures.
+//! What shaders call for textures, eight lanes at a time.
 
-use opos_shader::run::{Call, Help, Lanes, SampleHow};
+use crate::format::{blocks, bytes, from_number, had};
+use crate::sample::{self, Ask, Footprint};
+use crate::sampler::Sampler;
+use crate::view::{BUFFER, CUBE, D1, D3, Image, NULL, swizzled};
+use core::sync::atomic::{AtomicU32, Ordering};
+use opos_gputypes::shader::AtomicOp;
+use opos_gputypes::{Format, SAMPLER_BYTES, VIEW_BYTES};
+use opos_shader::run::{Call, Help, LANES, Lanes, SampleHow, SoftView};
 
-/// Every function of [`Help`] but the barrier, which stops the program.
+/// Every function of [`Help`] but the barrier, which stops the program: who
+/// runs compute groups puts its own there. `view` and `sampler` are indices
+/// into the heaps, lane by lane.
 pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier };
 
-unsafe extern "C" fn sample(call: *const Call, view: *const Lanes, sampler: *const Lanes, how: *const SampleHow, at: *const Lanes, lod: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes) {
-    let _ = (call, view, sampler, how, at, lod, compare, live, out);
-    unimplemented!("Phase 8 piece 7")
+/// Runs `each` for the lanes in `live` with the lane's view.
+///
+/// # Safety
+/// `call.views` holds the views named.
+unsafe fn lanes(call: *const Call, view: *const Lanes, live: u32, mut each: impl FnMut(usize, &mut Image)) {
+    let (heap, index) = unsafe { ((*call).views, &*view) };
+    let mut last: Option<(u32, Image)> = None;
+    for lane in (0..LANES).filter(|lane| live >> lane & 1 != 0) {
+        if last.as_ref().is_none_or(|(known, _)| *known != index[lane]) {
+            // SAFETY: a heap is an array of views.
+            let view = unsafe { heap.add(index[lane] as usize * VIEW_BYTES).cast::<SoftView>().read_unaligned() };
+            last = Some((index[lane], Image::new(&view)));
+        }
+        if let Some((_, image)) = &mut last {
+            each(lane, image);
+        }
+    }
 }
 
-unsafe extern "C" fn fetch(call: *const Call, view: *const Lanes, at: *const Lanes, lod: *const Lanes, sample: *const Lanes, live: u32, out: *mut Lanes) {
-    let _ = (call, view, at, lod, sample, live, out);
-    unimplemented!("Phase 8 piece 7")
+/// Four lanes' worth of `from` for one lane.
+#[inline]
+unsafe fn four(from: *const Lanes, lane: usize) -> [u32; 4] {
+    core::array::from_fn(|i| unsafe { (*from.add(i))[lane] })
+}
+
+#[inline]
+unsafe fn give(out: *mut Lanes, lane: usize, value: [u32; 4]) {
+    for (i, v) in value.into_iter().enumerate() {
+        unsafe { (*out.add(i))[lane] = v };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn sample(
+    call: *const Call,
+    view: *const Lanes,
+    sampler: *const Lanes,
+    how: *const SampleHow,
+    at: *const Lanes,
+    lod: *const Lanes,
+    compare: *const Lanes,
+    live: u32,
+    out: *mut Lanes,
+) {
+    // SAFETY: the caller's pointers are what `Help` says.
+    unsafe {
+        let how = &*how;
+        let samplers = (*call).samplers;
+        let mut known: Option<(u32, Sampler)> = None;
+        // What the last quad covers, by its first lane, view and sampler.
+        let mut covered: Option<((usize, u32, u32), Footprint)> = None;
+        lanes(call, view, live, |lane, image| {
+            if image.view.dimension <= BUFFER {
+                return give(out, lane, [0; 4]);
+            }
+            let index = (*sampler)[lane];
+            let sampler = match known {
+                Some((last, sampler)) if last == index => sampler,
+                _ => {
+                    let bytes = samplers.add(index as usize * SAMPLER_BYTES).cast::<[u8; SAMPLER_BYTES]>().read_unaligned();
+                    Sampler::unpack(&bytes)
+                }
+            };
+            known = Some((index, sampler));
+            let ask = Ask {
+                at: four(at, lane).map(f32::from_bits),
+                offset: how.offset,
+                compare: (!compare.is_null()).then(|| f32::from_bits((*compare)[lane])),
+            };
+            if how.kind & 255 == 1 {
+                return give(out, lane, sample::gather(image, &sampler, &ask, how.channel));
+            }
+            let number = |i: usize| f32::from_bits((*lod.add(i))[lane]);
+            let place = [ask.at[0], ask.at[1], ask.at[2]];
+            // The whole quad takes the slopes from its first lane to the next
+            // two; only on a cube does the place matter too.
+            let mut quad = |bias: f32| {
+                let first = lane & !3;
+                let same = (first, (*view)[lane], index);
+                if let Some((_, footprint)) = covered.filter(|(of, _)| *of == same && image.view.dimension != CUBE) {
+                    return footprint.moved(bias);
+                }
+                let place = |lane: usize| -> [f32; 3] { core::array::from_fn(|i| f32::from_bits((*at.add(i))[lane])) };
+                let (here, right, down) = (place(first), place(first + 1), place(first + 2));
+                let right = core::array::from_fn(|i| right[i] - here[i]);
+                let down = core::array::from_fn(|i| down[i] - here[i]);
+                let footprint = Footprint::of(image, &sampler, place(lane), right, down);
+                covered = Some((same, footprint));
+                footprint.moved(bias)
+            };
+            let footprint = match how.kind >> 8 & 3 {
+                0 => quad(0.0),
+                1 => quad(number(0)),
+                2 => Footprint::round(number(0)),
+                _ => Footprint::of(image, &sampler, place, [number(0), number(1), number(2)], [number(3), number(4), number(5)]),
+            };
+            let value = match how.kind & 255 {
+                2 => sample::lod_of(image, &sampler, footprint),
+                _ => sample::sample(image, &sampler, &ask, footprint),
+            };
+            give(out, lane, value);
+        });
+    }
+}
+
+unsafe extern "C" fn fetch(
+    call: *const Call,
+    view: *const Lanes,
+    at: *const Lanes,
+    lod: *const Lanes,
+    sample: *const Lanes,
+    live: u32,
+    out: *mut Lanes,
+) {
+    // SAFETY: the caller's pointers are what `Help` says.
+    unsafe {
+        let or_zero = |from: *const Lanes, lane: usize| if from.is_null() { 0 } else { (*from)[lane] };
+        lanes(call, view, live, |lane, image| {
+            let (mip, sample) = (or_zero(lod, lane), or_zero(sample, lane));
+            let value = match image.find(four(at, lane), mip, sample) {
+                Some((at, layer)) => {
+                    let texel = image.fetch(at, layer, mip, sample);
+                    swizzled(&image.view, image.format, texel)
+                }
+                None if image.view.dimension == NULL => [0; 4],
+                // Alpha is 1 even here where the format has none.
+                None => swizzled(&image.view, image.format, had(image.format, [0; 4])),
+            };
+            give(out, lane, value);
+        });
+    }
 }
 
 unsafe extern "C" fn write(call: *const Call, view: *const Lanes, at: *const Lanes, values: *const Lanes, live: u32) {
-    let _ = (call, view, at, values, live);
-    unimplemented!("Phase 8 piece 7")
+    // SAFETY: the caller's pointers are what `Help` says.
+    unsafe {
+        lanes(call, view, live, |lane, image| {
+            if image.view.write == 0 || blocks(image.format) != 1 {
+                return;
+            }
+            if let Some((at, layer)) = image.find(four(at, lane), 0, 0) {
+                let to = image.target(at, layer);
+                image.put(to, four(values, lane));
+            }
+        });
+    }
 }
 
-unsafe extern "C" fn atomic(call: *const Call, view: *const Lanes, op: u32, at: *const Lanes, value: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes) {
-    let _ = (call, view, op, at, value, compare, live, out);
-    unimplemented!("Phase 8 piece 7")
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn atomic(
+    call: *const Call,
+    view: *const Lanes,
+    op: u32,
+    at: *const Lanes,
+    value: *const Lanes,
+    compare: *const Lanes,
+    live: u32,
+    out: *mut Lanes,
+) {
+    // SAFETY: the caller's pointers are what `Help` says; compute groups run
+    // on several threads, so the texel is only touched as an atomic.
+    unsafe {
+        lanes(call, view, live, |lane, image| {
+            let old = match image.find(four(at, lane), 0, 0) {
+                Some((at, layer)) if image.view.write != 0 && bytes(image.format) == 4 => {
+                    let texel = image.target(at, layer).cast::<u32>();
+                    let compare = if compare.is_null() { 0 } else { (*compare)[lane] };
+                    // A buffer may start anywhere.
+                    if texel.is_aligned() { change(AtomicU32::from_ptr(texel), op, (*value)[lane], compare) } else { 0 }
+                }
+                _ => 0,
+            };
+            if !out.is_null() {
+                (*out)[lane] = old;
+            }
+        });
+    }
 }
 
+/// Changes a word at once and gives what it was.
+fn change(word: &AtomicU32, op: u32, value: u32, compare: u32) -> u32 {
+    const ORDER: Ordering = Ordering::SeqCst;
+    let signed = |pick: fn(i32, i32) -> i32| {
+        word.update(ORDER, ORDER, |old| pick(old as i32, value as i32) as u32)
+    };
+    match op {
+        _ if op == AtomicOp::Add as u32 => word.fetch_add(value, ORDER),
+        _ if op == AtomicOp::And as u32 => word.fetch_and(value, ORDER),
+        _ if op == AtomicOp::Or as u32 => word.fetch_or(value, ORDER),
+        _ if op == AtomicOp::Xor as u32 => word.fetch_xor(value, ORDER),
+        _ if op == AtomicOp::Min as u32 => signed(i32::min),
+        _ if op == AtomicOp::Max as u32 => signed(i32::max),
+        _ if op == AtomicOp::MinU as u32 => word.fetch_min(value, ORDER),
+        _ if op == AtomicOp::MaxU as u32 => word.fetch_max(value, ORDER),
+        _ if op == AtomicOp::Swap as u32 => word.swap(value, ORDER),
+        _ if op == AtomicOp::CompareSwap as u32 => {
+            word.compare_exchange(compare, value, ORDER, ORDER).unwrap_or_else(|old| old)
+        }
+        _ => 0,
+    }
+}
+
+/// Width, height, depth or layers (cubes, not faces), mips. A buffer's width
+/// is its number of elements. A mip the view lacks has no size.
 unsafe extern "C" fn size(call: *const Call, view: *const Lanes, lod: *const Lanes, live: u32, out: *mut Lanes) {
-    let _ = (call, view, lod, live, out);
-    unimplemented!("Phase 8 piece 7")
+    // SAFETY: the caller's pointers are what `Help` says.
+    unsafe {
+        lanes(call, view, live, |lane, image| {
+            let v = image.view;
+            let lod = if lod.is_null() { 0 } else { (*lod)[lane] };
+            let value = match v.dimension {
+                NULL => [0; 4],
+                BUFFER => {
+                    let element = match from_number(v.format) {
+                        _ if v.stride != 0 => v.stride,
+                        Format::Unknown => 1,
+                        format => bytes(format),
+                    };
+                    [v.width / element, 0, 0, 0]
+                }
+                _ if lod >= v.mips as u32 => [0, 0, 0, v.mips as u32],
+                dimension => {
+                    let [width, height, depth] = image.size(lod);
+                    match dimension {
+                        D1 => [width, 1, v.layers, v.mips as u32],
+                        D3 => [width, height, depth, v.mips as u32],
+                        CUBE => [width, height, v.layers / 6, v.mips as u32],
+                        _ => [width, height, v.layers, v.mips as u32],
+                    }
+                }
+            };
+            give(out, lane, value);
+        });
+    }
 }
 
-unsafe extern "C" fn barrier(call: *const Call) {
-    let _ = call;
-    unimplemented!("Phase 8 piece 7")
+unsafe extern "C" fn barrier(_: *const Call) {
+    panic!("a barrier without the threads of a group");
 }
