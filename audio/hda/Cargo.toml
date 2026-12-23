@@ -1,6 +1,6 @@
 [package]
 name = "opos-hda"
-description = "Intel High Definition Audio without the hardware: verbs, stream formats and a codec's graph of widgets, tested on the host"
+description = "High Definition Audio codecs: verbs, stream formats and the paths through a codec's widgets, written from Intel's specification 1.0a: no I/O of its own, tested on the host on simulated codecs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
