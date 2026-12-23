@@ -110,7 +110,9 @@ impl Source for System {
             // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1 and 2.
             Which::Mouse => (0..).zip([1, 2, 4, 5, 6]).for_each(|(n, key)| values[mouse::AXES + n] = i32::from(down(key))),
             Which::Keyboard => {
-                for key in (8..=0xFE).filter(|&key| down(key)) {
+                // Not VK_SHIFT, VK_CONTROL and VK_MENU, which are down with
+                // either key of the pair and have the left one's scan code.
+                for key in (8..=0xFE).filter(|&key| !(0x10..=0x12).contains(&key) && down(key)) {
                     // MAPVK_VK_TO_VSC_EX: 0xE0 in the high byte.
                     // SAFETY: a plain call.
                     let code = unsafe { sys::MapVirtualKeyW(key as u32, 4) };

@@ -1,6 +1,6 @@
 /* DirectInput and real input, made with SendInput under insend.h's guards
-   (keys A, S, D and Left, and moves of a few counts over the test's own
-   window): the items of buffered data, their times and sequence numbers
+   (keys A, S, D, Left and the right Ctrl, and moves of a few counts over the
+   test's own window): the items of buffered data, their times and sequence numbers
    on two devices at once, keys held before Acquire, peeking and dropping,
    buffers that overflow, application data, the event; the mouse's relative
    axes in the state and in the buffer, and absolute ones; and that an
@@ -133,6 +133,22 @@ static void keyboard(void)
         IDirectInputDevice8_GetDeviceState(d, sizeof s, s);
         printf("released: %02x\n", s[0x1E]);
         items("the late device", late);
+        IDirectInputDevice8_Release(late);
+    }
+    in.ki.wScan = 0x1D;
+    in.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY;
+    if (!stopped && GetForegroundWindow() == a) {
+        BYTE l[256] = {0};
+        SendInput(1, &in, sizeof in);
+        Sleep(30);
+        IDirectInputDevice8A *late = ready(&GUID_SysKeyboard, &c_dfDIKeyboard, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND, 16);
+        IDirectInputDevice8_GetDeviceState(late, sizeof l, l);
+        in.ki.dwFlags |= KEYEVENTF_KEYUP;
+        SendInput(1, &in, sizeof in);
+        drain(40);
+        printf("the right Ctrl held: right %02x, left %02x\n", l[0x9D], l[0x1D]);
+        IDirectInputDevice8_GetDeviceState(late, sizeof l, l);
+        printf("released: right %02x, left %02x\n", l[0x9D], l[0x1D]);
         IDirectInputDevice8_Release(late);
     }
     items("the other", d);
