@@ -415,10 +415,12 @@ pub fn spawn_child(
 }
 
 /// Parameters for a program the kernel starts: its path as command line,
-/// its directory as current directory, the default environment.
+/// its directory as current directory, the default environment, whose
+/// folder for temporary files is made if it is missing.
 pub fn default_params(path: &str) -> params::Params {
     let dir = path.rfind('\\').map_or("", |i| &path[..=i]);
     let drive = path.chars().next().filter(|c| c.is_ascii_alphabetic() && path[1..].starts_with(':')).unwrap_or('C');
+    params::make_temp_dir(drive);
     let quoted = if path.contains(' ') { alloc::format!("\"{path}\"") } else { String::from(path) };
     params::Params {
         image_path: params::utf16(path),

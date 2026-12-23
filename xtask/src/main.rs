@@ -1160,7 +1160,7 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
     // Recovery on the host, from a copy of the image.
     let r = image_check::check_stress(&img, synced, &sound::events::files()?).map_err(|e| format!("host check of the image after the power cut: {e}"))?;
     println!(
-        "    host: journal replayed {} transaction(s), fsck clean, {} complete and {} partial files, the system sounds in C:\\Windows\\Media",
+        "    host: journal replayed {} transaction(s), fsck clean, {} complete and {} partial files, the system sounds in C:\\Windows\\Media, C:\\Temp",
         r.replayed, r.complete, r.partial
     );
 
