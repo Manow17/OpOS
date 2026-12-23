@@ -1,6 +1,6 @@
 [package]
 name = "opos-audio"
-description = "OpOS's sample mathematics: conversions, channel matrices, mixing, resampling, WAV files; no I/O, tested on the host"
+description = "OpOS's sample mathematics: conversions, channel matrices, volume ramps, mixing (scalar and SSE2, the same bit for bit), the polyphase resampler, the WAV reader, MS ADPCM, and the tools that measure tones and noise (no_std, tested on the host)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +8,6 @@ publish.workspace = true
 
 [lib]
 bench = false
+
+[dependencies]
+opos-rtl = { path = "../../win/rtl" }

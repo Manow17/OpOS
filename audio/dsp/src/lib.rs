@@ -1,28 +1,34 @@
-//! `opos-audio`: OpOS's sample mathematics, used by the mixer, by the audio
-//! DLLs and by the test harness.
+//! Sample mathematics for OpOS's sound: the mixer (`audiodg.exe`), the
+//! audio DLLs, XAudio2's engine and the test harness all compute with this
+//! crate, so a test can work out on the host exactly what OpOS plays.
 //!
-//! * [`convert`]: samples as programs and devices keep them, to and from
-//!   the `f32` everything here computes with.
-//! * [`mix`]: channel matrices, and adding streams together under a gain
-//!   that moves without a click.
-//! * [`resample`]: from one rate to another, a buffer at a time.
-//! * [`wav`](mod@wav): WAV files, every one taken as hostile.
+//! | Module | What |
+//! |---|---|
+//! | [`convert`] | 8, 16, 24 and 32-bit integers and float, to `f32` and back |
+//! | [`mix`] | channel matrices, volume ramps, adding a stream to a mix |
+//! | [`resample`] | the windowed-sinc polyphase resampler |
+//! | [`wav`](mod@wav) | the WAV reader, for files nobody checked |
+//! | [`adpcm`](mod@adpcm) | MS ADPCM, a block at a time |
+//! | [`measure`] | tones, noise, spectrum, signal to noise: what tests use |
 //!
-//! The crate does no I/O and reads no clock. Samples are interleaved; a
-//! frame is one sample of every channel. Only [`Resampler::new`] allocates.
-//! What it needs of floating point is what the processor does itself, so
-//! that the host and OpOS compute alike.
+//! Samples are interleaved everywhere. Nothing here allocates except
+//! [`Resampler::new`] and [`measure`]. The kernel cannot use this crate: it
+//! is built without floating point.
 
-#![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
+#![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
+pub mod adpcm;
 pub mod convert;
+pub mod measure;
 pub mod mix;
 pub mod resample;
 pub mod wav;
 
+pub use adpcm::adpcm;
 pub use convert::{Sample, from_f32, to_f32};
 pub use mix::{Matrix, Ramp};
 pub use resample::Resampler;
