@@ -22,6 +22,8 @@
 //! * `hda_samples_exact`: a second and a half of samples through a ring that is
 //!   filled while it plays, its pages scattered in memory.
 //! * `hda_start_stop_start`: the same, stopped twice for a while.
+//! * `hda_immediate`: a controller whose command rings cannot be used: they
+//!   stand still, and samples come out through the immediate registers' verbs.
 //! * `hda_ring_wraps`: a ring of 20 ms goes round 1,000 times.
 //! * `hda_positions`: two threads ask for the position as fast as they can.
 //! * `hda_silence`: samples, a long nothing, samples; and a ring that was
@@ -52,6 +54,7 @@ pub const TESTS: Tests = &[
     ("hda_samples_exact", hda_samples_exact),
     ("hda_start_stop_start", hda_start_stop_start),
     ("hda_silence", hda_silence),
+    ("hda_immediate", hda_immediate),
     ("hda_ring_wraps", hda_ring_wraps),
     ("hda_positions", hda_positions),
     ("hda_interrupts", hda_interrupts),
@@ -406,6 +409,33 @@ fn hda_silence() -> TestResult {
         // A ring nobody ever wrote to.
         play(card, rate, &[], &[]).map(|_| ())
     })
+}
+
+fn hda_immediate() -> TestResult {
+    on_every_card(|i, card, rate| {
+        let vendors = card.vendors();
+        check!(card.uses_rings() && card.rings_run(), "the command rings do not work");
+        check!(vendors.iter().all(|v| v.is_some_and(|v| v != 0)), "asked through the rings, the codecs are {vendors:x?}");
+        card.restart_rings(true);
+        let result = without_rings(i, card, rate, &vendors);
+        card.close();
+        // The tests after this one use the rings again.
+        card.restart_rings(false);
+        result?;
+        check!(card.uses_rings() && card.rings_run(), "the command rings do not start again");
+        let again = card.vendors();
+        check!(again == vendors, "asked through the rings again, the codecs are {again:x?}, not {vendors:x?}");
+        Ok(())
+    })
+}
+
+/// The part of [`hda_immediate`] in which the rings are off.
+fn without_rings(i: usize, card: &Hda, rate: u32, vendors: &[Option<u32>]) -> TestResult {
+    check!(!card.uses_rings(), "rings of 256 and of 16 entries are used together");
+    check!(!card.rings_run(), "the rings run beside the immediate registers");
+    let direct = card.vendors();
+    check!(direct == vendors, "asked through the immediate registers, the codecs are {direct:x?}, not {vendors:x?}");
+    play_twice(i, card, rate, "exact", u64::from(rate) / 2, &[], 0..0)
 }
 
 /// How often `hda_ring_wraps` goes round.

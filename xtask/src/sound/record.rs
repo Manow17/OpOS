@@ -134,6 +134,7 @@ const HDA: Opos = Opos::KernelTests(&[
     "hda_samples_exact",
     "hda_start_stop_start",
     "hda_silence",
+    "hda_immediate",
     "hda_ring_wraps",
     "hda_positions",
     "hda_interrupts",

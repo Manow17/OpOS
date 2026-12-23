@@ -327,7 +327,7 @@ fn probe(f: &Function) -> Result<Arc<Hda>, &'static str> {
         counters: Counters::default(),
         times: SpinLock::new(Vec::new()),
     };
-    card.start_rings();
+    card.start_rings(regs.read(CORBSIZE), regs.read(RIRBSIZE));
     let positions = card.rings_page.phys() + POSITIONS as u64;
     regs.write(DPUBASE, (positions >> 32) as u32);
     regs.write(DPLBASE, positions as u32 | DPL_ENABLE);
@@ -438,16 +438,23 @@ impl Link for Wire<'_> {
 }
 
 impl Hda {
-    /// Programs and starts the CORB and the RIRB (4.4.1.3, 4.4.2.2).
-    fn start_rings(&self) {
+    /// Programs and starts the CORB and the RIRB (4.4.1.3, 4.4.2.2), whose
+    /// size registers say `corb` and `rirb`. If they cannot be used they are
+    /// left stopped: an immediate command must not meet them running (3.4.3).
+    fn start_rings(&self, corb: u8, rirb: u8) {
+        let ((corb_size, entries), (rirb_size, rirb_entries)) = (ring_size(corb), ring_size(rirb));
+        // Of different sizes they would need a pointer each: that has no
+        // use, one verb is in flight at a time.
+        if entries != rirb_entries {
+            self.stop_rings();
+            return;
+        }
         let (r, page) = (self.regs, self.rings_page.phys());
         let (corb, rirb) = (page + CORB as u64, page + RIRB as u64);
         r.write(CORBLBASE, corb as u32);
         r.write(CORBUBASE, (corb >> 32) as u32);
         r.write(RIRBLBASE, rirb as u32);
         r.write(RIRBUBASE, (rirb >> 32) as u32);
-        let (corb_size, corb_entries) = ring_size(r.read(CORBSIZE));
-        let (rirb_size, rirb_entries) = ring_size(r.read(RIRBSIZE));
         r.write(CORBSIZE, r.read::<u8>(CORBSIZE) & !3 | corb_size);
         r.write(RIRBSIZE, r.read::<u8>(RIRBSIZE) & !3 | rirb_size);
         r.write(CORBWP, 0u16);
@@ -461,23 +468,17 @@ impl Hda {
         {
             let mut rings = self.rings.lock();
             rings.read = 0;
-            // The one pointer both rings share is of the smaller size.
-            rings.entries = corb_entries.min(rirb_entries);
-            // Of different sizes they would need a pointer each: that has
-            // no use, one verb is in flight at a time.
-            if corb_entries != rirb_entries {
-                self.immediate.store(true, Ordering::Relaxed);
-            }
+            rings.entries = entries;
         }
         r.write(RIRBSTS, RIRB_STATUS);
         r.write(RIRBCTL, RING_RUN | RIRB_IRQ);
         r.write(CORBCTL, RING_RUN);
         if !wait_ms(5, || r.read::<u8>(RIRBCTL) & r.read::<u8>(CORBCTL) & RING_RUN != 0) {
-            self.immediate.store(true, Ordering::Relaxed);
+            self.stop_rings();
         }
     }
 
-    /// Stops the rings for good; verbs go through the immediate registers.
+    /// Stops the rings; from here on verbs go through the immediate registers.
     fn stop_rings(&self) {
         self.regs.write(CORBCTL, 0u8);
         self.regs.write(RIRBCTL, 0u8);
@@ -839,6 +840,21 @@ impl Hda {
     /// Whether verbs go through the rings.
     pub fn uses_rings(&self) -> bool {
         !self.immediate.load(Ordering::Relaxed)
+    }
+
+    /// For the self-tests: starts the rings again, with the sizes this
+    /// controller has or, for `differ`, two that do not go together.
+    pub fn restart_rings(&self, differ: bool) {
+        let _control = self.control.lock();
+        self.stop_rings();
+        self.immediate.store(false, Ordering::Relaxed);
+        let (corb, rirb) = if differ { (4 << 4, 2 << 4) } else { (self.regs.read(CORBSIZE), self.regs.read(RIRBSIZE)) };
+        self.start_rings(corb, rirb);
+    }
+
+    /// Whether one of the rings' engines runs, for the self-tests.
+    pub fn rings_run(&self) -> bool {
+        (self.regs.read::<u8>(CORBCTL) | self.regs.read::<u8>(RIRBCTL)) & RING_RUN != 0
     }
 
     /// The link's own clock, which the streams run on: 24 MHz, 32 bits
