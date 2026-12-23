@@ -38,6 +38,7 @@ unsafe extern "system" {
     pub fn TlsSetValue(index: u32, value: *mut c_void) -> i32;
     pub fn InitializeCriticalSection(cs: *mut CriticalSection);
     pub fn EnterCriticalSection(cs: *mut CriticalSection);
+    pub fn TryEnterCriticalSection(cs: *mut CriticalSection) -> i32;
     pub fn LeaveCriticalSection(cs: *mut CriticalSection);
     pub fn DeleteCriticalSection(cs: *mut CriticalSection);
     pub fn ExitProcess(code: u32) -> !;
@@ -160,6 +161,13 @@ impl Lock {
     pub fn enter(&self) {
         // SAFETY: an initialised critical section.
         unsafe { EnterCriticalSection(self.get()) };
+    }
+
+    /// Takes the lock unless another thread has it (or is initialising it:
+    /// a thread that was ended there never gets done).
+    pub fn try_enter(&self) -> bool {
+        // SAFETY: an initialised critical section.
+        self.ready.load(core::sync::atomic::Ordering::Acquire) != 1 && unsafe { TryEnterCriticalSection(self.get()) } != 0
     }
 
     pub fn leave(&self) {

@@ -119,6 +119,18 @@ pub unsafe fn lock(f: *mut File) {
     }
 }
 
+/// Locks `f` unless another thread holds it.
+///
+/// # Safety
+/// `f` is a stream of this runtime.
+unsafe fn try_lock(f: *mut File) -> bool {
+    match iob_index(f) {
+        Some(i) => LOCKS[STREAM_LOCKS + i].try_enter(),
+        // SAFETY: streams outside _iob are FileX.
+        None => unsafe { sys::TryEnterCriticalSection(&raw mut (*(f as *mut FileX)).lock) != 0 },
+    }
+}
+
 /// # Safety
 /// `f` is a stream of this runtime, locked by this thread.
 pub unsafe fn unlock(f: *mut File) {
@@ -709,13 +721,25 @@ pub fn close(f: &mut File) -> i32 {
 }
 
 /// Calls `op` on every stream in use, each locked.
-pub fn each(mut op: impl FnMut(&mut File)) {
+pub fn each(op: impl FnMut(&mut File)) {
+    each_locked(
+        |f| {
+            // SAFETY: a stream of this runtime.
+            unsafe { lock(f) };
+            true
+        },
+        op,
+    );
+}
+
+/// Calls `op` on every stream in use that `take` locks (it says whether it
+/// did).
+fn each_locked(take: impl Fn(*mut File) -> bool, mut op: impl FnMut(&mut File)) {
     for i in 0..IOB_ENTRIES {
         let f = stream(i);
         // SAFETY: _iob entries.
         unsafe {
-            if in_use(&*f) {
-                lock(f);
+            if in_use(&*f) && take(f) {
                 op(&mut *f);
                 unlock(f);
             }
@@ -730,13 +754,27 @@ pub fn each(mut op: impl FnMut(&mut File)) {
         // SAFETY: a live FileX.
         unsafe {
             let f = &raw mut (*x).file;
-            if in_use(&*f) {
-                lock(f);
+            if in_use(&*f) && take(f) {
                 op(&mut *f);
                 unlock(f);
             }
         }
     }
+}
+
+/// Flushes every stream that no other thread holds: for the end of the
+/// process, when the other threads are gone. One that was ended while it
+/// used a stream holds it for good and may have left it half changed.
+pub fn flush_free() {
+    each_locked(
+        // SAFETY: a stream of this runtime.
+        |f| unsafe { try_lock(f) },
+        |f| {
+            if f.flag & IOWRT != 0 {
+                flush(f);
+            }
+        },
+    );
 }
 
 /// `_flushall`: flushes every stream; returns how many are open.

@@ -194,10 +194,11 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(f: Option<unsafe ex
     unsafe { TLS_EXIT = f };
 }
 
-/// Writes every stream's buffered output (exit and DLL detach).
+/// Writes the streams' buffered output at the DLL's process detach, but for
+/// the streams that a thread held when the process ended it.
 pub fn flush_at_exit() {
     if !QUICK_EXIT.load(Ordering::Relaxed) {
-        crate::stdio::flush_all();
+        crate::stdio::flush_free();
     }
 }
 
