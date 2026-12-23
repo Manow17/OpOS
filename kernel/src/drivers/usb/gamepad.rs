@@ -8,6 +8,9 @@
 //! handler. Motors, where the pad's output report is known, are set on
 //! its interrupt OUT pipe without waiting: while a pad is slow to take a
 //! report, only the newest one waits.
+//!
+//! An interface may have a mouse or media keys in other reports beside the
+//! pad's; `hid.rs` decodes those, as it does without a pad.
 
 use super::{Device, Driver, Info, Interface, Role, Setup, UsbError, hid};
 use crate::pads;
@@ -29,6 +32,8 @@ pub struct Gamepad {
     entry: Option<Box<Entry>>,
     /// Its last report while it has no place, for the table when it gets one.
     last: Vec<u8>,
+    /// The mouse or the media keys in the same interface.
+    pointer: Option<hid::Pointer>,
 }
 
 /// A controller as the table wants it.
@@ -69,6 +74,10 @@ impl Gamepad {
                 self.last.extend_from_slice(&data[..data.len().min(self.last.capacity())]);
             }
         }
+        // (It looks at the report's ID itself.)
+        if let Some(p) = &mut self.pointer {
+            p.report(data);
+        }
     }
 }
 
@@ -103,6 +112,7 @@ pub fn attach(dev: &Arc<Device>, iface: &Interface, info: &mut Info) -> Result<b
     let ep = pipe(true).ok_or(UsbError::NoEndpoint)?;
     let out = pipe(false).filter(|_| pad.can_rumble());
     let pad = Arc::new(pad);
+    let mut pointer = hid::parse(&descriptor).map(|reports| hid::Pointer::new(reports, iface.number));
 
     let mut configs = alloc::vec![ep.config(dev.speed)];
     configs.extend(out.map(|o| o.config(dev.speed)));
@@ -136,7 +146,12 @@ pub fn attach(dev: &Arc<Device>, iface: &Interface, info: &mut Info) -> Result<b
     let len = pad.report_bytes().next_multiple_of(mps).min(4096) as u16;
     let entry = slot.is_none().then(|| Box::new(entry));
     let last = Vec::with_capacity(if slot.is_none() { usize::from(len) } else { 0 });
-    if let Err(e) = dev.start_pipe(ep.dci(), len, Driver::Gamepad(Gamepad { pad, state: abi::PadState::zeroed(), slot, entry, last })) {
+    // Listed before the first report can come, as in `hid.rs`.
+    if let Some(p) = &mut pointer {
+        p.list(info);
+    }
+    let driver = Driver::Gamepad(Gamepad { pad, state: abi::PadState::zeroed(), slot, entry, last, pointer });
+    if let Err(e) = dev.start_pipe(ep.dci(), len, driver) {
         slot.into_iter().for_each(pads::detach);
         return Err(e);
     }

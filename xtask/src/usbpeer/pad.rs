@@ -28,12 +28,24 @@ pub enum Kind {
     /// A DualSense (054c:0ce6): report 1 of 64 bytes, rumble in output
     /// report 2.
     DualSense,
+    /// `Hid` as report 1 of an interface that has a mouse too: report 2 is
+    /// its buttons (left, right, middle), X and Y, a byte each, and comes
+    /// only as `padN:raw`.
+    WithMouse,
     /// A pad whose report descriptor is cut short in the middle of an item.
     Bad,
 }
 
-pub const KINDS: [(&str, Kind); 7] =
-    [("hid", Kind::Hid), ("modern", Kind::Modern), ("stick", Kind::Stick), ("old", Kind::Old), ("ds4", Kind::Ds4), ("dualsense", Kind::DualSense), ("bad", Kind::Bad)];
+pub const KINDS: [(&str, Kind); 8] = [
+    ("hid", Kind::Hid),
+    ("modern", Kind::Modern),
+    ("stick", Kind::Stick),
+    ("old", Kind::Old),
+    ("ds4", Kind::Ds4),
+    ("dualsense", Kind::DualSense),
+    ("withmouse", Kind::WithMouse),
+    ("bad", Kind::Bad),
+];
 
 pub fn model(name: &str) -> Option<Box<dyn Model>> {
     let kind = KINDS.iter().find(|k| k.0 == name)?.1;
@@ -47,6 +59,11 @@ pub struct Pad {
 
 /// Generic Desktop, Game Pad (0x05) or Joystick (0x04), Application.
 const PAD: [u8; 6] = [0x05, 0x01, 0x09, 0x05, 0xA1, 0x01];
+/// A mouse in report 2: three buttons, 5 bits of padding, relative X and Y.
+const MOUSE: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, //
+    0x75, 0x05, 0x95, 0x01, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, 0xC0,
+];
 /// A hat over 0-7 (up is 0, clockwise) with a null state, then 4 bits of
 /// padding.
 const HAT: &[u8] = &[
@@ -126,6 +143,7 @@ fn report_descriptor(kind: Kind) -> Vec<u8> {
             &[0x85, 0x02, 0x09, 0x23, 0x95, 0x2F, 0x91, 0x02, 0xC0], // output report 2
         ]
         .concat(),
+        Kind::WithMouse => [MOUSE, &PAD, &[0x85, 0x01], &report_descriptor(Kind::Hid)[PAD.len()..]].concat(),
         Kind::Bad => {
             let mut d = report_descriptor(Kind::Hid);
             d.truncate(d.len() - 9);
@@ -186,7 +204,7 @@ const GUIDE: u32 = 0x0400;
 
 fn order(kind: Kind) -> Order {
     match kind {
-        Kind::Hid | Kind::Bad | Kind::Ds4 | Kind::DualSense => &[X, A, B, Y, LB, RB, LT, RT, BACK, START, LS, RS, GUIDE],
+        Kind::Hid | Kind::WithMouse | Kind::Bad | Kind::Ds4 | Kind::DualSense => &[X, A, B, Y, LB, RB, LT, RT, BACK, START, LS, RS, GUIDE],
         Kind::Modern => &[A, B, 0, X, Y, 0, LB, RB, LT, RT, BACK, START, GUIDE, LS, RS],
         Kind::Stick => &[A, B, X, Y, LB, RB, BACK, START, LS, RS],
         Kind::Old => &[Y, B, A, X, LB, RB, LT, RT, BACK, START, LS, RS],
@@ -207,7 +225,10 @@ pub fn encode(kind: Kind, s: &State) -> Vec<u8> {
     let sticks8 = |r: &mut Bits| axes.iter().for_each(|&v| _ = r.put(unsigned(v) >> 8, 8));
     let (lt, rt) = (u32::from(s.left_trigger), u32::from(s.right_trigger));
     match kind {
-        Kind::Hid | Kind::Bad => {
+        Kind::Hid | Kind::WithMouse | Kind::Bad => {
+            if kind == Kind::WithMouse {
+                r.put(1, 8);
+            }
             r.put(b, 16).put(hat(s.buttons, 0, 8), 8);
             axes.iter().for_each(|&v| _ = r.put(u32::from(v as u16), 16));
             r.put(lt, 8).put(rt, 8);
@@ -249,6 +270,7 @@ impl Model for Pad {
             Kind::Modern => (0x1209, 2, "Harness modern pad"),
             Kind::Stick => (0x1209, 3, "Harness joystick"),
             Kind::Bad => (0x1209, 4, "Harness bad pad"),
+            Kind::WithMouse => (0x1209, 5, "Harness pad and mouse"),
             Kind::Old => (0x0079, 6, "Harness old pad"),
             Kind::Ds4 => (0x054C, 0x05C4, "Harness DS4"),
             Kind::DualSense => (0x054C, 0x0CE6, "Harness DualSense"),

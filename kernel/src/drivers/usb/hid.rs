@@ -753,7 +753,7 @@ impl Pointer {
     }
 
     /// Lists the mouse, and the media keys as a keyboard, for raw input.
-    fn list(&mut self, info: &Info) {
+    pub fn list(&mut self, info: &Info) {
         let interface = self.interface.into();
         if let Some(l) = self.layout {
             let buttons = l.buttons.iter().flatten().count() as u16;

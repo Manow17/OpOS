@@ -608,7 +608,8 @@ fn configure(dev: &Arc<Device>) -> Result<Info, UsbError> {
     for iface in info.interfaces.clone() {
         let r = match iface.class {
             CLASS_HUB => hub::attach(dev, &iface, &mut info),
-            // A game controller, or else a keyboard or a pointer.
+            // A game controller (and the pointer beside it, if there is
+            // one), or else a keyboard or a pointer.
             CLASS_HID => match gamepad::attach(dev, &iface, &mut info) {
                 Ok(false) => hid::attach(dev, &iface, &mut info),
                 r => r.map(|_| ()),

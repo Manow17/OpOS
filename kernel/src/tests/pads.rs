@@ -7,14 +7,16 @@ use crate::arch::cpu;
 use crate::drivers::usb::{self, Role, UsbError, xhci};
 use crate::ntstatus::*;
 use crate::sync::SpinLock;
-use crate::{pads, sched, time};
+use crate::{gui, pads, sched, time};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::sync::atomic::Ordering;
+use opos_winabi::gui as gabi;
 use opos_winabi::pads::{self as abi, ANY};
 use opos_winabi::plain::Plain;
+use opos_winabi::rawinput::TYPE_MOUSE;
 
 pub const TESTS: Tests = &[
     ("injected_pads_are_read_back", injected_pads_are_read_back),
@@ -24,6 +26,7 @@ pub const TESTS: Tests = &[
     ("usb_pads_fill_the_slots", || with_pads(usb_pads_fill_the_slots)),
     ("usb_pad_gets_a_wireless_ones_slot", || with_pads(usb_pad_gets_a_wireless_ones_slot)),
     ("usb_pad_beside_a_keyboard", || with_pads(usb_pad_beside_a_keyboard)),
+    ("usb_pad_beside_a_mouse", || with_pads(usb_pad_beside_a_mouse)),
     ("usb_pad_unplugged_in_a_report", || with_pads(usb_pad_unplugged_in_a_report)),
     ("usb_pad_pipes_recover", || with_pads(usb_pad_pipes_recover)),
     ("usb_pad_rumble", || with_pads(usb_pad_rumble)),
@@ -563,6 +566,33 @@ fn usb_pad_beside_a_keyboard(r: &Reader) -> TestResult {
     check!(role == Some(Role::Keyboard), "the device is a {role:?}: the case is not tested");
     tell("pad0:a:down");
     check!(r.next(slot, 0)?.buttons == 0x1000);
+    r.unplug(0, slot)
+}
+
+/// One interface with a mouse's report and a pad's: each does what it says,
+/// and the mouse's leaves the pad as it was.
+fn usb_pad_beside_a_mouse(r: &Reader) -> TestResult {
+    let mut events = gui::input::Reader::new();
+    let slot = r.plug(0, "withmouse")?;
+    let vendor = r.list()?.pads[slot as usize].vendor;
+    let mouse = gui::rawinput::devices().into_iter().find(|d| d.vendor == vendor && d.kind == TYPE_MOUSE).ok_or("raw input has no such mouse")?;
+    check!(mouse.buttons == 3, "a mouse with {} buttons", mouse.buttons);
+    tell("pad0:a:down");
+    let held = r.next(slot, 0)?;
+    check!(held.buttons == 0x1000);
+    // Left down, 5 to the right and 7 up; then released.
+    for (raw, want) in [("020105f9", (5, -7, gabi::MOUSE_LEFT_DOWN, 1)), ("02000000", (0, 0, gabi::MOUSE_LEFT_UP, 0))] {
+        tell(&format!("pad0:raw:{raw}"));
+        let deadline = cpu::rdtsc() + time::us_to_ticks(10_000_000);
+        let mut e = [gui::input::EMPTY];
+        while e[0].kind != gabi::INPUT_MOUSE || e[0].instance != mouse.handle {
+            check!(events.wait_read(&mut e, Some(deadline), || false) == 1, "report {raw}: no mouse event within 10 s");
+        }
+        check!((e[0].x, e[0].y, e[0].code, e[0].buttons) == want, "report {raw}: ({}, {}) code {:#x} buttons {}", e[0].x, e[0].y, e[0].code, e[0].buttons);
+    }
+    tell("pad0:lt:9");
+    let s = r.next(slot, held.packet)?;
+    check!((s.buttons, s.left_trigger) == (0x1000, 9), "after the mouse's reports: {:x?}", controls(&s));
     r.unplug(0, slot)
 }
 
