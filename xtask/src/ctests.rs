@@ -53,15 +53,26 @@
 //! For OpOS the programs, the runner and its list go on an OpFS disk image;
 //! OpOS boots with it, the shell starts the runner, and the image is read
 //! back here with the same file-system code the kernel uses.
+//!
+//! To take minutes instead of half an hour, the programs are compiled side
+//! by side, dealt out to four machines running OpOS at once, and run on
+//! Windows only when Windows's outcome is not known from an earlier run
+//! ([`crate::winresults`]). On Windows the programs that use the desktop
+//! or the console run one after another; the others run beside them in
+//! three lanes. A program's builds always run on one machine and in one
+//! lane. `cargo xtask test --one-by-one` (or `OPOS_CTEST_MACHINES=1`) runs
+//! everything one after another on one machine.
 
 use crate::image_check::FileDisk;
-use crate::{netpeer, netsvc, qemu};
+use crate::winresults::{Keys, Store};
+use crate::{netpeer, netsvc, par, qemu};
 use opos_storage::opfs::{FormatOptions, Ino, Kind, Opfs};
 use opos_storage::{Part, gpt};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// One way of building the programs.
@@ -205,94 +216,130 @@ fn app_dirs() -> [PathBuf; 2] {
     [apps_dir(), crate::root().join("net/tests/apps")]
 }
 
+/// The MSVC tools, found through the environment `vcvars64.bat` sets up.
+struct Msvc {
+    env: Vec<(String, String)>,
+    cl: PathBuf,
+    rc: PathBuf,
+}
+
+/// Runs `vcvars64.bat` once and keeps the environment it sets: it takes
+/// longer than compiling a program.
+fn msvc(vcvars: &Path) -> Result<&'static Msvc, String> {
+    static FOUND: OnceLock<Result<Msvc, String>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            // A batch file: `cmd /c` and quotes around a path do not mix.
+            let bat = std::env::temp_dir().join(format!("opos-vcvars-{}.bat", std::process::id()));
+            fs::write(&bat, format!("@echo off\r\ncall \"{}\" >nul\r\nset\r\n", vcvars.display())).map_err(|e| format!("writing {}: {e}", bat.display()))?;
+            let o = Command::new("cmd").arg("/c").arg(&bat).output().map_err(|e| format!("running cmd: {e}"));
+            let _ = fs::remove_file(&bat);
+            let env: Vec<(String, String)> =
+                String::from_utf8_lossy(&o?.stdout).lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| !k.is_empty()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone()).unwrap_or_default();
+            let find = |name: &str| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()).ok_or(format!("{} sets up no {name}", vcvars.display()));
+            Ok(Msvc { cl: find("cl.exe")?, rc: find("rc.exe")?, env })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// What tells one version of toolchain `t` from another.
+fn version(t: &Toolchain) -> Result<String, String> {
+    Ok(match &t.kind {
+        Recipe::Msvc(vcvars, flag) => {
+            let vars = &msvc(vcvars)?.env;
+            let var = |name: &str| vars.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map_or("?", |(_, v)| v.as_str());
+            format!("{} msvc {} sdk {} {flag}", t.name, var("VCToolsVersion"), var("WindowsSDKVersion"))
+        }
+        Recipe::Mingw(bin) => {
+            let gcc = bin.join("gcc.exe");
+            let o = Command::new(&gcc).arg("--version").output().map_err(|e| format!("running {}: {e}", gcc.display()))?;
+            format!("{} {}", t.name, String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("?"))
+        }
+    })
+}
+
+/// Builds `progs` (from `src`) into `out` with toolchain `t`.
 fn compile(t: &Toolchain, progs: &[String], src: &Path, out: &Path) -> Result<(), String> {
+    compile_all(&progs.iter().map(|p| (t, p.as_str(), src)).collect::<Vec<_>>(), out)
+}
+
+/// Builds every (toolchain, program, its folder) into `out`, side by side.
+fn compile_all(jobs: &[(&Toolchain, &str, &Path)], out: &Path) -> Result<(), String> {
     let obj = out.join("obj");
     fs::create_dir_all(&obj).map_err(|e| format!("creating {}: {e}", obj.display()))?;
+    par::map(jobs, par::workers(), |(t, p, src)| compile_one(t, p, src, out, &obj)).into_iter().collect()
+}
+
+/// Runs one tool of a build; its output is the error when it fails.
+fn tool(cmd: &mut Command, what: &str) -> Result<(), String> {
+    let o = cmd.output().map_err(|e| format!("{what}: {e}"))?;
+    if o.status.success() {
+        return Ok(());
+    }
+    Err(format!("{what} failed ({}):\n{}{}", o.status, String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+}
+
+/// Builds program `p` as `<p>-<toolchain>.exe`.
+fn compile_one(t: &Toolchain, p: &str, src: &Path, out: &Path, obj: &Path) -> Result<(), String> {
+    let exe = out.join(format!("{p}-{}.exe", t.name));
+    let file = source(src, p);
+    let libs = libs(src, p)?;
+    let gui = gui_subsystem(src, p)?;
+    let what = |step: &str| format!("{} {step} of {}", t.name, file.display());
+    // Run from the sources' folder: files a resource script names (icons,
+    // bitmaps) are found there.
     match &t.kind {
         Recipe::Msvc(vcvars, flag) => {
-            // From the sources' folder: files a resource script names
-            // (icons, bitmaps) are found there.
-            let mut script = format!("@echo off\r\ncall \"{}\" >nul\r\ncd /d \"{}\"\r\n", vcvars.display(), src.display());
-            for p in progs {
-                let cpp = if is_cpp(src, p) { "/EHsc " } else { "" };
-                // A resource script is compiled by rc into a .res that the
-                // linker takes with the program.
-                let mut extra = String::new();
-                if let Some(rc) = resource_script(src, p) {
-                    let res = obj.join(format!("{p}-{}.res", t.name));
-                    script.push_str(&format!(
-                        "rc /nologo /fo \"{}\" \"{}\" >\"{}\" || exit /b 1\r\n",
-                        res.display(),
-                        rc.display(),
-                        obj.join(format!("{p}-{}.rc.log", t.name)).display()
-                    ));
-                    extra.push_str(&format!(" \"{}\"", res.display()));
-                }
-                for l in libs(src, p)? {
-                    extra.push_str(&format!(" {l}.lib"));
-                }
-                let link = if gui_subsystem(src, p)? { " /link /SUBSYSTEM:WINDOWS" } else { "" };
-                script.push_str(&format!(
-                    "cl /nologo /O2 {flag} {cpp}\"{}\"{extra} /Fe:\"{}\" /Fo:\"{}\"{link} >\"{}\" || exit /b 1\r\n",
-                    source(src, p).display(),
-                    out.join(format!("{p}-{}.exe", t.name)).display(),
-                    obj.join(format!("{p}-{}.obj", t.name)).display(),
-                    obj.join(format!("{p}-{}.log", t.name)).display(),
-                ));
+            let vc = msvc(vcvars)?;
+            let run = |exe: &Path| {
+                let mut c = Command::new(exe);
+                c.env_clear().envs(vc.env.iter().map(|(k, v)| (k, v))).current_dir(src);
+                c
+            };
+            let mut cl = run(&vc.cl);
+            cl.args(["/nologo", "/O2"]).args(flag.split(' '));
+            if is_cpp(src, p) {
+                cl.arg("/EHsc");
             }
-            let bat = obj.join(format!("build-{}.bat", t.name));
-            fs::write(&bat, script).map_err(|e| format!("writing {}: {e}", bat.display()))?;
-            let o = Command::new("cmd").arg("/c").arg(&bat).output().map_err(|e| format!("running cmd: {e}"))?;
-            if !o.status.success() {
-                return Err(format!("MSVC {flag} build failed (logs in {})", obj.display()));
+            cl.arg(&file);
+            // A resource script is compiled by rc into a .res that the
+            // linker takes with the program.
+            if let Some(rc) = resource_script(src, p) {
+                let res = obj.join(format!("{p}-{}.res", t.name));
+                tool(run(&vc.rc).args(["/nologo", "/fo"]).arg(&res).arg(&rc), &what("resources"))?;
+                cl.arg(&res);
             }
+            cl.args(libs.iter().map(|l| format!("{l}.lib")));
+            cl.arg(format!("/Fe:{}", exe.display())).arg(format!("/Fo:{}", obj.join(format!("{p}-{}.obj", t.name)).display()));
+            if gui {
+                cl.args(["/link", "/SUBSYSTEM:WINDOWS"]);
+            }
+            tool(&mut cl, &what("build"))
         }
         Recipe::Mingw(bin) => {
             let path = format!("{};{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-            for p in progs {
-                let exe = out.join(format!("{p}-{}.exe", t.name));
-                // C++: the C++ runtime (libstdc++, libgcc's unwinder) linked in.
-                let (driver, extra): (&str, &[&str]) = if is_cpp(src, p) { ("g++.exe", &["-static"]) } else { ("gcc.exe", &[]) };
-                let file = source(src, p);
-                // A resource script becomes a COFF object (windres) linked
-                // with the program.
-                let mut objects = Vec::new();
-                if let Some(rc) = resource_script(src, p) {
-                    let res = obj.join(format!("{p}-{}.res.o", t.name));
-                    let o = Command::new(bin.join("windres.exe"))
-                        .args(["-O", "coff", "-o"])
-                        .arg(&res)
-                        .arg(&rc)
-                        .arg("-I")
-                        .arg(src)
-                        .current_dir(src)
-                        .env("PATH", &path)
-                        .output()
-                        .map_err(|e| format!("running windres: {e}"))?;
-                    if !o.status.success() {
-                        return Err(format!("{} resources of {} failed:\n{}", t.name, rc.display(), String::from_utf8_lossy(&o.stderr)));
-                    }
-                    objects.push(res);
-                }
-                let o = Command::new(bin.join(driver))
-                    .arg("-O2")
-                    .args(extra)
-                    .arg("-o")
-                    .arg(&exe)
-                    .arg(&file)
-                    .args(&objects)
-                    .args(libs(src, p)?.iter().map(|l| format!("-l{l}")))
-                    .args(if gui_subsystem(src, p)? { &["-mwindows"][..] } else { &[][..] })
-                    .env("PATH", &path)
-                    .output()
-                    .map_err(|e| format!("running {driver}: {e}"))?;
-                if !o.status.success() {
-                    return Err(format!("{} build of {} failed:\n{}", t.name, file.display(), String::from_utf8_lossy(&o.stderr)));
-                }
+            // C++: the C++ runtime (libstdc++, libgcc's unwinder) linked in.
+            let (driver, extra): (&str, &[&str]) = if is_cpp(src, p) { ("g++.exe", &["-static"]) } else { ("gcc.exe", &[]) };
+            let mut gcc = Command::new(bin.join(driver));
+            gcc.arg("-O2").args(extra).arg("-o").arg(&exe).arg(&file).env("PATH", &path);
+            // A resource script becomes a COFF object (windres) linked with
+            // the program.
+            if let Some(rc) = resource_script(src, p) {
+                let res = obj.join(format!("{p}-{}.res.o", t.name));
+                let mut windres = Command::new(bin.join("windres.exe"));
+                windres.args(["-O", "coff", "-o"]).arg(&res).arg(&rc).arg("-I").arg(src).current_dir(src).env("PATH", &path);
+                tool(&mut windres, &what("resources"))?;
+                gcc.arg(&res);
             }
+            gcc.args(libs.iter().map(|l| format!("-l{l}")));
+            if gui {
+                gcc.arg("-mwindows");
+            }
+            tool(&mut gcc, &what("build"))
         }
     }
-    Ok(())
 }
 
 /// Builds the helpers in `src` (win/tests/c/helpers) into `out` with MSVC,
@@ -407,10 +454,10 @@ const NOT_COMPARED: &str = "OPOS-CTEST-NOT-COMPARED: ";
 
 /// What one run produced for one program.
 #[derive(PartialEq)]
-struct Outcome {
-    exit: String,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub struct Outcome {
+    pub exit: String,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 /// Reads a run's results: `results.txt` and the output files, through
@@ -653,156 +700,141 @@ fn first_difference(a: &[u8], b: &[u8]) -> String {
     unreachable!()
 }
 
-/// Runs the whole comparison; returns the report lines.
-pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32, cpus: u32) -> Result<String, String> {
-    let root = crate::root();
-    let src = root.join("win/tests/c");
-    let tools = toolchains();
-    if tools.is_empty() {
-        return Ok("Windows C programs: skipped (no MSVC or MinGW toolchain found)\n".into());
-    }
-    let mut progs = programs(&src)?;
-    // OPOS_CTEST_ONLY=a,b runs just those programs (for working on one).
-    if let Some(only) = std::env::var_os("OPOS_CTEST_ONLY") {
-        let only: Vec<String> = only.to_string_lossy().split(',').map(|s| s.trim().to_string()).collect();
-        progs.retain(|p| only.contains(p));
-        if progs.is_empty() {
-            return Err("OPOS_CTEST_ONLY names no test program".into());
-        }
-    }
-    let args = arguments(&src)?;
-    let limits = limits(&src, &progs)?;
-    let builds = |p: &str, t: &Toolchain| match limits.get(p) {
-        Some(names) => names.iter().any(|n| n == t.name),
-        // `md3` is for the programs that ask for it.
-        None => t.name != "md3",
-    };
-    let work = dir.join("ctests");
-    let _ = fs::remove_dir_all(&work);
-    let host = work.join("host");
-    fs::create_dir_all(&host).map_err(|e| format!("creating {}: {e}", host.display()))?;
+/// One build of one program.
+struct Build<'a> {
+    /// `<program>-<toolchain>`.
+    stem: String,
+    program: &'a str,
+    arguments: Option<&'a str>,
+    /// Whether it needs the desktop or the console to itself on Windows
+    /// ([`needs_desktop`]).
+    desktop: bool,
+    /// The files it alone needs beside it: itself, its input and the
+    /// programs it starts.
+    files: Vec<(String, Vec<u8>)>,
+    /// What its outcome on Windows depends on ([`Keys::key`]).
+    key: String,
+}
 
-    // Build. Each program is run once per toolchain it is built with, as
-    // `<program>-<toolchain>`.
-    // The real GUI programs the drivers among them start (`// app:`), each
-    // built with the driver's toolchain.
-    let app_srcs = app_dirs();
-    let mut app_files: Vec<String> = Vec::new();
-    for t in &tools {
-        let mine: Vec<String> = progs.iter().filter(|p| builds(p, t)).cloned().collect();
-        compile(t, &mine, &src, &work)?;
-        let mut wanted: Vec<String> = Vec::new();
-        for p in &mine {
-            wanted.extend(apps(&src, p)?);
-        }
-        wanted.sort();
-        wanted.dedup();
-        if let Some(a) = wanted.iter().find(|a| !app_srcs.iter().any(|d| d.join(format!("{a}.c")).is_file())) {
-            return Err(format!("no program {a}.c among the apps for `// app: {a}`"));
-        }
-        for dir in &app_srcs {
-            let here: Vec<String> = wanted.iter().filter(|a| dir.join(format!("{a}.c")).is_file()).cloned().collect();
-            if !here.is_empty() {
-                compile(t, &here, dir, &work)?;
-            }
-        }
-        app_files.extend(wanted.iter().map(|a| format!("{a}-{}.exe", t.name)));
-    }
-    let mut stems = Vec::new();
-    let mut list = String::from("# Generated by cargo xtask test.
-");
-    for p in &progs {
-        for t in tools.iter().filter(|t| builds(p, t)) {
-            let stem = format!("{p}-{}", t.name);
-            match args.get(p) {
-                Some(a) => list.push_str(&format!("{stem}.exe {a}
-")),
-                None => list.push_str(&format!("{stem}.exe
-")),
-            }
-            stems.push(stem);
-        }
-    }
-    let mut files: Vec<(String, Vec<u8>)> = vec![("tests.txt".into(), list.into_bytes()), ("runtests.exe".into(), crate::read(runner)?)];
-    // The host's services, for both runs.
-    let echo = netsvc::UdpEcho::start()?;
-    let tcp = netsvc::TcpService::start()?;
-    let site = netsvc::HttpSite::start()?;
-    files.push(("netsvc.txt".into(), format!("127.0.0.1 {} {} {} localhost\n", tcp.port, echo.port, site.port).into_bytes()));
-    for s in &stems {
-        files.push((format!("{s}.exe"), crate::read(&work.join(format!("{s}.exe")))?));
-    }
-    for a in &app_files {
-        files.push((a.clone(), crate::read(&work.join(a))?));
-    }
-    let helpers = build_helpers(&tools, &src.join("helpers"), &work.join("helpers"))?;
-    if !helpers.is_empty() {
-        println!("    built {} helpers ({})", helpers.len(), helpers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
-    }
-    files.extend(helpers);
-    // OpOS's fonts, which the text tests load privately on both sides.
-    for f in ["OpSans-Regular.ttf", "OpSans-Bold.ttf", "OpMono-Regular.ttf"] {
-        files.push((f.into(), crate::read(&crate::root().join("desktop").join("fonts").join(f))?));
-    }
-    // Standard input for the runner to give each build: `<program>.in` (a
-    // file) or `<program>.pipe` (written into a pipe).
-    for p in &progs {
-        for ext in ["in", "pipe"] {
-            let path = src.join(format!("{p}.{ext}"));
-            if path.is_file() {
-                let data = crate::read(&path)?;
-                for t in tools.iter().filter(|t| builds(p, t)) {
-                    files.push((format!("{p}-{}.{ext}", t.name), data.clone()));
-                }
-            }
-        }
-    }
-    println!(
-        "    built {} programs with {} toolchains ({}): {} builds",
-        progs.len(),
-        tools.len(),
-        tools.iter().map(|t| t.name).collect::<Vec<_>>().join(", "),
-        stems.len()
-    );
+/// Whether program `p` shares something of the Windows desktop with other
+/// programs: windows (the foreground, the clipboard, the pointer) or the
+/// console (whose Ctrl+C reaches every program on it). Those run one after
+/// another; the rest run beside them.
+fn needs_desktop(src: &Path, p: &str) -> Result<bool, String> {
+    let path = source(src, p);
+    let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let windows = libs(src, p)?.iter().any(|l| ["user32", "gdi32", "comdlg32", "win32u"].contains(&l.as_str()));
+    let drives = apps(src, p)?.iter().any(|a| apps_dir().join(format!("{a}.c")).is_file());
+    Ok(windows || drives || gui_subsystem(src, p)? || text.contains("Console") || text.contains("CONOUT$") || text.contains("CONIN$"))
+}
 
-    // Windows.
-    for (name, data) in &files {
-        crate::write(&host.join(name), data)?;
+/// The files of a run of `builds`: its list, the files every program finds
+/// (`common`), the host's services and each build's own.
+fn run_files(builds: &[&Build], common: &[(String, Vec<u8>)], services: String) -> Vec<(String, Vec<u8>)> {
+    let mut list = String::from("# Generated by cargo xtask test.\n");
+    for b in builds {
+        match b.arguments {
+            Some(a) => list.push_str(&format!("{}.exe {a}\n", b.stem)),
+            None => list.push_str(&format!("{}.exe\n", b.stem)),
+        }
     }
-    let status = Command::new(host.join("runtests.exe")).current_dir(&host).output().map_err(|e| format!("running the runner on the host: {e}"))?;
-    if !status.status.success() {
-        return Err(format!("the runner failed on the host: {}", String::from_utf8_lossy(&status.stdout)));
+    let mut files: BTreeMap<String, Vec<u8>> = common.iter().cloned().collect();
+    files.insert("tests.txt".into(), list.into_bytes());
+    files.insert("netsvc.txt".into(), services.into_bytes());
+    for b in builds {
+        files.extend(b.files.iter().cloned());
     }
-    let expected = outcomes(&stems, &mut |n| fs::read(host.join(n)).ok())?;
+    files.into_iter().collect()
+}
 
-    // OpOS. The `/MD` programs that use the C++ standard library need
-    // msvcp140.dll, which programs ship themselves (it is not an OS DLL): the
-    // host's copy goes on the test disk, next to the programs, and nowhere
-    // else (not in the OS image; Windows runs the programs with its own).
-    let mut disk_files = files.clone();
-    for (name, data) in disk_files.iter_mut() {
-        if name == "netsvc.txt" {
-            *data = format!("10.0.2.2 {} {} {} http.peer.test\n", tcp.port, echo.port, site.port).into_bytes();
-        }
+/// The host's services for the socket programs of one run.
+struct Services {
+    echo: netsvc::UdpEcho,
+    tcp: netsvc::TcpService,
+    site: netsvc::HttpSite,
+}
+
+impl Services {
+    fn start() -> Result<Services, String> {
+        Ok(Services { echo: netsvc::UdpEcho::start()?, tcp: netsvc::TcpService::start()?, site: netsvc::HttpSite::start()? })
     }
-    if tools.iter().any(|t| t.name.starts_with("md")) {
-        if let Some(dll) = host_msvcp140() {
-            disk_files.push(("msvcp140.dll".into(), dll));
-        }
+
+    /// `netsvc.txt` for programs that reach them at `address`, and the web
+    /// site by `name`.
+    fn describe(&self, address: &str, name: &str) -> String {
+        format!("{address} {} {} {} {name}\n", self.tcp.port, self.echo.port, self.site.port)
     }
-    let image = dir.join("ctest-nvme.img");
-    make_disk(&image, &disk_files)?;
-    let mut cmd = q.command(&qemu::Machine {
-        iso: Some(iso.to_path_buf()),
+
+    /// Datagrams echoed, connections served, web requests answered.
+    fn counts(&self) -> [u64; 3] {
+        [&self.echo.echoed, &self.tcp.served, &self.site.served].map(|n| u64::from(n.load(std::sync::atomic::Ordering::Relaxed)))
+    }
+}
+
+/// Runs `builds` on Windows in folder `host`, one after another. In the
+/// background (`console` false) they get a console of their own, unseen.
+fn run_on_windows(builds: &[&Build], common: &[(String, Vec<u8>)], host: &Path, console: bool) -> Result<(BTreeMap<String, Outcome>, [u64; 3]), String> {
+    let services = Services::start()?;
+    fs::create_dir_all(host).map_err(|e| format!("creating {}: {e}", host.display()))?;
+    for (name, data) in run_files(builds, common, services.describe("127.0.0.1", "localhost")) {
+        crate::write(&host.join(name), &data)?;
+    }
+    let _desktop = if console && builds.iter().any(|b| b.desktop) { Some(par::desktop_lock()?) } else { None };
+    let mut runner = Command::new(host.join("runtests.exe"));
+    runner.current_dir(host);
+    #[cfg(windows)]
+    if !console {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(&mut runner, CREATE_NO_WINDOW);
+    }
+    let o = runner.output().map_err(|e| format!("running the runner on the host: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("the runner failed on the host: {}", String::from_utf8_lossy(&o.stdout)));
+    }
+    let stems: Vec<String> = builds.iter().map(|b| b.stem.clone()).collect();
+    Ok((outcomes(&stems, &mut |n| fs::read(host.join(n)).ok())?, services.counts()))
+}
+
+/// What one machine running OpOS produced.
+struct OposRun {
+    outcomes: BTreeMap<String, Outcome>,
+    run_ms: u128,
+    image: PathBuf,
+    /// The files put on its disk and the outputs read back.
+    known: Vec<String>,
+    counts: [u64; 3],
+    /// What its network peer says it did.
+    peer: Option<String>,
+}
+
+/// Where and how the programs run in OpOS.
+struct Machines<'a> {
+    q: &'a qemu::Qemu,
+    iso: &'a Path,
+    dir: &'a Path,
+    memory_mb: u32,
+    cpus: u32,
+}
+
+/// Runs `builds` one after another in OpOS, on machine number `n`.
+fn run_on_opos(m: &Machines, n: usize, builds: &[&Build], common: &[(String, Vec<u8>)]) -> Result<OposRun, String> {
+    let tag = if n == 0 { String::new() } else { format!("-{}", n + 1) };
+    let services = Services::start()?;
+    let files = run_files(builds, common, services.describe("10.0.2.2", "http.peer.test"));
+    let image = m.dir.join(format!("ctest{tag}-nvme.img"));
+    make_disk(&image, &files)?;
+    let mut cmd = m.q.command(&qemu::Machine {
+        iso: Some(m.iso.to_path_buf()),
         disks: vec![qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme }],
-        memory_mb,
-        cpus,
+        memory_mb: m.memory_mb,
+        cpus: m.cpus,
         headless: true,
+        scratch_disks: true,
         cmdline: None,
         debug_exit: false,
         monitor_port: None,
         qmp_port: None,
-        vars: dir.join("ctest-vars.fd"),
+        vars: m.dir.join(format!("ctest{tag}-vars.fd")),
     })?;
     cmd.args(netpeer::slirp_args(netpeer::Model::VirtioNet));
     // The frame-level peer on a second link, an e1000e: it leases an
@@ -812,7 +844,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     let peer = peer.serve_names();
     let mut s = qemu::Session::start(cmd, None, false)?;
     let secs = Duration::from_secs;
-    let log = dir.join("ctest-serial.log");
+    let log = m.dir.join(format!("ctest{tag}-serial.log"));
     let fail = |what: String, s: qemu::Session| -> String {
         let (lines, _) = s.finish();
         let _ = crate::write(&log, lines.join("\n").as_bytes());
@@ -841,103 +873,430 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     s.wait_exit(secs(30));
     let (lines, _) = s.finish();
     crate::write(&log, lines.join("\n").as_bytes())?;
+    let stems: Vec<String> = builds.iter().map(|b| b.stem.clone()).collect();
     let mut names: Vec<String> = vec!["results.txt".into()];
     for st in &stems {
         names.push(format!("{st}.out"));
         names.push(format!("{st}.err"));
     }
     let mut back = read_disk(&image, &names)?;
-    let got = outcomes(&stems, &mut |n| back.remove(n))?;
+    let outcomes = outcomes(&stems, &mut |n| back.remove(n))?;
+    names.extend(files.into_iter().map(|(n, _)| n));
+    let peer = if peer.is_finished() { peer.join().ok() } else { None };
+    Ok(OposRun { outcomes, run_ms, image, known: names, counts: services.counts(), peer })
+}
 
-    // Compare. A program whose run on Windows says it cannot be compared
-    // (an `OPOS-CTEST-NOT-COMPARED: why` line on its standard error: the
-    // window tests when Windows keeps the foreground for the person using
-    // the desktop) is listed as such.
+/// Deals `builds` out to `hands`, a program's builds together (they use the
+/// same names for files, events and registry keys): the same programs
+/// always meet on the same machine.
+fn deal<'a>(builds: &[&'a Build<'a>], hands: usize) -> Vec<Vec<&'a Build<'a>>> {
+    let mut out: Vec<Vec<&Build>> = (0..hands.max(1)).map(|_| Vec::new()).collect();
+    let (mut n, mut last) = (0, None);
+    for b in builds {
+        if last.is_some_and(|l| l != b.program) {
+            n += 1;
+        }
+        last = Some(b.program);
+        out[n % hands.max(1)].push(b);
+    }
+    out.retain(|h| !h.is_empty());
+    out
+}
+
+/// How one program's runs on Windows and in OpOS compare.
+enum Verdict {
+    Same,
+    /// Windows says its run cannot be compared, and why: the window tests
+    /// when Windows keeps the foreground for the person using the desktop.
+    NotCompared(String),
+    /// What differs.
+    Differs(String),
+}
+
+fn compare(windows: &Outcome, opos: &Outcome) -> Verdict {
+    if let Some(why) = String::from_utf8_lossy(&windows.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)) {
+        return Verdict::NotCompared(why.trim().to_string());
+    }
+    let mut why = Vec::new();
+    if windows.exit != opos.exit {
+        why.push(format!("exit: Windows {}, OpOS {}", windows.exit, opos.exit));
+    }
+    let (want, have) = (take_metrics(&windows.stdout).1, take_metrics(&opos.stdout).1);
+    if want != have {
+        why.push(format!("stdout differs at {}", first_difference(&want, &have)));
+    }
+    if windows.stderr != opos.stderr {
+        why.push(format!("stderr differs at {}", first_difference(&windows.stderr, &opos.stderr)));
+    }
+    if why.is_empty() { Verdict::Same } else { Verdict::Differs(why.join("; ")) }
+}
+
+/// How many machines the programs are dealt out to (`OPOS_CTEST_MACHINES`).
+/// With 1, everything runs one after another, on Windows too.
+const MACHINES: usize = 4;
+/// How many programs run at once on Windows beside those that need the
+/// desktop.
+const BACKGROUND_LANES: usize = 3;
+/// When more programs than this differ from Windows, OpOS is at fault and
+/// running them again would only take time.
+const RUN_AGAIN_AT_MOST: usize = 40;
+
+/// Runs the whole comparison; returns the report lines.
+pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32, cpus: u32, one_by_one: bool) -> Result<String, String> {
+    let root = crate::root();
+    let src = root.join("win/tests/c");
+    let tools = toolchains();
+    if tools.is_empty() {
+        return Ok("Windows C programs: skipped (no MSVC or MinGW toolchain found)\n".into());
+    }
+    let mut progs = programs(&src)?;
+    // OPOS_CTEST_ONLY=a,b runs just those programs (for working on one).
+    if let Some(only) = std::env::var_os("OPOS_CTEST_ONLY") {
+        let only: Vec<String> = only.to_string_lossy().split(',').map(|s| s.trim().to_string()).collect();
+        progs.retain(|p| only.contains(p));
+        if progs.is_empty() {
+            return Err("OPOS_CTEST_ONLY names no test program".into());
+        }
+    }
+    let machines = std::env::var("OPOS_CTEST_MACHINES").ok().and_then(|v| v.parse().ok()).unwrap_or(if one_by_one { 1 } else { MACHINES }).max(1);
+    let args = arguments(&src)?;
+    let limits = limits(&src, &progs)?;
+    let builds_with = |p: &str, t: &Toolchain| match limits.get(p) {
+        Some(names) => names.iter().any(|n| n == t.name),
+        // `md3` is for the programs that ask for it.
+        None => t.name != "md3",
+    };
+    let work = dir.join("ctests");
+    let _ = fs::remove_dir_all(&work);
+    fs::create_dir_all(&work).map_err(|e| format!("creating {}: {e}", work.display()))?;
+
+    // Build. Each program is run once per toolchain it is built with, as
+    // `<program>-<toolchain>`. The programs the drivers among them start
+    // (`// app:`) are built with the driver's toolchain.
+    let t0 = std::time::Instant::now();
+    let app_srcs = app_dirs();
+    let app_source = |a: &str| app_srcs.iter().find(|d| d.join(format!("{a}.c")).is_file()).ok_or(format!("no program {a}.c among the apps for `// app: {a}`"));
+    let mut wanted: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for p in &progs {
+        wanted.insert(p, apps(&src, p)?);
+    }
+    let fonts = ["OpSans-Regular.ttf", "OpSans-Bold.ttf", "OpMono-Regular.ttf"].map(|f| root.join("desktop/fonts").join(f));
+    let keys = Keys::new(&key_files(&src, &fonts)?)?;
+    let versions = par::map(&tools, tools.len(), version).into_iter().collect::<Result<Vec<_>, String>>()?;
+    let store = Store::open()?;
+    store.clean();
+    // A program's sources: with those of the programs it starts, and the
+    // input the runner gives it (`<program>.in`, a file, or
+    // `<program>.pipe`, written into a pipe).
+    let sources = |p: &str| -> Result<Vec<PathBuf>, String> {
+        let mut v = vec![source(&src, p)];
+        for a in &wanted[p] {
+            v.extend(files_named(app_source(a)?, a)?);
+        }
+        v.extend(["in", "pipe"].iter().map(|e| src.join(format!("{p}.{e}"))).filter(|f| f.is_file()));
+        Ok(v)
+    };
+    // Every (toolchain, program, its folder) and its key; those built by an
+    // earlier run from the same sources are not built again.
+    let mut jobs: Vec<((&Toolchain, &str, &Path), String)> = Vec::new();
+    for (t, version) in tools.iter().zip(&versions) {
+        let mine: Vec<&String> = progs.iter().filter(|p| builds_with(p, t)).collect();
+        for p in &mine {
+            jobs.push(((t, p.as_str(), src.as_path()), keys.key(&sources(p)?, version, args.get(*p).map_or("", String::as_str))?));
+        }
+        for a in mine.iter().flat_map(|p| &wanted[p.as_str()]).collect::<BTreeSet<_>>() {
+            let dir = app_source(a)?;
+            jobs.push(((t, a, dir), keys.key(&files_named(dir, a)?, version, "")?));
+        }
+    }
+    let mut to_build = Vec::new();
+    for (job @ (t, p, _), key) in &jobs {
+        let stem = format!("{p}-{}", t.name);
+        match store.program(&stem, key) {
+            Some(exe) => crate::write(&work.join(format!("{stem}.exe")), &exe)?,
+            None => to_build.push((*job, stem, key)),
+        }
+    }
+    compile_all(&to_build.iter().map(|(job, ..)| *job).collect::<Vec<_>>(), &work)?;
+    for (_, stem, key) in &to_build {
+        store.put_program(stem, key, &crate::read(&work.join(format!("{stem}.exe")))?);
+    }
+    let helpers = build_helpers(&tools, &src.join("helpers"), &work.join("helpers"))?;
+    if !helpers.is_empty() {
+        println!("    built {} helpers ({})", helpers.len(), helpers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "));
+    }
+    // What every program finds beside it: the helpers and OpOS's fonts,
+    // which the text tests load privately on both sides.
+    let mut common: Vec<(String, Vec<u8>)> = vec![("runtests.exe".into(), crate::read(runner)?)];
+    common.extend(helpers);
+    for f in &fonts {
+        common.push((f.file_name().unwrap_or_default().to_string_lossy().into_owned(), crate::read(f)?));
+    }
+    let mut builds: Vec<Build> = Vec::new();
+    for p in &progs {
+        let desktop = needs_desktop(&src, p)?;
+        for ((t, _, _), key) in jobs.iter().filter(|((_, name, dir), _)| name == p && *dir == src) {
+            let stem = format!("{p}-{}", t.name);
+            let mut files = vec![(format!("{stem}.exe"), crate::read(&work.join(format!("{stem}.exe")))?)];
+            for a in &wanted[p.as_str()] {
+                let name = format!("{a}-{}.exe", t.name);
+                files.push((name.clone(), crate::read(&work.join(name))?));
+            }
+            for ext in ["in", "pipe"] {
+                let path = src.join(format!("{p}.{ext}"));
+                if path.is_file() {
+                    files.push((format!("{stem}.{ext}"), crate::read(&path)?));
+                }
+            }
+            let arguments = args.get(p).map(String::as_str);
+            builds.push(Build { stem, program: p, arguments, desktop, files, key: key.clone() });
+        }
+    }
+    println!(
+        "    {} programs with {} toolchains ({}): {} builds ready in {:.1} s, {} of them kept from earlier runs",
+        progs.len(),
+        tools.len(),
+        tools.iter().map(|t| t.name).collect::<Vec<_>>().join(", "),
+        builds.len(),
+        t0.elapsed().as_secs_f64(),
+        builds.iter().filter(|b| !to_build.iter().any(|(_, stem, _)| *stem == b.stem)).count()
+    );
+
+    // Windows's outcomes that are known already, and the programs to run
+    // there: those that need the desktop one after another, the others in a
+    // few lanes beside them.
+    let mut expected: BTreeMap<String, Outcome> = BTreeMap::new();
+    for b in &builds {
+        if let Some(o) = store.get(&b.stem, &b.key) {
+            expected.insert(b.stem.clone(), o);
+        }
+    }
+    let kept: BTreeSet<String> = expected.keys().cloned().collect();
+    let to_run: Vec<&Build> = builds.iter().filter(|b| !kept.contains(&b.stem)).collect();
+    let mut lanes: Vec<(Vec<&Build>, bool)> = Vec::new();
+    if machines == 1 {
+        lanes.push((to_run, true));
+    } else {
+        let (desktop, background): (Vec<&Build>, Vec<&Build>) = to_run.into_iter().partition(|b| b.desktop);
+        lanes.push((desktop, true));
+        lanes.extend(deal(&background, BACKGROUND_LANES).into_iter().map(|l| (l, false)));
+    }
+    lanes.retain(|(l, _)| !l.is_empty());
+
+    // OpOS. The `/MD` programs that use the C++ standard library need
+    // msvcp140.dll, which programs ship themselves (it is not an OS DLL): the
+    // host's copy goes on the test disk, next to the programs, and nowhere
+    // else (not in the OS image; Windows runs the programs with its own).
+    let mut opos_common = common.clone();
+    if tools.iter().any(|t| t.name.starts_with("md")) {
+        if let Some(dll) = host_msvcp140() {
+            opos_common.push(("msvcp140.dll".into(), dll));
+        }
+    }
+    let shards = deal(&builds.iter().collect::<Vec<_>>(), machines);
+    let place = Machines { q, iso, dir, memory_mb, cpus };
+    let t0 = std::time::Instant::now();
+    let (windows, opos) = std::thread::scope(|s| {
+        let windows: Vec<_> = lanes
+            .iter()
+            .enumerate()
+            .map(|(n, (l, console))| {
+                let host = work.join(if n == 0 { "host".to_string() } else { format!("host-{}", n + 1) });
+                let common = &common;
+                s.spawn(move || run_on_windows(l, common, &host, *console))
+            })
+            .collect();
+        // One machine alone waits for Windows: nothing runs beside anything.
+        let windows = if machines == 1 { Err(windows.into_iter().map(|h| h.join().expect("a Windows lane")).collect::<Vec<_>>()) } else { Ok(windows) };
+        let opos: Vec<_> = shards
+            .iter()
+            .enumerate()
+            .map(|(n, l)| {
+                let (place, common) = (&place, &opos_common);
+                s.spawn(move || run_on_opos(place, n, l, common))
+            })
+            .collect();
+        let opos: Vec<_> = opos.into_iter().map(|h| h.join().expect("a machine")).collect();
+        let windows = windows.map_or_else(|done| done, |w| w.into_iter().map(|h| h.join().expect("a Windows lane")).collect());
+        (windows, opos)
+    });
+    let mut counts = [0u64; 3];
+    let mut add = |c: [u64; 3]| counts.iter_mut().zip(c).for_each(|(a, b)| *a += b);
+    for w in windows {
+        let (outcomes, c) = w?;
+        expected.extend(outcomes);
+        add(c);
+    }
+    let opos = opos.into_iter().collect::<Result<Vec<_>, String>>()?;
+    opos.iter().for_each(|o| add(o.counts));
+    println!("    ran on Windows ({} builds, {} outcomes kept from earlier runs) and on {} machines with OpOS in {:.1} s", builds.len() - kept.len(), kept.len(), opos.len(), t0.elapsed().as_secs_f64());
+
+    let mut have: BTreeMap<&str, (usize, &Outcome)> = BTreeMap::new();
+    for (n, o) in opos.iter().enumerate() {
+        have.extend(o.outcomes.iter().map(|(st, o)| (st.as_str(), (n, o))));
+    }
+    // What differs is run on Windows once more, alone, now that nothing
+    // else runs: a busy PC, or its user, changes what some programs see
+    // there (Windows merges key repeats that a program is slow to take).
+    // OpOS's run stands: it must print what Windows does.
+    let differs: Vec<&Build> = builds.iter().filter(|b| matches!(compare(&expected[&b.stem], have[b.stem.as_str()].1), Verdict::Differs(_))).collect();
+    let mut again: BTreeMap<String, Outcome> = BTreeMap::new();
+    if !differs.is_empty() && differs.len() <= RUN_AGAIN_AT_MOST {
+        println!("    running {} on Windows again, alone", differs.iter().map(|b| b.stem.as_str()).collect::<Vec<_>>().join(", "));
+        again = run_on_windows(&differs, &common, &work.join("host-again"), true)?.0;
+    }
+
     let diff = work.join("diff");
     let mut bad = Vec::new();
+    let mut bad_machines = BTreeSet::new();
     let mut not_compared = Vec::new();
+    let mut second = Vec::new();
     let mut metrics = Vec::new();
-    for st in &stems {
-        let (want, have) = (&expected[st], &got[st]);
-        let (want_metrics, want_stdout) = take_metrics(&want.stdout);
-        let (have_metrics, have_stdout) = take_metrics(&have.stdout);
-        for m in &want_metrics {
-            metrics.push(format!("{st} Windows: {m}"));
+    for b in &builds {
+        let st = &b.stem;
+        let (machine, have) = have[st.as_str()];
+        let want = again.get(st).unwrap_or(&expected[st]);
+        for m in take_metrics(&want.stdout).0 {
+            metrics.push(format!("{st} Windows{}: {m}", if kept.contains(st) { " (an earlier run)" } else { "" }));
         }
-        for m in &have_metrics {
+        for m in take_metrics(&have.stdout).0 {
             metrics.push(format!("{st} OpOS: {m}"));
         }
-        if let Some(why) = String::from_utf8_lossy(&want.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)) {
-            not_compared.push(format!("{st}: {}", why.trim()));
-            // OpOS's outputs are kept, to be looked at.
-            let dir = work.join("not-compared");
-            let _ = fs::create_dir_all(&dir);
-            let _ = fs::write(dir.join(format!("{st}.opos.out")), &have.stdout);
-            let _ = fs::write(dir.join(format!("{st}.opos.err")), &have.stderr);
-            continue;
-        }
-        let mut why = Vec::new();
-        if want.exit != have.exit {
-            why.push(format!("exit: Windows {}, OpOS {}", want.exit, have.exit));
-        }
-        if want_stdout != have_stdout {
-            why.push(format!("stdout differs at {}", first_difference(&want_stdout, &have_stdout)));
-        }
-        if want.stderr != have.stderr {
-            why.push(format!("stderr differs at {}", first_difference(&want.stderr, &have.stderr)));
-        }
-        if !why.is_empty() {
-            let _ = fs::create_dir_all(&diff);
-            let _ = fs::write(diff.join(format!("{st}.windows.out")), &want.stdout);
-            let _ = fs::write(diff.join(format!("{st}.opos.out")), &have.stdout);
-            let _ = fs::write(diff.join(format!("{st}.windows.err")), &want.stderr);
-            let _ = fs::write(diff.join(format!("{st}.opos.err")), &have.stderr);
-            bad.push(format!("{st}: {}", why.join("; ")));
+        match compare(want, have) {
+            Verdict::Same => {
+                if again.contains_key(st) {
+                    second.push(st.as_str());
+                }
+                if again.contains_key(st) || !kept.contains(st) {
+                    store.put(st, &b.key, want);
+                }
+            }
+            Verdict::NotCompared(why) => {
+                not_compared.push(format!("{st}: {why}{}", if again.contains_key(st) { " (when run again after a difference)" } else { "" }));
+                // OpOS's outputs are kept, to be looked at.
+                let dir = work.join("not-compared");
+                let _ = fs::create_dir_all(&dir);
+                let _ = fs::write(dir.join(format!("{st}.opos.out")), &have.stdout);
+                let _ = fs::write(dir.join(format!("{st}.opos.err")), &have.stderr);
+            }
+            Verdict::Differs(why) => {
+                let _ = fs::create_dir_all(&diff);
+                let _ = fs::write(diff.join(format!("{st}.windows.out")), &want.stdout);
+                let _ = fs::write(diff.join(format!("{st}.opos.out")), &have.stdout);
+                let _ = fs::write(diff.join(format!("{st}.windows.err")), &want.stderr);
+                let _ = fs::write(diff.join(format!("{st}.opos.err")), &have.stderr);
+                store.forget(st, &b.key);
+                bad.push(format!("{st}: {why}"));
+                bad_machines.insert(machine);
+            }
         }
     }
     if !bad.is_empty() {
         // What the programs left on the disk, to be looked at beside
         // what they left on Windows (in `host`).
-        let mut known: Vec<String> = disk_files.iter().map(|(n, _)| n.clone()).collect();
-        known.extend(names.iter().cloned());
-        if let Ok(left) = left_files(&image, &known) {
-            let dir = diff.join("opos-files");
-            let _ = fs::create_dir_all(&dir);
-            for (n, data) in left {
-                let _ = fs::write(dir.join(n), data);
+        for n in bad_machines {
+            if let Ok(left) = left_files(&opos[n].image, &opos[n].known) {
+                let dir = diff.join("opos-files");
+                let _ = fs::create_dir_all(&dir);
+                for (n, data) in left {
+                    let _ = fs::write(dir.join(n), data);
+                }
             }
         }
         return Err(format!(
             "{} of {} Windows C programs differ from Windows (outputs in {}):\n  {}",
             bad.len(),
-            stems.len(),
+            builds.len(),
             diff.display(),
             bad.join("\n  ")
         ));
     }
     let mut summary = format!(
-        "Windows C programs: {} builds ({} programs, {} toolchains) match Windows byte for byte (stdout, stderr, exit code); OpOS ran them in {run_ms} ms",
-        stems.len() - not_compared.len(),
+        "Windows C programs: {} builds ({} programs, {} toolchains) match Windows byte for byte (stdout, stderr, exit code); OpOS ran them in {} ms on {} machines; {} outcomes of Windows kept from earlier runs",
+        builds.len() - not_compared.len(),
         progs.len(),
-        tools.len()
+        tools.len(),
+        opos.iter().map(|o| o.run_ms).max().unwrap_or(0),
+        opos.len(),
+        kept.len()
     );
+    if !second.is_empty() {
+        summary.push_str(&format!("; matched Windows only when it ran them again, alone ({}): {}", second.len(), second.join(", ")));
+    }
     if !not_compared.is_empty() {
         summary.push_str(&format!("; NOT COMPARED ({}): {}", not_compared.len(), not_compared.join("; ")));
     }
-    summary.push_str(&format!(
-        "; host services: {} datagrams echoed, {} TCP connections served, {} web requests answered",
-        echo.echoed.load(std::sync::atomic::Ordering::Relaxed),
-        tcp.served.load(std::sync::atomic::Ordering::Relaxed),
-        site.served.load(std::sync::atomic::Ordering::Relaxed)
-    ));
-    if peer.is_finished() {
-        if let Ok(p) = peer.join() {
-            summary.push_str(&format!("; {p}"));
-        }
+    summary.push_str(&format!("; host services: {} datagrams echoed, {} TCP connections served, {} web requests answered", counts[0], counts[1], counts[2]));
+    for p in opos.iter().filter_map(|o| o.peer.as_ref()) {
+        summary.push_str(&format!("; {p}"));
     }
     for m in &metrics {
         summary.push_str(&format!("\n    OPOS-METRIC {m}"));
     }
     println!("    {summary}");
     Ok(summary + "\n")
+}
+
+/// The files in `dir` named `name.*` (a program's source, resources and
+/// icon).
+fn files_named(dir: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
+    Ok(files_in(dir)?.into_iter().filter(|f| f.file_stem().is_some_and(|s| s == name)).collect())
+}
+
+/// The files in `dir`, sorted.
+fn files_in(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
+    v.sort();
+    Ok(v)
+}
+
+/// The files that every program's outcome is taken to depend on: the
+/// runner, the host's services, the helpers built into DLLs and programs,
+/// the pictures and resource scripts, and the fonts. (A program's own
+/// sources, headers, input and arguments are in its own key.)
+fn key_files(src: &Path, fonts: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let root = crate::root();
+    let mut v = vec![root.join("win/runner/src/main.rs"), root.join("xtask/src/netsvc.rs")];
+    v.extend(files_in(&src.join("helpers"))?.into_iter().filter(|f| f.extension().is_none_or(|e| e != "h")));
+    v.extend(files_in(src)?.into_iter().filter(|f| f.extension().is_some_and(|e| ["rc", "ico", "bmp"].iter().any(|x| e == *x))));
+    v.extend(fonts.iter().cloned());
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcomes_are_compared_without_their_measurements() {
+        let o = |exit: &str, out: &str, err: &str| Outcome { exit: exit.into(), stdout: out.into(), stderr: err.into() };
+        let windows = o("exit=0", "a\nOPOS-METRIC x=1\nb\n", "");
+        assert!(matches!(compare(&windows, &o("exit=0", "a\nb\nOPOS-METRIC x=9\n", "")), Verdict::Same));
+        for other in [o("exit=1", "a\nb\n", ""), o("exit=0", "a\nc\n", ""), o("exit=0", "a\nb\n", "e")] {
+            assert!(matches!(compare(&windows, &other), Verdict::Differs(_)));
+        }
+        let busy = o("exit=0", "", "OPOS-CTEST-NOT-COMPARED: someone is typing\n");
+        assert!(matches!(compare(&busy, &windows), Verdict::NotCompared(why) if why == "someone is typing"));
+        // Only Windows can say so: OpOS always has the desktop to itself.
+        assert!(matches!(compare(&windows, &busy), Verdict::Differs(_)));
+    }
+
+    #[test]
+    fn a_programs_builds_stay_together() {
+        let builds: Vec<Build> = ["a", "a", "b", "b", "b", "c", "d", "e"]
+            .iter()
+            .enumerate()
+            .map(|(n, p)| Build { stem: format!("{p}-{n}"), program: p, arguments: None, desktop: false, files: Vec::new(), key: String::new() })
+            .collect();
+        let all: Vec<&Build> = builds.iter().collect();
+        for hands in 1..=9 {
+            let dealt = deal(&all, hands);
+            assert_eq!(dealt.len(), hands.min(5));
+            assert_eq!(dealt.iter().map(Vec::len).sum::<usize>(), builds.len());
+            for p in ["a", "b", "c", "d", "e"] {
+                assert_eq!(dealt.iter().filter(|h| h.iter().any(|b| b.program == p)).count(), 1, "{p} dealt to {hands}");
+            }
+        }
+        assert!(deal(&[], 4).is_empty());
+    }
 }

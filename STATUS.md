@@ -9,9 +9,13 @@ partial or missing.
 ## How it is verified
 
 `cargo xtask test` runs (`.\build.ps1` runs the same, where the PowerShell
-execution policy allows scripts):
+execution policy allows scripts) what is listed here, most of it side by
+side (about seven minutes when what Windows prints is known from
+an earlier run, ten to fifteen when it is not; 45 before). Speed figures come from `cargo xtask
+test --one-by-one`; [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#testing)
+says how the steps share the PC:
 
-1. **599 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 11 added 5 to `opos-net` and 1 to `opos-winabi`; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer; piece 8 added 37 to `opos-net`, now 179, and 2 to the harness's peer; piece 12 added 10 to `opos-crypto`, the 8 of `opos-http`, the 6 of `opos-inflate`, the 16 of `opos-pkg` and 2 to the harness's store repository and HTTP server; piece 13 added 32 to `opos-net`, now 218 with one ignored, 4 to `opos-dns`, 2 to `opos-http`, 7 to `opos-pkg`, 1 to `opos-gdi`, 1 to the harness, and the 6 of `opos-fuzz`).
+1. **606 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 11 added 5 to `opos-net` and 1 to `opos-winabi`; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer; piece 8 added 37 to `opos-net`, now 179, and 2 to the harness's peer; piece 12 added 10 to `opos-crypto`, the 8 of `opos-http`, the 6 of `opos-inflate`, the 16 of `opos-pkg` and 2 to the harness's store repository and HTTP server; piece 13 added 32 to `opos-net`, now 218 with one ignored, 4 to `opos-dns`, 2 to `opos-http`, 7 to `opos-pkg`, 1 to `opos-gdi`, 1 to the harness, and the 6 of `opos-fuzz`).
    - 31 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
@@ -831,7 +835,9 @@ execution policy allows scripts):
    static runtime has its own locale code; a program may carry an `.rc`
    file, compiled with rc.exe or windres), run on the Windows host and in
    OpOS; stdout, stderr and exit code must match byte for byte (670
-   builds). The step stops at once when OpOS panics. `OPOS_CTEST_ONLY=name,name cargo xtask ctest` runs just
+   builds). They run on four machines at once, and
+   on Windows only when what Windows prints is not known from an earlier
+   run. The step stops at once when OpOS panics. `OPOS_CTEST_ONLY=name,name cargo xtask ctest` runs just
    the programs named. They
    cover: argv splitting and the command line, printf, the scanf family
    (strings, files and standard input), strtod and number formatting,
@@ -1002,7 +1008,24 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-18, Phase 6 piece 13, the exit tests and the review
+Last run (2026-12-23, the faster `cargo xtask test`, on piece 13's
+system; the host in use, other builds beside it): **7 min 17 s; 606/606
+host tests (7 new, all of the harness), 126/126 kernel tests, the network
+step twice with 36/36 each, the shell session, the desktop screenshot test
+on both back ends (all 115 reference images) and the install and power-cut
+test passed; 658 of the 670 Windows C and C++ program builds matched
+Windows and none differed. 12 were not compared, as the host was in use
+(`insend`, `menutrack`) or shows outlines while windows are dragged
+(`indrag`). 0 compiler warnings.** Two of `procimage`'s builds matched only
+when Windows ran them again, alone. A run before failed
+`net_dhcp_lease_times`: the harness's verdict reached the guest 5 s late
+while the host's disk was busy, and the test measured from there; it now
+measures from the lease's own end. The disk figures (`disk*_io`) are not
+comparable with earlier ones: test disks no longer wait for the host's
+disk at a flush. `--one-by-one` runs the same steps and has not been run
+in full yet.
+
+The run before (2026-12-18, Phase 6 piece 13, the exit tests and the review
 of the phase; QEMU 11.1 on Windows 11, the host in use): **599/599 host
 tests (53 new: 32 of `opos-net`, 4 of `opos-dns`, 2 of `opos-http`, 7
 of `opos-pkg`, 1 of `opos-gdi`, 1 of the harness, the 6 of
@@ -1025,7 +1048,7 @@ the system call round trip 442-515 ns; boot to `OPOS-READY` 2.21 s;
 loopback 46-69 MB/s each way and 3,248-3,636 connections a second (see
 Measurements for A B B A against piece 12).
 
-The run before (2026-12-16, Phase 6 piece 12, the App Store and installer,
+Before that (2026-12-16, Phase 6 piece 12, the App Store and installer,
 rebased on piece 11; QEMU 11.1 on Windows 11, the host in use):
 **546/546 host tests (42 new: 10 of `opos-crypto`'s SHA-512 and
 Ed25519, the 8 of `opos-http`, the 6 of `opos-inflate`, the 16 of

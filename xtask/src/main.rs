@@ -8,10 +8,12 @@ mod initrd;
 mod iso;
 mod netpeer;
 mod netsvc;
+mod par;
 mod png;
 mod qemu;
 mod store;
 mod win32;
+mod winresults;
 
 use std::env;
 use std::fs;
@@ -26,7 +28,9 @@ commands:
   all              build the ISO and run every test (default)
   build            compile the boot loader and kernel
   iso              build build/opos.iso (bootable from CD/DVD and USB on UEFI PCs)
-  test             host unit tests + boot the ISO in QEMU and run the kernel self-tests
+  test [--one-by-one]  every test: the host tests, then the steps in QEMU side
+                   by side. Speed figures (OPOS-METRIC) taken that way are not
+                   comparable; --one-by-one runs each step alone, for figures
   ctest            only the Windows C program comparison (built, run on Windows and in OpOS)
   ktest            only the kernel self-tests in QEMU
   nettest          only the network step in QEMU (the network peer and slirp)
@@ -60,7 +64,11 @@ environment:
   OPOS_QEMU, OPOS_OVMF_CODE, OPOS_OVMF_VARS   override QEMU / firmware paths
   OPOS_ACCEL                                  QEMU accelerator (default: tcg)
   OPOS_KTEST_ONLY=a,b                         ktest: run only the self-tests named
-  OPOS_GUI_DISPLAY=vga|virtio                 guitest/test: the desktop step on one display only";
+  OPOS_GUI_DISPLAY=vga|virtio                 guitest/test: the desktop step on one display only
+  OPOS_CTEST_ONLY=a,b                         ctest: only the C programs named
+  OPOS_CTEST_FRESH=1                          ctest/test: run every C program on Windows again
+                                              (Windows's outcomes are kept in build/shared)
+  OPOS_CTEST_MACHINES=N                       ctest/test: deal the C programs out to N machines (default 4)";
 
 const TEST_CPUS: u32 = 4;
 const TEST_MEMORY_MB: u32 = 512;
@@ -72,10 +80,12 @@ fn main() -> ExitCode {
         None => ("all", &[][..]),
     };
     let result = match cmd {
-        "all" => test().map(|_| ()),
+        "all" => test(&[]),
         "build" => build().map(|_| ()),
         "iso" => make_iso().map(|_| ()),
-        "test" => test().map(|_| ()),
+        "test" => test(rest),
+        // One of `test`'s steps, started by it (par::steps).
+        "step" => step_alone(rest),
         "ctest" => ctest(),
         "ktest" => ktest(),
         "nettest" => nettest(),
@@ -124,8 +134,6 @@ struct Binaries {
     kernel: PathBuf,
     /// (initrd name, path) of each user program.
     programs: Vec<(String, PathBuf)>,
-    /// The test runner for Windows programs (goes on a test disk).
-    runner: PathBuf,
 }
 
 /// Boot programs packed into the initrd (freestanding, no imports).
@@ -199,8 +207,12 @@ fn build() -> Result<Binaries, String> {
         loader: t.join("x86_64-unknown-uefi/release/opos-boot.efi"),
         kernel: t.join("x86_64-unknown-none/release/opos-kernel"),
         programs,
-        runner: out.join("runtests.exe"),
     })
+}
+
+/// The test runner for Windows programs (goes on a test disk).
+fn runner() -> PathBuf {
+    root().join("target").join(USER_TARGET).join("release").join("runtests.exe")
 }
 
 fn read(p: &Path) -> Result<Vec<u8>, String> {
@@ -253,12 +265,11 @@ fn parse_kv(line: &str, key: &str) -> Option<u64> {
 }
 
 fn ctest() -> Result<(), String> {
-    let bins = build()?;
-    let runner = bins.runner.clone();
-    let iso = make_iso_with(bins)?;
-    let q = qemu::locate()?;
-    step("Windows C programs (MSVC /MT and /MD, MinGW MSVCRT and UCRT): run on Windows and in OpOS, compared");
-    ctests::run(&q, &iso, &out_dir(), &runner, TEST_MEMORY_MB, TEST_CPUS).map(|_| ())
+    make_iso()?;
+    // A few programs need not wait for another worktree's full run.
+    let few = env::var_os("OPOS_CTEST_ONLY").is_some();
+    let _lock = if few { None } else { Some(par::test_lock()?) };
+    run_step("windows", false).map(|_| ())
 }
 
 /// `cargo xtask fuzz [SECS] [SEED]`: a long campaign (net/fuzz).
@@ -270,115 +281,175 @@ fn fuzz(args: &[String]) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err("the fuzzing campaign found a failure (the input is in build/fuzz)".into()) }
 }
 
-fn test() -> Result<(), String> {
-    step("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer, the network peer's framing and encoders, the UDP echo service)");
-    let status = cargo().args(["test", "--quiet", "--package", "xtask"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("host unit tests failed".into());
+/// The host tests: what they cover, and their packages (built optimized:
+/// many try random inputs by the million).
+const HOST_TESTS: &[(&str, &[&str])] = &[
+    ("Storage tests on the host (GPT, FAT, OpFS model and crash-consistency tests)", &["opos-storage"]),
+    ("Registry hive tests on the host (regf files written and read, model-based edits, damaged files)", &["opos-hive"]),
+    ("Desktop pixel tests on the host (regions, blending in scalar and SSE2, rounded corners, layers and damage)", &["opos-gfx"]),
+    ("GDI tests on the host (regions in bands, rasterization rules, pixel formats, raster operations)", &["opos-gdi"]),
+    ("Font tests on the host (exact coverage areas of the rasterizer, the committed fonts are the generator's output)", &["opos-font", "opos-fontgen"]),
+    ("Image decoder tests on the host (BMP, PNG with its inflate, baseline JPEG; files Windows encoded; truncated and mutated files)", &["opos-image"]),
+    ("Console screen buffer tests on the host (writing, wrapping, scrolling, rectangles, VT sequences, resizing)", &["opos-console"]),
+    ("Snap tiling tests on the host (halves and quarters of the work area, drag zones, Win+arrow keys, dragging out)", &["opos-winabi"]),
+    ("App logic tests on the host (the Calculator's exact decimals and keys, the File Manager's sorting, names and paths, image shrinking)", &["opos-applib"]),
+    ("Crypto tests on the host (ChaCha20 against RFC 8439's vectors, the entropy pool and the generator; SHA-512 against NIST's examples and Windows's digests; Ed25519 against RFC 8032's vectors, altered bits refused)", &["opos-crypto"]),
+    ("Network stack tests on the host (every header rule, fragments in every order, DHCP on simulated time, TCP scripted segment by segment, two stacks on a bad link with UDP and TCP, a million mutated packets of each protocol)", &["opos-net"]),
+    ("HTTP client tests on the host (every split of each response, chunked and Content-Length bodies, redirects, limits, mutated responses)", &["opos-http"]),
+    ("Package tests on the host (inflate, ZIP corner cases and mutated archives, signatures over altered bytes, the installer cut short after every step, tampered repositories)", &["opos-inflate", "opos-pkg"]),
+    ("Fuzzing on the host, a short fixed-seed campaign (Ethernet, ARP, IPv4 and fragments, ICMP, UDP, TCP, IPv6 and its extension headers, ICMPv6 and NDP, DHCP, DNS, HTTP, ZIP, inflate: no panic, hang or memory beyond the limits)", &["opos-fuzz"]),
+    ("DNS tests on the host (names, compression, every truncation, mutated messages, pointer loops; the resolver against scripted servers on simulated time; the cache, the hosts file, RFC 6724's order)", &["opos-dns"]),
+];
+
+/// The host tests: all built at once, then run side by side. Returns the
+/// report's line.
+fn host_tests() -> Result<String, String> {
+    step("Building the host tests");
+    let mut build = cargo();
+    build.args(["test", "--quiet", "--release", "--no-run"]);
+    for package in HOST_TESTS.iter().flat_map(|(_, packages)| *packages) {
+        build.args(["--package", package]);
     }
-    step("Storage tests on the host (GPT, FAT, OpFS model and crash-consistency tests)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-storage"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("storage tests failed".into());
-    }
-    step("Registry hive tests on the host (regf files written and read, model-based edits, damaged files)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-hive"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("registry hive tests failed".into());
-    }
-    step("Desktop pixel tests on the host (regions, blending in scalar and SSE2, rounded corners, layers and damage)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-gfx"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("desktop pixel tests failed".into());
-    }
-    step("GDI tests on the host (regions in bands, rasterization rules, pixel formats, raster operations)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-gdi"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("GDI tests failed".into());
-    }
-    step("Font tests on the host (exact coverage areas of the rasterizer, the committed fonts are the generator's output)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-font", "--package", "opos-fontgen"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("font tests failed".into());
-    }
-    step("Image decoder tests on the host (BMP, PNG with its inflate, baseline JPEG; files Windows encoded; truncated and mutated files)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-image"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("image decoder tests failed".into());
-    }
-    step("Console screen buffer tests on the host (writing, wrapping, scrolling, rectangles, VT sequences, resizing)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-console"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("console screen buffer tests failed".into());
-    }
-    step("Snap tiling tests on the host (halves and quarters of the work area, drag zones, Win+arrow keys, dragging out)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-winabi"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("snap tiling tests failed".into());
-    }
-    step("App logic tests on the host (the Calculator's exact decimals and keys, the File Manager's sorting, names and paths, image shrinking)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-applib"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("app logic tests failed".into());
-    }
-    step("Crypto tests on the host (ChaCha20 against RFC 8439's vectors, the entropy pool and the generator; SHA-512 against NIST's examples and Windows's digests; Ed25519 against RFC 8032's vectors, altered bits refused)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-crypto"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("crypto tests failed".into());
-    }
-    step("Network stack tests on the host (every header rule, fragments in every order, DHCP on simulated time, TCP scripted segment by segment, two stacks on a bad link with UDP and TCP, a million mutated packets of each protocol)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-net"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("network stack tests failed".into());
-    }
-    step("HTTP client tests on the host (every split of each response, chunked and Content-Length bodies, redirects, limits, mutated responses)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-http"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("HTTP client tests failed".into());
-    }
-    step("Package tests on the host (inflate, ZIP corner cases and mutated archives, signatures over altered bytes, the installer cut short after every step, tampered repositories)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-inflate", "--package", "opos-pkg"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("package tests failed".into());
-    }
-    step("Fuzzing on the host, a short fixed-seed campaign (Ethernet, ARP, IPv4 and fragments, ICMP, UDP, TCP, IPv6 and its extension headers, ICMPv6 and NDP, DHCP, DNS, HTTP, ZIP, inflate: no panic, hang or memory beyond the limits)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-fuzz"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("fuzzer tests failed".into());
-    }
-    let status = cargo().args(["run", "--quiet", "--release", "--package", "opos-fuzz", "--", "--secs", "2"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("the fuzzing campaign found a failure (the input is in build/fuzz)".into());
-    }
-    step("DNS tests on the host (names, compression, every truncation, mutated messages, pointer loops; the resolver against scripted servers on simulated time; the cache, the hosts file, RFC 6724's order)");
-    let status = cargo().args(["test", "--quiet", "--release", "--package", "opos-dns"]).status().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("DNS tests failed".into());
+    if !build.status().map_err(|e| e.to_string())?.success() {
+        return Err("building the host tests failed".into());
     }
 
-    let bins = build()?;
-    let runner = bins.runner.clone();
-    let iso = make_iso_with(bins)?;
+    step("Host tests, side by side");
+    let mut jobs: Vec<(&str, Vec<&str>)> = vec![("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer, the network peer's framing and encoders, the UDP echo service)", vec!["test", "--quiet", "--package", "xtask"])];
+    for (what, packages) in HOST_TESTS {
+        let mut args = vec!["test", "--quiet", "--release"];
+        args.extend(packages.iter().flat_map(|p| ["--package", *p]));
+        jobs.push((what, args));
+    }
+    jobs.push(("A short fuzzing campaign with a fixed seed (an input that fails is in build/fuzz)", vec!["run", "--quiet", "--release", "--package", "opos-fuzz", "--", "--secs", "2"]));
+    // Most of them use several threads of their own.
+    let results = par::map(&jobs, (par::workers() / 3).max(1), |(what, args)| {
+        let t0 = Instant::now();
+        let o = cargo().args(args).output().map_err(|e| format!("running cargo: {e}"))?;
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        let passed: u64 = out.lines().filter_map(|l| l.strip_prefix("test result: ok. ")?.split(' ').next()?.parse::<u64>().ok()).sum();
+        if !o.status.success() {
+            println!("{out}{}", String::from_utf8_lossy(&o.stderr));
+            println!("    FAILED: {what}");
+            return Ok(None);
+        }
+        println!("    {passed} passed in {:.1} s: {what}", t0.elapsed().as_secs_f64());
+        Ok(Some(passed))
+    });
+    let results: Vec<Option<u64>> = results.into_iter().collect::<Result<_, String>>()?;
+    let failed: Vec<&str> = jobs.iter().zip(&results).filter(|(_, r)| r.is_none()).map(|((what, _), _)| *what).collect();
+    if !failed.is_empty() {
+        return Err(format!("host tests failed:\n  {}", failed.join("\n  ")));
+    }
+    Ok(format!("host tests: {} passed, 0 failed\n", results.iter().flatten().sum::<u64>()))
+}
+
+/// The steps in QEMU that run at the same time: together they take as long
+/// as the longest.
+const SIDE_BY_SIDE: &[&str] = &["kernel", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install"];
+/// The steps that then run alone, in this order: the shell's measures how
+/// idle the machine is, and the Windows programs' fills the PC by itself.
+const ALONE: &[&str] = &["shell", "windows"];
+
+/// Whether the step `name` is to run (`OPOS_GUI_DISPLAY`).
+fn wanted(name: &str) -> bool {
+    match name {
+        "desktop-vga" => gui_displays().contains(&qemu::Display::Vga),
+        "desktop-virtio" => gui_displays().contains(&qemu::Display::VirtioGpu),
+        _ => true,
+    }
+}
+
+fn test(args: &[String]) -> Result<(), String> {
+    let one_by_one = match args {
+        [] => false,
+        [a] if a == "--one-by-one" => true,
+        _ => return Err(format!("test takes only --one-by-one, not {args:?}")),
+    };
+    let t0 = Instant::now();
+    let mut report = host_tests()?;
+    make_iso()?;
+    let _lock = par::test_lock()?;
+    let side_by_side: Vec<&str> = SIDE_BY_SIDE.iter().copied().filter(|s| wanted(s)).collect();
+    if one_by_one {
+        for name in side_by_side.iter().chain(ALONE) {
+            report.push_str(&run_step(name, true)?);
+        }
+    } else {
+        report.push_str("(speed figures below were taken with other tests running: compare only those of `cargo xtask test --one-by-one`)\n");
+        report.push_str(&par::steps(&side_by_side, &out_dir().join("steps"))?);
+        for name in ALONE {
+            report.push_str(&run_step(name, false)?);
+        }
+    }
+    write(&out_dir().join("test-report.txt"), report.as_bytes())?;
+    step(&format!("All tests passed in {:.1} minutes", t0.elapsed().as_secs_f64() / 60.0));
+    print!("{report}");
+    Ok(())
+}
+
+/// `xtask step NAME`: one step of a run, on the ISO it built, with its
+/// report left where the run looks for it.
+fn step_alone(args: &[String]) -> Result<(), String> {
+    let [name] = args else { return Err("step takes the name of one step".into()) };
+    let report = run_step(name, false)?;
+    write(&par::report_file(&out_dir().join("steps"), name), report.as_bytes())
+}
+
+/// Runs the step `name` on `build/opos.iso`; returns its report.
+fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
     let q = qemu::locate()?;
     let dir = out_dir();
+    let iso = dir.join("opos.iso");
     let mut report = String::new();
-    let secs = Duration::from_secs;
+    match name {
+        // The in-kernel self-tests on the shipped image, with a blank disk on
+        // each kind of controller.
+        "kernel" => kernel_tests(&q, &iso, &dir, &mut report)?,
+        // The network: the stack against the harness's peer and slirp.
+        "network-1" => network_run(&q, &iso, &dir, &mut report, 0)?,
+        "network-2" => network_run(&q, &iso, &dir, &mut report, 1)?,
+        // The desktop: the compositor's scenes against reference images,
+        // frame times, on both display back ends.
+        "desktop-vga" => report = desktop(&q, &iso, &dir, qemu::Display::Vga)?,
+        "desktop-virtio" => report = desktop(&q, &iso, &dir, qemu::Display::VirtioGpu)?,
+        // Install to a disk, boot from it, cut the power while it writes, and
+        // check the recovery both on the host and in OpOS.
+        "install" => {
+            step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
+            install_and_crash(&q, &iso, &dir, &mut report)?;
+        }
+        "shell" => {
+            boot_time(&q, &iso, &dir, &mut report)?;
+            shell(&q, &iso, &dir, &mut report)?;
+        }
+        // C programs built with MSVC and MinGW: Windows's output and exit
+        // codes against OpOS's.
+        "windows" => {
+            step("Windows C programs (MSVC /MT and /MD, MinGW MSVCRT and UCRT): run on Windows and in OpOS, compared");
+            report = ctests::run(&q, &iso, &dir, &runner(), TEST_MEMORY_MB, TEST_CPUS, one_by_one)?;
+        }
+        _ => return Err(format!("no step is called {name:?}")),
+    }
+    Ok(report)
+}
 
-    // 1. In-kernel self-tests on the shipped image, with a blank disk on
-    // each kind of controller.
-    kernel_tests(&q, &iso, &dir, &mut report)?;
+/// The desktop step on `display`.
+fn desktop(q: &qemu::Qemu, iso: &Path, dir: &Path, display: qemu::Display) -> Result<String, String> {
+    step(&format!("Desktop on {}: compositor scenes compared with reference images (QMP screenshots), frame times", display.backend()));
+    gui::run(q, iso, dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display)
+}
 
-    // 1b. The network: the stack against the harness's peer and slirp.
-    network_tests(&q, &iso, &dir, &mut report)?;
-
-    // 2. Normal boot: time to OPOS-READY.
+/// A normal boot: the time to OPOS-READY.
+fn boot_time(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     step("Normal boot in QEMU (boot-time measurement)");
     let cmd = q.command(&qemu::Machine {
-        iso: Some(iso.clone()),
+        iso: Some(iso.to_path_buf()),
         disks: Vec::new(),
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
+        scratch_disks: true,
         cmdline: None,
         debug_exit: true,
         monitor_port: None,
@@ -386,7 +457,7 @@ fn test() -> Result<(), String> {
         vars: dir.join("boot-vars.fd"),
     })?;
     let mut s = qemu::Session::start(cmd, None, false)?;
-    let ready = s.wait_for(|l| l.contains("OPOS-READY"), secs(90)).map(|_| s.elapsed());
+    let ready = s.wait_for(|l| l.contains("OPOS-READY"), Duration::from_secs(90)).map(|_| s.elapsed());
     let (lines, _) = s.finish();
     write(&dir.join("boot-serial.log"), lines.join("\n").as_bytes())?;
     let Some(ready) = ready else {
@@ -403,16 +474,20 @@ fn test() -> Result<(), String> {
     println!("    {summary}");
     report.push_str(&summary);
     report.push('\n');
+    Ok(())
+}
 
-    // 3. The shell, driven over the serial port and the PS/2 keyboard.
+/// The shell, driven over the serial port and the PS/2 keyboard.
+fn shell(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     step("Interactive shell: serial input, PS/2 keyboard, `net`, idle measurement, reboot");
     let port = qemu::free_port()?;
     let mut cmd = q.command(&qemu::Machine {
-        iso: Some(iso.clone()),
+        iso: Some(iso.to_path_buf()),
         disks: Vec::new(),
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
+        scratch_disks: true,
         cmdline: None,
         debug_exit: false,
         monitor_port: Some(port),
@@ -423,7 +498,7 @@ fn test() -> Result<(), String> {
     let peer = netpeer::Peer::listen()?;
     cmd.args(peer.qemu_args());
     let mut s = qemu::Session::start(cmd, Some(port), false)?;
-    let outcome = interactive(&mut s, &mut report);
+    let outcome = interactive(&mut s, report);
     let (lines, stderr) = s.finish();
     write(&dir.join("shell-serial.log"), lines.join("\n").as_bytes())?;
     outcome.map_err(|e| {
@@ -431,27 +506,6 @@ fn test() -> Result<(), String> {
         let qemu = if stderr.trim().is_empty() { String::new() } else { format!("\nqemu stderr:\n{}", stderr.trim()) };
         format!("{e} (log: {}){qemu}", dir.join("shell-serial.log").display())
     })?;
-
-    // 4. The desktop: the compositor's scenes against reference images,
-    // frame times, on both display back ends.
-    for display in gui_displays() {
-        step(&format!("Desktop on {}: compositor scenes compared with reference images (QMP screenshots), frame times", display.backend()));
-        report.push_str(&gui::run(&q, &iso, &dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display)?);
-    }
-
-    // 5. Install to a disk, boot from it, cut the power while it writes,
-    // and check the recovery both on the host and in OpOS.
-    step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
-    install_and_crash(&q, &iso, &dir, &mut report)?;
-
-    // 6. C programs built with MSVC and MinGW: Windows's output and exit
-    // codes against OpOS's.
-    step("Windows C programs (MSVC /MT and /MD, MinGW MSVCRT and UCRT): run on Windows and in OpOS, compared");
-    report.push_str(&ctests::run(&q, &iso, &dir, &runner, TEST_MEMORY_MB, TEST_CPUS)?);
-
-    write(&dir.join("test-report.txt"), report.as_bytes())?;
-    step("All tests passed");
-    print!("{report}");
     Ok(())
 }
 
@@ -485,6 +539,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
+        scratch_disks: true,
         cmdline: Some(format!("opos.test opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{}", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
@@ -585,12 +640,13 @@ fn serve_guest_tests(s: &mut qemu::Session, qmp_port: u16, peers: &mut [netpeer:
                         };
                         match peer.answer(&script, &mut qmp) {
                             Ok(verdict) => {
-                                println!("  > network peer {link} ({:?}): {script}: {verdict}", peer.model);
-                                last_verdict = verdict.clone();
-                                scripts += 1;
+                                // Typed before it is printed: the guest's clock runs.
                                 if let Err(e) = s.send_serial(&format!("netpeer: {verdict}\n")) {
                                     problems.push(format!("answering the network script {script:?}: {e}"));
                                 }
+                                println!("  > network peer {link} ({:?}): {script}: {verdict}", peer.model);
+                                last_verdict = verdict;
+                                scripts += 1;
                             }
                             Err(e) => problems.push(e),
                         }
@@ -623,80 +679,81 @@ const NET_RUNS: [(netpeer::Model, netpeer::Model); 2] = [(netpeer::Model::Virtio
 /// The network step: the stack's self-tests (`opos.netstep`) on a machine
 /// with one device on the harness's frame-level peer and one on QEMU's
 /// user-mode network (slirp), whose 10.0.2.2 reaches the harness's UDP
-/// echo and TCP services on the host's 127.0.0.1.
-fn network_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
+/// echo and TCP services on the host's 127.0.0.1. `run` chooses the devices
+/// from [`NET_RUNS`].
+fn network_run(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String, run: usize) -> Result<(), String> {
     let secs = Duration::from_secs;
     let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
-    for (run, (on_peer, on_slirp)) in NET_RUNS.iter().enumerate() {
-        step(&format!("Network in QEMU: IPv4, IPv6, ARP, neighbour discovery, ICMP, UDP, TCP, DHCP, SLAAC and loopback against the network peer ({}) and slirp ({}), UDP echo and TCP services on the host", on_peer.name(), on_slirp.name()));
-        let echo = netsvc::UdpEcho::start()?;
-        let tcp = netsvc::TcpService::start()?;
-        let tcp6 = netsvc::TcpService::start6()?;
-        let port = qemu::free_port()?;
-        let mut cmd = q.command(&qemu::Machine {
-            iso: Some(iso.to_path_buf()),
-            disks: Vec::new(),
-            memory_mb: TEST_MEMORY_MB,
-            cpus: TEST_CPUS,
-            headless: true,
-            cmdline: Some(format!(
-                "opos.test opos.netstep opos.netpeer opos.expect_nics=2 opos.udpecho={} opos.tcpsvc={} opos.tcpsvc6={} opos.peer_model={} opos.slirp_model={}{}",
-                echo.port,
-                tcp.port,
-                tcp6.port,
-                on_peer.name(),
-                on_slirp.name(),
-                only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+")))
-            )),
-            debug_exit: true,
-            monitor_port: None,
-            qmp_port: Some(port),
-            vars: dir.join("net-vars.fd"),
-        })?;
-        let mut peer = netpeer::Peer::listen_for(0, *on_peer)?;
-        cmd.args(peer.qemu_args());
-        cmd.args(netpeer::slirp_args(*on_slirp));
-        let mut s = qemu::Session::start(cmd, None, true)?;
-        let mut problems = Vec::new();
-        let (result, _, scripts, retyped) = serve_guest_tests(&mut s, port, std::slice::from_mut(&mut peer), secs(600), &mut problems);
-        let status = s.wait_exit(secs(15));
-        let (lines, stderr) = s.finish();
-        let log = dir.join(format!("net-serial-{run}.log"));
-        write(&log, lines.join("\n").as_bytes())?;
-        if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
-            problems.push(format!("network peer: {why}"));
-        }
-        let Some(result) = result else {
-            if !stderr.trim().is_empty() {
-                eprintln!("qemu stderr:\n{}", stderr.trim());
-            }
-            return Err(format!("the network tests did not finish (log: {}) {}", log.display(), problems.join("; ")));
-        };
-        let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
-        let code = status.and_then(|s| s.code());
-        if fail != 0 || pass == 0 || code != Some(33) || !problems.is_empty() {
-            if !stderr.trim().is_empty() {
-                eprintln!("qemu stderr:\n{}", stderr.trim());
-            }
-            return Err(format!(
-                "network tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33) (log: {}){}",
-                log.display(),
-                problems.iter().map(|p| format!("\n  {p}")).collect::<String>()
-            ));
-        }
-        report.push_str(&format!(
-            "network tests ({} to the peer, {} on slirp): {pass} passed, 0 failed ({scripts} network peer scripts: {} frames sent to the guest, {} received; {retyped} verdicts typed again; {} datagrams echoed on the host, {} TCP connections served)\n",
+    let (on_peer, on_slirp) = &NET_RUNS[run];
+    step(&format!("Network in QEMU: IPv4, IPv6, ARP, neighbour discovery, ICMP, UDP, TCP, DHCP, SLAAC and loopback against the network peer ({}) and slirp ({}), UDP echo and TCP services on the host", on_peer.name(), on_slirp.name()));
+    let echo = netsvc::UdpEcho::start()?;
+    let tcp = netsvc::TcpService::start()?;
+    let tcp6 = netsvc::TcpService::start6()?;
+    let port = qemu::free_port()?;
+    let mut cmd = q.command(&qemu::Machine {
+        iso: Some(iso.to_path_buf()),
+        disks: Vec::new(),
+        memory_mb: TEST_MEMORY_MB,
+        cpus: TEST_CPUS,
+        headless: true,
+        scratch_disks: true,
+        cmdline: Some(format!(
+            "opos.test opos.netstep opos.netpeer opos.expect_nics=2 opos.udpecho={} opos.tcpsvc={} opos.tcpsvc6={} opos.peer_model={} opos.slirp_model={}{}",
+            echo.port,
+            tcp.port,
+            tcp6.port,
             on_peer.name(),
             on_slirp.name(),
-            peer.sent,
-            peer.received,
-            echo.echoed.load(std::sync::atomic::Ordering::Relaxed),
-            tcp.served.load(std::sync::atomic::Ordering::Relaxed) + tcp6.served.load(std::sync::atomic::Ordering::Relaxed)
+            only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+")))
+        )),
+        debug_exit: true,
+        monitor_port: None,
+        qmp_port: Some(port),
+        vars: dir.join(format!("net-vars-{run}.fd")),
+    })?;
+    let mut peer = netpeer::Peer::listen_for(0, *on_peer)?;
+    cmd.args(peer.qemu_args());
+    cmd.args(netpeer::slirp_args(*on_slirp));
+    let mut s = qemu::Session::start(cmd, None, true)?;
+    let mut problems = Vec::new();
+    let (result, _, scripts, retyped) = serve_guest_tests(&mut s, port, std::slice::from_mut(&mut peer), secs(600), &mut problems);
+    let status = s.wait_exit(secs(15));
+    let (lines, stderr) = s.finish();
+    let log = dir.join(format!("net-serial-{run}.log"));
+    write(&log, lines.join("\n").as_bytes())?;
+    if let Some(why) = peer.broken().filter(|_| result.is_none() || !problems.is_empty()) {
+        problems.push(format!("network peer: {why}"));
+    }
+    let Some(result) = result else {
+        if !stderr.trim().is_empty() {
+            eprintln!("qemu stderr:\n{}", stderr.trim());
+        }
+        return Err(format!("the network tests did not finish (log: {}) {}", log.display(), problems.join("; ")));
+    };
+    let (pass, fail) = (parse_kv(&result, "pass").unwrap_or(0), parse_kv(&result, "fail").unwrap_or(0));
+    let code = status.and_then(|s| s.code());
+    if fail != 0 || pass == 0 || code != Some(33) || !problems.is_empty() {
+        if !stderr.trim().is_empty() {
+            eprintln!("qemu stderr:\n{}", stderr.trim());
+        }
+        return Err(format!(
+            "network tests failed: pass={pass} fail={fail}, QEMU exit code {code:?} (expected 33) (log: {}){}",
+            log.display(),
+            problems.iter().map(|p| format!("\n  {p}")).collect::<String>()
         ));
-        for l in &lines {
-            if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
-                report.push_str(&format!("  {metric}\n"));
-            }
+    }
+    report.push_str(&format!(
+        "network tests ({} to the peer, {} on slirp): {pass} passed, 0 failed ({scripts} network peer scripts: {} frames sent to the guest, {} received; {retyped} verdicts typed again; {} datagrams echoed on the host, {} TCP connections served)\n",
+        on_peer.name(),
+        on_slirp.name(),
+        peer.sent,
+        peer.received,
+        echo.echoed.load(std::sync::atomic::Ordering::Relaxed),
+        tcp.served.load(std::sync::atomic::Ordering::Relaxed) + tcp6.served.load(std::sync::atomic::Ordering::Relaxed)
+    ));
+    for l in &lines {
+        if let Some((_, metric)) = l.split_once("OPOS-METRIC ") {
+            report.push_str(&format!("  {metric}\n"));
         }
     }
     Ok(())
@@ -706,7 +763,9 @@ fn nettest() -> Result<(), String> {
     let iso = make_iso()?;
     let q = qemu::locate()?;
     let mut report = String::new();
-    network_tests(&q, &iso, &out_dir(), &mut report)?;
+    for run in 0..NET_RUNS.len() {
+        network_run(&q, &iso, &out_dir(), &mut report, run)?;
+    }
     print!("{report}");
     Ok(())
 }
@@ -751,8 +810,7 @@ fn guitest() -> Result<(), String> {
     let q = qemu::locate()?;
     let mut report = String::new();
     for display in gui_displays() {
-        step(&format!("Desktop on {}: compositor scenes compared with reference images (QMP screenshots), frame times", display.backend()));
-        report.push_str(&gui::run(&q, &iso, &out_dir(), &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display)?);
+        report.push_str(&desktop(&q, &iso, &out_dir(), display)?);
     }
     print!("{report}");
     Ok(())
@@ -921,6 +979,7 @@ fn session(q: &qemu::Qemu, iso: Option<&Path>, disk: &Path, vars: &Path) -> Resu
         memory_mb: TEST_MEMORY_MB,
         cpus: TEST_CPUS,
         headless: true,
+        scratch_disks: true,
         cmdline: None,
         debug_exit: false,
         monitor_port: None,
@@ -1149,6 +1208,7 @@ fn run(args: &[String]) -> Result<(), String> {
         memory_mb: mem,
         cpus,
         headless,
+        scratch_disks: false,
         cmdline,
         debug_exit: false,
         monitor_port: None,

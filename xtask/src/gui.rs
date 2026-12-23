@@ -217,6 +217,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         memory_mb,
         cpus,
         headless: true,
+        scratch_disks: true,
         // The IPv6 addresses' secret, fixed: the network tools' and
         // Settings' screenshots show the addresses.
         cmdline: Some(String::from("opos.ipv6secret=opos-desktop-test")),

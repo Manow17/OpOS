@@ -75,10 +75,12 @@ to build OpOS.
 
 ### Comparing Windows C programs with Windows
 
-The last step of `cargo xtask test` (or alone: `cargo xtask ctest`, about a
-minute) compiles the C programs in `win/tests/c` with every toolchain it
+The last step of `cargo xtask test` (or alone: `cargo xtask ctest`) compiles the C programs in `win/tests/c` with every toolchain it
 finds, runs each build on Windows to record what it prints, runs the same
 binaries in OpOS, and compares stdout, stderr and exit code byte for byte.
+A build that OpOS matched and that has not changed since is not run on
+Windows again: what Windows did is kept in `build/shared`
+(`OPOS_CTEST_FRESH=1` asks Windows afresh).
 For the full comparison (four builds of each program, five of the C++
 programs with MSVC's older exception tables) the host needs:
 
@@ -116,7 +118,7 @@ Everything is driven by `cargo xtask`:
 | `cargo xtask` / `all` | build the ISO, then run every test |
 | `cargo xtask build` | compile the boot loader and kernel |
 | `cargo xtask iso` | write `build/opos.iso` (and `build/esp.img`) |
-| `cargo xtask test` | host tests (image writers, PNG, input injection specs, storage and crash tests, registry hives, compositing, GDI), kernel self-tests in QEMU (with input injected over QMP), boot-time check, scripted shell session, desktop screenshot, input and frame-time test, install + power-cut test, Windows C program comparison |
+| `cargo xtask test` | host tests (image writers, PNG, input injection specs, storage and crash tests, registry hives, compositing, GDI), kernel self-tests in QEMU (with input injected over QMP), boot-time check, scripted shell session, desktop screenshot, input and frame-time test, install + power-cut test, Windows C program comparison. The steps run side by side; `--one-by-one` runs each alone, which takes much longer and is the way to get speed figures to compare |
 | `cargo xtask ktest` | only the kernel self-tests |
 | `cargo xtask guitest` | only the desktop screenshot, input and frame-time test (`OPOS_GUI_BLESS=1` writes new reference images) |
 | `cargo xtask ctest` | only the Windows C program comparison |

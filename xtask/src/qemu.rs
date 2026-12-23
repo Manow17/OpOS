@@ -89,6 +89,8 @@ pub struct Machine {
     pub memory_mb: u32,
     pub cpus: u32,
     pub headless: bool,
+    /// The disks are a test's, thrown away after it.
+    pub scratch_disks: bool,
     pub cmdline: Option<String>,
     /// Adds the isa-debug-exit device so the guest can set QEMU's exit code.
     pub debug_exit: bool,
@@ -110,9 +112,13 @@ impl Qemu {
         if let Some(iso) = &m.iso {
             c.arg("-cdrom").arg(iso);
         }
+        // Flushing a test's disks need not wait for the host's. What the
+        // guest wrote is in the host's cache either way, so killing QEMU
+        // loses no more of it; only the host losing power would.
+        let cache = if m.scratch_disks { "unsafe" } else { "writeback" };
         for (i, d) in m.disks.iter().enumerate() {
             let boot = if m.iso.is_none() && i == 0 { ",bootindex=0" } else { "" };
-            c.arg("-drive").arg(format!("id=disk{i},file={},format=raw,if=none,cache=writeback", d.path.display()));
+            c.arg("-drive").arg(format!("id=disk{i},file={},format=raw,if=none,cache={cache}", d.path.display()));
             let device = match d.bus {
                 // The CD (if any) sits on ide.2; disks use the other ports.
                 Bus::Sata => format!("ide-hd,drive=disk{i},bus=ide.{}{boot}", [0, 1, 3, 4, 5][i % 5]),

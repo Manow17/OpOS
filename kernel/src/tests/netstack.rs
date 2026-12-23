@@ -407,16 +407,19 @@ pub fn net_dhcp_lease_times() -> TestResult {
     let seq = net::event_seq();
     let v = peer("dhcp rebind", 60_000)?;
     check!(v == "rebound after 1 ignored", "dhcp rebind: the peer says {v:?}");
-    check!(net::wait_event(seq, 5_000, |e| matches!(e, Event::Leased { iface, renewed: true, .. } if *iface == i)).is_some(), "no rebound lease");
-    // Lost at expiry (10 s) when nobody answers.
+    let Some(Event::Leased { lease, .. }) = net::wait_event(seq, 5_000, |e| matches!(e, Event::Leased { iface, renewed: true, .. } if *iface == i)) else {
+        return Err("no rebound lease".into());
+    };
+    // Lost at expiry (10 s) when nobody answers: by the lease's own time, as
+    // the peer's verdict above comes late when the host is busy.
     let seq = net::event_seq();
-    let t = cpu::rdtsc();
     ask("dhcp silent 12000");
     let gone = net::wait_event(seq, 15_000, |e| matches!(e, Event::Unbound { iface, addr } if *iface == i && *addr == GUEST_IP));
-    let ms = ms_since(t);
+    let late_us = time::now_us() as i64 - lease.expires_at() as i64;
     let v = verdict(30_000)?;
+    check!(lease.lease_s == 10, "a lease of {} s, expected 10", lease.lease_s);
     check!(gone.is_some(), "the address outlived its lease (peer: {v:?})");
-    check!((8_000..=11_000).contains(&ms), "the address went {ms} ms after the rebinding, expected 10 s");
+    check!((0..=1_000_000).contains(&late_us), "the address went {late_us} us after its lease ended");
     let n: u32 = v.strip_prefix("ignored ").and_then(|n| n.parse().ok()).ok_or_else(|| format!("dhcp silent: the peer says {v:?}"))?;
     check!(n >= 3, "only {n} DHCP messages while the lease ran out (a renewal, a rebinding, a DISCOVER at least)");
     check!(net::address(i).is_none(), "an address after expiry: {:?}", net::address(i));

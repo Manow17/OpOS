@@ -6392,7 +6392,25 @@ what it got.
 
 ## Testing
 
-`cargo xtask test` first runs the host tests:
+`cargo xtask test` keeps the PC busy instead of waiting: the host tests
+are built with one command and run side by side; then the steps in QEMU
+marked "side by side" below run at the same time, each as a process of its
+own (`xtask step NAME`, `xtask/src/par.rs`) whose output is printed when it
+ends (and kept in `build/steps`); then the rest run alone. A step that
+fails does not stop the others beside it. Speed figures (`OPOS-METRIC`)
+taken that way are not comparable: `cargo xtask test --one-by-one` runs
+every step by itself, for figures. Only one full run works at a time on a
+PC: those of other worktrees wait for it (a lock in `build/shared` of the
+main checkout, freed by the system when the run ends, however it ends).
+Runs of a few programs (`OPOS_CTEST_ONLY`) do not wait; only the programs
+that need Windows's desktop take turns, by a lock of their own.
+
+The tests' disks are opened with QEMU's `cache=unsafe`: a flush in the
+guest does not wait for the host's disk. What the guest wrote is in the
+host's cache either way, so the power cut (killing QEMU) loses exactly
+what it did before.
+
+It first runs the host tests:
 - the image writers' tests, and those of the PNG reader and writer the GUI
   tests use (round trips, every kind of deflate block, damaged files);
 - the storage crate's tests. They include a model-based random test of
@@ -6429,7 +6447,8 @@ splitting, code pages, sort keys (`LCMapStringEx`/`CompareStringEx`),
 directories and version information, the NTSTATUS-to-Win32 table, path
 rules, the heap allocator (model and stress tests) and the x64 unwinder.
 
-Then it runs QEMU sessions on the release ISO:
+Then it runs QEMU sessions on the release ISO (1, 4 and 5 and the two runs
+of the network step side by side; then 2 and 3; then 6):
 
 1. **Self-tests**, with a blank disk on each controller type (SATA, NVMe,
    virtio). `-fw_cfg name=opt/opos/cmdline,string=opos.test ...` makes the
@@ -6506,5 +6525,25 @@ Then it runs QEMU sessions on the release ISO:
    end of each run. In these programs, never call a function and
    `GetLastError()` in the arguments of one `printf`: the order is
    unspecified, and MSVC evaluates right to left.
+
+   To keep this step short:
+   - The programs are compiled side by side and dealt out to four machines
+     running OpOS at once (`OPOS_CTEST_MACHINES`). A program's builds stay
+     on one machine, and the same programs always meet there.
+   - What Windows did is kept between runs, for all worktrees
+     (`xtask/src/winresults.rs`, `build/shared/windows`), with the built
+     program. The key is a digest of everything the outcome depends on: the
+     program's sources and headers, its input and arguments, the programs
+     it starts, the helpers, the harness's services and runner, the
+     compiler's version and Windows's. An outcome is kept only once OpOS
+     has matched it, so a run that a busy PC disturbed is never kept.
+     `OPOS_CTEST_FRESH=1` builds and runs everything again.
+   - On Windows the programs with windows or console calls run one after
+     another, as they share the desktop; the others run beside them in
+     three lanes, on a console of their own.
+   - A build that differs is run on Windows once more, alone, after
+     everything else has ended, and the summary names those that matched
+     only then. OpOS's own run is never repeated: it has to print what
+     Windows does.
 
 `cargo xtask ktest` runs only the kernel self-tests, for quick iteration.
