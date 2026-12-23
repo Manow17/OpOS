@@ -17,6 +17,10 @@
 //! volume, renames it over `NAME` and commits again, so there is always a
 //! whole file, old or new. Booted from the ISO, nothing is saved.
 //!
+//! The system sounds' keys (`HKCU\AppEvents`, [`add_sounds`]) are put into
+//! DEFAULT at every boot where they are missing, so a system installed
+//! before OpOS had sounds gets them too; what is there is never changed.
+//!
 //! A [`KeyObject`] (a key handle) names a hive and a key in it. Once the
 //! key is deleted, every operation on the handle fails with
 //! STATUS_KEY_DELETED, even if a key of the same name is created again.
@@ -34,6 +38,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use opos_hive::{Error as HiveError, Hive, Key, KeyId, Maxima, Value, name};
+use opos_winabi::sounds;
 
 pub const MASTER: usize = 0;
 pub const SOFTWARE: usize = 1;
@@ -47,6 +52,7 @@ pub const CONFIG_DIR: &str = "\\OpOS\\Config";
 pub const HIVE_BUDGET: usize = 16 << 20;
 /// Delay between a change and the lazy writer's save.
 const LAZY_MS: u64 = 5000;
+const REG_SZ: u32 = 1;
 
 // Access rights.
 pub const KEY_QUERY_VALUE: u32 = 0x0001;
@@ -506,18 +512,52 @@ fn skeleton(hive: usize, h: &mut Hive) {
         _ => &[],
     };
     for p in paths {
-        let mut k = h.root();
-        for n in p.split('\\') {
-            let n = utf16(n);
-            k = match h.find(k, &n) {
-                Some(c) => c,
-                None => match h.create(k, &n, &[], false, fs::clock()) {
-                    Ok(c) => c,
-                    Err(_) => break,
-                },
-            };
+        let _ = make_key(h, p);
+    }
+}
+
+/// The key at `path` in the hive, made (with those above it) if it is
+/// missing.
+fn make_key(h: &mut Hive, path: &str) -> Result<KeyId, HiveError> {
+    let mut k = h.root();
+    for n in path.split('\\') {
+        let n = utf16(n);
+        k = match h.find(k, &n) {
+            Some(c) => c,
+            None => h.create(k, &n, &[], false, fs::clock())?,
+        };
+    }
+    Ok(k)
+}
+
+/// The system sounds' defaults (`opos_winabi::sounds`), for HKEY_CURRENT_USER:
+/// the scheme if none is named, and for each event without a key the file
+/// it plays (none while the user has sounds off) and the one OpOS came
+/// with. What is there stays as it is.
+pub fn add_sounds(h: &mut Hive) -> Result<(), HiveError> {
+    let now = fs::clock();
+    let sz = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+    let schemes = make_key(h, sounds::SCHEMES)?;
+    let scheme: Option<Vec<u16>> = h.key(schemes).and_then(|k| k.value(&[])).map(|v| {
+        v.data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|&c| c != 0).collect()
+    });
+    if scheme.is_none() {
+        h.set_value(schemes, &[], REG_SZ, &sz(sounds::SCHEME_ON), now)?;
+    }
+    let off = scheme.is_some_and(|s| name::same(&s, &utf16(sounds::SCHEME_OFF)));
+    let events = make_key(h, sounds::EVENTS_KEY)?;
+    for e in &sounds::EVENTS {
+        if h.find(events, &utf16(e.alias)).is_some() {
+            continue;
+        }
+        let event = h.create(events, &utf16(e.alias), &[], false, now)?;
+        let file = format!("{}\\{}", sounds::DIR, e.file);
+        for (sub, text) in [(sounds::CURRENT, if off { "" } else { file.as_str() }), (sounds::ORIGINAL, file.as_str())] {
+            let k = h.create(event, &utf16(sub), &[], false, now)?;
+            h.set_value(k, &[], REG_SZ, &sz(text), now)?;
         }
     }
+    Ok(())
 }
 
 /// Builds the namespace and loads (or creates) the hives.
@@ -536,6 +576,7 @@ pub fn init() {
 
     let vol = system_volume();
     let mut loaded = 0;
+    let mut sounds_added = false;
     for hive in SOFTWARE..HIVES {
         let s = &SLOTS[hive];
         let mut h = match vol.as_ref().map(|v| load_file(v, CONFIG_DIR, s.file)) {
@@ -557,6 +598,13 @@ pub fn init() {
         if h.key(h.root()).is_some_and(|r| r.subkey_count() == 0 && r.values().is_empty()) {
             skeleton(hive, &mut h);
         }
+        if hive == DEFAULT {
+            let before = h.bytes();
+            if let Err(e) = add_sounds(&mut h) {
+                kwarn!("Registry: the system sounds' keys: {e:?}");
+            }
+            sounds_added = h.bytes() != before;
+        }
         h.file_name = utf16(&format!("\\??\\C:{CONFIG_DIR}\\{}", s.file));
         *s.hive.lock() = Some(h);
     }
@@ -567,5 +615,9 @@ pub fn init() {
             kok!("Registry: hives in C:{CONFIG_DIR} ({loaded} of 3 loaded)");
         }
         None => kok!("Registry: in memory only (not booted from an installed disk)"),
+    }
+    if sounds_added {
+        // (Only now that there is a volume does this wake the lazy writer.)
+        changed(DEFAULT);
     }
 }

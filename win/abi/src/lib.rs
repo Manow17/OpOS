@@ -36,6 +36,7 @@ pub mod pads;
 pub mod plain;
 pub mod rawinput;
 pub mod snap;
+pub mod sounds;
 pub mod theme;
 /// The desktop's kernel services, numbered from [`gui::BASE`] in a table of
 /// their own (Windows numbers win32k's services from 0x1000 the same way).

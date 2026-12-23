@@ -485,8 +485,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-soundgen"
+version = "0.1.0"
+dependencies = [
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-sounds"
 version = "0.1.0"
+dependencies = [
+ "opos-audio",
+ "opos-audioclient",
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-storage"

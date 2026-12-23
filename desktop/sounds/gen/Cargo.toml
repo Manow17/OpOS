@@ -1,0 +1,19 @@
+[package]
+name = "opos-soundgen"
+description = "Makes OpOS's system sounds: six short designs played on a small synthesizer and written as WAV files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opos-rtl = { path = "../../../win/rtl" }
+opos-winabi = { path = "../../../win/abi" }
+
+[lib]
+bench = false
+
+[[bin]]
+name = "opos-soundgen"
+path = "src/main.rs"
+bench = false

@@ -1,6 +1,6 @@
 [package]
 name = "opos-sounds"
-description = "The system sounds: their aliases, playing one on a thread of its own, and whether they are on"
+description = "The system sounds: their aliases and files, playing one on a thread of its own, and whether they are on"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,3 +8,9 @@ publish.workspace = true
 
 [lib]
 bench = false
+doctest = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }
+opos-audioclient = { path = "../../audio/client" }
+opos-audio = { path = "../../audio/dsp" }

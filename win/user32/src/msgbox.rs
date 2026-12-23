@@ -40,10 +40,11 @@
 //!   windows while the box is up.
 //!
 //! The box is laid out in pixels from the text (DrawText) and the
-//! buttons (50 by 14 dialog units): Windows 11's margins. The sounds of
-//! the icon kinds are not made (MessageBeep does nothing). For the sets
+//! buttons (50 by 14 dialog units): Windows 11's margins. For the sets
 //! without Cancel (MB_YESNO, MB_ABORTRETRYIGNORE) the system menu's Close
-//! is grayed.
+//! is grayed. A box makes the sound of its icon as it appears, the default
+//! one without a system icon (not measured: the tests do not listen). The
+//! shell plays it (NtUserShell's SH_SOUND).
 
 use crate::controls::{self, draw};
 use crate::dialog::{self, IDCANCEL, IDOK};
@@ -95,6 +96,11 @@ const COLOR_WINDOW: i32 = 5;
 const COLOR_WINDOWTEXT: i32 = 8;
 const COLOR_BTNFACE: i32 = 15;
 const ERROR_INVALID_MSGBOX_STYLE: u32 = 1438;
+
+#[link(name = "win32u", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtUserShell(op: usize, hwnd: usize, a: usize, b: usize, out: usize) -> i32;
+}
 
 /// Windows 11's margins (pixels at 96 DPI, measured with its message
 /// font).
@@ -309,6 +315,15 @@ fn layout(h: usize, r: &Run) {
     window::MoveWindow(t, text_x, text_y, tw, th, 0);
 }
 
+/// The sound of a box's icon: the default one (0) for the program's own
+/// icon or none.
+fn sound_of(style: u32) -> u32 {
+    match style & MB_ICONMASK {
+        kind @ (0x10 | 0x20 | 0x30 | 0x40) => kind,
+        _ => 0,
+    }
+}
+
 /// The box's dialog procedure.
 unsafe extern "system" fn proc_(h: usize, msg: u32, wp: usize, lp: isize) -> isize {
     match msg {
@@ -327,6 +342,7 @@ unsafe extern "system" fn proc_(h: usize, msg: u32, wp: usize, lp: isize) -> isi
                     crate::menu::EnableMenuItem(m, 0xF060, crate::menu::MF_GRAYED); // SC_CLOSE, by command
                 }
             }
+            MessageBeep(sound_of(r.style));
             0
         }
         controls::WM_COMMAND => {
@@ -541,8 +557,14 @@ pub unsafe extern "system" fn MessageBoxIndirectA(p: *const MsgBoxParams) -> i32
     unsafe { indirect(p, true) }
 }
 
-/// MessageBeep: OpOS makes no sounds yet; succeeds.
+/// MessageBeep: the kernel posts `kind` to the shell, which plays its
+/// sound, so this returns at once. It succeeds whatever the kernel says (a
+/// desktop without a shell is silent, as Windows is without a sound card)
+/// and leaves the last error alone.
 #[unsafe(no_mangle)]
-pub extern "system" fn MessageBeep(_kind: u32) -> i32 {
+pub extern "system" fn MessageBeep(kind: u32) -> i32 {
+    let mut out = 0u64;
+    // SAFETY: the kernel checks the arguments; `out` is a valid u64.
+    unsafe { NtUserShell(opos_winabi::user::SH_SOUND as usize, 0, kind as usize, 0, &mut out as *mut u64 as usize) };
     1
 }

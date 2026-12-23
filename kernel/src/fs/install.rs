@@ -4,7 +4,9 @@
 //! an OpFS partition on the rest. The ESP receives the boot files exactly as
 //! the loader found them on the boot medium (`\EFI\BOOT\BOOTX64.EFI`,
 //! `\OPOS\KERNEL.ELF`, `\OPOS\INITRD.IMG`), so UEFI firmware can boot the
-//! disk. The OpFS volume receives the boot programs in `\OpOS\Programs`.
+//! disk. The OpFS volume receives the boot programs in `\OpOS\Programs`
+//! and the system sounds in `\Windows\Media`, where the registry names
+//! them (`opos_winabi::sounds`).
 //!
 //! Everything on the target disk is lost. The disk OpOS is running from
 //! is refused.
@@ -18,6 +20,7 @@ use opos_storage::fat::Fat;
 use opos_storage::gpt::{self, Guid, NewPartition};
 use opos_storage::opfs::{self, FormatOptions, Opfs};
 use opos_storage::{Disk, Part};
+use opos_winabi::sounds::{DIR_PARTS, INITRD_PREFIX};
 
 const ESP_BYTES: u64 = 100 << 20;
 const MIN_DISK_BYTES: u64 = 192 << 20;
@@ -26,6 +29,7 @@ pub struct Report {
     pub esp: Guid,
     pub system: Guid,
     pub programs: usize,
+    pub sounds: usize,
     pub bytes_copied: u64,
 }
 
@@ -95,16 +99,29 @@ pub fn install(disk: usize) -> Result<Report, String> {
     let mut sys = Opfs::format(part(1), &opts, clock).map_err(|e| format!("formatting OpFS: {e:?}"))?;
     let os = sys.create(opfs::ROOT, "OpOS", opfs::Kind::Dir).map_err(|e| format!("{e:?}"))?;
     let programs = sys.create(os, "Programs", opfs::Kind::Dir).map_err(|e| format!("{e:?}"))?;
-    let mut count = 0;
+    let mut media = opfs::ROOT;
+    for part in DIR_PARTS {
+        media = sys.create(media, part, opfs::Kind::Dir).map_err(|e| format!("{e:?}"))?;
+    }
+    let (mut program_count, mut sound_count) = (0, 0);
     for f in crate::initrd::files() {
-        let ino = sys.create(programs, f.name, opfs::Kind::File).map_err(|e| format!("{}: {e:?}", f.name))?;
+        let (dir, name) = match f.name.strip_prefix(INITRD_PREFIX) {
+            Some(sound) => {
+                sound_count += 1;
+                (media, sound.replace('_', " "))
+            }
+            None => {
+                program_count += 1;
+                (programs, String::from(f.name))
+            }
+        };
+        let ino = sys.create(dir, &name, opfs::Kind::File).map_err(|e| format!("{}: {e:?}", f.name))?;
         sys.write(ino, 0, f.data).map_err(|e| format!("{}: {e:?}", f.name))?;
         copied += f.data.len() as u64;
-        count += 1;
     }
     let mut disk_back = sys.unmount().map_err(|e| format!("committing OpFS: {e:?}"))?;
     disk_back.flush().map_err(|e| format!("flushing disk{disk}: {e:?}"))?;
 
     mount_disk(disk);
-    Ok(Report { esp: esp_guid, system: system_guid, programs: count, bytes_copied: copied })
+    Ok(Report { esp: esp_guid, system: system_guid, programs: program_count, sounds: sound_count, bytes_copied: copied })
 }
