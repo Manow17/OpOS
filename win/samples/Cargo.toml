@@ -15,6 +15,7 @@ bench = false
 [dependencies]
 opos-dllrt = { path = "../dllrt" }
 opos-dllmem = { path = "../dllmem" }
+opos-winabi = { path = "../abi" }
 
 [[bin]]
 name = "w32conin"
@@ -55,5 +56,11 @@ bench = false
 [[bin]]
 name = "w32dns"
 path = "src/bin/w32dns.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "w32audio"
+path = "src/bin/w32audio/main.rs"
 test = false
 bench = false
