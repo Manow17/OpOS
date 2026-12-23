@@ -4,32 +4,31 @@
 //!
 //! `audio/tests/sound/xa2play.cpp` (2.9 and 2.8) and `xa27play.cpp` (2.7,
 //! through COM) play the graph of `xa2graph.h`; [`graph`] is what must come
-//! out of it. A pass that came too late, which the engine counts itself, is
-//! the host's fault: the scenario is then played again.
+//! out of it. A pass that came too late, which the engine counts itself, may
+//! be the host's fault, and the mixer's count may prove it ([`blame`]).
 
-use super::{Do, Log, Opos, Recording, Scenario, host_stall};
+use super::{Do, Log, Opos, Recording, STOP_CARD, STOPPED, Scenario, blame, unproven};
 
 type Checked = Result<Vec<String>, String>;
 
 /// Two seconds.
 const FRAMES: usize = 2 * 48_000;
 
-/// What the mixer writes when the card stops.
-const STOPPED: &str = "audiodg: stopped after";
-
 pub fn scenarios() -> Vec<Scenario> {
     vec![
         Scenario {
-            programs: &["xa2play"],
+            programs: &["xa2play", "cardstop"],
             expect: &["xa2play: done"],
-            ..Scenario::new("newer", Opos::Shell(&[Do::Run("{xa2play} 9"), Do::Run("{xa2play} 8"), Do::Rest(500)]), |r, log| {
-                heard(r, log, &[(31, "xaudio2_9.dll"), (33, "xaudio2_8.dll")])
+            ..Scenario::new("newer", Opos::Shell(&[Do::Run("{xa2play} 9"), Do::Run("{xa2play} 8"), Do::Rest(500), STOP_CARD, Do::Wait(STOPPED)]), |r, log| {
+                blame(log, heard(r, log, &[(31, "xaudio2_9.dll"), (33, "xaudio2_8.dll")]))
             })
         },
         Scenario {
-            programs: &["xa27play"],
+            programs: &["xa27play", "cardstop"],
             expect: &["xa27play: done"],
-            ..Scenario::new("older", Opos::Shell(&[Do::Run("{xa27play}"), Do::Rest(500)]), |r, log| heard(r, log, &[(35, "xaudio2_7.dll")]))
+            ..Scenario::new("older", Opos::Shell(&[Do::Run("{xa27play}"), Do::Rest(500), STOP_CARD, Do::Wait(STOPPED)]), |r, log| {
+                blame(log, heard(r, log, &[(35, "xaudio2_7.dll")]))
+            })
         },
     ]
 }
@@ -40,14 +39,12 @@ fn heard(r: &Recording, log: &Log, graphs: &[(u64, &str)]) -> Checked {
         let at = r.find_exact(&graph(seed)).ok_or(format!("the graph played through {dll} is not in the recording in one piece"))?;
         Ok(format!("{dll}: {FRAMES} frames of a graph exact, from frame {at} of the WAV"))
     });
-    found.collect::<Checked>().map_err(|e| if late(log) { host_stall(&e) } else { e })
+    found.collect::<Checked>().map_err(|e| if late(log) { unproven(&e) } else { e })
 }
 
-/// Whether a pass came too late, to the mixer or from it.
+/// Whether the engine counted a pass that came too late.
 fn late(log: &Log) -> bool {
-    let engine = |l: &String| l.split_once("play: glitches ").is_some_and(|(_, n)| n.trim() != "0");
-    let mixer = |l: &String| l.contains(STOPPED) && !l.contains("missed host=0");
-    log.lines.iter().any(|l| engine(l) || mixer(l))
+    log.lines.iter().any(|l| l.split_once("play: glitches ").is_some_and(|(_, n)| n.trim() != "0"))
 }
 
 /// What the graph of `xa2graph.h` gives: stereo noise and mono noise, each
@@ -83,8 +80,8 @@ mod tests {
         let mut samples = [vec![0; 20], graph(31), vec![0; 8]].concat();
         assert!(run(samples.clone(), &[]).unwrap()[0].contains("from frame 10 "));
         samples[1000] ^= 1;
-        assert!(!run(samples.clone(), &["xa2play: glitches 0"]).unwrap_err().contains("HOST-STALL"));
-        assert!(run(samples, &["xa2play: glitches 3"]).unwrap_err().contains("HOST-STALL"));
+        assert!(run(samples.clone(), &["xa2play: glitches 0"]).unwrap_err().starts_with("the graph"));
+        assert!(run(samples, &["xa2play: glitches 3"]).unwrap_err().starts_with(&unproven("the graph")));
     }
 
     #[test]

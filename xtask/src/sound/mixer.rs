@@ -8,13 +8,9 @@
 //!
 //! When the sound card stops, ten seconds after the last sound, the mixer
 //! writes a line that says how many periods were missed and by whose fault.
-//! Every scenario with sound waits for it, and [`blame`] goes by it:
-//! periods missed by OpOS fail even if every sample was found, unless the
-//! card's interrupts came late as well. Then the host was stalling, and it
-//! stalls the mixer after an interrupt as it does before one: the scenario
-//! is tried again.
+//! Every scenario with sound waits for it, and [`super::blame`] goes by it.
 
-use super::{Check, Do, Log, Opos, Recording, Scenario, host_stall};
+use super::{Check, Do, Log, Opos, Recording, STOPPED, Scenario, unproven};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::str::FromStr;
@@ -24,9 +20,6 @@ type Checked = Result<Vec<String>, String>;
 
 const RATE: usize = 48_000;
 const PERIOD: usize = 480;
-
-/// What the mixer writes when the card stops.
-const STOPPED: &str = "audiodg: stopped after";
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -66,7 +59,7 @@ fn harm(r: &Recording, log: &Log) -> Checked {
     let killed: u64 = figure(log, "mixplay: harm ", "killed_at")?;
     if killed >= 4 * RATE as u64 {
         // Nothing was proved, and only a slow host needs four seconds for it.
-        return Err(host_stall("the bad programs were ready only when the stream they should harm had ended"));
+        return Err(unproven("the bad programs were ready only when the stream they should harm had ended"));
     }
     report.push(format!("one bad program killed at frame {killed}, three more until the end"));
     Ok(report)
@@ -122,41 +115,17 @@ fn bench(_: &Recording, log: &Log) -> Checked {
     if log.has("OPOS-METRIC audio_mix ") { Ok(Vec::new()) } else { Err("`audiodg.exe bench` printed no audio_mix figure".into()) }
 }
 
-/// Goes by what the mixer counted: a check's result with the blame put
-/// where it belongs.
+/// The mixer's count says whose fault it was. An error also says whether the
+/// program's ring ran empty: its own fault, or that of who should have
+/// woken it.
 fn blame(found: Checked, log: &Log) -> Checked {
-    let (host, own): (Vec<u64>, Vec<u64>) = (figures(log, STOPPED, "host"), figures(log, STOPPED, "own"));
-    if host.is_empty() || host.len() != own.len() {
-        return Err("audiodg.exe did not say which periods were missed".into());
-    }
-    let (host, own): (u64, u64) = (host.iter().sum(), own.iter().sum());
-    if own > 0 {
-        let heard = found.err().unwrap_or("all the samples are right all the same".into());
-        return Err(match host {
-            0 => format!("OpOS itself was late for {own} periods: {heard}"),
-            _ => host_stall(&format!("{host} interrupts came late, and the mixer for {own} periods; {heard}")),
-        });
-    }
-    match found {
-        Ok(report) => Ok(report),
-        Err(e) if host > 0 => Err(host_stall(&format!("{host} interrupts came late; {e}"))),
-        Err(e) => {
-            // The program's own fault, or that of who should have woken it.
-            let starved: u64 = figures::<u64>(log, "mixplay: ", "starved").into_iter().sum();
-            let dry = if starved > 0 { format!(" (the program's ring was empty for {starved} frames)") } else { String::new() };
-            Err(format!("no period was missed, and yet: {e}{dry}"))
-        }
-    }
-}
-
-/// The numbers behind `key=` on every line with `text`.
-fn figures<T: FromStr>(log: &Log, text: &str, key: &str) -> Vec<T> {
-    let words = log.lines.iter().filter_map(|l| l.split_once(text)).flat_map(|(_, rest)| rest.split([' ', ',']));
-    words.filter_map(|w| w.trim().strip_prefix(key)?.strip_prefix('=')?.parse().ok()).collect()
+    let starved: u64 = log.figures::<u64>("mixplay: ", "starved").into_iter().sum();
+    let dry = if starved > 0 { format!(" (the program's ring was empty for {starved} frames)") } else { String::new() };
+    super::blame(log, found.map_err(|e| e + &dry))
 }
 
 fn figure<T: FromStr>(log: &Log, text: &str, key: &str) -> Result<T, String> {
-    figures(log, text, key).into_iter().next().ok_or_else(|| format!("the log has no {key}= after {text:?}"))
+    log.figures(text, key).into_iter().next().ok_or_else(|| format!("the log has no {key}= after {text:?}"))
 }
 
 // --------------------------------------------------------- the samples ----
@@ -424,23 +393,10 @@ mod tests {
     }
 
     #[test]
-    fn the_blame_goes_where_it_belongs() {
-        let missed = |host: u32, own: u32| log(&["mixplay: exact seed=1 starved=96", &format!("{STOPPED} 1300 passes, missed host={host} own={own}")]);
-        let (good, bad) = (|| Ok(vec!["exact".to_string()]), || Err("frame 7 is wrong".to_string()));
-        assert_eq!(blame(good(), &missed(0, 0)), good());
-        // The host may stall where nothing was playing.
-        assert_eq!(blame(good(), &missed(2, 0)), good());
-        assert!(blame(good(), &missed(0, 1)).unwrap_err().starts_with("OpOS itself was late for 1"));
-        let e = blame(bad(), &missed(5, 1)).unwrap_err();
-        assert!(e.starts_with(&host_stall("5 interrupts came late, and the mixer for 1")) && e.contains("frame 7"), "{e}");
-        let e = blame(bad(), &missed(5, 0)).unwrap_err();
-        assert!(e.starts_with(&host_stall("5 interrupts")) && e.contains("frame 7"), "{e}");
-        let e = blame(bad(), &missed(0, 0)).unwrap_err();
-        assert!(!e.starts_with(&host_stall("")) && e.contains("frame 7") && e.contains("empty for 96 frames"), "{e}");
-        assert!(blame(good(), &log(&[])).is_err());
-        // Two stops: either one counts.
-        let twice = log(&[&format!("{STOPPED} 9 passes, missed host=0 own=1"), &format!("{STOPPED} 9 passes, missed host=0 own=0")]);
-        assert!(blame(good(), &twice).is_err());
+    fn an_empty_ring_is_told_of() {
+        let ran = log(&["mixplay: exact seed=1 starved=96", &format!("{STOPPED} 1300 passes, missed host=0 own=0")]);
+        assert_eq!(blame(Err("frame 7 is wrong".into()), &ran), Err("frame 7 is wrong (the program's ring was empty for 96 frames)".into()));
+        assert!(blame(Ok(Vec::new()), &ran).is_ok());
     }
 
     #[test]

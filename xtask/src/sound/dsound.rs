@@ -4,9 +4,9 @@
 //!
 //! `audio/tests/sound/dsstream.c` plays; its samples are [`noise`], made
 //! here a second time. A part refilled too late, which it reports itself,
-//! is the host's fault: the scenario is then played again.
+//! may be the host's fault, and the mixer's count may prove it ([`blame`]).
 
-use super::{Check, Do, Log, Opos, Recording, Scenario, host_stall};
+use super::{Check, Do, Log, Opos, Recording, STOP_CARD, STOPPED, Scenario, blame, unproven};
 
 type Checked = Result<Vec<String>, String>;
 
@@ -14,13 +14,13 @@ const RATE: usize = 48_000;
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
-        played("stream", &[Do::Run("{dsstream} stream"), Do::Rest(500)], |r, log| blame(log, stream(r))),
-        played("sides", &[Do::Run("{dsstream} sides"), Do::Rest(500)], |r, log| blame(log, sides(r))),
+        played("stream", &[Do::Run("{dsstream} stream"), Do::Rest(500), STOP_CARD, Do::Wait(STOPPED)], |r, log| blame(log, late(log, stream(r)))),
+        played("sides", &[Do::Run("{dsstream} sides"), Do::Rest(500), STOP_CARD, Do::Wait(STOPPED)], |r, log| blame(log, late(log, sides(r)))),
     ]
 }
 
 fn played(name: &'static str, steps: &'static [Do], check: Check) -> Scenario {
-    Scenario { programs: &["dsstream"], expect: &["dsstream: done"], ..Scenario::new(name, Opos::Shell(steps), check) }
+    Scenario { programs: &["dsstream", "cardstop"], expect: &["dsstream: done"], ..Scenario::new(name, Opos::Shell(steps), check) }
 }
 
 fn stream(r: &Recording) -> Checked {
@@ -44,10 +44,11 @@ fn sides(r: &Recording) -> Checked {
     Ok(report)
 }
 
-/// A program that was late, on a PC that did not let it run, proves nothing.
-fn blame(log: &Log, found: Checked) -> Checked {
+/// A program that was late, perhaps on a PC that did not let it run, proves
+/// nothing.
+fn late(log: &Log, found: Checked) -> Checked {
     match (found, log.after("dsstream: late: ")) {
-        (Err(e), Some(late)) => Err(host_stall(&format!("{late}; {e}"))),
+        (Err(e), Some(late)) => Err(unproven(&format!("{late}; {e}"))),
         (found, _) => found,
     }
 }
@@ -90,9 +91,9 @@ mod tests {
     }
 
     #[test]
-    fn a_late_program_is_played_again() {
+    fn a_late_program_proves_nothing() {
         let log = Log { lines: vec!["dsstream: late: quarter 3, the cursor at 0".into()] };
-        assert!(blame(&log, Err("wrong".into())).unwrap_err().starts_with("OPOS-HOST-STALL"));
-        assert!(blame(&log, Ok(Vec::new())).is_ok());
+        assert_eq!(late(&log, Err("wrong".into())), Err(unproven("quarter 3, the cursor at 0; wrong")));
+        assert!(late(&log, Ok(Vec::new())).is_ok());
     }
 }

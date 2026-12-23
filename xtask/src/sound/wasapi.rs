@@ -7,19 +7,13 @@
 //! another process's session, `wasapilost.c` ends the mixer until its
 //! streams are lost.
 //! Its samples are [`noise`], made here a second time. A sample that is not
-//! right is the host's fault only if the mixer, which counts the periods
-//! that were missed and says whose fault each was when the card stops, says
-//! so ([`blame`]).
+//! right is the host's fault only if the mixer says so ([`blame`]).
 
-use super::{Check, Do, Log, Opos, Recording, Scenario, host_stall};
+use super::{Check, Do, Log, Opos, Recording, STOPPED, Scenario, blame};
 
 type Checked = Result<Vec<String>, String>;
 
 const RATE: usize = 48_000;
-
-/// What the mixer writes when the card stops, ten seconds after the last
-/// sound.
-const STOPPED: &str = "audiodg: stopped after";
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
@@ -138,21 +132,6 @@ fn silent(r: &Recording, from: usize, to: usize) -> Result<(), String> {
     }
 }
 
-/// A check's result with the blame put where the mixer's count says it
-/// belongs.
-fn blame(log: &Log, found: Checked) -> Checked {
-    let missed = |key: &str| {
-        let words = log.lines.iter().filter_map(|l| l.split_once(STOPPED)).flat_map(|(_, rest)| rest.split([' ', ',']));
-        words.filter_map(|w| w.strip_prefix(key)?.strip_prefix('=')?.trim().parse::<u64>().ok()).reduce(|a, b| a + b)
-    };
-    let (Some(host), Some(own)) = (missed("host"), missed("own")) else { return Err("audiodg.exe did not say which periods were missed".into()) };
-    match found {
-        _ if own > 0 => Err(format!("OpOS itself was late for {own} periods (the host for {host}): {}", found.err().unwrap_or_else(|| "the samples are right all the same".into()))),
-        Err(e) if host > 0 => Err(host_stall(&format!("{host} periods missed; {e}"))),
-        r => r,
-    }
-}
-
 /// The noise of the exact tests, as in `wasapiplay.c` (`opos_audio` has it
 /// too once piece 7 is merged), the bits outside `mask` cleared.
 fn noise(seed: u64, frames: usize, mask: i16) -> Vec<i16> {
@@ -172,10 +151,6 @@ mod tests {
 
     fn recorded(samples: Vec<i16>) -> Recording {
         Recording { channels: 2, rate: RATE as u32, samples }
-    }
-
-    fn log(line: &str) -> Log {
-        Log { lines: vec![line.into()] }
     }
 
     #[test]
@@ -215,18 +190,5 @@ mod tests {
         let mut loud = played(10, mean);
         *loud.last_mut().unwrap() = 1;
         assert!(half_rate(&recorded(loud)).unwrap_err().contains("sounds"));
-    }
-
-    #[test]
-    fn the_mixers_count_says_whose_fault_it_was() {
-        let wrong = || Err("a frame is wrong".to_string());
-        let clean = log("audiodg: stopped after 300 periods, host=0 own=0");
-        let host = log("audiodg: stopped after 300 periods, host=2 own=0");
-        let own = log("audiodg: stopped after 300 periods, host=2 own=1");
-        assert!(blame(&clean, Ok(Vec::new())).is_ok() && blame(&host, Ok(Vec::new())).is_ok());
-        assert_eq!(blame(&clean, wrong()), wrong());
-        assert!(blame(&host, wrong()).unwrap_err().starts_with("OPOS-HOST-STALL"));
-        assert!(blame(&own, Ok(Vec::new())).unwrap_err().contains("late for 1 periods"));
-        assert!(blame(&log("nothing"), Ok(Vec::new())).is_err());
     }
 }

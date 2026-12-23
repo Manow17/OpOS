@@ -28,8 +28,11 @@
 //!   toolchain found and put on a disk; `{name}` in a command is its path.
 //!   They run in OpOS only, so they may play what they like.
 //! * What the guest asks for with `OPOS-INJECT` lines is injected.
-//! * A check that sees the host at fault fails with [`host_stall`]: the
-//!   scenario is played again, three times at most ([`three_times`]).
+//! * What was heard with a gap is the host's fault only if the mixer says so:
+//!   when the card stops it writes how many interrupts came late and how
+//!   many periods it missed itself, and [`blame`] goes by that. With the
+//!   host at fault ([`host_stall`]) the scenario is played again, three
+//!   times at most; with nothing proved ([`unproven`]) once ([`three_times`]).
 //!
 //! `cargo xtask sound` runs the step; `OPOS_SOUND_ONLY=winmm,record/empty`
 //! narrows it to files or single scenarios, `OPOS_SOUND_MACHINES=N` sets how
@@ -54,6 +57,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 /// The files with scenarios: name, the piece that owns it, its scenarios.
@@ -179,29 +183,83 @@ impl Log {
     pub fn after(&self, text: &str) -> Option<&str> {
         self.lines.iter().find_map(|l| l.split_once(text)).map(|(_, rest)| rest.trim())
     }
+
+    /// The numbers behind `key=` on every line with `text`.
+    pub fn figures<T: FromStr>(&self, text: &str, key: &str) -> Vec<T> {
+        let words = self.lines.iter().filter_map(|l| l.split_once(text)).flat_map(|(_, rest)| rest.split([' ', ',']));
+        words.filter_map(|w| w.trim().strip_prefix(key)?.strip_prefix('=')?.parse().ok()).collect()
+    }
 }
 
 const HOST_STALL: &str = "OPOS-HOST-STALL: ";
+const UNPROVEN: &str = "OPOS-UNPROVEN: ";
 
 /// The error of a check that blames the host: it stalled and QEMU's sound
 /// card, which runs on the machine's clock, left a gap.
-#[allow(dead_code)] // Until piece 4's comparison tells such gaps.
 pub fn host_stall(what: &str) -> String {
     format!("{HOST_STALL}{what}")
 }
 
+/// The error of a check that found something late, with nothing to say
+/// whether OpOS or a busy host was.
+pub fn unproven(what: &str) -> String {
+    format!("{UNPROVEN}{what}")
+}
+
 /// Runs `attempt` (given 1, 2, 3) until it does not end with a
-/// [`host_stall`], three times at most. Any other error stands at once: a
-/// failure of OpOS is never tried again.
+/// [`host_stall`], three times at most, or with an [`unproven`] error,
+/// twice at most. Any other error stands at once: a failure of OpOS is
+/// never tried again.
 pub fn three_times<T>(mut attempt: impl FnMut(u32) -> Result<T, String>) -> Result<T, String> {
-    let mut stalls = Vec::new();
+    let (mut before, mut open) = (Vec::new(), 0);
     for n in 1..=3 {
-        match attempt(n) {
-            Err(e) if e.starts_with(HOST_STALL) => stalls.push(e[HOST_STALL.len()..].to_string()),
+        let e = match attempt(n) {
+            Err(e) => e,
             done => return done,
+        };
+        if let Some(what) = e.strip_prefix(HOST_STALL) {
+            before.push(format!("the host stalled: {what}"));
+        } else if let Some(what) = e.strip_prefix(UNPROVEN) {
+            before.push(what.to_string());
+            open += 1;
+            if open == 2 {
+                break;
+            }
+        } else {
+            return Err(e);
         }
     }
-    Err(format!("the host stalled three times: {}", stalls.join("; ")))
+    Err(format!("played {} times: {}", before.len(), before.join("; ")))
+}
+
+/// What the mixer writes when the card stops, ten seconds after the last
+/// sound or when another output is chosen.
+pub const STOPPED: &str = "audiodg: stopped after";
+/// Stops the card at once, for the line above; the program `cardstop` must
+/// be on the disk. (Typed, not run: the line comes before the program ends.)
+pub const STOP_CARD: Do = Do::Type("run {cardstop}");
+
+/// A check's result with the blame put where the mixer's count says it
+/// belongs. Late interrupts are the host's, and excuse what is wrong. The
+/// periods the mixer missed itself are a failure even if every sample is
+/// right; with late interrupts as well they may still be the host's, which
+/// stalls the mixer after an interrupt as it does before one.
+pub fn blame(log: &Log, found: Result<Vec<String>, String>) -> Result<Vec<String>, String> {
+    let (host, own): (Vec<u64>, Vec<u64>) = (log.figures(STOPPED, "host"), log.figures(STOPPED, "own"));
+    let heard = match &found {
+        Ok(_) => "all the samples are right all the same",
+        Err(e) => e.strip_prefix(UNPROVEN).unwrap_or(e),
+    };
+    if host.is_empty() || host.len() != own.len() {
+        return Err(format!("audiodg.exe did not say which periods were missed; {heard}"));
+    }
+    match (host.iter().sum::<u64>(), own.iter().sum::<u64>()) {
+        (0, 0) => found,
+        (0, own) => Err(format!("OpOS itself was late for {own} periods: {heard}")),
+        (_, 0) if found.is_ok() => found,
+        (host, 0) => Err(host_stall(&format!("{host} interrupts came late; {heard}"))),
+        (host, own) => Err(unproven(&format!("{host} interrupts came late, and the mixer for {own} periods; {heard}"))),
+    }
 }
 
 /// QEMU's arguments for sound card `card` recorded to `wav` at `rate`.
@@ -287,12 +345,15 @@ pub fn step(suite: &Suite, q: &Qemu, iso: &Path, dir: &Path, one_by_one: bool) -
         let outcome = if s.programs.iter().any(|p| !programs.contains_key(p)) {
             Outcome::NotRun
         } else {
-            Outcome::from(three_times(|n| {
+            let mut before = Vec::new();
+            let played = three_times(|n| {
                 if n > 1 {
-                    println!("    {name}: the host stalled, attempt {n}");
+                    println!("    {name}: played again, attempt {n}");
                 }
-                play(q, iso, &dir, name, s, &programs)
-            }))
+                play(q, iso, &dir, name, s, &programs).inspect_err(|e| before.push(format!("played again after {e}")))
+            });
+            // The report says what a scenario that passed did before.
+            Outcome::from(played.map(|lines| [before, lines].concat()))
         };
         let how = match &outcome {
             Outcome::Passed(_) => "passed".to_string(),
@@ -535,8 +596,37 @@ mod tests {
         assert_eq!(runs, 2);
         assert_eq!(ends(&mut runs, [Err("wrong samples".into()), Ok(7), Ok(8)]), Err("wrong samples".into()));
         assert_eq!(runs, 1);
-        assert!(ends(&mut runs, [stall(), stall(), stall()]).unwrap_err().starts_with("the host stalled three times: a gap"));
+        assert!(ends(&mut runs, [stall(), stall(), stall()]).unwrap_err().starts_with("played 3 times: the host stalled: a gap"));
         assert_eq!(runs, 3);
+        // With nothing proved it is played once more, and no more.
+        let open = || Err(unproven("a gap"));
+        assert_eq!(ends(&mut runs, [open(), Ok(7), Ok(8)]), Ok(7));
+        assert_eq!(ends(&mut runs, [open(), open(), Ok(8)]), Err("played 2 times: a gap; a gap".into()));
+        assert_eq!(runs, 2);
+        assert!(ends(&mut runs, [open(), stall(), open()]).is_err());
+        assert_eq!(runs, 3);
+    }
+
+    #[test]
+    fn the_mixers_count_says_whose_fault_it_was() {
+        let log = |lines: &[&str]| Log { lines: lines.iter().map(|l| l.to_string()).collect() };
+        let missed = |host: u32, own: u32| log(&[&format!("[audiodg.exe:76] {STOPPED} 1300 passes, missed host={host} own={own}")]);
+        let (good, bad, gap) = (|| Ok(vec!["exact".to_string()]), || Err("wrong".to_string()), || Err(unproven("a gap")));
+        assert_eq!(blame(&missed(0, 0), good()), good());
+        assert_eq!(blame(&missed(0, 0), bad()), bad());
+        assert_eq!(blame(&missed(0, 0), gap()), gap());
+        // The host may stall where nothing was playing.
+        assert_eq!(blame(&missed(2, 0), good()), good());
+        assert_eq!(blame(&missed(2, 0), bad()), Err(host_stall("2 interrupts came late; wrong")));
+        assert_eq!(blame(&missed(2, 0), gap()), Err(host_stall("2 interrupts came late; a gap")));
+        for found in [good(), bad(), gap()] {
+            assert!(blame(&missed(0, 1), found.clone()).unwrap_err().starts_with("OpOS itself was late for 1"));
+            assert!(blame(&missed(5, 1), found.clone()).unwrap_err().starts_with(&unproven("5 interrupts came late, and the mixer for 1")));
+            assert!(blame(&log(&[]), found).unwrap_err().starts_with("audiodg.exe did not say"));
+        }
+        // Two stops: either one counts.
+        let twice = log(&[&format!("{STOPPED} 9 passes, missed host=0 own=1"), &format!("{STOPPED} 9 passes, missed host=0 own=0")]);
+        assert!(blame(&twice, good()).is_err());
     }
 
     #[test]
