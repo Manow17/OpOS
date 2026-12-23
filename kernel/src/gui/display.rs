@@ -51,6 +51,7 @@ use crate::drivers::pci::Bar;
 use crate::drivers::virtio_gpu::{self, CursorPlane, GpuError, Scanout};
 use crate::mm::{uaccess, vmm};
 use crate::ntstatus::*;
+use crate::proc::current_process;
 use crate::sched::{Mutex, WaitQueue};
 use super::screen::{Screen, ScreenMode};
 use crate::{boot, console, time};
@@ -88,6 +89,8 @@ pub struct Device {
     /// TSC ticks per frame.
     period: u64,
     owned: AtomicBool,
+    /// The owner's process; 0: none.
+    owner: AtomicU64,
     presents: AtomicU64,
     rects: AtomicU64,
     pixels: AtomicU64,
@@ -206,6 +209,7 @@ impl Device {
             epoch,
             period,
             owned: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
             presents: AtomicU64::new(0),
             rects: AtomicU64::new(0),
             pixels: AtomicU64::new(0),
@@ -297,6 +301,7 @@ impl Device {
         if self.owned.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(SHARING_VIOLATION);
         }
+        self.owner.store(current_process().map_or(0, |p| p.pid), Ordering::Release);
         console::suspend();
         self.acquisitions.fetch_add(1, Ordering::Relaxed);
         for s in &self.session {
@@ -319,6 +324,7 @@ impl Device {
         // The console takes the screen back before anyone else can acquire
         // it, so it can never draw over a new owner.
         console::resume();
+        self.owner.store(0, Ordering::Release);
         self.owned.store(false, Ordering::Release);
         console_written();
     }
@@ -723,6 +729,12 @@ fn display_thread(d: &'static Device) {
         }
         d.flush_console();
     }
+}
+
+/// The process that owns the display (None: nobody, or the kernel).
+#[allow(dead_code)] // Phase 8's pieces 2 and 15
+pub fn owner() -> Option<u64> {
+    get().map(|d| d.owner.load(Ordering::Acquire)).filter(|&pid| pid != 0)
 }
 
 /// An open handle to the display; the owner's gives the display back when

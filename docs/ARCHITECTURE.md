@@ -7635,7 +7635,8 @@ impl Drop for Memory {
         if let Some(owner) = self.owner.take() { owner.free(self) }
     }
 }
-/// Who takes a memory back when nothing holds it any more. Only the layer sets one.
+/// Who takes a memory back when nothing holds it any more. Only the layer
+/// sets one. `free` must not panic: it runs in a drop.
 pub trait Owner: Send + Sync { fn free(&self, memory: &Memory); }
 #[derive(Clone)]
 pub struct Buffer { pub memory: Arc<Memory>, pub offset: u64, pub size: u64 }

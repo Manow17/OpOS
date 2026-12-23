@@ -321,6 +321,31 @@ pub fn run_tests(programs: &str) -> u32 {
     failures
 }
 
+/// `opcomp frames THEME SNAP FOLDER`: the scenes that measure frames, alone
+/// (`cargo xtask frames`): the animation, the theme scene with the program
+/// THEME, the shell scene with SNAP, and the real programs in FOLDER.
+pub fn run_frames(programs: &str) -> u32 {
+    let mut programs = programs.split_whitespace();
+    let (Some(theme), Some(snap), Some(folder)) = (programs.next(), programs.next(), programs.next()) else {
+        say!("opcomp: frames needs THEME SNAP FOLDER");
+        return 1;
+    };
+    let mut d = match Display::acquire() {
+        Ok(d) => d,
+        Err(s) => {
+            say!("opcomp: cannot own the display: {:#010x}", s as u32);
+            return 1;
+        }
+    };
+    say!("OPOS-GUI-BEGIN width={} height={}", d.width(), d.height());
+    let mut failures = animation(&mut d, FRAMES, true, false);
+    failures += crate::themescene::theme_scene(&mut d, theme);
+    failures += crate::shellscene::shell_scene(&mut d, snap);
+    failures += crate::realscene::programs_scene(&mut d, folder);
+    say!("OPOS-GUI-DONE failures={failures}");
+    failures
+}
+
 /// `opcomp` alone: the animation for ten seconds, with the pointer.
 pub fn demo() -> u32 {
     match Display::acquire() {

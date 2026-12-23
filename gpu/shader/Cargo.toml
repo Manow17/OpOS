@@ -15,3 +15,4 @@ random = []
 
 [dependencies]
 opos-gputypes = { path = "../types" }
+opos-rtl = { path = "../../win/rtl" }

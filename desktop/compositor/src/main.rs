@@ -20,6 +20,8 @@
 //!   a size, a click, typing, Alt+F4), the third's text, the fourth in the
 //!   theme's states (`themescene.rs`), and the desktop shell with the
 //!   fifth snapped about (`shellscene.rs`);
+//! * `opcomp frames THEME SNAP FOLDER`: only the scenes that measure
+//!   frames (`cargo xtask frames`);
 //! * `opcomp selftest`: checks of the display and cursor services, run by
 //!   a kernel self-test (`selftest.rs`);
 //! * `opcomp`: a ten-second animation with a pointer that follows the
@@ -72,6 +74,7 @@ pub extern "system" fn start() -> ! {
     let args = render::after_option(sys::arguments());
     let code = match args.split_once(' ').map_or(args, |x| x.0) {
         "test" => scenes::run_tests(args.split_once(' ').map_or("", |x| x.1.trim())),
+        "frames" => scenes::run_frames(args.split_once(' ').map_or("", |x| x.1.trim())),
         "selftest" => selftest::run(),
         "desktop" => desktop::run(),
         _ => scenes::demo(),

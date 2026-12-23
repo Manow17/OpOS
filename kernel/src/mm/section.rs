@@ -26,6 +26,7 @@ use super::aspace::{self, prot};
 use super::{HHDM, PAGE_SIZE, pmm};
 use crate::fs::File;
 use crate::ntstatus::*;
+use crate::sched::Mutex;
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -384,7 +385,8 @@ impl DataSection {
     #[allow(dead_code)] // Phase 8's piece 2 makes them
     pub fn for_gpu(size: u64, screen: bool) -> Result<Arc<DataSection>, NtStatus> {
         let (segment, frames) = Segment::resident(size.div_ceil(PAGE_SIZE), u64::MAX)?;
-        let pages = if screen { Pages::Screen(frames.into()) } else { Pages::Resident(frames.into()) };
+        let frames = shared(frames)?;
+        let pages = if screen { Pages::Screen(frames) } else { Pages::Resident(frames) };
         Ok(Arc::new(DataSection { segment, size, prot: prot::READWRITE, pages, _file: None }))
     }
 
@@ -477,4 +479,21 @@ impl View {
             _ => false,
         }
     }
+}
+
+/// `frames`, shared: one block of eight bytes a page. An `Arc` that finds no
+/// room for it panics, so room for two is looked for first, by one thread at
+/// a time.
+#[allow(dead_code)] // Phase 8's piece 2 makes them
+fn shared(frames: Vec<u64>) -> Result<Arc<[u64]>, NtStatus> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
+    let words = frames.len() + 2;
+    if !pmm::user_headroom((words * 16).div_ceil(PAGE_SIZE as usize) + 1) {
+        return Err(INSUFFICIENT_RESOURCES);
+    }
+    let mut room: Vec<u64> = Vec::new();
+    room.try_reserve_exact(words * 2).map_err(|_| INSUFFICIENT_RESOURCES)?;
+    drop(room);
+    Ok(Arc::from(frames))
 }

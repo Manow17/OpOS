@@ -642,7 +642,7 @@ fn check_program_files(image: &Path) -> Result<(), String> {
 /// with MSVC /MT, Swatches with MinGW-w64 UCRT, Order with MSVC /MD (each
 /// with the first toolchain when its own is missing), under the names
 /// the scene uses, and `long.txt`, 2000 lines for Notepad to scroll.
-fn real_programs(out: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
+pub(crate) fn real_programs(out: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     let src = ctests::apps_dir();
     let mut files = Vec::new();
     for (name, tool) in [("orbits", "mt"), ("swatches", "mingw-ucrt"), ("order", "md")] {
@@ -720,6 +720,26 @@ fn apply_masks(img: &mut Rgb, line: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Registers the shell scene's program `snap` for the launcher, pinned to the
+/// dock, and the real programs' scene's two for the launcher; all are in
+/// `ctests` on the disk `letter`.
+pub(crate) fn register_programs(s: &mut Session, letter: &str, snap: &str) -> Result<(), String> {
+    let progs = "HKLM\\SOFTWARE\\OpOS\\Shell\\Programs";
+    for (key, name, value) in [
+        ("SnapTest", "Command", format!("{letter}\\ctests\\{snap}")),
+        ("SnapTest", "Pinned", "1".into()),
+        ("Orbits", "Command", format!("{letter}\\ctests\\orbits.exe")),
+        ("Swatches", "Command", format!("{letter}\\ctests\\swatches.exe")),
+    ] {
+        s.send_serial(&format!("reg set {progs}\\{key} {name} {value}\n"))?;
+        let l = s.wait_for(|l| l.contains("OPOS-REG"), Duration::from_secs(20)).ok_or("the kernel shell did not answer `reg set`")?;
+        if !l.contains(&format!("OPOS-REG set {name}")) {
+            return Err(format!("registering {key} for the launcher: {}", l.trim()));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 9]>, store: Option<&str>, display: qemu::Display) -> Result<String, String> {
     let secs = Duration::from_secs;
@@ -734,22 +754,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 .find(|l| l.contains("\"OPOS-CTEST\""))
                 .and_then(|l| l.split_whitespace().next().map(String::from))
                 .ok_or("the windows scene's disk was not mounted")?;
-            // The shell scene's program: registered for the launcher,
-            // pinned to the dock; the real programs' scene's two, for the
-            // launcher.
-            let progs = "HKLM\\SOFTWARE\\OpOS\\Shell\\Programs";
-            for (key, name, value) in [
-                ("SnapTest", "Command", format!("{letter}\\ctests\\{sn}")),
-                ("SnapTest", "Pinned", "1".into()),
-                ("Orbits", "Command", format!("{letter}\\ctests\\orbits.exe")),
-                ("Swatches", "Command", format!("{letter}\\ctests\\swatches.exe")),
-            ] {
-                s.send_serial(&format!("reg set {progs}\\{key} {name} {value}\n"))?;
-                let l = s.wait_for(|l| l.contains("OPOS-REG"), secs(20)).ok_or("the kernel shell did not answer `reg set`")?;
-                if !l.contains(&format!("OPOS-REG set {name}")) {
-                    return Err(format!("registering {key} for the launcher: {}", l.trim()));
-                }
-            }
+            register_programs(s, &letter, sn)?;
             // The store's: the main test repository, and the test key
             // trusted (by this run's system only).
             if let Some(base) = store {

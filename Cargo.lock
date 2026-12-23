@@ -631,6 +631,7 @@ name = "opos-shader"
 version = "0.1.0"
 dependencies = [
  "opos-gputypes",
+ "opos-rtl",
 ]
 
 [[package]]

@@ -78,7 +78,10 @@ pub fn wallpaper(w: u32, h: u32) -> Image {
 #[derive(Clone, Copy)]
 pub struct Frame {
     pub changed: bool,
+    /// Bringing the windows up to date in the scene.
+    pub build_us: u64,
     pub compose_us: u64,
+    pub present_us: u64,
     pub skipped: u64,
     /// When its tick began (performance counter).
     pub start: u64,
@@ -92,7 +95,9 @@ pub struct Timing {
     last: u64,
     frames: u32,
     missed: u64,
+    build: Vec<u64>,
     compose: Vec<u64>,
+    present: Vec<u64>,
     /// Frames that showed what the test is about (the program's new
     /// picture, the window where the drag put it), when it counts them.
     pub updates: u32,
@@ -108,7 +113,9 @@ impl Timing {
         }
         self.last = f.start;
         self.frames += 1;
+        self.build.push(f.build_us);
         self.compose.push(f.compose_us);
+        self.present.push(f.present_us);
     }
 
     /// Frames a second between the first frame's tick and the last's.
@@ -119,18 +126,23 @@ impl Timing {
 
     /// Prints OPOS-METRIC frame_time test=`test`: the frames composed,
     /// the ticks missed between them, frames a second, the time to
-    /// compose one, and with `counted` the frames that showed something
-    /// new (`updates`, `update_fps`).
+    /// compose one, with `counted` the frames that showed something new
+    /// (`updates`, `update_fps`), and the times to bring the windows up to
+    /// date and to present.
     pub fn report(&self, test: &str, counted: bool) {
         let extra = if counted { format!(" updates={} update_fps={:.1}", self.updates, self.rate(self.updates)) } else { String::new() };
         say!(
-            "OPOS-METRIC frame_time test={test} frames={} missed={} fps={:.1} compose_us_avg={} compose_us_p99={} compose_us_max={}{extra}",
+            "OPOS-METRIC frame_time test={test} frames={} missed={} fps={:.1} compose_us_avg={} compose_us_p99={} compose_us_max={}{extra} build_us_avg={} build_us_max={} present_us_avg={} present_us_max={}",
             self.frames,
             self.missed,
             self.rate(self.frames),
             avg(&self.compose),
             pct(&self.compose, 99),
-            pct(&self.compose, 100)
+            pct(&self.compose, 100),
+            avg(&self.build),
+            pct(&self.build, 100),
+            avg(&self.present),
+            pct(&self.present, 100)
         );
     }
 }
@@ -160,13 +172,23 @@ impl Run<'_> {
             changed |= self.p.follow(&mut self.s, &c);
             changed |= self.win.pointer(&mut self.s, c.x, c.y, c.buttons != 0);
         }
-        if self.win.update(&mut self.s, None, self.d.frame) {
+        let begun = sys::now();
+        let updated = self.win.update(&mut self.s, None, self.d.frame);
+        let build = sys::now() - begun;
+        if updated {
             self.p.keep_on_top(&mut self.s);
             changed = true;
         }
         let g = self.d.draw(&mut self.s, When::Tick);
         self.win.release(self.d);
-        Frame { changed: changed || !g.region.is_empty(), compose_us: sys::us(g.compose), skipped: f.skipped, start: f.start }
+        Frame {
+            changed: changed || !g.region.is_empty(),
+            build_us: sys::us(build),
+            compose_us: sys::us(g.compose),
+            present_us: sys::us(g.present),
+            skipped: f.skipped,
+            start: f.start,
+        }
     }
 
     pub fn fail(&mut self, what: &str) {
