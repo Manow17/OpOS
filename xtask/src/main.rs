@@ -262,7 +262,8 @@ fn make_iso_with(bins: Binaries) -> Result<PathBuf, String> {
     let loader = read(&bins.loader)?;
     let kernel = read(&bins.kernel)?;
     let programs = bins.programs.iter().map(|(n, p)| Ok((n.clone(), read(p)?))).collect::<Result<Vec<_>, String>>()?;
-    let initrd = initrd::build(&programs.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect::<Vec<_>>())?;
+    let sounds = sound::events::files()?.into_iter().map(|(n, d)| (sound::events::initrd_name(&n), d)).collect::<Vec<_>>();
+    let initrd = initrd::build(&programs.iter().chain(&sounds).map(|(n, d)| (n.as_str(), d.as_slice())).collect::<Vec<_>>())?;
     let esp = fat::build_image(
         &[
             fat::File { path: "EFI/BOOT/BOOTX64.EFI", data: &loader },
@@ -319,6 +320,7 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("Desktop pixel tests on the host (regions, blending in scalar and SSE2, rounded corners, layers and damage)", &["opos-gfx"]),
     ("GDI tests on the host (regions in bands, rasterization rules, pixel formats, raster operations)", &["opos-gdi"]),
     ("Font tests on the host (exact coverage areas of the rasterizer, the committed fonts are the generator's output)", &["opos-font", "opos-fontgen"]),
+    ("System sound tests on the host (the committed sounds are the generator's output, quiet and unlike each other; their settings; cutting one off)", &["opos-soundgen", "opos-sounds"]),
     ("Image decoder tests on the host (BMP, PNG with its inflate, baseline JPEG; files Windows encoded; truncated and mutated files)", &["opos-image"]),
     ("Console screen buffer tests on the host (writing, wrapping, scrolling, rectangles, VT sequences, resizing)", &["opos-console"]),
     ("Snap tiling tests on the host (halves and quarters of the work area, drag zones, Win+arrow keys, dragging out)", &["opos-winabi"]),
@@ -1126,9 +1128,9 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
     println!("    booted from the disk in {boot_ms} ms; power cut after {synced} synced files");
 
     // Recovery on the host, from a copy of the image.
-    let r = image_check::check_stress(&img, synced).map_err(|e| format!("host check of the image after the power cut: {e}"))?;
+    let r = image_check::check_stress(&img, synced, &sound::events::files()?).map_err(|e| format!("host check of the image after the power cut: {e}"))?;
     println!(
-        "    host: journal replayed {} transaction(s), fsck clean, {} complete and {} partial files",
+        "    host: journal replayed {} transaction(s), fsck clean, {} complete and {} partial files, the system sounds in C:\\Windows\\Media",
         r.replayed, r.complete, r.partial
     );
 

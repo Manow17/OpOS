@@ -580,7 +580,7 @@ fn install(args: &str) {
     kprintln!("installing OpOS on disk{n}...");
     match crate::fs::install::install(n) {
         Ok(r) => {
-            kprintln!("installed: {} boot program(s), {} KiB copied", r.programs, r.bytes_copied >> 10);
+            kprintln!("installed: {} boot program(s), {} sound(s), {} KiB copied", r.programs, r.sounds, r.bytes_copied >> 10);
             kprintln!("  EFI system partition {}", r.esp);
             kprintln!("  OpOS partition       {}", r.system);
             kprintln!("OPOS-INSTALLED disk{n}");

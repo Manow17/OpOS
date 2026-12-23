@@ -41,7 +41,7 @@
 
 mod desktop;
 mod dsound;
-mod events;
+pub mod events;
 mod mixer;
 pub mod record;
 pub mod silent;

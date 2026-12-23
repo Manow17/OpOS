@@ -164,6 +164,7 @@ const TESTS: Tests = &[
     // Phase 4: registry.
     ("registry_keys_values_and_handles", registry_keys_values_and_handles),
     ("registry_hive_file_saved_and_loaded", registry_hive_file_saved_and_loaded),
+    ("registry_names_the_system_sounds", registry_names_the_system_sounds),
     // Phase 4: synchronisation objects, pipes, console input.
     ("events_semaphores_and_mutants", objects::events_semaphores_and_mutants),
     ("wait_all_is_atomic", objects::wait_all_is_atomic),
@@ -2399,5 +2400,46 @@ fn registry_hive_file_saved_and_loaded() -> TestResult {
     for f in ["\\regtest\\Config\\SOFTWARE", "\\regtest\\Config\\BAD", "\\regtest\\Config", "\\regtest"] {
         vfs::delete(&vol, f).map_err(|e| format!("delete {f}: {e:?}"))?;
     }
+    Ok(())
+}
+
+/// The system sounds' keys: there after boot, added to an older hive, and
+/// never changed once they are there.
+fn registry_names_the_system_sounds() -> TestResult {
+    use opos_winabi::sounds;
+    let u = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    let e = |e: opos_hive::Error| format!("{e:?}");
+    let sz = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+    let root = "\\Registry\\User\\.Default";
+    check!(reg_open(None, &format!("{root}\\{}", sounds::SCHEMES), false).is_ok(), "no {}", sounds::SCHEMES);
+    for ev in &sounds::EVENTS {
+        let path = format!("{root}\\{}\\{}\\{}", sounds::EVENTS_KEY, ev.alias, sounds::ORIGINAL);
+        let k = reg_open(None, &path, false).map_err(|s| format!("open {path}: {s:#x}"))?;
+        let v = registry::with_value(&k, registry::Pick::Name(&[]), |v| (v.kind, v.data.clone())).map_err(|s| format!("{path}: {s:#x}"))?;
+        check!(v == (1, sz(&format!("{}\\{}", sounds::DIR, ev.file))), "{path} is {v:?}");
+    }
+
+    // An older hive with sounds off and one event of the user's own.
+    let find = |h: &opos_hive::Hive, path: &str| path.split('\\').try_fold(h.root(), |k, n| h.find(k, &u(n)));
+    let text = |h: &opos_hive::Hive, path: &str| find(h, path).and_then(|k| h.key(k)).and_then(|k| k.value(&[])).map(|v| v.data.clone());
+    let mut h = opos_hive::Hive::new(&u(".DEFAULT"), 1);
+    let mut k = h.root();
+    let own = format!("{}\\SystemHand\\{}", sounds::EVENTS_KEY, sounds::CURRENT);
+    for n in own.split('\\') {
+        k = h.create(k, &u(n), &[], false, 1).map_err(e)?;
+    }
+    h.set_value(k, &[], 1, &sz("D:\\ouch.wav"), 1).map_err(e)?;
+    let schemes = find(&h, sounds::SCHEMES).ok_or("no scheme key")?;
+    h.set_value(schemes, &[], 1, &sz(sounds::SCHEME_OFF), 1).map_err(e)?;
+    registry::add_sounds(&mut h).map_err(e)?;
+    check!(text(&h, sounds::SCHEMES) == Some(sz(sounds::SCHEME_OFF)), "the scheme was changed");
+    check!(text(&h, &own) == Some(sz("D:\\ouch.wav")), "the user's sound was changed");
+    let ding = format!("{}\\SystemAsterisk", sounds::EVENTS_KEY);
+    check!(text(&h, &format!("{ding}\\{}", sounds::CURRENT)) == Some(sz("")), "an added event is not silent while sounds are off");
+    check!(text(&h, &format!("{ding}\\{}", sounds::ORIGINAL)) == Some(sz("C:\\Windows\\Media\\Windows Ding.wav")), "no original file");
+    // Again: nothing to add.
+    let (keys, bytes) = (h.key_count(), h.bytes());
+    registry::add_sounds(&mut h).map_err(e)?;
+    check!((h.key_count(), h.bytes()) == (keys, bytes), "added twice");
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Checks a disk image written by OpOS from the host: mounts a copy of its
 //! OpFS partition with the same file-system code (replaying the journal),
 //! runs the consistency check, and verifies the files of the shell's
-//! `stress` command.
+//! `stress` command and the system sounds the installer put there.
 
 use opos_storage::opfs::{self, Opfs};
 use opos_storage::{Disk, Error, Part, Result, gpt};
@@ -64,8 +64,9 @@ pub struct Report {
 }
 
 /// Mounts a copy of `image`'s OpFS partition and checks it; `synced` is
-/// the last stress file the guest reported as durable.
-pub fn check_stress(image: &Path, synced: u64) -> std::result::Result<Report, String> {
+/// the last stress file the guest reported as durable, `sounds` the files
+/// (name, contents) of `\Windows\Media`.
+pub fn check_stress(image: &Path, synced: u64, sounds: &[(String, Vec<u8>)]) -> std::result::Result<Report, String> {
     let copy = image.with_extension("check.img");
     fs::copy(image, &copy).map_err(|e| format!("copying {}: {e}", image.display()))?;
     let result = (|| {
@@ -99,6 +100,15 @@ pub fn check_stress(image: &Path, synced: u64) -> std::result::Result<Report, St
                 return Err(format!("f{k} differs at byte {o}"));
             }
             if size == want { complete += 1 } else { partial += 1 }
+        }
+        let media = f.resolve("/Windows/Media").map_err(|e| format!("/Windows/Media: {e:?}"))?;
+        for (name, data) in sounds {
+            let Some((ino, opfs::Kind::File)) = f.lookup(media, name).map_err(|e| format!("{e:?}"))? else { return Err(format!("no {name} in /Windows/Media")) };
+            let mut buf = vec![0u8; f.stat(ino).map_err(|e| format!("{e:?}"))?.size as usize];
+            f.read(ino, 0, &mut buf).map_err(|e| format!("{e:?}"))?;
+            if buf != *data {
+                return Err(format!("/Windows/Media/{name} is not the file of the image"));
+            }
         }
         Ok(Report { replayed, complete, partial })
     })();
