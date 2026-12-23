@@ -93,9 +93,14 @@ fn ms_since(t: u64) -> u64 {
 fn take_lease(i: u32, terms: &str) -> Result<u64, String> {
     net::with(|s, _, _| s.forget_dhcp_address(i));
     let seq = net::event_seq();
-    ask(&format!("dhcp lease {terms}"));
     let t = cpu::rdtsc();
-    net::with(|s, d, now| s.restart_dhcp(now, d, i));
+    // Both under the lock: a client that is looking for a lease already (after
+    // a NAK) could get the peer's offer in between and ask for it, and the
+    // peer would answer that instead of the client started afresh.
+    net::with(|s, d, now| {
+        ask(&format!("dhcp lease {terms}"));
+        s.restart_dhcp(now, d, i);
+    });
     let v = verdict(90_000)?;
     check!(v.starts_with("leased 192.0.2.15 for ") && v.ends_with("after DISCOVER"), "dhcp lease {terms}: the peer says {v:?}");
     let e = net::wait_event(seq, 15_000, |e| matches!(e, Event::Leased { iface, renewed: false, .. } if *iface == i));
