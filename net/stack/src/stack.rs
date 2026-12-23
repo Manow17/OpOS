@@ -742,12 +742,14 @@ impl UdpSock {
 pub const UDP_RCVBUF_MAX: usize = 4 << 20;
 
 /// The most memory the datagrams of a UDP socket with this receive buffer
-/// take: the buffer, and room for one more datagram of the largest size
-/// (65,507 bytes; the last one taken may start just below the limit) and
-/// for the records.
+/// take: the buffer, as much again for the records, and room for one more
+/// datagram of the largest size (65,507 bytes; the last one taken may
+/// start just below the limit). Windows counts the bytes alone, however
+/// small the datagrams; here a full buffer of ones smaller than their
+/// records ([`DATAGRAM_COST`]) may hold fewer than there.
 pub const fn udp_memory(rcvbuf: usize) -> usize {
     const ROOM: usize = 68 << 10;
-    ROOM + if rcvbuf < UDP_RCVBUF_MAX { rcvbuf } else { UDP_RCVBUF_MAX }
+    ROOM + 2 * if rcvbuf < UDP_RCVBUF_MAX { rcvbuf } else { UDP_RCVBUF_MAX }
 }
 
 /// Most ICMP errors a UDP socket keeps for its next receives.

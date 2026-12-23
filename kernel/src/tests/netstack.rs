@@ -46,7 +46,7 @@ use crate::{fwcfg, time};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use opos_net::stack::{Drop, EchoEvent, Error, Event, UDP_RCVBUF_MAX};
+use opos_net::stack::{Drop, EchoEvent, Error, Event, UDP_RCVBUF_MAX, udp_memory};
 use opos_net::{Ipv4, SockAddr};
 use opos_winabi::afd as abi;
 
@@ -249,7 +249,8 @@ pub fn net_udp_buffer_charge() -> TestResult {
     // The largest there is, then as much as another socket sends.
     to.set_option(abi::OPT_RCVBUF, -1).map_err(status("SO_RCVBUF -1"))?;
     let grown = afd::charged_pages() - default;
-    check!(grown as usize == (UDP_RCVBUF_MAX - afd::DEFAULT_BUFFER as usize) / 4096, "SO_RCVBUF -1 charged {grown} pages");
+    let usual = udp_memory(afd::DEFAULT_BUFFER as usize);
+    check!(grown as usize == (udp_memory(UDP_RCVBUF_MAX) - usual) / 4096, "SO_RCVBUF -1 charged {grown} pages");
     for _ in 0..COUNT {
         from.send(&Irp::detached(&from.io, 0), 0, alloc::vec![7u8; SIZE], Some(at.bytes()), false).map_err(status("send"))?;
     }
@@ -261,7 +262,7 @@ pub fn net_udp_buffer_charge() -> TestResult {
     }
     // Made 0: what is held stays, and stays charged, until received.
     to.set_option(abi::OPT_RCVBUF, 0).map_err(status("SO_RCVBUF 0"))?;
-    let least = default - (afd::DEFAULT_BUFFER as u64) / 4096;
+    let least = default - ((usual - udp_memory(0)) / 4096) as u64;
     for left in (0..COUNT).rev() {
         let charged = afd::charged_pages();
         check!(charged >= before + ((left + 1) * SIZE / 4096) as u64, "{charged} pages charged (before {before}) with {} datagrams held", left + 1);

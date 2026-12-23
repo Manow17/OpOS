@@ -195,7 +195,7 @@ fn each_udp_socket_has_its_own_receive_buffer() {
         let tx = s.udp_open_in(family).unwrap();
         // The buffer, datagrams sent and their size, and how many Windows
         // keeps; set before the bind and after it.
-        for (buf, sent, size, kept) in [(65_536, 100, 1000, 66), (0, 5, 1000, 1), (0, 3, 65_507, 1), (1, 5, 100, 1), (1000, 40, 100, 10), (1023, 40, 100, 11), (4096, 20, 1000, 5), (4096, 3, 65_507, 1), (200_000, 250, 1000, 200)] {
+        for (buf, sent, size, kept) in [(65_536, 100, 1000, 66), (0, 5, 1000, 1), (0, 3, 65_507, 1), (1, 5, 100, 1), (1000, 40, 100, 10), (1023, 40, 100, 11), (4096, 20, 1000, 5), (4096, 3, 65_507, 1), (200_000, 250, 1000, 200), (65_536, 3000, 32, 2048), (1 << 20, 12_000, 100, 10_486)] {
             for before in [true, false] {
                 let u = s.udp_open_in(family).unwrap();
                 if before {
@@ -244,11 +244,11 @@ fn a_hostile_receive_buffer_is_bounded() {
     s.udp_set_rcvbuf(u, usize::MAX).unwrap();
     s.udp_set_waiting(u, usize::MAX).unwrap();
     assert_eq!(udp_memory(usize::MAX), udp_memory(UDP_RCVBUF_MAX));
-    burst(&mut s, &mut w, &mut now, tx, to, 80, 65_507);
+    burst(&mut s, &mut w, &mut now, tx, to, 140, 65_507);
     assert!(s.udp_held(u).unwrap() <= udp_memory(UDP_RCVBUF_MAX));
     assert_eq!(drain(&mut s, u, 65_507), udp_memory(UDP_RCVBUF_MAX) / (65_507 + DATAGRAM_COST));
     // The smallest datagrams cost their records.
-    burst(&mut s, &mut w, &mut now, tx, to, 70_000, 1);
+    burst(&mut s, &mut w, &mut now, tx, to, 140_000, 1);
     assert_eq!(drain(&mut s, u, 1), udp_memory(UDP_RCVBUF_MAX) / (1 + DATAGRAM_COST));
 }
 

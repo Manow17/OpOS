@@ -34,12 +34,16 @@ static SOCKET bound(int family, int rcvbuf, int before, struct sockaddr_storage 
 
 static char data[65507];
 
-/* Sends `n` datagrams of `size`, size + 1, ... bytes and lets them arrive. */
+/* Sends `n` datagrams of `size`, size + 1, ... bytes and lets them arrive
+   (some at a time: what is under way is bounded too). */
 static void burst(SOCKET s, const struct sockaddr_storage *to, int len, int n, int size, int step)
 {
-    for (int k = 0; k < n; k++)
+    for (int k = 0; k < n; k++) {
         if (sendto(s, data, size + k * step, 0, (const struct sockaddr *)to, len) == SOCKET_ERROR)
             printf("sendto: error %d\n", WSAGetLastError());
+        if (k % 250 == 249)
+            Sleep(10);
+    }
     Sleep(150);
 }
 
@@ -59,13 +63,14 @@ static void drain(const char *what, SOCKET s)
 }
 
 /* A datagram is taken whole while the socket holds less than SO_RCVBUF, or
-   nothing; a smaller SO_RCVBUF drops nothing that is held. */
+   nothing, and only the datagrams' bytes count, however small they are; a
+   smaller SO_RCVBUF drops nothing that is held. */
 static void receive_buffers(int family)
 {
     static const struct {
         int rcvbuf, size, n;
     } t[] = {
-        {65536, 1000, 100}, {65536, 65507, 5}, {0, 1000, 5}, {0, 65507, 3}, {1, 100, 5}, {1000, 100, 40}, {1023, 100, 40}, {4096, 1000, 20}, {4096, 65507, 3}, {200000, 1000, 250}, {-1, 1000, 300},
+        {65536, 1000, 100}, {65536, 65507, 5}, {0, 1000, 5}, {0, 65507, 3}, {1, 100, 5}, {1000, 100, 40}, {1023, 100, 40}, {4096, 1000, 20}, {4096, 65507, 3}, {200000, 1000, 250}, {-1, 1000, 300}, {65536, 32, 3000}, {1048576, 100, 12000},
     };
     struct sockaddr_storage a;
     int len;
