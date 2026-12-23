@@ -69,7 +69,7 @@ fn whole(texture: &Texture) -> ViewDesc {
         mip: 0,
         mips: d.mips,
         layer: 0,
-        layers: d.layers,
+        layers: if d.dimension == Dimension::D3 { d.depth } else { d.layers },
         plane: 0,
         swizzle: [0, 1, 2, 3],
         write: true,
@@ -287,6 +287,45 @@ fn writes_hit_one_texel() {
             }
             assert!(contents(&texture.memory).iter().all(|b| *b == 0xa5), "a write beyond the texture");
         }
+    }
+}
+
+/// A written view of some depths counts them from its first and ends with its
+/// last; its size is the mip's all the same, as in WARP.
+#[test]
+fn depths_are_a_views_layers() {
+    let deep = texture(TextureDesc { dimension: Dimension::D3, depth: 16, mips: 3, ..FLAT });
+    let part = |at: u32, count: u32, first: u32, number: u32, written: bool| {
+        let mut view = whole(&deep);
+        if let ViewDesc::Texture { mip, mips, layer, layers, write, .. } = &mut view {
+            (*mip, *mips, *layer, *layers, *write) = (at, count, first, number, written);
+        }
+        view
+    };
+    for mip in 0..3 {
+        let depth = 16 >> mip;
+        contents(&deep.memory).fill(0);
+        let heap = Heap::of(&[part(mip, 1, 1, 2, true), part(mip, 1, 0, depth, false)]);
+        for z in [0, 1, 2, 3, depth - 1, u32::MAX] {
+            heap.write(0, [2, 0, z, 0], [z.wrapping_add(9); 4]);
+        }
+        assert_eq!(heap.atomic(0, AtomicOp::Add, [2, 0, 1, 0], 1, 0), 10);
+        assert_eq!(heap.atomic(0, AtomicOp::Add, [2, 0, 2, 0], 1, 0), 0);
+        let found: Vec<u32> = (0..depth).map(|z| heap.fetch(1, [2, 0, z, 0], 0, 0)[0]).collect();
+        assert_eq!((found[..3].to_vec(), found[3..].iter().sum::<u32>()), (vec![0, 9, 11], 0), "mip {mip}");
+        assert_eq!((heap.fetch(0, [2, 0, 1, 0], 0, 0)[0], heap.fetch(0, [2, 0, 2, 0], 0, 0)[0]), (11, 0));
+        assert_eq!(heap.size(0, 0), [13 >> mip, 7 >> mip, depth, 1]);
+    }
+    // A mip's own depths, all of them where a shader samples or sees more mips.
+    for (view, right) in [
+        (part(1, 2, 0, 8, false), true),
+        (part(1, 2, 0, 16, false), false),
+        (part(0, 1, 0, 15, false), false),
+        (part(0, 2, 1, 2, true), false),
+        (part(0, 1, 15, 2, true), false),
+        (part(0, 1, 15, 1, true), true),
+    ] {
+        assert_eq!(pack_view(&view).is_ok(), right);
     }
 }
 

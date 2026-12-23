@@ -42,8 +42,9 @@ fn seen(format: Format, plane: u8) -> Option<Format> {
 }
 
 /// Writes a view as the software GPU's view heap holds it. The memory it names
-/// must be reachable at its `address`. A view of a texture with depth names
-/// all its depths.
+/// must be reachable at its `address`. The layers of a texture with depth are
+/// the depths of the view's first mip: all of them, or for writing to one mip
+/// any range, whose first is the shader's z of 0.
 pub fn pack_view(desc: &ViewDesc) -> Result<[u8; VIEW_BYTES], Error> {
     // SAFETY: a `SoftView` is plain numbers without space between them, all
     // valid as zero, and as long as a view.
@@ -84,8 +85,13 @@ fn soft(desc: &ViewDesc) -> Result<SoftView, Error> {
             if *mips == 0 || mip.checked_add(*mips).is_none_or(|end| end > of.mips) {
                 return Err(Error::Invalid("a view of mips the texture lacks"));
             }
-            if *layers == 0 || layer.checked_add(*layers).is_none_or(|end| end > of.layers) {
+            let deep = of.dimension == Dimension::D3;
+            let most = if deep { extent([of.depth; 3], *mip)[2] } else { of.layers };
+            if *layers == 0 || layer.checked_add(*layers).is_none_or(|end| end > most) {
                 return Err(Error::Invalid("a view of layers the texture lacks"));
+            }
+            if deep && *layers != most && !(*write && *mips == 1) {
+                return Err(Error::Invalid("a view of some depths, but not for writing to one mip"));
             }
             if (*dimension == Dimension::D3) != (of.dimension == Dimension::D3)
                 || (*dimension == Dimension::D1) != (of.dimension == Dimension::D1)
@@ -100,7 +106,8 @@ fn soft(desc: &ViewDesc) -> Result<SoftView, Error> {
                 return Err(Error::Invalid("a texture beyond its memory"));
             }
             view.base = texture.memory.address + texture.offset;
-            view.layer = texture.layout.layer;
+            // Depths are found by z, never as layers.
+            view.layer = if deep { 0 } else { texture.layout.layer };
             (view.width, view.height, view.depth) = (of.width, of.height, of.depth);
             view.format = format as u16;
             view.dimension = number(*dimension);
@@ -229,7 +236,9 @@ impl Image {
         let [x, y, z, layer] = at;
         let (at, layer) = match self.view.dimension {
             D1 => ([x, 0, 0], layer),
-            D3 => ([x, y, z], 0),
+            // The size says whether z lies in the mip, here whether in the view.
+            D3 if z >= self.view.layers => return None,
+            D3 => ([x, y, z + self.view.first_layer], 0),
             // Six flat layers for each cube.
             CUBE => ([x, y, 0], layer.checked_mul(6)?.checked_add(z)?),
             _ => ([x, y, 0], layer),

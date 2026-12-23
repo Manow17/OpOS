@@ -199,7 +199,7 @@ impl Case {
             mip: 0,
             mips: texture.desc.mips,
             layer: 0,
-            layers: texture.desc.layers,
+            layers: if self.dimension == 3 { texture.desc.depth } else { texture.desc.layers },
             texture,
             plane: 0,
             swizzle: [0, 1, 2, 3],
