@@ -285,9 +285,7 @@ pub enum Driver {
     Keyboard(hid::Keyboard),
     Pointer(hid::Pointer),
     Gamepad(gamepad::Gamepad),
-    #[allow(dead_code)] // until piece 10 starts them
     Xusb(xusb::Pad),
-    #[allow(dead_code)]
     Gip(gip::Pad),
 }
 

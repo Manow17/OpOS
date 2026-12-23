@@ -15,3 +15,5 @@ opos-gfx = { path = "../desktop/gfx" }
 # test's signed repositories.
 opos-crypto = { path = "../crypto" }
 opos-pkg = { path = "../desktop/pkg" }
+# The USB peer's Xbox controllers.
+opos-xbox = { path = "../input/xbox" }

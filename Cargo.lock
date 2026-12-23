@@ -786,4 +786,5 @@ dependencies = [
  "opos-gfx",
  "opos-pkg",
  "opos-storage",
+ "opos-xbox",
 ]
