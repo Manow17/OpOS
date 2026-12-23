@@ -1363,6 +1363,8 @@ fn clock_calibration() -> TestResult {
 }
 
 fn idle_cpus_stay_asleep() -> TestResult {
+    // When few tests came before, USB is still busy with its devices.
+    check!(crate::drivers::usb::wait_idle(20_000), "USB is still busy after 20 s");
     let results = shell::measure_idle(200);
     check!(results.len() == percpu::online_count());
     let mut min = 100.0f64;
