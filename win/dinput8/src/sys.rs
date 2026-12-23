@@ -30,7 +30,6 @@ unsafe extern "system" {
     pub fn SetCursorPos(x: i32, y: i32) -> i32;
     pub fn GetWindowRect(window: usize, rect: *mut [i32; 4]) -> i32;
     pub fn RegisterClassExW(class: *const WindowClass) -> u16;
-    pub fn UnregisterClassW(name: *const u16, module: usize) -> i32;
     pub fn CreateWindowExW(
         ex_style: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, width: i32, height: i32, parent: usize, menu: usize,
         module: usize, param: usize,

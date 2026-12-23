@@ -228,8 +228,10 @@ const WM_END: u32 = 0x0401;
 /// see `on_thread`.
 fn refresh() -> Result<(), i32> {
     if on_thread() {
+        let worker = WORKER.lock();
+        let message = if worker.devices.is_empty() { WM_END } else { WM_REFRESH };
         // SAFETY: a message to our own window, taken once this one is done.
-        unsafe { sys::PostMessageW(WORKER.lock().window, WM_REFRESH, 0, 0) };
+        unsafe { sys::PostMessageW(worker.window, message, 0, 0) };
         return Ok(());
     }
     let _one = CHANGING.lock();
@@ -279,10 +281,12 @@ unsafe extern "system" fn run(ready: usize) -> u32 {
     // SAFETY: a class and a message-only window of our own; the message
     // loop of its thread.
     unsafe {
-        THREAD.store(sys::GetCurrentThreadId(), Ordering::Relaxed);
+        let me = sys::GetCurrentThreadId();
+        THREAD.store(me, Ordering::Relaxed);
         let module = sys::module();
         let class = WindowClass { size: size_of::<WindowClass>() as u32, procedure: procedure as *const () as usize, module, name: CLASS.as_ptr() as usize, ..WindowClass::default() };
-        // (It is there already when the thread starts a second time.)
+        // (It stays: the next thread may start while this one still ends, and
+        // finds it there already.)
         sys::RegisterClassExW(&class);
         let window = sys::CreateWindowExW(0, CLASS.as_ptr(), CLASS.as_ptr(), 0, 0, 0, 0, 0, sys::HWND_MESSAGE, 0, module, 0);
         WORKER.lock().window = window;
@@ -294,8 +298,8 @@ unsafe extern "system" fn run(ready: usize) -> u32 {
         while window != 0 && sys::GetMessageW(&mut message, 0, 0, 0) > 0 {
             sys::DispatchMessageW(&message);
         }
-        THREAD.store(0, Ordering::Relaxed);
-        sys::UnregisterClassW(CLASS.as_ptr(), module);
+        // (Unless the next one runs already.)
+        let _ = THREAD.compare_exchange(me, 0, Ordering::Relaxed, Ordering::Relaxed);
     }
     sys::end_thread()
 }
@@ -316,8 +320,15 @@ unsafe extern "system" fn procedure(window: usize, message: u32, wparam: usize, 
             WM_END => {
                 // Something may have been acquired since it was sent.
                 register(window);
-                if WORKER.lock().devices.is_empty() {
-                    WORKER.lock().window = 0;
+                let over = {
+                    let mut worker = WORKER.lock();
+                    let over = worker.devices.is_empty();
+                    if over {
+                        worker.window = 0;
+                    }
+                    over
+                };
+                if over {
                     sys::DestroyWindow(window);
                 }
                 0
