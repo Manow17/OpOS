@@ -9,7 +9,6 @@
 // opos only: Windows has no controller to inject
 // libs: hid user32
 #include "helpers/padplay.h"
-#include "helpers/rawlate.h"
 #include <hidsdi.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -370,8 +369,6 @@ int main(void)
     PHIDP_PREPARSED_DATA pp;
     UINT slot, size = 0;
 
-    if (!raw_ready())
-        return 0;
     memset(&c, 0, sizeof c);
     c.lpfnWndProc = procedure;
     c.hInstance = GetModuleHandleA(NULL);

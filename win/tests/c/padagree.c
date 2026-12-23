@@ -6,7 +6,6 @@
 // libs: dinput8 hid user32
 #include "helpers/dinp.h"
 #include "helpers/padplay.h"
-#include "helpers/rawlate.h"
 #include <hidsdi.h>
 #include <stdlib.h>
 
@@ -223,7 +222,7 @@ static int moves(PADSTATE *p)
 int main(void)
 {
     static PADSTATE list[40];
-    int n = moves(list), raw, x;
+    int n = moves(list);
     UINT slot = pad_open() ? pad_attach() : PAD_NONE;
     if (slot == PAD_NONE) {
         fputs("no controller could be attached", stderr);
@@ -231,22 +230,15 @@ int main(void)
     }
     CHECK(direct_open(), "DirectInput has no controller");
     raw_seen = expected(&list[0]); /* at rest: no report comes for it */
-    raw = raw_ready();
-    if (raw)
-        CHECK(raw_open(), "raw input has no controller");
-    x = xinput_open();
-    /* (Until piece 11 is in; then this is a failure.) */
-    if (!x)
-        puts("OPOS-WAITS: XInput (Phase 7 piece 11)");
+    CHECK(raw_open(), "raw input has no controller");
+    CHECK(xinput_open(), "XInput has no controller");
     for (int i = 0; i < n && bad < 5; i++) {
         SEEN want = expected(&list[i]);
         CHECK(pad_move(slot, &list[i]), "step %d: the controller does not move", i);
         if (stick)
             direct_read(i, &want);
-        if (raw)
-            raw_read(i, &want);
-        if (x)
-            xinput_read(i, &list[i]);
+        raw_read(i, &want);
+        xinput_read(i, &list[i]);
     }
     printf("%d moves, %d reports, %d wrong\n", n, raw_count, bad);
     if (stick) {

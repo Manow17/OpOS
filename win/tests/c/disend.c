@@ -274,7 +274,7 @@ int main(void)
         exclusive();
         moves();
     } else {
-        puts("OPOS-WAITS: raw input");
+        puts("no input arrives");
     }
     IDirectInputDevice8_Release(kept[0]);
     IDirectInputDevice8_Release(kept[1]);

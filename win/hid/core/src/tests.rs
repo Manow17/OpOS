@@ -13,6 +13,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use opos_hid::{Collection, Descriptor, Field, Kind};
 use opos_winabi::pads::PadState;
+use opos_winabi::plain::Plain;
 
 const VARIABLE: u16 = 2;
 const RELATIVE: u16 = 4;
@@ -417,7 +418,7 @@ fn several_report_ids() {
 // ---------------------------------------------------------- OpOS's pad ----
 
 fn at_rest() -> PadState {
-    PadState { time: 0, packet: 0, buttons: 0, left_trigger: 0, right_trigger: 0, left_x: 0, left_y: 0, right_x: 0, right_y: 0 }
+    PadState::zeroed()
 }
 
 /// The report as a program has it: with the byte for the ID.

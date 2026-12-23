@@ -36,11 +36,9 @@ const DIDC_FFATTACK: u32 = 0x200;
 const DIDC_FFFADE: u32 = 0x400;
 const DIDC_STARTDELAY: u32 = 0x8000;
 
-/// How long the thread waits at most before it looks again (ms), and for a
-/// HID device, whose packet number does not move for what XInput has no
-/// place for (an eleventh button, a third stick).
+/// How long the thread waits at most before it sees that its turn is over
+/// (ms).
 const WAIT: u32 = 100;
-const WAIT_HID: u32 = 8;
 
 /// The controllers there are now, by their slots.
 pub fn enumerate() -> Vec<Arc<dyn Source>> {
@@ -55,8 +53,9 @@ struct Controller(Arc<Slot>);
 struct Slot {
     slot: u32,
     about: pads::Pad,
-    /// It has a report descriptor of its own.
-    hid: bool,
+    /// The IDs of its input reports, 0 for reports without one; empty for a
+    /// controller without a report descriptor.
+    ids: Vec<u8>,
     instance: Instance,
     pad: Pad,
     session: Lock<Session>,
@@ -67,8 +66,8 @@ struct Session {
     instance: u32,
     /// The table's serial when it was last seen there.
     serial: u32,
-    /// The state's packet number that `values` are of.
-    packet: u32,
+    /// How many reports had come when `values` were read.
+    reports: u32,
     values: Vec<i32>,
     /// The device that the thread feeds.
     watched: Option<Weak<Shared>>,
@@ -80,11 +79,15 @@ struct Session {
 impl Controller {
     /// None: no joystick or gamepad (or gone already).
     fn open(slot: u32, about: &pads::Pad, serial: u32) -> Option<Controller> {
-        let hid = about.descriptor != 0;
-        let descriptor = if hid {
+        let mut ids = Vec::new();
+        let descriptor = if about.descriptor != 0 {
             let mut bytes = vec![0; about.descriptor as usize];
             let n = opos_pads::report(slot, 1, &mut bytes).ok()?;
-            opos_hid::parse(&bytes[..n]).ok()?
+            let descriptor = opos_hid::parse(&bytes[..n]).ok()?;
+            ids.extend(descriptor.fields.iter().filter(|f| f.kind == opos_hid::Kind::Input).map(|f| f.id));
+            ids.sort_unstable();
+            ids.dedup();
+            descriptor
         } else {
             opos_hidp::pad::descriptor()
         };
@@ -103,8 +106,8 @@ impl Controller {
             usage_page: 1,
             usage: pad.usage,
         };
-        let session = Session { instance: about.instance, serial, packet: 0, values: pad.rest(), watched: None, turn: 0 };
-        Some(Controller(Arc::new(Slot { slot, about: *about, hid, instance, pad, session: Lock::new(session) })))
+        let session = Session { instance: about.instance, serial, reports: 0, values: pad.rest(), watched: None, turn: 0 };
+        Some(Controller(Arc::new(Slot { slot, about: *about, ids, instance, pad, session: Lock::new(session) })))
     }
 }
 
@@ -125,20 +128,23 @@ impl Slot {
         there
     }
 
-    /// Takes in the last report: the tick count (ms) it dates from.
+    /// Takes in the last report, of each ID: the tick count (ms) the newest
+    /// dates from.
     fn sample(&self, session: &mut Session) -> Result<u32, i32> {
         if !self.there(session) {
             return Err(DIERR_INPUTLOST);
         }
         let state: PadState = opos_pads::state(self.slot).map_err(|_| DIERR_INPUTLOST)?;
-        if self.hid {
-            let mut report = vec![0; self.about.report as usize];
-            let n = opos_pads::report(self.slot, 0, &mut report).map_err(|_| DIERR_INPUTLOST)?;
-            self.pad.read(&report[..n], &mut session.values);
-        } else {
+        if self.ids.is_empty() {
             self.pad.read(&opos_hidp::pad::report(&state), &mut session.values);
         }
-        session.packet = state.packet;
+        let mut report = vec![0; self.about.report as usize];
+        for &id in &self.ids {
+            let what = if id == 0 { 0 } else { pads::WITH_ID | u32::from(id) };
+            let n = opos_pads::report(self.slot, what, &mut report).map_err(|_| DIERR_INPUTLOST)?;
+            self.pad.read(&report[..n], &mut session.values);
+        }
+        session.reports = state.reports;
         // Both count from the same moment.
         Ok((state.time / 10_000) as u32)
     }
@@ -147,7 +153,7 @@ impl Slot {
     /// over or the controller is gone.
     fn watch(&self, device: &Arc<Shared>, turn: u32) {
         loop {
-            let (serial, packet) = {
+            let (serial, reports) = {
                 let mut session = self.session.lock();
                 if session.turn != turn {
                     return;
@@ -158,10 +164,10 @@ impl Slot {
                     Ok(time) => device.feed(time, &session.values),
                     Err(_) => break,
                 }
-                (session.serial, session.packet)
+                (session.serial, session.reports)
             };
             // Whatever ends the wait, the next look finds out.
-            let _ = opos_pads::wait(serial, self.slot, packet, if self.hid { WAIT_HID } else { WAIT });
+            let _ = opos_pads::wait(serial, self.slot, reports, WAIT);
         }
         device.lost();
     }

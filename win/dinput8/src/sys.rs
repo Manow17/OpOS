@@ -2,8 +2,6 @@
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn GetModuleHandleW(name: *const u16) -> usize;
-    fn GetProcAddress(module: usize, name: *const u8) -> usize;
     pub fn GetModuleHandleExW(flags: u32, address: usize, module: *mut usize) -> i32;
     pub fn FreeLibraryAndExitThread(module: usize, code: u32) -> !;
     pub fn CreateThread(security: usize, stack: usize, start: unsafe extern "system" fn(usize) -> u32, param: usize, flags: u32, id: *mut u32) -> usize;
@@ -47,36 +45,8 @@ unsafe extern "system" {
     pub fn GetMessageTime() -> i32;
     pub fn GetAsyncKeyState(key: i32) -> i16;
     pub fn MapVirtualKeyW(code: u32, map: u32) -> u32;
-}
-
-/// A function of user32's that may not be there: raw input comes with Phase
-/// 7 piece 13, and until then no key and no motion arrives. (Then these two
-/// become imports as the others are.)
-fn user32(name: &core::ffi::CStr) -> Option<usize> {
-    const USER32: [u16; 11] = wide("user32.dll");
-    // SAFETY: user32 is loaded, as this DLL imports from it.
-    let address = unsafe { GetProcAddress(GetModuleHandleW(USER32.as_ptr()), name.as_ptr().cast()) };
-    (address != 0).then_some(address)
-}
-
-/// # Safety
-/// `devices` points at `count` structures.
-#[allow(non_snake_case)]
-pub unsafe fn RegisterRawInputDevices(devices: *const RawDevice, count: u32, size: u32) -> i32 {
-    type Register = unsafe extern "system" fn(*const RawDevice, u32, u32) -> i32;
-    let Some(f) = user32(c"RegisterRawInputDevices") else { return 0 };
-    // SAFETY: that function's type, and the caller's contract.
-    unsafe { core::mem::transmute::<usize, Register>(f)(devices, count, size) }
-}
-
-/// # Safety
-/// `data` has room for `size` bytes.
-#[allow(non_snake_case)]
-pub unsafe fn GetRawInputData(input: isize, command: u32, data: *mut RawInput, size: *mut u32, header: u32) -> u32 {
-    type Get = unsafe extern "system" fn(isize, u32, *mut RawInput, *mut u32, u32) -> u32;
-    let Some(f) = user32(c"GetRawInputData") else { return u32::MAX };
-    // SAFETY: that function's type, and the caller's contract.
-    unsafe { core::mem::transmute::<usize, Get>(f)(input, command, data, size, header) }
+    pub fn RegisterRawInputDevices(devices: *const RawDevice, count: u32, size: u32) -> i32;
+    pub fn GetRawInputData(input: isize, command: u32, data: *mut RawInput, size: *mut u32, header: u32) -> u32;
 }
 
 pub const GA_ROOT: u32 = 2;

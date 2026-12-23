@@ -74,12 +74,12 @@ struct inject {
     DWORD slot, what;
     struct {
         ULONGLONG time;
-        DWORD packet;
+        DWORD reports, instance, packet;
         XINPUT_GAMEPAD pad; /* the same fields in the same order */
     } state;
 };
 typedef char pads_size[sizeof(struct pads) == 1288 ? 1 : -1];
-typedef char inject_size[sizeof(struct inject) == 32 ? 1 : -1];
+typedef char inject_size[sizeof(struct inject) == 40 ? 1 : -1];
 
 /* ntdll's types, under names no header has. */
 struct ustr {

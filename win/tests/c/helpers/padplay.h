@@ -8,7 +8,7 @@
 
 typedef struct {
     ULONGLONG time;
-    UINT packet;
+    UINT reports, instance, packet; /* the kernel fills these in */
     WORD buttons; /* XINPUT_GAMEPAD_* */
     BYTE left_trigger, right_trigger;
     SHORT left_x, left_y, right_x, right_y;

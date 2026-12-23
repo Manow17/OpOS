@@ -82,11 +82,6 @@ const RAWHID: usize = 8;
 /// How many reports stay readable.
 const KEPT: usize = 1024;
 
-/// The longest wait for a HID device's next report (ms): its packet number
-/// does not move for what XInput has no place for, such as an eleventh
-/// button, so its report is looked at this often.
-const LOOK: u32 = 8;
-
 // ------------------------------------------------------- controllers ----
 
 /// A controller as raw input shows it.
@@ -122,10 +117,9 @@ impl Pad {
     }
 
     /// Waits until controllers have come or gone since `now`, or this one
-    /// has something new.
+    /// has sent a report.
     fn wait(&self, now: &PadsNow) -> Result<PadsNow, i32> {
-        let limit = if self.about.kind == pads::HID { LOOK } else { u32::MAX };
-        opos_pads::wait(now.serial, self.slot, now.packet, limit)
+        opos_pads::wait(now.serial, self.slot, now.reports, u32::MAX)
     }
 
     /// What [`wait`](Pad::wait) is to begin with.
