@@ -34,6 +34,10 @@
 //!   for the same window. Taking an input message updates the thread's
 //!   key state (GetKeyState); every message's point is where the cursor
 //!   was when it was posted (GetMessagePos).
+//! * WM_INPUT waits in the input queue too, in order with the messages of
+//!   the same events. GetRawInputData can read its RAWINPUT once it was
+//!   taken and until the thread takes another message, as on Windows
+//!   (measured by win/tests/c/rawinput.c).
 
 use crate::ntstatus::*;
 use crate::proc::dispatcher::{self, DCell, Guard, Header, Waitable};
@@ -42,6 +46,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use opos_winabi::rawinput::{RAW_MAX, WM_INPUT, WM_INPUT_DEVICE_CHANGE};
 use opos_winabi::user as abi;
 
 pub const WM_QUIT: u32 = 0x0012;
@@ -55,7 +60,12 @@ const WM_MOUSEHOVER: u32 = 0x02A1;
 const QS_REPLY: u32 = 0x8000_0000;
 /// Internal wake bit: an activation event waits ([`post_event`]).
 const QS_EVENT: u32 = 0x4000_0000;
-const QS_INPUT: u32 = abi::QS_KEY | abi::QS_MOUSEMOVE | abi::QS_MOUSEBUTTON;
+const QS_INPUT: u32 = abi::QS_KEY | abi::QS_MOUSEMOVE | abi::QS_MOUSEBUTTON | abi::QS_RAWINPUT;
+/// [`Input::flags`] of a WM_INPUT or WM_INPUT_DEVICE_CHANGE (kept from user mode, which gets it as a
+/// posted message).
+const INPUT_RAW: u32 = 0x100;
+/// Most bytes one GetRawInputBuffer hands over.
+const RAW_BATCH: usize = 64 << 10;
 /// What GetMessage and PeekMessage look at.
 const QS_ANY: u32 = abi::QS_POSTMESSAGE | abi::QS_ALLPOSTMESSAGE | abi::QS_TIMER | abi::QS_SENDMESSAGE | abi::QS_PAINT | QS_INPUT | QS_EVENT;
 /// Most messages a queue holds (Windows's default USERPostMessageLimit).
@@ -114,10 +124,40 @@ pub struct Input {
     pub leave_nc: bool,
 }
 
+impl Input {
+    /// Raw input's message `msg` (it changes no state).
+    fn raw(hwnd: u32, msg: u32, wparam: u64, lparam: u64, (x, y): (i32, i32), time: u32) -> Self {
+        Self { hwnd, msg, wparam, lparam, x, y, time, flags: INPUT_RAW, coalesce: false, vk: 0, leave: 0, leave_nc: false }
+    }
+
+    /// The name of its RAWINPUT, if this is a WM_INPUT.
+    fn raw_handle(&self) -> Option<u64> {
+        (self.flags & INPUT_RAW != 0 && self.msg == WM_INPUT).then_some(self.lparam)
+    }
+}
+
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_NCMOUSELEAVE: u32 = 0x02A2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+/// The RAWINPUT of a WM_INPUT, named by its lParam.
+struct Raw {
+    handle: u64,
+    bytes: super::rawinput::Bytes,
+}
+
+impl Raw {
+    /// Its size, as its header says.
+    fn size(&self) -> usize {
+        u32::from_le_bytes([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]]) as usize
+    }
+}
+
+/// The next WM_INPUT's lParam.
+static NEXT_RAW: AtomicU64 = AtomicU64::new(0x1_0001);
 
 /// Something another thread did that the queue's thread must act on the
 /// next time it looks at its queue: `abi::EV_*`, a window and the other
@@ -271,6 +311,12 @@ struct State {
     /// The thread's windows that need WM_PAINT ([`paint_need`]).
     paints: u32,
     input: VecDeque<Input>,
+    /// How many of `input` there are of each kind ([`INPUT_KINDS`]).
+    kinds: [usize; INPUT_KINDS.len()],
+    /// The RAWINPUTs of the WM_INPUTs in `input`, in their order, and that
+    /// of the last message taken, if it was one.
+    raw: VecDeque<Raw>,
+    raw_now: Option<Raw>,
     /// The thread's key state (GetKeyState): bit 0x80 down, bit 1
     /// toggled.
     keys: [u8; 256],
@@ -348,6 +394,9 @@ fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
             answered: false,
             paints: 0,
             input: VecDeque::new(),
+            kinds: [0; INPUT_KINDS.len()],
+            raw: VecDeque::new(),
+            raw_now: None,
             keys: [0; 256],
             last_pt: (0, 0),
             last_input: None,
@@ -386,8 +435,10 @@ impl State {
         if self.timers.iter().any(|x| x.due <= t) || self.hover.is_some_and(|h| h.due <= t) {
             b |= abi::QS_TIMER;
         }
-        for i in &self.input {
-            b |= input_kind(i);
+        for (n, kind) in self.kinds.iter().zip(INPUT_KINDS) {
+            if *n > 0 {
+                b |= kind;
+            }
         }
         if self.answered {
             b |= QS_REPLY;
@@ -428,6 +479,42 @@ impl State {
     fn arrived(&mut self, bits: u32) {
         self.new_wait |= bits;
         self.new_status |= bits;
+    }
+
+    /// Queues input message `i`; false if the queue is full.
+    fn push_input(&mut self, i: Input) -> bool {
+        if self.input.len() >= POST_LIMIT || self.input.try_reserve(1).is_err() {
+            return false;
+        }
+        self.kinds[kind_index(&i)] += 1;
+        self.input.push_back(i);
+        self.arrived(input_kind(&i));
+        true
+    }
+
+    /// Counts the kinds again after `input` lost some.
+    fn recount(&mut self) {
+        self.kinds = [0; INPUT_KINDS.len()];
+        for i in &self.input {
+            self.kinds[kind_index(i)] += 1;
+        }
+    }
+
+    /// The thread took a message: `raw` is the handle of a WM_INPUT, whose
+    /// data it may read now; what it could read before is gone.
+    fn took(&mut self, time: u32, raw: Option<u64>) {
+        self.last_time = time;
+        self.raw_now = raw.and_then(|h| self.raw.binary_search_by_key(&h, |r| r.handle).ok()).and_then(|i| self.raw.remove(i));
+    }
+
+    /// Drops the data of WM_INPUTs that left the queue without being taken.
+    fn raw_prune(&mut self) {
+        // (Both are in the order of the handles.)
+        let mut waiting = self.input.iter().filter_map(Input::raw_handle).peekable();
+        self.raw.retain(|r| {
+            while waiting.next_if(|&h| h < r.handle).is_some() {}
+            waiting.peek() == Some(&r.handle)
+        });
     }
 }
 
@@ -485,39 +572,144 @@ pub fn post(q: &Arc<Queue>, hwnd: u32, msg: u32, wparam: u64, lparam: u64) -> Re
     Ok(())
 }
 
+/// The QS_* kinds of input messages.
+const INPUT_KINDS: [u32; 4] = [abi::QS_KEY, abi::QS_MOUSEMOVE, abi::QS_MOUSEBUTTON, abi::QS_RAWINPUT];
+
+fn kind_index(i: &Input) -> usize {
+    if i.flags & INPUT_RAW != 0 {
+        3
+    } else if i.flags & abi::INPUT_MOUSE == 0 {
+        0
+    } else if i.msg == super::router::WM_MOUSEMOVE {
+        1
+    } else {
+        2
+    }
+}
+
 /// The QS_* kind of an input message.
 fn input_kind(i: &Input) -> u32 {
-    if i.flags & abi::INPUT_MOUSE == 0 {
-        abi::QS_KEY
-    } else if i.msg == super::router::WM_MOUSEMOVE {
-        abi::QS_MOUSEMOVE
-    } else {
-        abi::QS_MOUSEBUTTON
+    INPUT_KINDS[kind_index(i)]
+}
+
+/// The raw input thread posts a WM_INPUT for window `hwnd` with its
+/// RAWINPUT (`bytes`) and wParam `code` (dropped as [`post_input`] does).
+pub fn post_raw(q: &Arc<Queue>, hwnd: u32, code: u64, bytes: &super::rawinput::Bytes, at: (i32, i32), time: u32) {
+    let handle = NEXT_RAW.fetch_add(2, Ordering::Relaxed);
+    let mut raw = Raw { handle, bytes: *bytes };
+    raw.bytes[16..24].copy_from_slice(&code.to_le_bytes());
+    let mut g = dispatcher::lock();
+    if !q.alive.load(Ordering::Acquire) {
+        return;
     }
+    let st = q.st.get(&mut g);
+    if st.raw.try_reserve(1).is_err() {
+        return;
+    }
+    if st.push_input(Input::raw(hwnd, WM_INPUT, code, handle, at, time)) {
+        st.raw.push_back(raw);
+        // A mouse move at the end stays there: Windows makes its message
+        // only when another one follows, or the thread asks.
+        let n = st.input.len();
+        if n >= 2 && st.input[n - 2].coalesce {
+            st.input.swap(n - 2, n - 1);
+        }
+        update(&mut g, q);
+    }
+}
+
+/// Posts WM_INPUT_DEVICE_CHANGE: raw input device `device` came or went
+/// (`what`: GIDC_*). It waits with the WM_INPUTs, not the posted messages.
+pub fn post_device_change(q: &Arc<Queue>, hwnd: u32, what: u64, device: u32) {
+    let (at, time) = (super::router::position(), ms_now());
+    let mut g = dispatcher::lock();
+    if !q.alive.load(Ordering::Acquire) {
+        return;
+    }
+    if q.st.get(&mut g).push_input(Input::raw(hwnd, WM_INPUT_DEVICE_CHANGE, what, u64::from(device), at, time)) {
+        update(&mut g, q);
+    }
+}
+
+/// GetRawInputData: the RAWINPUT with this handle and its size, if it is
+/// that of the last message the caller took.
+pub fn raw_data(me: &Arc<Queue>, handle: u64) -> Option<(super::rawinput::Bytes, usize)> {
+    let mut g = dispatcher::lock();
+    let r = me.st.get(&mut g).raw_now.as_ref().filter(|r| r.handle == handle)?;
+    Some((r.bytes, r.size().min(RAW_MAX)))
+}
+
+/// GetRawInputBuffer(NULL): the size of the first RAWINPUT waiting (0:
+/// none).
+pub fn raw_first(me: &Arc<Queue>) -> usize {
+    let mut g = dispatcher::lock();
+    me.st.get(&mut g).raw.front().map_or(0, Raw::size)
+}
+
+/// GetRawInputBuffer: takes the RAWINPUTs waiting, as many as fit in
+/// `room` bytes, one after the other, and their WM_INPUTs; how many.
+pub fn raw_take(me: &Arc<Queue>, room: usize) -> Result<(Vec<u8>, usize), NtStatus> {
+    let room = room.min(RAW_BATCH);
+    let mut out = Vec::new();
+    out.try_reserve_exact(room).map_err(|_| NO_MEMORY)?;
+    let mut g = dispatcher::lock();
+    let st = me.st.get(&mut g);
+    let (mut count, mut last) = (0, 0);
+    while let Some(r) = st.raw.pop_front_if(|r| out.len() + r.size() <= room) {
+        out.extend_from_slice(&r.bytes[..r.size()]);
+        (count, last) = (count + 1, r.handle);
+    }
+    if count > 0 {
+        st.input.retain(|i| i.raw_handle().is_none_or(|h| h > last));
+        st.recount();
+    }
+    Ok((out, count))
 }
 
 /// The raw input thread posts input message `i` to `q` (dropped if the
 /// queue is full or its thread is gone). As on Windows (measured by
-/// win/tests/c/insend.c), a mouse move replaces one for the same window at
-/// the end of the input queue, and a key going down again (a repeat)
-/// while its WM_KEYDOWN or WM_SYSKEYDOWN is still at the end adds one to
-/// that message's repeat count instead of queueing another.
+/// win/tests/c/insend.c and rawinput.c), if
+/// they agree on the window:
+/// * a mouse move takes the place of one at the end of the input queue, or
+///   before WM_INPUTs there (it comes after them);
+/// * a key going down again (a repeat) while its WM_KEYDOWN or
+///   WM_SYSKEYDOWN is at the very end adds one to that message's repeat
+///   count instead of queueing another;
+/// * a wheel turning on adds to its message, also before WM_INPUTs and
+///   mouse moves, which takes the new time and point but stays in place.
 pub fn post_input(q: &Arc<Queue>, i: Input) {
     let mut g = dispatcher::lock();
     if !q.alive.load(Ordering::Acquire) {
         return;
     }
     let st = q.st.get(&mut g);
-    if let Some(last) = st.input.back_mut() {
+    let wheel = matches!(i.msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) && i.flags & abi::INPUT_MOUSE != 0;
+    let passed = |x: &Input| x.flags & INPUT_RAW != 0 || (wheel && x.msg == super::router::WM_MOUSEMOVE);
+    if let Some(at) = st.input.iter().rposition(|x| !passed(x)) {
+        let at_end = at + 1 == st.input.len();
+        let last = &mut st.input[at];
+        if wheel && last.msg == i.msg && last.hwnd == i.hwnd && last.flags == i.flags && last.wparam as u16 == i.wparam as u16 {
+            let turn = |w: u64| (w >> 16) as i16;
+            if let Some(sum) = turn(last.wparam).checked_add(turn(i.wparam)) {
+                last.wparam = (last.wparam & 0xFFFF) | (u64::from(sum as u16) << 16);
+                (last.x, last.y, last.time) = (i.x, i.y, i.time);
+                st.arrived(abi::QS_MOUSEBUTTON);
+                update(&mut g, q);
+                return;
+            }
+        }
         if i.coalesce && last.coalesce && last.msg == i.msg && last.hwnd == i.hwnd && last.flags == i.flags {
             let leave = if i.leave != 0 { (i.leave, i.leave_nc) } else { (last.leave, last.leave_nc) };
-            *last = i;
-            (last.leave, last.leave_nc) = leave;
+            let mut i = i;
+            (i.leave, i.leave_nc) = leave;
+            st.input.remove(at);
+            st.input.push_back(i);
             st.arrived(abi::QS_MOUSEMOVE);
             update(&mut g, q);
             return;
         }
-        let repeat = matches!(i.msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+        let repeat = at_end
+            && matches!(i.msg, WM_KEYDOWN | WM_SYSKEYDOWN)
             && last.msg == i.msg
             && last.hwnd == i.hwnd
             && last.wparam == i.wparam
@@ -531,12 +723,9 @@ pub fn post_input(q: &Arc<Queue>, i: Input) {
             return;
         }
     }
-    if st.input.len() >= POST_LIMIT || st.input.try_reserve(1).is_err() {
-        return;
+    if st.push_input(i) {
+        update(&mut g, q);
     }
-    st.input.push_back(i);
-    st.arrived(input_kind(&i));
-    update(&mut g, q);
 }
 
 /// Queues activation event `e` for `q`'s thread.
@@ -655,12 +844,14 @@ pub fn forget_window(q: &Arc<Queue>, hwnd: u32) {
                 leave = Some((l, nc));
             }
         }
-        let keep = m.hwnd != hwnd || m.flags & abi::INPUT_MOUSE == 0;
+        let keep = m.hwnd != hwnd || m.flags & (abi::INPUT_MOUSE | INPUT_RAW) == 0;
         if !keep && m.leave != 0 {
             leave = Some((m.leave, m.leave_nc));
         }
         keep
     });
+    st.recount();
+    st.raw_prune();
     if let Some((l, nc)) = leave {
         if st.posted.len() < POST_LIMIT && st.posted.try_reserve(1).is_ok() {
             let msg = if nc { WM_NCMOUSELEAVE } else { WM_MOUSELEAVE };
@@ -784,7 +975,9 @@ impl Filter {
     /// checked for the forms user32 may turn it into (non-client, double
     /// click).
     fn input_ok(&self, i: &Input) -> bool {
-        if !self.hwnd_ok(i.hwnd) || !self.kind(input_kind(i)) {
+        // (Any kind of input asked for finds WM_INPUT.)
+        let kind = if i.flags & INPUT_RAW != 0 { QS_INPUT } else { input_kind(i) };
+        if !self.hwnd_ok(i.hwnd) || !self.kind(kind) {
             return false;
         }
         if i.flags & abi::INPUT_MOUSE == 0 || self.msg_ok(i.msg) {
@@ -870,7 +1063,7 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
             if let Some(i) = st.posted.iter().position(|m| f.hwnd_ok(m.hwnd) && f.msg_ok(m.msg) && (!hot_only || m.msg == abi::WM_HOTKEY)) {
                 let m = if remove { st.posted.remove(i).unwrap() } else { st.posted[i] };
                 if remove {
-                    st.last_time = m.time;
+                    st.took(m.time, None);
                     st.last_pt = m.pt;
                     if m.msg == abi::WM_HOTKEY {
                         st.hot -= 1;
@@ -882,7 +1075,8 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
         if let Some(i) = st.input.iter().position(|m| f.input_ok(m)) {
             let m = if remove { st.input.remove(i).unwrap() } else { st.input[i] };
             if remove {
-                st.last_time = m.time;
+                st.kinds[kind_index(&m)] -= 1;
+                st.took(m.time, m.raw_handle());
                 st.last_pt = (m.x, m.y);
                 if m.vk != 0 {
                     let down = matches!(m.msg, 0x0100 | 0x0104 | 0x0201 | 0x0204 | 0x0207 | 0x020B);
@@ -898,6 +1092,10 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                 }
             }
             let msg = abi::Message { hwnd: u64::from(m.hwnd), message: m.msg, time: m.time, wparam: m.wparam, lparam: m.lparam, pt_x: m.x, pt_y: m.y };
+            if m.flags & INPUT_RAW != 0 {
+                // Complete as it is: user32 has nothing to do for it.
+                return Ok(Got::Posted(msg));
+            }
             return Ok(Got::Input(msg, m.flags | if remove { abi::INPUT_REMOVED } else { 0 }));
         }
         if f.kind(abi::QS_POSTMESSAGE) {
@@ -908,7 +1106,7 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                     }
                     let time = ms_now();
                     if remove {
-                        st.last_time = time;
+                        st.took(time, None);
                     }
                     return Ok(Got::Posted(abi::Message { hwnd: 0, message: WM_QUIT, time, wparam: code as u32 as u64, lparam: 0, pt_x: 0, pt_y: 0 }));
                 }
@@ -924,7 +1122,7 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                 if remove {
                     x.due = t + x.period;
                     x.announced = false;
-                    st.last_time = m.time;
+                    st.took(m.time, None);
                 }
                 return Ok(Got::Posted(m));
             }
@@ -935,7 +1133,7 @@ pub fn peek(q: &Arc<Queue>, f: &Filter, remove: bool, wait_for: bool, wait_only:
                 let m = abi::Message { hwnd: u64::from(h.hwnd), message: msg, time: ms_now(), wparam, lparam, pt_x: x, pt_y: y };
                 if remove {
                     st.hover = None;
-                    st.last_time = m.time;
+                    st.took(m.time, None);
                     st.last_pt = (x, y);
                 }
                 return Ok(Got::Posted(m));
@@ -1219,6 +1417,9 @@ pub fn thread_ending(q: &Arc<Queue>) {
     st.callbacks.clear();
     st.timers.clear();
     st.input.clear();
+    st.recount();
+    st.raw.clear();
+    st.raw_now = None;
     st.hover = None;
     st.events.clear();
     st.quit = None;

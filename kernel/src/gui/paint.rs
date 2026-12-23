@@ -107,12 +107,17 @@ pub fn unmap_retired() {
 }
 
 /// Per-thread activation state.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ThreadUi {
     pub active: u32,
     pub focus: u32,
     /// The window that captured the mouse (SetCapture).
     pub capture: u32,
+    /// The cursor shown over the thread's windows (SetCursor: 0 for none;
+    /// None until it chose one) and ShowCursor's count, which
+    /// hides it below 0.
+    pub cursor: Option<u32>,
+    pub show: i32,
 }
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -428,7 +433,7 @@ impl Wm {
     pub fn set_thread_ui(&mut self, tid: u64, f: impl FnOnce(&mut ThreadUi)) {
         let mut t = self.thread_ui(tid);
         f(&mut t);
-        if t.active == 0 && t.focus == 0 && t.capture == 0 {
+        if t == ThreadUi::default() {
             self.threads.remove(&tid);
         } else {
             self.threads.insert(tid, t);
@@ -469,6 +474,9 @@ impl Wm {
         if n > room {
             return Err(n);
         }
+        // A window that came or went under a still cursor changes whose
+        // cursor it is.
+        super::router::cursor_owner(self);
         let fg = self.foreground;
         let mut out = Vec::new();
         for h in list {

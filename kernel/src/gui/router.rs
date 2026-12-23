@@ -16,8 +16,8 @@
 //!   (Windows's default speed without "enhance pointer precision"; there
 //!   is no acceleration curve), absolute positions (0-65535) scale to the
 //!   screen as Windows scales them (`v * size >> 16`), and the hot spot
-//!   stays on the screen. A move, each button transition and the wheel
-//!   become a mouse message for the window that has captured the mouse,
+//!   stays on the screen, or in the rectangle ClipCursor set. A move, each
+//!   button transition and the wheel become a mouse message for the window that has captured the mouse,
 //!   else for the window under the cursor ([`Wm::window_at`]). The
 //!   receiving thread's user32 hit-tests it (WM_NCHITTEST), activates on a
 //!   click (WM_MOUSEACTIVATE), sets the cursor (WM_SETCURSOR) and turns it
@@ -26,6 +26,13 @@
 //! * **Mouse tracking** (TrackMouseEvent): a window that asked is told
 //!   when the cursor leaves it (WM_MOUSELEAVE, WM_NCMOUSELEAVE) or rests
 //!   on it for the hover time (WM_MOUSEHOVER, from its thread's queue).
+//! * **Raw input** (`super::rawinput`): programs that registered for it
+//!   get each event as the device reported it, whatever becomes of the
+//!   cursor, before the key or mouse message made of it.
+//! * **The cursor's shape** is that of the thread whose window the pointer
+//!   is over (or that captured the mouse): each thread has the shape it
+//!   set last and a show count, so no other program can show a cursor that
+//!   the program under it hid.
 //! * **The compositor** waits for the cursor's serial to move
 //!   (`OpReadCursor`) and draws the cursor where this thread put it; it
 //!   no longer reads the raw queue itself.
@@ -42,6 +49,7 @@
 
 use super::input::{self, Reader};
 use super::queue::{self, Input, Queue};
+use super::rawinput::{self, Legacy};
 use super::wm::{self, WM, Wm};
 use crate::sched::{WaitQueue, WaitResult};
 use crate::sync::SpinLock;
@@ -49,11 +57,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use opos_winabi::gui::{self as gabi, CursorInfo, InputEvent};
+use opos_winabi::rawinput::{CURSOR_SHOWING, USAGE_KEYBOARD, USAGE_MOUSE};
 use opos_winabi::user as abi;
 
 use opos_winabi::kbd::{
     VK_CONTROL, VK_F10, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MBUTTON, VK_MENU, VK_NUMLOCK, VK_PACKET, VK_PAUSE, VK_RBUTTON,
-    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2, generic, numpad, sided, vk_of,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_TAB, VK_XBUTTON1, VK_XBUTTON2, generic, numpad, sided, vk_of,
 };
 
 // Messages.
@@ -149,6 +158,15 @@ pub struct Track {
     pub flags: u32,
 }
 
+/// What ClipCursor asked for.
+#[derive(Clone, Copy)]
+struct Clip {
+    /// On the screen, perhaps empty.
+    rect: wm::Rect,
+    /// The thread that was in front then ([`set_front`]).
+    front: u64,
+}
+
 /// The raw input thread's state.
 pub struct State {
     pub x: i32,
@@ -163,8 +181,16 @@ pub struct State {
     pause: bool,
     /// A Win key is down and no other key went down since it did.
     win_alone: bool,
+    /// The key that fired a hot key as it went down: no program saw it go
+    /// down, so its WM_KEYUP does not say that it was. 0: none.
+    hot_key: u8,
     pub tracking: Vec<Track>,
-    pub shape: u32,
+    /// The shape shown (0: none), and the thread whose it is (0: nobody's,
+    /// the arrow).
+    shape: u32,
+    owner: u64,
+    /// ClipCursor's rectangle, if the cursor may not go everywhere.
+    clip: Option<Clip>,
     info: CursorInfo,
 }
 
@@ -178,8 +204,11 @@ impl State {
             pressed: [0; 4],
             pause: false,
             win_alone: false,
+            hot_key: 0,
             tracking: Vec::new(),
             shape: gabi::CURSOR_ARROW,
+            owner: 0,
+            clip: None,
             info: CursorInfo { serial: 0, x: 0, y: 0, buttons: 0, shape: 0, time: 0, routed: 0, motion_x: 0, motion_y: 0, wheel: 0, events: 0, keys: 0 },
         }
     }
@@ -241,6 +270,10 @@ impl Default for State {
 static CURSOR: SpinLock<CursorInfo> = SpinLock::new(CursorInfo { serial: 0, x: 0, y: 0, buttons: 0, shape: 0, time: 0, routed: 0, motion_x: 0, motion_y: 0, wheel: 0, events: 0, keys: 0 });
 static CURSOR_SERIAL: AtomicU64 = AtomicU64::new(0);
 static CURSOR_WAITERS: WaitQueue = WaitQueue::new();
+/// Raw events routed so far (as a sequence number, [`input::head`]'s), and
+/// who waits for one ([`settle`]).
+static ROUTED: AtomicU64 = AtomicU64::new(0);
+static ROUTED_WAITERS: WaitQueue = WaitQueue::new();
 /// The cursor's position (x in the low 32 bits, y in the high 32), read
 /// without a lock (the point of posted messages).
 static POS: AtomicU64 = AtomicU64::new(0);
@@ -307,6 +340,7 @@ fn publish(s: &mut State, time: u64) {
 /// The thread reads every event pushed from now on.
 pub fn start() {
     let mut reader = Reader::new();
+    ROUTED.store(reader.next, Ordering::Release);
     {
         let mut m = WM.lock();
         let (w, h) = wm::screen();
@@ -322,17 +356,31 @@ pub fn start() {
             for e in &buf[..n] {
                 route(e);
             }
+            ROUTED.store(reader.next, Ordering::Release);
+            ROUTED_WAITERS.wake_all();
         }
     });
 }
 
+/// Waits until what is in the raw input queue now has been routed (0.1 s at
+/// most): SendInput returns with the cursor and the keys as they are after
+/// it.
+pub fn settle() {
+    let head = input::head();
+    let end = crate::arch::cpu::rdtsc() + crate::time::us_to_ticks(100_000);
+    ROUTED_WAITERS.wait_timeout(|| ROUTED.load(Ordering::Acquire) >= head, Some(end), || false);
+}
+
 /// Routes one raw event.
 fn route(e: &InputEvent) {
-    LAST_INPUT.store(queue::ms_now(), Ordering::Relaxed);
+    if e.kind != gabi::INPUT_DEVICE {
+        LAST_INPUT.store(queue::ms_now(), Ordering::Relaxed);
+    }
     let mut m = WM.lock();
     match e.kind {
         gabi::INPUT_KEYBOARD => key(&mut m, e),
         gabi::INPUT_MOUSE => pointer(&mut m, e),
+        gabi::INPUT_DEVICE => rawinput::device_changed(&m, e),
         _ => {}
     }
 }
@@ -358,11 +406,14 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
     } else if e.flags & gabi::KEY_VK != 0 {
         (e.x as u8, 0)
     } else if e.flags & gabi::KEY_E1 != 0 {
-        // E1 1D 45 is Pause: the 45 that follows is its key.
+        // E1 1D 45 is Pause: the 45 that follows is its key (raw input
+        // has the key with the first half).
         s.pause = scan == 0x1D;
+        raw_key(m, e, if scan == 0x1D { VK_PAUSE } else { VK_NONE }, false);
         return;
     } else if s.pause && scan == 0x45 {
         s.pause = false;
+        raw_key(m, e, VK_NONE, false);
         (VK_PAUSE, 0)
     } else {
         let v = vk_of(scan, e0);
@@ -370,8 +421,10 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
         (v, 0)
     };
     if vk == 0 {
+        raw_key(m, e, VK_NONE, false);
         return;
     }
+    let s = &mut m.input;
     let side = if e.flags & gabi::KEY_VK != 0 { vk } else { sided(vk, scan, e0) };
     let was = s.down(side);
     // WM_SYS* while Alt is held without Ctrl (as they were before a key
@@ -384,7 +437,10 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
     MK.store(s.mk(), Ordering::Release);
     let (alt, ctrl) = if up { (alt_before, ctrl_before) } else { (s.down(VK_MENU), s.down(VK_CONTROL)) };
     match if vk == VK_PACKET { Hot::No } else { hot_key(m, vk, up, was) } {
-        Hot::Taken => return,
+        Hot::Taken => {
+            m.input.hot_key = side;
+            return;
+        }
         // The Win key alone fired as it went up: the hot key's thread got
         // the last input (it may take the foreground, as on Windows), and
         // the key-up still goes to the foreground thread.
@@ -392,10 +448,19 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
         // The key goes to the foreground thread: the last input is its.
         Hot::No => m.input_thread = m.fg_thread,
     }
-    let s = &mut m.input;
     let sys = (alt && !ctrl) || vk == VK_F10;
+    // (Pause's was given with the first half of its code; characters are no
+    // key of a device.)
+    if vk != VK_PACKET && (vk != VK_PAUSE || e.flags & gabi::KEY_VK != 0) {
+        raw_key(m, e, vk, sys);
+    }
+    let s = &mut m.input;
     let context = s.down(VK_MENU) && !s.down(VK_CONTROL);
-    let lparam = key_lparam(scan, e0, context, was || up, up);
+    let seen = s.hot_key != side;
+    if !seen {
+        s.hot_key = 0;
+    }
+    let lparam = key_lparam(scan, e0, context, (was || up) && seen, up);
     let (x, y) = (s.x, s.y);
     // The foreground thread's focus window, else its active window (as
     // WM_SYS* messages).
@@ -406,16 +471,35 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
     let ui = m.thread_ui(tid);
     let (hwnd, sys) = if ui.focus != 0 { (ui.focus, sys) } else { (ui.active, true) };
     let Some(w) = m.get(u64::from(hwnd)) else { return };
+    if !rawinput::legacy(m, hwnd, Legacy::Key) {
+        return;
+    }
     let q = w.queue.clone();
-    let msg = match (sys, up) {
+    let msg = key_message(sys, up);
+    let wparam = u64::from(generic(vk)) | (u64::from(ch) << 16);
+    let vk_state = if vk == VK_PACKET { 0 } else { side };
+    queue::post_input(&q, Input { hwnd, msg, wparam, lparam, x, y, time: time_of(e.time), flags: 0, coalesce: false, vk: vk_state, leave: 0, leave_nc: false });
+}
+
+fn key_message(sys: bool, up: bool) -> u32 {
+    match (sys, up) {
         (false, false) => WM_KEYDOWN,
         (false, true) => WM_KEYUP,
         (true, false) => WM_SYSKEYDOWN,
         (true, true) => WM_SYSKEYUP,
-    };
-    let wparam = u64::from(generic(vk)) | (u64::from(ch) << 16);
-    let vk_state = if vk == VK_PACKET { 0 } else { side };
-    queue::post_input(&q, Input { hwnd, msg, wparam, lparam, x, y, time: time_of(e.time), flags: 0, coalesce: false, vk: vk_state, leave: 0, leave_nc: false });
+    }
+}
+
+/// The virtual key raw input gives for scan codes that are no key of
+/// their own (the halves of Pause, Print Screen's fake shifts).
+const VK_NONE: u8 = 0xFF;
+
+/// Key event `e`, which is virtual key `vk`, as raw input.
+fn raw_key(m: &Wm, e: &InputEvent, vk: u8, sys: bool) {
+    if rawinput::wanted(m) {
+        let msg = key_message(sys, e.flags & gabi::KEY_BREAK != 0);
+        rawinput::deliver(m, USAGE_KEYBOARD, &rawinput::key_bytes(e, generic(vk), msg), time_of(e.time));
+    }
 }
 
 /// The modifiers held now, as RegisterHotKey's MOD_* bits.
@@ -451,7 +535,14 @@ enum Hot {
 /// one that got the last input.
 fn hot_key(m: &mut Wm, vk: u8, up: bool, was: bool) -> Hot {
     let win = vk == VK_LWIN || vk == VK_RWIN;
+    // The program in front may turn hot keys off, but for the desktop's
+    // own: the Win key's and Alt+Tab.
+    let off = rawinput::no_hot_keys(m);
     let fire = |m: &Wm, mods: u32, key: u8| -> bool {
+        let desktop = key == VK_LWIN || mods & abi::MOD_WIN != 0 || (key == VK_TAB && mods & abi::MOD_ALT != 0);
+        if off && !desktop {
+            return false;
+        }
         let Some(k) = m.hotkeys.iter().find(|k| k.vk == key && k.mods & 0xF == mods && !(was && !up && k.mods & abi::MOD_NOREPEAT != 0)) else {
             return false;
         };
@@ -506,7 +597,11 @@ const TRANSITIONS: [(u16, u32, bool, u32, u8, u32); 10] = [
 ];
 
 fn pointer(m: &mut Wm, e: &InputEvent) {
+    if rawinput::wanted(m) && e.flags & MOUSE_SYNTHETIC == 0 {
+        rawinput::deliver(m, USAGE_MOUSE, &rawinput::mouse_bytes(e), time_of(e.time));
+    }
     let (w, h) = wm::screen();
+    let bounds = clip(m).0;
     let s = &mut m.input;
     let old = (s.x, s.y);
     let injected = e.device == gabi::DEVICE_INJECTED;
@@ -520,8 +615,7 @@ fn pointer(m: &mut Wm, e: &InputEvent) {
             s.info.motion_y += i64::from(e.y);
             (s.x.saturating_add(e.x), s.y.saturating_add(e.y))
         };
-        s.x = x.clamp(0, (w - 1).max(0));
-        s.y = y.clamp(0, (h - 1).max(0));
+        (s.x, s.y) = inside(bounds, x, y);
     }
     s.info.events += 1;
     let (x, y) = (s.x, s.y);
@@ -532,8 +626,11 @@ fn pointer(m: &mut Wm, e: &InputEvent) {
         let mut i = Input { hwnd: 0, msg: WM_MOUSEMOVE, wparam: mk, lparam: 0, x, y, time, flags: 0, coalesce, vk: 0, leave: 0, leave_nc: false };
         let q = aim(m, &mut i);
         track(m, x, y, q.as_ref(), &mut i);
+        own(m, q.as_ref().map_or(0, |q| q.tid));
         if let Some(q) = q {
-            queue::post_input(&q, i);
+            if rawinput::legacy(m, i.hwnd, Legacy::Move) {
+                queue::post_input(&q, i);
+            }
         }
     }
     for (bit, button, down, msg, vk, xb) in TRANSITIONS {
@@ -574,6 +671,9 @@ fn aim(m: &Wm, i: &mut Input) -> Option<Arc<Queue>> {
 /// under its point (nowhere if there is none).
 fn deliver(m: &mut Wm, mut i: Input) {
     if let Some(q) = aim(m, &mut i) {
+        if !rawinput::legacy(m, i.hwnd, if i.vk != 0 { Legacy::Button } else { Legacy::Wheel }) {
+            return;
+        }
         if let Some(t) = m.get(u64::from(i.hwnd)).map(|w| w.tid) {
             m.input_thread = t;
         }
@@ -752,22 +852,133 @@ pub fn track_query(m: &Wm, tid: u64) -> Option<(u32, u32, u32)> {
 /// SetCursorPos: the cursor is there at once; a mouse move for the window
 /// there follows through the raw input queue.
 pub fn set_position(m: &mut Wm, x: i32, y: i32) {
-    let (w, h) = wm::screen();
+    let bounds = clip(m).0;
     let s = &mut m.input;
-    s.x = x.clamp(0, (w - 1).max(0));
-    s.y = y.clamp(0, (h - 1).max(0));
+    (s.x, s.y) = inside(bounds, x, y);
     publish(s, 0);
     input::push(InputEvent { time: crate::arch::cpu::rdtsc(), kind: gabi::INPUT_MOUSE, device: gabi::DEVICE_INJECTED, flags: MOUSE_SYNTHETIC, ..input::EMPTY });
 }
 
-/// SetCursor: the shape the compositor draws; returns the one before.
-pub fn set_shape(m: &mut Wm, shape: u32) -> u32 {
-    let old = m.input.shape;
-    if old != shape {
+// -------------------------------------------------------------- clip ----
+
+fn whole_screen() -> wm::Rect {
+    let (w, h) = wm::screen();
+    [0, 0, w.max(1), h.max(1)]
+}
+
+/// The point of rectangle `r` nearest to (x, y). (ClipCursor's may be
+/// empty: Windows then puts the cursor beside it.)
+fn inside(r: wm::Rect, x: i32, y: i32) -> (i32, i32) {
+    let axis = |v: i32, lo: i32, hi: i32| if v >= hi { (hi - 1).max(0) } else { v.max(lo) };
+    (axis(x, r[0], r[2]), axis(y, r[1], r[3]))
+}
+
+/// GetClipCursor: where the cursor may be, and whether ClipCursor said so.
+pub fn clip(m: &Wm) -> (wm::Rect, bool) {
+    m.input.clip.map_or((whole_screen(), false), |c| (c.rect, true))
+}
+
+/// ClipCursor: keeps the cursor in the part of `r` that is on the screen
+/// and puts it there. None, a rectangle outside the screen and one turned
+/// inside out let it go anywhere. A mouse move follows even if the cursor
+/// stays where it is, as on Windows (win/tests/c/clipcur.c).
+pub fn set_clip(m: &mut Wm, r: Option<wm::Rect>) {
+    let was = m.input.clip.is_some();
+    let s = whole_screen();
+    let front = m.fg_thread;
+    m.input.clip = r.and_then(|r| {
+        let cut = [r[0].max(s[0]), r[1].max(s[1]), r[2].min(s[2]), r[3].min(s[3])];
+        let ordered = |r: &wm::Rect| r[0] <= r[2] && r[1] <= r[3];
+        let some = |r: &wm::Rect| r[0] < r[2] && r[1] < r[3];
+        let on_screen = ordered(&r) && ordered(&cut) && (some(&cut) || !some(&r));
+        (on_screen && cut != s).then_some(Clip { rect: cut, front })
+    });
+    if r.is_some() || was {
+        let (x, y) = (m.input.x, m.input.y);
+        set_position(m, x, y);
+    }
+}
+
+/// Thread `tid` comes to the front (0: none is). ClipCursor's rectangle
+/// lasts while the thread that was in front when it was set stays there.
+pub fn set_front(m: &mut Wm, tid: u64) {
+    m.fg_thread = tid;
+    if tid != 0 && m.input.clip.is_some_and(|c| c.front != tid) {
+        m.input.clip = None;
+    }
+}
+
+// ------------------------------------------------- the cursor's shape ----
+
+/// GetCursor: the shape thread `tid` chose last (as on Windows the wait
+/// cursor before it chose one).
+pub fn shape_of(m: &Wm, tid: u64) -> u32 {
+    m.thread_ui(tid).cursor.unwrap_or(gabi::CURSOR_WAIT)
+}
+
+/// The cursor becomes that of thread `tid` (0: nobody's). Before the
+/// thread chose one it is the arrow: nothing asks it to (WM_SETCURSOR)
+/// before the mouse moves over its window.
+fn own(m: &mut Wm, tid: u64) {
+    let ui = m.thread_ui(tid);
+    let shape = if ui.show < 0 { 0 } else { ui.cursor.unwrap_or(gabi::CURSOR_ARROW) };
+    m.input.owner = tid;
+    if m.input.shape != shape {
         m.input.shape = shape;
         publish(&mut m.input, 0);
     }
+}
+
+/// Finds whose cursor it is again: that of the thread whose window the
+/// mouse would go to now.
+pub fn cursor_owner(m: &mut Wm) {
+    let h = m.window_at(m.input.x, m.input.y, None);
+    let h = m.capture_target(h).or(h);
+    let tid = h.and_then(|h| m.get(u64::from(h))).map_or(0, |w| w.tid);
+    own(m, tid);
+}
+
+/// SetCursor by thread `tid`; returns the shape it had.
+pub fn set_shape(m: &mut Wm, tid: u64, shape: u32) -> u32 {
+    let old = shape_of(m, tid);
+    m.set_thread_ui(tid, |t| t.cursor = Some(shape));
+    // (Mostly it answers WM_SETCURSOR, and the cursor is its already.)
+    if m.input.owner == tid {
+        own(m, tid);
+    } else {
+        cursor_owner(m);
+    }
     old
+}
+
+/// ShowCursor by thread `tid`: `by` more to its show count, which it
+/// returns.
+pub fn show_cursor(m: &mut Wm, tid: u64, by: i32) -> i32 {
+    let n = m.thread_ui(tid).show.saturating_add(by);
+    m.set_thread_ui(tid, |t| t.show = n);
+    cursor_owner(m);
+    n
+}
+
+/// GetCursorInfo ([`opos_winabi::rawinput::IN_CURSOR_INFO`]).
+pub fn cursor_shown(m: &mut Wm) -> u64 {
+    cursor_owner(m);
+    match m.input.shape {
+        0 => 0,
+        shape => u64::from(shape) | CURSOR_SHOWING << 32,
+    }
+}
+
+/// Thread `tid` ended: its cursor and its show count end with it, and the
+/// clip if it was in front.
+pub fn thread_gone(m: &mut Wm, tid: u64) {
+    m.threads.remove(&tid);
+    if m.input.clip.is_some_and(|c| c.front == tid) {
+        m.input.clip = None;
+    }
+    if m.input.owner == tid {
+        cursor_owner(m);
+    }
 }
 
 /// Forgets what refers to a window that is going.

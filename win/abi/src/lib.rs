@@ -24,6 +24,7 @@
 //!   mixer and the audio DLLs.
 //! * [`pads`]: game controllers' control codes.
 //! * [`plain`]: the two's structures as the bytes that cross.
+//! * [`rawinput`]: raw input, the clipped cursor and each thread's own.
 
 #![no_std]
 
@@ -33,6 +34,7 @@ pub mod find;
 pub mod frame;
 pub mod pads;
 pub mod plain;
+pub mod rawinput;
 pub mod snap;
 pub mod theme;
 /// The desktop's kernel services, numbered from [`gui::BASE`] in a table of
@@ -351,6 +353,9 @@ pub mod gui {
     /// [`InputEvent::kind`]: the pointer moved, a button changed or the
     /// wheel turned.
     pub const INPUT_MOUSE: u8 = 2;
+    /// [`InputEvent::kind`]: a mouse or keyboard came (or went, with
+    /// [`KEY_BREAK`] in `flags`); `instance` names it.
+    pub const INPUT_DEVICE: u8 = 3;
 
     /// [`InputEvent::device`]: the PS/2 keyboard or mouse (i8042).
     pub const DEVICE_PS2: u8 = 1;
@@ -376,6 +381,9 @@ pub mod gui {
     /// to 0-65535.
     pub const MOUSE_MOVE_RELATIVE: u16 = 0;
     pub const MOUSE_MOVE_ABSOLUTE: u16 = 1;
+    /// SendInput with MOUSEEVENTF_VIRTUALDESK (OpOS has one monitor, so the
+    /// position means the same).
+    pub const MOUSE_VIRTUAL_DESKTOP: u16 = 2;
     /// SendInput: the event moves the pointer (MOUSEEVENTF_MOVE); without
     /// it, `x` and `y` are ignored.
     pub const MOUSE_MOVED: u16 = 0x100;
@@ -409,7 +417,7 @@ pub mod gui {
     /// Wheel units per notch (Windows's WHEEL_DELTA).
     pub const WHEEL_DELTA: i16 = 120;
 
-    /// One event of the raw input queue (32 bytes), as the device driver
+    /// One event of the raw input queue (40 bytes), as the device driver
     /// put it there.
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -437,6 +445,11 @@ pub mod gui {
         /// device's counts) or position (absolute).
         pub x: i32,
         pub y: i32,
+        /// The device's raw input handle (`rawinput::RawDevice::handle`);
+        /// 0 for SendInput's events.
+        pub instance: u32,
+        /// SendInput's dwExtraInfo (its low half).
+        pub extra: u32,
     }
 }
 

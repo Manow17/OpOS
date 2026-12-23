@@ -41,6 +41,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "w32raw"
+path = "src/bin/w32raw.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "w32afd"
 path = "src/bin/w32afd.rs"
 test = false

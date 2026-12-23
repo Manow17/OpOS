@@ -1,7 +1,8 @@
 //! The mouse: what happens when a thread takes a mouse message, hit
 //! testing (WM_NCHITTEST), the cursor (WM_SETCURSOR, SetCursor,
-//! LoadCursor), activation by a click (WM_MOUSEACTIVATE), capture,
-//! TrackMouseEvent, WindowFromPoint, and SendInput and mouse_event.
+//! LoadCursor, ShowCursor, ClipCursor), activation by a click
+//! (WM_MOUSEACTIVATE), capture, TrackMouseEvent, WindowFromPoint, and
+//! SendInput and mouse_event.
 //!
 //! The kernel's raw input thread posts a mouse message to the thread of
 //! the window under the cursor (or of the capture window) in its client
@@ -26,8 +27,9 @@ use crate::focus;
 use crate::message::Msg;
 use crate::sys::*;
 use crate::window;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use opos_winabi::gui;
+use opos_winabi::rawinput::{CURSOR_SHOWING, IN_CURSOR_INFO, IN_GET_CLIP, IN_SET_CLIP, IN_SHOW_CURSOR};
 use opos_winabi::user as abi;
 
 pub const WM_SETCURSOR: u32 = 0x0020;
@@ -317,34 +319,37 @@ fn frame_cursor(hit: isize) -> u32 {
     }
 }
 
-/// ShowCursor's count: the cursor shows while it is not negative.
-static SHOW_COUNT: AtomicI32 = AtomicI32::new(0);
-/// The cursor SetCursor last chose (shown again when the count allows).
-static CURSOR: AtomicU32 = AtomicU32::new(gui::CURSOR_ARROW);
+// The kernel keeps each thread's cursor (IDC_WAIT until its first
+// SetCursor) and ShowCursor count, and shows those of the thread the mouse
+// goes to: what other threads choose is seen when the pointer comes to
+// them (measured on Windows 11, win/tests/c/clipcur.c).
 
+const ERROR_NOACCESS: u32 = 998;
+const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
+
+/// The thread's cursor from now on; returns the one before.
 fn set_shape(shape: u32) -> u32 {
-    let old = CURSOR.swap(shape, Ordering::Relaxed);
-    let shown = if SHOW_COUNT.load(Ordering::Relaxed) >= 0 { shape } else { 0 };
-    let _ = call(abi::IN_SET_CURSOR, shown as usize, 0, 0);
-    old
+    call(abi::IN_SET_CURSOR, shape as usize, 0, 0).unwrap_or(0) as u32
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetCursor(cursor: usize) -> usize {
-    let Some(shape) = shape_of(cursor) else { return cursor_handle(CURSOR.load(Ordering::Relaxed)) };
+    let Some(shape) = shape_of(cursor) else {
+        set_error(ERROR_INVALID_CURSOR_HANDLE);
+        return 0;
+    };
     cursor_handle(set_shape(shape))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetCursor() -> usize {
-    cursor_handle(CURSOR.load(Ordering::Relaxed))
+    cursor_handle(call(abi::IN_CURSOR, 0, 0, 0).unwrap_or(0) as u32)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn ShowCursor(show: i32) -> i32 {
-    let n = if show != 0 { SHOW_COUNT.fetch_add(1, Ordering::Relaxed) + 1 } else { SHOW_COUNT.fetch_sub(1, Ordering::Relaxed) - 1 };
-    set_shape(CURSOR.load(Ordering::Relaxed));
-    n
+    let step: isize = if show != 0 { 1 } else { -1 };
+    call(IN_SHOW_CURSOR, step as usize, 0, 0).unwrap_or(0) as i32
 }
 
 const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
@@ -373,20 +378,17 @@ pub extern "system" fn DestroyCursor(_cursor: usize) -> i32 {
     1
 }
 
+/// Any thread may clip the cursor, in front or not; the clip ends when the
+/// foreground goes to another thread. The kernel cuts the rectangle to the
+/// screen (and does not clip to one outside it or turned inside out).
 #[unsafe(no_mangle)]
-pub extern "system" fn ClipCursor(_rect: usize) -> i32 {
-    1
+pub extern "system" fn ClipCursor(rect: *const [i32; 4]) -> i32 {
+    i32::from(call(IN_SET_CLIP, rect as usize, 0, 0).is_ok())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetClipCursor(r: *mut [i32; 4]) -> i32 {
-    if r.is_null() {
-        return 0;
-    }
-    let (w, h) = window::screen();
-    // SAFETY: the caller's rectangle.
-    unsafe { r.write([0, 0, w, h]) };
-    1
+pub extern "system" fn GetClipCursor(rect: *mut [i32; 4]) -> i32 {
+    i32::from(call(IN_GET_CLIP, rect as usize, 0, 0).is_ok())
 }
 
 /// Where the cursor is (screen).
@@ -402,7 +404,7 @@ fn cursor_pos() -> (i32, i32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetCursorPos(p: *mut [i32; 2]) -> i32 {
     if p.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
+        set_error(ERROR_NOACCESS);
         return 0;
     }
     let (x, y) = cursor_pos();
@@ -436,18 +438,26 @@ pub struct CursorInfo {
     pos: [i32; 2],
 }
 
+/// The cursor on the screen, whichever thread's it is: none, and not
+/// CURSOR_SHOWING, while it is hidden by a count or by SetCursor(NULL).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetCursorInfo(out: *mut CursorInfo) -> i32 {
     if out.is_null() {
+        set_error(ERROR_NOACCESS);
+        return 0;
+    }
+    // SAFETY: the caller's structure starts with its size.
+    if unsafe { (*out).size } as usize != size_of::<CursorInfo>() {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    let v = call(IN_CURSOR_INFO, 0, 0, 0).unwrap_or(0);
+    let shape = if v >> 32 & CURSOR_SHOWING != 0 { v as u32 } else { 0 };
     let (x, y) = cursor_pos();
-    let shown = SHOW_COUNT.load(Ordering::Relaxed) >= 0;
-    // SAFETY: the caller's structure (its size field is the caller's).
+    // SAFETY: the caller's structure, as its size says.
     unsafe {
-        (*out).flags = u32::from(shown);
-        (*out).cursor = GetCursor();
+        (*out).flags = u32::from(shape != 0);
+        (*out).cursor = cursor_handle(shape);
         (*out).pos = [x, y];
     }
     1
@@ -844,7 +854,7 @@ pub extern "system" fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32, extr
 // -------------------------------------------- taking a mouse message ----
 
 /// The last button that went down (for double clicks), per process: the
-/// message, window, time and point, and whether it made a double click.
+/// message (with which X button in its high half), window, time and point, and whether it made a double click.
 static LAST_DOWN: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 /// What became of an input message taken from the queue.
@@ -860,12 +870,13 @@ fn is_down(m: u32) -> bool {
 
 /// Whether the button going down (`msg` at (x, y) of `hwnd`, time `t`)
 /// is the second of a double click; records it.
-fn double_click(msg: u32, hwnd: usize, t: u32, x: i32, y: i32, allowed: bool) -> bool {
+fn double_click(msg: u32, wparam: usize, hwnd: usize, t: u32, x: i32, y: i32, allowed: bool) -> bool {
+    let button = msg as usize | wparam & 0xFFFF_0000;
     let l = |i: usize| LAST_DOWN[i].load(Ordering::Relaxed);
-    let (pm, ph, pt, px, py, pd) = (l(0) as u32, l(1), l(2) as u32, l(3) as i32, l(4) as i32, l(5) != 0);
+    let (pb, ph, pt, px, py, pd) = (l(0), l(1), l(2) as u32, l(3) as i32, l(4) as i32, l(5) != 0);
     let half = DOUBLE_CLICK_SIZE / 2;
-    let dbl = allowed && !pd && pm == msg && ph == hwnd && t.wrapping_sub(pt) <= DOUBLE_CLICK_MS && (x - px).abs() <= half && (y - py).abs() <= half;
-    for (i, v) in [msg as usize, hwnd, t as usize, x as u32 as usize, y as u32 as usize, usize::from(dbl)].into_iter().enumerate() {
+    let dbl = allowed && !pd && pb == button && ph == hwnd && t.wrapping_sub(pt) <= DOUBLE_CLICK_MS && (x - px).abs() <= half && (y - py).abs() <= half;
+    for (i, v) in [button, hwnd, t as usize, x as u32 as usize, y as u32 as usize, usize::from(dbl)].into_iter().enumerate() {
         LAST_DOWN[i].store(v, Ordering::Relaxed);
     }
     dbl
@@ -936,7 +947,7 @@ pub unsafe fn take(c: &abi::MsgCall) -> Took {
         // double click's second down can be queued before it lets go).
         if is_down(msg) && removed {
             let dbl_ok = crate::class::GetClassLongW(hwnd, GCL_STYLE) & CS_DBLCLKS != 0;
-            if double_click(msg, hwnd, m.time, x, y, dbl_ok) {
+            if double_click(msg, m.wparam as usize, hwnd, m.time, x, y, dbl_ok) {
                 out.message = msg + 2;
             }
         }
@@ -980,7 +991,7 @@ pub unsafe fn take(c: &abi::MsgCall) -> Took {
     let mut message = msg;
     if down && removed {
         let dbl_ok = nc || crate::class::GetClassLongW(hwnd, GCL_STYLE) & CS_DBLCLKS != 0;
-        if double_click(msg, hwnd, m.time, x, y, dbl_ok) {
+        if double_click(msg, m.wparam as usize, hwnd, m.time, x, y, dbl_ok) {
             message += 2;
         }
     }

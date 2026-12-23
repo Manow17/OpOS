@@ -6,7 +6,9 @@
 //!   collection, malformed descriptors), pointer reports, and boot
 //!   keyboard reports becoming set 1 scan codes in the raw input queue
 //!   (modifiers, E0 keys, Pause, Print Screen, roll-over) and characters
-//!   for the shell.
+//!   for the shell; the horizontal wheel and buttons 4 and 5; and media
+//!   keys, of the consumer page (arrays and bits, alone and beside a
+//!   mouse) and of the boot keyboard, with hostile descriptors of them.
 //! * `usb_devices_enumerated`: QEMU's xHCI controller with a keyboard and
 //!   a mouse on root ports and a hub with a tablet behind it, and two
 //!   SuperSpeed devices (the harness passes `opos.usb`; the mass storage
@@ -36,6 +38,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use opos_winabi::gui::{self as abi, InputEvent};
+use opos_winabi::kbd;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -101,6 +104,244 @@ const COMBO: &[u8] = &[
     0xC0, 0xC0,
 ];
 
+/// Buttons 1 to `n` in the first bits of a report.
+fn buttons(n: u32) -> [Option<u32>; 5] {
+    core::array::from_fn(|i| Some(i as u32).filter(|&b| b < n))
+}
+
+/// A game mouse. Report 1: 16 buttons, 16-bit relative X and Y, a wheel
+/// (beside its resolution multiplier, a feature) and AC Pan, the horizontal
+/// wheel. Report 2: a consumer control's array of two 16-bit usages.
+const GAME_MOUSE: &[u8] = &[
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, // Mouse, report 1, Pointer
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, 0x95, 0x10, 0x75, 0x01, 0x81, 0x02, // 16 buttons
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06, // X, Y
+    0xA1, 0x02, 0x09, 0x48, 0x15, 0x00, 0x25, 0x01, 0x35, 0x01, 0x45, 0x04, 0x75, 0x02, 0x95, 0x01, 0xB1, 0x02, // multiplier
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, // wheel
+    0x05, 0x0C, 0x0A, 0x38, 0x02, 0x81, 0x06, 0xC0, 0xC0, // AC Pan
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02, // Consumer Control, report 2
+    0x19, 0x00, 0x2A, 0xFF, 0x03, 0x15, 0x00, 0x26, 0xFF, 0x03, 0x75, 0x10, 0x95, 0x02, 0x81, 0x00, 0xC0,
+];
+
+/// A keyboard's second interface: one bit each for volume up and down,
+/// mute, play/pause, next, previous and Menu (not a key Windows has a code
+/// for), and one of padding.
+const MEDIA_BITS: &[u8] = &[
+    0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x15, 0x00, 0x25, 0x01, //
+    0x09, 0xE9, 0x09, 0xEA, 0x09, 0xE2, 0x09, 0xCD, 0x09, 0xB5, 0x09, 0xB6, 0x09, 0x40, //
+    0x75, 0x01, 0x95, 0x07, 0x81, 0x02, 0x95, 0x01, 0x81, 0x01, 0xC0,
+];
+
+/// Every media key: its usage on the consumer page, and the scan code
+/// (after E0) and virtual key Windows gives it.
+const MEDIA: [(u16, u16, u8); 18] = [
+    (0x0B5, 0x19, 0xB0),
+    (0x0B6, 0x10, 0xB1),
+    (0x0B7, 0x24, 0xB2),
+    (0x0CD, 0x22, 0xB3),
+    (0x0E2, 0x20, 0xAD),
+    (0x0E9, 0x30, 0xAF),
+    (0x0EA, 0x2E, 0xAE),
+    (0x183, 0x6D, 0xB5),
+    (0x18A, 0x6C, 0xB4),
+    (0x192, 0x21, 0xB7),
+    (0x194, 0x6B, 0xB6),
+    (0x221, 0x65, 0xAA),
+    (0x223, 0x32, 0xAC),
+    (0x224, 0x6A, 0xA6),
+    (0x225, 0x69, 0xA7),
+    (0x226, 0x68, 0xA9),
+    (0x227, 0x67, 0xA8),
+    (0x22A, 0x66, 0xAB),
+];
+
+/// The key events waiting in the queue, as (scan code, flags).
+fn waiting_keys(r: &mut Reader) -> Result<Vec<(u16, u16)>, String> {
+    let mut buf = [EMPTY; 64];
+    let n = r.read(&mut buf);
+    let other = buf[..n].iter().find(|e| e.kind != abi::INPUT_KEYBOARD || e.device != abi::DEVICE_USB);
+    check!(other.is_none(), "not a USB key: {}", show(other.unwrap_or(&EMPTY)));
+    Ok(buf[..n].iter().map(|e| (e.code, e.flags)).collect())
+}
+
+/// Buttons 4 and 5 and the horizontal wheel.
+fn wheels_and_side_buttons() -> TestResult {
+    use abi::{
+        MOUSE_BUTTON_4_DOWN as B4D, MOUSE_BUTTON_4_UP as B4U, MOUSE_BUTTON_5_DOWN as B5D, MOUSE_BUTTON_5_UP as B5U, MOUSE_HWHEEL as H,
+        MOUSE_MOVE_ABSOLUTE as ABS, MOUSE_WHEEL as W,
+    };
+    let g = hid::parse(GAME_MOUSE).ok_or("the game mouse's descriptor was not understood")?;
+    let l = g.pointer.ok_or("the game mouse is no pointer")?;
+    check!(l.report_id == 1 && l.buttons == buttons(5) && !l.absolute, "game mouse layout {l:?}");
+    check!(l.x == hid::Field { offset: 16, size: 16, min: -32767, max: 32767, relative: true }, "game mouse X {:?}", l.x);
+    check!(l.wheel.is_some_and(|w| w.offset == 48) && l.pan.is_some_and(|p| p.offset == 56 && p.size == 8), "wheels {:?} {:?}", l.wheel, l.pan);
+    // Its reports in the queue: a report with both wheels is two events.
+    let mut r = Reader::new();
+    let mut p = hid::Pointer::new(g, 0);
+    for rep in [
+        [1, 0x18, 0x00, 0xF6, 0xFF, 0x2C, 0x01, 1, 0xFF], // buttons 4 and 5, (-10, 300), wheel up, pan left
+        [1, 0x18, 0x00, 0, 0, 0, 0, 0, 2],                // pan right by two alone
+        [1, 0x18, 0xFF, 0, 0, 0, 0, 0, 0],                // buttons past the fifth: nothing
+        [1, 0x10, 0x00, 0, 0, 0, 0, 0, 0],
+        [1, 0x00, 0x00, 0, 0, 0, 0, 0, 0],
+    ] {
+        p.report(&rep);
+    }
+    let mut buf = [EMPTY; 16];
+    let n = r.read(&mut buf);
+    let got: Vec<_> = buf[..n].iter().map(|e| (e.kind, e.flags, e.x, e.y, e.code, e.wheel, e.buttons)).collect();
+    let mouse = |flags, x, y, code, wheel, held| (abi::INPUT_MOUSE, flags, x, y, code, wheel, held);
+    let want = [
+        mouse(0, -10, 300, B4D | B5D | W, 120, 24),
+        mouse(H, 0, 0, W, -120, 24),
+        mouse(H, 0, 0, W, 240, 24),
+        mouse(0, 0, 0, B4U, 0, 16),
+        mouse(0, 0, 0, B5U, 0, 0),
+    ];
+    check!(got == want, "game mouse events {got:x?}");
+
+    // Buttons 4 and 5 in an item of their own, after the axes.
+    const SPLIT: &[u8] = &[
+        0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
+        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x95, 0x05, 0x81, 0x01, //
+        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06, //
+        0x05, 0x09, 0x19, 0x04, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x01, 0xC0,
+    ];
+    let s = hid::parse(SPLIT).ok_or("the split buttons were not understood")?;
+    let at = s.pointer.map(|l| l.buttons);
+    check!(at == Some([Some(0), Some(1), Some(2), Some(24), Some(25)]), "split buttons {at:?}");
+    let e = hid::Pointer::new(s, 0).decode(&[0, 1, 0, 3]);
+    check!(e == Some((1, 0, B4D | B5D, 0, 24, false)), "split buttons' report: {e:?}");
+
+    // A tablet's horizontal wheel turns where the tablet is.
+    let mut d = TABLET[..TABLET.len() - 2].to_vec();
+    d.extend([0x05, 0x0C, 0x0A, 0x38, 0x02, 0x81, 0x06, 0xC0, 0xC0]);
+    let mut t = hid::Pointer::new(hid::parse(&d).ok_or("the tablet with AC Pan was not understood")?, 0);
+    let mut r = Reader::new();
+    t.report(&[0, 0x00, 0x40, 0x00, 0x20, 0, 1]);
+    let n = r.read(&mut buf);
+    let got: Vec<_> = buf[..n].iter().map(|e| (e.kind, e.flags, e.x, e.y, e.code, e.wheel, e.buttons)).collect();
+    let want = [mouse(ABS, 32768, 16384, 0, 0, 0), mouse(ABS | H, 32768, 16384, W, 120, 0)];
+    check!(got == want, "tablet events {got:x?}");
+    Ok(())
+}
+
+/// Media keys: arrays and bits on the consumer page, and the keyboard
+/// page's volume keys.
+fn media_keys() -> TestResult {
+    let mut r = Reader::new();
+    // The game mouse's second report: press, a second key beside it, the
+    // first up, a roll to another key, all up; the mouse's own report,
+    // repeats, unknown usages and short reports change nothing.
+    let mut p = hid::Pointer::new(hid::parse(GAME_MOUSE).ok_or("the game mouse's descriptor was not understood")?, 0);
+    for rep in [
+        &[2, 0xB5, 0, 0, 0][..],
+        &[2, 0xB5, 0, 0xE9, 0],
+        &[2, 0xE9, 0, 0xB5, 0],
+        &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+        &[2, 0xE9, 0, 0, 0],
+        &[2, 0xCD, 0, 0xFF, 0x03],
+        &[2, 0, 0],
+        &[2],
+        &[],
+        &[2, 0, 0, 0, 0],
+    ] {
+        p.report(rep);
+    }
+    let got = waiting_keys(&mut r)?;
+    let want = [(0x19, E0), (0x30, E0), (0x19, E0 | B), (0x30, E0 | B), (0x22, E0), (0x22, E0 | B)];
+    check!(got == want, "keys of an array: {got:02x?}");
+
+    // Bits.
+    let b = hid::parse(MEDIA_BITS).ok_or("the media keys' descriptor was not understood")?;
+    check!(b.pointer.is_none(), "media keys were taken for a pointer");
+    let mut p = hid::Pointer::new(b, 1);
+    for rep in [0x01, 0x05, 0x05, 0x04, 0x40, 0x80, 0x08, 0x00] {
+        p.report(&[rep]);
+    }
+    let got = waiting_keys(&mut r)?;
+    let want = [(0x30, E0), (0x20, E0), (0x30, E0 | B), (0x20, E0 | B), (0x22, E0), (0x22, E0 | B)];
+    check!(got == want, "keys of single bits: {got:02x?}");
+
+    // Every key, in an array whose values 1 to 18 stand for a list of
+    // usages.
+    let mut d = alloc::vec![0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01];
+    for (usage, ..) in MEDIA {
+        d.extend([0x0A, usage as u8, (usage >> 8) as u8]);
+    }
+    d.extend([0x15, 0x01, 0x25, 0x12, 0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0xC0]);
+    let mut p = hid::Pointer::new(hid::parse(&d).ok_or("the list of media keys was not understood")?, 1);
+    for (i, (usage, code, vk)) in MEDIA.into_iter().enumerate() {
+        p.report(&[i as u8 + 1]);
+        p.report(&[0]);
+        let got = waiting_keys(&mut r)?;
+        check!(got == [(code, E0), (code, E0 | B)], "usage {usage:#05x}: {got:02x?}");
+        check!(kbd::vk_of(code as u8, true) == vk && kbd::scan_of(vk) == 0xE000 | code, "scan code E0 {code:02x} is not virtual key {vk:#x}");
+    }
+
+    // The boot keyboard's mute and volume keys; they type nothing.
+    while crate::input::try_read_byte().is_some() {}
+    let mut k = hid::Keyboard::new();
+    k.report(&[0, 0, 0x7F, 0x80, 0, 0, 0, 0]);
+    k.report(&[0, 0, 0x81, 0, 0, 0, 0, 0]);
+    k.report(&[0; 8]);
+    let got = waiting_keys(&mut r)?;
+    let want = [(0x20, E0), (0x30, E0), (0x20, E0 | B), (0x30, E0 | B), (0x2E, E0), (0x2E, E0 | B)];
+    check!(got == want, "the boot keyboard's volume keys: {got:02x?}");
+    check!(crate::input::try_read_byte().is_none(), "a volume key typed a character");
+    Ok(())
+}
+
+/// Consumer controls that no device would describe: nothing is taken past
+/// the report, no count is followed to its end, nothing panics.
+fn hostile_media_descriptors() -> TestResult {
+    for (what, d) in [
+        ("an array of 2^32 - 1 slots", &[0x19, 0x00, 0x2A, 0xFF, 0x03, 0x26, 0xFF, 0x03, 0x75, 0x10, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x00][..]),
+        ("an array past any report", &[0x75, 0x08, 0x97, 0xFF, 0xFF, 0xFF, 0x1F, 0x81, 0x01, 0x19, 0x00, 0x29, 0xFF, 0x25, 0x7F, 0x95, 0x01, 0x81, 0x00]),
+        ("a key past any report", &[0x75, 0x08, 0x97, 0xFF, 0xFF, 0xFF, 0x1F, 0x81, 0x01, 0x09, 0xE9, 0x95, 0x01, 0x81, 0x02]),
+        ("an array with no values", &[0x19, 0x00, 0x29, 0xFF, 0x15, 0x05, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x00]),
+        ("an array of no slots", &[0x19, 0x00, 0x29, 0xFF, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x00, 0x81, 0x00]),
+        ("slots of no bits", &[0x19, 0x00, 0x29, 0xFF, 0x25, 0x7F, 0x75, 0x00, 0x95, 0x01, 0x81, 0x00]),
+        ("slots of 2^32 - 1 bits", &[0x19, 0x00, 0x29, 0xFF, 0x25, 0x7F, 0x77, 0xFF, 0xFF, 0xFF, 0xFF, 0x95, 0x01, 0x81, 0x00]),
+        ("no usages", &[0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0x81, 0x02]),
+    ] {
+        let mut all = alloc::vec![0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01];
+        all.extend_from_slice(d);
+        all.push(0xC0);
+        check!(hid::parse(&all).is_none(), "{what} was taken for media keys");
+    }
+    // 2^32 - 1 volume keys: some are taken, and those in the report read.
+    const MANY: &[u8] = &[0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x09, 0xE9, 0x75, 0x01, 0x97, 0xFF, 0xFF, 0xFF, 0xFF, 0x81, 0x02, 0xC0];
+    let many = hid::parse(MANY).ok_or("2^32 - 1 volume keys: none was taken")?;
+    check!(many.media.len() == hid::MAX_MEDIA_FIELDS, "{} fields for 2^32 - 1 volume keys", many.media.len());
+    let mut p = hid::Pointer::new(many, 0);
+    let (_, down) = p.media(&[0x80]);
+    check!(down.count_ones() == 1 && p.media(&[0]) == (down, 0), "one of many volume keys");
+    // Every descriptor cut short anywhere, and one byte of it changed, with
+    // reports of every length.
+    let mut d = Vec::new();
+    for whole in [GAME_MOUSE, MEDIA_BITS, TABLET, COMBO] {
+        for i in 0..whole.len() {
+            for v in [0x00, 0x7F, 0x80, 0xFF] {
+                d.clear();
+                d.extend_from_slice(whole);
+                d[i] = v;
+                for end in [i, whole.len()] {
+                    let Some(reports) = hid::parse(&d[..end]) else { continue };
+                    let mut p = hid::Pointer::new(reports, 0);
+                    for len in 0..12 {
+                        for fill in [0x01, 0x02, 0xFF] {
+                            let data = [fill; 12];
+                            let _ = (p.decode(&data[..len]), p.pan(&data[..len]), p.media(&data[..len]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn usb_hid_reports_decode() -> TestResult {
     use abi::{MOUSE_BUTTON_5_DOWN as B5D, MOUSE_LEFT_DOWN as LD, MOUSE_LEFT_UP as LU, MOUSE_WHEEL as W};
     // The tablet.
@@ -108,13 +349,14 @@ pub fn usb_hid_reports_decode() -> TestResult {
     let axis = |offset| hid::Field { offset, size: 16, min: 0, max: 32767, relative: false };
     let want = hid::Layout {
         report_id: 0,
-        buttons: Some((0, 3)),
+        buttons: buttons(3),
         x: axis(8),
         y: axis(24),
         wheel: Some(hid::Field { offset: 40, size: 8, min: -127, max: 127, relative: true }),
+        pan: None,
         absolute: true,
     };
-    check!(t == want, "tablet layout {t:?}");
+    check!(t.pointer == Some(want) && t.media.is_empty(), "tablet layout {t:?}");
     let mut p = hid::Pointer::new(t, 0);
     check!(p.decode(&[1, 0, 0, 0, 0, 0]) == Some((0, 0, LD, 0, 1, true)), "tablet press at the corner");
     let r = p.decode(&[1, 0xFF, 0x7F, 0x00, 0x40, 0]);
@@ -125,8 +367,8 @@ pub fn usb_hid_reports_decode() -> TestResult {
     check!(p.decode(&[0, 0xFF, 0xFF, 0x00, 0x00, 0]) == Some((65535, 0, 0, 0, 0, true)), "tablet clamping");
 
     // The mouse behind a keyboard collection.
-    let m = hid::parse(COMBO).ok_or("the combined descriptor was not understood")?;
-    check!(m.report_id == 2 && m.buttons == Some((0, 5)) && !m.absolute, "mouse layout {m:?}");
+    let m = hid::parse(COMBO).and_then(|r| r.pointer).ok_or("the combined descriptor was not understood")?;
+    check!(m.report_id == 2 && m.buttons == buttons(5) && !m.absolute, "mouse layout {m:?}");
     check!(m.x == hid::Field { offset: 8, size: 12, min: -2047, max: 2047, relative: true }, "mouse X {:?}", m.x);
     check!(m.y.offset == 20 && m.y.size == 12, "mouse Y {:?}", m.y);
     let mut p = hid::Pointer::new(m, 1);
@@ -232,7 +474,7 @@ pub fn usb_hid_reports_decode() -> TestResult {
     // The translation table: every usage of the boot keyboard's range has
     // a distinct code (but the two that share one, as on PS/2 keyboards).
     let mut seen = Vec::new();
-    for u in (0x04u8..=0x67).chain(0xE0..=0xE7) {
+    for u in (0x04u8..=0x67).chain(0x7F..=0x81).chain(0xE0..=0xE7) {
         if matches!(u, 0x46 | 0x48) {
             continue;
         }
@@ -242,7 +484,9 @@ pub fn usb_hid_reports_decode() -> TestResult {
         }
         seen.push(c);
     }
-    Ok(())
+    wheels_and_side_buttons()?;
+    media_keys()?;
+    hostile_media_descriptors()
 }
 
 // -------------------------------------------------------- enumeration ----
@@ -477,8 +721,8 @@ pub fn usb_injected_input_arrives_in_order() -> TestResult {
     let mut seen = Vec::new();
     let mut wakes = Vec::new();
     use abi::{
-        MOUSE_LEFT_DOWN as LD, MOUSE_LEFT_UP as LU, MOUSE_MIDDLE_DOWN as MD, MOUSE_MIDDLE_UP as MU, MOUSE_RIGHT_DOWN as RD,
-        MOUSE_RIGHT_UP as RU, MOUSE_WHEEL as W,
+        MOUSE_BUTTON_4_DOWN as B4D, MOUSE_BUTTON_4_UP as B4U, MOUSE_BUTTON_5_DOWN as B5D, MOUSE_BUTTON_5_UP as B5U, MOUSE_LEFT_DOWN as LD,
+        MOUSE_LEFT_UP as LU, MOUSE_MIDDLE_DOWN as MD, MOUSE_MIDDLE_UP as MU, MOUSE_RIGHT_DOWN as RD, MOUSE_RIGHT_UP as RU, MOUSE_WHEEL as W,
     };
     let (x1, y1) = (abs(16384), abs(8192));
     let (x2, y2) = (abs(100), abs(32000));
@@ -517,7 +761,17 @@ pub fn usb_injected_input_arrives_in_order() -> TestResult {
         ("dev:usb-tablet btn:right:up wheel:up:2", &[Want::Abs(0, 0, RU | W, 240, 0)]),
         ("dev:usb-tablet abs:32767:32767", &[Want::Abs(65535, 65535, 0, 0, 0)]),
     ];
-    for (spec, want) in steps {
+    // The mouse's side buttons (4 and 5) and the keyboard's volume keys.
+    let extra: &[(&str, &[Want])] = &[
+        ("dev:usb-mouse btn:side:down", &[Want::Rel(0, 0, B4D, 0, 8)]),
+        ("dev:usb-mouse btn:extra:down", &[Want::Rel(0, 0, B5D, 0, 24)]),
+        ("dev:usb-mouse btn:side:up", &[Want::Rel(0, 0, B4U, 0, 16)]),
+        ("dev:usb-mouse btn:extra:up", &[Want::Rel(0, 0, B5U, 0, 0)]),
+        ("dev:usb-kbd key:volumeup", &[Want::Key(0x30, E0), Want::Key(0x30, E0 | B)]),
+        ("dev:usb-kbd key:volumedown", &[Want::Key(0x2E, E0), Want::Key(0x2E, E0 | B)]),
+        ("dev:usb-kbd key:audiomute", &[Want::Key(0x20, E0), Want::Key(0x20, E0 | B)]),
+    ];
+    for (spec, want) in steps.iter().chain(extra) {
         wakes.push(step(&mut r, spec, want, &mut seen)?);
     }
     // The mouse in the boot protocol: three-byte reports, no wheel.

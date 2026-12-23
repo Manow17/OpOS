@@ -197,6 +197,8 @@ pub struct Wm {
     pub input_thread: u64,
     /// The cursor, the keyboard and mouse tracking ([`super::router`]).
     pub input: super::router::State,
+    /// What programs registered for raw input ([`super::rawinput`]).
+    pub raw: super::rawinput::Table,
     /// Hot keys, in the order they were registered.
     pub hotkeys: Vec<HotKey>,
     /// Shell hook windows (RegisterShellHookWindow) and the message they
@@ -223,6 +225,7 @@ pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
     fg_thread: 0,
     input_thread: 0,
     input: super::router::State::new(),
+    raw: super::rawinput::Table::new(),
     hotkeys: Vec::new(),
     shell_hooks: Vec::new(),
     shell_msg: 0,
@@ -529,6 +532,7 @@ impl Wm {
     /// Frees the classes of process `pid` as it ends.
     pub fn process_ending(&mut self, pid: u64) {
         self.clip.process_gone(pid);
+        self.raw.process_gone(pid);
         for i in 0..self.classes.len() {
             if self.classes[i].as_ref().is_some_and(|c| c.pid == pid) {
                 let c = self.classes[i].take().unwrap();
@@ -1154,6 +1158,7 @@ pub fn thread_ending(tid: u64) {
         }
         wm.hotkeys.retain(|k| k.tid != tid);
         wm.clip.thread_gone(tid);
+        super::router::thread_gone(&mut wm, tid);
         gone
     };
     for (q, h) in &gone {

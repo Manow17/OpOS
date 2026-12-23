@@ -876,7 +876,7 @@ fn activation(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                         event(was, abi::EV_DEACTIVATE, 0, me);
                     }
                     m.foreground = target;
-                    m.fg_thread = if target == 0 { 0 } else { me };
+                    crate::gui::router::set_front(&mut m, if target == 0 { 0 } else { me });
                 }
                 crate::gui::paint::changed();
                 u64::from(old)
@@ -895,7 +895,7 @@ fn activation(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                     event(old.1, abi::EV_DEACTIVATE, 0, t);
                 }
                 m.foreground = target;
-                m.fg_thread = t;
+                crate::gui::router::set_front(&mut m, t);
                 if t == me {
                     m.set_thread_ui(t, |u| u.active = target);
                 } else if t != 0 {
@@ -912,7 +912,7 @@ fn activation(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                     event(was, abi::EV_DEACTIVATE, 0, me);
                 }
                 m.foreground = target;
-                m.fg_thread = if target == 0 { 0 } else { me };
+                crate::gui::router::set_front(&mut m, if target == 0 { 0 } else { me });
                 crate::gui::paint::changed();
                 u64::from(old)
             }
@@ -1177,6 +1177,7 @@ fn event(tid: u64, kind: u32, hwnd: u32, other: u64) {
 
 fn input_call(f: &InterruptFrame) -> SysResult {
     use crate::gui::router;
+    use opos_winabi::rawinput as raw;
     let (op, a, b, c, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?);
     let me = tid();
     let v: u64 = match op {
@@ -1217,8 +1218,11 @@ fn input_call(f: &InterruptFrame) -> SysResult {
             u64::from(old)
         }
         abi::IN_CAPTURE => u64::from(WM.lock().thread_ui(me).capture),
-        abi::IN_SET_CURSOR => u64::from(router::set_shape(&mut WM.lock(), a as u32)),
-        abi::IN_CURSOR => u64::from(WM.lock().input.shape),
+        abi::IN_SET_CURSOR => {
+            queue::current()?; // (its thread's end forgets the cursor)
+            u64::from(router::set_shape(&mut WM.lock(), me, a as u32))
+        }
+        abi::IN_CURSOR => u64::from(router::shape_of(&WM.lock(), me)),
         abi::IN_TRACK => {
             let q = queue::current()?;
             let mut m = WM.lock();
@@ -1258,7 +1262,22 @@ fn input_call(f: &InterruptFrame) -> SysResult {
             let skip = m.window(a)?.hwnd;
             u64::from(router::pass_down(&m, i, skip))
         }
-        _ => return Err(INVALID_PARAMETER),
+        raw::IN_SET_CLIP => {
+            let r = if a == 0 { None } else { Some(read_struct::<wm::Rect>(a)?) };
+            router::set_clip(&mut WM.lock(), r);
+            1
+        }
+        raw::IN_GET_CLIP => {
+            let (r, clipped) = router::clip(&WM.lock());
+            write_struct(a, &r)?;
+            u64::from(clipped)
+        }
+        raw::IN_SHOW_CURSOR => {
+            queue::current()?;
+            router::show_cursor(&mut WM.lock(), me, a as i32) as u32 as u64
+        }
+        raw::IN_CURSOR_INFO => router::cursor_shown(&mut WM.lock()),
+        _ => crate::gui::rawinput::call(op, a, b)?,
     };
     put(out, v)?;
     Ok(SUCCESS)
@@ -1273,6 +1292,7 @@ const MOUSEEVENTF_XUP: u32 = 0x100;
 const MOUSEEVENTF_WHEEL: u32 = 0x800;
 const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 const MOUSEEVENTF_MOVE_NOCOALESCE: u32 = 0x2000;
+const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 const KEYEVENTF_EXTENDEDKEY: u32 = 0x1;
 const KEYEVENTF_KEYUP: u32 = 0x2;
@@ -1310,6 +1330,9 @@ fn injected(r: &[u8; abi::INPUT_RECORD_SIZE]) -> Option<opos_winabi::gui::InputE
                 }
             }
             let mut ev_flags = if flags & MOUSEEVENTF_ABSOLUTE != 0 { g::MOUSE_MOVE_ABSOLUTE } else { g::MOUSE_MOVE_RELATIVE };
+            if flags & MOUSEEVENTF_VIRTUALDESK != 0 {
+                ev_flags |= g::MOUSE_VIRTUAL_DESKTOP;
+            }
             if flags & MOUSEEVENTF_MOVE != 0 {
                 ev_flags |= g::MOUSE_MOVED;
             }
@@ -1324,7 +1347,7 @@ fn injected(r: &[u8; abi::INPUT_RECORD_SIZE]) -> Option<opos_winabi::gui::InputE
                     ev_flags |= g::MOUSE_HWHEEL;
                 }
             }
-            Some(g::InputEvent { time, kind: g::INPUT_MOUSE, device, flags: ev_flags, code, wheel, x: dx, y: dy, ..EMPTY })
+            Some(g::InputEvent { time, kind: g::INPUT_MOUSE, device, flags: ev_flags, code, wheel, x: dx, y: dy, extra: u32_at(32), ..EMPTY })
         }
         INPUT_KEYBOARD => {
             let (vk, scan, flags) = (u16_at(8), u16_at(10), u32_at(12));
@@ -1344,8 +1367,13 @@ fn injected(r: &[u8; abi::INPUT_RECORD_SIZE]) -> Option<opos_winabi::gui::InputE
                 ev_flags |= g::KEY_VK;
                 (i32::from(vk as u8), 0)
             };
-            let code = if flags & KEYEVENTF_UNICODE != 0 { 0 } else { scan & 0xFF };
-            Some(g::InputEvent { time, kind: g::INPUT_KEYBOARD, device, flags: ev_flags, code, x, y, ..EMPTY })
+            // (0xE0 stays in the high half: raw input does not say E0 for it.)
+            let code = match scan >> 8 {
+                _ if flags & KEYEVENTF_UNICODE != 0 => 0,
+                0xE0 if flags & KEYEVENTF_EXTENDEDKEY == 0 => scan,
+                _ => scan & 0xFF,
+            };
+            Some(g::InputEvent { time, kind: g::INPUT_KEYBOARD, device, flags: ev_flags, code, x, y, extra: u32_at(24), ..EMPTY })
         }
         _ => None,
     }
@@ -1368,6 +1396,7 @@ fn send_input(f: &InterruptFrame) -> SysResult {
         }
     }
     crate::gui::input::push_all(&list);
+    crate::gui::router::settle();
     put(out, list.len() as u64)?;
     Ok(SUCCESS)
 }

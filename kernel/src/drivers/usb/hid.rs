@@ -1,6 +1,7 @@
 //! USB HID (Device Class Definition for HID 1.11): keyboards in the boot
 //! protocol, mice and tablets through their report descriptors (mice
-//! that have none we can use fall back to the boot protocol).
+//! that have none we can use fall back to the boot protocol), and the
+//! media keys of consumer controls.
 //!
 //! * **Keyboards** send 8-byte boot reports: modifier bits and up to six
 //!   keys held. Each report is compared with the previous one, and every
@@ -15,9 +16,20 @@
 //!   (too many keys) are ignored.
 //! * **The report descriptor** is parsed into the input fields of one
 //!   report: buttons 1-5, X and Y (relative or absolute, with their
-//!   logical ranges), and the wheel. A mouse's motion goes to the queue as
-//!   relative motion; a tablet's position is scaled from its logical
-//!   range to 0-65535 (Windows's MOUSE_MOVE_ABSOLUTE).
+//!   logical ranges), and the wheels: the vertical one, and the horizontal
+//!   one (the consumer page's AC Pan), whose turns are events of their
+//!   own. A mouse's motion goes to the queue as relative motion; a
+//!   tablet's position is scaled from its logical range to 0-65535
+//!   (Windows's MOUSE_MOVE_ABSOLUTE).
+//! * **Media keys** (volume, player, browser and launch keys) are usages
+//!   of the consumer page: in an interface of their own, or in another
+//!   report of a mouse's interface; one bit for each key, or an array of
+//!   the keys held. They become key events with the E0 scan codes Windows
+//!   gives them.
+//! * **Raw input** lists each keyboard and pointer started here, and an
+//!   interface's media keys as a keyboard; every event carries its
+//!   device's handle, and a driver that is dropped takes its devices off
+//!   the list ([`Listed`]).
 
 use super::{Device, Driver, Info, Interface, Role, Setup, UsbError};
 use crate::drivers::ps2::{self, KeyState};
@@ -25,6 +37,7 @@ use crate::{gui, input};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_winabi::gui as abi;
+use opos_winabi::rawinput::{RawDevice, TYPE_KEYBOARD, TYPE_MOUSE};
 
 pub const DESC_HID: u8 = 0x21;
 pub const DESC_REPORT: u8 = 0x22;
@@ -38,41 +51,47 @@ fn class_request(dev: &Device, request: u8, value: u16, iface: u8) -> Result<(),
 }
 
 /// Starts the HID interface `iface`: its protocol, no idle reports, and
-/// the interrupt pipe of its reports.
+/// the interrupt pipe of its reports. An interface with media keys alone
+/// leaves the device's role and pipe to its other interfaces.
 pub fn attach(dev: &Arc<Device>, iface: &Interface, info: &mut Info) -> Result<(), UsbError> {
     let ep = iface.endpoints.iter().find(|e| e.is_in() && e.is_interrupt()).copied().ok_or(UsbError::NoEndpoint)?;
     let boot = iface.subclass == 1;
-    let (driver, role) = if boot && iface.protocol == 1 {
+    let (mut driver, role) = if boot && iface.protocol == 1 {
         class_request(dev, SET_PROTOCOL, PROTOCOL_BOOT, iface.number)?;
-        // Reports only when something changes (a stall here is allowed).
-        let _ = class_request(dev, SET_IDLE, 0, iface.number);
-        (Driver::Keyboard(Keyboard::new()), Role::Keyboard)
+        (Driver::Keyboard(Keyboard::new()), Some(Role::Keyboard))
     } else {
-        let layout = report_descriptor(dev, iface).and_then(|d| parse(&d));
-        match layout {
-            Some(l) => {
-                if boot {
-                    class_request(dev, SET_PROTOCOL, PROTOCOL_REPORT, iface.number)?;
-                }
-                let _ = class_request(dev, SET_IDLE, 0, iface.number);
-                let role = if l.absolute { Role::Tablet } else { Role::Mouse };
-                (Driver::Pointer(Pointer::new(l, iface.number)), role)
-            }
-            None if boot && iface.protocol == 2 => {
-                class_request(dev, SET_PROTOCOL, PROTOCOL_BOOT, iface.number)?;
-                let _ = class_request(dev, SET_IDLE, 0, iface.number);
-                let mut p = Pointer::new(Layout::boot_mouse(), iface.number);
-                p.boot = true;
-                (Driver::Pointer(p), Role::Mouse)
-            }
-            // Not a keyboard or a pointer we understand.
-            None => return Ok(()),
+        let mut reports = report_descriptor(dev, iface).and_then(|d| parse(&d)).unwrap_or_default();
+        let boot_mouse = boot && iface.protocol == 2 && reports.pointer.is_none();
+        if boot_mouse {
+            reports = Layout::boot_mouse().into();
         }
+        if reports.pointer.is_none() && reports.media.is_empty() {
+            // Not a keyboard, a pointer or media keys we understand.
+            return Ok(());
+        }
+        if boot {
+            class_request(dev, SET_PROTOCOL, if boot_mouse { PROTOCOL_BOOT } else { PROTOCOL_REPORT }, iface.number)?;
+        }
+        let role = reports.pointer.map(|l| if l.absolute { Role::Tablet } else { Role::Mouse });
+        let mut p = Pointer::new(reports, iface.number);
+        p.boot = boot_mouse;
+        (Driver::Pointer(p), role)
     };
+    // Reports only when something changes (a stall here is allowed).
+    let _ = class_request(dev, SET_IDLE, 0, iface.number);
     dev.configure(&[ep.config(dev.speed)], None)?;
+    // Listed before the first report can come; a pipe that does not start
+    // drops the driver, which takes it off the list again.
+    match &mut driver {
+        Driver::Keyboard(k) => k.list(info, iface.number),
+        Driver::Pointer(p) => p.list(info),
+        _ => {}
+    }
     dev.start_pipe(ep.dci(), (ep.max_packet & 0x7FF).clamp(1, 1024), driver)?;
-    info.role = role;
-    info.pipe = ep.dci();
+    if let Some(role) = role {
+        info.role = role;
+        info.pipe = ep.dci();
+    }
     Ok(())
 }
 
@@ -112,17 +131,40 @@ fn console() -> bool {
     !gui::display::get().is_some_and(|d| d.is_owned())
 }
 
+/// A device on raw input's list, by its handle (0: not listed, as in the
+/// self-tests); dropping it takes the device off the list.
+struct Listed(u32);
+
+impl Listed {
+    /// Lists `d`, an interface of the USB device `info`.
+    fn new(info: &Info, d: RawDevice) -> Listed {
+        Listed(gui::rawinput::attach(RawDevice { bus: abi::DEVICE_USB.into(), vendor: info.vendor, product: info.product, ..d }))
+    }
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        gui::rawinput::detach(self.0);
+    }
+}
+
 // ------------------------------------------------------------ keyboard ----
 
 /// A boot keyboard: the last report and the shell's view of the keys.
 pub struct Keyboard {
     last: [u8; 8],
     shell: KeyState,
+    listed: Listed,
 }
 
 impl Keyboard {
     pub fn new() -> Keyboard {
-        Keyboard { last: [0; 8], shell: KeyState::new() }
+        Keyboard { last: [0; 8], shell: KeyState::new(), listed: Listed(0) }
+    }
+
+    /// Lists the keyboard, `interface` of the device `info`, for raw input.
+    fn list(&mut self, info: &Info, interface: u8) {
+        self.listed = Listed::new(info, RawDevice { kind: TYPE_KEYBOARD, interface: interface.into(), ..RawDevice::default() });
     }
 
     /// A boot report: modifiers, reserved, six keys.
@@ -165,7 +207,7 @@ impl Keyboard {
             0x48 => {
                 if !up {
                     for (code, flags) in [(0x1D, abi::KEY_E1), (0x45, 0), (0x1D, abi::KEY_E1 | abi::KEY_BREAK), (0x45, abi::KEY_BREAK)] {
-                        gui::input::key(code, flags, abi::DEVICE_USB);
+                        gui::input::key_from(self.listed.0, code, flags, abi::DEVICE_USB);
                     }
                 }
             }
@@ -185,7 +227,7 @@ impl Keyboard {
     }
 
     fn emit(&mut self, code: u8, flags: u16, console: bool) {
-        gui::input::key(code, flags, abi::DEVICE_USB);
+        gui::input::key_from(self.listed.0, code, flags, abi::DEVICE_USB);
         if flags & abi::KEY_E0 != 0 {
             let _ = ps2::translate(&mut self.shell, 0xE0);
         }
@@ -227,7 +269,7 @@ pub fn scan_code(usage: u8) -> Option<(u8, bool)> {
         0x45, 0x35, 0x37, 0x4A, 0x4E, 0x1C, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52,
         0x53,
     ];
-    let e0 = matches!(usage, 0x46 | 0x49..=0x52 | 0x54 | 0x58 | 0x65 | 0x66 | 0xE3 | 0xE4 | 0xE6 | 0xE7);
+    let e0 = matches!(usage, 0x46 | 0x49..=0x52 | 0x54 | 0x58 | 0x65 | 0x66 | 0x7F..=0x81 | 0xE3 | 0xE4 | 0xE6 | 0xE7);
     let code = match usage {
         0x04..=0x63 => MAIN[usize::from(usage - 0x04)],
         0x64 => 0x56, // non-US \ |
@@ -236,6 +278,9 @@ pub fn scan_code(usage: u8) -> Option<(u8, bool)> {
         0x67 => 0x59, // keypad =
         0x68..=0x72 => 0x64 + (usage - 0x68), // F13-F23
         0x73 => 0x76,                          // F24
+        0x7F => 0x20,                          // Mute
+        0x80 => 0x30,                          // Volume Up
+        0x81 => 0x2E,                          // Volume Down
         0x85 => 0x7E,                          // keypad , (Brazil)
         0x87 => 0x73,                          // International1 (Ro)
         0x88 => 0x70,                          // International2 (Katakana/Hiragana)
@@ -290,17 +335,18 @@ impl Field {
     }
 }
 
-/// Where a pointing device puts its buttons, motion and wheel.
+/// Where a pointing device puts its buttons, motion and wheels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
     /// The report's ID (its first byte), or 0 if the device uses none.
     pub report_id: u8,
-    /// Bit offset of button 1 (buttons follow, one bit each) and their
-    /// count (at most 5 are used).
-    pub buttons: Option<(u32, u8)>,
+    /// Bit offsets of buttons 1 to 5, one bit each.
+    pub buttons: [Option<u32>; 5],
     pub x: Field,
     pub y: Field,
     pub wheel: Option<Field>,
+    /// The horizontal wheel, positive to the right.
+    pub pan: Option<Field>,
     pub absolute: bool,
 }
 
@@ -308,17 +354,104 @@ impl Layout {
     /// The boot protocol's mouse report: buttons, X, Y (one byte each).
     pub fn boot_mouse() -> Layout {
         let axis = |offset| Field { offset, size: 8, min: -127, max: 127, relative: true };
-        Layout { report_id: 0, buttons: Some((0, 3)), x: axis(8), y: axis(16), wheel: None, absolute: false }
+        Layout { buttons: [Some(0), Some(1), Some(2), None, None], x: axis(8), y: axis(16), ..Layout::default() }
     }
 }
 
-const PAGE_DESKTOP: u32 = 0x01;
-const PAGE_BUTTON: u32 = 0x09;
-const USAGE_POINTER: u32 = 0x01;
-const USAGE_MOUSE: u32 = 0x02;
-const USAGE_X: u32 = 0x30;
-const USAGE_Y: u32 = 0x31;
-const USAGE_WHEEL: u32 = 0x38;
+/// The media keys: their usages on the consumer page (the page in the high
+/// half) and the set 1 scan codes, all after E0, that Windows gives them
+/// (Microsoft's table of scan codes in "Keyboard Input Overview").
+#[rustfmt::skip]
+const MEDIA_KEYS: [(u32, u8); 18] = [
+    (0x000C_00B5, 0x19), // next track
+    (0x000C_00B6, 0x10), // previous track
+    (0x000C_00B7, 0x24), // stop
+    (0x000C_00CD, 0x22), // play/pause
+    (0x000C_00E2, 0x20), // mute
+    (0x000C_00E9, 0x30), // volume up
+    (0x000C_00EA, 0x2E), // volume down
+    (0x000C_0183, 0x6D), // media player
+    (0x000C_018A, 0x6C), // mail
+    (0x000C_0192, 0x21), // calculator
+    (0x000C_0194, 0x6B), // my computer
+    (0x000C_0221, 0x65), // browser: search
+    (0x000C_0223, 0x32), // home
+    (0x000C_0224, 0x6A), // back
+    (0x000C_0225, 0x69), // forward
+    (0x000C_0226, 0x68), // stop
+    (0x000C_0227, 0x67), // refresh
+    (0x000C_022A, 0x66), // favourites
+];
+
+/// Most media fields taken from one descriptor (a keyboard has one bit for
+/// each of its keys, or one array of a few slots).
+pub const MAX_MEDIA_FIELDS: usize = 64;
+
+/// How a field names media keys (as bits: bit n is `MEDIA_KEYS[n]`).
+#[derive(Clone, Copy, Debug)]
+enum Keys {
+    /// The field is one key: held while it is not 0.
+    One(u32),
+    /// The field is the first of `slots` array slots, each holding the
+    /// value of a key held; `values` are the media keys' values.
+    Array { slots: u32, values: [Option<i32>; MEDIA_KEYS.len()] },
+}
+
+/// A field of a consumer control's report.
+#[derive(Clone, Copy, Debug)]
+pub struct MediaField {
+    report_id: u8,
+    field: Field,
+    keys: Keys,
+    /// The keys held in its last report.
+    held: u32,
+}
+
+impl MediaField {
+    /// The keys held in `report` (without the report ID byte); None if the
+    /// report ends before the field does.
+    fn read(&self, report: &[u8]) -> Option<u32> {
+        match &self.keys {
+            Keys::One(key) => self.field.get(report).map(|v| if v != 0 { *key } else { 0 }),
+            Keys::Array { slots, values } => {
+                let mut held = 0;
+                for s in 0..*slots {
+                    let slot = Field { offset: self.field.offset + s * u32::from(self.field.size), ..self.field };
+                    let v = slot.get(report)?;
+                    if let Some(k) = values.iter().position(|&key| key == Some(v)) {
+                        held |= 1 << k;
+                    }
+                }
+                Some(held)
+            }
+        }
+    }
+}
+
+/// What an interface's reports hold that is understood here: a pointer,
+/// media keys, or both.
+#[derive(Clone, Debug, Default)]
+pub struct Reports {
+    pub pointer: Option<Layout>,
+    pub media: Vec<MediaField>,
+}
+
+impl From<Layout> for Reports {
+    fn from(l: Layout) -> Reports {
+        Reports { pointer: Some(l), media: Vec::new() }
+    }
+}
+
+// Usages, with their page in the high half.
+const USAGE_POINTER: u32 = 0x0001_0001;
+const USAGE_MOUSE: u32 = 0x0001_0002;
+const USAGE_X: u32 = 0x0001_0030;
+const USAGE_Y: u32 = 0x0001_0031;
+const USAGE_WHEEL: u32 = 0x0001_0038;
+const USAGE_BUTTON_1: u32 = 0x0009_0001;
+const USAGE_BUTTON_5: u32 = 0x0009_0005;
+const USAGE_CONSUMER_CONTROL: u32 = 0x000C_0001;
+const USAGE_AC_PAN: u32 = 0x000C_0238;
 
 #[derive(Clone, Copy, Default)]
 struct Globals {
@@ -330,33 +463,114 @@ struct Globals {
     id: u8,
 }
 
+impl Globals {
+    /// The fields of an input item at bit `base` of its report, as many as
+    /// lie within [`MAX_REPORT_BITS`].
+    fn fields(self, base: u32, relative: bool) -> impl Iterator<Item = (u32, Field)> {
+        let fit = MAX_REPORT_BITS.saturating_sub(base).checked_div(self.size).unwrap_or(0);
+        (0..self.count.min(fit)).map(move |k| {
+            let offset = base + k * self.size;
+            (k, Field { offset, size: self.size.min(32) as u8, min: self.min, max: self.max, relative })
+        })
+    }
+}
+
+/// The usages given for the next main item: a list or a range.
+#[derive(Default)]
+struct Usages {
+    list: Vec<u32>,
+    min: Option<u32>,
+    max: Option<u32>,
+}
+
+impl Usages {
+    /// `usage` with its page: its own (an extended usage) or `page`.
+    fn full(usage: u32, page: u32) -> u32 {
+        if usage > 0xFFFF { usage } else { page << 16 | usage }
+    }
+
+    /// The usage of field `k` (the last one goes for all that follow).
+    fn get(&self, k: u32, page: u32) -> Option<u32> {
+        if let Some(last) = self.list.last() {
+            return Some(Self::full(*self.list.get(k as usize).unwrap_or(last), page));
+        }
+        let max = self.max.map_or(u32::MAX, |m| Self::full(m, page));
+        self.min.map(|m| Self::full(m, page).saturating_add(k).min(max))
+    }
+
+    /// Where `usage` is among them, as an array field counts them.
+    fn position(&self, usage: u32, page: u32) -> Option<u32> {
+        if !self.list.is_empty() {
+            return self.list.iter().position(|&u| Self::full(u, page) == usage).map(|p| p as u32);
+        }
+        let max = self.max.map_or(u32::MAX, |m| Self::full(m, page));
+        usage.checked_sub(Self::full(self.min?, page)).filter(|_| usage <= max)
+    }
+
+    fn clear(&mut self) {
+        self.list.clear();
+        self.min = None;
+        self.max = None;
+    }
+}
+
+/// What an application collection is for.
+#[derive(Clone, Copy)]
+enum App {
+    Other,
+    Pointer,
+    Consumer,
+}
+
+/// The pointer fields found in the reports with one ID.
+#[derive(Default)]
+struct Found {
+    id: u8,
+    buttons: [Option<u32>; 5],
+    x: Option<Field>,
+    y: Option<Field>,
+    wheel: Option<Field>,
+    pan: Option<Field>,
+}
+
+impl Found {
+    /// The layout, if both axes are there and make sense.
+    fn layout(self) -> Option<Layout> {
+        let (x, y) = (self.x?, self.y?);
+        if x.relative != y.relative || (!x.relative && (x.max <= x.min || y.max <= y.min)) {
+            return None;
+        }
+        Some(Layout {
+            report_id: self.id,
+            buttons: self.buttons,
+            x,
+            y,
+            wheel: self.wheel.filter(|w| w.relative),
+            pan: self.pan.filter(|p| p.relative),
+            absolute: !x.relative,
+        })
+    }
+}
+
 /// The longest input report looked into, in bits: an interrupt
 /// transfer's packet is at most 1024 bytes. Fields past it cannot be read,
 /// and a descriptor's Report Count (up to 2^32 - 1) is not followed past it.
 const MAX_REPORT_BITS: u32 = 1024 * 8;
 
-/// Finds the pointer fields of a report descriptor: the first report
-/// with X and Y in an application collection of a mouse or a pointer.
-/// None if there is no such report (or the descriptor is malformed).
-pub fn parse(desc: &[u8]) -> Option<Layout> {
+/// Finds the fields of a report descriptor that are understood here: the
+/// first report with X and Y in an application collection of a mouse or a
+/// pointer, and the media keys of the consumer controls. None if there are
+/// neither (or the descriptor is malformed).
+pub fn parse(desc: &[u8]) -> Option<Reports> {
     let mut g = Globals::default();
     let mut stack: Vec<Globals> = Vec::new();
-    let mut usages: Vec<u32> = Vec::new();
-    let (mut usage_min, mut usage_max) = (None::<u32>, None::<u32>);
+    let mut usages = Usages::default();
     // Bits of input data so far, per report ID.
     let mut offsets = [0u32; 256];
-    let mut uses_ids = false;
     let mut depth = 0u32;
-    let mut app_ok = false;
-    // Per report ID found: x, y, wheel, buttons.
-    struct Found {
-        id: u8,
-        x: Option<Field>,
-        y: Option<Field>,
-        wheel: Option<Field>,
-        buttons: Option<(u32, u8)>,
-    }
+    let mut app = App::Other;
     let mut found: Vec<Found> = Vec::new();
+    let mut media: Vec<MediaField> = Vec::new();
     let mut i = 0;
     while i < desc.len() {
         let prefix = desc[i];
@@ -387,68 +601,31 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                 // Input.
                 let constant = unsigned & 1 != 0;
                 let variable = unsigned & 2 != 0;
-                let relative = unsigned & 4 != 0;
-                let id = usize::from(g.id);
-                let base = offsets[id];
-                if !constant && variable && app_ok && g.size > 0 {
-                    for k in 0..g.count {
-                        let Some(offset) = k.checked_mul(g.size).and_then(|o| o.checked_add(base)).filter(|o| o.saturating_add(g.size) <= MAX_REPORT_BITS)
-                        else {
-                            break;
-                        };
-                        let usage = if !usages.is_empty() {
-                            Some(usages[(k as usize).min(usages.len() - 1)])
-                        } else {
-                            usage_min.map(|m| m.saturating_add(k).min(usage_max.unwrap_or(u32::MAX)))
-                        };
-                        let Some(u) = usage else { continue };
-                        let page = if u > 0xFFFF { u >> 16 } else { g.page };
-                        let id_ = u & 0xFFFF;
-                        let field = Field {
-                            offset,
-                            size: g.size.min(32) as u8,
-                            min: g.min,
-                            max: g.max,
-                            relative,
-                        };
-                        let f = match found.iter_mut().position(|f| f.id == g.id) {
-                            Some(p) => &mut found[p],
-                            None => {
-                                found.push(Found { id: g.id, x: None, y: None, wheel: None, buttons: None });
-                                found.last_mut().unwrap()
-                            }
-                        };
-                        match (page, id_) {
-                            (PAGE_DESKTOP, USAGE_X) if f.x.is_none() => f.x = Some(field),
-                            (PAGE_DESKTOP, USAGE_Y) if f.y.is_none() => f.y = Some(field),
-                            (PAGE_DESKTOP, USAGE_WHEEL) if f.wheel.is_none() => f.wheel = Some(field),
-                            (PAGE_BUTTON, 1..=5) if g.size == 1 => match f.buttons {
-                                None if id_ == 1 => f.buttons = Some((field.offset, 1)),
-                                Some((o, n)) if field.offset == o + u32::from(n) && id_ == u32::from(n) + 1 => {
-                                    f.buttons = Some((o, n + 1));
-                                }
-                                _ => {}
-                            },
-                            _ => {}
-                        }
-                    }
+                let offset = &mut offsets[usize::from(g.id)];
+                let fields = g.fields(*offset, unsigned & 4 != 0);
+                *offset = offset.saturating_add(g.size.saturating_mul(g.count));
+                match app {
+                    App::Pointer if !constant && variable => pointer_fields(&mut found, &g, &usages, fields),
+                    App::Consumer if !constant => media_fields(&mut media, &g, &usages, variable, fields),
+                    _ => {}
                 }
-                offsets[id] = base.saturating_add(g.size.saturating_mul(g.count));
             }
             (0, 0xA) => {
                 // Collection: an application collection says what the
                 // device is.
                 if depth == 0 {
-                    let u = usages.first().copied().or(usage_min).unwrap_or(0);
-                    let page = if u > 0xFFFF { u >> 16 } else { g.page };
-                    app_ok = page == PAGE_DESKTOP && matches!(u & 0xFFFF, USAGE_MOUSE | USAGE_POINTER);
+                    app = match usages.get(0, g.page) {
+                        Some(USAGE_MOUSE | USAGE_POINTER) => App::Pointer,
+                        Some(USAGE_CONSUMER_CONTROL) => App::Consumer,
+                        _ => App::Other,
+                    };
                 }
                 depth += 1;
             }
             (0, 0xC) => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    app_ok = false;
+                    app = App::Other;
                 }
             }
             (0, _) => {}
@@ -462,48 +639,84 @@ pub fn parse(desc: &[u8]) -> Option<Layout> {
                 }
             }
             (1, 0x7) => g.size = unsigned,
-            (1, 0x8) => {
-                g.id = unsigned as u8;
-                uses_ids = true;
-            }
+            (1, 0x8) => g.id = unsigned as u8,
             (1, 0x9) => g.count = unsigned,
             (1, 0xA) => stack.push(g),
             (1, 0xB) => g = stack.pop()?,
             (1, _) => {}
             // Local items (an extended usage carries its page in the high
             // half).
-            (2, 0x0) => usages.push(if size == 4 { unsigned } else { unsigned & 0xFFFF }),
-            (2, 0x1) => usage_min = Some(unsigned),
-            (2, 0x2) => usage_max = Some(unsigned),
+            (2, 0x0) => usages.list.push(unsigned),
+            (2, 0x1) => usages.min = Some(unsigned),
+            (2, 0x2) => usages.max = Some(unsigned),
             (2, _) => {}
             _ => {}
         }
         if kind == 0 {
             usages.clear();
-            usage_min = None;
-            usage_max = None;
         }
     }
-    let f = found.into_iter().find(|f| f.x.is_some() && f.y.is_some())?;
-    let (x, y) = (f.x?, f.y?);
-    if x.relative != y.relative || (!x.relative && (x.max <= x.min || y.max <= y.min)) {
-        return None;
-    }
-    Some(Layout {
-        report_id: if uses_ids { f.id } else { 0 },
-        buttons: f.buttons,
-        x,
-        y,
-        wheel: f.wheel.filter(|w| w.relative),
-        absolute: !x.relative,
-    })
+    let pointer = found.into_iter().find(|f| f.x.is_some() && f.y.is_some()).and_then(Found::layout);
+    (pointer.is_some() || !media.is_empty()).then_some(Reports { pointer, media })
 }
 
-// ------------------------------------------------------------ pointers ----
+/// Takes the pointer's fields of an input item with variable fields.
+fn pointer_fields(found: &mut Vec<Found>, g: &Globals, usages: &Usages, fields: impl Iterator<Item = (u32, Field)>) {
+    let at = found.iter().position(|f| f.id == g.id).unwrap_or_else(|| {
+        found.push(Found { id: g.id, ..Found::default() });
+        found.len() - 1
+    });
+    let f = &mut found[at];
+    for (k, field) in fields {
+        let Some(usage) = usages.get(k, g.page) else { break };
+        let slot = match usage {
+            USAGE_X => &mut f.x,
+            USAGE_Y => &mut f.y,
+            USAGE_WHEEL => &mut f.wheel,
+            USAGE_AC_PAN => &mut f.pan,
+            USAGE_BUTTON_1..=USAGE_BUTTON_5 if g.size == 1 => {
+                f.buttons[(usage - USAGE_BUTTON_1) as usize].get_or_insert(field.offset);
+                continue;
+            }
+            _ => continue,
+        };
+        slot.get_or_insert(field);
+    }
+}
 
-/// A mouse or a tablet.
+/// Takes the media keys of a consumer control's input item: a field for
+/// each key (`variable`), or an array.
+fn media_fields(media: &mut Vec<MediaField>, g: &Globals, usages: &Usages, variable: bool, mut fields: impl Iterator<Item = (u32, Field)>) {
+    if variable {
+        for (k, field) in fields {
+            let Some(usage) = usages.get(k, g.page).filter(|_| media.len() < MAX_MEDIA_FIELDS) else { break };
+            if let Some(n) = MEDIA_KEYS.iter().position(|key| key.0 == usage) {
+                media.push(MediaField { report_id: g.id, field, keys: Keys::One(1 << n), held: 0 });
+            }
+        }
+        return;
+    }
+    let Some((_, field)) = fields.next() else { return };
+    // An array that does not end within a report cannot be read.
+    if fields.count() as u32 + 1 != g.count || g.size > 32 || media.len() >= MAX_MEDIA_FIELDS {
+        return;
+    }
+    // The logical minimum stands for the first usage, and so on.
+    let values = MEDIA_KEYS.map(|(usage, _)| {
+        let n = usages.position(usage, g.page)?;
+        i32::try_from(i64::from(g.min) + i64::from(n)).ok().filter(|&v| v <= g.max)
+    });
+    if values.iter().any(Option::is_some) {
+        media.push(MediaField { report_id: g.id, field, keys: Keys::Array { slots: g.count, values }, held: 0 });
+    }
+}
+
+// ---------------------------------------------- pointers and media keys ----
+
+/// A mouse or a tablet, media keys, or both in one interface.
 pub struct Pointer {
-    pub layout: Layout,
+    pub layout: Option<Layout>,
+    media: Vec<MediaField>,
     /// Decoding boot reports instead (the mouse was put in the boot
     /// protocol).
     pub boot: bool,
@@ -511,43 +724,66 @@ pub struct Pointer {
     buttons: u32,
     /// Last absolute position (scaled), for tablets.
     at: Option<(i32, i32)>,
+    mouse: Listed,
+    keyboard: Listed,
 }
 
 /// What one report means: (dx or x, dy or y, button transitions, wheel,
 /// buttons held, absolute).
 pub type Decoded = (i32, i32, u16, i16, u32, bool);
 
+/// The report in `data` without its ID byte, if its ID is `id` (0: the
+/// device uses none).
+fn body(id: u8, data: &[u8]) -> Option<&[u8]> {
+    if id == 0 {
+        return Some(data);
+    }
+    data.split_first().filter(|(first, _)| **first == id).map(|(_, rest)| rest)
+}
+
+/// Wheel notches in WHEEL_DELTA units.
+fn turned(notches: i32) -> i16 {
+    (notches.clamp(-273, 273) * i32::from(abi::WHEEL_DELTA)) as i16
+}
+
 impl Pointer {
-    pub fn new(layout: Layout, interface: u8) -> Pointer {
-        Pointer { layout, boot: false, interface, buttons: 0, at: None }
+    pub fn new(reports: impl Into<Reports>, interface: u8) -> Pointer {
+        let Reports { pointer, media } = reports.into();
+        Pointer { layout: pointer, media, boot: false, interface, buttons: 0, at: None, mouse: Listed(0), keyboard: Listed(0) }
     }
 
-    /// Decodes a report; None if it says nothing new (or belongs to
-    /// another report ID).
+    /// Lists the mouse, and the media keys as a keyboard, for raw input.
+    fn list(&mut self, info: &Info) {
+        let interface = self.interface.into();
+        if let Some(l) = self.layout {
+            let buttons = l.buttons.iter().flatten().count() as u16;
+            let hwheel = l.pan.is_some().into();
+            self.mouse = Listed::new(info, RawDevice { kind: TYPE_MOUSE, interface, buttons, hwheel, ..RawDevice::default() });
+        }
+        if !self.media.is_empty() {
+            self.keyboard = Listed::new(info, RawDevice { kind: TYPE_KEYBOARD, interface, ..RawDevice::default() });
+        }
+    }
+
+    /// The layout of the reports the mouse sends now.
+    fn current(&self) -> Option<Layout> {
+        if self.boot { Some(Layout::boot_mouse()) } else { self.layout }
+    }
+
+    /// Decodes a report but for the horizontal wheel; None if it says
+    /// nothing new (or belongs to another report ID).
     pub fn decode(&mut self, data: &[u8]) -> Option<Decoded> {
-        let boot = Layout::boot_mouse();
-        let l = if self.boot { &boot } else { &self.layout };
-        let report = if l.report_id != 0 {
-            if data.first() != Some(&l.report_id) {
-                return None;
-            }
-            &data[1..]
-        } else {
-            data
-        };
+        let l = self.current()?;
+        let report = body(l.report_id, data)?;
         let mut buttons = 0u32;
-        if let Some((o, n)) = l.buttons {
-            for b in 0..u32::from(n.min(5)) {
-                let bit = o + b;
-                if report.get((bit / 8) as usize).is_some_and(|v| v & (1 << (bit % 8)) != 0) {
-                    buttons |= 1 << b;
-                }
+        for (b, bit) in l.buttons.iter().enumerate() {
+            if bit.is_some_and(|bit| report.get((bit / 8) as usize).is_some_and(|v| v & (1 << (bit % 8)) != 0)) {
+                buttons |= 1 << b;
             }
         }
         let x = l.x.get(report)?;
         let y = l.y.get(report)?;
-        let wheel = l.wheel.and_then(|w| w.get(report)).unwrap_or(0);
-        let wheel = (wheel.clamp(-273, 273) * i32::from(abi::WHEEL_DELTA)) as i16;
+        let wheel = turned(l.wheel.and_then(|w| w.get(report)).unwrap_or(0));
         let changed = buttons ^ self.buttons;
         self.buttons = buttons;
         let mut code = if wheel != 0 { abi::MOUSE_WHEEL } else { 0 };
@@ -562,7 +798,7 @@ impl Pointer {
                 code |= if buttons & bit != 0 { down } else { up };
             }
         }
-        if l.absolute && !self.boot {
+        if l.absolute {
             let scale = |v: i32, f: &Field| {
                 let span = i64::from(f.max) - i64::from(f.min);
                 ((i64::from(v.clamp(f.min, f.max)) - i64::from(f.min)) * 65535 / span) as i32
@@ -581,14 +817,52 @@ impl Pointer {
         }
     }
 
-    /// A report from the interrupt pipe: the event goes to the raw input
-    /// queue.
+    /// The horizontal wheel's turn in a report just [decoded](Self::decode),
+    /// as an event of its own: no motion (a tablet stays where it is) and
+    /// no button transitions.
+    pub fn pan(&self, data: &[u8]) -> Option<Decoded> {
+        let l = self.current()?;
+        let wheel = turned(l.pan?.get(body(l.report_id, data)?)?);
+        if wheel == 0 {
+            return None;
+        }
+        let (x, y) = if l.absolute { self.at? } else { (0, 0) };
+        Some((x, y, abi::MOUSE_WHEEL, wheel, self.buttons, l.absolute))
+    }
+
+    /// The media keys a report says went up and went down (bit n is
+    /// `MEDIA_KEYS[n]`).
+    pub fn media(&mut self, data: &[u8]) -> (u32, u32) {
+        if self.boot {
+            return (0, 0);
+        }
+        let (mut before, mut after) = (0, 0);
+        for f in &mut self.media {
+            before |= f.held;
+            if let Some(held) = body(f.report_id, data).and_then(|report| f.read(report)) {
+                f.held = held;
+            }
+            after |= f.held;
+        }
+        (before & !after, after & !before)
+    }
+
+    /// A report from the interrupt pipe: its events go to the raw input
+    /// queue. (InputEvent has one wheel, so a report with both makes two
+    /// events.)
     pub fn report(&mut self, data: &[u8]) {
-        if let Some((x, y, code, wheel, buttons, absolute)) = self.decode(data) {
-            if absolute {
-                gui::input::absolute(x, y, code, wheel, buttons, abi::DEVICE_USB);
-            } else {
-                gui::input::pointer(x, y, code, wheel, buttons, abi::DEVICE_USB);
+        for (event, wheel_flag) in [(self.decode(data), 0), (self.pan(data), abi::MOUSE_HWHEEL)] {
+            if let Some((x, y, code, wheel, buttons, absolute)) = event {
+                let motion = if absolute { abi::MOUSE_MOVE_ABSOLUTE } else { abi::MOUSE_MOVE_RELATIVE };
+                gui::input::pointer_from(self.mouse.0, abi::DEVICE_USB, motion | wheel_flag, x, y, code, wheel, buttons);
+            }
+        }
+        let (up, down) = self.media(data);
+        for (keys, flags) in [(up, abi::KEY_E0 | abi::KEY_BREAK), (down, abi::KEY_E0)] {
+            for (n, (_, code)) in MEDIA_KEYS.iter().enumerate() {
+                if keys & (1 << n) != 0 {
+                    gui::input::key_from(self.keyboard.0, *code, flags, abi::DEVICE_USB);
+                }
             }
         }
     }

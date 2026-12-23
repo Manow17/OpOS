@@ -26,7 +26,7 @@ pub const CAPACITY: usize = 1024;
 
 /// An event with every field zero.
 pub const EMPTY: InputEvent =
-    InputEvent { time: 0, sequence: 0, kind: 0, device: 0, flags: 0, code: 0, wheel: 0, buttons: 0, x: 0, y: 0 };
+    InputEvent { time: 0, sequence: 0, kind: 0, device: 0, flags: 0, code: 0, wheel: 0, buttons: 0, x: 0, y: 0, instance: 0, extra: 0 };
 
 /// A ring of the last `N` events and the count of all events pushed.
 pub struct Ring<const N: usize> {
@@ -108,46 +108,30 @@ pub fn push_all(list: &[InputEvent]) {
 /// A key went down or up: scan code `code` (set 1, without the break
 /// bit) with `KEY_*` flags.
 pub fn key(code: u8, flags: u16, device: u8) {
+    key_from(0, code, flags, device);
+}
+
+/// [`key`], from the USB keyboard with raw input handle `handle`.
+pub fn key_from(handle: u32, code: u8, flags: u16, device: u8) {
     KEYS.fetch_add(1, Ordering::Relaxed);
-    push(InputEvent { time: cpu::rdtsc(), kind: abi::INPUT_KEYBOARD, device, flags, code: u16::from(code), ..EMPTY });
+    push(InputEvent { time: cpu::rdtsc(), kind: abi::INPUT_KEYBOARD, device, flags, code: u16::from(code), instance: handle, ..EMPTY });
 }
 
 /// A relative pointer device moved by (`dx`, `dy`) (positive to the right
 /// and down), changed buttons (`MOUSE_*` transitions in `code`), now holds
 /// `buttons`, and turned its wheel by `wheel` (WHEEL_DELTA per notch).
 pub fn pointer(dx: i32, dy: i32, code: u16, wheel: i16, buttons: u32, device: u8) {
-    POINTER.fetch_add(1, Ordering::Relaxed);
-    push(InputEvent {
-        time: cpu::rdtsc(),
-        kind: abi::INPUT_MOUSE,
-        device,
-        flags: abi::MOUSE_MOVE_RELATIVE,
-        code,
-        wheel,
-        buttons,
-        x: dx,
-        y: dy,
-        ..EMPTY
-    });
+    pointer_from(0, device, abi::MOUSE_MOVE_RELATIVE, dx, dy, code, wheel, buttons);
 }
 
-/// An absolute pointer (the USB tablet) is at (`x`, `y`), each scaled to
-/// 0-65535 across the screen, changed buttons (`MOUSE_*` transitions in
-/// `code`), now holds `buttons`, and turned its wheel by `wheel`.
-pub fn absolute(x: i32, y: i32, code: u16, wheel: i16, buttons: u32, device: u8) {
+/// [`pointer`] from the USB device with raw input handle `handle`. `flags`:
+/// `MOUSE_HWHEEL` when `wheel` is the horizontal one's; with
+/// `MOUSE_MOVE_ABSOLUTE` (the USB tablet) it is at (`x`, `y`), each scaled
+/// to 0-65535 across the screen.
+#[allow(clippy::too_many_arguments)]
+pub fn pointer_from(handle: u32, device: u8, flags: u16, x: i32, y: i32, code: u16, wheel: i16, buttons: u32) {
     POINTER.fetch_add(1, Ordering::Relaxed);
-    push(InputEvent {
-        time: cpu::rdtsc(),
-        kind: abi::INPUT_MOUSE,
-        device,
-        flags: abi::MOUSE_MOVE_ABSOLUTE,
-        code,
-        wheel,
-        buttons,
-        x,
-        y,
-        ..EMPTY
-    });
+    push(InputEvent { time: cpu::rdtsc(), kind: abi::INPUT_MOUSE, device, flags, code, wheel, buttons, x, y, instance: handle, ..EMPTY });
 }
 
 /// Sequence number the next event will get (= events pushed since boot).
