@@ -528,6 +528,8 @@ static void harm(void)
             fail("a bad program ended by itself", i);
         TerminateProcess(children[i], 7);
     }
+    /* The kernel says when each has ended: not into the line below. */
+    WaitForMultipleObjects(4, children, TRUE, INFINITE);
     printf("mixplay: harm all_at=%lld killed_at=%lld of=%u\n", (long long)all, (long long)killed, p.frames);
     report("harm", &p);
 }
