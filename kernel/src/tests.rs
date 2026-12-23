@@ -119,6 +119,7 @@ const TESTS: Tests = &[
     ("join_reclaims_thread_stacks", join_reclaims_thread_stacks),
     ("kernel_stack_has_guard_page", kernel_stack_has_guard_page),
     ("tlb_shootdown_reaches_every_cpu", tlb_shootdown_reaches_every_cpu),
+    ("tlb_shootdown_waits_for_a_slow_cpu", tlb_shootdown_waits_for_a_slow_cpu),
     ("idle_cpus_stay_asleep", idle_cpus_stay_asleep),
     ("clock_calibration", clock_calibration),
     ("keyboard_scancode_translation", keyboard_scancode_translation),
@@ -1294,6 +1295,39 @@ fn tlb_shootdown_reaches_every_cpu() -> TestResult {
     check!(saw == n as u64, "only {saw} of {n} CPUs could read the page before unmap");
     check!(faulted == n as u64, "{} CPUs still read the page after unmap", n as u64 - faulted);
     check!(n == 1 || smp::shootdown_count() > before, "no shootdown was sent");
+    Ok(())
+}
+
+/// A CPU that answers late (here with interrupts off, on a busy host without
+/// any time) holds a shootdown up and is no reason to panic.
+fn tlb_shootdown_waits_for_a_slow_cpu() -> TestResult {
+    const SLOW_US: u64 = 1_500_000;
+    let me = sched::current();
+    let others = percpu::online_count() - 1;
+    if others == 0 {
+        return Ok(());
+    }
+    let off = Arc::new(AtomicU64::new(0));
+    let o = off.clone();
+    let slow = sched::spawn_with("slow", me.priority() + 1, Some(1), move || {
+        cpu::disable_interrupts();
+        o.store(cpu::rdtsc(), Ordering::Release);
+        time::busy_wait_us(SLOW_US);
+        cpu::enable_interrupts();
+    });
+    let result = Arc::new(AtomicU64::new(0));
+    let r = result.clone();
+    sched::spawn_with("shooter", me.priority() + 1, Some(0), move || {
+        while off.load(Ordering::Acquire) == 0 {
+            sched::sleep_ms(1);
+        }
+        smp::serialize_all_cpus();
+        r.store(cpu::rdtsc() - off.load(Ordering::Acquire), Ordering::Release);
+    })
+    .join();
+    slow.join();
+    let took = time::ticks_to_us(result.load(Ordering::Acquire));
+    check!(took >= SLOW_US, "the shootdown was over after {took} us, before the slow CPU answered");
     Ok(())
 }
 

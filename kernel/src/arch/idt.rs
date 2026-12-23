@@ -266,8 +266,10 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
         // An NMI can arrive anywhere, including the instructions around
         // `swapgs` where GS still holds the user base, so it must not touch
         // per-CPU data. Nothing else is needed: OpOS only sends NMIs when it
-        // panics, and a hardware NMI is counted and otherwise ignored.
+        // panics or is about to, and a hardware NMI is counted and otherwise
+        // ignored.
         NMIS.fetch_add(1, Ordering::Relaxed);
+        smp::on_nmi(frame.rip);
         return;
     }
     let cpu = percpu::ready().then(percpu::this);

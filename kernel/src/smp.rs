@@ -14,7 +14,7 @@ use crate::sync::SpinLock;
 use crate::{acpi, boot, sched, time, timer};
 use alloc::boxed::Box;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use opos_bootinfo::MemoryKind;
 
 global_asm!(
@@ -356,6 +356,41 @@ pub fn tlb_shootdown(addr: u64) {
     tlb_shootdown_mask(addr, u64::MAX);
 }
 
+/// How long (in seconds) the others may take. Interrupts are never off for
+/// long, but a virtual machine's host may leave a processor without time
+/// for more than a second when it is busy.
+const SHOOTDOWN_LIMIT: u64 = 10;
+
+/// Where the CPU that was asked last by [`whereabouts`] was: its `rip`, once
+/// it has answered.
+static WHERE: AtomicU64 = AtomicU64::new(0);
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Called by a CPU that takes an NMI at `rip` while nobody panics.
+pub fn on_nmi(rip: u64) {
+    if ASKED.swap(false, Ordering::AcqRel) {
+        WHERE.store(rip, Ordering::Release);
+    }
+}
+
+/// Where the first CPU of `mask` is, whatever it does; None if it does not
+/// even take an NMI (it gets no time).
+fn whereabouts(mask: u64) -> Option<u64> {
+    let p = percpu::online().find(|p| mask & (1 << p.index) != 0)?;
+    WHERE.store(0, Ordering::Release);
+    ASKED.store(true, Ordering::Release);
+    apic::send_nmi(p.apic_id);
+    let end = cpu::rdtsc() + time::us_to_ticks(100_000);
+    while cpu::rdtsc() < end {
+        let rip = WHERE.load(Ordering::Acquire);
+        if rip != 0 {
+            return Some(rip);
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
 /// Like [`tlb_shootdown`], but only for the CPUs in `mask` (bit = CPU index)
 /// plus the current one. `addr` may be [`FLUSH_ALL`].
 pub fn tlb_shootdown_mask(addr: u64, mask: u64) {
@@ -383,20 +418,26 @@ pub fn tlb_shootdown_mask(addr: u64, mask: u64) {
     };
     // No allocation on this path: it runs when memory may be exhausted.
     let me = percpu::this().index;
-    let is_target = |p: &PerCpu| p.index != me && mask & (1 << p.index) != 0;
+    // Taken once, so that the count and the requests agree while CPUs come
+    // online.
+    let targets = percpu::online().filter(|p| p.index != me && mask & (1 << p.index) != 0).fold(0u64, |m, p| m | 1 << p.index);
+    let is_target = |p: &PerCpu| targets & (1 << p.index) != 0;
     SHOOTDOWN_ADDR.store(addr, Ordering::Release);
-    SHOOTDOWN_ACKS.store(percpu::online().filter(|p| is_target(p)).count(), Ordering::Release);
+    SHOOTDOWN_ACKS.store(targets.count_ones() as usize, Ordering::Release);
     for p in percpu::online().filter(|p| is_target(p)) {
         p.tlb_pending.store(true, Ordering::Release);
         apic::send_ipi(p.apic_id, vectors::TLB_SHOOTDOWN);
     }
-    let give_up = cpu::rdtsc() + time::tsc_hz(); // 1 s
+    let give_up = cpu::rdtsc() + SHOOTDOWN_LIMIT * time::tsc_hz();
     while SHOOTDOWN_ACKS.load(Ordering::Acquire) != 0 {
         if cpu::rdtsc() > give_up {
             let stuck = percpu::online()
                 .filter(|p| is_target(p) && p.tlb_pending.load(Ordering::Relaxed))
                 .fold(0u64, |m, p| m | 1 << p.index);
-            panic!("TLB shootdown of {addr:#x} timed out; CPUs (mask) {stuck:#x} did not respond");
+            match whereabouts(stuck) {
+                Some(rip) => panic!("TLB shootdown of {addr:#x} timed out; CPUs (mask) {stuck:#x} did not respond, the first is at {rip:#x}"),
+                None => panic!("TLB shootdown of {addr:#x} timed out; CPUs (mask) {stuck:#x} did not respond, the first not even to an NMI"),
+            }
         }
         core::hint::spin_loop();
     }
