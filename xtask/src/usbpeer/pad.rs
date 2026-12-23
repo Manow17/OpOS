@@ -23,7 +23,8 @@ pub enum Kind {
     /// A cheap pad (0079:0006) whose first four buttons are Y, B, A, X.
     Old,
     /// A DualShock 4 (054c:05c4): report 1 of 64 bytes, rumble in output
-    /// report 5.
+    /// report 5. Report 2, as long, says nothing of its controls and comes
+    /// only as `padN:raw`.
     Ds4,
     /// A DualSense (054c:0ce6): report 1 of 64 bytes, rumble in output
     /// report 2.
@@ -127,7 +128,7 @@ fn report_descriptor(kind: Kind) -> Vec<u8> {
             &[0x05, 0x01, 0x09, 0x33, 0x09, 0x34, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02], // Rx Ry
             &[0x06, 0x00, 0xFF, 0x09, 0x21, 0x95, 0x36, 0x81, 0x02], // sensors
             &[0x85, 0x05, 0x09, 0x22, 0x95, 0x1F, 0x91, 0x02], // output report 5
-            &[0x85, 0x02, 0x09, 0x24, 0x95, 0x24, 0xB1, 0x02, 0xC0], // feature report 2
+            &[0x85, 0x02, 0x09, 0x24, 0x95, 0x3F, 0x81, 0x02, 0xC0], // report 2
         ]
         .concat(),
         Kind::DualSense => [
@@ -317,17 +318,21 @@ impl Model for Pad {
 mod tests {
     use super::*;
 
-    /// Bits of the input report in a descriptor: sizes times counts.
+    /// Bits of the input report with the controls (1, or the one without an
+    /// ID) in a descriptor: sizes times counts.
     fn input_bits(d: &[u8]) -> usize {
-        let (mut o, mut size, mut count, mut bits) = (0, 0, 0, 0);
+        let (mut o, mut id, mut size, mut count, mut bits) = (0, 0, 0, 0, 0);
         while o < d.len() {
             let n = [0, 1, 2, 4][usize::from(d[o] & 3)];
             let v = d[o + 1..o + 1 + n].iter().rev().fold(0, |v, b| v << 8 | usize::from(*b));
             match d[o] & 0xFC {
                 0x74 => size = v,
                 0x94 => count = v,
-                0x84 => bits = if v == 1 { 8 } else { bits },
-                0x80 => bits += size * count,
+                0x84 => {
+                    id = v;
+                    bits = if v == 1 { 8 } else { bits };
+                }
+                0x80 if id < 2 => bits += size * count,
                 _ => {}
             }
             o += 1 + n;

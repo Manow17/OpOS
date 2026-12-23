@@ -272,6 +272,48 @@ static IDirectInputDevice8A *other_report(IDirectInputDevice8A *d)
     return d;
 }
 
+static volatile LONG over;
+
+static DWORD WINAPI busy(void *p)
+{
+    (void)p;
+    while (!over)
+        ;
+    return 0;
+}
+
+/* The button's release, and a report with another ID before anybody had a
+   chance to run: threads of a higher priority keep every processor. */
+static void both_at_once(void)
+{
+    SYSTEM_INFO si;
+    HANDLE threads[64];
+    char spec[160] = "pad0:a:up pad0:raw:02";
+    ULONGLONG end;
+    int n = 0;
+    GetSystemInfo(&si);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    for (; n < (int)si.dwNumberOfProcessors && n < COUNT(threads); n++) {
+        threads[n] = CreateThread(NULL, 0, busy, NULL, CREATE_SUSPENDED, NULL);
+        SetThreadPriority(threads[n], THREAD_PRIORITY_HIGHEST);
+        ResumeThread(threads[n]);
+    }
+    raw_first = 0;
+    /* (Not the same as the one before, which would be no news.) */
+    memset(spec + strlen(spec), '1', 126);
+    ask(spec);
+    Sleep(300);
+    over = 1;
+    WaitForMultipleObjects(n, threads, TRUE, INFINITE);
+    while (n--)
+        CloseHandle(threads[n]);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    for (end = GetTickCount64() + PATIENCE; (raw_first != 2 || !same(&raw_seen, &rest)) && GetTickCount64() < end; dp_pump())
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+    if (raw_first != 2 || !same(&raw_seen, &rest))
+        fail("the button's release is lost before another report: buttons", raw_seen.buttons);
+}
+
 int main(void)
 {
     WNDCLASSA c = {0};
@@ -296,8 +338,11 @@ int main(void)
         }
         raw_seen = rest;
         play(d);
-        if (!strcmp(model->name, "ds4") && !(d = other_report(d)))
-            break;
+        if (!strcmp(model->name, "ds4")) {
+            if (!(d = other_report(d)))
+                break;
+            both_at_once();
+        }
         ask("pad0:unplug");
         ULONGLONG end = GetTickCount64() + PATIENCE;
         while (SUCCEEDED(hr = direct_read(d, &s)) && GetTickCount64() < end)

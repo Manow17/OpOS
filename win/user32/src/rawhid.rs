@@ -14,9 +14,10 @@
 //!   for controllers starts a thread that waits for controllers to come and
 //!   go; each controller has a thread that waits for its reports, for as
 //!   long as anybody is registered.
-//! * **Delivery.** A report that differs from the one before it becomes a
-//!   RAWINPUT, kept here under its handle, and a WM_INPUT is posted with
-//!   that handle. The last [`KEPT`] stay, so a program that is behind with
+//! * **Delivery.** A report that differs from the last one with its ID
+//!   becomes a RAWINPUT, kept here under its handle, and a WM_INPUT is
+//!   posted with that handle. (By ID, so that no report of another kind that
+//!   follows at once hides a button's release.) The last [`KEPT`] stay, so a program that is behind with
 //!   its messages can still read them.
 //!
 //! A program gets input while its window is in front, or always if it
@@ -90,8 +91,9 @@ struct Pad {
     about: pads::Pad,
     usage: u16,
     preparsed: Vec<u8>,
-    /// Its reports begin with their ID.
-    ids: bool,
+    /// The IDs its input reports begin with, 0 for reports without one.
+    /// Not those of the interface's other collections (a mouse's).
+    ids: Vec<u8>,
     /// Bytes of its longest input report, with the ID's.
     length: usize,
 }
@@ -109,7 +111,17 @@ impl Pad {
         let top = descriptor.collections.iter().position(|c| c.parent.is_none() && c.page == PAGE_GENERIC && matches!(c.usage, JOYSTICK | GAMEPAD))?;
         let preparsed = preparsed::build(&descriptor, top);
         let length = usize::from(Preparsed::from_bytes(&preparsed)?.report_bytes(0));
-        Some(Pad { slot, about: *about, usage: descriptor.collections[top].usage, preparsed, ids: descriptor.fields.iter().any(|f| f.id != 0), length })
+        let outermost = |mut c: usize| {
+            while let Some(parent) = descriptor.collections[c].parent {
+                c = usize::from(parent);
+            }
+            c
+        };
+        let inputs = descriptor.fields.iter().filter(|f| f.kind == opos_hid::Kind::Input && outermost(usize::from(f.collection)) == top);
+        let mut ids: Vec<u8> = inputs.map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        Some(Pad { slot, about: *about, usage: descriptor.collections[top].usage, preparsed, ids, length })
     }
 
     fn handle(&self) -> usize {
@@ -127,14 +139,21 @@ impl Pad {
         opos_pads::wait(0, self.slot, 0, 0)
     }
 
-    /// Its last input report in the form Windows's programs see: as long as
-    /// its longest one, and with a 0 in front if it has no IDs.
-    fn report(&self) -> Option<Vec<u8>> {
+    /// The last input report with each of its IDs.
+    fn reports(&self) -> Vec<Option<Vec<u8>>> {
+        self.ids.iter().map(|&id| self.report(id)).collect()
+    }
+
+    /// The last input report with an ID in the form Windows's programs see:
+    /// as long as its longest one, and with a 0 in front if it has no IDs.
+    /// None: there was none yet.
+    fn report(&self, id: u8) -> Option<Vec<u8>> {
         let mut out = vec![0; self.length];
-        let body = &mut out[usize::from(!self.ids)..];
+        let body = out.get_mut(usize::from(id == 0)..)?;
         if self.about.kind == pads::HID {
             let mut raw = vec![0; self.about.report as usize];
-            let n = opos_pads::report(self.slot, 0, &mut raw).ok()?.min(body.len());
+            let what = if id == 0 { 0 } else { pads::WITH_ID | u32::from(id) };
+            let n = opos_pads::report(self.slot, what, &mut raw).ok().filter(|&n| n != 0)?.min(body.len());
             body[..n].copy_from_slice(&raw[..n]);
         } else {
             body.copy_from_slice(&pad::report(&opos_pads::state(self.slot).ok()?));
@@ -306,7 +325,7 @@ unsafe extern "system" fn watch(_: usize) -> u32 {
 struct Reader {
     pad: Arc<Pad>,
     now: PadsNow,
-    last: Option<Vec<u8>>,
+    last: Vec<Option<Vec<u8>>>,
 }
 
 /// Starts a thread for each controller without one, if anybody is
@@ -323,7 +342,7 @@ fn start_readers() {
     for pad in idle {
         let handle = pad.handle();
         let started = pad.now().is_ok_and(|now| {
-            let last = pad.report();
+            let last = pad.reports();
             let reader = Box::into_raw(Box::new(Reader { pad, now, last }));
             let started = spawn(read, reader as usize);
             if !started {
@@ -350,11 +369,13 @@ unsafe extern "system" fn read(reader: usize) -> u32 {
         if !STATE.with(|s| s.goes_on(&pad)) {
             return 0;
         }
-        let report = pad.report();
-        if let Some(bytes) = report.as_ref().filter(|_| report != last) {
-            deliver(&pad, bytes);
+        let reports = pad.reports();
+        for (report, _) in reports.iter().zip(&last).filter(|(new, old)| new != old) {
+            if let Some(bytes) = report {
+                deliver(&pad, bytes);
+            }
         }
-        last = report;
+        last = reports;
     }
     STATE.with(|s| s.read.retain(|&h| h != pad.handle()));
     0
