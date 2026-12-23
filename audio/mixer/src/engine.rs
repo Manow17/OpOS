@@ -157,11 +157,14 @@ impl Engine {
 
         // When the device comes to the start of a period.
         let at = |period: u64| i128::from(now.time) + (i128::from(period * FRAMES) - i128::from(now.position)) * i128::from(PERIOD_TIME) / i128::from(FRAMES);
-        // The first period written may have begun while it was mixed.
-        let slow = self.started && end > first && i128::from(clock()) > at(first);
         // An interrupt that is still to come will be counted when it does.
         let host = now.late.wrapping_sub(core::mem::replace(&mut self.late, now.late));
         let own = missed.saturating_sub(u64::from(host) + (playing - now.periods));
+        // The first period written may have begun while it was mixed. After
+        // an interrupt that came late, and counts as the host's already, it
+        // is ours only if it took the whole period one in time leaves.
+        let done = clock();
+        let slow = self.started && end > first && i128::from(done) > at(first) && (host == 0 || done.saturating_sub(now.period_time) >= PERIOD_TIME);
         self.faults.add(By::Host, gap.0, gap.1, host.into());
         self.faults.add(By::Own, gap.0, gap.1, own + u64::from(slow));
         let mixed = Mixed { time: at(end).max(0) as u64, peak: loudest, late_host: host, late_own: own as u32 + u32::from(slow), ..self.nothing(list, entries) };

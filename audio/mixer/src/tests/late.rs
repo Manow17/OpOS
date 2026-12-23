@@ -120,6 +120,29 @@ fn a_missed_period_has_its_cause() {
     assert_eq!(blame(480, 0, PERIOD_TIME + 1), (0, 1), "mixing took too long");
 }
 
+/// One pass at an interrupt that comes `behind` frames after it was due and
+/// is counted as late from half a period on; the mixer is done `took` later.
+fn blame_at_once(behind: u64, took: u64) -> (u32, u32) {
+    let (mut card, mut engine) = (Card::new(BITS_16), Engine::new());
+    let l = list(&[], FULL);
+    card.start(&mut engine, &l);
+    card.play(480 + behind);
+    card.late += u32::from(behind > 240);
+    let now = OutputNow { period_time: card.time, ..card.now() };
+    let r = engine.pass(&l, &now, || now.time + took);
+    (r.mixed.late_host, r.mixed.late_own)
+}
+
+/// QEMU's screenshots hold its sound card's interrupt up for most of a
+/// period: what is mixed at once after it still comes too late.
+#[test]
+fn a_late_interrupt_is_not_blamed_twice() {
+    assert_eq!(blame_at_once(470, 6_000), (1, 0), "OpOS was quick");
+    assert_eq!(blame_at_once(470, PERIOD_TIME - 1), (1, 0), "quick enough for an interrupt in time");
+    assert_eq!(blame_at_once(470, PERIOD_TIME), (1, 1), "too slow for any interrupt");
+    assert_eq!(blame_at_once(230, 6 * PERIOD_TIME / 10), (0, 1), "the interrupt does not count as late");
+}
+
 #[test]
 fn an_interrupt_still_to_come_is_the_hosts() {
     let (mut card, mut engine) = (Card::new(BITS_16), Engine::new());
