@@ -122,6 +122,7 @@ fn execute(cmd: &str) {
             None => kprintln!("usage: kill PID (see `ps`)"),
         },
         "reboot" => {
+            crate::audio::save_kept();
             crate::registry::flush_all();
             for v in crate::fs::volumes() {
                 let _ = v.flush();

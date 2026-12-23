@@ -497,6 +497,11 @@ fn audio_volumes_kept() -> TestResult {
     audio::read_kept();
     check!(same(levels(0)?.0.master, abi::Level { volume: 0.75, muted: 0 }), "a string was taken for a volume");
 
+    // The system's end does not wait for a change to rest.
+    a.call::<_, Nothing>(&control, abi::SET_MASTER, &master).map_err(bad)?;
+    audio::save_kept();
+    check!(keeps_level(KEPT, master), "the last change was not saved at once");
+
     // Back to what a new system has; no output chosen is no value.
     a.call::<_, Nothing>(&control, abi::SET_MASTER, &full).map_err(bad)?;
     a.call::<_, Nothing>(&control, abi::SET_OUTPUT, &abi::DEFAULT).map_err(bad)?;

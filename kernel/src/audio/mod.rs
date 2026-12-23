@@ -53,7 +53,7 @@ pub use opos_winabi::audio as abi;
 use opos_winabi::plain::Plain;
 
 pub use mixer::is_mixer;
-pub use kept::read as read_kept;
+pub use kept::{read as read_kept, save as save_kept};
 pub use levels::set_output;
 pub use mixer::{Program, set_program, started};
 pub use state::louder;

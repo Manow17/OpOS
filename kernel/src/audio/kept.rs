@@ -6,7 +6,8 @@
 //!
 //! They are read when an audio device is first opened and when a session is
 //! made, and written by a thread of their own a second after the last
-//! change, so that a slider being dragged writes once.
+//! change, so that a slider being dragged writes once; [`save`] does not wait,
+//! for the system's end.
 
 use super::state::{self, Program};
 use super::{abi, bump, outputs, wake_changed};
@@ -69,6 +70,8 @@ impl Unsaved {
 static WORK: WaitQueue = WaitQueue::new();
 /// Whether the volumes were read since the system started.
 static READ: Mutex<bool> = Mutex::new(false);
+/// Held while changes go to the registry.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// Starts the thread that writes.
 pub fn init() {
@@ -128,7 +131,13 @@ fn write_changes() {
     }
 }
 
+/// Writes what has changed at once, and waits for what is being written.
+pub fn save() {
+    write();
+}
+
 fn write() {
+    let _one = WRITING.lock();
     let (master, output, programs) = {
         let mut st = state::lock();
         let u = &mut st.unsaved;
