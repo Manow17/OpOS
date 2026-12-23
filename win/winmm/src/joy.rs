@@ -415,6 +415,10 @@ unsafe extern "system" fn look(timer: u32, _message: u32, id: usize, _: usize, _
         }
     }
     if !is_window(capture.window) {
-        joyReleaseCapture(id as u32);
+        // Another window may have captured it meanwhile: that stays.
+        let ours = CAPTURES.lock().get_mut(id).and_then(|entry| entry.take_if(|c| c.timer == timer)).is_some();
+        if ours {
+            timeKillEvent(timer);
+        }
     }
 }
