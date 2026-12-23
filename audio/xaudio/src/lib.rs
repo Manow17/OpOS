@@ -20,12 +20,17 @@
 //!   the engine is stopped nothing waits.
 //! * **Where gains act.** A source's volume acts after its effects; that of a
 //!   submix or the master on what comes in, before them. Channel volumes and
-//!   matrices act last. Not done yet: on Windows new gains glide for 1 ms.
+//!   matrices act last.
+//! * **Gains glide.** New gains are reached on a straight line in the first
+//!   millisecond of the pass, from those of the last sound that went that way.
+//!   After a pass without sound, new routes or a new chain they are there at
+//!   once; a stopped voice remembers.
 //! * **Gains are one.** A route has one matrix, all its gains multiplied. Each
 //!   call works it out from what was set last, and that is what acts later: a
 //!   volume, then a matrix in the same pass, and the matrix is undone.
 //! * **Rates.** A source is converted to the rate of the voices it sends to
 //!   before its filter and effects, a submix after them.
+//! * **Filters** are shown to a program as the last pass used them.
 
 #![no_std]
 

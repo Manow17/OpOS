@@ -454,3 +454,45 @@ start a
 on voice- a 1 flush a
 !0 state a
 !0 submit a 3 ramp:13107200 8
+
+scene endless-4410-3-1
+passes 4
+submix z 1 4410 9 0 z=zero
+source v s16 1 4410 0 5 > z
+submit v 3 noise:94 9 loop=3,1,255
+start v
+
+scene endless-4410-0-1
+passes 4
+submix z 1 4410 9 0 z=zero
+source v s16 1 4410 0 5 > z
+submit v 3 noise:94 9 loop=0,1,255
+start v
+
+scene endless-4410-3-2
+passes 4
+submix z 1 4410 9 0 z=zero
+source v s16 1 4410 0 5 > z
+submit v 3 noise:94 9 loop=3,2,255
+start v
+
+scene endless-4800-8-1
+passes 4
+submix z 1 4800 9 0 z=zero
+source v s16 1 4800 0 5 > z
+submit v 3 noise:94 9 loop=8,1,255
+start v
+
+scene endless-19200-5-3
+passes 4
+submix z 1 4800 9 0 z=zero
+source v s16 1 19200 0 5 > z
+submit v 3 noise:94 9 loop=5,3,255
+start v
+
+scene endless-20000-5-2
+passes 4
+submix z 1 4800 9 0 z=zero
+source v s16 1 20000 0 5 > z
+submit v 3 noise:94 20 loop=5,2,255
+start v

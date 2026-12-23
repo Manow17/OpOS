@@ -31,6 +31,8 @@ pub(crate) struct Send {
     /// What the passes multiply by: the matrix, the channel volumes and both
     /// voices' volumes in one.
     pub gains: Vec<f32>,
+    /// The gains of the last sound that went this way, none before the first.
+    pub heard: Vec<f32>,
     pub filter: Option<filter::State>,
 }
 
@@ -118,6 +120,11 @@ impl Body {
             self.levels = vec![1.0; out];
         }
         self.on = vec![true; effects.len()];
+        // The routes begin anew too.
+        for send in &mut self.sends {
+            send.heard.clear();
+            send.filter.iter_mut().for_each(filter::State::renew);
+        }
         let old = self.effects.replace(effects);
         Ok(bare(old))
     }

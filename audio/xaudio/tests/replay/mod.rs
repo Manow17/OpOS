@@ -331,6 +331,16 @@ impl Player {
                 self.log.line(&format!("m {} {}{}", words[1], words[2], hex(&gains)));
                 return Ok(());
             }
+            "getfilter" => {
+                let filter = match words.get(2) {
+                    Some(to) => engine.output_filter(voice, Some(self.voice(to)?)),
+                    None => engine.filter(voice),
+                };
+                let filter = filter.unwrap();
+                let shown = hex(&[filter.kind as f32, filter.frequency, filter.one_over_q]);
+                self.log.line(&format!("f {} {}{shown}", words[1], words.get(2).unwrap_or(&"-")));
+                return Ok(());
+            }
             "destroy" => {
                 self.names.borrow_mut().retain(|n| n.voice != voice);
                 // Windows says nothing if the voice has to stay.

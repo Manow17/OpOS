@@ -407,6 +407,15 @@ static HRESULT command(char *text) {
         say_samples(gains, U(3) * U(4));
         return S_OK;
     }
+    if (!strcmp(what, "getfilter")) { // getfilter voice [to]
+        XAUDIO2_FILTER_PARAMETERS filter = {};
+        if (n > 2) v->voice->GetOutputFilterParameters(find(w[2])->voice, &filter);
+        else v->voice->GetFilterParameters(&filter);
+        float shown[] = {(float)filter.Type, filter.Frequency, filter.OneOverQ};
+        say("f %s %s", w[1], n > 2 ? w[2] : "-");
+        say_samples(shown, 3);
+        return S_OK;
+    }
     if (!strcmp(what, "volume")) return v->voice->SetVolume(F(2), op);
     if (!strcmp(what, "channels")) {
         float gains[WORDS];

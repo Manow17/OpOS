@@ -236,3 +236,91 @@ submit a 1 ramp:65536 100
 submit b 1 ramp:65536 100
 start a
 start b
+
+scene no-pitch-s16-2-4410-4800
+passes 6
+submix z 1 4800 9 0 z=zero
+submix u 2 4800 2 0 u=tap > z
+source d s16 2 4410 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 115
+
+scene no-pitch-f32-1-4410-4800
+passes 6
+submix z 1 4800 9 0 z=zero
+submix u 1 4800 2 0 u=tap > z
+source d f32 1 4410 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 115
+
+scene no-pitch-s16-1-2205-1500
+passes 6
+submix z 1 1500 9 0 z=zero
+submix u 1 1500 2 0 u=tap > z
+source d s16 1 2205 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 57
+
+scene no-pitch-f32-2-2205-1500
+passes 6
+submix z 1 1500 9 0 z=zero
+submix u 2 1500 2 0 u=tap > z
+source d f32 2 2205 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 57
+
+scene no-pitch-u8-3-2205-1500
+passes 6
+submix z 1 1500 9 0 z=zero
+submix u 3 1500 2 0 u=tap > z
+source d u8 3 2205 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 57
+
+scene no-pitch-f32-4-1125-4800
+passes 6
+submix z 1 4800 9 0 z=zero
+submix u 4 4800 2 0 u=tap > z
+source d f32 4 1125 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 29
+
+scene no-pitch-s24-1-1125-4800
+passes 6
+submix z 1 4800 9 0 z=zero
+submix u 1 4800 2 0 u=tap > z
+source d s24 1 1125 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 29
+
+scene no-pitch-f32-1-3000-3000
+passes 6
+submix z 1 3000 9 0 z=zero
+submix u 1 3000 2 0 u=tap > z
+source d f32 1 3000 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 78
+
+scene no-pitch-s16-2-4800-1000
+passes 6
+submix z 1 1000 9 0 z=zero
+submix u 2 1000 2 0 u=tap > z
+source d s16 2 4800 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 126
+
+scene no-pitch-s32-1-1050-1000
+passes 6
+submix z 1 1000 9 0 z=zero
+submix u 1 1000 2 0 u=tap > z
+source d s32 1 1050 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 26
+
+scene no-pitch-f32-1-22050-7900
+passes 6
+submix z 1 7900 9 0 z=zero
+submix u 1 7900 2 0 u=tap > z
+source d f32 1 22050 2 2 > u
+@1 start d
+@2 submit d 5 noise:7 577

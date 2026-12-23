@@ -22,15 +22,18 @@ const HIGH_PASS_ONE_POLE: u32 = 5;
 
 pub(crate) struct State {
     now: Filter,
+    /// What a program is told: the one the last pass worked with.
+    shown: Filter,
     /// Each channel's memory: what the low-pass gave last, and the band-pass.
     memory: Vec<(f32, f32)>,
 }
 
 impl State {
     /// One pole at frequency 1, as Windows begins: it changes no sample.
+    const FIRST: Filter = Filter { kind: LOW_PASS_ONE_POLE, frequency: 1.0, one_over_q: 1.0 };
+
     pub fn new(channels: usize) -> State {
-        let now = Filter { kind: LOW_PASS_ONE_POLE, frequency: 1.0, one_over_q: 1.0 };
-        State { now, memory: vec![(0.0, 0.0); channels.max(1)] }
+        State { now: Self::FIRST, shown: Self::FIRST, memory: vec![(0.0, 0.0); channels.max(1)] }
     }
 
     pub fn set(&mut self, filter: Filter) {
@@ -38,17 +41,25 @@ impl State {
     }
 
     pub fn get(&self) -> Filter {
-        self.now
+        self.shown
+    }
+
+    /// Begins anew, but with what was set.
+    pub fn renew(&mut self) {
+        self.shown = Self::FIRST;
+        self.memory.fill((0.0, 0.0));
     }
 
     /// Forgets what was played: due in every pass the filter has no sound to
     /// work on, but not while its voice is stopped.
     pub fn clear(&mut self) {
+        self.shown = self.now;
         self.memory.fill((0.0, 0.0));
     }
 
     /// Filters whole frames, in place. Whether that leaves sound.
     pub fn run(&mut self, samples: &mut [f32]) -> bool {
+        self.shown = self.now;
         let Filter { kind, frequency, one_over_q } = self.now;
         let shut = match kind {
             LOW_PASS | LOW_PASS_ONE_POLE => frequency == 0.0,

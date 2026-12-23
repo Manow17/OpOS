@@ -9,10 +9,11 @@ the same scenes on OpOS's engine and wants the same lines.
 |---|---|
 | `graph.xs` | the order of voices, callbacks and effects; silence; routes and chains that change |
 | `gains.xs` | when volumes and matrices act, alone, together and in operation sets |
+| `glides.xs` | how new gains are reached in a millisecond, for each layout, and when they are there at once |
 | `mixing.xs` | the order of the additions, for 1 to 8 channels into 1 to 8 |
 | `layouts.xs` | the matrix a new route gets, for each speaker mask |
 | `queues.xs` | buffers, loops, flushes, the end of a stream |
-| `filters.xs`, `ratios.xs` | filters; rates and frequency ratios |
+| `filters.xs`, `ratios.xs` | filters and what their getters say; rates, frequency ratios, sources without pitch |
 | `random.xs` | scenes by chance |
 
 Each `.txt` is the recording of the `.xs` beside it.
@@ -37,7 +38,7 @@ follow. The other lines are commands. They run before the first pass, or
 | `volume v x`, `channels v x...`, `matrix v to from into x...`, `ratio v x`, `rate v hz` | `to` can be `-`: none given |
 | `filter v kind frequency q`, `sendfilter v to kind frequency q` | |
 | `effect v i on`, `param v i x`, `chain v [effects]`, `routes v [sends]` | |
-| `getmatrix v to from into`, `commit set`, `note word` | |
+| `getmatrix v to from into`, `getfilter v [to]`, `commit set`, `note word` | |
 
 `op=n` at the end puts a command into an operation set. An effect is
 `name=kind[,channels][,off]`: `tap` passes its input on, `zero` gives zeros,
@@ -57,4 +58,5 @@ Windows itself hang, so give the program a time limit. Known to do it:
 * SetOutputVoices while a Start or a matrix waits in an operation set that is
   then committed.
 * StopEngine while a flush waits, if OnBufferEnd then calls XAudio2.
+* Committing a stop with tails for a voice that is stopped.
 * A chain that is refused because it changes the number of channels.

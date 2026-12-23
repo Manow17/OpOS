@@ -65,9 +65,23 @@ impl Queued {
         if self.turns > 0 { self.turn.1 } else { self.end }
     }
 
-    /// Frames until the end, all turns included.
+    /// The bytes of the next `count` frames, no more than up to `stop`, of
+    /// `frame` bytes each.
+    fn frames(&self, count: usize, frame: usize) -> &[u8] {
+        if count == 0 {
+            return &[];
+        }
+        debug_assert!(self.at as usize + count <= self.stop() as usize);
+        // SAFETY: `check` found the frames up to `end >= stop` inside the
+        // buffer, and the program keeps its bytes until it is told of the end,
+        // which comes after the buffer has left the queue.
+        unsafe { core::slice::from_raw_parts(self.bytes.wrapping_add(self.at as usize * frame), count * frame) }
+    }
+
+    /// Frames until the end, all turns included. Once it plays, Windows
+    /// counts a loop without end as 255 turns.
     fn left(&self) -> u64 {
-        if self.turns == LOOP_FOREVER {
+        if self.turns == LOOP_FOREVER && self.phase == Phase::New {
             return u64::MAX;
         }
         u64::from(self.end - self.at) + u64::from(self.turns) * u64::from(self.turn.1 - self.turn.0)
@@ -229,15 +243,7 @@ impl Queue {
         let stop = front.stop();
         let count = room.min(stop - front.at);
         let frames = count as usize;
-        if count > 0 {
-            // SAFETY: `check` found the frames up to `end >= stop` inside the
-            // buffer, and the program keeps its bytes until it is told of the
-            // end, which comes after the buffer has left the queue.
-            let bytes = unsafe {
-                core::slice::from_raw_parts(front.bytes.wrapping_add(front.at as usize * frame), frames * frame)
-            };
-            to_f32(self.sample, bytes, &mut out[..frames * self.channels]);
-        }
+        to_f32(self.sample, front.frames(frames, frame), &mut out[..frames * self.channels]);
         front.at += count;
         self.read += u64::from(count);
 
@@ -256,6 +262,14 @@ impl Queue {
         self.stream_ended = front.ends_stream;
         self.playing.pop_front();
         (frames, Some(Happened::End(context)))
+    }
+
+    /// The next frame, which stays in the queue; zeros if it holds none.
+    pub fn peek(&self, out: &mut [f32]) {
+        match self.playing.front().filter(|front| front.at < front.stop()) {
+            Some(front) => to_f32(self.sample, front.frames(1, self.frame_bytes()), out),
+            None => out.fill(0.0),
+        }
     }
 }
 

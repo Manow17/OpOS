@@ -210,3 +210,913 @@ filter s 4 0.1 1
 sendfilter s t 4 0.2 1
 start a
 @4 submit a 2 const:65536000 100
+
+scene shown-before-stopped
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+filter d 0 0.5 1
+sendfilter d u 0 0.4 1
+filter u 0 0.3 1
+sendfilter u z 0 0.2 1
+getfilter d
+getfilter d u
+getfilter u
+getfilter u z
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-before-started
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+filter d 0 0.5 1
+sendfilter d u 0 0.4 1
+filter u 0 0.3 1
+sendfilter u z 0 0.2 1
+getfilter d
+getfilter d u
+getfilter u
+getfilter u z
+start d
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-in-pass+
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+start d
+@1 filter d 0 0.5 1
+@1 sendfilter d u 0 0.4 1
+@1 filter u 0 0.3 1
+@1 sendfilter u z 0 0.2 1
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-in-voice+
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+start d
+on voice+ d 2 filter d 0 0.5 1
+on voice+ d 2 sendfilter d u 0 0.4 1
+on voice+ d 2 filter u 0 0.3 1
+on voice+ d 2 sendfilter u z 0 0.2 1
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-between
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+start d
+!1 filter d 0 0.5 1
+!1 sendfilter d u 0 0.4 1
+!1 filter u 0 0.3 1
+!1 sendfilter u z 0 0.2 1
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-startlater
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+@0 filter d 0 0.5 1
+@0 sendfilter d u 0 0.4 1
+@0 filter u 0 0.3 1
+@0 sendfilter u z 0 0.2 1
+@2 start d
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-stopped-then
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+@2 filter d 0 0.5 1
+@2 sendfilter d u 0 0.4 1
+@2 filter u 0 0.3 1
+@2 sendfilter u z 0 0.2 1
+start d
+@1 stop d
+@3 start d
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-tails
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+@2 filter d 0 0.5 1
+@2 sendfilter d u 0 0.4 1
+@2 filter u 0 0.3 1
+@2 sendfilter u z 0 0.2 1
+start d
+@1 stop d tails
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-starve
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+flush d
+@2 filter d 0 0.5 1
+@2 sendfilter d u 0 0.4 1
+@2 filter u 0 0.3 1
+@2 sendfilter u z 0 0.2 1
+start d
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-op
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+start d
+@1 filter d 0 0.5 1 op=1
+@1 sendfilter d u 0 0.4 1 op=1
+@1 filter u 0 0.3 1 op=1
+@1 sendfilter u z 0 0.2 1 op=1
+@2 commit 1
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-op-stopped
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+filter d 0 0.5 1 op=1
+sendfilter d u 0 0.4 1 op=1
+filter u 0 0.3 1 op=1
+sendfilter u z 0 0.2 1 op=1
+commit 1
+getfilter d
+getfilter d u
+getfilter u
+getfilter u z
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-two
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+start d
+@1 filter d 0 0.5 1
+@1 sendfilter d u 0 0.4 1
+@1 filter u 0 0.3 1
+@1 sendfilter u z 0 0.2 1
+@1 filter d 2 0.5 1
+@1 sendfilter d u 2 0.4 1
+@1 filter u 2 0.3 1
+@1 sendfilter u z 2 0.2 1
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-routes
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+filter d 0 0.5 1
+sendfilter d u 0 0.4 1
+filter u 0 0.3 1
+sendfilter u z 0 0.2 1
+start d
+!1 routes d u:
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z
+
+scene shown-rerate
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+filter d 0 0.5 1
+sendfilter d u 0 0.4 1
+filter u 0 0.3 1
+sendfilter u z 0 0.2 1
+start d
+!1 routes d y
+!1 getfilter d
+@2 getfilter d
+!2 getfilter d
+
+scene shown-rerate-stopped
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+filter d 0 0.5 1
+sendfilter d u 0 0.4 1
+filter u 0 0.3 1
+sendfilter u z 0 0.2 1
+!1 routes d y
+!1 getfilter d
+@2 getfilter d
+!2 getfilter d
+
+scene shown-chain
+passes 5
+submix z 1 1000 9 0 z=zero
+submix y 1 2000 9 0 y=zero
+submix u 1 1000 2 8 u=tap > z:
+source d f32 1 1000 8 2 > u:
+submit d 5 noise:7 200
+filter d 0 0.5 1
+sendfilter d u 0 0.4 1
+filter u 0 0.3 1
+sendfilter u z 0 0.2 1
+start d
+!1 chain u q=tap
+!1 chain d
+@0 getfilter d
+@0 getfilter d u
+@0 getfilter u
+@0 getfilter u z
+!0 getfilter d
+!0 getfilter d u
+!0 getfilter u
+!0 getfilter u z
+@1 getfilter d
+@1 getfilter d u
+@1 getfilter u
+@1 getfilter u z
+!1 getfilter d
+!1 getfilter d u
+!1 getfilter u
+!1 getfilter u z
+@2 getfilter d
+@2 getfilter d u
+@2 getfilter u
+@2 getfilter u z
+!2 getfilter d
+!2 getfilter d u
+!2 getfilter u
+!2 getfilter u z
+@3 getfilter d
+@3 getfilter d u
+@3 getfilter u
+@3 getfilter u z
+!3 getfilter d
+!3 getfilter d u
+!3 getfilter u
+!3 getfilter u z
+on voice+ d 1 getfilter d
+on voice+ d 1 getfilter d u
+on voice+ d 1 getfilter u
+on voice+ d 1 getfilter u z
+on voice- d 1 getfilter d
+on voice- d 1 getfilter d u
+on voice- d 1 getfilter u
+on voice- d 1 getfilter u z
+on voice+ d 2 getfilter d
+on voice+ d 2 getfilter d u
+on voice+ d 2 getfilter u
+on voice+ d 2 getfilter u z
+on voice- d 2 getfilter d
+on voice- d 2 getfilter d u
+on voice- d 2 getfilter u
+on voice- d 2 getfilter u z

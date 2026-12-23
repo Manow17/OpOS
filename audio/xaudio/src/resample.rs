@@ -119,6 +119,16 @@ impl Resampler {
         input
     }
 
+    /// The same for a source without pitch: every pass takes as many frames,
+    /// and begins like a submix's at the last frame of the one before. The
+    /// last line may lead on to a frame of the next pass.
+    pub fn begin_whole(&mut self, frames: usize) -> usize {
+        let input = (frames as f32 * self.step + 0.5) as usize;
+        self.place = Place::START;
+        self.start(frames, input);
+        input
+    }
+
     fn start(&mut self, frames: usize, input: usize) {
         (self.frames, self.input, self.read) = (frames, input, 0);
         (self.place.made, self.place.fast) = (0, None);

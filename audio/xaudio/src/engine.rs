@@ -494,7 +494,7 @@ impl Engine {
             rate = Some(to.rate);
             let into = to.body.channels;
             let filter = route.filter.then(|| filter::State::new(body.out()));
-            let mut send = Send { to: route.to, into, matrix: body.default_gains(into), gains: Vec::new(), filter };
+            let mut send = Send { to: route.to, into, matrix: body.default_gains(into), gains: Vec::new(), heard: Vec::new(), filter };
             send.gains = self.combined(body, &send);
             sends.push(send);
         }
@@ -825,7 +825,12 @@ impl Engine {
         if source.play == Play::Started {
             // A ratio set from here on is for the next pass.
             source.resampler.set(source.rate, source.out_rate, source.ratio);
-            let need = u32::try_from(source.resampler.begin(frames)).unwrap_or(u32::MAX);
+            let need = if source.pitched {
+                source.resampler.begin(frames)
+            } else {
+                source.resampler.begin_whole(frames)
+            };
+            let need = u32::try_from(need).unwrap_or(u32::MAX);
             let missing = need - source.queue.left(need);
             let bytes = missing.saturating_mul(source.queue.frame_bytes() as u32);
             event(self, Event::VoicePassStart(voice, bytes));
@@ -847,7 +852,7 @@ impl Engine {
         let Some(i) = self.source_index(voice) else { return };
         let source = &mut self.sources[i];
         let samples = &room.now[..frames * source.body.out()];
-        deliver(&mut source.body, sound.then_some(samples), &mut self.mixes, &mut room.filtered);
+        deliver(&mut source.body, sound.then_some(samples), source.out_rate, &mut self.mixes, &mut room.filtered);
     }
 
     /// Fills `room.now` with what the queue has, at the rate it is needed.
@@ -864,8 +869,8 @@ impl Engine {
                 block /= 2;
             }
             let need = source.resampler.need(block) * channels;
-            if room.read.len() < need {
-                room.read.resize(need, 0.0);
+            if room.read.len() < need + channels {
+                room.read.resize(need + channels, 0.0);
             }
             let mut got = 0;
             loop {
@@ -881,9 +886,14 @@ impl Engine {
                 });
             }
             let Some(i) = self.source_index(voice) else { return some };
-            let out = &mut room.now[done * channels..(done + block) * channels];
-            self.sources[i].resampler.run(&room.read[..got], out);
             some |= got > 0;
+            let source = &mut self.sources[i];
+            if !source.pitched && got == need && done + block == frames {
+                // The last line may lead on to a frame of the next pass.
+                source.queue.peek(&mut room.read[got..got + channels]);
+                got += channels;
+            }
+            source.resampler.run(&room.read[..got], &mut room.now[done * channels..(done + block) * channels]);
             done += block;
         }
         some
@@ -938,12 +948,12 @@ impl Engine {
                 out[..len].copy_from_slice(&samples[..len]);
             }
         } else if mix.out_rate == mix.rate {
-            deliver(&mut mix.body, sound.then_some(samples), later, &mut room.filtered);
+            deliver(&mut mix.body, sound.then_some(samples), out_rate, later, &mut room.filtered);
         } else {
             let sent = &mut room.sent[..out_frames * channels];
             let samples = if sound { samples } else { &[] };
             let sound = mix.resampler.convert(samples, sent);
-            deliver(&mut mix.body, sound.then_some(&*sent), later, &mut room.filtered);
+            deliver(&mut mix.body, sound.then_some(&*sent), out_rate, later, &mut room.filtered);
         }
     }
 }
@@ -963,11 +973,12 @@ fn refine(filter: &mut Option<filter::State>, sound: bool, samples: &mut [f32]) 
 
 /// Adds a voice's samples to the input of every voice it sends to. None is
 /// silence, in which the routes' filters forget.
-fn deliver(body: &mut Body, samples: Option<&[f32]>, mixes: &mut [Mix], filtered: &mut [f32]) {
+fn deliver(body: &mut Body, samples: Option<&[f32]>, rate: u32, mixes: &mut [Mix], filtered: &mut [f32]) {
     let from = body.out();
     for send in &mut body.sends {
         let Some(samples) = samples else {
             send.filter.iter_mut().for_each(filter::State::clear);
+            send.heard.clear();
             continue;
         };
         let Some(to) = mixes.iter_mut().find(|mix| mix.body.id == send.to) else { continue };
@@ -982,7 +993,15 @@ fn deliver(body: &mut Body, samples: Option<&[f32]>, mixes: &mut [Mix], filtered
                 own
             }
         };
-        mix::add(samples, from, &send.gains, &mut to.input, send.into, !to.sound);
+        let (into, first, mut at) = (send.into, !to.sound, 0);
+        if send.heard != send.gains {
+            if !send.heard.is_empty() {
+                at = mix::glide_frames(rate).min(samples.len() / from);
+                mix::glide(&samples[..at * from], from, &send.heard, &send.gains, &mut to.input, into, first);
+            }
+            send.heard.clone_from(&send.gains);
+        }
+        mix::add(&samples[at * from..], from, &send.gains, &mut to.input[at * into..], into, first);
         to.sound = true;
     }
 }

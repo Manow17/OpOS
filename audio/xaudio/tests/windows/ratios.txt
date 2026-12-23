@@ -645,3 +645,443 @@ t 0 v 440 0*45 353a2dc0 35ba2e26 360ba2b6 363a2e59 3668b9fc 368ba2d0 36a2e8a2 36
 t 0 t 111 0*12 36260dd0 36af477c 3705c408 3733e452 3762049c 37881273 379f2298 37b632bd 37cd42e2 37e45307 37fb632c 380939a8 3814c1ba 382049cd 382bd1e0 383759f2 3842e204 384e6a17 3859f22a 38657a3c 3871024e 387c8a61 3884093a 3889cd43 388f914c 38955555 389b195e 38a0dd68 38a6a171 38ac657a 38b22984 38b7ed8d 38bdb196 38c3759f 38c939a8 38cefdb2 38d4c1bb 38da85c4 38e049cd 38e60dd6 38ebd1e0 38f195e9 38f759f2 38fd1dfc 39017102 39045307 3907350c 390a1710 390cf915 390fdb19 3912bd1e 39159f23 39188127 391b632c 391e4530 39212735 3924093a 3926eb3e 3929cd43 392caf48 392f914c 39327351 39355555 3938375a 393b195f 393dfb63 3940dd68 3943bf6c 3946a171 39498376 394c657a 394f477f 39522983 39550b88 3957ed8d 395acf91 395db196 3960939a 3963759f 396657a4 396939a8 396c1bad 396efdb2 3971dfb6 3974c1bb 3977a3bf 397a85c4 397d67c9 398024e7 398195e9 398306eb 398477ee 3985e8f0 398759f2 3988caf4 398a3bf7 398bacf9 398d1dfb 398e8efe
 e 0 pass-
 end
+scene no-pitch-s16-2-4410-4800
+x -1 lock z 1 1 4800 48
+x -1 lock u 2 2 4800 48
+e 0 pass+
+t 0 u 48 silent
+t 0 z 48 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 176
+e 1 voice- d 0
+t 1 u 48 silent
+t 1 z 48 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 48 0*2 be3e6933 3f159580 beb3bef3 bee41e98 bdf3101c 3d9b07c8 bf188373 be4f9fcc 3bfecf80 3e01d5fc 3f11d066 3efa7433 3e758a44 3e957b74 3db0932a be9a26fd 3e390c30 bf09c020 bedb8e47 3f2c8640 3f537960 3ec2eead beff5cb9 bf712600 3f31c0c6 bf6f6d00 3f13a41a 3ed5b0d0 3f5233cf 3f1259f0 3f0768ce 3f3cb266 be8ef178 3f0b018b bf28b26d be27a824 bedd2070 bf1dc516 be15c402 be808608 3e45c464 3d9f42b8 3f03f58e bf112a00 bf279bde bf30dcec 3dfe9013 bf556720 beaceffb 3ec25754 3f12e11b 3ebcd0e7 3ea98878 be469064 be85a9ac be568337 3dd843a8 be64677e be2a4d68 3ecacd32 bd842d08 3d322180 3f0a9ccd becb2cdc 3eb81d95 bd346e80 be13a210 bf095270 beabd5a8 3ef11fff 3dc5ffa6 3edbc190 bdd8fd40 bf110a08 3e8d34ad 3f3d9e3c bef755ea beef7f88 3eb61cec bf1a6882 be93a308 3dacd8f8 bf5a8d92 3dcb3824 be33e550 be7cc29c bd512e70 3e3d9ed0 bef800f1 3f483cd4 3e78c897 3e8005d9 3e4f7990 beac61d6
+t 2 z 48 0 3e4bf666 becbeec6 bcb010a8 becc6b66 3d89cc78 3f078540 3e88204b bddc0465 be36fa28 3dfafc72 3f1a785b bf386a2e bdf6b0e8 3efe7c82 3f3246e0 3f220d9a 3e07119e bed29c76 bf062aa7 be4b6809 3e0ab2e0 bcd34720 bf2c3c65 beb5951e 3cab3ac8 3ef1498e 3d8c808c be70eb48 bd708b54 3deb4cfc bc2c7120 3d94197c 3e218fc5 beae3af4 3d8a94ae 3e86a0bd beac29b0 3f021c49 bef36ab9 bdfd6830 bdd0d994 bec1268e be5853f6 3d895334 3e1878b7 3e7c6a24 bd894a1c
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 48 be963400 be3d2000 bf1ad8a0 3ea37a20 beac2ee7 3db0bc00 3ef2b58c 3ee70199 3f0be2e6 3f220933 3ee859e0 3eeda400 be80924a be9a3830 bf046304 be18a9bc be5dbec9 3ececfd1 bf205326 bec7e1a7 bf11a1c0 be99b340 bed76838 be92f1b2 bf2c821b bf0c3aa7 be981b8f beb02314 3efb7408 be73851b 3ebdb962 3ee429da be092cc4 bea699f8 bd82a88c bf5a4a09 3d774f37 bdb3d0f8 be3cb879 3f3c9b0c bf01beff 3e806e8e bef2479e bf18c4e2 be80c2ee be87cdd6 bf23c906 bf08f10d bde034f7 bed4166a 3f65531a bd859010 be3a6098 be859e4a be8d7967 bec5cfd8 bec6357e be0001a2 bda9ecb4 be9bfe4e 3f12f51b 3e0e12e8 3f0aa0c5 bdb49508 3e2667fd bf356d9c 3eb5db1b be1cf112 3f1058b5 3ea77b6a 3ee27bf9 bf129b42 3f3ca7ca be9347dc bf171a46 3f36464c be15adc2 be9b7ca4 bd2eb33c bd14a0a0 bee65ff7 3f1917fa 3ecee5ba 3f616f92 3cda0e60 3ef1e9da 3e3d8d20 bddca4d8 3e68b008 3e1975a4 be6461b0 3f3386c3 3f3ae9b4 3e016cd4 3f351acf bf02c4e8
+t 3 z 48 be74c400 be123720 bdffffce 3eecdb92 3f16f60c 3eeafef0 be8d653d beaa8d73 3dbfe0d9 bf0221fd bede7b60 beb52cf5 bf1c5e61 bea41f52 3e01b17a 3ed0f19e be6b305a beea9f1a bc60a572 3e8d6cee be030f70 bf08f458 be844862 bf165d0a be8611d4 3ed4a118 be62ce96 bea9a4a0 be831b28 be46797b 3eb679d5 3e681c48 be8bd39d 3dcec524 3ee4166a bd857516 3e6607b8 3d796030 be665385 bd21a9ee 3d979ffa 3f247138 3e7f8ac0 3d1e7568 3e4112d6 3e74dcae 3edb44e9 3dc9579c
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 68
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 48 3f4f3c00 3efff000 be927ff8 bd51c100 bf524946 3e7d2ccc 3e53a7b0 3e7d6e9a 3e8758b4 3f0df133 beba325e 3efd3a80 be4f8584 3c7a16a0 3eba670c 3d6b21b8 3e41126c 3dc1de78 be9aaf21 bf141864 bdbbd500 bead49be bd6537a9 bf453b8e 3eb383b1 be8833e7 3f408556 be75f674 be81a8ac 3f2bfc03 bdd61a88 3f48dd40 3cf1dffa 3e0f1f40 be17beaf 3eb55361 be2d5250 3ef655cf bd020a3a be4df0d4 be5c86f6 be5b3d1c bf1746b4 3f5268da bebcf6ba 3f22adf0 3dfcb40e bc41850c be311e72 3ded1e93 3eba42fa bf72691a bc9b8d50 3f399c1c 3df66b2a bebabe68 3e65f2cb bef71436 3d9cfc5a bf272f64 bbfab00e beb0a409 0*34
+t 4 z 48 3f279a00 be2cb818 be92fe13 3e688b25 3ed19d8d 3d861044 bdbfe41a 3e57cb43 3e1100d4 bee16ff4 be5c3efe bed38f09 3d2d3f28 3e8307b9 3e564f5a 3eae19ef 3dad5b3f 3dd2e813 3e1faca7 bdee7362 be5be209 3dec8898 3e086526 3d64836c bcea3ca2 be95479d 3eb4bfb2 bdfa473b be041ad0 be938fd9 be348ec9 0*17
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 176
+e 5 voice- d 0
+t 5 u 48 silent
+t 5 z 48 silent
+e 5 pass-
+end
+scene no-pitch-f32-1-4410-4800
+x -1 lock z 1 1 4800 48
+x -1 lock u 1 1 4800 48
+e 0 pass+
+t 0 u 48 silent
+t 0 z 48 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 176
+e 1 voice- d 0
+t 1 u 48 silent
+t 1 z 48 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 48 0 be3e62e4 3effe2d7 be0770e4 bf10daee be92cada 3e1232be be4916aa bf3871b4 be2a7b82 3f170289 3f05e9d0 3f088d6e 3eecdcb2 bd87d1b0 3cc416e8 3ec7426e bed4c8a2 bf5dca56 bdb67360 3f4fa460 3f5afcfc 3e9f2114 bf15cc06 bf5b4f06 3f36c8d3 bf3e4a99 3e84cb06 3f1bef7c 3f4db8a2 3f346fc4 3eeea58b 3f0c7101 3ead79e3 bedbb466 3e5d976d bf23e023 bf20a3cc be62aebe bf0832d8 be5c55c0 3e48b2c9 3f2563ba 3e1bcbe0 bf24410d bf3c6be7 bee4df54 bd26af48
+t 2 z 48 0 be3e62e4 3effe2d7 be0770e4 bf10daee be92cada 3e1232be be4916aa bf3871b4 be2a7b82 3f170289 3f05e9d0 3f088d6e 3eecdcb2 bd87d1b0 3cc416e8 3ec7426e bed4c8a2 bf5dca56 bdb67360 3f4fa460 3f5afcfc 3e9f2114 bf15cc06 bf5b4f06 3f36c8d3 bf3e4a99 3e84cb06 3f1bef7c 3f4db8a2 3f346fc4 3eeea58b 3f0c7101 3ead79e3 bedbb466 3e5d976d bf23e023 bf20a3cc be62aebe bf0832d8 be5c55c0 3e48b2c9 3f2563ba 3e1bcbe0 bf24410d bf3c6be7 bee4df54 bd26af48
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 48 bf664d8f becbb0e8 3e970eaf 3f201885 3ef03528 3e95b0e2 bd472c18 bec35d18 beb4375f bc1345a0 3e93fcfc be967552 bf148329 3f513609 3f154bb2 bf12bdc9 3dfdbc80 3ed59970 3df9feb6 bed664b8 bf2fdc18 be235b16 3ec742cc 3e295af3 3ef58f98 bdb44030 bf0558df 3e104bdc 3f36de02 bdd97538 bf328f96 bd531660 3e42db18 bf2058f2 befca0ca 3e4a206f bf59d6f2 bdf32cb0 3ef7c5d0 be630850 bf3bc2fb 3eb31944 3f04a576 3eb1386a 3ece99fb 3d9f2ba8 beb34330 be8c1c10
+t 3 z 48 bf664d8f becbb0e8 3e970eaf 3f201885 3ef03528 3e95b0e2 bd472c18 bec35d18 beb4375f bc1345a0 3e93fcfc be967552 bf148329 3f513609 3f154bb2 bf12bdc9 3dfdbc80 3ed59970 3df9feb6 bed664b8 bf2fdc18 be235b16 3ec742cc 3e295af3 3ef58f98 bdb44030 bf0558df 3e104bdc 3f36de02 bdd97538 bf328f96 bd531660 3e42db18 bf2058f2 befca0ca 3e4a206f bf59d6f2 bdf32cb0 3ef7c5d0 be630850 bf3bc2fb 3eb31944 3f04a576 3eb1386a 3ece99fb 3d9f2ba8 beb34330 be8c1c10
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 68
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 48 be3d1a4c bf18957e 3e4ed610 bdfa2b90 bd8cba9c 3ee0a2a2 3f265a3d 3f089eb6 3f08047a 3f196e7c 3ed9bfcd 3e4d751c bf6a1a13 bf67bebb bdf1f920 3f29e5d5 be40c420 bf002da8 bf05aad1 bef2703c beae2269 beb33523 beb160c9 bf2abc03 bf0a125a be90c3bf bea66ce7 3edc3374 3be62b00 3dec6c4a 3e07973f 0*17
+t 4 z 48 be3d1a4c bf18957e 3e4ed610 bdfa2b90 bd8cba9c 3ee0a2a2 3f265a3d 3f089eb6 3f08047a 3f196e7c 3ed9bfcd 3e4d751c bf6a1a13 bf67bebb bdf1f920 3f29e5d5 be40c420 bf002da8 bf05aad1 bef2703c beae2269 beb33523 beb160c9 bf2abc03 bf0a125a be90c3bf bea66ce7 3edc3374 3be62b00 3dec6c4a 3e07973f 0*17
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 176
+e 5 voice- d 0
+t 5 u 48 silent
+t 5 z 48 silent
+e 5 pass-
+end
+scene no-pitch-s16-1-2205-1500
+x -1 lock z 1 1 1500 15
+x -1 lock u 1 1 1500 15
+e 0 pass+
+t 0 u 15 silent
+t 0 z 15 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 44
+e 1 voice- d 0
+t 1 u 15 silent
+t 1 z 15 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 15 0 3e443eba bea34ea6 becd388e 3e8a28a5 bf387298 3ed4c406 3f068dd7 3ef41b0a bdca49bb 3ec74138 bf7450b2 3e37a8c4 3f70200d bda83e50
+t 2 z 15 0 3e443eba bea34ea6 becd388e 3e8a28a5 bf387298 3ed4c406 3f068dd7 3ef41b0a bdca49bb 3ec74138 bf7450b2 3e37a8c4 3f70200d bda83e50
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 15 bf713200 bd05c430 3eea379c 3f3ddb57 3f188370 3f06bf9b bed234ac 3da4bd54 bf217800 be8ef19d be76d190 3ed9d239 bd132970 bf436b66 be42cea2
+t 3 z 15 bf713200 bd05c430 3eea379c 3f3ddb57 3f188370 3f06bf9b bed234ac 3da4bd54 bf217800 be8ef19d be76d190 3ed9d239 bd132970 bf436b66 be42cea2
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 18
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 15 bf664e00 3c2b27c0 3f2cd090 3ea0bf70 be848d72 beb43932 3e9ee788 beb89b40 3f09a9c8 3ed1d32e 0*5
+t 4 z 15 bf664e00 3c2b27c0 3f2cd090 3ea0bf70 be848d72 beb43932 3e9ee788 beb89b40 3f09a9c8 3ed1d32e 0*5
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 44
+e 5 voice- d 0
+t 5 u 15 silent
+t 5 z 15 silent
+e 5 pass-
+end
+scene no-pitch-f32-2-2205-1500
+x -1 lock z 1 1 1500 15
+x -1 lock u 2 2 1500 15
+e 0 pass+
+t 0 u 15 silent
+t 0 z 15 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 176
+e 1 voice- d 0
+t 1 u 15 silent
+t 1 z 15 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 15 0*2 be9254fa 3cee16c0 bd620948 3e81b77a be86771a bd541410 3f0b347d 3eee892b 3db09838 be9a24e5 bf067069 3ecc684a 3f0c0a86 3ddebde4 3ee95888 bf6fc422 3f20920b 3f1d6ac8 3f076926 3f3cb34d bf2c5028 3e51ad2a beb1f5ec bf1c9dfc 3c9851e0 3e74ce28 bdb2cfa0 bf1c2fe8
+t 2 z 15 0 be03738e 3dcaeca2 be20f99c 3f013c89 bddbfdae bd80f110 3ea7e242 be762fbc 3f1efe6a 3f220e3a be6fc9bb bef598f2 3e03ec32 beb289dc
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 15 3e1909ba bf664d8f 3e0ce044 3ec95d65 3e8af2ff be9281fa bdc6fd94 be4eb046 befd0982 3f438926 3f0a51cb beea439c 3d547400 bf22afdc be87661a 3ef45792 bd5ec1b8 bea05b38 3dbd40e6 3efeb612 3e93fa80 bf1cb818 bf4bc65d 3ea12f52 3c97e360 be905eea bf3c1026 3f64a1b7 3e8bb50c bc8b8510
+t 3 z 15 bec00b20 3e87e6c4 bbf1df60 be191788 3e0a08ca 3d297fe8 be95689c 3dd9e2f0 be3c336f 3e970326 be2575b0 be765d68 be06e0b4 3da24644 3e02fcbb
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 72
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 15 be9631f4 be3d1a4c beeeb42e 3e551a2b 3f283148 3f0d8d2f 3eea09a5 3f05fbcc bf40593a bf41925a be5dbc19 3eced26a bf1d3c4c bea90df4 bef320fa beaef8c9 bebeafd7 bec4fdac 3ef1b54a be2fb99c 0*10
+t 4 z 15 be74bf1a be042718 3f1adf3c 3efb009e bf40f5ca 3dbfe8bb bef1c346 bed10ce2 bec1d6c2 3e19d87c 0*5
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 176
+e 5 voice- d 0
+t 5 u 15 silent
+t 5 z 15 silent
+e 5 pass-
+end
+scene no-pitch-u8-3-2205-1500
+x -1 lock z 1 1 1500 15
+x -1 lock u 3 3 1500 15
+e 0 pass+
+t 0 u 15 silent
+t 0 z 15 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 66
+e 1 voice- d 0
+t 1 u 15 silent
+t 1 z 15 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 15 0*3 bed50a3e 3ea251eb bd747ae0 bf5ac290 bedb47af 3f1570a4 3e75eb82 3eaf3d70 3ef6c290 bf66147c bf288f5e 3f2e7ae2 3e9e332a 3f1d0000 bf2c6668 3e8b333c 3f281eb8 3f0fc294 3e43c27e 3ebd28f6 3ec71471 bf24e148 bd570a60 bf1e6666 be448f64 3d95707c 3f024cc6 bd766630 bf5e6667 bee6ccca 3ec50a3c 3f03ccc8 3e628f4b bcbae190 3e166678 bea7fffe bf274291 3f5c51e9 3f0247ad bed0665b be8599ac bddae170
+t 2 z 15 0 bd58bf27 be6e9d05 3eb5a741 be9570a6 3da9ddd0 3efe51f2 3ea20a38 bee07ae3 3e051ea6 beeb7775 3ebf4e7c bd8b4e7a 3e747407 be843d77
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 15 3eec0000 3de00000 3f020000 3eb11eb9 bf1c75c3 be3b999c 3f32a3d7 bf1151ec bf45851f 3ee9851f bf323d70 bed7cccf 3f63c290 3e0f0a40 3e9e666c 3e079995 beee3334 bd89998c be875c2a bdb4ccc0 3f25ccce 3f0b8f5c 3ed847ad 3e45ae00 bf14f5c8 3da147a4 3ed70a4c bf0f23d6 bed451eb bf08d709 bf133335 bf016667 be8c6667 be69d6fd 3f1d051f be79ae17 bebc7aee 3e935c23 bf368f60 3dec5215 3efa0a2e bef67ae5 3e915c1c bebeb84c bf3de147
+t 3 z 15 3eb80001 be191112 be5aeef0 be61d70b 3ee47ae5 be088889 3dc96303 3ec61478 bce2fc90 bf00b69c bee73335 3d40bf38 be8769d9 3d270a28 be8db4ea
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 27
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 15 bf0e0000 be300000 bee00000 3eb6b850 be1d851f bebcae14 bedb70a4 bd1b851c 3d9fae18 be69fffd 3e4f7098 3ee547ad bee11eba 3ee23d78 3f120001 3ddbfff0 bf1c999a 3f4ccccc be20f5c0 bee1ffff 3dd47ad0 3e8f99a0 be1deb70 3ec4fff7 3ea7332e 3f6d851f bed6e146 bf10c28c 3f24c7aa 3f124cca 0*15
+t 4 z 15 bec6aaac bd61eb8a be04a3d6 3e0ffffd 3e4369d6 3dc9ddd4 be28e81c 3e2e6d40 3e8e740d 3e5dc28b 0*5
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 66
+e 5 voice- d 0
+t 5 u 15 silent
+t 5 z 15 silent
+e 5 pass-
+end
+scene no-pitch-f32-4-1125-4800
+x -1 lock z 1 1 4800 48
+x -1 lock u 4 4 4800 48
+e 0 pass+
+t 0 u 48 silent
+t 0 z 48 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 176
+e 1 voice- d 0
+t 1 u 48 silent
+t 1 z 48 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 48 0*4 bd424590 3e18a4ba bdb6596d 3e18a4ba bdc24590 3e98a4ba be36596d 3e98a4ba be11b42c 3ee4f716 be88c312 3ee4f716 be424590 3f18a4ba beb6596d 3f18a4ba be31abe0 3f1488e5 beed4858 bf1ebff2 be095f9d 3f010e26 bf13cea4 bf127165 bdc226b5 3edb26cd bf30f91d bf0622d8 bd631c60 3eb4314f bf4e2396 bef3a896 3d119e18 3eab30cd bf3674fe beb3a71e 3e3e068a 3ec46cd9 bec4c137 be0d414e 3eabd2c7 3edda8e5 bd64c3a0 3d999740 3ef8a249 3ef6e4f0 3e8b9050 3e936c46 3f11f968 3f00271a 3f08eb70 3ec7c352 3ec94764 3eca6c54 3f084a51 3d4ae560 3e5d37ee 3e948a74 3f07a931 be9509fa 3d1f8460 3e3d5128 3f070811 bf21b84f be0d75c0 3da31acc 3f0666f1 bf78eba3 be909ca0 3e581616 3f20440b bf28e1e0 bed94b66 3eb7f6b1 3f3c0597 be99cc16 bf10fd16 3f01f12b 3f57c723 3d715cb0 bf355479 3f27e6fe 3f7388af 3ed6233e bf38776a 3ee550bf 3f73fc32 3e9da21e bf2b0022 3d7cf890 3f66c8b0 bd18db50 bf1d88da bea6129c 3f59952f bec3d8f2 bf101192 bf35e224 3f4c61ad bf3a4b3d bedc418d bf4b63ae 3f47987a bf4b921e be35e6d4 bed9c47e 3f4f6ebd bee46a5d 3d996ae0 bd660d00 3f574500 bdc6c1f8 3ea7a8dc 3ea0413e 3f5f1b42 3e810962 3f0a7520 3f237dd7 3f5946ef 3f0c8812 3effd8b8 3f2e6fa9 3ef53b95 3f01c54a 3eeac732 3f39617a 3ddfa530 3eee0504 3ed5b5ac 3f44534c be8568fe 3ed87f73 3ec0a425 3f4f451e bf215da3 3ec2f9e3 3e292e6d 3f05b4a4 bf1421f5 3e34bf31 bd935de8 3e3c8f44 beec99d6 bd581670 be9e462a be1db40c beb0efc3 be906535 bf0bda6d befbfbae be6a8b5e bf02e3ce bf10265b befbe5a8 bd107f58 bf182d15 beddaab2 be885532 3e5705f5 bf148669 be9b08af bd2625f0 3ee915e0 bf10dfbe be30cd58 3e3d9770 3f335463 bf0d3912 be0f2eb7 3e840a7b 3f4ee574 bf11f03d be9a6d6f 3cca5dd0 3f2405c5 bf276315 beed4382 be557d84 3ef24c2c bf3cd5ed bf200ccb bee22360 3e9c8cce bf5248c6 bf450413 bf247712 3e21b51b bf614174
+t 2 z 48 0 3d258b5a 3da58b5a 3df85104 3e258b5a be2d4631 be4789ca be61cd65 be7c10ff be319645 3c407200 3e49a484 3ec3a0f4 3eff76ce 3eaf6941 3e3eb76b 3cf4e290 be017ec8 bcd73500 3dbcea62 3e57d103 3ea8966a 3e7cfe37 3d8414c4 bdf1d2e4 be99eea3 be9ebf0c bd748996 3e43394d 3ee1ca80 3f24f07e 3f0aafc6 3ee0de1e 3eac5cae 3e6fb67e 3d921c2c bdce2c7c be8b9d4a bee3af75 bed7a71e be88e26f bde87709 3d25375c 3db65d8e bd948232 be6fb0f9 beca906e bf0893d4
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 48 bf46b4f6 bf28c92d 3e1909ba bf664d8f bf2d57ab becff336 3e8d8a34 bf1712f6 bf13fa60 be1ca824 3ece8f8c be8fb0ba bef53a2a 3dcd2c50 3f07ca72 3cec4780 bec27f94 3eb4ea36 3f284d1e 3ead39aa be8057d2 3e959f44 3efd4210 3e8b14a5 bde25004 3def4298 3e67ecde 3e17b52f 3cf2fd00 bd6fefc0 bd2aa990 3cca08b0 3e2de742 be6f992c be9ea0d2 bdca6608 3e86c028 bea3a6e9 bef11c2a bd445668 3e9b28ea be9afc53 bf02794c 3e4f1bd8 3eaf91ab be9251bd bf0c6482 3ee7a6a4 3ec3fa6c be89a726 bf164fb8 3f33dfae 3ed7209f be91c727 bf102a3c 3f604394 3ee53c95 bedd1181 be9383e6 3f3e059f 3ef3588c bf142dee bc566ac0 3f1bc7aa 3f00ba42 bf39d31a 3e861d3c 3ef3136b 3f07c83d bf5f7848 3f0976e7 3eae9782 3ece539c bf600745 3eaf39ba 3eb8c2c0 3e876bd3 bf5df01a 3de95e70 3ec88c36 3e010816 bf5bd8ef bdea2a00 3ed855ae bc4c77c0 bf59c1c4 beaf6c9e 3ee81f24 bd023098 bf22b96d bebd7926 3e9a6d88 3c0b4a50 bea27100 be981ae3 3d6ff308 3d47d5be 3a90da00 be65793e be3ce18c 3db66c74 3ea392b4 be1abcb6 bedadfec 3e0718c9 3f0b3ceb be2178f1 bf16bc72 3e36edfe 3f209c73 be913528 bf20a848 3e66c332 3f35fbfc bed1add8 bf2a941d 3e8b4c34 3f4b5b84 bf091344 bf347ff2 3ea60cf4 3f527bba bf260946 bf33f7d7 3ed33dac 3efa00a8 bf2db61b bedefc34 3f003732 3e1e13b8 bf3562ef be2c1174 3f16cf8e be37d9dc bf3d0fc3 3dcbab00 3f2d67ea bf0371dd bf44bc98 3ebbde3a 3eba741a beef7c60 bf017206 3e7a2f52 bc30e2c0 beba2dea be4a7bb8 3d7cb790 bec58244 be84df75 3de1a158 bdf7a718 bf42beba be1f21fe 3ed60e84 be9b6a7c bf670abc 3d100e00 3efddc6c be83ccec bf638b02 3e91175a 3ed71a21 bd70d948 bf600b48 3f08167b 3eb057d6 3e0f2d32 bf5c8b8e 3f47a148 3e89958c 3ead485b bf42ea99 3f57ade7 3e368fc4 3ed6db98 befa0e58 3f08be29 3d6f1be0 3e8831c8 be5c8efc 3e6739ac bd7c0758 3de61fdc 3d6bfae0 bda90a98 be39caa2 bd290ec8 3e9865ae beb7bc1b be96142d be39a101
+t 3 z 48 bf0be251 beb2cf91 be1bb500 3d38d48c 3e781f44 3e4ecf14 3dc30dac bc3c1678 bdf21349 be1346dc bd9d3814 bc1f1390 3d6ae664 3de58c28 3df0b26c 3dfbd8ae 3e037f7c 3e09129d 3d6c8318 bcc64238 bdd962a6 be409a60 be3c6244 be0c1998 bdb7a1d3 bd2e20ec bc90bc88 bcd75750 bd0ef904 bd324660 bd51fba4 bd5a542c bd62acb0 bd6b0530 bd735db8 bdbad4a9 be02adf5 be27f194 be4d3536 be21021c bd79ff64 3d1009aa 3e0684ae 3e2dd50b 3dbd833e 3c7ae320 bd7d94e8 be091d8d
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 64
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 48 3e9ff4ae bebd9bc8 be9631f4 be3d1a4c 3dba4ece be4b0158 be947352 bd65cbc0 be059a8e bcd65900 be92b4b1 3d9468d8 beb42e42 3e156b18 be90f60f 3e4ddbc8 bf12c79e 3ea2d0a8 be8f376d 3ea8c192 becd11b2 3ecddeb1 be1ab047 3e0ee10f bdacafe8 3ee88ae2 3cbd8d80 3e9234f1 3e6d737c 3f019b8a 3e4a13a6 3edcf95a 3f0c4fbb 3f0ef1a2 3ebe3acd 3f13dee1 3f2feb22 3f0ef98b 3ea090c0 3ef83f0e 3f1fb4dd 3eff9954 bc1de260 3df417c0 3f0f7e98 3ee13f94 beaa6ee6 be7c665c 3efe90a6 3ec2e5d2 bf27f75d bf1cb625 3eda152f 3eb6f56b bf66c662 bf61c7f4 3ea55e04 3ef4aa68 bf55d1d6 bf44aec2 3e614db4 3f192fb2 bf44dd4b bf279590 3defbec0 3f380a31 bf33e8bf bf0a7c5d 3c6710a0 3f56e4b0 bf22f434 bedac656 be02e899 3f181a44 bf143b1f bec47bbf be8b8e18 3ea53efe bf05aadd beb0c1b7 bed5a7e3 3d524ba0 beee3534 be9d07af bf0fe0d7 be615830 bed114af be894da7 bf1f2e7f beb26a00 bebe2426 be88d2b3 bf239c88 becf8c15 beb04b9b be91f749 bf280a91 beecae2a bea27310 be9b1be0 bf2c789a bf04e81f be949a85 bea44076 bf0fff0c bf05b750 be613b3d be76e61a be845434 bee3c776 bdada8bc bc7754e0 3d3aad80 bebc204a 3d4e4a08 3e57fb80 3eb2ff94 be947920 3e3df960 3edfb626 3f180c71 be5d152c 3e961e60 3f1cf04e 3ee6867a be27984f 3e639968 3eedf077 3e9cf412 bde436e3 3e1af610 3ea20051 3e26c354 bd727a50 3da4a570 3e2c2056 3c9cf420 bbe436e0 3c1af600 3ca20060 0*52
+t 4 z 48 be09331a bde819c2 bdbdcd52 bd9380e1 bd5268dc bb2353a0 3e2db658 3eaefd00 3f038f69 3f02d325 3e9dc67b 3dd79ab0 bdc7e48c be800484 be4d7c62 be1aefbc bdd0c626 bd5759b4 bdfe31c1 be513346 be91a6d5 bebab407 becdef76 bed64202 bede948f bee6e71a bec5df59 be4da040 bc781cc8 3e2e9ca5 3ea46352 3e793bbe 3e29b0d9 3db44be7 3c29b0e4 0*13
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 176
+e 5 voice- d 0
+t 5 u 48 silent
+t 5 z 48 silent
+e 5 pass-
+end
+scene no-pitch-s24-1-1125-4800
+x -1 lock z 1 1 4800 48
+x -1 lock u 1 1 4800 48
+e 0 pass+
+t 0 u 48 silent
+t 0 z 48 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 33
+e 1 voice- d 0
+t 1 u 48 silent
+t 1 z 48 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 48 0 bd424596 bdc24596 be11b430 be424596 bd6eac48 3e0d8b0c 3eab6094 3f07fdd2 3f065fcd 3e92d6e2 3d477150 be41f51c bec91e0e beea2cac bf059da5 bf1624f4 bf26ac44 bf0500f6 bebf7f82 be69fa30 bda9eac0 3ca05be4 3dce14b6 3e3a093a 3e86840c 3e4dcdae bd998554 beb3a980 bf2078d6 bf5a5e48 bf416c92 bf287adc bf0f8926 beed2edf be717036 3c3f96c0 3e84b188 3f01b32d 3f180488 3f12fa85 3f0df082 3f08e67e 3f05d094 3f06a2da 3f077521 3f084768 3f08bcc5
+t 2 z 48 0 bd424596 bdc24596 be11b430 be424596 bd6eac48 3e0d8b0c 3eab6094 3f07fdd2 3f065fcd 3e92d6e2 3d477150 be41f51c bec91e0e beea2cac bf059da5 bf1624f4 bf26ac44 bf0500f6 bebf7f82 be69fa30 bda9eac0 3ca05be4 3dce14b6 3e3a093a 3e86840c 3e4dcdae bd998554 beb3a980 bf2078d6 bf5a5e48 bf416c92 bf287adc bf0f8926 beed2edf be717036 3c3f96c0 3e84b188 3f01b32d 3f180488 3f12fa85 3f0df082 3f08e67e 3f05d094 3f06a2da 3f077521 3f084768 3f08bcc5
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 48 3f090baa 3f046c39 3eff9992 3ef65ab0 3eed1bcf 3eb51e42 3e584262 3d8c9080 bd9763c8 be009ef1 bd9667d1 bcae4700 3cfd1148 3dc0261e 3e4c9b6b 3e9c91e3 3ed2d611 3f048d20 3e44fbbc be27cad0 bf052458 bf6055fa bf752842 bf66cadb bf586d74 bf4a100d bf1e619f be8d734d 3d877290 3ed12c94 3f36d01b 3f47bdeb 3f58abbb 3f69998b 3f7a875a 3f656a4a 3f4a72f1 3f2f7b97 3f14843d 3ec67a04 3e0c576e bde88a58 beba70e4 bf103543 bf28dd6a bf418590 bf5a2db7 bf6a5a72
+t 3 z 48 3f090baa 3f046c39 3eff9992 3ef65ab0 3eed1bcf 3eb51e42 3e584262 3d8c9080 bd9763c8 be009ef1 bd9667d1 bcae4700 3cfd1148 3dc0261e 3e4c9b6b 3e9c91e3 3ed2d611 3f048d20 3e44fbbc be27cad0 bf052458 bf6055fa bf752842 bf66cadb bf586d74 bf4a100d bf1e619f be8d734d 3d877290 3ed12c94 3f36d01b 3f47bdeb 3f58abbb 3f69998b 3f7a875a 3f656a4a 3f4a72f1 3f2f7b97 3f14843d 3ec67a04 3e0c576e bde88a58 beba70e4 bf103543 bf28dd6a bf418590 bf5a2db7 bf6a5a72
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 12
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 48 bf71310e bf0a9de8 be102b0c 3e8510c4 3f291b88 3ef31f94 3d9b6970 bea56adc bf38d80a bf45d7ea bed9f274 bda0d458 3e898848 3f0ce6bb 3f1218f1 3f174b27 3f1c7d5e 3f21af94 3f30e0c4 3f40c8be 3f50b0b8 3f6098b1 3f5828ba 3f438ccc 3f2ef0de 3f1a54ef 3f098e2b 3efd0e4d 3ee70044 3ed0f23b 3eb7e658 3e8b686c 3e3dd500 3dc9b250 3c3dd500 0*13
+t 4 z 48 bf71310e bf0a9de8 be102b0c 3e8510c4 3f291b88 3ef31f94 3d9b6970 bea56adc bf38d80a bf45d7ea bed9f274 bda0d458 3e898848 3f0ce6bb 3f1218f1 3f174b27 3f1c7d5e 3f21af94 3f30e0c4 3f40c8be 3f50b0b8 3f6098b1 3f5828ba 3f438ccc 3f2ef0de 3f1a54ef 3f098e2b 3efd0e4d 3ee70044 3ed0f23b 3eb7e658 3e8b686c 3e3dd500 3dc9b250 3c3dd500 0*13
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 33
+e 5 voice- d 0
+t 5 u 48 silent
+t 5 z 48 silent
+e 5 pass-
+end
+scene no-pitch-f32-1-3000-3000
+x -1 lock z 1 1 3000 30
+x -1 lock u 1 1 3000 30
+e 0 pass+
+t 0 u 30 silent
+t 0 z 30 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 120
+e 1 voice- d 0
+t 1 u 30 silent
+t 1 z 30 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 30 be4f3922 3f22d1d7 bec28185 bf27c659 bd0d2456 3e9f6a1d bf5db1b4 bee68800 3f1b0a8c 3f058a7d 3f090baa 3eeaa4a6 be198c9c 3d94bc6f 3f065c33 bf7ebbdb bf41719a 3f348e44 3f7cc933 3f09bae7 bf07fd34 bf71310d 3f4475f9 bf6f50e5 3f0bdcb1 3f220844 3f65e605 3f0df760 3ebdd502 3f50bab1
+t 2 z 30 be4f3922 3f22d1d7 bec28185 bf27c659 bd0d2456 3e9f6a1d bf5db1b4 bee68800 3f1b0a8c 3f058a7d 3f090baa 3eeaa4a6 be198c9c 3d94bc6f 3f065c33 bf7ebbdb bf41719a 3f348e44 3f7cc933 3f09bae7 bf07fd34 bf71310d 3f4475f9 bf6f50e5 3f0bdcb1 3f220844 3f65e605 3f0df760 3ebdd502 3f50bab1
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 30 bf2dfcb9 3ec01b47 bf2423c2 bf209e2a be3ad01d bf1a5de2 bdafeaaa 3eabd6b0 3f5d3004 bf0ac9f5 bf46b4f6 bf28c92d 3e1909ba bf664d8f beb4f87d 3ed77b0e 3f30f87f 3eb9726a 3e7a73e0 bea7b240 bee7da3c be28a424 3ed44e3a be82b848 bf1e3f17 3f671cc5 3f0840a3 bf61fac2 3f0e2884 3eaa06b7
+t 3 z 30 bf2dfcb9 3ec01b47 bf2423c2 bf209e2a be3ad01d bf1a5de2 bdafeaaa 3eabd6b0 3f5d3004 bf0ac9f5 bf46b4f6 bf28c92d 3e1909ba bf664d8f beb4f87d 3ed77b0e 3f30f87f 3eb9726a 3e7a73e0 bea7b240 bee7da3c be28a424 3ed44e3a be82b848 bf1e3f17 3f671cc5 3f0840a3 bf61fac2 3f0e2884 3eaa06b7
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 48
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 30 bd7032b4 bf590f60 bed662a9 3eed624c 3de7ed68 3f02b04e bddbca62 bf12c483 3ea00675 3f5de183 bf25034c bf3d1923 3f306b2a bf0ed7a7 bf45c292 3ece20d0 bf69242b bde8f9a6 0*12
+t 4 z 30 bd7032b4 bf590f60 bed662a9 3eed624c 3de7ed68 3f02b04e bddbca62 bf12c483 3ea00675 3f5de183 bf25034c bf3d1923 3f306b2a bf0ed7a7 bf45c292 3ece20d0 bf69242b bde8f9a6 0*12
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 120
+e 5 voice- d 0
+t 5 u 30 silent
+t 5 z 30 silent
+e 5 pass-
+end
+scene no-pitch-s16-2-4800-1000
+x -1 lock z 1 1 1000 10
+x -1 lock u 2 2 1000 10
+e 0 pass+
+t 0 u 10 silent
+t 0 z 10 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 192
+e 1 voice- d 0
+t 1 u 10 silent
+t 1 z 10 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 10 0*2 3e9f6270 3ea78da0 3e9494e4 3f1adb98 3f2fe794 3f28aacf 3dd526c8 3e23e4a0 3f30f7f9 3eb96fea 3e9ab360 bf0690f0 bc9c8d68 be0f2860 bf53eb37 3e48bfcb 3e43d7ba beaa998f
+t 2 z 10 0 3ea37808 3ee5260a 3f2c4932 3e073c02 3f06d7f7 bde4dd00 bda2ba0d bea1bb44 bd915b64
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 10 3eedcc00 3f27ce00 bf1d5a66 beaa2e66 3eda88c9 3e94c1a4 bf02e002 3e572fc0 3f2ded23 bdcd134b 3f6f29f3 3f1b85e9 3f3ff0d6 bed5bff6 3e9a95dc 3f5ee99d 3f38c065 bd0bc848 3ef3d8b3 3ea57db6
+t 3 z 10 3f0f5a00 bef27199 3eb7a536 be1a2824 3e944aba 3f4557ee 3e2a21b6 3f161a46 3eb003e0 3eccab34
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 72
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 10 bec2c400 bf355c00 be36e674 3f1b186a bc80ccb4 bebd0276 3d01138c be93ff49 be2eb9c1 bf2162c3 bf301ff0 becfc7fb 3ec81034 3e0ed022 0*6
+t 4 z 10 bf0b5f00 3e5abd9a be450f41 be03dcd8 becd1133 bf0c01f7 3e87bc22 0*3
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 192
+e 5 voice- d 0
+t 5 u 10 silent
+t 5 z 10 silent
+e 5 pass-
+end
+scene no-pitch-s32-1-1050-1000
+x -1 lock z 1 1 1000 10
+x -1 lock u 1 1 1000 10
+e 0 pass+
+t 0 u 10 silent
+t 0 z 10 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 44
+e 1 voice- d 0
+t 1 u 10 silent
+t 1 z 10 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 10 0 be244c52 3f08cffc bed7a997 bf07fbf1 3d54f8e4 bd2b68c8 bf3871b7 bce49370 3f115db9
+t 2 z 10 0 be244c52 3f08cffc bed7a997 bf07fbf1 3d54f8e4 bd2b68c8 bf3871b7 bce49370 3f115db9
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 10 3f090baa 3edb1281 be02c1ef 3e0fd430 3e622a6e bf6f694c bea27cf0 3f4dd616 3f4ec37e 3d68e7b8
+t 3 z 10 3f090baa 3edb1281 be02c1ef 3e0fd430 3e622a6e bf6f694c bea27cf0 3f4dd616 3f4ec37e 3d68e7b8
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 28
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 10 bf71310d 3f2eac09 bf4965f2 3f0f3007 3f01a038 0*5
+t 4 z 10 bf71310d 3f2eac09 bf4965f2 3f0f3007 3f01a038 0*5
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 44
+e 5 voice- d 0
+t 5 u 10 silent
+t 5 z 10 silent
+e 5 pass-
+end
+scene no-pitch-f32-1-22050-7900
+x -1 lock z 1 1 7900 79
+x -1 lock u 1 1 7900 79
+e 0 pass+
+t 0 u 79 silent
+t 0 z 79 silent
+e 0 pass-
+e 1 pass+
+e 1 voice+ d 880
+e 1 voice- d 0
+t 1 u 79 silent
+t 1 z 79 silent
+e 1 pass-
+e 2 pass+
+e 2 voice+ d 0
+e 2 buffer+ d 5
+e 2 voice- d 0
+t 2 u 79 0 be2bbc64 3e2ae85e bd6540f8 3f05ccc3 3d808a66 bf50f5d4 3f3ee38e bec24f1a 3f0e8731 3f15c204 be70900c bf2266ab bee95443 3f41d921 bf2cc343 bf0a4578 3f0b1ce8 beb7204a 3ec9737a 3f221c77 38e74000 bec1b53c 3eca2f70 bdcbc548 3f3e7438 3d98da10 beb278bc bc69bb10 bf534620 3eceb2d2 bea8e777 bea25ed7 3dd93904 3ef41be9 3ebc9b85 beee9d64 bf130676 bea18c28 bf1f2669 be9f4d6e 3bd95980 bed4c9e6 bf6809b0 be72a2e8 bf34fc7e bec98d5a be5aaef8 bce8dc00 be8a6441 be4e3970 3cba73c0 bc74b3f8 beecfaa6 3ee022d6 3e640128 3ef0422f bcc44fc1 3f20cd92 bdc481d8 3ea7e2a6 3f512c66 3f1ced4e 3f0c832a bf1c43a3 3ed7cdb8 3ed1e840 3e85ca36 3f054543 beb01103 bec2239b bdb51d72 bed23c22 3f147889 be545f5c 3d67a836 bf4f42db becf5f9c 3cb48988
+t 2 z 79 0 be2bbc64 3e2ae85e bd6540f8 3f05ccc3 3d808a66 bf50f5d4 3f3ee38e bec24f1a 3f0e8731 3f15c204 be70900c bf2266ab bee95443 3f41d921 bf2cc343 bf0a4578 3f0b1ce8 beb7204a 3ec9737a 3f221c77 38e74000 bec1b53c 3eca2f70 bdcbc548 3f3e7438 3d98da10 beb278bc bc69bb10 bf534620 3eceb2d2 bea8e777 bea25ed7 3dd93904 3ef41be9 3ebc9b85 beee9d64 bf130676 bea18c28 bf1f2669 be9f4d6e 3bd95980 bed4c9e6 bf6809b0 be72a2e8 bf34fc7e bec98d5a be5aaef8 bce8dc00 be8a6441 be4e3970 3cba73c0 bc74b3f8 beecfaa6 3ee022d6 3e640128 3ef0422f bcc44fc1 3f20cd92 bdc481d8 3ea7e2a6 3f512c66 3f1ced4e 3f0c832a bf1c43a3 3ed7cdb8 3ed1e840 3e85ca36 3f054543 beb01103 bec2239b bdb51d72 bed23c22 3f147889 be545f5c 3d67a836 bf4f42db becf5f9c 3cb48988
+e 2 pass-
+e 3 pass+
+e 3 voice+ d 0
+e 3 voice- d 0
+t 3 u 79 3e31cdaf be856712 bea6cf44 be864b7c bf2768b2 bd7c77f0 3e29295a bf094287 bef025c4 bf2fc0e4 be82f81d be043dbc 3eb374ce 3f4cdb33 3eee7ad7 be9e3c08 bf1cf3d6 3e8ad43c be17d5ee 3f2ea238 3ecd05d2 3ec457ca 3eaa89be beef28bd bf2aa6a4 3f400e75 bf283b70 be90f45a bf2fe409 bd6eff10 3ddb7a0e 3e91cee9 bd371438 bf030ca7 3ebd2b56 3efd8bda bee07873 bdc4cd56 babf2f00 bf48970e 3eba47f6 be340874 3ea4cd7c 3f1656f5 3be084c0 3e000054 3f127908 bea64652 be758d50 be25a8dc 3f0154e3 3d6ce92f 3f46d31e bdab0af4 3f137e58 bf2a3180 be521592 3f26b208 bedd9896 3f016074 bf21c4e6 3f182955 be569e43 3f104dae bf32b1e7 3e1a1274 3ec17426 3e65c439 3f54e19c 3f1c29d1 3e3f9b1a 3eb8d473 bf5fc8b7 bda79684 3dfc0408 be90d57f bee84e4c befc4ce5 3deb1fd8
+t 3 z 79 3e31cdaf be856712 bea6cf44 be864b7c bf2768b2 bd7c77f0 3e29295a bf094287 bef025c4 bf2fc0e4 be82f81d be043dbc 3eb374ce 3f4cdb33 3eee7ad7 be9e3c08 bf1cf3d6 3e8ad43c be17d5ee 3f2ea238 3ecd05d2 3ec457ca 3eaa89be beef28bd bf2aa6a4 3f400e75 bf283b70 be90f45a bf2fe409 bd6eff10 3ddb7a0e 3e91cee9 bd371438 bf030ca7 3ebd2b56 3efd8bda bee07873 bdc4cd56 babf2f00 bf48970e 3eba47f6 be340874 3ea4cd7c 3f1656f5 3be084c0 3e000054 3f127908 bea64652 be758d50 be25a8dc 3f0154e3 3d6ce92f 3f46d31e bdab0af4 3f137e58 bf2a3180 be521592 3f26b208 bedd9896 3f016074 bf21c4e6 3f182955 be569e43 3f104dae bf32b1e7 3e1a1274 3ec17426 3e65c439 3f54e19c 3f1c29d1 3e3f9b1a 3eb8d473 bf5fc8b7 bda79684 3dfc0408 be90d57f bee84e4c befc4ce5 3deb1fd8
+e 3 pass-
+e 4 pass+
+e 4 voice+ d 332
+e 4 buffer- d 5
+e 4 voice- d 0
+t 4 u 79 3f48686e bd316f50 3d8e6440 3e0be33e be38f29d 3e1f2a1c be9f08e4 bf355036 3c2332f8 3f1431f8 3f69e154 3f43db39 3ee580e2 3ead2019 bf206210 3f300684 3d54d3be 3f276ca5 3dd9f92a 3f230200 bf36523d 3e0ccd70 3eab5028 3d4c49ea 3d9b2f44 bf24dc05 3d1cc240 bdd9a204 3e8ea58e 3e20c029 3eb82a46 be295d40 3db9c712 3ee685ef 3f1ef50a 3d8c4668 bd146700 3e9171e8 be7d61ec bedfbfc5 3f23ba4d 3f0adbd8 3f27f5f9 3e9c7a4c bf3a4c0b be31e240 3e9ac664 bde4e06d bf1944da bdf1fc36 0*29
+t 4 z 79 3f48686e bd316f50 3d8e6440 3e0be33e be38f29d 3e1f2a1c be9f08e4 bf355036 3c2332f8 3f1431f8 3f69e154 3f43db39 3ee580e2 3ead2019 bf206210 3f300684 3d54d3be 3f276ca5 3dd9f92a 3f230200 bf36523d 3e0ccd70 3eab5028 3d4c49ea 3d9b2f44 bf24dc05 3d1cc240 bdd9a204 3e8ea58e 3e20c029 3eb82a46 be295d40 3db9c712 3ee685ef 3f1ef50a 3d8c4668 bd146700 3e9171e8 be7d61ec bedfbfc5 3f23ba4d 3f0adbd8 3f27f5f9 3e9c7a4c bf3a4c0b be31e240 3e9ac664 bde4e06d bf1944da bdf1fc36 0*29
+e 4 pass-
+e 5 pass+
+e 5 voice+ d 880
+e 5 voice- d 0
+t 5 u 79 silent
+t 5 z 79 silent
+e 5 pass-
+end
