@@ -579,6 +579,28 @@ fn more_channels_are_folded() {
     }
 }
 
+/// Windows makes such buffers too. Beside a buffer of the first 8 channels
+/// alone it is the same sound, and its places are of its own, longer frames.
+#[test]
+fn of_more_than_8_channels_the_first_8_are_heard() {
+    let mut random = Random(10);
+    for (channels, mask, first) in [(9, 0x1FF, 0xFF), (10, 0x3FF, 0xFF), (10, 0x7BF, 0x1BF), (32, u32::MAX, 0xFF)] {
+        for rate in [RATE, 44_100] {
+            let wide = random.bytes(300 * 2 * channels);
+            let narrow = Bytes(wide.0.chunks(2 * channels).flat_map(|frame| frame[..16].to_vec()).collect());
+            let [mut all, mut eight] = [(channels as u32, mask, &wide), (8, first, &narrow)].map(|(channels, mask, memory)| {
+                let mut voice = Voice::new(Format { sample: Sample::I16, channels, mask, rate }, memory.0.len() as u32);
+                voice.play(true, 0);
+                voice
+            });
+            let bits = |out: Vec<f32>| out.into_iter().map(f32::to_bits).collect::<Vec<u32>>();
+            let heard = bits(render(&mut all, &wide, 1000, 480, &mut random));
+            assert!(heard == bits(render(&mut eight, &narrow, 1000, 480, &mut random)), "{channels} {mask:#x} at {rate}");
+            assert_eq!(all.taken() / (2 * channels as u32), eight.taken() / 16, "{channels} at {rate}");
+        }
+    }
+}
+
 #[test]
 fn odd_buffers_do_no_harm() {
     // Less than a frame, or none: never plays.

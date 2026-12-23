@@ -43,6 +43,10 @@ const BLOCKS: usize = 64;
 /// Laps [`Voice::passed`] reports at most in one call. Only buffers shorter
 /// than a millisecond or so ever get there, and their events are set anyway.
 const LAPS: u64 = 16;
+/// Channels of a buffer that are heard: the most that can be folded to two.
+const HEARD: u32 = 8;
+/// Channels a buffer can have: a speaker for each bit of a mask.
+const CHANNELS: u32 = 32;
 /// Samples handled at a time: small enough for the arrays to be on the stack.
 const SAMPLES: usize = 256;
 
@@ -59,7 +63,8 @@ pub trait Memory {
     fn read(&self, at: usize, out: &mut [u8]);
 }
 
-/// A buffer's format: 1 to 8 channels, `mask` their speakers.
+/// A buffer's format: 1 to 32 channels, `mask` their speakers. Of more than
+/// [`HEARD`] channels the first ones are heard.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Format {
     pub sample: Sample,
@@ -208,12 +213,13 @@ impl Voice {
     /// Allocates all a voice ever needs. A last part of a frame in `bytes`
     /// is never played.
     pub fn new(format: Format, bytes: u32) -> Voice {
-        let format = Format { channels: format.channels.clamp(1, 8), rate: format.rate.clamp(RATES.0, RATES.1), ..format };
+        let format = Format { channels: format.channels.clamp(1, CHANNELS), rate: format.rate.clamp(RATES.0, RATES.1), ..format };
+        let heard = format.channels.min(HEARD);
         let mut voice = Voice {
             format,
             bytes,
             length: u64::from(bytes / format.frame()),
-            fold: (format.channels > 2).then(|| Matrix::standard(format.channels as usize, format.mask, 2)),
+            fold: (heard > 2).then(|| Matrix::standard(heard as usize, lowest(format.mask, heard), 2)),
             resampler: Resampler::new(format.channels.min(2) as usize, format.rate, RATE),
             resampling: false,
             rate: format.rate,
@@ -473,6 +479,12 @@ impl Voice {
                 let mut wide = [0.0; SAMPLES];
                 let wide = &mut wide[..run * channels];
                 to_f32(self.format.sample, bytes, wide);
+                // The frames keep their size in the buffer; the channels
+                // that are not heard are dropped here.
+                if channels > fold.from {
+                    (1..run).for_each(|k| wide.copy_within(k * channels..k * channels + fold.from, k * fold.from));
+                }
+                let wide = &wide[..run * fold.from];
                 fold.mix(Ramp { from: 1.0, to: 1.0 }, wide, now);
             } else {
                 to_f32(self.format.sample, bytes, now);
@@ -561,6 +573,11 @@ impl Slope {
             out[1] += frame[width - 1] * (self.from[1] + self.step[1] * along);
         }
     }
+}
+
+/// The lowest `count` of a mask's bits: the speakers of the first channels.
+fn lowest(mask: u32, count: u32) -> u32 {
+    mask ^ (0..count).fold(mask, |rest, _| rest & rest.wrapping_sub(1))
 }
 
 fn place(frame: u64) -> Place {
