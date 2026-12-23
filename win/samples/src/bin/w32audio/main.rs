@@ -14,7 +14,9 @@
 //!   of the mixer's, with their errors and wrong lengths (`codes.rs`,
 //!   `mixcodes.rs`);
 //! * `limit`: 256 streams and one more, 64 sessions and one more;
-//!   `orders`, `renders`: handles closed in every order (`many.rs`).
+//!   `orders`, `renders`: handles closed in every order (`many.rs`);
+//! * `priority <id>`: a program that would change the priority of the
+//!   mixer, the process `id`.
 //!
 //! Players number their frames: frame n is n on the left and !n on the
 //! right (16 bits each). The mixer checks every frame it takes, so one that
@@ -58,6 +60,7 @@ pub extern "system" fn start() -> ! {
         "limit" => many::limit(),
         "orders" => many::orders(),
         "renders" => many::renders(),
+        "priority" => nt::priority_is_refused(number(words.next())),
         _ => drop(check(false, format_args!("no such mode: {line}"))),
     }
     nt::exit(nt::failures())

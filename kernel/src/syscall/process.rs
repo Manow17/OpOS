@@ -234,19 +234,31 @@ const PROCESS_BASE_PRIORITY: u32 = 5;
 const PROCESS_PRIORITY_CLASS: u32 = 18;
 const PROCESS_PRIORITY_BOOST: u32 = 22;
 
+/// The process whose priority `p` changes through `h`: not another's if that
+/// is the mixer. Its thread runs above every program's, and any change here
+/// would put it back among them. (Windows does not let a program open its
+/// audiodg.exe for this.)
+fn to_set_priority(p: &Arc<Process>, h: u64) -> Result<Arc<Process>, NtStatus> {
+    const PROCESS_SET_INFORMATION: u32 = 0x200;
+    let q = super::process_with(p, h, PROCESS_SET_INFORMATION)?;
+    if !Arc::ptr_eq(&q, p) && crate::audio::is_mixer(&q) {
+        return Err(ACCESS_DENIED);
+    }
+    Ok(q)
+}
+
 /// ProcessBasePriority (an i32: 1 up to what the base is now, more needs a
 /// privilege no program has), ProcessPriorityClass (a byte that says
 /// whether the process is in the foreground, which nothing here uses, and
 /// the class) and ProcessPriorityBoost (a u32, not 0: no boost). Errors
 /// come in Windows's order (prioclass.c).
 fn set_priority(p: &Arc<Process>, h: u64, class: u32, buf: u64, len: u32) -> SysResult {
-    const PROCESS_SET_INFORMATION: u32 = 0x200;
     if class == PROCESS_PRIORITY_CLASS {
         if len != 2 {
             return Err(INFO_LENGTH_MISMATCH);
         }
         let [_foreground, number] = read::<u16>(buf)?.to_le_bytes();
-        let q = super::process_with(p, h, PROCESS_SET_INFORMATION)?;
+        let q = to_set_priority(p, h)?;
         match number {
             class::REALTIME => return Err(PRIVILEGE_NOT_HELD),
             0..=class::ABOVE_NORMAL => q.set_priority_class(number),
@@ -266,7 +278,7 @@ fn set_priority(p: &Arc<Process>, h: u64, class: u32, buf: u64, len: u32) -> Sys
     if class == PROCESS_BASE_PRIORITY && !(1..=31).contains(&base) {
         return Err(INVALID_PARAMETER);
     }
-    let q = super::process_with(p, h, PROCESS_SET_INFORMATION)?;
+    let q = to_set_priority(p, h)?;
     if class == PROCESS_PRIORITY_BOOST {
         q.set_no_boost(value != 0);
     } else if base > u32::from(q.base_priority()) {

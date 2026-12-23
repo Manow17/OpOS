@@ -14,6 +14,8 @@ unsafe extern "system" {
     fn NtMapViewOfSection(section: u64, process: usize, base: *mut usize, zero_bits: usize, commit: usize, offset: usize, size: *mut usize, inherit: u32, kind: u32, protect: u32) -> i32;
     fn NtUnmapViewOfSection(process: usize, base: usize) -> i32;
     fn NtClose(h: u64) -> i32;
+    fn NtOpenProcess(out: *mut u64, access: u32, oa: *const ObjectAttributes, id: *const [u64; 2]) -> i32;
+    fn NtSetInformationProcess(h: u64, class: u32, value: *const u32, length: u32) -> i32;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -36,6 +38,7 @@ pub const INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 pub const ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
 pub const INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
 pub const INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+pub const ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 pub const INVALID_DEVICE_REQUEST: i32 = 0xC000_0010u32 as i32;
 pub const OBJECT_TYPE_MISMATCH: i32 = 0xC000_0024u32 as i32;
 pub const SHARING_VIOLATION: i32 = 0xC000_0043u32 as i32;
@@ -160,6 +163,24 @@ pub fn thread(start: extern "system" fn(usize) -> u32, parameter: usize) -> Even
     let h = unsafe { CreateThread(0, 0, start, parameter, 0, 0) };
     check(h != 0, format_args!("CreateThread"));
     Event(h)
+}
+
+/// Tries to change the priority of the process `id` in each of the ways
+/// there are; all are refused.
+pub fn priority_is_refused(id: u64) {
+    const PROCESS_SET_INFORMATION: u32 = 0x200;
+    let oa = ObjectAttributes { length: size_of::<ObjectAttributes>() as u32, root: 0, name: core::ptr::null(), attributes: 0, sd: 0, qos: 0 };
+    let mut h = 0;
+    // SAFETY: our structures, alive during the call.
+    gives(unsafe { NtOpenProcess(&mut h, PROCESS_SET_INFORMATION, &oa, &[id, 0]) }, SUCCESS, format_args!("NtOpenProcess({id})"));
+    // ProcessPriorityClass: NORMAL (its second byte); ProcessBasePriority;
+    // ProcessPriorityBoost: none.
+    for (class, value, length) in [(18, 0x0200u32, 2), (5, 4, 4), (22, 1, 4)] {
+        // SAFETY: a value of that length.
+        let s = unsafe { NtSetInformationProcess(h, class, &value, length) };
+        gives(s, ACCESS_DENIED, format_args!("NtSetInformationProcess, class {class}, on the mixer"));
+    }
+    close(h);
 }
 
 #[repr(C)]

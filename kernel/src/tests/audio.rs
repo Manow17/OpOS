@@ -41,6 +41,7 @@ pub const TESTS: Tests = &[
     ("audio_volumes_kept", audio_volumes_kept),
     ("audio_codes_from_user_mode", audio_codes_from_user_mode),
     ("audio_program_and_mixer", audio_program_and_mixer),
+    ("audio_mixer_keeps_its_priority", audio_mixer_keeps_its_priority),
     ("audio_players_killed", audio_players_killed),
     ("audio_mixer_killed_and_replaced", audio_mixer_killed_and_replaced),
     ("audio_mixer_that_never_comes", audio_mixer_that_never_comes),
@@ -569,6 +570,25 @@ fn play_on(output: u32) -> TestResult {
 
 fn audio_program_and_mixer() -> TestResult {
     play_on(null_output()?)
+}
+
+/// No program puts the mixer's thread back among its own by changing the
+/// priority of the mixer's process.
+fn audio_mixer_keeps_its_priority() -> TestResult {
+    const MIXING: u8 = 24;
+    let stage = Stage::new("mixer", 10_000, null_output()?)?;
+    run("play 960")?;
+    let mixer = audio::started().ok_or("no mixer runs")?;
+    let threads = mixer.threads();
+    for t in &threads {
+        sched::set_base_priority(t, MIXING);
+    }
+    run(&format!("priority {}", mixer.pid))?;
+    for t in &threads {
+        check!(t.base_priority() == MIXING, "a thread of the mixer is at {}, not {MIXING}", t.base_priority());
+    }
+    drop((threads, mixer));
+    stage.quit()
 }
 
 /// Players killed at each of their steps; the mixer goes on.
