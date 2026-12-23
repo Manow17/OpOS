@@ -372,7 +372,9 @@ pub fn current() -> Result<Arc<Queue>, NtStatus> {
     })
 }
 
-fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
+/// A queue for thread `tid` of process `pid` (the self-tests make some of
+/// nobody's).
+pub fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
     Arc::new(Queue {
         tid,
         pid,
@@ -481,12 +483,17 @@ impl State {
         self.new_status |= bits;
     }
 
-    /// Queues input message `i`; false if the queue is full.
+    /// Queues input message `i`; false if the queue is full. Raw input
+    /// counts apart: a mouse fills the queue of a thread that is busy for
+    /// 10 s, and the release of a key or button must still find room.
     fn push_input(&mut self, i: Input) -> bool {
-        if self.input.len() >= POST_LIMIT || self.input.try_reserve(1).is_err() {
+        let kind = kind_index(&i);
+        let raw = self.kinds[RAW_KIND];
+        let waiting = if kind == RAW_KIND { raw } else { self.input.len() - raw };
+        if waiting >= POST_LIMIT || self.input.try_reserve(1).is_err() {
             return false;
         }
-        self.kinds[kind_index(&i)] += 1;
+        self.kinds[kind] += 1;
         self.input.push_back(i);
         self.arrived(input_kind(&i));
         true
@@ -574,10 +581,12 @@ pub fn post(q: &Arc<Queue>, hwnd: u32, msg: u32, wparam: u64, lparam: u64) -> Re
 
 /// The QS_* kinds of input messages.
 const INPUT_KINDS: [u32; 4] = [abi::QS_KEY, abi::QS_MOUSEMOVE, abi::QS_MOUSEBUTTON, abi::QS_RAWINPUT];
+/// QS_RAWINPUT's place among them.
+const RAW_KIND: usize = 3;
 
 fn kind_index(i: &Input) -> usize {
     if i.flags & INPUT_RAW != 0 {
-        3
+        RAW_KIND
     } else if i.flags & abi::INPUT_MOUSE == 0 {
         0
     } else if i.msg == super::router::WM_MOUSEMOVE {

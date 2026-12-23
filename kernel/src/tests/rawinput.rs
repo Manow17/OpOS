@@ -4,9 +4,12 @@
 //! * `raw_input_reaches_a_program`: a program that clipped and hid the
 //!   cursor gets every count of its mice as WM_INPUT, unaccelerated and
 //!   in order, while the cursor stands at the edge of the clip.
+//! * `a_key_goes_up_behind_a_full_queue`: more raw input than a queue
+//!   holds, for a thread that does not look at it, costs no key's release.
 
 use super::{TestResult, Tests};
 use crate::drivers::usb;
+use crate::gui::queue::{self, Filter, Got, Input};
 use crate::gui::wm::WM;
 use crate::gui::{input, rawinput, router};
 use crate::{fwcfg, proc, sched, time};
@@ -14,7 +17,8 @@ use alloc::format;
 use opos_winabi::gui as abi;
 use opos_winabi::rawinput as raw;
 
-pub const TESTS: Tests = &[("raw_input_reaches_a_program", raw_input_reaches_a_program)];
+pub const TESTS: Tests =
+    &[("raw_input_reaches_a_program", raw_input_reaches_a_program), ("a_key_goes_up_behind_a_full_queue", a_key_goes_up_behind_a_full_queue)];
 
 macro_rules! check {
     ($cond:expr) => {
@@ -66,6 +70,38 @@ fn burst(handle: u32) -> TestResult {
 fn end_part() {
     input::key(0x1E, 0, abi::DEVICE_PS2);
     input::key(0x1E, abi::KEY_BREAK, abi::DEVICE_PS2);
+}
+
+/// W goes down, a mouse makes more raw input than the queue holds, and W
+/// goes up: the thread that looks at its queue only then finds W released.
+fn a_key_goes_up_behind_a_full_queue() -> TestResult {
+    const W: u8 = 0x57;
+    const WM_KEYDOWN: u32 = 0x100;
+    const WM_KEYUP: u32 = 0x101;
+    let q = queue::new_queue(0, 0);
+    let key = |msg| Input { hwnd: 1, msg, wparam: W.into(), lparam: 1, x: 0, y: 0, time: 0, flags: 0, coalesce: false, vk: W, leave: 0, leave_nc: false };
+    let motion = rawinput::mouse_bytes(&abi::InputEvent { kind: abi::INPUT_MOUSE, x: 1, ..input::EMPTY });
+    queue::post_input(&q, key(WM_KEYDOWN));
+    for _ in 0..queue::POST_LIMIT + 10 {
+        queue::post_raw(&q, 1, raw::RIM_INPUT, &motion, (0, 0), 0);
+    }
+    queue::post_input(&q, key(WM_KEYUP));
+
+    let any = Filter { hwnds: None, min: 0, max: 0, kinds: 0, paint: false };
+    let (mut keys, mut raws) = ([0; 2], 0);
+    loop {
+        match queue::peek(&q, &any, true, false, false, 0).map_err(|e| format!("peek: {e:#x}"))? {
+            Got::None => break,
+            Got::Input(m, _) if m.message == WM_KEYDOWN => keys[0] += 1,
+            Got::Input(m, _) if m.message == WM_KEYUP => keys[1] += 1,
+            Got::Posted(m) if m.message == raw::WM_INPUT => raws += 1,
+            _ => return Err("another message in the queue".into()),
+        }
+    }
+    check!(keys == [1, 1], "W went down {} times and up {} times", keys[0], keys[1]);
+    check!(queue::key_state(&q, W) & 0x80 == 0, "W is still down");
+    check!(raws == queue::POST_LIMIT, "{raws} WM_INPUTs waited, not {}", queue::POST_LIMIT);
+    Ok(())
 }
 
 /// w32raw.exe reads raw input as a 3D game does, with the cursor hidden and
