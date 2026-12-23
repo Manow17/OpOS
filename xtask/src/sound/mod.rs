@@ -50,6 +50,7 @@ mod winmm;
 mod xaudio2;
 
 use crate::qemu::{self, Qemu, Qmp, Session};
+use crate::usbpeer::Pads;
 use crate::{ctests, par};
 pub use record::Recording;
 use std::collections::{BTreeMap, BTreeSet};
@@ -92,7 +93,7 @@ const FILES: Files = &[
 ];
 
 /// Where a scenario's programs are looked for, in this order.
-const SOURCES: &[&str] = &["audio/tests/sound", "audio/tests/apps", "win/tests/c"];
+const SOURCES: &[&str] = &["audio/tests/sound", "audio/tests/apps", "input/tests", "win/tests/c"];
 
 /// Machines at once, by default: few, as a busy host makes gaps.
 const MACHINES: usize = 3;
@@ -150,6 +151,8 @@ pub struct Scenario {
     pub cmdline: &'static str,
     /// More arguments for QEMU.
     pub qemu: &'static [&'static str],
+    /// The harness plays USB controllers ([`crate::usbpeer`]).
+    pub pads: bool,
     /// Text that must be in the serial log.
     pub expect: &'static [&'static str],
     /// How long it may take after the boot.
@@ -160,7 +163,7 @@ pub struct Scenario {
 impl Scenario {
     /// A scenario on `ich9-intel-hda` at 48 kHz, of two minutes at most.
     pub fn new(name: &'static str, opos: Opos, check: Check) -> Scenario {
-        Scenario { name, opos, card: Card::Ich9, rate: 48_000, programs: &[], cmdline: "", qemu: &[], expect: &[], seconds: 120, check }
+        Scenario { name, opos, card: Card::Ich9, rate: 48_000, programs: &[], cmdline: "", qemu: &[], pads: false, expect: &[], seconds: 120, check }
     }
 }
 
@@ -383,10 +386,14 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
         vars: dir.join(format!("{file}-vars.fd")),
     })?;
     cmd.args(card_args(s.card, s.rate, &wav)).args(s.qemu);
+    let pads = if s.pads { Some(Pads::listen()?) } else { None };
+    if let Some(p) = &pads {
+        cmd.args(qemu::usb_args()).args(p.qemu_args());
+    }
 
     let mut session = Session::start(cmd, None, false)?;
     let ran = Qmp::connect(port).and_then(|qmp| {
-        let mut guest = Guest { s: &mut session, qmp, seen: 0, end: Instant::now() + BOOT };
+        let mut guest = Guest { s: &mut session, qmp, pads: pads.as_ref(), seen: 0, end: Instant::now() + BOOT };
         guest.run(s, programs)?;
         guest.quit()
     });
@@ -411,6 +418,7 @@ const BOOT: Duration = Duration::from_secs(90);
 struct Guest<'a> {
     s: &'a mut Session,
     qmp: Qmp,
+    pads: Option<&'a Pads>,
     /// The lines of the log already looked at.
     seen: usize,
     end: Instant,
@@ -489,7 +497,12 @@ impl Guest<'_> {
             return Err("OpOS panicked".into());
         }
         if let Some((_, spec)) = line.split_once("OPOS-INJECT ") {
-            self.qmp.inject(spec.trim()).map_err(|e| format!("injecting {:?}: {e}", spec.trim()))?;
+            let spec = spec.trim();
+            let done = match self.pads {
+                Some(p) if Pads::takes(spec) => p.inject(spec),
+                _ => self.qmp.inject(spec),
+            };
+            done.map_err(|e| format!("injecting {spec:?}: {e}"))?;
         }
         Ok(Some(line))
     }

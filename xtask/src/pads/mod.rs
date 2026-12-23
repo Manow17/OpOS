@@ -17,7 +17,7 @@ mod usb;
 mod xbox;
 mod xinput;
 
-use crate::sound::{Card, Check, Opos, Scenario, Suite};
+use crate::sound::{Card, Check, Do, Opos, Scenario, Suite};
 
 pub const PADS: Suite = Suite {
     name: "pads",
@@ -31,9 +31,9 @@ pub const PADS: Suite = Suite {
     ],
 };
 
-/// A scenario without a sound card, of two minutes at most; the recording
-/// its check gets is empty.
-#[allow(dead_code)] // Until a piece has one.
-fn scenario(name: &'static str, opos: Opos, check: Check) -> Scenario {
-    Scenario { card: Card::None, ..Scenario::new(name, opos, check) }
+/// A program of `input/tests` with controllers of the harness's; what is
+/// wrong it prints, and ends with 1. No sound card: the recording its check
+/// gets is empty.
+fn program(name: &'static str, programs: &'static [&'static str], run: &'static [Do], check: Check) -> Scenario {
+    Scenario { card: Card::None, pads: true, programs, ..Scenario::new(name, Opos::Shell(run), check) }
 }

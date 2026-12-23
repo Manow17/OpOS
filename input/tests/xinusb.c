@@ -1,12 +1,10 @@
-/* XInput with a USB controller the test harness plays (xtask's usbpeer):
+/* XInput with a USB controller the test harness plays (xtask's usbpeer),
+   the model given as the argument:
    every button, trigger and stick value through all three DLLs, packet
    numbers, the guide button through ordinal 100, keystrokes, rumble,
    capabilities, and the controller unplugged and plugged back.
-   The program asks the harness with OPOS-INJECT lines in OpOS's log.
-   Windows gets no such controller: there it prints the names of its
-   sections, which is what a run in OpOS without a failure prints. Where
-   nobody plays the controller, the checks wait: an OPOS-WAITS line among
-   the metrics says so. */
+   The program asks the harness with OPOS-INJECT lines in OpOS's log. Runs
+   in the controllers' step (`cargo xtask pads`), in OpOS only. */
 #include <windows.h>
 #include <xinput.h>
 #include <stdio.h>
@@ -18,6 +16,7 @@ static const char *const NAMES[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1
 static HMODULE dll[DLLS];
 static GET get[DLLS];
 static DWORD user; /* the controller's */
+static char plug[40];
 static int failures;
 
 #define CHECK(ok, ...) \
@@ -54,6 +53,19 @@ static DWORD connection(DWORD before, DWORD ms)
     ULONGLONG end = GetTickCount64() + ms;
     while ((now = connected()) == before && GetTickCount64() < end)
         Sleep(5);
+    return now;
+}
+
+/* Plugs the controller in; the users then. An Xbox One pad is there from its
+   first report on, so it reports until it is: a player touches it. */
+static DWORD plug_in(DWORD before)
+{
+    DWORD now = before;
+    ask(plug);
+    for (int i = 0; i < 50 && now == before; i++) {
+        ask("pad0:neutral");
+        now = connection(before, 200);
+    }
     return now;
 }
 
@@ -200,42 +212,34 @@ static void unplugging(void)
         DWORD r = get[d](user, &s);
         CHECK(r == ERROR_DEVICE_NOT_CONNECTED, "%s without it: %lu", NAMES[d], r);
     }
-    ask("pad0:plug:hid");
-    CHECK(connection(without, 10000) == with, "it did not come back");
+    CHECK(plug_in(without) == with, "it did not come back");
     g.wButtons = XINPUT_GAMEPAD_B;
     expect("pad0:b:down", &g);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     static const struct {
         const char *name;
         void (*run)(void);
     } sections[] = {{"buttons", buttons}, {"axes", axes}, {"packets", packets}, {"capabilities and rumble", others}, {"unplugging", unplugging}};
-    HMODULE h = LoadLibraryA("iphlpapi.dll");
-    int run = h && GetProcAddress(h, "OpOSConfigureInterface") != NULL; /* OpOS */
-    if (run) {
-        for (int d = 0; d < DLLS; d++) {
-            dll[d] = LoadLibraryA(NAMES[d]);
-            get[d] = (GET)(void *)GetProcAddress(dll[d], "XInputGetState");
-        }
-        DWORD before = connected();
-        ask("pad0:plug:hid");
-        DWORD came = connection(before, 3000) & ~before;
-        if (came)
-            while (!(came >> user & 1))
-                user++;
-        else {
-            printf("OPOS-METRIC OPOS-WAITS: a USB controller played by the harness (piece 9)\n");
-            run = 0;
-        }
+    for (int d = 0; d < DLLS; d++) {
+        dll[d] = LoadLibraryA(NAMES[d]);
+        get[d] = (GET)(void *)GetProcAddress(dll[d], "XInputGetState");
     }
+    DWORD before = connected();
+    snprintf(plug, sizeof plug, "pad0:plug:%s", argc > 1 ? argv[1] : "hid");
+    DWORD came = plug_in(before) & ~before;
+    if (!came) {
+        printf("no controller came\n");
+        return 1;
+    }
+    while (!(came >> user & 1))
+        user++;
     for (int i = 0; i < (int)(sizeof sections / sizeof *sections); i++) {
         printf("%s\n", sections[i].name);
-        if (run)
-            sections[i].run();
+        sections[i].run();
     }
-    if (run)
-        ask("pad0:unplug");
+    ask("pad0:unplug");
     return failures != 0;
 }
