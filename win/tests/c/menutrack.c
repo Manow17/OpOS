@@ -389,11 +389,15 @@ static void popups(void)
         track(od, TPM_RETURNCMD, "TrackPopupMenu");
         end();
     }
-    if (begin("owner-drawn items: down, down, enter")) {
+    /* Where menus are animated, Windows may draw every item (WM_DRAWITEM,
+       ODA_DRAWENTIRE) before it takes the first key, or not: the same
+       program did both on one host, always 0.3 s or more after another
+       menu, seldom right after one. TPM_NOANIMATION: never. */
+    if (begin("owner-drawn items, TPM_NOANIMATION: down, down, enter")) {
         key(VK_DOWN);
         key(VK_DOWN);
         key(VK_RETURN);
-        track(od, TPM_RETURNCMD, "TrackPopupMenu");
+        track(od, TPM_RETURNCMD | TPM_NOANIMATION, "TrackPopupMenu");
         end();
     }
     DestroyMenu(od);

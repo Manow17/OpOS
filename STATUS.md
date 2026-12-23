@@ -1693,9 +1693,15 @@ WAV file that QEMU's sound card writes; nothing was tried on real hardware.
 - **A process that ends** waits for no lock of a thread it ended (`ntdll`,
   `exitheap.c`): ExitProcess could hang when it stopped a thread that held
   the heap's lock.
-- **Seen on the way and left:** `menutrack` differed from Windows in piece
-  1's full run (Windows painted the owner-drawn items of a menu once more
-  before the first key) and matches in the one above; why is not known. A kernel panic ("TLB shootdown ...
+- **`menutrack`** differed from Windows in piece 1's full run and matched
+  in the one above because Windows varies: where menus are animated it may
+  draw a menu's owner-drawn items before it takes the first key, or not
+  (the same program did both on one PC). The case now asks for no
+  animation (TPM_NOANIMATION), where Windows never drew them first (59
+  menus of 59 in a probe) and OpOS, which has no menu animation, does the
+  same. What makes an animated menu do one or the other is only partly
+  known: the time since the last menu counts.
+- **Seen on the way and left:** A kernel panic ("TLB shootdown ...
   timed out") was seen once in piece 13's first full run and not in the
   two after it; its cause is unknown. kernel32 has no SetErrorMode, so a
   program that imports it does not start. `TEMP` names `\Temp`, which
