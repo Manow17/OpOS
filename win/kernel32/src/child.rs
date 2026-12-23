@@ -31,6 +31,7 @@ use opos_winabi::params as PP;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
 /// Longest string (in UTF-16 units) a parameter block can hold.
 const MAX_PARAM_STRING: usize = 32766;
@@ -213,9 +214,15 @@ unsafe fn ansi_env(env: *const u8) -> Vec<u16> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cwd: &[u16], si: &StartupInfo, desktop: &[u16], title: &[u16], pi: *mut ProcessInformation) -> i32 {
+fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cwd: Option<&[u16]>, si: &StartupInfo, desktop: &[u16], title: &[u16], pi: *mut ProcessInformation) -> i32 {
     if flags & (CREATE_NEW_CONSOLE | DETACHED_PROCESS) == CREATE_NEW_CONSOLE | DETACHED_PROCESS {
         SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Only no folder at all is this process's own; a blank one is refused
+    // before anything else is looked at.
+    if cwd.is_some_and(path::is_blank) {
+        SetLastError(ERROR_INVALID_NAME);
         return 0;
     }
     // Every variable needs an '=' after its first character: Windows
@@ -233,11 +240,10 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
     if command_line.is_empty() {
         command_line = if image.contains(&(b' ' as u16)) { [QUOTE].iter().chain(image.iter()).chain([QUOTE].iter()).copied().collect() } else { image.clone() };
     }
-    let cwd = if cwd.is_empty() {
-        path::current_dir()
-    } else {
+    let cwd = match cwd {
+        None => path::current_dir(),
         // It must be an existing directory.
-        match path::full_path(cwd) {
+        Some(cwd) => match path::full_path(cwd) {
             Ok(mut d) if is_dir(&d) => {
                 if d.last() != Some(&BS) {
                     d.push(BS);
@@ -248,7 +254,7 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
                 SetLastError(267); // ERROR_DIRECTORY
                 return 0;
             }
-        }
+        },
     };
     let nt = if is_bare(&image) { Ok(image.clone()) } else { path::nt_path(&image) };
     let Ok(nt_image) = nt else {
@@ -343,7 +349,7 @@ pub(crate) fn start_terminal(id: u64) {
     decimal(id, &mut cmd);
     let si = StartupInfo::empty();
     let mut pi = ProcessInformation { process: 0, thread: 0, process_id: 0, thread_id: 0 };
-    if create(&[], &cmd, false, DETACHED_PROCESS | crate::priority::NORMAL_PRIORITY_CLASS, current_env(), &[], &si, &[], &[], &mut pi) != 0 {
+    if create(&[], &cmd, false, DETACHED_PROCESS | crate::priority::NORMAL_PRIORITY_CLASS, current_env(), None, &si, &[], &[], &mut pi) != 0 {
         // SAFETY: the handles just made.
         unsafe {
             nt::NtClose(pi.process);
@@ -411,7 +417,7 @@ pub unsafe extern "system" fn CreateProcessW(
     };
     // SAFETY: the caller's STARTUPINFOW.
     let s = unsafe { &*si };
-    create(wide_z(app), wide_z(cmd), inherit != 0, flags, env, wide_z(cwd), s, wide_z(s.desktop), wide_z(s.title), pi)
+    create(wide_z(app), wide_z(cmd), inherit != 0, flags, env, (!cwd.is_null()).then(|| wide_z(cwd)), s, wide_z(s.desktop), wide_z(s.title), pi)
 }
 
 #[unsafe(no_mangle)]
@@ -446,7 +452,8 @@ pub unsafe extern "system" fn CreateProcessA(
     let s = unsafe { &*si };
     let desktop = z(crate::file::ansi_arg(s.desktop.cast()));
     let title = z(crate::file::ansi_arg(s.title.cast()));
-    create(&z(crate::file::ansi_arg(app)), &z(crate::file::ansi_arg(cmd)), inherit != 0, flags, env, &z(crate::file::ansi_arg(cwd)), s, &desktop, &title, pi)
+    let cwd = (!cwd.is_null()).then(|| z(crate::file::ansi_arg(cwd)));
+    create(&z(crate::file::ansi_arg(app)), &z(crate::file::ansi_arg(cmd)), inherit != 0, flags, env, cwd.as_deref(), s, &desktop, &title, pi)
 }
 
 // ----------------------------------------------------------- waiting ----

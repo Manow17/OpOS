@@ -1709,7 +1709,8 @@ WAV file that QEMU's sound card writes; nothing was tried on real hardware.
   timed out") was seen once in piece 13's first full run and not in the
   two after it; its cause is unknown. kernel32 has no SetErrorMode, so a
   program that imports it does not start. `TEMP` names `\Temp`, which
-  nobody creates, so a program's temporary files fail there.
+  the installer makes, and the kernel when it starts a program from a
+  drive without it; kernel32 has GetTempFileNameW and A (`tempfile.c`).
 
 ### Phase 6's leftovers
 

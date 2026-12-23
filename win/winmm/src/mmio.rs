@@ -447,26 +447,15 @@ unsafe fn open_disk_file(info: *mut Info, name: *mut u16) -> u32 {
 }
 
 /// Makes an empty file with a name of its own in the directory for temporary
-/// files, as GetTempFileName does (which OpOS's kernel32 does not have yet).
+/// files.
 fn temp_file(path: &mut [u16; MAX_PATH]) -> bool {
-    const CREATE_NEW: u32 = 1;
-    const TRIES: u16 = 1000;
-    const NAME: usize = 12; // "mmi", four digits, ".tmp" and a zero
-    // SAFETY: a buffer of MAX_PATH characters.
-    let folder = unsafe { sys::GetTempPathW(MAX_PATH as u32, path.as_mut_ptr()) } as usize;
-    if folder == 0 || folder + NAME > MAX_PATH {
-        return false;
+    const PREFIX: [u16; 4] = [b'm' as u16, b'm' as u16, b'i' as u16, 0];
+    let mut folder = [0u16; MAX_PATH];
+    // SAFETY: buffers of MAX_PATH characters, zero-terminated strings.
+    unsafe {
+        let n = sys::GetTempPathW(MAX_PATH as u32, folder.as_mut_ptr()) as usize;
+        n != 0 && n < MAX_PATH && sys::GetTempFileNameW(folder.as_ptr(), PREFIX.as_ptr(), 0, path.as_mut_ptr()) != 0
     }
-    let first = sys::now() as u16;
-    (0..TRIES).any(|n| {
-        let text = alloc::format!("mmi{:04X}.tmp\0", first.wrapping_add(n));
-        path[folder..].iter_mut().zip(text.bytes()).for_each(|(to, from)| *to = u16::from(from));
-        // SAFETY: a zero-terminated name; the file made is closed again.
-        unsafe {
-            let file = sys::CreateFileW(path.as_ptr(), GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
-            file != sys::INVALID_HANDLE_VALUE && sys::CloseHandle(file) != 0
-        }
-    })
 }
 
 /// Puts a path into a program's name buffer, cut to its size.

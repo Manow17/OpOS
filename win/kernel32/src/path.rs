@@ -6,7 +6,11 @@
 //!   `C:x` to the current directory if it is on drive C (else to C:\), and
 //!   anything else to the current directory;
 //! * `.` and `..` components are resolved, never above the root;
-//! * trailing dots and spaces of the last component are removed;
+//! * a component ending in a single dot loses it (`a.\b` is `a\b`; `a..` and
+//!   `...` are names);
+//! * unless the path ends in a separator, trailing dots and spaces of the
+//!   result are removed;
+//! * a path of only spaces is an empty one;
 //! * `\\?\` paths are passed through untouched;
 //! * a final component that is a DOS device name (`NUL`, `CON`, `CONIN$`,
 //!   `CONOUT$`, `AUX`, `PRN`, `COM1`-`COM9`, `LPT1`-`LPT9`, with any
@@ -72,6 +76,11 @@ pub fn device_name(name: &[u16]) -> Option<&'static str> {
     }
 }
 
+/// Whether `path` names nothing: no characters, or only spaces.
+pub fn is_blank(path: &[u16]) -> bool {
+    path.iter().all(|&c| c == SPACE)
+}
+
 /// Why a path cannot be converted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathError {
@@ -84,7 +93,7 @@ pub enum PathError {
 /// The full DOS path of `path` (GetFullPathName). A device name gives
 /// `\\.\NAME`.
 pub fn full_path(path: &[u16]) -> Result<Vec<u16>, PathError> {
-    if path.is_empty() {
+    if is_blank(path) {
         return Err(PathError::InvalidName);
     }
     // \\?\ and \\.\ paths are taken as they are.
@@ -127,48 +136,39 @@ pub fn full_path(path: &[u16]) -> Result<Vec<u16>, PathError> {
     if out.len() < 3 {
         return Err(PathError::NotFound);
     }
-    let comps = rest.split(|&c| is_sep(c)).filter(|c| !c.is_empty());
     let mut parts: Vec<Vec<u16>> = out[3..].split(|&c| c == BS).filter(|c| !c.is_empty()).map(|c| c.to_vec()).collect();
-    let n = rest.split(|&c| is_sep(c)).filter(|c| !c.is_empty()).count();
-    for (i, c) in comps.enumerate() {
-        if c == [DOT] {
-            continue;
-        }
-        if c == [DOT, DOT] {
-            parts.pop();
-            continue;
-        }
-        let mut c = c.to_vec();
-        if i + 1 == n {
-            // Trailing dots and spaces of the final component are dropped.
-            while matches!(c.last(), Some(&DOT) | Some(&SPACE)) {
-                c.pop();
+    for c in rest.split(|&c| is_sep(c)) {
+        match c {
+            [] | [DOT] => {}
+            [DOT, DOT] => {
+                parts.pop();
             }
-            if c.is_empty() {
-                continue;
-            }
+            // A single dot at the end is dropped, more are part of the name.
+            [name @ .., DOT] if name.last() != Some(&DOT) => parts.push(name.to_vec()),
+            name => parts.push(name.to_vec()),
         }
-        parts.push(c);
     }
     out.truncate(3);
-    for (i, p) in parts.iter().enumerate() {
-        if i > 0 {
+    out.extend_from_slice(&parts.join(&BS));
+    if rest.last().is_some_and(|&c| is_sep(c)) {
+        // A path that ended in a separator keeps it (a directory).
+        if out.last() != Some(&BS) {
             out.push(BS);
         }
-        out.extend_from_slice(p);
-    }
-    // A path that ended in a separator keeps it (a directory).
-    if rest.last().is_some_and(|&c| is_sep(c)) && out.last() != Some(&BS) {
-        out.push(BS);
+    } else {
+        // Of a last name of only dots and spaces, the separator stays.
+        while matches!(out.last(), Some(&DOT) | Some(&SPACE)) {
+            out.pop();
+        }
     }
     Ok(out)
 }
 
 /// The NT path for a DOS path (`\??\C:\dir\file`), as NtCreateFile takes it.
 pub fn nt_path(path: &[u16]) -> Result<Vec<u16>, PathError> {
-    // The file functions report an empty name as a path not found (where
+    // The file functions report a blank name as a path not found (where
     // GetFullPathName says ERROR_INVALID_NAME).
-    if path.is_empty() {
+    if is_blank(path) {
         return Err(PathError::NotFound);
     }
     let full = full_path(path)?;

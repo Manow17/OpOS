@@ -58,6 +58,7 @@ unsafe extern "system" {
     pub fn MoveFileW(from: *const u16, to: *const u16) -> i32;
     pub fn GetFullPathNameW(name: *const u16, size: u32, buf: *mut u16, file: *mut *mut u16) -> u32;
     pub fn GetTempPathW(size: u32, buf: *mut u16) -> u32;
+    pub fn GetTempFileNameW(dir: *const u16, prefix: *const u16, unique: u32, out: *mut u16) -> u32;
     pub fn GetFileAttributesW(name: *const u16) -> u32;
     pub fn FindResourceW(module: usize, name: usize, ty: usize) -> usize;
     pub fn FindResourceA(module: usize, name: usize, ty: usize) -> usize;

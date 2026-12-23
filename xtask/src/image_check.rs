@@ -1,7 +1,8 @@
 //! Checks a disk image written by OpOS from the host: mounts a copy of its
 //! OpFS partition with the same file-system code (replaying the journal),
 //! runs the consistency check, and verifies the files of the shell's
-//! `stress` command and the system sounds the installer put there.
+//! `stress` command, the system sounds and the folder for temporary files
+//! the installer put there.
 
 use opos_storage::opfs::{self, Opfs};
 use opos_storage::{Disk, Error, Part, Result, gpt};
@@ -65,7 +66,7 @@ pub struct Report {
 
 /// Mounts a copy of `image`'s OpFS partition and checks it; `synced` is
 /// the last stress file the guest reported as durable, `sounds` the files
-/// (name, contents) of `\Windows\Media`.
+/// (name, contents) of `\Windows\Media`; `\Temp` must be a folder.
 pub fn check_stress(image: &Path, synced: u64, sounds: &[(String, Vec<u8>)]) -> std::result::Result<Report, String> {
     let copy = image.with_extension("check.img");
     fs::copy(image, &copy).map_err(|e| format!("copying {}: {e}", image.display()))?;
@@ -109,6 +110,9 @@ pub fn check_stress(image: &Path, synced: u64, sounds: &[(String, Vec<u8>)]) -> 
             if buf != *data {
                 return Err(format!("/Windows/Media/{name} is not the file of the image"));
             }
+        }
+        if !matches!(f.lookup(opfs::ROOT, "Temp"), Ok(Some((_, opfs::Kind::Dir)))) {
+            return Err("no folder /Temp".into());
         }
         Ok(Report { replayed, complete, partial })
     })();
