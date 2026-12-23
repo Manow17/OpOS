@@ -5587,8 +5587,11 @@ transfers), more than two channels out, and recording.
 Everything two pieces share is written out here, so that the pieces on
 both sides of each can be built at the same time. Piece 1 puts these
 definitions into the tree as they stand (they compile, and no structure
-has hidden padding), with the simplest body that works or an honest
-refusal behind each; the piece named in brackets then fills it. A piece
+has hidden padding), each refusing honestly. Where users need more than a
+refusal, the owner's first commit is a *stand-in*, the simplest body that
+works, merged by itself right after piece 1: the paced client (6), plain
+mathematics (7), COM objects and a small `ole32` (8), the silent engine
+(17). A piece
 that finds a definition wrong changes it in a commit of its own, merged at
 once, and says so to the sessions on the other side.
 
@@ -5889,13 +5892,15 @@ pub struct WaitChange {
 DEFAULT is plugged-in headphones, else the first plugged output that is not
 KIND_NULL, else the first that is not, else the null card, which is
 registered after the real ones and listed beside one only when booted with
-`opos.test`.
+`opos.fakes`.
 
 SET_SESSION for the caller's own process, and NAME_SESSION, make the
 session if there is none yet; a session lasts until its process ends.
 
 **The mixer's side of B**, for the process the kernel started, or any one
-process when booted with `opos.test` and no mixer runs.
+process when booted with `opos.fakes` and no mixer runs. (`opos.test` would
+not do: it runs the kernel's tests and ends. The harness gives
+`opos.fakes` to those, to the C programs and to the sound and pad steps.)
 
 ```rust
 // ---- MIXER -----------------------------------------------------------
@@ -6011,6 +6016,9 @@ reads a stream while any others ask, stop or start it. The pointers of
 uses a buffer of its DLL's own where the room is in two parts. Dropping a
 `Stream` unmaps the ring and closes both handles.
 
+The client imports from `ntdll` alone, as `kernel32` itself links it (for
+Beep) and cannot call an import of a name it exports.
+
 `position` is `played` less what is still to be heard, `(time - now)` at
 the stream's rate if `time` is ahead: never below 0, above `played` or, until
 `reset`, below what it last gave. It moves smoothly between passes.
@@ -6022,7 +6030,7 @@ own: Windows's cannot be read without setting its volume). Streams' and
 sessions' volumes are factors as they are.
 
 Until the kernel has the devices, `open` finds no such object and falls
-back on `paced.rs`, piece 1's stand-in: a thread that takes frames from the
+back on `paced.rs`, piece 6's stand-in: a thread that takes frames from the
 ring at the pace of the clock and sets the event every 10 ms, and a
 `Control` with one output and this process's sessions. Everything but the
 sound itself can be written and compared with Windows on it. Piece 22
@@ -6062,10 +6070,25 @@ impl Resampler {
 pub struct Wav<'a> { pub channels: u16, pub rate: u32, pub format: WavFormat, pub data: &'a [u8] }
 pub enum WavFormat { Pcm(Sample), Adpcm { block: u16, samples: u16 } }
 pub fn wav(file: &[u8]) -> Result<Wav<'_>, WavError>;
+/// One MS ADPCM block, its header first, to interleaved samples; frames made.
+pub fn adpcm(block: &[u8], channels: usize, out: &mut [i16]) -> Result<usize, WavError>;
+
+// `measure`, for tests and the harness
+/// The samples of the exact tests: x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+/// the sample is the top 16 bits of x * 0x2545_F491_4F6C_DD1D (wrapping).
+pub fn noise(seed: u64, out: &mut [i16]); // x begins as the seed, not 0
+pub fn tone(rate: u32, hertz: f64, level: f32, out: &mut [f32]); // a sine from 0
+pub struct Loudness { pub peak: f32, pub rms: f32 }
+pub fn loudness(samples: &[f32]) -> Loudness;
+/// The strongest tone, its level, and the level of all the rest.
+pub struct Strongest { pub hertz: f64, pub level: f32, pub rest: f32 }
+pub fn spectrum(rate: u32, samples: &[f32]) -> Strongest;
+/// Where `sound` lies in `recording` and how alike they are (0 to 1).
+pub fn find(sound: &[f32], recording: &[f32]) -> Option<(usize, f32)>;
 ```
 
 Sines, powers and logarithms come from `opos-rtl`'s C mathematics, which
-the host and OpOS compute alike. Piece 1's bodies: the conversions and
+the host and OpOS compute alike. Piece 7's stand-in: the conversions and
 `mix` in plain loops, `standard` for one and two channels, a `Resampler`
 that draws straight lines, `wav` for PCM.
 
@@ -6118,9 +6141,9 @@ pub unsafe fn get_class_object(classes: &'static [(Guid, Create)], clsid: *const
 An object is a `#[repr(C)]` struct: `Head`, one `Face` for each chain of
 interfaces, then its own fields. The memory of anything a caller frees
 with CoTaskMemFree comes from `alloc`, so no DLL needs `ole32` for that.
-Piece 1 gives `ole32` CoInitialize, CoInitializeEx, CoUninitialize,
+Piece 8's stand-in is this crate with an `ole32` of CoInitialize, CoInitializeEx, CoUninitialize,
 CoCreateInstance and the CoTaskMem functions, enough for every program the
-other pieces write; piece 8 makes the rest and Windows's exact errors.
+other pieces write; the rest and Windows's exact errors follow.
 
 #### Interface C: controllers (`win/abi/src/pads.rs`, `kernel/src/pads.rs`; pieces 9 and 10 fill it, 11, 12 and 15 use it)
 
@@ -6135,7 +6158,7 @@ pub const STATE: u32 = code(2); // in: u32 slot, out: PadState
 pub const REPORT: u32 = code(3); // in: ReportRequest, out: its bytes
 pub const RUMBLE: u32 = code(4); // in: Rumble
 pub const WAIT: u32 = code(5); // in: WaitPads, out: PadsNow
-pub const INJECT: u32 = code(6); // in: Inject; only when booted with opos.test
+pub const INJECT: u32 = code(6); // in: Inject; only when booted with opos.fakes
 pub const CANCEL: u32 = code(7);
 
 #[repr(C)] #[derive(Clone, Copy)]
@@ -6338,7 +6361,7 @@ submitted there goes on in the same pass, without a gap. A voice made
 without routes goes to the master, as on Windows. The engine
 takes no locks and starts no thread: the DLL owns both, turns `Error` into
 XAudio2's codes, decodes ADPCM before `submit`, and writes the wrappers for
-the effects of programs. Piece 1's engine makes silence and passes, enough
+the effects of programs. Piece 17's stand-in makes silence and passes, enough
 for the DLL's objects, errors and callbacks.
 
 #### Smaller seams
@@ -6350,6 +6373,7 @@ pub fn alias(sound: &Sound) -> &'static str; // ".Default", "SystemAsterisk", ..
 pub fn play(sound: &Sound) -> bool; // on a thread of its own; false: off or none
 pub fn enabled() -> bool;
 pub fn set_enabled(on: bool);
+pub fn file(alias: &str) -> Option<&'static [u8]>; // the WAV file built in
 
 // win/user32/src/rawhid.rs: controllers in raw input (12 fills it, 13 calls it)
 pub fn devices() -> Vec<usize>; // their hDevice values
@@ -6364,7 +6388,9 @@ pub fn input(raw: usize, command: u32, data: &mut [u8]) -> Option<u32>; // GetRa
   (piece 19) calls `opos_sounds::play`. Piece 1 adds the code and the post.
 * **System sounds** lie in `C:\Windows\Media` as WAV files and are named by
   `HKCU\AppEvents\Schemes\Apps\.Default\<alias>\.Current`, where winmm's
-  PlaySound (15) looks them up.
+  PlaySound (15) looks them up. The initrd carries them and the installer
+  copies them there; on a system that is not installed, as in most tests,
+  PlaySound falls back on `opos_sounds::file`.
 * **avrt** (2) marks a thread through NtSetInformationThread; the mixer
   alone, started by the kernel, gets 24 without asking.
 

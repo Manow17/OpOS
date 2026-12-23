@@ -1497,8 +1497,8 @@ interfaces, the mixer's client library, the sample mathematics, the COM
 base, XAudio2's engine) is written out to the byte in
 [ARCHITECTURE.md](ARCHITECTURE.md#audio-and-game-input-phase-7), which is
 also the design they follow; piece 1 puts those definitions into the tree
-with simple bodies, so each side has something to build and test against
-before the other exists.
+and the owners of four of them add simple stand-ins at once, so each side
+has something to build and test against before the other exists.
 
 Three facts the plan rests on were checked with QEMU 11.1 and Windows 11
 before it was written: random samples sent through QEMU's `intel-hda` come
@@ -1516,19 +1516,21 @@ settings, and no test makes a sound: QEMU's sound card writes a WAV file,
 and programs run on Windows play only silence.
 
 1. **The ground.** The definitions of ARCHITECTURE.md's "The interfaces"
-   in files of their own, with the simple bodies it describes: the kernel's
-   controller table whole (with injected controllers), the audio devices
-   refused as missing, the client library on its paced stand-in, plain
-   conversions and mixing, `opos-com` and an `ole32` with nine functions.
-   Every new crate and DLL as an empty one that builds, and every line in a
-   shared list the other pieces would fight over (below). The harness: a
-   sound step and a USB-peer module with one file for each piece that adds
-   to them. No behaviour of the system changes.
-   *Side by side:* the kernel's part; the DLLs, crates and lists; client,
-   mathematics and COM; the harness.
-   *Exit:* the whole suite passes; a C program opens a paced WASAPI-like
-   stream through the client and hears its events; an injected controller
-   is read back; CoCreateInstance reaches a stub class in each DLL.
+   in files of their own, refusing honestly; the kernel's controller table
+   whole, with injected controllers; every new crate and DLL as an empty
+   one that builds, with all its dependencies on other crates (so
+   `Cargo.lock` changes once); every line in a shared list the other pieces
+   would fight over (below). The harness: steps `sound` and `pads` on
+   machines of their own, with one file for each piece that adds to them;
+   in `ctests.rs` programs of `audio/tests/apps`, `// only: opos`, separate
+   library names for Microsoft's and MinGW's linkers, the list of calls no
+   program may make on Windows, and no lock for a narrow run without
+   windows. No behaviour of the system changes. It takes in the new `xtask`
+   (tests side by side) and Phase 6's leftovers when they are merged.
+   *Side by side:* the kernel's part; the DLLs, crates and lists; the
+   harness.
+   *Exit:* the whole suite passes; every new DLL loads; a C program reads an
+   injected controller back; the two new steps run, empty.
 2. **Thread priorities and avrt.** The scheduler has 32 priorities, but
    every user thread runs at 8 and `SetThreadPriority` refuses anything
    else, so no program could keep a sound deadline. Priorities that change
@@ -1549,7 +1551,8 @@ and programs run on Windows play only silence.
    results); OPOS-METRIC `wake_latency`.
 3. **Timers.** High-resolution waitable timers, CreateTimerQueueTimer and
    its family, RegisterWaitForSingleObject and its family, on the thread
-   pool that is there.
+   pool that is there. The kernel's timer thread runs above every program,
+   or a busy thread of piece 2's would hold all timers up.
    *Side by side:* the kernel's timers; the two families; C programs.
    *Exit:* C programs compared with Windows (order, cancelling from a
    callback, waiting for one to end, errors, thread flags); a 1 ms timer's
@@ -1579,8 +1582,8 @@ and programs run on Windows play only silence.
    starting it again, volumes kept in the registry, and the null card, paced
    by a timer, for machines without a sound card and for tests.
    *Side by side:* the render device and the null card; streams and the
-   mixer's calls; volumes, sessions and the registry; tests that play a program and a
-   mixer.
+   mixer's calls; volumes, sessions and the registry; tests that play a
+   program and a mixer.
    *Exit:* kernel and user-mode tests in which one test program is the
    mixer and others play: every code, its errors and wrong lengths; a
    player killed at each step, a mixer killed and replaced, STOP and RESET
@@ -1665,9 +1668,10 @@ and programs run on Windows play only silence.
     kinds, scripted, give the same state as a HID pad for the same buttons,
     with rumble, unplugged and plugged back.
 11. **XInput.** `xinput1_4.dll`, `xinput1_3.dll` and `xinput9_1_0.dll` (one
-    crate, `win/xinput`): XInputGetState (and ordinal 100), XInputSetState,
-    XInputGetCapabilities, XInputGetKeystroke, XInputGetBatteryInformation,
-    XInputEnable and the audio-device calls.
+    library and a thin package for each DLL, as `win/crt` has): XInputGetState
+    (and ordinal 100), XInputSetState, XInputGetCapabilities,
+    XInputGetKeystroke, XInputGetBatteryInformation, XInputEnable and the
+    audio-device calls.
     *Side by side:* states and capabilities; keystrokes with their repeats;
     C programs.
     *Exit:* C programs compared with Windows with no controller connected
@@ -1689,16 +1693,15 @@ and programs run on Windows play only silence.
     injected controllers read exactly. *With pads:* one scripted pad read
     through DirectInput, raw input with HidP_* and XInput at once, all
     agreeing.
-13. **Raw input and the captured mouse.** RegisterRawInputDevices,
-    WM_INPUT and WM_INPUT_DEVICE_CHANGE, GetRawInputData,
-    GetRawInputBuffer, the device lists and their information, for mice and
-    keyboards (RIDEV_NOLEGACY, RIDEV_INPUTSINK, RIDEV_REMOVE); ClipCursor
-    that confines the cursor, and a hidden cursor that stays hidden; the
-    mouse's fourth and fifth buttons and horizontal wheel over USB, the
-    media keys of the HID consumer page as virtual keys. A 3D game's mouse
-    look needs all of it.
+13. **Raw input and the captured mouse.** RegisterRawInputDevices, WM_INPUT
+    and WM_INPUT_DEVICE_CHANGE, GetRawInputData, GetRawInputBuffer, the device
+    lists and their information, for mice and keyboards (RIDEV_NOLEGACY,
+    RIDEV_INPUTSINK, RIDEV_REMOVE); ClipCursor that confines the cursor, and a
+    hidden cursor that stays hidden; the horizontal wheel over USB, the fourth
+    and fifth buttons over PS/2 (USB has them), the media keys of both
+    keyboards as virtual keys. A 3D game's mouse look needs all of it.
     *Side by side:* raw input in the kernel; user32's side; ClipCursor;
-    USB's extra buttons and media keys; C programs.
+    wheel, buttons and media keys; C programs.
     *Exit:* C programs compared with Windows (registration rules, sizes,
     errors, SendInput seen through WM_INPUT where the host is idle, else
     NOT-COMPARED as `insend` is, whose capture case is run here); kernel
@@ -1772,9 +1775,9 @@ and programs run on Windows play only silence.
     handed to piece 20's `play`.
     *Side by side:* the dock and its panel; the keys and the on-screen
     level; the Sound page; the scenes.
-    *Exit:* GUI scenes on both display back ends, light and dark (new
-    reference images). *With sound:* the harness turns the volume with keys
-    and the slider and finds the level in the WAV; a program's volume
+    *Exit:* GUI scenes on both display back ends, light and dark (new and
+    changed reference images). *With sound:* the harness turns the volume with
+    keys and the slider and finds the level in the WAV; a program's volume
     survives its restart and the system's a reboot.
 20. **System sounds.** OpOS's own, made by a generator in the repository as
     the fonts are, installed as WAV files under Windows's names;
@@ -1794,12 +1797,11 @@ and programs run on Windows play only silence.
     another piece, now run.
     *Side by side:* one program each; the long runs.
     *Exit:* the phase's exit criteria, `OPOS-WAITS` nowhere.
-22. **The review of the phase.** A correctness review (the kernel, the
-    shared pages and the mixer by hand; the rest by review agents), a
-    longer campaign of the new fuzz targets, the stand-ins of piece 1 taken
-    out, the figures from a quiet PC (the scheduler's and system calls' too,
-    before and after, A B B A). Every finding fixed with a test that fails
-    first, or listed in STATUS.md.
+22. **The review of the phase.** A correctness review (the kernel, the shared
+    pages and the mixer by hand; the rest by review agents), a longer campaign
+    of the new fuzz targets, the stand-ins taken out, the figures from a quiet
+    PC (the scheduler's and system calls' too, before and after, A B B A).
+    Every finding fixed with a test that fails first, or listed in STATUS.md.
     *Side by side:* one reviewer for each part of the design.
     *Exit:* every finding closed, STATUS.md and ARCHITECTURE.md as built.
 
@@ -1807,11 +1809,14 @@ and programs run on Windows play only silence.
 and 22. An arrow means "merged first":
 
 ```
- 1 ──► every other piece's merge (not its start)
+ 1 ──► the stand-ins of 6, 7, 8 and 17 ──► every other piece's merge
+       (not its start)
 
  4, 5, 6, 7 ──► "with sound" checks of 5, 6, 14, 15, 16, 18, 19, 20
  9 ──► "with pads" checks of 10, 11, 12           13 ──► WM_INPUT in 12
  17 ──► samples in 18                             20 ──► sounds in 19
+ 7 ──► tones and levels in 4, ADPCM in 18         13 ──► volume keys in 19
+ 19 ──► MessageBeep heard in 20
 
  2 to 20 ──► 21, 22
 ```
@@ -1819,9 +1824,9 @@ and 22. An arrow means "merged first":
 * **Before 1 is merged** the others do what needs nothing from it: read the
   specifications, measure Windows with probes, write their C programs and
   what they print there, write the cores that run on the host. 2, 3 and 13
-  touch none of the interfaces and can write everything. When 1 lands, each
-  takes main in and builds on the real files. 1 is the shortest piece and
-  should be the first one started and the first merged.
+  need only lines that 1 moves or adds and can write nearly everything.
+  When 1 lands, each takes main in and builds on the real files. 1 is kept
+  small for that, and is the first one started and the first merged.
 * **5 and 6 are merged together** (a kernel with streams and no mixer has no
   sound), with 4 and 7 as soon as they are ready: from then on the checks
   with sound run by themselves in everybody's tree.
@@ -1857,38 +1862,51 @@ yet, so later pieces fill files and add none to the shared lists.
 | Piece | Its own files |
 | --- | --- |
 | 1 | the shared lists below; `win/abi/src/{audio,pads}.rs`, `kernel/src/pads.rs`, `input/client` |
-| 2 | `kernel/src/sched/`, `kernel/src/sync.rs`, `kernel/src/syscall/threadinfo.rs`, `win/kernel32/src/thread.rs`, `win/avrt` |
-| 3 | `kernel/src/syscall/sync.rs`, `kernel/src/timer.rs`, `win/kernel32/src/{objects,pool,timerq}.rs` |
-| 4 | `audio/hda`, `kernel/src/drivers/hda.rs`, `xtask/src/sound/record.rs` |
-| 5 | `kernel/src/audio/`, `kernel/src/tests/audio.rs` |
+| 2 | `kernel/src/sched/`, `kernel/src/sync.rs`, `kernel/src/proc/mod.rs`, `kernel/src/syscall/{threadinfo,process,system}.rs`, `kernel/src/tests/sched.rs`, `win/kernel32/src/{thread,child}.rs`, `win/avrt` |
+| 3 | `kernel/src/proc/sync.rs`, `kernel/src/syscall/sync.rs`, `kernel/src/timer.rs`, `kernel/src/tests/timers.rs`, `win/ntdll/src/tp.rs`, `win/kernel32/src/{objects,pool,timerq}.rs` |
+| 4 | `audio/hda`, `kernel/src/drivers/hda.rs`, `kernel/src/tests/hda.rs`, `xtask/src/sound/record.rs`, `run --sound` |
+| 5 | `kernel/src/audio/`, `kernel/src/tests/audio.rs`, `win/samples/src/bin/w32audio.rs` |
 | 6 | `audio/mixer`, `audio/client`, `xtask/src/sound/mixer.rs` |
 | 7 | `audio/dsp` |
 | 8 | `win/ole32`, `win/com` |
 | 9 | `input/hid`, `kernel/src/drivers/usb/{mod,xhci,gamepad}.rs`, `kernel/src/tests/pads.rs`, `xtask/src/usbpeer/` |
-| 10 | `input/xbox`, `kernel/src/drivers/usb/{xusb,gip}.rs`, `xtask/src/usbpeer/xbox.rs` |
-| 11 | `win/xinput` |
+| 10 | `input/xbox`, `kernel/src/drivers/usb/{xusb,gip}.rs`, `kernel/src/tests/xbox.rs`, `xtask/src/usbpeer/xbox.rs` |
+| 11 | `win/xinput` and `win/xinput{1_4,1_3,9_1_0}` |
 | 12 | `win/dinput8`, `win/hid`, `win/user32/src/rawhid.rs` |
-| 13 | `kernel/src/gui/`, `kernel/src/drivers/usb/hid.rs`, `win/user32/src/{input,rawinput}.rs` |
+| 13 | `kernel/src/gui/`, `kernel/src/syscall/user.rs`, `kernel/src/drivers/{ps2,usb/hid}.rs`, `kernel/src/tests/{input,usb,rawinput}.rs`, `win/abi/src/kbd.rs`, `win/user32/src/{input,rawinput}.rs` |
 | 14 | `win/mmdevapi`, `win/audioses`, `xtask/src/sound/wasapi.rs` |
 | 15 | `win/winmm`, `win/kernel32/src/beep.rs`, `xtask/src/sound/winmm.rs` |
 | 16 | `win/dsound`, `xtask/src/sound/dsound.rs` |
 | 17 | `audio/xaudio` |
-| 18 | `win/xaudio2`, `win/x3daudio`, `xtask/src/sound/xaudio2.rs` |
-| 19 | `desktop/shell`, `desktop/settings`, `desktop/compositor/src/soundscene.rs`, `xtask/src/sound/desktop.rs` |
-| 20 | `desktop/sounds`, `win/user32/src/msgbox.rs`, `xtask/src/sound/events.rs` |
+| 18 | `win/xaudio2` and `win/xaudio2_{9,8,7}`, `win/x3daudio`, `xtask/src/sound/xaudio2.rs` |
+| 19 | `desktop/shell`, `desktop/settings`, `desktop/compositor/src/soundscene.rs`, the reference images its scenes change, `xtask/src/sound/desktop.rs` |
+| 20 | `desktop/sounds`, `kernel/src/fs/install.rs`, `kernel/src/registry.rs`, `win/user32/src/msgbox.rs`, `xtask/src/sound/events.rs` |
 | 21 | `audio/tests/apps` |
 | 22 | whatever a finding touches |
 
-* **Shared lists, all filled in by piece 1:** `Cargo.toml`'s members,
-  `opos_winabi::dll`, `SYSTEM_DLLS`, the programs of the initrd and the
-  host-test list in `xtask/src/main.rs`, `win/rtl/src/apiset.rs`, module
-  lines and test names in `kernel/src/main.rs` and `tests.rs`, the
-  `Object` variants, device paths and dispatch lines in
-  `proc/handle.rs`, `syscall/file.rs` and `syscall/device.rs`, the calls of
-  `gamepad.rs`, `xusb.rs` and `gip.rs` in `usb/mod.rs`, `SH_SOUND` in the
-  kernel's and user32's `NtUserShell`, one file a piece in `net/fuzz`. It
-  also moves `set_information_thread` out of `syscall/sync.rs` (2 and 3).
-  C programs need no list: the harness takes every file of `win/tests/c`.
+* **Shared lists, all filled in by piece 1:** `Cargo.toml`'s members and
+  every new crate's own dependencies, the kernel's too; `opos_winabi::dll`;
+  `SYSTEM_DLLS`, the programs of the initrd, the host tests and the steps
+  in `xtask`; `win/rtl/src/apiset.rs` (COM's prefix before the general
+  one); `mod` lines in the kernel's `main.rs`, `syscall.rs` and
+  `drivers/mod.rs`, in `kernel32` and in `user32`; `hda::init()`'s call;
+  the `Object` variants, device paths and dispatch lines in
+  `proc/handle.rs`, `syscall/file.rs` and `syscall/device.rs`; the calls of
+  `gamepad.rs`, `xusb.rs` and `gip.rs` and a consumer-keys driver in
+  `usb/mod.rs`; `SH_SOUND`, `IN_CLIP_CURSOR` and the `IN_RAW_*` operations
+  between user32 and the kernel, refusing; the statuses the interfaces name
+  that `ntstatus.rs` and `win/rtl/src/error.rs` lack; `soundscene.rs`'s call
+  and scene names; one file a piece in `net/fuzz`.
+* **Kernel tests** are named one by one in `kernel/src/tests.rs`; piece 1
+  makes it join a list from each new file of `kernel/src/tests/`.
+* **Moved or added for others by piece 1:** the thread information calls out
+  of `syscall/sync.rs` into `threadinfo.rs`, with every reader of a
+  thread's priority going through `Thread::priority()` (2, 3);
+  `proc::spawn_at(name, args, priority)` for the mixer (5); and
+  `Segment::memory_below(pages, limit)` for sound cards without 64-bit
+  addresses (4, 5).
+* **C programs need no list:** the harness takes every file of
+  `win/tests/c`.
 * **Documents:** no piece of round 1 edits STATUS.md, ROADMAP.md or
   ARCHITECTURE.md, whose merges cost Phase 6 the most hands. Each leaves its
   text in its commit message; the merge of its batch puts it in.
@@ -1899,7 +1917,7 @@ yet, so later pieces fill files and add none to the shared lists.
 Store items of STATUS.md's "Review of Phase 6" belong to the session "Fix
 Phase 6's networking leftovers". Phase 7 takes these older items, because
 sound and games need them: thread priorities (2), timer queues (3), COM
-(8), the mouse's extra buttons, raw input and ClipCursor (13), a sound page
+(8), the mouse's missing inputs, raw input and ClipCursor (13), a sound page
 (19) and MessageBeep (20).
 
 **Decisions for the project's owner.** Work goes on with the defaults.
