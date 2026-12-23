@@ -8,7 +8,7 @@
 use crate::nt;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
-use opos_com::{E_INVALIDARG, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use opos_com::{CO_E_NOTINITIALIZED, E_INVALIDARG, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 
 const COINIT_APARTMENTTHREADED: u32 = 2;
 const COINIT_DISABLE_OLE1DDE: u32 = 4;
@@ -109,4 +109,30 @@ pub extern "system" fn CoUninitialize() {
         1 => leave(now),
         times => Entered { times: times - 1, ..now }.set(),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn OleInitialize(reserved: *mut c_void) -> i32 {
+    CoInitializeEx(reserved, COINIT_APARTMENTTHREADED)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn OleUninitialize() {
+    CoUninitialize();
+}
+
+/// Accepted: there are no other processes to guard against.
+#[unsafe(no_mangle)]
+pub extern "system" fn CoInitializeSecurity(
+    _descriptor: *mut c_void,
+    _count: i32,
+    _services: *mut c_void,
+    _reserved1: *mut c_void,
+    _authentication: u32,
+    _impersonation: u32,
+    _list: *mut c_void,
+    _capabilities: u32,
+    _reserved2: *mut c_void,
+) -> i32 {
+    if initialized() { S_OK } else { CO_E_NOTINITIALIZED }
 }

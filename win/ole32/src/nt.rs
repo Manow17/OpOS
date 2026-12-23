@@ -21,8 +21,10 @@ unsafe extern "system" {
 /// RegGetValueW.
 type GetValue = unsafe extern "system" fn(key: usize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, bytes: *mut u32) -> u32;
 
-/// HKEY_CLASSES_ROOT, a LONG made a handle.
-const HKEY_CLASSES_ROOT: usize = 0x8000_0000_u32 as i32 as usize;
+/// HKEY_CURRENT_USER and HKEY_LOCAL_MACHINE (LONGs made handles), whose
+/// `Software\Classes` Windows shows as one in HKEY_CLASSES_ROOT, the user's
+/// first. OpOS's HKEY_CLASSES_ROOT is the machine's alone.
+const ROOTS: [usize; 2] = [0x8000_0001_u32 as i32 as usize, 0x8000_0002_u32 as i32 as usize];
 /// RRF_RT_REG_SZ: only a string; a REG_EXPAND_SZ comes expanded.
 const RRF_RT_REG_SZ: u32 = 2;
 
@@ -55,8 +57,9 @@ fn from_win32(error: u32) -> i32 {
     if error == 0 { E_FAIL } else { (0x8007_0000 | error & 0xFFFF) as i32 }
 }
 
-/// The default value of `HKEY_CLASSES_ROOT\key`, when it is a string:
-/// NUL-terminated, its environment variables filled in.
+/// The default value of `Software\Classes\key`, the user's or else the
+/// machine's, when it is a string: NUL-terminated, its environment
+/// variables filled in.
 pub fn class_value(key: &str) -> Option<Vec<u16>> {
     let get = export(load(&wide("advapi32.dll")).ok()?, c"RegGetValueW");
     if get == 0 {
@@ -64,10 +67,13 @@ pub fn class_value(key: &str) -> Option<Vec<u16>> {
     }
     // SAFETY: advapi32's function of that name has this type.
     let get: GetValue = unsafe { core::mem::transmute(get) };
-    let key = wide(key);
+    let key = wide(&alloc::format!("Software\\Classes\\{key}"));
     let mut value = alloc::vec![0u16; 1024]; // longer than any path LoadLibrary takes here
-    let mut bytes = 2 * value.len() as u32;
-    // SAFETY: a NUL-terminated key and a buffer of `bytes` bytes.
-    let error = unsafe { get(HKEY_CLASSES_ROOT, key.as_ptr(), core::ptr::null(), RRF_RT_REG_SZ, null_mut(), value.as_mut_ptr().cast(), &mut bytes) };
-    (error == 0 && value[0] != 0).then_some(value)
+    let found = ROOTS.iter().any(|&root| {
+        let mut bytes = 2 * value.len() as u32;
+        // SAFETY: a NUL-terminated key and a buffer of `bytes` bytes.
+        let error = unsafe { get(root, key.as_ptr(), core::ptr::null(), RRF_RT_REG_SZ, null_mut(), value.as_mut_ptr().cast(), &mut bytes) };
+        error == 0 && value[0] != 0
+    });
+    found.then_some(value)
 }

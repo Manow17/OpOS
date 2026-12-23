@@ -1,7 +1,8 @@
 //! OpOS's ole32.dll: COM's apartments, classes and memory, on the objects
 //! of `opos-com`.
 //!
-//! * `apartment.rs`: CoInitialize, CoInitializeEx, CoUninitialize;
+//! * `apartment.rs`: CoInitialize, CoInitializeEx, CoUninitialize,
+//!   OleInitialize, OleUninitialize, CoInitializeSecurity;
 //! * `classes.rs`: CoCreateInstance, CoGetClassObject;
 //! * `memory.rs`: CoTaskMemAlloc, CoTaskMemRealloc, CoTaskMemFree;
 //! * `nt.rs`: what it calls in kernel32 and advapi32.
