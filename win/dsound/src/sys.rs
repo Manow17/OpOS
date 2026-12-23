@@ -27,6 +27,8 @@ unsafe extern "system" {
     fn QueryPerformanceFrequency(rate: *mut i64) -> i32;
     fn AcquireSRWLockExclusive(lock: *mut usize);
     fn ReleaseSRWLockExclusive(lock: *mut usize);
+    #[cfg(test)]
+    fn TryAcquireSRWLockExclusive(lock: *mut usize) -> u8;
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -67,6 +69,13 @@ impl<T> Lock<T> {
         // SAFETY: an SRWLOCK that lives as long as `self`.
         unsafe { AcquireSRWLockExclusive(self.lock.get()) };
         Held(self)
+    }
+
+    /// Whether nobody holds it, this thread included.
+    #[cfg(test)]
+    pub fn is_free(&self) -> bool {
+        // SAFETY: as in `hold`; what is taken is given back at once.
+        unsafe { TryAcquireSRWLockExclusive(self.lock.get()) != 0 }.then(|| Held(self)).is_some()
     }
 }
 

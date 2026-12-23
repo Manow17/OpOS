@@ -7,11 +7,14 @@ use crate::engine::{STATE, Sound, State};
 use crate::memory::Block;
 use crate::object::{self, IUNKNOWN, Kind, Object, given, put, result};
 use crate::outputs;
-use crate::space::{self, Deferred};
+use crate::space::Deferred;
 use crate::sys::Held;
 use crate::*;
 use core::ffi::c_void;
 use core::sync::atomic::Ordering::Relaxed;
+
+#[cfg(test)]
+mod tests;
 
 pub static DEVICE: tables::DirectSound = tables::DirectSound {
     unknown: IUNKNOWN,
@@ -26,16 +29,25 @@ pub static DEVICE: tables::DirectSound = tables::DirectSound {
     verify_certification,
 };
 
-/// The state and the key of a device that was initialized.
+/// The key of a device that was initialized.
 ///
 /// # Safety
 /// `this` is an IDirectSound its caller holds.
-unsafe fn device(this: *mut c_void) -> Result<(Held<'static, State>, u32), i32> {
+unsafe fn key(this: *mut c_void) -> Result<u32, i32> {
     // SAFETY: the caller's word.
     match unsafe { object::of(this) }.key.load(Relaxed) {
         0 => Err(DSERR_UNINITIALIZED),
-        key => Ok((STATE.hold(), key)),
+        key => Ok(key),
     }
+}
+
+/// The state with it.
+///
+/// # Safety
+/// As for `key`.
+unsafe fn device(this: *mut c_void) -> Result<(Held<'static, State>, u32), i32> {
+    // SAFETY: the caller's word.
+    unsafe { key(this) }.map(|key| (STATE.hold(), key))
 }
 
 /// Initialize, and the second half of DirectSoundCreate.
@@ -219,11 +231,13 @@ unsafe extern "system" fn create_sound_buffer(this: *mut c_void, description: *c
 }
 
 /// CreateSoundBuffer: a success code of its own says that the sound is
-/// heard, but not as the 3D algorithm asked for wants it.
+/// heard, but not as the 3D algorithm asked for wants it. The state is held
+/// only to take the sound in: building one computes a filter, and the thread
+/// that mixes must not wait for that.
 unsafe fn create(this: *mut c_void, description: *const u32, out: *mut *mut c_void, outer: *mut c_void) -> Result<i32, i32> {
     // SAFETY: the caller's word for all pointers, null ones aside.
     unsafe {
-        let (mut state, key) = device(this)?;
+        let key = key(this)?;
         given(out)?;
         let d = Description::read(description)?;
         let eight = object::of(this).kind == Kind::Device { eight: true };
@@ -233,7 +247,7 @@ unsafe fn create(this: *mut c_void, description: *const u32, out: *mut *mut c_vo
             return Err(CLASS_E_NOAGGREGATION);
         }
         let Some(wave) = wave else {
-            out.write(state.primary(key, d.caps())?.take());
+            out.write(STATE.hold().primary(key, d.caps())?.take());
             return Ok(S_OK);
         };
         out.write(core::ptr::null_mut());
@@ -245,7 +259,8 @@ unsafe fn create(this: *mut c_void, description: *const u32, out: *mut *mut c_vo
         // silence, on IDirectSound with 0x80, which is.
         let silence = if format.sample == opos_audio::Sample::U8 && !eight { 0x80 } else { 0 };
         let memory = Block::new(d.bytes.next_multiple_of(wave.frame()), silence).ok_or(E_OUTOFMEMORY)?;
-        let sound = state.add_sound(Sound::new(key, d.caps(), wave, format, memory));
+        let sound = Sound::new(key, d.caps(), wave, format, memory);
+        let sound = STATE.hold().add_sound(sound);
         out.write((*Object::new(Kind::Sound { eight }, sound, d.caps())).take());
         Ok(if HRTF.contains(&d.algorithm) { DS_NO_VIRTUALIZATION } else { S_OK })
     }
@@ -253,25 +268,35 @@ unsafe fn create(this: *mut c_void, description: *const u32, out: *mut *mut c_vo
 
 unsafe extern "system" fn duplicate_sound_buffer(this: *mut c_void, original: *mut c_void, out: *mut *mut c_void) -> i32 {
     // SAFETY: COM's rules for the caller: `original` is null or a buffer.
-    result(unsafe {
-        (|| {
-            let (mut state, key) = device(this)?;
-            given(original)?;
-            given(out)?;
-            out.write(core::ptr::null_mut());
-            let from = object::of(original);
-            let Kind::Sound { .. } = from.kind else { return Err(DSERR_INVALIDCALL) };
+    result(unsafe { duplicate(this, original, out) })
+}
+
+/// DuplicateSoundBuffer. As in `create` the sound is built without the state.
+unsafe fn duplicate(this: *mut c_void, original: *mut c_void, out: *mut *mut c_void) -> Result<(), i32> {
+    // SAFETY: the caller's word for all pointers, null ones aside.
+    unsafe {
+        let key = key(this)?;
+        given(original)?;
+        given(out)?;
+        out.write(core::ptr::null_mut());
+        let from = object::of(original);
+        let Kind::Sound { .. } = from.kind else { return Err(DSERR_INVALIDCALL) };
+        let (flags, wave, memory, place, settings) = {
+            let mut state = STATE.hold();
             let old = state.sound(from.key.load(Relaxed))?;
             if old.device != key || old.has(DSBCAPS_CTRLFX) {
                 return Err(DSERR_INVALIDCALL);
             }
-            let mut new = Sound::new(key, old.flags, old.wave.clone(), old.wave.playable()?, old.memory.clone());
-            (new.volume, new.pan, new.frequency) = (old.volume, old.pan, old.frequency);
-            new.voice.set_rate(old.frequency);
-            new.place = old.place.as_ref().map(|p: &Deferred<space::Buffer>| Deferred::new(*p.now()));
-            let sound = state.add_sound(new);
-            out.write((*Object::new(from.kind, sound, from.flags.load(Relaxed))).take());
-            Ok(())
-        })()
-    })
+            let place = old.place.as_ref().map(|p| *p.now());
+            (old.flags, old.wave.clone(), old.memory.clone(), place, (old.volume, old.pan, old.frequency))
+        };
+        let format = wave.playable()?;
+        let mut new = Sound::new(key, flags, wave, format, memory);
+        (new.volume, new.pan, new.frequency) = settings;
+        new.voice.set_rate(new.frequency);
+        new.place = place.map(Deferred::new);
+        let sound = STATE.hold().add_sound(new);
+        out.write((*Object::new(from.kind, sound, from.flags.load(Relaxed))).take());
+        Ok(())
+    }
 }

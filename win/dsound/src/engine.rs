@@ -104,7 +104,10 @@ pub struct Sound {
 }
 
 impl Sound {
+    /// Computes the voice's filter: not to be called while the state is held.
     pub fn new(device: u32, flags: u32, wave: Wave, format: mix::Format, memory: Arc<Block>) -> Sound {
+        #[cfg(test)]
+        assert!(STATE.is_free(), "a sound is built while the state is held");
         Sound {
             device,
             flags,
