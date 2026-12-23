@@ -685,21 +685,23 @@ impl UdpSock {
     /// (measured by `win/tests/c/sockudp.c`): whole, however large, while
     /// what the socket holds is less than SO_RCVBUF or nothing; what goes
     /// to the receives that wait is not held. An empty datagram counts as
-    /// its record, so they cannot queue without end, and all of it stays
-    /// within [`udp_memory`].
+    /// its record, so they cannot queue without end. The memory of what is
+    /// held stays within [`udp_memory`] of the buffer, that of everything
+    /// queued within the largest buffer's.
     fn takes(&self, len: usize) -> bool {
-        if self.queue.is_empty() {
-            return true;
-        }
-        if self.memory() + DATAGRAM_COST + len > udp_memory(self.rcvbuf) {
+        let fits = |memory: usize, rcvbuf: usize| memory + DATAGRAM_COST + len <= udp_memory(rcvbuf);
+        if !fits(self.memory(), UDP_RCVBUF_MAX) {
             return false;
         }
-        let held = self.queued + self.empty * DATAGRAM_COST;
-        if held < self.rcvbuf || self.queue.len() <= self.waiting {
+        if self.queue.len() <= self.waiting {
             return true;
         }
-        let spoken_for: usize = self.queue.iter().take(self.waiting).map(|d| if d.data.is_empty() { DATAGRAM_COST } else { d.data.len() }).sum();
-        held - spoken_for < self.rcvbuf
+        let (mut held, mut memory) = (self.queued + self.empty * DATAGRAM_COST, self.memory());
+        for d in self.queue.iter().take(self.waiting) {
+            held -= if d.data.is_empty() { DATAGRAM_COST } else { d.data.len() };
+            memory -= d.data.len() + DATAGRAM_COST;
+        }
+        held < self.rcvbuf && fits(memory, self.rcvbuf)
     }
 
     fn push(&mut self, d: Datagram) {
@@ -710,9 +712,29 @@ impl UdpSock {
 
     fn pop(&mut self) -> Option<Datagram> {
         let d = self.queue.pop_front()?;
+        self.uncount(&d);
+        Some(d)
+    }
+
+    /// Takes `d`, no longer in the queue, out of the counts.
+    fn uncount(&mut self, d: &Datagram) {
         self.queued -= d.data.len();
         self.empty -= usize::from(d.data.is_empty());
-        Some(d)
+    }
+
+    /// Drops the newest datagrams the socket would not take now; how many.
+    fn drop_excess(&mut self) -> u64 {
+        let mut lost = 0;
+        while let Some(d) = self.queue.pop_back() {
+            self.uncount(&d);
+            if self.takes(d.data.len()) {
+                self.push(d);
+                break;
+            }
+            lost += 1;
+        }
+        self.dropped += lost;
+        lost
     }
 }
 
@@ -2481,15 +2503,22 @@ impl Stack {
     }
 
     /// How many receives wait for a datagram: the next ones are theirs and
-    /// do not count against the receive buffer.
+    /// do not count against the receive buffer. When some no longer wait
+    /// and left their datagrams (cancelled, or a peek), these count again,
+    /// and what the buffer has no room for is dropped: otherwise a program
+    /// could keep more than it is charged for.
     pub fn udp_set_waiting(&mut self, id: SocketId, receives: usize) -> Result<(), Error> {
-        self.udp(id)?.waiting = receives;
+        let u = self.udp(id)?;
+        let fewer = receives < u.waiting;
+        u.waiting = receives;
+        let lost = if fewer { u.drop_excess() } else { 0 };
+        self.stats.drops[Drop::UdpBufferFull as usize] += lost;
         Ok(())
     }
 
     /// The memory the queued datagrams take: at most [`udp_memory`] of the
-    /// receive buffer, more only while what was queued before the buffer
-    /// was made smaller is left.
+    /// receive buffer, more only while receives wait for some of them or
+    /// what was queued before the buffer was made smaller is left.
     pub fn udp_held(&mut self, id: SocketId) -> Result<usize, Error> {
         Ok(self.udp(id)?.memory())
     }

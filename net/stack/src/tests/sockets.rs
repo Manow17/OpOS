@@ -259,12 +259,36 @@ fn datagrams_for_waiting_receives_do_not_fill_the_buffer() {
     let to = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap();
     s.udp_set_rcvbuf(u, 0).unwrap();
     s.udp_set_waiting(u, 4).unwrap();
-    // Four for the receives that wait, one more into the empty buffer.
-    burst(&mut s, &mut w, &mut now, tx, to, 7, 1000);
-    assert_eq!(drain(&mut s, u, 1000), 5);
+    // Four for the receives that wait, one more into the empty buffer;
+    // however large they are, and however many wait.
+    for (waiting, sent, size, kept) in [(4, 7, 1000, 5), (4, 7, 60_000, 5), (128, 64, 1400, 64), (64, 70, 60_000, 65)] {
+        s.udp_set_waiting(u, waiting).unwrap();
+        burst(&mut s, &mut w, &mut now, tx, to, sent, size);
+        assert_eq!(drain(&mut s, u, size), kept, "{waiting} receives wait, {sent} of {size}");
+    }
     s.udp_set_waiting(u, 0).unwrap();
     burst(&mut s, &mut w, &mut now, tx, to, 7, 1000);
     assert_eq!(drain(&mut s, u, 1000), 1);
+}
+
+#[test]
+fn receives_that_leave_their_datagrams_do_not_fill_the_queue() {
+    let (mut s, mut w, mut now) = (Stack::new([10; 32], Timing::default()), Wire::default(), 1);
+    let (u, tx) = (s.udp_open().unwrap(), s.udp_open().unwrap());
+    let to = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap();
+    s.udp_set_rcvbuf(u, 0).unwrap();
+    s.udp_set_waiting(u, 64).unwrap();
+    burst(&mut s, &mut w, &mut now, tx, to, 70, 60_000);
+    // Sixty take theirs: the last four's and the one held stay.
+    for _ in 0..60 {
+        s.udp_recv(u).unwrap();
+    }
+    s.udp_set_waiting(u, 4).unwrap();
+    assert_eq!(s.udp_queued(u), Ok(5 * 60_000));
+    // The last four are cancelled: a buffer of 0 holds one.
+    s.udp_set_waiting(u, 0).unwrap();
+    assert_eq!(s.udp_held(u), Ok(60_000 + DATAGRAM_COST));
+    assert_eq!(drain(&mut s, u, 60_000), 1);
 }
 
 #[test]

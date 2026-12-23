@@ -96,22 +96,25 @@ static void receive_buffers(int family)
     v = 0;
     SHOW("made 0", setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&v, sizeof v));
     WSAOVERLAPPED ov[4];
-    static char into[4][2000];
-    for (int k = 0; k < 4; k++) {
-        WSABUF b = {sizeof into[k], into[k]};
-        DWORD flags = 0;
-        memset(&ov[k], 0, sizeof ov[k]);
-        ov[k].hEvent = WSACreateEvent();
-        SHOW("WSARecv", WSARecv(s, &b, 1, NULL, &flags, &ov[k], NULL));
+    static char into[4][sizeof data];
+    for (int size = 1000; size <= 60000; size += 59000) {
+        printf("receives that wait, datagrams of %d bytes and more\n", size);
+        for (int k = 0; k < 4; k++) {
+            WSABUF b = {sizeof into[k], into[k]};
+            DWORD flags = 0;
+            memset(&ov[k], 0, sizeof ov[k]);
+            ov[k].hEvent = WSACreateEvent();
+            SHOW("WSARecv", WSARecv(s, &b, 1, NULL, &flags, &ov[k], NULL));
+        }
+        burst(from, &a, len, 7, size, 1);
+        for (int k = 0; k < 4; k++) {
+            DWORD n = 0, flags = 0;
+            BOOL ok = WSAGetOverlappedResult(s, &ov[k], &n, FALSE, &flags);
+            printf("  receive %d: %d, %lu bytes\n", k, ok, n);
+            WSACloseEvent(ov[k].hEvent);
+        }
+        drain("behind them", s);
     }
-    burst(from, &a, len, 7, 1000, 1);
-    for (int k = 0; k < 4; k++) {
-        DWORD n = 0, flags = 0;
-        BOOL ok = WSAGetOverlappedResult(s, &ov[k], &n, FALSE, &flags);
-        printf("  receive %d: %d, %lu bytes\n", k, ok, n);
-        WSACloseEvent(ov[k].hEvent);
-    }
-    drain("behind them", s);
     closesocket(s);
     closesocket(from);
 }
