@@ -45,6 +45,9 @@
 //! QEMU's user-mode network (slirp) and an e1000e on the harness's
 //! frame-level peer, which leases it an address and is the DNS server
 //! that answers `http.peer.test` with 10.0.2.2 (Phase 6 piece 13).
+//! The programs start when both links have their leases, as Windows runs
+//! them on a host that is long on its network: what `dnsgai` prints
+//! depends on the computer having an address.
 //! The Winsock programs the drivers start (`// app:`) are in
 //! `net/tests/apps`. A program's standard output
 //! lines that start with `OPOS-METRIC ` are measurements: they are taken
@@ -860,6 +863,16 @@ struct Machines<'a> {
     cpus: u32,
 }
 
+/// The network adapters a machine has: slirp's and the peer's.
+const LINKS: usize = 2;
+
+/// Whether a serial line says that an adapter has a new lease (its address
+/// is checked and in use by then): "Network: Ethernet: 10.0.2.15/24 from
+/// 10.0.2.2 for 86400 s, gateway 10.0.2.2".
+fn is_lease(line: &str) -> bool {
+    line.contains("Network: ") && line.contains(" from ") && line.contains(" for ")
+}
+
 /// Runs `builds` one after another in OpOS, on machine number `n`.
 fn run_on_opos(m: &Machines, n: usize, builds: &[&Build], common: &[(String, Vec<u8>)]) -> Result<OposRun, String> {
     let tag = if n == 0 { String::new() } else { format!("-{}", n + 1) };
@@ -901,6 +914,11 @@ fn run_on_opos(m: &Machines, n: usize, builds: &[&Build], common: &[(String, Vec
     let Some(letter) = s.lines.iter().find(|l| l.contains("\"OPOS-CTEST\"")).and_then(|l| l.split_whitespace().next().map(String::from)) else {
         return Err(fail("the test disk was not mounted".into(), s));
     };
+    while s.lines.iter().filter(|l| is_lease(l)).count() < LINKS {
+        if s.wait_for(is_lease, secs(60)).is_none() {
+            return Err(fail("the network adapters got no addresses".into(), s));
+        }
+    }
     let t0 = std::time::Instant::now();
     s.send_serial(&format!("run {letter}\\ctests\\runtests.exe\n"))?;
     match s.wait_for(|l| l.contains("OPOS-RUN runtests.exe") || l.contains("cannot start") || l.contains("KERNEL PANIC"), secs(1200)) {
@@ -1376,6 +1394,14 @@ fn key_files(src: &Path, fonts: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leases_are_told_from_other_network_lines() {
+        assert!(is_lease("[  ok  ] Network: Ethernet 2: 10.77.0.50/24 from 10.77.0.1 for 3600 s, gateway 10.77.0.1"));
+        for other in ["Network: Ethernet: fe80::1 ready", "Network: Ethernet: DHCP", "Network: Ethernet: address 10.0.2.15 gone", "OPOS-SHELL-READY"] {
+            assert!(!is_lease(other), "{other}");
+        }
+    }
 
     #[test]
     fn outcomes_are_compared_without_their_measurements() {

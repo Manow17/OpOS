@@ -1596,7 +1596,7 @@ beyond a limit: the most a stack kept alive was 1.1 MiB (TCP), the
 slowest single input took 42 ms (a burst of Ethernet frames), and a
 ZIP of 1 MiB entries peaked at 1 MiB.
 
-### Phase 7 so far
+### Phase 7
 
 Twenty pieces were built at the same time, each on piece 1's interfaces;
 they are merged in batches with one full run each. Sound is checked in the
@@ -1710,6 +1710,20 @@ WAV file that QEMU's sound card writes; nothing was tried on real hardware.
   notifications; Settings turns them off. Not measured on Windows, as
   nothing may sound there: MessageBeep's results, and which sound a box
   without an icon makes.
+- **21, ordinary programs and the exit tests.** Four programs with nothing of
+  OpOS in them (`audio/tests/apps`), silent when Windows runs them for
+  comparison: Meteors, an arcade game (gdi32, XInput or the keyboard,
+  XAudio2); Listen, a WAV player on WASAPI; Jukebox, one on waveOut; and
+  Mixdesk, a DirectSound mixer. Meteors is started from the launcher and
+  played by a scripted pad, and its music and effects are found in the
+  recording; its level follows the volume keys, the panel and the Sound
+  page. One program on each API plays on both controllers, bit for bit at
+  the device's rate, a 44.1 kHz tone within its resampler's tolerance. Four
+  streams play for two minutes while Orbits animates, and again with busy
+  threads on every processor: every frame is explained, and every gap or
+  repeat must be one the mixer counted. When the window in front closes,
+  none may be in front afterwards; the long runs bring the next one up
+  through the launcher.
 - **A process that ends** waits for no lock of a thread it ended (`ntdll`;
   `exitheap.c`, `exitlock.c`, `exitpool.c`): one that needs such a critical
   section or SRW lock in its DLLs' process detach ends there with its exit
@@ -1717,11 +1731,21 @@ WAV file that QEMU's sound card writes; nothing was tried on real hardware.
   the calls that wait for thread pool, timer queue and registered-wait
   callbacks return at once, all as on Windows. `WaitOnAddress`, condition
   variables, run-once and events wait for ever there, as on Windows too.
-- **Seen on the way and left:** `menutrack` differed from Windows in piece
-  1's full run (Windows painted the owner-drawn items of a menu once more
-  before the first key) and matches in the one above; why is not known.
-  `TEMP` names `\Temp`, which nobody creates, so a program's temporary files
-  fail there.
+- **`menutrack`** differed from Windows in piece 1's full run and matched
+  in the one above because Windows varies: where menus are animated it may
+  draw a menu's owner-drawn items before it takes the first key, or not
+  (the same program did both on one PC). The case now asks for no
+  animation (TPM_NOANIMATION), where Windows never drew them first (59
+  menus of 59 in a probe) and OpOS, which has no menu animation, does the
+  same. What makes an animated menu do one or the other is only partly
+  known: the time since the last menu counts.
+  It also says "not compared" when someone uses the PC's mouse or keyboard
+  while it runs, not only before (a mouse over a menu selects items); a
+  difference in an undisturbed run still fails (both tried, in all four
+  builds).
+- **The folder for temporary files.** `TEMP` names `\Temp`, which the
+  installer makes, and the kernel when it starts a program from a drive
+  without it; kernel32 has GetTempFileNameW and A (`tempfile.c`).
 
 ### Review of Phase 7
 
@@ -1804,6 +1828,12 @@ Left, each rare or with a reason:
 - **A clip whose program hides its last window** ends in OpOS by what
   Windows does whenever another thread comes in front; `clipcur.c`'s new
   part for it has not been compared yet, as the PC was in use each time.
+- **A gap at a stream's very start**, seen once in `mixer/harm` and not
+  explained: the third period (frame 960) was not mixed in time, 480 frames of
+  silence were heard and the stream went on where it was. The mixer counted
+  it as its own and no interrupt as late. One that is up to half a period
+  late is not counted, which may be the reason; it was not looked into
+  further.
 - **A joystick capture** that ends as another begins has no test that shows
   the race; read and fixed.
 - **OpOS's own DLLs stay loaded** once a program has loaded them, whatever it
@@ -1876,9 +1906,14 @@ has a test that failed on the code before, unless it says otherwise.
   UDP; OpOS does neither. When the call fails, WSAGetOverlappedResult's
   flags are left alone on Windows and set to 0 in OpOS. A TCP socket with a
   small SO_RCVBUF is charged that, not the 64 KiB the stack keeps for it.
-  `dnsgai` differs when it is run alone, also before these changes:
-  getaddrinfo(localhost, AI_ADDRCONFIG) gives 11004 there, perhaps because
-  the program then runs before DHCP has an address (not looked into).
+- **`dnsgai` run alone** differed because the harness started it before
+  DHCP had an address: getaddrinfo(localhost, AI_ADDRCONFIG) is then 11004,
+  on Windows too (measured with its address lists emptied inside the probe).
+  The C programs now start when both adapters have their leases. OpOS's rule
+  was wrong beside that: with a family named, Windows answers localhost and
+  the computer's own name whatever addresses it has, and gives 11001 for
+  other names (measured for IPv6 only); OpOS gave 11004 for all of them.
+  Left: Windows does not find `x.localhost` (11001), OpOS answers it.
 - **Piece 5's 10% on loopback TCP** is no cost of the sockets: both kernels
   execute the same instructions, and padding before the code alone moves
   either by as much (Measurements).
@@ -2259,8 +2294,8 @@ and has a regression test. The most serious:
 | Messages (`w32msg.exe`) | On a quiet host: SendMessage within a thread ~0.12 µs, to another thread ~11-15 µs (mostly two cross-CPU wake-ups), PostMessage + PeekMessage ~1.7-1.9 µs (before piece 4's faster message path, on the same host: 0.12, 24 and 3.2 µs); about twice these on a busy host. The same program on the host's Windows, natively: 0.033, 7.3-8.7 and 1.3 µs |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
 | Raw input (PS/2): from the interrupt to a waiting kernel thread | ~40-60 µs on average, ~0.3-0.5 ms at most (18 injected steps) |
-| Scheduler and system calls before and after Phase 7 (e6578cb and the review's end; quiet host, 4 CPUs, six runs each in turn, averages) | a system call and back 341 -> 349 ns; a token handed on around a ring of threads 2.7 -> 3.1 µs; waking a thread on the same CPU 11.0 -> 12.3 µs, on another 26.2 -> 30.1 µs. Counting instructions (QEMU's `-icount`, one CPU, 2 ns each: the host does not show) the system call is unchanged (412 ns) and a hand-over takes about 200 instructions more (1.5 -> 1.9 µs): Phase 7's priorities (lending to a lock's owner, the boost of a starved thread, the multimedia share). The review's fixes add none |
-| A 1 ms high-resolution periodic timer (`hrtimer`, Phase 7 piece 3; four builds, a quiet host; Windows beside it) | OpOS 1,379-1,417 µs on average, median 1,495-1,510, 99th percentile 2,505-2,969; Windows 1,362-1,441, 1,470-1,505 and 1,893-2,764. One-shot timers: OpOS 1,829-1,867 µs on average, Windows 1,484-1,541. No better than on a busy host (1,337-1,365): the host's timers set the limit |
+| Scheduler and system calls before and after Phase 7 (e6578cb and the review's end; the host at about 2% load when it was looked at, 4 CPUs, six runs each in turn, averages) | a system call and back 341 -> 349 ns; a token handed on around a ring of threads 2.7 -> 3.1 µs; waking a thread on the same CPU 11.0 -> 12.3 µs, on another 26.2 -> 30.1 µs. Counting instructions (QEMU's `-icount`, one CPU, 2 ns each: the host does not show) the system call is unchanged (412 ns) and a hand-over takes about 200 instructions more (1.5 -> 1.9 µs): Phase 7's priorities (lending to a lock's owner, the boost of a starved thread, the multimedia share). The review's fixes add none |
+| A 1 ms high-resolution periodic timer (`hrtimer`, Phase 7 piece 3; four builds, the host at about 2% load when it was looked at; Windows beside it) | OpOS 1,379-1,417 µs on average, median 1,495-1,510, 99th percentile 2,505-2,969; Windows 1,362-1,441, 1,470-1,505 and 1,893-2,764. One-shot timers: OpOS 1,829-1,867 µs on average, Windows 1,484-1,541. No better than on a busy host (1,337-1,365): the host's timers set the limit |
 | Waking a thread at priority 24 (`wake_latency`, Phase 7 piece 2; other tests running) | 14.5 µs on average on idle CPUs; 21.2 µs with hogs on every CPU, 88 µs at most |
 | USB raw input: from the transfer's interrupt to a waiting kernel thread | ~50-70 µs on average, ~0.3-0.55 ms at most (36 injected steps through the USB keyboard, mouse and tablet) |
 | USB enumeration (xHCI; keyboard, mouse, hub, a tablet behind it, a SuperSpeed storage adapter, a USB disk) | ~0.21-0.25 s from the controller's start until all five are configured (includes the hub's power-on wait and 100 ms debounce for its port); ~0.24-0.26 s with the USB disk as a sixth, its unit probed and found blank |
@@ -2459,7 +2494,7 @@ Everything else in the specification is not started. Planned phases are in
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as does `SetSystemTime` (`GetProcessTimes` and `GetThreadTimes` work since piece 14); `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | Thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM between processes | 4-6 |
 | Networking | Phase 6 is built (see Works). IP-level socket options (IP_TTL, IP_TOS, IP_MULTICAST_*, IP_HDRINCL, IP_PKTINFO and the like: getsockopt and setsockopt answer WSAENOPROTOOPT), which the roadmap's piece 13 did not include, are not planned in a phase yet. Not in piece 6: layered service providers, WSAPoll over more than 1,024 entries, TransmitFile of more than 64 MiB in one call, TransmitPackets, WSAIoctl's routing and multicast codes; a refused connection is tried twice more, 500 ms apart (Windows took 2 s on 127.0.0.1 on the build PC); GetAddrInfoExW with an OVERLAPPED finishes before it returns. Not in piece 8: scope ids in programs' addresses are not read (a link-local destination goes out of the interface that knows the neighbour, else the first), IPv6 checksum offload, DHCPv6, temporary addresses (RFC 8981), IPv6 static addresses and routes from the registry, multicast sockets. Not in piece 7: a cache shared by processes (no DNS client service), DnsQuery's other functions (DnsQueryEx, DnsModifyRecordsInSet...), GetHostNameW, the services file read from disk (a built-in table), LLMNR, mDNS and NetBIOS names. Not in piece 5: out-of-band data (SIOCATMARK always says none; MSG_OOB sends are refused). Not in piece 4: virtio-net's checksum offloads run only over a tap backend (not in the harness), the control queue and its receive filter, TCP segmentation offload, ECN, timestamps offered on active opens (Windows does not offer them either). Not in piece 2: DHCPRELEASE and DHCPINFORM, ICMP redirects (ignored), forwarding between interfaces, joining multicast groups. Not in piece 11: GetAdaptersAddresses lists no multicast or anycast addresses and no WINS servers; the routes iphlpapi reports are drawn in Windows's shape from the stack's addresses and gateways, not read from its table; the module table classes carry no module information; IcmpSendEcho's TOS is not sent; NotifyIpInterfaceChange's thread looks for changes every 100 ms; `ipconfig` has no `/release`, `/renew` or DNS cache options, `netstat` no `-s`, and without `-n` netstat names only remote addresses; OpOS's `ping.exe` run on Windows from the build folder cannot open an ICMP handle (error 8): Windows loads OpOS's own `iphlpapi.dll` beside it (it is not one of Windows's KnownDLLs), whose AFD open fails on Windows's AFD. TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
-| Audio & input | Built and reviewed but for the exit tests (Phase 7 so far, above). Not in the plan: recording from microphones, HDMI audio, USB headsets, MIDI, exclusive mode | 7 |
+| Audio & input | Built and reviewed but for the exit tests (Phase 7, above). Not in the plan: recording from microphones, HDMI audio, USB headsets, MIDI, exclusive mode | 7 |
 | GPU | GPU drivers beyond the firmware framebuffer, own graphics layer | 8 |
 | Gaming | Direct3D 9/10/11/12 translation, Game Mode | 9 |
 | Drivers | NT-compatible kernel-mode driver model | 10 |

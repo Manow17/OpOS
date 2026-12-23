@@ -6,19 +6,26 @@
 //!   in order, while the cursor stands at the edge of the clip.
 //! * `a_key_goes_up_behind_a_full_queue`: more raw input than a queue
 //!   holds, for a thread that does not look at it, costs no key's release.
+//! * `a_hot_key_outlives_its_release`: the thread of a hot key may still
+//!   take the foreground after the user let the keys go.
 
 use super::{TestResult, Tests};
 use crate::drivers::usb;
 use crate::gui::queue::{self, Filter, Got, Input};
-use crate::gui::wm::WM;
+use crate::gui::wm::{HotKey, WM};
 use crate::gui::{input, rawinput, router};
 use crate::{fwcfg, proc, sched, time};
 use alloc::format;
 use opos_winabi::gui as abi;
 use opos_winabi::rawinput as raw;
+use opos_winabi::user;
 
 pub const TESTS: Tests =
-    &[("raw_input_reaches_a_program", raw_input_reaches_a_program), ("a_key_goes_up_behind_a_full_queue", a_key_goes_up_behind_a_full_queue)];
+    &[
+        ("raw_input_reaches_a_program", raw_input_reaches_a_program),
+        ("a_key_goes_up_behind_a_full_queue", a_key_goes_up_behind_a_full_queue),
+        ("a_hot_key_outlives_its_release", a_hot_key_outlives_its_release),
+    ];
 
 macro_rules! check {
     ($cond:expr) => {
@@ -142,5 +149,32 @@ fn raw_input_reaches_a_program() -> TestResult {
     check!(status == Some(0), "w32raw.exe exited with {status:?}: failed checks");
     check!(router::cursor().shape != 0, "the cursor stays hidden after the program");
     check!(!router::clip(&WM.lock()).1, "the clip outlives the program");
+    Ok(())
+}
+
+/// Ctrl+Win+V, a hot key of one thread while another has the foreground:
+/// who releases the keys at once has not turned to the program in front.
+fn a_hot_key_outlives_its_release() -> TestResult {
+    const FRONT: u64 = u64::MAX - 1;
+    const OWNER: u64 = u64::MAX;
+    let mut m = WM.lock();
+    let before = (m.fg_thread, m.input_thread);
+    m.fg_thread = FRONT;
+    m.hotkeys.push(HotKey { hwnd: 0, tid: OWNER, queue: queue::new_queue(OWNER, 0), id: 1, mods: user::MOD_CONTROL | user::MOD_WIN, vk: b'V' });
+    let mut seen = [0; 7];
+    let (ctrl, win, v, up) = ((0x1D, 0), (0x5B, abi::KEY_E0), (0x2F, 0), abi::KEY_BREAK);
+    for (i, (key, flags)) in [(ctrl, 0), (win, 0), (v, 0), (v, up), (win, up), (ctrl, up)].into_iter().enumerate() {
+        router::key(&mut m, &abi::InputEvent { kind: abi::INPUT_KEYBOARD, code: key.0, flags: key.1 | flags, ..input::EMPTY });
+        seen[i] = m.input_thread;
+    }
+    // Any other key is the front program's again.
+    for flags in [0, up] {
+        router::key(&mut m, &abi::InputEvent { kind: abi::INPUT_KEYBOARD, code: v.0, flags, ..input::EMPTY });
+    }
+    seen[6] = m.input_thread;
+    m.hotkeys.retain(|k| k.tid != OWNER);
+    (m.fg_thread, m.input_thread) = before;
+    drop(m);
+    check!(seen == [FRONT, FRONT, OWNER, OWNER, OWNER, OWNER, FRONT], "the last input was, in turn, of {seen:x?}");
     Ok(())
 }

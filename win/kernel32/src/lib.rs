@@ -28,6 +28,7 @@ pub mod io;
 pub mod mapping;
 pub mod memory;
 pub mod message;
+pub mod muldiv;
 pub mod nls;
 pub mod nt;
 pub mod objects;

@@ -10,8 +10,10 @@
    input of its own, but Windows's menu loop takes keys only for the
    foreground thread: on Windows the test runs only when nobody has used
    the host's mouse or keyboard for 3 s, and holds the foreground for its
-   window; otherwise it tells the harness not to compare the run. A
-   timer ends a menu that does not end by itself (EndMenu) and says so.
+   window; if not, or if someone uses them before its last case is over (a
+   mouse over a menu selects items), it tells the harness not to compare
+   the run. A timer ends a menu that does not end by itself (EndMenu) and
+   says so.
 
    WM_ENTERIDLE is printed only in the one case made to wait for it (how
    often it comes depends on timing). */
@@ -106,6 +108,8 @@ static void end(void)
     drain();
     if (GetForegroundWindow() != w)
         stop("the test lost the foreground (someone is using the desktop)");
+    if (ml_disturbed())
+        stop("someone used the host's mouse or keyboard during the test");
 }
 
 static void track(HMENU m, UINT flags, const char *what)
@@ -389,11 +393,15 @@ static void popups(void)
         track(od, TPM_RETURNCMD, "TrackPopupMenu");
         end();
     }
-    if (begin("owner-drawn items: down, down, enter")) {
+    /* Where menus are animated, Windows may draw every item (WM_DRAWITEM,
+       ODA_DRAWENTIRE) before it takes the first key, or not: the same
+       program did both on one host, always 0.3 s or more after another
+       menu, seldom right after one. TPM_NOANIMATION: never. */
+    if (begin("owner-drawn items, TPM_NOANIMATION: down, down, enter")) {
         key(VK_DOWN);
         key(VK_DOWN);
         key(VK_RETURN);
-        track(od, TPM_RETURNCMD, "TrackPopupMenu");
+        track(od, TPM_RETURNCMD | TPM_NOANIMATION, "TrackPopupMenu");
         end();
     }
     DestroyMenu(od);
@@ -626,9 +634,8 @@ int main(void)
     /* Nobody has used the mouse or keyboard for 3 s. */
     DWORD began = GetTickCount();
     for (;;) {
-        LASTINPUTINFO li = {sizeof li};
-        GetLastInputInfo(&li);
-        if (GetTickCount() - li.dwTime >= 3000)
+        ml_watch();
+        if (GetTickCount() - ml_input_time >= 3000)
             break;
         if (GetTickCount() - began > 4000) {
             stop("someone is using the host's mouse or keyboard");

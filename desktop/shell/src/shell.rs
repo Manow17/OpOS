@@ -763,12 +763,13 @@ impl Shell {
         self.filter();
         let x = (self.w - t::LAUNCHER_WIDTH) / 2;
         let y = self.dock_rect.y0 - 12 - L_HEIGHT;
-        say!("opshell: launcher open ({} programs)", self.programs.len());
         // SAFETY: plain calls.
         unsafe {
             SetWindowPos(self.launcher, HWND_TOPMOST, x, y, t::LAUNCHER_WIDTH, L_HEIGHT, SWP_SHOWWINDOW);
             SetForegroundWindow(self.launcher);
         }
+        // From here on it has the keys: whoever waits for this may type.
+        say!("opshell: launcher open ({} programs)", self.programs.len());
         invalidate(self.launcher);
     }
 
@@ -1069,6 +1070,8 @@ impl Shell {
             SetForegroundWindow(self.volume);
             SetTimer(self.volume, TIMER_PEAKS, PEAKS_MS, 0);
         }
+        // As for the launcher: it has the keys now.
+        say!("opshell: volumes shown");
     }
 
     /// Lays the volume panel out above the dock's speaker, on the screen,

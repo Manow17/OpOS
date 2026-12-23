@@ -3,13 +3,10 @@
    every button, trigger and stick value through all three DLLs, packet
    numbers, the guide button through ordinal 100, keystrokes, rumble as the
    controller's motors have it, capabilities, and the controller unplugged
-   and plugged back.
-   The program asks the harness with OPOS-INJECT lines in OpOS's log. Runs
+   and plugged back. Runs
    in the controllers' step (`cargo xtask pads`), in OpOS only. */
-#include <windows.h>
+#include "harness.h"
 #include <xinput.h>
-#include <stdio.h>
-#include <string.h>
 
 typedef DWORD (WINAPI *GET)(DWORD, XINPUT_STATE *);
 static const char *const NAMES[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"};
@@ -17,7 +14,7 @@ static const char *const NAMES[] = {"xinput1_4.dll", "xinput1_3.dll", "xinput9_1
 static HMODULE dll[DLLS];
 static GET get[DLLS];
 static DWORD user; /* the controller's */
-static char plug[40];
+static const char *model = "hid";
 static int failures;
 
 #define CHECK(ok, ...) \
@@ -28,14 +25,6 @@ static int failures;
             printf("\n"); \
         } \
     } while (0)
-
-/* Asks the harness to move the controller. */
-static void ask(const char *spec)
-{
-    char line[256];
-    snprintf(line, sizeof line, "OPOS-INJECT %s", spec);
-    OutputDebugStringA(line);
-}
 
 static DWORD connected(void)
 {
@@ -57,17 +46,12 @@ static DWORD connection(DWORD before, DWORD ms)
     return now;
 }
 
-/* Plugs the controller in; the users then. An Xbox One pad is there from its
-   first report on, so it reports until it is: a player touches it. */
-static DWORD plug_in(DWORD before)
+/* For plug_in: there are more users than `without` it. */
+static DWORD without;
+
+static int came(void)
 {
-    DWORD now = before;
-    ask(plug);
-    for (int i = 0; i < 50 && now == before; i++) {
-        ask("pad0:neutral");
-        now = connection(before, 200);
-    }
-    return now;
+    return connected() != without;
 }
 
 /* Asks for `spec` and waits until every DLL shows `want`. */
@@ -186,25 +170,10 @@ static void packets(void)
     }
 }
 
-/* The harness looks whether the motors do this, and presses a button once it
-   has: this program goes on then. (It asks the last DLL, which is never
-   disabled.) */
-static void motors(DWORD low, DWORD high)
+/* Whether the motors come to do this; the HID model has none. */
+static int motors(DWORD low, DWORD high)
 {
-    char line[100];
-    XINPUT_STATE s = {0};
-    if (!strcmp(plug, "pad0:plug:hid"))
-        snprintf(line, sizeof line, "OPOS-USBPEER pad0:rumble = none");
-    else
-        snprintf(line, sizeof line, "OPOS-USBPEER pad0:rumble:%lu:%lu = %lu %lu", low, high, low, high);
-    OutputDebugStringA(line);
-    for (int down = 1; down >= 0; down--) {
-        ULONGLONG end = GetTickCount64() + 30000;
-        ask(down ? "pad0:start:down" : "pad0:start:up");
-        while (get[DLLS - 1](user, &s) == 0 && s.Gamepad.wButtons != (down ? XINPUT_GAMEPAD_START : 0) && GetTickCount64() < end)
-            Sleep(1);
-        CHECK(s.Gamepad.wButtons == (down ? XINPUT_GAMEPAD_START : 0), "no answer after %s", line);
-    }
+    return strcmp(model, "hid") ? motors_do(model, low, high) : !strcmp(answer("pad0:rumble"), "none");
 }
 
 static void others(void)
@@ -221,22 +190,18 @@ static void others(void)
         CHECK(r == 0 && c.Type == XINPUT_DEVTYPE_GAMEPAD && c.SubType == XINPUT_DEVSUBTYPE_GAMEPAD, "%s capabilities: %lu, %u, %u", NAMES[d], r, c.Type, c.SubType);
         SET set = (SET)(void *)GetProcAddress(dll[d], "XInputSetState");
         ENABLE enable = (ENABLE)(void *)GetProcAddress(dll[d], "XInputEnable");
-        DWORD on = set(user, &v);
-        motors(v.wLeftMotorSpeed, v.wRightMotorSpeed);
+        CHECK(set(user, &v) == 0 && motors(v.wLeftMotorSpeed, v.wRightMotorSpeed), "%s rumble", NAMES[d]);
         if (enable) {
             /* What is set meanwhile waits. */
             enable(FALSE);
-            motors(0, 0);
+            CHECK(motors(0, 0), "%s disabled", NAMES[d]);
             CHECK(set(user, &other) == 0, "%s rumble while disabled", NAMES[d]);
-            /* (Twice: the first look may come before a wrong speed does.) */
-            motors(0, 0);
-            motors(0, 0);
+            Sleep(50); /* a wrong speed takes a moment to come */
+            CHECK(motors(0, 0), "%s rumble while disabled is heard", NAMES[d]);
             enable(TRUE);
-            motors(other.wLeftMotorSpeed, 0);
+            CHECK(motors(other.wLeftMotorSpeed, 0), "%s enabled again", NAMES[d]);
         }
-        DWORD off = set(user, &none);
-        motors(0, 0);
-        CHECK(on == 0 && off == 0, "%s rumble: %lu, %lu", NAMES[d], on, off);
+        CHECK(set(user, &none) == 0 && motors(0, 0), "%s rumble's end", NAMES[d]);
     }
 }
 
@@ -246,13 +211,13 @@ static void unplugging(void)
     XINPUT_STATE s;
     DWORD with = connected();
     ask("pad0:a:down pad0:unplug");
-    DWORD without = connection(with, 10000);
+    without = connection(with, PATIENCE);
     CHECK(without == (with & ~(1u << user)), "users %lx, then %lx without it", with, without);
     for (int d = 0; d < DLLS; d++) {
         DWORD r = get[d](user, &s);
         CHECK(r == ERROR_DEVICE_NOT_CONNECTED, "%s without it: %lu", NAMES[d], r);
     }
-    CHECK(plug_in(without) == with, "it did not come back");
+    CHECK(plug_in(model, came) && connected() == with, "it did not come back");
     g.wButtons = XINPUT_GAMEPAD_B;
     expect("pad0:b:down", &g);
 }
@@ -267,14 +232,14 @@ int main(int argc, char **argv)
         dll[d] = LoadLibraryA(NAMES[d]);
         get[d] = (GET)(void *)GetProcAddress(dll[d], "XInputGetState");
     }
-    DWORD before = connected();
-    snprintf(plug, sizeof plug, "pad0:plug:%s", argc > 1 ? argv[1] : "hid");
-    DWORD came = plug_in(before) & ~before;
-    if (!came) {
+    if (argc > 1)
+        model = argv[1];
+    without = connected();
+    if (!plug_in(model, came)) {
         printf("no controller came\n");
         return 1;
     }
-    while (!(came >> user & 1))
+    for (DWORD now = connected() & ~without; !(now >> user & 1);)
         user++;
     for (int i = 0; i < (int)(sizeof sections / sizeof *sections); i++) {
         printf("%s\n", sections[i].name);

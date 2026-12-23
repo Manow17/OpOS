@@ -332,7 +332,6 @@ static void system_sounds(void)
     struct kept test, off, gone, mine, standard, asterisk, bare;
 
     GetTempPathA(sizeof temp, temp);
-    CreateDirectoryA(temp, NULL); /* OpOS names one that nothing makes yet */
     sprintf(file, "%smmoposonly%lu.wav", temp, GetCurrentProcessId());
     if (!silent_file(file)) {
         printf("cannot write %s\n", file);

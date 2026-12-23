@@ -7,6 +7,7 @@
 //! filled, and the rest of the buffer silent, so that a late mixer is heard
 //! as silence and not as old sound.
 
+use crate::faults::{By, Faults};
 use crate::list::List;
 use crate::voice::{BLOCK, Scratch, peak};
 use crate::{PERIOD_TIME, level, memory};
@@ -79,6 +80,7 @@ pub struct Engine {
     late: u32,
     /// The master volume last used.
     master: Option<f32>,
+    faults: Faults,
 }
 
 impl Default for Engine {
@@ -103,6 +105,7 @@ impl Engine {
             started: false,
             late: 0,
             master: None,
+            faults: Faults::new(),
         }
     }
 
@@ -113,11 +116,17 @@ impl Engine {
         (self.filled, self.silent) = (0, u64::from(PERIODS));
         (self.started, self.late) = (false, 0);
         self.master = None;
+        self.faults.clear();
     }
 
     /// The device has been started.
     pub fn started(&mut self) {
         self.started = true;
+    }
+
+    /// What went wrong since the device was opened.
+    pub fn faults(&self) -> &Faults {
+        &self.faults
     }
 
     /// The device's buffer is no longer ours.
@@ -141,6 +150,8 @@ impl Engine {
             let p = self.period(list, entries, chunk);
             loudest = [loudest[0].max(p[0]), loudest[1].max(p[1])];
         }
+        // Where silence is heard, if anything was missed.
+        let gap = if missed > 0 { (self.filled, first - 1) } else { (playing, playing) };
         self.filled = end;
         self.clear(playing);
 
@@ -151,6 +162,8 @@ impl Engine {
         // An interrupt that is still to come will be counted when it does.
         let host = now.late.wrapping_sub(core::mem::replace(&mut self.late, now.late));
         let own = missed.saturating_sub(u64::from(host) + (playing - now.periods));
+        self.faults.add(By::Host, gap.0, gap.1, host.into());
+        self.faults.add(By::Own, gap.0, gap.1, own + u64::from(slow));
         let mixed = Mixed { time: at(end).max(0) as u64, peak: loudest, late_host: host, late_own: own as u32 + u32::from(slow), ..self.nothing(list, entries) };
         self.report(list, mixed)
     }
@@ -194,9 +207,11 @@ impl Engine {
             self.own.fill(0.0);
             // SAFETY: this is the mixing thread; one state at a time.
             let s = unsafe { e.voice.state() };
+            let starved = e.voice.starved(s);
             if e.voice.mix(s, &mut self.scratch, &e.volume, &e.session, &mut self.own) {
                 self.sum.iter_mut().zip(&self.own).for_each(|(s, x)| *s += x);
             }
+            self.faults.add(By::Stream(e.id), chunk, chunk, e.voice.starved(s).saturating_sub(starved));
         }
         for e in entries.iter().filter(|e| e.running && e.voice.loopback()) {
             // SAFETY: as above.

@@ -49,7 +49,7 @@ fn late(log: &Log) -> bool {
 
 /// What the graph of `xa2graph.h` gives: stereo noise and mono noise, each
 /// a quarter as loud as it could be, added up.
-fn graph(seed: u64) -> Vec<i16> {
+pub(super) fn graph(seed: u64) -> Vec<i16> {
     let (stereo, mono) = (noise(seed, 2 * FRAMES), noise(seed + 1, FRAMES));
     stereo.iter().enumerate().map(|(i, s)| s + mono[i / 2]).collect()
 }

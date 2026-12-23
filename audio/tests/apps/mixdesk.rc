@@ -1,0 +1,14 @@
+/* Resources of Mixdesk: its menu bar. */
+#include <windows.h>
+#include "mixdesk.h"
+
+IDR_MENU MENU
+BEGIN
+    POPUP "&Mixer"
+    BEGIN
+        MENUITEM "&Play All", IDM_PLAY_ALL
+        MENUITEM "&Stop All", IDM_STOP_ALL
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit", IDM_EXIT
+    END
+END

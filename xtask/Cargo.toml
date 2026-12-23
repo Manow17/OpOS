@@ -15,5 +15,7 @@ opos-gfx = { path = "../desktop/gfx" }
 # test's signed repositories.
 opos-crypto = { path = "../crypto" }
 opos-pkg = { path = "../desktop/pkg" }
+# Tones measured in recordings of the sound step.
+opos-audio = { path = "../audio/dsp" }
 # The USB peer's Xbox controllers.
 opos-xbox = { path = "../input/xbox" }

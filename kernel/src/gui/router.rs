@@ -393,7 +393,7 @@ fn time_of(tsc: u64) -> u32 {
     if tsc == 0 { queue::ms_now() } else { crate::time::ticks_to_ms_fast(tsc) as u32 }
 }
 
-fn key(m: &mut Wm, e: &InputEvent) {
+pub fn key(m: &mut Wm, e: &InputEvent) {
     route_key(m, e);
     m.input.info.keys += 1;
     publish(&mut m.input, e.time);
@@ -448,8 +448,11 @@ fn route_key(m: &mut Wm, e: &InputEvent) {
         // the last input (it may take the foreground, as on Windows), and
         // the key-up still goes to the foreground thread.
         Hot::Fired => {}
-        // The key goes to the foreground thread: the last input is its.
-        Hot::No => m.input_thread = m.fg_thread,
+        // The key goes to the foreground thread: the last input is its. A
+        // release is no new input: that of a hot key's keys must not take
+        // from its thread the right to the foreground before it used it.
+        Hot::No if !up => m.input_thread = m.fg_thread,
+        Hot::No => {}
     }
     let sys = (alt && !ctrl) || vk == VK_F10;
     // (Pause's was given with the first half of its code; characters are no

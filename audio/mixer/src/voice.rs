@@ -206,6 +206,11 @@ impl Voice {
         sounded
     }
 
+    /// Mixed frames of silence so far.
+    pub(crate) fn starved(&self, s: &State) -> u64 {
+        s.starved
+    }
+
     /// Loopback: gives the program a period of the mix.
     pub(crate) fn record(&self, s: &mut State, scratch: &mut Scratch, mix: &[f32]) {
         let ring = u64::from(self.format.ring);

@@ -6,7 +6,7 @@
 //! scenarios), without a sound card: each piece of Phase 7 with controllers
 //! has a file here ([`PADS`]) and adds nothing elsewhere.
 //!
-//! `cargo xtask pads` runs the step; `OPOS_PADS_ONLY=xinput,usb/rumble`
+//! `cargo xtask pads` runs the step; `OPOS_PADS_ONLY=xinput,dinput/rumble`
 //! narrows it to files or single scenarios, `OPOS_PADS_MACHINES=N` sets how
 //! many machines run at once. Each scenario leaves `<file>-<name>.log` in
 //! `build/pads`.
@@ -17,7 +17,7 @@ mod usb;
 mod xbox;
 mod xinput;
 
-use crate::sound::{Card, Check, Do, Opos, Scenario, Suite};
+use crate::sound::{Card, Check, Do, Log, Opos, Recording, Scenario, Suite};
 
 pub const PADS: Suite = Suite {
     name: "pads",
@@ -36,4 +36,10 @@ pub const PADS: Suite = Suite {
 /// gets is empty.
 fn program(name: &'static str, programs: &'static [&'static str], run: &'static [Do], check: Check) -> Scenario {
     Scenario { card: Card::None, pads: true, programs, ..Scenario::new(name, Opos::Shell(run), check) }
+}
+
+/// The check of a program whose last line is `<name>: done, <what it did>`:
+/// it has checked everything itself.
+fn done(_: &Recording, log: &Log) -> Result<Vec<String>, String> {
+    log.after(": done, ").map(|said| vec![said.to_string()]).ok_or("the program did not finish".into())
 }

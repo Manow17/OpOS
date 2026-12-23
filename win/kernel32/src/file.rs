@@ -69,6 +69,7 @@ use crate::nt::{NtCreateFile, NtFlushBuffersFile, NtQueryDirectoryFile, NtQueryI
 use crate::path::{PathError, nt_path};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
@@ -85,6 +86,9 @@ const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_BUFFER_OVERFLOW: u32 = 111;
+const ERROR_DIRECTORY: u32 = 267;
+const MAX_PATH: usize = 260;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -148,10 +152,6 @@ pub fn open(path: &[u16], access: u32, share: u32, disposition: u32, options: u3
 pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const SecurityAttributes, creation: u32, flags: u32, template: usize) -> usize {
     let _ = template;
     let name = wide_z(name);
-    if name.is_empty() {
-        SetLastError(ERROR_PATH_NOT_FOUND);
-        return INVALID_HANDLE_VALUE;
-    }
     // Win32 dispositions to NT ones.
     let disposition = match creation {
         1 => 2, // CREATE_NEW -> FILE_CREATE
@@ -226,7 +226,6 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: 
 /// dispositions that create, and a missing folder on the way
 /// ERROR_PATH_NOT_FOUND. None for other names.
 fn trailing_error(name: &[u16], creation: u32) -> Option<u32> {
-    const ERROR_DIRECTORY: u32 = 267;
     let sep = |c: &u16| *c == u16::from(b'\\') || *c == u16::from(b'/');
     if !name.last().is_some_and(sep) {
         return None;
@@ -590,6 +589,103 @@ pub unsafe extern "system" fn GetTempPathA(size: u32, buf: *mut u8) -> u32 {
         buf.add(a.len()).write(0);
     }
     a.len() as u32
+}
+
+/// GetTempFileNameW, as measured on Windows 11 (`tempfile.c`): the folder,
+/// at most three characters of the prefix, the number's low 16 bits in hex
+/// without leading zeros, and ".tmp". A number of the caller's only makes
+/// the name; with 0 the first number from the tick count on (plus one for
+/// each earlier call) whose file is new is taken, and the file is made.
+/// Returns the number, 0 on failure. The buffer (of MAX_PATH units) is
+/// where the folder is checked and the names are tried, so a failure
+/// leaves the last one there; the last error stays unless something fails.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetTempFileNameW(dir: *const u16, prefix: *const u16, unique: u32, out: *mut u16) -> u32 {
+    const SLASH: u16 = b'\\' as u16;
+    /// The longest folder a name fits behind: MAX_PATH less the
+    /// backslash, the name's eleven characters and the NUL.
+    const LONGEST: usize = 247;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const CREATE_NEW: u32 = 1;
+    /// Calls that made a file, so that two in one tick differ at once.
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+
+    let (dir, prefix) = (wide_z(dir), wide_z(prefix));
+    let dir = dir.strip_suffix(&[SLASH]).unwrap_or(dir);
+    if dir.len() > LONGEST {
+        SetLastError(ERROR_BUFFER_OVERFLOW);
+        return 0;
+    }
+    let n = dir.len();
+    let put = |at: usize, text: &[u16]| {
+        // SAFETY: the caller's buffer of MAX_PATH units; the folder and a
+        // name (3 + 4 + 4 units), with a backslash and the NUL, fit.
+        unsafe {
+            core::ptr::copy_nonoverlapping(text.as_ptr(), out.add(at), text.len());
+            out.add(at + text.len()).write(0);
+        }
+    };
+    put(0, dir);
+    let mut attributes = GetFileAttributesW(out);
+    if attributes == u32::MAX {
+        // A root needs its backslash.
+        put(n, &[SLASH]);
+        attributes = GetFileAttributesW(out);
+        put(n, &[]);
+    }
+    if attributes == u32::MAX || attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        SetLastError(ERROR_DIRECTORY);
+        return 0;
+    }
+    put(n, &[SLASH]);
+    let stem = &prefix[..prefix.len().min(3)];
+    put(n + 1, stem);
+    let name = |number: u16| {
+        let digits = (16 - number.leading_zeros()).div_ceil(4) as usize;
+        let mut end = [0, 0, 0, 0, b'.', b't', b'm', b'p'].map(u16::from);
+        for (i, digit) in end[..4].iter_mut().enumerate() {
+            *digit = u16::from(b"0123456789ABCDEF"[usize::from(number >> (12 - 4 * i) & 0xF)]);
+        }
+        put(n + 1 + stem.len(), &end[4 - digits..]);
+    };
+    if unique as u16 != 0 {
+        name(unique as u16);
+        return u32::from(unique as u16);
+    }
+    let first = crate::system::GetTickCount().wrapping_add(CALLS.fetch_add(1, Ordering::Relaxed)) as u16;
+    for number in (0..=u16::MAX).map(|i| first.wrapping_add(i)).filter(|&number| number != 0) {
+        name(number);
+        // SAFETY: the zero-terminated name just made.
+        let file = unsafe { CreateFileW(out, GENERIC_WRITE, 0, core::ptr::null(), CREATE_NEW, 0, 0) };
+        if file != INVALID_HANDLE_VALUE {
+            // SAFETY: the handle just opened.
+            unsafe { NtClose(file) };
+            return u32::from(number);
+        }
+        if GetLastError() != ERROR_FILE_EXISTS {
+            break;
+        }
+    }
+    0
+}
+
+/// GetTempFileNameA: GetTempFileNameW in the ANSI code page; the buffer is
+/// left alone on failure (measured).
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetTempFileNameA(dir: *const u8, prefix: *const u8, unique: u32, out: *mut u8) -> u32 {
+    let (dir, prefix) = (ansi_arg(dir), ansi_arg(prefix));
+    let mut name = [0u16; MAX_PATH];
+    // SAFETY: zero-terminated strings and a buffer of MAX_PATH units.
+    let number = unsafe { GetTempFileNameW(dir.as_ptr(), prefix.as_ptr(), unique, name.as_mut_ptr()) };
+    if number != 0 {
+        let a = crate::nls::to_ansi(wide_z(name.as_ptr()));
+        // SAFETY: the caller's buffer of MAX_PATH bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(a.as_ptr(), out, a.len());
+            out.add(a.len()).write(0);
+        }
+    }
+    number
 }
 
 #[unsafe(no_mangle)]
@@ -1109,7 +1205,7 @@ fn nt_pattern(p: &[u16]) -> Vec<u16> {
 
 /// Starts a search for `spec` (a directory and a pattern with * and ?).
 fn find_first(spec: &[u16]) -> Result<(Box<Search>, (u32, [u64; 3], u64, Vec<u16>)), ()> {
-    if spec.is_empty() {
+    if crate::path::is_blank(spec) {
         SetLastError(ERROR_PATH_NOT_FOUND);
         return Err(());
     }
@@ -1127,7 +1223,12 @@ fn find_first(spec: &[u16]) -> Result<(Box<Search>, (u32, [u64; 3], u64, Vec<u16
         Ok((h, _)) => h,
         Err(-1) => return Err(()),
         Err(s) => {
-            fail(s);
+            // A folder that is missing, or a file, is not a missing file.
+            SetLastError(match crate::error::from_status(s) {
+                ERROR_FILE_NOT_FOUND => ERROR_PATH_NOT_FOUND,
+                ERROR_INVALID_NAME if trailing_error(&dir, 3) == Some(ERROR_DIRECTORY) => ERROR_DIRECTORY,
+                e => e,
+            });
             return Err(());
         }
     };

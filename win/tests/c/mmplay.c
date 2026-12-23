@@ -563,7 +563,6 @@ static int child(int n)
     char dir[MAX_PATH + 40], temp[MAX_PATH];
     int i;
     GetTempPathA(sizeof temp, temp);
-    CreateDirectoryA(temp, NULL); /* OpOS names one that nothing makes yet */
     sprintf(dir, "%smmplay%lu", temp, GetCurrentProcessId());
     if (!CreateDirectoryA(dir, NULL) || !SetCurrentDirectoryA(dir)) {
         printf("no directory to work in\n");

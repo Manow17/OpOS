@@ -27,9 +27,10 @@
 //! * `programs` are C or C++ files of [`SOURCES`], built with the first
 //!   toolchain found and put on a disk; `{name}` in a command is its path.
 //!   They run in OpOS only, so they may play what they like.
-//! * What the guest asks for with `OPOS-INJECT` lines is injected, and what
-//!   it claims of the controllers with `OPOS-USBPEER` lines must be true
-//!   ([`crate::usbpeer`]).
+//! * `files` are put beside them: WAV files to play ([`wav_file`]), with
+//!   `{name}` for their path too.
+//! * What the guest asks for with `OPOS-INJECT` lines is injected, and its
+//!   `OPOS-USBPEER` questions about the harness's controllers are answered.
 //! * What was heard with a gap is the host's fault only if the mixer says so:
 //!   when the card stops it writes how many interrupts came late and how
 //!   many periods it missed itself, and [`blame`] goes by that. With the
@@ -41,10 +42,13 @@
 //! many machines run at once. Each scenario leaves `<file>-<name>.wav` and
 //! `<file>-<name>.log` in `build/sound`.
 
+mod arcade;
 mod desktop;
 mod dsound;
 pub mod events;
+mod long;
 mod mixer;
+mod players;
 pub mod record;
 pub mod silent;
 mod wasapi;
@@ -52,13 +56,14 @@ mod winmm;
 mod xaudio2;
 
 use crate::qemu::{self, Qemu, Qmp, Session};
-use crate::usbpeer::Pads;
-use crate::{ctests, par, usbpeer};
+use crate::usbpeer::{self, Pads};
+use crate::{ctests, par};
 pub use record::Recording;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -93,10 +98,13 @@ const FILES: Files = &[
     ("xaudio2", 18, xaudio2::scenarios),
     ("desktop", 19, desktop::scenarios),
     ("events", 20, events::scenarios),
+    ("arcade", 21, arcade::scenarios),
+    ("players", 21, players::scenarios),
+    ("long", 21, long::scenarios),
 ];
 
 /// Where a scenario's programs are looked for, in this order.
-const SOURCES: &[&str] = &["audio/tests/sound", "audio/tests/apps", "input/tests", "win/tests/c"];
+const SOURCES: &[&str] = &["audio/tests/sound", "audio/tests/apps", "input/tests", "desktop/tests/apps", "win/tests/c"];
 
 /// Machines at once, by default: few, as a busy host makes gaps.
 const MACHINES: usize = 3;
@@ -131,7 +139,8 @@ pub enum Do {
     Type(&'static str),
     /// Waits for a line with this text after those already waited for.
     Wait(&'static str),
-    /// Injects input: [`Qmp::inject`]'s specs, `key:volumeup` for one.
+    /// Injects input: [`Qmp::inject`]'s specs, `key:volumeup` for one, or
+    /// a controller's (`pad0:a:down`, [`crate::usbpeer`]).
     Inject(&'static str),
     /// Lets the machine run for so many milliseconds.
     Rest(u64),
@@ -150,6 +159,8 @@ pub struct Scenario {
     pub rate: u32,
     /// Programs to build and put on the machine's disk.
     pub programs: &'static [&'static str],
+    /// Files to put beside them: a name and what makes the contents.
+    pub files: &'static [(&'static str, fn() -> Vec<u8>)],
     /// More words for the kernel's command line.
     pub cmdline: &'static str,
     /// More arguments for QEMU.
@@ -166,7 +177,7 @@ pub struct Scenario {
 impl Scenario {
     /// A scenario on `ich9-intel-hda` at 48 kHz, of two minutes at most.
     pub fn new(name: &'static str, opos: Opos, check: Check) -> Scenario {
-        Scenario { name, opos, card: Card::Ich9, rate: 48_000, programs: &[], cmdline: "", qemu: &[], pads: false, expect: &[], seconds: 120, check }
+        Scenario { name, opos, card: Card::Ich9, rate: 48_000, programs: &[], files: &[], cmdline: "", qemu: &[], pads: false, expect: &[], seconds: 120, check }
     }
 }
 
@@ -246,7 +257,14 @@ pub const STOP_CARD: Do = Do::Type("run {cardstop}");
 /// periods the mixer missed itself are a failure even if every sample is
 /// right; with late interrupts as well they may still be the host's, which
 /// stalls the mixer after an interrupt as it does before one.
+/// Whatever fails names the first faults the mixer told of.
 pub fn blame(log: &Log, found: Result<Vec<String>, String>) -> Result<Vec<String>, String> {
+    // "period=7 to=9 stream=2 starved=960": a stream whose program was late.
+    let faults: Vec<&str> = log.lines.iter().filter_map(|l| l.split_once("audiodg: fault ")).map(|(_, f)| f.trim()).take(10).collect();
+    judged(log, found).map_err(|e| if faults.is_empty() { e } else { format!("{e} (the mixer's faults: {})", faults.join("; ")) })
+}
+
+fn judged(log: &Log, found: Result<Vec<String>, String>) -> Result<Vec<String>, String> {
     let (host, own): (Vec<u64>, Vec<u64>) = (log.figures(STOPPED, "host"), log.figures(STOPPED, "own"));
     let heard = match &found {
         Ok(_) => "all the samples are right all the same",
@@ -262,6 +280,22 @@ pub fn blame(log: &Log, found: Result<Vec<String>, String>) -> Result<Vec<String
         (host, 0) => Err(host_stall(&format!("{host} interrupts came late; {heard}"))),
         (host, own) => Err(unproven(&format!("{host} interrupts came late, and the mixer for {own} periods; {heard}"))),
     }
+}
+
+/// A WAV file of 16-bit PCM `samples`, `channels` of them a frame.
+pub fn wav_file(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let (frame, bytes) = (channels * 2, samples.len() as u32 * 2);
+    let mut f = b"RIFF".to_vec();
+    f.extend((36 + bytes).to_le_bytes());
+    f.extend(b"WAVEfmt ");
+    f.extend(16u32.to_le_bytes());
+    f.extend([1u16, channels].iter().flat_map(|v| v.to_le_bytes()));
+    f.extend([rate, rate * u32::from(frame)].iter().flat_map(|v| v.to_le_bytes()));
+    f.extend([frame, 16].iter().flat_map(|v| v.to_le_bytes()));
+    f.extend(b"data");
+    f.extend(bytes.to_le_bytes());
+    f.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    f
 }
 
 /// QEMU's arguments for sound card `card` recorded to `wav` at `rate`.
@@ -407,7 +441,8 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     let wav = dir.join(format!("{file}.wav"));
     let _ = fs::remove_file(&wav);
     let mut disks = Vec::new();
-    let files: Vec<Program> = s.programs.iter().filter_map(|p| programs.get(p).cloned()).collect();
+    let mut files: Vec<Program> = s.programs.iter().filter_map(|p| programs.get(p).cloned()).collect();
+    files.extend(s.files.iter().map(|(name, make)| (name.to_string(), make())));
     if !files.is_empty() {
         let path = dir.join(format!("{file}.img"));
         ctests::make_disk(&path, &files)?;
@@ -442,6 +477,7 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
         cmd.args(qemu::usb_args()).args(p.qemu_args());
     }
 
+    before_other_programs(&mut cmd);
     let mut session = Session::start(cmd, None, false)?;
     let ran = Qmp::connect(port).and_then(|qmp| {
         let mut guest = Guest { s: &mut session, qmp, pads: pads.as_ref(), seen: 0, end: Instant::now() + BOOT };
@@ -477,6 +513,18 @@ fn all_passed(tests: &[&str], result: &str) -> Result<(), String> {
     Err(format!("the kernel's tests ({} by name): {}", tests.len(), result.trim()))
 }
 
+/// A machine that is recorded runs before what else keeps the PC busy
+/// (compilers, other machines): each time the host holds it up is a gap.
+fn before_other_programs(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+        std::os::windows::process::CommandExt::creation_flags(cmd, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// How long a boot may take.
 const BOOT: Duration = Duration::from_secs(90);
 
@@ -505,9 +553,10 @@ impl Guest<'_> {
         self.wait("OPOS-SHELL-READY")?;
         self.end = Instant::now() + limit;
         let mut paths = Vec::new();
-        if !s.programs.is_empty() {
+        if !s.programs.is_empty() || !s.files.is_empty() {
             let disk = self.s.lines.iter().find(|l| l.contains("\"OPOS-CTEST\"")).and_then(|l| l.split_whitespace().next()).ok_or("the programs' disk was not mounted")?;
             paths.extend(s.programs.iter().filter_map(|p| Some((format!("{{{p}}}"), format!("{disk}\\ctests\\{}", programs.get(p)?.0)))));
+            paths.extend(s.files.iter().map(|(name, _)| (format!("{{{name}}}"), format!("{disk}\\ctests\\{name}"))));
         }
         let line = |text: &str| paths.iter().fold(text.to_string(), |t, (name, path)| t.replace(name, path)) + "\n";
         for step in steps {
@@ -521,7 +570,7 @@ impl Guest<'_> {
                 }
                 Do::Type(text) => self.s.send_serial(&line(text))?,
                 Do::Wait(text) => self.wait(text).map(|_| ())?,
-                Do::Inject(spec) => self.qmp.inject(spec)?,
+                Do::Inject(spec) => self.inject(spec)?,
                 Do::Rest(ms) => {
                     let until = Instant::now() + Duration::from_millis(*ms);
                     while self.next(until)?.is_some() {}
@@ -563,17 +612,22 @@ impl Guest<'_> {
             return Err(format!("a program failed: {}", line.trim()));
         }
         if let Some((_, spec)) = line.split_once("OPOS-INJECT ") {
-            let spec = spec.trim();
-            let done = match self.pads {
-                Some(p) if Pads::takes(spec) => p.inject(spec),
-                _ => self.qmp.inject(spec),
-            };
-            done.map_err(|e| format!("injecting {spec:?}: {e}"))?;
+            self.inject(spec.trim())?;
         }
-        if let Some(claim) = usbpeer::parse_question(&line) {
-            self.pads.ok_or("this scenario has no USB peer")?.check(claim)?;
+        if let Some(question) = usbpeer::parse_question(&line) {
+            let pads = self.pads.ok_or(format!("the guest asks {question:?}, but the scenario has no USB pads"))?;
+            self.s.send_serial(&format!("{}\n", pads.answer(question)?))?;
         }
         Ok(Some(line))
+    }
+
+    /// `spec` for the harness's controllers or for QEMU.
+    fn inject(&mut self, spec: &str) -> Result<(), String> {
+        let done = match self.pads {
+            Some(p) if Pads::takes(spec) => p.inject(spec),
+            _ => self.qmp.inject(spec),
+        };
+        done.map_err(|e| format!("injecting {spec:?}: {e}"))
     }
 
     /// Ends QEMU with QMP's `quit`: killed, it would lose the end of the
@@ -650,6 +704,9 @@ mod tests {
         // Two stops: either one counts.
         let twice = log(&[&format!("{STOPPED} 9 passes, missed host=0 own=1"), &format!("{STOPPED} 9 passes, missed host=0 own=0")]);
         assert!(blame(&twice, good()).is_err());
+        let starved = log(&["audiodg: fault period=70 to=71 stream=2 starved=960", &format!("{STOPPED} 9 passes, missed host=0 own=0")]);
+        assert_eq!(blame(&starved, good()), good());
+        assert_eq!(blame(&starved, bad()), Err("wrong (the mixer's faults: period=70 to=71 stream=2 starved=960)".into()));
     }
 
     /// The desktop's programs are typed and waited for, not run.
@@ -668,6 +725,16 @@ mod tests {
         for bad in ["OPOS-TEST-RESULT pass=1 fail=0", "OPOS-TEST-RESULT pass=1 fail=1", "OPOS-TEST-RESULT pass=2 fail=1", "OPOS-TEST-RESULT"] {
             assert!(result(bad).unwrap_err().contains(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_wav_file_reads_back() {
+        let f = wav_file(44_100, 2, &[1, -2, 3, -4]);
+        assert_eq!((f.len(), &f[..4], &f[8..16], &f[36..40]), (52, &b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
+        let word = |at: usize| u32::from_le_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
+        // Lengths, PCM in two channels, the rate, bytes a second.
+        assert_eq!((word(4), word(40), word(20), word(24), word(28)), (44, 8, 0x0002_0001, 44_100, 176_400));
+        assert_eq!(&f[44..], &[1, 0, 0xFE, 0xFF, 3, 0, 0xFC, 0xFF]);
     }
 
     #[test]

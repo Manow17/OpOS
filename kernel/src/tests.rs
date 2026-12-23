@@ -1356,6 +1356,19 @@ fn clock_calibration() -> TestResult {
         let ticks = time::window_ticks(|| *next.next().unwrap());
         check!(ticks.abs_diff(TRUE) <= TRUE / 1000, "{case:?}: {ticks} ticks, not {TRUE}");
     }
+    // What a busy host did to a sound machine: three of five windows held up
+    // at their end. Then every one of them, each longer: no more are asked
+    // for in the end, and the first, which was held up least, decides.
+    let held = |most: u64| time::Window { least: TRUE - READ, most };
+    let mut busy = [40_314_000, 34_252_000, 41_174_400, 35_596_400, 34_251_000].map(held).into_iter();
+    let ticks = time::window_ticks(|| busy.next().unwrap_or(held(TRUE * 2)));
+    check!(ticks.abs_diff(TRUE) <= TRUE / 1000, "three of five held up: {ticks} ticks, not {TRUE}");
+    let mut windows = 0;
+    let ticks = time::window_ticks(|| {
+        windows += 1;
+        held(TRUE + windows * 100_000)
+    });
+    check!(windows == 12 && (TRUE - READ..=TRUE + 100_000).contains(&ticks), "all held up: {ticks} ticks after {windows} windows");
     // And what was found when the machine started, once more.
     let (then, now) = (time::tsc_hz(), time::calibrate_with_pit());
     check!(then.abs_diff(now) <= then / 200, "the TSC at {then} Hz, now at {now} Hz");

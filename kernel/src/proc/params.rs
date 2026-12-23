@@ -7,6 +7,7 @@
 //! and the environment (a double-NUL-terminated UTF-16 block) in an
 //! allocation of its own, as `RtlSetEnvironmentVariable` expects.
 
+use crate::fs::{self, Disposition};
 use crate::mm::PAGE_SIZE;
 use crate::mm::aspace::{AddressSpace, Kind, MEM_COMMIT, MEM_RESERVE, prot};
 use crate::ntstatus::*;
@@ -64,6 +65,21 @@ pub fn utf16(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
+/// The folder for temporary files that TEMP and TMP name, on the drive the
+/// program came from.
+pub const TEMP_DIR: &str = "Temp";
+
+/// Makes the folder for temporary files on `drive` if it is missing. The
+/// installer makes it too; this is for the other volumes (a disk used from
+/// the ISO, a USB disk) and for a user who deleted it. A volume that is
+/// missing, full or read-only is no reason not to start the program: its
+/// temporary files then fail, as on Windows.
+pub fn make_temp_dir(drive: char) {
+    if let Some(v) = fs::volume(drive) {
+        let _ = fs::open(&v, TEMP_DIR, Disposition::OpenIf, Some(true), true);
+    }
+}
+
 /// The default environment of programs the kernel starts.
 pub fn default_environment(system_drive: char) -> Vec<u16> {
     let mut env = Vec::new();
@@ -79,8 +95,8 @@ pub fn default_environment(system_drive: char) -> Vec<u16> {
         alloc::format!("ProgramFiles={system_drive}:\\Program Files"),
         alloc::format!("SystemDrive={system_drive}:"),
         alloc::format!("SystemRoot={system_drive}:\\Windows"),
-        alloc::format!("TEMP={system_drive}:\\Temp"),
-        alloc::format!("TMP={system_drive}:\\Temp"),
+        alloc::format!("TEMP={system_drive}:\\{TEMP_DIR}"),
+        alloc::format!("TMP={system_drive}:\\{TEMP_DIR}"),
         alloc::string::String::from("USERNAME=User"),
         alloc::format!("windir={system_drive}:\\Windows"),
     ] {
