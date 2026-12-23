@@ -312,6 +312,83 @@ static VOID CALLBACK count_wait(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT 
 
 /* The first callback waits for `rearm_go`, sets its timer or wait again
    twice (keeping what that returned) and runs on a while. */
+/* Keeps every processor busy above the pool's own threads: one that a signal
+   woke has not run yet when the program goes on. */
+static volatile LONG spinning, spin_stop;
+
+static DWORD WINAPI spin(LPVOID arg)
+{
+    (void)arg;
+    InterlockedIncrement(&spinning);
+    while (!spin_stop)
+        ;
+    return 0;
+}
+
+/* A wait is signaled, stopped and set on a new event, whose handle has the
+   value of the first one's. With `cancel` the program waits for the first
+   callback, taking it back if it has not started: none comes after that.
+   `fresh` sets another wait. What ran for the first event, and what runs for
+   the second once that is set. */
+static void set_on_a_new_event(int cancel, int fresh)
+{
+    HANDLE threads[MAXIMUM_WAIT_OBJECTS];
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    int n = info.dwNumberOfProcessors < MAXIMUM_WAIT_OBJECTS ? (int)info.dwNumberOfProcessors : MAXIMUM_WAIT_OBJECTS;
+    int same = 0;
+    LONG first = 0, second = 0;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    for (int tries = 0; tries < 20 && same < 3; tries++) {
+        HANDLE old = CreateEventA(NULL, FALSE, FALSE, NULL);
+        PTP_WAIT w = CreateThreadpoolWait(count_wait, NULL, NULL);
+        SetThreadpoolWait(w, old, NULL);
+        Sleep(20);
+        wcount = spinning = spin_stop = 0;
+        for (int i = 0; i < n; i++) {
+            threads[i] = CreateThread(NULL, 0, spin, NULL, CREATE_SUSPENDED, NULL);
+            SetThreadPriority(threads[i], THREAD_PRIORITY_HIGHEST);
+            ResumeThread(threads[i]);
+        }
+        while (spinning < n)
+            Sleep(1);
+        SetEvent(old);
+        SetThreadpoolWait(w, NULL, NULL);
+        if (cancel) {
+            WaitForThreadpoolWaitCallbacks(w, TRUE);
+            wcount = 0;
+        }
+        if (fresh) {
+            CloseThreadpoolWait(w);
+            w = CreateThreadpoolWait(count_wait, NULL, NULL);
+        }
+        CloseHandle(old);
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        SetThreadpoolWait(w, ev, NULL);
+        spin_stop = 1;
+        WaitForMultipleObjects(n, threads, TRUE, INFINITE);
+        for (int i = 0; i < n; i++)
+            CloseHandle(threads[i]);
+        Sleep(50);
+        LONG before = wcount;
+        SetEvent(ev);
+        for (int i = 0; i < 2000 && wcount == before; i++)
+            Sleep(1);
+        if (ev == old) {
+            same++;
+            first += before;
+            second += wcount - before;
+        }
+        SetThreadpoolWait(w, NULL, NULL);
+        WaitForThreadpoolWaitCallbacks(w, TRUE);
+        CloseThreadpoolWait(w);
+        CloseHandle(ev);
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    printf("signaled, stopped%s, %s set on a new event: %d times, callbacks for the first event %ld, for the second %ld\n",
+           cancel ? " and cancelled" : "", fresh ? "another wait" : "then", same, first, second);
+}
+
 static HANDLE rearm_started, rearm_go, rearm_event;
 static volatile LONG rearm_count, rearm_first, rearm_second;
 
@@ -935,6 +1012,12 @@ int main(void)
         CloseThreadpoolWait(w1);
         CloseHandle(other);
     }
+
+    /* Handle values and the pool's objects are used again soon: a signal of
+       the first event is not taken for one of the second. */
+    set_on_a_new_event(0, 0);
+    set_on_a_new_event(1, 0);
+    set_on_a_new_event(1, 1);
 
     /* FreeLibraryWhenCallbackReturns: the callback counts as over before the
        library is unloaded (Windows wakes the wait first, then the pool

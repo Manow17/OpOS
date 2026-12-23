@@ -135,6 +135,11 @@ struct Object {
     wait_handle: usize,
     wait_deadline: i64,
     wait_group: *mut WaitGroup,
+    /// The number of its latest setting (see `State::settings`).
+    wait_setting: u64,
+    /// The first setting whose signals still count: those before it were
+    /// cancelled, or another object's at this address.
+    wait_since: u64,
     /// What the pending callbacks of a wait are called with, oldest first.
     results: Vec<u32>,
 }
@@ -174,6 +179,10 @@ struct State {
     timers: Vec<*mut Object>,
     timer_thread: bool,
     wait_groups: Vec<*mut WaitGroup>,
+    /// How often a wait was set: every setting gets a number of its own,
+    /// which tells it from others of the same object and the same handle
+    /// value (both come back soon after they were freed).
+    settings: u64,
     /// Pools that watch their queue for progress.
     watched: Vec<*mut Pool>,
     default_pool: *mut Pool,
@@ -198,7 +207,7 @@ static LOCK: Global = Global {
     lock: SrwLock::new(),
     done: CondVar::new(),
     timer_cv: CondVar::new(),
-    state: UnsafeCell::new(State { timers: Vec::new(), timer_thread: false, wait_groups: Vec::new(), watched: Vec::new(), default_pool: ptr::null_mut(), unloads: Vec::new() }),
+    state: UnsafeCell::new(State { timers: Vec::new(), timer_thread: false, wait_groups: Vec::new(), settings: 0, watched: Vec::new(), default_pool: ptr::null_mut(), unloads: Vec::new() }),
 };
 
 fn lock() {
@@ -696,12 +705,14 @@ unsafe extern "system" fn wait_main(group: usize) -> u32 {
         loop {
             let mut handles = [0usize; MAX_WAITS_PER_THREAD + 1];
             let mut objects = [ptr::null_mut::<Object>(); MAX_WAITS_PER_THREAD + 1];
+            let mut settings = [0u64; MAX_WAITS_PER_THREAD + 1];
             handles[0] = (*g).event;
             let mut n = 1;
             let mut next = i64::MAX;
             for &w in &(*g).waits {
                 handles[n] = (*w).wait_handle;
                 objects[n] = w;
+                settings[n] = (*w).wait_setting;
                 n += 1;
                 next = next.min((*w).wait_deadline);
             }
@@ -724,8 +735,13 @@ unsafe extern "system" fn wait_main(group: usize) -> u32 {
                 let (index, result) = if status < WAIT_ABANDONED_0 as i32 { (status as usize, WAIT_OBJECT_0) } else { (status as usize - WAIT_ABANDONED_0 as usize, WAIT_ABANDONED_0) };
                 // The set may have changed while the lock was not held.
                 if let Some(i) = (*g).waits.iter().position(|&w| w == objects[index]) {
-                    if (*objects[index]).wait_handle == handles[index] {
+                    let w = objects[index];
+                    if (*w).wait_setting == settings[index] {
                         finish_wait(g, i, result);
+                    } else if (*w).wait_since <= settings[index] {
+                        // Set again after the signal: that one still gets
+                        // its callback, and the new setting goes on.
+                        post(w, result);
                     }
                 }
             } else if status < 0 {
@@ -930,6 +946,7 @@ unsafe fn new_object(kind: Kind, callback: usize, context: usize, env: usize, qu
     lock();
     // SAFETY: the lock is held.
     let o = unsafe {
+        let wait_since = st().settings + 1;
         let pool = if s.pool.is_null() { default_pool() } else { s.pool };
         let o = Box::into_raw(Box::new(Object {
             kind,
@@ -959,6 +976,8 @@ unsafe fn new_object(kind: Kind, callback: usize, context: usize, env: usize, qu
             wait_handle: 0,
             wait_deadline: i64::MAX,
             wait_group: ptr::null_mut(),
+            wait_setting: 0,
+            wait_since,
             results: Vec::new(),
         }));
         (*pool).refs += 1;
@@ -1053,6 +1072,8 @@ fn wait_callbacks(object: usize, cancel: u32) {
                 unset_timer(o);
             } else {
                 unset_wait(o);
+                // A signal its thread took and has not queued yet, too.
+                (*o).wait_since = st().settings + 1;
             }
         }
         if cancel != 0 {
@@ -1202,6 +1223,8 @@ fn set_wait(wait: usize, handle: usize, timeout: *const i64) -> Result<bool, i32
             match wait_group_with_room() {
                 None => Err(STATUS_NO_MEMORY),
                 Some(g) => {
+                    st().settings += 1;
+                    (*o).wait_setting = st().settings;
                     (*o).wait_handle = handle;
                     (*o).wait_deadline = if timeout.is_null() { i64::MAX } else { absolute(timeout.read_unaligned(), now()) };
                     (*o).wait_set = true;
