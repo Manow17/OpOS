@@ -2,7 +2,7 @@
 //! OPEN makes the cyclic buffer, memory the mixer and the card share, and
 //! the card repeats it until the handle closes; WAIT follows its periods.
 
-use super::{Buffer, CARDS, Cancel, Played, Slot, abi, answer_outputs, fits, get, give, mixer, nothing, outputs, put, serial, take_back};
+use super::{Buffer, CARDS, Cancel, Played, Slot, abi, answer_outputs, every_output, fits, get, give, mixer, nothing, put, serial, take_back};
 use crate::mm::section::DataSection;
 use crate::ntstatus::*;
 use crate::proc::Process;
@@ -61,7 +61,7 @@ impl Render {
             return Err(ACCESS_DENIED);
         }
         match code {
-            abi::OUTPUTS => answer_outputs(data, reply),
+            abi::OUTPUTS => answer_outputs(every_output, data, reply),
             abi::OPEN => {
                 fits::<abi::OpenedOutput>(reply)?;
                 put(reply, &self.open(p, get(data)?)?)
@@ -99,7 +99,7 @@ impl Render {
     }
 
     fn open(&self, p: &Arc<Process>, how: abi::OpenOutput) -> Result<abi::OpenedOutput, NtStatus> {
-        let output = outputs().into_iter().find(|o| o.id == how.output).ok_or(INVALID_PARAMETER)?;
+        let output = every_output().into_iter().find(|o| o.id == how.output).ok_or(INVALID_PARAMETER)?;
         let rate = abi::RATES.iter().position(|&r| r == how.rate).ok_or(INVALID_PARAMETER)?;
         // Stereo, of 16 or 32-bit samples.
         let frame = if how.bits == abi::BITS_16 { 4 } else { 8 };

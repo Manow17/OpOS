@@ -33,6 +33,7 @@ use opos_winabi::plain::Plain;
 
 pub const TESTS: Tests = &[
     ("audio_null_card_keeps_time", audio_null_card_keeps_time),
+    ("audio_null_card_behind_a_real_one", audio_null_card_behind_a_real_one),
     ("audio_render_device", audio_render_device),
     ("audio_late_periods", audio_late_periods),
     ("audio_levels_and_sessions", audio_levels_and_sessions),
@@ -320,9 +321,33 @@ fn audio_render_device() -> TestResult {
     soon("the pages back", || pmm::user_frames() <= frames).map_err(|_| format!("user pages {frames} -> {}", pmm::user_frames()))
 }
 
+fn output(id: u32, kind: u32, plugged: u32) -> abi::Output {
+    abi::Output { id, kind, plugged, rates: 0, bits: 0, quietest: 0, loudest: 0, reserved: 0, name: [0; 64] }
+}
+
+/// Programs are not offered the null card beside a real one, but the mixer
+/// always finds it, for a card that fails: also behind more outputs than an
+/// answer has room for.
+fn audio_null_card_behind_a_real_one() -> TestResult {
+    let kinds = |all: &[abi::Output]| (all.len(), all.iter().filter(|o| o.kind == abi::KIND_NULL).count());
+    let real = |n: usize| (0..n as u32).map(|i| output(i, abi::KIND_LINE, 1));
+    let none = output(0x100, abi::KIND_NULL, 1);
+    let both: Vec<_> = real(2).chain([none]).collect();
+    check!(kinds(&audio::offered(both.clone(), false)) == (2, 0), "the null card is offered beside a real one");
+    check!(kinds(&audio::offered(both, true)) == (3, 1), "no null card on a machine that runs tests");
+    check!(kinds(&audio::offered(vec![none], false)) == (1, 1), "no output without a card");
+    let many: Vec<_> = real(abi::MAX_OUTPUTS + 3).chain([none]).collect();
+    check!(kinds(&audio::shortened(many)) == (abi::MAX_OUTPUTS, 1), "the null card was cut off");
+    // The mixer's own list has it whatever programs are offered.
+    let p = Lent::new()?;
+    let render = p.open(abi::RENDER).map_err(|e| format!("RENDER: {}", nt::name(e)))?;
+    let all: abi::Outputs = p.call(&render, abi::OUTPUTS, &Nothing).map_err(|e| format!("OUTPUTS: {}", nt::name(e)))?;
+    check!(kinds(&all.outputs[..all.count as usize]).1 == 1, "the mixer sees no null card");
+    Ok(())
+}
+
 fn audio_levels_and_sessions() -> TestResult {
     // Which output plays.
-    let output = |id: u32, kind: u32, plugged: u32| abi::Output { id, kind, plugged, rates: 0, bits: 0, quietest: 0, loudest: 0, reserved: 0, name: [0; 64] };
     let (speaker, phones) = (abi::KIND_SPEAKER, abi::KIND_HEADPHONES);
     let all = [output(0, speaker, 1), output(1, phones, 1), output(2, abi::KIND_LINE, 0)];
     check!(audio::resolve(&all, abi::DEFAULT) == 1, "headphones come first");

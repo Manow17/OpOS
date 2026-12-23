@@ -21,7 +21,7 @@ impl Control {
 
     pub fn ioctl(&self, p: &Arc<Process>, code: u32, data: &[u8], reply: &mut [u8]) -> Result<usize, NtStatus> {
         match code {
-            abi::OUTPUTS => answer_outputs(data, reply),
+            abi::OUTPUTS => answer_outputs(outputs, data, reply),
             abi::LEVELS => {
                 nothing(data)?;
                 let (levels, sessions) = levels();

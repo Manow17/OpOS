@@ -243,9 +243,15 @@ fn serial() -> u32 {
     SERIAL.load(Ordering::Acquire)
 }
 
-/// Every output, with its id. The null card beside a real one is only for
-/// machines that run tests.
+/// Every output there is to choose, with its id. The null card beside a real
+/// one is only for machines that run tests.
 pub fn outputs() -> Vec<abi::Output> {
+    offered(every_output(), fwcfg::has_flag("opos.fakes"))
+}
+
+/// Every output, the null card always: the mixer plays on it when a real one
+/// fails.
+fn every_output() -> Vec<abi::Output> {
     let cards = CARDS.lock().clone();
     let mut all = Vec::new();
     for (c, s) in cards.iter().enumerate() {
@@ -255,10 +261,23 @@ pub fn outputs() -> Vec<abi::Output> {
             all.push(o);
         }
     }
-    if !fwcfg::has_flag("opos.fakes") && all.iter().any(|o| o.kind != abi::KIND_NULL) {
+    shortened(all)
+}
+
+/// `all` without the null card, unless it is the only one or `fakes`.
+pub fn offered(mut all: Vec<abi::Output>, fakes: bool) -> Vec<abi::Output> {
+    if !fakes && all.iter().any(|o| o.kind != abi::KIND_NULL) {
         all.retain(|o| o.kind != abi::KIND_NULL);
     }
-    all.truncate(abi::MAX_OUTPUTS);
+    all
+}
+
+/// As many outputs as an answer has room for; the null card stays.
+pub fn shortened(mut all: Vec<abi::Output>) -> Vec<abi::Output> {
+    while all.len() > abi::MAX_OUTPUTS {
+        let last = all.iter().rposition(|o| o.kind != abi::KIND_NULL).unwrap_or(0);
+        all.remove(last);
+    }
     all
 }
 
@@ -325,8 +344,8 @@ pub fn ioctl(h: &Handle, p: &Arc<Process>, code: u32, data: &[u8], reply: &mut [
     }
 }
 
-/// The answer to OUTPUTS, of RENDER and CONTROL.
-fn answer_outputs(data: &[u8], reply: &mut [u8]) -> Result<usize, NtStatus> {
+/// The answer to OUTPUTS: `outputs`' of RENDER or CONTROL.
+fn answer_outputs(outputs: fn() -> Vec<abi::Output>, data: &[u8], reply: &mut [u8]) -> Result<usize, NtStatus> {
     nothing(data)?;
     fits::<abi::Outputs>(reply)?;
     let serial = serial();
