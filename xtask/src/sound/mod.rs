@@ -460,6 +460,11 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     Ok(report)
 }
 
+/// Whether `line` is the shell's, about a program that did not end with 0.
+fn ended_badly(line: &str) -> bool {
+    line.contains("OPOS-RUN ") && !line.contains(" exit=0x00000000")
+}
+
 /// Whether the kernel's `result` says that each of `tests` ran and passed: one
 /// whose name it does not know it leaves out.
 fn all_passed(tests: &[&str], result: &str) -> Result<(), String> {
@@ -508,7 +513,7 @@ impl Guest<'_> {
                 Do::Run(program) => {
                     self.s.send_serial(&format!("run {}", line(program)))?;
                     let ended = self.wait_any(&["OPOS-RUN ", "cannot start ", " is still running after "])?;
-                    if !ended.contains("exit=0x00000000") {
+                    if !ended.contains("OPOS-RUN ") {
                         return Err(format!("`run {program}`: {}", ended.trim()));
                     }
                 }
@@ -539,7 +544,8 @@ impl Guest<'_> {
     }
 
     /// The next line of the log, waited for until `end`. What it asks of
-    /// the harness is done here; a panic is an error.
+    /// the harness is done here; a panic is an error, and so is the end of a
+    /// program with an exit code but 0, whether it was waited for or not.
     fn next(&mut self, end: Instant) -> Result<Option<String>, String> {
         if self.seen == self.s.lines.len() && self.s.wait_for(|_| true, end.saturating_duration_since(Instant::now())).is_none() {
             return Ok(None);
@@ -550,6 +556,9 @@ impl Guest<'_> {
             // The message and the backtrace follow.
             self.s.wait_for(|_| false, Duration::from_secs(3));
             return Err("OpOS panicked".into());
+        }
+        if ended_badly(&line) {
+            return Err(format!("a program failed: {}", line.trim()));
         }
         if let Some((_, spec)) = line.split_once("OPOS-INJECT ") {
             let spec = spec.trim();
@@ -636,6 +645,15 @@ mod tests {
         // Two stops: either one counts.
         let twice = log(&[&format!("{STOPPED} 9 passes, missed host=0 own=1"), &format!("{STOPPED} 9 passes, missed host=0 own=0")]);
         assert!(blame(&twice, good()).is_err());
+    }
+
+    /// The desktop's programs are typed and waited for, not run.
+    #[test]
+    fn a_program_that_fails_is_seen_without_do_run() {
+        assert!(ended_badly("OPOS-RUN opcomp.exe exit=0x00000003 STATUS_WAIT_3"));
+        assert!(ended_badly("opos> OPOS-RUN opcomp.exe exit=0xc0000005 STATUS_ACCESS_VIOLATION"));
+        assert!(!ended_badly("OPOS-RUN opcomp.exe exit=0x00000000 STATUS_SUCCESS"));
+        assert!(!ended_badly("process 64 (opcomp.exe) exited: 0x00000003"));
     }
 
     #[test]
