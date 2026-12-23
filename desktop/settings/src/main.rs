@@ -15,7 +15,10 @@
 //! * System: processors, memory, OpOS's version, how long it has run;
 //! * Network (a page of its own, from the Network button or
 //!   `settings network`): the network adapter's state, DHCP or a static
-//!   IPv4 address, and DNS servers (`network.rs`).
+//!   IPv4 address, and DNS servers (`network.rs`);
+//! * Sound (a page of its own, from the Sound button or `settings
+//!   sound`): the output, the volume, a volume for each program that
+//!   plays, the system sounds (`soundpage.rs`, its sliders `slider.rs`).
 //!
 //! A choice takes effect at once and is kept: Settings writes it to the
 //! registry (`theme::SETTINGS_KEY` under HKEY_CURRENT_USER; the mode where
@@ -30,7 +33,8 @@
 //! it. Restore defaults puts everything back (dark, OpOS's default).
 //!
 //! `settings /network dhcp` and `settings /network static ADDRESS MASK
-//! [GATEWAY] [DNS,...]` apply a network configuration without the window.
+//! [GATEWAY] [DNS,...]` apply a network configuration without the window;
+//! `settings /volume [PERCENT]` sets the system's volume, or only says it.
 
 #![no_std]
 #![no_main]
@@ -39,6 +43,12 @@ extern crate alloc;
 
 mod layout;
 mod network;
+mod slider;
+// The desktop's view of the sound (the shell uses more of it).
+#[allow(dead_code)]
+#[path = "../../shell/src/sound.rs"]
+mod sound;
+mod soundpage;
 
 use alloc::format;
 use alloc::string::String;
@@ -53,6 +63,7 @@ use opos_winapp::gdi::{self, Dc};
 use opos_winapp::reg::{HKEY_CURRENT_USER, Key};
 use opos_winapp::say;
 use opos_winapp::sys::*;
+use soundpage::SoundPage;
 
 /// The personality routine that the prebuilt `compiler_builtins` names in
 /// the unwind data of its 128-bit division (it was built for unwinding).
@@ -75,6 +86,7 @@ const ID_BACK: usize = 405;
 const ID_AUTO: usize = 406;
 const ID_MANUAL: usize = 407;
 const ID_APPLY: usize = 408;
+const ID_SOUND: usize = 409;
 /// The network page's fields: address, mask, gateway, DNS servers.
 const ID_FIELD: usize = 410;
 const TIMER: usize = 1;
@@ -87,6 +99,15 @@ const TEXT_DIM: u32 = 0x5F6875;
 const LINE: u32 = 0xD8DCE2;
 const WINDOW: u32 = 0xFFFFFF;
 const ERROR: u32 = 0xC42B1C;
+
+/// What the window shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// The first one: the appearance, the display, the system.
+    Appearance,
+    Network,
+    Sound,
+}
 
 /// The choices.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -200,11 +221,12 @@ struct Settings {
     cpus: u32,
     memory: u64,
     screen: (i32, i32),
-    /// The appearance page's controls (hidden on the network page).
+    /// The page that shows, and the first page's controls (the others'
+    /// are in `net` and `sound`).
+    page: Page,
     appearance: Vec<usize>,
     net: Net,
-    /// The network page shows.
-    network_page: bool,
+    sound: SoundPage,
 }
 
 /// The network page's controls and what it shows.
@@ -230,8 +252,11 @@ fn run() -> u32 {
     if let Some(rest) = args.strip_prefix("/network") {
         return network::command(rest);
     }
-    if !app::register(CLASS, wndproc) {
-        say!("settings: cannot register its window class");
+    if let Some(rest) = args.strip_prefix("/volume") {
+        return soundpage::command(rest);
+    }
+    if !app::register(CLASS, wndproc) || !slider::register() {
+        say!("settings: cannot register its window classes");
         return 1;
     }
     let main = app::create_main(CLASS, "Settings", STYLE, layout::CLIENT.0, layout::CLIENT.1);
@@ -249,6 +274,8 @@ fn run() -> u32 {
     ];
     let restore = app::control(main, "BUTTON", "Restore defaults", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_RESTORE, layout::RESTORE);
     let network = app::control(main, "BUTTON", "Network...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_NETWORK, layout::NETWORK);
+    let sound_button = app::control(main, "BUTTON", "Sound...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_SOUND, layout::SOUND);
+    let mut sound = SoundPage::new(main);
     let net = Net {
         controls: Vec::new(),
         auto: app::control(main, "BUTTON", "Automatic (DHCP)", BS_RADIOBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_AUTO, layout::NET_AUTO),
@@ -262,7 +289,8 @@ fn run() -> u32 {
     let apply = app::control(main, "BUTTON", "Apply", BS_PUSHBUTTON | WS_TABSTOP, 0, ID_APPLY, layout::NET_APPLY);
     let mut net = net;
     net.controls = alloc::vec![net.auto, net.manual, net.fields[0], net.fields[1], net.fields[2], net.fields[3], back, apply];
-    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 || network == 0 || net.controls.contains(&0) {
+    sound.controls.push(back);
+    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 || network == 0 || sound_button == 0 || net.controls.contains(&0) || sound.controls.contains(&0) {
         say!("settings: cannot create its controls");
         return 1;
     }
@@ -274,8 +302,8 @@ fn run() -> u32 {
     // SAFETY: plain calls.
     let screen = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
     let mut appearance: Vec<usize> = wallpapers.iter().chain(&accents).copied().collect();
-    appearance.extend([animations, modes[0], modes[1], restore, network]);
-    for &h in &net.controls {
+    appearance.extend([animations, modes[0], modes[1], restore, network, sound_button]);
+    for &h in net.controls.iter().chain(&sound.controls) {
         // SAFETY: a plain call on our own control.
         unsafe { ShowWindow(h, SW_HIDE) };
     }
@@ -292,12 +320,15 @@ fn run() -> u32 {
         cpus: processors(),
         memory: total,
         screen,
+        page: Page::Appearance,
         appearance,
         net,
-        network_page: false,
+        sound,
     });
-    if args.eq_ignore_ascii_case("network") {
-        STATE.with(|s| s.show_network(true));
+    for (name, page) in [("network", Page::Network), ("sound", Page::Sound)] {
+        if args.eq_ignore_ascii_case(name) {
+            STATE.with(|s| s.show_page(page));
+        }
     }
     // SAFETY: plain calls.
     unsafe {
@@ -347,36 +378,51 @@ fn set_text(h: usize, s: &str) {
 }
 
 impl Settings {
-    /// Shows the network page (or the appearance page again).
-    fn show_network(&mut self, on: bool) {
-        self.network_page = on;
-        let (show, hide) = if on { (&self.net.controls, &self.appearance) } else { (&self.appearance, &self.net.controls) };
+    /// The controls of `page`.
+    fn controls(&self, page: Page) -> &[usize] {
+        match page {
+            Page::Appearance => &self.appearance,
+            Page::Network => &self.net.controls,
+            Page::Sound => &self.sound.controls,
+        }
+    }
+
+    /// Shows `page` instead of the one that shows.
+    fn show_page(&mut self, page: Page) {
+        let old = core::mem::replace(&mut self.page, page);
         // SAFETY: plain calls on our own controls.
         unsafe {
-            for &h in hide {
+            for &h in self.controls(old) {
                 ShowWindow(h, SW_HIDE);
             }
-            for &h in show {
+            for &h in self.controls(page) {
                 ShowWindow(h, SW_SHOW);
             }
         }
-        if on {
-            self.net.adapter = network::adapter();
-            self.net.message.clear();
-            let (dhcp, ip, mask, gw, dns) = self.net.adapter.as_ref().map_or((true, String::new(), String::new(), String::new(), String::new()), |a| network::stored(&a.guid));
-            // A static address not kept yet: the one the adapter has.
-            let current = self.net.adapter.as_ref().and_then(|a| a.v4.first().copied());
-            let ip = if ip.is_empty() { current.map(|c| network::v4_text(c.0)).unwrap_or_default() } else { ip };
-            let mask = if mask.is_empty() { current.map(|c| network::v4_text(network::mask_of(c.1))).unwrap_or_default() } else { mask };
-            for (h, t) in self.net.fields.iter().zip([ip.as_str(), mask.as_str(), gw.as_str(), dns.as_str()]) {
-                set_text(*h, t);
-            }
-            self.choose_dhcp(dhcp);
-            // SAFETY: a plain call.
-            unsafe { SetFocus(if dhcp { self.net.auto } else { self.net.manual }) };
+        match page {
+            Page::Appearance => {}
+            Page::Network => self.open_network(),
+            Page::Sound => self.sound.open(),
         }
         // SAFETY: a plain call.
         unsafe { InvalidateRect(self.main, core::ptr::null(), 0) };
+    }
+
+    /// Fills the network page with what the adapter has.
+    fn open_network(&mut self) {
+        self.net.adapter = network::adapter();
+        self.net.message.clear();
+        let (dhcp, ip, mask, gw, dns) = self.net.adapter.as_ref().map_or((true, String::new(), String::new(), String::new(), String::new()), |a| network::stored(&a.guid));
+        // A static address not kept yet: the one the adapter has.
+        let current = self.net.adapter.as_ref().and_then(|a| a.v4.first().copied());
+        let ip = if ip.is_empty() { current.map(|c| network::v4_text(c.0)).unwrap_or_default() } else { ip };
+        let mask = if mask.is_empty() { current.map(|c| network::v4_text(network::mask_of(c.1))).unwrap_or_default() } else { mask };
+        for (h, t) in self.net.fields.iter().zip([ip.as_str(), mask.as_str(), gw.as_str(), dns.as_str()]) {
+            set_text(*h, t);
+        }
+        self.choose_dhcp(dhcp);
+        // SAFETY: a plain call.
+        unsafe { SetFocus(if dhcp { self.net.auto } else { self.net.manual }) };
     }
 
     /// Checks DHCP or Manual; the address fields are for Manual.
@@ -463,10 +509,14 @@ impl Settings {
     }
 
     fn paint(&self, d: Dc) {
-        if self.network_page {
-            self.paint_network(d);
-            return;
+        match self.page {
+            Page::Appearance => self.paint_appearance(d),
+            Page::Network => self.paint_network(d),
+            Page::Sound => self.sound.paint(d, self.title),
         }
+    }
+
+    fn paint_appearance(&self, d: Dc) {
         let (w, h) = layout::CLIENT;
         d.fill([0, 0, w, h], WINDOW);
         let old = d.font(self.title);
@@ -568,7 +618,7 @@ impl Settings {
     fn handle(&mut self, h: usize, m: u32, wp: usize, lp: isize) -> Option<isize> {
         match m {
             WM_PAINT => app::paint(h, |dc, _| self.paint(dc)),
-            WM_TIMER if wp == TIMER && self.network_page => {
+            WM_TIMER if wp == TIMER && self.page == Page::Network => {
                 // The adapter's state, if it changed (DHCP, the link).
                 let a = network::adapter();
                 if a != self.net.adapter {
@@ -577,7 +627,7 @@ impl Settings {
                     unsafe { InvalidateRect(self.main, &layout::NET_STATUS_AREA, 0) };
                 }
             }
-            WM_TIMER if wp == TIMER => {
+            WM_TIMER if wp == TIMER && self.page == Page::Appearance => {
                 // Only the up time changes.
                 // SAFETY: a plain call.
                 unsafe { InvalidateRect(self.main, &layout::UP_TIME, 0) };
@@ -591,9 +641,20 @@ impl Settings {
                 self.draw_button(di);
                 return Some(1);
             }
-            WM_COMMAND if hiword(wp) == BN_CLICKED && matches!(loword(wp) as usize, ID_NETWORK | ID_BACK | ID_AUTO | ID_MANUAL | ID_APPLY) => match loword(wp) as usize {
-                ID_NETWORK => self.show_network(true),
-                ID_BACK => self.show_network(false),
+            WM_COMMAND if self.page == Page::Sound && self.sound.command(loword(wp) as usize, hiword(wp)) => {}
+            slider::MOVED => self.sound.moved(loword(wp) as usize, lp as u32, hiword(wp) != 0),
+            WM_MOUSEWHEEL if self.page == Page::Sound => {
+                let mut origin = [0; 2];
+                // SAFETY: a POINT.
+                unsafe { ClientToScreen(self.main, &mut origin) };
+                let (x, y) = point(lp);
+                self.sound.wheel((x - origin[0], y - origin[1]), (hiword(wp) as i16) > 0);
+            }
+            soundpage::CHANGED if self.page == Page::Sound => self.sound.changed(),
+            WM_COMMAND if hiword(wp) == BN_CLICKED && matches!(loword(wp) as usize, ID_NETWORK | ID_SOUND | ID_BACK | ID_AUTO | ID_MANUAL | ID_APPLY) => match loword(wp) as usize {
+                ID_NETWORK => self.show_page(Page::Network),
+                ID_SOUND => self.show_page(Page::Sound),
+                ID_BACK => self.show_page(Page::Appearance),
                 ID_AUTO => self.choose_dhcp(true),
                 ID_MANUAL => self.choose_dhcp(false),
                 _ => self.apply_network(),
@@ -629,7 +690,7 @@ impl Settings {
                     // SAFETY: plain calls.
                     unsafe {
                         SendMessageW(self.animations, BM_SETCHECK, usize::from(c.animations), 0);
-                        for &h in self.wallpapers.iter().chain(&self.accents) {
+                        for h in self.wallpapers.iter().chain(&self.accents).copied().chain(self.sound.sliders()) {
                             InvalidateRect(h, core::ptr::null(), 0);
                         }
                         InvalidateRect(self.main, core::ptr::null(), 0);

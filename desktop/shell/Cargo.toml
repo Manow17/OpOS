@@ -14,8 +14,10 @@ bench = false
 
 [dependencies]
 opos-gfx = { path = "../gfx" }
-opos-sounds = { path = "../sounds" }
 opos-font = { path = "../font" }
+opos-applib = { path = "../applib" }
+opos-sounds = { path = "../sounds" }
+opos-audioclient = { path = "../../audio/client" }
 opos-winabi = { path = "../../win/abi" }
 opos-dllrt = { path = "../../win/dllrt" }
 opos-dllmem = { path = "../../win/dllmem" }

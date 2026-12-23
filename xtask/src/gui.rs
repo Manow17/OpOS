@@ -114,6 +114,11 @@
 //!   harness injects `spec` `count` times, `gap_ms` apart), and Orbits
 //!   measures itself: the harness reports its last measurement
 //!   (gdi_program). The programs' logs are checked (`check_programs`).
+//! * The sound scenes (the last) open the dock's volume panel, turn the
+//!   volume with its slider, the volume keys and Settings' Sound page
+//!   (soundscene.rs); the shell and Settings log each volume and the
+//!   harness checks them. What the scene cannot show yet it says in an
+//!   `OPOS-WAITS` line, which goes into the report.
 //!   Without a toolchain the windows, input, text, controls, dialogs,
 //!   theme, shell, Terminal, Task Manager, Settings, Notepad and real
 //!   programs' scenes are skipped.
@@ -179,6 +184,8 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     // The File Manager and Image Viewer scenes' pictures, in
     // \ctests\pictures.
     let pictures = read_pictures()?;
+    // The sound scene's player, as volplay.exe.
+    let player = ctests::build_program(&crate::root().join("audio/tests/sound"), "volplay", &out.join("programs"))?.map(|(_, data)| (String::from("volplay.exe"), data));
     // The real programs' scene: three ordinary GUI programs, each built
     // with another toolchain where there is one, and a long text file.
     let apps = real_programs(&out.join("programs"))?;
@@ -195,6 +202,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         let mut files = vec![p.clone(), i.clone(), t.clone(), th.clone(), sn.clone(), c.clone(), te.clone(), dl.clone(), tm.clone()];
         files.extend(pictures.iter().map(|(n, d)| (format!("pictures\\{n}"), d.clone())));
         files.extend(apps.iter().cloned());
+        files.extend(player);
         ctests::make_disk(&image, &files)?;
         disks.push(qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme });
         disk_image = Some(image);
@@ -550,6 +558,45 @@ const STORE_SCENES: &[&str] = &[
     "store-loading",
 ];
 
+/// The sound scene's screenshots (the last ones).
+const SOUND_SCENES: &[&str] = &[
+    "sound-panel",
+    "sound-panel-muted",
+    "sound-panel-outputs",
+    "sound-level",
+    "sound-level-muted",
+    PROGRAMS_THAT_PLAY,
+    "sound-light-level",
+    "sound-light-panel",
+    "settings-sound-light",
+    "settings-sound",
+    "settings-sound-muted",
+];
+/// The one the sound scene leaves out, with an `OPOS-WAITS` line, until the
+/// kernel knows the programs that play.
+const PROGRAMS_THAT_PLAY: &str = "sound-panel-programs";
+
+/// What the sound scene did to the volume, in this order: the panel's
+/// slider and the M key, the volume keys, Settings' slider and Mute box.
+fn check_sound(lines: &[String]) -> Result<(), String> {
+    let want = [
+        "opshell: volume 40",
+        "opshell: volume 40 muted",
+        "opshell: volume 40",
+        "opshell: volume 42",
+        "opshell: volume 42 muted",
+        "opshell: volume 44",
+        "opshell: volume 42",
+        "settings: volume 70",
+        "settings: volume 70 muted",
+        "settings: volume 70",
+        "settings: volume 100",
+    ];
+    // (A program the scene did not start itself has its name before a line.)
+    let said: Vec<&str> = lines.iter().filter_map(|l| ["opshell: volume ", "settings: volume "].iter().find_map(|w| l.find(w)).map(|at| l[at..].trim())).collect();
+    if said == want { Ok(()) } else { Err(format!("the sound scene logged the volumes {said:?}, expected {want:?}")) }
+}
+
 /// Checks what the App Store's scene logged: the catalogue loaded, Hello
 /// App 1.0 installed (with its install time measured) and started from
 /// the launcher as 1.0, its update and removal refused while it runs,
@@ -736,6 +783,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             if store.is_some() {
                 scenes.extend(STORE_SCENES);
             }
+            scenes.extend(SOUND_SCENES);
         }
         None => s.send_serial("run opcomp test\n")?,
     }
@@ -855,6 +903,13 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
     if !run.contains("exit=0x00000000") {
         failures.push(format!("opcomp.exe: {}", run.trim()));
     }
+    let mut waits = String::new();
+    for l in &s.lines {
+        if let Some((_, what)) = l.split_once("OPOS-WAITS: ") {
+            waits.push_str(&format!("\n  OPOS-WAITS gui [{}]: {}", display.backend(), what.trim()));
+            scenes.retain(|n| *n != PROGRAMS_THAT_PLAY);
+        }
+    }
     let names: Vec<&str> = shots.iter().map(|(n, _)| n.as_str()).collect();
     if names != scenes {
         failures.push(format!("scenes shown: {names:?}, expected {scenes:?}"));
@@ -885,6 +940,9 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             if let Err(e) = check_store(&s.lines) {
                 failures.push(e);
             }
+        }
+        if let Err(e) = check_sound(&s.lines) {
+            failures.push(e);
         }
     }
     let get = |n: &str| shots.iter().find(|(m, _)| m == n).map(|(_, i)| i);
@@ -930,7 +988,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         format!("gui [{backend}]: reference images written for {} scenes (review them before committing)", scenes.len() - 1)
     } else {
         format!(
-            "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
+            "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back{waits}",
             scenes.len() - 1,
             if program.is_some() {
                 " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, Settings' choices took effect, outlasted the shell and were put back, Notepad saved, opened, found, edited and asked through comdlg32's dialogs, and three ordinary GUI programs built with MSVC and MinGW animated, took menu and accelerator commands, asked to save and took an order through a dialog)"

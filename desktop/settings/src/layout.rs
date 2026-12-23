@@ -2,8 +2,9 @@
 //! [`CLIENT`] and is not resized).
 //!
 //! The compositor's test scene includes this file too (`#[path]`): it
-//! clicks the wallpapers, the accents, the animations box and Restore
-//! defaults, and blanks the up time in its screenshots.
+//! clicks the wallpapers, the accents, the animations box, Restore
+//! defaults and the pages' controls, and blanks the up time in its
+//! screenshots.
 
 pub const CLIENT: (i32, i32) = (640, 500);
 pub const MARGIN: i32 = 20;
@@ -63,6 +64,9 @@ pub const RESTORE: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 30, 
 /// The Network page's button, above Restore defaults.
 pub const NETWORK: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 68, CLIENT.0 - MARGIN, CLIENT.1 - MARGIN - 38];
 
+/// The Sound page's button, above the Network page's.
+pub const SOUND: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 106, CLIENT.0 - MARGIN, CLIENT.1 - MARGIN - 76];
+
 /// The Network page: its title, the adapter's name, its state (label and
 /// value rows from [`NET_STATUS`]), "IP assignment" with DHCP and Manual,
 /// the fields, a message line, Back and Apply.
@@ -86,3 +90,72 @@ pub const fn net_field(i: usize) -> [i32; 4] {
 pub const NET_MESSAGE: [i32; 4] = [MARGIN, 412, CLIENT.0 - MARGIN, 434];
 pub const NET_BACK: [i32; 4] = [MARGIN, CLIENT.1 - MARGIN - 30, MARGIN + 150, CLIENT.1 - MARGIN];
 pub const NET_APPLY: [i32; 4] = RESTORE;
+
+/// The Sound page: its title; the output (a drop-down list) and two
+/// lines about its format; the volume; a row for each program that plays;
+/// the system sounds with a button to try each; Back ([`NET_BACK`]).
+///
+/// The volume and the programs' rows share their columns: a name, a
+/// slider, its number, a Mute box.
+pub const SOUND_TITLE: i32 = 14;
+const SOUND_SLIDER_X: i32 = 160;
+const SOUND_NUMBER_X: i32 = 430;
+const SOUND_MUTE_X: i32 = 490;
+/// The output's list, closed (what a click drops), and the room its
+/// control has with the list open.
+pub const SOUND_OUTPUT: [i32; 4] = [SOUND_SLIDER_X, 46, SOUND_SLIDER_X + 320, 70];
+pub const SOUND_OUTPUT_OPEN: i32 = 180;
+pub const SOUND_FORMAT: [i32; 4] = [SOUND_SLIDER_X, 74, CLIENT.0 - MARGIN, 74 + 2 * LINE];
+const SOUND_VOLUME_Y: i32 = 124;
+pub const SOUND_VOLUME: [i32; 4] = sound_slider(SOUND_VOLUME_Y);
+pub const SOUND_NUMBER: [i32; 4] = sound_number(SOUND_VOLUME_Y);
+pub const SOUND_MUTE: [i32; 4] = sound_mute(SOUND_VOLUME_Y);
+
+const fn sound_slider(y: i32) -> [i32; 4] {
+    [SOUND_SLIDER_X, y, SOUND_SLIDER_X + 260, y + 24]
+}
+
+const fn sound_number(y: i32) -> [i32; 4] {
+    [SOUND_NUMBER_X, y, SOUND_NUMBER_X + 40, y + 24]
+}
+
+const fn sound_mute(y: i32) -> [i32; 4] {
+    [SOUND_MUTE_X, y, SOUND_MUTE_X + 80, y + 24]
+}
+
+/// "Programs": this many rows; the wheel reaches the others.
+pub const PROGRAMS_TITLE: i32 = 154;
+pub const PROGRAM_ROWS: usize = 4;
+/// Everything of the programs, the title's line too.
+pub const PROGRAMS: [i32; 4] = [0, PROGRAMS_TITLE, CLIENT.0, program_y(PROGRAM_ROWS)];
+
+const fn program_y(k: usize) -> i32 {
+    PROGRAMS_TITLE + TITLE_HEIGHT + 2 + k as i32 * 28
+}
+
+/// The parts of the programs' row `k`.
+pub const fn program_name(k: usize) -> [i32; 4] {
+    [MARGIN, program_y(k), SOUND_SLIDER_X - 8, program_y(k) + 24]
+}
+
+pub const fn program_volume(k: usize) -> [i32; 4] {
+    sound_slider(program_y(k))
+}
+
+pub const fn program_number(k: usize) -> [i32; 4] {
+    sound_number(program_y(k))
+}
+
+pub const fn program_mute(k: usize) -> [i32; 4] {
+    sound_mute(program_y(k))
+}
+
+/// "System sounds": a check box, and a button for sound `i` (of six, three
+/// in a line).
+pub const EVENTS_TITLE: i32 = 302;
+pub const EVENTS: [i32; 4] = [MARGIN, EVENTS_TITLE + TITLE_HEIGHT, MARGIN + 240, EVENTS_TITLE + TITLE_HEIGHT + 24];
+
+pub const fn try_event(i: usize) -> [i32; 4] {
+    let (x, y) = (MARGIN + (i % 3) as i32 * 162, EVENTS[3] + 6 + (i / 3) as i32 * 36);
+    [x, y, x + 150, y + 30]
+}

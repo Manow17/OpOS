@@ -1055,6 +1055,19 @@ fn net_report(s: &mut qemu::Session) -> Result<Vec<String>, String> {
     Ok(s.lines[from..].to_vec())
 }
 
+/// The volume the install step sets before its last reboot.
+const KEPT_VOLUME: u32 = 37;
+
+/// Runs `settings /volume` with `args`; the volume it says.
+fn settings_volume(s: &mut qemu::Session, args: &str) -> Result<u32, String> {
+    let secs = Duration::from_secs;
+    s.send_serial(&format!("run settings.exe /volume {args}\n"))?;
+    let said = s.wait_for(|l| l.contains("settings: volume ") || l.contains("OPOS-RUN settings.exe"), secs(30)).ok_or("`settings /volume` printed nothing")?;
+    let volume = said.split_once("settings: volume ").and_then(|(_, v)| v.trim().parse().ok()).ok_or(format!("`settings /volume {args}`: {}", said.trim()))?;
+    s.wait_for(|l| l.contains("OPOS-RUN settings.exe"), secs(30)).ok_or("`settings /volume` did not end")?;
+    Ok(volume)
+}
+
 fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<(), String> {
     let secs = Duration::from_secs;
     let img = dir.join("install-nvme.img");
@@ -1168,6 +1181,10 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
         Some(l) if l.contains("exit=0x00000000") => {}
         other => return Err(fail(format!("`settings /network static` gave {:?}", other.map(|l| l.trim().to_string())), s, "recovery-serial.log")),
     }
+    // The volume, as its Sound page sets it: kept by the kernel, so another
+    // program finds it, and by the registry, so the next boot does.
+    settings_volume(&mut s, &KEPT_VOLUME.to_string())?;
+    let volume_kept = settings_volume(&mut s, "")? == KEPT_VOLUME;
     let applied = format!("static {STATIC_ADDRESS}/24, gateway 10.0.2.2");
     if !s.lines.iter().any(|l| l.contains("Network: ") && l.contains(&applied)) {
         return Err(fail("Settings' static address was not applied".into(), s, "recovery-serial.log"));
@@ -1195,6 +1212,14 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
     if !kept || !s.lines.iter().any(|l| l.contains("Ethernet: LUID") && l.trim_end().ends_with(", static")) {
         return Err(fail(format!("after the reboot Settings' static address is not kept: `net` printed {after:?}"), s, "reboot-serial.log"));
     }
+    // The volume again (as long as each program has the stand-in for the
+    // kernel's audio devices, none finds what another set).
+    let volume = settings_volume(&mut s, "")?;
+    if volume_kept && volume != KEPT_VOLUME {
+        return Err(fail(format!("after the reboot the volume is {volume}, not {KEPT_VOLUME}"), s, "reboot-serial.log"));
+    }
+    let sound = if volume_kept { format!("the volume kept across the reboot ({KEPT_VOLUME})") } else { String::from("OPOS-WAITS: the volume kept across a reboot (pieces 5 and 6)") };
+    println!("    sound: {sound}");
     let (lines, _) = s.finish();
     write(&dir.join("reboot-serial.log"), lines.join("\n").as_bytes())?;
     println!("    registry: a flushed value survived the power cut, an unflushed one the reboot");
@@ -1202,7 +1227,7 @@ fn install_and_crash(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String
     let line = line.trim();
     println!("    OpOS: {}", line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1));
     report.push_str(&format!(
-        "install: {install_ms} ms to a blank NVMe disk; boot from it {boot_ms} ms; power cut after {synced} synced files: host replayed {} transaction(s), fsck clean; OpOS {}; registry kept across the power cut and a reboot; Settings' static address applied and kept across the reboot\n",
+        "install: {install_ms} ms to a blank NVMe disk; boot from it {boot_ms} ms; power cut after {synced} synced files: host replayed {} transaction(s), fsck clean; OpOS {}; registry kept across the power cut and a reboot; Settings' static address applied and kept across the reboot; {sound}\n",
         r.replayed,
         line.split_once("OPOS-VERIFY ").map_or(line, |x| x.1)
     ));

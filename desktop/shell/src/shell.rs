@@ -12,8 +12,9 @@
 //! * the dock: topmost, never activated, glass with rounded corners,
 //!   rising from the bottom edge when it first appears. It holds the
 //!   launcher's button, the pinned programs, the programs that run (each
-//!   with a dot under it; the active one's is a longer accent bar) and the
-//!   notifications' bell. A click starts a program that does not run,
+//!   with a dot under it; the active one's is a longer accent bar), the
+//!   speaker (its waves show the volume, the wheel over it turns it) and
+//!   the notifications' bell. A click starts a program that does not run,
 //!   activates or restores its window, or minimizes it if it is the
 //!   foreground window. It tells the compositor where each window's icon
 //!   is, so a window minimizes into its icon and is restored out of it
@@ -28,7 +29,16 @@
 //!   four seconds (or until clicked); a program raises one by sending
 //!   WM_COPYDATA to the shell (`opshell notify TITLE BODY` does);
 //! * the notifications panel: the toasts so far, newest first, opened by
-//!   the bell or Win+N.
+//!   the bell or Win+N;
+//! * the volume panel (`volume.rs`): the system's volume, the output and a
+//!   volume for each program that plays (`sound.rs`), opened by the
+//!   speaker or Ctrl+Win+V;
+//! * the on-screen level: topmost, never activated, above the dock for a
+//!   moment when a volume key turns the volume with the panel closed.
+//!
+//! The shell plays the system's sounds (`opos-sounds`): with a toast, for
+//! MessageBeep (the shell hook's `HSHELL_OPOS_SOUND`) and when the
+//! volume's slider is let go.
 //!
 //! The desktop's settings (the wallpaper, the accent colour, whether
 //! windows animate) are in the registry (`theme::SETTINGS_KEY`, which
@@ -59,7 +69,9 @@
 use crate::paint::{self, Painter};
 use crate::programs::{self, Program};
 use crate::say;
+use crate::sound::{self, Sound};
 use crate::sys::*;
+use crate::volume::{self, Ask, Panel, Part};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -67,6 +79,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use opos_gfx::{Image, Rect};
+use opos_sounds::Sound as Chime;
 use opos_winabi::snap;
 use opos_winabi::theme as t;
 use opos_winabi::user as ua;
@@ -119,10 +132,14 @@ const WM_TIMER: u32 = 0x0113;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// Hides the launcher or the panel (posted to it when it loses the
 /// foreground).
 const WM_APP_HIDE: u32 = 0x8001;
+/// The system's sound changed (`sound::watch`).
+const WM_APP_SOUND: u32 = 0x8002;
 
 const MA_NOACTIVATE: isize = 3;
 const TME_LEAVE: u32 = 2;
@@ -137,15 +154,30 @@ const VK_UP: usize = 0x26;
 const VK_DOWN: usize = 0x28;
 const VK_LWIN: u32 = 0x5B;
 const VK_N: u32 = 0x4E;
+const VK_V: u32 = 0x56;
+const VK_VOLUME_MUTE: u32 = 0xAD;
+const VK_VOLUME_DOWN: u32 = 0xAE;
+const VK_VOLUME_UP: u32 = 0xAF;
 
 /// Hot keys: Win and an arrow (snapping), the Win key alone (the
 /// launcher), Win+N (the panel), Ctrl+Alt+End (the shell ends: the
-/// desktop's way out, as signing out is Windows's).
+/// desktop's way out, as signing out is Windows's), Ctrl+Win+V (the volume
+/// panel, as on Windows) and the volume keys.
 const HK_SNAP: [(i32, u32); 4] = [(1, snap::VK_LEFT), (2, snap::VK_RIGHT), (3, snap::VK_UP), (4, snap::VK_DOWN)];
 const HK_LAUNCHER: i32 = 5;
 const HK_PANEL: i32 = 6;
 const HK_EXIT: i32 = 7;
+const HK_VOLUME: i32 = 8;
+const HK_MUTE: i32 = 9;
+const HK_DOWN: i32 = 10;
+const HK_UP: i32 = 11;
 const VK_END: u32 = 0x23;
+
+/// The timers of the volume's windows: the level goes away; the panel's
+/// peaks are read again this often while something plays.
+const TIMER_LEVEL: usize = 1;
+const TIMER_PEAKS: usize = 2;
+const PEAKS_MS: u32 = 50;
 
 /// WM_COPYDATA's dwData for a notification: the data is the title and
 /// the body, UTF-16, separated by a NUL.
@@ -188,6 +220,7 @@ enum Item {
     Program(usize),
     /// A window of no program the shell knows.
     Window(usize),
+    Speaker,
     Bell,
 }
 
@@ -245,6 +278,12 @@ struct Shell {
     clear_rect: Rect,
     look: Look,
     wallpaper: Image,
+    sound: Sound,
+    /// The volume panel's window and state, and the on-screen level's.
+    volume: usize,
+    volume_panel: Panel,
+    volume_tracking: bool,
+    level: usize,
 }
 
 /// The desktop's settings as the shell last read them.
@@ -328,6 +367,7 @@ static SHELL: Global = Global(UnsafeCell::new(None));
 static MAIN: AtomicUsize = AtomicUsize::new(0);
 static LAUNCHER: AtomicUsize = AtomicUsize::new(0);
 static PANEL: AtomicUsize = AtomicUsize::new(0);
+static VOLUME: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs `f` with the state, unless a handler further up the stack has it
 /// (None).
@@ -350,6 +390,32 @@ fn compose(hwnd: usize, flags: u32, radius: u32, transition: u32) {
     if let Err(s) = shell(ua::SH_SET_COMPOSE, hwnd, v as usize, 0) {
         say!("opshell: SH_SET_COMPOSE failed: {:#010x}", s as u32);
     }
+}
+
+/// The wheel's notches in WM_MOUSEWHEEL's wParam, up positive (at least
+/// one: a finer wheel's small turns count too).
+fn notches(wp: usize) -> i32 {
+    let delta = i32::from((wp >> 16) as i16);
+    if delta.abs() < 120 { delta.signum() } else { delta / 120 }
+}
+
+/// The sound MessageBeep's argument names (its MB_ICON* bits).
+fn beep(kind: u32) -> Chime {
+    match kind & 0xF0 {
+        0x10 => Chime::Hand,
+        0x20 => Chime::Question,
+        0x30 => Chime::Exclamation,
+        0x40 => Chime::Asterisk,
+        _ => Chime::Default,
+    }
+}
+
+/// Asks for WM_MOUSELEAVE once the cursor leaves `h`; whether it will
+/// come.
+fn track_leave(h: usize) -> bool {
+    let mut tme = TrackMouse { size: size_of::<TrackMouse>() as u32, flags: TME_LEAVE, hwnd: h, hover_time: 0 };
+    // SAFETY: a TRACKMOUSEEVENT.
+    unsafe { TrackMouseEvent(&mut tme) != 0 }
 }
 
 fn invalidate(h: usize) {
@@ -417,6 +483,10 @@ impl Shell {
 
     fn hook(&mut self, code: u64, h: usize) {
         match code {
+            ua::HSHELL_OPOS_SOUND => {
+                opos_sounds::play(&beep(h as u32));
+                return;
+            }
             ua::HSHELL_WINDOWCREATED => self.add_window(h),
             ua::HSHELL_WINDOWDESTROYED => self.windows.retain(|w| w.hwnd != h),
             // An owned window (a dialog, a message box) stands for its
@@ -455,6 +525,7 @@ impl Shell {
                 v.push(it);
             }
         }
+        v.push(Item::Speaker);
         v.push(Item::Bell);
         v
     }
@@ -468,8 +539,8 @@ impl Shell {
         for (k, &it) in items.iter().enumerate() {
             if k > 0 {
                 // A separator after the launcher's button and before the
-                // bell.
-                if items[k - 1] == Item::Launcher || it == Item::Bell {
+                // speaker.
+                if items[k - 1] == Item::Launcher || it == Item::Speaker {
                     seps.push(x + gap);
                     x += 2 * gap + 1;
                 } else {
@@ -526,6 +597,13 @@ impl Shell {
                     self.painter.rim(&mut img, rc, 10, p.button_rim);
                     paint::grid_glyph(&mut img, rc.x0 + 10, rc.y0 + 10, 20, p.button_glyph);
                 }
+                Item::Speaker => {
+                    self.painter.round(&mut img, rc, 10, p.button);
+                    self.painter.rim(&mut img, rc, 10, p.button_rim);
+                    let v = self.sound.mix.as_ref().map(|m| m.master);
+                    let (waves, muted) = v.map_or((0, true), |v| (opos_applib::volume::waves(v.percent), v.muted));
+                    opos_gfx::volume::speaker(&mut img, rc.x0 + 9, rc.y0 + 9, 22, waves, muted, p.button_glyph);
+                }
                 Item::Bell => {
                     self.painter.round(&mut img, rc, 10, p.button);
                     self.painter.rim(&mut img, rc, 10, p.button_rim);
@@ -561,9 +639,7 @@ impl Shell {
         match m {
             WM_MOUSEMOVE => {
                 if !self.tracking {
-                    let mut tme = TrackMouse { size: size_of::<TrackMouse>() as u32, flags: TME_LEAVE, hwnd: self.dock, hover_time: 0 };
-                    // SAFETY: a TRACKMOUSEEVENT.
-                    self.tracking = unsafe { TrackMouseEvent(&mut tme) } != 0;
+                    self.tracking = track_leave(self.dock);
                 }
                 let it = self.item_at(x, y);
                 if it != self.hover {
@@ -601,6 +677,7 @@ impl Shell {
     fn click(&mut self, it: Item) {
         match it {
             Item::Launcher => self.toggle_launcher(),
+            Item::Speaker => self.toggle_volume(),
             Item::Bell => self.toggle_panel(),
             Item::Program(i) => {
                 let ws = self.windows_of(it);
@@ -676,6 +753,7 @@ impl Shell {
 
     fn show_launcher(&mut self) {
         self.hide(self.panel);
+        self.hide(self.volume);
         // SAFETY: a plain call.
         let fg = unsafe { GetForegroundWindow() };
         self.before = if fg != 0 && !self.ours(fg) { fg } else { 0 };
@@ -840,6 +918,7 @@ impl Shell {
     /// A notification: a toast, and an entry in the panel.
     fn notify(&mut self, title: &str, body: &str) {
         say!("opshell: notification {title:?}: {body:?}");
+        opos_sounds::play(&Chime::Notification);
         self.notes.push((title.into(), body.into()));
         self.unread = true;
         while self.toasts.len() >= MAX_TOASTS {
@@ -923,6 +1002,7 @@ impl Shell {
             return;
         }
         self.hide_launcher(false);
+        self.hide(self.volume);
         self.unread = false;
         invalidate(self.dock);
         let r = self.panel_rect();
@@ -970,6 +1050,202 @@ impl Shell {
         img
     }
 
+    // ----------------------------------------------------- the volume ----
+
+    fn toggle_volume(&mut self) {
+        if self.visible(self.volume) {
+            self.hide(self.volume);
+            return;
+        }
+        self.hide_launcher(false);
+        self.hide(self.panel);
+        self.hide(self.level);
+        self.volume_panel.reset();
+        self.sound.refresh();
+        self.place_volume();
+        // SAFETY: plain calls.
+        unsafe {
+            SetWindowPos(self.volume, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            SetForegroundWindow(self.volume);
+            SetTimer(self.volume, TIMER_PEAKS, PEAKS_MS, 0);
+        }
+    }
+
+    /// Lays the volume panel out above the dock's speaker, on the screen,
+    /// and draws it again.
+    fn place_volume(&mut self) {
+        let h = self.volume_panel.layout(self.sound.mix.as_ref());
+        let speaker = self.items.iter().find(|i| i.0 == Item::Speaker).map_or(self.dock_rect.width() / 2, |i| i.1.x0 + i.1.width() / 2);
+        let x = (self.dock_rect.x0 + speaker - volume::WIDTH / 2).clamp(12, (self.w - 12 - volume::WIDTH).max(12));
+        // SAFETY: a plain call.
+        unsafe { SetWindowPos(self.volume, 0, x, self.dock_rect.y0 - 12 - h, volume::WIDTH, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+        invalidate(self.volume);
+    }
+
+    /// The sound changed: the dock's speaker and the panel show it.
+    fn sound_changed(&mut self) {
+        invalidate(self.dock);
+        if self.visible(self.volume) {
+            self.place_volume();
+        }
+    }
+
+    /// Does what a part of the volume panel asks for.
+    fn ask(&mut self, ask: Option<Ask>) {
+        match ask {
+            None => return,
+            Some(Ask::Redraw) => {}
+            Some(Ask::Master(v)) => self.sound.set_master(v),
+            Some(Ask::Program(i, v)) => self.sound.set_playing(i, v),
+            Some(Ask::Output(id)) => self.sound.set_output(id),
+            Some(Ask::Settings) => {
+                self.hide(self.volume);
+                if let Some(pid) = spawn("settings.exe sound") {
+                    self.launched.push((pid, "Settings".into()));
+                }
+                return;
+            }
+        }
+        self.sound_changed();
+    }
+
+    /// A message for the volume panel's window.
+    fn volume_message(&mut self, m: u32, wp: usize, lp: isize) -> bool {
+        let (x, y) = lparam_point(lp);
+        let mix = self.sound.mix.as_ref();
+        let ask = match m {
+            WM_MOUSEMOVE => {
+                if !self.volume_tracking {
+                    self.volume_tracking = track_leave(self.volume);
+                }
+                self.volume_panel.pointed(mix, x, y)
+            }
+            WM_MOUSELEAVE => {
+                self.volume_tracking = false;
+                self.volume_panel.left()
+            }
+            WM_LBUTTONDOWN => {
+                // SAFETY: a plain call: the slider follows the cursor
+                // outside the panel too.
+                unsafe { SetCapture(self.volume) };
+                self.volume_panel.pressed(mix, x, y)
+            }
+            WM_LBUTTONUP => {
+                let (ask, slider) = self.volume_panel.released(mix, x, y);
+                // SAFETY: a plain call.
+                unsafe { ReleaseCapture() };
+                match slider {
+                    Some(Part::Master) => {
+                        self.say_volume();
+                        // How loud that is, as on Windows.
+                        opos_sounds::play(&Chime::Default);
+                    }
+                    Some(Part::Program(i)) => self.say_program(i),
+                    _ => {}
+                }
+                ask
+            }
+            WM_CAPTURECHANGED => {
+                self.volume_panel.cancelled();
+                None
+            }
+            WM_MOUSEWHEEL => {
+                // The wheel comes with a point on the screen.
+                let mut p = [x, y];
+                // SAFETY: a POINT.
+                unsafe { ScreenToClient(self.volume, p.as_mut_ptr()) };
+                self.volume_panel.wheeled(mix, p[0], p[1], notches(wp))
+            }
+            WM_KEYDOWN if wp == VK_ESCAPE => {
+                self.hide(self.volume);
+                None
+            }
+            WM_KEYDOWN => {
+                // SAFETY: a plain call (VK_SHIFT).
+                let shift = unsafe { GetKeyState(0x10) } < 0;
+                self.volume_panel.key(mix, wp, shift)
+            }
+            WM_TIMER => {
+                if !self.visible(self.volume) {
+                    // SAFETY: a plain call.
+                    unsafe { KillTimer(self.volume, TIMER_PEAKS) };
+                } else if mix.is_some_and(|m| !m.playing.is_empty()) && self.sound.refresh() {
+                    self.sound_changed();
+                }
+                None
+            }
+            _ => return false,
+        };
+        self.ask(ask);
+        // A slider under the cursor says so when it is let go.
+        match ask {
+            Some(Ask::Master(_)) if m != WM_MOUSEMOVE && m != WM_LBUTTONDOWN => self.say_volume(),
+            Some(Ask::Program(i, _)) if m != WM_MOUSEMOVE && m != WM_LBUTTONDOWN => self.say_program(i),
+            _ => {}
+        }
+        true
+    }
+
+    /// A volume key: the volume turns, and the level shows where it is
+    /// unless the panel does.
+    fn volume_key(&mut self, id: i32) {
+        let Some(v) = self.sound.mix.as_ref().map(|m| m.master) else { return };
+        self.sound.set_master(if id == HK_MUTE { v.toggled() } else { v.stepped(id == HK_UP) });
+        self.say_volume();
+        self.sound_changed();
+        if self.visible(self.volume) {
+            return;
+        }
+        let (w, h) = volume::LEVEL;
+        let v = self.sound.mix.as_ref().map_or(v, |m| m.master);
+        let title = alloc::format!("Level {}{}", v.percent, if v.muted { " muted" } else { "" });
+        let above = if self.visible(self.launcher) { self.dock_rect.y0 - 12 - L_HEIGHT } else { self.dock_rect.y0 };
+        // SAFETY: plain calls.
+        unsafe {
+            SetWindowTextW(self.level, wide(&title).as_ptr());
+            SetWindowPos(self.level, HWND_TOPMOST, (self.w - w) / 2, above - 12 - h, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetTimer(self.level, TIMER_LEVEL, volume::LEVEL_MS, 0);
+        }
+        invalidate(self.level);
+    }
+
+    /// The wheel over the dock's speaker: a volume key for each notch, on
+    /// screen as theirs.
+    fn wheel_speaker(&mut self, notches: i32) {
+        for _ in 0..notches.abs().min(50) {
+            self.volume_key(if notches > 0 { HK_UP } else { HK_DOWN });
+        }
+    }
+
+    fn say_volume(&self) {
+        if let Some(m) = &self.sound.mix {
+            say!("opshell: volume {}{}", m.master.percent, if m.master.muted { " muted" } else { "" });
+        }
+    }
+
+    fn say_program(&self, i: usize) {
+        if let Some(p) = self.sound.mix.as_ref().and_then(|m| m.playing.get(i)) {
+            say!("opshell: volume of {} {}{}", p.program, p.volume.percent, if p.volume.muted { " muted" } else { "" });
+        }
+    }
+
+    fn draw_volume(&mut self) -> Image {
+        let programs = &self.programs;
+        let names = |file: &str| {
+            // The shell itself plays only the system's sounds.
+            if file.eq_ignore_ascii_case("opshell.exe") {
+                return Some(String::from("System sounds"));
+            }
+            programs.iter().find(|p| p.runs(file)).map(|p| p.name.clone())
+        };
+        self.volume_panel.draw(&mut self.painter, self.look.colors(), self.look.accent(), self.sound.mix.as_ref(), &names)
+    }
+
+    fn draw_level(&mut self) -> Option<Image> {
+        let v = self.sound.mix.as_ref()?.master;
+        Some(volume::draw_level(&mut self.painter, self.look.colors(), self.look.accent(), v))
+    }
+
     // ------------------------------------------------------ messages ----
 
     fn paint(&mut self, h: usize) {
@@ -985,6 +1261,10 @@ impl Shell {
                 Some(self.draw_launcher())
             } else if h == self.panel {
                 Some(self.draw_panel())
+            } else if h == self.volume {
+                Some(self.draw_volume())
+            } else if h == self.level {
+                self.draw_level()
             } else {
                 self.draw_toast(h)
             };
@@ -1010,7 +1290,7 @@ impl Shell {
             invalidate(self.main);
         }
         if look.ds != self.look.ds {
-            for h in [self.dock, self.launcher, self.panel].into_iter().chain(self.toasts.iter().map(|t| t.hwnd)) {
+            for h in [self.dock, self.launcher, self.panel, self.volume, self.level].into_iter().chain(self.toasts.iter().map(|t| t.hwnd)) {
                 invalidate(h);
             }
         }
@@ -1031,6 +1311,8 @@ impl Shell {
         match id {
             HK_LAUNCHER => self.toggle_launcher(),
             HK_PANEL => self.toggle_panel(),
+            HK_VOLUME => self.toggle_volume(),
+            HK_MUTE | HK_DOWN | HK_UP => self.volume_key(id),
             // SAFETY: a plain call.
             HK_EXIT => unsafe { PostQuitMessage(0) },
             _ => {}
@@ -1064,6 +1346,27 @@ impl Shell {
         }
         match m {
             WM_PAINT => self.paint(h),
+            WM_APP_SOUND if h == self.main => {
+                sound::seen();
+                if self.sound.refresh() {
+                    self.sound_changed();
+                }
+            }
+            WM_MOUSEWHEEL if h == self.dock => {
+                if self.hover == Some(Item::Speaker) {
+                    self.wheel_speaker(notches(wp));
+                }
+            }
+            _ if h == self.volume && m != WM_APP_HIDE => {
+                if !self.volume_message(m, wp, lp) {
+                    return None;
+                }
+            }
+            WM_TIMER | WM_LBUTTONUP if h == self.level => {
+                // SAFETY: a plain call.
+                unsafe { KillTimer(h, TIMER_LEVEL) };
+                self.hide(h);
+            }
             ua_hotkey if ua_hotkey == ua::WM_HOTKEY && h == self.main => self.hot_key(wp as i32),
             WM_COPYDATA if h == self.main => return Some(self.copy_data(lp)),
             WM_SETTINGCHANGE if h == self.main => self.settings_changed(),
@@ -1120,11 +1423,11 @@ impl Shell {
 
 unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isize {
     let main = MAIN.load(Relaxed);
-    let (launcher, panel) = (LAUNCHER.load(Relaxed), PANEL.load(Relaxed));
+    // The windows that take the foreground: the launcher and the panels.
+    let takes = [&LAUNCHER, &PANEL, &VOLUME].iter().any(|w| w.load(Relaxed) == h);
     match m {
         WM_ERASEBKGND => return 1,
-        // Only the launcher and the panel take the foreground.
-        WM_MOUSEACTIVATE if h != launcher && h != panel => return MA_NOACTIVATE,
+        WM_MOUSEACTIVATE if !takes => return MA_NOACTIVATE,
         WM_WINDOWPOSCHANGING if h == main && main != 0 => {
             // The wallpaper stays at the bottom.
             // SAFETY: the WINDOWPOS of WM_WINDOWPOSCHANGING.
@@ -1133,7 +1436,7 @@ unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isi
                 p.after = HWND_BOTTOM;
             }
         }
-        WM_ACTIVATE if (h == launcher || h == panel) && wp & 0xFFFF == 0 => {
+        WM_ACTIVATE if takes && wp & 0xFFFF == 0 => {
             // Losing the foreground: hidden, once the handler that took
             // it away (maybe the shell's own) is done.
             // SAFETY: a plain call.
@@ -1183,7 +1486,9 @@ pub fn run() -> u32 {
     let dock = create(PANEL_CLASS, "Dock", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
     let launcher = create(PANEL_CLASS, "Launcher", WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
     let panel = create(PANEL_CLASS, "Notifications", WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
-    if main == 0 || dock == 0 || launcher == 0 || panel == 0 {
+    let volume = create(PANEL_CLASS, "Volume", WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+    let level = create(PANEL_CLASS, "Level", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
+    if [main, dock, launcher, panel, volume, level].contains(&0) {
         say!("opshell: cannot create its windows");
         return 1;
     }
@@ -1191,7 +1496,10 @@ pub fn run() -> u32 {
     compose(dock, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::DOCK_RADIUS, ua::TRANSITION_RISE);
     compose(launcher, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_POP);
     compose(panel, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_SLIDE);
+    compose(volume, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_POP);
+    compose(level, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_POP);
     MAIN.store(main, Relaxed);
+    VOLUME.store(volume, Relaxed);
     LAUNCHER.store(launcher, Relaxed);
     PANEL.store(panel, Relaxed);
     // The work area: the screen less the dock's room.
@@ -1239,6 +1547,11 @@ pub fn run() -> u32 {
         clear_rect: Rect::EMPTY,
         look,
         wallpaper,
+        sound: Sound::new(),
+        volume,
+        volume_panel: Panel::default(),
+        volume_tracking: false,
+        level,
     };
     let n = s.programs.len();
     // SAFETY: one thread; nothing has the state yet.
@@ -1258,11 +1571,18 @@ pub fn run() -> u32 {
         }
         if RegisterHotKey(main, HK_LAUNCHER, 0, VK_LWIN) == 0
             || RegisterHotKey(main, HK_PANEL, ua::MOD_WIN, VK_N) == 0
+            || RegisterHotKey(main, HK_VOLUME, ua::MOD_CONTROL | ua::MOD_WIN, VK_V) == 0
             || RegisterHotKey(main, HK_EXIT, ua::MOD_CONTROL | ua::MOD_ALT, VK_END) == 0
         {
             say!("opshell: cannot register its hot keys");
         }
+        for (id, vk) in [(HK_MUTE, VK_VOLUME_MUTE), (HK_DOWN, VK_VOLUME_DOWN), (HK_UP, VK_VOLUME_UP)] {
+            if RegisterHotKey(main, id, 0, vk) == 0 {
+                say!("opshell: cannot register the volume key {vk:#x}");
+            }
+        }
     }
+    sound::watch(main, WM_APP_SOUND);
     say!("opshell: ready: {n} programs, {w}x{h}, wallpaper drawn in {wallpaper_us} us");
     let mut msg = Msg::default();
     // SAFETY: a MSG.
@@ -1279,7 +1599,7 @@ pub fn run() -> u32 {
         DeregisterShellHookWindow(main);
         set_work_area([0, 0, w, h]);
         let toasts: Vec<usize> = with(|s| s.toasts.iter().map(|t| t.hwnd).collect()).unwrap_or_default();
-        for h in toasts.into_iter().chain([panel, launcher, dock, main]) {
+        for h in toasts.into_iter().chain([level, volume, panel, launcher, dock, main]) {
             DestroyWindow(h);
         }
     }

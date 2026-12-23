@@ -226,6 +226,29 @@ pub fn magnifier_glyph(img: &mut Image, x: i32, y: i32, size: u32, color: u32) {
     });
 }
 
+/// The mark of an output list: a chevron pointing down, or up when the
+/// list is open.
+pub fn chevron_glyph(img: &mut Image, x: i32, y: i32, size: u32, open: bool, color: u32) {
+    let s = f64::from(size);
+    shape(img, x, y, size, color, |px, py| {
+        let (u, v) = (px / s - 0.5, if open { 0.5 - py / s } else { py / s - 0.5 });
+        let off = v - (0.17 - u.abs());
+        u.abs() <= 0.36 && off.abs() <= 0.085
+    });
+}
+
+/// A check mark.
+pub fn check_glyph(img: &mut Image, x: i32, y: i32, size: u32, color: u32) {
+    let s = f64::from(size);
+    shape(img, x, y, size, color, |px, py| {
+        let (u, v) = (px / s, py / s);
+        // Two strokes that meet at (0.4, 0.78).
+        let short = (0.08..=0.4).contains(&u) && (v - (0.78 - (0.4 - u))).abs() <= 0.1;
+        let long = (0.4..=0.94).contains(&u) && (v - (0.78 - (u - 0.4))).abs() <= 0.1;
+        short || long
+    });
+}
+
 /// A square root (Newton's method: no libm in no_std).
 fn libm_sqrt(x: f64) -> f64 {
     if x <= 0.0 {

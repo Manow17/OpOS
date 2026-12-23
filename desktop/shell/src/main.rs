@@ -1,6 +1,6 @@
 //! opshell.exe: the desktop shell (`shell.rs`): the wallpaper, the dock,
-//! the launcher, toasts and the notifications panel, and the hot keys
-//! that snap windows.
+//! the launcher, toasts and the notifications panel, the volume panel and
+//! its keys, and the hot keys that snap windows.
 //!
 //! * `opshell`: runs the shell (the compositor's `opcomp desktop` starts
 //!   it, as do the GUI tests' shell scenes);
@@ -21,7 +21,9 @@ extern crate alloc;
 mod paint;
 mod programs;
 mod shell;
+mod sound;
 mod sys;
+mod volume;
 
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -46,6 +46,19 @@ pub struct Program {
     pub class: Option<String>,
 }
 
+impl Program {
+    /// Whether the command starts the program file `file` (a name without
+    /// a path).
+    pub fn runs(&self, file: &str) -> bool {
+        let command = self.command.trim();
+        let path = match command.strip_prefix('"') {
+            Some(q) => q.split('"').next(),
+            None => command.split(' ').next(),
+        };
+        path.and_then(|p| p.rsplit(['\\', '/']).next()).is_some_and(|name| name.eq_ignore_ascii_case(file))
+    }
+}
+
 /// The programs, built-in ones first, then the registry's in its order
 /// (subkeys are enumerated sorted by name).
 pub fn load() -> Vec<Program> {

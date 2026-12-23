@@ -13,6 +13,8 @@ test = false
 bench = false
 
 [dependencies]
+opos-applib = { path = "../applib" }
+opos-audioclient = { path = "../../audio/client" }
 opos-gfx = { path = "../gfx" }
 opos-sounds = { path = "../sounds" }
 opos-winabi = { path = "../../win/abi" }

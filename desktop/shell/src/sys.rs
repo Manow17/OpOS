@@ -119,6 +119,10 @@ unsafe extern "system" {
     pub fn GetWindow(h: usize, cmd: u32) -> usize;
     pub fn LoadCursorW(instance: usize, name: usize) -> usize;
     pub fn SetWindowTextW(h: usize, text: *const u16) -> i32;
+    pub fn SetCapture(h: usize) -> usize;
+    pub fn ReleaseCapture() -> i32;
+    pub fn ScreenToClient(h: usize, point: *mut i32) -> i32;
+    pub fn GetKeyState(vk: i32) -> i16;
 }
 
 #[link(name = "gdi32", kind = "raw-dylib")]

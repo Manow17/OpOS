@@ -464,6 +464,8 @@ dependencies = [
 name = "opos-settings"
 version = "0.1.0"
 dependencies = [
+ "opos-applib",
+ "opos-audioclient",
  "opos-dllmem",
  "opos-dllrt",
  "opos-gfx",
@@ -476,6 +478,8 @@ dependencies = [
 name = "opos-shell"
 version = "0.1.0"
 dependencies = [
+ "opos-applib",
+ "opos-audioclient",
  "opos-dllmem",
  "opos-dllrt",
  "opos-font",

@@ -314,6 +314,11 @@ pub fn run_tests(programs: &str) -> u32 {
         // The App Store (the repositories' base URL).
         failures += crate::storescene::store_scene(&mut d, store);
     }
+    if !apps.is_empty() {
+        // The volume, last: a player beside tmtest.
+        let folder = apps.rsplit_once('\\').map_or("", |x| x.0);
+        failures += crate::soundscene::sound_scene(&mut d, folder);
+    }
     say!("OPOS-GUI-DONE failures={failures}");
     failures
 }
