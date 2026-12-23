@@ -109,6 +109,24 @@ impl Segment {
         }
     }
 
+    /// A segment whose `pages` pages of memory are all there from the
+    /// start, below physical address `limit`: a device plays them. Their
+    /// frames, in order, stay the same until the segment is dropped.
+    pub fn resident(pages: u64, limit: u64) -> Result<(Arc<Segment>, Vec<u64>), NtStatus> {
+        let segment = Self::memory(pages, false)?;
+        let mut frames = Vec::new();
+        frames.try_reserve_exact(pages as usize).map_err(|_| INSUFFICIENT_RESOURCES)?;
+        for _ in 0..pages {
+            let Some(f) = pmm::alloc_user_frame_below(limit) else {
+                frames.into_iter().for_each(pmm::put_frame);
+                return Err(NO_MEMORY);
+            };
+            frames.push(f);
+        }
+        segment.state.lock().frames.copy_from_slice(&frames);
+        Ok((segment, frames))
+    }
+
     pub fn pages(&self) -> u64 {
         self.state.lock().frames.len() as u64
     }
@@ -338,6 +356,13 @@ impl DataSection {
     pub fn memory(size: u64, prot: u32, reserve: bool) -> Result<Arc<DataSection>, NtStatus> {
         let segment = Segment::memory(size.div_ceil(PAGE_SIZE), reserve)?;
         Ok(Arc::new(DataSection { segment, size, prot, _file: None }))
+    }
+
+    /// A read-write section of `size` bytes of memory that a device reads
+    /// too, and its frames (see [`Segment::resident`]).
+    pub fn resident(size: u64, limit: u64) -> Result<(Arc<DataSection>, Vec<u64>), NtStatus> {
+        let (segment, frames) = Segment::resident(size.div_ceil(PAGE_SIZE), limit)?;
+        Ok((Arc::new(DataSection { segment, size, prot: prot::READWRITE, _file: None }), frames))
     }
 
     /// A section of the first `size` bytes of `file` (the file already

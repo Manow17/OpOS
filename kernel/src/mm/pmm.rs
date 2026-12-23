@@ -291,6 +291,23 @@ pub fn alloc_user_frame() -> Option<u64> {
     Some(f)
 }
 
+/// Like [`alloc_user_frame`], with the frame below physical address
+/// `limit` (memory that a program and a device share).
+pub fn alloc_user_frame_below(limit: u64) -> Option<u64> {
+    if limit == u64::MAX {
+        return alloc_user_frame();
+    }
+    if !user_headroom(1) {
+        return None;
+    }
+    let f = alloc_contiguous_below(1, 1, limit)?;
+    // SAFETY: the frame is RAM in the direct map and now owned by the caller.
+    unsafe { core::ptr::write_bytes(phys_to_virt(f) as *mut u8, 0, PAGE_SIZE as usize) };
+    refs(f).store(1, Ordering::Release);
+    USER_FRAMES.fetch_add(1, Ordering::Relaxed);
+    Some(f)
+}
+
 /// Adds a reference to a user frame (one that has at least one already).
 /// Returns false, changing nothing, if the counter is saturated. (Each
 /// reference is a page-table entry, so that takes 32 GiB of page tables.)
