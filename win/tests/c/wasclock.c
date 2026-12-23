@@ -1,7 +1,8 @@
 /* IAudioClock, IAudioClock2 and IAudioClockAdjustment: the frequency of
    several formats, positions before Start, while it runs, at the end of
    what was written, after Stop, Start and Reset, their times, wrong
-   pointers, and the sample rates an adjustable stream takes. Compared with
+   pointers, the sample rates an adjustable stream takes, and how fast the
+   clock of one goes that plays at half its rate. Compared with
    Windows on silent streams. Positions while running are compared with the
    times given with them and with what was written, not printed. */
 // libs: ole32
@@ -77,6 +78,47 @@ static void fill(UINT32 n)
     HRESULT h = IAudioRenderClient_GetBuffer(r, n, &p);
     HRESULT g = IAudioRenderClient_ReleaseBuffer(r, n, AUDCLNT_BUFFERFLAGS_SILENT);
     printf("  %u frames written: %s, %s\n", n, hr(h), hr(g));
+}
+
+/* Half a second of samples at half their rate: a second. */
+static void half_rate(void)
+{
+    WAVEFORMATEX w = was_format(1, 2, 48000, 16);
+    IAudioClockAdjustment *a = NULL;
+    c = was_client();
+    per_frame = w.nBlockAlign;
+    SHOW(was_init(c, AUDCLNT_STREAMFLAGS_RATEADJUST | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 10000000, 0, &w));
+    SHOW(IAudioClient_GetService(c, &ID_IAudioClockAdjustment, (void **)&a));
+    SHOW(IAudioClient_GetService(c, &ID_IAudioClock, (void **)&k));
+    SHOW(IAudioClient_GetService(c, &ID_IAudioRenderClient, (void **)&r));
+    SHOW(IAudioClockAdjustment_SetSampleRate(a, 24000));
+    fill(24000);
+    printf("  position %llu, padding %u\n", frames(), padding());
+    SHOW(IAudioClient_Start(c));
+    ULONGLONG t0 = GetTickCount64();
+    UINT64 p = 0, t = 0, first = 0, first_t = 0;
+    int back = 0;
+    while (p < 14400 && GetTickCount64() - t0 < 10000) {
+        UINT64 last = p;
+        Sleep(5);
+        IAudioClock_GetPosition(k, &p, &t);
+        p /= per_frame;
+        back |= p < last;
+        if (first == 0 && p >= 2400) {
+            first = p;
+            first_t = t;
+        }
+    }
+    UINT64 ms = (t - first_t) / 10000;
+    printf("  went back: %d, 24 kHz, within a fifth: %d\n", back, ms != 0 && (p - first) / ms >= 19 && (p - first) / ms <= 28);
+    while ((p = frames()) < 24000 && GetTickCount64() - t0 < 10000)
+        Sleep(5);
+    printf("  at the end %llu, padding %u\n", p, padding());
+    SHOW(IAudioClient_Stop(c));
+    IAudioRenderClient_Release(r);
+    IAudioClock_Release(k);
+    IAudioClockAdjustment_Release(a);
+    IAudioClient_Release(c);
 }
 
 int main(void)
@@ -217,5 +259,7 @@ int main(void)
         IAudioClock_Release(k);
         IAudioClient_Release(c);
     }
+    printf("-- half the rate\n");
+    half_rate();
     return 0;
 }
