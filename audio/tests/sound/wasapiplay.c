@@ -67,8 +67,8 @@ static void need_a_card(void)
     MUST("GetValue", IPropertyStore_GetValue(store, &interface_name, &v));
     printf("wasapiplay: on \"%ls\"\n", v.vt == VT_LPWSTR ? v.pwszVal : L"?");
     if (v.vt == VT_LPWSTR && wcsstr(v.pwszVal, L"No sound card") != NULL) {
-        printf("OPOS-WAITS: the kernel's audio, its driver and the mixer (pieces 4 to 6)\n");
-        ExitProcess(0);
+        printf("wasapiplay: there is no sound card\n");
+        ExitProcess(1);
     }
     CoTaskMemFree(v.pwszVal);
     IPropertyStore_Release(store);

@@ -4,7 +4,7 @@
 //! reboot is part of the install step, `settings /volume`.)
 //! Piece 19 owns this file.
 
-use super::{Do, Log, Opos, Recording, Scenario, waits};
+use super::{Do, Log, Opos, Recording, Scenario};
 
 /// These five start volplay.exe from the launcher.
 const LAUNCHER: Do = Do::Inject("key:meta_l");
@@ -101,7 +101,7 @@ pub fn scenarios() -> Vec<Scenario> {
 
 fn volumes(r: &Recording, log: &Log) -> Result<Vec<String>, String> {
     if r.is_silent() {
-        return Err(waits("a sound card's driver and the mixer (pieces 4 to 6)"));
+        return Err("nothing was heard at all".into());
     }
     if !log.lines.iter().any(|l| l.contains("opshell: volume of volplay") && l.trim_end().ends_with(" 60")) {
         return Err("the program's slider did not get to 60".into());
@@ -195,8 +195,8 @@ mod tests {
     }
 
     #[test]
-    fn silence_waits_for_the_driver() {
-        assert!(volumes(&tone(&[(0.0, 1.0)]), &log()).unwrap_err().starts_with(&waits("")));
+    fn silence_is_a_failure() {
+        assert_eq!(volumes(&tone(&[(0.0, 1.0)]), &log()).unwrap_err(), "nothing was heard at all");
     }
 
     #[test]

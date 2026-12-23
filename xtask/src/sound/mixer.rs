@@ -54,10 +54,7 @@ fn played(name: &'static str, steps: &'static [Do], check: Check) -> Scenario {
 /// Players and mixers were killed while the card ran. The test's mixer
 /// checks the frames it takes and gives the card silence: only how long the
 /// card ran can be seen here, and the test's sounds alone take six seconds.
-fn card(r: &Recording, log: &Log) -> Checked {
-    if log.lines.iter().any(|l| l.contains("OPOS-WAITS")) {
-        return Err("the kernel's test found no card".into());
-    }
+fn card(r: &Recording, _: &Log) -> Checked {
     if r.frames() < 6 * RATE {
         return Err(format!("the card ran for {} frames only", r.frames()));
     }

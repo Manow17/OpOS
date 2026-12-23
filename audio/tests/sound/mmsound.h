@@ -1,6 +1,6 @@
 /* What the programs that play through winmm share: the seeded samples the
-   harness makes again on its side, and the question whether this OpOS can
-   be heard at all. */
+   harness makes again on its side, and the question whether there is a
+   sound card to hear them on. */
 #include <windows.h>
 #include <mmsystem.h>
 #include <stdio.h>
@@ -32,9 +32,9 @@ struct outputs {
     struct { ULONG id, kind, rest[6]; WCHAR name[64]; } output[8];
 };
 
-/* Tells the harness that nothing can be heard yet and ends the program,
-   when the kernel has no audio devices or only the null card. */
-static void wait_for_sound(void)
+/* Ends the program with an error when nothing could be heard: the kernel
+   has no audio devices, or only the null card. */
+static void need_a_card(void)
 {
     static const WCHAR path[] = L"\\Device\\Audio\\Control";
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -48,8 +48,8 @@ static void wait_for_sound(void)
     ULONG i;
     LONG status = create(&h, 0xC0100000u, &object, block, NULL, 0, 3, 1, 0, NULL, 0);
     if (status < 0) {
-        printf("OPOS-WAITS: the kernel's audio devices (NtCreateFile gives 0x%08lX)\n", (unsigned long)status);
-        exit(0);
+        printf("the kernel has no audio devices: NtCreateFile gives 0x%08lX\n", (unsigned long)status);
+        exit(1);
     }
     status = control(h, NULL, NULL, NULL, block, AUDIO_OUTPUTS, NULL, 0, &found, sizeof found);
     CloseHandle(h);
@@ -60,8 +60,8 @@ static void wait_for_sound(void)
     for (i = 0; i < found.count && i < 8; i++)
         if (found.output[i].kind != 0)
             return;
-    printf("OPOS-WAITS: a sound card's driver (only the null card is there)\n");
-    exit(0);
+    printf("there is no sound card, only the null card\n");
+    exit(1);
 }
 
 /* Ends the program with an error the harness shows. */

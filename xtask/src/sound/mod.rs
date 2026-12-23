@@ -28,9 +28,6 @@
 //!   toolchain found and put on a disk; `{name}` in a command is its path.
 //!   They run in OpOS only, so they may play what they like.
 //! * What the guest asks for with `OPOS-INJECT` lines is injected.
-//! * A check that needs a piece not merged yet *waits*: the guest prints
-//!   `OPOS-WAITS: what`, or the check fails with [`waits`]. The step lists
-//!   those and does not fail.
 //! * A check that sees the host at fault fails with [`host_stall`]: the
 //!   scenario is played again, three times at most ([`three_times`]).
 //!
@@ -184,14 +181,7 @@ impl Log {
     }
 }
 
-const WAITS: &str = "OPOS-WAITS: ";
 const HOST_STALL: &str = "OPOS-HOST-STALL: ";
-
-/// The error of a check that needs something not merged yet.
-#[allow(dead_code)] // Until a piece's check waits.
-pub fn waits(what: &str) -> String {
-    format!("{WAITS}{what}")
-}
 
 /// The error of a check that blames the host: it stalled and QEMU's sound
 /// card, which runs on the machine's clock, left a gap.
@@ -245,8 +235,8 @@ type Program = (String, Vec<u8>);
 enum Outcome {
     /// Its lines for the report.
     Passed(Vec<String>),
-    /// What it waits for.
-    Waiting(String),
+    /// The PC has no C compiler for its programs.
+    NotRun,
     Failed(String),
 }
 
@@ -254,10 +244,7 @@ impl From<Result<Vec<String>, String>> for Outcome {
     fn from(r: Result<Vec<String>, String>) -> Outcome {
         match r {
             Ok(lines) => Outcome::Passed(lines),
-            Err(e) => match e.split_once(WAITS) {
-                Some((_, what)) => Outcome::Waiting(what.trim().to_string()),
-                None => Outcome::Failed(e),
-            },
+            Err(e) => Outcome::Failed(e),
         }
     }
 }
@@ -297,36 +284,40 @@ pub fn step(suite: &Suite, q: &Qemu, iso: &Path, dir: &Path, one_by_one: bool) -
 
     let outcomes = par::map(&scenarios, machines, |(name, s)| {
         let t0 = Instant::now();
-        let outcome = Outcome::from(three_times(|n| {
-            if n > 1 {
-                println!("    {name}: the host stalled, attempt {n}");
-            }
-            play(q, iso, &dir, name, s, &programs)
-        }));
+        let outcome = if s.programs.iter().any(|p| !programs.contains_key(p)) {
+            Outcome::NotRun
+        } else {
+            Outcome::from(three_times(|n| {
+                if n > 1 {
+                    println!("    {name}: the host stalled, attempt {n}");
+                }
+                play(q, iso, &dir, name, s, &programs)
+            }))
+        };
         let how = match &outcome {
             Outcome::Passed(_) => "passed".to_string(),
-            Outcome::Waiting(what) => format!("waits for {what}"),
+            Outcome::NotRun => "not run: no C compiler on this PC".to_string(),
             Outcome::Failed(why) => format!("FAILED: {why}"),
         };
         println!("    {name}: {how} ({:.1} s)", t0.elapsed().as_secs_f64());
         outcome
     });
 
-    let (mut passed, mut lines, mut waiting, mut failed) = (0, String::new(), Vec::new(), Vec::new());
+    let (mut passed, mut lines, mut not_run, mut failed) = (0, String::new(), String::new(), Vec::new());
     for ((name, _), outcome) in scenarios.iter().zip(outcomes) {
         match outcome {
             Outcome::Passed(report) => {
                 passed += 1;
                 report.iter().for_each(|l| lines.push_str(&format!("  {name}: {l}\n")));
             }
-            Outcome::Waiting(what) => waiting.push(format!("  OPOS-WAITS {name}: {what}\n")),
+            Outcome::NotRun => not_run.push_str(&format!("  {name}: not run, as this PC has no C compiler (MSVC or MinGW)\n")),
             Outcome::Failed(why) => failed.push(format!("\n  {name}: {why}")),
         }
     }
     if !failed.is_empty() {
         return Err(format!("{} of {} {} scenarios failed (recordings and logs in {}):{}", failed.len(), scenarios.len(), suite.name, dir.display(), failed.concat()));
     }
-    Ok(format!("{}: {passed} scenarios passed, {} wait for other pieces\n{lines}{}", suite.name, waiting.len(), waiting.concat()))
+    Ok(format!("{}: {passed} of {} scenarios passed\n{lines}{not_run}", suite.name, scenarios.len()))
 }
 
 /// Builds the programs of `scenarios`, each once. Without a compiler on the
@@ -354,9 +345,6 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     let _ = fs::remove_file(&wav);
     let mut disks = Vec::new();
     let files: Vec<Program> = s.programs.iter().filter_map(|p| programs.get(p).cloned()).collect();
-    if files.len() < s.programs.len() {
-        return Err(waits("a C compiler on this PC (MSVC or MinGW)"));
-    }
     if !files.is_empty() {
         let path = dir.join(format!("{file}.img"));
         ctests::make_disk(&path, &files)?;
@@ -400,7 +388,7 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     let (lines, stderr) = session.finish();
     let log = Log { lines };
     crate::write(&dir.join(format!("{file}.log")), log.lines.join("\n").as_bytes())?;
-    ran.map_err(|e| if stderr.trim().is_empty() || e.contains(WAITS) { e } else { format!("{e}\nqemu stderr:\n{}", stderr.trim()) })?;
+    ran.map_err(|e| if stderr.trim().is_empty() { e } else { format!("{e}\nqemu stderr:\n{}", stderr.trim()) })?;
 
     if let Some(text) = s.expect.iter().find(|t| !log.has(t)) {
         return Err(format!("the serial log has no {text:?}"));
@@ -481,16 +469,13 @@ impl Guest<'_> {
     }
 
     /// The next line of the log, waited for until `end`. What it asks of
-    /// the harness is done here; a wait or a panic is an error.
+    /// the harness is done here; a panic is an error.
     fn next(&mut self, end: Instant) -> Result<Option<String>, String> {
         if self.seen == self.s.lines.len() && self.s.wait_for(|_| true, end.saturating_duration_since(Instant::now())).is_none() {
             return Ok(None);
         }
         let line = self.s.lines[self.seen].clone();
         self.seen += 1;
-        if let Some((_, what)) = line.split_once(WAITS) {
-            return Err(waits(what.trim()));
-        }
         if line.contains("KERNEL PANIC") {
             // The message and the backtrace follow.
             self.s.wait_for(|_| false, Duration::from_secs(3));
@@ -552,12 +537,6 @@ mod tests {
         assert_eq!(runs, 1);
         assert!(ends(&mut runs, [stall(), stall(), stall()]).unwrap_err().starts_with("the host stalled three times: a gap"));
         assert_eq!(runs, 3);
-    }
-
-    #[test]
-    fn a_wait_is_not_a_failure() {
-        assert!(matches!(Outcome::from(Err(waits("the mixer (piece 6)"))), Outcome::Waiting(w) if w == "the mixer (piece 6)"));
-        assert!(matches!(Outcome::from(Err("silence".into())), Outcome::Failed(_)));
     }
 
     #[test]

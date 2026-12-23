@@ -13,6 +13,7 @@
 use super::{TestResult, Tests};
 use crate::audio::{self, Handle, Program, abi};
 use crate::arch::cpu;
+use crate::fwcfg;
 use crate::mm::pmm;
 use crate::ntstatus as nt;
 use crate::percpu;
@@ -748,7 +749,8 @@ fn audio_handles_in_every_order() -> TestResult {
 
 fn audio_on_the_hda_card() -> TestResult {
     let Some(card) = audio::outputs().into_iter().find(|o| o.kind != abi::KIND_NULL) else {
-        kprintln!("OPOS-WAITS: a sound card (HD Audio driver)");
+        check!(!fwcfg::has_flag("opos.sound"), "the harness gave a sound card and there is none");
+        kprintln!("  (no sound card: nothing to test)");
         return Ok(());
     };
     play_on(card.id)?;

@@ -97,12 +97,6 @@ static void fail_error(const char *what)
     give_up();
 }
 
-static void waits_for(const char *what)
-{
-    printf("OPOS-WAITS: %s\n", what);
-    ExitProcess(0);
-}
-
 static Status open_device(WCHAR *path, HANDLE *h)
 {
     Name name;
@@ -552,11 +546,8 @@ static void hogs(void)
 {
     /* 15, the most an ordinary program can ask for. This thread and the
        player have it too, or they would not see the end. */
-    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)) {
-        if (GetLastError() == ERROR_CALL_NOT_IMPLEMENTED)
-            waits_for("the scheduler's priorities (piece 2)");
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL))
         fail_error("SetThreadPriority");
-    }
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int n = (int)si.dwNumberOfProcessors;
@@ -658,9 +649,6 @@ int main(int argc, char **argv)
         fail_error("ntdll's functions");
 
     Status s = open_device(L"\\Device\\Audio\\Stream", &probe);
-    /* No such name, no such path, no path at all, no such device. */
-    if (s == (Status)0xC0000034 || s == (Status)0xC000003A || s == (Status)0xC000003B || s == (Status)0xC000000E)
-        waits_for("the kernel's audio devices (piece 5)");
     if (s != 0)
         fail("opening a stream", s);
     CloseHandle(probe);
@@ -672,7 +660,7 @@ int main(int argc, char **argv)
     for (u32 i = 0; i < o.count && i < MAX_OUTPUTS; i++)
         heard += o.outputs[i].kind != KIND_NULL;
     if (!heard)
-        waits_for("the HD Audio driver (piece 4)");
+        fail("looking for a sound card: there is none", 0);
 
     if (argc == 3 && !strcmp(mode, "bad")) {
         bad(argv[2]);

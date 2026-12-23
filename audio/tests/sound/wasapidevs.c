@@ -111,8 +111,8 @@ int main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
     InitializeCriticalSection(&guard);
     if (!audio_open() || audio_ask(OUTPUTS, NULL, 0, &all, sizeof all) != 0) {
-        printf("OPOS-WAITS: the kernel's audio (piece 5)\n");
-        return 0;
+        printf("wasapidevs: the kernel has no audio devices\n");
+        return 1;
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(audio_ask(LEVELS, NULL, 0, levels, sizeof levels) == 0);
@@ -121,8 +121,8 @@ int main(void)
         if (all.outputs[i].id != first)
             second = all.outputs[i].id;
     if (second == DEFAULT) {
-        printf("OPOS-WAITS: a second output (pieces 4 and 5)\n");
-        return 0;
+        printf("wasapidevs: there is no second output\n");
+        return 1;
     }
     if (!was_open())
         return 1;
