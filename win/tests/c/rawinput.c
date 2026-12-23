@@ -659,6 +659,22 @@ static void sinks(void)
         printf("-- a click on a\n");
         in_front(a);
         quiet();
+        /* a asks for the foreground after a click on the other one. (Not
+           printed: Windows gives it to who made the click with SendInput,
+           OpOS to who got it.) In front or not, a is its thread's active
+           window then, and a click on it must bring it to the front. */
+        SetForegroundWindow(o);
+        in_front(o);
+        absolute(x, y);
+        click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0);
+        quiet();
+        SetForegroundWindow(a);
+        quiet();
+        absolute(200, 150);
+        click(MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0);
+        printf("-- SetForegroundWindow(a), then a click on it\n");
+        in_front(a);
+        quiet();
         b = mine;
         points = 1;
         PostMessageA(o, WM_CLOSE, 0, 0);

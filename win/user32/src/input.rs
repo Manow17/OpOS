@@ -973,7 +973,9 @@ pub unsafe fn take(c: &abi::MsgCall) -> Took {
         }
         if down {
             parent_notify(hwnd, msg, out.wparam >> 16, x, y);
-            if hwnd != focus::active() {
+            // (A thread whose SetForegroundWindow was refused has an active
+            // window that is not in front.)
+            if hwnd != focus::active() || focus::foreground() != hwnd {
                 let top = window::top_level(hwnd);
                 let r = send(hwnd, WM_MOUSEACTIVATE, top, makelong(hit as i32, msg as i32));
                 if (r == MA_ACTIVATE || r == MA_ACTIVATEANDEAT) && activatable(top) && (top != focus::active() || focus::foreground() != top) {
