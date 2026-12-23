@@ -23,11 +23,6 @@ impl<T> RacyCell<T> {
     }
 }
 
-/// A fair ticket spinlock.
-///
-/// Locking disables interrupts on the current CPU until the guard is dropped
-/// (and restores the previous state), so a lock may be shared with interrupt
-/// handlers without deadlocking.
 /// A value set once (or never) and then only read, without a lock: a
 /// thread's message queue, which `current` hands out on every message call.
 pub struct SetOnce<T> {
@@ -78,6 +73,11 @@ impl<T> Drop for SetOnce<T> {
     }
 }
 
+/// A fair ticket spinlock.
+///
+/// Locking disables interrupts on the current CPU until the guard is dropped
+/// (and restores the previous state), so a lock may be shared with interrupt
+/// handlers without deadlocking.
 pub struct SpinLock<T> {
     next: AtomicU32,
     serving: AtomicU32,

@@ -1,6 +1,7 @@
 //! The sound card's buffer as the mixing thread holds it: opened when the
 //! first stream runs, closed when nothing has played for a while.
 
+use core::cell::Cell;
 use opos_audioclient::nt::{self, Handle, Mapped};
 use opos_mixer::Device;
 use opos_winabi::audio::*;
@@ -18,6 +19,8 @@ pub struct Output {
     bits: u32,
     /// The output that was asked for; what plays may be the null card.
     pub asked: u32,
+    /// The mixer device's serial when `wait` last looked.
+    serial: Cell<u32>,
 }
 
 impl Output {
@@ -32,7 +35,7 @@ impl Output {
         let mut error = nt::status::NOT_FOUND;
         for o in named.chain(nobody) {
             match Output::on(&handle, o) {
-                Ok((buffer, bits)) => return Ok(Output { handle, buffer, bits, asked: id }),
+                Ok((buffer, bits)) => return Ok(Output { handle, buffer, bits, asked: id, serial: Cell::new(0) }),
                 Err(e) => error = e,
             }
         }
@@ -70,19 +73,18 @@ impl Output {
     /// Waits until more than `periods` have been played; an error if that
     /// does not happen.
     pub fn wait(&self, periods: u64) -> Result<OutputNow, i32> {
-        let mut serial = 0;
         let end = nt::now() + u64::from(SILENT_CARD) * 10_000;
         loop {
             // It also returns when the serial moves, which is the other
             // thread's business: then only its new value counts.
-            let now: OutputNow = nt::ask(&self.handle, WAIT, WaitOutput { periods, serial, timeout: SILENT_CARD }.as_bytes())?;
+            let now: OutputNow = nt::ask(&self.handle, WAIT, WaitOutput { periods, serial: self.serial.get(), timeout: SILENT_CARD }.as_bytes())?;
+            self.serial.set(now.serial);
             if now.periods > periods {
                 return Ok(now);
             }
             if now.time >= end {
                 return Err(nt::status::NO_SUCH_DEVICE);
             }
-            serial = now.serial;
         }
     }
 }
