@@ -14,6 +14,12 @@
 //!   link changes, and turns the interrupts back on when a ring is empty
 //!   ([`Device::rearm`] looks at the rings once more afterwards, so a frame
 //!   that came in between is not left waiting).
+//! * While a device has frames to send the thread also looks once a second
+//!   whether it still finishes any ([`Device::watch`], [`TxWatch`]). One
+//!   that stopped, or that asks for a reset, is marked dead: its link goes
+//!   down for the stack and it refuses frames ([`TxError::Dead`]). The
+//!   drivers do not reset a dead device: it stays out of use until the
+//!   next boot.
 //! * Received frames go to the interface's [`Sink`] (the protocol stack,
 //!   `crate::net`; a test while it runs); with none they are counted and
 //!   dropped. After draining the devices the thread runs the stack's
@@ -25,7 +31,7 @@
 //! buffer, a header the driver did not ask for are counted in
 //! [`Counters::rx_errors`] and dropped, never followed.
 
-use crate::sched::{self, WaitQueue};
+use crate::sched::{self, WaitQueue, WaitResult};
 use crate::sync::SpinLock;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -49,11 +55,170 @@ pub const BUDGET: usize = 64;
 /// The interface index of the loopback interface, as on Windows (piece 2).
 pub const LOOPBACK_INDEX: u32 = 1;
 
+/// Microseconds between two looks at whether a device still sends.
+pub const TX_LOOK_US: u64 = 1_000_000;
+/// Looks in a row that find frames waiting and none finished after which
+/// the device is taken for dead. Generous: nothing brings it back, and a
+/// healthy one may be held up for a while by whatever is behind it.
+pub const TX_LOOKS: u32 = 30;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Link {
     pub up: bool,
     /// Megabits a second; 0 when the device does not say.
     pub mbps: u32,
+}
+
+impl Link {
+    pub const DOWN: Link = Link { up: false, mbps: 0 };
+}
+
+/// The link as a driver last reported it, in one word: whoever reads it
+/// gets a state and a speed that belong together.
+pub struct LinkState(AtomicU64);
+
+impl LinkState {
+    const UP: u64 = 1 << 32;
+
+    const fn pack(l: Link) -> u64 {
+        l.mbps as u64 | if l.up { Self::UP } else { 0 }
+    }
+
+    pub const fn new(l: Link) -> LinkState {
+        LinkState(AtomicU64::new(Self::pack(l)))
+    }
+
+    pub fn get(&self) -> Link {
+        let v = self.0.load(Ordering::Acquire);
+        Link { up: v & Self::UP != 0, mbps: v as u32 }
+    }
+
+    /// Stores what the device says now; returns whether the stack must hear
+    /// of it: the link came or went, or one that is up has a new speed.
+    pub fn change(&self, now: Link) -> bool {
+        let before = self.0.swap(Self::pack(now), Ordering::AcqRel);
+        before & Self::UP != Self::pack(now) & Self::UP || (now.up && before as u32 != now.mbps)
+    }
+}
+
+/// Judges whether a device still sends (kept with its transmit ring, under
+/// the ring's lock).
+///
+/// It counts looks, not time: looks are at least [`TX_LOOK_US`] apart, and
+/// each needs the `net` thread to have run. However long the machine stood
+/// still (paused, or its host asleep), that is one look, and a device on
+/// its feet again finishes a frame before the next.
+pub struct TxWatch {
+    /// Ticks between looks.
+    period: u64,
+    /// When the next look is due (TSC); None while nothing is being sent.
+    next: Option<u64>,
+    /// Frames the device had finished at the last look.
+    done: u64,
+    /// Looks in a row that found frames waiting and none finished.
+    stuck: u32,
+}
+
+/// What a look found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    /// Nothing sent since the last look and nothing waiting: no more looks
+    /// until a frame is sent.
+    Asleep,
+    /// Look again at this time (TSC).
+    Again(u64),
+    /// The device finishes nothing any more.
+    Stopped,
+}
+
+impl TxWatch {
+    /// A watch that looks every `period` ticks once a frame is sent.
+    pub const fn new(period: u64) -> TxWatch {
+        TxWatch { period, next: None, done: 0, stuck: 0 }
+    }
+
+    /// A frame was sent. True if the watch was asleep: the caller wakes the
+    /// `net` thread, which looks at once and then goes on looking (a busy
+    /// device pays one branch a frame).
+    pub fn start(&mut self) -> bool {
+        if self.next.is_some() {
+            return false;
+        }
+        // No count of frames finished is this one: the first look finds
+        // progress and only notes where the device is.
+        (self.next, self.done, self.stuck) = (Some(0), u64::MAX, 0);
+        true
+    }
+
+    /// When the next look is due, if one is.
+    pub fn due(&self) -> Option<u64> {
+        self.next
+    }
+
+    /// A look at `now`: the device has finished `done` frames in all and
+    /// holds `waiting` buffers. While it cannot send (`link_up` false)
+    /// waiting proves nothing.
+    pub fn look(&mut self, now: u64, done: u64, waiting: usize, link_up: bool) -> Look {
+        match self.next {
+            None => return Look::Asleep,
+            Some(due) if now < due => return Look::Again(due),
+            Some(_) => {}
+        }
+        let progress = core::mem::replace(&mut self.done, done) != done;
+        if waiting == 0 && !progress {
+            self.next = None;
+            return Look::Asleep;
+        }
+        self.stuck = if waiting == 0 || progress || !link_up { 0 } else { self.stuck + 1 };
+        if self.stuck >= TX_LOOKS {
+            return Look::Stopped;
+        }
+        let due = now.saturating_add(self.period);
+        self.next = Some(due);
+        Look::Again(due)
+    }
+}
+
+/// The senders asleep until a transmit buffer is free. A driver keeps its
+/// transmit interrupt on while there is one, and counts them under its
+/// ring's lock: the last to leave turns the interrupt off, not the first,
+/// which would leave the others asleep until their deadlines.
+pub struct TxSleepers {
+    /// Transmit interrupts so far. A sleeper waits for this to move on from
+    /// what it was before it looked at the ring and turned the interrupt
+    /// on, so no interrupt is lost to another sleeper.
+    interrupts: AtomicU32,
+    queue: WaitQueue,
+}
+
+impl TxSleepers {
+    pub const fn new() -> TxSleepers {
+        TxSleepers { interrupts: AtomicU32::new(0), queue: WaitQueue::new() }
+    }
+
+    /// The transmit interrupt came (its handler has masked it), or the
+    /// device died: every sleeper looks again.
+    pub fn wake(&self) {
+        self.interrupts.fetch_add(1, Ordering::AcqRel);
+        self.queue.wake_all();
+    }
+
+    /// What to give [`sleep`](Self::sleep); read before looking at the ring
+    /// and at whether the device is dead.
+    pub fn seen(&self) -> u32 {
+        self.interrupts.load(Ordering::Acquire)
+    }
+
+    /// Sleeps until [`wake`](Self::wake) was called since `seen`; false if
+    /// TSC `deadline` passed first.
+    pub fn sleep(&self, seen: u32, deadline: u64) -> bool {
+        self.queue.wait_timeout(|| self.seen() != seen, Some(deadline), || false) == WaitResult::Satisfied
+    }
+}
+
+/// The earlier of two times, where there is one.
+pub fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).min()
 }
 
 /// What a device can compute for the stack.
@@ -185,11 +350,13 @@ pub enum TxError {
     Length,
     /// The link is down: the frame would go nowhere.
     LinkDown,
-    /// The device stopped working.
+    /// The device stopped working (it stays so until the next boot).
     Dead,
 }
 
-/// Faults a test can make a device report (its driver's test hooks).
+/// Faults a test can make a device report (its driver's test hooks). Those
+/// of the receive ring strike the next frame; the others last until
+/// [`Device::mend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
     /// The next received frame's length is reported as this (beyond the
@@ -200,6 +367,18 @@ pub enum Fault {
     /// The device marks the next received frame bad (a CRC, symbol or
     /// sequence error).
     RxError,
+    /// The next received frame is said to be spread over this many buffers.
+    RxBuffers(u16),
+    /// The device is told of no more frames to send, so it finishes none;
+    /// the thread looks after it every so many microseconds.
+    TxStall(u64),
+    /// The device says it needs a reset.
+    NeedsReset,
+    /// The device's configuration never holds still (until the same fault
+    /// with false).
+    ConfigBusy(bool),
+    /// The device says its link has this speed.
+    LinkSpeed(u32),
 }
 
 /// A device's counters, kept by its driver.
@@ -296,18 +475,27 @@ pub trait Device: Send + Sync {
     fn tx_free(&self) -> usize;
     /// Transmit buffers in all.
     fn tx_capacity(&self) -> usize;
-    /// Sleeps until a transmit buffer is free or TSC `deadline` passes;
-    /// returns whether one is.
+    /// Sleeps until a transmit buffer is free, the device dies or TSC
+    /// `deadline` passes; returns whether sending again is worth a try (it
+    /// then succeeds or says what is wrong).
     fn wait_tx(&self, deadline: u64) -> bool;
     /// Turns the device's receive and link interrupts back on; returns true
     /// if work arrived meanwhile (the thread drains again instead of
     /// sleeping).
     fn rearm(&self) -> bool;
-    /// The link's state if it changed since the last call.
+    /// The link's state if it (or the speed of a link that is up) changed
+    /// since the last call; a device that died reports its link down.
     fn take_link_event(&self) -> Option<Link>;
+    /// Looks after the device on each of the thread's passes, at TSC `now`:
+    /// marks it dead if it stopped sending or asks for a reset. Returns when
+    /// it wants to be called again, whatever else happens.
+    fn watch(&self, now: u64) -> Option<u64>;
     /// Makes the device report `fault` (test hooks); false if the driver
     /// has no such hook.
     fn inject_fault(&self, fault: Fault) -> bool;
+    /// Lifts the faults that last, and brings back a device they killed (a
+    /// test hook: the device itself was never broken).
+    fn mend(&self);
     /// Makes the driver post receive buffers of `len` bytes from now on
     /// (0: its own size), so frames must spread over several (a test
     /// hook); false if the driver cannot.
@@ -413,15 +601,16 @@ fn net_thread() {
         WAKEUPS.fetch_add(1, Ordering::Relaxed);
         WORK.store(false, Ordering::Release);
         let mut again = false;
+        let mut watch = None;
         for iface in interfaces() {
             iface.drains.fetch_add(1, Ordering::Relaxed);
-            if drain(&iface) {
-                again = true;
-            }
+            let (more, look) = drain(&iface);
+            again |= more;
+            watch = earlier(watch, look);
         }
         // The protocol stack's timers and loopback queue, and when it
-        // wants to run next.
-        let next = crate::net::poll();
+        // wants to run next (or a device be looked at).
+        let next = earlier(crate::net::poll(), watch);
         if again || next.is_some_and(|d| d <= crate::arch::cpu::rdtsc()) {
             continue;
         }
@@ -429,8 +618,9 @@ fn net_thread() {
     }
 }
 
-/// One pass over an interface; true if it has more work.
-fn drain(iface: &Arc<Interface>) -> bool {
+/// One pass over an interface: whether it has more work, and when it
+/// wants a pass in any case.
+fn drain(iface: &Arc<Interface>) -> (bool, Option<u64>) {
     let sink = iface.sink.lock().clone();
     let taken = iface.dev.receive(BUDGET, &mut |frame, info| match &sink {
         Some(s) => s.frame(iface, frame, info),
@@ -440,12 +630,16 @@ fn drain(iface: &Arc<Interface>) -> bool {
     });
     iface.dev.reclaim();
     if let Some(link) = iface.dev.take_link_event() {
-        kprintln!("Network: {} link {}", iface.name, if link.up { "up" } else { "down" });
+        let speed = if link.up && link.mbps != 0 { format!(", {} Mb/s", link.mbps) } else { String::new() };
+        kprintln!("Network: {} link {}{speed}", iface.name, if link.up { "up" } else { "down" });
         if let Some(s) = &sink {
             s.link(iface, link);
         }
     }
-    taken >= BUDGET || iface.dev.rearm()
+    // After the link: what dies here is reported by the next pass, which
+    // `rearm` asks for.
+    let watch = iface.dev.watch(crate::arch::cpu::rdtsc());
+    (taken >= BUDGET || iface.dev.rearm(), watch)
 }
 
 /// `aa:bb:cc:dd:ee:ff`.

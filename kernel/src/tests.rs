@@ -213,6 +213,12 @@ const TESTS: Tests = &[
     ("net_full_receive_ring_holds_frames", net::net_full_receive_ring_holds_frames),
     ("net_virtio_merged_buffers", net::net_virtio_merged_buffers),
     ("net_e1000e_interrupt_throttling", net::net_e1000e_interrupt_throttling),
+    ("net_stopped_device_is_given_up_on", net::net_stopped_device_is_given_up_on),
+    ("net_tx_watch_counts_looks", net::net_tx_watch_counts_looks),
+    ("net_tx_sleepers_share_the_interrupt", net::net_tx_sleepers_share_the_interrupt),
+    ("net_link_speed_change_is_reported", net::net_link_speed_change_is_reported),
+    ("net_busy_configuration_is_left_for_later", net::net_busy_configuration_is_left_for_later),
+    ("net_adapter_keys_fill_gaps", net::net_adapter_keys_fill_gaps),
     ("sockets_refuse_hostile_arguments", windows::sockets_refuse_hostile_arguments),
     ("net_wake_when_due_by_sleep_time", net_wake_when_due_by_sleep_time),
 ];

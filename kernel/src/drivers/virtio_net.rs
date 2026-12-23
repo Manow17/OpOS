@@ -24,10 +24,10 @@
 //!   buffers, checks what the device says about them (the buffer must be
 //!   one on the ring, the length must hold a header and fit the buffer,
 //!   the frame must hold an Ethernet header and be no longer than the
-//!   longest, no segmentation offload it did not ask for, a buffer count
-//!   the ring can hold), hands the frame on and puts the buffers straight
-//!   back. A test can make the driver post shorter buffers, so frames
-//!   must be spread ([`Device::set_rx_buffer_length`]).
+//!   longest, no segmentation offload it did not ask for, no more buffers
+//!   than the longest frame needs), hands the frame on and puts the buffers
+//!   straight back. A test can make the driver post shorter buffers, so
+//!   frames must be spread ([`Device::set_rx_buffer_length`]).
 //! * **Transmit:** a free buffer gets the header and the frame (padded to
 //!   60 bytes), goes on the queue, and the device is notified unless it
 //!   said it needs no notification. Finished buffers are reclaimed by the
@@ -36,23 +36,28 @@
 //!   more interrupts (VIRTQ_AVAIL_F_NO_INTERRUPT) and wakes the `net`
 //!   thread, which asks for them again once the ring is empty. Transmit
 //!   interrupts stay off unless a sender waits for a free buffer.
+//! * **Failure:** a device that finishes no frame for [`net::TX_LOOKS`]
+//!   looks, or that sets DEVICE_NEEDS_RESET, is given up on: its interrupts
+//!   are masked, its link reported down, frames refused. Its rings are left
+//!   alone (it may still write there).
 //!
 //! The device's memory (queues and buffers) is never freed: devices are
 //! found at boot and live as long as the system.
 
 use super::dma::DmaBuffer;
-use super::net::{self, Checksum, Counters, Device, Fault, Filter, HEADER, L4Checksum, Link, MAX_FRAME, MIN_TX_FRAME, Offloads, RxInfo, TxChecksum, TxError};
+use super::net::{self, Checksum, Counters, Device, Fault, Filter, HEADER, L4Checksum, Link, LinkState, Look, MAX_FRAME, MIN_TX_FRAME, Offloads, RxInfo, TX_LOOK_US, TX_LOOKS, TxChecksum, TxError, TxSleepers, TxWatch};
 use super::pci::{Bar, Function};
-use super::virtio::{C_CONFIG_GENERATION, DESC_WRITE, F_VERSION_1, SplitQueue, Transport, mask_queue, mmio_r8, mmio_r16, mmio_r32};
-use crate::sched::{Mutex, WaitQueue, WaitResult};
+use super::virtio::{DESC_WRITE, F_VERSION_1, SplitQueue, Transport, mask_queue, mmio_r8, mmio_r16, mmio_r32, read_stable};
+use crate::arch::cpu;
+use crate::sched::Mutex;
 use crate::sync::SpinLock;
-use crate::{irq, random};
+use crate::{irq, random, time};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const F_CSUM: u64 = 1 << 0;
 const F_GUEST_CSUM: u64 = 1 << 1;
@@ -78,6 +83,12 @@ const TX_QUEUE: u16 = 1;
 const QUEUE_SIZE: u16 = 256;
 /// A head the hook reports for a buffer that does not exist.
 const BOGUS_ID: u32 = 0xFFFF_0001;
+
+/// Buffers the longest frame needs with its header when the first holds
+/// `first` bytes and the others at least `rest`.
+pub fn most_buffers(first: usize, rest: usize) -> usize {
+    1 + (NET_HDR + MAX_FRAME).saturating_sub(first).div_ceil(rest.max(1))
+}
 
 /// A queue and its buffers, buffer `i` belonging to descriptor `i`.
 struct Ring {
@@ -130,14 +141,23 @@ impl Ring {
 struct Tx {
     ring: Ring,
     free: Vec<u16>,
+    /// Frames the device has finished with.
+    done: u64,
+    watch: TxWatch,
+    /// Senders in `wait_tx`: the transmit interrupt is on while there is
+    /// one.
+    sleepers: usize,
+    /// The device is not told of frames (a test hook).
+    stalled: bool,
 }
 
 pub struct VirtioNet {
     function: Function,
     t: Transport,
     mac: [u8; 6],
+    /// What the device's configuration says of the link.
     has_status: bool,
-    mbps: u32,
+    has_speed: bool,
     /// The offloads taken (see the module's documentation).
     tx_csum: bool,
     rx_csum: bool,
@@ -151,13 +171,19 @@ pub struct VirtioNet {
     /// Driver-ring flags of each queue (the interrupt handlers mask there).
     rx_flags: u64,
     tx_flags: u64,
-    link_up: AtomicBool,
+    link: LinkState,
     /// A configuration interrupt came and has not been looked at.
     config_pending: AtomicBool,
-    /// A transmit interrupt came since a sender started waiting.
-    tx_irq: AtomicBool,
-    tx_waiters: WaitQueue,
+    /// When to look at the configuration again after it did not hold still
+    /// (TSC; 0: it did).
+    config_retry: AtomicU64,
+    tx_sleepers: TxSleepers,
     fault: SpinLock<Option<Fault>>,
+    /// Faults that last: the configuration never holds still, the device
+    /// asks for a reset, its link has this speed (0: as it says itself).
+    config_busy: AtomicBool,
+    fake_reset: AtomicBool,
+    fake_mbps: AtomicU32,
     /// The real buffer behind an id the hook made up (to put back).
     hidden: SpinLock<Option<u16>>,
     counters: Counters,
@@ -181,8 +207,7 @@ fn on_tx(ctx: usize) {
     let d = device(ctx);
     Counters::add(&d.counters.interrupts, 1);
     mask_queue(d.tx_flags);
-    d.tx_irq.store(true, Ordering::Release);
-    d.tx_waiters.wake_all();
+    d.tx_sleepers.wake();
 }
 
 fn on_config(ctx: usize) {
@@ -198,9 +223,8 @@ fn on_any(ctx: usize) {
     Counters::add(&d.counters.interrupts, 1);
     mask_queue(d.rx_flags);
     mask_queue(d.tx_flags);
-    d.tx_irq.store(true, Ordering::Release);
     d.config_pending.store(true, Ordering::Release);
-    d.tx_waiters.wake_all();
+    d.tx_sleepers.wake();
     net::wake();
 }
 
@@ -233,16 +257,19 @@ pub fn init() -> usize {
     n
 }
 
-/// Reads the device configuration consistently (again while the device
-/// changes it under the driver: the configuration generation).
-fn read_config<T>(t: &Transport, mut read: impl FnMut() -> T) -> T {
-    loop {
-        let before = mmio_r8(t.common + C_CONFIG_GENERATION);
-        let v = read();
-        if mmio_r8(t.common + C_CONFIG_GENERATION) == before {
-            return v;
-        }
-    }
+/// The link as the configuration has it: the status and the speed, each if
+/// its feature was taken (without a status the link is always up).
+fn link_config(t: &Transport, has_status: bool, has_speed: bool) -> Link {
+    let up = !has_status || mmio_r16(t.device + 6) & S_LINK_UP != 0;
+    let mbps = if has_speed { mmio_r32(t.device + 12) } else { 0 };
+    // Speeds end at 0x7FFFFFFF; all ones means unknown.
+    Link { up, mbps: if mbps > i32::MAX as u32 { 0 } else { mbps } }
+}
+
+/// Reads the MAC address and the link from the configuration, all of one
+/// generation; None if it does not hold still.
+fn read_setup(t: &Transport, has_status: bool, has_speed: bool) -> Option<([u8; 6], Link)> {
+    read_stable(|| t.config_generation(), || (core::array::from_fn(|i| mmio_r8(t.device + i as u64)), link_config(t, has_status, has_speed)))
 }
 
 /// Sets up virtio-net function `f`; returns the device, or why not.
@@ -263,22 +290,16 @@ pub fn probe(f: &Function) -> Result<Arc<VirtioNet>, &'static str> {
     if !t.set_features(wanted) {
         return failed("device rejected the feature set");
     }
+    let (has_status, has_speed) = (wanted & F_STATUS != 0, wanted & F_SPEED_DUPLEX != 0);
+    let Some((mac, link)) = read_setup(&t, has_status, has_speed) else { return failed("the device's configuration never holds still") };
     let mac = if wanted & F_MAC != 0 {
-        read_config(&t, || core::array::from_fn(|i| mmio_r8(t.device + i as u64)))
+        mac
     } else {
         // A random locally administered unicast address.
         let mut m = [0u8; 6];
         random::fill(&mut m);
         m[0] = (m[0] & !1) | 2;
         m
-    };
-    let mbps = if wanted & F_SPEED_DUPLEX != 0 {
-        match read_config(&t, || mmio_r32(t.device + 12)) {
-            u32::MAX => 0,
-            s => s,
-        }
-    } else {
-        0
     };
     let (rxq, txq) = match (SplitQueue::new(&t, RX_QUEUE, QUEUE_SIZE), SplitQueue::new(&t, TX_QUEUE, QUEUE_SIZE)) {
         (Ok(r), Ok(t)) if r.size >= 2 && t.size >= 2 => (r, t),
@@ -295,23 +316,35 @@ pub fn probe(f: &Function) -> Result<Arc<VirtioNet>, &'static str> {
         function: *f,
         t,
         mac,
-        has_status: wanted & F_STATUS != 0,
-        mbps,
+        has_status,
+        has_speed,
         tx_csum: wanted & F_CSUM != 0,
         rx_csum: wanted & F_GUEST_CSUM != 0,
         merged: wanted & F_MRG_RXBUF != 0,
         rx_post: AtomicU32::new(BUF as u32),
         rx: Mutex::new(rx),
-        tx: SpinLock::new(Tx { ring: tx, free: (0..tx_size).rev().collect() }),
+        tx: SpinLock::new(Tx {
+            ring: tx,
+            free: (0..tx_size).rev().collect(),
+            done: 0,
+            watch: TxWatch::new(time::us_to_ticks(TX_LOOK_US)),
+            sleepers: 0,
+            stalled: false,
+        }),
         rx_size,
         tx_size,
         rx_flags,
         tx_flags,
-        link_up: AtomicBool::new(true),
-        config_pending: AtomicBool::new(false),
-        tx_irq: AtomicBool::new(false),
-        tx_waiters: WaitQueue::new(),
+        link: LinkState::new(link),
+        // The device says nothing of changes before it is live: the `net`
+        // thread's first pass reads the link again.
+        config_pending: AtomicBool::new(true),
+        config_retry: AtomicU64::new(0),
+        tx_sleepers: TxSleepers::new(),
         fault: SpinLock::new(None),
+        config_busy: AtomicBool::new(false),
+        fake_reset: AtomicBool::new(false),
+        fake_mbps: AtomicU32::new(0),
         hidden: SpinLock::new(None),
         counters: Counters::default(),
         dead: AtomicBool::new(false),
@@ -352,13 +385,75 @@ pub fn probe(f: &Function) -> Result<Arc<VirtioNet>, &'static str> {
         rx.q.publish();
         rx.q.kick();
     }
-    d.link_up.store(d.read_link(), Ordering::Release);
     Ok(d)
 }
 
 impl VirtioNet {
-    fn read_link(&self) -> bool {
-        !self.has_status || read_config(&self.t, || mmio_r16(self.t.device + 6)) & S_LINK_UP != 0
+    /// The link as the device has it now; None if its configuration does
+    /// not hold still.
+    fn read_link(&self) -> Option<Link> {
+        // The test hook's generation moves on at every look.
+        let (busy, mut looks) = (self.config_busy.load(Ordering::Acquire), 0u8);
+        let generation = || {
+            looks = looks.wrapping_add(u8::from(busy));
+            self.t.config_generation().wrapping_add(looks)
+        };
+        let mut link = read_stable(generation, || link_config(&self.t, self.has_status, self.has_speed))?;
+        match self.fake_mbps.load(Ordering::Acquire) {
+            0 => {}
+            mbps => link.mbps = mbps,
+        }
+        Some(link)
+    }
+
+    fn needs_reset(&self) -> bool {
+        self.t.needs_reset() || self.fake_reset.load(Ordering::Acquire)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    /// Gives up on the device (once): interrupts masked, frames refused, a
+    /// link change left for the `net` thread to report, senders woken. The
+    /// device keeps its rings and buffers, which are never freed: whatever
+    /// it still writes harms nobody.
+    fn die(&self, why: &str) {
+        if self.dead.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        kwarn!("Network: {} {why}: it is out of use until the next boot", self.describe());
+        mask_queue(self.rx_flags);
+        mask_queue(self.tx_flags);
+        self.config_pending.store(true, Ordering::Release);
+        self.tx_sleepers.wake();
+    }
+
+    /// `wait_tx` for a sender already counted among the sleepers.
+    fn sleep_for_tx(&self, deadline: u64) -> bool {
+        loop {
+            // Before the looks below: what comes after them ends the sleep.
+            let seen = self.tx_sleepers.seen();
+            if self.is_dead() {
+                return true;
+            }
+            {
+                let mut tx = self.tx.lock();
+                if !tx.free.is_empty() || Self::reclaim_locked(&mut tx, &self.counters) > 0 {
+                    return true;
+                }
+                tx.ring.q.set_interrupts(true);
+                // A completion before the interrupts were on: take it.
+                if tx.ring.q.has_used() {
+                    continue;
+                }
+            }
+            if !self.tx_sleepers.sleep(seen, deadline) {
+                let mut tx = self.tx.lock();
+                Self::reclaim_locked(&mut tx, &self.counters);
+                return !tx.free.is_empty();
+            }
+        }
     }
 
     /// Takes back finished transmit buffers (the lock held).
@@ -374,6 +469,7 @@ impl VirtioNet {
             tx.free.push(id as u16);
             n += 1;
         }
+        tx.done += n as u64;
         n
     }
 
@@ -414,14 +510,15 @@ impl VirtioNet {
 
     /// Sends a frame of `len` bytes after header `hdr`.
     fn send(&self, len: usize, hdr: [u8; NET_HDR], fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
-        if self.dead.load(Ordering::Acquire) {
+        if self.is_dead() {
+            Counters::add(&self.counters.tx_errors, 1);
             return Err(TxError::Dead);
         }
         if !(HEADER..=MAX_FRAME).contains(&len) {
             Counters::add(&self.counters.tx_errors, 1);
             return Err(TxError::Length);
         }
-        if !self.link_up.load(Ordering::Acquire) {
+        if !self.link.get().up {
             Counters::add(&self.counters.tx_errors, 1);
             return Err(TxError::LinkDown);
         }
@@ -444,7 +541,14 @@ impl VirtioNet {
         tx.ring.in_flight[usize::from(i)] = true;
         tx.ring.q.push(i);
         tx.ring.q.publish();
-        tx.ring.q.kick();
+        if !tx.stalled {
+            tx.ring.q.kick();
+        }
+        let first = tx.watch.start();
+        drop(tx);
+        if first {
+            net::wake();
+        }
         Counters::add(&self.counters.tx_frames, 1);
         Counters::add(&self.counters.tx_bytes, wire as u64);
         Ok(())
@@ -465,8 +569,13 @@ impl VirtioNet {
                 }
                 ring.q.corrupt_next_used(Some(BOGUS_ID), None);
             }
-            // Refused by inject_fault: the used ring has no error field.
-            Fault::RxError => {}
+            Fault::RxBuffers(n) => {
+                if id < u32::from(ring.q.size) {
+                    ring.buffer(id as u16)[10..12].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+            // Never left here by inject_fault.
+            _ => {}
         }
         *slot = None;
     }
@@ -482,7 +591,7 @@ impl Device for VirtioNet {
     }
 
     fn link(&self) -> Link {
-        Link { up: self.link_up.load(Ordering::Acquire), mbps: self.mbps }
+        self.link.get()
     }
 
     fn offloads(&self) -> Offloads {
@@ -499,7 +608,7 @@ impl Device for VirtioNet {
     }
 
     fn receive(&self, budget: usize, f: &mut dyn FnMut(&[u8], RxInfo)) -> usize {
-        if self.dead.load(Ordering::Acquire) {
+        if self.is_dead() {
             return 0;
         }
         let mut ring = self.rx.lock();
@@ -516,7 +625,7 @@ impl Device for VirtioNet {
                 continue;
             };
             let len = len as usize;
-            let most = usize::from(ring.q.size);
+            let size = usize::from(ring.q.size);
             let room = (ring.posted[usize::from(id)] as usize).min(BUF);
             let buf = ring.buffer(id);
             // gso_type (byte 1) must be VIRTIO_NET_HDR_GSO_NONE: no
@@ -524,12 +633,18 @@ impl Device for VirtioNet {
             // there only with merged buffers (the device wrote it whatever
             // length it reports).
             let parts = if self.merged { usize::from(u16::from_le_bytes([buf[10], buf[11]])) } else { 1 };
-            if len < NET_HDR || len > room || buf[1] != 0 || parts == 0 || parts > most {
+            // More buffers than the longest frame needs hold no frame for
+            // the stack, however little is in each. (The device takes
+            // buffers in the order they were posted, so the others are at
+            // least as long as the first or as those posted now.)
+            let too_many = parts > 1 && parts > most_buffers(room, room.min(post as usize));
+            if len < NET_HDR || len > room || buf[1] != 0 || parts == 0 || too_many {
                 Counters::add(&self.counters.rx_errors, 1);
                 ring.later.push(id);
                 // The frame's other buffers are its, not frames: they go
-                // back on the ring unread.
-                if (2..=most).contains(&parts) {
+                // back on the ring unread. (A count beyond the ring is no
+                // count: what follows is taken for what it says it is.)
+                if (2..=size).contains(&parts) {
                     for _ in 1..parts {
                         let Some((id, _)) = ring.q.pop_used() else { break };
                         taken += 1;
@@ -638,33 +753,21 @@ impl Device for VirtioNet {
     }
 
     fn wait_tx(&self, deadline: u64) -> bool {
-        loop {
-            {
-                let mut tx = self.tx.lock();
-                if !tx.free.is_empty() || Self::reclaim_locked(&mut tx, &self.counters) > 0 {
-                    tx.ring.q.set_interrupts(false);
-                    return true;
-                }
-                self.tx_irq.store(false, Ordering::Release);
-                tx.ring.q.set_interrupts(true);
-                // A completion before the interrupts were on: take it.
-                if tx.ring.q.has_used() {
-                    continue;
-                }
-            }
-            if self.dead.load(Ordering::Acquire) {
-                return false;
-            }
-            if self.tx_waiters.wait_timeout(|| self.tx_irq.load(Ordering::Acquire), Some(deadline), || false) != WaitResult::Satisfied {
-                let mut tx = self.tx.lock();
-                tx.ring.q.set_interrupts(false);
-                Self::reclaim_locked(&mut tx, &self.counters);
-                return !tx.free.is_empty();
-            }
+        self.tx.lock().sleepers += 1;
+        let retry = self.sleep_for_tx(deadline);
+        let mut tx = self.tx.lock();
+        tx.sleepers -= 1;
+        if tx.sleepers == 0 {
+            tx.ring.q.set_interrupts(false);
         }
+        retry
     }
 
     fn rearm(&self) -> bool {
+        if self.is_dead() {
+            // Its interrupts stay off; only its link is left to report.
+            return self.config_pending.load(Ordering::Acquire);
+        }
         let ring = self.rx.lock();
         ring.q.set_interrupts(true);
         let pending = ring.q.has_used() || self.config_pending.load(Ordering::Acquire);
@@ -678,20 +781,102 @@ impl Device for VirtioNet {
         if !self.config_pending.swap(false, Ordering::AcqRel) {
             return None;
         }
-        let up = self.read_link();
-        if self.link_up.swap(up, Ordering::AcqRel) == up {
+        // A device that needs a reset says so with a configuration
+        // interrupt too.
+        if self.needs_reset() {
+            self.die("asks for a reset");
+        }
+        let link = if self.is_dead() {
+            Link::DOWN
+        } else if let Some(link) = self.read_link() {
+            link
+        } else {
+            // The link stays as it was; `watch` has it read again later.
+            self.config_retry.store(cpu::rdtsc() + time::us_to_ticks(TX_LOOK_US), Ordering::Release);
+            return None;
+        };
+        if !self.link.change(link) {
             return None;
         }
         Counters::add(&self.counters.link_changes, 1);
-        Some(self.link())
+        Some(link)
+    }
+
+    fn watch(&self, now: u64) -> Option<u64> {
+        if self.is_dead() {
+            return None;
+        }
+        let mut retry = Some(self.config_retry.load(Ordering::Acquire)).filter(|&t| t != 0);
+        if retry.is_some_and(|t| now >= t) {
+            // `rearm` sees this and has the thread go round again.
+            self.config_retry.store(0, Ordering::Release);
+            self.config_pending.store(true, Ordering::Release);
+            retry = None;
+        }
+        let mut tx = self.tx.lock();
+        let Some(due) = tx.watch.due() else { return retry };
+        if now < due {
+            return net::earlier(retry, Some(due));
+        }
+        Self::reclaim_locked(&mut tx, &self.counters);
+        let (done, waiting) = (tx.done, usize::from(self.tx_size) - tx.free.len());
+        let look = tx.watch.look(now, done, waiting, self.link.get().up);
+        drop(tx);
+        if self.needs_reset() {
+            self.die("asks for a reset");
+            return None;
+        }
+        match look {
+            Look::Asleep => retry,
+            Look::Again(due) => net::earlier(retry, Some(due)),
+            Look::Stopped => {
+                self.die(&format!("sent none of its {waiting} waiting frames in {TX_LOOKS} looks"));
+                None
+            }
+        }
     }
 
     fn inject_fault(&self, fault: Fault) -> bool {
-        if fault == Fault::RxError {
-            return false;
+        match fault {
+            // The used ring has no error field.
+            Fault::RxError => return false,
+            Fault::RxBuffers(_) if !self.merged => return false,
+            Fault::RxLength(_) | Fault::RxUnknownBuffer | Fault::RxBuffers(_) => *self.fault.lock() = Some(fault),
+            Fault::TxStall(look_us) => {
+                let mut tx = self.tx.lock();
+                tx.stalled = true;
+                tx.watch = TxWatch::new(time::us_to_ticks(look_us));
+            }
+            Fault::ConfigBusy(on) => self.config_busy.store(on, Ordering::Release),
+            // What the device would raise a configuration interrupt for.
+            Fault::NeedsReset | Fault::LinkSpeed(_) => {
+                match fault {
+                    Fault::LinkSpeed(mbps) => self.fake_mbps.store(mbps, Ordering::Release),
+                    _ => self.fake_reset.store(true, Ordering::Release),
+                }
+                self.config_pending.store(true, Ordering::Release);
+                net::wake();
+            }
         }
-        *self.fault.lock() = Some(fault);
         true
+    }
+
+    fn mend(&self) {
+        self.config_busy.store(false, Ordering::Release);
+        self.fake_reset.store(false, Ordering::Release);
+        self.fake_mbps.store(0, Ordering::Release);
+        {
+            let mut tx = self.tx.lock();
+            tx.watch = TxWatch::new(time::us_to_ticks(TX_LOOK_US));
+            tx.watch.start();
+            // The frames held back go out now.
+            if core::mem::take(&mut tx.stalled) {
+                tx.ring.q.kick();
+            }
+        }
+        self.dead.store(false, Ordering::Release);
+        self.config_pending.store(true, Ordering::Release);
+        net::wake();
     }
 
     fn set_rx_buffer_length(&self, len: usize) -> bool {

@@ -34,8 +34,8 @@ use opos_net::Ipv4;
 use opos_net::dhcp::Lease;
 
 /// The network adapters' device class (GUID_DEVCLASS_NET).
-const CLASS_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
-const NETWORK_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+pub const CLASS_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}";
+pub const NETWORK_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E972-E325-11CE-BFC1-08002BE10318}";
 pub const TCPIP_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters";
 pub const TCPIP6_KEY: &str = "\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters";
 
@@ -149,16 +149,24 @@ pub fn loopback() -> Identity {
     Identity { index: opos_net::stack::LOOPBACK, name: String::from("Loopback Pseudo-Interface 1"), guid: String::from("{6F504F53-4C4F-4F50-4241-434B00000001}"), luid: luid(IF_TYPE_LOOPBACK, 0) }
 }
 
+/// The name for a new key among keys named by number (`0000`, `0001`, ...):
+/// the first number none of `taken` has. Not how many there are: with a gap
+/// in the numbering (an adapter's key deleted) that is another adapter's.
+fn free_key_name(taken: &[Vec<u16>]) -> String {
+    (0..=taken.len()).map(|n| format!("{n:04}")).find(|n| !taken.contains(&w(n))).unwrap_or_default()
+}
+
 /// Finds the adapter with `mac` under the network class, or makes its key
 /// (a new GUID and LUID index).
 pub fn adapter(index: u32, name: &str, mac: [u8; 6], describe: &str) -> Identity {
     let fallback = || Identity { index, name: String::from(name), guid: guid_string(&new_guid()), luid: luid(IF_TYPE_ETHERNET, FIRST_LUID_INDEX + index) };
     let Some(class) = create_path(CLASS_KEY) else { return fallback() };
-    let mut count = 0;
+    let mut names = Vec::new();
     let mut used = Vec::new();
-    while let Ok(info) = registry::enumerate_key(&class, count) {
-        count += 1;
-        let Ok((k, _)) = registry::open(Some(&class), &info.name, None, registry::KEY_ALL_ACCESS) else { continue };
+    while let Ok(info) = registry::enumerate_key(&class, names.len()) {
+        let key = registry::open(Some(&class), &info.name, None, registry::KEY_ALL_ACCESS);
+        names.push(info.name);
+        let Ok((k, _)) = key else { continue };
         let idx = dword(&k, "NetLuidIndex");
         used.extend(idx);
         if value(&k, "OpOSMacAddress").is_some_and(|(_, d)| d == mac) {
@@ -170,7 +178,7 @@ pub fn adapter(index: u32, name: &str, mac: [u8; 6], describe: &str) -> Identity
     }
     let luid_index = (FIRST_LUID_INDEX..).find(|i| !used.contains(i)).unwrap_or(FIRST_LUID_INDEX);
     let guid = guid_string(&new_guid());
-    let Some(k) = create_path(&format!("{CLASS_KEY}\\{count:04}")) else { return fallback() };
+    let Some(k) = create_path(&format!("{CLASS_KEY}\\{}", free_key_name(&names))) else { return fallback() };
     set_sz(&k, "NetCfgInstanceId", &guid);
     set_dword(&k, "NetLuidIndex", luid_index);
     set_dword(&k, "*IfType", IF_TYPE_ETHERNET as u32);

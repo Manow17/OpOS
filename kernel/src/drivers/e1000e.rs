@@ -40,15 +40,22 @@
 //!   waits for a free descriptor.
 //! * **Link:** STATUS.LU and STATUS.SPEED say what the PHY negotiated; a
 //!   change raises the link status change cause on the "other" vector,
-//!   whose handler only notes it for the `net` thread.
+//!   whose handler only notes it for the `net` thread. A renegotiation the
+//!   thread sees only the end of is a link with a new speed, and reported
+//!   as a change too.
+//! * **Failure:** a device that finishes no frame for [`net::TX_LOOKS`]
+//!   looks while its link is up, or that is gone from the bus (registers
+//!   read as ones), is given up on: its interrupts are masked, its link
+//!   reported down, frames refused. Its rings are left alone (it may still
+//!   write there).
 //!
 //! The device's memory (rings and buffers) is never freed: devices are found
 //! at boot and live as long as the system.
 
 use super::dma::DmaBuffer;
-use super::net::{self, Checksum, Counters, Device, Fault, Filter, HEADER, Link, MAX_FRAME, MIN_TX_FRAME, Offloads, RxInfo, TxChecksum, TxError};
+use super::net::{self, Checksum, Counters, Device, Fault, Filter, HEADER, Link, LinkState, Look, MAX_FRAME, MIN_TX_FRAME, Offloads, RxInfo, TX_LOOK_US, TX_LOOKS, TxChecksum, TxError, TxSleepers, TxWatch};
 use super::pci::{Bar, Function};
-use crate::sched::{Mutex, WaitQueue, WaitResult};
+use crate::sched::Mutex;
 use crate::sync::SpinLock;
 use crate::{irq, time};
 use alloc::format;
@@ -56,7 +63,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, compiler_fence};
 
 // Registers (byte offsets in BAR 0).
 const CTRL: u64 = 0x0000;
@@ -232,6 +239,13 @@ struct Rx {
     /// Descriptors of a frame without its end-of-packet bit are being
     /// thrown away up to the one that has it.
     discarding: bool,
+    /// A receive interrupt rate a test fixed (None: adaptive). Here, with
+    /// the throttling it overrides, under the ring's lock: the `net` thread
+    /// adapts the throttling while it holds the lock, so it cannot undo a
+    /// rate fixed after it last looked.
+    fixed_rate: Option<u32>,
+    /// The EITR value of the receive vector now.
+    itr: u32,
 }
 
 impl Rx {
@@ -239,6 +253,14 @@ impl Rx {
     fn post(&self, i: usize) {
         self.ring.write64(i, 0, self.ring.phys(i));
         self.ring.write64(i, 8, 0);
+    }
+
+    /// Throttles the receive interrupt to EITR value `itr`.
+    fn throttle(&mut self, regs: u64, itr: u32) {
+        if core::mem::replace(&mut self.itr, itr) != itr {
+            wr(regs, ITR, itr);
+            wr(regs, eitr(0), itr);
+        }
     }
 }
 
@@ -263,6 +285,14 @@ struct Tx {
     clean: usize,
     used: usize,
     context: Option<Context>,
+    /// Frames the device has finished with.
+    done: u64,
+    watch: TxWatch,
+    /// Senders in `wait_tx`: the transmit interrupt is on while there is
+    /// one.
+    sleepers: usize,
+    /// The device is not told of frames (a test hook).
+    stalled: bool,
 }
 
 impl Tx {
@@ -292,6 +322,7 @@ impl Tx {
             self.clean = (data + 1) % RING;
             n += 1;
         }
+        self.done += n as u64;
         n
     }
 }
@@ -304,20 +335,15 @@ pub struct E1000e {
     phy_id: u32,
     rx: Mutex<Rx>,
     tx: SpinLock<Tx>,
-    link_up: AtomicBool,
-    mbps: core::sync::atomic::AtomicU32,
+    link: LinkState,
     /// A link change was signalled and has not been looked at.
     link_pending: AtomicBool,
-    /// A transmit interrupt came since a sender started waiting.
-    tx_irq: AtomicBool,
-    tx_waiters: WaitQueue,
+    tx_sleepers: TxSleepers,
     fault: SpinLock<Option<Fault>>,
+    /// The speed a test makes the device's link have (0: as it says).
+    fake_mbps: AtomicU32,
     counters: Counters,
     dead: AtomicBool,
-    /// A receive interrupt rate a test fixed (0: adaptive).
-    fixed_rate: core::sync::atomic::AtomicU32,
-    /// The EITR value of the receive vector now.
-    itr: core::sync::atomic::AtomicU32,
 }
 
 /// The drivers' devices, for the tests' hooks.
@@ -350,8 +376,7 @@ fn on_tx(ctx: usize) {
     let d = device(ctx);
     Counters::add(&d.counters.interrupts, 1);
     wr(d.regs, IMC, IC_TXQ0);
-    d.tx_irq.store(true, Ordering::Release);
-    d.tx_waiters.wake_all();
+    d.tx_sleepers.wake();
 }
 
 fn on_other(ctx: usize) {
@@ -366,8 +391,11 @@ fn on_other(ctx: usize) {
         net::wake();
     }
     // Sending the message masked the cause as well as clearing it (EIAC
-    // without CTRL_EXT.IAME): unmask it for the next change.
-    wr(d.regs, IMS, OTHER_CAUSES);
+    // without CTRL_EXT.IAME): unmask it for the next change (a device given
+    // up on is to be heard no more).
+    if !d.is_dead() {
+        wr(d.regs, IMS, OTHER_CAUSES);
+    }
 }
 
 /// One vector for everything (a device with fewer than three entries).
@@ -375,8 +403,7 @@ fn on_any(ctx: usize) {
     let d = device(ctx);
     on_other(ctx);
     wr(d.regs, IMC, IC_RXQ0 | IC_TXQ0);
-    d.tx_irq.store(true, Ordering::Release);
-    d.tx_waiters.wake_all();
+    d.tx_sleepers.wake();
     net::wake();
 }
 
@@ -537,7 +564,7 @@ pub fn probe(f: &Function) -> Result<Arc<E1000e>, &'static str> {
     // Receive: the ring full of buffers, the device holding all but one
     // descriptor.
     let (Some(rx_ring), Some(tx_ring)) = (Ring::new(), Ring::new()) else { return Err("out of memory") };
-    let rx = Rx { ring: rx_ring, next: 0, discarding: false };
+    let rx = Rx { ring: rx_ring, next: 0, discarding: false, fixed_rate: None, itr: 0 };
     for i in 0..RING {
         rx.post(i);
     }
@@ -580,17 +607,25 @@ pub fn probe(f: &Function) -> Result<Arc<E1000e>, &'static str> {
         mac,
         phy_id,
         rx: Mutex::new(rx),
-        tx: SpinLock::new(Tx { ring: tx_ring, slots: vec![Slot::Free; RING], next: 0, clean: 0, used: 0, context: None }),
-        link_up: AtomicBool::new(false),
-        mbps: core::sync::atomic::AtomicU32::new(0),
+        tx: SpinLock::new(Tx {
+            ring: tx_ring,
+            slots: vec![Slot::Free; RING],
+            next: 0,
+            clean: 0,
+            used: 0,
+            context: None,
+            done: 0,
+            watch: TxWatch::new(time::us_to_ticks(TX_LOOK_US)),
+            sleepers: 0,
+            stalled: false,
+        }),
+        link: LinkState::new(Link::DOWN),
         link_pending: AtomicBool::new(false),
-        tx_irq: AtomicBool::new(false),
-        tx_waiters: WaitQueue::new(),
+        tx_sleepers: TxSleepers::new(),
         fault: SpinLock::new(None),
+        fake_mbps: AtomicU32::new(0),
         counters: Counters::default(),
         dead: AtomicBool::new(false),
-        fixed_rate: core::sync::atomic::AtomicU32::new(0),
-        itr: core::sync::atomic::AtomicU32::new(0),
     });
 
     // Interrupts: MSI-X entry 0 receive, 1 transmit, 2 other causes.
@@ -619,7 +654,11 @@ pub fn probe(f: &Function) -> Result<Arc<E1000e>, &'static str> {
     wr(regs, eitr(u64::from(rxv)), 0);
     msix.enable();
     let _ = rd(regs, ICR);
-    d.read_link();
+    let Some(link) = d.read_link() else {
+        stop(regs, f);
+        return Err("the device is gone from the bus");
+    };
+    d.link.change(link);
     wr(regs, IMS, IC_RXQ0 | OTHER_CAUSES);
     Ok(d)
 }
@@ -641,44 +680,76 @@ fn stop(regs: u64, f: &Function) {
 /// again. False if there is no such device.
 pub fn set_rx_interrupt_rate(mac: [u8; 6], per_second: Option<u32>) -> bool {
     let Some(d) = DEVICES.lock().iter().find(|d| d.mac == mac).cloned() else { return false };
-    match per_second {
-        Some(rate) => {
-            d.fixed_rate.store(rate.max(1), Ordering::Release);
-            d.set_itr(interval(rate));
-        }
-        None => d.fixed_rate.store(0, Ordering::Release),
+    let mut rx = d.rx.lock();
+    rx.fixed_rate = per_second;
+    if let Some(rate) = per_second {
+        rx.throttle(d.regs, interval(rate));
     }
     true
 }
 
 impl E1000e {
-    fn set_itr(&self, itr: u32) {
-        if self.itr.swap(itr, Ordering::AcqRel) != itr {
-            wr(self.regs, ITR, itr);
-            wr(self.regs, eitr(0), itr);
-        }
-    }
-
-    /// Reads the link from STATUS; returns whether it changed.
-    fn read_link(&self) -> bool {
+    /// Reads the link from STATUS; None if the device is gone from the bus.
+    fn read_link(&self) -> Option<Link> {
         let s = rd(self.regs, STATUS);
         if s == u32::MAX {
-            // The device is gone from the bus.
-            self.dead.store(true, Ordering::Release);
-            return false;
+            return None;
         }
-        let up = s & STATUS_LU != 0;
-        let mbps = if !up {
-            0
-        } else {
-            match (s >> 6) & 3 {
-                0 => 10,
-                1 => 100,
-                _ => 1000,
-            }
+        if s & STATUS_LU == 0 {
+            return Some(Link::DOWN);
+        }
+        let mbps = match (self.fake_mbps.load(Ordering::Acquire), (s >> 6) & 3) {
+            (0, 0) => 10,
+            (0, 1) => 100,
+            (0, _) => 1000,
+            (fake, _) => fake,
         };
-        self.mbps.store(mbps, Ordering::Release);
-        self.link_up.swap(up, Ordering::AcqRel) != up
+        Some(Link { up: true, mbps })
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    /// Gives up on the device (once): interrupts masked, frames refused, a
+    /// link change left for the `net` thread to report, senders woken. The
+    /// device keeps its rings and buffers, which are never freed: whatever
+    /// it still writes harms nobody.
+    fn die(&self, why: &str) {
+        if self.dead.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        kwarn!("Network: {} {why}: it is out of use until the next boot", self.describe());
+        wr(self.regs, IMC, u32::MAX);
+        self.link_pending.store(true, Ordering::Release);
+        self.tx_sleepers.wake();
+    }
+
+    /// `wait_tx` for a sender already counted among the sleepers.
+    fn sleep_for_tx(&self, deadline: u64) -> bool {
+        loop {
+            // Before the looks below: what comes after them ends the sleep.
+            let seen = self.tx_sleepers.seen();
+            if self.is_dead() {
+                return true;
+            }
+            {
+                let mut tx = self.tx.lock();
+                if tx.free() > 1 || tx.reclaim() > 0 {
+                    return true;
+                }
+                wr(self.regs, IMS, IC_TXQ0);
+                // A completion before the interrupt was on: take it.
+                if tx.reclaim() > 0 {
+                    return true;
+                }
+            }
+            if !self.tx_sleepers.sleep(seen, deadline) {
+                let mut tx = self.tx.lock();
+                tx.reclaim();
+                return tx.free() > 1;
+            }
+        }
     }
 
     /// Applies a fault the test asked for to the next written-back receive
@@ -693,21 +764,22 @@ impl E1000e {
         match fault {
             Fault::RxLength(len) => rx.ring.desc.write(at + 8, len.min(0xFFFF) as u16),
             Fault::RxError => rx.ring.desc.write(at + 13, rx.ring.read8(i, 13) | RXE_CE),
-            // Refused by inject_fault: descriptors name no buffers.
-            Fault::RxUnknownBuffer => {}
+            // Never left here by inject_fault.
+            _ => {}
         }
         *slot = None;
     }
 
     fn send(&self, len: usize, csum: TxChecksum, fill: &mut dyn FnMut(&mut [u8])) -> Result<(), TxError> {
-        if self.dead.load(Ordering::Acquire) {
+        if self.is_dead() {
+            Counters::add(&self.counters.tx_errors, 1);
             return Err(TxError::Dead);
         }
         if !(HEADER..=MAX_FRAME).contains(&len) {
             Counters::add(&self.counters.tx_errors, 1);
             return Err(TxError::Length);
         }
-        if !self.link_up.load(Ordering::Acquire) {
+        if !self.link.get().up {
             Counters::add(&self.counters.tx_errors, 1);
             return Err(TxError::LinkDown);
         }
@@ -785,7 +857,14 @@ impl E1000e {
         tx.next = (data + 1) % RING;
         // The descriptors are in memory before the device is told.
         compiler_fence(Ordering::Release);
-        wr(self.regs, TDT, tx.next as u32);
+        if !tx.stalled {
+            wr(self.regs, TDT, tx.next as u32);
+        }
+        let first = tx.watch.start();
+        drop(tx);
+        if first {
+            net::wake();
+        }
         Counters::add(&self.counters.tx_frames, 1);
         Counters::add(&self.counters.tx_bytes, wire as u64);
         Ok(())
@@ -802,7 +881,7 @@ impl Device for E1000e {
     }
 
     fn link(&self) -> Link {
-        Link { up: self.link_up.load(Ordering::Acquire), mbps: self.mbps.load(Ordering::Acquire) }
+        self.link.get()
     }
 
     fn offloads(&self) -> Offloads {
@@ -818,7 +897,7 @@ impl Device for E1000e {
     }
 
     fn receive(&self, budget: usize, f: &mut dyn FnMut(&[u8], RxInfo)) -> usize {
-        if self.dead.load(Ordering::Acquire) {
+        if self.is_dead() {
             return 0;
         }
         let mut rx = self.rx.lock();
@@ -867,11 +946,11 @@ impl Device for E1000e {
         }
         // Adaptive throttling: a batch means frames come faster than the
         // thread runs; a frame or two means a lone one would wait.
-        if self.fixed_rate.load(Ordering::Acquire) == 0 {
+        if rx.fixed_rate.is_none() {
             if taken >= BULK {
-                self.set_itr(interval(RX_INTERRUPT_RATE));
+                rx.throttle(self.regs, interval(RX_INTERRUPT_RATE));
             } else if taken <= QUIET {
-                self.set_itr(0);
+                rx.throttle(self.regs, 0);
             }
         }
         taken
@@ -898,34 +977,21 @@ impl Device for E1000e {
     }
 
     fn wait_tx(&self, deadline: u64) -> bool {
-        loop {
-            {
-                let mut tx = self.tx.lock();
-                if tx.free() > 1 || tx.reclaim() > 0 {
-                    wr(self.regs, IMC, IC_TXQ0);
-                    return true;
-                }
-                self.tx_irq.store(false, Ordering::Release);
-                wr(self.regs, IMS, IC_TXQ0);
-                // A completion before the interrupt was on: take it.
-                if tx.reclaim() > 0 {
-                    wr(self.regs, IMC, IC_TXQ0);
-                    return true;
-                }
-            }
-            if self.dead.load(Ordering::Acquire) {
-                return false;
-            }
-            if self.tx_waiters.wait_timeout(|| self.tx_irq.load(Ordering::Acquire), Some(deadline), || false) != WaitResult::Satisfied {
-                let mut tx = self.tx.lock();
-                wr(self.regs, IMC, IC_TXQ0);
-                tx.reclaim();
-                return tx.free() > 1;
-            }
+        self.tx.lock().sleepers += 1;
+        let retry = self.sleep_for_tx(deadline);
+        let mut tx = self.tx.lock();
+        tx.sleepers -= 1;
+        if tx.sleepers == 0 {
+            wr(self.regs, IMC, IC_TXQ0);
         }
+        retry
     }
 
     fn rearm(&self) -> bool {
+        if self.is_dead() {
+            // Its interrupts stay off; only its link is left to report.
+            return self.link_pending.load(Ordering::Acquire);
+        }
         let rx = self.rx.lock();
         // A cause left from while it was masked would interrupt at once.
         wr(self.regs, ICR, IC_RXQ0);
@@ -938,19 +1004,84 @@ impl Device for E1000e {
     }
 
     fn take_link_event(&self) -> Option<Link> {
-        if !self.link_pending.swap(false, Ordering::AcqRel) || !self.read_link() {
+        if !self.link_pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let link = if self.is_dead() { Some(Link::DOWN) } else { self.read_link() };
+        let link = link.unwrap_or_else(|| {
+            self.die("is gone from the bus");
+            Link::DOWN
+        });
+        if !self.link.change(link) {
             return None;
         }
         Counters::add(&self.counters.link_changes, 1);
-        Some(self.link())
+        Some(link)
+    }
+
+    fn watch(&self, now: u64) -> Option<u64> {
+        if self.is_dead() {
+            return None;
+        }
+        let mut tx = self.tx.lock();
+        let due = tx.watch.due()?;
+        if now < due {
+            return Some(due);
+        }
+        tx.reclaim();
+        let (done, waiting) = (tx.done, tx.used);
+        let look = tx.watch.look(now, done, waiting, self.link.get().up);
+        drop(tx);
+        if self.read_link().is_none() {
+            self.die("is gone from the bus");
+            return None;
+        }
+        match look {
+            Look::Asleep => None,
+            Look::Again(due) => Some(due),
+            Look::Stopped => {
+                self.die(&format!("sent nothing of its {waiting} waiting descriptors in {TX_LOOKS} looks"));
+                None
+            }
+        }
     }
 
     fn inject_fault(&self, fault: Fault) -> bool {
-        if fault == Fault::RxUnknownBuffer {
-            return false;
+        match fault {
+            // Descriptors name no buffers, a frame has one, and nothing asks
+            // for a reset or changes under the driver.
+            Fault::RxUnknownBuffer | Fault::RxBuffers(_) | Fault::NeedsReset | Fault::ConfigBusy(_) => return false,
+            Fault::RxLength(_) | Fault::RxError => *self.fault.lock() = Some(fault),
+            Fault::TxStall(look_us) => {
+                let mut tx = self.tx.lock();
+                tx.stalled = true;
+                tx.watch = TxWatch::new(time::us_to_ticks(look_us));
+            }
+            Fault::LinkSpeed(mbps) => {
+                self.fake_mbps.store(mbps, Ordering::Release);
+                self.link_pending.store(true, Ordering::Release);
+                net::wake();
+            }
         }
-        *self.fault.lock() = Some(fault);
         true
+    }
+
+    fn mend(&self) {
+        self.fake_mbps.store(0, Ordering::Release);
+        {
+            let mut tx = self.tx.lock();
+            tx.watch = TxWatch::new(time::us_to_ticks(TX_LOOK_US));
+            tx.watch.start();
+            // The frames held back go out now.
+            if core::mem::take(&mut tx.stalled) {
+                wr(self.regs, TDT, tx.next as u32);
+            }
+        }
+        if self.dead.swap(false, Ordering::AcqRel) {
+            wr(self.regs, IMS, OTHER_CAUSES);
+        }
+        self.link_pending.store(true, Ordering::Release);
+        net::wake();
     }
 }
 

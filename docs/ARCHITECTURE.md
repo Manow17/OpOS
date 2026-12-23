@@ -3748,6 +3748,24 @@ may still write (rings, receive buffers) is freed only after the device is
 reset, never because a command timed out (the Phase 5 review found that
 mistake in the storage drivers).
 
+**A device that stops working** is given up on, by both drivers in the
+same way (`TxWatch` in `net.rs`). While there are frames to send the `net`
+thread looks at the device once a second (`Device::watch`; the first frame
+after a quiet second wakes it, the others pay one branch), and 30 looks in
+a row that find frames waiting, none finished and the link up mark it dead.
+Looks are counted, not time: a machine that was paused, or whose host
+slept, has made one look however long it stood still, and on a busy
+emulator a look needs the thread to have run. virtio's DEVICE_NEEDS_RESET
+(looked at on every configuration interrupt and at every look) and an
+e1000e whose registers read as ones do the same at once. Dead means: one
+warning in the log, the device's interrupts masked, link down reported to
+the stack, `TxError::Dead` for every frame and for senders asleep until a
+buffer is free, nothing received. The rings are left as they are (they are
+never freed, so what the device still writes harms nobody). **There is no
+recovery:** the drivers do not reset the device, and it stays out of use
+until the next boot, even if it would have come back by itself; hence the
+generous 30 seconds.
+
 Two devices are driven:
 
 * **virtio-net** (`virtio-net-pci` with `disable-legacy=on`), on the virtio
@@ -3792,10 +3810,14 @@ returns), `transmit(len, fill)` (the frame written by `fill` straight
 into a transmit buffer, zeroed up to 60 bytes; never waits: `Full`,
 `Length` for less than 14 or more than 1514 bytes, `LinkDown`, `Dead`),
 `reclaim`, `tx_free`, `tx_capacity`, `wait_tx(deadline)` (sleeps on the
-transmit interrupt, which is on only while someone waits), `rearm`,
-`take_link_event` and `inject_fault` (the drivers' test hooks: a
-received length or buffer the device did not report; piece 4 added
-`set_rx_buffer_length`, which makes virtio-net post short buffers).
+transmit interrupt, which is on only while someone waits: the sleepers are
+counted under the ring's lock, `TxSleepers`), `rearm`, `take_link_event`
+(up, down, or a new speed of a link that is up), `watch` (above) and
+`inject_fault` (the drivers' test hooks: a received length or buffer the
+device did not report, a device that finishes nothing or asks for a reset,
+a configuration that never holds still, a link speed; `mend` lifts those
+that last; piece 4 added `set_rx_buffer_length`, which makes virtio-net
+post short buffers).
 Only what virtio-net
 needs today is in the enums: the receive filter has one value
 (`Everything`: without its control queue virtio-net passes every frame)
@@ -3820,13 +3842,17 @@ and looks at the used ring and the configuration flag once more. The
 driver notifies the device only when its used ring does not say
 VIRTQ_USED_F_NO_NOTIFY (QEMU sets it while its transmit bottom half
 runs, so a burst costs few exits). A configuration interrupt only sets a
-flag: the thread reads the status under the configuration generation and
-reports a change once. A used element is refused and counted when its
+flag: the thread reads the status and the speed under the configuration
+generation and reports a change once. The read is tried 100 times while
+the generation moves on: then the probe fails, and later the link stays as
+it was and is read again a second later. A used element is refused and counted when its
 buffer is not one the device holds, when its length cannot hold the
 12-byte header and an Ethernet header, is longer than the buffer or than
-1514 bytes of frame, or when the header names a segmentation offload that
-was not negotiated; the buffer (if it is a real one) goes back on the
-ring. The shared transport (`virtio.rs`) gained what this needs:
+1514 bytes of frame, when the header names a segmentation offload that
+was not negotiated, or when a frame is said to be spread over more buffers
+than the longest needs at the length they were posted with (one, of 2 KiB);
+the buffer (if it is a real one) goes back on the ring, and so do the
+others of a refused frame, unread. The shared transport (`virtio.rs`) gained what this needs:
 `pop_used`, `peek_used`, `publish` and `kick` apart, `set_interrupts`,
 `mask_queue` for interrupt handlers, and the configuration generation.
 
@@ -3912,7 +3938,8 @@ descriptor `i` (two per page).
   followed at once by the next, so the test allows two an interval.
 * **Link:** STATUS.LU and SPEED (10, 100 or 1000 Mb/s; 0 while down). The
   "other" handler only notes a change; the thread reads STATUS and reports
-  it once.
+  it once. A renegotiation that is over before the thread looks shows only
+  a new speed: that is a change too.
 
 The e1000e takes an MMIO write (TDT) per frame sent, which QEMU handles at
 once; it sends about two thirds as many frames a second as virtio-net,
@@ -4044,8 +4071,9 @@ whose values are Windows's (`NetCfgInstanceId`, the GUID, upper-case
 and random, version 4, from the kernel's generator; `NetLuidIndex`;
 `*IfType` 6; `DriverDesc`) and OpOS's own `OpOSMacAddress` (how the key
 is found again; Windows finds its adapters by their device instance).
-The first time a MAC is seen the key is made, with the connection's
-name under `Control\Network\{4D36E972-...}\{GUID}\Connection\Name`.
+The first time a MAC is seen the key is made (`NNNN` the first number no
+key has, so a gap in the numbering is filled and never makes two adapters
+share a key), with the connection's name under `Control\Network\{4D36E972-...}\{GUID}\Connection\Name`.
 The LUID is the interface type in bits 48-63 and the index in bits
 24-47, as NET_LUID packs them; Ethernet indices start at 32768 (the build
 PC's `netsh interface ipv4 show interface` shows "ethernet_32768"), the

@@ -17,6 +17,9 @@ pub const STATUS_ACKNOWLEDGE: u8 = 1;
 pub const STATUS_DRIVER: u8 = 2;
 pub const STATUS_DRIVER_OK: u8 = 4;
 pub const STATUS_FEATURES_OK: u8 = 8;
+/// DEVICE_NEEDS_RESET: the device met an error it cannot recover from; it
+/// does nothing more until it is reset.
+pub const STATUS_NEEDS_RESET: u8 = 64;
 pub const STATUS_FAILED: u8 = 128;
 
 /// VIRTIO_F_VERSION_1: the device follows virtio 1.x (no legacy layout).
@@ -101,6 +104,23 @@ pub fn cap(f: &Function, cfg_type: u8) -> Option<(u64, u16)> {
     None
 }
 
+/// Times a configuration read is tried while the device keeps changing it.
+pub const CONFIG_TRIES: usize = 100;
+
+/// Runs `read` until the configuration's generation is the same before and
+/// after it, so what it read belongs together; None if that never happened
+/// in [`CONFIG_TRIES`] tries.
+pub fn read_stable<T>(mut generation: impl FnMut() -> u8, mut read: impl FnMut() -> T) -> Option<T> {
+    for _ in 0..CONFIG_TRIES {
+        let before = generation();
+        let v = read();
+        if generation() == before {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// A modern virtio-pci device's configuration structures.
 #[derive(Clone, Copy)]
 pub struct Transport {
@@ -133,6 +153,17 @@ impl Transport {
     /// Marks the device FAILED (the driver gave up on it).
     pub fn fail(&self) {
         mmio_w8(self.common + C_STATUS, STATUS_FAILED);
+    }
+
+    /// Whether the device asks for a reset (or is gone from the bus, where
+    /// every register reads as ones).
+    pub fn needs_reset(&self) -> bool {
+        mmio_r8(self.common + C_STATUS) & STATUS_NEEDS_RESET != 0
+    }
+
+    /// The number the device changes whenever its configuration does.
+    pub fn config_generation(&self) -> u8 {
+        mmio_r8(self.common + C_CONFIG_GENERATION)
     }
 
     pub fn device_features(&self) -> u64 {

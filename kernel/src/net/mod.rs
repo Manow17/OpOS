@@ -102,7 +102,10 @@ impl Sink for StackSink {
     }
 
     fn link(&self, iface: &Interface, link: Link) {
-        if link.up {
+        // A link that is up and has a new speed only did not come up: its
+        // lease goes on.
+        let was_up = with(|s, _, _| s.interface(iface.index).is_some_and(|i| i.up)).unwrap_or(false);
+        if link.up && !was_up {
             stamp(iface.index, true);
         }
         with(|s, d, now| s.set_link(now, d, iface.index, link.up));

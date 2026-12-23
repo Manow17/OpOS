@@ -33,6 +33,25 @@
 //!   header, a buffer that does not exist (virtio-net) and a receive error
 //!   (e1000e): each refused and counted, never handed on, and the ring
 //!   keeps all its buffers.
+//! * `net_virtio_merged_buffers`: frames spread over 256-byte buffers are
+//!   gathered whole; one refused, or said to take more buffers than the
+//!   longest frame needs, goes back on the ring whole.
+//! * `net_stopped_device_is_given_up_on`: a device that finishes no more
+//!   frames, or asks for a reset, is marked dead once: the stack hears its
+//!   link go down, a sender waiting for a buffer is told, frames are
+//!   refused, and the `net` thread does not spin on what still comes.
+//! * `net_tx_watch_counts_looks`: what the watch over transmissions takes
+//!   for a dead device, and what not (a slow one, a link that is down, a
+//!   machine that stood still).
+//! * `net_tx_sleepers_share_the_interrupt`: a sender that gives up waiting
+//!   for a buffer leaves the transmit interrupt on for one that waits on.
+//! * `net_link_speed_change_is_reported`: a new speed of a link that stays
+//!   up is a link change.
+//! * `net_busy_configuration_is_left_for_later`: a virtio configuration
+//!   that never holds still ends the read, the link stays as it was and is
+//!   read again later.
+//! * `net_adapter_keys_fill_gaps`: a new adapter's registry key takes the
+//!   first free number, not one another adapter has.
 //! * `net_checksum_offload`: UDP and TCP in IPv4 sent with their checksums
 //!   left to the device (or, without the offload, to the interface's
 //!   software fallback), and frames with a wrong IPv4 or UDP checksum: the
@@ -52,8 +71,9 @@
 
 use super::TestResult;
 use crate::arch::cpu;
-use crate::drivers::net::{self, Checksum, Fault, Interface, L4Checksum, Link, RxInfo, Sink, TxChecksum, TxError};
-use crate::drivers::virtio_net::{BUF, NET_HDR};
+use crate::drivers::net::{self, Checksum, Fault, Interface, L4Checksum, Link, LinkState, Look, RxInfo, Sink, TX_LOOK_US, TX_LOOKS, TxChecksum, TxError, TxWatch};
+use crate::drivers::virtio::{CONFIG_TRIES, read_stable};
+use crate::drivers::virtio_net::{BUF, NET_HDR, most_buffers};
 use crate::sched::{Mutex, WaitQueue, WaitResult};
 use crate::{fwcfg, time};
 use alloc::format;
@@ -459,6 +479,20 @@ impl Drop for LinkGuard<'_> {
             while !self.0.iface.dev.link().up && cpu::rdtsc() < deadline {
                 crate::sched::sleep_ms(5);
             }
+        }
+    }
+}
+
+/// Lifts a test's lasting faults, and waits until the link is up again.
+struct Mended<'a>(&'a Wire);
+
+impl Drop for Mended<'_> {
+    fn drop(&mut self) {
+        let d = &self.0.iface.dev;
+        d.mend();
+        let deadline = cpu::rdtsc() + time::us_to_ticks(5_000_000);
+        while !d.link().up && cpu::rdtsc() < deadline {
+            crate::sched::sleep_ms(5);
         }
     }
 }
@@ -953,6 +987,29 @@ pub fn net_virtio_merged_buffers() -> TestResult {
             check!(frames.len() == 1 && frames[0] == w.expected_rx(601, 601), "{} frame(s) handed on after the refused one, the first {} bytes", frames.len(), frames.first().map_or(0, Vec::len));
             let c2 = d.counters().snapshot();
             check!(c2.rx_errors - c1.rx_errors == 1 && c2.rx_frames - c1.rx_frames == 1, "counted {} frames, {} errors for one refused and one good", c2.rx_frames - c1.rx_frames, c2.rx_errors - c1.rx_errors);
+            // Thirty short frames wait on the ring (the first holds the
+            // `net` thread), and the device says the second is spread over
+            // nine buffers. The longest frame needs six of these: it is
+            // refused with the eight buffers after it, however little they
+            // hold, and the other frames come.
+            const CLAIMED: u32 = 9;
+            check!(most_buffers(POST, POST) == 6, "the longest frame needs {} buffers of {POST} bytes", most_buffers(POST, POST));
+            check!(most_buffers(BUF, BUF) == 1 && most_buffers(POST, 64) == 21, "{} full buffers, {} after a longer one", most_buffers(BUF, BUF), most_buffers(POST, 64));
+            sink.hold_ms.store(1500, Ordering::Release);
+            let v = w.peer("rx-burst 30 60", 60_000)?;
+            check!(v.starts_with("sent 30"), "the peer says {v:?}");
+            crate::sched::sleep_ms(200);
+            check!(d.inject_fault(Fault::RxBuffers(CLAIMED as u16)), "the driver has no hook for the buffer count");
+            check!(sink.wait_frames(30 - CLAIMED as usize, 10_000), "{} of 30 frames came", sink.count.load(Ordering::Acquire));
+            crate::sched::sleep_ms(20);
+            let got: Vec<(Option<u32>, usize)> = sink.take().iter().map(|f| (seq_of(f), f.len())).collect();
+            let want: Vec<(Option<u32>, usize)> = (0..30).filter(|s| !(1..=CLAIMED).contains(s)).map(|s| (Some(s), 60)).collect();
+            check!(got == want, "with nine buffers claimed for frame 1 the frames handed on (sequence, length) are {got:?}");
+            let c3 = d.counters().snapshot();
+            check!(c3.rx_errors - c2.rx_errors == 1 && c3.rx_merged == c2.rx_merged, "{} errors counted, {} frames gathered", c3.rx_errors - c2.rx_errors, c3.rx_merged - c2.rx_merged);
+            // Every buffer went back: more frames than the ring holds come.
+            let v = w.peer("rx-burst 600 60", 60_000)?;
+            check!(v.starts_with("sent 600") && sink.wait_frames(600, 30_000), "after the refused frame: {v:?}, {} of 600 frames", sink.count.load(Ordering::Acquire));
             Ok(())
         })();
         // Full buffers again, the ring cycled for the tests after this.
@@ -1018,5 +1075,336 @@ pub fn net_e1000e_interrupt_throttling() -> TestResult {
     }
     check!(set_rx_interrupt_rate(w.mac, None), "the driver did not make the rate adaptive again");
     kprintln!("OPOS-METRIC net_e1000e_itr frames={N} len=1514 {}", figures.join(" "));
+    Ok(())
+}
+
+/// Fills the device's transmit ring with test frames; how many it took.
+fn fill_ring(w: &Wire) -> Result<u32, String> {
+    let d = &w.iface.dev;
+    for seq in 0..=d.tx_capacity() as u32 {
+        match d.transmit(60, &mut |b| test_frame(b, PEER_MAC, w.mac, seq)) {
+            Ok(()) => {}
+            Err(TxError::Full) => return Ok(seq),
+            Err(e) => return Err(format!("frame {seq} into a stalled device: {e:?}")),
+        }
+    }
+    Err(format!("the ring took more than its {} frames", d.tx_capacity()))
+}
+
+/// Starts a thread that runs `f` and waits until it sleeps; its result is
+/// left behind the lock with the milliseconds it took.
+fn sleeping_sender<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<Arc<Mutex<Option<(T, u64)>>>, String> {
+    let out = Arc::new(Mutex::new(None));
+    let slot = out.clone();
+    let t = crate::sched::spawn("net-sender", move || {
+        let start = cpu::rdtsc();
+        let r = f();
+        *slot.lock() = Some((r, time::ticks_to_ms(cpu::rdtsc() - start)));
+    });
+    let deadline = cpu::rdtsc() + time::us_to_ticks(2_000_000);
+    while t.state() != crate::sched::State::Blocked {
+        check!(cpu::rdtsc() < deadline && out.lock().is_none(), "the sender did not wait for a transmit buffer");
+        crate::sched::sleep_ms(1);
+    }
+    Ok(out)
+}
+
+/// What a [`sleeping_sender`] left, waited for up to `timeout_ms`.
+fn sender_result<T: Clone>(out: &Mutex<Option<(T, u64)>>, timeout_ms: u64) -> Option<(T, u64)> {
+    let deadline = cpu::rdtsc() + time::us_to_ticks(timeout_ms * 1000);
+    loop {
+        if let Some(r) = out.lock().clone() {
+            return Some(r);
+        }
+        if cpu::rdtsc() > deadline {
+            return None;
+        }
+        crate::sched::sleep_ms(5);
+    }
+}
+
+pub fn net_stopped_device_is_given_up_on() -> TestResult {
+    each_wire(|w| {
+        let d = &w.iface.dev;
+        for fault in [Fault::TxStall(20_000), Fault::NeedsReset] {
+            if fault == Fault::NeedsReset && w.model == Model::E1000e {
+                // The e1000e has no such report.
+                check!(!d.inject_fault(fault), "the e1000e's driver has a hook for a reset request");
+                continue;
+            }
+            let c0 = d.counters().snapshot();
+            let sink = Collect::new();
+            let _guard = SinkGuard::set(&w.iface, sink.clone());
+            let mended = Mended(w);
+            check!(d.inject_fault(fault), "the driver has no hook for {fault:?}");
+            if matches!(fault, Fault::TxStall(_)) {
+                // A full ring, and a sender asleep until a buffer is free.
+                fill_ring(w)?;
+                let (iface, mac) = (w.iface.clone(), w.mac);
+                let sender = sleeping_sender(move || iface.send_wait(60, 20_000_000, &mut |b| test_frame(b, PEER_MAC, mac, 0)))?;
+                let r = sender_result(&sender, 15_000);
+                check!(matches!(r, Some((Err(TxError::Dead), _))), "the waiting sender was told {r:?}");
+            }
+            check!(sink.wait_links(1, 5_000), "{fault:?}: the sink heard of no link change");
+            check!(d.link() == Link::DOWN, "{fault:?}: the driver says {:?}", d.link());
+            let r = d.transmit(60, &mut |b| b.fill(0xEE));
+            check!(r == Err(TxError::Dead), "{fault:?}: sending on a dead device: {r:?}");
+            check!(d.wait_tx(cpu::rdtsc() + time::us_to_ticks(10_000_000)), "{fault:?}: waiting for a buffer of a dead device");
+            // Its frames are left on the ring, and nothing is reported
+            // again; the thread sleeps although they wait there.
+            let v = w.peer("rx-burst 20 60", 30_000)?;
+            check!(v.starts_with("sent 20"), "the peer says {v:?}");
+            let before = net::wakeups();
+            crate::sched::sleep_ms(300);
+            let woken = net::wakeups() - before;
+            check!(woken < 20, "{fault:?}: the net thread ran {woken} times in 300 ms");
+            check!(sink.count.load(Ordering::Acquire) == 0, "{fault:?}: a dead device's frames were handed on");
+            check!(*sink.links.lock() == [Link::DOWN], "{fault:?}: link events {:?}", sink.links.lock().clone());
+
+            // Mended (the hook only: a real device stays dead), the frames
+            // on both rings come, and new ones flow.
+            drop(mended);
+            check!(sink.wait_links(2, 5_000) && d.link().up, "{fault:?}: mended, link events {:?}", sink.links.lock().clone());
+            check!(sink.wait_frames(20, 10_000), "{fault:?}: mended, {} of 20 frames came", sink.count.load(Ordering::Acquire));
+            let v = w.peer("drain 200", 60_000)?;
+            check!(v.starts_with("drained "), "drain: the peer says {v:?}");
+            sink.take();
+            w.ask("echo 3");
+            for seq in 0..3 {
+                w.send(100 + seq, 100)?;
+            }
+            let v = verdict(30_000)?;
+            check!(v == "echoed 3" && sink.wait_frames(3, 5_000), "{fault:?}: mended, echo says {v:?}, {} of 3 came back", sink.count.load(Ordering::Acquire));
+            let c1 = d.counters().snapshot();
+            check!(c1.link_changes - c0.link_changes == 2, "{fault:?}: {} link changes counted", c1.link_changes - c0.link_changes);
+        }
+        Ok(())
+    })
+}
+
+pub fn net_tx_watch_counts_looks() -> TestResult {
+    const P: u64 = 1000;
+    // From the first frame on: a look at once, then one every period.
+    let started = || {
+        let mut t = TxWatch::new(P);
+        assert!(t.due().is_none() && t.start() && !t.start());
+        t
+    };
+    // Looks once a period from `now` until the answer is not Again; the
+    // looks it took (at most `most`) and the answer.
+    fn looks(t: &mut TxWatch, now: &mut u64, most: u32, mut state: impl FnMut(u32) -> (u64, usize, bool)) -> (u32, Look) {
+        for n in 1..=most {
+            let (done, waiting, up) = state(n);
+            match t.look(*now, done, waiting, up) {
+                Look::Again(due) => *now = due,
+                other => return (n, other),
+            }
+        }
+        (most, Look::Again(*now))
+    }
+
+    // Nothing waiting and nothing sent since: it sleeps until a frame is.
+    let (mut t, mut now) = (started(), 5);
+    let r = looks(&mut t, &mut now, 10, |_| (7, 0, true));
+    check!(r == (2, Look::Asleep) && t.due().is_none(), "an idle device: {r:?}");
+    check!(t.look(now + P, 7, 3, true) == Look::Asleep, "a look while asleep");
+    check!(t.start(), "asleep, a frame does not wake it");
+
+    // Frames waiting and none finished: dead at the look after the first
+    // that makes TX_LOOKS, and looks before their time count for nothing.
+    let (mut t, mut now) = (started(), 5);
+    check!(t.look(now, 7, 3, true) == Look::Again(now + P), "the first look");
+    for _ in 0..3 * TX_LOOKS {
+        check!(t.look(now + P - 1, 7, 3, true) == Look::Again(now + P), "a look before its time");
+    }
+    now += P;
+    let r = looks(&mut t, &mut now, 1000, |_| (7, 3, true));
+    check!(r == (TX_LOOKS, Look::Stopped), "a stopped device: {r:?}");
+    check!(now >= 5 + u64::from(TX_LOOKS) * P, "given up on after {now} ticks");
+
+    // One frame finished every so often is progress; so is a ring that was
+    // empty at a look.
+    let (mut t, mut now) = (started(), 5);
+    let r = looks(&mut t, &mut now, 1000, |n| (u64::from(n / (TX_LOOKS - 1)), 255, true));
+    check!(matches!(r, (1000, Look::Again(_))), "a slow device: {r:?}");
+    // While the link is down frames may wait for ever; the count starts
+    // again when it comes back.
+    let (mut t, mut now) = (started(), 5);
+    let r = looks(&mut t, &mut now, 1000, |_| (7, 3, false));
+    check!(matches!(r, (1000, Look::Again(_))), "a device without a link: {r:?}");
+    let r = looks(&mut t, &mut now, 1000, |_| (7, 3, true));
+    check!(r == (TX_LOOKS, Look::Stopped), "a stopped device whose link came back: {r:?}");
+
+    // The machine stands still for an hour with frames waiting: one look,
+    // and the device, running again too, finishes before the next.
+    let (mut t, mut now) = (started(), 5);
+    let r = looks(&mut t, &mut now, 3, |_| (7, 3, true));
+    check!(matches!(r, (3, Look::Again(_))), "before the pause: {r:?}");
+    now += 3600 * P;
+    let r = t.look(now, 7, 3, true);
+    check!(r == Look::Again(now + P), "after an hour's pause: {r:?}");
+    now += P;
+    let r = looks(&mut t, &mut now, TX_LOOKS - 1, |_| (10, 1, true));
+    check!(matches!(r.1, Look::Again(_)), "sending again after the pause: {r:?}");
+    check!(u64::from(TX_LOOKS) * TX_LOOK_US >= 20_000_000, "a device is given up on after {TX_LOOKS} looks of {TX_LOOK_US} us");
+    Ok(())
+}
+
+pub fn net_tx_sleepers_share_the_interrupt() -> TestResult {
+    each_wire(|w| {
+        let d = &w.iface.dev;
+        let mended = Mended(w);
+        // Stalled, but looked at as seldom as ever: the device is not given
+        // up on while this test lasts.
+        check!(d.inject_fault(Fault::TxStall(TX_LOOK_US)), "the driver has no hook to stall the device");
+        fill_ring(w)?;
+        const LONG_MS: u64 = 15_000;
+        let dev = d.clone();
+        let sleeper = sleeping_sender(move || dev.wait_tx(cpu::rdtsc() + time::us_to_ticks(LONG_MS * 1000)))?;
+        // A second one gives up; the device then finishes every frame.
+        check!(!d.wait_tx(cpu::rdtsc() + time::us_to_ticks(50_000)), "a buffer was free on a stalled device");
+        drop(mended);
+        let r = sender_result(&sleeper, LONG_MS + 5_000);
+        check!(matches!(r, Some((true, ms)) if ms < LONG_MS / 2), "the sender that waited on got (a buffer, after ms) {r:?}");
+        let v = w.peer("drain 200", 60_000)?;
+        check!(v.starts_with("drained "), "drain: the peer says {v:?}");
+        Ok(())
+    })
+}
+
+pub fn net_link_speed_change_is_reported() -> TestResult {
+    let l = LinkState::new(Link::DOWN);
+    let up = |mbps| Link { up: true, mbps };
+    let steps = [(up(1000), true), (up(1000), false), (up(100), true), (Link::DOWN, true), (Link { up: false, mbps: 10 }, false), (up(10), true)];
+    for (i, (now, heard)) in steps.into_iter().enumerate() {
+        check!(l.change(now) == heard && l.get() == now, "step {i}: {now:?} is reported: {}, stored {:?}", !heard, l.get());
+    }
+    each_wire(|w| {
+        let d = &w.iface.dev;
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(&w.iface, sink.clone());
+        let mended = Mended(w);
+        let (c0, first) = (d.counters().snapshot(), d.link());
+        check!(first.up && first.mbps != 100, "the link is {first:?}");
+        check!(d.inject_fault(Fault::LinkSpeed(100)), "the driver has no hook for the link's speed");
+        check!(sink.wait_links(1, 5_000), "the sink did not hear of the new speed");
+        check!(d.link() == up(100), "the driver says {:?}", d.link());
+        w.ask("echo 1");
+        w.send(1, 100)?;
+        let v = verdict(30_000)?;
+        check!(v == "echoed 1", "echo at the new speed: {v:?}");
+        drop(mended);
+        check!(sink.wait_links(2, 5_000), "the sink did not hear of the old speed again");
+        crate::sched::sleep_ms(20);
+        check!(*sink.links.lock() == [up(100), first], "link events {:?}", sink.links.lock().clone());
+        let c1 = d.counters().snapshot();
+        check!(c1.link_changes - c0.link_changes == 2, "{} link changes counted", c1.link_changes - c0.link_changes);
+        Ok(())
+    })
+}
+
+pub fn net_busy_configuration_is_left_for_later() -> TestResult {
+    // A generation that moves on at every look ends the read; one that
+    // moves on a few times only delays it, and what is read last counts.
+    let (mut g, mut reads) = (0u8, 0usize);
+    let moving = read_stable(
+        || {
+            g = g.wrapping_add(1);
+            g
+        },
+        || reads += 1,
+    );
+    check!(moving.is_none() && reads == CONFIG_TRIES, "a configuration that never holds still: {moving:?} after {reads} reads");
+    let (mut looks, mut reads) = (0u8, 0usize);
+    let settled = read_stable(
+        || {
+            looks += 1;
+            looks.min(6)
+        },
+        || {
+            reads += 1;
+            reads
+        },
+    );
+    check!(settled == Some(4), "a configuration that settles: read {settled:?}");
+
+    each_wire(|w| {
+        let d = &w.iface.dev;
+        if w.model != Model::VirtioNet {
+            check!(!d.inject_fault(Fault::ConfigBusy(true)), "the e1000e's driver has a hook for a busy configuration");
+            return Ok(());
+        }
+        let sink = Collect::new();
+        let _guard = SinkGuard::set(&w.iface, sink.clone());
+        let _link = LinkGuard(w);
+        check!(d.inject_fault(Fault::ConfigBusy(true)), "the driver has no hook for a busy configuration");
+        let r = (|| {
+            let v = w.peer("link down", 30_000)?;
+            check!(v == "link down", "the peer says {v:?}");
+            crate::sched::sleep_ms(100);
+            let before = net::wakeups();
+            crate::sched::sleep_ms(1500);
+            let woken = net::wakeups() - before;
+            check!(woken < 20, "the net thread ran {woken} times in 1500 ms");
+            check!(d.link().up && sink.links.lock().is_empty(), "the link did not stay as it was: {:?}", d.link());
+            Ok(())
+        })();
+        d.inject_fault(Fault::ConfigBusy(false));
+        r?;
+        // Nothing but the driver's own second look tells it now.
+        check!(sink.wait_links(1, 5_000) && !d.link().up, "the link was not looked at again: {:?}", d.link());
+        let v = w.peer("link up", 30_000)?;
+        check!(v == "link up" && sink.wait_links(2, 5_000), "the peer says {v:?}, {} link changes", sink.link_count.load(Ordering::Acquire));
+        Ok(())
+    })
+}
+
+pub fn net_adapter_keys_fill_gaps() -> TestResult {
+    use crate::net::config::{CLASS_KEY, NETWORK_KEY, adapter};
+    use crate::registry::{self, KEY_ALL_ACCESS, Pick};
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let open = |path: &str| registry::open(None, &wide(path), None, KEY_ALL_ACCESS).map(|k| k.0).map_err(|e| format!("open {path}: {e:#x}"));
+    // The name of the key of the adapter with `guid`.
+    let key_of = |guid: &str| -> Result<String, String> {
+        let class = open(CLASS_KEY)?;
+        let data: Vec<u8> = guid.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        for info in (0..).map_while(|i| registry::enumerate_key(&class, i).ok()) {
+            let name = String::from_utf16_lossy(&info.name);
+            let k = open(&format!("{CLASS_KEY}\\{name}"))?;
+            if registry::with_value(&k, Pick::Name(&wide("NetCfgInstanceId")), |v| v.data == data) == Ok(true) {
+                return Ok(name);
+            }
+        }
+        Err(format!("no adapter {guid} in the registry"))
+    };
+    let delete = |path: &str| registry::delete(&open(path)?).map_err(|e| format!("delete {path}: {e:#x}"));
+    let mac = |n: u8| [0x02, 0x00, 0x5E, 0x77, 0x00, n];
+    let new = |n: u8| adapter(100 + u32::from(n), "Test adapter", mac(n), "a test's adapter");
+
+    // Two adapters; the first one's key goes, and a third comes.
+    let (a, b) = (new(1), new(2));
+    let (key_a, key_b) = (key_of(&a.guid)?, key_of(&b.guid)?);
+    check!(key_a < key_b, "keys {key_a} and {key_b}");
+    delete(&format!("{CLASS_KEY}\\{key_a}"))?;
+    let c = new(3);
+    let key_c = key_of(&c.guid)?;
+    let kept = key_of(&b.guid);
+    let again = new(2);
+    // Whatever was found, nothing of the test's stays.
+    let mut guids = alloc::vec![a.guid, b.guid.clone(), c.guid];
+    if !guids.contains(&again.guid) {
+        guids.push(again.guid.clone());
+    }
+    for g in &guids {
+        if let Ok(k) = key_of(g) {
+            delete(&format!("{CLASS_KEY}\\{k}"))?;
+        }
+        delete(&format!("{NETWORK_KEY}\\{g}\\Connection"))?;
+        delete(&format!("{NETWORK_KEY}\\{g}"))?;
+    }
+    check!(kept == Ok(key_b.clone()), "the new adapter took key {key_c}, and the second one's ({key_b}) is {kept:?}");
+    check!(again.guid == b.guid && again.luid == b.luid, "the second adapter came back as {again:?}, was {b:?}");
+    check!(key_c == key_a, "the new adapter's key is {key_c}, the first free one was {key_a}");
+    check!(c.luid != b.luid, "two adapters with LUID {:#x}", c.luid);
     Ok(())
 }
