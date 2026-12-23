@@ -1,226 +1,96 @@
-//! `opos-gpu`: the graphics layer (interface L), in Direct3D 12's shape. It
-//! records commands, checks them and keeps memory alive; a back end
-//! (`opos-soft`, `opos-xe-user`) draws. ARCHITECTURE.md, "The graphics
-//! layer", has the rules.
+//! `opos-gpu`: OpOS's graphics layer. Programs, the compositor's GPU
+//! renderer and Phase 9's Direct3D draw through it; a back end (the software
+//! GPU, Intel Xe-LP) does the work. ARCHITECTURE.md, "The graphics layer",
+//! has the design.
+//!
+//! * `device.rs`: [`Device`], memory, buffers, textures;
+//! * `heap.rs`: heaps of views and samplers;
+//! * `list.rs`: [`List`], recording; `check.rs` the rules for each command,
+//!   `access.rs` those for barriers;
+//! * `queue.rs`, `fence.rs`: running lists, waiting, and how long what they
+//!   use lives;
+//! * `chain.rs`: a window's pictures;
+//! * `desc.rs`, `pipeline.rs`, `format.rs`: the rules for descriptions;
+//! * `system/`: `\Device\Gpu`, and with the feature `host` Windows' sections;
+//! * [`null`]: a back end that checks everything and draws nothing;
+//! * `suite/` (feature `suite`): the layer's tests, which run on the host and
+//!   in OpOS.
+//!
+//! # What a back end may rely on
+//!
+//! * Commands were checked: every part, area, address and view lies inside
+//!   memory of the device; formats, samples and sizes fit.
+//! * `Command::Pipeline` carries the back end's own pipeline.
+//! * What an indirect command set (root words, vertices, indices) is unset
+//!   by commands the layer adds after it.
+//! * A `Ready`, the memory, heaps and pipelines it uses and the fences of a
+//!   submission live until the queue's last signal of it.
+//! * One `submit` has at most `MAX_POINTS` waits and signals.
+//!
+//! What may surprise:
+//!
+//! * The targets of colour are all of one size; depth may be larger, as in
+//!   Direct3D 9. The colour's size counts.
+//! * `layer` and `layers` of an attachment or a view of a volume are its
+//!   slices in that mip. A view that is only read has all of them.
+//! * Offsets, rows and slices in buffers are multiples of a texel (or block),
+//!   but of 4 for texels of 12 bytes: Direct3D 12's rows are multiples of 256.
+//! * A copy between mips of blocks may end inside the smaller one's last
+//!   block; blocks are copied whole.
+//!
+//! # What it must do
+//!
+//! * `format` answers with `SAMPLED` for a depth format whose texture can be
+//!   sampled through its colour twin (D32Float as R32Float).
+//! * A `submit` that fails has done nothing.
+//! * Dropping a `BackQueue` stops it: when that returns, nothing of it runs
+//!   and every point it was given to signal is signalled.
+//! * A `Ready` keeps no memory alive (`Hold::Nothing`).
+//!
+//! # What Direct3D allows and the layer does not
+//!
+//! * Copies between blocks and texels of the same size (Bc7Unorm and
+//!   Rgba32Uint): through a buffer, by `Download` and `Upload`.
+//!
+//! The library brings no allocator and no panic handler.
 
 #![no_std]
 
 extern crate alloc;
+#[cfg(any(test, feature = "host"))]
+extern crate std;
 
+mod access;
+mod base;
+mod chain;
+mod check;
+mod desc;
+mod device;
+mod fence;
+mod format;
+mod heap;
+mod list;
+pub mod null;
+mod pipeline;
+mod queue;
+#[cfg(any(test, feature = "suite"))]
+pub mod suite;
+mod sync;
+mod system;
+
+pub use chain::Chain;
+pub use device::{Device, Hold};
+pub use fence::Fence;
+pub use heap::{SamplerHeap, ViewHeap};
+pub use list::{Finished, List};
 pub use opos_gputypes::*;
+pub use queue::Queue;
+#[cfg(any(test, feature = "host"))]
+pub use system::host;
+pub use system::kernel;
 
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use opos_winabi::gpu as abi;
-
-/// The machine's adapters, the software one last.
-pub fn adapters() -> Vec<abi::Adapter> {
-    Vec::new() // piece 4
-}
-
-/// One adapter opened. Everything made from it keeps it alive.
-#[derive(Clone)]
-pub struct Device {
-    inner: Arc<Inner>,
-}
-
-struct Inner {
-    system: Arc<dyn System>,
-    back: Arc<dyn Backend>,
-}
-
-impl Device {
-    pub fn open(adapter: u32) -> Result<Device, Error> {
-        let _ = adapter;
-        Err(Error::Unsupported)
-    }
-    /// For host tests and for running over a given system and back end.
-    pub fn over(system: Arc<dyn System>, back: Arc<dyn Backend>) -> Device {
-        Device { inner: Arc::new(Inner { system, back }) }
-    }
-    pub fn info(&self) -> &Info {
-        self.inner.back.info()
-    }
-    pub fn lost(&self) -> Option<abi::DeviceState> {
-        self.inner.system.state()
-    }
-
-    pub fn memory(&self, size: u64) -> Result<Arc<Memory>, Error> {
-        let _ = size;
-        Err(Error::Unsupported)
-    }
-    pub fn buffer(&self, size: u64) -> Result<Buffer, Error> {
-        let _ = size;
-        Err(Error::Unsupported)
-    }
-    pub fn texture(&self, desc: &TextureDesc) -> Result<Texture, Error> {
-        let _ = desc;
-        Err(Error::Unsupported)
-    }
-    pub fn layout(&self, desc: &TextureDesc) -> Result<Layout, Error> {
-        let _ = desc;
-        Err(Error::Unsupported)
-    }
-    pub fn place(&self, desc: &TextureDesc, memory: &Arc<Memory>, offset: u64) -> Result<Texture, Error> {
-        let _ = (desc, memory, offset);
-        Err(Error::Unsupported)
-    }
-    /// GPU memory of another process or device, by a section's handle.
-    pub fn import(&self, section: u64, size: u64, write: bool) -> Result<Arc<Memory>, Error> {
-        let _ = (section, size, write);
-        Err(Error::Unsupported)
-    }
-
-    pub fn views(&self, count: u32) -> Result<ViewHeap, Error> {
-        let _ = count;
-        Err(Error::Unsupported)
-    }
-    pub fn samplers(&self, count: u32) -> Result<SamplerHeap, Error> {
-        let _ = count;
-        Err(Error::Unsupported)
-    }
-    pub fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
-        let _ = desc;
-        Err(Error::Unsupported)
-    }
-    pub fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
-        let _ = desc;
-        Err(Error::Unsupported)
-    }
-    /// QUEUE_*.
-    pub fn list(&self, queue: u32, hold: Hold) -> List {
-        let _ = (queue, hold);
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn queue(&self, kind: u32) -> Result<Queue, Error> {
-        let _ = kind;
-        Err(Error::Unsupported)
-    }
-    pub fn fence(&self, value: u64) -> Result<Fence, Error> {
-        let _ = value;
-        Err(Error::Unsupported)
-    }
-    /// A fence of another process or device, by its handle, which becomes the layer's.
-    pub fn import_fence(&self, handle: u64) -> Fence {
-        let _ = handle;
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn chain(&self, window: usize, width: u32, height: u32, format: Format, buffers: u32) -> Result<Chain, Error> {
-        let _ = (window, width, height, format, buffers);
-        Err(Error::Unsupported)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Hold { Everything, Nothing }
-
-pub struct ViewHeap(());
-impl ViewHeap {
-    pub fn address(&self) -> u64 {
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn set(&self, index: u32, desc: &ViewDesc) -> Result<(), Error> {
-        let _ = (index, desc);
-        Err(Error::Unsupported)
-    }
-    pub fn copy(&self, index: u32, from: &ViewHeap, first: u32, count: u32) {
-        let _ = (index, from, first, count);
-        unimplemented!("Phase 8 piece 4")
-    }
-}
-
-pub struct SamplerHeap(());
-impl SamplerHeap {
-    pub fn address(&self) -> u64 {
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn set(&self, index: u32, desc: &SamplerDesc) -> Result<(), Error> {
-        let _ = (index, desc);
-        Err(Error::Unsupported)
-    }
-    pub fn copy(&self, index: u32, from: &SamplerHeap, first: u32, count: u32) {
-        let _ = (index, from, first, count);
-        unimplemented!("Phase 8 piece 4")
-    }
-}
-
-/// Records commands; the first mistake comes out of `finish`.
-pub struct List(());
-impl List {
-    pub fn push(&mut self, command: Command) {
-        let _ = command;
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn root(&mut self, compute: bool, first: u32, words: &[u32]) {
-        let _ = (compute, first, words);
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn root_address(&mut self, compute: bool, first: u32, address: u64) {
-        let _ = (compute, first, address);
-        unimplemented!("Phase 8 piece 4")
-    }
-    /// Mip 0, layer 0; viewport and scissor to their size.
-    pub fn targets(&mut self, color: &[&Texture], depth: Option<&Texture>) {
-        let _ = (color, depth);
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn finish(self) -> Result<Finished, Error> {
-        Err(Error::Unsupported)
-    }
-}
-
-#[derive(Clone)]
-pub struct Finished(());
-
-#[derive(Clone)]
-pub struct Queue(());
-impl Queue {
-    pub fn submit(&self, lists: &[&Finished], wait: &[(&Fence, u64)], signal: &[(&Fence, u64)]) -> Result<(), Error> {
-        let _ = (lists, wait, signal);
-        Err(Error::Unsupported)
-    }
-    /// Until everything submitted so far is over.
-    pub fn idle(&self) -> Result<(), Error> {
-        Err(Error::Unsupported)
-    }
-}
-
-#[derive(Clone)]
-pub struct Fence(());
-impl Fence {
-    pub fn handle(&self) -> u64 {
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn value(&self) -> u64 {
-        unimplemented!("Phase 8 piece 4")
-    }
-    pub fn signal(&self, value: u64) -> Result<(), Error> {
-        let _ = value;
-        Err(Error::Unsupported)
-    }
-    pub fn wait(&self, value: u64, timeout: i64) -> Result<bool, Error> {
-        let _ = (value, timeout);
-        Err(Error::Unsupported)
-    }
-    pub fn event(&self, value: u64, event: usize) -> Result<(), Error> {
-        let _ = (value, event);
-        Err(Error::Unsupported)
-    }
-}
-
-/// A window's pictures.
-pub struct Chain(());
-impl Chain {
-    pub fn texture(&self, buffer: u32) -> &Texture {
-        let _ = buffer;
-        unimplemented!("Phase 8 piece 4")
-    }
-    /// Waits for a picture the screen is done with.
-    pub fn next(&mut self) -> Result<u32, Error> {
-        Err(Error::Unsupported)
-    }
-    pub fn present(&mut self, buffer: u32, ready: (&Fence, u64), interval: u32) -> Result<(), Error> {
-        let _ = (buffer, ready, interval);
-        Err(Error::Unsupported)
-    }
+/// The adapters there are, real ones first; the software one is always
+/// there and last.
+pub fn adapters() -> alloc::vec::Vec<opos_winabi::gpu::Adapter> {
+    system::adapters()
 }
