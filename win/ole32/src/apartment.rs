@@ -21,6 +21,9 @@
 //! filter, interfaces in streams and tables (marshal.rs), class objects
 //! (classes.rs).
 //!
+//! While the last thread leaves the MTA, Windows lets no other enter; here
+//! one can, into a new MTA that has nothing to do with the one that ends.
+//!
 //! CoDecrementMTAUsage with a cookie used before hangs on Windows; here it
 //! is E_INVALIDARG.
 
@@ -59,10 +62,13 @@ pub enum Apartment {
 /// not used again. 0 is nobody's.
 pub type Home = u64;
 
+/// An apartment in one of its lives.
+pub type Place = (Apartment, Home);
+
 /// What COM keeps for a thread.
 pub struct Thread {
     /// None if the thread is in no apartment, or in the MTA implicitly.
-    apartment: Cell<Option<(Apartment, Home)>>,
+    apartment: Cell<Option<Place>>,
     /// CoInitializeEx calls not yet taken back.
     entered: Cell<u32>,
     /// OleInitialize calls not yet taken back.
@@ -177,7 +183,7 @@ pub fn thread() -> &'static Thread {
 }
 
 /// The calling thread's apartment and its number; None before CoInitialize.
-fn place() -> Option<(Apartment, Home)> {
+pub fn place() -> Option<Place> {
     if let Some(entered) = known().and_then(|t| t.apartment.get()) {
         return Some(entered);
     }
@@ -313,21 +319,23 @@ fn leave(t: &Thread) {
     }
     t.entered.set(0);
     t.apartment.set(None);
-    let a = APARTMENTS.lock();
-    let last = a.stas.is_empty() && a.mta == 0;
-    drop(a);
-    if last {
-        process_ends();
-    }
+    process_ends();
 }
 
 fn apartment_ends(apartment: Apartment, home: Home) {
     marshal::apartment_ends(home);
-    crate::classes::apartment_ends(apartment);
+    crate::classes::apartment_ends((apartment, home));
 }
 
+/// What ends with the last apartment, if that was it: another thread may have
+/// come in while it ended.
 fn process_ends() {
+    let a = APARTMENTS.lock();
+    if !a.stas.is_empty() || a.mta > 0 {
+        return;
+    }
     crate::context::process_ends();
+    drop(a);
     marshal::process_ends();
     crate::classes::process_ends();
 }
@@ -411,12 +419,9 @@ pub extern "system" fn CoDecrementMTAUsage(cookie: usize) -> i32 {
     let Some(i) = a.usages.iter().position(|u| *u == cookie) else { return E_INVALIDARG };
     a.usages.swap_remove(i);
     let ended = a.drop_mta();
-    let last = ended.is_some() && a.stas.is_empty();
     drop(a);
     if let Some(home) = ended {
         apartment_ends(Apartment::Mta, home);
-    }
-    if last {
         process_ends();
     }
     S_OK

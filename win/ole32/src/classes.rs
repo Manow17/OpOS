@@ -39,7 +39,7 @@
 //! * registered objects are for this process only: there is no service that
 //!   would hand them to others.
 
-use crate::apartment::{self, Apartment};
+use crate::apartment::{self, Apartment, Place};
 use crate::registry::{self, ERROR_FILE_NOT_FOUND, KEY_READ, MACHINE, ROOTS};
 use crate::sys::*;
 use crate::{marshal, names};
@@ -106,7 +106,7 @@ impl Model {
         NAMES.iter().find(|(name, _)| same(name)).map(|&(_, model)| model)
     }
 
-    fn lives_in(self, apartment: Apartment) -> bool {
+    fn lives_in(self, (apartment, _): Place) -> bool {
         match self {
             Model::Main => apartment::main() == Some(apartment),
             Model::Apartment => apartment != Apartment::Mta,
@@ -262,7 +262,7 @@ struct Dll {
     can_unload: Option<DllCanUnloadNow>,
     classes: Vec<Class>,
     /// Apartments that got a class object from it.
-    users: Vec<Apartment>,
+    users: Vec<Place>,
     /// It stays for a while when it has become unused.
     lasting: bool,
     /// It agreed to go; from this time on (GetTickCount64) it does.
@@ -293,7 +293,7 @@ impl Dll {
     }
 
     /// `apartment` uses class `class` of it.
-    fn used(&mut self, class: usize, apartment: Apartment, fresh: bool) -> Result<Server, i32> {
+    fn used(&mut self, class: usize, apartment: Place, fresh: bool) -> Result<Server, i32> {
         if !self.classes[class].model.lives_in(apartment) {
             return Err(E_NOINTERFACE);
         }
@@ -306,7 +306,7 @@ impl Dll {
 }
 
 /// The server (or handler: `kind`) of a class that is loaded already.
-fn loaded(clsid: &Guid, kind: u32, apartment: Apartment) -> Option<Result<Server, i32>> {
+fn loaded(clsid: &Guid, kind: u32, apartment: Place) -> Option<Result<Server, i32>> {
     DLLS.lock().iter_mut().find_map(|dll| {
         let class = dll.classes.iter().position(|c| c.clsid == *clsid && c.kind == kind)?;
         Some(dll.used(class, apartment, false))
@@ -314,7 +314,7 @@ fn loaded(clsid: &Guid, kind: u32, apartment: Apartment) -> Option<Result<Server
 }
 
 /// Loads a class's DLL, if it is not loaded.
-fn load(clsid: &Guid, entry: Entry, flags: u32, apartment: Apartment) -> Result<Server, i32> {
+fn load(clsid: &Guid, entry: Entry, flags: u32, apartment: Place) -> Result<Server, i32> {
     let Entry { file, model, kind } = entry;
     // SAFETY: a NUL-terminated name; the DLL's entry points have the types
     // that COM gives them.
@@ -352,7 +352,7 @@ fn load(clsid: &Guid, entry: Entry, flags: u32, apartment: Apartment) -> Result<
 /// Asks the DLLs that `chosen` picks whether they can go. Those that agree
 /// are no longer used by `apartment`, once their time has come, and go when
 /// nobody uses them.
-fn unload(apartment: Apartment, delay: u32, mut chosen: impl FnMut(&mut Dll) -> bool) {
+fn unload(apartment: Place, delay: u32, mut chosen: impl FnMut(&mut Dll) -> bool) {
     let mut asked = Vec::new();
     for d in DLLS.lock().iter_mut().filter_map(|d| chosen(d).then_some(d)) {
         if let Some(can_unload) = d.can_unload {
@@ -396,7 +396,7 @@ fn free(modules: Vec<usize>) {
 }
 
 /// An apartment has no thread left.
-pub fn apartment_ends(apartment: Apartment) {
+pub fn apartment_ends(apartment: Place) {
     let mut left = Vec::new();
     OBJECTS.lock().retain_mut(|o| {
         let stays = o.apartment != apartment;
@@ -435,7 +435,7 @@ pub extern "system" fn CoFreeUnusedLibraries() {
 /// usual one.
 #[unsafe(no_mangle)]
 pub extern "system" fn CoFreeUnusedLibrariesEx(delay: u32, _reserved: u32) {
-    if let Some(apartment) = apartment::current() {
+    if let Some(apartment) = apartment::place() {
         unload(apartment, if delay == u32::MAX { UNLOAD_DELAY } else { delay }, |_| true);
     }
 }
@@ -472,7 +472,7 @@ struct Object {
     /// Shared with a CoGetClassObject under way on another thread. (AddRef
     /// is the program's code: not for when the lock is held.)
     object: Arc<Com>,
-    apartment: Apartment,
+    apartment: Place,
     /// This process may use it.
     here: bool,
     /// Others may, as far as it is concerned.
@@ -490,7 +490,7 @@ static LAST_COOKIE: AtomicU32 = AtomicU32::new(0);
 static SERVER_USES: AtomicU32 = AtomicU32::new(0);
 
 /// The newest object registered for a class in this apartment.
-fn registered(clsid: &Guid, apartment: Apartment) -> Option<Arc<Com>> {
+fn registered(clsid: &Guid, apartment: Place) -> Option<Arc<Com>> {
     let mut objects = OBJECTS.lock();
     let o = objects.iter_mut().rev().find(|o| o.clsid == *clsid && o.apartment == apartment && o.here && !o.suspended)?;
     o.here = !o.single;
@@ -507,7 +507,7 @@ pub unsafe extern "system" fn CoRegisterClassObject(clsid: *const Guid, object: 
     if object.is_null() || cookie.is_null() {
         return E_INVALIDARG;
     }
-    let Some(apartment) = apartment::current() else { return CO_E_NOTINITIALIZED };
+    let Some(apartment) = apartment::place() else { return CO_E_NOTINITIALIZED };
     // SAFETY: the caller's contract.
     unsafe {
         cookie.write(0);
@@ -541,7 +541,7 @@ pub unsafe extern "system" fn CoRegisterClassObject(clsid: *const Guid, object: 
 /// CoRevokeClassObject: S_OK also for a cookie that is not this apartment's.
 #[unsafe(no_mangle)]
 pub extern "system" fn CoRevokeClassObject(cookie: u32) -> i32 {
-    let Some(apartment) = apartment::current() else { return CO_E_NOTINITIALIZED };
+    let Some(apartment) = apartment::place() else { return CO_E_NOTINITIALIZED };
     let mut objects = OBJECTS.lock();
     let gone = objects.iter().position(|o| o.cookie == cookie && o.apartment == apartment).map(|i| objects.remove(i));
     drop(objects);
@@ -561,7 +561,7 @@ pub extern "system" fn CoSuspendClassObjects() -> i32 {
 /// CoResumeClassObjects: an error if it has nothing new to tell.
 #[unsafe(no_mangle)]
 pub extern "system" fn CoResumeClassObjects() -> i32 {
-    if apartment::current().is_none() {
+    if apartment::place().is_none() {
         return S_OK;
     }
     let mut new = false;
@@ -598,8 +598,8 @@ struct Found {
 }
 
 /// Whether COM can be used here, and with this context.
-fn check(context: u32) -> Result<Apartment, i32> {
-    let apartment = apartment::current().ok_or(CO_E_NOTINITIALIZED)?;
+fn check(context: u32) -> Result<Place, i32> {
+    let apartment = apartment::place().ok_or(CO_E_NOTINITIALIZED)?;
     match context {
         c if c & INVALID != 0 => Err(E_INVALIDARG),
         c if c & NO_CUSTOM_MARSHAL != 0 => Err(E_ACCESSDENIED),
@@ -616,7 +616,7 @@ unsafe fn given(status: i32, object: *mut c_void, fresh: bool) -> Found {
 
 /// The server of a class that is loaded or in the registry, or else its
 /// handler. A server that says nonsense there counts whatever is asked for.
-fn installed(clsid: &Guid, context: u32, apartment: Apartment) -> Result<Option<Result<Server, i32>>, i32> {
+fn installed(clsid: &Guid, context: u32, apartment: Place) -> Result<Option<Result<Server, i32>>, i32> {
     if context & APPCONTAINER != 0 {
         return Ok(None);
     }
@@ -638,7 +638,7 @@ fn installed(clsid: &Guid, context: u32, apartment: Apartment) -> Result<Option<
 }
 
 /// The interface `iid` of a class's class object.
-fn class_object(clsid: &Guid, context: u32, iid: &Guid, apartment: Apartment) -> Result<Found, i32> {
+fn class_object(clsid: &Guid, context: u32, iid: &Guid, apartment: Place) -> Result<Found, i32> {
     if context & (INPROC_SERVER | APPCONTAINER) == INPROC_SERVER {
         if let Some(object) = registered(clsid, apartment) {
             return Ok(Found { object: object.query(iid).map(Some), fresh: false });
@@ -674,7 +674,7 @@ fn class_object(clsid: &Guid, context: u32, iid: &Guid, apartment: Apartment) ->
 /// Gets the interface `iid` of a class's class object and does `work` with
 /// it (`fresh`: see [`Found`]); without one, the error is `none`. If that
 /// fails, the class's handler may get its turn.
-fn activate<T>(clsid: &Guid, context: u32, iid: &Guid, apartment: Apartment, none: i32, work: &mut dyn FnMut(Com, bool) -> Result<T, i32>) -> Result<T, i32> {
+fn activate<T>(clsid: &Guid, context: u32, iid: &Guid, apartment: Place, none: i32, work: &mut dyn FnMut(Com, bool) -> Result<T, i32>) -> Result<T, i32> {
     let Found { object, fresh } = class_object(clsid, context, iid, apartment)?;
     let again = fresh || matches!(object, Ok(None));
     let error = match object.and_then(|object| work(object.ok_or(none)?, fresh)) {
