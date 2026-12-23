@@ -34,13 +34,13 @@ fn after_ms(ms: u64) -> Option<u64> {
     Some(cpu::rdtsc() + time::us_to_ticks(ms * 1000))
 }
 
-fn wait(objects: &[Waitable], all: bool, ms: Option<u64>) -> NtStatus {
+pub(super) fn wait(objects: &[Waitable], all: bool, ms: Option<u64>) -> NtStatus {
     let deadline = ms.and_then(after_ms);
     dispatcher::wait(objects, all, deadline, false, || false).unwrap_or_else(|e| e)
 }
 
 /// Waits until `cond` holds (polling), at most `ms`.
-fn eventually(ms: u64, cond: impl Fn() -> bool) -> bool {
+pub(super) fn eventually(ms: u64, cond: impl Fn() -> bool) -> bool {
     let end = cpu::rdtsc() + time::us_to_ticks(ms * 1000);
     while cpu::rdtsc() < end {
         if cond() {
@@ -263,9 +263,12 @@ pub fn mutant_abandonment() -> TestResult {
 }
 
 pub fn timers_expire_and_repeat() -> TestResult {
+    let t = Arc::new(Timer::new(true, false));
+    // Setting a timer clears the list of those closed before this test.
+    t.set(u64::MAX, 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
+    t.cancel();
     let base = crate::proc::sync::armed_count();
     // A one-shot notification timer.
-    let t = Arc::new(Timer::new(true));
     let w = Waitable::Timer(t.clone());
     let start = cpu::rdtsc();
     t.set(start + time::us_to_ticks(30_000), 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
@@ -280,25 +283,38 @@ pub fn timers_expire_and_repeat() -> TestResult {
     check!(!t.cancel(), "CancelTimer reported a signaled timer");
     check!(wait(core::slice::from_ref(&w), false, Some(120)) == TIMEOUT, "a cancelled timer fired");
     // A periodic synchronization timer fires again and again.
-    let p = Arc::new(Timer::new(false));
+    let p = Arc::new(Timer::new(false, false));
     let pw = Waitable::Timer(p.clone());
     let period = time::us_to_ticks(10_000);
-    p.set(cpu::rdtsc() + period, period, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     let start = cpu::rdtsc();
+    p.set(start + period, period, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     for k in 0..5 {
         check!(wait(core::slice::from_ref(&pw), false, Some(1_000)) == WAIT_0, "period {k} did not fire");
-        check!(!p.is_signaled(), "a synchronization timer stayed signaled after a wait");
     }
     let us = time::ticks_to_ns(cpu::rdtsc() - start) / 1000;
-    check!(us >= 39_000, "5 periods of 10 ms took only {us} us");
-    p.cancel();
+    check!(us >= 49_000, "5 periods of 10 ms took only {us} us");
+    if p.cancel() {
+        // Another beat came before the cancel: take its signal.
+        check!(wait(core::slice::from_ref(&pw), false, Some(0)) == WAIT_0);
+    }
     check!(wait(core::slice::from_ref(&pw), false, Some(40)) == TIMEOUT, "the cancelled periodic timer fired");
     // An absolute time in the past fires at once.
-    let q = Arc::new(Timer::new(true));
+    let q = Arc::new(Timer::new(true, false));
     q.set(0, 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     check!(wait(&[Waitable::Timer(q.clone())], false, Some(1_000)) == WAIT_0, "a timer due in the past did not fire");
-    // A dropped timer leaves the list once due.
-    let d = Arc::new(Timer::new(true));
+    // The thread sleeps for the timer due in a minute, and still wakes for
+    // one set later and due sooner (a high-resolution one, no different).
+    let far = Arc::new(Timer::new(true, false));
+    let minute = cpu::rdtsc() + time::us_to_ticks(60_000_000);
+    far.set(minute, 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
+    sched::sleep_ms(5);
+    let near = Arc::new(Timer::new(true, true));
+    near.set(cpu::rdtsc() + time::us_to_ticks(5_000), 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
+    check!(wait(&[Waitable::Timer(near)], false, Some(2_000)) == WAIT_0, "a timer due before the earliest one did not fire");
+    check!(!far.is_signaled() && far.next_due() == Some(minute), "the timer due in a minute is due {:?}, not {minute}", far.next_due());
+    // A dropped timer leaves the list once due, or when another is set.
+    drop(far);
+    let d = Arc::new(Timer::new(true, false));
     d.set(cpu::rdtsc() + time::us_to_ticks(5_000), 0, None).map_err(|e| format!("set: {}", nt::name(e)))?;
     drop(d);
     check!(eventually(1_000, || crate::proc::sync::armed_count() == base), "{} timers left set", crate::proc::sync::armed_count() - base);

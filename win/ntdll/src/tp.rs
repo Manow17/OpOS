@@ -34,7 +34,7 @@
 //! serves its own process only.
 
 use crate::ldr::{LdrAddRefDll, LdrUnloadDll};
-use crate::nt::{NtClose, NtCreateEvent, NtCreateThreadEx, NtQuerySystemTime, NtReleaseMutant, NtReleaseSemaphore, NtSetEvent, NtWaitForMultipleObjects};
+use crate::nt::{NtClose, NtCreateEvent, NtCreateThreadEx, NtQuerySystemTime, NtReleaseMutant, NtReleaseSemaphore, NtSetEvent, NtTestAlert, NtWaitForMultipleObjects};
 use crate::sync::{CondVar, RtlLeaveCriticalSection, SrwLock};
 use crate::teb;
 use alloc::boxed::Box;
@@ -552,6 +552,8 @@ unsafe extern "system" fn worker(pool: usize) -> u32 {
                 Kind::Wait => core::mem::transmute::<usize, WaitFn>(callback)(ip, context, o as usize, result),
             }
             finish(&mut inst);
+            // The APCs the callback queued to its own thread.
+            NtTestAlert();
             lock();
         }
         (*p).threads -= 1;
@@ -627,6 +629,9 @@ unsafe extern "system" fn timer_main(_: usize) -> u32 {
         loop {
             let t = now();
             let mut next = i64::MAX;
+            // Those due at once are queued in the order of their times,
+            // however late this thread is.
+            st().timers.sort_by_key(|&o| (*o).due);
             let mut i = 0;
             while i < st().timers.len() {
                 let o = st().timers[i];
@@ -646,7 +651,7 @@ unsafe extern "system" fn timer_main(_: usize) -> u32 {
                         post(o, 0);
                     }
                 } else {
-                    st().timers.swap_remove(i);
+                    st().timers.remove(i);
                     (*o).timer_linked = false;
                     post(o, 0);
                     unref(o, 1);

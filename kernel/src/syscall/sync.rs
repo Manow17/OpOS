@@ -48,7 +48,7 @@ pub fn query_system_time(f: &InterruptFrame, _p: &Arc<Process>) -> SysResult {
 
 // ------------------------------------------------ waitable objects ----
 
-use super::file::{insert_handle_with, read_unicode};
+use super::file::read_unicode;
 use super::{CURRENT_PROCESS, CURRENT_THREAD, object, own_process};
 use crate::mm::uaccess::write;
 use crate::proc::apc;
@@ -59,6 +59,7 @@ use crate::proc::names::{self, Kind};
 use crate::proc::sync::{Mutant, Semaphore, Timer};
 use alloc::string::String;
 use alloc::vec::Vec;
+use opos_winabi::sys::TIMER_HIGH_RESOLUTION;
 
 type InterruptFrame = crate::arch::idt::InterruptFrame;
 
@@ -92,7 +93,14 @@ pub(super) fn attributes(oa: u64) -> Result<Attributes, NtStatus> {
 
 /// Hands `o` out as a new handle written to `out`.
 pub(super) fn give(p: &Arc<Process>, out: u64, o: Object, inherit: bool) -> Result<(), NtStatus> {
-    let h = insert_handle_with(p, o, inherit)?;
+    give_access(p, out, o, inherit, handle::ALL_ACCESS)
+}
+
+/// [`give`] for a handle that grants only `access`.
+fn give_access(p: &Arc<Process>, out: u64, o: Object, inherit: bool, access: u32) -> Result<(), NtStatus> {
+    let inserted = p.handles.lock().insert_access(o, if inherit { handle::INHERIT } else { 0 }, access);
+    // (An object that did not fit is dropped here, outside the lock.)
+    let h = inserted.map_err(|(e, _)| e)?;
     if let Err(e) = write(out, h) {
         let o = p.handles.lock().remove(h);
         drop(o);
@@ -116,7 +124,7 @@ fn create_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind, make: impl FnO
         None => (make(), false),
         Some(n) => names::create(names::parse(n)?, a.case_insensitive, a.open_if, kind, make)?,
     };
-    give(p, out, o, a.inherit)?;
+    give_access(p, out, o, a.inherit, access_for(kind, arg(f, 1)? as u32))?;
     Ok(if existed { OBJECT_NAME_EXISTS } else { SUCCESS })
 }
 
@@ -126,8 +134,33 @@ fn open_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind) -> SysResult {
     write::<u64>(out, 0)?;
     let name = a.name.ok_or(OBJECT_PATH_SYNTAX_BAD)?;
     let o = names::open(names::parse(&name)?, a.case_insensitive, kind)?;
-    give(p, out, o, a.inherit)?;
+    give_access(p, out, o, a.inherit, access_for(kind, arg(f, 1)? as u32))?;
     Ok(SUCCESS)
+}
+
+const TIMER_MODIFY_STATE: u32 = 2;
+
+/// What a handle asked for `access` grants. Only a timer's is checked when
+/// it is used; the other kinds grant everything.
+fn access_for(kind: Kind, access: u32) -> u32 {
+    if matches!(kind, Kind::Timer) { timer_access(access) } else { handle::ALL_ACCESS }
+}
+
+/// The rights a timer handle asked for `access` grants, the generic ones
+/// mapped as Windows maps them for timers.
+fn timer_access(access: u32) -> u32 {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_EXECUTE: u32 = 0x2000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    let generic = |bits: u32, rights: u32| if access & bits != 0 { rights } else { 0 };
+    access & TIMER_ALL_ACCESS
+        | generic(GENERIC_READ, 0x0002_0001)
+        | generic(GENERIC_WRITE, 0x0002_0002)
+        | generic(GENERIC_EXECUTE, 0x0012_0000)
+        | generic(GENERIC_ALL | MAXIMUM_ALLOWED, TIMER_ALL_ACCESS)
 }
 
 fn write_previous(ptr: u64, v: i32) -> Result<(), NtStatus> {
@@ -220,31 +253,39 @@ pub fn release_semaphore(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 }
 
 /// NtCreateTimer(out, access, attributes, type (0 notification, 1
-/// synchronization)).
+/// synchronization; with TIMER_HIGH_RESOLUTION, a flag of OpOS's own, a
+/// high-resolution timer)).
 pub fn create_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let kind = arg(f, 3)?;
+    let kind = arg(f, 3)? as u32;
+    let (kind, high_resolution) = (kind & !TIMER_HIGH_RESOLUTION, kind & TIMER_HIGH_RESOLUTION != 0);
     if kind > 1 {
         return Err(INVALID_PARAMETER);
     }
-    create_named(f, p, Kind::Timer, || Object::Timer(Arc::new(Timer::new(kind == 0))))
+    create_named(f, p, Kind::Timer, || Object::Timer(Arc::new(Timer::new(kind == 0, high_resolution))))
 }
 
 pub fn open_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     open_named(f, p, Kind::Timer)
 }
 
+/// The timer a handle lets its holder set and cancel.
 fn timer(p: &Arc<Process>, h: u64) -> Result<Arc<Timer>, NtStatus> {
-    match object(p, h)? {
-        Object::Timer(t) => Ok(t),
+    match super::object_access(p, h)? {
+        (Object::Timer(t), access) if access & TIMER_MODIFY_STATE != 0 => Ok(t),
+        (Object::Timer(_), _) => Err(ACCESS_DENIED),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
 }
 
 /// NtSetTimer(timer, due time*, APC routine or 0, APC context, resume,
 /// period (ms), out previous state* or 0). The routine is queued as an
-/// APC to the calling thread each time the timer fires.
+/// APC to the calling thread each time the timer fires. A high-resolution
+/// timer takes no routine or context and no resume, and a refused call changes
+/// nothing, as on Windows. (kernel32 passes a tolerable delay as resume
+/// too: such timers refuse it the same way.)
 pub fn set_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let (h, due_ptr, apc, context, period, previous_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 5)? as i32, arg(f, 6)?);
+    let (h, due_ptr, apc, context) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
+    let (resume, period, previous_ptr) = (arg(f, 4)? & 0xFF != 0, arg(f, 5)? as i32, arg(f, 6)?);
     if apc != 0 && p.apc_dispatcher == 0 {
         return Err(NOT_SUPPORTED);
     }
@@ -252,6 +293,9 @@ pub fn set_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         return Err(INVALID_PARAMETER);
     }
     let t = timer(p, h)?;
+    if t.high_resolution && (apc != 0 || context != 0 || resume) {
+        return Err(INVALID_PARAMETER);
+    }
     let due = deadline(read::<i64>(due_ptr)?);
     let period = crate::time::us_to_ticks(period as u64 * 1000);
     let me = sched::current();
@@ -272,9 +316,9 @@ pub fn cancel_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 pub(super) fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
     let (o, access) = super::object_access(p, h)?;
     Ok(match o {
-        // A process handle must grant SYNCHRONIZE (a handle opened by id
-        // may not).
-        Object::Process(_) if access & super::SYNCHRONIZE == 0 => return Err(ACCESS_DENIED),
+        // A process or timer handle must grant SYNCHRONIZE (one opened by
+        // id, or made with little access, may not).
+        Object::Process(_) | Object::Timer(_) if access & super::SYNCHRONIZE == 0 => return Err(ACCESS_DENIED),
         Object::Event(e) => Waitable::Event(e),
         Object::Mutant(m) => Waitable::Mutant(m),
         Object::Semaphore(s) => Waitable::Semaphore(s),
@@ -474,10 +518,10 @@ const PROCESS_DUP_HANDLE: u32 = 0x40;
 
 /// NtDuplicateObject(source process, source handle, target process, out
 /// target handle* or 0, access, attributes, options). Both process
-/// handles need PROCESS_DUP_HANDLE. A copy of a process or thread handle has the
-/// access asked for (generic rights mapped; the source's with
-/// DUPLICATE_SAME_ACCESS), as on Windows (`duphandle.c`); OpOS checks no
-/// other kind's access, so other copies keep the source's.
+/// handles need PROCESS_DUP_HANDLE. A copy of a process, thread or timer
+/// handle has the access asked for (generic rights mapped; the source's
+/// with DUPLICATE_SAME_ACCESS), as on Windows (`duphandle.c`); OpOS checks
+/// no other kind's access, so other copies keep the source's.
 pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (sp, sh, tp, out) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
     let (attrs, options) = (arg(f, 5)? as u32, arg(f, 6)? as u32);
@@ -517,6 +561,7 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let access = match &o {
         Object::Process(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::process::process_access(arg(f, 4)? as u32),
         Object::Thread(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::threadinfo::thread_access(arg(f, 4)? as u32),
+        Object::Timer(_) if options & DUPLICATE_SAME_ACCESS == 0 => timer_access(arg(f, 4)? as u32),
         _ => access,
     };
     let new_flags = if options & DUPLICATE_SAME_ATTRIBUTES != 0 {

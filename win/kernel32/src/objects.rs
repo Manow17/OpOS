@@ -264,32 +264,44 @@ pub unsafe extern "system" fn ReleaseSemaphore(h: usize, count: i32, previous: *
 // -------------------------------------------------- waitable timers ----
 
 const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 1;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
 
-fn create_timer(sa: *const SecurityAttributes, name: &[u16], flags: u32, access: u32) -> usize {
+/// Every timer of OpOS is as exact as a high-resolution one of Windows;
+/// what the flag changes is what such a timer refuses: a name and security
+/// attributes here, and a completion routine, waking the machine and a
+/// tolerable delay when it is set (by the kernel).
+fn create_timer(sa: *const SecurityAttributes, name: Option<&[u16]>, flags: u32, access: u32) -> usize {
+    let high_resolution = flags & CREATE_WAITABLE_TIMER_HIGH_RESOLUTION != 0;
+    if flags & !(CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) != 0 || (high_resolution && (name.is_some() || !sa.is_null())) {
+        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    // Notification = 0, synchronization = 1.
+    let kind = u32::from(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET == 0) | if high_resolution { opos_winabi::sys::TIMER_HIGH_RESOLUTION } else { 0 };
     let mut h = 0;
-    // SAFETY: valid out pointer and attributes. Notification = 0.
-    let s = with_attributes(name, inherits(sa), OBJ_OPENIF, |oa| unsafe { nt::NtCreateTimer(&mut h, access, oa, u32::from(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET == 0)) });
+    // SAFETY: valid out pointer and attributes.
+    let s = with_attributes(name.unwrap_or(&[]), inherits(sa), OBJ_OPENIF, |oa| unsafe { nt::NtCreateTimer(&mut h, access, oa, kind) });
     created(s, h)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateWaitableTimerW(sa: *const SecurityAttributes, manual: i32, name: *const u16) -> usize {
-    create_timer(sa, wide_z(name), u32::from(manual != 0), TIMER_ALL_ACCESS)
+    create_timer(sa, Some(wide_z(name)), u32::from(manual != 0), TIMER_ALL_ACCESS)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateWaitableTimerA(sa: *const SecurityAttributes, manual: i32, name: *const u8) -> usize {
-    create_timer(sa, &ansi_arg(name), u32::from(manual != 0), TIMER_ALL_ACCESS)
+    create_timer(sa, Some(&ansi_arg(name)), u32::from(manual != 0), TIMER_ALL_ACCESS)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateWaitableTimerExW(sa: *const SecurityAttributes, name: *const u16, flags: u32, access: u32) -> usize {
-    create_timer(sa, wide_z(name), flags, access)
+    create_timer(sa, (!name.is_null()).then(|| wide_z(name)), flags, access)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CreateWaitableTimerExA(sa: *const SecurityAttributes, name: *const u8, flags: u32, access: u32) -> usize {
-    create_timer(sa, &ansi_arg(name), flags, access)
+    create_timer(sa, (!name.is_null()).then(|| ansi_arg(name)).as_deref(), flags, access)
 }
 
 #[unsafe(no_mangle)]
@@ -310,15 +322,22 @@ pub unsafe extern "system" fn SetWaitableTimer(h: usize, due: *const i64, period
         SetLastError(crate::error::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // SAFETY: the caller's due time; the kernel checks the rest. A
-    // completion routine needs APCs, which the kernel refuses.
-    bool_result(unsafe { nt::NtSetTimer(h, due, routine, argument, u8::from(resume != 0), period, core::ptr::null_mut()) })
+    // SAFETY: the caller's due time; the kernel checks the rest.
+    let s = unsafe { nt::NtSetTimer(h, due, routine, argument, u8::from(resume != 0), period, core::ptr::null_mut()) };
+    if s < 0 {
+        return fail(s);
+    }
+    SetLastError(0);
+    1
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn SetWaitableTimerEx(h: usize, due: *const i64, period: i32, routine: usize, argument: usize, _context: usize, _delay: u32) -> i32 {
+pub unsafe extern "system" fn SetWaitableTimerEx(h: usize, due: *const i64, period: i32, routine: usize, argument: usize, _context: usize, delay: u32) -> i32 {
+    // No timer is late on purpose, so a tolerable delay changes nothing; a
+    // high-resolution timer refuses one just as it refuses `resume`, which
+    // is how the kernel is told.
     // SAFETY: forwarded.
-    unsafe { SetWaitableTimer(h, due, period, routine, argument, 0) }
+    unsafe { SetWaitableTimer(h, due, period, routine, argument, i32::from(delay != 0)) }
 }
 
 #[unsafe(no_mangle)]

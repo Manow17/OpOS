@@ -95,7 +95,10 @@ pub fn arm(deadline: u64) {
         Mode::TscDeadline => unsafe { cpu::wrmsr(apic::MSR_TSC_DEADLINE, deadline.max(1)) },
         Mode::OneShot => {
             let delta = deadline.saturating_sub(cpu::rdtsc());
-            let ticks = (u128::from(delta) * u128::from(lapic_hz()) / u128::from(time::tsc_hz().max(1)))
+            // Rounded up: an interrupt before the deadline would find
+            // nothing due and only arm the timer again.
+            let ticks = (u128::from(delta) * u128::from(lapic_hz()))
+                .div_ceil(u128::from(time::tsc_hz().max(1)))
                 .clamp(1, u128::from(u32::MAX));
             apic::set_timer_initial(ticks as u32);
         }

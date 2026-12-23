@@ -3,8 +3,8 @@
 //!
 //! Timers are kept in one list, under the dispatcher lock, and fired by the
 //! kernel thread "timers": it sleeps until the earliest due time (or until
-//! a timer is set), then signals every timer that is due and re-arms the
-//! periodic ones.
+//! a timer due before that is set), then signals every timer that is due,
+//! in the order of their due times, and re-arms the periodic ones.
 
 use super::dispatcher::{self, DCell, Header, Waitable};
 use crate::ntstatus::*;
@@ -97,13 +97,8 @@ impl Semaphore {
 }
 
 struct TimerState {
-    /// TSC due time while set.
-    due: Option<u64>,
     /// Period in TSC ticks (0 = fires once).
     period: u64,
-    /// Changed by every set and cancel, so list entries of an earlier
-    /// setting are recognised as stale.
-    generation: u64,
     /// The completion routine of the current setting: queued as an APC to
     /// the thread that set the timer each time it fires.
     apc: Option<TimerApc>,
@@ -118,6 +113,9 @@ struct TimerApc {
 pub struct Timer {
     /// Notification (manual-reset) timer; else synchronization.
     pub(crate) manual: bool,
+    /// Made as a high-resolution timer. It fires no differently (every
+    /// timer is as exact), but NtSetTimer refuses it some arguments.
+    pub(crate) high_resolution: bool,
     /// The timer's identity in the APCs it queues: a number no other timer
     /// gets, so a new timer at the address of a closed one whose APC is
     /// still queued is not taken for it.
@@ -126,16 +124,19 @@ pub struct Timer {
     state: DCell<TimerState>,
 }
 
-/// Set timers: (due, timer, generation), in no particular order.
-static ARMED: DCell<Vec<(u64, Weak<Timer>, u64)>> = DCell::new(Vec::new());
+/// Set timers and their TSC due times, one entry each, in the order they
+/// were set.
+static ARMED: DCell<Vec<(u64, Weak<Timer>)>> = DCell::new(Vec::new());
+/// The due time the timers thread sleeps for (u64::MAX for none).
+static WAKE_AT: DCell<u64> = DCell::new(u64::MAX);
 static KICK: WaitQueue = WaitQueue::new();
 static KICKED: AtomicBool = AtomicBool::new(false);
 
 impl Timer {
-    pub fn new(manual: bool) -> Self {
+    pub fn new(manual: bool, high_resolution: bool) -> Self {
         static NEXT_ID: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        Self { manual, id, header: DCell::new(Header::new(0)), state: DCell::new(TimerState { due: None, period: 0, generation: 0, apc: None }) }
+        Self { manual, high_resolution, id, header: DCell::new(Header::new(0)), state: DCell::new(TimerState { period: 0, apc: None }) }
     }
 
     /// The timer's identity in the APCs it queues.
@@ -157,28 +158,29 @@ impl Timer {
     /// context) each expiry queues `routine(context, time low, time high)`
     /// as an APC to that thread. Returns the previous state.
     pub fn set(self: &Arc<Self>, due: u64, period: u64, apc: Option<(&Arc<Thread>, u64, u64)>) -> Result<bool, NtStatus> {
-        let old;
-        let previous = {
+        let (previous, old, sooner) = {
             let mut g = dispatcher::lock();
             let me = Arc::downgrade(self);
             let armed = ARMED.get(&mut g);
-            armed.retain(|(_, w, _)| !Weak::ptr_eq(w, &me));
             if armed.try_reserve(1).is_err() {
                 return Err(INSUFFICIENT_RESOURCES);
             }
-            old = self.drop_apc(&mut g);
+            // Closed timers go too: the thread may not look for a long time.
+            armed.retain(|(_, w)| w.strong_count() > 0 && !Weak::ptr_eq(w, &me));
+            armed.push((due, me));
+            let old = self.drop_apc(&mut g);
             let st = self.state.get(&mut g);
-            st.generation += 1;
-            st.due = Some(due);
             st.period = period;
             st.apc = apc.map(|(t, routine, context)| TimerApc { thread: Arc::downgrade(t), routine, context });
-            let generation = st.generation;
-            ARMED.get(&mut g).push((due, me, generation));
-            core::mem::replace(&mut self.header.get(&mut g).signal, 0) > 0
+            let previous = core::mem::replace(&mut self.header.get(&mut g).signal, 0) > 0;
+            (previous, old, due < *WAKE_AT.get(&mut g))
         };
         drop(old);
-        KICKED.store(true, Ordering::Release);
-        KICK.wake_all();
+        if sooner {
+            // If the thread is not asleep yet, it sees KICKED before it is.
+            KICKED.store(true, Ordering::Release);
+            KICK.wake_all();
+        }
         Ok(previous)
     }
 
@@ -188,11 +190,8 @@ impl Timer {
         let (signaled, old) = {
             let mut g = dispatcher::lock();
             let me = Arc::downgrade(self);
-            ARMED.get(&mut g).retain(|(_, w, _)| !Weak::ptr_eq(w, &me));
+            ARMED.get(&mut g).retain(|(_, w)| !Weak::ptr_eq(w, &me));
             let old = self.drop_apc(&mut g);
-            let st = self.state.get(&mut g);
-            st.generation += 1;
-            st.due = None;
             (self.header.get(&mut g).signal > 0, old)
         };
         drop(old);
@@ -203,79 +202,89 @@ impl Timer {
         let mut g = dispatcher::lock();
         self.header.get(&mut g).signal > 0
     }
+
+    /// TSC time the timer fires next, while set (for the self-tests).
+    pub fn next_due(&self) -> Option<u64> {
+        let mut g = dispatcher::lock();
+        ARMED.get(&mut g).iter().find(|(_, w)| core::ptr::eq(w.as_ptr(), self)).map(|(due, _)| *due)
+    }
 }
 
 /// Starts the thread that fires timers.
 pub fn start_timer_thread() {
-    sched::spawn("timers", || {
+    // Above every thread it wakes: user threads run at 8 (games and audio
+    // threads higher), and one that keeps a CPU busy must not hold up the
+    // timers of the others.
+    sched::spawn_with("timers", 30, None, || {
+        // Kept from pass to pass, so firing allocates nothing.
+        let (mut fired, mut targets) = (Vec::new(), Vec::new());
         loop {
-            let next = fire_expired();
+            let next = fire_expired(&mut fired, &mut targets);
+            // Outside the dispatcher lock: these may be the last references.
+            fired.clear();
+            targets.clear();
             KICK.wait_timeout(|| KICKED.swap(false, Ordering::AcqRel), next, || false);
         }
     });
 }
 
-/// Signals every due timer; returns the earliest due time left.
-fn fire_expired() -> Option<u64> {
+/// The first beat after `now` of a timer that was due at `due` (not after
+/// `now`): whole periods from `due`, however late the timer is served.
+fn next_beat(due: u64, period: u64, now: u64) -> u64 {
+    now.saturating_add(period - (now - due) % period)
+}
+
+/// Signals every due timer, in the order of their due times (in the order
+/// they were set for equal ones); returns the earliest due time left. The
+/// timers fired (with due time and place in the list) and the threads that
+/// got an APC are left in `fired` and `targets`, both empty before, for the
+/// caller to release outside the lock.
+fn fire_expired(fired: &mut Vec<(u64, usize, Arc<Timer>)>, targets: &mut Vec<Arc<Thread>>) -> Option<u64> {
+    let mut g = dispatcher::lock();
+    // Read under the lock: a pass that had to wait for it fires all that
+    // came due meanwhile.
     let now = crate::arch::cpu::rdtsc();
-    let mut fired: Vec<Arc<Timer>> = Vec::new();
-    let mut targets: Vec<Arc<Thread>> = Vec::new();
-    let next = {
-        let mut g = dispatcher::lock();
-        let armed = core::mem::take(ARMED.get(&mut g));
-        let mut keep = Vec::with_capacity(armed.len());
-        let mut next: Option<u64> = None;
-        for (due, w, generation) in armed {
-            let Some(t) = w.upgrade() else { continue };
-            let st = t.state.get(&mut g);
-            if st.generation != generation || st.due != Some(due) {
-                continue;
+    let mut armed = core::mem::take(ARMED.get(&mut g));
+    let mut next = u64::MAX;
+    armed.retain_mut(|(due, w)| {
+        if *due > now {
+            let open = w.strong_count() > 0;
+            if open {
+                next = next.min(*due);
             }
-            let mut at = due;
-            if due <= now {
-                if st.period == 0 {
-                    st.due = None;
-                } else {
-                    at = due.saturating_add(st.period);
-                    if at <= now {
-                        at = now.saturating_add(st.period);
-                    }
-                    st.due = Some(at);
-                }
-                let periodic = st.period != 0;
-                let apc = st.apc.as_ref().map(|a| (a.thread.clone(), a.routine, a.context));
-                // The timer is signaled first: a thread waiting alertably
-                // for it (the one that set it, say) takes it, and its
-                // completion routine runs at the next alertable wait, as
-                // on Windows (WAIT_OBJECT_0, not WAIT_IO_COMPLETION).
-                t.header.get(&mut g).signal = 1;
-                dispatcher::wake_waiters(&mut g, &Waitable::Timer(t.clone()));
-                if let Some((thread, routine, context)) = apc {
-                    if let Some(thread) = thread.upgrade() {
-                        let time = crate::time::now_filetime();
-                        let a = super::apc::Apc { routine, arguments: [context, time & 0xFFFF_FFFF, time >> 32], timer: t.id() };
-                        // A thread that has ended gets no more; its timer
-                        // still signals.
-                        let _ = super::apc::queue(&thread, a);
-                        targets.push(thread);
-                    }
-                }
-                if periodic {
-                    keep.push((at, w, generation));
-                    next = Some(next.map_or(at, |n| n.min(at)));
-                }
-            } else {
-                keep.push((due, w, generation));
-                next = Some(next.map_or(due, |n| n.min(due)));
-            }
-            fired.push(t);
+            return open;
         }
-        *ARMED.get(&mut g) = keep;
-        next
-    };
-    drop(fired); // outside the lock
-    drop(targets);
-    next
+        let Some(t) = w.upgrade() else { return false };
+        let period = t.state.get(&mut g).period;
+        fired.push((*due, fired.len(), t));
+        if period == 0 {
+            return false;
+        }
+        *due = next_beat(*due, period, now);
+        next = next.min(*due);
+        true
+    });
+    *ARMED.get(&mut g) = armed;
+    *WAKE_AT.get(&mut g) = next;
+    // (The stable sort may allocate.)
+    fired.sort_unstable_by_key(|(due, place, _)| (*due, *place));
+    for (_, _, t) in fired.iter() {
+        // The timer is signaled first: a thread waiting alertably for it
+        // (the one that set it, say) takes it, and its completion routine
+        // runs at the next alertable wait, as on Windows (WAIT_OBJECT_0,
+        // not WAIT_IO_COMPLETION).
+        t.header.get(&mut g).signal = 1;
+        dispatcher::wake_waiters(&mut g, &Waitable::Timer(t.clone()));
+        let apc = t.state.get(&mut g).apc.as_ref().and_then(|a| Some((a.thread.upgrade()?, a.routine, a.context)));
+        if let Some((thread, routine, context)) = apc {
+            let time = crate::time::now_filetime();
+            let a = super::apc::Apc { routine, arguments: [context, time & 0xFFFF_FFFF, time >> 32], timer: t.id() };
+            // A thread that has ended gets no more; its timer still signals.
+            let _ = super::apc::queue(&thread, a);
+            targets.push(thread);
+        }
+    }
+    (next != u64::MAX).then_some(next)
 }
 
 /// Timers set right now (for the self-tests).
