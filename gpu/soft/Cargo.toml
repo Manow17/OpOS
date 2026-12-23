@@ -19,5 +19,7 @@ opos-texture = { path = "../texture" }
 opos-raster = { path = "../raster" }
 
 [dev-dependencies]
+opos-gpu = { path = "../layer", features = ["host"] }
 opos-crew = { path = "../../desktop/crew" }
+opos-gpuscenes = { path = "../scenes" }
 opos-scene-shaders = { path = "../scenes/shaders" }
