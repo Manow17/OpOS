@@ -47,6 +47,8 @@ pub struct Params {
     pub group: u64,
     /// The id of the process creating it (0 for the kernel).
     pub parent: u64,
+    /// Its priority class (`sched::class`; 0: what its parent's gives).
+    pub class: u8,
 }
 
 /// Most bytes of strings and environment a process can be given.

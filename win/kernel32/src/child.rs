@@ -17,6 +17,9 @@
 //! none (the kernel makes it); for a console of its own that should be
 //! seen (not CREATE_NO_WINDOW), a Terminal is started to host it
 //! (`terminal.exe --console <id>`), as Windows starts its console host.
+//!
+//! The child gets the priority class the flags name (with several, the
+//! lowest), else IDLE or BELOW_NORMAL if this process has it, else NORMAL.
 
 use crate::error::{SetLastError, fail};
 use crate::file::wide_z;
@@ -306,6 +309,7 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
         | if own_std { S::CREATE_COPY_STD_HANDLES } else { 0 }
         | if flags & CREATE_SUSPENDED != 0 { S::CREATE_SUSPENDED } else { 0 }
         | if flags & CREATE_NEW_PROCESS_GROUP != 0 { S::CREATE_NEW_GROUP } else { 0 }
+        | u32::from(crate::priority::class_number(flags)) << S::CREATE_CLASS_SHIFT
         | console
         | S::CREATE_CONSOLE_ID;
     // SAFETY: valid pointers for the call; the block and environment live
@@ -339,7 +343,7 @@ pub(crate) fn start_terminal(id: u64) {
     decimal(id, &mut cmd);
     let si = StartupInfo::empty();
     let mut pi = ProcessInformation { process: 0, thread: 0, process_id: 0, thread_id: 0 };
-    if create(&[], &cmd, false, DETACHED_PROCESS, current_env(), &[], &si, &[], &[], &mut pi) != 0 {
+    if create(&[], &cmd, false, DETACHED_PROCESS | crate::priority::NORMAL_PRIORITY_CLASS, current_env(), &[], &si, &[], &[], &mut pi) != 0 {
         // SAFETY: the handles just made.
         unsafe {
             nt::NtClose(pi.process);

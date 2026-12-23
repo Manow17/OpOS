@@ -45,6 +45,7 @@ pub const FLOAT_MULTIPLE_TRAPS: NtStatus = s(0xC000_02B5);
 pub const INTEGER_DIVIDE_BY_ZERO: NtStatus = s(0xC000_0094);
 pub const INTEGER_OVERFLOW: NtStatus = s(0xC000_0095);
 pub const PRIVILEGED_INSTRUCTION: NtStatus = s(0xC000_0096);
+pub const PRIVILEGE_NOT_HELD: NtStatus = s(0xC000_0061);
 pub const INSUFFICIENT_RESOURCES: NtStatus = s(0xC000_009A);
 pub const MEMORY_NOT_ALLOCATED: NtStatus = s(0xC000_00A0);
 pub const NOT_SUPPORTED: NtStatus = s(0xC000_00BB);

@@ -26,6 +26,12 @@ struct Shared {
 /// to run after a thread on `waker_cpu` releases it. Each round waits until
 /// the wakee is really blocked, so the full wake-up path is measured.
 pub fn wake_latency(waker_cpu: usize, wakee_cpu: usize, rounds: usize) -> Latency {
+    wake_latency_at(Some(waker_cpu), Some(wakee_cpu), 12, rounds)
+}
+
+/// [`wake_latency`] for threads of `priority`, on any CPU where none is
+/// given.
+pub fn wake_latency_at(waker_cpu: Option<usize>, wakee_cpu: Option<usize>, priority: u8, rounds: usize) -> Latency {
     let shared = Arc::new(Shared {
         go: Semaphore::new(0),
         done: Semaphore::new(0),
@@ -33,7 +39,7 @@ pub fn wake_latency(waker_cpu: usize, wakee_cpu: usize, rounds: usize) -> Latenc
         samples: super::Mutex::new(Vec::with_capacity(rounds)),
     });
     let s = shared.clone();
-    let wakee = spawn_with("lat-wakee", 12, Some(wakee_cpu), move || {
+    let wakee = spawn_with("lat-wakee", priority, wakee_cpu, move || {
         for _ in 0..rounds {
             s.go.acquire();
             let t1 = cpu::rdtsc();
@@ -44,14 +50,11 @@ pub fn wake_latency(waker_cpu: usize, wakee_cpu: usize, rounds: usize) -> Latenc
     });
     let s = shared.clone();
     let wakee2 = wakee.clone();
-    let waker = spawn_with("lat-waker", 12, Some(waker_cpu), move || {
+    let waker = spawn_with("lat-waker", priority, waker_cpu, move || {
         for _ in 0..rounds {
             while wakee2.state() != State::Blocked {
-                if waker_cpu == wakee_cpu {
-                    yield_now();
-                } else {
-                    core::hint::spin_loop();
-                }
+                // It may need this CPU to get there.
+                yield_now();
             }
             sleep_us(50); // let the wakee's CPU settle into halt
             s.t0.store(cpu::rdtsc(), Ordering::Release);

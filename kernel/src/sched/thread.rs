@@ -1,12 +1,17 @@
 //! Kernel threads.
 
+use super::priority::Inputs;
 use super::wait::WaitQueue;
 use crate::mm::kstack::KernelStack;
+use crate::sync::RacyCell;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+
+/// `Thread::queued_on` of a thread in no run queue.
+pub(super) const NOWHERE: usize = usize::MAX;
 
 pub type Entry = Box<dyn FnOnce() + Send + 'static>;
 
@@ -48,8 +53,26 @@ impl State {
 pub struct Thread {
     pub id: u64,
     pub name: String,
-    /// 0-31, higher runs first (16 and above are reserved for latency-critical work).
-    pub priority: u8,
+    /// The priority it runs at: 0-31, higher runs first (16 and above are
+    /// for latency-critical work). Made of `inputs` by `priority`, the only
+    /// one that writes it.
+    pub(super) priority: AtomicU8,
+    pub(super) inputs: RacyCell<Inputs>,
+    /// `priority::BOOSTED` and `priority::MULTIMEDIA`.
+    pub(super) flags: AtomicU8,
+    /// `run_tsc` at which its boost ends.
+    pub(super) boost_end: AtomicU64,
+    /// The CPU whose run queue it is on, or `NOWHERE`, and the level there
+    /// (both change under that queue's lock).
+    pub(super) queued_on: AtomicUsize,
+    pub(super) queued_level: AtomicU8,
+    /// TSC when it last became ready.
+    pub(super) ready_since: AtomicU64,
+    /// Its level within the process's priority class (SetThreadPriority's
+    /// value; the class and it make the base priority).
+    pub level: AtomicI8,
+    /// SetThreadPriorityBoost's flag, kept for GetThreadPriorityBoost.
+    pub no_boost: AtomicBool,
     /// CPU index this thread is pinned to.
     pub affinity: Option<usize>,
     pub(super) is_idle: bool,
@@ -93,7 +116,8 @@ pub struct Thread {
 }
 
 // SAFETY: the UnsafeCell fields are only accessed by the scheduler under its
-// protocol (`rsp` by the CPU switching the thread, `entry` once at start).
+// protocol (`rsp` by the CPU switching the thread, `entry` once at start);
+// `inputs` only behind `priority::KEY`, also the raw pointers in it.
 unsafe impl Sync for Thread {}
 unsafe impl Send for Thread {}
 
@@ -111,7 +135,15 @@ impl Thread {
         Self {
             id,
             name: String::from(name),
-            priority,
+            priority: AtomicU8::new(priority),
+            inputs: Inputs::new(priority),
+            flags: AtomicU8::new(0),
+            boost_end: AtomicU64::new(0),
+            queued_on: AtomicUsize::new(NOWHERE),
+            queued_level: AtomicU8::new(0),
+            ready_since: AtomicU64::new(0),
+            level: AtomicI8::new(0),
+            no_boost: AtomicBool::new(false),
             affinity,
             is_idle,
             state: AtomicU8::new(State::Ready as u8),

@@ -48,8 +48,8 @@ fn thread_entry(b: &mut [u8], t: &crate::sched::Thread, pid: u64, tid: u64, kern
     put64(b, 0x10, t.created);
     put64(b, 0x28, pid);
     put64(b, 0x30, tid);
-    put32(b, 0x38, u32::from(t.priority));
-    put32(b, 0x3C, u32::from(t.priority));
+    put32(b, 0x38, u32::from(t.priority()));
+    put32(b, 0x3C, u32::from(super::threadinfo::reported_base(t)));
     put32(b, 0x40, t.switches.load(core::sync::atomic::Ordering::Relaxed) as u32);
     let (state, reason) = match t.state() {
         State::Ready => (STATE_READY, 0),
@@ -163,7 +163,7 @@ fn entries() -> Vec<Entry> {
             user: times.user,
             cycles: times.kernel + times.user,
             switches: times.switches,
-            priority: u32::from(crate::proc::USER_PRIORITY),
+            priority: u32::from(p.base_priority()),
             session: 1,
             handles: p.handles.lock().len() as u32,
             peak_threads: p.peak_threads() as u32,

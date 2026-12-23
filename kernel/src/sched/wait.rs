@@ -1,15 +1,12 @@
-//! Blocking synchronisation: wait queues, a sleeping mutex and a counting
-//! semaphore. All of these must be used from thread context (not from
+//! Blocking synchronisation: wait queues and a counting semaphore (the
+//! sleeping mutex is in `mutex`). All of these must be used from thread context (not from
 //! interrupt handlers, except for the wake operations).
 
 use super::thread::{State, Thread};
 use crate::sync::SpinLock;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use core::cell::UnsafeCell;
-use core::marker::PhantomData;
-use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Threads waiting for a condition.
 ///
@@ -159,77 +156,6 @@ pub enum WaitResult {
     Satisfied,
     TimedOut,
     Interrupted,
-}
-
-/// A mutual-exclusion lock that puts contending threads to sleep.
-pub struct Mutex<T> {
-    locked: AtomicBool,
-    waiters: WaitQueue,
-    data: UnsafeCell<T>,
-}
-
-// SAFETY: access to `data` is serialised by `locked`.
-unsafe impl<T: Send> Sync for Mutex<T> {}
-unsafe impl<T: Send> Send for Mutex<T> {}
-
-impl<T> Mutex<T> {
-    pub const fn new(value: T) -> Self {
-        Self { locked: AtomicBool::new(false), waiters: WaitQueue::new(), data: UnsafeCell::new(value) }
-    }
-
-    fn try_acquire(&self) -> bool {
-        self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
-    }
-
-    pub fn lock(&self) -> MutexGuard<'_, T> {
-        // Spin briefly: most critical sections are short.
-        for _ in 0..64 {
-            if self.try_acquire() {
-                return MutexGuard { m: self, _marker: PhantomData };
-            }
-            core::hint::spin_loop();
-        }
-        self.waiters.wait_until(|| self.try_acquire());
-        MutexGuard { m: self, _marker: PhantomData }
-    }
-
-    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
-        // Not `then_some`: that builds the guard either way, and dropping
-        // it unlocks the mutex its holder still holds.
-        if self.try_acquire() { Some(MutexGuard { m: self, _marker: PhantomData }) } else { None }
-    }
-}
-
-pub struct MutexGuard<'a, T> {
-    m: &'a Mutex<T>,
-    _marker: PhantomData<*const ()>,
-}
-
-// SAFETY: the guard gives `&mut T` to its holder (needs `T: Send` to move)
-// and `&T` through shared references (needs `T: Sync`).
-unsafe impl<T: Send> Send for MutexGuard<'_, T> {}
-unsafe impl<T: Sync> Sync for MutexGuard<'_, T> {}
-
-impl<T> Deref for MutexGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        // SAFETY: we hold the lock.
-        unsafe { &*self.m.data.get() }
-    }
-}
-
-impl<T> DerefMut for MutexGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        // SAFETY: we hold the lock.
-        unsafe { &mut *self.m.data.get() }
-    }
-}
-
-impl<T> Drop for MutexGuard<'_, T> {
-    fn drop(&mut self) {
-        self.m.locked.store(false, Ordering::Release);
-        self.m.waiters.wake_one();
-    }
 }
 
 /// A counting semaphore.

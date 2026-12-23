@@ -83,6 +83,7 @@ unsafe extern "system" {
     pub fn NtQueryVolumeInformationFile(file: usize, iosb: *mut IoStatus, buffer: *mut u8, length: u32, class: u32) -> i32;
     pub fn NtWaitForSingleObject(handle: usize, alertable: u8, timeout: *const i64) -> i32;
     pub fn NtQueryInformationProcess(process: usize, class: u32, buffer: *mut u8, length: u32, out_length: *mut u32) -> i32;
+    pub fn NtSetInformationProcess(process: usize, class: u32, buffer: *const u8, length: u32) -> i32;
     pub fn OpCreateUserProcess(process: *mut usize, thread: *mut usize, image: *const UnicodeString, parameters: *const u8, flags: u32, client_id: *mut u64) -> i32;
     pub fn NtDeviceIoControlFile(file: usize, event: usize, apc: usize, apc_context: usize, iosb: *mut IoStatus, code: u32, input: *const u8, input_length: u32, output: *mut u8, output_length: u32) -> i32;
 }

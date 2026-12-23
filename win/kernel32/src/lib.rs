@@ -33,6 +33,7 @@ pub mod objects;
 pub mod path;
 pub mod pipe;
 pub mod pool;
+pub mod priority;
 pub mod procinfo;
 pub mod process;
 pub mod resource;

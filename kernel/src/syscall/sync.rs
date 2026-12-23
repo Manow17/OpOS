@@ -474,7 +474,7 @@ const PROCESS_DUP_HANDLE: u32 = 0x40;
 
 /// NtDuplicateObject(source process, source handle, target process, out
 /// target handle* or 0, access, attributes, options). Both process
-/// handles need PROCESS_DUP_HANDLE. A copy of a process handle has the
+/// handles need PROCESS_DUP_HANDLE. A copy of a process or thread handle has the
 /// access asked for (generic rights mapped; the source's with
 /// DUPLICATE_SAME_ACCESS), as on Windows (`duphandle.c`); OpOS checks no
 /// other kind's access, so other copies keep the source's.
@@ -516,6 +516,7 @@ pub fn duplicate_object(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     };
     let access = match &o {
         Object::Process(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::process::process_access(arg(f, 4)? as u32),
+        Object::Thread(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::threadinfo::thread_access(arg(f, 4)? as u32),
         _ => access,
     };
     let new_flags = if options & DUPLICATE_SAME_ATTRIBUTES != 0 {

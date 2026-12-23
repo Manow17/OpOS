@@ -1235,7 +1235,7 @@ impl File {
 
     /// The lock that orders writes and size changes of the file with the
     /// reads that bring its pages into memory.
-    pub fn data_lock(&self) -> crate::sched::wait::MutexGuard<'_, ()> {
+    pub fn data_lock(&self) -> crate::sched::MutexGuard<'_, ()> {
         self.node.data.lock()
     }
 

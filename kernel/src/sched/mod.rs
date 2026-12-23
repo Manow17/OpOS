@@ -7,19 +7,28 @@
 //!   immediately.
 //! * The timer is tickless: it is only armed for the next sleeper deadline
 //!   or when another thread is waiting for the CPU.
-//! * An idle CPU steals unpinned threads from busy CPUs before halting.
+//! * An idle CPU steals unpinned threads from busy CPUs before halting, and
+//!   a queued thread moves to a CPU that runs something less important.
+//! * Priorities change at any moment and pass from those who wait for a
+//!   mutex to its holder; starved threads get a boost; multimedia threads
+//!   have a bounded share of each CPU (all in `priority`).
 //!
 //! Context switches happen with interrupts disabled. A thread is preemptible
 //! exactly when its interrupt flag is set (holding a spinlock clears it).
 //! Never block or call `schedule` while holding a spinlock.
 
 pub mod bench;
+pub mod class;
+mod mutex;
+mod priority;
 mod runqueue;
 pub mod thread;
 pub mod wait;
 
+pub use mutex::{Mutex, MutexGuard};
+pub use priority::{STARVED_MS, set_base_priority, set_multimedia};
 pub use thread::{State, Thread};
-pub use wait::{Mutex, MutexGuard, Semaphore, WaitQueue, WaitResult, block_releasing};
+pub use wait::{Semaphore, WaitQueue, WaitResult, block_releasing};
 
 use crate::arch::{apic, cpu, vectors};
 use crate::mm::kstack;
@@ -35,6 +44,9 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 use runqueue::RunQueue;
 
 pub const DEFAULT_PRIORITY: u8 = 8;
+/// Kernel threads that serve devices and timers: above every program (15 at
+/// most without avrt), below the audio mixer (24).
+pub const SERVICE_PRIORITY: u8 = 16;
 pub const MAX_PRIORITY: u8 = (runqueue::LEVELS - 1) as u8;
 pub const QUANTUM_US: u64 = 3_000;
 const NO_PRIORITY: u8 = u8::MAX;
@@ -98,6 +110,7 @@ pub struct CpuSched {
     next_wake: AtomicU64,
     /// The user address space whose page tables this CPU has loaded.
     active_aspace: RacyCell<Option<Arc<crate::mm::aspace::AddressSpace>>>,
+    share: priority::Share,
     need_resched: AtomicBool,
     timeslice_end: AtomicU64,
     current_priority: AtomicU8,
@@ -117,6 +130,7 @@ impl CpuSched {
             sleepers: SpinLock::new(Vec::new()),
             next_wake: AtomicU64::new(u64::MAX),
             active_aspace: RacyCell::new(None),
+            share: priority::Share::new(),
             need_resched: AtomicBool::new(false),
             timeslice_end: AtomicU64::new(0),
             current_priority: AtomicU8::new(0),
@@ -174,12 +188,18 @@ static GRAVEYARD: SpinLock<Vec<Arc<Thread>>> = SpinLock::new(Vec::new());
 static REAPER_WAIT: WaitQueue = WaitQueue::new();
 static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Starts the scheduler's own threads.
+pub fn start_threads() {
+    start_reaper();
+    priority::start_balancer();
+}
+
 /// Starts the thread that releases dead threads. Dropping the last
 /// reference to a dead user thread can release its process, the image the
 /// process ran and that image's file, and closing a file may sleep (on its
 /// volume's lock). That must not happen where a thread is switched out
 /// (interrupts off, possibly on the idle thread), so it happens here.
-pub fn start_reaper() {
+fn start_reaper() {
     spawn("reaper", || loop {
         REAPER_WAIT.wait_until(|| !GRAVEYARD.lock().is_empty());
         let dead = core::mem::take(&mut *GRAVEYARD.lock());
@@ -405,8 +425,9 @@ fn choose_cpu(t: &Thread) -> usize {
         return p.index;
     }
     let prio = |p: &PerCpu| p.sched.current_priority.load(Ordering::Relaxed);
+    let priority = t.priority();
     if let Some(p) = percpu::online()
-        .filter(|p| usable(p) && prio(p) < t.priority)
+        .filter(|p| usable(p) && prio(p) < priority)
         .min_by_key(|p| (prio(p), p.index != last))
     {
         return p.index;
@@ -430,16 +451,23 @@ fn preempts(cpu: &PerCpu, priority: u8) -> bool {
 
 /// Makes a ready thread runnable on some CPU.
 pub(crate) fn enqueue(t: Arc<Thread>) {
+    t.ready_since.store(cpu::rdtsc(), Ordering::Relaxed);
+    enqueue_moved(t);
+}
+
+/// [`enqueue`] for a thread that was ready before, on another queue or
+/// level.
+fn enqueue_moved(t: Arc<Thread>) {
     without_interrupts(|| {
         let target = choose_cpu(&t);
         let cpu = percpu::get(target).expect("enqueue on a CPU that does not exist");
-        let priority = t.priority;
         let unpinned = t.affinity.is_none();
-        {
+        let priority = {
             let mut rq = cpu.sched.rq.lock();
-            rq.push(t);
+            let priority = rq.push(t, target);
             cpu.sched.publish(&rq);
-        }
+            priority
+        };
         let preempt = preempts(cpu, priority);
         let me = percpu::this();
         if target == me.index {
@@ -473,22 +501,46 @@ pub fn wake(t: &Arc<Thread>) -> bool {
     woke
 }
 
-/// Takes an unpinned ready thread from another CPU's queue. A busy CPU
-/// (`from_idle == false`) skips threads that are still being switched out,
-/// so it never has to wait for another CPU.
-fn steal(cpu: &PerCpu, from_idle: bool) -> Option<Arc<Thread>> {
-    for other in percpu::online() {
-        if other.index == cpu.index || other.sched.ready_count() == 0 {
-            continue;
-        }
+/// Takes the best unpinned ready thread of at least priority `min` from
+/// another CPU's queue. A busy CPU (`from_idle == false`) skips threads that
+/// are still being switched out, so it never has to wait for another CPU.
+fn steal(cpu: &PerCpu, from_idle: bool, min: u8) -> Option<Arc<Thread>> {
+    let top = |p: &PerCpu| Some(p.sched.top_priority.load(Ordering::Relaxed)).filter(|&t| t != NO_PRIORITY && t >= min);
+    let take = |other: &PerCpu| {
         // Never called with a run-queue lock held, so this cannot deadlock.
         let mut rq = other.sched.rq.lock();
-        if let Some(t) = rq.take_unpinned(|t| from_idle || !t.on_cpu.load(Ordering::Acquire)) {
-            other.sched.publish(&rq);
-            return Some(t);
+        let t = rq.take_unpinned(min, |t| from_idle || !t.on_cpu.load(Ordering::Acquire));
+        other.sched.publish(&rq);
+        t
+    };
+    let others = || percpu::online().filter(|p| p.index != cpu.index && top(p).is_some());
+    // The queue with the best thread first; its best may be pinned.
+    let best = others().max_by_key(|p| top(p))?;
+    take(best).or_else(|| others().filter(|p| p.index != best.index).find_map(take))
+}
+
+/// Sends the best thread queued on `cpu` to a CPU that runs a less
+/// important one, if there is one. Interrupts must be disabled.
+fn spread(cpu: &PerCpu) {
+    let top = cpu.sched.top_priority.load(Ordering::Relaxed);
+    if top == NO_PRIORITY {
+        return;
+    }
+    let lowest = percpu::online()
+        .filter(|p| p.index != cpu.index && p.sched.is_ready() && !p.sched.is_idle())
+        .map(|p| p.sched.current_priority.load(Ordering::Relaxed))
+        .min();
+    if let Some(lowest) = lowest.filter(|&l| l < top) {
+        let moved = {
+            let mut rq = cpu.sched.rq.lock();
+            let t = rq.take_unpinned(lowest + 1, |t| !t.on_cpu.load(Ordering::Acquire));
+            cpu.sched.publish(&rq);
+            t
+        };
+        if let Some(t) = moved {
+            enqueue_moved(t);
         }
     }
-    None
 }
 
 /// Asks one idle CPU (other than `cpu`) to look for work to steal.
@@ -502,17 +554,41 @@ fn kick_idle_cpu(cpu: &PerCpu) {
 
 /// Chooses what runs next on `cpu`. `None` means "keep running `cur`".
 fn pick_next(cpu: &PerCpu, cur: &Arc<Thread>) -> Option<Arc<Thread>> {
+    loop {
+        let next = pick_candidate(cpu, cur)?;
+        if !priority::out_of_share(cpu, &next) {
+            return Some(next);
+        }
+        // It has a lower priority until there is new share: choose again.
+        let mut rq = cpu.sched.rq.lock();
+        rq.push(next, cpu.index);
+        cpu.sched.publish(&rq);
+    }
+}
+
+fn pick_candidate(cpu: &PerCpu, cur: &Arc<Thread>) -> Option<Arc<Thread>> {
     let s = &cpu.sched;
+    let runs_on = !cur.is_idle && cur.state() == State::Running;
+    if !runs_on && !cur.is_idle {
+        // What waits here may be less important than what waits elsewhere.
+        let top = s.top_priority.load(Ordering::Relaxed);
+        if top != NO_PRIORITY && top < cur.priority() {
+            if let Some(t) = steal(cpu, false, top + 1) {
+                return Some(t);
+            }
+        }
+    }
     let mut requeued_unpinned = false;
     let next = {
         let mut rq = s.rq.lock();
-        if !cur.is_idle && cur.state() == State::Running {
+        if runs_on {
             // Preemption or yield: only switch to an equal or better thread.
-            if !rq.highest_priority().is_some_and(|p| p >= cur.priority) {
+            if !rq.highest_priority().is_some_and(|p| p >= cur.priority()) {
                 return None;
             }
             cur.set_state(State::Ready);
-            rq.push(cur.clone());
+            cur.ready_since.store(cpu::rdtsc(), Ordering::Relaxed);
+            rq.push(cur.clone(), cpu.index);
             requeued_unpinned = cur.affinity.is_none();
         }
         let next = rq.pop_highest();
@@ -527,7 +603,7 @@ fn pick_next(cpu: &PerCpu, cur: &Arc<Thread>) -> Option<Arc<Thread>> {
     if next.is_some() {
         return next;
     }
-    if let Some(t) = steal(cpu, cur.is_idle) {
+    if let Some(t) = steal(cpu, cur.is_idle, 0) {
         return Some(t);
     }
     if cur.is_idle {
@@ -545,9 +621,10 @@ pub fn schedule() {
     cpu::disable_interrupts();
     let cpu = percpu::this();
     let s = &cpu.sched;
-    s.need_resched.store(false, Ordering::Relaxed);
     // SAFETY: own CPU, interrupts disabled.
     let cur = unsafe { (*s.current.get()).as_ref().expect("scheduler not initialised") };
+    priority::expire(cpu, cur);
+    s.need_resched.store(false, Ordering::Relaxed);
     let cur_ptr = Arc::as_ptr(cur);
     match pick_next(cpu, cur) {
         Some(next) if Arc::as_ptr(&next) != cur_ptr => {
@@ -582,13 +659,15 @@ fn switch_to(cpu: &'static PerCpu, next: Arc<Thread>) {
     while next.on_cpu.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
-    next.on_cpu.store(true, Ordering::Relaxed);
-    next.set_state(State::Running);
     next.last_cpu.store(cpu.index, Ordering::Relaxed);
+    // First that it is here, then its priority: see `priority`.
+    next.on_cpu.store(true, Ordering::SeqCst);
+    next.set_state(State::Running);
     let now = cpu::rdtsc();
     next.slice_start.store(now, Ordering::Relaxed);
     next.switches.fetch_add(1, Ordering::Relaxed);
-    s.current_priority.store(next.priority, Ordering::Relaxed);
+    s.current_priority.store(next.priority(), Ordering::Relaxed);
+    s.share.switch(next.has(priority::MULTIMEDIA), now);
     s.current_is_idle.store(next.is_idle, Ordering::Relaxed);
     s.timeslice_end.store(now + quantum_ticks(), Ordering::Relaxed);
     cpu.stats.context_switches.fetch_add(1, Ordering::Relaxed);
@@ -655,6 +734,25 @@ fn finish_switch() {
             drop(prev);
         }
     }
+    spread(cpu);
+}
+
+/// Takes over the running thread's priority after a change; true if
+/// something else should run now. Interrupts must be disabled.
+fn refresh_current(cpu: &PerCpu) -> bool {
+    let s = &cpu.sched;
+    // SAFETY: own CPU, interrupts disabled.
+    let Some(cur) = (unsafe { (*s.current.get()).as_deref() }) else { return false };
+    let priority = cur.priority();
+    s.current_priority.store(priority, Ordering::Relaxed);
+    s.share.switch(cur.has(priority::MULTIMEDIA), cpu::rdtsc());
+    let top = s.top_priority.load(Ordering::Relaxed);
+    let better = top != NO_PRIORITY && (s.is_idle() || top > priority);
+    if better {
+        s.need_resched.store(true, Ordering::Relaxed);
+    }
+    rearm(cpu);
+    better
 }
 
 #[unsafe(no_mangle)]
@@ -683,6 +781,7 @@ pub fn exit_current() -> ! {
     assert!(!me.is_idle, "the idle thread cannot exit");
     // Abandons its mutants and satisfies waits for the thread.
     crate::proc::dispatcher::thread_ended(me);
+    priority::thread_ended(me);
     me.set_state(State::Dead);
     me.exited.wake_all();
     schedule();
@@ -760,7 +859,11 @@ pub fn sleep_ms(ms: u64) {
 /// Must be called with interrupts disabled.
 fn rearm(cpu: &PerCpu) {
     let s = &cpu.sched;
-    let mut deadline = s.next_wake.load(Ordering::Relaxed);
+    let mut deadline = s.next_wake.load(Ordering::Relaxed).min(s.share.deadline());
+    // SAFETY: own CPU, interrupts disabled.
+    if let Some(cur) = unsafe { (*s.current.get()).as_deref() } {
+        deadline = deadline.min(priority::boost_deadline(cur));
+    }
     // Only a waiting thread that could actually take over needs a time slice;
     // arming for lower-priority waiters would fire again and again.
     if s.slice_contended() {
@@ -798,24 +901,23 @@ pub(crate) fn on_timer() {
             None => break,
         }
     }
-    if s.slice_contended() && now >= s.timeslice_end.load(Ordering::Relaxed) {
+    // SAFETY: own CPU, interrupts disabled.
+    let over = unsafe { (*s.current.get()).as_deref() }.is_some_and(|cur| priority::on_timer(s, cur, now));
+    if over || s.slice_contended() && now >= s.timeslice_end.load(Ordering::Relaxed) {
         s.need_resched.store(true, Ordering::Relaxed);
     }
     rearm(cpu);
 }
 
-/// Reschedule IPI: another CPU queued work here.
+/// Reschedule IPI: another CPU queued work here, or changed the priority of
+/// the running thread.
 pub(crate) fn on_reschedule_ipi() {
     let cpu = percpu::this();
     let s = &cpu.sched;
     if !s.is_ready() {
         return;
     }
-    let top = s.top_priority.load(Ordering::Relaxed);
-    if top != NO_PRIORITY && (s.is_idle() || top > s.current_priority.load(Ordering::Relaxed)) {
-        s.need_resched.store(true, Ordering::Relaxed);
-    }
-    rearm(cpu);
+    refresh_current(cpu);
 }
 
 /// Called with interrupts off on every entry to the kernel from user mode
@@ -875,9 +977,9 @@ pub fn idle_loop() -> ! {
         // or the enqueuing CPU sees us idle and kicks us.
         core::sync::atomic::fence(Ordering::SeqCst);
         if s.ready_count() == 0 && !s.need_resched() {
-            if let Some(t) = steal(cpu, true) {
+            if let Some(t) = steal(cpu, true, 0) {
                 let mut rq = s.rq.lock();
-                rq.push(t);
+                rq.push(t, cpu.index);
                 s.publish(&rq);
             }
         }

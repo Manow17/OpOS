@@ -1673,6 +1673,20 @@ pub mod sys {
     /// OpCreateUserProcess: write the id of the console made for the child
     /// (0 if none was) after the CLIENT_ID, as a third u64.
     pub const CREATE_CONSOLE_ID: u32 = 0x40;
+    /// OpCreateUserProcess: the child's PROCESS_PRIORITY_CLASS number in
+    /// bits 8-10; 0: what its parent's class gives.
+    pub const CREATE_CLASS_SHIFT: u32 = 8;
+
+    /// NtSetInformationThread's classes of OpOS's own; both take a u32.
+    ///
+    /// avrt's: the thread's priority as a multimedia thread, 16 to 23, for
+    /// a bounded share of each processor; 0: an ordinary thread again. The
+    /// mixer alone may ask for 24, for its own threads and with no such
+    /// bound (STATUS_ACCESS_DENIED for others).
+    pub const THREAD_MULTIMEDIA_PRIORITY: u32 = 0x4F01;
+    /// SetThreadPriority's background mode, for the calling thread: 1
+    /// begins it, 0 ends it (STATUS_UNSUCCESSFUL if that is so already).
+    pub const THREAD_BACKGROUND_MODE: u32 = 0x4F02;
 }
 
 /// Byte offsets in the x64 TEB (0x1838 bytes; OpOS maps two pages).

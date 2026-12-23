@@ -133,7 +133,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     let ioapics = ioapic::init();
     let timer_mode = timer::init_bsp();
     sched::init_bsp();
-    sched::start_reaper();
+    sched::start_threads();
     proc::sync::start_timer_thread();
     bsp.stats.online_tsc.store(cpu::rdtsc(), Ordering::Relaxed);
     bsp.online.store(true, Ordering::Release);

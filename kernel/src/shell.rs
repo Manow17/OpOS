@@ -789,7 +789,7 @@ fn threads() {
             t.id,
             t.name,
             t.state().name(),
-            t.priority,
+            t.priority(),
             t.last_cpu(),
             time::ticks_to_ms(t.run_time())
         );

@@ -13,17 +13,17 @@ const CURRENT_PROCESS: usize = usize::MAX;
 /// THREAD_BASIC_INFORMATION.
 #[repr(C)]
 #[derive(Default)]
-struct BasicInformation {
+pub(crate) struct BasicInformation {
     exit_status: i32,
     teb: usize,
     process_id: usize,
-    thread_id: usize,
+    pub(crate) thread_id: usize,
     affinity: usize,
     priority: i32,
-    base_priority: i32,
+    pub(crate) base_priority: i32,
 }
 
-fn basic(h: usize) -> Option<BasicInformation> {
+pub(crate) fn basic(h: usize) -> Option<BasicInformation> {
     let mut b = BasicInformation::default();
     // SAFETY: a buffer of the class's size.
     let s = unsafe { nt::NtQueryInformationThread(h, 0, (&raw mut b).cast(), size_of::<BasicInformation>() as u32, core::ptr::null_mut()) };
@@ -98,26 +98,6 @@ pub extern "system" fn ResumeThread(h: usize) -> u32 {
         return u32::MAX;
     }
     previous
-}
-
-// ------------------------------------- what the scheduler does not have ----
-
-const THREAD_PRIORITY_NORMAL: i32 = 0;
-
-/// Every thread runs at normal priority: OpOS's scheduler has none.
-#[unsafe(no_mangle)]
-pub extern "system" fn GetThreadPriority(_h: usize) -> i32 {
-    THREAD_PRIORITY_NORMAL
-}
-
-/// Setting the priority it already has succeeds; others cannot be given.
-#[unsafe(no_mangle)]
-pub extern "system" fn SetThreadPriority(_h: usize, priority: i32) -> i32 {
-    if priority == THREAD_PRIORITY_NORMAL {
-        return 1;
-    }
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    0
 }
 
 /// Raises the suspend count of a thread of this process; returns the

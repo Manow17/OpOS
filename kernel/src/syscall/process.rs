@@ -9,11 +9,12 @@ use crate::ntstatus::*;
 use crate::proc::handle::Object;
 use crate::proc::params::{MAX_PARAMS, Params};
 use crate::proc::{self, Process};
+use crate::sched::class;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_winabi::params as off;
-use opos_winabi::sys::{CREATE_CONSOLE_ID, CREATE_COPY_STD_HANDLES, CREATE_INHERIT_HANDLES, CREATE_NEW_CONSOLE, CREATE_NEW_GROUP, CREATE_NO_CONSOLE, CREATE_SUSPENDED};
+use opos_winabi::sys::{CREATE_CLASS_SHIFT, CREATE_CONSOLE_ID, CREATE_COPY_STD_HANDLES, CREATE_INHERIT_HANDLES, CREATE_NEW_CONSOLE, CREATE_NEW_GROUP, CREATE_NO_CONSOLE, CREATE_SUSPENDED};
 
 /// STARTUPINFO's STARTF_USESTDHANDLES, as carried in WindowFlags.
 const STARTF_USESTDHANDLES: u32 = 0x100;
@@ -103,8 +104,12 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
     let (out_process, out_thread, image, params_ptr, flags, client_id) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as u32, arg(f, 5)?);
     write::<u64>(out_process, 0)?;
     write::<u64>(out_thread, 0)?;
-    let known = CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES | CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE | CREATE_NEW_GROUP | CREATE_CONSOLE_ID;
-    if flags & !known != 0 || flags & (CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE) == CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE {
+    let known = CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES | CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE | CREATE_NEW_GROUP | CREATE_CONSOLE_ID | 7 << CREATE_CLASS_SHIFT;
+    let class = match (flags >> CREATE_CLASS_SHIFT & 7) as u8 {
+        class::REALTIME => class::HIGH,
+        c => c,
+    };
+    if flags & !known != 0 || class > class::ABOVE_NORMAL || flags & (CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE) == CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE {
         return Err(INVALID_PARAMETER);
     }
     // The program: `\??\C:\dir\app.exe` (or a plain DOS path).
@@ -146,6 +151,7 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
         console: None,
         group: 0,
         parent: 0,
+        class,
     };
     let suspended = flags & CREATE_SUSPENDED != 0;
     let console = if flags & CREATE_NEW_CONSOLE != 0 {
@@ -195,11 +201,15 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
 const PROCESS_DEFAULT_HARD_ERROR_MODE: u32 = 12;
 const PROCESS_TLS_INFORMATION: u32 = 35;
 
-/// NtSetInformationProcess: the default hard-error mode, and
-/// ProcessTlsInformation (ntdll's loader, giving every thread's static TLS
-/// vector a block for a DLL loaded later; see `tls_information`).
+/// NtSetInformationProcess: the default hard-error mode, the priorities
+/// (see [`set_priority`]) and ProcessTlsInformation (ntdll's loader, giving
+/// every thread's static TLS vector a block for a DLL loaded later; see
+/// `tls_information`).
 pub fn set_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, class, buf, len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32);
+    if matches!(class, PROCESS_BASE_PRIORITY | PROCESS_PRIORITY_CLASS | PROCESS_PRIORITY_BOOST) {
+        return set_priority(p, h, class, buf, len);
+    }
     let Object::Process(q) = object(p, h)? else { return Err(OBJECT_TYPE_MISMATCH) };
     match class {
         PROCESS_DEFAULT_HARD_ERROR_MODE => {
@@ -217,6 +227,53 @@ pub fn set_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Pro
         }
         _ => Err(INVALID_INFO_CLASS),
     }
+}
+
+const PROCESS_BASE_PRIORITY: u32 = 5;
+const PROCESS_PRIORITY_CLASS: u32 = 18;
+const PROCESS_PRIORITY_BOOST: u32 = 22;
+
+/// ProcessBasePriority (an i32: 1 up to what the base is now, more needs a
+/// privilege no program has), ProcessPriorityClass (a byte that says
+/// whether the process is in the foreground, which nothing here uses, and
+/// the class) and ProcessPriorityBoost (a u32, not 0: no boost). Errors
+/// come in Windows's order (prioclass.c).
+fn set_priority(p: &Arc<Process>, h: u64, class: u32, buf: u64, len: u32) -> SysResult {
+    const PROCESS_SET_INFORMATION: u32 = 0x200;
+    if class == PROCESS_PRIORITY_CLASS {
+        if len != 2 {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        let [_foreground, number] = read::<u16>(buf)?.to_le_bytes();
+        let q = super::process_with(p, h, PROCESS_SET_INFORMATION)?;
+        match number {
+            class::REALTIME => return Err(PRIVILEGE_NOT_HELD),
+            0..=class::ABOVE_NORMAL => q.set_priority_class(number),
+            _ => return Err(INVALID_PARAMETER),
+        }
+        return Ok(SUCCESS);
+    }
+    if len != 4 {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    if buf % 4 != 0 {
+        return Err(DATATYPE_MISALIGNMENT);
+    }
+    let value = read::<u32>(buf)?;
+    // The highest bit asks for the foreground's quantum.
+    let base = value & 0x7FFF_FFFF;
+    if class == PROCESS_BASE_PRIORITY && !(1..=31).contains(&base) {
+        return Err(INVALID_PARAMETER);
+    }
+    let q = super::process_with(p, h, PROCESS_SET_INFORMATION)?;
+    if class == PROCESS_PRIORITY_BOOST {
+        q.set_no_boost(value != 0);
+    } else if base > u32::from(q.base_priority()) {
+        return Err(PRIVILEGE_NOT_HELD);
+    } else {
+        q.set_base_priority(base as u8);
+    }
+    Ok(SUCCESS)
 }
 
 /// PROCESS_TLS_INFORMATION, as Windows lays it out: Flags (0),
@@ -437,6 +494,21 @@ pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<P
             put(96, c.private_working_set);
             return reply(buf, len, out_len, &b);
         }
+        PROCESS_PRIORITY_CLASS => {
+            if len != 2 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            return reply(buf, len, out_len, &[0, q.priority_class()]);
+        }
+        PROCESS_PRIORITY_BOOST => {
+            if len != 4 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            if buf % 4 != 0 {
+                return Err(DATATYPE_MISALIGNMENT);
+            }
+            return reply(buf, len, out_len, &u32::from(q.no_boost()).to_le_bytes());
+        }
         PROCESS_IMAGE_FILE_NAME_WIN32 => return reply_string(buf, len, out_len, &q.image_path()),
         // SECTION_IMAGE_INFORMATION: exactly its size, 4-aligned (as
         // measured on Windows, procimage.c).
@@ -475,7 +547,7 @@ pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<P
     b[8..16].copy_from_slice(&q.peb.to_le_bytes());
     let affinity: u64 = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
     b[16..24].copy_from_slice(&affinity.to_le_bytes());
-    b[24..28].copy_from_slice(&8i32.to_le_bytes());
+    b[24..28].copy_from_slice(&i32::from(q.base_priority()).to_le_bytes());
     b[32..40].copy_from_slice(&q.pid.to_le_bytes());
     b[40..48].copy_from_slice(&q.parent.to_le_bytes());
     uaccess::copy_to_user(buf, &b)?;

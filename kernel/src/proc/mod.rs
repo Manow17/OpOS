@@ -22,6 +22,7 @@ pub mod handle;
 pub mod image;
 pub mod names;
 pub mod params;
+mod priority;
 pub mod sync;
 
 use crate::arch::fpu::FpuState;
@@ -30,17 +31,16 @@ use crate::arch::{cpu, syscall};
 use crate::mm::aspace::{self, AddressSpace, Fault, Kind, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, prot};
 use crate::mm::{PAGE_SIZE, kstack, pmm, uaccess};
 use crate::ntstatus::*;
-use crate::sched::{self, Thread, WaitQueue};
+use crate::sched::{self, Thread, WaitQueue, class};
 use crate::sync::SpinLock;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use handle::HandleTable;
 use image::Image;
 
-pub const USER_PRIORITY: u8 = 8;
 /// Most threads one process can have at a time.
 pub const MAX_THREADS: usize = 1024;
 /// Most processes that can exist at a time.
@@ -81,6 +81,8 @@ pub struct Process {
     pub teb_lock: sched::Mutex<()>,
     /// ProcessDefaultHardErrorMode (SetErrorMode's flags).
     pub hard_error_mode: AtomicU32,
+    /// Its priority class and what goes with it.
+    priority: priority::Priority,
     /// I/O requests of the process's threads that have not completed.
     pub io: SpinLock<Vec<Arc<crate::io::Irp>>>,
     /// The console the process is attached to (see `wincon`).
@@ -203,6 +205,9 @@ pub struct UserThread {
     /// The thread's message queue, once it uses the window manager (set by
     /// the thread itself, kept as long as the thread object).
     pub queue: crate::sync::SetOnce<Arc<crate::gui::queue::Queue>>,
+    /// The level a thread in background mode goes back to when it ends
+    /// (`priority::NO_LEVEL`: not in that mode).
+    foreground_level: AtomicI8,
 }
 
 impl UserThread {
@@ -388,6 +393,9 @@ pub fn spawn_child(
         params.copy_std = Some((parent.clone(), std, inherit));
     }
     params.parent = parent.pid;
+    if params.class == 0 {
+        params.class = class::inherited(parent.priority_class());
+    }
     params.group = if new_group { 0 } else { parent.group.load(Ordering::Acquire) };
     let mut made = 0;
     params.console = if image.subsystem != image::SUBSYSTEM_CONSOLE || console == ConsoleChoice::Detached {
@@ -419,6 +427,7 @@ pub fn default_params(path: &str) -> params::Params {
         environment: params::default_environment(drive),
         show_window: 1,
         console: Some(crate::wincon::system()),
+        class: class::NORMAL,
         ..Default::default()
     }
 }
@@ -468,6 +477,7 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         ctrl_routine: AtomicU64::new(0),
         teb_lock: sched::Mutex::new(()),
         hard_error_mode: AtomicU32::new(0),
+        priority: priority::Priority::new(params.as_ref().map_or(class::NORMAL, |pp| pp.class)),
         io: SpinLock::new(Vec::new()),
         console: SpinLock::new(None),
         group: AtomicU64::new(0),
@@ -652,9 +662,10 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         resume_waiters: WaitQueue::new(),
         apcs: SpinLock::new(alloc::collections::VecDeque::new()),
         queue: crate::sync::SetOnce::new(),
+        foreground_level: AtomicI8::new(priority::NO_LEVEL),
     };
     let index = p.thread_count();
-    let Some(t) = sched::new_user_thread(&format!("{}#{}", p.name, index), USER_PRIORITY, user) else {
+    let Some(t) = sched::new_user_thread(&format!("{}#{}", p.name, index), p.base_priority(), user) else {
         release();
         return Err(NO_MEMORY);
     };
@@ -695,6 +706,7 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
             release();
             return Err(e);
         }
+        p.adopt(&t);
         threads.push(t.clone());
         let live = p.live.fetch_add(1, Ordering::AcqRel) + 1;
         p.peak_threads.fetch_max(live, Ordering::Relaxed);
