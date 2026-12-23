@@ -777,6 +777,7 @@ pub fn exit_current_thread(status: NtStatus) -> ! {
         u.kill.store(true, Ordering::Release);
         let apcs = core::mem::take(&mut *u.apcs.lock());
         drop(apcs);
+        sync::thread_ending(&t);
         // Its I/O requests are cancelled (those on files bound to a
         // completion port belong to no thread and go on).
         crate::io::thread_ending(&p, &t);

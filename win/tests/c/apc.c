@@ -7,8 +7,9 @@
    which runs before the thread's start routine; NtTestAlert; waitable
    timer completion routines (a thread waiting alertably for the timer
    takes the timer, and the routine runs at its next alertable wait; a
-   timer closed while its routine is queued, then another); and the
-   errors. Only results and the order of the calls are printed. */
+   timer closed while its routine is queued, then another; timers whose
+   thread ends before they are due); and the errors. Only results and the
+   order of the calls are printed. */
 #include <windows.h>
 #include <stdio.h>
 
@@ -135,6 +136,22 @@ static void drain(void)
 {
     while (SleepEx(0, TRUE) == WAIT_IO_COMPLETION)
         ;
+}
+
+/* Sets a one-shot and a periodic timer with a routine, then one without,
+   all due at the same time, and waits for one that is due at once. */
+static DWORD WINAPI sets_and_ends(LPVOID arg)
+{
+    HANDLE *t = arg;
+    LARGE_INTEGER later, now;
+    later.QuadPart = -500 * 10000;
+    now.QuadPart = -1;
+    SetWaitableTimer(t[0], &later, 0, routine_a, NULL, FALSE);
+    SetWaitableTimer(t[1], &later, 100, routine_a, NULL, FALSE);
+    SetWaitableTimer(t[2], &later, 0, NULL, NULL, FALSE);
+    SetWaitableTimer(t[3], &now, 0, routine_a, NULL, FALSE);
+    WaitForSingleObject(t[3], INFINITE);
+    return 0;
 }
 
 int main(void)
@@ -306,5 +323,22 @@ int main(void)
     r = SleepEx(0, TRUE);
     printf("a timer closed with its routine queued, then another: SleepEx %s, routines ran %ld and %ld\n", name(r), ran_a, ran_b);
     CloseHandle(b);
+
+    /* The thread that set timers with a routine ends: they stop, and one
+       that is signaled stays so. */
+    static const char *const kinds[] = {"one-shot, with a routine", "periodic, with a routine", "without a routine", "due before the thread ended"};
+    HANDLE four[4];
+    for (int i = 0; i < 4; i++)
+        four[i] = CreateWaitableTimerA(NULL, i == 3, NULL);
+    HANDLE setter = CreateThread(NULL, 0, sets_and_ends, four, 0, NULL);
+    WaitForSingleObject(setter, INFINITE);
+    CloseHandle(setter);
+    DWORD last = WaitForSingleObject(four[2], 10000);
+    Sleep(150);
+    for (int i = 0; i < 4; i++) {
+        r = i == 2 ? last : WaitForSingleObject(four[i], 0);
+        printf("a timer whose thread has ended, %s: %s\n", kinds[i], name(r));
+        CloseHandle(four[i]);
+    }
     return 0;
 }

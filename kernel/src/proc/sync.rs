@@ -279,12 +279,27 @@ fn fire_expired(fired: &mut Vec<(u64, usize, Arc<Timer>)>, targets: &mut Vec<Arc
         if let Some((thread, routine, context)) = apc {
             let time = crate::time::now_filetime();
             let a = super::apc::Apc { routine, arguments: [context, time & 0xFFFF_FFFF, time >> 32], timer: t.id() };
-            // A thread that has ended gets no more; its timer still signals.
+            // A thread that is ending gets no more; its timer stops soon
+            // (see `thread_ending`).
             let _ = super::apc::queue(&thread, a);
             targets.push(thread);
         }
     }
     (next != u64::MAX).then_some(next)
+}
+
+/// The thread `t` ends: the timers whose completion routines were for it
+/// stop, as on Windows. Their signal states stay as they are.
+pub fn thread_ending(t: &Arc<Thread>) {
+    let mut g = dispatcher::lock();
+    let mut armed = core::mem::take(ARMED.get(&mut g));
+    armed.retain(|(_, w)| {
+        // (Dropping a timer closed meanwhile only frees memory.)
+        let Some(timer) = w.upgrade() else { return false };
+        let theirs = timer.state.get(&mut g).apc.as_ref().is_some_and(|a| core::ptr::eq(a.thread.as_ptr(), Arc::as_ptr(t)));
+        !theirs
+    });
+    *ARMED.get(&mut g) = armed;
 }
 
 /// Timers set right now (for the self-tests).
