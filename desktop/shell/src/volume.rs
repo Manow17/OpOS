@@ -6,13 +6,13 @@
 mod layout;
 
 use crate::paint::{self, Painter};
-use crate::sound::{self, Mix, Volume};
+use crate::sound::{self, Mix, Playing, Volume};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 pub use layout::WIDTH;
 use layout::{LINE, MARGIN, NUMBER, SLIDER_HEIGHT as SLIDER};
-use opos_applib::volume::waves;
+use opos_applib::volume::{moved_to, waves};
 use opos_gfx::volume::{self as draw, SliderLook};
 use opos_gfx::{Image, Rect};
 use opos_winabi::audio::DEFAULT;
@@ -67,7 +67,8 @@ pub struct Panel {
     parts: Vec<(Part, Rect)>,
     height: i32,
     hover: Option<Part>,
-    /// The part held down (a slider follows the cursor meanwhile).
+    /// The part held down (a slider follows the cursor meanwhile). It and
+    /// `focus` stay with their program ([`follow`](Self::follow)).
     held: Option<Part>,
     /// The part the keys act on, once keys are used.
     focus: Option<Part>,
@@ -85,6 +86,26 @@ impl Panel {
     /// The panel as it opens: the list shut, nothing pressed.
     pub fn reset(&mut self) {
         *self = Panel::default();
+    }
+
+    /// The sound was read again and `old` became `new`: what is held and
+    /// what the keys act on stay with their program, whose place may be
+    /// another now. One that no longer plays is let go.
+    pub fn follow(&mut self, old: Option<&Mix>, new: Option<&Mix>) {
+        fn playing(m: Option<&Mix>) -> &[Playing] {
+            match m {
+                Some(m) => &m.playing,
+                None => &[],
+            }
+        }
+        let now = |i: usize| moved_to(playing(old), playing(new), i, |p| (p.id, p.process));
+        for part in [&mut self.held, &mut self.focus] {
+            *part = match *part {
+                Some(Part::Program(i)) => now(i).map(Part::Program),
+                Some(Part::MuteProgram(i)) => now(i).map(Part::MuteProgram),
+                other => other,
+            };
+        }
     }
 
     /// Places the parts for `mix`; the panel's height.

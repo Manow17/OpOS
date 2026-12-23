@@ -1082,6 +1082,15 @@ impl Shell {
         invalidate(self.volume);
     }
 
+    /// Reads the sound again; what changed is shown.
+    fn read_sound(&mut self) {
+        let old = self.sound.mix.clone();
+        if self.sound.refresh() {
+            self.volume_panel.follow(old.as_ref(), self.sound.mix.as_ref());
+            self.sound_changed();
+        }
+    }
+
     /// The sound changed: the dock's speaker and the panel show it.
     fn sound_changed(&mut self) {
         invalidate(self.dock);
@@ -1169,8 +1178,8 @@ impl Shell {
                 if !self.visible(self.volume) {
                     // SAFETY: a plain call.
                     unsafe { KillTimer(self.volume, TIMER_PEAKS) };
-                } else if mix.is_some_and(|m| !m.playing.is_empty()) && self.sound.refresh() {
-                    self.sound_changed();
+                } else if mix.is_some_and(|m| !m.playing.is_empty()) {
+                    self.read_sound();
                 }
                 None
             }
@@ -1348,9 +1357,7 @@ impl Shell {
             WM_PAINT => self.paint(h),
             WM_APP_SOUND if h == self.main => {
                 sound::seen();
-                if self.sound.refresh() {
-                    self.sound_changed();
-                }
+                self.read_sound();
             }
             WM_MOUSEWHEEL if h == self.dock => {
                 if self.hover == Some(Item::Speaker) {

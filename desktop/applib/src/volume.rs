@@ -31,6 +31,13 @@ pub fn waves(percent: u32) -> u32 {
     percent.min(100).div_ceil(34).min(3)
 }
 
+/// Where item `at` of `old` is in `new`, told by what `who` gives; None if
+/// it is gone. The programs that play move up when one before them ends.
+pub fn moved_to<T, K: PartialEq>(old: &[T], new: &[T], at: usize, who: impl Fn(&T) -> K) -> Option<usize> {
+    let wanted = who(old.get(at)?);
+    new.iter().position(|item| who(item) == wanted)
+}
+
 /// What a program is called when nothing better is known: its file name
 /// without the path and `.exe`, its first letter a capital.
 pub fn program_label(file: &str) -> String {
@@ -63,6 +70,18 @@ mod tests {
         }
         assert_eq!((place(0), place(50), place(100), place(900)), (0.0, 0.5, 1.0, 1.0));
         assert_eq!((percent(0.333), percent(0.337)), (33, 34));
+    }
+
+    #[test]
+    fn a_program_is_found_again_when_another_ends() {
+        // (session, process): the second and the third share a session.
+        let (a, b, c) = ((1, 40), (2, 41), (2, 42));
+        let find = |new: &[(u32, u32)], at| moved_to(&[a, b, c], new, at, |p| *p);
+        assert_eq!(find(&[b, c], 1), Some(0));
+        assert_eq!(find(&[c], 2), Some(0));
+        assert_eq!(find(&[a, c], 1), None);
+        assert_eq!(find(&[a, b, c, (9, 9)], 2), Some(2));
+        assert_eq!((find(&[a], 3), find(&[], 0)), (None, None));
     }
 
     #[test]
