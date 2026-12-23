@@ -77,6 +77,34 @@ pub fn rings_are_dead(error: Error, heard: bool) -> bool {
     error == Error::NoAnswer && !heard
 }
 
+/// How the driver learns that something was plugged in or out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Jacks {
+    /// No jack can tell.
+    Silent,
+    /// Every jack that can tell reports it by itself.
+    Report,
+    /// One can tell and cannot report (these are two capabilities, 7.3.4.6
+    /// and 7.3.4.9): it has to be asked now and then.
+    Ask,
+}
+
+impl Jacks {
+    /// From each output: whether its jack [senses](Output::senses), and
+    /// whether its reports are [on](Output::watch). Looks at every one.
+    pub fn of(outputs: impl Iterator<Item = (bool, bool)>) -> Jacks {
+        let mut jacks = Jacks::Silent;
+        for (senses, reports) in outputs {
+            if senses && !reports {
+                jacks = Jacks::Ask;
+            } else if senses && jacks == Jacks::Silent {
+                jacks = Jacks::Report;
+            }
+        }
+        jacks
+    }
+}
+
 /// Power states settle within this many waits of [`SETTLE_US`]: leaving
 /// D3cold, the slowest change there is, may take 200 ms (7.3.3.10).
 const SETTLE_POLLS: u32 = 200;

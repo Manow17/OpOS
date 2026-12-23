@@ -10,7 +10,8 @@
 //!   through the RIRB, which the interrupt handler and the asking thread
 //!   both empty, so an answer is taken at once and an unsolicited response
 //!   is never missed. If the rings do not work at all the immediate command
-//!   registers (3.4) serve instead; there are no unsolicited responses then.
+//!   registers (3.4) serve instead; there are no unsolicited responses then,
+//!   and the jacks are asked once a second.
 //! * **Playing** (4.5): one output stream descriptor with stream tag 1. The
 //!   cyclic buffer is the caller's pages, one buffer descriptor for each
 //!   piece of a page, with an interrupt at the end of every period. `start`
@@ -26,7 +27,7 @@
 //! * **Interrupts:** MSI. The handler acknowledges, stamps the time and
 //!   tells `audio` once, also if several periods ended on a host that stood
 //!   still; a jack's unsolicited response wakes the card's thread, which asks
-//!   the pin.
+//!   the pin. A jack that can tell but not report is asked once a second.
 //!
 //! A card's rings are never freed: cards are found at boot and live as long
 //! as the system.
@@ -45,7 +46,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::format;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
-use opos_hda::{Clock, Codec, Format, Kind, Link, Output, Verb, rings_are_dead};
+use opos_hda::{Clock, Codec, Format, Jacks, Kind, Link, Output, Verb, rings_are_dead};
 use opos_winabi::audio as abi;
 
 // Registers (byte offsets in BAR 0; 3.3).
@@ -127,6 +128,8 @@ const RIRB: usize = 2048;
 const ANSWER_MS: u64 = 200;
 /// The first part of that wait is spent looking, not sleeping.
 const ANSWER_SPIN_US: u64 = 200;
+/// How often jacks are asked that cannot report.
+const JACKS_MS: u64 = 1000;
 
 /// BAR 0's registers.
 #[derive(Clone, Copy)]
@@ -603,32 +606,32 @@ impl Hda {
         if answered { Ok(()) } else { Err("no codec answers") }
     }
 
-    /// Asks the jacks to report changes and starts the thread that listens,
-    /// if there is one that can.
+    /// Asks the jacks to report changes and starts the thread that follows
+    /// them, if there is one that can tell.
     fn watch_jacks(self: &Arc<Self>) {
-        if self.immediate.load(Ordering::Relaxed) {
+        // Without the rings no report arrives.
+        let rings = self.uses_rings();
+        let jacks = {
+            let _control = self.control.lock();
+            Jacks::of(self.ports.iter().enumerate().map(|(i, p)| (p.output.senses(), rings && p.output.watch(&mut self.wire(p), i as u8))))
+        };
+        if jacks == Jacks::Silent {
             return;
         }
-        let mut any = false;
-        {
-            let _control = self.control.lock();
-            for (i, p) in self.ports.iter().enumerate().filter(|(_, p)| p.output.senses()) {
-                any |= p.output.watch(&mut self.wire(p), i as u8);
-            }
-        }
-        if any {
+        if rings {
             self.regs.write(GCTL, self.regs.read::<u32>(GCTL) | GCTL_UNSOL);
-            let card = self.clone();
-            sched::spawn("hda", move || card.listen());
         }
+        let card = self.clone();
+        sched::spawn("hda", move || card.listen((jacks == Jacks::Ask).then_some(JACKS_MS)));
     }
 
-    /// The jacks' thread.
-    fn listen(&self) {
+    /// The jacks' thread, which looks at them after every report and, if
+    /// that is given, every `ms` milliseconds.
+    fn listen(&self, ms: Option<u64>) {
         // What changed before the reports were on.
         self.look_at_jacks();
         loop {
-            self.await_report(None);
+            self.await_report(ms);
             self.look_at_jacks();
         }
     }
@@ -645,8 +648,8 @@ impl Hda {
         }
     }
 
-    /// Asks every jack that can tell. Any report leads here: which pin sent
-    /// it does not matter, and one lost in a full list does no harm.
+    /// Asks every jack that can tell, not only one that reported: which pin
+    /// it was does not matter, and a report lost in a full list does no harm.
     fn look_at_jacks(&self) {
         let mut changed = false;
         {

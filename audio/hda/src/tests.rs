@@ -9,7 +9,7 @@ mod trace;
 
 use crate::path::MAX_PATH;
 use crate::verb::Side;
-use crate::{Codec, Error, Format, Kind, Output, Verb, Volume, rings_are_dead, unsolicited_tag};
+use crate::{Codec, Error, Format, Jacks, Kind, Output, Verb, Volume, rings_are_dead, unsolicited_tag};
 use sim::*;
 use trace::{Source, driven, heard, only, silent};
 
@@ -619,6 +619,33 @@ fn jacks() {
     sim.answers = 0;
     assert_eq!(outputs[0].plugged(&mut sim), None);
     assert!(!outputs[0].watch(&mut sim, 1));
+}
+
+#[test]
+fn a_jack_that_cannot_report_is_asked() {
+    // What a codec with these pins needs: (capabilities, features, connected).
+    let needs = |pins: &[(u32, u32, u32)], answers: bool| {
+        let mut sim = Sim::new();
+        let dac = sim.converter();
+        for (i, &(capabilities, features, connected)) in pins.iter().enumerate() {
+            sim.pin(capabilities, OUT | features, config(connected, LINE, i as u32 + 1, 0), &[dac]);
+        }
+        let outputs = read(&mut sim);
+        assert_eq!(outputs.len(), pins.len());
+        if !answers {
+            sim.answers = 0;
+        }
+        Jacks::of(outputs.iter().map(|o| (o.senses(), o.watch(&mut sim, 1))))
+    };
+    let (reports, mute, built_in) = ((UNSOL, PRESENCE, 0), (0, PRESENCE, 0), (UNSOL, PRESENCE, 2));
+    assert_eq!(needs(&[], true), Jacks::Silent);
+    assert_eq!(needs(&[built_in], true), Jacks::Silent);
+    assert_eq!(needs(&[built_in, reports, reports], true), Jacks::Report);
+    assert_eq!(needs(&[mute], true), Jacks::Ask);
+    assert_eq!(needs(&[reports, mute, built_in], true), Jacks::Ask);
+    assert_eq!(needs(&[mute, reports], true), Jacks::Ask);
+    // Its reports could not be turned on.
+    assert_eq!(needs(&[reports], false), Jacks::Ask);
 }
 
 #[test]
