@@ -185,6 +185,20 @@ pub extern "system" fn RtlWakeAddressAll(addr: usize) {
     wake(addr, true);
 }
 
+/// Empties the table once ExitProcess has ended the other threads: they may
+/// have held a bucket's lock, and the waiters were on their stacks, which
+/// are gone.
+///
+/// # Safety
+/// The caller is the only thread of the process.
+pub unsafe fn forget_waiters() {
+    for b in &TABLE {
+        // SAFETY: nobody else is there to touch the list.
+        unsafe { *b.head.get() = ptr::null_mut() };
+        b.unlock();
+    }
+}
+
 /// Waits forever while the u32 at `a` equals `v`.
 fn wait_u32(a: &AtomicU32, v: u32) {
     // SAFETY: both point at u32s.

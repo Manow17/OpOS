@@ -1490,8 +1490,15 @@ pub extern "system" fn LdrShutdownThread() {
 #[unsafe(no_mangle)]
 pub extern "system" fn RtlExitUserProcess(status: u32) -> ! {
     LOADER_LOCK.enter();
+    // The other threads end wherever they are. None may be inside the
+    // process heap, whose lock would stay taken: the DLLs still need it.
+    let heap = teb::process_heap();
+    heap::RtlLockHeap(heap);
     // SAFETY: NULL = every thread of this process but the caller.
     unsafe { NtTerminateProcess(0, status as usize) };
+    // SAFETY: no other thread is left.
+    unsafe { crate::sync::forget_waiters() };
+    heap::RtlUnlockHeap(heap);
     LdrShutdownProcess();
     loop {
         // SAFETY: ending our own process.
