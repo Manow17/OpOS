@@ -1,6 +1,6 @@
 [package]
 name = "opos-hid"
-description = "HID report descriptors: a parser for hostile input and the values of a report, tested on the host"
+description = "OpOS's HID report descriptors (USB HID 1.11, 6.2.2): every input, output and feature field of a device, parsed as hostile input, and its values read from and written to reports; no I/O of its own, tested on the host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

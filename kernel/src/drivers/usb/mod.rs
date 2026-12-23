@@ -109,6 +109,8 @@ pub enum UsbError {
     BadDescriptor,
     NoEndpoint,
     TooLong,
+    /// Every buffer of an interrupt OUT pipe is waiting to be sent.
+    Busy,
     /// A class protocol went wrong (mass storage: a phase error, or a
     /// status wrapper that is not valid).
     Protocol,
@@ -247,6 +249,8 @@ pub struct Info {
     pub usb_version: u16,
     pub vendor: u16,
     pub product: u16,
+    /// The device's own version (bcdDevice).
+    pub version: u16,
     pub class: u8,
     pub max_packet0: u16,
     pub manufacturer: String,
@@ -270,7 +274,6 @@ pub enum Role {
     Mouse,
     Tablet,
     /// A game controller (in the table of `pads`).
-    #[allow(dead_code)] // until pieces 9 and 10 attach one
     Gamepad,
     /// Mass storage: its logical units are disks.
     Storage,
@@ -281,7 +284,6 @@ pub enum Driver {
     Hub(u8),
     Keyboard(hid::Keyboard),
     Pointer(hid::Pointer),
-    #[allow(dead_code)] // until piece 9 starts one
     Gamepad(gamepad::Gamepad),
     #[allow(dead_code)] // until piece 10 starts them
     Xusb(xusb::Pad),
@@ -407,6 +409,9 @@ fn run() {
             }
             for hub in devices_where(|i| i.role == Role::Hub) {
                 hub::check(&hub);
+            }
+            for pad in devices_where(|i| i.role == Role::Gamepad) {
+                gamepad::check(&pad);
             }
             for d in devices_where(|_| true) {
                 let broken = d.broken.load(Ordering::Acquire);
@@ -577,6 +582,7 @@ fn configure(dev: &Arc<Device>) -> Result<Info, UsbError> {
         usb_version: w(2),
         vendor: w(8),
         product: w(10),
+        version: w(12),
         class: d[4],
         max_packet0: mps,
         ..Info::default()

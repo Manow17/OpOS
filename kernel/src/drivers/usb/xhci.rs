@@ -23,6 +23,16 @@
 //!   packet ends one. An endpoint that stalls or times out is reset (Reset
 //!   Endpoint or Stop Endpoint, then Set TR Dequeue Pointer past the
 //!   failed transfer).
+//! * **Interrupt OUT pipes** ([`Device::start_out`]) queue packets without
+//!   waiting ([`Device::send`]), also from the interrupt handler: a pipe
+//!   has [`OUT_SLOTS`] buffers, sent in order, and only the oldest packet
+//!   is on the transfer ring; its completion puts the next one there. A
+//!   packet that fails stays the oldest while the USB thread resets the
+//!   endpoint, then goes out again; the third failure closes the pipe.
+//! * **Endpoint locks.** The handler takes the event ring's lock, the slot
+//!   table's, then the endpoint's. The report of an IN pipe is handled
+//!   under that pipe's lock and may send on an OUT pipe, so the order is
+//!   IN before OUT; nothing takes an endpoint's lock under an OUT pipe's.
 //! * **Slots.** A device's slot (its output device context, input
 //!   context and rings) lives in [`Device`]; the controller's slot table
 //!   holds the devices by slot ID for the interrupt handler, which uses a
@@ -853,6 +863,140 @@ enum Kind {
     /// An interrupt IN pipe: one buffer always queued; each completion is
     /// handed to the class driver and the buffer queued again.
     Pipe { buf: DmaBuffer, len: u32, driver: Driver, errors: u32, armed: bool, reports: u64 },
+    /// An interrupt OUT pipe: packets queued by [`Device::send`].
+    Out(OutPipe),
+}
+
+impl Kind {
+    /// Forgets what is on the transfer ring. A pipe then rests until it is
+    /// armed again ([`arm`]); an OUT pipe keeps its packets.
+    fn abandon(&mut self) {
+        match self {
+            Kind::Sync(p) => *p = None,
+            Kind::Pipe { armed, .. } => *armed = false,
+            Kind::Out(o) => {
+                o.held = true;
+                o.given = None;
+            }
+        }
+    }
+}
+
+/// Packets an interrupt OUT pipe holds, the one being sent included.
+pub const OUT_SLOTS: usize = 8;
+
+/// Longest packet of an interrupt OUT pipe (a page).
+pub const OUT_MAX: u16 = 4096;
+
+/// Failures of one packet that close an interrupt OUT pipe.
+const OUT_TRIES: u32 = 3;
+
+#[derive(Clone, Copy)]
+struct OutSlot {
+    len: u32,
+    /// From [`Device::send_latest`] and not given to the controller yet:
+    /// the next one replaces it.
+    latest: bool,
+}
+
+/// The queue of an interrupt OUT pipe: `count` packets from slot `head`
+/// on, in the order they are sent.
+struct OutPipe {
+    /// The slots' buffers, `stride` bytes apart: a power of two and at most
+    /// a page, so none crosses a page (and no TRB a 64 KiB boundary).
+    buf: DmaBuffer,
+    stride: usize,
+    /// Longest packet.
+    len: usize,
+    slots: [OutSlot; OUT_SLOTS],
+    head: usize,
+    count: usize,
+    /// The TRB of the packet at the head, while the controller has it.
+    given: Option<u64>,
+    /// The endpoint is being reset: packets are only queued.
+    held: bool,
+    /// Given up: nothing is sent any more, and the buffers stay untouched
+    /// (the controller may still read one if the endpoint did not stop).
+    closed: bool,
+    /// Failures of the packet at the head.
+    errors: u32,
+    sent: u64,
+    failed: u32,
+}
+
+impl OutPipe {
+    /// Queues a packet; with `latest`, in place of a waiting one that was
+    /// queued so too.
+    fn queue(&mut self, data: &[u8], latest: bool) -> Result<(), UsbError> {
+        if self.closed {
+            return Err(UsbError::Stall);
+        }
+        if data.len() > self.len {
+            return Err(UsbError::TooLong);
+        }
+        let at = |k: usize| (self.head + k) % OUT_SLOTS;
+        let waiting = if latest { (0..self.count).map(at).find(|&i| self.slots[i].latest) } else { None };
+        let i = match waiting {
+            Some(i) => i,
+            None if self.count == OUT_SLOTS => return Err(UsbError::Busy),
+            None => {
+                let i = at(self.count);
+                self.count += 1;
+                i
+            }
+        };
+        // SAFETY: at most `stride` bytes into slot `i`, which the controller
+        // does not have (a free slot, or one never given to it).
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.buf.ptr().add(i * self.stride), data.len()) };
+        self.slots[i] = OutSlot { len: data.len() as u32, latest };
+        Ok(())
+    }
+
+    /// Puts the packet at the head on the ring, unless one is there or the
+    /// pipe rests. True if the doorbell must be rung.
+    fn submit(&mut self, ring: &mut Ring) -> bool {
+        if self.count == 0 || self.given.is_some() || self.held || self.closed {
+            return false;
+        }
+        let param = self.buf.phys() + (self.head * self.stride) as u64;
+        let s = &mut self.slots[self.head];
+        s.latest = false;
+        self.given = Some(ring.push(Trb { param, status: s.len, control: trb_type(TRB_NORMAL) | TRB_IOC }));
+        true
+    }
+
+    /// The controller sent the packet at the head.
+    fn complete(&mut self) {
+        self.given = None;
+        self.head = (self.head + 1) % OUT_SLOTS;
+        self.count -= 1;
+        self.errors = 0;
+        self.sent += 1;
+    }
+
+    /// The packet at the head failed: it waits for the endpoint's reset, or
+    /// closes the pipe the third time.
+    fn fail(&mut self) {
+        self.given = None;
+        self.held = true;
+        self.errors += 1;
+        self.failed += 1;
+        if self.errors >= OUT_TRIES {
+            self.close();
+        }
+    }
+
+    /// Gives the pipe up and drops its packets.
+    fn close(&mut self) {
+        self.closed = true;
+        self.given = None;
+        self.count = 0;
+    }
+}
+
+/// Whether `dci` can be an OUT endpoint's (even, and not EP0's).
+fn is_out(dci: u8) -> bool {
+    (2..=30).contains(&dci) && dci % 2 == 0
 }
 
 struct Endpoint {
@@ -1127,10 +1271,7 @@ impl Device {
         let (cfg, deq) = {
             let mut g = self.eps[usize::from(dci)].lock();
             let e = g.as_mut().ok_or(UsbError::NoEndpoint)?;
-            match &mut e.kind {
-                Kind::Sync(p) => *p = None,
-                Kind::Pipe { armed, .. } => *armed = false,
-            }
+            e.kind.abandon();
             (e.cfg.ok_or(UsbError::NoEndpoint)?, e.ring.enqueue_pointer())
         };
         let ic = self.in_ctx.lock();
@@ -1256,17 +1397,23 @@ impl Device {
     /// controller's side with Reset Endpoint when it is halted, otherwise
     /// by dropping and adding it (either way its data toggle or sequence
     /// number starts again at 0, and what was queued is forgotten), then
-    /// the device's side with CLEAR_FEATURE(ENDPOINT_HALT).
+    /// the device's side with CLEAR_FEATURE(ENDPOINT_HALT). A pipe then
+    /// goes on; an OUT pipe that cannot be brought back is given up.
     pub fn clear_halt(&self, dci: u8) -> Result<(), UsbError> {
-        if self.endpoint_state(dci) == EP_STATE_HALTED {
-            self.reset_endpoint(dci)?;
-        } else {
-            self.reconfigure_endpoint(dci)?;
+        let halted = self.endpoint_state(dci) == EP_STATE_HALTED;
+        let ours = if halted { self.reset_endpoint(dci) } else { self.reconfigure_endpoint(dci) };
+        let r = ours.and_then(|()| self.clear_device_halt(dci)).and_then(|()| self.resume(dci));
+        if r.is_err() {
+            self.close_out(dci);
         }
+        r
+    }
+
+    /// CLEAR_FEATURE(ENDPOINT_HALT): the device's side of endpoint `dci`.
+    fn clear_device_halt(&self, dci: u8) -> Result<(), UsbError> {
         let address = u16::from(dci / 2) | if dci % 2 == 1 { 0x80 } else { 0 };
         let clear = Setup { request_type: 0x02, request: super::CLEAR_FEATURE, value: super::ENDPOINT_HALT, index: address, length: 0 };
-        self.control(clear, &mut [])?;
-        Ok(())
+        self.control(clear, &mut []).map(|_| ())
     }
 
     /// Endpoint `dci`'s max packet size (output context).
@@ -1304,7 +1451,7 @@ impl Device {
             }
             match &mut ep.kind {
                 Kind::Sync(pending) => *pending = Some(p),
-                Kind::Pipe { .. } => return Err(UsbError::NoEndpoint),
+                _ => return Err(UsbError::NoEndpoint),
             }
         }
         self.doorbell(dci);
@@ -1339,8 +1486,13 @@ impl Device {
 
     /// Brings a halted or busy endpoint back to Stopped with its dequeue
     /// pointer at the ring's enqueue position (abandoning what was
-    /// queued).
+    /// queued). A pipe rests until [`restart_pipe`](Self::restart_pipe); an
+    /// OUT pipe keeps its packets for then.
     pub fn reset_endpoint(&self, dci: u8) -> Result<(), UsbError> {
+        // No packet may start the endpoint again between the commands.
+        if let Some(Endpoint { kind: Kind::Out(o), .. }) = self.eps[usize::from(dci)].lock().as_mut() {
+            o.held = true;
+        }
         let slot = u32::from(self.slot) << 24;
         let ep = u32::from(dci) << 16;
         match self.endpoint_state(dci) {
@@ -1355,12 +1507,7 @@ impl Device {
         let deq = {
             let mut g = self.eps[usize::from(dci)].lock();
             let e = g.as_mut().ok_or(UsbError::NoEndpoint)?;
-            if let Kind::Sync(p) = &mut e.kind {
-                *p = None;
-            }
-            if let Kind::Pipe { armed, .. } = &mut e.kind {
-                *armed = false;
-            }
+            e.kind.abandon();
             e.ring.enqueue_pointer()
         };
         self.slot_command(Trb { param: deq, control: trb_type(TRB_SET_TR_DEQUEUE) | slot | ep, ..Trb::default() })?;
@@ -1382,28 +1529,125 @@ impl Device {
         Ok(())
     }
 
-    /// Queues the pipe's buffer again after [`reset_endpoint`]; clears the
-    /// endpoint's broken bit.
+    /// Resets the endpoint of a pipe that failed ([`reset_endpoint`]),
+    /// clears the device's halt if it was halted, and lets the pipe go on:
+    /// an IN pipe's buffer or an OUT pipe's oldest packet is queued again (a
+    /// closed OUT pipe has none). An OUT pipe that cannot be restarted is
+    /// given up, so no packet waits for a completion that never comes.
     ///
     /// [`reset_endpoint`]: Self::reset_endpoint
     pub fn restart_pipe(&self, dci: u8) -> Result<(), UsbError> {
         let halted = self.endpoint_state(dci) == EP_STATE_HALTED;
-        self.reset_endpoint(dci)?;
+        let mut r = self.reset_endpoint(dci);
         if halted {
             // A stall: the device's side of the endpoint is halted too.
-            let address = u16::from(dci / 2) | if dci % 2 == 1 { 0x80 } else { 0 };
-            let clear = Setup { request_type: 0x02, request: super::CLEAR_FEATURE, value: super::ENDPOINT_HALT, index: address, length: 0 };
-            self.control(clear, &mut [])?;
+            r = r.and_then(|()| self.clear_device_halt(dci));
+        }
+        if r.is_err() {
+            self.close_out(dci);
+            return r;
         }
         super::PIPE_RESTARTS.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut g = self.eps[usize::from(dci)].lock();
-            let e = g.as_mut().ok_or(UsbError::NoEndpoint)?;
-            arm(e);
-        }
+        self.resume(dci)
+    }
+
+    /// Clears the endpoint's broken bit (first: the transfer queued here may
+    /// fail at once and set it again) and queues the pipe's next transfer.
+    fn resume(&self, dci: u8) -> Result<(), UsbError> {
         self.broken.fetch_and(!(1 << dci), Ordering::AcqRel);
-        self.doorbell(dci);
+        let mut g = self.eps[usize::from(dci)].lock();
+        if arm(g.as_mut().ok_or(UsbError::NoEndpoint)?) {
+            self.doorbell(dci);
+        }
         Ok(())
+    }
+
+    /// Gives up endpoint `dci` if it is an OUT pipe.
+    fn close_out(&self, dci: u8) {
+        if let Some(Endpoint { kind: Kind::Out(o), .. }) = self.eps[usize::from(dci)].lock().as_mut() {
+            o.close();
+        }
+    }
+
+    /// Turns endpoint `dci` (configured, interrupt OUT, not a pipe yet) into
+    /// an OUT pipe of packets of 1 to [`OUT_MAX`] bytes, `len` at most, with
+    /// [`OUT_SLOTS`] buffers. A `len` above the endpoint's max packet size is
+    /// fine: a longer packet goes out as several transactions.
+    pub fn start_out(&self, dci: u8, len: u16) -> Result<(), UsbError> {
+        if !is_out(dci) {
+            return Err(UsbError::NoEndpoint);
+        }
+        if len == 0 || len > OUT_MAX {
+            return Err(UsbError::TooLong);
+        }
+        let stride = usize::from(len).next_power_of_two();
+        let buf = DmaBuffer::new_below(stride * OUT_SLOTS, self.ctrl.limit).ok_or(UsbError::NoMemory)?;
+        let mut g = self.eps[usize::from(dci)].lock();
+        let e = g.as_mut().ok_or(UsbError::NoEndpoint)?;
+        if !matches!(e.kind, Kind::Sync(None)) || e.cfg.is_none_or(|c| c.kind != EP_INTERRUPT_OUT) {
+            return Err(UsbError::NoEndpoint);
+        }
+        e.kind = Kind::Out(OutPipe {
+            buf,
+            stride,
+            len: usize::from(len),
+            slots: [OutSlot { len: 0, latest: false }; OUT_SLOTS],
+            head: 0,
+            count: 0,
+            given: None,
+            held: false,
+            closed: false,
+            errors: 0,
+            sent: 0,
+            failed: 0,
+        });
+        Ok(())
+    }
+
+    /// Queues packet `data` (may be empty: a zero-length packet) on OUT pipe
+    /// `dci`, after those queued before. Never waits or allocates; safe in
+    /// interrupt context, also while a report of one of the device's IN
+    /// pipes is handled. [`UsbError::Busy`] when every buffer is taken,
+    /// [`UsbError::Stall`] once the pipe was given up.
+    pub fn send(&self, dci: u8, data: &[u8]) -> Result<(), UsbError> {
+        self.send_packet(dci, data, false)
+    }
+
+    /// Like [`send`](Self::send), but takes the place of a packet that an
+    /// earlier `send_latest` queued and the controller was not given yet: of
+    /// a value sent faster than the device takes it, one packet is on its
+    /// way and the newest waits.
+    pub fn send_latest(&self, dci: u8, data: &[u8]) -> Result<(), UsbError> {
+        self.send_packet(dci, data, true)
+    }
+
+    fn send_packet(&self, dci: u8, data: &[u8], latest: bool) -> Result<(), UsbError> {
+        // An IN endpoint's lock is never taken here: the caller may hold it.
+        if !is_out(dci) {
+            return Err(UsbError::NoEndpoint);
+        }
+        if self.gone.load(Ordering::Acquire) {
+            return Err(UsbError::Gone);
+        }
+        let mut g = self.eps[usize::from(dci)].lock();
+        let Some(Endpoint { ring, kind: Kind::Out(o), .. }) = g.as_mut() else { return Err(UsbError::NoEndpoint) };
+        o.queue(data, latest)?;
+        // The doorbell is rung under the lock, so that it never comes after
+        // a reset_endpoint on another CPU has begun.
+        if o.submit(ring) {
+            self.doorbell(dci);
+        }
+        Ok(())
+    }
+
+    /// Of OUT pipe `dci`: packets sent, packets queued now (the one being
+    /// sent included), and transfers that failed.
+    pub fn out_stats(&self, dci: u8) -> Option<(u64, u32, u32)> {
+        let g = self.eps.get(usize::from(dci))?.lock();
+        match g.as_ref().map(|e| &e.kind) {
+            Some(Kind::Out(o)) => Some((o.sent, o.count as u32, o.failed)),
+            _ => None,
+        }
     }
 
     /// Runs `f` on the class driver of pipe `dci` (under the endpoint's
@@ -1479,17 +1723,48 @@ impl Device {
                     }
                 }
             }
+            Kind::Out(o) => {
+                // Not a late event of a transfer abandoned by a reset.
+                if o.given != Some(trb) {
+                    return;
+                }
+                match code {
+                    CC_SUCCESS | CC_SHORT_PACKET => {
+                        o.complete();
+                        if o.submit(&mut e.ring) {
+                            self.doorbell(dci);
+                        }
+                    }
+                    CC_STOPPED | CC_STOPPED_LENGTH => {}
+                    _ => {
+                        // The USB thread resets the endpoint (also of a pipe
+                        // this closed, so that nothing stays halted) and
+                        // queues the packet again.
+                        o.fail();
+                        drop(g);
+                        self.broken.fetch_or(1 << dci, Ordering::AcqRel);
+                        super::kick();
+                    }
+                }
+            }
         }
     }
 }
 
-/// Queues the pipe's buffer (once).
-fn arm(e: &mut Endpoint) {
-    if let Kind::Pipe { buf, len, armed, .. } = &mut e.kind {
-        if !*armed {
+/// Queues an IN pipe's buffer (once), or lets an OUT pipe go on with its
+/// oldest packet. True if something was queued: the doorbell must be rung.
+fn arm(e: &mut Endpoint) -> bool {
+    match &mut e.kind {
+        Kind::Pipe { buf, len, armed, .. } if !*armed => {
             e.ring.push(Trb { param: buf.phys(), status: *len, control: trb_type(TRB_NORMAL) | TRB_ISP | TRB_IOC });
             *armed = true;
+            true
         }
+        Kind::Out(o) => {
+            o.held = false;
+            o.submit(&mut e.ring)
+        }
+        _ => false,
     }
 }
 

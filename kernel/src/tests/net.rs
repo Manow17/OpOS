@@ -245,7 +245,7 @@ fn each_wire(mut f: impl FnMut(&Wire) -> TestResult) -> TestResult {
 /// One line from the serial port: None if none comes by `deadline`, or
 /// if its bytes stop for two seconds before its end (QEMU's serial input
 /// can drop bytes, the line feed among them).
-fn serial_line(deadline: u64) -> Option<String> {
+pub(super) fn serial_line(deadline: u64) -> Option<String> {
     let mut line = Vec::new();
     let mut quiet_since = cpu::rdtsc();
     loop {
