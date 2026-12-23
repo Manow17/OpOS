@@ -224,7 +224,7 @@ pub(crate) struct Mix {
     /// What the voices before it sent in this pass.
     pub input: Vec<f32>,
     pub sound: bool,
-    /// Made in this pass, from a callback: it begins with the next.
+    /// Made in this pass, after its start: it begins with the next.
     pub fresh: bool,
     pub out_rate: u32,
     pub resampler: Resampler,

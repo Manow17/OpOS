@@ -778,6 +778,9 @@ impl Engine {
         let mut room = core::mem::take(&mut self.room);
         event(self, Event::PassStart);
         self.settle(event);
+        // The voices made until here are in this pass like all the others.
+        room.grow(&self.room);
+        self.mixes.iter_mut().for_each(|mix| mix.fresh = false);
 
         // By number, as a callback may add voices before the one that plays.
         let mut last = u32::MAX;

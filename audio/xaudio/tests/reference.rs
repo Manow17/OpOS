@@ -326,6 +326,47 @@ fn the_engine_can_be_used_while_effects_run() {
     assert_eq!(engine.destroy(source).unwrap().len(), 1);
 }
 
+/// Its six channels do not fit the buffers of the voices before it.
+#[test]
+fn a_wide_voice_made_as_a_pass_starts_plays_in_it() {
+    let mut engine = Engine::new();
+    engine.master(1, 1000, Vec::new()).unwrap();
+    engine.start();
+    let mut out = [0.0; 10];
+    engine.run(&mut out, &mut |engine, event| {
+        if let Event::PassStart = event {
+            let source = engine.source(&Format { channels: 6, ..MONO }, 0, 2.0, None, Vec::new()).unwrap();
+            engine.set(source, Set::Matrix { to: None, from: 6, into: 1, gains: &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }, 0).unwrap();
+            engine.submit(source, buffer(&SOUND[..960], 1)).unwrap();
+            engine.set(source, Set::Start, 0).unwrap();
+        }
+    });
+    assert_eq!(out, [0.5; 10]);
+}
+
+#[test]
+fn a_submix_made_as_a_pass_starts_is_heard_in_it() {
+    let mut engine = Engine::new();
+    engine.master(1, 1000, Vec::new()).unwrap();
+    engine.start();
+    let mut made = false;
+    for pass in 0..3 {
+        let mut out = [0.0; 10];
+        engine.run(&mut out, &mut |engine, event| {
+            if let Event::PassStart = event
+                && !made
+            {
+                made = true;
+                let submix = engine.submix(1, 1000, 0, 0, None, Vec::new()).unwrap();
+                let source = engine.source(&MONO, 0, 2.0, Some(&[Route { to: submix, filter: false }]), Vec::new()).unwrap();
+                engine.submit(source, buffer(&SOUND, 1)).unwrap();
+                engine.set(source, Set::Start, 0).unwrap();
+            }
+        });
+        assert_eq!(out, [0.5; 10], "pass {pass}");
+    }
+}
+
 #[test]
 fn what_only_2_7_allows() {
     let mut engine = Engine::new();
