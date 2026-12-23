@@ -118,7 +118,7 @@ struct Writer {
     vars: Vec<(Var, Type)>,
     lane: Value, // the lane's number
     loops: u32,
-    all_run: bool, // every lane that began is still here
+    returned: bool, // a Return was written, at any depth: lanes may be gone for good
     left: i32,
 }
 
@@ -386,9 +386,10 @@ impl Writer {
         self.pool.extend(v[..usize::from(count)].iter().map(|&v| (v, t)));
     }
 
-    fn pixel(&mut self, b: &mut Builder) {
+    fn pixel(&mut self, b: &mut Builder, depth: u32) {
         match self.r.below(4) {
-            0..3 if self.all_run => {
+            // Slopes look at other lanes: outside all blocks, every one is here.
+            0..3 if depth == 0 && !self.returned => {
                 let (y, fine, value) = (self.r.chance(50), self.r.chance(50), self.any(b, Type::F32));
                 self.keep(b, Type::F32, Op::Slope { y, fine, value });
             }
@@ -404,12 +405,11 @@ impl Writer {
 
     /// A block of its own, with what it makes forgotten after it.
     fn inside(&mut self, b: &mut Builder, write: &mut dyn FnMut(&mut Self, &mut Builder)) -> Block {
-        let (seen, all_run) = (self.pool.len(), core::mem::replace(&mut self.all_run, false));
+        let seen = self.pool.len();
         let block = b.enter();
         write(self, b);
         b.leave();
         self.pool.truncate(seen);
-        self.all_run = all_run;
         block
     }
 
@@ -454,7 +454,7 @@ impl Writer {
                     b.op(0, end.clone());
                 });
                 b.nest(Op::If { on, then, other: None });
-                self.all_run = false;
+                self.returned |= end == Op::Return;
             }
         }
     }
@@ -470,12 +470,7 @@ impl Writer {
     fn step(&mut self, b: &mut Builder, depth: u32) {
         self.left -= 1;
         match self.r.below(100) {
-            0..12 if self.plan.flow && depth < 6 => {
-                // What returns inside leaves holes for what comes after.
-                let all = self.all_run;
-                self.flow(b, depth);
-                self.all_run &= all;
-            }
+            0..12 if self.plan.flow && depth < 6 => self.flow(b, depth),
             12..30 if self.plan.memory => self.memory(b),
             30..36 if self.plan.textures => self.texture(b),
             36..42 => {
@@ -487,7 +482,7 @@ impl Writer {
                     self.keep(b, t, Op::Get(v));
                 }
             }
-            42..47 if self.plan.stage == Stage::Pixel => self.pixel(b),
+            42..47 if self.plan.stage == Stage::Pixel => self.pixel(b, depth),
             47..50 if self.plan.stage != Stage::Compute => self.output(b),
             _ => self.arithmetic(b),
         }
@@ -522,7 +517,7 @@ fn lane(b: &mut Builder, stage: Stage) -> Value {
 pub fn shader(seed: u64, plan: &Plan) -> Shader {
     let mut b = Builder::new(plan.stage);
     b.scratch(SCRATCH);
-    let mut w = Writer { r: Random(seed), plan: *plan, pool: Vec::new(), vars: Vec::new(), lane: lane(&mut b, plan.stage), loops: 0, all_run: true, left: plan.steps as i32 };
+    let mut w = Writer { r: Random(seed), plan: *plan, pool: Vec::new(), vars: Vec::new(), lane: lane(&mut b, plan.stage), loops: 0, returned: false, left: plan.steps as i32 };
     w.pool.push((w.lane, Type::I32));
     if plan.stage == Stage::Compute {
         b.group([8, 1 + w.r.below(4) as u32, 1], SHARED);

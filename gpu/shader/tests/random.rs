@@ -1,15 +1,13 @@
 //! Random shaders: they are valid, survive their own text and run.
 
 use opos_shader::random::{Plan, World, shader};
-use opos_shader::{read, write};
 use opos_shader::run::interpret;
+use opos_shader::{Op, Shader, blocks, read, write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// `OPOS_SHADERS` of them; a million take 20 seconds on eight threads.
-#[test]
-fn many_run() {
-    let many: u64 = std::env::var("OPOS_SHADERS").ok().and_then(|n| n.parse().ok()).unwrap_or(20_000);
+/// Calls `look` with each number below `many`, on up to eight threads.
+fn each(many: u64, look: impl Fn(u64) + Sync) {
     let next = AtomicU64::new(0);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     std::thread::scope(|s| {
@@ -17,16 +15,44 @@ fn many_run() {
             s.spawn(|| loop {
                 let seed = next.fetch_add(1, Ordering::Relaxed);
                 if seed >= many { break; }
-                let form = Arc::new(shader(seed, &Plan::any(seed)));
-                let text = write(&form);
-                let back = read(&text).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{text}"));
-                assert!(back == *form, "seed {seed}: another shader came back\n{text}");
-                let mut world = World::new(seed, &form);
-                let first = world.run(&*interpret(&form));
-                assert_eq!(first, world.run(&*interpret(&Arc::new(back))), "seed {seed}\n{text}");
+                look(seed);
             });
         }
     });
+}
+
+/// `OPOS_SHADERS` of them; a million take 20 seconds on eight threads.
+#[test]
+fn many_run() {
+    let many = std::env::var("OPOS_SHADERS").ok().and_then(|n| n.parse().ok()).unwrap_or(20_000);
+    each(many, |seed| {
+        let form = Arc::new(shader(seed, &Plan::any(seed)));
+        let text = write(&form);
+        let back = read(&text).unwrap_or_else(|e| panic!("seed {seed}: {e:?}\n{text}"));
+        assert!(back == *form, "seed {seed}: another shader came back\n{text}");
+        let mut world = World::new(seed, &form);
+        let first = world.run(&*interpret(&form));
+        assert_eq!(first, world.run(&*interpret(&Arc::new(back))), "seed {seed}\n{text}");
+    });
+}
+
+/// Whether a Return is in `op`, at any depth.
+fn returns(form: &Shader, op: &Op) -> bool {
+    *op == Op::Return || blocks(op).any(|b| form.blocks[b.0 as usize].iter().any(|i| returns(form, &i.op)))
+}
+
+/// A slope looks at all four lanes of a quad: each must have come as far. So it
+/// is in no block, and behind nothing that holds a Return.
+#[test]
+fn slopes_come_before_any_return() {
+    let defined = |seed: u64| {
+        let form = shader(seed, &Plan::any(seed));
+        let (first, inside) = form.blocks.split_first().unwrap();
+        let after = first.iter().skip_while(|i| !returns(&form, &i.op));
+        !after.chain(inside.iter().flatten()).any(|i| matches!(i.op, Op::Slope { .. }))
+    };
+    assert!(defined(11798), "a Return two blocks deep");
+    each(100_000, |seed| assert!(defined(seed), "seed {seed}"));
 }
 
 /// What the generator never writes is tested by nobody.

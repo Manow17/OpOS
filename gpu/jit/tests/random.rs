@@ -10,16 +10,6 @@ use std::sync::{Arc, Mutex};
 
 const STAGES: [Stage; 3] = [Stage::Vertex, Stage::Pixel, Stage::Compute];
 
-/// Whether no slope looks at lanes that have returned: `shader` only sees to
-/// that where the `if` around a Return is in no other block.
-fn defined(form: &Shader) -> bool {
-    fn returns(form: &Shader, op: &Op) -> bool {
-        *op == Op::Return || blocks(op).any(|b| form.blocks[b.0 as usize].iter().any(|i| returns(form, &i.op)))
-    }
-    let after = form.blocks[0].iter().skip_while(|i| !returns(form, &i.op));
-    !after.into_iter().any(|i| matches!(i.op, Op::Slope { .. }))
-}
-
 /// Whether a block is in a loop, which might not end with less in it.
 fn turns(form: &Shader, b: usize) -> bool {
     form.blocks.iter().enumerate().any(|(outer, list)| {
@@ -33,7 +23,7 @@ fn turns(form: &Shader, b: usize) -> bool {
 
 /// Takes out of a shader what it goes wrong without.
 fn smaller(seed: u64, mut form: Shader) -> Shader {
-    let wrong = |form: &Shader| opos_shader::check(form).is_ok() && defined(form) && compare(seed, form.clone()).is_err();
+    let wrong = |form: &Shader| opos_shader::check(form).is_ok() && compare(seed, form.clone()).is_err();
     for _ in 0..3 {
         for b in (0..form.blocks.len()).filter(|&b| !turns(&form, b)).collect::<Vec<_>>() {
             for k in (0..form.blocks[b].len()).rev() {
@@ -88,7 +78,7 @@ fn many(standard: u64, plan: impl Fn(u64) -> Plan + Sync) {
                     break;
                 }
                 let form = shader(seed, &plan(seed));
-                if defined(&form) && compare(seed, form.clone()).is_err() {
+                if compare(seed, form.clone()).is_err() {
                     let what = compare(seed, smaller(seed, form)).unwrap_err();
                     wrong.lock().unwrap().push(what);
                 }
