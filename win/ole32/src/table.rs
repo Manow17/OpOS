@@ -16,7 +16,10 @@
 //!   then on), but an agile reference to an object that goes anywhere stays;
 //! * revoking works from every apartment. On Windows the object's own STA does
 //!   it, when it next answers calls, and the cookie is good until then; here
-//!   it is done at once, and only the references wait for that STA;
+//!   it is done at once, and only the references and the packet wait for that
+//!   STA;
+//! * an object's own IMarshal gets its packet back (ReleaseMarshalData) when
+//!   the cookie or the agile reference goes, but not when the apartment ends;
 //! * RoGetAgileReference marshals at once, so says at once what is wrong,
 //!   unless it is told AGILEREFERENCE_DELAYEDMARSHAL. An object with an
 //!   IMarshal of its own is asked once less than on Windows.
@@ -58,6 +61,9 @@ struct Table {
 
 static TABLE: Lock<Table> = Lock::new(Table { entries: Vec::new(), last: 0 });
 
+/// Packets of cookies revoked elsewhere, for the thread of their STA.
+static LEFT: Lock<Vec<(Home, Arc<[u8]>)>> = Lock::new(Vec::new());
+
 /// Keeps `object`; `at_once` marshals even what needs a proxy.
 fn keep(object: Com, iid: &Guid, owner: Option<Home>, at_once: bool) -> Result<u32, i32> {
     let here = apartment::home().ok_or(CO_E_NOTINITIALIZED)?;
@@ -83,11 +89,29 @@ fn remove(cookie: u32) -> bool {
     let gone = t.entries.iter().position(|e| e.cookie == cookie).map(|i| t.entries.swap_remove(i));
     drop(t);
     let Some(entry) = gone else { return false };
-    if let (None, Some(packet)) = (&entry.kept, &entry.packet) {
-        // An apartment that is gone gave it back already.
-        let _ = unpack(packet).and_then(|stream| release_data(&stream));
+    if let Some(packet) = &entry.packet {
+        // What the standard marshaler wrote any thread may give back.
+        if entry.kept.is_some() && apartment::home() != Some(entry.home) && apartment::alive(entry.home) == Some(false) {
+            LEFT.lock().push((entry.home, packet.clone()));
+        } else {
+            give_back(packet);
+        }
     }
     true
+}
+
+/// ReleaseMarshalData. It may fail: the packet's class can be gone, and an
+/// apartment that is gone gave back what it had.
+fn give_back(packet: &[u8]) {
+    let _ = unpack(packet).and_then(|stream| release_data(&stream));
+}
+
+/// Gives back the packets that other apartments left to this one.
+pub fn sweep(home: Home) {
+    let mine: Vec<_> = LEFT.lock().extract_if(.., |(h, _)| *h == home).collect();
+    for (_, packet) in &mine {
+        give_back(packet);
+    }
 }
 
 /// What is kept, for the caller's apartment. One that goes anywhere needs none.
@@ -106,6 +130,7 @@ fn get(cookie: u32, iid: &Guid) -> Result<Com, i32> {
 pub fn apartment_ends(home: Home) {
     let gone: Vec<Entry> = TABLE.lock().entries.extract_if(.., |e| e.owner == home).collect();
     drop(gone);
+    LEFT.lock().retain(|(h, _)| *h != home);
 }
 
 // ------------------------------------------ the global interface table ----

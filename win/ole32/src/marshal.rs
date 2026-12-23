@@ -237,6 +237,7 @@ impl Drop for Kept {
 /// Gives back what other apartments dropped of this one's objects.
 pub fn sweep() {
     if let Some(home) = apartment::home() {
+        crate::table::sweep(home); // while the objects are still there
         let mine: Vec<_> = ORPHANS.lock().extract_if(.., |(h, _)| *h == home).collect();
         drop(mine);
     }

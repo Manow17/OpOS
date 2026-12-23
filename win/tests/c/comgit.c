@@ -248,6 +248,31 @@ static void across(const char *what, int how)
     CloseHandle(t);
 }
 
+/* The packet of an object's own IMarshal is given back at home, by the class
+   that can read it, but not when the apartment ends. */
+static void packets(DWORD apartment)
+{
+    DWORD registered, c;
+    CoInitializeEx(NULL, apartment);
+    CoRegisterClassObject(&CLSID_LETTERS, (IUnknown *)&letters_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &registered);
+    thing.refs = 1;
+    thing.marshal = &letters;
+    printf("-- in the table\n");
+    COUNT(IGlobalInterfaceTable_RegisterInterfaceInGlobal(table, &thing.face, &ID_OWN, &c));
+    COUNT(IGlobalInterfaceTable_RevokeInterfaceFromGlobal(table, c));
+    if (apartment == COINIT_APARTMENTTHREADED) {
+        printf("-- revoked in the MTA\n");
+        COUNT(IGlobalInterfaceTable_RegisterInterfaceInGlobal(table, &thing.face, &ID_OWN, &c));
+        revoke_elsewhere(&c);
+        printf("  references %ld\n", (long)thing.refs);
+    }
+    printf("-- left in the table\n");
+    COUNT(IGlobalInterfaceTable_RegisterInterfaceInGlobal(table, &thing.face, &ID_OWN, &c));
+    CoUninitialize();
+    printf("  after CoUninitialize: references %ld\n", (long)thing.refs);
+    thing.marshal = NULL;
+}
+
 static void two_apartments(void)
 {
     IUnknown *inner;
@@ -286,5 +311,9 @@ int main(void)
     in_one_apartment();
     references();
     two_apartments();
+    printf("== packets of an STA\n");
+    packets(COINIT_APARTMENTTHREADED);
+    printf("== packets of the MTA\n");
+    packets(COINIT_MULTITHREADED);
     return 0;
 }
