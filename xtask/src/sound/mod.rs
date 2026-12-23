@@ -27,7 +27,9 @@
 //! * `programs` are C or C++ files of [`SOURCES`], built with the first
 //!   toolchain found and put on a disk; `{name}` in a command is its path.
 //!   They run in OpOS only, so they may play what they like.
-//! * What the guest asks for with `OPOS-INJECT` lines is injected.
+//! * What the guest asks for with `OPOS-INJECT` lines is injected, and what
+//!   it claims of the controllers with `OPOS-USBPEER` lines must be true
+//!   ([`crate::usbpeer`]).
 //! * What was heard with a gap is the host's fault only if the mixer says so:
 //!   when the card stops it writes how many interrupts came late and how
 //!   many periods it missed itself, and [`blame`] goes by that. With the
@@ -51,7 +53,7 @@ mod xaudio2;
 
 use crate::qemu::{self, Qemu, Qmp, Session};
 use crate::usbpeer::Pads;
-use crate::{ctests, par};
+use crate::{ctests, par, usbpeer};
 pub use record::Recording;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -567,6 +569,9 @@ impl Guest<'_> {
                 _ => self.qmp.inject(spec),
             };
             done.map_err(|e| format!("injecting {spec:?}: {e}"))?;
+        }
+        if let Some(claim) = usbpeer::parse_question(&line) {
+            self.pads.ok_or("this scenario has no USB peer")?.check(claim)?;
         }
         Ok(Some(line))
     }

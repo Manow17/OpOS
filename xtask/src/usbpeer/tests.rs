@@ -144,6 +144,9 @@ fn output_packets_are_kept_stalled_and_held() {
     let p = q.next(redir::BULK_PACKET);
     assert_eq!((p.id, p.body), (5, packet[..10].to_vec()));
     assert_eq!(pads.answer("pad3:rumble:514:257").unwrap(), "usbpeer: 514 257 |7");
+    assert_eq!(pads.check("pad3:rumble:514:257 = 514 257"), Ok(()));
+    assert!(pads.check("pad3:rumble = 0 0").is_err_and(|e| e.contains("514 257")));
+    assert!(pads.check("pad3:rumble").is_err() && pads.check("pad3:lights = 1").is_err());
     assert_eq!(pads.answer("pad3:out:0").unwrap(), format!("usbpeer: 2 {} |66", to_hex(&rumble)));
     pads.inject("pad3:stall:out:2").unwrap();
     for want in [4, 4, 0] {

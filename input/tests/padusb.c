@@ -3,7 +3,8 @@
    (xtask's usbpeer), six models whose report descriptors differ: axes of 8,
    10 and 16 bits, signed or not, hats that count from 0 or 1, buttons in
    five orders, reports with and without an ID. Each axis, hat direction and
-   button is moved alone, and both ways must show it and nothing else.
+   button is moved alone, and both ways must show it and nothing else. Of
+   those with motors, a constant force must reach the motors.
    Runs in the controllers' step (`cargo xtask pads`), in OpOS only. */
 // libs: dinput8 hid user32
 #include "../../win/tests/c/helpers/dinp.h"
@@ -272,6 +273,66 @@ static IDirectInputDevice8A *other_report(IDirectInputDevice8A *d)
     return d;
 }
 
+/* The harness looks whether the motors do this; this program goes on once
+   it has, as a button shows. */
+static void motors(IDirectInputDevice8A *d, int low, int high)
+{
+    char line[100];
+    SEEN want = rest;
+    want.buttons = 2;
+    snprintf(line, sizeof line, "OPOS-USBPEER pad0:rumble:%d:%d = %d %d", low, high, low, high);
+    OutputDebugStringA(line);
+    expect(d, "pad0:a:down", &want);
+    expect(d, "pad0:neutral", &rest);
+}
+
+#define FORCE(call)                             \
+    do {                                        \
+        HRESULT hr_ = (call);                   \
+        if (hr_ != DI_OK)                       \
+            fail(#call, (unsigned long)hr_);    \
+    } while (0)
+
+/* A constant force: the slow motor turns with it, the fast one a quarter as
+   strong, in the controller's 256 steps. */
+static void force(IDirectInputDevice8A *d)
+{
+    DWORD axes[2] = {DIJOFS_X, DIJOFS_Y};
+    LONG direction[2] = {1, 0};
+    DICONSTANTFORCE full = {DI_FFNOMINALMAX};
+    DIEFFECT e = {sizeof e, DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS, INFINITE};
+    IDirectInputEffect *effect = NULL;
+    HWND owner = dp_window("padusb");
+    e.dwGain = DI_FFNOMINALMAX;
+    e.dwTriggerButton = DIEB_NOTRIGGER;
+    e.cAxes = 2;
+    e.rgdwAxes = axes;
+    e.rglDirection = direction;
+    e.cbTypeSpecificParams = sizeof full;
+    e.lpvTypeSpecificParams = &full;
+    IDirectInputDevice8_Unacquire(d);
+    FORCE(IDirectInputDevice8_SetCooperativeLevel(d, owner, DISCL_EXCLUSIVE | DISCL_BACKGROUND));
+    FORCE(IDirectInputDevice8_Acquire(d));
+    FORCE(IDirectInputDevice8_CreateEffect(d, &GUID_ConstantForce, &e, &effect, NULL));
+    if (effect) {
+        FORCE(IDirectInputEffect_Start(effect, 1, 0));
+        motors(d, 0xFFFF, 0x3F3F);
+        FORCE(IDirectInputEffect_Stop(effect));
+        motors(d, 0, 0);
+        /* A device that is given up stands still. */
+        FORCE(IDirectInputEffect_Start(effect, 1, 0));
+        motors(d, 0xFFFF, 0x3F3F);
+        FORCE(IDirectInputDevice8_Unacquire(d));
+        FORCE(IDirectInputDevice8_Acquire(d));
+        motors(d, 0, 0);
+        IDirectInputEffect_Release(effect);
+    }
+    IDirectInputDevice8_Unacquire(d);
+    FORCE(IDirectInputDevice8_SetCooperativeLevel(d, NULL, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND));
+    FORCE(IDirectInputDevice8_Acquire(d));
+    DestroyWindow(owner);
+}
+
 static volatile LONG over;
 
 static DWORD WINAPI busy(void *p)
@@ -338,6 +399,8 @@ int main(void)
         }
         raw_seen = rest;
         play(d);
+        if (!strcmp(model->name, "ds4") || !strcmp(model->name, "dualsense"))
+            force(d);
         if (!strcmp(model->name, "ds4")) {
             if (!(d = other_report(d)))
                 break;

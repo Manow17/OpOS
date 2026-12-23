@@ -1,8 +1,9 @@
 /* XInput with a USB controller the test harness plays (xtask's usbpeer),
    the model given as the argument:
    every button, trigger and stick value through all three DLLs, packet
-   numbers, the guide button through ordinal 100, keystrokes, rumble,
-   capabilities, and the controller unplugged and plugged back.
+   numbers, the guide button through ordinal 100, keystrokes, rumble as the
+   controller's motors have it, capabilities, and the controller unplugged
+   and plugged back.
    The program asks the harness with OPOS-INJECT lines in OpOS's log. Runs
    in the controllers' step (`cargo xtask pads`), in OpOS only. */
 #include <windows.h>
@@ -185,17 +186,56 @@ static void packets(void)
     }
 }
 
+/* The harness looks whether the motors do this, and presses a button once it
+   has: this program goes on then. (It asks the last DLL, which is never
+   disabled.) */
+static void motors(DWORD low, DWORD high)
+{
+    char line[100];
+    XINPUT_STATE s = {0};
+    if (!strcmp(plug, "pad0:plug:hid"))
+        snprintf(line, sizeof line, "OPOS-USBPEER pad0:rumble = none");
+    else
+        snprintf(line, sizeof line, "OPOS-USBPEER pad0:rumble:%lu:%lu = %lu %lu", low, high, low, high);
+    OutputDebugStringA(line);
+    for (int down = 1; down >= 0; down--) {
+        ULONGLONG end = GetTickCount64() + 30000;
+        ask(down ? "pad0:start:down" : "pad0:start:up");
+        while (get[DLLS - 1](user, &s) == 0 && s.Gamepad.wButtons != (down ? XINPUT_GAMEPAD_START : 0) && GetTickCount64() < end)
+            Sleep(1);
+        CHECK(s.Gamepad.wButtons == (down ? XINPUT_GAMEPAD_START : 0), "no answer after %s", line);
+    }
+}
+
 static void others(void)
 {
+    /* Speeds that a motor with 256 steps and one with 100 both have. */
+    static const XINPUT_VIBRATION speeds[DLLS] = {{0x3333, 0xCCCC}, {0x6666, 0x9999}, {0x9999, 0x3333}};
     for (int d = 0; d < DLLS; d++) {
         typedef DWORD (WINAPI *CAPS)(DWORD, DWORD, XINPUT_CAPABILITIES *);
         typedef DWORD (WINAPI *SET)(DWORD, XINPUT_VIBRATION *);
         XINPUT_CAPABILITIES c = {0};
-        XINPUT_VIBRATION v = {30000, 60000}, none = {0, 0};
+        typedef void (WINAPI *ENABLE)(BOOL);
+        XINPUT_VIBRATION v = speeds[d], none = {0, 0}, other = {v.wRightMotorSpeed, 0};
         DWORD r = ((CAPS)(void *)GetProcAddress(dll[d], "XInputGetCapabilities"))(user, XINPUT_FLAG_GAMEPAD, &c);
         CHECK(r == 0 && c.Type == XINPUT_DEVTYPE_GAMEPAD && c.SubType == XINPUT_DEVSUBTYPE_GAMEPAD, "%s capabilities: %lu, %u, %u", NAMES[d], r, c.Type, c.SubType);
         SET set = (SET)(void *)GetProcAddress(dll[d], "XInputSetState");
-        DWORD on = set(user, &v), off = set(user, &none);
+        ENABLE enable = (ENABLE)(void *)GetProcAddress(dll[d], "XInputEnable");
+        DWORD on = set(user, &v);
+        motors(v.wLeftMotorSpeed, v.wRightMotorSpeed);
+        if (enable) {
+            /* What is set meanwhile waits. */
+            enable(FALSE);
+            motors(0, 0);
+            CHECK(set(user, &other) == 0, "%s rumble while disabled", NAMES[d]);
+            /* (Twice: the first look may come before a wrong speed does.) */
+            motors(0, 0);
+            motors(0, 0);
+            enable(TRUE);
+            motors(other.wLeftMotorSpeed, 0);
+        }
+        DWORD off = set(user, &none);
+        motors(0, 0);
         CHECK(on == 0 && off == 0, "%s rumble: %lu, %lu", NAMES[d], on, off);
     }
 }

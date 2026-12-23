@@ -39,6 +39,10 @@
 //! | `padN:polled` | `yes` once the host polls it (`no` after 20 s) |
 //! | `padN:halts` | how often the host cleared a halted endpoint |
 //!
+//! A program, which has no serial port, says what it expects instead:
+//! `OPOS-USBPEER <question> = <answer>` ([`Pads::check`], in the steps of
+//! [`crate::sound`]).
+//!
 //! [`redir`] has the protocol's packets, [`device`] what every device does
 //! and the [`device::Model`] trait, [`pad`] the HID pads.
 
@@ -263,12 +267,23 @@ impl Pads {
 
     /// The line that answers `question`.
     pub fn answer(&self, question: &str) -> Result<String, String> {
+        self.look(question).map(|a| format!("usbpeer: {a} |{}", a.len()))
+    }
+
+    /// An error unless `claim`, `<question> = <answer>`, is true.
+    pub fn check(&self, claim: &str) -> Result<(), String> {
+        let (question, want) = claim.split_once(" = ").ok_or_else(|| format!("bad USB peer claim {claim:?}"))?;
+        let is = self.look(question)?;
+        if is == want { Ok(()) } else { Err(format!("{question} is {is:?} instead of {want:?}")) }
+    }
+
+    fn look(&self, question: &str) -> Result<String, String> {
         let bad = || format!("bad USB peer question {question:?}");
         let parts: Vec<&str> = question.split(':').collect();
         let n = parts[0].strip_prefix("pad").and_then(|n| n.parse::<usize>().ok()).ok_or_else(bad)?;
         let d = self.0.get(n).ok_or_else(bad)?;
         let motors = |m: Option<(u16, u16)>| m.map_or("none".into(), |(low, high)| format!("{low} {high}"));
-        let a = match parts[1..] {
+        Ok(match parts[1..] {
             ["out", k] => d.out(k.parse().map_err(|_| bad())?)?.map_or("none".into(), |(ep, data)| format!("{ep} {}", to_hex(&data))),
             ["outs"] => d.outs().to_string(),
             ["rumble"] => motors(d.rumble(None)?),
@@ -276,8 +291,7 @@ impl Pads {
             ["polled"] => (if d.polled()? { "yes" } else { "no" }).into(),
             ["halts"] => d.halts_cleared().to_string(),
             _ => return Err(bad()),
-        };
-        Ok(format!("usbpeer: {a} |{}", a.len()))
+        })
     }
 
     /// Reports sent over the whole run.
