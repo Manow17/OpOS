@@ -308,6 +308,11 @@ static std::vector<Case> cases() {
                 c.offset[0] = linear * 3, c.offset[1] = dimension > 1 ? -linear * 5 : 0, c.offset[2] = dimension > 2 ? linear * 7 : 0;
                 all.push_back(c);
             }
+    for (int linear : {0, 1}) {
+        c = plain(6, 41, LEVEL);
+        c.min = c.mag = linear;
+        all.push_back(c);
+    }
     // Formats, with a border.
     for (int format : {2, 10, 11, 13, 16, 24, 26, 28, 29, 31, 35, 41, 49, 54, 56, 58, 61, 63, 65, 67, 71, 72, 74, 77, 78, 80, 81, 83, 84, 85, 86, 87, 88, 95, 98, 99, 115}) {
         c = plain(2, format, LEVEL);
@@ -381,16 +386,18 @@ static std::vector<Texel4> places(const Case &c, Random &r) {
     int axes = c.dimension == 6 ? 3 : c.dimension;
     for (int q = 0; q < WIDE * HIGH / 4; q++) {
         float first[3] = {}, by[2][3] = {};
-        bool edge = r.below(2);
+        bool edge = r.below(2), tie = c.dimension == 6 && r.below(8) == 0;
         for (int i = 0; i < axes; i++) {
             if (c.dimension == 6) {
                 first[i] = edge ? r.between(0.875f, 1.0f) : r.between(0.0f, 1.0f);
                 if (r.below(2)) first[i] = -first[i];
                 if (edge && r.below(3) == 0) first[i] = r.between(-1.0f, 1.0f);
+                // The very edges and corners.
+                if (tie && r.below(4)) first[i] = first[i] < 0 ? -1.0f : 1.0f;
             } else first[i] = r.between(-c.range, 1.0f + c.range);
         }
         for (int k = 0; k < 2; k++) {
-            float reach = float(1 << r.below(int(c.reach) + 1)) * 0.5f;
+            float reach = tie ? 0.0f : float(1 << r.below(int(c.reach) + 1)) * 0.5f;
             for (int i = 0; i < axes; i++) by[k][i] = r.between(-1.0f, 1.0f) * reach / (c.dimension == 6 ? side[0] * 0.5f : side[i]);
         }
         float layer = r.between(-1.0f, float(c.dimension == 6 ? c.layers / 6 : c.layers) + 0.5f);

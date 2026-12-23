@@ -270,6 +270,10 @@ impl<'a> Look<'a> {
             let at = if i < 2 { self.at[i] + moved[i] / size[i] as f32 } else { self.at[i] };
             let place = fixed(at, size[i], wrap) - back;
             first[i] = (place >> 8) + self.offset[i];
+            if self.image.view.dimension == CUBE && filter == Filter::Point {
+                // The far edge itself is still the face's.
+                first[i] = first[i].min(size[i] as i32 - 1);
+            }
             rest[i] = if filter == Filter::Linear { place as u32 & 255 } else { 0 };
         }
         (first, rest)

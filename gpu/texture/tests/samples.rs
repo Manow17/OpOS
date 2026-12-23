@@ -141,6 +141,7 @@ impl Case {
         for q in 0..WIDE * HIGH / 4 {
             let (mut first, mut by) = ([0.0f32; 3], [[0.0f32; 3]; 2]);
             let edge = r.below(2) != 0;
+            let tie = cube && r.below(8) == 0;
             for first in &mut first[..axes] {
                 if cube {
                     *first = if edge { r.between(0.875, 1.0) } else { r.between(0.0, 1.0) };
@@ -150,12 +151,15 @@ impl Case {
                     if edge && r.below(3) == 0 {
                         *first = r.between(-1.0, 1.0);
                     }
+                    if tie && r.below(4) != 0 {
+                        *first = if *first < 0.0 { -1.0 } else { 1.0 };
+                    }
                 } else {
                     *first = r.between(-self.range, 1.0 + self.range);
                 }
             }
             for by in &mut by {
-                let reach = (1 << r.below(self.reach as u32 + 1)) as f32 * 0.5;
+                let reach = if tie { 0.0 } else { (1 << r.below(self.reach as u32 + 1)) as f32 * 0.5 };
                 for i in 0..axes {
                     by[i] = r.between(-1.0, 1.0) * reach / if cube { side[0] * 0.5 } else { side[i] };
                 }

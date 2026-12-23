@@ -1,9 +1,12 @@
 //! Layouts, view heaps, and what [`HELP`] does with texels that are not
-//! filtered.
+//! filtered; and filtering with numbers no program means.
+
+mod record;
 
 use opos_gputypes::shader::AtomicOp;
 use opos_gputypes::{Buffer, Dimension, Error, Format, Memory, SamplerDesc, Texture, TextureDesc, VIEW_BYTES, ViewDesc, usage};
 use opos_shader::run::{Call, LANES, Lanes, SampleHow};
+use record::Random;
 use opos_texture::{HELP, blocks, borders, bytes, from_number, layout, load, pack_sampler, pack_view, store};
 use std::sync::Arc;
 
@@ -450,6 +453,88 @@ fn null_views_are_empty() {
     heap.write(0, [0; 4], [1; 4]);
     assert_eq!((heap.fetch(0, [0; 4], 0, 0), heap.size(0, 0)), ([0; 4], [0; 4]));
     assert_eq!(heap.atomic(0, AtomicOp::Add, [0; 4], 1, 0), 0);
+}
+
+/// Whatever the coordinates, mips, slopes and samplers, nothing overflows and
+/// nothing beside the texture is read: it is all zeros, between bytes that are
+/// not.
+#[test]
+fn hostile_numbers_stay_inside() {
+    use opos_gputypes::Compare;
+    const GUARD: u64 = 1 << 16;
+    let mut r = Random(5);
+    let odd = |r: &mut Random| match r.below(8) {
+        0 => [0, 1 << 31, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7f7f_ffff, 0xff7f_ffff, 1][r.below(8) as usize],
+        1 => [1.0f32, -1.0, 0.5, 1e9, -1e9, 1e-30, 65536.0, 0.999_999_94][r.below(8) as usize].to_bits(),
+        2 | 3 => r.word(),
+        _ => r.between(-2.0, 2.0).to_bits(),
+    };
+    for desc in kinds().into_iter().filter(|d| d.samples == 1) {
+        for format in [Format::Rgba8Unorm, Format::R32Float, Format::Bc7Unorm, Format::R16Uint] {
+            if format == Format::Bc7Unorm && desc.dimension == Dimension::D1 {
+                continue;
+            }
+            let desc = match format {
+                Format::Bc7Unorm => TextureDesc { format, width: 12, height: 12, ..desc },
+                _ => TextureDesc { format, ..desc },
+            };
+            let layout = layout(&desc).unwrap();
+            let memory = memory(layout.size + 2 * GUARD);
+            contents(&memory).fill(0x5a);
+            contents(&memory)[GUARD as usize..][..layout.size as usize].fill(0);
+            let texture = Texture { memory, offset: GUARD, desc, layout: Arc::new(layout) };
+            let heap = Heap::of(&[whole(&texture)]);
+            for _ in 0..3000 {
+                let desc = hostile(&mut r, odd);
+                let compared = desc.compare.is_some() && format != Format::R16Uint;
+                let sampler = pack_sampler(&desc, borders().add([0.0; 4]));
+                let mut call = heap.call();
+                call.samplers = sampler.as_ptr();
+                let kind = [0, 0, 1, 2][r.below(4) as usize] | r.below(4) << 8;
+                let how = SampleHow { kind, channel: r.below(4), offset: [(); 3].map(|()| r.below(16) as i32 - 8), reserved: 0 };
+                let at: [Lanes; 4] = [(); 4].map(|()| std::array::from_fn(|_| odd(&mut r)));
+                let lod: [Lanes; 6] = [(); 6].map(|()| std::array::from_fn(|_| odd(&mut r)));
+                let with: Lanes = std::array::from_fn(|_| odd(&mut r));
+                let compare = if compared { &raw const with } else { std::ptr::null() };
+                let mut out = [[7; LANES]; 4];
+                let zero = [0; LANES];
+                // SAFETY: the heaps hold what is named.
+                unsafe { (HELP.sample)(&call, &zero, &zero, &how, at.as_ptr(), lod.as_ptr(), compare, ALL, out.as_mut_ptr()) };
+                if kind & 255 == 2 {
+                    continue; // mips, not texels
+                }
+                let known = |v: u32| if compared { (0.0..=1.0).contains(&f32::from_bits(v)) } else { v == 0 };
+                let alpha = [0, 1, 1f32.to_bits()];
+                for v in out.as_flattened() {
+                    assert!(known(*v) || alpha.contains(v), "{:?} {format:?} {kind:#x} {v:#x}", heap.size(0, 0));
+                }
+            }
+            for _ in 0..2000 {
+                let at = [(); 4].map(|()| if r.below(2) == 0 { r.word() } else { r.below(20) });
+                let (mip, sample) = (if r.below(4) == 0 { r.word() } else { r.below(5) }, r.word() >> r.below(33).min(31));
+                let texel = heap.fetch(0, at, mip, sample);
+                assert_eq!(texel[..3], [0; 3]);
+                heap.size(0, mip);
+            }
+        }
+    }
+    fn hostile(r: &mut Random, odd: impl Fn(&mut Random) -> u32) -> SamplerDesc {
+        use opos_gputypes::{Filter, Wrap::*};
+        let filter = |r: &mut Random| if r.below(3) == 0 { Filter::Point } else { Filter::Linear };
+        let number = |r: &mut Random| f32::from_bits(odd(r));
+        SamplerDesc {
+            min: filter(r),
+            mag: filter(r),
+            mip: filter(r),
+            anisotropy: [1, 1, 2, 16, 0, u32::MAX][r.below(6) as usize],
+            wrap: [(); 3].map(|()| [Repeat, Mirror, Clamp, Border, MirrorOnce][r.below(5) as usize]),
+            bias: number(r),
+            min_lod: number(r),
+            max_lod: number(r),
+            compare: (r.below(3) == 0).then_some(Compare::LessEqual),
+            border: [0.0; 4],
+        }
+    }
 }
 
 fn point() -> SamplerDesc {

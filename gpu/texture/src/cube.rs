@@ -13,15 +13,16 @@ const FACES: [[(usize, i32); 3]; 6] = [
     [(0, -1), (1, -1), (2, -1)],
 ];
 
-/// The face `d` points to: the longest axis, z before y before x.
+/// The face `d` points to: the longest axis, x before y before z as WARP has
+/// it (the specification has it the other way round).
 #[inline]
 fn face(size: [f32; 3], negative: [bool; 3]) -> usize {
-    let axis = if size[2] >= size[0] && size[2] >= size[1] {
-        2
-    } else if size[1] >= size[0] {
+    let axis = if size[0] >= size[1] && size[0] >= size[2] {
+        0
+    } else if size[1] >= size[2] {
         1
     } else {
-        0
+        2
     };
     2 * axis + negative[axis] as usize
 }
@@ -36,7 +37,8 @@ pub struct Point {
 pub fn point(d: [f32; 3]) -> Point {
     let face = face(d.map(abs), d.map(|v| v < 0.0));
     let [right, down, out] = FACES[face].map(|(axis, sign)| d[axis] * sign as f32);
-    let at = [right, down].map(|v| (v / out + 1.0) * 0.5);
+    // Beside a NaN the face may not be the longest axis's.
+    let at = [right, down].map(|v| ((v / out + 1.0) * 0.5).clamp(0.0, 1.0));
     Point { face: face as u32, at }
 }
 
