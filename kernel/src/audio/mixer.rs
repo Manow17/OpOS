@@ -135,7 +135,6 @@ pub fn wake() {
 
 /// Whether `p` is the mixer the kernel started (it alone may run a thread
 /// at the mixer's priority without asking).
-#[allow(dead_code)] // the thread priorities' (Phase 7 piece 2)
 pub fn is_mixer(p: &Process) -> bool {
     state::lock().mixer.child.as_ref().is_some_and(|c| c.process.pid == p.pid)
 }

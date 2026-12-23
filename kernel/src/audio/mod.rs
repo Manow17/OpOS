@@ -52,7 +52,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub use opos_winabi::audio as abi;
 use opos_winabi::plain::Plain;
 
-#[allow(unused_imports)] // the thread priorities' (Phase 7 piece 2)
 pub use mixer::is_mixer;
 pub use kept::read as read_kept;
 pub use levels::set_output;

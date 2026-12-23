@@ -184,12 +184,6 @@ pub fn set_information_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult
 /// What the kernel's mixer runs at, above every multimedia thread.
 const MIXER_PRIORITY: u8 = 24;
 
-/// Whether `p` is the kernel's mixer. (Phase 7 piece 5 puts
-/// `crate::audio::is_mixer` here.)
-fn is_mixer(_p: &Process) -> bool {
-    false
-}
-
 /// The classes that take an i32 about a thread's priority. Errors come in
 /// Windows's order: the length, the buffer, ThreadPriority's value, the
 /// handle, the other values.
@@ -220,7 +214,7 @@ fn set_priority(p: &Arc<Process>, h: u64, class: u32, buf: u64, len: u32) -> Sys
         THREAD_MULTIMEDIA_PRIORITY => match value {
             0 => owner.leave_multimedia(&t),
             16..=23 => sched::set_multimedia(&t, Some(value as u8)),
-            24 if is_mixer(p) && Arc::ptr_eq(owner, p) => sched::set_base_priority(&t, MIXER_PRIORITY),
+            24 if crate::audio::is_mixer(p) && Arc::ptr_eq(owner, p) => sched::set_base_priority(&t, MIXER_PRIORITY),
             24 => return Err(ACCESS_DENIED),
             _ => return Err(INVALID_PARAMETER),
         },
