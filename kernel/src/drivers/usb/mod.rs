@@ -408,9 +408,11 @@ fn run() {
             for hub in devices_where(|i| i.role == Role::Hub) {
                 hub::check(&hub);
             }
-            for pad in devices_where(|i| i.role == Role::Gamepad) {
-                gamepad::check(&pad);
-                xusb::check(&pad);
+            // Every device: one with a controller may have another role, of
+            // an interface that came after the controller's.
+            for d in devices_where(|_| true) {
+                gamepad::check(&d);
+                xusb::check(&d);
             }
             for d in devices_where(|_| true) {
                 let broken = d.broken.load(Ordering::Acquire);

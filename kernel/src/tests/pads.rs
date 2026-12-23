@@ -22,6 +22,7 @@ pub const TESTS: Tests = &[
     ("pads_stop_with_their_handle", pads_stop_with_their_handle),
     ("usb_pads_report_every_control", || with_pads(usb_pads_report_every_control)),
     ("usb_pads_fill_the_slots", || with_pads(usb_pads_fill_the_slots)),
+    ("usb_pad_beside_a_keyboard", || with_pads(usb_pad_beside_a_keyboard)),
     ("usb_pad_unplugged_in_a_report", || with_pads(usb_pad_unplugged_in_a_report)),
     ("usb_pad_pipes_recover", || with_pads(usb_pad_pipes_recover)),
     ("usb_pad_rumble", || with_pads(usb_pad_rumble)),
@@ -506,6 +507,19 @@ fn usb_pads_fill_the_slots(r: &Reader) -> TestResult {
     tell(&each(&|n| format!("pad{n}:unplug")));
     r.until("all unplugged", |l| l.present == 0)?;
     wait_devices(devices)
+}
+
+/// A device that is a keyboard after it is an Xbox pad, which gets its slot
+/// from the USB thread later: the device's role is the keyboard's then.
+fn usb_pad_beside_a_keyboard(r: &Reader) -> TestResult {
+    let slot = r.plug(0, "xbox360kbd")?;
+    let p = r.list()?.pads[slot as usize];
+    check!((p.kind, p.vendor, p.product) == (abi::XUSB, 0x045E, 0x028E), "kind {} {:04x}:{:04x}", p.kind, p.vendor, p.product);
+    let role = usb::devices().iter().find(|i| i.vendor == p.vendor).map(|i| i.role);
+    check!(role == Some(Role::Keyboard), "the device is a {role:?}: the case is not tested");
+    tell("pad0:a:down");
+    check!(r.next(slot, 0)?.buttons == 0x1000);
+    r.unplug(0, slot)
 }
 
 /// Unplugged while its reports come in: whatever was on the way, the

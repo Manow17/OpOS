@@ -5,6 +5,7 @@
 
 use super::State;
 use super::device::{Describe, Model, Packet};
+use super::redir::Setup;
 use opos_xbox::{State as Controls, button, gip, xusb};
 
 /// The controller called `name` in `padN:plug:<name>`:
@@ -12,12 +13,14 @@ use opos_xbox::{State as Controls, button, gip, xusb};
 /// | Name | What it is |
 /// | --- | --- |
 /// | `xbox360` | a wired Xbox 360 pad |
+/// | `xbox360kbd` | one with a second interface after the pad's: a boot keyboard, whose keys are never pressed |
 /// | `xbox360w` | the receiver of wireless ones, with a pad in the first of its four places (`padN:raw:0800` turns it off, `raw:0880` on) |
 /// | `xboxone` | an Xbox One pad |
 /// | `xboxseries` | one with a share button, whose reports are longer |
 pub fn model(name: &str) -> Option<Box<dyn Model>> {
     Some(match name {
-        "xbox360" => Box::new(Wired { motors: (0, 0) }),
+        "xbox360" => Box::new(Wired { keyboard: false, motors: (0, 0) }),
+        "xbox360kbd" => Box::new(Wired { keyboard: true, motors: (0, 0) }),
         "xbox360w" => Box::new(Receiver { motors: (0, 0) }),
         "xboxone" => Box::new(Gip::new(false)),
         "xboxseries" => Box::new(Gip::new(true)),
@@ -74,17 +77,32 @@ fn wide(speed: u8) -> u16 {
 // --------------------------------------------------------- Xbox 360 ----
 
 struct Wired {
+    /// It is a keyboard too, in interface 1.
+    keyboard: bool,
     motors: (u8, u8),
 }
+
+/// The keyboard's report descriptor: the boot protocol's eight modifiers, a
+/// byte for nothing and an array of six keys.
+const KEYBOARD: &[u8] = &[
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, //
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x03, 0x19, 0x00, 0x29, 0x65, 0x25, 0x65, 0x95, 0x06, 0x81, 0x00, 0xC0,
+];
 
 impl Model for Wired {
     /// Tables 13, 14 and 45 to 48.
     fn describe(&self) -> Describe {
         let reports = [0x11, 0x21, 0, 1, 1, 0x25, 0x81, 0x14, 0, 0, 0, 0, 0x13, 0x02, 0x08, 0, 0];
         let class = [xusb::CLASS, xusb::SUBCLASS, xusb::PROTOCOL_WIRED];
+        let mut interfaces = vec![interface(0, class, &reports, 32, [(0x81, 4), (0x02, 8)])];
+        if self.keyboard {
+            // HID, boot, keyboard: its HID descriptor and an IN endpoint.
+            let hid = [9, 0x21, 0x11, 1, 0, 1, 0x22, KEYBOARD.len() as u8, 0];
+            interfaces.push([&[9, 4, 1, 0, 1, 3, 1, 1, 0][..], &hid, &[7, 5, 0x83, 3, 8, 0, 10]].concat());
+        }
         Describe {
             device: device([0xFF; 3], 8, 0x028E),
-            configuration: configuration(&[interface(0, class, &reports, 32, [(0x81, 4), (0x02, 8)])]),
+            configuration: configuration(&interfaces),
             strings: vec!["OpOS Test", "Harness Xbox 360 pad", "1"],
             report: Vec::new(),
         }
@@ -99,6 +117,18 @@ impl Model for Wired {
             self.motors = (big, small);
         }
         Vec::new()
+    }
+
+    /// The keyboard's: its report descriptor, SET_IDLE and SET_PROTOCOL.
+    fn control(&mut self, setup: &Setup, _data: &[u8]) -> Option<Vec<u8>> {
+        if !self.keyboard || setup.index != 1 {
+            return None;
+        }
+        match (setup.request_type, setup.request) {
+            (0x81, 6) if setup.value == 0x2200 => Some(KEYBOARD.to_vec()),
+            (0x21, 0x0A | 0x0B) => Some(Vec::new()),
+            _ => None,
+        }
     }
 
     fn rumble(&self) -> Option<(u16, u16)> {
@@ -302,7 +332,7 @@ mod tests {
 
     #[test]
     fn configurations_are_as_long_as_they_say() {
-        for (name, interfaces) in [("xbox360", 1), ("xbox360w", 4), ("xboxone", 1), ("xboxseries", 1)] {
+        for (name, interfaces, endpoints) in [("xbox360", 1, 2), ("xbox360kbd", 2, 3), ("xbox360w", 4, 8), ("xboxone", 1, 2), ("xboxseries", 1, 2)] {
             let c = model(name).unwrap().describe().configuration;
             let (mut at, mut seen, mut ends) = (0, 0, Vec::new());
             while at < c.len() {
@@ -314,7 +344,7 @@ mod tests {
                 at += usize::from(c[at]);
             }
             assert_eq!((at, usize::from(c[2]), usize::from(c[4])), (c.len(), c.len(), interfaces), "{name}");
-            assert_eq!((seen, ends.len()), (interfaces, 2 * interfaces), "{name}");
+            assert_eq!((seen, ends.len()), (interfaces, endpoints), "{name}");
             let all = ends.len();
             ends.sort();
             ends.dedup();
