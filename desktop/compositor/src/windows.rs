@@ -11,7 +11,8 @@
 //! shadow and its body (see `theme.rs`). The compositor maps the surface
 //! read-only (`OpMapSurface`) and copies what lies inside the frame into
 //! the body, rectangle by rectangle as the program reports them; GDI leaves
-//! the alpha byte at 0, so the copy makes those pixels opaque. The frame
+//! the alpha byte at 0, so the copy (which the compositor's threads share)
+//! makes those pixels opaque. The frame
 //! and caption are drawn by the theme. A resized window keeps showing its
 //! old pixels until the new surface has been drawn into, so nothing
 //! flashes.
@@ -37,13 +38,16 @@
 //! under the window that grows from it.
 
 use crate::chains::{Chains, Place};
+use crate::cpu;
 use crate::display::Display;
 use crate::sys;
 use crate::theme::{self, Geometry, Look, Painter, rect_of};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem;
 use opos_gfx::anim::{self, Anim, Ease, ONE};
-use opos_gfx::{Content, Image, Rect, Scene};
+use opos_gfx::share::{self, Parts};
+use opos_gfx::{Content, Image, Rect, Scene, pixel};
 use opos_winabi::gui::{self as abi, SceneHeader, SceneSurface, SceneWindow};
 use opos_winabi::theme as t;
 use opos_winabi::user as ua;
@@ -203,16 +207,19 @@ fn copy(view: &SceneSurface, img: &mut Image, r: Rect, dx: i32, dy: i32, room: R
     }
     let w = img.width as usize;
     let fill = if alpha { 0 } else { 0xFF00_0000 };
-    for y in r.y0..r.y1 {
-        // SAFETY: the view is mapped and holds `height` rows of `stride`
-        // bytes; x and y lie inside it.
-        let src = unsafe { core::slice::from_raw_parts((view.base + y as u64 * view.stride as u64) as *const u32, view.width as usize) };
-        let iy = (y + dy) as usize;
-        let dst = &mut img.pixels[iy * w..iy * w + w];
-        for x in r.x0..r.x1 {
-            dst[(x + dx) as usize] = src[x as usize] | fill;
+    let (rows, columns) = (r.height() as usize, (r.x0 + dx) as usize..(r.x1 + dx) as usize);
+    let crew = cpu::crew();
+    let n = share::jobs(crew, r.area()).min(rows);
+    let bands: Parts<_> = share::cut(&mut img.pixels[(r.y0 + dy) as usize * w..], (0..n).map(|i| share::piece(rows, i, n)), w).collect();
+    let first = view.base + r.y0 as u64 * view.stride as u64 + r.x0 as u64 * 4;
+    crew.run(n, &|i| {
+        let (rows, pixels) = bands.take(i);
+        for (y, row) in rows.zip(pixels.chunks_exact_mut(w)) {
+            // SAFETY: the view is mapped and holds `height` rows of `stride`
+            // bytes; the rectangle lies inside it.
+            unsafe { pixel::read(&mut row[columns.clone()], (first + y as u64 * view.stride as u64) as *const u32, fill) };
         }
-    }
+    });
 }
 
 /// How a shadow looks: the active window's (else an inactive one's), in
@@ -240,7 +247,17 @@ fn map(display: usize, hwnd: u64) -> Option<SceneSurface> {
     let mut v = SceneSurface::default();
     // SAFETY: a valid out structure.
     let s = unsafe { sys::OpMapSurface(display, hwnd as usize, (&raw mut v).cast()) };
-    (s >= 0 && v.base != 0).then_some(v)
+    if s < 0 || v.base == 0 {
+        return None;
+    }
+    // Its pages come with their first touch, one at a time for the whole
+    // process: threads that copy from it at once would only wait for each
+    // other.
+    for at in (0..v.height as u64 * v.stride as u64).step_by(4096) {
+        // SAFETY: inside the view, which is mapped.
+        unsafe { ((v.base + at) as *const u32).read_volatile() };
+    }
+    Some(v)
 }
 
 fn unmap(v: &SceneSurface) {
@@ -526,10 +543,26 @@ impl Windows {
         Some(self.buf[..(h.count as usize).min(self.buf.len())].to_vec())
     }
 
-    /// A body image for window `w` from its surface: the frame drawn, the
-    /// inside copied (with its own alpha if `alpha`).
-    fn build(painter: &mut Painter, geo: &Geometry, look: &Look, title: &[u16], view: &SceneSurface, alpha: bool) -> Image {
-        let mut img = theme::body_image(geo);
+    /// A clear body image for a window that has another size, in the memory
+    /// of the one it shows where that is enough: a window being sized needs
+    /// one each frame, and fresh memory costs more than drawing into it.
+    fn recycled(scene: &mut Scene, body: u32, geo: &Geometry) -> Image {
+        let (width, height) = (geo.visible.width().max(0) as u32, geo.visible.height().max(0) as u32);
+        let n = width as usize * height as usize;
+        let mut pixels = scene.image_mut(body).map(|img| mem::take(&mut img.pixels)).unwrap_or_default();
+        if pixels.capacity() < n || pixels.capacity() / 4 > n {
+            // Some more than it needs now: it may be growing.
+            pixels = Vec::with_capacity(n + n / 4);
+        }
+        pixels.truncate(n);
+        pixel::fill(&mut pixels, 0);
+        pixels.resize(n, 0);
+        Image { width, height, pixels, opaque: false }
+    }
+
+    /// Draws a window into `img`, its clear body image, from its surface:
+    /// the frame drawn, the inside copied (with its own alpha if `alpha`).
+    fn build(mut img: Image, painter: &mut Painter, geo: &Geometry, look: &Look, title: &[u16], view: &SceneSurface, alpha: bool) -> Image {
         let (dx, dy) = (geo.window.x0 - geo.visible.x0, geo.window.y0 - geo.visible.y0);
         copy(view, &mut img, Rect::new(0, 0, view.width, view.height), dx, dy, geo.inner, alpha);
         painter.frame(&mut img, geo, look, title);
@@ -585,7 +618,7 @@ impl Windows {
                 let layer = match p {
                     Some(p) => p.layer,
                     None => {
-                        let id = scene.add(want, Content::Solid(opos_gfx::pixel::premultiply(t::PREVIEW_TINT)), 0, t::WINDOW_RADIUS);
+                        let id = scene.add(want, Content::Solid(pixel::premultiply(t::PREVIEW_TINT)), 0, t::WINDOW_RADIUS);
                         scene.place_below(id, w.shadow.unwrap_or(w.body));
                         id
                     }
@@ -617,7 +650,7 @@ impl Windows {
                 let title = window_text(e.hwnd);
                 let look = Look::of(e, 0, self.desktop);
                 let alpha = e.compose & ua::CA_ALPHA != 0;
-                let img = Self::build(&mut self.painter, &geo, &look, &title, &view, alpha);
+                let img = Self::build(theme::body_image(&geo), &mut self.painter, &geo, &look, &title, &view, alpha);
                 let body = scene.add(geo.visible, Content::Image(img), 0, body_radius(&geo, e.compose));
                 let tr = transition(e.compose);
                 let shadow = shadow_radius(&geo, e.compose).is_some().then(|| {
@@ -711,7 +744,7 @@ impl Windows {
                 w.e = *e;
                 w.geo = geo;
                 w.look = look;
-                let img = Self::build(&mut self.painter, &geo, &look, &w.title, &view, w.alpha());
+                let img = Self::build(Self::recycled(scene, w.body, &geo), &mut self.painter, &geo, &look, &w.title, &view, w.alpha());
                 scene.set_content(w.body, Content::Image(img));
                 Self::shape(scene, w);
                 if restoring {
@@ -746,7 +779,7 @@ impl Windows {
                 w.e.ex_style = e.ex_style;
                 w.e.frame = e.frame;
                 if !same_size {
-                    let img = Self::build(&mut self.painter, &geo, &look, &w.title, &w.view, w.alpha());
+                    let img = Self::build(Self::recycled(scene, w.body, &geo), &mut self.painter, &geo, &look, &w.title, &w.view, w.alpha());
                     w.geo = geo;
                     w.look = look;
                     scene.set_content(w.body, Content::Image(img));

@@ -101,6 +101,25 @@ pub fn copy(dst: &mut [u32], src: &[u32]) {
     dst.copy_from_slice(src);
 }
 
+/// `dst[i] = src[i] | fill`, from memory another program may write
+/// meanwhile: each pixel is read once, and any value is one.
+///
+/// # Safety
+/// `src` is valid for reading as many pixels as `dst` has.
+#[inline]
+pub unsafe fn read(dst: &mut [u32], src: *const u32, fill: u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 is part of x86-64; the caller answers for `src`.
+        unsafe { sse2::read(dst, src, fill) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    for (i, d) in dst.iter_mut().enumerate() {
+        // SAFETY: the caller answers for `src`.
+        *d = unsafe { src.add(i).read_volatile() } | fill;
+    }
+}
+
 /// `dst[i] = color over dst[i]`.
 pub fn blend_solid(dst: &mut [u32], color: u32) {
     match color >> 24 {
@@ -335,6 +354,24 @@ pub mod sse2 {
     }
 
     /// # Safety
+    /// As [`blend_solid`], and `src` is valid for reading `dst.len()` pixels.
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn read(dst: &mut [u32], src: *const u32, fill: u32) {
+        let n = dst.len() / 4 * 4;
+        // SAFETY: unaligned loads and stores within `dst` and as much of
+        // `src`.
+        unsafe {
+            let or = _mm_set1_epi32(fill as i32);
+            for i in (0..n).step_by(4) {
+                _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), _mm_or_si128(_mm_loadu_si128(src.add(i).cast()), or));
+            }
+            for (i, d) in dst.iter_mut().enumerate().skip(n) {
+                *d = src.add(i).read_unaligned() | fill;
+            }
+        }
+    }
+
+    /// # Safety
     /// As [`blend_solid`].
     #[target_feature(enable = "sse2")]
     pub unsafe fn lerp_rows(dst: &mut [u32], a: &[u32], b: &[u32], f: u32) {
@@ -367,6 +404,19 @@ mod tests {
     use super::*;
     use crate::region::tests::Rng;
     use std::vec::Vec;
+
+    #[test]
+    fn reading_fills_and_stays_inside() {
+        let src: Vec<u32> = (0..40).map(|i| i * 0x0101_0101).collect();
+        for (at, n) in [(0, 0), (1, 1), (3, 7), (2, 8), (5, 35)] {
+            for fill in [0, 0xFF00_0000] {
+                let mut dst = std::vec![0xABAB_ABAB; n];
+                // SAFETY: `at + n` pixels are there.
+                unsafe { read(&mut dst, src[at..at + n].as_ptr(), fill) };
+                assert!(dst.iter().zip(&src[at..]).all(|(d, s)| *d == s | fill));
+            }
+        }
+    }
 
     #[test]
     fn div255_rounds_to_nearest() {
