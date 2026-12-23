@@ -29,6 +29,7 @@ pub fn scenarios() -> Vec<Scenario> {
         played("shared3", &[Do::Run("{wasapiplay} shared3"), Do::Wait(STOPPED)], |r, log| {
             blame(log, noises(r, &[(noise(15, 2 * RATE, !0), "IAudioClient3")]))
         }),
+        played("halfrate", &[Do::Run("{wasapiplay} halfrate"), Do::Wait(STOPPED)], |r, log| blame(log, half_rate(r))),
         played("volumes", &[Do::Run("{wasapiplay} volumes"), Do::Wait(STOPPED)], |r, log| blame(log, volumes(r))),
         Scenario {
             programs: &["wasapidevs"],
@@ -87,6 +88,29 @@ fn volumes(r: &Recording) -> Checked {
         frame[1] /= 16;
     }
     noises(r, &[(want, "scaled by 1/32 and 1/16")])
+}
+
+/// Samples played at half their rate: each frame of the noise, and one
+/// between it and the next that the resampler made.
+fn half_rate(r: &Recording) -> Checked {
+    /// Frames of the WAV around the noise that the resampler's filter fills.
+    const RINGING: usize = 80;
+    let want = noise(17, RATE, !0);
+    let every_second = |first: usize| {
+        let samples = r.samples.chunks_exact(2).skip(first).step_by(2).flatten().copied().collect();
+        find(&Recording { channels: 2, rate: r.rate, samples }, &want).map(|at| 2 * at + first)
+    };
+    let at = every_second(0).or_else(|even| every_second(1).map_err(|odd| format!("{even}; or, one frame on: {odd}")))?;
+    let end = at + 2 * (want.len() / 2);
+    silent(r, 0, 2 * at.saturating_sub(RINGING))?;
+    silent(r, (2 * (end + RINGING)).min(r.samples.len()), r.samples.len())?;
+    // Neither silence nor the frame before once more.
+    let frames = r.samples[2 * at..2 * end].chunks_exact(4);
+    let made = frames.filter(|f| f[2..] != [0, 0] && f[2..] != f[..2]).count();
+    if made < RATE * 99 / 100 {
+        return Err(format!("only {made} of the {RATE} frames between the noise's are new"));
+    }
+    Ok(vec![format!("at half the rate: {RATE} frames exact, {made} made between them, from frame {at} of the WAV")])
 }
 
 /// Where `want` begins, by its first frames; an error says how far it was
@@ -159,6 +183,32 @@ mod tests {
         let mut loud = samples;
         loud[3] = 1;
         assert!(noises(&recorded(loud), &[(want, "it")]).unwrap_err().contains("frame 1 of the WAV sounds"));
+    }
+
+    #[test]
+    fn a_noise_is_found_at_half_its_rate() {
+        let want = noise(17, RATE, !0);
+        let played = |silence: usize, between: fn(i16, i16) -> i16| {
+            let mut samples = vec![0i16; 2 * silence];
+            for (i, f) in want.chunks_exact(2).enumerate() {
+                let next = want.get(2 * i + 2..2 * i + 4).unwrap_or(&[0, 0]);
+                samples.extend([f[0], f[1], between(f[0], next[0]), between(f[1], next[1])]);
+            }
+            samples.extend([0i16; 200]);
+            samples
+        };
+        let mean = |a: i16, b: i16| ((i32::from(a) + i32::from(b)) / 2) as i16;
+        for silence in [10, 11] {
+            assert!(half_rate(&recorded(played(silence, mean))).unwrap()[0].ends_with(&format!("from frame {silence} of the WAV")));
+        }
+        assert!(half_rate(&recorded(played(10, |a, _| a))).unwrap_err().contains("only 0 of"));
+        assert!(half_rate(&recorded(played(10, |_, _| 0))).unwrap_err().contains("only 0 of"));
+        let mut wrong = played(10, mean);
+        wrong[2 * (10 + 600)] ^= 1;
+        assert!(half_rate(&recorded(wrong)).unwrap_err().contains("frame 300 of 48000"));
+        let mut loud = played(10, mean);
+        *loud.last_mut().unwrap() = 1;
+        assert!(half_rate(&recorded(loud)).unwrap_err().contains("sounds"));
     }
 
     #[test]

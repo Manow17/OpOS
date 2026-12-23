@@ -5,6 +5,7 @@
                            format polled, 2 s
      wasapiplay loopback   2 s, read back from a loopback client
      wasapiplay shared3    IAudioClient3's smallest period, 2 s
+     wasapiplay halfrate   1 s of samples at half their rate
      wasapiplay volumes    2 s through every volume there is
      wasapiplay minute     a loop that renders for a minute
 
@@ -279,6 +280,30 @@ static void shared3(void)
     close_player(&p);
 }
 
+/* The first SetSampleRate counts from the first frame on. Silence follows
+   the noise, as its last frames wait in the resampler until more comes. */
+static void halfrate(void)
+{
+    const int frames = RATE + PERIOD;
+    short *s = realloc(noise(17, RATE, -1), (size_t)frames * 4);
+    WAVEFORMATEX w = was_format(1, 2, RATE, 16);
+    IAudioClockAdjustment *rate;
+    Player p;
+    if (s == NULL)
+        fail("realloc", E_OUTOFMEMORY);
+    memset(s + 2 * RATE, 0, PERIOD * 4);
+    p.client = was_client();
+    p.is_float = 0;
+    p.event = NULL;
+    MUST("Initialize", was_init(p.client, AUDCLNT_STREAMFLAGS_RATEADJUST | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 1000000, 0, &w));
+    services(&p);
+    MUST("GetService(adjustment)", IAudioClient_GetService(p.client, &ID_IAudioClockAdjustment, (void **)&rate));
+    MUST("SetSampleRate", IAudioClockAdjustment_SetSampleRate(rate, RATE / 2));
+    play(&p, s, frames, NULL);
+    IAudioClockAdjustment_Release(rate);
+    close_player(&p);
+}
+
 /* Every volume there is, each a power of two, and samples whose low bits
    are zero: so the products are exact. Left: 1/4 (stream) * 1/2 (session)
    * 1/4 (the slider at a half); right: 1/2 (channel) and the last two. */
@@ -322,7 +347,7 @@ int main(int argc, char **argv)
     static const struct {
         const char *name;
         void (*run)(void);
-    } modes[] = {{"exact", exact}, {"loopback", loopback}, {"shared3", shared3}, {"volumes", volumes}, {"minute", minute}};
+    } modes[] = {{"exact", exact}, {"loopback", loopback}, {"shared3", shared3}, {"halfrate", halfrate}, {"volumes", volumes}, {"minute", minute}};
     setvbuf(stdout, NULL, _IONBF, 0);
     MUST("CoInitializeEx", CoInitializeEx(NULL, COINIT_MULTITHREADED));
     if (!was_open())
