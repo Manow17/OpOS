@@ -17,4 +17,4 @@ opos-dllrt = { path = "../../../win/dllrt" }
 opos-dllmem = { path = "../../../win/dllmem" }
 opos-winabi = { path = "../../../win/abi" }
 opos-gpuscenes = { path = ".." }
-opos-gpu = { path = "../../layer" }
+opos-gpu = { path = "../../layer", features = ["suite"] }

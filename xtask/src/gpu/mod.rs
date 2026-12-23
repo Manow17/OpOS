@@ -26,7 +26,6 @@ use crate::qemu::Qemu;
 use std::path::Path;
 
 /// What a part of the step works with.
-#[allow(dead_code)] // Until the first part starts a machine.
 pub struct Run<'a> {
     pub q: &'a Qemu,
     pub iso: &'a Path,
