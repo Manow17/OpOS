@@ -974,12 +974,23 @@ fn judge<'a>(first: &'a Outcome, again: Option<&'a Outcome>, opos: &Outcome) -> 
     (first, verdict)
 }
 
+/// Whether a program ran to its end: it was started and ended in time.
+fn ended(o: &Outcome) -> bool {
+    o.exit.starts_with("exit=")
+}
+
 fn compare(windows: &Outcome, opos: &Outcome) -> Verdict {
     if let Some(why) = why_not_compared(windows) {
-        return Verdict::NotCompared(why);
+        // Its output then says nothing, but it must have run to its end in
+        // OpOS, and not into an exception (0xC...).
+        return match ended(opos) && !opos.exit.starts_with("exit=0xc") {
+            true => Verdict::NotCompared(why),
+            false => Verdict::Differs(format!("OpOS: {}, and Windows could not be compared: {why}", opos.exit)),
+        };
     }
     let mut why = Vec::new();
-    if windows.exit != opos.exit {
+    // Two that hang are not the same: what they would have done is unknown.
+    if windows.exit != opos.exit || !ended(windows) {
         why.push(format!("exit: Windows {}, OpOS {}", windows.exit, opos.exit));
     }
     let (want, have) = (take_metrics(&windows.stdout).1, take_metrics(&opos.stdout).1);
@@ -1363,6 +1374,14 @@ mod tests {
         assert!(matches!(compare(&busy, &windows), Verdict::NotCompared(why) if why == "someone is typing"));
         // Only Windows can say so: OpOS always has the desktop to itself.
         assert!(matches!(compare(&windows, &busy), Verdict::Differs(_)));
+        // What hung or crashed is a failure, whatever Windows did.
+        assert!(matches!(compare(&busy, &o("exit=0x00000001", "x", "")), Verdict::NotCompared(_)));
+        for bad in ["timeout", "cannot-start error=126", "exit=0xc0000005"] {
+            assert!(matches!(compare(&busy, &o(bad, "", "")), Verdict::Differs(why) if why.contains(bad)), "{bad}");
+        }
+        assert!(matches!(compare(&o("timeout", "a", ""), &o("timeout", "a", "")), Verdict::Differs(_)));
+        // An exception that Windows has too is what some programs are for.
+        assert!(matches!(compare(&o("exit=0xc0000005", "a", ""), &o("exit=0xc0000005", "a", "")), Verdict::Same));
     }
 
     #[test]
