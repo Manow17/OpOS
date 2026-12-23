@@ -40,6 +40,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering};
 use opos_winabi::audio as abi;
 
@@ -61,14 +62,17 @@ macro_rules! check {
     };
 }
 
-/// Frame `frame` of the noise named `seed`, as `xtask/src/sound/record.rs`
-/// computes it. The left sample is never 0: noise is not silence.
-fn noise(seed: u64, frame: u64) -> [i16; 2] {
-    let mut z = seed.wrapping_add(frame.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    [z as i16 | 1, (z >> 16) as i16]
+/// The noise of the exact tests (ARCHITECTURE.md, `measure::noise`), left and
+/// right in turn, as `xtask/src/sound/record.rs` computes it.
+fn noise(seed: u64, frames: u64) -> Vec<[i16; 2]> {
+    let mut x = seed;
+    let mut next = || {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 48) as i16
+    };
+    (0..frames).map(|_| [next(), next()]).collect()
 }
 
 /// The cards and the rate each one's file is written at; none (and a word
@@ -173,12 +177,13 @@ impl Stopwatch<'_> {
 /// of every buffer behind the ring when the card stops.
 const TAIL: u64 = 4_800;
 
-/// Plays `frames` frames of `sample` and then [`TAIL`] of silence through a
+/// Plays the frames `sound` and then [`TAIL`] of silence through a
 /// ring of 16 periods of 10 ms, filled as it empties. The card is stopped
 /// for 60 ms at each position of `stops`. Err("late...") if the filling
 /// came too late, which a busy host can cause. Returns the positions at
 /// which it stood still.
-fn play(card: &Hda, rate: u32, frames: u64, stops: &[u64], sample: &dyn Fn(u64) -> [i16; 2]) -> Result<Vec<u64>, String> {
+fn play(card: &Hda, rate: u32, sound: &[[i16; 2]], stops: &[u64]) -> Result<Vec<u64>, String> {
+    let frames = sound.len() as u64;
     // 10 ms, in whole blocks of 128 bytes.
     let period = (rate / 100).next_multiple_of(32);
     let ring = Ring::new(card, u64::from(period) * 16)?;
@@ -186,7 +191,7 @@ fn play(card: &Hda, rate: u32, frames: u64, stops: &[u64], sample: &dyn Fn(u64) 
     let mut filled = 0;
     let mut fill = |to: u64| {
         while filled < to {
-            ring.put(filled, if filled < frames { sample(filled) } else { [0; 2] });
+            ring.put(filled, sound.get(filled as usize).copied().unwrap_or_default());
             filled += 1;
         }
     };
@@ -230,13 +235,14 @@ fn play(card: &Hda, rate: u32, frames: u64, stops: &[u64], sample: &dyn Fn(u64) 
 }
 
 /// `play`, again with another seed when the host made it late (three times
-/// at most).
-fn play_noise(i: usize, card: &Hda, rate: u32, kind: &str, frames: u64, stops: &[u64], shape: fn(u64) -> bool) -> TestResult {
+/// at most), with nothing in the frames `silent`.
+fn play_noise(i: usize, card: &Hda, rate: u32, kind: &str, frames: u64, stops: &[u64], silent: Range<usize>) -> TestResult {
     let mut result = Ok(Vec::new());
     for _ in 0..3 {
         let seed = rdtsc();
-        let sample = |f: u64| if shape(f) { noise(seed, f) } else { [0; 2] };
-        result = play(card, rate, frames, stops, &sample);
+        let mut sound = noise(seed, frames);
+        sound[silent.clone()].fill([0; 2]);
+        result = play(card, rate, &sound, stops);
         let period = (rate / 100).next_multiple_of(32);
         match &result {
             Err(e) if e.starts_with("late") => {
@@ -256,9 +262,9 @@ fn play_noise(i: usize, card: &Hda, rate: u32, kind: &str, frames: u64, stops: &
 
 /// [`play_noise`] twice: a host that stands still damages what QEMU records
 /// without a sign in here, and one of the two must have come through whole.
-fn play_twice(i: usize, card: &Hda, rate: u32, kind: &str, frames: u64, stops: &[u64], shape: fn(u64) -> bool) -> TestResult {
-    play_noise(i, card, rate, kind, frames, stops, shape)?;
-    play_noise(i, card, rate, kind, frames, stops, shape)
+fn play_twice(i: usize, card: &Hda, rate: u32, kind: &str, frames: u64, stops: &[u64], silent: Range<usize>) -> TestResult {
+    play_noise(i, card, rate, kind, frames, stops, silent.clone())?;
+    play_noise(i, card, rate, kind, frames, stops, silent)
 }
 
 fn hda_outputs() -> TestResult {
@@ -278,8 +284,9 @@ fn hda_outputs() -> TestResult {
             // The abi's 48 kHz, 16 bits: what the mixer needs at least.
             check!(o.rates & 1 << 2 != 0 && o.bits & abi::BITS_16 != 0, "output {n} has no 48 kHz at 16 bits");
         }
-        every_format(card, &outputs[0]).map_err(|e| format!("card {i}: {e}"))?;
-        refusals(card).map_err(|e| format!("card {i}: {e}"))?;
+        let result = every_format(card, &outputs[0]).and_then(|()| refusals(card));
+        card.close();
+        result.map_err(|e| format!("card {i}: {e}"))?;
     }
     let now = pmm::stats().free;
     check!(cards.is_empty() || now + (64 << 12) >= free, "{} KiB of memory gone", (free - now) >> 10);
@@ -300,15 +307,7 @@ fn every_format(card: &Hda, output: &abi::Output) -> TestResult {
                 Err(e) => return Err(format!("{rate} Hz (rate {r}), size {bits}: {e:#x}")),
             }
             check!(card.position().0 == 0, "a stream just opened is at {}", card.position().0);
-            start(card)?;
-            let watch = Stopwatch::start(card);
-            sched::sleep_ms(120);
-            card.stop();
-            let (at, us) = (card.position().0, watch.us());
-            let due = us * u64::from(rate) / 1_000_000;
-            // Devices fetch ahead and move in lumps, hosts are late: this
-            // tells one rate from its neighbour at a glance, no more.
-            check!(at * 2 > due && at < due * 2, "{rate} Hz: {at} frames in {us} us, {due} expected");
+            runs_at(card, rate)?;
             card.close();
         }
     }
@@ -325,6 +324,29 @@ fn every_format(card: &Hda, output: &abi::Output) -> TestResult {
     check!(card.amplifier(0) == 0, "the amplifier does not go back to 0 dB");
     card.close();
     Ok(())
+}
+
+/// Runs what is open for a moment, up to three times: a host that stands
+/// still puts QEMU's card behind, and nothing puts it ahead.
+fn runs_at(card: &Hda, rate: u32) -> TestResult {
+    let mut result = Ok(());
+    for _ in 0..3 {
+        let from = card.position().0;
+        start(card)?;
+        let watch = Stopwatch::start(card);
+        sched::sleep_ms(120);
+        card.stop();
+        let (played, us) = (card.position().0 - from, watch.us());
+        let due = us * u64::from(rate) / 1_000_000;
+        // Devices fetch ahead and move in lumps: this tells one rate from
+        // its neighbour at a glance, no more.
+        check!(played < due * 2, "{rate} Hz: {played} frames in {us} us, {due} expected");
+        if played * 2 > due {
+            return Ok(());
+        }
+        result = Err(format!("{rate} Hz: only {played} frames in {us} us, {due} expected"));
+    }
+    result
 }
 
 /// What `open` and the calls around it must refuse, or bear.
@@ -363,22 +385,22 @@ fn refusals(card: &Hda) -> TestResult {
 }
 
 fn hda_samples_exact() -> TestResult {
-    on_every_card(|i, card, rate| play_twice(i, card, rate, "exact", u64::from(rate) * 3 / 2, &[], |_| true))
+    on_every_card(|i, card, rate| play_twice(i, card, rate, "exact", u64::from(rate) * 3 / 2, &[], 0..0))
 }
 
 fn hda_start_stop_start() -> TestResult {
     on_every_card(|i, card, rate| {
         let second = u64::from(rate);
-        play_twice(i, card, rate, "stops", second, &[second / 5, second * 3 / 5], |_| true)
+        play_twice(i, card, rate, "stops", second, &[second / 5, second * 3 / 5], 0..0)
     })
 }
 
 fn hda_silence() -> TestResult {
     on_every_card(|i, card, rate| {
         // Nothing for longer than the ring: old samples would come round.
-        play_twice(i, card, rate, "gap", 24_000, &[], |f| !(4_800..19_200).contains(&f))?;
+        play_twice(i, card, rate, "gap", 24_000, &[], 4_800..19_200)?;
         // A ring nobody ever wrote to.
-        play(card, rate, 0, &[], &|_| [0; 2]).map(|_| ())
+        play(card, rate, &[], &[]).map(|_| ())
     })
 }
 
@@ -393,8 +415,8 @@ fn hda_ring_wraps() -> TestResult {
         let period = (rate / 100).next_multiple_of(32);
         let ring = Ring::new(card, u64::from(period) * 2)?;
         let seed = rdtsc();
-        for f in 0..ring.frames {
-            ring.put(f, noise(seed, f));
+        for (f, sample) in noise(seed, ring.frames).into_iter().enumerate() {
+            ring.put(f as u64, sample);
         }
         open(card, &ring, &how(rate, period, 2))?;
         let before = card.counters.periods.load(Ordering::Relaxed);

@@ -24,8 +24,9 @@
 //!   milliseconds on QEMU, so `opos-hda`'s `Clock` lets the position run
 //!   evenly between two readings.
 //! * **Interrupts:** MSI. The handler acknowledges, stamps the time and
-//!   tells `audio` of each period that ended; a jack's unsolicited response
-//!   wakes the card's thread, which asks the pin.
+//!   tells `audio` once, also if several periods ended on a host that stood
+//!   still; a jack's unsolicited response wakes the card's thread, which asks
+//!   the pin.
 //!
 //! A card's rings are never freed: cards are found at boot and live as long
 //! as the system.
@@ -688,14 +689,18 @@ impl Hda {
             }
         }
         self.counters.periods.fetch_add(ended, Ordering::Relaxed);
-        for _ in 0..ended {
+        if ended == 0 {
+            return;
+        }
+        {
             let mut times = self.times.lock();
-            if times.len() < times.capacity() {
+            for _ in 0..ended.min((times.capacity() - times.len()) as u64) {
                 times.push(at);
             }
-            drop(times);
-            audio::period(self, at);
         }
+        // Once, however many ended: `audio` asks for the position, so no
+        // lock is held here.
+        audio::period(self, at);
     }
 
     /// Reads where the device is into the clock; the time it did (ns).

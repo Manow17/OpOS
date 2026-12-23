@@ -1,14 +1,13 @@
 //! What QEMU recorded: the WAV file read back, and compared exactly with
 //! what was played.
 //!
-//! The guest plays `noise(seed, frame)`; `Recording::compare` finds it in the
+//! The guest plays `noise(seed, ..)`; `Recording::compare` finds it in the
 //! file and names every frame that is missing, repeated, wrong or not the
-//! guest's. [`measure`] has what is measured instead: tones, and known
-//! sounds.
+//! guest's.
 //!
 //! ```text
-//! let first = rec.compare(0, 48_000, &|i| noise(1, i));
-//! let second = rec.compare(first.end, 48_000, &|i| noise(2, i));
+//! let first = rec.compare(0, &noise(1, 48_000));
+//! let second = rec.compare(first.end, &noise(2, 48_000));
 //! if !first.is_exact() {
 //!     return Err(first.to_string());
 //! }
@@ -17,9 +16,6 @@
 //!
 //! Positions in the file are `usize` and those in the played sequence
 //! `u64`; both count frames (one sample for each channel) from 0.
-
-#[allow(dead_code)] // Until the pieces that play tones check them.
-pub mod measure;
 
 use super::{Card, Do, Log, Opos, Scenario, host_stall};
 use std::borrow::Cow;
@@ -113,21 +109,20 @@ impl Recording {
         self.samples.windows(want.len()).step_by(self.channels).position(|w| w == want)
     }
 
-    /// Finds the `count` frames `expected(0)`, `expected(1)`, ... at or
-    /// after frame `from` and compares every one.
+    /// Finds the frames `want` at or after frame `from` and compares every
+    /// one.
     ///
     /// The sequence starts at the first place where 8 frames in a row are
     /// its own, so other sounds may come before it. To be told apart, faults
     /// need a sequence that does not repeat itself: `noise` with another
     /// seed for each playing. Silence inside a sequence is fine. A mono file
     /// has its samples in both channels of a frame.
-    pub fn compare(&self, from: usize, count: u64, expected: &dyn Fn(u64) -> Frame) -> Report {
-        let want: Vec<Frame> = (0..count).map(expected).collect();
+    pub fn compare(&self, from: usize, want: &[Frame]) -> Report {
         let file = match self.channels {
             2 => Cow::Borrowed(self.samples.as_chunks().0),
             _ => (0..self.frames()).map(|i| self.frame(i)).collect(),
         };
-        Walk::new(&file, &want, from.min(file.len())).report()
+        Walk::new(&file, want, from.min(file.len())).report()
     }
 }
 
@@ -178,12 +173,14 @@ fn everything_was_heard(rec: &Recording, log: &Log) -> Result<Vec<String>, Strin
         let word = |key| line.split_whitespace().find_map(|w| w.strip_prefix(key)).unwrap_or("");
         let kind = word("kind=");
         let stops: Vec<u64> = word("stops=").split(',').filter_map(|s| s.parse().ok()).collect();
-        let mut report = match kind {
-            "exact" | "stops" => rec.compare(from, frames, &|i| noise(seed, i)),
-            "gap" => rec.compare(from, frames, &|i| if (4_800..19_200).contains(&i) { SILENT } else { noise(seed, i) }),
-            "loop" => rec.compare(from, frames, &|i| noise(seed, i % ring)),
+        let mut want = noise(seed, if kind == "loop" { ring } else { frames } as usize);
+        match kind {
+            "exact" | "stops" => {}
+            "gap" => want[4_800..19_200].fill(SILENT),
+            "loop" => want = want.iter().copied().cycle().take(frames as usize).collect(),
             _ => return Err(format!("what is {line:?}?")),
-        };
+        }
+        let mut report = rec.compare(from, &want);
         // Such a ring is heard until the card is stopped, a little later.
         if kind == "loop" {
             report.faults.retain(|d| d.frame < report.start + frames as usize);
@@ -281,16 +278,18 @@ fn judge_ring(report: &Report) -> Verdict {
 
 // ---------------------------------------------------------------- noise ----
 
-/// Frame `frame` of the noise of `seed`: SplitMix64, so that any frame can be
-/// computed alone. The left sample is never 0, so noise is never taken for
-/// silence. The guest's tests hold a copy of this function; a test below
-/// fixes its values.
-pub fn noise(seed: u64, frame: u64) -> Frame {
-    let mut z = seed.wrapping_add(frame.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^= z >> 31;
-    [(z | 1) as i16, (z >> 16) as i16]
+/// The samples of the exact tests (ARCHITECTURE.md, `opos-audio`'s
+/// `measure::noise`), left and right in turn: xorshift64* from `seed`, of
+/// which 0 is taken for 1. The guest's tests hold a copy.
+pub fn noise(seed: u64, frames: usize) -> Vec<Frame> {
+    let mut x = seed.max(1);
+    let mut next = || {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 48) as i16
+    };
+    (0..frames).map(|_| [next(), next()]).collect()
 }
 
 // ----------------------------------------------------------- the report ----
@@ -977,12 +976,8 @@ mod tests {
         Recording { channels: 2, rate: 48_000, samples: frames.as_flattened().to_vec() }
     }
 
-    fn played(seed: u64, frames: Range<u64>) -> Vec<Frame> {
-        frames.map(|i| noise(seed, i)).collect()
-    }
-
     fn compare(file: &[Frame], from: usize, want: &[Frame]) -> Report {
-        let r = stereo(file).compare(from, want.len() as u64, &|i| want[i as usize]);
+        let r = stereo(file).compare(from, want);
         explains(&r, file, want);
         r
     }
@@ -1037,9 +1032,8 @@ mod tests {
 
     impl Random {
         fn below(&mut self, n: usize) -> usize {
-            self.0 += 1;
-            let [a, b] = noise(0x0DD5_EED5, self.0);
-            (key([a, b]) >> 1) as usize % n
+            self.0 = self.0.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1);
+            (self.0 >> 33) as usize % n
         }
     }
 
@@ -1079,7 +1073,7 @@ mod tests {
             bad.truncate(good.len() - random.below(12));
             if let Ok(r) = Recording::parse(&bad) {
                 assert_eq!(r.frames() * r.channels, r.samples.len());
-                r.compare(0, 2, &|i| noise(1, i));
+                r.compare(0, &noise(1, 2));
             }
         }
     }
@@ -1103,26 +1097,19 @@ mod tests {
 
     #[test]
     fn noise_has_these_values() {
-        // The guest's copy is held to the same. The first is SplitMix64's own
-        // first output for seed 0, 0xE220A8397B1DCDAF.
-        let known = [
-            (0, 0, [-12881, 31517]),
-            (0, 1, [26101, -24135]),
-            (0, 2, [17743, -32759]),
-            (1, 0, [23745, -30462]),
-            (7, 47_999, [30763, 24359]),
-            (0xDEAD_BEEF, 1 << 40, [9923, -8444]),
-            (u64::MAX, u64::MAX, [-17029, -3381]),
-        ];
-        for (seed, frame, want) in known {
-            assert_eq!(noise(seed, frame), want, "seed {seed}, frame {frame}");
-        }
-        assert!((0..100_000).all(|i| noise(3, i)[0] != 0));
+        // Worked out from the formula by other means; the guest's tests, the
+        // C programs and `opos-audio` have the same.
+        assert_eq!(noise(1, 4), [[18404, -21553], [-17967, 19892], [3681, -14233], [-12206, -21391]]);
+        assert_eq!(noise(7, 2), [[-11781, -4700], [5855, 7053]]);
+        assert_eq!(noise(0x201, 2), [[-19333, 18280], [27015, -22331]]);
+        assert_eq!(noise(1, 1_000)[999], [21831, -32163]);
+        assert_eq!(noise(0, 9), noise(1, 9));
+        assert!(noise(3, 200_000).iter().all(is_sound));
     }
 
     #[test]
     fn a_perfect_recording_is_exact() {
-        let want = played(1, 0..5000);
+        let want = noise(1, 5000);
         for (before, after) in [(0, 0), (1, 0), (1024, 0), (0, 7), (777, 4096)] {
             let file = [vec![SILENT; before], want.clone(), vec![SILENT; after]].concat();
             let r = compare(&file, 0, &want);
@@ -1135,13 +1122,13 @@ mod tests {
             assert!(r.is_exact() && r.matched == n as u64, "{n}: {r}");
         }
         let mono = Recording { channels: 1, rate: 48_000, samples: want.iter().map(|f| f[0]).collect() };
-        assert!(mono.compare(0, 5000, &|i| [noise(1, i)[0]; 2]).is_exact());
+        assert!(mono.compare(0, &want.iter().map(|f| [f[0]; 2]).collect::<Vec<_>>()).is_exact());
     }
 
     #[test]
     fn each_fault_is_named_wherever_it_is() {
-        let want = played(2, 0..3000);
-        let other = played(99, 0..3000);
+        let want = noise(2, 3000);
+        let other = noise(99, 3000);
         for n in [1usize, 2, 7, 8, 9, 480] {
             let count = n as u64;
             for at in [0, 1, 5, 8, 1500, 2990 - n, 3000 - n - 1, 3000 - n] {
@@ -1177,8 +1164,8 @@ mod tests {
 
     #[test]
     fn faults_close_together_are_told_apart() {
-        let want = played(3, 0..2000);
-        let other = played(98, 0..100);
+        let want = noise(3, 2000);
+        let other = noise(98, 100);
         let quiet = [SILENT; 50];
         // 3 lost, 4 good, 20 of silence, 3 good, 2 wrong, 13 good, 5 again.
         let file = [&want[..500], &want[503..507], &quiet[..20], &want[507..510], &other[..2], &want[512..525], &want[520..]].concat();
@@ -1202,7 +1189,7 @@ mod tests {
 
     #[test]
     fn sequences_may_hold_silence() {
-        let mut want = played(4, 0..4000);
+        let mut want = noise(4, 4000);
         want[..100].fill(SILENT);
         want[1000..1500].fill(SILENT);
         want[3900..].fill(SILENT);
@@ -1224,7 +1211,7 @@ mod tests {
 
     #[test]
     fn playings_follow_one_another() {
-        let (a, b) = (played(5, 0..2000), played(6, 0..2500));
+        let (a, b) = (noise(5, 2000), noise(6, 2500));
         // Another sound first, then a, b cut off, a pause, a again and b.
         let file = [&[[7, 7]; 33][..], &a, &b[..700], &[SILENT; 64], &a, &b, &[SILENT; 9]].concat();
         let first = compare(&file, 0, &a);
@@ -1246,7 +1233,7 @@ mod tests {
 
     #[test]
     fn what_was_not_played_is_not_found() {
-        let want = played(7, 0..1000);
+        let want = noise(7, 1000);
         let r = compare(&[SILENT; 500], 20, &want);
         assert_eq!((r.start, r.end, r.matched, faults(&r)), (20, 20, 0, vec![Missing { at: 0, count: 1000 }]));
         assert_eq!(r.to_string(), "0 of 1000 frames heard from frame 20: 1000 missing from 0 (file 20)");
@@ -1259,7 +1246,7 @@ mod tests {
 
     #[test]
     fn long_lists_of_faults_are_cut() {
-        let want = played(8, 0..1000);
+        let want = noise(8, 1000);
         let file: Vec<Frame> = want.iter().enumerate().filter(|(i, _)| i % 100 != 50).map(|(_, &f)| f).collect();
         let text = compare(&file, 0, &want).to_string();
         assert!(text.starts_with("990 of 1000 frames heard from frame 0: 1 missing from 50 (file 50), 1 missing from 150 (file 149), "), "{text}");
@@ -1274,13 +1261,14 @@ mod tests {
         let mut random = Random(1 << 32);
         for round in 0..1000u64 {
             let len = 20 + random.below(if round % 3 == 0 { 60 } else { 3000 });
-            let mut want = played(round, 0..len as u64);
+            let mut want = noise(round, len);
             if round % 4 == 0 {
                 let at = random.below(len);
                 want[at..len.min(at + 100)].fill(SILENT);
             }
             let mut file = vec![SILENT; random.below(50)];
-            let (mut at, mut foreign) = (0, 0u64);
+            let strange = noise(!round, 40 * 3_000);
+            let (mut at, mut foreign) = (0, &strange[..]);
             let spacing = [4, 12, 40, 800][random.below(4)];
             while at < len {
                 let good = (1 + random.below(spacing)).min(len - at);
@@ -1300,8 +1288,8 @@ mod tests {
                         file.extend(vec![SILENT; n]);
                     }
                     kind if at < len => {
-                        file.extend((0..n as u64).map(|i| noise(!round, foreign + i)));
-                        foreign += n as u64;
+                        file.extend_from_slice(&foreign[..n]);
+                        foreign = &foreign[n..];
                         if kind == 3 {
                             at = len.min(at + n);
                         }
@@ -1319,7 +1307,7 @@ mod tests {
     #[test]
     fn stops_and_stalls_are_judged() {
         use Verdict::*;
-        let want = played(3, 0..9_000);
+        let want = noise(3, 9_000);
         let judged = |file: &[&[Frame]], stops: &[u64]| judge(&compare(&file.concat(), 0, &want), stops, 480);
         let (a, z) = (&want[..4_800], &[SILENT; 480]);
         assert_eq!(judged(&[&want], &[]), Clean);
@@ -1346,7 +1334,7 @@ mod tests {
 
     #[test]
     fn a_ring_is_judged() {
-        let want: Vec<Frame> = (0..20_000).map(|i| noise(4, i % 960)).collect();
+        let want: Vec<Frame> = noise(4, 960).into_iter().cycle().take(20_000).collect();
         let judged = |file: &[&[Frame]]| judge_ring(&compare(&file.concat(), 0, &want));
         assert_eq!(judged(&[&want]), Verdict::Clean);
         assert_eq!(judged(&[&want[..7_000], &want[7_000 + 2_048..]]), Verdict::Stalled);
@@ -1357,11 +1345,11 @@ mod tests {
     #[test]
     fn long_recordings_are_compared_fast() {
         const LEN: usize = 1_000_000;
-        let want = played(9, 0..LEN as u64);
+        let want = noise(9, LEN);
         let time = |name: &str, file: &[Frame]| {
             let r = stereo(file);
             let start = Instant::now();
-            let report = r.compare(0, LEN as u64, &|i| noise(9, i));
+            let report = r.compare(0, &want);
             // Milliseconds, if the host is not busy.
             assert!(start.elapsed().as_secs() < 20, "{name}: {:?}", start.elapsed());
             explains(&report, file, &want);
@@ -1371,7 +1359,7 @@ mod tests {
         time("one stall", &[&want[..LEN / 2], &[SILENT; 480], &want[LEN / 2..]].concat());
         time("one jump", &[&want[..LEN / 2], &want[LEN / 2 + 480..]].concat());
         time("cut at once", &[&want[..100], &[SILENT; LEN]].concat());
-        time("another's noise", &played(10, 0..LEN as u64));
+        time("another's noise", &noise(10, LEN));
         let mut file = Vec::new();
         for (i, part) in want.chunks(500).enumerate() {
             file.extend_from_slice(&part[i % 4 * 3..]);
