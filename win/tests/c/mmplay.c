@@ -3,8 +3,9 @@
    WAV files that are cut short or built oddly, sounds in memory and in
    resources, flags that do not exist; and that there is one sound at a
    time: what stops an asynchronous one and what does not, SND_NOSTOP,
-   loops, and that a synchronous one is never stopped: the calls of other
-   threads wait for it. It ends while a sound plays.
+   loops, memory that is freed while its sound plays, and that a
+   synchronous one is never stopped: the calls of other threads wait for
+   it. It ends while a sound plays.
 
    Every call has SND_NODEFAULT, and no name is a system sound's: Windows
    would play those aloud (mmoposonly.c has them, for OpOS alone).
@@ -462,6 +463,30 @@ static void stopping(void)
     WHILE(DeleteFileA("long.wav"));
 }
 
+static void freed(void)
+{
+    BYTE *own;
+    int r;
+    prepare();
+    silence(3000);
+    own = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memcpy(own, wav, size);
+    r = play((char *)own, SND_MEMORY | SND_ASYNC | SND_LOOP);
+    VirtualFree(own, 0, MEM_RELEASE);
+    Sleep(300);
+    printf("memory that is freed at once: %d, it plays: %s\n", r, yes(busy()));
+    stop();
+    /* A chunk after the samples, which the RIFF's size counts. */
+    dword(4, size + 100);
+    own = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memcpy(own, wav, size);
+    r = play((char *)own, SND_MEMORY | SND_ASYNC);
+    VirtualFree(own, 0, MEM_RELEASE);
+    Sleep(300);
+    printf("one that says it goes on after its samples: %d, it plays: %s\n", r, yes(busy()));
+    stop();
+}
+
 static DWORD since(DWORD start)
 {
     return GetTickCount() - start;
@@ -528,7 +553,7 @@ static void threads(void)
     }
 }
 
-static void (*const parts[])(void) = {names, formats, contents, resources, flags, others, broken, misplaced, stopping, times, threads};
+static void (*const parts[])(void) = {names, formats, contents, resources, flags, others, broken, misplaced, stopping, freed, times, threads};
 #define PARTS ((int)(sizeof parts / sizeof *parts))
 
 /* Part `n`, in a directory of its own. */

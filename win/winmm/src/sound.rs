@@ -112,6 +112,34 @@ impl Sound {
         }
     }
 
+    /// The sound for a thread of ours. As on Windows, up to 2 MiB of the
+    /// program's memory are copied: they may be gone as soon as PlaySound
+    /// returns. More than that must stay until the sound has ended. `None`
+    /// without memory for the copy.
+    fn kept(self) -> Option<Sound> {
+        const COPIED: usize = 2 << 20;
+        if !matches!(self, Sound::Memory(..)) {
+            return Some(self);
+        }
+        // Up to the end of the samples. (What is no whole WAV file plays
+        // nothing, and neither does an empty one.)
+        let start = self.place().0;
+        let size = self.parts().map_or(0, |p| p.data.as_ptr() as usize + p.data.len() - start as usize);
+        if size >= COPIED {
+            return Some(self);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).ok()?;
+        // SAFETY: `parts` found the last sample there.
+        bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(start, size) });
+        // The file ends here now, so it must not say that it goes on.
+        if let Some(riff) = bytes.get_mut(4..8) {
+            let said = u32::from_le_bytes([riff[0], riff[1], riff[2], riff[3]]);
+            riff.copy_from_slice(&said.min(u32::try_from(size).unwrap_or(u32::MAX)).to_le_bytes());
+        }
+        Some(Sound::File(bytes))
+    }
+
     /// Plays it, again and again if `looped`, until it ends or the event
     /// `stop` is set. False when there is nothing to play or to play it on.
     fn play(&self, looped: bool, stop: usize) -> bool {
@@ -577,7 +605,7 @@ unsafe fn play(name: usize, ansi: bool, module: usize, flags: u32) -> bool {
         }
     };
     match found {
-        Found::Sound(sound) if is(SND_ASYNC) => sound.is_wave() && in_background(Job { sound, looped: is(SND_LOOP) }),
+        Found::Sound(sound) if is(SND_ASYNC) => sound.is_wave() && sound.kept().is_some_and(|sound| in_background(Job { sound, looped: is(SND_LOOP) })),
         // (Without SND_ASYNC, SND_LOOP plays the sound once.)
         Found::Sound(sound) => in_turn(|never| sound.play(false, never)),
         Found::Silence => true,
