@@ -75,6 +75,8 @@ pub const IO_DEVICE_ERROR: NtStatus = s(0xC000_0185);
 pub const SHARING_VIOLATION: NtStatus = s(0xC000_0043);
 pub const DELETE_PENDING: NtStatus = s(0xC000_0056);
 pub const MEDIA_WRITE_PROTECTED: NtStatus = s(0xC000_00A2);
+pub const DEVICE_NOT_CONNECTED: NtStatus = s(0xC000_009D);
+pub const INVALID_DEVICE_STATE: NtStatus = s(0xC000_0184);
 pub const CANNOT_DELETE: NtStatus = s(0xC000_0121);
 
 /// A readable name for log messages.

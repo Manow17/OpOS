@@ -1,0 +1,13 @@
+[package]
+name = "opos-com"
+description = "What OpOS's COM DLLs share: GUIDs, objects with several interfaces, class factories and the table of OpOS's own classes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }

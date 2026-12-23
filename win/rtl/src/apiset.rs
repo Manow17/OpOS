@@ -29,7 +29,11 @@ const TABLE: &[(&str, &str)] = &[
     ("api-ms-win-core-rtlsupport-", "ntdll.dll"),
     // Windows implements these in kernelbase.dll; here version.dll does.
     ("api-ms-win-core-version-", "version.dll"),
+    // Windows implements these in combase.dll; here ole32.dll does.
+    ("api-ms-win-core-com-", "ole32.dll"),
     ("api-ms-win-core-", "kernel32.dll"),
+    // misc, mme, time, playsound, joystick.
+    ("api-ms-win-mm-", "winmm.dll"),
     ("api-ms-win-downlevel-kernel32-", "kernel32.dll"),
     ("api-ms-win-downlevel-advapi32-", "advapi32.dll"),
 ];
@@ -47,6 +51,12 @@ mod tests {
         assert_eq!(resolve("api-ms-win-core-rtlsupport-l1-1-0.dll"), Some("ntdll.dll"));
         assert_eq!(resolve("api-ms-win-core-version-l1-1-0.dll"), Some("version.dll"));
         assert_eq!(resolve("api-ms-win-core-version-private-l1-1-1.dll"), Some("version.dll"));
+        assert_eq!(resolve("api-ms-win-core-com-l1-1-0.dll"), Some("ole32.dll"));
+        assert_eq!(resolve("api-ms-win-core-com-midlproxystub-l1-1-0.dll"), Some("ole32.dll"));
+        assert_eq!(resolve("api-ms-win-core-comm-l1-1-0.dll"), Some("kernel32.dll"));
+        for contract in ["misc", "mme", "time", "playsound", "joystick"] {
+            assert_eq!(resolve(&format!("api-ms-win-mm-{contract}-l1-1-0.dll")), Some("winmm.dll"));
+        }
         assert_eq!(resolve("kernel32.dll"), None);
         assert_eq!(resolve("api-ms-win-unknown-l1-1-0.dll"), None);
     }

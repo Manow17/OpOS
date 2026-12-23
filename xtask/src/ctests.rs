@@ -48,6 +48,10 @@
 //! lines that start with `OPOS-METRIC ` are measurements: they are taken
 //! out before the comparison and reported for both sides.
 //!
+//! Programs run on Windows make no sound ([`crate::sound::silent`]): one
+//! whose source would is refused, unless it has a line `// opos only: why`.
+//! It then runs in OpOS alone, where it must end with exit code 0.
+//!
 //! Both runs use the same runner (`runtests.exe`, win/runner), which starts
 //! each program with `CreateProcessW` and its output redirected to files.
 //! For OpOS the programs, the runner and its list go on an OpFS disk image;
@@ -64,6 +68,7 @@
 //! everything one after another on one machine.
 
 use crate::image_check::FileDisk;
+use crate::sound::silent;
 use crate::winresults::{Keys, Store};
 use crate::{netpeer, netsvc, par, qemu};
 use opos_storage::opfs::{FormatOptions, Ino, Kind, Opfs};
@@ -211,9 +216,37 @@ pub fn apps_dir() -> PathBuf {
 }
 
 /// The folders of the ordinary programs the drivers start (`// app:`):
-/// the GUI programs, then the Winsock programs of `net/tests/apps`.
-fn app_dirs() -> [PathBuf; 2] {
-    [apps_dir(), crate::root().join("net/tests/apps")]
+/// the GUI programs, then the Winsock programs of `net/tests/apps` and the
+/// programs that play of `audio/tests/apps`.
+fn app_dirs() -> [PathBuf; 3] {
+    [apps_dir(), crate::root().join("net/tests/apps"), crate::root().join(AUDIO_APPS)]
+}
+
+const AUDIO_APPS: &str = "audio/tests/apps";
+
+/// The programs among `progs` that run in OpOS only, and why
+/// ([`silent::opos_only`]). An error if one that runs on Windows, or a
+/// program of `audio/tests/apps` it starts, would be heard there.
+fn opos_only(src: &Path, progs: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let read = |path: PathBuf| fs::read(&path).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("reading {}: {e}", path.display()));
+    let audio = crate::root().join(AUDIO_APPS);
+    let mut out = BTreeMap::new();
+    for p in progs {
+        let text = read(source(src, p))?;
+        if let Some(why) = silent::opos_only(&text) {
+            out.insert(p.clone(), why.to_string());
+            continue;
+        }
+        silent::check(p, &text)?;
+        for a in apps(src, p)?.iter().filter(|a| source(&audio, a).is_file()) {
+            let text = read(source(&audio, a))?;
+            silent::check(a, &text)?;
+            if silent::opos_only(&text).is_some() {
+                return Err(format!("{p} starts {a}, which runs in OpOS only: {p} must say `// opos only: why` too"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The MSVC tools, found through the environment `vcvars64.bat` sets up.
@@ -830,7 +863,8 @@ fn run_on_opos(m: &Machines, n: usize, builds: &[&Build], common: &[(String, Vec
         cpus: m.cpus,
         headless: true,
         scratch_disks: true,
-        cmdline: None,
+        // Programs may inject controllers (kernel/src/pads.rs).
+        cmdline: Some("opos.testing".into()),
         debug_exit: false,
         monitor_port: None,
         qmp_port: None,
@@ -961,6 +995,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     let machines = std::env::var("OPOS_CTEST_MACHINES").ok().and_then(|v| v.parse().ok()).unwrap_or(if one_by_one { 1 } else { MACHINES }).max(1);
     let args = arguments(&src)?;
     let limits = limits(&src, &progs)?;
+    let opos_only = opos_only(&src, &progs)?;
     let builds_with = |p: &str, t: &Toolchain| match limits.get(p) {
         Some(names) => names.iter().any(|n| n == t.name),
         // `md3` is for the programs that ask for it.
@@ -975,7 +1010,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     // (`// app:`) are built with the driver's toolchain.
     let t0 = std::time::Instant::now();
     let app_srcs = app_dirs();
-    let app_source = |a: &str| app_srcs.iter().find(|d| d.join(format!("{a}.c")).is_file()).ok_or(format!("no program {a}.c among the apps for `// app: {a}`"));
+    let app_source = |a: &str| app_srcs.iter().find(|d| source(d, a).is_file()).ok_or(format!("no program {a}.c or .cpp among the apps for `// app: {a}`"));
     let mut wanted: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for p in &progs {
         wanted.insert(p, apps(&src, p)?);
@@ -1067,12 +1102,12 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     // few lanes beside them.
     let mut expected: BTreeMap<String, Outcome> = BTreeMap::new();
     for b in &builds {
-        if let Some(o) = store.get(&b.stem, &b.key) {
+        if let Some(o) = store.get(&b.stem, &b.key).filter(|_| !opos_only.contains_key(b.program)) {
             expected.insert(b.stem.clone(), o);
         }
     }
     let kept: BTreeSet<String> = expected.keys().cloned().collect();
-    let to_run: Vec<&Build> = builds.iter().filter(|b| !kept.contains(&b.stem)).collect();
+    let to_run: Vec<&Build> = builds.iter().filter(|b| !kept.contains(&b.stem) && !opos_only.contains_key(b.program)).collect();
     let mut lanes: Vec<(Vec<&Build>, bool)> = Vec::new();
     if machines == 1 {
         lanes.push((to_run, true));
@@ -1139,7 +1174,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     // else runs: a busy PC, or its user, changes what some programs see
     // there (Windows merges key repeats that a program is slow to take).
     // OpOS's run stands: it must print what Windows does.
-    let differs: Vec<&Build> = builds.iter().filter(|b| matches!(compare(&expected[&b.stem], have[b.stem.as_str()].1), Verdict::Differs(_))).collect();
+    let differs: Vec<&Build> = builds.iter().filter(|b| !opos_only.contains_key(b.program) && matches!(compare(&expected[&b.stem], have[b.stem.as_str()].1), Verdict::Differs(_))).collect();
     let mut again: BTreeMap<String, Outcome> = BTreeMap::new();
     if !differs.is_empty() && differs.len() <= RUN_AGAIN_AT_MOST {
         println!("    running {} on Windows again, alone", differs.iter().map(|b| b.stem.as_str()).collect::<Vec<_>>().join(", "));
@@ -1155,6 +1190,14 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     for b in &builds {
         let st = &b.stem;
         let (machine, have) = have[st.as_str()];
+        if opos_only.contains_key(b.program) {
+            metrics.extend(take_metrics(&have.stdout).0.iter().map(|m| format!("{st} OpOS: {m}")));
+            if have.exit != "exit=0x00000000" {
+                bad.push(format!("{st} (in OpOS only): {}: {}", have.exit, String::from_utf8_lossy(&have.stderr).trim()));
+                bad_machines.insert(machine);
+            }
+            continue;
+        }
         let want = again.get(st).unwrap_or(&expected[st]);
         for m in take_metrics(&want.stdout).0 {
             metrics.push(format!("{st} Windows{}: {m}", if kept.contains(st) { " (an earlier run)" } else { "" }));
@@ -1213,13 +1256,16 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
     }
     let mut summary = format!(
         "Windows C programs: {} builds ({} programs, {} toolchains) match Windows byte for byte (stdout, stderr, exit code); OpOS ran them in {} ms on {} machines; {} outcomes of Windows kept from earlier runs",
-        builds.len() - not_compared.len(),
-        progs.len(),
+        builds.iter().filter(|b| !opos_only.contains_key(b.program)).count() - not_compared.len(),
+        progs.len() - opos_only.len(),
         tools.len(),
         opos.iter().map(|o| o.run_ms).max().unwrap_or(0),
         opos.len(),
         kept.len()
     );
+    if !opos_only.is_empty() {
+        summary.push_str(&format!("; run in OpOS only ({}): {}", opos_only.len(), opos_only.iter().map(|(p, why)| format!("{p} ({why})")).collect::<Vec<_>>().join(", ")));
+    }
     if !second.is_empty() {
         summary.push_str(&format!("; matched Windows only when it ran them again, alone ({}): {}", second.len(), second.join(", ")));
     }

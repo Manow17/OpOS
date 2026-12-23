@@ -9,6 +9,7 @@ extern crate alloc;
 mod log;
 mod acpi;
 mod arch;
+mod audio;
 mod boot;
 mod console;
 mod drivers;
@@ -23,6 +24,7 @@ mod io;
 mod mm;
 mod npfs;
 mod ntstatus;
+mod pads;
 mod panic;
 mod percpu;
 mod power;
@@ -207,6 +209,9 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     drivers::e1000e::init();
     net::init();
     drivers::net::start();
+    // Sound cards, then the devices over them.
+    drivers::hda::init();
+    audio::init();
     // USB controllers start here; their devices are enumerated by the USB
     // thread while boot goes on.
     drivers::usb::init();

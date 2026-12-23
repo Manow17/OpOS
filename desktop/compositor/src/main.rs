@@ -38,6 +38,7 @@ mod realscene;
 mod scenes;
 mod selftest;
 mod shellscene;
+mod soundscene;
 mod storescene;
 mod sys;
 mod termscene;

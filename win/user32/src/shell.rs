@@ -88,6 +88,13 @@ pub fn desktop_changed() {
     }
 }
 
+/// Asks the shell to play the system sound of MessageBeep's argument
+/// `kind` (SH_SOUND); false if the call failed. MessageBeep calls it from
+/// Phase 7 piece 20 on.
+pub fn sound(kind: u32) -> bool {
+    call(abi::SH_SOUND, 0, kind as usize, 0).is_ok()
+}
+
 /// The work area (where windows are maximized and snapped), on the
 /// screen: the screen less what the shell's dock keeps.
 pub fn work_area() -> [i32; 4] {

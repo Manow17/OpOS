@@ -13,11 +13,15 @@
 //! target); `cargo xtask fuzz` a long one.
 
 mod engine;
+mod hda;
 mod heap;
+mod hid;
 mod msg;
 mod net;
 mod rng;
+mod wav;
 mod wire;
+mod xbox;
 
 use engine::Target;
 use std::process::ExitCode;
@@ -32,6 +36,9 @@ fn targets() -> Vec<Box<dyn Target>> {
     v.push(Box::new(msg::Http));
     v.push(Box::new(msg::Zip));
     v.push(Box::new(msg::Inflate));
+    for more in [wav::targets, hid::targets, xbox::targets, hda::targets] {
+        v.extend(more());
+    }
     v
 }
 

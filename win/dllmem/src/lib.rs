@@ -3,10 +3,16 @@
 //! do not export them (the compiler calls these implicitly). They are
 //! defined in assembly so that they stay private to the DLL. ntdll and the
 //! C runtimes export their own instead and do not use this crate.
+//!
+//! [`ProcessHeap`] is the process heap as a DLL's `#[global_allocator]`.
 
 #![no_std]
 
+mod heap;
+
 use core::arch::global_asm;
+
+pub use heap::ProcessHeap;
 
 global_asm!(
     ".globl memcpy",

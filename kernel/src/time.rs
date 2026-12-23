@@ -80,6 +80,12 @@ pub fn ticks_to_ms_fast(ticks: u64) -> u64 {
     ((u128::from(ticks) * u128::from(MS_PER_TICK.load(Ordering::Relaxed))) >> 64) as u64
 }
 
+/// Now, as programs compute it from QueryPerformanceCounter: the TSC in
+/// units of 100 ns.
+pub fn now_100ns() -> u64 {
+    (u128::from(rdtsc()) * 10_000_000 / u128::from(tsc_hz().max(1))) as u64
+}
+
 /// Microseconds since the TSC was last reset (normally power-on).
 pub fn now_us() -> u64 {
     ticks_to_us(rdtsc())

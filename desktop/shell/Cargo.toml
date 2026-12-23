@@ -14,6 +14,7 @@ bench = false
 
 [dependencies]
 opos-gfx = { path = "../gfx" }
+opos-sounds = { path = "../sounds" }
 opos-font = { path = "../font" }
 opos-winabi = { path = "../../win/abi" }
 opos-dllrt = { path = "../../win/dllrt" }

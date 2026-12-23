@@ -24,7 +24,9 @@ use opos_bootinfo::MemoryKind;
 type TestResult = Result<(), String>;
 
 mod asyncio;
+mod audio;
 mod display;
+mod hda;
 mod input;
 mod net;
 mod netdns;
@@ -32,11 +34,16 @@ mod netstack;
 mod nettcp;
 mod netv6;
 mod objects;
+mod pads;
+mod priority;
+mod rawinput;
 mod sections;
+mod timers;
 mod usb;
 mod usb_storage;
 mod virtio_gpu;
 mod windows;
+mod xbox;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -66,7 +73,12 @@ pub fn exit_qemu(success: bool) -> ! {
     cpu::halt_forever();
 }
 
-const TESTS: &[(&str, fn() -> TestResult)] = &[
+type Tests = &'static [(&'static str, fn() -> TestResult)];
+
+/// Phase 7's tests: a list in each piece's own file.
+const PHASE7: &[Tests] = &[priority::TESTS, timers::TESTS, hda::TESTS, audio::TESTS, pads::TESTS, xbox::TESTS, rawinput::TESTS];
+
+const TESTS: Tests = &[
     ("boot_memory_map_is_sorted_and_disjoint", boot_memory_map_is_sorted_and_disjoint),
     ("cpu_protection_features_enabled", cpu_protection_features_enabled),
     ("kernel_sections_have_exact_permissions", kernel_sections_have_exact_permissions),
@@ -208,7 +220,7 @@ const TESTS: &[(&str, fn() -> TestResult)] = &[
 /// The network step's tests (`opos.netstep`: a device on the harness's
 /// peer and one on slirp), in an order that builds on itself (each still
 /// takes the lease it needs when run alone).
-const NET_TESTS: &[(&str, fn() -> TestResult)] = &[
+const NET_TESTS: Tests = &[
     ("net_stack_interfaces", netstack::net_stack_interfaces),
     ("net_loopback", netstack::net_loopback),
     ("net_dhcp_lease", netstack::net_dhcp_lease),
@@ -321,10 +333,11 @@ pub fn run_all() -> ! {
     let only = fwcfg::value("opos.only");
     let chosen = |name: &str| only.is_none_or(|o| o.split('+').any(|x| x == name));
     // The network step's machine runs the network tests, and only them.
-    let table = if fwcfg::has_flag("opos.netstep") { NET_TESTS } else { TESTS };
-    kprintln!("OPOS-TEST-BEGIN count={}", table.iter().filter(|(n, _)| chosen(n)).count());
+    let tables: Vec<Tests> = if fwcfg::has_flag("opos.netstep") { vec![NET_TESTS] } else { [TESTS].iter().chain(PHASE7).copied().collect() };
+    let tests = || tables.iter().copied().flatten().filter(|(n, _)| chosen(n));
+    kprintln!("OPOS-TEST-BEGIN count={}", tests().count());
     let (mut pass, mut fail) = (0, 0);
-    for (name, test) in table.iter().filter(|(n, _)| chosen(n)) {
+    for (name, test) in tests() {
         let start = time::now_us();
         let result = test();
         let us = time::now_us().saturating_sub(start);

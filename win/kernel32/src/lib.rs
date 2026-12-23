@@ -12,6 +12,7 @@ extern crate alloc;
 use opos_dllmem as _;
 use opos_dllrt as _;
 
+pub mod beep;
 pub mod child;
 pub mod conbuf;
 pub mod console;
@@ -38,6 +39,7 @@ pub mod resource;
 pub mod sync;
 pub mod system;
 pub mod thread;
+pub mod timerq;
 pub mod tls;
 pub mod unsupported;
 

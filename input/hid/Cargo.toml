@@ -1,0 +1,10 @@
+[package]
+name = "opos-hid"
+description = "HID report descriptors: a parser for hostile input and the values of a report, tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

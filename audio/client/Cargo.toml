@@ -1,0 +1,13 @@
+[package]
+name = "opos-audioclient"
+description = "The mixer's client library: a program's streams and the volume control, linked into every audio DLL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }

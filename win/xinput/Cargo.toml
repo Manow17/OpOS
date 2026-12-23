@@ -1,0 +1,14 @@
+[package]
+name = "opos-xinput"
+description = "XInput, shared by xinput1_4.dll, xinput1_3.dll and xinput9_1_0.dll"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }
+opos-pads = { path = "../../input/client" }

@@ -16,6 +16,9 @@ opos-gdi = { path = "../win/gdi" }
 opos-console = { path = "../win/console" }
 opos-crypto = { path = "../crypto" }
 opos-net = { path = "../net/stack" }
+opos-hda = { path = "../audio/hda" }
+opos-hid = { path = "../input/hid" }
+opos-xbox = { path = "../input/xbox" }
 
 [[bin]]
 name = "opos-kernel"

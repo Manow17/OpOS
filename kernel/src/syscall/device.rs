@@ -1,5 +1,6 @@
 //! Device requests and volume information on handles:
-//! `NtDeviceIoControlFile` (the console's requests) and
+//! `NtDeviceIoControlFile` (the console's, the audio devices' and the
+//! controllers' requests; sockets have their own) and
 //! `NtQueryVolumeInformationFile`.
 
 use super::file::{io_status, probe_iosb};
@@ -31,7 +32,10 @@ pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>)
     if apc != 0 || event != 0 {
         return Err(NOT_SUPPORTED);
     }
-    let Object::Console(c) = object(p, h)? else { return Err(INVALID_DEVICE_REQUEST) };
+    let o = object(p, h)?;
+    if !matches!(o, Object::Console(_) | Object::Audio(_) | Object::Pads(_)) {
+        return Err(INVALID_DEVICE_REQUEST);
+    }
     if in_len > MAX_IO || out_len > MAX_IO {
         return Err(INVALID_PARAMETER);
     }
@@ -44,7 +48,12 @@ pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>)
     let mut reply = Vec::new();
     reply.try_reserve_exact(out_len).map_err(|_| INSUFFICIENT_RESOURCES)?;
     reply.resize(out_len, 0);
-    let n = crate::wincon::ioctl(&c, p, code, &data, &mut reply)?;
+    let n = match &o {
+        Object::Console(c) => crate::wincon::ioctl(c, p, code, &data, &mut reply)?,
+        Object::Audio(a) => crate::audio::ioctl(a, p, code, &data, &mut reply)?,
+        Object::Pads(d) => crate::pads::ioctl(d, code, &data, &mut reply)?,
+        _ => return Err(INVALID_DEVICE_REQUEST),
+    };
     if n > 0 {
         uaccess::copy_to_user(out, &reply[..n])?;
     }

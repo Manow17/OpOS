@@ -1,0 +1,13 @@
+[package]
+name = "opos-pads"
+description = "Game controllers for DLLs: the control codes of the kernel's pads device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }

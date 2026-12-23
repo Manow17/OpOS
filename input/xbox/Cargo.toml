@@ -1,0 +1,10 @@
+[package]
+name = "opos-xbox"
+description = "Xbox 360 (MS-XUSBI) and Xbox One (MS-GIPUSB) controllers: packets to states and back, tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

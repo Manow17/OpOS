@@ -1,0 +1,20 @@
+[package]
+name = "opos-ole32"
+description = "OpOS ole32.dll: COM's apartments, classes and memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ole32"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-dllrt = { path = "../../win/dllrt" }
+opos-dllmem = { path = "../../win/dllmem" }
+opos-winabi = { path = "../../win/abi" }
+opos-rtl = { path = "../../win/rtl" }
+opos-com = { path = "../../win/com" }

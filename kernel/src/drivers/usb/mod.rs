@@ -11,17 +11,21 @@
 //! * **Enumeration**: Enable Slot and Address Device, the first 8 bytes of
 //!   the device descriptor (EP0's max packet size), the device and
 //!   configuration descriptors, the strings, SET_CONFIGURATION 1, then the
-//!   class drivers of the interfaces: [`hub`], [`hid`] and [`storage`].
+//!   class drivers of the interfaces: [`hub`], [`gamepad`], [`hid`],
+//!   [`storage`], [`xusb`] and [`gip`].
 //! * **Reports** of interrupt pipes are handled in the controller's
 //!   interrupt handler ([`pipe_report`]): HID devices put their events in
 //!   the raw input queue (`gui::input`) as the PS/2 driver does, and hubs
 //!   mark their changed ports for the thread.
 
+pub mod gamepad;
+pub mod gip;
 pub mod hid;
 pub mod hub;
 pub mod scsi;
 pub mod storage;
 pub mod xhci;
+pub mod xusb;
 
 use crate::sched::{self, WaitQueue};
 use crate::sync::SpinLock;
@@ -153,6 +157,7 @@ pub const DESC_SS_COMPANION: u8 = 0x30;
 pub const CLASS_HID: u8 = 3;
 pub const CLASS_MASS_STORAGE: u8 = 8;
 pub const CLASS_HUB: u8 = 9;
+pub const CLASS_VENDOR: u8 = 0xFF;
 
 /// Where a device was found: what its slot context needs.
 #[derive(Clone, Copy, Debug)]
@@ -264,6 +269,9 @@ pub enum Role {
     Keyboard,
     Mouse,
     Tablet,
+    /// A game controller (in the table of `pads`).
+    #[allow(dead_code)] // until pieces 9 and 10 attach one
+    Gamepad,
     /// Mass storage: its logical units are disks.
     Storage,
 }
@@ -273,6 +281,12 @@ pub enum Driver {
     Hub(u8),
     Keyboard(hid::Keyboard),
     Pointer(hid::Pointer),
+    #[allow(dead_code)] // until piece 9 starts one
+    Gamepad(gamepad::Gamepad),
+    #[allow(dead_code)] // until piece 10 starts them
+    Xusb(xusb::Pad),
+    #[allow(dead_code)]
+    Gip(gip::Pad),
 }
 
 /// A report arrived on an interrupt pipe (interrupt context).
@@ -281,6 +295,9 @@ pub fn pipe_report(dev: &Device, driver: &mut Driver, data: &[u8]) {
         Driver::Hub(ports) => hub::on_status_change(dev, *ports, data),
         Driver::Keyboard(k) => k.report(data),
         Driver::Pointer(p) => p.report(data),
+        Driver::Gamepad(g) => g.report(data),
+        Driver::Xusb(p) => p.report(data),
+        Driver::Gip(p) => p.report(data),
     }
 }
 
@@ -465,6 +482,9 @@ pub fn detach(d: &Arc<Device>) {
     d.ctrl.free_slot(d);
     // Its disks fail from now on, and their volumes go.
     storage::detach(d);
+    gamepad::detach(d);
+    xusb::detach(d);
+    gip::detach(d);
     if let Some(i) = info {
         DETACHED.fetch_add(1, Ordering::Relaxed);
         kprintln!("  usb: detached {} (slot {}, {})", describe(&i), i.slot, path(&i));
@@ -509,6 +529,7 @@ pub fn enumerate(c: &'static xhci::Controller, at: &Attach) -> Result<Arc<Device
                     Role::Keyboard => String::from(", keyboard"),
                     Role::Mouse => String::from(", mouse"),
                     Role::Tablet => String::from(", tablet"),
+                    Role::Gamepad => String::from(", game controller"),
                     Role::Storage => String::from(", mass storage"),
                     Role::None => String::new(),
                 }
@@ -581,8 +602,17 @@ fn configure(dev: &Arc<Device>) -> Result<Info, UsbError> {
     for iface in info.interfaces.clone() {
         let r = match iface.class {
             CLASS_HUB => hub::attach(dev, &iface, &mut info),
-            CLASS_HID => hid::attach(dev, &iface, &mut info),
+            // A game controller, or else a keyboard or a pointer.
+            CLASS_HID => match gamepad::attach(dev, &iface, &mut info) {
+                Ok(false) => hid::attach(dev, &iface, &mut info),
+                r => r.map(|_| ()),
+            },
             CLASS_MASS_STORAGE => storage::attach(dev, &iface, &mut info),
+            CLASS_VENDOR => match (iface.subclass, iface.protocol) {
+                (0x5D, 1) => xusb::attach(dev, &iface, &mut info).map(|_| ()),
+                (0x47, 0xD0) => gip::attach(dev, &iface, &mut info).map(|_| ()),
+                _ => Ok(()),
+            },
             _ => Ok(()),
         };
         if let Err(e) = r {

@@ -1,0 +1,10 @@
+[package]
+name = "opos-sounds"
+description = "The system sounds: their aliases, playing one on a thread of its own, and whether they are on"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

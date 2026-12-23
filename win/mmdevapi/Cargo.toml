@@ -1,0 +1,20 @@
+[package]
+name = "opos-mmdevapi"
+description = "OpOS mmdevapi.dll: the audio devices (IMMDeviceEnumerator and its relatives)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mmdevapi"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-dllrt = { path = "../../win/dllrt" }
+opos-dllmem = { path = "../../win/dllmem" }
+opos-winabi = { path = "../../win/abi" }
+opos-com = { path = "../../win/com" }
+opos-audioclient = { path = "../../audio/client" }

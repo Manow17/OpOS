@@ -1,0 +1,10 @@
+[package]
+name = "opos-hda"
+description = "Intel High Definition Audio without the hardware: verbs, stream formats and a codec's graph of widgets, tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

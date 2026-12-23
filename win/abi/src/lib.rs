@@ -20,12 +20,19 @@
 //!   and OpOS's programs.
 //! * [`afd`]: sockets: the AFD control codes between ws2_32 and the
 //!   kernel, and the table of their statuses' Winsock errors.
+//! * [`audio`]: the audio devices' control codes between the kernel, the
+//!   mixer and the audio DLLs.
+//! * [`pads`]: game controllers' control codes.
+//! * [`plain`]: the two's structures as the bytes that cross.
 
 #![no_std]
 
 pub mod afd;
+pub mod audio;
 pub mod find;
 pub mod frame;
+pub mod pads;
+pub mod plain;
 pub mod snap;
 pub mod theme;
 /// The desktop's kernel services, numbered from [`gui::BASE`] in a table of
@@ -638,6 +645,11 @@ pub mod user {
     /// it was. User32 reads it when a caret's timer starts and at each
     /// blink, so a change reaches every process's caret.
     pub const SH_CARET_BLINK: u32 = 10;
+    /// SHELL: MessageBeep: `a` = its argument (`MB_*`; 0xFFFFFFFF the
+    /// simple beep), `hwnd` and `b` are 0. The kernel plays nothing: it
+    /// posts "SHELLHOOK" with [`HSHELL_OPOS_SOUND`] and `a` to the shell
+    /// hook's windows, and the shell plays the sound.
+    pub const SH_SOUND: u32 = 11;
     /// The caret blink time before anyone sets it (Windows's default).
     pub const DEFAULT_CARET_BLINK: u32 = 530;
     /// Desktop settings: the accent colour (0xRRGGBB; 0 is the theme's
@@ -826,6 +838,9 @@ pub mod user {
     pub const HSHELL_WINDOWDESTROYED: u64 = 2;
     pub const HSHELL_WINDOWACTIVATED: u64 = 4;
     pub const HSHELL_REDRAW: u64 = 6;
+    /// OpOS's own: a program called MessageBeep; its argument (SH_SOUND's
+    /// `a`) is in lParam, where the others have a window.
+    pub const HSHELL_OPOS_SOUND: u64 = 0x4F53;
 
     /// FRAME_STATE: the frame is drawn active (DefWindowProc's
     /// WM_NCACTIVATE).
@@ -2255,6 +2270,21 @@ pub mod dll {
     pub const MSWSOCK: u64 = 0x7FFB_0000_0000;
     pub const DNSAPI: u64 = 0x7FFB_1000_0000;
     pub const IPHLPAPI: u64 = 0x7FFB_2000_0000;
+    pub const AVRT: u64 = 0x7FFB_3000_0000;
+    pub const OLE32: u64 = 0x7FFB_4000_0000;
+    pub const WINMM: u64 = 0x7FFB_5000_0000;
+    pub const MMDEVAPI: u64 = 0x7FFB_6000_0000;
+    pub const AUDIOSES: u64 = 0x7FFB_7000_0000;
+    pub const DSOUND: u64 = 0x7FFB_8000_0000;
+    pub const XAUDIO2_9: u64 = 0x7FFB_9000_0000;
+    pub const XAUDIO2_8: u64 = 0x7FFB_A000_0000;
+    pub const XAUDIO2_7: u64 = 0x7FFB_B000_0000;
+    pub const X3DAUDIO1_7: u64 = 0x7FFB_C000_0000;
+    pub const XINPUT1_4: u64 = 0x7FFB_D000_0000;
+    pub const XINPUT1_3: u64 = 0x7FFB_E000_0000;
+    pub const XINPUT9_1_0: u64 = 0x7FFB_F000_0000;
+    pub const DINPUT8: u64 = 0x7FFC_0000_0000;
+    pub const HID: u64 = 0x7FFC_1000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2277,6 +2307,21 @@ pub mod dll {
         ("dnsapi.dll", DNSAPI),
         ("mswsock.dll", MSWSOCK),
         ("iphlpapi.dll", IPHLPAPI),
+        ("avrt.dll", AVRT),
+        ("ole32.dll", OLE32),
+        ("winmm.dll", WINMM),
+        ("mmdevapi.dll", MMDEVAPI),
+        ("audioses.dll", AUDIOSES),
+        ("dsound.dll", DSOUND),
+        ("xaudio2_9.dll", XAUDIO2_9),
+        ("xaudio2_8.dll", XAUDIO2_8),
+        ("xaudio2_7.dll", XAUDIO2_7),
+        ("x3daudio1_7.dll", X3DAUDIO1_7),
+        ("xinput1_4.dll", XINPUT1_4),
+        ("xinput1_3.dll", XINPUT1_3),
+        ("xinput9_1_0.dll", XINPUT9_1_0),
+        ("dinput8.dll", DINPUT8),
+        ("hid.dll", HID),
     ];
 }
 

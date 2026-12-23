@@ -978,6 +978,11 @@ fn shell(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
                 _ => return Err(INVALID_PARAMETER),
             }
         }
+        abi::SH_SOUND => {
+            let kind = u32::try_from(a).map_err(|_| INVALID_PARAMETER)?;
+            WM.lock().shell_post(abi::HSHELL_OPOS_SOUND, kind);
+            0
+        }
         abi::SH_CARET_BLINK => match b {
             0 => u64::from(CARET_BLINK.load(core::sync::atomic::Ordering::Relaxed)),
             1 if a >> 32 == 0 => u64::from(CARET_BLINK.swap(a as u32, core::sync::atomic::Ordering::Relaxed)),

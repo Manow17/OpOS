@@ -16,6 +16,7 @@ pub mod section;
 mod socket;
 mod sync;
 mod system;
+mod threadinfo;
 mod user;
 
 use crate::arch::idt::InterruptFrame;
@@ -219,7 +220,7 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::OP_CREATE_USER_PROCESS => process::create_user_process(f, p),
         sys::NT_QUERY_INFORMATION_PROCESS => process::query_information_process(f, p),
         sys::NT_SET_INFORMATION_PROCESS => process::set_information_process(f, p),
-        sys::NT_SET_INFORMATION_THREAD => sync::set_information_thread(f, p),
+        sys::NT_SET_INFORMATION_THREAD => threadinfo::set_information_thread(f, p),
         sys::NT_QUERY_ATTRIBUTES_FILE => file::query_attributes(f, p, false),
         sys::NT_QUERY_SYSTEM_INFORMATION => system::query_system_information(f, p),
         sys::NT_FLUSH_INSTRUCTION_CACHE => system::flush_instruction_cache(f, p),
@@ -254,7 +255,7 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_SUSPEND_THREAD => sync::suspend_thread(f, p),
         sys::NT_QUEUE_APC_THREAD => sync::queue_apc_thread(f, p),
         sys::NT_TEST_ALERT => sync::test_alert(f, p),
-        sys::NT_QUERY_INFORMATION_THREAD => sync::query_information_thread(f, p),
+        sys::NT_QUERY_INFORMATION_THREAD => threadinfo::query_information_thread(f, p),
         sys::NT_DUPLICATE_OBJECT => sync::duplicate_object(f, p),
         sys::NT_QUERY_OBJECT => sync::query_object(f, p),
         sys::NT_SET_INFORMATION_OBJECT => sync::set_information_object(f, p),

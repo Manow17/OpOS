@@ -11,6 +11,7 @@
 //! * [`paint`]: window DCs, update regions, BeginPaint/EndPaint, system
 //!   colours, FillRect and the rectangle helpers.
 //! * [`focus`]: activation and keyboard focus.
+//! * [`rawinput`]: raw input; [`rawhid`]: the controllers in it.
 //! * [`text`]: DrawText and DrawTextEx.
 //! * [`controls`]: the standard controls (BUTTON, STATIC, EDIT, LISTBOX,
 //!   COMBOBOX, SCROLLBAR).
@@ -45,6 +46,8 @@ pub mod movesize;
 pub mod msgbox;
 pub mod paint;
 pub mod procs;
+pub mod rawhid;
+pub mod rawinput;
 pub mod shell;
 pub mod sys;
 pub mod text;

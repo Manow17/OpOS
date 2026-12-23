@@ -17,6 +17,49 @@ name = "opos-applib"
 version = "0.1.0"
 
 [[package]]
+name = "opos-audio"
+version = "0.1.0"
+
+[[package]]
+name = "opos-audioclient"
+version = "0.1.0"
+dependencies = [
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-audiodg"
+version = "0.1.0"
+dependencies = [
+ "opos-audio",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-mixer",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-audioses"
+version = "0.1.0"
+dependencies = [
+ "opos-audio",
+ "opos-audioclient",
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-avrt"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-bcrypt"
 version = "0.1.0"
 dependencies = [
@@ -44,6 +87,13 @@ dependencies = [
  "opos-gfx",
  "opos-winabi",
  "opos-winapp",
+]
+
+[[package]]
+name = "opos-com"
+version = "0.1.0"
+dependencies = [
+ "opos-winabi",
 ]
 
 [[package]]
@@ -85,8 +135,23 @@ name = "opos-crypto"
 version = "0.1.0"
 
 [[package]]
+name = "opos-dinput8"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-hid",
+ "opos-pads",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-dllmem"
 version = "0.1.0"
+dependencies = [
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-dllrt"
@@ -106,6 +171,18 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-dns",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-dsound"
+version = "0.1.0"
+dependencies = [
+ "opos-audio",
+ "opos-audioclient",
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
  "opos-winabi",
 ]
 
@@ -135,11 +212,15 @@ dependencies = [
 name = "opos-fuzz"
 version = "0.1.0"
 dependencies = [
+ "opos-audio",
  "opos-dns",
+ "opos-hda",
+ "opos-hid",
  "opos-http",
  "opos-inflate",
  "opos-net",
  "opos-pkg",
+ "opos-xbox",
 ]
 
 [[package]]
@@ -160,6 +241,24 @@ dependencies = [
 [[package]]
 name = "opos-gfx"
 version = "0.1.0"
+
+[[package]]
+name = "opos-hda"
+version = "0.1.0"
+
+[[package]]
+name = "opos-hid"
+version = "0.1.0"
+
+[[package]]
+name = "opos-hiddll"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-hid",
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-hive"
@@ -198,11 +297,14 @@ dependencies = [
  "opos-console",
  "opos-crypto",
  "opos-gdi",
+ "opos-hda",
+ "opos-hid",
  "opos-hive",
  "opos-net",
  "opos-rtl",
  "opos-storage",
  "opos-winabi",
+ "opos-xbox",
 ]
 
 [[package]]
@@ -213,6 +315,25 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-mixer"
+version = "0.1.0"
+dependencies = [
+ "opos-audio",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-mmdevapi"
+version = "0.1.0"
+dependencies = [
+ "opos-audioclient",
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
  "opos-winabi",
 ]
 
@@ -267,6 +388,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-ole32"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-oppkg"
 version = "0.1.0"
 dependencies = [
@@ -283,6 +415,13 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-pads"
+version = "0.1.0"
+dependencies = [
  "opos-winabi",
 ]
 
@@ -325,6 +464,7 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-gfx",
+ "opos-sounds",
  "opos-winabi",
  "opos-winapp",
 ]
@@ -337,8 +477,13 @@ dependencies = [
  "opos-dllrt",
  "opos-font",
  "opos-gfx",
+ "opos-sounds",
  "opos-winabi",
 ]
+
+[[package]]
+name = "opos-sounds"
+version = "0.1.0"
 
 [[package]]
 name = "opos-storage"
@@ -472,6 +617,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-winmm"
+version = "0.1.0"
+dependencies = [
+ "opos-audio",
+ "opos-audioclient",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-pads",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-winrunner"
 version = "0.1.0"
 dependencies = [
@@ -503,6 +660,102 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
+]
+
+[[package]]
+name = "opos-x3daudio"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+]
+
+[[package]]
+name = "opos-xaudio"
+version = "0.1.0"
+dependencies = [
+ "opos-audio",
+]
+
+[[package]]
+name = "opos-xaudio2"
+version = "0.1.0"
+dependencies = [
+ "opos-audio",
+ "opos-audioclient",
+ "opos-com",
+ "opos-winabi",
+ "opos-xaudio",
+]
+
+[[package]]
+name = "opos-xaudio2_7"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-xaudio2",
+]
+
+[[package]]
+name = "opos-xaudio2_8"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-xaudio2",
+]
+
+[[package]]
+name = "opos-xaudio2_9"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-xaudio2",
+]
+
+[[package]]
+name = "opos-xbox"
+version = "0.1.0"
+
+[[package]]
+name = "opos-xinput"
+version = "0.1.0"
+dependencies = [
+ "opos-pads",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-xinput1_3"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-xinput",
+]
+
+[[package]]
+name = "opos-xinput1_4"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-xinput",
+]
+
+[[package]]
+name = "opos-xinput9_1_0"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-xinput",
 ]
 
 [[package]]

@@ -1,0 +1,13 @@
+[package]
+name = "opos-xaudio"
+description = "XAudio2's voice graph: voices, routes, queues, filters and effects as passes over samples, tested on the host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-audio = { path = "../../audio/dsp" }

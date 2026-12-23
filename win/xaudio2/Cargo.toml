@@ -1,0 +1,17 @@
+[package]
+name = "opos-xaudio2"
+description = "XAudio2's objects, shared by xaudio2_9.dll, xaudio2_8.dll and xaudio2_7.dll"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }
+opos-com = { path = "../../win/com" }
+opos-audio = { path = "../../audio/dsp" }
+opos-audioclient = { path = "../../audio/client" }
+opos-xaudio = { path = "../../audio/xaudio" }

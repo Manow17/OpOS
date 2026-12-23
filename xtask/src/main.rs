@@ -11,7 +11,9 @@ mod netsvc;
 mod par;
 mod png;
 mod qemu;
+mod sound;
 mod store;
+mod usbpeer;
 mod win32;
 mod winresults;
 
@@ -37,6 +39,8 @@ commands:
   fuzz [SECS] [SEED]  the fuzzing campaign over the packet and message
                    parsers (net/fuzz): SECS a target (default 600), from SEED
                    (hex; default the clock); failing inputs go to build/fuzz
+  sound            only the sound step in QEMU: what OpOS plays, recorded to WAV
+                   files and checked (OPOS_SOUND_ONLY narrows it)
   installtest      only the install, power cut and recovery step in QEMU
                    (with Settings' static address kept across a reboot)
   guitest          only the desktop's screenshot and frame-time tests in QEMU,
@@ -47,6 +51,7 @@ commands:
       --mem MB     memory in MiB (default 512)
       --cmdline S  kernel command line, e.g. \"opos.test\"
       --headless   no window
+      --sound      play through the host's speakers (else the sound card is silent)
       --disk F[:bus]  attach disk image F (created at 2 GiB if missing);
                    bus is nvme (default), sata or virtio; repeatable
       --from-disk  boot from the first disk instead of the ISO
@@ -66,6 +71,8 @@ environment:
   OPOS_KTEST_ONLY=a,b                         ktest: run only the self-tests named
   OPOS_GUI_DISPLAY=vga|virtio                 guitest/test: the desktop step on one display only
   OPOS_CTEST_ONLY=a,b                         ctest: only the C programs named
+  OPOS_SOUND_ONLY=a,b/c                       sound/test: only these files (or file/scenario) of xtask/src/sound
+  OPOS_SOUND_MACHINES=N                       sound/test: machines recorded at once (default 3)
   OPOS_CTEST_FRESH=1                          ctest/test: run every C program on Windows again
                                               (Windows's outcomes are kept in build/shared)
   OPOS_CTEST_MACHINES=N                       ctest/test: deal the C programs out to N machines (default 4)";
@@ -90,6 +97,7 @@ fn main() -> ExitCode {
         "ktest" => ktest(),
         "nettest" => nettest(),
         "guitest" => guitest(),
+        "sound" => sound(),
         "installtest" => installtest(),
         "fuzz" => fuzz(rest),
         "run" => run(rest),
@@ -141,7 +149,7 @@ const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
 const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w32own", "w32afd", "w32dns"];
 /// The desktop's programs (Phase 5), packed into the initrd.
-const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat", "store", "oppkg"];
+const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat", "store", "oppkg", "audiodg"];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -163,6 +171,21 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-dnsapi", "dnsapi"),
     ("opos-mswsock", "mswsock"),
     ("opos-iphlpapi", "iphlpapi"),
+    ("opos-avrt", "avrt"),
+    ("opos-ole32", "ole32"),
+    ("opos-winmm", "winmm"),
+    ("opos-mmdevapi", "mmdevapi"),
+    ("opos-audioses", "audioses"),
+    ("opos-dsound", "dsound"),
+    ("opos-xaudio2_9", "xaudio2_9"),
+    ("opos-xaudio2_8", "xaudio2_8"),
+    ("opos-xaudio2_7", "xaudio2_7"),
+    ("opos-x3daudio", "x3daudio1_7"),
+    ("opos-xinput1_4", "xinput1_4"),
+    ("opos-xinput1_3", "xinput1_3"),
+    ("opos-xinput9_1_0", "xinput9_1_0"),
+    ("opos-dinput8", "dinput8"),
+    ("opos-hiddll", "hid"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled
@@ -185,7 +208,7 @@ fn build() -> Result<Binaries, String> {
     }
     step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
     let mut packages =
-        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc", "--package", "opos-nettools", "--package", "opos-store", "--package", "opos-oppkg", "--package", "opos-storeapp"];
+        vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc", "--package", "opos-nettools", "--package", "opos-store", "--package", "opos-oppkg", "--package", "opos-storeapp", "--package", "opos-audiodg"];
     for (package, _) in SYSTEM_DLLS {
         packages.extend(["--package", package]);
     }
@@ -299,6 +322,10 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("Package tests on the host (inflate, ZIP corner cases and mutated archives, signatures over altered bytes, the installer cut short after every step, tampered repositories)", &["opos-inflate", "opos-pkg"]),
     ("Fuzzing on the host, a short fixed-seed campaign (Ethernet, ARP, IPv4 and fragments, ICMP, UDP, TCP, IPv6 and its extension headers, ICMPv6 and NDP, DHCP, DNS, HTTP, ZIP, inflate: no panic, hang or memory beyond the limits)", &["opos-fuzz"]),
     ("DNS tests on the host (names, compression, every truncation, mutated messages, pointer loops; the resolver against scripted servers on simulated time; the cache, the hosts file, RFC 6724's order)", &["opos-dns"]),
+    ("Sound tests on the host (sample conversions, mixing and resampling, the HD Audio codec's graph, the mixer, the client's rings, XAudio2's engine)", &["opos-audio", "opos-hda", "opos-mixer", "opos-audioclient", "opos-xaudio"]),
+    ("COM tests on the host (GUIDs, reference counts, class factories)", &["opos-com"]),
+    ("Controller tests on the host (HID report descriptors, the Xbox pads' reports)", &["opos-hid", "opos-xbox", "opos-pads"]),
+    ("Runtime library tests on the host (formatting and scanning, mathematics, the heap, PE files and resources, unwinding, locales, DLL names)", &["opos-rtl"]),
 ];
 
 /// The host tests: all built at once, then run side by side. Returns the
@@ -348,8 +375,9 @@ fn host_tests() -> Result<String, String> {
 /// as the longest.
 const SIDE_BY_SIDE: &[&str] = &["kernel", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install"];
 /// The steps that then run alone, in this order: the shell's measures how
-/// idle the machine is, and the Windows programs' fills the PC by itself.
-const ALONE: &[&str] = &["shell", "windows"];
+/// idle the machine is, a busy PC leaves gaps in the sound step's
+/// recordings, and the Windows programs' fills the PC by itself.
+const ALONE: &[&str] = &["shell", "sound", "windows"];
 
 /// Whether the step `name` is to run (`OPOS_GUI_DISPLAY`).
 fn wanted(name: &str) -> bool {
@@ -419,6 +447,8 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
             step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
             install_and_crash(&q, &iso, &dir, &mut report)?;
         }
+        // What OpOS plays, recorded by QEMU's sound card.
+        "sound" => report = sound::step(&q, &iso, &dir, one_by_one)?,
         "shell" => {
             boot_time(&q, &iso, &dir, &mut report)?;
             shell(&q, &iso, &dir, &mut report)?;
@@ -778,6 +808,14 @@ fn installtest() -> Result<(), String> {
     step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
     install_and_crash(&q, &iso, &dir, &mut report)?;
     print!("{report}");
+    Ok(())
+}
+
+/// Without the lock of a full run: a scenario that a busy host spoils is
+/// played again.
+fn sound() -> Result<(), String> {
+    make_iso()?;
+    print!("{}", run_step("sound", false)?);
     Ok(())
 }
 
@@ -1164,6 +1202,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut mem = 512;
     let mut cmdline = None;
     let mut headless = false;
+    let mut speakers = false;
     let mut disks = Vec::new();
     let mut from_disk = false;
     let mut it = args.iter();
@@ -1174,6 +1213,7 @@ fn run(args: &[String]) -> Result<(), String> {
             "--mem" => mem = value()?.parse().map_err(|_| "bad --mem")?,
             "--cmdline" => cmdline = Some(value()?),
             "--headless" => headless = true,
+            "--sound" => speakers = true,
             "--from-disk" => from_disk = true,
             "--disk" => {
                 let v = value()?;
@@ -1215,6 +1255,7 @@ fn run(args: &[String]) -> Result<(), String> {
         qmp_port: None,
         vars: out_dir().join("run-vars.fd"),
     })?;
+    cmd.args(sound::run_args(speakers));
     step("Starting QEMU (close the window or press Ctrl+C to stop)");
     let status = cmd.status().map_err(|e| format!("starting QEMU: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("QEMU exited with {status}")) }

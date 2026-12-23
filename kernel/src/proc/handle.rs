@@ -45,6 +45,10 @@ pub enum Object {
     Display(Arc<crate::gui::display::DisplayHandle>),
     /// A socket (`\Device\Afd\Endpoint`).
     Socket(Arc<crate::net::afd::Endpoint>),
+    /// An audio device (`\Device\Audio\*`).
+    Audio(Arc<crate::audio::Handle>),
+    /// The controllers' table (`\Device\Pads`).
+    Pads(Arc<crate::pads::Handle>),
 }
 
 /// A free slot links to the next free one, so freeing never allocates. A
