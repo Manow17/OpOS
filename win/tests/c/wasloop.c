@@ -1,9 +1,10 @@
 /* Loopback: a stream that reads what the output plays, while another of
    this program plays silence: the services it has, packets, their sizes,
-   positions and times, GetBuffer and ReleaseBuffer in and out of order, and
-   Stop and Reset. Compared with Windows where the engine mixes 48 kHz
-   stereo floats every 10 ms. The samples are not looked at (others may be
-   playing), nor IAudioClock2 (GetDevicePosition faults there on Windows). */
+   positions and times, GetBuffer and ReleaseBuffer in and out of order,
+   Stop and Reset, and a buffer nobody reads until it is full. Compared with
+   Windows where the engine mixes 48 kHz stereo floats every 10 ms. The
+   samples are not looked at (others may be playing), nor IAudioClock2
+   (GetDevicePosition faults there on Windows). */
 // libs: ole32
 #include "helpers/wasapi.h"
 
@@ -90,6 +91,42 @@ static void packets(const char *what, const WAVEFORMATEX *w, DWORD flags)
         CloseHandle(ev);
 }
 
+/* 400 ms unread in a buffer of 100 ms: what is read then, up to the first
+   packet that does not follow the one before it. */
+static void unread(const WAVEFORMATEX *w)
+{
+    printf("-- 400 ms unread\n");
+    IAudioClient *c = was_client();
+    IAudioCaptureClient *in = NULL;
+    UINT32 size = 0, waiting = 0, n = 0, before = 0;
+    SHOW(was_init(c, AUDCLNT_STREAMFLAGS_LOOPBACK, 1000000, 0, w));
+    SHOW(IAudioClient_GetService(c, &ID_IAudioCaptureClient, (void **)&in));
+    IAudioClient_GetBufferSize(c, &size);
+    SHOW(IAudioClient_Start(c));
+    for (int i = 0; i < 8; i++) {
+        Sleep(50);
+        feed();
+    }
+    SHOW(IAudioClient_GetCurrentPadding(c, &waiting));
+    printf("  a buffer of %u frames, %u waiting\n", size, waiting);
+    UINT64 at = 0, end = 0;
+    DWORD f = 0;
+    while (before < 10 * size && next(in, NULL) != 0) {
+        BYTE *p = NULL;
+        if (IAudioCaptureClient_GetBuffer(in, &p, &n, &f, &at, NULL) != S_OK)
+            break;
+        IAudioCaptureClient_ReleaseBuffer(in, n);
+        if (before != 0 && at != end)
+            break;
+        before += n;
+        end = at + n;
+    }
+    printf("  frames in a row: %u, then missing 200 ms at least: %d, told of: %d\n", before, at >= end + 9600, (f & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
+    SHOW(IAudioClient_Stop(c));
+    IAudioCaptureClient_Release(in);
+    IAudioClient_Release(c);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -161,6 +198,7 @@ int main(void)
     packets("with events", &w, AUDCLNT_STREAMFLAGS_EVENTCALLBACK);
     packets("16 bits", &whole, 0);
     packets("mono at 44.1 kHz, converted", &cd, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY);
+    unread(&w);
     SHOW(IAudioClient_Stop(player));
     IAudioRenderClient_Release(out);
     IAudioClient_Release(player);
