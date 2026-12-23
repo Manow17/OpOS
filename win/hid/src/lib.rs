@@ -1,10 +1,19 @@
-//! OpOS's hid.dll: the HidP_* functions on OpOS's own preparsed data.
-//! Phase 7 piece 12 fills it.
+//! OpOS's hid.dll.
+//!
+//! * [`hidp`]: the HidP_* functions, thin wrappers over `opos-hidp`, which
+//!   works on OpOS's own preparsed data (GetRawInputDeviceInfo hands it
+//!   out).
+//! * [`hidd`]: the HidD_* functions, which talk to an open HID device.
+//!   OpOS opens none for programs, so they answer as Windows's do for a
+//!   handle that is no HID device's.
 
 #![no_std]
 
 use opos_dllmem as _;
 use opos_dllrt as _;
+
+pub mod hidd;
+pub mod hidp;
 
 /// The heap this DLL's Rust code comes from.
 #[global_allocator]

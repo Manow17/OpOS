@@ -139,13 +139,25 @@ name = "opos-crypto"
 version = "0.1.0"
 
 [[package]]
+name = "opos-dinput"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-hid",
+ "opos-hidp",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-dinput8"
 version = "0.1.0"
 dependencies = [
  "opos-com",
+ "opos-dinput",
  "opos-dllmem",
  "opos-dllrt",
  "opos-hid",
+ "opos-hidp",
  "opos-pads",
  "opos-winabi",
 ]
@@ -261,6 +273,13 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
+ "opos-hidp",
+]
+
+[[package]]
+name = "opos-hidp"
+version = "0.1.0"
+dependencies = [
  "opos-hid",
  "opos-winabi",
 ]
@@ -571,6 +590,9 @@ dependencies = [
  "opos-dllrt",
  "opos-gdi",
  "opos-gfx",
+ "opos-hid",
+ "opos-hidp",
+ "opos-pads",
  "opos-rtl",
  "opos-winabi",
 ]

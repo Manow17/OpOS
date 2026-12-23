@@ -19,3 +19,5 @@ opos-winabi = { path = "../../win/abi" }
 opos-com = { path = "../../win/com" }
 opos-pads = { path = "../../input/client" }
 opos-hid = { path = "../../input/hid" }
+opos-hidp = { path = "../../win/hid/core" }
+opos-dinput = { path = "core" }

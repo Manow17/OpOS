@@ -15,5 +15,4 @@ bench = false
 [dependencies]
 opos-dllrt = { path = "../../win/dllrt" }
 opos-dllmem = { path = "../../win/dllmem" }
-opos-winabi = { path = "../../win/abi" }
-opos-hid = { path = "../../input/hid" }
+opos-hidp = { path = "core" }

@@ -1,0 +1,13 @@
+[package]
+name = "opos-dinput"
+description = "DirectInput without Windows: a device's objects, data formats, axis scaling, buffered data and force feedback's arithmetic (tested on the host)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+opos-winabi = { path = "../../abi" }
+opos-com = { path = "../../com" }
+opos-hid = { path = "../../../input/hid" }
+opos-hidp = { path = "../../hid/core" }

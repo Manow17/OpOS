@@ -19,3 +19,6 @@ opos-dllrt = { path = "../dllrt" }
 opos-dllmem = { path = "../dllmem" }
 opos-gdi = { path = "../gdi" }
 opos-gfx = { path = "../../desktop/gfx" }
+opos-hid = { path = "../../input/hid" }
+opos-hidp = { path = "../hid/core" }
+opos-pads = { path = "../../input/client" }
