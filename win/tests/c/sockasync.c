@@ -188,8 +188,10 @@ int main(void)
     SHOW("send to it", send(c3, "v", 1, 0));
     pump("after the errors", 0);
     SHOW("closesocket while selected", closesocket(d3));
-    SHOW("send to it", send(c3, "u", 1, 0));
     pump("after closesocket", 0);
+    /* Unread data made that a reset, which has arrived by now. */
+    SHOW("send to it", send(c3, "u", 1, 0));
+    pump("after the send", 0);
 
     closesocket(c);
     closesocket(c2);
