@@ -253,17 +253,30 @@ pub fn spawn(name: &str, arg: u64) -> Result<Arc<Process>, NtStatus> {
 /// name on its command line; a boot program gets the first word of `args`
 /// as a number (0 if it is none).
 pub fn spawn_args(name: &str, args: &str) -> Result<Arc<Process>, NtStatus> {
+    create_with(name, args, true).map(|(p, _)| p)
+}
+
+/// Like [`spawn_args`], with the first thread at `priority` from its first
+/// instruction on.
+pub fn spawn_at(name: &str, args: &str, priority: u8) -> Result<Arc<Process>, NtStatus> {
+    let (p, t) = create_with(name, args, false)?;
+    sched::set_base_priority(&t, priority);
+    resume_new_thread(t);
+    Ok(p)
+}
+
+fn create_with(name: &str, args: &str, run: bool) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
     let image = image::get(name)?;
     if !image.imports {
         let arg = args.split_whitespace().next().and_then(|a| a.parse().ok()).unwrap_or(0);
-        return create(image, None, arg, true, None).map(|(p, _)| p);
+        return create(image, None, arg, run, None);
     }
     let mut params = default_params(name);
     if !args.is_empty() {
         let quoted = if name.contains(' ') { alloc::format!("\"{name}\" {args}") } else { alloc::format!("{name} {args}") };
         params.command_line = params::utf16(&quoted);
     }
-    create(image, Some(params), 0, true, None).map(|(p, _)| p)
+    create(image, Some(params), 0, run, None)
 }
 
 /// Like [`spawn`], but the first thread is not started until

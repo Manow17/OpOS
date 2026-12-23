@@ -125,7 +125,7 @@ pub fn init() {
         // The tests' host may be busy with other things.
         PROGRAM.lock().limit_ms = 10_000;
     }
-    sched::spawn("audio", supervise);
+    sched::spawn_with("audio", sched::SERVICE_PRIORITY, None, supervise);
 }
 
 /// Wakes the supervisor.
@@ -207,7 +207,9 @@ fn supervise() {
 /// it never opened the device.
 fn run(program: &Program) -> bool {
     let deadline = cpu::rdtsc().saturating_add(time::us_to_ticks(u64::from(program.limit_ms) * 1000));
-    let process = match proc::spawn_args(program.name, program.args) {
+    // Above every ordinary program: on a busy machine it would come too
+    // late. It asks for the mixer's own priority once it runs.
+    let process = match proc::spawn_at(program.name, program.args, sched::SERVICE_PRIORITY) {
         Ok(p) => p,
         Err(e) => {
             kwarn!("audio: starting {}: {}", program.name, name(e));

@@ -15,17 +15,20 @@ use crate::audio::{self, Handle, Program, abi};
 use crate::arch::cpu;
 use crate::mm::pmm;
 use crate::ntstatus as nt;
+use crate::percpu;
 use crate::proc::event::Event;
 use crate::proc::handle::Object;
 use crate::proc::{self, Process, names};
 use crate::registry::{self, KeyObject, Pick};
 use crate::sched::{self, Thread};
+use crate::sync::SpinLock;
 use crate::time;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use opos_winabi::plain::Plain;
 
 pub const TESTS: Tests = &[
@@ -39,6 +42,7 @@ pub const TESTS: Tests = &[
     ("audio_players_killed", audio_players_killed),
     ("audio_mixer_killed_and_replaced", audio_mixer_killed_and_replaced),
     ("audio_mixer_that_never_comes", audio_mixer_that_never_comes),
+    ("audio_mixer_starts_under_load", audio_mixer_starts_under_load),
     ("audio_stream_limit", audio_stream_limit),
     ("audio_handles_in_every_order", audio_handles_in_every_order),
     ("audio_on_the_hda_card", audio_on_the_hda_card),
@@ -644,6 +648,57 @@ fn audio_mixer_that_never_comes() -> TestResult {
     event.reset();
     soon("a period", || event.is_set())?;
     drop((s, other));
+    stage.quit()
+}
+
+/// Programs that keep every processor busy at the highest priority they can
+/// have do not keep the mixer from starting.
+fn audio_mixer_starts_under_load() -> TestResult {
+    /// A thread that waits is helped after four seconds; less must do.
+    const LIMIT_MS: u32 = 3_500;
+    let output = null_output()?;
+    let result = Arc::new(SpinLock::new(Ok(())));
+    let r = result.clone();
+    // The test's own thread is above them.
+    sched::spawn_with("driver", 28, None, move || {
+        let v = start_under_load(output, LIMIT_MS);
+        *r.lock() = v;
+    })
+    .join();
+    core::mem::replace(&mut *result.lock(), Ok(()))
+}
+
+fn start_under_load(output: u32, limit_ms: u32) -> TestResult {
+    // Loaded once before, so that only the start itself is timed.
+    let stage = Stage::new("mixer", 10_000, output)?;
+    let p = Lent::new()?;
+    let bad = |e| format!("{}", nt::name(e));
+    let (s, _, _) = p.stream().map_err(bad)?;
+    let start = |s: &Handle| p.call::<Nothing, Nothing>(s, abi::START, &Nothing).map(|_| ());
+    start(&s).map_err(bad)?;
+    p.call::<Nothing, Nothing>(&s, abi::STOP, &Nothing).map_err(bad)?;
+    stage.quit()?;
+    drop(stage);
+
+    let stage = Stage::new("mixer", limit_ms, output)?;
+    let done = Arc::new(AtomicBool::new(false));
+    let hogs: Vec<_> = (0..2 * percpu::online_count())
+        .map(|_| {
+            let done = done.clone();
+            sched::spawn_with("hog", 15, None, move || {
+                while !done.load(Ordering::Relaxed) {
+                    core::hint::spin_loop();
+                }
+            })
+        })
+        .collect();
+    let started = start(&s);
+    done.store(true, Ordering::Relaxed);
+    for h in hogs {
+        h.join();
+    }
+    started.map_err(|e| format!("START while every processor is busy: {}", nt::name(e)))?;
+    drop(s);
     stage.quit()
 }
 
