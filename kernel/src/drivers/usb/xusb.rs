@@ -128,6 +128,8 @@ pub fn check(dev: &Arc<Device>) {
         });
         if let Some(slot) = free {
             pads::detach(slot);
+            // Pads this pass has looked at already may wait for one.
+            super::kick();
         }
         let Some((pad, out, make)) = come else { continue };
         let motors = out.map(|out| make(dev.clone(), out));

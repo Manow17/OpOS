@@ -22,6 +22,7 @@ pub const TESTS: Tests = &[
     ("pads_stop_with_their_handle", pads_stop_with_their_handle),
     ("usb_pads_report_every_control", || with_pads(usb_pads_report_every_control)),
     ("usb_pads_fill_the_slots", || with_pads(usb_pads_fill_the_slots)),
+    ("usb_pad_gets_a_wireless_ones_slot", || with_pads(usb_pad_gets_a_wireless_ones_slot)),
     ("usb_pad_beside_a_keyboard", || with_pads(usb_pad_beside_a_keyboard)),
     ("usb_pad_unplugged_in_a_report", || with_pads(usb_pad_unplugged_in_a_report)),
     ("usb_pad_pipes_recover", || with_pads(usb_pad_pipes_recover)),
@@ -505,6 +506,44 @@ fn usb_pads_fill_the_slots(r: &Reader) -> TestResult {
     wait_devices(devices + 9)?;
     check!(r.list()?.pads.iter().all(|p| p.product != 6), "a ninth controller for eight slots");
     tell(&each(&|n| format!("pad{n}:unplug")));
+    r.until("all unplugged", |l| l.present == 0)?;
+    wait_devices(devices)
+}
+
+/// Has the harness's pad `n` say `what`, and waits until its driver has heard
+/// it. The table does not show that of a pad without a slot, so the pad halts
+/// its endpoint after the report: once that is reset, the report was handled.
+fn tell_waiting(n: usize, what: &str) -> TestResult {
+    let restarts = usb::PIPE_RESTARTS.load(Ordering::Relaxed);
+    tell(&format!("pad{n}:{what} pad{n}:stall:in"));
+    let end = time::now_us() + 10_000_000;
+    while usb::PIPE_RESTARTS.load(Ordering::Relaxed) == restarts {
+        check!(time::now_us() < end, "pad {n}: its halted endpoint was not reset within 10 s");
+        sched::sleep_ms(1);
+    }
+    check!(usb::wait_idle(20_000), "the USB thread was still busy after 20 s");
+    Ok(())
+}
+
+/// Eight slots taken, one by a wireless pad, and a pad waits that is listed
+/// before the receiver. The wireless pad is turned off, its receiver stays:
+/// the one that waits gets the slot, with nothing else happening on the bus.
+fn usb_pad_gets_a_wireless_ones_slot(r: &Reader) -> TestResult {
+    let devices = usb::devices().len();
+    // An Xbox One pad is no controller before its first input.
+    tell("pad0:plug:xboxone");
+    wait_devices(devices + 1)?;
+    check!(ask("pad0:out:1")?.starts_with("1 0a20"), "the Xbox One pad was not started");
+    let slot = r.plug(1, "xbox360w")?;
+    tell(&(2..9).map(|n| format!("pad{n}:plug:hid")).collect::<Vec<_>>().join(" "));
+    wait_devices(devices + 9)?;
+    let full = r.until("eight pads", |l| l.present == 0xFF)?;
+    tell_waiting(0, "a:down")?;
+    check!(r.list()?.serial == full.serial, "a ninth controller for eight slots");
+    tell("pad1:raw:0800");
+    r.until("the waiting pad in the wireless one's slot", |l| l.present == 0xFF && l.pads[slot as usize].kind == abi::GIP)?;
+    check!(r.next(slot, 0)?.buttons == 0x1000);
+    tell(&(0..9).map(|n| format!("pad{n}:unplug")).collect::<Vec<_>>().join(" "));
     r.until("all unplugged", |l| l.present == 0)?;
     wait_devices(devices)
 }
