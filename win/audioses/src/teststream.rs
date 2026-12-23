@@ -68,10 +68,12 @@ pub unsafe extern "system" fn OpOSStreamStop(s: *const Stream) -> i32 {
 /// # Safety
 /// As above; `frame` is the format's, and `data` holds that much.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn OpOSStreamWrite(s: *mut Stream, data: *const u8, frames: u32, frame: u32) -> u32 {
+pub unsafe extern "system" fn OpOSStreamWrite(s: *const Stream, data: *const u8, frames: u32, frame: u32) -> u32 {
     // SAFETY: the caller's word.
-    let (s, data) = unsafe { (&mut *s, core::slice::from_raw_parts(data, frames as usize * frame as usize)) };
+    let (s, data) = unsafe { (&*s, core::slice::from_raw_parts(data, frames as usize * frame as usize)) };
     let (a, b) = s.space(frames);
+    // SAFETY: the stream's room, which only this thread fills.
+    let (a, b) = unsafe { (&mut *a, &mut *b) };
     let (first, rest) = data.split_at(a.len());
     a.copy_from_slice(first);
     b.copy_from_slice(&rest[..b.len()]);

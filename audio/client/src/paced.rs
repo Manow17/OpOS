@@ -4,7 +4,8 @@
 //! Each stream has a thread that, while it runs, takes every 10 ms the
 //! frames the clock says are due (or puts silence into a loopback ring) and
 //! sets the event. If it wakes late it takes them all in one go, so the
-//! pace holds over any time. What it takes counts as heard at once.
+//! pace holds over any time. What it takes counts as heard two periods
+//! later, which is how far ahead the mixer works.
 //!
 //! The volumes and sessions are only this process's, and only those of the
 //! DLL the library is linked into; they are kept and given back, and change
@@ -20,7 +21,7 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use opos_winabi::audio as abi;
-use opos_winabi::audio::{DEFAULT, Level, Levels, LOOPBACK, MAX_CHANNELS, MAX_RING_BYTES, MAX_SESSIONS, Outputs, RATE, RING_DATA, Session, StreamFormat, StreamInfo};
+use opos_winabi::audio::{AHEAD, DEFAULT, Level, Levels, LOOPBACK, MAX_CHANNELS, MAX_RING_BYTES, MAX_SESSIONS, Outputs, RATE, RING_DATA, Session, StreamFormat, StreamInfo};
 use opos_winabi::plain::Plain;
 
 /// 10 ms, in units of 100 ns.
@@ -98,6 +99,7 @@ struct Motion {
     /// When it was started, and the periods done since.
     started: u64,
     periods: u64,
+    /// As in `StreamInfo`.
     played: u64,
     time: u64,
     starved: u64,
@@ -191,13 +193,19 @@ impl Shared {
             // Counted from the start, so that 110.25 frames a period add up.
             let due = |periods: u64| periods * u64::from(self.rate) / 100;
             let frames = (due(over) - due(m.periods)).min(u64::from(u32::MAX)) as u32;
-            let done = if self.loopback { self.view.give_silence(frames) } else { self.view.take(frames) };
-            m.played += u64::from(done);
-            if !self.loopback {
-                m.starved += u64::from(frames - done) * u64::from(RATE) / u64::from(self.rate);
-            }
             m.periods = over;
-            m.time = m.started + over * PERIOD;
+            let heard = m.started + (over + u64::from(AHEAD)) * PERIOD;
+            if self.loopback {
+                // What did not fit is lost, but was played.
+                m.starved += u64::from(frames - self.view.give_silence(frames));
+                (m.played, m.time) = (m.played + u64::from(frames), heard);
+            } else {
+                let taken = self.view.take(frames);
+                m.starved += u64::from(frames - taken) * u64::from(RATE) / u64::from(self.rate);
+                if taken > 0 {
+                    (m.played, m.time) = (m.played + u64::from(taken), heard);
+                }
+            }
             if let Some(e) = &m.event {
                 e.set();
             }
@@ -302,12 +310,19 @@ fn volumes() -> Result<&'static Locked<Volumes>, i32> {
 /// Changes the volumes, and if that worked moves the serial.
 fn change(f: impl FnOnce(&mut Volumes) -> Result<(), i32>) -> Result<(), i32> {
     volumes()?.with(f)?;
-    SERIAL.fetch_add(1, Ordering::AcqRel);
-    nt::wake_all(&SERIAL);
+    moved();
     Ok(())
 }
 
-pub struct Control;
+fn moved() {
+    SERIAL.fetch_add(1, Ordering::AcqRel);
+    nt::wake_all(&SERIAL);
+}
+
+#[derive(Default)]
+pub struct Control {
+    cancelled: AtomicBool,
+}
 
 impl ControlSide for Control {
     fn outputs(&self) -> Result<Outputs, i32> {
@@ -371,11 +386,20 @@ impl ControlSide for Control {
         let end = (timeout_ms != u32::MAX).then(|| nt::now() + u64::from(timeout_ms) * 10_000);
         loop {
             let is = SERIAL.load(Ordering::Acquire);
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(status::CANCELLED);
+            }
             let left = end.map(|e| e.saturating_sub(nt::now()));
             if is != serial || left == Some(0) {
                 return Ok(is);
             }
             nt::wait_on(&SERIAL, serial, left);
         }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        // The serial moves, as a wait that has just read it would sleep on.
+        moved();
     }
 }

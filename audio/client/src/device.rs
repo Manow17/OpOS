@@ -39,23 +39,23 @@ impl StreamSide for Stream {
     }
 
     fn set_event(&self, event: usize) -> Result<(), i32> {
-        nt::control(&self.handle, abi::EVENT, (event as u64).as_bytes(), &mut [])
+        nt::tell(&self.handle, abi::EVENT, (event as u64).as_bytes())
     }
 
     fn start(&self) -> Result<(), i32> {
-        nt::control(&self.handle, abi::START, &[], &mut [])
+        nt::tell(&self.handle, abi::START, &[])
     }
 
     fn stop(&self) -> Result<(), i32> {
-        nt::control(&self.handle, abi::STOP, &[], &mut [])
+        nt::tell(&self.handle, abi::STOP, &[])
     }
 
     fn reset(&self) -> Result<(), i32> {
-        nt::control(&self.handle, abi::RESET, &[], &mut [])
+        nt::tell(&self.handle, abi::RESET, &[])
     }
 
     fn set_volume(&self, channels: &[f32; MAX_CHANNELS]) -> Result<(), i32> {
-        nt::control(&self.handle, abi::VOLUME, channels.as_bytes(), &mut [])
+        nt::tell(&self.handle, abi::VOLUME, channels.as_bytes())
     }
 
     fn info(&self) -> Result<StreamInfo, i32> {
@@ -80,32 +80,36 @@ impl ControlSide for Control {
     fn levels(&self, sessions: &mut [Session]) -> Result<Levels, i32> {
         const RECORD: usize = size_of::<Session>();
         let mut answer = alloc::vec![0; size_of::<Levels>() + RECORD * sessions.len()];
-        nt::control(&self.0, abi::LEVELS, &[], &mut answer)?;
-        let (head, records) = answer.split_at(size_of::<Levels>());
+        let given = nt::control(&self.0, abi::LEVELS, &[], &mut answer)?;
+        let (head, records) = answer[..given].split_at_checked(size_of::<Levels>()).ok_or(status::INVALID_PARAMETER)?;
         let levels = Levels::from_bytes(head).ok_or(status::INVALID_PARAMETER)?; // as long as it is
-        for (to, from) in sessions.iter_mut().zip(records.chunks_exact(RECORD)).take(levels.count as usize) {
+        for (to, from) in sessions.iter_mut().zip(records.chunks_exact(RECORD)) {
             *to = Session::from_bytes(from).unwrap_or(*to);
         }
         Ok(levels)
     }
 
     fn set_master(&self, level: Level) -> Result<(), i32> {
-        nt::control(&self.0, abi::SET_MASTER, level.as_bytes(), &mut [])
+        nt::tell(&self.0, abi::SET_MASTER, level.as_bytes())
     }
 
     fn set_session(&self, id: [u8; 16], process: u32, level: Level) -> Result<(), i32> {
-        nt::control(&self.0, abi::SET_SESSION, SessionLevel { id, process, reserved: 0, level }.as_bytes(), &mut [])
+        nt::tell(&self.0, abi::SET_SESSION, SessionLevel { id, process, reserved: 0, level }.as_bytes())
     }
 
     fn name_session(&self, id: [u8; 16], name: &[u16; 64]) -> Result<(), i32> {
-        nt::control(&self.0, abi::NAME_SESSION, SessionName { id, name: *name }.as_bytes(), &mut [])
+        nt::tell(&self.0, abi::NAME_SESSION, SessionName { id, name: *name }.as_bytes())
     }
 
     fn set_output(&self, id: u32) -> Result<(), i32> {
-        nt::control(&self.0, abi::SET_OUTPUT, id.as_bytes(), &mut [])
+        nt::tell(&self.0, abi::SET_OUTPUT, id.as_bytes())
     }
 
     fn wait(&self, serial: u32, timeout_ms: u32) -> Result<u32, i32> {
         nt::ask(&self.0, abi::WAIT_CHANGE, WaitChange { serial, timeout: timeout_ms }.as_bytes())
+    }
+
+    fn cancel(&self) {
+        let _ = nt::tell(&self.0, abi::CANCEL, &[]);
     }
 }

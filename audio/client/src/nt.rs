@@ -1,5 +1,7 @@
-//! What the library uses from ntdll and kernel32, with owners for what must
-//! be closed.
+//! What the library uses of the system, with owners for what must be closed.
+//! It is all `ntdll`'s: `kernel32` itself links this library (for Beep) and
+//! could not call an import of a name it exports. `audiodg.exe` uses it too,
+//! for the mixer's own devices.
 
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -15,22 +17,15 @@ unsafe extern "system" {
     fn NtUnmapViewOfSection(process: usize, base: *mut u8) -> i32;
     fn NtDuplicateObject(from: usize, h: usize, to: usize, out: *mut usize, access: u32, attributes: u32, options: u32) -> i32;
     fn NtClose(h: usize) -> i32;
+    fn NtCreateThreadEx(out: *mut usize, access: u32, oa: usize, process: usize, start: unsafe extern "system" fn(*mut c_void) -> u32, param: *mut c_void, flags: u32, zero_bits: usize, commit: usize, reserve: usize, attributes: usize) -> i32;
+    fn NtCreateEvent(out: *mut usize, access: u32, oa: usize, kind: u32, set: u8) -> i32;
+    fn NtSetEvent(h: usize, before: *mut i32) -> i32;
+    fn NtCreateMutant(out: *mut usize, access: u32, oa: usize, owned: u8) -> i32;
+    fn NtReleaseMutant(h: usize, before: *mut i32) -> i32;
+    fn NtWaitForSingleObject(h: usize, alertable: u8, timeout: *const i64) -> i32;
+    fn NtQueryPerformanceCounter(count: *mut u64, frequency: *mut u64) -> i32;
     fn RtlWaitOnAddress(at: *const c_void, compare: *const c_void, size: usize, timeout: *const i64) -> i32;
     fn RtlWakeAddressAll(at: *const c_void);
-}
-
-#[link(name = "kernel32", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn CreateThread(sa: usize, stack: usize, start: unsafe extern "system" fn(*mut c_void) -> u32, param: *mut c_void, flags: u32, id: *mut u32) -> usize;
-    fn CreateEventW(sa: usize, manual: i32, set: i32, name: *const u16) -> usize;
-    fn CreateMutexW(sa: usize, owned: i32, name: *const u16) -> usize;
-    fn ReleaseMutex(h: usize) -> i32;
-    fn SetEvent(h: usize) -> i32;
-    fn WaitForSingleObject(h: usize, ms: u32) -> u32;
-    fn QueryPerformanceCounter(out: *mut u64) -> i32;
-    fn QueryPerformanceFrequency(out: *mut u64) -> i32;
-    fn GetCurrentProcessId() -> u32;
-    fn GetModuleFileNameW(module: usize, out: *mut u16, len: u32) -> u32;
 }
 
 /// The NTSTATUS values the library knows by name.
@@ -44,6 +39,7 @@ pub mod status {
     pub const OBJECT_NAME_NOT_FOUND: i32 = error(0x34);
     pub const OBJECT_PATH_NOT_FOUND: i32 = error(0x3A);
     pub const INSUFFICIENT_RESOURCES: i32 = error(0x9A);
+    pub const CANCELLED: i32 = error(0x120);
     pub const INVALID_DEVICE_STATE: i32 = error(0x184);
     pub const NOT_FOUND: i32 = error(0x225);
 
@@ -82,23 +78,19 @@ struct UnicodeString {
 pub struct Handle(usize);
 
 impl Handle {
-    /// What a kernel32 call gave: 0 when it failed.
-    fn from_win32(h: usize) -> Result<Handle, i32> {
-        if h == 0 { Err(status::INSUFFICIENT_RESOURCES) } else { Ok(Handle(h)) }
-    }
-
     /// Our own handle to the event `h`, which outlives the caller's.
     pub fn to_event(h: usize) -> Result<Handle, i32> {
-        let mut own = 0;
-        // SAFETY: a plain call; EVENT_MODIFY_STATE.
-        check(unsafe { NtDuplicateObject(THIS_PROCESS, h, THIS_PROCESS, &mut own, 2, 0, 0) })?;
-        Ok(Handle(own))
+        const EVENT_MODIFY_STATE: u32 = 2;
+        // SAFETY: a plain call.
+        made(|own| unsafe { NtDuplicateObject(THIS_PROCESS, h, THIS_PROCESS, own, EVENT_MODIFY_STATE, 0, 0) })
     }
 
     /// A new event that one wait resets.
     pub fn new_event() -> Result<Handle, i32> {
+        const EVENT_ALL_ACCESS: u32 = 0x1F_0003;
+        const SYNCHRONIZATION_EVENT: u32 = 1;
         // SAFETY: a plain call.
-        Handle::from_win32(unsafe { CreateEventW(0, 0, 0, core::ptr::null()) })
+        made(|own| unsafe { NtCreateEvent(own, EVENT_ALL_ACCESS, 0, SYNCHRONIZATION_EVENT, 0) })
     }
 
     /// Starts a thread.
@@ -106,8 +98,9 @@ impl Handle {
     /// # Safety
     /// `start` may be called with `param` on another thread.
     pub unsafe fn thread(start: unsafe extern "system" fn(*mut c_void) -> u32, param: *mut c_void) -> Result<Handle, i32> {
+        const THREAD_ALL_ACCESS: u32 = 0x1F_FFFF;
         // SAFETY: the caller's word.
-        Handle::from_win32(unsafe { CreateThread(0, 0, start, param, 0, core::ptr::null_mut()) })
+        made(|own| unsafe { NtCreateThreadEx(own, THREAD_ALL_ACCESS, 0, THIS_PROCESS, start, param, 0, 0, 0, 0, 0) })
     }
 
     #[cfg(test)]
@@ -117,14 +110,23 @@ impl Handle {
 
     pub fn set(&self) {
         // SAFETY: a plain call on our event.
-        unsafe { SetEvent(self.0) };
+        unsafe { NtSetEvent(self.0, core::ptr::null_mut()) };
     }
 
     /// Waits until the object is signalled, at most `ms`.
     pub fn wait(&self, ms: u32) {
-        // SAFETY: a plain call on our handle.
-        unsafe { WaitForSingleObject(self.0, ms) };
+        let relative = -(i64::from(ms) * 10_000);
+        let limit = if ms == INFINITE { core::ptr::null() } else { &raw const relative };
+        // SAFETY: our handle, and a time alive during the call.
+        unsafe { NtWaitForSingleObject(self.0, 0, limit) };
     }
+}
+
+/// The handle that `make` stores.
+fn made(make: impl FnOnce(*mut usize) -> i32) -> Result<Handle, i32> {
+    let mut h = 0;
+    check(make(&mut h))?;
+    Ok(Handle(h))
 }
 
 impl Drop for Handle {
@@ -144,19 +146,24 @@ pub fn open(device: &str) -> Result<Handle, i32> {
     let name = UnicodeString { length: bytes, maximum: bytes, buffer: path.as_ptr() };
     // OBJ_CASE_INSENSITIVE, not inherited.
     let oa = ObjectAttributes { length: size_of::<ObjectAttributes>() as u32, root: 0, name: &name, attributes: 0x40, security: 0, qos: 0 };
-    let (mut h, mut iosb) = (0, [0; 2]);
+    let mut iosb = [0; 2];
     // GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, shared, FILE_OPEN.
     // SAFETY: our structures, alive during the call.
-    check(unsafe { NtCreateFile(&mut h, 0xC010_0000, &oa, &mut iosb, 0, 0, 3, 1, 0, core::ptr::null(), 0) })?;
-    Ok(Handle(h))
+    made(|own| unsafe { NtCreateFile(own, 0xC010_0000, &oa, &mut iosb, 0, 0, 3, 1, 0, core::ptr::null(), 0) })
 }
 
 /// A control code of the audio devices, which always completes in the call;
-/// the lengths are exactly the structures'.
-pub fn control(h: &Handle, code: u32, inp: &[u8], out: &mut [u8]) -> Result<(), i32> {
+/// the lengths are exactly the structures'. How much of `out` it filled.
+pub fn control(h: &Handle, code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize, i32> {
     let mut iosb = [0; 2];
     // SAFETY: our buffers, with their lengths.
-    check(unsafe { NtDeviceIoControlFile(h.0, 0, 0, 0, &mut iosb, code, inp.as_ptr(), inp.len() as u32, out.as_mut_ptr(), out.len() as u32) })
+    check(unsafe { NtDeviceIoControlFile(h.0, 0, 0, 0, &mut iosb, code, inp.as_ptr(), inp.len() as u32, out.as_mut_ptr(), out.len() as u32) })?;
+    Ok((iosb[1] as usize).min(out.len()))
+}
+
+/// A control code without an answer.
+pub fn tell(h: &Handle, code: u32, inp: &[u8]) -> Result<(), i32> {
+    control(h, code, inp, &mut []).map(|_| ())
 }
 
 /// A control code answered with one structure.
@@ -166,10 +173,12 @@ pub fn ask<O: Plain>(h: &Handle, code: u32, inp: &[u8]) -> Result<O, i32> {
     Ok(out)
 }
 
-/// A view of a whole section, unmapped when dropped.
+/// A view of a whole section, unmapped when dropped; then the section's
+/// handle is closed.
 pub struct Mapped {
     pub base: *mut u8,
     pub bytes: usize,
+    _section: Handle,
 }
 
 // SAFETY: an address and a length; the memory is any thread's.
@@ -178,18 +187,15 @@ unsafe impl Send for Mapped {}
 unsafe impl Sync for Mapped {}
 
 impl Mapped {
-    /// Maps the section whose handle a device gave, and closes the handle.
+    /// Maps the section whose handle a device gave, which is ours from now
+    /// on, whether or not this succeeds.
     pub fn new(section: u64) -> Result<Mapped, i32> {
         let section = Handle(section as usize);
-        let mut m = Mapped { base: core::ptr::null_mut(), bytes: 0 };
+        let (mut base, mut bytes) = (core::ptr::null_mut(), 0);
         // SAFETY: a new view at an address the kernel chooses; ViewUnmap,
         // PAGE_READWRITE.
-        let s = unsafe { NtMapViewOfSection(section.0, THIS_PROCESS, &mut m.base, 0, 0, core::ptr::null(), &mut m.bytes, 2, 0, 4) };
-        if s < 0 {
-            core::mem::forget(m); // nothing to unmap
-            return Err(s);
-        }
-        Ok(m)
+        check(unsafe { NtMapViewOfSection(section.0, THIS_PROCESS, &mut base, 0, 0, core::ptr::null(), &mut bytes, 2, 0, 4) })?;
+        Ok(Mapped { base, bytes, _section: section })
     }
 }
 
@@ -200,19 +206,16 @@ impl Drop for Mapped {
     }
 }
 
-// ------------------------------------------------------- the stand-in ----
-
 /// QueryPerformanceCounter in units of 100 ns.
 pub fn now() -> u64 {
     let (mut count, mut frequency) = (0, 0);
-    // SAFETY: plain calls; neither fails since Windows XP.
-    unsafe {
-        QueryPerformanceCounter(&mut count);
-        QueryPerformanceFrequency(&mut frequency);
-    }
+    // SAFETY: a plain call with our two variables.
+    unsafe { NtQueryPerformanceCounter(&mut count, &mut frequency) };
     let f = frequency.max(1);
     count / f * 10_000_000 + count % f * 10_000_000 / f
 }
+
+// ------------------------------------------------------- the stand-in ----
 
 /// A value behind a kernel mutex. Unlike a lock in memory, one whose owner
 /// was killed (ExitProcess ends the other threads before the DLLs' last
@@ -227,8 +230,9 @@ unsafe impl<T: Send> Sync for Locked<T> {}
 
 impl<T> Locked<T> {
     pub fn new(value: T) -> Result<Locked<T>, i32> {
+        const MUTANT_ALL_ACCESS: u32 = 0x1F_0001;
         // SAFETY: a plain call.
-        let mutex = Handle::from_win32(unsafe { CreateMutexW(0, 0, core::ptr::null()) })?;
+        let mutex = made(|own| unsafe { NtCreateMutant(own, MUTANT_ALL_ACCESS, 0, 0) })?;
         Ok(Locked { mutex, value: UnsafeCell::new(value) })
     }
 
@@ -239,7 +243,7 @@ impl<T> Locked<T> {
         // SAFETY: the mutex is ours, and `f` does not nest.
         let r = f(unsafe { &mut *self.value.get() });
         // SAFETY: ours since the wait.
-        unsafe { ReleaseMutex(self.mutex.0) };
+        unsafe { NtReleaseMutant(self.mutex.0, core::ptr::null_mut()) };
         r
     }
 }
@@ -258,17 +262,34 @@ pub fn wake_all(at: &AtomicU32) {
     unsafe { RtlWakeAddressAll(at.as_ptr().cast()) };
 }
 
+/// What the system keeps at `gs:[AT]` for this thread.
+fn own<const AT: usize>() -> usize {
+    let x;
+    // SAFETY: a field of the thread's own block, which is always there.
+    unsafe { core::arch::asm!("mov {}, gs:[{}]", out(reg) x, const AT, options(nostack, readonly, preserves_flags)) };
+    x
+}
+
 pub fn process_id() -> u32 {
-    // SAFETY: a plain call.
-    unsafe { GetCurrentProcessId() }
+    /// TEB.ClientId.UniqueProcess.
+    const PROCESS: usize = 0x40;
+    own::<PROCESS>() as u32
 }
 
 /// The program's file name without its folder, zero-terminated.
 pub fn program() -> [u16; 64] {
-    let mut path = [0; 512];
-    // SAFETY: our buffer and its length.
-    let n = unsafe { GetModuleFileNameW(0, path.as_mut_ptr(), path.len() as u32) } as usize;
-    let path = &path[..n.min(path.len())];
+    /// TEB.ProcessEnvironmentBlock, PEB.ProcessParameters and in them
+    /// ImagePathName.
+    const PEB: usize = 0x60;
+    const PARAMETERS: usize = 0x20;
+    const IMAGE: usize = 0x60;
+    // SAFETY: the system fills these before the program runs, and nobody
+    // changes them; the string is as long as it says.
+    let path = unsafe {
+        let parameters = ((own::<PEB>() + PARAMETERS) as *const usize).read();
+        let image = &*((parameters + IMAGE) as *const UnicodeString);
+        if image.buffer.is_null() { &[] } else { core::slice::from_raw_parts(image.buffer, usize::from(image.length) / 2) }
+    };
     let start = path.iter().rposition(|c| *c == u16::from(b'\\')).map_or(0, |k| k + 1);
     let mut name = [0; 64];
     for (to, from) in name[..63].iter_mut().zip(&path[start..]) {

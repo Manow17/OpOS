@@ -38,10 +38,13 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// Fills all the room there is; how many frames that was.
-fn fill(s: &mut Stream, frame: usize) -> u32 {
+fn fill(s: &Stream, frame: usize) -> u32 {
     let (a, b) = s.space(u32::MAX);
-    a.fill(0);
-    b.fill(0);
+    // SAFETY: the stream's room, and only one thread of a test fills.
+    unsafe {
+        (*a).fill(0);
+        (*b).fill(0);
+    }
     let n = ((a.len() + b.len()) / frame) as u32;
     s.commit(n);
     n
@@ -77,7 +80,7 @@ fn formats_are_checked() {
 #[test]
 fn space_wraps_and_commit_is_bounded() {
     let _g = alone();
-    let mut s = Stream::open(&format(1000)).unwrap();
+    let s = Stream::open(&format(1000)).unwrap();
     assert_eq!(s.space(300).0.len(), 1200);
     assert_eq!(s.padding(), 0, "nothing is there before commit");
     s.commit(300);
@@ -106,28 +109,30 @@ fn space_wraps_and_commit_is_bounded() {
 fn takes_frames_at_the_clocks_pace() {
     let _g = alone();
     for rate in [48_000, 11_025] {
-        let mut s = Stream::open(&StreamFormat { rate, ..format(rate) }).unwrap();
-        fill(&mut s, 4);
+        let s = Stream::open(&StreamFormat { rate, ..format(rate) }).unwrap();
+        fill(&s, 4);
         let from = nt::now();
         s.start().unwrap();
         sleep(300);
         s.stop().unwrap();
-        let most = (nt::now() - from) * u64::from(rate) / 10_000_000;
-        let p = s.position();
-        assert!(p.frames <= most && p.frames > most / 3, "{} of {most} frames", p.frames);
-        assert_eq!(u64::from(rate - s.padding()), p.frames);
-        // Exactly the periods that were over at the position's time.
+        let now = nt::now();
+        let most = (now - from) * u64::from(rate) / 10_000_000;
         let i = s.info().unwrap();
-        assert_eq!((i.state, i.starved, i.time), (STOPPED, 0, p.time));
-        assert!(p.time > from && p.time <= nt::now());
+        assert!(i.played <= most && i.played > most / 3, "{} of {most} frames", i.played);
+        assert_eq!((i.state, i.starved, i.played), (STOPPED, 0, u64::from(rate - s.padding())));
+        // The last of them is heard two periods after it was taken.
+        assert!(i.time > from + 2 * 100_000 && i.time <= now + 2 * 100_000);
+        assert!(s.position().frames <= i.played);
+        until("all of it is heard", || s.position().frames == i.played);
+        assert!(nt::now() >= i.time);
     }
 }
 
 #[test]
 fn an_empty_ring_starves_and_sets_its_event() {
     let _g = alone();
-    let mut s = Stream::open(&format(100)).unwrap();
-    fill(&mut s, 4);
+    let s = Stream::open(&format(100)).unwrap();
+    fill(&s, 4);
     let event = Handle::new_event().unwrap();
     s.set_event(event.raw()).unwrap();
     s.start().unwrap();
@@ -146,22 +151,22 @@ fn an_empty_ring_starves_and_sets_its_event() {
 #[test]
 fn stop_and_reset() {
     let _g = alone();
-    let mut s = Stream::open(&format(48_000)).unwrap();
-    fill(&mut s, 4);
+    let s = Stream::open(&format(48_000)).unwrap();
+    fill(&s, 4);
     s.start().unwrap();
     s.start().unwrap();
     assert_eq!(s.reset(), Err(status::INVALID_DEVICE_STATE));
     until("something is played", || s.position().frames > 0);
     s.stop().unwrap();
     s.stop().unwrap();
-    let (padding, position) = (s.padding(), s.position());
+    let (padding, played) = (s.padding(), s.info().unwrap().played);
     sleep(40);
-    assert_eq!((s.padding(), s.position()), (padding, position), "a stopped stream stands still");
+    assert_eq!((s.padding(), s.position().frames), (padding, played), "what was taken is heard, and no more");
     s.reset().unwrap();
     assert_eq!((s.padding(), s.position().frames), (0, 0));
     assert_eq!(s.space(u32::MAX).0.len(), 48_000 * 4, "in one part again");
     // And it plays on.
-    fill(&mut s, 4);
+    fill(&s, 4);
     s.start().unwrap();
     until("it plays again", || s.position().frames > 0);
 }
@@ -169,7 +174,7 @@ fn stop_and_reset() {
 #[test]
 fn loopback_gives_silence() {
     let _g = alone();
-    let mut s = Stream::open(&loopback(1000)).unwrap();
+    let s = Stream::open(&loopback(1000)).unwrap();
     assert!(s.space(10).0.is_empty(), "nothing to fill");
     s.commit(10);
     assert_eq!(s.padding(), 0);
@@ -177,50 +182,43 @@ fn loopback_gives_silence() {
     until("the ring fills up", || s.padding() == 1000);
     let (a, b) = s.ready();
     assert_eq!(a.len() + b.len(), 8000);
-    assert!(a.iter().chain(b).all(|x| *x == 0));
+    // SAFETY: filled, and nothing else reads this stream.
+    assert!(unsafe { (*a).iter().chain(&*b) }.all(|x| *x == 0));
     s.consume(900);
     until("and fills up again", || s.padding() == 1000);
     let (a, b) = s.ready();
     assert_eq!((a.len(), b.len()), (100 * 8, 900 * 8));
+    // What found no room is lost, but counts as played.
+    let i = s.info().unwrap();
+    assert!(i.starved > 0 && i.played == 1900 + i.starved, "{} played, {} lost", i.played, i.starved);
 }
 
 #[test]
 fn two_threads_one_stream() {
     let _g = alone();
-    /// As a DLL shares a stream between the thread that fills it and the
-    /// others.
-    struct Two(core::cell::UnsafeCell<Stream>);
-    // SAFETY: one thread fills, the other asks (`Stream`'s own rule).
-    unsafe impl Sync for Two {}
-    let two = Two(Stream::open(&format(960)).unwrap().into());
-    let two = &two;
-    let mut filled = 0;
+    let s = Stream::open(&format(960)).unwrap();
     std::thread::scope(|t| {
-        // SAFETY: only `&self` calls on this thread.
-        let asks = unsafe { &*two.0.get() };
-        asks.start().unwrap();
+        s.start().unwrap();
         let filler = t.spawn(|| {
-            // SAFETY: the only thread that fills.
-            let s = unsafe { &mut *two.0.get() };
             let (mut n, start) = (0, Instant::now());
             while start.elapsed() < Duration::from_millis(200) {
-                n += u64::from(fill(s, 4));
+                n += u64::from(fill(&s, 4));
                 std::thread::yield_now();
             }
             n
         });
-        let mut last = asks.position();
+        let mut last = s.position();
         while !filler.is_finished() {
-            let p = asks.position();
+            let p = s.position();
             assert!(p.frames >= last.frames && p.time >= last.time, "a position never goes back");
-            assert!(asks.padding() <= 960);
+            assert!(s.padding() <= 960);
             last = p;
         }
-        asks.stop().unwrap();
-        filled = filler.join().unwrap();
-        assert_eq!(filled, asks.position().frames + u64::from(asks.padding()), "every frame is taken once");
+        s.stop().unwrap();
+        let filled = filler.join().unwrap();
+        assert!(filled > 960);
+        assert_eq!(filled, s.info().unwrap().played + u64::from(s.padding()), "every frame is taken once");
     });
-    assert!(filled > 960);
 }
 
 #[test]
@@ -230,8 +228,19 @@ fn volumes_are_cleaned_and_checked() {
     assert_eq!(s.set_volume(&[f32::NAN, 7.0]), Ok(()));
     assert_eq!(s.set_volume(&[]), Ok(()));
     assert_eq!(s.set_volume(&[1.0; 9]), Err(status::INVALID_PARAMETER));
-    let factors: Vec<f32> = [f32::NAN, -1.0, 0.25, 2.0, f32::INFINITY].map(factor).to_vec();
-    assert_eq!(factors, [0.0, 0.0, 0.25, 1.0, 1.0]);
+    let units: Vec<f32> = [f32::NAN, -1.0, 0.25, 2.0, f32::INFINITY].map(unit).to_vec();
+    assert_eq!(units, [0.0, 0.0, 0.25, 1.0, 1.0]);
+}
+
+#[test]
+fn a_slider_and_its_factor() {
+    assert_eq!([0.0, 0.5, 1.0, 7.0, f32::NAN].map(factor), [0.0, 0.25, 1.0, 1.0, 0.0]);
+    assert_eq!([0.0, 0.25, 1.0, 7.0, f32::NAN].map(slider), [0.0, 0.5, 1.0, 1.0, 0.0]);
+    // Every place a person can choose comes back as it was.
+    for percent in 0..=100 {
+        let place = percent as f32 / 100.0;
+        assert_eq!((slider(factor(place)) * 100.0).round() as i32, percent);
+    }
 }
 
 #[test]
@@ -295,6 +304,24 @@ fn waits_for_a_change() {
 }
 
 #[test]
+fn cancel_ends_every_wait() {
+    let _g = alone();
+    let (c, other) = (Control::open().unwrap(), Control::open().unwrap());
+    let serial = c.levels(&mut []).unwrap().serial;
+    std::thread::scope(|t| {
+        let waiting = [t.spawn(|| c.wait(serial, u32::MAX)), t.spawn(|| c.wait(serial, u32::MAX))];
+        sleep(20);
+        c.cancel();
+        for w in waiting {
+            assert_eq!(w.join().unwrap(), Err(status::CANCELLED));
+        }
+    });
+    assert_eq!(c.wait(0, 0), Err(status::CANCELLED), "later ones too");
+    let serial = other.levels(&mut []).unwrap().serial;
+    assert_eq!(other.wait(serial, 0), Ok(serial), "but nobody else's");
+}
+
+#[test]
 fn dropping_leaves_no_handles() {
     #[link(name = "kernel32", kind = "raw-dylib")]
     unsafe extern "system" {
@@ -308,10 +335,10 @@ fn dropping_leaves_no_handles() {
         n
     };
     let once = || {
-        let mut s = Stream::open(&format(480)).unwrap();
+        let s = Stream::open(&format(480)).unwrap();
         let event = Handle::new_event().unwrap();
         s.set_event(event.raw()).unwrap();
-        fill(&mut s, 4);
+        fill(&s, 4);
         s.start().unwrap();
     };
     once(); // whatever the first one makes for good
@@ -321,4 +348,47 @@ fn dropping_leaves_no_handles() {
     }
     // Other tests' threads come and go meanwhile.
     assert!(count() < before + 40, "{before} handles, then {}", count());
+}
+
+#[test]
+fn a_position_is_what_was_mixed_less_what_is_to_come() {
+    let i = StreamInfo { played: 4_800, time: 1_000_000, starved: 0, state: RUNNING, reserved: 0 };
+    let at = |now| heard(&i, 48_000, now);
+    assert_eq!([at(1_000_000), at(950_000), at(800_000)], [4_800, 4_560, 3_840]);
+    assert_eq!([at(999_999), at(u64::MAX)], [4_799, 4_800], "never beyond it");
+    assert_eq!([heard(&i, 200_000, 0), heard(&StreamInfo { time: u64::MAX, ..i }, 200_000, 0)], [0, 0], "nor below 0");
+}
+
+/// A sound shorter than a period, at a rate of its own: the ring is drained,
+/// and the position comes to its end though the stream runs on.
+#[test]
+fn a_position_moves_smoothly_to_the_end() {
+    let _g = alone();
+    for (rate, frames) in [(48_000, 4_800), (11_025, 37)] {
+        let s = Stream::open(&StreamFormat { rate, ..format(frames) }).unwrap();
+        fill(&s, 4);
+        s.start().unwrap();
+        let (start, mut last, mut places) = (Instant::now(), s.position(), 0);
+        while last.frames < u64::from(frames) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{} of {frames} frames", last.frames);
+            let p = s.position();
+            assert!(p.frames >= last.frames && p.time >= last.time);
+            places += u32::from(p.frames > last.frames);
+            last = p;
+        }
+        assert!(places > frames / 480 + 2, "only {places} places between 0 and {frames}");
+        let i = s.info().unwrap();
+        assert_eq!((i.played, i.state, s.padding()), (u64::from(frames), RUNNING, 0));
+        s.stop().unwrap();
+        s.reset().unwrap();
+        assert_eq!(s.position().frames, 0);
+    }
+}
+
+/// DLLs keep both in objects that any thread may use.
+#[test]
+fn both_are_any_threads() {
+    fn shared<T: Send + Sync>() {}
+    shared::<Stream>();
+    shared::<Control>();
 }

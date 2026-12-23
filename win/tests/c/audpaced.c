@@ -100,6 +100,7 @@ static void play(void)
     r = s_stop(s);
     done[STOPPED] = r == 0;
     sprintf(seen[STOPPED], "%08lx", (unsigned long)r);
+    Sleep(50); /* what was taken is heard to its end */
     s_position(s, &last, &last_time);
     padding = s_padding(s);
     done[KEPT_FILLED] = last + padding == written;
