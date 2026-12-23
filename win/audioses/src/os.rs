@@ -9,12 +9,15 @@ use core::ops::{Deref, DerefMut};
 unsafe extern "system" {
     fn AcquireSRWLockExclusive(lock: *mut usize);
     fn ReleaseSRWLockExclusive(lock: *mut usize);
+    fn SleepConditionVariableSRW(condition: *mut usize, lock: *mut usize, ms: u32, flags: u32) -> i32;
+    fn WakeAllConditionVariable(condition: *mut usize);
     fn SetEvent(h: usize) -> i32;
     fn CreateThread(sa: usize, stack: usize, start: unsafe extern "system" fn(*mut c_void) -> u32, param: *mut c_void, flags: u32, id: *mut u32) -> usize;
     fn CloseHandle(h: usize) -> i32;
     fn QueryPerformanceCounter(out: *mut u64) -> i32;
     fn QueryPerformanceFrequency(out: *mut u64) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
     fn DuplicateHandle(from: isize, h: usize, to: isize, out: *mut usize, access: u32, inherit: i32, options: u32) -> i32;
     fn Sleep(ms: u32);
     fn VirtualAlloc(at: usize, bytes: usize, kind: u32, protect: u32) -> *mut u8;
@@ -57,6 +60,16 @@ pub struct Guard<'a, T> {
     of: &'a Lock<T>,
 }
 
+impl<T> Guard<'_, T> {
+    /// Lets go of the lock until `condition` is woken, at most `ms`, and
+    /// takes it again; false when the time was up. It may wake for nothing.
+    pub fn wait(&mut self, condition: &Condition, ms: u32) -> bool {
+        // SAFETY: the lock is held, and is again when this returns; the
+        // exclusive borrow says that nobody has a reference to the value.
+        unsafe { SleepConditionVariableSRW(condition.0.get(), self.of.lock.get(), ms, 0) != 0 }
+    }
+}
+
 impl<T> Deref for Guard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
@@ -76,6 +89,23 @@ impl<T> Drop for Guard<'_, T> {
     fn drop(&mut self) {
         // SAFETY: held since `lock`.
         unsafe { ReleaseSRWLockExclusive(self.of.lock.get()) };
+    }
+}
+
+/// A condition variable, for [`Guard::wait`].
+pub struct Condition(UnsafeCell<usize>);
+
+// SAFETY: only the system's calls touch the word.
+unsafe impl Sync for Condition {}
+
+impl Condition {
+    pub const fn new() -> Condition {
+        Condition(UnsafeCell::new(0)) // CONDITION_VARIABLE_INIT
+    }
+
+    pub fn wake_all(&self) {
+        // SAFETY: a plain call on our variable.
+        unsafe { WakeAllConditionVariable(self.0.get()) };
     }
 }
 
@@ -172,4 +202,9 @@ pub fn now() -> u64 {
 pub fn process_id() -> u32 {
     // SAFETY: a plain call.
     unsafe { GetCurrentProcessId() }
+}
+
+pub fn thread_id() -> u32 {
+    // SAFETY: a plain call.
+    unsafe { GetCurrentThreadId() }
 }

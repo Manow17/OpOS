@@ -123,7 +123,12 @@ unsafe extern "system" fn unregister(this: *mut c_void, callback: *mut c_void) -
     }
     // SAFETY: a manager's face.
     let owner = unsafe { &raw const of::<Manager>(this).head } as usize;
-    if events::unlisten(owner, callback) { S_OK } else { E_NOTFOUND }
+    if !events::unlisten(owner, callback) {
+        return E_NOTFOUND;
+    }
+    // The program may let go of what its callback uses once this returns.
+    events::finish_call();
+    S_OK
 }
 
 /// Nobody is ever turned down, so there is nothing to be told.

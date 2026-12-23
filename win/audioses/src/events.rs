@@ -6,6 +6,11 @@
 //! callback registered twice is called twice; a null context arrives as a
 //! pointer to zeros; releasing the object a callback was registered with
 //! ends that; when a process ends its sessions become inactive, then expire.
+//! Taking back an IAudioSessionNotification waits for a call in progress, to
+//! whichever of them, except inside one; taking back an IAudioSessionEvents
+//! does not wait, not even for its own call (`wasunreg.c`). For
+//! IAudioEndpointVolumeCallback that is not measured, as it would take a
+//! change of the PC's volume; it does not wait here.
 //!
 //! What this process changes is put into the queue where it is changed. What
 //! others change is found by a thread that lives as long as somebody is
@@ -16,7 +21,7 @@
 //! is one caller at a time.
 
 use crate::object::Theirs;
-use crate::os;
+use crate::os::{self, Condition};
 use crate::session;
 use crate::state::{CHANNELS, Key, STATE, State, same};
 use alloc::boxed::Box;
@@ -27,6 +32,13 @@ use core::ffi::c_void;
 use opos_audioclient::Control;
 use opos_com::{Guid, S_OK, Unknown, release};
 use opos_winabi::audio::{Level, MAX_CHANNELS, Session};
+
+/// The longest `finish_call` waits, in ms. Only a process that ends needs a
+/// limit: its other threads are gone, one maybe in a callback.
+const PATIENCE: u32 = 2_000;
+
+/// Woken when a call of an IAudioSessionNotification has returned.
+static CALLED: Condition = Condition::new();
 
 pub const NO_CONTEXT: Guid = Guid { a: 0, b: 0, c: 0, d: [0; 8] };
 
@@ -82,11 +94,13 @@ pub struct Events {
     /// handle wait for each other, and a cancelled one stays so.
     watcher: Option<Arc<Control>>,
     delivering: bool,
+    /// The delivering thread, while it is in an IAudioSessionNotification.
+    calling: Option<u32>,
 }
 
 impl Events {
     pub const fn new() -> Events {
-        Events { listeners: Vec::new(), queue: VecDeque::new(), told: None, next: 0, watcher: None, delivering: false }
+        Events { listeners: Vec::new(), queue: VecDeque::new(), told: None, next: 0, watcher: None, delivering: false, calling: None }
     }
 
     /// Lets everybody registered for `source` be told.
@@ -208,8 +222,9 @@ fn start_watching(control: &Arc<Control>) -> bool {
     started
 }
 
-/// Removes the listeners `which` picks; how many there were. No call to one
-/// begins after this; one that runs keeps the callback alive.
+/// Removes the listeners `which` picks; how many there were. They are told
+/// nothing more, but for what the delivering thread has already taken from
+/// the queue: that keeps the callback alive until it has been called.
 fn remove(mut which: impl FnMut(&Listener) -> bool) -> usize {
     let mut st = STATE.lock();
     let mut gone = Vec::new();
@@ -241,6 +256,18 @@ pub fn unlisten(owner: usize, callback: *mut c_void) -> bool {
         left -= usize::from(this);
         this
     }) != 0
+}
+
+/// Waits until no IAudioSessionNotification is being called, unless it is
+/// this thread that is in the call.
+pub fn finish_call() {
+    let me = os::thread_id();
+    let mut st = STATE.lock();
+    while st.events.calling.is_some_and(|t| t != me) {
+        if !st.wait(&CALLED, PATIENCE) {
+            break;
+        }
+    }
 }
 
 /// Takes back every registration of `callback` with the object at `owner`,
@@ -288,12 +315,19 @@ unsafe extern "system" fn deliver(_: *mut c_void) -> u32 {
 }
 
 /// The next in the queue whose listener is still registered; None ends the
-/// thread.
+/// thread. The call before has returned, and let go of its callback.
 fn next() -> Option<(Arc<Theirs>, What)> {
     let mut st = STATE.lock();
+    if st.events.calling.take().is_some() {
+        CALLED.wake_all();
+    }
     while let Some((number, what)) = st.events.queue.pop_front() {
         if let Some(l) = st.events.listeners.iter().find(|l| l.number == number) {
-            return Some((l.callback.clone(), what));
+            let callback = l.callback.clone();
+            if l.source == Source::Sessions {
+                st.events.calling = Some(os::thread_id());
+            }
+            return Some((callback, what));
         }
     }
     st.events.delivering = false;
