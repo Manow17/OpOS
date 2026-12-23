@@ -78,7 +78,7 @@ use opos_storage::{Part, gpt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -823,13 +823,15 @@ fn run_on_windows(builds: &[&Build], common: &[(String, Vec<u8>)], host: &Path, 
     }
     let _desktop = if console && builds.iter().any(|b| b.desktop) { Some(par::desktop_lock()?) } else { None };
     let mut runner = Command::new(host.join("runtests.exe"));
-    runner.current_dir(host);
+    runner.current_dir(host).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     if !console {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::os::windows::process::CommandExt::creation_flags(&mut runner, CREATE_NO_WINDOW);
     }
-    let o = runner.output().map_err(|e| format!("running the runner on the host: {e}"))?;
+    let runner = runner.spawn().map_err(|e| format!("starting the runner on the host: {e}"))?;
+    crate::job::ends_with_us(&runner);
+    let o = runner.wait_with_output().map_err(|e| format!("running the runner on the host: {e}"))?;
     if !o.status.success() {
         return Err(format!("the runner failed on the host: {}", String::from_utf8_lossy(&o.stdout)));
     }

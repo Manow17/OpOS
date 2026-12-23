@@ -6,6 +6,7 @@ mod gui;
 mod image_check;
 mod initrd;
 mod iso;
+mod job;
 mod netpeer;
 mod netsvc;
 mod pads;

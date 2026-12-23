@@ -305,6 +305,7 @@ impl Session {
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let start = Instant::now();
         let mut child = cmd.spawn().map_err(|e| format!("starting QEMU: {e}"))?;
+        crate::job::ends_with_us(&child);
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::channel::<String>();

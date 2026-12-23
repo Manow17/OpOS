@@ -128,6 +128,7 @@ pub fn steps(names: &[&str], dir: &Path) -> Result<String, String> {
             .stderr(err)
             .spawn()
             .map_err(|e| format!("starting the step {name}: {e}"))?;
+        crate::job::ends_with_us(&child);
         let output = thread::spawn(move || {
             let mut all = Vec::new();
             let _ = reader.read_to_end(&mut all);
