@@ -92,6 +92,7 @@ const LEVELS: &[(&str, f64)] = &[
     ("92, unmuted", 0.8464),
     ("62, by the panel's slider", 0.3844),
     ("the program at 60", 0.230_64),
+    ("the program's end", 0.0),
     ("the program started again", 0.230_64),
 ];
 
@@ -191,6 +192,17 @@ mod tests {
     fn a_program_that_forgot_its_volume_is_found_out() {
         let mut played = PLAYED.to_vec();
         played.push((0.3844, 1.5));
+        assert!(volumes(&tone(&played), &log()).unwrap_err().contains("started again"));
+    }
+
+    /// A gap in the program's sound is not its second start: that one comes
+    /// after a silence.
+    #[test]
+    fn one_playing_is_not_two() {
+        let mut played = PLAYED.to_vec();
+        played.truncate(8);
+        // A gap too short to be held, and then the program ends for good.
+        played.extend([(0.0, 0.1), (0.230_64, 1.5), (0.0, 1.0), (0.3844, 1.5)]);
         assert!(volumes(&tone(&played), &log()).unwrap_err().contains("started again"));
     }
 
