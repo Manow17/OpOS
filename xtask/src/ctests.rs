@@ -963,6 +963,19 @@ fn why_not_compared(windows: &Outcome) -> Option<String> {
     String::from_utf8_lossy(&windows.stderr).lines().find_map(|l| l.strip_prefix(NOT_COMPARED)).map(|why| why.trim().to_string())
 }
 
+/// What a program wrote, of its output the last lines: such programs say
+/// there what went wrong.
+fn said(o: &Outcome) -> String {
+    let out = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut said = lines[lines.len().saturating_sub(10)..].join("; ");
+    let err = String::from_utf8_lossy(&o.stderr);
+    if !err.trim().is_empty() {
+        said = format!("{said} | {}", err.trim());
+    }
+    said
+}
+
 /// Windows's run that counts, and how OpOS's compares with it. `again` is
 /// Windows's second run, made because the first one differed: it counts if
 /// it can be compared. If it cannot, the difference stands.
@@ -1240,7 +1253,7 @@ pub fn run(q: &qemu::Qemu, iso: &Path, dir: &Path, runner: &Path, memory_mb: u32
         if opos_only.contains_key(b.program) {
             metrics.extend(take_metrics(&have.stdout).0.iter().map(|m| format!("{st} OpOS: {m}")));
             if have.exit != "exit=0x00000000" {
-                bad.push(format!("{st} (in OpOS only): {}: {}", have.exit, String::from_utf8_lossy(&have.stderr).trim()));
+                bad.push(format!("{st} (in OpOS only): {}: {}", have.exit, said(have)));
                 bad_machines.insert(machine);
             }
             continue;
