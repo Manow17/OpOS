@@ -1848,13 +1848,16 @@ Left, each rare or with a reason:
 - **Periods missed on an overloaded PC** while the mixing thread was held up
   count as OpOS's own. In 7 of 8 such standstills that were logged (7 to 33
   ms) that processor switched no thread and took no interrupt, so the host
-  had stopped it; a mixer that is too slow would look the same.
+  had stopped it; a mixer that is too slow would look the same. Of 50 passes
+  with such misses and no interrupt counted as late, in eight desktop runs,
+  26 had one 0.7 to 5 ms late and a mixer done 5.5 to 9.8 ms after it:
+  together more than a period, neither alone.
 - **A gap at a stream's very start**, seen once in `mixer/harm` and not
   explained: the third period (frame 960) was not mixed in time, 480 frames of
   silence were heard and the stream went on where it was. The mixer counted
   it as its own and no interrupt as late. One that is up to half a period
-  late is not counted, which may be the reason; it was not looked into
-  further.
+  late is not counted, but that explains misses on an overloaded PC (above),
+  not one at a stream's start on a PC that is not.
 - **A joystick capture** that ends as another begins has no test that shows
   the race; read and fixed.
 - **OpOS's own DLLs stay loaded** once a program has loaded them, whatever it
