@@ -8,6 +8,7 @@ mod initrd;
 mod iso;
 mod netpeer;
 mod netsvc;
+mod pads;
 mod par;
 mod png;
 mod qemu;
@@ -41,6 +42,8 @@ commands:
                    (hex; default the clock); failing inputs go to build/fuzz
   sound            only the sound step in QEMU: what OpOS plays, recorded to WAV
                    files and checked (OPOS_SOUND_ONLY narrows it)
+  pads             only the pads step in QEMU: game controllers the harness or
+                   a program plays (OPOS_PADS_ONLY narrows it)
   installtest      only the install, power cut and recovery step in QEMU
                    (with Settings' static address kept across a reboot)
   guitest          only the desktop's screenshot and frame-time tests in QEMU,
@@ -75,6 +78,7 @@ environment:
   OPOS_CTEST_ONLY=a,b                         ctest: only the C programs named
   OPOS_SOUND_ONLY=a,b/c                       sound/test: only these files (or file/scenario) of xtask/src/sound
   OPOS_SOUND_MACHINES=N                       sound/test: machines recorded at once (default 3)
+  OPOS_PADS_ONLY, OPOS_PADS_MACHINES          pads/test: the same for xtask/src/pads
   OPOS_CTEST_FRESH=1                          ctest/test: run every C program on Windows again
                                               (Windows's outcomes are kept in build/shared)
   OPOS_CTEST_MACHINES=N                       ctest/test: deal the C programs out to N machines (default 4)";
@@ -99,7 +103,8 @@ fn main() -> ExitCode {
         "ktest" => ktest(),
         "nettest" => nettest(),
         "guitest" => guitest(),
-        "sound" => sound(),
+        "sound" => scenarios("sound"),
+        "pads" => scenarios("pads"),
         "installtest" => installtest(),
         "fuzz" => fuzz(rest),
         "run" => run(rest),
@@ -375,7 +380,7 @@ fn host_tests() -> Result<String, String> {
 
 /// The steps in QEMU that run at the same time: together they take as long
 /// as the longest.
-const SIDE_BY_SIDE: &[&str] = &["kernel", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install"];
+const SIDE_BY_SIDE: &[&str] = &["kernel", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install", "pads"];
 /// The steps that then run alone, in this order: the shell's measures how
 /// idle the machine is, a busy PC leaves gaps in the sound step's
 /// recordings, and the Windows programs' fills the PC by itself.
@@ -450,7 +455,9 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
             install_and_crash(&q, &iso, &dir, &mut report)?;
         }
         // What OpOS plays, recorded by QEMU's sound card.
-        "sound" => report = sound::step(&q, &iso, &dir, one_by_one)?,
+        "sound" => report = sound::step(&sound::SOUND, &q, &iso, &dir, one_by_one)?,
+        // Game controllers the harness or a program plays.
+        "pads" => report = sound::step(&pads::PADS, &q, &iso, &dir, one_by_one)?,
         "shell" => {
             boot_time(&q, &iso, &dir, &mut report)?;
             shell(&q, &iso, &dir, &mut report)?;
@@ -572,7 +579,7 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         cpus: TEST_CPUS,
         headless: true,
         scratch_disks: true,
-        cmdline: Some(format!("opos.test opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{}", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
+        cmdline: Some(format!("opos.test opos.fakes opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{}", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))))),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
@@ -813,11 +820,11 @@ fn installtest() -> Result<(), String> {
     Ok(())
 }
 
-/// Without the lock of a full run: a scenario that a busy host spoils is
-/// played again.
-fn sound() -> Result<(), String> {
+/// The step `name`, `sound` or `pads`, alone. Without the lock of a full
+/// run: a scenario that a busy host spoils is played again.
+fn scenarios(name: &str) -> Result<(), String> {
     make_iso()?;
-    print!("{}", run_step("sound", false)?);
+    print!("{}", run_step(name, false)?);
     Ok(())
 }
 

@@ -108,6 +108,9 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_023D => 1232,                 // STATUS_HOST_UNREACHABLE
         0xC000_023E => 1233,                 // STATUS_PROTOCOL_UNREACHABLE
         0xC000_023F => 1234,                 // STATUS_PORT_UNREACHABLE
+        // The audio devices' and the controllers' (Phase 7).
+        0xC000_009D => 1167,                 // STATUS_DEVICE_NOT_CONNECTED
+        0xC000_0184 => 22,                   // STATUS_INVALID_DEVICE_STATE -> ERROR_BAD_COMMAND
         0xC000_0108 => 2404,                 // STATUS_CONNECTION_IN_USE -> ERROR_DEVICE_IN_USE
         _ => 317,                            // ERROR_MR_MID_NOT_FOUND: no mapping
     }
@@ -134,7 +137,7 @@ mod tests {
             0xC000_001B, 0xC000_001F, 0xC000_0220, 0xC000_004E, 0xC000_0020, 0xC000_011E, 0xC000_0040, 0xC000_0019,
             0xC000_0006, 0xC000_0243, 0xC000_010A, 0x8000_0002, 0xC000_020D, 0xC000_013B, 0xC000_013C, 0xC000_0241,
             0xC000_0236, 0xC000_00A3, 0xC000_0140, 0xC000_0141, 0xC000_0206, 0xC000_0207, 0xC000_020A, 0xC000_023B,
-            0xC000_023C, 0xC000_023D, 0xC000_023E, 0xC000_023F, 0xC000_0108, 0xC000_0061,
+            0xC000_023C, 0xC000_023D, 0xC000_023E, 0xC000_023F, 0xC000_0108, 0xC000_0061, 0xC000_009D, 0xC000_0184,
         ];
         let mut wrong = Vec::new();
         for &s in statuses {

@@ -93,12 +93,10 @@ pub fn has_flag(flag: &str) -> bool {
     cmdline().split_whitespace().any(|w| w == flag)
 }
 
-/// Whether the test harness runs this machine: the kernel's own tests
-/// (`opos.test`), or programs' tests (`opos.testing`, which starts the shell
-/// as usual). Devices then take what only a test may do (controllers a
-/// program injects, a program as the audio mixer).
-pub fn testing() -> bool {
-    has_flag("opos.test") || has_flag("opos.testing")
+/// `opos.fakes`, which the test harness gives: devices then take what only a
+/// test may do (controllers a program injects, a program as the audio mixer).
+pub fn fakes() -> bool {
+    has_flag("opos.fakes")
 }
 
 /// The value of `key=value` on the command line.

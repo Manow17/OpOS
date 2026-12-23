@@ -1,6 +1,6 @@
 /* The controllers' device, \Device\Pads (win/abi/src/pads.rs), with a
    controller this program plays itself (INJECT): attached, listed, moved,
-   waited for, its report read, unplugged, and the errors on the way.
+   waited for, its report read, its waits cancelled, unplugged, and the errors on the way.
 
    Windows has no such device, and what a program prints here must be what
    it prints there. So the steps' texts are a list: on Windows all of them
@@ -26,6 +26,7 @@ typedef NTSTATUS_ (NTAPI *CONTROL)(HANDLE, HANDLE, void *, void *, IOSB *, ULONG
 #define RUMBLE CODE(4)
 #define WAIT CODE(5)
 #define INJECT CODE(6)
+#define CANCEL CODE(7)
 #define SLOTS 8
 #define ANY 0xFFFFFFFFu
 #define INJECTED 4
@@ -39,15 +40,15 @@ typedef struct {
 typedef struct { UINT serial, present; PAD pads[SLOTS]; } PADS;
 typedef struct {
     ULONGLONG time;
-    UINT packet;
+    UINT reports, instance, packet;
     WORD buttons;
     BYTE left_trigger, right_trigger;
     SHORT left_x, left_y, right_x, right_y;
 } PADSTATE;
 typedef struct { UINT slot, what; } REQUEST;
 typedef struct { UINT slot; WORD low, high; } MOTORS;
-typedef struct { UINT serial, slot, packet, timeout; } WAITPADS;
-typedef struct { UINT serial, packet; } NOW;
+typedef struct { UINT serial, slot, reports, timeout; } WAITPADS;
+typedef struct { UINT serial, reports; } NOW;
 typedef struct { UINT slot, what; PADSTATE state; } INJECTION;
 
 /* INJECT's `what`. */
@@ -56,6 +57,7 @@ enum { MOVE, ATTACH, DETACH };
 #define INVALID_PARAMETER_ ((LONG)0xC000000D)
 #define NOT_CONNECTED ((LONG)0xC000009D)
 #define LENGTH_MISMATCH ((LONG)0xC0000004)
+#define CANCELLED_ ((LONG)0xC0000120)
 
 static const char *const steps[] = {
     "the device opens",
@@ -63,14 +65,14 @@ static const char *const steps[] = {
     "a controller is attached",
     "it is in the list, in a slot that was empty",
     "the list's serial moved",
-    "it is at rest",
+    "it is at rest, and its state names the controller",
     "it is moved",
     "its state is what it was given",
-    "its packet moved",
-    "a wait for another packet returns at once",
-    "a wait for the next packet lasts its time",
-    "the same state again leaves the packet alone",
-    "a wait in another thread sees the next packet",
+    "its packet and its reports moved",
+    "a wait for older reports returns at once",
+    "a wait for the next report lasts its time",
+    "the same state again is a report, but no new packet",
+    "a wait sees the report of another thread",
     "its report has its longest report's length and its buttons",
     "it has no report descriptor",
     "its motors turn",
@@ -81,6 +83,8 @@ static const char *const steps[] = {
     "a wait for the old serial returns at once",
     "its slot has no state",
     "it is not detached twice",
+    "a wait is cancelled by another thread",
+    "so is every later one",
 };
 #define STEPS (int)(sizeof steps / sizeof steps[0])
 
@@ -119,12 +123,12 @@ static LONG inject(UINT slot, UINT what, const PADSTATE *state)
     return call(INJECT, &i, sizeof i, NULL, 0);
 }
 
-static LONG wait(UINT serial, UINT slot, UINT packet, UINT timeout, NOW *now)
+static LONG wait(UINT serial, UINT slot, UINT reports, UINT timeout, NOW *now)
 {
     WAITPADS w;
     w.serial = serial;
     w.slot = slot;
-    w.packet = packet;
+    w.reports = reports;
     w.timeout = timeout;
     memset(now, 0, sizeof *now);
     return call(WAIT, &w, sizeof w, now, sizeof *now);
@@ -151,6 +155,15 @@ static DWORD WINAPI move_later(void *unused)
     i.state = later.state;
     Sleep(100);
     later.status = control(device, NULL, NULL, NULL, &io, INJECT, &i, sizeof i, NULL, 0);
+    return 0;
+}
+
+static DWORD WINAPI cancel_later(void *unused)
+{
+    IOSB io;
+    (void)unused;
+    Sleep(100);
+    control(device, NULL, NULL, NULL, &io, CANCEL, NULL, 0, NULL, 0);
     return 0;
 }
 
@@ -188,7 +201,7 @@ int main(void)
     WORD buttons = 0;
     HANDLE thread;
     ULONGLONG start, took;
-    UINT slot, packet;
+    UINT slot, packet, reports;
     LONG s = open_device();
 
     if (s < 0 && real_windows()) {
@@ -214,8 +227,9 @@ int main(void)
 
     memset(&rest, 0, sizeof rest);
     s = call(STATE, &slot, sizeof slot, &got, sizeof got);
-    step(s >= 0 && iosb.information == sizeof got && same(&got, &rest), s);
+    step(s >= 0 && iosb.information == sizeof got && same(&got, &rest) && got.instance == pads.pads[slot].instance, s);
     packet = got.packet;
+    reports = got.reports;
     want = rest;
     want.buttons = 0x1001; /* A and up */
     want.left_trigger = 200;
@@ -225,28 +239,30 @@ int main(void)
     step(s >= 0, s);
     s = call(STATE, &slot, sizeof slot, &got, sizeof got);
     step(s >= 0 && same(&got, &want), s);
-    step(got.packet != packet, 0);
+    step(got.packet != packet && got.reports != reports, 0);
 
-    s = wait(pads.serial, slot, packet, 10000, &now);
-    step(s >= 0 && now.serial == pads.serial && now.packet == got.packet, s);
+    s = wait(pads.serial, slot, reports, 10000, &now);
+    step(s >= 0 && now.serial == pads.serial && now.reports == got.reports, s);
     packet = got.packet;
+    reports = got.reports;
     start = GetTickCount64();
-    s = wait(pads.serial, slot, packet, 200, &now);
+    s = wait(pads.serial, slot, reports, 200, &now);
     took = GetTickCount64() - start;
     /* (The tick count may lag by a tick of 16 ms.) */
-    step(s >= 0 && now.serial == pads.serial && now.packet == packet && took >= 180, s);
+    step(s >= 0 && now.serial == pads.serial && now.reports == reports && took >= 180, s);
     s = inject(slot, MOVE, &want);
     if (s >= 0)
         s = call(STATE, &slot, sizeof slot, &got, sizeof got);
-    step(s >= 0 && got.packet == packet, s);
+    step(s >= 0 && got.packet == packet && got.reports != reports, s);
+    reports = got.reports;
     want.buttons = 0x2000; /* B */
     later.slot = slot;
     later.state = want;
     thread = CreateThread(NULL, 0, move_later, NULL, 0, NULL);
-    s = wait(pads.serial, slot, packet, 10000, &now);
+    s = wait(pads.serial, slot, reports, 10000, &now);
     WaitForSingleObject(thread, INFINITE);
     CloseHandle(thread);
-    step(s >= 0 && later.status >= 0 && now.packet != packet, s);
+    step(s >= 0 && later.status >= 0 && now.reports != reports, s);
 
     q.slot = slot;
     q.what = 0;
@@ -278,6 +294,14 @@ int main(void)
     step(s == NOT_CONNECTED, s);
     s = inject(slot, DETACH, NULL);
     step(s == NOT_CONNECTED, s);
+
+    thread = CreateThread(NULL, 0, cancel_later, NULL, 0, NULL);
+    s = wait(pads.serial, ANY, 0, 10000, &now);
+    WaitForSingleObject(thread, INFINITE);
+    CloseHandle(thread);
+    step(s == CANCELLED_, s);
+    s = wait(pads.serial, ANY, 0, 10000, &now);
+    step(s == CANCELLED_, s);
     CloseHandle(device);
     return 0;
 }

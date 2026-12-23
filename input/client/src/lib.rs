@@ -3,7 +3,8 @@
 //! user32's raw input and winmm's joysticks.
 //!
 //! The device is opened when first asked for and stays open for the life
-//! of the process. Errors are NTSTATUS codes. Where the device does not
+//! of the process; the motors it set stop when that ends. A thread that
+//! waits and is joined later waits with a [`Waiter`]. Errors are NTSTATUS codes. Where the device does not
 //! exist every function returns the status of opening it, and the next
 //! call tries again: to a program that is a system with no controllers.
 
@@ -78,9 +79,13 @@ fn device() -> Result<usize, i32> {
     }
 }
 
-/// One control code, which completes in the call: the bytes it gave.
+/// One control code on the process's handle: the bytes it gave.
 fn control(code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize, i32> {
-    let h = device()?;
+    control_on(device()?, code, inp, out)
+}
+
+/// One control code on `h`, which completes in the call.
+fn control_on(h: usize, code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize, i32> {
     let mut iosb = [0u64; 2];
     // SAFETY: the slices and our status block; the kernel is done with them
     // when the call returns.
@@ -105,27 +110,56 @@ pub fn state(slot: u32) -> Result<PadState, i32> {
     ask(abi::STATE, slot.as_bytes())
 }
 
-/// Controller `slot`'s last input report (`what` 0) or its report
-/// descriptor (1); how many bytes of `out` it took.
+/// Controller `slot`'s last input report (`what` 0), its report descriptor
+/// (1) or its last report with an ID ([`abi::WITH_ID`]` | id`); how many bytes of `out` it took.
 pub fn report(slot: u32, what: u32, out: &mut [u8]) -> Result<usize, i32> {
     control(abi::REPORT, ReportRequest { slot, what }.as_bytes(), out).map(|n| n.min(out.len()))
 }
 
 /// Sets the motors of controller `slot`: the left, slow one and the right,
-/// fast one.
+/// fast one. They stop when the process ends.
 pub fn rumble(slot: u32, low: u16, high: u16) -> Result<(), i32> {
     control(abi::RUMBLE, Rumble { slot, low, high }.as_bytes(), &mut []).map(|_| ())
 }
 
 /// Waits until a controller has come or gone since `serial`, or `slot`'s
-/// packet is not `packet` ([`abi::ANY`]: no slot), or `timeout_ms` have
-/// passed (`u32::MAX`: no limit); the serial and the packet now, which are
-/// the ones given after a timeout.
-pub fn wait(serial: u32, slot: u32, packet: u32, timeout_ms: u32) -> Result<PadsNow, i32> {
-    ask(abi::WAIT, WaitPads { serial, slot, packet, timeout: timeout_ms }.as_bytes())
+/// `PadState::reports` is not `reports` ([`abi::ANY`]: no slot), or
+/// `timeout_ms` have passed (`u32::MAX`: no limit); the serial and the
+/// reports now, which are the ones given after a timeout.
+pub fn wait(serial: u32, slot: u32, reports: u32, timeout_ms: u32) -> Result<PadsNow, i32> {
+    ask(abi::WAIT, WaitPads { serial, slot, reports, timeout: timeout_ms }.as_bytes())
 }
 
-/// For tests, when booted with `opos.test`: gives controller `slot` the
+/// Waits that another thread can end: a handle of its own.
+pub struct Waiter(usize);
+
+impl Waiter {
+    pub fn new() -> Result<Waiter, i32> {
+        open().map(Waiter)
+    }
+
+    /// [`wait`], until [`Waiter::cancel`]: then STATUS_CANCELLED.
+    pub fn wait(&self, serial: u32, slot: u32, reports: u32, timeout_ms: u32) -> Result<PadsNow, i32> {
+        let mut now = PadsNow::zeroed();
+        control_on(self.0, abi::WAIT, WaitPads { serial, slot, reports, timeout: timeout_ms }.as_bytes(), now.as_bytes_mut())?;
+        Ok(now)
+    }
+
+    /// Ends every wait of this waiter, now and later. Whoever joins the
+    /// waiting thread calls it first: closing a handle ends no wait.
+    pub fn cancel(&self) {
+        let _ = control_on(self.0, abi::CANCEL, &[], &mut []);
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        // SAFETY: our handle, which nobody uses any more.
+        unsafe { NtClose(self.0) };
+    }
+}
+
+/// For tests, when booted with `opos.fakes`: gives controller `slot` the
 /// state (`what` 0), attaches one (1; [`abi::ANY`]: in the first free slot)
 /// or detaches it (2). It also goes when the process ends.
 pub fn inject(slot: u32, what: u32, state: &PadState) -> Result<(), i32> {
@@ -141,6 +175,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(super::list().err(), Some(OBJECT_NAME_NOT_FOUND));
         }
+        assert_eq!(super::Waiter::new().err(), Some(OBJECT_NAME_NOT_FOUND));
         assert_eq!(super::rumble(0, 1, 1), Err(OBJECT_NAME_NOT_FOUND));
         assert_eq!(super::report(0, 0, &mut [0; 4]), Err(OBJECT_NAME_NOT_FOUND));
     }

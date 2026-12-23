@@ -18,7 +18,9 @@
 //! A program `x.c` with an `x.rc` beside it gets those resources (MSVC:
 //! `rc` makes a `.res` linked with it; MinGW: `windres -O coff` makes an
 //! object). A `// libs: version user32` line links those import libraries
-//! with every toolchain; `// subsystem: windows` makes it a GUI program
+//! with every toolchain, `// libs-msvc: xinput` and `// libs-mingw:
+//! xinput1_4` only with Microsoft's or MinGW's linker, where their names
+//! differ; `// subsystem: windows` makes it a GUI program
 //! (`/SUBSYSTEM:WINDOWS`, `-mwindows`).
 //!
 //! A program with an `// app: orbits` line drives one of the real GUI
@@ -180,11 +182,18 @@ fn arguments(src: &Path) -> Result<BTreeMap<String, String>, String> {
 }
 
 /// The import libraries program `p` names on its `// libs: version user32`
-/// line (without `.lib`), for both kinds of toolchain.
-fn libs(src: &Path, p: &str) -> Result<Vec<String>, String> {
+/// line (without `.lib`) and on the one for `linker` alone (`msvc` or
+/// `mingw`: `// libs-msvc: xinput`).
+fn libs(src: &Path, p: &str, linker: &str) -> Result<Vec<String>, String> {
     let path = source(src, p);
     let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    Ok(text.lines().filter_map(|l| l.trim().strip_prefix("// libs:")).flat_map(|l| l.split_whitespace().map(String::from)).collect())
+    Ok(libs_in(&text, linker))
+}
+
+fn libs_in(text: &str, linker: &str) -> Vec<String> {
+    let own = format!("// libs-{linker}:");
+    let lines = text.lines().map(str::trim).filter_map(|l| l.strip_prefix("// libs:").or_else(|| l.strip_prefix(&own)));
+    lines.flat_map(|l| l.split_whitespace().map(String::from)).collect()
 }
 
 /// Program `p`'s resource script (`p.rc` beside its source), if it has one.
@@ -318,7 +327,7 @@ fn tool(cmd: &mut Command, what: &str) -> Result<(), String> {
 fn compile_one(t: &Toolchain, p: &str, src: &Path, out: &Path, obj: &Path) -> Result<(), String> {
     let exe = out.join(format!("{p}-{}.exe", t.name));
     let file = source(src, p);
-    let libs = libs(src, p)?;
+    let libs = libs(src, p, if matches!(t.kind, Recipe::Msvc(..)) { "msvc" } else { "mingw" })?;
     let gui = gui_subsystem(src, p)?;
     let what = |step: &str| format!("{} {step} of {}", t.name, file.display());
     // Run from the sources' folder: files a resource script names (icons,
@@ -756,7 +765,7 @@ struct Build<'a> {
 fn needs_desktop(src: &Path, p: &str) -> Result<bool, String> {
     let path = source(src, p);
     let text = fs::read_to_string(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    let windows = libs(src, p)?.iter().any(|l| ["user32", "gdi32", "comdlg32", "win32u"].contains(&l.as_str()));
+    let windows = libs(src, p, "msvc")?.iter().any(|l| ["user32", "gdi32", "comdlg32", "win32u"].contains(&l.as_str()));
     let drives = apps(src, p)?.iter().any(|a| apps_dir().join(format!("{a}.c")).is_file());
     Ok(windows || drives || gui_subsystem(src, p)? || text.contains("Console") || text.contains("CONOUT$") || text.contains("CONIN$"))
 }
@@ -864,7 +873,7 @@ fn run_on_opos(m: &Machines, n: usize, builds: &[&Build], common: &[(String, Vec
         headless: true,
         scratch_disks: true,
         // Programs may inject controllers (kernel/src/pads.rs).
-        cmdline: Some("opos.testing".into()),
+        cmdline: Some("opos.fakes".into()),
         debug_exit: false,
         monitor_port: None,
         qmp_port: None,
@@ -1325,6 +1334,13 @@ mod tests {
         assert!(matches!(compare(&busy, &windows), Verdict::NotCompared(why) if why == "someone is typing"));
         // Only Windows can say so: OpOS always has the desktop to itself.
         assert!(matches!(compare(&windows, &busy), Verdict::Differs(_)));
+    }
+
+    #[test]
+    fn each_linker_gets_its_libraries() {
+        let text = "// libs: ole32\n// libs-msvc: xinput uuid\n// libs-mingw: xinput1_4\nint x; // libs: no\n";
+        assert_eq!(libs_in(text, "msvc"), ["ole32", "xinput", "uuid"]);
+        assert_eq!(libs_in(text, "mingw"), ["ole32", "xinput1_4"]);
     }
 
     #[test]

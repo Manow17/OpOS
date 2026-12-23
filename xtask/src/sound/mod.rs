@@ -59,7 +59,28 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// The files with scenarios: name, the piece that owns it, its scenarios.
-const FILES: &[(&str, u32, fn() -> Vec<Scenario>)] = &[
+pub type Files = &'static [(&'static str, u32, fn() -> Vec<Scenario>)];
+
+/// A step made of scenarios: this one, or the controllers' ([`crate::pads`]).
+pub struct Suite {
+    /// The step's name and its folder in `build`; `OPOS_<NAME>_ONLY` and
+    /// `OPOS_<NAME>_MACHINES` are its environment variables.
+    pub name: &'static str,
+    /// What its scenarios are, for the heading.
+    pub what: &'static str,
+    pub files: Files,
+}
+
+impl Suite {
+    fn variable(&self, what: &str) -> String {
+        format!("OPOS_{}_{what}", self.name.to_uppercase())
+    }
+}
+
+/// The sound step.
+pub const SOUND: Suite = Suite { name: "sound", what: "recorded from QEMU's sound card", files: FILES };
+
+const FILES: Files = &[
     ("record", 4, record::scenarios),
     ("mixer", 6, mixer::scenarios),
     ("wasapi", 14, wasapi::scenarios),
@@ -113,7 +134,7 @@ pub enum Do {
 }
 
 /// What a check returns: lines for the report, or what is wrong.
-type Check = fn(&Recording, &Log) -> Result<Vec<String>, String>;
+pub type Check = fn(&Recording, &Log) -> Result<Vec<String>, String>;
 
 /// One boot of OpOS and what must be heard.
 pub struct Scenario {
@@ -240,13 +261,13 @@ impl From<Result<Vec<String>, String>> for Outcome {
 
 /// The scenarios `only` names (`file` or `file/name`, commas between; all
 /// without it), each with its full name.
-fn chosen(only: Option<&str>) -> Result<Vec<(String, Scenario)>, String> {
+fn chosen(suite: &Suite, only: Option<&str>) -> Result<Vec<(String, Scenario)>, String> {
     let mut all = Vec::new();
-    for (file, piece, scenarios) in FILES {
+    for (file, piece, scenarios) in suite.files {
         for s in scenarios() {
             let name = format!("{file}/{}", s.name);
             if all.iter().any(|(n, _)| *n == name) {
-                return Err(format!("two sound scenarios are called {name} (piece {piece})"));
+                return Err(format!("two {} scenarios are called {name} (piece {piece})", suite.name));
             }
             all.push((name, s));
         }
@@ -254,20 +275,20 @@ fn chosen(only: Option<&str>) -> Result<Vec<(String, Scenario)>, String> {
     let Some(only) = only else { return Ok(all) };
     let only: Vec<&str> = only.split(',').map(str::trim).filter(|o| !o.is_empty()).collect();
     let named = |name: &str, o: &str| name == o || name.split_once('/').is_some_and(|(file, _)| file == o);
-    if let Some(o) = only.iter().find(|o| !FILES.iter().any(|f| f.0 == **o) && !all.iter().any(|(n, _)| n == **o)) {
-        return Err(format!("OPOS_SOUND_ONLY: no file or scenario {o:?} (files: {})", FILES.iter().map(|f| f.0).collect::<Vec<_>>().join(", ")));
+    if let Some(o) = only.iter().find(|o| !suite.files.iter().any(|f| f.0 == **o) && !all.iter().any(|(n, _)| n == **o)) {
+        return Err(format!("{}: no file or scenario {o:?} (files: {})", suite.variable("ONLY"), suite.files.iter().map(|f| f.0).collect::<Vec<_>>().join(", ")));
     }
     all.retain(|(n, _)| only.iter().any(|o| named(n, o)));
     Ok(all)
 }
 
-/// The sound step on `iso`; `dir` is the build folder; `one_by_one` runs one
+/// The step `suite` on `iso`; `dir` is the build folder; `one_by_one` runs one
 /// machine at a time. Returns the report's lines.
-pub fn step(q: &Qemu, iso: &Path, dir: &Path, one_by_one: bool) -> Result<String, String> {
-    let scenarios = chosen(env::var("OPOS_SOUND_ONLY").ok().filter(|o| !o.is_empty()).as_deref())?;
-    let machines = env::var("OPOS_SOUND_MACHINES").ok().and_then(|v| v.parse().ok()).unwrap_or(if one_by_one { 1 } else { MACHINES }).max(1);
-    crate::step(&format!("Sound: {} scenarios recorded from QEMU's sound card, {machines} at once", scenarios.len()));
-    let dir = dir.join("sound");
+pub fn step(suite: &Suite, q: &Qemu, iso: &Path, dir: &Path, one_by_one: bool) -> Result<String, String> {
+    let scenarios = chosen(suite, env::var(suite.variable("ONLY")).ok().filter(|o| !o.is_empty()).as_deref())?;
+    let machines = env::var(suite.variable("MACHINES")).ok().and_then(|v| v.parse().ok()).unwrap_or(if one_by_one { 1 } else { MACHINES }).max(1);
+    crate::step(&format!("The {} step: {} scenarios {}, {machines} at once", suite.name, scenarios.len(), suite.what));
+    let dir = dir.join(suite.name);
     fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let programs = build_programs(&scenarios, &dir.join("programs"))?;
 
@@ -300,9 +321,9 @@ pub fn step(q: &Qemu, iso: &Path, dir: &Path, one_by_one: bool) -> Result<String
         }
     }
     if !failed.is_empty() {
-        return Err(format!("{} of {} sound scenarios failed (recordings and logs in {}):{}", failed.len(), scenarios.len(), dir.display(), failed.concat()));
+        return Err(format!("{} of {} {} scenarios failed (recordings and logs in {}):{}", failed.len(), scenarios.len(), suite.name, dir.display(), failed.concat()));
     }
-    Ok(format!("sound: {passed} scenarios passed, {} wait for other pieces\n{lines}{}", waiting.len(), waiting.concat()))
+    Ok(format!("{}: {passed} scenarios passed, {} wait for other pieces\n{lines}{}", suite.name, waiting.len(), waiting.concat()))
 }
 
 /// Builds the programs of `scenarios`, each once. Without a compiler on the
@@ -340,9 +361,9 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     }
     let mut cmdline = String::from(if s.card == Card::None { "" } else { "opos.sound" });
     match s.opos {
-        Opos::KernelTests(tests) => cmdline.push_str(&format!(" opos.test opos.inject opos.only={}", tests.join("+"))),
+        Opos::KernelTests(tests) => cmdline.push_str(&format!(" opos.test opos.fakes opos.inject opos.only={}", tests.join("+"))),
         // Programs may inject controllers (kernel/src/pads.rs).
-        Opos::Shell(_) => cmdline.push_str(" opos.testing"),
+        Opos::Shell(_) => cmdline.push_str(" opos.fakes"),
     }
     let cmdline = format!("{cmdline} {}", s.cmdline).trim().to_string();
     let port = qemu::free_port()?;
@@ -490,12 +511,15 @@ mod tests {
 
     #[test]
     fn scenarios_are_chosen_by_file_and_name() {
-        let names = |only: Option<&str>| chosen(only).map(|v| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
+        let names = |only: Option<&str>| chosen(&SOUND, only).map(|v| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>());
         let all = names(None).unwrap();
         assert!(all.contains(&"record/empty".to_string()));
         assert_eq!(names(Some("record/empty")).unwrap(), ["record/empty"]);
         assert!(names(Some("record, record/empty")).unwrap().iter().all(|n| n.starts_with("record/")));
         assert!(names(Some("recorder")).is_err());
+        // The controllers' step has files of its own.
+        assert!(chosen(&crate::pads::PADS, None).is_ok() && chosen(&crate::pads::PADS, Some("usb")).is_ok());
+        assert!(chosen(&crate::pads::PADS, Some("record")).is_err_and(|e| e.starts_with("OPOS_PADS_ONLY: ")));
     }
 
     #[test]

@@ -78,6 +78,7 @@ pub const DELETE_PENDING: NtStatus = s(0xC000_0056);
 pub const MEDIA_WRITE_PROTECTED: NtStatus = s(0xC000_00A2);
 pub const DEVICE_NOT_CONNECTED: NtStatus = s(0xC000_009D);
 pub const INVALID_DEVICE_STATE: NtStatus = s(0xC000_0184);
+pub const DEVICE_NOT_READY: NtStatus = s(0xC000_00A3);
 pub const CANNOT_DELETE: NtStatus = s(0xC000_0121);
 
 /// A readable name for log messages.

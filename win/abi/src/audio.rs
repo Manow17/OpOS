@@ -39,6 +39,7 @@ pub const START: u32 = code(3); // STREAM too
 pub const STOP: u32 = code(4); // STREAM too
 pub const WAIT: u32 = code(5); // in: WaitOutput, out: OutputNow
 pub const AMPLIFIER: u32 = code(6); // in: i32, out: i32 (hundredths of a dB)
+pub const CANCEL: u32 = code(7); // CONTROL too
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -128,7 +129,8 @@ pub struct OutputNow {
     /// When the position was read.
     pub time: u64,
     pub serial: u32,
-    pub reserved: u32,
+    /// Of the periods, how many came late.
+    pub late: u32,
 }
 
 // ---- STREAM ----------------------------------------------------------
@@ -191,9 +193,9 @@ pub struct Ring {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StreamInfo {
-    /// The stream's own frames that have been heard.
+    /// The stream's own frames mixed so far.
     pub played: u64,
-    /// When that was so.
+    /// When the last of them is heard, mostly in the future.
     pub time: u64,
     /// Mixed frames of silence while it had nothing.
     pub starved: u64,
@@ -306,6 +308,9 @@ pub struct MixStream {
     /// STOPPED or RUNNING.
     pub state: u32,
     pub reserved: u32,
+    /// As last stored: a new mixer goes on from them, and from Ring.read.
+    pub played: u64,
+    pub starved: u64,
     pub volume: [f32; MAX_CHANNELS],
     pub session: Level,
 }
@@ -321,7 +326,9 @@ pub struct Mixed {
     /// The same, where it came in time and the mixer did not.
     pub late_own: u32,
     pub count: u32,
-    pub reserved: u32,
+    /// `Streams.serial` of the list this pass used: STOP and RESET wait for
+    /// a pass at or past their own change.
+    pub serial: u32,
 }
 
 #[repr(C)]
@@ -353,7 +360,7 @@ const _: () = {
     assert!(size_of::<SessionName>() == 144);
     assert!(size_of::<WaitChange>() == 8);
     assert!(size_of::<Streams>() == 24);
-    assert!(size_of::<MixStream>() == 104);
+    assert!(size_of::<MixStream>() == 120);
     assert!(size_of::<Mixed>() == 32);
     assert!(size_of::<StreamDone>() == 32);
 };

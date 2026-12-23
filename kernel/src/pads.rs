@@ -5,19 +5,20 @@
 //!
 //! A controller has one of eight slots from when it is plugged in until it
 //! is unplugged. Drivers tell the table about reports from interrupt
-//! context; the table keeps the last state and the last report's bytes and
-//! wakes who waits. With the harness's `opos.test` or `opos.testing` on the
-//! kernel's command line, INJECT makes a program a controller; it is
-//! unplugged when the handle that attached it closes.
+//! context; the table keeps the last state and the last report's bytes (of
+//! each report ID) and wakes who waits. With the harness's `opos.fakes` on
+//! the kernel's command line, INJECT makes a program a controller; it is
+//! unplugged when the handle that attached it closes, as motors stop when
+//! the handle that last set them does.
 
 use crate::arch::cpu;
 use crate::ntstatus::*;
-use crate::sched::{WaitQueue, WaitResult};
+use crate::sched::{Mutex, WaitQueue, WaitResult};
 use crate::sync::SpinLock;
 use crate::{fwcfg, proc, time};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use opos_winabi::pads::{self as abi, ANY, SLOTS};
 use opos_winabi::plain::Plain;
 
@@ -31,15 +32,26 @@ pub trait Motors: Send + Sync {
     fn rumble(&self, low: u16, high: u16);
 }
 
+/// The last report with one ID: `bytes[..len]`. As long as the longest
+/// report from the start, since reports come in interrupts.
+struct Report {
+    id: u8,
+    bytes: Vec<u8>,
+    len: usize,
+}
+
 struct Slot {
     pad: abi::Pad,
     state: abi::PadState,
-    /// The last report's bytes: `raw[..raw_len]`. As long as the longest
-    /// report from the start, since reports come in interrupts.
-    raw: Vec<u8>,
-    raw_len: usize,
+    /// One for each report ID of the descriptor; one with ID 0 for a
+    /// controller whose reports have none.
+    reports: Vec<Report>,
+    /// Which of them came last.
+    last: usize,
     descriptor: Vec<u8>,
     motors: Option<Arc<dyn Motors>>,
+    /// The handle that last set the motors ([`Handle::id`], 0: none).
+    rumbler: u64,
 }
 
 struct Table {
@@ -54,7 +66,32 @@ static TABLE: SpinLock<Table> = SpinLock::new(Table { serial: 1, instance: 0, sl
 /// Threads in WAIT.
 static CHANGED: WaitQueue = WaitQueue::new();
 
+/// Held while a slot's motors are set, so that a handle that closes stops
+/// only what it started itself. Taken before the table's lock.
+static MOTORS: [Mutex<()>; SLOTS] = [const { Mutex::new(()) }; SLOTS];
+
 // ------------------------------------------------- the drivers' side ----
+
+/// The report IDs a HID report descriptor names, each once (HID 1.11,
+/// 6.2.2: an item's prefix has its data's length in the low two bits, 0x84
+/// is Report ID, 0xFE a long item).
+fn report_ids(descriptor: &[u8]) -> Vec<u8> {
+    let mut ids = Vec::new();
+    let mut rest = descriptor;
+    while let [prefix, after @ ..] = rest {
+        let len = match prefix {
+            0xFE => 2 + after.first().map_or(0, |&n| usize::from(n)),
+            p => [0, 1, 2, 4][usize::from(p & 3)],
+        };
+        if let (0x84, Some(&id)) = (prefix & 0xFC, after[..len.min(after.len())].first()) {
+            if id != 0 && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        rest = after.get(len..).unwrap_or_default();
+    }
+    ids
+}
 
 /// Gives a new controller a slot; None if all are taken (or its report
 /// descriptor is longer than any real one). From the enumeration thread.
@@ -68,13 +105,18 @@ fn attach_at(slot: u32, pad: &abi::Pad, descriptor: &[u8], motors: Option<Arc<dy
         return None;
     }
     let report = (pad.report as usize).min(MAX_REPORT);
+    let mut ids = report_ids(descriptor);
+    if ids.is_empty() {
+        ids.push(0);
+    }
     let new = Slot {
         pad: abi::Pad { report: report as u32, descriptor: descriptor.len() as u32, reserved: 0, ..*pad },
         state: abi::PadState::zeroed(),
-        raw: alloc::vec![0; report],
-        raw_len: 0,
+        reports: ids.into_iter().map(|id| Report { id, bytes: alloc::vec![0; report], len: 0 }).collect(),
+        last: 0,
         descriptor: descriptor.to_vec(),
         motors,
+        rumbler: 0,
     };
     let i = {
         let mut t = TABLE.lock();
@@ -84,28 +126,47 @@ fn attach_at(slot: u32, pad: &abi::Pad, descriptor: &[u8], motors: Option<Arc<dy
         t.instance += 1;
         t.serial = t.serial.wrapping_add(1);
         let instance = t.instance;
-        t.slots[i].insert(new).pad.instance = instance;
+        let s = t.slots[i].insert(new);
+        (s.pad.instance, s.state.instance) = (instance, instance);
         i
     };
     CHANGED.wake_all();
     Some(i as u32)
 }
 
-/// A report came, as a state and as its bytes. From interrupt context;
-/// `packet` and `time` are filled in here.
+/// An input report came: `raw` with its ID's byte if it has one, `state` the
+/// last one where the report has none of it. From interrupt context, for
+/// every report; `time`, `reports`, `instance` and `packet` are filled in
+/// here.
 pub fn report(slot: u32, state: abi::PadState, raw: &[u8]) {
     let now = time::now_100ns();
     {
         let mut t = TABLE.lock();
         let Some(s) = t.slots.get_mut(slot as usize).and_then(Option::as_mut) else { return };
-        let packet = s.state.packet;
-        let new = abi::PadState { time: s.state.time, packet, ..state };
-        let moved = new.as_bytes() != s.state.as_bytes();
-        s.state = abi::PadState { time: now, packet: packet.wrapping_add(u32::from(moved)), ..new };
-        s.raw_len = raw.len().min(s.raw.len());
-        s.raw[..s.raw_len].copy_from_slice(&raw[..s.raw_len]);
+        let old = s.state;
+        let moved = controls(&state) != controls(&old);
+        s.state = abi::PadState {
+            time: now,
+            reports: old.reports.wrapping_add(1),
+            instance: old.instance,
+            packet: old.packet.wrapping_add(u32::from(moved)),
+            ..state
+        };
+        // (One with an ID its descriptor lacks changes the state alone.)
+        let kept = s.reports.iter().position(|r| r.id == 0 || raw.first() == Some(&r.id));
+        if let Some(i) = kept {
+            let r = &mut s.reports[i];
+            r.len = raw.len().min(r.bytes.len());
+            r.bytes[..r.len].copy_from_slice(&raw[..r.len]);
+            s.last = i;
+        }
     }
     CHANGED.wake_all();
+}
+
+/// What a state says of the controls: its bytes from the buttons on.
+fn controls(state: &abi::PadState) -> &[u8] {
+    &state.as_bytes()[core::mem::offset_of!(abi::PadState, buttons)..]
 }
 
 /// The controller in `slot` is gone. From the enumeration thread.
@@ -129,12 +190,30 @@ pub fn detach(slot: u32) {
 
 /// An open handle to `\Device\Pads`.
 pub struct Handle {
+    /// Its own number, never 0.
+    id: u64,
+    /// CANCEL: its waits are over, now and later.
+    cancelled: AtomicBool,
     /// The instances this handle injected, one for each slot (0: none).
     injected: [AtomicU32; SLOTS],
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        for (i, turning) in MOTORS.iter().enumerate() {
+            // Most handles never set a motor and wait for none here.
+            if !TABLE.lock().slots[i].as_ref().is_some_and(|s| s.rumbler == self.id) {
+                continue;
+            }
+            let _turning = turning.lock();
+            let motors = TABLE.lock().slots[i].as_mut().filter(|s| s.rumbler == self.id).and_then(|s| {
+                s.rumbler = 0;
+                s.motors.clone()
+            });
+            if let Some(m) = motors {
+                m.rumble(0, 0);
+            }
+        }
         for (i, instance) in self.injected.iter().enumerate() {
             let instance = instance.load(Ordering::Acquire);
             if instance != 0 && TABLE.lock().slots[i].as_ref().is_some_and(|s| s.pad.instance == instance) {
@@ -145,7 +224,8 @@ impl Drop for Handle {
 }
 
 pub fn open() -> Arc<Handle> {
-    Arc::new(Handle { injected: [const { AtomicU32::new(0) }; SLOTS] })
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    Arc::new(Handle { id: LAST.fetch_add(1, Ordering::Relaxed) + 1, cancelled: AtomicBool::new(false), injected: [const { AtomicU32::new(0) }; SLOTS] })
 }
 
 fn input<T: Plain>(bytes: &[u8]) -> Result<T, NtStatus> {
@@ -195,12 +275,19 @@ pub fn ioctl(h: &Handle, code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize,
         }
         abi::REPORT => {
             let r: abi::ReportRequest = input(inp)?;
-            if r.what > 1 {
-                return Err(INVALID_PARAMETER);
-            }
-            // As many bytes as there are, which the buffer must hold.
+            // As many bytes as there are (none before the first report),
+            // which the buffer must hold.
             with_slot(r.slot, |s| {
-                let b = if r.what == 0 { &s.raw[..s.raw_len] } else { &s.descriptor[..] };
+                let last = &s.reports[s.last];
+                let b = match r.what {
+                    0 => &last.bytes[..last.len],
+                    1 => &s.descriptor[..],
+                    what => {
+                        let id = what.checked_sub(abi::WITH_ID).filter(|id| (1..=255).contains(id)).ok_or(INVALID_PARAMETER)?;
+                        let r = s.reports.iter().find(|r| u32::from(r.id) == id).ok_or(INVALID_PARAMETER)?;
+                        &r.bytes[..r.len]
+                    }
+                };
                 out.get_mut(..b.len()).ok_or(BUFFER_TOO_SMALL)?.copy_from_slice(b);
                 Ok(b.len())
             })
@@ -208,7 +295,14 @@ pub fn ioctl(h: &Handle, code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize,
         abi::RUMBLE => {
             let r: abi::Rumble = input(inp)?;
             nothing(out)?;
-            let motors = with_slot(r.slot, |s| if s.pad.flags & abi::CAN_RUMBLE == 0 { Err(NOT_SUPPORTED) } else { Ok(s.motors.clone()) })?;
+            let _turning = MOTORS.get(r.slot as usize).ok_or(INVALID_PARAMETER)?.lock();
+            let motors = with_slot(r.slot, |s| {
+                if s.pad.flags & abi::CAN_RUMBLE == 0 {
+                    return Err(NOT_SUPPORTED);
+                }
+                s.rumbler = h.id;
+                Ok(s.motors.clone())
+            })?;
             if let Some(m) = motors {
                 m.rumble(r.low, r.high);
             }
@@ -222,7 +316,7 @@ pub fn ioctl(h: &Handle, code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize,
             if w.slot != ANY && w.slot as usize >= SLOTS {
                 return Err(INVALID_PARAMETER);
             }
-            output(out, &wait(&w)?)
+            output(out, &wait(h, &w)?)
         }
         abi::INJECT => {
             let i: abi::Inject = input(inp)?;
@@ -230,26 +324,36 @@ pub fn ioctl(h: &Handle, code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize,
             inject(h, &i)?;
             Ok(0)
         }
+        abi::CANCEL => {
+            nothing(inp)?;
+            nothing(out)?;
+            h.cancelled.store(true, Ordering::Release);
+            CHANGED.wake_all();
+            Ok(0)
+        }
         _ => Err(INVALID_DEVICE_REQUEST),
     }
 }
 
-/// Blocks until the table's serial or the slot's packet is not the
-/// caller's, or its time is up: what they are then. (An empty slot has
-/// no packet; the serial says when that changes.)
-fn wait(w: &abi::WaitPads) -> Result<abi::PadsNow, NtStatus> {
+/// Blocks until the table's serial or the slot's count of reports is not
+/// the caller's, or its time is up: what they are then. (An empty slot has
+/// no reports; the serial says when that changes.) CANCEL on the handle
+/// ends it.
+fn wait(h: &Handle, w: &abi::WaitPads) -> Result<abi::PadsNow, NtStatus> {
     let now = || {
         let t = TABLE.lock();
-        let packet = t.slots.get(w.slot as usize).and_then(|s| s.as_ref()).map_or(w.packet, |s| s.state.packet);
-        abi::PadsNow { serial: t.serial, packet }
+        let reports = t.slots.get(w.slot as usize).and_then(|s| s.as_ref()).map_or(w.reports, |s| s.state.reports);
+        abi::PadsNow { serial: t.serial, reports }
     };
     let deadline = (w.timeout != u32::MAX).then(|| cpu::rdtsc().saturating_add(time::us_to_ticks(u64::from(w.timeout) * 1000)));
+    let cancelled = || h.cancelled.load(Ordering::Acquire);
     let changed = || {
         let n = now();
-        n.serial != w.serial || n.packet != w.packet
+        cancelled() || n.serial != w.serial || n.reports != w.reports
     };
     match CHANGED.wait_timeout(changed, deadline, proc::current_killed) {
         WaitResult::Interrupted => Err(THREAD_IS_TERMINATING),
+        _ if cancelled() => Err(CANCELLED),
         _ => Ok(now()),
     }
 }
@@ -268,7 +372,7 @@ fn injected() -> abi::Pad {
 }
 
 fn inject(h: &Handle, i: &abi::Inject) -> Result<(), NtStatus> {
-    if !fwcfg::testing() {
+    if !fwcfg::fakes() {
         return Err(ACCESS_DENIED);
     }
     if i.what > 2 || (i.slot as usize >= SLOTS && (i.slot != ANY || i.what != 1)) {
@@ -290,9 +394,7 @@ fn inject(h: &Handle, i: &abi::Inject) -> Result<(), NtStatus> {
     if i.what == 2 {
         detach(slot);
     } else {
-        // The state's bytes from the buttons on.
-        let raw = &i.state.as_bytes()[core::mem::offset_of!(abi::PadState, buttons)..];
-        report(slot, i.state, raw);
+        report(slot, i.state, controls(&i.state));
     }
     Ok(())
 }

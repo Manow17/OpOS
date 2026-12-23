@@ -49,3 +49,9 @@ pub fn enabled() -> bool {
 
 /// Turns the system sounds on or off (nothing, until piece 20).
 pub fn set_enabled(_on: bool) {}
+
+/// The sound built in for an alias, a WAV file; winmm's PlaySound uses it
+/// where OpOS is not installed and so has no `C:\Windows\Media`.
+pub fn file(_alias: &str) -> Option<&'static [u8]> {
+    None
+}
