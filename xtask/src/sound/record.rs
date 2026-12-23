@@ -163,10 +163,14 @@ fn nothing_played(r: &Recording, _: &Log) -> Result<Vec<String>, String> {
     Ok(vec![format!("a valid WAV of {} silent frames", r.frames())])
 }
 
+/// What the driver's tests play: a sound, one with stops in it, one with a
+/// pause in it, and a ring that goes round.
+const KINDS: [&str; 4] = ["exact", "stops", "gap", "loop"];
+
 /// Looks up everything the guest says it played, in its order:
 /// `OPOS-SOUND card=0 rate=48000 kind=exact seed=7 frames=72000 period=480 ring=7680 stops=`.
-/// Each kind must be heard without a fault once; the others of its kind may
-/// have what a busy host does to them, and nothing else.
+/// Each of the [`KINDS`] must be heard without a fault once; the others of
+/// its kind may have what a busy host does to them, and nothing else.
 fn everything_was_heard(rec: &Recording, log: &Log) -> Result<Vec<String>, String> {
     let (mut from, mut quiet, mut lines, mut clean, mut stalled) = (0, true, Vec::new(), Vec::new(), Vec::new());
     for line in log.lines.iter().filter_map(|l| l.split_once("OPOS-SOUND ")).map(|(_, l)| l) {
@@ -199,8 +203,8 @@ fn everything_was_heard(rec: &Recording, log: &Log) -> Result<Vec<String>, Strin
         from = report.end;
         quiet = kind != "loop";
     }
-    if lines.is_empty() {
-        return Err("the tests played nothing".into());
+    if let Some(kind) = KINDS.iter().find(|kind| !clean.contains(kind) && !stalled.contains(kind)) {
+        return Err(format!("the tests played no {kind:?}"));
     }
     match stalled.iter().find(|kind| !clean.contains(kind)) {
         Some(_) => Err(host_stall(&lines.join("; "))),
@@ -1332,6 +1336,31 @@ mod tests {
         assert_eq!(judged(&[&want[..4_801], &want[2_753..2_900], &want[4_801..]], &[]), Wrong);
         assert_eq!(judged(&[a, z, &want[5_280..]], &[]), Wrong);
         assert_eq!(judged(&[a, &[[7, 7]], &want[4_801..]], &[]), Wrong);
+    }
+
+    #[test]
+    fn every_kind_must_have_been_played() {
+        let run = |kinds: &[&str]| {
+            let (mut file, mut lines) = (vec![SILENT; 100], Vec::new());
+            for (seed, kind) in (1..).zip(kinds) {
+                let mut sound = noise(seed, 24_000);
+                match *kind {
+                    "gap" => sound[4_800..19_200].fill(SILENT),
+                    "loop" => sound = noise(seed, 7_680).into_iter().cycle().take(24_000).collect(),
+                    _ => {}
+                }
+                file.extend(sound);
+                file.extend([SILENT; 100]);
+                lines.push(format!("OPOS-SOUND card=0 rate=48000 kind={kind} seed={seed} frames=24000 period=480 ring=7680 stops="));
+            }
+            everything_was_heard(&stereo(&file), &Log { lines })
+        };
+        assert_eq!(run(&KINDS).unwrap().len(), 4);
+        for left_out in KINDS {
+            let others: Vec<&str> = KINDS.into_iter().filter(|k| *k != left_out).collect();
+            assert_eq!(run(&others), Err(format!("the tests played no {left_out:?}")));
+        }
+        assert!(run(&[]).is_err());
     }
 
     #[test]
