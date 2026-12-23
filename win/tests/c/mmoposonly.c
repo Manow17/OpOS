@@ -311,6 +311,9 @@ static int silent_file(const char *name)
     return ok;
 }
 
+/* Where the system's sounds are; the test's disk may not have it. */
+#define MEDIA "C:\\Windows\\Media"
+
 /* Expects a sound to be played for its whole length, or not at all. */
 static void plays(const char *what, LPCSTR name, DWORD flags, BOOL answer, int heard)
 {
@@ -326,7 +329,7 @@ static void plays(const char *what, LPCSTR name, DWORD flags, BOOL answer, int h
 static void system_sounds(void)
 {
     char temp[MAX_PATH], file[MAX_PATH + 40], own[MAX_PATH], *app, *end;
-    struct kept test, off, gone, mine, standard, asterisk;
+    struct kept test, off, gone, mine, standard, asterisk, bare;
 
     GetTempPathA(sizeof temp, temp);
     CreateDirectoryA(temp, NULL); /* OpOS names one that nothing makes yet */
@@ -347,12 +350,17 @@ static void system_sounds(void)
     memset(&mine, 0, sizeof mine);
     memset(&standard, 0, sizeof standard);
     memset(&asterisk, 0, sizeof asterisk);
+    memset(&bare, 0, sizeof bare);
     give(&test, ".Default", "OposTest", file);
     give(&off, ".Default", "OposOff", "");
     give(&gone, ".Default", "OposGone", "Z:\\none\\none.wav");
     give(&mine, app, "OposMine", file);
     give(&standard, ".Default", ".Default", file);
     give(&asterisk, ".Default", "SystemAsterisk", file);
+    give(&bare, ".Default", "OposBare", "mmoposonly.wav");
+    CreateDirectoryA("C:\\Windows", NULL);
+    CreateDirectoryA(MEDIA, NULL);
+    EXPECT(silent_file(MEDIA "\\mmoposonly.wav"), 1);
 
     plays("a system sound", "OposTest", SND_ALIAS | SND_NODEFAULT, TRUE, 1);
     plays("without SND_ALIAS", "OposTest", SND_NODEFAULT, TRUE, 1);
@@ -361,6 +369,8 @@ static void system_sounds(void)
     plays("one that is switched off", "OposOff", SND_ALIAS, TRUE, 0);
     plays("one whose file is gone", "OposGone", SND_ALIAS | SND_NODEFAULT, FALSE, 0);
     plays("one that does not exist", "OposNone", SND_ALIAS | SND_NODEFAULT, FALSE, 0);
+    plays("one named without its directory", "OposBare", SND_ALIAS | SND_NODEFAULT, TRUE, 1);
+    plays("the same as a file", "mmoposonly.wav", SND_FILENAME | SND_NODEFAULT, FALSE, 0);
     plays("the program's own", "OposMine", SND_ALIAS | SND_APPLICATION | SND_NODEFAULT, TRUE, 1);
     plays("the program's own, not asked for", "OposMine", SND_ALIAS | SND_NODEFAULT, FALSE, 0);
     plays("the system's, asked for as its own", "OposTest", SND_ALIAS | SND_APPLICATION | SND_NODEFAULT, TRUE, 1);
@@ -381,6 +391,8 @@ static void system_sounds(void)
     put_back(&mine);
     put_back(&standard);
     put_back(&asterisk);
+    put_back(&bare);
+    DeleteFileA(MEDIA "\\mmoposonly.wav");
     DeleteFileA(file);
 }
 

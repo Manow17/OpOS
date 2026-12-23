@@ -9,6 +9,7 @@
 use crate::sys::{self, Lock, ThreadProc};
 use crate::wave::{Playing, stream_format};
 use alloc::vec::Vec;
+use opos_winabi::sounds::DIR;
 
 const SND_ASYNC: u32 = 0x1;
 const SND_NODEFAULT: u32 = 0x2;
@@ -468,11 +469,16 @@ fn system_sound(alias: &[u16], own: bool) -> Option<Found> {
         key.push(u16::from(b'\\'));
         key.extend_from_slice(alias);
         key.extend("\\.Current".encode_utf16());
-        let Some(file) = sys::user_string(&key, &[]) else {
+        let Some(mut file) = sys::user_string(&key, &[]) else {
             continue;
         };
         if file.is_empty() {
             return Some(Found::Silence);
+        }
+        // A name alone is one of the system's sounds, as for MessageBeep
+        // (`source` in desktop/sounds/src/settings.rs).
+        if !file.contains(&u16::from(b'\\')) {
+            file.splice(..0, DIR.encode_utf16().chain([u16::from(b'\\')]));
         }
         if let Some(found @ Found::Sound(_)) = find_file(&file).map(|path| load(&path)) {
             return Some(found);
