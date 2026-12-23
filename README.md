@@ -6,7 +6,7 @@ browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
 > **Current state: Phase 6 (networking) is complete; Phase 7 (audio and
-> game input) is next.**
+> game input) is being built.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe,
 > virtio and USB disks, its own journaling file system (OpFS) and FAT, and it

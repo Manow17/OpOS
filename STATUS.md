@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-23 · **Version:** 0.1.0 · **Phase:** 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) planned: its twenty-two pieces, twenty of them at once in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7); none is built yet
+**Last updated:** 2026-12-23 · **Version:** 0.1.0 · **Phase:** 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) under way: pieces 1, 2, 3, 7, 8, 13 and 17 of its twenty-two are built, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -15,7 +15,7 @@ an earlier run, ten to fifteen when it is not; 45 before). Speed figures come fr
 test --one-by-one`; [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#testing)
 says how the steps share the PC:
 
-1. **620 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 11 added 5 to `opos-net` and 1 to `opos-winabi`; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer; piece 8 added 37 to `opos-net`, now 179, and 2 to the harness's peer; piece 12 added 10 to `opos-crypto`, the 8 of `opos-http`, the 6 of `opos-inflate`, the 16 of `opos-pkg` and 2 to the harness's store repository and HTTP server; piece 13 added 32 to `opos-net`, now 218 with one ignored, 4 to `opos-dns`, 2 to `opos-http`, 7 to `opos-pkg`, 1 to `opos-gdi`, 1 to the harness, and the 6 of `opos-fuzz`; Phase 6's leftovers added 4 to `opos-net`, now 222 with one ignored, 8 to `opos-pkg` and 2 to the harness).
+1. **853 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 11 added 5 to `opos-net` and 1 to `opos-winabi`; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer; piece 8 added 37 to `opos-net`, now 179, and 2 to the harness's peer; piece 12 added 10 to `opos-crypto`, the 8 of `opos-http`, the 6 of `opos-inflate`, the 16 of `opos-pkg` and 2 to the harness's store repository and HTTP server; piece 13 added 32 to `opos-net`, now 218 with one ignored, 4 to `opos-dns`, 2 to `opos-http`, 7 to `opos-pkg`, 1 to `opos-gdi`, 1 to the harness, and the 6 of `opos-fuzz`; Phase 6's leftovers added 4 to `opos-net`, now 222 with one ignored, 8 to `opos-pkg` and 2 to the harness).
    - 31 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
@@ -259,7 +259,7 @@ says how the steps share the PC:
      Calculator's decimals (32 digits, 16 shown, rounding) and keys, the
      File Manager's sorting (natural order), sizes, dates, names and
      paths, and shrinking pictures to fit (exact area averages).
-2. **126 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+2. **145 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe, virtio-blk and USB mass
    storage, the last on an xHCI USB controller with six devices (a
@@ -1008,7 +1008,17 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-23, Phase 6's leftovers; the host in use, many other
+Last run (2026-12-23, Phase 7's first batch: pieces 1, 2, 3, 7, 8, 13 and
+17 with Phase 6's leftovers): **853/853 host tests, 145/145 kernel tests,
+the network step twice with 37/37 each, the shell session (guest CPUs 100%
+idle), the desktop screenshot test on both back ends, the sound step (one
+scenario: the recorder on silence) and the install and power-cut test
+passed; 778 of the 786 Windows C and C++ program builds matched Windows and
+none differed. The other 8 were not compared: `clipcur` as the host's mouse
+was in use, `indrag` as the host shows outlines while windows are dragged.
+0 compiler warnings.**
+
+The run before (2026-12-23, Phase 6's leftovers; the host in use, many other
 builds beside it): **16 min 12 s; 620/620 host tests (14 new: 4 of
 `opos-net`, 8 of `opos-pkg`, 2 of the harness), 132/132 kernel tests (6
 new, the network drivers'), the network step twice with 37/37 each (1
@@ -1565,6 +1575,61 @@ beyond a limit: the most a stack kept alive was 1.1 MiB (TCP), the
 slowest single input took 42 ms (a burst of Ethernet frames), and a
 ZIP of 1 MiB entries peaked at 1 MiB.
 
+### Phase 7 so far
+
+Twenty pieces were built at the same time, each on piece 1's interfaces;
+they are merged in batches with one full run each. Nothing makes a sound
+yet: that needs the driver, the kernel's audio devices and the mixer
+(pieces 4, 5 and 6).
+
+- **1, the ground.** The interfaces of ARCHITECTURE.md as code, the
+  kernel's controller table whole (with injected controllers for tests),
+  every new crate and DLL as one that builds and loads, the harness's sound
+  step. What the plans' reviews changed afterwards is still to come.
+- **2, thread priorities and avrt.** SetThreadPriority, SetPriorityClass
+  and `avrt.dll` work, a waiting thread lends its priority to the holder of
+  a sleeping mutex, and a thread ready for 4 s without running gets a
+  boost. Not as on Windows: avrt's tasks are a table, not the registry's,
+  and those of the category High run at 23 (Windows: 23 to 26); task
+  indexes are good in one process; boost flags and the process's background
+  mode are only remembered. The mixer's priority, 24, is refused to all
+  until piece 5. The scheduler's speed was not compared with the old one's
+  (piece 22).
+- **3, timers.** High-resolution waitable timers, timer queues and
+  registered waits. The spread of a 1 ms timer is known from a busy host
+  only (Measurements). Not as on Windows: a mutex or an invalid handle in
+  RegisterWaitForSingleObject does not end the process; changing a periodic
+  timer of the persistent thread does not take back a callback already
+  queued; a signal that arrives just as its wait is unregistered may be
+  lost, and a wait that cannot start again for lack of memory stops
+  without a word.
+- **7, sample mathematics.** Conversions, mixing, the resampler, WAV and
+  ADPCM, the measuring tools. Not there: RF64, 64-bit float, 24-bit samples
+  in 32-bit containers marked as plain PCM. The folding of channels is
+  that of Windows's resampler, not compared with its live mixer.
+- **8, COM.** `ole32` for one process: apartments, class objects,
+  activation, marshaling within the process, streams on memory,
+  PROPVARIANT. There are no proxies: an interface goes to another apartment
+  only if its object marshals itself, else E_NOINTERFACE. Not there: the
+  neutral apartment, servers in other processes, structured storage, the
+  OLE clipboard, drag and drop. `ntdll` now says of a file that is no image
+  that it is a bad one, not a missing one.
+- **13, raw input and the captured mouse.** WM_INPUT for mice and
+  keyboards, ClipCursor, hidden cursors that stay hidden, mouse buttons 4
+  and 5, the horizontal wheel over USB, the media keys. Chosen, not
+  measured: the names, types and key counts of PS/2 devices, and that
+  sizing a window by its border ends a clip. A device that is unplugged
+  leaves raw input's list when its last user lets go of it.
+- **17, XAudio2's engine.** 504 scenes give the same samples as Windows bit
+  for bit. From 9 channels up the last bit may differ, and a NaN in a float
+  buffer becomes 0. Its DLLs are piece 18.
+- **Seen on the way and left:** `menutrack` differed from Windows in piece
+  1's full run (Windows painted the owner-drawn items of a menu once more
+  before the first key) and matches in the one above; why is not known. A kernel panic ("TLB shootdown ...
+  timed out") was seen once in piece 13's first full run and not in the
+  two after it; its cause is unknown. kernel32 has no SetErrorMode, so a
+  program that imports it does not start.
+
 ### Phase 6's leftovers
 
 What the review above listed instead of fixing, fixed on 2026-12-23. Each
@@ -1999,6 +2064,8 @@ and has a regression test. The most serious:
 | Messages (`w32msg.exe`) | On a quiet host: SendMessage within a thread ~0.12 µs, to another thread ~11-15 µs (mostly two cross-CPU wake-ups), PostMessage + PeekMessage ~1.7-1.9 µs (before piece 4's faster message path, on the same host: 0.12, 24 and 3.2 µs); about twice these on a busy host. The same program on the host's Windows, natively: 0.033, 7.3-8.7 and 1.3 µs |
 | Timer-driven wake-ups | up to ~1-2 ms late; this points to QEMU's host-timer granularity on Windows rather than the kernel. Not yet measured on hardware. |
 | Raw input (PS/2): from the interrupt to a waiting kernel thread | ~40-60 µs on average, ~0.3-0.5 ms at most (18 injected steps) |
+| A 1 ms high-resolution periodic timer (`hrtimer`, Phase 7 piece 3; four builds, a busy host; Windows beside it) | OpOS 1,337-1,365 µs on average, median 1,476-1,506, 99th percentile 2,502-3,006; Windows 1,329-1,382, 1,317-1,502 and 1,651-4,212. One-shot timers: OpOS 1,856-1,924 µs on average, Windows 1,484-1,553. An idle host's figure is still to be taken |
+| Waking a thread at priority 24 (`wake_latency`, Phase 7 piece 2; other tests running) | 14.5 µs on average on idle CPUs; 21.2 µs with hogs on every CPU, 88 µs at most |
 | USB raw input: from the transfer's interrupt to a waiting kernel thread | ~50-70 µs on average, ~0.3-0.55 ms at most (36 injected steps through the USB keyboard, mouse and tablet) |
 | USB enumeration (xHCI; keyboard, mouse, hub, a tablet behind it, a SuperSpeed storage adapter, a USB disk) | ~0.21-0.25 s from the controller's start until all five are configured (includes the hub's power-on wait and 100 ms debounce for its port); ~0.24-0.26 s with the USB disk as a sixth, its unit probed and found blank |
 | xHCI command (No Op) / control transfer (GET_DESCRIPTOR, 18 bytes) | ~2.8-3.0 µs / ~3-4 µs (averages over 600 and 300; 6.8 / 8 µs on a busy host) |
@@ -2134,7 +2201,7 @@ measured.
 | Real hardware | OpOS has only booted in QEMU. The xAPIC path, TSC-deadline mode, a real i8042, real SATA/NVMe and xHCI controllers, real USB devices and USB boot have never run. |
 | Timer precision | Not measured on real hardware. In QEMU on Windows, timer-driven wake-ups land up to ~2 ms late. |
 | TSC | Assumed invariant and synchronised across CPUs. Neither is checked yet. |
-| Scheduler | No CPU affinity masks (only "pinned to one CPU"), no priority inheritance, no load balancing beyond stealing by idle CPUs, no per-thread CPU-time limits. User threads all run at one priority. |
+| Scheduler | No CPU affinity masks (only "pinned to one CPU"), no load balancing beyond stealing by idle CPUs and moving a preempted thread to a CPU that runs something lower; the only CPU-time limit is the share of multimedia threads (80 % of each CPU). |
 | Network devices | virtio-net without offloads (checksums, merged receive buffers: piece 4) and without its control queue, so it passes every frame (no receive filter). The e1000e lets every multicast frame through (the stack names no groups yet), has no receive-side scaling, segmentation offload or VLANs, takes one MMIO write per frame sent (no batching), and counts no transmit errors the device reports (excess or late collisions) or missed frames (MPC). The classic `e1000` (82540EM) needs legacy interrupts and so ACPI's `_PRT` (an AML interpreter). A device that stops answering is given up on until the next boot (no reset and restart). A frame is refused while the link is down rather than queued. `RtlGenRandom`'s callers in other DLLs reach the kernel once per call (no per-process buffer). |
 | Disk drivers | One command in flight per queue (no queue depth). Device interrupts all go to the boot CPU (no interrupt remapping). A timed-out device goes offline instead of being reset and retried. No ATAPI (the CD drive is not usable after boot), no TRIM, no hot-plug of PCI disks (USB disks come and go). |
 | OpFS | No shared page cache: each volume has its own block cache, and every write goes through it. `fsck` checks but does not repair. Programs cannot create hard links; on a volume crafted to have them, deleting or renaming through one name can act on another name of the same file. A write longer than 1 MiB that fails with "too many extents" after its first step keeps the steps already written. File data overwritten in place is not journaled (ordered mode, as ext4 by default). No online resize, quotas, compression, alternate streams or security descriptors. |
@@ -2173,7 +2240,7 @@ measured.
 | App Store and installer | No release key yet: `desktop/pkg/keys/release.pub` holds no key, so only keys in the registry are trusted. To add it: run `cargo xtask store-key new <file outside the repository>` (it refuses a path inside it) and keep that file offline; `cargo xtask store-key public <file>` prints the public key's 64 hex digits; put them on a line of `release.pub` (every build then trusts it) or, for one system, `reg set HKLM\SOFTWARE\OpOS\Store\TrustedKeys OpOS-release <hex>`; sign with `cargo xtask store-sign` (`desktop/pkg/keys/README.md` has the steps). Never commit the private file. The test key (`desktop/pkg/keys/TEST-KEY-NOT-SECRET.seed`) is public by design and trusted only by the images the harness tests. Plain HTTP only (every byte is checked against a signature; HTTPS waits for TLS in Phase 11). One repository at a time; no dependencies between packages, no per-user installs, no downloads resumed, no icons in the list; `.msi` files and setup programs are not run. The first catalogue from a location is taken as it comes, and catalogues do not expire: a server that goes on serving the last one accepted hides updates unnoticed (an older one is refused). Older versions are refused too (`oppkg /force` allows one). An app that runs is not updated or removed until it is closed |
 | Windows and messages | No dialogs, menus, hooks, MDI (WS_EX_MDICHILD is refused), `BroadcastSystemMessage`. Frames and metrics are those of 96 DPI only. A `SendMessage` within a thread makes a system call to find the window's procedure (Windows reads it from memory shared with the kernel): see Measurements. `HWND_BROADCAST` sends with a 5-second timeout per window. Atom names compare without case for ASCII and Latin-1 only. kernel32 has no `GlobalAddAtom` family yet (the global atom table exists for property names). At most 65,533 windows at a time. |
 | Window surfaces and painting | A program that paints its own frame in WM_NCPAINT on a top-level window is not shown doing so (the compositor draws frames), except in the room WM_NCCALCSIZE gave its client area. Window tests compare client areas' pixels only. No `ScrollWindow(Ex)`, `ScrollDC`, `LockWindowUpdate`, `ExcludeUpdateRgn`, WM_SYNCPAINT or WM_PRINT. A class or own DC is rebuilt when it is fetched again, not when the window moves under it. BeginPaint on a child whose class has CS_PARENTDC clips to the update region, as Windows does while part of the child is invalid; when the whole child is, Windows gives it the parent's whole client area (measured: with and without WS_CLIPCHILDREN) and OpOS still the child's; `GetDCEx` without DCX_USESTYLE still takes out a window's siblings or children when its style says so (Windows does not). `GetDC(NULL)` gives a DC with no pixels (programs never draw on the screen; the compositor does). The surface is the window's size at 32 bits whatever the program asks; DPI is 96. A window's old surface stays mapped in its process for two resizes. |
-| Input routing | The US keyboard layout only: no other layouts, dead keys, IMEs or `LoadKeyboardLayout` (`ActivateKeyboardLayout` keeps the US one). No hooks (`SetWindowsHookEx`), `AttachThreadInput`, raw input for programs (`RegisterRawInputDevices`), `BlockInput` or `ClipCursor` (accepted, does nothing). Programs' own cursors and every system cursor but the arrow are recorded, not drawn (the compositor draws the arrow, or nothing). DefWindowProc does not track the mouse leaving the frame itself (Windows posts WM_NCMOUSELEAVE after a click on the caption); no WM_MOUSEMOVE is made up when a window moves under a still cursor; outline dragging is not done. `indrag`'s moves and sizes have not been compared with Windows (the build PC drags outlines). `GetKeyState` and `GetAsyncKeyState` are system calls (~0.9 µs; Windows reads shared memory in ~1-3 ns). |
+| Input routing | The US keyboard layout only: no other layouts, dead keys, IMEs or `LoadKeyboardLayout` (`ActivateKeyboardLayout` keeps the US one). No hooks (`SetWindowsHookEx`), `AttachThreadInput` or `BlockInput`. Programs' own cursors and every system cursor but the arrow are recorded, not drawn (the compositor draws the arrow, or nothing). DefWindowProc does not track the mouse leaving the frame itself (Windows posts WM_NCMOUSELEAVE after a click on the caption); no WM_MOUSEMOVE is made up when a window moves under a still cursor; outline dragging is not done. `indrag`'s moves and sizes have not been compared with Windows (the build PC drags outlines). `GetKeyState` and `GetAsyncKeyState` are system calls (~0.9 µs; Windows reads shared memory in ~1-3 ns). |
 | Activation and focus | Only the rules measured with OpOS's own windows: when the active window hides or goes and neither its owner nor the next window below it in the z-order is one of the thread's windows that can take it, the foreground goes to nobody (Windows gives it to that window or another program's, at its own pace); `SetForegroundWindow` for another thread's window changes the state only (no messages to that thread); no foreground lock (any program may take the foreground with `SetForegroundWindow`; a window that activates itself takes it only if its thread has it, nobody has it, its thread got the last input or the foreground process started its process), no `AllowSetForegroundWindow`, `LockSetForegroundWindow`, `AttachThreadInput` or flashing. There is no topmost band: HWND_TOPMOST and HWND_NOTOPMOST act as HWND_TOP. |
 | Standard controls | An edit control's margins are a third and a half of the font's average width, which is Windows's rule for OpOS's own fonts only: Windows takes them from each font's own data (measured: 0 for "MS Shell Dlg" and bitmap fonts, 3 for Segoe UI at 12 pixels, 2 and 1 for Courier New at 16), so in dialogs that ask for "MS Shell Dlg" OpOS's text starts 1-2 pixels further right (ChooseColor's three-digit boxes cut their last digit). `GetScrollInfo(SB_CTL)` of a window that is no scroll bar answers 1 on Windows, 0 on OpOS. Not done: `EM_SETHANDLE`/`EM_GETHANDLE` (the edit keeps its text itself), `LB_DIR`/`CB_DIR` (LB_ERR), the edit control's IME and right-to-left text, the combo box's `WM_MOUSEWHEEL`, ComboBoxEx and the common controls (comctl32). The look is the theme's, not Windows's (ARCHITECTURE lists the differences); an edit control draws the DEL character as the font's glyph, where Windows's falls back to another font. Some edges are not measured: whether BM_SETCHECK moves WS_TABSTOP between radio buttons, a drop-down combo box's selection while its list is dragged over, its notifications for CB_SHOWDROPDOWN FALSE. |
 | Menus and accelerators | Left out: MNS_AUTODISMISS, MNS_DRAGDROP, MNS_MODELESS, menus that scroll (`cyMax`, a popup taller than the screen), WM_MENURBUTTONUP, WM_MENUDRAG and WM_MENUGETOBJECT, TPM_RECURSE, the menu animations, `TrackPopupMenuEx`'s exclusion rectangle (accepted, not used) and MDI's window menu. The mouse in menus (hovering, clicks on the bar and in popups, a click outside) is not compared with Windows: the C programs drive menus with keys. A popup's owner-drawn items get ODS_NOACCEL unless the keyboard opened the menu; on Windows it varies with the host's keyboard cues (two runs of `menutrack` on the build PC differed), so the test leaves the bit out. A program's own bitmaps in items are drawn plainly (no checked or disabled looks). The look is the theme's (a light panel with a border, rounded highlights), not Windows's; one keyboard-cue flag for all menu bars instead of each window's UI state. |
@@ -2194,9 +2261,9 @@ Everything else in the specification is not started. Planned phases are in
 | Area | Items | Planned phase |
 | --- | --- | --- |
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as does `SetSystemTime` (`GetProcessTimes` and `GetThreadTimes` work since piece 14); `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
-| Windows, beyond Phase 4 | The older wait and timer queue functions (`RegisterWaitForSingleObject`, `CreateTimerQueueTimer`), thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM | 4-6 |
+| Windows, beyond Phase 4 | Thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM between processes | 4-6 |
 | Networking | Phase 6 is built (see Works). IP-level socket options (IP_TTL, IP_TOS, IP_MULTICAST_*, IP_HDRINCL, IP_PKTINFO and the like: getsockopt and setsockopt answer WSAENOPROTOOPT), which the roadmap's piece 13 did not include, are not planned in a phase yet. Not in piece 6: layered service providers, WSAPoll over more than 1,024 entries, TransmitFile of more than 64 MiB in one call, TransmitPackets, WSAIoctl's routing and multicast codes; a refused connection is tried twice more, 500 ms apart (Windows took 2 s on 127.0.0.1 on the build PC); GetAddrInfoExW with an OVERLAPPED finishes before it returns. Not in piece 8: scope ids in programs' addresses are not read (a link-local destination goes out of the interface that knows the neighbour, else the first), IPv6 checksum offload, DHCPv6, temporary addresses (RFC 8981), IPv6 static addresses and routes from the registry, multicast sockets. Not in piece 7: a cache shared by processes (no DNS client service), DnsQuery's other functions (DnsQueryEx, DnsModifyRecordsInSet...), GetHostNameW, the services file read from disk (a built-in table), LLMNR, mDNS and NetBIOS names. Not in piece 5: out-of-band data (SIOCATMARK always says none; MSG_OOB sends are refused). Not in piece 4: virtio-net's checksum offloads run only over a tap backend (not in the harness), the control queue and its receive filter, TCP segmentation offload, ECN, timestamps offered on active opens (Windows does not offer them either). Not in piece 2: DHCPRELEASE and DHCPINFORM, ICMP redirects (ignored), forwarding between interfaces, joining multicast groups. Not in piece 11: GetAdaptersAddresses lists no multicast or anycast addresses and no WINS servers; the routes iphlpapi reports are drawn in Windows's shape from the stack's addresses and gateways, not read from its table; the module table classes carry no module information; IcmpSendEcho's TOS is not sent; NotifyIpInterfaceChange's thread looks for changes every 100 ms; `ipconfig` has no `/release`, `/renew` or DNS cache options, `netstat` no `-s`, and without `-n` netstat names only remote addresses; OpOS's `ping.exe` run on Windows from the build folder cannot open an ICMP handle (error 8): Windows loads OpOS's own `iphlpapi.dll` beside it (it is not one of Windows's KnownDLLs), whose AFD open fails on Windows's AFD. TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
-| Audio & input | Planned in twenty-two pieces, twenty of them at once, none built: thread priorities and avrt, the HD Audio driver, the mixer (`audiodg.exe`), COM's `ole32`, WASAPI, winmm, DirectSound, XAudio2, USB gamepads with XInput, DirectInput and raw input, volume control, a Sound page and system sounds. Not in the plan: recording from microphones, HDMI audio, USB headsets, MIDI, exclusive mode | 7 |
+| Audio & input | Being built (Phase 7 so far, above). Still to be merged: the HD Audio driver, the kernel's audio devices, the mixer (`audiodg.exe`), WASAPI, winmm, DirectSound, XAudio2's DLLs, USB gamepads with XInput and DirectInput, volume control, a Sound page and system sounds. Not in the plan: recording from microphones, HDMI audio, USB headsets, MIDI, exclusive mode | 7 |
 | GPU | GPU drivers beyond the firmware framebuffer, own graphics layer | 8 |
 | Gaming | Direct3D 9/10/11/12 translation, Game Mode | 9 |
 | Drivers | NT-compatible kernel-mode driver model | 10 |

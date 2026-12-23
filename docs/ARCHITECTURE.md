@@ -5687,6 +5687,38 @@ transfers), more than two channels out, and recording.
 * **Idle:** ten seconds after the last stream stops, the device stops and
   the mixer sleeps without a timer, so silence costs no processor time.
 
+### Priorities and timers (pieces 2 and 3 built)
+
+| Priority | Who |
+| --- | --- |
+| 1 to 15 | programs, by class and level as on Windows |
+| 16 | the kernel's service threads (network, USB, display, input) |
+| 17 | the balancer: a thread ready for 4 s without running gets 15 for 6 ms |
+| 16 to 23 | multimedia threads (`avrt.dll`) |
+| 24 | the mixer alone |
+| 30 | the timers thread |
+
+* **One place** (`sched/priority.rs`) joins a thread's base priority, its
+  boost, its multimedia priority and what waiting threads lend it, under
+  one lock (`KEY`) that neither a plain context switch nor an uncontended
+  mutex takes. Lock order: a process's threads, `KEY`, a run queue; no
+  thread is switched while one is held. Whoever queues or runs a thread
+  notes where it is and then reads the priority; whoever changes the
+  priority stores it and then looks where the thread is, so one of the two
+  sees the other.
+* **Sleeping mutexes** lend their holder the waiters' priority, along
+  chains, and wake the highest waiter first. A holder that a multimedia
+  thread waits for is not charged to the share.
+* **The share.** Multimedia threads have 80 % of each processor in every
+  10 ms and run at 4 after that. What a late timer interrupt let them run
+  too long is owed, for at most four periods.
+* **Timers.** Every timer is as exact as a high-resolution one; the flag
+  only changes what the timer refuses. Periodic timers keep their rhythm
+  however late one expiry is, and timers due together fire in the order of
+  their due times. Timer queues and registered waits (`kernel32`'s
+  `timerq.rs`) run on ntdll's thread pool; callbacks that ask for the
+  timer, wait or persistent thread share one thread per process.
+
 ### The interfaces
 
 Everything two pieces share is written out here, so that the pieces on
@@ -6405,69 +6437,35 @@ impl Field {
 Values of a report are read here alone, in the kernel and in `hid.dll`.
 Until piece 9's `parse` is in, piece 12 builds a `Descriptor` by hand.
 
-#### XAudio2's engine (`audio/xaudio`, `opos-xaudio`; piece 17, used by 18)
+#### XAudio2's engine (`audio/xaudio`, `opos-xaudio`; piece 17 built it, 18 uses it)
 
-```rust
-pub const QUANTUM: usize = 100; // passes a second
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Voice(pub u32); // never used again
-pub struct Format { pub channels: u32, pub rate: u32, pub sample: Sample }
-pub struct Route { pub to: Voice, pub filter: bool }
-#[derive(Clone, Copy)]
-pub struct Filter { pub kind: u32, pub frequency: f32, pub one_over_q: f32 }
-/// XAUDIO2_BUFFER; the owner keeps the bytes until BufferEnd.
-pub struct Buffer {
-    pub flags: u32, pub bytes: *const u8, pub len: u32,
-    pub play: (u32, u32), pub looped: (u32, u32), pub loops: u32, pub context: usize,
-}
-/// Setters take XAudio2's OperationSet: 0 acts now, others at `commit`.
-pub enum Set<'a> {
-    Outputs(&'a [Route]),
-    Matrix { to: Option<Voice>, from: u32, into: u32, gains: &'a [f32] },
-    Volume(f32), Channels(&'a [f32]), Ratio(f32), Rate(u32),
-    Filter(Filter), OutputFilter(Voice, Filter),
-    Effect { index: u32, on: bool }, Parameters { index: u32, bytes: &'a [u8] },
-    Start, Stop { tails: bool }, ExitLoop,
-}
-pub enum Event { // in XAudio2's order, from within `run`
-    PassStart, PassEnd, VoicePassStart(Voice, u32), VoicePassEnd(Voice),
-    BufferStart(Voice, usize), BufferEnd(Voice, usize), LoopEnd(Voice, usize), StreamEnd(Voice),
-}
-pub trait Effect {
-    fn channels(&self) -> (u32, u32); // in and out
-    fn run(&mut self, input: &[f32], out: &mut [f32], on: bool) -> bool; // out holds sound
-    fn parameters(&mut self, bytes: &[u8]);
-    fn read(&self, out: &mut [u8]); // GetEffectParameters
-}
-impl Engine {
-    pub fn new() -> Engine;
-    pub fn master(&mut self, channels: u32, rate: u32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
-    pub fn submix(&mut self, channels: u32, rate: u32, stage: u32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
-    pub fn source(&mut self, format: &Format, flags: u32, max_ratio: f32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
-    /// SetEffectChain.
-    pub fn effects(&mut self, voice: Voice, effects: Vec<Box<dyn Effect>>) -> Result<(), Error>;
-    pub fn parameters(&self, voice: Voice, index: u32, out: &mut [u8]) -> Result<(), Error>;
-    pub fn destroy(&mut self, voice: Voice) -> Result<(), Error>; // InUse: another sends to it
-    pub fn set(&mut self, voice: Voice, what: Set, operation: u32) -> Result<(), Error>;
-    pub fn commit(&mut self, operation: u32);
-    pub fn submit(&mut self, voice: Voice, buffer: Buffer) -> Result<(), Error>;
-    pub fn flush(&mut self, voice: Voice) -> Result<(), Error>;
-    pub fn end_of_stream(&mut self, voice: Voice) -> Result<(), Error>;
-    /// What is current, how many buffers are queued, samples played.
-    pub fn state(&self, voice: Voice) -> Option<(usize, u32, u64)>;
-    /// One pass: the master's frames of a hundredth of a second.
-    pub fn run(&mut self, out: &mut [f32], event: &mut dyn FnMut(&mut Engine, Event));
-}
-```
+The types and every call are in `audio/xaudio/src/{lib,engine}.rs`. What a
+user of it must know:
 
-At each event the engine is consistent, and the callback may call anything
-on it but `run` and `destroy`, as programs do in OnBufferEnd: a buffer
-submitted there goes on in the same pass, without a gap. A voice made
-without routes goes to the master, as on Windows. The engine
-takes no locks and starts no thread: the DLL owns both, turns `Error` into
-XAudio2's codes, decodes ADPCM before `submit`, and writes the wrappers for
-the effects of programs. Piece 17's stand-in makes silence and passes, enough
-for the DLL's objects, errors and callbacks.
+* **Making voices.** `master`, `submix` and `source` take their effects,
+  and the last two their routes (none: to the master). `effects` and
+  `destroy` give the old effects back. `Error` says why a call was refused;
+  the DLL has XAudio2's code for each.
+* **Setters** (`set`) take XAudio2's operation set: 0 acts now, others at
+  `commit`. While the engine is stopped everything acts at once.
+* **`run(out, event)`** is one pass, a hundredth of a second
+  (`with_quantum(8, 375)` makes passes of 1,024 frames at 48 kHz). `event`
+  is called in XAudio2's order and gets the engine too, so a buffer
+  submitted from BufferEnd goes on in the same pass, without a gap. Routes,
+  effects, a new master and `destroy` are refused with `Busy` during a pass.
+* **`Event::Effects`** comes when a voice's effects are due, with the
+  engine out of the way: the DLL calls `Aside::run` without its locks, as a
+  program's effect may wait for them. If it does not, the engine runs them.
+* **Gains glide** to a new value in the first millisecond of a pass, as
+  Windows's do, and are there at once after a pass without sound.
+
+The engine takes no locks, starts no thread and has no clock: the DLL owns
+those, decodes ADPCM before `submit`, holds back what other threads ask for
+during a pass, and writes the wrappers for the effects of programs.
+
+How it was compared: `tests/windows/record.cpp` plays scenes on Windows
+without a sound and prints callbacks, states, refusals and the bits of
+every sample; `tests/recordings.rs` replays the 504 recordings.
 
 #### Smaller seams
 

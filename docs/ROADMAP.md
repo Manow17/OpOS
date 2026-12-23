@@ -1515,7 +1515,7 @@ by themselves. Nothing is installed on the host, nothing changes its sound
 settings, and no test makes a sound: QEMU's sound card writes a WAV file,
 and programs run on Windows play only silence.
 
-1. **The ground.** The definitions of ARCHITECTURE.md's "The interfaces"
+1. **The ground.** *(built)* The definitions of ARCHITECTURE.md's "The interfaces"
    in files of their own, refusing honestly; the kernel's controller table
    whole, with injected controllers; every new crate and DLL as an empty
    one that builds, with all its dependencies on other crates (so
@@ -1531,7 +1531,7 @@ and programs run on Windows play only silence.
    harness.
    *Exit:* the whole suite passes; every new DLL loads; a C program reads an
    injected controller back; the two new steps run, empty.
-2. **Thread priorities and avrt.** The scheduler has 32 priorities, but
+2. **Thread priorities and avrt.** *(built)* The scheduler has 32 priorities, but
    every user thread runs at 8 and `SetThreadPriority` refuses anything
    else, so no program could keep a sound deadline. Priorities that change
    while a thread runs, waits or is queued; `SetThreadPriority`,
@@ -1549,7 +1549,7 @@ and programs run on Windows play only silence.
    a high waiter), the starved thread's boost, the share limit; C programs
    compared with Windows (every class and level read back, errors, avrt's
    results); OPOS-METRIC `wake_latency`.
-3. **Timers.** High-resolution waitable timers, CreateTimerQueueTimer and
+3. **Timers.** *(built)* High-resolution waitable timers, CreateTimerQueueTimer and
    its family, RegisterWaitForSingleObject and its family, on the thread
    pool that is there. The kernel's timer thread runs above every program,
    or a busy thread of piece 2's would hold all timers up.
@@ -1608,7 +1608,7 @@ and programs run on Windows play only silence.
    period is missed that the time stamps do not blame on the host; no
    interrupts once nothing has played for ten seconds; OPOS-METRIC
    `audio_latency`, `audio_mix` and `audio_glitches`.
-7. **Sample mathematics.** `opos-audio` (`audio/dsp`, no_std, used by
+7. **Sample mathematics.** *(built)* `opos-audio` (`audio/dsp`, no_std, used by
    user-mode code only since the kernel has no floating point): conversions
    between 8, 16, 24 and 32-bit integers and float, channel matrices,
    volumes that ramp without clicks, mixing with saturation (scalar and
@@ -1623,7 +1623,7 @@ and programs run on Windows play only silence.
    100 dB down, and gives the same samples however its input is cut;
    mutated WAV files give errors and no panic; a figure for streams mixed
    and resampled per millisecond.
-8. **COM: ole32.** CoInitialize(Ex) and CoUninitialize with apartments
+8. **COM: ole32.** *(built)* CoInitialize(Ex) and CoUninitialize with apartments
    counted per thread and Windows's errors, CoCreateInstance and
    CoGetClassObject for in-process servers (from `HKCR\CLSID`, HKCU before
    HKLM, then OpOS's own classes), CoRegisterClassObject within the
@@ -1693,7 +1693,7 @@ and programs run on Windows play only silence.
     injected controllers read exactly. *With pads:* one scripted pad read
     through DirectInput, raw input with HidP_* and XInput at once, all
     agreeing.
-13. **Raw input and the captured mouse.** RegisterRawInputDevices, WM_INPUT
+13. **Raw input and the captured mouse.** *(built)* RegisterRawInputDevices, WM_INPUT
     and WM_INPUT_DEVICE_CHANGE, GetRawInputData, GetRawInputBuffer, the device
     lists and their information, for mice and keyboards (RIDEV_NOLEGACY,
     RIDEV_INPUTSINK, RIDEV_REMOVE); ClipCursor that confines the cursor, and a
@@ -1745,7 +1745,7 @@ and programs run on Windows play only silence.
     capabilities, statuses, notifications' order, parameters read back);
     host tests: pan and volume within rounding of their documented curves.
     *With sound:* a streaming buffer's samples exact in the WAV.
-17. **XAudio2's engine.** `opos-xaudio` (`audio/xaudio`, no_std, tested on
+17. **XAudio2's engine.** *(built)* `opos-xaudio` (`audio/xaudio`, no_std, tested on
     the host): source, submix and mastering voices, routes and output
     matrices, buffer queues with loops, frequency ratios, the
     state-variable filter, effect chains, operation sets, callbacks' order.
