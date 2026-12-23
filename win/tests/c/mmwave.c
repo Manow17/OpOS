@@ -284,10 +284,12 @@ static void speeds(void)
         waveOutReset(h);
         UINT r = waveOutSetPlaybackRate(h, rates[i]);
         double begin = now();
-        put(0, MS(160), 0, 0);
+        /* Two seconds take one, or a fifth of a second twice that. */
+        DWORD bytes = i ? MS(200) : MS(2000);
+        put(0, bytes, 0, 0);
         double took = finished(0, begin);
-        printf("  %lx: %u, not too soon %s\n", (unsigned long)rates[i], r, yes(took > (i ? 280 : 50)));
-        settled("then", MS(160));
+        printf("  %lx: %u, not too soon %s, not too late %s\n", (unsigned long)rates[i], r, yes(took > (i ? 360 : 900)), yes(i || took < 1700));
+        settled("then", bytes);
     }
     waveOutSetPlaybackRate(h, 0x10000);
 }
