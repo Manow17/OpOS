@@ -243,9 +243,11 @@ fn refresh() -> Result<(), i32> {
         (0, true) => Ok(()),
         (0, false) => start(),
         (_, idle) => {
+            // (SMTO_BLOCK: a message for this thread that came in between
+            // could bring it here again, to wait for itself.)
             // SAFETY: a message to our own window; its thread never waits
             // for this one.
-            unsafe { sys::SendMessageW(window, if idle { WM_END } else { WM_REFRESH }, 0, 0) };
+            unsafe { sys::SendMessageTimeoutW(window, if idle { WM_END } else { WM_REFRESH }, 0, 0, 1, u32::MAX, core::ptr::null_mut()) };
             Ok(())
         }
     }

@@ -2,6 +2,8 @@
    their input from a thread of DirectInput's own, which there is only while
    one of them is acquired: here it comes and goes as fast as it can while
    other threads keep the processors busy, and every Acquire must succeed.
+   Then one device is acquired by a window's procedure, for a message that
+   another thread sends while this one acquires the other device.
 
    Nothing is read and no window is shown: the test may run while the PC is
    in use. */
@@ -36,18 +38,36 @@ static IDirectInputDevice8A *ready(IDirectInput8A *di, const GUID *g, const DIDA
     return d;
 }
 
-/* Acquires and gives up the only device for `ms`: the first Acquire that
-   does not succeed, or DI_OK. */
+/* Acquires and gives up a device for `ms`, once at least: the first Acquire
+   that does not succeed, or DI_OK. */
 static HRESULT come_and_go(IDirectInputDevice8A *d, DWORD ms)
 {
     DWORD start = GetTickCount();
-    while (GetTickCount() - start < ms) {
-        HRESULT hr = IDirectInputDevice8_Acquire(d);
-        if (hr != DI_OK)
-            return hr;
+    HRESULT hr;
+    do {
+        hr = IDirectInputDevice8_Acquire(d);
         IDirectInputDevice8_Unacquire(d);
-    }
-    return DI_OK;
+    } while (hr == DI_OK && GetTickCount() - start < ms);
+    return hr;
+}
+
+static IDirectInputDevice8A *mouse;
+static int nested;
+
+static LRESULT CALLBACK procedure(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m != WM_APP)
+        return DefWindowProcA(h, m, w, l);
+    if (IDirectInputDevice8_Acquire(mouse) == DI_OK && IDirectInputDevice8_Unacquire(mouse) == DI_OK)
+        nested++;
+    return 0;
+}
+
+static DWORD WINAPI sender(void *window)
+{
+    while (!over)
+        SendMessageA(window, WM_APP, 0, 0);
+    return 0;
 }
 
 int main(void)
@@ -63,6 +83,26 @@ int main(void)
     HR("Acquire each time", come_and_go(k, 3000));
     over = 1;
     WaitForMultipleObjects(6, threads, TRUE, INFINITE);
+
+    puts("-- one device while a message asks for the other");
+    HWND w = dp_window("dithread");
+    SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)procedure);
+    mouse = ready(di, &GUID_SysMouse, &c_dfDIMouse);
+    over = 0;
+    threads[0] = CreateThread(NULL, 0, sender, w, 0, NULL);
+    DWORD start = GetTickCount();
+    HRESULT hr = DI_OK;
+    while (hr == DI_OK && GetTickCount() - start < 1000) {
+        hr = come_and_go(k, 0);
+        dp_pump();
+    }
+    over = 1;
+    while (MsgWaitForMultipleObjects(1, threads, FALSE, INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0)
+        dp_pump();
+    HR("Acquire each time", hr);
+    printf("and in the procedure: %d\n", nested != 0);
+    IDirectInputDevice8_Release(mouse);
+    DestroyWindow(w);
 
     IDirectInputDevice8_Release(k);
     IDirectInput8_Release(di);

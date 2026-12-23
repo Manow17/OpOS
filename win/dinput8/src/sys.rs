@@ -39,7 +39,7 @@ unsafe extern "system" {
     pub fn GetMessageW(message: *mut Message, window: usize, first: u32, last: u32) -> i32;
     pub fn DispatchMessageW(message: *const Message) -> isize;
     pub fn PostQuitMessage(code: i32);
-    pub fn SendMessageW(window: usize, message: u32, wparam: usize, lparam: isize) -> isize;
+    pub fn SendMessageTimeoutW(window: usize, message: u32, wparam: usize, lparam: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
     pub fn PostMessageW(window: usize, message: u32, wparam: usize, lparam: isize) -> i32;
     pub fn GetMessageTime() -> i32;
     pub fn GetAsyncKeyState(key: i32) -> i16;
