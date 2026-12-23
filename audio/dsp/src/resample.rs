@@ -20,12 +20,19 @@
 //!   Its length stays what it was, so the latency does not jump; far above
 //!   the first ratio its slope is therefore less steep than it could be.
 //!
+//! The table and the window are the same for all resamplers of the same
+//! rates, so those of a process share them (`Shelf`): 32 streams at
+//! 44.1 kHz hold 205 KB instead of 6.6 MB.
+//!
 //! The place in time is kept in whole frames, phases and 2^-64 of a phase:
 //! it does not drift, and an output frame depends only on its number and on
 //! the input, not on how the calls cut either of them.
 
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use opos_rtl::math;
 
 /// Input frames each output frame hears, when the output's rate is not the
@@ -62,8 +69,8 @@ pub struct Resampler {
     made_ratio: f64,
     made_cutoff: f64,
     made_step: Step,
-    /// `phases + 1` rows of `taps`: the filter at `made_cutoff`.
-    table: Vec<f32>,
+    /// The filter at `made_cutoff`, and the window of any other.
+    filters: Arc<Filters>,
     /// What computes a filter when the table does not serve.
     design: Design,
     computed: bool,
@@ -86,12 +93,16 @@ impl Resampler {
     /// A resampler for `channels` interleaved channels (1 to 64) from the
     /// rate `from` to the rate `to`. It starts after silence.
     pub fn new(channels: usize, from: u32, to: u32) -> Resampler {
+        Resampler::sharing(channels, from, to, &IN_USE)
+    }
+
+    fn sharing(channels: usize, from: u32, to: u32, shelf: &Shelf) -> Resampler {
         let channels = channels.clamp(1, MOST_CHANNELS);
         let (from, to) = if from == 0 || to == 0 { (1, 1) } else { (from, to) };
         let made_ratio = f64::from(from) / f64::from(to);
         let made_cutoff = cutoff(made_ratio);
         let stretch = made_ratio.clamp(1.0, LONGEST);
-        let taps = ((TAPS as f64 * stretch) as usize).next_multiple_of(8);
+        let taps = taps(stretch);
 
         // Rows on every place the rates ask for, if they are few enough.
         let common = gcd(from, to);
@@ -106,12 +117,6 @@ impl Resampler {
             step(made_ratio, phases)
         };
 
-        let mut design = Design::new(taps, stretch);
-        design.set_cutoff(made_cutoff);
-        let mut table = vec![0.0; (phases + 1) * taps];
-        for (i, row) in table.chunks_exact_mut(taps).enumerate() {
-            design.filter(i as f64 / phases as f64, row);
-        }
         let room = 2 * taps + ROOM;
         Resampler {
             channels,
@@ -120,8 +125,8 @@ impl Resampler {
             made_ratio,
             made_cutoff,
             made_step,
-            table,
-            design,
+            filters: shelf.get(made_ratio.max(1.0), phases),
+            design: Design::new(taps),
             computed: false,
             step: made_step,
             ahead: 1,
@@ -227,12 +232,12 @@ impl Resampler {
         let part = self.sub as f64 / TWO_64;
         let row = self.phase * self.taps;
         let filter: &[f32] = if self.computed {
-            self.design.filter((self.phase as f64 + part) / self.phases as f64, &mut self.filter);
+            self.design.filter(&self.filters.window, (self.phase as f64 + part) / self.phases as f64, &mut self.filter);
             &self.filter
         } else if self.sub == 0 {
-            &self.table[row..row + self.taps]
+            &self.filters.table[row..row + self.taps]
         } else {
-            let (a, b) = self.table[row..row + 2 * self.taps].split_at(self.taps);
+            let (a, b) = self.filters.table[row..row + 2 * self.taps].split_at(self.taps);
             let part = part as f32;
             for ((f, a), b) in self.filter.iter_mut().zip(a).zip(b) {
                 *f = a + part * (b - a);
@@ -251,6 +256,12 @@ const TWO_64: f64 = 18_446_744_073_709_551_616.0;
 /// frequencies, in parts of the input's.
 fn cutoff(ratio: f64) -> f64 {
     if ratio > 1.0 { 1.0 / ratio } else { 1.0 }
+}
+
+/// Input frames each output frame hears, for `stretch` input frames an
+/// output frame (at least 1).
+fn taps(stretch: f64) -> usize {
+    ((TAPS as f64 * stretch) as usize).next_multiple_of(8)
 }
 
 fn step(ratio: f64, phases: usize) -> Step {
@@ -277,6 +288,109 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     (a + c) + (b + d)
 }
 
+/// What takes long to compute and never changes. It depends only on how many
+/// input frames pass for an output frame, where that is more than one, and
+/// on the number of phases: every rate that divides 44.1 kHz shares one.
+struct Filters {
+    /// Input frames for an output frame, at least 1.
+    ratio: f64,
+    phases: usize,
+    window: Window,
+    /// `phases + 1` rows of the filter at that ratio's cut-off.
+    table: Vec<f32>,
+}
+
+impl Filters {
+    fn new(ratio: f64, phases: usize) -> Filters {
+        let stretch = ratio.min(LONGEST);
+        let taps = taps(stretch);
+        let window = Window::new(taps, stretch);
+        let mut design = Design::new(taps);
+        design.set_cutoff(cutoff(ratio));
+        let mut table = vec![0.0; (phases + 1) * taps];
+        for (i, row) in table.chunks_exact_mut(taps).enumerate() {
+            design.filter(&window, i as f64 / phases as f64, row);
+        }
+        Filters { ratio, phases, window, table }
+    }
+}
+
+/// The filters in use in this process (a DLL has its own).
+static IN_USE: Shelf = Shelf::new();
+
+/// The filters that resamplers hold, for the next one that needs the same.
+/// They go with the last resampler that holds them.
+///
+/// Nobody waits here: whoever finds another thread at the list computes a
+/// filter of its own and does not share it. A thread can be held up or ended
+/// in the middle, and one that matters more must not wait for it.
+struct Shelf {
+    taken: AtomicBool,
+    list: UnsafeCell<Vec<Weak<Filters>>>,
+}
+
+// SAFETY: only the thread that set `taken` reaches the list, and any thread
+// may use and drop what is in it.
+unsafe impl Sync for Shelf {}
+
+impl Shelf {
+    const fn new() -> Shelf {
+        Shelf { taken: AtomicBool::new(false), list: UnsafeCell::new(Vec::new()) }
+    }
+
+    /// Runs `f` with the list, unless somebody is at it.
+    fn with<R>(&self, f: impl FnOnce(&mut Vec<Weak<Filters>>) -> R) -> Option<R> {
+        if self.taken.swap(true, Ordering::Acquire) {
+            return None;
+        }
+        // SAFETY: `taken` is ours, and a call from within `f` ends above.
+        let r = f(unsafe { &mut *self.list.get() });
+        self.taken.store(false, Ordering::Release);
+        Some(r)
+    }
+
+    fn get(&self, ratio: f64, phases: usize) -> Arc<Filters> {
+        let find = |list: &mut Vec<Weak<Filters>>| list.iter().filter_map(Weak::upgrade).find(|f| f.ratio == ratio && f.phases == phases);
+        if let Some(found) = self.with(find).flatten() {
+            return found;
+        }
+        // Nobody is kept from the list by this.
+        let new = Arc::new(Filters::new(ratio, phases));
+        let quicker = self.with(|list| {
+            let found = find(list);
+            if found.is_none() {
+                list.retain(|f| f.strong_count() > 0);
+                list.push(Arc::downgrade(&new));
+            }
+            found
+        });
+        quicker.flatten().unwrap_or(new)
+    }
+}
+
+/// The Kaiser window at every place between two frames.
+struct Window {
+    /// `rows + 1` rows of `taps`, interpolated between.
+    gains: Vec<f32>,
+    rows: usize,
+}
+
+impl Window {
+    fn new(taps: usize, stretch: f64) -> Window {
+        let rows = (WINDOW_ROWS as f64 / stretch) as usize + 1;
+        let half = (taps / 2) as f64;
+        let scale = 1.0 / bessel(BETA * BETA / 4.0);
+        let mut gains = vec![0.0; (rows + 1) * taps];
+        for (i, row) in gains.chunks_exact_mut(taps).enumerate() {
+            for (j, w) in row.iter_mut().enumerate() {
+                let t = (j as f64 + 1.0 - half - i as f64 / rows as f64) / half;
+                *w = (scale * bessel(BETA * BETA / 4.0 * (1.0 - t * t).max(0.0))) as f32;
+            }
+        }
+        Window { gains, rows }
+    }
+}
+
 /// Computes the filter for a cut-off and a place between two frames.
 ///
 /// Its core, sin(pi c (k - f)) for every whole k, is taken apart into
@@ -284,9 +398,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// sine and cosine of `f` for each place.
 struct Design {
     taps: usize,
-    /// `rows + 1` rows of the window, interpolated between.
-    window: Vec<f32>,
-    rows: usize,
+    /// 0 before the first `set_cutoff`.
     cutoff: f64,
     /// sin(pi c k) and cos(pi c k) for k from `-taps / 2` to `taps / 2`.
     sin: Vec<f32>,
@@ -296,18 +408,8 @@ struct Design {
 }
 
 impl Design {
-    fn new(taps: usize, stretch: f64) -> Design {
-        let rows = (WINDOW_ROWS as f64 / stretch) as usize + 1;
-        let half = (taps / 2) as f64;
-        let scale = 1.0 / bessel(BETA * BETA / 4.0);
-        let mut window = vec![0.0; (rows + 1) * taps];
-        for (i, row) in window.chunks_exact_mut(taps).enumerate() {
-            for (j, w) in row.iter_mut().enumerate() {
-                let t = (j as f64 + 1.0 - half - i as f64 / rows as f64) / half;
-                *w = (scale * bessel(BETA * BETA / 4.0 * (1.0 - t * t).max(0.0))) as f32;
-            }
-        }
-        Design { taps, window, rows, cutoff: 0.0, sin: vec![0.0; taps + 1], cos: vec![0.0; taps + 1], raw: vec![0.0; taps] }
+    fn new(taps: usize) -> Design {
+        Design { taps, cutoff: 0.0, sin: vec![0.0; taps + 1], cos: vec![0.0; taps + 1], raw: vec![0.0; taps] }
     }
 
     fn set_cutoff(&mut self, cutoff: f64) {
@@ -325,12 +427,12 @@ impl Design {
 
     /// The filter for an output frame `place` (0 to 1) after the frame at
     /// `taps / 2 - 1`. Its sum is 1, so a constant input stays as it is.
-    fn filter(&mut self, place: f64, out: &mut [f32]) {
+    fn filter(&mut self, window: &Window, place: f64, out: &mut [f32]) {
         let n = self.taps;
-        let at = place * self.rows as f64;
-        let row = (at as usize).min(self.rows - 1);
+        let at = place * window.rows as f64;
+        let row = (at as usize).min(window.rows - 1);
         let part = (at - row as f64) as f32;
-        let (w0, w1) = self.window[row * n..(row + 2) * n].split_at(n);
+        let (w0, w1) = window.gains[row * n..(row + 2) * n].split_at(n);
 
         // Count from the nearer of the two frames: `f` is then at most a
         // half, and only the frame counted from can be near the place.
@@ -565,6 +667,58 @@ mod tests {
             let mut alone = vec![0.0; 1000];
             assert_eq!(Resampler::new(1, 44_100, 48_000).run(part, &mut alone).1, made);
             assert!((0..made).all(|i| out[i * 5 + c] == alone[i]));
+        }
+    }
+
+    #[test]
+    fn equal_filters_are_made_once() {
+        let shelf = Shelf::new();
+        let (a, b) = (shelf.get(1.0, 640), shelf.get(1.0, 640));
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &shelf.get(1.0, 512)) && !Arc::ptr_eq(&a, &shelf.get(1.5, 640)));
+        // While somebody is at the list there is one all the same, unshared.
+        let own = shelf.with(|_| shelf.get(1.0, 640)).unwrap();
+        assert!(!Arc::ptr_eq(&a, &own) && a.table == own.table);
+        // Unused ones are gone, and leave no more than an entry till the next.
+        drop((a, b));
+        let c = shelf.get(1.0, 640);
+        assert_eq!((shelf.with(|list| list.len()), Arc::strong_count(&c)), (Some(1), 1));
+
+        // The resamplers do it, whatever their channels. (Another test may be
+        // at the list just now, and is not waited for.)
+        assert!((0..100).any(|_| {
+            let (a, b) = (Resampler::new(2, 44_100, 48_000), Resampler::new(1, 22_050, 48_000));
+            Arc::ptr_eq(&a.filters, &b.filters)
+        }));
+    }
+
+    /// Two that share a filter, one of them with a ratio that changes, give
+    /// what each gives with a filter to itself.
+    #[test]
+    fn a_shared_filter_gives_the_same_bits() {
+        let mut random = Random::new(23);
+        let input: Vec<f32> = (0..8000).map(|_| random.f32()).collect();
+        for (from, to) in [(44_100u32, 48_000u32), (44_101, 48_000), (96_000, 48_000)] {
+            let turn = |r: &mut Resampler, used: &mut usize, bend: Option<usize>| {
+                if let Some(i) = bend {
+                    r.set_ratio(f64::from(from) / f64::from(to) * [1.0, 1.6, 0.8, 1.001][i % 4]);
+                }
+                let mut out = vec![0.0; 200];
+                let (took, made) = r.run(&input[*used..], &mut out);
+                assert_eq!(made, 200);
+                *used += took;
+                out.into_iter().map(f32::to_bits).collect::<Vec<u32>>()
+            };
+            let shelf = Shelf::new();
+            let mut together = [0, 1].map(|_| Resampler::sharing(1, from, to, &shelf));
+            assert!(Arc::ptr_eq(&together[0].filters, &together[1].filters));
+            let mut alone = [0, 1].map(|_| Resampler::sharing(1, from, to, &Shelf::new()));
+            let mut used = [[0; 2]; 2];
+            for i in 0..12 {
+                for (k, bend) in [Some(i), None].into_iter().enumerate() {
+                    assert_eq!(turn(&mut together[k], &mut used[0][k], bend), turn(&mut alone[k], &mut used[1][k], bend), "{from} to {to}, turn {i}");
+                }
+            }
         }
     }
 
