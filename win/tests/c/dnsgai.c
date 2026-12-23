@@ -213,6 +213,10 @@ int main(void)
     gai("localhost", "80", AI_CANONNAME, AF_UNSPEC, SOCK_STREAM, 0);
     gai("LocalHost.", NULL, AI_CANONNAME, AF_INET, 0, 0);
     addrconfig_localhost();
+    /* A family the program names is answered whatever addresses the
+       computer has: Windows lists ::1 with no IPv6 address. */
+    gai("localhost", "80", AI_ADDRCONFIG, AF_INET, SOCK_STREAM, 0);
+    gai("localhost", "80", AI_ADDRCONFIG, AF_INET6, SOCK_STREAM, 0);
 
     /* Services. */
     gai("127.0.0.1", "http", 0, AF_UNSPEC, SOCK_STREAM, 0);

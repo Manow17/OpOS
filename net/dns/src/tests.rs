@@ -4,7 +4,7 @@
 
 use crate::addr::Addr;
 use crate::cache::{Answer, Cache};
-use crate::hosts::{self, Hosts, Special};
+use crate::hosts::{self, Hosts, Special, Take};
 use crate::message::{self, Edns, Error, Header, Message, RData, Record, Soa, rcode, rtype};
 use crate::name::Name;
 use crate::order::{self, Candidate};
@@ -346,6 +346,15 @@ fn the_hosts_file() {
     assert_eq!(hosts::special(&n("opos.opos.test"), b"OPOS", Some(&suffix)), Some(Special::OwnName));
     assert_eq!(hosts::special(&n("opos.example"), b"OPOS", Some(&suffix)), None);
     assert_eq!(hosts::special(&n("example"), b"OPOS", Some(&suffix)), None);
+}
+
+#[test]
+fn addrconfig_spares_the_special_names_of_a_named_family() {
+    // (the program named the family, the computer has an address of it)
+    assert_eq!(hosts::addrconfig(false, true), Take::All);
+    assert_eq!(hosts::addrconfig(true, true), Take::All);
+    assert_eq!(hosts::addrconfig(true, false), Take::Special);
+    assert_eq!(hosts::addrconfig(false, false), Take::None);
 }
 
 #[test]

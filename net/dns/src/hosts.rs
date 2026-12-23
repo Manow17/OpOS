@@ -9,7 +9,8 @@
 //!
 //! Windows (since 7) answers `localhost` itself, with `::1` and
 //! `127.0.0.1`, whatever the hosts file says, and the computer's own name
-//! with its addresses (see [`special`]).
+//! with its addresses (see [`special`]). AI_ADDRCONFIG treats these names
+//! differently from others (see [`addrconfig`]).
 
 use crate::addr::Addr;
 use crate::name::Name;
@@ -100,4 +101,28 @@ pub fn special(name: &Name, host: &[u8], suffix: Option<&Name>) -> Option<Specia
         }
     }
     None
+}
+
+/// Which answers getaddrinfo takes for one address family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Take {
+    All,
+    /// Only for the names Windows answers itself; any other name is not
+    /// found.
+    Special,
+    /// None: the family is not asked for.
+    None,
+}
+
+/// What AI_ADDRCONFIG leaves of a family, as measured on Windows:
+/// everything if the computer has an address of that family (`configured`;
+/// loopback ones do not count). If not, nothing when the program takes any
+/// family (AF_UNSPEC), and the special names when it `named` this one:
+/// `localhost` as AF_INET6 is `::1` on a computer without IPv6.
+pub fn addrconfig(named: bool, configured: bool) -> Take {
+    match (configured, named) {
+        (true, _) => Take::All,
+        (false, true) => Take::Special,
+        (false, false) => Take::None,
+    }
 }
