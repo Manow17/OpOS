@@ -27,6 +27,10 @@
 //!   type and protocol in each, the canonical name in the first. For
 //!   localhost and the computer's own name the canonical name is the
 //!   computer's name;
+//! * AI_ADDRCONFIG with AF_UNSPEC leaves out the families the computer has
+//!   no address of (loopback does not count), WSANO_DATA if that is both.
+//!   With a family named, localhost and the computer's own name are
+//!   answered all the same, and other names are WSAHOST_NOT_FOUND;
 //! * errors are WSA errors (EAI_* are the same numbers): NXDOMAIN and bad
 //!   names WSAHOST_NOT_FOUND, no records WSANO_DATA, timeouts and server
 //!   failures WSATRY_AGAIN.
@@ -38,6 +42,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
 use opos_dns::Addr;
+use opos_dns::hosts::{self, Take};
 use opos_dns::order::{self, Candidate};
 use opos_winabi::afd as abi;
 use opos_winabi::{peb as P, teb as T};
@@ -525,7 +530,6 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Hints, wide: bool
         return Err(WSAHOST_NOT_FOUND);
     }
     let me = local();
-    let config_ok = |v4: bool| hints.flags & AI_ADDRCONFIG == 0 || me.has(v4);
     let mut found: Vec<Addr> = Vec::new();
     let mut canon: Option<Vec<u8>> = None;
     let mut is_local = false;
@@ -534,20 +538,23 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Hints, wide: bool
         if !(if v4 { want4 } else { want6 }) {
             continue;
         }
+        let take = if hints.flags & AI_ADDRCONFIG == 0 { Take::All } else { hosts::addrconfig(hints.family != AF_UNSPEC, me.has(v4)) };
+        if take == Take::None {
+            continue;
+        }
         match dns(node, qtype) {
-            // The computer's own name is not subject to AI_ADDRCONFIG;
-            // localhost is (measured: with no IPv6 address on the host,
-            // Windows leaves ::1 out; with one, it lists it).
-            Ok(f) if config_ok(v4) || (f.local && !f.addrs.iter().all(Addr::is_loopback)) => {
+            Ok(f) if take == Take::All || f.local => {
                 is_local |= f.local;
                 if canon.is_none() {
                     canon = f.canon;
                 }
                 found.extend(f.addrs);
             }
-            Ok(_) => {}
-            Err(e) => {
-                first_err.get_or_insert(e);
+            Err(e) if take == Take::All => {
+                first_err.get_or_insert(wsa_of_dns(e));
+            }
+            _ => {
+                first_err.get_or_insert(WSAHOST_NOT_FOUND);
             }
         }
     }
@@ -559,7 +566,7 @@ fn resolve(node: Option<&[u8]>, service: Option<&[u8]>, hints: Hints, wide: bool
         }
     }
     if found.is_empty() {
-        return Err(first_err.map_or(WSANO_DATA, wsa_of_dns));
+        return Err(first_err.unwrap_or(WSANO_DATA));
     }
     let mut cands: Vec<Candidate> = found.iter().map(|a| Candidate { dest: *a, source: me.source(a) }).collect();
     order::sort(&mut cands);

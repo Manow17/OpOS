@@ -1752,9 +1752,14 @@ has a test that failed on the code before, unless it says otherwise.
   UDP; OpOS does neither. When the call fails, WSAGetOverlappedResult's
   flags are left alone on Windows and set to 0 in OpOS. A TCP socket with a
   small SO_RCVBUF is charged that, not the 64 KiB the stack keeps for it.
-  `dnsgai` differs when it is run alone, also before these changes:
-  getaddrinfo(localhost, AI_ADDRCONFIG) gives 11004 there, perhaps because
-  the program then runs before DHCP has an address (not looked into).
+- **`dnsgai` run alone** differed because the harness started it before
+  DHCP had an address: getaddrinfo(localhost, AI_ADDRCONFIG) is then 11004,
+  on Windows too (measured with its address lists emptied inside the probe).
+  The C programs now start when both adapters have their leases. OpOS's rule
+  was wrong beside that: with a family named, Windows answers localhost and
+  the computer's own name whatever addresses it has, and gives 11001 for
+  other names (measured for IPv6 only); OpOS gave 11004 for all of them.
+  Left: Windows does not find `x.localhost` (11001), OpOS answers it.
 - **Piece 5's 10% on loopback TCP** is no cost of the sockets: both kernels
   execute the same instructions, and padding before the code alone moves
   either by as much (Measurements).
