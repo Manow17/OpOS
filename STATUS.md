@@ -1828,6 +1828,10 @@ Left, each rare or with a reason:
 - **A clip whose program hides its last window** ends in OpOS by what
   Windows does whenever another thread comes in front; `clipcur.c`'s new
   part for it has not been compared yet, as the PC was in use each time.
+- **Periods missed on an overloaded PC** while the mixing thread was held up
+  count as OpOS's own. In 7 of 8 such standstills that were logged (7 to 33
+  ms) that processor switched no thread and took no interrupt, so the host
+  had stopped it; a mixer that is too slow would look the same.
 - **A gap at a stream's very start**, seen once in `mixer/harm` and not
   explained: the third period (frame 960) was not mixed in time, 480 frames of
   silence were heard and the stream went on where it was. The mixer counted
