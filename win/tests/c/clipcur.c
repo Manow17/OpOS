@@ -619,6 +619,25 @@ static void dragging(void)
     STEP("dragged", (void)0);
 }
 
+/* The thread's last window goes: another program comes to the front (at
+   its own pace on Windows; in OpOS nobody does), and the clip ends. The
+   last part, as the test does not hold the foreground after it. */
+static void last_window(void)
+{
+    printf("-- the last window goes\n");
+    ShowWindow(b, SW_HIDE);
+    set_clip();
+    if (!ready())
+        return;
+    ShowWindow(a, SW_HIDE);
+    RECT r = clip_to;
+    for (int i = 0; i < 20 && EqualRect(&r, &clip_to); i++) {
+        drain(50);
+        GetClipCursor(&r);
+    }
+    kept("hidden");
+}
+
 /* SetCursorPos is no input: the time of the last one stays. (Someone at
    the host may move it in one try, not in all.) */
 static void last_input(void)
@@ -655,6 +674,7 @@ int main(int argc, char **argv)
     hiding();
     dragging();
     ready();
+    last_window();
     ClipCursor(NULL);
     while (ShowCursor(TRUE) < 1)
         ;

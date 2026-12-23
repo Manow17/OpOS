@@ -904,9 +904,11 @@ pub fn set_clip(m: &mut Wm, r: Option<wm::Rect>) {
 
 /// Thread `tid` comes to the front (0: none is). ClipCursor's rectangle
 /// lasts while the thread that was in front when it was set stays there.
+/// (It ends too when that thread's last window goes and nobody is in front:
+/// Windows then puts another program there, OpOS does not.)
 pub fn set_front(m: &mut Wm, tid: u64) {
     m.fg_thread = tid;
-    if tid != 0 && m.input.clip.is_some_and(|c| c.front != tid) {
+    if m.input.clip.is_some_and(|c| c.front != tid) {
         m.input.clip = None;
     }
 }

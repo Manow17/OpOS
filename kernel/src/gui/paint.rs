@@ -457,7 +457,7 @@ impl Wm {
             // Nobody has the foreground now: its thread must not keep it
             // (a dead thread would keep every other from taking it).
             self.foreground = 0;
-            self.fg_thread = 0;
+            super::router::set_front(self, 0);
         }
         super::router::forget(self, h);
     }
