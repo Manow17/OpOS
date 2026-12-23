@@ -210,6 +210,13 @@ int main(void)
     CHECK("MsgWait, 64 handles", MsgWaitForMultipleObjects(64, &ev, FALSE, 0, QS_ALLINPUT));
     CHECK("MsgWaitEx, bad flags", MsgWaitForMultipleObjectsEx(1, &ev, 0, QS_ALLINPUT, 0x100));
     drain("left", NULL, 0, 0);
+    PostMessageA(a, WM_USER + 41, 0, 0);
+    status("posted, asking for QS_TIMER only", QS_TIMER);
+    CHECK("MsgWait, after it", MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_POSTMESSAGE));
+    status("asking for QS_POSTMESSAGE", QS_POSTMESSAGE);
+    CHECK("MsgWait, after it", MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_POSTMESSAGE));
+    CHECK("MsgWaitEx, input available", MsgWaitForMultipleObjectsEx(1, &ev, 0, QS_POSTMESSAGE, MWMO_INPUTAVAILABLE));
+    drain("left", NULL, 0, 0);
     HANDLE th = CreateThread(NULL, 0, poster, (void *)(ULONG_PTR)me, 0, NULL);
     CHECK("MsgWait for a post from another thread", MsgWaitForMultipleObjects(1, &ev, FALSE, 5000, QS_POSTMESSAGE));
     WaitForSingleObject(th, INFINITE);

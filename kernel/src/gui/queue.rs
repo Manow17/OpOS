@@ -1335,7 +1335,8 @@ pub fn in_send(me: &Arc<Queue>) -> u32 {
 }
 
 /// GetQueueStatus(flags): the kinds of input there are (high word) and
-/// those new since the last call (low word, then cleared for `flags`).
+/// those new since the last call (low word). What it told of is no longer
+/// new, for a wait either.
 pub fn status(me: &Arc<Queue>, flags: u32) -> u32 {
     let mut g = dispatcher::lock();
     let t = now();
@@ -1344,6 +1345,7 @@ pub fn status(me: &Arc<Queue>, flags: u32) -> u32 {
     let cur = st.bits(t) & abi::QS_VALID;
     let new = st.new_status & flags;
     st.new_status &= !flags;
+    st.new_wait &= !flags;
     ((cur & flags) << 16) | new
 }
 
