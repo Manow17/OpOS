@@ -43,9 +43,13 @@ pub struct Stream {
     side: Box<dyn StreamSide>,
     /// Frames a second.
     rate: u32,
-    /// The furthest position given so far.
+    /// The furthest position given so far, in [`FRAMES`]; above that, how
+    /// often the stream was reset (which may go round).
     furthest: AtomicU64,
 }
+
+/// The bits of `Stream::furthest` for frames: enough for 44 years at 200 kHz.
+const FRAMES: u64 = (1 << 48) - 1;
 
 /// How far a stream has been heard, and when that was so: now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +105,8 @@ impl Stream {
     pub fn reset(&self) -> Result<(), i32> {
         self.side.reset()?;
         self.side.view().clear();
-        self.furthest.store(0, Ordering::Release);
+        let resets = self.furthest.load(Ordering::Relaxed) & !FRAMES;
+        self.furthest.store(resets.wrapping_add(FRAMES + 1), Ordering::Release);
         Ok(())
     }
 
@@ -151,10 +156,18 @@ impl Stream {
     /// How much of the stream has been heard by now. It moves smoothly
     /// between the mixer's passes and never goes back but for `reset`.
     pub fn position(&self) -> Position {
+        // Looked at before `info`: another thread may reset the stream from
+        // here on, and what was heard before that must not come back.
+        let resets = self.furthest.load(Ordering::Acquire) & !FRAMES;
         let info = self.info();
         let time = nt::now();
-        let frames = info.map_or(0, |i| heard(&i, self.rate, time));
-        Position { frames: self.furthest.fetch_max(frames, Ordering::AcqRel).max(frames), time }
+        let frames = info.map_or(0, |i| heard(&i, self.rate, time)).min(FRAMES);
+        let furthest = self.furthest.try_update(Ordering::AcqRel, Ordering::Acquire, |f| (f & !FRAMES == resets).then(|| f.max(resets | frames)));
+        let frames = match furthest {
+            Ok(before) => (before & FRAMES).max(frames),
+            Err(since) => since & FRAMES,
+        };
+        Position { frames, time }
     }
 
     pub fn info(&self) -> Result<StreamInfo, i32> {

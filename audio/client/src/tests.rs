@@ -3,9 +3,9 @@
 
 use super::*;
 use crate::nt::Handle;
-use opos_winabi::audio::{DEFAULT, KIND_NULL, RUNNING, SAMPLE_F32, SAMPLE_I16, SAMPLE_I24, STOPPED};
+use opos_winabi::audio::{DEFAULT, KIND_NULL, RING_DATA, RUNNING, SAMPLE_F32, SAMPLE_I16, SAMPLE_I24, STOPPED};
 use opos_winabi::plain::Plain;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use std::vec;
 use std::vec::Vec;
@@ -26,6 +26,71 @@ fn loopback(ring: u32) -> StreamFormat {
 
 fn sleep(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// A stream's other side as a test wants it: a ring in plain memory, and what
+/// the kernel says of it.
+struct Fake {
+    view: View,
+    _memory: Box<[AtomicU64]>,
+    info: Mutex<StreamInfo>,
+    /// Runs once, when `info` has its answer and its caller not yet.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Fake {
+    /// A stopped stream of `f` (two channels) and its other side.
+    fn stream(f: &StreamFormat) -> (Arc<Stream>, Arc<Fake>) {
+        let frame = if f.sample == SAMPLE_F32 { 8 } else { 4 };
+        let memory: Box<[AtomicU64]> = (0..(RING_DATA + f.ring as usize * frame).div_ceil(8)).map(|_| AtomicU64::new(0)).collect();
+        // SAFETY: that much memory, aligned, for as long as the view.
+        let view = unsafe { View::new(memory.as_ptr().cast_mut().cast(), f.ring, frame, is_loopback(f)) };
+        let fake = Arc::new(Fake { view, _memory: memory, info: Mutex::new(StreamInfo::zeroed()), meanwhile: Mutex::new(None) });
+        let stream = Stream { side: Box::new(fake.clone()), rate: f.rate, furthest: AtomicU64::new(0) };
+        (Arc::new(stream), fake)
+    }
+}
+
+impl StreamSide for Arc<Fake> {
+    fn view(&self) -> &View {
+        &self.view
+    }
+
+    fn set_event(&self, _event: usize) -> Result<(), i32> {
+        Ok(())
+    }
+
+    fn start(&self) -> Result<(), i32> {
+        self.info.lock().unwrap().state = RUNNING;
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), i32> {
+        self.info.lock().unwrap().state = STOPPED;
+        Ok(())
+    }
+
+    fn reset(&self) -> Result<(), i32> {
+        let mut info = self.info.lock().unwrap();
+        if info.state == RUNNING {
+            return Err(status::INVALID_DEVICE_STATE);
+        }
+        *info = StreamInfo::zeroed();
+        Ok(())
+    }
+
+    fn set_volume(&self, _channels: &[f32; MAX_CHANNELS]) -> Result<(), i32> {
+        Ok(())
+    }
+
+    fn info(&self) -> Result<StreamInfo, i32> {
+        let info = *self.info.lock().unwrap();
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(f) = meanwhile {
+            f();
+        }
+        Ok(info)
+    }
 }
 
 /// Waits until `done`, for at most five seconds.
@@ -383,6 +448,28 @@ fn a_position_moves_smoothly_to_the_end() {
         s.reset().unwrap();
         assert_eq!(s.position().frames, 0);
     }
+}
+
+/// One thread asks for the position while another resets the stream: what
+/// the first was told before counts no more.
+#[test]
+fn a_reset_is_not_undone() {
+    let (s, fake) = Fake::stream(&format(480));
+    fake.info.lock().unwrap().played = 1_000;
+    assert_eq!(s.position().frames, 1_000);
+    let other = s.clone();
+    *fake.meanwhile.lock().unwrap() = Some(Box::new(move || other.reset().unwrap()));
+    assert_eq!(s.position().frames, 0, "overtaken by the reset");
+    assert_eq!(s.position().frames, 0, "and after it");
+    fake.info.lock().unwrap().played = 10;
+    assert_eq!(s.position().frames, 10);
+    // As many resets as are told apart, and one more.
+    for _ in 0..=1 << 16 {
+        s.reset().unwrap();
+    }
+    assert_eq!(s.position().frames, 0);
+    fake.info.lock().unwrap().played = 20;
+    assert_eq!(s.position().frames, 20);
 }
 
 /// DLLs keep both in objects that any thread may use.
