@@ -10,7 +10,7 @@ pub struct Pad;
 
 impl Pad {
     /// A report arrived (interrupt context).
-    pub fn report(&mut self, _data: &[u8]) {}
+    pub fn report(&mut self, _dev: &Device, _data: &[u8]) {}
 }
 
 /// Starts the vendor-specific interface `_iface` if it is one of these
@@ -19,5 +19,10 @@ pub fn attach(_dev: &Arc<Device>, _iface: &Interface, _info: &mut Info) -> Resul
     Ok(false)
 }
 
-/// The device is gone (from the USB thread): its controller goes too.
+/// Gives the pads of `_dev` that came a slot and takes it from those that
+/// went (from the USB thread); those of `gip.rs` too.
+pub fn check(_dev: &Arc<Device>) {}
+
+/// The device is gone (from the USB thread): its controllers go too, those
+/// of `gip.rs` as well.
 pub fn detach(_dev: &Arc<Device>) {}

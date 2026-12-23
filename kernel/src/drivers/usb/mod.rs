@@ -298,8 +298,8 @@ pub fn pipe_report(dev: &Device, driver: &mut Driver, data: &[u8]) {
         Driver::Keyboard(k) => k.report(data),
         Driver::Pointer(p) => p.report(data),
         Driver::Gamepad(g) => g.report(data),
-        Driver::Xusb(p) => p.report(data),
-        Driver::Gip(p) => p.report(data),
+        Driver::Xusb(p) => p.report(dev, data),
+        Driver::Gip(p) => p.report(dev, data),
     }
 }
 
@@ -412,6 +412,7 @@ fn run() {
             }
             for pad in devices_where(|i| i.role == Role::Gamepad) {
                 gamepad::check(&pad);
+                xusb::check(&pad);
             }
             for d in devices_where(|_| true) {
                 let broken = d.broken.load(Ordering::Acquire);
@@ -489,7 +490,6 @@ pub fn detach(d: &Arc<Device>) {
     storage::detach(d);
     gamepad::detach(d);
     xusb::detach(d);
-    gip::detach(d);
     if let Some(i) = info {
         DETACHED.fetch_add(1, Ordering::Relaxed);
         kprintln!("  usb: detached {} (slot {}, {})", describe(&i), i.slot, path(&i));
@@ -615,7 +615,7 @@ fn configure(dev: &Arc<Device>) -> Result<Info, UsbError> {
             },
             CLASS_MASS_STORAGE => storage::attach(dev, &iface, &mut info),
             CLASS_VENDOR => match (iface.subclass, iface.protocol) {
-                (0x5D, 1) => xusb::attach(dev, &iface, &mut info).map(|_| ()),
+                (0x5D, 1 | 0x81) => xusb::attach(dev, &iface, &mut info).map(|_| ()),
                 (0x47, 0xD0) => gip::attach(dev, &iface, &mut info).map(|_| ()),
                 _ => Ok(()),
             },
