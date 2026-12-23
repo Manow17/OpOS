@@ -65,10 +65,11 @@ fn playsound(rec: &Recording, _: &Log) -> Result<Vec<String>, String> {
     if rec.find_exact(&twice).is_none() {
         return Err(host_stall("the loop's second turn does not follow on its first"));
     }
-    // Stopped after three turns and half a second: not a fifth one.
+    // Stopped after three turns and half a second, which is a fourth one. A
+    // quarter of a second more is the host's.
     let end = rec.samples.iter().rposition(|&s| s != 0).unwrap_or(0) / rec.channels;
-    if end > looped + 5 * SOUND {
-        return Err(format!("the loop went on after it was stopped: from frame {looped} to {end}"));
+    if end > looped + 4 * SOUND + SOUND / 2 {
+        return Err(host_stall(&format!("the loop went on after it was stopped: from frame {looped} to {end}")));
     }
     Ok(vec![format!("PlaySound: a file at frame {file}, memory at {memory}, a loop at {looped} to {end}, every sample equal")])
 }
@@ -123,7 +124,7 @@ mod tests {
             recording(all)
         };
         playsound(&sounds(4), &LOG).unwrap();
-        assert!(playsound(&sounds(6), &LOG).unwrap_err().contains("went on"));
+        assert!(playsound(&sounds(5), &LOG).unwrap_err().contains("went on"));
         assert!(playsound(&sounds(1), &LOG).unwrap_err().contains("second turn"));
     }
 
