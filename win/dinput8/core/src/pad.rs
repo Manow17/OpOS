@@ -203,9 +203,10 @@ impl Pad {
     }
 
     /// Each object's value before the first report: axes in the middle,
-    /// hats centred, buttons up.
+    /// hats centred, buttons up. A relative axis has not moved.
     pub fn rest(&self) -> Vec<i32> {
         let value = |o: &Object| match o {
+            o if o.kind & RELAXIS != 0 => 0,
             o if o.is_axis() => ((i64::from(o.logical.0) + i64::from(o.logical.1)) / 2) as i32,
             o if o.is_pov() => CENTRED,
             _ => 0,
@@ -216,10 +217,12 @@ impl Pad {
     /// Takes what `report` says into `values`, which has one for each
     /// object: an axis's logical value, a button's 0 or 1, a hat's logical
     /// value or [`CENTRED`]. What is not in the report (it has another ID,
-    /// or is too short) stays as it is.
+    /// or is too short) stays as it is, and so does a relative axis: see
+    /// [`Pad::moved`].
     pub fn read(&self, report: &[u8], values: &mut [i32]) {
         for ((place, object), value) in self.places.iter().zip(&self.objects).zip(values) {
             let new = match *place {
+                Place::Value(..) if object.kind & RELAXIS != 0 => None,
                 Place::Value(at, i) => self.fields[at].get(report, i).map(|v| {
                     let null = object.is_pov() && (v < object.logical.0 || v > object.logical.1);
                     if null { CENTRED } else { v }
@@ -233,6 +236,25 @@ impl Pad {
             };
             if let Some(new) = new {
                 *value = new;
+            }
+        }
+    }
+
+    /// Whether it has relative axes, whose value is the sum of what the
+    /// reports say.
+    pub fn moves(&self) -> bool {
+        self.objects.iter().any(|o| o.kind & RELAXIS != 0)
+    }
+
+    /// Adds the motion of the relative axes that `report` tells: for each
+    /// report once, also for one like the last.
+    pub fn moved(&self, report: &[u8], values: &mut [i32]) {
+        for ((place, object), value) in self.places.iter().zip(&self.objects).zip(values) {
+            if let Place::Value(at, i) = *place
+                && object.kind & RELAXIS != 0
+                && let Some(by) = self.fields[at].get(report, i)
+            {
+                *value = value.wrapping_add(by);
             }
         }
     }
@@ -469,6 +491,27 @@ mod tests {
         p.read(&[2, 0x80], &mut v);
         assert_eq!((v[0], v[1], v[2], v[9]), (10, 20, 0, 1));
         assert_eq!((p.objects[0].report_id, p.objects[2].report_id), (1, 2));
+    }
+
+    #[test]
+    fn a_relative_axis_adds_up() {
+        let stick = Field { id: 1, ..field(0, 8, DESKTOP, vec![USAGE_X], (0, 255)) };
+        let dial = Field { id: 1, flags: VARIABLE | RELATIVE, ..field(8, 8, DESKTOP, vec![0x37], (-127, 127)) };
+        let p = Pad::new(device(USAGE_GAMEPAD, vec![stick, dial]), false).unwrap();
+        assert_eq!((p.objects[0].kind & RELAXIS, p.objects[1].kind & RELAXIS, p.moves()), (0, RELAXIS, true));
+        assert!(!xbox().moves());
+        let mut v = p.rest();
+        assert_eq!(v[..2], [127, 0]);
+        // Twice the same motion is twice as far; the state read again is none.
+        for _ in 0..2 {
+            p.read(&[1, 9, 5], &mut v);
+            p.moved(&[1, 9, 5], &mut v);
+            p.read(&[1, 9, 5], &mut v);
+        }
+        assert_eq!(v[..2], [9, 10]);
+        p.moved(&[1, 200, 0xFD], &mut v);
+        p.moved(&[2, 200, 50], &mut v);
+        assert_eq!(v[..2], [9, 7]);
     }
 
     #[test]

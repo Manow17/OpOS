@@ -129,12 +129,28 @@ impl Slot {
     }
 
     /// Takes in the last report, of each ID: the tick count (ms) the newest
-    /// dates from.
-    fn sample(&self, session: &mut Session) -> Result<u32, i32> {
+    /// dates from. With `motion` the relative axes move by what a new one
+    /// says. (Only the last report is there to be read: the motion of one
+    /// that another followed at once is lost.)
+    fn sample(&self, session: &mut Session, motion: bool) -> Result<u32, i32> {
         if !self.there(session) {
             return Err(DIERR_INPUTLOST);
         }
-        let state: PadState = opos_pads::state(self.slot).map_err(|_| DIERR_INPUTLOST)?;
+        let now = || opos_pads::state(self.slot).map_err(|_| DIERR_INPUTLOST);
+        let mut state: PadState = now()?;
+        if motion && self.pad.moves() && state.reports != session.reports {
+            let mut newest = vec![0; self.about.report as usize];
+            loop {
+                let n = opos_pads::report(self.slot, 0, &mut newest).map_err(|_| DIERR_INPUTLOST)?;
+                // Is it the one that `state` counted last?
+                let after = now()?;
+                if after.reports == state.reports {
+                    self.pad.moved(&newest[..n], &mut session.values);
+                    break;
+                }
+                state = after;
+            }
+        }
         if self.ids.is_empty() {
             self.pad.read(&opos_hidp::pad::report(&state), &mut session.values);
         }
@@ -158,7 +174,7 @@ impl Slot {
                 if session.turn != turn {
                     return;
                 }
-                match self.sample(&mut session) {
+                match self.sample(&mut session, true) {
                     // Under the lock, so that no older report comes after a
                     // newer one that `read` fed.
                     Ok(time) => device.feed(time, &session.values),
@@ -216,7 +232,8 @@ impl Source for Controller {
                 session.values = slot.pad.rest();
             }
             (session.instance, session.serial) = (now.instance, list.serial);
-            slot.sample(&mut session)?;
+            // (What moved while nobody had it does not count.)
+            slot.sample(&mut session, false)?;
             session.turn += 1;
             session.watched = watch.then(|| Arc::downgrade(device));
             (session.turn, session.values.clone())
@@ -243,7 +260,7 @@ impl Source for Controller {
     /// With a thread the values go the thread's way, in order with its own.
     fn read(&self) -> Option<Result<(u32, Vec<i32>), i32>> {
         let mut session = self.0.session();
-        let time = match self.0.sample(&mut session) {
+        let time = match self.0.sample(&mut session, true) {
             Ok(time) => time,
             Err(e) => return Some(Err(e)),
         };

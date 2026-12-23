@@ -5,8 +5,8 @@
 //!
 //! Values are kept as the device gives them and turned into the program's
 //! terms (`shown`) when they are read or become events. A relative axis
-//! holds the motion since GetDeviceState was last called, or since
-//! Acquire where the program wants positions.
+//! holds the sum of its motion; a program that wants motion gets the
+//! difference to the last GetDeviceState, as for an absolute axis.
 
 use crate::abi::*;
 use crate::effect::{self, Effects};
@@ -62,8 +62,8 @@ pub struct State {
     pub axes: Vec<Axis>,
     pub app_data: Vec<usize>,
     values: Vec<i32>,
-    /// An absolute axis's value at the last GetDeviceState, for a program
-    /// that wants motion.
+    /// An axis's value at the last GetDeviceState, for a program that wants
+    /// motion.
     before: Vec<i32>,
 }
 
@@ -270,14 +270,18 @@ impl Shared {
         // What is pressed already is no change, but it shows. The lock keeps
         // a release that comes right now behind this.
         let mut state = self.state();
-        match begun.map(|first| first.unwrap_or_else(|| self.source.held())) {
-            Ok(mut values) => {
+        let held = || {
+            let mut values = self.source.held();
+            // The mouse's place goes on from where it was.
+            if !state.relative {
+                let axes = self.objects().iter().enumerate().filter(|(_, o)| o.kind & RELAXIS != 0);
+                axes.for_each(|(i, _)| values[i] = state.values[i]);
+            }
+            values
+        };
+        match begun.map(|first| first.unwrap_or_else(held)) {
+            Ok(values) => {
                 state.status = Status::Acquired;
-                // The mouse's place goes on from where it was.
-                if !state.relative {
-                    let axes = self.objects().iter().enumerate().filter(|(_, o)| o.kind & RELAXIS != 0);
-                    axes.for_each(|(i, _)| values[i] = state.values[i]);
-                }
                 state.before.copy_from_slice(&values);
                 state.values = values;
                 S_OK
@@ -371,18 +375,13 @@ impl Shared {
         let Some(format) = state.format.as_ref().filter(|f| f.size == size) else { return DIERR_INVALIDPARAM };
         // SAFETY: the caller's contract.
         let out = unsafe { core::slice::from_raw_parts_mut(out, size as usize) };
-        let moved = |i: usize| state.relative && objects[i].is_axis() && objects[i].kind & RELAXIS == 0;
+        let moved = |i: usize| state.relative && objects[i].is_axis();
         let shown = |i: usize| {
             let now = state.shown(objects, i, state.values[i]);
             if moved(i) { now.wrapping_sub(state.shown(objects, i, state.before[i])) } else { now }
         };
         format.write(objects, shown, out);
         state.before.copy_from_slice(&state.values);
-        if state.relative {
-            for (value, _) in state.values.iter_mut().zip(objects).filter(|(_, o)| o.kind & RELAXIS != 0) {
-                *value = 0;
-            }
-        }
         S_OK
     }
 
