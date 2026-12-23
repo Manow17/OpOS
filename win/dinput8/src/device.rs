@@ -49,6 +49,9 @@ enum Status {
 
 pub struct State {
     status: Status,
+    /// It is not acquired any more, but a thread still gives it up: see
+    /// `settled`.
+    ending: bool,
     window: usize,
     level: u32,
     format: Option<Format>,
@@ -124,6 +127,7 @@ impl Shared {
         let n = objects.len();
         let state = State {
             status: Status::Idle,
+            ending: false,
             window: 0,
             level: DISCL_NONEXCLUSIVE | DISCL_BACKGROUND,
             format: None,
@@ -223,7 +227,7 @@ impl Shared {
         if level & DISCL_NOWINKEY != 0 && level & DISCL_BACKGROUND != 0 && self.source.system() == Some(Which::Keyboard) {
             return E_NOTIMPL;
         }
-        let mut state = self.state();
+        let mut state = self.settled();
         if state.acquired() {
             return DIERR_ACQUIRED;
         }
@@ -249,9 +253,31 @@ impl Shared {
 
     // ------------------------------------------------------ acquire ----
 
+    /// The state when no other thread is just giving the device up: what is
+    /// acquired or changed in between it would take away again. (A thread
+    /// that does so waits for no other but DirectInput's, which never comes
+    /// here.)
+    fn settled(&self) -> Guard<'_, State> {
+        loop {
+            let state = self.state();
+            if !state.ending {
+                return state;
+            }
+            drop(state);
+            // SAFETY: a plain call.
+            unsafe { sys::Sleep(1) };
+        }
+    }
+
+    /// The last part of giving the device up, after `ending` was set.
+    fn release(self: &Arc<Self>) {
+        self.source.release(self);
+        self.state().ending = false;
+    }
+
     pub fn acquire(self: &Arc<Self>) -> i32 {
         let watch = {
-            let mut state = self.state();
+            let mut state = self.settled();
             if state.acquired() || state.status == Status::Starting {
                 return DI_NOEFFECT;
             }
@@ -287,9 +313,9 @@ impl Shared {
                 S_OK
             }
             Err(e) => {
-                state.status = Status::Idle;
+                (state.status, state.ending) = (Status::Idle, true);
                 drop(state);
-                self.source.release(self);
+                self.release();
                 e
             }
         }
@@ -303,9 +329,10 @@ impl Shared {
             if !acquired {
                 return DI_NOEFFECT;
             }
+            state.ending = true;
         }
         effect::stop_all(self);
-        self.source.release(self);
+        self.release();
         S_OK
     }
 
@@ -317,10 +344,10 @@ impl Shared {
             if !state.acquired() {
                 return;
             }
-            state.status = Status::Lost;
+            (state.status, state.ending) = (Status::Lost, true);
         }
         effect::stop_all(self);
-        self.source.release(self);
+        self.release();
     }
 
     /// Loses the device if its window is not in front any more.

@@ -3,7 +3,9 @@
    one of them is acquired: here it comes and goes as fast as it can while
    other threads keep the processors busy, and every Acquire must succeed.
    Then one device is acquired by a window's procedure, for a message that
-   another thread sends while this one acquires the other device.
+   another thread sends while this one acquires the other device. Last, one
+   thread acquires the device while another still gives it up: it must have
+   it then, with its raw input.
 
    Nothing is read and no window is shown: the test may run while the PC is
    in use. */
@@ -70,6 +72,31 @@ static DWORD WINAPI sender(void *window)
     return 0;
 }
 
+/* Whether DirectInput takes the keyboard's raw input for this program. */
+static int listens(void)
+{
+    RAWINPUTDEVICE r[8];
+    UINT n = 8;
+    n = GetRegisteredRawInputDevices(r, &n, sizeof r[0]);
+    for (UINT i = 0; n != (UINT)-1 && i < n; i++)
+        if (r[i].usUsagePage == 1 && r[i].usUsage == 6)
+            return 1;
+    return 0;
+}
+
+static HANDLE go, done;
+
+/* Acquires the device as soon as it can, each time it is told to. */
+static DWORD WINAPI taker(void *device)
+{
+    while (WaitForSingleObject(go, INFINITE) == WAIT_OBJECT_0 && !over) {
+        while (IDirectInputDevice8_Acquire((IDirectInputDevice8A *)device) != DI_OK)
+            ;
+        SetEvent(done);
+    }
+    return 0;
+}
+
 int main(void)
 {
     HANDLE threads[6];
@@ -103,6 +130,27 @@ int main(void)
     printf("and in the procedure: %d\n", nested != 0);
     IDirectInputDevice8_Release(mouse);
     DestroyWindow(w);
+
+    puts("-- acquired while another thread gives it up");
+    int without = 0;
+    over = 0;
+    go = CreateEventA(NULL, FALSE, FALSE, NULL);
+    done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    threads[0] = CreateThread(NULL, 0, taker, k, 0, NULL);
+    HR("Acquire", IDirectInputDevice8_Acquire(k));
+    for (int i = 0; i < 1000; i++) {
+        SetEvent(go);
+        /* (Until the other thread runs: not equally long each time.) */
+        for (volatile int j = 0; j < i * 50; j++)
+            ;
+        IDirectInputDevice8_Unacquire(k);
+        WaitForSingleObject(done, INFINITE);
+        without += !listens();
+    }
+    printf("without raw input: %d\n", without);
+    over = 1;
+    SetEvent(go);
+    WaitForSingleObject(threads[0], INFINITE);
 
     IDirectInputDevice8_Release(k);
     IDirectInput8_Release(di);

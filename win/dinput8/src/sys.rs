@@ -10,6 +10,7 @@ unsafe extern "system" {
     pub fn WaitForSingleObject(object: usize, ms: u32) -> u32;
     pub fn CloseHandle(object: usize) -> i32;
     pub fn GetCurrentThreadId() -> u32;
+    pub fn Sleep(ms: u32);
     pub fn AcquireSRWLockExclusive(lock: *mut usize);
     pub fn ReleaseSRWLockExclusive(lock: *mut usize);
 }
