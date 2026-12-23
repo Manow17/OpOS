@@ -628,12 +628,11 @@ fn pointer(m: &mut Wm, e: &InputEvent) {
         let mk = u64::from(m.input.mk());
         let mut i = Input { hwnd: 0, msg: WM_MOUSEMOVE, wparam: mk, lparam: 0, x, y, time, flags: 0, coalesce, vk: 0, leave: 0, leave_nc: false };
         let q = aim(m, &mut i);
-        track(m, x, y, q.as_ref(), &mut i);
+        let wanted = rawinput::legacy(m, i.hwnd, Legacy::Move);
+        track(m, x, y, q.as_ref(), wanted, &mut i);
         own(m, q.as_ref().map_or(0, |q| q.tid));
-        if let Some(q) = q {
-            if rawinput::legacy(m, i.hwnd, Legacy::Move) {
-                queue::post_input(&q, i);
-            }
+        if let Some(q) = q.filter(|_| wanted) {
+            queue::post_input(&q, i);
         }
     }
     for (bit, button, down, msg, vk, xb) in TRANSITIONS {
@@ -773,12 +772,15 @@ fn under(m: &Wm, x: i32, y: i32) -> (u32, bool) {
 }
 
 /// Mouse tracking after the cursor moved to (x, y), with `mv` the move
-/// about to be posted to queue `to`: windows it left are told (and no
-/// longer tracked); a hover timer starts again where the cursor left its
-/// rectangle. A window of the thread that gets the move is told when the
-/// thread takes the move (Windows posts the leave as it reads the move,
-/// so the leave comes after it: win/tests/c/insend.c); others at once.
-fn track(m: &mut Wm, x: i32, y: i32, to: Option<&Arc<Queue>>, mv: &mut Input) {
+/// about to be posted to queue `to` (or, if not `posted`, kept from it by
+/// RIDEV_NOLEGACY): windows it left are told (and no longer tracked); a
+/// hover timer starts again where the cursor left its rectangle. A window
+/// of the thread that gets the move is told when the thread takes the move
+/// (Windows posts the leave as it reads the move, so the leave comes after
+/// it: win/tests/c/insend.c); others at once.
+/// Without the move the window stays tracked and is told with the next one
+/// that is posted, as on Windows (win/tests/c/rawinput.c).
+fn track(m: &mut Wm, x: i32, y: i32, to: Option<&Arc<Queue>>, posted: bool, mv: &mut Input) {
     if m.input.tracking.is_empty() {
         return;
     }
@@ -789,14 +791,18 @@ fn track(m: &mut Wm, x: i32, y: i32, to: Option<&Arc<Queue>>, mv: &mut Input) {
     for t in list {
         let nc = t.flags & abi::TME_NONCLIENT != 0;
         if t.hwnd != h || client == nc {
+            queue::cancel_hover(&t.queue, t.hwnd);
             if t.flags & abi::TME_LEAVE != 0 {
                 if to.is_some_and(|q| Arc::ptr_eq(q, &t.queue)) && mv.leave == 0 {
-                    (mv.leave, mv.leave_nc) = (t.hwnd, nc);
+                    if posted {
+                        (mv.leave, mv.leave_nc) = (t.hwnd, nc);
+                    } else {
+                        keep.push(t);
+                    }
                 } else {
                     let _ = queue::post(&t.queue, t.hwnd, if nc { WM_NCMOUSELEAVE } else { WM_MOUSELEAVE }, 0, 0);
                 }
             }
-            queue::cancel_hover(&t.queue, t.hwnd);
             continue;
         }
         queue::hover_moved(&t.queue, t.hwnd, x, y, now);

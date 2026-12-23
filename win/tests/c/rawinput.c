@@ -3,9 +3,10 @@
    to, its order against the ordinary messages of the same event and
    posted ones, which of those still merge, the queue status and message
    filters, how long a handle lives, GetRawInputBuffer, a clipped cursor,
-   RIDEV_NOLEGACY, RIDEV_NOHOTKEYS, RIDEV_CAPTUREMOUSE, and RIDEV_INPUTSINK
-   while a window of another process (this program again, with an
-   argument) is in front. What needs no input is rawreg.c's.
+   RIDEV_NOLEGACY (and TrackMouseEvent under it), RIDEV_NOHOTKEYS,
+   RIDEV_CAPTUREMOUSE, and RIDEV_INPUTSINK while a window of another
+   process (this program again, with an argument) is in front. What needs
+   no input is rawreg.c's.
 
    The guards that keep the input off other programs' windows are in
    helpers/insend.h. One more here: input of a real device has a device
@@ -92,7 +93,7 @@ static void show(const MSG *m)
         if (still)
             return;
     }
-    if (!is_mouse(k) && k != WM_INPUT && k != WM_HOTKEY && !(k >= WM_KEYFIRST && k <= WM_KEYLAST) && k != WM_USER && k != WM_USER + 1)
+    if (!is_mouse(k) && k != WM_MOUSELEAVE && k != WM_INPUT && k != WM_HOTKEY && !(k >= WM_KEYFIRST && k <= WM_KEYLAST) && k != WM_USER && k != WM_USER + 1)
         return;
     printf("  %s %s", name(k), wl(m->hwnd));
     if (points && (is_mouse(k) || k == WM_INPUT))
@@ -527,6 +528,23 @@ static void no_legacy(void)
     key('A');
     absolute(210, 160);
     step("the keyboard: a key and a move");
+
+    /* a stays tracked, and is told with the next move that comes. */
+    printf("-- TrackMouseEvent under RIDEV_NOLEGACY\n");
+    use(RIDEV_REMOVE, NULL, RIDEV_REMOVE, NULL);
+    absolute(200, 150);
+    quiet();
+    TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, a, 0};
+    if (may_input())
+        TrackMouseEvent(&t);
+    use(RIDEV_NOLEGACY, NULL, RIDEV_REMOVE, NULL);
+    absolute(cb.x - co.x + 50, cb.y - co.y + 50);
+    step("from a to b");
+    use(RIDEV_REMOVE, NULL, RIDEV_REMOVE, NULL);
+    absolute(cb.x - co.x + 60, cb.y - co.y + 50);
+    step("RIDEV_REMOVE, a move in b");
+    absolute(210, 160);
+    quiet();
 
     /* 0xE8 is no key's code. */
     printf("== RIDEV_NOHOTKEYS\n");
