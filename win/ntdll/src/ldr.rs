@@ -778,9 +778,14 @@ pub fn load_with(name: &[u16], search: &Search, resolve: bool) -> Result<*mut Mo
                 if let Some(m) = find_loaded_path(&p) {
                     return addref(m);
                 }
-                if let Ok(b) = map_file(&p) {
-                    mapped = Some((b, p, false));
-                    break;
+                match map_file(&p) {
+                    Ok(b) => {
+                        mapped = Some((b, p, false));
+                        break;
+                    }
+                    // The file is there, but is no image: the search ends.
+                    Err(STATUS_INVALID_IMAGE_FORMAT) => return Err(STATUS_INVALID_IMAGE_FORMAT),
+                    Err(_) => {}
                 }
             }
         }
