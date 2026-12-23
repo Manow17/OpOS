@@ -619,6 +619,23 @@ static void dragging(void)
     STEP("dragged", (void)0);
 }
 
+/* SetCursorPos is no input: the time of the last one stays. (Someone at
+   the host may move it in one try, not in all.) */
+static void last_input(void)
+{
+    int stayed = 0;
+    for (int i = 0; i < 10 && !stayed; i++) {
+        LASTINPUTINFO a = {sizeof a}, b = {sizeof b};
+        GetLastInputInfo(&a);
+        Sleep(40);
+        SetCursorPos(co.x + 160 + i, co.y + 90);
+        Sleep(40);
+        GetLastInputInfo(&b);
+        stayed = a.dwTime == b.dwTime;
+    }
+    printf("SetCursorPos leaves the last input's time: %d\n", stayed);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -633,6 +650,7 @@ int main(int argc, char **argv)
     SetRect(&clip_to, co.x + 150, co.y + 80, co.x + 250, co.y + 140);
     rectangles();
     movement();
+    last_input();
     ends();
     hiding();
     dragging();

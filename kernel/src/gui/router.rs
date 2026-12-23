@@ -362,18 +362,21 @@ pub fn start() {
     });
 }
 
-/// Waits until what is in the raw input queue now has been routed (0.1 s at
-/// most): SendInput returns with the cursor and the keys as they are after
-/// it.
+/// Waits until what is in the raw input queue now has been routed (1 s at
+/// most, for a PC too busy to run the raw input thread): SendInput returns
+/// with the cursor and the keys as they are after it, and what it sent in
+/// the queues, where events of one call may still merge.
 pub fn settle() {
     let head = input::head();
-    let end = crate::arch::cpu::rdtsc() + crate::time::us_to_ticks(100_000);
+    let end = crate::arch::cpu::rdtsc() + crate::time::us_to_ticks(1_000_000);
     ROUTED_WAITERS.wait_timeout(|| ROUTED.load(Ordering::Acquire) >= head, Some(end), || false);
 }
 
 /// Routes one raw event.
 fn route(e: &InputEvent) {
-    if e.kind != gabi::INPUT_DEVICE {
+    // Where SetCursorPos put the cursor is nobody's input.
+    let synthetic = e.kind == gabi::INPUT_MOUSE && e.flags & MOUSE_SYNTHETIC != 0;
+    if e.kind != gabi::INPUT_DEVICE && !synthetic {
         LAST_INPUT.store(queue::ms_now(), Ordering::Relaxed);
     }
     let mut m = WM.lock();
