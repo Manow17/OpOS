@@ -1576,10 +1576,10 @@ and programs run on Windows play only silence.
 5. **Audio in the kernel.** The devices of interfaces A and B:
    `\Device\Audio\Render` over any `Card`, streams with their shared rings,
    sessions and volumes, the mixer's side, starting `audiodg.exe` and
-   starting it again, and the null card, paced by a timer, for machines
-   without a sound card and for tests.
+   starting it again, volumes kept in the registry, and the null card, paced
+   by a timer, for machines without a sound card and for tests.
    *Side by side:* the render device and the null card; streams and the
-   mixer's calls; volumes and sessions; tests that play a program and a
+   mixer's calls; volumes, sessions and the registry; tests that play a program and a
    mixer.
    *Exit:* kernel and user-mode tests in which one test program is the
    mixer and others play: every code, its errors and wrong lengths; a
@@ -1592,9 +1592,9 @@ and programs run on Windows play only silence.
    the two threads around it. It reads the streams, resamples to 48 kHz
    32-bit float stereo, applies the stream, session and master volumes,
    mixes every 10 ms and writes two periods ahead of the device. Loopback,
-   peaks, following the jack, volumes kept in the registry.
+   peaks, following the jack.
    `opos-audioclient`'s real streams.
-   *Side by side:* the core; the threads and the registry; the client; the
+   *Side by side:* the core; the two threads; the client; the
    scenarios of the sound step.
    *Exit:* host tests: exact mixes of many streams against a plain
    reference, a ring's page filled with nonsense while it is read, late

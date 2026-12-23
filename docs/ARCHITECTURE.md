@@ -5597,10 +5597,13 @@ Rules for every device call below (`\Device\Audio\*`, `\Device\Pads`):
 * NtCreateFile opens it, NtDeviceIoControlFile does the rest, always
   synchronously: an event or an APC gives STATUS_NOT_SUPPORTED, and the
   waits block their thread until something happens, their time is up or
-  the thread ends.
+  the thread ends. Closing a handle does not end a wait on it: CANCEL ends
+  every wait on that handle, now and later, with STATUS_CANCELLED, and
+  whoever joins a waiting thread calls it first.
 * Lengths must be exactly the structures' sizes, else
   STATUS_INFO_LENGTH_MISMATCH. Where records follow a header, as many whole
-  ones as fit are given and `count` says how many there are. Reserved
+  ones as fit are given: `count` says how many there are, the status
+  block's length how many were given, and callers use the smaller. Reserved
   fields are zero, else STATUS_INVALID_PARAMETER, as any value out of the
   range written beside it.
 * A code of another device gives STATUS_INVALID_DEVICE_REQUEST; a call out
@@ -5645,6 +5648,7 @@ pub const START: u32 = code(3); // STREAM too
 pub const STOP: u32 = code(4); // STREAM too
 pub const WAIT: u32 = code(5); // in: WaitOutput, out: OutputNow
 pub const AMPLIFIER: u32 = code(6); // in: i32, out: i32 (hundredths of a dB)
+pub const CANCEL: u32 = code(7); // CONTROL too
 
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Output {
@@ -5702,7 +5706,7 @@ pub struct OutputNow {
     pub position: u64, // frames played since OPEN
     pub time: u64, // when the position was read
     pub serial: u32,
-    pub reserved: u32,
+    pub late: u32, // of them, how many came late (below)
 }
 ```
 
@@ -5726,10 +5730,17 @@ pub trait Card: Send + Sync {
     /// Sets the amplifier (hundredths of a dB); what it could give.
     fn amplifier(&self, value: i32) -> i32;
 }
-pub fn register(card: Arc<dyn Card>); // at start-up; the first is card 0
+pub fn register(card: Arc<dyn Card>); // at start-up, the null card last
 pub fn period(card: &dyn Card, time: u64); // from the card's interrupt
 pub fn plugged(card: &dyn Card); // from any context: an output changed
 ```
+
+One interrupt may stand for several periods when the host stalls:
+`period()` counts one and then raises `periods` to the position divided by
+the period's length if that is more. `late` counts the interrupts since
+OPEN that came more than half a period after they were due, with the ones
+skipped; `late_host` below is how far it moved, and every other missed
+period is the mixer's own (`late_own`).
 
 **Interface B, a program's stream.** Opening `STREAM` makes one; closing
 its handle ends it.
@@ -5776,8 +5787,8 @@ pub struct Ring {
 }
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct StreamInfo {
-    pub played: u64, // the stream's own frames that have been heard
-    pub time: u64, // when that was so
+    pub played: u64, // the stream's own frames mixed so far
+    pub time: u64, // when the last of them is heard, mostly in the future
     pub starved: u64, // mixed frames of silence while it had nothing
     pub state: u32, // STOPPED, RUNNING or LOST (no mixer, no output)
     pub reserved: u32,
@@ -5792,12 +5803,27 @@ pub const LOST: u32 = 2;
   with acquire order. Both only grow; frame `n` lies at `n % ring`.
 * The mixer trusts neither: `written` that went back, or is more than
   `ring` ahead of `read`, makes the ring empty.
-* STOP and RESET of a stream that ran return after the mixer's next DONE
-  (or 100 ms), so nobody touches the ring afterwards. After RESET the
-  program sets both counters to 0; the stream's `epoch` tells the mixer,
-  and a DONE with an older one is ignored.
+* STOP returns once a DONE carries a serial at or after the one STOP made
+  (or after 100 ms, or at once if no mixer runs). The mixer never touches
+  the ring of a stream its list calls STOPPED, so nobody does afterwards.
+  RESET returns at once if the STOP before it was acknowledged so, else it
+  waits the same way. After it the program sets both counters to 0; the
+  stream's `epoch` tells the mixer, and a DONE with an older one is
+  ignored.
 * The event is set after every period in which the stream ran, whether or
-  not it had samples.
+  not it had samples, and once when the stream becomes LOST. The client's
+  `padding`, `commit` and `position` keep working on a LOST stream.
+* `played` counts the stream's frames mixed so far, and `time` is when the
+  last of them reaches the converter, mostly in the future. The kernel
+  stores what DONE says and INFO gives it back unchanged; the client turns
+  it into a position (below).
+* A pass takes what the ring holds, even less than a period, and gives the
+  resampler zeros for what is missing; those count in `starved`, not in
+  `played`. So while a stream runs, `played` equals `written` within three
+  periods of the last commit, at every rate, and whoever waits for the end
+  of a sound sees it come.
+* Loopback: `played` counts the frames mixed since the first START, those
+  dropped because the ring was full too, and `starved` the dropped ones.
 * Loopback gives the mix before the master volume, as `f32` at 48 kHz
   stereo; other formats are refused.
 * The first START makes the kernel start `audiodg.exe` from the initrd. If
@@ -5815,7 +5841,7 @@ pub const SET_SESSION: u32 = code(34); // in: SessionLevel
 pub const NAME_SESSION: u32 = code(35); // in: SessionName
 pub const SET_OUTPUT: u32 = code(36); // in: u32, an output's id or DEFAULT
 pub const WAIT_CHANGE: u32 = code(37); // in: WaitChange, out: u32 serial
-pub const DEFAULT: u32 = u32::MAX; // headphones if plugged in, else the first
+pub const DEFAULT: u32 = u32::MAX; // the rule below
 
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Level {
@@ -5825,7 +5851,7 @@ pub struct Level {
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Levels {
     pub serial: u32,
-    pub count: u32, // Session records that follow
+    pub count: u32, // sessions there are; their records follow
     pub master: Level,
     pub chosen: u32, // what SET_OUTPUT gave
     pub output: u32, // what plays now
@@ -5860,6 +5886,14 @@ pub struct WaitChange {
 }
 ```
 
+DEFAULT is plugged-in headphones, else the first plugged output that is not
+KIND_NULL, else the first that is not, else the null card, which is
+registered after the real ones and listed beside one only when booted with
+`opos.test`.
+
+SET_SESSION for the caller's own process, and NAME_SESSION, make the
+session if there is none yet; a session lasts until its process ends.
+
 **The mixer's side of B**, for the process the kernel started, or any one
 process when booted with `opos.test` and no mixer runs.
 
@@ -5884,17 +5918,19 @@ pub struct MixStream {
     pub epoch: u32, // moves with RESET
     pub state: u32, // STOPPED or RUNNING
     pub reserved: u32,
+    pub played: u64, // as last stored: a new mixer goes on from them
+    pub starved: u64, // and from Ring.read
     pub volume: [f32; MAX_CHANNELS],
     pub session: Level,
 }
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Mixed {
-    pub time: u64, // when the frame `played` counts to is heard
+    pub time: u64, // when the last frame of this pass is heard
     pub peak: [f32; 2],
     pub late_host: u32, // periods missed since the last call: the interrupt
     pub late_own: u32, // came late; it came in time and the mixer did not
     pub count: u32,
-    pub reserved: u32,
+    pub serial: u32, // Streams.serial of the list this pass used
 }
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct StreamDone {
@@ -5909,13 +5945,21 @@ pub struct StreamDone {
 A pass: the thread at 24 returns from WAIT, reads the rings, writes the
 device's buffer and calls DONE, which stores the positions and peaks, sets
 every running stream's event and returns the serial. When the serial has
-moved, a second, ordinary thread of the mixer calls STREAMS, maps new rings
+moved, a second thread of the mixer, at 23, calls STREAMS, maps new rings
 and touches their pages, and hands the first a new list by swapping a
-pointer; it unmaps what the first no longer uses. That thread also keeps
-the volumes: it reads them from the registry when it starts
-(`HKLM\Software\OpOS\Audio`: `Volume`, `Muted`, `Output`; `HKCU\Software\
-OpOS\Audio\Programs\<file name>`: `Volume`, `Muted`) and writes them a
-second after the last change.
+pointer. The first calls DONE after every new list, even an empty one and
+even while the device is stopped, as STOP waits for it. The kernel makes a
+stream's section handle when the stream first appears in STREAMS and never
+closes it: the mixer keeps it, and unmaps and closes it once the stream is
+gone from the list and the first thread no longer uses it.
+
+**Volumes last in the registry, and the kernel keeps them** (piece 5), so
+that they are right before a mixer runs and a new mixer cannot undo them:
+`HKLM\Software\OpOS\Audio` (`Volume`, `Muted`, `Output`: the output's
+name, as ids do not outlast the system) is read when an audio device is
+first opened, `HKCU\Software\OpOS\Audio\Programs\<file name>` (`Volume`,
+`Muted`) when a session is made. A kernel thread writes them a second after
+the last change. The mixer uses no registry.
 
 #### The audio client (`audio/client`, `opos-audioclient`; piece 6, used by 14, 15, 16, 18, 19 and 20)
 
@@ -5934,12 +5978,12 @@ impl Stream {
     pub fn padding(&self) -> u32;
     /// Room for up to `frames` frames, in two parts where the ring wraps.
     /// Nothing is played until `commit`.
-    pub fn space(&mut self, frames: u32) -> (&mut [u8], &mut [u8]);
-    pub fn commit(&mut self, frames: u32);
+    pub fn space(&self, frames: u32) -> (*mut [u8], *mut [u8]);
+    pub fn commit(&self, frames: u32);
     /// Loopback: what can be read, and that it was.
-    pub fn ready(&self) -> (&[u8], &[u8]);
-    pub fn consume(&mut self, frames: u32);
-    pub fn position(&self) -> Position; // frames of the stream, heard
+    pub fn ready(&self) -> (*const [u8], *const [u8]);
+    pub fn consume(&self, frames: u32);
+    pub fn position(&self) -> Position; // frames heard, and now
     pub fn info(&self) -> Result<StreamInfo, i32>;
 }
 
@@ -5953,10 +5997,30 @@ impl Control {
     pub fn name_session(&self, id: [u8; 16], name: &[u16]) -> Result<(), i32>;
     pub fn set_output(&self, id: u32) -> Result<(), i32>;
     pub fn wait(&self, serial: u32, timeout_ms: u32) -> Result<u32, i32>;
+    pub fn cancel(&self); // ends `wait`, now and later
 }
+
+/// A slider's place (0 to 1) to the master volume's factor, and back.
+pub fn factor(slider: f32) -> f32; // slider * slider
+pub fn slider(factor: f32) -> f32; // its square root
 ```
 
-A `Stream` may be used from two threads, one filling it and one asking.
+`Stream` and `Control` are `Send` and `Sync`: one thread at a time fills or
+reads a stream while any others ask, stop or start it. The pointers of
+`space` stay good until `commit`, so they can be WASAPI's GetBuffer, which
+uses a buffer of its DLL's own where the room is in two parts. Dropping a
+`Stream` unmaps the ring and closes both handles.
+
+`position` is `played` less what is still to be heard, `(time - now)` at
+the stream's rate if `time` is ahead: never below 0, above `played` or, until
+`reset`, below what it last gave. It moves smoothly between passes.
+
+The master volume is a factor of the samples; what a person moves is not,
+as the ear hears ratios. The panel, the volume keys, Settings and WASAPI's
+endpoint scalar all go through `factor` and `slider` (the curve is OpOS's
+own: Windows's cannot be read without setting its volume). Streams' and
+sessions' volumes are factors as they are.
+
 Until the kernel has the devices, `open` finds no such object and falls
 back on `paced.rs`, piece 1's stand-in: a thread that takes frames from the
 ring at the pace of the clock and sets the event every 10 ms, and a
@@ -5991,7 +6055,7 @@ impl Resampler {
     pub fn set_ratio(&mut self, input_per_output: f64);
     /// Whole frames taken from `input` and given to `out`.
     pub fn run(&mut self, input: &[f32], out: &mut [f32]) -> (usize, usize);
-    pub fn latency(&self) -> f64; // input frames
+    pub fn latency(&self) -> f64; // input frames; zeros bring the last ones out
     pub fn reset(&mut self);
 }
 
@@ -6072,6 +6136,7 @@ pub const REPORT: u32 = code(3); // in: ReportRequest, out: its bytes
 pub const RUMBLE: u32 = code(4); // in: Rumble
 pub const WAIT: u32 = code(5); // in: WaitPads, out: PadsNow
 pub const INJECT: u32 = code(6); // in: Inject; only when booted with opos.test
+pub const CANCEL: u32 = code(7);
 
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Pads {
@@ -6102,7 +6167,9 @@ pub const CAN_RUMBLE: u32 = 1;
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct PadState {
     pub time: u64, // when the report came
-    pub packet: u32, // moves when anything below does
+    pub reports: u32, // moves with every report
+    pub instance: u32, // the Pad's: a slot may have a new controller
+    pub packet: u32, // moves when anything below does (XInput's)
     pub buttons: u16, // XINPUT_GAMEPAD_* bits, 0x0400 the guide button
     pub left_trigger: u8,
     pub right_trigger: u8,
@@ -6114,7 +6181,8 @@ pub struct PadState {
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct ReportRequest {
     pub slot: u32,
-    pub what: u32, // 0: the last input report, 1: the report descriptor
+    pub what: u32, // 0: the last input report, 1: the report descriptor,
+                   // 0x100 | id: the last input report with that ID
 }
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Rumble {
@@ -6125,15 +6193,15 @@ pub struct Rumble {
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct WaitPads {
     pub serial: u32, // return once the serial is not this one
-    pub slot: u32, // or this slot's packet (ANY: none)
-    pub packet: u32, // is not this one
+    pub slot: u32, // or this slot's `reports` (ANY: none)
+    pub reports: u32, // is not this one
     pub timeout: u32, // or after this many ms (u32::MAX: no limit)
 }
 pub const ANY: u32 = u32::MAX;
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct PadsNow {
     pub serial: u32,
-    pub packet: u32,
+    pub reports: u32,
 }
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Inject {
@@ -6149,10 +6217,16 @@ The kernel's side, for the drivers:
 pub trait Motors: Send + Sync { fn rumble(&self, low: u16, high: u16); }
 /// The slot, or None if all are taken. From the enumeration thread.
 pub fn attach(pad: &abi::Pad, descriptor: &[u8], motors: Option<Arc<dyn Motors>>) -> Option<u32>;
-/// From interrupt context; `packet` and `time` are filled in by `pads`.
+/// From interrupt context, for every input report: `raw` with its ID's
+/// byte if it has one, `state` the last one where the report has none of
+/// it. `pads` fills in `time`, `reports`, `instance` and `packet`.
 pub fn report(slot: u32, state: abi::PadState, raw: &[u8]);
 pub fn detach(slot: u32);
 ```
+
+STATE, REPORT and RUMBLE of an empty slot give
+STATUS_DEVICE_NOT_CONNECTED. Closing the handle that last set a rumble
+stops it, so a program that dies leaves no pad shaking.
 
 The buttons' bits are XInput's, which are also the ones an Xbox 360 pad
 sends. Piece 1 builds this table whole, with INJECT: a test program then is
@@ -6222,7 +6296,7 @@ pub struct Buffer {
 pub enum Set<'a> {
     Outputs(&'a [Route]),
     Matrix { to: Option<Voice>, from: u32, into: u32, gains: &'a [f32] },
-    Volume(f32), Channels(&'a [f32]), Ratio(f32),
+    Volume(f32), Channels(&'a [f32]), Ratio(f32), Rate(u32),
     Filter(Filter), OutputFilter(Voice, Filter),
     Effect { index: u32, on: bool }, Parameters { index: u32, bytes: &'a [u8] },
     Start, Stop { tails: bool }, ExitLoop,
@@ -6235,12 +6309,16 @@ pub trait Effect {
     fn channels(&self) -> (u32, u32); // in and out
     fn run(&mut self, input: &[f32], out: &mut [f32], on: bool) -> bool; // out holds sound
     fn parameters(&mut self, bytes: &[u8]);
+    fn read(&self, out: &mut [u8]); // GetEffectParameters
 }
 impl Engine {
     pub fn new() -> Engine;
-    pub fn master(&mut self, channels: u32, rate: u32) -> Result<Voice, Error>;
+    pub fn master(&mut self, channels: u32, rate: u32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
     pub fn submix(&mut self, channels: u32, rate: u32, stage: u32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
     pub fn source(&mut self, format: &Format, flags: u32, max_ratio: f32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
+    /// SetEffectChain.
+    pub fn effects(&mut self, voice: Voice, effects: Vec<Box<dyn Effect>>) -> Result<(), Error>;
+    pub fn parameters(&self, voice: Voice, index: u32, out: &mut [u8]) -> Result<(), Error>;
     pub fn destroy(&mut self, voice: Voice) -> Result<(), Error>; // InUse: another sends to it
     pub fn set(&mut self, voice: Voice, what: Set, operation: u32) -> Result<(), Error>;
     pub fn commit(&mut self, operation: u32);
@@ -6250,11 +6328,14 @@ impl Engine {
     /// What is current, how many buffers are queued, samples played.
     pub fn state(&self, voice: Voice) -> Option<(usize, u32, u64)>;
     /// One pass: the master's frames of a hundredth of a second.
-    pub fn run(&mut self, out: &mut [f32], event: &mut dyn FnMut(Event));
+    pub fn run(&mut self, out: &mut [f32], event: &mut dyn FnMut(&mut Engine, Event));
 }
 ```
 
-A voice made without routes goes to the master, as on Windows. The engine
+At each event the engine is consistent, and the callback may call anything
+on it but `run` and `destroy`, as programs do in OnBufferEnd: a buffer
+submitted there goes on in the same pass, without a gap. A voice made
+without routes goes to the master, as on Windows. The engine
 takes no locks and starts no thread: the DLL owns both, turns `Error` into
 XAudio2's codes, decodes ADPCM before `submit`, and writes the wrappers for
 the effects of programs. Piece 1's engine makes silence and passes, enough
