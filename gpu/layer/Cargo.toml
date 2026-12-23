@@ -12,6 +12,8 @@ bench = false
 [features]
 # The system of host tests: plain memory and threads in \Device\Gpu's place.
 host = []
+# The layer's own tests, as functions a program in OpOS can call.
+suite = []
 
 [dependencies]
 opos-gputypes = { path = "../types" }
