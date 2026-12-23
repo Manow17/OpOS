@@ -6701,7 +6701,11 @@ They count as the host's only if the mixer says so when the card stops
 (interrupts late, no period missed by itself); the test then plays again,
 three times at most. Where nothing is proved it plays once more and then
 fails. The programs' lines and exit codes count too: only a missing C
-compiler leaves a scenario out.
+compiler leaves a scenario out. The mixer also writes in which periods each
+fault was, and which stream was starved for how long. The two-minute runs
+of four streams (`xtask/src/sound/long.rs`) hold every gap, repeat and
+silence of the recording against those lines: one that was not counted
+fails, and the host excuses only what happened while it was late.
 
 **Against Windows, silently.** Programs that run on the host follow these
 rules (the harness refuses a program whose source calls what they
@@ -6729,11 +6733,11 @@ the protocol's public description. In the trial OpOS enumerated such a pad and
 opened the interrupt pipe of such a mouse. It needs the capabilities for
 packet sizes, 64-bit ids and 32-bit bulk lengths, or QEMU refuses it on xHCI.
 Reports are sent when the test asks (`OPOS-INJECT pad0:...`), and rumble comes
-back to the harness, which says what it got (`OPOS-USBPEER`); a program, which
-cannot read the serial line, states what it must be (`<question> = <answer>`),
-and the scenario fails if that is wrong. Interrupt endpoints are listed to
-QEMU as bulk ones: of an interrupt endpoint it keeps one report and drops the
-others.
+back to the harness, which says what it got when it is asked (`OPOS-USBPEER`).
+The answer is typed on the serial port: a program that the kernel's shell
+runs reads it from its console (`input/tests/harness.h`). Interrupt endpoints
+are listed to QEMU as bulk ones: of an interrupt endpoint it keeps one report
+and drops the others.
 
 The kernel's tests play ten models. `cargo xtask pads` runs programs
 (`input/tests`) with such pads, from the report on the wire to XInput,
