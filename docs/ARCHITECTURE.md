@@ -1,4 +1,4 @@
-# OpOS architecture (through Phase 6; Phase 7 planned)
+# OpOS architecture (through Phase 7)
 
 ## Boot flow
 
@@ -2589,15 +2589,14 @@ Windows's raw input.
   contents ("show window contents while dragging"), Esc putting it back,
   WM_EXITSIZEMOVE when the button goes up. Caption buttons are tracked
   until the button goes up over them.
-* **Not built**: an acceleration curve, other keyboard layouts and dead
-  keys, hooks (`SetWindowsHookEx`), `AttachThreadInput`, `ClipCursor`
-  (accepted, does nothing), cursor shapes other than the arrow and
-  programs' own cursors (`SetCursor` records the shape; the compositor
-  draws the arrow, or nothing for no cursor), DefWindowProc's own
-  tracking of the mouse leaving the frame (Windows posts WM_NCMOUSELEAVE
-  after a click on the caption), a synthetic WM_MOUSEMOVE when windows
-  move under a still cursor, outline dragging, and the system menu.
-  (Minimizing and maximizing came with piece 7.)
+* **Not built**: an acceleration curve, other keyboard layouts and dead keys,
+  hooks (`SetWindowsHookEx`), `AttachThreadInput`, cursor shapes other than
+  the arrow and programs' own cursors (`SetCursor` records the shape; the
+  compositor draws the arrow, or nothing for no cursor), DefWindowProc's own
+  tracking of the mouse leaving the frame (Windows posts WM_NCMOUSELEAVE after
+  a click on the caption), a synthetic WM_MOUSEMOVE when windows move under a
+  still cursor, outline dragging, and the system menu. (Minimizing and
+  maximizing came with piece 7.)
 
 ### Testing the desktop headless
 
@@ -4211,22 +4210,26 @@ or are measured with probes in the pieces:
   on UDP) and other errors as unreachable; an echo socket hears them
   with the sequence number. Redirects, timestamps and address masks are
   not acted on.
-* **UDP:** checksums checked (zero accepted) and always sent; a datagram
-  whose UDP length is shorter than its IP payload ends where the UDP
-  length says. A datagram goes to the most specific socket: connected,
-  then bound to the address, then bound to 0.0.0.0; broadcasts reach
-  sockets bound to 0.0.0.0. Each socket has its own receive buffer
-  (`Stack::udp_set_rcvbuf`, 64 KiB by default, 4 MiB at most) with
-  Windows's rule (measured by `sockudp.c`): a datagram is taken whole
-  while the socket holds less than the buffer, or nothing (so the largest
-  fits even a buffer of 0); more is dropped and counted; a smaller buffer
-  drops nothing that is queued. Datagrams that receives already wait for
-  do not count, and one without data counts 64 bytes. With its record of
-  64 bytes each, a socket's queue never takes more than the buffer and
-  68 KiB (`udp_memory`). Ephemeral ports are drawn at random from
-  49152-65535 (RFC 6056's first algorithm). Sending to a broadcast
-  address needs the broadcast option. Sockets are slots with a
-  generation, so a closed socket's handle never reaches a new one.
+* **UDP:** checksums checked (zero accepted) and always sent; a datagram whose
+  UDP length is shorter than its IP payload ends where the UDP length says. A
+  datagram goes to the most specific socket: connected, then bound to the
+  address, then bound to 0.0.0.0; broadcasts reach sockets bound to 0.0.0.0.
+  Each socket has its own receive buffer (`Stack::udp_set_rcvbuf`, 64 KiB by
+  default, 4 MiB at most) with Windows's rule (measured by `sockudp.c`): a
+  datagram is taken whole while the socket holds less than the buffer, or
+  nothing (so the largest fits even a buffer of 0); more is dropped and
+  counted; a smaller buffer drops nothing that is queued. Datagrams that
+  receives already wait for do not count, and one without data counts 64
+  bytes. With its record of 64 bytes each, what a socket holds never takes
+  more than twice the buffer and 68 KiB (`udp_memory`; so datagrams much
+  smaller than their records may fill it before Windows's count of bytes
+  does), and everything queued, with what waiting receives are about to take,
+  never more than the largest buffer's. When receives stop waiting without
+  their datagrams (cancelled, or a peek), what the buffer has no room for is
+  dropped. Ephemeral ports are drawn at random from 49152-65535 (RFC 6056's
+  first algorithm). Sending to a broadcast address needs the broadcast option.
+  Sockets are slots with a generation, so a closed socket's handle never
+  reaches a new one.
 * **The loopback interface** (index 1, 127.0.0.1/8, "Loopback
   Pseudo-Interface 1") carries whole datagrams of up to 65,535 bytes
   (its MTU; Windows's is larger still) in a queue of 1,024 datagrams or
@@ -5565,11 +5568,12 @@ real network); STATUS.md gives them with the host's load.
 
 ## Audio and game input (Phase 7)
 
-This section is the design the pieces of Phase 7 follow (their order is in
-[ROADMAP.md](ROADMAP.md#phase-7-audio-and-game-input)). It is a plan: none
-of it is built yet, and each piece marks what it built, as in the phases
-before. What the pieces share is fixed here, to the byte, so that nineteen
-of them can be built at the same time ([The interfaces](#the-interfaces)).
+The design the pieces of Phase 7 were built on (their order is in
+[ROADMAP.md](ROADMAP.md#phase-7-audio-and-game-input)). What they share was
+fixed here first, to the byte, so that nineteen of them could be built at the
+same time ([The interfaces](#the-interfaces)); how each part came out is under
+[Sound as built](#sound-as-built) and
+[Controllers as built](#controllers-as-built).
 
 ### Where the parts run
 
@@ -5642,8 +5646,9 @@ tested on graphs made by hand, since QEMU has none of it:
   every amplifier, power state, EAPD and pin control on the way; pins are
   chosen by their configuration defaults (speaker, headphone, line out,
   digital);
-* jacks: unsolicited responses, and the speaker muted while headphones are
-  in;
+* jacks: unsolicited responses, or a question once a second where a jack can
+  sense but not report (or the rings are not used), and the speaker muted
+  while headphones are in;
 * 24 and 32-bit samples, which QEMU's codec refuses.
 
 Not in this phase: vendor-specific codec settings that no public document
@@ -5712,25 +5717,21 @@ transfers), more than two channels out, and recording.
 * **The share.** Multimedia threads have 80 % of each processor in every
   10 ms and run at 4 after that. What a late timer interrupt let them run
   too long is owed, for at most four periods.
-* **Timers.** Every timer is as exact as a high-resolution one; the flag
-  only changes what the timer refuses. Periodic timers keep their rhythm
-  however late one expiry is, and timers due together fire in the order of
-  their due times. Timer queues and registered waits (`kernel32`'s
-  `timerq.rs`) run on ntdll's thread pool; callbacks that ask for the
-  timer, wait or persistent thread share one thread per process.
+* **Timers.** Every timer is as exact as a high-resolution one; the flag only
+  changes what the timer refuses. Periodic timers keep their rhythm however
+  late one expiry is, and timers due together fire in the order of their due
+  times. A due date that has passed counts as now. A timer with a completion
+  routine stops when the thread that set it ends. Timer queues and registered
+  waits (`kernel32`'s `timerq.rs`) run on ntdll's thread pool; callbacks that
+  ask for the timer, wait or persistent thread share one thread per process.
 
 ### The interfaces
 
 Everything two pieces share is written out here, so that the pieces on
-both sides of each can be built at the same time. Piece 1 puts these
-definitions into the tree as they stand (they compile, and no structure
-has hidden padding), each refusing honestly. Where users need more than a
-refusal, the owner's first commit is a *stand-in*, the simplest body that
-works, merged by itself right after piece 1: the paced client (6), plain
-mathematics (7), COM objects and a small `ole32` (8), the silent engine
-(17). A piece
-that finds a definition wrong changes it in a commit of its own, merged at
-once, and says so to the sessions on the other side.
+both sides of each could be built at the same time. Piece 1 put these
+definitions into the tree as they stand (no structure has hidden padding),
+each refusing honestly; simple stand-ins served until the real parts were
+merged, and none is left.
 
 Rules for every device call below (`\Device\Audio\*`, `\Device\Pads`):
 
@@ -6153,25 +6154,19 @@ reads a stream while any others ask, stop or start it. The pointers of
 uses a buffer of its DLL's own where the room is in two parts. Dropping a
 `Stream` unmaps the ring and closes both handles.
 
-The client imports from `ntdll` alone, as `kernel32` itself links it (for
-Beep) and cannot call an import of a name it exports.
+The client imports from `ntdll` alone.
 
 `position` is `played` less what is still to be heard, `(time - now)` at
 the stream's rate if `time` is ahead: never below 0, above `played` or, until
-`reset`, below what it last gave. It moves smoothly between passes.
+`reset`, below what it last gave. It moves smoothly between passes. The
+count of resets is kept in the same word, so a position that another thread
+asked for just before a reset cannot come back after it.
 
 The master volume is a factor of the samples; what a person moves is not,
 as the ear hears ratios. The panel, the volume keys, Settings and WASAPI's
 endpoint scalar all go through `factor` and `slider` (the curve is OpOS's
 own: Windows's cannot be read without setting its volume). Streams' and
 sessions' volumes are factors as they are.
-
-Until the kernel has the devices, `open` finds no such object and falls
-back on `paced.rs`, piece 6's stand-in: a thread that takes frames from the
-ring at the pace of the clock and sets the event every 10 ms, and a
-`Control` with one output and this process's sessions. Everything but the
-sound itself can be written and compared with Windows on it. Piece 22
-deletes it.
 
 #### Sample mathematics (`audio/dsp`, `opos-audio`; piece 7, used by 4, 6, 14 to 18 and the harness)
 
@@ -6225,9 +6220,9 @@ pub fn find(sound: &[f32], recording: &[f32]) -> Option<(usize, f32)>;
 ```
 
 Sines, powers and logarithms come from `opos-rtl`'s C mathematics, which
-the host and OpOS compute alike. Piece 7's stand-in: the conversions and
-`mix` in plain loops, `standard` for one and two channels, a `Resampler`
-that draws straight lines, `wav` for PCM.
+the host and OpOS compute alike.
+Resamplers of the same rates in a process share one filter table, which goes
+with the last of them; a mono stream is filtered once.
 
 #### COM objects (`win/com`, `opos-com`; piece 8, used by 12, 14, 16 and 18)
 
@@ -6278,9 +6273,6 @@ pub unsafe fn get_class_object(classes: &'static [(Guid, Create)], clsid: *const
 An object is a `#[repr(C)]` struct: `Head`, one `Face` for each chain of
 interfaces, then its own fields. The memory of anything a caller frees
 with CoTaskMemFree comes from `alloc`, so no DLL needs `ole32` for that.
-Piece 8's stand-in is this crate with an `ole32` of CoInitialize, CoInitializeEx, CoUninitialize,
-CoCreateInstance and the CoTaskMem functions, enough for every program the
-other pieces write; the rest and Windows's exact errors follow.
 
 #### Interface C: controllers (`win/abi/src/pads.rs`, `kernel/src/pads.rs`; pieces 9 and 10 fill it, 11, 12 and 15 use it)
 
@@ -6563,6 +6555,11 @@ kernel.
   one before it, and is ignored.
 * Whoever fills the card's buffer comes back to WAIT within two periods;
   otherwise the kernel silences what has been played.
+* The mixer's first thread runs at 16 from its first instruction, so that
+  busy programs at 15 do not keep it from its device; the thread that mixes
+  then gets its 24.
+* An output that cannot be opened (its card failed) falls back on the null
+  card, which RENDER lists behind the real ones, so that streams go on.
 * A mixer is given up when it does not open its device in time (2 s, 10 s
   with `opos.fakes`), or goes three times within 2 s of opening it while
   streams run. Then streams are LOST and their events set; the next START
@@ -6580,38 +6577,45 @@ is closed. A ring that cannot be mapped stays silent and is not tried again.
 
 **WASAPI.** One period, 10 ms; the smallest buffer is 1,056 frames; rates
 above 200,000 are not taken. The endpoint has one volume, so setting one
-channel sets both. A session's channel volumes, icon and grouping are its
-own process's, and E_ACCESSDENIED for another's. rustc 1.99.1 crashes in
+channel sets both. A session's channel volumes, icon and grouping are its own
+process's, and E_ACCESSDENIED for another's. rustc 1.99.1 crashes in
 `audioses`' LTO when the stub of `__CxxFrameHandler3` is inlined, hence its
-`#[inline(never)]`.
+`#[inline(never)]`. Session callbacks come from one thread, in the process's
+implicit multithreaded apartment, which the first registration makes and
+nothing ends. Taking back an IAudioSessionNotification waits for a call in
+progress; an IAudioSessionEvents does not.
 
-**DirectSound.** All buffers of a process are mixed in the DLL into one
-stream by a thread that wakes every 10 ms. All that can change lies in one
-state behind one lock, and the COM objects hold keys into it; a buffer whose
-device is gone answers DSERR_INVALIDPARAM where Windows reads freed memory.
-The write cursor is what was mixed, the play cursor 30 ms behind; Stop moves
-the play cursor to the write cursor; a one-shot buffer has ended once it is
-mixed; an event is set in the pass that moves the play cursor over its
-offset. The exports have Windows's ordinals, as the SDK's `dsound.lib`
-imports by them.
+**DirectSound.** All buffers of a process are mixed in the DLL into one stream
+by a thread that wakes every 10 ms. All that can change lies in one state
+behind one lock, and the COM objects hold keys into it; a buffer whose device
+is gone answers DSERR_INVALIDPARAM where Windows reads freed memory. The write
+cursor is what was mixed, the play cursor 30 ms behind; Stop moves the play
+cursor to the write cursor; a one-shot buffer has ended once it is mixed; a
+looping buffer told to end goes on from its write cursor to the end of the
+buffer; an event is set in the pass that moves the play cursor over its
+offset. The exports have Windows's ordinals, as the SDK's `dsound.lib` imports
+by them.
 
-**XAudio2.** All code is in `win/xaudio2`; the DLLs only have the exports,
-and 2.8 forwards to 2.9 as on Windows. There are two locks: `pass` is held
-for a whole mixing pass, callbacks included, so DestroyVoice, StopEngine, new
-sends and new effects wait for its end; `lock` guards the engine and is
-given up around each callback and each effect's Process, so one that waits
-holds up none of the other calls. Default matrices are computed: speakers on
-a circle (front 30, side 110, back 135 degrees), constant-power panning to
-the neighbours, divided by the greatest row sum, rounded to thousandths, then
-the low channel's share; all 371 recorded from 2.9 and 2.7 come out bit for
-bit. Without a device the graph runs by the clock, so the DLLs also run on
-Windows beside a test program, which is how they were first compared.
+**XAudio2.** All code is in `win/xaudio2`; the DLLs only have the exports, and
+2.8 forwards to 2.9 as on Windows. There are two locks: `pass` is held for a
+whole mixing pass, callbacks included, so DestroyVoice, StopEngine, new sends
+and new effects wait for its end; `lock` guards the engine and is given up
+around each callback and each effect's Process and, in a pass, SetParameters,
+so one that waits holds up none of the other calls. Voices made in
+OnProcessingPassStart are in that pass; those made later in it begin with the
+next. Default matrices are computed: speakers on a circle (front 30, side 110,
+back 135 degrees), constant-power panning to the neighbours, divided by the
+greatest row sum, rounded to thousandths, then the low channel's share; all
+371 recorded from 2.9 and 2.7 come out bit for bit. Without a device the graph
+runs by the clock, so the DLLs also run on Windows beside a test program,
+which is how they were first compared.
 
-**winmm.** 16 timer events share one time-critical thread on a waitable
-timer, and missed periods are made up for, as on Windows. Each open waveOut
-device is a stream with a thread that fills it, and callbacks may call
-waveOut. `kernel32`'s Beep calls winmm's `OpOSBeep`, so no process carries the
-audio client that does not beep.
+**winmm.** 16 timer events share one time-critical thread on a waitable timer,
+and missed periods are made up for, as on Windows. Each open waveOut device is
+a stream with a thread that fills it, and callbacks may call waveOut. A stream
+that is LOST goes on by the clock and is started again after 1 s, then after
+twice as long each time. `kernel32`'s Beep calls winmm's `OpOSBeep`, so no
+process carries the audio client that does not beep.
 
 **The volume in the desktop.** `desktop/shell/src/sound.rs` is the system's
 sound as the desktop shows it, and Settings includes the same file. A thread
@@ -6632,10 +6636,12 @@ default hive at every start and changes nothing that is there.
 
 **USB pads** (`kernel/src/drivers/usb/{gamepad,xusb,gip}.rs`, `opos-hid`,
 `opos-xbox`). Reports go to the table from the interrupt handler; slots are
-given and taken on the USB thread, with no lock held. Every well-formed
-report reaches the table and counts, also one without the controls, which
-leaves the state as it was; a malformed one changes nothing. A ninth pad
-gets the first slot that becomes free.
+given and taken on the USB thread, with no lock held. Every well-formed report
+reaches the table and counts, also one without the controls, which leaves the
+state as it was; a malformed one changes nothing. A ninth pad gets the first
+slot that becomes free, with what it said last while it waited. A mouse or
+media keys in the same HID interface as a pad work beside it (`hid.rs` decodes
+their reports).
 
 * `send` queues an output packet and never waits, also from a report's
   handler; `send_latest` (the motors) replaces the value that still waits.
@@ -6655,17 +6661,20 @@ key repeats after 400 ms, then every 100 ms: OpOS's choice, as no controller
 could be measured.
 
 **DirectInput** (`win/dinput8`, rules in `opos-dinput`). Keyboard and mouse
-are raw input on a hidden window in DirectInput's own thread, as on Windows.
-A controller has a thread only while it is acquired and its program wants to
-be told; it waits for `reports`, and reads the last report of each ID, so
-nothing is lost behind a report of another kind. A lost device answers
-DIERR_INPUTLOST until Acquire or Unacquire; a refused Acquire leaves it not
-acquired; a buffer outlives Unacquire.
+are raw input on a hidden window in DirectInput's own thread, as on Windows. A
+controller has a thread only while it is acquired and its program wants to be
+told; it waits for `reports`, and reads the last report of each ID, so nothing
+is lost behind a report of another kind. A relative axis is the sum of its
+reports' motion; only the last report can be read, so the motion of one that
+another follows at once is lost. A lost device sets the program's event, and
+answers DIERR_INPUTLOST until Acquire or Unacquire; a refused Acquire leaves
+it not acquired; a buffer outlives Unacquire.
 
 **Raw input and `hid.dll`.** A pad that is no HID device (Xbox, injected)
 appears as the gamepad `opos_hidp::pad` describes, the same in DirectInput
 and raw input. Its path has `IG_` in it when it is in one of XInput's four
-slots, which is how programs that use both leave it out of one.
+slots, which is how programs that use both leave it out of one. A report is
+delivered when it differs from the last one with its ID.
 
 ### Testing sound and controllers
 
@@ -6687,10 +6696,12 @@ of strength:
    frequency, level and noise by a Fourier transform; the system sounds are
    recognised by correlation.
 
-QEMU's sound card runs on the machine's clock, so a stalled host makes
-gaps; those are the host's and reported as such, and an exact test then
-plays again, three times at most. Two suites side by side make that more
-likely, not wrong.
+QEMU's sound card runs on the machine's clock, so a stalled host makes gaps.
+They count as the host's only if the mixer says so when the card stops
+(interrupts late, no period missed by itself); the test then plays again,
+three times at most. Where nothing is proved it plays once more and then
+fails. The programs' lines and exit codes count too: only a missing C
+compiler leaves a scenario out.
 
 **Against Windows, silently.** Programs that run on the host follow these
 rules (the harness refuses a program whose source calls what they
@@ -6712,15 +6723,17 @@ samples at 48 kHz none differed from the input, in mono and stereo;
 A host without an output device makes the comparisons NOT-COMPARED, as an
 idle desktop does for `insend`.
 
-**Controllers.** QEMU has no gamepad, and the host may get no driver, so
-the harness plays one over `-device usb-redir` and a local socket, written
-from the protocol's public description. In the trial OpOS enumerated such
-a pad and opened the interrupt pipe of such a mouse. It needs the
-capabilities for packet sizes, 64-bit ids and 32-bit bulk lengths, or
-QEMU refuses it on xHCI. Reports are sent when the test asks
-(`OPOS-INJECT pad0:...`), and rumble comes back to the harness, which says
-what it got (`OPOS-USBPEER`). Interrupt endpoints are listed to QEMU as bulk
-ones: of an interrupt endpoint it keeps one report and drops the others.
+**Controllers.** QEMU has no gamepad, and the host may get no driver, so the
+harness plays one over `-device usb-redir` and a local socket, written from
+the protocol's public description. In the trial OpOS enumerated such a pad and
+opened the interrupt pipe of such a mouse. It needs the capabilities for
+packet sizes, 64-bit ids and 32-bit bulk lengths, or QEMU refuses it on xHCI.
+Reports are sent when the test asks (`OPOS-INJECT pad0:...`), and rumble comes
+back to the harness, which says what it got (`OPOS-USBPEER`); a program, which
+cannot read the serial line, states what it must be (`<question> = <answer>`),
+and the scenario fails if that is wrong. Interrupt endpoints are listed to
+QEMU as bulk ones: of an interrupt endpoint it keeps one report and drops the
+others.
 
 The kernel's tests play ten models. `cargo xtask pads` runs programs
 (`input/tests`) with such pads, from the report on the wire to XInput,
@@ -6892,9 +6905,10 @@ of the network step side by side; then 2 and 3; then 6):
    - On Windows the programs with windows or console calls run one after
      another, as they share the desktop; the others run beside them in
      three lanes, on a console of their own.
-   - A build that differs is run on Windows once more, alone, after
-     everything else has ended, and the summary names those that matched
-     only then. OpOS's own run is never repeated: it has to print what
+   - A build that differs is run on Windows again, alone, after everything
+     else has ended (twice at most while Windows cannot be compared; if it
+     never can, the difference stands), and the summary names those that
+     matched only then. OpOS's own run is never repeated: it has to print what
      Windows does.
 
 `cargo xtask ktest` runs only the kernel self-tests, for quick iteration.

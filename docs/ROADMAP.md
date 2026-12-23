@@ -1507,13 +1507,12 @@ script plays over QEMU's `usb-redir`; and XAudio2's mix can be recorded on
 Windows without a sound.
 
 Each piece is one session of work and ends with its own tests passing, 0
-compiler warnings and a commit. *Side by side* names the parts its
-subagents take. *Exit* is what must pass before it is merged; *with sound*
-and *with pads* are checks that need other pieces too: the piece writes
-them, they report `OPOS-WAITS` until what they need is merged, and then run
-by themselves. Nothing is installed on the host, nothing changes its sound
-settings, and no test makes a sound: QEMU's sound card writes a WAV file,
-and programs run on Windows play only silence.
+compiler warnings and a commit. *Side by side* names the parts its subagents
+take. *Exit* is what must pass before it is merged; *with sound* and *with
+pads* are checks that need other pieces too: the piece writes them, and they
+run once what they need is merged. Nothing is installed on the host, nothing
+changes its sound settings, and no test makes a sound: QEMU's sound card
+writes a WAV file, and programs run on Windows play only silence.
 
 1. **The ground.** *(built)* The definitions of ARCHITECTURE.md's "The interfaces"
    in files of their own, refusing honestly; the kernel's controller table
