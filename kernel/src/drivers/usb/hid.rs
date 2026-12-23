@@ -41,7 +41,7 @@ use opos_winabi::rawinput::{RawDevice, TYPE_KEYBOARD, TYPE_MOUSE};
 
 pub const DESC_HID: u8 = 0x21;
 pub const DESC_REPORT: u8 = 0x22;
-const SET_IDLE: u8 = 0x0A;
+pub const SET_IDLE: u8 = 0x0A;
 const SET_PROTOCOL: u8 = 0x0B;
 const PROTOCOL_BOOT: u16 = 0;
 const PROTOCOL_REPORT: u16 = 1;
@@ -95,7 +95,7 @@ pub fn attach(dev: &Arc<Device>, iface: &Interface, info: &mut Info) -> Result<(
     Ok(())
 }
 
-fn report_descriptor(dev: &Device, iface: &Interface) -> Option<Vec<u8>> {
+pub fn report_descriptor(dev: &Device, iface: &Interface) -> Option<Vec<u8>> {
     let len = iface.report_length;
     if len == 0 {
         return None;
