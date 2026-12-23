@@ -1485,7 +1485,7 @@ phase's seventeen sessions (piece 10 is five) take seven rounds.
 - Everything piece 10 lists from Phase 5 is done, and the review's
   findings are fixed or listed in STATUS.md.
 
-## Phase 7: audio and game input
+## Phase 7: audio and game input (done)
 
 An Intel HD Audio driver, a mixer, Windows's audio APIs (WASAPI, waveOut,
 DirectSound, XAudio2) with the COM they need, game controllers through
@@ -1788,7 +1788,7 @@ writes a WAV file, and programs run on Windows play only silence.
     Windows for MessageBeep's results by its import only (it is never
     called there). *With sound:* each one recognised in the WAV, and none
     while they are off.
-21. **Ordinary programs and the exit tests.** In `audio/tests/apps`, with
+21. **Ordinary programs and the exit tests.** *(built)* In `audio/tests/apps`, with
     nothing of OpOS in them: a small arcade game (gdi32, XInput with the
     keyboard as fallback, sound effects and music through XAudio2), a WAV
     player on WASAPI, one on waveOut and a DirectSound mixer. Four streams
@@ -1796,7 +1796,7 @@ writes a WAV file, and programs run on Windows play only silence.
     another piece, now run.
     *Side by side:* one program each; the long runs.
     *Exit:* the phase's exit criteria, `OPOS-WAITS` nowhere.
-22. **The review of the phase.** A correctness review (the kernel, the shared
+22. **The review of the phase.** *(built)* A correctness review (the kernel, the shared
     pages and the mixer by hand; the rest by review agents), a longer campaign
     of the new fuzz targets, the stand-ins taken out, the figures from a quiet
     PC (the scheduler's and system calls' too, before and after, A B B A).

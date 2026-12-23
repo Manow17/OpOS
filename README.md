@@ -5,8 +5,7 @@ is to run Windows software and games, with its own desktop and its own web
 browser. Every line that ships in the OS image is written for this project:
 no Linux, BSD or other kernel code, and no third-party crates.
 
-> **Current state: Phase 6 (networking) is complete; Phase 7 (audio and
-> game input) is being built.**
+> **Current state: Phase 7 (audio and game input) is complete.**
 > OpOS boots from its own UEFI loader into a 64-bit SMP kernel
 > with a preemptive, tickless scheduler, with drivers for SATA (AHCI), NVMe,
 > virtio and USB disks, its own journaling file system (OpFS) and FAT, and it
@@ -14,7 +13,7 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > console and GUI programs built with MSVC and MinGW: its own `ntdll`,
 > `kernel32`, `advapi32`, `msvcrt`, `ucrtbase`, `vcruntime140`,
 > `vcruntime140_1`, `version`, `user32`, `gdi32`, `comdlg32` and `psapi`
-> load them and their DLLs, and 163 C and C++ test programs, each built up
+> load them and their DLLs, and 276 C and C++ test programs, each built up
 > to five ways, print byte for byte what they print on Windows. It has a
 > registry with Windows-format hive files, synchronisation objects,
 > threads with APCs and suspension, the Windows thread pool, pipes,
@@ -41,7 +40,11 @@ no Linux, BSD or other kernel code, and no third-party crates.
 > server on select, an HTTP downloader) print what they print on
 > Windows; `ping`, `ipconfig` and `netstat`; and an App Store that
 > installs signed packages over HTTP.
-> **Not yet:** sound, GPU acceleration, TLS, real hardware (OpOS has only
+> Sound and games: an Intel HD Audio driver and a mixer of its own under
+> WASAPI, waveOut, DirectSound and XAudio2, with the COM they need; HID,
+> Xbox 360 and Xbox One controllers through XInput, DirectInput and raw
+> input, with rumble; and a volume panel, volume keys and system sounds.
+> **Not yet:** GPU acceleration, TLS, real hardware (OpOS has only
 > run in QEMU).
 > [STATUS.md](STATUS.md) lists exactly what works, what is partial and what
 > is missing. [docs/ROADMAP.md](docs/ROADMAP.md) shows the order of the
