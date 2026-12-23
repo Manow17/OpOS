@@ -1109,7 +1109,7 @@ fn nt_pattern(p: &[u16]) -> Vec<u16> {
 
 /// Starts a search for `spec` (a directory and a pattern with * and ?).
 fn find_first(spec: &[u16]) -> Result<(Box<Search>, (u32, [u64; 3], u64, Vec<u16>)), ()> {
-    if spec.is_empty() {
+    if crate::path::is_blank(spec) {
         SetLastError(ERROR_PATH_NOT_FOUND);
         return Err(());
     }
