@@ -14,6 +14,3 @@ bench = false
 
 [dependencies]
 opos-dllrt = { path = "../../../../win/dllrt" }
-opos-dllmem = { path = "../../../../win/dllmem" }
-opos-com = { path = "../../../../win/com" }
-opos-xaudio2 = { path = "../../../../win/xaudio2" }

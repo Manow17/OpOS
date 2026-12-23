@@ -672,7 +672,7 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
+ "opos-xaudio2",
 ]
 
 [[package]]
@@ -689,6 +689,7 @@ dependencies = [
  "opos-audio",
  "opos-audioclient",
  "opos-com",
+ "opos-rtl",
  "opos-winabi",
  "opos-xaudio",
 ]
@@ -707,10 +708,7 @@ dependencies = [
 name = "opos-xaudio2_8"
 version = "0.1.0"
 dependencies = [
- "opos-com",
- "opos-dllmem",
  "opos-dllrt",
- "opos-xaudio2",
 ]
 
 [[package]]

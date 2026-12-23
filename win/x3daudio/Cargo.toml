@@ -15,4 +15,4 @@ bench = false
 [dependencies]
 opos-dllrt = { path = "../../win/dllrt" }
 opos-dllmem = { path = "../../win/dllmem" }
-opos-rtl = { path = "../../win/rtl" }
+opos-xaudio2 = { path = "../../win/xaudio2" }
