@@ -31,9 +31,10 @@
 //!   page; then Restore defaults puts everything back (the kernel has the
 //!   default settings again, dark); it closes and the shell ends.
 //!
-//! What changes from run to run is blanked in the screenshots (`mask=`):
-//! Task Manager's graphs and the list's numbers, Settings' version and
-//! up time.
+//! What changes from run to run or with every build is blanked in the
+//! screenshots (`mask=`): Task Manager's graphs and the list's numbers,
+//! Settings' memory (less by what the system itself takes), version and up
+//! time.
 
 use crate::display::Display;
 use crate::pointer::Pointer;
@@ -179,11 +180,11 @@ impl Run<'_> {
         masks.iter().flat_map(|m| minus(*m, hole)).collect()
     }
 
-    /// Settings' version and up time, on the screen.
+    /// Settings' memory, version and up time, on the screen.
     fn settings_masks(&self) -> alloc::vec::Vec<[i32; 4]> {
         let Some(c) = self.win.client_of(SETTINGS) else { return alloc::vec::Vec::new() };
-        let y = st::SYSTEM_TITLE + st::TITLE_HEIGHT + 2 * st::LINE;
-        let r = [st::VALUE_X, y, st::VALUE_X + 200, y + 2 * st::LINE];
+        let y = st::SYSTEM_TITLE + st::TITLE_HEIGHT + st::LINE;
+        let r = [st::VALUE_X, y, st::VALUE_X + 200, y + 3 * st::LINE];
         alloc::vec![[c[0] + r[0], c[1] + r[1], c[0] + r[2], c[1] + r[3]]]
     }
 }
