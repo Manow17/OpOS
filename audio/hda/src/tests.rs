@@ -9,7 +9,7 @@ mod trace;
 
 use crate::path::MAX_PATH;
 use crate::verb::Side;
-use crate::{Codec, Error, Format, Kind, Output, Verb, Volume, unsolicited_tag};
+use crate::{Codec, Error, Format, Kind, Output, Verb, Volume, rings_are_dead, unsolicited_tag};
 use sim::*;
 use trace::{Source, driven, heard, only, silent};
 
@@ -688,6 +688,29 @@ fn codecs_with_nothing_to_play() {
     let codec = Codec::read(&mut sim).unwrap();
     assert_eq!((codec.vendor, codec.revision), (0x1234_5678, 0x0010_0203));
     assert_eq!(codec.outputs(), []);
+}
+
+/// What a codec that cannot be read says about the rings it was asked through.
+#[test]
+fn only_silence_speaks_against_the_rings() {
+    let error = |change: fn(&mut Sim)| {
+        let mut sim = laptop();
+        change(&mut sim);
+        (Codec::read(&mut sim).unwrap_err(), sim.answers > 0)
+    };
+    let modem = error(|sim| sim.nodes[1].parameters[5] = 2);
+    let asleep = error(|sim| sim.wake = None);
+    let halfway = error(|sim| sim.answers = 20);
+    let deaf = error(|sim| sim.answers = 0);
+    let expected = [(modem, Error::NoAudio, false), (asleep, Error::Power, false), (halfway, Error::NoAnswer, false), (deaf, Error::NoAnswer, true)];
+    for ((error, heard), kind, dead) in expected {
+        assert_eq!(error, kind);
+        assert_eq!(rings_are_dead(error, heard), dead, "{error:?}");
+    }
+    // Whatever an earlier codec heard counts as well; that no codec was
+    // heard says nothing against a modem.
+    assert!(!rings_are_dead(Error::NoAnswer, true));
+    assert!(!rings_are_dead(Error::NoAudio, false) && !rings_are_dead(Error::Power, false));
 }
 
 #[test]

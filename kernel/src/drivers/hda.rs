@@ -45,7 +45,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::format;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
-use opos_hda::{Clock, Codec, Format, Kind, Link, Output, Verb};
+use opos_hda::{Clock, Codec, Format, Kind, Link, Output, Verb, rings_are_dead};
 use opos_winabi::audio as abi;
 
 // Registers (byte offsets in BAR 0; 3.3).
@@ -171,6 +171,8 @@ struct Rings {
     /// The answer to the verb in flight: the codec asked, and what it said.
     asked: Option<u8>,
     answer: Option<u32>,
+    /// A verb was answered through the rings, at any time.
+    heard: bool,
     /// Unsolicited responses not looked at: (codec, response).
     events: Vec<(u8, u32)>,
 }
@@ -312,7 +314,7 @@ fn probe(f: &Function) -> Result<Arc<Hda>, &'static str> {
         bidirectional: outputs == 0,
         rings_page,
         pieces,
-        rings: SpinLock::new(Rings { read: 0, entries: 0, asked: None, answer: None, events: Vec::with_capacity(64) }),
+        rings: SpinLock::new(Rings { read: 0, entries: 0, asked: None, answer: None, heard: false, events: Vec::with_capacity(64) }),
         immediate: AtomicBool::new(false),
         control: Mutex::new(()),
         playing: SpinLock::new(None),
@@ -509,6 +511,7 @@ impl Hda {
             } else if rings.asked == Some(codec) {
                 rings.asked = None;
                 rings.answer = Some(response);
+                rings.heard = true;
             }
         }
         unsolicited
@@ -573,8 +576,8 @@ impl Hda {
         let mut answered = false;
         for codec in (0..15u8).filter(|c| found & 1 << c != 0) {
             let mut read = Codec::read(&mut Wire { card: self, codec });
-            if read.is_err() && !answered && !self.immediate.load(Ordering::Relaxed) {
-                // Not one answer so far: perhaps the rings do not work.
+            let heard = self.rings.lock().heard;
+            if !self.immediate.load(Ordering::Relaxed) && read.as_ref().is_err_and(|&e| rings_are_dead(e, heard)) {
                 self.stop_rings();
                 read = Codec::read(&mut Wire { card: self, codec });
             }

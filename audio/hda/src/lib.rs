@@ -69,6 +69,14 @@ pub enum Error {
     Stream,
 }
 
+/// Whether a codec that could not be read means that the controller's command
+/// rings do not work, so that its immediate command registers must serve.
+/// `heard`: some codec has answered a verb through the rings before. Only
+/// silence says so: a modem, or a group that does not power up, has answered.
+pub fn rings_are_dead(error: Error, heard: bool) -> bool {
+    error == Error::NoAnswer && !heard
+}
+
 /// Power states settle within this many waits of [`SETTLE_US`]: leaving
 /// D3cold, the slowest change there is, may take 200 ms (7.3.3.10).
 const SETTLE_POLLS: u32 = 200;
