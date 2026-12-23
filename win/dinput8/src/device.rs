@@ -336,7 +336,8 @@ impl Shared {
         S_OK
     }
 
-    /// The device is gone or belongs to another window now.
+    /// The device is gone or belongs to another window now. The program's
+    /// event says so, once the device can be acquired again.
     pub fn lost(self: &Arc<Self>) {
         {
             // Two threads may notice it: only one of them tells the program.
@@ -348,6 +349,7 @@ impl Shared {
         }
         effect::stop_all(self);
         self.release();
+        self.state().signal();
     }
 
     /// Loses the device if its window is not in front any more.

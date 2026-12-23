@@ -524,17 +524,25 @@ static void unplugged(IDirectInputDevice8A *d)
     DIDEVCAPS caps = {sizeof caps};
     DIJOYSTATE2 s, want = resting();
     UINT was = slot;
+    HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
     int watched;
 
-    /* Asked for its state only, and with a thread that waits for changes. */
+    /* Asked for its state only, and with a thread that waits for changes,
+       which tells of the loss through the event. */
     for (watched = 0; watched < 2; watched++) {
         OK(set_number(d, DIPROP_BUFFERSIZE, watched ? 16 : 0));
+        OK(IDirectInputDevice8_SetEventNotification(d, watched ? event : NULL));
+        ResetEvent(event);
         OK(IDirectInputDevice8_Acquire(d));
         press(buttons[0]);
         OK(IDirectInputDevice8_GetDeviceState(d, sizeof s, &s));
         IS(s.rgbButtons[0], 0x80);
 
+        if (watched)
+            IS(WaitForSingleObject(event, 5000), WAIT_OBJECT_0);
         TRUE_(pad_detach(slot));
+        if (watched)
+            IS(WaitForSingleObject(event, 5000), WAIT_OBJECT_0);
         HRIS(IDirectInputDevice8_GetDeviceState(d, sizeof s, &s), DIERR_INPUTLOST);
         HRIS(IDirectInputDevice8_GetDeviceState(d, sizeof s, &s), DIERR_INPUTLOST);
         HRIS(IDirectInputDevice8_Acquire(d), DIERR_UNPLUGGED);
@@ -551,7 +559,9 @@ static void unplugged(IDirectInputDevice8A *d)
         state_is(__LINE__, d, &want);
         OK(IDirectInputDevice8_Unacquire(d));
     }
+    OK(IDirectInputDevice8_SetEventNotification(d, NULL));
     OK(set_number(d, DIPROP_BUFFERSIZE, 0));
+    CloseHandle(event);
 }
 
 /* -------------------------------------------------- force feedback ---- */
