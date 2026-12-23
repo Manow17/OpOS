@@ -1070,6 +1070,8 @@ impl Shell {
             SetForegroundWindow(self.volume);
             SetTimer(self.volume, TIMER_PEAKS, PEAKS_MS, 0);
         }
+        // As for the launcher: it has the keys now.
+        say!("opshell: volumes shown");
     }
 
     /// Lays the volume panel out above the dock's speaker, on the screen,
