@@ -1557,7 +1557,7 @@ and programs run on Windows play only silence.
    *Exit:* C programs compared with Windows (order, cancelling from a
    callback, waiting for one to end, errors, thread flags); a 1 ms timer's
    spread on an idle machine as a figure.
-4. **The HD Audio driver and the recorder.** `opos-hda` (`audio/hda`,
+4. **The HD Audio driver and the recorder.** *(built)* `opos-hda` (`audio/hda`,
    no_std, `#![forbid(unsafe_code)]`): verbs, stream formats, and the
    codec's graph of widgets, from which it picks the path from a converter
    to each usable output pin. `kernel/src/drivers/hda.rs`, a `Card`: reset,
@@ -1576,7 +1576,7 @@ and programs run on Windows play only silence.
    bit for bit, start, stop and start again, a ring that wraps 1,000 times,
    positions that never go back, silence where nothing was written;
    OPOS-METRIC `hda` (interrupts a second, how late they come).
-5. **Audio in the kernel.** The devices of interfaces A and B:
+5. **Audio in the kernel.** *(built)* The devices of interfaces A and B:
    `\Device\Audio\Render` over any `Card`, streams with their shared rings,
    sessions and volumes, the mixer's side, starting `audiodg.exe` and
    starting it again, volumes kept in the registry, and the null card, paced
@@ -1590,7 +1590,7 @@ and programs run on Windows play only silence.
    against a pass in progress, 256 streams and one more, handles closed in
    every order without a leaked page. *With sound:* the same on the HDA
    card.
-6. **The mixer and the audio client.** `audiodg.exe` (`audio/mixer`): a
+6. **The mixer and the audio client.** *(built)* `audiodg.exe` (`audio/mixer`): a
    core tested on the host against made-up rings and a made-up device, and
    the two threads around it. It reads the streams, resamples to 48 kHz
    32-bit float stereo, applies the stream, session and master volumes,
@@ -1707,7 +1707,7 @@ and programs run on Windows play only silence.
     NOT-COMPARED as `insend` is, whose capture case is run here); kernel
     tests with injected input: counts arrive unaccelerated and in order
     while the cursor stands at the edge of its clip.
-14. **WASAPI: mmdevapi and audioses.** The device enumerator, collections,
+14. **WASAPI: mmdevapi and audioses.** *(built)* The device enumerator, collections,
     devices, their properties and change notifications; IAudioClient, 2 and
     3 in shared mode (events or polling, AUTOCONVERTPCM), the render and
     capture clients (capture is loopback only), IAudioClock and Clock2, the
@@ -1720,7 +1720,7 @@ and programs run on Windows play only silence.
     initialize, the order of calls and errors, padding, events, reference
     counts). *With sound:* a program's samples found in the WAV bit for bit
     and loopback giving them back; a loop that renders for a minute.
-15. **winmm.** The timers (timeGetTime, timeBeginPeriod, timeGetDevCaps,
+15. **winmm.** *(built)* The timers (timeGetTime, timeBeginPeriod, timeGetDevCaps,
     timeSetEvent, timeKillEvent), waveOut with every callback kind and
     volumes, PlaySound and sndPlaySound (files, memory, resources, the
     registry's system sounds, synchronous, looped, stopped), the mmio
@@ -1733,7 +1733,7 @@ and programs run on Windows play only silence.
     of WOM messages and header flags, errors, positions at the end, mmio on
     files); a 1 ms timer's intervals as a figure. *With sound:* what
     PlaySound and waveOut play found in the WAV.
-16. **DirectSound.** `dsound.dll`: DirectSoundCreate and 8, enumeration,
+16. **DirectSound.** *(built)* `dsound.dll`: DirectSoundCreate and 8, enumeration,
     cooperative levels, primary and secondary buffers, Lock and Unlock over
     the wrap, play and write cursors, looping, frequency, pan and volume,
     notifications, duplicate buffers, 3D buffers and the listener
@@ -1755,7 +1755,7 @@ and programs run on Windows play only silence.
     that notes each sample and outputs zeros): the same samples where no
     resampling or filter takes part, within a stated tolerance where one
     does; random graphs against a plain reference mixer.
-18. **XAudio2's DLLs.** `xaudio2_9.dll` and `xaudio2_8.dll`;
+18. **XAudio2's DLLs.** *(built)* `xaudio2_9.dll` and `xaudio2_8.dll`;
     `xaudio2_7.dll`, an older interface made through COM, which many older
     games still use; X3DAudio, the volume meter and a reverb; ADPCM
     buffers.
@@ -1767,7 +1767,7 @@ and programs run on Windows play only silence.
     *With sound:* the recording program of piece 17, built four ways, run
     in OpOS itself against Windows's recording; a graph's output found in
     the WAV.
-19. **Volume in the desktop.** A speaker in the dock with a volume panel
+19. **Volume in the desktop.** *(built)* A speaker in the dock with a volume panel
     (master, mute, the output, a slider per program that plays), the volume
     and mute keys with an on-screen level; Settings' Sound page (output
     device and its format, master volume, volumes per program, system
@@ -1779,7 +1779,7 @@ and programs run on Windows play only silence.
     changed reference images). *With sound:* the harness turns the volume with
     keys and the slider and finds the level in the WAV; a program's volume
     survives its restart and the system's a reboot.
-20. **System sounds.** OpOS's own, made by a generator in the repository as
+20. **System sounds.** *(built)* OpOS's own, made by a generator in the repository as
     the fonts are, installed as WAV files under Windows's names;
     `opos-sounds` that plays them; MessageBeep and message boxes.
     *Side by side:* the generator and its sounds; `opos-sounds` and the

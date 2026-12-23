@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-23 · **Version:** 0.1.0 · **Phase:** 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) under way: pieces 1, 2, 3, 7, 8, 13 and 17 of its twenty-two are built, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
+**Last updated:** 2026-12-23 · **Version:** 0.1.0 · **Phase:** 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) under way: OpOS plays sound; of its twenty-two pieces the controllers (9 to 12), the exit tests (21) and the review (22) are left, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -15,7 +15,7 @@ an earlier run, ten to fifteen when it is not; 45 before). Speed figures come fr
 test --one-by-one`; [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#testing)
 says how the steps share the PC:
 
-1. **853 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 11 added 5 to `opos-net` and 1 to `opos-winabi`; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer; piece 8 added 37 to `opos-net`, now 179, and 2 to the harness's peer; piece 12 added 10 to `opos-crypto`, the 8 of `opos-http`, the 6 of `opos-inflate`, the 16 of `opos-pkg` and 2 to the harness's store repository and HTTP server; piece 13 added 32 to `opos-net`, now 218 with one ignored, 4 to `opos-dns`, 2 to `opos-http`, 7 to `opos-pkg`, 1 to `opos-gdi`, 1 to the harness, and the 6 of `opos-fuzz`; Phase 6's leftovers added 4 to `opos-net`, now 222 with one ignored, 8 to `opos-pkg` and 2 to the harness).
+1. **1,066 host unit tests** (the counts below as the run of Phase 6 piece 3, on piece 10c, printed them; piece 11 added 5 to `opos-net` and 1 to `opos-winabi`; piece 4 added 24 to `opos-net` and 2 to the harness's peer; piece 5 added 5 to `opos-net`, now 142, and 3 to `opos-winabi`; piece 7 added the 23 of `opos-dns` and 1 to the harness's peer; piece 8 added 37 to `opos-net`, now 179, and 2 to the harness's peer; piece 12 added 10 to `opos-crypto`, the 8 of `opos-http`, the 6 of `opos-inflate`, the 16 of `opos-pkg` and 2 to the harness's store repository and HTTP server; piece 13 added 32 to `opos-net`, now 218 with one ignored, 4 to `opos-dns`, 2 to `opos-http`, 7 to `opos-pkg`, 1 to `opos-gdi`, 1 to the harness, and the 6 of `opos-fuzz`; Phase 6's leftovers added 4 to `opos-net`, now 222 with one ignored, 8 to `opos-pkg` and 2 to the harness).
    - 31 for the FAT16, ISO 9660/El Torito and initrd writers, which read the
      generated images back with an independent reader, for the PNG
      reader and writer of the GUI test (round trips, stored, fixed and
@@ -259,7 +259,7 @@ says how the steps share the PC:
      Calculator's decimals (32 digits, 16 shown, rounding) and keys, the
      File Manager's sorting (natural order), sizes, dates, names and
      paths, and shrinking pictures to fit (exact area averages).
-2. **145 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
+2. **168 kernel self-tests.** The shipped `build/opos.iso` boots in QEMU
    (q35, 4 CPUs, 512 MiB, edk2 UEFI firmware, TCG) with a blank disk on
    each kind of controller: SATA (AHCI), NVMe, virtio-blk and USB mass
    storage, the last on an xHCI USB controller with six devices (a
@@ -1008,7 +1008,18 @@ Windows's sort keys (`LCMapStringEx`/`CompareStringEx`), `setlocale` names,
 information, the NTSTATUS-to-Win32 table, path rules, the heap allocator
 and the x64 unwinder (200,000 real code addresses).
 
-Last run (2026-12-23, Phase 7's first batch: pieces 1, 2, 3, 7, 8, 13 and
+Last run (2026-12-23, Phase 7's second batch, the sound: pieces 4, 5, 6, 14,
+15, 16, 18, 19 and 20): **1,066/1,066 host tests, 168/168 kernel tests, the
+network step twice with 37/37 each, the shell session, the desktop
+screenshot test on both back ends, the install and power-cut test (with the
+volume kept across a restart), the pads step (no scenarios before
+pieces 9 to 12) and 29 sound scenarios passed; 982 of the 990 Windows C and
+C++ program builds compared with Windows matched and none differed; 5 more
+programs (20 builds) ran in OpOS only, as on Windows they would be heard,
+would change the volume or need a controller. The other 8 were not compared,
+for the reasons of the run below. 0 compiler warnings.**
+
+The run before (2026-12-23, Phase 7's first batch: pieces 1, 2, 3, 7, 8, 13 and
 17 with Phase 6's leftovers): **853/853 host tests, 145/145 kernel tests,
 the network step twice with 37/37 each, the shell session (guest CPUs 100%
 idle), the desktop screenshot test on both back ends, the sound step (one
@@ -1018,7 +1029,7 @@ none differed. The other 8 were not compared: `clipcur` as the host's mouse
 was in use, `indrag` as the host shows outlines while windows are dragged.
 0 compiler warnings.**
 
-The run before (2026-12-23, Phase 6's leftovers; the host in use, many other
+Before that (2026-12-23, Phase 6's leftovers; the host in use, many other
 builds beside it): **16 min 12 s; 620/620 host tests (14 new: 4 of
 `opos-net`, 8 of `opos-pkg`, 2 of the harness), 132/132 kernel tests (6
 new, the network drivers'), the network step twice with 37/37 each (1
@@ -1578,22 +1589,21 @@ ZIP of 1 MiB entries peaked at 1 MiB.
 ### Phase 7 so far
 
 Twenty pieces were built at the same time, each on piece 1's interfaces;
-they are merged in batches with one full run each. Nothing makes a sound
-yet: that needs the driver, the kernel's audio devices and the mixer
-(pieces 4, 5 and 6).
+they are merged in batches with one full run each. Sound is checked in the
+WAV file that QEMU's sound card writes; nothing was tried on real hardware.
 
 - **1, the ground.** The interfaces of ARCHITECTURE.md as code, the
   kernel's controller table whole (with injected controllers for tests),
   every new crate and DLL as one that builds and loads, the harness's sound
-  step. What the plans' reviews changed afterwards is still to come.
+  step, and what the plan's reviews changed afterwards.
 - **2, thread priorities and avrt.** SetThreadPriority, SetPriorityClass
   and `avrt.dll` work, a waiting thread lends its priority to the holder of
   a sleeping mutex, and a thread ready for 4 s without running gets a
   boost. Not as on Windows: avrt's tasks are a table, not the registry's,
   and those of the category High run at 23 (Windows: 23 to 26); task
   indexes are good in one process; boost flags and the process's background
-  mode are only remembered. The mixer's priority, 24, is refused to all
-  until piece 5. The scheduler's speed was not compared with the old one's
+  mode are only remembered. The mixer's priority, 24, is refused to
+  every other process. The scheduler's speed was not compared with the old one's
   (piece 22).
 - **3, timers.** High-resolution waitable timers, timer queues and
   registered waits. The spread of a 1 ms timer is known from a busy host
@@ -1603,6 +1613,16 @@ yet: that needs the driver, the kernel's audio devices and the mixer
   queued; a signal that arrives just as its wait is unregistered may be
   lost, and a wait that cannot start again for lack of memory stops
   without a word.
+- **4, the HD Audio driver.** Samples come out bit for bit on both of
+  QEMU's controllers, and a ring goes round 1,000 times without a fault.
+  Jacks were tried on simulated codecs only.
+- **5 and 6, the kernel's audio and the mixer.** Programs' streams reach
+  the card through `audiodg.exe`, 29 ms after they are written; a player or
+  the mixer that dies harms no other. A test in which the host's interrupts
+  came late is played again, three times at most; late without that is a
+  failure. A resampled stream costs about twelve times one at 48 kHz: in
+  QEMU without acceleration 32 of them take 25 ms of each 10 ms period, so
+  that many would not play without gaps there (piece 22).
 - **7, sample mathematics.** Conversions, mixing, the resampler, WAV and
   ADPCM, the measuring tools. Not there: RF64, 64-bit float, 24-bit samples
   in 32-bit containers marked as plain PCM. The folding of channels is
@@ -1620,15 +1640,39 @@ yet: that needs the driver, the kernel's audio devices and the mixer
   measured: the names, types and key counts of PS/2 devices, and that
   sizing a window by its border ends a clip. A device that is unplugged
   leaves raw input's list when its last user lets go of it.
-- **17, XAudio2's engine.** 504 scenes give the same samples as Windows bit
-  for bit. From 9 channels up the last bit may differ, and a NaN in a float
-  buffer becomes 0. Its DLLs are piece 18.
+- **14, WASAPI.** Shared mode, loopback, clocks, volumes, sessions, the
+  meter. Exclusive mode is refused; every stream plays on the output the
+  user chose, whichever device it was opened on; a program's volume is
+  kept even if it asks for that not to be; OnSessionDisconnected and the
+  duck notifications are never sent.
+- **15, winmm.** Timers, waveOut, PlaySound, mmio, joysticks and Beep.
+  There are no devices for recording, MIDI, mixers and MCI. Not there:
+  ADPCM, A-law and mu-law sounds, a few MCI error texts, the export without
+  a name (number 2).
+- **16, DirectSound.** Buffers, notifications and 3D, mixed in the DLL. No
+  effects, no recording, no DSSCL_WRITEPRIMARY. After SetFrequency the two
+  cursors stay 30 ms apart, where Windows keeps their distance in bytes.
+- **17 and 18, XAudio2.** 504 scenes give the same samples as Windows bit
+  for bit; versions 2.9, 2.8 and 2.7 with X3DAudio, the meter and a reverb.
+  From 9 channels up the last bit may differ, and a NaN in a float buffer
+  becomes 0. The reverb's and the limiter's sound is OpOS's own; there is no
+  xWMA; ADPCM in 2.7 plays with the standard coefficients.
+- **19, volume in the desktop.** A speaker with a volume panel in the dock,
+  the volume and mute keys with a level on the screen, Settings' Sound page.
+- **20, system sounds.** OpOS's own six, for MessageBeep, message boxes and
+  notifications; Settings turns them off. Not measured on Windows, as
+  nothing may sound there: MessageBeep's results, and which sound a box
+  without an icon makes.
+- **A process that ends** waits for no lock of a thread it ended (`ntdll`,
+  `exitheap.c`): ExitProcess could hang when it stopped a thread that held
+  the heap's lock.
 - **Seen on the way and left:** `menutrack` differed from Windows in piece
   1's full run (Windows painted the owner-drawn items of a menu once more
   before the first key) and matches in the one above; why is not known. A kernel panic ("TLB shootdown ...
   timed out") was seen once in piece 13's first full run and not in the
   two after it; its cause is unknown. kernel32 has no SetErrorMode, so a
-  program that imports it does not start.
+  program that imports it does not start. `TEMP` names `\Temp`, which
+  nobody creates, so a program's temporary files fail there.
 
 ### Phase 6's leftovers
 
@@ -2263,7 +2307,7 @@ Everything else in the specification is not started. Planned phases are in
 | Structured exception dispatch | Software exceptions, the processor's exceptions, `__try`/`__except`/`__finally`, unwinding, the top-level filter and `longjmp` work (see Works). A stack overflow still ends the process at once: the kernel keeps no room below the stack for the handlers (Windows raises STATUS_STACK_OVERFLOW while a guard page's worth is left), so no handler sees it. The x87/SSE floating-point exceptions are delivered but not tested. The CONTEXT handlers get holds the x87 and SSE registers only: a handler that continues the thread after a processor exception, if it uses AVX instructions itself, can change the upper halves of the YMM registers (Windows saves the extended state with the context). An exception a handler raises and does not take itself is not marked EXCEPTION_NESTED_CALL as on Windows, and one that leaves a `__finally` block while an unwind runs it is not handled as a collided unwind (the new unwind starts afresh at the raise point); the C++ runtimes tested do not depend on either (libgcc raises its own exception from inside an unwind handler, which works). **C++ in `/MD` programs** (the runtime in `vcruntime140.dll` and `vcruntime140_1.dll`, with Microsoft's `msvcp140.dll`): exceptions work (see Works). Not done: an SEH exception taken by `catch (...)` in code compiled `/EHa`, `_set_se_translator` (recorded, never called), exception specifications beyond `noexcept` and `throw()` (the list is checked, `bad_exception` is not thrown and no `unexpected` handler is called), an SEH exception leaving a destructor while unwinding (only C++ ones end the program), C++/CLI and WinRT, the readable names `type_info::name()` makes for templates (the decorated name comes back), and iostreams: msvcp140.dll starts, but its `cin` and `cout` buffers read the C streams' buffer pointers, which OpOS's FILE has none for (they get cells of no meaning), and locale time names, wide file names and `std::filesystem` fail. `type_info::name()` gives the readable names of built-in, class, union, enum, pointer, reference, array, function, member-pointer and template types; local classes, lambdas, templates with pointer, floating-point or member-pointer arguments, and noexcept function types still come back decorated. An MSVC `/MT` program that calls `type_info::name()` (the static runtime's own copy) usually hangs when it is the process's only thread; the cause is not found. `GetLogicalProcessorInformationEx` answers RelationGroup, RelationProcessorPackage (one package holding every processor; the real topology is not read) and RelationNumaNode (one node); the other relations fail with ERROR_CALL_NOT_IMPLEMENTED. Programs that ship their own MinGW runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`) were not tried. `std::async` works (MSVC runs it on the Windows thread pool; see Works). winpthreads' `GetThreadContext`, `SetThreadContext`, `SetProcessAffinityMask` and `SetThreadPriority` (other than normal) exist and fail with ERROR_CALL_NOT_IMPLEMENTED, as does `SetSystemTime` (`GetProcessTimes` and `GetThreadTimes` work since piece 14); `FormatMessageA` knows 38 system errors. | 4 (first item: handlers on a stack overflow) |
 | Windows, beyond Phase 4 | Thread pool I/O (`CreateThreadpoolIo`), `BindIoCompletionCallback`, console I/O functions of the C runtimes (`_getch`, `_cscanf`...), services, security (tokens, ACLs), COM between processes | 4-6 |
 | Networking | Phase 6 is built (see Works). IP-level socket options (IP_TTL, IP_TOS, IP_MULTICAST_*, IP_HDRINCL, IP_PKTINFO and the like: getsockopt and setsockopt answer WSAENOPROTOOPT), which the roadmap's piece 13 did not include, are not planned in a phase yet. Not in piece 6: layered service providers, WSAPoll over more than 1,024 entries, TransmitFile of more than 64 MiB in one call, TransmitPackets, WSAIoctl's routing and multicast codes; a refused connection is tried twice more, 500 ms apart (Windows took 2 s on 127.0.0.1 on the build PC); GetAddrInfoExW with an OVERLAPPED finishes before it returns. Not in piece 8: scope ids in programs' addresses are not read (a link-local destination goes out of the interface that knows the neighbour, else the first), IPv6 checksum offload, DHCPv6, temporary addresses (RFC 8981), IPv6 static addresses and routes from the registry, multicast sockets. Not in piece 7: a cache shared by processes (no DNS client service), DnsQuery's other functions (DnsQueryEx, DnsModifyRecordsInSet...), GetHostNameW, the services file read from disk (a built-in table), LLMNR, mDNS and NetBIOS names. Not in piece 5: out-of-band data (SIOCATMARK always says none; MSG_OOB sends are refused). Not in piece 4: virtio-net's checksum offloads run only over a tap backend (not in the harness), the control queue and its receive filter, TCP segmentation offload, ECN, timestamps offered on active opens (Windows does not offer them either). Not in piece 2: DHCPRELEASE and DHCPINFORM, ICMP redirects (ignored), forwarding between interfaces, joining multicast groups. Not in piece 11: GetAdaptersAddresses lists no multicast or anycast addresses and no WINS servers; the routes iphlpapi reports are drawn in Windows's shape from the stack's addresses and gateways, not read from its table; the module table classes carry no module information; IcmpSendEcho's TOS is not sent; NotifyIpInterfaceChange's thread looks for changes every 100 ms; `ipconfig` has no `/release`, `/renew` or DNS cache options, `netstat` no `-s`, and without `-n` netstat names only remote addresses; OpOS's `ping.exe` run on Windows from the build folder cannot open an ICMP handle (error 8): Windows loads OpOS's own `iphlpapi.dll` beside it (it is not one of Windows's KnownDLLs), whose AFD open fails on Windows's AFD. TLS (Schannel, WinHTTP) is planned for the first pieces of Phase 11 | 6 |
-| Audio & input | Being built (Phase 7 so far, above). Still to be merged: the HD Audio driver, the kernel's audio devices, the mixer (`audiodg.exe`), WASAPI, winmm, DirectSound, XAudio2's DLLs, USB gamepads with XInput and DirectInput, volume control, a Sound page and system sounds. Not in the plan: recording from microphones, HDMI audio, USB headsets, MIDI, exclusive mode | 7 |
+| Audio & input | Being built (Phase 7 so far, above). Still to be merged: USB gamepads with XInput and DirectInput. Not in the plan: recording from microphones, HDMI audio, USB headsets, MIDI, exclusive mode | 7 |
 | GPU | GPU drivers beyond the firmware framebuffer, own graphics layer | 8 |
 | Gaming | Direct3D 9/10/11/12 translation, Game Mode | 9 |
 | Drivers | NT-compatible kernel-mode driver model | 10 |

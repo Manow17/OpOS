@@ -6534,13 +6534,108 @@ New system DLLs' base addresses (`opos_winabi::dll`), reserved here:
 | `xaudio2_9` | `0x7FFB_9000_0000` | `hid` | `0x7FFC_1000_0000` |
 | `xaudio2_8` | `0x7FFB_A000_0000` | | |
 
+### Sound as built
+
+What the interfaces above leave open, and what was decided on the way.
+
+**The driver** (`kernel/src/drivers/hda.rs`, `opos-hda`). `start` after
+`stop` resets the engine and begins at the next block of 128 bytes, so up to
+31 frames are skipped: QEMU begins its buffer list anew where hardware goes
+on in place. Rounds of the ring that nobody saw are not counted in the
+position. QEMU's card fetches nothing between a period's end and its
+interrupt's handling, so periods below 10 ms stutter there; a stalled host
+leaves zeros, takes exactly 2,048 frames, or repeats old frames from a
+period's end. The harness's recorder names every such frame and tells it
+from a fault of OpOS.
+
+**The kernel's devices** (`kernel/src/audio/`). No sample passes through the
+kernel.
+
+* MIXER and RENDER serve only the process that opened them; when it ends
+  they are free, even if another process holds a duplicate of the handle.
+* In the registry `Volume` is a REG_DWORD of the float's bits, `Muted` one of
+  0 or 1, `Output` a REG_SZ. Anything else is ignored.
+* A program's last level, set in any of its sessions, is what each new
+  session of a program of that file name begins with. With 64 sessions
+  there, the oldest without a stream makes room.
+* A chosen output that is unplugged does not play: DEFAULT's rule decides.
+* An interrupt more than half a period early was already counted with the
+  one before it, and is ignored.
+* Whoever fills the card's buffer comes back to WAIT within two periods;
+  otherwise the kernel silences what has been played.
+* A mixer is given up when it does not open its device in time (2 s, 10 s
+  with `opos.fakes`), or goes three times within 2 s of opening it while
+  streams run. Then streams are LOST and their events set; the next START
+  tries again.
+
+**The mixer** (`audio/mixer`, `audiodg.exe`). `shared.rs` reads and writes a
+stream's section with atomics only, as its program writes it at the same
+time; `voice.rs` takes one stream from its ring to stereo `f32`, with one
+matrix for channel layout and all volumes that moves in a straight line over
+a period; `list.rs` hands the streams of a pass over by swapping pointers;
+`engine.rs` knows what is due and who was late. `starved` is the time mixed
+less the time the taken frames last, so a fed stream counts none, whatever
+its resampler's delay. After ten seconds without a stream that runs the card
+is closed. A ring that cannot be mapped stays silent and is not tried again.
+
+**WASAPI.** One period, 10 ms; the smallest buffer is 1,056 frames; rates
+above 200,000 are not taken. The endpoint has one volume, so setting one
+channel sets both. A session's channel volumes, icon and grouping are its
+own process's, and E_ACCESSDENIED for another's. rustc 1.99.1 crashes in
+`audioses`' LTO when the stub of `__CxxFrameHandler3` is inlined, hence its
+`#[inline(never)]`.
+
+**DirectSound.** All buffers of a process are mixed in the DLL into one
+stream by a thread that wakes every 10 ms. All that can change lies in one
+state behind one lock, and the COM objects hold keys into it; a buffer whose
+device is gone answers DSERR_INVALIDPARAM where Windows reads freed memory.
+The write cursor is what was mixed, the play cursor 30 ms behind; Stop moves
+the play cursor to the write cursor; a one-shot buffer has ended once it is
+mixed; an event is set in the pass that moves the play cursor over its
+offset. The exports have Windows's ordinals, as the SDK's `dsound.lib`
+imports by them.
+
+**XAudio2.** All code is in `win/xaudio2`; the DLLs only have the exports,
+and 2.8 forwards to 2.9 as on Windows. There are two locks: `pass` is held
+for a whole mixing pass, callbacks included, so DestroyVoice, StopEngine, new
+sends and new effects wait for its end; `lock` guards the engine and is
+given up around each callback and each effect's Process, so one that waits
+holds up none of the other calls. Default matrices are computed: speakers on
+a circle (front 30, side 110, back 135 degrees), constant-power panning to
+the neighbours, divided by the greatest row sum, rounded to thousandths, then
+the low channel's share; all 371 recorded from 2.9 and 2.7 come out bit for
+bit. Without a device the graph runs by the clock, so the DLLs also run on
+Windows beside a test program, which is how they were first compared.
+
+**winmm.** 16 timer events share one time-critical thread on a waitable
+timer, and missed periods are made up for, as on Windows. Each open waveOut
+device is a stream with a thread that fills it, and callbacks may call
+waveOut. `kernel32`'s Beep calls winmm's `OpOSBeep`, so no process carries the
+audio client that does not beep.
+
+**The volume in the desktop.** `desktop/shell/src/sound.rs` is the system's
+sound as the desktop shows it, and Settings includes the same file. A thread
+waits in `Control::wait` and posts one message at a time, so the dock, the
+panel and the page follow each other. A program's slider is its factor; a
+volume key moves the master's slider 2 of 100, and turning it up unmutes. The
+panel opens from the dock's speaker or with Ctrl+Win+V, and
+`settings /volume [0-100]` sets or says the volume without a window.
+
+**System sounds.** `desktop/sounds/gen` computes the six files, the same
+bytes on every build: peak below -12 dBFS, no two more than half alike. One
+thread in a process plays them; the latest wins and the older one fades out
+in 5 ms. Off is Windows's "No Sounds" scheme (`.None`), so PlaySound's
+aliases follow the same switch. The kernel adds missing sound keys to the
+default hive at every start and changes nothing that is there.
+
 ### Testing sound and controllers
 
 **In QEMU.** A run that wants sound gets `-audiodev wav` and an HD Audio
 controller with `hda-output`; no run uses the host's speakers (`cargo
 xtask run --sound` is the one exception, for a person). The harness must
-end such a run with QMP's `quit`: killed, QEMU leaves the WAV's lengths at
-0 and loses up to its last 4 KiB (seen in the trial). The checks, in order
+end such a run with QMP's `quit`: killed, QEMU loses up to its last 4 KiB.
+The WAV's lengths stay 0 either way, so the recorder goes by the file's
+size. The checks, in order
 of strength:
 
 1. *Exact.* The test plays seeded random 16-bit samples; the harness makes
