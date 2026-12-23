@@ -6,10 +6,14 @@ use super::{Do, Log, Opos, Recording, Scenario, host_stall};
 /// Frames of each sound of `soundplay` and of the one of `waveplay`.
 const SOUND: usize = 24_000;
 const WAVE: usize = 96_000;
+/// `waveplay` ends as soon as its position says that all was heard. QEMU's
+/// card has the last milliseconds then, but not yet its WAV file; and the
+/// end must be heard although the program is gone.
+const CARD_MS: u64 = 300;
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![
-        Scenario { programs: &["waveplay"], expect: &["waveplay: done"], ..Scenario::new("waveout", Opos::Shell(&[Do::Run("{waveplay} 1501 96000")]), waveout) },
+        Scenario { programs: &["waveplay"], expect: &["waveplay: done"], ..Scenario::new("waveout", Opos::Shell(&[Do::Run("{waveplay} 1501 96000"), Do::Rest(CARD_MS)]), waveout) },
         Scenario { programs: &["soundplay"], expect: &["soundplay: done"], ..Scenario::new("playsound", Opos::Shell(&[Do::Run("{soundplay} 1511 24000")]), playsound) },
         Scenario { programs: &["beeptone"], expect: &["beeptone: done"], ..Scenario::new("beep", Opos::Shell(&[Do::Run("{beeptone} 1000 500")]), beep) },
     ]
@@ -30,14 +34,17 @@ fn noise(seed: u64, frames: usize) -> Vec<i16> {
 
 /// Where the seed's sound lies in the recording, sample for sample. If only
 /// its beginning is there, the machine's clock and the host's fell apart on
-/// the way.
+/// the way; if the recording ends in the middle of it, its end was cut off.
 fn found(rec: &Recording, what: &str, seed: u64, frames: usize) -> Result<usize, String> {
     const BEGINNING: usize = 480;
     let sound = noise(seed, frames);
     match rec.find_exact(&sound) {
         Some(at) => Ok(at),
-        None if rec.find_exact(&sound[..2 * BEGINNING]).is_some() => Err(host_stall(&format!("{what} is in the WAV with a gap"))),
-        None => Err(format!("{what} is not in the WAV ({} frames)", rec.frames())),
+        None => match rec.find_exact(&sound[..2 * BEGINNING]) {
+            Some(at) if sound.starts_with(&rec.samples[at * rec.channels..]) => Err(format!("{what} lacks its last {} frames", frames - (rec.frames() - at))),
+            Some(_) => Err(host_stall(&format!("{what} is in the WAV with a gap"))),
+            None => Err(format!("{what} is not in the WAV ({} frames)", rec.frames())),
+        },
     }
 }
 
@@ -103,6 +110,7 @@ mod tests {
         assert!(waveout(&recording(samples.clone()), &LOG).unwrap()[0].contains("at frame 100,"));
         samples.drain(5_000..5_010);
         assert!(waveout(&recording(samples), &LOG).unwrap_err().contains("gap"));
+        assert!(waveout(&recording(noise(1501, WAVE - 644)), &LOG).unwrap_err().contains("lacks its last 644 frames"));
         assert!(waveout(&recording(vec![0; 4_000]), &LOG).unwrap_err().contains("not in the WAV"));
     }
 
