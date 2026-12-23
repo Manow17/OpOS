@@ -1491,323 +1491,416 @@ An Intel HD Audio driver, a mixer, Windows's audio APIs (WASAPI, waveOut,
 DirectSound, XAudio2) with the COM they need, game controllers through
 XInput, DirectInput and raw input, and sound in the desktop.
 
-The design these pieces follow (the driver, why the mixer is a user
-process and how it keeps its deadlines, the interfaces between the pieces,
-which part of each Windows API is built and why, how a gamepad reaches the
-tests, how sound is checked sample by sample) is in
-[ARCHITECTURE.md](ARCHITECTURE.md#audio-and-game-input-phase-7). Each piece
-is one session of work and ends with its own tests passing in QEMU under
-`cargo xtask test`, 0 compiler warnings, STATUS.md updated and a commit.
-Nothing is installed on the host, nothing changes its sound settings, and
-no test makes a sound: QEMU's sound card writes a WAV file, and programs
-run on Windows play only silence. Three facts the plan rests on were
-checked with QEMU 11.1 and Windows 11 before it was written: random
-samples sent through QEMU's `intel-hda` come out of its `wav` back end bit
-for bit; OpOS enumerates a USB gamepad that a script plays over QEMU's
-`usb-redir`; and XAudio2's mix can be recorded on Windows without a sound.
+The phase is cut for speed: twenty of its twenty-two pieces start on the
+same day. What two pieces share (the kernel's audio and controller
+interfaces, the mixer's client library, the sample mathematics, the COM
+base, XAudio2's engine) is written out to the byte in
+[ARCHITECTURE.md](ARCHITECTURE.md#audio-and-game-input-phase-7), which is
+also the design they follow; piece 1 puts those definitions into the tree
+with simple bodies, so each side has something to build and test against
+before the other exists.
 
-1. **Thread priorities, timers and avrt.** The scheduler has 32
-   priorities, but every user thread runs at 8 and `SetThreadPriority`
-   refuses anything else, so no program could keep a sound deadline.
-   Priorities that change while a thread runs, waits or is queued;
-   `NtSetInformationThread` and `NtSetInformationProcess` for them;
-   `SetThreadPriority`, `SetPriorityClass` and their queries with Windows's
-   table (class and level to 1-31, REALTIME_PRIORITY_CLASS becoming HIGH
-   without the privilege); priority inheritance for the kernel's sleeping
-   mutexes; a boost for threads left ready and not run for seconds, as
-   Windows's balance set manager gives. `avrt.dll`:
-   AvSetMmThreadCharacteristics, AvSetMmThreadPriority and
-   AvRevertMmThreadCharacteristics, whose threads run above 15 for a
+Three facts the plan rests on were checked with QEMU 11.1 and Windows 11
+before it was written: random samples sent through QEMU's `intel-hda` come
+out of its `wav` back end bit for bit; OpOS enumerates a USB gamepad that a
+script plays over QEMU's `usb-redir`; and XAudio2's mix can be recorded on
+Windows without a sound.
+
+Each piece is one session of work and ends with its own tests passing, 0
+compiler warnings and a commit. *Side by side* names the parts its
+subagents take. *Exit* is what must pass before it is merged; *with sound*
+and *with pads* are checks that need other pieces too: the piece writes
+them, they report `OPOS-WAITS` until what they need is merged, and then run
+by themselves. Nothing is installed on the host, nothing changes its sound
+settings, and no test makes a sound: QEMU's sound card writes a WAV file,
+and programs run on Windows play only silence.
+
+1. **The ground.** The definitions of ARCHITECTURE.md's "The interfaces"
+   in files of their own, with the simple bodies it describes: the kernel's
+   controller table whole (with injected controllers), the audio devices
+   refused as missing, the client library on its paced stand-in, plain
+   conversions and mixing, `opos-com` and an `ole32` with nine functions.
+   Every new crate and DLL as an empty one that builds, and every line in a
+   shared list the other pieces would fight over (below). The harness: a
+   sound step and a USB-peer module with one file for each piece that adds
+   to them. No behaviour of the system changes.
+   *Side by side:* the kernel's part; the DLLs, crates and lists; client,
+   mathematics and COM; the harness.
+   *Exit:* the whole suite passes; a C program opens a paced WASAPI-like
+   stream through the client and hears its events; an injected controller
+   is read back; CoCreateInstance reaches a stub class in each DLL.
+2. **Thread priorities and avrt.** The scheduler has 32 priorities, but
+   every user thread runs at 8 and `SetThreadPriority` refuses anything
+   else, so no program could keep a sound deadline. Priorities that change
+   while a thread runs, waits or is queued; `SetThreadPriority`,
+   `SetPriorityClass` and their queries with Windows's table (class and
+   level to 1-31, REALTIME_PRIORITY_CLASS becoming HIGH without the
+   privilege); priority inheritance for the kernel's sleeping mutexes; a
+   boost for threads left ready and not run for seconds, as Windows's
+   balance set manager gives. `avrt.dll`, whose threads run above 15 for a
    bounded share of each processor, so a program that never sleeps cannot
-   freeze the system. High-resolution waitable timers, and the older
-   `CreateTimerQueueTimer` and `RegisterWaitForSingleObject` families.
-   *Exit:* kernel tests: a thread at 24 runs within a bound while hogs at
-   8 and 15 fill every processor, inheritance (a low holder, a middle hog
-   and a high waiter), the starved thread's boost, the share limit; C
-   programs compared with Windows (every class and level read back,
-   errors, avrt's results, timer queues' order and cancelling);
-   OPOS-METRIC `wake_latency` (idle, and under hogs), and the existing
-   scheduler and system-call figures before and after, A B B A.
-2. **The HD Audio driver and the recorder.** `opos-hda` (`audio/hda`,
+   freeze the system.
+   *Side by side:* the scheduler; kernel32 and avrt; C programs and
+   Windows's answers; the hogs' tests.
+   *Exit:* kernel tests: a thread at 24 runs within a bound while hogs at 8
+   and 15 fill every processor, inheritance (a low holder, a middle hog and
+   a high waiter), the starved thread's boost, the share limit; C programs
+   compared with Windows (every class and level read back, errors, avrt's
+   results); OPOS-METRIC `wake_latency`.
+3. **Timers.** High-resolution waitable timers, CreateTimerQueueTimer and
+   its family, RegisterWaitForSingleObject and its family, on the thread
+   pool that is there.
+   *Side by side:* the kernel's timers; the two families; C programs.
+   *Exit:* C programs compared with Windows (order, cancelling from a
+   callback, waiting for one to end, errors, thread flags); a 1 ms timer's
+   spread on an idle machine as a figure.
+4. **The HD Audio driver and the recorder.** `opos-hda` (`audio/hda`,
    no_std, `#![forbid(unsafe_code)]`): verbs, stream formats, and the
    codec's graph of widgets, from which it picks the path from a converter
-   to each usable output pin. `kernel/src/drivers/hda.rs`: the controller
-   (reset, CORB and RIRB, stream descriptors, the buffer descriptor list,
-   the DMA position buffer, MSI), jack detection and codec power states.
-   `kernel/src/audio/`: render devices behind control codes (interface A of
-   the design), and a null device paced by a timer for machines without a
-   card and for the mixer's tests. The harness: `xtask/src/audio.rs` gives
-   a run a sound card on `-audiodev wav` and reads the file back (exact
-   comparison, finding where samples were lost or repeated, tone
+   to each usable output pin. `kernel/src/drivers/hda.rs`, a `Card`: reset,
+   CORB and RIRB, stream descriptors, the buffer descriptor list, the DMA
+   position buffer, MSI, jack detection, codec power states. The harness
+   gives a run a sound card on `-audiodev wav` and reads the file back
+   (exact comparison, finding where samples were lost or repeated, tone
    frequency, level and distortion).
+   *Side by side:* `opos-hda` with its graphs; the controller; the
+   recorder; kernel tests.
    *Exit:* host tests of graphs written by hand from the specification
    (amplifiers in different places, selectors, mixers, several outputs,
    headphones and speakers, digital pins, loops and hostile answers);
-   kernel tests on `ich9-intel-hda` and `intel-hda`: seeded random samples
-   at 48 and 44.1 kHz found in the WAV bit for bit, start, stop and start
-   again, a ring that wraps 1,000 times, positions that never go back, an
-   underrun counted and heard as silence, not as old samples;
+   kernel tests that call the `Card` itself on `ich9-intel-hda` and
+   `intel-hda`: seeded random samples at 48 and 44.1 kHz found in the WAV
+   bit for bit, start, stop and start again, a ring that wraps 1,000 times,
+   positions that never go back, silence where nothing was written;
    OPOS-METRIC `hda` (interrupts a second, how late they come).
-3. **Sample mathematics.** `opos-audio` (`audio/dsp`, no_std, tested on
-   the host, used by user-mode code only since the kernel has no floating
-   point): conversions between 8, 16, 24 and 32-bit integers and float,
-   channel matrices, volumes that ramp without clicks, mixing with
-   saturation (scalar and SSE2, the same bit for bit), a windowed-sinc
-   polyphase resampler for any pair of rates and for rates that change
-   while playing, a WAV reader for hostile files, MS ADPCM, and the
-   measuring tools (tones, spectrum, signal to noise) the other pieces'
-   tests use.
+5. **Audio in the kernel.** The devices of interfaces A and B:
+   `\Device\Audio\Render` over any `Card`, streams with their shared rings,
+   sessions and volumes, the mixer's side, starting `audiodg.exe` and
+   starting it again, and the null card, paced by a timer, for machines
+   without a sound card and for tests.
+   *Side by side:* the render device and the null card; streams and the
+   mixer's calls; volumes and sessions; tests that play a program and a
+   mixer.
+   *Exit:* kernel and user-mode tests in which one test program is the
+   mixer and others play: every code, its errors and wrong lengths; a
+   player killed at each step, a mixer killed and replaced, STOP and RESET
+   against a pass in progress, 256 streams and one more, handles closed in
+   every order without a leaked page. *With sound:* the same on the HDA
+   card.
+6. **The mixer and the audio client.** `audiodg.exe` (`audio/mixer`): a
+   core tested on the host against made-up rings and a made-up device, and
+   the two threads around it. It reads the streams, resamples to 48 kHz
+   32-bit float stereo, applies the stream, session and master volumes,
+   mixes every 10 ms and writes two periods ahead of the device. Loopback,
+   peaks, following the jack, volumes kept in the registry.
+   `opos-audioclient`'s real streams.
+   *Side by side:* the core; the threads and the registry; the client; the
+   scenarios of the sound step.
+   *Exit:* host tests: exact mixes of many streams against a plain
+   reference, a ring's page filled with nonsense while it is read, late
+   wakings, streams that come and go in each pass, nothing allocated in a
+   pass. *With sound:* one 48 kHz 16-bit stream reaches the WAV bit for bit
+   and several give the computed sum; a program killed, hung or never
+   reading its event harms no other; under hogs on every processor no
+   period is missed that the time stamps do not blame on the host; no
+   interrupts once nothing has played for ten seconds; OPOS-METRIC
+   `audio_latency`, `audio_mix` and `audio_glitches`.
+7. **Sample mathematics.** `opos-audio` (`audio/dsp`, no_std, used by
+   user-mode code only since the kernel has no floating point): conversions
+   between 8, 16, 24 and 32-bit integers and float, channel matrices,
+   volumes that ramp without clicks, mixing with saturation (scalar and
+   SSE2, the same bit for bit), a windowed-sinc polyphase resampler for any
+   pair of rates and for rates that change while playing, a WAV reader for
+   hostile files, MS ADPCM, and the measuring tools (tones, spectrum,
+   signal to noise) the other pieces' tests use.
+   *Side by side:* conversions and mixing; the resampler; WAV and ADPCM
+   with their fuzz target; the measuring tools.
    *Exit:* 16-bit to float and back is the identity for every value; the
    resampler at 44.1 to 48 kHz is flat within 0.1 dB to 20 kHz with images
    100 dB down, and gives the same samples however its input is cut;
-   mutated WAV files give errors and no panic (also a target of
-   `opos-fuzz`); a figure for streams mixed and resampled per millisecond.
-4. **COM: ole32.** CoInitialize(Ex) and CoUninitialize with apartments
+   mutated WAV files give errors and no panic; a figure for streams mixed
+   and resampled per millisecond.
+8. **COM: ole32.** CoInitialize(Ex) and CoUninitialize with apartments
    counted per thread and Windows's errors, CoCreateInstance and
    CoGetClassObject for in-process servers (from `HKCR\CLSID`, HKCU before
-   HKLM, then a built-in table of OpOS's own classes), DllGetClassObject,
-   CoRegisterClassObject within the process, CoFreeUnusedLibraries,
-   CoTaskMemAlloc and its relatives, CoGetMalloc, GUID, CLSID and ProgID
-   strings, PropVariantClear and Copy, the free-threaded marshaler,
-   CoInitializeSecurity (accepted), CreateStreamOnHGlobal, OleInitialize;
-   the `api-ms-win-core-com-*` names.
+   HKLM, then OpOS's own classes), CoRegisterClassObject within the
+   process, CoFreeUnusedLibraries, CoTaskMemAlloc and its relatives,
+   CoGetMalloc, GUID, CLSID and ProgID strings, PropVariantClear and Copy,
+   the free-threaded marshaler, CoInitializeSecurity (accepted),
+   CreateStreamOnHGlobal, OleInitialize; the `api-ms-win-core-com-*` names.
+   *Side by side:* apartments; classes and unloading; strings, PROPVARIANT
+   and streams; C and C++ programs with their test server DLL.
    *Exit:* C and C++ programs compared with Windows (every error and
    reference count, apartments mixed on two threads, a test server DLL
    registered under a class of its own in a key the test removes,
-   aggregation, unloading); interfaces between apartments that would need
-   a proxy fail as documented.
-5. **USB gamepads and the harness's USB devices.** `xtask/src/usbpeer/`:
+   aggregation, unloading); interfaces between apartments that would need a
+   proxy fail as documented.
+9. **USB gamepads and the harness's USB devices.** `xtask/src/usbpeer/`:
    USB devices the harness plays itself over QEMU's `usb-redir`, as the
    network peer plays a network: descriptors, control and interrupt
    transfers, faults on demand, and injection specs (`pad0:a:down`,
-   `pad0:lx:-32768`). The kernel: a full HID report-descriptor parser
-   (every input, output and feature field, report IDs, hat switches,
-   collections) beside the pointer's; interrupt OUT pipes in xHCI;
-   `kernel/src/pads.rs`, the table of controllers behind control codes
-   (interface C); generic HID gamepads and joysticks mapped to XInput's
-   layout, with a table for well-known pads whose layout differs; rumble
-   through output reports.
+   `pad0:lx:-32768`). `opos-hid` (`input/hid`): a full HID
+   report-descriptor parser (every input, output and feature field, report
+   IDs, hat switches, collections). The kernel: interrupt OUT pipes in
+   xHCI, generic HID gamepads and joysticks mapped to XInput's layout, with
+   a table for well-known pads whose layout differs; rumble through output
+   reports.
+   *Side by side:* the USB peer; the parser with its fuzz target; xHCI's
+   OUT pipes; the driver and the mapping.
    *Exit:* host tests of the parser (descriptors written for the tests,
-   truncated and mutated ones, also in `opos-fuzz`); kernel tests with
-   scripted pads: every button, axis and hat value arrives exactly, four
-   pads at once and a fifth, unplugging during a report, a stalled pipe,
-   rumble bytes seen by the harness; the keyboard, mouse and tablet tests
-   unchanged; OPOS-METRIC `pad_latency` (report to waiting program).
-6. **Raw input and the captured mouse.** RegisterRawInputDevices,
-   WM_INPUT and WM_INPUT_DEVICE_CHANGE, GetRawInputData,
-   GetRawInputBuffer, GetRawInputDeviceList and GetRawInputDeviceInfo,
-   GetRegisteredRawInputDevices, for mice and keyboards (RIDEV_NOLEGACY,
-   RIDEV_INPUTSINK, RIDEV_REMOVE); ClipCursor that confines the cursor,
-   and a hidden cursor that stays hidden; the mouse's fourth and fifth
-   buttons and horizontal wheel over USB, the media keys of the HID
-   consumer page as virtual keys. A 3D game's mouse look needs all of it.
-   *Exit:* C programs compared with Windows (registration rules, sizes,
-   errors, SendInput seen through WM_INPUT where the host is idle, else
-   NOT-COMPARED as `insend` is); kernel tests with injected input: counts
-   arrive unaccelerated and in order while the cursor stands at the edge
-   of its clip.
-7. **The mixer.** `audiodg.exe` (`audio/mixer`): a user process the kernel
-   starts when the first stream opens and starts again if it dies. Streams
-   are kernel objects with a shared ring (interface B); the mixer reads
-   them, resamples to 48 kHz 32-bit float stereo, applies the stream,
-   session and master volumes, mixes every 10 ms and writes to the device
-   two periods ahead of its position. Its thread runs at 24, touches no
-   page that can fault and takes no lock an ordinary thread can hold.
-   Loopback streams, peak meters, a choice of render device that follows
-   the jack. `opos-audioclient` (`audio/client`), the Rust library every
-   audio DLL and OpOS program uses to open a stream.
-   *Exit:* on the null device, exact mixes of many streams against
-   `opos-audio` run on the host; through QEMU, one 48 kHz 16-bit stream
-   reaches the WAV bit for bit and several give the computed sum; a stream
-   whose program is killed, hangs, writes nonsense into the shared page or
-   never reads its event harms no other stream; the mixer killed and
-   started again while a program plays; under hogs on every processor no
-   period is missed that the kernel's time stamps do not blame on the
-   host; no interrupts once nothing has played for ten seconds;
-   OPOS-METRIC `audio_latency`, `audio_mix` and `audio_glitches`.
-8. **XInput and Xbox controllers.** `xinput1_4.dll`, `xinput1_3.dll` and
-   `xinput9_1_0.dll` (one crate, `win/xinput`): XInputGetState (and
-   ordinal 100), XInputSetState, XInputGetCapabilities, XInputGetKeystroke,
-   XInputGetBatteryInformation, XInputEnable and the audio-device calls.
-   The controllers that XInput was made for, from Microsoft's published
-   protocols: Xbox 360 pads (MS-XUSBI) and Xbox One and Series pads
-   (MS-GIPUSB) on USB.
-   *Exit:* C programs compared with Windows with no controller connected
-   (every error and its order; NOT-COMPARED when the host has one);
-   scripted pads of all three kinds give the same XINPUT_STATE for the
-   same buttons; packet numbers change only with the state; malformed
-   packets of both protocols refused (also in `opos-fuzz`); a poll's cost
-   as a figure.
-9. **XAudio2's engine.** `opos-xaudio` (`audio/xaudio`, no_std, tested on
-   the host): source, submix and mastering voices, sends and output
-   matrices, buffer queues with loops, frequency ratios, the state-variable
-   filter, effect chains, operation sets, callbacks' order, and X3DAudio's
-   mathematics.
-   *Exit:* against recordings a C++ program makes on Windows (an effect
-   that notes each sample and outputs zeros): the same samples where no
-   resampling or filter takes part, within a stated tolerance where one
-   does; X3DAudioCalculate within float rounding; random graphs against a
-   plain reference mixer.
-10. **DirectInput and HID for programs.** `dinput8.dll` (`win/dinput8`):
-    DirectInput8Create and its class, EnumDevices, the keyboard, the mouse
-    and controllers, SetDataFormat (the standard formats and a program's
-    own), cooperative levels, immediate and buffered data, properties
-    (ranges, dead zones), objects and capabilities, constant and periodic
-    force feedback mapped to rumble. `hid.dll`'s HidP_* parsing functions
-    on OpOS's own preparsed data, and controllers in raw input
-    (RIM_TYPEHID).
+   truncated and mutated ones); kernel tests with scripted pads: every
+   button, axis and hat value arrives exactly, four pads at once and more,
+   unplugging during a report, a stalled pipe, rumble bytes seen by the
+   harness; the keyboard, mouse and tablet tests unchanged; OPOS-METRIC
+   `pad_latency`. It merges the USB peer first, by itself, for piece 10.
+10. **Xbox controllers on USB.** Most PC games mean these. From
+    Microsoft's published protocols: Xbox 360 pads (MS-XUSBI) and Xbox One
+    and Series pads (MS-GIPUSB), as bytes to states and back in
+    `opos-xbox` (`input/xbox`, no_std, tested on the host), and the two
+    thin drivers.
+    *Side by side:* the 360's protocol; the One's; the drivers; the
+    scripted pads.
+    *Exit:* host tests of every report in both documents that a gamepad
+    uses, malformed ones refused (also in `opos-fuzz`). *With pads:* both
+    kinds, scripted, give the same state as a HID pad for the same buttons,
+    with rumble, unplugged and plugged back.
+11. **XInput.** `xinput1_4.dll`, `xinput1_3.dll` and `xinput9_1_0.dll` (one
+    crate, `win/xinput`): XInputGetState (and ordinal 100), XInputSetState,
+    XInputGetCapabilities, XInputGetKeystroke, XInputGetBatteryInformation,
+    XInputEnable and the audio-device calls.
+    *Side by side:* states and capabilities; keystrokes with their repeats;
+    C programs.
+    *Exit:* C programs compared with Windows with no controller connected
+    (every error and its order; NOT-COMPARED when the host has one); on
+    injected controllers every value, packet numbers that change only with
+    the state, keystrokes; a poll's cost as a figure. *With pads:* the same
+    from a scripted USB pad.
+12. **DirectInput and HID for programs.** `dinput8.dll`: DirectInput8Create
+    and its class, EnumDevices, the keyboard, the mouse and controllers,
+    SetDataFormat (the standard formats and a program's own), cooperative
+    levels, immediate and buffered data, properties (ranges, dead zones),
+    objects and capabilities, constant and periodic force feedback mapped
+    to rumble. `hid.dll`'s HidP_* functions on OpOS's own preparsed data,
+    and controllers in raw input (RIM_TYPEHID).
+    *Side by side:* keyboard and mouse; controllers and effects; HidP_* and
+    `rawhid.rs`; C programs.
     *Exit:* C programs compared with Windows for the system keyboard and
     mouse (objects, formats, errors, state while nothing is pressed);
-    scripted pads read through DirectInput, raw input with HidP_* and
-    XInput at once, all agreeing.
-11. **WASAPI: mmdevapi and audioses.** The device enumerator, collections,
-    devices, their properties and change notifications; IAudioClient, 2
-    and 3 in shared mode (events or polling, AUTOCONVERTPCM), the render
-    and capture clients (capture is loopback only), IAudioClock and Clock2,
-    the stream, channel, session and endpoint volumes, the meter, the
-    session manager.
+    injected controllers read exactly. *With pads:* one scripted pad read
+    through DirectInput, raw input with HidP_* and XInput at once, all
+    agreeing.
+13. **Raw input and the captured mouse.** RegisterRawInputDevices,
+    WM_INPUT and WM_INPUT_DEVICE_CHANGE, GetRawInputData,
+    GetRawInputBuffer, the device lists and their information, for mice and
+    keyboards (RIDEV_NOLEGACY, RIDEV_INPUTSINK, RIDEV_REMOVE); ClipCursor
+    that confines the cursor, and a hidden cursor that stays hidden; the
+    mouse's fourth and fifth buttons and horizontal wheel over USB, the
+    media keys of the HID consumer page as virtual keys. A 3D game's mouse
+    look needs all of it.
+    *Side by side:* raw input in the kernel; user32's side; ClipCursor;
+    USB's extra buttons and media keys; C programs.
+    *Exit:* C programs compared with Windows (registration rules, sizes,
+    errors, SendInput seen through WM_INPUT where the host is idle, else
+    NOT-COMPARED as `insend` is, whose capture case is run here); kernel
+    tests with injected input: counts arrive unaccelerated and in order
+    while the cursor stands at the edge of its clip.
+14. **WASAPI: mmdevapi and audioses.** The device enumerator, collections,
+    devices, their properties and change notifications; IAudioClient, 2 and
+    3 in shared mode (events or polling, AUTOCONVERTPCM), the render and
+    capture clients (capture is loopback only), IAudioClock and Clock2, the
+    stream, channel, session and endpoint volumes, the meter, the session
+    manager.
+    *Side by side:* devices and properties; clients and clocks; volumes,
+    sessions and the meter; C programs.
     *Exit:* C programs compared with Windows on silent streams (formats
     accepted and proposed, buffer sizes and periods for each way to
     initialize, the order of calls and errors, padding, events, reference
-    counts); in OpOS a program's samples found in the WAV bit for bit and
-    loopback capture giving them back; a loop that renders for a minute.
-12. **winmm.** The timers (timeGetTime, timeBeginPeriod, timeGetDevCaps,
+    counts). *With sound:* a program's samples found in the WAV bit for bit
+    and loopback giving them back; a loop that renders for a minute.
+15. **winmm.** The timers (timeGetTime, timeBeginPeriod, timeGetDevCaps,
     timeSetEvent, timeKillEvent), waveOut with every callback kind and
     volumes, PlaySound and sndPlaySound (files, memory, resources, the
     registry's system sounds, synchronous, looped, stopped), the mmio
     functions (RIFF files), joyGetPosEx and its relatives; waveIn, midi,
     mixer and aux answering that there are no such devices; kernel32's
     Beep.
+    *Side by side:* timers and joysticks; waveOut; mmio and PlaySound; C
+    programs.
     *Exit:* C programs compared with Windows on silent buffers (the order
-    of WOM messages and header flags, errors, positions at the end, mmio
-    on files); in OpOS what PlaySound and waveOut play found in the WAV;
-    a 1 ms timer's intervals as a figure.
-13. **DirectSound.** `dsound.dll`: DirectSoundCreate and 8, enumeration,
+    of WOM messages and header flags, errors, positions at the end, mmio on
+    files); a 1 ms timer's intervals as a figure. *With sound:* what
+    PlaySound and waveOut play found in the WAV.
+16. **DirectSound.** `dsound.dll`: DirectSoundCreate and 8, enumeration,
     cooperative levels, primary and secondary buffers, Lock and Unlock over
     the wrap, play and write cursors, looping, frequency, pan and volume,
     notifications, duplicate buffers, 3D buffers and the listener
-    (distance, pan, Doppler); no effects, capture reporting no driver.
+    (distance, pan, Doppler), mixed inside the DLL into one stream; no
+    effects, capture reporting no driver.
+    *Side by side:* buffers and cursors; the DLL's own mixing; 3D; C
+    programs.
     *Exit:* C programs compared with Windows on silent buffers (errors,
     capabilities, statuses, notifications' order, parameters read back);
-    in OpOS a streaming buffer's samples exact in the WAV, pan and volume
-    within rounding of their documented curves.
-14. **XAudio2's DLLs.** `xaudio2_9.dll` and `xaudio2_8.dll` on piece 9's
-    engine; `xaudio2_7.dll`, an older interface made through COM, which
-    many older games still use; X3DAudio, the volume meter and a
-    reverb; MS ADPCM buffers.
-    *Exit:* the recording program of piece 9, built four ways, run in OpOS
-    itself against Windows's recording (rules as there); C++ programs for
-    callbacks' order, errors and DestroyVoice's rules; both interface
-    layouts called from programs built with their own headers; a graph's
-    output found in the WAV.
-15. **Sound in the desktop.** A speaker in the dock with a volume panel
+    host tests: pan and volume within rounding of their documented curves.
+    *With sound:* a streaming buffer's samples exact in the WAV.
+17. **XAudio2's engine.** `opos-xaudio` (`audio/xaudio`, no_std, tested on
+    the host): source, submix and mastering voices, routes and output
+    matrices, buffer queues with loops, frequency ratios, the
+    state-variable filter, effect chains, operation sets, callbacks' order.
+    *Side by side:* the graph and its order; queues and loops; filter and
+    ratios; the recording program and its results.
+    *Exit:* against recordings a C++ program makes on Windows (an effect
+    that notes each sample and outputs zeros): the same samples where no
+    resampling or filter takes part, within a stated tolerance where one
+    does; random graphs against a plain reference mixer.
+18. **XAudio2's DLLs.** `xaudio2_9.dll` and `xaudio2_8.dll`;
+    `xaudio2_7.dll`, an older interface made through COM, which many older
+    games still use; X3DAudio, the volume meter and a reverb; ADPCM
+    buffers.
+    *Side by side:* the two newer DLLs; 2.7; X3DAudio, meter and reverb;
+    C++ programs.
+    *Exit:* C++ programs compared with Windows for callbacks' order, errors
+    and DestroyVoice's rules; X3DAudioCalculate within float rounding; both
+    interface layouts called from programs built with their own headers.
+    *With sound:* the recording program of piece 17, built four ways, run
+    in OpOS itself against Windows's recording; a graph's output found in
+    the WAV.
+19. **Volume in the desktop.** A speaker in the dock with a volume panel
     (master, mute, the output, a slider per program that plays), the volume
     and mute keys with an on-screen level; Settings' Sound page (output
     device and its format, master volume, volumes per program, system
-    sounds on or off with a try button for each); system sounds of OpOS's
-    own, made by a generator in the repository as the fonts are, under
-    Windows's names (`HKCU\AppEvents\Schemes`), played by the shell for
-    MessageBeep, message boxes and toasts. Volumes are kept in the
-    registry.
+    sounds on or off with a try button for each); toasts and MessageBeep
+    handed to piece 20's `play`.
+    *Side by side:* the dock and its panel; the keys and the on-screen
+    level; the Sound page; the scenes.
     *Exit:* GUI scenes on both display back ends, light and dark (new
-    reference images); the harness turns the volume with keys and the
-    slider and finds the level in the WAV; each system sound recognised in
-    it; a program's volume survives its restart and the system's a reboot.
-16. **Exit tests and the review of the phase.** Ordinary programs in
-    `audio/tests/apps`, with nothing of OpOS in them: a small arcade game
-    (gdi32, XInput with the keyboard as fallback, sound effects and music
-    through XAudio2), a WAV player on WASAPI, one on waveOut and a
-    DirectSound mixer. A correctness review of the whole phase (the kernel,
-    the shared pages and the mixer by hand; the rest by review agents) and
-    a longer campaign of the new fuzz targets. Every finding fixed with a
-    test that fails first, or listed in STATUS.md. The figures.
-    *Exit:* Phase 7's exit criteria.
+    reference images). *With sound:* the harness turns the volume with keys
+    and the slider and finds the level in the WAV; a program's volume
+    survives its restart and the system's a reboot.
+20. **System sounds.** OpOS's own, made by a generator in the repository as
+    the fonts are, installed as WAV files under Windows's names;
+    `opos-sounds` that plays them; MessageBeep and message boxes.
+    *Side by side:* the generator and its sounds; `opos-sounds` and the
+    registry; user32's part.
+    *Exit:* the files are the same on every build, below a stated loudness,
+    and told apart from each other by the harness; C programs compared with
+    Windows for MessageBeep's results by its import only (it is never
+    called there). *With sound:* each one recognised in the WAV, and none
+    while they are off.
+21. **Ordinary programs and the exit tests.** In `audio/tests/apps`, with
+    nothing of OpOS in them: a small arcade game (gdi32, XInput with the
+    keyboard as fallback, sound effects and music through XAudio2), a WAV
+    player on WASAPI, one on waveOut and a DirectSound mixer. Four streams
+    for two minutes while the desktop animates; every check that waited for
+    another piece, now run.
+    *Side by side:* one program each; the long runs.
+    *Exit:* the phase's exit criteria, `OPOS-WAITS` nowhere.
+22. **The review of the phase.** A correctness review (the kernel, the
+    shared pages and the mixer by hand; the rest by review agents), a
+    longer campaign of the new fuzz targets, the stand-ins of piece 1 taken
+    out, the figures from a quiet PC (the scheduler's and system calls' too,
+    before and after, A B B A). Every finding fixed with a test that fails
+    first, or listed in STATUS.md.
+    *Side by side:* one reviewer for each part of the design.
+    *Exit:* every finding closed, STATUS.md and ARCHITECTURE.md as built.
 
-**Order and parallel sessions.** Each arrow is "must be merged first".
+**Order.** Round 1 is pieces 1 to 20, all started at once; round 2 is 21
+and 22. An arrow means "merged first":
 
 ```
- 1, 2, 3 ──► 7 ──┬──► 11 ◄── 4
-                 ├──► 12 ◄── 5
-                 ├──► 13
-                 ├──► 14 ◄── 4, 9
-                 └──► 15
- 3 ──► 9
- 5 ──► 8
- 5, 6 ──► 10
- 1, 2, 3, 4, 5, 6: from the start
- 16: after all the others
+ 1 ──► every other piece's merge (not its start)
+
+ 4, 5, 6, 7 ──► "with sound" checks of 5, 6, 14, 15, 16, 18, 19, 20
+ 9 ──► "with pads" checks of 10, 11, 12           13 ──► WM_INPUT in 12
+ 17 ──► samples in 18                             20 ──► sounds in 19
+
+ 2 to 20 ──► 21, 22
 ```
 
-| Round | Pieces at once |
-| --- | --- |
-| 1 | 1, 2, 3, 4, 5, 6 |
-| 2 | 7, 8, 9, 10 |
-| 3 | 11, 12, 13, 14, 15 |
-| 4 | 16 |
+* **Before 1 is merged** the others do what needs nothing from it: read the
+  specifications, measure Windows with probes, write their C programs and
+  what they print there, write the cores that run on the host. 2, 3 and 13
+  touch none of the interfaces and can write everything. When 1 lands, each
+  takes main in and builds on the real files. 1 is the shortest piece and
+  should be the first one started and the first merged.
+* **5 and 6 are merged together** (a kernel with streams and no mixer has no
+  sound), with 4 and 7 as soon as they are ready: from then on the checks
+  with sound run by themselves in everybody's tree.
+* The longest chain is 1, then 5 with 6, then 21 with 22: three sessions
+  deep, where Phase 6 was seven.
+* If fewer sessions run, start them in this order: 1, 5, 6, 4, 7, 9, 2, 8,
+  17, 14, 13, 18, 15, 16, 12, 10, 11, 19, 20, 3.
 
-The longest chain is 2 (or 1, or 3), 7, 11 (or 12 to 15), 16: four
-sessions one after another, for sixteen in all (Phase 6 took seven rounds
-for seventeen). A piece may start as soon as the ones it needs are merged,
-without waiting for its round. If fewer sessions run at once, 1, 2, 3 and
-then 7 go first; 8, 9 and 10 can fill any gap.
+**One PC for all.** The sessions share 28 threads and one lock for full test
+runs, so the plan spends few of them:
 
-Each piece owns its files:
+* While working: host tests (`cargo test -p <crate>`), `OPOS_KTEST_ONLY=a,b
+  cargo xtask ktest`, `OPOS_CTEST_ONLY=a,b cargo xtask ctest`, and the sound
+  step for one's own file. These run at any time (a narrow `ctest` must not
+  wait for the full run's lock; piece 1 sees to it if the new `xtask` does
+  not).
+* Pieces 1, 2, 9 and 13 change what everything runs on (the harness, the
+  scheduler, xHCI, the input path): one full run each before merging. The
+  others need none.
+* Whoever merges takes the finished pieces in batches and makes one full run
+  for each batch; a failure goes back to the piece whose step it is.
+  Expected: 1; then 2, 3, 7, 8, 13, 17; then 4, 5, 6, 9; then the rest in
+  two; then 21 and 22: about seven batches, eleven full runs in all, where
+  one run and a repeat for each piece would be over forty.
+* Figures (`OPOS-METRIC`) taken while others work mean nothing: a piece
+  makes sure its metric is printed, and piece 22 takes the figures.
+* Subagents read, probe and write files of their own; the session alone
+  builds and runs QEMU, as two builds in one worktree wait for each other.
+
+**Whose file is it.** Piece 1 creates every file below that does not exist
+yet, so later pieces fill files and add none to the shared lists.
 
 | Piece | Its own files |
 | --- | --- |
-| 1 | `kernel/src/sched/`, `kernel/src/syscall/sync.rs`, `win/kernel32/src/thread.rs` and a new `timerq.rs`, `win/avrt` |
-| 2 | `audio/hda`, `kernel/src/drivers/hda.rs`, `kernel/src/audio/` (but `stream.rs`), `win/abi/src/audio.rs`, `xtask/src/audio.rs` |
-| 3 | `audio/dsp` |
-| 4 | `win/ole32`, `win/rtl/src/apiset.rs` |
-| 5 | `kernel/src/drivers/usb/{hidparse,gamepad}.rs`, `xhci.rs`'s OUT pipes, `kernel/src/pads.rs`, `win/abi/src/pads.rs`, `xtask/src/usbpeer/` |
-| 6 | `kernel/src/gui/{router,input}.rs`, `kernel/src/drivers/usb/hid.rs`, `win/user32/src/{input.rs,rawinput.rs}` |
-| 7 | `audio/mixer`, `audio/client`, `kernel/src/audio/stream.rs`, `win/abi/src/audiostream.rs` |
-| 8 | `win/xinput`, `kernel/src/drivers/usb/{xusb,gip}.rs` |
-| 9 | `audio/xaudio` |
-| 10 | `win/dinput8`, `win/hid` |
-| 11 | `win/mmdevapi`, `win/audioses` |
-| 12 | `win/winmm`, a new `win/kernel32/src/beep.rs` |
-| 13 | `win/dsound` |
-| 14 | `win/xaudio2`, `win/x3daudio` |
-| 15 | `desktop/shell`, `desktop/settings/src/sound.rs`, `desktop/sounds`, `win/user32/src/msgbox.rs` |
+| 1 | the shared lists below; `win/abi/src/{audio,pads}.rs`, `kernel/src/pads.rs`, `input/client` |
+| 2 | `kernel/src/sched/`, `kernel/src/sync.rs`, `kernel/src/syscall/threadinfo.rs`, `win/kernel32/src/thread.rs`, `win/avrt` |
+| 3 | `kernel/src/syscall/sync.rs`, `kernel/src/timer.rs`, `win/kernel32/src/{objects,pool,timerq}.rs` |
+| 4 | `audio/hda`, `kernel/src/drivers/hda.rs`, `xtask/src/sound/record.rs` |
+| 5 | `kernel/src/audio/`, `kernel/src/tests/audio.rs` |
+| 6 | `audio/mixer`, `audio/client`, `xtask/src/sound/mixer.rs` |
+| 7 | `audio/dsp` |
+| 8 | `win/ole32`, `win/com` |
+| 9 | `input/hid`, `kernel/src/drivers/usb/{mod,xhci,gamepad}.rs`, `kernel/src/tests/pads.rs`, `xtask/src/usbpeer/` |
+| 10 | `input/xbox`, `kernel/src/drivers/usb/{xusb,gip}.rs`, `xtask/src/usbpeer/xbox.rs` |
+| 11 | `win/xinput` |
+| 12 | `win/dinput8`, `win/hid`, `win/user32/src/rawhid.rs` |
+| 13 | `kernel/src/gui/`, `kernel/src/drivers/usb/hid.rs`, `win/user32/src/{input,rawinput}.rs` |
+| 14 | `win/mmdevapi`, `win/audioses`, `xtask/src/sound/wasapi.rs` |
+| 15 | `win/winmm`, `win/kernel32/src/beep.rs`, `xtask/src/sound/winmm.rs` |
+| 16 | `win/dsound`, `xtask/src/sound/dsound.rs` |
+| 17 | `audio/xaudio` |
+| 18 | `win/xaudio2`, `win/x3daudio`, `xtask/src/sound/xaudio2.rs` |
+| 19 | `desktop/shell`, `desktop/settings`, `desktop/compositor/src/soundscene.rs`, `xtask/src/sound/desktop.rs` |
+| 20 | `desktop/sounds`, `win/user32/src/msgbox.rs`, `xtask/src/sound/events.rs` |
+| 21 | `audio/tests/apps` |
+| 22 | whatever a finding touches |
 
-Files that two pieces of one round both touch, and how they are kept
-apart:
+* **Shared lists, all filled in by piece 1:** `Cargo.toml`'s members,
+  `opos_winabi::dll`, `SYSTEM_DLLS`, the programs of the initrd and the
+  host-test list in `xtask/src/main.rs`, `win/rtl/src/apiset.rs`, module
+  lines and test names in `kernel/src/main.rs` and `tests.rs`, the
+  `Object` variants, device paths and dispatch lines in
+  `proc/handle.rs`, `syscall/file.rs` and `syscall/device.rs`, the calls of
+  `gamepad.rs`, `xusb.rs` and `gip.rs` in `usb/mod.rs`, `SH_SOUND` in the
+  kernel's and user32's `NtUserShell`, one file a piece in `net/fuzz`. It
+  also moves `set_information_thread` out of `syscall/sync.rs` (2 and 3).
+  C programs need no list: the harness takes every file of `win/tests/c`.
+* **Documents:** no piece of round 1 edits STATUS.md, ROADMAP.md or
+  ARCHITECTURE.md, whose merges cost Phase 6 the most hands. Each leaves its
+  text in its commit message; the merge of its batch puts it in.
+* **Changing a file that is not one's own** is a commit of its own, small,
+  sent to the owner first.
 
-- **Lists every piece adds a line to**, merged by hand: `Cargo.toml`'s
-  members, `opos_winabi::dll` (the design reserves each new DLL's base
-  address now, so no two pieces pick the same one), `SYSTEM_DLLS` and the
-  host-test steps in `xtask/src/main.rs`, `kernel/src/tests.rs`,
-  `win/tests/c/tests.txt`, `STATUS.md` and this file.
-- **`kernel/src/drivers/usb/hid.rs`** (5 and 6): 6 owns it; 5 puts its
-  parser and driver in new files and adds only the branch of `attach` that
-  hands over a gamepad and one variant of `Driver` in `usb/mod.rs`.
-- **`kernel/src/main.rs`, `drivers/mod.rs`, `proc/handle.rs`,
-  `syscall/file.rs` and `syscall/device.rs`** (2 and 5 in round 1): one
-  module line, one `Object` variant, one device path and one dispatch line
-  each. 7 adds the same for streams afterwards.
-- **`win/user32/src/lib.rs`** (6 in round 1, 15 in round 3) and
-  **`win/user32/src/input.rs`** (10 adds controllers to 6's
-  `rawinput.rs`, a round later): no overlap in time.
-- **`xtask/src/qemu.rs`** (2 and 5): the machine's sound card and USB
-  peers come from `audio.rs` and `usbpeer/`; each adds one call.
-- **`net/fuzz`** (3 and 5, then 8): one target in a file of its own each.
-- **`xtask/src/main.rs` and `ctests.rs`** are also being changed outside
-  this phase (running the suite's steps side by side): the pieces of round
-  1 should start from main with that merged, or expect to merge it.
-
-**Phase 6's leftovers.** The items STATUS.md's "Review of Phase 6" lists
-as left (the UDP socket's receive buffer, MSG_TRUNC, catalogue serials,
-the hidden-file rule, adapter key numbering, the drivers' small ones) are
-being worked on beside this plan, so no piece here takes them; piece 16
-looks at whatever has not landed by then. Phase 7 takes these older items,
-because sound and games need them: thread priorities and the timer queue
-functions (piece 1), COM (4), the mouse's extra buttons, raw input and
-ClipCursor (6), MessageBeep and a sound page (15). `insend`'s
-capture case is still to be compared on an idle host (piece 6 runs it).
-Waiting, as nothing here needs them: IP-level socket options, a shared DNS
-cache, multicast, DHCPv6 and temporary addresses, checksum offloads over
-TAP, SuperSpeed hubs and streams; TLS stays in Phase 11's first pieces.
+**Phase 6's leftovers.** None is taken here. The networking, driver and App
+Store items of STATUS.md's "Review of Phase 6" belong to the session "Fix
+Phase 6's networking leftovers". Phase 7 takes these older items, because
+sound and games need them: thread priorities (2), timer queues (3), COM
+(8), the mouse's extra buttons, raw input and ClipCursor (13), a sound page
+(19) and MessageBeep (20).
 
 **Decisions for the project's owner.** Work goes on with the defaults.
 
@@ -1815,7 +1908,7 @@ TAP, SuperSpeed hubs and streams; TLS stays in Phase 11's first pieces.
 | --- | --- |
 | Microphones? QEMU's WAV back end cannot record, so a capture path could not be tested. | No: loopback capture only; waveIn and DirectSoundCapture say there is no device. |
 | Xbox 360 and Xbox One pads, besides plain HID ones? Tested with scripted pads only. | Yes: most PC games mean these, and Microsoft publishes both protocols. |
-| XAudio2 in this phase (pieces 9 and 14)? | Yes: many games play through it, themselves or through their engine. |
+| XAudio2 in this phase (pieces 17 and 18)? | Yes: many games play through it, themselves or through their engine. |
 | Latency: Windows's 10 ms periods, or smaller ones? | Windows's: about 30 ms from program to device, no low-latency periods yet. |
 | `cargo xtask run`: may it play through the PC's speakers? | Silent unless `--sound` is given. Tests never can. |
 | System sounds: on after installing? | On, quiet, OpOS's own; no start-up sound. |
@@ -1837,8 +1930,8 @@ TAP, SuperSpeed hubs and streams; TLS stays in Phase 11's first pieces.
   allocation beyond the limits.
 - Scripted HID, Xbox 360 and Xbox One pads work through XInput,
   DirectInput and raw input, unplugged and plugged back, with rumble.
-- The C and C++ programs of pieces 1, 4, 6 and 8-14 and the four ordinary
-  programs of piece 16 print in all their builds what they print on
+- The C and C++ programs of pieces 2, 3, 8, 11-18 and 20 and the four
+  ordinary programs of piece 21 print in all their builds what they print on
   Windows, except builds the harness reports as not compared, each with
   its reason. No test made a sound on the host or changed its settings.
 - The arcade game runs from the launcher, played by a scripted pad, with

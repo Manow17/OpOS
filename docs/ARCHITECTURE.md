@@ -5463,9 +5463,8 @@ real network); STATUS.md gives them with the host's load.
 This section is the design the pieces of Phase 7 follow (their order is in
 [ROADMAP.md](ROADMAP.md#phase-7-audio-and-game-input)). It is a plan: none
 of it is built yet, and each piece marks what it built, as in the phases
-before. The interfaces A, B and C below are fixed here so that pieces on
-both sides of one can be written at the same time; a piece that must
-change one says so in this section.
+before. What the pieces share is fixed here, to the byte, so that nineteen
+of them can be built at the same time ([The interfaces](#the-interfaces)).
 
 ### Where the parts run
 
@@ -5497,9 +5496,8 @@ change one says so in this section.
 **Streams are kernel objects**, not something agreed over a pipe: when a
 program dies its handles close, so the mixer learns of it at once; a
 program's identity needs no trust; and the kernel starts the mixer when
-the first stream opens (`audiodg.exe` from the initrd), with or without
-the desktop. If no mixer comes within two seconds the stream fails as if
-there were no device.
+the first stream starts (`audiodg.exe` from the initrd), with or without
+the desktop.
 
 **The audio DLLs do not sit on one another.** On Windows waveOut and
 DirectSound end in WASAPI. Here each links `opos-audioclient`, so they need
@@ -5584,58 +5582,710 @@ transfers), more than two channels out, and recording.
 * **Idle:** ten seconds after the last stream stops, the device stops and
   the mixer sleeps without a timer, so silence costs no processor time.
 
-### Interface A: the render device (`opos_winabi::audio`, piece 2)
+### The interfaces
 
-`\Device\Audio\Render`, opened with NtCreateFile by one process at a time
-(the mixer); OpOS's own control codes through NtDeviceIoControlFile, as
-AFD's:
+Everything two pieces share is written out here, so that the pieces on
+both sides of each can be built at the same time. Piece 1 puts these
+definitions into the tree as they stand (they compile, and no structure
+has hidden padding), with the simplest body that works or an honest
+refusal behind each; the piece named in brackets then fills it. A piece
+that finds a definition wrong changes it in a commit of its own, merged at
+once, and says so to the sessions on the other side.
 
-| Code | What it does |
-| --- | --- |
-| DEVICES | the outputs: an id that lasts, a name, its kind (speaker, headphones, line, digital, null), whether something is plugged in, rates and sample sizes; and a serial that moves when any of it changes |
-| OPEN | an output, a rate, a sample size, frames a period, periods: returns a section handle of the cyclic buffer |
-| START, STOP | |
-| WAIT | until the next period, a change of devices or a deadline: the position (64-bit frames since OPEN), the TSC it was read at, the interrupt's own time stamp, periods missed |
-| VOLUME | the output amplifier, in hundredths of a decibel |
+Rules for every device call below (`\Device\Audio\*`, `\Device\Pads`):
 
-### Interface B: streams (`opos_winabi::audiostream`, piece 7)
+* NtCreateFile opens it, NtDeviceIoControlFile does the rest, always
+  synchronously: an event or an APC gives STATUS_NOT_SUPPORTED, and the
+  waits block their thread until something happens, their time is up or
+  the thread ends.
+* Lengths must be exactly the structures' sizes, else
+  STATUS_INFO_LENGTH_MISMATCH. Where records follow a header, as many whole
+  ones as fit are given and `count` says how many there are. Reserved
+  fields are zero, else STATUS_INVALID_PARAMETER, as any value out of the
+  range written beside it.
+* A code of another device gives STATUS_INVALID_DEVICE_REQUEST; a call out
+  of turn (OPEN or FORMAT twice, START before them) gives
+  STATUS_INVALID_DEVICE_STATE.
+* Times are QueryPerformanceCounter's, converted to units of 100 ns, as
+  WASAPI gives them.
+* The kernel has no floating point: an `f32` passes through it as 32 bits.
+  Who reads one treats what is not a number as 0 and clamps the rest.
 
-`\Device\Audio\Stream`: opening it makes one stream. Codes for a program:
-FORMAT (rate, channels, sample kind, frames of the ring, loopback, session
-id; returns a section handle), EVENT (the event to signal each period),
-START, STOP, RESET, VOLUME (per channel), INFO (the position with its
-time stamp, periods in which it had nothing to play). `\Device\Audio\Control`: sessions with
-their names, volumes and peaks, the master volume, the chosen output, and a
-wait for changes (Settings, the dock and the endpoint-volume interfaces).
+#### Audio devices (`win/abi/src/audio.rs`; piece 5, used by 6)
 
-The section is one page of header and the ring after it. The header has
-two counters on cache lines of their own: frames written (only the program
-stores it) and frames read (only the mixer does). Both only grow; the place
-in the ring is the counter modulo its size.
+```rust
+pub const RENDER: &str = "\\Device\\Audio\\Render"; // interface A, the mixer's
+pub const MIXER: &str = "\\Device\\Audio\\Mixer"; // interface B, the mixer's side
+pub const STREAM: &str = "\\Device\\Audio\\Stream"; // interface B, a program's stream
+pub const CONTROL: &str = "\\Device\\Audio\\Control"; // interface B, volumes and sessions
+pub const DEVICE_TYPE: u32 = 0x8001;
+const fn code(f: u32) -> u32 { (DEVICE_TYPE << 16) | (f << 2) | 3 }
 
-The mixer never trusts the page: format and size come from the kernel's
-copy, a counter that jumps back or too far counts as an empty ring, and
-samples that are not numbers become silence. Codes for the mixer alone:
-STREAMS (a wait for streams opened, changed and closed, with views of their
-rings) and SIGNAL (positions and peaks of all streams, and their events
-set, in one call a period).
+pub const RATE: u32 = 48_000; // the mix: f32, stereo
+pub const PERIOD: u32 = 480; // frames mixed at a time (10 ms)
+pub const PERIODS: u32 = 4; // of the device's buffer
+pub const AHEAD: u32 = 2; // periods the mixer keeps filled
+pub const MAX_OUTPUTS: usize = 8;
+pub const MAX_CHANNELS: usize = 8;
+pub const MAX_STREAMS: usize = 256;
+pub const MAX_SESSIONS: usize = 64;
+pub const MAX_RING_BYTES: u32 = 4 << 20;
+```
 
-### Interface C: controllers (`opos_winabi::pads`, piece 5)
+**Interface A, the render device**, opened by one process at a time (else
+STATUS_SHARING_VIOLATION). The cyclic buffer is filled with integer
+samples; the device repeats it for ever, so whoever fills it also clears
+what has been played.
 
-`\Device\Pads`: LIST (slots, USB ids, names, kinds, and a serial that moves
-when one comes or goes), STATE (a slot's packet number, buttons, triggers
-and sticks in XInput's units), REPORT (its last raw report and its parsed
-descriptor, for DirectInput and HidP_*), RUMBLE (two motors), WAIT (until a
-serial or a packet number moves). Drivers fill the table from the xHCI
-interrupt handler, as they do the raw input queue. Reading a state is one
-system call. Slots 0 to 3 are XInput's; more controllers reach DirectInput
-and raw input only.
+```rust
+// ---- RENDER ----------------------------------------------------------
+pub const OUTPUTS: u32 = code(1); // out: Outputs (CONTROL answers it too)
+pub const OPEN: u32 = code(2); // in: OpenOutput, out: OpenedOutput
+pub const START: u32 = code(3); // STREAM too
+pub const STOP: u32 = code(4); // STREAM too
+pub const WAIT: u32 = code(5); // in: WaitOutput, out: OutputNow
+pub const AMPLIFIER: u32 = code(6); // in: i32, out: i32 (hundredths of a dB)
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Output {
+    pub id: u32, // card << 8 | output of the card; lasts while the system runs
+    pub kind: u32, // KIND_*
+    pub plugged: u32, // 0 or 1; 1 where a jack cannot tell
+    pub rates: u32, // bit i: RATES[i]
+    pub bits: u32, // BITS_*
+    pub quietest: i32, // the amplifier's range, hundredths of a dB
+    pub loudest: i32,
+    pub reserved: u32,
+    pub name: [u16; 64], // zero-terminated
+}
+pub const KIND_NULL: u32 = 0; // plays in time and is heard by nobody
+pub const KIND_SPEAKER: u32 = 1;
+pub const KIND_HEADPHONES: u32 = 2;
+pub const KIND_LINE: u32 = 3;
+pub const KIND_DIGITAL: u32 = 4;
+pub const RATES: [u32; 6] = [32_000, 44_100, 48_000, 88_200, 96_000, 192_000];
+pub const BITS_16: u32 = 1; // i16
+pub const BITS_24: u32 = 2; // i32, the low 8 bits zero
+pub const BITS_32: u32 = 4; // i32
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Outputs {
+    pub serial: u32, // moves when an output, a stream or a level changes
+    pub count: u32,
+    pub outputs: [Output; MAX_OUTPUTS],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct OpenOutput {
+    pub output: u32,
+    pub rate: u32,
+    pub bits: u32, // one BITS_*
+    pub period: u32, // frames; period * frame size is a multiple of 128 bytes
+    pub periods: u32, // 2 to 16
+    pub reserved: u32,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct OpenedOutput {
+    pub section: u64, // handle: the cyclic buffer, zeroed, stereo, from offset 0
+    pub bytes: u32,
+    pub frame: u32, // bytes of a frame: 4 or 8
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct WaitOutput {
+    pub periods: u64, // return once more than this many have been played
+    pub serial: u32, // or once the serial is not this one
+    pub timeout: u32, // or after this many ms (u32::MAX: no limit)
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct OutputNow {
+    pub periods: u64, // played since OPEN
+    pub period_time: u64, // when the last one's interrupt came
+    pub position: u64, // frames played since OPEN
+    pub time: u64, // when the position was read
+    pub serial: u32,
+    pub reserved: u32,
+}
+```
+
+Behind it stand cards, one Rust trait (`kernel/src/audio/mod.rs`; piece 5,
+implemented by 4 for `drivers/hda.rs` and by 5 for the null card):
+
+```rust
+/// A sound card: `drivers/hda.rs`, and the null card. One output at a time.
+pub trait Card: Send + Sync {
+    /// The outputs, always in the same order; `audio` makes the ids.
+    fn outputs(&self) -> Vec<abi::Output>;
+    /// Whether the buffer's frames must lie below 4 GiB.
+    fn low_memory(&self) -> bool;
+    /// `frames`: the buffer's pages in order, zeroed, kept until `close`.
+    fn open(&self, how: &abi::OpenOutput, frames: &[u64]) -> Result<(), NtStatus>;
+    fn start(&self) -> Result<(), NtStatus>;
+    fn stop(&self);
+    fn close(&self);
+    /// Frames played since `open` and when that was so; never goes back.
+    fn position(&self) -> (u64, u64);
+    /// Sets the amplifier (hundredths of a dB); what it could give.
+    fn amplifier(&self, value: i32) -> i32;
+}
+pub fn register(card: Arc<dyn Card>); // at start-up; the first is card 0
+pub fn period(card: &dyn Card, time: u64); // from the card's interrupt
+pub fn plugged(card: &dyn Card); // from any context: an output changed
+```
+
+**Interface B, a program's stream.** Opening `STREAM` makes one; closing
+its handle ends it.
+
+```rust
+// ---- STREAM ----------------------------------------------------------
+pub const FORMAT: u32 = code(16); // in: StreamFormat, out: StreamOpened; once
+pub const EVENT: u32 = code(17); // in: u64, an event's handle or 0
+pub const RESET: u32 = code(18); // stopped streams only: both counters to 0
+pub const VOLUME: u32 = code(19); // in: [f32; MAX_CHANNELS], 0 to 1
+pub const INFO: u32 = code(20); // out: StreamInfo
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct StreamFormat {
+    pub rate: u32, // 1,000 to 200,000
+    pub channels: u32, // 1 to MAX_CHANNELS
+    pub mask: u32, // SPEAKER_* bits, 0: the usual ones for the count
+    pub sample: u32, // SAMPLE_*
+    pub ring: u32, // frames, any number; at most MAX_RING_BYTES in bytes
+    pub flags: u32, // LOOPBACK
+    pub session: [u8; 16], // a GUID; zeros: the process's own session
+}
+pub const SAMPLE_U8: u32 = 1;
+pub const SAMPLE_I16: u32 = 2;
+pub const SAMPLE_I24: u32 = 3; // 3 bytes
+pub const SAMPLE_I32: u32 = 4;
+pub const SAMPLE_F32: u32 = 5;
+pub const LOOPBACK: u32 = 1; // the program reads what the mixer mixed
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct StreamOpened {
+    pub section: u64, // handle: a Ring page, then the samples at RING_DATA
+    pub bytes: u32, // of the section
+    pub frame: u32, // bytes of a frame
+    pub id: u32,
+    pub reserved: u32,
+}
+pub const RING_DATA: usize = 4096;
+#[repr(C)]
+pub struct Ring {
+    pub written: core::sync::atomic::AtomicU64, // frames ever written
+    pad: [u64; 7],
+    pub read: core::sync::atomic::AtomicU64, // frames ever read
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct StreamInfo {
+    pub played: u64, // the stream's own frames that have been heard
+    pub time: u64, // when that was so
+    pub starved: u64, // mixed frames of silence while it had nothing
+    pub state: u32, // STOPPED, RUNNING or LOST (no mixer, no output)
+    pub reserved: u32,
+}
+pub const STOPPED: u32 = 0;
+pub const RUNNING: u32 = 1;
+pub const LOST: u32 = 2;
+```
+
+* The program alone stores `written`, the mixer alone `read` (the other way
+  round for loopback), each with release order after the samples and read
+  with acquire order. Both only grow; frame `n` lies at `n % ring`.
+* The mixer trusts neither: `written` that went back, or is more than
+  `ring` ahead of `read`, makes the ring empty.
+* STOP and RESET of a stream that ran return after the mixer's next DONE
+  (or 100 ms), so nobody touches the ring afterwards. After RESET the
+  program sets both counters to 0; the stream's `epoch` tells the mixer,
+  and a DONE with an older one is ignored.
+* The event is set after every period in which the stream ran, whether or
+  not it had samples.
+* Loopback gives the mix before the master volume, as `f32` at 48 kHz
+  stereo; other formats are refused.
+* The first START makes the kernel start `audiodg.exe` from the initrd. If
+  it does not open `MIXER` within two seconds, or dies and does not come
+  back, streams are LOST and START gives STATUS_DEVICE_NOT_READY.
+
+**Volumes and sessions.** Any process may open `CONTROL`, as on Windows any
+may turn the volume.
+
+```rust
+// ---- CONTROL ---------------------------------------------------------
+pub const LEVELS: u32 = code(32); // out: Levels, then its Sessions
+pub const SET_MASTER: u32 = code(33); // in: Level
+pub const SET_SESSION: u32 = code(34); // in: SessionLevel
+pub const NAME_SESSION: u32 = code(35); // in: SessionName
+pub const SET_OUTPUT: u32 = code(36); // in: u32, an output's id or DEFAULT
+pub const WAIT_CHANGE: u32 = code(37); // in: WaitChange, out: u32 serial
+pub const DEFAULT: u32 = u32::MAX; // headphones if plugged in, else the first
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Level {
+    pub volume: f32, // 0 to 1, a factor of the samples
+    pub muted: u32,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Levels {
+    pub serial: u32,
+    pub count: u32, // Session records that follow
+    pub master: Level,
+    pub chosen: u32, // what SET_OUTPUT gave
+    pub output: u32, // what plays now
+    pub peak: [f32; 2], // of the last period, after the master volume
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Session {
+    pub id: [u8; 16],
+    pub process: u32,
+    pub active: u32, // streams that run
+    pub level: Level,
+    pub peak: [f32; 2],
+    pub name: [u16; 64], // NAME_SESSION's, else empty
+    pub program: [u16; 64], // the process's file name, by the kernel
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct SessionLevel {
+    pub id: [u8; 16],
+    pub process: u32,
+    pub reserved: u32,
+    pub level: Level,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct SessionName {
+    pub id: [u8; 16], // of the calling process
+    pub name: [u16; 64],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct WaitChange {
+    pub serial: u32,
+    pub timeout: u32,
+}
+```
+
+**The mixer's side of B**, for the process the kernel started, or any one
+process when booted with `opos.test` and no mixer runs.
+
+```rust
+// ---- MIXER -----------------------------------------------------------
+pub const STREAMS: u32 = code(48); // out: Streams, then its MixStreams
+pub const DONE: u32 = code(49); // in: Mixed, then StreamDones; out: u32 serial
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Streams {
+    pub serial: u32,
+    pub count: u32,
+    pub master: Level,
+    pub output: u32, // to play on: SET_OUTPUT's, resolved
+    pub reserved: u32,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct MixStream {
+    pub format: StreamFormat, // the kernel's copy, checked
+    pub section: u64, // a handle of the mixer's, the same in every answer
+    pub id: u32, // never used again
+    pub epoch: u32, // moves with RESET
+    pub state: u32, // STOPPED or RUNNING
+    pub reserved: u32,
+    pub volume: [f32; MAX_CHANNELS],
+    pub session: Level,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Mixed {
+    pub time: u64, // when the frame `played` counts to is heard
+    pub peak: [f32; 2],
+    pub late_host: u32, // periods missed since the last call: the interrupt
+    pub late_own: u32, // came late; it came in time and the mixer did not
+    pub count: u32,
+    pub reserved: u32,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct StreamDone {
+    pub played: u64,
+    pub starved: u64,
+    pub id: u32,
+    pub epoch: u32,
+    pub peak: [f32; 2],
+}
+```
+
+A pass: the thread at 24 returns from WAIT, reads the rings, writes the
+device's buffer and calls DONE, which stores the positions and peaks, sets
+every running stream's event and returns the serial. When the serial has
+moved, a second, ordinary thread of the mixer calls STREAMS, maps new rings
+and touches their pages, and hands the first a new list by swapping a
+pointer; it unmaps what the first no longer uses. That thread also keeps
+the volumes: it reads them from the registry when it starts
+(`HKLM\Software\OpOS\Audio`: `Volume`, `Muted`, `Output`; `HKCU\Software\
+OpOS\Audio\Programs\<file name>`: `Volume`, `Muted`) and writes them a
+second after the last change.
+
+#### The audio client (`audio/client`, `opos-audioclient`; piece 6, used by 14, 15, 16, 18, 19 and 20)
+
+```rust
+pub struct Stream { /* the handle, the view, the format */ }
+pub struct Position { pub frames: u64, pub time: u64 }
+
+impl Stream {
+    pub fn open(format: &StreamFormat) -> Result<Stream, i32>; // an NTSTATUS
+    pub fn set_event(&self, event: usize) -> Result<(), i32>;
+    pub fn start(&self) -> Result<(), i32>;
+    pub fn stop(&self) -> Result<(), i32>;
+    pub fn reset(&self) -> Result<(), i32>;
+    pub fn set_volume(&self, channels: &[f32]) -> Result<(), i32>;
+    /// Frames written and not yet read by the mixer (loopback: ready).
+    pub fn padding(&self) -> u32;
+    /// Room for up to `frames` frames, in two parts where the ring wraps.
+    /// Nothing is played until `commit`.
+    pub fn space(&mut self, frames: u32) -> (&mut [u8], &mut [u8]);
+    pub fn commit(&mut self, frames: u32);
+    /// Loopback: what can be read, and that it was.
+    pub fn ready(&self) -> (&[u8], &[u8]);
+    pub fn consume(&mut self, frames: u32);
+    pub fn position(&self) -> Position; // frames of the stream, heard
+    pub fn info(&self) -> Result<StreamInfo, i32>;
+}
+
+pub struct Control { /* the handle */ }
+impl Control {
+    pub fn open() -> Result<Control, i32>;
+    pub fn outputs(&self) -> Result<Outputs, i32>;
+    pub fn levels(&self, sessions: &mut [Session]) -> Result<Levels, i32>;
+    pub fn set_master(&self, level: Level) -> Result<(), i32>;
+    pub fn set_session(&self, id: [u8; 16], process: u32, level: Level) -> Result<(), i32>;
+    pub fn name_session(&self, id: [u8; 16], name: &[u16]) -> Result<(), i32>;
+    pub fn set_output(&self, id: u32) -> Result<(), i32>;
+    pub fn wait(&self, serial: u32, timeout_ms: u32) -> Result<u32, i32>;
+}
+```
+
+A `Stream` may be used from two threads, one filling it and one asking.
+Until the kernel has the devices, `open` finds no such object and falls
+back on `paced.rs`, piece 1's stand-in: a thread that takes frames from the
+ring at the pace of the clock and sets the event every 10 ms, and a
+`Control` with one output and this process's sessions. Everything but the
+sound itself can be written and compared with Windows on it. Piece 22
+deletes it.
+
+#### Sample mathematics (`audio/dsp`, `opos-audio`; piece 7, used by 4, 6, 14 to 18 and the harness)
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sample { U8, I16, I24, I32, F32 } // little-endian, I24 in 3 bytes
+/// x / 2^(bits-1) and back: scaled, rounded to nearest (ties to even),
+/// saturated; NaN gives 0. `out` and `bytes` hold the same samples.
+pub fn to_f32(kind: Sample, bytes: &[u8], out: &mut [f32]);
+pub fn from_f32(kind: Sample, samples: &[f32], out: &mut [u8]);
+
+/// gains[to][from]: Windows's folding of up to 8 channels to 1 or 2.
+pub struct Matrix { pub from: usize, pub to: usize, pub gains: [[f32; 8]; 2] }
+/// A gain that moves in a straight line over the frames of one call.
+#[derive(Clone, Copy)]
+pub struct Ramp { pub from: f32, pub to: f32 }
+impl Matrix {
+    pub fn standard(channels: usize, mask: u32, to: usize) -> Matrix;
+    /// out += input through the matrix, times the gain (interleaved).
+    pub fn mix(&self, gain: Ramp, input: &[f32], out: &mut [f32]);
+}
+
+pub struct Resampler { /* its filter and the last input */ }
+impl Resampler {
+    pub fn new(channels: usize, from: u32, to: u32) -> Resampler; // allocates here only
+    pub fn set_ratio(&mut self, input_per_output: f64);
+    /// Whole frames taken from `input` and given to `out`.
+    pub fn run(&mut self, input: &[f32], out: &mut [f32]) -> (usize, usize);
+    pub fn latency(&self) -> f64; // input frames
+    pub fn reset(&mut self);
+}
+
+pub struct Wav<'a> { pub channels: u16, pub rate: u32, pub format: WavFormat, pub data: &'a [u8] }
+pub enum WavFormat { Pcm(Sample), Adpcm { block: u16, samples: u16 } }
+pub fn wav(file: &[u8]) -> Result<Wav<'_>, WavError>;
+```
+
+Sines, powers and logarithms come from `opos-rtl`'s C mathematics, which
+the host and OpOS compute alike. Piece 1's bodies: the conversions and
+`mix` in plain loops, `standard` for one and two channels, a `Resampler`
+that draws straight lines, `wav` for PCM.
+
+#### COM objects (`win/com`, `opos-com`; piece 8, used by 12, 14, 16 and 18)
+
+```rust
+#[repr(C)] #[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Guid { pub a: u32, pub b: u16, pub c: u16, pub d: [u8; 8] }
+pub const fn guid(text: &str) -> Guid; // "BCDE0395-E52F-..."; else no build
+
+/// The head of every interface's table.
+#[repr(C)]
+pub struct Unknown {
+    pub query: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+    pub add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    pub release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+/// What an interface pointer points to: its table, then the object it is
+/// a face of. Tables are `#[repr(C)]` structs that begin with `Unknown`.
+#[repr(C)]
+pub struct Face<V: 'static> { pub table: &'static V, pub object: *const Head }
+/// The first field of every object: its count and what `query` answers.
+#[repr(C)]
+pub struct Head { pub refs: AtomicU32, pub kind: &'static Kind }
+pub struct Kind {
+    pub faces: &'static [(Guid, usize)], // offset of the Face for each IID;
+    pub destroy: unsafe fn(*mut Head), // the first answers IUnknown
+}
+pub unsafe extern "system" fn query(this: *mut c_void, iid: *const Guid, out: *mut *mut c_void) -> i32;
+pub unsafe extern "system" fn add_ref(this: *mut c_void) -> u32;
+pub unsafe extern "system" fn release(this: *mut c_void) -> u32;
+pub const UNKNOWN: Unknown = Unknown { query, add_ref, release };
+
+pub fn alloc(bytes: usize) -> *mut c_void; // CoTaskMemAlloc: the process heap
+pub unsafe fn free(p: *mut c_void);
+
+/// OpOS's own classes; ole32 looks here after the registry.
+pub const CLASSES: &[(Guid, &str)] = &[
+    (guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), "mmdevapi.dll"), // MMDeviceEnumerator
+    (guid("47D4D946-62E8-11CF-93BC-444553540000"), "dsound.dll"), // DirectSound
+    (guid("3901CC3F-84B5-4FA4-BA35-AA8172B8A09B"), "dsound.dll"), // DirectSound8
+    (guid("25E609E4-B259-11CF-BFC7-444553540000"), "dinput8.dll"), // DirectInput8
+    (guid("5A508685-A254-4FBA-9B82-9A24B00306AF"), "xaudio2_7.dll"), // XAudio2 2.7
+];
+/// A DLL's DllGetClassObject: a class factory around `create`.
+pub type Create = fn(iid: &Guid, out: *mut *mut c_void) -> i32;
+pub unsafe fn get_class_object(classes: &'static [(Guid, Create)], clsid: *const Guid, iid: *const Guid, out: *mut *mut c_void) -> i32;
+```
+
+An object is a `#[repr(C)]` struct: `Head`, one `Face` for each chain of
+interfaces, then its own fields. The memory of anything a caller frees
+with CoTaskMemFree comes from `alloc`, so no DLL needs `ole32` for that.
+Piece 1 gives `ole32` CoInitialize, CoInitializeEx, CoUninitialize,
+CoCreateInstance and the CoTaskMem functions, enough for every program the
+other pieces write; piece 8 makes the rest and Windows's exact errors.
+
+#### Interface C: controllers (`win/abi/src/pads.rs`, `kernel/src/pads.rs`; pieces 9 and 10 fill it, 11, 12 and 15 use it)
+
+```rust
+pub const DEVICE: &str = "\\Device\\Pads";
+pub const DEVICE_TYPE: u32 = 0x8002;
+const fn code(f: u32) -> u32 { (DEVICE_TYPE << 16) | (f << 2) | 3 }
+pub const SLOTS: usize = 8; // 0 to 3 are XInput's users
+
+pub const LIST: u32 = code(1); // out: Pads
+pub const STATE: u32 = code(2); // in: u32 slot, out: PadState
+pub const REPORT: u32 = code(3); // in: ReportRequest, out: its bytes
+pub const RUMBLE: u32 = code(4); // in: Rumble
+pub const WAIT: u32 = code(5); // in: WaitPads, out: PadsNow
+pub const INJECT: u32 = code(6); // in: Inject; only when booted with opos.test
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Pads {
+    pub serial: u32, // moves when a controller comes or goes
+    pub present: u32, // bit i: slot i
+    pub pads: [Pad; SLOTS],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Pad {
+    pub kind: u32, // HID, XUSB, GIP or INJECTED
+    pub instance: u32, // never used again
+    pub vendor: u16,
+    pub product: u16,
+    pub version: u16,
+    pub subtype: u16, // XINPUT_DEVSUBTYPE_* (1: gamepad)
+    pub flags: u32, // CAN_RUMBLE
+    pub report: u32, // bytes of its longest input report, with the ID
+    pub descriptor: u32, // bytes of its report descriptor (HID; else 0)
+    pub reserved: u32,
+    pub name: [u16; 64],
+}
+pub const HID: u32 = 1;
+pub const XUSB: u32 = 2;
+pub const GIP: u32 = 3;
+pub const INJECTED: u32 = 4;
+pub const CAN_RUMBLE: u32 = 1;
+
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct PadState {
+    pub time: u64, // when the report came
+    pub packet: u32, // moves when anything below does
+    pub buttons: u16, // XINPUT_GAMEPAD_* bits, 0x0400 the guide button
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub left_x: i16, // right and up are positive
+    pub left_y: i16,
+    pub right_x: i16,
+    pub right_y: i16,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct ReportRequest {
+    pub slot: u32,
+    pub what: u32, // 0: the last input report, 1: the report descriptor
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Rumble {
+    pub slot: u32,
+    pub low: u16, // the left, slow motor
+    pub high: u16, // the right, fast one
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct WaitPads {
+    pub serial: u32, // return once the serial is not this one
+    pub slot: u32, // or this slot's packet (ANY: none)
+    pub packet: u32, // is not this one
+    pub timeout: u32, // or after this many ms (u32::MAX: no limit)
+}
+pub const ANY: u32 = u32::MAX;
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct PadsNow {
+    pub serial: u32,
+    pub packet: u32,
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Inject {
+    pub slot: u32, // ANY: attach to the first free slot
+    pub what: u32, // 0: the state below, 1: attach, 2: detach
+    pub state: PadState,
+}
+```
+
+The kernel's side, for the drivers:
+
+```rust
+pub trait Motors: Send + Sync { fn rumble(&self, low: u16, high: u16); }
+/// The slot, or None if all are taken. From the enumeration thread.
+pub fn attach(pad: &abi::Pad, descriptor: &[u8], motors: Option<Arc<dyn Motors>>) -> Option<u32>;
+/// From interrupt context; `packet` and `time` are filled in by `pads`.
+pub fn report(slot: u32, state: abi::PadState, raw: &[u8]);
+pub fn detach(slot: u32);
+```
+
+The buttons' bits are XInput's, which are also the ones an Xbox 360 pad
+sends. Piece 1 builds this table whole, with INJECT: a test program then is
+a controller, and XInput, DirectInput and the joystick functions need no
+USB to be written. `input/client` (`opos-pads`) wraps the codes for DLLs.
 
 HID pads differ in which button is which. The report descriptor says where
 the values are, a small table by USB id says which one is "A", and an
 unknown pad gets the order most of them use. Xbox pads are not HID
-devices: Xbox 360 pads speak the protocol of MS-XUSBI and later ones that
-of MS-GIPUSB, both Microsoft Open Specifications.
+devices: Xbox 360 pads speak the protocol of MS-XUSBI (interface class
+0xFF, subclass 0x5D, protocol 1; a 20-byte report) and later ones that of
+MS-GIPUSB, both Microsoft Open Specifications.
+
+#### HID descriptors (`input/hid`, `opos-hid`; piece 9, used by 12)
+
+```rust
+pub struct Descriptor { pub collections: Vec<Collection>, pub fields: Vec<Field> }
+pub struct Collection { pub kind: u8, pub page: u16, pub usage: u16, pub parent: Option<u16> }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind { Input, Output, Feature }
+pub struct Field {
+    pub kind: Kind,
+    pub id: u8, // report ID, 0: the device has none
+    pub bit: u32, // of the first value, after the ID's byte
+    pub bits: u8, // of one value, 1 to 32
+    pub count: u16,
+    pub flags: u16, // as the item has them: 1 constant, 2 variable, 4 relative
+    pub page: u16,
+    pub usages: Vec<u16>, // variable: value i is usages[min(i, last)]
+    pub collection: u16,
+    pub logical: (i32, i32),
+    pub physical: (i32, i32),
+    pub unit: u32,
+    pub exponent: i8,
+}
+pub fn parse(descriptor: &[u8]) -> Result<Descriptor, Error>;
+impl Descriptor {
+    /// Bytes of a report, with its ID's byte if it has one.
+    pub fn report_bytes(&self, kind: Kind, id: u8) -> usize;
+}
+impl Field {
+    /// Value `i`, signed if the logical minimum is negative.
+    pub fn get(&self, report: &[u8], i: u16) -> Option<i32>;
+    pub fn set(&self, report: &mut [u8], i: u16, value: i32) -> bool;
+}
+```
+
+Values of a report are read here alone, in the kernel and in `hid.dll`.
+Until piece 9's `parse` is in, piece 12 builds a `Descriptor` by hand.
+
+#### XAudio2's engine (`audio/xaudio`, `opos-xaudio`; piece 17, used by 18)
+
+```rust
+pub const QUANTUM: usize = 100; // passes a second
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Voice(pub u32); // never used again
+pub struct Format { pub channels: u32, pub rate: u32, pub sample: Sample }
+pub struct Route { pub to: Voice, pub filter: bool }
+#[derive(Clone, Copy)]
+pub struct Filter { pub kind: u32, pub frequency: f32, pub one_over_q: f32 }
+/// XAUDIO2_BUFFER; the owner keeps the bytes until BufferEnd.
+pub struct Buffer {
+    pub flags: u32, pub bytes: *const u8, pub len: u32,
+    pub play: (u32, u32), pub looped: (u32, u32), pub loops: u32, pub context: usize,
+}
+/// Setters take XAudio2's OperationSet: 0 acts now, others at `commit`.
+pub enum Set<'a> {
+    Outputs(&'a [Route]),
+    Matrix { to: Option<Voice>, from: u32, into: u32, gains: &'a [f32] },
+    Volume(f32), Channels(&'a [f32]), Ratio(f32),
+    Filter(Filter), OutputFilter(Voice, Filter),
+    Effect { index: u32, on: bool }, Parameters { index: u32, bytes: &'a [u8] },
+    Start, Stop { tails: bool }, ExitLoop,
+}
+pub enum Event { // in XAudio2's order, from within `run`
+    PassStart, PassEnd, VoicePassStart(Voice, u32), VoicePassEnd(Voice),
+    BufferStart(Voice, usize), BufferEnd(Voice, usize), LoopEnd(Voice, usize), StreamEnd(Voice),
+}
+pub trait Effect {
+    fn channels(&self) -> (u32, u32); // in and out
+    fn run(&mut self, input: &[f32], out: &mut [f32], on: bool) -> bool; // out holds sound
+    fn parameters(&mut self, bytes: &[u8]);
+}
+impl Engine {
+    pub fn new() -> Engine;
+    pub fn master(&mut self, channels: u32, rate: u32) -> Result<Voice, Error>;
+    pub fn submix(&mut self, channels: u32, rate: u32, stage: u32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
+    pub fn source(&mut self, format: &Format, flags: u32, max_ratio: f32, effects: Vec<Box<dyn Effect>>) -> Result<Voice, Error>;
+    pub fn destroy(&mut self, voice: Voice) -> Result<(), Error>; // InUse: another sends to it
+    pub fn set(&mut self, voice: Voice, what: Set, operation: u32) -> Result<(), Error>;
+    pub fn commit(&mut self, operation: u32);
+    pub fn submit(&mut self, voice: Voice, buffer: Buffer) -> Result<(), Error>;
+    pub fn flush(&mut self, voice: Voice) -> Result<(), Error>;
+    pub fn end_of_stream(&mut self, voice: Voice) -> Result<(), Error>;
+    /// What is current, how many buffers are queued, samples played.
+    pub fn state(&self, voice: Voice) -> Option<(usize, u32, u64)>;
+    /// One pass: the master's frames of a hundredth of a second.
+    pub fn run(&mut self, out: &mut [f32], event: &mut dyn FnMut(Event));
+}
+```
+
+A voice made without routes goes to the master, as on Windows. The engine
+takes no locks and starts no thread: the DLL owns both, turns `Error` into
+XAudio2's codes, decodes ADPCM before `submit`, and writes the wrappers for
+the effects of programs. Piece 1's engine makes silence and passes, enough
+for the DLL's objects, errors and callbacks.
+
+#### Smaller seams
+
+```rust
+// desktop/sounds: the system sounds (20 fills it, 19 calls it)
+pub enum Sound { Default, Asterisk, Exclamation, Hand, Question, Notification }
+pub fn alias(sound: &Sound) -> &'static str; // ".Default", "SystemAsterisk", ...
+pub fn play(sound: &Sound) -> bool; // on a thread of its own; false: off or none
+pub fn enabled() -> bool;
+pub fn set_enabled(on: bool);
+
+// win/user32/src/rawhid.rs: controllers in raw input (12 fills it, 13 calls it)
+pub fn devices() -> Vec<usize>; // their hDevice values
+pub fn info(device: usize, command: u32, data: &mut [u8]) -> Result<u32, u32>; // bytes needed
+pub fn register(page: u16, usage: u16, flags: u32, window: usize) -> bool; // false: not one of its
+pub fn input(raw: usize, command: u32, data: &mut [u8]) -> Option<u32>; // GetRawInputData's part
+```
+
+* **MessageBeep** (user32, piece 20) calls NtUserShell's new `SH_SOUND`
+  with its argument; the kernel posts "SHELLHOOK" with the code
+  `HSHELL_OPOS_SOUND` (0x4F53) and the argument in lParam, and the shell
+  (piece 19) calls `opos_sounds::play`. Piece 1 adds the code and the post.
+* **System sounds** lie in `C:\Windows\Media` as WAV files and are named by
+  `HKCU\AppEvents\Schemes\Apps\.Default\<alias>\.Current`, where winmm's
+  PlaySound (15) looks them up.
+* **avrt** (2) marks a thread through NtSetInformationThread; the mixer
+  alone, started by the kernel, gets 24 without asking.
 
 ### Which part of each API, and why
 
@@ -5731,14 +6381,14 @@ what it got.
 
 | Metric | What |
 | --- | --- |
-| `wake_latency` | from an event to a thread at 24 running, idle and with hogs on every processor (µs) (piece 1) |
-| `hda` | interrupts a second and how late they come (piece 2) |
-| `audio_mix` | time a period for 1, 8 and 32 streams, with and without resampling (piece 7) |
-| `audio_latency` | from a program's write to the converter's position (ms) (piece 7), and per API from the pieces 11 to 14 |
-| `audio_glitches` | periods missed, the host's and OpOS's own apart, over the run (piece 7) |
-| `pad_latency` | a report's arrival to the waiting program (µs) (piece 5) |
-| `xinput_poll` | one XInputGetState (ns), on OpOS and on Windows (piece 8) |
-| `mm_timer` | the intervals of a 1 ms timeSetEvent timer (piece 12) |
+| `wake_latency` | from an event to a thread at 24 running, idle and with hogs on every processor (µs) (piece 2) |
+| `hda` | interrupts a second and how late they come (piece 4) |
+| `audio_mix` | time a period for 1, 8 and 32 streams, with and without resampling (piece 6) |
+| `audio_latency` | from a program's write to the converter's position (ms) (piece 6), and per API from the pieces 14, 15, 16 and 18 |
+| `audio_glitches` | periods missed, the host's and OpOS's own apart, over the run (piece 6) |
+| `pad_latency` | a report's arrival to the waiting program (µs) (piece 9) |
+| `xinput_poll` | one XInputGetState (ns), on OpOS and on Windows (piece 11) |
+| `mm_timer` | the intervals of a 1 ms timeSetEvent timer (piece 15) |
 
 ## Testing
 
