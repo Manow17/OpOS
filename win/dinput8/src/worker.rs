@@ -359,6 +359,10 @@ fn register(window: usize) {
     for (which, usage) in [(Which::Mouse, 2), (Which::Keyboard, 6)] {
         let mut of = levels.iter().filter(|(w, _)| *w == which).map(|(_, level)| *level).peekable();
         let there = of.peek().is_some();
+        if !there && which == Which::Mouse {
+            // Where it goes while nobody has it is no motion.
+            *PLACE.lock() = None;
+        }
         let level = of.fold(0, |all, level| all | level);
         let mut flags = RIDEV_INPUTSINK;
         if level & DISCL_NOWINKEY != 0 {
@@ -404,8 +408,8 @@ fn input(handle: isize) {
     }
 }
 
-/// Where a mouse that tells places, not motion, was last (a tablet, a
-/// virtual machine's mouse).
+/// Where a mouse that tells places, not motion, was last since it was
+/// acquired (a tablet, a virtual machine's mouse).
 static PLACE: Lock<Option<[i32; 2]>> = Lock::new(None);
 
 /// RAWMOUSE as changes of the mouse's objects.
