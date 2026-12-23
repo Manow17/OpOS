@@ -16,6 +16,7 @@ bench = false
 opos-dllrt = { path = "../../win/dllrt" }
 opos-dllmem = { path = "../../win/dllmem" }
 opos-winabi = { path = "../../win/abi" }
+opos-rtl = { path = "../../win/rtl" }
 opos-com = { path = "../../win/com" }
 opos-audio = { path = "../../audio/dsp" }
 opos-audioclient = { path = "../../audio/client" }

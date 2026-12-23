@@ -2,6 +2,9 @@
 //! preferred base (see opos_winabi::dll), and the exports.
 
 const EXPORTS: &[&str] = &[
+    "DllCanUnloadNow",
+    // mmdevapi.dll's way in.
+    "OpOSAudioActivate",
     // OpOS's own, for win/tests/c/audpaced.c; piece 22 removes them.
     "OpOSStreamOpen",
     "OpOSStreamSetEvent",
