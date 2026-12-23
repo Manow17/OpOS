@@ -29,6 +29,10 @@
 //!   a library), tell it it may run long (a thread is added for the queue
 //!   behind it) or let go of the object it was called for.
 //!
+//! When the process shuts down (its DLLs get their process detach) the
+//! threads of the pools are gone, whatever their callbacks were doing: the
+//! calls that wait for callbacks then do nothing, as on Windows.
+//!
 //! One lock guards everything; user callbacks and the loader are never
 //! called with it held. Services of other processes are not involved: a pool
 //! serves its own process only.
@@ -253,6 +257,16 @@ fn now() -> i64 {
 /// relative to now, others absolute.
 fn absolute(due: i64, now: i64) -> i64 {
     if due < 0 { now.saturating_sub(due) } else { due }
+}
+
+/// Whether ExitProcess has ended the other threads and the DLLs get their
+/// process detach.
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlDllShutdownInProgress() -> u8 {
+    /// PEB_LDR_DATA.ShutdownInProgress.
+    const SHUTDOWN_IN_PROGRESS: usize = 0x48;
+    // SAFETY: the PEB, and the loader's data it points at from the start.
+    unsafe { teb::get::<u8>(teb::get::<*mut u8>(teb::peb(), P::LDR), SHUTDOWN_IN_PROGRESS) }
 }
 
 fn processors() -> u32 {
@@ -1059,6 +1073,9 @@ pub unsafe extern "system" fn TpPostWork(work: usize) {
 /// callback, say) until this returns: no callback can be queued meanwhile.
 /// A work object's callbacks submitted meanwhile are waited for.
 fn wait_callbacks(object: usize, cancel: u32) {
+    if RtlDllShutdownInProgress() != 0 {
+        return;
+    }
     let o = object as *mut Object;
     lock();
     // SAFETY: the application's object; the extra reference keeps it while
@@ -1304,6 +1321,9 @@ pub unsafe extern "system" fn TpAllocCleanupGroup(out: *mut usize) -> i32 {
 /// callbacks are not over) get the same but for the cancel callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn TpReleaseCleanupGroupMembers(group: usize, cancel: u32, cleanup_context: usize) {
+    if RtlDllShutdownInProgress() != 0 {
+        return;
+    }
     let g = group as *mut Group;
     lock();
     // SAFETY: the application's group; every member has an extra reference

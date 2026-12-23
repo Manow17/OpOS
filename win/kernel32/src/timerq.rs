@@ -11,6 +11,9 @@
 //!   the call that deletes it or by the last callback when it returns.
 //! * A queue lists its timers and lives until it is deleted and the last of
 //!   them is finished.
+//! * When the process shuts down (its DLLs get their process detach) the
+//!   threads that ran callbacks are gone: deleting then does nothing, and
+//!   succeeds, as on Windows.
 //!
 //! One lock guards everything. The application's callbacks, and the calls
 //! that wait for the pool, are made without it; the pool never calls back
@@ -42,6 +45,7 @@ unsafe extern "system" {
     fn TpWaitForWait(wait: usize, cancel: u32);
     fn TpReleaseWait(wait: usize);
     fn TpDisassociateCallback(instance: usize);
+    fn RtlDllShutdownInProgress() -> u8;
 }
 
 const WT_EXECUTEINWAITTHREAD: u32 = 0x4;
@@ -150,6 +154,12 @@ fn allocate<T>(value: T) -> *mut T {
         }
         p
     }
+}
+
+/// Whether the process shuts down: no callback runs or ends any more.
+fn shutting_down() -> bool {
+    // SAFETY: a plain call.
+    unsafe { RtlDllShutdownInProgress() != 0 }
 }
 
 /// FALSE with the last error `e`.
@@ -497,6 +507,9 @@ pub extern "system" fn DeleteTimerQueueEx(queue: usize, completion: usize) -> i3
     if queue == 0 {
         return refuse(ERROR_INVALID_HANDLE);
     }
+    if shutting_down() {
+        return 1;
+    }
     let Some(event) = completion_event(completion) else { return 0 };
     let q = queue as *mut Queue;
     // SAFETY: the application's queue, which its handle's reference keeps
@@ -643,6 +656,9 @@ pub extern "system" fn ChangeTimerQueueTimer(queue: usize, timer: usize, due: u3
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DeleteTimerQueueTimer(queue: usize, timer: usize, completion: usize) -> i32 {
+    if shutting_down() {
+        return 1;
+    }
     if !check_timer(queue, timer) {
         return 0;
     }
@@ -727,6 +743,9 @@ pub extern "system" fn RegisterWaitForSingleObjectEx(handle: usize, callback: us
 pub extern "system" fn UnregisterWaitEx(wait: usize, completion: usize) -> i32 {
     if wait == 0 {
         return refuse(ERROR_INVALID_HANDLE);
+    }
+    if shutting_down() {
+        return 1;
     }
     let w = wait as *mut Object;
     // SAFETY: the application's wait, used with the lock held.
