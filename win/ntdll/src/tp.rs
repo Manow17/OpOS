@@ -1144,7 +1144,10 @@ fn set_timer(timer: usize, due: *const i64, period_ms: u32) -> bool {
         if due.is_null() || (*o).cancelling > 0 {
             unset_timer(o);
         } else {
-            (*o).due = absolute(due.read_unaligned(), now());
+            // A date that has passed counts as now: the period goes on from
+            // the first callback, not from that date.
+            let t = now();
+            (*o).due = absolute(due.read_unaligned(), t).max(t);
             (*o).period_ms = period_ms;
             (*o).timer_set = true;
             if !(*o).timer_linked {

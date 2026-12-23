@@ -108,6 +108,27 @@ static VOID CALLBACK on_timer(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t
         SetEvent(timer_event);
 }
 
+/* A periodic timer: when it was set, and whether its second callback came
+   too soon. */
+#define BEAT 200
+
+struct beat {
+    ULONGLONG set;
+    volatile LONG n, soon;
+    HANDLE second;
+};
+
+static VOID CALLBACK on_beat(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_TIMER t)
+{
+    struct beat *b = ctx;
+    (void)inst;
+    (void)t;
+    if (InterlockedIncrement(&b->n) == 2) {
+        b->soon = GetTickCount64() - b->set < BEAT * 3 / 4;
+        SetEvent(b->second);
+    }
+}
+
 static FILETIME relative_ms(LONG ms)
 {
     ULARGE_INTEGER u;
@@ -533,6 +554,33 @@ int main(void)
     WaitForThreadpoolTimerCallbacks(t, FALSE);
     printf("timer arguments right: %s\n", yes(timer_args_ok));
     CloseThreadpoolTimer(t);
+    /* A date in the past counts as now, so the first period starts when the
+       timer is set: four timers set a quarter of a period apart. */
+    for (int k = 0; k < 2; k++) {
+        struct beat b[4] = {{0}};
+        PTP_TIMER beats[4];
+        int twice = 0, soon = 0;
+        if (k == 0)
+            due.dwLowDateTime = due.dwHighDateTime = 0;
+        else
+            GetSystemTimeAsFileTime(&due);
+        for (int i = 0; i < 4; i++) {
+            b[i].second = CreateEventA(NULL, FALSE, FALSE, NULL);
+            beats[i] = CreateThreadpoolTimer(on_beat, &b[i], NULL);
+            b[i].set = GetTickCount64();
+            SetThreadpoolTimer(beats[i], &due, BEAT, 0);
+            Sleep(BEAT / 4);
+        }
+        for (int i = 0; i < 4; i++) {
+            twice += WaitForSingleObject(b[i].second, 10000) == WAIT_OBJECT_0;
+            SetThreadpoolTimer(beats[i], NULL, 0, 0);
+            WaitForThreadpoolTimerCallbacks(beats[i], TRUE);
+            CloseThreadpoolTimer(beats[i]);
+            soon += b[i].soon;
+            CloseHandle(b[i].second);
+        }
+        printf("due %s, periodic: %d called twice, %d of them too soon\n", k == 0 ? "0" : "at a date that has passed", twice, soon);
+    }
 
     /* Waits. */
     wait_event = CreateEventA(NULL, FALSE, FALSE, NULL);

@@ -4,7 +4,8 @@
    flags (which timers share the one persistent thread, which of them hold
    each other up), long callbacks at the same time, the order of due times,
    one-shot, periodic and INFINITE timers changed before and after they
-   fired and from their callback, deleting with a callback running (NULL, an
+   fired and from their callback, when the periods of a timer due at once
+   start, deleting with a callback running (NULL, an
    event, INVALID_HANDLE_VALUE) and from the callback, events set only after
    the callback returned, deleting queues with timers waiting, running and
    deleted already, and 200 timers at once. Callbacks and the main thread
@@ -212,6 +213,56 @@ static VOID CALLBACK again(PVOID arg, BOOLEAN timer)
     self_ok = ChangeTimerQueueTimer(queue, self, 1, (DWORD)(ULONG_PTR)arg);
     self_error = GetLastError();
     SetEvent(fired);
+}
+
+/* Periodic timers due at once: when each was set, and whether its second
+   callback came too soon. */
+#define BEAT 200
+
+struct beat {
+    ULONGLONG set;
+    volatile LONG n, soon;
+    HANDLE second;
+};
+
+static VOID CALLBACK beat(PVOID arg, BOOLEAN timer)
+{
+    struct beat *b = arg;
+    (void)timer;
+    if (InterlockedIncrement(&b->n) == 2) {
+        b->soon = GetTickCount64() - b->set < BEAT * 3 / 4;
+        SetEvent(b->second);
+    }
+}
+
+/* The first period starts when the timer is set, whenever that is: four
+   timers set a quarter of a period apart. */
+static void beats(void)
+{
+    puts("due 0, period 200, set at four moments");
+    for (int changed = 0; changed < 2; changed++) {
+        struct beat b[4] = {{0}};
+        HANDLE t[4];
+        int in_time = 0, soon = 0;
+        for (int i = 0; i < 4; i++) {
+            b[i].second = event(FALSE);
+            if (changed)
+                CreateTimerQueueTimer(&t[i], queue, beat, &b[i], 100000, 0, 0);
+            b[i].set = GetTickCount64();
+            if (changed)
+                ChangeTimerQueueTimer(queue, t[i], 0, BEAT);
+            else
+                CreateTimerQueueTimer(&t[i], queue, beat, &b[i], 0, BEAT, 0);
+            Sleep(BEAT / 4);
+        }
+        for (int i = 0; i < 4; i++) {
+            in_time += signaled(b[i].second, LONG_WAIT);
+            end(t[i]);
+            soon += b[i].soon;
+            CloseHandle(b[i].second);
+        }
+        printf("  %s: %d called twice, %d of them too soon\n", changed ? "changed" : "made", in_time, soon);
+    }
 }
 
 static void changes(void)
@@ -891,6 +942,7 @@ int main(void)
     fence();
     errors();
     changes();
+    beats();
     flags_and_threads();
     orders();
     deleting();

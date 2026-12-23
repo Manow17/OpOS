@@ -562,7 +562,7 @@ unsafe fn join_queue(t: *mut Object, q: *mut Queue) -> Result<(), u32> {
 unsafe fn start_timer(t: *mut Object, due: u32, period: u32) {
     let due = timeout_ms(due);
     // SAFETY: the caller's contract. No due time stops the timer; 0 is a
-    // time long past.
+    // time long past, which counts as now.
     unsafe {
         (*t).dormant = due.is_none();
         (*t).started = false;
