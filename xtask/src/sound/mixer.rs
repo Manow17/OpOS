@@ -39,6 +39,9 @@ pub fn scenarios() -> Vec<Scenario> {
         played("idle", &[Do::Run("{mixplay} idle"), Do::Wait(STOPPED)], |r, log| blame(idle(&frames(r)?, log), log)),
         played("latency", &[Do::Run("{mixplay} latency"), Do::Wait(STOPPED)], |_, log| blame(latency(log), log)),
         Scenario::new("bench", Opos::Shell(&[Do::Run("audiodg.exe bench")]), bench),
+        // The kernel's test of its audio devices, with a mixer of its own;
+        // the other kernel tests have no card.
+        Scenario::new("card", Opos::KernelTests(&["audio_on_the_hda_card"]), card),
     ]
 }
 
@@ -47,6 +50,19 @@ fn played(name: &'static str, steps: &'static [Do], check: Check) -> Scenario {
 }
 
 // ---------------------------------------------------------- the checks ----
+
+/// Players and mixers were killed while the card ran. The test's mixer
+/// checks the frames it takes and gives the card silence: only how long the
+/// card ran can be seen here, and the test's sounds alone take six seconds.
+fn card(r: &Recording, log: &Log) -> Checked {
+    if log.lines.iter().any(|l| l.contains("OPOS-WAITS")) {
+        return Err("the kernel's test found no card".into());
+    }
+    if r.frames() < 6 * RATE {
+        return Err(format!("the card ran for {} frames only", r.frames()));
+    }
+    Ok(vec![format!("players and mixers killed on the card, which ran for {} frames", r.frames())])
+}
 
 fn harm(r: &Recording, log: &Log) -> Checked {
     let mut report = blame(sound(&frames(r)?, 3, 4 * RATE), log)?;
