@@ -26,10 +26,10 @@
 //!   DisconnectEx does;
 //! * WSARecvMsg (datagrams only: a stream socket or no message is
 //!   WSAEFAULT) reports a datagram cut short as WSAEMSGSIZE with MSG_TRUNC
-//!   in the message's flags (overlapped: pending, MSG_TRUNC set when the
-//!   datagram was there at once; one that comes later needs the kernel to
-//!   write the flags) and the control buffer's length 0; WSARecvEx
-//!   returns the bytes of a datagram cut short with MSG_PARTIAL.
+//!   in the message's flags (overlapped: pending, then WSAEMSGSIZE) and the
+//!   control buffer's length 0, both written by the kernel when the
+//!   datagram comes, however late; WSARecvEx returns the bytes of a
+//!   datagram cut short with MSG_PARTIAL.
 //!
 //! The functions ws2_32's WSAIoctl hands out are exports without names
 //! (see build.rs); AcceptEx, GetAcceptExSockaddrs and TransmitFile are
@@ -67,10 +67,11 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn WSASetLastError(e: i32);
     fn WSAGetLastError() -> i32;
-    fn getsockopt(s: usize, level: i32, name: i32, val: *mut u8, len: *mut i32) -> i32;
     fn WSARecv(s: usize, bufs: *const WsaBuf, count: u32, received: *mut u32, flags: *mut u32, ov: *mut Overlapped, routine: usize) -> i32;
-    fn WSARecvFrom(s: usize, bufs: *const WsaBuf, count: u32, received: *mut u32, flags: *mut u32, from: *mut u8, from_len: *mut i32, ov: *mut Overlapped, routine: usize) -> i32;
     fn WSASendMsg(s: usize, msg: *const WsaMsg, flags: u32, sent: *mut u32, ov: *mut Overlapped, routine: usize) -> i32;
+    /// ws2_32's WSARecvMsg, an export without a name (its build.rs).
+    #[link_ordinal(503)]
+    fn ws2_recv_msg(s: usize, msg: *mut WsaMsg, received: *mut u32, ov: *mut Overlapped, routine: usize) -> i32;
 }
 
 /// OVERLAPPED on x64.
@@ -590,57 +591,16 @@ pub unsafe extern "system" fn ExtTransmitFile(s: usize, file: usize, len: u32, p
 
 // ------------------------------------------- WSARecvMsg and WSARecvEx ----
 
-const SOL_SOCKET: i32 = 0xFFFF;
-const SO_TYPE: i32 = 0x1008;
-const MSG_TRUNC: u32 = 0x100;
 const MSG_PARTIAL: u32 = 0x8000;
 
-/// The socket's type (SOCK_STREAM or SOCK_DGRAM), or its error.
-fn kind(s: usize) -> Result<i32, i32> {
-    let mut v = 0i32;
-    let mut len = 4;
-    // SAFETY: our value.
-    if unsafe { getsockopt(s, SOL_SOCKET, SO_TYPE, (&mut v as *mut i32).cast(), &mut len) } != 0 {
-        // SAFETY: a plain call.
-        return Err(unsafe { WSAGetLastError() });
-    }
-    Ok(v)
-}
-
+/// WSARecvMsg, as WSAIoctl gives it (ws2_32 does the work).
+///
 /// # Safety
-/// `msg` is NULL or the caller's WSAMSG; `received` NULL or writable;
-/// `ov` NULL or the caller's OVERLAPPED.
+/// As ws2_32's WSARecvMsg.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WSARecvMsg(s: usize, msg: *mut WsaMsg, received: *mut u32, ov: *mut Overlapped, routine: usize) -> i32 {
-    let fail = |e: i32| {
-        // SAFETY: a plain call.
-        unsafe { WSASetLastError(e) };
-        SOCKET_ERROR
-    };
-    if msg.is_null() {
-        return fail(wsa::WSAEFAULT);
-    }
-    match kind(s) {
-        Ok(abi::SOCK_DGRAM) => {}
-        Ok(_) => return fail(wsa::WSAEFAULT),
-        Err(e) => return fail(e),
-    }
-    // SAFETY: the caller's WSAMSG.
-    unsafe {
-        let m = &mut *msg;
-        // No control data (OpOS has none to give).
-        m.control.len = 0;
-        let (name, name_len) = if m.name.is_null() { (core::ptr::null_mut(), core::ptr::null_mut()) } else { (m.name, &mut m.name_len as *mut i32) };
-        let r = WSARecvFrom(s, m.buffers, m.count, received, &mut m.flags, name, name_len, ov, routine);
-        let e = if r != 0 { WSAGetLastError() } else { 0 };
-        // Overlapped, a datagram cut short is reported pending (measured);
-        // one that was there at once has its status already.
-        let cut = e == wsa::WSAEMSGSIZE || (e == wsa::WSA_IO_PENDING && !ov.is_null() && core::ptr::read_volatile(&(*ov).internal) as u32 as i32 == st::BUFFER_OVERFLOW);
-        if cut {
-            m.flags = MSG_TRUNC;
-        }
-        r
-    }
+    // SAFETY: passed on.
+    unsafe { ws2_recv_msg(s, msg, received, ov, routine) }
 }
 
 /// # Safety

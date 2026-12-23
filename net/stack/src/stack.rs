@@ -99,7 +99,8 @@ pub struct Timing {
     /// ICMP errors: a bucket of this many, refilled one per interval.
     pub icmp_burst: u32,
     pub icmp_interval_us: u64,
-    /// Bytes a UDP socket queues before it drops datagrams.
+    /// A new UDP socket's receive buffer ([`Stack::udp_set_rcvbuf`]), and
+    /// the bytes an echo socket keeps.
     pub udp_rcvbuf: usize,
     /// Sockets of all kinds.
     pub max_sockets: usize,
@@ -661,12 +662,70 @@ struct UdpSock {
     remote: Option<SockAddr>,
     broadcast: bool,
     queue: VecDeque<Datagram>,
+    /// The bytes in `queue`, and how many datagrams there have none.
     queued: usize,
+    empty: usize,
+    /// SO_RCVBUF, and the receives that wait for a datagram.
+    rcvbuf: usize,
+    waiting: usize,
     /// Errors ICMP messages left, each reported once (before any
     /// datagram), as Windows reports one for each message.
     errors: VecDeque<Error>,
     dropped: u64,
     share: Share,
+}
+
+impl UdpSock {
+    /// The memory the queue takes: each datagram's bytes and its record.
+    fn memory(&self) -> usize {
+        self.queued + self.queue.len() * DATAGRAM_COST
+    }
+
+    /// Whether a datagram of `len` bytes is taken. Windows's rule
+    /// (measured by `win/tests/c/sockudp.c`): whole, however large, while
+    /// what the socket holds is less than SO_RCVBUF or nothing; what goes
+    /// to the receives that wait is not held. An empty datagram counts as
+    /// its record, so they cannot queue without end, and all of it stays
+    /// within [`udp_memory`].
+    fn takes(&self, len: usize) -> bool {
+        if self.queue.is_empty() {
+            return true;
+        }
+        if self.memory() + DATAGRAM_COST + len > udp_memory(self.rcvbuf) {
+            return false;
+        }
+        let held = self.queued + self.empty * DATAGRAM_COST;
+        if held < self.rcvbuf || self.queue.len() <= self.waiting {
+            return true;
+        }
+        let spoken_for: usize = self.queue.iter().take(self.waiting).map(|d| if d.data.is_empty() { DATAGRAM_COST } else { d.data.len() }).sum();
+        held - spoken_for < self.rcvbuf
+    }
+
+    fn push(&mut self, d: Datagram) {
+        self.queued += d.data.len();
+        self.empty += usize::from(d.data.is_empty());
+        self.queue.push_back(d);
+    }
+
+    fn pop(&mut self) -> Option<Datagram> {
+        let d = self.queue.pop_front()?;
+        self.queued -= d.data.len();
+        self.empty -= usize::from(d.data.is_empty());
+        Some(d)
+    }
+}
+
+/// The largest receive buffer a UDP socket gets, whatever is asked for.
+pub const UDP_RCVBUF_MAX: usize = 4 << 20;
+
+/// The most memory the datagrams of a UDP socket with this receive buffer
+/// take: the buffer, and room for one more datagram of the largest size
+/// (65,507 bytes; the last one taken may start just below the limit) and
+/// for the records.
+pub const fn udp_memory(rcvbuf: usize) -> usize {
+    const ROOM: usize = 68 << 10;
+    ROOM + if rcvbuf < UDP_RCVBUF_MAX { rcvbuf } else { UDP_RCVBUF_MAX }
 }
 
 /// Most ICMP errors a UDP socket keeps for its next receives.
@@ -1854,20 +1913,13 @@ impl Stack {
             }
         }
         let Some((k, _)) = best else { return false };
-        let rcvbuf = self.timing.udp_rcvbuf;
         if let Some(Sock::Udp(sock)) = &mut self.sockets[k].sock {
-            // Each datagram kept is charged what keeping it costs besides
-            // its bytes, so empty ones cannot queue without end; the one
-            // arriving only its bytes, so that the largest (65,507 bytes)
-            // still fits an empty 64 KiB buffer, as on Windows.
-            let charged = sock.queued + sock.queue.len() * DATAGRAM_COST;
-            if charged + data.len() > rcvbuf {
+            if !sock.takes(data.len()) {
                 sock.dropped += 1;
                 self.stats.drops[Drop::UdpBufferFull as usize] += 1;
                 return true;
             }
-            sock.queued += data.len();
-            sock.queue.push_back(Datagram { from: src, port: sport, to: dst, iface: index, data: data.to_vec() });
+            sock.push(Datagram { from: src, port: sport, to: dst, iface: index, data: data.to_vec() });
             let id = self.id_of(k);
             self.mark_ready(id);
             if src.is_v6() {
@@ -2248,7 +2300,8 @@ impl Stack {
 
     /// A UDP socket of `family`.
     pub fn udp_open_in(&mut self, family: Family) -> Result<SocketId, Error> {
-        self.new_socket(Sock::Udp(UdpSock { family, local: None, remote: None, broadcast: false, queue: VecDeque::new(), queued: 0, errors: VecDeque::new(), dropped: 0, share: Share::default() }))
+        let rcvbuf = self.timing.udp_rcvbuf;
+        self.new_socket(Sock::Udp(UdpSock { family, local: None, remote: None, broadcast: false, queue: VecDeque::new(), queued: 0, empty: 0, rcvbuf, waiting: 0, errors: VecDeque::new(), dropped: 0, share: Share::default() }))
     }
 
     /// IPV6_V6ONLY of an IPv6 socket that is not bound yet (UDP or TCP).
@@ -2420,6 +2473,27 @@ impl Stack {
         Ok(self.udp(id)?.queued)
     }
 
+    /// SO_RCVBUF of a UDP socket, bound or not: at most [`UDP_RCVBUF_MAX`].
+    /// A smaller one drops nothing that is queued (as on Windows).
+    pub fn udp_set_rcvbuf(&mut self, id: SocketId, bytes: usize) -> Result<(), Error> {
+        self.udp(id)?.rcvbuf = bytes.min(UDP_RCVBUF_MAX);
+        Ok(())
+    }
+
+    /// How many receives wait for a datagram: the next ones are theirs and
+    /// do not count against the receive buffer.
+    pub fn udp_set_waiting(&mut self, id: SocketId, receives: usize) -> Result<(), Error> {
+        self.udp(id)?.waiting = receives;
+        Ok(())
+    }
+
+    /// The memory the queued datagrams take: at most [`udp_memory`] of the
+    /// receive buffer, more only while what was queued before the buffer
+    /// was made smaller is left.
+    pub fn udp_held(&mut self, id: SocketId) -> Result<usize, Error> {
+        Ok(self.udp(id)?.memory())
+    }
+
     pub fn udp_set_broadcast(&mut self, id: SocketId, on: bool) -> Result<(), Error> {
         self.udp(id)?.broadcast = on;
         Ok(())
@@ -2496,9 +2570,7 @@ impl Stack {
         if let Some(e) = u.errors.pop_front() {
             return Err(e);
         }
-        let d = u.queue.pop_front().ok_or(Error::WouldBlock)?;
-        u.queued -= d.data.len();
-        Ok(d)
+        u.pop().ok_or(Error::WouldBlock)
     }
 
     pub fn udp_readable(&mut self, id: SocketId) -> bool {

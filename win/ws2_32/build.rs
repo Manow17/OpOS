@@ -5,8 +5,9 @@
 //!
 //! Every function the DLL exports must be listed: one left out would get
 //! a number of the linker's choosing, which could be one of Windows's.
-//! What is not Windows's (the entry point, the compiler's marker) is
-//! numbered after Windows's last (WEP, 500).
+//! What is not Windows's (the entry point, the compiler's marker, and
+//! WSARecvMsg, which only mswsock calls and which has no name: Windows's
+//! ws2_32 exports none) is numbered after Windows's last (WEP, 500).
 
 /// Name and Windows's ordinal.
 const EXPORTS: &[(&str, u32)] = &[
@@ -85,6 +86,9 @@ const EXPORTS: &[(&str, u32)] = &[
     ("_fltused", 502),
 ];
 
+/// WSARecvMsg's ordinal (mswsock imports it by this number).
+const RECV_MSG: u32 = 503;
+
 fn main() {
     for arg in ["/NODEFAULTLIB", "/DYNAMICBASE", "/HIGHENTROPYVA", "/SUBSYSTEM:CONSOLE", "/ENTRY:DllMain", "/BASE:0x7FFAE0000000"] {
         println!("cargo:rustc-cdylib-link-arg={arg}");
@@ -92,4 +96,5 @@ fn main() {
     for (name, ordinal) in EXPORTS {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name},@{ordinal}");
     }
+    println!("cargo:rustc-cdylib-link-arg=/EXPORT:WSARecvMsg,@{RECV_MSG},NONAME");
 }

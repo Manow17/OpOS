@@ -229,6 +229,7 @@ const TESTS: Tests = &[
 const NET_TESTS: Tests = &[
     ("net_stack_interfaces", netstack::net_stack_interfaces),
     ("net_loopback", netstack::net_loopback),
+    ("net_udp_buffer_charge", netstack::net_udp_buffer_charge),
     ("net_dhcp_lease", netstack::net_dhcp_lease),
     ("net_arp_both_ways", netstack::net_arp_both_ways),
     ("net_ping_both_ways", netstack::net_ping_both_ways),

@@ -35,7 +35,8 @@
 //!   STATUS_CONNECTION_ABORTED, other requests are cancelled.
 //! * Socket buffers (SO_RCVBUF and SO_SNDBUF, 64 KiB each by default, as
 //!   Windows) are charged to the process that made the socket, and all
-//!   sockets together to at most an eighth of memory.
+//!   sockets together to at most an eighth of memory. A UDP socket is
+//!   charged what the stack lets its queue take (`udp_memory`).
 //!
 //! * Piece 6 adds what Winsock's asynchronous calls need ([`events`]:
 //!   WSAEventSelect's network events; [`mswsock`]: AcceptEx, ConnectEx and
@@ -58,7 +59,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use opos_net::stack::{Error, Share, SocketId, Stack};
+use opos_net::stack::{Error, Share, SocketId, Stack, udp_memory};
 use opos_net::tcp::State as Tcp;
 use opos_net::stack::Family;
 use opos_net::{IpAddr, Ipv4, Ipv6, SockAddr};
@@ -174,6 +175,8 @@ struct PendRecv {
     /// Where the sender's address and its length go (UDP), or 0.
     addr: u64,
     addr_len: u64,
+    /// WSARecvMsg's WSAMSG, or 0.
+    message: u64,
     /// The caller's buffers (address, length) when there are several.
     vector: Option<Vec<(u64, usize)>>,
     /// AcceptEx's first receive: where the addresses go after the data.
@@ -187,6 +190,9 @@ pub struct RecvArgs {
     /// Where a pending UDP receive's sender and its length go, or 0.
     pub addr: u64,
     pub addr_len: u64,
+    /// WSARecvMsg's WSAMSG, whose control length and flags are written with
+    /// the datagram, or 0.
+    pub message: u64,
     pub vector: Option<Vec<(u64, usize)>>,
     /// An overlapped call: it waits even on a non-blocking socket.
     pub overlapped: bool,
@@ -240,6 +246,8 @@ struct Inner {
     was_connected: bool,
     connect: Option<Arc<Irp>>,
     recvs: VecDeque<PendRecv>,
+    /// UDP: how many of them the stack knows of ([`Endpoint::tell_waiting`]).
+    waiting: usize,
     sends: VecDeque<PendSend>,
     /// A shutdown of sending waits for the sends held.
     fin_pending: bool,
@@ -586,10 +594,22 @@ fn defer(ep: &Endpoint) {
 
 // ---------------------------------------------------------- charging ----
 
-/// Pages a socket's buffers count for.
-fn buffer_pages(o: &Opts) -> u64 {
+/// Pages a socket's buffers count for; `held` is what a UDP socket's
+/// datagrams take now (more than its buffer after that was made smaller).
+fn buffer_pages(proto: Proto, o: &Opts, held: usize) -> u64 {
     let size = |v: i32| if v > 0 { (v as usize).min(MAX_BUFFER) } else { 0 };
-    (size(o.rcvbuf) + size(o.sndbuf)).div_ceil(4096) as u64
+    let receive = match proto {
+        Proto::Tcp => size(o.rcvbuf),
+        Proto::Udp => udp_memory(udp_buffer(o.rcvbuf)).max(held),
+    };
+    (receive + size(o.sndbuf)).div_ceil(4096) as u64
+}
+
+/// The stack's buffer for a UDP socket's SO_RCVBUF: the size as set, 0 too
+/// (one datagram at a time); a negative one is a very large one (measured),
+/// which the stack bounds.
+fn udp_buffer(v: i32) -> usize {
+    v as u32 as usize
 }
 
 fn charge(owner: &Weak<AddressSpace>, pages: u64) -> Result<(), NtStatus> {
@@ -613,7 +633,7 @@ fn uncharge(owner: &Weak<AddressSpace>, pages: u64) {
     }
 }
 
-/// The stack's buffer for a size set with SO_RCVBUF or SO_SNDBUF: larger
+/// The stack's buffer for a TCP socket's SO_RCVBUF or SO_SNDBUF: larger
 /// sizes grow it; smaller ones are kept as set but leave the default (the
 /// window Windows advertises does not shrink with them either).
 fn stack_buffer(v: i32) -> usize {
@@ -655,7 +675,7 @@ pub const SYSTEM_PID: u32 = 4;
 impl Endpoint {
     #[allow(clippy::too_many_arguments)]
     fn make(proto: Proto, family: i32, sock: SocketId, opts: Opts, phase: Phase, synchronous: bool, (owner, pid): (Weak<AddressSpace>, u32)) -> Result<Arc<Endpoint>, NtStatus> {
-        let pages = buffer_pages(&opts);
+        let pages = buffer_pages(proto, &opts, 0);
         if let Err(e) = charge(&owner, pages) {
             let _ = with(|s, d, now| match proto {
                 Proto::Tcp => {
@@ -681,6 +701,7 @@ impl Endpoint {
                 was_connected: connected,
                 connect: None,
                 recvs: VecDeque::new(),
+                waiting: 0,
                 sends: VecDeque::new(),
                 fin_pending: false,
                 accepts: VecDeque::new(),
@@ -726,6 +747,35 @@ impl Endpoint {
             self.sync(&i);
         }
         i
+    }
+
+    /// Tells the stack how many receives wait on a UDP socket: their
+    /// datagrams do not count against SO_RCVBUF (measured: with 0, each
+    /// waiting receive still gets one of a burst).
+    fn tell_waiting(&self, i: &mut Inner) {
+        let n = i.recvs.len();
+        if let (Proto::Udp, Some(id)) = (self.proto, i.sock.filter(|_| i.waiting != n)) {
+            i.waiting = n;
+            let _ = with(|s, _, _| s.udp_set_waiting(id, n));
+        }
+    }
+
+    /// Gives back what is charged beyond the buffers' sizes. A UDP socket
+    /// keeps the datagrams it holds when SO_RCVBUF is made smaller
+    /// (measured), and their charge until they are received.
+    fn trim_charge(&self, i: &mut Inner) {
+        if i.pages <= buffer_pages(self.proto, &i.opts, 0) {
+            return;
+        }
+        let held = match (self.proto, i.sock) {
+            (Proto::Udp, Some(id)) => with(|s, _, _| s.udp_held(id).unwrap_or(0)).unwrap_or(0),
+            _ => 0,
+        };
+        let pages = buffer_pages(self.proto, &i.opts, held);
+        if pages < i.pages {
+            uncharge(&self.owner, i.pages - pages);
+            i.pages = pages;
+        }
     }
 
     /// The socket in the stack (there is always one while the endpoint
@@ -996,7 +1046,8 @@ impl Endpoint {
         let nonblocking = i.opts.nonblocking && !a.overlapped;
         let pend = |i: &mut Inner, got: Vec<u8>, a: RecvArgs| {
             irp.set_owner(self.owner_dyn());
-            i.recvs.push_back(PendRecv { irp: irp.clone(), flags, got, addr: a.addr, addr_len: a.addr_len, vector: a.vector, accept: None });
+            i.recvs.push_back(PendRecv { irp: irp.clone(), flags, got, addr: a.addr, addr_len: a.addr_len, message: a.message, vector: a.vector, accept: None });
+            self.tell_waiting(i);
             Ok(Outcome::Pending)
         };
         match self.proto {
@@ -1095,9 +1146,10 @@ impl Endpoint {
     }
 
     /// The next datagram (or the ICMP error left for it), if any.
-    fn udp_take(&self, i: &Inner, flags: u32, len: usize) -> Result<Option<Outcome>, NtStatus> {
+    fn udp_take(&self, i: &mut Inner, flags: u32, len: usize) -> Result<Option<Outcome>, NtStatus> {
         let id = Self::sock(i)?;
         let r = with(|s, _, _| if flags & abi::MSG_PEEK != 0 { s.udp_peek(id) } else { s.udp_recv(id) })?;
+        self.trim_charge(i);
         match r {
             Ok(dg) => {
                 let from = self.wire(SockAddr { addr: dg.from, port: dg.port })?;
@@ -1358,7 +1410,8 @@ impl Endpoint {
             abi::OPT_READABLE => {
                 let id = Self::sock(&i)?;
                 let n = match (self.proto, i.phase) {
-                    (Proto::Udp, _) => with(|s, _, _| s.udp_queued(id).unwrap_or(0))?,
+                    // Measured: at most SO_RCVBUF, though more may be held.
+                    (Proto::Udp, _) => with(|s, _, _| s.udp_queued(id).unwrap_or(0))?.min(udp_buffer(o.rcvbuf)),
                     (Proto::Tcp, Phase::Connected) => with(|s, _, _| s.tcp_info(id).map(|t| t.unread).unwrap_or(0))?,
                     _ => 0,
                 };
@@ -1388,17 +1441,19 @@ impl Endpoint {
                 } else {
                     o.sndbuf = value;
                 }
-                let pages = buffer_pages(&o);
+                // More is charged before the stack may use it, less given
+                // back once it no longer does.
+                let pages = buffer_pages(proto, &o, 0);
                 if pages > i.pages {
                     charge(&self.owner, pages - i.pages)?;
-                } else {
-                    uncharge(&self.owner, i.pages - pages);
+                    i.pages = pages;
                 }
-                i.pages = pages;
                 i.opts = o;
-                if proto == Proto::Tcp {
-                    let _ = with(|s, _, _| s.tcp_set_buffers(id, stack_buffer(o.rcvbuf), stack_buffer(o.sndbuf)));
-                }
+                let _ = with(|s, _, _| match proto {
+                    Proto::Tcp => s.tcp_set_buffers(id, stack_buffer(o.rcvbuf), stack_buffer(o.sndbuf)),
+                    Proto::Udp => s.udp_set_rcvbuf(id, udp_buffer(o.rcvbuf)),
+                });
+                self.trim_charge(&mut i);
             }
             abi::OPT_RCVTIMEO => i.opts.rcvtimeo = value,
             abi::OPT_SNDTIMEO => i.opts.sndtimeo = value,
@@ -1495,6 +1550,7 @@ impl Endpoint {
             mswsock::progress_disconnect(self, &mut i);
         }
         self.progress_recvs(&mut i);
+        self.tell_waiting(&mut i);
         events::observe(self, &mut i);
         self.sync(&i);
         let polls: Vec<Weak<PollWait>> = i.polls.clone();
@@ -1693,6 +1749,7 @@ impl Endpoint {
                             let mut r = i.recvs.pop_front().unwrap_or_else(|| unreachable!());
                             if let (Some(from), Some(p)) = (from, r.irp.process()) {
                                 write_address(&p, r.addr, r.addr_len, from.bytes());
+                                write_message(&p, r.message, status);
                             }
                             r.got = data;
                             deliver(r, status);
@@ -1777,6 +1834,16 @@ fn write_address(p: &Arc<Process>, addr: u64, addr_len: u64, from: &[u8]) {
     }
 }
 
+/// Writes what a pending WSARecvMsg's datagram came to into its WSAMSG:
+/// the control data's length and the flags. An error (an ICMP message's)
+/// leaves them as they were.
+fn write_message(p: &Arc<Process>, message: u64, status: NtStatus) {
+    if let (true, Some(flags)) = (message != 0, abi::message_flags(status)) {
+        let _ = p.aspace.write_bytes(message + abi::WSAMSG_CONTROL_LEN as u64, &0u32.to_le_bytes());
+        let _ = p.aspace.write_bytes(message + abi::WSAMSG_FLAGS as u64, &flags.to_le_bytes());
+    }
+}
+
 /// What a take from a connection found.
 enum Taken {
     Data(Vec<u8>),
@@ -1795,6 +1862,7 @@ impl Owner for Endpoint {
             // Measured: cancelling one receive cancels every receive that
             // waits on the socket.
             let rest: Vec<PendRecv> = i.recvs.drain(..).collect();
+            self.tell_waiting(&mut i);
             drop(i);
             for r in rest {
                 r.irp.complete(st::CANCELLED, &[], 0);

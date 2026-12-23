@@ -65,19 +65,25 @@ fn request(p: &Arc<Process>, ep: &Endpoint, event: u64, apc: u64, apc_context: u
     Irp::new(p, &ep.io, c, buf, len)
 }
 
+/// Where a receive's results go besides the request's own buffer (0:
+/// nowhere).
+#[derive(Clone, Copy, Default)]
+struct Places<'a> {
+    /// The sender's address and its length.
+    addr: u64,
+    addr_len: u64,
+    /// A WSAMSG (WSARecvMsg).
+    message: u64,
+    /// The buffers, when there are several.
+    vector: Option<&'a [(u64, usize)]>,
+}
+
 /// Ends a socket call whose request came to `outcome`.
-fn finish(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>, addr: (u64, u64)) -> SysResult {
-    finish_into(p, ep, irp, outcome, addr, None)
+fn finish(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>) -> SysResult {
+    finish_with(p, ep, irp, outcome, Places::default(), false)
 }
 
-/// [`finish`], with a receive's data going to `vector`'s buffers when it
-/// has several.
-fn finish_into(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>, addr: (u64, u64), vector: Option<&[(u64, usize)]>) -> SysResult {
-    finish_with(p, ep, irp, outcome, addr, vector, false)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_with(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>, addr: (u64, u64), vector: Option<&[(u64, usize)]>, no_wait: bool) -> SysResult {
+fn finish_with(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<Outcome, NtStatus>, to: Places, no_wait: bool) -> SysResult {
     let r = match outcome {
         Err(e) => {
             irp.discard();
@@ -86,7 +92,7 @@ fn finish_with(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<
         Ok(Outcome::Done(status, info)) => result(irp.complete_here(status, info)),
         Ok(Outcome::Data { status, data, from }) => {
             if !data.is_empty() {
-                let copied = match vector {
+                let copied = match to.vector {
                     None => uaccess::copy_to_user(irp.buffer, &data),
                     Some(v) => {
                         let mut at = 0;
@@ -108,12 +114,16 @@ fn finish_with(p: &Arc<Process>, ep: &Endpoint, irp: &Arc<Irp>, outcome: Result<
                 }
             }
             if let Some(from) = from {
-                if addr.0 != 0 {
-                    let _ = uaccess::copy_to_user(addr.0, from.bytes());
+                if to.addr != 0 {
+                    let _ = uaccess::copy_to_user(to.addr, from.bytes());
                 }
-                if addr.1 != 0 {
-                    let _ = uaccess::write::<i32>(addr.1, from.bytes().len() as i32);
+                if to.addr_len != 0 {
+                    let _ = uaccess::write::<i32>(to.addr_len, from.bytes().len() as i32);
                 }
+            }
+            if let (true, Some(flags)) = (to.message != 0, abi::message_flags(status)) {
+                let _ = uaccess::write::<u32>(to.message + abi::WSAMSG_CONTROL_LEN as u64, 0);
+                let _ = uaccess::write::<u32>(to.message + abi::WSAMSG_FLAGS as u64, flags);
             }
             result(irp.complete_here(status, data.len() as u64))
         }
@@ -219,9 +229,10 @@ fn user_data(buf: u64, len: u64) -> Result<Vec<u8>, NtStatus> {
     Ok(data)
 }
 
-/// A receive into the caller's `buf` (or buffers).
+/// A receive into the caller's `buf` (or buffers); `message` is its WSAMSG
+/// or 0.
 #[allow(clippy::too_many_arguments)]
-fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context: u64, iosb: u64, t: abi::Transfer) -> SysResult {
+fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context: u64, iosb: u64, t: abi::Transfer, message: u64) -> SysResult {
     let vector = if t.flags & abi::XFER_VECTOR != 0 { Some(buffers(t.buffer, t.length)?) } else { None };
     let len = match &vector {
         Some(v) => v.iter().map(|b| b.1).sum(),
@@ -236,6 +247,12 @@ fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context:
             return Err(abi::status::BUFFER_TOO_SMALL);
         }
         probe_write(t.addr, need)?;
+    }
+    if message != 0 {
+        if ep.proto != afd::Proto::Udp {
+            return Err(INVALID_PARAMETER);
+        }
+        probe_write(message, abi::WSAMSG)?;
     }
     let writable = match &vector {
         Some(v) => v.iter().all(|&(b, l)| probe_write(b, l).is_ok()),
@@ -253,9 +270,9 @@ fn recv(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context:
     let buffer = if vector.is_some() { 0 } else { t.buffer };
     let irp = request(p, ep, event, apc, apc_context, iosb, buffer, len)?;
     let flags = t.flags & !(abi::XFER_VECTOR | abi::XFER_OVERLAPPED);
-    let args = afd::RecvArgs { flags, len, addr: t.addr, addr_len: t.addr_len_ptr, vector: vector.clone(), overlapped: t.flags & abi::XFER_OVERLAPPED != 0 };
+    let args = afd::RecvArgs { flags, len, addr: t.addr, addr_len: t.addr_len_ptr, message, vector: vector.clone(), overlapped: t.flags & abi::XFER_OVERLAPPED != 0 };
     let o = ep.recv(&irp, args);
-    finish_into(p, ep, &irp, o, (t.addr, t.addr_len_ptr), vector.as_deref())
+    finish_with(p, ep, &irp, o, Places { addr: t.addr, addr_len: t.addr_len_ptr, message, vector: vector.as_deref() }, false)
 }
 
 /// A send of the caller's `buf`.
@@ -282,7 +299,7 @@ fn send(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc_context:
     let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
     let flags = t.flags & !(abi::XFER_VECTOR | abi::XFER_OVERLAPPED);
     let o = ep.send(&irp, flags, data, to.as_deref(), t.flags & abi::XFER_OVERLAPPED != 0);
-    finish(p, ep, &irp, o, (0, 0))
+    finish(p, ep, &irp, o)
 }
 
 /// NtReadFile on a socket: a receive without flags (only overlapped: a
@@ -294,7 +311,7 @@ pub fn read_file(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
     if offset == 0 && !ep.io.is_synchronous() {
         return Err(INVALID_PARAMETER);
     }
-    recv(p, ep, event, apc, apc_context, iosb, abi::Transfer { buffer: buf, length: len as u64, ..Default::default() })
+    recv(p, ep, event, apc, apc_context, iosb, abi::Transfer { buffer: buf, length: len as u64, ..Default::default() }, 0)
 }
 
 /// NtWriteFile on a socket: a send without flags.
@@ -310,7 +327,7 @@ pub fn write_file(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, ap
 /// A request that completes in the call with `reply` (written to `out`).
 fn reply(p: &Arc<Process>, ep: &Endpoint, iosb: u64, event: u64, apc: u64, apc_context: u64, out: u64, data: &[u8]) -> SysResult {
     let irp = request(p, ep, event, apc, apc_context, iosb, out, data.len())?;
-    finish(p, ep, &irp, Ok(Outcome::Data { status: SUCCESS, data: data.to_vec(), from: None }), (0, 0))
+    finish(p, ep, &irp, Ok(Outcome::Data { status: SUCCESS, data: data.to_vec(), from: None }))
 }
 
 /// NtDeviceIoControlFile on a socket.
@@ -329,7 +346,7 @@ fn need(len: usize, want: usize) -> Result<(), NtStatus> {
 fn done(p: &Arc<Process>, ep: &Endpoint, iosb: u64, event: u64, apc: u64, apc_context: u64, r: Result<(), NtStatus>) -> SysResult {
     r?;
     let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
-    finish(p, ep, &irp, Ok(Outcome::Done(SUCCESS, 0)), (0, 0))
+    finish(p, ep, &irp, Ok(Outcome::Done(SUCCESS, 0)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,7 +363,7 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             let a = user_address(inp, in_len)?;
             let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
             let o = ep.connect(&irp, &a);
-            finish(p, ep, &irp, o, (0, 0))
+            finish(p, ep, &irp, o)
         }
         abi::LISTEN => {
             need(in_len, 4)?;
@@ -358,9 +375,14 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             probe_write(out, core::mem::size_of::<abi::AcceptReply>())?;
             let irp = request(p, ep, event, apc, apc_context, iosb, out, core::mem::size_of::<abi::AcceptReply>())?;
             let o = ep.accept(&irp, Some(p));
-            finish(p, ep, &irp, o, (0, 0))
+            finish(p, ep, &irp, o)
         }
-        abi::RECV => recv(p, ep, event, apc, apc_context, iosb, transfer(inp, in_len)?),
+        abi::RECV => {
+            if out != 0 {
+                need(out_len, abi::WSAMSG)?;
+            }
+            recv(p, ep, event, apc, apc_context, iosb, transfer(inp, in_len)?, out)
+        }
         abi::SEND => send(p, ep, event, apc, apc_context, iosb, transfer(inp, in_len)?),
         abi::SHUTDOWN => {
             need(in_len, 4)?;
@@ -479,7 +501,7 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             };
             let irp = request(p, ep, event, apc, apc_context, iosb, buf, recv_len)?;
             let o = ep.accept_into(&irp, &target, buf, recv_len, local_len, remote_len);
-            finish(p, ep, &irp, o, (0, 0))
+            finish(p, ep, &irp, o)
         }
         abi::CONNECT_EX => {
             need(in_len, 16 + abi::SOCKADDR_IN)?;
@@ -488,14 +510,14 @@ fn control_inner(p: &Arc<Process>, ep: &Arc<Endpoint>, event: u64, apc: u64, apc
             let data = user_data(data_at, data_len)?;
             let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
             let o = ep.connect_ex(&irp, &a, data);
-            finish(p, ep, &irp, o, (0, 0))
+            finish(p, ep, &irp, o)
         }
         abi::DISCONNECT => {
             need(in_len, 16)?;
             let (flags, info) = (read::<u32>(inp)?, read::<u64>(inp + 8)?);
             let irp = request(p, ep, event, apc, apc_context, iosb, 0, 0)?;
             let o = ep.disconnect(&irp, flags, info);
-            finish(p, ep, &irp, o, (0, 0))
+            finish(p, ep, &irp, o)
         }
         abi::KEEPALIVE_VALS => {
             need(in_len, 12)?;
@@ -558,6 +580,6 @@ fn poll(p: &Arc<Process>, ep: &Endpoint, event: u64, apc: u64, apc_context: u64,
             }
             result(irp.complete_here(SUCCESS, u64::from(n)))
         }
-        o => finish_with(p, ep, &irp, o, (0, 0), None, true),
+        o => finish_with(p, ep, &irp, o, Places::default(), true),
     }
 }

@@ -252,7 +252,7 @@ impl Endpoint {
         }
         // The first receive: the request now waits on this socket.
         into.irp.set_owner(self.owner_dyn());
-        i.recvs.push_back(PendRecv { irp: into.irp.clone(), flags: 0, got: Vec::new(), addr: 0, addr_len: 0, vector: None, accept: Some(addrs) });
+        i.recvs.push_back(PendRecv { irp: into.irp.clone(), flags: 0, got: Vec::new(), addr: 0, addr_len: 0, message: 0, vector: None, accept: Some(addrs) });
         self.sync(&i);
         drop(i);
         self.progress();

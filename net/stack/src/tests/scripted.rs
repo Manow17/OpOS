@@ -493,8 +493,8 @@ fn receive_buffers_are_bounded() {
     for _ in 0..100 {
         s.receive(1, &mut w, IF, &ip_frame(OUR_MAC, PEER, ME, 17, &udp(PEER, 1, ME, 9, &data)));
     }
-    // Each datagram is charged its bytes and its record.
-    let fit = 65_536 / (1000 + crate::stack::DATAGRAM_COST);
+    // Windows's count: one is taken while less than the buffer is held.
+    let fit = 65_536usize.div_ceil(1000);
     assert_eq!(s.stats.dropped(Drop::UdpBufferFull), 100 - fit as u64);
     let mut n = 0;
     while s.udp_recv(id).is_ok() {
@@ -647,16 +647,18 @@ fn empty_datagrams_are_charged_against_the_receive_buffer() {
     while s.udp_recv(id).is_ok() {
         n += 1;
     }
-    // Those kept are charged, the one arriving its bytes only.
-    assert_eq!(n, 65_536 / crate::stack::DATAGRAM_COST + 1);
-    // So the largest datagram still fits an empty buffer (as on Windows,
-    // whose default buffer is 64 KiB too), and a second does not.
+    // Each counts as its record.
+    assert_eq!(n, 65_536 / crate::stack::DATAGRAM_COST);
+    // The largest datagram fits an empty buffer, and a second one behind
+    // it, which is just below the limit; a third does not (as on Windows,
+    // whose default buffer is 64 KiB too).
     let data = vec![5u8; 65_507];
     let mut w2 = w;
-    for _ in 0..2 {
+    for _ in 0..3 {
         let _ = s.udp_send_to(2, &mut w2, id, SockAddr::v4(Ipv4::LOCALHOST, 9), &data);
         s.poll(3, &mut w2);
     }
+    assert_eq!(s.udp_recv(id).map(|d| d.data.len()), Ok(65_507));
     assert_eq!(s.udp_recv(id).map(|d| d.data.len()), Ok(65_507));
     assert!(s.udp_recv(id).is_err());
 }

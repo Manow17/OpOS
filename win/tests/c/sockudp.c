@@ -3,10 +3,118 @@
    (WSAEMSGSIZE, the part that fits, the rest dropped), empty datagrams,
    MSG_PEEK, FIONREAD, connected UDP (send, recv, getpeername, others'
    datagrams), a datagram to a port nobody has (WSAECONNRESET on the next
-   receive), broadcasts without SO_BROADCAST, the largest datagram, and
-   the errors of each call. Compared with Windows. */
+   receive), broadcasts without SO_BROADCAST, the largest datagram, the
+   errors of each call, and what SO_RCVBUF lets a socket hold (over IPv4
+   and IPv6). Compared with Windows. */
 // libs: ws2_32
 #include "helpers/sock.h"
+
+/* A datagram socket on the loopback address of `family`, and its address. */
+static SOCKET bound(int family, int rcvbuf, int before, struct sockaddr_storage *a, int *len)
+{
+    SOCKET s = socket(family, SOCK_DGRAM, 0);
+    memset(a, 0, sizeof *a);
+    a->ss_family = (ADDRESS_FAMILY)family;
+    if (family == AF_INET6)
+        ((struct sockaddr_in6 *)a)->sin6_addr.s6_addr[15] = 1;
+    else
+        ((struct sockaddr_in *)a)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (before)
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&rcvbuf, sizeof rcvbuf);
+    *len = family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+    if (bind(s, (struct sockaddr *)a, *len) != 0)
+        printf("bind: error %d\n", WSAGetLastError());
+    if (!before)
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&rcvbuf, sizeof rcvbuf);
+    getsockname(s, (struct sockaddr *)a, len);
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    return s;
+}
+
+static char data[65507];
+
+/* Sends `n` datagrams of `size`, size + 1, ... bytes and lets them arrive. */
+static void burst(SOCKET s, const struct sockaddr_storage *to, int len, int n, int size, int step)
+{
+    for (int k = 0; k < n; k++)
+        if (sendto(s, data, size + k * step, 0, (const struct sockaddr *)to, len) == SOCKET_ERROR)
+            printf("sendto: error %d\n", WSAGetLastError());
+    Sleep(150);
+}
+
+/* Receives all that is there: how many, their bytes, the last one's. */
+static void drain(const char *what, SOCKET s)
+{
+    int n = 0, last = -1, r;
+    long long bytes = 0;
+    u_long unread = 0;
+    ioctlsocket(s, FIONREAD, &unread);
+    while ((r = recv(s, data, sizeof data, 0)) >= 0) {
+        n++;
+        bytes += r;
+        last = r;
+    }
+    printf("%s: FIONREAD %lu, got %d, %lld bytes, the last %d\n", what, unread, n, bytes, last);
+}
+
+/* A datagram is taken whole while the socket holds less than SO_RCVBUF, or
+   nothing; a smaller SO_RCVBUF drops nothing that is held. */
+static void receive_buffers(int family)
+{
+    static const struct {
+        int rcvbuf, size, n;
+    } t[] = {
+        {65536, 1000, 100}, {65536, 65507, 5}, {0, 1000, 5}, {0, 65507, 3}, {1, 100, 5}, {1000, 100, 40}, {1023, 100, 40}, {4096, 1000, 20}, {4096, 65507, 3}, {200000, 1000, 250}, {-1, 1000, 300},
+    };
+    struct sockaddr_storage a;
+    int len;
+    char what[80];
+    SOCKET from = socket(family, SOCK_DGRAM, 0);
+    printf("-- SO_RCVBUF, %s\n", family == AF_INET6 ? "IPv6" : "IPv4");
+    for (int k = 0; k < (int)(sizeof t / sizeof t[0]); k++) {
+        SOCKET s = bound(family, t[k].rcvbuf, k % 2, &a, &len);
+        burst(from, &a, len, t[k].n, t[k].size, 0);
+        snprintf(what, sizeof what, "SO_RCVBUF %d %s bind, %d of %d", t[k].rcvbuf, k % 2 ? "before" : "after", t[k].n, t[k].size);
+        drain(what, s);
+        closesocket(s);
+    }
+    SOCKET s = bound(family, 65536, 1, &a, &len);
+    burst(from, &a, len, 20, 1000, 1);
+    int v = 2000;
+    SHOW("made smaller than what is held", setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&v, sizeof v));
+    burst(from, &a, len, 1, 7, 0);
+    drain("nothing held is lost, nothing more taken", s);
+    burst(from, &a, len, 20, 1000, 0);
+    drain("then the new size holds", s);
+    v = 10000;
+    SHOW("made larger", setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&v, sizeof v));
+    burst(from, &a, len, 20, 1000, 0);
+    drain("the larger size holds", s);
+
+    /* A receive that waits takes its datagram past the buffer. */
+    v = 0;
+    SHOW("made 0", setsockopt(s, SOL_SOCKET, SO_RCVBUF, (char *)&v, sizeof v));
+    WSAOVERLAPPED ov[4];
+    static char into[4][2000];
+    for (int k = 0; k < 4; k++) {
+        WSABUF b = {sizeof into[k], into[k]};
+        DWORD flags = 0;
+        memset(&ov[k], 0, sizeof ov[k]);
+        ov[k].hEvent = WSACreateEvent();
+        SHOW("WSARecv", WSARecv(s, &b, 1, NULL, &flags, &ov[k], NULL));
+    }
+    burst(from, &a, len, 7, 1000, 1);
+    for (int k = 0; k < 4; k++) {
+        DWORD n = 0, flags = 0;
+        BOOL ok = WSAGetOverlappedResult(s, &ov[k], &n, FALSE, &flags);
+        printf("  receive %d: %d, %lu bytes\n", k, ok, n);
+        WSACloseEvent(ov[k].hEvent);
+    }
+    drain("behind them", s);
+    closesocket(s);
+    closesocket(from);
+}
 
 int main(void)
 {
@@ -152,6 +260,9 @@ int main(void)
     SHOW("closesocket with a datagram unread", closesocket(a));
     SHOW("sendto to it after", sendto(b, "x", 1, 0, (struct sockaddr *)&to, sizeof to));
     closesocket(b);
+
+    receive_buffers(AF_INET);
+    receive_buffers(AF_INET6);
     WSACleanup();
     return 0;
 }

@@ -215,11 +215,14 @@ fn transfer(flags: u32, bufs: *const WsaBuf, count: u32, addr: usize, addr_len: 
     t
 }
 
-/// A receive (WSARecv, WSARecvFrom, WSARecvMsg).
+/// A receive (WSARecv, WSARecvFrom, WSARecvMsg, which gives its `msg`: the
+/// kernel leaves the datagram's flags there).
 ///
 /// # Safety
-/// The caller's arguments, as Winsock describes them.
-pub(crate) unsafe fn receive(s: usize, bufs: *const WsaBuf, count: u32, received: *mut u32, flags: *mut u32, from: usize, from_len: usize, ov: *mut Overlapped, routine: usize) -> Result<i32, i32> {
+/// The caller's arguments, as Winsock describes them; `msg` is NULL or the
+/// caller's WSAMSG.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn receive(s: usize, bufs: *const WsaBuf, count: u32, received: *mut u32, flags: *mut u32, from: usize, from_len: usize, msg: *mut WsaMsg, ov: *mut Overlapped, routine: usize) -> Result<i32, i32> {
     started()?;
     if bufs.is_null() || count == 0 || count as usize > abi::MAX_BUFFERS {
         return Err(wsa::WSAEINVAL);
@@ -236,7 +239,7 @@ pub(crate) unsafe fn receive(s: usize, bufs: *const WsaBuf, count: u32, received
     let f = caller_flags(unsafe { flags.read() })?;
     let t = transfer(f, bufs, count, from, 0, from_len, !ov.is_null());
     // SAFETY: the caller's buffers.
-    let r = unsafe { issue(s, abi::RECV, t.as_ptr(), 40, core::ptr::null_mut(), 0, ov, routine, Wait::Recv) };
+    let r = unsafe { issue(s, abi::RECV, t.as_ptr(), 40, msg.cast(), if msg.is_null() { 0 } else { abi::WSAMSG }, ov, routine, Wait::Recv) };
     asyncsel::reenable(s, abi::FD_READ | abi::FD_OOB);
     if matches!(r, Ok(Issued::Done(..))) {
         // SAFETY: the caller's flags (no MSG_PARTIAL: measured).
@@ -281,7 +284,7 @@ pub(crate) unsafe fn transmit(s: usize, bufs: *const WsaBuf, count: u32, sent: *
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn WSARecv(s: usize, bufs: *const WsaBuf, count: u32, received: *mut u32, flags: *mut u32, ov: *mut Overlapped, routine: usize) -> i32 {
     // SAFETY: forwarded.
-    done(unsafe { receive(s, bufs, count, received, flags, 0, 0, ov, routine) })
+    done(unsafe { receive(s, bufs, count, received, flags, 0, 0, core::ptr::null_mut(), ov, routine) })
 }
 
 /// # Safety
@@ -293,7 +296,7 @@ pub unsafe extern "system" fn WSARecvFrom(s: usize, bufs: *const WsaBuf, count: 
         return fail(wsa::WSAEFAULT);
     }
     // SAFETY: forwarded.
-    done(unsafe { receive(s, bufs, count, received, flags, from as usize, from_len as usize, ov, routine) })
+    done(unsafe { receive(s, bufs, count, received, flags, from as usize, from_len as usize, core::ptr::null_mut(), ov, routine) })
 }
 
 /// # Safety
@@ -321,6 +324,33 @@ pub struct WsaMsg {
     pub count: u32,
     pub control: WsaBuf,
     pub flags: u32,
+}
+
+// Where the kernel writes.
+const _: () = assert!(size_of::<WsaMsg>() == abi::WSAMSG && core::mem::offset_of!(WsaMsg, control) == abi::WSAMSG_CONTROL_LEN && core::mem::offset_of!(WsaMsg, flags) == abi::WSAMSG_FLAGS);
+
+/// WSARecvMsg, which mswsock hands out: datagrams only (measured: a stream
+/// socket, or no message, is WSAEFAULT).
+///
+/// # Safety
+/// `msg` is NULL or the caller's WSAMSG; the rest as Winsock describes it.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WSARecvMsg(s: usize, msg: *mut WsaMsg, received: *mut u32, ov: *mut Overlapped, routine: usize) -> i32 {
+    done((|| {
+        started()?;
+        if msg.is_null() || info(s)?.kind != abi::SOCK_DGRAM {
+            return Err(wsa::WSAEFAULT);
+        }
+        // SAFETY: the caller's WSAMSG.
+        let (name, name_len, bufs, count, mut flags) = unsafe { ((*msg).name, &raw mut (*msg).name_len, (*msg).buffers, (*msg).count, (*msg).flags) };
+        // SAFETY: as above.
+        if !name.is_null() && unsafe { *name_len } < abi::SOCKADDR_IN as i32 {
+            return Err(wsa::WSAEFAULT);
+        }
+        let name_len = if name.is_null() { 0 } else { name_len as usize };
+        // SAFETY: forwarded (the message's flags are the kernel's to write).
+        unsafe { receive(s, bufs, count, received, &mut flags, name as usize, name_len, msg, ov, routine) }
+    })())
 }
 
 /// Measured: on a stream socket (and with no message) WSAEFAULT.

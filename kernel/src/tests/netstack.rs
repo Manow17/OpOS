@@ -10,6 +10,9 @@
 //! * `net_loopback`: ping 127.0.0.1, UDP between two sockets, a 60,000-byte
 //!   datagram, port unreachable on loopback. OPOS-METRIC `net_ping` and
 //!   `net_udp_rr` (loopback).
+//! * `net_udp_buffer_charge`: a UDP endpoint is charged for what its
+//!   SO_RCVBUF lets it hold, and for what it still holds once that is
+//!   made smaller.
 //! * `net_dhcp_lease`: a lease from the peer; the address, route and the
 //!   registry values. OPOS-METRIC `net_dhcp` (peer).
 //! * `net_arp_both_ways`: the guest resolves the peer, the peer resolves
@@ -37,13 +40,15 @@ use super::TestResult;
 use super::net::{ask, peer, verdict};
 use crate::arch::cpu;
 use crate::drivers::net as dev;
-use crate::net::{self, Pinger, UdpSocket, config};
+use crate::io::Irp;
+use crate::net::{self, Pinger, UdpSocket, afd, config};
 use crate::{fwcfg, time};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use opos_net::Ipv4;
-use opos_net::stack::{Drop, EchoEvent, Error, Event};
+use opos_net::stack::{Drop, EchoEvent, Error, Event, UDP_RCVBUF_MAX};
+use opos_net::{Ipv4, SockAddr};
+use opos_winabi::afd as abi;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -229,6 +234,48 @@ pub fn net_loopback() -> TestResult {
     b.send_to(Ipv4::LOCALHOST, 9, b"anyone?").map_err(|e| format!("send: {e:?}"))?;
     let r = b.recv(2_000);
     check!(r == Err(Error::ConnectionReset { from: opos_net::IpAddr::V4(Ipv4::LOCALHOST) }), "after a datagram to a closed port: {r:?}");
+    Ok(())
+}
+
+pub fn net_udp_buffer_charge() -> TestResult {
+    const SIZE: usize = 60_000;
+    const COUNT: usize = 40;
+    let status = |what: &'static str| move |e| format!("{what}: status {e:#x}");
+    let open = || afd::open(abi::OpenPacket { family: abi::AF_INET, kind: abi::SOCK_DGRAM, protocol: 0, flags: 0 }, false, None).map_err(status("open"));
+    let before = afd::charged_pages();
+    let (to, from) = (open()?, open()?);
+    let default = afd::charged_pages();
+    let at = to.bind(afd::sockaddr(SockAddr::v4(Ipv4::LOCALHOST, 0), abi::AF_INET, 0).bytes()).map_err(status("bind"))?;
+    // The largest there is, then as much as another socket sends.
+    to.set_option(abi::OPT_RCVBUF, -1).map_err(status("SO_RCVBUF -1"))?;
+    let grown = afd::charged_pages() - default;
+    check!(grown as usize == (UDP_RCVBUF_MAX - afd::DEFAULT_BUFFER as usize) / 4096, "SO_RCVBUF -1 charged {grown} pages");
+    for _ in 0..COUNT {
+        from.send(&Irp::detached(&from.io, 0), 0, alloc::vec![7u8; SIZE], Some(at.bytes()), false).map_err(status("send"))?;
+    }
+    let mut tries = 0;
+    while to.get_option(abi::OPT_READABLE).map_err(status("FIONREAD"))? as usize != SIZE * COUNT {
+        check!(tries < 500, "{COUNT} datagrams of {SIZE} bytes did not all arrive");
+        tries += 1;
+        crate::sched::sleep_ms(10);
+    }
+    // Made 0: what is held stays, and stays charged, until received.
+    to.set_option(abi::OPT_RCVBUF, 0).map_err(status("SO_RCVBUF 0"))?;
+    let least = default - (afd::DEFAULT_BUFFER as u64) / 4096;
+    for left in (0..COUNT).rev() {
+        let charged = afd::charged_pages();
+        check!(charged >= before + ((left + 1) * SIZE / 4096) as u64, "{charged} pages charged (before {before}) with {} datagrams held", left + 1);
+        let args = afd::RecvArgs { flags: 0, len: SIZE, addr: 0, addr_len: 0, message: 0, vector: None, overlapped: false };
+        match to.recv(&Irp::detached(&to.io, SIZE), args).map_err(status("recv"))? {
+            afd::Outcome::Data { data, .. } => check!(data.len() == SIZE, "a datagram of {} bytes", data.len()),
+            _ => return Err(format!("a receive waits with {} datagrams held", left + 1)),
+        }
+    }
+    let charged = afd::charged_pages();
+    check!(charged == least, "{charged} pages charged with SO_RCVBUF 0 and nothing held, not {least}");
+    core::mem::drop((to, from));
+    let charged = afd::charged_pages();
+    check!(charged == before, "{charged} pages charged once closed, {before} before");
     Ok(())
 }
 

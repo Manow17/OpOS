@@ -2,12 +2,13 @@
 //! sockets, on the loopback interface: Windows's rules for sharing an
 //! address and port (SO_REUSEADDR, SO_EXCLUSIVEADDRUSE, measured by
 //! `win/tests/c/sockopt.c`), the list of sockets whose state changed,
-//! MSG_PEEK on TCP and UDP, one ICMP error reported for each message, and
-//! datagrams sent to port 0.
+//! MSG_PEEK on TCP and UDP, one ICMP error reported for each message,
+//! datagrams sent to port 0, and SO_RCVBUF on UDP sockets (measured by
+//! `win/tests/c/sockudp.c`).
 
 use super::Wire;
-use crate::addr::{Ipv4, SockAddr};
-use crate::stack::{Error, Share, SocketId, Stack, Timing};
+use crate::addr::{IpAddr, Ipv4, Ipv6, SockAddr};
+use crate::stack::{DATAGRAM_COST, Error, Family, Share, SocketId, Stack, Timing, UDP_RCVBUF_MAX, udp_memory};
 use crate::tcp::State;
 
 const LO: Ipv4 = Ipv4::LOCALHOST;
@@ -166,6 +167,104 @@ fn peeking_leaves_the_data() {
     assert_eq!(s.udp_peek(u).unwrap().data, b"one");
     assert_eq!(s.udp_recv(u).unwrap().data, b"one");
     assert_eq!(s.udp_queued(u), Ok(5));
+}
+
+/// Sends `n` datagrams of `size` bytes to `to` and lets them arrive.
+fn burst(s: &mut Stack, w: &mut Wire, now: &mut u64, tx: SocketId, to: SockAddr, n: usize, size: usize) {
+    let data = vec![1u8; size];
+    for _ in 0..n {
+        assert_eq!(s.udp_send_to(*now, w, tx, to, &data), Ok(size));
+        settle(s, w, now);
+    }
+}
+
+/// Receives all there is: how many, and whether each was `size` bytes.
+fn drain(s: &mut Stack, id: SocketId, size: usize) -> usize {
+    let mut n = 0;
+    while let Ok(d) = s.udp_recv(id) {
+        assert_eq!(d.data.len(), size);
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn each_udp_socket_has_its_own_receive_buffer() {
+    for (family, lo) in [(Family::V4, IpAddr::V4(LO)), (Family::V6 { only: true }, IpAddr::V6(Ipv6::LOCALHOST))] {
+        let (mut s, mut w, mut now) = (Stack::new([5; 32], Timing::default()), Wire::default(), 1);
+        let tx = s.udp_open_in(family).unwrap();
+        // The buffer, datagrams sent and their size, and how many Windows
+        // keeps; set before the bind and after it.
+        for (buf, sent, size, kept) in [(65_536, 100, 1000, 66), (0, 5, 1000, 1), (0, 3, 65_507, 1), (1, 5, 100, 1), (1000, 40, 100, 10), (1023, 40, 100, 11), (4096, 20, 1000, 5), (4096, 3, 65_507, 1), (200_000, 250, 1000, 200)] {
+            for before in [true, false] {
+                let u = s.udp_open_in(family).unwrap();
+                if before {
+                    s.udp_set_rcvbuf(u, buf).unwrap();
+                }
+                let to = s.udp_bind(u, SockAddr { addr: lo, port: 0 }).unwrap();
+                if !before {
+                    s.udp_set_rcvbuf(u, buf).unwrap();
+                }
+                burst(&mut s, &mut w, &mut now, tx, to, sent, size);
+                assert!(s.udp_held(u).unwrap() <= udp_memory(buf));
+                assert_eq!(drain(&mut s, u, size), kept, "{family:?}: SO_RCVBUF {buf}, {sent} of {size}, before the bind {before}");
+                s.close(u);
+            }
+        }
+        // Another socket's is what it was.
+        let u = s.udp_open_in(family).unwrap();
+        let to = s.udp_bind(u, SockAddr { addr: lo, port: 0 }).unwrap();
+        burst(&mut s, &mut w, &mut now, tx, to, 100, 1000);
+        assert_eq!(drain(&mut s, u, 1000), 66);
+    }
+}
+
+#[test]
+fn a_smaller_receive_buffer_drops_nothing_queued() {
+    let (mut s, mut w, mut now) = (Stack::new([6; 32], Timing::default()), Wire::default(), 1);
+    let (u, tx) = (s.udp_open().unwrap(), s.udp_open().unwrap());
+    let to = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap();
+    burst(&mut s, &mut w, &mut now, tx, to, 20, 1000);
+    s.udp_set_rcvbuf(u, 2000).unwrap();
+    // Too much is held for another, until enough was received.
+    burst(&mut s, &mut w, &mut now, tx, to, 1, 1000);
+    assert_eq!(s.udp_held(u), Ok(20 * (1000 + DATAGRAM_COST)));
+    for _ in 0..19 {
+        s.udp_recv(u).unwrap();
+    }
+    burst(&mut s, &mut w, &mut now, tx, to, 5, 1000);
+    assert_eq!(drain(&mut s, u, 1000), 2);
+}
+
+#[test]
+fn a_hostile_receive_buffer_is_bounded() {
+    let (mut s, mut w, mut now) = (Stack::new([8; 32], Timing::default()), Wire::default(), 1);
+    let (u, tx) = (s.udp_open().unwrap(), s.udp_open().unwrap());
+    let to = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap();
+    s.udp_set_rcvbuf(u, usize::MAX).unwrap();
+    s.udp_set_waiting(u, usize::MAX).unwrap();
+    assert_eq!(udp_memory(usize::MAX), udp_memory(UDP_RCVBUF_MAX));
+    burst(&mut s, &mut w, &mut now, tx, to, 80, 65_507);
+    assert!(s.udp_held(u).unwrap() <= udp_memory(UDP_RCVBUF_MAX));
+    assert_eq!(drain(&mut s, u, 65_507), udp_memory(UDP_RCVBUF_MAX) / (65_507 + DATAGRAM_COST));
+    // The smallest datagrams cost their records.
+    burst(&mut s, &mut w, &mut now, tx, to, 70_000, 1);
+    assert_eq!(drain(&mut s, u, 1), udp_memory(UDP_RCVBUF_MAX) / (1 + DATAGRAM_COST));
+}
+
+#[test]
+fn datagrams_for_waiting_receives_do_not_fill_the_buffer() {
+    let (mut s, mut w, mut now) = (Stack::new([9; 32], Timing::default()), Wire::default(), 1);
+    let (u, tx) = (s.udp_open().unwrap(), s.udp_open().unwrap());
+    let to = s.udp_bind(u, SockAddr::v4(LO, 0)).unwrap();
+    s.udp_set_rcvbuf(u, 0).unwrap();
+    s.udp_set_waiting(u, 4).unwrap();
+    // Four for the receives that wait, one more into the empty buffer.
+    burst(&mut s, &mut w, &mut now, tx, to, 7, 1000);
+    assert_eq!(drain(&mut s, u, 1000), 5);
+    s.udp_set_waiting(u, 0).unwrap();
+    burst(&mut s, &mut w, &mut now, tx, to, 7, 1000);
+    assert_eq!(drain(&mut s, u, 1000), 1);
 }
 
 #[test]

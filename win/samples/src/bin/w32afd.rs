@@ -21,8 +21,8 @@
 //!   loopback or an unknown interface to configure;
 //! * NtReadFile on a socket without an offset (Windows's
 //!   ERROR_INVALID_PARAMETER for ReadFile without an OVERLAPPED);
-//! * sockets until the buffers' charge runs out, then all closed and one
-//!   more made;
+//! * TCP, then UDP sockets until the buffers' charge runs out, then all
+//!   closed and one more made;
 //! * and, to show the calls work when the arguments are right, a
 //!   connection on 127.0.0.1 through the same codes.
 //!
@@ -356,6 +356,18 @@ fn codes() {
     status(ctl(u, LISTEN, n.as_ptr() as usize, 4, 0, 0), NOT_SUPPORTED, b"LISTEN on UDP");
     let t = transfer(1, op, 64, 0, 0, 0);
     status(ctl(u, RECV, t.as_ptr() as usize, 40, 0, 0), NOT_SUPPORTED, b"RECV MSG_OOB on UDP");
+    // RECV's message (a WSAMSG, 56 bytes), which only UDP takes.
+    let a = loopback(0);
+    status(ctl(u, BIND, a.as_ptr() as usize, 16, op, 16), SUCCESS, b"BIND on UDP");
+    status(set(u, OPT_NONBLOCKING, 1), SUCCESS, b"UDP made non-blocking");
+    let t = transfer(0, op, 8, 0, 0, 0);
+    let tp = t.as_ptr() as usize;
+    status(ctl(s, RECV, tp, 40, op, 56), INVALID_PARAMETER, b"RECV with a message on TCP");
+    status(ctl(u, RECV, tp, 40, op, 55), INVALID_PARAMETER, b"RECV with a message of 55 bytes");
+    status(ctl(u, RECV, tp, 40, KERNEL, 56), ACCESS_VIOLATION, b"RECV with a message at a kernel address");
+    status(ctl(u, RECV, tp, 40, UNMAPPED, 56), ACCESS_VIOLATION, b"RECV with an unmapped message");
+    status(ctl(u, RECV, tp, 40, usize::MAX - 20, 56), ACCESS_VIOLATION, b"RECV with a message past the end of memory");
+    status(ctl(u, RECV, tp, 40, op, 56), DEVICE_NOT_READY, b"RECV with a message, nothing there");
     // SAFETY: plain calls.
     unsafe {
         CloseHandle(u);
@@ -655,12 +667,12 @@ fn net_codes() {
     unsafe { CloseHandle(s) };
 }
 
-fn charges() {
+fn charges(kind: i32) {
     let mut hs = [0usize; 1024];
     let mut n = 0;
     let mut last = SUCCESS;
     let mut b = [0u8; 64];
-    let len = ea(NAME, &packet(2, 1, 0, 0), &mut b);
+    let len = ea(NAME, &packet(2, kind, 0, 0), &mut b);
     while n < hs.len() {
         let mut h = 0;
         last = open_raw(b.as_ptr() as usize, len as u32, &mut h);
@@ -681,7 +693,7 @@ fn charges() {
         // SAFETY: our handles.
         unsafe { CloseHandle(*h) };
     }
-    let s = open(1);
+    let s = open(kind);
     status(set(s, OPT_RCVBUF, 0x7FFF_FFFF), SUCCESS, b"after closing them, a large buffer again");
     // SAFETY: our handle.
     unsafe { CloseHandle(s) };
@@ -695,7 +707,8 @@ pub extern "system" fn start() -> ! {
     asynchronous();
     connection();
     net_codes();
-    charges();
+    charges(1);
+    charges(2);
     let failures = FAILURES.load(Ordering::Relaxed) as u32;
     out(if failures == 0 { b"w32afd: all checks passed\r\n" } else { b"w32afd: some checks FAILED\r\n" });
     // SAFETY: plain call.

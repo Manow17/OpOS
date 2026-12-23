@@ -4215,8 +4215,15 @@ or are measured with probes in the pieces:
   whose UDP length is shorter than its IP payload ends where the UDP
   length says. A datagram goes to the most specific socket: connected,
   then bound to the address, then bound to 0.0.0.0; broadcasts reach
-  sockets bound to 0.0.0.0. Each socket queues 64 KiB of data; more is
-  dropped and counted. Ephemeral ports are drawn at random from
+  sockets bound to 0.0.0.0. Each socket has its own receive buffer
+  (`Stack::udp_set_rcvbuf`, 64 KiB by default, 4 MiB at most) with
+  Windows's rule (measured by `sockudp.c`): a datagram is taken whole
+  while the socket holds less than the buffer, or nothing (so the largest
+  fits even a buffer of 0); more is dropped and counted; a smaller buffer
+  drops nothing that is queued. Datagrams that receives already wait for
+  do not count, and one without data counts 64 bytes. With its record of
+  64 bytes each, a socket's queue never takes more than the buffer and
+  68 KiB (`udp_memory`). Ephemeral ports are drawn at random from
   49152-65535 (RFC 6056's first algorithm). Sending to a broadcast
   address needs the broadcast option. Sockets are slots with a
   generation, so a closed socket's handle never reaches a new one.
@@ -4613,7 +4620,12 @@ the socket's family needs is STATUS_BUFFER_TOO_SMALL (WSAEFAULT).
   Windows, any value kept as set) are charged to the process that made the
   socket, as commit (`AddressSpace::charge_kernel`), and all sockets
   together to at most an eighth of memory; a size larger than the default
-  grows the stack's buffers (up to 4 MiB each), a smaller one leaves them.
+  grows TCP's buffers in the stack (up to 4 MiB each), a smaller one
+  leaves them. A UDP socket's SO_RCVBUF, small or large, is its queue's
+  limit in the stack (a negative one counts as the largest, as on
+  Windows), and it is charged what that queue may take (`udp_memory`);
+  after the option is made smaller, what is still queued stays charged
+  until it is received.
 
 What piece 6 added (`kernel/src/net/afd/events.rs`, `mswsock.rs`):
 
@@ -4624,7 +4636,11 @@ What piece 6 added (`kernel/src/net/afd/events.rs`, `mswsock.rs`):
   waiting on the socket (measured); a receive pending when the socket
   closes ends with STATUS_CONNECTION_ABORTED (kernel32's 1236), and the
   peer gets a reset. A truncated datagram completes with
-  STATUS_BUFFER_OVERFLOW (WSAEMSGSIZE). A receive that would wait, and a
+  STATUS_BUFFER_OVERFLOW (WSAEMSGSIZE). WSARecvMsg gives RECV its WSAMSG
+  as the output buffer: the kernel writes the control length (0) and the
+  flags (MSG_TRUNC) there with the datagram, before the request completes,
+  however late it comes; a request that fails leaves them (measured by
+  `sockmsx.c`). A receive that would wait, and a
   poll, first let the loopback queue run, since Windows delivers on
   loopback within the send.
 * **The event-select record** (EVENT_SELECT, ENUM_EVENTS) lives in the
@@ -4758,7 +4774,9 @@ on Windows without them.
   As measured, the pointers WSAIoctl gives are not mswsock's named
   exports (AcceptEx, GetAcceptExSockaddrs, TransmitFile and WSARecvEx
   are exported by name with Windows's ordinals): they are exports without
-  names, which ws2_32 looks up by ordinal. TransmitFile reads the file
+  names, which ws2_32 looks up by ordinal. WSARecvMsg and WSASendMsg only
+  call ws2_32, whose WSARecvMsg has an ordinal past Windows's and no name.
+  TransmitFile reads the file
   into a buffer and sends head, file and tail as one SEND (the kernel
   copies what it sends in the call); with TF_DISCONNECT it then issues
   the DISCONNECT with the caller's OVERLAPPED.
@@ -5250,7 +5268,7 @@ panic, no hang and no allocation beyond these limits:
 | TCP out of order | only within the receive window, and at most 256 separate ranges per connection |
 | TCP RST and SYN | in-window but not exact: a challenge ACK, rate-limited |
 | TCP retransmissions | SYN four times, SYN-ACK twice, data five times (Windows's defaults), each after the RTO doubles (60 s at most); then the connection ends with a timeout |
-| UDP | each socket's queue holds what SO_RCVBUF allows; the rest is dropped |
+| UDP | each socket's queue holds what SO_RCVBUF allows (4 MiB at most) and one datagram more; the rest is dropped |
 | NDP | messages need hop limit 255 and code 0; router advertisements only from link-local addresses; an option of length 0 refuses the message; 8 routers, 16 prefixes, 16 addresses, 32 groups and 256 redirects per interface, 8 DNS servers |
 | DHCP | the reply must match the transaction id and hardware address; options walked within the message (option overload followed once); lease times put in order (T1 below T2 below the lease) |
 | DNS | 512 bytes over UDP without EDNS(0), 1232 with it, 65,535 over TCP; names of 255 bytes and labels of 63; compression pointers only to earlier bytes; 64 records read per section; CNAME chains of 8 |

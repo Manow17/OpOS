@@ -712,6 +712,28 @@ pub const XFER_VECTOR: u32 = 0x1000_0000;
 /// [`Transfer::flags`]: an overlapped call: it waits (STATUS_PENDING) even
 /// on a non-blocking socket, as Windows's overlapped calls do.
 pub const XFER_OVERLAPPED: u32 = 0x2000_0000;
+/// [`RECV`]'s output buffer: none, or on a datagram socket the caller's
+/// WSAMSG (WSARecvMsg; its layout on x64). With the datagram, whether it
+/// is there at once or comes later, the kernel writes the length of the
+/// control data (a u32, 0: OpOS has none to give) and the message's flags
+/// (a u32, [`message_flags`]); a request that fails or is cancelled leaves
+/// both as they were (measured by `win/tests/c/sockmsx.c`).
+pub const WSAMSG: usize = 56;
+pub const WSAMSG_CONTROL_LEN: usize = 32;
+pub const WSAMSG_FLAGS: usize = 48;
+/// WSAMSG's flag for a datagram cut short.
+pub const MSG_TRUNC: u32 = 0x100;
+
+/// A WSAMSG's flags for a datagram received with `status`; None when the
+/// status says that none was.
+pub fn message_flags(status: i32) -> Option<u32> {
+    match status {
+        status::SUCCESS => Some(0),
+        status::BUFFER_OVERFLOW => Some(MSG_TRUNC),
+        _ => None,
+    }
+}
+
 /// Most WSABUFs in one transfer.
 pub const MAX_BUFFERS: usize = 1024;
 

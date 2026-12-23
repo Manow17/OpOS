@@ -3,7 +3,9 @@
    addresses are), SO_UPDATE_ACCEPT_CONTEXT, ConnectEx (with data, on an
    unbound socket), SO_UPDATE_CONNECT_CONTEXT, DisconnectEx and a socket
    used again (TF_REUSE_SOCKET), TransmitFile (a file with head and tail),
-   WSARecvMsg and WSASendMsg on datagrams, WSARecvEx, and AcceptEx,
+   WSARecvMsg and WSASendMsg on datagrams, a message's flags and control
+   length when its datagram comes later (whole, cut short, cancelled,
+   refused, through a port), WSARecvEx, and AcceptEx,
    ConnectEx, WSARecvMsg and WSASendMsg over IPv6 and on dual-stack
    sockets (IPv4 peers as IPv4-mapped addresses). Compared with
    Windows. */
@@ -174,6 +176,108 @@ static void sockaddrs6(const char *what, char *buf, DWORD addr_len, unsigned sho
     GetAcceptExSockaddrs(buf, 0, addr_len, addr_len, &local, &ll, &remote, &rl);
     printf("%s: local at +%lld (%d bytes) %s, remote at +%lld (%d bytes) %s, the client's port %d\n", what, (long long)((char *)local - buf), ll, text6(local), (long long)((char *)remote - buf), rl, text6(remote),
            remote && remote->sa_family == AF_INET6 && ((struct sockaddr_in6 *)remote)->sin6_port == htons(client_port));
+}
+
+/* What the kernel leaves in a WSAMSG whose WSARecvMsg was left pending:
+   untouched while it waits, the flags and control length of the datagram
+   once it is there, untouched when none comes. */
+static void later(void)
+{
+    printf("-- WSARecvMsg, the datagram later\n");
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0), v = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in any = loop_addr(0), from;
+    bind(u, (struct sockaddr *)&any, sizeof any);
+    bind(v, (struct sockaddr *)&any, sizeof any);
+    struct sockaddr_in to = loop_addr(port_of(u));
+    char x[4], y[16], control[64];
+    WSABUF two[2] = {{sizeof x, x}, {sizeof y, y}};
+    WSAMSG m;
+    WSAOVERLAPPED o;
+    DWORD n;
+    HANDLE ev = WSACreateEvent();
+    static const char *how[] = {"one buffer, cut short", "two buffers, whole", "two buffers, cut short", "cancelled", "refused"};
+    for (int k = 0; k < 5; k++) {
+        memset(&from, 0, sizeof from);
+        memset(x, 0, sizeof x);
+        memset(&m, 0, sizeof m);
+        memset(&o, 0, sizeof o);
+        o.hEvent = ev;
+        WSAResetEvent(ev);
+        m.name = (struct sockaddr *)&from;
+        m.namelen = sizeof from;
+        m.lpBuffers = two;
+        m.dwBufferCount = k == 0 ? 1 : 2;
+        m.Control.buf = control;
+        m.Control.len = sizeof control;
+        SHOW(how[k], recv_msg(u, &m, &n, &o, NULL));
+        printf("  waiting: control %lu, flags 0x%lx\n", m.Control.len, m.dwFlags);
+        if (k == 3) {
+            SHOWB("  CancelIoEx", CancelIoEx((HANDLE)u, &o));
+        } else if (k == 4) {
+            SOCKET gone = socket(AF_INET, SOCK_DGRAM, 0);
+            bind(gone, (struct sockaddr *)&any, sizeof any);
+            struct sockaddr_in g = loop_addr(port_of(gone));
+            closesocket(gone);
+            SHOW("  sendto a closed port", sendto(u, "lost", 4, 0, (struct sockaddr *)&g, sizeof g));
+        } else {
+            SHOW("  sendto", sendto(v, "0123456789abcdefghijklmnopqrst", k == 1 ? 20 : 30, 0, (struct sockaddr *)&to, sizeof to));
+        }
+        waited("  event", ev, 5000);
+        show_ov("  request", &o);
+        result("  result", u, &o, FALSE);
+        printf("  control %lu, flags 0x%lx", m.Control.len, m.dwFlags);
+        if (k < 3)
+            printf(", from the sender %d, namelen %d, [%.4s]", from.sin_port == htons(port_of(v)), m.namelen, x);
+        printf("\n");
+    }
+
+    /* The flags are there when the port's packet is. */
+    HANDLE port = CreateIoCompletionPort((HANDLE)u, NULL, 7, 1);
+    memset(&m, 0, sizeof m);
+    memset(&o, 0, sizeof o);
+    m.lpBuffers = two;
+    m.dwBufferCount = 1;
+    SHOW("WSARecvMsg on a port's socket", recv_msg(u, &m, &n, &o, NULL));
+    sendto(v, "0123456789", 10, 0, (struct sockaddr *)&to, sizeof to);
+    ULONG_PTR key = 0;
+    OVERLAPPED *done = NULL;
+    n = 0;
+    SetLastError(0);
+    BOOL ok = GetQueuedCompletionStatus(port, &n, &key, &done, 5000);
+    DWORD e = GetLastError();
+    printf("  packet: %d, error %lu, %lu bytes, flags 0x%lx\n", ok, ok ? 0 : e, n, m.dwFlags);
+    CloseHandle(port);
+
+    /* The message freed while the request waits: it completes the same. */
+    WSAMSG *gone = (WSAMSG *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    gone->lpBuffers = two;
+    gone->dwBufferCount = 1;
+    memset(&o, 0, sizeof o);
+    o.hEvent = (HANDLE)((ULONG_PTR)ev | 1);
+    WSAResetEvent(ev);
+    SHOW("WSARecvMsg, its message freed", recv_msg(u, gone, &n, &o, NULL));
+    VirtualFree(gone, 0, MEM_RELEASE);
+    sendto(v, "0123456789", 10, 0, (struct sockaddr *)&to, sizeof to);
+    waited("  event", ev, 5000);
+    show_ov("  request", &o);
+
+    /* WSARecvFrom's flags say nothing of it. */
+    SOCKET w = socket(AF_INET, SOCK_DGRAM, 0);
+    bind(w, (struct sockaddr *)&any, sizeof any);
+    to = loop_addr(port_of(w));
+    DWORD flags = 0;
+    memset(&o, 0, sizeof o);
+    o.hEvent = ev;
+    WSAResetEvent(ev);
+    SHOW("WSARecvFrom into 4 bytes", WSARecvFrom(w, two, 1, &n, &flags, NULL, NULL, &o, NULL));
+    sendto(v, "0123456789", 10, 0, (struct sockaddr *)&to, sizeof to);
+    waited("  event", ev, 5000);
+    result("  result", w, &o, FALSE);
+    printf("  flags 0x%lx\n", flags);
+    closesocket(w);
+    closesocket(u);
+    closesocket(v);
+    WSACloseEvent(ev);
 }
 
 int main(void)
@@ -576,6 +680,8 @@ int main(void)
         closesocket(u);
         closesocket(v);
     }
+
+    later();
 
     printf("-- IPv6: AcceptEx and ConnectEx\n");
     {
