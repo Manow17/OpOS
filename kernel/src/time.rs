@@ -20,34 +20,69 @@ pub fn init() -> u64 {
     hz
 }
 
-/// Counts TSC ticks across three 10 ms PIT channel-2 one-shots and keeps
-/// the median.
-fn calibrate_with_pit() -> u64 {
-    let count = (PIT_HZ * WINDOW_MS / 1000) as u16;
-    let mut samples = [0u64; 3];
-    // SAFETY: PIT channel 2 and the port-0x61 gate are standard PC hardware.
-    unsafe {
-        let saved = inb(0x61);
-        outb(0x61, (saved & !0x02) | 0x01); // gate on, speaker off
-        for s in samples.iter_mut() {
-            outb(0x43, 0b1011_0000); // channel 2, lo/hi byte, mode 0, binary
-            outb(0x42, count as u8);
-            outb(0x42, (count >> 8) as u8);
-            let start = rdtsc();
-            let mut spins = 0u64;
-            // OUT2 (bit 5 of port 0x61) goes high when the count expires.
-            while inb(0x61) & 0x20 == 0 {
-                spins += 1;
-                if spins > 50_000_000 {
-                    break;
-                }
-            }
-            *s = rdtsc() - start;
+/// What one 10 ms window measured: the ticks it took, at least and at most.
+/// It began while its count was written and ended between two reads, and a
+/// virtual machine's host may hold up any of these for long.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub least: u64,
+    pub most: u64,
+}
+
+/// Windows measured at least and at most.
+const WINDOWS: core::ops::RangeInclusive<usize> = 3..=12;
+
+/// The ticks of a window, from as many as it takes to know them to a
+/// thousandth. Each only narrows what is known, so the one that was held up
+/// least decides, whichever and however many the others are.
+pub fn window_ticks(mut measure: impl FnMut() -> Window) -> u64 {
+    let (mut least, mut most) = (0, u64::MAX);
+    for n in 1..=*WINDOWS.end() {
+        let w = measure();
+        least = least.max(w.least);
+        most = most.min(w.most);
+        if n >= *WINDOWS.start() && most.saturating_sub(least) <= least / 1000 {
+            break;
         }
-        outb(0x61, saved);
     }
-    samples.sort_unstable();
-    (samples[1] * 1000 / WINDOW_MS).max(1)
+    // The other way round by the PIT's own microsecond at times.
+    least.midpoint(most)
+}
+
+/// The TSC's frequency, from PIT channel 2 one-shots.
+pub fn calibrate_with_pit() -> u64 {
+    // SAFETY: PIT channel 2 and the port-0x61 gate are standard PC hardware.
+    let saved = unsafe { inb(0x61) };
+    // SAFETY: as above: gate on, speaker off.
+    unsafe { outb(0x61, (saved & !0x02) | 0x01) };
+    let ticks = window_ticks(pit_window);
+    // SAFETY: as above.
+    unsafe { outb(0x61, saved) };
+    (ticks * 1000 / WINDOW_MS).max(1)
+}
+
+fn pit_window() -> Window {
+    let count = (PIT_HZ * WINDOW_MS / 1000) as u16;
+    // SAFETY: as in `calibrate_with_pit`, which opened the gate.
+    unsafe {
+        outb(0x43, 0b1011_0000); // channel 2, lo/hi byte, mode 0, binary
+        outb(0x42, count as u8);
+        let before = rdtsc();
+        outb(0x42, (count >> 8) as u8);
+        let after = rdtsc();
+        let mut low = after;
+        let mut spins = 0u64;
+        // OUT2 (bit 5 of port 0x61) goes high when the count expires: after
+        // the last read that found it low began.
+        loop {
+            let asked = rdtsc();
+            if inb(0x61) & 0x20 != 0 || spins > 50_000_000 {
+                return Window { least: low - after, most: rdtsc() - before };
+            }
+            low = asked;
+            spins += 1;
+        }
+    }
 }
 
 pub fn tsc_hz() -> u64 {

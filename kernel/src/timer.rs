@@ -66,11 +66,23 @@ fn probe_tsc_deadline() -> bool {
 fn calibrate_oneshot() {
     apic::set_timer_divide(0b0011); // divide by 16
     apic::set_timer_lvt(apic::LVT_MASKED | u32::from(vectors::TIMER));
-    apic::set_timer_initial(u32::MAX);
-    time::busy_wait_us(10_000);
-    let elapsed = u32::MAX - apic::timer_current();
+    // Against the ticks that really passed: a virtual machine's host may
+    // hold up any of this. Again if it did so where that cannot be told.
+    for _ in 0..10 {
+        let before = cpu::rdtsc();
+        apic::set_timer_initial(u32::MAX);
+        let started = cpu::rdtsc();
+        time::busy_wait_us(10_000);
+        let ended = cpu::rdtsc();
+        let elapsed = u32::MAX - apic::timer_current();
+        let (least, most) = (ended - started, cpu::rdtsc() - before);
+        let hz = u128::from(elapsed) * u128::from(time::tsc_hz()) / u128::from(least.midpoint(most).max(1));
+        LAPIC_HZ.store(hz as u64, Ordering::Relaxed);
+        if most - least <= least / 1000 {
+            break;
+        }
+    }
     apic::set_timer_initial(0);
-    LAPIC_HZ.store(u64::from(elapsed) * 100, Ordering::Relaxed);
 }
 
 /// Configures the current CPU's timer (disarmed).

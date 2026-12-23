@@ -120,6 +120,7 @@ const TESTS: Tests = &[
     ("kernel_stack_has_guard_page", kernel_stack_has_guard_page),
     ("tlb_shootdown_reaches_every_cpu", tlb_shootdown_reaches_every_cpu),
     ("idle_cpus_stay_asleep", idle_cpus_stay_asleep),
+    ("clock_calibration", clock_calibration),
     ("keyboard_scancode_translation", keyboard_scancode_translation),
     // Phase 2: user mode.
     ("cpu_hardening_enabled", cpu_hardening_enabled),
@@ -1293,6 +1294,28 @@ fn tlb_shootdown_reaches_every_cpu() -> TestResult {
     check!(saw == n as u64, "only {saw} of {n} CPUs could read the page before unmap");
     check!(faulted == n as u64, "{} CPUs still read the page after unmap", n as u64 - faulted);
     check!(n == 1 || smp::shootdown_count() > before, "no shootdown was sent");
+    Ok(())
+}
+
+/// The clock's rate is right however often the host held the machine up.
+fn clock_calibration() -> TestResult {
+    /// What a window takes, and a read of the port.
+    const TRUE: u64 = 34_250_000;
+    const READ: u64 = 4_000;
+    let exact = time::Window { least: TRUE - READ, most: TRUE + READ };
+    // Held up while the count was written, and at the end.
+    let start = time::Window { least: TRUE - 20_000_000, most: TRUE + READ };
+    let end = time::Window { least: TRUE - READ, most: TRUE + 65_000_000 };
+    let both = time::Window { least: TRUE - 20_000_000, most: TRUE + 65_000_000 };
+    let cases: [&[time::Window]; 5] = [&[exact; 3], &[end, exact, end], &[end, end, end, start], &[start, both, end], &[both, both, both, both, both, exact]];
+    for case in cases {
+        let mut next = case.iter().chain(core::iter::repeat(case.last().unwrap()));
+        let ticks = time::window_ticks(|| *next.next().unwrap());
+        check!(ticks.abs_diff(TRUE) <= TRUE / 1000, "{case:?}: {ticks} ticks, not {TRUE}");
+    }
+    // And what was found when the machine started, once more.
+    let (then, now) = (time::tsc_hz(), time::calibrate_with_pit());
+    check!(then.abs_diff(now) <= then / 200, "the TSC at {then} Hz, now at {now} Hz");
     Ok(())
 }
 
