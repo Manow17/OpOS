@@ -1,7 +1,7 @@
 //! A stream of `opos-audioclient` as winmm uses it: a ring of 100 ms that
 //! is filled from one thread, an event that says when there is more to do,
-//! and a clock of its own once the stream is lost, so that what is played
-//! still comes to its end.
+//! and a clock of its own while the stream is lost, so that what is played
+//! still comes to its end (`tests/output.rs`).
 
 use crate::sys;
 use opos_audioclient::Stream;
@@ -14,6 +14,12 @@ pub const UNIT: u32 = 0x1_0000;
 /// time to ask whether the stream is lost.
 const PATIENCE_MS: u32 = 30;
 const LOST_PERIOD_MS: u32 = 10;
+
+/// How long a lost stream waits before it is started again, in units of
+/// 100 ns; twice as long after each try that failed, up to 64 s, as a try
+/// without a mixer can take 2 s.
+const RETRY: u64 = 10_000_000;
+const MOST_DOUBLINGS: u32 = 6;
 
 /// An unnamed event, closed with its owner.
 pub struct Event(usize);
@@ -64,8 +70,13 @@ pub struct Output {
     /// milliseconds after that; a position that stands still is worth more
     /// to a program than one that counts them.
     held: u64,
-    /// Once the stream is lost: when the frames after `held` began to play.
+    /// The value of `written` at which the stream's own count began.
+    base: u64,
+    /// While the stream is lost: when the frames after `held` began to play.
     lost: Option<u64>,
+    /// While it is lost: when to try it again, and how often that failed.
+    retry: u64,
+    failed: u32,
 }
 
 impl Output {
@@ -83,7 +94,7 @@ impl Output {
         let event = Event::new(false).ok_or(STATUS_NO_MEMORY)?;
         let stream = Stream::open(&StreamFormat { ring, ..*format })?;
         stream.set_event(event.0)?;
-        Ok(Output { stream, event, rate: format.rate, frame: frame as usize, ring, running: false, written: 0, held: 0, lost: None })
+        Ok(Output { stream, event, rate: format.rate, frame: frame as usize, ring, running: false, written: 0, held: 0, base: 0, lost: None, retry: 0, failed: 0 })
     }
 
     pub fn running(&self) -> bool {
@@ -120,6 +131,7 @@ impl Output {
         self.stop();
         self.written = 0;
         self.held = 0;
+        self.base = 0;
         if self.lost.is_none() && self.stream.reset().is_err() {
             self.lose();
         }
@@ -133,12 +145,37 @@ impl Output {
     /// Goes on by the clock from what was heard so far.
     fn lose(&mut self) {
         self.held = self.heard();
-        self.lost = Some(sys::now());
+        let now = sys::now();
+        self.lost = Some(now);
+        self.retry = now + RETRY;
+        self.failed = 0;
+        // Or a mixer that comes back would play what is left in the ring.
+        _ = self.stream.stop();
+    }
+
+    /// Tries a lost stream again. What the clock had not played yet counts
+    /// as heard: the samples are gone.
+    fn recover(&mut self) {
+        if self.stream.reset().is_ok() && self.stream.start().is_ok() {
+            self.base = self.written;
+            self.held = self.written;
+            self.lost = None;
+        } else {
+            self.failed = (self.failed + 1).min(MOST_DOUBLINGS);
+            self.retry = sys::now() + (RETRY << self.failed);
+        }
     }
 
     /// To be called when the event did not come in time.
     pub fn check(&mut self) {
-        if self.running && self.lost.is_none() && self.stream.info().map_or(true, |info| info.state == LOST) {
+        if !self.running {
+            return;
+        }
+        if self.lost.is_some() {
+            if sys::now() >= self.retry {
+                self.recover();
+            }
+        } else if self.stream.info().map_or(true, |info| info.state == LOST) {
             self.lose();
         }
     }
@@ -158,7 +195,7 @@ impl Output {
             return self.held;
         }
         let Some(since) = self.lost else {
-            return self.stream.position().frames.min(self.written).max(self.held);
+            return (self.base + self.stream.position().frames).min(self.written).max(self.held);
         };
         let now = sys::now();
         let heard = self.held + (u128::from(now.saturating_sub(since)) * u128::from(self.rate) / 10_000_000) as u64;
