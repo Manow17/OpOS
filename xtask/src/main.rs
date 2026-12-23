@@ -331,6 +331,7 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("DNS tests on the host (names, compression, every truncation, mutated messages, pointer loops; the resolver against scripted servers on simulated time; the cache, the hosts file, RFC 6724's order)", &["opos-dns"]),
     ("Sound tests on the host (sample conversions, mixing and resampling, the HD Audio codec's graph, the mixer, the client's rings, XAudio2's engine, DirectSound's mixing and 3D)", &["opos-audio", "opos-hda", "opos-mixer", "opos-audioclient", "opos-xaudio", "opos-dsound"]),
     ("COM tests on the host (GUIDs, reference counts, class factories)", &["opos-com"]),
+    ("XAudio2 tests on the host (default matrices, formats and buffers against Windows's, X3DAudio, the volume meter, the reverb)", &["opos-xaudio2"]),
     ("Controller tests on the host (HID report descriptors, the Xbox pads' reports)", &["opos-hid", "opos-xbox", "opos-pads"]),
     ("Runtime library tests on the host (formatting and scanning, mathematics, the heap, PE files and resources, unwinding, locales, DLL names)", &["opos-rtl"]),
 ];
