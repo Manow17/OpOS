@@ -117,8 +117,8 @@ struct State {
     output: Output,
     format: StreamFormat,
     queue: VecDeque<Queued>,
-    /// The header being copied, an index of `queue`, and whether its flags
-    /// were looked at.
+    /// The header being copied, an index of `queue`, and whether there is
+    /// no loop to begin at it any more.
     cursor: usize,
     entered: bool,
     /// The next frame of it (16.16 fixed point).
@@ -209,7 +209,9 @@ impl State {
         while let Some(q) = self.queue.get_mut(self.cursor) {
             if !self.entered {
                 self.entered = true;
-                if q.flags & WHDR_BEGINLOOP != 0 && self.looping.is_none() {
+                // As on Windows, a loop begins inside another one only in
+                // the last time round of that, which it ends.
+                if q.flags & WHDR_BEGINLOOP != 0 && self.looping.as_ref().is_none_or(|l| l.left == 1) {
                     self.looping = Some(Loop { start: self.cursor, left: q.loops.max(1), moved: false });
                 }
             }
@@ -237,6 +239,7 @@ impl State {
                 l.left -= 1;
                 l.moved = false;
                 self.cursor = l.start;
+                self.entered = true; // this loop goes on
             } else {
                 let start = l.start;
                 self.looping = None;

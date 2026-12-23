@@ -229,7 +229,22 @@ static void looping(void)
     waveOutReset(h);
     printf("  reset: flags %lx %lx\n", (unsigned long)d[0].dwFlags, (unsigned long)d[1].dwFlags);
 
+    printf("loops that begin where another one has not ended\n");
+    for (int i = 0; i < 3; i++) {
+        waveOutReset(h);
+        put(0, MS(20), WHDR_BEGINLOOP, i ? 3 : 1);
+        if (i == 2) {
+            Sleep(100);
+            printf("  break: %u\n", waveOutBreakLoop(h));
+        }
+        put(1, MS(20), WHDR_BEGINLOOP | WHDR_ENDLOOP, 4);
+        finished(0, 0);
+        finished(1, 0);
+        settled(i == 0 ? "one time" : i == 1 ? "three times" : "broken", (i == 1 ? 9 : 5) * MS(20));
+    }
+
     printf("one that ends and does not begin\n");
+    waveOutReset(h);
     put(0, MS(20), WHDR_ENDLOOP, 3);
     finished(0, 0);
     settled("once", MS(20));
