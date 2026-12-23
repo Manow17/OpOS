@@ -131,6 +131,54 @@ fn predicates() {
     }
 }
 
+/// What is written between the predicate and the draw does not count, whether
+/// a fill writes it or, where fills are skipped, a query.
+#[test]
+fn a_predicate_is_asked_once() {
+    let s = Scene::new();
+    for equal_zero in [true, false] {
+        let word = s.rig.words(&[0; 2]);
+        let moves = |before, after| Command::Barrier { buffer: Some(word.clone()), texture: None, before, after };
+        let got = s.draw(|list| {
+            list.push(Command::Predicate { from: Some(word.clone()), equal_zero });
+            list.push(moves(Use::Indirect, Use::CopyTo));
+            list.push(if equal_zero { Command::QueryEnd { kind: QueryKind::Time, to: word.clone() } } else { Command::FillBuffer { to: word.clone(), value: 1 } });
+            list.push(moves(Use::CopyTo, Use::Indirect));
+            list.push(draw(0));
+            list.push(Command::Predicate { from: Some(word.clone()), equal_zero });
+            list.push(draw(6));
+        });
+        assert_ne!(read_longs(&word), [0]);
+        assert_eq!(got, painted(0, &[if equal_zero { (RIGHT, GREEN_BYTES) } else { (LEFT, RED_BYTES) }]), "zero {equal_zero}");
+    }
+}
+
+/// States set and queries taken while draws are skipped are there after.
+#[test]
+fn a_predicate_leaves_states_and_queries() {
+    let s = Scene::new();
+    let zero = s.rig.words(&[0; 2]);
+    let count = s.rig.words(&[7; 2]);
+    let other = s.rig.texture(flat(Format::Rgba8Unorm, SIZE[0], SIZE[1], usage::TARGET));
+    let indices = s.rig.words(&[6, 7, 8, 9, 10, 11]);
+    s.rig.run(|list| {
+        list.push(Command::ClearColor { target: attach(&other), color: [0.0; 4], areas: vec![] });
+        list.push(Command::Predicate { from: Some(zero), equal_zero: true });
+        list.targets(&[&other], None);
+        list.push(Command::Pipeline(s.pipeline.clone()));
+        list.push(vertices(&s.corners));
+        list.push(Command::Indices { address: address(&indices), size: 24, wide: true });
+        list.root(false, 2, &[1.0_f32.to_bits()]);
+        list.push(Command::QueryBegin { kind: QueryKind::Samples, to: count.clone() });
+        list.push(draw(0));
+        list.push(Command::QueryEnd { kind: QueryKind::Samples, to: count.clone() });
+        list.push(Command::Predicate { from: None, equal_zero: true });
+        list.push(Command::DrawIndexed { indices: 6, instances: 1, first: 0, base: 0, first_instance: 0 });
+    });
+    assert_eq!(read_longs(&count), [0]);
+    assert_eq!(picture(&other), painted(0, &[(RIGHT, 0xFFFF_FF00)]));
+}
+
 #[test]
 fn queries() {
     let s = Scene::new();
