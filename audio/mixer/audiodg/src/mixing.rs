@@ -11,7 +11,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use opos_audioclient::nt::{self, Handle, INFINITE};
-use opos_mixer::{Engine, List, Mailbox, Report};
+use opos_mixer::{By, Engine, Fault, List, Mailbox, Report};
 use opos_winabi::audio::*;
 use opos_winabi::plain::Plain;
 
@@ -77,12 +77,29 @@ impl Mixing {
         let r = self.play_on(&output);
         self.engine.close();
         drop(output); // which stops it
+        self.tell_faults();
         let (passes, [host, own]) = (self.passes, self.missed);
         opos_dllrt::log(format_args!("OPOS-METRIC audio_glitches passes={passes} host={host} own={own}"));
         // The sound tests wait for this line.
         opos_dllrt::log(format_args!("audiodg: stopped after {passes} passes, missed host={host} own={own}"));
         (self.passes, self.missed) = (0, [0; 2]);
         r
+    }
+
+    /// What went wrong while the card ran, a line for each. The sound tests
+    /// look here for whatever is wrong in a recording.
+    fn tell_faults(&self) {
+        let (faults, more) = self.engine.faults().all();
+        for Fault { by, first, last, count } in faults {
+            match by {
+                By::Host => opos_dllrt::log(format_args!("audiodg: fault period={first} to={last} count={count} by=host")),
+                By::Own => opos_dllrt::log(format_args!("audiodg: fault period={first} to={last} count={count} by=own")),
+                By::Stream(id) => opos_dllrt::log(format_args!("audiodg: fault period={first} to={last} stream={id} starved={count}")),
+            }
+        }
+        if more > 0 {
+            opos_dllrt::log(format_args!("audiodg: {more} more faults"));
+        }
     }
 
     fn play_on(&mut self, output: &Output) -> Result<(), i32> {
