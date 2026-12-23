@@ -36,8 +36,8 @@ const DIDC_FFATTACK: u32 = 0x200;
 const DIDC_FFFADE: u32 = 0x400;
 const DIDC_STARTDELAY: u32 = 0x8000;
 
-/// How long the thread waits at most before it sees that its turn is over
-/// (ms).
+/// How long the thread waits at most before it sees that its turn is over or
+/// the window has gone to the back (ms).
 const WAIT: u32 = 100;
 
 /// The controllers there are now, by their slots.
@@ -166,9 +166,11 @@ impl Slot {
     }
 
     /// The thread: feeds `device` with every new report until its turn is
-    /// over or the controller is gone.
+    /// over, its window is not in front any more or the controller is gone.
     fn watch(&self, device: &Arc<Shared>, turn: u32) {
         loop {
+            // (Lost, it is not this thread's turn any more.)
+            device.check_front();
             let (serial, reports) = {
                 let mut session = self.session.lock();
                 if session.turn != turn {

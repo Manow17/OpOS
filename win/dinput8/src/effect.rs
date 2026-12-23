@@ -603,7 +603,12 @@ unsafe extern "system" fn player(device: usize) -> u32 {
     {
         // SAFETY: the reference `play` gave this thread.
         let device = unsafe { Arc::from_raw(device as *const Shared) };
-        while turn(&device, true) {
+        loop {
+            // Nothing plays for a window that is not in front any more.
+            device.check_front();
+            if !turn(&device, true) {
+                break;
+            }
             // SAFETY: a plain call.
             unsafe { Sleep(PERIOD_MS) };
         }
@@ -678,8 +683,9 @@ pub unsafe fn state(device: &Arc<Shared>, out: *mut u32) -> i32 {
 }
 
 /// Whether the device can be told anything: it has motors and is acquired
-/// for this program alone.
-fn ready(device: &Shared) -> Result<(), i32> {
+/// for this program alone, whose window is still in front if it must be.
+fn ready(device: &Arc<Shared>) -> Result<(), i32> {
+    device.check_front();
     if device.motors().is_none() {
         Err(DIERR_UNSUPPORTED)
     } else if !device.exclusive_acquired() {

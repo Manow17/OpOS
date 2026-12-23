@@ -1,8 +1,8 @@
 /* A game controller through DirectInput, one that the program plays itself:
    how it is listed, its objects, every button, both ends of every axis and
    every position of the hat, ranges, dead zone and saturation, buffered
-   data with its event, unplugging, and force feedback's effects: their
-   parameters, states and errors. (What the motors do cannot be seen here;
+   data with its event, unplugging, a window that goes to the back, and force
+   feedback's effects: their parameters, states and errors. (What the motors do cannot be seen here;
    opos-dinput's host tests compute it.)
 
    It says what is wrong and ends with 0 only if nothing is. */
@@ -812,6 +812,75 @@ static void effects_playing(IDirectInputDevice8A *d)
     IS(IDirectInputEffect_Release(b), 0);
 }
 
+/* ------------------------------------------------ not in front ---- */
+
+static void to_front(int line, HWND w)
+{
+    int i;
+    ShowWindow(w, SW_SHOW);
+    SetForegroundWindow(w);
+    for (i = 0; i < 100 && GetForegroundWindow() != w; i++) {
+        dp_pump();
+        Sleep(10);
+    }
+    same(line, "in front", GetForegroundWindow() == w, 1);
+}
+
+/* A foreground device is lost as its window goes to the back, whether or
+   not the program asks it for anything. */
+static void behind(IDirectInputDevice8A *d)
+{
+    HWND a = dp_window("a"), b = dp_window("b");
+    HANDLE event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    DIEFFECT endless = constant_force(INFINITE);
+    IDirectInputEffect *e = NULL;
+    DIJOYSTATE2 s;
+    int i;
+
+    OK(IDirectInputDevice8_SetCooperativeLevel(d, a, DISCL_EXCLUSIVE | DISCL_FOREGROUND));
+    to_front(__LINE__, b);
+    HRIS(IDirectInputDevice8_Acquire(d), DIERR_OTHERAPPHASPRIO);
+
+    /* Its events do not go on. */
+    to_front(__LINE__, a);
+    OK(set_number(d, DIPROP_BUFFERSIZE, 16));
+    OK(IDirectInputDevice8_SetEventNotification(d, event));
+    OK(IDirectInputDevice8_Acquire(d));
+    to_front(__LINE__, b);
+    IS(WaitForSingleObject(event, 5000), WAIT_OBJECT_0);
+    press(buttons[0]);
+    IS(WaitForSingleObject(event, 200), WAIT_TIMEOUT);
+    to_front(__LINE__, a);
+    take(__LINE__, d, COUNT(events), 0, DIERR_INPUTLOST);
+    play(&at_rest);
+    HRIS(IDirectInputDevice8_Unacquire(d), DI_NOEFFECT);
+    OK(IDirectInputDevice8_SetEventNotification(d, NULL));
+    OK(set_number(d, DIPROP_BUFFERSIZE, 0));
+
+    /* An effect cannot be started, and one that plays ends. */
+    OK(IDirectInputDevice8_Acquire(d));
+    OK(IDirectInputDevice8_CreateEffect(d, &GUID_ConstantForce, &endless, &e, NULL));
+    if (e == NULL)
+        return;
+    to_front(__LINE__, b);
+    HRIS(IDirectInputEffect_Start(e, 1, 0), DIERR_NOTEXCLUSIVEACQUIRED);
+    to_front(__LINE__, a);
+    HRIS(IDirectInputDevice8_GetDeviceState(d, sizeof s, &s), DIERR_INPUTLOST);
+    OK(IDirectInputDevice8_Acquire(d));
+    OK(IDirectInputEffect_Start(e, 1, 0));
+    IS(status_of(e), DIEGES_PLAYING);
+    to_front(__LINE__, b);
+    for (i = 0; i < 500 && status_of(e) != 0; i++)
+        Sleep(10);
+    IS(status_of(e), 0);
+
+    IS(IDirectInputEffect_Release(e), 0);
+    OK(IDirectInputDevice8_SetCooperativeLevel(d, NULL, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND));
+    DestroyWindow(a);
+    DestroyWindow(b);
+    CloseHandle(event);
+}
+
 static void force_feedback(IDirectInputDevice8A *d)
 {
     HWND window = dp_window("dipad");
@@ -860,6 +929,7 @@ int main(void)
     ranges(d);
     buffered(d);
     unplugged(d);
+    behind(d);
     force_feedback(d);
     IS(IDirectInputDevice8_Release(d), 0);
     IDirectInput8_Release(di);
