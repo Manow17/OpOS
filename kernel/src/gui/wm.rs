@@ -241,6 +241,12 @@ pub fn screen() -> (i32, i32) {
     })
 }
 
+/// The screen has another size: the work area and the windows follow.
+#[allow(dead_code)] // Phase 8's pieces 14 and 23
+pub fn screen_changed() {
+    super::resize::changed(&mut WM.lock());
+}
+
 fn is_child(style: u32) -> bool {
     style & (WS_CHILD | WS_POPUP) == WS_CHILD
 }

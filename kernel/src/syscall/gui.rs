@@ -13,9 +13,6 @@ use crate::proc::{self, Process};
 use alloc::sync::Arc;
 use opos_winabi::gui as abi;
 
-/// STATUS_NO_SUCH_DEVICE.
-const NO_SUCH_DEVICE: NtStatus = 0xC000_000Eu32 as NtStatus;
-
 #[inline(never)]
 pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
     let r = call(number, f, p);
@@ -38,6 +35,9 @@ fn call(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
         abi::OP_MAP_SURFACE => map_surface(f, p),
         abi::OP_WAIT_DESKTOP => wait_desktop(f, p),
         abi::OP_SET_CURSOR_PLANE => set_cursor_plane(f, p),
+        abi::OP_PRESENT_MEMORY => present_memory(f, p),
+        abi::OP_LIST_MODES => crate::gui::resize::list_modes(f, p),
+        abi::OP_SET_MODE => crate::gui::resize::set_mode(f, p),
         n if n >= opos_winabi::user::REGISTER_CLASS => super::user::service(n, f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
@@ -143,6 +143,12 @@ fn present_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     }
     d.device.present_user(src, pitch, &list[..count], frame)?;
     Ok(SUCCESS)
+}
+
+/// OpPresentMemory(handle, PresentMemory*).
+fn present_memory(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let _ = (f, p);
+    Err(NOT_SUPPORTED) // Phase 8 piece 14
 }
 
 /// OpSetCursorPlane(handle, image* or 0, width, height, hot x, hot y).

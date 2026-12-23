@@ -1,6 +1,6 @@
 //! Device requests and volume information on handles:
-//! `NtDeviceIoControlFile` (the console's, the audio devices' and the
-//! controllers' requests; sockets have their own) and
+//! `NtDeviceIoControlFile` (the console's, the audio devices', the
+//! controllers' and the GPU's requests; sockets have their own) and
 //! `NtQueryVolumeInformationFile`.
 
 use super::file::{io_status, probe_iosb};
@@ -33,7 +33,7 @@ pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>)
         return Err(NOT_SUPPORTED);
     }
     let o = object(p, h)?;
-    if !matches!(o, Object::Console(_) | Object::Audio(_) | Object::Pads(_)) {
+    if !matches!(o, Object::Console(_) | Object::Audio(_) | Object::Pads(_) | Object::Gpu(_)) {
         return Err(INVALID_DEVICE_REQUEST);
     }
     if in_len > MAX_IO || out_len > MAX_IO {
@@ -52,6 +52,7 @@ pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>)
         Object::Console(c) => crate::wincon::ioctl(c, p, code, &data, &mut reply)?,
         Object::Audio(a) => crate::audio::ioctl(a, p, code, &data, &mut reply)?,
         Object::Pads(d) => crate::pads::ioctl(d, code, &data, &mut reply)?,
+        Object::Gpu(g) => crate::gpu::ioctl(g, p, code, &data, &mut reply)?,
         _ => return Err(INVALID_DEVICE_REQUEST),
     };
     if n > 0 {

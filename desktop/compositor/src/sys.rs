@@ -2,6 +2,7 @@
 //! heap, time, events) and win32u (the display and the cursor).
 
 use core::fmt;
+use opos_winabi::gui::PresentMemory;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -26,6 +27,7 @@ unsafe extern "system" {
     pub fn OpQueryDisplay(handle: usize, class: u32, out: *mut u8, len: u32, out_len: *mut u32) -> i32;
     pub fn OpWaitForFrame(handle: usize, after: u64, info: *mut u8, timeout: *const i64) -> i32;
     pub fn OpPresentDisplay(handle: usize, source: *const u8, pitch: usize, rects: *const i32, count: u32, frame: u64) -> i32;
+    pub fn OpPresentMemory(handle: usize, present: *const PresentMemory) -> i32;
     pub fn OpReadCursor(handle: usize, after: u64, cursor: *mut u8, timeout: *const i64) -> i32;
     pub fn OpSetCursorPlane(handle: usize, image: *const u32, width: u32, height: u32, hot_x: u32, hot_y: u32) -> i32;
 }

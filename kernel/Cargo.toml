@@ -19,6 +19,15 @@ opos-net = { path = "../net/stack" }
 opos-hda = { path = "../audio/hda" }
 opos-hid = { path = "../input/hid" }
 opos-xbox = { path = "../input/xbox" }
+opos-gputypes = { path = "../gpu/types" }
+opos-xe = { path = "../gpu/xe/engine" }
+opos-xe-model = { path = "../gpu/xe/model", optional = true }
+opos-edid = { path = "../desktop/edid" }
+
+[features]
+# The model of Xe-LP's engine in the chip's place (`opos.xe=model`), for the
+# test build.
+xe-model = ["dep:opos-xe-model"]
 
 [[bin]]
 name = "opos-kernel"

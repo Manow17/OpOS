@@ -2,7 +2,9 @@
 
 mod ctests;
 mod fat;
+mod gpu;
 mod gui;
+mod hwprobe;
 mod image_check;
 mod initrd;
 mod iso;
@@ -14,6 +16,7 @@ mod par;
 mod png;
 mod qemu;
 mod sound;
+mod stick;
 mod store;
 mod usbpeer;
 mod win32;
@@ -45,6 +48,16 @@ commands:
                    files and checked (OPOS_SOUND_ONLY narrows it)
   pads             only the pads step in QEMU: game controllers the harness or
                    a program plays (OPOS_PADS_ONLY narrows it)
+  gputest          only the GPU's steps in QEMU: the kernel's GPU tests, then the
+                   scenes, chains and renderers (OPOS_KTEST_ONLY=a,b: only
+                   these kernel tests; OPOS_GPU_SCENES=all: every scene)
+  warp             draw the GPU's test scenes with Direct3D 11 on WARP (Windows)
+                   and compare them with the stored pictures
+  xe-check         the Xe-LP instruction encodings against Intel's iga64.dll,
+                   where the host has it
+  frames           only the desktop's frame-rate tests, on a quiet PC
+  probe FILE       turn the text the probe stick showed into a recording of the
+                   GPU's registers
   installtest      only the install, power cut and recovery step in QEMU
                    (with Settings' static address kept across a reboot)
   guitest          only the desktop's screenshot and frame-time tests in QEMU,
@@ -74,12 +87,13 @@ commands:
 environment:
   OPOS_QEMU, OPOS_OVMF_CODE, OPOS_OVMF_VARS   override QEMU / firmware paths
   OPOS_ACCEL                                  QEMU accelerator (default: tcg)
-  OPOS_KTEST_ONLY=a,b                         ktest: run only the self-tests named
+  OPOS_KTEST_ONLY=a,b                         ktest, gputest: run only the self-tests named
   OPOS_GUI_DISPLAY=vga|virtio                 guitest/test: the desktop step on one display only
   OPOS_CTEST_ONLY=a,b                         ctest: only the C programs named
   OPOS_SOUND_ONLY=a,b/c                       sound/test: only these files (or file/scenario) of xtask/src/sound
   OPOS_SOUND_MACHINES=N                       sound/test: machines recorded at once (default 3)
   OPOS_PADS_ONLY, OPOS_PADS_MACHINES          pads/test: the same for xtask/src/pads
+  OPOS_GPU_SCENES=all                         gputest/test: every GPU scene in OpOS, not a third
   OPOS_CTEST_FRESH=1                          ctest/test: run every C program on Windows again
                                               (Windows's outcomes are kept in build/shared)
   OPOS_CTEST_MACHINES=N                       ctest/test: deal the C programs out to N machines (default 4)";
@@ -106,6 +120,11 @@ fn main() -> ExitCode {
         "guitest" => guitest(),
         "sound" => scenarios("sound"),
         "pads" => scenarios("pads"),
+        "gputest" => gputest(),
+        "warp" => gpu::warp::command(rest),
+        "xe-check" => gpu::xecheck::command(rest),
+        "frames" => gpu::frames::command(rest),
+        "probe" => hwprobe::command(rest),
         "installtest" => installtest(),
         "fuzz" => fuzz(rest),
         "run" => run(rest),
@@ -155,9 +174,11 @@ struct Binaries {
 /// Boot programs packed into the initrd (freestanding, no imports).
 const USER_PROGRAMS: &[&str] = &["hello", "utest", "crash", "spin", "ftest"];
 /// Windows programs of OpOS's own, packed into the initrd for the tests.
-const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w32own", "w32raw", "w32afd", "w32dns", "w32audio"];
+const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w32own", "w32raw", "w32afd", "w32dns", "w32audio", "w32gpu"];
 /// The desktop's programs (Phase 5), packed into the initrd.
 const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat", "store", "oppkg", "audiodg"];
+/// The GPU's test programs (Phase 8), packed into the initrd: package, programs.
+const GPU_PROGRAMS: &[(&str, &[&str])] = &[("opos-gpuscenes-exe", &["gpuscenes"]), ("opos-gpu-chains", &["gpuchain"]), ("opos-gpu-apps", &["cubes", "particles", "gpuresize"])];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -217,7 +238,7 @@ fn build() -> Result<Binaries, String> {
     step(&format!("Building the user programs and system DLLs ({USER_TARGET}, PE32+)"));
     let mut packages =
         vec!["--package", "opos-user", "--package", "opos-winsamples", "--package", "opos-winrunner", "--package", "opos-compositor", "--package", "opos-shell", "--package", "opos-terminal", "--package", "opos-opsh", "--package", "opos-taskmgr", "--package", "opos-settings", "--package", "opos-notepad", "--package", "opos-files", "--package", "opos-viewer", "--package", "opos-calc", "--package", "opos-nettools", "--package", "opos-store", "--package", "opos-oppkg", "--package", "opos-storeapp", "--package", "opos-audiodg"];
-    for (package, _) in SYSTEM_DLLS {
+    for package in SYSTEM_DLLS.iter().map(|(p, _)| p).chain(GPU_PROGRAMS.iter().map(|(p, _)| p)) {
         packages.extend(["--package", package]);
     }
     let status = cargo()
@@ -232,7 +253,7 @@ fn build() -> Result<Binaries, String> {
     let t = root().join("target");
     let out = t.join(USER_TARGET).join("release");
     let mut programs: Vec<(String, PathBuf)> =
-        USER_PROGRAMS.iter().chain(WIN_SAMPLES).chain(DESKTOP_PROGRAMS).map(|p| (format!("{p}.exe"), out.join(format!("{p}.exe")))).collect();
+        USER_PROGRAMS.iter().chain(WIN_SAMPLES).chain(DESKTOP_PROGRAMS).chain(GPU_PROGRAMS.iter().flat_map(|(_, p)| *p)).map(|p| (format!("{p}.exe"), out.join(format!("{p}.exe")))).collect();
     programs.extend(SYSTEM_DLLS.iter().map(|(_, d)| (format!("{d}.dll"), out.join(format!("{d}.dll")))));
     Ok(Binaries {
         loader: t.join("x86_64-unknown-uefi/release/opos-boot.efi"),
@@ -255,11 +276,39 @@ fn write(p: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 fn make_iso() -> Result<PathBuf, String> {
-    make_iso_with(build()?)
+    make_iso_with(&build()?, "opos")
 }
 
-fn make_iso_with(bins: Binaries) -> Result<PathBuf, String> {
-    step("Writing the EFI system partition and ISO image");
+/// [`make_iso`], and, once the checks that need it are ready, a second image
+/// `build/opos-xe-model.iso`: the kernel with the model of Xe-LP's engine
+/// (its feature `xe-model`), which the shipped one never has.
+fn make_test_isos() -> Result<PathBuf, String> {
+    if !gpu::kernel::on_the_model() {
+        return make_iso();
+    }
+    step("Building the kernel with the model of the GPU");
+    let status = cargo()
+        .args(["build", "--release", "--package", "opos-kernel", "--target", "x86_64-unknown-none", "--features", "xe-model"])
+        .status()
+        .map_err(|e| format!("running cargo: {e}"))?;
+    if !status.success() {
+        return Err("building the kernel with the model failed".into());
+    }
+    // The build that follows puts the shipped kernel in its place.
+    let built = root().join("target/x86_64-unknown-none/release/opos-kernel");
+    let kernel = read(&built)?;
+    let mut bins = build()?;
+    let iso = make_iso_with(&bins, "opos")?;
+    bins.kernel = out_dir().join("kernel-xe-model.elf");
+    write(&bins.kernel, &kernel)?;
+    make_iso_with(&bins, "opos-xe-model")?;
+    Ok(iso)
+}
+
+/// Writes `build/<name>.iso`, and the partition in it as `esp.img` for the
+/// shipped one.
+fn make_iso_with(bins: &Binaries, name: &str) -> Result<PathBuf, String> {
+    step(&format!("Writing the EFI system partition and ISO image ({name}.iso)"));
     let loader = read(&bins.loader)?;
     let kernel = read(&bins.kernel)?;
     let programs = bins.programs.iter().map(|(n, p)| Ok((n.clone(), read(p)?))).collect::<Result<Vec<_>, String>>()?;
@@ -276,8 +325,10 @@ fn make_iso_with(bins: Binaries) -> Result<PathBuf, String> {
     let iso = iso::build(&esp, "OPOS")?;
     let dir = out_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-    write(&dir.join("esp.img"), &esp)?;
-    let iso_path = dir.join("opos.iso");
+    if name == "opos" {
+        write(&dir.join("esp.img"), &esp)?;
+    }
+    let iso_path = dir.join(format!("{name}.iso"));
     write(&iso_path, &iso)?;
     println!(
         "    loader {} KiB, kernel {} KiB, initrd {} KiB ({} programs), ESP {} MiB, ISO {} MiB",
@@ -336,8 +387,28 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("COM tests on the host (GUIDs, reference counts, class factories)", &["opos-com"]),
     ("XAudio2 tests on the host (default matrices, formats and buffers against Windows's, X3DAudio, the volume meter, the reverb)", &["opos-xaudio2"]),
     ("Controller tests on the host (HID report descriptors, the Xbox pads' reports, XInput, HidP_*, DirectInput)", &["opos-hid", "opos-xbox", "opos-pads", "opos-xinput", "opos-hidp", "opos-dinput"]),
+    ("Shader tests on the host (the form, its checker, text and interpreter; the passes; the x86-64 compiler)", &["opos-gputypes", "opos-shader", "opos-shader-passes", "opos-jit", "opos-scene-shaders"]),
+    ("Software GPU tests on the host (texture formats, blocks and sampling, the rasterizer, every command against plain references)", &["opos-texture", "opos-raster", "opos-soft"]),
+    ("Graphics layer tests on the host (lists and their rules, lifetimes, the scenes against WARP's pictures, the compositor's GPU renderer, the crew)", &["opos-gpu", "opos-gpuscenes", "opos-render-gpu", "opos-crew"]),
+    ("Intel Xe-LP tests on the host (encodings, the compiler, state and batches, the driver on the model of the engine, the simulator)", &["opos-xe-isa", "opos-xe-compiler", "opos-xe-user", "opos-xe", "opos-xe-model", "opos-xe-eu"]),
+    ("Screen data tests on the host (EDID)", &["opos-edid"]),
     ("Runtime library tests on the host (formatting and scanning, mathematics, the heap, PE files and resources, unwinding, locales, DLL names)", &["opos-rtl"]),
 ];
+
+/// Features only the host's tests want: a package and `package/feature`.
+const HOST_FEATURES: &[(&str, &str)] = &[("opos-gpu", "opos-gpu/host")];
+
+/// Cargo's arguments that choose `packages`, with their [`HOST_FEATURES`].
+fn host_packages<'a>(packages: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    for package in packages {
+        args.extend(["--package", package]);
+        for (_, feature) in HOST_FEATURES.iter().filter(|(p, _)| *p == package) {
+            args.extend(["--features", feature]);
+        }
+    }
+    args
+}
 
 /// The host tests: all built at once, then run side by side. Returns the
 /// report's line.
@@ -345,9 +416,7 @@ fn host_tests() -> Result<String, String> {
     step("Building the host tests");
     let mut build = cargo();
     build.args(["test", "--quiet", "--release", "--no-run"]);
-    for package in HOST_TESTS.iter().flat_map(|(_, packages)| *packages) {
-        build.args(["--package", package]);
-    }
+    build.args(host_packages(HOST_TESTS.iter().flat_map(|(_, packages)| *packages).copied()));
     if !build.status().map_err(|e| e.to_string())?.success() {
         return Err("building the host tests failed".into());
     }
@@ -356,7 +425,7 @@ fn host_tests() -> Result<String, String> {
     let mut jobs: Vec<(&str, Vec<&str>)> = vec![("Host unit tests (FAT, ISO and initrd writers, PNG reader and writer, the network peer's framing and encoders, the UDP echo service)", vec!["test", "--quiet", "--package", "xtask"])];
     for (what, packages) in HOST_TESTS {
         let mut args = vec!["test", "--quiet", "--release"];
-        args.extend(packages.iter().flat_map(|p| ["--package", *p]));
+        args.extend(host_packages(packages.iter().copied()));
         jobs.push((what, args));
     }
     jobs.push(("A short fuzzing campaign with a fixed seed (an input that fails is in build/fuzz)", vec!["run", "--quiet", "--release", "--package", "opos-fuzz", "--", "--secs", "2"]));
@@ -379,12 +448,16 @@ fn host_tests() -> Result<String, String> {
     if !failed.is_empty() {
         return Err(format!("host tests failed:\n  {}", failed.join("\n  ")));
     }
-    Ok(format!("host tests: {} passed, 0 failed\n", results.iter().flatten().sum::<u64>()))
+    let mut report = format!("host tests: {} passed, 0 failed\n", results.iter().flatten().sum::<u64>());
+    // Those that waited for another piece, now that it is there.
+    let packages: Vec<&str> = HOST_TESTS.iter().flat_map(|(_, packages)| *packages).copied().collect();
+    report.push_str(&gpu::waits::host_tests(&packages)?);
+    Ok(report)
 }
 
 /// The steps in QEMU that run at the same time: together they take as long
 /// as the longest.
-const SIDE_BY_SIDE: &[&str] = &["kernel", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install", "pads"];
+const SIDE_BY_SIDE: &[&str] = &["kernel", "gpu-kernel", "gpu", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install", "pads"];
 /// The steps that then run alone, in this order: the shell's measures how
 /// idle the machine is, a busy PC leaves gaps in the sound step's
 /// recordings, and the Windows programs' fills the PC by itself.
@@ -407,7 +480,7 @@ fn test(args: &[String]) -> Result<(), String> {
     };
     let t0 = Instant::now();
     let mut report = host_tests()?;
-    make_iso()?;
+    make_test_isos()?;
     let _lock = par::test_lock()?;
     let side_by_side: Vec<&str> = SIDE_BY_SIDE.iter().copied().filter(|s| wanted(s)).collect();
     if one_by_one {
@@ -445,6 +518,10 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
         // The in-kernel self-tests on the shipped image, with a blank disk on
         // each kind of controller.
         "kernel" => kernel_tests(&q, &iso, &dir, &mut report)?,
+        // The GPU's kernel tests, with a start of their own.
+        "gpu-kernel" => report = gpu::kernel::step(&q, &dir)?,
+        // The GPU in programs and on the desktop.
+        "gpu" => report = gpu::step(&gpu::Run { q: &q, iso: &iso, dir: &dir })?,
         // The network: the stack against the harness's peer and slirp.
         "network-1" => network_run(&q, &iso, &dir, &mut report, 0)?,
         "network-2" => network_run(&q, &iso, &dir, &mut report, 1)?,
@@ -457,6 +534,9 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
         "install" => {
             step("Install to a blank NVMe disk, boot from it, power cut while writing, recovery");
             install_and_crash(&q, &iso, &dir, &mut report)?;
+            // The ISO as a USB stick, and the probe's machine.
+            report.push_str(&stick::run(&q, &iso, &dir)?);
+            report.push_str(&hwprobe::run(&q, &iso, &dir)?);
         }
         // What OpOS plays, recorded by QEMU's sound card.
         "sound" => report = sound::step(&sound::SOUND, &q, &iso, &dir, one_by_one)?,
@@ -498,6 +578,7 @@ fn boot_time(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Res
         monitor_port: None,
         qmp_port: None,
         vars: dir.join("boot-vars.fd"),
+        ..Default::default()
     })?;
     let mut s = qemu::Session::start(cmd, None, false)?;
     let ready = s.wait_for(|l| l.contains("OPOS-READY"), Duration::from_secs(90)).map(|_| s.elapsed());
@@ -536,6 +617,7 @@ fn shell(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<
         monitor_port: Some(port),
         qmp_port: None,
         vars: dir.join("shell-vars.fd"),
+        ..Default::default()
     })?;
     // A network device for `net` to list (its peer only listens).
     let peer = netpeer::Peer::listen()?;
@@ -571,10 +653,8 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
     // The USB disk (usb-storage on the xHCI controller), counted with the
     // others.
     let usb_disk = blank_disk(&dir.join("test-usb.img"))?;
-    // OPOS_KTEST_ONLY=a,b runs only the tests named (for working on one part;
-    // `+` separates them on the kernel's command line, where QEMU's option
-    // parser would take a comma).
-    let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
+    // OPOS_KTEST_ONLY=a,b runs only the tests named, for working on one part.
+    let only = ktest_only();
     let port = qemu::free_port()?;
     let mut cmd = q.command(&qemu::Machine {
         iso: Some(iso.to_path_buf()),
@@ -583,11 +663,12 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         cpus: TEST_CPUS,
         headless: true,
         scratch_disks: true,
-        cmdline: Some(format!("opos.test opos.fakes opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{} opos.long={:x<2000} opos.last", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+"))), "")),
+        cmdline: Some(format!("opos.test opos.fakes opos.inject opos.usb opos.netpeer opos.expect_cpus={TEST_CPUS} opos.expect_disks={} opos.expect_gpus=1 opos.expect_nics={}{} opos.long={:x<2000} opos.last", disks.len() + 1, netpeer::MODELS.len(), only.as_ref().map_or(String::new(), |o| format!(" opos.only={o}")), "")),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
         vars: dir.join("test-vars.fd"),
+        ..Default::default()
     })?;
     // USB: an xHCI controller with a keyboard, a mouse, a hub with a
     // tablet, a SuperSpeed device and a mass storage device.
@@ -743,7 +824,7 @@ const NET_RUNS: [(netpeer::Model, netpeer::Model); 2] = [(netpeer::Model::Virtio
 /// from [`NET_RUNS`].
 fn network_run(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String, run: usize) -> Result<(), String> {
     let secs = Duration::from_secs;
-    let only = env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace));
+    let only = ktest_only();
     let (on_peer, on_slirp) = &NET_RUNS[run];
     step(&format!("Network in QEMU: IPv4, IPv6, ARP, neighbour discovery, ICMP, UDP, TCP, DHCP, SLAAC and loopback against the network peer ({}) and slirp ({}), UDP echo and TCP services on the host", on_peer.name(), on_slirp.name()));
     let echo = netsvc::UdpEcho::start()?;
@@ -764,12 +845,13 @@ fn network_run(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String, run:
             tcp6.port,
             on_peer.name(),
             on_slirp.name(),
-            only.as_ref().map_or(String::new(), |o| format!(" opos.only={}", o.replace(',', "+")))
+            only.as_ref().map_or(String::new(), |o| format!(" opos.only={o}"))
         )),
         debug_exit: true,
         monitor_port: None,
         qmp_port: Some(port),
         vars: dir.join(format!("net-vars-{run}.fd")),
+        ..Default::default()
     })?;
     let mut peer = netpeer::Peer::listen_for(0, *on_peer)?;
     cmd.args(peer.qemu_args());
@@ -847,6 +929,25 @@ fn scenarios(name: &str) -> Result<(), String> {
     make_iso()?;
     print!("{}", run_step(name, false)?);
     Ok(())
+}
+
+/// The GPU's steps; only the kernel's where `OPOS_KTEST_ONLY` names tests.
+fn gputest() -> Result<(), String> {
+    make_test_isos()?;
+    let steps: &[&str] = if ktest_only().is_some() { &["gpu-kernel"] } else { &["gpu-kernel", "gpu"] };
+    let mut report = gpu::waits::waiting();
+    for name in steps {
+        report.push_str(&run_step(name, false)?);
+    }
+    print!("{report}");
+    Ok(())
+}
+
+/// The kernel tests `OPOS_KTEST_ONLY=a,b` names, as the kernel's command
+/// line has them (`+` separates them there: QEMU's option parser would take
+/// a comma).
+fn ktest_only() -> Option<String> {
+    env::var("OPOS_KTEST_ONLY").ok().filter(|o| !o.is_empty() && !o.contains(char::is_whitespace)).map(|o| o.replace(',', "+"))
 }
 
 fn ktest() -> Result<(), String> {
@@ -1053,6 +1154,7 @@ fn session(q: &qemu::Qemu, iso: Option<&Path>, disk: &Path, vars: &Path) -> Resu
         monitor_port: None,
         qmp_port: None,
         vars: vars.to_path_buf(),
+        ..Default::default()
     })?;
     // A network adapter on QEMU's user-mode network: the Network settings
     // step sets it a static address.
@@ -1310,6 +1412,7 @@ fn run(args: &[String]) -> Result<(), String> {
         monitor_port: None,
         qmp_port: None,
         vars: out_dir().join("run-vars.fd"),
+        ..Default::default()
     })?;
     cmd.args(sound::run_args(speakers));
     step("Starting QEMU (close the window or press Ctrl+C to stop)");

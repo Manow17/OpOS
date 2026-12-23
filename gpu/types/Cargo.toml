@@ -1,0 +1,13 @@
+[package]
+name = "opos-gputypes"
+description = "The words the graphics layer, its back ends and its users share: formats, descriptions, commands, a shader's form, a back end's interface (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../../win/abi" }

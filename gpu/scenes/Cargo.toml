@@ -1,0 +1,21 @@
+[package]
+name = "opos-gpuscenes"
+description = "Test scenes that together use every state of the graphics layer, with their references from Windows (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-gputypes = { path = "../types" }
+opos-shader = { path = "../shader" }
+opos-gpu = { path = "../layer" }
+opos-scene-shaders = { path = "shaders" }
+
+[dev-dependencies]
+opos-gpu = { path = "../layer", features = ["host"] }
+opos-crew = { path = "../../desktop/crew" }
+opos-soft = { path = "../soft" }

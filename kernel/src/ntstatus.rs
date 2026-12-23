@@ -20,6 +20,7 @@ pub const ACCESS_VIOLATION: NtStatus = s(0xC000_0005);
 pub const INVALID_HANDLE: NtStatus = s(0xC000_0008);
 pub const INVALID_CID: NtStatus = s(0xC000_000B);
 pub const INVALID_PARAMETER: NtStatus = s(0xC000_000D);
+pub const NO_SUCH_DEVICE: NtStatus = s(0xC000_000E);
 pub const NO_MEMORY: NtStatus = s(0xC000_0017);
 pub const CONFLICTING_ADDRESSES: NtStatus = s(0xC000_0018);
 pub const UNABLE_TO_DELETE_SECTION: NtStatus = s(0xC000_001B);
@@ -78,6 +79,7 @@ pub const DELETE_PENDING: NtStatus = s(0xC000_0056);
 pub const MEDIA_WRITE_PROTECTED: NtStatus = s(0xC000_00A2);
 pub const DEVICE_NOT_CONNECTED: NtStatus = s(0xC000_009D);
 pub const INVALID_DEVICE_STATE: NtStatus = s(0xC000_0184);
+pub const DEVICE_REMOVED: NtStatus = s(0xC000_02B6);
 pub const DEVICE_NOT_READY: NtStatus = s(0xC000_00A3);
 pub const CANNOT_DELETE: NtStatus = s(0xC000_0121);
 
@@ -111,6 +113,7 @@ pub fn name(status: NtStatus) -> &'static str {
         DISK_FULL => "STATUS_DISK_FULL",
         END_OF_FILE => "STATUS_END_OF_FILE",
         PROCESS_IS_TERMINATING => "STATUS_PROCESS_IS_TERMINATING",
+        DEVICE_REMOVED => "STATUS_DEVICE_REMOVED",
         _ => "NTSTATUS",
     }
 }

@@ -1,0 +1,20 @@
+[package]
+name = "opos-jit"
+description = "Shaders as x86-64 code for eight lanes (AVX2 and FMA) (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-gputypes = { path = "../types" }
+opos-shader = { path = "../shader" }
+
+[dev-dependencies]
+opos-shader = { path = "../shader", features = ["random"] }
+opos-scene-shaders = { path = "../scenes/shaders" }
+opos-shader-passes = { path = "../shader-passes" }
+opos-texture = { path = "../texture" }

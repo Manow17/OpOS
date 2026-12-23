@@ -75,7 +75,7 @@ pub fn count() -> u64 {
     CALLS.load(Ordering::Relaxed)
 }
 
-type SysResult = Result<NtStatus, NtStatus>;
+pub type SysResult = Result<NtStatus, NtStatus>;
 
 #[unsafe(no_mangle)]
 extern "C" fn opos_syscall_dispatch(frame: *mut InterruptFrame) {

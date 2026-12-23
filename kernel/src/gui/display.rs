@@ -52,8 +52,10 @@ use crate::drivers::virtio_gpu::{self, CursorPlane, GpuError, Scanout};
 use crate::mm::{uaccess, vmm};
 use crate::ntstatus::*;
 use crate::sched::{Mutex, WaitQueue};
+use super::screen::{Screen, ScreenMode};
 use crate::{boot, console, time};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -272,7 +274,7 @@ impl Device {
             flags: if self.is_owned() { abi::OWNED } else { 0 }
                 | if owner { abi::OWNER } else { 0 }
                 | if self.plane().is_some() { abi::CURSOR_PLANE } else { 0 },
-            reserved: 0,
+            mode_serial: 0,
         }
     }
 
@@ -736,4 +738,31 @@ impl Drop for DisplayHandle {
             self.device.release();
         }
     }
+}
+
+/// Takes `screen` in the place of the one in use.
+#[allow(dead_code)] // Phase 8's pieces 14, 20 and 21
+pub fn use_screen(screen: Arc<dyn Screen>) {
+    let _ = screen;
+    kwarn!("Display: another screen cannot be used yet");
+}
+
+/// The screen's vertical blank, at `time` (from an interrupt).
+#[allow(dead_code)] // Phase 8's pieces 14, 20 and 21
+pub fn vblank(time: u64) {
+    let _ = time;
+}
+
+/// The sizes the screen offers.
+#[allow(dead_code)] // Phase 8's pieces 14 and 23
+pub fn modes() -> Vec<ScreenMode> {
+    Vec::new()
+}
+
+/// Changes the screen's size, then tells the window manager
+/// (`wm::screen_changed`).
+#[allow(dead_code)] // Phase 8's pieces 14 and 23
+pub fn set_mode(mode: ScreenMode) -> Result<(), NtStatus> {
+    let _ = mode;
+    Err(NOT_SUPPORTED)
 }

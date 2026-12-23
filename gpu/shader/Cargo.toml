@@ -1,0 +1,17 @@
+[package]
+name = "opos-shader"
+description = "OpOS's shader form: the builder, the checker, the text form, the interpreter (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[features]
+# Random valid shaders, for the tests of this crate and of the compilers.
+random = []
+
+[dependencies]
+opos-gputypes = { path = "../types" }

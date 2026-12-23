@@ -893,6 +893,7 @@ fn run_on_opos(m: &Machines, n: usize, builds: &[&Build], common: &[(String, Vec
         monitor_port: None,
         qmp_port: None,
         vars: m.dir.join(format!("ctest{tag}-vars.fd")),
+        ..Default::default()
     })?;
     cmd.args(netpeer::slirp_args(netpeer::Model::VirtioNet));
     // The frame-level peer on a second link, an e1000e: it leases an

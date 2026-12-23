@@ -1,11 +1,13 @@
 //! opcomp.exe: the desktop's compositor.
 //!
-//! It owns the display, composes layers into a back buffer with
-//! `opos-gfx` and presents the rectangles that changed, once per tick of
+//! It owns the display, draws a scene of layers (`opos-gfx`) through a
+//! renderer (`render.rs`: the CPU's in `cpu.rs`, the GPU's in `gpu.rs`)
+//! and presents the rectangles that changed, once per tick of
 //! the display's frame clock, and the pointer as soon as the mouse moves
 //! (it follows the cursor of the kernel's raw input thread; `pointer.rs`). Windows of the
 //! kernel's window manager are layers whose pixels come from their
-//! surfaces (`windows.rs`). It shows:
+//! surfaces (`windows.rs`), and the chains of pictures some present
+//! (`chains.rs`). It shows:
 //!
 //! * `opcomp desktop`: the desktop: the desktop shell (opshell.exe) and
 //!   the windows of the programs it starts, until the shell ends
@@ -22,6 +24,9 @@
 //!   a kernel self-test (`selftest.rs`);
 //! * `opcomp`: a ten-second animation with a pointer that follows the
 //!   mouse.
+//!
+//! `--renderer=cpu` or `--renderer=gpu` before any of these says what
+//! draws.
 
 #![no_std]
 #![no_main]
@@ -29,12 +34,16 @@
 extern crate alloc;
 
 mod appscene;
+mod chains;
+mod cpu;
 mod desktop;
 mod display;
 mod notescene;
 mod filescene;
+mod gpu;
 mod pointer;
 mod realscene;
+mod render;
 mod scenes;
 mod selftest;
 mod shellscene;
@@ -60,7 +69,7 @@ pub extern "C" fn __CxxFrameHandler3() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> ! {
-    let args = sys::arguments();
+    let args = render::after_option(sys::arguments());
     let code = match args.split_once(' ').map_or(args, |x| x.0) {
         "test" => scenes::run_tests(args.split_once(' ').map_or("", |x| x.1.trim())),
         "selftest" => selftest::run(),

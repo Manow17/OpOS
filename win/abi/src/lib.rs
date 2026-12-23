@@ -23,7 +23,9 @@
 //! * [`audio`]: the audio devices' control codes between the kernel, the
 //!   mixer and the audio DLLs.
 //! * [`pads`]: game controllers' control codes.
-//! * [`plain`]: the two's structures as the bytes that cross.
+//! * [`gpu`]: the GPU device's control codes between the kernel, the
+//!   graphics layer and the compositor.
+//! * [`plain`]: these devices' structures as the bytes that cross.
 //! * [`rawinput`]: raw input, the clipped cursor and each thread's own.
 
 #![no_std]
@@ -32,6 +34,7 @@ pub mod afd;
 pub mod audio;
 pub mod find;
 pub mod frame;
+pub mod gpu;
 pub mod pads;
 pub mod plain;
 pub mod rawinput;
@@ -112,6 +115,17 @@ pub mod gui {
     /// STATUS_NOT_SUPPORTED if the display has no cursor plane (no
     /// [`CURSOR_PLANE`] in its flags). The display's owner only.
     pub const OP_SET_CURSOR_PLANE: u32 = 0x1028;
+    /// [`OpPresentMemory`]: shows a section made with `gpu::MEMORY_SCREEN`
+    /// once `ready` is reached and signals `gone` when the screen no longer
+    /// reads it. Returns at once; one present may wait, a second blocks. The
+    /// display's owner only.
+    pub const OP_PRESENT_MEMORY: u32 = 0x102B;
+    /// [`OpListModes`]: the sizes the screen offers, the preferred one
+    /// first; STATUS_BUFFER_TOO_SMALL (and how many there are) if they do
+    /// not fit in `room`.
+    pub const OP_LIST_MODES: u32 = 0x102C;
+    /// [`OpSetMode`]: changes the screen's size.
+    pub const OP_SET_MODE: u32 = 0x102D;
     /// One past the highest GUI service number.
     pub const END: u32 = super::user::END;
 
@@ -145,7 +159,9 @@ pub mod gui {
         /// `SCENE_*`.
         pub flags: u32,
         pub damage_count: u32,
-        pub reserved: u32,
+        /// The chain its client area shows (`gpu::SHOWN` has its picture);
+        /// 0: none.
+        pub chain: u32,
         /// Surface coordinates.
         pub damage: [[i32; 4]; SCENE_DAMAGE],
         /// Its client rectangle on the screen.
@@ -209,6 +225,15 @@ pub mod gui {
     /// [`DisplayInfo::flags`]: the display has a hardware cursor plane
     /// ([`OP_SET_CURSOR_PLANE`]).
     pub const CURSOR_PLANE: u32 = 4;
+    /// [`DisplayInfo::flags`]: the screen can show memory without a copy
+    /// ([`OP_PRESENT_MEMORY`]).
+    pub const FLIP: u32 = 8;
+    /// [`DisplayInfo::flags`]: the frame clock is the screen's own vertical
+    /// blank.
+    pub const VBLANK: u32 = 16;
+    /// [`DisplayInfo::flags`]: the screen's size can be changed
+    /// ([`OP_SET_MODE`]).
+    pub const MODES: u32 = 32;
 
     /// [`PlaneInfo::flags`]: the device shows the cursor plane.
     pub const PLANE_SHOWN: u32 = 1;
@@ -266,8 +291,29 @@ pub mod gui {
         /// The frame now under way.
         pub frame: u64,
         pub flags: u32,
-        pub reserved: u32,
+        /// Grows with every change of the mode: the owner then asks for all
+        /// this again and draws everything.
+        pub mode_serial: u32,
     }
+
+    #[repr(C)] #[derive(Clone, Copy)]
+    pub struct PresentMemory {
+        pub memory: u64, // a section made with MEMORY_SCREEN
+        pub offset: u64,
+        pub stride: u32,
+        pub format: u32, // DXGI's 87 or 88
+        pub ready: super::gpu::FencePoint, // shown once it is reached
+        pub gone: super::gpu::FencePoint, // signalled when the screen no longer reads it
+        pub frame: u64, // the frame it was composed for
+        pub count: u32, // 0: everything
+        pub reserved: u32,
+        pub rects: [[i32; 4]; 16],
+    }
+    #[repr(C)] #[derive(Clone, Copy)]
+    pub struct Mode { pub width: u32, pub height: u32, pub refresh_mhz: u32, pub flags: u32 } // 1: preferred, 2: current
+    pub type OpPresentMemory = extern "system" fn(display: usize, present: *const PresentMemory) -> i32;
+    pub type OpListModes = extern "system" fn(display: usize, modes: *mut Mode, room: u32, count: *mut u32) -> i32;
+    pub type OpSetMode = extern "system" fn(display: usize, mode: *const Mode) -> i32; // any process; the owner hears of it
 
     /// What OpWaitForFrame returns (32 bytes).
     #[repr(C)]
@@ -616,7 +662,7 @@ pub mod user {
     /// One past the last service (the compositor's scene services follow
     /// SET_PARENT's neighbours in `gui`, OP_WAIT_DESKTOP follows SHELL,
     /// OP_SET_CURSOR_PLANE follows it and CLIPBOARD comes last).
-    pub const END: u32 = 0x102B;
+    pub const END: u32 = 0x102E;
 
     /// SHELL: how the compositor shows window `hwnd` (a top-level window
     /// of the caller's process): `a` = `CA_*` flags | radius <<

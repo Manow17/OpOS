@@ -1,0 +1,22 @@
+[package]
+name = "opos-gpu"
+description = "OpOS's graphics layer: devices, resources, lists of commands, queues, fences, chains, over the software GPU or Xe-LP (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[features]
+# The system of host tests: plain memory and threads in \Device\Gpu's place.
+host = []
+
+[dependencies]
+opos-gputypes = { path = "../types" }
+opos-winabi = { path = "../../win/abi" }
+opos-shader = { path = "../shader" }
+opos-soft = { path = "../soft" }
+opos-xe-user = { path = "../xe/user" }
+opos-crew = { path = "../../desktop/crew" }

@@ -7458,7 +7458,7 @@ pub type OpSetMode = extern "system" fn(display: usize, mode: *const Mode) -> i3
 ```rust
 pub enum Outcome { Done, Fault { address: u64 }, Hung, Killed }
 #[derive(Clone, Copy)]
-pub struct Job { pub serial: u64, pub commands: u64, pub length: u64 }
+pub struct Job { pub serial: u64, pub commands: u64, pub length: u64 } // length 0: nothing to do
 
 /// An adapter's driver.
 pub trait Engine: Send + Sync {
@@ -7467,8 +7467,9 @@ pub trait Engine: Send + Sync {
     fn queue(&self, kind: u32, priority: u32, space: Arc<dyn Space>, done: Arc<dyn Done>) -> Result<Arc<dyn Queue>, NtStatus>;
     /// Time each kind of engine has worked, in units of 100 ns.
     fn busy(&self) -> [u64; 3];
-    /// Starts the engine again. Jobs of queues not killed run again if they
-    /// had not begun; one that had ends as `Hung`, and its device is lost.
+    /// Starts the engine again; one beside it that is healthy goes on. Jobs
+    /// of queues not killed run again if they had not begun; one that had
+    /// ends as `Hung`, and its device is lost: the kernel then kills its queues.
     fn reset(&self) -> Result<(), NtStatus>;
 }
 /// A device's GPU addresses.
@@ -7481,9 +7482,13 @@ pub trait Space: Send + Sync {
 pub trait Queue: Send + Sync {
     /// Jobs it takes now.
     fn room(&self) -> u32;
+    /// The serial of the last job the engine has begun, 0 before the first;
+    /// the default is for engines that cannot tell.
+    fn begun(&self) -> u64 { u64::MAX }
     /// Starts a job whose waits are over. Never blocks.
     fn submit(&self, job: Job) -> Result<(), NtStatus>;
-    /// Its jobs end as `Killed`; none is running when this returns.
+    /// Its jobs end as `Killed`, also one that hangs; none is running when
+    /// this returns.
     fn kill(&self);
 }
 /// Told of each job once, in the queue's order; may be called from an interrupt.
@@ -7622,9 +7627,16 @@ pub struct Layout {
 pub struct MipPlace { pub offset: u64, pub row: u32, pub slice: u64 } // bytes from row to row (of blocks), from depth to depth
 
 /// Memory the GPU and the program see.
-pub struct Memory { pub handle: u64, pub size: u64, pub cpu: *mut u8, pub address: u64 }
+pub struct Memory { pub handle: u64, pub size: u64, pub cpu: *mut u8, pub address: u64, pub owner: Option<Arc<dyn Owner>> }
 unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() { owner.free(self) }
+    }
+}
+/// Who takes a memory back when nothing holds it any more. Only the layer sets one.
+pub trait Owner: Send + Sync { fn free(&self, memory: &Memory); }
 #[derive(Clone)]
 pub struct Buffer { pub memory: Arc<Memory>, pub offset: u64, pub size: u64 }
 #[derive(Clone)]

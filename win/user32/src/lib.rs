@@ -15,6 +15,7 @@
 //! * [`text`]: DrawText and DrawTextEx.
 //! * [`controls`]: the standard controls (BUTTON, STATIC, EDIT, LISTBOX,
 //!   COMBOBOX, SCROLLBAR).
+//! * [`display`]: the screen's modes.
 //! * [`dialog`]: dialog boxes, the dialog manager; [`msgbox`]: MessageBox.
 //! * [`menu`]: menus, the menu bar, popup menus, accelerators;
 //!   [`clipboard`]: the clipboard.
@@ -35,6 +36,7 @@ pub mod class;
 pub mod clipboard;
 pub mod controls;
 pub mod dialog;
+pub mod display;
 pub mod focus;
 pub mod icon;
 pub mod input;

@@ -16,7 +16,9 @@ mod drivers;
 mod font;
 mod fs;
 mod fwcfg;
+mod gpu;
 mod gui;
+mod hwprobe;
 mod initrd;
 mod input;
 mod irq;
@@ -189,12 +191,18 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         functions,
         if drivers::pci::uses_ecam() { "ECAM (MCFG)" } else { "I/O ports" }
     );
+    if fwcfg::has_flag("opos.probe") {
+        hwprobe::run(); // mounts nothing and does not return
+    }
     // virtio-gpu, and the display moved onto it if it is the screen.
     if drivers::virtio_gpu::init() > 0 {
         if let Some(d) = gui::display::init_virtio() {
             kok!("Display: virtio-gpu, {}x{}, frame clock {} Hz on the TSC", d.width, d.height, gui::display::REFRESH_HZ);
         }
     }
+    // The GPU device, then the drivers behind it.
+    gpu::init();
+    drivers::xe::init();
     // The raw input thread routes what the drivers push from now on (the
     // cursor starts at the centre of the screen, which is known now).
     gui::router::start();

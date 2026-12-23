@@ -8,3 +8,6 @@ publish.workspace = true
 
 [lib]
 bench = false
+
+[dependencies]
+opos-gputypes = { path = "../../gpu/types" }

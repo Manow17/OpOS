@@ -82,12 +82,23 @@ pub struct Disk {
     pub bus: Bus,
 }
 
+/// QEMU's `pci-testdev`, whose memory BAR may be larger than 4 GiB.
+#[derive(Clone, Copy, Debug)]
+pub struct TestDevice {
+    pub membar_gb: u32,
+    /// The BAR has memory behind it (that much of the host's), so it can be
+    /// written and read.
+    pub backed: bool,
+}
+
 pub struct Machine {
     /// Boot CD (None: boot from the first disk).
     pub iso: Option<PathBuf>,
     pub disks: Vec<Disk>,
     pub memory_mb: u32,
     pub cpus: u32,
+    /// QEMU's `-cpu`: `max`, or `max,avx2=off,fma=off` for a machine without.
+    pub cpu: &'static str,
     pub headless: bool,
     /// The disks are a test's, thrown away after it.
     pub scratch_disks: bool,
@@ -100,13 +111,63 @@ pub struct Machine {
     pub qmp_port: Option<u16>,
     /// Writable copy of the firmware variable store.
     pub vars: PathBuf,
+    /// An image on a USB stick, which the machine starts from.
+    pub stick: Option<PathBuf>,
+    /// Shows the screen to VNC clients on this localhost TCP port (from
+    /// 5900 on). No window is opened.
+    pub vnc_port: Option<u16>,
+    pub testdev: Option<TestDevice>,
+}
+
+/// A machine of the tests without a disk; its user names what it starts from
+/// and `vars`.
+impl Default for Machine {
+    fn default() -> Machine {
+        Machine {
+            iso: None,
+            disks: Vec::new(),
+            memory_mb: crate::TEST_MEMORY_MB,
+            cpus: crate::TEST_CPUS,
+            cpu: "max",
+            headless: true,
+            scratch_disks: true,
+            cmdline: None,
+            debug_exit: false,
+            monitor_port: None,
+            qmp_port: None,
+            vars: PathBuf::new(),
+            stick: None,
+            vnc_port: None,
+            testdev: None,
+        }
+    }
+}
+
+impl Machine {
+    /// QEMU's arguments for what only a few machines have; none for the others.
+    fn extras(&self) -> Result<Vec<String>, String> {
+        let mut a = Vec::new();
+        if let Some(image) = &self.stick {
+            // A controller of its own: the machine may have usb_args' as well.
+            a.extend(["-blockdev".to_string(), format!("driver=raw,node-name=stick,file.driver=file,file.filename={}", image.display())]);
+            a.extend(["-device", "qemu-xhci,id=stick-xhci", "-device", "usb-storage,id=stick,bus=stick-xhci.0,drive=stick,bootindex=0"].map(String::from));
+        }
+        if let Some(port) = self.vnc_port {
+            let display = port.checked_sub(5900).ok_or(format!("a VNC port is 5900 or above, not {port}"))?;
+            a.extend(["-vnc".to_string(), format!("127.0.0.1:{display}")]);
+        }
+        if let Some(t) = self.testdev {
+            a.extend(["-device".to_string(), format!("pci-testdev,membar={}G{}", t.membar_gb, if t.backed { ",membar-backed=on" } else { "" })]);
+        }
+        Ok(a)
+    }
 }
 
 impl Qemu {
     pub fn command(&self, m: &Machine) -> Result<Command, String> {
         std::fs::copy(&self.firmware_vars, &m.vars).map_err(|e| format!("copying UEFI variable store: {e}"))?;
         let mut c = Command::new(&self.exe);
-        c.args(["-machine", "q35", "-cpu", "max", "-m", &format!("{}M", m.memory_mb), "-smp", &m.cpus.to_string()]);
+        c.args(["-machine", "q35", "-cpu", m.cpu, "-m", &format!("{}M", m.memory_mb), "-smp", &m.cpus.to_string()]);
         c.arg("-drive").arg(format!("if=pflash,format=raw,readonly=on,file={}", self.firmware_code.display()));
         c.arg("-drive").arg(format!("if=pflash,format=raw,file={}", m.vars.display()));
         if let Some(iso) = &m.iso {
@@ -117,7 +178,7 @@ impl Qemu {
         // loses no more of it; only the host losing power would.
         let cache = if m.scratch_disks { "unsafe" } else { "writeback" };
         for (i, d) in m.disks.iter().enumerate() {
-            let boot = if m.iso.is_none() && i == 0 { ",bootindex=0" } else { "" };
+            let boot = if m.iso.is_none() && m.stick.is_none() && i == 0 { ",bootindex=0" } else { "" };
             c.arg("-drive").arg(format!("id=disk{i},file={},format=raw,if=none,cache={cache}", d.path.display()));
             let device = match d.bus {
                 // The CD (if any) sits on ide.2; disks use the other ports.
@@ -157,6 +218,7 @@ impl Qemu {
         if let Some(cmdline) = &m.cmdline {
             c.arg("-fw_cfg").arg(format!("name=opt/opos/cmdline,string={cmdline}"));
         }
+        c.args(m.extras()?);
         Ok(c)
     }
 }
@@ -767,7 +829,7 @@ pub fn json_string(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{USB_DEVICES, device_add_arguments, input_events, mouse_index, usb_args, usb_storage_args};
+    use super::{Machine, TestDevice, USB_DEVICES, device_add_arguments, input_events, mouse_index, usb_args, usb_storage_args};
     use std::path::Path;
 
     #[test]
@@ -803,6 +865,16 @@ mod tests {
             device_add_arguments("usb-tablet,id=usb-tablet,bus=xhci.0,port=3.1,display=opos-vga"),
             r#"{"driver": "usb-tablet", "id": "usb-tablet", "bus": "xhci.0", "port": "3.1", "display": "opos-vga"}"#
         );
+    }
+
+    #[test]
+    fn a_machine_gets_only_what_it_asks_for() {
+        assert!(Machine::default().extras().unwrap().is_empty());
+        let m = Machine { stick: Some("build/opos.iso".into()), vnc_port: Some(5907), testdev: Some(TestDevice { membar_gb: 8, backed: true }), ..Machine::default() };
+        let a = m.extras().unwrap().join(" ");
+        assert!(a.contains("file.filename=build/opos.iso -device qemu-xhci,id=stick-xhci") && a.contains("drive=stick,bootindex=0"), "{a}");
+        assert!(a.ends_with("-vnc 127.0.0.1:7 -device pci-testdev,membar=8G,membar-backed=on"), "{a}");
+        assert!(Machine { vnc_port: Some(80), ..Machine::default() }.extras().is_err());
     }
 
     #[test]

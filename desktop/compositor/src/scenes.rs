@@ -58,6 +58,7 @@
 
 use crate::display::Display;
 use crate::pointer::Pointer;
+use crate::render::When;
 use crate::windows::Windows;
 use crate::{say, sys};
 use core::fmt;
@@ -249,25 +250,22 @@ pub fn run_tests(programs: &str) -> u32 {
 
     let (mut scene, ids) = layers_scene(d.width(), d.height());
     d.wait_frame();
-    let g = scene.compose(&mut d.target());
-    d.present(&g);
+    d.draw(&mut scene, When::Tick);
     shot("layers");
 
     let mut drawn = 0u64;
     for i in 0..10 {
         d.wait_frame();
         damage_step(&mut scene, &ids, i);
-        let g = scene.compose(&mut d.target());
-        drawn += g.area();
-        d.present(&g);
+        drawn += d.draw(&mut scene, When::Tick).region.area();
     }
-    let incremental = d.back.clone();
+    let incremental = d.picture();
     say!("opcomp: damage scene: 10 steps redrew {} pixels ({}% of 10 full frames)", drawn, drawn * 10 / (u64::from(d.width()) * u64::from(d.height())));
     shot("damage");
     d.wait_frame();
-    let g = scene.compose_full(&mut d.target());
-    d.present(&g);
-    if d.back != incremental {
+    scene.damage_all();
+    d.draw(&mut scene, When::Tick);
+    if d.picture() != incremental {
         say!("opcomp: FAILED: the damage-limited frame differs from the full redraw in memory");
         failures += 1;
     }
@@ -404,8 +402,7 @@ impl Cursor<'_> {
                 changed = true;
             }
             if changed {
-                let g = self.s.compose(&mut self.d.target());
-                self.d.present_now(&g);
+                self.d.draw(&mut self.s, When::Now);
             }
             self.last = (c.time, c.routed, woke, sys::now());
         }
@@ -451,8 +448,8 @@ fn cursor_tests(d: &mut Display) -> u32 {
     let (_, c) = d.read_cursor(0, Some(0));
     let p = Pointer::new(&mut s, c.x, c.y);
     d.wait_frame();
-    let g = s.compose_full(&mut d.target());
-    d.present(&g);
+    s.damage_all();
+    d.draw(&mut s, When::Tick);
     let model = (p.x, p.y);
     let mut c = Cursor { d, s, p, button, button_rect, pressed: false, model, failures: 0, c, last: (0, 0, 0, 0), times: Vec::new() };
     c.shot("cursor-start", true);
@@ -547,8 +544,7 @@ fn animation(d: &mut Display, frames: u32, report: bool, pointer: bool) -> u32 {
     let mut p = pointer.then(|| Pointer::new(&mut s, cursor.x, cursor.y));
 
     d.wait_frame();
-    let g = s.compose(&mut d.target());
-    d.present(&g);
+    d.draw(&mut s, When::Tick);
     // The scene's first frame is drawn whole and may take longer than a
     // frame; the measured frames start from the tick after it, so the
     // figures count only ticks missed between animation frames.
@@ -569,8 +565,7 @@ fn animation(d: &mut Display, frames: u32, report: bool, pointer: bool) -> u32 {
             let (_, c) = d.read_cursor(cursor.serial, Some(-wait.max(1)));
             cursor = c;
             if p.follow(&mut s, &c) {
-                let g = s.compose(&mut d.target());
-                d.present_now(&g);
+                d.draw(&mut s, When::Now);
             }
         }
         let f = d.wait_frame();
@@ -586,14 +581,12 @@ fn animation(d: &mut Display, frames: u32, report: bool, pointer: bool) -> u32 {
             img.fill_rect(Rect::new(0, 0, fill as i32, 12), ACCENT);
         }
         s.damage_content(bar, Rect::new(0, 0, fill as i32, 12));
-        let g = s.compose(&mut d.target());
-        let t1 = sys::now();
-        d.present(&g);
-        let t2 = sys::now();
+        let changed = sys::now() - t0;
+        let g = d.draw(&mut s, When::Tick);
         late.push(sys::us(t0.saturating_sub(f.start)));
-        compose.push(sys::us(t1 - t0));
-        present.push(sys::us(t2 - t1));
-        damage.push(g.area());
+        compose.push(sys::us(changed + g.compose));
+        present.push(sys::us(g.present));
+        damage.push(g.region.area());
         skipped += f.skipped;
     }
     if report {
@@ -612,22 +605,19 @@ fn animation(d: &mut Display, frames: u32, report: bool, pointer: bool) -> u32 {
         );
         // The whole screen, composed and presented (the worst case).
         let reps = 5;
-        let t0 = sys::now();
-        let mut px = 0;
+        let (mut px, mut compose, mut present) = (0, 0, 0);
         for _ in 0..reps {
-            s.compose_full(&mut d.target());
+            s.damage_all();
+            let g = d.draw(&mut s, When::Tick);
             px += s.stats.pixels_drawn;
+            compose += g.compose;
+            present += g.present;
         }
-        let t1 = sys::now();
-        for _ in 0..reps {
-            d.present_rects(&[[0, 0, w as i32, h as i32]]);
-        }
-        let t2 = sys::now();
-        let cu = sys::us(t1 - t0) / reps;
-        let pu = sys::us(t2 - t1) / reps;
+        let cu = sys::us(compose) / reps;
+        let pu = sys::us(present) / reps;
         say!(
             "OPOS-METRIC gui_full_frame width={w} height={h} compose_us={cu} present_us={pu} layer_mpix_per_s={} overdraw_pct={}",
-            px / sys::us(t1 - t0).max(1),
+            px / sys::us(compose).max(1),
             px * 100 / (u64::from(w) * u64::from(h) * reps)
         );
     }
@@ -646,8 +636,7 @@ fn settle(d: &mut Display, s: &mut Scene, win: &mut Windows) {
             break;
         }
         d.wait_frame();
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(s, When::Tick);
     }
 }
 
@@ -676,8 +665,8 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
         return 1;
     }
     d.wait_frame();
-    let g = s.compose_full(&mut d.target());
-    d.present(&g);
+    s.damage_all();
+    d.draw(&mut s, When::Tick);
     // Until the program has drawn its windows: one frame per tick.
     let mut frames = 0;
     while !sys::signalled(painted) {
@@ -692,15 +681,13 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
         }
         d.wait_frame();
         win.update(&mut s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
     }
     // Then until the scene stops changing (100 ms without a change) and
     // the windows have opened.
     settle(d, &mut s, &mut win);
     d.wait_frame();
-    let g = s.compose(&mut d.target());
-    d.present(&g);
+    d.draw(&mut s, When::Tick);
     say!("opcomp: windows scene: {} windows", win.count());
     shot("windows");
 
@@ -724,12 +711,11 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
         let f = d.wait_frame();
         let t0 = sys::now();
         let changed = win.update(&mut s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        let t1 = sys::now();
-        d.present(&g);
-        if changed && !g.is_empty() {
-            compose.push(sys::us(t1 - t0));
-            damage.push(g.area());
+        let applied = sys::now() - t0;
+        let g = d.draw(&mut s, When::Tick);
+        if changed && !g.region.is_empty() {
+            compose.push(sys::us(applied + g.compose));
+            damage.push(g.region.area());
             layers.push(win.count() as u64);
             skipped += f.skipped;
         }
@@ -737,21 +723,20 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
     // The last changes, then the screen as damage-limited frames left it.
     settle(d, &mut s, &mut win);
     d.wait_frame();
-    let g = s.compose(&mut d.target());
-    d.present(&g);
-    let incremental = d.back.clone();
+    d.draw(&mut s, When::Tick);
+    let incremental = d.picture();
     // The whole screen with the windows, composed (the worst case); it
     // must equal what the damage-limited frames left.
     let reps = 5;
-    let t0 = sys::now();
-    let mut g = s.compose_full(&mut d.target());
-    for _ in 1..reps {
-        g = s.compose_full(&mut d.target());
+    let mut full = 0;
+    for _ in 0..reps {
+        s.damage_all();
+        full += d.draw(&mut s, When::Tick).compose;
     }
-    let full = sys::us(sys::now() - t0) / reps;
-    d.present(&g);
-    if d.back != incremental {
-        let n = d.back.iter().zip(&incremental).filter(|(a, b)| a != b).count();
+    let full = sys::us(full) / reps;
+    let whole = d.picture();
+    if whole != incremental {
+        let n = whole.iter().zip(&incremental).filter(|(a, b)| a != b).count();
         say!("opcomp: FAILED: after the animation the damage-limited frame differs from the full redraw in {n} pixels");
         failures += 1;
     }
@@ -762,8 +747,7 @@ pub fn windows_scene(d: &mut Display, program: &str) -> u32 {
     for _ in 0..60 * 30 {
         d.wait_frame();
         win.update(&mut s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
         code = sys::exit_code(proc_);
         if code.is_some() {
             break;
@@ -830,8 +814,7 @@ impl Driven<'_> {
             changed = true;
         }
         if changed {
-            let g = self.s.compose(&mut self.d.target());
-            self.d.present_now(&g);
+            self.d.draw(&mut self.s, When::Now);
         }
         changed
     }
@@ -872,7 +855,7 @@ impl Driven<'_> {
         if x < 0 || y < 0 || x >= w || y >= h {
             return 0;
         }
-        self.d.back[(y * w + x) as usize]
+        self.d.picture()[(y * w + x) as usize]
     }
 
     /// Moves the cursor to (x, y) with relative moves of at most 200
@@ -944,8 +927,8 @@ pub fn input_scene(d: &mut Display, program: &str) -> u32 {
     let p = Pointer::new(&mut s, c.x, c.y);
     win.pointer(&mut s, c.x, c.y, c.buttons != 0);
     d.wait_frame();
-    let g = s.compose_full(&mut d.target());
-    d.present(&g);
+    s.damage_all();
+    d.draw(&mut s, When::Tick);
     let mut r = Driven { d, s, win, p, c, failures: 0, seen: 0 };
     let end = sys::now() + 120 * sys::frequency();
     while !sys::signalled(painted) {
@@ -1054,8 +1037,8 @@ pub fn text_scene(d: &mut Display, program: &str) -> u32 {
         return 1;
     }
     d.wait_frame();
-    let g = s.compose_full(&mut d.target());
-    d.present(&g);
+    s.damage_all();
+    d.draw(&mut s, When::Tick);
     let mut frames = 0;
     while !sys::signalled(painted) {
         if let Some(code) = sys::exit_code(proc_) {
@@ -1069,21 +1052,18 @@ pub fn text_scene(d: &mut Display, program: &str) -> u32 {
         }
         d.wait_frame();
         win.update(&mut s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
     }
     settle(d, &mut s, &mut win);
     d.wait_frame();
-    let g = s.compose(&mut d.target());
-    d.present(&g);
+    d.draw(&mut s, When::Tick);
     shot("text");
     sys::set_event(close);
     let mut code = None;
     for _ in 0..60 * 30 {
         d.wait_frame();
         win.update(&mut s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
         code = sys::exit_code(proc_);
         if code.is_some() {
             break;
@@ -1120,8 +1100,7 @@ fn switch_mode(d: &mut Display, s: &mut Scene, win: &mut Windows, light: bool) -
     for _ in 0..60 * 30 {
         d.wait_frame();
         win.update(s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(s, When::Tick);
         code = sys::exit_code(p);
         if code.is_some() && win.desktop() & modes == want {
             break;
@@ -1139,8 +1118,7 @@ fn switch_mode(d: &mut Display, s: &mut Scene, win: &mut Windows, light: bool) -
 /// Shows shot `name` of the scene as it is now.
 fn shot_now(d: &mut Display, s: &mut Scene, name: &str) {
     d.wait_frame();
-    let g = s.compose(&mut d.target());
-    d.present(&g);
+    d.draw(s, When::Tick);
     shot(name);
 }
 
@@ -1160,8 +1138,7 @@ fn until_set(d: &mut Display, s: &mut Scene, win: &mut Windows, e: usize, proc_:
         }
         d.wait_frame();
         win.update(s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(s, When::Tick);
     }
     true
 }
@@ -1212,16 +1189,15 @@ pub fn dialogs_scene(d: &mut Display, program: &str) -> u32 {
         return 1;
     }
     d.wait_frame();
-    let g = s.compose_full(&mut d.target());
-    d.present(&g);
+    s.damage_all();
+    d.draw(&mut s, When::Tick);
     for (k, name) in DIALOG_SCENES.iter().enumerate() {
         if !until_set(d, &mut s, &mut win, ready[k], proc_, program, &alloc::format!("show its {name} state")) {
             return 1;
         }
         settle(d, &mut s, &mut win);
         d.wait_frame();
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
         shot(name);
         // The menus and the dialog in the light mode too, switched while
         // they are open.
@@ -1240,8 +1216,7 @@ pub fn dialogs_scene(d: &mut Display, program: &str) -> u32 {
     for _ in 0..60 * 30 {
         d.wait_frame();
         win.update(&mut s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
         code = sys::exit_code(proc_);
         if code.is_some() {
             break;
@@ -1291,15 +1266,14 @@ pub fn controls_scene(d: &mut Display, program: &str) -> u32 {
         return 1;
     }
     d.wait_frame();
-    let g = s.compose_full(&mut d.target());
-    d.present(&g);
+    s.damage_all();
+    d.draw(&mut s, When::Tick);
     if !until_set(d, &mut s, &mut win, painted, proc_, program, "draw its window") {
         return 1;
     }
     settle(d, &mut s, &mut win);
     d.wait_frame();
-    let g = s.compose(&mut d.target());
-    d.present(&g);
+    d.draw(&mut s, When::Tick);
     shot("controls");
     // The light mode, switched while the program runs; then dark again.
     if !switch_mode(d, &mut s, &mut win, true) {
@@ -1315,16 +1289,14 @@ pub fn controls_scene(d: &mut Display, program: &str) -> u32 {
     }
     settle(d, &mut s, &mut win);
     d.wait_frame();
-    let g = s.compose(&mut d.target());
-    d.present(&g);
+    d.draw(&mut s, When::Tick);
     shot("controls-dropped");
     sys::set_event(close);
     let mut code = None;
     for _ in 0..60 * 30 {
         d.wait_frame();
         win.update(&mut s, None, d.frame);
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
         code = sys::exit_code(proc_);
         if code.is_some() {
             break;

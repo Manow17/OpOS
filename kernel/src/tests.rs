@@ -25,9 +25,13 @@ type TestResult = Result<(), String>;
 
 mod asyncio;
 mod audio;
+mod chain;
+mod devmem;
 mod display;
+mod gpu;
 mod hda;
 mod input;
+mod modes;
 mod net;
 mod netdns;
 mod netstack;
@@ -44,6 +48,7 @@ mod usb_storage;
 mod virtio_gpu;
 mod windows;
 mod xbox;
+mod xe;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -77,6 +82,9 @@ type Tests = &'static [(&'static str, fn() -> TestResult)];
 
 /// Phase 7's tests: a list in each piece's own file.
 const PHASE7: &[Tests] = &[priority::TESTS, timers::TESTS, hda::TESTS, audio::TESTS, pads::TESTS, xbox::TESTS, rawinput::TESTS];
+
+/// Phase 8's tests, which run in a start of their own (`opos.gpustep`).
+const PHASE8: &[Tests] = &[gpu::TESTS, devmem::TESTS, chain::TESTS, modes::TESTS, xe::TESTS];
 
 const TESTS: Tests = &[
     ("boot_memory_map_is_sorted_and_disjoint", boot_memory_map_is_sorted_and_disjoint),
@@ -344,7 +352,14 @@ pub fn run_all() -> ! {
     let only = fwcfg::value("opos.only");
     let chosen = |name: &str| only.is_none_or(|o| o.split('+').any(|x| x == name));
     // The network step's machine runs the network tests, and only them.
-    let tables: Vec<Tests> = if fwcfg::has_flag("opos.netstep") { vec![NET_TESTS] } else { [TESTS].iter().chain(PHASE7).copied().collect() };
+    // So does the GPU step's.
+    let tables: Vec<Tests> = if fwcfg::has_flag("opos.netstep") {
+        vec![NET_TESTS]
+    } else if fwcfg::has_flag("opos.gpustep") {
+        PHASE8.to_vec()
+    } else {
+        [TESTS].iter().chain(PHASE7).copied().collect()
+    };
     let tests = || tables.iter().copied().flatten().filter(|(n, _)| chosen(n));
     kprintln!("OPOS-TEST-BEGIN count={}", tests().count());
     let (mut pass, mut fail) = (0, 0);

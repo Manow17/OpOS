@@ -1,6 +1,6 @@
 //! Structures that cross between the kernel and programs as bytes.
 
-use crate::{audio, pads};
+use crate::{audio, gpu, gui, pads};
 
 /// A structure of numbers without hidden padding, for which every pattern
 /// of bytes is a value: what a device call takes and gives.
@@ -65,3 +65,31 @@ plain!(
     audio::StreamDone,
 );
 plain!(pads::Pads, pads::Pad, pads::PadState, pads::ReportRequest, pads::Rumble, pads::WaitPads, pads::PadsNow, pads::Inject);
+plain!(
+    gpu::Adapter,
+    gpu::Adapters,
+    gpu::OpenAdapter,
+    gpu::NewMemory,
+    gpu::NewHandle,
+    gpu::Bind,
+    gpu::NewQueue,
+    gpu::QueueId,
+    gpu::FencePoint,
+    gpu::Submit,
+    gpu::NewFence,
+    gpu::WaitPoints,
+    gpu::Waited,
+    gpu::FenceEvent,
+    gpu::DeviceState,
+    gpu::AskFigures,
+    gpu::Figures,
+    gpu::NewChain,
+    gpu::ChainId,
+    gpu::Present,
+    gpu::AskChain,
+    gpu::Shown,
+    gpu::Release,
+    gpu::Look,
+    gui::PresentMemory,
+    gui::Mode,
+);

@@ -44,4 +44,4 @@ pub mod wallpaper;
 pub use image::{Image, Target};
 pub use rect::Rect;
 pub use region::Region;
-pub use scene::{Content, Layer, Scene};
+pub use scene::{Content, Frame, Layer, Scene};

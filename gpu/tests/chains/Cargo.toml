@@ -1,0 +1,19 @@
+[package]
+name = "opos-gpu-chains"
+description = "gpuchain.exe: a window that presents whole pictures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gpuchain"
+path = "src/gpuchain.rs"
+test = false
+bench = false
+
+[dependencies]
+opos-dllrt = { path = "../../../win/dllrt" }
+opos-dllmem = { path = "../../../win/dllmem" }
+opos-winabi = { path = "../../../win/abi" }
+opos-gpu = { path = "../../layer" }

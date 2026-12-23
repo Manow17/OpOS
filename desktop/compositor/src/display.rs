@@ -1,17 +1,21 @@
 //! The display as the compositor sees it: owned, with a back buffer the
-//! frame is composed into, presented rectangle by rectangle.
+//! CPU renderer (`cpu.rs`) composes frames into, presented rectangle by
+//! rectangle. `render.rs` draws on it through either renderer.
 //!
 //! A display with a hardware cursor plane ([`abi::CURSOR_PLANE`]) shows
 //! the pointer there instead of in a layer: the kernel moves it as the
 //! cursor moves (`pointer.rs` gives it the image).
 
+use crate::render::Renderer;
 use crate::sys;
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use opos_gfx::{Image, Rect, Region, Target};
-use opos_winabi::gui::{self as abi, CursorInfo, DisplayInfo, FrameInfo, PlaneInfo};
+use opos_winabi::gui::{self as abi, CursorInfo, DisplayInfo, FrameInfo, PlaneInfo, PresentMemory};
 
 /// The owner's handle while the display has a cursor plane (0: none).
 static PLANE: AtomicUsize = AtomicUsize::new(0);
@@ -70,6 +74,8 @@ pub struct Display {
     pub frame: u64,
     /// When that frame began (performance counter).
     pub frame_start: u64,
+    /// What draws on it, chosen at the first frame (`render.rs`).
+    pub renderer: RefCell<Option<Box<dyn Renderer>>>,
 }
 
 /// Opens the display, as its owner with `acquire`. The info, or the
@@ -99,7 +105,7 @@ impl Display {
         if info.flags & abi::CURSOR_PLANE != 0 {
             PLANE.store(handle, Ordering::Release);
         }
-        Ok(Display { handle, info, back: vec![0u32; n], staging, frame: info.frame, frame_start: 0 })
+        Ok(Display { handle, info, back: vec![0u32; n], staging, frame: info.frame, frame_start: 0, renderer: RefCell::new(None) })
     }
 
     pub fn width(&self) -> u32 {
@@ -202,6 +208,14 @@ impl Display {
         let rects: Vec<[i32; 4]> = region.rects().iter().map(|r| [r.x0, r.y0, r.x1, r.y1]).collect();
         let frame = self.current_frame();
         self.present_rects_for(&rects, frame)
+    }
+
+    /// Shows a picture that lies in GPU memory, once it is drawn, without
+    /// copying it here (OpPresentMemory). Returns the NTSTATUS.
+    #[allow(dead_code)] // The GPU renderer's (Phase 8, piece 13).
+    pub fn present_memory(&mut self, p: &PresentMemory) -> i32 {
+        // SAFETY: a valid structure; the kernel checks what it names.
+        unsafe { sys::OpPresentMemory(self.handle, p) }
     }
 }
 

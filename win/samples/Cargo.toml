@@ -60,6 +60,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "w32gpu"
+path = "src/bin/w32gpu.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "w32audio"
 path = "src/bin/w32audio/main.rs"
 test = false

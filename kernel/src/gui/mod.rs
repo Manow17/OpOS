@@ -11,7 +11,9 @@ pub mod input;
 pub mod paint;
 pub mod queue;
 pub mod rawinput;
+pub mod resize;
 pub mod router;
+pub mod screen;
 pub mod wm;
 
 /// Called as user thread `t` ends: its windows go, and messages sent to it

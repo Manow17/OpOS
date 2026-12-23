@@ -12,6 +12,8 @@
 //! `cargo xtask test` runs a short campaign (a fixed seed, a few seconds a
 //! target); `cargo xtask fuzz` a long one.
 
+mod blocks;
+mod edid;
 mod engine;
 mod hda;
 mod heap;
@@ -19,9 +21,12 @@ mod hid;
 mod msg;
 mod net;
 mod rng;
+mod shader;
 mod wav;
 mod wire;
 mod xbox;
+mod xebatch;
+mod xeisa;
 
 use engine::Target;
 use std::process::ExitCode;
@@ -36,7 +41,7 @@ fn targets() -> Vec<Box<dyn Target>> {
     v.push(Box::new(msg::Http));
     v.push(Box::new(msg::Zip));
     v.push(Box::new(msg::Inflate));
-    for more in [wav::targets, hid::targets, xbox::targets, hda::targets] {
+    for more in [wav::targets, hid::targets, xbox::targets, hda::targets, edid::targets, shader::targets, blocks::targets, xeisa::targets, xebatch::targets] {
         v.extend(more());
     }
     v

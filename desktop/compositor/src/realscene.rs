@@ -97,10 +97,11 @@ impl Run<'_> {
     fn client_hash(&self, title: &str) -> u64 {
         let Some(c) = self.win.client_of(title) else { return 0 };
         let w = self.d.width() as i32;
+        let picture = self.d.picture();
         let mut h: u64 = 0xCBF2_9CE4_8422_2325;
         for y in c[1].max(0)..c[3].min(self.d.height() as i32) {
             for x in c[0].max(0)..c[2].min(w) {
-                h = (h ^ u64::from(self.d.back[(y * w + x) as usize])).wrapping_mul(0x0100_0000_01B3);
+                h = (h ^ u64::from(picture[(y * w + x) as usize])).wrapping_mul(0x0100_0000_01B3);
             }
         }
         h

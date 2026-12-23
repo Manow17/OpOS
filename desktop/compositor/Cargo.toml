@@ -14,6 +14,10 @@ bench = false
 
 [dependencies]
 opos-gfx = { path = "../gfx" }
+opos-crew = { path = "../crew" }
+opos-gputypes = { path = "../../gpu/types" }
+opos-gpu = { path = "../../gpu/layer" }
+opos-render-gpu = { path = "../render-gpu" }
 opos-font = { path = "../font" }
 opos-winabi = { path = "../../win/abi" }
 opos-dllrt = { path = "../../win/dllrt" }

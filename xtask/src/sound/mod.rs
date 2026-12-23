@@ -470,6 +470,7 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
         monitor_port: None,
         qmp_port: Some(port),
         vars: dir.join(format!("{file}-vars.fd")),
+        ..Default::default()
     })?;
     cmd.args(card_args(s.card, s.rate, &wav)).args(s.qemu);
     let pads = if s.pads { Some(Pads::listen()?) } else { None };

@@ -339,6 +339,18 @@ impl Drop for Segment {
     }
 }
 
+/// Whether a device may use a section's pages.
+#[allow(dead_code)] // Phase 8's pieces 2 and 14 read them
+pub enum Pages {
+    /// No: they come and go as views need them, or are another device's.
+    Plain,
+    /// Yes: they never move (`\Device\Gpu`'s MEMORY made the section).
+    /// The frames, in order.
+    Resident(Arc<[u64]>),
+    /// Yes, and the screen's hardware can show them (MEMORY_SCREEN).
+    Screen(Arc<[u64]>),
+}
+
 /// A section object's data: what its views map.
 pub struct DataSection {
     pub segment: Arc<Segment>,
@@ -346,6 +358,7 @@ pub struct DataSection {
     pub size: u64,
     /// The section's page protection: the most its views may have.
     pub prot: u32,
+    pub pages: Pages,
     /// The file the section was made from. As on Windows, the file object
     /// stays open (and its share access with it) while the section lives.
     _file: Option<Arc<File>>,
@@ -355,14 +368,24 @@ impl DataSection {
     /// A section of `size` bytes of memory.
     pub fn memory(size: u64, prot: u32, reserve: bool) -> Result<Arc<DataSection>, NtStatus> {
         let segment = Segment::memory(size.div_ceil(PAGE_SIZE), reserve)?;
-        Ok(Arc::new(DataSection { segment, size, prot, _file: None }))
+        Ok(Arc::new(DataSection { segment, size, prot, pages: Pages::Plain, _file: None }))
     }
 
-    /// A read-write section of `size` bytes of memory that a device reads
-    /// too, and its frames (see [`Segment::resident`]).
+    /// A read-write section of `size` bytes of memory that the sound card
+    /// reads too, and its frames (see [`Segment::resident`]). No other
+    /// device may use it.
     pub fn resident(size: u64, limit: u64) -> Result<(Arc<DataSection>, Vec<u64>), NtStatus> {
         let (segment, frames) = Segment::resident(size.div_ceil(PAGE_SIZE), limit)?;
-        Ok((Arc::new(DataSection { segment, size, prot: prot::READWRITE, _file: None }), frames))
+        Ok((Arc::new(DataSection { segment, size, prot: prot::READWRITE, pages: Pages::Plain, _file: None }), frames))
+    }
+
+    /// A read-write section of `size` bytes of memory whose pages a GPU may
+    /// use, and show if it is for the `screen`.
+    #[allow(dead_code)] // Phase 8's piece 2 makes them
+    pub fn for_gpu(size: u64, screen: bool) -> Result<Arc<DataSection>, NtStatus> {
+        let (segment, frames) = Segment::resident(size.div_ceil(PAGE_SIZE), u64::MAX)?;
+        let pages = if screen { Pages::Screen(frames.into()) } else { Pages::Resident(frames.into()) };
+        Ok(Arc::new(DataSection { segment, size, prot: prot::READWRITE, pages, _file: None }))
     }
 
     /// A section of the first `size` bytes of `file` (the file already
@@ -400,7 +423,7 @@ impl DataSection {
         };
         segment.users.fetch_add(1, Ordering::AcqRel);
         drop(order);
-        Ok(Arc::new(DataSection { segment, size, prot, _file: Some(file.clone()) }))
+        Ok(Arc::new(DataSection { segment, size, prot, pages: Pages::Plain, _file: Some(file.clone()) }))
     }
 
     pub fn executable(&self) -> bool {

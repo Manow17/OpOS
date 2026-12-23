@@ -14,6 +14,9 @@
 //! * `OpReadScene(handle, after, out header, out windows, capacity, timeout)`
 //! * `OpMapSurface(handle, hwnd, out surface)`
 //! * `OpSetCursorPlane(handle, image, width, height, hot x, hot y)`
+//! * `OpPresentMemory(handle, present)`
+//! * `OpListModes(handle, out modes, room, out count)`
+//! * `OpSetMode(handle, mode)`
 //!
 //! Each returns an NTSTATUS; see `opos_winabi::gui` for the arguments.
 
@@ -177,4 +180,28 @@ pub unsafe extern "system" fn OpReadScene(handle: usize, after: u64, header: *mu
 pub unsafe extern "system" fn OpMapSurface(handle: usize, hwnd: usize, out: *mut u8) -> i32 {
     // SAFETY: as above.
     unsafe { call(gui::OP_MAP_SURFACE, &[handle, hwnd, out as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_PRESENT_MEMORY`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpPresentMemory(display: usize, present: *const gui::PresentMemory) -> i32 {
+    // SAFETY: passed through to the kernel, which checks every pointer.
+    unsafe { call(gui::OP_PRESENT_MEMORY, &[display, present as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_LIST_MODES`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpListModes(display: usize, modes: *mut gui::Mode, room: u32, count: *mut u32) -> i32 {
+    // SAFETY: passed through to the kernel, which checks every pointer.
+    unsafe { call(gui::OP_LIST_MODES, &[display, modes as usize, room as usize, count as usize]) }
+}
+
+/// # Safety
+/// Pointers as described in `opos_winabi::gui::OP_SET_MODE`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpSetMode(display: usize, mode: *const gui::Mode) -> i32 {
+    // SAFETY: passed through to the kernel, which checks every pointer.
+    unsafe { call(gui::OP_SET_MODE, &[display, mode as usize]) }
 }

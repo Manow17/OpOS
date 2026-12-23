@@ -36,6 +36,8 @@
 //! snap zone the compositor shows where it would go: a glass preview
 //! under the window that grows from it.
 
+use crate::chains::{Chains, Place};
+use crate::display::Display;
 use crate::sys;
 use crate::theme::{self, Geometry, Look, Painter, rect_of};
 use alloc::vec;
@@ -186,6 +188,8 @@ pub struct Windows {
     cursor: Option<(i32, i32, bool)>,
     /// The desktop's settings (`user::DS_*`) as the last scene had them.
     desktop: u32,
+    /// The pictures windows present whole, over their bodies.
+    chains: Chains,
 }
 
 /// Copies rectangle `r` (surface coordinates) of a surface into `img` at
@@ -327,7 +331,22 @@ impl Windows {
             frame: 0,
             cursor: None,
             desktop: 0,
+            chains: Chains::new(),
         }
+    }
+
+    /// The screen has another size: the next update places every window
+    /// on it.
+    #[allow(dead_code)] // The change of the mode's (Phase 8, piece 23).
+    pub fn resize(&mut self, screen: [i32; 4]) {
+        self.screen = rect_of(screen);
+        self.serial = 0;
+    }
+
+    /// After a frame: gives back the chains' pictures `d`'s renderer no
+    /// longer reads.
+    pub fn release(&mut self, d: &Display) {
+        self.chains.release(&|chain| d.released(chain));
     }
 
     /// Frames of an animation that takes `n` frames: one when the
@@ -478,6 +497,8 @@ impl Windows {
         }
         changed |= self.hover(scene);
         changed |= self.animate(scene);
+        let places: Vec<Place> = self.wins.iter().filter(|w| w.e.chain != 0).map(|w| Place { window: w.hwnd, chain: w.e.chain, body: w.body, client: rect_of(w.e.client) }).collect();
+        changed |= self.chains.update(scene, &places);
         changed
     }
 
@@ -638,6 +659,7 @@ impl Windows {
             changed |= self.preview(scene, i, e);
             let w = &mut self.wins[i];
             w.e.min_rect = e.min_rect;
+            w.e.chain = e.chain;
             if w.e.compose != e.compose {
                 w.e.compose = e.compose;
                 Self::shape(scene, w);
@@ -812,7 +834,7 @@ impl Windows {
         // minimized window goes to the bottom of the z-order.)
         let flying = |w: &Win| w.minimized;
         let order_wins = self.wins.iter().filter(|w| !flying(w)).chain(self.wins.iter().filter(|w| flying(w)));
-        let want: Vec<u32> = order_wins.flat_map(|w| w.preview.as_ref().map(|p| p.layer).into_iter().chain(w.shadow).chain(core::iter::once(w.body))).collect();
+        let want: Vec<u32> = order_wins.flat_map(|w| w.preview.as_ref().map(|p| p.layer).into_iter().chain(w.shadow).chain(core::iter::once(w.body)).chain(self.chains.layer(w.hwnd))).collect();
         let have: Vec<u32> = scene.layers().iter().map(|l| l.id).filter(|id| want.contains(id)).collect();
         if want != have {
             for id in want {
@@ -935,6 +957,7 @@ impl Windows {
 
     /// Removes every window layer (the views are unmapped).
     pub fn clear(&mut self, scene: &mut Scene) {
+        self.chains.update(scene, &[]);
         for w in core::mem::take(&mut self.wins) {
             scene.remove(w.body);
             if let Some(s) = w.shadow {

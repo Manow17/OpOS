@@ -10,6 +10,7 @@
 
 use crate::display::Display;
 use crate::pointer::Pointer;
+use crate::render::When;
 use crate::windows::Windows;
 use crate::{say, sys};
 use opos_gfx::{Rect, Scene};
@@ -53,8 +54,8 @@ pub fn run() -> u32 {
         if win.update(&mut s, None, d.frame) {
             p.keep_on_top(&mut s);
         }
-        let g = s.compose(&mut d.target());
-        d.present(&g);
+        d.draw(&mut s, When::Tick);
+        win.release(&d);
         if sys::exit_code(shell).is_some() && !win.animating() {
             break;
         }

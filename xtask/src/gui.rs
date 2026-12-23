@@ -232,6 +232,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         monitor_port: None,
         qmp_port: Some(port),
         vars: dir.join(format!("gui{tag}-vars.fd")),
+        ..Default::default()
     })?;
     cmd.args(qemu::usb_args_on(display));
     // A network adapter on QEMU's user-mode network, whose addresses are

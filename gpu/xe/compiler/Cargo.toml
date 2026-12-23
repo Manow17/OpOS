@@ -1,0 +1,21 @@
+[package]
+name = "opos-xe-compiler"
+description = "Shaders as Xe-LP code for 8 and 16 lanes (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-gputypes = { path = "../../types" }
+opos-shader = { path = "../../shader" }
+opos-shader-passes = { path = "../../shader-passes" }
+opos-xe-isa = { path = "../isa" }
+
+[dev-dependencies]
+opos-shader = { path = "../../shader", features = ["random"] }
+opos-scene-shaders = { path = "../../scenes/shaders" }
+opos-xe-eu = { path = "../eu" }

@@ -820,6 +820,7 @@ fn finish_process(p: &Arc<Process>, status: NtStatus) {
     crate::io::process_ending(p);
     crate::gui::wm::process_ending(p.pid);
     crate::wincon::detach(p);
+    crate::gpu::process_ending(p.pid as u32); // (pids are small)
     p.aspace.teardown();
     let objects = p.handles.lock().take_all();
     drop(objects);

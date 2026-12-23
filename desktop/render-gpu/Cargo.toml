@@ -1,0 +1,21 @@
+[package]
+name = "opos-render-gpu"
+description = "The compositor's GPU renderer: the desktop's layers drawn through the graphics layer (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-gputypes = { path = "../../gpu/types" }
+opos-winabi = { path = "../../win/abi" }
+opos-gfx = { path = "../gfx" }
+opos-shader = { path = "../../gpu/shader" }
+opos-gpu = { path = "../../gpu/layer" }
+
+[dev-dependencies]
+opos-gpu = { path = "../../gpu/layer", features = ["host"] }
+opos-crew = { path = "../crew" }

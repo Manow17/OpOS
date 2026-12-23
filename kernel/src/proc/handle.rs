@@ -49,6 +49,11 @@ pub enum Object {
     Audio(Arc<crate::audio::Handle>),
     /// The controllers' table (`\Device\Pads`).
     Pads(Arc<crate::pads::Handle>),
+    /// The GPU device (`\Device\Gpu`).
+    Gpu(Arc<crate::gpu::Handle>),
+    /// A GPU fence.
+    #[allow(dead_code)] // Phase 8 piece 2 makes them
+    Fence(Arc<crate::gpu::fence::Fence>),
 }
 
 /// A free slot links to the next free one, so freeing never allocates. A

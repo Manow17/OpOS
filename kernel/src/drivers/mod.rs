@@ -15,3 +15,5 @@ pub mod virtio;
 pub mod virtio_blk;
 pub mod virtio_gpu;
 pub mod virtio_net;
+pub mod xe;
+pub mod xe_display;

@@ -30,6 +30,7 @@
 
 use crate::display::Display;
 use crate::pointer::Pointer;
+use crate::render::When;
 use crate::scenes::{avg, pct, shot};
 use crate::theme::{HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
 use crate::windows::Windows;
@@ -163,11 +164,9 @@ impl Run<'_> {
             self.p.keep_on_top(&mut self.s);
             changed = true;
         }
-        let t0 = sys::now();
-        let g = self.s.compose(&mut self.d.target());
-        let compose_us = sys::us(sys::now() - t0);
-        self.d.present(&g);
-        Frame { changed: changed || !g.is_empty(), compose_us, skipped: f.skipped, start: f.start }
+        let g = self.d.draw(&mut self.s, When::Tick);
+        self.win.release(self.d);
+        Frame { changed: changed || !g.region.is_empty(), compose_us: sys::us(g.compose), skipped: f.skipped, start: f.start }
     }
 
     pub fn fail(&mut self, what: &str) {
@@ -444,11 +443,8 @@ fn blur_metric(r: &mut Run) {
     for i in 0..FRAMES {
         let f = r.d.wait_frame();
         r.s.move_to(panel, 40 + i * 5, 60 + i * 2);
-        let t0 = sys::now();
-        let g = r.s.compose(&mut r.d.target());
-        us.push(sys::us(sys::now() - t0));
+        us.push(sys::us(r.d.draw(&mut r.s, When::Tick).compose));
         blur.push(r.s.stats.blur_pixels);
-        r.d.present(&g);
         if i > 0 {
             skipped += f.skipped;
         }

@@ -114,16 +114,27 @@ dependencies = [
 name = "opos-compositor"
 version = "0.1.0"
 dependencies = [
+ "opos-crew",
  "opos-dllmem",
  "opos-dllrt",
  "opos-font",
  "opos-gfx",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-render-gpu",
  "opos-winabi",
 ]
 
 [[package]]
 name = "opos-console"
 version = "0.1.0"
+
+[[package]]
+name = "opos-crew"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+]
 
 [[package]]
 name = "opos-crt"
@@ -204,6 +215,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-edid"
+version = "0.1.0"
+
+[[package]]
 name = "opos-files"
 version = "0.1.0"
 dependencies = [
@@ -231,13 +246,20 @@ version = "0.1.0"
 dependencies = [
  "opos-audio",
  "opos-dns",
+ "opos-edid",
+ "opos-gputypes",
  "opos-hda",
  "opos-hid",
  "opos-http",
  "opos-inflate",
  "opos-net",
  "opos-pkg",
+ "opos-shader",
+ "opos-texture",
  "opos-xbox",
+ "opos-xe-eu",
+ "opos-xe-isa",
+ "opos-xe-model",
 ]
 
 [[package]]
@@ -258,6 +280,72 @@ dependencies = [
 [[package]]
 name = "opos-gfx"
 version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+]
+
+[[package]]
+name = "opos-gpu"
+version = "0.1.0"
+dependencies = [
+ "opos-crew",
+ "opos-gputypes",
+ "opos-shader",
+ "opos-soft",
+ "opos-winabi",
+ "opos-xe-user",
+]
+
+[[package]]
+name = "opos-gpu-apps"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gpu",
+ "opos-shader",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-gpu-chains"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gpu",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-gpuscenes"
+version = "0.1.0"
+dependencies = [
+ "opos-crew",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-scene-shaders",
+ "opos-shader",
+ "opos-soft",
+]
+
+[[package]]
+name = "opos-gpuscenes-exe"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-gpu",
+ "opos-gpuscenes",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-gputypes"
+version = "0.1.0"
+dependencies = [
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-hda"
@@ -314,13 +402,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-jit"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-scene-shaders",
+ "opos-shader",
+ "opos-shader-passes",
+ "opos-texture",
+]
+
+[[package]]
 name = "opos-kernel"
 version = "0.1.0"
 dependencies = [
  "opos-bootinfo",
  "opos-console",
  "opos-crypto",
+ "opos-edid",
  "opos-gdi",
+ "opos-gputypes",
  "opos-hda",
  "opos-hid",
  "opos-hive",
@@ -329,6 +430,8 @@ dependencies = [
  "opos-storage",
  "opos-winabi",
  "opos-xbox",
+ "opos-xe",
+ "opos-xe-model",
 ]
 
 [[package]]
@@ -473,10 +576,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-raster"
+version = "0.1.0"
+dependencies = [
+ "opos-crew",
+ "opos-gputypes",
+ "opos-shader",
+ "opos-texture",
+]
+
+[[package]]
+name = "opos-render-gpu"
+version = "0.1.0"
+dependencies = [
+ "opos-crew",
+ "opos-gfx",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-shader",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-rtl"
 version = "0.1.0"
 dependencies = [
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-scene-shaders"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-shader",
 ]
 
 [[package]]
@@ -494,6 +627,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-shader"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+]
+
+[[package]]
+name = "opos-shader-passes"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-scene-shaders",
+ "opos-shader",
+]
+
+[[package]]
 name = "opos-shell"
 version = "0.1.0"
 dependencies = [
@@ -504,6 +653,21 @@ dependencies = [
  "opos-font",
  "opos-gfx",
  "opos-sounds",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-soft"
+version = "0.1.0"
+dependencies = [
+ "opos-crew",
+ "opos-gputypes",
+ "opos-jit",
+ "opos-raster",
+ "opos-scene-shaders",
+ "opos-shader",
+ "opos-shader-passes",
+ "opos-texture",
  "opos-winabi",
 ]
 
@@ -569,6 +733,14 @@ dependencies = [
  "opos-font",
  "opos-gfx",
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-texture"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-shader",
 ]
 
 [[package]]
@@ -764,6 +936,70 @@ dependencies = [
 [[package]]
 name = "opos-xbox"
 version = "0.1.0"
+
+[[package]]
+name = "opos-xe"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-xe-model",
+]
+
+[[package]]
+name = "opos-xe-compiler"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-scene-shaders",
+ "opos-shader",
+ "opos-shader-passes",
+ "opos-xe-eu",
+ "opos-xe-isa",
+]
+
+[[package]]
+name = "opos-xe-eu"
+version = "0.1.0"
+dependencies = [
+ "opos-crew",
+ "opos-gputypes",
+ "opos-raster",
+ "opos-shader",
+ "opos-texture",
+ "opos-xe",
+ "opos-xe-isa",
+ "opos-xe-model",
+]
+
+[[package]]
+name = "opos-xe-isa"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+]
+
+[[package]]
+name = "opos-xe-model"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-xe",
+]
+
+[[package]]
+name = "opos-xe-user"
+version = "0.1.0"
+dependencies = [
+ "opos-crew",
+ "opos-gpu",
+ "opos-gpuscenes",
+ "opos-gputypes",
+ "opos-shader",
+ "opos-winabi",
+ "opos-xe-compiler",
+ "opos-xe-eu",
+ "opos-xe-model",
+]
 
 [[package]]
 name = "opos-xinput"

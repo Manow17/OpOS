@@ -298,8 +298,8 @@ pub(super) fn io_status(iosb: u64, status: NtStatus, info: u64) -> Result<(), Nt
 /// The device a name stands for: the caller's console (`CONIN$`,
 /// `CONOUT$`, and `CON`, which is the input side when opened only for
 /// reading), the console devices (see `wincon::open`), the audio devices,
-/// the controllers' table, or the null device (`NUL`, opened for
-/// synchronous I/O if `synchronous`).
+/// the controllers' table, the GPU device, or the null device (`NUL`,
+/// opened for synchronous I/O if `synchronous`).
 fn device(p: &Arc<Process>, name: &str, access: u32, synchronous: bool) -> Result<Option<Object>, NtStatus> {
     if let Some(e) = crate::wincon::open(p, name, access) {
         return e.map(|e| Some(Object::Console(Arc::new(e))));
@@ -309,6 +309,9 @@ fn device(p: &Arc<Process>, name: &str, access: u32, synchronous: bool) -> Resul
     }
     if name.eq_ignore_ascii_case(opos_winabi::pads::DEVICE) {
         return Ok(Some(Object::Pads(crate::pads::open())));
+    }
+    if name.eq_ignore_ascii_case(opos_winabi::gpu::GPU) {
+        return Ok(Some(Object::Gpu(crate::gpu::open())));
     }
     let Some(dev) = name.strip_prefix("\\??\\").or_else(|| name.strip_prefix("\\DosDevices\\")) else { return Ok(None) };
     Ok(dev.eq_ignore_ascii_case("NUL").then(|| Object::Null(Arc::new(crate::io::FileIo::new(synchronous)))))
