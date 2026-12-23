@@ -1638,7 +1638,7 @@ and programs run on Windows play only silence.
    registered under a class of its own in a key the test removes,
    aggregation, unloading); interfaces between apartments that would need a
    proxy fail as documented.
-9. **USB gamepads and the harness's USB devices.** `xtask/src/usbpeer/`:
+9. **USB gamepads and the harness's USB devices.** *(built)* `xtask/src/usbpeer/`:
    USB devices the harness plays itself over QEMU's `usb-redir`, as the
    network peer plays a network: descriptors, control and interrupt
    transfers, faults on demand, and injection specs (`pad0:a:down`,
@@ -1656,7 +1656,7 @@ and programs run on Windows play only silence.
    unplugging during a report, a stalled pipe, rumble bytes seen by the
    harness; the keyboard, mouse and tablet tests unchanged; OPOS-METRIC
    `pad_latency`. It merges the USB peer first, by itself, for piece 10.
-10. **Xbox controllers on USB.** Most PC games mean these. From
+10. **Xbox controllers on USB.** *(built)* Most PC games mean these. From
     Microsoft's published protocols: Xbox 360 pads (MS-XUSBI) and Xbox One
     and Series pads (MS-GIPUSB), as bytes to states and back in
     `opos-xbox` (`input/xbox`, no_std, tested on the host), and the two
@@ -1667,7 +1667,7 @@ and programs run on Windows play only silence.
     uses, malformed ones refused (also in `opos-fuzz`). *With pads:* both
     kinds, scripted, give the same state as a HID pad for the same buttons,
     with rumble, unplugged and plugged back.
-11. **XInput.** `xinput1_4.dll`, `xinput1_3.dll` and `xinput9_1_0.dll` (one
+11. **XInput.** *(built)* `xinput1_4.dll`, `xinput1_3.dll` and `xinput9_1_0.dll` (one
     library and a thin package for each DLL, as `win/crt` has): XInputGetState
     (and ordinal 100), XInputSetState, XInputGetCapabilities,
     XInputGetKeystroke, XInputGetBatteryInformation, XInputEnable and the
@@ -1679,7 +1679,7 @@ and programs run on Windows play only silence.
     injected controllers every value, packet numbers that change only with
     the state, keystrokes; a poll's cost as a figure. *With pads:* the same
     from a scripted USB pad.
-12. **DirectInput and HID for programs.** `dinput8.dll`: DirectInput8Create
+12. **DirectInput and HID for programs.** *(built)* `dinput8.dll`: DirectInput8Create
     and its class, EnumDevices, the keyboard, the mouse and controllers,
     SetDataFormat (the standard formats and a program's own), cooperative
     levels, immediate and buffered data, properties (ranges, dead zones),

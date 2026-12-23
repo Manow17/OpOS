@@ -6628,6 +6628,45 @@ in 5 ms. Off is Windows's "No Sounds" scheme (`.None`), so PlaySound's
 aliases follow the same switch. The kernel adds missing sound keys to the
 default hive at every start and changes nothing that is there.
 
+### Controllers as built
+
+**USB pads** (`kernel/src/drivers/usb/{gamepad,xusb,gip}.rs`, `opos-hid`,
+`opos-xbox`). Reports go to the table from the interrupt handler; slots are
+given and taken on the USB thread, with no lock held. Every well-formed
+report reaches the table and counts, also one without the controls, which
+leaves the state as it was; a malformed one changes nothing. A ninth pad
+gets the first slot that becomes free.
+
+* `send` queues an output packet and never waits, also from a report's
+  handler; `send_latest` (the motors) replaces the value that still waits.
+  At the third failure of one packet the OUT pipe is given up; the pad
+  stays a controller.
+* A wired Xbox 360 pad has its slot when it is enumerated, a wireless one
+  with its link's packet or its first controls. An Xbox One or Series pad
+  has it from its first input report on: headsets speak the same protocol,
+  and nothing before that report says that it is a gamepad. (Its metadata
+  would; the document names the payload of the acknowledgement which that
+  takes and does not lay it out.)
+
+**XInput** (`win/xinput`). The packet number is the program's own, so
+XInputEnable(FALSE) moves it when it hides a pressed button. Motors stop when
+XInput is disabled or its DLL unloads, and go on when it is enabled. A held
+key repeats after 400 ms, then every 100 ms: OpOS's choice, as no controller
+could be measured.
+
+**DirectInput** (`win/dinput8`, rules in `opos-dinput`). Keyboard and mouse
+are raw input on a hidden window in DirectInput's own thread, as on Windows.
+A controller has a thread only while it is acquired and its program wants to
+be told; it waits for `reports`, and reads the last report of each ID, so
+nothing is lost behind a report of another kind. A lost device answers
+DIERR_INPUTLOST until Acquire or Unacquire; a refused Acquire leaves it not
+acquired; a buffer outlives Unacquire.
+
+**Raw input and `hid.dll`.** A pad that is no HID device (Xbox, injected)
+appears as the gamepad `opos_hidp::pad` describes, the same in DirectInput
+and raw input. Its path has `IG_` in it when it is in one of XInput's four
+slots, which is how programs that use both leave it out of one.
+
 ### Testing sound and controllers
 
 **In QEMU.** A run that wants sound gets `-audiodev wav` and an HD Audio
@@ -6680,7 +6719,14 @@ a pad and opened the interrupt pipe of such a mouse. It needs the
 capabilities for packet sizes, 64-bit ids and 32-bit bulk lengths, or
 QEMU refuses it on xHCI. Reports are sent when the test asks
 (`OPOS-INJECT pad0:...`), and rumble comes back to the harness, which says
-what it got.
+what it got (`OPOS-USBPEER`). Interrupt endpoints are listed to QEMU as bulk
+ones: of an interrupt endpoint it keeps one report and drops the others.
+
+The kernel's tests play ten models. `cargo xtask pads` runs programs
+(`input/tests`) with such pads, from the report on the wire to XInput,
+DirectInput and raw input; the Windows C programs inject their controllers,
+which have no report descriptor, and compare with Windows only what a PC
+without a controller shows.
 
 ### What is measured (Phase 7)
 
