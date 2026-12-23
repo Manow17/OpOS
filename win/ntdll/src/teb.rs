@@ -68,3 +68,29 @@ pub fn last_error() -> u32 {
     // SAFETY: a TEB field.
     unsafe { get(teb(), T::LAST_ERROR_VALUE) }
 }
+
+/// The calling thread's error mode: which errors are not shown to the user
+/// (RTL_ERRORMODE_*, three bits).
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlGetThreadErrorMode() -> u32 {
+    // SAFETY: a TEB field.
+    unsafe { get(teb(), T::HARD_ERROR_MODE) }
+}
+
+/// # Safety
+/// `old` is null or points to a ULONG.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlSetThreadErrorMode(mode: u32, old: *mut u32) -> i32 {
+    const STATUS_INVALID_PARAMETER_1: i32 = 0xC000_00EFu32 as i32;
+    if mode & !0x70 != 0 {
+        return STATUS_INVALID_PARAMETER_1;
+    }
+    // SAFETY: the caller's ULONG; a TEB field.
+    unsafe {
+        if !old.is_null() {
+            old.write(RtlGetThreadErrorMode());
+        }
+        set(teb(), T::HARD_ERROR_MODE, mode);
+    }
+    0
+}

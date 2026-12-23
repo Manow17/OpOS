@@ -39,6 +39,7 @@ const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 const DETACHED_PROCESS: u32 = 0x8;
 const CREATE_NEW_CONSOLE: u32 = 0x10;
+const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
@@ -309,6 +310,7 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
         | if own_std { S::CREATE_COPY_STD_HANDLES } else { 0 }
         | if flags & CREATE_SUSPENDED != 0 { S::CREATE_SUSPENDED } else { 0 }
         | if flags & CREATE_NEW_PROCESS_GROUP != 0 { S::CREATE_NEW_GROUP } else { 0 }
+        | if flags & CREATE_DEFAULT_ERROR_MODE != 0 { S::CREATE_DEFAULT_ERROR_MODE } else { 0 }
         | u32::from(crate::priority::class_number(flags)) << S::CREATE_CLASS_SHIFT
         | console
         | S::CREATE_CONSOLE_ID;

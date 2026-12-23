@@ -79,7 +79,8 @@ pub struct Process {
     /// (TLS services); an exiting thread frees its TEB under it, so a TEB
     /// found in `threads` stays mapped while the lock is held.
     pub teb_lock: sched::Mutex<()>,
-    /// ProcessDefaultHardErrorMode (SetErrorMode's flags).
+    /// ProcessDefaultHardErrorMode (SetErrorMode's flags, the first one the
+    /// other way round).
     pub hard_error_mode: AtomicU32,
     /// Its priority class and what goes with it.
     priority: priority::Priority,
@@ -489,7 +490,7 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         signal: dispatcher::DCell::new(dispatcher::Header::new(0)),
         ctrl_routine: AtomicU64::new(0),
         teb_lock: sched::Mutex::new(()),
-        hard_error_mode: AtomicU32::new(0),
+        hard_error_mode: AtomicU32::new(params.as_ref().and_then(|pp| pp.error_mode).unwrap_or(params::HARD_ERROR_MODE)),
         priority: priority::Priority::new(params.as_ref().map_or(class::NORMAL, |pp| pp.class)),
         io: SpinLock::new(Vec::new()),
         console: SpinLock::new(None),

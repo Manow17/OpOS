@@ -1689,6 +1689,9 @@ pub mod sys {
     /// OpCreateUserProcess: write the id of the console made for the child
     /// (0 if none was) after the CLIENT_ID, as a third u64.
     pub const CREATE_CONSOLE_ID: u32 = 0x40;
+    /// OpCreateUserProcess: the child starts with the default error mode,
+    /// not its parent's (CREATE_DEFAULT_ERROR_MODE).
+    pub const CREATE_DEFAULT_ERROR_MODE: u32 = 0x80;
     /// OpCreateUserProcess: the child's PROCESS_PRIORITY_CLASS number in
     /// bits 8-10; 0: what its parent's class gives.
     pub const CREATE_CLASS_SHIFT: u32 = 8;

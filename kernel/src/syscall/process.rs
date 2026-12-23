@@ -14,7 +14,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_winabi::params as off;
-use opos_winabi::sys::{CREATE_CLASS_SHIFT, CREATE_CONSOLE_ID, CREATE_COPY_STD_HANDLES, CREATE_INHERIT_HANDLES, CREATE_NEW_CONSOLE, CREATE_NEW_GROUP, CREATE_NO_CONSOLE, CREATE_SUSPENDED};
+use opos_winabi::sys::{CREATE_CLASS_SHIFT, CREATE_CONSOLE_ID, CREATE_COPY_STD_HANDLES, CREATE_DEFAULT_ERROR_MODE, CREATE_INHERIT_HANDLES, CREATE_NEW_CONSOLE, CREATE_NEW_GROUP, CREATE_NO_CONSOLE, CREATE_SUSPENDED};
 
 /// STARTUPINFO's STARTF_USESTDHANDLES, as carried in WindowFlags.
 const STARTF_USESTDHANDLES: u32 = 0x100;
@@ -104,7 +104,7 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
     let (out_process, out_thread, image, params_ptr, flags, client_id) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as u32, arg(f, 5)?);
     write::<u64>(out_process, 0)?;
     write::<u64>(out_thread, 0)?;
-    let known = CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES | CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE | CREATE_NEW_GROUP | CREATE_CONSOLE_ID | 7 << CREATE_CLASS_SHIFT;
+    let known = CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES | CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE | CREATE_NEW_GROUP | CREATE_CONSOLE_ID | CREATE_DEFAULT_ERROR_MODE | 7 << CREATE_CLASS_SHIFT;
     let class = match (flags >> CREATE_CLASS_SHIFT & 7) as u8 {
         class::REALTIME => class::HIGH,
         c => c,
@@ -152,6 +152,7 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
         group: 0,
         parent: 0,
         class,
+        error_mode: (flags & CREATE_DEFAULT_ERROR_MODE == 0).then(|| p.hard_error_mode.load(core::sync::atomic::Ordering::Relaxed)),
     };
     let suspended = flags & CREATE_SUSPENDED != 0;
     let console = if flags & CREATE_NEW_CONSOLE != 0 {

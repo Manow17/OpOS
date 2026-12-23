@@ -19,6 +19,7 @@ pub mod console;
 pub mod copy;
 pub mod dllpath;
 pub mod env;
+pub mod errmode;
 pub mod error;
 pub mod fault;
 pub mod file;

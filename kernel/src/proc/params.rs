@@ -49,7 +49,13 @@ pub struct Params {
     pub parent: u64,
     /// Its priority class (`sched::class`; 0: what its parent's gives).
     pub class: u8,
+    /// Its default hard error mode, unless it is [`HARD_ERROR_MODE`].
+    pub error_mode: Option<u32>,
 }
+
+/// ProcessDefaultHardErrorMode of a process that was given none: errors are
+/// shown (SetErrorMode's SEM_FAILCRITICALERRORS the other way round).
+pub const HARD_ERROR_MODE: u32 = 1;
 
 /// Most bytes of strings and environment a process can be given.
 pub const MAX_PARAMS: usize = 1 << 20;
