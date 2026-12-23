@@ -2,7 +2,9 @@
    UnregisterSessionNotification waits until the call has returned, also a
    call to another IAudioSessionNotification, but not inside one;
    UnregisterAudioSessionNotification does not wait. What a program frees
-   after it depends on that.
+   after it depends on that. And the apartment a callback is in: this
+   program only enters a single-threaded one, and its callbacks make COM
+   objects all the same.
 
    Every callback says when it is in, and then stays until it is told to go
    on, or for 300 ms where Windows waits for it. Only the names of this
@@ -20,6 +22,9 @@ typedef struct {
     HANDLE in, on; /* set by the first call; what it then waits for, or NULL */
     IAudioSessionManager2 *manager; /* the call takes itself back from it */
     HRESULT inside;
+    HRESULT apartment, made; /* CoGetApartmentType, and making an object */
+    APTTYPE kind;
+    APTTYPEQUALIFIER how;
 } Callback;
 
 static HRESULT STDMETHODCALLTYPE query(void *t, REFIID iid, void **out)
@@ -36,6 +41,11 @@ static void called(Callback *c)
 {
     if (InterlockedIncrement(&c->calls) != 1)
         return;
+    IUnknown *object = NULL;
+    c->apartment = CoGetApartmentType(&c->kind, &c->how);
+    c->made = CoCreateInstance(&ID_Enumerator, NULL, CLSCTX_ALL, &ID_IMMDeviceEnumerator, (void **)&object);
+    if (object != NULL)
+        IUnknown_Release(object);
     if (c->manager != NULL)
         c->inside = IAudioSessionManager2_UnregisterSessionNotification(c->manager, (IAudioSessionNotification *)c);
     SetEvent(c->in);
@@ -93,6 +103,11 @@ static LONG settled(Callback *c)
     return c->refs;
 }
 
+static void apartment(const Callback *c)
+{
+    printf("  the call's apartment: %s, type %d, qualifier %d; an object made there: %s\n", hr(c->apartment), (int)c->kind, (int)c->how, hr(c->made));
+}
+
 static IAudioSessionManager2 *manager;
 
 static IAudioSessionControl *session(unsigned short number)
@@ -125,6 +140,7 @@ int main(void)
     printf("  taken back during its call: %s, that had returned: %ld, references %ld\n", hr(h), returned, refs);
     refs = settled(&e);
     printf("  references after the call: %ld\n", refs);
+    apartment(&e);
 
     /* Windows tells a manager of new sessions once it has enumerated. */
     printf("-- new sessions\n");
@@ -140,6 +156,7 @@ int main(void)
     returned = n.returned;
     refs = n.refs;
     printf("  taken back during its call: %s, that had returned: %ld, references %ld\n", hr(h), returned, refs);
+    apartment(&n);
 
     Callback first = callback(&NEWS), other = callback(&NEWS);
     other.calls = 1; /* it does nothing */

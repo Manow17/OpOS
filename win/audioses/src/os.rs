@@ -4,6 +4,7 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -22,6 +23,11 @@ unsafe extern "system" {
     fn Sleep(ms: u32);
     fn VirtualAlloc(at: usize, bytes: usize, kind: u32, protect: u32) -> *mut u8;
     fn VirtualFree(at: *mut u8, bytes: usize, kind: u32) -> i32;
+}
+
+#[link(name = "ole32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn CoIncrementMTAUsage(cookie: *mut usize) -> i32;
 }
 
 const CURRENT_PROCESS: isize = -1;
@@ -184,6 +190,19 @@ pub fn spawn(run: unsafe extern "system" fn(*mut c_void) -> u32, param: *mut c_v
             CloseHandle(h);
         }
         h != 0
+    }
+}
+
+/// Gives the process a multithreaded apartment, which every thread that
+/// entered none is in from then on. It stays: what a callback made there may
+/// be used for as long as the program likes.
+pub fn keep_apartment() {
+    static KEPT: AtomicBool = AtomicBool::new(false);
+    if !KEPT.swap(true, Ordering::Relaxed) {
+        let mut cookie = 0;
+        // SAFETY: takes a cookie, which is never given back. Without memory
+        // for it callbacks are in no apartment.
+        unsafe { CoIncrementMTAUsage(&mut cookie) };
     }
 }
 

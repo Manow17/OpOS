@@ -11,6 +11,10 @@
 //! does not wait, not even for its own call (`wasunreg.c`). For
 //! IAudioEndpointVolumeCallback that is not measured, as it would take a
 //! change of the PC's volume; it does not wait here.
+//! A session's callbacks may use COM in a program that has only entered
+//! single-threaded apartments: their thread is in the multithreaded one
+//! without having called CoInitializeEx (`wasunreg.c`). Registering for the
+//! device's volume makes no such apartment.
 //!
 //! What this process changes is put into the queue where it is changed. What
 //! others change is found by a thread that lives as long as somebody is
@@ -188,6 +192,9 @@ pub unsafe fn listen(owner: usize, source: Source, callback: *mut c_void) -> i32
     // SAFETY: the caller's word. Made, and on failure dropped, without the
     // lock: both call the program.
     let callback = Arc::new(unsafe { Theirs::new(callback) });
+    if source != Source::Master {
+        os::keep_apartment();
+    }
     let mut st = STATE.lock();
     // What came before is not for the new one.
     if let Err(e) = st.look() {
