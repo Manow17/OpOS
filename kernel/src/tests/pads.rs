@@ -686,13 +686,25 @@ fn usb_pad_rumble(r: &Reader) -> TestResult {
         tell("pad0:resume:out");
         let got = ask("pad0:rumble:25443:0")?;
         check!(got == "25443 0", "{model}: after it answered again the motors do {got}");
-        // Refused for good: no more motors, but still a controller.
+        // Refused for good: no more motors, but still a controller. The third
+        // refusal of a packet closes the pipe, and nothing is sent after it.
+        let (dev, out) = out_pipe()?;
+        let failed = dev.out_stats(out).ok_or("no OUT pipe")?.2;
         tell("pad0:stall:out:100");
         ask("pad0:outs")?;
         for v in 1..=20 {
             r.rumble(slot, v << 8, 0).map_err(nt)?;
             sched::sleep_ms(5);
         }
+        let end = time::now_us() + 10_000_000;
+        while dev.out_stats(out).is_some_and(|s| s.2 < failed + 3) {
+            check!(time::now_us() < end, "{model}: stats {:?} after {failed} failures, the pad refuses all", dev.out_stats(out));
+            sched::sleep_ms(1);
+        }
+        check!(usb::wait_idle(20_000), "the USB thread was still busy after 20 s");
+        check!(dev.send(out, &[0]) == Err(UsbError::Stall), "{model}: the OUT pipe is open after three refusals");
+        let stats = dev.out_stats(out);
+        check!(stats.is_some_and(|s| (s.1, s.2) == (0, failed + 3)), "{model}: stats {stats:?} after {failed} failures and three more");
         let packet = r.state(slot)?.packet;
         tell("pad0:b:down");
         check!(r.next(slot, packet)?.buttons == 0x3000);
@@ -703,14 +715,20 @@ fn usb_pad_rumble(r: &Reader) -> TestResult {
     r.unplug(0, slot)
 }
 
+/// The device of the only pad plugged in, and its OUT endpoint (DCI).
+fn out_pipe() -> Result<(Arc<usb::Device>, u8), String> {
+    let info = usb::devices().into_iter().find(|i| i.role == Role::Gamepad).ok_or("no USB device is a game controller")?;
+    let dev = usb::device(info.controller, info.slot).ok_or("its device is not listed")?;
+    let out = info.interfaces.iter().flat_map(|i| &i.endpoints).find(|e| e.is_interrupt() && !e.is_in()).ok_or("no OUT endpoint")?.dci();
+    Ok((dev, out))
+}
+
 /// The OUT pipe itself: packets go out in order, as many wait as there are
 /// buffers, a value sent as the latest replaces the one that waits, and a
 /// pad that has gone is told nothing.
 fn usb_pad_out_pipe_queues(r: &Reader) -> TestResult {
     let slot = r.plug(0, "ds4")?;
-    let info = usb::devices().into_iter().find(|i| i.role == Role::Gamepad).ok_or("no USB device is a game controller")?;
-    let dev = usb::device(info.controller, info.slot).ok_or("its device is not listed")?;
-    let out = info.interfaces.iter().flat_map(|i| &i.endpoints).find(|e| e.is_interrupt() && !e.is_in()).ok_or("no OUT endpoint")?.dci();
+    let (dev, out) = out_pipe()?;
     let usb_err = |e: UsbError| format!("{e:?}");
     tell("pad0:hang:out");
     check!(ask("pad0:outs")? == "0");
