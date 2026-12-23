@@ -10,11 +10,11 @@ use std::time::Instant;
 #[test]
 #[ignore = "a measurement, not a check"]
 fn cost_of_a_pass() {
-    for rate in [RATE, 44_100] {
+    for (rate, channels) in [(RATE, 2), (44_100, 2), (44_100, 1)] {
         for streams in [1, 8, 32] {
             let mut programs: Vec<Program> = (1..=streams)
                 .map(|id| {
-                    let mut p = Program::new(id, format(rate, 2, SAMPLE_I16, rate), Random(id.into()).bytes(rate as usize * 4 * 6));
+                    let mut p = Program::new(id, format(rate, channels, SAMPLE_I16, rate), Random(id.into()).bytes((rate * channels) as usize * 2 * 6));
                     p.volume = [0.7; MAX_CHANNELS];
                     p
                 })
@@ -33,7 +33,7 @@ fn cost_of_a_pass() {
                 })
                 .collect();
             took.sort_unstable();
-            std::println!("audio_mix on the host: streams={streams} rate={rate} us={:.1} worst_us={:.1}", took[250] as f64 / 1e3, took[499] as f64 / 1e3);
+            std::println!("audio_mix on the host: streams={streams} rate={rate} channels={channels} us={:.1} worst_us={:.1}", took[250] as f64 / 1e3, took[499] as f64 / 1e3);
         }
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! The way of a program's samples: out of the ring, to `f32`, through one
 //! matrix that holds the channel layout and all volumes, to stereo; then,
-//! only where the rate is not the mix's, through the resampler.
+//! only where the rate is not the mix's, through the resampler. One channel
+//! is the same on both sides, so it is resampled once and doubled after.
 //!
 //! What the mixer read is counted here and not taken from the ring, whose
 //! `read` counter the program can overwrite; the ring only gets a copy. Only
@@ -68,7 +69,8 @@ pub(crate) struct State {
     /// of an earlier mixer included.
     starved: u64,
     starved_before: u64,
-    /// The layout times the volumes, as last used.
+    /// The layout times the volumes, as last used. To both sides, or to one
+    /// where they are the same and are resampled.
     matrix: Matrix,
     resample: Option<Box<Resample>>,
     peak: [f32; 2],
@@ -76,7 +78,8 @@ pub(crate) struct State {
 
 struct Resample {
     filter: Resampler,
-    /// Stereo frames read and not yet taken by the filter.
+    /// Frames read and not yet taken by the filter, both of as many channels
+    /// as the voice's matrix gives.
     pending: Box<[f32]>,
     held: usize,
     /// Input frames for an output frame.
@@ -103,21 +106,24 @@ impl Voice {
             return None;
         }
         shared.touch();
+        let sides = if channels == 1 && format.rate != RATE { 1 } else { 2 };
         let resample = (format.rate != RATE).then(|| {
             let ratio = f64::from(format.rate) / f64::from(RATE);
             let most = (BLOCK as f64 * ratio) as usize + 2 + BLOCK;
-            let mut filter = Resampler::new(2, format.rate, RATE);
+            let mut filter = Resampler::new(sides, format.rate, RATE);
             // Run once, so that all of its memory is there before a pass.
             filter.run(&[0.0; 16], &mut [0.0; 16]);
             filter.reset();
             Box::new(Resample {
                 filter,
-                pending: memory(most * 2, 0.0),
+                pending: memory(most * sides, 0.0),
                 held: 0,
                 ratio,
                 silence: usize::MAX,
             })
         });
+        // Both rows are the same for one channel; without a second side the
+        // second row counts for nothing.
         let matrix = Matrix::standard(channels, format.mask, 2);
         let state = State {
             epoch: None,
@@ -129,7 +135,7 @@ impl Voice {
             mixed: 0,
             starved,
             starved_before: starved,
-            matrix: Matrix { from: channels, to: 2, gains: matrix.gains },
+            matrix: Matrix { from: channels, to: sides, gains: matrix.gains },
             resample,
             peak: [0.0; 2],
         };
@@ -239,12 +245,14 @@ impl Voice {
 
     /// Takes up to `out`'s length of frames from the ring and adds them to
     /// it, the volumes moving to `target` over them; how many there were.
+    /// `out` has as many channels as the matrix gives.
     fn pull(&self, s: &mut State, scratch: &mut Scratch, target: &[[f32; MAX_CHANNELS]; 2], out: &mut [f32]) -> usize {
         let ring = u64::from(self.format.ring);
         let ready = self.shared.counters().written.load(Acquire).wrapping_sub(s.at());
         // Went back, or further ahead than the ring is long: nothing.
         let ready = if ready > ring { 0 } else { ready as usize };
-        let frames = ready.min(out.len() / 2).min(BLOCK);
+        let sides = s.matrix.to;
+        let frames = ready.min(out.len() / sides).min(BLOCK);
         if frames == 0 {
             return 0;
         }
@@ -259,7 +267,7 @@ impl Voice {
             // the test comes first.
             samples.iter_mut().for_each(|x| *x = if x.is_nan() { 0.0 } else { x.clamp(-LOUDEST, LOUDEST) });
         }
-        let out = &mut out[..frames * 2];
+        let out = &mut out[..frames * sides];
         if s.matrix.gains == *target {
             s.matrix.mix(Ramp { from: 1.0, to: 1.0 }, samples, out);
         } else {
@@ -276,13 +284,13 @@ impl Voice {
     /// filter gets silence, so the last samples still come out and what
     /// follows begins as it should. Whether anything sounded.
     fn resample(&self, s: &mut State, r: &mut Resample, scratch: &mut Scratch, target: &[[f32; MAX_CHANNELS]; 2], out: &mut [f32]) -> bool {
-        let frames = out.len() / 2;
+        let (frames, sides) = (out.len() / 2, s.matrix.to);
         let (mut given, mut sounded, mut dry) = (0, false, false);
         while given < frames {
-            let want = (((frames - given) as f64 * r.ratio) as usize + 2).min(r.pending.len() / 2);
+            let want = (((frames - given) as f64 * r.ratio) as usize + 2).min(r.pending.len() / sides);
             while r.held < want && !dry {
-                let room = &mut r.pending[r.held * 2..want * 2];
-                let room = &mut room[..(want - r.held).min(BLOCK) * 2];
+                let room = &mut r.pending[r.held * sides..want * sides];
+                let room = &mut room[..(want - r.held).min(BLOCK) * sides];
                 room.fill(0.0);
                 let n = self.pull(s, scratch, target, room);
                 r.held += n;
@@ -298,12 +306,24 @@ impl Voice {
             }
             if dry && r.held < want {
                 let n = want - r.held;
-                r.pending[r.held * 2..want * 2].fill(0.0);
+                r.pending[r.held * sides..want * sides].fill(0.0);
                 r.held = want;
                 r.silence = r.silence.saturating_add(n);
             }
-            let (took, gave) = r.filter.run(&r.pending[..r.held * 2], &mut out[given * 2..]);
-            r.pending.copy_within(took * 2..r.held * 2, 0);
+            let input = &r.pending[..r.held * sides];
+            let out = &mut out[given * 2..];
+            let (took, gave) = if sides == 2 {
+                r.filter.run(input, out)
+            } else {
+                // The block that was in there is in `pending` by now.
+                let one = &mut scratch.samples[..(frames - given).min(BLOCK)];
+                let (took, gave) = r.filter.run(input, one);
+                for (both, x) in out.chunks_exact_mut(2).zip(&one[..gave]) {
+                    both.fill(*x);
+                }
+                (took, gave)
+            };
+            r.pending.copy_within(took * sides..r.held * sides, 0);
             r.held -= took;
             given += gave;
             sounded = true;

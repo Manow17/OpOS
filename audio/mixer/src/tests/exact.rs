@@ -140,6 +140,45 @@ fn resampled_streams_give_the_reference() {
     }
 }
 
+/// One channel is filtered once for both sides. A stereo stream with the
+/// same sound twice is filtered twice, and nobody can tell the two apart:
+/// not while the volumes move, not when the ring runs dry and fills again.
+#[test]
+fn one_channel_is_two_equal_ones_resampled() {
+    for (seed, rate) in [44_100, 8_000, 96_000, 47_999, 200_000].into_iter().enumerate() {
+        let mut random = Random(seed as u64 + 300);
+        let one = random.samples(SAMPLE_I16, rate as usize / 2);
+        let two: Vec<u8> = one.chunks(2).flat_map(|x| [x, x].concat()).collect();
+        let mut plays = [(1, one), (2, two)].map(|(channels, data)| {
+            (vec![Program::new(1, format(rate, channels, SAMPLE_I16, rate / 5), data)], Card::new(BITS_32), Engine::new())
+        });
+        for i in 0..60 {
+            // Less than is played, on the whole.
+            let frames = random.below(u64::from(rate) / 60);
+            let (volume, session) = (random.below(100) as f32 / 99.0, random.below(100) as f32 / 99.0);
+            let told = plays.each_mut().map(|(programs, card, engine)| {
+                programs[0].write(frames);
+                if i % 3 == 0 {
+                    programs[0].volume = [volume; MAX_CHANNELS];
+                }
+                if i % 5 == 0 {
+                    programs[0].session.volume = session;
+                }
+                let l = list(programs, FULL);
+                if i == 0 {
+                    card.start(engine, &l);
+                }
+                card.play(480);
+                let d = card.pass(engine, &l).dones[0];
+                (d.played, d.starved, d.peak.map(f32::to_bits))
+            });
+            assert_eq!(told[0], told[1], "rate {rate}, period {i}");
+        }
+        assert!(plays[0].1.heard == plays[1].1.heard, "rate {rate}");
+        assert!(plays[0].1.heard.iter().any(|x| *x != 0));
+    }
+}
+
 #[test]
 fn volumes_move_in_a_straight_line() {
     // A constant level, whose volume changes each period.
