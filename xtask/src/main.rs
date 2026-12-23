@@ -558,7 +558,7 @@ fn shell(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> Result<
 /// keys, moves, clicks, wheel turns and absolute positions with
 /// `OPOS-INJECT <spec>` lines, which the harness injects into the PS/2 or
 /// USB devices with `input-send-event` (and USB devices are unplugged and
-/// plugged back the same way). Each network device model
+/// plugged back the same way), or into the controllers of [`usbpeer`]. Each network device model
 /// ([`netpeer::MODELS`]: virtio-net and e1000e) is linked to a network peer
 /// of its own ([`netpeer`]): the network tests ask for its scripts with
 /// `OPOS-NETPEER@<link> <script>` lines and get the verdict typed back on
@@ -601,9 +601,12 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         cmd.args(peer.qemu_args());
         peers.push(peer);
     }
+    // Game controllers the harness plays, none plugged in at first.
+    let pads = usbpeer::Pads::listen()?;
+    cmd.args(pads.qemu_args());
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
-    let (result, injected, scripts, retyped) = serve_guest_tests(&mut s, port, &mut peers, secs(300), &mut problems);
+    let (result, injected, scripts, retyped) = serve_guest_tests(&mut s, port, &mut peers, Some(&pads), secs(300), &mut problems);
     let status = s.wait_exit(secs(15));
     let (lines, stderr) = s.finish();
     write(&dir.join("test-serial.log"), lines.join("\n").as_bytes())?;
@@ -638,7 +641,8 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
         .map(|p| format!("{:?}: {} frames sent to the guest, {} received, {} of them not test frames (EtherTypes {:04x?})", p.model, p.sent, p.received, p.foreign, p.foreign_types))
         .collect();
     report.push_str(&format!(
-        "kernel self-tests: {pass} passed, 0 failed ({injected} input injections, {scripts} network peer scripts; {}; {retyped} verdicts typed again)\n",
+        "kernel self-tests: {pass} passed, 0 failed ({injected} input injections, {} pad reports, {scripts} network peer scripts; {}; {retyped} verdicts typed again)\n",
+        pads.reports(),
         links.join("; ")
     ));
     // Metrics come from the kernel and from user programs ("[name:pid] ...").
@@ -654,9 +658,10 @@ fn kernel_tests(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String) -> 
 /// Serves a self-test run until its OPOS-TEST-RESULT line: input to
 /// inject (`OPOS-INJECT`) and network peer scripts (`OPOS-NETPEER` for
 /// peer 0, `OPOS-NETPEER@n` for peer n; typed again on
-/// `OPOS-NETPEER-AGAIN`). Returns the result line, the
+/// `OPOS-NETPEER-AGAIN`), and what the USB peer's devices got
+/// (`OPOS-USBPEER`, [`usbpeer`]). Returns the result line, the
 /// injections, the scripts and the verdicts typed again.
-fn serve_guest_tests(s: &mut qemu::Session, qmp_port: u16, peers: &mut [netpeer::Peer], timeout: Duration, problems: &mut Vec<String>) -> (Option<String>, u32, u32, u32) {
+fn serve_guest_tests(s: &mut qemu::Session, qmp_port: u16, peers: &mut [netpeer::Peer], pads: Option<&usbpeer::Pads>, timeout: Duration, problems: &mut Vec<String>) -> (Option<String>, u32, u32, u32) {
     let (mut injected, mut scripts, mut retyped) = (0, 0, 0);
     // The verdict last typed, for OPOS-NETPEER-AGAIN.
     let mut last_verdict = String::new();
@@ -665,7 +670,7 @@ fn serve_guest_tests(s: &mut qemu::Session, qmp_port: u16, peers: &mut [netpeer:
             let end = Instant::now() + timeout;
             loop {
                 let left = end.saturating_duration_since(Instant::now());
-                let line = s.wait_for(|l| l.contains("OPOS-TEST-RESULT") || l.contains("OPOS-INJECT ") || l.contains("OPOS-NETPEER"), left);
+                let line = s.wait_for(|l| l.contains("OPOS-TEST-RESULT") || l.contains("OPOS-INJECT ") || l.contains("OPOS-NETPEER") || l.contains("OPOS-USBPEER "), left);
                 match line {
                     Some(l) if l.contains("OPOS-NETPEER-AGAIN") && !l.contains("OPOS-TEST-RESULT") => {
                         // The guest got the verdict cut short: type it again.
@@ -693,9 +698,21 @@ fn serve_guest_tests(s: &mut qemu::Session, qmp_port: u16, peers: &mut [netpeer:
                             Err(e) => problems.push(e),
                         }
                     }
+                    Some(l) if usbpeer::parse_question(&l).is_some() && !l.contains("OPOS-TEST-RESULT") => {
+                        let question = usbpeer::parse_question(&l).unwrap_or_default();
+                        let answer = pads.ok_or("this run has no USB peer".to_string()).and_then(|p| p.answer(question));
+                        match answer.and_then(|a| s.send_serial(&format!("{a}\n"))) {
+                            Ok(()) => {}
+                            Err(e) => problems.push(format!("answering {question:?}: {e}")),
+                        }
+                    }
                     Some(l) if !l.contains("OPOS-TEST-RESULT") => {
                         let spec = l.split_once("OPOS-INJECT ").map_or("", |x| x.1.trim());
-                        match qmp.inject(spec) {
+                        let done = match pads {
+                            Some(p) if usbpeer::Pads::takes(spec) => p.inject(spec),
+                            _ => qmp.inject(spec),
+                        };
+                        match done {
                             Ok(()) => injected += 1,
                             Err(e) => problems.push(format!("injecting {spec:?}: {e}")),
                         }
@@ -758,7 +775,7 @@ fn network_run(q: &qemu::Qemu, iso: &Path, dir: &Path, report: &mut String, run:
     cmd.args(netpeer::slirp_args(*on_slirp));
     let mut s = qemu::Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
-    let (result, _, scripts, retyped) = serve_guest_tests(&mut s, port, std::slice::from_mut(&mut peer), secs(600), &mut problems);
+    let (result, _, scripts, retyped) = serve_guest_tests(&mut s, port, std::slice::from_mut(&mut peer), None, secs(600), &mut problems);
     let status = s.wait_exit(secs(15));
     let (lines, stderr) = s.finish();
     let log = dir.join(format!("net-serial-{run}.log"));

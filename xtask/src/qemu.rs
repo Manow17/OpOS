@@ -223,8 +223,8 @@ pub fn second_gpu_args() -> Vec<String> {
 /// QEMU arguments for an xHCI controller with [`USB_DEVICES`] (those with
 /// a disk come with [`usb_storage_args`]), and the standard VGA under the
 /// id they are bound to (instead of the machine's default VGA, which has
-/// no id). The controller has the default four USB 2 ports and five USB 3
-/// ports.
+/// no id). The controller has 14 USB 2 ports, those from the sixth on for
+/// [`crate::usbpeer`]'s controllers, and five USB 3 ports.
 pub fn usb_args() -> Vec<String> {
     usb_args_on(Display::Vga)
 }
@@ -233,7 +233,7 @@ pub fn usb_args() -> Vec<String> {
 pub fn usb_args_on(display: Display) -> Vec<String> {
     let mut a: Vec<String> = ["-vga", "none", "-device"].iter().map(|s| s.to_string()).collect();
     a.push(display.device());
-    a.extend(["-device".to_string(), "qemu-xhci,id=xhci,p3=5".to_string()]);
+    a.extend(["-device".to_string(), "qemu-xhci,id=xhci,p2=14,p3=5".to_string()]);
     for (_, d) in USB_DEVICES.iter().filter(|(_, d)| !d.contains("drive=")) {
         a.extend(["-device".to_string(), d.to_string()]);
     }
@@ -808,7 +808,7 @@ mod tests {
     fn usb_disk_comes_with_its_own_arguments() {
         // The desktop test has no USB disk: its devices leave it out.
         let all = usb_args().join(" ");
-        assert!(all.contains("qemu-xhci,id=xhci,p3=5") && all.contains("usb-uas,") && !all.contains("usb-storage"), "{all}");
+        assert!(all.contains("qemu-xhci,id=xhci,p2=14,p3=5") && all.contains("usb-uas,") && !all.contains("usb-storage"), "{all}");
         let disk = usb_storage_args(Path::new("build/test-usb.img"));
         assert_eq!(disk.len(), 4, "{disk:?}");
         assert_eq!(disk[0], "-blockdev");
