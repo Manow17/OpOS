@@ -62,9 +62,9 @@ pub trait Program: Send + Sync {
     unsafe fn run(&self, call: &mut Call);
 }
 
+/// The interpreter, for a shader that [`check`](crate::check) finds valid.
 pub fn interpret(shader: &Arc<Shader>) -> Arc<dyn Program> {
-    let _ = shader;
-    unimplemented!("Phase 8 piece 5")
+    Arc::new(crate::interpret::Interpreter { shader: shader.clone() })
 }
 
 const _: () = assert!(size_of::<SoftView>() == opos_gputypes::VIEW_BYTES);
