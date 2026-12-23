@@ -326,6 +326,33 @@ fn the_engine_can_be_used_while_effects_run() {
     assert_eq!(engine.destroy(source).unwrap().len(), 1);
 }
 
+#[test]
+fn the_engine_can_be_used_while_an_effect_takes_its_parameters() {
+    let mut engine = Engine::new();
+    engine.master(1, 1000, Vec::new()).unwrap();
+    let source = engine.source(&MONO, 0, 2.0, None, vec![Box::new(Gain(1, 1.0))]).unwrap();
+    engine.submit(source, buffer(&SOUND, 1)).unwrap();
+    engine.set(source, Set::Start, 0).unwrap();
+    engine.start();
+    engine.set(source, Set::Parameters { index: 0, bytes: &[2] }, 0).unwrap();
+    // Whether the owner gives them or leaves it to the engine. Those set
+    // meanwhile are for the next pass.
+    for (run, next, gain) in [(true, 3, 1.0), (false, 4, 1.5)] {
+        let (mut out, mut told) = ([0.0; 10], 0);
+        engine.run(&mut out, &mut |engine, event| {
+            let Event::Parameters(parameters) = event else { return };
+            told += 1;
+            assert_eq!(engine.parameters(source, 0, &mut [0]), Err(Error::Busy));
+            assert_eq!(engine.effect_on(source, 0), Some(true));
+            engine.set(source, Set::Parameters { index: 0, bytes: &[next] }, 0).unwrap();
+            if run {
+                parameters.run();
+            }
+        });
+        assert_eq!((told, out), (1, [gain; 10]));
+    }
+}
+
 /// Its six channels do not fit the buffers of the voices before it.
 #[test]
 fn a_wide_voice_made_as_a_pass_starts_plays_in_it() {

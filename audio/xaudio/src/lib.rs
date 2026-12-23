@@ -45,7 +45,7 @@ mod resample;
 mod voice;
 
 use alloc::boxed::Box;
-pub use engine::{Aside, Engine};
+pub use engine::{Aside, Engine, Told};
 use opos_audio::Sample;
 
 /// Passes a second, unless [`Engine::with_quantum`] says otherwise.
@@ -147,6 +147,8 @@ pub enum Event<'a> {
     /// [`Aside::run`], without locks that a program's effect could wait for.
     /// If it is not called the engine does it afterwards.
     Effects(&'a mut Aside),
+    /// The same for an effect's parameters: call [`Told::run`].
+    Parameters(&'a mut Told),
 }
 
 /// Why a call was refused; the DLL has XAudio2's code for each.

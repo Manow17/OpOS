@@ -4,11 +4,13 @@
 //! included; what must not happen during one (DestroyVoice, StopEngine, new
 //! sends or effects) takes it, and so waits for the pass, as measured on
 //! Windows. `lock` guards the engine and the voices' own fields; the mixing
-//! thread gives it up around every callback of the program, so that a
-//! callback that waits holds up none of the other calls, and a program's own
-//! lock taken on both sides cannot deadlock. The engine is reached through
-//! `engine`, null while its holder works on it: a call that comes from an
-//! effect's Process finds it null and is refused.
+//! thread gives it up around every callback of the program and around its
+//! effects' Process and SetParameters, so that one that waits holds up none of
+//! the other calls, and a program's own lock taken on both sides cannot
+//! deadlock. The engine is reached through `engine`, null while its holder
+//! works on it: a call from a SetParameters that comes at once, inside
+//! SetEffectParameters, finds it null and is refused. Other threads may have
+//! to wait for such a one, as on Windows.
 
 use crate::abi::{E_INVALID_CALL, EngineCallbackTable, Performance, VoiceCallbackTable, table};
 use crate::sys::{self, Event, Lock, Thread};
@@ -252,7 +254,7 @@ impl Instance {
     }
 
     /// Works on the engine and the voices. None when the call comes from
-    /// within the engine's own work (an effect's SetParameters).
+    /// within the engine's own work (an effect's SetParameters, see above).
     pub fn with<R>(&self, work: impl FnOnce(&mut Engine, &mut Voices) -> R) -> Option<R> {
         self.lock.enter();
         let engine = self.engine.swap(null_mut(), Ordering::Relaxed);
@@ -405,6 +407,7 @@ impl Instance {
             Mixed::VoicePassEnd(v) => tell(engine, v, &|t, c| unsafe { (t.pass_end)(c) }),
             Mixed::StreamEnd(v) => tell(engine, v, &|t, c| unsafe { (t.stream_end)(c) }),
             Mixed::Effects(aside) => open(engine, &mut || aside.run()),
+            Mixed::Parameters(told) => open(engine, &mut || told.run()),
             Mixed::BufferStart(v, token) => {
                 let context = Voice::context(token);
                 tell(engine, v, &|t, c| unsafe { (t.buffer_start)(c, context) });

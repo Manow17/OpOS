@@ -69,6 +69,24 @@ impl Aside {
     }
 }
 
+/// A voice's effects, taken out of the engine while one of them is given its
+/// parameters.
+pub struct Told {
+    effects: Vec<Link>,
+    index: usize,
+    bytes: Vec<u8>,
+    done: bool,
+}
+
+impl Told {
+    /// Gives them, once.
+    pub fn run(&mut self) {
+        if !core::mem::replace(&mut self.done, true) {
+            self.effects[self.index].effect.parameters(&self.bytes);
+        }
+    }
+}
+
 /// Buffers for the samples of one voice, big enough for every one there is.
 #[derive(Default)]
 struct Room {
@@ -813,8 +831,26 @@ impl Engine {
         for (voice, change) in core::mem::take(&mut self.ready) {
             match change {
                 Change::Flush { started } => self.empty(voice, started, event),
+                Change::Parameters { index, bytes } => self.tell(voice, index, bytes, event),
                 change => self.apply(voice, change),
             }
+        }
+    }
+
+    /// Gives an effect its parameters, and the engine to others meanwhile.
+    fn tell(&mut self, voice: Voice, index: usize, bytes: Vec<u8>, event: &mut dyn FnMut(&mut Engine, Event)) {
+        let Some(effects) = self.body_mut(voice).ok().and_then(|body| body.effects.take()) else { return };
+        let mut told = Told { effects, index, bytes, done: false };
+        event(self, Event::Parameters(&mut told));
+        told.run();
+        let mut late = Vec::new();
+        if let Ok(body) = self.body_mut(voice) {
+            body.effects = Some(told.effects);
+            late = core::mem::take(&mut body.late);
+        }
+        // An effect that asks for new ones each time gets them pass by pass.
+        for (index, bytes) in late {
+            self.accept(voice, Change::Parameters { index, bytes }, false);
         }
     }
 
@@ -913,11 +949,13 @@ impl Engine {
         event(self, Event::Effects(&mut aside));
         aside.run();
         (room.now, room.next) = (aside.now, aside.next);
+        let mut late = Vec::new();
         if let Ok(body) = self.body_mut(voice) {
             body.effects = Some(aside.effects);
-            for (index, bytes) in core::mem::take(&mut body.late) {
-                body.parameters(index, bytes);
-            }
+            late = core::mem::take(&mut body.late);
+        }
+        for (index, bytes) in late {
+            self.tell(voice, index, bytes, event);
         }
         aside.sound
     }

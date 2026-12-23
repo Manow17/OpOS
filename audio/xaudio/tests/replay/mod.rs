@@ -447,6 +447,7 @@ impl Player {
             Event::LoopEnd(voice, context) => ("loop", voice, context),
             Event::StreamEnd(voice) => ("stream-", voice, 0),
             Event::Effects(aside) => return aside.run(),
+            Event::Parameters(told) => return told.run(),
         };
         let name = self.names.borrow().iter().find(|n| n.voice == voice).unwrap().name.clone();
         self.log.line(&format!("e {pass} {what} {name} {value}"));

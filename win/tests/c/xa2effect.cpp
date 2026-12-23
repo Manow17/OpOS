@@ -442,6 +442,59 @@ static void meanwhile(void)
     e->Release();
 }
 
+/* Its SetParameters waits for the main thread, then calls the engine itself. */
+struct Taking : Effect {
+    IXAudio2SourceVoice *voice;
+    HANDLE inside, go;
+    bool answered;
+    Taking() : Effect("taking"), voice(NULL), inside(CreateEventA(NULL, FALSE, FALSE, NULL)), go(CreateEventA(NULL, FALSE, FALSE, NULL)), answered(false) { quiet = true; }
+    CALL(void, SetParameters)(const void *bytes, UINT32 size)
+    {
+        Effect::SetParameters(bytes, size);
+        if (held[0] != 7) return;
+        SetEvent(inside);
+        answered = WaitForSingleObject(go, 3000) == WAIT_OBJECT_0;
+        XAUDIO2_BUFFER b = zeros(3, 480 * 4);
+        IXAudio2SourceVoice *other = NULL;
+        say("  from SetParameters on the %s thread: SubmitSourceBuffer %s", who(), code(voice->SubmitSourceBuffer(&b)));
+        say(", SetVolume %s", code(voice->SetVolume(0.25f)));
+        say(", SetEffectChain %s", code(voice->SetEffectChain(NULL)));
+        say(", CreateSourceVoice %s\n", code(source(&other, 2, 48000, NULL)));
+    }
+};
+
+static void taking_parameters(void)
+{
+    puts("calls while an effect's SetParameters waits in a pass:");
+    Taking *e = new Taking;
+    source(&e->voice, 2, 48000, Chain().add(e, 2));
+    forget();
+    Passes passes;
+    engine->RegisterForCallbacks(&passes);
+    engine->StartEngine();
+    printf("  passes: %d\n", passes.wait());
+    BYTE bytes[4] = {7};
+    printf("  SetEffectParameters %s\n", code(e->voice->SetEffectParameters(0, bytes, 4)));
+    printf("  it waits: %d\n", WaitForSingleObject(e->inside, 3000) == WAIT_OBJECT_0);
+    XAUDIO2_BUFFER b = zeros(1, 480 * 4);
+    XAUDIO2_VOICE_STATE state;
+    IXAudio2SourceVoice *other = NULL;
+    printf("  from outside: SubmitSourceBuffer %s", code(e->voice->SubmitSourceBuffer(&b)));
+    printf(", SetVolume %s", code(e->voice->SetVolume(0.5f)));
+    e->voice->GetState(&state);
+    printf(", GetState %u queued", state.BuffersQueued);
+    printf(", CreateSourceVoice %s\n", code(source(&other, 2, 48000, NULL)));
+    SetEvent(e->go);
+    engine->StopEngine();
+    engine->UnregisterForCallbacks(&passes);
+    tell();
+    printf("  none of them waited: %d\n", e->answered);
+    if (other) other->DestroyVoice();
+    e->voice->DestroyVoice();
+    printf("  references left: %ld\n", e->refs);
+    e->Release();
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -458,6 +511,7 @@ int main(void)
     processing();
     switches();
     meanwhile();
+    taking_parameters();
     master->DestroyVoice();
     ULONG left = engine->Release();
     printf("released: %lu\n", left);
