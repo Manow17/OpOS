@@ -134,8 +134,8 @@ int main(int argc, char **argv)
     DWORD code = 99;
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!audio_open()) {
-        printf("OPOS-WAITS: the kernel's audio (piece 5)\n");
-        return 0;
+        printf("wasapiother: the kernel has no audio devices\n");
+        return 1;
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (!was_open())

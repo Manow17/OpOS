@@ -27,10 +27,10 @@
 //! * `programs` are C or C++ files of [`SOURCES`], built with the first
 //!   toolchain found and put on a disk; `{name}` in a command is its path.
 //!   They run in OpOS only, so they may play what they like.
-//! * What the guest asks for with `OPOS-INJECT` lines is injected.
-//! * A check that needs a piece not merged yet *waits*: the guest prints
-//!   `OPOS-WAITS: what`, or the check fails with [`waits`]. The step lists
-//!   those and does not fail.
+//! * `files` are put beside them: WAV files to play ([`wav_file`]), with
+//!   `{name}` for their path too.
+//! * What the guest asks for with `OPOS-INJECT` lines is injected, and its
+//!   `OPOS-USBPEER` questions about the harness's controllers are answered.
 //! * A check that sees the host at fault fails with [`host_stall`]: the
 //!   scenario is played again, three times at most ([`three_times`]).
 //!
@@ -39,10 +39,13 @@
 //! many machines run at once. Each scenario leaves `<file>-<name>.wav` and
 //! `<file>-<name>.log` in `build/sound`.
 
+mod arcade;
 mod desktop;
 mod dsound;
 pub mod events;
+mod long;
 mod mixer;
+mod players;
 pub mod record;
 pub mod silent;
 mod wasapi;
@@ -50,13 +53,14 @@ mod winmm;
 mod xaudio2;
 
 use crate::qemu::{self, Qemu, Qmp, Session};
-use crate::usbpeer::Pads;
+use crate::usbpeer::{self, Pads};
 use crate::{ctests, par};
 pub use record::Recording;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The files with scenarios: name, the piece that owns it, its scenarios.
@@ -90,10 +94,13 @@ const FILES: Files = &[
     ("xaudio2", 18, xaudio2::scenarios),
     ("desktop", 19, desktop::scenarios),
     ("events", 20, events::scenarios),
+    ("arcade", 21, arcade::scenarios),
+    ("players", 21, players::scenarios),
+    ("long", 21, long::scenarios),
 ];
 
 /// Where a scenario's programs are looked for, in this order.
-const SOURCES: &[&str] = &["audio/tests/sound", "audio/tests/apps", "input/tests", "win/tests/c"];
+const SOURCES: &[&str] = &["audio/tests/sound", "audio/tests/apps", "input/tests", "desktop/tests/apps", "win/tests/c"];
 
 /// Machines at once, by default: few, as a busy host makes gaps.
 const MACHINES: usize = 3;
@@ -128,7 +135,8 @@ pub enum Do {
     Type(&'static str),
     /// Waits for a line with this text after those already waited for.
     Wait(&'static str),
-    /// Injects input: [`Qmp::inject`]'s specs, `key:volumeup` for one.
+    /// Injects input: [`Qmp::inject`]'s specs, `key:volumeup` for one, or
+    /// a controller's (`pad0:a:down`, [`crate::usbpeer`]).
     Inject(&'static str),
     /// Lets the machine run for so many milliseconds.
     Rest(u64),
@@ -147,6 +155,8 @@ pub struct Scenario {
     pub rate: u32,
     /// Programs to build and put on the machine's disk.
     pub programs: &'static [&'static str],
+    /// Files to put beside them: a name and what makes the contents.
+    pub files: &'static [(&'static str, fn() -> Vec<u8>)],
     /// More words for the kernel's command line.
     pub cmdline: &'static str,
     /// More arguments for QEMU.
@@ -163,7 +173,7 @@ pub struct Scenario {
 impl Scenario {
     /// A scenario on `ich9-intel-hda` at 48 kHz, of two minutes at most.
     pub fn new(name: &'static str, opos: Opos, check: Check) -> Scenario {
-        Scenario { name, opos, card: Card::Ich9, rate: 48_000, programs: &[], cmdline: "", qemu: &[], pads: false, expect: &[], seconds: 120, check }
+        Scenario { name, opos, card: Card::Ich9, rate: 48_000, programs: &[], files: &[], cmdline: "", qemu: &[], pads: false, expect: &[], seconds: 120, check }
     }
 }
 
@@ -184,18 +194,10 @@ impl Log {
     }
 }
 
-const WAITS: &str = "OPOS-WAITS: ";
 const HOST_STALL: &str = "OPOS-HOST-STALL: ";
-
-/// The error of a check that needs something not merged yet.
-#[allow(dead_code)] // Until a piece's check waits.
-pub fn waits(what: &str) -> String {
-    format!("{WAITS}{what}")
-}
 
 /// The error of a check that blames the host: it stalled and QEMU's sound
 /// card, which runs on the machine's clock, left a gap.
-#[allow(dead_code)] // Until piece 4's comparison tells such gaps.
 pub fn host_stall(what: &str) -> String {
     format!("{HOST_STALL}{what}")
 }
@@ -212,6 +214,22 @@ pub fn three_times<T>(mut attempt: impl FnMut(u32) -> Result<T, String>) -> Resu
         }
     }
     Err(format!("the host stalled three times: {}", stalls.join("; ")))
+}
+
+/// A WAV file of 16-bit PCM `samples`, `channels` of them a frame.
+pub fn wav_file(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
+    let (frame, bytes) = (channels * 2, samples.len() as u32 * 2);
+    let mut f = b"RIFF".to_vec();
+    f.extend((36 + bytes).to_le_bytes());
+    f.extend(b"WAVEfmt ");
+    f.extend(16u32.to_le_bytes());
+    f.extend([1u16, channels].iter().flat_map(|v| v.to_le_bytes()));
+    f.extend([rate, rate * u32::from(frame)].iter().flat_map(|v| v.to_le_bytes()));
+    f.extend([frame, 16].iter().flat_map(|v| v.to_le_bytes()));
+    f.extend(b"data");
+    f.extend(bytes.to_le_bytes());
+    f.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    f
 }
 
 /// QEMU's arguments for sound card `card` recorded to `wav` at `rate`.
@@ -245,8 +263,8 @@ type Program = (String, Vec<u8>);
 enum Outcome {
     /// Its lines for the report.
     Passed(Vec<String>),
-    /// What it waits for.
-    Waiting(String),
+    /// The PC has no C compiler for its programs.
+    NotRun,
     Failed(String),
 }
 
@@ -254,10 +272,7 @@ impl From<Result<Vec<String>, String>> for Outcome {
     fn from(r: Result<Vec<String>, String>) -> Outcome {
         match r {
             Ok(lines) => Outcome::Passed(lines),
-            Err(e) => match e.split_once(WAITS) {
-                Some((_, what)) => Outcome::Waiting(what.trim().to_string()),
-                None => Outcome::Failed(e),
-            },
+            Err(e) => Outcome::Failed(e),
         }
     }
 }
@@ -297,36 +312,40 @@ pub fn step(suite: &Suite, q: &Qemu, iso: &Path, dir: &Path, one_by_one: bool) -
 
     let outcomes = par::map(&scenarios, machines, |(name, s)| {
         let t0 = Instant::now();
-        let outcome = Outcome::from(three_times(|n| {
-            if n > 1 {
-                println!("    {name}: the host stalled, attempt {n}");
-            }
-            play(q, iso, &dir, name, s, &programs)
-        }));
+        let outcome = if s.programs.iter().any(|p| !programs.contains_key(p)) {
+            Outcome::NotRun
+        } else {
+            Outcome::from(three_times(|n| {
+                if n > 1 {
+                    println!("    {name}: the host stalled, attempt {n}");
+                }
+                play(q, iso, &dir, name, s, &programs)
+            }))
+        };
         let how = match &outcome {
             Outcome::Passed(_) => "passed".to_string(),
-            Outcome::Waiting(what) => format!("waits for {what}"),
+            Outcome::NotRun => "not run: no C compiler on this PC".to_string(),
             Outcome::Failed(why) => format!("FAILED: {why}"),
         };
         println!("    {name}: {how} ({:.1} s)", t0.elapsed().as_secs_f64());
         outcome
     });
 
-    let (mut passed, mut lines, mut waiting, mut failed) = (0, String::new(), Vec::new(), Vec::new());
+    let (mut passed, mut lines, mut not_run, mut failed) = (0, String::new(), String::new(), Vec::new());
     for ((name, _), outcome) in scenarios.iter().zip(outcomes) {
         match outcome {
             Outcome::Passed(report) => {
                 passed += 1;
                 report.iter().for_each(|l| lines.push_str(&format!("  {name}: {l}\n")));
             }
-            Outcome::Waiting(what) => waiting.push(format!("  OPOS-WAITS {name}: {what}\n")),
+            Outcome::NotRun => not_run.push_str(&format!("  {name}: not run, as this PC has no C compiler (MSVC or MinGW)\n")),
             Outcome::Failed(why) => failed.push(format!("\n  {name}: {why}")),
         }
     }
     if !failed.is_empty() {
         return Err(format!("{} of {} {} scenarios failed (recordings and logs in {}):{}", failed.len(), scenarios.len(), suite.name, dir.display(), failed.concat()));
     }
-    Ok(format!("{}: {passed} scenarios passed, {} wait for other pieces\n{lines}{}", suite.name, waiting.len(), waiting.concat()))
+    Ok(format!("{}: {passed} of {} scenarios passed\n{lines}{not_run}", suite.name, scenarios.len()))
 }
 
 /// Builds the programs of `scenarios`, each once. Without a compiler on the
@@ -353,10 +372,8 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     let wav = dir.join(format!("{file}.wav"));
     let _ = fs::remove_file(&wav);
     let mut disks = Vec::new();
-    let files: Vec<Program> = s.programs.iter().filter_map(|p| programs.get(p).cloned()).collect();
-    if files.len() < s.programs.len() {
-        return Err(waits("a C compiler on this PC (MSVC or MinGW)"));
-    }
+    let mut files: Vec<Program> = s.programs.iter().filter_map(|p| programs.get(p).cloned()).collect();
+    files.extend(s.files.iter().map(|(name, make)| (name.to_string(), make())));
     if !files.is_empty() {
         let path = dir.join(format!("{file}.img"));
         ctests::make_disk(&path, &files)?;
@@ -391,6 +408,7 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
         cmd.args(qemu::usb_args()).args(p.qemu_args());
     }
 
+    before_other_programs(&mut cmd);
     let mut session = Session::start(cmd, None, false)?;
     let ran = Qmp::connect(port).and_then(|qmp| {
         let mut guest = Guest { s: &mut session, qmp, pads: pads.as_ref(), seen: 0, end: Instant::now() + BOOT };
@@ -400,7 +418,7 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     let (lines, stderr) = session.finish();
     let log = Log { lines };
     crate::write(&dir.join(format!("{file}.log")), log.lines.join("\n").as_bytes())?;
-    ran.map_err(|e| if stderr.trim().is_empty() || e.contains(WAITS) { e } else { format!("{e}\nqemu stderr:\n{}", stderr.trim()) })?;
+    ran.map_err(|e| if stderr.trim().is_empty() { e } else { format!("{e}\nqemu stderr:\n{}", stderr.trim()) })?;
 
     if let Some(text) = s.expect.iter().find(|t| !log.has(t)) {
         return Err(format!("the serial log has no {text:?}"));
@@ -409,6 +427,18 @@ fn play(q: &Qemu, iso: &Path, dir: &Path, name: &str, s: &Scenario, programs: &B
     let mut report = (s.check)(&recording, &log)?;
     report.extend(log.lines.iter().filter_map(|l| l.split_once("OPOS-METRIC ")).map(|(_, m)| format!("OPOS-METRIC {m}")));
     Ok(report)
+}
+
+/// A machine that is recorded runs before what else keeps the PC busy
+/// (compilers, other machines): each time the host holds it up is a gap.
+fn before_other_programs(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+        std::os::windows::process::CommandExt::creation_flags(cmd, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// How long a boot may take.
@@ -440,9 +470,10 @@ impl Guest<'_> {
         self.wait("OPOS-SHELL-READY")?;
         self.end = Instant::now() + limit;
         let mut paths = Vec::new();
-        if !s.programs.is_empty() {
+        if !s.programs.is_empty() || !s.files.is_empty() {
             let disk = self.s.lines.iter().find(|l| l.contains("\"OPOS-CTEST\"")).and_then(|l| l.split_whitespace().next()).ok_or("the programs' disk was not mounted")?;
             paths.extend(s.programs.iter().filter_map(|p| Some((format!("{{{p}}}"), format!("{disk}\\ctests\\{}", programs.get(p)?.0)))));
+            paths.extend(s.files.iter().map(|(name, _)| (format!("{{{name}}}"), format!("{disk}\\ctests\\{name}"))));
         }
         let line = |text: &str| paths.iter().fold(text.to_string(), |t, (name, path)| t.replace(name, path)) + "\n";
         for step in steps {
@@ -456,7 +487,7 @@ impl Guest<'_> {
                 }
                 Do::Type(text) => self.s.send_serial(&line(text))?,
                 Do::Wait(text) => self.wait(text).map(|_| ())?,
-                Do::Inject(spec) => self.qmp.inject(spec)?,
+                Do::Inject(spec) => self.inject(spec)?,
                 Do::Rest(ms) => {
                     let until = Instant::now() + Duration::from_millis(*ms);
                     while self.next(until)?.is_some() {}
@@ -481,30 +512,35 @@ impl Guest<'_> {
     }
 
     /// The next line of the log, waited for until `end`. What it asks of
-    /// the harness is done here; a wait or a panic is an error.
+    /// the harness is done here; a panic is an error.
     fn next(&mut self, end: Instant) -> Result<Option<String>, String> {
         if self.seen == self.s.lines.len() && self.s.wait_for(|_| true, end.saturating_duration_since(Instant::now())).is_none() {
             return Ok(None);
         }
         let line = self.s.lines[self.seen].clone();
         self.seen += 1;
-        if let Some((_, what)) = line.split_once(WAITS) {
-            return Err(waits(what.trim()));
-        }
         if line.contains("KERNEL PANIC") {
             // The message and the backtrace follow.
             self.s.wait_for(|_| false, Duration::from_secs(3));
             return Err("OpOS panicked".into());
         }
         if let Some((_, spec)) = line.split_once("OPOS-INJECT ") {
-            let spec = spec.trim();
-            let done = match self.pads {
-                Some(p) if Pads::takes(spec) => p.inject(spec),
-                _ => self.qmp.inject(spec),
-            };
-            done.map_err(|e| format!("injecting {spec:?}: {e}"))?;
+            self.inject(spec.trim())?;
+        }
+        if let Some(question) = usbpeer::parse_question(&line) {
+            let pads = self.pads.ok_or(format!("the guest asks {question:?}, but the scenario has no USB pads"))?;
+            self.s.send_serial(&format!("{}\n", pads.answer(question)?))?;
         }
         Ok(Some(line))
+    }
+
+    /// `spec` for the harness's controllers or for QEMU.
+    fn inject(&mut self, spec: &str) -> Result<(), String> {
+        let done = match self.pads {
+            Some(p) if Pads::takes(spec) => p.inject(spec),
+            _ => self.qmp.inject(spec),
+        };
+        done.map_err(|e| format!("injecting {spec:?}: {e}"))
     }
 
     /// Ends QEMU with QMP's `quit`: killed, it would lose the end of the
@@ -555,9 +591,13 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_is_not_a_failure() {
-        assert!(matches!(Outcome::from(Err(waits("the mixer (piece 6)"))), Outcome::Waiting(w) if w == "the mixer (piece 6)"));
-        assert!(matches!(Outcome::from(Err("silence".into())), Outcome::Failed(_)));
+    fn a_wav_file_reads_back() {
+        let f = wav_file(44_100, 2, &[1, -2, 3, -4]);
+        assert_eq!((f.len(), &f[..4], &f[8..16], &f[36..40]), (52, &b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
+        let word = |at: usize| u32::from_le_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
+        // Lengths, PCM in two channels, the rate, bytes a second.
+        assert_eq!((word(4), word(40), word(20), word(24), word(28)), (44, 8, 0x0002_0001, 44_100, 176_400));
+        assert_eq!(&f[44..], &[1, 0, 0xFE, 0xFF, 3, 0, 0xFC, 0xFF]);
     }
 
     #[test]

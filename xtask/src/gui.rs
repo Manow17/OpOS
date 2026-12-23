@@ -117,8 +117,7 @@
 //! * The sound scenes (the last) open the dock's volume panel, turn the
 //!   volume with its slider, the volume keys and Settings' Sound page
 //!   (soundscene.rs); the shell and Settings log each volume and the
-//!   harness checks them. What the scene cannot show yet it says in an
-//!   `OPOS-WAITS` line, which goes into the report.
+//!   harness checks them.
 //!   Without a toolchain the windows, input, text, controls, dialogs,
 //!   theme, shell, Terminal, Task Manager, Settings, Notepad and real
 //!   programs' scenes are skipped.
@@ -565,16 +564,13 @@ const SOUND_SCENES: &[&str] = &[
     "sound-panel-outputs",
     "sound-level",
     "sound-level-muted",
-    PROGRAMS_THAT_PLAY,
+    "sound-panel-programs",
     "sound-light-level",
     "sound-light-panel",
     "settings-sound-light",
     "settings-sound",
     "settings-sound-muted",
 ];
-/// The one the sound scene leaves out, with an `OPOS-WAITS` line, until the
-/// kernel knows the programs that play.
-const PROGRAMS_THAT_PLAY: &str = "sound-panel-programs";
 
 /// What the sound scene did to the volume, in this order: the panel's
 /// slider and the M key, the volume keys, Settings' slider and Mute box.
@@ -903,13 +899,6 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
     if !run.contains("exit=0x00000000") {
         failures.push(format!("opcomp.exe: {}", run.trim()));
     }
-    let mut waits = String::new();
-    for l in &s.lines {
-        if let Some((_, what)) = l.split_once("OPOS-WAITS: ") {
-            waits.push_str(&format!("\n  OPOS-WAITS gui [{}]: {}", display.backend(), what.trim()));
-            scenes.retain(|n| *n != PROGRAMS_THAT_PLAY);
-        }
-    }
     let names: Vec<&str> = shots.iter().map(|(n, _)| n.as_str()).collect();
     if names != scenes {
         failures.push(format!("scenes shown: {names:?}, expected {scenes:?}"));
@@ -988,7 +977,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         format!("gui [{backend}]: reference images written for {} scenes (review them before committing)", scenes.len() - 1)
     } else {
         format!(
-            "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back{waits}",
+            "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
             scenes.len() - 1,
             if program.is_some() {
                 " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, Settings' choices took effect, outlasted the shell and were put back, Notepad saved, opened, found, edited and asked through comdlg32's dialogs, and three ordinary GUI programs built with MSVC and MinGW animated, took menu and accelerator commands, asked to save and took an order through a dialog)"

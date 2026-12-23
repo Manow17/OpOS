@@ -25,7 +25,7 @@ int main(int argc, char **argv)
     frames = strtoul(argv[2], NULL, 10);
     samples = malloc(frames * 4);
     noise(strtoul(argv[1], NULL, 10), samples, frames * 2);
-    wait_for_sound();
+    need_a_card();
     QueryPerformanceFrequency(&frequency);
 
     r = waveOutOpen(&wave, WAVE_MAPPER, &format, (DWORD_PTR)done, 0, CALLBACK_EVENT);

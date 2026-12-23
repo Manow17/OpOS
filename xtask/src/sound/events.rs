@@ -7,7 +7,7 @@
 //! must be like one of them and like no other. So a sound too many, one
 //! missing and one cut short are all seen.
 
-use super::{Do, Log, Opos, Recording, Scenario, waits};
+use super::{Do, Log, Opos, Recording, Scenario};
 use std::fs;
 
 /// The sound files (`desktop/sounds/media`), by name.
@@ -63,7 +63,7 @@ const OFF: f64 = 8.0;
 
 fn heard(r: &Recording, _: &Log) -> Result<Vec<String>, String> {
     if r.is_silent() {
-        return Err(waits("the sound card's driver, the kernel's streams, the mixer and the shell's part (pieces 4, 5, 6 and 19): nothing was heard at all"));
+        return Err("nothing was heard at all".into());
     }
     let sounds = sounds()?;
     let found = recognise(r, &sounds)?;
@@ -225,7 +225,7 @@ mod tests {
         let mut fewer = parts.clone();
         fewer.remove(5);
         assert!(heard(&recording(&all, &fewer, 0.5), &log).unwrap_err().starts_with("heard "));
-        assert!(heard(&recording(&all, &[], 1.0), &log).unwrap_err().contains("OPOS-WAITS"));
+        assert!(heard(&recording(&all, &[], 1.0), &log).unwrap_err().starts_with("nothing was heard"));
     }
 
     #[test]

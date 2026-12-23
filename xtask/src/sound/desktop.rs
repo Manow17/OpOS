@@ -4,14 +4,14 @@
 //! reboot is part of the install step, `settings /volume`.)
 //! Piece 19 owns this file.
 
-use super::{Do, Log, Opos, Recording, Scenario, waits};
+use super::{Do, Log, Opos, Recording, Scenario};
 
 /// These five start volplay.exe from the launcher.
-const LAUNCHER: Do = Do::Inject("key:meta_l");
-const OPENED: Do = Do::Wait("opshell: launcher open");
+pub(super) const LAUNCHER: Do = Do::Inject("key:meta_l");
+pub(super) const OPENED: Do = Do::Wait("opshell: launcher open");
 const NAME: Do = Do::Inject("type:volplay");
-const TYPED: Do = Do::Rest(700);
-const START: Do = Do::Inject("key:ret");
+pub(super) const TYPED: Do = Do::Rest(700);
+pub(super) const START: Do = Do::Inject("key:ret");
 /// How long each level is held.
 const HOLD: Do = Do::Rest(1500);
 
@@ -49,7 +49,7 @@ const STEPS: &[Do] = &[
     // The panel's slider, then the program's (the fifth part from the
     // master's speaker on), by their keys.
     Do::Inject("key:ctrl:down key:meta_l:down key:v key:meta_l:up key:ctrl:up"),
-    Do::Rest(700),
+    Do::Wait("opshell: volumes shown"),
     Do::Inject("key:pgdn"),
     Do::Wait("opshell: volume 82"),
     Do::Inject("key:pgdn"),
@@ -100,18 +100,24 @@ pub fn scenarios() -> Vec<Scenario> {
 }
 
 fn volumes(r: &Recording, log: &Log) -> Result<Vec<String>, String> {
-    if r.is_silent() {
-        return Err(waits("a sound card's driver and the mixer (pieces 4 to 6)"));
-    }
     if !log.lines.iter().any(|l| l.contains("opshell: volume of volplay") && l.trim_end().ends_with(" 60")) {
         return Err("the program's slider did not get to 60".into());
+    }
+    held_in_turn(r, LEVELS)
+}
+
+/// The tone that `r` holds had these levels one after the other, each for a
+/// while: what set it, and the part of the full level (the loudest).
+pub(super) fn held_in_turn(r: &Recording, levels: &[(&str, f64)]) -> Result<Vec<String>, String> {
+    if r.is_silent() {
+        return Err("nothing was heard at all".into());
     }
     let held = plateaus(&loudness(r));
     let full = held.iter().map(|p| p.level).fold(0.0, f64::max);
     // The levels in turn; between them others may be held for a moment.
     let mut rest = held.iter();
     let mut lines = Vec::new();
-    for (what, want) in LEVELS {
+    for (what, want) in levels {
         let found = rest.find(|p| (p.level / full - want).abs() < 0.01).ok_or_else(|| {
             let all: Vec<String> = held.iter().map(|p| format!("{:.3} at {:.1} s", p.level / full, p.at)).collect();
             format!("the tone was never {want:.3} of its full level in turn ({what}); held were {}", all.join(", "))
@@ -195,8 +201,8 @@ mod tests {
     }
 
     #[test]
-    fn silence_waits_for_the_driver() {
-        assert!(volumes(&tone(&[(0.0, 1.0)]), &log()).unwrap_err().starts_with(&waits("")));
+    fn silence_is_a_failure() {
+        assert!(volumes(&tone(&[(0.0, 1.0)]), &log()).unwrap_err().starts_with("nothing was heard"));
     }
 
     #[test]

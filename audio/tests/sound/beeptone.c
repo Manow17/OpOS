@@ -16,7 +16,7 @@ int main(int argc, char **argv)
     SetLastError(0);
     if (Beep(32768, 1) || GetLastError() != ERROR_INVALID_PARAMETER)
         fail("Beep(32768) gives", (long)GetLastError());
-    wait_for_sound();
+    need_a_card();
     start = GetTickCount();
     if (!Beep(hertz, ms))
         fail("Beep", (long)GetLastError());

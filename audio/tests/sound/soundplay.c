@@ -35,7 +35,7 @@ int main(int argc, char **argv)
     seed = strtoul(argv[1], NULL, 10);
     frames = strtoul(argv[2], NULL, 10);
     ms = frames / 48;
-    wait_for_sound();
+    need_a_card();
 
     sound = make(seed, frames, &size);
     f = CreateFileA("soundplay.wav", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
