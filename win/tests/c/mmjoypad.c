@@ -22,7 +22,7 @@ enum { MOVE, ATTACH, DETACH };
 
 typedef struct {
     ULONGLONG time;
-    UINT packet;
+    UINT reports, instance, packet;
     WORD buttons;
     BYTE left_trigger, right_trigger;
     SHORT left_x, left_y, right_x, right_y;
