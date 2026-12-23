@@ -625,6 +625,27 @@ static void deleting(void)
     ran("two deleted, one changed to later");
     end(t3);
 
+    puts("changing one that waits for the persistent thread");
+    static const DWORD change[][3] = {
+        {0, 1, 0}, {0, 1, INFINITE}, {0, 100000, 0}, {5, 1, INFINITE}, {5, 100000, 0}, {5, INFINITE, 0}, {10000, 1, INFINITE}, {10000, 100000, 0},
+    };
+    for (int i = 0; i < 8; i++) {
+        reset();
+        blocker = timer(queue, block, 0, 0, WT_EXECUTEINTIMERTHREAD);
+        WaitForSingleObject(started, LONG_WAIT);
+        t = timer(queue, quick, 1, change[i][0], WT_EXECUTEINTIMERTHREAD);
+        Sleep(SHORT_WAIT);
+        BOOL ok = ChangeTimerQueueTimer(queue, t, change[i][1], change[i][2]);
+        Sleep(SHORT_WAIT);
+        SetEvent(hold);
+        if (change[i][1] == 1)
+            WaitForSingleObject(fired, LONG_WAIT);
+        end(blocker);
+        fence();
+        printf("  due 1, period %lu, to due %ld, period %ld: %d, ran %ld\n", change[i][0], (LONG)change[i][1], (LONG)change[i][2], ok, runs);
+        end(t);
+    }
+
     puts("deleting from the callback");
     for (int i = 0; i < 3; i++) {
         for (int with_event = 0; with_event < 2; with_event++) {

@@ -1213,6 +1213,24 @@ pub unsafe extern "system" fn TpSetTimerEx(timer: usize, due: *const i64, period
     i32::from(set_timer(timer, due, period_ms))
 }
 
+/// OpOS's own (for kernel32's timer queues): stops the timer and takes back
+/// its callbacks that have not started, without waiting for one that runs.
+/// Returns 1 if it was due to fire or had such callbacks, else 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpTpCancelTimer(timer: usize) -> i32 {
+    let o = timer as *mut Object;
+    lock();
+    // SAFETY: the caller's timer, whose handle keeps it.
+    let was = unsafe {
+        let was = (*o).timer_linked || (*o).pending > 0;
+        unset_timer(o);
+        cancel_pending(o);
+        was
+    };
+    unlock();
+    i32::from(was)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn TpIsTimerSet(timer: usize) -> u32 {
     let o = timer as *mut Object;

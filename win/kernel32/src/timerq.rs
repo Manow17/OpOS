@@ -37,6 +37,7 @@ unsafe extern "system" {
     fn TpAllocTimer(out: *mut usize, callback: usize, context: usize, env: usize) -> i32;
     fn TpSetTimer(timer: usize, due: *const i64, period: u32, window: u32);
     fn TpSetTimerEx(timer: usize, due: *const i64, period: u32, window: u32) -> i32;
+    fn OpTpCancelTimer(timer: usize) -> i32;
     fn TpWaitForTimer(timer: usize, cancel: u32);
     fn TpReleaseTimer(timer: usize);
     fn TpAllocWait(out: *mut usize, callback: usize, context: usize, env: usize) -> i32;
@@ -94,11 +95,8 @@ struct Object {
     /// A timer that has no due time (INFINITE), and so has not expired.
     dormant: bool,
     /// A timer whose callbacks run in the persistent thread: it only counts
-    /// as expired once that thread gets to it (`started`).
+    /// as expired once that thread gets to it.
     persistent: bool,
-    started: bool,
-    /// Callbacks the pool has queued that a change of the timer took back.
-    stale: u32,
     /// What a wait waits for (a handle of its own, so that the program may
     /// close its one), and how long (ms).
     handle: usize,
@@ -240,8 +238,6 @@ fn new_object(kind: Kind, callback: usize, context: usize, flags: u32, persisten
         queue: ptr::null_mut(),
         dormant: true,
         persistent: flags & persistent != 0,
-        started: false,
-        stale: 0,
         handle: 0,
         timeout: 0,
         repeat: false,
@@ -312,12 +308,6 @@ unsafe fn run(instance: usize, o: *mut Object, timed_out: bool) {
             unlock();
             return;
         }
-        if (*o).stale > 0 {
-            (*o).stale -= 1;
-            unlock();
-            return;
-        }
-        (*o).started = true;
         (*o).running += 1;
         if (*o).in_wait_thread {
             (*o).thread = GetCurrentThreadId();
@@ -578,7 +568,6 @@ unsafe fn start_timer(t: *mut Object, due: u32, period: u32) {
     // time long past, which counts as now.
     unsafe {
         (*t).dormant = due.is_none();
-        (*t).started = false;
         TpSetTimer((*t).tp, timeout_ptr(&due), period, 0);
     }
 }
@@ -638,14 +627,10 @@ pub extern "system" fn ChangeTimerQueueTimer(queue: usize, timer: usize, due: u3
     // moment between for it to expire in.
     unsafe {
         if !(*t).deleted {
-            let waiting = TpSetTimerEx((*t).tp, ptr::null(), 0, 0) != 0 || (*t).dormant;
-            // Expired, but still queued for the persistent thread: that one
-            // callback is taken back.
-            let queued = !waiting && (*t).persistent && !(*t).started;
-            if queued {
-                (*t).stale += 1;
-            }
-            if waiting || queued {
+            // A callback still queued for the persistent thread is taken
+            // back: until that thread gets to it the timer is not expired.
+            let waiting = if (*t).persistent { OpTpCancelTimer((*t).tp) } else { TpSetTimerEx((*t).tp, ptr::null(), 0, 0) };
+            if waiting != 0 || (*t).dormant {
                 start_timer(t, due, period);
             }
         }
