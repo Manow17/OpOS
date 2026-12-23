@@ -6,9 +6,6 @@
 //! * `ring.rs`: the ring a stream's samples go through, and who may touch
 //!   which part of it.
 //! * `device.rs`: the kernel's `\Device\Audio\Stream` and `Control`.
-//! * `paced.rs`: a stand-in where the kernel has no such devices: samples
-//!   are taken at the pace of the clock and heard by nobody. Piece 22
-//!   deletes it.
 //! * `nt.rs`: the calls to ntdll, the only DLL it imports from.
 //!
 //! Errors are NTSTATUS values. The library brings no allocator and no panic
@@ -22,7 +19,6 @@ extern crate std;
 
 mod device;
 pub mod nt;
-mod paced;
 mod ring;
 #[cfg(test)]
 mod tests;
@@ -60,7 +56,7 @@ pub struct Position {
     pub time: u64,
 }
 
-/// What is behind a [`Stream`]: the kernel's device or the stand-in.
+/// What is behind a [`Stream`]: the kernel's device, or a test.
 trait StreamSide: Send + Sync {
     fn view(&self) -> &View;
     fn set_event(&self, event: usize) -> Result<(), i32>;
@@ -75,10 +71,7 @@ trait StreamSide: Send + Sync {
 impl Stream {
     /// Opens a stream, stopped, with an empty ring of `format.ring` frames.
     pub fn open(format: &StreamFormat) -> Result<Stream, i32> {
-        let side: Box<dyn StreamSide> = match device::Stream::open(format) {
-            Err(e) if status::no_device(e) => Box::new(paced::Stream::open(format)?),
-            r => Box::new(r?),
-        };
+        let side = Box::new(device::Stream::open(format)?);
         Ok(Stream { side, rate: format.rate, furthest: AtomicU64::new(0) })
     }
 
@@ -177,28 +170,12 @@ impl Stream {
 
 /// The volumes, the sessions and the outputs.
 pub struct Control {
-    side: Box<dyn ControlSide>,
-}
-
-/// What is behind a [`Control`].
-trait ControlSide: Send + Sync {
-    fn outputs(&self) -> Result<Outputs, i32>;
-    fn levels(&self, sessions: &mut [Session]) -> Result<Levels, i32>;
-    fn set_master(&self, level: Level) -> Result<(), i32>;
-    fn set_session(&self, id: [u8; 16], process: u32, level: Level) -> Result<(), i32>;
-    fn name_session(&self, id: [u8; 16], name: &[u16; 64]) -> Result<(), i32>;
-    fn set_output(&self, id: u32) -> Result<(), i32>;
-    fn wait(&self, serial: u32, timeout_ms: u32) -> Result<u32, i32>;
-    fn cancel(&self);
+    side: device::Control,
 }
 
 impl Control {
     pub fn open() -> Result<Control, i32> {
-        let side: Box<dyn ControlSide> = match device::Control::open() {
-            Err(e) if status::no_device(e) => Box::new(paced::Control::default()),
-            r => Box::new(r?),
-        };
-        Ok(Control { side })
+        Ok(Control { side: device::Control::open()? })
     }
 
     pub fn outputs(&self) -> Result<Outputs, i32> {

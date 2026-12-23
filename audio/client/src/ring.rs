@@ -95,28 +95,6 @@ impl View {
         self.ring().written.store(0, Ordering::Release);
         self.ring().read.store(0, Ordering::Release);
     }
-
-    // ------------------------------------- the mixer's side (paced.rs) ----
-
-    /// Takes up to `frames` frames unheard; how many there were.
-    pub fn take(&self, frames: u32) -> u32 {
-        let n = frames.min(self.padding());
-        advance(&self.ring().read, n);
-        n
-    }
-
-    /// Loopback: puts up to `frames` frames of silence in; how many fitted.
-    pub fn give_silence(&self, frames: u32) -> u32 {
-        let n = frames.min(self.frames - self.padding());
-        let (a, b) = self.parts(self.ring().written.load(Ordering::Relaxed), n);
-        // SAFETY: free frames of a loopback ring are the mixer's side's.
-        unsafe {
-            (*a).fill(0);
-            (*b).fill(0);
-        }
-        advance(&self.ring().written, n);
-        n
-    }
 }
 
 /// Moves a counter only its owner stores.

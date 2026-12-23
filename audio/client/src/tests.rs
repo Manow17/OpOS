@@ -1,20 +1,15 @@
-//! The library on the host. Windows has no `\Device\Audio`, so these run on
-//! the stand-in; the device's side is tested in OpOS.
+//! The library on the host. Windows has no `\Device\Audio`, so a stream's
+//! other side is the tests' own here; the kernel's is tested in OpOS.
 
 use super::*;
-use crate::nt::Handle;
-use opos_winabi::audio::{DEFAULT, KIND_NULL, RING_DATA, RUNNING, SAMPLE_F32, SAMPLE_I16, SAMPLE_I24, STOPPED};
+use opos_winabi::audio::{RING_DATA, RUNNING, Ring, SAMPLE_F32, SAMPLE_I16, STOPPED};
 use opos_winabi::plain::Plain;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use std::vec;
 use std::vec::Vec;
 
-/// One test at a time: they share the volumes, and some keep time.
-fn alone() -> MutexGuard<'static, ()> {
-    static ALONE: Mutex<()> = Mutex::new(());
-    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
-}
+/// No test needs a small part of this, however busy the PC is.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 fn format(ring: u32) -> StreamFormat {
     StreamFormat { rate: 48_000, channels: 2, mask: 0, sample: SAMPLE_I16, ring, flags: 0, session: [0; 16] }
@@ -24,16 +19,16 @@ fn loopback(ring: u32) -> StreamFormat {
     StreamFormat { sample: SAMPLE_F32, flags: LOOPBACK, ..format(ring) }
 }
 
-fn sleep(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
-}
-
-/// A stream's other side as a test wants it: a ring in plain memory, and what
-/// the kernel says of it.
+/// A stream's other side as a test wants it: a ring in plain memory, what
+/// the kernel says of it, and a mixer that moves when it is told to.
 struct Fake {
     view: View,
-    _memory: Box<[AtomicU64]>,
+    memory: Box<[AtomicU64]>,
+    /// Bytes of a frame.
+    frame: usize,
+    ring: u32,
     info: Mutex<StreamInfo>,
+    volume: Mutex<[f32; MAX_CHANNELS]>,
     /// Runs once, when `info` has its answer and its caller not yet.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -45,9 +40,54 @@ impl Fake {
         let memory: Box<[AtomicU64]> = (0..(RING_DATA + f.ring as usize * frame).div_ceil(8)).map(|_| AtomicU64::new(0)).collect();
         // SAFETY: that much memory, aligned, for as long as the view.
         let view = unsafe { View::new(memory.as_ptr().cast_mut().cast(), f.ring, frame, is_loopback(f)) };
-        let fake = Arc::new(Fake { view, _memory: memory, info: Mutex::new(StreamInfo::zeroed()), meanwhile: Mutex::new(None) });
+        let fake = Arc::new(Fake {
+            view,
+            memory,
+            frame,
+            ring: f.ring,
+            info: Mutex::new(StreamInfo::zeroed()),
+            volume: Mutex::new([-1.0; MAX_CHANNELS]),
+            meanwhile: Mutex::new(None),
+        });
         let stream = Stream { side: Box::new(fake.clone()), rate: f.rate, furthest: AtomicU64::new(0) };
         (Arc::new(stream), fake)
+    }
+
+    fn counters(&self) -> &Ring {
+        // SAFETY: the start of the memory, which is longer; two counters.
+        unsafe { &*self.memory.as_ptr().cast::<Ring>() }
+    }
+
+    /// Where frame `n` of the stream lies.
+    fn at(&self, n: u64) -> *mut u8 {
+        let k = (n % u64::from(self.ring)) as usize;
+        // SAFETY: a frame of the ring.
+        unsafe { self.memory.as_ptr().cast_mut().cast::<u8>().add(RING_DATA + k * self.frame) }
+    }
+
+    /// The mixer takes up to `frames` frames: their bytes.
+    fn take(&self, frames: u64) -> Vec<u8> {
+        let c = self.counters();
+        let read = c.read.load(Ordering::Relaxed);
+        let end = c.written.load(Ordering::Acquire).min(read + frames);
+        // SAFETY: frames that were committed are the mixer's.
+        let bytes = (read..end).flat_map(|n| unsafe { core::slice::from_raw_parts(self.at(n), self.frame) }.to_vec()).collect();
+        c.read.store(end, Ordering::Release);
+        self.info.lock().unwrap().played += end - read;
+        bytes
+    }
+
+    /// Loopback: the mixer gives as many frames as `bytes` has, for which
+    /// there is room.
+    fn give(&self, bytes: &[u8]) {
+        let c = self.counters();
+        let mut written = c.written.load(Ordering::Relaxed);
+        for frame in bytes.chunks_exact(self.frame) {
+            // SAFETY: a free frame of the ring.
+            unsafe { self.at(written).copy_from_nonoverlapping(frame.as_ptr(), frame.len()) };
+            written += 1;
+        }
+        c.written.store(written, Ordering::Release);
     }
 }
 
@@ -79,7 +119,8 @@ impl StreamSide for Arc<Fake> {
         Ok(())
     }
 
-    fn set_volume(&self, _channels: &[f32; MAX_CHANNELS]) -> Result<(), i32> {
+    fn set_volume(&self, channels: &[f32; MAX_CHANNELS]) -> Result<(), i32> {
+        *self.volume.lock().unwrap() = *channels;
         Ok(())
     }
 
@@ -93,208 +134,144 @@ impl StreamSide for Arc<Fake> {
     }
 }
 
-/// Waits until `done`, for at most five seconds.
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < Duration::from_secs(5), "{what}");
-        sleep(2);
-    }
-}
-
-/// Fills all the room there is; how many frames that was.
-fn fill(s: &Stream, frame: usize) -> u32 {
-    let (a, b) = s.space(u32::MAX);
+/// Fills up to `most` frames of 4 bytes, numbered from `first` on; how many
+/// there was room for.
+fn fill(s: &Stream, first: u32, most: u32) -> u32 {
+    let (a, b) = s.space(most);
     // SAFETY: the stream's room, and only one thread of a test fills.
-    unsafe {
-        (*a).fill(0);
-        (*b).fill(0);
+    let (a, b) = unsafe { (&mut *a, &mut *b) };
+    let mut n = 0;
+    for frame in a.chunks_exact_mut(4).chain(b.chunks_exact_mut(4)) {
+        frame.copy_from_slice(&(first + n).to_le_bytes());
+        n += 1;
     }
-    let n = ((a.len() + b.len()) / frame) as u32;
     s.commit(n);
     n
 }
 
-#[test]
-fn formats_are_checked() {
-    let _g = alone();
-    let good = format(480);
-    let bad = [
-        StreamFormat { rate: 999, ..good },
-        StreamFormat { rate: 200_001, ..good },
-        StreamFormat { channels: 0, ..good },
-        StreamFormat { channels: 9, ..good },
-        StreamFormat { mask: 1 << 18, ..good },
-        StreamFormat { sample: 0, ..good },
-        StreamFormat { sample: 6, ..good },
-        StreamFormat { ring: 0, ..good },
-        StreamFormat { ring: (4 << 20) / 4 + 1, ..good },
-        StreamFormat { ring: u32::MAX, channels: 8, ..good },
-        StreamFormat { flags: 2, ..good },
-        StreamFormat { flags: LOOPBACK, ..good },
-        StreamFormat { rate: 44_100, ..loopback(480) },
-    ];
-    for (k, f) in bad.iter().enumerate() {
-        assert_eq!(Stream::open(f).err(), Some(status::INVALID_PARAMETER), "format {k}");
-    }
-    for f in [good, format((4 << 20) / 4), StreamFormat { channels: 5, sample: SAMPLE_I24, ring: 7, ..good }, loopback(1)] {
-        assert!(Stream::open(&f).is_ok());
-    }
+/// The numbers in frames of 4 bytes.
+fn numbers(bytes: &[u8]) -> Vec<u32> {
+    bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
 
 #[test]
 fn space_wraps_and_commit_is_bounded() {
-    let _g = alone();
-    let s = Stream::open(&format(1000)).unwrap();
+    let (s, mixer) = Fake::stream(&format(1000));
     assert_eq!(s.space(300).0.len(), 1200);
     assert_eq!(s.padding(), 0, "nothing is there before commit");
-    s.commit(300);
+    assert_eq!(fill(&s, 0, 300), 300);
+    assert_eq!(fill(&s, 300, u32::MAX), 700);
     s.commit(2000);
     assert_eq!(s.padding(), 1000);
     assert_eq!(s.space(1).0.len(), 0);
 
-    // Drain some, stop, and the room is in two parts or one.
-    s.start().unwrap();
-    until("frames are taken", || s.padding() < 1000);
-    s.stop().unwrap();
-    let free = 1000 - s.padding();
+    // What was taken is free again, up to the end of the ring or around it.
+    assert_eq!(numbers(&mixer.take(400)), (0..400).collect::<Vec<_>>());
+    assert_eq!(s.padding(), 600);
     let (a, b) = s.space(u32::MAX);
-    assert_eq!(a.len() + b.len(), free as usize * 4);
-    s.commit(free);
-    s.start().unwrap();
-    until("the ring runs empty", || s.padding() == 0);
-    s.stop().unwrap();
-    let start = (1000 + free) % 1000;
+    assert_eq!((a.len(), b.len()), (400 * 4, 0));
+    assert_eq!(fill(&s, 1000, 100), 100);
+    assert_eq!(numbers(&mixer.take(u64::from(u32::MAX))), (400..1100).collect::<Vec<_>>());
     let (a, b) = s.space(1000);
-    assert_eq!((a.len() as u32 / 4, b.len() as u32 / 4), (1000 - start, start));
+    assert_eq!((a.len(), b.len()), (900 * 4, 100 * 4));
+    assert_eq!(fill(&s, 1100, 1000), 1000);
+    assert_eq!(numbers(&mixer.take(1000)), (1100..2100).collect::<Vec<_>>());
     assert!(s.ready().0.is_empty() && s.ready().1.is_empty(), "nothing to read of a stream that plays");
 }
 
 #[test]
-fn takes_frames_at_the_clocks_pace() {
-    let _g = alone();
-    for rate in [48_000, 11_025] {
-        let s = Stream::open(&StreamFormat { rate, ..format(rate) }).unwrap();
-        fill(&s, 4);
-        let from = nt::now();
-        s.start().unwrap();
-        sleep(300);
-        s.stop().unwrap();
-        let now = nt::now();
-        let most = (now - from) * u64::from(rate) / 10_000_000;
-        let i = s.info().unwrap();
-        assert!(i.played <= most && i.played > most / 3, "{} of {most} frames", i.played);
-        assert_eq!((i.state, i.starved, i.played), (STOPPED, 0, u64::from(rate - s.padding())));
-        // The last of them is heard two periods after it was taken.
-        assert!(i.time > from + 2 * 100_000 && i.time <= now + 2 * 100_000);
-        assert!(s.position().frames <= i.played);
-        until("all of it is heard", || s.position().frames == i.played);
-        assert!(nt::now() >= i.time);
-    }
-}
-
-#[test]
-fn an_empty_ring_starves_and_sets_its_event() {
-    let _g = alone();
-    let s = Stream::open(&format(100)).unwrap();
-    fill(&s, 4);
-    let event = Handle::new_event().unwrap();
-    s.set_event(event.raw()).unwrap();
-    s.start().unwrap();
-    let start = Instant::now();
-    for _ in 0..5 {
-        event.wait(5_000);
-    }
-    assert!(start.elapsed() >= Duration::from_millis(30) && start.elapsed() < Duration::from_secs(5));
-    let i = s.info().unwrap();
-    assert_eq!((i.played, i.state), (100, RUNNING));
-    assert!(i.starved >= 4 * 480 - 100);
-    s.set_event(0).unwrap();
-    assert!(s.set_event(0x7FFF_FFF0).is_err());
-}
-
-#[test]
 fn stop_and_reset() {
-    let _g = alone();
-    let s = Stream::open(&format(48_000)).unwrap();
-    fill(&s, 4);
+    let (s, mixer) = Fake::stream(&format(1000));
+    fill(&s, 0, 1000);
     s.start().unwrap();
-    s.start().unwrap();
+    mixer.take(400);
     assert_eq!(s.reset(), Err(status::INVALID_DEVICE_STATE));
-    until("something is played", || s.position().frames > 0);
+    assert_eq!((s.padding(), s.position().frames), (600, 400), "a refused reset changes nothing");
     s.stop().unwrap();
-    s.stop().unwrap();
-    let (padding, played) = (s.padding(), s.info().unwrap().played);
-    sleep(40);
-    assert_eq!((s.padding(), s.position().frames), (padding, played), "what was taken is heard, and no more");
+    assert_eq!((s.padding(), s.position().frames), (600, 400));
     s.reset().unwrap();
     assert_eq!((s.padding(), s.position().frames), (0, 0));
-    assert_eq!(s.space(u32::MAX).0.len(), 48_000 * 4, "in one part again");
+    assert_eq!(s.space(u32::MAX).0.len(), 1000 * 4, "in one part again");
     // And it plays on.
-    fill(&s, 4);
+    fill(&s, 7, 10);
     s.start().unwrap();
-    until("it plays again", || s.position().frames > 0);
+    assert_eq!(numbers(&mixer.take(480)), (7..17).collect::<Vec<_>>());
+    assert_eq!(s.position().frames, 10);
 }
 
 #[test]
-fn loopback_gives_silence() {
-    let _g = alone();
-    let s = Stream::open(&loopback(1000)).unwrap();
+fn a_loopback_stream_is_read_in_order() {
+    let (s, mixer) = Fake::stream(&loopback(1000));
     assert!(s.space(10).0.is_empty(), "nothing to fill");
     s.commit(10);
     assert_eq!(s.padding(), 0);
-    s.start().unwrap();
-    until("the ring fills up", || s.padding() == 1000);
-    let (a, b) = s.ready();
-    assert_eq!(a.len() + b.len(), 8000);
-    // SAFETY: filled, and nothing else reads this stream.
-    assert!(unsafe { (*a).iter().chain(&*b) }.all(|x| *x == 0));
+    let sound: Vec<u8> = (0..1900 * 8).map(|i| (i % 251) as u8).collect();
+    let ready = || {
+        let (a, b) = s.ready();
+        // SAFETY: filled, and nothing else reads this stream.
+        unsafe { (a.len(), b.len(), [&*a, &*b].concat()) }
+    };
+    mixer.give(&sound[..1000 * 8]);
+    assert!(ready() == (1000 * 8, 0, sound[..1000 * 8].to_vec()));
     s.consume(900);
-    until("and fills up again", || s.padding() == 1000);
-    let (a, b) = s.ready();
-    assert_eq!((a.len(), b.len()), (100 * 8, 900 * 8));
-    // What found no room is lost, but counts as played.
-    let i = s.info().unwrap();
-    assert!(i.starved > 0 && i.played == 1900 + i.starved, "{} played, {} lost", i.played, i.starved);
+    assert_eq!(s.padding(), 100);
+    mixer.give(&sound[1000 * 8..]);
+    assert!(ready() == (100 * 8, 900 * 8, sound[900 * 8..].to_vec()));
+    s.consume(u32::MAX);
+    assert_eq!((s.padding(), ready().0), (0, 0), "no more than there is");
 }
 
+/// The program fills, the mixer takes, and a third thread asks: every frame
+/// arrives once and in its place, and the position never goes back.
 #[test]
-fn two_threads_one_stream() {
-    let _g = alone();
-    let s = Stream::open(&format(960)).unwrap();
-    std::thread::scope(|t| {
-        s.start().unwrap();
-        let filler = t.spawn(|| {
-            let (mut n, start) = (0, Instant::now());
-            while start.elapsed() < Duration::from_millis(200) {
-                n += u64::from(fill(&s, 4));
+fn three_threads_one_stream() {
+    const FRAMES: u32 = 200_000;
+    let (s, mixer) = Fake::stream(&format(960));
+    let start = Instant::now();
+    let (s, mixer) = (&*s, &*mixer);
+    let taken = std::thread::scope(|t| {
+        t.spawn(move || {
+            let mut n = 0;
+            while n < FRAMES {
+                assert!(start.elapsed() < PATIENCE, "{n} frames filled");
+                n += fill(s, n, FRAMES - n);
                 std::thread::yield_now();
             }
-            n
+        });
+        let taker = t.spawn(move || {
+            let mut taken = Vec::new();
+            while taken.len() < FRAMES as usize {
+                assert!(start.elapsed() < PATIENCE, "{} frames taken", taken.len());
+                taken.extend(numbers(&mixer.take(480)));
+                std::thread::yield_now();
+            }
+            taken
         });
         let mut last = s.position();
-        while !filler.is_finished() {
+        while !taker.is_finished() {
             let p = s.position();
             assert!(p.frames >= last.frames && p.time >= last.time, "a position never goes back");
             assert!(s.padding() <= 960);
             last = p;
         }
-        s.stop().unwrap();
-        let filled = filler.join().unwrap();
-        assert!(filled > 960);
-        assert_eq!(filled, s.info().unwrap().played + u64::from(s.padding()), "every frame is taken once");
+        taker.join().unwrap()
     });
+    assert!(taken.iter().copied().eq(0..FRAMES));
+    assert_eq!((s.position().frames, s.padding()), (u64::from(FRAMES), 0));
 }
 
 #[test]
 fn volumes_are_cleaned_and_checked() {
-    let _g = alone();
-    let s = Stream::open(&format(480)).unwrap();
-    assert_eq!(s.set_volume(&[f32::NAN, 7.0]), Ok(()));
-    assert_eq!(s.set_volume(&[]), Ok(()));
-    assert_eq!(s.set_volume(&[1.0; 9]), Err(status::INVALID_PARAMETER));
-    let units: Vec<f32> = [f32::NAN, -1.0, 0.25, 2.0, f32::INFINITY].map(unit).to_vec();
-    assert_eq!(units, [0.0, 0.0, 0.25, 1.0, 1.0]);
+    let (s, mixer) = Fake::stream(&format(480));
+    s.set_volume(&[f32::NAN, 7.0, 0.5]).unwrap();
+    assert_eq!(*mixer.volume.lock().unwrap(), [0.0, 1.0, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(s.set_volume(&[0.0; 9]), Err(status::INVALID_PARAMETER));
+    assert_eq!(mixer.volume.lock().unwrap()[2], 0.5, "a refused one changes nothing");
+    s.set_volume(&[]).unwrap();
+    assert_eq!(*mixer.volume.lock().unwrap(), [1.0; 8]);
+    assert_eq!([f32::NAN, -1.0, 0.25, 2.0, f32::INFINITY].map(unit), [0.0, 0.0, 0.25, 1.0, 1.0]);
+    let level = clean(Level { volume: f32::NAN, muted: 7 });
+    assert_eq!((level.volume, level.muted), (0.0, 1));
 }
 
 #[test]
@@ -309,113 +286,6 @@ fn a_slider_and_its_factor() {
 }
 
 #[test]
-fn the_control() {
-    let _g = alone();
-    let c = Control::open().unwrap();
-    let o = c.outputs().unwrap();
-    assert_eq!((o.count, o.outputs[0].kind, o.outputs[0].plugged), (1, KIND_NULL, 1));
-    assert!(o.outputs[0].name.starts_with(&"No sound card\0".encode_utf16().collect::<Vec<_>>()));
-
-    c.set_master(Level { volume: 0.5, muted: 7 }).unwrap();
-    let l = c.levels(&mut []).unwrap();
-    assert_eq!((l.master.volume, l.master.muted), (0.5, 1));
-    c.set_master(Level { volume: f32::NAN, muted: 0 }).unwrap();
-    assert_eq!(c.levels(&mut []).unwrap().master.volume, 0.0);
-    c.set_master(Level { volume: 1.0, muted: 0 }).unwrap();
-
-    assert_eq!(c.set_output(5), Err(status::INVALID_PARAMETER));
-    c.set_output(o.outputs[0].id).unwrap();
-    assert_eq!(c.levels(&mut []).unwrap().chosen, o.outputs[0].id);
-    c.set_output(DEFAULT).unwrap();
-
-    // A stream brings its session, which counts it while it runs.
-    let id = [9; 16];
-    let find = || {
-        let mut all = vec![Session::zeroed(); 64];
-        let n = c.levels(&mut all).unwrap().count as usize;
-        *all[..n].iter().find(|s| s.id == id).unwrap()
-    };
-    let s = Stream::open(&StreamFormat { session: id, ..format(480) }).unwrap();
-    assert_eq!((find().active, find().process), (0, std::process::id()));
-    s.start().unwrap();
-    assert_eq!(find().active, 1);
-    drop(s);
-    assert_eq!((find().active, find().level.volume), (0, 1.0));
-    assert!(find().program[0] != 0);
-
-    c.name_session(id, &[u16::from(b'x'); 100]).unwrap();
-    assert_eq!((find().name[62], find().name[63]), (u16::from(b'x'), 0));
-    c.set_session(id, std::process::id(), Level { volume: 0.25, muted: 1 }).unwrap();
-    assert_eq!((find().level.volume, find().level.muted), (0.25, 1));
-    assert_eq!(c.set_session(id, 1, Level { volume: 1.0, muted: 0 }), Err(status::NOT_FOUND));
-}
-
-#[test]
-fn waits_for_a_change() {
-    let _g = alone();
-    let c = Control::open().unwrap();
-    let serial = c.levels(&mut []).unwrap().serial;
-    assert_eq!(c.wait(serial, 0), Ok(serial));
-    let start = Instant::now();
-    assert_eq!(c.wait(serial, 30), Ok(serial), "the time is up");
-    assert!(start.elapsed() >= Duration::from_millis(25));
-    assert_eq!(c.wait(serial.wrapping_sub(1), u32::MAX), Ok(serial), "changed already");
-    std::thread::scope(|t| {
-        let waiting = t.spawn(|| c.wait(serial, u32::MAX));
-        sleep(20);
-        c.set_master(Level { volume: 1.0, muted: 0 }).unwrap();
-        assert_eq!(waiting.join().unwrap(), Ok(serial.wrapping_add(1)));
-    });
-}
-
-#[test]
-fn cancel_ends_every_wait() {
-    let _g = alone();
-    let (c, other) = (Control::open().unwrap(), Control::open().unwrap());
-    let serial = c.levels(&mut []).unwrap().serial;
-    std::thread::scope(|t| {
-        let waiting = [t.spawn(|| c.wait(serial, u32::MAX)), t.spawn(|| c.wait(serial, u32::MAX))];
-        sleep(20);
-        c.cancel();
-        for w in waiting {
-            assert_eq!(w.join().unwrap(), Err(status::CANCELLED));
-        }
-    });
-    assert_eq!(c.wait(0, 0), Err(status::CANCELLED), "later ones too");
-    let serial = other.levels(&mut []).unwrap().serial;
-    assert_eq!(other.wait(serial, 0), Ok(serial), "but nobody else's");
-}
-
-#[test]
-fn dropping_leaves_no_handles() {
-    #[link(name = "kernel32", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn GetProcessHandleCount(process: usize, count: *mut u32) -> i32;
-    }
-    let _g = alone();
-    let count = || {
-        let mut n = 0;
-        // SAFETY: this process, our variable.
-        unsafe { GetProcessHandleCount(usize::MAX, &mut n) };
-        n
-    };
-    let once = || {
-        let s = Stream::open(&format(480)).unwrap();
-        let event = Handle::new_event().unwrap();
-        s.set_event(event.raw()).unwrap();
-        fill(&s, 4);
-        s.start().unwrap();
-    };
-    once(); // whatever the first one makes for good
-    let before = count();
-    for _ in 0..50 {
-        once();
-    }
-    // Other tests' threads come and go meanwhile.
-    assert!(count() < before + 40, "{before} handles, then {}", count());
-}
-
-#[test]
 fn a_position_is_what_was_mixed_less_what_is_to_come() {
     let i = StreamInfo { played: 4_800, time: 1_000_000, starved: 0, state: RUNNING, reserved: 0 };
     let at = |now| heard(&i, 48_000, now);
@@ -424,51 +294,47 @@ fn a_position_is_what_was_mixed_less_what_is_to_come() {
     assert_eq!([heard(&i, 200_000, 0), heard(&StreamInfo { time: u64::MAX, ..i }, 200_000, 0)], [0, 0], "nor below 0");
 }
 
-/// A sound shorter than a period, at a rate of its own: the ring is drained,
-/// and the position comes to its end though the stream runs on.
+/// A sound at a rate of its own, whose last frame is heard 30 ms from now:
+/// the position is where the clock says at every moment, and then stays.
 #[test]
-fn a_position_moves_smoothly_to_the_end() {
-    let _g = alone();
-    for (rate, frames) in [(48_000, 4_800), (11_025, 37)] {
-        let s = Stream::open(&StreamFormat { rate, ..format(frames) }).unwrap();
-        fill(&s, 4);
-        s.start().unwrap();
-        let (start, mut last, mut places) = (Instant::now(), s.position(), 0);
-        while last.frames < u64::from(frames) {
-            assert!(start.elapsed() < Duration::from_secs(5), "{} of {frames} frames", last.frames);
-            let p = s.position();
-            assert!(p.frames >= last.frames && p.time >= last.time);
-            places += u32::from(p.frames > last.frames);
-            last = p;
+fn a_position_moves_with_the_clock_to_the_end() {
+    let (s, mixer) = Fake::stream(&StreamFormat { rate: 11_025, ..format(480) });
+    let info = StreamInfo { played: 480, time: nt::now() + 300_000, starved: 0, state: RUNNING, reserved: 0 };
+    *mixer.info.lock().unwrap() = info;
+    let start = Instant::now();
+    loop {
+        let p = s.position();
+        assert_eq!(p.frames, heard(&info, 11_025, p.time));
+        if p.frames == 480 {
+            break;
         }
-        assert!(places > frames / 480 + 2, "only {places} places between 0 and {frames}");
-        let i = s.info().unwrap();
-        assert_eq!((i.played, i.state, s.padding()), (u64::from(frames), RUNNING, 0));
-        s.stop().unwrap();
-        s.reset().unwrap();
-        assert_eq!(s.position().frames, 0);
+        assert!(start.elapsed() < PATIENCE, "{} of 480 frames", p.frames);
     }
+    assert!(nt::now() >= info.time);
+    // Another mixer that is later with it takes nothing back.
+    mixer.info.lock().unwrap().time = nt::now() + 1_000_000_000;
+    assert_eq!(s.position().frames, 480);
 }
 
 /// One thread asks for the position while another resets the stream: what
 /// the first was told before counts no more.
 #[test]
 fn a_reset_is_not_undone() {
-    let (s, fake) = Fake::stream(&format(480));
-    fake.info.lock().unwrap().played = 1_000;
+    let (s, mixer) = Fake::stream(&format(480));
+    mixer.info.lock().unwrap().played = 1_000;
     assert_eq!(s.position().frames, 1_000);
     let other = s.clone();
-    *fake.meanwhile.lock().unwrap() = Some(Box::new(move || other.reset().unwrap()));
+    *mixer.meanwhile.lock().unwrap() = Some(Box::new(move || other.reset().unwrap()));
     assert_eq!(s.position().frames, 0, "overtaken by the reset");
     assert_eq!(s.position().frames, 0, "and after it");
-    fake.info.lock().unwrap().played = 10;
+    mixer.info.lock().unwrap().played = 10;
     assert_eq!(s.position().frames, 10);
     // As many resets as are told apart, and one more.
     for _ in 0..=1 << 16 {
         s.reset().unwrap();
     }
     assert_eq!(s.position().frames, 0);
-    fake.info.lock().unwrap().played = 20;
+    mixer.info.lock().unwrap().played = 20;
     assert_eq!(s.position().frames, 20);
 }
 

@@ -36,7 +36,6 @@ mod render;
 mod session;
 mod state;
 mod stream;
-mod teststream; // OpOS's own test exports; piece 22 removes them
 mod ticker;
 mod volume;
 

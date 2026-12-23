@@ -4,7 +4,7 @@
 
 use crate::nt::{self, Handle, Mapped, status};
 use crate::ring::View;
-use crate::{ControlSide, StreamSide, is_loopback};
+use crate::{StreamSide, is_loopback};
 use opos_winabi::audio as abi;
 use opos_winabi::audio::{Level, Levels, MAX_CHANNELS, Outputs, RING_DATA, Session, SessionLevel, SessionName, StreamFormat, StreamInfo, StreamOpened, WaitChange};
 use opos_winabi::plain::Plain;
@@ -70,14 +70,12 @@ impl Control {
     pub fn open() -> Result<Control, i32> {
         nt::open(abi::CONTROL).map(Control)
     }
-}
 
-impl ControlSide for Control {
-    fn outputs(&self) -> Result<Outputs, i32> {
+    pub fn outputs(&self) -> Result<Outputs, i32> {
         nt::ask(&self.0, abi::OUTPUTS, &[])
     }
 
-    fn levels(&self, sessions: &mut [Session]) -> Result<Levels, i32> {
+    pub fn levels(&self, sessions: &mut [Session]) -> Result<Levels, i32> {
         const RECORD: usize = size_of::<Session>();
         let mut answer = alloc::vec![0; size_of::<Levels>() + RECORD * sessions.len()];
         let given = nt::control(&self.0, abi::LEVELS, &[], &mut answer)?;
@@ -89,27 +87,27 @@ impl ControlSide for Control {
         Ok(levels)
     }
 
-    fn set_master(&self, level: Level) -> Result<(), i32> {
+    pub fn set_master(&self, level: Level) -> Result<(), i32> {
         nt::tell(&self.0, abi::SET_MASTER, level.as_bytes())
     }
 
-    fn set_session(&self, id: [u8; 16], process: u32, level: Level) -> Result<(), i32> {
+    pub fn set_session(&self, id: [u8; 16], process: u32, level: Level) -> Result<(), i32> {
         nt::tell(&self.0, abi::SET_SESSION, SessionLevel { id, process, reserved: 0, level }.as_bytes())
     }
 
-    fn name_session(&self, id: [u8; 16], name: &[u16; 64]) -> Result<(), i32> {
+    pub fn name_session(&self, id: [u8; 16], name: &[u16; 64]) -> Result<(), i32> {
         nt::tell(&self.0, abi::NAME_SESSION, SessionName { id, name: *name }.as_bytes())
     }
 
-    fn set_output(&self, id: u32) -> Result<(), i32> {
+    pub fn set_output(&self, id: u32) -> Result<(), i32> {
         nt::tell(&self.0, abi::SET_OUTPUT, id.as_bytes())
     }
 
-    fn wait(&self, serial: u32, timeout_ms: u32) -> Result<u32, i32> {
+    pub fn wait(&self, serial: u32, timeout_ms: u32) -> Result<u32, i32> {
         nt::ask(&self.0, abi::WAIT_CHANGE, WaitChange { serial, timeout: timeout_ms }.as_bytes())
     }
 
-    fn cancel(&self) {
+    pub fn cancel(&self) {
         let _ = nt::tell(&self.0, abi::CANCEL, &[]);
     }
 }
