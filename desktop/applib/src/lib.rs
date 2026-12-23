@@ -12,10 +12,12 @@
 //! * [`paths`]: joining and splitting paths, names a file can have, the
 //!   names of copies and new folders;
 //! * [`scale`]: fitting an image into a window and shrinking it by
-//!   averaging areas, and drawing it over a background.
+//!   averaging areas, and drawing it over a background;
+//! * [`volume`]: volumes as the desktop shows them (the shell and
+//!   Settings use it).
 //!
 //! `no_std` with `alloc`, like the programs that use it; integer
-//! arithmetic only.
+//! arithmetic only, but for the volumes, which are `f32`.
 
 #![no_std]
 
@@ -29,6 +31,7 @@ pub mod decimal;
 pub mod listing;
 pub mod paths;
 pub mod scale;
+pub mod volume;
 
 #[cfg(test)]
 mod tests;

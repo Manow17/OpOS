@@ -15,6 +15,7 @@
 //! * [`anim`]: easing curves and animations counted in frames;
 //! * [`paint`]: shapes drawn into images (rounded rectangles, rims,
 //!   coverage masks, the caption buttons' glyphs);
+//! * [`volume`]: the speaker and the slider volumes are shown with;
 //! * [`wallpaper`]: the desktop's wallpapers.
 //!
 //! Everything is integer arithmetic, so a frame comes out the same on every
@@ -37,6 +38,7 @@ pub mod rect;
 pub mod region;
 pub mod scene;
 pub mod shadow;
+pub mod volume;
 pub mod wallpaper;
 
 pub use image::{Image, Target};
