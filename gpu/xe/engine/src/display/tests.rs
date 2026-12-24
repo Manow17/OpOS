@@ -30,7 +30,7 @@ fn lit(pipe: u32) -> Arc<Recorder> {
 }
 
 fn find(r: &Arc<Recorder>) -> Result<Planes, Error> {
-    Planes::find(r.clone(), GlobalTable::over(r.clone()))
+    Planes::find(r.clone())
 }
 
 /// The room for a cursor that few firmwares leave.
@@ -150,7 +150,7 @@ fn no_chip() {
         }
     }
     let mmio = Arc::new(Gone);
-    assert!(Planes::find(mmio.clone(), GlobalTable::over(mmio)).is_err());
+    assert!(Planes::find(mmio).is_err());
 }
 
 /// Registers whose clock goes on by 10 microseconds with every read, and
@@ -183,7 +183,7 @@ fn the_refresh_is_measured() {
     // 59.951, 143.856 and 23.976 Hz; one frame a second is no refresh.
     for (frame_ns, expected) in [(16_680_289, 59_951), (6_951_395, 143_856), (41_708_375, 23_976), (1_000_000_000, USUAL_REFRESH)] {
         let mmio = Arc::new(Running { of: lit(0), time: AtomicU32::new(0), frame_ns });
-        let refresh = Planes::find(mmio.clone(), GlobalTable::over(mmio)).unwrap().mode().2;
+        let refresh = Planes::find(mmio).unwrap().mode().2;
         assert!(refresh.abs_diff(expected) <= expected / 10_000, "{refresh} for {expected}");
     }
 }
@@ -453,7 +453,7 @@ impl Sink {
     }
 
     fn planes(self: &Arc<Sink>) -> Planes {
-        Planes::find(self.clone(), GlobalTable::over(self.clone())).unwrap()
+        Planes::find(self.clone()).unwrap()
     }
 
     fn read_edid(&self, p: &Planes) -> Option<Vec<u8>> {

@@ -12,7 +12,7 @@
 mod port;
 
 use crate::regs::{GLOBAL_PAGES, GLOBAL_TABLE, MASTER, MASTER_ON};
-use crate::{GlobalTable, Mmio};
+use crate::Mmio;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -247,7 +247,7 @@ impl Chip {
 impl Planes {
     /// The one pipe that is lit, showing one picture that fills it. Reads
     /// only.
-    pub fn find(mmio: Arc<dyn Mmio>, _: Arc<GlobalTable>) -> Result<Planes, Error> {
+    pub fn find(mmio: Arc<dyn Mmio>) -> Result<Planes, Error> {
         let pipes: Vec<u32> = (0..PIPES).map(|p| p * PIPE).filter(|p| mmio.read(LIT + p) & LIT_BOTH != 0).collect();
         // Two screens show one picture: a flip would change only one.
         let &[pipe] = &pipes[..] else { return Err(Error::Unsupported) };

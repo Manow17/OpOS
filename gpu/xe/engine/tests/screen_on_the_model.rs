@@ -58,7 +58,7 @@ impl Pc {
 
     fn planes(self: &Arc<Pc>) -> (Planes, Arc<GlobalTable>) {
         let table = GlobalTable::over(self.clone());
-        (Planes::find(self.clone(), table.clone()).unwrap(), table)
+        (Planes::find(self.clone()).unwrap(), table)
     }
 
     /// So many microseconds pass.

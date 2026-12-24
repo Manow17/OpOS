@@ -137,7 +137,7 @@ struct Pictures {
 impl XeScreen {
     fn new(chip: Chip) -> Result<XeScreen, &'static str> {
         let Chip { mmio, table, frames, aperture, alone } = chip;
-        let planes = Planes::find(mmio, table.clone()).map_err(|_| "the firmware set the screen up in a way this driver does not know")?;
+        let planes = Planes::find(mmio).map_err(|_| "the firmware set the screen up in a way this driver does not know")?;
         if alone {
             planes.alone();
         }

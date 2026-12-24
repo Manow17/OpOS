@@ -8631,7 +8631,7 @@ impl GlobalTable {
 /// The planes the firmware lit (21, `display.rs`).
 pub struct Planes { state: () }
 impl Planes {
-    pub fn find(mmio: Arc<dyn Mmio>, table: Arc<GlobalTable>) -> Result<Planes, Error>;
+    pub fn find(mmio: Arc<dyn Mmio>) -> Result<Planes, Error>;
     pub fn mode(&self) -> (u32, u32, u32); // width, height, refresh in mHz
     pub fn flip(&self, address: u32, stride: u32, format: u32); // DXGI's 87 or 88
     pub fn flipped(&self) -> bool;
