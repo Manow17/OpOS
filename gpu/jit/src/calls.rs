@@ -168,6 +168,8 @@ impl Flow<'_> {
     /// Runs `body` with the lanes whose writes count in rax, if there is one.
     fn if_any_writes(&mut self, body: impl FnOnce(&mut Self)) {
         self.lanes(RAX, true);
+        // As the call leaves it: both ways meet behind it.
+        self.c.flush(true);
         self.c.all_home();
         let end = self.c.a.label();
         self.c.a.test(D, RAX, RAX);

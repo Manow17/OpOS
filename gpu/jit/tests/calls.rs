@@ -201,3 +201,33 @@ fn too_much_stack_is_unsupported() {
     b.output(0, 0, None, sum);
     assert!(matches!(compile(&b.finish().unwrap()), Err(opos_gputypes::Error::Unsupported)));
 }
+
+/// A call that no lane makes leaves mxcsr as the call would: the product
+/// behind it is a denormal, which counts as zero.
+#[test]
+fn a_write_no_lane_makes() {
+    const TEXT: &str = "shader pixel
+in 0 xyzw smooth
+in 1 xyzw flat
+out 0 xyzw flat
+0 {
+  v0 f32 = input 1 x
+  v1 f32 = const -69.0
+  v2 i32 = const 0
+  v3 bool = system lane_alive
+  v4 bool = not v3
+  v5 i32 = root 0
+  if v4 1 {
+    v6 i32 = mad v5 v5 v5
+    write t2[v2] v6 v6 v6 v2 v6 v6 v6 v6
+  }
+  v7 f32 = mul v0 v1
+  output 0 x v7
+}
+";
+    let form = read(TEXT).unwrap();
+    // A world whose input makes such products.
+    let mut world = World::new(5308304, &form);
+    let (ours, right) = (world.run(&*compile(&form).unwrap()), world.run(&*interpret(&Arc::new(form.clone()))));
+    assert_eq!(ours.outputs, right.outputs);
+}
