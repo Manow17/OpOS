@@ -28,7 +28,7 @@ pub const TEXTURE: u64 = 0x20_0000;
 const MEMORY: usize = 0x28_0000;
 
 /// Places from the dynamic state's start.
-const VIEWPORT: u64 = 0;
+pub const VIEWPORT: u64 = 0;
 const DEPTHS: u64 = 0x40;
 const SCISSOR: u64 = 0x80;
 pub const BLEND: u64 = 0xc0;

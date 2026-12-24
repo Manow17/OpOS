@@ -654,6 +654,32 @@ fn what_a_batch_forgets_shows() {
     assert_eq!(copy(false).0, 0);
 }
 
+/// Corners go to the rasterizer as they are only within the guard band: what is
+/// seen lies in it, and it lies in the rasterizer's numbers (9:209).
+#[test]
+fn a_guard_band_around_what_is_seen() {
+    let drawn = |tests: u32, band: [f32; 4]| {
+        let mut b = triangle([1.0; 3]);
+        b.set(0x12, &[1 << 10, 1 << 31 | tests, 0]);
+        b.ram.words(DYNAMIC + VIEWPORT + 32, &band.map(f32::to_bits));
+        b.draw(false, [3, 0, 1, 0, 0]);
+        opos_xe_eu::replay(&b.cut(RENDER), &b.ram, &Threads(2)).map(drop)
+    };
+    const BOTH: u32 = 1 << 28 | 1 << 26;
+    // 32 pixels to each side of 32: the band ends at 32,768 pixels.
+    const MOST: [f32; 4] = [-1025.0, 1022.9, -1022.9, 1025.0];
+    assert_eq!(drawn(BOTH, MOST), Ok(()));
+    assert_eq!(drawn(1 << 28, [0.0; 4]), Ok(()));
+    for n in 0..4 {
+        for wrong in [MOST[n] * 1.01, MOST[n].signum() * 0.9] {
+            let mut band = MOST;
+            band[n] = wrong;
+            assert!(matches!(drawn(BOTH, band), Err(Error::Invalid(_))), "{band:?}");
+        }
+    }
+    assert!(matches!(drawn(0, MOST), Err(Error::Invalid(_))));
+}
+
 /// Position from the first element; the second one's numbers are the layer, the
 /// viewport and two distances.
 fn header_shader() -> Vec<Instr> {
