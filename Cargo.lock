@@ -94,6 +94,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-cfgmgr32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-com"
 version = "0.1.0"
 dependencies = [
@@ -146,8 +156,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-crypt32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-crypto"
 version = "0.1.0"
+
+[[package]]
+name = "opos-dbghelp"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
 
 [[package]]
 name = "opos-dinput"
@@ -208,6 +238,16 @@ dependencies = [
  "opos-audio",
  "opos-audioclient",
  "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-dwmapi"
+version = "0.1.0"
+dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
@@ -414,6 +454,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-imm32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-inflate"
 version = "0.1.0"
 
@@ -550,6 +600,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-oleaut32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-opengl32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-oppkg"
 version = "0.1.0"
 dependencies = [
@@ -629,6 +699,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-rpcrt4"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-rtl"
 version = "0.1.0"
 dependencies = [
@@ -658,6 +738,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-setupapi"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-shader"
 version = "0.1.0"
 dependencies = [
@@ -678,6 +768,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-shcore"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-shell"
 version = "0.1.0"
 dependencies = [
@@ -688,6 +788,26 @@ dependencies = [
  "opos-font",
  "opos-gfx",
  "opos-sounds",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-shell32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-shlwapi"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
  "opos-winabi",
 ]
 
@@ -815,6 +935,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-userenv"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-uxtheme"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
 name = "opos-vcruntime"
 version = "0.1.0"
 dependencies = [
@@ -872,6 +1012,26 @@ name = "opos-winapp"
 version = "0.1.0"
 dependencies = [
  "opos-gfx",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-winhttp"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-wininet"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
  "opos-winabi",
 ]
 

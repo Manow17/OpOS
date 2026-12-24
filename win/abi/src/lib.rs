@@ -2364,6 +2364,23 @@ pub mod dll {
     pub const XINPUT9_1_0: u64 = 0x7FFB_F000_0000;
     pub const DINPUT8: u64 = 0x7FFC_0000_0000;
     pub const HID: u64 = 0x7FFC_1000_0000;
+    // 0x7FFC_2000_0000 to 0x7FFC_F000_0000 are kept for Direct3D's DLLs.
+    pub const SHELL32: u64 = 0x7FFD_0000_0000;
+    pub const SHLWAPI: u64 = 0x7FFD_1000_0000;
+    pub const SHCORE: u64 = 0x7FFD_2000_0000;
+    pub const IMM32: u64 = 0x7FFD_3000_0000;
+    pub const DWMAPI: u64 = 0x7FFD_4000_0000;
+    pub const OLEAUT32: u64 = 0x7FFD_5000_0000;
+    pub const SETUPAPI: u64 = 0x7FFD_6000_0000;
+    pub const CFGMGR32: u64 = 0x7FFD_7000_0000;
+    pub const DBGHELP: u64 = 0x7FFD_8000_0000;
+    pub const CRYPT32: u64 = 0x7FFD_9000_0000;
+    pub const WININET: u64 = 0x7FFD_A000_0000;
+    pub const WINHTTP: u64 = 0x7FFD_B000_0000;
+    pub const OPENGL32: u64 = 0x7FFD_C000_0000;
+    pub const UXTHEME: u64 = 0x7FFD_D000_0000;
+    pub const RPCRT4: u64 = 0x7FFD_E000_0000;
+    pub const USERENV: u64 = 0x7FFD_F000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2401,6 +2418,22 @@ pub mod dll {
         ("xinput9_1_0.dll", XINPUT9_1_0),
         ("dinput8.dll", DINPUT8),
         ("hid.dll", HID),
+        ("shell32.dll", SHELL32),
+        ("shlwapi.dll", SHLWAPI),
+        ("shcore.dll", SHCORE),
+        ("imm32.dll", IMM32),
+        ("dwmapi.dll", DWMAPI),
+        ("oleaut32.dll", OLEAUT32),
+        ("setupapi.dll", SETUPAPI),
+        ("cfgmgr32.dll", CFGMGR32),
+        ("dbghelp.dll", DBGHELP),
+        ("crypt32.dll", CRYPT32),
+        ("wininet.dll", WININET),
+        ("winhttp.dll", WINHTTP),
+        ("opengl32.dll", OPENGL32),
+        ("uxtheme.dll", UXTHEME),
+        ("rpcrt4.dll", RPCRT4),
+        ("userenv.dll", USERENV),
     ];
 }
 

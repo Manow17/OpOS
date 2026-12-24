@@ -1,0 +1,19 @@
+[package]
+name = "opos-dbghelp"
+description = "OpOS dbghelp.dll: symbols, stack walks and minidumps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "dbghelp"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../abi" }
+opos-rtl = { path = "../rtl" }
+opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }

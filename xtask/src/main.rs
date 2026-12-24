@@ -222,6 +222,22 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-xinput9_1_0", "xinput9_1_0"),
     ("opos-dinput8", "dinput8"),
     ("opos-hiddll", "hid"),
+    ("opos-shell32", "shell32"),
+    ("opos-shlwapi", "shlwapi"),
+    ("opos-shcore", "shcore"),
+    ("opos-imm32", "imm32"),
+    ("opos-dwmapi", "dwmapi"),
+    ("opos-oleaut32", "oleaut32"),
+    ("opos-setupapi", "setupapi"),
+    ("opos-cfgmgr32", "cfgmgr32"),
+    ("opos-dbghelp", "dbghelp"),
+    ("opos-crypt32", "crypt32"),
+    ("opos-wininet", "wininet"),
+    ("opos-winhttp", "winhttp"),
+    ("opos-opengl32", "opengl32"),
+    ("opos-uxtheme", "uxtheme"),
+    ("opos-rpcrt4", "rpcrt4"),
+    ("opos-userenv", "userenv"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled

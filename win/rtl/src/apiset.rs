@@ -31,7 +31,10 @@ const TABLE: &[(&str, &str)] = &[
     ("api-ms-win-core-version-", "version.dll"),
     // Windows implements these in combase.dll; here ole32.dll does.
     ("api-ms-win-core-com-", "ole32.dll"),
+    // Windows implements these in combase.dll; here ole32.dll does.
+    ("api-ms-win-core-winrt-", "ole32.dll"),
     ("api-ms-win-core-", "kernel32.dll"),
+    ("api-ms-win-shcore-", "shcore.dll"),
     // misc, mme, time, playsound, joystick.
     ("api-ms-win-mm-", "winmm.dll"),
     ("api-ms-win-downlevel-kernel32-", "kernel32.dll"),
@@ -57,6 +60,8 @@ mod tests {
         for contract in ["misc", "mme", "time", "playsound", "joystick"] {
             assert_eq!(resolve(&format!("api-ms-win-mm-{contract}-l1-1-0.dll")), Some("winmm.dll"));
         }
+        assert_eq!(resolve("api-ms-win-core-winrt-string-l1-1-0.dll"), Some("ole32.dll"));
+        assert_eq!(resolve("api-ms-win-shcore-scaling-l1-1-1.dll"), Some("shcore.dll"));
         assert_eq!(resolve("kernel32.dll"), None);
         assert_eq!(resolve("api-ms-win-unknown-l1-1-0.dll"), None);
     }
