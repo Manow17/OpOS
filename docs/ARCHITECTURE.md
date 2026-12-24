@@ -7543,7 +7543,7 @@ R](#interface-r-a-renderer-desktopcompositorsrcrenderrs-piece-1-cpu-by-12-gpu-by
   picture, uploads what changed, and draws the damage with four pipelines:
   pictures and colours with rounded corners, shadows, and the blur's two
   passes. Its picture may differ from the CPU's by 2 in 255 in any channel;
-  the 127 reference pictures stay as they are.
+  the 128 reference pictures stay as they are.
 * **Chains** are read where they lie. `chains.rs` keeps the section and the
   mapping of each picture until the renderer says it no longer reads it
   (`released`), and only then sends RELEASE.

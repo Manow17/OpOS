@@ -2283,17 +2283,18 @@ device or display setting is changed, and no test opens a window on it.
     check that waited for another piece, now run; all scenes in OpOS.
     *Side by side:* one program each; Task Manager; the long runs.
     *Exit:* the phase's exit criteria, `OPOS-WAITS` nowhere.
-26. **The review of the phase.** A correctness review (the kernel, the unsafe
-    code of the software GPU and the driver by hand; the rest by review
-    agents), a longer campaign of the new fuzz targets, the figures from a
+26. **The review of the phase.** *Done.*
+    A correctness review (the kernel, the unsafe code of the software GPU and
+    the driver by hand; the rest by review agents), a longer campaign of the new fuzz targets, the figures from a
     quiet PC (system calls' too, before and after, A B B A). The Intel parts
     are read once more against the manuals by someone who wrote neither side.
     Every finding fixed with a test that fails first, or listed in STATUS.md.
     It reads while 25 works, and fixes once 25 is merged.
     *Side by side:* one reviewer for each part of the design.
     *Exit:* every finding closed, STATUS.md and ARCHITECTURE.md as built.
-27. **First light on the PC**, *only with the owner's yes* and the owner at
-    the PC: the screen's cable in the mainboard's socket, the probe stick,
+27. **First light on the PC**, *put off by the owner until OpOS is finished*;
+    then only with the owner's yes and the owner at the PC:
+    the screen's cable in the mainboard's socket, the probe stick,
     then OpOS with `opos.gpu=try` and the disks left alone. Each start is one
     step further: the probe's registers; the screen alone (flips); a job of
     nothing; a clear; a triangle; the scenes; the desktop. Between them the
@@ -2467,7 +2468,7 @@ device or display setting is changed, and no test opens a window on it.
 - Random shaders of exact operations give the same bits in the interpreter,
   the x86-64 compiler and, in the simulator, the Xe-LP compiler; each inexact
   operation stays within the specification's error in all three.
-- The desktop draws through either renderer: the 127 reference pictures are
+- The desktop draws through either renderer: the 128 reference pictures are
   exact with the CPU's and within 2 in 255 with the GPU's.
 - `cargo xtask frames` passes on a quiet PC: windows open, close, minimize
   and restore and the launcher pops at 60 frames a second in QEMU with
