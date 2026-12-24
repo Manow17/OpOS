@@ -44,7 +44,9 @@ fn told(seed: u64, form: &Shader) -> (Kind, Shader) {
             2 => (at[1], at[2]) = (none, none),
             3 => at[2] = none,
             4 => at[3] = none,
-            _ if cube && zero(at[2]) => at[3] = none,
+            // Direct3D reads no cube by numbers, only its sides as an array's:
+            // the fourth is 0, whatever folding makes of the third.
+            _ if cube => at[3] = none,
             _ => {}
         }
     }
