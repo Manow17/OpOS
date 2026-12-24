@@ -6760,7 +6760,7 @@ without a controller shows.
 
 ## GPU (Phase 8)
 
-*Planned.* The design the pieces of Phase 8 follow (their order is in
+*Being built.* The design the pieces of Phase 8 follow (their order is in
 [ROADMAP.md](ROADMAP.md#phase-8-gpu)). What they share is fixed here first,
 to the byte, so that twenty-four of them can be built at the same time
 ([The shared interfaces](#the-shared-interfaces)). Phase 9's Direct3D 9, 11
@@ -6926,6 +6926,28 @@ frees it.
   wakes the GPU thread (priority 16), which signals fences and starts what
   waited.
 
+As built (piece 2), in `kernel/src/gpu`; the head of `mod.rs` is the map,
+with the order of the locks:
+
+* MEMORY, BIND, QUEUE, SUBMIT and STATE answer only the process that called
+  OPEN; the codes of fences, ADAPTERS, FIGURES and CANCEL answer any handle.
+  Queues are numbered from 1; a DeviceState's queue 0 is none.
+* BIND over what is bound replaces it, and pages are let go only when the
+  engine has forgotten them.
+* Only the job in front of a queue waits in a fence. Jobs end on the GPU
+  thread or on the thread that ends the device, under the queue's order.
+* A job is hung two seconds after its engine began it (`Queue::begun`), so
+  one behind another device's long job is not. The device is blamed first,
+  then the engine starts again, then the queues are killed; an empty job
+  then shows whether the engine works.
+* Recovery needs no memory: the empty job's addresses are made with the
+  adapter, and one that finds no room is tried again. Engines are watched by
+  kind, so one that stops is seen while others are busy. The GPU thread ends
+  at most 64 jobs of a queue in one go. `Queue::kill` and `Space::unbind`
+  return soon also on a dead engine.
+* Limits: 64 devices, 65,536 sections, 262,144 bindings and 65,536 waiting
+  events a process; 4,096 jobs a device; 4,096 events a fence.
+
 ### Windows that present whole pictures
 
 A program that draws with the GPU does not draw into the window's surface:
@@ -6992,6 +7014,14 @@ framebuffer and virtio-gpu behind it, and Xe's planes later.
   needs clocks and voltage tables of each board: not in this phase, and so
   neither is sound over HDMI.
 
+As built (piece 14): the scan-out is a list of pieces, large blocks first,
+then single pages, so it needs no contiguous memory; it is mapped at
+0xFFFF_E800_0000_0000, 64 places of 1 GiB. The screen follows `set_mode` and
+the host's display events, and `mode_serial` and the scene's serial rise. An
+owner that has not asked for the display's data since then presents for the
+size it knows, clipped. An ordinary present, or the owner's end, takes the
+place of a present that waits, and signals its `gone`.
+
 ### The graphics layer
 
 [Interface
@@ -7027,6 +7057,33 @@ has the shape of Direct3D 12, the lowest of the three it must carry:
 * **Not in this phase:** geometry, hull and domain shaders and stream
   output (the enumerations have their places; `Info` says they are absent),
   tiled resources, ray tracing, mesh shaders, video.
+
+As built (piece 4):
+
+* Rules are about data, not about a resource's state. A write is seen by the
+  use that made it and by the uses barriers carried it to; a write after a
+  read, or after a write of another kind, needs a barrier. Textures are
+  followed by plane, mip and layer, buffers by ranges of bytes, within a
+  list; between lists everything is visible.
+* Shaders reach views through heaps, where the layer does not look, so after
+  a barrier to a use that use is taken as having happened. A barrier from a
+  write that did not happen is a mistake; one from a read that did not is
+  none, since a state of Direct3D 12 can be several.
+* A shader's stores through an address in the root are writes as storage.
+  Heaps, and what was imported to be read, are never written. Depth that is
+  only tested needs no barrier in the use that writes it.
+* `layer` and `layers` of an attachment or a view of a volume are its
+  slices. Depth may be larger than the targets of colour, whose size counts.
+* Memory goes back to the system with its last Arc. A list that holds takes
+  what its commands name when it is recorded, and what its heaps' views name
+  when it is submitted, until the queue's own fence passes it. What finished
+  work held goes at the next submission, `idle`, a new queue, or when memory
+  runs out: the layer has no thread of its own.
+* `idle` on a lost device answers Lost; after a wait for a fence one looks at
+  `Device::lost`. A back end's `submit` takes all of a call or nothing, up to
+  MAX_POINTS points each way.
+* Copies between blocks and texels of the same size, which Direct3D allows,
+  go through a buffer.
 
 ### Shaders
 
@@ -7090,6 +7147,31 @@ form](#a-shaders-form-gputypessrcshaderrs-piece-1-opos-shader-passes-it-on)).
 * **Queues** are one thread each, which waits for fences, runs lists, and
   signals through the kernel.
 * **Without AVX2 and FMA** the interpreter runs every shader.
+
+As built (pieces 7 to 10):
+
+* **Rasterizer.** A draw goes in rounds: up to 64 chunks of 1,024 primitives
+  are shaded, clipped, set up and sorted into bins side by side, then the
+  bins are drawn side by side, each going through the chunks in order.
+  Coverage is exact, in whole numbers, an 8x8 block at a time. A viewport
+  without a scissor shows nothing, as in Direct3D 12. `Call.system` holds
+  only the values the shader's `Op::System` instructions name. Where the
+  specification leaves something open, WARP's choice is taken; `lib.rs` lists
+  them.
+* **Textures.** A direction with several equal longest sides goes to the
+  cube's face of x, then y, then z, as WARP has it.
+* **Compiled shaders** keep to the win64 convention and have no unwind
+  information: nothing may unwind through them. The exception flags of mxcsr
+  are set before a shader runs, since the first inexact result of a bundle
+  would otherwise cost over 100 cycles. Four words of all lanes are read with
+  eight loads and a transposition rather than gathers; an add of one value at
+  one address is one locked add for all lanes. A shader that needs more than
+  32 KiB of stack is interpreted.
+* **Commands.** An indirect dispatch of more than 65,535 groups on a side
+  does nothing; shared and scratch memory start as zeros; a clear holds
+  colours to the range of whole numbers; the depth plane of D24UnormS8 is
+  four bytes a texel in a buffer, the highest 0. A shader that never ends is
+  not stopped.
 
 ### Intel Xe-LP
 
@@ -7192,6 +7274,25 @@ R](#interface-r-a-renderer-desktopcompositorsrcrenderrs-piece-1-cpu-by-12-gpu-by
 * **Which one:** the GPU's where the adapter is real, the CPU's on the
   software adapter. `opcomp --renderer=cpu|gpu`, or `Renderer` under
   `HKLM\SOFTWARE\OpOS\Gpu`, says otherwise.
+
+As built, the CPU renderer (piece 12):
+
+* `opos_gfx::share` cuts work for a crew: `jobs` says into how many pieces so
+  many pixels are worth cutting; `Parts`, `Grid` and `Pool` hand a job what
+  only it writes. Little damage (the pointer, a caret) is one job, which the
+  caller does alone and nobody is woken for.
+* The blur is three steps, each of which can be cut anywhere: lines of half
+  pixels summed along the rows, columns of them, rows of full pixels. Lines
+  are made 16 at a time, so that the picture behind them is still in the
+  processor's cache when they are summed.
+* A run of the crew is open rather than handed out: helpers join while it is,
+  and the caller, who works too, waits only for those that did. A helper
+  watches for the next run for a tenth of a millisecond before it sleeps;
+  between frames all of them sleep.
+* Fresh memory costs more than drawing: a page fault takes the address
+  space's one lock, so threads that touch new pages at once are slower than
+  one. A window being sized is drawn in the memory of its picture before, and
+  a surface just mapped is touched by one thread before the crew reads it.
 
 ### When the GPU is not there
 
@@ -8370,6 +8471,15 @@ pub type Keep = Vec<Box<dyn core::any::Any>>; // what must live until it is draw
 pub fn cases() -> Vec<Case>;
 pub fn run(device: &Device, case: &Case) -> Result<Vec<u8>, Error>; // tight rows
 ```
+
+As built: references are `.raw`, tight rows of the scene's format. A scene
+records into the layer over a back end that keeps the commands (`record.rs`);
+`examples/warp.rs` writes them down for `windows/warp.cpp`, and `change.rs`
+takes one command out, or shifts one draw, over any back end. What Direct3D
+11 lacks is done by hand there; `gpu/scenes/warp/STATES.md` says how, and
+lists each state with its scenes. Scenes keep off ties, where two answers are
+right: samples on texel borders, lines halfway between pixels, values halfway
+between two steps.
 
 ### What tests it
 

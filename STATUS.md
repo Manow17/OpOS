@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-23 · **Version:** 0.1.0 · **Phase:** 7 (audio and game input) done; Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
+**Last updated:** 2026-12-24 · **Version:** 0.1.0 · **Phase:** 8 (GPU) being built, eleven of 27 pieces done; Phase 7 (audio and game input) done; Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -1878,6 +1878,63 @@ Left, each rare or with a reason:
   gone.
 - **A signal taken just before its pool wait is stopped** and not set again
   is lost (above, 3).
+
+### Phase 8 (being built)
+
+Eleven of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu) are
+done: 1, 2, 4, 5, 7 to 12 and 14. Nothing draws on a real GPU yet.
+
+- **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
+  memory it shares by handle, binds it at addresses of its device, and has
+  jobs run in order on up to 64 queues, each held back until the fences it
+  waits for are reached. A job that faults, or runs for two seconds, costs
+  its own device alone; a program that does this three times in a minute
+  opens no more. Tested over the test engine (28 kernel tests) and by
+  `w32gpu.exe`: every code with its errors, kills in every state of a job, 64
+  queues in random graphs, 100,000 random calls on four threads.
+  `gpu_submit`: about 25 us under TCG on a busy host.
+- **The graphics layer** (piece 4): devices, memory, textures, heaps,
+  pipelines, lists, queues, fences and chains; every rule's message is broken
+  by a test. Its suite of 25 runs on the host and in OpOS.
+- **The shader form** (piece 5) with its checker, text form and interpreter,
+  **textures** (piece 7: 200 sampling cases against WARP) and **the
+  rasterizer** (piece 8: a million random triangles equal an exact reference;
+  8,000 hostile draws between pages nobody may touch).
+- **The x86-64 shader compiler** (piece 9): random exact shaders give the
+  interpreter's bits, the inexact operations stay within the specification's
+  error. On one thread 32 times the interpreter over the scenes' 84 shaders
+  (i7-14700K, about half busy); two are below ten times, `c_atomics` (2.5) and
+  `c_addresses` (9).
+- **The software GPU** (piece 10) runs every command of the layer, and **74
+  scenes** (piece 11) match WARP within their tolerance on the host and in
+  OpOS, seven of them also without AVX2 and FMA. `cargo xtask warp` draws them
+  on Windows and checks that 2,193 wrong pictures are noticed.
+- **The compositor on every processor** (piece 12): the same pixels with 1 to
+  28 threads. Composing a frame with 8 processors, medians of 3 runs on a PC
+  of which others used 7 to 31%: the launcher 26.8 to 5.9 ms, a window
+  opening 27.2 to 7.9, a program's 25.2 to 7.4, restoring 11.3 to 2.9; no test
+  missed more than one tick. With 4: 27.7 to 10.2, 20.4 to 9.8, 27.6 to 11.9,
+  11.5 to 4.6. The quiet figures are still to be taken.
+- **The screen** (piece 14): virtio-gpu takes any size from 640x480 to
+  7680x4320, presents from memory, and the console comes back after a panic
+  or a killed owner.
+
+Known gaps:
+
+- `opos_dllmem::ProcessHeap` refuses alignments above 16, and the rasterizer
+  needs 32: a DLL that draws with the software GPU needs a heap of its own
+  until that is changed (`gpuscenes.exe` has one).
+- How ties break (samples exactly on texel borders and the like) is not
+  compared with WARP; the scenes keep off them.
+- Alpha to coverage does not dither as WARP does; there is no coarse depth
+  buffer; a shader that never ends on the software GPU is not stopped.
+- The virtio-gpu console once unflushed for over 5 s (Phase 5 piece 15) was
+  not seen again in 673 tries. Two causes are closed (a lost interrupt, rows
+  lost when a flush failed), its own was never observed; a console later than
+  1.5 s now says so in the log.
+- Seen once each, cause not proven: an NVMe command that timed out while nine
+  test steps ran at once; two pictures of the sound panel taken before the
+  shell had painted; an assertion of QEMU 11.1 (`cputlb.c:2567`).
 
 ### Phase 6's leftovers
 

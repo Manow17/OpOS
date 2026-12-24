@@ -1999,7 +1999,7 @@ then ([how](ARCHITECTURE.md#what-tests-it)), and run by themselves once
 what they need is merged. Nothing is installed on the host, no driver,
 device or display setting is changed, and no test opens a window on it.
 
-1. **The ground.** The definitions of ARCHITECTURE.md's "The shared
+1. **The ground.** *Done.* The definitions of ARCHITECTURE.md's "The shared
    interfaces" in files of their own, refusing honestly; every new crate as
    an empty one that builds, with all its dependencies (so `Cargo.lock`
    changes once); the shared lists below. The seam in the compositor:
@@ -2013,7 +2013,7 @@ device or display setting is changed, and no test opens a window on it.
    *Exit:* the whole suite passes; the 127 reference pictures are untouched;
    the definitions in the tree are the document's (a test compares them); a
    check marked as ready that still refuses fails the run.
-2. **The GPU in the kernel.** `\Device\Gpu`: adapters, devices, memory as
+2. **The GPU in the kernel.** *Done.* `\Device\Gpu`: adapters, devices, memory as
    sections, addresses, queues, jobs held until their waits are over, fences
    with waits and events, figures, recovery; the test engine, which runs
    small programs of its own (fill, copy, wait, write a value, fault, hang)
@@ -2049,7 +2049,7 @@ device or display setting is changed, and no test opens a window on it.
    show the kind asked for in every way of mapping, also after a change of
    protection and a copy on write; C programs compared with Windows for
    flags, errors and what VirtualQuery says.
-4. **The graphics layer.** `opos-gpu`: devices, memory and resources, heaps,
+4. **The graphics layer.** *Done.* `opos-gpu`: devices, memory and resources, heaps,
    lists with their checks, queues, fences, chains; its two systems, OpOS and
    the host; a back end `null` that checks and draws nothing.
    *Side by side:* resources and heaps; lists and their checks; queues,
@@ -2058,7 +2058,7 @@ device or display setting is changed, and no test opens a window on it.
    it; resources live exactly as long as they must, over random schedules,
    with either `Hold`; lists recorded on 16 threads at once. *Joined* (2):
    the same tests in OpOS.
-5. **The shader form.** `opos-shader`: the builder, the checker, the text
+5. **The shader form.** *Done.* `opos-shader`: the builder, the checker, the text
    form, the interpreter.
    *Side by side:* form, checker and text with their fuzz target; the
    interpreter's arithmetic; its memory, textures and barriers; a generator
@@ -2076,7 +2076,7 @@ device or display setting is changed, and no test opens a window on it.
    bit for bit; the analyses are checked against what the interpreter sees; a
    figure for instructions saved on the test scenes' shaders (11's first
    part). *Joined* (13): on the compositor's.
-7. **Textures.** `opos-texture`: every format's load and store, BC1 to BC7,
+7. **Textures.** *Done.* `opos-texture`: every format's load and store, BC1 to BC7,
    layouts, sampling (filters, anisotropy, wraps, borders, comparison, mip
    choice, gather, cubes across their edges).
    *Side by side:* formats; blocks; sampling; the WARP programs.
@@ -2084,7 +2084,7 @@ device or display setting is changed, and no test opens a window on it.
    exact, stores exact, filtering within 1 in 255 or the specification's
    bound; every 8 and 16-bit value there and back; mutated blocks decode to
    something and read nothing outside.
-8. **The rasterizer.** `opos-raster`: fetching vertices, clipping, set-up,
+8. **The rasterizer.** *Done.* `opos-raster`: fetching vertices, clipping, set-up,
    bins, coverage, interpolation, depth and stencil, blending, 1 to 8
    samples, counting.
    *Side by side:* vertices and clipping; coverage and interpolation; depth,
@@ -2093,7 +2093,7 @@ device or display setting is changed, and no test opens a window on it.
    grid equals an exact reference in integers, and WARP's for a recorded
    set; every blend and stencil state against a plain reference; the same
    picture with 1 and 28 threads; no write outside a target (guard pages).
-9. **The x86-64 compiler.** `opos-jit`: an encoder for AVX2 and FMA, register
+9. **The x86-64 compiler.** *Done.* `opos-jit`: an encoder for AVX2 and FMA, register
    allocation, structured flow under masks, calls out for textures.
    *Side by side:* the encoder; allocation and flow; arithmetic, with the
    functions processors lack; memory and calls.
@@ -2103,7 +2103,7 @@ device or display setting is changed, and no test opens a window on it.
    the interpreter's speed on the test scenes' shaders, both timed in turn
    on one thread in one run. A C program's check of generated code
    in OpOS under load on four threads.
-10. **The software GPU.** `opos-soft`, a back end: views, pipelines,
+10. **The software GPU.** *Done.* `opos-soft`, a back end: views, pipelines,
     translating lists, copies, clears, resolves, queries, indirect draws,
     compute groups with barriers, queue threads. It draws with 5, 7 and 8,
     and with 9 when that is merged.
@@ -2112,7 +2112,7 @@ device or display setting is changed, and no test opens a window on it.
     against a plain reference; groups of 1,024 threads with barriers; two
     queues that wait for each other in turn. *Joined* (4, 7, 8, 11): every
     scene within its tolerance of WARP; without AVX2 a few of them in OpOS.
-11. **Scenes and their references.** `opos-gpuscenes`: about sixty scenes
+11. **Scenes and their references.** *Done.* `opos-gpuscenes`: about sixty scenes
     that together use every state the layer has; `warp.cpp`, which draws
     them on Windows; the comparison; `gpuscenes.exe`; the `gpu` step with
     `cargo xtask gputest` and `cargo xtask warp`.
@@ -2124,7 +2124,7 @@ device or display setting is changed, and no test opens a window on it.
     one; in every scene a changed pixel, a shifted triangle and a missing
     draw are each caught; every tolerance above one step says why. *Joined*
     (4, 10).
-12. **The compositor on every processor.** First measured apart: building
+12. **The compositor on every processor.** *Done.* First measured apart: building
     the windows' layers, composing, presenting. Then `compose_with`: bands
     of damage and glass over a crew, and the copying of windows' pixels;
     `opos-crew` tuned for OpOS (who wakes whom, what a waking costs).
@@ -2150,7 +2150,7 @@ device or display setting is changed, and no test opens a window on it.
     reference picture within 2 in 255 on the software adapter; the device
     lost in the middle of an animation leaves no wrong picture; the option
     and the registry's value choose the renderer.
-14. **The screen.** `Screen` with the framebuffer and virtio-gpu behind it,
+14. **The screen.** *Done.* `Screen` with the framebuffer and virtio-gpu behind it,
     the scan-out as a list of pages, any size on virtio-gpu;
     `OpPresentMemory`; the console's side of both.
     *Side by side:* the trait and the framebuffer; virtio-gpu;
