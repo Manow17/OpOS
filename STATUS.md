@@ -1782,7 +1782,10 @@ need two threads at one instant have no test, and say so in their commits.
   path was found that holds a lock the silent processor could wait for,
   neither by reading nor with an instrumented kernel through all self-tests
   and the desktop; a virtual processor that its host leaves without time
-  looks the same, and is the likely cause. The limit is 10 s now, and the
+  looks the same, and was taken for the cause. (Phase 8 met it again and found
+  one: a coloured print broke the console's lock open while the display's
+  thread held it. Repaired, with `colored_print_waits_for_the_console`.) The
+  limit is 10 s now, and the
   panic says where the silent processor is, asked with an NMI
   (`tlb_shootdown_waits_for_a_slow_cpu`). The clock's rate was the median of
   three short windows, and wrong by up to 2.9 times when a busy host held up
@@ -1882,7 +1885,10 @@ Left, each rare or with a reason:
 ### Phase 8 (being built)
 
 Twenty-four of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
-are done: 1 to 24. Nothing draws on a real GPU yet.
+are done: 1 to 24. Nothing draws on a real GPU yet. The full
+`cargo xtask test` passed on 2026-12-24 in 24 minutes: 194 kernel tests, 67 of
+the GPU's (twice: the second time also over the model of an Xe-LP chip), and
+1,102 builds of Windows programs that match Windows.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
