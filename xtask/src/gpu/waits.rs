@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The pieces that are merged.
-pub const MERGED: &[u8] = &[1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 14];
+pub const MERGED: &[u8] = &[1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 14, 16];
 
 pub struct Check {
     pub name: &'static str,

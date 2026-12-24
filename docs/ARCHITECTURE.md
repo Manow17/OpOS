@@ -7243,6 +7243,20 @@ These find mistakes in the code. They do not find a mistake in how both
 sessions read the manual, nor what the manual leaves out. That is what the
 probe stick (piece 22) and the first light on the PC (piece 27) are for.
 
+As built, the instructions (piece 16, `opos-xe-isa`): 54 opcodes, each form
+the same as `iga64.dll` makes it, and refused with the rule's name where the
+manual forbids it.
+
+* Not on Xe-LP, so refused: Lrp and Madm of the interface, math's division
+  and power of floats, and 64-bit numbers.
+* Mach, Addc and Subb always write the accumulator too.
+* Stricter than the manual's text: no product of two dwords in mad, no
+  saturation of lzd and subb, no packed half-float result of math on floats.
+* Operands have no register-indirect form but the source of Movi.
+* The base of math's LOG and EXP: LOG is base 2 by volume 9, "natural" by a
+  line of volume 2b; that EXP is base 2 follows only as its inverse. To be
+  measured on the chip (piece 27).
+
 ### The compositor's renderers
 
 `desktop/compositor/src/render.rs` is the seam that Phase 5's plan named and

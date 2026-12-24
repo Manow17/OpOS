@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-24 · **Version:** 0.1.0 · **Phase:** 8 (GPU) being built, eleven of 27 pieces done; Phase 7 (audio and game input) done; Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
+**Last updated:** 2026-12-24 · **Version:** 0.1.0 · **Phase:** 8 (GPU) being built, twelve of 27 pieces done; Phase 7 (audio and game input) done; Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -1881,8 +1881,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Eleven of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu) are
-done: 1, 2, 4, 5, 7 to 12 and 14. Nothing draws on a real GPU yet.
+Twelve of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu) are
+done: 1, 2, 4, 5, 7 to 12, 14 and 16. Nothing draws on a real GPU yet.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1920,6 +1920,10 @@ done: 1, 2, 4, 5, 7 to 12 and 14. Nothing draws on a real GPU yet.
 - **The screen** (piece 14): virtio-gpu takes any size from 640x480 to
   7680x4320, presents from memory, and the console comes back after a panic
   or a killed owner.
+- **Xe-LP's instructions** (piece 16): 85,397 forms, 95,536 immediates and
+  100,000 instructions near a form are the same as Intel's own assembler
+  makes and reads them (`cargo xtask xe-check`, where the host has Intel's
+  driver); 1,464 of its answers are kept for the tests.
 
 Known gaps:
 

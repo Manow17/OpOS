@@ -2173,7 +2173,7 @@ device or display setting is changed, and no test opens a window on it.
     reads it, and none changes; a `ready` that never comes leaves the
     old picture and a desktop that answers; a window sized while it presents;
     pictures a second as a figure.
-16. **Xe-LP's instructions.** `opos-xe-isa`: encoding, decoding, Intel's
+16. **Xe-LP's instructions.** *Done.* `opos-xe-isa`: encoding, decoding, Intel's
     notation; `cargo xtask xe-check`.
     *Side by side:* arithmetic and regions; flow and messages; the check
     against `iga64.dll`.
