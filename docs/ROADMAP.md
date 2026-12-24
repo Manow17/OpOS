@@ -2069,7 +2069,7 @@ device or display setting is changed, and no test opens a window on it.
    specification's error of the true value, WARP's answers too; text read
    back gives the same shader; mutated text gives errors, no panic; a
    million random shaders run without one.
-6. **Shader passes.** `opos-shader-passes`: folding, common expressions, dead
+6. **Shader passes.** *Done.* `opos-shader-passes`: folding, common expressions, dead
    code, variables made values, what varies between lanes, last uses.
    *Side by side:* the simplifications; the analyses.
    *Exit:* each pass keeps the results of random shaders of exact operations

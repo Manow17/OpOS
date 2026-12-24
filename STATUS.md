@@ -1881,8 +1881,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Twenty of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu) are
-done: 1, 2, 4, 5, 7 to 19 and 22 to 24. Nothing draws on a real GPU yet.
+Twenty-one of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
+are done: 1, 2, 4 to 19 and 22 to 24. Nothing draws on a real GPU yet.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1900,6 +1900,9 @@ done: 1, 2, 4, 5, 7 to 19 and 22 to 24. Nothing draws on a real GPU yet.
   **textures** (piece 7: 200 sampling cases against WARP) and **the
   rasterizer** (piece 8: a million random triangles equal an exact reference;
   8,000 hostile draws between pages nobody may touch).
+- **The shader passes** (piece 6) fold, forward and sweep a shader before either
+  compiler sees it, and keep the interpreter's bits: 9.9% fewer instructions in
+  the test scenes' shaders, 10.7% in the compositor's.
 - **The x86-64 shader compiler** (piece 9): random exact shaders give the
   interpreter's bits, the inexact operations stay within the specification's
   error. On one thread 32 times the interpreter over the scenes' 84 shaders

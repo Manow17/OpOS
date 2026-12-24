@@ -7174,6 +7174,27 @@ form](#a-shaders-form-gputypessrcshaderrs-piece-1-opos-shader-passes-it-on)).
   functions over the `Builder`; a text form exists for tests and dumps.
 * **Compiled code is not kept on disk** in this phase.
 
+As built, the passes (piece 6, `opos-shader-passes`):
+
+* `optimize` walks a shader forward (folding, common expressions, variables made
+  values, conditions that are known, small blocks made Selects) and sweeps it
+  backward, in turns until nothing changes, eight at most. Folding computes with
+  the interpreter's own arithmetic, so the inexact operations keep its bits too.
+* They work without phi nodes: a variable carries a value from block to block,
+  and what it holds is known, one of two by a condition, or unknown.
+* A loop that changes nothing is taken to end, so it goes.
+* A constant is no instruction: all stand at the start of block 0, and both
+  compilers put them into what reads them.
+* `last_use` counts the first instruction as 1, blocks follow their If or Loop,
+  and the end of a loop counts one more; 0 is unused. A value from before a loop
+  that is read in it lives until the loop's end.
+* `varies`: a compute group's number, root words and constants are the same for
+  all lanes; inputs, other system values, atomics, counters and scratch differ.
+  Slopes differ where lanes of a quad may be missing.
+* Xe-LP's compiler takes a cube sampled with a z of constant 0 for a flat
+  texture. A shader in which the passes would make such a zero is compiled as it
+  was.
+
 ### The software GPU
 
 * **Memory** is the program's own mapping of the section; its "GPU address"
