@@ -9,6 +9,7 @@ use common::Space;
 use common::counts::Counts;
 use common::stream::{PIPE_CONTROL, PRIMITIVE, Stream, Told, WALKER};
 use opos_gpu::{Device, Hold, List};
+use opos_gputypes::shader::Shader;
 use opos_gputypes::*;
 use opos_gpuscenes::{Case, Keep, Tolerance, cases, compare::compare, run};
 use opos_winabi::gpu::QUEUE_COPY;
@@ -148,12 +149,13 @@ const KEEPS: &str = "shader pixel scratch 1024 out 0 xyzw flat 0 {
     output 0 x v8 output 0 y v9 output 0 z v7 output 0 w v7
 }";
 
-fn keeps(device: &Device, list: &mut List, target: &Texture) -> Result<Keep, Error> {
+/// Sets a pipeline that draws strips, and the picture.
+fn strips(device: &Device, list: &mut List, target: &Texture, vertex: Shader, pixel: &str, elements: Vec<Element>) -> Result<(), Error> {
     let keep = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
     list.push(Command::Pipeline(device.graphics(&GraphicsDesc {
-        vertex: Arc::new(opos_scene_shaders::shader("v_screen").unwrap()),
-        pixel: Some(Arc::new(opos_shader::read(KEEPS)?)),
-        elements: Vec::new(),
+        vertex: Arc::new(vertex),
+        pixel: Some(Arc::new(opos_shader::read(pixel)?)),
+        elements,
         topology: Topology::TriangleStrip,
         strip_cut: false,
         raster: Raster { wire: false, cull: Cull::None, front_ccw: false, bias: 0, bias_clamp: 0.0, bias_slope: 0.0, clip_depth: true },
@@ -165,8 +167,36 @@ fn keeps(device: &Device, list: &mut List, target: &Texture) -> Result<Keep, Err
         sample_mask: !0,
     })?));
     list.targets(&[target], None);
+    Ok(())
+}
+
+fn keeps(device: &Device, list: &mut List, target: &Texture) -> Result<Keep, Error> {
+    strips(device, list, target, opos_scene_shaders::shader("v_screen").unwrap(), KEEPS, Vec::new())?;
     list.push(Command::Draw { vertices: 4, instances: 1, first: 0, first_instance: 0 });
     Ok(Vec::new())
+}
+
+/// Two draws whose vertices are named in memory: of four corners, and of no
+/// bytes at all.
+fn told_vertices(device: &Device, list: &mut List, target: &Texture) -> Result<Keep, Error> {
+    let vertex = opos_shader::read("shader vertex in 0 xy flat out 0 xyzw flat position 0 {
+        v0 f32 = input 0 x v1 f32 = input 0 y v2 f32 = const 0.0 v3 f32 = const 1.0
+        output 0 x v0 output 0 y v1 output 0 z v2 output 0 w v3
+    }")?;
+    let pixel = "shader pixel out 0 xyzw flat 0 { v0 f32 = const 1.0 output 0 x v0 output 0 y v0 output 0 z v0 output 0 w v0 }";
+    strips(device, list, target, vertex, pixel, vec![Element { slot: 0, format: Format::Rg32Float, offset: 0, instances: 0, input: 0 }])?;
+    let corners = device.buffer(32)?;
+    let args = device.buffer(64)?;
+    let put = |b: &Buffer, words: &[u32]| {
+        // SAFETY: as long as the buffer, which is mapped and not used yet.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), b.memory.cpu.add(b.offset as usize).cast(), words.len()) };
+    };
+    put(&corners, &[-0.5f32, -0.5, -0.5, 0.5, 0.5, -0.5, 0.5, 0.5].map(f32::to_bits));
+    let at = corners.memory.address + corners.offset;
+    let one = |size: u32| [at as u32, (at >> 32) as u32, size, 8, 4, 1, 0, 0];
+    put(&args, &[one(32), one(0)].concat());
+    list.push(Command::Indirect { layout: Arc::from([IndirectArg::Vertices { slot: 0 }, IndirectArg::Draw]), args, stride: 32, most: 2, counter: None });
+    Ok(vec![Box::new(corners)])
 }
 
 /// The memory of a pixel shader's threads: no scene asks for it.
@@ -178,6 +208,13 @@ fn pixels_with_memory_of_their_own() {
     // And it is what the shader says.
     let picture = run(&software, &case).unwrap();
     assert_eq!(picture[4 * (64 * 20 + 40)..][..2], [161, 82]);
+}
+
+#[test]
+fn vertices_named_in_memory() {
+    let software = Device::open(opos_gpu::adapters().pop().unwrap().id).unwrap();
+    let case = Case { name: "vertices", size: [32, 32], format: Format::Rgba8Unorm, tolerance: Tolerance { channel: 1, pixels: 0, why: "" }, draw: told_vertices };
+    assert_eq!(look(&software, &case), None);
 }
 
 /// The copy queue: through a texture in tiles and one in rows, a part of each,
