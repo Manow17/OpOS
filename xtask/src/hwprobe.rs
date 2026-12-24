@@ -8,6 +8,7 @@ mod picture;
 mod plane;
 
 use crate::qemu::{self, Bus, Disk, Machine, Qemu, Qmp, Session};
+use opos_bootinfo::BAD_WORDS;
 use opos_probe::registers::GROUPS;
 use opos_probe::text::{Fault, Pages, recording};
 use std::collections::HashMap;
@@ -17,6 +18,11 @@ use std::time::Duration;
 
 /// The kernel's words on the stick.
 const CMDLINE: (&str, &[u8]) = ("OPOS/CMDLINE.TXT", b"opos.probe");
+/// What the probe says with each page.
+const SHOWS: &str = "OPOS-PROBE page ";
+/// What the ISO's files have to hold for it to become a stick: an older
+/// loader or kernel would start OpOS as usual, and open the PC's disks.
+const HOLD: [(&str, &[&str]); 2] = [("EFI/BOOT/BOOTX64.EFI", &[BAD_WORDS]), ("OPOS/KERNEL.ELF", &[BAD_WORDS, SHOWS])];
 
 pub fn command(args: &[String]) -> Result<(), String> {
     match args {
@@ -39,10 +45,20 @@ pub fn command(args: &[String]) -> Result<(), String> {
 
 /// Writes the probe's image: the ISO with the kernel's words on it.
 fn make_stick(iso: &Path, to: &Path) -> Result<PathBuf, String> {
-    let mut image = crate::read(iso).map_err(|e| format!("{e} (`cargo xtask iso` makes it)"))?;
-    crate::iso::put_file(&mut image, CMDLINE.0, CMDLINE.1)?;
-    crate::write(to, &image)?;
+    let image = crate::read(iso).map_err(|e| format!("{e} (`cargo xtask iso` makes it)"))?;
+    crate::write(to, &as_stick(image)?)?;
     Ok(to.to_path_buf())
+}
+
+fn as_stick(mut image: Vec<u8>) -> Result<Vec<u8>, String> {
+    for (path, texts) in HOLD {
+        let file = crate::iso::file(&image, path)?;
+        if texts.iter().any(|t| !file.windows(t.len()).any(|w| w == t.as_bytes())) {
+            return Err(format!("the ISO's {path} is older than the probe and would open the PC's disks: `cargo xtask iso` makes a new one"));
+        }
+    }
+    crate::iso::put_file(&mut image, CMDLINE.0, CMDLINE.1)?;
+    Ok(image)
 }
 
 // ------------------------------------------------------------- reading ----
@@ -147,7 +163,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path) -> Result<String, String> {
     // first one writes to it, and the comparison sees that.
     let started = copies("started")?;
     std::thread::scope(|threads| {
-        let lonely = threads.spawn(|| alone(q, &stick, &out));
+        let lonely = threads.spawn(|| alone(q, &stick, &out).and_then(|_| unusable(q, iso, &out)));
         let machine = Machine { iso: Some(iso.into()), disks: started.clone(), vars: out.join("started-vars.fd"), ..Default::default() };
         let ready = watch(q, &machine, &out.join("started-serial.log"), "OPOS-SHELL-READY", 1);
         lonely.join().unwrap().and(ready)
@@ -186,6 +202,33 @@ fn alone(q: &Qemu, stick: &Path, out: &Path) -> Result<Vec<String>, String> {
         return Err("the probe read registers of a PC without Intel's graphics".into());
     }
     Ok(lines)
+}
+
+/// Sticks whose file of words is there but damaged or not a text: none of
+/// them may start OpOS, least of all as usual.
+fn unusable(q: &Qemu, iso: &Path, out: &Path) -> Result<(), String> {
+    let marked = [b"\xEF\xBB\xBF", CMDLINE.1].concat();
+    let wide: Vec<u8> = "\u{FEFF}opos.probe".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let long = [CMDLINE.1, &[b' '; opos_bootinfo::WORDS_MAX]].concat();
+    // (A folder of that name can be opened, but not read.)
+    let folder = format!("{}/X", CMDLINE.0);
+    for (what, path, data) in [("marked", CMDLINE.0, &marked[..]), ("wide", CMDLINE.0, &wide), ("long", CMDLINE.0, &long), ("empty", CMDLINE.0, b""), ("folder", &folder, b"")] {
+        let mut image = crate::read(iso)?;
+        crate::iso::put_file(&mut image, path, data)?;
+        let stick = out.join(format!("{what}.img"));
+        crate::write(&stick, &image)?;
+        let machine = Machine { stick: Some(stick.clone()), vars: out.join(format!("{what}-vars.fd")), ..Default::default() };
+        let mut s = Session::start(q.command(&machine)?, None, false)?;
+        let kernel = |l: &str| l.contains("CPU tables:");
+        let said = s.wait_for(|l| l.contains(BAD_WORDS) || kernel(l), Duration::from_secs(90));
+        let (lines, _) = s.finish();
+        crate::write(&out.join(format!("{what}-serial.log")), lines.join("\n").as_bytes())?;
+        if said.is_none_or(|l| kernel(&l)) {
+            return Err(format!("a stick whose {} is {what} does not say so, or starts OpOS", CMDLINE.0));
+        }
+        let _ = fs::remove_file(&stick);
+    }
+    Ok(())
 }
 
 /// Three disks as they are found in a PC: an installed OpOS whose power went
@@ -276,7 +319,6 @@ fn probe(q: &Qemu, stick: &Path, disks: &[Disk], out: &Path) -> Result<Shown, St
 /// Shows every page, by the serial port's keys and the USB keyboard's, and
 /// asks QEMU what was written.
 fn turn_pages(s: &mut Session, port: u16, out: &Path) -> Result<Vec<PathBuf>, String> {
-    const SHOWS: &str = "OPOS-PROBE page ";
     let shows = |s: &mut Session, page: usize| -> Result<usize, String> {
         let want = format!("{SHOWS}{page}/");
         let line = s.wait_for(|l| l.contains(&want), Duration::from_secs(90)).ok_or(format!("the probe did not show page {page}"))?;
@@ -362,6 +404,33 @@ mod tests {
         assert_eq!(written(stats, "\"node-name\": \"stick\""), Some((2, 3)));
         assert_eq!(written(stats, "\"device\": \"disk0\""), Some((7, 1)));
         assert_eq!(written(stats, "\"device\": \"disk1\""), None);
+    }
+
+    /// An ISO with these files as loader and kernel.
+    fn iso(loader: &[u8], kernel: &[u8]) -> Vec<u8> {
+        let files = [crate::fat::File { path: HOLD[0].0, data: loader }, crate::fat::File { path: HOLD[1].0, data: kernel }];
+        crate::iso::build(&crate::fat::build_image(&files, "ESP").unwrap(), "OPOS").unwrap()
+    }
+
+    #[test]
+    fn an_iso_without_the_probe_becomes_no_stick() {
+        let (loader, kernel) = (format!("MZ {BAD_WORDS} ."), format!("ELF {BAD_WORDS} . {SHOWS}{{}}"));
+        let stick = as_stick(iso(loader.as_bytes(), kernel.as_bytes())).unwrap();
+        assert_eq!(crate::iso::file(&stick, CMDLINE.0).unwrap(), CMDLINE.1);
+        for (loader, kernel) in [("MZ", &kernel[..]), (&loader, "ELF"), (&loader, BAD_WORDS), (&loader, SHOWS)] {
+            assert!(as_stick(iso(loader.as_bytes(), kernel.as_bytes())).unwrap_err().contains("older than the probe"));
+        }
+    }
+
+    #[test]
+    fn words_are_plain_text_or_nothing() {
+        use opos_bootinfo::{WORDS_MAX, words};
+        assert_eq!(words(CMDLINE.1), Some("opos.probe"));
+        assert_eq!(words(b" opos.probe\topos.fakes\r\n"), Some("opos.probe\topos.fakes"));
+        assert!(words(&[b'a'; WORDS_MAX]).is_some() && words(&[b'a'; WORDS_MAX + 1]).is_none());
+        for bad in [&b""[..], b" \n", b"\xEF\xBB\xBFopos.probe", b"o\0p\0o\0s\0", b"opos.probe\0", b"\xFFopos.probe", "opos.pröbe".as_bytes()] {
+            assert_eq!(words(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

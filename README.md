@@ -184,6 +184,9 @@ a disk, with nothing on it that you need.
 * **The screen stays black.** The picture is the one the firmware set up, on
   the socket the firmware chose. With a graphics card, put the screen's cable
   where the firmware's own menu appears.
+* **"\OPOS\CMDLINE.TXT is damaged or not plain text"**: the file that makes
+  the stick a probe cannot be read, so OpOS does not start at all. Make the
+  stick anew.
 * **"no Intel graphics"** although the processor has some: it is switched off
   because a card is there. The firmware's settings have a switch for it (often
   "iGPU" or "internal graphics"). For a useful recording the screen has to be

@@ -19,7 +19,9 @@ pub const CMDLINE_FILE: &str = "opt/opos/cmdline";
 const CMDLINE_MAX: usize = 8192;
 
 static PRESENT: RacyCell<bool> = RacyCell::new(false);
-static CMDLINE: RacyCell<([u8; CMDLINE_MAX], usize)> = RacyCell::new(([0; CMDLINE_MAX], 0));
+/// Room for both, so that the file's words always fit.
+const ROOM: usize = CMDLINE_MAX + 1 + opos_bootinfo::WORDS_MAX;
+static CMDLINE: RacyCell<([u8; ROOM], usize)> = RacyCell::new(([0; ROOM], 0));
 
 fn read_bytes(buf: &mut [u8]) {
     for b in buf {
@@ -40,7 +42,7 @@ pub fn init() {
     // SAFETY: single-threaded boot.
     let (buf, end) = unsafe { &mut *CMDLINE.get() };
     // The first of two values counts: a test's words come before the file's.
-    if !file.is_empty() && *end + 1 + file.len() <= CMDLINE_MAX {
+    if !file.is_empty() {
         buf[*end] = b' ';
         buf[*end + 1..][..file.len()].copy_from_slice(file);
         *end += 1 + file.len();
@@ -62,7 +64,7 @@ fn read_qemu() {
     unsafe { *PRESENT.get() = true };
     // SAFETY: single-threaded boot.
     let (buf, end) = unsafe { &mut *CMDLINE.get() };
-    if let Some(size) = read_file(CMDLINE_FILE, buf) {
+    if let Some(size) = read_file(CMDLINE_FILE, &mut buf[..CMDLINE_MAX]) {
         let text = &buf[..size.min(CMDLINE_MAX)];
         *end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
         if size > CMDLINE_MAX {

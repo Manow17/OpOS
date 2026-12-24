@@ -128,7 +128,13 @@ unsafe fn boot(image: Handle, st: *mut SystemTable, entry_tsc: u64) -> Status {
     });
     let boot_partition = unsafe { boot_partition_guid(bs, image) };
     // Stays in the pool: the kernel copies it before it reuses that memory.
-    let cmdline = unsafe { read_file(bs, image, CMDLINE_PATH) }.ok();
+    let cmdline = match unsafe { read_file(bs, image, CMDLINE_PATH) } {
+        Err(NOT_FOUND) => None,
+        file => {
+            let words = file.and_then(|f| bi::words(f).ok_or(LOAD_ERROR));
+            Some(check!(words, bi::BAD_WORDS))
+        }
+    };
 
     // How much physical memory must the direct map cover?
     let ram_end = check!(unsafe { highest_ram_address(bs) }, "reading the memory map");

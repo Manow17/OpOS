@@ -5,10 +5,9 @@
 
 use crate::sync::RacyCell;
 use core::mem::size_of;
-use opos_bootinfo::{BootInfo, Framebuffer, HHDM_OFFSET, MAGIC, MemoryRegion, VERSION};
+use opos_bootinfo::{BootInfo, Framebuffer, BAD_WORDS, HHDM_OFFSET, MAGIC, MemoryRegion, VERSION, WORDS_MAX};
 
 pub const MAX_REGIONS: usize = 512;
-const CMDLINE_MAX: usize = 1024;
 
 pub struct BootData {
     regions: [MemoryRegion; MAX_REGIONS],
@@ -33,7 +32,7 @@ pub struct BootData {
     pub loader_file: (u64, u64),
     pub kernel_file: (u64, u64),
     pub boot_partition_guid: [u8; 16],
-    cmdline: ([u8; CMDLINE_MAX], usize),
+    cmdline: ([u8; WORDS_MAX], usize),
 }
 
 impl BootData {
@@ -60,17 +59,16 @@ impl BootData {
         loader_file: (0, 0),
         kernel_file: (0, 0),
         boot_partition_guid: [0; 16],
-        cmdline: ([0; CMDLINE_MAX], 0),
+        cmdline: ([0; WORDS_MAX], 0),
     };
 
     pub fn regions(&self) -> &[MemoryRegion] {
         &self.regions[..self.region_count]
     }
 
-    /// `\OPOS\CMDLINE.TXT` of the volume the loader came from; one too long
-    /// counts as none.
+    /// The words of `\OPOS\CMDLINE.TXT` of the volume the loader came from.
     pub fn cmdline(&self) -> &str {
-        core::str::from_utf8(&self.cmdline.0[..self.cmdline.1]).unwrap_or("").trim()
+        core::str::from_utf8(&self.cmdline.0[..self.cmdline.1]).unwrap_or("")
     }
 
     pub fn firmware_vendor(&self) -> &str {
@@ -129,11 +127,12 @@ pub unsafe fn capture(info: *const BootInfo, kernel_entry_tsc: u64) -> Result<()
     d.kernel_file = (info.kernel_file_phys, info.kernel_file_size);
     d.boot_partition_guid = info.boot_partition_guid;
     let size = info.cmdline_size as usize;
-    if info.cmdline_phys != 0 && size <= CMDLINE_MAX {
+    if info.cmdline_phys != 0 {
         // SAFETY: the loader stores the file in the direct map.
         let text = unsafe { core::slice::from_raw_parts((HHDM_OFFSET + info.cmdline_phys) as *const u8, size) };
-        d.cmdline.0[..size].copy_from_slice(text);
-        d.cmdline.1 = size;
+        let words = opos_bootinfo::words(text).ok_or(BAD_WORDS)?.as_bytes();
+        d.cmdline.0[..words.len()].copy_from_slice(words);
+        d.cmdline.1 = words.len();
     }
     Ok(())
 }

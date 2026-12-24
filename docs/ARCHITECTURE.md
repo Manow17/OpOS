@@ -7479,9 +7479,12 @@ and xtask: text in pages with a checksum, the QR code (ISO/IEC 18004, level
 M), a page's layout, and the fixed list of registers with the manual's pages.
 The loader hands over `\OPOS\CMDLINE.TXT` of the stick (BootInfo version 4);
 its words follow those of fw_cfg, whose values win, and an installation does
-not copy it. The probe writes two registers of the chip, the wake requests
-A188h and A278h, and gives them back; a chip that is not on the list is not
-touched. No USB disk is attached in it. The south display's registers (panel
+not copy it. A file that is there but cannot be read, is longer than 1024
+bytes or is not plain ASCII stops the start (`opos_bootinfo::words`), and
+`probe stick` takes no ISO whose loader or kernel does not know that rule: an
+ordinary start instead of the probe would open the disks. The probe writes
+two registers of the chip, the wake requests A188h and A278h, and gives them
+back; a chip that is not on the list is not touched. No USB disk is attached in it. The south display's registers (panel
 power, hot plug) are in no public volume and are not read.
 
 ### The compositor's renderers
