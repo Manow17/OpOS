@@ -342,17 +342,20 @@ pub fn theme_scene(d: &mut Display, program: &str) -> u32 {
         say!("opcomp: FAILED: cannot make the theme scene's events");
         return 1;
     }
-    let proc_ = sys::spawn(program);
-    if proc_ == 0 {
-        say!("opcomp: FAILED: cannot start {program}");
-        return 1;
-    }
     let (_, c) = d.read_cursor(0, Some(0));
     let p = Pointer::new(&mut s, c.x, c.y);
     let mut r = Run { d, s, win, p, c, failures: 0, name: "theme" };
     r.win.pointer(&mut r.s, c.x, c.y, c.buttons != 0);
     // The cursor out of the way (over the wallpaper, left of the windows).
     r.move_to(100, 700);
+
+    // Not before: where a frame takes long, the windows would have opened
+    // while the cursor was still moving.
+    let proc_ = sys::spawn(program);
+    if proc_ == 0 {
+        say!("opcomp: FAILED: cannot start {program}");
+        return 1;
+    }
 
     // The windows open (timed from the first one).
     r.timed("open", |r| {
