@@ -392,6 +392,7 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("Graphics layer tests on the host (lists and their rules, lifetimes, the scenes against WARP's pictures, the compositor's GPU renderer, the crew)", &["opos-gpu", "opos-gpuscenes", "opos-render-gpu", "opos-crew"]),
     ("Intel Xe-LP tests on the host (encodings, the compiler, state and batches, the driver on the model of the engine, the simulator)", &["opos-xe-isa", "opos-xe-compiler", "opos-xe-user", "opos-xe", "opos-xe-model", "opos-xe-eu"]),
     ("Screen data tests on the host (EDID)", &["opos-edid"]),
+    ("Probe stick tests on the host (the QR code against the standard's tables, pages in any order, the list of registers)", &["opos-probe"]),
     ("Runtime library tests on the host (formatting and scanning, mathematics, the heap, PE files and resources, unwinding, locales, DLL names)", &["opos-rtl"]),
 ];
 
