@@ -13,11 +13,14 @@ bench = false
 opos-gputypes = { path = "../../types" }
 opos-winabi = { path = "../../../win/abi" }
 opos-shader = { path = "../../shader" }
+opos-texture = { path = "../../texture" }
 opos-xe-compiler = { path = "../compiler" }
 
 [dev-dependencies]
 opos-crew = { path = "../../../desktop/crew" }
 opos-gpu = { path = "../../layer", features = ["host"] }
 opos-gpuscenes = { path = "../../scenes" }
+opos-scene-shaders = { path = "../../scenes/shaders" }
+opos-xe = { path = "../engine" }
 opos-xe-model = { path = "../model" }
 opos-xe-eu = { path = "../eu" }
