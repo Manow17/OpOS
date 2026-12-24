@@ -75,14 +75,16 @@ fn owner_killed_after_a_present() -> TestResult {
     for round in 0..3 {
         let before = d.stats().presents;
         let p = spawn("presents killed")?;
-        // One picture is on the screen, the next waits for ever.
-        let there = soon(|| p.has_exited() || (d.stats().presents > before && d.present_waits()));
+        // Its picture is on the screen, was given to it once more, and the
+        // next waits for ever.
+        let there = soon(|| p.has_exited() || (d.stats().presents > before + 1 && d.present_waits()));
         if p.has_exited() && p.exit_status() == nt::NOT_SUPPORTED {
             answer(CHECK, false);
             return Ok(());
         }
         let owner = display::owner();
-        let seen = d.read_pixel(0, 0);
+        // (A screen that flips does not have the picture on its canvas.)
+        let seen = super::super::xe_display::first_pixel().unwrap_or_else(|| d.read_pixel(0, 0));
         proc::terminate(&p, 1);
         check!(proc::wait_exit(&p, 60_000).is_some(), "a killed opcomp.exe did not end");
         check!(there && owner == Some(p.pid) && seen == 0xFF20_6040, "before the kill: a present {there}, the owner {owner:?}, a pixel {seen:#x}");
