@@ -99,6 +99,8 @@ environment:
   OPOS_SOUND_MACHINES=N                       sound/test: machines recorded at once (default 3)
   OPOS_PADS_ONLY, OPOS_PADS_MACHINES          pads/test: the same for xtask/src/pads
   OPOS_GPU_SCENES=all                         gputest/test: every GPU scene in OpOS, not a third
+  OPOS_GPU_LONG=S                             gputest/test: two programs draw for S seconds beside
+                                              an animating desktop (default 120)
   OPOS_CTEST_FRESH=1                          ctest/test: run every C program on Windows again
                                               (Windows's outcomes are kept in build/shared)
   OPOS_CTEST_MACHINES=N                       ctest/test: deal the C programs out to N machines (default 4)";
@@ -183,7 +185,7 @@ const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w
 /// The desktop's programs (Phase 5), packed into the initrd.
 const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat", "store", "oppkg", "audiodg"];
 /// The GPU's test programs (Phase 8), packed into the initrd: package, programs.
-const GPU_PROGRAMS: &[(&str, &[&str])] = &[("opos-gpuscenes-exe", &["gpuscenes"]), ("opos-gpu-chains", &["gpuchain"]), ("opos-gpu-apps", &["cubes", "particles", "gpuresize"])];
+const GPU_PROGRAMS: &[(&str, &[&str])] = &[("opos-gpuscenes-exe", &["gpuscenes"]), ("opos-gpu-chains", &["gpuchain"]), ("opos-gpu-apps", &["cubes", "particles", "gpuresize", "gpudesk"])];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -394,7 +396,7 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("Controller tests on the host (HID report descriptors, the Xbox pads' reports, XInput, HidP_*, DirectInput)", &["opos-hid", "opos-xbox", "opos-pads", "opos-xinput", "opos-hidp", "opos-dinput"]),
     ("Shader tests on the host (the form, its checker, text and interpreter; the passes; the x86-64 compiler)", &["opos-gputypes", "opos-shader", "opos-shader-passes", "opos-jit", "opos-scene-shaders"]),
     ("Software GPU tests on the host (texture formats, blocks and sampling, the rasterizer, every command against plain references)", &["opos-texture", "opos-raster", "opos-soft"]),
-    ("Graphics layer tests on the host (lists and their rules, lifetimes, the scenes against WARP's pictures, the compositor's GPU renderer, the crew)", &["opos-gpu", "opos-gpuscenes", "opos-render-gpu", "opos-crew"]),
+    ("Graphics layer tests on the host (lists and their rules, lifetimes, the scenes against WARP's pictures, the exit tests' programs, the compositor's GPU renderer, the crew)", &["opos-gpu", "opos-gpuscenes", "opos-gpu-apps", "opos-render-gpu", "opos-crew"]),
     ("Intel Xe-LP tests on the host (encodings, the compiler, state and batches, the driver on the model of the engine, the simulator)", &["opos-xe-isa", "opos-xe-compiler", "opos-xe-user", "opos-xe", "opos-xe-model", "opos-xe-eu"]),
     ("Screen data tests on the host (EDID)", &["opos-edid"]),
     ("Probe stick tests on the host (the QR code against the standard's tables, pages in any order, the list of registers)", &["opos-probe"]),

@@ -1058,6 +1058,7 @@ dependencies = [
  "opos-audio",
  "opos-crypto",
  "opos-gfx",
+ "opos-gpu-apps",
  "opos-image",
  "opos-pkg",
  "opos-probe",

@@ -22,6 +22,8 @@ opos-xbox = { path = "../input/xbox" }
 # The probe stick's pages, and the photos of them.
 opos-probe = { path = "../probe" }
 opos-image = { path = "../desktop/image" }
+# What the GPU's programs must show on OpOS's screen.
+opos-gpu-apps = { path = "../gpu/tests/apps", features = ["host"] }
 
 [dev-dependencies]
 # The recording the probe stick's text becomes is read by the GPU's model.

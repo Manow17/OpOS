@@ -576,6 +576,7 @@ const APP_SCENES: &[&str] = &[
     "taskmgr",
     "taskmgr-confirm",
     "taskmgr-ended",
+    "taskmgr-gpu",
     "settings-wallpaper",
     "settings-accent",
     "settings-restarted",

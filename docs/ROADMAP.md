@@ -2276,7 +2276,7 @@ device or display setting is changed, and no test opens a window on it.
     *Exit:* host tests from the manual's own examples; each arithmetic
     form against plain Rust. *Joined* (16, 19): over `decode`; random
     instructions give errors, no panic.
-25. **Programs and the exit tests.** In `gpu/tests/apps`: a scene of 1,000
+25. **Programs and the exit tests.** *Done.* In `gpu/tests/apps`: a scene of 1,000
     lit cubes with textures and shadows, a compute program (particles), a
     window that is sized while it draws; Task Manager's GPU column and page;
     two programs drawing for two minutes while the desktop animates; every

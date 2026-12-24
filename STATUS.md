@@ -1884,8 +1884,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Twenty-four of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
-are done: 1 to 24. Nothing draws on a real GPU yet. The full
+Twenty-five of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
+are done: 1 to 25. Nothing draws on a real GPU yet. The full
 `cargo xtask test` passed on 2026-12-24 in 24 minutes: 194 kernel tests, 67 of
 the GPU's (twice: the second time also over the model of an Xe-LP chip), and
 1,102 builds of Windows programs that match Windows.
@@ -1967,6 +1967,12 @@ the GPU's (twice: the second time also over the model of an Xe-LP chip), and
   written apart from each other from the same manuals: the simulator draws 73
   of the 74 scenes from the batch's bytes and the compiled shaders alone, as
   the software GPU does; the 74th needs 64-bit floats and is refused.
+- **Programs and the exit tests** (piece 25): 1,000 cubes, 16,384 particles and
+  a window sized while it draws show in OpOS what the build host draws, to the
+  bit; one that hangs is ended through Task Manager while the others go on; two
+  draw for two minutes while 58 windows open and close, and none of 1,431
+  pictures changed while it was read. QEMU without acceleration shows about
+  half a picture of the cubes a second; a real processor was not measured.
 - **Xe-LP's kernel driver** (piece 20): with a documented chip (Rocket Lake's
   UHD 730, 750, P750 and their kind) it adds an adapter; a relative (UHD 770)
   needs `opos.gpu=try`. The kernel's twelve tests of an engine pass over it on
