@@ -141,6 +141,12 @@ impl<'a> Shading<'a> {
         if bits(extra, 21, 19) | bits(extra, 5, 4) != 0 || bits(extra, 1, 0) > 1 || bits(flags, 8, 5) != 0 || bits(flags, 4, 3) == 1 {
             return Err(Error::Unsupported);
         }
+        // What is taken at a sample's place wants a thread for each sample, the
+        // weights as well as depth and w (2d:151, 2d:152).
+        let wm = s.word(state::WM)?;
+        if !per_sample(extra) && (wm >> 11 & 0b10_0100 != 0 || bits(wm, 18, 17) == 3) {
+            return Err(Error::Invalid("a sample's place in a shader that runs for whole pixels"));
+        }
         let on = [bits(flags, 0, 0) == 1, bits(flags, 1, 1) == 1, bits(flags, 2, 2) == 1];
         // One width alone is the first program; else 32 lanes are the second
         // and 16 the third.
@@ -182,7 +188,7 @@ impl<'a> Shading<'a> {
             attributes,
             flat,
             scratch: Scratch::new(scratch, threads as u32, 1, threads),
-            wm: s.word(state::WM)?,
+            wm,
             ps,
             ps_flags: flags,
             extra,

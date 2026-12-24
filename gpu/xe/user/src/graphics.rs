@@ -336,7 +336,8 @@ impl Maker<'_> {
         let early = d.pixel.as_ref().is_some_and(|p| p.early);
         put(&mut self.words, &wm::FORM, |f| {
             f.set(wm::STATISTICS_ENABLE, self.counted).set(wm::BARYCENTRIC_INTERPOLATION_MODE, p.map_or(0, |p| p.kernel.barycentrics));
-            f.set(wm::POSITION_ZW_INTERPOLATION_MODE, if several { 3u32 } else { 0 });
+            // At a sample only in a shader that runs for each (2d:151).
+            f.set(wm::POSITION_ZW_INTERPOLATION_MODE, 3 * has(USES_SAMPLE_RATE));
             // A shader with effects runs even where depth hides the pixel,
             // unless it wants the test first.
             f.set(wm::EARLY_DEPTH_STENCIL_CONTROL, match (early, has(USES_WRITES)) {
