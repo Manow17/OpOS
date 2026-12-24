@@ -424,6 +424,9 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         return 0;
     }
     let hwnd = p.hwnd as usize;
+    if style & WS_CHILD == 0 {
+        crate::display::window_made();
+    }
     // A top-level window without a menu gets its class's.
     let menu = if menu == 0 && style & WS_CHILD == 0 { crate::menu::bar::class_menu(hwnd) } else { menu };
     let mut cs = CreateStruct {

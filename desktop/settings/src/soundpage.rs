@@ -36,8 +36,8 @@ const ID_ROW_MUTE_END: usize = ID_ROW_MUTE + ROWS;
 const ID_TRY: usize = 450;
 const ID_TRY_END: usize = ID_TRY + EVENTS.len();
 
-const CBN_SELCHANGE: u32 = 1;
-const CB_RESETCONTENT: u32 = 0x014B;
+pub const CBN_SELCHANGE: u32 = 1;
+pub const CB_RESETCONTENT: u32 = 0x014B;
 const ROWS: usize = layout::PROGRAM_ROWS;
 
 const EVENTS: [(&str, sounds::Sound); 6] = [
@@ -413,13 +413,13 @@ fn show_volume((slider, mute): (usize, usize), v: Volume, on: bool) {
 }
 
 /// Adds `text` to the drop-down list `h`.
-fn add(h: usize, text: &str) {
+pub fn add(h: usize, text: &str) {
     let t = wide(text);
     // SAFETY: a terminated string, copied by the list.
     unsafe { SendMessageW(h, CB_ADDSTRING, 0, t.as_ptr() as isize) };
 }
 
-fn enable(h: usize, on: bool) {
+pub fn enable(h: usize, on: bool) {
     // SAFETY: a plain call.
     unsafe { EnableWindow(h, i32::from(on)) };
 }

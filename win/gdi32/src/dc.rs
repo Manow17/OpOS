@@ -81,7 +81,7 @@ pub extern "system" fn CreateCompatibleDC(_hdc: usize) -> usize {
 /// The screen DC: the screen's size and capabilities, nothing to draw on.
 pub fn screen_dc() -> usize {
     with(|g| {
-        let (w, h) = g.screen;
+        let (w, h) = sys::screen_size();
         let mut dc = new_dc(OBJ_DC, Rgn::empty());
         dc.screen = true;
         dc.vis = Rgn::rect(Rect::new(0, 0, w, h));
@@ -806,7 +806,7 @@ pub extern "system" fn GetDeviceCaps(hdc: usize, index: i32) -> i32 {
         if g.dc(hdc).is_none() {
             return 0;
         }
-        let (w, h) = g.screen;
+        let (w, h) = sys::screen_size();
         match index {
             0 => 0x4000,     // DRIVERVERSION
             2 => 1,          // TECHNOLOGY: DT_RASDISPLAY

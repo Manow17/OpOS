@@ -46,7 +46,7 @@ pub const MODE_DARK: [i32; 4] = [MODE_X + 90, ACCENT_TITLE + TITLE_HEIGHT + 12, 
 /// "Animations": a check box.
 pub const ANIMATIONS: [i32; 4] = [MARGIN, 252, MARGIN + 360, 276];
 
-/// "Display": its size and colours (read-only).
+/// "Display": its size and colours (its button is right of them).
 pub const DISPLAY_TITLE: i32 = 292;
 /// "System": what OpOS runs on.
 pub const SYSTEM_TITLE: i32 = 360;
@@ -66,6 +66,9 @@ pub const NETWORK: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 68, 
 
 /// The Sound page's button, above the Network page's.
 pub const SOUND: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 106, CLIENT.0 - MARGIN, CLIENT.1 - MARGIN - 76];
+
+/// The Display page's button, above the Sound page's.
+pub const DISPLAY: [i32; 4] = [CLIENT.0 - MARGIN - 150, CLIENT.1 - MARGIN - 144, CLIENT.0 - MARGIN, CLIENT.1 - MARGIN - 114];
 
 /// The Network page: its title, the adapter's name, its state (label and
 /// value rows from [`NET_STATUS`]), "IP assignment" with DHCP and Manual,
@@ -159,3 +162,14 @@ pub const fn try_event(i: usize) -> [i32; 4] {
     let (x, y) = (MARGIN + (i % 3) as i32 * 162, EVENTS[3] + 6 + (i / 3) as i32 * 36);
     [x, y, x + 150, y + 30]
 }
+
+/// The Display page: its title, the device's name, the size (a drop-down
+/// list, and the room its control has with the list open), a message line,
+/// Back ([`NET_BACK`]), and Apply or, for a size on trial, Keep and Go back.
+pub const DISPLAY_PAGE_TITLE: i32 = 14;
+pub const DISPLAY_DEVICE: [i32; 4] = [MARGIN, 44, CLIENT.0 - MARGIN, 44 + LINE];
+pub const DISPLAY_SIZE: [i32; 4] = [MARGIN + 80, 80, MARGIN + 320, 104];
+pub const DISPLAY_SIZE_OPEN: i32 = 260;
+pub const DISPLAY_MESSAGE: [i32; 4] = [MARGIN, 120, CLIENT.0 - MARGIN, 120 + LINE];
+pub const DISPLAY_APPLY: [i32; 4] = RESTORE;
+pub const DISPLAY_UNDO: [i32; 4] = [RESTORE[0] - 162, RESTORE[1], RESTORE[0] - 12, RESTORE[3]];
