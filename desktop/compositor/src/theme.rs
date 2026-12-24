@@ -76,7 +76,8 @@ impl Geometry {
             Rect::from_edges(w.x0 + b, w.y0 + b, w.x1 - b, w.y1 - b)
         } else {
             let inv = frame::invisible(style, ex, legacy);
-            Rect::from_edges(w.x0 + inv, w.y0, w.x1 - inv, w.y1 - inv)
+            // (A window may lie at the end of the numbers.)
+            Rect::from_edges(w.x0.saturating_add(inv), w.y0, w.x1.saturating_sub(inv), w.y1.saturating_sub(inv))
         }
         .intersect(&screen.inflate(OFF_SCREEN));
         // Inside the frame, and the client area wherever WM_NCCALCSIZE put

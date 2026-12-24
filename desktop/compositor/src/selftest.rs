@@ -20,10 +20,14 @@
 //! 7. The scene: only the owner reads it or maps surfaces; a poll and a
 //!    wait with no change time out; bad pointers and handles; windows
 //!    without a surface.
+//! 8. A window at the end of the numbers covers nothing.
 
 use crate::display::{self, Display};
+use crate::theme::Geometry;
 use crate::{say, sys};
 use alloc::vec;
+use opos_gfx::Rect;
+use opos_winabi::frame::{WS_CAPTION, WS_THICKFRAME};
 use opos_winabi::gui::{self as abi, CursorInfo, DisplayInfo, DisplayStats, FrameInfo};
 
 const SUCCESS: i32 = 0;
@@ -231,6 +235,12 @@ pub fn run() -> u32 {
         c.status("surface of the desktop window", sys::OpMapSurface(d.handle, 0x0001_0001, sp), INVALID_WINDOW);
         c.status("surface of no window", sys::OpMapSurface(d.handle, 0x7FFF_FFFE, sp), INVALID_WINDOW);
     }
+
+    // 8. Its frame would begin behind the last number.
+    let far = abi::SceneWindow { rect: [i32::MAX - 3, 100, i32::MAX, 300], style: WS_THICKFRAME | WS_CAPTION, ..Default::default() };
+    let geometry = Geometry::of(&far, Rect::from_edges(0, 0, info.width as i32, info.height as i32));
+    c.that("a window at the end of the numbers covers nothing", geometry.visible.is_empty());
+
     sys::close(viewer);
     drop(d);
     // The display is free again.
