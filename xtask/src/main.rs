@@ -56,8 +56,13 @@ commands:
   xe-check         the Xe-LP instruction encodings against Intel's iga64.dll,
                    where the host has it
   frames           only the desktop's frame-rate tests, on a quiet PC
-  probe FILE       turn the text the probe stick showed into a recording of the
-                   GPU's registers
+  probe stick      make build/opos-probe.iso from build/opos.iso: a stick that
+                   shows what a PC has and starts nothing (README: a real PC)
+  probe FILE...    read what it showed, from photos or screenshots of its codes
+                   (PNG, JPEG), a phone's text or a serial log, into
+                   build/probe: the text and a recording of the GPU's registers
+  probe test       only the USB stick's and the probe's part of the install step
+                   in QEMU, on build/opos.iso
   installtest      only the install, power cut and recovery step in QEMU
                    (with Settings' static address kept across a reboot)
   guitest          only the desktop's screenshot and frame-time tests in QEMU,

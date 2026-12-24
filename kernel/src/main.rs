@@ -191,7 +191,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
         functions,
         if drivers::pci::uses_ecam() { "ECAM (MCFG)" } else { "I/O ports" }
     );
-    if fwcfg::has_flag("opos.probe") {
+    if hwprobe::active() {
         hwprobe::run(); // mounts nothing and does not return
     }
     // virtio-gpu, and the display moved onto it if it is the screen.

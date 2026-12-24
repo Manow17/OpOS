@@ -15,6 +15,9 @@
 //! 23..  EFIBOOT.IMG (the FAT EFI system partition)
 //! ```
 
+use opos_storage::MemDisk;
+use opos_storage::fat::Fat;
+
 const SECTOR: usize = 2048;
 const PVD_LBA: usize = 16;
 const BOOT_RECORD_LBA: usize = 17;
@@ -173,6 +176,16 @@ pub fn build(esp: &[u8], volume_id: &str) -> Result<Vec<u8>, String> {
     Ok(iso)
 }
 
+/// Puts a file on the EFI system partition of an ISO made by [`build`].
+pub fn put_file(iso: &mut [u8], path: &str, data: &[u8]) -> Result<(), String> {
+    let esp = &mut iso[ESP_LBA * SECTOR..];
+    let mut fat = Fat::mount(MemDisk::from_vec(esp.to_vec(), 512), || opos_storage::time::UNIX_EPOCH).map_err(|e| format!("the ISO's partition: {e:?}"))?;
+    fat.put_file(path, data).map_err(|e| format!("writing {path}: {e:?}"))?;
+    let disk = fat.unmount().map_err(|e| format!("writing {path}: {e:?}"))?;
+    esp.copy_from_slice(&disk.data);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,6 +224,19 @@ mod tests {
         // Hybrid MBR partition covers the same bytes.
         assert_eq!(iso[446 + 4], 0xEF);
         assert_eq!(u32le(&iso, 446 + 8) * 512, lba * SECTOR);
+    }
+
+    #[test]
+    fn a_file_is_added_and_the_rest_stays() {
+        let loader = vec![0x4Du8; 70_000];
+        let esp = fat::build_image(&[fat::File { path: "EFI/BOOT/BOOTX64.EFI", data: &loader }], "ESP").unwrap();
+        let before = build(&esp, "OPOS").unwrap();
+        let mut iso = before.clone();
+        put_file(&mut iso, "OPOS/CMDLINE.TXT", b"opos.probe").unwrap();
+        assert_eq!(iso[..ESP_LBA * SECTOR], before[..ESP_LBA * SECTOR]);
+        let fs = fat::reader::Fat16::open(&iso[ESP_LBA * SECTOR..]);
+        assert_eq!(fs.read("OPOS/CMDLINE.TXT").unwrap(), b"opos.probe");
+        assert_eq!(fs.read("EFI/BOOT/BOOTX64.EFI").unwrap(), loader);
     }
 
     #[test]

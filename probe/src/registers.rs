@@ -16,6 +16,10 @@
 //! Pages are those of Tiger Lake's volume 2c, parts 1 and 2; Rocket Lake's
 //! volume 2 has the same registers where it lists them.
 
+/// The chips the list is for: Rocket Lake's, and the UHD 770 of Alder and
+/// Raptor Lake, whose graphics and display are of the same generation.
+pub const DEVICES: &[u16] = &[0x4C8A, 0x4C8B, 0x4C90, 0x4C9A, 0x4680, 0xA780];
+
 /// Pairs of a wake request and its answer (Tiger Lake volume 13 p. 7). A
 /// request's upper half says which bits of the lower are written.
 pub const WAKES: [(u32, u32); 2] = [(0xA188, 0x13_0044), (0xA278, 0x0D84)];

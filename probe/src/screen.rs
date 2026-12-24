@@ -5,12 +5,13 @@ use crate::qr::{self, Code};
 
 /// Light modules the standard wants around a code.
 const QUIET: usize = 4;
-/// A character of the kernel's font.
-const CHAR: (usize, usize) = (8, 16);
 const MARGIN: usize = 8;
 
 /// What a page is drawn with; the canvas is black before it.
 pub trait Canvas {
+    /// Width and height of a character, at scale 1.
+    const CHARACTER: (usize, usize);
+
     fn rect(&mut self, x: usize, y: usize, width: usize, height: usize, white: bool);
     fn text(&mut self, x: usize, y: usize, scale: usize, text: &str);
 }
@@ -48,23 +49,23 @@ fn draw_code(canvas: &mut impl Canvas, (width, height): (usize, usize), code: &C
     side
 }
 
-fn draw_text(canvas: &mut impl Canvas, (width, height): (usize, usize), page: &str, hint: &str) {
+fn draw_text<C: Canvas>(canvas: &mut C, (width, height): (usize, usize), page: &str, hint: &str) {
     // The head and the hint have rows of their own.
     let head = page.lines().next().map_or(0, str::len).max(hint.len());
     let lines = page.lines().count().saturating_sub(1);
     let longest = page.lines().skip(1).map(str::len).max().unwrap_or(0) + 2;
     let fits = |scale: usize| {
-        let columns = (width.saturating_sub(MARGIN) / (longest * CHAR.0 * scale)).max(1);
-        let rows = (height.saturating_sub(2 * MARGIN) / (CHAR.1 * scale)).saturating_sub(3);
-        (head.max(columns * longest) * CHAR.0 * scale + MARGIN <= width && columns * rows >= lines).then_some((scale, rows))
+        let columns = (width.saturating_sub(MARGIN) / (longest * C::CHARACTER.0 * scale)).max(1);
+        let rows = (height.saturating_sub(2 * MARGIN) / (C::CHARACTER.1 * scale)).saturating_sub(3);
+        (head.max(columns * longest) * C::CHARACTER.0 * scale + MARGIN <= width && columns * rows >= lines).then_some((scale, rows))
     };
-    let small = (height.saturating_sub(2 * MARGIN) / CHAR.1).saturating_sub(3).max(1);
+    let small = (height.saturating_sub(2 * MARGIN) / C::CHARACTER.1).saturating_sub(3).max(1);
     let (scale, rows) = (1..=4).rev().find_map(fits).unwrap_or((1, small));
-    let row = |r: usize| MARGIN + r * CHAR.1 * scale;
+    let row = |r: usize| MARGIN + r * C::CHARACTER.1 * scale;
     for (i, line) in page.lines().enumerate() {
         let (x, y) = match i {
             0 => (0, row(0)),
-            _ => ((i - 1) / rows * longest * CHAR.0 * scale, row(1 + (i - 1) % rows)),
+            _ => ((i - 1) / rows * longest * C::CHARACTER.0 * scale, row(1 + (i - 1) % rows)),
         };
         canvas.text(MARGIN + x, y, scale, line);
     }
@@ -85,6 +86,8 @@ mod tests {
     }
 
     impl Canvas for Picture {
+        const CHARACTER: (usize, usize) = (6, 9);
+
         fn rect(&mut self, x: usize, y: usize, width: usize, height: usize, white: bool) {
             assert!(x + width <= self.size.0 && y + height <= self.size.1);
             for row in y..y + height {
@@ -116,7 +119,7 @@ mod tests {
             assert_eq!(p.texts.len(), page.lines().count() + 1);
             if size.0 >= 800 {
                 for (x, y, scale, text) in &p.texts[1..] {
-                    assert!(x + text.len() * 8 * scale <= left && y + 16 * scale <= size.1, "{size:?} {text} {x} {y}");
+                    assert!(x + text.len() * 6 * scale <= left && y + 9 * scale <= size.1, "{size:?} {text} {x} {y}");
                 }
             }
         }
