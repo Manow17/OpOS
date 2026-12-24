@@ -1881,8 +1881,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Twelve of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu) are
-done: 1, 2, 4, 5, 7 to 12, 14 and 16. Nothing draws on a real GPU yet.
+Seventeen of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
+are done: 1, 2, 4, 5, 7 to 17, 19 and 23. Nothing draws on a real GPU yet.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1924,12 +1924,37 @@ done: 1, 2, 4, 5, 7 to 12, 14 and 16. Nothing draws on a real GPU yet.
   100,000 instructions near a form are the same as Intel's own assembler
   makes and reads them (`cargo xtask xe-check`, where the host has Intel's
   driver); 1,464 of its answers are kept for the tests.
+- **The GPU renderer** (piece 13) draws the desktop through the graphics
+  layer: all 127 reference pictures on the software adapter in QEMU, and a
+  device lost in the middle of an animation leaves the CPU renderer drawing.
+  It is chosen where there is a real GPU, so not yet by itself. On the
+  software adapter in QEMU, on a busy PC, a full frame of 1280x800 takes about
+  25 ms and moving glass 170.
+- **Windows that present pictures** (piece 15): a program gives its window
+  whole pictures, the desktop shows each when it is ready and none changes
+  while it is read (some 2,200 hashed before and after, with either renderer);
+  a picture that is never ready, or a program that hangs or dies, leaves the
+  last one and a desktop that answers.
+- **Changing the screen's size** (piece 23): from the host, from Settings' new
+  Display page, from a program and at the start from the registry. Changed
+  fifty times with windows open, the picture equals one drawn from new.
+- **Xe-LP's compiler** (piece 17): the scenes' shaders at 8 and 16 lanes and
+  random ones give the interpreter's results in an executor of its tests. Of
+  4,481 dependency marks taken out one at a time the runs need 4,350, and its
+  checker refuses the code without any of those. Its joined checks wait for
+  the simulator (piece 24). Shaders with 64-bit floats are refused.
+- **The model of Xe-LP's engine** (piece 19), written from Intel's manuals
+  alone: tables, contexts, preemption, faults, resets, the display and the
+  commands with their rules; 9.6 million fuzzed inputs without a panic.
 
 Known gaps:
 
-- `opos_dllmem::ProcessHeap` refuses alignments above 16, and the rasterizer
-  needs 32: a DLL that draws with the software GPU needs a heap of its own
-  until that is changed (`gpuscenes.exe` has one).
+- `GetMonitorInfo`, `EnumDisplayMonitors` and `MonitorFrom*` do not exist;
+  CreateWindow does not maximize for WS_MAXIMIZE; CB_GETLBTEXT to another
+  process brings no text back. The firmware's framebuffer has only the size it
+  set.
+- Chains on child windows are refused; pictures in formats 24 and 10 are taken
+  but not shown.
 - How ties break (samples exactly on texel borders and the like) is not
   compared with WARP; the scenes keep off them.
 - Alpha to coverage does not dither as WARP does; there is no coarse depth

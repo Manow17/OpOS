@@ -2138,7 +2138,7 @@ device or display setting is changed, and no test opens a window on it.
     missed in each. Sizing, animations that wait for a program to start, and
     all figures with four processors are reported, not judged. An idle
     desktop still sleeps.
-13. **The GPU renderer.** `opos-render-gpu`: textures for layers, uploads of
+13. **The GPU renderer.** *Done.* `opos-render-gpu`: textures for layers, uploads of
     what changed, pipelines for pictures, shadows and blur, damage,
     chains read where they lie; in the compositor, presenting from memory
     and the way back to the CPU renderer.
@@ -2159,7 +2159,7 @@ device or display setting is changed, and no test opens a window on it.
     memory in pieces; every picture as before. *Joined* (2): presents
     whose point comes late or never; the owner killed after a present: the
     console comes back.
-15. **Windows that present pictures.** Chains in the kernel, their layers
+15. **Windows that present pictures.** *Done.* Chains in the kernel, their layers
     in the compositor (`chains.rs`), resizing, chains nobody looks at,
     chains whose program hangs or dies.
     *Side by side:* the kernel's chains; the compositor; the test programs.
@@ -2181,7 +2181,7 @@ device or display setting is changed, and no test opens a window on it.
     operand kind the manual allows) encodes as `iga64` does and decodes back,
     both ways, with every dependency mark;
     random bytes give an error or an instruction that encodes to them.
-17. **Xe-LP's compiler.** `opos-xe-compiler`: payloads, selection, regions,
+17. **Xe-LP's compiler.** *Done.* `opos-xe-compiler`: payloads, selection, regions,
     register allocation with spilling, flow, messages for textures, memory
     and targets, dependency marks and their checker, 8 and 16 lanes.
     *Side by side:* selection and arithmetic; payloads and messages;
@@ -2201,7 +2201,7 @@ device or display setting is changed, and no test opens a window on it.
     the manual; layouts against its formulas; the start of a batch as the
     manual asks for it. *Joined* (4, 10, 11, 16, 17, 19, 24): every scene's
     batch, replayed from its bytes alone, gives the software GPU's picture.
-19. **The model of the engine.** `opos-xe-model`: registers, both page
+19. **The model of the engine.** *Done.* `opos-xe-model`: registers, both page
     tables with their address caches, execution lists, rings, contexts
     interrupted at each new list, the commands decoded to named fields and
     checked against the manual's rules, display registers, hangs and faults;
@@ -2254,7 +2254,7 @@ device or display setting is changed, and no test opens a window on it.
     desktop; the probe's machine has three disks whose every byte is
     unchanged after it; the recording read from a screenshot equals the
     serial log's.
-23. **Changing the screen's size.** EDID; the size from the host's event,
+23. **Changing the screen's size.** *Done.* EDID; the size from the host's event,
     from Settings and at the start from the registry; WM_DISPLAYCHANGE and
     what windows, the dock, the wallpaper, the pointer and GDI do then;
     EnumDisplaySettings, ChangeDisplaySettings and EnumDisplayDevices;
