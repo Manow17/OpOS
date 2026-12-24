@@ -2591,4 +2591,4 @@ Everything else in the specification is not started. Planned phases are in
 | Idle CPU < 1 % | Guest CPUs 100 % idle with no timer ticks. QEMU itself uses ~0.5-1 % of a host core. |
 | Disk < 2 GB | 16 MiB ISO. |
 | Boot < 5 s | ~1.8 s from the ISO and ~1.4 s from an installed disk, in QEMU/TCG including firmware. Real hardware not measured. |
-| GUI at 60 fps (Phase 5's exit) | Reached under QEMU/TCG since Phase 8 piece 12, on a quiet host: all 21 frame-time tests at 60.0 fps with 8 processors and with 4 (above, "Phase 8"). On a busy host some still miss a tick or two. With one processor it is as in Phase 5: opening and closing windows and the launcher's pop at 16-60 fps. OpOS has not run on real hardware to show it there. |
+| GUI at 60 fps (Phase 5's exit) | Reached under QEMU/TCG since Phase 8 piece 12, on a quiet host: all 21 frame-time tests at 60.0 fps with 8 processors and with 4 (above, "Phase 8"). On a busy host some still miss a tick or two. Fewer than 4 processors were not measured since. OpOS has not run on real hardware to show it there. |
