@@ -115,7 +115,7 @@ impl Program for Compiled {
         self.payload(&mut regs, call, from, &inputs, &system, &root);
         let outputs = unsafe { core::slice::from_raw_parts_mut(call.outputs, 4 * s.outputs.len()) };
         let memory = self.program.kernel.scratch.next_multiple_of(1024) as usize;
-        let state = Mutex::new(State { own: vec![0; memory], vertex: vec![vec![0; 512]; 8], ended: 0, targets: 0 });
+        let state = Mutex::new(State { own: vec![0; memory], vertex: vec![vec![0; 512]; 8], ended: 0, targets: 0, counters: Vec::new() });
         let live = call.live << from;
         let call = &mut *call;
         (self.run)(&self.program.code, live, &mut regs, &mut |i, d, regs, lanes| {
@@ -261,6 +261,7 @@ struct State {
     vertex: Vec<Vec<u32>>,
     ended: u32, // the call's lanes whose colours came
     targets: u32,
+    counters: Vec<u64>, // addresses that states told
 }
 
 struct Message<'a> {
@@ -467,23 +468,6 @@ impl Message<'_> {
                     let two = if self.bits(11, 8) == 0xe { 2 } else { 1 };
                     self.length([if long { 2 } else { each }, two * each, each]);
                 }
-                0xb => {
-                    self.length([1, 0, 1]);
-                    assert!(table == 252 && self.regs[self.first()] == [0; 32]);
-                    let counter = self.view(self.named()).counter;
-                    for n in self.active() {
-                        let mut x = 0;
-                        if counter != 0 {
-                            let p = counter as *mut u32;
-                            let old = p.read_unaligned();
-                            let up = self.bits(11, 8) == 5;
-                            let new = if up { old.wrapping_add(1) } else { old.wrapping_sub(1) };
-                            p.write_unaligned(new);
-                            x = if up { old } else { new };
-                        }
-                        self.answer_one(0, n, x);
-                    }
-                }
                 5 | 6 | 0xd => self.texels(kind),
                 _ => panic!("message {kind:#x}"),
             }
@@ -499,10 +483,16 @@ impl Message<'_> {
             let word = |half: usize| u64::from(word(self.regs, r + n / 4, n % 4 * 2 + half));
             let at = word(0) | word(1) << 32;
             if at >> 32 == HEAPS >> 32 {
-                assert!(!write && k == 0);
+                assert!(!write);
                 let at = at as u32;
                 // SAFETY: the caller's, as for the views themselves.
-                return Err(unsafe { state(&self.view((at / 64).checked_sub(VIEWS_AT).expect("a view of the heap")), at % 64 / 4) });
+                let view = unsafe { self.view((at / 64).checked_sub(VIEWS_AT).expect("a view of the heap")) };
+                self.state.counters.push(view.counter);
+                return Err(state(&view, at % 64 / 4 + k as u32));
+            }
+            if self.state.counters.contains(&at) {
+                assert!(at != 0 && k == 0 && self.descriptor >> 14 & 31 == 0x12);
+                return Ok(Some(at as *mut u32));
             }
             let near = |&(word, bytes): &(usize, u64)| {
                 let from = at.checked_sub(told_address(word))? + 4 * k as u64;
@@ -724,7 +714,9 @@ fn state(v: &SoftView, word: u32) -> u32 {
     match word {
         0 => [7, 4, 0, 1, 2, 3][usize::from(v.dimension)] << 29 | 0x155_5555,
         4 => u32::from(v.samples.max(1)).trailing_zeros() << 3 | 0xffff_ffc7,
-        STATE_ELEMENT => ELEMENT,
+        STATE_COUNTER => v.counter as u32 & !0xfff,
+        11 => (v.counter >> 32) as u32,
+        STATE_ELEMENT => ELEMENT << 6 | (v.counter as u32 & 0xfff) << 16,
         _ => panic!("word {word} of a state"),
     }
 }

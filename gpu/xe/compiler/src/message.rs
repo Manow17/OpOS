@@ -210,12 +210,17 @@ impl Select<'_> {
         if let Some([a, _]) = self.known(Known::State(n, slot.at)) {
             return a;
         }
+        self.states(n, 1, slot)[0]
+    }
+
+    /// `count` words of it from `n` on.
+    pub fn states(&mut self, n: u32, count: u8, slot: Slot) -> Vec<Arg> {
         let low = self.op(Opcode::Shl, U, &[slot.at, Arg::ud(6)]);
         let low = if n == 0 { low } else { self.op(Opcode::Add, U, &[low, Arg::ud(4 * n)]) };
-        let (to, words) = self.room(1);
-        self.long(0x11, low, Arg::ud((HEAPS >> 32) as u32), &[], 1, Some(to), None);
-        self.known.push((Known::State(n, slot.at), [words[0], Arg::ud(0)]));
-        words[0]
+        let (to, words) = self.room(count);
+        self.long(0x11, low, Arg::ud((HEAPS >> 32) as u32), &[], count, Some(to), None);
+        self.known.extend((n..).zip(&words).map(|(n, &w)| (Known::State(n, slot.at), [w, Arg::ud(0)])));
+        words
     }
 
     /// The kind of surface a view has: `surface`'s numbers.

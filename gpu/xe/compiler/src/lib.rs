@@ -75,8 +75,13 @@ pub const HEAPS: u64 = 0x100_0000_0000;
 /// there on that of samplers.
 pub const ROOT_VIEWS: u32 = ROOT_WORDS as u32;
 pub const ROOT_SAMPLERS: u32 = ROOT_VIEWS + 1;
-/// The word of a buffer view's state in which the back end leaves the bytes of
-/// an element, or 1; the hardware does not look at it there.
+/// Two words of a buffer view's state in which the back end leaves the address
+/// of its counter's page, 0 without a counter: the message for counters reaches
+/// the first word of a page alone. The hardware looks at neither these nor the
+/// next without an auxiliary surface.
+pub const STATE_COUNTER: u32 = 10;
+/// The word with the bytes of an element, or 1, in bits 17:6 and the counter's
+/// place in its page, in words, in bits 27:18.
 pub const STATE_ELEMENT: u32 = 12;
 
 /// Empty instructions after a program: the hardware reads ahead.

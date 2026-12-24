@@ -4,6 +4,7 @@
 //! group shares would wrap around instead, and a lane's own lies beside the next
 //! lane's, so these two are checked here.
 
+use crate::STATE_COUNTER;
 use crate::code::{Arg, Step, flag, test};
 use crate::message::{BINDLESS, DATA1, SHARED, STATELESS};
 use crate::select::{Known, Select};
@@ -117,17 +118,20 @@ impl Select<'_> {
     /// One up gives the old number, one down the new.
     pub fn counter(&mut self, view: &Bound, add: bool) -> Vec<Arg> {
         let (to, words) = self.room(1);
-        let alive = self.alive();
         self.empty(&words);
         let slot = self.view(view);
-        self.for_each_slot(&[slot], &words, &mut |c, view, some| {
-            let some = c.also(some, alive);
-            let header = Arg::each(c.code.group(1), 0, U);
-            c.put(Step::new(Opcode::Mov, 8).all().to(header).from(&[Arg::ud(0)]));
-            let extended = c.bindless(view[0], DATA1, 0);
-            let descriptor = 0xb << 14 | 1 << 13 | 1 << 12 | if add { 5 } else { 0xf } << 8 | 1 << 19 | BINDLESS;
-            c.eights(|c, first| c.put(Step::send(DATA1, 8, descriptor, extended, [1, 0], 1).first(first).to(to.from_lane(first)).from(&[header]).within(some).lasting()));
-        });
+        let state = self.states(STATE_COUNTER, 3, slot);
+        let any = self.op(Opcode::Or, U, &state[..2]);
+        self.put(Step::new(Opcode::Cmp, self.lanes).to(Arg::null(U)).from(&[any, Arg::ud(0)]).test(test::UNEQUAL, flag::SOME));
+        let word = self.op(Opcode::Shr, U, &[state[2], Arg::ud(18)]);
+        let byte = self.op(Opcode::Shl, U, &[word, Arg::ud(2)]);
+        let low = self.op(Opcode::Or, U, &[state[0], byte]);
+        let some = self.also(Some(flag::SOME), self.alive());
+        let by = Arg::ud(if add { 1 } else { u32::MAX });
+        self.eights(|c, first| c.long_eight(0x12, number(AtomicOp::Add), first, 8, low, state[1], &[by], 1, Some(to), some));
+        if let Some(f) = some.filter(|_| !add) {
+            self.into_when(f, false, words[0], Opcode::Add, &[words[0], by]);
+        }
         words
     }
 

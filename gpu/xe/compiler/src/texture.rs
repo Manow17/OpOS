@@ -338,6 +338,8 @@ impl Select<'_> {
         let (height, depth) = (self.choose(one, words[1]), self.choose(lines, words[2]));
         // Of a buffer it is bytes, and only them.
         let bytes = self.state(STATE_ELEMENT, slot);
+        let bytes = self.op(Opcode::Shr, U, &[bytes, Arg::ud(6)]);
+        let bytes = self.op(Opcode::And, U, &[bytes, Arg::ud(0xfff)]);
         let count = self.binary_int(Bin::DivU, words[0], bytes);
         self.compare(test::EQUAL, U, kind, Arg::ud(surface::BUFFER));
         let count = self.choose(count, words[0]);
