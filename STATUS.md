@@ -1887,11 +1887,10 @@ Left, each rare or with a reason:
 Twenty-six of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
 are done, the review of the phase (below) among them. **Nothing of it has run
 on the chip**: piece 27, the first start on the PC, waits until OpOS is
-finished, as its owner decided. The full `cargo xtask test` last passed in one
-go on 2026-12-24 before the review, in 24 minutes. After it every step but the
-sound's passed, not all in the same run (see the review's list): 195 kernel
-tests, 68 of the GPU's (twice: the second time also over the model of an Xe-LP
-chip), and 1,150 builds of Windows programs.
+finished, as its owner decided. The full `cargo xtask test` passed in one go on
+2026-12-24, after the review, in 23 minutes on a quiet PC: 195 kernel tests, 68
+of the GPU's (twice: the second time also over the model of an Xe-LP chip), 37
+sound scenarios, and 1,102 builds of Windows programs that match Windows.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -2005,8 +2004,7 @@ Known gaps:
   lost when a flush failed), its own was never observed; a console later than
   1.5 s now says so in the log.
 - Seen once each, cause not proven: an NVMe command that timed out while nine
-  test steps ran at once; two pictures of the sound panel taken before the
-  shell had painted; an assertion of QEMU 11.1 (`cputlb.c:2567`).
+  test steps ran at once; an assertion of QEMU 11.1 (`cputlb.c:2567`).
 
 ### Review of Phase 8
 
@@ -2077,24 +2075,16 @@ handed on, 1.6 us for a wake-up on the same CPU.
 
 Left, each with its reason:
 
-- **Figures in real time after the review**: the PC was in use whenever
-  frames were measured, by 14 to 44%. All but the windows' openings ran at 60 frames a
-  second even so (with 8 processors `theme/open` and `programs/open` missed one
-  tick in the middle run, with 4 up to two). `cargo xtask frames` judges on a
-  quiet PC only; it passed on one before the review.
-- **No full run passed in one go after the review**: some tests take a busy PC
-  for a fault, and three runs failed, each time elsewhere: a picture that took
-  over five seconds; the Calculator photographed before its keys had come;
-  letters lost on the serial line; a burst of packets that came too slowly;
-  28 lines of a program where 30 are asked for. In the third all steps beside
-  each other passed but `gpu`, which passed when run again; `shell` passed;
-  in `windows` one build of 1,150 failed (`mmjoypad`, which waits 200 ms for a
-  message) and passed three times of three alone.
-- **Three of the 37 sound scenarios failed each time that day**, also alone:
-  `long/hogs`, `long/four` and `record/ich9-44100`; the host was late with
-  thousands of interrupts. The first and the last fail the same way with
-  the kernel from before the phase, so it is the PC and not the phase;
-  `long/four` was not tried there. To be run again on a quiet PC.
+- **One tick when a window opens**: on a quiet PC every animation of `cargo
+  xtask frames` runs at 60 frames a second, but for `theme/open` with 8
+  processors, which missed one of its ticks in three runs of five (the test
+  allows one); with 4 processors it missed none.
+- **A busy PC looks like a fault to some tests.** With other programs at work
+  the review's three full runs failed, each elsewhere, and so did three of the
+  37 sound scenarios (`long/hogs`, `long/four`, `record/ich9-44100`). On a quiet
+  PC all of it passes. Two tests looked too early on any PC and now wait: for
+  the memory of a program whose window is still closing, and for the shell to
+  paint the sound panel.
 - **To ask the chip**, as the manual contradicts itself or says nothing: the
   table in ARCHITECTURE.md, "Intel Xe-LP". With it the depth bias of D16: the
   manual's unit is 1/65535, WARP's and the software GPU's 1/65536. They part
