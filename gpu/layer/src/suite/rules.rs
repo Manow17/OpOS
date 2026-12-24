@@ -561,6 +561,10 @@ pub fn barriers(make: Make) {
     assert_eq!(run(&[copy(0, 512), copy(0, 1024), fill(512, 256)]), None);
     // A barrier must say what happened.
     assert_eq!(run(&[fill(0, 256), on(0, 256, Storage, CopyFrom)]), Some(WRONG));
+    // What the list did not name, a shader may have written through a heap.
+    assert_eq!(run(&[fill(0, 256), on(0, 512, Storage, CopyFrom)]), None);
+    assert_eq!(run(&[fill(0, 256), on(0, 512, Storage, CopyFrom), copy(0, 512)]), Some(UNSEEN));
+    assert_eq!(run(&[fill(0, 256), on(0, 512, Storage, Sampled), copy(256, 512)]), Some(UNSEEN));
     // A read that did not happen is no mistake: Direct3D 12's states are
     // several at once. It carries nothing, though.
     assert_eq!(run(&[fill(0, 256), on(0, 256, Vertex, CopyFrom)]), None);
@@ -591,6 +595,8 @@ pub fn barriers(make: Make) {
     assert_eq!(run(&[mip(0, 1), clear(0)]), Some(EARLY));
     assert_eq!(run(&[mip(0, 1), clear(2)]), None);
     assert_eq!(run(&[clear(0), whole(CopyTo, Sampled)]), Some(WRONG));
+    assert_eq!(run(&[mip(0, 1), whole(CopyTo, Sampled), whole(Storage, Sampled)]), None);
+    assert_eq!(run(&[mip(0, 1), whole(Storage, Sampled), mip(3, 4)]), Some(UNSEEN));
 
     // What draws read and write.
     let drawn = |before: &[Command], after: &[Command]| {
@@ -606,6 +612,13 @@ pub fn barriers(make: Make) {
     assert_eq!(drawn(&[fill(0, 512), on(0, 512, CopyTo, Vertex)], &[fill(0, 4)]), Some(EARLY));
     assert_eq!(drawn(&[fill(1024, 4)], &[]), Some(UNSEEN)); // the address in the root
     assert_eq!(drawn(&[fill(1024, 4), on(1024, 4, CopyTo, Constant)], &[]), None);
+    let reads_and = |after: &[Command]| drawn(&[], after);
+    assert_eq!(reads_and(&[fill(1024, 4)]), Some(EARLY));
+    assert_eq!(reads_and(&[fill(1028, 4)]), None);
+    for as_it_was in [Constant, Sampled, Storage] {
+        assert_eq!(reads_and(&[on(1024, 4, as_it_was, CopyTo), fill(1024, 4)]), None);
+    }
+    assert_eq!(reads_and(&[on(1024, 4, Vertex, CopyTo), fill(1024, 4)]), Some(EARLY));
     assert_eq!(drawn(&[fill(512, 4)], &[]), None); // indices, not used
     assert_eq!(drawn(&[fill(512, 4)], &[DRAW_INDEXED]), Some(UNSEEN));
     assert_eq!(drawn(&[], &[mip(0, 1)]), Some(UNSEEN));
@@ -645,6 +658,12 @@ pub fn depth(make: Make) {
     // The use that wrote still sees it, but may not write again.
     assert_eq!(run(&[&clear, &on(DepthWrite, Sampled), &tests, &DRAW]), None);
     assert_eq!(run(&[&clear, &on(DepthWrite, Sampled), &writes, &DRAW]), Some(EARLY));
+    // Other uses are as after any read.
+    let over = Command::CopyTexture { from: part(&fine(r.device.texture(&r.depth.desc)), 0, 0), area: area(0, 0, 64, 64), to: part(&r.depth, 0, 0), at: [0; 3] };
+    assert_eq!(run(&[&tests, &DRAW, &over]), Some(EARLY));
+    for as_it_was in [DepthRead, DepthWrite] {
+        assert_eq!(run(&[&tests, &DRAW, &on(as_it_was, Use::CopyTo), &over]), None);
+    }
     // Depth larger than the colour, whose size counts.
     let small = Attachment { part: part(&r.color, 1, 0), ..attachment(&r.color, 0, 0) };
     let targets = Command::Targets { color: vec![Some(small)], depth: Some(attachment(&r.depth, 0, 0)) };
