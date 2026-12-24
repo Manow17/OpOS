@@ -7845,8 +7845,8 @@ pub trait Engine: Send + Sync {
 pub trait Space: Send + Sync {
     fn bind(&self, address: u64, frames: &[u64], flags: u32) -> Result<(), NtStatus>;
     /// Returns once no engine can reach the pages any more, its address
-    /// caches included.
-    fn unbind(&self, address: u64, pages: u64);
+    /// caches included. With an error one still may: they are not freed.
+    fn unbind(&self, address: u64, pages: u64) -> Result<(), NtStatus>;
 }
 pub trait Queue: Send + Sync {
     /// Jobs it takes now.
@@ -8548,7 +8548,14 @@ pub enum Opcode { Illegal, Sync, Mov, Sel, Movi, Not, And, Or, Xor, Shr, Shl, As
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Desc { Imm(u32), Address(u8) } // Address: in a0.n; the descriptor itself only in a0.0
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Message { pub unit: u8, pub descriptor: Desc, pub extended: Desc, pub end: bool, pub length: [u8; 2] } // registers of src0 and src1
+pub struct Message {
+    pub unit: u8,
+    pub descriptor: Desc,
+    pub extended: Desc,
+    pub end: bool,
+    pub alone: bool, // the two threads of a pair send it one after the other
+    pub length: [u8; 2], // registers of src0 and src1
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Instr {
     pub op: Opcode,
