@@ -359,7 +359,12 @@ impl Units {
                 u.again = None;
                 continue;
             }
-            if u.dead || u.stopped.is_some() || self.chip.read(u.engine.base + LIST_STATUS) & (LIST_ACTIVE | LIST_LEFT) != 0 {
+            if u.dead || u.stopped.is_some() {
+                // Only a reset helps, and the kernel sees to that.
+                u.again = None;
+                continue;
+            }
+            if self.chip.read(u.engine.base + LIST_STATUS) & (LIST_ACTIVE | LIST_LEFT) != 0 {
                 continue;
             }
             // Idle, yet something is left: it waits for memory, or was given
