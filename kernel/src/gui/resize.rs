@@ -120,7 +120,8 @@ pub fn set(mode: ScreenMode, lender: Option<&Arc<Process>>) -> Result<(), NtStat
         loans.now = None;
         return Ok(());
     };
-    let before = loans.now.map_or(before, |l| l.before);
+    // A loan of a size that is no longer there has nothing to bring back.
+    let before = loans.now.filter(|l| same_size(l.set, before)).map_or(before, |l| l.before);
     loans.now = Some(Loan { pid: p.pid, set: mode, before });
     if !loans.watched.contains(&p.pid) {
         loans.watched.push(p.pid);
