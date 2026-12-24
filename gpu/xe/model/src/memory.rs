@@ -44,14 +44,24 @@ pub struct Fault {
 
 /// One engine's cache of addresses, by space and page.
 #[derive(Default)]
-pub struct Cache(BTreeMap<(Space, u64), (Page, bool)>);
+pub struct Cache {
+    pages: BTreeMap<(Space, u64), (Page, bool)>,
+    /// Goes up with each entry that comes or goes.
+    changes: u64,
+}
 
 impl Cache {
     pub fn flush(&mut self) {
-        self.0.clear();
+        self.pages.clear();
+        self.changes += 1;
     }
     pub fn flush_global(&mut self) {
-        self.0.retain(|key, _| key.0 != Space::Global);
+        self.pages.retain(|key, _| key.0 != Space::Global);
+        self.changes += 1;
+    }
+    /// The same number twice: all that was used in between was there.
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 }
 
@@ -146,7 +156,7 @@ impl Memory {
     /// Where `address` lies; `None` for a page of zeros.
     fn find(&self, cache: &mut Cache, log: &mut Log, space: Space, address: u64, write: bool) -> Result<Option<u64>, Fault> {
         let key = (space, address >> 12);
-        let page = match cache.0.get_mut(&key) {
+        let page = match cache.pages.get_mut(&key) {
             Some((page, noted)) => {
                 if !*noted && self.walk(space, address) != Some(*page) {
                     *noted = true;
@@ -162,10 +172,11 @@ impl Memory {
             }
             None => {
                 let page = self.walk(space, address).ok_or(Fault { space, address, write })?;
-                if cache.0.len() >= ROOM {
+                if cache.pages.len() >= ROOM {
                     cache.flush();
                 }
-                cache.0.insert(key, (page, false));
+                cache.pages.insert(key, (page, false));
+                cache.changes += 1;
                 page
             }
         };

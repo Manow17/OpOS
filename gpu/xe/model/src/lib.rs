@@ -11,6 +11,7 @@
 //! * `regs`, `irq`: registers, the wells that wake them, interrupts.
 //! * `engine`, `run`: execution lists, contexts, and running commands.
 //! * `display`: planes, the cursor, vertical blanks, and the AUX channel.
+//! * `rounds`: loops that change nothing, passed over.
 //! * `record`: the registers of a real chip as a start.
 //!
 //! No shader runs here and nothing is drawn: [`Model::step`] hands out the
@@ -29,6 +30,7 @@ mod lock;
 mod memory;
 mod record;
 mod regs;
+mod rounds;
 mod run;
 
 use alloc::sync::Arc;
@@ -134,6 +136,11 @@ impl Model {
     }
 
     /// Lets the engines work for `time`; the batches run are given to `seen`, decoded.
+    ///
+    /// A batch comes whole when it ends. One whose packets take more than
+    /// 8 MB comes in parts, in order, each before the command after it is
+    /// run; what is left of it comes at its end. The rounds of a loop that
+    /// changes nothing are passed over, and their packets are not given.
     pub fn step(&self, time: u64, seen: &mut dyn FnMut(&[Packet])) {
         let mut left = [time.max(1).saturating_mul(PACE); 3];
         for (i, budget) in left.iter_mut().enumerate() {

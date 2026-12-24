@@ -79,8 +79,11 @@ fn structure(name: &str, words: &[u32]) -> Result<Packet, Breach> {
 fn every_example_is_read_as_the_manual_says() {
     let mut wrong = Vec::new();
     let mut examples = examples();
-    // Not read by this decoder: the streams' outputs spelled out (a part of
-    // 3DSTATE_SO_DECL_LIST), surfaces of video, and colours of 8 bits.
+    // Four are not read by this decoder. SO_DECL_ENTRY: a part of
+    // 3DSTATE_SO_DECL_LIST, which is read whole. Two surfaces of video: their
+    // planes lie over fields that the decoder names as other surfaces do. A
+    // border colour of 8 bits: only the sampler's surface tells it from one
+    // of 32 bits.
     let video = |e: &Example| e.fields.contains_key("X Offset for U or UV Plane") || e.fields.contains_key("Y Offset for U or UV Plane");
     examples.retain(|e| e.name != "SO_DECL_ENTRY" && !video(e) && !e.fields.contains_key("Border Color Red As U8"));
     assert!(examples.len() > 280, "the file has {} examples", examples.len());

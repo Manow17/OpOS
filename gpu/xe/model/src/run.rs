@@ -5,7 +5,7 @@
 use crate::decode;
 use crate::engine::{reg::*, Away, Engine, Level, PRIVILEGE};
 use crate::memory::{Fault, Space};
-use crate::{irq, Breach, Bus, Packet};
+use crate::{irq, rounds, Breach, Bus, Packet};
 use alloc::vec::Vec;
 
 /// What a command leaves to do.
@@ -64,8 +64,14 @@ fn compare(operation: u64, a: u32, b: u32) -> bool {
 
 impl Engine {
     /// Runs up to `budget` commands. Comes back early with the packets of a
-    /// batch that ended, before anything after it is run.
+    /// batch that ended, or of a part of it that is all the model keeps,
+    /// before anything after them is run.
     pub fn run(&mut self, bus: &mut Bus, budget: &mut u64) -> Option<Vec<Packet>> {
+        // Others may have written since the last time.
+        self.rounds.forget();
+        if let Some(running) = &self.running {
+            self.rounds.pass(running, self.regs.get(HEAD), self.cache.changes(), budget);
+        }
         while *budget > 0 && !self.stopped {
             if self.running.is_none() && !self.begin(bus) {
                 return None;
@@ -85,9 +91,14 @@ impl Engine {
             if bus.hang && packet.name == "MI_BATCH_BUFFER_START" {
                 return None;
             }
-            let ended = self.one(bus, packet);
-            if ended.is_some() {
-                return ended;
+            // The two commands an engine can stay at, or come back by.
+            let again = matches!(packet.name, "MI_BATCH_BUFFER_START" | "MI_SEMAPHORE_WAIT");
+            let given = self.one(bus, packet);
+            if given.is_some() {
+                return given;
+            }
+            if let Some(running) = self.running.as_ref().filter(|_| again) {
+                self.rounds.pass(running, self.regs.get(HEAD), self.cache.changes(), budget);
             }
         }
         None
@@ -136,13 +147,17 @@ impl Engine {
         Ok(packet)
     }
 
-    /// Runs one command and moves on.
+    /// Runs one command and moves on. Gives the packets that are due.
     fn one(&mut self, bus: &mut Bus, packet: Packet) -> Option<Vec<Packet>> {
         let length = packet.words.len() as u32 * 4;
         let (name, first) = (packet.name, packet.words[0]);
         let skip = self.running.as_ref().is_some_and(|r| r.skip) && name != "MI_SET_PREDICATE";
         let inside = self.batch().is_some();
+        let quiet = rounds::quiet(&packet);
         let then = if skip { Ok(Then::Next) } else { self.execute(bus, &packet) };
+        if !quiet || then.is_err() {
+            self.rounds.forget();
+        }
         let then = match then {
             Ok(then) => then,
             Err(stop) => {
@@ -169,8 +184,9 @@ impl Engine {
         if inside || !running.batches.is_empty() {
             running.seen.push(packet);
         }
+        let given = (matches!(then, Then::Ended) || running.seen.full()).then(|| running.seen.take());
         if matches!(then, Then::Ended) {
-            return Some(core::mem::take(&mut running.seen));
+            return given;
         }
         // Draws and dispatches are left between two of them only, and at
         // once if their registers allow it (9, "Preemption").
@@ -184,7 +200,7 @@ impl Engine {
         if gives_way {
             self.give_way(bus);
         }
-        None
+        given
     }
 
     fn advance(&mut self, bytes: u32) {
