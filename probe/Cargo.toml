@@ -1,0 +1,10 @@
+[package]
+name = "opos-probe"
+description = "The probe stick's text: its pages, the code a phone photographs, and the registers it reads"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false

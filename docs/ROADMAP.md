@@ -2239,7 +2239,7 @@ device or display setting is changed, and no test opens a window on it.
     cursor's, the interrupt's, AUX's and GMBUS's); every way out leaves the
     plane as the firmware did. *Joined* (14, 19, 20): piece 14's kernel
     tests with `opos.xe=model`.
-22. **Starting from a USB stick, and the probe.** OpOS has only started from a
+22. **Starting from a USB stick, and the probe.** *Done.* OpOS has only started from a
     CD and from disks in QEMU. The ISO as a stick (`usb-storage` with
     `bootindex`); `opos.probe`: a start that mounts nothing, writes to no
     disk, reads the PCI list, the chip's identification and display

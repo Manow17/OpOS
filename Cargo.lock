@@ -426,6 +426,7 @@ dependencies = [
  "opos-hid",
  "opos-hive",
  "opos-net",
+ "opos-probe",
  "opos-rtl",
  "opos-storage",
  "opos-winabi",
@@ -567,6 +568,10 @@ dependencies = [
  "opos-pkg",
  "opos-winapp",
 ]
+
+[[package]]
+name = "opos-probe"
+version = "0.1.0"
 
 [[package]]
 name = "opos-psapi"
@@ -1051,7 +1056,11 @@ dependencies = [
  "opos-audio",
  "opos-crypto",
  "opos-gfx",
+ "opos-image",
  "opos-pkg",
+ "opos-probe",
  "opos-storage",
  "opos-xbox",
+ "opos-xe",
+ "opos-xe-model",
 ]

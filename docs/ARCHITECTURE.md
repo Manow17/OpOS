@@ -7410,6 +7410,16 @@ says nothing; each is one constant or function:
 | How finely compute jobs are interrupted (20E4h[2:1]) | never written | `regs.rs` |
 | A new context's own part | zeros, which are MI_NOOPs | `context.rs` |
 
+As built, the probe (piece 22, `probe/`, `opos-probe`), shared by the kernel
+and xtask: text in pages with a checksum, the QR code (ISO/IEC 18004, level
+M), a page's layout, and the fixed list of registers with the manual's pages.
+The loader hands over `\OPOS\CMDLINE.TXT` of the stick (BootInfo version 4);
+its words follow those of fw_cfg, whose values win, and an installation does
+not copy it. The probe writes two registers of the chip, the wake requests
+A188h and A278h, and gives them back; a chip that is not on the list is not
+touched. No USB disk is attached in it. The south display's registers (panel
+power, hot plug) are in no public volume and are not read.
+
 ### The compositor's renderers
 
 `desktop/compositor/src/render.rs` is the seam that Phase 5's plan named and

@@ -1881,8 +1881,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Nineteen of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
-are done: 1, 2, 4, 5, 7 to 19, 23 and 24. Nothing draws on a real GPU yet.
+Twenty of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu) are
+done: 1, 2, 4, 5, 7 to 19 and 22 to 24. Nothing draws on a real GPU yet.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1935,6 +1935,12 @@ are done: 1, 2, 4, 5, 7 to 19, 23 and 24. Nothing draws on a real GPU yet.
   while it is read (some 2,200 hashed before and after, with either renderer);
   a picture that is never ready, or a program that hangs or dies, leaves the
   last one and a desktop that answers.
+- **Starting from a USB stick** (piece 22): the ISO starts as a stick, installs
+  from it, and the desktop runs from both, in QEMU. The probe stick (`cargo
+  xtask probe stick`) mounts nothing and writes to no disk: it shows the PCI
+  list and 408 registers of Xe-LP, a page a key, each with a QR code, and
+  `cargo xtask probe FILE...` makes a recording of the pictures. No real PC,
+  chip, camera or phone has been tried.
 - **Changing the screen's size** (piece 23): from the host, from Settings' new
   Display page, from a program and at the start from the registry. Changed
   fifty times with windows open, the picture equals one drawn from new.
@@ -1952,8 +1958,8 @@ are done: 1, 2, 4, 5, 7 to 19, 23 and 24. Nothing draws on a real GPU yet.
   the software GPU does; the 74th needs 64-bit floats and is refused.
 - **Xe-LP's kernel driver** (piece 20): with a documented chip (Rocket Lake's
   UHD 730, 750, P750 and their kind) it adds an adapter; a relative (UHD 770)
-  needs `opos.gpu=try`. Not finished: it passes its own tests, but does not
-  start on the model yet. It has never run on a chip. What only the chip can
+  needs `opos.gpu=try`. Not finished: it passes its own tests, its checks on
+  the model are still open. It has never run on a chip. What only the chip can
   settle is a table in ARCHITECTURE.md, "Intel Xe-LP".
 
 Known gaps:

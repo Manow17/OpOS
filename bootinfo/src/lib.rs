@@ -16,7 +16,7 @@
 /// `b"OpOSBoot"` as a little-endian u64.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"OpOSBoot");
 /// Bumped whenever the layout of [`BootInfo`] changes.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Virtual address at which physical address 0 is mapped.
 pub const HHDM_OFFSET: u64 = 0xFFFF_8000_0000_0000;
 
@@ -173,4 +173,8 @@ pub struct BootInfo {
     /// GPT unique GUID of the partition the loader was started from, or
     /// all zeros (e.g. a CD).
     pub boot_partition_guid: [u8; 16],
+    /// `\OPOS\CMDLINE.TXT`, words for the kernel's command line, or 0 if
+    /// absent. In boot-reclaimable memory.
+    pub cmdline_phys: u64,
+    pub cmdline_size: u64,
 }
