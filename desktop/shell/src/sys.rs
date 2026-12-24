@@ -17,7 +17,8 @@ unsafe extern "system" {
     fn HeapAlloc(heap: usize, flags: u32, size: usize) -> *mut u8;
     fn HeapFree(heap: usize, flags: u32, p: *mut u8) -> i32;
     fn CreateProcessW(app: *const u16, cmd: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, env: usize, dir: *const u16, si: *mut u8, pi: *mut usize) -> i32;
-    fn CloseHandle(h: usize) -> i32;
+    pub fn CreateThread(sa: usize, stack: usize, start: unsafe extern "system" fn(usize) -> u32, param: usize, flags: u32, tid: usize) -> usize;
+    pub fn CloseHandle(h: usize) -> i32;
     pub fn GetModuleHandleW(name: usize) -> usize;
     fn QueryPerformanceCounter(counter: *mut i64) -> i32;
     fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
@@ -101,6 +102,8 @@ unsafe extern "system" {
     pub fn SetForegroundWindow(h: usize) -> i32;
     pub fn GetSystemMetrics(i: i32) -> i32;
     pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut u8, win_ini: u32) -> i32;
+    fn EnumDisplaySettingsW(device: usize, mode: u32, out: *mut [u16; 110]) -> i32;
+    fn ChangeDisplaySettingsW(mode: *const [u16; 110], flags: u32) -> i32;
     pub fn RegisterHotKey(h: usize, id: i32, mods: u32, vk: u32) -> i32;
     pub fn RegisterShellHookWindow(h: usize) -> i32;
     pub fn DeregisterShellHookWindow(h: usize) -> i32;
@@ -143,6 +146,24 @@ unsafe extern "system" {
 #[link(name = "win32u", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NtUserShell(op: usize, hwnd: usize, a: usize, b: usize, out: usize) -> i32;
+}
+
+/// Sets the screen's mode that was chosen for good (in Settings, or by a
+/// program with CDS_UPDATEREGISTRY), if it is not the one in use. Whether
+/// that worked; None: there was nothing to do.
+pub fn restore_mode() -> Option<bool> {
+    const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+    const ENUM_REGISTRY_SETTINGS: u32 = u32::MAX - 1;
+    // DEVMODEW, in halves of its numbers: the width and the height.
+    const SIZE: core::ops::Range<usize> = 86..90;
+    let (mut now, mut kept) = ([0u16; 110], [0u16; 110]);
+    // SAFETY: structures of DEVMODEW's size.
+    unsafe {
+        if EnumDisplaySettingsW(0, ENUM_CURRENT_SETTINGS, &mut now) == 0 || EnumDisplaySettingsW(0, ENUM_REGISTRY_SETTINGS, &mut kept) == 0 || now[SIZE] == kept[SIZE] {
+            return None;
+        }
+        Some(ChangeDisplaySettingsW(&kept, 0) == 0)
+    }
 }
 
 const STD_OUTPUT: u32 = -11i32 as u32;

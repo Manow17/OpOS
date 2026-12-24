@@ -890,25 +890,37 @@ pub fn clip(m: &Wm) -> (wm::Rect, bool) {
     m.input.clip.map_or((whole_screen(), false), |c| (c.rect, true))
 }
 
+/// The part of `r` on the screen; None if that keeps the cursor from
+/// nothing, or `r` lies outside the screen or is turned inside out.
+fn cut(r: wm::Rect) -> Option<wm::Rect> {
+    let s = whole_screen();
+    let cut = [r[0].max(s[0]), r[1].max(s[1]), r[2].min(s[2]), r[3].min(s[3])];
+    let ordered = |r: &wm::Rect| r[0] <= r[2] && r[1] <= r[3];
+    let some = |r: &wm::Rect| r[0] < r[2] && r[1] < r[3];
+    let on_screen = ordered(&r) && ordered(&cut) && (some(&cut) || !some(&r));
+    (on_screen && cut != s).then_some(cut)
+}
+
 /// ClipCursor: keeps the cursor in the part of `r` that is on the screen
 /// and puts it there. None, a rectangle outside the screen and one turned
 /// inside out let it go anywhere. A mouse move follows even if the cursor
 /// stays where it is, as on Windows (win/tests/c/clipcur.c).
 pub fn set_clip(m: &mut Wm, r: Option<wm::Rect>) {
     let was = m.input.clip.is_some();
-    let s = whole_screen();
     let front = m.fg_thread;
-    m.input.clip = r.and_then(|r| {
-        let cut = [r[0].max(s[0]), r[1].max(s[1]), r[2].min(s[2]), r[3].min(s[3])];
-        let ordered = |r: &wm::Rect| r[0] <= r[2] && r[1] <= r[3];
-        let some = |r: &wm::Rect| r[0] < r[2] && r[1] < r[3];
-        let on_screen = ordered(&r) && ordered(&cut) && (some(&cut) || !some(&r));
-        (on_screen && cut != s).then_some(Clip { rect: cut, front })
-    });
+    m.input.clip = r.and_then(cut).map(|rect| Clip { rect, front });
     if r.is_some() || was {
         let (x, y) = (m.input.x, m.input.y);
         set_position(m, x, y);
     }
+}
+
+/// The screen has another size: ClipCursor's rectangle is cut to it, and
+/// the cursor stays on it.
+pub fn screen_changed(m: &mut Wm) {
+    m.input.clip = m.input.clip.and_then(|c| Some(Clip { rect: cut(c.rect)?, ..c }));
+    let (x, y) = (m.input.x, m.input.y);
+    set_position(m, x, y);
 }
 
 /// Thread `tid` comes to the front (0: none is). ClipCursor's rectangle

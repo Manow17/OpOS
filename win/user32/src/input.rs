@@ -636,7 +636,9 @@ const SPI_GETMINIMIZEDMETRICS: u32 = 0x002B;
 const SPI_GETKEYBOARDDELAY: u32 = 0x0016;
 const SPI_GETDRAGFULLWINDOWS: u32 = 0x0026;
 const SPI_GETWORKAREA: u32 = 0x0030;
-const SPI_SETWORKAREA: u32 = 0x002F;
+const SPI_SETWORKAREA: u32 = crate::display::SPI_SETWORKAREA as u32;
+const SPIF_SENDCHANGE: u32 = 2;
+const SMTO_ABORTIFHUNG: u32 = 2;
 const SPI_GETMOUSEHOVERWIDTH: u32 = 0x0062;
 const SPI_GETMOUSEHOVERHEIGHT: u32 = 0x0064;
 const SPI_GETMOUSEHOVERTIME: u32 = 0x0066;
@@ -735,9 +737,9 @@ unsafe fn nonclient_metrics(p: *mut u8, wide: bool) -> i32 {
 /// SPI_GETBORDER, SPI_GETICONTITLELOGFONT), which agree with the frames
 /// the compositor draws. Others fail with ERROR_INVALID_PARAMETER.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemParametersInfoW(action: u32, _param: u32, out: *mut u32, _flags: u32) -> i32 {
+pub unsafe extern "system" fn SystemParametersInfoW(action: u32, _param: u32, out: *mut u32, change: u32) -> i32 {
     // SAFETY: the caller's structures.
-    unsafe { system_parameters(action, out, true) }
+    unsafe { system_parameters(action, out, change, true) }
 }
 
 /// SystemParametersInfo, wide or ANSI (the structures holding text
@@ -745,7 +747,7 @@ pub unsafe extern "system" fn SystemParametersInfoW(action: u32, _param: u32, ou
 ///
 /// # Safety
 /// `out` must be null or point at what `action` asks for.
-unsafe fn system_parameters(action: u32, out: *mut u32, wide: bool) -> i32 {
+unsafe fn system_parameters(action: u32, out: *mut u32, change: u32, wide: bool) -> i32 {
     let value = match action {
         SPI_GETBORDER => 1,
         SPI_GETNONCLIENTMETRICS => {
@@ -796,7 +798,13 @@ unsafe fn system_parameters(action: u32, out: *mut u32, wide: bool) -> i32 {
             }
             // SAFETY: the caller's RECT.
             let r = unsafe { out.cast::<[i32; 4]>().read_unaligned() };
-            return i32::from(crate::shell::set_work_area(&r));
+            let done = crate::shell::set_work_area(&r);
+            if done && change & SPIF_SENDCHANGE != 0 {
+                // Each process fits its windows to it as it hears of it.
+                // SAFETY: a message without a string.
+                unsafe { crate::message::SendMessageTimeoutW(crate::message::HWND_BROADCAST, window::WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
+            }
+            return i32::from(done);
         }
         _ => {
             set_error(ERROR_INVALID_PARAMETER);
@@ -813,9 +821,9 @@ unsafe fn system_parameters(action: u32, out: *mut u32, wide: bool) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemParametersInfoA(action: u32, _param: u32, out: *mut u32, _flags: u32) -> i32 {
+pub unsafe extern "system" fn SystemParametersInfoA(action: u32, _param: u32, out: *mut u32, change: u32) -> i32 {
     // SAFETY: the caller's structures (ANSI where they hold text).
-    unsafe { system_parameters(action, out, false) }
+    unsafe { system_parameters(action, out, change, false) }
 }
 
 // ---------------------------------------------------------- SendInput ----
