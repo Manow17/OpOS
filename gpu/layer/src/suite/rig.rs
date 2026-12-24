@@ -13,6 +13,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use opos_gputypes::*;
 use opos_winabi::gpu as abi;
 
@@ -58,6 +59,8 @@ pub struct Watch {
     pub room: Lock<Option<usize>>,
     /// Set: how many submissions the back end still takes.
     pub takes: Lock<Option<u32>>,
+    /// Set: a queue that is dropped goes on, as a chip's does.
+    pub stays: Lock<bool>,
 }
 
 impl Watch {
@@ -251,14 +254,23 @@ impl Backend for Back {
         }))))
     }
     fn queue(&self, kind: u32) -> Result<Box<dyn BackQueue>, Error> {
-        Ok(Box::new(Refusing { inner: self.inner.queue(kind)?, watch: self.watch.clone() }))
+        Ok(Box::new(Refusing { inner: ManuallyDrop::new(self.inner.queue(kind)?), watch: self.watch.clone() }))
     }
 }
 
 /// A queue that refuses when the watch says so.
 struct Refusing {
-    inner: Box<dyn BackQueue>,
+    inner: ManuallyDrop<Box<dyn BackQueue>>,
     watch: Arc<Watch>,
+}
+
+impl Drop for Refusing {
+    fn drop(&mut self) {
+        if !*self.watch.stays.lock() {
+            // SAFETY: once, and nobody uses it after this.
+            unsafe { ManuallyDrop::drop(&mut self.inner) };
+        }
+    }
 }
 
 pub const REFUSED: Error = Error::Os(-1);

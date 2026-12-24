@@ -42,6 +42,7 @@ pub fn tests() -> &'static [(&'static str, Test)] {
         ("queues_in_order", queues::in_order),
         ("queues_wait_for_each_other", queues::each_other),
         ("queues_dropped", queues::dropped),
+        ("queues_left_behind", queues::left_behind),
         ("queues_refused", queues::refused),
         ("queues_lost", queues::lost),
         ("queues_lost_at_work", queues::lost_at_work),
@@ -176,6 +177,11 @@ mod host {
     #[test]
     fn queues_dropped() {
         run("queues_dropped");
+    }
+
+    #[test]
+    fn queues_left_behind() {
+        run("queues_left_behind");
     }
 
     #[test]

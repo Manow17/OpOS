@@ -37,10 +37,23 @@ struct Submitted {
 /// what was submitted is over.
 pub struct Running {
     kind: u32,
-    // Dropped first: that stops it.
-    back: Box<dyn BackQueue>,
+    /// Until the queue goes.
+    back: Option<Box<dyn BackQueue>>,
     submitted: Lock<Submitted>,
     fence: Counter,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // That stops it, where it can be stopped.
+        self.back = None;
+        if !self.retire() {
+            // A chip's queue ends only with the kernel's device: what still
+            // waits there may run later. What it uses stays, and keeps the
+            // device, until the program ends.
+            core::mem::forget(core::mem::take(&mut *self.submitted.lock()));
+        }
+    }
 }
 
 impl Running {
@@ -91,7 +104,7 @@ impl Queue {
         }
         let fence = Counter { core: core.clone(), handle: core.heed(core.system.fence(0))? };
         let back = core.heed(core.back.queue(kind))?;
-        let inner = Arc::new(Running { kind, back, submitted: Lock::default(), fence });
+        let inner = Arc::new(Running { kind, back: Some(back), submitted: Lock::default(), fence });
         device.queues.lock().push(inner.clone());
         Ok(Queue { device: device.clone(), inner })
     }
@@ -134,7 +147,8 @@ impl Queue {
         let points = |list: &[(&Fence, u64)]| list.iter().map(|(f, v)| f.point(*v)).collect::<Vec<_>>();
         let (wait, mut signal) = (points(wait), points(signal));
         signal.push(self.inner.point(serial));
-        self.device.core.heed(self.inner.back.submit(&ready, &wait, &signal))?;
+        let back = self.inner.back.as_ref().expect("there until the queue goes");
+        self.device.core.heed(back.submit(&ready, &wait, &signal))?;
         submitted.serial = serial;
         submitted.running.push_back((serial, needs));
         Ok(())
