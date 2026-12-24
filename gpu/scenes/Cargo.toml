@@ -9,6 +9,14 @@ publish.workspace = true
 [lib]
 bench = false
 
+[features]
+# The recorder that `cargo xtask warp` takes the scenes down with.
+record = ["opos-gpu/host"]
+
+[[example]]
+name = "warp"
+required-features = ["record"]
+
 [dependencies]
 opos-gputypes = { path = "../types" }
 opos-shader = { path = "../shader" }
