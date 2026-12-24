@@ -18,7 +18,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The pieces that are merged.
-pub const MERGED: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];
+pub const MERGED: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25];
 
 pub struct Check {
     pub name: &'static str,
@@ -65,6 +65,9 @@ pub const CHECKS: &[Check] = &[
     check("21-screen-on-the-model", 21, &[14, 19, 20], Step("gpu-kernel")),
     check("23-sized-fifty-times", 23, &[14], Step("gpu")),
     check("24-over-decode", 24, &[16, 19], Host("opos-xe-eu")),
+    check("25-three-programs-sized-hung-killed", 25, &[2, 4, 11, 14, 15], Step("gpu")),
+    check("25-two-programs-beside-an-animating-desktop", 25, &[2, 4, 11, 14, 15], Step("gpu")),
+    check("25-task-managers-figures", 25, &[2, 4], Step("gpu")),
 ];
 
 impl Check {
@@ -261,6 +264,12 @@ mod tests {
         assert!(judge(&[1, 2], &["OPOS-CHECKED 1-ab"]).unwrap_err().contains("1-ab is not in the table"));
         assert_eq!(checks[1].missing(&[1]), [2, 3]);
         assert_eq!(waits_line("3-b", &[2, 3]), "OPOS-WAITS 3-b: 2, 3\n");
+    }
+
+    /// Every piece that others waited for is merged.
+    #[test]
+    fn nothing_waits() {
+        assert_eq!(waiting(), "");
     }
 
     #[test]

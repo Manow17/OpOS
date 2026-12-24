@@ -1,14 +1,19 @@
 //! taskmgr.exe: Task Manager.
 //!
-//! One window: at the top, how busy the processors are and how much
-//! memory is in use, as graphs of the last minute (drawn with gdi32); below
-//! them the processes, in an owner-drawn list box under column headings:
-//! name, process id, CPU, memory (working set) and threads. Everything is
-//! sampled once a second (`procs.rs`). A click on a heading sorts by that
-//! column (again: the other way). Typing a process's name in the list
-//! selects it; End task (or Delete) ends the selected process
+//! One window with a page for the processes and one for each GPU, chosen by
+//! the tabs at the top or with Ctrl+Tab. Everything is sampled once a second.
+//!
+//! The processes' page: how busy the processors are and how much memory is
+//! in use, as graphs of the last minute (`graph.rs`); below them the
+//! processes (`procs.rs`), in an owner-drawn list box under column headings:
+//! name, process id, CPU, memory (working set), GPU, GPU memory and threads.
+//! A click on a heading sorts by that column (again: the other way). Typing
+//! a process's name in the list selects it; End task (or Delete) ends the selected process
 //! (OpenProcess with PROCESS_TERMINATE, TerminateProcess with exit code
 //! 1). The selection follows its process when the list is sorted again.
+//!
+//! A GPU's page: how busy its engines are and how much memory is used on it
+//! (`gpu.rs`).
 //!
 //! Selected rows are drawn in the desktop's accent colour (NtUserShell
 //! SH_DESKTOP), read again on WM_SETTINGCHANGE.
@@ -18,18 +23,23 @@
 
 extern crate alloc;
 
+mod figures;
+mod gpu;
+mod graph;
 mod layout;
 mod procs;
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use gpu::{Gpu, Gpus};
+use graph::History;
 use layout::{COLUMNS, Layout};
 use opos_dllmem as _;
 use opos_dllrt as _;
 use opos_winapp::app::{self, State};
-use opos_winapp::gdi::{self, Dc, Offscreen, mix};
-use opos_winapp::listview::{self, Column};
+use opos_winapp::gdi::{self, Dc, Offscreen};
+use opos_winapp::listview::{self, Column, HEADER, LINE, TEXT, TEXT_DIM, WINDOW};
 use opos_winapp::say;
 use opos_winapp::sys::*;
 use procs::{Proc, Sampler};
@@ -48,11 +58,11 @@ const CLASS: &str = "OpOS Task Manager";
 const ID_LIST: usize = 100;
 const ID_END: usize = 101;
 const ID_STATUS: usize = 102;
+/// Ctrl+Tab.
+const ID_NEXT_PAGE: u16 = 103;
 const TIMER: usize = 1;
 /// How often everything is sampled.
 const PERIOD_MS: u32 = 1000;
-/// Samples the graphs show.
-const HISTORY: usize = 60;
 /// Typed letters within this long of each other make one name to find.
 const TYPE_MS: u64 = 1000;
 const PROCESS_TERMINATE: u32 = 0x1;
@@ -61,26 +71,24 @@ const SYNCHRONIZE: u32 = 0x10_0000;
 /// is sampled again.
 const END_WAIT_MS: u32 = 1000;
 const VK_DELETE: u32 = 0x2E;
-
-// Colours (0xRRGGBB): the light client area's, as user32's controls.
-const TEXT: u32 = 0x1B1F26;
-const TEXT_DIM: u32 = 0x5F6875;
-const LINE: u32 = 0xD8DCE2;
-const GRID: u32 = 0xEEF0F3;
-const WINDOW: u32 = 0xFFFFFF;
+const VK_TAB: u16 = 0x09;
+const FCONTROL: u8 = 0x08;
 
 /// The list's columns (the layout's, which the compositor's test reads
 /// too).
-const COLS: [Column; 5] = {
-    let mut out = [Column { title: "", width: 0, right: false }; 5];
+const COLS: [Column; COLUMNS.len()] = {
+    let mut out = [Column { title: "", width: 0, right: false }; COLUMNS.len()];
     let mut i = 0;
-    while i < 5 {
+    while i < COLUMNS.len() {
         out[i] = Column { title: COLUMNS[i].0, width: COLUMNS[i].1, right: COLUMNS[i].2 };
         i += 1;
     }
     out
 };
+// The graphs' colours; the CPU's and graphics' is the accent.
 const MEMORY_COLOUR: u32 = 0x8E5FD8;
+const COMPUTE_COLOUR: u32 = 0x2E9E6B;
+const COPY_COLOUR: u32 = 0xD9822B;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Sort {
@@ -94,13 +102,16 @@ struct TaskManager {
     end: usize,
     status: usize,
     sampler: Sampler,
+    gpus: Gpus,
+    /// 0: the processes; from 1 on the GPUs.
+    page: usize,
     /// The processes in the list's order.
     rows: Vec<Proc>,
     sort: Sort,
     /// The selected process.
     selected: Option<u64>,
-    cpu: Vec<u32>,
-    memory: Vec<u32>,
+    cpu: History,
+    memory: History,
     memory_used: u64,
     memory_total: u64,
     /// What was typed to find a process, and when the last letter came.
@@ -152,11 +163,13 @@ fn run() -> u32 {
         end,
         status,
         sampler: Sampler::new(),
+        gpus: Gpus::new(),
+        page: 0,
         rows: Vec::new(),
         sort: Sort { column: layout::NAME, descending: false },
         selected: None,
-        cpu: Vec::new(),
-        memory: Vec::new(),
+        cpu: History::default(),
+        memory: History::default(),
         memory_used: 0,
         memory_total: 0,
         typed: String::new(),
@@ -177,23 +190,17 @@ fn run() -> u32 {
         SetFocus(list);
     }
     say!("taskmgr: ready: {count} processes");
-    app::run_loop()
+    app::run_loop_accel(main, app::accelerators(&[(FCONTROL, VK_TAB, ID_NEXT_PAGE)]), |_| false)
 }
 
 impl TaskManager {
     /// A new sample: the rows (sorted, the selection kept), the graphs'
     /// history.
     fn refresh(&mut self) {
-        let s = self.sampler.sample();
-        let push = |v: &mut Vec<u32>, x: u32| {
-            if v.len() == HISTORY {
-                v.remove(0);
-            }
-            v.push(x);
-        };
-        push(&mut self.cpu, s.cpu);
+        let s = self.sampler.sample(&mut self.gpus);
+        self.cpu.push(s.cpu);
         let pct = if s.memory_total == 0 { 0 } else { (s.memory_used * 100 / s.memory_total) as u32 };
-        push(&mut self.memory, pct);
+        self.memory.push(pct);
         self.memory_used = s.memory_used;
         self.memory_total = s.memory_total;
         self.rows = s.procs;
@@ -210,6 +217,8 @@ impl TaskManager {
                 layout::PID => a.pid.cmp(&b.pid),
                 layout::CPU => a.cpu.cmp(&b.cpu),
                 layout::MEMORY => a.memory.cmp(&b.memory),
+                layout::GPU => a.gpu.busy.cmp(&b.gpu.busy),
+                layout::GPU_MEMORY => a.gpu.memory.cmp(&b.gpu.memory),
                 layout::THREADS => a.threads.cmp(&b.threads),
                 _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
             };
@@ -230,11 +239,37 @@ impl TaskManager {
             SendMessageW(list, LB_SETCURSEL, sel.map_or(usize::MAX, |i| i), 0);
             InvalidateRect(list, core::ptr::null(), 0);
         }
-        let text = match &self.note {
-            Some(n) => n.clone(),
-            None => format!("{} processes", self.rows.len()),
+        let text = match (self.gpu(), &self.note) {
+            (Some(g), _) if g.has_engines() => format!("{} jobs, {} resets", grouped(g.figures.jobs), g.figures.resets),
+            (Some(_), _) => String::new(),
+            (None, Some(n)) => n.clone(),
+            (None, None) => format!("{} processes", self.rows.len()),
         };
         app::set_text(self.status, &text);
+    }
+
+    /// The GPU whose page is shown.
+    fn gpu(&self) -> Option<&Gpu> {
+        self.gpus.all.get(self.page.checked_sub(1)?)
+    }
+
+    /// Shows page `page`: the controls are the processes' but the status.
+    fn turn_to(&mut self, page: usize) {
+        self.page = page;
+        let show = if page == 0 { SW_SHOW } else { SW_HIDE };
+        // SAFETY: plain calls.
+        unsafe {
+            ShowWindow(self.list, show);
+            ShowWindow(self.end, show);
+            SetFocus(if page == 0 { self.list } else { self.main });
+            InvalidateRect(self.main, core::ptr::null(), 0);
+        }
+        self.sync_list();
+        if let Some(g) = self.gpu() {
+            let [graphics, compute, copy] = [0, 1, 2].map(|i| g.busy[i].last());
+            let f = &g.figures;
+            say!("taskmgr: gpu {}: graphics={graphics} compute={compute} copy={copy} memory={} jobs={} resets={}", g.adapter.id, f.memory, f.jobs, f.resets);
+        }
     }
 
     fn layout(&self) -> Layout {
@@ -256,51 +291,66 @@ impl TaskManager {
         let l = self.layout();
         let (w, h) = app::client_size(self.main);
         // Below the headings: the controls (clipped out) on white.
-        dc.fill([0, l.header[3], w, h], WINDOW);
-        let top = [0, 0, w, l.header[3]];
+        let below = if self.page == 0 { l.header[3] } else { l.status[1] };
+        dc.fill([0, below, w, h], WINDOW);
+        let top = [0, 0, w, below];
         let Some(off) = Offscreen::new(dc.0, top) else { return };
         let d = off.dc;
         d.fill(top, WINDOW);
         let old = d.font(self.bold);
-        let cpu_now = self.cpu.last().copied().unwrap_or(0);
-        let mem = format!("{} of {} MB", self.memory_used >> 20, grouped(self.memory_total >> 20));
-        self.graph(d, l.cpu_graph, "CPU", &format!("{cpu_now}%"), &self.cpu, self.accent);
-        self.graph(d, l.memory_graph, "Memory", &mem, &self.memory, MEMORY_COLOUR);
-        // The headings.
-        let hr = l.header;
-        listview::headings(d, hr, &COLS, &Layout::columns(hr[2] - hr[0]), (self.sort.column, self.sort.descending));
+        self.paint_tabs(d, w);
+        match self.gpu() {
+            Some(g) => self.paint_gpu(d, &l, g),
+            None => {
+                let mem = format!("{} of {} MB", self.memory_used >> 20, grouped(self.memory_total >> 20));
+                self.cpu.draw(d, l.cpu_graph, "CPU", &format!("{}%", self.cpu.last()), self.accent);
+                self.memory.draw(d, l.memory_graph, "Memory", &mem, MEMORY_COLOUR);
+                let hr = l.header;
+                listview::headings(d, hr, &COLS, &Layout::columns(hr[2] - hr[0]), (self.sort.column, self.sort.descending));
+            }
+        }
         d.font(old);
     }
 
-    /// A graph in `r`: its title and value above, the last minute's
-    /// percentages below (newest on the right), a line over a tint.
-    fn graph(&self, d: Dc, r: [i32; 4], title: &str, value: &str, history: &[u32], colour: u32) {
-        let t = [r[0], r[1], r[2], r[1] + layout::GRAPH_TITLE];
-        d.text(title, [t[0] + 2, t[1], t[2], t[3]], TEXT, DT_LEFT);
-        d.font(gdi::gui_font());
-        d.text(value, [t[0], t[1], t[2] - 2, t[3]], TEXT_DIM, DT_RIGHT);
-        d.font(self.bold);
-        let p = [r[0], t[3], r[2], r[3]];
-        d.fill(p, WINDOW);
-        let (pw, ph) = (p[2] - p[0] - 2, p[3] - p[1] - 2);
-        for k in 1..4 {
-            d.hline(p[0] + 1, p[2] - 1, p[1] + 1 + ph * k / 4, GRID);
+    /// The tabs, the shown page's underlined.
+    fn paint_tabs(&self, d: Dc, w: i32) {
+        d.fill([0, 0, w, layout::TABS_HEIGHT], HEADER);
+        d.hline(0, w, layout::TABS_HEIGHT - 1, LINE);
+        for i in 0..=self.gpus.all.len() {
+            let title = if i == 0 { String::from("Processes") } else { format!("GPU {}", i - 1) };
+            let r = Layout::tab(i);
+            let shown = i == self.page;
+            d.text(&title, r, if shown { TEXT } else { TEXT_DIM }, DT_CENTER);
+            if shown {
+                d.fill([r[0], r[3] - 3, r[2], r[3]], self.accent);
+            }
         }
-        for k in 1..6 {
-            let x = p[0] + 1 + pw * k / 6;
-            d.fill([x, p[1] + 1, x + 1, p[3] - 1], GRID);
+    }
+
+    fn paint_gpu(&self, d: Dc, l: &Layout, g: &Gpu) {
+        let t = l.gpu_title;
+        let middle = (t[1] + t[3]) / 2;
+        d.text(&g.name, [t[0], t[1], t[2], middle], TEXT, DT_LEFT | DT_END_ELLIPSIS);
+        let kind = if !g.has_engines() {
+            format!("Draws with the {} processors; its work is in the CPU column", g.adapter.units)
+        } else if g.adapter.unproven != 0 {
+            format!("Execution units: {}. OpOS was not tried on this GPU", g.adapter.units)
+        } else {
+            format!("Execution units: {}", g.adapter.units)
+        };
+        let bold = d.font(gdi::gui_font());
+        d.text(&kind, [t[0], middle, t[2], t[3]], TEXT_DIM, DT_LEFT | DT_END_ELLIPSIS);
+        d.font(bold);
+        let memory = format!("{} K", grouped(g.figures.memory / 1024));
+        let [first, .., last] = l.gpu_graphs;
+        if !g.has_engines() {
+            g.memory.draw(d, [first[0], first[1], last[2], last[3]], "Memory", &memory, MEMORY_COLOUR);
+            return;
         }
-        if history.len() >= 2 {
-            let step = |i: usize| p[0] + 1 + pw * (HISTORY - history.len() + i) as i32 / (HISTORY as i32 - 1);
-            let y = |v: u32| p[3] - 1 - (ph * v.min(100) as i32 / 100);
-            let line: Vec<[i32; 2]> = history.iter().enumerate().map(|(i, &v)| [step(i), y(v)]).collect();
-            let mut area = line.clone();
-            area.push([step(history.len() - 1), p[3] - 1]);
-            area.push([step(0), p[3] - 1]);
-            d.polygon(&area, mix(WINDOW, colour, 48));
-            d.polyline(&line, colour, 2);
+        for (i, (title, colour)) in [("Graphics", self.accent), ("Compute", COMPUTE_COLOUR), ("Copies", COPY_COLOUR)].into_iter().enumerate() {
+            g.busy[i].draw(d, l.gpu_graphs[i], title, &format!("{}%", g.busy[i].last()), colour);
         }
-        d.frame(p, LINE);
+        g.memory.draw(d, last, "Memory", &memory, MEMORY_COLOUR);
     }
 
     /// WM_DRAWITEM for the list's row `di.item`.
@@ -320,6 +370,8 @@ impl TaskManager {
             format!("{}", p.pid),
             format!("{}", p.cpu),
             format!("{} K", grouped(p.memory / 1024)),
+            format!("{}", p.gpu.busy),
+            format!("{} K", grouped(p.gpu.memory / 1024)),
             format!("{}", p.threads),
         ];
         // The columns line up with the headings: the list's outer width,
@@ -341,9 +393,16 @@ impl TaskManager {
         (self.rows.len() as i32) * layout::ROW > l.list[3] - l.list[1] - 4
     }
 
-    /// A click in the headings: sorts by that column (again: the other
-    /// way).
-    fn header_click(&mut self, x: i32, y: i32) {
+    /// A click on a tab, or in the headings: sorts by that column (again:
+    /// the other way).
+    fn click(&mut self, x: i32, y: i32) {
+        let inside = |r: [i32; 4]| (r[0]..r[2]).contains(&x) && (r[1]..r[3]).contains(&y);
+        if let Some(page) = (0..=self.gpus.all.len()).find(|&i| inside(Layout::tab(i))) {
+            return self.turn_to(page);
+        }
+        if self.page != 0 {
+            return;
+        }
         let l = self.layout();
         let hr = l.header;
         if y < hr[1] || y >= hr[3] {
@@ -358,6 +417,9 @@ impl TaskManager {
         };
         self.sort_rows();
         self.sync_list();
+        if let Some(p) = self.rows.first() {
+            say!("taskmgr: by {}: first {} gpu={} gpu_memory={}", COLUMNS[i].0, p.name, p.gpu.busy, p.gpu.memory);
+        }
         // SAFETY: a plain call.
         unsafe { InvalidateRect(self.main, &hr, 0) };
     }
@@ -431,7 +493,9 @@ impl TaskManager {
                 self.refresh();
                 self.sync_list();
                 let l = self.layout();
-                let graphs = [l.cpu_graph[0], l.cpu_graph[1], l.memory_graph[2], l.memory_graph[3]];
+                let [first, .., last] = l.gpu_graphs;
+                let (first, last) = if self.page == 0 { (l.cpu_graph, l.memory_graph) } else { (first, last) };
+                let graphs = [first[0], first[1], last[2], last[3]];
                 // SAFETY: a plain call.
                 unsafe { InvalidateRect(self.main, &graphs, 0) };
             }
@@ -447,13 +511,14 @@ impl TaskManager {
                     self.selected = usize::try_from(i).ok().and_then(|i| self.rows.get(i)).map(|p| p.pid);
                     self.note = None;
                 }
+                (id, _) if id == usize::from(ID_NEXT_PAGE) => self.turn_to((self.page + 1) % (self.gpus.all.len() + 1)),
                 _ => {}
             },
             WM_CHARTOITEM => return Some(self.find(loword(wp))),
-            WM_LBUTTONDOWN => self.header_click(lp as i16 as i32, (lp >> 16) as i16 as i32),
+            WM_LBUTTONDOWN => self.click(lp as i16 as i32, (lp >> 16) as i16 as i32),
             WM_SETFOCUS => {
                 // SAFETY: a plain call.
-                unsafe { SetFocus(self.list) };
+                unsafe { SetFocus(if self.page == 0 { self.list } else { self.main }) };
             }
             WM_SETTINGCHANGE => {
                 self.accent = opos_winabi::user::accent_of(desktop_settings());

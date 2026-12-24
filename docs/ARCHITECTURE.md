@@ -3487,8 +3487,17 @@ going. **Settings** (`settings.exe`, `desktop/settings`) draws the
 wallpapers' pictures and the accents' swatches as owner-drawn buttons
 and shows the processors, memory, version and up time.
 
-Where they deliberately differ from Windows: one page each, no tabs
-(Windows's Task Manager has Processes, Performance, Details and more);
+Since Phase 8 piece 25 the list has two more columns, "GPU" (percent of
+the engine a process uses most) and "GPU memory", and each GPU a page of
+its own behind a tab (or Ctrl+Tab): graphics, compute, copies and memory
+over the last minute, jobs and resets. The figures are the kernel's
+(`\Device\Gpu`, FIGURES). The software adapter has no engines to count: its
+work is done by the program's own threads and stands in the CPU column, so
+its page has the memory alone and says so.
+
+Where they deliberately differ from Windows: Settings has one page, Task
+Manager the list and the GPUs' pages (Windows's has Processes,
+Performance, Details and more);
 no per-process disk or network columns, no "more details" tree of apps
 and background processes; End task asks before every process
 (Windows 11's asks only in some cases, such as a system process or a
@@ -7206,6 +7215,19 @@ As built, the passes (piece 6, `opos-shader-passes`):
 * Xe-LP's compiler takes a cube sampled with a z of constant 0 for a flat
   texture. A shader in which the passes would make such a zero is compiled as it
   was.
+
+#### Programs that draw through it (`gpu/tests/apps`, piece 25)
+
+* `cubes`: 1,000 lit cubes with mipmapped textures and a shadow map; host
+  tests hold each pixel against a ray tracer. `particles`: 16,384 of them,
+  moved by a compute shader with exact operations only, so plain Rust has the
+  same bits after any step. `gpuresize`: a picture that shows its own size.
+* The step `gpu` (`xtask/src/gpu/apps.rs`) runs them in OpOS on the software
+  adapter: three beside each other show what the host draws, are sized with the
+  mouse, and one that hangs is ended through Task Manager while the others go
+  on and its GPU memory comes back; two draw for two minutes while windows
+  open, move and close, and no picture changes while the compositor reads it;
+  Task Manager's figures stand beside a test engine kept busy for a known time.
 
 ### The software GPU
 

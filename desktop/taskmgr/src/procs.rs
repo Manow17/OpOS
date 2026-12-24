@@ -5,6 +5,7 @@
 //! one before: a process's CPU is the share of all the processors' time
 //! since then that its threads ran.
 
+use crate::gpu::{Gpus, Use};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -24,6 +25,7 @@ pub struct Proc {
     pub memory: u64,
     /// Percent of all the processors' time since the sample before.
     pub cpu: u32,
+    pub gpu: Use,
     /// Processor time used so far (kernel and user, 100 ns), and when the
     /// process was made (to tell a new process with a reused id).
     time: u64,
@@ -94,7 +96,8 @@ impl Sampler {
         (total.saturating_sub(idle), total)
     }
 
-    pub fn sample(&mut self) -> Sample {
+    /// A new sample, of `gpus` too.
+    pub fn sample(&mut self, gpus: &mut Gpus) -> Sample {
         let (busy, total) = self.processors();
         let (d_busy, d_total) = (busy.saturating_sub(self.busy), total.saturating_sub(self.total));
         let first = self.total == 0;
@@ -123,7 +126,7 @@ impl Sampler {
                 } else {
                     String::new()
                 };
-                procs.push(Proc { pid, name, threads: d(4), memory: q(0x90), cpu: 0, time: q(0x28) + q(0x30), created: q(0x20) });
+                procs.push(Proc { pid, name, threads: d(4), memory: q(0x90), cpu: 0, gpu: Use::default(), time: q(0x28) + q(0x30), created: q(0x20) });
                 let next = d(0) as usize;
                 if next == 0 {
                     break;
@@ -142,6 +145,8 @@ impl Sampler {
         }
         self.before = procs.iter().map(|p| (p.pid, p.created, p.time)).collect();
         let (memory_total, avail) = memory();
+        let uses = gpus.sample(procs.iter().map(|p| p.pid), memory_total);
+        procs.iter_mut().zip(uses).for_each(|(p, u)| p.gpu = u);
         Sample { procs, cpu, memory_total, memory_used: memory_total.saturating_sub(avail) }
     }
 }

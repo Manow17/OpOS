@@ -8,8 +8,9 @@
 //!   list selects tmtest.exe's row (`taskmgr`);
 //! * Delete asks first, in a message box captioned "End task"
 //!   (`taskmgr-confirm`); Y answers Yes: tmtest must exit with Task
-//!   Manager's exit code, 1, and its row go (`taskmgr-ended`); Alt+F4
-//!   closes Task Manager;
+//!   Manager's exit code, 1, and its row go (`taskmgr-ended`);
+//!   Ctrl+Tab turns to the page of the GPU (`taskmgr-gpu`); Alt+F4 closes
+//!   Task Manager;
 //! * the launcher starts Settings; a click on the second wallpaper
 //!   changes the shell's wallpaper behind it (`settings-wallpaper`); a
 //!   click on the fifth accent (Rose) gives the kernel the new accent,
@@ -169,6 +170,13 @@ impl Run<'_> {
         alloc::vec![at(l.cpu_graph), at(l.memory_graph), at(numbers)]
     }
 
+    /// The memory's graph on a GPU's page.
+    fn task_manager_gpu_masks(&self) -> alloc::vec::Vec<[i32; 4]> {
+        let Some(c) = self.win.client_of(TASK_MANAGER) else { return alloc::vec::Vec::new() };
+        let [first, .., last] = tm::Layout::of(c[2] - c[0], c[3] - c[1]).gpu_graphs;
+        alloc::vec![[c[0] + first[0], c[1] + first[1], c[0] + last[2], c[1] + last[3]]]
+    }
+
     /// [`task_manager_masks`](Self::task_manager_masks) and window
     /// `title` over them (its glass caption blurs what is under it), less
     /// the inside of that window's client area.
@@ -258,6 +266,11 @@ pub fn apps_scene(d: &mut Display, program: &str) -> u32 {
     r.settle();
     let masks = r.task_manager_masks();
     shot_masked("taskmgr-ended", &masks);
+    // The first GPU's page: the software one's, as the machine has no other.
+    r.keys("key:ctrl:down key:tab key:ctrl:up", 4);
+    r.settle();
+    let masks = r.task_manager_gpu_masks();
+    shot_masked("taskmgr-gpu", &masks);
     r.close(TASK_MANAGER);
 
     // Settings: a wallpaper, an accent, no animations; applied at once.

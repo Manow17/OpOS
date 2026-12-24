@@ -9,6 +9,7 @@
 //!
 //! Checks that need a piece not yet merged stand in [`waits`].
 
+mod apps;
 mod chains;
 #[cfg(test)]
 mod definitions;
@@ -44,11 +45,11 @@ pub struct Part {
 }
 
 type PartFn = fn(&Run) -> Result<Part, String>;
-const PARTS: &[(&str, PartFn)] = &[("scenes", scenes::run), ("chains", chains::run), ("renderer", renderer::run), ("modes", modes::run)];
+const PARTS: &[(&str, PartFn)] = &[("scenes", scenes::run), ("chains", chains::run), ("renderer", renderer::run), ("modes", modes::run), ("programs", apps::run)];
 
 /// The step `gpu`: every part runs, also after one failed.
 pub fn step(run: &Run) -> Result<String, String> {
-    crate::step("The GPU in programs and on the desktop: scenes, chains, the GPU renderer, the screen's size");
+    crate::step("The GPU in programs and on the desktop: scenes, chains, the GPU renderer, the screen's size, programs beside each other");
     let (mut report, mut lines, mut failed) = (String::new(), Vec::new(), Vec::new());
     for (name, part) in PARTS {
         match part(run) {
