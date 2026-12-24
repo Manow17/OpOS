@@ -191,6 +191,14 @@ impl Eu<'_> {
                 self.writes.add(ADDRESS, 1);
                 self.address[element] = bits;
             }
+            // Sixteen lanes of floats, eight of whole numbers: only cleared.
+            File::Accumulator => {
+                assert_eq!(bits, 0, "a result in the accumulator");
+                self.writes.add(ACCUMULATOR, 1);
+                if let Some(a) = self.accumulator.get_mut(element) {
+                    *a = 0;
+                }
+            }
             _ => panic!("a result in {file:?}"),
         }
     }

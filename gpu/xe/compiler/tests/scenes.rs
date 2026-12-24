@@ -12,12 +12,15 @@ use opos_shader::run::interpret;
 use opos_shader::{Shader, Stage, write};
 use opos_xe_compiler::check::check;
 use opos_xe_compiler::{Kernel, Key, Program, compile_xe, program};
-use opos_xe_isa::{Desc, Instr, Operand, decode, encode, forms, show};
+use opos_xe_isa::{Desc, Instr, Opcode, Operand, decode, encode, forms, show};
 use std::collections::HashSet;
 use std::sync::Arc;
 
 /// What Xe-LP has no numbers for.
 const NONE: &[&str] = &["p_wide"];
+
+/// As the manual writes it, for all lanes.
+const CLEARED: &str = "(W) mov (16|M0) acc0.0<1>:f 0.0:f";
 
 fn each(f: impl Fn(&str, &Shader, u8, Program)) {
     for (name, s) in opos_scene_shaders::all() {
@@ -48,6 +51,12 @@ fn all_compile_and_are_accepted() {
                 m.length[1] = 0;
             }
             assert_eq!(decode(&bytes), Ok(said), "{name} at {lanes}, {n}");
+            // The accumulator is not cleared for the next thread, which may be
+            // another program's (14H:9, 14U:48).
+            if i.message.is_some_and(|m| m.end) {
+                let before = p.code[..n].iter().rfind(|i| i.op != Opcode::Sync).map(show).unwrap_or_default();
+                assert!(before.starts_with(CLEARED), "{name} at {lanes}: {before}");
+            }
         }
     });
 }
