@@ -94,6 +94,7 @@ fn killed_in(rig: &Rig, state: Job, shared: bool) -> TestResult {
     submit((0, 0), &[], 3)?;
     match state {
         Job::Held => check!(counts() == (3, 0), "{:?} jobs held and out", counts()),
+        Job::Behind if rig.commands.lets_by() => soon("two jobs out, or all ended", || counts() == (1, 2) || ended.value() == 3)?,
         Job::Second | Job::Behind => soon("two jobs out", || counts() == (1, 2))?,
         Job::Running | Job::Hanging => soon("the job to run", || m.get(2) == 1)?,
         Job::Ended => soon("the jobs' ends", || ended.value() == 3)?,
@@ -115,7 +116,8 @@ fn killed_in(rig: &Rig, state: Job, shared: bool) -> TestResult {
         check!(r.err() == Some(nt::ACCESS_DENIED), "QUEUE on a dead program's device");
         check!(other.value(fence)? == 3, "its fence, by another's handle");
     }
-    check!(state == Job::Ended || before == 0, "a job behind the one in front ran");
+    let may_run = state == Job::Ended || state == Job::Behind && rig.commands.lets_by();
+    check!(before == 0 || may_run && before == 1, "a job behind the one in front ran");
     theirs.set(0, 1);
     if state == Job::Behind {
         other.wait(&[(theirs_fence, 1)])?;

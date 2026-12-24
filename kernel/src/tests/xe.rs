@@ -81,6 +81,11 @@ impl Commands for XeCommands {
         abi::KIND_XE
     }
 
+    /// An unsuccessful MI_SEMAPHORE_WAIT changes contexts.
+    fn lets_by(&self) -> bool {
+        true
+    }
+
     fn write(&self, p: &mut Vec<u32>, to: u64, value: u64) {
         atomic(p, MOVE, to, value);
     }

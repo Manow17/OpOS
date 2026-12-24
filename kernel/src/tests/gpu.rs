@@ -49,6 +49,10 @@ pub trait Commands: Sync {
     /// Never ends. The command itself lies at `here`.
     fn hang(&self, p: &mut Vec<u32>, here: u64);
     fn end(&self, p: &mut Vec<u32>);
+    /// Whether another device's job may go by while one waits for memory.
+    fn lets_by(&self) -> bool {
+        false
+    }
 }
 
 /// A test over any engine.
