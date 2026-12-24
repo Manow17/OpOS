@@ -237,6 +237,10 @@ impl Layout {
         self.text + 8
     }
 
+    fn orientation_at(&self) -> usize {
+        self.text + 20
+    }
+
     fn form_at(&self) -> usize {
         self.text + 38
     }
@@ -389,9 +393,10 @@ const DISP_CHANGE_BADPARAM: i32 = -5;
 const CDS_UPDATEREGISTRY: u32 = 0x1;
 const CDS_TEST: u32 = 0x2;
 const CDS_FULLSCREEN: u32 = 0x4;
+const CDS_VIDEOPARAMETERS: u32 = 0x20;
 const CDS_NORESET: u32 = 0x1000_0000;
-/// Those, CDS_GLOBAL, CDS_SET_PRIMARY, CDS_VIDEOPARAMETERS, the two of
-/// unsafe modes, CDS_RESET_EX and CDS_RESET.
+/// Those, CDS_GLOBAL, CDS_SET_PRIMARY, the two of unsafe modes, CDS_RESET_EX
+/// and CDS_RESET.
 const CDS_KNOWN: u32 = 0x7000_033F;
 
 /// The mode a DEVMODE asks for: what it leaves out is as it is now.
@@ -402,11 +407,12 @@ unsafe fn asked(p: *const u8, ansi: bool, all: &[Mode]) -> Result<Mode, i32> {
     let l = Layout::new(ansi);
     // SAFETY: fields of the caller's structure, `short` bytes of which are
     // there once dmSize says so.
-    let (fields, values) = unsafe {
+    let (fields, turned, values) = unsafe {
         if usize::from(p.add(l.size_at()).cast::<u16>().read_unaligned()) < l.short() {
             return Err(DISP_CHANGE_BADPARAM);
         }
-        (p.add(l.fields_at()).cast::<u32>().read_unaligned(), p.add(l.mode_at()).cast::<[u32; 5]>().read_unaligned())
+        let word = |at: usize| p.add(at).cast::<u32>().read_unaligned();
+        (word(l.fields_at()), word(l.orientation_at()), p.add(l.mode_at()).cast::<[u32; 5]>().read_unaligned())
     };
     let now = all.iter().find(|m| m.flags & CURRENT != 0).ok_or(DISP_CHANGE_FAILED)?;
     let given = |bit: u32, i: usize| (fields & bit != 0).then_some(values[i]);
@@ -414,6 +420,10 @@ unsafe fn asked(p: *const u8, ansi: bool, all: &[Mode]) -> Result<Mode, i32> {
     // 0 and 1 stand for the device's own frequency.
     let hz = given(DM_DISPLAYFREQUENCY, 4).filter(|&f| f > 1);
     if given(DM_BITSPERPEL, 0).is_some_and(|b| b != 0 && b != BITS_PER_PIXEL) {
+        return Err(DISP_CHANGE_BADMODE);
+    }
+    // No screen can be turned.
+    if fields & DM_DISPLAYORIENTATION != 0 && turned != 0 {
         return Err(DISP_CHANGE_BADMODE);
     }
     let fits = |m: &&Mode| (m.width, m.height) == (w, h) && hz.is_none_or(|f| f.abs_diff(hertz(m)) <= 1);
@@ -430,6 +440,10 @@ unsafe fn change(device: Option<Vec<u16>>, mode: *const u8, window: usize, flags
     }
     if !is_device(device.as_deref()) || window != 0 {
         return DISP_CHANGE_BADPARAM;
+    }
+    // About a screen's television output, which none has: no mode is meant.
+    if flags & CDS_VIDEOPARAMETERS != 0 {
+        return DISP_CHANGE_FAILED;
     }
     let all = modes();
     let to = if mode.is_null() {

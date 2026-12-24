@@ -7,8 +7,9 @@
                       that ends, the size the registry keeps. It leaves
                       1024x768 there.
    winsizes lend W H  sets a size for as long as it runs, and ends.
-   winsizes show      opens a maximized window, a snapped one and one at
-                      the bottom right, and paints them until they close.
+   winsizes show      opens a maximized window, a snapped one, one at the
+                      bottom right and one wider than every screen, and
+                      paints them until they close.
    winsizes repaint   has every window on the screen painted anew.
    winsizes settings  works Settings' Display page as a person would:
                       tries a size, goes back, tries it again, keeps it.
@@ -181,6 +182,7 @@ static void check_mode(void)
     HDC dc = GetDC(NULL);
     RECT area, r;
     DEVMODEW d;
+    BYTE tv[512] = {0}; /* a VIDEOPARAMETERS, and more */
 
     check(set(W, H, 0) == DISP_CHANGE_SUCCESSFUL && size_is(W, H), "1280x800 is set", NULL);
     big = window(L"big", 100, 100, 400, 300, over);
@@ -252,6 +254,13 @@ static void check_mode(void)
     /* the registry */
     check(set(1024, 768, CDS_UPDATEREGISTRY) == DISP_CHANGE_SUCCESSFUL, "1024x768 is kept", NULL);
     check(set(W, H, 0) == DISP_CHANGE_SUCCESSFUL, "1280x800 is set again", NULL);
+    ChangeDisplaySettingsExW(NULL, NULL, NULL, CDS_VIDEOPARAMETERS, tv);
+    check(size_is(W, H), "a question about television changes no mode", NULL);
+    EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &d);
+    d.dmFields |= DM_DISPLAYORIENTATION;
+    check(ChangeDisplaySettingsW(&d, CDS_TEST) == DISP_CHANGE_SUCCESSFUL, "the mode there is can be set", NULL);
+    d.dmDisplayOrientation = DMDO_180;
+    check(ChangeDisplaySettingsW(&d, CDS_TEST) == DISP_CHANGE_BADMODE, "the screen cannot be turned", NULL);
     memset(&d, 0, sizeof d);
     check(EnumDisplaySettingsW(NULL, ENUM_REGISTRY_SETTINGS, &d) && d.dmPelsWidth == 1024 && d.dmPelsHeight == 768, "the registry keeps 1024x768", NULL);
     check(ChangeDisplaySettingsW(NULL, 0) == DISP_CHANGE_SUCCESSFUL && size_is(1024, 768), "no mode is the registry's", NULL);
