@@ -1,18 +1,138 @@
 //! `opos-soft`: the software GPU, a back end of the graphics layer. Its
 //! pictures are the reference for every other back end's.
+//!
+//! A GPU address is the program's own pointer. Commands run one after
+//! another on their queue's thread, which shares the work of each with the
+//! crew; so barriers have nothing to do.
+//!
+//! * `pipeline.rs`: shaders made ready to run;
+//! * `list.rs`: commands translated, and run: state, draws, queries, indirect
+//!   commands;
+//! * `grid.rs`: copies, clears, fills and resolves; `crew.rs`: shared among
+//!   threads;
+//! * `compute.rs`: groups of threads and their barriers; `fiber.rs`: changing
+//!   stacks for them;
+//! * `queue.rs`: a queue's thread and its fences;
+//! * `format.rs`: what each format can do;
+//! * `sys.rs`: locks, threads, stacks and the clock.
+//!
+//! Drawing is `opos-raster`, texels and sampling `opos-texture`, shaders
+//! `opos-jit` or, without AVX2 and FMA, `opos-shader`'s interpreter.
+//!
+//! Where the layer leaves something open:
+//!
+//! * An indirect dispatch of more than 65535 groups on a side does nothing.
+//! * Colours of a clear are cut off and held to the range for whole numbers.
+//! * A plane of depth with 24 bits is four bytes a texel in a buffer, the
+//!   highest 0 when written and ignored when read; stencil is one byte.
+//! * Shared and scratch memory start as zeros.
+//! * A shader that never ends is not stopped: like any loop of the program's
+//!   own.
 
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
+mod compute;
+mod crew;
+mod fiber;
+mod format;
+mod grid;
+mod list;
+mod pipeline;
+mod queue;
+mod sys;
+
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
-use opos_gputypes::{Backend, Error, System};
-use opos_winabi::gpu::Adapter;
+use opos_gputypes::backend::{BackQueue, Backend, Crew, Info, Purpose, Ready, System};
+use opos_gputypes::{Command, ComputeDesc, Error, Format, GraphicsDesc, Layout, Memory, Pipeline, SAMPLER_BYTES, SamplerDesc, TextureDesc, VIEW_BYTES, ViewDesc};
+use opos_shader::run::LANES;
+use opos_winabi::gpu::{Adapter, KIND_SOFTWARE};
+
+/// The longest side of a texture.
+const MOST: u32 = 16384;
+const PAGE: u64 = 4096;
 
 /// Opens the back end (`opos_gputypes::Open`).
 pub fn backend(system: Arc<dyn System>, adapter: &Adapter) -> Result<Arc<dyn Backend>, Error> {
-    let _ = (system, adapter);
-    Err(Error::Unsupported)
+    if adapter.kind != KIND_SOFTWARE {
+        return Err(Error::Unsupported);
+    }
+    let end = adapter.name.iter().position(|&c| c == 0).unwrap_or(adapter.name.len());
+    let info = Info {
+        name: String::from_utf16_lossy(&adapter.name[..end]),
+        software: true,
+        lanes: [LANES as u32; 2],
+        max_texture: MOST,
+        address_align: PAGE,
+        geometry: false,
+        tessellation: false,
+        doubles: true,
+        fused: has_fma(),
+        timer: sys::frequency(),
+    };
+    Ok(Arc::new(Soft { crew: system.crew(), system, info }))
 }
 
 const _: opos_gputypes::Open = backend;
+
+/// Whether the processor multiplies and adds in one step.
+fn has_fma() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx >> 12 & 1 != 0
+}
+
+struct Soft {
+    system: Arc<dyn System>,
+    crew: Arc<dyn Crew>,
+    info: Info,
+}
+
+impl Backend for Soft {
+    fn info(&self) -> &Info {
+        &self.info
+    }
+
+    fn format(&self, format: Format) -> u32 {
+        format::uses(format)
+    }
+
+    fn layout(&self, desc: &TextureDesc) -> Result<Layout, Error> {
+        opos_texture::layout(desc)
+    }
+
+    fn bind(&self, memory: &Memory, _: Purpose, _: bool) -> Result<u64, Error> {
+        if memory.cpu.is_null() { Err(Error::Invalid("memory without a place in the program")) } else { Ok(memory.cpu as u64) }
+    }
+
+    fn unbind(&self, _: &Memory) {}
+
+    fn view(&self, desc: &ViewDesc, out: &mut [u8; VIEW_BYTES]) -> Result<(), Error> {
+        *out = opos_texture::pack_view(desc)?;
+        Ok(())
+    }
+
+    fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error> {
+        *out = opos_texture::pack_sampler(desc, opos_texture::borders().add(desc.border));
+        Ok(())
+    }
+
+    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+        Ok(Arc::new(pipeline::Graphics::new(desc)?))
+    }
+
+    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
+        Ok(Arc::new(compute::Compute::new(desc)?))
+    }
+
+    fn translate(&self, _: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {
+        Ok(Arc::new(list::List::new(commands)?))
+    }
+
+    fn queue(&self, _: u32) -> Result<Box<dyn BackQueue>, Error> {
+        Ok(Box::new(queue::Queue::new(&self.system, &self.crew)?))
+    }
+}

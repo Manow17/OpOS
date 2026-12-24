@@ -265,9 +265,9 @@ impl<'a> Checker<'a> {
     fn allowed(&self, command: &Command) -> Checked {
         use Command::*;
         let least = match command {
-            FillBuffer { .. } | CopyBuffer { .. } | CopyTexture { .. } | Upload { .. } | Download { .. } | Barrier { .. } | Marker(_) => abi::QUEUE_COPY,
+            FillBuffer { .. } | CopyBuffer { .. } | CopyTexture { .. } | Upload { .. } | Download { .. } | Barrier { .. } | Predicate { .. } | Marker(_) => abi::QUEUE_COPY,
             QueryEnd { kind: QueryKind::Time, .. } => abi::QUEUE_COPY,
-            Root { compute: true, .. } | Heaps { .. } | Dispatch { .. } | Predicate { .. } | Pipeline(_) => abi::QUEUE_COMPUTE,
+            Root { compute: true, .. } | Heaps { .. } | Dispatch { .. } | Pipeline(_) => abi::QUEUE_COMPUTE,
             Indirect { layout, .. } if matches!(layout.last(), Some(IndirectArg::Dispatch)) => abi::QUEUE_COMPUTE,
             _ => abi::QUEUE_GRAPHICS,
         };

@@ -7762,7 +7762,7 @@ pub enum Command {
     Barrier { buffer: Option<Buffer>, texture: Option<Texture>, before: Use, after: Use },
     QueryBegin { kind: QueryKind, to: Buffer },
     QueryEnd { kind: QueryKind, to: Buffer }, // u64 results; Statistics: Direct3D 11's eleven
-    Predicate { from: Option<Buffer>, equal_zero: bool }, // skips draws while the u64 is (not) zero
+    Predicate { from: Option<Buffer>, equal_zero: bool }, // while the u64, read here, is (not) zero: skips draws, dispatches, indirects, copies, clears, fills and resolves
     Marker(String),
 }
 

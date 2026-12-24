@@ -663,6 +663,8 @@ name = "opos-soft"
 version = "0.1.0"
 dependencies = [
  "opos-crew",
+ "opos-gpu",
+ "opos-gpuscenes",
  "opos-gputypes",
  "opos-jit",
  "opos-raster",

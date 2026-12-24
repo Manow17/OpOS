@@ -724,13 +724,16 @@ pub fn queues(make: Make) {
     for c in [&clear, &resolve, &begin, &DRAW, &Command::StencilRef(0), &Command::Pipeline(r.draw.clone())] {
         assert_eq!((one(QUEUE_COMPUTE, c), one(QUEUE_COPY, c)), (NOT, NOT));
     }
-    for c in [&Command::Dispatch { groups: [1; 3] }, &Command::Pipeline(r.dispatch.clone()), &Command::Predicate { from: None, equal_zero: true }] {
+    for c in [&Command::Dispatch { groups: [1; 3] }, &Command::Pipeline(r.dispatch.clone())] {
         assert_eq!(one(QUEUE_COPY, c), NOT);
         assert_ne!(one(QUEUE_COMPUTE, c), NOT);
     }
     for queue in [QUEUE_GRAPHICS, QUEUE_COMPUTE, QUEUE_COPY] {
         assert_eq!(one(queue, &fill), None);
         assert_eq!(one(queue, &Command::QueryEnd { kind: QueryKind::Time, to: r.cut(0, 8) }), None);
+        for from in [None, Some(r.cut(0, 8))] {
+            assert_eq!(one(queue, &Command::Predicate { from, equal_zero: true }), None);
+        }
     }
     // A list runs on its own kind of queue, of its own device.
     let list = r.list(QUEUE_COPY, |l| l.push(fill.clone())).unwrap();
