@@ -1,26 +1,40 @@
 [package]
 name = "opos-gpu-apps"
-description = "Programs that draw through the graphics layer, for the exit tests"
+description = "Programs that draw through the graphics layer, for the exit tests: their scenes, tested on the host, and the programs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+autobins = false
+
+[features]
+# The scenes on the build host (`native`).
+host = ["opos-gpu/host"]
+
+[lib]
+bench = false
 
 [[bin]]
 name = "cubes"
-path = "src/cubes.rs"
+path = "src/programs/cubes.rs"
 test = false
 bench = false
 
 [[bin]]
 name = "particles"
-path = "src/particles.rs"
+path = "src/programs/particles.rs"
 test = false
 bench = false
 
 [[bin]]
 name = "gpuresize"
-path = "src/gpuresize.rs"
+path = "src/programs/gpuresize.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "gpudesk"
+path = "src/programs/gpudesk.rs"
 test = false
 bench = false
 
@@ -30,3 +44,6 @@ opos-dllmem = { path = "../../../win/dllmem" }
 opos-winabi = { path = "../../../win/abi" }
 opos-gpu = { path = "../../layer" }
 opos-shader = { path = "../../shader" }
+
+[dev-dependencies]
+opos-gpu = { path = "../../layer", features = ["host"] }
