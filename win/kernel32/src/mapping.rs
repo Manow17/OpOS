@@ -42,8 +42,6 @@ const PAGE_EXECUTE_WRITECOPY: u32 = 0x80;
 
 /// The SEC_* bits of CreateFileMapping's protection argument.
 const SEC_MASK: u32 = 0xFFF0_0000;
-const SEC_IMAGE: u32 = 0x0100_0000;
-const SEC_RESERVE: u32 = 0x0400_0000;
 const SEC_COMMIT: u32 = 0x0800_0000;
 const MEM_LARGE_PAGES: u32 = 0x2000_0000;
 const VIEW_SHARE: u32 = 1;
@@ -51,7 +49,8 @@ const VIEW_SHARE: u32 = 1;
 fn create(file: usize, sa: *const SecurityAttributes, protect: u32, high: u32, low: u32, name: &[u16]) -> usize {
     let page = protect & !SEC_MASK;
     let mut sec = protect & SEC_MASK;
-    if sec & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE) == 0 {
+    // Alone, SEC_NOCACHE and SEC_WRITECOMBINE are refused.
+    if sec == 0 {
         sec |= SEC_COMMIT;
     }
     // The access the mapping's protection lets views use.

@@ -4,7 +4,11 @@
 //! Kernel virtual layout:
 //! ```text
 //! 0xFFFF_8000_0000_0000  direct map of physical RAM (HHDM)
-//! 0xFFFF_C000_0000_0000  MMIO window (bump allocated)
+//! 0xFFFF_C000_0000_0000  MMIO window (bump allocated, never given back)
+//! 0xFFFF_C800_0000_0000  devices' memory that can be given back (device.rs)
+//! 0xFFFF_E000_0000_0000  kernel stacks (kstack.rs)
+//! 0xFFFF_E800_0000_0000  scan-outs in pieces, 64 places of 1 GiB
+//!                        (drivers/virtio_gpu/backing.rs)
 //! 0xFFFF_F000_0000_0000  scratch area used by self-tests
 //! 0xFFFF_FFFF_8000_0000  kernel image
 //! ```
@@ -14,6 +18,7 @@ use crate::arch::cpu;
 use crate::boot::{BootData, MAX_REGIONS};
 use crate::console;
 use crate::sync::SpinLock;
+use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod flags {
@@ -25,6 +30,10 @@ pub mod flags {
     pub const HUGE: u64 = 1 << 7;
     /// PAT bit position in a 4 KiB page-table entry.
     pub const PAT_4K: u64 = 1 << 7;
+    /// The same in the entry of a 2 MiB or 1 GiB page.
+    pub const PAT_LARGE: u64 = 1 << 12;
+    /// The bits that say how a 4 KiB page is cached.
+    pub const CACHE_4K: u64 = PAT_4K | PCD | PWT;
     pub const GLOBAL: u64 = 1 << 8;
     pub const NO_EXECUTE: u64 = 1 << 63;
 }
@@ -35,7 +44,7 @@ const MIB2: u64 = 2 << 20;
 const GIB: u64 = 1 << 30;
 
 pub const MMIO_BASE: u64 = 0xFFFF_C000_0000_0000;
-pub const MMIO_END: u64 = 0xFFFF_D000_0000_0000;
+pub const MMIO_END: u64 = 0xFFFF_C800_0000_0000;
 pub const SCRATCH_BASE: u64 = 0xFFFF_F000_0000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +80,7 @@ pub enum MapError {
     NotMapped,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cache {
     WriteBack,
     WriteCombining,
@@ -80,11 +89,20 @@ pub enum Cache {
 
 impl Cache {
     /// Cache-type bits for a 4 KiB entry, matching `cpu::PAT_VALUE`.
-    fn bits_4k(self) -> u64 {
+    pub const fn bits_4k(self) -> u64 {
         match self {
             Self::WriteBack => 0,
             Self::Uncached => PCD | PWT,                // PAT entry 3: UC
             Self::WriteCombining => PAT_4K | PCD | PWT, // PAT entry 7: WC
+        }
+    }
+
+    /// The same for an entry of a page of `size`: the PAT bit of a large
+    /// page is where a small page's address begins.
+    const fn bits(self, size: PageSize) -> u64 {
+        match (self, size) {
+            (Self::WriteCombining, PageSize::Size2M | PageSize::Size1G) => PAT_LARGE | PCD | PWT,
+            _ => self.bits_4k(),
         }
     }
 }
@@ -95,6 +113,14 @@ pub struct Translation {
     /// Flag bits of the leaf entry.
     pub flags: u64,
     pub size: PageSize,
+}
+
+impl Translation {
+    /// The cache kind the page is mapped with; None for one OpOS never uses.
+    pub fn cache(&self) -> Option<Cache> {
+        let pat = if self.size == PageSize::Size4K { PAT_4K } else { PAT_LARGE };
+        [Cache::WriteBack, Cache::WriteCombining, Cache::Uncached].into_iter().find(|c| self.flags & (pat | PCD | PWT) == c.bits(self.size))
+    }
 }
 
 static KERNEL_PML4: AtomicU64 = AtomicU64::new(0);
@@ -168,18 +194,23 @@ pub unsafe fn map_in(pml4: u64, virt: u64, phys: u64, size: PageSize, flags: u64
     Ok(())
 }
 
+/// The largest page that can map `phys` at `virt` with `left` bytes to go.
+fn largest_page(virt: u64, phys: u64, left: u64, allow_1g: bool) -> PageSize {
+    let fits = |size: u64| virt % size == 0 && phys % size == 0 && left >= size;
+    if allow_1g && fits(GIB) {
+        PageSize::Size1G
+    } else if fits(MIB2) {
+        PageSize::Size2M
+    } else {
+        PageSize::Size4K
+    }
+}
+
 /// Maps `[phys, phys + len)` at `virt` using the largest pages that fit.
 unsafe fn map_range_in(pml4: u64, mut virt: u64, mut phys: u64, len: u64, flags: u64, allow_1g: bool) -> Result<(), MapError> {
     let end = phys + len;
     while phys < end {
-        let rem = end - phys;
-        let size = if allow_1g && virt % GIB == 0 && phys % GIB == 0 && rem >= GIB {
-            PageSize::Size1G
-        } else if virt % MIB2 == 0 && phys % MIB2 == 0 && rem >= MIB2 {
-            PageSize::Size2M
-        } else {
-            PageSize::Size4K
-        };
+        let size = largest_page(virt, phys, end - phys, allow_1g);
         unsafe { map_in(pml4, virt, phys, size, flags)? };
         virt += size.bytes();
         phys += size.bytes();
@@ -204,7 +235,7 @@ pub unsafe fn translate_in(pml4: u64, virt: u64) -> Option<Translation> {
                 _ => PageSize::Size1G,
             };
             let mask = size.bytes() - 1;
-            return Some(Translation { phys: (v & ADDR_MASK & !mask) + (virt & mask), flags: v & !ADDR_MASK, size });
+            return Some(Translation { phys: (v & ADDR_MASK & !mask) + (virt & mask), flags: v & !(ADDR_MASK & !mask), size });
         }
         t = v & ADDR_MASK;
     }
@@ -258,6 +289,100 @@ pub fn map_mmio(phys: u64, len: u64, cache: Cache) -> u64 {
             .expect("map_mmio: mapping failed");
     }
     virt + offset
+}
+
+/// Maps `[phys, phys + len)`, whole pages of device memory, at `virt` with
+/// the largest pages that fit. After an error a part may be mapped: the
+/// caller takes it back with [`unmap_device`]. Not global, so that taking it
+/// back needs one flush.
+pub(super) fn map_device(virt: u64, phys: u64, len: u64, cache: Cache) -> Result<(), MapError> {
+    let _g = LOCK.lock();
+    let large = cpu::features().pages_1g;
+    let mut done = 0;
+    while done < len {
+        let size = largest_page(virt + done, phys + done, len - done, large);
+        // SAFETY: the kernel root is valid and the lock is held.
+        unsafe { map_in(kernel_pml4(), virt + done, phys + done, size, WRITABLE | nx() | cache.bits(size)) }?;
+        done += size.bytes();
+    }
+    Ok(())
+}
+
+/// Takes back what [`map_device`] mapped at `[virt, virt + len)`, and the
+/// page tables that are empty then. When it returns, no processor can reach
+/// the memory through these addresses. No spinlock may be held.
+pub(super) fn unmap_device(virt: u64, len: u64) {
+    let mut empty = 0;
+    {
+        let _g = LOCK.lock();
+        // SAFETY: the kernel root is valid and the lock is held; the caller
+        // owns the range.
+        unsafe { clear(kernel_pml4(), 4, virt, virt + len - 1, &mut empty) };
+    }
+    // Also the processors' caches of the tables themselves.
+    crate::smp::tlb_shootdown(crate::smp::FLUSH_ALL);
+    while empty != 0 {
+        let frame = empty;
+        // SAFETY: a detached table: nobody else reaches it any more.
+        empty = unsafe { table(frame).read() };
+        pmm::free_frame(frame);
+    }
+}
+
+/// Clears the entries of `[first, last]` in table `t` of `level` and below.
+/// A table left empty is taken out and put on the list `empty`, linked
+/// through its first entry: the address of a frame is an entry that is not
+/// present, so a processor that still walks the table finds nothing. The top
+/// tables stay: every address space shares them.
+///
+/// # Safety
+/// `t` must be a table of the kernel's half; the caller holds the lock, and
+/// no large page reaches out of the range.
+unsafe fn clear(t: u64, level: u32, first: u64, last: u64, empty: &mut u64) {
+    let span = 1u64 << (12 + 9 * (level - 1));
+    let mut at = first;
+    loop {
+        let end = (at | (span - 1)).min(last);
+        // SAFETY: page-table frames are reachable through the direct map.
+        unsafe {
+            let e = table(t).add(index(at, level));
+            let v = e.read();
+            if v & PRESENT != 0 {
+                if level == 1 || (level <= 3 && v & HUGE != 0) {
+                    e.write(0);
+                } else {
+                    let below = v & ADDR_MASK;
+                    clear(below, level - 1, at, end, empty);
+                    if level <= 3 && (0..512).all(|i| table(below).add(i).read() == 0) {
+                        e.write(0);
+                        table(below).write(*empty);
+                        *empty = below;
+                    }
+                }
+            }
+        }
+        if end == last {
+            return;
+        }
+        at = end + 1;
+    }
+}
+
+/// Writes back what the processors' caches hold of a frame, and drops it.
+///
+/// The direct map reaches every frame with ordinary caching. A frame a
+/// program maps in another way must not be in a cache before (what is dirty
+/// there would be written over the program's own writes later), and the
+/// kernel must not find old lines there when it looks at it again.
+pub fn flush_lines(frame: u64) {
+    /// The same on every x86-64 processor.
+    const LINE: usize = 64;
+    for at in (HHDM + frame..HHDM + frame + PAGE_SIZE).step_by(LINE) {
+        // SAFETY: the frame is in the direct map; no content changes.
+        unsafe { asm!("clflush [{}]", in(reg) at, options(nostack, preserves_flags)) };
+    }
+    // SAFETY: a fence.
+    unsafe { asm!("mfence", options(nostack, preserves_flags)) };
 }
 
 /// Returns a kernel pointer to `len` bytes of physical memory: the direct

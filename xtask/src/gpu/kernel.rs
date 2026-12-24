@@ -4,7 +4,8 @@
 //!
 //! `opos.test opos.gpustep` runs only these. The screen is virtio-gpu, there
 //! is a `pci-testdev` with a BAR of 8 GiB, and `opos.fakes` brings the test
-//! engine. Once the driver and the model of Xe-LP's engine are merged, the
+//! engine. One test runs again with memory behind that BAR, where the host
+//! has 12 GB to spare. Once the driver and the model of Xe-LP's engine are merged, the
 //! same tests run again over them (`opos.xe=model`, on the kernel built with
 //! the feature `xe-model`).
 
@@ -16,6 +17,11 @@ use std::time::Duration;
 /// The check that is the second start.
 const ON_THE_MODEL: &str = "20-kernel-tests-on-the-model";
 
+/// The test that writes and reads a large BAR, and the host's free memory it
+/// asks for: the BAR's 8 GiB, the machine's own and some to spare.
+const LARGE_BAR: &str = "devmem_large_bar_is_mapped";
+const LARGE_BAR_NEEDS: u64 = 12 << 30;
+
 /// Whether the kernel's tests run over Xe-LP's driver too.
 pub fn on_the_model() -> bool {
     waits::ready(ON_THE_MODEL)
@@ -24,33 +30,67 @@ pub fn on_the_model() -> bool {
 pub fn step(q: &Qemu, dir: &Path) -> Result<String, String> {
     crate::step("Kernel GPU tests in QEMU (virtio-gpu, a device with 8 GiB of memory space, the test engine)");
     let mut report = String::new();
-    let mut lines = start(q, dir, "opos.iso", "gpu-kernel", "", &mut report)?;
+    let only = crate::ktest_only();
+    let mut lines = start(q, dir, "opos.iso", "gpu-kernel", "", only.as_deref(), false, &mut report)?;
     if on_the_model() {
         crate::step("Kernel GPU tests in QEMU over Xe-LP's driver and the model of its engine");
-        lines.extend(start(q, dir, "opos-xe-model.iso", "gpu-kernel-xe", " opos.xe=model", &mut report)?);
+        lines.extend(start(q, dir, "opos-xe-model.iso", "gpu-kernel-xe", " opos.xe=model", only.as_deref(), false, &mut report)?);
         lines.push(waits::checked(ON_THE_MODEL));
     }
+    if only.as_ref().is_none_or(|o| o.split('+').any(|t| t == LARGE_BAR)) {
+        let free = free_memory();
+        if free >= LARGE_BAR_NEEDS {
+            crate::step("A BAR of 8 GiB written and read in QEMU");
+            start(q, dir, "opos.iso", "gpu-kernel-membar", " opos.membar", Some(LARGE_BAR), true, &mut report)?;
+        } else {
+            report.push_str(&format!("  NOT COMPARED: a BAR of 8 GiB written and read (needs 12 GiB of free memory, {:.1} are)\n", free as f64 / (1u64 << 30) as f64));
+        }
+    }
     // A few tests chosen by hand say nothing of the others.
-    if crate::ktest_only().is_none() {
+    if only.is_none() {
         waits::verdict("gpu-kernel", &lines)?;
     }
     Ok(report)
 }
 
-/// One start of `build/<iso>`; its serial lines, left in `<name>-serial.log`.
-fn start(q: &Qemu, dir: &Path, iso: &str, name: &str, words: &str, report: &mut String) -> Result<Vec<String>, String> {
-    let only = crate::ktest_only();
+/// The host's free physical memory in bytes.
+fn free_memory() -> u64 {
+    /// MEMORYSTATUSEX.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total: u64,
+        free: u64,
+        rest: [u64; 5],
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus { length: size_of::<MemoryStatus>() as u32, ..Default::default() };
+    // SAFETY: a structure of the size it names.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { 0 } else { status.free }
+}
+
+/// One start of `build/<iso>`, of all tests or `only` some, with or without
+/// memory behind the large BAR; its serial lines, left in
+/// `<name>-serial.log`.
+#[allow(clippy::too_many_arguments)]
+fn start(q: &Qemu, dir: &Path, iso: &str, name: &str, words: &str, only: Option<&str>, backed: bool, report: &mut String) -> Result<Vec<String>, String> {
     let port = qemu::free_port()?;
     let mut cmd = q.command(&Machine {
         iso: Some(dir.join(iso)),
-        cmdline: Some(format!("opos.test opos.gpustep opos.fakes opos.inject{words}{}", only.as_ref().map_or(String::new(), |o| format!(" opos.only={o}")))),
+        cmdline: Some(format!("opos.test opos.gpustep opos.fakes opos.inject{words}{}", only.map_or(String::new(), |o| format!(" opos.only={o}")))),
         debug_exit: true,
         qmp_port: Some(port),
         vars: dir.join(format!("{name}-vars.fd")),
-        testdev: Some(TestDevice { membar_gb: 8, backed: false }),
+        testdev: Some(TestDevice { membar_gb: 8, backed }),
         ..Machine::default()
     })?;
     cmd.args(qemu::usb_args_on(Display::VirtioGpu));
+    // A device that raises its interrupt when it is told to.
+    cmd.args(["-device", "edu"]);
     let mut s = Session::start(cmd, None, true)?;
     let mut problems = Vec::new();
     let (result, ..) = crate::serve_guest_tests(&mut s, port, &mut [], None, Duration::from_secs(300), &mut problems);

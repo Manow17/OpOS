@@ -10,6 +10,7 @@
 use crate::arch::port;
 use core::arch::asm;
 use crate::irq;
+use crate::mm::device::Mapping;
 use crate::mm::vmm::{self, Cache};
 use crate::sync::{RacyCell, SpinLock};
 use alloc::vec::Vec;
@@ -284,6 +285,8 @@ fn probe(a: Address) -> Function {
             write32(a, off, u32::MAX);
             let lo = read32(a, off) & !0xF;
             write32(a, off, v);
+            // The size is the lowest bit that sticks. From 4 GiB on that bit
+            // is in the upper half, and nothing of the lower half sticks.
             let (base, mask) = if wide && i + 1 < count {
                 let hi = read32(a, off + 4);
                 write32(a, off + 4, u32::MAX);
@@ -291,10 +294,10 @@ fn probe(a: Address) -> Function {
                 write32(a, off + 4, hi);
                 ((u64::from(hi) << 32) | u64::from(v & !0xF), (u64::from(mhi) << 32) | u64::from(lo))
             } else {
-                (u64::from(v & !0xF), u64::from(lo) | 0xFFFF_FFFF_0000_0000)
+                (u64::from(v & !0xF), if lo == 0 { 0 } else { u64::from(lo) | 0xFFFF_FFFF_0000_0000 })
             };
             let size = (!mask).wrapping_add(1);
-            if lo != 0 && base != 0 {
+            if mask != 0 && base != 0 {
                 f.bars[i] = Bar::Memory { base, size, prefetchable: v & 8 != 0 };
             }
             i += if wide { 2 } else { 1 };
@@ -379,10 +382,24 @@ impl Function {
         self.capabilities(id).first().copied()
     }
 
-    /// Maps memory BAR `i` (uncached) and returns its virtual address.
+    /// Maps memory BAR `i` (uncached) for good and returns its virtual
+    /// address and size.
     pub fn map_bar(&self, i: usize) -> Option<(u64, u64)> {
-        match self.bars.get(i)? {
-            Bar::Memory { base, size, .. } => Some((vmm::map_mmio(*base, *size, Cache::Uncached), *size)),
+        match *self.bars.get(i)? {
+            // In small pages this one would take megabytes of page tables.
+            Bar::Memory { base, size, .. } if size >= 1 << 30 => Some((Mapping::new(base, size, Cache::Uncached)?.keep(), size)),
+            Bar::Memory { base, size, .. } => Some((vmm::map_mmio(base, size, Cache::Uncached), size)),
+            _ => None,
+        }
+    }
+
+    /// Maps `len` bytes of memory BAR `i` from `offset` on, until the
+    /// mapping is dropped. None if they are not all in the BAR, or memory for
+    /// page tables is short. Only memory without side effects may be anything
+    /// but uncached.
+    pub fn map_bar_part(&self, i: usize, offset: u64, len: u64, cache: Cache) -> Option<Mapping> {
+        match *self.bars.get(i)? {
+            Bar::Memory { base, size, .. } if offset.checked_add(len).is_some_and(|end| end <= size) => Mapping::new(base + offset, len, cache),
             _ => None,
         }
     }

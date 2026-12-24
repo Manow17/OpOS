@@ -256,6 +256,17 @@ int main(int argc, char **argv)
     create(PAGE_READWRITE | SEC_COMMIT | SEC_RESERVE, 0, 0x1000, NULL);
     create(PAGE_READWRITE | SEC_IMAGE, 0, 0x1000, NULL);
     create(PAGE_READWRITE | SEC_NOCACHE, 0, 0x1000, NULL);
+    create(PAGE_READWRITE | SEC_WRITECOMBINE, 0, 0x1000, NULL);
+    /* With SEC_COMMIT they work. */
+    static const DWORD kinds[] = {SEC_NOCACHE, SEC_WRITECOMBINE};
+    for (int i = 0; i < 2; i++) {
+        HANDLE k = create(PAGE_READWRITE | SEC_COMMIT | kinds[i], 0, 0x1000, NULL);
+        char *v = map(k, FILE_MAP_WRITE, 0, 0, NULL);
+        strcpy(v, "written");
+        query(v, v, v);
+        UnmapViewOfFile(v);
+        CloseHandle(k);
+    }
     create(PAGE_READWRITE, 0x100, 0, NULL);
     create(PAGE_READWRITE, 0x7fffffff, 0, NULL);
 

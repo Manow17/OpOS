@@ -2,11 +2,12 @@
 //!
 //! A driver asks for a vector with [`allocate`] and gets a handler slot:
 //! the interrupt dispatcher calls `handler(context)` for that vector and
-//! sends the EOI afterwards. Device interrupts are delivered to the boot
-//! CPU for now (without interrupt remapping, only APIC IDs up to 254 can be
-//! the target of an MSI).
+//! sends the EOI afterwards. Interrupts go to the boot CPU, or to the one
+//! the driver chose with [`allocate_on`] (without interrupt remapping, only
+//! APIC IDs up to 254 can be the target of an MSI).
 
 use crate::arch::apic;
+use crate::percpu;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// Vectors handed out to devices. 0x30-0x4F are the kernel's own (timer,
@@ -27,10 +28,21 @@ pub struct Message {
     pub data: u32,
 }
 
-/// Allocates a vector that calls `handler(context)`. Returns None when all
-/// device vectors are taken.
+/// Allocates a vector that calls `handler(context)` on the boot CPU. Returns
+/// None when all device vectors are taken.
 pub fn allocate(handler: fn(usize), context: usize) -> Option<Message> {
-    let dest = crate::percpu::get(0).map_or_else(apic::id, |c| c.apic_id);
+    let dest = percpu::get(0).map_or_else(apic::id, |c| c.apic_id);
+    allocate_for(dest, handler, context)
+}
+
+/// The same with the interrupt sent to processor `cpu` (its index). None
+/// also if there is no such processor online, or no message can reach it.
+pub fn allocate_on(cpu: usize, handler: fn(usize), context: usize) -> Option<Message> {
+    let dest = percpu::online().find(|c| c.index == cpu)?.apic_id;
+    allocate_for(dest, handler, context)
+}
+
+fn allocate_for(dest: u32, handler: fn(usize), context: usize) -> Option<Message> {
     if dest > 254 {
         return None;
     }
