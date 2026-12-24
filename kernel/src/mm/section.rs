@@ -21,8 +21,12 @@
 //! * Reads through the file's handles take the pages in memory from
 //!   memory, and writes update them. The file's data lock orders writes,
 //!   size changes and page reads, so a page read in never misses a write.
+//! * A segment of memory may be uncached or write-combining: every view maps
+//!   its pages so, whatever it asks for itself (as on Windows), and no page
+//!   is ever mapped in two ways.
 
 use super::aspace::{self, prot};
+use super::vmm::{self, Cache};
 use super::{HHDM, PAGE_SIZE, pmm};
 use crate::fs::File;
 use crate::ntstatus::*;
@@ -47,6 +51,8 @@ pub struct Segment {
     /// Sections using a file's segment; the last one unlinks it from the
     /// file. Changed under the file's data lock.
     users: AtomicUsize,
+    /// How programs' views map the pages (a file's: always cached).
+    pub cache: Cache,
 }
 
 struct State {
@@ -74,7 +80,7 @@ fn page_slice<'a>(frame: u64) -> &'a mut [u8] {
 }
 
 impl Segment {
-    fn new(file: Option<Arc<File>>, pages: u64, reserve: bool) -> Result<Arc<Segment>, NtStatus> {
+    fn new(file: Option<Arc<File>>, pages: u64, reserve: bool, cache: Cache) -> Result<Arc<Segment>, NtStatus> {
         let n = usize::try_from(pages).map_err(|_| SECTION_TOO_BIG)?;
         // Nine bytes of kernel heap per page: never from the kernel's
         // reserve, and failure is an error.
@@ -87,16 +93,16 @@ impl Segment {
         }
         frames.resize(n, 0);
         flags.resize(n, 0);
-        Ok(Arc::new(Segment { file, reserve, state: SpinLock::new(State { frames, flags, charged: 0 }), users: AtomicUsize::new(0) }))
+        Ok(Arc::new(Segment { file, reserve, state: SpinLock::new(State { frames, flags, charged: 0 }), users: AtomicUsize::new(0), cache }))
     }
 
     /// A segment of `pages` pages of memory; without `reserve` they are all
     /// charged now (STATUS_COMMITMENT_LIMIT when they do not fit).
-    pub fn memory(pages: u64, reserve: bool) -> Result<Arc<Segment>, NtStatus> {
+    pub fn memory(pages: u64, reserve: bool, cache: Cache) -> Result<Arc<Segment>, NtStatus> {
         if !reserve {
             aspace::charge_pages(pages)?;
         }
-        match Self::new(None, pages, reserve) {
+        match Self::new(None, pages, reserve, cache) {
             Ok(s) => {
                 s.state.lock().charged = if reserve { 0 } else { pages };
                 Ok(s)
@@ -114,7 +120,7 @@ impl Segment {
     /// start, below physical address `limit`: a device plays them. Their
     /// frames, in order, stay the same until the segment is dropped.
     pub fn resident(pages: u64, limit: u64) -> Result<(Arc<Segment>, Vec<u64>), NtStatus> {
-        let segment = Self::memory(pages, false)?;
+        let segment = Self::memory(pages, false, Cache::WriteBack)?;
         let mut frames = Vec::new();
         frames.try_reserve_exact(pages as usize).map_err(|_| INSUFFICIENT_RESOURCES)?;
         for _ in 0..pages {
@@ -178,6 +184,9 @@ impl Segment {
         } else {
             // Charged when committed.
             let Some(new) = pmm::alloc_user_frame() else { return Lookup::NoMemory };
+            if self.cache != Cache::WriteBack {
+                vmm::flush_lines(new);
+            }
             st.frames[i as usize] = new;
             new
         };
@@ -368,7 +377,12 @@ pub struct DataSection {
 impl DataSection {
     /// A section of `size` bytes of memory.
     pub fn memory(size: u64, prot: u32, reserve: bool) -> Result<Arc<DataSection>, NtStatus> {
-        let segment = Segment::memory(size.div_ceil(PAGE_SIZE), reserve)?;
+        Self::memory_cached(size, prot, reserve, Cache::WriteBack)
+    }
+
+    /// The same, mapped with `cache` by every view.
+    pub fn memory_cached(size: u64, prot: u32, reserve: bool, cache: Cache) -> Result<Arc<DataSection>, NtStatus> {
+        let segment = Segment::memory(size.div_ceil(PAGE_SIZE), reserve, cache)?;
         Ok(Arc::new(DataSection { segment, size, prot, pages: Pages::Plain, _file: None }))
     }
 
@@ -418,7 +432,7 @@ impl DataSection {
                 s
             }
             None => {
-                let s = Segment::new(Some(file.twin()), pages, false)?;
+                let s = Segment::new(Some(file.twin()), pages, false, Cache::WriteBack)?;
                 drop(file.set_mapping(Some(s.clone())));
                 s
             }
@@ -444,7 +458,8 @@ pub struct View {
     pub section: Arc<DataSection>,
     /// The segment page the view starts at.
     pub first: u64,
-    /// The protection it was mapped with (VirtualQuery's AllocationProtect).
+    /// The protection it was mapped with; it may ask for a cache kind
+    /// (PAGE_NOCACHE, PAGE_WRITECOMBINE).
     pub prot: u32,
 }
 
@@ -466,7 +481,7 @@ impl View {
             prot::EXECUTE_WRITECOPY => prot::WRITECOPY,
             other => other,
         };
-        let view = match self.prot {
+        let view = match self.prot & prot::ACCESS {
             prot::EXECUTE_READ => prot::READONLY,
             prot::EXECUTE_READWRITE => prot::READWRITE,
             prot::EXECUTE_WRITECOPY => prot::WRITECOPY,

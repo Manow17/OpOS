@@ -14,6 +14,11 @@
 //!   address, with a protection that the handle's access and the section's
 //!   protection allow.
 //!
+//! * SEC_NOCACHE and SEC_WRITECOMBINE give all views of a section of memory
+//!   that cache kind; for a file they mean nothing (on Windows they do for
+//!   one that nobody has read, written or mapped yet). What a view asks for
+//!   itself (PAGE_NOCACHE, PAGE_WRITECOMBINE) hardly matters: mm/aspace.rs.
+//!
 //! Handles carry their access (SECTION_MAP_READ, _WRITE, _EXECUTE), which
 //! Windows checks when a view is mapped. Views go only into the calling
 //! process.
@@ -22,9 +27,10 @@ use super::sync::{attributes, give};
 use super::{SysResult, arg, object, own_process};
 use crate::fs;
 use crate::mm::PAGE_SIZE;
-use crate::mm::aspace::{GRANULARITY, USER_LIMIT, prot};
+use crate::mm::aspace::{GRANULARITY, USER_LIMIT, prot, split};
 use crate::mm::section::{DataSection, View};
 use crate::mm::uaccess::{read, write};
+use crate::mm::vmm::Cache;
 use crate::ntstatus::*;
 use crate::proc::Process;
 use crate::proc::handle::Object;
@@ -72,6 +78,8 @@ const MEM_LARGE_PAGES: u32 = 0x2000_0000;
 
 /// STATUS_IMAGE_NOT_AT_BASE (a success code).
 const IMAGE_NOT_AT_BASE: NtStatus = 0x4000_0003;
+/// STATUS_INVALID_PARAMETER_6: the allocation attributes.
+const INVALID_PARAMETER_6: NtStatus = 0xC000_00F4_u32 as NtStatus;
 
 /// Expands generic rights into section rights.
 pub fn map_access(a: u32) -> u32 {
@@ -142,6 +150,18 @@ pub fn create_section(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) ->
     if (reserve && attrs & SEC_COMMIT != 0) || attrs & !(SEC_FILE | SEC_RESERVE | SEC_COMMIT | SEC_NOCACHE | SEC_WRITECOMBINE | SEC_LARGE_PAGES) != 0 {
         return Err(INVALID_PARAMETER);
     }
+    // Both kinds: uncached. A kind needs SEC_COMMIT or SEC_RESERVE.
+    let cache = match (attrs & SEC_NOCACHE != 0, attrs & SEC_WRITECOMBINE != 0) {
+        (false, false) => Cache::WriteBack,
+        (true, _) => Cache::Uncached,
+        (false, true) => Cache::WriteCombining,
+    };
+    if cache != Cache::WriteBack && attrs & (SEC_COMMIT | SEC_RESERVE) == 0 {
+        return Err(INVALID_PARAMETER_6);
+    }
+    if cache == Cache::WriteCombining && executable(protect) {
+        return Err(INVALID_PAGE_PROTECTION);
+    }
     let size = if size_ptr == 0 { 0 } else { u64::try_from(read::<i64>(size_ptr)?).map_err(|_| INVALID_PARAMETER_4)? };
     let access = map_access(access);
     // A section of that name already there is opened (OBJ_OPENIF), and
@@ -163,13 +183,13 @@ pub fn create_section(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) ->
     }
     let data = if file == 0 {
         // Memory ("backed by the page file").
-        if attrs & (SEC_NOCACHE | SEC_WRITECOMBINE | SEC_LARGE_PAGES) != 0 || size == 0 {
+        if attrs & SEC_LARGE_PAGES != 0 || size == 0 {
             return Err(INVALID_PARAMETER);
         }
         if size > USER_LIMIT {
             return Err(SECTION_TOO_BIG);
         }
-        DataSection::memory(size, protect, reserve)?
+        DataSection::memory_cached(size, protect, reserve, cache)?
     } else {
         let Object::File(file) = object(p, file)? else { return Err(OBJECT_TYPE_MISMATCH) };
         if file.dir {
@@ -247,9 +267,8 @@ pub fn map_view(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
             }
             // A view may also have no access at all (MapViewOfFile with an
             // access of 0); a section may not.
-            if !valid(protect) && protect != prot::NOACCESS {
-                return Err(INVALID_PAGE_PROTECTION);
-            }
+            let asked = protect;
+            let (protect, _) = split(asked).filter(|&(p, _)| valid(p) || p == prot::NOACCESS).ok_or(INVALID_PAGE_PROTECTION)?;
             // The handle's access first, then the section's protection.
             let mut need = if data_part(protect) == prot::READWRITE { SECTION_MAP_WRITE } else { SECTION_MAP_READ };
             if executable(protect) {
@@ -281,7 +300,7 @@ pub fn map_view(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
             if commit != 0 {
                 d.segment.commit(first, first + commit.min(len).div_ceil(PAGE_SIZE))?;
             }
-            let view = Arc::new(View { section: d.clone(), first, prot: protect });
+            let view = Arc::new(View { section: d.clone(), first, prot: asked });
             let base = p.aspace.map_view(view, (want != 0).then_some(want), pages)?;
             let undo = |e| {
                 drop(p.aspace.unmap_view(base));

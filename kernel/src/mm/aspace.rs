@@ -12,6 +12,11 @@
 //!   pages and user page tables never come out of the kernel reserve.
 //! * Executable images are mapped from a shared, read-only template; a
 //!   write to a writable image page copies it first (copy-on-write).
+//! * Every page has a cache kind, as on Windows: a program's own memory the
+//!   one it was reserved with (PAGE_NOCACHE, PAGE_WRITECOMBINE), a view's
+//!   shared pages their section's, also once they are copied. A kind that
+//!   only the view asked for is shown until a page is touched, and becomes
+//!   true for a copy of a page that nobody had touched before.
 //! * Stack regions grow on demand; their lowest page is a guard whose
 //!   touch means stack overflow.
 //!
@@ -21,7 +26,7 @@
 //! lock in fixed-size batches and done after it, so freeing memory never
 //! needs to allocate any.
 
-use super::vmm::{self, ADDR_MASK, flags::*};
+use super::vmm::{self, ADDR_MASK, Cache, flags::*};
 use super::{HHDM, PAGE_SIZE, pmm};
 use crate::ntstatus::*;
 use super::section::{Lookup, Segment, View};
@@ -61,12 +66,22 @@ pub mod prot {
     pub const EXECUTE_READ: u32 = 0x20;
     pub const EXECUTE_READWRITE: u32 = 0x40;
     pub const EXECUTE_WRITECOPY: u32 = 0x80;
+    /// One of the above.
+    pub const ACCESS: u32 = 0xFF;
+    /// With one of the above: the cache kind.
+    pub const NOCACHE: u32 = 0x200;
+    pub const WRITECOMBINE: u32 = 0x400;
 }
 
 const PROTS: [u32; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
 const COMMITTED: u8 = 0x80;
+/// In a page's state: the index of its protection, and its cache kind.
+const PROT_INDEX: u8 = 0x0F;
+const UNCACHED: u8 = 0x10;
+const COMBINED: u8 = 0x20;
 /// Software bit in a non-present entry: the frame is still owned by this
-/// page, which is just PAGE_NOACCESS right now (contents are kept).
+/// page, which is PAGE_NOACCESS right now, or about to change its cache kind
+/// (contents are kept). The entry's cache bits say how it was mapped.
 const PROT_NONE: u64 = 1 << 9;
 
 /// True if the entry owns a frame (mapped, or kept while PAGE_NOACCESS).
@@ -76,6 +91,55 @@ fn owns_frame(v: u64) -> bool {
 
 fn prot_index(p: u32) -> Option<u8> {
     PROTS.iter().position(|&x| x == p).map(|i| i as u8)
+}
+
+/// Splits a protection into the access and the cache kind it asks for. None
+/// for what Windows refuses: an unknown access or bit, both kinds, a kind
+/// for PAGE_NOACCESS, and write-combining for code.
+pub fn split(p: u32) -> Option<(u32, Cache)> {
+    let access = p & prot::ACCESS;
+    prot_index(access)?;
+    let cache = match p & !prot::ACCESS {
+        0 => Cache::WriteBack,
+        prot::NOCACHE if access != prot::NOACCESS => Cache::Uncached,
+        prot::WRITECOMBINE if access != prot::NOACCESS && !executable(access) => Cache::WriteCombining,
+        _ => return None,
+    };
+    Some((access, cache))
+}
+
+/// The bit a protection has for `cache`.
+fn modifier(cache: Cache) -> u32 {
+    match cache {
+        Cache::WriteBack => 0,
+        Cache::Uncached => prot::NOCACHE,
+        Cache::WriteCombining => prot::WRITECOMBINE,
+    }
+}
+
+/// A page's state with protection `pidx` and `cache`, not committed.
+/// PAGE_NOACCESS has no cache kind.
+fn state(pidx: u8, cache: Cache) -> u8 {
+    pidx | match cache {
+        _ if PROTS[usize::from(pidx)] == prot::NOACCESS => 0,
+        Cache::WriteBack => 0,
+        Cache::Uncached => UNCACHED,
+        Cache::WriteCombining => COMBINED,
+    }
+}
+
+/// The cache kind in a page's state.
+fn cache_of(state: u8) -> Cache {
+    match state & (UNCACHED | COMBINED) {
+        0 => Cache::WriteBack,
+        UNCACHED => Cache::Uncached,
+        _ => Cache::WriteCombining,
+    }
+}
+
+/// The protection of a page's state, as VirtualQuery shows it.
+fn shown(state: u8) -> u32 {
+    PROTS[usize::from(state & PROT_INDEX)] | modifier(cache_of(state))
 }
 
 fn writable(p: u32) -> bool {
@@ -177,13 +241,17 @@ struct Region {
     start: u64,
     end: u64,
     kind: Kind,
-    /// Per page: `COMMITTED` plus the index of its protection in `PROTS`.
+    /// Per page: `COMMITTED` plus the index of its protection in `PROTS`
+    /// and its cache kind.
     pages: Vec<u8>,
     /// Being released: it still occupies its range, but nothing may use it.
     dying: bool,
     /// The protection the region was reserved with (VirtualQuery's
     /// AllocationProtect).
     alloc_prot: u32,
+    /// The cache kind of the reservation or the view's section, which a page
+    /// takes with a new protection.
+    cache: Cache,
     /// Pages charged for this region's possible private copies (views; an
     /// image's charge follows from its protections).
     copies: u64,
@@ -196,7 +264,22 @@ impl Region {
 
     fn prot(&self, i: usize) -> Option<u32> {
         let b = self.pages[i];
-        (b & COMMITTED != 0).then(|| PROTS[usize::from(b & 0x0F)])
+        (b & COMMITTED != 0).then(|| PROTS[usize::from(b & PROT_INDEX)])
+    }
+
+    /// True if page `i` of a view, whose entry is `v`, is a copy of the
+    /// section's page.
+    fn is_copy(&self, i: usize, v: u64) -> bool {
+        matches!(&self.kind, Kind::View(view) if owns_frame(v) && view.section.segment.frame(view.first + i as u64) != v & ADDR_MASK)
+    }
+
+    /// The protection and the cache kind that page `i`, whose entry is `v`,
+    /// has when a program asks for `p`: the region's kind, but a copy keeps
+    /// the one it got, and is not copied again.
+    fn protected(&self, i: usize, v: u64, p: u32) -> (u32, Cache) {
+        let copy = self.is_copy(i, v);
+        let now = cache_of(self.pages[i]);
+        (if copy { copied(p) } else { p }, if copy && now != Cache::WriteBack { now } else { self.cache })
     }
 
     /// Committed pages among page indices `[from, to)`.
@@ -565,7 +648,8 @@ impl AddressSpace {
 
     /// NtAllocateVirtualMemory. Returns the (base, size) actually covered.
     pub fn allocate(&self, base: u64, size: u64, alloc_type: u32, protect: u32, kind: Kind) -> Result<(u64, u64), NtStatus> {
-        let pidx = prot_index(protect).ok_or(INVALID_PAGE_PROTECTION)?;
+        let (access, cache) = split(protect).filter(|&(a, c)| c == Cache::WriteBack || !copy_on_write(a)).ok_or(INVALID_PAGE_PROTECTION)?;
+        let pidx = prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?;
         let reserve = alloc_type & MEM_RESERVE != 0;
         let commit = alloc_type & MEM_COMMIT != 0;
         if size == 0 || alloc_type & !(MEM_RESERVE | MEM_COMMIT) != 0 || !(reserve || commit) {
@@ -610,8 +694,9 @@ impl AddressSpace {
                 if commit {
                     self.charge(n as u64)?;
                 }
-                pages.resize(n, if commit { COMMITTED | pidx } else { pidx });
-                regions.insert(start, Region { start, end: start + len, kind, pages, dying: false, alloc_prot: protect, copies: 0 });
+                let page = state(pidx, cache);
+                pages.resize(n, if commit { COMMITTED | page } else { page });
+                regions.insert(start, Region { start, end: start + len, kind, pages, dying: false, alloc_prot: protect, cache, copies: 0 });
                 self.reserved.fetch_add(len, Ordering::Relaxed);
                 self.note_reserved();
                 Ok((start, len))
@@ -631,22 +716,27 @@ impl AddressSpace {
                     // Committing in a view commits the section's pages
                     // (SEC_RESERVE), for every view of it; their
                     // protections stay.
-                    if !v.allows(protect) || protect == prot::NOACCESS {
+                    if !v.allows(access) || access == prot::NOACCESS || cache != Cache::WriteBack {
                         return Err(INVALID_PAGE_PROTECTION);
                     }
                     v.section.segment.commit(v.first + from as u64, v.first + to as u64)?;
                     return Ok((start, end - start));
                 }
+                // The kind is the reservation's, whatever is asked for now.
+                let cache = r.cache;
+                if cache == Cache::WriteCombining && executable(access) {
+                    return Err(INVALID_PAGE_PROTECTION);
+                }
                 self.charge((to - from) as u64 - r.committed(from, to))?;
                 for i in from..to {
-                    r.pages[i] = COMMITTED | pidx;
+                    r.pages[i] = COMMITTED | state(pidx, cache);
                     let va = r.start + i as u64 * PAGE_SIZE;
                     // Pages already backed take the new protection now.
                     // SAFETY: our own page tables, serialised by the lock.
                     if let Ok(pte) = unsafe { self.leaf(va) } {
                         let v = unsafe { pte.read() };
                         if owns_frame(v) {
-                            unsafe { pte.write(Self::entry_for(v & ADDR_MASK, protect)) };
+                            unsafe { pte.write(Self::entry_for(v, access, cache)) };
                             d.flush(va);
                         }
                     }
@@ -726,7 +816,7 @@ impl AddressSpace {
 
     /// NtProtectVirtualMemory. Returns (base, size, old protection).
     pub fn protect(&self, base: u64, size: u64, protect: u32) -> Result<(u64, u64, u32), NtStatus> {
-        let pidx = prot_index(protect).ok_or(INVALID_PAGE_PROTECTION)?;
+        let (protect, asked) = split(protect).ok_or(INVALID_PAGE_PROTECTION)?;
         if size == 0 {
             return Err(INVALID_PARAMETER);
         }
@@ -743,6 +833,14 @@ impl AddressSpace {
             if (from..to).any(|i| r.pages[i] & COMMITTED == 0) {
                 return Err(NOT_COMMITTED);
             }
+            // A cache kind asked for here is refused for images and views,
+            // and changes nothing in a program's own memory.
+            if asked != Cache::WriteBack && (matches!(r.kind, Kind::Image(_) | Kind::View(_)) || copy_on_write(protect)) {
+                return Err(INVALID_PARAMETER_4);
+            }
+            if r.cache == Cache::WriteCombining && executable(protect) {
+                return Err(INVALID_PAGE_PROTECTION);
+            }
             if let Kind::View(v) = &r.kind {
                 if !v.allows(protect) {
                     return Err(SECTION_PROTECTION);
@@ -752,17 +850,16 @@ impl AddressSpace {
                     return Err(NOT_COMMITTED);
                 }
             }
-            let old = r.prot(from).unwrap_or(prot::NOACCESS);
+            let old = shown(r.pages[from]);
             for i in from..to {
-                r.pages[i] = COMMITTED | pidx;
                 let va = r.start + i as u64 * PAGE_SIZE;
                 // SAFETY: our own page tables, serialised by the lock.
-                if let Ok(pte) = unsafe { self.leaf(va) } {
-                    let v = unsafe { pte.read() };
-                    if owns_frame(v) {
-                        unsafe { pte.write(Self::entry_for(v & ADDR_MASK, protect)) };
-                        d.flush(va);
-                    }
+                let entry = unsafe { self.leaf(va) }.map(|pte| (pte, unsafe { pte.read() }));
+                let (access, cache) = r.protected(i, entry.map_or(0, |(_, v)| v), protect);
+                r.pages[i] = COMMITTED | state(prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?, cache);
+                if let Ok((pte, v)) = entry && owns_frame(v) {
+                    unsafe { pte.write(Self::entry_for(v, access, cache)) };
+                    d.flush(va);
                 }
             }
             Ok((start, end - start, old))
@@ -771,13 +868,17 @@ impl AddressSpace {
         result
     }
 
-    /// The page-table entry for an owned `frame` with protection `p`.
-    /// Shared frames stay read-only so a write copies them first.
-    fn entry_for(frame: u64, p: u32) -> u64 {
-        if p == prot::NOACCESS {
-            frame | PROT_NONE
+    /// The page-table entry for the frame that `old`, an entry that owns it,
+    /// maps, with protection `p`. Shared frames stay read-only so a write
+    /// copies them first. A frame that is to be cached in another way than it
+    /// was is left to the next fault: every processor must have dropped the
+    /// old translation before its lines leave the caches.
+    fn entry_for(old: u64, p: u32, cache: Cache) -> u64 {
+        let (frame, was) = (old & ADDR_MASK, old & CACHE_4K);
+        if p == prot::NOACCESS || was != cache.bits_4k() {
+            frame | was | PROT_NONE
         } else {
-            frame | pte_flags(p, pmm::frame_refs(frame) == 1)
+            frame | was | pte_flags(p, pmm::frame_refs(frame) == 1)
         }
     }
 
@@ -805,7 +906,7 @@ impl AddressSpace {
             return Err(CONFLICTING_ADDRESSES);
         }
         self.charge(copies)?;
-        regions.insert(start, Region { start, end, kind: Kind::Image(image.clone()), pages, dying: false, alloc_prot: prot::EXECUTE_WRITECOPY, copies });
+        regions.insert(start, Region { start, end, kind: Kind::Image(image.clone()), pages, dying: false, alloc_prot: prot::EXECUTE_WRITECOPY, cache: Cache::WriteBack, copies });
         self.reserved.fetch_add(end - start, Ordering::Relaxed);
         self.note_reserved();
         Ok(())
@@ -824,11 +925,19 @@ impl AddressSpace {
         if !pmm::user_headroom(n.div_ceil(PAGE_SIZE as usize) + 1) {
             return Err(NO_MEMORY);
         }
-        let pidx = prot_index(view.prot).ok_or(INVALID_PAGE_PROTECTION)?;
-        let mut state = Vec::new();
-        state.try_reserve_exact(n).map_err(|_| NO_MEMORY)?;
-        state.resize(n, COMMITTED | pidx);
-        let copies = if copy_on_write(view.prot) { pages } else { 0 };
+        // The section's cache kind goes before the one asked for. A view
+        // without access has none, so such a section refuses it.
+        let (access, asked) = split(view.prot).ok_or(INVALID_PAGE_PROTECTION)?;
+        let cache = view.section.segment.cache;
+        if cache != Cache::WriteBack && access == prot::NOACCESS {
+            return Err(INVALID_PAGE_PROTECTION);
+        }
+        let first = if cache == Cache::WriteBack { asked } else { cache };
+        let pidx = prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?;
+        let mut pages_state = Vec::new();
+        pages_state.try_reserve_exact(n).map_err(|_| NO_MEMORY)?;
+        pages_state.resize(n, COMMITTED | state(pidx, first));
+        let copies = if copy_on_write(access) { pages } else { 0 };
         let mut regions = self.regions.lock();
         let start = match base {
             Some(b) => {
@@ -843,8 +952,8 @@ impl AddressSpace {
             return Err(NO_MEMORY);
         }
         self.charge(copies)?;
-        let alloc_prot = view.prot;
-        regions.insert(start, Region { start, end: start + len, kind: Kind::View(view), pages: state, dying: false, alloc_prot, copies });
+        let alloc_prot = access | modifier(first);
+        regions.insert(start, Region { start, end: start + len, kind: Kind::View(view), pages: pages_state, dying: false, alloc_prot, cache, copies });
         self.reserved.fetch_add(len, Ordering::Relaxed);
         self.note_reserved();
         Ok(start)
@@ -968,6 +1077,7 @@ impl AddressSpace {
             if p == prot::NOACCESS || (write && !writable(p)) || (exec && !executable(p)) {
                 return Ok(Fault::AccessViolation);
             }
+            let cache = cache_of(r.pages[i]);
             // A view's page of its segment.
             let view = match &r.kind {
                 Kind::View(v) => Some((v.section.segment.clone(), v.first + i as u64)),
@@ -984,11 +1094,23 @@ impl AddressSpace {
             let v = unsafe { pte.read() };
             if v & PROT_NONE != 0 {
                 // The page is accessible again (protect changed it while it
-                // was not mapped present): map the frame it kept.
-                unsafe { pte.write(Self::entry_for(v & ADDR_MASK, p)) };
+                // was not mapped present), or cached in another way: map the
+                // frame it kept.
+                let frame = v & ADDR_MASK;
+                if v & CACHE_4K != cache.bits_4k() {
+                    vmm::flush_lines(frame);
+                }
+                unsafe { pte.write(Self::entry_for(frame | cache.bits_4k(), p, cache)) };
                 Fault::Handled
             } else if v & PRESENT == 0 {
-                // First touch.
+                // First touch. A view's page is mapped as its section's are,
+                // and shows it from now on, unless this write is about to
+                // copy one that nobody has touched.
+                let (cache, shows) = match &view {
+                    Some((seg, si)) if write && copy_on_write(p) && !seg.is_file() && seg.frame(*si) == 0 => (seg.cache, cache),
+                    Some((seg, _)) => (seg.cache, seg.cache),
+                    None => (cache, cache),
+                };
                 let (frame, own) = match (&r.kind, &view) {
                     (Kind::Image(img), _) => {
                         let f = img.frame(i);
@@ -1017,7 +1139,11 @@ impl AddressSpace {
                         None => return Ok(Fault::NoMemory),
                     },
                 };
-                unsafe { pte.write(frame | pte_flags(p, own)) };
+                if view.is_none() && cache != Cache::WriteBack {
+                    vmm::flush_lines(frame);
+                }
+                unsafe { pte.write(frame | pte_flags(p, own) | cache.bits_4k()) };
+                r.pages[i] = COMMITTED | state(r.pages[i] & PROT_INDEX, shows);
                 Fault::Handled
             } else if write && v & WRITABLE == 0 {
                 let old = v & ADDR_MASK;
@@ -1035,23 +1161,29 @@ impl AddressSpace {
                 } else {
                     // Copy-on-write. A view made copy-on-write by protect
                     // was not charged for its copies when it was mapped.
-                    if shared && r.alloc_prot != p && !copy_on_write(r.alloc_prot) {
+                    if shared && r.alloc_prot & prot::ACCESS != p && !copy_on_write(r.alloc_prot & prot::ACCESS) {
                         if self.charge(1).is_err() {
                             return Ok(Fault::NoMemory);
                         }
                         r.copies += 1;
                     }
                     let Some(new) = pmm::alloc_user_frame() else { return Ok(Fault::NoMemory) };
+                    if v & CACHE_4K != 0 {
+                        vmm::flush_lines(old);
+                    }
                     // SAFETY: both frames are in the direct map.
                     unsafe {
                         core::ptr::copy_nonoverlapping((HHDM + old) as *const u8, (HHDM + new) as *mut u8, PAGE_SIZE as usize);
-                        pte.write(new | pte_flags(p, true));
+                        if cache != Cache::WriteBack {
+                            vmm::flush_lines(new);
+                        }
+                        pte.write(new | pte_flags(p, true) | cache.bits_4k());
                     }
                     d.release(old);
                     // A view's copied page is private now, as VirtualQuery
                     // shows (PAGE_WRITECOPY becomes PAGE_READWRITE).
                     if view.is_some() {
-                        r.pages[i] = COMMITTED | prot_index(copied(p)).unwrap_or(0);
+                        r.pages[i] = COMMITTED | state(prot_index(copied(p)).unwrap_or(0), cache);
                     }
                 }
                 d.flush(va);
@@ -1086,8 +1218,15 @@ impl AddressSpace {
                             // Writable means this page's own frame (copy-on-write
                             // is resolved); the lock keeps it from being freed.
                             let dst = HHDM + (v & ADDR_MASK) + addr % PAGE_SIZE;
+                            let around = v & CACHE_4K != 0;
+                            if around {
+                                vmm::flush_lines(v & ADDR_MASK);
+                            }
                             // SAFETY: `n` bytes fit in the rest of this page.
                             unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), dst as *mut u8, n) };
+                            if around {
+                                vmm::flush_lines(v & ADDR_MASK);
+                            }
                             break;
                         }
                     }
@@ -1101,6 +1240,13 @@ impl AddressSpace {
             done += n;
         }
         Ok(())
+    }
+
+    /// The page-table entry of a user address, if mapped (self-tests).
+    pub fn mapped(&self, va: u64) -> Option<vmm::Translation> {
+        let _g = self.regions.lock();
+        // SAFETY: our own page tables, serialised by the lock.
+        unsafe { vmm::translate_in(self.pml4, va) }
     }
 
     /// Physical address behind a user address, if mapped.
@@ -1141,7 +1287,7 @@ impl AddressSpace {
                     allocation_protect: r.alloc_prot,
                     size: run * PAGE_SIZE,
                     state: if committed { MEM_COMMIT } else { MEM_RESERVE },
-                    protect: if committed { PROTS[usize::from(b & 0x0F)] } else { 0 },
+                    protect: if committed { shown(b) } else { 0 },
                     kind: match r.kind {
                         Kind::Image(_) => MEM_IMAGE,
                         Kind::View(_) => MEM_MAPPED,
