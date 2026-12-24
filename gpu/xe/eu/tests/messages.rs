@@ -167,6 +167,12 @@ fn scratch_memory_and_whole_addresses() {
     let data = [[1; 8], [2; 8], [3; 8], [4; 8]];
     port(&ram, PORT1, 0x19 << 14 | 2 << 12 | 255, 0xff, &[&at[..], &data[..]].concat(), 0).unwrap();
     assert_eq!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &at, 4).unwrap(), data);
+    // Not from two regions of 4 GiB, unless a slot does not run.
+    let mut two = at.clone();
+    two[1][7] = 1;
+    assert!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &two, 4).is_err());
+    assert!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0x7f, &two, 4).is_ok());
+    assert!(port(&ram, PORT1, 0x10 << 14 | 2 << 8 | 255, 0xff, &two, 2).is_err());
     // Long numbers, scattered.
     let got = port(&ram, PORT1, 0x10 << 14 | 2 << 8 | 255, 0xff, &at, 2).unwrap();
     assert_eq!(got, [[1, 2, 1, 2, 1, 2, 1, 2]; 2]);

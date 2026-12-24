@@ -180,7 +180,7 @@ impl World<'_> {
         }
         let places = wide * (1 + usize::from(long));
         m.expect(head + places + if write { channels * wide } else { 0 }, if write { 0 } else { channels * wide })?;
-        let space = if long { long_space(m)? } else { self.space(m)? };
+        let space = if long { long_space(m, head, wide)? } else { self.space(m)? };
         for slot in m.slots().filter(|s| *s < 8 * wide) {
             let at = place(m, head, slot, long);
             if at % 4 != 0 {
@@ -217,7 +217,7 @@ impl World<'_> {
         }
         let registers = parts * wide * each.div_ceil(4);
         m.expect(2 * wide + if write { registers } else { 0 }, if write { 0 } else { registers })?;
-        let space = long_space(m)?;
+        let space = long_space(m, 0, wide)?;
         let words = each.div_ceil(4);
         for slot in m.slots().filter(|s| *s < 8 * wide) {
             let at = place(m, 0, slot, true);
@@ -260,7 +260,7 @@ impl World<'_> {
         let registers = usize::div_ceil(words, 8);
         m.expect(if write { 1 + registers } else { 1 }, if write { 0 } else { registers })?;
         let at = u64::from(m.word(0)) | u64::from(m.word(1)) << 32;
-        self.words(m, seat, &long_space(m)?, at, words, first, write, |_| true)
+        self.words(m, seat, &long_space(m, 0, 0)?, at, words, first, write, |_| true)
     }
 
     /// Texels.
@@ -390,7 +390,7 @@ impl World<'_> {
         let words = c.size.div_ceil(4);
         let answers = m.bits(13, 13) as usize * c.wide * words;
         m.expect(head + places + count * c.wide * words, answers)?;
-        let space = if c.long { long_space(m)? } else { self.space(m)? };
+        let space = if c.long { long_space(m, head, c.wide)? } else { self.space(m)? };
         for slot in m.slots().filter(|s| *s < 8 * c.wide) {
             let at = place(m, head, slot, c.long);
             if at % c.size as u64 != 0 {
@@ -471,7 +471,13 @@ impl Space {
     }
 }
 
-fn long_space(m: &Message) -> Result<Space, Error> {
+/// For slots with whole addresses behind `head` registers. The chip takes the
+/// upper half of one for all (14H:11).
+fn long_space(m: &Message, head: usize, wide: usize) -> Result<Space, Error> {
+    let mut halves = m.slots().filter(|s| *s < 8 * wide).map(|s| m.word(head * 8 + s * 2 + 1));
+    if halves.next().is_some_and(|first| halves.any(|h| h != first)) {
+        return Err(Error::Invalid("whole addresses in two regions of 4 GiB"));
+    }
     if m.header() && !matches!(m.bits(18, 14), 0x14 | 0x15) {
         return Err(Error::Invalid("whole addresses and a header"));
     }
