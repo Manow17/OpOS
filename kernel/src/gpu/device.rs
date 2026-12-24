@@ -27,7 +27,7 @@ pub const MAX_HELD: usize = 4096;
 
 pub struct Device {
     pub pid: u64,
-    slot: &'static Slot,
+    pub(super) slot: &'static Slot,
     /// None: the software adapter's, or ended.
     space: SpinLock<Option<Arc<dyn Space>>>,
     pub(super) bindings: Mutex<Bindings>,
@@ -130,7 +130,7 @@ impl Device {
                 // Nobody knows what the engine still reaches.
                 self.slot.keep((core::mem::replace(&mut *bindings, Bindings::new()), space, queues));
             } else if let Some(space) = space {
-                bindings.cut(&*space, 0, u64::MAX);
+                bindings.cut(self.slot, &*space, 0, u64::MAX);
             }
         }
         let gone = {

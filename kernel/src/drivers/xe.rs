@@ -389,26 +389,19 @@ impl Space for XeSpace {
     fn bind(&self, address: u64, frames: &[u64], flags: u32) -> Result<(), NtStatus> {
         for (i, some) in frames.chunks(AT_ONCE).enumerate() {
             let first = i * AT_ONCE;
-            let bound = self.driver.xe.lock().bind(self.id, address + first as u64 * PAGE_SIZE, some, flags);
-            if let Err(e) = bound {
-                // An engine may have run into the first of them.
-                self.unbind(address, (first + some.len()) as u64);
-                return Err(status(e));
-            }
+            self.driver.xe.lock().bind(self.id, address + first as u64 * PAGE_SIZE, some, flags).map_err(status)?;
         }
         Ok(())
     }
 
-    fn unbind(&self, address: u64, pages: u64) {
+    fn unbind(&self, address: u64, pages: u64) -> Result<(), NtStatus> {
         let mut ticket = None;
         for first in (0..pages).step_by(AT_ONCE) {
             let some = (pages - first).min(AT_ONCE as u64);
             ticket = Some(self.driver.xe.lock().ask_unbind(self.id, address + first * PAGE_SIZE, some));
         }
         // The last one asked for is done after all others.
-        if let Some(ticket) = ticket {
-            let _ = self.driver.settle(ticket);
-        }
+        ticket.map_or(Ok(()), |t| self.driver.settle(t).map_err(status))
     }
 }
 

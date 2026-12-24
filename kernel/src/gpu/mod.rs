@@ -89,11 +89,12 @@ pub trait Engine: Send + Sync {
 /// A device's GPU addresses. Its calls come one at a time.
 pub trait Space: Send + Sync {
     /// The range is within the address bits and nothing is bound there. An
-    /// error leaves nothing bound.
+    /// error may leave a part of it bound: `unbind` takes that away.
     fn bind(&self, address: u64, frames: &[u64], flags: u32) -> Result<(), NtStatus>;
     /// Returns once no engine can reach the pages any more, its address
-    /// caches included: soon, also if an engine stands still.
-    fn unbind(&self, address: u64, pages: u64);
+    /// caches included: soon, also if an engine stands still. An error: it may
+    /// reach them for ever, and is of no more use.
+    fn unbind(&self, address: u64, pages: u64) -> Result<(), NtStatus>;
 }
 
 pub trait Queue: Send + Sync {

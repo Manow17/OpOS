@@ -69,7 +69,7 @@ pub struct TestSpace {
     root: u64,
     /// Held while an entry is changed.
     tables: Mutex<()>,
-    units: Arc<Units>,
+    shared: Arc<Shared>,
 }
 
 /// Those there are: how the engine knows its own behind a `dyn Space`.
@@ -86,10 +86,10 @@ fn index(address: u64, level: u32) -> usize {
 }
 
 impl TestSpace {
-    fn new(units: Arc<Units>) -> Result<Arc<TestSpace>, NtStatus> {
+    fn new(shared: Arc<Shared>) -> Result<Arc<TestSpace>, NtStatus> {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let root = memory::map_table()?;
-        let space = Arc::new(TestSpace { id: LAST.fetch_add(1, Ordering::Relaxed) + 1, root, tables: Mutex::new(()), units });
+        let space = Arc::new(TestSpace { id: LAST.fetch_add(1, Ordering::Relaxed) + 1, root, tables: Mutex::new(()), shared });
         SPACES.lock().push(Arc::downgrade(&space));
         Ok(space)
     }
@@ -120,6 +120,7 @@ impl TestSpace {
     }
 
     fn clear(&self, address: u64, pages: u64) {
+        let _tables = self.tables.lock();
         for i in 0..pages {
             if let Ok(Some(e)) = self.entry(address + i * PAGE_SIZE, false) {
                 e.store(0, Ordering::Release);
@@ -166,24 +167,16 @@ impl Space for TestSpace {
                     e.store(frame | writable | PRESENT, Ordering::Release);
                 }
                 Ok(None) => {}
-                Err(e) => {
-                    self.clear(address, i as u64);
-                    drop(_tables);
-                    // An engine may have run into the first of them.
-                    self.units.flush(self.id);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())
     }
 
-    fn unbind(&self, address: u64, pages: u64) {
-        {
-            let _tables = self.tables.lock();
-            self.clear(address, pages);
-        }
-        self.units.flush(self.id);
+    fn unbind(&self, address: u64, pages: u64) -> Result<(), NtStatus> {
+        self.clear(address, pages);
+        self.shared.units.flush(self.id);
+        if self.shared.is_broken(Break::Hold) { Err(IO_DEVICE_ERROR) } else { Ok(()) }
     }
 }
 
@@ -191,7 +184,7 @@ impl Drop for TestSpace {
     fn drop(&mut self) {
         SPACES.lock().retain(|s| !core::ptr::eq(s.as_ptr(), self));
         // No queue is left that runs in it.
-        self.units.flush(self.id);
+        self.shared.units.flush(self.id);
         walk(self.root, 3, 0, &mut |_, _| {}, &mut |t| memory::unmap_table(t));
         memory::unmap_table(self.root);
     }
@@ -244,7 +237,7 @@ struct Running {
 
 struct Shared {
     kinds: [Unit; KINDS],
-    units: Arc<Units>,
+    units: Units,
     /// See [`TestEngine::break_down`].
     broken: AtomicU32,
 }
@@ -265,6 +258,8 @@ pub enum Break {
     Stall = 4,
     /// The same, and no reset starts it.
     Dead = 5,
+    /// It does not say that it has let go of pages.
+    Hold = 6,
 }
 
 struct TestQueue {
@@ -292,7 +287,7 @@ impl TestEngine {
             strike: AtomicU64::new(0),
             busy: AtomicU64::new(0),
         };
-        let units = Arc::new(Units { caches: [const { Mutex::new(VecDeque::new()) }; KINDS] });
+        let units = Units { caches: [const { Mutex::new(VecDeque::new()) }; KINDS] };
         let shared = Arc::new(Shared { kinds: [unit(0), unit(1), unit(2)], units, broken: AtomicU32::new(0) });
         for kind in 0..KINDS {
             let shared = shared.clone();
@@ -301,7 +296,7 @@ impl TestEngine {
         Arc::new(TestEngine(shared))
     }
 
-    /// From the next reset on, but for `Stall` and `Dead`.
+    /// From the next reset on, but for `Stall`, `Dead` and `Hold`.
     pub fn break_down(&self, how: Break) {
         self.0.broken.store(how as u32, Ordering::Release);
         if matches!(how, Break::Stall | Break::Dead) {
@@ -328,7 +323,7 @@ impl Engine for TestEngine {
     }
 
     fn space(&self) -> Result<Arc<dyn Space>, NtStatus> {
-        Ok(TestSpace::new(self.0.units.clone())?)
+        Ok(TestSpace::new(self.0.clone())?)
     }
 
     fn queue(&self, kind: u32, _priority: u32, space: Arc<dyn Space>, done: Arc<dyn Done>) -> Result<Arc<dyn Queue>, NtStatus> {

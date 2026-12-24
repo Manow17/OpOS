@@ -8,17 +8,20 @@
 //! BIND puts pages of such a section at an address of the device, or takes
 //! them away. A binding holds its section, so closing the handle does not
 //! free memory an engine uses. Pages are let go only once the engine's
-//! [`Space::unbind`] has returned.
+//! [`Space::unbind`] has returned; if it says that the engine may still reach
+//! them, never.
 
+use super::adapter::Slot;
 use super::device::Device;
 use super::share::{Kind, Share};
-use super::{Space, abi, adapter, give};
+use super::{Space, abi, adapter, give, worker};
 use crate::mm::aspace;
 use crate::mm::section::{DataSection, Pages};
 use crate::mm::{PAGE_SIZE, pmm};
 use crate::ntstatus::*;
 use crate::proc::Process;
 use crate::proc::handle::Object;
+use alloc::boxed::Box;
 use crate::sched::Mutex;
 use crate::syscall::section::{SectionHandle, SectionObject, map_access};
 use alloc::collections::BTreeMap;
@@ -190,22 +193,27 @@ impl Bindings {
     }
 
     /// Takes away whatever is bound in the pages `from..to`.
-    pub fn cut(&mut self, space: &dyn Space, from: u64, to: u64) {
+    pub fn cut(&mut self, slot: &'static Slot, space: &dyn Space, from: u64, to: u64) {
         loop {
             let gone = self.take(from, to);
             let Some(first) = gone.first() else { return };
             // Neighbours together: each call may stop an engine.
-            let mut run = (first.0, 0);
+            let (mut run, mut let_go) = ((first.0, 0), Ok(()));
             for (at, b) in &gone {
                 if *at != run.0 + run.1 {
-                    space.unbind(run.0 * PAGE_SIZE, run.1);
+                    let_go = let_go.and(space.unbind(run.0 * PAGE_SIZE, run.1));
                     run = (*at, 0);
                 }
                 run.1 += b.pages;
             }
-            space.unbind(run.0 * PAGE_SIZE, run.1);
-            // Now their pages may be freed.
-            drop(gone);
+            match let_go.and(space.unbind(run.0 * PAGE_SIZE, run.1)) {
+                // Now their pages may be freed.
+                Ok(()) => drop(gone),
+                Err(_) => {
+                    slot.keep(gone);
+                    worker::later(Box::new(|| slot.give_up()));
+                }
+            }
         }
     }
 
@@ -256,7 +264,7 @@ impl Device {
                     return Err(INSUFFICIENT_RESOURCES);
                 }
             }
-            bindings.cut(&*space, from, to);
+            bindings.cut(self.slot, &*space, from, to);
             return Ok(());
         }
         let (section, frames) = memory_of(p, how.memory, how.flags & abi::BIND_WRITE != 0)?;
@@ -268,9 +276,12 @@ impl Device {
         if !pmm::user_headroom(4) {
             return Err(INSUFFICIENT_RESOURCES);
         }
-        bindings.cut(&*space, from, to);
-        space.bind(how.address, &frames[first as usize..(last / PAGE_SIZE) as usize], how.flags)?;
-        bindings.0.insert(from, Binding { pages, _section: section, frames, first, share });
-        Ok(())
+        bindings.cut(self.slot, &*space, from, to);
+        bindings.0.insert(from, Binding { pages, _section: section, frames: frames.clone(), first, share });
+        let bound = space.bind(how.address, &frames[first as usize..(last / PAGE_SIZE) as usize], how.flags);
+        if bound.is_err() {
+            bindings.cut(self.slot, &*space, from, to);
+        }
+        bound
     }
 }
