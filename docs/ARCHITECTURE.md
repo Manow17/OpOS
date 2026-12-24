@@ -7497,6 +7497,14 @@ says nothing; each is one constant or function:
 | Whether the cursor's place waits for its address | the address is written after each move | `Planes::move_cursor` |
 | Bit 16 of 190010h | written back, or the interrupt stays up (volume 12 p.199; volume 2c p.1040 calls it read only) | `Planes::interrupt` |
 | AUX power of the type C ports | never asked for: used only where it is on | `display/port.rs` |
+| The scratch memory of two pixel threads that run as a pair | one space each (volume 2d p.61; volume 9 p.274 may mean one for both, and their spills would then overwrite each other) | the compiler's `lane_memory` |
+| The unit of the depth bias | the chip's own: 1/65535 for D16 (volume 9 p.257), where WARP has 1/65536 | `graphics.rs` |
+| The bit "legacy global depth bias" (volume 2d p.94) | clear: with it the bias would not be scaled at all | `graphics.rs` |
+| Holes among the targets, and a depth buffer of another mip, layer or size | a null surface of 1 x 1; allowed as Direct3D does (volume 2d p.784 and 805 want them alike) | `draw.rs` |
+| The sample mask of a draw without targets | the program's, as Direct3D has it (volume 2d p.82 wants all ones) | `graphics.rs` |
+| A stall at the pixel scoreboard before binding tables change their targets (volume 2a p.1127) | the full stall is taken to hold it | `caches.rs` |
+| Whether a fault's address stays valid after it was read | no: it is taken for the new fault's | `engine.rs` |
+| What a wait distance counts | instructions of its pipe, as the compiler and its checker both read it | the compiler's `marks.rs` |
 
 As built, the probe (piece 22, `probe/`, `opos-probe`), shared by the kernel
 and xtask: text in pages with a checksum, the QR code (ISO/IEC 18004, level
