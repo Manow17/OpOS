@@ -5,14 +5,17 @@ use crate::lock::Lock;
 use crate::regs::{GLOBAL_FLUSH, GLOBAL_PAGES, GLOBAL_TABLE};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 use opos_gputypes::Error;
 
 const PAGE: u64 = 4096;
 /// Addresses of pages have this many bits (vol 6 p.25).
 pub const ADDRESS_BITS: u32 = 39;
-/// The first page this driver uses. The firmware's picture lies in the
-/// aperture, far below: its entries are never written.
-const FIRST: u32 = GLOBAL_PAGES / 2;
+/// The pages this driver uses. The firmware's picture lies at the aperture's
+/// start, far below both: its entries are never written.
+const PLACES: Range<u32> = GLOBAL_PAGES / 2..GLOBAL_PAGES;
+/// Those for rings, whose addresses are below 512 MB (vol 2c-2 p.1128).
+const RINGS: Range<u32> = 1 << 16..1 << 17;
 /// Pages a picture's address is a multiple of, and entries more than it has
 /// that the display reads past its end (Rocket Lake vol 2 p.53 asks for 64 KB
 /// and two; the planes' pages name nothing, 256 KB keep every tiling open).
@@ -41,7 +44,15 @@ impl GlobalTable {
 
     /// The address.
     pub fn map(&self, frames: &[u64], screen: bool) -> Result<u32, Error> {
-        let (align, more) = if screen { (SCREEN_ALIGN, SCREEN_MORE) } else { (1, 0) };
+        if screen { self.enter(frames, PLACES, SCREEN_ALIGN, SCREEN_MORE) } else { self.enter(frames, PLACES, 1, 0) }
+    }
+
+    /// The address of a ring.
+    pub(crate) fn map_ring(&self, frames: &[u64]) -> Result<u32, Error> {
+        self.enter(frames, RINGS, 1, 0)
+    }
+
+    fn enter(&self, frames: &[u64], places: Range<u32>, align: u32, more: u32) -> Result<u32, Error> {
         let last = *frames.last().ok_or(Error::Invalid("no pages"))?;
         if frames.iter().any(|f| f % PAGE != 0 || f >> ADDRESS_BITS != 0) {
             return Err(Error::Invalid("a page the engine cannot reach"));
@@ -49,7 +60,7 @@ impl GlobalTable {
         let entries = u32::try_from(frames.len()).ok().and_then(|n| n.checked_add(more)).filter(|n| *n < GLOBAL_PAGES).ok_or(Error::NoMemory)?;
         let mut taken = self.taken.lock();
         taken.try_reserve(1).map_err(|_| Error::NoMemory)?;
-        let at = place(&taken, entries, align).ok_or(Error::NoMemory)?;
+        let at = place(&taken, places, entries, align).ok_or(Error::NoMemory)?;
         for (i, frame) in frames.iter().chain(core::iter::repeat_n(&last, more as usize)).enumerate() {
             self.set(at + i as u32, frame | 1);
         }
@@ -83,17 +94,17 @@ impl GlobalTable {
     /// Has the chip forget what it knows of the table, once the entries are
     /// there: reading one back waits for them.
     fn flush(&self) {
-        self.mmio.read(GLOBAL_TABLE + FIRST * 8);
+        self.mmio.read(GLOBAL_TABLE + PLACES.start * 8);
         self.mmio.write(GLOBAL_FLUSH, 1);
         self.mmio.read(GLOBAL_FLUSH);
     }
 }
 
-/// The highest free place for `entries`.
-fn place(taken: &[Taken], entries: u32, align: u32) -> Option<u32> {
-    let mut end = GLOBAL_PAGES;
-    for t in taken.iter().rev().map(Some).chain([None]) {
-        let start = t.map_or(FIRST, |t| t.at + t.entries);
+/// The highest free place for `entries` among `places`.
+fn place(taken: &[Taken], places: Range<u32>, entries: u32, align: u32) -> Option<u32> {
+    let mut end = places.end;
+    for t in taken.iter().rev().filter(|t| places.contains(&t.at)).map(Some).chain([None]) {
+        let start = t.map_or(places.start, |t| t.at + t.entries);
         let at = end.checked_sub(entries + GAP).map(|a| a & !(align - 1));
         if let Some(at) = at.filter(|a| *a >= start) {
             return Some(at);
@@ -132,14 +143,15 @@ mod tests {
         for i in 0..2000 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let pages = (seed >> 8) % 300 + 1;
-            let screen = seed >> 24 & 1 == 1;
+            let (screen, ring) = (seed >> 24 & 1 == 1, seed >> 25 & 3 == 0);
             if i % 3 == 2 {
                 let (at, pages) = all.swap_remove(seed as usize % all.len());
                 t.unmap(at, pages);
                 continue;
             }
-            let at = t.map(&vec![0x1000; pages as usize], screen).unwrap();
-            assert!(at >> 12 >= FIRST && (!screen || at % (256 << 10) == 0));
+            let frames = vec![0x1000; pages as usize];
+            let at = if ring { t.map_ring(&frames) } else { t.map(&frames, screen) }.unwrap();
+            assert!(if ring { RINGS } else { PLACES }.contains(&(at >> 12)) && (ring || !screen || at % (256 << 10) == 0));
             let over = |b: &(u32, u32)| (at >> 12) < (b.0 >> 12) + b.1 && b.0 >> 12 < (at >> 12) + pages;
             assert!(!all.iter().any(over));
             all.push((at, pages));
@@ -147,8 +159,10 @@ mod tests {
         for (at, pages) in all.drain(..) {
             t.unmap(at, pages);
         }
-        assert!(t.map(&vec![0x1000; (GLOBAL_PAGES - FIRST - GAP) as usize], false).is_ok());
+        assert!(t.map(&vec![0x1000; (PLACES.len() as u32 - GAP) as usize], false).is_ok());
         assert_eq!(t.map(&[0x1000], false), Err(Error::NoMemory));
+        assert!(t.map_ring(&vec![0x1000; (RINGS.len() as u32 - GAP) as usize]).is_ok_and(|at| at == 1 << 28));
+        assert_eq!(t.map_ring(&[0x1000]), Err(Error::NoMemory));
     }
 
     #[test]

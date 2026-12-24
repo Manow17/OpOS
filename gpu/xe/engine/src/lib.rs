@@ -47,7 +47,6 @@ pub use workarounds::{ALL as WORKAROUNDS, How, Workaround};
 
 use alloc::sync::Arc;
 use chip::Chip;
-use core::sync::atomic::{AtomicU32, Ordering};
 use engine::{Rank, Units};
 use lock::Lock;
 use opos_gputypes::Error;
@@ -75,8 +74,6 @@ pub trait Frames: Send + Sync {
 pub struct Xe {
     chip: Arc<Chip>,
     figures: Figures,
-    /// What each engine told by interrupts, until `work` sees it.
-    events: [AtomicU32; 2],
     units: Lock<Units>,
 }
 
@@ -84,7 +81,7 @@ impl Xe {
     pub fn start(mmio: Arc<dyn Mmio>, frames: Arc<dyn Frames>, table: Arc<GlobalTable>, device: u32, revision: u32) -> Result<Arc<Xe>, Error> {
         is_proven(device).ok_or(Error::Unsupported)?;
         let _ = revision; // (every workaround is for all of them)
-        let chip = Arc::new(Chip { mmio, frames });
+        let chip = Arc::new(Chip::new(mmio, frames));
         chip.wake()?;
         chip.interrupts(false);
         chip.check_sizes()?;
@@ -93,9 +90,9 @@ impl Xe {
         let mut units = Units::new(chip.clone(), table)?;
         chip.interrupts(true);
         let probe = units.probe();
-        let xe = Xe { figures: chip.figures(), chip, events: [const { AtomicU32::new(0) }; 2], units: Lock::new(units) };
+        let xe = Xe { figures: chip.figures(), chip, units: Lock::new(units) };
         // An engine that does not do even nothing is of no use.
-        if let Err(e) = xe.wait(probe) {
+        if let Err(e) = xe.wait(probe).and_then(|()| xe.units.lock().learn()) {
             // It may write to its contexts yet.
             core::mem::forget(xe);
             return Err(e);
@@ -109,14 +106,14 @@ impl Xe {
 
     /// From the interrupt; true: call `work` on the GPU thread.
     pub fn interrupt(&self) -> bool {
-        self.chip.take_events(&self.events)
+        self.chip.interrupt()
     }
 
     /// Jobs that have ended: queue, serial, how.
     pub fn work(&self, ended: &mut dyn FnMut(u32, u64, Result<(), XeFault>)) {
         let jobs = {
             let mut units = self.units.lock();
-            units.look(self.events.each_ref().map(|e| e.swap(0, Ordering::AcqRel)));
+            units.look(self.chip.take_events());
             units.take_ended()
         };
         for (queue, serial, how) in jobs {
@@ -126,7 +123,8 @@ impl Xe {
 
     /// When `work` is to be called even without an interrupt.
     pub fn again(&self) -> Option<u64> {
-        self.units.lock().again()
+        let units = self.units.lock();
+        if self.chip.has_events() || units.has_ended() { Some(self.chip.frames.now()) } else { units.again() }
     }
 
     pub fn space(&self) -> Result<u32, Error> {
@@ -178,7 +176,10 @@ impl Xe {
     /// Whether what was asked for is done; None: ask again. An error: an
     /// engine no longer starts.
     pub fn settled(&self, ticket: &Ticket) -> Option<Result<(), Error>> {
-        self.units.lock().settled(ticket)
+        let mut units = self.units.lock();
+        // An engine that meets a fault now need not be waited for.
+        units.look(self.chip.take_events());
+        units.settled(ticket)
     }
 
     fn wait(&self, ticket: Ticket) -> Result<(), Error> {

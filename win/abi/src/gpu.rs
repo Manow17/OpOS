@@ -122,7 +122,7 @@ pub struct Waited { pub index: u32, pub reserved: u32 } // the first reached; ST
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct FenceEvent { pub fence: u64, pub value: u64, pub event: u64 } // set once, at once if reached
 #[repr(C)] #[derive(Clone, Copy)]
-pub struct DeviceState { pub state: u32, pub queue: u32, pub address: u64 } // DEVICE_*, of a fault
+pub struct DeviceState { pub state: u32, pub queue: u32, pub address: u64 } // DEVICE_*, of a fault: the engine may tell only its upper bits
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct AskFigures { pub adapter: u32, pub reserved: u32, pub process: u64 } // 0: all processes
 #[repr(C)] #[derive(Clone, Copy)]

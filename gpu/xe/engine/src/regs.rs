@@ -97,6 +97,8 @@ pub const EVENT_ERROR: u32 = 1 << 3;
 pub const EVENT_FAULT: u32 = 1 << 7;
 pub const EVENT_SWITCH: u32 = 1 << 8;
 pub const EVENT_CATASTROPHE: u32 = 1 << 15;
+/// Those after which an engine stands still.
+pub const EVENT_FAULTS: u32 = EVENT_FAULT | EVENT_ERROR | EVENT_CATASTROPHE;
 pub const EVENTS: u32 = EVENT_JOB | EVENT_ERROR | EVENT_FAULT | EVENT_SWITCH | EVENT_CATASTROPHE;
 
 // ------------------------------------------------- of each engine, by base
@@ -156,8 +158,10 @@ pub const LIST_LOAD: u32 = 1;
 //   back, which never goes. If a reset leaves it at "inside a thread", an
 //   area to save threads in is needed.
 // * The bit of CTXT_SR_CTL that keeps an engine from loading a new context's
-//   part of its own (vol 8 p.6 names it, not its place): not set, and the part
-//   is zeros instead (`context.rs`).
+//   part of its own (vol 8 p.6 names it, not its place): bit 0, by its
+//   namesake in MI_SET_CONTEXT (vol 2a p.1048). Only the driver's first
+//   context of each engine needs it (`context.rs`), and the part it guards is
+//   zeros, which are MI_NOOPs (vol 2a p.1025), should it be another.
 
 /// A fault's address, bits 43:12. The manual describes only `FAULT_HIGH`, as
 /// the second of a pair; this is the first, by that name's sense. A wrong

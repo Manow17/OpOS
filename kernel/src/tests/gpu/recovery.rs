@@ -130,9 +130,11 @@ fn killed_in(rig: &Rig, state: Job, shared: bool) -> TestResult {
 
 /// What a device that was lost still does: nothing, but every fence was
 /// signalled.
-fn is_lost(c: &Client, state: u32, queue: u32, page: u64) -> TestResult {
+fn is_lost(rig: &Rig, c: &Client, state: u32, queue: u32, page: u64) -> TestResult {
     let s = c.state()?;
-    check!((s.state, s.queue, s.address / PAGE_SIZE) == (state, queue, page / PAGE_SIZE), "the device's state is {}, queue {}, {:#x}; not {state}, {queue}, {page:#x}", s.state, s.queue, s.address);
+    // Only a fault has an address.
+    let bits = if state == abi::DEVICE_FAULT { rig.commands.fault_bits() } else { !0 };
+    check!((s.state, s.queue, s.address & bits) == (state, queue, page & bits), "the device's state is {}, queue {}, {:#x}; not {state}, {queue}, {page:#x}", s.state, s.queue, s.address);
     check!(c.submit(1, (0, 0), &[], &[]) == Err(nt::DEVICE_REMOVED), "SUBMIT on a lost device");
     check!(c.unbind(DATA, 1) == Err(nt::DEVICE_REMOVED), "BIND on a lost device");
     check!(c.queue(abi::QUEUE_COPY).is_err_and(|e| e.contains("REMOVED")), "QUEUE on a lost device");
@@ -143,13 +145,15 @@ fn is_lost(c: &Client, state: u32, queue: u32, page: u64) -> TestResult {
 pub fn fault_loses_one_device(rig: &Rig) -> TestResult {
     let kept = Kept::now();
     let drawing = Drawing::start(rig)?;
-    let far = DATA + (5 << 30);
+    // An engine may tell bits 47:44 of an address and no others: not 0 here.
+    const HIGH: u64 = DATA + (5 << 44);
+    let far = HIGH + (5 << 30);
     type Wrong = fn(&Client, u64) -> Written;
     let cases: [(&str, Wrong, u64); 5] = [
         ("a read where nothing is bound", |c, far| c.job().copy(DATA + 8, far).end(), far),
         ("a write where nothing is bound", |c, far| c.job().write(far, 1).end(), far),
-        ("a write to what is bound to be read", |c, _| c.job().write(DATA + PAGE_SIZE, 1).end(), DATA + PAGE_SIZE),
-        ("a read where something was bound", |c, _| c.job().copy(DATA + 8, DATA + 2 * PAGE_SIZE).end(), DATA + 2 * PAGE_SIZE),
+        ("a write to what is bound to be read", |c, _| c.job().write(HIGH + PAGE_SIZE, 1).end(), HIGH + PAGE_SIZE),
+        ("a read where something was bound", |c, _| c.job().copy(DATA + 8, HIGH + 2 * PAGE_SIZE).end(), HIGH + 2 * PAGE_SIZE),
         ("commands where nothing is bound", |_, far| (far, 64), far),
     ];
     for (i, (what, wrong, page)) in cases.into_iter().enumerate() {
@@ -159,20 +163,20 @@ pub fn fault_loses_one_device(rig: &Rig) -> TestResult {
             let (c, sister) = (Client::new(rig, &program)?, Client::new(rig, &program)?);
             let (rw, ro, gone) = (c.memory(1)?, c.memory(1)?, c.memory(1)?);
             c.bind(DATA, &rw, abi::BIND_WRITE).map_err(failed("BIND"))?;
-            c.bind(DATA + PAGE_SIZE, &ro, 0).map_err(failed("BIND"))?;
-            c.bind(DATA + 2 * PAGE_SIZE, &gone, 0).map_err(failed("BIND"))?;
+            c.bind(HIGH + PAGE_SIZE, &ro, 0).map_err(failed("BIND"))?;
+            c.bind(HIGH + 2 * PAGE_SIZE, &gone, 0).map_err(failed("BIND"))?;
             let other = c.queue(abi::QUEUE_COPY)?;
             let (queue, gate, fence, held) = (c.queue(kind)?, c.fence()?, c.fence()?, c.fence()?);
             // The engine knows both pages now.
-            c.submit(queue, c.job().copy(DATA + 16, DATA + PAGE_SIZE).copy(DATA + 16, DATA + 2 * PAGE_SIZE).end(), &[], &[(fence, 1)]).map_err(failed("SUBMIT"))?;
+            c.submit(queue, c.job().copy(DATA + 16, HIGH + PAGE_SIZE).copy(DATA + 16, HIGH + 2 * PAGE_SIZE).end(), &[], &[(fence, 1)]).map_err(failed("SUBMIT"))?;
             c.wait(&[(fence, 1)])?;
-            c.unbind(DATA + 2 * PAGE_SIZE, 1).map_err(failed("BIND of nothing"))?;
+            c.unbind(HIGH + 2 * PAGE_SIZE, 1).map_err(failed("BIND of nothing"))?;
             c.submit(other, (0, 0), &[(gate, 1)], &[(held, 1)]).map_err(failed("SUBMIT"))?;
             c.submit(queue, wrong(&c, page), &[], &[(fence, 2)]).map_err(failed("SUBMIT"))?;
             c.submit(queue, (0, 0), &[], &[(fence, 3)]).map_err(failed("SUBMIT")).or_else(|e| if e.contains("REMOVED") { c.signal(fence, 3) } else { Err(e) })?;
             c.wait(&[(fence, 3), (held, 1)])?;
             soon("the loss told", || c.state().is_ok_and(|s| s.state != abi::DEVICE_WELL))?;
-            is_lost(&c, abi::DEVICE_FAULT, queue, page)?;
+            is_lost(rig, &c, abi::DEVICE_FAULT, queue, page)?;
             check!(ro.get(0) == 0, "a job wrote through a binding to read");
             drawing.goes_on()?;
             // The program's other device is well.
@@ -201,7 +205,7 @@ pub fn hang_loses_one_device(rig: &Rig) -> TestResult {
         check!(c.value(fence)? == 0 && c.state()?.state == abi::DEVICE_WELL, "a job was given up after a second");
         c.wait(&[(fence, 2)])?;
         soon("the loss told", || c.state().is_ok_and(|s| s.state != abi::DEVICE_WELL))?;
-        is_lost(&c, abi::DEVICE_HUNG, queue, 0)?;
+        is_lost(rig, &c, abi::DEVICE_HUNG, queue, 0)?;
         drawing.goes_on()?;
         sister.works()?;
         check!(c.figures(rig.adapter)?.resets == 1, "{} resets counted", c.figures(rig.adapter)?.resets);

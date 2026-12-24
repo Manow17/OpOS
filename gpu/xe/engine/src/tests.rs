@@ -197,7 +197,7 @@ fn a_submission_in_order() {
     assert!(w[2..16].iter().all(|w| w.1 == 0) && w[16].1 == 1);
     r.submit(&mut d, copy, 1, Batch::Count, 0);
     let w = r.p.regs.writes();
-    assert_eq!((w[0].0, w[0].1 & 0xFFF, w[1].1 >> 29, w[16]), (0x2_2510, 0x119, 1, (0x2_2550, 1)));
+    assert_eq!((w[0].0, w[0].1 & 0xFFF, w[1].1 >> 29, w[16]), (0x2_2510, 0x119, 3, (0x2_2550, 1)));
     // What the engines read was out of the processor's caches.
     let code = d.page..d.page + 4096;
     assert!(r.p.memory.unflushed().iter().all(|a| code.contains(a)));
@@ -217,7 +217,10 @@ fn a_reset_in_order() {
     let all: Vec<(u32, u32)> = r.p.regs.writes().into_iter().filter(|w| !is_global(w)).collect();
     // First the driver's own job is tried.
     assert_eq!(all[16], (0x2550, 1));
-    let rest = &all[17..];
+    // Then faults are asked for: before the reset, and after it.
+    let asked = [(0x19_0010, 0), (0x19_0010, 1 << 31)];
+    assert_eq!(all[17..19], asked);
+    let rest = &all[19..];
     assert_eq!(rest[..5], [(0x209C, 0x0100_0100), (0x229C, 0x0400_0400), (0x20D0, 0x0001_0001), (0x941C, 0b010), (0x20D0, 0x0001_0000)]);
     let lost = after_a_reset();
     let set = &rest[5..5 + 14];
@@ -225,6 +228,7 @@ fn a_reset_in_order() {
     let rest = &rest[5 + lost.len() + 98..];
     assert_eq!(rest[..8], engine(0x2000, rest[1].1));
     assert_eq!(rest[8..10], [(0xCED8, 1), (0xCEEC, 1)]);
+    assert_eq!(rest[10..12], asked);
     assert!(all.iter().all(|w| w.0 < 0x2_0000 || w.0 > 0x2_FFFF));
     assert_eq!(r.ends(1), [(q, 1, Err(XeFault::Hung))]);
     assert_eq!(r.resets(), [2, 1]);
@@ -329,6 +333,88 @@ fn a_fault() {
         assert_eq!(all, [(bad, 8, Ok(())), (good, 1, Ok(()))]);
         assert_eq!(r.resets(), if copy { [1, 2] } else { [2, 1] });
     }
+}
+
+/// A fault while a reset is waited for, told in time or not at all, is its
+/// own queue's, not the one's whose job has begun too.
+#[test]
+fn a_fault_during_a_reset() {
+    for (copy, told) in [(false, false), (false, true), (true, false), (true, true)] {
+        let r = Rig::new();
+        let (mut a, mut b) = (r.device(), r.device());
+        let (good, bad) = (r.queue(&a, copy), r.queue(&b, copy));
+        let word = r.submit(&mut a, good, 1, Batch::Wait, 0);
+        r.until("it has begun", |r| r.xe.begun(good) == 1);
+        r.submit(&mut b, bad, 1, Batch::Fault, 0x7654_3210_F000);
+        while !r.p.has_faulted() {
+            r.p.step();
+        }
+        let ticket = r.xe.ask_reset();
+        if told {
+            assert!(r.xe.interrupt());
+        }
+        while r.xe.settled(&ticket).is_none() {
+            r.p.step();
+        }
+        assert_eq!(r.ends(1), [(bad, 1, Err(XeFault::Page(0x7654_3210_F000)))]);
+        Frames::write(&*r.p, word, 1);
+        assert_eq!(r.ends(1), [(good, 1, Ok(()))]);
+        assert_eq!(r.resets(), [2, 2], "nothing was known to stand still, so all of it");
+    }
+}
+
+/// A job that lets nobody by has the kernel's two seconds, also while another
+/// queue ends or loses pages.
+#[test]
+fn a_long_job_while_others_end() {
+    for unbind in [false, true] {
+        let r = Rig::new();
+        let (mut a, mut b) = (r.device(), r.device());
+        let (long, other) = (r.queue(&a, false), r.queue(&b, false));
+        let spare = CODE + (1 << 20);
+        r.xe.bind(b.space, spare, &[b.page], 1).unwrap();
+        r.submit(&mut b, other, 1, Batch::Count, 0);
+        r.ends(1);
+        r.submit(&mut a, long, 1, Batch::Hang, 0);
+        r.until("it has begun", |r| r.xe.begun(long) == 1);
+        r.submit(&mut b, other, 2, Batch::Count, 0);
+        let since = r.p.now();
+        let ticket = if unbind { r.xe.ask_unbind(b.space, spare, 1) } else { r.xe.ask_kill(other) };
+        while r.p.now() - since < 2_2000_000 {
+            assert!(r.xe.settled(&ticket).is_none());
+            r.step();
+        }
+        assert!(r.ended.lock().unwrap().is_empty());
+        r.until("both", |r| r.xe.settled(&ticket).is_some());
+        assert!(r.p.now() - since < 2_6000_000);
+        assert_eq!(r.ends(2)[0], (long, 1, Err(XeFault::Hung)));
+    }
+}
+
+/// A queue without jobs ends at once, whatever the engine is in; its pages
+/// and its space's come back once the engine has left it.
+#[test]
+fn an_idle_queue_ends_at_once() {
+    let r = Rig::new();
+    let mut a = r.device();
+    let long = r.queue(&a, false);
+    let taken = r.p.memory.taken();
+    let space = r.xe.space().unwrap();
+    let idle = r.xe.queue(space, false, false).unwrap();
+    r.xe.submit(idle, 1, 0, 0).unwrap();
+    r.ends(1);
+    r.submit(&mut a, long, 1, Batch::Hang, 0);
+    r.until("it has begun", |r| r.xe.begun(long) == 1);
+    let ticket = r.xe.ask_kill(idle);
+    assert_eq!(r.xe.settled(&ticket), Some(Ok(())));
+    assert_eq!(r.xe.submit(idle, 2, 0, 0), Err(Error::Lost));
+    r.xe.free_space(space);
+    r.step();
+    assert!(r.p.memory.taken() > taken, "the engine may still save the context");
+    assert!(r.ended.lock().unwrap().is_empty());
+    r.xe.reset().unwrap();
+    assert_eq!(r.ends(1), [(long, 1, Err(XeFault::Hung))]);
+    assert_eq!(r.p.memory.taken(), taken);
 }
 
 /// Of the jobs that wait, the reset takes the one that has run the longest.

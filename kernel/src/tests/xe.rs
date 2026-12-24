@@ -4,7 +4,7 @@
 
 use super::gpu::{Commands, EVERY_ENGINE, rig::Rig};
 use super::{TestResult, Tests};
-use crate::drivers::xe::is_wanted;
+use crate::drivers::xe::{is_wanted, model::broken};
 use crate::fwcfg;
 use crate::gpu::{Choice, abi, adapter};
 use alloc::format;
@@ -43,6 +43,9 @@ fn every_engine() -> TestResult {
     for (name, test) in EVERY_ENGINE {
         kprintln!("  over Xe-LP: {}", name);
         test(&rig).map_err(|e| format!("{name}: {e}"))?;
+        if let Some(rule) = broken() {
+            return Err(format!("{name}: a rule of the manual is broken: {rule}"));
+        }
     }
     Ok(())
 }
@@ -84,6 +87,12 @@ impl Commands for XeCommands {
     /// An unsuccessful MI_SEMAPHORE_WAIT changes contexts.
     fn lets_by(&self) -> bool {
         true
+    }
+
+    /// The manual describes the register of bits 47:44 (volume 2c-1 p.906)
+    /// and none of the others.
+    fn fault_bits(&self) -> u64 {
+        0xF << 44
     }
 
     fn write(&self, p: &mut Vec<u32>, to: u64, value: u64) {
