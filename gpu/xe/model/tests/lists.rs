@@ -415,3 +415,80 @@ fn events_that_are_not_enabled_are_dropped_and_masked_ones_wait() {
     b.write(0x19_0018, 1);
     b.quiet();
 }
+
+/// Two jobs on the copy engine; the second ends after so many steps of the
+/// first one's service. Gives the events told in it, then those told after.
+fn told_around(steps: usize) -> (u32, u32) {
+    let mut b = Bench::new();
+    let p = program(&b);
+    let mut c = b.context(COPY, &p.space, 1);
+    b.write(COPY + 0x218, !0);
+    let mut job = |b: &Bench, words: &[u32]| {
+        b.emit(&mut c, words);
+        b.submit(&[&c]);
+        b.run();
+    };
+    job(&b, &[USER_INTERRUPT]);
+    b.write(0x19_0010, 0);
+    assert_eq!(b.read(0x19_0010), 1);
+    let mut events = 0;
+    let service: [&mut dyn FnMut(&Bench); 5] = [
+        &mut |b| assert_eq!(b.read(0x19_0018), 1 << 15),
+        &mut |b| b.write(0x19_0070, 1 << 15),
+        &mut |b| events = b.read(0x19_0060),
+        &mut |b| b.write(0x19_0060, 1 << 31),
+        &mut |b| b.write(0x19_0018, 1 << 15),
+    ];
+    for (i, step) in service.into_iter().enumerate() {
+        step(&b);
+        if i + 1 == steps {
+            // MI_FLUSH_DW with Notify Enable.
+            job(&b, &[0x1300_0103, 0, 0, 0, 0]);
+        }
+    }
+    assert_eq!(events >> 16, 1 << 15 | 3);
+    b.write(0x19_0010, 1 << 31);
+    assert!(b.chip.irq(), "a second event follows the clearing");
+    let after = b.serve()[&3];
+    assert!(!b.chip.irq());
+    b.quiet();
+    (events & 0xFFFF, after)
+}
+
+#[test]
+fn an_event_while_an_engine_is_served_is_told_after_it() {
+    const USER: u32 = 1;
+    const NOTIFY: u32 = 1 << 4;
+    // Before the selection it is among the events selected, too.
+    assert_eq!(told_around(1), (USER | NOTIFY, 0));
+    for steps in 2..=5 {
+        assert_eq!(told_around(steps), (USER, NOTIFY), "after step {steps}");
+    }
+}
+
+#[test]
+fn an_engines_bit_is_cleared_only_after_its_service() {
+    // What the driver does between the read of the engines and the clearing.
+    let select = |b: &Bench| b.write(0x19_0070, 1);
+    let read = |b: &Bench| _ = b.read(0x19_0060);
+    let clear = |b: &Bench| b.write(0x19_0060, 1 << 31);
+    let services: [&[&dyn Fn(&Bench)]; 6] =
+        [&[], &[&select], &[&select, &read], &[&select, &clear], &[&select, &read, &clear, &select], &[&select, &read, &clear]];
+    for (i, service) in services.iter().enumerate() {
+        let mut b = Bench::new();
+        let p = program(&b);
+        let mut c = b.context(RENDER, &p.space, 1);
+        b.emit(&mut c, &[USER_INTERRUPT]);
+        b.submit(&[&c]);
+        b.run();
+        assert_eq!(b.read(0x19_0018), 1);
+        service.iter().for_each(|step| step(&b));
+        b.quiet();
+        b.write(0x19_0018, 1);
+        // Only the last is whole.
+        if i < 5 {
+            b.broke("cleared after its events were read");
+        }
+        b.quiet();
+    }
+}

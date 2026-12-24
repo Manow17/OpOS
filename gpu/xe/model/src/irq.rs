@@ -52,6 +52,10 @@ pub struct Interrupts {
     serving: bool,
     selected: u32,
     identity: u32,
+    /// The selected engine's events were read.
+    read: bool,
+    /// Engines of the first whose events were read and cleared.
+    served: u32,
     enable: [u32; 2],
     mask: [u32; 3],
 }
@@ -97,7 +101,10 @@ impl Interrupts {
             }
             0x19_001C | 0x19_0064 | 0x19_0074 => 0,
             SELECTOR => self.selected,
-            IDENTITY => self.identity,
+            IDENTITY => {
+                self.read |= self.identity & VALID != 0;
+                self.identity
+            }
             0x19_0030 => self.enable[0],
             0x19_0048 => self.enable[1],
             _ => self.mask[SOURCES.iter().position(|s| s.mask.0 == reg)?],
@@ -116,12 +123,11 @@ impl Interrupts {
                 self.display &= value & DISPLAY == 0;
             }
             ENGINES => {
-                for (i, s) in SOURCES.iter().enumerate() {
-                    if value & self.first & s.bit != 0 {
-                        need(self.shown(i) == 0, "GT Interrupt DW0", "an engine's bit is cleared after its events were read");
-                    }
-                }
+                // What came in since is no fault of the driver's: it is in
+                // the second (13:55).
+                need(value & self.first & !self.served == 0, "GT Interrupt DW0", "an engine's bit is cleared after its events were read");
                 self.first &= !value;
+                self.served &= !value;
                 if self.first == 0 {
                     self.first = core::mem::take(&mut self.second);
                     self.serving = false;
@@ -138,6 +144,8 @@ impl Interrupts {
                 need(value & !self.first == 0, "GT Interrupt IIR Selector", "only an engine whose bit is set is selected");
                 need(self.identity & VALID == 0, "GT Interrupt IIR Selector", "the last engine's events are cleared before the next is selected");
                 self.selected = value;
+                self.read = false;
+                self.served &= !value;
                 if let Some(i) = SOURCES.iter().position(|s| s.bit == value) {
                     let bits = self.shown(i);
                     self.events[i] &= !bits;
@@ -146,6 +154,10 @@ impl Interrupts {
             }
             IDENTITY => {
                 if value & VALID != 0 {
+                    if self.read {
+                        self.served |= self.selected & self.first;
+                    }
+                    self.read = false;
                     self.identity = 0;
                     self.selected = 0;
                 }
