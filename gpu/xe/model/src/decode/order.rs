@@ -32,7 +32,7 @@ fn field(p: &Packet, name: &str) -> u64 {
 }
 
 /// Follows the commands of one context.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Order {
     compute: bool,
     pipeline: u64,

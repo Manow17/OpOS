@@ -4,6 +4,7 @@
 use crate::decode::{self, order::Order};
 use crate::memory::{Cache, Fault, Port, Space};
 use crate::regs::{merge, Registers};
+use crate::rounds::Rounds;
 use crate::{irq, Breach, Bus, Packet};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -79,11 +80,33 @@ pub struct Level {
     pub space: Space,
 }
 
+/// The packets of a first level batch that were not given away yet.
+#[derive(Default)]
+pub struct Seen {
+    packets: Vec<Packet>,
+    bytes: usize,
+}
+
+impl Seen {
+    /// Bytes kept of one batch.
+    const ROOM: usize = 8 << 20;
+
+    pub fn push(&mut self, packet: Packet) {
+        self.bytes += size_of::<Packet>() + packet.words.capacity() * size_of::<u32>() + size_of_val(packet.fields.as_slice());
+        self.packets.push(packet);
+    }
+    pub fn full(&self) -> bool {
+        self.bytes >= Seen::ROOM
+    }
+    pub fn take(&mut self) -> Vec<Packet> {
+        core::mem::take(self).packets
+    }
+}
+
 pub struct Running {
     pub descriptor: u64,
     pub batches: Vec<Level>,
-    /// The packets of the first level batch so far.
-    pub seen: Vec<Packet>,
+    pub seen: Seen,
     pub order: Order,
     /// Commands are skipped until the next MI_SET_PREDICATE.
     pub skip: bool,
@@ -99,6 +122,7 @@ pub struct Engine {
     pub regs: Registers,
     pub cache: Cache,
     pub running: Option<Running>,
+    pub rounds: Rounds,
     /// Batches, packets and rules of contexts that were interrupted.
     away: BTreeMap<u32, Running>,
     queue: [u64; 8],
@@ -133,6 +157,7 @@ impl Engine {
             regs: Registers::default(),
             cache: Cache::default(),
             running: None,
+            rounds: Rounds::default(),
             away: BTreeMap::new(),
             queue: [0; 8],
             port: 0,
@@ -313,6 +338,7 @@ impl Engine {
     /// The context has nothing more to do, or waits: on to the next element,
     /// or the next list.
     pub fn leave(&mut self, bus: &mut Bus, why: Away) {
+        self.rounds.forget();
         let Some(from) = self.save(bus) else { return };
         self.at += 1;
         let mut fresh = false;
@@ -342,6 +368,7 @@ impl Engine {
         if !self.called() {
             return;
         }
+        self.rounds.forget();
         let current = self.running.as_ref().map_or(0, |r| r.descriptor);
         if !self.to_idle {
             let list = self.loaded[0];
@@ -558,7 +585,7 @@ impl Engine {
 
 impl Running {
     fn new(descriptor: u64, engine: u8) -> Running {
-        Running { descriptor, batches: Vec::new(), seen: Vec::new(), order: Order::new(engine), skip: false, arbitrate: true }
+        Running { descriptor, batches: Vec::new(), seen: Seen::default(), order: Order::new(engine), skip: false, arbitrate: true }
     }
 }
 
