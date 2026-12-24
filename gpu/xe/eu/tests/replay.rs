@@ -638,20 +638,23 @@ fn what_a_batch_forgets_shows() {
         assert!(matches!(error, Err(Error::Invalid(_))), "{kind:#x}: {:?}", error.map(|_| ()));
     }
     // A picture that is copied before it is flushed is the old one.
-    let copy = |flush: bool| {
+    let copy = |flush: u32| {
         let mut b = triangle([1.0; 3]);
         b.draw(false, [3, 0, 1, 0, 0]);
-        if flush {
-            b.flush();
-        }
+        b.words.extend([0x7a00_0004, 1 << 20 | flush, 0, 0, 0, 0]);
         let from = TARGET as u32 + y_tile(27, 25, 256) as u32;
         b.words.extend([0x1700_0003, DATA as u32, 0, from, 0]);
-        let p = b.picture();
-        (b.ram.word(DATA), u32::from_le_bytes(p.at(27, 25)))
+        let p = opos_xe_eu::replay(&b.cut(RENDER), &b.ram, &Threads(2)).unwrap().remove(0);
+        let at = (25 * SIDE + 27) as usize * 4;
+        (b.ram.word(DATA), u32::from_le_bytes(p[at..at + 4].try_into().unwrap()))
     };
-    let (seen, drawn) = copy(true);
+    let (seen, drawn) = copy(1 << 12);
     assert!(seen == drawn && seen != 0);
-    assert_eq!(copy(false).0, 0);
+    // Without a flush, with the depths' alone, and with the depth stall that
+    // keeps the colours back (9:44).
+    for flush in [0, 1 << 13 | 1, 1 << 13 | 1 << 12] {
+        assert_eq!(copy(flush).0, 0, "{flush:#x}");
+    }
 }
 
 /// Corners go to the rasterizer as they are only within the guard band: what is

@@ -11,7 +11,7 @@
 //! * `copy`: the copy engine.
 //!
 //! What a batch forgets shows: colours come to memory with a PIPE_CONTROL that
-//! flushes them (or when their memory becomes another target, or at the end),
+//! flushes them, depths with one for theirs (or when their memory becomes another target, or at the end),
 //! and a texture once seen stays as it was until one invalidates it.
 
 mod compute;
@@ -33,7 +33,7 @@ use compute::Media;
 use opos_gputypes::{Crew, Error};
 use opos_xe::Frames;
 use opos_xe_model::Packet;
-use planes::Planes;
+use planes::{Cache, Planes};
 use registers::Registers;
 use state::{State, address};
 use vertex::Primitives;
@@ -225,8 +225,12 @@ impl Replay<'_> {
         if bits(what, 23, 23) | bits(what, 21, 21) == 1 {
             return Err(Error::Unsupported);
         }
-        if bits(what, 12, 12) | bits(what, 0, 0) == 1 {
-            self.planes.flush(&self.memory);
+        // With a depth stall beside it the colours stay where they are (9:44).
+        if bits(what, 12, 12) == 1 && bits(what, 13, 13) == 0 {
+            self.planes.flush_of(Cache::Color, &self.memory);
+        }
+        if bits(what, 0, 0) == 1 {
+            self.planes.flush_of(Cache::Depth, &self.memory);
         }
         if bits(what, 10, 10) == 1 {
             self.textures.forget();
