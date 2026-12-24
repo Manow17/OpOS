@@ -216,6 +216,9 @@ fn arithmetic(i: &Instr, shape: Shape) -> Checked {
     }
     conversion(i, src)?;
     accumulators(i, src)?;
+    if !special {
+        overlap(i, src)?;
+    }
     match shape {
         Shape::Math => math_rules(i, src),
         Shape::Three => three(i, src),
@@ -247,17 +250,18 @@ fn types(i: &Instr, src: &[Operand]) -> bool {
         Opcode::Mov => (is_int(dst) || float(dst)) && all(&|n| is_int(n) || float(n)),
         Opcode::Movi => same && (is_int(dst) || float(dst)),
         Opcode::Sel => is_int(dst) && all(&is_int) || float(dst) && same,
-        Opcode::Cmp | Opcode::Cmpn => is_int(dst) && all(&is_int) || floats(2),
+        Opcode::Cmp => is_int(dst) && all(&is_int) || floats(2),
+        Opcode::Cmpn => is_int(dst) && all(&is_int) || float(dst) && same,
         Opcode::Add => (is_int(dst) || float(dst)) && all(&is_int) || floats(2),
         Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Not | Opcode::Shl | Opcode::Asr | Opcode::Avg => is_int(dst) && all(&is_int),
         Opcode::Shr => signless(dst) && all(&signless),
         Opcode::Ror | Opcode::Rol => matches!(dst, Uw | Ud) && all(&|n| matches!(n, Uw | Ud)),
-        // A dword only as src0, times 16 bits; bytes with words are words.
+        // A dword only as src0, times fewer bits; bytes with words are words.
         Opcode::Mul => {
             let narrow = match src.iter().map(|s| s.num().size()).max() {
                 Some(1) => is_int(dst),
                 Some(2) => is_int(dst) && !byte(dst),
-                _ => dst.size() == 4 && dwords == 1 && src[0].num().size() == 4 && src[1].num().size() == 2,
+                _ => !byte(dst) && dwords == 1 && src[0].num().size() == 4,
             };
             all(&is_int) && !float(dst) && narrow || floats(1)
         }
@@ -301,7 +305,8 @@ fn modifiers(i: &Instr, src: &[Operand]) -> Checked {
         O::Addc | O::Subb => need(!used && !i.saturate, "addc and subb have no source modifiers or saturation"),
         O::Bfe | O::Bfi1 | O::Bfi2 | O::Bfrev | O::Cbit | O::Fbh | O::Fbl => need(!used && !i.saturate && i.condition.is_none(), "a bit instruction has no modifiers"),
         O::Ror | O::Rol => need(!used && !i.saturate, "a rotation has no source modifiers or saturation"),
-        O::Cmp | O::Cmpn => need(i.condition.is_some() && !i.saturate, "a comparison needs a condition and does not saturate"),
+        O::Cmpn => need(matches!(i.condition, Some((test::LT | test::GE, _))) && !i.saturate, "cmpn needs lt or ge and does not saturate"),
+        O::Cmp => need(i.condition.is_some() && !i.saturate, "a comparison needs a condition and does not saturate"),
         O::Csel => need(i.condition.is_some() && i.predicate.is_none(), "csel needs a condition and has no predicate"),
         O::Sel => need(i.condition.is_some() != i.predicate.is_some(), "sel needs a condition or a predicate, not both"),
         O::Frc => need(!i.saturate, "frc does not saturate"),
@@ -448,6 +453,11 @@ fn conversion(i: &Instr, src: &[Operand]) -> Checked {
     }
     if half(num) && src.iter().any(|s| s.num() == Num::F) && region.h == 1 {
         need(i.lanes <= 8, "packed half floats from floats: at most 8 lanes")?;
+        let halved = |s: &Operand| match *s {
+            Operand::Reg { sub: from, num: Num::F, region, .. } if region != Region::SCALAR => u32::from(from) * 2 % 16 == offset % 16,
+            _ => true,
+        };
+        need(src.iter().all(halved), "packed half floats from floats: at half the source's offset")?;
         return need(offset % 16 + u32::from(i.lanes) * 2 <= 16, "packed half floats from floats: within 16 bytes");
     }
     if execution <= size || raw || i.lanes == 1 {
@@ -475,7 +485,44 @@ fn accumulators(i: &Instr, src: &[Operand]) -> Checked {
         O::Mov => !(writes && reads),
         _ => true,
     };
-    need(allowed, "accumulator")
+    need(allowed, "accumulator")?;
+    let Operand::Reg { file, reg: into, sub: to, num, region: Region { h, .. }, .. } = i.dst else { return Ok(()) };
+    if writes {
+        need(num.size() != 2 || h != 2 || to % 2 == 0, "words to every second place of an accumulator, from an odd one")?;
+        let mixed = num == Num::Hf && src.iter().any(|s| s.num() == Num::F);
+        need(!mixed || h > 1, "packed half floats from floats to an accumulator")?;
+    }
+    for s in src.iter().filter(|s| is(s)) {
+        let Operand::Reg { reg, sub, num: n, region, .. } = *s else { continue };
+        need(!writes || reg == into, "two accumulators")?;
+        let packed = num == Num::Hf && n.float() && h == 1;
+        need(!packed || sub == 0, "packed half floats from within an accumulator")?;
+        let offset = |sub: u8, num: Num| u32::from(sub) * num.size();
+        let there = file == File::Null || packed || offset(sub, n) == offset(to, num);
+        let along = i.lanes == 1 || file == File::Null || packed || even(region).is_some_and(|step| step * n.size() == u32::from(h) * num.size());
+        need(there && along, "an accumulator is read as the destination lies")?;
+    }
+    Ok(())
+}
+
+/// How many elements lie from each one to the next, if always as many.
+fn even(r: Region) -> Option<u32> {
+    let step = if r.w == 1 { r.v } else { r.h };
+    (r.v == r.w * step).then_some(step.into())
+}
+
+/// An instruction on two registers runs in halves: the first may not write
+/// what the second reads.
+fn overlap(i: &Instr, src: &[Operand]) -> Checked {
+    let Operand::Reg { file: File::Grf, reg: into, sub, num, region: Region { h, .. }, .. } = i.dst else { return Ok(()) };
+    if (u32::from(sub) + u32::from(i.lanes - 1) * u32::from(h) + 1) * num.size() <= 32 {
+        return Ok(());
+    }
+    let clear = src.iter().all(|s| match *s {
+        Operand::Reg { file: File::Grf, reg, sub, num, region, .. } => reg + 1 != into || extent(sub.into(), num.size(), i.lanes.into(), region).is_none_or(|bytes| bytes <= 32),
+        _ => true,
+    });
+    need(clear, "the first half writes what the second reads")
 }
 
 fn math_rules(i: &Instr, src: &[Operand]) -> Checked {

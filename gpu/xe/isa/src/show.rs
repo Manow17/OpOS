@@ -107,7 +107,7 @@ fn combine(how: u8) -> String {
         EACH_LANE => String::new(),
         2 => ".anyv".into(),
         3 => ".allv".into(),
-        _ => format!(".{}{}h", if how % 2 == 0 { "any" } else { "all" }, 1u32 << (how / 2 - 1).min(31)),
+        _ => format!(".{}{}h", if how.is_multiple_of(2) { "any" } else { "all" }, 1u32 << (how / 2 - 1).min(31)),
     }
 }
 
@@ -240,8 +240,8 @@ fn widen(half: u16) -> f32 {
     f32::from_bits(size.to_bits() | sign << 31)
 }
 
-/// Six digits where they are the whole value, else its bits. `fraction`: how
-/// many bits the type's has.
+/// Six digits where they are the whole value, else seven, else its bits.
+/// `fraction`: how many bits the type's has.
 fn float(value: f32, fraction: u32, bits: u64) -> String {
     let sign = if value.is_sign_negative() { "-" } else { "" };
     if value.is_nan() {
@@ -252,18 +252,28 @@ fn float(value: f32, fraction: u32, bits: u64) -> String {
     if value.is_infinite() {
         return format!("{sign}inf");
     }
-    let digits = six(value);
-    if digits.parse::<f32>().is_ok_and(|v| v.to_bits() == value.to_bits()) { digits } else { format!("0x{bits:X}") }
+    let whole = |digits: &String| digits.parse::<f32>().is_ok_and(|v| v.to_bits() == value.to_bits());
+    let (digits, exponent) = scientific(value, 6);
+    [six(value), power(&digits, exponent)].into_iter().find(whole).unwrap_or_else(|| format!("0x{bits:X}"))
+}
+
+/// The digits, so many after the point, and the power of ten.
+fn scientific(value: f32, after: usize) -> (String, i32) {
+    let text = format!("{value:.after$e}");
+    let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    (digits.into(), exponent.parse().unwrap_or(0))
+}
+
+fn power(digits: &str, exponent: i32) -> String {
+    format!("{digits}e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs())
 }
 
 /// As C's `%g`, with a `.0` where nothing else says float.
 fn six(value: f32) -> String {
-    let text = format!("{value:.5e}");
-    let Some((digits, exponent)) = text.split_once('e') else { return text };
-    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let (digits, exponent) = scientific(value, 5);
     let trim = |s: &str| -> String { if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').into() } else { s.into() } };
     if value != 0.0 && !(-4..6).contains(&exponent) {
-        return format!("{}e{}{:02}", trim(digits), if exponent < 0 { '-' } else { '+' }, exponent.abs());
+        return power(&trim(&digits), exponent);
     }
     let plain = trim(&format!("{value:.*}", (5 - exponent).max(0) as usize));
     if plain.contains('.') { plain } else { plain + ".0" }

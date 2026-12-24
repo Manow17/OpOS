@@ -3,10 +3,11 @@
 //! of [`show`]'s text must be [`encode`]'s bytes, what it writes for those
 //! bytes must be [`show`]'s text, and [`decode`] must give the form back.
 //!
+//! `iga store` keeps some of its answers for the tests, in `tests/iga64.txt`.
 //! `iga -` assembles the lines of its input instead and shows what each
 //! became: bytes, Intel's text, and what this crate reads.
 
-use opos_xe_isa::{Instr, decode, encode, forms, show};
+use opos_xe_isa::{Instr, Num, Opcode, Operand, Region, decode, encode, forms, show};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
@@ -35,8 +36,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let forms = forms();
+    if std::env::args().nth(1).as_deref() == Some("store") {
+        return store(&iga, &forms);
+    }
     let mut wrong = Wrong::default();
     for part in forms.chunks(PROGRAM) {
+        compare(&iga, part, &mut wrong);
+    }
+    let (numbers, others) = (numbers(), others(&forms));
+    for part in numbers.chunks(PROGRAM).chain(others.chunks(PROGRAM)) {
         compare(&iga, part, &mut wrong);
     }
     let mut each = BTreeMap::<String, usize>::new();
@@ -44,8 +52,71 @@ fn main() -> ExitCode {
         *each.entry(format!("{:?}", form.op).to_lowercase()).or_default() += 1;
     }
     println!("{}", each.iter().map(|(op, n)| format!("{op} {n}")).collect::<Vec<_>>().join(", "));
-    println!("{} forms of {} opcodes compared with iga64.dll, {} differ", forms.len(), each.len(), wrong.count);
+    println!("{} forms of {} opcodes, {} immediates and {} instructions near a form compared with iga64.dll, {} differ", forms.len(), each.len(), numbers.len(), others.len(), wrong.count);
     if wrong.count == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}
+
+/// `mov` of every half float, and of numbers of the other types: a form has
+/// one immediate for all.
+fn numbers() -> Vec<Instr> {
+    let mut random = Random(16);
+    let mut all: Vec<(Num, i64)> = (0..=0xffff).map(|n| (Num::Hf, n)).collect();
+    for num in [Num::F, Num::D, Num::Ud, Num::W, Num::Uw] {
+        all.extend((-300..300).map(|n| (num, n)));
+        all.extend((0..5000).map(|_| (num, random.next() as i64)));
+    }
+    // Floats of few digits, which are written as such.
+    for n in 0..2000 {
+        let digits = (random.next() % 1_000_000) as f32;
+        all.push((Num::F, i64::from((digits * 10f32.powi(n % 60 - 35)).to_bits())));
+    }
+    all.into_iter().map(|(num, n)| Instr::new(Opcode::Mov, 1, Operand::grf(10, 0, if num == Num::Hf { Num::F } else { num }, Region::to(1)), &[Operand::int(num, n)])).collect()
+}
+
+/// Instructions some bits away from a form: other registers, regions, jumps
+/// and descriptors.
+fn others(forms: &[Instr]) -> Vec<Instr> {
+    let mut random = Random(17);
+    let mut all = Vec::new();
+    while all.len() < 100_000 {
+        let form = &forms[random.next() as usize % forms.len()];
+        let mut bits = u128::from_le_bytes(encode(form).unwrap_or_default());
+        for _ in 0..=random.next() % 6 {
+            bits ^= 1 << (random.next() % 128);
+        }
+        // A jump out of the program is none to the assembler.
+        all.extend(decode(&bits.to_le_bytes()).ok().filter(|i| i.jump.iter().all(|j| j.unsigned_abs() <= 16 * AROUND as u32)));
+    }
+    all
+}
+
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+/// Intel's bytes and text for the first form of each opcode, for each `send`
+/// (its descriptors lie scattered), and for one of every `STEP`.
+fn store(iga: &Iga, forms: &[Instr]) -> ExitCode {
+    const STEP: usize = 97;
+    let first = |n: usize| n == 0 || forms[n - 1].op != forms[n].op;
+    let some: Vec<String> = (0..forms.len()).filter(|&n| n.is_multiple_of(STEP) || first(n) || forms[n].op == Opcode::Send).map(|n| show(&forms[n])).collect();
+    let Ok(bytes) = iga.assemble(&around(&some)) else { return ExitCode::FAILURE };
+    let Ok(text) = iga.disassemble(&bytes) else { return ExitCode::FAILURE };
+    let both = bytes.as_chunks::<16>().0.iter().zip(lines(&text)).skip(AROUND).take(some.len());
+    let kept: String = both.map(|(b, t)| format!("{} {t}\n", hex(b))).collect();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/iga64.txt");
+    if std::fs::write(path, kept).is_err() {
+        return ExitCode::FAILURE;
+    }
+    println!("{} answers kept", some.len());
+    ExitCode::SUCCESS
 }
 
 #[derive(Default)]
@@ -155,12 +226,16 @@ fn library() -> Option<PathBuf> {
     drivers.map(|d| d.path().join("iga64.dll")).find(|p| p.is_file())
 }
 
+type Assemble = unsafe extern "C" fn(*mut c_void, *const u32, *const c_char, *mut *const u8, *mut u32) -> i32;
+type Disassemble = unsafe extern "C" fn(*mut c_void, *const u32, *const u8, u32, *const c_void, *const c_void, *mut *const c_char) -> i32;
+type Errors = unsafe extern "C" fn(*mut c_void, *mut *const Diagnostic, *mut u32) -> i32;
+
 /// Its functions, as measured: each option block begins with its size.
 struct Iga {
     context: *mut c_void,
-    assemble: unsafe extern "C" fn(*mut c_void, *const u32, *const c_char, *mut *const u8, *mut u32) -> i32,
-    disassemble: unsafe extern "C" fn(*mut c_void, *const u32, *const u8, u32, *const c_void, *const c_void, *mut *const c_char) -> i32,
-    errors: unsafe extern "C" fn(*mut c_void, *mut *const Diagnostic, *mut u32) -> i32,
+    assemble: Assemble,
+    disassemble: Disassemble,
+    errors: Errors,
 }
 
 #[repr(C)]
@@ -209,9 +284,9 @@ impl Iga {
             }
             Some(Iga {
                 context,
-                assemble: transmute::<*mut c_void, _>(find(c"iga_context_assemble")?),
-                disassemble: transmute::<*mut c_void, _>(find(c"iga_context_disassemble")?),
-                errors: transmute::<*mut c_void, _>(find(c"iga_context_get_errors")?),
+                assemble: transmute::<*mut c_void, Assemble>(find(c"iga_context_assemble")?),
+                disassemble: transmute::<*mut c_void, Disassemble>(find(c"iga_context_disassemble")?),
+                errors: transmute::<*mut c_void, Errors>(find(c"iga_context_get_errors")?),
             })
         }
     }

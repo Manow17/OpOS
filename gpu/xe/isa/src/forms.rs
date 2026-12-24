@@ -3,15 +3,17 @@
 use crate::make::region;
 use crate::ops::{Op, Shape, OPS};
 use crate::{encode, math, sync, test, Depend, Desc, File, Instr, Message, Num, Opcode, Operand, Region, TokenUse, EACH_LANE, EARLY_OUT, TOKENS};
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
 /// One of every form: each Opcode with each Num and operand kind the manual allows; the compiler makes no other.
 ///
-/// Registers, immediates and distances stand for all others. For each opcode:
-/// every combination of number types with every kind of source; then, on the
-/// first of these, every region, stride, place, modifier, condition, flag,
-/// predicate, number of lanes, first lane and dependency mark.
+/// Registers, immediates and distances stand for all others. For each opcode
+/// (and function of `Math`): every combination of number types with every
+/// kind of source; on the first of these every condition, flag, predicate,
+/// number of lanes, first lane and dependency mark; and on the first for each
+/// type of the destination every region, stride, place and modifier.
 pub fn forms() -> Vec<Instr> {
     let mut all = Forms::default();
     for op in OPS {
@@ -19,17 +21,26 @@ pub fn forms() -> Vec<Instr> {
             Shape::Bare => vec![Instr::new(op.op, 1, Operand::NOTHING, &[])],
             Shape::Sync => synchronizing(),
             Shape::One | Shape::Two | Shape::Three => all.typed(op, 0),
-            Shape::Math => (0..16).filter_map(|f| all.typed(op, f).first().copied()).collect(),
+            Shape::Math => (0..16).flat_map(|f| all.typed(op, f)).collect(),
             Shape::Indexed => indexed(op.op),
             Shape::Send => messages(op.op),
             Shape::Jump { .. } | Shape::Call | Shape::Return => jumps(op),
         };
         all.0.extend(bases.iter().filter(|i| encode(i).is_ok()));
-        let first = bases.iter().copied().find(|i| encode(i).is_ok());
-        if let Some(first) = first {
-            all.vary(&first);
+        let mut varied = Vec::new();
+        for base in bases.iter().filter(|i| encode(i).is_ok()) {
+            let (function, num) = (base.function, base.dst.num());
+            if !varied.iter().any(|(f, _)| *f == function) {
+                all.vary(base);
+            }
+            if !varied.contains(&(function, num)) {
+                all.operands(base);
+                varied.push((function, num));
+            }
         }
     }
+    let mut seen = BTreeSet::new();
+    all.0.retain(|i| encode(i).is_ok_and(|bytes| seen.insert(bytes)));
     all.0
 }
 
@@ -70,7 +81,7 @@ impl Forms {
 
     /// Every combination of types and kinds of sources, with 8 lanes. A
     /// source is spread as the widest type needs it.
-    fn typed(&mut self, op: &Op, function: u8) -> Vec<Instr> {
+    fn typed(&self, op: &Op, function: u8) -> Vec<Instr> {
         let count = match op.shape {
             Shape::One => 1,
             Shape::Two => 2,
@@ -89,9 +100,6 @@ impl Forms {
                     }
                 }
             }
-        }
-        if op.shape == Shape::Math {
-            self.0.extend_from_slice(&made);
         }
         made
     }
@@ -114,6 +122,10 @@ impl Forms {
                 }
             });
         }
+        // Unsigned from signed: `mach` wants the absolute value.
+        if op.op == Opcode::Mach && dst == Num::Ud && sources[0].num() == Num::D {
+            sources[0] = sources[0].absolute();
+        }
         [step(dst, widest), step(dst, 4), Some(1), Some(2)].into_iter().flatten().find_map(|s| {
             let mut i = Instr::new(op.op, 8, Operand::grf(10, 0, dst, Region::to(s)), &sources);
             i.function = function;
@@ -128,7 +140,7 @@ impl Forms {
         })
     }
 
-    /// Everything about `base` that is no type.
+    /// Everything about `base` but its operands.
     fn vary(&mut self, base: &Instr) {
         self.lanes(base);
         for depend in marks() {
@@ -147,8 +159,11 @@ impl Forms {
                 self.keep(Instr { predicate: None, condition: Some((what, flag)), ..*base });
             }
         }
-        self.keep(Instr { saturate: true, ..*base });
         self.keep(Instr { no_mask: true, ..*base });
+    }
+
+    fn operands(&mut self, base: &Instr) {
+        self.keep(Instr { saturate: true, ..*base });
         self.places(base);
         for n in 0..3 {
             self.source(base, n);
