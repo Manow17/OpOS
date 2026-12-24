@@ -233,7 +233,7 @@ impl Step {
             address => address,
         };
         let descriptor = Desc::Imm(descriptor | total << 25 | u32::from(gets) << 20);
-        step.instr.message = Some(Message { unit, descriptor, extended, end: false, length });
+        step.instr.message = Some(Message { unit, descriptor, extended, end: false, alone: false, length });
         step.gets = gets;
         step
     }
@@ -241,6 +241,14 @@ impl Step {
     /// It does something besides what it brings.
     pub fn lasting(mut self) -> Step {
         self.idle = false;
+        self
+    }
+
+    /// A message that two threads which run as a pair may not send as one.
+    pub fn alone(mut self) -> Step {
+        if let Some(m) = &mut self.instr.message {
+            m.alone = true;
+        }
         self
     }
 

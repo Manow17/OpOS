@@ -117,7 +117,16 @@ pub enum Opcode { Illegal, Sync, Mov, Sel, Movi, Not, And, Or, Xor, Shr, Shl, As
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Desc { Imm(u32), Address(u8) } // Address: in a0.n; the descriptor itself only in a0.0
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Message { pub unit: u8, pub descriptor: Desc, pub extended: Desc, pub end: bool, pub length: [u8; 2] } // registers of src0 and src1
+pub struct Message {
+    pub unit: u8,
+    pub descriptor: Desc,
+    pub extended: Desc,
+    pub end: bool,
+    /// The two threads of a pair send it one after the other (FusionCtrl);
+    /// else as one, with one descriptor for both (9:523).
+    pub alone: bool,
+    pub length: [u8; 2], // registers of src0 and src1
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Instr {
     pub op: Opcode,

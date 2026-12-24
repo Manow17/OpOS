@@ -214,6 +214,7 @@ fn message(b: &mut Bits, m: &Message, dst: Operand, src0: Option<Operand>, src1:
     whole(src1, 98, 104);
     b.put(bits::TEST, m.unit.into());
     b.put((34, 1), m.end.into());
+    b.put((33, 1), m.alone.into());
     match m.descriptor {
         Desc::Imm(value) => scatter(b, DESCRIPTOR, value),
         Desc::Address(_) => b.put((48, 1), 1),

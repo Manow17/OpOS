@@ -83,6 +83,9 @@ fn options(i: &Instr) -> Vec<String> {
     if i.message.is_some_and(|m| m.end) {
         all.push("EOT".into());
     }
+    if i.message.is_some_and(|m| m.alone) {
+        all.push("Serialize".into());
+    }
     let Depend { distance, token, .. } = i.depend;
     if distance > 0 {
         all.push(format!("@{distance}"));

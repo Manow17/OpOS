@@ -93,7 +93,7 @@ pub fn send(unit: u8, lanes: u8, dst: Operand, answer: u32, src: [(u8, u8); 2]) 
     let block = |(n, length): (u8, u8)| (length != 0).then_some(Operand::whole(n));
     let length = src.map(|s| s.1);
     let words = [answer << 20 | u32::from(length[0]) << 25, u32::from(length[1]) << 6];
-    Instr { message: Some(Message { unit, descriptor: Desc::Imm(words[0]), extended: Desc::Imm(words[1]), end: false, length }), src: [block(src[0]), block(src[1]), None], ..op(Opcode::Send, lanes, dst, &[]) }
+    Instr { message: Some(Message { unit, descriptor: Desc::Imm(words[0]), extended: Desc::Imm(words[1]), end: false, alone: false, length }), src: [block(src[0]), block(src[1]), None], ..op(Opcode::Send, lanes, dst, &[]) }
 }
 
 pub fn end(lanes: u8) -> Instr {

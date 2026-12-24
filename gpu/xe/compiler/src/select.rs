@@ -46,6 +46,9 @@ pub struct Select<'a> {
     pub came: Came,
     pub outputs: Vec<Option<Arg>>, // slot * 4 + component
     pub uses: u32,
+    /// What messages name comes from this thread's lanes: the thread beside it
+    /// may name another view.
+    pub alone: bool,
     /// The value the flag for tests holds.
     held: Option<Value>,
     ends: Vec<Label>, // of the blocks around, the innermost last
@@ -172,6 +175,7 @@ impl<'a> Select<'a> {
             words: vec![false; s.values.len()],
             known: Vec::new(),
             uses: came.uses,
+            alone: false,
             came,
             outputs: vec![None; s.outputs.len().max(10) * 4],
             held: None,
@@ -256,7 +260,7 @@ impl<'a> Select<'a> {
         if step.flag() == Some(flag::TEST) {
             self.held = None;
         }
-        self.code.put(step);
+        self.code.put(if self.alone { step.alone() } else { step });
     }
 
     /// Registers for a number in each lane.

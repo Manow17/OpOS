@@ -175,5 +175,5 @@ fn message(b: Bits, unit: u8) -> Message {
         length[1] = (value >> 6 & 31) as u8;
         Desc::Imm(value)
     };
-    Message { unit, descriptor, extended, end: b.get((34, 1)) == 1, length }
+    Message { unit, descriptor, extended, end: b.get((34, 1)) == 1, alone: b.get((33, 1)) == 1, length }
 }
