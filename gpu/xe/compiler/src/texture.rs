@@ -327,7 +327,11 @@ impl Select<'_> {
         let slot = self.view(view);
         let lod = self.get(lod).of(U);
         let (_, words) = self.room(4);
-        self.for_each_slot(&[slot], &words, &mut |c, slots, some| c.asked(ask::SIZE, slots[0], None, &[lod], 4, &words, some.map(|f| (f, false))));
+        // The answers are wrong where lanes side by side ask for different mips
+        // (14H:24).
+        self.for_each_slot(&[slot, Slot::number(lod)], &words, &mut |c, at, some| {
+            c.asked(ask::SIZE, at[0], None, &[at[1]], 4, &words, some.map(|f| (f, false)));
+        });
         let kind = self.kind(slot);
         // A line's layers come second.
         let lines = self.op(Opcode::Mov, U, &[words[1]]);

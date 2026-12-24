@@ -671,6 +671,13 @@ impl Message<'_> {
                 0x1d => {}
                 7 | 0x1c => (help.fetch)(self.call, &view, at.as_ptr(), lods.as_ptr(), &sample, live, out.as_mut_ptr()),
                 0xa => {
+                    // The chip's answers are wrong where two of four lanes
+                    // side by side ask for different mips (14H:24).
+                    for four in [0, 4] {
+                        let mut asked = (four..four + 4).filter(|l| live >> l & 1 != 0).map(|l| lods[0][l]);
+                        let first = asked.next();
+                        assert!(asked.all(|l| Some(l) == first), "sizes of several mips in four lanes");
+                    }
                     (help.size)(self.call, &view, lods.as_ptr(), live, out.as_mut_ptr());
                     match v.dimension {
                         1 => out = [out[0].map(|x| x.wrapping_mul(ELEMENT)), [7; 8], [8; 8], [9; 8]],

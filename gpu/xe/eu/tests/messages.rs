@@ -382,6 +382,10 @@ fn a_sampler_through_tiles() {
     assert_eq!(got[1].map(f32::from_bits), whole.map(|n| texel(n + 56, 40)));
     let got = port(&ram, 2, 1 << 17 | 0xa << 12, 0xff, &[[0; 8]], 4).unwrap();
     assert_eq!((got[0][0], got[1][0]), (64, 48));
+    // Sizes of two mips in four slots that run; the last two do not.
+    let two = [0, 0, 0, 0, 1, 1, 2, 3];
+    assert!(port(&ram, 2, 1 << 17 | 0xa << 12, 0xff, &[two], 4).is_err());
+    assert!(port(&ram, 2, 1 << 17 | 0xa << 12, 0x3f, &[two], 4).is_ok());
 }
 
 #[test]

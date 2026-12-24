@@ -164,7 +164,7 @@ impl World<'_> {
     #[allow(clippy::too_many_arguments)]
     fn look(&self, m: &Message, surface: &Surface, ask: Ask, given: &Given, offset: [i32; 3], header: &[u32; 8], live: u32) -> Result<[Lanes; 4], Error> {
         match ask {
-            Ask::Size => return Ok(size(surface, given)),
+            Ask::Size => return size(surface, given, live),
             Ask::Samples => return Ok([[surface.samples; LANES], [0; LANES], [0; LANES], [1; LANES]]),
             // Without a surface beside it no sample shares another's colour:
             // the number itself says nothing, as the messages after it ignore it.
@@ -327,9 +327,16 @@ fn plain(format: Format) -> Format {
     }
 }
 
-/// Width, height, depth or layers, and mips.
-fn size(s: &Surface, given: &Given) -> [Lanes; 4] {
+/// Width, height, depth or layers, and mips. The chip answers wrongly where
+/// two of four slots side by side ask for different mips (14H:24).
+fn size(s: &Surface, given: &Given, live: u32) -> Result<[Lanes; 4], Error> {
     let lod = given.or_zero(Is::Lod);
+    for four in 0..LANES / 4 {
+        let mut asked = (4 * four..4 * four + 4).filter(|slot| live >> slot & 1 == 1).map(|slot| lod[slot]);
+        if asked.next().is_some_and(|first| asked.any(|l| l != first)) {
+            return Err(Error::Invalid("sizes of several mips in four slots"));
+        }
+    }
     let mut out = [[0; LANES]; 4];
     for slot in 0..LANES {
         let mip = lod[slot];
@@ -346,7 +353,7 @@ fn size(s: &Surface, given: &Given) -> [Lanes; 4] {
             to[slot] = v;
         }
     }
-    out
+    Ok(out)
 }
 
 /// With slopes a cube's place comes as the place on a face from -1 to 1 and

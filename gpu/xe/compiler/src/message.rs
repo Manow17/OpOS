@@ -45,6 +45,13 @@ pub struct Slot {
     table: Arg,
 }
 
+impl Slot {
+    /// Not a place but another number that lanes of one message have to share.
+    pub fn number(at: Arg) -> Slot {
+        Slot { at, varies: at.is_each(), chosen: at.is_each(), table: Arg::ud(0) }
+    }
+}
+
 impl Select<'_> {
     /// Copies numbers into registers one after another, for `width` lanes from
     /// `first` on.
