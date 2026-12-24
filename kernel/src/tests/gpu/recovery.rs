@@ -6,7 +6,7 @@ use crate::arch::cpu;
 use crate::gpu::queue::Failure;
 use crate::gpu::test::{Break, TestEngine};
 use crate::gpu::{self, Engine, HUNG_US, abi, adapter, device, fence_of};
-use crate::mm::{PAGE_SIZE, pmm};
+use crate::mm::{PAGE_SIZE, aspace, pmm};
 use crate::ntstatus as nt;
 use crate::sched;
 use crate::tests::TestResult;
@@ -392,6 +392,8 @@ pub fn short_of_memory(rig: &Rig) -> TestResult {
             c.bind(DATA + i * PAGES * PAGE_SIZE, &big, abi::BIND_WRITE).map_err(failed("BIND"))?;
         }
         let (queue, fence) = (c.queue(abi::QUEUE_GRAPHICS)?, c.fence()?);
+        // Kept aside for the job's call, which needs 64 pages free.
+        let mut used: Vec<u64> = (0..128).map_while(|_| pmm::alloc_frame_for_user()).collect();
         let mut hoard = Vec::new();
         for p in [&greedy, &second] {
             let h = Client::new(rig, p)?;
@@ -402,7 +404,6 @@ pub fn short_of_memory(rig: &Rig) -> TestResult {
             }
         }
         // What was promised to programs and not used yet is used now.
-        let mut used = Vec::new();
         while let Some(frame) = pmm::alloc_frame_for_user() {
             used.push(frame);
         }
@@ -416,6 +417,11 @@ pub fn short_of_memory(rig: &Rig) -> TestResult {
             }
         }
         used.into_iter().for_each(pmm::free_frame);
+        // Free, but promised: there is none for an engine.
+        let mut promised = 0;
+        while aspace::charge_pages(1).is_ok() {
+            promised += 1;
+        }
         check!(wrong.is_none(), "a part taken away: {}", nt::name(wrong.unwrap_or(0)));
         // (Something else may have given back a page meanwhile.)
         check!(parts < 1000, "{parts} parts were made with no memory left");
@@ -429,6 +435,7 @@ pub fn short_of_memory(rig: &Rig) -> TestResult {
         check!(other.state()?.state == abi::DEVICE_WELL, "another program lost its device");
         let all = adapter::list();
         check!(all.list[..all.count as usize].iter().any(|a| a.id == rig.adapter), "the adapter was given up");
+        aspace::uncharge_pages(promised);
         greedy.end()?;
         second.end()?;
         drop((c, big, hoard));
