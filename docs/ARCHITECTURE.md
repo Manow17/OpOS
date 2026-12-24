@@ -7542,6 +7542,10 @@ As built, the GPU renderer (piece 13):
 * Only what shows is drawn (`parts.rs`): what an opaque layer hides is cut
   away, and such a layer's picture is copied, not shaded. Parts with neither
   corners nor opacity have shaders without them.
+* A program chooses how large its pictures are, not what they cost: of one
+  larger than four screens that cannot be read where it lies, only what shows
+  is copied, already as large as it shows. Where there is no memory for a
+  picture, that one is black, and the renderer goes on.
 * What is behind glass is kept, blurred, in memory that shaders read through
   an address in the root, and made anew only where it changed. The blur is one
   weighted sum each way, from a table, equal to the CPU's three boxes to the

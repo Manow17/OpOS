@@ -1114,6 +1114,38 @@ mod tests {
         assert!(buf.iter().all(|&p| p == 0xFF20_3040));
     }
 
+    /// Of a picture far wider than it is drawn only the pixels used are read.
+    #[test]
+    fn a_wide_picture_shrunk_is_drawn_as_an_image_is() {
+        let mut g = Rng::new(0x51DE);
+        let img = rand_image(&mut g, 1500, 200);
+        let mut store = Vec::new();
+        let frame = frame_of(&img, Frame::BGRA, &mut store);
+        for i in 0..200 {
+            // Down to a pixel, and up to many of which few are on the screen.
+            let wide = [1 + g.below(12), 1 + g.below(200), 1 + g.below(4000)][i % 3] as i32;
+            let dest = Rect::new(g.below(u64::from(W)) as i32 - g.below(wide as u64) as i32, g.below(20) as i32, wide, 1 + g.below(60) as i32);
+            let draw = |content: Content| {
+                let mut s = Scene::new(W, H, 0x203040);
+                let id = s.add(Rect::new(0, 0, 1500, 200), content, 255, 0);
+                s.set_dest(id, Some(dest));
+                let mut buf = vec![0u32; (W * H) as usize];
+                s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+                (s, buf)
+            };
+            let (s, buf) = draw(Content::Frame(frame));
+            assert!(buf == draw(Content::Image(img.clone())).1, "case {i}: {dest:?}");
+            // A renderer is given the same pixels.
+            let shows = dest.intersect(&s.bounds());
+            let mut out = vec![0; shows.area() as usize];
+            s.layers()[0].picture(shows.offset(-dest.x0, -dest.y0), &mut out);
+            for (y, row) in (shows.y0..).zip(out.chunks_exact(shows.width().max(1) as usize)) {
+                let at = |x: i32| buf[(y * W as i32 + x) as usize];
+                assert!((shows.x0..).zip(row).all(|(x, &p)| pixel::over(p, 0xFF20_3040) == at(x)), "case {i}: {dest:?}, row {y}");
+            }
+        }
+    }
+
     #[test]
     fn a_renderer_learns_what_changed() {
         let mut s = Scene::new(W, H, 0x203040);

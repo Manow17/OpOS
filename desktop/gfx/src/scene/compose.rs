@@ -127,20 +127,70 @@ impl Scaled {
             return i;
         }
         let i = if self.rows[0].0 == keep { 1 } else { 0 };
+        let (n, out) = &mut self.rows[i];
+        *n = sy;
+        out.clear();
+        let (from, to) = self.xs.first().zip(self.xs.last()).map_or((0, 0), |(a, b)| (a.0, b.1 + 1));
         let src: &[u32] = match content {
-            Content::Image(img) => img.row(sy),
+            Content::Image(img) => &img.row(sy)[from as usize..to as usize],
+            // Far fewer pixels are used than lie between them.
+            Content::Frame(f) if (to - from) as usize / SPARSE > self.xs.len() => {
+                out.extend(self.xs.iter().map(|&(a, b, by)| {
+                    let mut two = [0; 2];
+                    let count = (b - a) as usize + 1;
+                    f.read(a, sy, &mut two[..count]);
+                    lerp(two[0], two[count - 1], by)
+                }));
+                return i;
+            }
             Content::Frame(f) => {
-                let row = room(&mut self.source, f.width as usize);
-                f.read(0, sy, row);
+                let row = room(&mut self.source, (to - from) as usize);
+                f.read(from, sy, row);
                 row
             }
             Content::Solid(_) | Content::Shadow(_) => unreachable!("only a picture is scaled"),
         };
-        let (n, out) = &mut self.rows[i];
-        *n = sy;
-        out.clear();
-        out.extend(self.xs.iter().map(|&(a, b, f)| lerp(src[a as usize], src[b as usize], f)));
+        out.extend(self.xs.iter().map(|&(a, b, f)| lerp(src[(a - from) as usize], src[(b - from) as usize], f)));
         i
+    }
+
+    /// Row `y` of `content` scaled to `height` rows, at the columns this
+    /// began with.
+    fn pixels(&mut self, content: &Content, y: i32, height: i32, out: &mut [u32]) {
+        let rows = content.size().map_or(0, |(_, h)| h as i32);
+        let (ya, yb, fy) = sample_at(y, rows, height);
+        let ia = self.row(content, ya as u32, yb as u32);
+        if fy == 0 || ya == yb {
+            pixel::copy(out, &self.rows[ia].1);
+        } else {
+            let ib = self.row(content, yb as u32, ya as u32);
+            pixel::lerp_rows(out, &self.rows[ia].1, &self.rows[ib].1, fy);
+        }
+    }
+}
+
+/// From so many pixels for each one that is used on, only those are read.
+const SPARSE: usize = 8;
+
+impl Layer {
+    /// The layer's picture as it is on the screen, before opacity and
+    /// corners: the pixels in `area`, which counts from the top left corner
+    /// of [`Layer::screen_rect`] and lies inside the picture. `out` has a row
+    /// after the other.
+    pub fn picture(&self, area: Rect, out: &mut [u32]) {
+        let size = self.screen_rect();
+        let mut scaled = Scaled::default();
+        if let Some((of, _)) = self.content.size() {
+            scaled.start(area.x0..area.x1, of, size.width());
+        }
+        for (y, row) in (area.y0..area.y1).zip(out.chunks_exact_mut(area.width().max(1) as usize)) {
+            match &self.content {
+                Content::Image(_) | Content::Frame(_) if self.dest.is_some() => scaled.pixels(&self.content, y, size.height(), row),
+                Content::Image(img) => pixel::copy(row, &img.row(y as u32)[area.x0 as usize..area.x1 as usize]),
+                Content::Frame(f) => f.read(area.x0 as u32, y as u32, row),
+                Content::Solid(_) | Content::Shadow(_) => unreachable!("only a picture is asked for"),
+            }
+        }
     }
 }
 
@@ -522,16 +572,7 @@ impl Scene {
                 pixel::copy(out, &row[(x0 - sr.x0) as usize..(x1 - sr.x0) as usize]);
             }
             (Content::Frame(f), None) => f.read((x0 - sr.x0) as u32, (y - sr.y0) as u32, out),
-            (Content::Image(_) | Content::Frame(_), Some(d)) => {
-                let (ya, yb, fy) = sample_at(y - d.y0, l.content_rect().y1, d.height());
-                let ia = s.row(&l.content, ya as u32, yb as u32);
-                if fy == 0 || ya == yb {
-                    pixel::copy(out, &s.rows[ia].1);
-                } else {
-                    let ib = s.row(&l.content, yb as u32, ya as u32);
-                    pixel::lerp_rows(out, &s.rows[ia].1, &s.rows[ib].1, fy);
-                }
-            }
+            (Content::Image(_) | Content::Frame(_), Some(d)) => s.pixels(&l.content, y - d.y0, d.height(), out),
             (Content::Shadow(sh), _) => {
                 let (t, hole) = self.shadow_tables(sh);
                 rows.row(sh, t, hole, y - sr.y0, x0 - sr.x0, x1 - sr.x0, out);
