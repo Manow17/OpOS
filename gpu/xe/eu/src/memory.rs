@@ -5,6 +5,10 @@ use opos_xe::Frames;
 
 const LOCKS: usize = 64;
 
+/// Bytes that a copy of a picture may have here: what a batch says of its
+/// pictures may be anything.
+pub const MOST: u64 = 1 << 30;
+
 /// A batch's memory by the engine's addresses. Several threads may use it: a
 /// change of less than eight bytes keeps the bytes beside it.
 pub struct Memory<'a> {

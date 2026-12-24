@@ -256,6 +256,13 @@ fn textured() -> Batch {
 }
 
 #[test]
+fn a_texture_too_large_to_copy() {
+    let mut b = textured();
+    b.target(1, &Image { format: RGBA32F, tile: 0, size: [16384, 16384], pitch: 16384 * 16, slice: 16384, layers: 1, mips: 1 }, TEXTURE);
+    assert_eq!(b.run().map(drop), Err(Error::Unsupported));
+}
+
+#[test]
 fn a_rectangle_with_a_texture() {
     textured().picture().check(|x, y| {
         let inside = (8.0..40.0).contains(&x) && (16.0..48.0).contains(&y);

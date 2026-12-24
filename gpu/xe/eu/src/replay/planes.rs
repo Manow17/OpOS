@@ -1,15 +1,12 @@
 //! The targets on their way: rows of samples for the rasterizer, as a render
 //! cache holds them. Memory has them again once the batch flushes.
 
-use crate::memory::Memory;
+use crate::memory::{MOST, Memory};
 use crate::state::surface::{Kind, Surface, extent};
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_gputypes::{Error, Format};
 use opos_raster::Plane;
-
-/// Bytes a target may have here.
-const MOST: usize = 4 << 30;
 
 /// Which of the two caches: the colours' or that of depth and stencil.
 #[derive(Clone, Copy, PartialEq)]
@@ -113,7 +110,7 @@ impl Planes {
             (None, format) => (format, surface.bytes() as usize, 0, surface.bytes() as usize),
         };
         let rows = Rows::new(surface, bytes);
-        if rows.bytes() > MOST {
+        if rows.bytes() as u64 > MOST {
             return Err(Error::Unsupported);
         }
         let mut texels = vec![0u64; rows.bytes().div_ceil(8)];

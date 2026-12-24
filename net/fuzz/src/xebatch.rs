@@ -1,6 +1,7 @@
 //! Xe-LP's batches, as the model of the engine reads them (`opos-xe-model`):
 //! a program's batch may hold anything. An input is a byte that picks the
-//! engine, then the batch's words. (Phase 8 pieces 19 and 24.)
+//! engine, then the batch's words. (Phase 8 piece 19;
+//! `opos-xe-eu`'s own test `batches_with_turned_bits` damages what is drawn.)
 
 use crate::engine::{Memory, Target};
 use crate::rng::Rng;

@@ -257,7 +257,6 @@ dependencies = [
  "opos-shader",
  "opos-texture",
  "opos-xbox",
- "opos-xe-eu",
  "opos-xe-isa",
  "opos-xe-model",
 ]

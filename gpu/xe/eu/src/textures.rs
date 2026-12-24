@@ -2,7 +2,7 @@
 //! its own.
 
 use crate::lock::Lock;
-use crate::memory::Memory;
+use crate::memory::{MOST, Memory};
 use crate::state::surface::{Kind, Surface, extent};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -71,6 +71,9 @@ fn copy(s: &Surface, memory: &Memory) -> Result<Copy, Error> {
         usage: usage::SAMPLED,
     };
     let place = layout(&desc)?;
+    if place.size > MOST {
+        return Err(Error::Unsupported);
+    }
     let mut texels = vec![0u64; (place.size / 8) as usize];
     let address = texels.as_mut_ptr() as u64;
     let bytes = {

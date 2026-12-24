@@ -106,7 +106,7 @@ impl World<'_> {
             return Err(Error::Invalid("a block that does not start on a word"));
         }
         for n in (0..words).filter(|n| runs(*n)) {
-            let spot = space.spot(offset + n as u64 * 4, 4, seat);
+            let spot = space.spot(offset.wrapping_add(n as u64 * 4), 4, seat);
             if write {
                 let value = m.word(8 + first + n);
                 self.save(seat, spot, &value.to_le_bytes());
@@ -187,7 +187,7 @@ impl World<'_> {
                 return Err(Error::Invalid("a word's address between words"));
             }
             for (n, channel) in (0..4).filter(|c| there >> c & 1 == 1).enumerate() {
-                let spot = space.spot(at + channel * 4, 4, seat);
+                let spot = space.spot(at.wrapping_add(channel * 4), 4, seat);
                 if write {
                     let value = m.word((head + places + n * wide) * 8 + slot);
                     self.save(seat, spot, &value.to_le_bytes());
@@ -225,7 +225,7 @@ impl World<'_> {
                 return Err(Error::Invalid("a number's address inside another"));
             }
             for part in 0..parts {
-                let spot = space.spot(at + (part * each) as u64, each as u64, seat);
+                let spot = space.spot(at.wrapping_add((part * each) as u64), each as u64, seat);
                 let start = part * wide * words * 8 + slot * words;
                 let mut value = [0; 8];
                 if write {
@@ -462,11 +462,14 @@ struct Change {
 impl Space {
     /// None where the memory ends before it.
     fn spot(&self, offset: u64, size: u64, seat: &Seat) -> Option<Spot> {
+        let within = |end: u64| offset.checked_add(size).is_some_and(|last| last <= end);
         match *self {
             Space::Nothing => None,
-            Space::Everything => Some(Spot::Memory(offset)),
-            Space::Shared => (offset + size <= seat.shared.len() as u64).then_some(Spot::Shared(offset as usize)),
-            Space::Memory { base, end } => (offset + size <= end).then_some(Spot::Memory(base + offset)),
+            // The bits above the 48 repeat the last of them; what lies
+            // elsewhere is outside (9:605).
+            Space::Everything => ((offset as i64) << 16 >> 16 == offset as i64).then_some(Spot::Memory(offset)),
+            Space::Shared => within(seat.shared.len() as u64).then_some(Spot::Shared(offset as usize)),
+            Space::Memory { base, end } => within(end).then_some(Spot::Memory(base.wrapping_add(offset))),
         }
     }
 }

@@ -173,6 +173,13 @@ fn scratch_memory_and_whole_addresses() {
     assert!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &two, 4).is_err());
     assert!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0x7f, &two, 4).is_ok());
     assert!(port(&ram, PORT1, 0x10 << 14 | 2 << 8 | 255, 0xff, &two, 2).is_err());
+    // Behind the last address, and one that is none: nothing is there (9:605).
+    for high in [!0, 0x4000_0000] {
+        let end: Vec<[u32; 8]> = (0..2).map(|_| core::array::from_fn(|n| if n % 2 == 0 { -8i32 as u32 } else { high })).collect();
+        assert_eq!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &end, 4).unwrap(), [[0; 8]; 4]);
+    }
+    let nowhere: Vec<[u32; 8]> = (0..2).map(|_| core::array::from_fn(|n| if n % 2 == 0 { DATA as u32 } else { 0x4000_0000 })).collect();
+    assert_eq!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &nowhere, 4).unwrap(), [[0; 8]; 4]);
     // Long numbers, scattered.
     let got = port(&ram, PORT1, 0x10 << 14 | 2 << 8 | 255, 0xff, &at, 2).unwrap();
     assert_eq!(got, [[1, 2, 1, 2, 1, 2, 1, 2]; 2]);
