@@ -77,7 +77,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering, Ordering::Relaxed};
 use opos_gfx::{Image, Rect};
 use opos_sounds::Sound as Chime;
 use opos_winabi::snap;
@@ -441,22 +441,40 @@ fn screen_size() -> (i32, i32) {
 
 /// Tells every window that the work area has changed, which has maximized
 /// and snapped ones fitted to it.
+/// Whether a thread tells the windows of the work area; [`TELL_AGAIN`]: it has
+/// changed since that thread began.
+static TELLS: AtomicU32 = AtomicU32::new(TELLS_NOBODY);
+const TELLS_NOBODY: u32 = 0;
+const TELLS_NOW: u32 = 1;
+const TELL_AGAIN: u32 = 2;
+
 unsafe extern "system" fn tell_work_area(_: usize) -> u32 {
-    // SAFETY: a message without a string.
-    unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
-    0
+    loop {
+        TELLS.store(TELLS_NOW, Ordering::SeqCst);
+        // SAFETY: a message without a string.
+        unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
+        if TELLS.compare_exchange(TELLS_NOW, TELLS_NOBODY, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            return 0;
+        }
+    }
 }
 
 /// Keeps the dock's room free. (A thread of its own tells the windows: a
-/// program that does not answer must not hold the shell up.)
+/// program that does not answer must not hold the shell up. One is enough,
+/// however often this is called.)
 fn keep_dock_free((w, h): (i32, i32)) {
     set_work_area([0, 0, w, h - t::DOCK_RESERVE]);
+    if TELLS.swap(TELL_AGAIN, Ordering::SeqCst) != TELLS_NOBODY {
+        return;
+    }
     // SAFETY: a thread that uses nothing of the shell's; its handle is not
     // needed.
     unsafe {
         let thread = CreateThread(0, 0, tell_work_area, 0, 0, 0);
         if thread != 0 {
             CloseHandle(thread);
+        } else {
+            TELLS.store(TELLS_NOBODY, Ordering::SeqCst);
         }
     }
 }

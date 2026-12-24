@@ -292,6 +292,21 @@ static void press(HWND s, int id)
     SendMessageW(GetDlgItem(s, id), BM_CLICK, 0, 0);
 }
 
+/* However often the shell hears of a new screen, it tells the windows of the
+   work area with one thread: not each time, but once more after the last. */
+static void many_changes(int w, int h)
+{
+    HWND own = window(L"Listens", 0, 0, 200, 100, WS_OVERLAPPEDWINDOW), shell = FindWindowW(L"OpShell", NULL);
+    check(own && shell, "the shell is there", NULL);
+    area_told = 0;
+    for (int i = 0; i < 200; i++) PostMessageW(shell, WM_DISPLAYCHANGE, 32, MAKELPARAM(w, h));
+    Sleep(700);
+    pump(1500);
+    if (area_told < 1 || area_told > 5) say("the work area was told %d times", area_told);
+    check(area_told >= 1 && area_told <= 5, "200 changes are told of once or twice", NULL);
+    DestroyWindow(own);
+}
+
 static void settings_mode(void)
 {
     HWND s = NULL;
@@ -301,6 +316,7 @@ static void settings_mode(void)
     for (int i = 0; i < 100 && s && !IsWindowVisible(GetDlgItem(s, ID_SIZE)); i++) Sleep(100);
     check(s != NULL, "Settings is open", NULL);
     if (!s) return;
+    many_changes(w, h);
     check(!IsWindowEnabled(GetDlgItem(s, ID_APPLY)), "nothing to apply yet", NULL);
     check(choose(s, 1600, 900), "Settings offers 1600 x 900", NULL);
     press(s, ID_APPLY);
