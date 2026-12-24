@@ -51,7 +51,11 @@ pub use show::show;
 /// The functions of `Math`, for [`Instr::function`].
 pub mod math {
     pub const INV: u8 = 1;
-    pub const LOG: u8 = 2; // the manual's list says ln and e^x; nothing here depends on the base
+    /// Of base 2 by volume 9 ("Division by Zero Exception" and the function's
+    /// notes); volume 2b's list says ln. Not measured.
+    pub const LOG: u8 = 2;
+    /// Volume 2b's list says e^x and nothing says 2^x; base 2 only follows
+    /// from `LOG`. Not measured.
     pub const EXP: u8 = 3;
     pub const SQT: u8 = 4;
     pub const RSQT: u8 = 5;
