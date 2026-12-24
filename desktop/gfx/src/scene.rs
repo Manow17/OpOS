@@ -151,6 +151,11 @@ pub struct Layer {
     pub opaque: Option<Rect>,
     /// Drawn scaled into this screen rectangle instead of `rect`.
     pub dest: Option<Rect>,
+    /// Drawn only inside this screen rectangle, whose corners are rounded
+    /// with this radius, instead of the layer's own. It is where it says on
+    /// the screen, also with `dest`: a layer is scaled first, then clipped,
+    /// so one that moves with an animated layer needs a clip for each frame.
+    pub clip: Option<(Rect, u32)>,
     /// Bumped by every change (the scene's counter): what a kept blurred
     /// backdrop of a glass layer above depends on.
     version: u64,
@@ -210,16 +215,19 @@ impl Layer {
 
     /// The part of the screen the layer can change.
     fn extent(&self) -> Rect {
-        match (self.content.size(), self.dest) {
+        let all = match (self.content.size(), self.dest) {
             (_, Some(d)) => d,
             (Some((w, h)), None) => self.rect.intersect(&Rect::new(self.rect.x0, self.rect.y0, w as i32, h as i32)),
             _ => self.rect,
-        }
+        };
+        self.clip.map_or(all, |(c, _)| all.intersect(&c))
     }
 
-    fn radius_used(&self) -> u32 {
-        let s = self.screen_rect();
-        clamp_radius(self.radius, s.width() as u32, s.height() as u32)
+    /// The screen rectangle whose corners are rounded, and their radius: the
+    /// clip's, or the layer's own.
+    pub fn corners(&self) -> (Rect, u32) {
+        let (r, radius) = self.clip.unwrap_or((self.screen_rect(), self.radius));
+        (r, clamp_radius(radius, r.width().max(0) as u32, r.height().max(0) as u32))
     }
 
     /// A rectangle of the layer's own coordinates on the screen (through
@@ -279,8 +287,8 @@ impl Layer {
         if g.overlaps(r) {
             return false;
         }
-        let k = self.radius_used() as i32;
-        let sr = self.rect;
+        let (sr, k) = self.corners();
+        let k = k as i32;
         let wide = Rect::from_edges(sr.x0 + k, sr.y0, sr.x1 - k, sr.y1).intersect(&e);
         let tall = Rect::from_edges(sr.x0, sr.y0 + k, sr.x1, sr.y1 - k).intersect(&e);
         wide.contains(r) || tall.contains(r)
@@ -435,7 +443,7 @@ impl Scene {
     }
 
     fn ensure_tables(&mut self, i: usize) {
-        let r = self.layers[i].radius_used();
+        let r = self.layers[i].corners().1;
         self.ensure_mask(r);
         if let Content::Shadow(sh) = self.layers[i].content {
             let (sr, hr) = (shadow::shape_radius(&sh), shadow::hole_radius(&sh));
@@ -481,7 +489,7 @@ impl Scene {
     pub fn add(&mut self, rect: Rect, content: Content, opacity: u8, radius: u32) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content, glass: Rect::EMPTY, opaque: None, dest: None, version: 0, changed: Region::new() });
+        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content, glass: Rect::EMPTY, opaque: None, dest: None, clip: None, version: 0, changed: Region::new() });
         let i = self.layers.len() - 1;
         self.changed_whole(i);
         self.bump(i);
@@ -574,6 +582,15 @@ impl Scene {
     /// Draws the layer scaled into `dest` (None: in its own rectangle).
     pub fn set_dest(&mut self, id: u32, dest: Option<Rect>) -> bool {
         self.change(id, |l| l.dest = dest)
+    }
+
+    /// Draws the layer only inside a rounded rectangle of the screen (None:
+    /// all of it, with its own corners).
+    pub fn set_clip(&mut self, id: u32, clip: Option<(Rect, u32)>) -> bool {
+        if self.layer(id).is_some_and(|l| l.clip == clip) {
+            return true;
+        }
+        self.change(id, |l| l.clip = clip)
     }
 
     /// Moves a layer to the top of the stack.
@@ -700,7 +717,7 @@ mod tests {
             let blurred = (!ga.is_empty()).then(|| blur_screen(&out, s.blur_radius));
             let e = l.extent();
             let sr = l.screen_rect();
-            let r = l.radius_used();
+            let (round, r) = l.corners();
             let mask = (r > 0).then(|| CornerMask::new(r));
             for y in e.y0.max(0)..e.y1.min(H as i32) {
                 for x in e.x0.max(0)..e.x1.min(W as i32) {
@@ -736,7 +753,7 @@ mod tests {
                     {
                         src = pixel::reference::over(src, b[i]);
                     }
-                    let cov = mask.as_ref().map_or(255, |m| m.at(lx, ly, sr.width() as u32, sr.height() as u32));
+                    let cov = mask.as_ref().map_or(255, |m| m.at((x - round.x0) as u32, (y - round.y0) as u32, round.width() as u32, round.height() as u32));
                     let k = div255(u32::from(l.opacity) * u32::from(cov));
                     out[i] = pixel::reference::over(pixel::reference::scale(src, k), out[i]);
                 }
@@ -810,7 +827,7 @@ mod tests {
         let mut ids: Vec<u32> = Vec::new();
         for step in 0..120 {
             let pick = |g: &mut Rng, ids: &[u32]| ids[g.below(ids.len() as u64) as usize];
-            match g.below(14) {
+            match g.below(15) {
                 _ if ids.is_empty() => {}
                 0 => {
                     let id = pick(&mut g, &ids);
@@ -882,6 +899,12 @@ mod tests {
                     } else {
                         scene.set_opaque(id, None);
                     }
+                }
+                12 => {
+                    // Only inside a rounded rectangle, or all of it.
+                    let id = pick(&mut g, &ids);
+                    let c = if g.below(3) == 0 { None } else { Some((rand_rect(&mut g), g.below(20) as u32)) };
+                    scene.set_clip(id, c);
                 }
                 _ => {}
             }
@@ -1064,6 +1087,7 @@ mod tests {
             let frame = frame_of(&img, format, &mut store);
             let (radius, opacity) = (g.below(16) as u32, [255u8, 255, 140][g.below(3) as usize]);
             let dest = (g.below(2) == 0).then(|| rand_rect(&mut g));
+            let clip = (g.below(2) == 0).then(|| (rand_rect(&mut g), g.below(12) as u32));
             let glass = if g.below(2) == 0 { Rect::new(0, 0, r.width(), r.height() / 2) } else { Rect::EMPTY };
             let below = rand_image(&mut g, W, H);
             let draw = |content: Content| {
@@ -1072,6 +1096,7 @@ mod tests {
                 let id = s.add(r, content, opacity, radius);
                 s.set_glass(id, glass);
                 s.set_dest(id, dest);
+                s.set_clip(id, clip);
                 let mut buf = vec![0u32; (W * H) as usize];
                 s.compose(&mut Target::new(W, H, W as usize, &mut buf));
                 buf
@@ -1184,5 +1209,35 @@ mod tests {
             }
         }
     }
-}
 
+    /// A clip in a layer's middle: its corners are the clip's, and what the
+    /// clip leaves is not hidden from the layers below.
+    #[test]
+    fn a_clipped_layer_has_the_clips_corners() {
+        let mut s = Scene::new(W, H, 0);
+        s.add(s.bounds(), Content::Solid(0xFF00_FF00), 255, 0);
+        let id = s.add(s.bounds(), Content::Solid(0xFFFF_0000), 255, 0);
+        let c = Rect::new(20, 10, 40, 30);
+        s.set_clip(id, Some((c, 6)));
+        let mut buf = vec![0u32; (W * H) as usize];
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        let at = |x: i32, y: i32| buf[(y as u32 * W + x as u32) as usize];
+        assert_eq!([at(19, 25), at(20, 25), at(59, 25), at(60, 25)], [0xFF00_FF00, 0xFFFF_0000, 0xFFFF_0000, 0xFF00_FF00]);
+        assert_eq!([at(40, 9), at(40, 10), at(40, 39), at(40, 40)], [0xFF00_FF00, 0xFFFF_0000, 0xFFFF_0000, 0xFF00_FF00]);
+        for (x, y) in [(20, 10), (59, 10), (20, 39), (59, 39)] {
+            assert_eq!(at(x, y), 0xFF00_FF00, "corner {x}, {y}");
+        }
+        assert!(buf == reference(&s));
+        // The same again is no change; another damages both.
+        let v = s.layer(id).unwrap().version();
+        s.set_clip(id, Some((c, 6)));
+        assert!(s.pending_damage().is_empty() && s.layer(id).unwrap().version() == v);
+        let d = c.offset(30, 0);
+        s.set_clip(id, Some((d, 6)));
+        assert!(s.pending_damage().area() == c.bounds(&d).area() && s.layer(id).unwrap().version() > v);
+        // Its corners hide nothing, nor does the layer outside of it.
+        let l = s.layer(id).unwrap();
+        assert!(l.covers_opaquely(&d.inflate(-6)) && l.covers_opaquely(&Rect::new(60, 10, 20, 30)));
+        assert!(!l.covers_opaquely(&d) && !l.covers_opaquely(&s.bounds()));
+    }
+}
