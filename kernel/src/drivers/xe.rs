@@ -15,7 +15,8 @@
 //!
 //! None of it has run on a chip.
 
-use super::pci::{self, Function};
+use super::pci::{self, Bar, Function};
+use super::xe_display;
 use crate::gpu::{self, Choice, Done, Engine, Job, Outcome, Queue, Space, abi, memory};
 use crate::mm::{PAGE_SIZE, phys_to_virt};
 use crate::ntstatus::{self, NtStatus};
@@ -99,9 +100,25 @@ fn start(f: &Function) -> Result<u32, &'static str> {
     if size < REGISTERS {
         return Err("its registers are not of the size the manual gives");
     }
+    let Some(Bar::Memory { base: aperture, .. }) = f.bars.get(2) else { return Err("it has no aperture") };
     // The firmware's picture may need what is on already.
     f.set_bus_master(true);
-    let xe = Xe::start(Arc::new(Registers(at)), Arc::new(Memory), GlobalTable::over(Arc::new(Registers(at))), f.device.into(), f.revision.into()).map_err(what)?;
+    let mmio = Arc::new(Registers(at));
+    let table = GlobalTable::over(mmio.clone());
+    let xe = Xe::start(mmio.clone(), Arc::new(Memory), table.clone(), f.device.into(), f.revision.into());
+    // The screen does not need the engine.
+    let chip = xe_display::Chip { mmio, table, frames: Arc::new(Memory), aperture: Some(*aperture), alone: xe.is_err() };
+    let screen = xe_display::find(chip).inspect_err(|e| kwarn!("Xe: the screen stays the firmware's: {}", e)).is_ok();
+    let xe = match xe {
+        Ok(xe) => xe,
+        Err(e) => {
+            if screen && let Some(message) = irq::allocate(|_| xe_display::interrupt(), 0) {
+                f.enable_msi(message);
+                xe_display::take();
+            }
+            return Err(what(e));
+        }
+    };
     let driver = Driver::new(xe, f.device, f.revision);
     // For the handler, which outlives everything.
     let Some(message) = irq::allocate(on_interrupt, Arc::into_raw(driver.clone()) as usize) else {
@@ -110,6 +127,9 @@ fn start(f: &Function) -> Result<u32, &'static str> {
     f.enable_msi(message);
     // One that came before there was a vector is not sent again.
     driver.interrupt();
+    if screen {
+        xe_display::take();
+    }
     Ok(gpu::add(driver))
 }
 
@@ -222,7 +242,7 @@ impl Driver {
 
     /// From the chip's interrupt.
     fn interrupt(&self) {
-        // (The planes are asked first once piece 21 drives them.)
+        xe_display::interrupt();
         if self.told.interrupt() {
             self.there.store(true, Ordering::Release);
             self.wake.wake_all();
@@ -308,7 +328,7 @@ impl Engine for Driver {
         a.vendor = INTEL.into();
         a.device = self.device.into();
         a.revision = self.revision.into();
-        a.flags = abi::ADAPTER_CACHED;
+        a.flags = abi::ADAPTER_CACHED | if xe_display::get().is_some() { abi::ADAPTER_SCREEN } else { 0 };
         a.queues = [1; 3];
         a.units = figures.units;
         a.timer = figures.timer;
@@ -459,6 +479,7 @@ pub mod model {
 #[cfg(feature = "xe-model")]
 pub mod model {
     use super::*;
+    use crate::sync::SetOnce;
     use alloc::format;
     use alloc::string::String;
     use opos_xe_model::Model;
@@ -468,6 +489,18 @@ pub mod model {
     /// The most time it goes on at once (100 ns).
     const STEP: u64 = 1000;
     const IDLE_US: u64 = 10_000;
+    /// What its firmware lit.
+    const LIT: (u32, u32) = (1024, 768);
+
+    static MODEL: SetOnce<Arc<Modelled>> = SetOnce::new();
+
+    /// The model itself, for the tests.
+    pub fn ask<R>(what: impl FnOnce(&Model) -> R) -> Option<R> {
+        let m = MODEL.get()?;
+        let _then = m.then.lock();
+        Some(what(&m.model))
+    }
+
     /// Where the manual tells of faults, which jobs may meet.
     const FAULTS: &str = "6:26";
     /// The first of the manual's rules that was broken.
@@ -542,16 +575,35 @@ pub mod model {
     }
 
     pub fn init() {
-        let m = Arc::new(Modelled { model: Model::new(Arc::new(Memory), DEVICE.into(), None), then: SpinLock::new(time::now_100ns()), written: AtomicBool::new(false), wake: WaitQueue::new() });
-        let side = || Arc::new(Side(m.clone()));
-        match Xe::start(side(), Arc::new(Waiting(m.clone())), GlobalTable::over(side()), DEVICE.into(), 0) {
+        let m = Arc::new(Modelled { model: Model::new(Arc::new(Memory), DEVICE.into(), Some(LIT)), then: SpinLock::new(time::now_100ns()), written: AtomicBool::new(false), wake: WaitQueue::new() });
+        MODEL.get_or_set(|| m.clone());
+        let side = Arc::new(Side(m.clone()));
+        let table = GlobalTable::over(side.clone());
+        let xe = Xe::start(side.clone(), Arc::new(Waiting(m.clone())), table.clone(), DEVICE.into(), 0);
+        // (The tests put it in use: the PC has another screen.)
+        let chip = xe_display::Chip { mmio: side, table, frames: Arc::new(Waiting(m.clone())), aperture: None, alone: xe.is_err() };
+        if let Err(e) = xe_display::find(chip) {
+            kwarn!("Xe: the model's screen is not used: {}", e);
+        }
+        match xe {
             Ok(xe) => {
                 let driver = Driver::new(xe, DEVICE, 0);
                 let its = driver.clone();
                 sched::spawn_with("gpu-xe-model", PRIORITY, None, move || run(&m, &its));
                 kok!("Xe: the model is adapter {}", gpu::add(driver));
             }
-            Err(e) => kwarn!("Xe: the model is not used: {}", what(e)),
+            Err(e) => {
+                kwarn!("Xe: the model is not used: {}", what(e));
+                // Its screen may be.
+                sched::spawn_with("gpu-xe-model", PRIORITY, None, move || {
+                    loop {
+                        if m.step() {
+                            xe_display::interrupt();
+                        }
+                        sched::sleep_ms(1);
+                    }
+                });
+            }
         }
     }
 
