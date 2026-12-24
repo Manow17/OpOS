@@ -273,7 +273,8 @@ fn summary(runs: &[Tests], judge: bool) -> (String, Vec<String>) {
         }
     }
     if judge {
-        failed.extend(JUDGED.iter().filter(|j| !names.contains(j)).map(|j| format!("{j}: did not run")));
+        let in_all = |name: &str| runs.iter().all(|r| r.iter().any(|t| t.0 == name));
+        failed.extend(JUDGED.iter().filter(|j| !in_all(j)).map(|j| format!("{j}: did not run each time")));
     }
     (table, failed)
 }
@@ -350,6 +351,9 @@ mod self_tests {
         assert!(!of("theme/open") && !of("theme/minimize:") && !of("shell/dock"));
         assert!(of("shell/launcher-open: 2 ticks") && of("programs/minimize: 5 ticks"), "{failed:?}");
         assert!(of("programs/restore: did not run"), "a test that is gone fails");
+        let mut less = runs.clone();
+        less[1].retain(|t| t.0 != "theme/open");
+        assert!(summary(&less, true).1.iter().any(|f| f.starts_with("theme/open: did not run")), "one that is gone once, too");
         assert!(summary(&runs, false).1.is_empty(), "figures are not judged");
     }
 }

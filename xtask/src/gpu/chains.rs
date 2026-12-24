@@ -119,7 +119,7 @@ impl Looks<'_> {
         sleep(SETTLED);
         let shot = self.shot("two")?;
         framed(&shot, first, BLUE).map_err(|e| format!("the first window: {e}"))?;
-        one_bar(&shot, SECOND)?;
+        let mut bar = one_bar(&shot, SECOND)?;
         self.space()?;
 
         let hung = area(&self.says("gpuchain: hangs")?)?;
@@ -171,7 +171,18 @@ impl Looks<'_> {
         sleep(SETTLED);
         let shot = self.shot("sized")?;
         framed(&shot, sized, BLUE).map_err(|e| format!("the window that was sized: {e}"))?;
-        one_bar(&shot, SECOND)?;
+        // It moves on between the pictures, and is behind the frame for a
+        // moment only.
+        for n in 0..5 {
+            bar |= one_bar(&if n == 0 { shot.clone() } else { self.shot("bar")? }, SECOND)?;
+            if bar {
+                break;
+            }
+            sleep(Duration::from_millis(150));
+        }
+        if !bar {
+            return Err("the second window never shows its bar".into());
+        }
         self.space()?;
         let stretched = area(&self.says("gpuchain: stretched")?)?;
         sleep(SETTLED);
@@ -243,8 +254,8 @@ fn filled(img: &Rgb, [l, t, r, b]: Area) -> Result<(), String> {
 }
 
 /// Whether the window's rows, away from its frame, are grey but for one bar
-/// at the same place in all.
-fn one_bar(img: &Rgb, [x, y, cx, cy]: [i32; 4]) -> Result<(), String> {
+/// at the same place in all; true: the bar is there, and not under the frame.
+fn one_bar(img: &Rgb, [x, y, cx, cy]: [i32; 4]) -> Result<bool, String> {
     const FRAME: i32 = 12;
     let row = |y: i32| -> Vec<[u8; 3]> { (x + FRAME..x + cx - FRAME).map(|x| at(img, x, y)).collect() };
     let middle = row(y + cy / 2);
@@ -257,7 +268,7 @@ fn one_bar(img: &Rgb, [x, y, cx, cy]: [i32; 4]) -> Result<(), String> {
     }
     match (y + 48..y + cy - FRAME).find(|&y| row(y) != middle) {
         Some(y) => Err(format!("row {y} of the second window is not like its middle")),
-        None => Ok(()),
+        None => Ok(!white.is_empty()),
     }
 }
 
@@ -287,8 +298,9 @@ mod tests {
         let mut img = Rgb::new(200, 100);
         let paint = |img: &mut Rgb, x0: u32, x1: u32, c: [u8; 3]| (0..100).for_each(|y| (x0..x1).for_each(|x| img.set(x, y, c)));
         paint(&mut img, 0, 200, GREY);
+        assert_eq!(one_bar(&img, [0, 0, 200, 100]), Ok(false));
         paint(&mut img, 60, 80, WHITE);
-        assert!(one_bar(&img, [0, 0, 200, 100]).is_ok());
+        assert_eq!(one_bar(&img, [0, 0, 200, 100]), Ok(true));
         img.set(150, 70, WHITE);
         assert!(one_bar(&img, [0, 0, 200, 100]).is_err());
         paint(&mut img, 0, 200, GREY);
