@@ -560,7 +560,7 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
 /// The desktop step on `display`.
 fn desktop(q: &qemu::Qemu, iso: &Path, dir: &Path, display: qemu::Display) -> Result<String, String> {
     step(&format!("Desktop on {}: compositor scenes compared with reference images (QMP screenshots), frame times", display.backend()));
-    gui::run(q, iso, dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display)
+    gui::run(q, iso, dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display, &gui::How::default())
 }
 
 /// A normal boot: the time to OPOS-READY.
