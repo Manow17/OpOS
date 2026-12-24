@@ -302,8 +302,20 @@ fn in_comments(block: &str) -> String {
         if !simple(ty) || !simple(name) || !name.starts_with(char::is_lowercase) {
             continue;
         }
-        let args = rest.split(')').next().unwrap_or("");
-        let result = rest.split_once(") -> ").map_or(String::new(), |(_, r)| format!("-> {}", r.split(' ').next().unwrap_or("")));
+        // What stands behind two spaces is told of it.
+        let rest = rest.split("  ").next().unwrap_or("");
+        let (args, result) = match rest.split_once(") -> ") {
+            Some((args, result)) => {
+                // Up to the first space that is in no brackets.
+                let mut depth = 0;
+                let end = result.find(|c| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    c == ' ' && depth == 0
+                });
+                (args, format!("-> {}", &result[..end.unwrap_or(result.len())]))
+            }
+            None => (rest.rsplit_once(')').map_or("", |(args, _)| args), String::new()),
+        };
         out.push_str(&format!("impl {ty} {{ pub fn {name}({args}) {result}; }}\n"));
     }
     out

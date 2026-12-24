@@ -1,7 +1,8 @@
-//! QEMU firmware configuration device (fw_cfg), used to pass a kernel
-//! command line to test runs without changing the boot image.
+//! The kernel's command line. QEMU's firmware configuration device (fw_cfg)
+//! passes one to test runs without changing the boot image; behind it come
+//! the words of `\OPOS\CMDLINE.TXT` on the boot volume.
 //!
-//! Only probed when the ACPI tables or CPUID say we run under QEMU or
+//! fw_cfg is only probed when the ACPI tables or CPUID say we run under QEMU or
 //! another hypervisor, so real machines never see writes to port 0x510.
 
 use crate::arch::cpu;
@@ -32,8 +33,22 @@ fn select(key: u16) {
     unsafe { outw(SELECTOR, key) };
 }
 
-/// Detects fw_cfg and reads the command line. Call once after ACPI init.
+/// Puts the command line together. Call once after ACPI init.
 pub fn init() {
+    read_qemu();
+    let file = crate::boot::data().cmdline().as_bytes();
+    // SAFETY: single-threaded boot.
+    let (buf, end) = unsafe { &mut *CMDLINE.get() };
+    // The first of two values counts: a test's words come before the file's.
+    if !file.is_empty() && *end + 1 + file.len() <= CMDLINE_MAX {
+        buf[*end] = b' ';
+        buf[*end + 1..][..file.len()].copy_from_slice(file);
+        *end += 1 + file.len();
+    }
+}
+
+/// Detects fw_cfg and reads its command line.
+fn read_qemu() {
     if !(crate::acpi::is_qemu() || cpu::features().hypervisor) {
         return;
     }
@@ -86,7 +101,7 @@ pub fn read_file(name: &str, buf: &mut [u8]) -> Option<usize> {
     None
 }
 
-/// The command line passed through fw_cfg (empty if none).
+/// The command line (empty if none).
 pub fn cmdline() -> &'static str {
     // SAFETY: written once during boot.
     let (buf, len) = unsafe { &*CMDLINE.get() };

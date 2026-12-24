@@ -11,9 +11,6 @@ unsafe extern "system" {
     fn ReadFile(h: usize, buf: *mut u8, len: u32, read: *mut u32, overlapped: usize) -> i32;
     fn GetCommandLineA() -> *const u8;
     fn ExitProcess(code: u32) -> !;
-    fn GetProcessHeap() -> usize;
-    fn HeapAlloc(heap: usize, flags: u32, size: usize) -> *mut u8;
-    fn HeapFree(heap: usize, flags: u32, p: *mut u8) -> i32;
     fn QueryPerformanceCounter(counter: *mut i64) -> i32;
     fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
     fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> usize;
@@ -35,24 +32,8 @@ unsafe extern "system" {
 const STD_INPUT: u32 = -10i32 as u32;
 const STD_OUTPUT: u32 = -11i32 as u32;
 
-/// Allocations come from the process heap.
-struct ProcessHeap;
-
-// SAFETY: HeapAlloc returns blocks aligned to 16 bytes, more than this
-// program asks for.
-unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
-    unsafe fn alloc(&self, l: core::alloc::Layout) -> *mut u8 {
-        // SAFETY: plain heap calls.
-        unsafe { HeapAlloc(GetProcessHeap(), 0, l.size()) }
-    }
-    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
-        // SAFETY: a block from `alloc`.
-        unsafe { HeapFree(GetProcessHeap(), 0, p) };
-    }
-}
-
 #[global_allocator]
-static ALLOC: ProcessHeap = ProcessHeap;
+static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
 
 /// Standard output, for `write!`.
 pub struct Out;

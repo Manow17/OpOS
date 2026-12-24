@@ -140,7 +140,7 @@ use crate::ctests;
 use crate::png::{self, Rgb};
 use crate::qemu::{self, Qemu, Qmp, Session};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// The scenes `opcomp test` shows, in order.
@@ -155,18 +155,48 @@ fn usb_segment(last: &str) -> bool {
     matches!(last, "cursor-start" | "cursor-corner")
 }
 
-pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus: u32, display: qemu::Display) -> Result<String, String> {
-    let tag = match display {
+/// How the compositor runs.
+#[derive(Default)]
+pub struct How {
+    /// What the files' names of this run end with.
+    pub name: &'static str,
+    /// The compositor's option, before its words.
+    pub option: &'static str,
+    /// How far any channel may be from the reference's.
+    pub near: u8,
+    /// Without the scenes of programs.
+    pub alone: bool,
+}
+
+impl How {
+    fn opcomp(&self) -> String {
+        format!("opcomp {}", self.option).trim_end().into()
+    }
+}
+
+/// The serial lines a run left.
+pub fn log(dir: &Path, display: qemu::Display, how: &How) -> PathBuf {
+    dir.join(format!("gui{}-serial.log", tag(display, how)))
+}
+
+fn tag(display: qemu::Display, how: &How) -> String {
+    let display = match display {
         qemu::Display::Vga => "",
         qemu::Display::VirtioGpu => "-virtio",
     };
+    format!("{display}{}", how.name)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus: u32, display: qemu::Display, how: &How) -> Result<String, String> {
+    let tag = tag(display, how);
     let out = dir.join(format!("gui{tag}"));
     fs::create_dir_all(&out).map_err(|e| format!("creating {}: {e}", out.display()))?;
-    let bless = std::env::var("OPOS_GUI_BLESS").is_ok_and(|v| v == "1") && display == qemu::Display::Vga;
+    let bless = std::env::var("OPOS_GUI_BLESS").is_ok_and(|v| v == "1") && makes_references(display, how);
     // The Windows programs of the `windows` and input scenes, on a disk of
     // their own.
     let src = crate::root().join("desktop/tests/programs");
-    let program = ctests::build_program(&src, "winpaint", &out.join("programs"))?;
+    let program = if how.alone { None } else { ctests::build_program(&src, "winpaint", &out.join("programs"))? };
     let input = ctests::build_program(&src, "wininput", &out.join("programs"))?;
     let text = ctests::build_program(&src, "wintext", &out.join("programs"))?;
     let theme = ctests::build_program(&src, "wintheme", &out.join("programs"))?;
@@ -205,7 +235,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
         ctests::make_disk(&image, &files)?;
         disks.push(qemu::Disk { path: image.clone(), bus: qemu::Bus::Nvme });
         disk_image = Some(image);
-    } else {
+    } else if !how.alone {
         println!("    windows scene: skipped (no MSVC or MinGW toolchain found)");
     }
     // The store's scenes: the test repositories over HTTP on the host
@@ -240,7 +270,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     cmd.args(crate::netpeer::slirp_args(crate::netpeer::Model::VirtioNet));
     let base = repo.as_ref().map(|r| format!("http://10.0.2.2:{}/", r.port));
     let mut s = Session::start(cmd, None, false)?;
-    let mut outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), base.as_deref(), display);
+    let mut outcome = drive(&mut s, port, &out, golden, bless, programs.as_ref(), base.as_deref(), display, how);
     // OpOS shuts down (writing its volumes out) before the File Manager's
     // work is read from the disk.
     if outcome.is_ok() && disk_image.is_some() {
@@ -257,7 +287,7 @@ pub fn run(q: &Qemu, iso: &Path, dir: &Path, golden: &Path, memory_mb: u32, cpus
     }
     let served = repo.as_ref().map_or(0, |r| r.served.load(std::sync::atomic::Ordering::Relaxed));
     drop(repo);
-    let log = dir.join(format!("gui{tag}-serial.log"));
+    let log = log(dir, display, how);
     fs::write(&log, lines.join("\n")).map_err(|e| format!("writing {}: {e}", log.display()))?;
     let summary = outcome.map_err(|e| {
         let qemu = if stderr.trim().is_empty() { String::new() } else { format!("\nqemu stderr:\n{}", stderr.trim()) };
@@ -415,30 +445,73 @@ impl PointerModel {
     }
 }
 
-/// Compares `img` with the reference `name.png`; on a mismatch writes the
+/// Whether reference images may be written from such a run: only from the CPU
+/// renderer's pictures on the plain screen.
+fn makes_references(display: qemu::Display, how: &How) -> bool {
+    display == qemu::Display::Vga && how.option.is_empty()
+}
+
+/// How far two pictures of the same size are apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Apart {
+    /// The largest difference of a channel.
+    worst: u8,
+    /// Pixels that are not the same.
+    pixels: usize,
+}
+
+/// None: they have different sizes.
+fn apart(a: &Rgb, b: &Rgb) -> Option<Apart> {
+    let far = |(a, b): (&[u8], &[u8])| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+    let all = a.data.chunks(3).zip(b.data.chunks(3)).map(far);
+    ((a.width, a.height) == (b.width, b.height)).then(|| all.fold(Apart { worst: 0, pixels: 0 }, |n, far| Apart { worst: n.worst.max(far), pixels: n.pixels + usize::from(far > 0) }))
+}
+
+/// The screenshot for a shot line. A picture that a GPU drew is on the screen
+/// a moment after the compositor said so (the display's thread puts it
+/// there), so its reference has up to 5 s to appear.
+fn shown(qmp: &mut Qmp, ppm: &Path, name: &str, line: &str, golden: &Path, how: &How) -> Result<Rgb, String> {
+    let want = if how.option.is_empty() { None } else { fs::read(golden.join(format!("{name}.png"))).ok() };
+    let want = want.map(|b| png::decode(&b)).transpose()?;
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        qmp.screendump(ppm, "ppm")?;
+        let img = read_ppm(ppm)?;
+        let Some(want) = want.as_ref().filter(|_| std::time::Instant::now() < end) else { return Ok(img) };
+        let mut seen = img.clone();
+        // (What is wrong with the line is told by the caller.)
+        let _ = draw_plane(&mut seen, line).map(|_| apply_masks(&mut seen, line));
+        if apart(&seen, want).is_some_and(|a| a.worst <= how.near) {
+            return Ok(img);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Compares `img` with the reference `name.png`, from which no channel may be
+/// further than `near`, and tells how far it is; on a mismatch writes the
 /// actual and difference images and returns the reason.
-fn compare(img: &Rgb, name: &str, golden: &Path, out: &Path) -> Result<(), String> {
+fn compare(img: &Rgb, name: &str, golden: &Path, out: &Path, near: u8) -> Result<Apart, String> {
     let path = golden.join(format!("{name}.png"));
     let want = match fs::read(&path) {
         Ok(b) => png::decode(&b).map_err(|e| format!("reading {}: {e}", path.display()))?,
         Err(_) => return Err(format!("no reference image {} (run with OPOS_GUI_BLESS=1 to make one, then look at it)", path.display())),
     };
-    if (want.width, want.height) != (img.width, img.height) {
+    let Some(found) = apart(img, &want) else {
         return Err(format!("{name}: the screen is {}x{}, the reference {}x{}", img.width, img.height, want.width, want.height));
-    }
-    if want.data == img.data {
-        return Ok(());
+    };
+    let Apart { worst, pixels } = found;
+    if worst <= near {
+        return Ok(found);
     }
     let mut diff = Rgb::new(img.width, img.height);
-    let (mut n, mut worst, mut first) = (0u64, 0u8, None);
+    let mut first = None;
     for y in 0..img.height {
         for x in 0..img.width {
             let (a, b) = (img.pixel(x, y), want.pixel(x, y));
             if a == b {
                 diff.set(x, y, a.map(|c| c / 4));
             } else {
-                n += 1;
-                worst = worst.max((0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap());
                 first.get_or_insert((x, y, a, b));
                 diff.set(x, y, [255, 0, 255]);
             }
@@ -450,7 +523,7 @@ fn compare(img: &Rgb, name: &str, golden: &Path, out: &Path) -> Result<(), Strin
     let _ = fs::write(&diffp, png::encode(&diff));
     let (x, y, a, b) = first.unwrap();
     Err(format!(
-        "{name}: {n} pixels differ from the reference (largest channel difference {worst}; first at ({x},{y}): {a:?} instead of {b:?}); see {} and {}",
+        "{name}: {pixels} pixels differ from the reference (largest channel difference {worst}; first at ({x},{y}): {a:?} instead of {b:?}); see {} and {}",
         actual.display(),
         diffp.display()
     ))
@@ -741,7 +814,7 @@ pub(crate) fn register_programs(s: &mut Session, letter: &str, snap: &str) -> Re
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 9]>, store: Option<&str>, display: qemu::Display) -> Result<String, String> {
+fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, program: Option<&[String; 9]>, store: Option<&str>, display: qemu::Display, how: &How) -> Result<String, String> {
     let secs = Duration::from_secs;
     s.wait_for(|l| l.contains("OPOS-SHELL-READY"), secs(90)).ok_or("the shell did not start")?;
     let mut qmp = Qmp::connect(port)?;
@@ -770,7 +843,8 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
                 }
             }
             s.send_serial(&format!(
-                "run opcomp test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te} {letter}\\ctests\\{dl} {letter}\\ctests\\{tm}{}\n",
+                "run {} test {letter}\\ctests\\{p} {letter}\\ctests\\{i} {letter}\\ctests\\{t} {letter}\\ctests\\{th} {letter}\\ctests\\{sn} {letter}\\ctests\\{c} {letter}\\ctests\\{te} {letter}\\ctests\\{dl} {letter}\\ctests\\{tm}{}\n",
+                how.opcomp(),
                 store.map_or(String::new(), |b| format!(" {b}"))
             ))?;
             scenes.extend(["windows", "windows-moved", "input-start", "input-moved", "input-sized", "input-typed", "text"]);
@@ -787,10 +861,12 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             }
             scenes.extend(SOUND_SCENES);
         }
-        None => s.send_serial("run opcomp test\n")?,
+        None => s.send_serial(&format!("run {} test\n", how.opcomp()))?,
     }
     s.wait_for(|l| l.contains("OPOS-GUI-BEGIN"), secs(60)).ok_or("opcomp.exe did not start its test")?;
     let mut shots: Vec<(String, Rgb)> = Vec::new();
+    // Where pictures need not be the references': how far they are.
+    let mut far = String::new();
     let mut failures = Vec::new();
     let mut png_checked = false;
     let mut pointer = PointerModel { size: (0, 0), at: None, background: [0; 3], footprint: None };
@@ -855,8 +931,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         }
         let ppm = out.join(format!("{name}.ppm"));
         let _ = fs::remove_file(&ppm);
-        qmp.screendump(&ppm, "ppm")?;
-        let mut img = read_ppm(&ppm)?;
+        let mut img = shown(&mut qmp, &ppm, &name, &line, golden, how)?;
         if !png_checked {
             // QEMU's own PNG (written with zlib) must read back as the
             // same pixels with the harness's reader.
@@ -887,8 +962,10 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
             fs::write(&p, png::encode(&img)).map_err(|e| format!("writing {}: {e}", p.display()))?;
             println!("    wrote {}", p.display());
         } else if !bless && name != "damage-full" {
-            if let Err(e) = compare(&img, &name, golden, out) {
-                failures.push(e);
+            match compare(&img, &name, golden, out, how.near) {
+                Ok(a) if how.near > 0 => far.push_str(&format!("\n  {name}: {} in 255 at most, {} pixels differ", a.worst, a.pixels)),
+                Ok(_) => {}
+                Err(e) => failures.push(e),
             }
         }
         if name.starts_with("cursor-") {
@@ -983,7 +1060,7 @@ fn drive(s: &mut Session, port: u16, out: &Path, golden: &Path, bless: bool, pro
         format!("gui [{backend}]: reference images written for {} scenes (review them before committing)", scenes.len() - 1)
     } else {
         format!(
-            "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back",
+            "gui [{backend}]: {} scenes match their reference images{}; the damage-limited frame equals the full redraw; QEMU's PNG reads back as its PPM; the cursor follows {injected} injected inputs ({usb_injected} through the USB mouse) to where the harness's model puts it{plane}; the console takes the screen back{far}",
             scenes.len() - 1,
             if program.is_some() {
                 " (with six Windows programs' windows, one of them text, one of the standard controls, one in the theme's states, one started, snapped, minimized and restored through the desktop shell; the input program got the drag, the size, the click, the keys and Alt+F4 as it must; the theme program its caption buttons' commands; the shell's program its snaps; Task Manager found and ended a program, Settings' choices took effect, outlasted the shell and were put back, Notepad saved, opened, found, edited and asked through comdlg32's dialogs, and three ordinary GUI programs built with MSVC and MinGW animated, took menu and accelerator commands, asked to save and took an order through a dialog)"
@@ -1221,4 +1298,38 @@ fn check_input_program(lines: &[String]) -> Result<(), String> {
         return Err(format!("the input program printed {got:?}, expected {want:?}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_may_be_as_far_from_its_reference_as_the_run_says() {
+        let dir = std::env::temp_dir().join(format!("opos-gui-compare-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut want = Rgb::new(8, 4);
+        want.data.fill(100);
+        fs::write(dir.join("shot.png"), png::encode(&want)).unwrap();
+        let off = |by: u8, near| {
+            let mut img = want.clone();
+            img.set(3, 2, [100, 100 - by, 100]);
+            img.set(7, 3, [100 + by, 100, 100]);
+            compare(&img, "shot", &dir, &dir, near)
+        };
+        assert_eq!(off(0, 0), Ok(Apart { worst: 0, pixels: 0 }));
+        assert_eq!(off(2, 2), Ok(Apart { worst: 2, pixels: 2 }));
+        assert!(off(3, 2).unwrap_err().contains("2 pixels differ from the reference (largest channel difference 3; first at (3,2)"));
+        assert!(off(1, How::default().near).is_err(), "the CPU renderer's are exact");
+        assert!(compare(&Rgb::new(4, 8), "shot", &dir, &dir, 255).is_err(), "another size");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn references_come_from_the_cpu_renderer_only() {
+        let gpu = How { option: "--renderer=gpu", ..How::default() };
+        assert!(makes_references(qemu::Display::Vga, &How::default()));
+        assert!(!makes_references(qemu::Display::Vga, &gpu));
+        assert!(!makes_references(qemu::Display::VirtioGpu, &How::default()));
+    }
 }

@@ -426,6 +426,7 @@ dependencies = [
  "opos-hid",
  "opos-hive",
  "opos-net",
+ "opos-probe",
  "opos-rtl",
  "opos-storage",
  "opos-winabi",
@@ -569,6 +570,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-probe"
+version = "0.1.0"
+
+[[package]]
 name = "opos-psapi"
 version = "0.1.0"
 dependencies = [
@@ -589,11 +594,12 @@ dependencies = [
 name = "opos-render-gpu"
 version = "0.1.0"
 dependencies = [
- "opos-crew",
  "opos-gfx",
  "opos-gpu",
  "opos-gputypes",
  "opos-shader",
+ "opos-soft",
+ "opos-texture",
  "opos-winabi",
 ]
 
@@ -998,8 +1004,11 @@ dependencies = [
  "opos-gpu",
  "opos-gpuscenes",
  "opos-gputypes",
+ "opos-scene-shaders",
  "opos-shader",
+ "opos-texture",
  "opos-winabi",
+ "opos-xe",
  "opos-xe-compiler",
  "opos-xe-eu",
  "opos-xe-model",
@@ -1047,7 +1056,11 @@ dependencies = [
  "opos-audio",
  "opos-crypto",
  "opos-gfx",
+ "opos-image",
  "opos-pkg",
+ "opos-probe",
  "opos-storage",
  "opos-xbox",
+ "opos-xe",
+ "opos-xe-model",
 ]

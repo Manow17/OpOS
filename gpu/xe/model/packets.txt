@@ -1,0 +1,4007 @@
+# Examples of Intel Xe-LP (Gen12) command packets and state structures, read from Intel's manual.
+#
+# packet / state   starts one example: the name of the command or of the structure in memory
+# from             where it was read, as volume:printed page (2a commands, 2d structures, 8 command streamer)
+# note             a remark, if any
+# field            one field and its value; words are the 32-bit words the example must give, in memory order
+#
+# Numbers are hex with 0x (words are 8 hex digits without it). A field that is not named is zero.
+# A field that is an address or an offset whose low bits are not stored is given as the WHOLE address:
+# "Batch Buffer Start Address" (bits 63:2) holding address 0x1000 is 0x1000, not 0x400.
+# Every other field is the number that stands in its bits. Signed, fixed-point and float fields are raw bits.
+# Fields that have two parts in the manual (an address and its "High" field) are given as two fields.
+# Reserved fields are never named, nor are the opcode fields of the header (Command Type, Client, SubType,
+# Opcode, Sub Opcode, MI Command Opcode, Instruction Target); the length field of the header always is.
+# Field lines go by word, then from the low bits up. Where a group of fields repeats in one packet (vertex
+# buffers, register/value pairs, ...), its lines repeat in the order of the words, and then all of the group's
+# fields are named in every repetition, also those that are zero.
+
+packet MI_NOOP
+from 2a:1026
+words 00000000
+
+packet MI_NOOP
+from 2a:1026
+field Identification Number = 0x2a5f1c
+field Identification Number Register Write Enable = 0x1
+words 006a5f1c
+
+packet MI_ARB_CHECK
+from 2a:955
+note the mask bit goes with the control bit in the low half
+field Pre-Parser Disable = 0x1
+field Mask Bits = 0x1
+words 02800101
+
+packet MI_ARB_CHECK
+from 2a:955
+field Mask Bits = 0x1
+words 02800100
+
+packet MI_ARB_ON_OFF
+from 2a:957
+note arbitration off
+words 04000000
+
+packet MI_ARB_ON_OFF
+from 2a:957
+note arbitration on
+field Arbitration Enable = 0x1
+words 04000001
+
+packet MI_ARB_ON_OFF
+from 2a:957
+field Arbitration Enable = 0x1
+field Arbitration Mode = 0x1
+words 04000003
+
+packet MI_BATCH_BUFFER_START
+from 2a:966
+note first level, PPGTT
+field DWord Length = 0x1
+field Address Space Indicator = 0x1
+field Batch Buffer Start Address = 0x123456789ab8
+words 18800101 56789ab8 00001234
+
+packet MI_BATCH_BUFFER_START
+from 2a:966
+note second level, PPGTT; the manual names bit 22 Nested Level Batch Buffer when MI_MODE turns nested batches on
+field DWord Length = 0x1
+field Address Space Indicator = 0x1
+field Enable Command Cache = 0x1
+field Second Level Batch Buffer = 0x1
+field Batch Buffer Start Address = 0x6abcdef01234
+words 18c80101 def01234 00006abc
+
+packet MI_BATCH_BUFFER_START
+from 2a:966
+note first level, GGTT, looked through by the POSH pipe
+field DWord Length = 0x1
+field POSH Enable = 0x1
+field Batch Buffer Start Address = 0x345678
+words 18900001 00345678 00000000
+
+packet MI_BATCH_BUFFER_START
+from 2a:966
+note second level, predicated, for the POSH pipe
+field DWord Length = 0x1
+field Address Space Indicator = 0x1
+field Predication Enable = 0x1
+field POSH Start = 0x1
+field Second Level Batch Buffer = 0x1
+field Batch Buffer Start Address = 0x2468ace0
+words 18e08101 2468ace0 00000000
+
+packet MI_BATCH_BUFFER_END
+from 2a:965
+words 05000000
+
+packet MI_BATCH_BUFFER_END
+from 2a:965
+note End Context is only for the batch inside a context image
+field End Context = 0x1
+words 05000001
+
+packet MI_USER_INTERRUPT
+from 2a:1067
+words 01000000
+
+packet MI_STORE_DATA_IMM
+from 2a:1051
+note one dword, PPGTT
+field DWord Length = 0x2
+field Address = 0x12345678904c
+field Data DWord 0 = 0xcafe1234
+words 10000002 5678904c 00001234 cafe1234
+
+packet MI_STORE_DATA_IMM
+from 2a:1051
+note one dword, GGTT, core mode
+field DWord Length = 0x2
+field Use Global GTT = 0x1
+field Core Mode Enable = 0x1
+field Address = 0xabc124
+field Data DWord 0 = 0x89abcdef
+words 10400002 00abc125 00000000 89abcdef
+
+packet MI_STORE_DATA_IMM
+from 2a:1051
+note one qword, PPGTT, core mode
+field DWord Length = 0x3
+field Store Qword = 0x1
+field Core Mode Enable = 0x1
+field Address = 0x3456789abcd8
+field Data DWord 0 = 0x11223344
+field Data DWord 1 = 0x55667788
+words 10200003 789abcd9 00003456 11223344 55667788
+
+packet MI_STORE_DATA_INDEX
+from 2a:1054
+note the offset is given in bytes (the manual counts it in dwords; lowest legal is dword 16)
+field DWord Length = 0x1
+field Offset = 0x344
+field Data DWord 0 = 0x13579bdf
+words 10800001 00000344 13579bdf
+
+packet MI_STORE_DATA_INDEX
+from 2a:1054
+note two dwords; the offset is given in bytes
+field DWord Length = 0x2
+field Use Per-Process Hardware Status Page = 0x1
+field Offset = 0xa98
+field Data DWord 0 = 0x24681357
+field Data DWord 1 = 0x9abcdef0
+words 10a00002 00000a98 24681357 9abcdef0
+
+packet MI_LOAD_REGISTER_IMM
+from 2a:1002
+note one pair
+field DWord Length = 0x1
+field Register Offset = 0x7014
+field Data DWord = 0x400040
+words 11000001 00007014 00400040
+
+packet MI_LOAD_REGISTER_IMM
+from 2a:1002
+note three pairs, offsets from the command streamer's own registers
+field DWord Length = 0x5
+field Byte Write Disables = 0x6
+field Add CS MMIO Start Offset = 0x1
+field Register Offset = 0x600
+field Data DWord = 0x11112222
+field Register Offset = 0x604
+field Data DWord = 0x33334444
+field Register Offset = 0x3a8
+field Data DWord = 0x55556666
+words 11080605 00000600 11112222 00000604 33334444 000003a8 55556666
+
+packet MI_LOAD_REGISTER_IMM
+from 2a:1002
+note two pairs, remapped
+field DWord Length = 0x3
+field MMIO Remap Enable = 0x1
+field Register Offset = 0x1c0128
+field Data DWord = 0xfedcba98
+field Register Offset = 0x2600
+field Data DWord = 0x0
+words 11020003 001c0128 fedcba98 00002600 00000000
+
+packet MI_LOAD_REGISTER_MEM
+from 2a:1006
+field DWord Length = 0x2
+field Async Mode Enable = 0x1
+field Register Address = 0x2608
+field Memory Address = 0x23456789abc4
+words 14a00002 00002608 6789abc4 00002345
+
+packet MI_LOAD_REGISTER_MEM
+from 2a:1006
+field DWord Length = 0x2
+field Add CS MMIO Start Offset = 0x1
+field Use Global GTT = 0x1
+field Register Address = 0x61c
+field Memory Address = 0xfedcb8
+words 14c80002 0000061c 00fedcb8 00000000
+
+packet MI_LOAD_REGISTER_MEM
+from 2a:1006
+field DWord Length = 0x2
+field MMIO Remap Enable = 0x1
+field Register Address = 0x1c0234
+field Memory Address = 0x7123456789a0
+words 14820002 001c0234 456789a0 00007123
+
+packet MI_LOAD_REGISTER_REG
+from 2a:1009
+field DWord Length = 0x1
+field Source Register Address = 0x2358
+field Destination Register Address = 0x2614
+words 15000001 00002358 00002614
+
+packet MI_LOAD_REGISTER_REG
+from 2a:1009
+field DWord Length = 0x1
+field MMIO Remap Enable Destination = 0x1
+field Add CS MMIO Start Offset Source = 0x1
+field Source Register Address = 0x358
+field Destination Register Address = 0x1c0620
+words 15060001 00000358 001c0620
+
+packet MI_LOAD_REGISTER_REG
+from 2a:1009
+field DWord Length = 0x1
+field MMIO Remap Enable Source = 0x1
+field Add CS MMIO Start Offset Destination = 0x1
+field Source Register Address = 0x1c02a4
+field Destination Register Address = 0x638
+words 15090001 001c02a4 00000638
+
+packet MI_LOAD_REGISTER_REG
+from 2a:1009
+field DWord Length = 0x1
+field Add CS MMIO Start Offset Source = 0x1
+field Source Register Address = 0x3a4
+field Destination Register Address = 0x2630
+words 15040001 000003a4 00002630
+
+packet MI_STORE_REGISTER_MEM
+from 2a:1056
+field DWord Length = 0x2
+field Predicate Enable = 0x1
+field Register Address = 0x2618
+field Memory Address = 0x3456789abcd4
+words 12200002 00002618 789abcd4 00003456
+
+packet MI_STORE_REGISTER_MEM
+from 2a:1056
+field DWord Length = 0x2
+field Add CS MMIO Start Offset = 0x1
+field Use Global GTT = 0x1
+field Register Address = 0x35c
+field Memory Address = 0x123a48
+words 12480002 0000035c 00123a48 00000000
+
+packet MI_STORE_REGISTER_MEM
+from 2a:1056
+field DWord Length = 0x2
+field MMIO Remap Enable = 0x1
+field Register Address = 0x1c012c
+field Memory Address = 0x456789abcde0
+words 12020002 001c012c 89abcde0 00004567
+
+packet MI_COPY_MEM_MEM
+from 2a:977
+field DWord Length = 0x3
+field Destination Memory Address = 0x123456780124
+field Source Memory Address = 0x2abcdef00458
+words 17000003 56780124 00001234 def00458 00002abc
+
+packet MI_COPY_MEM_MEM
+from 2a:977
+field DWord Length = 0x3
+field Use Global GTT Source = 0x1
+field Destination Memory Address = 0x56789abcdef0
+field Source Memory Address = 0x765430
+words 17400003 9abcdef0 00005678 00765430 00000000
+
+packet MI_COPY_MEM_MEM
+from 2a:977
+field DWord Length = 0x3
+field Use Global GTT Destination = 0x1
+field Destination Memory Address = 0x89abcc
+field Source Memory Address = 0x6789abcdef08
+words 17200003 0089abcc 00000000 abcdef08 00006789
+
+packet MI_MATH
+from 2a:1023 8:25
+note R3 = R1 + R2: load SRCA,R1; load SRCB,R2; add; store R3,ACCU (one field a dword; the bits are 31:20 code, 19:10, 9:0)
+field DWord Length = 0x3
+field ALU INSTRUCTION = 0x8008001
+field ALU INSTRUCTION = 0x8008402
+field ALU INSTRUCTION = 0x10000000
+field ALU INSTRUCTION = 0x18000c31
+words 0d000003 08008001 08008402 10000000 18000c31
+
+packet MI_MATH
+from 2a:1023 8:25
+note load SRCA,R4; load inverted SRCB,R15; sub; store R5,ACCU; store R6,CF; store inverted R7,ZF
+field DWord Length = 0x5
+field ALU INSTRUCTION = 0x8008004
+field ALU INSTRUCTION = 0x4800840f
+field ALU INSTRUCTION = 0x10100000
+field ALU INSTRUCTION = 0x18001431
+field ALU INSTRUCTION = 0x18001833
+field ALU INSTRUCTION = 0x58001c32
+words 0d000005 08008004 4800840f 10100000 18001431 18001833 58001c32
+
+packet MI_PREDICATE
+from 2a:1029
+note load, and, sources equal
+field Compare Operation = 0x2
+field Combine Operation = 0x1
+field Load Operation = 0x2
+words 0600008a
+
+packet MI_PREDICATE
+from 2a:1029
+note load inverted, or, deltas equal
+field Compare Operation = 0x3
+field Combine Operation = 0x2
+field Load Operation = 0x3
+words 060000d3
+
+packet MI_SET_PREDICATE
+from 2a:1049
+field Predicate Enable = 0x2
+words 00800002
+
+packet MI_SET_PREDICATE
+from 2a:1049
+field Predicate Enable = 0xf
+words 0080000f
+
+packet MI_SEMAPHORE_WAIT
+from 2a:1041
+note polling a PPGTT address
+field DWord Length = 0x3
+field Compare Operation = 0x4
+field Wait Mode = 0x1
+field Semaphore Data Dword = 0x1234abcd
+field Semaphore Address = 0x3456789abcdc
+words 0e00c003 1234abcd 789abcdc 00003456 00000000
+
+packet MI_SEMAPHORE_WAIT
+from 2a:1041
+note waiting for a signal, GGTT
+field DWord Length = 0x3
+field Compare Operation = 0x1
+field Memory Type = 0x1
+field Semaphore Data Dword = 0x77
+field Semaphore Address = 0xfedcb4
+field Wait Token Number = 0x15
+words 0e401003 00000077 00fedcb4 00000000 000002a0
+
+packet MI_SEMAPHORE_WAIT
+from 2a:1041
+note polling a register: the address field holds the register's offset
+field DWord Length = 0x3
+field Compare Operation = 0x5
+field Wait Mode = 0x1
+field Register Poll Mode = 0x1
+field Semaphore Data Dword = 0x80000001
+field Semaphore Address = 0x2614
+words 0e01d003 80000001 00002614 00000000 00000000
+
+packet MI_SEMAPHORE_SIGNAL
+from 2a:1039
+field DWord Length = 0x0
+words 0d800000 00000000
+
+packet MI_SEMAPHORE_SIGNAL
+from 2a:1039
+field DWord Length = 0x0
+field Post-Sync Operation = 0x1
+words 0da00000 00000000
+
+packet MI_ATOMIC
+from 2a:959
+note dword add, GGTT, operands from the registers, the old value is returned
+field DWord Length = 0x1
+field ATOMIC OPCODE = 0x7
+field Return Data Control = 0x1
+field Memory Type = 0x1
+field Memory Address = 0x6789a4
+words 17c10701 006789a4 00000000
+
+packet MI_ATOMIC
+from 2a:959
+note qword compare and write with inline operands
+field DWord Length = 0x9
+field ATOMIC OPCODE = 0x2e
+field CS STALL = 0x1
+field Inline Data = 0x1
+field Data Size = 0x1
+field Memory Address = 0x56789ab8
+field Memory Address High = 0x2345
+field Operand1 Data Dword 0 = 0x1020304
+field Operand2 Data Dword 0 = 0x15161718
+field Operand1 Data Dword 1 = 0x292a2b2c
+field Operand2 Data Dword 1 = 0x3d3e3f40
+words 178e2e09 56789ab8 00002345 01020304 15161718 292a2b2c 3d3e3f40 00000000
+words 00000000 00000000 00000000
+
+packet MI_ATOMIC
+from 2a:959
+note dword add after the pipeline (post-sync), PPGTT
+field DWord Length = 0x9
+field ATOMIC OPCODE = 0x7
+field Inline Data = 0x1
+field Post-Sync Operation = 0x1
+field Memory Address = 0x6076abc4
+field Memory Address High = 0x3456
+field Operand1 Data Dword 0 = 0xa1b2c3d4
+words 17a40709 6076abc4 00003456 a1b2c3d4 00000000 00000000 00000000 00000000
+words 00000000 00000000 00000000
+
+packet MI_CONDITIONAL_BATCH_BUFFER_END
+from 2a:973
+field DWord Length = 0x2
+field Compare Operation = 0x4
+field End Current Batch Buffer Level = 0x1
+field Compare Semaphore = 0x1
+field Compare Data Dword = 0x2468ace1
+field Compare Address = 0x56789abcdef8
+words 1b244002 2468ace1 9abcdef8 00005678
+
+packet MI_CONDITIONAL_BATCH_BUFFER_END
+from 2a:973
+field DWord Length = 0x2
+field Compare Operation = 0x3
+field Compare Mask Mode = 0x1
+field Compare Semaphore = 0x1
+field Use Global GTT = 0x1
+field Compare Data Dword = 0x13570246
+field Compare Address = 0xabcd10
+words 1b683002 13570246 00abcd10 00000000
+
+packet MI_REPORT_HEAD
+from 2a:1032
+words 03800000
+
+packet MI_SUSPEND_FLUSH
+from 2a:1060
+words 05800000
+
+packet MI_SUSPEND_FLUSH
+from 2a:1060
+field Suspend Flush = 0x1
+words 05800001
+
+packet MI_FLUSH_DW
+from 2a:990
+note post-sync write of a qword, GGTT (address bit 5 is kept 0: a hardware bug the manual names)
+field DWord Length = 0x3
+field Notify Enable = 0x1
+field Post-Sync Operation = 0x1
+field TLB Invalidate = 0x1
+field Destination Address Type = 0x1
+field Destination Address = 0xabc498
+field Immediate Data = 0x1122334455667788
+words 13044103 00abc49c 00000000 55667788 11223344
+
+packet MI_FLUSH_DW
+from 2a:990
+note timestamp, PPGTT
+field DWord Length = 0x3
+field Flush LLC = 0x1
+field Post-Sync Operation = 0x3
+field Destination Address = 0x6789abcdef08
+words 1300c203 abcdef08 00006789 00000000 00000000
+
+packet MI_FLUSH_DW
+from 2a:990
+note qword into the per-process status page: the address is an offset there
+field DWord Length = 0x3
+field Post-Sync Operation = 0x1
+field Store Data Index = 0x1
+field Destination Address = 0x350
+field Immediate Data = 0x99aabbccddeeff01
+words 13204003 00000350 00000000 ddeeff01 99aabbcc
+
+packet MI_FLUSH_DW
+from 2a:990
+note plain flush
+field DWord Length = 0x3
+words 13000003 00000000 00000000 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note a stall with flushes of the write caches
+field DWord Length = 0x4
+field HDC Pipeline Flush = 0x1
+field Depth Cache Flush Enable = 0x1
+field DC Flush Enable = 0x1
+field Render Target Cache Flush Enable = 0x1
+field Command Streamer Stall Enable = 0x1
+field Tile Cache Flush Enable = 0x1
+words 7a000204 10101021 00000000 00000000 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note render target flush with a stall at the pixel scoreboard (a new surface on a binding table index)
+field DWord Length = 0x4
+field Stall At Pixel Scoreboard = 0x1
+field Render Target Cache Flush Enable = 0x1
+field Command Streamer Stall Enable = 0x1
+words 7a000004 00101002 00000000 00000000 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note invalidation, half of the caches
+field DWord Length = 0x4
+field State Cache Invalidation Enable = 0x1
+field VF Cache Invalidation Enable = 0x1
+field Instruction Cache Invalidate Enable = 0x1
+field Command Cache Invalidate Enable = 0x1
+words 7a000004 20000814 00000000 00000000 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note invalidation, the other half, and the TLBs
+field DWord Length = 0x4
+field Constant Cache Invalidation Enable = 0x1
+field Pipe Control Flush Enable = 0x1
+field Texture Cache Invalidation Enable = 0x1
+field TLB Invalidate = 0x1
+field Command Streamer Stall Enable = 0x1
+words 7a000004 00140488 00000000 00000000 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note post-sync write of an immediate, PPGTT
+field DWord Length = 0x4
+field Post Sync Operation = 0x1
+field Command Streamer Stall Enable = 0x1
+field Address = 0x56789ab8
+field Address High = 0x1234
+field Immediate Data = 0x1122334455667788
+words 7a000004 00104000 56789ab8 00001234 55667788 11223344
+
+packet PIPE_CONTROL
+from 2a:1120
+note post-sync write of an immediate, GGTT, with an interrupt
+field DWord Length = 0x4
+field Notify Enable = 0x1
+field Post Sync Operation = 0x1
+field Command Streamer Stall Enable = 0x1
+field Destination Address Type = 0x1
+field Flush LLC = 0x1
+field Address = 0xbcde40
+field Immediate Data = 0xdeadbeef
+words 7a000004 05104100 00bcde40 00000000 deadbeef 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note post-sync timestamp
+field DWord Length = 0x4
+field Post Sync Operation = 0x3
+field Command Streamer Stall Enable = 0x1
+field Address = 0x6789abc8
+field Address High = 0x2345
+words 7a000004 0010c000 6789abc8 00002345 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note post-sync count of the visible pixels
+field DWord Length = 0x4
+field Depth Stall Enable = 0x1
+field Post Sync Operation = 0x2
+field Address = 0x789abcd8
+field Address High = 0x3456
+words 7a000004 0000a000 789abcd8 00003456 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note after a fast clear of colour
+field DWord Length = 0x4
+field Render Target Cache Flush Enable = 0x1
+field Depth Stall Enable = 0x1
+field L3 Fabric Flush = 0x1
+words 7a000004 40003000 00000000 00000000 00000000 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note post-sync register write: the address is the register's offset, only the low dword of the data counts
+field DWord Length = 0x4
+field PSD Sync Enable = 0x1
+field LRI Post Sync Operation = 0x1
+field Address = 0x2614
+field Immediate Data = 0xa5a55a5a
+words 7a000004 00820000 00002614 00000000 a5a55a5a 00000000
+
+packet PIPE_CONTROL
+from 2a:1120
+note an immediate at an offset of the per-process status page, and the rarer state bits
+field DWord Length = 0x4
+field Indirect State Pointers Disable = 0x1
+field Post Sync Operation = 0x1
+field Generic Media State Clear = 0x1
+field Store Data Index = 0x1
+field AMFS Flush Enable = 0x1
+field Address = 0x3a0
+field Immediate Data = 0x123456789abcdef
+words 7a000004 02214200 000003a0 00000000 89abcdef 01234567
+
+packet PIPELINE_SELECT
+from 2a:1131
+note 3D; mask bits 9:8 let bits 1:0 change
+field Mask Bits = 0x3
+words 69040300
+
+packet PIPELINE_SELECT
+from 2a:1131
+note GPGPU
+field Pipeline Selection = 0x2
+field Mask Bits = 0x3
+words 69040302
+
+packet PIPELINE_SELECT
+from 2a:1131
+note media, with the media sampler clock gate and render sampler power gate bits
+field Pipeline Selection = 0x1
+field Render Sampler Power Gate Enable = 0x1
+field Media Sampler Power Clock Gate Disable = 0x1
+field Mask Bits = 0x5f
+words 69045f49
+
+packet PIPELINE_SELECT
+from 2a:1131
+field Pipeline Selection = 0x2
+field Render Slice common Power Gate Enable = 0x1
+field Media Sampler DOP Clock Gate Enable = 0x1
+field Mask Bits = 0x17
+words 69041716
+
+packet STATE_BASE_ADDRESS
+from 2a:1256
+field DWord Length = 0x14
+field General State Base Address Modify Enable = 0x1
+field General State Memory Object Control State = 0x4
+field General State Base Address = 0x100012345000
+field Stateless Data Port Access Memory Object Control State = 0x2
+field Surface State Base Address Modify Enable = 0x1
+field Surface State Memory Object Control State = 0x2
+field Surface State Base Address = 0x223456789000
+field Dynamic State Base Address Modify Enable = 0x1
+field Dynamic State Memory Object Control State = 0x4
+field Dynamic State Base Address = 0x3456789ab000
+field Indirect Object Base Address Modify Enable = 0x1
+field Indirect Object Memory Object Control State = 0x2
+field Indirect Object Base Address = 0x456789abc000
+field Instruction Base Address Modify Enable = 0x1
+field Instruction Memory Object Control State = 0x4
+field Instruction Base Address = 0x56789abcd000
+field General State Buffer Size Modify Enable = 0x1
+field General State Buffer Size = 0x12345
+field Dynamic State Buffer Size Modify Enable = 0x1
+field Dynamic State Buffer Size = 0x23456
+field Indirect Object Buffer Size Modify Enable = 0x1
+field Indirect Object Buffer Size = 0x34567
+field Instruction Buffer size Modify Enable = 0x1
+field Instruction Buffer Size = 0x45678
+field Bindless Surface State Base Address Modify Enable = 0x1
+field Bindless Surface State Memory Object Control State = 0x2
+field Bindless Surface State Base Address = 0x6789abcde000
+field Bindless Surface State Size = 0x56789
+field Bindless Sampler State Base Address Modify Enable = 0x1
+field Bindless Sampler State Memory Object Control State = 0x4
+field Bindless Sampler State Base Address = 0x89abcdef000
+field Bindless Sampler State Buffer Size = 0x6789a
+words 61010014 12345041 00001000 00020000 56789021 00002234 789ab041 00003456
+words 89abc021 00004567 9abcd041 00005678 12345001 23456001 34567001 45678001
+words abcde021 00006789 56789000 bcdef041 0000089a 6789a000
+
+packet STATE_BASE_ADDRESS
+from 2a:1256
+note only some of the bases change: every second enable
+field DWord Length = 0x14
+field Surface State Base Address Modify Enable = 0x1
+field Surface State Memory Object Control State = 0x4
+field Surface State Base Address = 0xabcde000
+field Indirect Object Memory Object Control State = 0x4
+field Instruction Base Address Modify Enable = 0x1
+field Instruction Memory Object Control State = 0x2
+field Instruction Base Address = 0xfedcb000
+field Dynamic State Buffer Size Modify Enable = 0x1
+field Dynamic State Buffer Size = 0xfffff
+field Instruction Buffer size Modify Enable = 0x1
+field Instruction Buffer Size = 0xabcde
+field Bindless Surface State Memory Object Control State = 0x4
+words 61010014 00000000 00000000 00000000 abcde041 00000000 00000000 00000000
+words 00000040 00000000 fedcb021 00000000 00000000 fffff001 00000000 abcde001
+words 00000040 00000000 00000000 00000000 00000000 00000000
+
+packet STATE_COMPUTE_MODE
+from 2a:1266
+note the mask bit 16+n goes with bit n
+field DWord Length = 0x0
+field Force Non-Coherent = 0x2
+field Binding Table Alignment = 0x1
+field Mask = 0x418
+words 61050000 04180410
+
+packet STATE_COMPUTE_MODE
+from 2a:1266
+field DWord Length = 0x0
+field Disable L1 Invalidate for non-L1-cacheable Writes = 0x1
+field Mask = 0x2000
+words 61050000 20002000
+
+packet STATE_SIP
+from 2a:1269
+field DWord Length = 0x1
+field System Instruction Pointer = 0x123456789ab0
+words 61020001 56789ab0 00001234
+
+packet 3DSTATE_BINDING_TABLE_POOL_ALLOC
+from 2a:18
+field DWord Length = 0x2
+field Surface Object Control State = 0x4
+field Binding Table Pool Enable = 0x1
+field Binding Table Pool Base Address = 0x23456789a000
+field Binding Table Pool Buffer Size = 0x1234
+words 79190002 6789a804 00002345 01234000
+
+packet 3DSTATE_BINDING_TABLE_POOL_ALLOC
+from 2a:18
+note pool off
+field DWord Length = 0x2
+field Surface Object Control State = 0x2
+words 79190002 00000002 00000000 00000000
+
+packet 3DPRIMITIVE
+from 2a:1
+note plain, sequential vertices; the manual says the topology here is ignored (3DSTATE_VF_TOPOLOGY gives it)
+field DWord Length = 0x5
+field POSH Enable = 0x1
+field Primitive Topology Type = 0x4
+field Vertex Count Per Instance = 0x12336
+field Start Vertex Location = 0x456
+field Instance Count = 0x1
+words 7b001005 00000004 00012336 00000456 00000001 00000000 00000000
+
+packet 3DPRIMITIVE
+from 2a:1
+note indexed (random access) and instanced; the base vertex is -16
+field DWord Length = 0x5
+field Predicate Enable = 0x1
+field Primitive Topology Type = 0x5
+field Vertex Access Type = 0x1
+field Vertex Count Per Instance = 0x3456
+field Start Vertex Location = 0x789a
+field Instance Count = 0x21
+field Start Instance Location = 0x7
+field Base Vertex Location = 0xfffffff0
+words 7b000105 00000105 00003456 0000789a 00000021 00000007 fffffff0
+
+packet 3DPRIMITIVE
+from 2a:1
+note indirect: the counts come from registers, words 2 to 6 are ignored
+field DWord Length = 0x5
+field Indirect Parameter Enable = 0x1
+field Primitive Topology Type = 0x6
+field Vertex Access Type = 0x1
+words 7b000405 00000106 00000000 00000000 00000000 00000000 00000000
+
+packet 3DPRIMITIVE
+from 2a:1
+note end offset: the vertex count comes from the size of the buffer
+field DWord Length = 0x5
+field Primitive Topology Type = 0x1
+field End Offset Enable = 0x1
+field Instance Count = 0x1
+words 7b000005 00000201 00000000 00000000 00000001 00000000 00000000
+
+packet 3DPRIMITIVE
+from 2a:1
+note with the extended parameters
+field DWord Length = 0x8
+field UAV Coherency Required = 0x1
+field Extended Parameters Present = 0x1
+field Primitive Topology Type = 0x23
+field Vertex Access Type = 0x1
+field Vertex Count Per Instance = 0x10204
+field Start Vertex Location = 0x20304
+field Instance Count = 0x305
+field Start Instance Location = 0x406
+field Base Vertex Location = 0x507
+field Extended Parameter 0 = 0xa1b2
+field Extended Parameter 1 = 0xc3d4
+field Extended Parameter 2 = 0xe5f6
+words 7b000a08 00000123 00010204 00020304 00000305 00000406 00000507 0000a1b2
+words 0000c3d4 0000e5f6
+
+packet 3DSTATE_3D_MODE
+from 2a:7
+note the mask bit 16+n goes with bit n
+field DWord Length = 0x1
+field Cross Slice Hashing Mode = 0x1
+field Subslice Hashing Table Enable = 0x1
+field Float Blend Optimization Disable = 0x1
+field Mask Bits 1 = 0x273
+field AMFS MOCS = 0x4
+field Mask Bits 2 = 0x7f
+words 791e0001 02730221 007f0004
+
+packet 3DSTATE_3D_MODE
+from 2a:7
+field DWord Length = 0x1
+field Cross Slice Hashing Mode = 0x3
+field Subslice Hashing Mode = 0x2
+field 3D Scoreboard Hashing Mode = 0x1
+field Slice Hashing Table Enable = 0x1
+field Mask Bits 1 = 0x5f
+words 791e0001 005f005b 00000000
+
+packet 3DSTATE_AA_LINE_PARAMETERS
+from 2a:10
+field Dword Length = 0x1
+field AA Coverage Slope = 0x12
+field AA Point Coverage Slope = 0x23
+field AA Coverage Bias = 0x34
+field AA Point Coverage Bias = 0x45
+field AA Coverage EndCap Slope = 0x56
+field AA Point Coverage EndCap Slope = 0x67
+field AA Coverage EndCap Bias = 0x78
+field AA Point Coverage EndCap Bias = 0x89
+words 790a0001 45342312 89786756
+
+packet 3DSTATE_BINDING_TABLE_POINTERS_VS
+from 2a:17 2d:2
+note binding table pool off, no 256 byte alignment: the offset is in bits 15:5 (it is shifted in the other modes)
+field DWord Length = 0x0
+field Pointer to Binding Table = 0x1220
+words 78260000 00001220
+
+packet 3DSTATE_BINDING_TABLE_POINTERS_HS
+from 2a:15 2d:2
+field DWord Length = 0x0
+field Pointer to Binding Table = 0x2340
+words 78270000 00002340
+
+packet 3DSTATE_BINDING_TABLE_POINTERS_DS
+from 2a:13 2d:2
+field DWord Length = 0x0
+field Pointer to Binding Table = 0x4560
+words 78280000 00004560
+
+packet 3DSTATE_BINDING_TABLE_POINTERS_GS
+from 2a:14 2d:2
+field DWord Length = 0x0
+field Pointer to Binding Table = 0x6780
+words 78290000 00006780
+
+packet 3DSTATE_BINDING_TABLE_POINTERS_PS
+from 2a:16 2d:2
+field DWord Length = 0x0
+field Pointer to Binding Table = 0x89a0
+words 782a0000 000089a0
+
+packet 3DSTATE_BINDING_TABLE_POINTERS_PS
+from 2a:16 2d:2
+field DWord Length = 0x0
+field POSH-Enabled Render State Optimization Enable = 0x1
+field Pointer to Binding Table = 0xabc0
+words 782a8000 0000abc0
+
+packet 3DSTATE_BLEND_STATE_POINTERS
+from 2a:20 2d:3
+field DWord Length = 0x0
+field Blend State Pointer Valid = 0x1
+field Blend State Pointer = 0x12345640
+words 78240000 12345641
+
+packet 3DSTATE_CC_STATE_POINTERS
+from 2a:21 2d:4
+field DWord Length = 0x0
+field Color Calc State Pointer Valid = 0x1
+field Color Calc State Pointer = 0x23456780
+words 780e0000 23456781
+
+packet 3DSTATE_CLEAR_PARAMS
+from 2a:24 2d:5
+note 0.75 as a float
+field Dword Length = 0x1
+field Depth Clear Value = 0x3f400000
+field Depth Clear Value Valid = 0x1
+words 78040001 3f400000 00000001
+
+packet 3DSTATE_CLIP
+from 2a:25 2d:6
+field DWord Length = 0x2
+field User Clip Distance Cull Test Enable Bitmask = 0x5a
+field Force Clip Mode = 0x1
+field Early Cull Enable = 0x1
+field Force User Clip Distance Cull Test Enable Bitmask = 0x1
+field Line Strip/List Provoking Vertex Select = 0x1
+field Triangle Strip/List Provoking Vertex Select = 0x2
+field Non-Perspective Barycentric Enable = 0x1
+field User Clip Distance Clip Test Enable Bitmask = 0xc3
+field Viewport XY Clip Test Enable = 0x1
+field Clip Enable = 0x1
+field Maximum VP Index = 0xb
+field Force Zero RTA Index Enable = 0x1
+field Maximum Point Width = 0x7f0
+field Minimum Point Width = 0x123
+words 78120002 0015005a 90c30124 0247fc2b
+
+packet 3DSTATE_CLIP
+from 2a:25 2d:6
+note clip mode 4 (accept all) goes with the perspective divide off
+field DWord Length = 0x2
+field User Clip Distance Cull Test Enable Bitmask = 0x81
+field Clipper Statistics Enable = 0x1
+field Force User Clip Distance Clip Test Enable Bitmask = 0x1
+field Vertex Sub Pixel Precision Select = 0x1
+field Triangle Fan Provoking Vertex Select = 0x2
+field Line Strip/List Provoking Vertex Select = 0x1
+field Perspective Divide Disable = 0x1
+field Clip Mode = 0x4
+field Guardband Clip Test Enable = 0x1
+field Maximum VP Index = 0x4
+field Maximum Point Width = 0x7f8
+field Minimum Point Width = 0x8
+words 78120002 000a0481 04008206 0011fe04
+
+packet 3DSTATE_CONSTANT_VS
+from 2a:38 2d:15
+note four buffers
+field DWord Length = 0x9
+field Constant Buffer Object Control State = 0x4
+field Constant Buffer 0 Read Length = 0x3
+field Constant Buffer 1 Read Length = 0x5
+field Constant Buffer 2 Read Length = 0x7
+field Constant Buffer 3 Read Length = 0x12
+field Pointer To Constant Buffer 0 = 0x123456789a20
+field Pointer To Constant Buffer 1 = 0x23456789ab40
+field Pointer To Constant Buffer 2 = 0x3456789abc60
+field Pointer To Constant Buffer 3 = 0x456789abcd80
+words 78150409 00050003 00120007 56789a20 00001234 6789ab40 00002345 789abc60
+words 00003456 89abcd80 00004567
+
+packet 3DSTATE_CONSTANT_VS
+from 2a:38 2d:15
+note one buffer: an unused one has length and pointer 0
+field DWord Length = 0x9
+field Constant Buffer Object Control State = 0x2
+field Constant Buffer 1 Read Length = 0x20
+field Pointer To Constant Buffer 1 = 0x56789abcdea0
+words 78150209 00200000 00000000 00000000 00000000 9abcdea0 00005678 00000000
+words 00000000 00000000 00000000
+
+packet 3DSTATE_CONSTANT_HS
+from 2a:33 2d:15
+field DWord Length = 0x9
+field Constant Buffer Object Control State = 0x4
+field Constant Buffer 0 Read Length = 0x11
+field Constant Buffer 2 Read Length = 0x22
+field Pointer To Constant Buffer 0 = 0x6789abcdefc0
+field Pointer To Constant Buffer 2 = 0x123456789e0
+words 78190409 00000011 00000022 abcdefc0 00006789 00000000 00000000 456789e0
+words 00000123 00000000 00000000
+
+packet 3DSTATE_CONSTANT_DS
+from 2a:29 2d:15
+field DWord Length = 0x9
+field Constant Buffer Object Control State = 0x2
+field Constant Buffer 1 Read Length = 0x13
+field Constant Buffer 3 Read Length = 0x24
+field Pointer To Constant Buffer 1 = 0x89abcdef120
+field Pointer To Constant Buffer 3 = 0x19abcdef1240
+words 781a0209 00130000 00240000 00000000 00000000 bcdef120 0000089a 00000000
+words 00000000 cdef1240 000019ab
+
+packet 3DSTATE_CONSTANT_GS
+from 2a:31 2d:15
+field DWord Length = 0x9
+field Constant Buffer Object Control State = 0x4
+field Constant Buffer 0 Read Length = 0x9
+field Constant Buffer 3 Read Length = 0x16
+field Pointer To Constant Buffer 0 = 0x2abcdef12360
+field Pointer To Constant Buffer 3 = 0x3bcdef123480
+words 78160409 00000009 00160000 def12360 00002abc 00000000 00000000 00000000
+words 00000000 ef123480 00003bcd
+
+packet 3DSTATE_CONSTANT_PS
+from 2a:35 2d:15
+note four buffers
+field Dword Length = 0x9
+field Constant Buffer Object Control State = 0x2
+field Constant Buffer 0 Read Length = 0xa
+field Constant Buffer 1 Read Length = 0xb
+field Constant Buffer 2 Read Length = 0xc
+field Constant Buffer 3 Read Length = 0xd
+field Pointer To Constant Buffer 0 = 0x4cdef12345a0
+field Pointer To Constant Buffer 1 = 0x5def123456c0
+field Pointer To Constant Buffer 2 = 0x6ef1234567e0
+field Pointer To Constant Buffer 3 = 0xf1234567800
+words 78170209 000b000a 000d000c f12345a0 00004cde 123456c0 00005def 234567e0
+words 00006ef1 34567800 00000f12
+
+packet 3DSTATE_CONSTANT_PS
+from 2a:35 2d:15
+note no constants
+field Dword Length = 0x9
+field Constant Buffer Object Control State = 0x4
+words 78170409 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+words 00000000 00000000 00000000
+
+packet 3DSTATE_CONSTANT_ALL
+from 2a:26 2d:13
+note buffers 0 and 2, for VS, HS and PS
+field DWord Length = 0x4
+field Shader Mask = 0x13
+field Constant Buffer Object Control State = 0x4
+field Pointer Buffer Mask = 0x5
+field Update Mode = 0x1
+field Constant Buffer Read Length = 0x9
+field Pointer To Constant Buffer = 0x123456789a20
+field Constant Buffer Read Length = 0x15
+field Pointer To Constant Buffer = 0x23456789ab40
+words 786d1304 80050004 56789a29 00001234 6789ab55 00002345
+
+packet 3DSTATE_CONSTANT_ALL
+from 2a:26 2d:13
+note all four buffers, PS only
+field DWord Length = 0x8
+field Shader Mask = 0x10
+field POSH-Enabled Render State Optimization Enable = 0x1
+field Constant Buffer Object Control State = 0x2
+field Pointer Buffer Mask = 0xf
+field Constant Buffer Read Length = 0x1
+field Pointer To Constant Buffer = 0x3456789abc60
+field Constant Buffer Read Length = 0x2
+field Pointer To Constant Buffer = 0x456789abcd80
+field Constant Buffer Read Length = 0x4
+field Pointer To Constant Buffer = 0x56789abcdea0
+field Constant Buffer Read Length = 0x8
+field Pointer To Constant Buffer = 0x6789abcdefc0
+words 786d9008 000f0002 789abc61 00003456 89abcd82 00004567 9abcdea4 00005678
+words abcdefc8 00006789
+
+packet 3DSTATE_CONSTANT_ALL
+from 2a:26 2d:13
+note buffer 1 alone, DS and GS
+field DWord Length = 0x2
+field Shader Mask = 0xc
+field Constant Buffer Object Control State = 0x4
+field Pointer Buffer Mask = 0x2
+field Constant Buffer Read Length = 0x1f
+field Pointer To Constant Buffer = 0x789abcdefe0
+words 786d0c02 00020004 abcdefff 00000789
+
+packet 3DSTATE_CPS_POINTERS
+from 2a:40 2d:18
+field DWord Length = 0x0
+field Coarse Pixel Shading State Array Pointer = 0x34567820
+words 78220000 34567820
+
+packet 3DSTATE_DEPTH_BOUNDS
+from 2a:41 2d:19
+note 0.25 to 0.75
+field DWord Length = 0x2
+field Depth Bounds Test Enable = 0x1
+field Depth Bounds Test Min Value = 0x3e800000
+field Depth Bounds Test Max Value = 0x3f400000
+words 78710002 00000001 3e800000 3f400000
+
+packet 3DSTATE_DEPTH_BOUNDS
+from 2a:41 2d:19
+note only the enable changes
+field DWord Length = 0x2
+field Depth Bounds Test Value Modify Disable = 0x1
+field Depth Bounds Test Enable = 0x1
+words 78714002 00000001 00000000 00000000
+
+packet 3DSTATE_DEPTH_BOUNDS
+from 2a:41 2d:19
+note only the values change
+field DWord Length = 0x2
+field Depth Bounds Test Enable Modify Disable = 0x1
+field Depth Bounds Test Min Value = 0x3e000000
+field Depth Bounds Test Max Value = 0x3f800000
+words 78718002 00000000 3e000000 3f800000
+
+packet 3DSTATE_DEPTH_BUFFER
+from 2a:42
+note 2D array of 5, 1920x1080, D32_FLOAT, HiZ and compression; height, width, depth and pitch are less one
+field DWord Length = 0x6
+field Surface Pitch = 0x1dff
+field Control Surface Enable = 0x1
+field Depth Buffer Compression Enable = 0x1
+field Hierarchical Depth Buffer Enable = 0x1
+field Surface Format = 0x1
+field Depth Write Enable = 0x1
+field Surface Type = 0x1
+field Surface Base Address = 0x123456780000
+field Width = 0x77f
+field Height = 0x437
+field Depth Buffer Object Control State = 0x4
+field Minimum Array Element = 0x3
+field Depth = 0x4
+field Surface QPitch = 0x110
+field Render Target View Extent = 0x4
+words 78050006 31681dff 56780000 00001234 086e0efe 00400304 00000000 00800110
+
+packet 3DSTATE_DEPTH_BUFFER
+from 2a:42
+note TILEYS, D16_UNORM, corner texels, level 2, one slice; read only
+field DWord Length = 0x6
+field Surface Pitch = 0xfff
+field Corner Texel Mode = 0x1
+field Surface Format = 0x5
+field Null Page Coherency Enable = 0x1
+field Surface Type = 0x1
+field Surface Base Address = 0x23456ab0000
+field Width = 0x3fe
+field Height = 0x1ff
+field Depth Buffer Object Control State = 0x2
+field Minimum Array Element = 0x15
+field Mip Tail Start LOD = 0x9
+field Tiled Mode = 0x2
+field Surface QPitch = 0x1c0
+field Surf LOD = 0x2
+words 78050006 2d800fff 56ab0000 00000234 03fe07fc 00001502 a4000000 000201c0
+
+packet 3DSTATE_DEPTH_BUFFER
+from 2a:42
+note a cube, D24_UNORM_X8_UINT, HiZ without compression
+field DWord Length = 0x6
+field Surface Pitch = 0x7ff
+field Hierarchical Depth Buffer Enable = 0x1
+field Surface Format = 0x3
+field Depth Write Enable = 0x1
+field Surface Type = 0x3
+field Surface Base Address = 0x3456789a0000
+field Width = 0x1ff
+field Height = 0x1ff
+field Depth Buffer Object Control State = 0x4
+field Surface QPitch = 0xc8
+field Surf LOD = 0x1
+words 78050006 734007ff 789a0000 00003456 03fe03fe 00000004 00000000 000100c8
+
+packet 3DSTATE_DEPTH_BUFFER
+from 2a:42
+note TILEYF, D32_FLOAT, compression without HiZ and without a control surface
+field DWord Length = 0x6
+field Surface Pitch = 0x13ff
+field Depth Buffer Compression Enable = 0x1
+field Surface Format = 0x1
+field Surface Type = 0x1
+field Surface Base Address = 0x456789ab0000
+field Width = 0x4ff
+field Height = 0x2cf
+field Depth Buffer Object Control State = 0x2
+field Mip Tail Start LOD = 0xf
+field Tiled Mode = 0x1
+field Surface QPitch = 0xb8
+words 78050006 212013ff 89ab0000 00004567 059e09fe 00000002 7c000000 000000b8
+
+packet 3DSTATE_DEPTH_BUFFER
+from 2a:42
+note no depth buffer: a null surface
+field DWord Length = 0x6
+field Surface Format = 0x1
+field Surface Type = 0x7
+words 78050006 e1000000 00000000 00000000 00000000 00000000 00000000 00000000
+
+packet 3DSTATE_DRAWING_RECTANGLE
+from 2a:51
+note the origin is (24, -16)
+field DWord Length = 0x2
+field Core Mode Select = 0x1
+field Clipped Drawing Rectangle X Min = 0x34
+field Clipped Drawing Rectangle Y Min = 0x12
+field Clipped Drawing Rectangle X Max = 0x77f
+field Clipped Drawing Rectangle Y Max = 0x437
+field Drawing Rectangle Origin X = 0x18
+field Drawing Rectangle Origin Y = 0xfff0
+words 79004002 00120034 0437077f fff00018
+
+packet 3DSTATE_DRAWING_RECTANGLE
+from 2a:51
+field DWord Length = 0x2
+field Core Mode Select = 0x2
+field Clipped Drawing Rectangle X Max = 0x3ffe
+field Clipped Drawing Rectangle Y Max = 0x3fff
+words 79008002 00000000 3fff3ffe 00000000
+
+packet 3DSTATE_DS
+from 2a:54 2d:20
+field DWord Length = 0x9
+field Kernel Start Pointer = 0x12345678c0
+field Illegal Opcode Exception Enable = 0x1
+field Floating Point Mode = 0x1
+field Binding Table Entry Count = 0x2b
+field Sampler Count = 0x3
+field Vector Mask Enable = 0x1
+field Per-Thread Scratch Space = 0x5
+field Scratch Space Base Pointer = 0xabc400
+field Patch URB Entry Read Offset = 0xb
+field Patch URB Entry Read Length = 0x25
+field Dispatch GRF Start Register For URB Data = 0x13
+field Function Enable = 0x1
+field Compute W Coordinate Enable = 0x1
+field Dispatch Mode = 0x2
+field Statistics Enable = 0x1
+field Maximum Number of Threads = 0x145
+field User Clip Distance Cull Test Enable Bitmask = 0xc1
+field User Clip Distance Clip Test Enable Bitmask = 0x3c
+field Vertex URB Entry Output Length = 0xa
+field Vertex URB Entry Output Read Offset = 0x15
+field DUAL_PATCH Kernel Start Pointer = 0x2345678900
+words 781d0009 345678c0 00000012 58ad2000 00abc405 00000000 013128b0 28a00415
+words 02aa3cc1 45678900 00000023
+
+packet 3DSTATE_DS
+from 2a:54 2d:20
+field DWord Length = 0x9
+field Kernel Start Pointer = 0x3456789ac0
+field Software Exception Enable = 0x1
+field Accesses UAV = 0x1
+field Thread Dispatch Priority = 0x1
+field Binding Table Entry Count = 0x54
+field Sampler Count = 0x2
+field Patch URB Entry Read Offset = 0x21
+field Patch URB Entry Read Length = 0x12
+field Dispatch GRF Start Register For URB Data = 0x2
+field Function Enable = 0x1
+field Cache Disable = 0x1
+field Dispatch Mode = 0x1
+field PrimitiveID Not Required = 0x1
+field Maximum Number of Threads = 0x221
+field Vertex URB Entry Output Length = 0x4
+field Vertex URB Entry Output Read Offset = 0x1
+words 781d0009 56789ac0 00000034 11524080 00000000 00000000 00209210 4420020b
+words 00240000 00000000 00000000
+
+packet 3DSTATE_DS
+from 2a:54 2d:20
+note stage off
+field DWord Length = 0x9
+words 781d0009 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+words 00000000 00000000 00000000
+
+packet 3DSTATE_GS
+from 2a:55 2d:28
+field DWord Length = 0x8
+field Kernel Start Pointer = 0x456789abc0
+field Expected Vertex Count = 0x3
+field Mask Stack Exception Enable = 0x1
+field Illegal Opcode Exception Enable = 0x1
+field Thread Dispatch Priority = 0x1
+field Binding Table Entry Count = 0x35
+field Sampler Count = 0x1
+field Single Program Flow = 0x1
+field Per-Thread Scratch Space = 0x6
+field Scratch Space Base Pointer = 0x1234800
+field Dispatch GRF Start Register For URB Data = 0x4
+field Vertex URB Entry Read Offset = 0xb
+field Include Vertex Handles = 0x1
+field Vertex URB Entry Read Length = 0x2
+field Output Topology = 0x5
+field Output Vertex Size = 0xd
+field Enable = 0x1
+field Discard Adjacency Enable = 0x1
+field Reorder Mode = 0x1
+field Include Primitive ID = 0x1
+field Invocations Increment Value = 0x12
+field Statistics Enable = 0x1
+field Dispatch Mode = 0x3
+field Default Stream Id = 0x1
+field Instance Control = 0x9
+field Control Data Header Size = 0x4
+field Maximum Number of Threads = 0xe7
+field Static Output Vertex Count = 0x123
+field Static Output = 0x1
+field User Clip Distance Cull Test Enable Bitmask = 0x81
+field User Clip Distance Clip Test Enable Bitmask = 0x5a
+field Vertex URB Entry Output Length = 0x7
+field Vertex URB Entry Output Read Offset = 0x12
+words 78110008 6789abc0 00000045 88d62803 01234806 00000000 068a14b4 0044be57
+words 412300e7 02475a81
+
+packet 3DSTATE_GS
+from 2a:55 2d:28
+note points with stream numbers in the control data
+field DWord Length = 0x8
+field Kernel Start Pointer = 0x56789abc00
+field Expected Vertex Count = 0x1
+field Software Exception Enable = 0x1
+field Accesses UAV = 0x1
+field Floating Point Mode = 0x1
+field Binding Table Entry Count = 0x46
+field Sampler Count = 0x4
+field Vector Mask Enable = 0x1
+field Dispatch GRF Start Register For URB Data = 0x2
+field Vertex URB Entry Read Offset = 0x14
+field Vertex URB Entry Read Length = 0xb
+field Output Topology = 0x1
+field Output Vertex Size = 0x7
+field Dispatch GRF Start Register For URB Data [5:4] = 0x1
+field Enable = 0x1
+field Reorder Mode = 0x1
+field Hint = 0x1
+field Dispatch Mode = 0x3
+field Default Stream Id = 0x2
+field Control Data Header Size = 0x2
+field Maximum Number of Threads = 0x14f
+field Control Data Format = 0x1
+field Vertex URB Entry Output Length = 0x10
+words 78110008 789abc00 00000056 61191081 00000000 00000000 23825942 0020580d
+words 8000014f 00100000
+
+packet 3DSTATE_GS
+from 2a:55 2d:28
+note stage off
+field DWord Length = 0x8
+words 78110008 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+words 00000000 00000000
+
+packet 3DSTATE_HIER_DEPTH_BUFFER
+from 2a:56 2d:38
+note the pitch is in bytes less one; Tiled Mode is left 0 (HiZ is always tile Y)
+field Dword Length = 0x3
+field Surface Pitch = 0x257f
+field Write thru enable for Texture = 0x1
+field Hierarchical Depth Buffer Object Control State = 0x4
+field Surface Base Address = 0x345678912000
+field Surface QPitch = 0x168
+words 78070003 0810257f 78912000 00003456 00000168
+
+packet 3DSTATE_HS
+from 2a:57 2d:41
+field DWord Length = 0x7
+field Illegal Opcode Exception Enable = 0x1
+field Thread Dispatch Priority = 0x1
+field Binding Table Entry Count = 0x29
+field Sampler Count = 0x1
+field Instance Count = 0x2
+field Maximum Number of Threads = 0xb3
+field Enable = 0x1
+field Kernel Start Pointer = 0x6789abcd40
+field Per-Thread Scratch Space = 0x7
+field Scratch Space Base Pointer = 0x2345c00
+field Patch Count Threshold = 0x5
+field Vertex URB Entry Read Offset = 0xe
+field Vertex URB Entry Read Length = 0x9
+field Dispatch Mode = 0x2
+field Dispatch GRF Start Register For URB Data = 0xb
+field Include Vertex Handles = 0x1
+field Vector Mask Enable = 0x1
+field Dispatch GRF Start Register For URB Data [5] = 0x1
+words 781b0007 08a62000 8000b302 89abcd40 00000067 02345c07 00000000 155c48ea
+words 00000000
+
+packet 3DSTATE_HS
+from 2a:57 2d:41
+field DWord Length = 0x7
+field Software Exception Enable = 0x1
+field Floating Point Mode = 0x1
+field Binding Table Entry Count = 0x13
+field Sampler Count = 0x4
+field Maximum Number of Threads = 0x14f
+field Statistics Enable = 0x1
+field Enable = 0x1
+field Kernel Start Pointer = 0x789abcde80
+field Include Primitive ID = 0x1
+field Vertex URB Entry Read Offset = 0x1
+field Vertex URB Entry Read Length = 0x5
+field Dispatch Mode = 0x2
+field Dispatch GRF Start Register For URB Data = 0x6
+field Accesses UAV = 0x1
+field Single Program Flow = 0x1
+words 781b0007 204d1000 a0014f00 9abcde80 00000078 00000000 00000000 0a342811
+words 00000000
+
+packet 3DSTATE_HS
+from 2a:57 2d:41
+note stage off
+field DWord Length = 0x7
+words 781b0007 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+words 00000000
+
+packet 3DSTATE_INDEX_BUFFER
+from 2a:58 2d:48
+note words
+field DWord Length = 0x3
+field Memory Object Control State = 0x4
+field Index Format = 0x1
+field L3 Bypass Disable = 0x1
+field Buffer Starting Address = 0x1234567890a2
+field Buffer Size = 0x23456
+words 780a0003 00000904 567890a2 00001234 00023456
+
+packet 3DSTATE_INDEX_BUFFER
+from 2a:58 2d:48
+note dwords
+field DWord Length = 0x3
+field Memory Object Control State = 0x2
+field Index Format = 0x2
+field Buffer Starting Address = 0x3456789abcdc
+field Buffer Size = 0x789ab0
+words 780a0003 00000202 789abcdc 00003456 00789ab0
+
+packet 3DSTATE_LINE_STIPPLE
+from 2a:59
+note repeat 3 times (1/3 as U1.16), state restarts: with the modify enable the counter must be 1 and the index 0
+field Dword Length = 0x1
+field Line Stipple Pattern = 0xa5c3
+field Current Repeat Counter = 0x1
+field Modify Enable (Current Repeat Counter, Current Stipple Index) = 0x1
+field Line Stipple Repeat Count = 0x3
+field Line Stipple Inverse Repeat Count = 0x5555
+words 79080001 8020a5c3 2aaa8003
+
+packet 3DSTATE_LINE_STIPPLE
+from 2a:59
+note modify enable off, so the counter and the index are not taken over; they are here to show where they stand
+field Dword Length = 0x1
+field Line Stipple Pattern = 0x3c0f
+field Current Stipple Index = 0xb
+field Current Repeat Counter = 0x123
+field Line Stipple Repeat Count = 0x100
+field Line Stipple Inverse Repeat Count = 0x100
+words 79080001 246b3c0f 00800100
+
+packet 3DSTATE_LINE_STIPPLE
+from 2a:59
+note one pixel a bit
+field Dword Length = 0x1
+field Line Stipple Pattern = 0x8001
+field Line Stipple Repeat Count = 0x1
+field Line Stipple Inverse Repeat Count = 0x10000
+words 79080001 00008001 80000001
+
+packet 3DSTATE_MULTISAMPLE
+from 2a:61 2d:50
+field DWord Length = 0x0
+field Number of Multisamples = 0x2
+field Pixel Location = 0x1
+words 780d0000 00000014
+
+packet 3DSTATE_MULTISAMPLE
+from 2a:61 2d:50
+field DWord Length = 0x0
+field Number of Multisamples = 0x4
+field Pixel Position Offset Enable = 0x1
+words 780d0000 00000028
+
+packet 3DSTATE_POLY_STIPPLE_OFFSET
+from 2a:62
+field Dword Length = 0x0
+field Polygon Stipple Y Offset = 0xa
+field Polygon Stipple X Offset = 0x13
+words 79060000 0000130a
+
+packet 3DSTATE_PRIMITIVE_REPLICATION
+from 2a:65 2d:52
+field DWord Length = 0x4
+field Replication Count = 0xf
+field Replica Mask = 0x7f3d
+field Viewport Offset[0] = 0x1
+field Viewport Offset[1] = 0x2
+field Viewport Offset[2] = 0x3
+field Viewport Offset[3] = 0x4
+field Viewport Offset[4] = 0x5
+field Viewport Offset[5] = 0x6
+field Viewport Offset[6] = 0x7
+field Viewport Offset[7] = 0x8
+field Viewport Offset[8] = 0x9
+field Viewport Offset[9] = 0xa
+field Viewport Offset[10] = 0xb
+field Viewport Offset[11] = 0xc
+field Viewport Offset[12] = 0xd
+field Viewport Offset[13] = 0xe
+field Viewport Offset[14] = 0xf
+field RTAI Offset[0] = 0xf
+field RTAI Offset[1] = 0xd
+field RTAI Offset[2] = 0xb
+field RTAI Offset[3] = 0x9
+field RTAI Offset[4] = 0x7
+field RTAI Offset[5] = 0x5
+field RTAI Offset[6] = 0x3
+field RTAI Offset[7] = 0x1
+field RTAI Offset[8] = 0xe
+field RTAI Offset[9] = 0xc
+field RTAI Offset[10] = 0xa
+field RTAI Offset[11] = 0x8
+field RTAI Offset[12] = 0x6
+field RTAI Offset[13] = 0x4
+field RTAI Offset[14] = 0x2
+words 786c0004 7f3d000f 87654321 0fedcba9 13579bdf 02468ace
+
+packet 3DSTATE_PS_BLEND
+from 2a:66 2d:56
+field DWord Length = 0x0
+field Independent Alpha Blend Enable = 0x1
+field Destination Blend Factor = 0x11
+field Source Blend Factor = 0x1
+field Destination Alpha Blend Factor = 0x13
+field Source Alpha Blend Factor = 0x3
+field Has Writeable RT = 0x1
+words 784d0000 43986280
+
+packet 3DSTATE_PS_BLEND
+from 2a:66 2d:56
+field DWord Length = 0x0
+field Alpha Test Enable = 0x1
+field Destination Blend Factor = 0x1a
+field Source Blend Factor = 0x5
+field Destination Alpha Blend Factor = 0x18
+field Source Alpha Blend Factor = 0x4
+field Color Buffer Blend Enable = 0x1
+field Alpha To Coverage Enable = 0x1
+words 784d0000 a4c17500
+
+packet 3DSTATE_PS_EXTRA
+from 2a:67 2d:68
+note per sample, computed depth (greater or equal is 2)
+field DWord Length = 0x0
+field Input Coverage Mask State = 0x2
+field Pixel Shader Pulls Bary = 0x1
+field Pixel Shader Is Per Sample = 0x1
+field Attribute Enable = 0x1
+field PS has Evaluate Message = 0x1
+field Pixel Shader Requires Non-Perspective Bary Plane Coefficients = 0x1
+field Pixel Shader Requires Source Depth and/or W Plane Coefficients = 0x1
+field Pixel Shader Uses Source Depth = 0x1
+field Pixel Shader Computed Depth Mode = 0x2
+field oMask Present to Render Target = 0x1
+field Pixel Shader Valid = 0x1
+words 784f0000 a928094a
+
+packet 3DSTATE_PS_EXTRA
+from 2a:67 2d:68
+note coarse pixels
+field DWord Length = 0x0
+field POSH-Enabled Render State Optimization Enable = 0x1
+field Input Coverage Mask State = 0x1
+field Pixel Shader Has UAV = 0x1
+field Pixel Shader Is Per Coarse Pixel = 0x1
+field Pixel Shader Disables Alpha To Coverage = 0x1
+field Pixel Shader Requires Subpixel Sample Offsets = 0x1
+field Pixel Shader Requires Perspective Bary Plane Coefficients = 0x1
+field Pixel Shader Requires Requested Coarse Pixel Shading Size = 0x1
+field Pixel Shader Kills Pixel = 0x1
+field Pixel Shader Valid = 0x1
+words 784f8000 90540095
+
+packet 3DSTATE_PS_EXTRA
+from 2a:67 2d:68
+note no colour, computed depth and stencil
+field DWord Length = 0x0
+field Input Coverage Mask State = 0x3
+field Pixel Shader Computes Stencil = 0x1
+field Attribute Enable = 0x1
+field Pixel Shader Uses Source W = 0x1
+field Pixel Shader Computed Depth Mode = 0x1
+field Pixel Shader Does not write to RT = 0x1
+field Pixel Shader Valid = 0x1
+words 784f0000 c4800123
+
+packet 3DSTATE_PS_EXTRA
+from 2a:67 2d:68
+note no pixel shader
+field DWord Length = 0x0
+words 784f0000 00000000
+
+packet 3DSTATE_PS
+from 2a:68 2d:58
+note 8, 16 and 32 pixels: pointer 0 is the 8 pixel kernel, 1 the 32, 2 the 16
+field DWord Length = 0xa
+field Kernel Start Pointer 0 = 0x1234567840
+field Mask Stack Exception Enable = 0x1
+field Rounding Mode = 0x2
+field Floating Point Mode = 0x1
+field Binding Table Entry Count = 0x2d
+field Sampler Count = 0x2
+field Single Program Flow = 0x1
+field Per Thread Scratch Space = 0x8
+field Scratch Space Base Pointer = 0x3456400
+field 8 Pixel Dispatch Enable = 0x1
+field 16 Pixel Dispatch Enable = 0x1
+field 32 Pixel Dispatch Enable = 0x1
+field Position XY Offset Select = 0x2
+field Overlapping Subspans Enable = 0x1
+field Push Constant Enable = 0x1
+field Maximum Number of Fused Threads Per PSD = 0x3f
+field Dispatch GRF Start Register For Constant/Setup Data 2 = 0xb
+field Dispatch GRF Start Register For Constant/Setup Data 1 = 0x15
+field Dispatch GRF Start Register For Constant/Setup Data 0 = 0x6
+field Kernel Start Pointer 1 = 0x2345678980
+field Kernel Start Pointer 2 = 0x3456789ac0
+words 7820000a 34567840 00000012 90b58800 03456408 00000000 1f800a17 0006150b
+words 45678980 00000023 56789ac0 00000034
+
+packet 3DSTATE_PS
+from 2a:68 2d:58
+note fast clear, 16 pixels only: the binding table index must be 0
+field DWord Length = 0xa
+field Kernel Start Pointer 0 = 0x456789ab00
+field Illegal Opcode Exception Enable = 0x1
+field Rounding Mode = 0x1
+field Binding Table Entry Count = 0x52
+field Single Precision Denormal Mode = 0x1
+field Sampler Count = 0x1
+field Vector Mask Enable = 0x1
+field 16 Pixel Dispatch Enable = 0x1
+field Render Target Resolve Type = 0x2
+field Render Target Fast Clear Enable = 0x1
+field Maximum Number of Fused Threads Per PSD = 0x2e
+field Dispatch GRF Start Register For Constant/Setup Data 0 = 0x2
+words 7820000a 6789ab00 00000045 4d486000 00000000 00000000 17000182 00020000
+words 00000000 00000000 00000000 00000000
+
+packet 3DSTATE_PS
+from 2a:68 2d:58
+note 8 pixels from each of two objects, scoreboard off (then overlapping subspans must be on)
+field DWord Length = 0xa
+field Kernel Start Pointer 0 = 0x56789abc40
+field Software Exception Enable = 0x1
+field Thread Dispatch Priority = 0x1
+field Sampler Count = 0x4
+field 8 Pixel Dispatch Enable = 0x1
+field Position XY Offset Select = 0x3
+field Dual-SIMD8 Dispatch Enabled = 0x1
+field Overlapping Subspans Enable = 0x1
+field 3D Scoreboard Address Size select = 0x1
+field Clear/Resolve BTI for Render Target = 0x5a
+field Pixel Scoreboard Disable = 0x1
+field Maximum Number of Fused Threads Per PSD = 0x15
+field Dispatch GRF Start Register For Constant/Setup Data 0 = 0x29
+words 7820000a 789abc40 00000056 20020080 00000000 00000000 0aa5a639 00290000
+words 00000000 00000000 00000000 00000000
+
+packet 3DSTATE_PS
+from 2a:68 2d:58
+note 16 and 32 pixels: pointer 1 is the 32 pixel kernel, 2 the 16
+field DWord Length = 0xa
+field 16 Pixel Dispatch Enable = 0x1
+field 32 Pixel Dispatch Enable = 0x1
+field Push Constant Enable = 0x1
+field Maximum Number of Fused Threads Per PSD = 0x3e
+field Dispatch GRF Start Register For Constant/Setup Data 2 = 0x4a
+field Dispatch GRF Start Register For Constant/Setup Data 1 = 0x31
+field Kernel Start Pointer 1 = 0x6789abcd80
+field Kernel Start Pointer 2 = 0x789abcdec0
+words 7820000a 00000000 00000000 00000000 00000000 00000000 1f000806 0000314a
+words 89abcd80 00000067 9abcdec0 00000078
+
+packet 3DSTATE_PUSH_CONSTANT_ALLOC_VS
+from 2a:89
+note both fields are in KB and must be even
+field DWord Length = 0x0
+field Constant Buffer Size = 0xa
+field Constant Buffer Offset = 0x6
+words 79120000 0006000a
+
+packet 3DSTATE_PUSH_CONSTANT_ALLOC_HS
+from 2a:85
+field DWord Length = 0x0
+field Constant Buffer Size = 0x2
+field Constant Buffer Offset = 0x10
+words 79130000 00100002
+
+packet 3DSTATE_PUSH_CONSTANT_ALLOC_DS
+from 2a:81
+field DWord Length = 0x0
+field Constant Buffer Size = 0x4
+field Constant Buffer Offset = 0x12
+words 79140000 00120004
+
+packet 3DSTATE_PUSH_CONSTANT_ALLOC_GS
+from 2a:83
+field DWord Length = 0x0
+field Constant Buffer Size = 0x2
+field Constant Buffer Offset = 0x16
+words 79150000 00160002
+
+packet 3DSTATE_PUSH_CONSTANT_ALLOC_PS
+from 2a:87
+field Dword Length = 0x0
+field Constant Buffer Size = 0x8
+field Constant Buffer Offset = 0x18
+words 79160000 00180008
+
+packet 3DSTATE_PUSH_CONSTANT_ALLOC_PS
+from 2a:87
+note all of it
+field Dword Length = 0x0
+field Constant Buffer Size = 0x20
+words 79160000 00000020
+
+packet 3DSTATE_RASTER
+from 2a:91 2d:77
+field DWord Length = 0x3
+field Viewport Z Near Clip Test Enable = 0x1
+field Antialiasing Enable = 0x1
+field Back Face Fill Mode = 0x1
+field Front Face Fill Mode = 0x2
+field Global Depth Offset Enable Point = 0x1
+field Global Depth Offset Enable Solid = 0x1
+field DX Multisample Rasterization Mode = 0x2
+field Smooth Point Enable = 0x1
+field Cull Mode = 0x1
+field Forced Sample Count = 0x2
+field Front Winding = 0x1
+field API Mode = 0x2
+field Conservative Rasterization Enable = 0x1
+field Global Depth Offset Constant = 0x40000000
+field Global Depth Offset Scale = 0x3fc00000
+field Global Depth Offset Clamp = 0x3d800000
+words 78500003 01a92acd 40000000 3fc00000 3d800000
+
+packet 3DSTATE_RASTER
+from 2a:91 2d:77
+field DWord Length = 0x3
+field Viewport Z Clip Test Enable Modify Disable = 0x1
+field Cull Mode Modify Disable = 0x1
+field Raster State Modify Disable = 0x1
+field Scissor Rectangle Enable = 0x1
+field Back Face Fill Mode = 0x2
+field Front Face Fill Mode = 0x1
+field Global Depth Offset Enable Wireframe = 0x1
+field DX Multisample Rasterization Mode = 0x1
+field DX Multisample Rasterization Enable = 0x1
+field Force Multisampling = 0x1
+field Cull Mode = 0x3
+field Forced Sample Count = 0x4
+field API Mode = 0x1
+field Viewport Z Far Clip Test Enable = 0x1
+field Global Depth Offset Constant = 0xc0800000
+field Global Depth Offset Scale = 0xbf000000
+field Global Depth Offset Clamp = 0xbe800000
+words 78502a03 04535532 c0800000 bf000000 be800000
+
+packet 3DSTATE_RASTER
+from 2a:91 2d:77
+field DWord Length = 0x3
+field Global Depth Offset Modify Disable = 0x1
+field Fill Mode Modify Disable = 0x1
+field Front Winding Modify Disable = 0x1
+field Viewport Z Near Clip Test Enable = 0x1
+field Cull Mode = 0x2
+words 78501503 00020001 00000000 00000000 00000000
+
+packet 3DSTATE_SAMPLE_MASK
+from 2a:93 2d:82
+field Dword Length = 0x0
+field Sample Mask = 0xa53c
+words 78180000 0000a53c
+
+packet 3DSTATE_SAMPLE_PATTERN
+from 2a:94
+note 1/16 pixel units; the samples go outward from the centre (8,8), as the manual asks
+field DWord Length = 0x7
+field 16x Sample0 Y Offset = 0x7
+field 16x Sample0 X Offset = 0x8
+field 16x Sample1 Y Offset = 0x6
+field 16x Sample1 X Offset = 0x8
+field 16x Sample2 Y Offset = 0x6
+field 16x Sample2 X Offset = 0xa
+field 16x Sample3 Y Offset = 0x5
+field 16x Sample3 X Offset = 0x7
+field 16x Sample4 Y Offset = 0x4
+field 16x Sample4 X Offset = 0x8
+field 16x Sample5 Y Offset = 0xb
+field 16x Sample5 X Offset = 0x5
+field 16x Sample6 Y Offset = 0x4
+field 16x Sample6 X Offset = 0xb
+field 16x Sample7 Y Offset = 0x6
+field 16x Sample7 X Offset = 0xd
+field 16x Sample8 Y Offset = 0xb
+field 16x Sample8 X Offset = 0x3
+field 16x Sample9 Y Offset = 0x2
+field 16x Sample9 X Offset = 0x9
+field 16x Sample10 Y Offset = 0xc
+field 16x Sample10 X Offset = 0xd
+field 16x Sample11 Y Offset = 0xf
+field 16x Sample11 X Offset = 0x8
+field 16x Sample12 Y Offset = 0xe
+field 16x Sample12 X Offset = 0xc
+field 16x Sample13 Y Offset = 0x5
+field 16x Sample13 X Offset = 0x1
+field 16x Sample14 X Offset = 0x8
+field 16x Sample15 X Offset = 0x6
+field 8x Sample4 Y Offset = 0xa
+field 8x Sample4 X Offset = 0x2
+field 8x Sample5 Y Offset = 0x7
+field 8x Sample5 X Offset = 0x1
+field 8x Sample6 Y Offset = 0xd
+field 8x Sample6 X Offset = 0xe
+field 8x Sample7 Y Offset = 0x2
+field 8x Sample7 X Offset = 0xe
+field 8x Sample0 Y Offset = 0xa
+field 8x Sample0 X Offset = 0x9
+field 8x Sample1 Y Offset = 0x6
+field 8x Sample1 X Offset = 0x5
+field 8x Sample2 Y Offset = 0xc
+field 8x Sample2 X Offset = 0x6
+field 8x Sample3 Y Offset = 0xc
+field 8x Sample3 X Offset = 0x4
+field 4x Sample0 Y Offset = 0x8
+field 4x Sample0 X Offset = 0xb
+field 4x Sample1 Y Offset = 0x7
+field 4x Sample1 X Offset = 0xd
+field 4x Sample2 Y Offset = 0xb
+field 4x Sample2 X Offset = 0x2
+field 4x Sample3 Y Offset = 0x7
+field 2x Sample0 Y Offset = 0x5
+field 2x Sample0 X Offset = 0x7
+field 2x Sample1 Y Offset = 0x1
+field 2x Sample1 X Offset = 0x9
+field 1x Sample0 Y Offset = 0x6
+field 1x Sample0 X Offset = 0x8
+words 791c0007 75a68687 d6b45b84 8fdc923b 608015ce e2ed172a 4c6c569a 072bd7b8
+words 00869175
+
+packet 3DSTATE_SAMPLER_STATE_POINTERS_VS
+from 2a:108 2d:83
+field DWord Length = 0x0
+field Pointer to Sampler State = 0x12345620
+words 782b0000 12345620
+
+packet 3DSTATE_SAMPLER_STATE_POINTERS_HS
+from 2a:106 2d:83
+field DWord Length = 0x0
+field Pointer to Sampler State = 0x23456740
+words 782c0000 23456740
+
+packet 3DSTATE_SAMPLER_STATE_POINTERS_DS
+from 2a:104 2d:83
+field DWord Length = 0x0
+field Pointer to Sampler State = 0x34567860
+words 782d0000 34567860
+
+packet 3DSTATE_SAMPLER_STATE_POINTERS_GS
+from 2a:105 2d:83
+field DWord Length = 0x0
+field Pointer to Sampler State = 0x45678980
+words 782e0000 45678980
+
+packet 3DSTATE_SAMPLER_STATE_POINTERS_PS
+from 2a:107 2d:83
+field DWord Length = 0x0
+field Pointer to Sampler State = 0x56789aa0
+words 782f0000 56789aa0
+
+packet 3DSTATE_SAMPLER_STATE_POINTERS_PS
+from 2a:107 2d:83
+field DWord Length = 0x0
+field POSH-Enabled Render State Optimization Enable = 0x1
+field Pointer to Sampler State = 0x6789abc0
+words 782f8000 6789abc0
+
+packet 3DSTATE_SBE
+from 2a:109 2d:84
+field DWord Length = 0x4
+field Primitive ID Override Attribute Select = 0x7
+field Vertex URB Entry Read Offset = 0x12
+field Vertex URB Entry Read Length = 0xd
+field Primitive ID Override Component Y = 0x1
+field Primitive ID Override Component W = 0x1
+field Attribute Swizzle Enable = 0x1
+field Number of SF Output Attributes = 0x1a
+field Force Vertex URB Entry Read Length = 0x1
+field Point Sprite Texture Coordinate Enable = 0xa5c3
+field Constant Interpolation Enable = 0x1230018
+field Attribute 0 Active Component Format = 0x3
+field Attribute 1 Active Component Format = 0x1
+field Attribute 2 Active Component Format = 0x2
+field Attribute 4 Active Component Format = 0x3
+field Attribute 5 Active Component Format = 0x2
+field Attribute 6 Active Component Format = 0x1
+field Attribute 7 Active Component Format = 0x3
+field Attribute 9 Active Component Format = 0x2
+field Attribute 10 Active Component Format = 0x3
+field Attribute 11 Active Component Format = 0x1
+field Attribute 13 Active Component Format = 0x1
+field Attribute 14 Active Component Format = 0x2
+field Attribute 15 Active Component Format = 0x3
+field Attribute 16 Active Component Format = 0x2
+field Attribute 18 Active Component Format = 0x1
+field Attribute 19 Active Component Format = 0x3
+field Attribute 20 Active Component Format = 0x1
+field Attribute 22 Active Component Format = 0x3
+field Attribute 23 Active Component Format = 0x2
+field Attribute 24 Active Component Format = 0x2
+field Attribute 25 Active Component Format = 0x3
+field Attribute 27 Active Component Format = 0x1
+field Attribute 28 Active Component Format = 0x3
+field Attribute 30 Active Component Format = 0x2
+field Attribute 31 Active Component Format = 0x1
+words 781f0004 26aa6a47 0000a5c3 01230018 e478db27 634eb1d2
+
+packet 3DSTATE_SBE
+from 2a:109 2d:84
+field DWord Length = 0x4
+field Primitive ID Override Attribute Select = 0x2
+field Vertex URB Entry Read Offset = 0x1
+field Vertex URB Entry Read Length = 0x2
+field Primitive ID Override Component X = 0x1
+field Primitive ID Override Component Z = 0x1
+field Point Sprite Texture Coordinate Origin = 0x1
+field Number of SF Output Attributes = 0x3
+field Force Vertex URB Entry Read Offset = 0x1
+field Constant Interpolation Enable = 0x4
+field Attribute 0 Active Component Format = 0x3
+field Attribute 1 Active Component Format = 0x2
+field Attribute 2 Active Component Format = 0x1
+words 781f0004 10d51022 00000000 00000004 0000001b 00000000
+
+packet 3DSTATE_SBE_SWIZ
+from 2a:110 2d:91 2d:873
+note sixteen attribute halfwords, attribute 0 in the low half of word 1; their fields repeat in the order of the attributes
+field DWord Length = 0x9
+field Source Attribute = 0x2
+field Swizzle Select = 0x1
+field Constant Source = 0x2
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x7
+field Swizzle Select = 0x2
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x1
+field Source Attribute = 0xc
+field Swizzle Select = 0x3
+field Constant Source = 0x2
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x1
+field Component Override Z = 0x1
+field Component Override W = 0x1
+field Source Attribute = 0x11
+field Swizzle Select = 0x0
+field Constant Source = 0x1
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x1
+field Component Override Z = 0x1
+field Component Override W = 0x0
+field Source Attribute = 0x16
+field Swizzle Select = 0x1
+field Constant Source = 0x3
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x0
+field Component Override Z = 0x1
+field Component Override W = 0x1
+field Source Attribute = 0x1b
+field Swizzle Select = 0x2
+field Constant Source = 0x1
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x1
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x3
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x1
+field Component Override Z = 0x0
+field Component Override W = 0x1
+field Source Attribute = 0x5
+field Swizzle Select = 0x0
+field Constant Source = 0x2
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x1
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0xa
+field Swizzle Select = 0x1
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x1
+field Source Attribute = 0xf
+field Swizzle Select = 0x2
+field Constant Source = 0x3
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x14
+field Swizzle Select = 0x3
+field Constant Source = 0x1
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x1
+field Component Override Z = 0x1
+field Component Override W = 0x0
+field Source Attribute = 0x19
+field Swizzle Select = 0x0
+field Constant Source = 0x3
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x1
+field Component Override Z = 0x1
+field Component Override W = 0x1
+field Source Attribute = 0x1e
+field Swizzle Select = 0x1
+field Constant Source = 0x2
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x0
+field Component Override Z = 0x1
+field Component Override W = 0x0
+field Source Attribute = 0x3
+field Swizzle Select = 0x2
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x1
+field Component Override W = 0x1
+field Source Attribute = 0x8
+field Swizzle Select = 0x3
+field Constant Source = 0x2
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x1
+field Component Override Y = 0x1
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0xd
+field Swizzle Select = 0x0
+field Constant Source = 0x1
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x1
+field Component Override Z = 0x0
+field Component Override W = 0x1
+field Attribute 00 Wrap Shortest Enables = 0x1
+field Attribute 01 Wrap Shortest Enables = 0x2
+field Attribute 02 Wrap Shortest Enables = 0x3
+field Attribute 03 Wrap Shortest Enables = 0x4
+field Attribute 04 Wrap Shortest Enables = 0x5
+field Attribute 05 Wrap Shortest Enables = 0x6
+field Attribute 06 Wrap Shortest Enables = 0x7
+field Attribute 07 Wrap Shortest Enables = 0x8
+field Attribute 08 Wrap Shortest Enables = 0x9
+field Attribute 09 Wrap Shortest Enables = 0xa
+field Attribute 10 Wrap Shortest Enables = 0xb
+field Attribute 11 Wrap Shortest Enables = 0xc
+field Attribute 12 Wrap Shortest Enables = 0xd
+field Attribute 13 Wrap Shortest Enables = 0xe
+field Attribute 14 Wrap Shortest Enables = 0xf
+words 78510009 80871442 6211f4cc 429bd656 2405b0c0 068f904a e61972d4 c083545e
+words a20d34c8 87654321 0fedcba9
+
+packet 3DSTATE_SBE_SWIZ
+from 2a:110 2d:91 2d:873
+note the swizzles are for attributes 16 to 31 (the mode bit exists in the first attribute only)
+field DWord Length = 0x9
+field Source Attribute = 0x1e
+field Swizzle Select = 0x0
+field Constant Source = 0x1
+field Swizzle Control Mode = 0x1
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x1
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x0
+field Swizzle Select = 0x0
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Source Attribute = 0x11
+field Swizzle Select = 0x2
+field Constant Source = 0x0
+field Swizzle Control Mode = 0x0
+field Component Override X = 0x0
+field Component Override Y = 0x0
+field Component Override Z = 0x0
+field Component Override W = 0x0
+field Attribute 15 Wrap Shortest Enables = 0x9
+words 78510009 00008a1e 00000000 00000000 00000000 00000000 00000000 00000000
+words 00910000 00000000 90000000
+
+packet 3DSTATE_SCISSOR_STATE_POINTERS
+from 2a:111 2d:93
+field DWord Length = 0x0
+field Scissor Rect Pointer = 0x789abc20
+words 780f0000 789abc20
+
+packet 3DSTATE_SF
+from 2a:112 2d:94
+note line width 7.5 (U11.7), point width 36.375 (U8.3)
+field DWord Length = 0x2
+field Viewport Transform Enable = 0x1
+field Legacy Global Depth Bias Enable = 0x1
+field Line Width = 0x3c0
+field Line End Cap Antialiasing Region Width = 0x2
+field Deref Block Size = 0x1
+field Point Width = 0x123
+field Vertex Sub Pixel Precision Select = 0x1
+field AA Line Distance Mode = 0x1
+field Line Strip/List Provoking Vertex Select = 0x1
+field Triangle Strip/List Provoking Vertex Select = 0x2
+field Last Pixel Enable = 0x1
+words 78130002 003c0802 20020000 c8005123
+
+packet 3DSTATE_SF
+from 2a:112 2d:94
+field DWord Length = 0x2
+field Point Width Modify Disable = 0x1
+field SF State Modify Disable = 0x1
+field Statistics Enable = 0x1
+field Line Width = 0x80
+field Line End Cap Antialiasing Region Width = 0x1
+field Deref Block Size = 0x2
+field Point Width = 0x8
+field Point Width Source = 0x1
+field Smooth Point Enable = 0x1
+field Triangle Fan Provoking Vertex Select = 0x2
+field Triangle Strip/List Provoking Vertex Select = 0x1
+words 78130502 00080400 40010000 24002808
+
+packet 3DSTATE_SF
+from 2a:112 2d:94
+field DWord Length = 0x2
+field Line Width Modify Disable = 0x1
+field Line Width = 0x2a5c1
+field Point Width = 0x7f8
+field Triangle Fan Provoking Vertex Select = 0x1
+field Line Strip/List Provoking Vertex Select = 0x1
+words 78130202 2a5c1000 00000000 0a0007f8
+
+packet 3DSTATE_SLICE_TABLE_STATE_POINTERS
+from 2a:114
+field DWord Length = 0x0
+field Slice Hash State Pointer Valid = 0x1
+field Slice Hash Table State Pointer = 0x23456780
+words 79200000 23456781
+
+packet 3DSTATE_SO_BUFFER_INDEX_0
+from 2a:115 2d:99
+note the size is in dwords less one
+field DWord Length = 0x6
+field Stream Offset Write Enable = 0x1
+field SO Buffer Object Control State = 0x4
+field SO Buffer Enable = 0x1
+field Surface Base Address = 0x123456789abc
+field Surface Size = 0x1234567
+field Stream Output Buffer Offset Address = 0x23456789abd4
+field Stream Offset = 0xffffffff
+words 78600006 81200000 56789abc 00001234 01234567 6789abd4 00002345 ffffffff
+
+packet 3DSTATE_SO_BUFFER_INDEX_0
+from 2a:115 2d:99
+field DWord Length = 0x6
+field Stream Output Buffer Offset Address Enable = 0x1
+field SO Buffer Object Control State = 0x2
+field SO Buffer Enable = 0x1
+field Surface Base Address = 0x3456789abcd8
+field Surface Size = 0xfff
+field Stream Output Buffer Offset Address = 0x456789abcdec
+field Stream Offset = 0x340
+words 78600006 80900000 789abcd8 00003456 00000fff 89abcdec 00004567 00000340
+
+packet 3DSTATE_SO_DECL_LIST
+from 2a:122 2d:981
+note one entry; a decl is 16 bits: 13:12 output buffer slot, 11 hole flag, 9:4 register index, 3:0 component mask
+field DWord Length = 0x3
+field Stream to Buffer Selects [0] = 0x1
+field Num Entries [0] = 0x1
+field Stream 0 Decl = 0x5f
+field Stream 1 Decl = 0x0
+field Stream 2 Decl = 0x0
+field Stream 3 Decl = 0x0
+words 79170003 00000001 00000001 0000005f 00000000
+
+packet 3DSTATE_SO_DECL_LIST
+from 2a:122 2d:981
+note four entries (the longest stream), one buffer a stream; decls past a stream's own count are 0
+field DWord Length = 0x9
+field Stream to Buffer Selects [0] = 0x1
+field Stream to Buffer Selects [1] = 0x2
+field Stream to Buffer Selects [2] = 0x4
+field Stream to Buffer Selects [3] = 0x8
+field Num Entries [0] = 0x2
+field Num Entries [1] = 0x4
+field Num Entries [2] = 0x1
+field Num Entries [3] = 0x3
+field Stream 0 Decl = 0x1f
+field Stream 1 Decl = 0x1027
+field Stream 2 Decl = 0x2033
+field Stream 3 Decl = 0x3041
+field Stream 0 Decl = 0x53
+field Stream 1 Decl = 0x1801
+field Stream 2 Decl = 0x0
+field Stream 3 Decl = 0x380f
+field Stream 0 Decl = 0x0
+field Stream 1 Decl = 0x106c
+field Stream 2 Decl = 0x0
+field Stream 3 Decl = 0x3078
+field Stream 0 Decl = 0x0
+field Stream 1 Decl = 0x1206
+field Stream 2 Decl = 0x0
+field Stream 3 Decl = 0x0
+words 79170009 00008421 03010402 1027001f 30412033 18010053 380f0000 106c0000
+words 30780000 12060000 00000000
+
+packet 3DSTATE_STENCIL_BUFFER
+from 2a:125 2d:101
+note 2D array of 5, corner texels, compression without a control surface; the sizes are less one
+field DWord Length = 0x6
+field Surface Pitch = 0x7ff
+field Corner Texel Mode = 0x1
+field Stencil Compression Enable = 0x1
+field Stencil Write Enable = 0x1
+field Surface Type = 0x1
+field Surface Base Address = 0x567891230000
+field Width = 0x77f
+field Height = 0x437
+field Stencil Buffer Object Control State = 0x4
+field Minimum Array Element = 0x3
+field Depth = 0x4
+field Surface QPitch = 0x110
+field Render Target View Extent = 0x4
+words 78060006 328007ff 91230000 00005678 086e0efe 00400304 00000000 00800110
+
+packet 3DSTATE_STENCIL_BUFFER
+from 2a:125 2d:101
+note TILEYF, level 2, compression and control surface
+field DWord Length = 0x6
+field Surface Pitch = 0x3ff
+field Control Surface Enable = 0x1
+field Stencil Compression Enable = 0x1
+field Null Page Coherency Enable = 0x1
+field Surface Type = 0x1
+field Surface Base Address = 0x6789abcd0000
+field Width = 0x3fe
+field Height = 0x1ff
+field Stencil Buffer Object Control State = 0x2
+field Minimum Array Element = 0x15
+field Mip Tail Start LOD = 0x9
+field Tiled Mode = 0x1
+field Surface QPitch = 0x150
+field Surf LOD = 0x2
+words 78060006 2b0003ff abcd0000 00006789 03fe07fc 00001502 64000000 00020150
+
+packet 3DSTATE_STENCIL_BUFFER
+from 2a:125 2d:101
+note no stencil buffer: a null surface
+field DWord Length = 0x6
+field Surface Type = 0x7
+words 78060006 e0000000 00000000 00000000 00000000 00000000 00000000 00000000
+
+packet 3DSTATE_STREAMOUT
+from 2a:126 2d:109
+note the vertex read lengths are less one (17 at most)
+field DWord Length = 0x3
+field SO Statistics Enable = 0x1
+field Render Stream Select = 0x2
+field SO Function Enable = 0x1
+field Stream 0 Vertex Read Length = 0x10
+field Stream 1 Vertex Read Length = 0xf
+field Stream 1 Vertex Read Offset = 0x1
+field Stream 2 Vertex Read Length = 0xe
+field Stream 3 Vertex Read Length = 0xd
+field Stream 3 Vertex Read Offset = 0x1
+field Buffer 0 Surface Pitch = 0x40
+field Buffer 1 Surface Pitch = 0x84
+field Buffer 2 Surface Pitch = 0xc8
+field Buffer 3 Surface Pitch = 0x10c
+words 781e0003 92000000 2d0e2f10 00840040 010c00c8
+
+packet 3DSTATE_STREAMOUT
+from 2a:126 2d:109
+field DWord Length = 0x3
+field Force Rendering = 0x2
+field Reorder Mode = 0x1
+field Render Stream Select = 0x1
+field API Rendering Disable = 0x1
+field SO Function Enable = 0x1
+field Stream 0 Vertex Read Length = 0x4
+field Stream 0 Vertex Read Offset = 0x1
+field Stream 1 Vertex Read Length = 0x3
+field Stream 2 Vertex Read Length = 0x2
+field Stream 2 Vertex Read Offset = 0x1
+field Stream 3 Vertex Read Length = 0x1
+field Buffer 0 Surface Pitch = 0x800
+field Buffer 1 Surface Pitch = 0x7fc
+field Buffer 2 Surface Pitch = 0x10
+field Buffer 3 Surface Pitch = 0x24
+words 781e0003 cd000000 01220324 07fc0800 00240010
+
+packet 3DSTATE_STREAMOUT
+from 2a:126 2d:109
+note off, rendering forced on
+field DWord Length = 0x3
+field Force Rendering = 0x3
+words 781e0003 01800000 00000000 00000000 00000000
+
+packet 3DSTATE_TE
+from 2a:129 2d:113
+note quads, half float factors that are scaled
+field DWord Length = 0x3
+field TE Enable = 0x1
+field Output Topology = 0x3
+field Partitioning = 0x2
+field Tessellation Scale Factor Enable = 0x1
+field Tessellation Factor Format = 0x1
+field Maximum Tessellation Factor Odd = 0x427c0000
+field Maximum Tessellation Factor Not Odd = 0x42800000
+field Tessellation Scale Factor = 0x3f000000
+words 781c0003 00182301 427c0000 42800000 3f000000
+
+packet 3DSTATE_TE
+from 2a:129 2d:113
+note triangles, float factors with the inside one apart
+field DWord Length = 0x3
+field TE Enable = 0x1
+field TE Domain = 0x1
+field Output Topology = 0x2
+field Partitioning = 0x1
+field Patch Header Layout = 0x3
+field Maximum Tessellation Factor Odd = 0x41f80000
+field Maximum Tessellation Factor Not Odd = 0x42000000
+words 781c0003 00c01211 41f80000 42000000 00000000
+
+packet 3DSTATE_TE
+from 2a:129 2d:113
+note isolines
+field DWord Length = 0x3
+field TE Enable = 0x1
+field TE Domain = 0x2
+field Output Topology = 0x1
+field Tessellation Factor Format = 0x1
+field Patch Header Layout = 0x2
+field Maximum Tessellation Factor Odd = 0x41700000
+field Maximum Tessellation Factor Not Odd = 0x41800000
+words 781c0003 00900121 41700000 41800000 00000000
+
+packet 3DSTATE_TE
+from 2a:129 2d:113
+note off
+field DWord Length = 0x3
+words 781c0003 00000000 00000000 00000000 00000000
+
+packet 3DSTATE_URB_VS
+from 2a:141 2d:128
+note the entry size is in 64 byte units less one, the start in 8 KB chunks
+field DWord Length = 0x0
+field VS Number of URB Entries = 0x5a8
+field VS URB Entry Allocation Size = 0x3
+field VS URB Starting Address = 0x12
+words 78300000 240305a8
+
+packet 3DSTATE_URB_HS
+from 2a:140 2d:127
+field DWord Length = 0x0
+field HS Number of URB Entries = 0x59
+field HS URB Entry Allocation Size = 0x14
+field HS URB Starting Address = 0x23
+words 78310000 46140059
+
+packet 3DSTATE_URB_DS
+from 2a:138 2d:125
+field DWord Length = 0x0
+field DS Number of URB Entries = 0x268
+field DS URB Entry Allocation Size = 0x2
+field DS URB Starting Address = 0x34
+words 78320000 68020268
+
+packet 3DSTATE_URB_GS
+from 2a:139 2d:126
+field DWord Length = 0x0
+field GS Number of URB Entries = 0x37
+field GS URB Entry Allocation Size = 0x101
+field GS URB Starting Address = 0x45
+words 78330000 8b010037
+
+packet 3DSTATE_VERTEX_BUFFERS
+from 2a:143 2d:1141
+note one buffer
+field DWord Length = 0x3
+field Buffer Pitch = 0x2c
+field Null Vertex Buffer = 0x0
+field Address Modify Enable = 0x1
+field Memory Object Control State = 0x4
+field L3 Bypass Disable = 0x1
+field Vertex Buffer Index = 0x5
+field Buffer Starting Address = 0x123456789abc
+field Buffer Size = 0x34567
+words 78080003 1604402c 56789abc 00001234 00034567
+
+packet 3DSTATE_VERTEX_BUFFERS
+from 2a:143 2d:1141
+note two buffers, the second one null (its size is 0)
+field DWord Length = 0x7
+field Buffer Pitch = 0x7fc
+field Null Vertex Buffer = 0x0
+field Address Modify Enable = 0x1
+field Memory Object Control State = 0x2
+field L3 Bypass Disable = 0x0
+field Vertex Buffer Index = 0x12
+field Buffer Starting Address = 0x23456789abd0
+field Buffer Size = 0x456780
+field Buffer Pitch = 0x0
+field Null Vertex Buffer = 0x1
+field Address Modify Enable = 0x0
+field Memory Object Control State = 0x4
+field L3 Bypass Disable = 0x1
+field Vertex Buffer Index = 0x20
+field Buffer Starting Address = 0x0
+field Buffer Size = 0x0
+words 78080007 480247fc 6789abd0 00002345 00456780 82042000 00000000 00000000
+words 00000000
+
+packet 3DSTATE_VERTEX_ELEMENTS
+from 2a:145 2d:1144
+note one element: R32G32B32_FLOAT at byte 16, w is 1.0
+field DWord Length = 0x1
+field Source Element Offset = 0x10
+field Edge Flag Enable = 0x0
+field Source Element Format = 0x40
+field Valid = 0x1
+field Vertex Buffer Index = 0x5
+field Component 3 Control = 0x3
+field Component 2 Control = 0x1
+field Component 1 Control = 0x1
+field Component 0 Control = 0x1
+words 78090001 16400010 11130000
+
+packet 3DSTATE_VERTEX_ELEMENTS
+from 2a:145 2d:1144
+note three elements: R32G32_FLOAT, R8G8B8A8_UNORM, and R32_UINT as the edge flag (it must be the last)
+field DWord Length = 0x5
+field Source Element Offset = 0x123
+field Edge Flag Enable = 0x0
+field Source Element Format = 0x85
+field Valid = 0x1
+field Vertex Buffer Index = 0x1
+field Component 3 Control = 0x4
+field Component 2 Control = 0x2
+field Component 1 Control = 0x1
+field Component 0 Control = 0x1
+field Source Element Offset = 0x7ff
+field Edge Flag Enable = 0x0
+field Source Element Format = 0xc7
+field Valid = 0x1
+field Vertex Buffer Index = 0x1a
+field Component 3 Control = 0x1
+field Component 2 Control = 0x1
+field Component 1 Control = 0x1
+field Component 0 Control = 0x1
+field Source Element Offset = 0x24
+field Edge Flag Enable = 0x1
+field Source Element Format = 0xd7
+field Valid = 0x1
+field Vertex Buffer Index = 0x2
+field Component 3 Control = 0x0
+field Component 2 Control = 0x0
+field Component 1 Control = 0x0
+field Component 0 Control = 0x1
+words 78090005 06850123 11240000 6ac707ff 11110000 0ad78024 10000000
+
+packet 3DSTATE_VERTEX_ELEMENTS
+from 2a:145 2d:1144
+note two elements: nothing from memory, and x alone with the other components not stored
+field DWord Length = 0x3
+field Source Element Offset = 0x0
+field Edge Flag Enable = 0x0
+field Source Element Format = 0x40
+field Valid = 0x1
+field Vertex Buffer Index = 0x0
+field Component 3 Control = 0x2
+field Component 2 Control = 0x4
+field Component 1 Control = 0x3
+field Component 0 Control = 0x2
+field Source Element Offset = 0x8
+field Edge Flag Enable = 0x0
+field Source Element Format = 0xd8
+field Valid = 0x1
+field Vertex Buffer Index = 0x3
+field Component 3 Control = 0x0
+field Component 2 Control = 0x0
+field Component 1 Control = 0x0
+field Component 0 Control = 0x1
+words 78090003 02400000 23420000 0ed80008 10000000
+
+packet 3DSTATE_VF
+from 2a:150 2d:130
+field DWord Length = 0x0
+field Component Packing Enable = 0x1
+field VertexID Offset Enable = 0x1
+field Force Sequential Access Enable = 0x1
+field Cut Index = 0x12345678
+words 780c4a00 12345678
+
+packet 3DSTATE_VF
+from 2a:150 2d:130
+field DWord Length = 0x0
+field Indexed Draw Cut Index Enable = 0x1
+field InstanceID Offset Enable = 0x1
+field Cut Index = 0xffff
+words 780c2100 0000ffff
+
+packet 3DSTATE_VF
+from 2a:150 2d:130
+field DWord Length = 0x0
+field Sequential Draw Cut Index Enable = 0x1
+field Cut Index = 0xffffffff
+words 780c0400 ffffffff
+
+packet 3DSTATE_VF_COMPONENT_PACKING
+from 2a:147 2d:131
+note 32 fields of 4 bits (x is bit 0), the first field line is element 0, taken to be the lowest bits
+field DWord Length = 0x3
+field Vertex Elements Enables = 0x7
+field Vertex Elements Enables = 0xf
+field Vertex Elements Enables = 0x3
+field Vertex Elements Enables = 0x1
+field Vertex Elements Enables = 0xc
+field Vertex Elements Enables = 0x9
+field Vertex Elements Enables = 0x6
+field Vertex Elements Enables = 0xe
+field Vertex Elements Enables = 0x2
+field Vertex Elements Enables = 0x8
+field Vertex Elements Enables = 0x5
+field Vertex Elements Enables = 0xb
+field Vertex Elements Enables = 0x4
+field Vertex Elements Enables = 0xd
+field Vertex Elements Enables = 0xa
+field Vertex Elements Enables = 0x0
+field Vertex Elements Enables = 0x1
+field Vertex Elements Enables = 0x2
+field Vertex Elements Enables = 0x4
+field Vertex Elements Enables = 0x8
+field Vertex Elements Enables = 0x3
+field Vertex Elements Enables = 0x6
+field Vertex Elements Enables = 0xc
+field Vertex Elements Enables = 0x9
+field Vertex Elements Enables = 0xf
+field Vertex Elements Enables = 0x0
+field Vertex Elements Enables = 0x7
+field Vertex Elements Enables = 0xe
+field Vertex Elements Enables = 0xd
+field Vertex Elements Enables = 0xb
+field Vertex Elements Enables = 0x5
+field Vertex Elements Enables = 0xa
+words 78550003 e69c13f7 0ad4b582 9c638421 a5bde70f
+
+packet 3DSTATE_VF_INSTANCING
+from 2a:149 2d:132
+field DWord Length = 0x1
+field Vertex Element Index = 0x3
+field Instancing Enable = 0x1
+field Instance Advancement State = 0x2
+words 78490001 00000103 00000002
+
+packet 3DSTATE_VF_INSTANCING
+from 2a:149 2d:132
+field DWord Length = 0x1
+field Vertex Element Index = 0x21
+field Instance Stride Enable = 0x1
+field Instance Advancement State = 0x1234
+words 78490001 00000221 00001234
+
+packet 3DSTATE_VF_SGVS
+from 2a:155 2d:137
+field DWord Length = 0x0
+field VertexID Element Offset = 0x21
+field VertexID Component Number = 0x1
+field VertexID Enable = 0x1
+field InstanceID Element Offset = 0x12
+field InstanceID Component Number = 0x2
+field InstanceID Enable = 0x1
+words 784a0000 c012a021
+
+packet 3DSTATE_VF_SGVS
+from 2a:155 2d:137
+field DWord Length = 0x0
+field VertexID Element Offset = 0x5
+field VertexID Component Number = 0x3
+field VertexID Enable = 0x1
+words 784a0000 0000e005
+
+packet 3DSTATE_VF_SGVS_2
+from 2a:153 2d:134
+field DWord Length = 0x1
+field XP0 Element Offset = 0x21
+field XP0 Component Number = 0x1
+field XP0 Enable = 0x1
+field XP1 Element Offset = 0x13
+field XP1 Source Select = 0x1
+field XP1 Component Number = 0x3
+field XP1 Enable = 0x1
+field XP2 Element Offset = 0xb
+field XP2 Component Number = 0x2
+field XP2 Enable = 0x1
+words 78560001 f013a021 0000c00b
+
+packet 3DSTATE_VF_SGVS_2
+from 2a:153 2d:134
+field DWord Length = 0x1
+field XP0 Element Offset = 0x6
+field XP0 Source Select = 0x1
+field XP0 Component Number = 0x2
+field XP0 Enable = 0x1
+words 78560001 0000d006 00000000
+
+packet 3DSTATE_VF_STATISTICS
+from 2a:157
+field Statistics Enable = 0x1
+words 680b0001
+
+packet 3DSTATE_VF_STATISTICS
+from 2a:157
+words 680b0000
+
+packet 3DSTATE_VF_TOPOLOGY
+from 2a:158 2d:139
+note triangle list
+field DWord Length = 0x0
+field Primitive Topology Type = 0x4
+words 784b0000 00000004
+
+packet 3DSTATE_VF_TOPOLOGY
+from 2a:158 2d:139
+note patches of 3 points
+field DWord Length = 0x0
+field Primitive Topology Type = 0x22
+words 784b0000 00000022
+
+packet 3DSTATE_VIEWPORT_STATE_POINTERS_CC
+from 2a:159 2d:140
+field DWord Length = 0x0
+field CC Viewport Pointer = 0x3456cde0
+words 78230000 3456cde0
+
+packet 3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP
+from 2a:160 2d:141
+field DWord Length = 0x0
+field SF Clip Viewport Pointer = 0x4567dec0
+words 78210000 4567dec0
+
+packet 3DSTATE_VS
+from 2a:161 2d:142
+field DWord Length = 0x7
+field Kernel Start Pointer = 0x1234567880
+field Accesses UAV = 0x1
+field Floating Point Mode = 0x1
+field Binding Table Entry Count = 0x1d
+field Sampler Count = 0x2
+field Vector Mask Enable = 0x1
+field Per-Thread Scratch Space = 0x9
+field Scratch Space Base Pointer = 0x4567800
+field Vertex URB Entry Read Offset = 0x23
+field Vertex URB Entry Read Length = 0x6
+field Dispatch GRF Start Register For URB Data = 0xb
+field Function Enable = 0x1
+field SIMD8 Dispatch Enable = 0x1
+field Statistics Enable = 0x1
+field Maximum Number of Threads = 0x221
+field User Clip Distance Cull Test Enable Bitmask = 0x3c
+field User Clip Distance Clip Test Enable Bitmask = 0x96
+field Vertex URB Entry Output Length = 0x5
+field Vertex URB Entry Output Read Offset = 0x1a
+words 78100007 34567880 00000012 50751000 04567809 00000000 00b03230 88400405
+words 0345963c
+
+packet 3DSTATE_VS
+from 2a:161 2d:142
+field DWord Length = 0x7
+field Kernel Start Pointer = 0x23456789c0
+field Software Exception Enable = 0x1
+field Illegal Opcode Exception Enable = 0x1
+field Thread Dispatch Priority = 0x1
+field Binding Table Entry Count = 0x62
+field Sampler Count = 0x4
+field Vertex URB Entry Read Offset = 0x1
+field Vertex URB Entry Read Length = 0xf
+field Dispatch GRF Start Register For URB Data = 0x1
+field Function Enable = 0x1
+field Vertex Cache Disable = 0x1
+field SIMD8 Dispatch Enable = 0x1
+field SIMD8 Single Instance Dispatch Enable = 0x1
+field Maximum Number of Threads = 0x16b
+field Vertex URB Entry Output Length = 0x10
+field Vertex URB Entry Output Read Offset = 0x1
+words 78100007 456789c0 00000023 218a2080 00000000 00000000 00107810 5ac00207
+words 00300000
+
+packet 3DSTATE_WM
+from 2a:167 2d:150
+field DWord Length = 0x0
+field Point Rasterization Rule = 0x1
+field Polygon Stipple Enable = 0x1
+field Line Antialiasing Region Width = 0x2
+field Line End Cap Antialiasing Region Width = 0x1
+field Barycentric Interpolation Mode = 0x2d
+field Position ZW Interpolation Mode = 0x2
+field Early Depth/Stencil Control = 0x1
+field Statistics Enable = 0x1
+words 78140000 80256994
+
+packet 3DSTATE_WM
+from 2a:167 2d:150
+field DWord Length = 0x0
+field Line Stipple Enable = 0x1
+field Line Antialiasing Region Width = 0x1
+field Line End Cap Antialiasing Region Width = 0x2
+field Barycentric Interpolation Mode = 0x12
+field Position ZW Interpolation Mode = 0x3
+field Early Depth/Stencil Control = 0x2
+field Legacy Diamond Line Rasterization = 0x1
+words 78140000 04469248
+
+packet 3DSTATE_WM_CHROMAKEY
+from 2a:162 2d:154
+field Dword Length = 0x0
+field ChromaKey Kill Enable = 0x1
+words 784c0000 80000000
+
+packet 3DSTATE_WM_CHROMAKEY
+from 2a:162 2d:154
+field Dword Length = 0x0
+words 784c0000 00000000
+
+packet 3DSTATE_WM_DEPTH_STENCIL
+from 2a:163 2d:155
+field Dword Length = 0x2
+field Depth Buffer Write Enable = 0x1
+field Depth Test Enable = 0x1
+field Stencil Buffer Write Enable = 0x1
+field Stencil Test Enable = 0x1
+field Double Sided Stencil Enable = 0x1
+field Depth Test Function = 0x3
+field Stencil Test Function = 0x2
+field Backface Stencil Pass Depth Pass Op = 0x7
+field Backface Stencil Pass Depth Fail Op = 0x6
+field Backface Stencil Fail Op = 0x5
+field Backface Stencil Test Function = 0x4
+field Stencil Pass Depth Pass Op = 0x3
+field Stencil Pass Depth Fail Op = 0x2
+field Stencil Fail Op = 0x1
+field Backface Stencil Write Mask = 0x4c
+field Backface Stencil Test Mask = 0x3d
+field Stencil Write Mask = 0x2e
+field Stencil Test Mask = 0x1f
+field Backface Stencil Reference Value = 0x6a
+field Stencil Reference Value = 0x5b
+words 784e0002 29cbba7f 1f2e3d4c 00005b6a
+
+packet 3DSTATE_WM_DEPTH_STENCIL
+from 2a:163 2d:155
+note only the depth state and the stencil test masks change
+field Dword Length = 0x2
+field Stencil Reference Value Modify Disable = 0x1
+field Stencil Write Mask Modify Disable = 0x1
+field Stencil State Modify Disable = 0x1
+field Depth Test Enable = 0x1
+field Stencil Test Enable = 0x1
+field Depth Test Function = 0x6
+field Backface Stencil Test Mask = 0xf0
+field Stencil Test Mask = 0xff
+words 784e0d02 000000ca ff00f000 00000000
+
+packet 3DSTATE_WM_DEPTH_STENCIL
+from 2a:163 2d:155
+note only the stencil state and the reference values change
+field Dword Length = 0x2
+field Stencil Test Mask Modify Disable = 0x1
+field Stencil Write Mask Modify Disable = 0x1
+field Depth State Modify Disable = 0x1
+field Stencil Buffer Write Enable = 0x1
+field Stencil Test Enable = 0x1
+field Stencil Test Function = 0x7
+field Stencil Pass Depth Pass Op = 0x2
+field Stencil Reference Value = 0x80
+words 784e1602 0100070c 00000000 00008000
+
+packet 3DSTATE_WM_HZ_OP
+from 2a:165 2d:158
+note clear depth and stencil of the whole surface
+field Dword Length = 0x3
+field Number of Multisamples = 0x2
+field Stencil Clear Value = 0xa5
+field Full Surface Depth and Stencil Clear = 0x1
+field Depth Buffer Clear Enable = 0x1
+field Stencil Buffer Clear Enable = 0x1
+field Clear Rectangle X Max = 0x780
+field Clear Rectangle Y Max = 0x440
+field Sample Mask = 0xf
+words 78520003 c2a54000 00000000 04400780 0000000f
+
+packet 3DSTATE_WM_HZ_OP
+from 2a:165 2d:158
+note clear depth in a rectangle, with the scissor
+field Dword Length = 0x3
+field Number of Multisamples = 0x4
+field Pixel Position Offset Enable = 0x1
+field Scissor Rectangle Enable = 0x1
+field Depth Buffer Clear Enable = 0x1
+field Clear Rectangle X Min = 0x28
+field Clear Rectangle Y Min = 0x10
+field Clear Rectangle X Max = 0x238
+field Clear Rectangle Y Max = 0x104
+field Sample Mask = 0xc3a5
+words 78520003 64008000 00100028 01040238 0000c3a5
+
+packet 3DSTATE_WM_HZ_OP
+from 2a:165 2d:158
+note resolve depth
+field Dword Length = 0x3
+field Depth Buffer Resolve Enable = 0x1
+field Clear Rectangle X Max = 0x780
+field Clear Rectangle Y Max = 0x438
+field Sample Mask = 0x1
+words 78520003 10000000 00000000 04380780 00000001
+
+packet 3DSTATE_WM_HZ_OP
+from 2a:165 2d:158
+note resolve HiZ
+field Dword Length = 0x3
+field Hierarchical Depth Buffer Resolve Enable = 0x1
+field Clear Rectangle X Max = 0x400
+field Clear Rectangle Y Max = 0x200
+field Sample Mask = 0x1
+words 78520003 08000000 00000000 02000400 00000001
+
+packet 3DSTATE_WM_HZ_OP
+from 2a:165 2d:158
+note resolve stencil
+field Dword Length = 0x3
+field Stencil Buffer Resolve Enable = 0x1
+field Clear Rectangle X Max = 0x100
+field Clear Rectangle Y Max = 0x80
+field Sample Mask = 0x1
+words 78520003 01000000 00000000 00800100 00000001
+
+packet 3DSTATE_WM_HZ_OP
+from 2a:165 2d:158
+note off (after an operation)
+field Dword Length = 0x3
+words 78520003 00000000 00000000 00000000 00000000
+
+packet MEDIA_VFE_STATE
+from 2a:695
+note fused EUs (0 is fused), 448 threads (less one)
+field DWord Length = 0x7
+field Per Thread Scratch Space = 0x5
+field Stack Size = 0x3
+field Scratch Space Base Pointer = 0x56789c00
+field Scratch Space Base Pointer High = 0x1234
+field Dispatch Load Balance = 0x1
+field Number of URB Entries = 0x9
+field Maximum Number of Threads = 0x1bf
+field Maximum Number of Dual-Subslices = 0x6
+field CURBE Allocation Size = 0x123
+field URB Entry Allocation Size = 0x10
+words 70000007 56789c35 00001234 01bf0904 00000006 00100123 00000000 00000000
+words 00000000
+
+packet MEDIA_VFE_STATE
+from 2a:695
+note threads not fused, no scratch space
+field DWord Length = 0x7
+field Fused EU Dispatch = 0x1
+field Number of URB Entries = 0x2
+field Maximum Number of Threads = 0x6f
+field CURBE Allocation Size = 0x310
+field URB Entry Allocation Size = 0x24
+words 70000007 00000000 00000000 006f0240 00000000 00240310 00000000 00000000
+words 00000000
+
+packet MEDIA_CURBE_LOAD
+from 2a:675
+field DWord Length = 0x2
+field CURBE Total Data Length = 0x1240
+field CURBE Data Start Address = 0x12345680
+words 70010002 00000000 00001240 12345680
+
+packet MEDIA_INTERFACE_DESCRIPTOR_LOAD
+from 2a:677
+field DWord Length = 0x2
+field Interface Descriptor Total Length = 0x160
+field Interface Descriptor Data Start Address = 0x23456780
+words 70020002 00000000 00000160 23456780
+
+packet MEDIA_STATE_FLUSH
+from 2a:693
+field DWord Length = 0x0
+words 70040000 00000000
+
+packet MEDIA_STATE_FLUSH
+from 2a:693
+field DWord Length = 0x0
+field Interface Descriptor Offset = 0x2a
+field Flush to GO = 0x1
+words 70040000 000000aa
+
+packet GPGPU_WALKER
+from 2a:465
+note SIMD16, groups of 6 x 4 x 2 threads (counters less one)
+field DWord Length = 0xd
+field Interface Descriptor Offset = 0x15
+field Indirect Data Length = 0x1e0
+field Indirect Data Start Address = 0x123456c0
+field Thread Width Counter Maximum = 0x5
+field Thread Height Counter Maximum = 0x3
+field Thread Depth Counter Maximum = 0x1
+field SIMD Size = 0x1
+field Thread Group ID Starting X = 0x1
+field Thread Group ID X Dimension = 0x21
+field Thread Group ID Starting Y = 0x2
+field Thread Group ID Y Dimension = 0x32
+field Thread Group ID Starting/Resume Z = 0x3
+field Thread Group ID Z Dimension = 0x43
+field Right Execution Mask = 0xfff
+field Bottom Execution Mask = 0xffff
+words 7105000d 00000015 000001e0 123456c0 40010305 00000001 00000000 00000021
+words 00000002 00000000 00000032 00000003 00000043 00000fff 0000ffff
+
+packet GPGPU_WALKER
+from 2a:465
+note SIMD32, the dimensions come from registers
+field DWord Length = 0xd
+field Indirect Parameter Enable = 0x1
+field Interface Descriptor Offset = 0x3f
+field Thread Width Counter Maximum = 0x2f
+field SIMD Size = 0x2
+field Right Execution Mask = 0xffffff
+field Bottom Execution Mask = 0xffffffff
+words 7105040d 0000003f 00000000 00000000 8000002f 00000000 00000000 00000000
+words 00000000 00000000 00000000 00000000 00000000 00ffffff ffffffff
+
+packet GPGPU_WALKER
+from 2a:465
+note SIMD8, predicated
+field DWord Length = 0xd
+field Predicate Enable = 0x1
+field Interface Descriptor Offset = 0x2
+field Thread Width Counter Maximum = 0x2
+field Thread Height Counter Maximum = 0xa
+field Thread Group ID X Dimension = 0x100
+field Thread Group ID Y Dimension = 0x80
+field Thread Group ID Z Dimension = 0x1
+field Right Execution Mask = 0x7f
+field Bottom Execution Mask = 0xff
+words 7105010d 00000002 00000000 00000000 00000a02 00000000 00000000 00000100
+words 00000000 00000000 00000080 00000000 00000001 0000007f 000000ff
+
+packet XY_BLOCK_COPY_BLT
+from 2a:1360
+note 32 bits a pixel, linear to tile Y; a pitch is less one: in bytes when linear, in dwords when tiled
+field DWord Length = 0xa
+field Color Depth = 0x2
+field Destination Pitch = 0x77f
+field Destination MOCS value = 0x4
+field Destination Tiling = 0x1
+field Destination X1 Coordinate (Left) = 0x34
+field Destination Y1 Coordinate (Top) = 0x12
+field Destination X2 Coordinate (Right) = 0x478
+field Destination Y2 Coordinate (Bottom) = 0x256
+field Destination Base Address = 0x123456789000
+field Destination X offset = 0x41
+field Destination Y offset = 0x20
+field Source X1 Coordinate (Left) = 0x78
+field Source Y1 Coordinate (Top) = 0x56
+field Source Pitch = 0x1fff
+field Source MOCS = 0x2
+field Source Base Address = 0x23456789abc0
+words 5050000a 4080077f 00120034 02560478 56789000 00001234 00200041 00560078
+words 00401fff 6789abc0 00002345 00000000
+
+packet XY_BLOCK_COPY_BLT
+from 2a:1360
+note 128 bits a pixel, tile Y to linear
+field DWord Length = 0xa
+field Color Depth = 0x5
+field Destination Pitch = 0x3eff
+field Destination MOCS value = 0x2
+field Destination X2 Coordinate (Right) = 0x3f0
+field Destination Y2 Coordinate (Bottom) = 0x100
+field Destination Base Address = 0x3456789abcd0
+field Source X1 Coordinate (Left) = 0x9
+field Source Y1 Coordinate (Top) = 0x7
+field Source Pitch = 0xfff
+field Source MOCS = 0x4
+field Source Tiling = 0x1
+field Source Base Address = 0x456789abc000
+field Source X offset = 0x3210
+field Source Y offset = 0x123
+words 5068000a 00403eff 00000000 010003f0 789abcd0 00003456 00000000 00070009
+words 40800fff 89abc000 00004567 01233210
+
+packet XY_FAST_COPY_BLT
+from 2a:1371
+note 32 bits a pixel, Tile4 source, linear target; the manual does not give the unit of the pitches; the table is shuffled, bits 29:27 of word 1 taken as reserved
+field DWord Length = 0x8
+field Source Tiling Method = 0x2
+field Destination Pitch = 0x1e00
+field Color Depth = 0x3
+field Tile Y Type for Source = 0x1
+field Destination X1 Coordinate (Left) = 0x34
+field Destination Y1 Coordinate (Top) = 0x12
+field Destination X2 Coordinate (Right) = 0x478
+field Destination Y2 Coordinate (Bottom) = 0x256
+field Destination Base Address = 0x56789abcde40
+field Source X1 Coordinate (Left) = 0x7c
+field Source Y1 Coordinate (Top) = 0x59
+field Source Pitch = 0x780
+field Source Base Address = 0x6789abcdf000
+words 50a00008 83001e00 00120034 02560478 9abcde40 00005678 0059007c 00000780
+words abcdf000 00006789
+
+packet XY_FAST_COPY_BLT
+from 2a:1371
+note 16 bits a pixel, linear source, Tile4 target
+field DWord Length = 0x8
+field Destination Tiling Method = 0x2
+field Destination Pitch = 0x200
+field Color Depth = 0x1
+field Tile Y Type for Destination = 0x1
+field Destination X2 Coordinate (Right) = 0x100
+field Destination Y2 Coordinate (Bottom) = 0x80
+field Destination Base Address = 0x123456780000
+field Source Pitch = 0x840
+field Source Base Address = 0x23456789ab80
+words 50804008 41000200 00000000 00800100 56780000 00001234 00000000 00000840
+words 6789ab80 00002345
+
+packet XY_FAST_COPY_BLT
+from 2a:1371
+note 64 bits a pixel, both Tile64
+field DWord Length = 0x8
+field Destination Tiling Method = 0x3
+field Source Tiling Method = 0x3
+field Destination Pitch = 0x400
+field Color Depth = 0x4
+field Destination X1 Coordinate (Left) = 0x22
+field Destination Y1 Coordinate (Top) = 0x40
+field Destination X2 Coordinate (Right) = 0x1a8
+field Destination Y2 Coordinate (Bottom) = 0x99
+field Destination Base Address = 0x345678900000
+field Source X1 Coordinate (Left) = 0x36
+field Source Y1 Coordinate (Top) = 0x11
+field Source Pitch = 0x600
+field Source Base Address = 0x4567890a0000
+words 50b06008 04000400 00400022 009901a8 78900000 00003456 00110036 00000600
+words 890a0000 00004567
+
+packet XY_SRC_COPY_BLT
+from 2a:1426
+note 32 bits a pixel, copy (CC), linear, clipped
+field DWord Length = 0x8
+field 32bpp Byte Mask = 0x3
+field Destination Pitch in DWords = 0x1e00
+field Raster Operation = 0xcc
+field Color Depth = 0x3
+field Clipping Enabled = 0x1
+field Destination X1 Coordinate (Left) = 0x34
+field Destination Y1 Coordinate (Top) = 0x12
+field Destination X2 Coordinate (Right) = 0x478
+field Destination Y2 Coordinate (Bottom) = 0x256
+field Destination Base Address = 0x56789abcde40
+field Source X1 Coordinate (Left) = 0x78
+field Source Y1 Coordinate (Top) = 0x56
+field Source Pitch (double word aligned) and in DWords = 0x1f40
+field Source Base Address = 0x6789abcdef80
+words 54f00008 43cc1e00 00120034 02560478 9abcde40 00005678 00560078 00001f40
+words abcdef80 00006789
+
+packet XY_SRC_COPY_BLT
+from 2a:1426
+note colour channels only, source xor target (66), tiled source
+field DWord Length = 0x8
+field Src Tiling Enable = 0x1
+field 32bpp Byte Mask = 0x1
+field Destination Pitch in DWords = 0x780
+field Raster Operation = 0x66
+field Color Depth = 0x3
+field Destination X2 Coordinate (Right) = 0x43
+field Destination Y2 Coordinate (Bottom) = 0x21
+field Destination Base Address = 0x123456789a00
+field Source Pitch (double word aligned) and in DWords = 0x480
+field Source Base Address = 0x23456789a000
+words 54d08008 03660780 00000000 00210043 56789a00 00001234 00000000 00000480
+words 6789a000 00002345
+
+packet XY_SRC_COPY_BLT
+from 2a:1426
+note 565, tiled target
+field DWord Length = 0x8
+field Dest Tiling Enable = 0x1
+field Destination Pitch in DWords = 0x280
+field Raster Operation = 0xcc
+field Color Depth = 0x1
+field Destination X1 Coordinate (Left) = 0x6
+field Destination Y1 Coordinate (Top) = 0x5
+field Destination X2 Coordinate (Right) = 0xa9
+field Destination Y2 Coordinate (Bottom) = 0x87
+field Destination Base Address = 0x3456789ab000
+field Source X1 Coordinate (Left) = 0x8
+field Source Y1 Coordinate (Top) = 0x7
+field Source Pitch (double word aligned) and in DWords = 0x340
+field Source Base Address = 0x456789abcdc0
+words 54c00808 01cc0280 00050006 008700a9 789ab000 00003456 00070008 00000340
+words 89abcdc0 00004567
+
+packet XY_SRC_COPY_BLT
+from 2a:1426
+note alpha only
+field DWord Length = 0x8
+field 32bpp Byte Mask = 0x2
+field Destination Pitch in DWords = 0x100
+field Raster Operation = 0xcc
+field Color Depth = 0x3
+field Destination X2 Coordinate (Right) = 0x40
+field Destination Y2 Coordinate (Bottom) = 0x1
+field Destination Base Address = 0x40
+field Source Pitch (double word aligned) and in DWords = 0x200
+field Source Base Address = 0x1000
+words 54e00008 03cc0100 00000000 00010040 00000040 00000000 00000000 00000200
+words 00001000 00000000
+
+packet XY_COLOR_BLT
+from 2a:1365
+note 32 bits a pixel, the solid colour (F0), linear, clipped
+field DWord Length = 0x5
+field 32bpp Byte Mask = 0x3
+field Destination Pitch in DWords = 0x1e00
+field Raster Operation = 0xf0
+field Color Depth = 0x3
+field Clipping Enabled = 0x1
+field Destination X1 Coordinate (Left) = 0x34
+field Destination Y1 Coordinate (Top) = 0x12
+field Destination X2 Coordinate (Right) = 0x478
+field Destination Y2 Coordinate (Bottom) = 0x256
+field Destination Base Address = 0x56789abcde40
+field Solid Pattern Color = 0xff336699
+words 54300005 43f01e00 00120034 02560478 9abcde40 00005678 ff336699
+
+packet XY_COLOR_BLT
+from 2a:1365
+note 1555, tiled
+field DWord Length = 0x5
+field Tiling Enable = 0x1
+field Destination Pitch in DWords = 0x280
+field Raster Operation = 0xf0
+field Color Depth = 0x2
+field Destination X2 Coordinate (Right) = 0xa9
+field Destination Y2 Coordinate (Bottom) = 0x87
+field Destination Base Address = 0x3456789ab000
+field Solid Pattern Color = 0x7c1f
+words 54000805 02f00280 00000000 008700a9 789ab000 00003456 00007c1f
+
+packet XY_COLOR_BLT
+from 2a:1365
+note 32 bits a pixel, colour channels only
+field DWord Length = 0x5
+field 32bpp Byte Mask = 0x1
+field Destination Pitch in DWords = 0x100
+field Raster Operation = 0xf0
+field Color Depth = 0x3
+field Destination X2 Coordinate (Right) = 0x20
+field Destination Y2 Coordinate (Bottom) = 0x2
+field Destination Base Address = 0x80
+field Solid Pattern Color = 0xabcdef
+words 54100005 03f00100 00000000 00020020 00000080 00000000 00abcdef
+
+packet XY_FAST_COLOR_BLT
+from 2a:1367
+note 32 bits a pixel, tile Y
+field DWord Length = 0x9
+field Color Depth = 0x2
+field Destination Pitch = 0x77f
+field Destination MOCS value = 0x4
+field Destination Tiling = 0x1
+field Destination X1 Coordinate (Left) = 0x34
+field Destination Y1 Coordinate (Top) = 0x12
+field Destination X2 Coordinate (Right) = 0x478
+field Destination Y2 Coordinate (Bottom) = 0x256
+field Destination Base Address = 0x123456789000
+field Destination X offset = 0x41
+field Destination Y offset = 0x20
+field Fill Color = 0xff336699
+words 51100009 4080077f 00120034 02560478 56789000 00001234 00200041 ff336699
+words 00000000 00000000 00000000
+
+packet XY_FAST_COLOR_BLT
+from 2a:1367
+note 128 bits a pixel, linear; the fill colour is one field of four words, the first word is its lowest part
+field DWord Length = 0x9
+field Color Depth = 0x5
+field Destination Pitch = 0x3eff
+field Destination MOCS value = 0x2
+field Destination X2 Coordinate (Right) = 0x3f0
+field Destination Y2 Coordinate (Bottom) = 0x100
+field Destination Base Address = 0x3456789abcd0
+field Fill Color = 0x3f8000003f0000003e8000003e000000
+words 51280009 00403eff 00000000 010003f0 789abcd0 00003456 00000000 3e000000
+words 3e800000 3f000000 3f800000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note QPitch: the manual says field + 1 in units of 4 rows, and also that the field is a multiple of the alignment; the values here hold for both
+note texture: 2D array of 6, 1024x300, R8G8B8A8_UNORM_SRGB, tile Y, 5 mips from level 2, colour compression, red and blue swapped
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x3
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xc8
+field Surface Array = 0x1
+field Surface Type = 0x1
+field Surface QPitch = 0x84
+field Base Mip Level = 0x3
+field Memory Object Control State = 0x4
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x3ff
+field Height = 0x12b
+field Surface Pitch = 0x13ff
+field Depth = 0x5
+field Render Target View Extent = 0x5
+field Minimum Array Element = 0x3
+field MIP Count / LOD = 0x4
+field Surface Min LOD = 0x2
+field Auxiliary Surface Mode = 0x5
+field Resource Min LOD = 0x180
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x4
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x6
+field Surface Base Address = 0x123456780000
+field Clear Value Address Enable = 0x1
+field Auxiliary Surface Base Address = 0x23456789a000
+field Clear Address Low = 0x6789ab40
+field Clear Address High = 0x3456
+words 3321f000 84180084 012b03ff 00a013ff 000c0280 00000024 00000005 0d670180
+words 56780000 00001234 6789a400 00002345 6789ab40 00003456 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note render target: 1920x1080, B8G8R8A8_UNORM, tile Y, 4 samples with an MCS
+field Render Cache Read Write Mode = 0x1
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x3
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xc0
+field Surface Type = 0x1
+field Surface QPitch = 0x110
+field Memory Object Control State = 0x2
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x77f
+field Height = 0x437
+field Surface Pitch = 0x1dff
+field Multisample Position Palette Index = 0x5
+field Number of Multisamples = 0x2
+field Decompress In L3 = 0x1
+field Auxiliary Surface Mode = 0x4
+field Auxiliary Surface Pitch = 0xe
+field Auxiliary Surface QPitch = 0x10f
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x6
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x3456789a0000
+field Clear Value Address Enable = 0x1
+field Auxiliary Surface Base Address = 0x456789abc000
+field Clear Address Low = 0x789abcc0
+field Clear Address High = 0x4567
+words 2301f100 82000110 0437077f 00001dff 80000015 00000000 010f0074 09770000
+words 789a0000 00003456 89abc400 00004567 789abcc0 00004567 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note render target level 3 of a linear 3D surface, slices 2 to 6
+field Surface Horizontal Alignment = 0x2
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0x84
+field Surface Type = 0x2
+field Surface QPitch = 0x60
+field Memory Object Control State = 0x4
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x1ff
+field Height = 0xff
+field Surface Pitch = 0x1fff
+field Depth = 0x7f
+field Render Target View Extent = 0x4
+field Minimum Array Element = 0x2
+field MIP Count / LOD = 0x3
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x6
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x56789abcd000
+words 42118000 84000060 00ff01ff 0fe01fff 00080200 00000003 00000000 09770000
+words 9abcd000 00005678 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note render target turned by 90 degrees, tile X
+field Tile Mode = 0x2
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xc7
+field Surface Type = 0x1
+field Memory Object Control State = 0x2
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x27f
+field Height = 0x1df
+field Surface Pitch = 0xfff
+field Render Target And Sample Unorm Rotation = 0x1
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x6
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x6789abcde000
+words 231d6000 82000000 01df027f 00000fff 20000000 00000000 00000000 09770000
+words abcde000 00006789 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note one field of an interlaced surface that starts inside a tile; the offsets are in units of 4 pixels and 4 rows
+field Media Boundary Pixel Mode = 0x2
+field Vertical Line Stride = 0x1
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xd8
+field Surface Type = 0x1
+field Double Fetch Disable = 0x1
+field Memory Object Control State = 0x4
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x15f
+field Height = 0xee
+field Surface Pitch = 0x7ff
+field Y Offset = 0x6
+field X Offset = 0x2b
+field Shader Channel Select Alpha = 0x1
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x123456aba000
+words 23617880 84020000 00ee015f 000007ff 00000000 56c00000 00000000 08010000
+words 56aba000 00001234 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note the other field (the offset bit too)
+field Media Boundary Pixel Mode = 0x3
+field Vertical Line Stride Offset = 0x1
+field Vertical Line Stride = 0x1
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xd8
+field Surface Type = 0x1
+field Memory Object Control State = 0x4
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x15f
+field Height = 0xee
+field Surface Pitch = 0x7ff
+field Shader Channel Select Alpha = 0x1
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x123456aba000
+words 23617cc0 84000000 00ee015f 000007ff 00000000 00000000 00000000 08010000
+words 56aba000 00001234 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note cube array of 2, BC7_UNORM, TILEYS, mip tail from level 9
+field Cube Face Enable - Positive Z = 0x1
+field Cube Face Enable - Negative Z = 0x1
+field Cube Face Enable - Positive Y = 0x1
+field Cube Face Enable - Negative Y = 0x1
+field Cube Face Enable - Positive X = 0x1
+field Cube Face Enable - Negative X = 0x1
+field Sampler L2 Out of Order Mode Disable = 0x1
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0x1a2
+field Surface Array = 0x1
+field Surface Type = 0x3
+field Surface QPitch = 0xd0
+field Sample Tap Discard Disable = 0x1
+field Memory Object Control State = 0x2
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x3ff
+field Height = 0x3ff
+field Surface Pitch = 0xfff
+field Depth = 0x1
+field Minimum Array Element = 0x6
+field MIP Count / LOD = 0x8
+field Mip Tail Start LOD = 0x9
+field Tiled Resource Mode = 0x2
+field EWA Disable For Cube = 0x1
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x6
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x234567890000
+words 7689723f 820080d0 03ff03ff 00200fff 00180000 00180908 00000000 09770000
+words 67890000 00002345 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note depth buffer read as a texture, TILEYF, corner texels
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x2
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xd8
+field Surface Type = 0x1
+field Corner Texel Mode = 0x1
+field Memory Object Control State = 0x4
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x2fe
+field Height = 0x1fe
+field Depth/Stencil Resource = 0x1
+field Surface Pitch = 0xbff
+field Mip Tail Start LOD = 0xf
+field Tiled Resource Mode = 0x1
+field Shader Channel Select Alpha = 0x1
+field Shader Channel Select Blue = 0x4
+field Shader Channel Select Green = 0x4
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x3456789ab000
+words 2361b000 84040000 81fe02fe 00000bff 00000000 00040f00 00000000 09210000
+words 789ab000 00003456 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note stencil of 4 samples, stored the depth and stencil way
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x3
+field Surface Vertical Alignment = 0x2
+field Surface Format = 0x143
+field Surface Type = 0x1
+field Memory Object Control State = 0x2
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x77f
+field Height = 0x437
+field Depth/Stencil Resource = 0x1
+field Surface Pitch = 0xeff
+field Number of Multisamples = 0x2
+field Multisampled Surface Storage Format = 0x1
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x456789ab0000
+words 250ef000 82000000 8437077f 00000eff 00000050 00000000 00000000 08000000
+words 89ab0000 00004567 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note raw buffer of 0x0a345678 bytes: the count less one is split in width (6:0), height (20:7) and depth (31:21)
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0x1ff
+field Surface Type = 0x4
+field Memory Object Control State = 0x4
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x77
+field Height = 0x28ac
+field Depth = 0x51
+field Coherency Type = 0x1
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x6
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x56789abcdef0
+words 87fd4000 84000000 28ac0077 0a200000 00000000 00004000 00000000 09770000
+words 9abcdef0 00005678 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note typed buffer: 0x12345 elements of R16G16_UINT, 4 bytes apart (the pitch is less one)
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xcf
+field Surface Type = 0x4
+field Memory Object Control State = 0x2
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x44
+field Height = 0x246
+field Surface Pitch = 0x3
+field Shader Channel Select Alpha = 0x1
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x6789abcdef04
+words 833d4000 82000000 02460044 00000003 00000000 00000000 00000000 09410000
+words abcdef04 00006789 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note null surface; its sizes must match those of the other render targets
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0xc7
+field Surface Type = 0x7
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x77f
+field Height = 0x437
+words e31d7000 80000000 0437077f 00000000 00000000 00000000 00000000 00000000
+words 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note PLANAR_420_8, separate U and V planes of half the pitch: their Y offsets are in half rows; for planar formats the manual wants the height field itself to be a multiple of 4
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0x1a5
+field Surface Type = 0x1
+field Sample Tap Discard Disable = 0x1
+field Memory Object Control State = 0x4
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x27e
+field Height = 0x1dc
+field Surface Pitch = 0x3ff
+field Y Offset for U or UV Plane = 0x3c0
+field X Offset for U or UV Plane = 0x14
+field Half Pitch for Chroma = 0x1
+field Separate UV Plane Enable = 0x1
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x6
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Surface Base Address = 0x123456782000
+field Y Offset for V Plane = 0x4b0
+field X Offset for V Plane = 0x28
+words 26957000 84008000 01dc027e 000003ff 00000000 00000000 c01403c0 09770000
+words 56782000 00001234 00000000 002804b0 00000000 00000000 00000000 00000000
+
+state RENDER_SURFACE_STATE
+from 2d:784
+note PLANAR_420_8 with one plane for U and V, memory compression
+field Tile Mode = 0x3
+field Surface Horizontal Alignment = 0x1
+field Surface Vertical Alignment = 0x1
+field Surface Format = 0x1a5
+field Surface Type = 0x1
+field Sample Tap Discard Disable = 0x1
+field Memory Object Control State = 0x2
+field Enable Unorm Path in Color Pipe = 0x1
+field Width = 0x27e
+field Height = 0x1dc
+field Surface Pitch = 0x3ff
+field Y Offset for U or UV Plane = 0x1e0
+field YUV Interpolation Enable = 0x1
+field Shader Channel Select Alpha = 0x7
+field Shader Channel Select Blue = 0x6
+field Shader Channel Select Green = 0x5
+field Shader Channel Select Red = 0x4
+field Memory Compression Enable = 0x1
+field Surface Base Address = 0x234567893000
+words 26957000 82008000 01dc027e 000003ff 00000000 00000000 000081e0 49770000
+words 67893000 00002345 00000000 00000000 00000000 00000000 00000000 00000000
+
+state SAMPLER_STATE
+from 2d:850
+note anisotropic with mips; bias -1.5 (S4.8), LOD 1.5 to 12.0 (U4.8), addresses mirror, clamp, wrap
+field LOD algorithm = 0x1
+field Texture LOD Bias = 0x1e80
+field Min Mode Filter = 0x2
+field Mag Mode Filter = 0x2
+field Mip Mode Filter = 0x3
+field LOD PreClamp Mode = 0x2
+field CPS LOD Compensation Enable = 0x1
+field Shadow Function = 0x5
+field Max LOD = 0xc00
+field Min LOD = 0x180
+field SRGB DECODE = 0x1
+field Indirect State Pointer = 0x345640
+field Extended Indirect State Pointer = 0x12
+field TCY Address Control Mode = 0x2
+field TCX Address Control Mode = 0x1
+field MIP Linear Filter Quality = 0x1
+field R Address Min Filter Rounding Enable = 0x1
+field R Address Mag Filter Rounding Enable = 0x1
+field U Address Min Filter Rounding Enable = 0x1
+field U Address Mag Filter Rounding Enable = 0x1
+field Maximum Anisotropy = 0x5
+field low quality filter = 0x1
+words 5034bd01 180c000a 12345642 042e6850
+
+state SAMPLER_STATE
+from 2d:850
+note linear up, nearest down, 8 bit border colour, chroma key (needs no mips); addresses border, once mirrored, half border
+field Texture LOD Bias = 0x140
+field Mag Mode Filter = 0x1
+field Low Quality Cube Corner Mode Enable = 0x1
+field Texture Border Color Mode = 0x1
+field Shadow Function = 0x2
+field ChromaKey Mode = 0x1
+field ChromaKey Index = 0x2
+field ChromaKey Enable = 0x1
+field Max LOD = 0x340
+field LOD Clamp Magnification Mode = 0x1
+field Return Filter Weight for Null Texels = 0x1
+field Indirect State Pointer = 0x456780
+field Extended Indirect State Pointer = 0x23
+field TCZ Address Control Mode = 0x6
+field TCY Address Control Mode = 0x5
+field TCX Address Control Mode = 0x4
+field MIP Linear Filter Quality = 0x2
+field V Address Mag Filter Rounding Enable = 0x1
+field U Address Mag Filter Rounding Enable = 0x1
+words 24020280 000340d4 23456785 0005112e
+
+state SAMPLER_STATE
+from 2d:850
+note nearest up, linear down, maximum of the footprint; the cube control overrides the addresses
+field Min Mode Filter = 0x1
+field Mip Mode Filter = 0x1
+field Cube Surface Control Mode = 0x1
+field Max LOD = 0xe00
+field Min LOD = 0x80
+field Return Filter Weight for Border Texels = 0x1
+field Indirect State Pointer = 0x6789c0
+field TCZ Address Control Mode = 0x2
+field TCY Address Control Mode = 0x7
+field TCX Address Control Mode = 0x7
+field Reduction Type Enable = 0x1
+field R Address Min Filter Rounding Enable = 0x1
+field V Address Min Filter Rounding Enable = 0x1
+field Reduction Type = 0x3
+field Allow low quality LOD calculation = 0x1
+words 00104000 080e0001 006789c8 01c0a3fa
+
+state SAMPLER_STATE
+from 2d:850
+note coordinates in texels: clamping addresses, no mips, all LODs 0
+field Min Mode Filter = 0x1
+field Mag Mode Filter = 0x1
+field TCZ Address Control Mode = 0x6
+field TCY Address Control Mode = 0x4
+field TCX Address Control Mode = 0x2
+field Non-normalized Coordinate Enable = 0x1
+field low quality filter = 0x1
+words 00024000 00000000 00000000 040004a6
+
+state SAMPLER_STATE
+from 2d:850
+note off: returns zeros
+field Sampler Disable = 0x1
+words 80000000 00000000 00000000 00000000
+
+state SAMPLER_INDIRECT_STATE_BORDER_COLOR
+from 2d:836
+note border colour mode OGL, signed integers
+field Border Color Red As S31 = 0x12345678
+field Border Color Green As S31 = 0xfffffffe
+field Border Color Blue As S31 = 0x23456789
+field Border Color Alpha As S31 = 0x1
+words 12345678 fffffffe 23456789 00000001
+
+state SAMPLER_INDIRECT_STATE_BORDER_COLOR
+from 2d:836
+note border colour mode OGL, floats 0.25, 0.5, 0.75, 1.0; the manual's text has lost the names for floats, so those for S31 stand here
+field Border Color Red As S31 = 0x3e800000
+field Border Color Green As S31 = 0x3f000000
+field Border Color Blue As S31 = 0x3f400000
+field Border Color Alpha As S31 = 0x3f800000
+words 3e800000 3f000000 3f400000 3f800000
+
+state SAMPLER_INDIRECT_STATE_BORDER_COLOR
+from 2d:836
+note border colour mode 8BIT; the other three words are not described
+field Border Color Red As U8 = 0x12
+field Border Color Green As U8 = 0x34
+field Border Color Blue As U8 = 0x56
+field Border Color Alpha As U8 = 0x78
+words 78563412 00000000 00000000 00000000
+
+state BLEND_STATE
+from 2d:203 2d:199
+note the header and the first two of its eight entries (the whole structure is 17 words)
+field Y Dither Offset = 0x1
+field X Dither Offset = 0x2
+field Alpha Test Function = 0x4
+field Alpha Test Enable = 0x1
+field Alpha To One Enable = 0x1
+field Alpha To Coverage Enable = 0x1
+field Write Disable Blue = 0x0
+field Write Disable Green = 0x1
+field Write Disable Red = 0x0
+field Write Disable Alpha = 0x1
+field Alpha Blend Function = 0x2
+field Destination Alpha Blend Factor = 0x11
+field Source Alpha Blend Factor = 0x1
+field Color Blend Function = 0x1
+field Destination Blend Factor = 0x13
+field Source Blend Factor = 0x3
+field Color Buffer Blend Enable = 0x1
+field Post-Blend Color Clamp Enable = 0x1
+field Pre-Blend Color Clamp Enable = 0x1
+field Color Clamp Range = 0x2
+field Pre-Blend Source Only Clamp Enable = 0x0
+field Logic Op Function = 0x0
+field Logic Op Enable = 0x0
+field Write Disable Blue = 0x1
+field Write Disable Green = 0x0
+field Write Disable Red = 0x1
+field Write Disable Alpha = 0x0
+field Alpha Blend Function = 0x4
+field Destination Alpha Blend Factor = 0x1a
+field Source Alpha Blend Factor = 0x8
+field Color Blend Function = 0x3
+field Destination Blend Factor = 0x18
+field Source Blend Factor = 0x5
+field Color Buffer Blend Enable = 0x1
+field Post-Blend Color Clamp Enable = 0x1
+field Pre-Blend Color Clamp Enable = 0x1
+field Color Clamp Range = 0x1
+field Pre-Blend Source Only Clamp Enable = 0x0
+field Logic Op Function = 0x0
+field Logic Op Enable = 0x0
+words ac480000 8e64314a 0000000b 970d1a85 00000007
+
+state BLEND_STATE
+from 2d:203 2d:199
+note the header and two entries: a logic operation, and a clamp of the sources only
+field Y Dither Offset = 0x2
+field X Dither Offset = 0x1
+field Color Dither Enable = 0x1
+field Alpha Test Function = 0x3
+field Alpha To Coverage Dither Enable = 0x1
+field Independent Alpha Blend Enable = 0x1
+field Write Disable Blue = 0x0
+field Write Disable Green = 0x0
+field Write Disable Red = 0x1
+field Write Disable Alpha = 0x1
+field Alpha Blend Function = 0x0
+field Destination Alpha Blend Factor = 0x0
+field Source Alpha Blend Factor = 0x0
+field Color Blend Function = 0x0
+field Destination Blend Factor = 0x0
+field Source Blend Factor = 0x0
+field Color Buffer Blend Enable = 0x0
+field Post-Blend Color Clamp Enable = 0x0
+field Pre-Blend Color Clamp Enable = 0x0
+field Color Clamp Range = 0x0
+field Pre-Blend Source Only Clamp Enable = 0x0
+field Logic Op Function = 0x6
+field Logic Op Enable = 0x1
+field Write Disable Blue = 0x1
+field Write Disable Green = 0x1
+field Write Disable Red = 0x0
+field Write Disable Alpha = 0x0
+field Alpha Blend Function = 0x1
+field Destination Alpha Blend Factor = 0x14
+field Source Alpha Blend Factor = 0x4
+field Color Blend Function = 0x2
+field Destination Blend Factor = 0xa
+field Source Blend Factor = 0x14
+field Color Buffer Blend Enable = 0x1
+field Post-Blend Color Clamp Enable = 0x0
+field Pre-Blend Color Clamp Enable = 0x0
+field Color Clamp Range = 0x0
+field Pre-Blend Source Only Clamp Enable = 0x1
+field Logic Op Function = 0x0
+field Logic Op Enable = 0x0
+words 53b00000 0000000c b0000000 d1489423 00000010
+
+state COLOR_CALC_STATE
+from 2d:242
+field Alpha Test Format = 0x1
+field Alpha Reference Value As FLOAT32 = 0x3f000000
+field Blend Constant Color Red = 0x3e000000
+field Blend Constant Color Green = 0x3e800000
+field Blend Constant Color Blue = 0x3f400000
+field Blend Constant Color Alpha = 0x3f800000
+words 00000001 3f000000 3e000000 3e800000 3f400000 3f800000
+
+state COLOR_CALC_STATE
+from 2d:242
+note alpha reference as an 8 bit number
+field Round Disable Function Disable = 0x1
+field Alpha Reference Value As UNORM8 = 0x9a
+field Blend Constant Color Red = 0x3f800000
+field Blend Constant Color Green = 0x3f000000
+field Blend Constant Color Blue = 0xc0000000
+field Blend Constant Color Alpha = 0x3d800000
+words 00008000 0000009a 3f800000 3f000000 c0000000 3d800000
+
+state CC_VIEWPORT
+from 2d:236
+field Minimum Depth = 0x3e000000
+field Maximum Depth = 0x3f600000
+words 3e000000 3f600000
+
+state SF_CLIP_VIEWPORT
+from 2d:871
+note 1920x1080, depth 0 to 1; guard band of -8 to 8 and -15 to 15
+field Viewport Matrix Element m00 = 0x44700000
+field Viewport Matrix Element m11 = 0xc4070000
+field Viewport Matrix Element m22 = 0x3f800000
+field Viewport Matrix Element m30 = 0x44704000
+field Viewport Matrix Element m31 = 0x44074000
+field Viewport Matrix Element m32 = 0x3e800000
+field X Min Clip Guardband = 0xc1000000
+field X Max Clip Guardband = 0x41000000
+field Y Min Clip Guardband = 0xc1700000
+field Y Max Clip Guardband = 0x41700000
+field X Min ViewPort = 0x3f800000
+field X Max ViewPort = 0x44f00000
+field Y Min ViewPort = 0x40000000
+field Y Max ViewPort = 0x44870000
+words 44700000 c4070000 3f800000 44704000 44074000 3e800000 00000000 00000000
+words c1000000 41000000 c1700000 41700000 3f800000 44f00000 40000000 44870000
+
+state SCISSOR_RECT
+from 2d:869
+field Scissor Rectangle X Min = 0x34
+field Scissor Rectangle Y Min = 0x12
+field Scissor Rectangle X Max = 0x77f
+field Scissor Rectangle Y Max = 0x437
+words 00120034 0437077f
+
+state INTERFACE_DESCRIPTOR_DATA
+from 2d:647
+note 48 threads a group, a barrier
+field Kernel Start Pointer = 0x56789ac0
+field Kernel Start Pointer High = 0x1234
+field Mask Stack Exception Enable = 0x1
+field Floating Point Mode = 0x1
+field Single Program Flow = 0x1
+field Thread Preemption disable = 0x1
+field Sampler Count = 0x3
+field Sampler State Pointer = 0x23456780
+field Binding Table Entry Count = 0x15
+field Binding Table Pointer = 0x4560
+field Constant URB Entry Read Offset = 0x123
+field Constant/Indirect URB Entry Read Length = 0x1a
+field Number of Threads in GPGPU Thread Group = 0x30
+field Shared Local Memory Size = 0x5
+field Barrier Enable = 0x1
+field Rounding Mode = 0x2
+field Cross-Thread Constant Data Read Length = 0x17
+words 56789ac0 00001234 00150800 2345678c 00004575 001a0123 00a50030 00000017
+
+state INTERFACE_DESCRIPTOR_DATA
+from 2d:647
+field Kernel Start Pointer = 0x1240
+field Software Exception Enable = 0x1
+field Illegal Opcode Exception Enable = 0x1
+field Thread Priority = 0x1
+field Denorm Mode = 0x1
+field Sampler Count = 0x1
+field Sampler State Pointer = 0x120
+field Binding Table Entry Count = 0x2
+field Binding Table Pointer = 0x80
+field Constant/Indirect URB Entry Read Length = 0x1
+field Number of Threads in GPGPU Thread Group = 0x70
+field Over Dispatch Control = 0x1
+field Shared Local Memory Size = 0x2
+field Rounding Mode = 0x1
+field Cross-Thread Constant Data Read Length = 0x1
+words 00001240 00000000 000a2080 00000124 00000082 00010000 00422070 00000001
+
+state SW Generated BINDING_TABLE_STATE
+from 2d:998
+note one entry
+field Surface State Pointer = 0x12345640
+words 12345640
+
+state SO_DECL_ENTRY
+from 2d:981 2d:979
+note the entry of 3DSTATE_SO_DECL_LIST in full: the fields of SO_DECL repeat for stream 0, 1, 2 and 3
+field Component Mask = 0xf
+field Register Index = 0x1
+field Hole Flag = 0x0
+field Output Buffer Slot = 0x0
+field Component Mask = 0x7
+field Register Index = 0x2
+field Hole Flag = 0x0
+field Output Buffer Slot = 0x1
+field Component Mask = 0x3
+field Register Index = 0x20
+field Hole Flag = 0x1
+field Output Buffer Slot = 0x2
+field Component Mask = 0xc
+field Register Index = 0x15
+field Hole Flag = 0x0
+field Output Buffer Slot = 0x3
+words 1027001f 315c2a03

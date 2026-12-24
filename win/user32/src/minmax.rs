@@ -46,6 +46,8 @@ use opos_winabi::snap::{self, Action, State, Zone};
 pub const WS_MINIMIZE: u32 = 0x2000_0000;
 pub const WS_MAXIMIZE: u32 = 0x0100_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_EX_TOPMOST: u32 = 0x8;
+const WS_EX_TOOLWINDOW: u32 = 0x80;
 pub const SWP_STATECHANGED: u32 = 0x8000;
 const SWP_NOCOPYBITS: u32 = 0x100;
 const HWND_BOTTOM: usize = 1;
@@ -307,6 +309,64 @@ pub fn snap_to(hwnd: usize, zone: Zone, before: Option<[i32; 4]>) {
         p.normal = Some(r);
     });
     window::sized_once(hwnd);
+}
+
+/// How much of a window's top edge must be in the work area for the mouse
+/// to reach it.
+const REACH: [i32; 2] = [64, 31];
+
+/// A window at `r` that could be reached on a screen as large as `largest`
+/// and cannot be in the work area `a`: where it goes, moved as little as it
+/// can be. (One that was put outside the screen stays there.)
+fn brought_in(r: [i32; 4], a: [i32; 4], largest: (i32, i32)) -> Option<[i32; 4]> {
+    let (w, h) = (r[2] - r[0], r[3] - r[1]);
+    let there = r[0] < largest.0 && r[1] < largest.1 && r[2] > 0 && r[3] > 0;
+    let seen = |lo: i32, len: i32, from: i32, to: i32| (lo + len).min(to) - lo.max(from);
+    let reached = seen(r[0], w, a[0], a[2]) >= REACH[0].min(w) && r[1] + REACH[1].min(h) <= a[3];
+    if !there || reached {
+        return None;
+    }
+    let into = |v: i32, len: i32, from: i32, to: i32| v.min(to - len).max(from);
+    let (x, y) = (into(r[0], w, a[0], a[2]), into(r[1], h, a[1], a[3]));
+    Some([x, y, x + w, y + h])
+}
+
+/// The screen or the work area has another size: a maximized window fills
+/// it again, a snapped one its zone, and one that can no longer be reached
+/// comes in; so do the places they go back to. `largest`: the largest
+/// screen the window may have been put on.
+pub fn refit(hwnd: usize, largest: (i32, i32)) {
+    let Some(i) = query(hwnd).filter(|i| i.parent == 0) else { return };
+    // (The dock itself, and what else floats above, may be over its room.)
+    let floats = i.ex_style & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW) != 0;
+    let area = if floats { [0, 0, window::screen().0, window::screen().1] } else { crate::shell::work_area() };
+    PLACEMENTS.with(|v| {
+        if let Some(p) = v.iter_mut().find(|p| p.hwnd == hwnd) {
+            for r in [&mut p.normal, &mut p.before_snap].into_iter().flatten() {
+                *r = brought_in(*r, area, largest).unwrap_or(*r);
+            }
+        }
+    });
+    let mut flags = window::SWP_NOZORDER | window::SWP_NOACTIVATE;
+    let to = if i.style & WS_MINIMIZE != 0 {
+        None
+    } else if i.style & WS_MAXIMIZE != 0 {
+        with(hwnd, |p| p.max = None);
+        let ([w, h], [x, y]) = window::max_size(hwnd);
+        // (What makes room for the dock, inside a rectangle that may well
+        // be the same.)
+        flags |= SWP_STATECHANGED;
+        Some([x, y, x + w, y + h])
+    } else if let Some(zone) = snapped(hwnd) {
+        let r = snap_rect(hwnd, zone);
+        with(hwnd, |p| p.normal = Some(r));
+        Some(r)
+    } else {
+        brought_in(i.window, area, largest)
+    };
+    if let Some(r) = to.filter(|r| *r != i.window || flags & SWP_STATECHANGED != 0) {
+        window::set_pos_state(hwnd, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], flags, false, Some(false));
+    }
 }
 
 /// Sets the normal rectangle a window is restored to.

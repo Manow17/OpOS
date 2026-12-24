@@ -10,6 +10,7 @@
 //! data arrive with a copy of the data, which [`incoming`] points lParam
 //! at, and what the procedure writes there goes back to the sender.
 
+use crate::display;
 use crate::procs::{self, WM_GETTEXT, WM_SETTEXT, WM_SETTINGCHANGE};
 use crate::sys::*;
 use alloc::boxed::Box;
@@ -161,6 +162,7 @@ unsafe fn incoming(c: &abi::MsgCall) {
         // process (the sender's, or our copy).
         unsafe { procs::call(c.proc as usize, unicode_proc, hwnd, msg, wp, lp, !ansi) }
     };
+    display::before(hwnd, msg, wp);
     let mut reply: Vec<u8> = Vec::new();
     let r = if c.out_flags & abi::MSG_MARSHALED != 0 {
         let buf = c.buffer as *mut u8;
@@ -258,6 +260,7 @@ pub unsafe fn send(hwnd: usize, msg: u32, wp: usize, lp: isize, flags: u32, time
                         *f = Fast { hwnd, proc_: c.proc as usize, unicode, epoch };
                     }
                 }
+                display::before(hwnd, msg, wp);
                 // SAFETY: the window's procedure, with the caller's message.
                 let r = unsafe { procs::call(c.proc as usize, unicode, hwnd, msg, wp, lp, !ansi) };
                 if flags & abi::SEND_CALLBACK != 0 && cb != 0 {

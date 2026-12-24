@@ -6979,6 +6979,29 @@ them in turn (Direct3D's swap chain).
   a mapped section (`Content::Frame`): programs with chains work on every
   machine.
 
+As built (piece 15), in `kernel/src/gpu/chain` and the compositor's `chains`:
+
+* A present stays for its interval from the frame it is first seen in; with
+  interval 0 the newest that is ready wins. Four presents may wait, a fifth
+  waits for room, and one that CANCEL ends never was: its serial is free, and
+  those before it go on and come back. `turns.rs` is this rule alone, without
+  locks or a clock.
+* `released` never reaches the picture that shows: it comes back once another
+  has its place and the compositor is done with it.
+* Only a window on the desktop may have a chain; a child window's is refused
+  with STATUS_NOT_SUPPORTED. A process has at most 64.
+* What GDI drew is untouched below the pictures: it shows until the first one
+  is ready, and again when the chain ends.
+* In the compositor a picture is a layer just above the window's body. It
+  takes the body's `dest`, opacity and visibility each frame, and as its clip
+  the body's rounded rectangle one pixel inside the border, so it follows the
+  opening and closing animations. A picture of another size than the client
+  area is stretched over it. A window that closes takes its last picture along.
+* `Shown` does not carry PRESENT_NO_FLIP, so a compositor cannot know of it.
+  Formats 24 and 10 are taken, but the CPU renderer shows nothing for them.
+* While such a window fades, what GDI drew shows through a little: both layers
+  have the window's opacity.
+
 ### The screen
 
 `Backend` in `display.rs` becomes a trait, [interface
@@ -7021,6 +7044,31 @@ the host's display events, and `mode_serial` and the scene's serial rise. An
 owner that has not asked for the display's data since then presents for the
 size it knows, clipped. An ordinary present, or the owner's end, takes the
 place of a present that waits, and signals its `gone`.
+
+As built, changing the size (piece 23):
+
+* `opos-edid` reads a screen's modes from its EDID: the base block, CTA-861
+  and DisplayID, block by block. A block with a wrong sum is passed over; at
+  most 8 blocks are read.
+* `kernel/src/gui/resize.rs` has OpListModes, OpSetMode and what follows a
+  change: the work area is cut to the screen, the cursor and its clip stay on
+  it, and every top-level window is sent WM_DISPLAYCHANGE, for which nobody
+  waits. `Mode.flags` 4 lends a mode to the calling program until it ends
+  (CDS_FULLSCREEN).
+* Each program moves its own windows. user32 does it before the window's
+  procedure sees WM_DISPLAYCHANGE, or WM_SETTINGCHANGE for the work area
+  (`minmax::refit`): a maximized window fills the work area, a snapped one its
+  zone, and one whose caption could no longer be reached comes in, also where
+  a minimized window will be restored. Windows put outside the screen on
+  purpose stay there.
+* The shell draws its wallpaper for the new size, places the dock, the toasts
+  and its panels, sets the work area again and tells every window. The
+  compositor takes the size at its next frame and draws all of it.
+* The mode kept with CDS_UPDATEREGISTRY is in `DefaultSettings.*` under the
+  key EnumDisplayDevices names
+  (`HKLM\System\CurrentControlSet\Control\Video\OpOS\0000`). The shell sets it
+  when it starts.
+* gdi32 asks for the screen's size each time instead of keeping it.
 
 ### The graphics layer
 
@@ -7257,6 +7305,121 @@ manual forbids it.
   line of volume 2b; that EXP is base 2 follows only as its inverse. To be
   measured on the chip (piece 27).
 
+As built, the compiler (piece 17, `opos-xe-compiler`):
+
+* A shader is compiled once for each width, and one description holds for
+  both. Vertices come eight at a time, so they have 8 lanes alone, as has a
+  shader that is too large for 16.
+* `Kernel::root` may name two words after the 80 of the root: 80
+  (`ROOT_VIEWS`) and 81 (`ROOT_SAMPLERS`), where the bound heaps begin,
+  counted from `HEAPS` (1 << 40) in views of 64 and samplers of 16 bytes.
+* The shader form does not tell a view's kind. Where constants do not settle
+  it the code reads the view's state: its type, its samples, and for a buffer
+  what fields that the hardware ignores without an auxiliary surface hold:
+  dwords 10 and 11 (`STATE_COUNTER`) the page of its counter, dword 12
+  (`STATE_ELEMENT`) the bytes of an element in bits 17:6 and the counter's
+  word in its page in bits 27:18.
+* `Counter` is a stateless atomic at that address: the append counter's own
+  message reaches the first word of a page alone.
+* A token can mean different messages on two paths. Waiting for its result
+  tells nothing of a message that has none, so marks and checker keep the
+  operands of the two apart. All is waited for before a loop begins and
+  before it turns.
+* No `break` is made: the manual contradicts itself on where it goes on.
+* The base of LOG and EXP is one constant (`TWOS` in `arith.rs`).
+* A cube sampled with a z that is the constant 0 is taken for a flat texture.
+
+As built, the model (piece 19, `opos-xe-model`):
+
+* It is strict: what a manual forbids is refused and kept as a `Breach` with
+  its volume and page. `packets.txt` has the bytes of 285 examples, worked out
+  apart from its decoder.
+* It has two functions more than the shared interface: `Model::breaches`
+  (rules broken and faults since the last call) and `Model::picture` (what
+  pipe A shows).
+* Draws, dispatches and XY copies change no memory in it, and the state that a
+  draw points at is not checked; whoever takes the packets does their work
+  (`replay`).
+* Where the manuals at hand say nothing: the bits of CTXT_SR_CTL have names
+  and no places, so bit 0 is taken for the first, by its namesake in
+  MI_SET_CONTEXT, and the second is not modelled. No register of GMBUS is
+  named, so there is none.
+
+As built, state and commands (piece 18, `opos-xe-user`):
+
+* Tile Y for colour, depth and stencil, which is a surface of its own.
+* A batch begins with all at rest and written back, then the pipeline, bases
+  and mode, then what was read by the old ones forgotten. Flushes never stand
+  in one command with what forgets. After ten draws the engine rests.
+* One page is mapped behind every memory of a program: vertices are fetched
+  past their buffer's end.
+
+As built, the driver (piece 20, `opos-xe` and `drivers/xe.rs`):
+
+* `chip.rs` wakes, resets and sets up; `kinds.rs`, `workarounds.rs` (also those
+  left out, each with its reason) and `regs.rs` hold what is written, with its
+  place; `context.rs` is a queue's image and ring of 32 places; `commands.rs`
+  the words around a job; `engine.rs` decides what runs.
+* A list has the contexts with jobs left, high priority first, then the
+  longest waiting. A job writes its number when it begins and when it ends, and
+  nothing else is believed. A context that waits for a value in memory leaves
+  its engine to the next; an idle engine with jobs left gets its list again
+  after a millisecond.
+* So several jobs of one engine can have begun at once. `begun` tells the
+  kernel only of the first; the two seconds a job may run count for the others
+  once that is over.
+* Memory taken away, a queue's end and a reset are done by the driver's own
+  context, which goes before all others: once its empty job has ended, every
+  other context is saved and the caches are dropped. An engine that does not
+  get there in 500 ms (20 ms if it is in the very queue that ends) is started
+  again, and only the job it was in is lost. `opos-xe` never sleeps: `ask_...`
+  gives a ticket and `settled` says when it is done.
+* `drivers/xe.rs` has one spinlock around `opos-xe`. The interrupt takes no
+  lock: it notes events and wakes the thread `gpu-xe`. Ends are told with no
+  spinlock held and in order.
+
+As built, the simulator (piece 24, `opos-xe-eu`):
+
+* What a batch forgets shows: a state packet that a draw needs and that did
+  not come is an error; colours reach memory only with a flush of their cache,
+  and a texture once sampled stays as it was until one invalidates it.
+* A shader is held to its state: that it kills, gives coverage or depth, runs
+  for each sample, and ends with a last message. What a payload leaves
+  undefined is filled with 0xcd.
+* Refused as Unsupported: geometry, tessellation, stream output, HiZ and
+  compression, attribute planes, pixel shaders of 32 lanes only, stencil
+  without a depth buffer or beside D16, wide lines, masks and references that
+  differ for back faces, sample places other than Direct3D's, and Tile4 and
+  Tile64.
+
+To be measured on the chip (piece 27), because the manual contradicts itself or
+says nothing; each is one constant or function:
+
+| What | Taken for now | Where |
+| --- | --- | --- |
+| The base of LOG and EXP | 2 | the compiler's `TWOS` |
+| Stencil's tiles | Y, as its packet and the surface state have it (volume 2d); volume 5 says W | `layout::STENCIL`, the simulator's `STENCIL` |
+| Stencil's pitch | a multiple of 128 bytes, counted in the 64 of a tile | `layout::STENCIL_ROW` |
+| The distance between layers (QPitch) | in fours of rows, not one less | `layout::qpitch` |
+| What mips of blocks begin on | four blocks each way | `layout::BLOCK_ALIGN` |
+| The code of shared memory's size | the powers of two from 1 KB on, from 1 | `compute::shared_size` |
+| The band without clipping | -16384 to 32767 pixels | `draw::BAND` |
+| The near plane | where depth is 0 | `draw` |
+| Threads of vertex shaders on small chips | 192 | `device` |
+| Lower half of a fault's address | CEB8h, by the name of CEBCh | `regs.rs` |
+| How finely compute jobs are interrupted (20E4h[2:1]) | never written | `regs.rs` |
+| A new context's own part | zeros, which are MI_NOOPs | `context.rs` |
+
+As built, the probe (piece 22, `probe/`, `opos-probe`), shared by the kernel
+and xtask: text in pages with a checksum, the QR code (ISO/IEC 18004, level
+M), a page's layout, and the fixed list of registers with the manual's pages.
+The loader hands over `\OPOS\CMDLINE.TXT` of the stick (BootInfo version 4);
+its words follow those of fw_cfg, whose values win, and an installation does
+not copy it. The probe writes two registers of the chip, the wake requests
+A188h and A278h, and gives them back; a chip that is not on the list is not
+touched. No USB disk is attached in it. The south display's registers (panel
+power, hot plug) are in no public volume and are not read.
+
 ### The compositor's renderers
 
 `desktop/compositor/src/render.rs` is the seam that Phase 5's plan named and
@@ -7307,6 +7470,21 @@ As built, the CPU renderer (piece 12):
   space's one lock, so threads that touch new pages at once are slower than
   one. A window being sized is drawn in the memory of its picture before, and
   a surface just mapped is touched by one thread before the crew reads it.
+
+As built, the GPU renderer (piece 13):
+
+* Its shaders repeat the CPU renderer's arithmetic: on the software GPU not
+  one pixel differs. A real GPU may differ by the 2 in 255.
+* Only what shows is drawn (`parts.rs`): what an opaque layer hides is cut
+  away, and such a layer's picture is copied, not shaded. Parts with neither
+  corners nor opacity have shaders without them.
+* What is behind glass is kept, blurred, in memory that shaders read through
+  an address in the root, and made anew only where it changed. The blur is one
+  weighted sum each way, from a table, equal to the CPU's three boxes to the
+  bit.
+* A frame is over, and the device well, before the picture is given out. After
+  any error the CPU renderer draws the whole scene anew.
+* `--renderer=gpu:N` loses the device at frame N, for tests.
 
 ### When the GPU is not there
 
@@ -7669,7 +7847,7 @@ pub fn vblank(time: u64); // from an interrupt
 pub fn modes() -> Vec<ScreenMode>;
 pub fn set_mode(mode: ScreenMode) -> Result<(), NtStatus>; // then calls resize::changed
 
-// desktop/edid, opos-edid (23; `no_std`; for 14 and 21, which read the bytes). Empty until 23 is merged.
+// desktop/edid, opos-edid (23; `no_std`; for 14 and 21, which read the bytes)
 pub fn edid_modes(edid: &[u8]) -> Vec<(u32, u32, u32)>; // width, height, refresh in mHz; the preferred one first
 ```
 
@@ -7763,8 +7941,8 @@ pub const SAMPLER_BYTES: usize = 16; // one sampler in a sampler heap
 pub const ROOT_WORDS: usize = 80;
 /// Kinds of memory in Xe-LP's state, numbers of the table the kernel fills.
 pub mod mocs {
-    pub const CACHED: u8 = 1;
-    pub const UNCACHED: u8 = 2;
+    pub const CACHED: u8 = 2;
+    pub const UNCACHED: u8 = 3;
     pub const SCREEN: u8 = 61; // the hardware's own
 }
 
@@ -8458,6 +8636,9 @@ pub struct Frame { pub base: *const u32, pub width: u32, pub height: u32, pub st
 //   Content::Frame(Frame)            pixels in a chain's mapped picture (piece 15 fills it)
 //   Layer::version(&self) -> u64     changes with anything of the layer
 //   Layer::changed(&self) -> &Region what of its content changed since `Scene::seen`
+//   Layer::clip: Option<(Rect, u32)>  drawn only inside this screen rectangle, whose corners are rounded instead of the layer's own; after `dest`
+//   Layer::corners(&self) -> (Rect, u32)  the rectangle whose corners are rounded and their radius: the clip's, or the layer's own
+//   Scene::set_clip(&mut self, id: u32, clip: Option<(Rect, u32)>) -> bool
 //   Scene::take_damage(&mut self) -> Region
 //   Scene::seen(&mut self)           a renderer has read every layer's changes
 //   Scene::background(&self) -> u32

@@ -18,4 +18,5 @@ opos-gpu = { path = "../../gpu/layer" }
 
 [dev-dependencies]
 opos-gpu = { path = "../../gpu/layer", features = ["host"] }
-opos-crew = { path = "../crew" }
+opos-soft = { path = "../../gpu/soft" }
+opos-texture = { path = "../../gpu/texture" }

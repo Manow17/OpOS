@@ -114,6 +114,8 @@ const SWP_NOZORDER: u32 = 0x4;
 const SWP_NOACTIVATE: u32 = 0x10;
 const SWP_SHOWWINDOW: u32 = 0x40;
 const HWND_BOTTOM: usize = 1;
+const HWND_BROADCAST: usize = 0xFFFF;
+const SMTO_ABORTIFHUNG: u32 = 2;
 const HWND_TOPMOST: usize = usize::MAX;
 const SW_HIDE: i32 = 0;
 
@@ -123,6 +125,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_WINDOWPOSCHANGING: u32 = 0x0046;
 const WM_COPYDATA: u32 = 0x004A;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -429,6 +432,33 @@ fn set_work_area(r: [i32; 4]) {
     let mut r = r;
     // SAFETY: a RECT.
     unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, r.as_mut_ptr().cast(), 0) };
+}
+
+fn screen_size() -> (i32, i32) {
+    // SAFETY: plain calls.
+    unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) }
+}
+
+/// Tells every window that the work area has changed, which has maximized
+/// and snapped ones fitted to it.
+unsafe extern "system" fn tell_work_area(_: usize) -> u32 {
+    // SAFETY: a message without a string.
+    unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
+    0
+}
+
+/// Keeps the dock's room free. (A thread of its own tells the windows: a
+/// program that does not answer must not hold the shell up.)
+fn keep_dock_free((w, h): (i32, i32)) {
+    set_work_area([0, 0, w, h - t::DOCK_RESERVE]);
+    // SAFETY: a thread that uses nothing of the shell's; its handle is not
+    // needed.
+    unsafe {
+        let thread = CreateThread(0, 0, tell_work_area, 0, 0, 0);
+        if thread != 0 {
+            CloseHandle(thread);
+        }
+    }
 }
 
 impl Shell {
@@ -743,6 +773,11 @@ impl Shell {
         unsafe { SetWindowTextW(self.launcher, wide(&title).as_ptr()) };
     }
 
+    /// Where the launcher is: above the dock.
+    fn launcher_rect(&self) -> Rect {
+        Rect::new((self.w - t::LAUNCHER_WIDTH) / 2, self.dock_rect.y0 - 12 - L_HEIGHT, t::LAUNCHER_WIDTH, L_HEIGHT)
+    }
+
     fn toggle_launcher(&mut self) {
         if self.visible(self.launcher) {
             self.hide_launcher(true);
@@ -761,11 +796,10 @@ impl Shell {
         self.layout_dock();
         self.query.clear();
         self.filter();
-        let x = (self.w - t::LAUNCHER_WIDTH) / 2;
-        let y = self.dock_rect.y0 - 12 - L_HEIGHT;
+        let r = self.launcher_rect();
         // SAFETY: plain calls.
         unsafe {
-            SetWindowPos(self.launcher, HWND_TOPMOST, x, y, t::LAUNCHER_WIDTH, L_HEIGHT, SWP_SHOWWINDOW);
+            SetWindowPos(self.launcher, HWND_TOPMOST, r.x0, r.y0, r.width(), r.height(), SWP_SHOWWINDOW);
             SetForegroundWindow(self.launcher);
         }
         // From here on it has the keys: whoever waits for this may type.
@@ -1309,6 +1343,40 @@ impl Shell {
         self.look = look;
     }
 
+    /// WM_DISPLAYCHANGE: the wallpaper is drawn for the new size, and all
+    /// that is shown finds its place on it.
+    fn screen_changed(&mut self) {
+        let size = screen_size();
+        // (Even back at the old size: the kernel may have cut the area.)
+        keep_dock_free(size);
+        if size == (self.w, self.h) {
+            return;
+        }
+        (self.w, self.h) = size;
+        self.wallpaper = opos_gfx::wallpaper::draw(self.look.wallpaper, self.w as u32, self.h as u32);
+        // SAFETY: a plain call.
+        unsafe { SetWindowPos(self.main, HWND_BOTTOM, 0, 0, self.w, self.h, SWP_NOACTIVATE) };
+        invalidate(self.main);
+        self.layout_dock();
+        self.stack_toasts();
+        self.hide(self.level);
+        if self.visible(self.launcher) {
+            let r = self.launcher_rect();
+            // SAFETY: a plain call.
+            unsafe { SetWindowPos(self.launcher, 0, r.x0, r.y0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+        if self.visible(self.panel) {
+            let r = self.panel_rect();
+            // SAFETY: a plain call.
+            unsafe { SetWindowPos(self.panel, 0, r.x0, r.y0, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE) };
+            invalidate(self.panel);
+        }
+        if self.visible(self.volume) {
+            self.place_volume();
+        }
+        say!("opshell: the screen is {}x{}", self.w, self.h);
+    }
+
     fn hot_key(&mut self, id: i32) {
         if let Some(&(_, vk)) = HK_SNAP.iter().find(|k| k.0 == id) {
             // SAFETY: plain calls.
@@ -1380,6 +1448,7 @@ impl Shell {
             ua_hotkey if ua_hotkey == ua::WM_HOTKEY && h == self.main => self.hot_key(wp as i32),
             WM_COPYDATA if h == self.main => return Some(self.copy_data(lp)),
             WM_SETTINGCHANGE if h == self.main => self.settings_changed(),
+            WM_DISPLAYCHANGE if h == self.main => self.screen_changed(),
             WM_CLOSE if h == self.main => {
                 // SAFETY: a plain call.
                 unsafe { PostQuitMessage(0) };
@@ -1475,8 +1544,6 @@ fn create(class: &str, name: &str, ex: u32) -> usize {
 /// Runs the shell until it is told to end (WM_CLOSE to its main window:
 /// `opshell exit`). Returns the exit code.
 pub fn run() -> u32 {
-    // SAFETY: plain calls.
-    let (w, h) = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
     let instance = unsafe { GetModuleHandleW(0) };
     let cursor = unsafe { LoadCursorW(0, IDC_ARROW) };
     for name in [MAIN_CLASS, PANEL_CLASS] {
@@ -1512,8 +1579,12 @@ pub fn run() -> u32 {
     VOLUME.store(volume, Relaxed);
     LAUNCHER.store(launcher, Relaxed);
     PANEL.store(panel, Relaxed);
+    if let Some(set) = restore_mode() {
+        say!("opshell: the screen's stored mode {}", if set { "is set" } else { "was refused" });
+    }
+    let (w, h) = screen_size();
     // The work area: the screen less the dock's room.
-    set_work_area([0, 0, w, h - t::DOCK_RESERVE]);
+    keep_dock_free((w, h));
     // SAFETY: plain calls.
     let shell_msg = unsafe {
         RegisterShellHookWindow(main);
@@ -1607,6 +1678,7 @@ pub fn run() -> u32 {
     // SAFETY: plain calls.
     unsafe {
         DeregisterShellHookWindow(main);
+        let (w, h) = screen_size();
         set_work_area([0, 0, w, h]);
         let toasts: Vec<usize> = with(|s| s.toasts.iter().map(|t| t.hwnd).collect()).unwrap_or_default();
         for h in toasts.into_iter().chain([level, volume, panel, launcher, dock, main]) {

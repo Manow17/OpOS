@@ -101,7 +101,6 @@ impl Fence {
 
     /// Calls `then` once when the value is reached: on the GPU thread, with
     /// no lock held.
-    #[allow(dead_code)] // chains (piece 15) and the screen (14)
     pub fn when(self: &Arc<Self>, value: u64, then: Box<dyn FnOnce() + Send>) {
         if let Err(then) = self.list(value, Then::Call(then)) {
             then.happen();
@@ -155,8 +154,8 @@ pub(super) fn points_of(process: &Process, points: &[abi::FencePoint], count: u3
 
 /// The waits on one handle of the device, and their end.
 pub(super) struct Waits {
-    sleepers: Arc<WaitQueue>,
-    cancelled: AtomicBool,
+    pub sleepers: Arc<WaitQueue>,
+    pub cancelled: AtomicBool,
 }
 
 impl Waits {

@@ -430,9 +430,12 @@ impl Scene {
     /// of layer `l`; `glass` is its backdrop, over at least the glass in `c`.
     fn draw_layer(&self, l: &Layer, c: Rect, glass: Option<&Blurred>, brush: &mut Brush, t: &mut Target) {
         let sr = l.screen_rect();
-        let (w, h) = (sr.width() as u32, sr.height() as u32);
+        // (Where the corners are rounded: the layer's own rectangle, or its
+        // clip.)
+        let (cr, radius) = l.corners();
+        let (w, h) = (cr.width() as u32, cr.height() as u32);
         let k = u32::from(l.opacity);
-        let mask = self.mask(l.radius_used());
+        let mask = self.mask(radius);
         let r = mask.map_or(0, |m| m.radius as i32);
         let ga = l.glass_area();
         let simple = l.dest.is_none() && !matches!(l.content, Content::Shadow(_) | Content::Frame(_));
@@ -444,17 +447,18 @@ impl Scene {
         let width = c.width() as usize;
         for y in c.y0..c.y1 {
             let ly = (y - sr.y0) as u32;
+            let cy = (y - cr.y0) as u32;
             let glass_row = glass.filter(|_| y >= ga.y0 && y < ga.y1);
             if simple && glass_row.is_none() {
-                if r > 0 && (ly < r as u32 || ly >= h - r as u32) {
+                if r > 0 && (cy < r as u32 || cy >= h - r as u32) {
                     let m = mask.unwrap();
-                    let left = Rect::from_edges(sr.x0, y, sr.x0 + r, y + 1).intersect(&c);
-                    let right = Rect::from_edges(sr.x1 - r, y, sr.x1, y + 1).intersect(&c);
-                    let mid = Rect::from_edges(sr.x0 + r, y, sr.x1 - r, y + 1).intersect(&c);
+                    let left = Rect::from_edges(cr.x0, y, cr.x0 + r, y + 1).intersect(&c);
+                    let right = Rect::from_edges(cr.x1 - r, y, cr.x1, y + 1).intersect(&c);
+                    let mid = Rect::from_edges(cr.x0 + r, y, cr.x1 - r, y + 1).intersect(&c);
                     for part in [left, right] {
                         for x in part.x0..part.x1 {
                             let lx = (x - sr.x0) as u32;
-                            let kk = div255(k * u32::from(m.at(lx, ly, w, h)));
+                            let kk = div255(k * u32::from(m.at((x - cr.x0) as u32, cy, w, h)));
                             let d = &mut t.span(y, x, x + 1)[0];
                             *d = over(scale(content_at(l, lx, ly), kk), *d);
                         }
@@ -488,14 +492,14 @@ impl Scene {
                 pixel::copy(part, under);
             }
             let dst = t.span(y, c.x0, c.x1);
-            if r > 0 && (ly < r as u32 || ly >= h - r as u32) {
+            if r > 0 && (cy < r as u32 || cy >= h - r as u32) {
                 // The corners' coverage pixel by pixel, the rest at once.
                 let m = mask.unwrap();
-                let a = (sr.x0 + r).clamp(c.x0, c.x1);
-                let b = (sr.x1 - r).clamp(a, c.x1);
+                let a = (cr.x0 + r).clamp(c.x0, c.x1);
+                let b = (cr.x1 - r).clamp(a, c.x1);
                 for x in (c.x0..a).chain(b..c.x1) {
                     let i = (x - c.x0) as usize;
-                    let kk = div255(k * u32::from(m.at((x - sr.x0) as u32, ly, w, h)));
+                    let kk = div255(k * u32::from(m.at((x - cr.x0) as u32, cy, w, h)));
                     dst[i] = over(scale(row[i], kk), dst[i]);
                 }
                 let (a, b) = ((a - c.x0) as usize, (b - c.x0) as usize);

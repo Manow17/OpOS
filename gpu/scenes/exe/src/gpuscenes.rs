@@ -15,8 +15,6 @@
 
 extern crate alloc;
 
-mod heap;
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
@@ -26,7 +24,7 @@ use opos_gpuscenes::{Case, cases, compare::compare, run};
 use opos_winabi::gpu::KIND_SOFTWARE;
 
 #[global_allocator]
-static ALLOC: heap::Heap = heap::Heap;
+static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {

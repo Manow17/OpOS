@@ -338,7 +338,6 @@ pub struct Gdi {
     pub stock: [u32; 20],
     /// The 1x1 monochrome bitmap memory DCs start with.
     pub default_bitmap: u32,
-    pub screen: (i32, i32),
     /// Window DCs with unreported damage.
     pub dirty_dcs: Vec<u32>,
     /// The fonts (made at first use).
@@ -539,7 +538,7 @@ pub fn init() {
     unsafe {
         sys::RtlInitializeCriticalSection(GLOBAL.cs.get());
         let mut g =
-            Gdi { slots: Vec::new(), free: Vec::new(), stock: [0; 20], default_bitmap: 0, screen: sys::screen_size(), dirty_dcs: Vec::new(), fonts: None };
+            Gdi { slots: Vec::new(), free: Vec::new(), stock: [0; 20], default_bitmap: 0, dirty_dcs: Vec::new(), fonts: None };
         // Slot 0 is never used, so no handle is 0.
         g.slots.push(Slot { uniq: 0, stock: true, selected: 0, doomed: false, obj: None });
         let mut st = [0u32; 20];

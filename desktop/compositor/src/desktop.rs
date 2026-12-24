@@ -6,7 +6,8 @@
 //!
 //! When nothing moves it sleeps in `OpWaitDesktop`, which wakes it when
 //! the cursor or the scene changes; while something animates it composes
-//! once per tick of the frame clock.
+//! once per tick of the frame clock. When the screen has another size, the
+//! next tick draws everything anew.
 
 use crate::display::Display;
 use crate::pointer::Pointer;
@@ -45,6 +46,11 @@ pub fn run() -> u32 {
             unsafe { sys::OpWaitDesktop(d.handle, cursor.serial, win.serial(), &timeout) };
         }
         d.wait_frame();
+        if d.refresh() {
+            let (w, h) = (d.width(), d.height());
+            s.resize(w, h);
+            win.resize([0, 0, w as i32, h as i32]);
+        }
         let (_, c) = d.read_cursor(cursor.serial, Some(0));
         if c.serial != cursor.serial {
             cursor = c;

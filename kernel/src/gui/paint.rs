@@ -487,6 +487,7 @@ impl Wm {
             let (rect, client, style, ex_style, text_serial, frame) = (w.window, w.client, w.style, w.ex_style, w.text_serial, w.frame);
             let (compose, min_rect, preview) = (w.compose, w.min_rect, w.preview);
             let legacy = w.flags & abi::LEGACY_FRAME != 0;
+            let chain = w.chains.shown;
             let Some(s) = w.surface.as_mut() else { continue };
             let mut e = SceneWindow {
                 hwnd: u64::from(h),
@@ -500,9 +501,10 @@ impl Wm {
                 compose,
                 min_rect,
                 preview,
+                chain,
                 ..Default::default()
             };
-            if s.drawn {
+            if s.drawn || chain != 0 {
                 e.flags |= SCENE_DRAWN;
             }
             if fg == h {

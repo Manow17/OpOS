@@ -34,6 +34,7 @@ const MEM_BOOT_RECLAIM: u32 = 0x8000_0002;
 const MEM_KERNEL_STACK: u32 = 0x8000_0003;
 const MEM_INITRD: u32 = 0x8000_0004;
 const INITRD_PATH: &str = "\\OPOS\\INITRD.IMG";
+const CMDLINE_PATH: &str = "\\OPOS\\CMDLINE.TXT";
 const LOADER_PATH: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
 
 #[unsafe(no_mangle)]
@@ -126,6 +127,8 @@ unsafe fn boot(image: Handle, st: *mut SystemTable, entry_tsc: u64) -> Status {
         k
     });
     let boot_partition = unsafe { boot_partition_guid(bs, image) };
+    // Stays in the pool: the kernel copies it before it reuses that memory.
+    let cmdline = unsafe { read_file(bs, image, CMDLINE_PATH) }.ok();
 
     // How much physical memory must the direct map cover?
     let ram_end = check!(unsafe { highest_ram_address(bs) }, "reading the memory map");
@@ -229,6 +232,10 @@ unsafe fn boot(image: Handle, st: *mut SystemTable, entry_tsc: u64) -> Status {
         info.loader_file_size = size;
     }
     info.boot_partition_guid = boot_partition;
+    if let Some(text) = cmdline {
+        info.cmdline_phys = text.as_ptr() as u64;
+        info.cmdline_size = text.len() as u64;
+    }
     unsafe { copy_vendor(st.firmware_vendor, &mut info.firmware_vendor) };
 
     println!(

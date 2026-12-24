@@ -614,7 +614,8 @@ fn configure(dev: &Arc<Device>) -> Result<Info, UsbError> {
                 Ok(false) => hid::attach(dev, &iface, &mut info),
                 r => r.map(|_| ()),
             },
-            CLASS_MASS_STORAGE => storage::attach(dev, &iface, &mut info),
+            // The probe touches no disk, the stick it came from included.
+            CLASS_MASS_STORAGE if !crate::hwprobe::active() => storage::attach(dev, &iface, &mut info),
             CLASS_VENDOR => match (iface.subclass, iface.protocol) {
                 (0x5D, 1 | 0x81) => xusb::attach(dev, &iface, &mut info).map(|_| ()),
                 (0x47, 0xD0) => gip::attach(dev, &iface, &mut info).map(|_| ()),

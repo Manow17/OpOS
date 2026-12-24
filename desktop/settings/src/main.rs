@@ -10,8 +10,9 @@
 //!   checked when the registry gives them different modes, as Windows's
 //!   "Custom");
 //! * Animations: whether windows and the shell's panels animate;
-//! * Display: the screen's size and colours, read-only (OpOS takes the
-//!   firmware's mode when it starts);
+//! * Display: the screen's size and colours; a page of its own (from the
+//!   Display button or `settings display`) sets another size
+//!   (`displaypage.rs`);
 //! * System: processors, memory, OpOS's version, how long it has run;
 //! * Network (a page of its own, from the Network button or
 //!   `settings network`): the network adapter's state, DHCP or a static
@@ -41,6 +42,7 @@
 
 extern crate alloc;
 
+mod displaypage;
 mod layout;
 mod network;
 mod slider;
@@ -53,6 +55,7 @@ mod soundpage;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use displaypage::DisplayPage;
 use opos_dllmem as _;
 use opos_dllrt as _;
 use opos_gfx::{Image, wallpaper};
@@ -87,6 +90,7 @@ const ID_AUTO: usize = 406;
 const ID_MANUAL: usize = 407;
 const ID_APPLY: usize = 408;
 const ID_SOUND: usize = 409;
+const ID_DISPLAY: usize = 414;
 /// The network page's fields: address, mask, gateway, DNS servers.
 const ID_FIELD: usize = 410;
 const TIMER: usize = 1;
@@ -100,6 +104,8 @@ const LINE: u32 = 0xD8DCE2;
 const WINDOW: u32 = 0xFFFFFF;
 const ERROR: u32 = 0xC42B1C;
 
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+
 /// What the window shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -107,6 +113,7 @@ enum Page {
     Appearance,
     Network,
     Sound,
+    Display,
 }
 
 /// The choices.
@@ -222,11 +229,12 @@ struct Settings {
     memory: u64,
     screen: (i32, i32),
     /// The page that shows, and the first page's controls (the others'
-    /// are in `net` and `sound`).
+    /// are in `net`, `sound` and `display`).
     page: Page,
     appearance: Vec<usize>,
     net: Net,
     sound: SoundPage,
+    display: DisplayPage,
 }
 
 /// The network page's controls and what it shows.
@@ -255,6 +263,9 @@ fn run() -> u32 {
     if let Some(rest) = args.strip_prefix("/volume") {
         return soundpage::command(rest);
     }
+    if let Some(rest) = args.strip_prefix("/display") {
+        return displaypage::command(rest);
+    }
     if !app::register(CLASS, wndproc) || !slider::register() {
         say!("settings: cannot register its window classes");
         return 1;
@@ -275,7 +286,9 @@ fn run() -> u32 {
     let restore = app::control(main, "BUTTON", "Restore defaults", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_RESTORE, layout::RESTORE);
     let network = app::control(main, "BUTTON", "Network...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_NETWORK, layout::NETWORK);
     let sound_button = app::control(main, "BUTTON", "Sound...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_SOUND, layout::SOUND);
+    let display_button = app::control(main, "BUTTON", "Display...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_DISPLAY, layout::DISPLAY);
     let mut sound = SoundPage::new(main);
+    let mut display = DisplayPage::new(main);
     let net = Net {
         controls: Vec::new(),
         auto: app::control(main, "BUTTON", "Automatic (DHCP)", BS_RADIOBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_AUTO, layout::NET_AUTO),
@@ -290,7 +303,8 @@ fn run() -> u32 {
     let mut net = net;
     net.controls = alloc::vec![net.auto, net.manual, net.fields[0], net.fields[1], net.fields[2], net.fields[3], back, apply];
     sound.controls.push(back);
-    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 || network == 0 || sound_button == 0 || net.controls.contains(&0) || sound.controls.contains(&0) {
+    display.controls.push(back);
+    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 || network == 0 || sound_button == 0 || display_button == 0 || net.controls.contains(&0) || sound.controls.contains(&0) || display.controls.contains(&0) {
         say!("settings: cannot create its controls");
         return 1;
     }
@@ -299,11 +313,9 @@ fn run() -> u32 {
     check_modes(&modes, &choices);
     let (pw, ph) = (layout::PREVIEW.0 as u32 - 8, layout::PREVIEW.1 as u32 - 8);
     let (total, _) = memory();
-    // SAFETY: plain calls.
-    let screen = unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) };
     let mut appearance: Vec<usize> = wallpapers.iter().chain(&accents).copied().collect();
-    appearance.extend([animations, modes[0], modes[1], restore, network, sound_button]);
-    for &h in net.controls.iter().chain(&sound.controls) {
+    appearance.extend([animations, modes[0], modes[1], restore, network, sound_button, display_button]);
+    for &h in net.controls.iter().chain(&sound.controls).chain(&display.controls) {
         // SAFETY: a plain call on our own control.
         unsafe { ShowWindow(h, SW_HIDE) };
     }
@@ -319,13 +331,14 @@ fn run() -> u32 {
         title: gdi::bold_font(16),
         cpus: processors(),
         memory: total,
-        screen,
+        screen: screen_size(),
         page: Page::Appearance,
         appearance,
         net,
         sound,
+        display,
     });
-    for (name, page) in [("network", Page::Network), ("sound", Page::Sound)] {
+    for (name, page) in [("network", Page::Network), ("sound", Page::Sound), ("display", Page::Display)] {
         if args.eq_ignore_ascii_case(name) {
             STATE.with(|s| s.show_page(page));
         }
@@ -338,6 +351,11 @@ fn run() -> u32 {
     }
     say!("settings: ready");
     app::run_loop()
+}
+
+fn screen_size() -> (i32, i32) {
+    // SAFETY: plain calls.
+    unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) }
 }
 
 /// Checks the radio button of `c`'s mode (neither when the two modes
@@ -384,12 +402,16 @@ impl Settings {
             Page::Appearance => &self.appearance,
             Page::Network => &self.net.controls,
             Page::Sound => &self.sound.controls,
+            Page::Display => &self.display.controls,
         }
     }
 
     /// Shows `page` instead of the one that shows.
     fn show_page(&mut self, page: Page) {
         let old = core::mem::replace(&mut self.page, page);
+        if old == Page::Display {
+            self.display.leave();
+        }
         // SAFETY: plain calls on our own controls.
         unsafe {
             for &h in self.controls(old) {
@@ -403,6 +425,7 @@ impl Settings {
             Page::Appearance => {}
             Page::Network => self.open_network(),
             Page::Sound => self.sound.open(),
+            Page::Display => self.display.open(),
         }
         // SAFETY: a plain call.
         unsafe { InvalidateRect(self.main, core::ptr::null(), 0) };
@@ -513,6 +536,7 @@ impl Settings {
             Page::Appearance => self.paint_appearance(d),
             Page::Network => self.paint_network(d),
             Page::Sound => self.sound.paint(d, self.title),
+            Page::Display => self.display.paint(d, self.title),
         }
     }
 
@@ -540,7 +564,6 @@ impl Settings {
         let y = layout::DISPLAY_TITLE + layout::TITLE_HEIGHT;
         let (sw, sh) = self.screen;
         d.text(&format!("{sw} x {sh} pixels, 32-bit colour"), [m, y, w - m, y + layout::LINE], TEXT, DT_LEFT);
-        d.text("The display keeps the mode the firmware set when OpOS started.", [m, y + layout::LINE, w - m, y + 2 * layout::LINE], TEXT_DIM, DT_LEFT);
         // System.
         let y = layout::SYSTEM_TITLE + layout::TITLE_HEIGHT;
         let rows = [
@@ -632,6 +655,15 @@ impl Settings {
                 // SAFETY: a plain call.
                 unsafe { InvalidateRect(self.main, &layout::UP_TIME, 0) };
             }
+            WM_TIMER if wp == TIMER && self.page == Page::Display => self.display.tick(),
+            WM_DISPLAYCHANGE => {
+                self.screen = screen_size();
+                if self.page == Page::Display {
+                    self.display.changed();
+                }
+                // SAFETY: a plain call.
+                unsafe { InvalidateRect(self.main, core::ptr::null(), 0) };
+            }
             WM_DRAWITEM => {
                 // SAFETY: the DRAWITEMSTRUCT of the message.
                 let di = unsafe { &*(lp as *const DrawItem) };
@@ -642,6 +674,7 @@ impl Settings {
                 return Some(1);
             }
             WM_COMMAND if self.page == Page::Sound && self.sound.command(loword(wp) as usize, hiword(wp)) => {}
+            WM_COMMAND if self.page == Page::Display && self.display.command(loword(wp) as usize, hiword(wp)) => self.screen = screen_size(),
             slider::MOVED => self.sound.moved(loword(wp) as usize, lp as u32, hiword(wp) != 0),
             WM_MOUSEWHEEL if self.page == Page::Sound => {
                 let mut origin = [0; 2];
@@ -651,9 +684,10 @@ impl Settings {
                 self.sound.wheel((x - origin[0], y - origin[1]), (hiword(wp) as i16) > 0);
             }
             soundpage::CHANGED if self.page == Page::Sound => self.sound.changed(),
-            WM_COMMAND if hiword(wp) == BN_CLICKED && matches!(loword(wp) as usize, ID_NETWORK | ID_SOUND | ID_BACK | ID_AUTO | ID_MANUAL | ID_APPLY) => match loword(wp) as usize {
+            WM_COMMAND if hiword(wp) == BN_CLICKED && matches!(loword(wp) as usize, ID_NETWORK | ID_SOUND | ID_DISPLAY | ID_BACK | ID_AUTO | ID_MANUAL | ID_APPLY) => match loword(wp) as usize {
                 ID_NETWORK => self.show_page(Page::Network),
                 ID_SOUND => self.show_page(Page::Sound),
+                ID_DISPLAY => self.show_page(Page::Display),
                 ID_BACK => self.show_page(Page::Appearance),
                 ID_AUTO => self.choose_dhcp(true),
                 ID_MANUAL => self.choose_dhcp(false),

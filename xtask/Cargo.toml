@@ -19,3 +19,11 @@ opos-pkg = { path = "../desktop/pkg" }
 opos-audio = { path = "../audio/dsp" }
 # The USB peer's Xbox controllers.
 opos-xbox = { path = "../input/xbox" }
+# The probe stick's pages, and the photos of them.
+opos-probe = { path = "../probe" }
+opos-image = { path = "../desktop/image" }
+
+[dev-dependencies]
+# The recording the probe stick's text becomes is read by the GPU's model.
+opos-xe = { path = "../gpu/xe/engine" }
+opos-xe-model = { path = "../gpu/xe/model" }
