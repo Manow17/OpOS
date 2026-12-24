@@ -449,7 +449,8 @@ fn dispatch(b: &mut Batch, code: &[Instr], [threads, constants]: [u32; 2], walke
     b.code(0, code);
     // Local memory of 1 KB, a barrier; a register for each, one for all.
     b.ram.words(DYNAMIC + DESCRIPTORS, &[0, 0, 0, SAMPLERS as u32, 0, 1 << 16, 1 << 21 | 1 << 16 | threads, 1]);
-    b.words.extend([0x7a00_0004, 1 << 20 | 1 << 12 | 1 << 10 | 1 << 5 | 1, 0, 0, 0, 0, 0x6904_0302]);
+    b.flush();
+    b.words.push(0x6904_0302);
     b.bases();
     b.words.extend(three(0x119, &[TABLES as u32 | 1 << 11, 0, 0x4000]));
     b.words.extend([0x7000_0007, 0, 0, 99 << 16 | 2 << 8, 0, 2 << 16 | 32, 0, 0, 0]);

@@ -68,7 +68,7 @@ impl Batch {
     /// Everything a draw needs: one target of 64x64, no depth.
     pub fn new() -> Batch {
         let mut b = Batch::empty();
-        b.words.extend([0x7a00_0004, 1 << 20 | 1 << 12 | 1 << 10 | 1 << 5 | 1, 0, 0, 0, 0]);
+        b.flush();
         b.words.push(0x6904_0300);
         b.bases();
         b.words.push(0x680b_0001);
@@ -206,8 +206,10 @@ impl Batch {
         self.words.extend([0x7b00_0005, u32::from(indexed) << 8, count, start, instances, first_instance, base]);
     }
 
+    /// Colours before depth, whose stall holds them back.
     pub fn flush(&mut self) {
-        self.words.extend([0x7a00_0004, 1 << 20 | 1 << 12 | 1 << 10 | 1 << 5 | 1, 0, 0, 0, 0]);
+        self.words.extend([0x7a00_0004, 1 << 20 | 1 << 12, 0, 0, 0, 0]);
+        self.words.extend([0x7a00_0004, 1 << 20 | 1 << 13 | 1 << 10 | 1 << 5 | 1, 0, 0, 0, 0]);
     }
 
     /// The commands cut apart: here, and by the engine's model.
