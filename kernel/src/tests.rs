@@ -105,6 +105,7 @@ const TESTS: Tests = &[
     ("heap_mixed_size_stress", heap_mixed_size_stress),
     ("heap_large_aligned_allocations", heap_large_aligned_allocations),
     ("spinlock_exclusion_and_irq_restore", spinlock_exclusion_and_irq_restore),
+    ("colored_print_waits_for_the_console", colored_print_waits_for_the_console),
     ("tsc_calibration_plausible", tsc_calibration_plausible),
     ("glyph_rendering_matches_font", glyph_rendering_matches_font),
     ("acpi_tables_valid", acpi_tables_valid),
@@ -685,6 +686,49 @@ fn heap_large_aligned_allocations() -> TestResult {
         }
     }
     Ok(())
+}
+
+/// A coloured print while another CPU has the console's lock (the display's
+/// thread takes it without the print lock) must wait for it, not break it.
+fn colored_print_waits_for_the_console() -> TestResult {
+    static HELD: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if percpu::online().count() < 2 {
+        return Ok(());
+    }
+    for _ in 0..20 {
+        DONE.store(false, Ordering::Release);
+        let holder = sched::spawn("console-holder", || {
+            let _held = console::CONSOLE.lock();
+            HELD.store(true, Ordering::Release);
+            // Longer than `set_color` tries.
+            time::busy_wait_us(50_000);
+            HELD.store(false, Ordering::Release);
+            DONE.store(true, Ordering::Release);
+        });
+        // On this holder's CPU, it is over before this sees it: once more.
+        while !HELD.load(Ordering::Acquire) && !DONE.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let met = HELD.load(Ordering::Acquire);
+        if met {
+            kcolor!(console::FG, "");
+            check!(!HELD.load(Ordering::Acquire), "the print did not wait");
+        }
+        holder.join();
+        if met {
+            let end = cpu::rdtsc() + time::us_to_ticks(500_000);
+            while console::CONSOLE.try_lock().is_none() {
+                if cpu::rdtsc() > end {
+                    // SAFETY: nobody has it; without this no report comes.
+                    unsafe { console::CONSOLE.force_unlock() };
+                    return Err("the console's lock is broken".into());
+                }
+            }
+            return Ok(());
+        }
+    }
+    Err("the holder never ran beside this".into())
 }
 
 fn spinlock_exclusion_and_irq_restore() -> TestResult {

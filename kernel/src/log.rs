@@ -1,13 +1,13 @@
 //! Kernel printing: every message goes to the serial port and the console.
 //!
 //! A reentrant per-CPU print lock keeps lines from different CPUs from
-//! interleaving. If a CPU prints again from an exception or NMI that
-//! interrupted its own printing, the inner print takes over the serial and
-//! console locks its own outer frame holds (that frame cannot run until the
-//! inner one returns), so nested printing cannot deadlock.
+//! interleaving. What is printed while this CPU is writing already (by an
+//! exception, or by a value being formatted) is left out: the serial and
+//! console locks are held by its own outer frame, which cannot go on before
+//! the inner one returns. A panic breaks all three locks first.
 
 use crate::arch::cpu;
-use crate::sync::{RacyCell, SpinLock, SpinLockGuard};
+use crate::sync::RacyCell;
 use crate::{console, percpu, serial};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +15,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 const NO_OWNER: usize = usize::MAX;
 static OWNER: AtomicUsize = AtomicUsize::new(NO_OWNER);
 static DEPTH: RacyCell<usize> = RacyCell::new(0);
+/// The owner is writing: it has the locks of the outputs, or waits for them.
+static WRITING: RacyCell<bool> = RacyCell::new(false);
 
 fn cpu_id() -> usize {
     if percpu::ready() { percpu::this().index } else { 0 }
@@ -23,7 +25,6 @@ fn cpu_id() -> usize {
 /// Holds the print lock; nested `print` calls on the same CPU are allowed.
 pub struct PrintGuard {
     irq: bool,
-    nested: bool,
 }
 
 pub fn lock() -> PrintGuard {
@@ -35,8 +36,11 @@ pub fn lock() -> PrintGuard {
             if crate::panic::panicking_cpu() == Some(me) {
                 // The panicking CPU takes over: everyone else is halted.
                 OWNER.store(me, Ordering::Release);
-                // SAFETY: we are now the only CPU touching DEPTH.
-                unsafe { *DEPTH.get() = 0 };
+                // SAFETY: we are now the only CPU touching them.
+                unsafe {
+                    *DEPTH.get() = 0;
+                    *WRITING.get() = false;
+                }
                 break;
             }
             // Interrupts are off while we wait, possibly for a long line on
@@ -48,11 +52,8 @@ pub fn lock() -> PrintGuard {
         }
     }
     // SAFETY: only the owning CPU touches DEPTH.
-    let nested = unsafe {
-        *DEPTH.get() += 1;
-        *DEPTH.get() > 1
-    };
-    PrintGuard { irq, nested }
+    unsafe { *DEPTH.get() += 1 };
+    PrintGuard { irq }
 }
 
 impl Drop for PrintGuard {
@@ -78,29 +79,26 @@ impl Drop for PrintGuard {
 /// # Safety
 /// Panic path only.
 pub unsafe fn force_unlock() {
-    unsafe { *DEPTH.get() = 0 };
+    unsafe {
+        *DEPTH.get() = 0;
+        *WRITING.get() = false;
+    }
     OWNER.store(NO_OWNER, Ordering::Release);
 }
 
-/// Takes an output lock. When printing is nested on this CPU, a held lock
-/// can only belong to our own interrupted outer frame, so it is taken over.
-fn take<T>(lock: &SpinLock<T>, nested: bool) -> SpinLockGuard<'_, T> {
-    if nested {
-        if let Some(g) = lock.try_lock() {
-            return g;
-        }
-        // SAFETY: the holder is this CPU's interrupted outer print.
-        unsafe { lock.force_unlock() };
-    }
-    lock.lock()
-}
-
 pub fn print(args: fmt::Arguments) {
-    let g = lock();
-    let _ = take(&serial::SERIAL, g.nested).write_fmt(args);
-    if let Some(c) = take(&console::CONSOLE, g.nested).as_mut() {
+    let _g = lock();
+    // SAFETY: only the owning CPU touches WRITING.
+    if unsafe { WRITING.get().replace(true) } {
+        return;
+    }
+    // Others take these two without the print lock, and give them back soon.
+    let _ = serial::SERIAL.lock().write_fmt(args);
+    if let Some(c) = console::CONSOLE.lock().as_mut() {
         let _ = c.write_fmt(args);
     }
+    // SAFETY: as above.
+    unsafe { *WRITING.get() = false };
 }
 
 /// Prints in `rgb` on the console (plain text on serial).
