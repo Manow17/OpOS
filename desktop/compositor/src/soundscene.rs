@@ -49,8 +49,11 @@ fn thumb(r: [i32; 4], percent: i32) -> [i32; 4] {
 }
 
 impl Run<'_> {
+    /// The shell takes the light off what the cursor left when it gets to run,
+    /// which on a busy host is later than a scene counts as quiet.
     fn rest(&mut self) {
         self.move_to(REST.0, REST.1);
+        self.wait_ms(400);
         self.settle();
     }
 

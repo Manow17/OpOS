@@ -18,7 +18,7 @@ use opos_gpu_apps::{STILL, native};
 use std::env;
 use std::fs;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How far a channel may be from the host's picture: sines and roots may
 /// differ in the last bits.
@@ -27,6 +27,8 @@ const NEAR: u8 = 2;
 const CORNER: i32 = 10;
 /// Longer than any animation of the desktop.
 const SETTLED: Duration = Duration::from_millis(900);
+/// How long a closed window may keep its last picture.
+const GOES: Duration = Duration::from_secs(10);
 /// How long two programs draw beside an animating desktop, in seconds.
 const LONG: u64 = 120;
 /// The virtual keys the programs know.
@@ -164,6 +166,19 @@ impl Desk<'_> {
         number(line, "memory=")
     }
 
+    /// The same once it is no more than `empty`, or after [`GOES`]: a window
+    /// that closes takes its program's last picture along until it is gone.
+    fn memory_back(&mut self, empty: u64) -> Result<u64, String> {
+        let end = Instant::now() + GOES;
+        loop {
+            let left = self.memory()?;
+            if left <= empty || Instant::now() > end {
+                return Ok(left);
+            }
+            sleep(Duration::from_millis(200));
+        }
+    }
+
     /// Starts a program and waits for its pictures; its client area.
     fn start(&mut self, (name, [l, t, w, h]): (&str, [i32; 4])) -> Result<Area, String> {
         self.order(&format!("start {name} {l} {t} {w} {h}"))?;
@@ -281,7 +296,7 @@ fn beside(desk: &mut Desk) -> Result<String, String> {
         desk.order(&format!("close {name}"))?;
         desk.order(&format!("ended {name}"))?;
     }
-    let left = desk.memory()?;
+    let left = desk.memory_back(empty)?;
     if left > empty || without <= empty {
         return Err(format!("GPU memory: {empty} bytes before the programs, {without} with two, {left} after all"));
     }
@@ -322,7 +337,7 @@ fn long(desk: &mut Desk) -> Result<String, String> {
         desk.order(&format!("close {name}"))?;
         desk.order(&format!("ended {name}"))?;
     }
-    let left = desk.memory()?;
+    let left = desk.memory_back(empty)?;
     if left > empty {
         return Err(format!("{left} bytes of GPU memory are left, {empty} were before"));
     }
