@@ -158,6 +158,8 @@ pub struct Window {
     pub preview: Rect,
     /// The shell hook was told it is on the screen (HSHELL_WINDOWCREATED).
     pub announced: bool,
+    /// Those that present its pictures.
+    pub chains: crate::gpu::chain::Links,
 }
 
 /// A hot key (RegisterHotKey): WM_HOTKEY goes to `hwnd` (0: the thread
@@ -670,6 +672,7 @@ impl Wm {
             min_rect: [0; 4],
             preview: [0; 4],
             announced: false,
+            chains: Default::default(),
         };
         p.hwnd = u64::from(hwnd);
         p.wndproc = w.wndproc;
