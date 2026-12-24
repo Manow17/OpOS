@@ -77,12 +77,10 @@ impl Fence {
         self.inner.core.wait(self.point(value), timeout)
     }
 
-    /// Has a Win32 event set once the value is reached; at once if it is, or
-    /// if the device is lost.
+    /// Has a Win32 event set once the value is reached, or once the device is
+    /// known to be lost; at once if one of them has happened.
     pub fn event(&self, value: u64, event: usize) -> Result<(), Error> {
-        let core = &self.inner.core;
-        let value = if core.look().is_some() { 0 } else { value };
-        core.system.event(self.point(value), event as u64)
+        self.inner.core.event(&self.inner, value, event as u64)
     }
 
     pub(crate) fn point(&self, value: u64) -> Point {

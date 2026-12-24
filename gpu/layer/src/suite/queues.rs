@@ -136,7 +136,10 @@ pub fn lost(make: Make) {
     let picture = chain.next().unwrap();
     let never = r.device.fence(0).unwrap();
     assert!(r.device.lost().is_none());
-    // One thread waits already.
+    // One thread waits already, and an event.
+    let early = event();
+    never.event(3, early).unwrap();
+    assert!(!set(early));
     let waiter = Thread::start({
         let never = never.clone();
         move || assert_eq!(never.wait(1, -1), Ok(true))
@@ -149,6 +152,7 @@ pub fn lost(make: Make) {
     // It stays lost.
     *r.watch.lost.lock() = None;
     assert!(r.device.lost().is_some());
+    assert!(set(early));
 
     let gone = Some(Error::Lost);
     let desc = r.color.desc;
@@ -176,8 +180,9 @@ pub fn lost(make: Make) {
     let event = event();
     never.event(100, event).unwrap();
     assert!(set(event));
-    // SAFETY: the test's own event.
+    // SAFETY: the test's own events.
     unsafe { NtClose(event) };
+    unsafe { NtClose(early) };
     let watch = r.watch.clone();
     drop((r, queue, list, chain, never));
     watch.assert_over();

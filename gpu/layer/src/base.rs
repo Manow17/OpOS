@@ -1,12 +1,14 @@
 //! What everything made from a device shares and keeps alive: the system,
 //! the back end, and where the device's memory lies.
 
+use crate::fence::Counter;
 use crate::heap::Heap;
 use crate::sync::Lock;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use opos_gputypes::backend::{Backend, Purpose, System};
+use opos_gputypes::backend::{Backend, Point, Purpose, System};
 use opos_gputypes::{Buffer, Error, Memory, Owner};
 use opos_winabi::gpu as abi;
 
@@ -24,11 +26,13 @@ pub struct Core {
     heaps: Lock<BTreeMap<u64, Weak<Heap>>>,
     lost: AtomicBool,
     state: Lock<Option<abi::DeviceState>>,
+    /// Events that wait for a fence's value, for the loss to set.
+    events: Lock<Vec<(Weak<Counter>, u64, u64)>>,
 }
 
 impl Core {
     pub fn new(system: Arc<dyn System>, back: Arc<dyn Backend>) -> Arc<Core> {
-        Arc::new(Core { back, system, memories: Lock::default(), read_only: Lock::default(), heaps: Lock::default(), lost: AtomicBool::new(false), state: Lock::default() })
+        Arc::new(Core { back, system, memories: Lock::default(), read_only: Lock::default(), heaps: Lock::default(), lost: AtomicBool::new(false), state: Lock::default(), events: Lock::default() })
     }
 
     // -------------------------------------------------------- loss ----
@@ -52,6 +56,30 @@ impl Core {
     fn lose(&self, state: abi::DeviceState) {
         self.state.lock().get_or_insert(state);
         self.lost.store(true, Ordering::Release);
+        // The work that would have reached their values may never come.
+        let events = core::mem::take(&mut *self.events.lock());
+        for (fence, value, event) in events {
+            if let Some(fence) = fence.upgrade()
+                && self.system.value(fence.handle) < value
+            {
+                let _ = self.system.event(Point { fence: fence.handle, value: 0 }, event);
+            }
+        }
+    }
+
+    /// Has an event set at a fence's value, or when the device is lost.
+    pub fn event(&self, fence: &Arc<Counter>, value: u64, event: u64) -> Result<(), Error> {
+        {
+            let mut events = self.events.lock();
+            if events.len() == events.capacity() {
+                events.retain(|(f, v, _)| f.upgrade().is_some_and(|f| self.system.value(f.handle) < *v));
+            }
+            events.push((Arc::downgrade(fence), value, event));
+        }
+        // One lost before this looks for itself; one lost after it finds
+        // the event in the list.
+        let value = if self.look().is_some() { 0 } else { value };
+        self.system.event(Point { fence: fence.handle, value }, event)
     }
 
     /// Passes a result on, and remembers the loss it may speak of.
