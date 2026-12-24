@@ -185,11 +185,29 @@ impl Select<'_> {
                 self.choose(Arg::ud(0), r)
             }
             Bin::Div => self.divided(a, b),
-            // Of two zeros it is the first that counts, and the hardware's
-            // smaller one takes the second.
-            Bin::Min if b.imm().is_some() && !zero(b) => self.least(true, f, a, b),
-            Bin::Min => self.least(true, f, b, a),
-            Bin::Max => self.least(false, f, a, b),
+            Bin::Min | Bin::Max => {
+                let small = op == Bin::Min;
+                let other = |a: Arg| a.imm().is_some() && !zero(a);
+                // Of two zeros it is the first that counts, but the hardware
+                // has -0 below +0 (vol 9 p.442). A number that is none meets
+                // no second one.
+                if other(b) {
+                    return self.least(small, f, a, b);
+                }
+                if other(a) {
+                    return self.least(small, f, b, a);
+                }
+                // A comparison with a NaN fails and gives the constant.
+                let (r, by) = if let Some(b) = b.imm() {
+                    (Arg::f(0f32.copysign(f32::from_bits(b))), if small { test::NOT_GREATER } else { test::NOT_LESS })
+                } else {
+                    (self.least(small, f, a, b), test::EQUAL)
+                };
+                // Choosing keeps a denormal; the sum makes it a zero of its sign.
+                let first = self.op(Opcode::Add, f, &[a, Arg::f(-0.0)]);
+                self.compare(by, f, a, b);
+                self.choose(first, r)
+            }
             _ => unreachable!("the checker lets floats have no other"),
         }
     }
