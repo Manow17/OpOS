@@ -1,4 +1,4 @@
-//! The scenes of the desktop's 127 reference pictures, as `scenes.txt` has
+//! The scenes of the desktop's 128 reference pictures, as `scenes.txt` has
 //! them, with pixels made up here: their lists pass the graphics layer's
 //! checks over a back end that draws nothing, and the software GPU draws
 //! what the CPU does.
@@ -95,12 +95,12 @@ fn build((head, layers): &(&'static str, Vec<&str>)) -> (&'static str, Scene) {
 
 /// (A picture made later needs none.)
 #[test]
-fn they_are_those_of_the_127_pictures() {
+fn they_are_those_of_the_128_pictures() {
     let mut names: Vec<&str> = desktops().iter().map(|(head, _)| head.split(' ').next().unwrap()).collect();
     names.iter().for_each(|n| assert!(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../tests/golden/{n}.png")).exists(), "{n} is no picture"));
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), 127);
+    assert_eq!(names.len(), 128);
 }
 
 #[test]
