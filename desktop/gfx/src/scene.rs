@@ -193,7 +193,8 @@ impl Layer {
         }
     }
 
-    fn shows(&self) -> bool {
+    /// True if any of it is on the screen.
+    pub fn shows(&self) -> bool {
         // (An image with no pixels shows nothing, scaled or not.)
         let empty = match &self.content {
             Content::Image(i) => i.width == 0 || i.height == 0,
@@ -209,7 +210,7 @@ impl Layer {
     }
 
     /// The part of the screen the layer can change.
-    fn extent(&self) -> Rect {
+    pub fn extent(&self) -> Rect {
         match (self.content.size(), self.dest) {
             (_, Some(d)) => d,
             (Some((w, h)), None) => self.rect.intersect(&Rect::new(self.rect.x0, self.rect.y0, w as i32, h as i32)),
@@ -217,7 +218,8 @@ impl Layer {
         }
     }
 
-    fn radius_used(&self) -> u32 {
+    /// The corners' radius on the screen: no more than half a side.
+    pub fn radius_used(&self) -> u32 {
         let s = self.screen_rect();
         clamp_radius(self.radius, s.width() as u32, s.height() as u32)
     }
@@ -238,7 +240,7 @@ impl Layer {
     }
 
     /// The glass area on the screen.
-    fn glass_area(&self) -> Rect {
+    pub fn glass_area(&self) -> Rect {
         if self.glass.is_empty() || !self.shows() {
             return Rect::EMPTY;
         }
@@ -247,7 +249,7 @@ impl Layer {
 
     /// The glass area on the screen as it is at full size (where a scaled
     /// layer is going), and as it is now.
-    fn full_glass_area(&self) -> Rect {
+    pub fn full_glass_area(&self) -> Rect {
         let g = self.glass_area();
         if g.is_empty() || self.dest.is_none() {
             return g;
@@ -256,7 +258,7 @@ impl Layer {
     }
 
     /// True if the layer hides everything below it in `r`.
-    fn covers_opaquely(&self, r: &Rect) -> bool {
+    pub fn covers_opaquely(&self, r: &Rect) -> bool {
         if !self.shows() || self.opacity != 255 || self.dest.is_some() {
             return false;
         }
