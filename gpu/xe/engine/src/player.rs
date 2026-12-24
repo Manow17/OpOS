@@ -59,6 +59,9 @@ pub struct Player {
     pub resets: Mutex<BTreeMap<u32, u32>>,
 }
 
+/// What an engine saves of itself in a context.
+const OWN_PART: u64 = 0x5AFE;
+
 impl Player {
     pub fn new() -> Arc<Player> {
         let side = |base| Side { base, ..Side::default() };
@@ -69,6 +72,11 @@ impl Player {
     pub fn irq(&self) -> bool {
         let on = self.regs.read(MASTER) & MASTER_ON != 0;
         on && self.told(&self.sides.lock().unwrap()) != 0
+    }
+
+    /// Whether a fault is there that nobody was told of.
+    pub fn has_faulted(&self) -> bool {
+        self.sides.lock().unwrap().iter().any(|s| s.events & EVENT_CATASTROPHE != 0)
     }
 
     pub fn step(&self) {
@@ -112,6 +120,9 @@ impl Player {
         let at = self.global((r.low & !4095) + 4096 + 4 * 4);
         self.memory.write(at, u64::from(r.head) << 32 | 0x34);
         self.memory.flush(at, 8);
+        let own = self.global((r.low & !4095) + 4096 + 0x140);
+        self.memory.write(own, OWN_PART);
+        self.memory.flush(own, 8);
     }
 
     fn advance(&self, s: &mut Side) {
@@ -133,6 +144,11 @@ impl Player {
                 let (low, high) = s.list.remove(0);
                 let image = low & !4095;
                 assert_eq!(low & 0x1F9, 0x119, "a descriptor");
+                assert_eq!(high >> 29, if s.base == RENDER { 0 } else { 3 }, "the engine's class");
+                assert_eq!(self.saved(image, 8) >> 29, 0, "a ring's address");
+                let own = self.memory.read(self.global(image + 4096 + 0x140));
+                let expected = if own == OWN_PART { 1 << 16 } else { 1 << 16 | 1 };
+                assert_eq!(self.saved(image, 2), expected, "whether the engine's own part is loaded: it holds {own:#x}");
                 s.running = Some(Running { low, high, head: self.saved(image, 4), tail: self.saved(image, 6) });
             }
             return;

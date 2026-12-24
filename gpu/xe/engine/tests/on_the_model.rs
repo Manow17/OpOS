@@ -5,6 +5,7 @@
 use opos_xe::{Frames, GlobalTable, Mmio, Xe, XeFault};
 use opos_xe_model::Model;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 const ROCKET_LAKE: u32 = 0x4C8A;
@@ -52,29 +53,34 @@ impl Frames for Memory {
     }
 }
 
-/// The registers, with every write noted, and the memory whose clock sets the
-/// model going.
+/// The registers, with what was written last to each, and the memory whose
+/// clock sets the model going.
 struct World {
     memory: Arc<Memory>,
     model: Arc<Model>,
-    writes: Mutex<Vec<(u32, u32)>>,
+    writes: Mutex<BTreeMap<u32, u32>>,
     wrong: Mutex<Vec<String>>,
+    /// Steps since the driver last wrote a register.
+    quiet: AtomicU32,
 }
 
 impl World {
     fn new() -> Arc<World> {
         let memory = Arc::new(Memory::default());
-        Arc::new(World { model: Model::new(memory.clone(), ROCKET_LAKE, None), memory, writes: Mutex::default(), wrong: Mutex::default() })
+        Arc::new(World { model: Model::new(memory.clone(), ROCKET_LAKE, None), memory, writes: Mutex::default(), wrong: Mutex::default(), quiet: AtomicU32::new(0) })
     }
 
     fn start(self: &Arc<World>) -> Arc<Xe> {
-        Xe::start(self.clone(), self.clone(), GlobalTable::over(self.clone()), ROCKET_LAKE, 4).unwrap()
+        let xe = Xe::start(self.clone(), self.clone(), GlobalTable::over(self.clone()), ROCKET_LAKE, 4);
+        xe.unwrap_or_else(|e| panic!("{e:?}: {:#x?}", self.model.breaches()))
     }
 
-    /// Ten microseconds.
+    /// Ten microseconds; a hundred, as in the kernel, where the driver has
+    /// done nothing but wait for a millisecond.
     fn step(&self) {
-        *self.memory.clock.lock().unwrap() += 100;
-        self.model.step(100, &mut |_| {});
+        let time = if self.quiet.fetch_add(1, Ordering::Relaxed) < 100 { 100 } else { 1000 };
+        *self.memory.clock.lock().unwrap() += time;
+        self.model.step(time, &mut |_| {});
     }
 }
 
@@ -86,7 +92,8 @@ impl Mmio for World {
         if let Err(why) = is_allowed(&*self.model, reg) {
             self.wrong.lock().unwrap().push(format!("{reg:#x} = {value:#x}: {why}"));
         }
-        self.writes.lock().unwrap().push((reg, value));
+        self.writes.lock().unwrap().insert(reg, value);
+        self.quiet.store(0, Ordering::Relaxed);
         self.model.write(reg, value);
     }
 }
@@ -228,6 +235,12 @@ impl Rig {
         self.xe.submit(queue, serial, CODE + at, p.len() as u64 * 4).unwrap();
     }
 
+    /// No rule of the manual was broken, but by the jobs that fault.
+    fn no_breach(&self) {
+        let all: Vec<_> = self.world.model.breaches().into_iter().filter(|b| b.address != NOWHERE).collect();
+        assert!(all.is_empty(), "{all:#x?}");
+    }
+
     fn step(&self) {
         self.world.step();
         if self.world.model.irq() {
@@ -263,7 +276,10 @@ fn every_write_is_allowed_and_awake() {
         assert_eq!(r.ends(1), [(q, 1, Ok(()))]);
         assert_eq!(Frames::read(&*r.world, d.data + 8), 1);
         r.submit(&mut d, q, 2, Batch::Fault, 0);
-        assert_eq!(r.ends(1), [(q, 2, Err(XeFault::Page(NOWHERE)))]);
+        // The manual tells where to read bits 47:44 of the address (vol 2c-1
+        // p.906), and of no others.
+        let ends = r.ends(1);
+        assert!(matches!(ends[..], [(queue, 2, Err(XeFault::Page(at)))] if queue == q && at >> 44 == NOWHERE >> 44), "{ends:x?}");
         r.xe.reset().unwrap();
         r.submit(&mut d, q, 3, Batch::Hang, 0);
         for _ in 0..200_000 {
@@ -276,10 +292,11 @@ fn every_write_is_allowed_and_awake() {
         r.xe.kill(q);
         r.xe.free_space(d.space);
     }
+    r.no_breach();
     let wrong = r.world.wrong.lock().unwrap();
     assert!(wrong.is_empty(), "{} writes: {:#?}", wrong.len(), &wrong[..wrong.len().min(20)]);
     // Memory kinds and the L3's shares take every bit.
-    let last: BTreeMap<u32, u32> = r.world.writes.lock().unwrap().iter().copied().collect();
+    let last = r.world.writes.lock().unwrap().clone();
     let lasts = |reg: &u32| (0x4000..0x4100).contains(reg) || (0xB020..0xB0A0).contains(reg);
     let kept: Vec<(u32, u32)> = last.into_iter().filter(|(reg, _)| lasts(reg)).collect();
     assert_eq!(kept.len(), 64 + 32);
@@ -363,6 +380,7 @@ fn resets_at_random(seed: u64, times: u32) {
             resets += 1;
         }
         check(&devices);
+        r.no_breach();
     }
     // What is left ends too, once what hangs is struck.
     for _ in 0..200 {

@@ -1881,8 +1881,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Twenty-two of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
-are done: 1 to 19 and 22 to 24. Nothing draws on a real GPU yet.
+Twenty-three of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
+are done: 1 to 20 and 22 to 24. Nothing draws on a real GPU yet.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1963,9 +1963,9 @@ are done: 1 to 19 and 22 to 24. Nothing draws on a real GPU yet.
   the software GPU does; the 74th needs 64-bit floats and is refused.
 - **Xe-LP's kernel driver** (piece 20): with a documented chip (Rocket Lake's
   UHD 730, 750, P750 and their kind) it adds an adapter; a relative (UHD 770)
-  needs `opos.gpu=try`. Not finished: it passes its own tests, its checks on
-  the model are still open. It has never run on a chip. What only the chip can
-  settle is a table in ARCHITECTURE.md, "Intel Xe-LP".
+  needs `opos.gpu=try`. The kernel's twelve tests of an engine pass over it on
+  the model of the chip, which finds no rule of the manual broken. It has never
+  run on a chip. What only the chip can settle is a table in ARCHITECTURE.md, "Intel Xe-LP".
 
 Known gaps:
 

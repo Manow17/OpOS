@@ -18,6 +18,7 @@ pub mod rig;
 
 use super::{TestResult, Tests};
 use crate::gpu::{abi, test};
+use crate::mm::PAGE_SIZE;
 use alloc::vec::Vec;
 use rig::Rig;
 
@@ -52,6 +53,10 @@ pub trait Commands: Sync {
     /// Whether another device's job may go by while one waits for memory.
     fn lets_by(&self) -> bool {
         false
+    }
+    /// The bits of a fault's address that the engine tells: its page.
+    fn fault_bits(&self) -> u64 {
+        !(PAGE_SIZE - 1)
     }
 }
 

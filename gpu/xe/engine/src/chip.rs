@@ -5,7 +5,7 @@ use crate::regs::*;
 use crate::workarounds;
 use crate::{Frames, Mmio, kinds};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use opos_gputypes::Error;
 
 /// Longest answers to a wake request, to "stand still" and "be ready", and
@@ -41,6 +41,10 @@ pub struct Figures {
 pub struct Chip {
     pub mmio: Arc<dyn Mmio>,
     pub frames: Arc<dyn Frames>,
+    /// What each engine told by interrupts, until somebody looks.
+    events: [AtomicU32; 2],
+    /// Somebody is reading the events' registers, which only one may.
+    reading: AtomicBool,
 }
 
 /// An engine to set up: its registers, and the global address of the page it
@@ -51,6 +55,10 @@ pub struct Engine {
 }
 
 impl Chip {
+    pub fn new(mmio: Arc<dyn Mmio>, frames: Arc<dyn Frames>) -> Chip {
+        Chip { mmio, frames, events: [const { AtomicU32::new(0) }; 2], reading: AtomicBool::new(false) }
+    }
+
     pub fn read(&self, reg: u32) -> u32 {
         self.mmio.read(reg)
     }
@@ -63,10 +71,12 @@ impl Chip {
     pub fn until(&self, reg: u32, us: u64, there: impl Fn(u32) -> bool) -> bool {
         let end = self.frames.now() + us * 10;
         loop {
+            // (Whoever was interrupted for long looks once more.)
+            let late = self.frames.now() > end;
             if there(self.read(reg)) {
                 return true;
             }
-            if self.frames.now() > end {
+            if late {
                 return false;
             }
             core::hint::spin_loop();
@@ -169,13 +179,41 @@ impl Chip {
 
     /// Notes what the engines tell, from the interrupt: true if they do.
     /// Takes no lock.
-    pub fn take_events(&self, events: &[AtomicU32; 2]) -> bool {
+    pub fn interrupt(&self) -> bool {
+        // (Who reads already turns the interrupt on again at its end.)
+        self.reading.swap(true, Ordering::Acquire) || self.read_events()
+    }
+
+    /// What the engines told since the last call.
+    pub fn take_events(&self) -> [u32; 2] {
+        self.events.each_ref().map(|e| e.swap(0, Ordering::AcqRel))
+    }
+
+    /// Whether they told anything since.
+    pub fn has_events(&self) -> bool {
+        self.events.iter().any(|e| e.load(Ordering::Acquire) != 0)
+    }
+
+    /// The faults of one engine that were told until now, by an interrupt or
+    /// not yet: they are nobody else's to see.
+    pub fn take_faults(&self, unit: usize) -> u32 {
+        while self.reading.swap(true, Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        self.read_events();
+        self.events[unit].fetch_and(!EVENT_FAULTS, Ordering::AcqRel) & EVENT_FAULTS
+    }
+
+    /// For who has set `reading`.
+    fn read_events(&self) -> bool {
         // In the manual's order (vol 13 p.54-56): off, look, serve each engine,
-        // then clear, then on.
+        // then clear, then on. One that does not answer is not cleared: it
+        // would be lost.
         self.write(MASTER, 0);
         let here = self.read(MASTER) & MASTER_ENGINES != 0;
         let told = if here { self.read(ENGINES) } else { 0 };
-        for (bit, to) in [(ENGINES_RENDER, &events[0]), (ENGINES_COPY, &events[1])] {
+        let mut heard = 0;
+        for (bit, to) in [(ENGINES_RENDER, &self.events[0]), (ENGINES_COPY, &self.events[1])] {
             if told & bit == 0 {
                 continue;
             }
@@ -184,11 +222,14 @@ impl Chip {
                 let events = self.read(IDENTITY);
                 to.fetch_or(events & 0xFFFF, Ordering::AcqRel);
                 self.write(IDENTITY, events);
+                heard |= bit;
             }
         }
-        if told != 0 {
-            self.write(ENGINES, told);
+        if heard != 0 {
+            self.write(ENGINES, heard);
         }
+        // (In this order: an interrupt that comes at once must find it free.)
+        self.reading.store(false, Ordering::Release);
         self.write(MASTER, MASTER_ON);
         here
     }
@@ -213,7 +254,7 @@ mod tests {
 
     fn chip() -> (Arc<Recorder>, Chip) {
         let r = Recorder::new();
-        (r.clone(), Chip { mmio: r, frames: Memory::new() })
+        (r.clone(), Chip::new(r, Memory::new()))
     }
 
     #[test]
@@ -270,16 +311,20 @@ mod tests {
     #[test]
     fn an_interrupt_in_order() {
         let (r, c) = chip();
-        let events = [const { AtomicU32::new(0) }; 2];
         r.put(ENGINES, 1 << 15 | 1);
-        assert!(!c.take_events(&events));
+        assert!(!c.interrupt());
         assert_eq!(r.writes(), [(0x19_0010, 0), (0x19_0010, 1 << 31)]);
         r.answer(MASTER, 1);
         r.answer(IDENTITY, IDENTITY_VALID | 0x101);
-        assert!(c.take_events(&events));
+        assert!(c.interrupt());
         let one = |bit| [(0x19_0070, bit), (0x19_0060, 1 << 31 | 0x101)];
         let all = [&[(0x19_0010, 0)][..], &one(1), &one(1 << 15), &[(0x19_0018, 0x8001), (0x19_0010, 1 << 31)]].concat();
         assert_eq!(r.writes(), all);
-        assert_eq!(events.map(|e| e.into_inner()), [0x101; 2]);
+        assert_eq!((c.take_events(), c.has_events()), ([0x101; 2], false));
+        // Events that cannot be read are not cleared.
+        r.answer(IDENTITY, 0x101);
+        assert!(c.interrupt());
+        assert!(r.writes().iter().all(|w| w.0 != ENGINES && w.0 != IDENTITY));
+        assert!(!c.has_events());
     }
 }

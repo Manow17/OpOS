@@ -2217,7 +2217,7 @@ device or display setting is changed, and no test opens a window on it.
     *Exit:* host tests written from the manual's own examples and rules; an
     entry taken away without a flush is still used, and noticed; random
     writes and batches give errors, no panic.
-20. **Xe-LP's kernel driver.** `opos-xe` and `kernel/src/drivers/xe.rs`:
+20. **Xe-LP's kernel driver.** *Done.* `opos-xe` and `kernel/src/drivers/xe.rs`:
     finding the chip, waking it, memory kinds, workarounds with their places
     in the manual, tables, contexts, submission, interrupts, resets, figures.
     *Side by side:* starting and workarounds; tables; contexts and

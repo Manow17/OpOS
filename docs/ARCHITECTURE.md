@@ -7405,7 +7405,11 @@ As built, the driver (piece 20, `opos-xe` and `drivers/xe.rs`):
   context, which goes before all others: once its empty job has ended, every
   other context is saved and the caches are dropped. An engine that does not
   get there in 500 ms (20 ms if it is in the very queue that ends) is started
-  again, and only the job it was in is lost. `opos-xe` never sleeps: `ask_...`
+  again, and only the job it was in is lost. A job that lets nobody by has 2.5 s
+  from its beginning, so that the kernel's rule of two seconds comes first. A
+  queue without jobs ends at once; its memory stays until the engine has left it.
+  One killed with jobs on the GPU's thread may wait those 2.5 s for a job of
+  another program; if that one hangs, no reset is charged to its program. `opos-xe` never sleeps: `ask_...`
   gives a ticket and `settled` says when it is done.
 * `drivers/xe.rs` has one spinlock around `opos-xe`. The interrupt takes no
   lock: it notes events and wakes the thread `gpu-xe`. Ends are told with no
@@ -7441,7 +7445,8 @@ says nothing; each is one constant or function:
 | Threads of vertex shaders on small chips | 192 | `device` |
 | Lower half of a fault's address | CEB8h, by the name of CEBCh | `regs.rs` |
 | How finely compute jobs are interrupted (20E4h[2:1]) | never written | `regs.rs` |
-| A new context's own part | zeros, which are MI_NOOPs | `context.rs` |
+| A new context's own part | what the engine saved of its first context, the driver's | `context.rs` |
+| Not restoring a context's own part | bit 0 of CTXT_SR_CTL, by its namesake in MI_SET_CONTEXT | `regs.rs` |
 
 As built, the probe (piece 22, `probe/`, `opos-probe`), shared by the kernel
 and xtask: text in pages with a checksum, the QR code (ISO/IEC 18004, level
@@ -7681,7 +7686,7 @@ pub struct Waited { pub index: u32, pub reserved: u32 } // the first reached; ST
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct FenceEvent { pub fence: u64, pub value: u64, pub event: u64 } // set once, at once if reached
 #[repr(C)] #[derive(Clone, Copy)]
-pub struct DeviceState { pub state: u32, pub queue: u32, pub address: u64 } // DEVICE_*, of a fault
+pub struct DeviceState { pub state: u32, pub queue: u32, pub address: u64 } // DEVICE_*, of a fault: the engine may tell only its upper bits
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct AskFigures { pub adapter: u32, pub reserved: u32, pub process: u64 } // 0: all processes
 #[repr(C)] #[derive(Clone, Copy)]

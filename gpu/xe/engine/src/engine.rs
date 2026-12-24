@@ -22,7 +22,7 @@
 
 use crate::chip::{Chip, Engine};
 use crate::commands::{self, Job};
-use crate::context::{Context, PLACES};
+use crate::context::{Context, PLACES, Saved};
 use crate::regs::*;
 use crate::space::Space;
 use crate::table::GlobalTable;
@@ -42,10 +42,16 @@ const MS: u64 = 10_000;
 /// waiting, and how long one of a queue that is being ended.
 const PATIENCE: u64 = 500 * MS;
 const PATIENCE_ENDED: u64 = 20 * MS;
+/// What the job that the engine is in may take in all, if others wait for its
+/// end: few commands let the engine be taken from it (vol 8 p.11). The kernel
+/// gives a job up after two seconds, and is to be the first.
+const GIVEN_UP: u64 = 2500 * MS;
 /// A job that has run this long is the one a reset is for.
 const LONG: u64 = 1000 * MS;
 /// An idle engine whose contexts all wait is given them again after this.
 const AGAIN: u64 = MS;
+/// How long an engine takes to leave its last context, in microseconds.
+const LEAVE_US: u64 = 10_000;
 
 /// The numbers a context may have (vol 2d p.276); the last is the hardware's.
 const NUMBERS: u32 = 0x7FF;
@@ -83,6 +89,9 @@ struct Queue {
     closed: bool,
     /// An engine may know its image.
     loaded: bool,
+    /// Closed with no job left: forgotten once the engine has run this job of
+    /// the driver's, or was reset since (the number of resets before).
+    leaving: Option<(u64, u32)>,
 }
 
 impl Queue {
@@ -97,21 +106,25 @@ impl Queue {
         (self.context.address() | priority << 9 | 1 << 8 | 3 << 3 | 1, self.name())
     }
 
-    /// As the engine reports it: its class, and its number.
+    /// As the engine reports it: its class (vol 13 p.52), and its number.
     fn name(&self) -> u32 {
-        (self.unit as u32) << 29 | self.number << 5
+        [0, 3][self.unit] << 29 | self.number << 5
     }
 }
 
-/// An engine that stands still by itself: why, and whether it answers.
+/// An engine that stands still by itself: whether it answers, and in whose
+/// job. That job has ended already.
 #[derive(Clone, Copy)]
 struct Stopped {
     catastrophe: bool,
+    queue: Option<u32>,
 }
 
 struct Unit {
     engine: Engine,
     own: u32,
+    /// What its contexts begin with, once it has run one.
+    saved: Option<Saved>,
     /// What it was given last.
     list: Vec<u32>,
     stopped: Option<Stopped>,
@@ -158,6 +171,8 @@ pub struct Units {
     last: u32,
     last_number: u32,
     ended: Vec<(u32, u64, Result<(), XeFault>)>,
+    /// Spaces given back that a queue which is leaving still has.
+    freed: Vec<u32>,
 }
 
 impl Units {
@@ -168,6 +183,7 @@ impl Units {
         let unit = |base, reports| Unit {
             engine: Engine { base, reports },
             own: 0,
+            saved: None,
             list: Vec::new(),
             stopped: None,
             drained: false,
@@ -179,7 +195,7 @@ impl Units {
         };
         let units = [unit(RENDER, reports), unit(COPY, reports + 4096)];
         let registers = commands::registers(&*chip.mmio);
-        let mut u = Units { chip, page, table, spaces: BTreeMap::new(), queues: BTreeMap::new(), units, registers, last: 0, last_number: 0, ended: Vec::new() };
+        let mut u = Units { chip, page, table, spaces: BTreeMap::new(), queues: BTreeMap::new(), units, registers, last: 0, last_number: 0, ended: Vec::new(), freed: Vec::new() };
         for unit in &u.units {
             u.chip.set_up_engine(&unit.engine);
         }
@@ -190,13 +206,32 @@ impl Units {
         Ok(u)
     }
 
+    /// Keeps what the engines saved of their first contexts, the driver's own,
+    /// once these have run a job of nothing.
+    pub fn learn(&mut self) -> Result<(), Error> {
+        for i in 0..self.units.len() {
+            let u = &mut self.units[i];
+            if !self.chip.until(u.engine.base + LIST_STATUS, LEAVE_US, |v| v & (LIST_ACTIVE | LIST_LEFT) == 0) {
+                return Err(Error::Lost);
+            }
+            u.saved = self.queues.get(&u.own).map(|q| q.context.saved());
+            let own = u.own;
+            self.renew(own);
+        }
+        Ok(())
+    }
+
     fn next(&mut self) -> u32 {
         self.last += 1;
         self.last
     }
 
-    /// Its queues are gone.
+    /// Its queues were killed.
     pub fn free_space(&mut self, space: u32) {
+        if self.queues.values().any(|q| q.space == space) {
+            self.freed.push(space);
+            return;
+        }
         let gone = self.spaces.remove(&space);
         if self.units.iter().any(|u| u.dead) {
             // Whether an engine still reads its tables nobody can say.
@@ -217,9 +252,9 @@ impl Units {
         let mut numbers = (1..=NUMBERS).map(|n| (self.last_number + n) % NUMBERS);
         let number = numbers.find(|n| !self.queues.values().any(|q| q.number == *n)).ok_or(Error::NoMemory)?;
         let base = self.units[unit].engine.base;
-        let context = Context::new(&self.chip, &self.table, base, top)?;
+        let context = Context::new(&self.chip, &self.table, base, top, self.units[unit].saved.as_ref())?;
         let id = self.next();
-        let queue = Queue { unit, rank, space, top, context, number, jobs: VecDeque::with_capacity(ROOM), places: 0, begun: 0, over: 0, closed: false, loaded: false };
+        let queue = Queue { unit, rank, space, top, context, number, jobs: VecDeque::with_capacity(ROOM), places: 0, begun: 0, over: 0, closed: false, loaded: false, leaving: None };
         self.queues.insert(id, queue);
         self.last_number = number;
         Ok(id)
@@ -308,10 +343,11 @@ impl Units {
     pub fn look(&mut self, events: [u32; 2]) {
         self.collect();
         for (unit, events) in events.into_iter().enumerate() {
-            if events & (EVENT_FAULT | EVENT_ERROR | EVENT_CATASTROPHE) != 0 {
+            if events & EVENT_FAULTS != 0 {
                 self.fault(unit, events);
             }
         }
+        self.forget_left();
         let now = self.chip.frames.now();
         for i in 0..self.units.len() {
             let left = self.queues.values().any(|q| q.unit == i && !q.closed && !q.jobs.is_empty());
@@ -361,6 +397,11 @@ impl Units {
         }
     }
 
+    /// Whether there are jobs that nobody was told of.
+    pub fn has_ended(&self) -> bool {
+        !self.ended.is_empty()
+    }
+
     /// The jobs that have ended since the last call.
     pub fn take_ended(&mut self) -> Vec<(u32, u64, Result<(), XeFault>)> {
         core::mem::take(&mut self.ended)
@@ -384,20 +425,26 @@ impl Units {
         if self.units[unit].stopped.is_some() {
             return;
         }
+        let told = self.ended.len();
+        self.note_fault(unit, events);
+        if self.ended.len() == told {
+            // Nobody will ask for the reset.
+            self.restart(unit);
+        }
+    }
+
+    /// Ends the job that a fault is for.
+    fn note_fault(&mut self, unit: usize, events: u32) {
         let high = self.chip.read(FAULT_HIGH);
         let address = if events & (EVENT_FAULT | EVENT_CATASTROPHE) != 0 && high & FAULT_VALID != 0 {
             u64::from(high & 0xF) << 44 | u64::from(self.chip.read(FAULT_LOW)) << 12
         } else {
             0
         };
-        self.units[unit].stopped = Some(Stopped { catastrophe: events & (EVENT_FAULT | EVENT_CATASTROPHE) != 0 });
-        let told = self.ended.len();
-        if let Some(q) = self.running(unit) {
+        let queue = self.running(unit);
+        self.units[unit].stopped = Some(Stopped { catastrophe: events & (EVENT_FAULT | EVENT_CATASTROPHE) != 0, queue });
+        if let Some(q) = queue {
             self.strike(q, XeFault::Page(address));
-        }
-        if self.ended.len() == told {
-            // Nobody will ask for the reset.
-            self.restart(unit);
         }
     }
 
@@ -442,7 +489,9 @@ impl Units {
             self.load(unit);
         }
         let number = self.queues.get(&own)?.places;
-        Some((number, restarts, self.chip.frames.now() + patience))
+        let running = self.running(unit).and_then(|q| self.queues.get(&q)?.jobs.front()?.begun);
+        let over = running.filter(|_| patience == PATIENCE).map_or(0, |begun| begun + GIVEN_UP);
+        Some((number, restarts, over.max(self.chip.frames.now() + patience)))
     }
 
     /// Ends a queue: see [`settled`](Self::settled).
@@ -451,8 +500,14 @@ impl Units {
         let mut waits = [None; 2];
         if let Some(q) = self.queues.get_mut(&queue) {
             q.closed = true;
-            if q.loaded {
-                let unit = q.unit;
+            let (unit, empty) = (q.unit, q.jobs.is_empty());
+            if q.loaded && empty {
+                // It does nothing any more: nobody need wait until the engine
+                // is out of it. (The kernel's thread that looks for jobs that
+                // hang must not be held up by one.)
+                let leaving = self.fence(unit, PATIENCE).map(|(number, restarts, _)| (number, restarts));
+                self.queues.entry(queue).and_modify(|q| q.leaving = leaving);
+            } else if q.loaded {
                 let mine = self.running(unit) == Some(queue);
                 waits[unit] = self.fence(unit, if mine { PATIENCE_ENDED } else { PATIENCE });
             }
@@ -521,7 +576,8 @@ impl Units {
             self.restart(i);
         }
         match t.what {
-            What::Kill(queue) => self.remove(queue),
+            What::Kill(queue) if self.queues.get(&queue).is_some_and(|q| q.leaving.is_none()) => self.remove(queue),
+            What::Kill(_) => {}
             What::Unbind => {}
             What::Reset => {
                 for i in 0..self.units.len() {
@@ -533,8 +589,25 @@ impl Units {
             What::Probe if t.waits.iter().flatten().zip(&self.units).any(|(w, u)| u.restarts != w.1) => return Some(Err(Error::Lost)),
             What::Probe => {}
         }
+        self.forget_left();
         let dead = self.units.iter().any(|u| u.dead);
         Some(if dead { Err(Error::Lost) } else { Ok(()) })
+    }
+
+    /// Forgets the queues that were leaving and that no engine has any more,
+    /// and their spaces.
+    fn forget_left(&mut self) {
+        let is_out = |(number, restarts): (u64, u32), unit: &Unit| unit.dead || unit.restarts != restarts || self.queues.get(&unit.own).is_none_or(|own| own.context.ended() >= number);
+        let out: Vec<u32> = self.queues.iter().filter(|(_, q)| q.leaving.is_some_and(|l| is_out(l, &self.units[q.unit]))).map(|(id, _)| *id).collect();
+        if out.is_empty() {
+            return;
+        }
+        for id in out {
+            self.remove(id);
+        }
+        for space in core::mem::take(&mut self.freed) {
+            self.free_space(space);
+        }
     }
 
     /// Forgets a queue that no engine has any more.
@@ -571,8 +644,14 @@ impl Units {
     /// if it has begun; all others are not.
     fn restart(&mut self, unit: usize) {
         self.collect();
-        let running = self.running(unit);
-        let catastrophe = self.units[unit].stopped.is_some_and(|s| s.catastrophe);
+        // It may stand for a fault that no interrupt has told of.
+        let faults = self.chip.take_faults(unit);
+        if faults != 0 && self.units[unit].stopped.is_none() {
+            self.note_fault(unit, faults);
+        }
+        let stopped = self.units[unit].stopped;
+        let running = stopped.map_or_else(|| self.running(unit), |s| s.queue);
+        let catastrophe = stopped.is_some_and(|s| s.catastrophe);
         let own = self.units[unit].own;
         let engine = &self.units[unit].engine;
         let base = engine.base;
@@ -584,13 +663,16 @@ impl Units {
             self.chip.set_up_engine(engine);
             self.chip.drop_addresses(base);
         }
+        // Told later, a fault from before would be taken for another's.
+        self.chip.take_faults(unit);
         let u = &mut self.units[unit];
         u.restarts += 1;
         u.dead = started.is_err();
         (u.stopped, u.drained) = (None, false);
         if let Some(id) = running {
-            // A fault has struck its job already.
-            self.strike(id, XeFault::Hung);
+            if stopped.is_none() {
+                self.strike(id, XeFault::Hung);
+            }
             self.renew(id);
         }
         self.renew(own);
@@ -602,7 +684,7 @@ impl Units {
     fn renew(&mut self, queue: u32) {
         let Some(q) = self.queues.get_mut(&queue) else { return };
         let head = q.jobs.front().map_or(q.places, |j| j.number - 1);
-        q.context.renew(q.top, head, q.places);
+        q.context.renew(q.top, head, q.places, self.units[q.unit].saved.as_ref());
     }
 
     /// Whether no queue has a job.

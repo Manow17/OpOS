@@ -2,17 +2,15 @@
 //! p.5, 6). The driver writes the part of the ring and the page table, which
 //! are what a new image must have (vol 8 p.4).
 //!
-//! The engine's own part begins as zeros and is the engine's from the first
-//! change of contexts on. Vol 8 p.6 lets software fill that part, though it
-//! would rather have the engine skip it, by a bit whose place no manual gives.
-//! The part is a list of commands that load registers, with MI_NOOP between
-//! them (vol 9 p.54-63), and a zero is an MI_NOOP (vol 2a p.1025): nothing is
-//! loaded, and the ring sets what a batch needs. No page says in so many words
-//! that a part of zeros will do.
+//! The rest is the engine's own part, which no driver can make up. As vol 8
+//! p.6 has it, each engine makes the first itself: it is told not to load that
+//! part of the first context it runs ([`NOT_RESTORED`]), and saves it when it
+//! leaves the context. What it saved ([`Saved`]) is where every later context
+//! begins.
 
 use crate::chip::Chip;
 use crate::commands::PLACE;
-use crate::regs::RENDER;
+use crate::regs::{RENDER, clear, set};
 use crate::table::GlobalTable;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -44,6 +42,14 @@ const START: u32 = 0x38;
 const RING_CONTROL: u32 = 0x3C;
 const TOP: u32 = 0x270;
 const TAIL_WORD: u64 = 6;
+/// Bytes of the ring's part (vol 8 p.5: five lines of 64).
+const RING_PART: u64 = 0x140;
+/// In CONTROL, whose upper half chooses the bits: the engine's own part is
+/// not loaded.
+const NOT_RESTORED: u32 = 1 << 0;
+
+/// An engine's own part as it saved it once, to begin others with.
+pub struct Saved(Vec<u64>);
 
 pub struct Context {
     chip: Arc<Chip>,
@@ -60,7 +66,7 @@ struct Mapped {
 }
 
 impl Mapped {
-    fn new(chip: &Chip, table: &GlobalTable, pages: usize) -> Result<Mapped, Error> {
+    fn new(chip: &Chip, pages: usize, map: impl FnOnce(&[u64]) -> Result<u32, Error>) -> Result<Mapped, Error> {
         let mut m = Mapped { frames: Vec::with_capacity(pages), at: 0 };
         for _ in 0..pages {
             match chip.frames.take() {
@@ -68,7 +74,7 @@ impl Mapped {
                 None => break,
             }
         }
-        let mapped = if m.frames.len() == pages { table.map(&m.frames, false) } else { Err(Error::NoMemory) };
+        let mapped = if m.frames.len() == pages { map(&m.frames) } else { Err(Error::NoMemory) };
         match mapped {
             Ok(at) => m.at = at,
             Err(e) => {
@@ -91,11 +97,11 @@ impl Mapped {
 }
 
 impl Context {
-    /// With the page table at `top`.
-    pub fn new(chip: &Arc<Chip>, table: &Arc<GlobalTable>, base: u32, top: u64) -> Result<Context, Error> {
+    /// With the page table at `top`. Without a `Saved` it is an engine's first.
+    pub fn new(chip: &Arc<Chip>, table: &Arc<GlobalTable>, base: u32, top: u64, saved: Option<&Saved>) -> Result<Context, Error> {
         let render = base == RENDER;
-        let ring = Mapped::new(chip, table, RING_PAGES)?;
-        let image = match Mapped::new(chip, table, if render { RENDER_PAGES } else { COPY_PAGES }) {
+        let ring = Mapped::new(chip, RING_PAGES, |f| table.map_ring(f))?;
+        let image = match Mapped::new(chip, if render { RENDER_PAGES } else { COPY_PAGES }, |f| table.map(f, false)) {
             Ok(i) => i,
             Err(e) => {
                 let mut ring = ring;
@@ -105,11 +111,21 @@ impl Context {
             }
         };
         let c = Context { chip: chip.clone(), table: table.clone(), image, ring, render };
-        for f in &c.image.frames {
-            c.chip.frames.flush(*f, PAGE);
-        }
-        c.write_ring_part(top, 0, 0);
+        c.chip.frames.flush(c.image.frames[0], PAGE);
+        c.renew(top, 0, 0, saved);
         Ok(c)
+    }
+
+    /// The engine's own part. The engine must have left the context.
+    pub fn saved(&self) -> Saved {
+        let frames = &*self.chip.frames;
+        let mut words = Vec::with_capacity((self.image.frames.len() - 1) * (PAGE / 8) as usize);
+        for f in &self.image.frames[1..] {
+            frames.flush(*f, PAGE);
+            words.extend((0..PAGE).step_by(8).map(|at| frames.read(f + at)));
+        }
+        words[..(RING_PART / 8) as usize].fill(0);
+        Saved(words)
     }
 
     /// Its global address: what a list names it by.
@@ -153,20 +169,20 @@ impl Context {
 
     /// Makes the image new, for a context whose engine's state is lost: it
     /// goes on at place `head`. Batches rely on nothing that is lost.
-    pub fn renew(&self, top: u64, head: u64, tail: u64) {
-        for f in &self.image.frames[1..] {
-            for at in (0..PAGE).step_by(8) {
-                self.chip.frames.write(f + at, 0);
+    pub fn renew(&self, top: u64, head: u64, tail: u64, saved: Option<&Saved>) {
+        for (i, f) in self.image.frames[1..].iter().enumerate() {
+            for at in 0..(PAGE / 8) as usize {
+                let word = saved.map_or(0, |s| s.0[i * (PAGE / 8) as usize + at]);
+                self.chip.frames.write(f + at as u64 * 8, word);
             }
             self.chip.frames.flush(*f, PAGE);
         }
-        self.write_ring_part(top, head, tail);
+        self.write_ring_part(top, head, tail, saved.is_none());
     }
 
-    fn write_ring_part(&self, top: u64, head: u64, tail: u64) {
+    fn write_ring_part(&self, top: u64, head: u64, tail: u64, first: bool) {
         let ring = [
-            // (All bits of it are chosen by its upper half: none.)
-            (CONTROL, 0),
+            (CONTROL, if first { set(NOT_RESTORED) } else { clear(NOT_RESTORED) }),
             (HEAD, offset(head)),
             (TAIL, offset(tail)),
             (START, self.ring.at),

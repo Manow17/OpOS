@@ -266,6 +266,9 @@ impl Driver {
         loop {
             let settled = self.xe.lock().settled(&ticket);
             if let Some(how) = settled {
+                // It may have seen ends that no interrupt tells of any more.
+                self.there.store(true, Ordering::Release);
+                self.wake.wake_all();
                 return how;
             }
             sched::sleep_us(LOOK_US);
@@ -441,17 +444,23 @@ impl Drop for XeQueue {
 // --------------------------------------------------------------- a model --
 
 #[cfg(not(feature = "xe-model"))]
-mod model {
+pub mod model {
     pub fn init() {
         kwarn!("Xe: this kernel was built without the model");
+    }
+
+    pub fn broken() -> Option<alloc::string::String> {
+        None
     }
 }
 
 /// The driver on a model of the chip, which a thread and the driver's own
 /// waiting set going.
 #[cfg(feature = "xe-model")]
-mod model {
+pub mod model {
     use super::*;
+    use alloc::format;
+    use alloc::string::String;
     use opos_xe_model::Model;
 
     /// A UHD Graphics 750.
@@ -459,6 +468,14 @@ mod model {
     /// The most time it goes on at once (100 ns).
     const STEP: u64 = 1000;
     const IDLE_US: u64 = 10_000;
+    /// Where the manual tells of faults, which jobs may meet.
+    const FAULTS: &str = "6:26";
+    /// The first of the manual's rules that was broken.
+    static BROKEN: SpinLock<Option<String>> = SpinLock::new(None);
+
+    pub fn broken() -> Option<String> {
+        BROKEN.lock().clone()
+    }
 
     struct Modelled {
         model: Arc<Model>,
@@ -542,6 +559,10 @@ mod model {
         loop {
             if m.step() {
                 driver.interrupt();
+            }
+            if let Some(b) = m.model.breaches().into_iter().find(|b| b.place != FAULTS) {
+                let what = format!("{b:#x?}");
+                BROKEN.lock().get_or_insert(what);
             }
             if driver.xe.lock().idle() {
                 let until = crate::arch::cpu::rdtsc() + time::us_to_ticks(IDLE_US);
