@@ -65,10 +65,3 @@ pub fn step(run: &Run) -> Result<String, String> {
     }
     Err(failed.join("\n"))
 }
-
-/// The report's line for what piece `piece` has still to bring.
-pub fn absent(what: &str, piece: u8) -> String {
-    let line = format!("{what}: not there yet (piece {piece})\n");
-    print!("    {line}");
-    line
-}

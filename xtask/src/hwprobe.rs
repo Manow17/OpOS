@@ -396,7 +396,6 @@ mod tests {
     /// Every register of the list is one the model has room for, and those
     /// that make the picture read as they were recorded.
     #[test]
-    #[ignore = "waits: 19"]
     fn the_model_takes_the_recording() {
         use opos_xe::Mmio;
         let value = |r: u32| r.wrapping_mul(0x9E37_79B9);
