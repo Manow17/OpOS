@@ -589,11 +589,12 @@ dependencies = [
 name = "opos-render-gpu"
 version = "0.1.0"
 dependencies = [
- "opos-crew",
  "opos-gfx",
  "opos-gpu",
  "opos-gputypes",
  "opos-shader",
+ "opos-soft",
+ "opos-texture",
  "opos-winabi",
 ]
 

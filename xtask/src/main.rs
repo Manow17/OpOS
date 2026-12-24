@@ -392,7 +392,7 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("Graphics layer tests on the host (lists and their rules, lifetimes, the scenes against WARP's pictures, the compositor's GPU renderer, the crew)", &["opos-gpu", "opos-gpuscenes", "opos-render-gpu", "opos-crew"]),
     ("Intel Xe-LP tests on the host (encodings, the compiler, state and batches, the driver on the model of the engine, the simulator)", &["opos-xe-isa", "opos-xe-compiler", "opos-xe-user", "opos-xe", "opos-xe-model", "opos-xe-eu"]),
     ("Screen data tests on the host (EDID)", &["opos-edid"]),
-    ("Runtime library tests on the host (formatting and scanning, mathematics, the heap, PE files and resources, unwinding, locales, DLL names)", &["opos-rtl"]),
+    ("Runtime library tests on the host (formatting and scanning, mathematics, the heap, PE files and resources, unwinding, locales, DLL names; the allocator of the DLLs)", &["opos-rtl", "opos-dllmem"]),
 ];
 
 /// Features only the host's tests want: a package and `package/feature`.
@@ -560,7 +560,7 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
 /// The desktop step on `display`.
 fn desktop(q: &qemu::Qemu, iso: &Path, dir: &Path, display: qemu::Display) -> Result<String, String> {
     step(&format!("Desktop on {}: compositor scenes compared with reference images (QMP screenshots), frame times", display.backend()));
-    gui::run(q, iso, dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display)
+    gui::run(q, iso, dir, &golden_dir(), TEST_MEMORY_MB, TEST_CPUS, display, &gui::How::default())
 }
 
 /// A normal boot: the time to OPOS-READY.

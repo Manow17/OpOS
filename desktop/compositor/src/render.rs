@@ -25,7 +25,6 @@ pub trait Renderer {
     fn picture(&mut self, display: &Display, out: &mut Vec<u32>);
 }
 
-#[allow(dead_code)] // The CPU's never is (the GPU's: Phase 8, piece 13).
 pub struct Lost;
 
 pub enum When {

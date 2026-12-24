@@ -237,7 +237,6 @@ impl Display {
 
     /// Shows a picture that lies in GPU memory, once it is drawn, without
     /// copying it here (OpPresentMemory). Returns the NTSTATUS.
-    #[allow(dead_code)] // The GPU renderer's (Phase 8, piece 13).
     pub fn present_memory(&mut self, p: &PresentMemory) -> i32 {
         // SAFETY: a valid structure; the kernel checks what it names.
         unsafe { sys::OpPresentMemory(self.handle, p) }
