@@ -138,6 +138,7 @@ impl Device {
             devices.iter().position(|d| Arc::ptr_eq(d, self)).map(|i| devices.swap_remove(i))
         };
         drop(gone);
+        super::chain::device_ending(self);
     }
 
     fn queue(self: &Arc<Self>, p: &Process, how: &abi::NewQueue) -> Result<abi::QueueId, NtStatus> {

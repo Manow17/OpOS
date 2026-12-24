@@ -2,6 +2,7 @@
 //! ARCHITECTURE.md, "Windows that present whole pictures", has the design.
 
 use super::Handle;
+use super::device::Device;
 use crate::ntstatus::*;
 use crate::proc::Process;
 use alloc::sync::Arc;
@@ -11,3 +12,6 @@ pub fn ioctl(h: &Handle, p: &Arc<Process>, code: u32, inp: &[u8], out: &mut [u8]
     let _ = (h, p, code, inp, out);
     Err(NOT_SUPPORTED) // piece 15
 }
+
+/// A device ends, and its chains with it.
+pub fn device_ending(_: &Arc<Device>) {} // piece 15
