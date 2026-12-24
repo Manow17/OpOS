@@ -102,6 +102,7 @@ pub fn view(core: &Core, d: &ViewDesc) -> Checked {
             need(!f.depth, "depth is read as R32Float, R32FloatX8, R24UnormX8 or R16Unorm")?;
             need(sees(t.desc.format, *format, *write), "a view in a format of another family")?;
             need(*plane == plane_of(*format), "stencil is plane 1, read as X24G8Uint or X32G8Uint")?;
+            need(*plane == 0 || known(t.desc.format)?.stencil, "a view of stencil its texture has not")?;
             need(t.desc.usage & if *write { usage::STORAGE } else { usage::SAMPLED } != 0, "a view its texture was not made for")?;
             need(*mips >= 1 && mip.checked_add(*mips).is_some_and(|end| end <= t.desc.mips), "mips the texture lacks")?;
             let all = if t.desc.dimension == Dimension::D3 { mip_size(t.desc.depth, *mip) } else { t.desc.layers };

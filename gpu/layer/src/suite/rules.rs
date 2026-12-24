@@ -260,6 +260,10 @@ fn descriptions(r: &Rig, b: &mut Broken, other: &crate::Device) {
     v("depth is read as R32Float, R32FloatX8, R24UnormX8 or R16Unorm", &r.depth, Format::D24UnormS8, same);
     v("a view in a format of another family", color, Format::Rg16Float, same);
     v("stencil is plane 1, read as X24G8Uint or X32G8Uint", &r.depth, Format::X24G8Uint, same);
+    for (of, seen) in [(Format::R24UnormX8, Format::X24G8Uint), (Format::R32FloatX8, Format::X32G8Uint)] {
+        let without = d.texture(&flat(of, 16, 16, SAMPLED)).unwrap();
+        v("a view of stencil its texture has not", &without, seen, set!(plane = 1));
+    }
     v("a view its texture was not made for", &r.samples, unorm, same);
     v("mips the texture lacks", color, unorm, set!(mip = 3, mips = 5));
     v("mips the texture lacks", color, unorm, set!(mip = u32::MAX));
