@@ -237,7 +237,12 @@ static void check_mode(void)
     check(area.right == 1024 && area.bottom == 768, "the work area is on the smaller screen", NULL);
     check(fills(big), "the maximized window is, too", big);
 
-    /* a size on loan */
+    /* a size on loan: nothing is kept yet, so the registry's is the one that
+       comes back */
+    memset(&d, 0, sizeof d);
+    check(set(800, 600, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL && size_is(800, 600), "a size is borrowed", NULL);
+    check(EnumDisplaySettingsW(NULL, ENUM_REGISTRY_SETTINGS, &d) && d.dmPelsWidth == 1024 && d.dmPelsHeight == 768, "the registry has not the borrowed size", NULL);
+    set(1024, 768, 0);
     check(run("lend 800 600") == 0, "the program that borrows a size", NULL);
     for (int i = 0; i < 50 && !size_is(1024, 768); i++) pump(100);
     check(size_is(1024, 768), "the size comes back when its program ends", NULL);

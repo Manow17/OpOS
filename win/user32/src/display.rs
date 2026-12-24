@@ -76,6 +76,8 @@ const PREFERRED: u32 = 1;
 const CURRENT: u32 = 2;
 /// The kernel's: until the program ends (`kernel/src/gui/resize.rs`).
 const TEMPORARY: u32 = 4;
+/// The size that comes back when the program ends that set the one there is.
+const RETURNS: u32 = 8;
 
 // ----------------------------------------------------- the kernel's side ----
 
@@ -281,7 +283,7 @@ unsafe fn enum_settings(device: Option<Vec<u16>>, number: u32, out: *mut u8, ex:
         let now = || all.iter().find(|m| m.flags & CURRENT != 0).copied();
         match number {
             ENUM_CURRENT_SETTINGS => now(),
-            ENUM_REGISTRY_SETTINGS => stored(&all).or_else(now),
+            ENUM_REGISTRY_SETTINGS => stored(&all).or_else(|| all.iter().find(|m| m.flags & RETURNS != 0).copied()).or_else(now),
             n => all.get(n as usize).copied(),
         }
     } else {
