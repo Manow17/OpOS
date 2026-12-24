@@ -38,6 +38,7 @@ map tells the kernel what it can reclaim.
 | `0x0000_0000_0001_0000`–`0x0000_7FFF_FFFE_FFFF` | user space of the running process (below 64 KiB stays unmapped) |
 | `0xFFFF_8000_0000_0000` | direct map of all RAM (1 GiB / 2 MiB pages, RW, NX) |
 | `0xFFFF_C000_0000_0000` | MMIO window, bump-allocated with guard pages |
+| `0xFFFF_C800_0000_0000` | devices' memory that can be given back (`mm/device.rs`), an unmapped page after each mapping |
 | `0xFFFF_E000_0000_0000` | kernel stacks: 128 KiB slots, top 64 KiB mapped, rest is a guard gap |
 | `0xFFFF_F000_0000_0000` | scratch area for self-tests |
 | `0xFFFF_FFFF_8000_0000` | kernel image: text R-X, rodata R--, data/bss RW- |
@@ -7173,6 +7174,17 @@ form](#a-shaders-form-gputypessrcshaderrs-piece-1-opos-shader-passes-it-on)).
 * **There is no shading language.** The compositor's shaders are Rust
   functions over the `Builder`; a text form exists for tests and dumps.
 * **Compiled code is not kept on disk** in this phase.
+
+As built, memory for devices (piece 3):
+
+* Mappings in the window for devices' memory are not global, so one shootdown of
+  all processors takes them back, also the page tables that became empty.
+* A program's page keeps its cache kind in its state byte: private memory has the
+  one it was reserved with, a view its section's. What only a view asks for shows
+  in `VirtualQuery` until a page is touched, and becomes true for a copy of a page
+  that nobody had touched. So no frame is ever mapped in two ways.
+* The kernel's direct map stays cached: code that reads or writes a frame of an
+  uncached section there calls `vmm::flush_lines` around it.
 
 As built, the passes (piece 6, `opos-shader-passes`):
 

@@ -2035,7 +2035,7 @@ device or display setting is changed, and no test opens a window on it.
    on four threads: no panic, no page of the other reachable, none leaked. A
    system call's instructions, counted with `-icount`, unchanged within 1 in
    100.
-3. **Memory for devices.** BARs of 4 GiB and more (today such a BAR
+3. **Memory for devices.** *Done.* BARs of 4 GiB and more (today such a BAR
    vanishes), mapping a part of a BAR, giving a mapping back, cache kinds in
    programs' mappings (SEC_WRITECOMBINE, SEC_NOCACHE, PAGE_WRITECOMBINE), an
    interrupt on a chosen processor.
