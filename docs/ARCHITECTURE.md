@@ -7763,8 +7763,8 @@ pub const SAMPLER_BYTES: usize = 16; // one sampler in a sampler heap
 pub const ROOT_WORDS: usize = 80;
 /// Kinds of memory in Xe-LP's state, numbers of the table the kernel fills.
 pub mod mocs {
-    pub const CACHED: u8 = 1;
-    pub const UNCACHED: u8 = 2;
+    pub const CACHED: u8 = 2;
+    pub const UNCACHED: u8 = 3;
     pub const SCREEN: u8 = 61; // the hardware's own
 }
 
