@@ -645,7 +645,9 @@ dependencies = [
 name = "opos-shader-passes"
 version = "0.1.0"
 dependencies = [
+ "opos-gfx",
  "opos-gputypes",
+ "opos-render-gpu",
  "opos-scene-shaders",
  "opos-shader",
 ]

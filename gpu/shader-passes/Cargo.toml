@@ -16,3 +16,5 @@ opos-shader = { path = "../shader" }
 [dev-dependencies]
 opos-shader = { path = "../shader", features = ["random"] }
 opos-scene-shaders = { path = "../scenes/shaders" }
+opos-render-gpu = { path = "../../desktop/render-gpu" }
+opos-gfx = { path = "../../desktop/gfx" }
