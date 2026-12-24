@@ -1,6 +1,7 @@
-//! What the harness checks (`gpuchain.exe` starts `opcomp desktop checks`;
-//! nothing turns it on later): that no picture changes between its first
-//! reading and its release, and how long one takes from `ready` to the screen.
+//! What the harness checks (`gpuchain.exe` and `gpudesk.exe` start `opcomp
+//! desktop checks`; nothing turns it on later): that no picture changes
+//! between its first reading and its release, and how long one takes from
+//! `ready` to the screen.
 
 use crate::{say, sys};
 use opos_gfx::Frame;
