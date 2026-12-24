@@ -333,6 +333,8 @@ int main(int argc, char **argv)
         int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
         ShowWindow(window(L"Maximized", 60, 60, 500, 300, WS_OVERLAPPEDWINDOW), SW_MAXIMIZE);
         SendMessageW(window(L"Snapped", 80, 80, 500, 300, WS_OVERLAPPEDWINDOW | WS_VISIBLE), WM_SYSCOMMAND, SC_SNAP, VK_RIGHT);
+        /* What lies beyond the screen is not drawn, until the screen grows. */
+        window(L"Wide", 40, h - 180, 6000, 120, WS_POPUP | WS_VISIBLE);
         window(L"Corner", w - 420, h - 340, 400, 240, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
         say("showing");
         while (GetMessageW(&m, NULL, 0, 0) > 0) DispatchMessageW(&m);
