@@ -10,7 +10,7 @@ mod surface;
 use common::*;
 use opos_gputypes::Error;
 use opos_xe_eu::memory::Memory;
-use opos_xe_eu::message::{Bases, Outputs, Pixels, Seat, World};
+use opos_xe_eu::message::{Bases, Outputs, Pixels, Seat, Table, World};
 use opos_xe_eu::state::surface::{STENCIL, Surface, Tile};
 use opos_xe_eu::textures::Textures;
 use opos_xe_isa::{Num, Operand};
@@ -50,7 +50,7 @@ fn ask(ram: &Ram, seat: &mut Seat, a: Ask) -> Result<Vec<[u32; 8]>, Error> {
     let memory = Memory::new(ram);
     let textures = Textures::new();
     let bases = Bases { general_size: 1 << 32, ..Bases::default() };
-    let world = World { memory: &memory, textures: &textures, bases, table: TABLE, samplers: 0x2000 };
+    let world = World { memory: &memory, textures: &textures, bases, table: Table::new(TABLE as u32, None, false, 0), samplers: 0x2000 };
     let mut registers = fresh();
     registers[60..90].fill([0xee; 32]);
     let words = |r: &[u32; 8]| -> [u8; 32] { r.map(u32::to_le_bytes).as_flattened().try_into().unwrap() };
@@ -107,7 +107,7 @@ fn an_answer_on_the_message_itself() {
     ram.words(DATA, &core::array::from_fn::<u32, 64, _>(|n| n as u32 * 4));
     let memory = Memory::new(&ram);
     let textures = Textures::new();
-    let world = World { memory: &memory, textures: &textures, bases: Bases::default(), table: TABLE, samplers: 0 };
+    let world = World { memory: &memory, textures: &textures, bases: Bases::default(), table: Table::new(TABLE as u32, None, false, 0), samplers: 0 };
     let mut registers = fresh();
     put(&mut registers, 60, Num::Ud, &core::array::from_fn::<u64, 16, _>(|n| 252 - 4 * n as u64));
     let i = send(PORT1, 16, Operand::whole(59), 0, [(60, 2), (0, 0)]);

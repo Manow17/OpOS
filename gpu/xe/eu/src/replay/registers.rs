@@ -11,6 +11,10 @@ const ENGINE: u32 = 0x2000;
 const GENERAL: u32 = 0x2600; // sixteen of eight bytes
 const SOURCES: [u32; 2] = [0x2400, 0x2408];
 const PREDICATE: u32 = 0x2418;
+const GT_MODE: u32 = 0x7008;
+/// CACHE_MODE_0 and 1, GT_MODE: the upper half says which bits of the lower
+/// one are written.
+const MASKED: [u32; 3] = [0x7000, 0x7004, GT_MODE];
 
 #[derive(Default)]
 pub struct Registers {
@@ -28,7 +32,14 @@ impl Registers {
     }
 
     fn set(&mut self, register: u32, value: u32) {
-        self.values.insert(register, value);
+        let kept = if MASKED.contains(&register) { self.get(register) & !(value >> 16) & 0xffff } else { 0 };
+        let taken = if MASKED.contains(&register) { value & value >> 16 } else { value };
+        self.values.insert(register, kept | taken);
+    }
+
+    /// Whether binding tables lie at multiples of 256 bytes.
+    pub fn aligns_tables(&self) -> bool {
+        bits(self.get(GT_MODE), 10, 10) == 1
     }
 
     pub fn long(&self, register: u32) -> u64 {

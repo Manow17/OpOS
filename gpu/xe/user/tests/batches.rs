@@ -61,16 +61,19 @@ fn ends(list: &[Told]) {
     assert!(has(&list[1], STALL | COLOR | DEPTH | DEPTH_STALL | TILES | DATA) && list[1].words[0] & HDC != 0, "{:x?}", list[1]);
     // The 3D pipeline, with the bits that let these two be written.
     assert_eq!((list[2].code(), list[2].words[0] & 0x303), (SELECT, 0x300));
+    // Binding tables at multiples of 256 bytes: with a pool, only then are
+    // their entries 32 bits, as wide as the surface states' region (9:522).
+    assert_eq!(list[3].words, [0x1100_0001, 0x7008, 1 << 26 | 1 << 10]);
     // Bases and the mode are only taken in there (14:5).
-    let base = &list[3].words;
-    assert_eq!((list[3].code(), base.len()), (BASE, 22), "2a:1256");
+    let base = &list[4].words;
+    assert_eq!((list[4].code(), base.len()), (BASE, 22), "2a:1256");
     for at in [1, 4, 6, 8, 10, 12, 13, 14, 15, 16, 19] {
         assert_eq!(base[at] & 1, 1, "word {at} is not taken in");
     }
-    assert_eq!(list[4].code(), COMPUTE_MODE);
+    assert_eq!(list[5].code(), COMPUTE_MODE);
     // What was read by the old bases is forgotten, once all is done (9:41).
-    assert!(has(&list[5], STALL) && list[5].words[1] & INVALID == 0);
-    assert!(has(&list[6], STALL | INVALID));
+    assert!(has(&list[6], STALL) && list[6].words[1] & INVALID == 0);
+    assert!(has(&list[7], STALL | INVALID));
     assert!(list.iter().rev().any(|t| has(t, STALL | COLOR | DEPTH | TILES | DATA) && t.words[1] >> 14 & 3 == 1), "it does not end written back");
 }
 

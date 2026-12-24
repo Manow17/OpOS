@@ -17,6 +17,8 @@ use opos_xe_model::decode::{self, order::Order};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+const GT_MODE: u32 = 0x7008;
+
 /// The device's memory as piece 24 reads it.
 struct Seen<'a>(&'a Space);
 
@@ -81,6 +83,10 @@ fn engine(space: &Space, queue: u32, address: u64, crew: &dyn Crew) {
             if worked && matches!(told.words[0] >> 23, 0x29 | 0x2e | 0x0a) {
                 replay(&mut state, &mut open);
                 worked = false;
+            }
+            // How binding tables lie is state like any other.
+            if told.words.starts_with(&[0x1100_0001, GT_MODE]) {
+                open.push((true, packet));
             }
             return;
         }

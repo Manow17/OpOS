@@ -186,9 +186,8 @@ impl Replay<'_> {
         let kind = bits(w[0], 26, 24) << 8 | bits(w[0], 23, 16);
         match (bits(w[0], 28, 27), kind) {
             (0, 0x101) => self.bases(exact(w)?),
-            (0, 0x102) | (1, 0x104) => {}
+            (0, 0x102 | 0x105) | (1, 0x104) => {}
             (1, 0x00b) => self.state.keep(kind, w)?,
-            (0, 0x105) => self.media.mode(exact::<2>(w)?[1]),
             (2, 0x000) => self.media.front(w)?,
             (2, 0x001) => self.media.constants(exact(w)?, self.bases.dynamic),
             (2, 0x002) => self.media.descriptors(exact(w)?, self.bases.dynamic),
@@ -196,8 +195,7 @@ impl Replay<'_> {
             (2, 0x105) => {
                 let words = exact(w)?;
                 if bits(w[0], 8, 8) == 0 || self.registers.allows() {
-                    let bases = Bases { tables: self.state.pool.unwrap_or(0), ..self.bases };
-                    self.media.walk(&words, &bases, &self.memory, &self.textures, &self.registers, self.crew)?;
+                    self.media.walk(&words, self.state.pool, &self.bases, &self.memory, &self.textures, &self.registers, self.crew)?;
                 }
             }
             (3, 0x200) => self.control(exact(w)?)?,

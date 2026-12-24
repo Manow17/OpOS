@@ -8,7 +8,7 @@ use super::planes::Planes;
 use super::state::{self, State};
 use super::vertex::{Primitives, Vertices, vertices};
 use crate::memory::Memory;
-use crate::message::{Bases, World};
+use crate::message::World;
 use crate::state::surface::{Kind, Surface, bits};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -410,10 +410,10 @@ impl Replay<'_> {
         let clip_mask = distances(17, bits(clip, 23, 16), bits(control, 15, 8));
         let cull_mask = distances(20, bits(test, 7, 0), bits(control, 7, 0));
 
-        let bases = Bases { tables: s.pool.unwrap_or(0), ..self.bases };
-        let world = |table, samplers| World { memory: &self.memory, textures: &self.textures, bases, table, samplers };
+        let world = |table, samplers| World { memory: &self.memory, textures: &self.textures, bases: self.bases, table, samplers };
+        let table = |name| s.table(name, self.registers.aligns_tables(), self.bases.surface);
         let samplers = |name| Ok::<_, Error>(u64::from(s.word(name)? & !31));
-        let shaded = vertices(s, d, &world(s.table(state::TABLE_VS)?, samplers(state::SAMPLERS_VS)?), self.crew)?;
+        let shaded = vertices(s, d, &world(table(state::TABLE_VS)?, samplers(state::SAMPLERS_VS)?), self.crew)?;
         let raster = raster(s, samples)?;
         let topology = match shaded.sides {
             1 => Topology::Points,
@@ -442,7 +442,7 @@ impl Replay<'_> {
         (0..count).try_for_each(|n| gives.vertex(n).map(drop))?;
 
         let (depth, reference) = depth_state(s)?;
-        let around = world(s.table(state::TABLE_PS)?, samplers(state::SAMPLERS_PS)?);
+        let around = world(table(state::TABLE_PS)?, samplers(state::SAMPLERS_PS)?);
         let pixel = Shading::new(s, around, &shaded, samples, places, self.crew.threads())?;
 
         // The targets, their surfaces by the shader's binding table.
@@ -456,7 +456,7 @@ impl Replay<'_> {
         let mut targets = Vec::new();
         if let Some(p) = &pixel {
             for &(n, entry) in &p.targets {
-                let surface = world(s.table(state::TABLE_PS)?, 0).entry(entry)?;
+                let surface = world(table(state::TABLE_PS)?, 0).entry(entry)?;
                 if surface.kind == Kind::Null {
                     continue;
                 }

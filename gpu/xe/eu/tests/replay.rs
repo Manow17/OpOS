@@ -384,8 +384,8 @@ fn pixels_killed() {
     assert!(matches!(b.run(), Err(Error::Invalid(_))));
 }
 
-#[test]
-fn constants_and_two_targets() {
+/// Two targets, the shader's colours in constants.
+fn two_targets() -> Batch {
     let mut b = Batch::new();
     rectangle(&mut b, [0.0, 0.0, 64.0, 64.0]);
     b.target(1, &target(RGBA8), TARGET_2);
@@ -402,12 +402,47 @@ fn constants_and_two_targets() {
     b.pixel_shader(&code, &[], 1, 0);
     let flags = b.state[&0x20][6];
     b.state.get_mut(&0x20).unwrap()[6] = flags | 1 << 11;
+    b
+}
+
+fn two_targets_drawn(b: &mut Batch) {
     b.draw(false, [3, 0, 1, 0, 0]);
     let all = b.run().unwrap();
     assert_eq!((all.len(), all[0].len()), (2, 64 * 64 * 4));
     // In the order of the targets' numbers.
     let texels: Vec<[u8; 4]> = all.iter().map(|p| p[400..404].try_into().unwrap()).collect();
     assert_eq!(texels, [[255, 0, 51, 255], [51, 102, 153, 204]]);
+}
+
+#[test]
+fn constants_and_two_targets() {
+    two_targets_drawn(&mut two_targets());
+}
+
+/// The rows of volume 9's table on page 522 that the test above has not.
+#[test]
+fn binding_tables_without_a_pool_and_at_256_bytes() {
+    // No pool: from the surface states' start.
+    let mut b = two_targets();
+    b.wide_table(2);
+    b.set(0x119, &[0; 3]);
+    b.set(0x2a, &[(TABLES - SURFACES) as u32]);
+    two_targets_drawn(&mut b);
+    // GT_MODE's bit 10, with a pool that begins 768 bytes before the table:
+    // the pointer's bits 15 to 5 stand for 18 to 8. The upper half names the
+    // bits that are written.
+    let aligned = |mode: &[u32]| {
+        let mut b = two_targets();
+        b.ram.words(TABLES + 0x1300, &[0, 64]);
+        b.set(0x119, &[(TABLES + 0x1000) as u32 | 1 << 11, 0, 0x4000]);
+        b.set(0x2a, &[0x300 >> 3]);
+        mode.iter().for_each(|m| b.words.extend([0x1100_0001, 0x7008, *m]));
+        b
+    };
+    two_targets_drawn(&mut aligned(&[1 << 26 | 1 << 10]));
+    two_targets_drawn(&mut aligned(&[1 << 26 | 1 << 10, 1 << 16]));
+    let drawn = |mut b: Batch| std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| two_targets_drawn(&mut b)));
+    assert!(drawn(aligned(&[1 << 10])).is_err(), "a bit that its mask does not name");
 }
 
 fn dispatch(b: &mut Batch, code: &[Instr], [threads, constants]: [u32; 2], walker: [u32; 15]) {

@@ -37,8 +37,49 @@ pub struct Bases {
     pub code: u64,
     pub bindless: u64,
     pub bindless_samplers: u64,
-    /// Bytes from which on a table's entries lie; 0: tables are relative to `surface`.
-    pub tables: u64,
+}
+
+/// Where the pool of 3DSTATE_BINDING_TABLE_POOL_ALLOC lies, and its bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Pool {
+    pub base: u64,
+    pub size: u64,
+}
+
+/// A stage's binding table, found and read by the table of volume 9, page
+/// 522.
+#[derive(Clone, Copy, Debug)]
+pub struct Table {
+    /// From the base it counts from: the surface states', or the pool's.
+    pub offset: u32,
+    base: u64,
+    /// Its entries have 16 bits, which stand for bits 21 to 6 of a state's
+    /// place; else 32, for bits 31 to 6.
+    half: bool,
+    /// The pool's bytes: behind them all reads give 0 (2a:19).
+    end: u64,
+}
+
+impl Table {
+    /// `pointer` as a packet holds it; `aligned`: tables lie at multiples of
+    /// 256 bytes (GT_MODE, 2c:1098).
+    pub fn new(pointer: u32, pool: Option<Pool>, aligned: bool, surface: u64) -> Table {
+        // The packet's bits 15 to 5 stand for bits 15:5, 16:6 or 18:8.
+        let up = if aligned { 3 } else { u32::from(pool.is_some()) };
+        let (base, end) = pool.map_or((surface, u64::MAX), |p| (p.base, p.size));
+        Table { offset: (pointer & 0xffe0) << up, base, half: pool.is_some() && !aligned, end }
+    }
+
+    /// Entry `n`: where a state lies, from the surface states' base.
+    fn entry(&self, n: u32, memory: &Memory) -> u64 {
+        let (bytes, at) = (if self.half { 2 } else { 4 }, |bytes| u64::from(self.offset + n * bytes));
+        let at = at(bytes);
+        if at + u64::from(bytes) > self.end {
+            return 0;
+        }
+        let word = memory.word(self.base + (at & !3));
+        if self.half { u64::from(word >> (at & 2) * 8 & 0xffff) << 6 } else { u64::from(word & !63) }
+    }
 }
 
 /// What all threads of a draw or a dispatch share.
@@ -47,7 +88,7 @@ pub struct World<'a> {
     pub textures: &'a Textures,
     pub bases: Bases,
     /// The stage's binding table and its samplers.
-    pub table: u64,
+    pub table: Table,
     pub samplers: u64,
 }
 
@@ -171,9 +212,7 @@ impl World<'_> {
         if n >= 240 {
             return Err(Error::Invalid("a message to a reserved surface"));
         }
-        let table = if self.bases.tables == 0 { self.bases.surface } else { self.bases.tables };
-        let at = self.memory.word(table + self.table + u64::from(n) * 4) & !63;
-        Surface::parse(&self.memory.words(self.bases.surface + u64::from(at)))
+        Surface::parse(&self.memory.words(self.bases.surface + self.table.entry(n, self.memory)))
     }
 }
 

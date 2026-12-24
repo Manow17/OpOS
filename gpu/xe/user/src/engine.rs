@@ -5,6 +5,7 @@ use crate::batch::Batch;
 use crate::caches::{self, flush};
 use crate::forms::*;
 use crate::moves::Written;
+use crate::numbers::{self, reg};
 use crate::place::{Piece, offset};
 use crate::surface::kind;
 use crate::words::Form;
@@ -21,11 +22,16 @@ pub enum Mode {
 
 /// Draws after which the engine has to come to rest once (14:28).
 const DRAWS: u32 = 10;
-/// The room for the first binding tables of a batch, and for more: as much as
-/// their pointers reach.
-const TABLES: [u64; 2] = [0x1000, 0x1_0000];
-/// Bytes of a table: eight targets, at a multiple of 64.
-const TABLE: u64 = 64;
+/// The room for the first binding tables of a batch, and for more; their
+/// pointers reach 512 KiB.
+const TABLES: [u64; 2] = [0x4000, 0x4_0000];
+/// Bytes from one table to the next, as `ALIGNED` wants it; eight targets
+/// take 32 of them.
+const TABLE: u64 = 256;
+/// GT_MODE's bit for tables at multiples of 256 bytes, and the one that lets
+/// it be written (2c:1098). Without it a pool's entries have 16 bits, which
+/// reach only the first 4 MiB of the surface states (9:522).
+const ALIGNED: u32 = 1 << 10 | 1 << 26;
 
 /// Where the parts of a stage's constants and vertices lie in the URB, in its
 /// units of 1 and 8 KiB: constants first, for vertices and for pixels.
@@ -77,6 +83,7 @@ impl Engine {
     pub fn new(mut batch: Batch, scrap: u64) -> Engine {
         flush(&mut batch, scrap, caches::WRITTEN);
         select(&mut batch, Mode::Draw);
+        numbers::set(&mut batch, reg::GT_MODE, ALIGNED);
         // Only taken in when drawing (14:5).
         base(&mut batch);
         batch.put(&state_compute_mode::FORM, |f| {
@@ -154,9 +161,8 @@ impl Engine {
         let (piece, used) = self.tables.as_mut().expect("made above");
         piece.write_words(at, &entries);
         *used = at + TABLE;
-        // With a pool the pointer's bits stand for the next higher ones
-        // (2d:2).
-        Ok((at >> 1) as u32)
+        // The pointer's bits 15 to 5 stand for 18 to 8 (2d:1).
+        Ok((at >> 3) as u32)
     }
 
     /// The state that no draw changes.

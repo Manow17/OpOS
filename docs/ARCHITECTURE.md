@@ -7293,7 +7293,9 @@ it to PCI, interrupts and threads.
 * **A batch relies on nothing:** it begins with a flush that drops the
   state, texture, constant and instruction caches, chooses the 3D pipeline,
   sets the base addresses, the compute mode, the binding tables' pool, the
-  URB's and the constants' shares, and then all the state it uses.
+  URB's and the constants' shares, and then all the state it uses. Binding
+  tables lie at multiples of 256 bytes, which the batch itself switches on
+  in GT_MODE: a pool's entries have only 16 bits otherwise.
 * **Views and samplers are bindless.** The surface and sampler bases are
   one fixed region of 4 GiB for each device; heaps and a pool of border
   colours are bound inside it, so a sampler copied to another heap keeps

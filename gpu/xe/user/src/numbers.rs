@@ -17,6 +17,8 @@ pub mod reg {
     pub const GROUPS: u32 = 0x2500;
     /// Lanes that computed.
     pub const COMPUTED: u32 = 0x2290;
+    /// How binding tables lie, among others.
+    pub const GT_MODE: u32 = 0x7008;
     /// The copy engine's, which jumps ask.
     pub const COPY_RESULT: u32 = 0x2_241c;
 }

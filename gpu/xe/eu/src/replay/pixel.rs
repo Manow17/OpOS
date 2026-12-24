@@ -333,7 +333,7 @@ impl Shading<'_> {
         let p = &self.vertices.primitives[primitive];
         let mut start = [0u32; 16];
         start[0] = u32::from(covers(self.extra)) << 12 | u32::from(gives_depth(self.extra)) << 13;
-        start[4] = self.world.table as u32;
+        start[4] = self.world.table.offset;
         for q in quads {
             start[8] |= sample[4 * q.slot] << (4 * q.slot);
             start[10 + q.slot] = f32::from_bits(x[4 * q.half]) as u32 | (f32::from_bits(y[4 * q.half]) as u32) << 16;

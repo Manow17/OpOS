@@ -128,10 +128,17 @@ impl Batch {
         self.state.insert(kind, three(kind, body));
     }
 
-    /// A binding table's entry, for all stages.
+    /// A binding table's entry, for all stages. The pool's entries have 16
+    /// bits, which stand for bits 21 to 6 of a state's place (9:522).
     pub fn target(&mut self, n: u64, i: &Image, base: u64) {
         self.ram.words(SURFACES + 64 * n, &image(i, base));
-        self.ram.words(TABLES + n * 4, &[64 * n as u32]);
+        self.ram.put(TABLES + n * 2, &(n as u16).to_le_bytes());
+    }
+
+    /// Entries of 32 bits instead, bits 31 to 6 of a state's place: tables at
+    /// multiples of 256 bytes, or no pool.
+    pub fn wide_table(&mut self, entries: u32) {
+        (0..entries).for_each(|n| self.ram.words(TABLES + u64::from(n) * 4, &[64 * n]));
     }
 
     /// The pixels from the first corner to before the second.
