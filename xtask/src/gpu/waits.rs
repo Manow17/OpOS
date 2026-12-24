@@ -132,7 +132,7 @@ pub fn host_tests(packages: &[&str]) -> Result<String, String> {
         let mut sources = Vec::new();
         rust_files(folder, &mut sources)?;
         for c in CHECKS.iter().filter(|c| matches!(c.place, Host(p) if p == *package) && c.missing(MERGED).is_empty()) {
-            if !sources.iter().any(|s| s.contains(c.name)) {
+            if !sources.iter().any(|s| tests(s, c.name)) {
                 wrong.push(format!("{} has all it needs, but no test of {package} names it", c.name));
             }
         }
@@ -159,6 +159,15 @@ pub fn host_tests(packages: &[&str]) -> Result<String, String> {
         report.push_str(&format!("host tests that waited for another piece: {passed} passed, 0 failed\n"));
     }
     Ok(report)
+}
+
+/// Whether a source names a check in a comment above a test.
+fn tests(source: &str, check: &str) -> bool {
+    let mut named = false;
+    source.lines().map(str::trim).any(|l| {
+        named |= l.starts_with("//") && l.contains(check);
+        named && l == "#[test]"
+    })
 }
 
 /// Runs the ignored tests of `package` that are called `tests`.
@@ -264,6 +273,13 @@ mod tests {
         assert!(judge(&[1, 2], &["OPOS-CHECKED 1-ab"]).unwrap_err().contains("1-ab is not in the table"));
         assert_eq!(checks[1].missing(&[1]), [2, 3]);
         assert_eq!(waits_line("3-b", &[2, 3]), "OPOS-WAITS 3-b: 2, 3\n");
+    }
+
+    #[test]
+    fn a_name_without_a_test_is_no_check() {
+        assert!(tests("//! `3-b`.\n\n    #[test]\n    fn a() {}", "3-b"));
+        assert!(!tests("//! `3-b`.\n\nfn a() {}", "3-b") && !tests("#[test]\nfn a() {}\n// 3-b", "3-b"));
+        assert!(!tests("const A: &str = \"3-b\";\n#[test]\nfn a() {}", "3-b"));
     }
 
     /// Every piece that others waited for is merged.
