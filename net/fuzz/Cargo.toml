@@ -22,7 +22,6 @@ opos-texture = { path = "../../gpu/texture" }
 opos-edid = { path = "../../desktop/edid" }
 opos-xe-isa = { path = "../../gpu/xe/isa" }
 opos-xe-model = { path = "../../gpu/xe/model" }
-opos-xe-eu = { path = "../../gpu/xe/eu" }
 
 [[bin]]
 name = "opos-fuzz"

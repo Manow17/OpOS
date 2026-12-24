@@ -61,7 +61,11 @@ pub extern "system" fn start() -> ! {
                 log(format_args!("gpuscenes: this processor has AVX2 or FMA"));
                 false
             } else {
-                draw("10-scenes-without-avx2", &cases().into_iter().filter(|c| PLAIN.contains(&c.name)).collect::<Vec<_>>())
+                let some: Vec<_> = cases().into_iter().filter(|c| PLAIN.contains(&c.name)).collect();
+                if some.len() != PLAIN.len() {
+                    log(format_args!("gpuscenes: only {} of {} scenes have their names", some.len(), PLAIN.len()));
+                }
+                draw("10-scenes-without-avx2", &some) && some.len() == PLAIN.len()
             }
         }
         Some("layer") => layer(),

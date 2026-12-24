@@ -32,10 +32,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// `Mode::flags`: the screen's own choice; the size it has now; until the
-/// caller ends (`OpSetMode`).
+/// caller ends (`OpSetMode`); the size that comes back when a loan ends.
 const PREFERRED: u32 = 1;
 const CURRENT: u32 = 2;
 pub const TEMPORARY: u32 = 4;
+const RETURNS: u32 = 8;
 
 pub const WM_DISPLAYCHANGE: u32 = 0x007E;
 const BITS_PER_PIXEL: u64 = 32;
@@ -81,13 +82,15 @@ pub fn list_modes(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     check_display(p, h)?;
     let now = display::get().ok_or(NO_SUCH_DEVICE)?.screen().mode();
     let modes = display::modes();
+    let returns = LOANS.lock().now.filter(|l| same_size(l.set, now)).map(|l| l.before);
     uaccess::write::<u32>(count, modes.len() as u32)?;
     if (room as u32 as usize) < modes.len() {
         return Err(BUFFER_TOO_SMALL);
     }
     let mut bytes = Vec::with_capacity(modes.len() * MODE_SIZE);
     for (i, &m) in modes.iter().enumerate() {
-        let flags = if i == 0 { PREFERRED } else { 0 } | if same_size(m, now) { CURRENT } else { 0 };
+        let flag = |yes: bool, flag: u32| if yes { flag } else { 0 };
+        let flags = flag(i == 0, PREFERRED) | flag(same_size(m, now), CURRENT) | flag(returns.is_some_and(|r| same_size(m, r)), RETURNS);
         for v in [m.width, m.height, m.refresh_mhz, flags] {
             bytes.extend(v.to_le_bytes());
         }
@@ -117,7 +120,8 @@ pub fn set(mode: ScreenMode, lender: Option<&Arc<Process>>) -> Result<(), NtStat
         loans.now = None;
         return Ok(());
     };
-    let before = loans.now.map_or(before, |l| l.before);
+    // A loan of a size that is no longer there has nothing to bring back.
+    let before = loans.now.filter(|l| same_size(l.set, before)).map_or(before, |l| l.before);
     loans.now = Some(Loan { pid: p.pid, set: mode, before });
     if !loans.watched.contains(&p.pid) {
         loans.watched.push(p.pid);

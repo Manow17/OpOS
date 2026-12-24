@@ -8,7 +8,7 @@ use super::planes::Planes;
 use super::state::{self, State};
 use super::vertex::{Primitives, Vertices, vertices};
 use crate::memory::Memory;
-use crate::message::{Bases, World};
+use crate::message::World;
 use crate::state::surface::{Kind, Surface, bits};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -277,8 +277,8 @@ fn asks_second(b: &Blend) -> bool {
 
 /// The viewports, and what each lets through: its own pixels, the scissor's
 /// and the drawing rectangle's. `moved`: depths may leave the viewport's range,
-/// by a bias or the shader.
-fn views(s: &State, memory: &Memory, dynamic: u64, count: u32, raster: u32, moved: bool) -> Result<(Vec<Viewport>, Vec<[i32; 4]>), Error> {
+/// by a bias or the shader. `banded`: there is a guard band.
+fn views(s: &State, memory: &Memory, dynamic: u64, count: u32, raster: u32, moved: bool, banded: bool) -> Result<(Vec<Viewport>, Vec<[i32; 4]>), Error> {
     let place = |name| Ok::<_, Error>(dynamic + u64::from(s.word(name)? & !31));
     let [_, low, high, origin] = s.get(state::DRAWING_RECTANGLE)?;
     if origin != 0 {
@@ -307,6 +307,20 @@ fn views(s: &State, memory: &Memory, dynamic: u64, count: u32, raster: u32, move
         if bits(raster, 1, 1) == 1 {
             let [low, high] = memory.words(place(state::SCISSORS)? + n * 8);
             area = within(area, whole(low, high));
+        }
+        // Corners behind the band are cut off, so nothing that is seen may lie
+        // there; those within go to the rasterizer, whose numbers end at 32K
+        // (9:209).
+        let band = |low: usize, scale: f32, middle: f32| [v[low], v[low + 1]].map(|end| middle + end * scale);
+        for (axis, [a, b]) in [band(8, sx, x), band(10, sy, y)].into_iter().enumerate() {
+            let (first, last) = (a.min(b), a.max(b));
+            if banded && !(first >= -32768.5 && last <= 32767.5) {
+                return Err(Error::Invalid("a guard band wider than the rasterizer's numbers"));
+            }
+            let seen = area[0] < area[2] && area[1] < area[3];
+            if banded && seen && !(first <= area[axis] as f32 && last >= area[axis + 2] as f32) {
+                return Err(Error::Invalid("a guard band that cuts off what is seen"));
+            }
         }
         scissors.push(area);
     }
@@ -396,6 +410,10 @@ impl Replay<'_> {
         if bits(clip, 31, 31) == 0 || bits(clip, 9, 9) == 1 || bits(clip, 30, 30) == 1 {
             return Err(Error::Unsupported);
         }
+        // Neither the viewport nor the band: any corner goes to the rasterizer.
+        if bits(clip, 28, 28) == 0 && bits(clip, 26, 26) == 0 {
+            return Err(Error::Invalid("corners that nothing holds within the rasterizer's numbers"));
+        }
         let mode = bits(clip, 15, 13);
         if !matches!(mode, 0 | 3) {
             return Err(Error::Unsupported);
@@ -410,10 +428,10 @@ impl Replay<'_> {
         let clip_mask = distances(17, bits(clip, 23, 16), bits(control, 15, 8));
         let cull_mask = distances(20, bits(test, 7, 0), bits(control, 7, 0));
 
-        let bases = Bases { tables: s.pool.unwrap_or(0), ..self.bases };
-        let world = |table, samplers| World { memory: &self.memory, textures: &self.textures, bases, table, samplers };
+        let world = |table, samplers| World { memory: &self.memory, textures: &self.textures, bases: self.bases, table, samplers };
+        let table = |name| s.table(name, self.registers.aligns_tables(), self.bases.surface);
         let samplers = |name| Ok::<_, Error>(u64::from(s.word(name)? & !31));
-        let shaded = vertices(s, d, &world(s.table(state::TABLE_VS)?, samplers(state::SAMPLERS_VS)?), self.crew)?;
+        let shaded = vertices(s, d, &world(table(state::TABLE_VS)?, samplers(state::SAMPLERS_VS)?), self.crew)?;
         let raster = raster(s, samples)?;
         let topology = match shaded.sides {
             1 => Topology::Points,
@@ -436,13 +454,13 @@ impl Replay<'_> {
         let [_, raster_word, ..] = s.get::<5>(state::RASTER)?;
         let extra = s.word(state::PS_EXTRA)?;
         let moved = raster.bias != 0 || raster.bias_slope != 0.0 || pixel::gives_depth(extra);
-        let (views, scissors) = views(s, &self.memory, self.bases.dynamic, viewports + 1, raster_word, moved)?;
+        let (views, scissors) = views(s, &self.memory, self.bases.dynamic, viewports + 1, raster_word, moved, bits(clip, 26, 26) == 1)?;
         let count = (shaded.primitives.len() * shaded.sides) as u32;
         // What a corner lacks is found here, where an error can be told.
         (0..count).try_for_each(|n| gives.vertex(n).map(drop))?;
 
         let (depth, reference) = depth_state(s)?;
-        let around = world(s.table(state::TABLE_PS)?, samplers(state::SAMPLERS_PS)?);
+        let around = world(table(state::TABLE_PS)?, samplers(state::SAMPLERS_PS)?);
         let pixel = Shading::new(s, around, &shaded, samples, places, self.crew.threads())?;
 
         // The targets, their surfaces by the shader's binding table.
@@ -456,7 +474,7 @@ impl Replay<'_> {
         let mut targets = Vec::new();
         if let Some(p) = &pixel {
             for &(n, entry) in &p.targets {
-                let surface = world(s.table(state::TABLE_PS)?, 0).entry(entry)?;
+                let surface = world(table(state::TABLE_PS)?, 0).entry(entry)?;
                 if surface.kind == Kind::Null {
                     continue;
                 }

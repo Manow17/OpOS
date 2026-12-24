@@ -8,10 +8,11 @@ use opos_gputypes::*;
 use opos_shader::run::{Call, LANES, Lanes, Program, interpret};
 use opos_winabi::gpu as abi;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 /// Draws until the device is lost: below 0, it is; `FOR_EVER`, it never is.
-pub struct Life(AtomicI64);
+/// And the most bytes that a piece of memory may have.
+pub struct Life(AtomicI64, AtomicU64);
 
 const FOR_EVER: i64 = i64::MAX;
 
@@ -19,6 +20,11 @@ impl Life {
     /// The device is lost after so many more draws and copies.
     pub fn ends_after(&self, draws: u32) {
         self.0.store(draws.into(), Ordering::Relaxed);
+    }
+
+    /// There is no memory for larger pieces.
+    pub fn at_most(&self, bytes: u64) {
+        self.1.store(bytes, Ordering::Relaxed);
     }
 
     pub fn over(&self) -> bool {
@@ -33,7 +39,7 @@ impl Life {
 
 /// A device whose shaders the interpreter runs, and its life.
 pub fn device() -> (Device, Arc<Life>) {
-    let (inner, life) = (opos_gpu::host::system(), Arc::new(Life(AtomicI64::new(FOR_EVER))));
+    let (inner, life) = (opos_gpu::host::system(), Arc::new(Life(AtomicI64::new(FOR_EVER), AtomicU64::new(u64::MAX))));
     let adapter = opos_gpu::adapters().pop().unwrap();
     let system = Arc::new(Mortal { inner: inner.clone(), life: life.clone() });
     let soft = opos_soft::backend(inner, &adapter).unwrap();
@@ -48,6 +54,9 @@ struct Mortal {
 
 impl System for Mortal {
     fn memory(&self, size: u64, flags: u32) -> Result<Memory, Error> {
+        if size > self.life.1.load(Ordering::Relaxed) {
+            return Err(Error::NoMemory);
+        }
         self.inner.memory(size, flags)
     }
     fn import(&self, section: u64, size: u64, write: bool) -> Result<Memory, Error> {

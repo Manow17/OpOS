@@ -7,8 +7,9 @@
                       that ends, the size the registry keeps. It leaves
                       1024x768 there.
    winsizes lend W H  sets a size for as long as it runs, and ends.
-   winsizes show      opens a maximized window, a snapped one and one at
-                      the bottom right, and paints them until they close.
+   winsizes show      opens a maximized window, a snapped one, one at the
+                      bottom right and one wider than every screen, and
+                      paints them until they close.
    winsizes repaint   has every window on the screen painted anew.
    winsizes settings  works Settings' Display page as a person would:
                       tries a size, goes back, tries it again, keeps it.
@@ -181,6 +182,7 @@ static void check_mode(void)
     HDC dc = GetDC(NULL);
     RECT area, r;
     DEVMODEW d;
+    BYTE tv[512] = {0}; /* a VIDEOPARAMETERS, and more */
 
     check(set(W, H, 0) == DISP_CHANGE_SUCCESSFUL && size_is(W, H), "1280x800 is set", NULL);
     big = window(L"big", 100, 100, 400, 300, over);
@@ -237,7 +239,12 @@ static void check_mode(void)
     check(area.right == 1024 && area.bottom == 768, "the work area is on the smaller screen", NULL);
     check(fills(big), "the maximized window is, too", big);
 
-    /* a size on loan */
+    /* a size on loan: nothing is kept yet, so the registry's is the one that
+       comes back */
+    memset(&d, 0, sizeof d);
+    check(set(800, 600, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL && size_is(800, 600), "a size is borrowed", NULL);
+    check(EnumDisplaySettingsW(NULL, ENUM_REGISTRY_SETTINGS, &d) && d.dmPelsWidth == 1024 && d.dmPelsHeight == 768, "the registry has not the borrowed size", NULL);
+    set(1024, 768, 0);
     check(run("lend 800 600") == 0, "the program that borrows a size", NULL);
     for (int i = 0; i < 50 && !size_is(1024, 768); i++) pump(100);
     check(size_is(1024, 768), "the size comes back when its program ends", NULL);
@@ -247,6 +254,13 @@ static void check_mode(void)
     /* the registry */
     check(set(1024, 768, CDS_UPDATEREGISTRY) == DISP_CHANGE_SUCCESSFUL, "1024x768 is kept", NULL);
     check(set(W, H, 0) == DISP_CHANGE_SUCCESSFUL, "1280x800 is set again", NULL);
+    ChangeDisplaySettingsExW(NULL, NULL, NULL, CDS_VIDEOPARAMETERS, tv);
+    check(size_is(W, H), "a question about television changes no mode", NULL);
+    EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &d);
+    d.dmFields |= DM_DISPLAYORIENTATION;
+    check(ChangeDisplaySettingsW(&d, CDS_TEST) == DISP_CHANGE_SUCCESSFUL, "the mode there is can be set", NULL);
+    d.dmDisplayOrientation = DMDO_180;
+    check(ChangeDisplaySettingsW(&d, CDS_TEST) == DISP_CHANGE_BADMODE, "the screen cannot be turned", NULL);
     memset(&d, 0, sizeof d);
     check(EnumDisplaySettingsW(NULL, ENUM_REGISTRY_SETTINGS, &d) && d.dmPelsWidth == 1024 && d.dmPelsHeight == 768, "the registry keeps 1024x768", NULL);
     check(ChangeDisplaySettingsW(NULL, 0) == DISP_CHANGE_SUCCESSFUL && size_is(1024, 768), "no mode is the registry's", NULL);
@@ -278,6 +292,21 @@ static void press(HWND s, int id)
     SendMessageW(GetDlgItem(s, id), BM_CLICK, 0, 0);
 }
 
+/* However often the shell hears of a new screen, it tells the windows of the
+   work area with one thread: not each time, but once more after the last. */
+static void many_changes(int w, int h)
+{
+    HWND own = window(L"Listens", 0, 0, 200, 100, WS_OVERLAPPEDWINDOW), shell = FindWindowW(L"OpShell", NULL);
+    check(own && shell, "the shell is there", NULL);
+    area_told = 0;
+    for (int i = 0; i < 200; i++) PostMessageW(shell, WM_DISPLAYCHANGE, 32, MAKELPARAM(w, h));
+    Sleep(700);
+    pump(1500);
+    if (area_told < 1 || area_told > 5) say("the work area was told %d times", area_told);
+    check(area_told >= 1 && area_told <= 5, "200 changes are told of once or twice", NULL);
+    DestroyWindow(own);
+}
+
 static void settings_mode(void)
 {
     HWND s = NULL;
@@ -287,6 +316,7 @@ static void settings_mode(void)
     for (int i = 0; i < 100 && s && !IsWindowVisible(GetDlgItem(s, ID_SIZE)); i++) Sleep(100);
     check(s != NULL, "Settings is open", NULL);
     if (!s) return;
+    many_changes(w, h);
     check(!IsWindowEnabled(GetDlgItem(s, ID_APPLY)), "nothing to apply yet", NULL);
     check(choose(s, 1600, 900), "Settings offers 1600 x 900", NULL);
     press(s, ID_APPLY);
@@ -328,6 +358,8 @@ int main(int argc, char **argv)
         int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
         ShowWindow(window(L"Maximized", 60, 60, 500, 300, WS_OVERLAPPEDWINDOW), SW_MAXIMIZE);
         SendMessageW(window(L"Snapped", 80, 80, 500, 300, WS_OVERLAPPEDWINDOW | WS_VISIBLE), WM_SYSCOMMAND, SC_SNAP, VK_RIGHT);
+        /* What lies beyond the screen is not drawn, until the screen grows. */
+        window(L"Wide", 40, h - 180, 6000, 120, WS_POPUP | WS_VISIBLE);
         window(L"Corner", w - 420, h - 340, 400, 240, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
         say("showing");
         while (GetMessageW(&m, NULL, 0, 0) > 0) DispatchMessageW(&m);

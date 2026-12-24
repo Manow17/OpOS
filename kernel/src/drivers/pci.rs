@@ -4,8 +4,9 @@
 //! Configuration space is reached through ECAM (the memory-mapped window
 //! the ACPI MCFG table describes) when there is one, and through the legacy
 //! 0xCF8/0xCFC ports otherwise. Enumeration starts at bus 0 and follows
-//! PCI-to-PCI bridges. The firmware has already assigned BARs; OpOS keeps
-//! its assignments.
+//! PCI-to-PCI bridges; it only reads. The firmware has already assigned BARs;
+//! OpOS keeps its assignments, and learns their sizes in a step of its own,
+//! which has to write.
 
 use crate::arch::port;
 use core::arch::asm;
@@ -46,6 +47,7 @@ pub struct Function {
     pub prog_if: u8,
     pub revision: u8,
     pub header: u8,
+    /// None of them before [`size_bars`].
     pub bars: [Bar; 6],
 }
 
@@ -181,7 +183,7 @@ const CMD_INTX_DISABLE: u16 = 1 << 10;
 static FUNCTIONS: SpinLock<Vec<Function>> = SpinLock::new(Vec::new());
 
 /// Finds the configuration mechanism and enumerates every function.
-/// Returns how many were found. Call once, during boot.
+/// Returns how many were found; writes to none. Call once, during boot.
 pub fn init() -> usize {
     if let Some(t) = crate::acpi::info().and_then(|i| i.find(b"MCFG")).filter(|t| t.checksum_ok) {
         let b = crate::acpi::table_bytes(t);
@@ -225,7 +227,7 @@ fn scan_bus(bus: u8, out: &mut Vec<Function>, depth: u32) {
             if read16(a, 0) == 0xFFFF {
                 continue;
             }
-            let f = probe(a);
+            let f = identify(a);
             out.push(f);
             if f.header & 0x7F == 1 {
                 let secondary = read8(a, 0x19);
@@ -237,11 +239,10 @@ fn scan_bus(bus: u8, out: &mut Vec<Function>, depth: u32) {
     }
 }
 
-fn probe(a: Address) -> Function {
+fn identify(a: Address) -> Function {
     let id = read32(a, 0);
     let class = read32(a, 8);
-    let header = read8(a, 0x0E);
-    let mut f = Function {
+    Function {
         addr: a,
         vendor: id as u16,
         device: (id >> 16) as u16,
@@ -249,10 +250,25 @@ fn probe(a: Address) -> Function {
         subclass: (class >> 16) as u8,
         prog_if: (class >> 8) as u8,
         revision: class as u8,
-        header,
+        header: read8(a, 0x0E),
         bars: [Bar::None; 6],
-    };
-    let count = match header & 0x7F {
+    }
+}
+
+/// Finds the BARs of every function `which` wants, for [`functions`]. This
+/// writes to their configuration space, and to no other's.
+pub fn size_bars(which: impl Fn(&Function) -> bool) {
+    let sized: Vec<Function> = functions().into_iter().filter(which).map(|f| Function { bars: bars(&f), ..f }).collect();
+    for f in FUNCTIONS.lock().iter_mut() {
+        if let Some(s) = sized.iter().find(|s| s.addr == f.addr) {
+            *f = *s;
+        }
+    }
+}
+
+fn bars(f: &Function) -> [Bar; 6] {
+    let (a, mut bars) = (f.addr, [Bar::None; 6]);
+    let count = match f.header & 0x7F {
         0 => 6,
         1 => 2,
         _ => 0,
@@ -277,7 +293,7 @@ fn probe(a: Address) -> Function {
             write32(a, off, v);
             let size = (!mask).wrapping_add(1) & 0xFFFF;
             if mask != 0 && v & !3 != 0 {
-                f.bars[i] = Bar::Io { port: (v & !3) as u16, size };
+                bars[i] = Bar::Io { port: (v & !3) as u16, size };
             }
             i += 1;
         } else {
@@ -298,7 +314,7 @@ fn probe(a: Address) -> Function {
             };
             let size = (!mask).wrapping_add(1);
             if mask != 0 && base != 0 {
-                f.bars[i] = Bar::Memory { base, size, prefetchable: v & 8 != 0 };
+                bars[i] = Bar::Memory { base, size, prefetchable: v & 8 != 0 };
             }
             i += if wide { 2 } else { 1 };
         }
@@ -306,7 +322,7 @@ fn probe(a: Address) -> Function {
     if !host_bridge {
         write16(a, 4, cmd);
     }
-    f
+    bars
 }
 
 /// Every function found by [`init`].

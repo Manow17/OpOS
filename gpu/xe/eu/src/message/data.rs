@@ -106,7 +106,7 @@ impl World<'_> {
             return Err(Error::Invalid("a block that does not start on a word"));
         }
         for n in (0..words).filter(|n| runs(*n)) {
-            let spot = space.spot(offset + n as u64 * 4, 4, seat);
+            let spot = space.spot(offset.wrapping_add(n as u64 * 4), 4, seat);
             if write {
                 let value = m.word(8 + first + n);
                 self.save(seat, spot, &value.to_le_bytes());
@@ -180,14 +180,14 @@ impl World<'_> {
         }
         let places = wide * (1 + usize::from(long));
         m.expect(head + places + if write { channels * wide } else { 0 }, if write { 0 } else { channels * wide })?;
-        let space = if long { long_space(m)? } else { self.space(m)? };
+        let space = if long { long_space(m, head, wide)? } else { self.space(m)? };
         for slot in m.slots().filter(|s| *s < 8 * wide) {
             let at = place(m, head, slot, long);
             if at % 4 != 0 {
                 return Err(Error::Invalid("a word's address between words"));
             }
             for (n, channel) in (0..4).filter(|c| there >> c & 1 == 1).enumerate() {
-                let spot = space.spot(at + channel * 4, 4, seat);
+                let spot = space.spot(at.wrapping_add(channel * 4), 4, seat);
                 if write {
                     let value = m.word((head + places + n * wide) * 8 + slot);
                     self.save(seat, spot, &value.to_le_bytes());
@@ -217,7 +217,7 @@ impl World<'_> {
         }
         let registers = parts * wide * each.div_ceil(4);
         m.expect(2 * wide + if write { registers } else { 0 }, if write { 0 } else { registers })?;
-        let space = long_space(m)?;
+        let space = long_space(m, 0, wide)?;
         let words = each.div_ceil(4);
         for slot in m.slots().filter(|s| *s < 8 * wide) {
             let at = place(m, 0, slot, true);
@@ -225,7 +225,7 @@ impl World<'_> {
                 return Err(Error::Invalid("a number's address inside another"));
             }
             for part in 0..parts {
-                let spot = space.spot(at + (part * each) as u64, each as u64, seat);
+                let spot = space.spot(at.wrapping_add((part * each) as u64), each as u64, seat);
                 let start = part * wide * words * 8 + slot * words;
                 let mut value = [0; 8];
                 if write {
@@ -260,7 +260,7 @@ impl World<'_> {
         let registers = usize::div_ceil(words, 8);
         m.expect(if write { 1 + registers } else { 1 }, if write { 0 } else { registers })?;
         let at = u64::from(m.word(0)) | u64::from(m.word(1)) << 32;
-        self.words(m, seat, &long_space(m)?, at, words, first, write, |_| true)
+        self.words(m, seat, &long_space(m, 0, 0)?, at, words, first, write, |_| true)
     }
 
     /// Texels.
@@ -390,7 +390,7 @@ impl World<'_> {
         let words = c.size.div_ceil(4);
         let answers = m.bits(13, 13) as usize * c.wide * words;
         m.expect(head + places + count * c.wide * words, answers)?;
-        let space = if c.long { long_space(m)? } else { self.space(m)? };
+        let space = if c.long { long_space(m, head, c.wide)? } else { self.space(m)? };
         for slot in m.slots().filter(|s| *s < 8 * c.wide) {
             let at = place(m, head, slot, c.long);
             if at % c.size as u64 != 0 {
@@ -462,16 +462,25 @@ struct Change {
 impl Space {
     /// None where the memory ends before it.
     fn spot(&self, offset: u64, size: u64, seat: &Seat) -> Option<Spot> {
+        let within = |end: u64| offset.checked_add(size).is_some_and(|last| last <= end);
         match *self {
             Space::Nothing => None,
-            Space::Everything => Some(Spot::Memory(offset)),
-            Space::Shared => (offset + size <= seat.shared.len() as u64).then_some(Spot::Shared(offset as usize)),
-            Space::Memory { base, end } => (offset + size <= end).then_some(Spot::Memory(base + offset)),
+            // The bits above the 48 repeat the last of them; what lies
+            // elsewhere is outside (9:605).
+            Space::Everything => ((offset as i64) << 16 >> 16 == offset as i64).then_some(Spot::Memory(offset)),
+            Space::Shared => within(seat.shared.len() as u64).then_some(Spot::Shared(offset as usize)),
+            Space::Memory { base, end } => within(end).then_some(Spot::Memory(base.wrapping_add(offset))),
         }
     }
 }
 
-fn long_space(m: &Message) -> Result<Space, Error> {
+/// For slots with whole addresses behind `head` registers. The chip takes the
+/// upper half of one for all (14H:11).
+fn long_space(m: &Message, head: usize, wide: usize) -> Result<Space, Error> {
+    let mut halves = m.slots().filter(|s| *s < 8 * wide).map(|s| m.word(head * 8 + s * 2 + 1));
+    if halves.next().is_some_and(|first| halves.any(|h| h != first)) {
+        return Err(Error::Invalid("whole addresses in two regions of 4 GiB"));
+    }
     if m.header() && !matches!(m.bits(18, 14), 0x14 | 0x15) {
         return Err(Error::Invalid("whole addresses and a header"));
     }

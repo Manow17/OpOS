@@ -9,6 +9,7 @@
 //! * `dead.rs`: one walk back. What nobody reads goes, and with it the blocks,
 //!   variables and numbers that are left empty.
 //! * [`optimize`]: both in turns, until nothing changes.
+//! * `rounding.rs`: the thread's own way of rounding, put aside meanwhile.
 //! * [`facts`]: what is the same in all lanes (`varies.rs`), how long each
 //!   value lives (`last.rs`).
 //!
@@ -24,6 +25,7 @@ mod fold;
 mod forward;
 mod kind;
 mod last;
+mod rounding;
 mod varies;
 mod vars;
 
@@ -61,7 +63,10 @@ pub fn once(shader: &Shader, passes: Passes) -> Shader {
 }
 
 /// Makes a shader shorter. One that is not valid stays as it is.
+///
+/// It folds as shaders calculate, however the caller's thread rounds.
 pub fn optimize(shader: &mut Shader) {
+    let _plain = rounding::Plain::new();
     if check(shader).is_err() {
         return;
     }

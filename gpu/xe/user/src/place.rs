@@ -24,6 +24,7 @@ use opos_xe_compiler::HEAPS;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+const REGION: u64 = 4 * GIB;
 
 /// A part of the address space.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,10 +74,13 @@ impl Free {
         Free(BTreeMap::from([(range.start, range.end)]))
     }
 
-    /// The first place that takes `size` at a multiple of `align`.
+    /// The first place that takes `size` at a multiple of `align`, and in one
+    /// region of 4 GiB if it can be: a message reaches only one (14H:11).
     pub fn take(&mut self, size: u64, align: u64) -> Option<u64> {
         let (start, end, at) = self.0.iter().find_map(|(&start, &end)| {
             let at = start.checked_next_multiple_of(align)?;
+            let over = (at % REGION).checked_add(size)? > REGION;
+            let at = if over && size <= REGION { at.checked_next_multiple_of(REGION)? } else { at };
             (at.checked_add(size)? <= end).then_some((start, end, at))
         })?;
         self.0.remove(&start);
@@ -303,6 +307,19 @@ mod tests {
             free.give(at, size);
         }
         assert_eq!(free.0, BTreeMap::from([(3, 1000)]));
+    }
+
+    #[test]
+    fn memory_lies_in_one_region() {
+        let mut free = Free::new(Area::Data.range());
+        let sizes = [3 * GIB, 2 * GIB, 0x3000, 4 * GIB - 4096, GIB];
+        let at = sizes.map(|size| free.take(size, 0x1000).unwrap());
+        for (at, size) in at.into_iter().zip(sizes) {
+            assert_eq!(at / REGION, (at + size - 1) / REGION, "{at:#x}");
+        }
+        // What was left before a border is still given.
+        assert_eq!(at[2], at[0] + 3 * GIB);
+        assert!(free.take(5 * GIB, 0x1000).is_some());
     }
 
     #[test]

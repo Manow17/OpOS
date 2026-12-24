@@ -111,11 +111,10 @@ pub fn sleep(ms: u32) {
     unsafe { Sleep(ms) }
 }
 
-/// The named event, made (and set, if it is the compositor's) or opened.
+/// The named event, made or opened.
 pub fn event(name: &str) -> usize {
-    let set = i32::from(name.ends_with("Check"));
     // SAFETY: a terminated name.
-    unsafe { CreateEventW(0, 1, set, wide(name).as_ptr()) }
+    unsafe { CreateEventW(0, 1, 0, wide(name).as_ptr()) }
 }
 
 pub fn set(event: usize) {

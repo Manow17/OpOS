@@ -256,6 +256,13 @@ fn textured() -> Batch {
 }
 
 #[test]
+fn a_texture_too_large_to_copy() {
+    let mut b = textured();
+    b.target(1, &Image { format: RGBA32F, tile: 0, size: [16384, 16384], pitch: 16384 * 16, slice: 16384, layers: 1, mips: 1 }, TEXTURE);
+    assert_eq!(b.run().map(drop), Err(Error::Unsupported));
+}
+
+#[test]
 fn a_rectangle_with_a_texture() {
     textured().picture().check(|x, y| {
         let inside = (8.0..40.0).contains(&x) && (16.0..48.0).contains(&y);
@@ -384,8 +391,8 @@ fn pixels_killed() {
     assert!(matches!(b.run(), Err(Error::Invalid(_))));
 }
 
-#[test]
-fn constants_and_two_targets() {
+/// Two targets, the shader's colours in constants.
+fn two_targets() -> Batch {
     let mut b = Batch::new();
     rectangle(&mut b, [0.0, 0.0, 64.0, 64.0]);
     b.target(1, &target(RGBA8), TARGET_2);
@@ -402,6 +409,10 @@ fn constants_and_two_targets() {
     b.pixel_shader(&code, &[], 1, 0);
     let flags = b.state[&0x20][6];
     b.state.get_mut(&0x20).unwrap()[6] = flags | 1 << 11;
+    b
+}
+
+fn two_targets_drawn(b: &mut Batch) {
     b.draw(false, [3, 0, 1, 0, 0]);
     let all = b.run().unwrap();
     assert_eq!((all.len(), all[0].len()), (2, 64 * 64 * 4));
@@ -410,11 +421,43 @@ fn constants_and_two_targets() {
     assert_eq!(texels, [[255, 0, 51, 255], [51, 102, 153, 204]]);
 }
 
+#[test]
+fn constants_and_two_targets() {
+    two_targets_drawn(&mut two_targets());
+}
+
+/// The rows of volume 9's table on page 522 that the test above has not.
+#[test]
+fn binding_tables_without_a_pool_and_at_256_bytes() {
+    // No pool: from the surface states' start.
+    let mut b = two_targets();
+    b.wide_table(2);
+    b.set(0x119, &[0; 3]);
+    b.set(0x2a, &[(TABLES - SURFACES) as u32]);
+    two_targets_drawn(&mut b);
+    // GT_MODE's bit 10, with a pool that begins 768 bytes before the table:
+    // the pointer's bits 15 to 5 stand for 18 to 8. The upper half names the
+    // bits that are written.
+    let aligned = |mode: &[u32]| {
+        let mut b = two_targets();
+        b.ram.words(TABLES + 0x1300, &[0, 64]);
+        b.set(0x119, &[(TABLES + 0x1000) as u32 | 1 << 11, 0, 0x4000]);
+        b.set(0x2a, &[0x300 >> 3]);
+        mode.iter().for_each(|m| b.words.extend([0x1100_0001, 0x7008, *m]));
+        b
+    };
+    two_targets_drawn(&mut aligned(&[1 << 26 | 1 << 10]));
+    two_targets_drawn(&mut aligned(&[1 << 26 | 1 << 10, 1 << 16]));
+    let drawn = |mut b: Batch| std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| two_targets_drawn(&mut b)));
+    assert!(drawn(aligned(&[1 << 10])).is_err(), "a bit that its mask does not name");
+}
+
 fn dispatch(b: &mut Batch, code: &[Instr], [threads, constants]: [u32; 2], walker: [u32; 15]) {
     b.code(0, code);
     // Local memory of 1 KB, a barrier; a register for each, one for all.
     b.ram.words(DYNAMIC + DESCRIPTORS, &[0, 0, 0, SAMPLERS as u32, 0, 1 << 16, 1 << 21 | 1 << 16 | threads, 1]);
-    b.words.extend([0x7a00_0004, 1 << 20 | 1 << 12 | 1 << 10 | 1 << 5 | 1, 0, 0, 0, 0, 0x6904_0302]);
+    b.flush();
+    b.words.push(0x6904_0302);
     b.bases();
     b.words.extend(three(0x119, &[TABLES as u32 | 1 << 11, 0, 0x4000]));
     b.words.extend([0x7000_0007, 0, 0, 99 << 16 | 2 << 8, 0, 2 << 16 | 32, 0, 0, 0]);
@@ -602,20 +645,49 @@ fn what_a_batch_forgets_shows() {
         assert!(matches!(error, Err(Error::Invalid(_))), "{kind:#x}: {:?}", error.map(|_| ()));
     }
     // A picture that is copied before it is flushed is the old one.
-    let copy = |flush: bool| {
+    let copy = |flush: u32| {
         let mut b = triangle([1.0; 3]);
         b.draw(false, [3, 0, 1, 0, 0]);
-        if flush {
-            b.flush();
-        }
+        b.words.extend([0x7a00_0004, 1 << 20 | flush, 0, 0, 0, 0]);
         let from = TARGET as u32 + y_tile(27, 25, 256) as u32;
         b.words.extend([0x1700_0003, DATA as u32, 0, from, 0]);
-        let p = b.picture();
-        (b.ram.word(DATA), u32::from_le_bytes(p.at(27, 25)))
+        let p = opos_xe_eu::replay(&b.cut(RENDER), &b.ram, &Threads(2)).unwrap().remove(0);
+        let at = (25 * SIDE + 27) as usize * 4;
+        (b.ram.word(DATA), u32::from_le_bytes(p[at..at + 4].try_into().unwrap()))
     };
-    let (seen, drawn) = copy(true);
+    let (seen, drawn) = copy(1 << 12);
     assert!(seen == drawn && seen != 0);
-    assert_eq!(copy(false).0, 0);
+    // Without a flush, with the depths' alone, and with the depth stall that
+    // keeps the colours back (9:44).
+    for flush in [0, 1 << 13 | 1, 1 << 13 | 1 << 12] {
+        assert_eq!(copy(flush).0, 0, "{flush:#x}");
+    }
+}
+
+/// Corners go to the rasterizer as they are only within the guard band: what is
+/// seen lies in it, and it lies in the rasterizer's numbers (9:209).
+#[test]
+fn a_guard_band_around_what_is_seen() {
+    let drawn = |tests: u32, band: [f32; 4]| {
+        let mut b = triangle([1.0; 3]);
+        b.set(0x12, &[1 << 10, 1 << 31 | tests, 0]);
+        b.ram.words(DYNAMIC + VIEWPORT + 32, &band.map(f32::to_bits));
+        b.draw(false, [3, 0, 1, 0, 0]);
+        opos_xe_eu::replay(&b.cut(RENDER), &b.ram, &Threads(2)).map(drop)
+    };
+    const BOTH: u32 = 1 << 28 | 1 << 26;
+    // 32 pixels to each side of 32: the band ends at 32,768 pixels.
+    const MOST: [f32; 4] = [-1025.0, 1022.9, -1022.9, 1025.0];
+    assert_eq!(drawn(BOTH, MOST), Ok(()));
+    assert_eq!(drawn(1 << 28, [0.0; 4]), Ok(()));
+    for n in 0..4 {
+        for wrong in [MOST[n] * 1.01, MOST[n].signum() * 0.9] {
+            let mut band = MOST;
+            band[n] = wrong;
+            assert!(matches!(drawn(BOTH, band), Err(Error::Invalid(_))), "{band:?}");
+        }
+    }
+    assert!(matches!(drawn(0, MOST), Err(Error::Invalid(_))));
 }
 
 /// Position from the first element; the second one's numbers are the layer, the

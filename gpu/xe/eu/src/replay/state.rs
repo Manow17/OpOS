@@ -2,6 +2,7 @@
 //! came and read when something is drawn: a batch relies on no other's state,
 //! so one that is missing then is an error.
 
+use crate::message::{Pool, Table};
 use crate::state::surface::bits;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -99,7 +100,7 @@ pub struct State {
     pub instancing: BTreeMap<u32, [u32; 2]>,
     constants: [Option<Constants>; 5],
     /// Where the binding tables' pool lies, where there is one.
-    pub pool: Option<u64>,
+    pub pool: Option<Pool>,
 }
 
 impl State {
@@ -125,8 +126,8 @@ impl State {
             CONSTANT_ALL => self.all_constants(words).ok_or(short)?,
             WM_HZ_OP if words[1..].iter().any(|w| *w != 0) => return Err(Error::Unsupported),
             TABLE_POOL => {
-                let [_, low, high, _] = *words else { return Err(short) };
-                self.pool = (bits(low, 11, 11) == 1).then_some(address(low & !0xfff, high));
+                let [_, low, high, size] = *words else { return Err(short) };
+                self.pool = (bits(low, 11, 11) == 1).then_some(Pool { base: address(low & !0xfff, high), size: u64::from(size & !0xfff) });
             }
             _ => match CONSTANT_BUFFERS.iter().position(|c| *c == kind) {
                 Some(stage) => {
@@ -190,9 +191,8 @@ impl State {
         self.constants[stage as usize].ok_or(Error::Invalid("a draw without its stage's 3DSTATE_CONSTANT"))
     }
 
-    /// A stage's binding table, from the start of all tables.
-    pub fn table(&self, name: Name) -> Result<u64, Error> {
-        // With a pool the pointer's bits 15 to 5 stand for bits 16 to 6.
-        Ok(u64::from(self.word(name)? & 0xffe0) << u32::from(self.pool.is_some()))
+    /// A stage's binding table.
+    pub fn table(&self, name: Name, aligned: bool, surface: u64) -> Result<Table, Error> {
+        Ok(Table::new(self.word(name)?, self.pool, aligned, surface))
     }
 }

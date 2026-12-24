@@ -111,6 +111,7 @@ pub const TESTS: Tests = &[
     ("gpu_time_of_each", recovery::time_of_each),
     ("gpu_engine_that_stops", recovery::engine_that_stops),
     ("gpu_adapter_given_up", recovery::adapter_given_up),
+    ("gpu_pages_not_let_go", recovery::pages_not_let_go),
     ("gpu_codes_from_user_mode", calls::codes),
     ("gpu_calls_that_race", calls::races),
     ("gpu_programs_killed", calls::killed),

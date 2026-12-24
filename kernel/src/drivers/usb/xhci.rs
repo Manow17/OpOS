@@ -53,8 +53,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 // ------------------------------------------------------------ registers ----
 
 // Capability registers.
+/// The length of these, and the version above it.
 const CAP_LENGTH: u64 = 0x00;
-const CAP_VERSION: u64 = 0x02;
 const CAP_HCSPARAMS1: u64 = 0x04;
 const CAP_HCSPARAMS2: u64 = 0x08;
 const CAP_HCCPARAMS1: u64 = 0x10;
@@ -381,41 +381,67 @@ fn on_interrupt(ctx: usize) {
     c.handle_events();
 }
 
-impl Controller {
-    /// Takes over xHCI function `f`, resets it and starts it with its
-    /// root hub ports powered. Ports are handled by the USB thread.
-    pub fn probe(f: &Function) -> Result<&'static Controller, &'static str> {
-        f.enable_decode();
-        let (cap, _) = f.map_bar(0).ok_or("no memory BAR 0")?;
-        let caplen = u64::from(r32(cap + CAP_LENGTH) & 0xFF);
-        let version = (r32(cap + CAP_VERSION & !3) >> 16) as u16;
+/// What a controller says of itself, and where its registers lie.
+pub struct Capabilities {
+    version: u16,
+    hcs2: u32,
+    op: u64,
+    rt: u64,
+    db: u64,
+    ctx: usize,
+    max_slots: u8,
+    ports: u8,
+    /// Software turns the ports' power on.
+    switches_power: bool,
+    /// Its DMA has to stay below this.
+    limit: u64,
+    protocols: Vec<Protocol>,
+}
+
+impl Capabilities {
+    /// Reads the BAR of `size` bytes mapped at `cap`, and takes the
+    /// controller from the firmware. What lies outside of the BAR, as it all
+    /// does where a controller does not answer and reads as ones, is refused.
+    pub fn read(cap: u64, size: u64) -> Result<Capabilities, &'static str> {
+        const OUTSIDE: &str = "its registers lie outside of its BAR";
+        if size < CAP_RTSOFF + 4 {
+            return Err(OUTSIDE);
+        }
+        let first = r32(cap + CAP_LENGTH);
+        if first == !0 {
+            return Err("it does not answer");
+        }
         let hcs1 = r32(cap + CAP_HCSPARAMS1);
         let hcs2 = r32(cap + CAP_HCSPARAMS2);
         let hcc1 = r32(cap + CAP_HCCPARAMS1);
-        let op = cap + caplen;
-        let rt = cap + u64::from(r32(cap + CAP_RTSOFF) & !0x1F);
-        let db = cap + u64::from(r32(cap + CAP_DBOFF) & !0x3);
+        let op = u64::from(first & 0xFF);
+        let rt = u64::from(r32(cap + CAP_RTSOFF) & !0x1F);
+        let db = u64::from(r32(cap + CAP_DBOFF) & !0x3);
         let max_slots = (hcs1 & 0xFF) as u8;
         let ports = (hcs1 >> 24) as u8;
-        let ctx = if hcc1 & (1 << 2) != 0 { 64 } else { 32 };
-        let limit = if hcc1 & 1 != 0 { u64::MAX } else { 1 << 32 };
         if max_slots == 0 || ports == 0 {
             return Err("no device slots or no ports");
+        }
+        let ends = [op + OP_PORTS + 0x10 * u64::from(ports), rt + IR_ERDP + 8, db + 4 * (u64::from(max_slots) + 1)];
+        if ends.iter().any(|end| *end > size) {
+            return Err(OUTSIDE);
         }
 
         // Extended capabilities: take the controller from the firmware,
         // and learn which ports speak which protocol.
+        let inside = |at: u64, bytes: u64| if at + bytes <= size { Ok(cap + at) } else { Err(OUTSIDE) };
         let mut protocols = Vec::new();
         let mut xecp = u64::from(hcc1 >> 16) * 4;
         let mut guard = 0;
         while xecp != 0 && guard < 64 {
-            let p = cap + xecp;
-            let v = r32(p);
+            let v = r32(inside(xecp, 4)?);
             match v & 0xFF {
-                1 => take_ownership(p),
+                1 => take_ownership(inside(xecp, 8)?),
                 2 => {
+                    let p = inside(xecp, 16)?;
                     let ports_dw = r32(p + 8);
                     let psic = (ports_dw >> 28) as u64;
+                    inside(xecp, 16 + psic * 4)?;
                     let mut psi = [None; 16];
                     for i in 0..psic {
                         let d = r32(p + 16 + i * 4);
@@ -438,6 +464,29 @@ impl Controller {
             xecp = if next == 0 { 0 } else { xecp + next };
             guard += 1;
         }
+        Ok(Capabilities {
+            version: (first >> 16) as u16,
+            hcs2,
+            op: cap + op,
+            rt: cap + rt,
+            db: cap + db,
+            ctx: if hcc1 & (1 << 2) != 0 { 64 } else { 32 },
+            max_slots,
+            ports,
+            switches_power: hcc1 & (1 << 3) != 0,
+            limit: if hcc1 & 1 != 0 { u64::MAX } else { 1 << 32 },
+            protocols,
+        })
+    }
+}
+
+impl Controller {
+    /// Takes over xHCI function `f`, resets it and starts it with its
+    /// root hub ports powered. Ports are handled by the USB thread.
+    pub fn probe(f: &Function) -> Result<&'static Controller, &'static str> {
+        f.enable_decode();
+        let (cap, size) = f.map_bar(0).ok_or("no memory BAR 0")?;
+        let Capabilities { version, hcs2, op, rt, db, ctx, max_slots, ports, switches_power, limit, protocols } = Capabilities::read(cap, size)?;
 
         // Stop and reset the controller (the firmware may have left it
         // running); only then may it do DMA again.
@@ -542,7 +591,7 @@ impl Controller {
 
         // Power the ports (where software switches power) and look at
         // every port once.
-        if hcc1 & (1 << 3) != 0 {
+        if switches_power {
             for p in 1..=ports {
                 let v = c.portsc(p);
                 if v & PORT_PP == 0 {

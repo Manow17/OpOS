@@ -66,7 +66,7 @@ impl<'a> Recorder<'a> {
         jobs.iter().for_each(|j| mark(parts(scene, j.below, &[source(scene, j)])));
         let mut list = r.list();
         let drawn = || layers.iter().zip(&used).enumerate().filter(|(_, (_, used))| **used).map(|(i, (l, _))| (i, l));
-        r.pictures.upload(&r.device, &mut list, drawn().map(|(_, l)| l))?;
+        r.pictures.upload(&r.device, &mut list, scene.bounds(), drawn().map(|(_, l)| l))?;
         // Views change only between frames, when nothing reads them.
         let views = layers.len() as u32;
         if r.room < views {
@@ -74,8 +74,8 @@ impl<'a> Recorder<'a> {
             r.views = r.device.views(r.room)?;
         }
         for (i, l) in drawn() {
-            if let Some(t) = r.pictures.texture(l) {
-                r.views.set(i as u32, &view(t, pictures::has_alpha(&l.content)))?;
+            if let Some(s) = r.pictures.source(l) {
+                r.views.set(i as u32, &view(s.texture, pictures::has_alpha(&l.content)))?;
             }
         }
         list.push(Command::Heaps { views: r.views.address(), samplers: 0 });
@@ -174,7 +174,9 @@ impl<'a> Recorder<'a> {
         self.copies(&parts);
         for part in &parts {
             let (glass, plain) = match part.how {
-                How::Copied => continue,
+                // A picture that is missing is drawn as a colour.
+                How::Copied if part.layer.is_none_or(|i| self.r.pictures.source(&self.scene.layers()[i]).is_some()) => continue,
+                How::Copied => (false, true),
                 How::Plain { glass } => (glass, true),
                 How::Shaded { glass } => (glass, false),
             };
@@ -193,11 +195,11 @@ impl<'a> Recorder<'a> {
         let whole = |texture: &Texture| Part { texture: texture.clone(), mip: 0, layer: 0, plane: 0 };
         let copied = parts.iter().filter(|p| p.how == How::Copied).filter_map(|p| p.layer.map(|i| (&scene.layers()[i], &p.rects)));
         let commands: Vec<Command> = copied
-            .filter_map(|(l, rects)| r.pictures.texture(l).map(|t| (l, whole(t), rects)))
-            .flat_map(|(l, from, rects)| {
+            .filter_map(|(l, rects)| r.pictures.source(l).and_then(|s| Some((s.at?, whole(s.texture), rects))))
+            .flat_map(|((left, top), from, rects)| {
                 let to = whole(&target);
                 rects.iter().map(move |r| {
-                    let (own, [x, y]) = (r.offset(-l.rect.x0, -l.rect.y0), [r.x0 as u32, r.y0 as u32]);
+                    let (own, [x, y]) = (r.offset(-left, -top), [r.x0 as u32, r.y0 as u32]);
                     Command::CopyTexture { from: from.clone(), area: flat(&own), to: to.clone(), at: [x, y, 0] }
                 })
             })
@@ -252,8 +254,17 @@ impl<'a> Recorder<'a> {
             }
         };
         if let Some(size) = size {
-            kind = if l.dest.is_some() { Kind::Scaled } else { Kind::Picture };
-            words.set(root::FROM, size);
+            match self.r.pictures.source(l).map(|s| s.at) {
+                Some(Some((x, y))) => {
+                    kind = Kind::Picture;
+                    words.set(root::PLACE, [x, y]);
+                }
+                Some(None) => {
+                    kind = Kind::Scaled;
+                    words.set(root::FROM, size);
+                }
+                None => words.floats(root::COLOR, channels(pictures::instead(l))),
+            }
         }
         if glass && let Some(b) = self.r.backdrops.of(l) {
             words.pixels(&b.pixels, b.row);

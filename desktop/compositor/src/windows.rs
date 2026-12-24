@@ -769,7 +769,7 @@ impl Windows {
                 changed = true;
             }
             // The same surface: a new place, frame, caption, or pixels.
-            let moved = w.e.rect != e.rect || w.e.client != e.client || w.e.style != e.style || w.e.ex_style != e.ex_style;
+            let moved = w.geo.visible != geo.visible || w.e.rect != e.rect || w.e.client != e.client || w.e.style != e.style || w.e.ex_style != e.ex_style;
             let same_size = geo.visible.width() == w.geo.visible.width() && geo.visible.height() == w.geo.visible.height();
             if moved || text_changed || look != w.look {
                 let redraw = text_changed || look != w.look || w.geo.inner != geo.inner || w.geo.caption != geo.caption || w.geo.maximized != geo.maximized;
@@ -991,6 +991,7 @@ impl Windows {
     /// Removes every window layer (the views are unmapped).
     pub fn clear(&mut self, scene: &mut Scene) {
         self.chains.update(scene, &[]);
+        self.chains.end();
         for w in core::mem::take(&mut self.wins) {
             scene.remove(w.body);
             if let Some(s) = w.shadow {

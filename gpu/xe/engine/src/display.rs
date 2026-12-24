@@ -32,15 +32,14 @@ const PLANE_CONTROL: u32 = 0x7_0180;
 const PLANE_STRIDE: u32 = 0x7_0188;
 const PLANE_ADDRESS: u32 = 0x7_019C;
 /// Its place and size (p.279), where in the picture it begins, the address
-/// it reads now (p.291), its colours (p.199), its part of the display's
-/// buffer (p.193) and its first watermark.
+/// it reads now (p.291), its colours (p.199) and its part of the display's
+/// buffer (p.193).
 const PLANE_PLACE: u32 = 0x7_018C;
 const PLANE_SIZE: u32 = 0x7_0190;
 const PLANE_START: u32 = 0x7_01A4;
 const PLANE_LIVE: u32 = 0x7_01AC;
 const PLANE_COLOURS: u32 = 0x7_01CC;
 const PLANE_BUFFER: u32 = 0x7_027C;
-const PLANE_MARK: u32 = 0x7_0240;
 /// From one plane of a pipe to the next, and how many there are.
 const PLANE: u32 = 0x100;
 const PLANES: u32 = 5;
@@ -524,9 +523,7 @@ fn has_room_for_cursor(chip: &Chip) -> bool {
     let blocks = last.saturating_sub(first) + 1;
     let own = last > first && plane.1 > plane.0 && (last < plane.0 || first > plane.1);
     let marks = CURSOR_MARKS.map(|r| chip.of_pipe(r));
-    // (A plane that is lit has a watermark; the model of the chip has none
-    // at all, and then the cursor needs none.)
-    let marked = marks[0] & 0x7FF <= blocks && (marks[0] & ON != 0 || chip.of_pipe(PLANE_MARK) & ON == 0);
+    let marked = marks[0] & ON != 0 && marks[0] & 0x7FF <= blocks;
     // A second watermark that is off must be like the first (vol 5).
     let second = marks[1] & ON != 0 || marks[1] == marks[0] & !ON;
     own && blocks >= CURSOR_BLOCKS && marked && second && chip.of_pipe(CURSOR_ROWS) & ON == 0

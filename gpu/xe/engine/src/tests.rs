@@ -335,6 +335,23 @@ fn a_fault() {
     }
 }
 
+/// An engine that no longer starts does not want to be looked at again, though
+/// a job of its waits.
+#[test]
+fn a_job_that_waits_on_a_dead_engine() {
+    let r = Rig::new();
+    let mut d = r.device();
+    let waits = r.queue(&d, true);
+    r.submit(&mut d, waits, 1, Batch::Wait, 0);
+    r.until("the engine is idle and waits", |r| r.xe.again().is_some());
+    *r.p.broken.lock().unwrap() = Some(COPY);
+    assert_eq!(r.xe.reset(), Err(Error::Lost));
+    for _ in 0..100 {
+        r.step();
+    }
+    assert_eq!(r.xe.again(), None);
+}
+
 /// A fault while a reset is waited for, told in time or not at all, is its
 /// own queue's, not the one's whose job has begun too.
 #[test]

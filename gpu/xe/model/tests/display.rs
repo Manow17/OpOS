@@ -189,6 +189,13 @@ fn the_cursor_lies_over_the_picture() {
     b.write(0x7_0088, 0x8040);
     b.write(0x7_0084, at as u32);
     b.broke("one pixel of the cursor");
+    b.write(0x7_0088, 0);
+    b.write(0x7_0144, 0);
+    b.write(0x7_0084, at as u32);
+    b.broke("a second watermark that is off");
+    b.write(0x7_0140, 0);
+    b.write(0x7_0084, at as u32);
+    b.broke("a watermark within its share");
 }
 
 #[test]
@@ -204,6 +211,16 @@ fn a_plane_s_rules_are_kept() {
     b.write(SIZE, HEIGHT << 16 | (WIDTH - 1));
     b.write(SURF, at as u32);
     b.broke("inside the pipe's picture");
+    b.write(SIZE, (HEIGHT - 1) << 16 | (WIDTH - 1));
+    // Off, nothing, and one more than its share of 992 blocks.
+    for mark in [2 << 14 | 160, 1 << 31, 1 << 31 | 993] {
+        b.write(0x7_0240, mark);
+        b.write(SURF, at as u32);
+        b.broke("a watermark within its share");
+    }
+    b.write(0x7_0240, 1 << 31 | 992);
+    b.write(SURF, at as u32);
+    b.quiet();
     b.write(0x6_000C, 5);
     b.broke("while the transcoder runs");
 }

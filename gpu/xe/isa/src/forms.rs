@@ -309,7 +309,7 @@ fn messages(op: Opcode) -> Vec<Instr> {
         let whole = |r: Option<u8>| r.map_or(Operand::NOTHING, Operand::whole);
         let mut i = Instr::new(op, 8, whole(dst), &[]);
         i.src = [src[0].map(Operand::whole), src[1].map(Operand::whole), None];
-        i.message = Some(Message { unit, descriptor, extended, end, length });
+        i.message = Some(Message { unit, descriptor, extended, end, alone: false, length });
         all.push(i);
     };
     for unit in 0..16 {

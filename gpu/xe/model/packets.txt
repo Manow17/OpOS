@@ -385,13 +385,13 @@ words 0da00000 00000000
 
 packet MI_ATOMIC
 from 2a:959
-note dword add, GGTT, operands from the registers, the old value is returned
-field DWord Length = 0x1
+note dword add, GGTT, operands from the registers, the old value is returned; the length by 14:4
+field DWord Length = 0x9
 field ATOMIC OPCODE = 0x7
 field Return Data Control = 0x1
 field Memory Type = 0x1
 field Memory Address = 0x6789a4
-words 17c10701 006789a4 00000000
+words 17c10709 006789a4 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
 
 packet MI_ATOMIC
 from 2a:959
@@ -504,7 +504,8 @@ field DC Flush Enable = 0x1
 field Render Target Cache Flush Enable = 0x1
 field Command Streamer Stall Enable = 0x1
 field Tile Cache Flush Enable = 0x1
-words 7a000204 10101021 00000000 00000000 00000000 00000000
+field Depth Stall Enable = 0x1
+words 7a000204 10103021 00000000 00000000 00000000 00000000
 
 packet PIPE_CONTROL
 from 2a:1120
@@ -608,9 +609,10 @@ field Post Sync Operation = 0x1
 field Generic Media State Clear = 0x1
 field Store Data Index = 0x1
 field AMFS Flush Enable = 0x1
+field Command Streamer Stall Enable = 0x1
 field Address = 0x3a0
 field Immediate Data = 0x123456789abcdef
-words 7a000004 02214200 000003a0 00000000 89abcdef 01234567
+words 7a000004 02314200 000003a0 00000000 89abcdef 01234567
 
 packet PIPELINE_SELECT
 from 2a:1131

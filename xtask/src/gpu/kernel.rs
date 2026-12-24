@@ -101,9 +101,7 @@ fn start(q: &Qemu, dir: &Path, iso: &str, name: &str, words: &str, screen: Displ
     crate::write(&log, lines.join("\n").as_bytes())?;
     let count = |key| result.as_ref().and_then(|r| crate::parse_kv(r, key));
     let (pass, fail) = (count("pass"), count("fail"));
-    // There may be no test yet, but one asked for by name must run.
-    let missing = only.is_some() && pass == Some(0);
-    if fail != Some(0) || missing || code != Some(33) || !problems.is_empty() {
+    if fail != Some(0) || pass.is_none_or(|n| n == 0) || code != Some(33) || !problems.is_empty() {
         return Err(format!(
             "kernel GPU tests ({name}) failed: pass={pass:?} fail={fail:?}, QEMU exit code {code:?} (expected 33) (log: {}) {} {}",
             log.display(),

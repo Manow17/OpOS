@@ -30,7 +30,7 @@ fn of(base: Instr, change: impl FnOnce(&mut Instr)) -> Instr {
 }
 
 fn message(change: impl FnOnce(&mut Instr, &mut Message)) -> Instr {
-    let mut m = Message { unit: 10, descriptor: Desc::Imm(1 << 25 | 1 << 20), extended: Desc::Imm(1 << 6), end: false, length: [1, 1] };
+    let mut m = Message { unit: 10, descriptor: Desc::Imm(1 << 25 | 1 << 20), extended: Desc::Imm(1 << 6), end: false, alone: false, length: [1, 1] };
     let mut i = Instr::new(O::Send, 8, Operand::whole(10), &[Operand::whole(12), Operand::whole(20)]);
     change(&mut i, &mut m);
     i.message = Some(m);

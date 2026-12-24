@@ -88,8 +88,8 @@ pub fn flush_dw(v: &View) -> Rule {
 }
 
 pub fn atomic(v: &View) -> Rule {
-    let (inline, long) = (v.on("Inline Data"), v.words.len() > 3);
-    need(inline == long && v.words.len() <= 11, "the operands are in the command with Inline Data only")?;
+    need(v.words.len() == 11, "an atomic operation has eleven words, also without Inline Data (14:4)")?;
+    need(v.on("Inline Data") || v.words[3..].iter().all(|&w| w == 0), "the operands are in the command with Inline Data only")?;
     let wide = match v.get("ATOMIC OPCODE") {
         0x01..=0x0E | 0x8A | 0x8B | 0x8E => 0,
         0x21..=0x2E | 0x9A | 0x9B | 0x9E => 1,
@@ -132,7 +132,16 @@ pub fn pipe_control(v: &View) -> Rule {
     need(!v.on("Global Snapshot Count Reset"), "the counters are never reset by this command")?;
     need(!v.on("LRI Post Sync Operation") || sync == 0, "a register write excludes a post-sync operation")?;
     need(!v.on("Flush LLC") || sync == 1, "Flush LLC goes with Write Immediate Data")?;
-    need(!v.on("TLB Invalidate") || stall || sync != 0, "the address caches are dropped only with a stall or a post-sync write")?;
+    need(v.words[1] != 0 || v.words[0] & 1 << 9 != 0, "a command without an argument is none (9:45)")?;
+    need(!v.on("LRI Post Sync Operation") || v.get("Address") >> 23 == 0, "a register's offset has 23 bits")?;
+    need(!v.on("TLB Invalidate") || stall, "the address caches are dropped with a stall (9:46)")?;
+    need(!v.on("Generic Media State Clear") || stall, "the media state is cleared with a stall (9:45)")?;
+    need(!v.on("Indirect State Pointers Disable") || stall, "the pointers are taken back with a stall (9:45)")?;
+    need(!v.on("Depth Cache Flush Enable") || v.on("Depth Stall Enable"), "depth is flushed with its stall, else the engine hangs (14:4)")?;
+    if sync == 2 {
+        need(v.on("Depth Stall Enable"), "a depth count needs the depth stall (2a:1127)")?;
+        need(!v.on("Depth Cache Flush Enable") && !v.on("Stall At Pixel Scoreboard"), "a depth count goes without these (2a:1129)")?;
+    }
     need(!v.on("Tile Cache Flush Enable") || stall, "a flush of the tile cache stalls")?;
     need(!v.on("Store Data Index") || sync != 0, "an index is of a post-sync write")?;
     need(
@@ -376,7 +385,21 @@ fn urb(v: &View, stage: [&str; 3], least: u64, most: u64) -> Rule {
     need(start <= 127 && size <= 511, "a start is at most 127, a size at most 512 units")?;
     need(count <= most, "a stage has more entries than the chip allows")?;
     need(count == 0 || count >= least, "a stage that is on has fewer entries than the chip needs")?;
-    need(size >= 8 || count.is_multiple_of(8), "small entries come in eights")
+    need(size >= 9 || count.is_multiple_of(8), "small entries come in eights")
+}
+/// The same rules of a chip of one slice (2d:125 to 129).
+pub fn urb_one_vs(v: &View) -> Rule {
+    need(v.on("VS Number of URB Entries"), "the vertex stage always has entries")?;
+    urb(v, ["VS URB Starting Address", "VS URB Entry Allocation Size", "VS Number of URB Entries"], 64, 3576)
+}
+pub fn urb_one_hs(v: &View) -> Rule {
+    urb(v, ["HS URB Starting Address", "HS URB Entry Allocation Size", "HS Number of URB Entries"], 0, 1548)
+}
+pub fn urb_one_ds(v: &View) -> Rule {
+    urb(v, ["DS URB Starting Address", "DS URB Entry Allocation Size", "DS Number of URB Entries"], 0, 3576)
+}
+pub fn urb_one_gs(v: &View) -> Rule {
+    urb(v, ["GS URB Starting Address", "GS URB Entry Allocation Size", "GS Number of URB Entries"], 0, 1548)
 }
 pub fn urb_vs(v: &View) -> Rule {
     need(v.on("VS Number of URB Entries Slice0"), "the vertex stage always has entries")?;

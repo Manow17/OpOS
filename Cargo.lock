@@ -257,7 +257,6 @@ dependencies = [
  "opos-shader",
  "opos-texture",
  "opos-xbox",
- "opos-xe-eu",
  "opos-xe-isa",
  "opos-xe-model",
 ]
@@ -1056,6 +1055,7 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "opos-audio",
+ "opos-bootinfo",
  "opos-crypto",
  "opos-gfx",
  "opos-gpu-apps",

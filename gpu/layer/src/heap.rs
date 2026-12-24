@@ -12,6 +12,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use opos_gputypes::backend::Purpose;
 use opos_gputypes::{Error, Memory, SAMPLER_BYTES, SamplerDesc, VIEW_BYTES, ViewDesc};
 
@@ -48,6 +49,7 @@ pub struct Heap {
     memory: Arc<Memory>,
     pub count: u32,
     pub samplers: bool,
+    /// Held while slots' bytes are written, too.
     names: Lock<Names>,
 }
 
@@ -90,16 +92,29 @@ impl Heap {
         if index < self.count { Ok(()) } else { Err(Error::Invalid("a slot outside its heap")) }
     }
 
-    /// Copies slots; what lies outside either heap is left out.
+    /// Copies slots; what lies outside either heap is left out, and all of it
+    /// from a heap of another device, whose addresses say nothing here.
     fn copy(&self, index: u32, from: &Heap, first: u32, count: u32, bytes: usize) {
         let count = count.min(self.count.saturating_sub(index)).min(from.count.saturating_sub(first)) as usize;
         let (index, first) = (index as usize, first as usize);
-        if count == 0 {
+        if count == 0 || !Arc::ptr_eq(&self.core, &from.core) {
             return;
         }
+        // Both locks until the bytes are there too, the same one first
+        // whichever way another thread copies.
+        let (mut own, other) = match (&raw const *self).cmp(&(&raw const *from)) {
+            Ordering::Less => {
+                let own = self.names.lock();
+                (own, Some(from.names.lock()))
+            }
+            Ordering::Equal => (self.names.lock(), None),
+            Ordering::Greater => {
+                let other = from.names.lock();
+                (self.names.lock(), Some(other))
+            }
+        };
         if !self.samplers {
-            let names = from.names.lock().slots[first..first + count].to_vec();
-            let mut own = self.names.lock();
+            let names = other.as_deref().unwrap_or(&own).slots[first..first + count].to_vec();
             for (i, named) in names.into_iter().enumerate() {
                 own.set(index + i, named);
             }
@@ -117,7 +132,7 @@ impl Drop for Heap {
 
 /// Room for views of buffers and textures.
 pub struct ViewHeap {
-    inner: Arc<Heap>,
+    pub(crate) inner: Arc<Heap>,
 }
 
 impl ViewHeap {
@@ -141,7 +156,9 @@ impl ViewHeap {
             ViewDesc::Buffer { buffer, counter, .. } => [Some(Arc::downgrade(&buffer.memory)), counter.as_ref().map(|c| Arc::downgrade(&c.memory))],
             ViewDesc::Texture { texture, .. } => [Some(Arc::downgrade(&texture.memory)), None],
         };
-        heap.names.lock().set(index as usize, named);
+        // One lock for both, so that a slot names what its bytes lead to.
+        let mut names = heap.names.lock();
+        names.set(index as usize, named);
         heap.write(index, &bytes);
         Ok(())
     }
@@ -174,6 +191,7 @@ impl SamplerHeap {
         desc::sampler(desc)?;
         let mut bytes = [0; SAMPLER_BYTES];
         heap.core.heed(heap.core.back.sampler(desc, &mut bytes))?;
+        let _one_at_a_time = heap.names.lock();
         heap.write(index, &bytes);
         Ok(())
     }

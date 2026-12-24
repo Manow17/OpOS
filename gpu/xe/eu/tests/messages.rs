@@ -10,7 +10,7 @@ mod surface;
 use common::*;
 use opos_gputypes::Error;
 use opos_xe_eu::memory::Memory;
-use opos_xe_eu::message::{Bases, Outputs, Pixels, Seat, World};
+use opos_xe_eu::message::{Bases, Outputs, Pixels, Seat, Table, World};
 use opos_xe_eu::state::surface::{STENCIL, Surface, Tile};
 use opos_xe_eu::textures::Textures;
 use opos_xe_isa::{Num, Operand};
@@ -50,7 +50,7 @@ fn ask(ram: &Ram, seat: &mut Seat, a: Ask) -> Result<Vec<[u32; 8]>, Error> {
     let memory = Memory::new(ram);
     let textures = Textures::new();
     let bases = Bases { general_size: 1 << 32, ..Bases::default() };
-    let world = World { memory: &memory, textures: &textures, bases, table: TABLE, samplers: 0x2000 };
+    let world = World { memory: &memory, textures: &textures, bases, table: Table::new(TABLE as u32, None, false, 0), samplers: 0x2000 };
     let mut registers = fresh();
     registers[60..90].fill([0xee; 32]);
     let words = |r: &[u32; 8]| -> [u8; 32] { r.map(u32::to_le_bytes).as_flattened().try_into().unwrap() };
@@ -107,7 +107,7 @@ fn an_answer_on_the_message_itself() {
     ram.words(DATA, &core::array::from_fn::<u32, 64, _>(|n| n as u32 * 4));
     let memory = Memory::new(&ram);
     let textures = Textures::new();
-    let world = World { memory: &memory, textures: &textures, bases: Bases::default(), table: TABLE, samplers: 0 };
+    let world = World { memory: &memory, textures: &textures, bases: Bases::default(), table: Table::new(TABLE as u32, None, false, 0), samplers: 0 };
     let mut registers = fresh();
     put(&mut registers, 60, Num::Ud, &core::array::from_fn::<u64, 16, _>(|n| 252 - 4 * n as u64));
     let i = send(PORT1, 16, Operand::whole(59), 0, [(60, 2), (0, 0)]);
@@ -167,6 +167,19 @@ fn scratch_memory_and_whole_addresses() {
     let data = [[1; 8], [2; 8], [3; 8], [4; 8]];
     port(&ram, PORT1, 0x19 << 14 | 2 << 12 | 255, 0xff, &[&at[..], &data[..]].concat(), 0).unwrap();
     assert_eq!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &at, 4).unwrap(), data);
+    // Not from two regions of 4 GiB, unless a slot does not run.
+    let mut two = at.clone();
+    two[1][7] = 1;
+    assert!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &two, 4).is_err());
+    assert!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0x7f, &two, 4).is_ok());
+    assert!(port(&ram, PORT1, 0x10 << 14 | 2 << 8 | 255, 0xff, &two, 2).is_err());
+    // Behind the last address, and one that is none: nothing is there (9:605).
+    for high in [!0, 0x4000_0000] {
+        let end: Vec<[u32; 8]> = (0..2).map(|_| core::array::from_fn(|n| if n % 2 == 0 { -8i32 as u32 } else { high })).collect();
+        assert_eq!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &end, 4).unwrap(), [[0; 8]; 4]);
+    }
+    let nowhere: Vec<[u32; 8]> = (0..2).map(|_| core::array::from_fn(|n| if n % 2 == 0 { DATA as u32 } else { 0x4000_0000 })).collect();
+    assert_eq!(port(&ram, PORT1, 0x11 << 14 | 2 << 12 | 255, 0xff, &nowhere, 4).unwrap(), [[0; 8]; 4]);
     // Long numbers, scattered.
     let got = port(&ram, PORT1, 0x10 << 14 | 2 << 8 | 255, 0xff, &at, 2).unwrap();
     assert_eq!(got, [[1, 2, 1, 2, 1, 2, 1, 2]; 2]);
@@ -382,6 +395,10 @@ fn a_sampler_through_tiles() {
     assert_eq!(got[1].map(f32::from_bits), whole.map(|n| texel(n + 56, 40)));
     let got = port(&ram, 2, 1 << 17 | 0xa << 12, 0xff, &[[0; 8]], 4).unwrap();
     assert_eq!((got[0][0], got[1][0]), (64, 48));
+    // Sizes of two mips in four slots that run; the last two do not.
+    let two = [0, 0, 0, 0, 1, 1, 2, 3];
+    assert!(port(&ram, 2, 1 << 17 | 0xa << 12, 0xff, &[two], 4).is_err());
+    assert!(port(&ram, 2, 1 << 17 | 0xa << 12, 0x3f, &[two], 4).is_ok());
 }
 
 #[test]

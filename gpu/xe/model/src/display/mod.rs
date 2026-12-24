@@ -26,6 +26,8 @@ const FRAMES: u32 = 0x7_0040;
 const FLIPS: u32 = 0x7_0044;
 const CURSOR: u32 = 0x7_0080;
 const CURSOR_LIVE: u32 = 0x7_00AC;
+/// The first two watermarks: how full its share is kept.
+const CURSOR_MARKS: [u32; 2] = [0x7_0140, 0x7_0144];
 const CURSOR_ROOM: u32 = 0x7_017C;
 /// Plane 1's; the others follow, 100h apart.
 const PLANE: u32 = 0x7_0180;
@@ -42,6 +44,7 @@ const STRIDE: usize = 1;
 const SIZE: usize = 3;
 const SURFACE: usize = 5;
 const LIVE: u32 = 0x2C;
+const MARK: u32 = 0xC0;
 const ROOM: u32 = 0xFC;
 
 /// 60 pictures a second, in units of 100 ns.
@@ -221,6 +224,11 @@ impl Display {
             // half for the plane.
             (CURSOR_ROOM, 0x1F << 16),
             (PLANE + ROOM, 0x3FF << 16 | 0x20),
+            // 160 blocks and 2 lines, as before an OS (12:302); one that is
+            // off is like the first (Rocket Lake's volume 5).
+            (PLANE + MARK, ON | 2 << 14 | 160),
+            (CURSOR_MARKS[0], ON | 8),
+            (CURSOR_MARKS[1], 8),
         ] {
             regs.set(reg, value);
         }
@@ -518,6 +526,11 @@ fn missing(plane: &Layer, memory: &Memory) -> Option<u64> {
     (from..from + bytes).step_by(4096).find(|at| !present(memory, *at))
 }
 
+/// Whether a watermark is on, and within a share of the display's buffer.
+fn marks(value: u32, (from, to): (u32, u32)) -> bool {
+    value & ON != 0 && (1..=(to + 1).saturating_sub(from)).contains(&(value & 0x7FF))
+}
+
 /// The first and last block of the display's buffer.
 fn room(value: u32) -> (u32, u32) {
     (value & 0x7FF, value >> 16 & 0x7FF)
@@ -553,6 +566,7 @@ fn check_plane(next: &[u32; 6], base: u32, n: usize, regs: &Registers, log: &mut
     need(fits(0) && fits(1), "PLANE_SIZE", "2c2:830", "the plane lies inside the pipe's picture", SIZE);
     let mine = room(regs.get(reg + ROOM));
     need(mine.1 >= mine.0 + 7, "PLANE_BUF_CFG", "12:297", "a plane has at least 8 blocks of the display's buffer", 0);
+    need(marks(regs.get(reg + MARK), mine), "PLANE_WM", "12:423", "a plane that is on has a watermark within its share", 0);
     let mut others = (0..7).filter(|i| *i != n as u32).map(|i| (regs.get(base + PLANE + i * 0x100) & ON != 0, regs.get(base + PLANE + i * 0x100 + ROOM)));
     let apart = |other: (u32, u32)| other.1 < mine.0 || mine.1 < other.0;
     need(others.all(|(on, other)| !on || apart(room(other))), "PLANE_BUF_CFG", "12:297", "the shares of planes do not overlap", 0);
@@ -583,4 +597,7 @@ fn check_cursor(next: &[u32; 6], base: u32, regs: &Registers, log: &mut Log) {
     need(x + side > 0 && y + side > 0 && x < width && y < height, "CUR_POS", "2c1:319", "one pixel of the cursor is on the picture", 8, position);
     let (from, to) = room(regs.get(base + CURSOR_ROOM));
     need(to >= from + 7, "CUR_BUF_CFG", "12:297", "the cursor has at least 8 blocks of the display's buffer", 0, control);
+    let [first, second] = CURSOR_MARKS.map(|reg| regs.get(base + reg));
+    need(marks(first, (from, to)), "CUR_WM", "12:423", "a cursor that is on has a watermark within its share", 0, control);
+    need(second & ON != 0 || second == first & !ON, "CUR_WM", "Rocket Lake 5", "a second watermark that is off is like the first", 0, control);
 }

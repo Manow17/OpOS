@@ -1,17 +1,22 @@
 //! The targets on their way: rows of samples for the rasterizer, as a render
 //! cache holds them. Memory has them again once the batch flushes.
 
-use crate::memory::Memory;
+use crate::memory::{MOST, Memory};
 use crate::state::surface::{Kind, Surface, extent};
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_gputypes::{Error, Format};
 use opos_raster::Plane;
 
-/// Bytes a target may have here.
-const MOST: usize = 4 << 30;
+/// Which of the two caches: the colours' or that of depth and stencil.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cache {
+    Color,
+    Depth,
+}
 
 struct Held {
+    cache: Cache,
     surface: Surface,
     stencil: Option<Surface>,
     texels: Vec<u64>,
@@ -97,6 +102,7 @@ impl Planes {
         if self.held.iter().any(shared) {
             self.flush(memory);
         }
+        let cache = if stencil.is_some() || matches!(surface.format, Format::D16Unorm | Format::D32Float | Format::R24UnormX8) { Cache::Depth } else { Cache::Color };
 
         let (format, depth, at, bytes) = match (stencil, surface.format) {
             (Some(_), format) => both(format)?,
@@ -104,7 +110,7 @@ impl Planes {
             (None, format) => (format, surface.bytes() as usize, 0, surface.bytes() as usize),
         };
         let rows = Rows::new(surface, bytes);
-        if rows.bytes() > MOST {
+        if rows.bytes() as u64 > MOST {
             return Err(Error::Unsupported);
         }
         let mut texels = vec![0u64; rows.bytes().div_ceil(8)];
@@ -126,7 +132,7 @@ impl Planes {
             samples: surface.samples,
             format,
         };
-        self.held.push(Held { surface: *surface, stencil: stencil.copied(), texels, plane });
+        self.held.push(Held { cache, surface: *surface, stencil: stencil.copied(), texels, plane });
         Ok(plane)
     }
 
@@ -139,7 +145,13 @@ impl Planes {
 
     /// Puts everything back into memory.
     pub fn flush(&mut self, memory: &Memory) {
-        for mut held in self.held.drain(..) {
+        self.flush_of(Cache::Color, memory);
+        self.flush_of(Cache::Depth, memory);
+    }
+
+    /// Puts what one cache holds back into memory.
+    pub fn flush_of(&mut self, cache: Cache, memory: &Memory) {
+        for mut held in self.held.extract_if(.., |held| held.cache == cache) {
             let bytes = opos_texture::bytes(held.plane.format) as usize;
             let from = bytes_of(&mut held.texels);
             let Some(stencil) = held.stencil else {

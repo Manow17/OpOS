@@ -78,6 +78,11 @@ pub fn views(make: Make) {
     // A copy of the view names it too, in a heap the list does not use.
     let other = device.views(2).unwrap();
     other.copy(0, &views, 1, 1);
+    assert_eq!(other.inner.named().len(), 1);
+    // Not into another device's heap, where its address leads elsewhere.
+    let foreign = watched(make).0.views(2).unwrap();
+    foreign.copy(0, &views, 1, 1);
+    assert_eq!(foreign.inner.named().len(), 0);
     queue.submit(&[&list], &[(&gate, 1)], &[]).unwrap();
     drop(texture);
     views.set(1, &ViewDesc::Null(Dimension::D2)).unwrap();
@@ -294,7 +299,13 @@ pub fn given_back(make: Make) {
     type Makes = fn(&crate::Device) -> Result<(), Error>;
     let (device, watch) = watched(make);
     let queue = device.queue(QUEUE_COPY).unwrap();
-    let makes: [Makes; 3] = [|d| d.memory(1).map(drop), |d| d.views(1).map(drop), |d| d.samplers(1).map(drop)];
+    let makes: [Makes; 5] = [
+        |d| d.memory(1).map(drop),
+        |d| d.views(1).map(drop),
+        |d| d.samplers(1).map(drop),
+        |d| d.list(QUEUE_COPY, Hold::Everything).finish().map(drop),
+        |d| d.compute(&ComputeDesc { shader: super::shaders::compute([8, 8, 1]) }).map(drop),
+    ];
     for make in makes {
         let list = copy_list(&device, Hold::Everything, [fill(&device.buffer(4096).unwrap())]);
         let (gate, over) = (device.fence(0).unwrap(), device.fence(0).unwrap());
@@ -309,7 +320,7 @@ pub fn given_back(make: Make) {
         *watch.room.lock() = None;
     }
     *watch.room.lock() = Some(0);
-    assert_eq!(makes.map(|make| make(&device)), [Err(Error::NoMemory); 3]);
+    assert_eq!(makes.map(|make| make(&device)), [Err(Error::NoMemory); 5]);
     drop((queue, device));
     watch.assert_over();
 }

@@ -16,6 +16,8 @@
 //!   speed, with its descriptors and class driver; 600 commands and 300
 //!   control transfers through rings that wrap; a request the device
 //!   stalls, and the endpoint working again after it.
+//! * `usb_controller_that_does_not_answer`: registers that lie outside of
+//!   the controller's BAR are refused, not read.
 //! * `usb_injected_input_arrives_in_order`: the harness injects keys,
 //!   moves, buttons, wheel turns and absolute positions into the USB
 //!   keyboard, mouse and tablet (`OPOS-INJECT dev:<device> ...`); every
@@ -35,6 +37,7 @@ use crate::gui::input::{self, EMPTY, Reader};
 use crate::{fwcfg, sched, time};
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use opos_winabi::gui::{self as abi, InputEvent};
@@ -509,6 +512,28 @@ pub fn has_usb() -> bool {
         return false;
     }
     true
+}
+
+pub fn usb_controller_that_does_not_answer() -> TestResult {
+    let refuses = |what: &str, words: &[u32]| {
+        let read = xhci::Capabilities::read(words.as_ptr() as u64, 4 * words.len() as u64);
+        check!(read.is_err(), "{what} is taken");
+        Ok(())
+    };
+    refuses("a controller that reads as ones", &vec![!0; 1024])?;
+    refuses("a BAR of 16 bytes", &[0x0110_0020, 0x0800_0140, 0, 0])?;
+    // Version 1.1, 64 slots and 8 ports; doorbells at 0x800, runtime at 0x600.
+    let mut words = vec![0u32; 1024];
+    (words[0], words[1], words[5], words[6]) = (0x0110_0020, 0x0800_0140, 0x800, 0x600);
+    check!(xhci::Capabilities::read(words.as_ptr() as u64, 4096).is_ok(), "a plain controller is refused");
+    for (what, at, value) in [("a list of capabilities behind the BAR", 4, 0x400 << 16), ("doorbells behind it", 5, 0xFFC), ("a runtime behind it", 6, 0x1000)] {
+        let mut wrong = words.clone();
+        wrong[at] = value;
+        refuses(what, &wrong)?;
+    }
+    // The list goes on behind the BAR.
+    (words[4], words[0x3FF]) = (0x3FF << 16, 0x0110);
+    refuses("a capability that is followed by one behind it", &words)
 }
 
 pub fn usb_devices_enumerated() -> TestResult {

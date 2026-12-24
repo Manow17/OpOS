@@ -5,7 +5,7 @@ use super::kernel::{Fault, Kernel, Payload, Scratch, read_registers};
 use super::registers::Registers;
 use super::state::address;
 use crate::memory::Memory;
-use crate::message::{Bases, Seat, World};
+use crate::message::{Bases, Pool, Seat, Table, World};
 use crate::state::surface::bits;
 use crate::textures::Textures;
 use crate::unit::{self, Stop, Thread};
@@ -22,8 +22,6 @@ pub struct Media {
     constants: (u64, u32),
     /// The interface descriptors, and their bytes.
     descriptors: (u64, u32),
-    /// STATE_COMPUTE_MODE.
-    mode: u32,
 }
 
 /// Groups that a dispatch may have here.
@@ -53,14 +51,8 @@ impl Media {
         self.descriptors = (dynamic + u64::from(offset & !63), bits(bytes, 16, 0));
     }
 
-    /// The upper half of the word says which bits of the lower one count.
-    pub fn mode(&mut self, word: u32) {
-        let mask = word >> 16;
-        self.mode = self.mode & !mask | word & mask;
-    }
-
     /// GPGPU_WALKER.
-    pub fn walk(&self, w: &[u32; 15], bases: &Bases, memory: &Memory, textures: &Textures, counters: &Registers, crew: &dyn Crew) -> Result<(), Error> {
+    pub fn walk(&self, w: &[u32; 15], pool: Option<Pool>, bases: &Bases, memory: &Memory, textures: &Textures, counters: &Registers, crew: &dyn Crew) -> Result<(), Error> {
         let front = self.front.ok_or(Error::Invalid("a dispatch without a MEDIA_VFE_STATE"))?;
         let number = bits(w[1], 5, 0);
         if (number + 1) * 32 > self.descriptors.1 {
@@ -107,8 +99,9 @@ impl Media {
         let data = read_registers(memory, from, needs);
         let (all, each) = data.split_at(common as usize);
 
-        // The pointer's bits 15 to 5; the compute mode can make them 16 to 6.
-        let table = u64::from(d[4] & 0xffe0) << (self.mode >> 10 & 1);
+        // (The render engine's tables are GT_MODE's here too, not the compute
+        // mode's: 2a:1267.)
+        let table = Table::new(d[4], pool, counters.aligns_tables(), bases.surface);
         let world = World { memory, textures, bases: *bases, table, samplers: u64::from(d[3] & !31) };
         let kernel = Kernel::load(memory, bases.code + (address(d[0], d[1] & 0xffff) & !63))?;
         let scratch = Scratch::new(front[1], bits(front[3], 31, 16) + 1, threads, crew.threads());
@@ -123,7 +116,7 @@ impl Media {
                 for t in 0..threads {
                     let mut p = Payload::new();
                     let waits = u32::from(barrier) << 31;
-                    p.push([0, place[0], waits, world.samplers as u32 | space, table as u32, place_of(t), place[1], place[2]])?;
+                    p.push([0, place[0], waits, world.samplers as u32 | space, table.offset, place_of(t), place[1], place[2]])?;
                     let own = &each[(t * own) as usize..][..own as usize];
                     let order = if indirect == 0 { [all, own] } else { [own, all] };
                     order.iter().try_for_each(|r| p.extend(r))?;

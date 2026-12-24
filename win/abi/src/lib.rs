@@ -310,7 +310,7 @@ pub mod gui {
         pub rects: [[i32; 4]; 16],
     }
     #[repr(C)] #[derive(Clone, Copy)]
-    pub struct Mode { pub width: u32, pub height: u32, pub refresh_mhz: u32, pub flags: u32 } // 1: preferred, 2: current
+    pub struct Mode { pub width: u32, pub height: u32, pub refresh_mhz: u32, pub flags: u32 } // 1: preferred, 2: current, 8: comes back when a loan ends
     pub type OpPresentMemory = extern "system" fn(display: usize, present: *const PresentMemory) -> i32;
     pub type OpListModes = extern "system" fn(display: usize, modes: *mut Mode, room: u32, count: *mut u32) -> i32;
     pub type OpSetMode = extern "system" fn(display: usize, mode: *const Mode) -> i32; // any process; the owner hears of it

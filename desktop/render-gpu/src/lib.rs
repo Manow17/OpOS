@@ -267,10 +267,15 @@ fn put(b: &Buffer, numbers: &[u32]) {
     unsafe { numbers.as_ptr().copy_to_nonoverlapping(b.memory.cpu.add(b.offset as usize).cast(), numbers.len()) };
 }
 
-/// Fills a buffer that nothing uses with rows of `width` pixels.
-fn put_rows(b: &Buffer, width: usize, mut fill: impl FnMut(usize, &mut [u32])) {
+/// The pixels of a buffer that nothing uses.
+#[allow(clippy::mut_from_ref)] // the memory is the GPU's and ours, not the buffer's
+fn pixels(b: &Buffer) -> &mut [u32] {
     // SAFETY: the buffer's bytes, which are mapped and which nothing else
     // refers to meanwhile; its offset is a multiple of four.
-    let pixels = unsafe { core::slice::from_raw_parts_mut(b.memory.cpu.add(b.offset as usize).cast::<u32>(), b.size as usize / 4) };
-    pixels.chunks_exact_mut(width.max(1)).enumerate().for_each(|(y, row)| fill(y, row));
+    unsafe { core::slice::from_raw_parts_mut(b.memory.cpu.add(b.offset as usize).cast::<u32>(), b.size as usize / 4) }
+}
+
+/// Fills a buffer that nothing uses with rows of `width` pixels.
+fn put_rows(b: &Buffer, width: usize, mut fill: impl FnMut(usize, &mut [u32])) {
+    pixels(b).chunks_exact_mut(width.max(1)).enumerate().for_each(|(y, row)| fill(y, row));
 }

@@ -83,6 +83,26 @@ pub fn dropped(make: Make) {
     watch.assert_over();
 }
 
+/// The same where the queue cannot be stopped: what its work uses stays, for
+/// the work may still come.
+pub fn left_behind(make: Make) {
+    let (device, watch) = watched(make);
+    *watch.stays.lock() = true;
+    let queue = device.queue(QUEUE_COPY).unwrap();
+    let (never, end) = (device.fence(0).unwrap(), device.fence(0).unwrap());
+    let mut list = device.list(QUEUE_COPY, crate::Hold::Everything);
+    list.push(Command::FillBuffer { to: device.buffer(4096).unwrap(), value: 0 });
+    let list: Finished = list.finish().unwrap();
+    queue.submit(&[&list], &[(&never, 1)], &[(&end, 1)]).unwrap();
+    drop((queue, list, device));
+    assert_eq!((end.value(), *watch.ran.lock()), (0, 0));
+    never.signal(1).unwrap();
+    assert_eq!(end.wait(1, LONG), Ok(true));
+    // The list looked whether its memory was there.
+    assert_eq!((watch.live(), *watch.ran.lock()), (1, 1));
+    watch.assert_well();
+}
+
 /// A back end that takes none of a submission, or only the first of several
 /// calls: what runs is held and waited for, and nothing else.
 pub fn refused(make: Make) {
@@ -136,7 +156,10 @@ pub fn lost(make: Make) {
     let picture = chain.next().unwrap();
     let never = r.device.fence(0).unwrap();
     assert!(r.device.lost().is_none());
-    // One thread waits already.
+    // One thread waits already, and an event.
+    let early = event();
+    never.event(3, early).unwrap();
+    assert!(!set(early));
     let waiter = Thread::start({
         let never = never.clone();
         move || assert_eq!(never.wait(1, -1), Ok(true))
@@ -149,6 +172,7 @@ pub fn lost(make: Make) {
     // It stays lost.
     *r.watch.lost.lock() = None;
     assert!(r.device.lost().is_some());
+    assert!(set(early));
 
     let gone = Some(Error::Lost);
     let desc = r.color.desc;
@@ -176,8 +200,9 @@ pub fn lost(make: Make) {
     let event = event();
     never.event(100, event).unwrap();
     assert!(set(event));
-    // SAFETY: the test's own event.
+    // SAFETY: the test's own events.
     unsafe { NtClose(event) };
+    unsafe { NtClose(early) };
     let watch = r.watch.clone();
     drop((r, queue, list, chain, never));
     watch.assert_over();

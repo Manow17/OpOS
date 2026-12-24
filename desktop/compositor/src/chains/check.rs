@@ -1,11 +1,13 @@
-//! What the harness checks (`gpuchain.exe` asks for it with an event of
-//! this name): that no picture changes between its first reading and its
-//! release, and how long one takes from `ready` to the screen.
+//! What the harness checks (`gpuchain.exe` and `gpudesk.exe` start `opcomp
+//! desktop checks`; nothing turns it on later): that no picture changes
+//! between its first reading and its release, and how long one takes from
+//! `ready` to the screen.
 
 use crate::{say, sys};
 use opos_gfx::Frame;
 
-const EVENT: &str = "OpOS-ChainCheck";
+/// The command line's last word.
+const WORD: &str = " checks";
 
 /// A picture's pixels when it was first read.
 pub struct Seen {
@@ -14,7 +16,6 @@ pub struct Seen {
     timed: bool,
 }
 
-#[derive(Default)]
 pub struct Check {
     on: bool,
     pictures: u64,
@@ -50,9 +51,8 @@ fn stamp(f: &Frame) -> Option<u64> {
 }
 
 impl Check {
-    /// Looks whether the harness wants the checks.
-    pub fn look(&mut self) {
-        self.on = self.on || sys::wait_named_event(EVENT, 0);
+    pub fn new() -> Check {
+        Check { on: sys::arguments().trim_end().ends_with(WORD), pictures: 0, changed: 0, times: (0, 0, 0) }
     }
 
     /// A picture is about to be read.
@@ -88,6 +88,6 @@ impl Check {
         let (n, sum, most) = self.times;
         say!("OPOS-CHAINS read={} changed={}", self.pictures, self.changed);
         say!("OPOS-METRIC chain_latency us={} max_us={most} pictures={n}", sum / n.max(1));
-        *self = Check { on: self.on, ..Check::default() };
+        *self = Check::new();
     }
 }

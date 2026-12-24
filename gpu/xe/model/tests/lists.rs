@@ -257,7 +257,7 @@ fn a_broken_descriptor_or_image_does_not_run() {
     let p = program(&b);
     let mut c = b.context(RENDER, &p.space, 1);
     b.emit(&mut c, &store(0x1_0000, 1));
-    for (bit, rule) in [(1u64 << 61, "class"), (1 << 48, "one engine"), (1 << 11, "reserved"), (0x7FE << 37, "7FFh"), (1 << 32, "virtual"), (1 << 6, "fault")] {
+    for (bit, rule) in [(1u64 << 61, "class"), (1 << 48, "one engine"), (1 << 11, "reserved"), (0x7FE << 37, "7FFh"), (1 << 32, "virtual"), (1 << 8, "own tables"), (1 << 6, "fault")] {
         let d = c.descriptor() ^ bit;
         b.write(RENDER + 0x510, d as u32);
         b.write(RENDER + 0x514, (d >> 32) as u32);
@@ -271,6 +271,44 @@ fn a_broken_descriptor_or_image_does_not_run() {
     b.run();
     b.broke("after it was saved once");
     assert_eq!(b.ram.word(p.data), 0);
+}
+
+#[test]
+fn an_engine_that_was_not_set_up_runs_nothing() {
+    // Each register as the manual has it at the start, and as it has to be.
+    for (reg, without, with, rule) in [(0x29C, 0x0008_0000, 0x0008_0008, "legacy mode"), (0x9C, 0x0100_0100, 0x0100_0000, "let go")] {
+        let mut b = Bench::new();
+        let p = program(&b);
+        let mut c = b.context(RENDER, &p.space, 5);
+        b.emit(&mut c, &store(0x1_0000, 1));
+        b.write(RENDER + reg, without);
+        b.submit(&[&c]);
+        b.run();
+        assert_eq!((b.ram.word(p.data), b.broke(rule).value), (0, 1));
+        b.write(RENDER + reg, with);
+        b.submit(&[&c]);
+        b.run();
+        assert_eq!(b.ram.word(p.data), 1);
+        b.quiet();
+    }
+}
+
+#[test]
+fn a_stopped_engine_stays_so_through_a_reset() {
+    let mut b = Bench::new();
+    let p = program(&b);
+    let mut c = b.context(RENDER, &p.space, 5);
+    b.emit(&mut c, &store(0x1_0000, 1));
+    b.write(RENDER + 0x9C, 0x0100_0100);
+    b.reset(RENDER);
+    b.submit(&[&c]);
+    b.run();
+    assert_eq!(b.ram.word(p.data), 0);
+    b.broke("let go");
+    b.write(RENDER + 0x9C, 0x0100_0000);
+    b.run();
+    assert_eq!(b.ram.word(p.data), 1);
+    b.quiet();
 }
 
 #[test]

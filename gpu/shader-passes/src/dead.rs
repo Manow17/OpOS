@@ -33,6 +33,7 @@ struct Marks<'a> {
     s: &'a Shader,
     list: Vec<Place<'a>>, // block by block
     starts: Vec<u32>,     // by block: its first instruction in `list`
+    after: Vec<u32>,      // by block: what comes after it and what is inside
     made: Vec<u32>,       // by value: who makes it
     sets: Vec<Vec<u32>>,  // by variable
     ends: Vec<(u32, u32)>, // a loop, and a Break or Continue of it
@@ -56,6 +57,7 @@ impl<'a> Marks<'a> {
             let turning = if matches!(inst.op, Op::Loop(_)) { at } else { turning };
             blocks(&inst.op).for_each(|b| self.list(b, at, turning));
         }
+        self.after[b.0 as usize] = self.list.len() as u32;
     }
 
     /// Marks what is needed, whatever variables are written for.
@@ -95,24 +97,17 @@ impl<'a> Marks<'a> {
 /// Which variables are read later on.
 struct Later<'a> {
     marks: Marks<'a>,
-    gets: Vec<Bits>, // by block: variables read there and inside
     turns: Vec<(Bits, Bits)>, // of the loops around: what is read after it, and from its start on
 }
 
 impl Later<'_> {
-    fn gets(&mut self, b: Block) {
-        let s = self.marks.s;
-        let first = self.marks.starts[b.0 as usize] as usize;
-        for (k, i) in s.blocks[b.0 as usize].iter().enumerate() {
-            if let Op::Get(v) = i.op
-                && self.marks.needed[first + k]
-            {
-                self.gets[b.0 as usize].put(v.0, true);
-            }
-            for inner in blocks(&i.op) {
-                self.gets(inner);
-                let inner = self.gets[inner.0 as usize].clone();
-                self.gets[b.0 as usize].join(&inner);
+    /// Adds what is read in a block and inside.
+    fn gets(&self, b: Block, read: &mut Bits) {
+        let m = &self.marks;
+        let all = m.starts[b.0 as usize] as usize..m.after[b.0 as usize] as usize;
+        for (place, _) in m.list[all.clone()].iter().zip(&m.needed[all]).filter(|(_, needed)| **needed) {
+            if let Op::Get(v) = place.inst.op {
+                read.put(v.0, true);
             }
         }
     }
@@ -142,7 +137,7 @@ impl Later<'_> {
                 }
                 Op::Loop(body) => {
                     let after = read.clone();
-                    read.join(&self.gets[body.0 as usize]);
+                    self.gets(body, read);
                     self.turns.push((after, read.clone()));
                     self.block(body, read);
                     self.turns.pop();
@@ -235,14 +230,12 @@ pub fn sweep(mut s: Shader, dead: bool) -> Shader {
             loops.into_iter().for_each(|body| trim(&mut s, body, &Op::Continue));
         }
     }
-    let mut m = Marks { s: &s, list: Vec::new(), starts: vec![0; s.blocks.len()], made: vec![0; s.values.len()], sets: vec![Vec::new(); s.vars.len()], ends: Vec::new(), needed: Vec::new() };
+    let mut m = Marks { s: &s, list: Vec::new(), starts: vec![0; s.blocks.len()], after: vec![0; s.blocks.len()], made: vec![0; s.values.len()], sets: vec![Vec::new(); s.vars.len()], ends: Vec::new(), needed: Vec::new() };
     m.list(Block(0), NONE, NONE);
     if dead {
         m.spread();
-        let none = Bits::new(s.vars.len());
-        let mut l = Later { marks: m, gets: vec![none.clone(); s.blocks.len()], turns: Vec::new() };
-        l.gets(Block(0));
-        l.block(Block(0), &mut none.clone());
+        let mut l = Later { marks: m, turns: Vec::new() };
+        l.block(Block(0), &mut Bits::new(s.vars.len()));
         m = l.marks;
     } else {
         m.needed = vec![true; m.list.len()];

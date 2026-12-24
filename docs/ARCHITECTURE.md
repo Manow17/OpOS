@@ -7315,7 +7315,9 @@ it to PCI, interrupts and threads.
 * **A batch relies on nothing:** it begins with a flush that drops the
   state, texture, constant and instruction caches, chooses the 3D pipeline,
   sets the base addresses, the compute mode, the binding tables' pool, the
-  URB's and the constants' shares, and then all the state it uses.
+  URB's and the constants' shares, and then all the state it uses. Binding
+  tables lie at multiples of 256 bytes, which the batch itself switches on
+  in GT_MODE: a pool's entries have only 16 bits otherwise.
 * **Views and samplers are bindless.** The surface and sampler bases are
   one fixed region of 4 GiB for each device; heaps and a pool of border
   colours are bound inside it, so a sampler copied to another heap keeps
@@ -7495,15 +7497,29 @@ says nothing; each is one constant or function:
 | Whether the cursor's place waits for its address | the address is written after each move | `Planes::move_cursor` |
 | Bit 16 of 190010h | written back, or the interrupt stays up (volume 12 p.199; volume 2c p.1040 calls it read only) | `Planes::interrupt` |
 | AUX power of the type C ports | never asked for: used only where it is on | `display/port.rs` |
+| The scratch memory of two pixel threads that run as a pair | one space each (volume 2d p.61; volume 9 p.274 may mean one for both, and their spills would then overwrite each other) | the compiler's `lane_memory` |
+| The unit of the depth bias | the chip's own: 1/65535 for D16 (volume 9 p.257), where WARP has 1/65536 | `graphics.rs` |
+| The bit "legacy global depth bias" (volume 2d p.94) | clear: with it the bias would not be scaled at all | `graphics.rs` |
+| Holes among the targets, and a depth buffer of another mip, layer or size | a null surface of 1 x 1; allowed as Direct3D does (volume 2d p.784 and 805 want them alike) | `draw.rs` |
+| The sample mask of a draw without targets | the program's, as Direct3D has it (volume 2d p.82 wants all ones) | `graphics.rs` |
+| A stall at the pixel scoreboard before binding tables change their targets (volume 2a p.1127) | the full stall is taken to hold it | `caches.rs` |
+| Whether a fault's address stays valid after it was read | no: it is taken for the new fault's | `engine.rs` |
+| What a wait distance counts | instructions of its pipe, as the compiler and its checker both read it | the compiler's `marks.rs` |
 
 As built, the probe (piece 22, `probe/`, `opos-probe`), shared by the kernel
 and xtask: text in pages with a checksum, the QR code (ISO/IEC 18004, level
 M), a page's layout, and the fixed list of registers with the manual's pages.
 The loader hands over `\OPOS\CMDLINE.TXT` of the stick (BootInfo version 4);
 its words follow those of fw_cfg, whose values win, and an installation does
-not copy it. The probe writes two registers of the chip, the wake requests
-A188h and A278h, and gives them back; a chip that is not on the list is not
-touched. No USB disk is attached in it. The south display's registers (panel
+not copy it. A file that is there but cannot be read, is longer than 1024
+bytes or is not plain ASCII stops the start (`opos_bootinfo::words`), and
+`probe stick` takes no ISO whose loader or kernel does not know that rule: an
+ordinary start instead of the probe would open the disks. The probe writes
+to the configuration space of the chip (its BARs' sizes) and, after the first
+page, of the xHCI controllers (the same, decoding, bus mastering, MSI); every
+other function is only read. Of the chip's registers it writes two, the wake
+requests A188h and A278h, and gives them back; those of a chip that is not on
+the list are not touched. No USB disk is attached in it. The south display's registers (panel
 power, hot plug) are in no public volume and are not read.
 
 ### The compositor's renderers
@@ -7527,7 +7543,7 @@ R](#interface-r-a-renderer-desktopcompositorsrcrenderrs-piece-1-cpu-by-12-gpu-by
   picture, uploads what changed, and draws the damage with four pipelines:
   pictures and colours with rounded corners, shadows, and the blur's two
   passes. Its picture may differ from the CPU's by 2 in 255 in any channel;
-  the 127 reference pictures stay as they are.
+  the 128 reference pictures stay as they are.
 * **Chains** are read where they lie. `chains.rs` keeps the section and the
   mapping of each picture until the renderer says it no longer reads it
   (`released`), and only then sends RELEASE.
@@ -7564,6 +7580,10 @@ As built, the GPU renderer (piece 13):
 * Only what shows is drawn (`parts.rs`): what an opaque layer hides is cut
   away, and such a layer's picture is copied, not shaded. Parts with neither
   corners nor opacity have shaders without them.
+* A program chooses how large its pictures are, not what they cost: of one
+  larger than four screens that cannot be read where it lies, only what shows
+  is copied, already as large as it shows. Where there is no memory for a
+  picture, that one is black, and the renderer goes on.
 * What is behind glass is kept, blurred, in memory that shaders read through
   an address in the root, and made anew only where it changed. The blur is one
   weighted sum each way, from a table, equal to the CPU's three boxes to the
@@ -7855,8 +7875,8 @@ pub trait Engine: Send + Sync {
 pub trait Space: Send + Sync {
     fn bind(&self, address: u64, frames: &[u64], flags: u32) -> Result<(), NtStatus>;
     /// Returns once no engine can reach the pages any more, its address
-    /// caches included.
-    fn unbind(&self, address: u64, pages: u64);
+    /// caches included. With an error one still may: they are not freed.
+    fn unbind(&self, address: u64, pages: u64) -> Result<(), NtStatus>;
 }
 pub trait Queue: Send + Sync {
     /// Jobs it takes now.
@@ -8558,7 +8578,14 @@ pub enum Opcode { Illegal, Sync, Mov, Sel, Movi, Not, And, Or, Xor, Shr, Shl, As
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Desc { Imm(u32), Address(u8) } // Address: in a0.n; the descriptor itself only in a0.0
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Message { pub unit: u8, pub descriptor: Desc, pub extended: Desc, pub end: bool, pub length: [u8; 2] } // registers of src0 and src1
+pub struct Message {
+    pub unit: u8,
+    pub descriptor: Desc,
+    pub extended: Desc,
+    pub end: bool,
+    pub alone: bool, // the two threads of a pair send it one after the other
+    pub length: [u8; 2], // registers of src0 and src1
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Instr {
     pub op: Opcode,

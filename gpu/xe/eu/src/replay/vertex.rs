@@ -386,7 +386,7 @@ fn shade(s: &State, d: &Primitives, world: &World, crew: &dyn Crew, all: &[Which
             }
             scratch.with(|space, place| {
                 let mut p = Payload::new();
-                p.push([0, 0, 0, world.samplers as u32 | 1 << 4 | space, world.table as u32, place(0), 0, 0])?;
+                p.push([0, 0, 0, world.samplers as u32 | 1 << 4 | space, world.table.offset, place(0), 0, 0])?;
                 p.push(core::array::from_fn(|n| (n * units) as u32))?;
                 p.skip_to(start as u32)?;
                 p.extend(&constants)?;

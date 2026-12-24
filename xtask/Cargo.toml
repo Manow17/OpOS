@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 opos-storage = { path = "../storage" }
+# What loader and kernel say of a stick they cannot use.
+opos-bootinfo = { path = "../bootinfo" }
 # The compositor's cursor arrow and blending: the GUI test draws the
 # hardware cursor plane into screenshots with them.
 opos-gfx = { path = "../desktop/gfx" }

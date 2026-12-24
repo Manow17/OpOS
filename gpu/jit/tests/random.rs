@@ -3,29 +3,30 @@
 use opos_jit::compile;
 use opos_shader::random::{Plan, World, shader};
 use opos_shader::run::interpret;
-use opos_shader::{Op, Shader, Stage, blocks, write};
+use opos_shader::{Op, Shader, Stage, write};
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 const STAGES: [Stage; 3] = [Stage::Vertex, Stage::Pixel, Stage::Compute];
 
-/// Whether a block is in a loop, which might not end with less in it.
-fn turns(form: &Shader, b: usize) -> bool {
-    form.blocks.iter().enumerate().any(|(outer, list)| {
-        list.iter().any(|i| {
-            let mut inside = false;
-            blocks(&i.op).for_each(|x| inside |= x.0 as usize == b);
-            inside && (matches!(i.op, Op::Loop(_)) || turns(form, outer))
-        })
-    })
+/// Whether a shader goes wrong and ends: with less in it, a loop might not.
+/// The thread of one that does not stays behind; the test fails anyway.
+fn wrong(seed: u64, form: &Shader) -> bool {
+    if opos_shader::check(form).is_err() {
+        return false;
+    }
+    let (to, from) = mpsc::channel();
+    let form = form.clone();
+    std::thread::spawn(move || to.send(compare(seed, form).is_err()));
+    from.recv_timeout(Duration::from_millis(200)).unwrap_or(false)
 }
 
 /// Takes out of a shader what it goes wrong without.
 fn smaller(seed: u64, mut form: Shader) -> Shader {
-    let wrong = |form: &Shader| opos_shader::check(form).is_ok() && compare(seed, form.clone()).is_err();
     for _ in 0..3 {
-        for b in (0..form.blocks.len()).filter(|&b| !turns(&form, b)).collect::<Vec<_>>() {
+        for b in 0..form.blocks.len() {
             for k in (0..form.blocks[b].len()).rev() {
                 let mut less = form.clone();
                 let inst = &mut less.blocks[b][k];
@@ -34,7 +35,7 @@ fn smaller(seed: u64, mut form: Shader) -> Shader {
                     1 => inst.op = Op::Const(form.values[inst.first.0 as usize], 0),
                     _ => continue,
                 }
-                if wrong(&less) {
+                if wrong(seed, &less) {
                     form = less;
                 }
             }

@@ -209,6 +209,7 @@ const TESTS: Tests = &[
     ("clipboard_limits_and_rendering", windows::clipboard_limits_and_rendering),
     ("gui_calls_touch_only_their_own", windows::gui_calls_touch_only_their_own),
     ("usb_hid_reports_decode", usb::usb_hid_reports_decode),
+    ("usb_controller_that_does_not_answer", usb::usb_controller_that_does_not_answer),
     ("usb_devices_enumerated", usb::usb_devices_enumerated),
     ("usb_injected_input_arrives_in_order", usb::usb_injected_input_arrives_in_order),
     ("usb_devices_come_and_go", usb::usb_devices_come_and_go),

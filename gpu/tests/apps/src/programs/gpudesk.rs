@@ -33,7 +33,6 @@ use opos_winabi::gpu::{KIND_TEST, QUEUE_COMPUTE, QUEUE_COPY, QUEUE_GRAPHICS};
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn CreateEventW(attributes: usize, manual: i32, initial: i32, name: *const u16) -> usize;
     fn CreateProcessW(app: usize, cmd: *mut u16, pa: usize, ta: usize, inherit: i32, flags: u32, env: usize, dir: usize, si: *mut [u64; 13], pi: *mut [usize; 3]) -> i32;
     fn WaitForSingleObject(h: usize, ms: u32) -> u32;
     fn GetExitCodeProcess(h: usize, code: *mut u32) -> i32;
@@ -76,9 +75,7 @@ pub extern "system" fn start() -> ! {
 }
 
 fn desktop() -> Done {
-    // SAFETY: a terminated name. (Set, and there until this program ends.)
-    unsafe { CreateEventW(0, 1, 1, wide("OpOS-ChainCheck").as_ptr()) };
-    let mut started = alloc::vec![(String::from("opcomp"), spawn("opcomp desktop")?)];
+    let mut started = alloc::vec![(String::from("opcomp"), spawn("opcomp desktop checks")?)];
     window("OpShell")?;
     log(format_args!("gpudesk: ready"));
     loop {

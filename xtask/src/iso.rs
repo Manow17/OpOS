@@ -176,13 +176,35 @@ pub fn build(esp: &[u8], volume_id: &str) -> Result<Vec<u8>, String> {
     Ok(iso)
 }
 
+type Partition = Fat<MemDisk>;
+
+/// The EFI system partition of an ISO made by [`build`].
+fn partition(iso: &[u8]) -> Result<Partition, String> {
+    let esp = iso.get(ESP_LBA * SECTOR..).ok_or("the ISO is too short")?;
+    Fat::mount(MemDisk::from_vec(esp.to_vec(), 512), || opos_storage::time::UNIX_EPOCH).map_err(|e| format!("the ISO's partition: {e:?}"))
+}
+
+/// A file on the EFI system partition of an ISO made by [`build`].
+pub fn file(iso: &[u8], path: &str) -> Result<Vec<u8>, String> {
+    let mut fat = partition(iso)?;
+    let node = fat.resolve(path).map_err(|e| format!("{path} on the ISO: {e:?}"))?;
+    let mut data = vec![0; node.size as usize];
+    let mut done = 0;
+    while done < data.len() {
+        match fat.read(&node, done as u64, &mut data[done..]) {
+            Ok(n) if n > 0 => done += n,
+            other => return Err(format!("reading {path} on the ISO: {other:?}")),
+        }
+    }
+    Ok(data)
+}
+
 /// Puts a file on the EFI system partition of an ISO made by [`build`].
 pub fn put_file(iso: &mut [u8], path: &str, data: &[u8]) -> Result<(), String> {
-    let esp = &mut iso[ESP_LBA * SECTOR..];
-    let mut fat = Fat::mount(MemDisk::from_vec(esp.to_vec(), 512), || opos_storage::time::UNIX_EPOCH).map_err(|e| format!("the ISO's partition: {e:?}"))?;
+    let mut fat = partition(iso)?;
     fat.put_file(path, data).map_err(|e| format!("writing {path}: {e:?}"))?;
     let disk = fat.unmount().map_err(|e| format!("writing {path}: {e:?}"))?;
-    esp.copy_from_slice(&disk.data);
+    iso[ESP_LBA * SECTOR..].copy_from_slice(&disk.data);
     Ok(())
 }
 
@@ -236,6 +258,8 @@ mod tests {
         assert_eq!(iso[..ESP_LBA * SECTOR], before[..ESP_LBA * SECTOR]);
         let fs = fat::reader::Fat16::open(&iso[ESP_LBA * SECTOR..]);
         assert_eq!(fs.read("OPOS/CMDLINE.TXT").unwrap(), b"opos.probe");
+        assert_eq!(file(&iso, "EFI/BOOT/BOOTX64.EFI").unwrap(), loader);
+        assert!(file(&iso, "OPOS/KERNEL.ELF").is_err());
         assert_eq!(fs.read("EFI/BOOT/BOOTX64.EFI").unwrap(), loader);
     }
 

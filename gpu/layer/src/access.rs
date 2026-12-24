@@ -11,8 +11,11 @@
 //!   them. So after a barrier to a use, that use is taken as having
 //!   happened, and storage as having been written;
 //! * depth that is only tested may be so in the use that writes it, as in
-//!   Direct3D 12: such a draw needs no barrier before or after it;
-//! * a barrier from a write that did not happen is a mistake. One from a read
+//!   Direct3D 12: such a draw needs no barrier before one that writes, or
+//!   after it. So may what is read through the root be read as storage;
+//! * a barrier from a write that did not happen is a mistake, but one from
+//!   storage where the list named nothing yet: a shader may have written
+//!   there. One from a read
 //!   that did not is none, and does nothing: a state of Direct3D 12 can be
 //!   several reads at once;
 //! * a list begins with everything visible: back ends drop their caches
@@ -22,6 +25,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use opos_gputypes::{Error, Use};
 
+/// (There are fewer than 14.)
 const fn bit(u: Use) -> u16 {
     1 << u as u16
 }
@@ -35,6 +39,12 @@ pub fn writes(by: Use) -> bool {
 
 /// The uses a shader can read an address in the root through.
 const ROOT_READS: u16 = bit(Use::Constant) | bit(Use::Sampled) | bit(Use::Storage);
+/// The uses depth can be tested in.
+const TESTS: u16 = bit(Use::DepthRead) | bit(Use::DepthWrite);
+
+/// A read in one of several uses, nobody knows which: a bit of its own in
+/// [`Access::read`].
+const EITHER: [(u16, u16); 2] = [(1 << 14, ROOT_READS), (1 << 15, TESTS)];
 
 /// What happened to one part of a texture, or to some bytes of a buffer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -57,9 +67,10 @@ impl Access {
         if self.seen.is_some_and(|s| s & any == 0) {
             return Err(Error::Invalid("reads what was written without a barrier between"));
         }
-        if any.count_ones() == 1 {
-            self.read |= any & !WRITES;
-        }
+        self.read |= match EITHER.iter().find(|(_, uses)| *uses == any) {
+            Some((mark, _)) => *mark,
+            None => any & !WRITES,
+        };
         Ok(())
     }
 
@@ -67,16 +78,19 @@ impl Access {
         if self.seen.is_some_and(|s| s & bit(by) == 0) {
             return Err(Error::Invalid("writes what was written in another way without a barrier between"));
         }
-        if self.read != 0 {
+        // What may have been read in the use that writes needs none.
+        let may_be = EITHER.iter().filter(|(_, uses)| uses & bit(by) != 0).fold(0, |all, (mark, _)| all | mark);
+        if self.read & !may_be != 0 {
             return Err(Error::Invalid("writes what was read without a barrier between"));
         }
+        self.read = 0;
         self.seen = Some(bit(by));
         Ok(())
     }
 
     fn used(&mut self, by: Use) -> Result<(), Error> {
         match by {
-            Use::DepthRead => self.reads(bit(Use::DepthRead) | bit(Use::DepthWrite)),
+            Use::DepthRead => self.reads(TESTS),
             _ if writes(by) => self.writes(by),
             _ => self.reads(bit(by)),
         }
@@ -84,7 +98,14 @@ impl Access {
 
     /// Whether a barrier from `before` speaks of what happened here.
     fn matches(&self, before: Use) -> bool {
-        (self.seen.unwrap_or(0) | self.read) & bit(before) != 0
+        let either = EITHER.iter().any(|(mark, uses)| self.read & mark != 0 && uses & bit(before) != 0);
+        either || (self.seen.unwrap_or(0) | self.read) & bit(before) != 0
+    }
+
+    /// Whether a barrier from `before` changes something here: also where
+    /// only a shader can have been.
+    fn meets(&self, before: Use) -> bool {
+        self.matches(before) || before == Use::Storage && self.blank()
     }
 
     fn barrier(&mut self, before: Use, after: Use) {
@@ -95,7 +116,8 @@ impl Access {
         if before == Use::Storage {
             self.seen = Some(bit(Use::Storage));
         }
-        self.read &= !bit(before);
+        let ended = EITHER.iter().filter(|(_, uses)| uses & bit(before) != 0).fold(bit(before), |all, (mark, _)| all | mark);
+        self.read &= !ended;
         match after {
             Use::Storage => *self = Access { seen: Some(bit(Use::Storage)), read: 0 },
             _ => {
@@ -211,9 +233,8 @@ impl Accesses {
 
     /// A shader may read these bytes through its root; how is not known. (One
     /// that writes them uses them as storage.)
-    pub fn root(&self, memory: usize, start: u64, size: u64) -> Result<(), Error> {
-        let Some(bytes) = self.buffers.get(&memory) else { return Ok(()) };
-        bytes.any(start, start + size).try_for_each(|a| { *a }.reads(ROOT_READS))
+    pub fn root(&mut self, memory: usize, start: u64, size: u64) -> Result<(), Error> {
+        self.buffers.entry(memory).or_default().each(start, start + size, true, &mut |a| a.reads(ROOT_READS))
     }
 
     pub fn texture_barrier(&mut self, texture: TextureKey, before: Use, after: Use) -> Result<(), Error> {
@@ -221,7 +242,7 @@ impl Accesses {
         let known = !parts.rest.blank() || parts.named.values().any(|a| !a.blank());
         let mut met = !known;
         for access in parts.named.values_mut().chain([&mut parts.rest]) {
-            if !known || access.matches(before) {
+            if !known || access.meets(before) {
                 access.barrier(before, after);
                 met = true;
             }
@@ -233,15 +254,15 @@ impl Accesses {
         let bytes = self.buffers.entry(memory).or_default();
         let end = start + size;
         let known = bytes.any(start, end).any(|a| !a.blank());
-        if known && !bytes.any(start, end).any(|a| a.matches(before)) {
-            return if writes(before) { Err(WRONG) } else { Ok(()) };
-        }
-        bytes.each(start, end, !known, &mut |a| {
-            if !known || a.matches(before) {
+        let mut met = !known;
+        bytes.each(start, end, !known || before == Use::Storage, &mut |a| {
+            if !known || a.meets(before) {
                 a.barrier(before, after);
+                met = true;
             }
             Ok(())
-        })
+        })?;
+        if met || !writes(before) { Ok(()) } else { Err(WRONG) }
     }
 
     /// A barrier for everything the list touched.
@@ -272,8 +293,8 @@ mod tests {
                 let (one, other) = (*n.one(&USES), *n.one(&USES));
                 let (result, expected) = if n.below(2) == 0 {
                     let known = some.iter().any(|a| !a.blank());
-                    let expected = !known || !writes(one) || some.iter().any(|a| a.matches(one));
-                    some.iter_mut().filter(|a| !known || a.matches(one)).for_each(|a| a.barrier(one, other));
+                    let expected = !known || !writes(one) || some.iter().any(|a| a.meets(one));
+                    some.iter_mut().filter(|a| !known || a.meets(one)).for_each(|a| a.barrier(one, other));
                     (accesses.buffer_barrier(1, start as u64, size as u64, one, other), expected)
                 } else {
                     let by = if one == Use::Common { Use::Index } else { one };

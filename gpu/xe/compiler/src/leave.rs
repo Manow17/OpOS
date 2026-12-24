@@ -30,9 +30,17 @@ impl Select<'_> {
                 let last = Arg::each(self.code.group_at(1, LAST, false), 0, Num::Ud);
                 let header = Arg::each(self.came.header, 0, Num::Ud);
                 self.put(Step::new(Opcode::Mov, 8).all().to(last).from(&[header]));
-                self.put(Step::send(SPAWNER, 8, 0, Desc::Imm(0), [1, 0], 0).all().from(&[last]).ends());
+                self.last(Step::send(SPAWNER, 8, 0, Desc::Imm(0), [1, 0], 0).all().from(&[last]));
             }
         }
+    }
+
+    /// The thread's last message. The accumulator is not cleared for the next
+    /// thread, which may be another program's (14H:9, 14U:48): all of it is
+    /// here.
+    fn last(&mut self, message: Step) {
+        self.put(Step::new(Opcode::Mov, 16).all().to(Arg::accumulator(Num::F)).from(&[Arg::f(0.0)]).lasting());
+        self.put(message.ends());
     }
 
     /// What was put out, or 0.
@@ -79,7 +87,7 @@ impl Select<'_> {
             // SIMD8 write, with a header, from this unit on.
             let descriptor = 7 | (2 * i as u32) << 4 | 1 << 19;
             let step = Step::send(URB, 8, descriptor, Desc::Imm(0), [1, size], 0).from(&[header, data]);
-            self.put(if end { step.ends() } else { step.lasting() });
+            if end { self.last(step) } else { self.put(step.lasting()) }
         }
     }
 
@@ -135,7 +143,7 @@ impl Select<'_> {
                 let descriptor = 0xc << 14 | sampled << 13 | u32::from(end) << 12 | kind << 8 | u32::from(target);
                 let extended = u32::from(targets == 0) << 20 | u32::from(alpha) << 15 | u32::from(target) << 12;
                 let step = Step::send(RENDER, width, descriptor, Desc::Imm(extended), [size, 0], 0).first(first).from(&[Arg::each(group, 0, Num::Ud)]).within(killed);
-                self.put(if end { step.ends() } else { step.lasting() });
+                if end { self.last(step) } else { self.put(step.lasting()) }
             }
         }
     }

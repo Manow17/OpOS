@@ -1,6 +1,6 @@
 # OpOS status
 
-**Last updated:** 2026-12-24 · **Version:** 0.1.0 · **Phase:** 8 (GPU) being built, twelve of 27 pieces done; Phase 7 (audio and game input) done; Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
+**Last updated:** 2026-12-24 · **Version:** 0.1.0 · **Phase:** 8 (GPU) done but for its piece 27, the first start on a real chip, which waits until OpOS is finished: 26 of 27 pieces, the review of the phase among them, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu); Phase 6 (networking) done: all thirteen pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-6-networking) and the review of the phase, and what the review left; the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#networking-phase-6); Phase 5 (desktop) done: all fifteen pieces and the review of the phase; Phase 7 (audio and game input) done: all twenty-two pieces and the review of the phase, in [docs/ROADMAP.md](docs/ROADMAP.md#phase-7-audio-and-game-input), the design in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#audio-and-game-input-phase-7)
 
 This file lists what works, what is partial and what is missing. "Works"
 means an automated test covers it. Anything without a test is listed under
@@ -1882,13 +1882,16 @@ Left, each rare or with a reason:
 - **A signal taken just before its pool wait is stopped** and not set again
   is lost (above, 3).
 
-### Phase 8 (being built)
+### Phase 8
 
-Twenty-five of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
-are done: 1 to 25. Nothing draws on a real GPU yet. The full
-`cargo xtask test` passed on 2026-12-24 in 24 minutes: 194 kernel tests, 67 of
-the GPU's (twice: the second time also over the model of an Xe-LP chip), and
-1,102 builds of Windows programs that match Windows.
+Twenty-six of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
+are done, the review of the phase (below) among them. **Nothing of it has run
+on the chip**: piece 27, the first start on the PC, waits until OpOS is
+finished, as its owner decided. The full `cargo xtask test` last passed in one
+go on 2026-12-24 before the review, in 24 minutes. After it every step but the
+sound's passed, not all in the same run (see the review's list): 195 kernel
+tests, 68 of the GPU's (twice: the second time also over the model of an Xe-LP
+chip), and 1,150 builds of Windows programs.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1936,7 +1939,7 @@ the GPU's (twice: the second time also over the model of an Xe-LP chip), and
   makes and reads them (`cargo xtask xe-check`, where the host has Intel's
   driver); 1,464 of its answers are kept for the tests.
 - **The GPU renderer** (piece 13) draws the desktop through the graphics
-  layer: all 127 reference pictures on the software adapter in QEMU, and a
+  layer: all 128 reference pictures on the software adapter in QEMU, and a
   device lost in the middle of an animation leaves the CPU renderer drawing.
   It is chosen where there is a real GPU, so not yet by itself. On the
   software adapter in QEMU, on a busy PC, a full frame of 1280x800 takes about
@@ -2004,6 +2007,129 @@ Known gaps:
 - Seen once each, cause not proven: an NVMe command that timed out while nine
   test steps ran at once; two pictures of the sound panel taken before the
   shell had painted; an assertion of QEMU 11.1 (`cputlb.c:2567`).
+
+### Review of Phase 8
+
+Piece 26 went through the whole phase (`git diff 3b89c37..637a043`, about
+128,000 lines): the kernel's GPU and the drivers by hand, six parts each by a
+review agent (the start, the probe and the Windows side; the desktop; the
+graphics layer; shaders and textures; Xe-LP's compiler and state; Xe-LP's
+checkers), who read the Intel parts against the manuals once more and had
+written neither side. 60 faults in the code and 29 holes in the tests and
+checkers came out of it; what follows is repaired, each in a commit of its own
+with a test or a stricter checker that fails without it (two of the harness's
+own checks have none), and the rest is listed below.
+
+**Nothing of Xe-LP has run on the chip when the phase ends.** Piece 27, the
+first start on the PC, waits until OpOS is finished: the owner's decision.
+
+- **The stick and the probe.** A USB controller that reads as all ones made the
+  kernel read past its registers and panic. A probe stick whose boot words
+  could not be read, or were too long or in UTF-16, started OpOS as usual,
+  without a word and with the PC's disks open: now the start stops, and `probe
+  stick` takes no ISO that does not know the rule. The probe sized the BARs of
+  every PCI function, which writes to them; now only those of the chip and,
+  after its first page, of the USB controllers.
+- **The compositor.** One window with a huge picture made it copy all of it at
+  every frame (0.7 s for 16384 x 16384), and running out of memory for one
+  picture gave the whole renderer up. Any program could turn on the tests'
+  hashing of pictures by making an event. A window that hung over the
+  screen's edge stayed cut off when the screen grew. A window near the end of
+  the coordinates covered the desktop. The shell started a thread for each
+  change of the work area.
+- **The graphics layer.** A stencil view of a format without stencil was
+  accepted; a right barrier after writes through a heap was refused, and a
+  missing one after reads by the depth test or a root view accepted; events
+  that waited for a fence of a lost device were never set; heaps copied from
+  another device's; a list that had run out of memory did not try again.
+- **Shaders.** The JIT forgot which way denormals count when no lane made a
+  texture write, and computed wrongly from there on. A valid shader at the
+  limits made the optimizer ask for 8 GiB. Constants were folded as the
+  calling thread rounds, not as shaders do.
+- **The driver of Xe-LP.** Binding tables had entries of 32 bits where the chip
+  reads 16: no draw would have found its textures, and the simulator read them
+  the same wrong way. A thread's last products stayed in the accumulator for
+  the next program. An engine that no longer starts could still write to
+  memory that had been given to somebody else. Also: the depth at a sample in
+  shaders that run once a pixel; views chosen by lanes, where two threads run as
+  a pair; sizes asked for at different mips; memory across a multiple of 4 GiB;
+  a queue let go of with its last job still waiting; an indirect vertex buffer
+  of no bytes; Min and Max of -0 and +0, which gave the other zero; and a dead
+  engine that was looked at without a pause.
+- **The Windows side.** While a program had borrowed another screen size, the
+  registry's was said to be the borrowed one; a loan of a size that is gone
+  brought something back; `CDS_VIDEOPARAMETERS` and a turned screen changed
+  the mode.
+- **The checkers.** The model of the engine did not ask for a context's valid
+  bit, ran lists on an engine that was not set up, and let flushes, modes, the
+  URB and watermarks pass that the manual forbids; the simulator had caches
+  that were too kind, too little scratch memory and no guard band to miss, and
+  took -0 for +0; its addresses and sizes were never fuzzed. In the harness a
+  check counted as made when its name stood in any comment, and the compositor
+  kept what its checks had found to itself when the desktop ended early. With
+  the checkers stricter the driver was right in each place but one: the two
+  zeros above.
+
+**System calls cost what they did.** Counted in guest instructions (QEMU's
+`-icount`, one CPU, twice each), the kernel before the phase and the one after
+the review give the same: 412 ns for a system call and back, 1.9 us for a token
+handed on, 1.6 us for a wake-up on the same CPU.
+
+Left, each with its reason:
+
+- **Figures in real time after the review**: the PC was in use whenever
+  frames were measured, by 14 to 44%. All but the windows' openings ran at 60 frames a
+  second even so (with 8 processors `theme/open` and `programs/open` missed one
+  tick in the middle run, with 4 up to two). `cargo xtask frames` judges on a
+  quiet PC only; it passed on one before the review.
+- **No full run passed in one go after the review**: some tests take a busy PC
+  for a fault, and three runs failed, each time elsewhere: a picture that took
+  over five seconds; the Calculator photographed before its keys had come;
+  letters lost on the serial line; a burst of packets that came too slowly;
+  28 lines of a program where 30 are asked for. In the third all steps beside
+  each other passed but `gpu`, which passed when run again; `shell` passed;
+  in `windows` one build of 1,150 failed (`mmjoypad`, which waits 200 ms for a
+  message) and passed three times of three alone.
+- **Three of the 37 sound scenarios failed each time that day**, also alone:
+  `long/hogs`, `long/four` and `record/ich9-44100`; the host was late with
+  thousands of interrupts. The first and the last fail the same way with
+  the kernel from before the phase, so it is the PC and not the phase;
+  `long/four` was not tried there. To be run again on a quiet PC.
+- **To ask the chip**, as the manual contradicts itself or says nothing: the
+  table in ARCHITECTURE.md, "Intel Xe-LP". With it the depth bias of D16: the
+  manual's unit is 1/65535, WARP's and the software GPU's 1/65536. They part
+  by half a step only near a bias of 32768.
+- **The simulator filters, rasterizes and tests depth with the software GPU's
+  own code**, so a fault of that code shows in neither. Its tests against WARP
+  are what guards it.
+- **Rules the checkers do not ask for yet**, each looked at in the driver and
+  kept there: the URB's room as a whole; the tile cache and what a batch's
+  last flush holds; a fence before a thread's end; constants again after their
+  room was dealt out; the limits of compute's constants and threads; the signal
+  mode of MI_SEMAPHORE_WAIT.
+- **Xe-LP's driver, rare:** volumes 2048 wide (the manual: 2047); a border on
+  Rg32Float; an anisotropic filter on a volume; gather on a cube of signed
+  integers; one device can name 16,384 border colours in its life. Direct3D
+  allows all of them and the chip's answer is not known.
+- **The kernel, rare:** the last user of a chain may free it under the window
+  manager's lock (a delay, not a fault); memory in more pieces than
+  virtio-gpu's queue is refused as `NO_MEMORY`; a device at its limit of 2^18
+  bindings cannot replace one; a chip without a free interrupt vector keeps its
+  thread.
+- **ChangeDisplaySettings:** `CDS_NORESET` alone changes the mode at once, and
+  a refresh rate the screen has not is refused; Windows was not asked, as that
+  would have changed the PC's screen.
+- **The CPU renderer draws a very wide scaled picture whole**, where the GPU
+  renderer now takes what shows.
+- **A shader at the limits is compiled in a time that grows with its square**
+  (seconds, not for ever). One written by hand with parts that contain
+  themselves cannot be written out as text; none that was read has any.
+
+Ten campaigns of fuzzing ran for 600 s each without a panic: `blocks` 892
+million inputs, `edid` 440, `xe-batch` 360, `xe-isa` 329, `shader` 44. Random
+shaders beyond the usual ones: 5.6 million through the JIT, 300,000 through the
+passes, 80,000 through Xe's compiler, 60,000 of them in the
+simulator too.
 
 ### Phase 6's leftovers
 

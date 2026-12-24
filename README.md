@@ -141,8 +141,10 @@ This section says how to try it with the least risk, and what can go wrong.
 
 The probe stick starts OpOS's kernel, but no disk driver: it mounts nothing
 and writes to no disk. It lists what the PC has and what the registers of its
-Intel graphics hold (a fixed list, harmless to read by Intel's manuals), and that
-is all it does. Switch the PC off to end it.
+Intel graphics hold (a fixed list, harmless to read by Intel's manuals). Once
+the first page is on the screen it takes over the USB controllers, for a
+keyboard. It writes to the settings of no other device than these and the
+graphics. Switch the PC off to end it.
 
 1. Make the image: `cargo xtask iso`, then `cargo xtask probe stick`. It is
    `build/opos-probe.iso`.
@@ -184,6 +186,9 @@ a disk, with nothing on it that you need.
 * **The screen stays black.** The picture is the one the firmware set up, on
   the socket the firmware chose. With a graphics card, put the screen's cable
   where the firmware's own menu appears.
+* **"\OPOS\CMDLINE.TXT is damaged or not plain text"**: the file that makes
+  the stick a probe cannot be read, so OpOS does not start at all. Make the
+  stick anew.
 * **"no Intel graphics"** although the processor has some: it is switched off
   because a card is there. The firmware's settings have a switch for it (often
   "iGPU" or "internal graphics"). For a useful recording the screen has to be

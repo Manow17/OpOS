@@ -11,7 +11,7 @@
 //! * `copy`: the copy engine.
 //!
 //! What a batch forgets shows: colours come to memory with a PIPE_CONTROL that
-//! flushes them (or when their memory becomes another target, or at the end),
+//! flushes them, depths with one for theirs (or when their memory becomes another target, or at the end),
 //! and a texture once seen stays as it was until one invalidates it.
 
 mod compute;
@@ -33,7 +33,7 @@ use compute::Media;
 use opos_gputypes::{Crew, Error};
 use opos_xe::Frames;
 use opos_xe_model::Packet;
-use planes::Planes;
+use planes::{Cache, Planes};
 use registers::Registers;
 use state::{State, address};
 use vertex::Primitives;
@@ -186,9 +186,8 @@ impl Replay<'_> {
         let kind = bits(w[0], 26, 24) << 8 | bits(w[0], 23, 16);
         match (bits(w[0], 28, 27), kind) {
             (0, 0x101) => self.bases(exact(w)?),
-            (0, 0x102) | (1, 0x104) => {}
+            (0, 0x102 | 0x105) | (1, 0x104) => {}
             (1, 0x00b) => self.state.keep(kind, w)?,
-            (0, 0x105) => self.media.mode(exact::<2>(w)?[1]),
             (2, 0x000) => self.media.front(w)?,
             (2, 0x001) => self.media.constants(exact(w)?, self.bases.dynamic),
             (2, 0x002) => self.media.descriptors(exact(w)?, self.bases.dynamic),
@@ -196,8 +195,7 @@ impl Replay<'_> {
             (2, 0x105) => {
                 let words = exact(w)?;
                 if bits(w[0], 8, 8) == 0 || self.registers.allows() {
-                    let bases = Bases { tables: self.state.pool.unwrap_or(0), ..self.bases };
-                    self.media.walk(&words, &bases, &self.memory, &self.textures, &self.registers, self.crew)?;
+                    self.media.walk(&words, self.state.pool, &self.bases, &self.memory, &self.textures, &self.registers, self.crew)?;
                 }
             }
             (3, 0x200) => self.control(exact(w)?)?,
@@ -227,8 +225,12 @@ impl Replay<'_> {
         if bits(what, 23, 23) | bits(what, 21, 21) == 1 {
             return Err(Error::Unsupported);
         }
-        if bits(what, 12, 12) | bits(what, 0, 0) == 1 {
-            self.planes.flush(&self.memory);
+        // With a depth stall beside it the colours stay where they are (9:44).
+        if bits(what, 12, 12) == 1 && bits(what, 13, 13) == 0 {
+            self.planes.flush_of(Cache::Color, &self.memory);
+        }
+        if bits(what, 0, 0) == 1 {
+            self.planes.flush_of(Cache::Depth, &self.memory);
         }
         if bits(what, 10, 10) == 1 {
             self.textures.forget();

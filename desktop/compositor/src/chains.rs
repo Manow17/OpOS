@@ -170,7 +170,7 @@ fn exists(window: u64) -> bool {
 
 impl Chains {
     pub fn new() -> Chains {
-        Chains { device: None, overs: Vec::new(), known: Vec::new(), check: Check::default() }
+        Chains { device: None, overs: Vec::new(), known: Vec::new(), check: Check::new() }
     }
 
     /// Shows each window's picture that is due and takes away the layers
@@ -228,7 +228,6 @@ impl Chains {
         let known = match self.known.iter().position(|k| k.chain == s.chain) {
             Some(k) => &mut self.known[k],
             None => {
-                self.check.look();
                 self.known.push(Known { chain: s.chain, views: Default::default(), held: Vec::new() });
                 let last = self.known.len() - 1;
                 &mut self.known[last]
@@ -287,5 +286,11 @@ impl Chains {
         if had && self.known.is_empty() {
             self.check.report();
         }
+    }
+
+    /// The desktop ends, perhaps while a closing window still shows its
+    /// picture: what the checks have found is said now.
+    pub fn end(&mut self) {
+        self.check.report();
     }
 }

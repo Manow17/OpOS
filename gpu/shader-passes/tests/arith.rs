@@ -185,3 +185,31 @@ fn a_few_operations() {
         }
     });
 }
+
+/// Sets how this thread rounds; how it did before.
+fn round(new: u32) -> u32 {
+    let mut old = 0u32;
+    // SAFETY: only reads and sets the control word, all exceptions masked.
+    unsafe { std::arch::asm!("stmxcsr [{}]", "ldmxcsr [{}]", in(reg) &mut old, in(reg) &new) };
+    old
+}
+
+/// Programs that make pipelines may flush denormals and round as they like.
+#[test]
+fn the_callers_rounding_does_not_matter() {
+    let form = read("shader compute group 1 1 1 shared 16\n0 {
+        v0 f32 = const 0x000116c2 v1 f64 = convert widen v0 v2 f64 = const 0x4c00000000000000 v3 f64 = mul v1 v2 v7 f32 = convert narrow v3
+        v4 f64 = const 0x3ff0000000000000 v5 f64 = const 0x3c00000000000000 v6 f64 = add v4 v5
+        v10 i64 = convert bits v6 v8 i32 = convert narrow v10 v9 i32 = const 0
+        store shared v9 2 v7 v8 v7 v7
+    }").unwrap();
+    let mut right = form.clone();
+    optimize(&mut right);
+    // Flushed, and rounded up.
+    let old = round(0xDFC0);
+    let mut ours = form;
+    optimize(&mut ours);
+    round(old);
+    assert_eq!(write(&ours), write(&right));
+    assert!(!write(&right).contains("widen"), "it was not folded: {}", write(&right));
+}

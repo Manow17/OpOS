@@ -38,7 +38,6 @@ fn with_room(pipe: u32) -> Arc<Recorder> {
     let r = lit(pipe);
     r.put(PLANE_BUFFER + pipe, 0x1FF << 16);
     r.put(CURSOR_BUFFER + pipe, 0x21F << 16 | 0x200);
-    r.put(PLANE_MARK + pipe, ON | 0x20);
     r.put(CURSOR_MARKS[0] + pipe, ON | 7);
     r.put(CURSOR_MARKS[1] + pipe, 7);
     r

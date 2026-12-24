@@ -38,9 +38,18 @@ const U: Num = Num::Ud;
 pub struct Slot {
     pub at: Arg,
     pub varies: bool,
+    /// The lanes choose it, though all the same.
+    chosen: bool,
     /// The first of its table: what is named where no lane runs, as after a
     /// loop that all have left for good.
     table: Arg,
+}
+
+impl Slot {
+    /// Not a place but another number that lanes of one message have to share.
+    pub fn number(at: Arg) -> Slot {
+        Slot { at, varies: at.is_each(), chosen: at.is_each(), table: Arg::ud(0) }
+    }
 }
 
 impl Select<'_> {
@@ -121,20 +130,21 @@ impl Select<'_> {
         let what = Known::Slot(heap, b.table, index, b.varies);
         if let Some([at, _]) = self.known(what) {
             let table = self.table(b.table, heap);
-            return Slot { at, varies: b.varies && at.is_each(), table };
+            return Slot { at, varies: b.varies && at.is_each(), chosen: index.is_each(), table };
         }
         let table = self.table(b.table, heap);
         let slot = if !index.is_each() {
             if index.imm() == Some(0) {
-                return Slot { at: table, varies: false, table };
+                return Slot { at: table, varies: false, chosen: false, table };
             }
             let at = self.new_one(U);
             self.put(Step::new(Opcode::Add, 1).all().to(at).from(&[table, index]));
-            Slot { at, varies: false, table }
+            Slot { at, varies: false, chosen: false, table }
         } else {
             let at = self.op(Opcode::Add, U, &[index, table]);
             // All lanes that run have the same: the greatest is any of them.
-            if b.varies { Slot { at, varies: true, table } } else { Slot { at: self.greatest(at, table, None), varies: false, table } }
+            let at = if b.varies { at } else { self.greatest(at, table, None) };
+            Slot { at, varies: b.varies, chosen: true, table }
         };
         if !self.changes(index) {
             self.known.push((what, [slot.at, Arg::ud(0)]));
@@ -162,12 +172,17 @@ impl Select<'_> {
 
     /// Does `f` with the places of these views and samplers, which it gets as
     /// one number each. Where lanes differ it runs once for each combination,
-    /// for the lanes of the flag it is given. `got` is what it fills.
+    /// for the lanes of the flag it is given. `got` is what it fills. Pixel
+    /// and vertex threads run in pairs, whose messages are sent as one and have
+    /// to name one place (9:523): not where lanes have chosen it.
     pub fn for_each_slot(&mut self, slots: &[Slot], got: &[Arg], f: &mut dyn FnMut(&mut Self, &[Arg], Option<u8>)) {
         let lanes = self.lanes;
         if slots.iter().all(|s| !s.varies) {
             let at: Vec<Arg> = slots.iter().map(|s| s.at).collect();
-            return f(self, &at, None);
+            self.alone = slots.iter().any(|s| s.chosen);
+            f(self, &at, None);
+            self.alone = false;
+            return;
         }
         self.empty(got);
         let known = self.known.len();
@@ -188,7 +203,9 @@ impl Select<'_> {
                 one
             })
             .collect();
+        self.alone = true;
         f(self, &at, Some(flag::SOME));
+        self.alone = false;
         // These are done.
         self.put(Step::new(Opcode::While, lanes).when(flag::SOME, true).jump(start, start).lasting());
         self.forget();

@@ -279,6 +279,37 @@ pub fn adapter_given_up() -> TestResult {
     drawing.stop()
 }
 
+/// An engine that may still reach pages after they were taken away, when they
+/// are unbound, bound over or go with their device: they are kept for ever,
+/// and the adapter is given up.
+pub fn pages_not_let_go() -> TestResult {
+    type Taken = fn(&Client) -> TestResult;
+    let ways: [Taken; 3] = [
+        |c| c.unbind(DATA, 1).map_err(failed("BIND of nothing")),
+        |c| c.bind(DATA, &c.memory(1)?, 0).map_err(failed("BIND")),
+        |c| {
+            c.program.close(c.handle);
+            Ok(())
+        },
+    ];
+    for (i, taken) in ways.into_iter().enumerate() {
+        let own = Own::new();
+        let kept = Kept::now();
+        {
+            let c = Client::new(&own.rig, &Program::new()?)?;
+            let m = c.memory(1)?;
+            c.bind(DATA, &m, abi::BIND_WRITE).map_err(failed("BIND"))?;
+            own.engine.break_down(Break::Hold);
+            taken(&c)?;
+            soon("the adapter given up", || adapter::find(own.rig.adapter).is_some_and(|s| s.is_gone()))?;
+        }
+        soon("the program's device gone", || device::all().is_empty())?;
+        check!(kept.others() >= 1, "way {i}: pages an engine may write to were freed");
+        own.engine.mend();
+    }
+    Ok(())
+}
+
 /// One of an adapter's engines stops without a word while the others have
 /// jobs all the time: it is noticed and started again, nobody is charged and
 /// the job that waited runs.

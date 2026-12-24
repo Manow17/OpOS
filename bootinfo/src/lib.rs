@@ -20,6 +20,20 @@ pub const VERSION: u32 = 4;
 /// Virtual address at which physical address 0 is mapped.
 pub const HHDM_OFFSET: u64 = 0xFFFF_8000_0000_0000;
 
+/// The longest `\OPOS\CMDLINE.TXT`.
+pub const WORDS_MAX: usize = 1024;
+/// What loader and kernel say of one that is there and cannot be used. They
+/// do not start OpOS then: `opos.probe`, which keeps it from the PC's disks,
+/// may be what it says.
+pub const BAD_WORDS: &str = "\\OPOS\\CMDLINE.TXT is damaged or not plain text";
+
+/// The words of such a file: some printable ASCII, or `None`.
+pub fn words(file: &[u8]) -> Option<&str> {
+    let plain = file.len() <= WORDS_MAX && file.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
+    let text = core::str::from_utf8(file).ok().filter(|_| plain)?.trim();
+    (!text.is_empty()).then_some(text)
+}
+
 /// What a physical memory region is used for.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

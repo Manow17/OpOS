@@ -141,6 +141,12 @@ impl<'a> Shading<'a> {
         if bits(extra, 21, 19) | bits(extra, 5, 4) != 0 || bits(extra, 1, 0) > 1 || bits(flags, 8, 5) != 0 || bits(flags, 4, 3) == 1 {
             return Err(Error::Unsupported);
         }
+        // What is taken at a sample's place wants a thread for each sample, the
+        // weights as well as depth and w (2d:151, 2d:152).
+        let wm = s.word(state::WM)?;
+        if !per_sample(extra) && (wm >> 11 & 0b10_0100 != 0 || bits(wm, 18, 17) == 3) {
+            return Err(Error::Invalid("a sample's place in a shader that runs for whole pixels"));
+        }
         let on = [bits(flags, 0, 0) == 1, bits(flags, 1, 1) == 1, bits(flags, 2, 2) == 1];
         // One width alone is the first program; else 32 lanes are the second
         // and 16 the third.
@@ -181,8 +187,10 @@ impl<'a> Shading<'a> {
             constants,
             attributes,
             flat,
-            scratch: Scratch::new(scratch, threads as u32, 1, threads),
-            wm: s.word(state::WM)?,
+            // Pairs of threads for each dispatcher. How many of those there are
+            // is not told; each serves two subslices, so eight are plenty.
+            scratch: Scratch::new(scratch, (bits(flags, 31, 23) + 1) * 2 * 8, 1, threads),
+            wm,
             ps,
             ps_flags: flags,
             extra,
@@ -333,7 +341,7 @@ impl Shading<'_> {
         let p = &self.vertices.primitives[primitive];
         let mut start = [0u32; 16];
         start[0] = u32::from(covers(self.extra)) << 12 | u32::from(gives_depth(self.extra)) << 13;
-        start[4] = self.world.table as u32;
+        start[4] = self.world.table.offset;
         for q in quads {
             start[8] |= sample[4 * q.slot] << (4 * q.slot);
             start[10 + q.slot] = f32::from_bits(x[4 * q.half]) as u32 | (f32::from_bits(y[4 * q.half]) as u32) << 16;

@@ -2,7 +2,7 @@
 //! processor, for the harness (`xtask/src/gpu/chains.rs`; Phase 8 piece 15).
 //!
 //! It starts the desktop and has the compositor check every picture it
-//! reads (the event `OpOS-ChainCheck`, `desktop/compositor/src/chains/check.rs`).
+//! reads (its word `checks`, `desktop/compositor/src/chains/check.rs`).
 //! Then, each part ending when the harness has looked and pressed the space bar:
 //!
 //! 1. two windows present: one as fast as it can, over the graphics layer,
@@ -92,8 +92,7 @@ fn until_looked(p: &mut Presenter, w: &Window, what: &str) -> Result<(), String>
 
 fn desktop() -> Result<(), String> {
     let adapter = opos_gpu::adapters().iter().find(|a| a.kind == KIND_SOFTWARE).map(|a| a.id).ok_or("no software adapter")?;
-    let _checks = sys::event("OpOS-ChainCheck");
-    let compositor = sys::spawn("opcomp desktop").ok_or("opcomp.exe does not start")?;
+    let compositor = sys::spawn("opcomp desktop checks").ok_or("opcomp.exe does not start")?;
     let up = sys::ms() + 60_000;
     while !sys::has_window("OpShell") {
         if sys::ms() > up {

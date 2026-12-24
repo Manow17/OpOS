@@ -242,6 +242,14 @@ fn a_mode_on_loan_comes_back() -> TestResult {
             is_size(1024, 768)?;
             set(size(1280, 800), None)?;
         }
+        // The host's size comes back, not the one from before the first loan.
+        let (p, q) = (program()?, program()?);
+        set(size(800, 600), Some(&p))?;
+        resize_to(size(1024, 768))?;
+        set(size(640, 480), Some(&q))?;
+        end(&q)?;
+        is_size(1024, 768)?;
+        end(&p)?;
         Ok(())
     })
 }

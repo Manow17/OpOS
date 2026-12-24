@@ -52,7 +52,7 @@ const AT: u64 = 0x2_0000;
 const DATA: u64 = 0x1_0000;
 const SEMAPHORE_WAIT: u32 = 0x0E00_8003;
 /// Adds one to a word of the program's.
-const INCREMENT: [u32; 3] = [0x1780_0501, DATA as u32, 0];
+const INCREMENT: [u32; 11] = [0x1780_0509, DATA as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 /// A batch of these words, begun by a context of the engine.
 fn begin(b: &mut Bench, base: u32, words: &[u32]) -> (Context, u64, u64) {
@@ -185,7 +185,7 @@ fn a_loop_that_counts_is_run_and_comes_in_parts() {
     assert!(held < 64 << 20, "{held} bytes at once");
     // The first command is the ring's; then every second one counts.
     assert_eq!(b.ram.word(data), 50 * 10_000 / 2);
-    b.ram.fill(page + 12, &[BATCH_END]);
+    b.ram.fill(page + 44, &[BATCH_END]);
     b.chip.step(1, &mut seen);
     assert_eq!((counted, last), (b.ram.word(data), "MI_BATCH_BUFFER_END"));
     assert!(parts > 2, "{parts} parts");

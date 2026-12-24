@@ -194,13 +194,19 @@ impl List<'_> {
             let from = from + place;
             match arg {
                 IndirectArg::Vertices { slot } if p.slots >> slot & 1 != 0 => {
-                    // One without bytes reads as zeros too (2d:853).
+                    // One without bytes is told as such (2d:1142).
                     let state = vertex_buffer(slot.into(), Range::default(), 0, false);
+                    let none = vertex_buffer(slot.into(), Range::default(), 0, true);
                     let mut n = self.numbers();
                     n.load_word(0, from + 12);
                     n.is(1, 0xfff);
                     n.work(0, 0, Do::And, 1, Keep::Result);
                     n.is(1, u64::from(state[0]));
+                    n.work(0, 0, Do::Or, 1, Keep::Result);
+                    n.load_word(1, from + 8);
+                    n.work(1, 1, Do::Or, 1, Keep::Zero);
+                    n.is(2, u64::from(none[0] & !state[0]));
+                    n.work(1, 1, Do::And, 2, Keep::Result);
                     n.work(0, 0, Do::Or, 1, Keep::Result);
                     let first = Late { writer: store(n.batch, n.base, 0), word: 2 };
                     let [low, high, size] = [0, 4, 8].map(|k| Late { writer: copy_word(n.batch, from + k, 0), word: 1 });

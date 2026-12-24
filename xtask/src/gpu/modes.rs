@@ -8,8 +8,8 @@
 //!    are told; it leaves 1024x768 in the registry;
 //! 2. the desktop starts, and takes that size; Settings' Display page tries
 //!    a size, goes back, goes back by itself, and keeps [`LAST`];
-//! 3. with a maximized window, a snapped one, one at the bottom right and
-//!    the Calculator open, the VNC client changes the size [`CHANGES`]
+//! 3. with a maximized window, a snapped one, one wider than the small
+//!    screens, one at the bottom right and the Calculator open, the VNC client changes the size [`CHANGES`]
 //!    times, last to [`LAST`]. Then the desktop is ended, every window is
 //!    painted anew, and the desktop starts again: what it draws must be,
 //!    pixel for pixel, what was there. (The desktop with the changes found
@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 
 const CHECK: &str = "23-sized-fifty-times";
 const CHANGES: usize = 50;
-/// The sizes the client asks for, in turn; none is next to itself.
-const SIZES: [[u16; 2]; 9] = [[800, 600], [1920, 1080], [640, 480], [1366, 768], [1024, 768], [2560, 1440], [1280, 720], [720, 1280], [1111, 777]];
+/// The sizes the client asks for, in turn; none is next to itself, and the
+/// smallest comes right before [`LAST`].
+const SIZES: [[u16; 2]; 9] = [[800, 600], [1920, 1080], [1366, 768], [640, 480], [1024, 768], [2560, 1440], [1280, 720], [720, 1280], [1111, 777]];
 /// The last one: the one Settings kept, which the new desktop takes too.
 const LAST: [u16; 2] = [1600, 900];
 
@@ -59,7 +60,7 @@ pub fn run(run: &Run) -> Result<Part, String> {
     let log = run.dir.join("gpu-modes-serial.log");
     crate::write(&log, lines.join("\n").as_bytes())?;
     let took = done.map_err(|e| format!("{e} (log: {}) {}", log.display(), stderr.trim()))?;
-    let report = format!("the screen's size: {CHANGES} changes under the desktop with four windows open, {} ms each; the picture is the one drawn from new\n", took.as_millis() / CHANGES as u128);
+    let report = format!("the screen's size: {CHANGES} changes under the desktop with five windows open, {} ms each; the picture is the one drawn from new\n", took.as_millis() / CHANGES as u128);
     print!("    {report}");
     lines.push(waits::checked(CHECK));
     Ok(Part { report, lines })
