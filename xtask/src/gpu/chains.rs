@@ -1,7 +1,7 @@
 //! Windows that present whole pictures (`gpu/tests/chains`): the desktop
 //! with windows that present beside each other, one whose program hangs and
 //! one that is sized. The compositor checks each picture before and after it
-//! reads it; here the screen is looked at. Piece 15's.
+//! reads it; here the screen is looked at. With either renderer. Piece 15's.
 
 use super::waits::checked;
 use super::{Part, Run};
@@ -28,30 +28,56 @@ const SETTLED: Duration = Duration::from_millis(900);
 /// Fewer pictures than this were hardly a test.
 const ENOUGH: u64 = 200;
 
+/// The compositor's renderers; each has a machine of its own.
+const RENDERERS: [&str; 2] = ["cpu", "gpu"];
+
 /// Called by the step `gpu`.
 pub fn run(run: &Run) -> Result<Part, String> {
+    let (mut part, mut failed) = (Part::default(), Vec::new());
+    for (renderer, done) in RENDERERS.iter().zip(crate::par::map(&RENDERERS, RENDERERS.len(), |r| desktop(run, r))) {
+        match done {
+            Ok(p) => {
+                part.report.push_str(&p.report);
+                part.lines.extend(p.lines);
+            }
+            Err(e) => failed.push(format!("the {renderer} renderer: {e}")),
+        }
+    }
+    if !failed.is_empty() {
+        return Err(failed.join("\n"));
+    }
+    part.lines.extend(["15-pictures-never-change-while-read", "15-ready-never-comes", "15-sized-while-presenting"].map(checked));
+    Ok(part)
+}
+
+/// The whole of it, drawn by `renderer`.
+fn desktop(run: &Run, renderer: &'static str) -> Result<Part, String> {
     let port = qemu::free_port()?;
-    let cmd = run.q.command(&Machine { iso: Some(run.iso.into()), qmp_port: Some(port), vars: run.dir.join("gpu-chains-vars.fd"), ..Machine::default() })?;
+    let cmd = run.q.command(&Machine { iso: Some(run.iso.into()), qmp_port: Some(port), vars: run.dir.join(format!("gpu-chains-{renderer}-vars.fd")), ..Machine::default() })?;
     let mut s = Session::start(cmd, None, false)?;
-    let done = Qmp::connect(port).and_then(|qmp| Looks { s: &mut s, qmp, run }.all());
+    let done = Qmp::connect(port).and_then(|qmp| Looks { s: &mut s, qmp, run, renderer }.all());
     s.kill();
     let (lines, stderr) = s.finish();
-    let log = run.dir.join("gpu-chains-serial.log");
+    let log = run.dir.join(format!("gpu-chains-{renderer}-serial.log"));
     crate::write(&log, lines.join("\n").as_bytes())?;
-    let failed = |e: String| {
-        let said: Vec<&str> = lines.iter().filter(|l| l.contains("gpuchain: FAILED") || l.contains("changed while") || l.contains("panic")).map(|l| l.trim()).take(8).collect();
+    let read = done.and_then(|()| drawn_by(&lines, renderer)).and_then(|()| pictures(&lines)).map_err(|e| {
+        let said: Vec<&str> = lines.iter().filter(|l| ["gpuchain: FAILED", "changed while", "is lost", "panic"].iter().any(|w| l.contains(w))).map(|l| l.trim()).take(8).collect();
         format!("{e} (log: {}) {}\n{}", log.display(), stderr.trim(), said.join("\n"))
-    };
-    let mut passed = done.map_err(failed)?;
-    let read = pictures(&lines).map_err(failed)?;
-    passed.push("15-pictures-never-change-while-read");
-
-    let mut part = Part { report: format!("Windows with chains: {read} pictures read by the compositor, none changed\n"), lines };
-    for metric in part.lines.iter().filter_map(|l| l.split_once("OPOS-METRIC ")) {
-        part.report.push_str(&format!("  {}\n", metric.1));
+    })?;
+    let mut report = format!("Windows with chains, the {renderer} renderer: {read} pictures read by the compositor, none changed\n");
+    for metric in lines.iter().filter_map(|l| l.split_once("OPOS-METRIC ")) {
+        report.push_str(&format!("  [{renderer}] {}\n", metric.1));
     }
-    part.lines.extend(passed.into_iter().map(checked));
-    Ok(part)
+    Ok(Part { report, lines })
+}
+
+/// Whether that renderer drew, to the end.
+fn drawn_by(lines: &[String], renderer: &str) -> Result<(), String> {
+    let said = |what: &str| lines.iter().any(|l| l.contains(what));
+    if said("opcomp: the GPU renderer draws") != (renderer == "gpu") || said("renderer is lost") {
+        return Err(format!("the {renderer} renderer did not draw it all"));
+    }
+    Ok(())
 }
 
 /// What the compositor said of the pictures it read: how many.
@@ -75,15 +101,18 @@ struct Looks<'a> {
     s: &'a mut Session,
     qmp: Qmp,
     run: &'a Run<'a>,
+    renderer: &'static str,
 }
 
 /// A rectangle on the screen: left, top, right, bottom.
 type Area = [i32; 4];
 
 impl Looks<'_> {
-    /// The program's parts, one after the other; the checks that passed.
-    fn all(&mut self) -> Result<Vec<&'static str>, String> {
+    /// The program's parts, one after the other.
+    fn all(&mut self) -> Result<(), String> {
         self.s.wait_for(|l| l.contains("OPOS-SHELL-READY"), Duration::from_secs(120)).ok_or("the shell did not start")?;
+        self.s.send_serial(&format!("reg set HKLM\\SOFTWARE\\OpOS\\Gpu Renderer {}\n", self.renderer))?;
+        self.s.wait_for(|l| l.contains("OPOS-REG set Renderer"), Duration::from_secs(20)).ok_or("the registry did not take the value")?;
         self.s.send_serial("run gpuchain.exe\n")?;
 
         let first = area(&self.says("gpuchain: two windows")?)?;
@@ -154,7 +183,7 @@ impl Looks<'_> {
         if !l.contains("exit=0x00000000") {
             return Err(l.trim().into());
         }
-        Ok(vec!["15-ready-never-comes", "15-sized-while-presenting"])
+        Ok(())
     }
 
     /// Waits for a line, or for the program's failure.
@@ -167,13 +196,13 @@ impl Looks<'_> {
         self.qmp.inject("key:spc")
     }
 
-    /// What the screen shows, left in `gpu-chains-<name>.png`.
+    /// What the screen shows, left in `gpu-chains-<renderer>-<name>.png`.
     fn shot(&mut self, name: &str) -> Result<Rgb, String> {
-        let ppm = self.run.dir.join("gpu-chains.ppm");
+        let ppm = self.run.dir.join(format!("gpu-chains-{}.ppm", self.renderer));
         self.qmp.screendump(&ppm, "ppm")?;
         let img = png::decode_ppm(&fs::read(&ppm).map_err(|e| format!("reading {}: {e}", ppm.display()))?)?;
         let _ = fs::remove_file(&ppm);
-        crate::write(&self.run.dir.join(format!("gpu-chains-{name}.png")), &png::encode(&img))?;
+        crate::write(&self.run.dir.join(format!("gpu-chains-{}-{name}.png", self.renderer)), &png::encode(&img))?;
         Ok(img)
     }
 }
