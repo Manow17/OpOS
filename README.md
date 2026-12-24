@@ -141,8 +141,10 @@ This section says how to try it with the least risk, and what can go wrong.
 
 The probe stick starts OpOS's kernel, but no disk driver: it mounts nothing
 and writes to no disk. It lists what the PC has and what the registers of its
-Intel graphics hold (a fixed list, harmless to read by Intel's manuals), and that
-is all it does. Switch the PC off to end it.
+Intel graphics hold (a fixed list, harmless to read by Intel's manuals). Once
+the first page is on the screen it takes over the USB controllers, for a
+keyboard. It writes to the settings of no other device than these and the
+graphics. Switch the PC off to end it.
 
 1. Make the image: `cargo xtask iso`, then `cargo xtask probe stick`. It is
    `build/opos-probe.iso`.

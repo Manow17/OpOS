@@ -362,13 +362,17 @@ pub fn enumeration_ms() -> u64 {
     if e == 0 { 0 } else { time::ticks_to_ms(e.saturating_sub(s)) }
 }
 
+pub fn is_xhci(f: &crate::drivers::pci::Function) -> bool {
+    (f.class, f.subclass, f.prog_if) == (0x0C, 0x03, 0x30)
+}
+
 /// Finds the xHCI controllers, starts them and the USB thread. Returns
 /// the number of controllers.
 pub fn init() -> usize {
     STARTED.store(cpu::rdtsc(), Ordering::Relaxed);
     let mut n = 0;
     for f in crate::drivers::pci::functions() {
-        if (f.class, f.subclass, f.prog_if) != (0x0C, 0x03, 0x30) {
+        if !is_xhci(&f) {
             continue;
         }
         match xhci::Controller::probe(&f) {

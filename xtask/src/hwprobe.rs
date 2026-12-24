@@ -11,7 +11,7 @@ use crate::qemu::{self, Bus, Disk, Machine, Qemu, Qmp, Session};
 use opos_bootinfo::BAD_WORDS;
 use opos_probe::registers::GROUPS;
 use opos_probe::text::{Fault, Pages, recording};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -231,6 +231,27 @@ fn unusable(q: &Qemu, iso: &Path, out: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The functions whose configuration space the kernel wrote, by QEMU's names,
+/// before it showed the first page and after; from a trace of the serial
+/// port's bytes and those writes.
+fn configured(trace: &str) -> [BTreeSet<String>; 2] {
+    let (mut said, mut phase, mut out) = (String::new(), 0, [const { BTreeSet::new() }; 2]);
+    let until = ["CPU tables:", SHOWS];
+    for line in trace.lines() {
+        if let Some((_, byte)) = line.split_once("serial_write [0x00] <- 0x") {
+            said.extend(u8::from_str_radix(byte.trim(), 16).map(char::from));
+            if until.get(phase).is_some_and(|u| said.ends_with(u)) {
+                phase += 1;
+            }
+        } else if let Some((_, l)) = line.split_once("pci_cfg_write ")
+            && phase > 0
+        {
+            out[phase - 1].insert(l.split(' ').next().unwrap_or("").into());
+        }
+    }
+    out
+}
+
 /// Three disks as they are found in a PC: an installed OpOS whose power went
 /// while it wrote, one with partitions and files, and one that says nothing.
 fn disks(iso: &Path, dir: &Path, out: &Path) -> Result<Vec<Disk>, String> {
@@ -281,12 +302,23 @@ fn probe(q: &Qemu, stick: &Path, disks: &[Disk], out: &Path) -> Result<Shown, St
         ..Default::default()
     })?;
     cmd.args(["-device", "usb-kbd,bus=stick-xhci.0"]);
+    let trace = out.join("probe-trace.log");
+    cmd.args(["-trace", "pci_cfg_write", "-trace", "serial_write", "-D"]).arg(&trace);
     let mut s = Session::start(cmd, None, false)?;
     let outcome = turn_pages(&mut s, port, out);
     let (lines, stderr) = s.finish();
     let log = out.join("probe-serial.log");
     crate::write(&log, lines.join("\n").as_bytes())?;
     let screens = outcome.map_err(|e| format!("{e} (log: {})\n{}", log.display(), stderr.trim()))?;
+
+    // A USB controller is made ready for the keyboard, after the first page.
+    let [before, after] = configured(&String::from_utf8_lossy(&crate::read(&trace)?));
+    if !before.is_empty() || after.iter().any(|f| f != "qemu-xhci") {
+        return Err(format!("the probe wrote to the configuration of {before:?} before its first page and of {after:?} after it"));
+    }
+    if after.is_empty() {
+        return Err(format!("{} says nothing about the USB controller's configuration", trace.display()));
+    }
 
     let mut photographed = Pages::default();
     for screen in &screens {
@@ -431,6 +463,14 @@ mod tests {
         for bad in [&b""[..], b" \n", b"\xEF\xBB\xBFopos.probe", b"o\0p\0o\0s\0", b"opos.probe\0", b"\xFFopos.probe", "opos.pröbe".as_bytes()] {
             assert_eq!(words(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn writes_are_told_apart_by_when_they_come() {
+        let say = |text: &str| text.bytes().map(|b| format!("serial_write [0x00] <- 0x{b:02x}\n")).collect::<String>();
+        let write = |name: &str| format!("pci_cfg_write {name} 00:04.0 @0x4 <- 0x407\n");
+        let trace = [write("early"), say("[ ok ] CPU tables: "), write("ahci"), "serial_write [0x01] <- 0x05\n".into(), say("OPOS-PROBE page 1/3"), write("qemu-xhci"), write("qemu-xhci")].concat();
+        assert_eq!(configured(&trace).map(Vec::from_iter), [vec!["ahci".to_string()], vec!["qemu-xhci".to_string()]]);
     }
 
     #[test]

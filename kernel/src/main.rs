@@ -194,6 +194,7 @@ pub extern "C" fn kernel_entry(info: *const BootInfo) -> ! {
     if hwprobe::active() {
         hwprobe::run(); // mounts nothing and does not return
     }
+    drivers::pci::size_bars(|_| true);
     // virtio-gpu, and the display moved onto it if it is the screen.
     if drivers::virtio_gpu::init() > 0 {
         if let Some(d) = gui::display::init_virtio() {

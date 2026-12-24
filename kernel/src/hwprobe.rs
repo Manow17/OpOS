@@ -26,9 +26,15 @@ pub fn active() -> bool {
     fwcfg::has_flag("opos.probe")
 }
 
+fn is_chip(f: &Function) -> bool {
+    f.vendor == INTEL && f.class == DISPLAY
+}
+
 pub fn run() -> ! {
     let mut out = Text::default();
     machine(&mut out);
+    // The other functions are only read.
+    pci::size_bars(is_chip);
     let functions = pci::functions();
     for f in &functions {
         function(&mut out, f);
@@ -44,6 +50,7 @@ pub fn run() -> ! {
     show(&pages, 0);
     // Only now, for USB keyboards: whatever this does on a real PC, the
     // first page is there.
+    pci::size_bars(drivers::usb::is_xhci);
     drivers::usb::init();
     turn(&pages)
 }
@@ -147,11 +154,10 @@ fn function(out: &mut Text, f: &Function) {
             Bar::None => {}
         }
     }
-    if f.vendor == INTEL {
-        for at in (0..0x100).step_by(16) {
-            let [a, b, c, d] = [0, 4, 8, 12].map(|by| f.read32(at + by));
-            out.line(&format!("cfg {at:02X} {a:08X} {b:08X} {c:08X} {d:08X}"));
-        }
+    // Of another maker's chip only where its memory is.
+    for at in if is_chip(f) { 0..0x100 } else { 0x10..0x30 }.step_by(16) {
+        let [a, b, c, d] = [0, 4, 8, 12].map(|by| f.read32(at + by));
+        out.line(&format!("cfg {at:02X} {a:08X} {b:08X} {c:08X} {d:08X}"));
     }
 }
 
@@ -191,7 +197,7 @@ impl Chip {
 
 /// The recording: `xe <device> <revision>` and what the registers hold.
 fn chip(out: &mut Text, functions: &[Function]) {
-    let display = functions.iter().find(|f| f.vendor == INTEL && f.class == DISPLAY);
+    let display = functions.iter().find(|f| is_chip(f));
     let (chip, device, revision) = match display {
         _ if fwcfg::fakes() => (Chip::MadeUp, DEVICES[0], 4),
         None => return out.line("no Intel graphics"),
