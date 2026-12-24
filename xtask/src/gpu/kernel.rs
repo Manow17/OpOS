@@ -7,7 +7,8 @@
 //! engine. One test runs again with memory behind that BAR, where the host
 //! has 12 GB to spare. Once the driver and the model of Xe-LP's engine are merged, the
 //! same tests run again over them (`opos.xe=model`, on the kernel built with
-//! the feature `xe-model`).
+//! the feature `xe-model`), and that start's screen is the firmware's
+//! framebuffer: so the display's tests see both kinds.
 
 use super::waits;
 use crate::qemu::{self, Display, Machine, Qemu, Session, TestDevice};
@@ -31,17 +32,17 @@ pub fn step(q: &Qemu, dir: &Path) -> Result<String, String> {
     crate::step("Kernel GPU tests in QEMU (virtio-gpu, a device with 8 GiB of memory space, the test engine)");
     let mut report = String::new();
     let only = crate::ktest_only();
-    let mut lines = start(q, dir, "opos.iso", "gpu-kernel", "", only.as_deref(), false, &mut report)?;
+    let mut lines = start(q, dir, "opos.iso", "gpu-kernel", "", Display::VirtioGpu, only.as_deref(), false, &mut report)?;
     if on_the_model() {
         crate::step("Kernel GPU tests in QEMU over Xe-LP's driver and the model of its engine");
-        lines.extend(start(q, dir, "opos-xe-model.iso", "gpu-kernel-xe", " opos.xe=model", only.as_deref(), false, &mut report)?);
+        lines.extend(start(q, dir, "opos-xe-model.iso", "gpu-kernel-xe", " opos.xe=model", Display::Vga, only.as_deref(), false, &mut report)?);
         lines.push(waits::checked(ON_THE_MODEL));
     }
     if only.as_ref().is_none_or(|o| o.split('+').any(|t| t == LARGE_BAR)) {
         let free = free_memory();
         if free >= LARGE_BAR_NEEDS {
             crate::step("A BAR of 8 GiB written and read in QEMU");
-            start(q, dir, "opos.iso", "gpu-kernel-membar", " opos.membar", Some(LARGE_BAR), true, &mut report)?;
+            start(q, dir, "opos.iso", "gpu-kernel-membar", " opos.membar", Display::VirtioGpu, Some(LARGE_BAR), true, &mut report)?;
         } else {
             report.push_str(&format!("  NOT COMPARED: a BAR of 8 GiB written and read (needs 12 GiB of free memory, {:.1} are)\n", free as f64 / (1u64 << 30) as f64));
         }
@@ -73,11 +74,11 @@ fn free_memory() -> u64 {
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { 0 } else { status.free }
 }
 
-/// One start of `build/<iso>`, of all tests or `only` some, with or without
-/// memory behind the large BAR; its serial lines, left in
+/// One start of `build/<iso>` with this screen, of all tests or `only` some,
+/// with or without memory behind the large BAR; its serial lines, left in
 /// `<name>-serial.log`.
 #[allow(clippy::too_many_arguments)]
-fn start(q: &Qemu, dir: &Path, iso: &str, name: &str, words: &str, only: Option<&str>, backed: bool, report: &mut String) -> Result<Vec<String>, String> {
+fn start(q: &Qemu, dir: &Path, iso: &str, name: &str, words: &str, screen: Display, only: Option<&str>, backed: bool, report: &mut String) -> Result<Vec<String>, String> {
     let port = qemu::free_port()?;
     let mut cmd = q.command(&Machine {
         iso: Some(dir.join(iso)),
@@ -88,7 +89,7 @@ fn start(q: &Qemu, dir: &Path, iso: &str, name: &str, words: &str, only: Option<
         testdev: Some(TestDevice { membar_gb: 8, backed }),
         ..Machine::default()
     })?;
-    cmd.args(qemu::usb_args_on(Display::VirtioGpu));
+    cmd.args(qemu::usb_args_on(screen));
     // A device that raises its interrupt when it is told to.
     cmd.args(["-device", "edu"]);
     let mut s = Session::start(cmd, None, true)?;
