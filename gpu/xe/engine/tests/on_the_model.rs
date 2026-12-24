@@ -253,7 +253,7 @@ impl Rig {
 /// a queue's end write only what a driver may, in domains that are awake; and
 /// what lasts was taken.
 #[test]
-#[ignore = "waits: 2, 19"]
+#[ignore = "waits: 2, 19, 20"]
 fn every_write_is_allowed_and_awake() {
     let r = Rig::new();
     for copy in [false, true] {
@@ -304,7 +304,7 @@ impl Random {
 /// queue's order; one that ended well has written its number; one that was
 /// lost had begun.
 #[test]
-#[ignore = "waits: 2, 19"]
+#[ignore = "waits: 2, 19, 20"]
 fn a_thousand_resets_on_the_model() {
     std::thread::scope(|s| {
         for seed in 1..=8 {
