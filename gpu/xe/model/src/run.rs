@@ -72,7 +72,7 @@ impl Engine {
         if let Some(running) = &self.running {
             self.rounds.pass(running, self.regs.get(HEAD), self.cache.changes(), budget);
         }
-        while *budget > 0 && !self.stopped {
+        while *budget > 0 && !self.stopped && !self.halted() {
             if self.running.is_none() && !self.begin(bus) {
                 return None;
             }

@@ -50,6 +50,11 @@ use reg::*;
 /// Registers whose high half says which low bits are written.
 const MASKED: [u32; 9] = [MODE, 0x0C0, RESET, CONTEXT_CONTROL, GFX_MODE, 0x084, 0x0E4, 0x0EC, 0x580];
 
+/// GFX_MODE: lists are taken (2c1:1037). MODE: the parser is off until the
+/// software clears it (2c2:126).
+const LISTS: u32 = 1 << 3;
+const STOP: u32 = 1 << 8;
+
 /// The errors an engine reports (vol 8, "Hardware-detected errors").
 pub const INSTRUCTION: u32 = 1 << 0;
 pub const PRIVILEGE: u32 = 1 << 2;
@@ -196,7 +201,7 @@ impl Engine {
             LIST_STATUS_HIGH => self.running.as_ref().map_or(0x7FF << 5, |r| (r.descriptor >> 32) as u32),
             TIMESTAMP => ticks as u32,
             TIMESTAMP_HIGH => (ticks >> 32) as u32 & 0xF,
-            MODE => self.regs.get(MODE) & !(1 << 9) | u32::from(!self.busy()) << 9,
+            MODE => self.regs.get(MODE) & !(1 << 9) | u32::from(!self.busy() || self.halted()) << 9,
             RESET => self.regs.get(RESET) & 1 | u32::from(self.regs.get(RESET) & 1 != 0 && !self.lost) << 1,
             _ => self.regs.get(offset),
         }
@@ -228,7 +233,14 @@ impl Engine {
                 if value & !7 != 0 {
                     refuse("Execlist Control", "2c1:889", "reserved bits have to be zero");
                 }
-                if value & 1 != 0 {
+                let takes = self.regs.get(GFX_MODE) & LISTS != 0;
+                if !takes {
+                    refuse("Execlist Control", "2c1:1037", "lists are taken only once the legacy mode is off");
+                }
+                if self.halted() {
+                    refuse("Execlist Control", "2c2:126", "an engine that was stopped has to be let go before it gets work");
+                }
+                if value & 1 != 0 && takes {
                     // The third takes the second's place (2c1:895).
                     self.loaded.truncate(1);
                     self.loaded.push_back(self.queue);
@@ -285,9 +297,17 @@ impl Engine {
         bus.irq.raise(self.index, irq::PAGE_FAULT | irq::CATASTROPHE);
     }
 
-    /// Everything but the memory of it goes.
+    /// The software stopped the parser.
+    pub fn halted(&self) -> bool {
+        self.regs.get(MODE) & STOP != 0
+    }
+
+    /// Everything but the memory of it goes; that it was stopped stays, for no
+    /// manual says that a reset lets it go.
     pub fn reset(&mut self) {
+        let stop = self.regs.get(MODE) & STOP;
         *self = Engine::new(self.index);
+        self.regs.set(MODE, stop);
     }
 
     // Lists.
@@ -331,6 +351,7 @@ impl Engine {
         need(d >> 37 & 0x7FF != 0x7FF, "7FFh is no context's number")?;
         need(d >> 32 & 0x1F == 0, "there are no virtual functions here")?;
         need(d >> 3 & 3 == 3, "this model has 64-bit addresses with tables of four levels only")?;
+        need(d >> 8 & 1 == 1, "the program's own tables are on")?;
         need(d >> 6 & 3 == 0, "a fault stops the engine: the only way for these contexts")?;
         need(d >> 9 & 3 != 3, "there are three priorities")
     }
