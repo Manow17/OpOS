@@ -5,7 +5,7 @@
 use super::sync::give;
 use super::{SysResult, arg, object};
 use crate::arch::idt::InterruptFrame;
-use crate::gui::display::{self, DisplayHandle};
+use crate::gui::display::{self, CURSOR_SIZE, DisplayHandle, Image, Present};
 use crate::mm::uaccess::{self, write};
 use crate::ntstatus::*;
 use crate::proc::handle::Object;
@@ -67,10 +67,10 @@ fn open_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     write::<u64>(out, 0)?;
     let device = display::get().ok_or(NO_SUCH_DEVICE)?;
     let h = if flags & abi::ACQUIRE != 0 { device.acquire()? } else { device.open() };
-    let owner = h.owner;
+    let data = h.info();
     give(p, out, Object::Display(Arc::new(h)), false)?;
     if info != 0 {
-        uaccess::copy_to_user(info, bytes_of(&device.info(owner)))?;
+        uaccess::copy_to_user(info, bytes_of(&data))?;
     }
     Ok(SUCCESS)
 }
@@ -82,7 +82,7 @@ fn query_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (info, stats, plane);
     let data: &[u8] = match class {
         abi::INFO => {
-            info = d.device.info(d.owner);
+            info = d.info();
             bytes_of(&info)
         }
         abi::STATS => {
@@ -141,14 +141,23 @@ fn present_display(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             *v = i32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
         }
     }
-    d.device.present_user(src, pitch, &list[..count], frame)?;
+    d.device.present_user(src, pitch, d.known(), &list[..count], frame)?;
     Ok(SUCCESS)
 }
 
+/// (Numbers only.)
+impl uaccess::Pod for abi::PresentMemory {}
+
 /// OpPresentMemory(handle, PresentMemory*).
 fn present_memory(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    let _ = (f, p);
-    Err(NOT_SUPPORTED) // Phase 8 piece 14
+    let (h, at) = (arg(f, 0)?, arg(f, 1)?);
+    let d = handle(p, h)?;
+    if !d.owner {
+        return Err(ACCESS_DENIED);
+    }
+    let (present, ready) = Present::asked(p, &uaccess::read::<abi::PresentMemory>(at)?, d.known())?;
+    d.device.present_memory(present, ready, proc::current_killed)?;
+    Ok(SUCCESS)
 }
 
 /// OpSetCursorPlane(handle, image* or 0, width, height, hot x, hot y).
@@ -162,14 +171,13 @@ fn set_cursor_plane(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         d.device.set_cursor_plane(None)?;
         return Ok(SUCCESS);
     }
-    let size = crate::drivers::virtio_gpu::CURSOR_SIZE;
-    if w == 0 || hgt == 0 || w > size || hgt > size {
+    if w == 0 || hgt == 0 || w > CURSOR_SIZE || hgt > CURSOR_SIZE {
         return Err(INVALID_PARAMETER);
     }
     let mut raw = alloc::vec![0u8; (4 * w * hgt) as usize];
     uaccess::copy_from_user(&mut raw, image)?;
     let pixels: alloc::vec::Vec<u32> = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    d.device.set_cursor_plane(Some((&pixels, w, hgt, hx, hy)))?;
+    d.device.set_cursor_plane(Some(Image { pixels: &pixels, size: (w, hgt), hot: [hx, hy] }))?;
     Ok(SUCCESS)
 }
 

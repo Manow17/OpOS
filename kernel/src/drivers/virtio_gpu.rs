@@ -20,10 +20,19 @@
 //! * **Display events** (the host changed the displays' configuration)
 //!   arrive as configuration-change interrupts; they are acknowledged and
 //!   counted, and the display device is told (`gui::display`).
+//! * **Long requests**: a request whose data does not fit a slot (a
+//!   backing's list of pages) or whose answer does not (EDID) goes alone,
+//!   as one chain with a descriptor for each part.
 //!
-//! The display device (`gui::display`) uses a [`Scanout`] (a resource the
-//! size of the screen, backed by one physically contiguous buffer the
-//! kernel draws into) and a [`CursorPlane`].
+//! The display device (`gui::display`) uses a [`VirtioScreen`]
+//! (`screen.rs`): a [`Scanout`] (a resource the size of the screen, whose
+//! memory, a [`Backing`], the kernel draws into) and a [`CursorPlane`].
+
+mod backing;
+mod screen;
+
+pub use backing::{Backing, IN_SINGLE_PAGES};
+pub use screen::{MAX_SIZE, MIN_SIZE, VirtioScreen};
 
 use super::block::{Completion, TIMEOUT_MS};
 use super::dma::DmaBuffer;
@@ -35,7 +44,7 @@ use crate::sync::SpinLock;
 use crate::{irq, time};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 pub const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
 pub const CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
@@ -45,16 +54,21 @@ pub const CMD_RESOURCE_FLUSH: u32 = 0x0104;
 pub const CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 pub const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 pub const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
+pub const CMD_GET_EDID: u32 = 0x010A;
 pub const CMD_UPDATE_CURSOR: u32 = 0x0300;
 pub const CMD_MOVE_CURSOR: u32 = 0x0301;
 
 pub const RESP_OK_NODATA: u32 = 0x1100;
 pub const RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+pub const RESP_OK_EDID: u32 = 0x1104;
 pub const RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 pub const RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
 pub const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 pub const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
+
+/// Feature: the device answers GET_EDID (VIRTIO_GPU_F_EDID).
+const F_EDID: u64 = 1 << 1;
 
 /// The request (and its response) carry a fence.
 pub const FLAG_FENCE: u32 = 1;
@@ -72,7 +86,7 @@ pub const EVENT_DISPLAY: u32 = 1;
 
 /// Size of the request/response header (`virtio_gpu_ctrl_hdr`).
 const HDR: usize = 24;
-/// Largest request (a backing with two entries).
+/// Largest request but for a backing's list (a backing with two entries).
 pub const MAX_REQUEST: usize = 64;
 /// Bytes per command in the control queue's buffer: the request at 0, the
 /// response at [`RESP`] (the display information is the largest, 408
@@ -189,6 +203,11 @@ pub fn attach(id: u32, entries: &[(u64, u32)]) -> Cmd {
     c
 }
 
+/// RESOURCE_ATTACH_BACKING's part before a list of `entries` entries.
+fn attach_header(id: u32, entries: u32) -> Cmd {
+    Cmd::new(CMD_RESOURCE_ATTACH_BACKING).u32(id).u32(entries)
+}
+
 /// RESOURCE_DETACH_BACKING.
 pub fn detach(id: u32) -> Cmd {
     Cmd::new(CMD_RESOURCE_DETACH_BACKING).u32(id).u32(0)
@@ -272,7 +291,11 @@ pub struct Gpu {
     t: Transport,
     /// Scan-outs the device has.
     pub scanouts: u32,
+    /// The device gives its displays' EDID.
+    has_edid: bool,
     ctrl: Mutex<Ctrl>,
+    /// What `ctrl` holds, for a panic.
+    ctrl_data: AtomicPtr<Ctrl>,
     cursor: Mutex<CursorQ>,
     ctrl_done: Completion,
     cursor_done: Completion,
@@ -348,8 +371,9 @@ pub fn probe(f: &Function) -> Result<&'static Gpu, &'static str> {
     if t.device_features() & F_VERSION_1 == 0 {
         return failed("device does not offer VIRTIO_F_VERSION_1");
     }
-    // 2D only: no virgl, no EDID, no blobs.
-    if !t.set_features(F_VERSION_1) {
+    // 2D only: no virgl, no blobs.
+    let edid = t.device_features() & F_EDID;
+    if !t.set_features(F_VERSION_1 | edid) {
         return failed("device rejected the feature set");
     }
     let scanouts = mmio_r32(t.device + 8);
@@ -371,7 +395,9 @@ pub fn probe(f: &Function) -> Result<&'static Gpu, &'static str> {
         function: *f,
         t,
         scanouts,
+        has_edid: edid != 0,
         ctrl: Mutex::new(Ctrl { q: ctrl, slots, batch }),
+        ctrl_data: AtomicPtr::new(core::ptr::null_mut()),
         cursor: Mutex::new(CursorQ { q: cursor, slot }),
         ctrl_done: Completion::new(),
         cursor_done: Completion::new(),
@@ -381,6 +407,8 @@ pub fn probe(f: &Function) -> Result<&'static Gpu, &'static str> {
         events: AtomicU32::new(0),
         stats: Stats::default(),
     }));
+    // (The device is never freed, so the queue stays where it is.)
+    g.ctrl_data.store(&raw mut *g.ctrl.lock(), Ordering::Release);
     let Some(msix) = f.msix() else { return failed("no MSI-X") };
     let ctx = g as *const Gpu as usize;
     // Entry 0: the control queue, 1: the cursor queue, 2: configuration
@@ -557,6 +585,65 @@ impl Gpu {
         Ok(modes)
     }
 
+    /// Runs `cmd` followed by the memory `more` (address and length of each
+    /// part) alone on the control queue; the answer goes into `answer`, or
+    /// is only looked at. Returns its type.
+    fn exchange(&self, cmd: Cmd, more: impl ExactSizeIterator<Item = (u64, u32)>, answer: Option<&DmaBuffer>) -> Result<u32, GpuError> {
+        if self.is_dead() {
+            return Err(GpuError::Dead);
+        }
+        let mut c = self.ctrl.lock();
+        let parts = more.len();
+        if parts + 2 > usize::from(c.q.size) {
+            return Err(GpuError::NoMemory);
+        }
+        // SAFETY: a request fits the first slot; the device reads it only
+        // after `notify`.
+        unsafe { core::ptr::copy_nonoverlapping(cmd.buf.as_ptr(), c.slots.ptr(), cmd.len) };
+        let (to, len) = answer.map_or((c.slots.phys() + RESP as u64, SLOT - RESP), |a| (a.phys(), a.len()));
+        c.slots.write::<u32>(RESP, 0);
+        c.q.set_desc(0, c.slots.phys(), cmd.len as u32, DESC_NEXT, 1);
+        for (i, (at, len)) in more.enumerate() {
+            c.q.set_desc(i as u16 + 1, at, len, DESC_NEXT, i as u16 + 2);
+        }
+        c.q.set_desc(parts as u16 + 1, to, len as u32, DESC_WRITE, 0);
+        c.q.push(0);
+        self.ctrl_done.reset();
+        c.q.notify();
+        self.wait_used(&self.ctrl_done, &c.q)?;
+        c.q.take_used();
+        self.stats.batches.fetch_add(1, Ordering::Relaxed);
+        self.stats.commands.fetch_add(1, Ordering::Relaxed);
+        let kind = answer.map_or_else(|| c.slots.read::<u32>(RESP), |a| a.read::<u32>(0));
+        if !(RESP_OK_NODATA..RESP_ERR_UNSPEC).contains(&kind) {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            return Err(GpuError::Response { cmd: cmd.kind(), resp: kind, index: 0 });
+        }
+        Ok(kind)
+    }
+
+    /// Gives resource `id` the memory of `backing`.
+    pub fn attach_backing(&self, id: u32, backing: &Backing) -> Result<(), GpuError> {
+        self.exchange(attach_header(id, backing.count() as u32), backing.list(), None).map(|_| ())
+    }
+
+    /// The EDID of the display on `scanout`; empty if the device has none.
+    pub fn edid(&self, scanout: u32) -> Result<Vec<u8>, GpuError> {
+        /// Where the answer has the size, and the bytes (at most 1,024).
+        const SIZE: usize = HDR;
+        const BYTES: usize = HDR + 8;
+        if !self.has_edid {
+            return Ok(Vec::new());
+        }
+        let answer = DmaBuffer::new(BYTES + 1024).ok_or(GpuError::NoMemory)?;
+        let kind = self.exchange(Cmd::new(CMD_GET_EDID).u32(scanout).u32(0), core::iter::empty(), Some(&answer))?;
+        if kind != RESP_OK_EDID {
+            return Err(GpuError::Response { cmd: CMD_GET_EDID, resp: kind, index: 0 });
+        }
+        let n = (answer.read::<u32>(SIZE) as usize).min(1024);
+        Ok(answer.as_slice()[BYTES..BYTES + n].to_vec())
+    }
+
     /// Runs one command on the cursor queue and waits until the device
     /// has taken it.
     pub fn cursor_command(&self, cmd: Cmd) -> Result<(), GpuError> {
@@ -578,19 +665,22 @@ impl Gpu {
     }
 
     /// The panic screen: transfers and flushes the whole of resource `id`
-    /// (`w` x `h`) without sleeping or waiting for locks (if another CPU
-    /// held the queue, nothing is done). Waits at most half a second.
+    /// (`w` x `h`) without sleeping or waiting for locks. Often a present
+    /// holds the queue then, asleep until its commands are done: they are
+    /// waited for first. Waits at most half a second.
     pub fn panic_flush(&self, id: u32, w: u32, h: u32) {
-        if self.is_dead() {
+        if self.is_dead() || !crate::panic::is_panicking() {
             return;
         }
-        let Some(c) = self.ctrl.try_lock() else { return };
-        // The guard is never dropped: waking a waiter is not safe here, and
-        // nothing runs after the panic report anyway.
-        let mut c = core::mem::ManuallyDrop::new(c);
+        // SAFETY: the queue, once the probe has set it. Whoever has it
+        // locked never runs again: the other CPUs are halted, and this one
+        // only reports the panic.
+        let Some(c) = (unsafe { self.ctrl_data.load(Ordering::Acquire).as_mut() }) else { return };
         if c.batch < 2 {
             return;
         }
+        // Its holder may have been stopped before it told the device.
+        c.q.notify();
         let deadline = cpu::rdtsc() + time::us_to_ticks(500_000);
         while !c.q.all_used() {
             if cpu::rdtsc() > deadline {
@@ -618,60 +708,72 @@ impl Gpu {
     }
 }
 
-/// A scan-out showing a resource of the screen's size: the kernel draws
-/// into its backing (`pixels`, cached memory, rows `width` pixels apart)
-/// and then transfers and flushes the rectangles that changed.
+/// A resource of the screen's size for a scan-out: the kernel draws into
+/// its backing (`pixels`, cached memory, rows `width` pixels apart) and then
+/// transfers and flushes the rectangles that changed.
 pub struct Scanout {
     pub gpu: &'static Gpu,
     pub index: u32,
     pub resource: u32,
     pub width: u32,
     pub height: u32,
-    backing: DmaBuffer,
+    backing: Backing,
+    /// The scan-out shows it.
+    on: AtomicBool,
 }
 
 impl Scanout {
-    /// Makes a B8G8R8X8 resource of `width` x `height`, backs it with
-    /// physically contiguous memory, shows it on scan-out `index` and
-    /// flushes it (black). Undoes what it did on failure.
+    /// Makes a black B8G8R8X8 resource of `width` x `height` with memory of
+    /// its own; nothing shows it yet. Undoes what it did on failure.
     pub fn new(gpu: &'static Gpu, index: u32, width: u32, height: u32) -> Result<Scanout, GpuError> {
         if index >= gpu.scanouts || width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err(GpuError::Invalid);
         }
-        let bytes = width as usize * height as usize * 4;
-        let backing = DmaBuffer::new(bytes).ok_or(GpuError::NoMemory)?;
-        let id = gpu.new_resource_id();
-        gpu.submit(&[create_2d(id, FORMAT_B8G8R8X8, width, height)])?;
-        let full = [0, 0, width, height];
-        let r = gpu.submit(&[attach(id, &[(backing.phys(), bytes as u32)]), set_scanout(index, id, full), transfer(id, full, 0), flush(id, full)]);
-        if let Err(e) = r {
-            let _ = gpu.submit(&[set_scanout(index, 0, [0; 4])]);
-            let _ = gpu.submit(&[unref(id)]);
-            return Err(e);
-        }
-        Ok(Scanout { gpu, index, resource: id, width, height, backing })
+        let backing = Backing::new(width as usize * height as usize * 4).ok_or(GpuError::NoMemory)?;
+        let resource = gpu.new_resource_id();
+        gpu.submit(&[create_2d(resource, FORMAT_B8G8R8X8, width, height)])?;
+        // From here on the resource goes with the object.
+        let s = Scanout { gpu, index, resource, width, height, backing, on: AtomicBool::new(false) };
+        gpu.attach_backing(resource, &s.backing)?;
+        Ok(s)
+    }
+
+    /// Shows it, as it is now, in the place of what the scan-out showed.
+    pub fn show(&self) -> Result<(), GpuError> {
+        let (id, full) = (self.resource, [0, 0, self.width, self.height]);
+        self.gpu.submit(&[transfer(id, full, 0), set_scanout(self.index, id, full), flush(id, full)])?;
+        self.on.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Another one is shown in its place.
+    fn replaced(&self) {
+        self.on.store(false, Ordering::Release);
     }
 
     /// Kernel address of the backing's first pixel.
     pub fn pixels(&self) -> u64 {
-        self.backing.ptr() as u64
+        self.backing.base()
     }
 
-    /// Transfers and flushes rectangles `(left, top, right, bottom)`, which
-    /// must lie inside the screen and not be empty: every transfer first,
-    /// then every flush, in batches.
-    pub fn flush_rects(&self, rects: &[[u32; 4]]) -> Result<(), GpuError> {
-        let w = self.width;
-        let id = self.resource;
-        let size = |r: &[u32; 4]| [r[0], r[1], r[2] - r[0], r[3] - r[1]];
-        let transfers = rects.iter().map(|r| transfer(id, size(r), (u64::from(r[1]) * u64::from(w) + u64::from(r[0])) * 4));
-        let flushes = rects.iter().map(|r| flush(id, size(r)));
+    /// How many pieces its memory has.
+    pub fn pieces(&self) -> usize {
+        self.backing.count()
+    }
+
+    /// Transfers and flushes the parts of rectangles `(left, top, right,
+    /// bottom)` that lie on the screen: every transfer first, then every
+    /// flush, in batches.
+    pub fn flush_rects(&self, rects: &[[i32; 4]]) -> Result<(), GpuError> {
+        let (w, h, id) = (self.width, self.height, self.resource);
+        let clip = |r: &[i32; 4]| {
+            let at = |v: i32, max: u32| (v.max(0) as u32).min(max);
+            let (x0, y0, x1, y1) = (at(r[0], w), at(r[1], h), at(r[2], w), at(r[3], h));
+            (x0 < x1 && y0 < y1).then(|| [x0, y0, x1 - x0, y1 - y0])
+        };
+        let transfers = rects.iter().filter_map(clip).map(|r| transfer(id, r, (u64::from(r[1]) * u64::from(w) + u64::from(r[0])) * 4));
+        let flushes = rects.iter().filter_map(clip).map(|r| flush(id, r));
         self.gpu.submit_with(transfers.chain(flushes), |_, _| {})
-    }
-
-    /// The panic screen (see [`Gpu::panic_flush`]).
-    pub fn panic_flush(&self) {
-        self.gpu.panic_flush(self.resource, self.width, self.height);
     }
 }
 
@@ -679,7 +781,10 @@ impl Drop for Scanout {
     fn drop(&mut self) {
         // The device lets go of the backing before it is freed (a dead one
         // already has).
-        let _ = self.gpu.submit(&[set_scanout(self.index, 0, [0; 4]), unref(self.resource)]);
+        if *self.on.get_mut() {
+            let _ = self.gpu.submit(&[set_scanout(self.index, 0, [0; 4])]);
+        }
+        let _ = self.gpu.submit(&[unref(self.resource)]);
     }
 }
 

@@ -57,7 +57,7 @@ fn second_gpu() -> Result<Option<&'static Gpu>, alloc::string::String> {
     if let Some(n) = expected {
         check!(gpus.len() == n, "{} virtio-gpu(s) found, expected {n}", gpus.len());
     }
-    let on_screen = display::get().and_then(|d| d.scanout().map(|s| s.gpu as *const Gpu));
+    let on_screen = display::get().and_then(|d| d.virtio().map(|s| s.gpu as *const Gpu));
     match gpus.into_iter().find(|g| Some(*g as *const Gpu) != on_screen) {
         Some(g) => Ok(Some(g)),
         None => {
@@ -201,7 +201,7 @@ pub fn virtio_gpu_scanout_and_cursor() -> TestResult {
     if fwcfg::value("opos.expect_gpus").is_some()
         && let Some(d) = display::get()
     {
-        check!(d.scanout().is_none() && d.info(false).flags & opos_winabi::gui::CURSOR_PLANE == 0, "the screen moved to the second adapter: {}", d.backend_name());
+        check!(d.virtio().is_none() && d.info(false).flags & opos_winabi::gui::CURSOR_PLANE == 0, "the screen moved to the second adapter: {}", d.backend_name());
     }
     let Some(g) = second_gpu()? else { return Ok(()) };
     let errors0 = g.stats.errors.load(Ordering::Relaxed);
@@ -212,6 +212,7 @@ pub fn virtio_gpu_scanout_and_cursor() -> TestResult {
     check!(CursorPlane::new(g, g.scanouts).err() == Some(GpuError::Invalid), "a cursor plane on a scan-out that does not exist");
 
     let s = Scanout::new(g, 0, m.width, m.height).map_err(|e| format!("a {}x{} scan-out: {e:?}", m.width, m.height))?;
+    s.show().map_err(|e| format!("showing it: {e:?}"))?;
     let (w, h) = (s.width, s.height);
     // SAFETY: the backing holds w x h pixels and nothing else uses it.
     let px = unsafe { core::slice::from_raw_parts_mut(s.pixels() as *mut u32, (w * h) as usize) };
@@ -222,8 +223,9 @@ pub fn virtio_gpu_scanout_and_cursor() -> TestResult {
     // rectangles, ~130 thousand pixels, as the compositor's animation), and
     // the whole screen; 20 of each.
     let typical = [[40, 300, 440, 590], [440, 700, 840, 712]];
-    let full = [[0, 0, w, h]];
-    let time = |rects: &[[u32; 4]]| -> Result<(u64, u64), alloc::string::String> {
+    let (right, bottom) = (w as i32, h as i32);
+    let full = [[0, 0, right, bottom]];
+    let time = |rects: &[[i32; 4]]| -> Result<(u64, u64), alloc::string::String> {
         let (mut sum, mut max) = (0, 0);
         for _ in 0..20 {
             let t0 = cpu::rdtsc();
@@ -240,7 +242,7 @@ pub fn virtio_gpu_scanout_and_cursor() -> TestResult {
     // flush each (QEMU's screenshots show transfers whether or not they
     // were flushed, so the flushes are counted here).
     let c0 = g.stats.commands.load(Ordering::Relaxed);
-    s.flush_rects(&[[0, 0, 1, 1], [w - 1, h - 1, w, h], [0, h - 1, w, h], [w - 1, 0, w, h]]).map_err(|e| format!("edge rectangles: {e:?}"))?;
+    s.flush_rects(&[[0, 0, 1, 1], [right - 1, bottom - 1, right, bottom], [0, bottom - 1, right, bottom], [right - 1, 0, right, bottom]]).map_err(|e| format!("edge rectangles: {e:?}"))?;
     let sent = g.stats.commands.load(Ordering::Relaxed) - c0;
     check!(sent == 8, "four rectangles took {sent} commands, expected 4 transfers and 4 flushes");
 
@@ -278,7 +280,7 @@ pub fn virtio_gpu_scanout_and_cursor() -> TestResult {
     }
     kprintln!(
         "OPOS-METRIC virtio_gpu_flush width={w} height={h} rect_kpx={} rect_us_avg={rect_avg} rect_us_max={rect_max} full_us_avg={full_avg} full_us_max={full_max}",
-        typical.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<u32>() / 1000
+        typical.iter().map(|r| (r[2] - r[0]) * (r[3] - r[1])).sum::<i32>() / 1000
     );
     // Waits that ended without their interrupt (reported, not failed: a
     // busy host can hold one back past the poll interval).

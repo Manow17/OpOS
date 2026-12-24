@@ -24,6 +24,8 @@
 //!   frames (`cargo xtask frames`);
 //! * `opcomp selftest`: checks of the display and cursor services, run by
 //!   a kernel self-test (`selftest.rs`);
+//! * `opcomp presents [killed]`: pictures presented from memory, for the
+//!   kernel self-tests (`presenttest.rs`);
 //! * `opcomp`: a ten-second animation with a pointer that follows the
 //!   mouse.
 //!
@@ -44,6 +46,7 @@ mod notescene;
 mod filescene;
 mod gpu;
 mod pointer;
+mod presenttest;
 mod realscene;
 mod render;
 mod scenes;
@@ -76,6 +79,7 @@ pub extern "system" fn start() -> ! {
         "test" => scenes::run_tests(args.split_once(' ').map_or("", |x| x.1.trim())),
         "frames" => scenes::run_frames(args.split_once(' ').map_or("", |x| x.1.trim())),
         "selftest" => selftest::run(),
+        "presents" => presenttest::run(args.ends_with(" killed")),
         "desktop" => desktop::run(),
         _ => scenes::demo(),
     };
