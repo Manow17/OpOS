@@ -17,7 +17,8 @@ use opos_shader::*;
 
 /// What is found out of a loop, in all walks together.
 struct Turn {
-    start: Bits,
+    /// By variable set in it, in their order. The others are what they were.
+    start: Vec<bool>,
     /// Lanes leave it in different turns.
     apart: bool,
     /// Its later turns may run without some of the lanes that began it.
@@ -139,7 +140,10 @@ impl Walk<'_> {
     /// Lanes go to the start of the loop's next turn.
     fn again(&mut self, body: Block) {
         if let Some(t) = &mut self.turns[body.0 as usize] {
-            self.more |= t.start.join(&self.vars);
+            for (start, v) in t.start.iter_mut().zip(&self.sets[body.0 as usize].0) {
+                self.more |= self.vars.has(v.0) && !*start;
+                *start |= self.vars.has(v.0);
+            }
         }
     }
 
@@ -165,11 +169,13 @@ impl Walk<'_> {
     }
 
     fn turn(&mut self, body: Block) -> bool {
-        let count = self.s.vars.len();
         let torn = self.torn();
-        let t = self.turns[body.0 as usize].get_or_insert_with(|| Turn { start: Bits::new(count), apart: false, thin: false });
-        t.start.join(&self.vars);
-        self.vars = t.start.clone();
+        let sets = &self.sets[body.0 as usize].0;
+        let t = self.turns[body.0 as usize].get_or_insert_with(|| Turn { start: vec![false; sets.len()], apart: false, thin: false });
+        for (start, v) in t.start.iter_mut().zip(sets) {
+            *start |= self.vars.has(v.0);
+            self.vars.put(v.0, *start);
+        }
         let (split, left) = (self.split, self.left);
         (self.split, self.left) = (false, false);
         self.inside.push(Inside { body, out: None, torn });
