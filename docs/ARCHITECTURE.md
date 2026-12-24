@@ -8627,7 +8627,7 @@ pub struct Frame { pub base: *const u32, pub width: u32, pub height: u32, pub st
 //   Layer::version(&self) -> u64     changes with anything of the layer
 //   Layer::changed(&self) -> &Region what of its content changed since `Scene::seen`
 //   Layer::clip: Option<(Rect, u32)>  drawn only inside this screen rectangle, whose corners are rounded instead of the layer's own; after `dest`
-//   Layer::corners(&self) -> (Rect,u32)  the rectangle whose corners are rounded and their radius: the clip's, or the layer's own
+//   Layer::corners(&self) -> (Rect, u32)  the rectangle whose corners are rounded and their radius: the clip's, or the layer's own
 //   Scene::set_clip(&mut self, id: u32, clip: Option<(Rect, u32)>) -> bool
 //   Scene::take_damage(&mut self) -> Region
 //   Scene::seen(&mut self)           a renderer has read every layer's changes
