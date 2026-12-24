@@ -19,11 +19,13 @@ unsafe impl Send for Root {}
 // SAFETY: as above.
 unsafe impl Sync for Root {}
 
-/// A shader ready to run: compiled, or interpreted where the processor lacks
-/// AVX2 and FMA.
+/// A shader ready to run: made shorter, then compiled, or interpreted where the
+/// processor lacks AVX2 and FMA.
 pub fn program(shader: &Arc<Shader>) -> Result<Arc<dyn Program>, Error> {
-    match opos_jit::compile(shader) {
-        Err(Error::Unsupported) => Ok(interpret(shader)),
+    let mut short = Shader::clone(shader);
+    opos_shader_passes::optimize(&mut short);
+    match opos_jit::compile(&short) {
+        Err(Error::Unsupported) => Ok(interpret(&Arc::new(short))),
         made => made,
     }
 }

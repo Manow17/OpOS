@@ -1,6 +1,6 @@
 //! `opos-xe-compiler`: shaders as Xe-LP code for 8 and 16 lanes.
 //!
-//! The way of a shader:
+//! The way of a shader, once `opos-shader-passes` has made it shorter:
 //!
 //! 1. `arrive.rs`: what its threads find in their registers.
 //! 2. `select.rs` with `arith.rs`, `wide.rs`, `message.rs`, `memory.rs`,
@@ -96,9 +96,28 @@ pub struct Program {
     pub payload: u8,
 }
 
+/// How many samples have a z that is not the constant 0.
+fn deep(s: &Shader) -> usize {
+    let all = || s.blocks.iter().flatten();
+    let zeros: Vec<Value> = all().filter(|i| matches!(i.op, Op::Const(Type::F32, bits) if (bits as u32) << 1 == 0)).map(|i| i.first).collect();
+    all().filter(|i| matches!(&i.op, Op::Sample { at, .. } | Op::Gather { at, .. } | Op::LodOf { at, .. } if !zeros.contains(&at[2]))).count()
+}
+
+/// The shader made shorter, but for one that would lose the z of a sample by
+/// it: with a constant 0 there a cube is taken for a flat texture.
+fn shorter(shader: &Shader) -> Result<Shader, Error> {
+    opos_shader::check(shader)?;
+    let mut short = shader.clone();
+    opos_shader_passes::optimize(&mut short);
+    Ok(if deep(&short) == deep(shader) { short } else { shader.clone() })
+}
+
 /// Compiles for `lanes` lanes, 8 or 16.
 pub fn program(shader: &Shader, key: &Key, lanes: u8) -> Result<Program, Error> {
-    opos_shader::check(shader)?;
+    compile(&shorter(shader)?, key, lanes)
+}
+
+fn compile(shader: &Shader, key: &Key, lanes: u8) -> Result<Program, Error> {
     if key.stage != shader.stage {
         return Err(Error::Invalid("a shader of another stage"));
     }
@@ -131,10 +150,11 @@ pub fn program(shader: &Shader, key: &Key, lanes: u8) -> Result<Program, Error> 
 /// Compiles for 8 lanes and, but for vertices, which come eight at a time, for
 /// 16. A shader too large for 16 has 8 alone.
 pub fn compile_xe(shader: &Shader, key: &Key) -> Result<Kernel, Error> {
-    let Program { code, mut kernel, payload } = program(shader, key, 8)?;
+    let shader = &shorter(shader)?;
+    let Program { code, mut kernel, payload } = compile(shader, key, 8)?;
     let mut all = alloc::vec![(0, code, payload)];
     if shader.stage != Stage::Vertex
-        && let Ok(p) = program(shader, key, 16)
+        && let Ok(p) = compile(shader, key, 16)
     {
         kernel.scratch = kernel.scratch.max(p.kernel.scratch);
         all.push((1, p.code, p.payload));
