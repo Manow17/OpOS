@@ -187,7 +187,9 @@ impl<'a> Shading<'a> {
             constants,
             attributes,
             flat,
-            scratch: Scratch::new(scratch, threads as u32, 1, threads),
+            // Pairs of threads for each dispatcher. How many of those there are
+            // is not told; each serves two subslices, so eight are plenty.
+            scratch: Scratch::new(scratch, (bits(flags, 31, 23) + 1) * 2 * 8, 1, threads),
             wm,
             ps,
             ps_flags: flags,

@@ -8,9 +8,9 @@ mod common;
 use common::Space;
 use common::counts::Counts;
 use common::stream::{PIPE_CONTROL, PRIMITIVE, Stream, Told, WALKER};
-use opos_gpu::{Device, Hold};
+use opos_gpu::{Device, Hold, List};
 use opos_gputypes::*;
-use opos_gpuscenes::{Case, cases, compare::compare, run};
+use opos_gpuscenes::{Case, Keep, Tolerance, cases, compare::compare, run};
 use opos_winabi::gpu::QUEUE_COPY;
 use opos_xe::Frames;
 use opos_xe_model::decode::{self, order::Order};
@@ -137,6 +137,47 @@ fn every_scene_from_its_bytes() {
     });
     let wrong = wrong.into_inner().unwrap();
     assert!(wrong.is_empty(), "{} scenes:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Each pixel keeps its two coordinates in memory of its own, in a place that
+/// its column picks, and shows what it finds there.
+const KEEPS: &str = "shader pixel scratch 1024 out 0 xyzw flat 0 {
+    v0 f32 = system position_x v1 f32 = system position_y v2 i32 = convert float_to_int v0 v3 i32 = const 4 v4 i32 = shl v2 v3
+    store scratch v4 2 v0 v1 v1 v1
+    v5 f32 f32 = load scratch v4 v7 f32 = const 0.015625 v8 f32 = mul v5 v7 v9 f32 = mul v6 v7
+    output 0 x v8 output 0 y v9 output 0 z v7 output 0 w v7
+}";
+
+fn keeps(device: &Device, list: &mut List, target: &Texture) -> Result<Keep, Error> {
+    let keep = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
+    list.push(Command::Pipeline(device.graphics(&GraphicsDesc {
+        vertex: Arc::new(opos_scene_shaders::shader("v_screen").unwrap()),
+        pixel: Some(Arc::new(opos_shader::read(KEEPS)?)),
+        elements: Vec::new(),
+        topology: Topology::TriangleStrip,
+        strip_cut: false,
+        raster: Raster { wire: false, cull: Cull::None, front_ccw: false, bias: 0, bias_clamp: 0.0, bias_slope: 0.0, clip_depth: true },
+        depth: Depth { test: None, write: false, stencil: false, read_mask: 255, write_mask: 255, front: keep, back: keep },
+        depth_format: Format::Unknown,
+        targets: vec![Target { format: target.desc.format, blend: None, logic: None, mask: 15 }],
+        alpha_to_coverage: false,
+        samples: 1,
+        sample_mask: !0,
+    })?));
+    list.targets(&[target], None);
+    list.push(Command::Draw { vertices: 4, instances: 1, first: 0, first_instance: 0 });
+    Ok(Vec::new())
+}
+
+/// The memory of a pixel shader's threads: no scene asks for it.
+#[test]
+fn pixels_with_memory_of_their_own() {
+    let software = Device::open(opos_gpu::adapters().pop().unwrap().id).unwrap();
+    let case = Case { name: "memory", size: [64, 48], format: Format::Rgba8Unorm, tolerance: Tolerance { channel: 1, pixels: 0, why: "" }, draw: keeps };
+    assert_eq!(look(&software, &case), None);
+    // And it is what the shader says.
+    let picture = run(&software, &case).unwrap();
+    assert_eq!(picture[4 * (64 * 20 + 40)..][..2], [161, 82]);
 }
 
 /// The copy queue: through a texture in tiles and one in rows, a part of each,

@@ -136,10 +136,12 @@ pub struct Scratch {
 
 impl Scratch {
     /// From the state's word: bits 31 to 10 the place, 3 to 0 the size.
-    /// `threads` at once at most, by the state; `crew` of ours run a group each.
+    /// `threads` at once at most, by the state; `crew` of ours run a group each,
+    /// with the highest numbers there are: that is how far the memory reaches.
     pub fn new(word: u32, threads: u32, group: u32, crew: usize) -> Scratch {
-        let groups = (threads / group).min(crew as u32).max(1);
-        Scratch { base: word & !1023, size: bits(word, 3, 0), group, free: Lock::new((0..groups).collect()) }
+        let groups = (threads / group).max(1);
+        let first = groups.saturating_sub(crew.max(1) as u32);
+        Scratch { base: word & !1023, size: bits(word, 3, 0), group, free: Lock::new((first..groups).collect()) }
     }
 
     /// Runs `work` with a part for each thread of a group: what a thread's
