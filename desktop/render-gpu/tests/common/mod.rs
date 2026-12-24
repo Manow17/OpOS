@@ -133,7 +133,16 @@ impl Random {
         if self.below(3) == 0 {
             self.glass(s, id);
         }
+        if self.below(4) == 0 {
+            self.clip(s, id);
+        }
         id
+    }
+
+    /// Only inside a rounded rectangle, or all of it.
+    fn clip(&mut self, s: &mut Scene, id: u32) {
+        let clip = if self.below(3) == 0 { None } else { Some((self.rect(s), self.below(20))) };
+        s.set_clip(id, clip);
     }
 
     fn glass(&mut self, s: &mut Scene, id: u32) {
@@ -153,7 +162,7 @@ impl Random {
             return;
         }
         let id = self.pick(ids);
-        match self.below(14) {
+        match self.below(15) {
             0 => {
                 let r = self.rect(s);
                 s.move_to(id, r.x0, r.y0);
@@ -180,7 +189,8 @@ impl Random {
                 s.set_content(id, content);
             }
             10 | 11 => self.glass(s, id),
-            12 => _ = s.set_dest(id, if self.below(3) == 0 { None } else { Some(self.rect(s)) }),
+            12 => self.clip(s, id),
+            13 => _ = s.set_dest(id, if self.below(3) == 0 { None } else { Some(self.rect(s)) }),
             _ => {
                 let r = self.rect(s);
                 s.set_dest(id, None);

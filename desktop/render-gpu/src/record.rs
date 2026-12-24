@@ -215,6 +215,7 @@ impl<'a> Recorder<'a> {
     fn color(&mut self, color: u32, place: &Rect) -> Result<(Kind, Words), Error> {
         let mut words = Words::new();
         words.set(root::PLACE, [place.x0, place.y0, place.width(), place.height()]);
+        words.set(root::ROUND, [place.x0, place.y0, place.width(), place.height()]);
         words.floats(root::OPACITY, [255.0]);
         words.address(root::CORNER, self.r.tables.address(&self.r.device, Table::Corner(0))?);
         words.floats(root::COLOR, channels(color));
@@ -225,7 +226,8 @@ impl<'a> Recorder<'a> {
         let l: &Layer = &self.scene.layers()[i];
         let color = if let Content::Solid(c) = l.content { c } else { 0 };
         let (mut kind, mut words) = self.color(color, &l.screen_rect())?;
-        let radius = l.corners().1;
+        let (round, radius) = l.corners();
+        words.set(root::ROUND, [round.x0, round.y0, round.width(), round.height()]);
         words.floats(root::OPACITY, [f32::from(l.opacity)]);
         words.set(root::RADIUS, [radius as i32]);
         words.address(root::CORNER, self.r.tables.address(&self.r.device, Table::Corner(radius))?);

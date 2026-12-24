@@ -24,12 +24,14 @@ fn windows_chains_are_the_cpus_pictures() {
     for (i, format) in [Format::Bgra8Unorm, Format::Bgrx8Unorm, Format::Rgba8Unorm].into_iter().enumerate() {
         for (opaque, longer) in [(false, 0), (true, 0), (false, 64), (true, 64)] {
             // (At full opacity an opaque one is copied.)
-            [230, 255].into_iter().for_each(|opacity| chain(&mut Random(77 + i as u64), format, opaque, opacity, longer));
+            for clip in [None, Some((Rect::new(24, 10, 50, 44), 7))] {
+                [230, 255].into_iter().for_each(|opacity| chain(&mut Random(77 + i as u64), format, opaque, opacity, longer, clip));
+            }
         }
     }
 }
 
-fn chain(g: &mut Random, format: Format, opaque: bool, opacity: u8, longer: u32) {
+fn chain(g: &mut Random, format: Format, opaque: bool, opacity: u8, longer: u32, clip: Option<(Rect, u32)>) {
     let (w, h) = (61_u32, 43_u32);
     let device = software();
     let desc = opos_gpu::TextureDesc { dimension: opos_gpu::Dimension::D2, format, width: w, height: h, depth: 1, layers: 1, mips: 1, samples: 1, usage: usage::SAMPLED | usage::SCREEN };
@@ -52,6 +54,7 @@ fn chain(g: &mut Random, format: Format, opaque: bool, opacity: u8, longer: u32)
     (0..3).for_each(|s| paint(&frame_of(s), whole, 0x6020_3040));
     let mut scene = Scene::new(100, 80, 0x0010_2030);
     let id = scene.add(Rect::new(20, 15, 70, 50), Content::Frame(frame_of(0)), opacity, 9);
+    scene.set_clip(id, clip);
     let (mut gpu, mut cpu) = (Renderer::new(device).unwrap(), Cpu::new(&scene));
     for serial in 1..12 {
         let r = Rect::new(g.from(0, 40), g.from(0, 30), g.from(1, 20), g.from(1, 12));
@@ -61,14 +64,14 @@ fn chain(g: &mut Random, format: Format, opaque: bool, opacity: u8, longer: u32)
         scene.set_frame(id, frame_of(serial), &[r]);
         let want = cpu.draw(&mut scene).to_vec();
         let far = apart(&frame(&mut gpu, &mut scene), &want).0;
-        assert!(far <= NEAR, "{format:?}, opaque {opaque}, opacity {opacity}, rows {stride}, picture {serial}: {far} apart");
+        assert!(far <= NEAR, "{format:?}, opaque {opaque}, opacity {opacity}, rows {stride}, clip {clip:?}, picture {serial}: {far} apart");
     }
     // Another picture that nobody spoke of is seen only where it lies.
     (0..3).for_each(|s| paint(&frame_of(s), whole, 0xF0C0_D0E0));
     scene.damage_all();
     let want = cpu.draw(&mut scene).to_vec();
     let same = apart(&frame(&mut gpu, &mut scene), &want).0 <= NEAR;
-    assert_eq!(same, longer == 0, "{format:?}, rows {stride}: whether it is read where it lies");
+    assert_eq!(same, longer == 0, "{format:?}, rows {stride}, clip {clip:?}: whether it is read where it lies");
 }
 
 #[test]

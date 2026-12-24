@@ -23,7 +23,7 @@ pub mod root {
     pub const SIZE: u32 = 8;
     /// 0 to 255 (f32).
     pub const OPACITY: u32 = 10;
-    /// Its corners' radius, and their table's address.
+    /// The round corners' radius, and their table's address.
     pub const RADIUS: u32 = 11;
     pub const CORNER: u32 = 12;
     /// A colour's red, green, blue and alpha, 0 to 255 (f32).
@@ -56,7 +56,11 @@ pub mod root {
     pub const END: u32 = 44;
     pub const WEIGHTS: u32 = 46;
     pub const LAST_LINE: u32 = 48;
-    pub const WORDS: usize = 49;
+    /// The rectangle on the screen whose corners are round, the layer's own
+    /// or its clip: its top left corner and its size.
+    pub const ROUND: u32 = 49;
+    pub const ROUND_SIZE: u32 = 51;
+    pub const WORDS: usize = 53;
 }
 
 /// What a layer's pixels are before opacity and corners.
@@ -183,7 +187,8 @@ fn layer(pen: &Pen, kind: Kind, glass: bool, plain: bool) {
     if plain {
         return give(pen, c);
     }
-    let k = times(pen, pen.root_f(root::OPACITY), cover(pen, at, size, pen.root(root::RADIUS), root::CORNER));
+    let [left, top] = pair(pen, root::ROUND);
+    let k = times(pen, pen.root_f(root::OPACITY), cover(pen, [x - left, y - top], pair(pen, root::ROUND_SIZE), pen.root(root::RADIUS), root::CORNER));
     give(pen, c.map(|c| times(pen, c, k)));
 }
 

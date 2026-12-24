@@ -72,7 +72,8 @@ fn without(rects: Vec<Rect>, cut: &Rect) -> Vec<Rect> {
 }
 
 /// All of a rectangle but its round corners, as two that overlap.
-fn inner(r: &Rect, radius: i32) -> [Rect; 2] {
+fn inner((r, radius): (Rect, u32)) -> [Rect; 2] {
+    let radius = radius as i32;
     [Rect::from_edges(r.x0, r.y0 + radius, r.x1, r.y1 - radius), Rect::from_edges(r.x0 + radius, r.y0, r.x1 - radius, r.y1)]
 }
 
@@ -88,7 +89,7 @@ fn copies(l: &Layer) -> bool {
 /// Where the layer hides all below it, as rectangles that may overlap.
 fn hides(l: &Layer) -> Vec<Rect> {
     let own = l.opaque.map_or(l.extent(), |o| o.offset(l.rect.x0, l.rect.y0)).intersect(&l.extent());
-    let mut all = without(clip(&inner(&l.rect, l.corners().1 as i32), &own), &l.glass_area());
+    let mut all = without(clip(&inner(l.corners()), &own), &l.glass_area());
     all.retain(|r| l.covers_opaquely(r));
     all
 }
@@ -100,7 +101,7 @@ fn clear(rects: Vec<Rect>, l: &Layer) -> Vec<Rect> {
         return rects;
     }
     let hole = s.hole.offset(l.rect.x0, l.rect.y0);
-    inner(&hole, shadow::hole_radius(s) as i32).iter().fold(rects, without)
+    inner((hole, shadow::hole_radius(s))).iter().fold(rects, without)
 }
 
 /// The plain part of a layer's rectangles, and the rest.
@@ -108,7 +109,7 @@ fn plain(rects: Vec<Rect>, l: &Layer) -> (Vec<Rect>, Vec<Rect>) {
     if l.opacity < 255 {
         return (vec![], rects);
     }
-    let [tall, wide] = inner(&l.screen_rect(), l.corners().1 as i32);
+    let [tall, wide] = inner(l.corners());
     let mut plain = clip(&rects, &tall);
     let rest = without(rects, &tall);
     plain.extend(clip(&rest, &wide));
