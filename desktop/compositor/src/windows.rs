@@ -991,6 +991,7 @@ impl Windows {
     /// Removes every window layer (the views are unmapped).
     pub fn clear(&mut self, scene: &mut Scene) {
         self.chains.update(scene, &[]);
+        self.chains.end();
         for w in core::mem::take(&mut self.wins) {
             scene.remove(w.body);
             if let Some(s) = w.shadow {

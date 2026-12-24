@@ -287,4 +287,10 @@ impl Chains {
             self.check.report();
         }
     }
+
+    /// The desktop ends, perhaps while a closing window still shows its
+    /// picture: what the checks have found is said now.
+    pub fn end(&mut self) {
+        self.check.report();
+    }
 }
