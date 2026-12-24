@@ -110,7 +110,10 @@ impl Queue {
     }
 
     /// Runs `lists` in order once every point of `wait` is reached, then
-    /// signals. Does not wait itself.
+    /// signals. Does not wait itself. With an error nothing ran, unless there
+    /// are more points than one call takes (`MAX_POINTS`): then the lists may
+    /// run, and some of the points come. `NoMemory` also says that the queue
+    /// holds as much as it can, behind points that are not reached.
     pub fn submit(&self, lists: &[&Finished], wait: &[(&Fence, u64)], signal: &[(&Fence, u64)]) -> Result<(), Error> {
         let core = &self.device.core;
         core.well()?;

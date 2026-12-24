@@ -55,7 +55,7 @@ impl Inner {
 
     /// Makes something of memory; tries again without what finished work
     /// still held if there is none left.
-    fn make<T>(&self, how: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
+    pub fn make<T>(&self, how: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
         match how() {
             Err(Error::NoMemory) => {
                 self.retire();
@@ -158,7 +158,7 @@ impl Device {
     /// GPU memory of another process or device, by a section's handle, which
     /// stays the caller's.
     pub fn import(&self, section: u64, size: u64, write: bool) -> Result<Arc<Memory>, Error> {
-        self.core().import(section, size, write)
+        self.inner.make(|| self.core().import(section, size, write))
     }
 
     // ------------------------------------------------ what shaders use ----
@@ -175,7 +175,7 @@ impl Device {
         let core = self.core();
         core.well()?;
         let facts = pipeline::graphics(core, desc)?;
-        let back = core.heed(core.back.graphics(desc))?;
+        let back = self.inner.make(|| core.heed(core.back.graphics(desc)))?;
         Ok(Arc::new(Made { core: core.clone(), back, facts: Arc::new(facts) }))
     }
 
@@ -183,7 +183,7 @@ impl Device {
         let core = self.core();
         core.well()?;
         let facts = pipeline::compute(core, desc)?;
-        let back = core.heed(core.back.compute(desc))?;
+        let back = self.inner.make(|| core.heed(core.back.compute(desc)))?;
         Ok(Arc::new(Made { core: core.clone(), back, facts: Arc::new(facts) }))
     }
 
@@ -191,7 +191,7 @@ impl Device {
 
     /// A list for queues of a kind (QUEUE_*).
     pub fn list(&self, queue: u32, hold: Hold) -> List {
-        List::new(self.core(), queue, hold)
+        List::new(&self.inner, queue, hold)
     }
 
     pub fn queue(&self, kind: u32) -> Result<Queue, Error> {

@@ -55,7 +55,8 @@ pub struct Watch {
     pub presents: Lock<Vec<abi::Present>>,
     /// Lists that ran.
     pub ran: Lock<u32>,
-    /// Set: how many memories there may be.
+    /// Set: how many memories there may be; with as many, lists and
+    /// pipelines find no room either.
     pub room: Lock<Option<usize>>,
     /// Set: how many submissions the back end still takes.
     pub takes: Lock<Option<u32>>,
@@ -201,6 +202,12 @@ fn uses(command: &Command, out: &mut Vec<u64>) {
     }
 }
 
+impl Back {
+    fn room(&self) -> Result<(), Error> {
+        if self.watch.room.lock().is_some_and(|room| self.watch.live() >= room) { Err(Error::NoMemory) } else { Ok(()) }
+    }
+}
+
 impl Backend for Back {
     fn info(&self) -> &Info {
         self.inner.info()
@@ -233,12 +240,15 @@ impl Backend for Back {
         self.inner.sampler(desc, out)
     }
     fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+        self.room()?;
         self.inner.graphics(desc)
     }
     fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
+        self.room()?;
         self.inner.compute(desc)
     }
     fn translate(&self, _: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {
+        self.room()?;
         let mut used = Vec::new();
         commands.iter().for_each(|c| uses(c, &mut used));
         let watch = self.watch.clone();

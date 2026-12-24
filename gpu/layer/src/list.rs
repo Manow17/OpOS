@@ -1,10 +1,10 @@
 //! Recording commands.
 
-use crate::device::Hold;
+use crate::device::{Hold, Inner};
 use crate::check::{Checker, Holds};
 use crate::base::Core;
 use crate::pipeline::Made;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_gputypes::backend::Ready;
@@ -18,6 +18,8 @@ use opos_gputypes::{Attachment, Command, Error, IndirectArg, Part, Pipeline, Tex
 /// (root words, vertices, indices) is unset again after it.
 pub struct List {
     core: Arc<Core>,
+    /// Whose finished work may give back memory; the list does not keep it.
+    device: Weak<Inner>,
     queue: u32,
     hold: Hold,
     commands: Vec<Command>,
@@ -28,8 +30,8 @@ pub struct List {
 }
 
 impl List {
-    pub(crate) fn new(core: &Arc<Core>, queue: u32, hold: Hold) -> List {
-        List { core: core.clone(), queue, hold, commands: Vec::new(), made: Vec::new(), mistake: None }
+    pub(crate) fn new(device: &Arc<Inner>, queue: u32, hold: Hold) -> List {
+        List { core: device.core.clone(), device: Arc::downgrade(device), queue, hold, commands: Vec::new(), made: Vec::new(), mistake: None }
     }
 
     pub fn push(&mut self, command: Command) {
@@ -107,7 +109,11 @@ impl List {
             checker.step(command, pipeline)?;
         }
         let holds = checker.finish()?;
-        let ready = self.core.heed(self.core.back.translate(self.queue, &self.commands))?;
+        let translate = || self.core.heed(self.core.back.translate(self.queue, &self.commands));
+        let ready = match self.device.upgrade() {
+            Some(device) => device.make(translate),
+            None => translate(),
+        }?;
         let holds = match self.hold {
             Hold::Everything => holds,
             Hold::Nothing => Holds::default(),
