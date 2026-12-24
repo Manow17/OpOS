@@ -125,7 +125,7 @@ pub struct Device {
     /// The owner's process; 0: none.
     owner: AtomicU64,
     /// When (TSC) the console got the screen back and has not been flushed
-    /// since; 0: it has.
+    /// since; 0: it has, or it draws on the screen itself.
     returned: AtomicU64,
     presents: AtomicU64,
     rects: AtomicU64,
@@ -483,7 +483,9 @@ impl Device {
                 self.leave_flip(&mut on, &c);
             }
             on.missed = false;
-            self.returned.store(cpu::rdtsc().max(1), Ordering::Release);
+            if CONSOLE_FLUSH.load(Ordering::Acquire) {
+                self.returned.store(cpu::rdtsc().max(1), Ordering::Release);
+            }
             self.owner.store(0, Ordering::Release);
             self.owned.store(false, Ordering::Release);
         }
