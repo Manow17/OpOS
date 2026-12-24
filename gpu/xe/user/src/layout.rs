@@ -29,8 +29,9 @@ pub const TILE: u64 = 4096;
 
 /// Stencil's tiles. Volume 5 says W (5:72, 5:80, 5:105, and byte by byte
 /// 5:91); 3DSTATE_STENCIL_BUFFER speaks of "Standard TileY" (2d:106), and
-/// surface states have no number for W (2d:787).
-pub const STENCIL: Tile = Tile::W;
+/// surface states have no number for W (2d:787), so that nothing could read
+/// such a stencil: Y.
+pub const STENCIL: Tile = Tile::Y;
 /// What stencil's rows are a multiple of, as a shift: a tile W is 64 bytes
 /// wide (5:113), the pitch a multiple of 128 (2d:103).
 const STENCIL_ROW: u32 = 7;

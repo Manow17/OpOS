@@ -22,9 +22,10 @@ pub enum Tile {
 }
 
 /// How the stencil buffer lies. The manual says both: W in volume 5 (pages 80,
-/// 91 and 105), Y in the buffer's own packet (volume 2d, page 106). Not
-/// measured; [`Tile::Y`] here is all it takes to change it.
-pub const STENCIL: Tile = Tile::W;
+/// 91 and 105), Y in the buffer's own packet (volume 2d, page 106). Y, because
+/// a surface state has no number for W (2d:787), so that nothing could read
+/// such a stencil. Not measured; [`Tile::W`] here is all it takes to change it.
+pub const STENCIL: Tile = Tile::Y;
 
 /// How the samples of a pixel lie.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

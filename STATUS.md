@@ -1881,8 +1881,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Seventeen of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
-are done: 1, 2, 4, 5, 7 to 17, 19 and 23. Nothing draws on a real GPU yet.
+Nineteen of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
+are done: 1, 2, 4, 5, 7 to 19, 23 and 24. Nothing draws on a real GPU yet.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1941,11 +1941,20 @@ are done: 1, 2, 4, 5, 7 to 17, 19 and 23. Nothing draws on a real GPU yet.
 - **Xe-LP's compiler** (piece 17): the scenes' shaders at 8 and 16 lanes and
   random ones give the interpreter's results in an executor of its tests. Of
   4,481 dependency marks taken out one at a time the runs need 4,350, and its
-  checker refuses the code without any of those. Its joined checks wait for
-  the simulator (piece 24). Shaders with 64-bit floats are refused.
+  checker refuses the code without any of those. Shaders with 64-bit floats
+  are refused.
 - **The model of Xe-LP's engine** (piece 19), written from Intel's manuals
   alone: tables, contexts, preemption, faults, resets, the display and the
   commands with their rules; 9.6 million fuzzed inputs without a panic.
+- **Xe-LP's state and commands** (piece 18) and **the simulator** (piece 24),
+  written apart from each other from the same manuals: the simulator draws 73
+  of the 74 scenes from the batch's bytes and the compiled shaders alone, as
+  the software GPU does; the 74th needs 64-bit floats and is refused.
+- **Xe-LP's kernel driver** (piece 20): with a documented chip (Rocket Lake's
+  UHD 730, 750, P750 and their kind) it adds an adapter; a relative (UHD 770)
+  needs `opos.gpu=try`. Not finished: it passes its own tests, but does not
+  start on the model yet. It has never run on a chip. What only the chip can
+  settle is a table in ARCHITECTURE.md, "Intel Xe-LP".
 
 Known gaps:
 

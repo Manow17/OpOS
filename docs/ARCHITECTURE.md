@@ -7345,6 +7345,71 @@ As built, the model (piece 19, `opos-xe-model`):
   MI_SET_CONTEXT, and the second is not modelled. No register of GMBUS is
   named, so there is none.
 
+As built, state and commands (piece 18, `opos-xe-user`):
+
+* Tile Y for colour, depth and stencil, which is a surface of its own.
+* A batch begins with all at rest and written back, then the pipeline, bases
+  and mode, then what was read by the old ones forgotten. Flushes never stand
+  in one command with what forgets. After ten draws the engine rests.
+* One page is mapped behind every memory of a program: vertices are fetched
+  past their buffer's end.
+
+As built, the driver (piece 20, `opos-xe` and `drivers/xe.rs`):
+
+* `chip.rs` wakes, resets and sets up; `kinds.rs`, `workarounds.rs` (also those
+  left out, each with its reason) and `regs.rs` hold what is written, with its
+  place; `context.rs` is a queue's image and ring of 32 places; `commands.rs`
+  the words around a job; `engine.rs` decides what runs.
+* A list has the contexts with jobs left, high priority first, then the
+  longest waiting. A job writes its number when it begins and when it ends, and
+  nothing else is believed. A context that waits for a value in memory leaves
+  its engine to the next; an idle engine with jobs left gets its list again
+  after a millisecond.
+* So several jobs of one engine can have begun at once. `begun` tells the
+  kernel only of the first; the two seconds a job may run count for the others
+  once that is over.
+* Memory taken away, a queue's end and a reset are done by the driver's own
+  context, which goes before all others: once its empty job has ended, every
+  other context is saved and the caches are dropped. An engine that does not
+  get there in 500 ms (20 ms if it is in the very queue that ends) is started
+  again, and only the job it was in is lost. `opos-xe` never sleeps: `ask_...`
+  gives a ticket and `settled` says when it is done.
+* `drivers/xe.rs` has one spinlock around `opos-xe`. The interrupt takes no
+  lock: it notes events and wakes the thread `gpu-xe`. Ends are told with no
+  spinlock held and in order.
+
+As built, the simulator (piece 24, `opos-xe-eu`):
+
+* What a batch forgets shows: a state packet that a draw needs and that did
+  not come is an error; colours reach memory only with a flush of their cache,
+  and a texture once sampled stays as it was until one invalidates it.
+* A shader is held to its state: that it kills, gives coverage or depth, runs
+  for each sample, and ends with a last message. What a payload leaves
+  undefined is filled with 0xcd.
+* Refused as Unsupported: geometry, tessellation, stream output, HiZ and
+  compression, attribute planes, pixel shaders of 32 lanes only, stencil
+  without a depth buffer or beside D16, wide lines, masks and references that
+  differ for back faces, sample places other than Direct3D's, and Tile4 and
+  Tile64.
+
+To be measured on the chip (piece 27), because the manual contradicts itself or
+says nothing; each is one constant or function:
+
+| What | Taken for now | Where |
+| --- | --- | --- |
+| The base of LOG and EXP | 2 | the compiler's `TWOS` |
+| Stencil's tiles | Y, as its packet and the surface state have it (volume 2d); volume 5 says W | `layout::STENCIL`, the simulator's `STENCIL` |
+| Stencil's pitch | a multiple of 128 bytes, counted in the 64 of a tile | `layout::STENCIL_ROW` |
+| The distance between layers (QPitch) | in fours of rows, not one less | `layout::qpitch` |
+| What mips of blocks begin on | four blocks each way | `layout::BLOCK_ALIGN` |
+| The code of shared memory's size | the powers of two from 1 KB on, from 1 | `compute::shared_size` |
+| The band without clipping | -16384 to 32767 pixels | `draw::BAND` |
+| The near plane | where depth is 0 | `draw` |
+| Threads of vertex shaders on small chips | 192 | `device` |
+| Lower half of a fault's address | CEB8h, by the name of CEBCh | `regs.rs` |
+| How finely compute jobs are interrupted (20E4h[2:1]) | never written | `regs.rs` |
+| A new context's own part | zeros, which are MI_NOOPs | `context.rs` |
+
 ### The compositor's renderers
 
 `desktop/compositor/src/render.rs` is the seam that Phase 5's plan named and
@@ -8562,7 +8627,7 @@ pub struct Frame { pub base: *const u32, pub width: u32, pub height: u32, pub st
 //   Layer::version(&self) -> u64     changes with anything of the layer
 //   Layer::changed(&self) -> &Region what of its content changed since `Scene::seen`
 //   Layer::clip: Option<(Rect, u32)>  drawn only inside this screen rectangle, whose corners are rounded instead of the layer's own; after `dest`
-//   Layer::corners(&self) -> (Rect, u32)  the rectangle whose corners are rounded and their radius: the clip's, or the layer's own
+//   Layer::corners(&self) -> (Rect,u32)  the rectangle whose corners are rounded and their radius: the clip's, or the layer's own
 //   Scene::set_clip(&mut self, id: u32, clip: Option<(Rect, u32)>) -> bool
 //   Scene::take_damage(&mut self) -> Region
 //   Scene::seen(&mut self)           a renderer has read every layer's changes

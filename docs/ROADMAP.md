@@ -2192,7 +2192,7 @@ device or display setting is changed, and no test opens a window on it.
     the interpreter's results (exact operations bit for bit, the others
     within their error, no 64-bit floats), and so do random shaders. It is
     written for 8 lanes without spilling first and merged with both.
-18. **Xe-LP's state and commands.** `opos-xe-user`, a back end: surface and
+18. **Xe-LP's state and commands.** *Done.* `opos-xe-user`, a back end: surface and
     sampler states, tiled layouts, pipelines, batches, copies, clears,
     queries, compute.
     *Side by side:* surfaces and layouts; the 3D pipeline's state; draws,
@@ -2266,7 +2266,7 @@ device or display setting is changed, and no test opens a window on it.
     EDID gives errors. *Joined* (14): the VNC client changes the size under
     the desktop with windows open, fifty times, and the picture equals one
     drawn from new.
-24. **The simulator of an execution unit.** `opos-xe-eu`: runs a compiled
+24. **The simulator of an execution unit.** *Done.* `opos-xe-eu`: runs a compiled
     shader's instructions and notes a value read before it was waited for;
     `replay`, which draws a batch from its bytes: the state's fields, tiled
     surfaces, vertex layouts and the shader in the simulator, over
