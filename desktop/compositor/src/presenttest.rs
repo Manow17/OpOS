@@ -98,12 +98,21 @@ impl Test {
         self.gpu.wait(&[Point { fence: self.gone, value }], true, time).unwrap_or(false)
     }
 
+    /// Whether the present with this `gone`, the last one, is shown. A screen
+    /// that flips reads it until it shows another: so `m` is presented once
+    /// more, which returns only once the one before was taken.
+    fn shown(&mut self, what: &str, m: &Memory, gone: u64) {
+        let next = self.present(m, 0, 0);
+        self.show("the present after it", &next);
+        self.that(what, self.gone(gone, LONG));
+    }
+
     fn late(&mut self, m: &Memory) {
         let p = self.present(m, 1, 1);
         self.show("a present to come", &p);
         self.that("not shown before its point", !self.gone(1, 50 * MS));
         self.that("its point reached", self.gpu.signal(Point { fence: self.ready, value: 1 }).is_ok());
-        self.that("shown after its point", self.gone(1, LONG));
+        self.shown("shown after its point", m, 1);
     }
 
     /// Twice: the program goes on without the picture each time.
@@ -161,7 +170,7 @@ fn start(killed: bool) -> Result<u32, Error> {
     if killed {
         let p = t.present(&shown, 0, 1);
         t.show("a present", &p);
-        t.that("shown", t.gone(1, LONG));
+        t.shown("shown", &shown, 1);
         let p = t.present(&never, 1000, 2);
         t.show("a present that never comes", &p);
         if t.failed == 0 {

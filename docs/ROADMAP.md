@@ -2229,7 +2229,7 @@ device or display setting is changed, and no test opens a window on it.
     `opos.xe=model`, piece 2's tests pass over this driver with Xe's own
     commands. A machine without the chip behaves as before;
     `opos.gpu=off`, `try` and an unproven chip do what the design says.
-21. **Xe-LP's screen.** `gpu/xe/engine/src/display.rs`: reading what the
+21. **Xe-LP's screen.** *Done.* `gpu/xe/engine/src/display.rs`: reading what the
     firmware lit, flips, the vertical blank, the cursor plane where it has
     room, going back to the console, EDID over AUX and GMBUS.
     *Side by side:* planes and flips; the cursor and the vertical blank;

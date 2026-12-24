@@ -1881,8 +1881,8 @@ Left, each rare or with a reason:
 
 ### Phase 8 (being built)
 
-Twenty-three of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
-are done: 1 to 20 and 22 to 24. Nothing draws on a real GPU yet.
+Twenty-four of the 27 pieces in [docs/ROADMAP.md](docs/ROADMAP.md#phase-8-gpu)
+are done: 1 to 24. Nothing draws on a real GPU yet.
 
 - **The GPU in the kernel** (piece 2): a program opens `\Device\Gpu`, makes
   memory it shares by handle, binds it at addresses of its device, and has
@@ -1965,7 +1965,13 @@ are done: 1 to 20 and 22 to 24. Nothing draws on a real GPU yet.
   UHD 730, 750, P750 and their kind) it adds an adapter; a relative (UHD 770)
   needs `opos.gpu=try`. The kernel's twelve tests of an engine pass over it on
   the model of the chip, which finds no rule of the manual broken. It has never
-  run on a chip. What only the chip can settle is a table in ARCHITECTURE.md, "Intel Xe-LP".
+  run on a chip. What only the chip can settle is a table in ARCHITECTURE.md,
+  "Intel Xe-LP".
+- **Xe-LP's screen** (piece 21): programs' pictures are flipped to instead of
+  copied, frames follow the vertical blank, and the cursor has a plane where
+  the firmware left it room. The display's own tests pass on the model's
+  screen, and what it shows is right pixel by pixel. It has never run on a chip
+  either; there is one mode, the firmware's, and no EDID over HDMI.
 
 Known gaps:
 

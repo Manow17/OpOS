@@ -7415,6 +7415,27 @@ As built, the driver (piece 20, `opos-xe` and `drivers/xe.rs`):
   lock: it notes events and wakes the thread `gpu-xe`. Ends are told with no
   spinlock held and in order.
 
+As built, the screen (piece 21, `opos-xe`'s `display.rs` and
+`drivers/xe_display.rs`):
+
+* `Planes::find` takes the one lit pipe, if it knows how its plane is set up.
+  Anything else, also two lit screens, is left alone, and the kernel goes on
+  copying to the firmware's framebuffer. The mode, the clocks and the voltages
+  stay the firmware's.
+* `Chip::is_ours` is the list of registers that may be written: the plane's
+  control, stride and address; the cursor's control, address and place; the
+  pipe's three event registers, the display's and the master interrupt's; the
+  AUX channel's and its power. `Chip::write` writes nothing else.
+* `unflip` takes no lock and does not wait: a panic calls it. Dropping `Planes`
+  restores what the firmware left.
+* On a chip the canvas is the loader's framebuffer, and only if the plane shows
+  just that memory. On the model it is memory of its own, copied at each flush.
+* A flip maps the presented pages into the global table. The last six pictures
+  stay mapped. What a plane cannot show is refused, and the display copies it.
+* The EDID, over AUX, only tells which exact refresh rate the measured one is.
+* The engine is not needed: if it does not start, the planes take the chip's
+  interrupt themselves.
+
 As built, the simulator (piece 24, `opos-xe-eu`):
 
 * What a batch forgets shows: a state packet that a draw needs and that did
@@ -7447,6 +7468,11 @@ says nothing; each is one constant or function:
 | How finely compute jobs are interrupted (20E4h[2:1]) | never written | `regs.rs` |
 | A new context's own part | what the engine saved of its first context, the driver's | `context.rs` |
 | Not restoring a context's own part | bit 0 of CTXT_SR_CTL, by its namesake in MI_SET_CONTEXT | `regs.rs` |
+| The places of GMBUS's registers (EDID over HDMI) | not given by any manual at hand: no EDID there | `display/port.rs` |
+| Whether a firmware leaves the cursor room in the display's buffer | no cursor plane without it | `has_room_for_cursor` |
+| Whether the cursor's place waits for its address | the address is written after each move | `Planes::move_cursor` |
+| Bit 16 of 190010h | written back, or the interrupt stays up (volume 12 p.199; volume 2c p.1040 calls it read only) | `Planes::interrupt` |
+| AUX power of the type C ports | never asked for: used only where it is on | `display/port.rs` |
 
 As built, the probe (piece 22, `probe/`, `opos-probe`), shared by the kernel
 and xtask: text in pages with a checksum, the QR code (ISO/IEC 18004, level

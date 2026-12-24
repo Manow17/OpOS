@@ -49,6 +49,7 @@ mod virtio_gpu;
 mod windows;
 mod xbox;
 mod xe;
+mod xe_display;
 
 macro_rules! check {
     ($cond:expr) => {
@@ -84,7 +85,7 @@ type Tests = &'static [(&'static str, fn() -> TestResult)];
 const PHASE7: &[Tests] = &[priority::TESTS, timers::TESTS, hda::TESTS, audio::TESTS, pads::TESTS, xbox::TESTS, rawinput::TESTS];
 
 /// Phase 8's tests, which run in a start of their own (`opos.gpustep`).
-const PHASE8: &[Tests] = &[gpu::TESTS, devmem::TESTS, display::SCREENS, display::PRESENTS, chain::TESTS, modes::TESTS, xe::TESTS];
+const PHASE8: &[Tests] = &[gpu::TESTS, devmem::TESTS, display::SCREENS, display::PRESENTS, chain::TESTS, modes::TESTS, xe::TESTS, xe_display::TESTS];
 
 const TESTS: Tests = &[
     ("boot_memory_map_is_sorted_and_disjoint", boot_memory_map_is_sorted_and_disjoint),
