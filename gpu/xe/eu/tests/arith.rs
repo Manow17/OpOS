@@ -289,8 +289,10 @@ fn smaller_and_larger() {
     each(Ud, 2, choose(4), |a, b, _| a.max(b));
     let f = |b: u32| flushed(f32::from_bits(b));
     // Of two equal ones the smaller is the second, the larger the first: +0 and -0 show it.
-    each(F, 2, choose(5), |a, b, _| if f(b).is_nan() || f(a) < f(b) { f(a) } else { f(b) }.to_bits());
-    each(F, 2, choose(4), |a, b, _| if f(b).is_nan() || f(a) >= f(b) { f(a) } else { f(b) }.to_bits());
+    // -0 is less than +0 here (9:442).
+    let less = |a: u32, b: u32| f(a) < f(b) || (f(a), f(b)) == (0.0, 0.0) && a > b;
+    each(F, 2, choose(5), |a, b, _| if f(b).is_nan() || less(a, b) { f(a) } else { f(b) }.to_bits());
+    each(F, 2, choose(4), |a, b, _| if f(b).is_nan() || f(a) >= f(b) && !less(a, b) { f(a) } else { f(b) }.to_bits());
 }
 
 #[test]

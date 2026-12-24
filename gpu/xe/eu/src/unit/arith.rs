@@ -173,12 +173,19 @@ pub fn chooses(how: u8, a: Value, b: Value) -> Result<bool, Error> {
     }
 }
 
-/// As [`compare`], but where one side alone is NaN the other wins: for the smaller and the larger of two.
+/// As [`compare`], but where one side alone is NaN the other wins, and -0 is
+/// less than +0 (9:442): for the smaller and the larger of two.
 pub fn compare_numbers(how: u8, a: Value, b: Value) -> Result<bool, Error> {
     let nan = |v: Value| matches!(v, Float(x) if x.is_nan());
+    let zero = |v: Value| matches!(v, Float(0.0));
+    let negative = |v: Value| matches!(v, Float(x) if x.is_sign_negative());
     match how {
         test::LESS | test::GREATER_EQUAL if nan(b) => Ok(true),
         test::LESS | test::GREATER_EQUAL if nan(a) => Ok(false),
+        test::LESS | test::GREATER_EQUAL if zero(a) && zero(b) => {
+            let less = negative(a) && !negative(b);
+            Ok(less == (how == test::LESS))
+        }
         test::LESS | test::GREATER_EQUAL => compare(how, a, b),
         _ => Err(Error::Invalid("this comparison knows less and not less alone")),
     }

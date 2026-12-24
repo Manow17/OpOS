@@ -172,7 +172,8 @@ fn atomics_change_memory_and_give_the_old_value() {
     let mut words = Vec::new();
     words.extend(load(COPY + 0x600, 0x1_0000_0008));
     words.extend(load(COPY + 0x610, 0x7_0000_0007));
-    words.extend([0x1788_2E01, 0x1_0000, 0]);
+    words.extend([0x1788_2E09, 0x1_0000, 0]);
+    words.extend([0; 8]);
     d.ring(&words);
     assert_eq!(d.b.ram.read(d.data), 0x7_0000_0007);
     d.b.quiet();

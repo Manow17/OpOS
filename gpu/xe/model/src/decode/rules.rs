@@ -88,8 +88,8 @@ pub fn flush_dw(v: &View) -> Rule {
 }
 
 pub fn atomic(v: &View) -> Rule {
-    let (inline, long) = (v.on("Inline Data"), v.words.len() > 3);
-    need(inline == long && v.words.len() <= 11, "the operands are in the command with Inline Data only")?;
+    need(v.words.len() == 11, "an atomic operation has eleven words, also without Inline Data (14:4)")?;
+    need(v.on("Inline Data") || v.words[3..].iter().all(|&w| w == 0), "the operands are in the command with Inline Data only")?;
     let wide = match v.get("ATOMIC OPCODE") {
         0x01..=0x0E | 0x8A | 0x8B | 0x8E => 0,
         0x21..=0x2E | 0x9A | 0x9B | 0x9E => 1,

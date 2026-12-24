@@ -53,6 +53,16 @@ fn a_pipe_control_that_breaks_a_rule() {
     assert!(alone(&[0x7A00_0004, REGISTER, 0x80_0000, 0, 0, 0]).contains("23 bits"));
 }
 
+/// On the render engine the short form goes to a wrong address (14:4).
+#[test]
+fn an_atomic_operation_is_long() {
+    let of = |head: u32, more: &[u32]| [&[head, 0x1_0000, 0], more].concat();
+    let (inline, registers) = (0x1784_0709, 0x1780_0709);
+    assert_eq!([alone(&of(inline, &[3; 8])), alone(&of(registers, &[0; 8]))], [""; 2]);
+    assert!(alone(&of(registers & !0xFF | 1, &[])).contains("eleven words"));
+    assert!(alone(&of(registers, &[0, 0, 0, 0, 0, 0, 0, 1])).contains("Inline Data"));
+}
+
 #[test]
 fn a_share_of_the_urb() {
     let share = |kind: u32, from: u32, units: u32, entries: u32| alone(&[0x7800_0000 | kind << 16, from << 25 | (units - 1) << 16 | entries]);

@@ -385,13 +385,13 @@ words 0da00000 00000000
 
 packet MI_ATOMIC
 from 2a:959
-note dword add, GGTT, operands from the registers, the old value is returned
-field DWord Length = 0x1
+note dword add, GGTT, operands from the registers, the old value is returned; the length by 14:4
+field DWord Length = 0x9
 field ATOMIC OPCODE = 0x7
 field Return Data Control = 0x1
 field Memory Type = 0x1
 field Memory Address = 0x6789a4
-words 17c10701 006789a4 00000000
+words 17c10709 006789a4 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000
 
 packet MI_ATOMIC
 from 2a:959
