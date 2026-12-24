@@ -215,6 +215,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-dxbc"
+version = "0.1.0"
+dependencies = [
+ "opos-dxcontainer",
+ "opos-gputypes",
+ "opos-shader",
+]
+
+[[package]]
+name = "opos-dxcontainer"
+version = "0.1.0"
+
+[[package]]
+name = "opos-dxil"
+version = "0.1.0"
+dependencies = [
+ "opos-dxcontainer",
+ "opos-gputypes",
+ "opos-shader",
+]
+
+[[package]]
 name = "opos-edid"
 version = "0.1.0"
 
@@ -246,6 +268,9 @@ version = "0.1.0"
 dependencies = [
  "opos-audio",
  "opos-dns",
+ "opos-dxbc",
+ "opos-dxcontainer",
+ "opos-dxil",
  "opos-edid",
  "opos-gputypes",
  "opos-hda",
@@ -255,6 +280,7 @@ dependencies = [
  "opos-net",
  "opos-pkg",
  "opos-shader",
+ "opos-sm3",
  "opos-texture",
  "opos-xbox",
  "opos-xe-isa",
@@ -663,6 +689,14 @@ dependencies = [
  "opos-gfx",
  "opos-sounds",
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-sm3"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
+ "opos-shader",
 ]
 
 [[package]]

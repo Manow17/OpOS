@@ -1,0 +1,15 @@
+[package]
+name = "opos-dxbc"
+description = "Direct3D 10 and 11's shader bytecode (models 4 and 5) read into OpOS's shader form (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-dxcontainer = { path = "../container" }
+opos-gputypes = { path = "../../types" }
+opos-shader = { path = "../../shader" }

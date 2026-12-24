@@ -1,0 +1,10 @@
+[package]
+name = "opos-dxcontainer"
+description = "The container of Direct3D 10 to 12's shaders: its parts, its checksum, its signatures (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false

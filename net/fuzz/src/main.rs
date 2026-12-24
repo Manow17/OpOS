@@ -13,6 +13,8 @@
 //! target); `cargo xtask fuzz` a long one.
 
 mod blocks;
+mod dxbc;
+mod dxil;
 mod edid;
 mod engine;
 mod hda;
@@ -22,6 +24,7 @@ mod msg;
 mod net;
 mod rng;
 mod shader;
+mod sm3;
 mod wav;
 mod wire;
 mod xbox;
@@ -41,7 +44,7 @@ fn targets() -> Vec<Box<dyn Target>> {
     v.push(Box::new(msg::Http));
     v.push(Box::new(msg::Zip));
     v.push(Box::new(msg::Inflate));
-    for more in [wav::targets, hid::targets, xbox::targets, hda::targets, edid::targets, shader::targets, blocks::targets, xeisa::targets, xebatch::targets] {
+    for more in [wav::targets, hid::targets, xbox::targets, hda::targets, edid::targets, shader::targets, blocks::targets, xeisa::targets, xebatch::targets, dxbc::targets, dxil::targets, sm3::targets] {
         v.extend(more());
     }
     v
