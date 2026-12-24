@@ -1,21 +1,98 @@
-//! `opos-shader-passes`: what both compilers do to a shader first.
+//! `opos-shader-passes`: what both compilers do to a shader first, on the
+//! shared form. Results stay the same to the bit (of NaNs only that they are
+//! NaNs), also of the operations a compiler may answer less exactly: what is
+//! folded gives what `opos_shader::arith` says.
+//!
+//! * `forward.rs`: one walk from the first instruction to the last. Folding
+//!   (`fold.rs`), common expressions (`common.rs`), variables made values
+//!   (`vars.rs`), and the flow that constants decide.
+//! * `dead.rs`: one walk back. What nobody reads goes, and with it the blocks,
+//!   variables and numbers that are left empty.
+//! * [`optimize`]: both in turns, until nothing changes.
+//! * [`facts`]: what is the same in all lanes (`varies.rs`), how long each
+//!   value lives (`last.rs`).
+//!
+//! A loop that does nothing but turn is taken to end, and goes.
 
 #![no_std]
 
 extern crate alloc;
 
-use alloc::vec::Vec;
-use opos_shader::Shader;
+mod common;
+mod dead;
+mod fold;
+mod forward;
+mod kind;
+mod last;
+mod varies;
+mod vars;
 
+use alloc::vec::Vec;
+use opos_shader::{Shader, check};
+
+/// Turns at most: each makes the shader smaller, and few need three.
+const ROUNDS: usize = 8;
+
+/// What to do, for tests and for who looks for a fault.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Passes {
+    /// Operations on constants, and those that change nothing.
+    pub fold: bool,
+    /// What was worked out already is not worked out again.
+    pub common: bool,
+    /// What a variable holds is read from where it came.
+    pub vars: bool,
+    /// Blocks that a constant decides on, and loops that turn once.
+    pub flow: bool,
+    /// Short blocks run for every lane, and a Select takes what counts.
+    pub flat: bool,
+    /// What nobody reads goes.
+    pub dead: bool,
+}
+
+impl Passes {
+    pub const NONE: Passes = Passes { fold: false, common: false, vars: false, flow: false, flat: false, dead: false };
+    pub const ALL: Passes = Passes { fold: true, common: true, vars: true, flow: true, flat: true, dead: true };
+}
+
+/// A valid shader after one turn of `passes`.
+pub fn once(shader: &Shader, passes: Passes) -> Shader {
+    dead::sweep(forward::walk(shader, passes), passes.dead)
+}
+
+/// Makes a shader shorter. One that is not valid stays as it is.
 pub fn optimize(shader: &mut Shader) {
-    let _ = shader;
-    unimplemented!("Phase 8 piece 6")
+    if check(shader).is_err() {
+        return;
+    }
+    let mut best = once(shader, Passes::ALL);
+    for _ in 1..ROUNDS {
+        let next = once(&best, Passes::ALL);
+        if next == best {
+            break;
+        }
+        best = next;
+    }
+    debug_assert_eq!(check(&best), Ok(()));
+    if best.values.len() <= check::VALUES {
+        *shader = best;
+    }
 }
 
 /// By value: whether it differs between lanes, and the number of the
 /// instruction that uses it last, counted in order.
 pub struct Facts { pub varies: Vec<bool>, pub last_use: Vec<u32> }
+
+/// What is true of a valid shader.
+///
+/// `varies` is false where all lanes that run an instruction get the same bits
+/// from it. All lanes of a call are of one compute group, but perhaps of two
+/// triangles.
+///
+/// Instructions are counted as they are written, the first is 1, the blocks of
+/// an If or a Loop follow it, and the end of a loop counts as one more: a value
+/// from before a loop that is used inside lives until then, since the loop
+/// turns. 0: nobody uses it.
 pub fn facts(shader: &Shader) -> Facts {
-    let _ = shader;
-    unimplemented!("Phase 8 piece 6")
+    Facts { varies: varies::varies(shader), last_use: last::last_use(shader) }
 }
