@@ -11,6 +11,7 @@
 //! * [`scene`]: layers with z-order, opacity, corner radius, glass,
 //!   scaling and damage tracking, and the composition of a frame;
 //! * [`blur`]: the backdrop blur behind glass;
+//! * [`share`]: cutting work into jobs for a crew;
 //! * [`shadow`]: soft shadows of rounded rectangles;
 //! * [`anim`]: easing curves and animations counted in frames;
 //! * [`paint`]: shapes drawn into images (rounded rectangles, rims,
@@ -37,6 +38,7 @@ pub mod pixel;
 pub mod rect;
 pub mod region;
 pub mod scene;
+pub mod share;
 pub mod shadow;
 pub mod volume;
 pub mod wallpaper;

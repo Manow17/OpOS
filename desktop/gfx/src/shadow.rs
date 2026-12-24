@@ -272,6 +272,11 @@ impl RowCache {
         RowCache { rows: [(0, Vec::new()), (0, Vec::new())] }
     }
 
+    /// Forgets the rows, for another shadow or span.
+    pub fn clear(&mut self) {
+        self.rows.iter_mut().for_each(|r| r.0 = 0);
+    }
+
     /// [`row`], remembering the rows that repeat.
     pub fn row(&mut self, sh: &Shadow, t: &ShadowTables, hole: Option<&CornerMask>, y: i32, x0: i32, x1: i32, out: &mut [u32]) {
         match self.class(sh, t, hole, y) {
