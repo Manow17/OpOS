@@ -1,14 +1,18 @@
 //! Where the pictures of windows inside others go (PLACES).
 
-use super::super::gpu::rig::failed;
+use super::super::gpu::rig::{failed, soon};
 use super::rig::{Compositor, Stage, Window, leaves_nothing};
 use super::{TestResult, check};
+use crate::arch::cpu;
 use crate::gpu::{abi, chain};
 use crate::gui::wm::{Rect, WM, WS_VISIBLE};
 use crate::ntstatus as nt;
+use crate::sched;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use opos_winabi::plain::Plain;
 
 /// What PLACES says, asked with room for `room` bytes.
@@ -138,6 +142,74 @@ pub fn of_children() -> TestResult {
         let mut out = [0u8; 8];
         check!(stage.program.ioctl(stage.device, abi::PLACES, &[], &mut out).err() == Some(nt::ACCESS_DENIED));
         check!(compositor.0.program.ioctl(compositor.0.device, abi::PLACES, &[0], &mut out).err() == Some(nt::INFO_LENGTH_MISMATCH));
+        Ok(())
+    })
+}
+
+/// Windows among a thousand others are asked for one after the other: who waits
+/// for the windows' lock gets it in between, not after the last. One cut by too many is not
+/// told of, the others are.
+pub fn in_pieces() -> TestResult {
+    const CHAINS: usize = 24;
+    leaves_nothing(|| {
+        let (stage, _compositor) = (Stage::new()?, Compositor::new()?);
+        let top = stage.window()?;
+        put(&top, [0, 0, 600, 400], None)?;
+        let mut shown = Vec::new();
+        for _ in 0..CHAINS {
+            let w = stage.window_in(top.handle)?;
+            put(&w, [0, 0, 600, 400], Some(0))?;
+            let c = stage.chain(&w)?;
+            c.present(1, 0, (0, 0)).map_err(failed("PRESENT"))?;
+            shown.push((w, c));
+        }
+        // Above them all: forty over each, which cut it into about 120 pieces.
+        let mut dots = Vec::new();
+        let mut dot = |x: i32, y: i32| -> TestResult {
+            let w = stage.window_in(top.handle)?;
+            put(&w, [x, y, x + 2, y + 2], Some(0))?;
+            dots.push(w);
+            Ok(())
+        };
+        (0..CHAINS as i32 * 40).try_for_each(|i| dot(i / 40 * 25 + 10, i % 40 * 9 + 3))?;
+        for (i, (w, _)) in shown.iter().enumerate() {
+            put(w, [i as i32 * 25, 0, i as i32 * 25 + 25, 400], None)?;
+        }
+        // How often another thread had the windows, and its longest wait (TSC).
+        let other = Arc::new((AtomicUsize::new(0), AtomicU64::new(0), AtomicBool::new(false)));
+        let its = other.clone();
+        let thread = sched::spawn("windows", move || {
+            while !its.2.load(SeqCst) {
+                let from = cpu::rdtsc();
+                drop(WM.lock());
+                its.1.fetch_max(cpu::rdtsc() - from, SeqCst);
+                its.0.fetch_add(1, SeqCst);
+            }
+        });
+        let ready = soon("another thread at the windows", || other.0.load(SeqCst) > 0);
+        let (mut waits, mut all) = (Vec::new(), Ok(()));
+        for _ in 0..21 {
+            other.1.store(0, SeqCst);
+            let from = cpu::rdtsc();
+            let told = ask(1 << 20).map_err(failed("PLACES"));
+            let took = cpu::rdtsc() - from;
+            // (It counts a wait once that is over.)
+            let had = other.0.load(SeqCst);
+            all = all.and(soon("the other thread's turn", || other.0.load(SeqCst) > had));
+            waits.push(other.1.load(SeqCst) * 100 / took);
+            all = all.and(told).and_then(|t| if t.len() == CHAINS { Ok(()) } else { Err(alloc::format!("{} windows are told of", t.len())) });
+        }
+        other.2.store(true, SeqCst);
+        thread.join();
+        ready?;
+        all?;
+        // (Not the best or the worst: the host may stop either processor.)
+        waits.sort_unstable();
+        check!(waits[10] < 40, "another thread waited for {} % of a call for {CHAINS} chains ({waits:?})", waits[10]);
+        // More of them over the first alone.
+        (0..200).try_for_each(|i| dot(i % 8 * 3, 10 + i * 2 % 380))?;
+        let told = ask(1 << 20).map_err(failed("PLACES"))?;
+        check!(told.len() == CHAINS - 1 && told.iter().all(|(p, r)| p.window != shown[0].0.handle && r.len() <= 256), "{} windows are told of", told.len());
         Ok(())
     })
 }

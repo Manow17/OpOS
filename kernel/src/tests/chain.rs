@@ -51,6 +51,7 @@ pub const TESTS: Tests = &[
     ("chain_goes_to_the_screen", scan::copied),
     ("chain_is_flipped_to", scan::flipped),
     ("chain_places_of_children", places::of_children),
+    ("chain_places_in_pieces", places::in_pieces),
     ("chain_hostile_numbers", hostile::numbers),
     ("chain_calls_of_others", hostile::calls_of_others),
 ];
