@@ -610,8 +610,11 @@ dependencies = [
  "opos-dxbc",
  "opos-dxcontainer",
  "opos-gputypes",
+ "opos-inflate",
+ "opos-rtl",
  "opos-shader",
  "opos-shader-passes",
+ "opos-texture",
 ]
 
 [[package]]

@@ -9641,11 +9641,37 @@ pub struct Input<'a> {
 pub struct Output { pub container: Option<Vec<u8>>, pub messages: String } // messages: as fxc writes them
 /// Checked, with every name resolved, every call inline: the front (21)
 /// makes it, the writer of DXBC (22) reads it.
-pub struct Unit { pub shader: opos_gputypes::shader::Shader, pub facts: Facts, pub constants: Vec<ConstantBuffer> }
-pub struct ConstantBuffer { pub name: String, pub register: u32, pub bytes: u32, pub variables: Vec<Variable> }
+#[derive(Clone, PartialEq, Debug)]
+pub struct Unit {
+    pub shader: Shader, // bound as `Unit::bindings` says
+    pub patch: Option<Shader>, // a hull shader's second part, once a patch
+    pub data: Vec<u32>, // constants it indexes, by rows of four: at `Place::Root(DATA)`
+    pub facts: Facts,
+    pub names: Vec<Bound>, // of `facts.resources`, one for each
+    pub constants: Vec<ConstantBuffer>,
+}
+/// What reflection says of a resource beyond `Facts`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Bound { pub name: String, pub kind: u32, pub flags: u32, pub samples: u32 } // kind: D3D_SHADER_INPUT_TYPE; flags: D3D_SHADER_INPUT_FLAGS
+#[derive(Clone, PartialEq, Debug)]
+pub struct ConstantBuffer { pub name: String, pub kind: u32, pub register: u32, pub space: u32, pub bytes: u32, pub variables: Vec<Variable> } // kind: D3D_CBUFFER_TYPE; 3: a structured buffer's element
+#[derive(Clone, PartialEq, Debug)]
 pub struct Variable { pub name: String, pub offset: u32, pub bytes: u32, pub kind: VariableKind, pub default: Vec<u8>, pub used: bool }
 #[derive(Clone, PartialEq, Debug)]
-pub struct VariableKind { pub class: u32, pub number: u32, pub rows: u32, pub columns: u32, pub elements: u32, pub members: Vec<(String, u32, VariableKind)> } // D3D_SHADER_VARIABLE_CLASS and _TYPE; members: offset
+pub struct VariableKind { pub name: String, pub class: u32, pub number: u32, pub rows: u32, pub columns: u32, pub elements: u32, pub members: Vec<(String, u32, VariableKind)> } // D3D_SHADER_VARIABLE_CLASS and _TYPE; members: offset
+
+/// The root word whose address leads to `Unit::data`.
+pub const DATA: u32 = 78;
+
+impl Unit {
+    /// Where its shaders look for registers: register r of a class in the
+    /// n-th space is entry `root[class + 4 * n] + r` of the heap, constant
+    /// buffers as raw views.
+    pub fn bindings(&self) -> Vec<Binding>;
+}
+
+/// The class of a root word of [`Unit::bindings`], and which space.
+pub fn table(word: u32) -> (Class, u32);
 pub fn preprocess(input: &mut Input) -> Result<Vec<u8>, String>;
 pub fn read(input: &mut Input) -> Result<(Unit, String), String>;
 pub fn write(unit: &Unit) -> Result<Vec<u8>, String>;
