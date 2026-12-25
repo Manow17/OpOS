@@ -5,7 +5,7 @@
 //! Every function the DLL exports must be listed: one left out would get a
 //! number of the linker's choosing, which could be one of Windows's. What is
 //! not Windows's (the entry point, the compiler's markers) is numbered after
-//! Windows's last, 1000.
+//! Windows's last, 219.
 
 /// Name and ordinal.
 const EXPORTS: &[(&str, u32)] = &[
@@ -30,9 +30,9 @@ const EXPORTS: &[(&str, u32)] = &[
     ("RegisterGPNotification", 158),
     ("UnregisterGPNotification", 165),
     // Not Windows's.
-    ("DllMain", 1100),
-    ("_fltused", 1101),
-    ("__CxxFrameHandler3", 1102),
+    ("DllMain", 300),
+    ("_fltused", 301),
+    ("__CxxFrameHandler3", 302),
 ];
 
 fn main() {

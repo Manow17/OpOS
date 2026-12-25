@@ -11,6 +11,7 @@
 use crate::sys::{CompareStringW, LocalAlloc};
 use crate::unit::{Unit, both, put_within};
 use alloc::vec::Vec;
+use opos_rtl::nls::numbers::counted;
 use opos_rtl::nls::upper;
 
 const LOCALE_USER_DEFAULT: u32 = 0x400;
@@ -118,36 +119,6 @@ pub unsafe extern "system" fn StrCmpW(a: *const u16, b: *const u16) -> i32 {
 pub unsafe extern "system" fn StrCmpIW(a: *const u16, b: *const u16) -> i32 {
     // SAFETY: the caller's strings.
     unsafe { order(&u16::text(a), &u16::text(b), NORM_IGNORECASE) }
-}
-
-/// Digits that make one number for StrCmpLogicalW; more are the next one.
-const NUMBER: usize = 19;
-
-/// A name whose digits, sorted one by one, are in the order of the numbers:
-/// each number has a `9` in front for every digit after its first and then a
-/// `0` (so longer ones come later), and behind it a `0` for every zero it
-/// began with and then a `9` (so more of them come first). The same order as
-/// Windows's for 300,000 random pairs.
-fn counted(s: &[u16]) -> Vec<u16> {
-    let (zero, nine) = (u16::from(b'0'), u16::from(b'9'));
-    let digit = |c: &u16| (zero..=nine).contains(c);
-    let mut out = Vec::with_capacity(s.len() * 2);
-    for run in s.chunk_by(|a, b| digit(a) == digit(b)) {
-        if !digit(&run[0]) {
-            out.extend(run);
-            continue;
-        }
-        for number in run.chunks(NUMBER) {
-            let zeros = number[..number.len() - 1].iter().take_while(|&&c| c == zero).count();
-            let digits = &number[zeros..];
-            out.extend(core::iter::repeat_n(nine, digits.len() - 1));
-            out.push(zero);
-            out.extend(digits);
-            out.extend(core::iter::repeat_n(zero, zeros));
-            out.push(nine);
-        }
-    }
-    out
 }
 
 /// StrCmpLogicalW: the order of two names as people count: `a2`, `a10`.

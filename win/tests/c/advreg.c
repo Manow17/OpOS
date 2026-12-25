@@ -127,6 +127,24 @@ static void trees(void)
     RegCloseKey(k);
 }
 
+/* Whether changes set the event (k32keychg.c has the rules). */
+static void changes(void)
+{
+    HKEY k;
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    RUN(RegCreateKeyExW(root, L"watched\\below", 0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &k, NULL));
+    RegCloseKey(k);
+    RUN(RegOpenKeyExW(root, L"watched", 0, KEY_READ | KEY_WRITE, &k));
+    RUN(RegNotifyChangeKeyValue(k, TRUE, REG_NOTIFY_CHANGE_LAST_SET, event, TRUE));
+    RUN(WaitForSingleObject(event, 0));
+    RUN(RegSetKeyValueW(k, L"below", L"v", REG_DWORD, "abcd", 4));
+    RUN(WaitForSingleObject(event, 5000));
+    RUN(RegNotifyChangeKeyValue(k, TRUE, REG_NOTIFY_CHANGE_LAST_SET, event, TRUE));
+    RUN(WaitForSingleObject(event, 0));
+    RUN(RegCloseKey(k));
+    CloseHandle(event);
+}
+
 static void refusals(void)
 {
     HKEY k;
@@ -155,6 +173,7 @@ int main(void)
     unnamed();
     mismatches();
     trees();
+    changes();
     refusals();
     RegCloseKey(root);
     RUN(RegDeleteTreeW(HKEY_CURRENT_USER, ROOT));

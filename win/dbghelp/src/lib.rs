@@ -9,7 +9,7 @@
 //! * `undecorate.rs`: C++ names as they were written;
 //! * `header.rs`: the parts of an image;
 //! * `misc.rs`: what is left, and what OpOS does not have;
-//! * `text.rs`: strings in both alphabets; `sys.rs`: imports, the lock.
+//! * `text.rs`: names against patterns; `sys.rs`: imports, the lock.
 //!
 //! The only symbols are the exports: OpOS reads no PDB files, so there are
 //! no lines, no types and no local names. Dumps are not written.

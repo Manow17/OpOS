@@ -119,6 +119,32 @@ static void arguments(void)
     SysFreeString(given[1].bstrVal);
 }
 
+/* A thread has one, whichever DLL is asked. */
+static void of_ole32(void)
+{
+    typedef HRESULT(WINAPI * Create)(ICreateErrorInfo **);
+    typedef HRESULT(WINAPI * Set)(ULONG, IErrorInfo *);
+    typedef HRESULT(WINAPI * Get)(ULONG, IErrorInfo **);
+    HMODULE m = LoadLibraryA("ole32.dll");
+    Create create = (Create)(void *)GetProcAddress(m, "CreateErrorInfo");
+    Set set = (Set)(void *)GetProcAddress(m, "SetErrorInfo");
+    Get get = (Get)(void *)GetProcAddress(m, "GetErrorInfo");
+    ICreateErrorInfo *made = NULL;
+    IErrorInfo *e = NULL, *seen = NULL;
+    HRESULT h = create(&made);
+    ICreateErrorInfo_QueryInterface(made, &READER, (void **)&e);
+    printf("ole32: made %lx", h);
+    h = set(0, e);
+    printf(", set %lx", h);
+    h = GetErrorInfo(0, &seen);
+    printf(", got from oleaut32 %lx, the same %d", h, seen == e);
+    IErrorInfo_Release(seen);
+    h = get(0, &seen);
+    printf(", again %lx %d\n", h, seen == NULL);
+    IErrorInfo_Release(e);
+    ICreateErrorInfo_Release(made);
+}
+
 int main(void)
 {
     static const OLE_COLOR COLOURS[] = {0, 0x123456, 0x80000005, 0x80000050, 0x01000007, 0x02123456, 0x05000000, 0x10000003};
@@ -127,6 +153,7 @@ int main(void)
     int i;
 
     objects();
+    of_ole32();
     arguments();
     for (i = 0; i < 8; i++) {
         COLORREF rgb = 0xDEAD;

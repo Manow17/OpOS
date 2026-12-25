@@ -9,10 +9,10 @@
 
 use crate::image::{self, Image};
 use crate::sys::{self, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, ERROR_PATH_NOT_FOUND, Lock, status};
-use crate::text::{Unit, fill};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use opos_rtl::unwind::Function;
+use opos_shelltext::{Unit, fill};
 
 /// PSYMBOL_FUNCENTRY_CALLBACK64: process, address, the program's own value.
 pub type FunctionEntries = unsafe extern "system" fn(usize, u64, u64) -> usize;
@@ -142,7 +142,8 @@ fn initialize(process: usize, path: Vec<u16>, all: i32) -> i32 {
     }
     // Where Windows looks when nobody says where.
     let path = if path.is_empty() { alloc::vec![u16::from(b'.')] } else { path };
-    let mut session = Session { process, opened: 1, path, modules: Vec::new(), entries: None, entry: Box::new(Function { begin: 0, end: 0, unwind: 0 }) };
+    let entry = Box::new(Function { begin: 0, end: 0, unwind: 0 });
+    let mut session = Session { process, opened: 1, path, modules: Vec::new(), entries: None, entry };
     if all != 0 {
         session.refresh();
     }

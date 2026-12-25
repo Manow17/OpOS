@@ -16,6 +16,7 @@
 //! * `registry.rs`: what the registry says about classes;
 //! * `propvariant.rs`: PropVariantClear, PropVariantCopy;
 //! * `stream.rs`: CreateStreamOnHGlobal;
+//! * `persist.rs`: objects that write themselves into a stream;
 //! * `dragdrop.rs`: RegisterDragDrop, ReleaseStgMedium;
 //! * `bindctx.rs`: CreateBindCtx;
 //! * `hstring.rs`, `winrt.rs`: the Windows Runtime's strings, start and
@@ -44,6 +45,7 @@ mod hstring;
 mod marshal;
 mod memory;
 mod names;
+mod persist;
 mod propvariant;
 mod registry;
 mod stream;

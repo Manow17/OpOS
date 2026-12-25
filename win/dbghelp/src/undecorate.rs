@@ -5,8 +5,8 @@
 //! operators in classes, namespaces and unnamed namespaces. Templates and
 //! names that refer back to a part before them stay as they are.
 
-use crate::text::{Unit, fill};
 use alloc::vec::Vec;
+use opos_shelltext::{Unit, fill};
 
 /// Operators by their letter behind `??`.
 const OPERATORS: &[(u8, &str)] = &[

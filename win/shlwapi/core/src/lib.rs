@@ -4,13 +4,23 @@
 //!
 //! Every function takes null for an empty string, so that a DLL checks for
 //! null only where the answer to it differs.
+//!
+//! Beside them [`Lock`], and the macros [`both`] and [`refused`] for exports
+//! that differ only in their name.
 
 #![no_std]
 
 extern crate alloc;
 
+mod lock;
+mod refused;
+mod unit;
+
 use alloc::vec::Vec;
 use opos_rtl::nls;
+
+pub use lock::{Guard, Lock};
+pub use unit::{Unit, ended, fill};
 
 /// The units of a NUL-terminated string, without the NUL.
 ///

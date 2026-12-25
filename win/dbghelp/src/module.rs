@@ -2,8 +2,8 @@
 
 use crate::session::with;
 use crate::sys::{self, ERROR_INVALID_PARAMETER, status};
-use crate::text::{Unit, ended, fill};
 use alloc::vec::Vec;
+use opos_shelltext::{Unit, ended, fill};
 
 /// IMAGEHLP_MODULE64 and IMAGEHLP_MODULEW64. Programs built with older
 /// headers know only its beginning.

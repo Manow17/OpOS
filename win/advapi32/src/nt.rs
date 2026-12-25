@@ -16,6 +16,7 @@ unsafe extern "system" {
     pub fn NtEnumerateValueKey(key: usize, index: u32, class: u32, out: *mut u8, length: u32, result: *mut u32) -> i32;
     pub fn NtQueryKey(key: usize, class: u32, out: *mut u8, length: u32, result: *mut u32) -> i32;
     pub fn NtFlushKey(key: usize) -> i32;
+    pub fn NtNotifyChangeKey(key: usize, event: usize, apc: usize, context: usize, block: usize, filter: u32, subtree: u8, buffer: usize, length: u32, asynchronous: u8) -> i32;
     pub fn NtCreateSection(out: *mut usize, access: u32, attributes: *const ObjectAttributes, size: *const i64, protect: u32, allocation: u32, file: usize) -> i32;
     pub fn NtMapViewOfSection(section: usize, process: usize, base: *mut usize, zero_bits: usize, commit: usize, offset: *const i64, size: *mut usize, inherit: u32, allocation: u32, protect: u32) -> i32;
     pub fn NtUnmapViewOfSection(process: usize, base: usize) -> i32;

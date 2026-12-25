@@ -379,8 +379,15 @@ fn set_value(h: Hkey, name: &[u16], kind: u32, data: *const u8, size: u32) -> u3
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn RegSetValueExW(h: Hkey, name: *const u16, _reserved: u32, kind: u32, data: *const u8, size: u32) -> u32 {
+    // Measured: of a text without its NUL, a NUL right behind it is stored
+    // too. (Not looked for on another page, which may not be there.)
+    let end = data.wrapping_add(size as usize).cast::<u16>();
+    // SAFETY: the caller passes `size` readable bytes, more than one here;
+    // what is behind them is on the last one's page.
+    let more = is_string(kind) && !data.is_null() && size >= 2 && size % 2 == 0 && (1..4095).contains(&(end as usize % 4096))
+        && unsafe { end.sub(1).read_unaligned() != 0 && end.read_unaligned() == 0 };
     // SAFETY: the caller passes a string or null.
-    set_value(h, unsafe { wstr(name) }, kind, data, size)
+    set_value(h, unsafe { wstr(name) }, kind, data, if more { size + 2 } else { size })
 }
 
 #[unsafe(no_mangle)]
@@ -437,7 +444,8 @@ struct Data {
 
 impl Data {
     fn new(t: u32, d: Vec<u8>, ansi: bool) -> Data {
-        let wide = terminated(t, d);
+        // (The wide function's size does not count a NUL that is not stored.)
+        let wide = if ansi { terminated(t, d) } else { d };
         let out = if ansi && is_string(t) { w2a(&units(&wide)) } else { wide.clone() };
         Data { wide, out }
     }
@@ -490,11 +498,11 @@ unsafe fn query_value(h: Hkey, name: &[u16], reserved: *const u32, kind: *mut u3
             return ERROR_MORE_DATA;
         }
         d.place(data, room);
-        // The wide function also writes a NUL character just past the
-        // stored string's last whole character when there is room, even
-        // if the string already ended in one (measured on Windows).
+        // The wide function also writes a NUL character just past the last
+        // whole character of a string that does not end in one, when there
+        // is room (measured, k32rtlreg.c).
         let at = stored & !1;
-        if !ansi && is_string(t) && stored > 0 && at + 2 <= room {
+        if !ansi && is_string(t) && stored > 0 && !(stored == at && d.wide.ends_with(&[0, 0])) && at + 2 <= room {
             core::ptr::write_bytes(data.add(at), 0, 2);
         }
     }

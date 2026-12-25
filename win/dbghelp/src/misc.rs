@@ -3,8 +3,9 @@
 
 use crate::session::with;
 use crate::sys::{self, ERROR_INVALID_ADDRESS, set_error, status};
-use crate::text::{Unit, ended, fits};
+use crate::text::fits;
 use core::ffi::c_void;
+use opos_shelltext::{Unit, ended};
 
 /// OpOS writes no dumps: FALSE and, as Windows does it here, an HRESULT as
 /// the last error.

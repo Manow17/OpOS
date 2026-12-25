@@ -62,6 +62,7 @@ const EXPORTS: &[(&str, u32)] = &[
     // Not Windows's.
     ("DllMain", 1400),
     ("_fltused", 1401),
+    ("__CxxFrameHandler3", 1402),
 ];
 
 fn main() {

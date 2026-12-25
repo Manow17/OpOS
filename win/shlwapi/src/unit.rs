@@ -7,6 +7,7 @@
 
 use alloc::vec::Vec;
 use opos_rtl::nls;
+pub(crate) use opos_shelltext::both;
 use opos_shelltext::{from_ansi, narrow, put, put_ansi, to_ansi, wide};
 
 /// The most units of a path with its NUL.
@@ -74,28 +75,3 @@ pub unsafe fn put_within<C: Unit>(to: *mut C, size: usize, s: &[u16]) -> bool {
     }
     s.len() < size
 }
-
-/// Defines pairs of exports, `NameA NameW = body(arguments) -> result;`,
-/// where `C` in the types stands for the unit: u8 in the first, u16 in the
-/// second.
-macro_rules! both {
-    ($($a:ident $w:ident = $body:ident($($n:ident: $t:ty),*) $(-> $r:ty)?;)*) => {$(
-        const _: () = {
-            type C = u8;
-            #[unsafe(no_mangle)]
-            pub unsafe extern "system" fn $a($($n: $t),*) $(-> $r)? {
-                // SAFETY: the caller's arguments, passed on.
-                unsafe { $body::<C>($($n),*) }
-            }
-        };
-        const _: () = {
-            type C = u16;
-            #[unsafe(no_mangle)]
-            pub unsafe extern "system" fn $w($($n: $t),*) $(-> $r)? {
-                // SAFETY: the caller's arguments, passed on.
-                unsafe { $body::<C>($($n),*) }
-            }
-        };
-    )*};
-}
-pub(crate) use both;

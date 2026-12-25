@@ -7,10 +7,10 @@
 use crate::image::Image;
 use crate::session::{ANY_CASE, Module, UNDECORATE, options, with};
 use crate::sys::{ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_MOD_NOT_FOUND, status};
-use crate::text::{Unit, ended, fill, fits};
+use crate::text::fits;
 use crate::undecorate;
 use alloc::vec::Vec;
-use opos_shelltext::from_ansi;
+use opos_shelltext::{Unit, ended, fill, from_ansi};
 
 /// SYMBOL_INFO and SYMBOL_INFOW, whose name goes on behind it.
 #[repr(C)]
