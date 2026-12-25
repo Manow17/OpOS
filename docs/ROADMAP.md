@@ -2571,7 +2571,9 @@ window on it or draws with its graphics card.
    reference, barycentrics, and stop at `Call::stop`. `InputOf`, `PointOf`
    and `Emit` in the interpreter and the compiler, over a harness of their own.
    Each operation that works leaves the refusals that hold it back today:
-   `plain`, `interpret`, `optimize` and `opos-soft`'s `program`.
+   `plain`, `interpret`, `optimize` and `opos-soft`'s `program`. Two small
+   additions to the form, both for DXIL: `LodOf` with slopes given, in every
+   stage, and slot 43 for the second kind of barycentrics.
    *Side by side:* the interpreter and random shaders; the passes; the
    compiler; pixel shaders.
    *Exit:* random shaders with the new words give the same bits in the
@@ -2794,7 +2796,9 @@ early: 25, then 20, then 24; nothing depends on them.
 * **Nobody fixes another's file**, as in Phase 8: who finds a fault writes two
   lines to its owner or the coordinator and goes on.
 * **`gpu/types` and `run.rs`** are 7's until it ends, then the coordinator's:
-  the lines wanted, before the change.
+  the lines wanted, before the change. Who may change a shared definition
+  changes exactly its lines in ARCHITECTURE.md in the same commit, since a test
+  compares the two.
 * **Early parts** are merged by the coordinator as they are; their author
   goes on in the same branch with main merged in.
 * **Documents:** no piece edits STATUS.md, ROADMAP.md or ARCHITECTURE.md; the
