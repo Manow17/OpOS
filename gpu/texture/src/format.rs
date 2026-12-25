@@ -1,5 +1,5 @@
-//! What a texel's bytes mean: sizes, [`load`] and [`store`]. The rounding is
-//! WARP's, bit for bit.
+//! What a texel's bytes mean: sizes, [`load`], [`store`] and [`store_bits`].
+//! The rounding is WARP's, bit for bit.
 
 use crate::float::{half, shared, small, snorm, to_half, to_shared, to_small, to_snorm, to_unorm, unorm};
 use crate::srgb;
@@ -340,6 +340,47 @@ pub fn store(format: Format, value: [u32; 4], texel: &mut [u8]) {
         Unknown | Bc1Unorm | Bc1Srgb | Bc2Unorm | Bc2Srgb | Bc3Unorm | Bc3Srgb | Bc4Unorm | Bc4Snorm | Bc5Unorm
         | Bc5Snorm | Bc6hUf16 | Bc6hSf16 | Bc7Unorm | Bc7Srgb => {}
     }
+}
+
+/// Writes the lowest bits of each channel's number as they are, whatever they
+/// mean in the format. Only for formats that shaders can write; the others are
+/// left alone.
+///
+/// # Panics
+/// If `texel` is shorter than [`bytes`].
+pub fn store_bits(format: Format, value: [u32; 4], texel: &mut [u8]) {
+    // Bits of the channels red, green, blue and alpha, and which of them comes
+    // first in memory.
+    const RGBA: [usize; 4] = [0, 1, 2, 3];
+    const BGRA: [usize; 4] = [2, 1, 0, 3];
+    let (widths, order) = match format {
+        Rgba32Float | Rgba32Uint | Rgba32Sint => ([32; 4], RGBA),
+        Rgba16Float | Rgba16Unorm | Rgba16Uint | Rgba16Snorm | Rgba16Sint => ([16; 4], RGBA),
+        Rg32Float | Rg32Uint | Rg32Sint => ([32, 32, 0, 0], RGBA),
+        Rgb10a2Unorm | Rgb10a2Uint => ([10, 10, 10, 2], RGBA),
+        R11g11b10Float => ([11, 11, 10, 0], RGBA),
+        Rgba8Unorm | Rgba8Uint | Rgba8Snorm | Rgba8Sint => ([8; 4], RGBA),
+        Rg16Float | Rg16Unorm | Rg16Uint | Rg16Snorm | Rg16Sint => ([16, 16, 0, 0], RGBA),
+        R32Float | R32Uint | R32Sint => ([32, 0, 0, 0], RGBA),
+        Rg8Unorm | Rg8Uint | Rg8Snorm | Rg8Sint => ([8, 8, 0, 0], RGBA),
+        R16Float | R16Unorm | R16Uint | R16Snorm | R16Sint => ([16, 0, 0, 0], RGBA),
+        R8Unorm | R8Uint | R8Snorm | R8Sint => ([8, 0, 0, 0], RGBA),
+        A8Unorm => ([0, 0, 0, 8], RGBA),
+        B5g6r5Unorm => ([5, 6, 5, 0], BGRA),
+        B5g5r5a1Unorm => ([5, 5, 5, 1], BGRA),
+        Bgra8Unorm | Bgrx8Unorm => ([8; 4], BGRA),
+        Bgra4Unorm => ([4; 4], BGRA),
+        _ => return,
+    };
+    let (mut all, mut at) = (0_u128, 0);
+    for channel in order {
+        let width: u32 = widths[channel];
+        let v = if format == Bgrx8Unorm && channel == 3 { 0 } else { value[channel] };
+        all |= u128::from(v & ((1_u64 << width) - 1) as u32) << at;
+        at += width;
+    }
+    let count = bytes(format) as usize;
+    texel[..count].copy_from_slice(&all.to_le_bytes()[..count]);
 }
 
 /// Depth lies between 0 and 1 and has no denormals. NaN is 0.

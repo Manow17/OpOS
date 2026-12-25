@@ -8580,6 +8580,7 @@ pub fn facts(shader: &Shader) -> Facts;
 pub fn layout(desc: &TextureDesc) -> Result<Layout, Error>; // linear: mips one after another, rows of 64 bytes
 pub fn load(format: Format, texel: &[u8]) -> [u32; 4]; // f32 bits, or integers
 pub fn store(format: Format, value: [u32; 4], texel: &mut [u8]);
+pub fn store_bits(format: Format, value: [u32; 4], texel: &mut [u8]); // the low bits of each channel, unconverted: ClearValue::Bits
 pub fn block(format: Format, block: &[u8]) -> [[u32; 4]; 16]; // BC1 to BC7
 pub fn pack_sampler(desc: &SamplerDesc, border: u32) -> [u8; SAMPLER_BYTES]; // border: index into borders()
 pub fn borders() -> &'static Borders;
