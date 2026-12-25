@@ -85,6 +85,12 @@ pub fn wide_to_sb(cp: u32, c: u16) -> Option<u8> {
     }
 }
 
+/// The byte for `c` in single-byte code page `cp`, or the one for the nearest
+/// character that it has.
+pub fn nearest_sb(cp: u32, c: u16) -> Option<u8> {
+    wide_to_sb(cp, c).or_else(|| bestfit::byte(cp, c))
+}
+
 /// Why a conversion failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NlsError {
@@ -180,7 +186,8 @@ pub fn decode(cp: u32, bytes: &[u8], flags: u32, mut out: impl FnMut(u16)) -> Re
 
 /// Encodes `wide` in code page `cp`, calling `out` for each byte; returns
 /// (bytes, whether the default character had to be used). `default` is the
-/// replacement for unmappable characters (default '?').
+/// replacement for characters without a byte (default '?'); unless `flags` has
+/// NO_BEST_FIT, one that is near enough does.
 pub fn encode(cp: u32, wide: &[u16], flags: u32, default: Option<u8>, mut out: impl FnMut(u8)) -> Result<(usize, bool), NlsError> {
     let mut n = 0usize;
     let mut used_default = false;
@@ -192,8 +199,9 @@ pub fn encode(cp: u32, wide: &[u16], flags: u32, default: Option<u8>, mut out: i
         if !supported(cp) {
             return Err(NlsError::InvalidParameter);
         }
+        let byte = if flags & NO_BEST_FIT != 0 { wide_to_sb } else { nearest_sb };
         for &c in wide {
-            match wide_to_sb(cp, c) {
+            match byte(cp, c) {
                 Some(b) => put(b),
                 None => {
                     used_default = true;
@@ -384,7 +392,11 @@ pub fn lower(c: u16) -> u16 {
     if upper(small) == c { small } else { c }
 }
 
+mod bestfit;
 pub mod collate;
+pub mod fold;
+pub mod idn;
+pub mod numbers;
 
 #[cfg(test)]
 mod tests;

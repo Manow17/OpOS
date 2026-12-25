@@ -45,6 +45,8 @@ const TABLE: &[(&str, &str)] = &[
     ("api-ms-win-security-", "advapi32.dll"),
     ("api-ms-win-eventing-", "advapi32.dll"),
     ("api-ms-win-core-rtlsupport-", "ntdll.dll"),
+    // (Its second level is kernel32's.)
+    ("api-ms-win-core-apiquery-l1-", "ntdll.dll"),
     // Windows implements these in kernelbase.dll; here version.dll does.
     ("api-ms-win-core-version-", "version.dll"),
     // Windows implements these in combase.dll; here ole32.dll does.
@@ -55,8 +57,27 @@ const TABLE: &[(&str, &str)] = &[
     ("api-ms-win-shcore-", "shcore.dll"),
     // misc, mme, time, playsound, joystick.
     ("api-ms-win-mm-", "winmm.dll"),
+    ("api-ms-win-power-", "powrprof.dll"),
+    // Windows implements these in sechost.dll; here advapi32.dll does.
+    ("api-ms-win-service-", "advapi32.dll"),
+    // Windows implements these in kernel.appcore.dll; here kernel32.dll does.
+    ("api-ms-win-appmodel-runtime-l1-", "kernel32.dll"),
+    ("api-ms-win-devices-config-", "cfgmgr32.dll"),
+    ("api-ms-win-ntuser-rectangle-", "user32.dll"),
+    ("api-ms-win-ntuser-sysparams-", "user32.dll"),
+    ("api-ms-win-rtcore-ntuser-", "user32.dll"),
+    ("ext-ms-win-rtcore-ntuser-", "user32.dll"),
+    ("ext-ms-win-ntuser-windowclass-", "user32.dll"),
+    ("ext-ms-win-uiacore-", "uiautomationcore.dll"),
+    ("api-ms-win-shell-namespace-", "shell32.dll"),
+    ("api-ms-win-shell-shellfolders-", "shell32.dll"),
     ("api-ms-win-downlevel-kernel32-", "kernel32.dll"),
     ("api-ms-win-downlevel-advapi32-", "advapi32.dll"),
+    // Windows implements these in combase, kernelbase, shcore and
+    // windows.storage.
+    ("api-ms-win-downlevel-ole32-", "ole32.dll"),
+    ("api-ms-win-downlevel-shlwapi-", "shlwapi.dll"),
+    ("api-ms-win-downlevel-shell32-", "shell32.dll"),
 ];
 
 #[cfg(test)]
@@ -70,6 +91,8 @@ mod tests {
         assert_eq!(resolve("api-ms-win-core-synch-l1-2-0.dll"), Some("kernel32.dll"));
         assert_eq!(resolve("api-ms-win-core-registry-l1-1-0.dll"), Some("advapi32.dll"));
         assert_eq!(resolve("api-ms-win-core-rtlsupport-l1-1-0.dll"), Some("ntdll.dll"));
+        assert_eq!(resolve("api-ms-win-core-apiquery-l1-1-0.dll"), Some("ntdll.dll"));
+        assert_eq!(resolve("api-ms-win-core-apiquery-l2-1-0.dll"), Some("kernel32.dll"));
         assert_eq!(resolve("api-ms-win-core-version-l1-1-0.dll"), Some("version.dll"));
         assert_eq!(resolve("api-ms-win-core-version-private-l1-1-1.dll"), Some("version.dll"));
         assert_eq!(resolve("api-ms-win-core-com-l1-1-0.dll"), Some("ole32.dll"));
@@ -80,6 +103,12 @@ mod tests {
         }
         assert_eq!(resolve("api-ms-win-core-winrt-string-l1-1-0.dll"), Some("ole32.dll"));
         assert_eq!(resolve("api-ms-win-shcore-scaling-l1-1-1.dll"), Some("shcore.dll"));
+        assert_eq!(resolve("api-ms-win-power-base-l1-1-0.dll"), Some("powrprof.dll"));
+        assert_eq!(resolve("api-ms-win-power-setting-l1-1-0.dll"), Some("powrprof.dll"));
+        assert_eq!(resolve("api-ms-win-service-management-l2-1-0.dll"), Some("advapi32.dll"));
+        assert_eq!(resolve("api-ms-win-appmodel-runtime-l1-1-0.dll"), Some("kernel32.dll"));
+        assert_eq!(resolve("api-ms-win-appmodel-runtime-internal-l1-1-0.dll"), None);
+        assert_eq!(resolve("api-ms-win-ntuser-sysparams-l1-1-0.dll"), Some("user32.dll"));
         assert_eq!(resolve("ext-ms-win-ntuser-window-l1-1-0.dll"), None);
         assert_eq!(resolve("kernel32.dll"), None);
         assert_eq!(resolve("api-ms-win-unknown-l1-1-0.dll"), None);

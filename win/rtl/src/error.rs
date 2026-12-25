@@ -24,6 +24,8 @@ fn from_table(s: u32) -> u32 {
         0 => 0,
         0x0000_0102 => 1460,                 // STATUS_TIMEOUT -> ERROR_TIMEOUT
         0x0000_0103 => 997,                  // STATUS_PENDING -> ERROR_IO_PENDING
+        0x0000_010B => 745,                  // STATUS_NOTIFY_CLEANUP
+        0x0000_010C => 1022,                 // STATUS_NOTIFY_ENUM_DIR
         0x8000_0005 => 234,                  // STATUS_BUFFER_OVERFLOW -> ERROR_MORE_DATA
         0x8000_0006 => 18,                   // STATUS_NO_MORE_FILES
         0x8000_000D => 299,                  // STATUS_PARTIAL_COPY
@@ -45,6 +47,7 @@ fn from_table(s: u32) -> u32 {
         0xC000_008B => 1814,                 // STATUS_RESOURCE_NAME_NOT_FOUND
         0xC000_0204 => 1815,                 // STATUS_RESOURCE_LANG_NOT_FOUND
         0xC000_0018 => 487,                  // STATUS_CONFLICTING_ADDRESSES -> ERROR_INVALID_ADDRESS
+        0xC000_002A => 158,                  // STATUS_NOT_LOCKED
         0xC000_002D | 0xC000_009F => 487,    // STATUS_NOT_COMMITTED, FREE_VM_NOT_AT_BASE -> ERROR_INVALID_ADDRESS
         0xC000_001A => 87,                   // STATUS_UNABLE_TO_FREE_VM
         0xC000_0022 => 5,                    // STATUS_ACCESS_DENIED
@@ -174,7 +177,7 @@ mod tests {
         // SAFETY: ULONG RtlNtStatusToDosError(NTSTATUS).
         let f: unsafe extern "system" fn(i32) -> u32 = unsafe { crate::host::func("ntdll.dll", "RtlNtStatusToDosError") };
         let statuses: &[u32] = &[
-            0, 0x102, 0x103, 0x8000_0005, 0x8000_0006, 0x8000_001A, 0xC000_0001, 0xC000_0002, 0xC000_0003, 0xC000_0004,
+            0, 0x102, 0x103, 0x10B, 0x10C, 0xC000_002A, 0x8000_0005, 0x8000_0006, 0x8000_001A, 0xC000_0001, 0xC000_0002, 0xC000_0003, 0xC000_0004,
             0xC000_0005, 0xC000_0008, 0xC000_000D, 0xC000_00EF, 0xC000_00F1, 0xC000_00F8, 0xC000_000F, 0xC000_0010,
             0xC000_0011, 0xC000_0017, 0xC000_009A, 0xC000_0018, 0xC000_0022, 0xC000_0023, 0xC000_0024, 0xC000_0033,
             0xC000_0034, 0xC000_0035, 0xC000_00D4, 0xC000_003A, 0xC000_003B, 0xC000_0043, 0xC000_0045, 0xC000_0056,

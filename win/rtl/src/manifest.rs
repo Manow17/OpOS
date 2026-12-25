@@ -1,5 +1,5 @@
-//! What a program's manifest (its RT_MANIFEST resource 1) says about the
-//! systems it knows.
+//! Manifests: what a program's (its RT_MANIFEST resource 1) says about the
+//! systems it knows, and whether one can make an activation context.
 //!
 //! Windows tells a program the version of the newest system that a
 //! `supportedOS` element of its manifest names. Measured on Windows 11: the
@@ -24,21 +24,65 @@ const SYSTEMS: [(&[u8], Known); 2] =
 
 /// The newest system `manifest` names.
 pub fn newest_known(manifest: &[u8]) -> Known {
+    Tags(&narrow(manifest)).map(system_of).max().unwrap_or(Known::Windows8)
+}
+
+/// Whether `manifest` describes an assembly that is here whole: Windows
+/// wants its root to be `assembly`, of version 1.0 and in the namespace of
+/// the first version, and to have the assemblies it depends on. Of those
+/// only the common controls are taken to be here, which are the ones without
+/// versions in OpOS.
+pub fn is_whole(manifest: &[u8]) -> bool {
     let text = narrow(manifest);
-    let mut rest = &text[..];
-    let mut newest = Known::Windows8;
-    while let Some(at) = rest.iter().position(|&c| c == b'<') {
-        rest = &rest[at + 1..];
-        if let Some(comment) = rest.strip_prefix(b"!--") {
-            let end = comment.windows(3).position(|w| w == b"-->").unwrap_or(comment.len());
-            rest = &comment[end..];
-            continue;
-        }
-        let (tag, tail) = rest.split_at(rest.iter().position(|&c| c == b'>').unwrap_or(rest.len()));
-        newest = newest.max(system_of(tag));
-        rest = tail;
+    let mut tags = Tags(&text).filter(|t| !t.starts_with(b"?") && !t.starts_with(b"!"));
+    let Some(root) = tags.next() else { return false };
+    let (name, attributes) = split(root);
+    let is = |key: &[u8], value: &[u8]| attribute(attributes, key) == Some(value);
+    if name != b"assembly" || !is(b"xmlns", b"urn:schemas-microsoft-com:asm.v1") || !is(b"manifestVersion", b"1.0") {
+        return false;
     }
-    newest
+    let (mut last, mut dependent) = (root, false);
+    for tag in tags {
+        let (name, attributes) = split(tag);
+        match local(name) {
+            b"dependentAssembly" => dependent = !name.starts_with(b"/"),
+            b"assemblyIdentity" if dependent && attribute(attributes, b"name") != Some(b"Microsoft.Windows.Common-Controls") => return false,
+            _ => {}
+        }
+        last = tag;
+    }
+    root.ends_with(b"/") || last.trim_ascii() == b"/assembly"
+}
+
+/// The tags of a text, without their angle brackets; comments are left out.
+struct Tags<'a>(&'a [u8]);
+
+impl<'a> Iterator for Tags<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            let rest = &self.0[self.0.iter().position(|&c| c == b'<')? + 1..];
+            if let Some(comment) = rest.strip_prefix(b"!--") {
+                let end = comment.windows(3).position(|w| w == b"-->").unwrap_or(comment.len());
+                self.0 = &comment[end..];
+                continue;
+            }
+            let (tag, tail) = rest.split_at(rest.iter().position(|&c| c == b'>').unwrap_or(rest.len()));
+            self.0 = tail;
+            return Some(tag);
+        }
+    }
+}
+
+/// A tag's name and its attributes.
+fn split(tag: &[u8]) -> (&[u8], &[u8]) {
+    tag.split_at(tag.iter().position(|c| c.is_ascii_whitespace()).unwrap_or(tag.len()))
+}
+
+/// A tag's name without its namespace's prefix and the slash of an end.
+fn local(name: &[u8]) -> &[u8] {
+    name.rsplit(|&c| c == b':' || c == b'/').next().unwrap_or(name)
 }
 
 /// The text one byte a character: UTF-8 as it is, UTF-16 (which begins with
@@ -52,7 +96,7 @@ fn narrow(text: &[u8]) -> Cow<'_, [u8]> {
 
 /// The system that `tag` (an element's, without the angle brackets) names.
 fn system_of(tag: &[u8]) -> Known {
-    let (name, attributes) = tag.split_at(tag.iter().position(|c| c.is_ascii_whitespace()).unwrap_or(tag.len()));
+    let (name, attributes) = split(tag);
     if name.rsplit(|&c| c == b':').next() != Some(&b"supportedOS"[..]) {
         return Known::Windows8;
     }
@@ -128,6 +172,20 @@ mod tests {
         let bytes: Vec<u8> = "\u{FEFF}".encode_utf16().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
         assert_eq!(newest_known(&bytes), Known::Windows10);
         assert_eq!(newest_known(&bytes[..bytes.len() - 1]), Known::Windows10);
+    }
+
+    /// As CreateActCtx took and refused them.
+    #[test]
+    fn whole() {
+        const ROOT: &str = "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>";
+        let on = |name: &str| format!("<?xml version='1.0'?>{ROOT}<dependency><dependentAssembly><assemblyIdentity type='win32' name='{name}' version='6.0.0.0'/></dependentAssembly></dependency></assembly>");
+        assert!(is_whole(on("Microsoft.Windows.Common-Controls").as_bytes()));
+        assert!(!is_whole(on("No.Such").as_bytes()));
+        assert!(is_whole(format!("{ROOT}<assemblyIdentity type='win32' name='q' version='1.2.3.4'/></assembly>").as_bytes()));
+        assert!(!is_whole(ROOT.as_bytes()));
+        for bad in ["", "junk", "<a/>", "<assembly/>", "<assembly xmlns='urn:schemas-microsoft-com:asm.v1'/>"] {
+            assert!(!is_whole(bad.as_bytes()), "{bad}");
+        }
     }
 
     /// Nothing that is cut short does harm.

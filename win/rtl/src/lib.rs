@@ -14,7 +14,9 @@
 //! | [`math`] | the C math library (`sin`, `pow`, ...) |
 //! | [`heap`] | the heap allocator behind `RtlAllocateHeap` |
 //! | [`locale`] | the C runtimes' locales: data and `setlocale` names |
+//! | [`ip`] | IP addresses and their text (`RtlIpv6AddressToString` and friends) |
 //! | [`nls`] | code pages, case mapping, character types, linguistic sort keys |
+//! | [`environ`] | variables in a text (`ExpandEnvironmentStrings`) |
 //! | [`error`] | NTSTATUS to Win32 error, error message texts |
 //! | [`time`] | FILETIME and calendar conversion |
 //! | [`path`] | DOS path rules (`RtlGetFullPathName_U` and friends) |
@@ -36,16 +38,19 @@ pub mod apiset;
 pub mod cmdline;
 pub mod condition;
 pub mod cxxeh;
+pub mod environ;
 pub mod error;
 pub mod fmt;
 pub mod handle;
 pub mod heap;
+pub mod ip;
 pub mod locale;
 pub mod manifest;
 pub mod math;
 pub mod nls;
 pub mod num;
 pub mod path;
+pub mod pathcch;
 pub mod pe;
 pub mod scan;
 pub mod secret;

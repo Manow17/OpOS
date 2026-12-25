@@ -6,7 +6,10 @@
 //! starts at the last dot after it, even when that dot is the first
 //! character (`.x` has no name, `..` is the name `.` and the extension
 //! `.`), and only the second character can end a drive.
+//!
+//! What a path means to the system is in [`dos`].
 
+pub mod dos;
 #[cfg(test)]
 mod tests;
 

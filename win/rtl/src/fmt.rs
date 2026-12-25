@@ -22,7 +22,11 @@
 //! Arguments come from an [`ArgList`]: on x64 Windows every variadic
 //! argument takes one 8-byte slot, so a `va_list` is a pointer to slots
 //! ([`VaList`]). Characters that change width (narrow strings in wide output
-//! and the reverse) go through a [`Convert`] for the current locale.
+//! and the reverse) go through a [`Convert`] for the current locale. A wide
+//! string with a character that has no multibyte encoding is written up to
+//! that character, padded on the left as if all of it could be shown, and
+//! ends the call; a single character (`%lc`) without one leaves its whole
+//! field out and the call goes on.
 
 use crate::num::Decimal;
 
@@ -106,6 +110,10 @@ pub trait Convert {
     /// The first character of `bytes` as UTF-16, and how many bytes it took;
     /// None if they do not start a valid character.
     fn narrow_to_wide(&self, bytes: &[u8]) -> Option<(usize, u16)>;
+    /// What a wide argument's character becomes in wide output.
+    fn wide_shown(&self, c: u16) -> u16 {
+        c
+    }
 }
 
 /// The "C" locale: bytes are the code points 0-255.
@@ -132,7 +140,8 @@ pub struct Options {
     /// In the wide functions, `%s`/`%c` take narrow arguments (ISO C);
     /// otherwise they take wide ones (Microsoft's legacy meaning).
     pub iso_wide: bool,
-    /// `%n` is allowed (msvcrt; UCRT only after `_set_printf_count_output`).
+    /// `%n` is allowed (UCRT, after `_set_printf_count_output`; never in
+    /// msvcrt).
     pub allow_count: bool,
     /// The locale's decimal point.
     pub decimal_point: u8,
@@ -145,7 +154,7 @@ impl Options {
     pub const UCRT: Options =
         Options { msvcrt: false, three_digit_exponent: false, iso_wide: false, allow_count: false, decimal_point: b'.', standard_rounding: false };
     pub const MSVCRT: Options =
-        Options { msvcrt: true, three_digit_exponent: true, iso_wide: false, allow_count: true, decimal_point: b'.', standard_rounding: false };
+        Options { msvcrt: true, three_digit_exponent: true, iso_wide: false, allow_count: false, decimal_point: b'.', standard_rounding: false };
 
     /// UCRT options from the `__stdio_common_v*printf` option bits.
     pub fn ucrt(bits: u64) -> Options {
@@ -823,11 +832,14 @@ fn character<C: Unit>(out: &mut Out<'_, C>, s: &Spec, k: u8, len: Len, raw: u64,
     let mut units = [C::from_u8(0); 8];
     let n;
     if C::WIDE {
-        units[0] = if wide { C::from_u16(raw as u16) } else { C::from_u16(conv.narrow_to_wide(&[raw as u8]).ok_or(Error::Encoding)?.1) };
+        units[0] = if wide { C::from_u16(conv.wide_shown(raw as u16)) } else { C::from_u16(conv.narrow_to_wide(&[raw as u8]).ok_or(Error::Encoding)?.1) };
         n = 1;
     } else if wide {
         let mut b = [0u8; 8];
-        n = conv.wide_to_narrow(raw as u16, &mut b).ok_or(Error::Encoding)?;
+        let Some(used) = conv.wide_to_narrow(raw as u16, &mut b) else {
+            return Ok(());
+        };
+        n = used;
         for (u, &x) in units.iter_mut().zip(&b[..n]) {
             *u = C::from_u8(x);
         }
@@ -852,7 +864,8 @@ enum Text<'a> {
 }
 
 /// Emits `t` into the output (or only counts, when `out` is None), limited
-/// to `prec` output units; returns the count.
+/// to `prec` output units; returns the count. A wide character that cannot
+/// be converted counts as one unit and ends the output.
 fn emit_text<C: Unit>(mut out: Option<&mut Out<'_, C>>, t: Text<'_>, prec: Option<usize>, conv: &dyn Convert) -> Result<usize, Error> {
     let limit = prec.unwrap_or(usize::MAX);
     let mut n = 0usize;
@@ -878,7 +891,7 @@ fn emit_text<C: Unit>(mut out: Option<&mut Out<'_, C>>, t: Text<'_>, prec: Optio
             n = w.len().min(limit);
             if let Some(o) = out {
                 for &x in &w[..n] {
-                    o.put(C::from_u16(x));
+                    o.put(C::from_u16(conv.wide_shown(x)));
                 }
             }
         }
@@ -890,7 +903,11 @@ fn emit_text<C: Unit>(mut out: Option<&mut Out<'_, C>>, t: Text<'_>, prec: Optio
                     break;
                 }
                 let mut b = [0u8; 8];
-                let used = conv.wide_to_narrow(c, &mut b).ok_or(Error::Encoding)?;
+                let used = match conv.wide_to_narrow(c, &mut b) {
+                    Some(used) => used,
+                    None if out.is_none() => 1,
+                    None => return Err(Error::Encoding),
+                };
                 if n + used > limit {
                     break;
                 }
@@ -906,6 +923,12 @@ fn emit_text<C: Unit>(mut out: Option<&mut Out<'_, C>>, t: Text<'_>, prec: Optio
 
 fn field<C: Unit>(out: &mut Out<'_, C>, s: &Spec, t: Text<'_>, conv: &dyn Convert) -> Result<(), Error> {
     let n = emit_text::<C>(None, t, s.prec, conv)?;
+    if s.left {
+        // Nothing follows a character that cannot be converted.
+        emit_text(Some(&mut *out), t, s.prec, conv)?;
+        out.repeat(b' ', s.width.saturating_sub(n));
+        return Ok(());
+    }
     let mut result = Ok(0);
     pad(out, s, b"", true, n, |o| result = emit_text(Some(o), t, s.prec, conv));
     result.map(drop)

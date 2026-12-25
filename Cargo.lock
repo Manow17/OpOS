@@ -56,6 +56,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-avicap32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
 name = "opos-avrt"
 version = "0.1.0"
 dependencies = [
@@ -72,6 +81,15 @@ dependencies = [
  "opos-dllmem",
  "opos-dllrt",
  "opos-rtl",
+]
+
+[[package]]
+name = "opos-bcryptprimitives"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-winabi",
 ]
 
 [[package]]
@@ -103,8 +121,7 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
 ]
 
 [[package]]
@@ -112,6 +129,15 @@ name = "opos-com"
 version = "0.1.0"
 dependencies = [
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-comctl32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
 ]
 
 [[package]]
@@ -436,6 +462,14 @@ name = "opos-edid"
 version = "0.1.0"
 
 [[package]]
+name = "opos-faultrep"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-files"
 version = "0.1.0"
 dependencies = [
@@ -482,6 +516,14 @@ dependencies = [
  "opos-xbox",
  "opos-xe-isa",
  "opos-xe-model",
+]
+
+[[package]]
+name = "opos-gameconfighelper"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
 ]
 
 [[package]]
@@ -708,6 +750,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-mpr"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
+name = "opos-msimg32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-msvcrt"
 version = "0.1.0"
 dependencies = [
@@ -724,10 +782,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-ncrypt"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
 name = "opos-net"
 version = "0.1.0"
 dependencies = [
  "opos-crypto",
+]
+
+[[package]]
+name = "opos-netapi32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
 ]
 
 [[package]]
@@ -825,6 +901,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-pdh"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
 name = "opos-pkg"
 version = "0.1.0"
 dependencies = [
@@ -843,8 +928,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-powrprof"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
 name = "opos-probe"
 version = "0.1.0"
+
+[[package]]
+name = "opos-propsys"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-rtl",
+ "opos-shelltext",
+]
 
 [[package]]
 name = "opos-psapi"
@@ -902,6 +1007,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-secur32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-settings"
 version = "0.1.0"
 dependencies = [
@@ -921,8 +1034,7 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
 ]
 
 [[package]]
@@ -1049,6 +1161,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-sspicli"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
 name = "opos-storage"
 version = "0.1.0"
 
@@ -1085,6 +1206,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-tbs"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
 name = "opos-terminal"
 version = "0.1.0"
 dependencies = [
@@ -1115,6 +1245,15 @@ name = "opos-ucrtbase"
 version = "0.1.0"
 dependencies = [
  "opos-crt",
+]
+
+[[package]]
+name = "opos-uiautomationcore"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
 ]
 
 [[package]]
@@ -1199,6 +1338,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-webclient"
+version = "0.1.0"
+dependencies = [
+ "opos-http",
+]
+
+[[package]]
 name = "opos-win32u"
 version = "0.1.0"
 dependencies = [
@@ -1225,8 +1371,8 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
+ "opos-webclient",
 ]
 
 [[package]]
@@ -1235,8 +1381,8 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
- "opos-rtl",
- "opos-winabi",
+ "opos-shelltext",
+ "opos-webclient",
 ]
 
 [[package]]
@@ -1270,6 +1416,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-wintrust"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
+]
+
+[[package]]
 name = "opos-ws2_32"
 version = "0.1.0"
 dependencies = [
@@ -1285,6 +1441,15 @@ version = "0.1.0"
 dependencies = [
  "opos-dllmem",
  "opos-dllrt",
+]
+
+[[package]]
+name = "opos-wtsapi32"
+version = "0.1.0"
+dependencies = [
+ "opos-dllmem",
+ "opos-dllrt",
+ "opos-shelltext",
 ]
 
 [[package]]

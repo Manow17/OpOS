@@ -26,6 +26,10 @@
 //! The heap is not thread-safe by itself: ntdll wraps it in a lock unless
 //! the heap was created with HEAP_NO_SERIALIZE.
 
+mod walk;
+
+pub use walk::{Piece, PieceKind};
+
 use core::ptr;
 
 /// Address space for a heap.

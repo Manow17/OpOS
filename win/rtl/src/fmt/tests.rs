@@ -250,10 +250,13 @@ fn count_conversion() {
     let mut n: i32 = -1;
     let mut short: i16 = -1;
     let args = [0x41, &raw mut n as u64, &raw mut short as u64];
-    let (r, t) = ours(b"ab%c%n%hn!", &args, &Options::MSVCRT);
+    let counted = Options { allow_count: true, ..Options::UCRT };
+    let (r, t) = ours(b"ab%c%n%hn!", &args, &counted);
     assert_eq!((r, t.as_slice(), n, short), (4, b"abA!".as_slice(), 3, 3));
     let (r, _) = ours(b"ab%n", &args[1..], &Options::UCRT);
     assert_eq!(r, -1, "UCRT refuses %n by default");
+    let (r, _) = ours(b"ab%n", &args[1..], &Options::MSVCRT);
+    assert_eq!(r, -1, "msvcrt refuses %n");
 }
 
 #[test]
@@ -262,5 +265,8 @@ fn unencodable_characters_fail_like_the_runtimes() {
     let a = [w.as_ptr() as u64];
     assert_eq!(ours(b"%ls", &a, &Options::UCRT).0, theirs_narrow("%ls", &a, Some(0)).0);
     assert_eq!(ours(b"%ls", &a, &Options::MSVCRT).0, theirs_narrow("%ls", &a, None).0);
+    let c = [0x263A, 7];
+    assert_eq!(ours(b"%5lc|%d", &c, &Options::UCRT), theirs_narrow("%5lc|%d", &c, Some(0)));
+    assert_eq!(ours(b"%5lc|%d", &c, &Options::MSVCRT), theirs_narrow("%5lc|%d", &c, None));
 }
 
