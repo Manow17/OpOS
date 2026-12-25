@@ -62,8 +62,10 @@ pub trait Program: Send + Sync {
     unsafe fn run(&self, call: &mut Call);
 }
 
-/// The interpreter, for a shader that [`check`](crate::check) finds valid.
+/// The interpreter, for a shader that [`check`](crate::check) finds valid and
+/// [`plain`](crate::plain) takes; it panics for another rather than calculate wrongly.
 pub fn interpret(shader: &Arc<Shader>) -> Arc<dyn Program> {
+    assert_eq!(crate::plain(shader), Ok(()), "the interpreter lacks an operation of this shader");
     Arc::new(crate::interpret::Interpreter { shader: shader.clone() })
 }
 

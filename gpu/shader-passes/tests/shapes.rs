@@ -324,3 +324,14 @@ fn nothing_of_what_is_wrong() {
     optimize(&mut s);
     assert_eq!(s, before);
 }
+
+#[test]
+fn nothing_of_what_they_do_not_know() {
+    let mut b = opos_shader::Builder::new(opos_shader::Stage::Compute);
+    let all = b.one(opos_shader::Op::Const(opos_shader::Type::Bool, 1));
+    b.one(opos_shader::Op::Ballot(all));
+    let mut s = b.finish().unwrap();
+    let before = s.clone();
+    optimize(&mut s);
+    assert_eq!(s, before, "nobody reads the ballot, but the passes may not judge it");
+}

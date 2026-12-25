@@ -523,7 +523,9 @@ pub fn plain(shader: &Shader) -> Result<(), Error> {
             || matches!(op, Op::Atomic { value, .. } | Op::AtomicTexel { value, .. } if shader.values[value.0 as usize] == Type::I64)
     };
     let many = shader.inputs.len().max(shader.outputs.len()) > 32 || shader.stage == Stage::Pixel && shader.outputs.len() > 10;
-    if shader.shape != Shape::None || many || shader.blocks.iter().flatten().any(|i| new(&i.op)) { Err(Error::Unsupported) } else { Ok(()) }
+    // No rasterizer makes them yet, in whichever slot they stand.
+    let corners = shader.inputs.iter().any(|io| io.system == Some(Sys::Barycentric));
+    if shader.shape != Shape::None || many || corners || shader.blocks.iter().flatten().any(|i| new(&i.op)) { Err(Error::Unsupported) } else { Ok(()) }
 }
 
 pub fn check(shader: &Shader) -> Result<(), Error> {

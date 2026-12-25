@@ -30,7 +30,7 @@ mod varies;
 mod vars;
 
 use alloc::vec::Vec;
-use opos_shader::{Shader, check};
+use opos_shader::{Shader, check, plain};
 
 /// Turns at most: each makes the shader smaller, and few need three.
 const ROUNDS: usize = 8;
@@ -62,12 +62,13 @@ pub fn once(shader: &Shader, passes: Passes) -> Shader {
     dead::sweep(forward::walk(shader, passes), passes.dead)
 }
 
-/// Makes a shader shorter. One that is not valid stays as it is.
+/// Makes a shader shorter. One that is not valid, or that is not
+/// [`plain`], stays as it is.
 ///
 /// It folds as shaders calculate, however the caller's thread rounds.
 pub fn optimize(shader: &mut Shader) {
     let _plain = rounding::Plain::new();
-    if check(shader).is_err() {
+    if check(shader).is_err() || plain(shader).is_err() {
         return;
     }
     let mut best = once(shader, Passes::ALL);

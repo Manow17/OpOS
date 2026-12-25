@@ -279,6 +279,9 @@ fn the_later_stages_are_valid_and_come_back_as_text() {
         assert_eq!(plain(&s), Err(Error::Unsupported));
     }
     assert_eq!(plain(&sample()), Ok(()));
+    let mut b = Builder::new(Stage::Pixel);
+    b.declare(3, 7, Interpolate::Linear, Some(Sys::Barycentric));
+    assert_eq!(plain(&b.finish().unwrap()), Err(Error::Unsupported), "also in a slot of the rasterizer's");
 }
 
 #[test]

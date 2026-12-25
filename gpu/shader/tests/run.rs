@@ -234,3 +234,11 @@ fn deep_nesting_fits_the_stack_of_a_bundle() {
     println!("{used} bytes for {depth} levels");
     assert!(used < 48 * 1024 + depth as u64 * 4096);
 }
+
+#[test]
+#[should_panic = "the interpreter lacks an operation of this shader"]
+fn what_it_cannot_run_it_does_not_run() {
+    let mut b = Builder::new(Stage::Compute);
+    b.one(Op::System(SysValue::LaneCount));
+    interpret(&Arc::new(b.finish().unwrap()));
+}
