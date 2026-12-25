@@ -33,6 +33,10 @@ pub const PRESENT: u32 = code(16); // in: Present
 pub const SHOWN: u32 = code(17); // the display's owner. in: AskChain, out: Shown
 pub const RELEASE: u32 = code(18); // the display's owner. in: Release
 pub const LOOK: u32 = code(19); // the display's owner. in: Look, out: NewHandle (a section, read-only)
+pub const PRIORITY: u32 = code(20); // in: Priority
+pub const SCAN: u32 = code(21); // the display's owner. in: Scan
+pub const PLACES: u32 = code(22); // the display's owner. out: Places, its Place's, their rectangles
+pub const GAME: u32 = code(23); // out: Game
 
 pub const KIND_XE: u32 = 1;
 pub const KIND_TEST: u32 = 2; // the kernel's made-up GPU (opos.fakes)
@@ -52,6 +56,9 @@ pub const BIND_WRITE: u32 = 1; // the GPU may write
 pub const BIND_UNCACHED: u32 = 2; // the GPU does not keep it in its caches
 
 pub const PRESENT_NO_FLIP: u32 = 1; // never straight to the screen
+
+pub const PRIORITY_CLASS: u32 = 0; // of the process: D3DKMT_SCHEDULINGPRIORITYCLASS, 0 to 4
+pub const PRIORITY_LEVEL: u32 = 1; // of the device: DXGI's, -7 to 7
 
 pub const DEVICE_WELL: u32 = 0;
 pub const DEVICE_HUNG: u32 = 1;
@@ -175,6 +182,35 @@ pub struct Shown {
 pub struct Release { pub chain: u32, pub reserved: u32, pub serial: u64 } // done with all up to it
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct Look { pub chain: u32, pub buffer: u32 }
+/// The screen shows this picture as it is, all of it, until it is given
+/// another. The owner has it from SHOWN and may release it at once: it is
+/// the program's again when the screen has let go of it too.
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Scan {
+    pub chain: u32,
+    pub buffer: u32,
+    pub serial: u64,
+    pub frame: u64, // it was made for, as presents say it
+    pub count: u32, // used in `damage`: what differs from what the screen shows; 0: everything
+    pub reserved: u32,
+    pub damage: [[i32; 4]; MAX_RECTS],
+}
+/// The windows inside others whose chains show. `count` times Place follow,
+/// then `rects` rectangles, each window's after the one's before it.
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Places { pub count: u32, pub rects: u32 }
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Place {
+    pub window: u64,
+    pub root: u64, // the top-level window it is in; from its corner on count:
+    pub chain: u32,
+    pub count: u32, // of its rectangles: what is seen of it, without overlap
+    pub client: [i32; 4],
+}
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Priority { pub what: u32, pub value: i32 } // PRIORITY_*
+#[repr(C)] #[derive(Clone, Copy)]
+pub struct Game { pub process: u64, pub since: u64 } // the program in Game Mode (0: none), a FILETIME
 
 // No hidden padding: each is as long as its fields.
 const _: () = {
@@ -202,4 +238,9 @@ const _: () = {
     assert!(size_of::<Shown>() == 304);
     assert!(size_of::<Release>() == 16);
     assert!(size_of::<Look>() == 8);
+    assert!(size_of::<Scan>() == 288);
+    assert!(size_of::<Places>() == 8);
+    assert!(size_of::<Place>() == 40);
+    assert!(size_of::<Priority>() == 8);
+    assert!(size_of::<Game>() == 16);
 };
