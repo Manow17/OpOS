@@ -1,0 +1,3 @@
+plain c7859d26b58cfc5e 3e4ae,3e839,3ec4c,3f4cd 3e0c4,3e3be,3ec4a,3f4cd 3e189,3de1b,3ec4f,3f4cd 3e36,3dff,3f2467,3f4cd 3e55e,3e83a,3ec4f,3f4cd 3ef367,3ecf,3f777b,3f4cd 3d98,3e3bc,3ec447,3f4cd 3d98,3e837,3ec447,3f4cd
+fog 8e08bd9283815037 3f11e8,3f0483,3f211a,3f4cd 3ebf3,3f4a0a,3f1b86,3f4cd 3f0399,3f118,3f03d,3f4cd 3e7f9,3ebb6,3ebcc,3f4cd 3f0f3a,3e903,3f055,3f4cd 3e943,3f6ec,3f1ad6,3f4cd 3ec9c,3f6f3,3ef977,3f4cd 3eb2a,3f0ce,3f064a,3f4cd
+sphere 66c7d8061c6d8468 3e6ca,3e2e8,3e3c1,3f4cd 3e2a4,3e63e,3e08c,3f4cd 3e493,3ea3f,3ddb7,3f4cd 3e97e,3e6ec,3e89d,3f4cd 3e4d5,3e5b3,3e2c6,3f4cd 3eaf2,3e86d9,3e5e6,3f4cd 3ef2b,3e618,3e91,3f4cd 3e48d,3e9aa,3dd9,3f4cd

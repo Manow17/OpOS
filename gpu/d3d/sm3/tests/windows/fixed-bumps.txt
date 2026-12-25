@@ -1,0 +1,15 @@
+flat ef15cd289162feba 3e2,3ea,,3f4 3f78,3f,,3f4 3f38,3d8,,3f4 3ef,3f7,,3f4 3e2,3ea,,3f4 3f78,3f,,3f4 3f38,3d8,,3f4 3ef,3f7,,3f4
+flat-light 8bcd63ed0291de6c 3df,3e7,,3f4 3ead99a,3e33333,,3f4 3f38,3d8,,3f4 ,=,=,3f4 3df,3e7,,3f4 3ead99a,3e33333,,3f4 3f38,3d8,,3f4 ,=,=,3f4
+flat-projected 763fa9640a23af22 3f68,3f,,3f4 3ef,3ee,,3f4 3f78,3f4,,3f4 3ef,3ec,,3f4 3f68,3f,,3f4 3ef,3ee,,3f4 3f78,3f4,,3f4 3ef,3ec,,3f4
+cube d614399c36220faf 3e9,3ea,3e8,3f4 3ed,3e,3f,3f4 3e2,3e4,,3f4 3dc,3e,,3f4 3e9,3ea,3e8,3f4 3ed,3e,3f,3f4 3e2,3e4,,3f4 3dc,3e,,3f4
+cube-light 82e1a604dc3a6005 3e58,3e7,3e4,3f4 3e1199a,3d3333,3e33333,3f4 3e2,3e4,,3f4 ,=,=,3f4 3e58,3e7,3e4,3f4 3e1199a,3d3333,3e33333,3f4 3e2,3e4,,3f4 ,=,=,3f4
+cube-projected 5d95945a29b648d7 3e6,3ec,3e8,3f4 3ed,3d8,3f,3f4 3e2,3e8,,3f4 3dc,3e,,3f4 3e6,3ec,3e8,3f4 3ed,3d8,3f,3f4 3e2,3e8,,3f4 3dc,3e,,3f4
+volume 0a5d523de42342e2 3dc,3e,3e8,3f4 3ef,3e8,=,3f4 3eb,,3e8,3f4 3e6,3ee,3e8,3f4 3dc,3e,3e8,3f4 3ef,3e8,=,3f4 3eb,,3e8,3f4 3e6,3ee,3e8,3f4
+volume-light ac3756be126b3bbc 3d9,3dc,3e4,3f4 3e28,3db3333,=,3f4 3eb,,3e8,3f4 ,=,=,3f4 3d9,3dc,3e4,3f4 3e28,3db3333,=,3f4 3eb,,3e8,3f4 ,=,=,3f4
+volume-projected c2fef3c126b96b48 3ef,3e8,3e,3f4 3e6,3e4,3ec,3f4 3ef,3ec,3e,3f4 3e6,3e4,3ec,3f4 3ef,3e8,3e,3f4 3e6,3e4,3ec,3f4 3ef,3ec,3e,3f4 3e6,3e4,3ec,3f4
+chain fdd321de9a34ff8e 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4
+chain-light 3b42d62398b3573c 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4
+long-chain 34446bb37aa91807 3e28,,=,3f4 ,=,=,3f4 3e28,,=,3f4 ,=,=,3f4 3e28,,=,3f4 ,=,=,3f4 3e28,,=,3f4 ,=,=,3f4
+longer-chain 73c4db07c33454e5 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4
+not-read e80e99235ceb0cfe 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4 3ef,3f1,,3f4 3f78,3d8,,3f4
+second 95792a519ecd35a8 3e28,,=,3f4 ,=,=,3f4 3e28,,=,3f4 ,=,=,3f4 3e28,,=,3f4 ,=,=,3f4 3e28,,=,3f4 ,=,=,3f4
