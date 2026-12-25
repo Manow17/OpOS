@@ -295,7 +295,7 @@ fn samples_are_warps() {
 /// A least mip for each lane, with every way to choose a mip that HLSL has.
 #[test]
 fn least_mips_are_warps() {
-    assert_eq!(compare("least.bin", 5000), 18);
+    assert_eq!(compare("least.bin", 5000), 20);
 }
 
 /// The number of cases in `file`, all of them right.
