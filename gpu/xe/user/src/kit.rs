@@ -303,6 +303,7 @@ fn filling(fill: Fill, format: Format, samples: u32) -> Result<GraphicsDesc, Err
     Ok(GraphicsDesc {
         vertex: Arc::new(covering()?),
         depth_format: if targets.is_empty() { format } else { Format::Unknown },
+        middle: None,
         pixel,
         elements: Vec::new(),
         topology: Topology::Triangles,

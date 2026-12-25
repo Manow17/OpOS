@@ -1,0 +1,16 @@
+[package]
+name = "opos-d3d10"
+description = "OpOS d3d10.dll: Direct3D 10 (forwards to opd3d.dll)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "d3d10"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[dependencies]
+opos-dllrt = { path = "../../../dllrt" }

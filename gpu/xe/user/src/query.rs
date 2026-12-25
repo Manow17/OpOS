@@ -45,6 +45,7 @@ impl List<'_> {
         let kept = self.engine.batch.states.write(&[0; 32], 64)?;
         match kind {
             QueryKind::Time => return Ok(()),
+            QueryKind::Output(_) => return Err(Error::Unsupported),
             QueryKind::Samples | QueryKind::AnySample => write(&mut self.engine.batch, Write::Samples, kept),
             QueryKind::Statistics => {
                 self.rest();

@@ -28,7 +28,7 @@ mod flat {
         unsafe { fill(out, 64) };
     }
     unsafe extern "C" fn barrier(_: *const Call) {}
-    pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier };
+    pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };
 }
 
 const VIEWS: usize = 128; // 64: the second table
@@ -76,7 +76,7 @@ impl Place {
     }
 
     fn call(&mut self) -> Call {
-        Call { live: 0xff, helpers: 0, killed: 0, reserved: 0, inputs: self.inputs.as_ptr(), outputs: self.outputs.as_mut_ptr(), system: self.system.as_ptr(), root: self.root.as_ptr(), views: self.views.as_ptr().cast(), samplers: core::ptr::null(), shared: self.shared.as_mut_ptr().cast(), scratch: self.scratch.as_mut_ptr().cast(), help: &flat::HELP }
+        Call { live: 0xff, helpers: 0, killed: 0, reserved: 0, inputs: self.inputs.as_ptr(), outputs: self.outputs.as_mut_ptr(), system: self.system.as_ptr(), root: self.root.as_ptr(), views: self.views.as_ptr().cast(), samplers: core::ptr::null(), shared: self.shared.as_mut_ptr().cast(), scratch: self.scratch.as_mut_ptr().cast(), ..Call::new(&flat::HELP) }
     }
 }
 

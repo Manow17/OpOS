@@ -457,6 +457,11 @@ impl Used {
                 "Predicate"
             }
             Command::Marker(_) => "Marker",
+            Command::Topology(_) => "Topology",
+            Command::Outputs(_) => "Outputs",
+            Command::DrawFilled { .. } => "DrawFilled",
+            Command::ClearStorage { .. } => "ClearStorage",
+            Command::ResolveArea { .. } => "ResolveArea",
         };
         self.when(true, "command", name);
     }

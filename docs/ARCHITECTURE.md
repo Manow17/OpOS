@@ -8077,7 +8077,7 @@ pub struct SamplerDesc {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Topology { Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan }
+pub enum Topology { Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan, LinesAdjacent, LineStripAdjacent, TrianglesAdjacent, TriangleStripAdjacent, Patches(u8) } // Patches: of 1 to 32 points
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Element { pub slot: u32, pub format: Format, pub offset: u32, pub instances: u32, pub input: u32 } // instances 0: a vertex's; input: the shader's slot
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -8102,6 +8102,7 @@ pub struct Target { pub format: Format, pub blend: Option<Blend>, pub logic: Opt
 #[derive(Clone)]
 pub struct GraphicsDesc {
     pub vertex: Arc<Shader>,
+    pub middle: Option<Middle>, // "Phase 9's interfaces"
     pub pixel: Option<Arc<Shader>>,
     pub elements: Vec<Element>,
     pub topology: Topology,
@@ -8129,7 +8130,7 @@ pub struct Area { pub x0: u32, pub y0: u32, pub z0: u32, pub x1: u32, pub y1: u3
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Use { Common, Target, DepthWrite, DepthRead, Sampled, Storage, CopyFrom, CopyTo, Vertex, Index, Constant, Indirect, Screen }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum QueryKind { Samples, AnySample, Time, Statistics }
+pub enum QueryKind { Samples, AnySample, Time, Statistics, Output(u8) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IndirectArg { Draw, DrawIndexed, Dispatch, Root { compute: bool, first: u8, count: u8 }, Vertices { slot: u8 }, Indices } // Direct3D 12's layouts, one after another; a draw or dispatch comes last
 
@@ -8163,6 +8164,12 @@ pub enum Command {
     QueryEnd { kind: QueryKind, to: Buffer }, // u64 results; Statistics: Direct3D 11's eleven
     Predicate { from: Option<Buffer>, equal_zero: bool }, // while the u64, read here, is (not) zero: skips draws, dispatches, indirects, copies, clears, fills and resolves
     Marker(String),
+    // From here on Phase 9's: "Phase 9's interfaces".
+    Topology(Topology),
+    Outputs([Option<Output>; 4]),
+    DrawFilled { filled: Buffer, stride: u32 },
+    ClearStorage { view: ViewDesc, value: ClearValue, areas: Vec<[i32; 4]> },
+    ResolveArea { from: Part, area: Area, to: Part, at: [u32; 2], format: Format, how: ResolveHow },
 }
 
 /// What a back end made of a pipeline description.
@@ -8198,8 +8205,11 @@ pub trait Backend: Send + Sync {
     fn unbind(&self, memory: &Memory);
     fn view(&self, desc: &ViewDesc, out: &mut [u8; VIEW_BYTES]) -> Result<(), Error>;
     fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error>;
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error>;
-    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error>;
+    /// The slow part. Any thread. `Code` and `Codes`: "Phase 9's interfaces".
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error>;
+    /// Microseconds, where the codes need nothing of the state.
+    fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error>;
+    fn compute(&self, desc: &ComputeDesc, code: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error>;
     /// Called by `List::finish`, on its thread, with commands that were checked.
     fn translate(&self, queue: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error>;
     fn queue(&self, kind: u32) -> Result<Box<dyn BackQueue>, Error>;
@@ -8500,6 +8510,11 @@ pub struct Call {
     pub shared: *mut u8,
     pub scratch: *mut u8, // lane by lane, Shader::scratch bytes each
     pub help: *const Help,
+    // From here on Phase 9's: "Phase 9's interfaces".
+    pub vertices: *const Lanes,
+    pub points: *const Lanes,
+    pub primitive: *const c_void,
+    pub stop: *const AtomicU32,
 }
 /// What compiled code calls. `at`, `out` and the like have four Lanes.
 #[repr(C)]
@@ -8510,6 +8525,9 @@ pub struct Help {
     pub atomic: unsafe extern "C" fn(call: *const Call, view: *const Lanes, op: u32, at: *const Lanes, value: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes),
     pub size: unsafe extern "C" fn(call: *const Call, view: *const Lanes, lod: *const Lanes, live: u32, out: *mut Lanes),
     pub barrier: unsafe extern "C" fn(call: *const Call),
+    pub emit: unsafe extern "C" fn(call: *const Call, stream: u32, cut: u32, live: u32),
+    pub at: unsafe extern "C" fn(call: *const Call, slot: u32, component: u32, how: u32, x: *const Lanes, y: *const Lanes, live: u32, out: *mut Lanes),
+    pub samples: unsafe extern "C" fn(call: *const Call, view: *const Lanes, live: u32, out: *mut Lanes),
 }
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient)

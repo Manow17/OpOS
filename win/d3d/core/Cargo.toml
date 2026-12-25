@@ -1,0 +1,26 @@
+[package]
+name = "opos-opd3d"
+description = "OpOS opd3d.dll: Direct3D 9 to 12, DXGI and the shader compiler, in one DLL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "opd3d"
+crate-type = ["cdylib"]
+test = false
+bench = false
+
+[features]
+# Beside a program on Windows: Rust's own library, the layer over plain memory.
+host = ["opos-d3d-dxgi/host", "opos-d3d-d3d11/host", "opos-d3d-d3d12/host", "opos-d3d-d3d9/host"]
+
+[dependencies]
+opos-dllrt = { path = "../../dllrt" }
+opos-dllmem = { path = "../../dllmem" }
+opos-d3d-dxgi = { path = "../dxgi" }
+opos-d3d-d3d11 = { path = "../d3d11" }
+opos-d3d-d3d12 = { path = "../d3d12" }
+opos-d3d-d3d9 = { path = "../d3d9" }
+opos-d3d-compiler = { path = "../compiler" }

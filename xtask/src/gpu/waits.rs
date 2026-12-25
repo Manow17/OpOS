@@ -1,10 +1,11 @@
-//! Checks that need a piece of Phase 8 not merged yet.
+//! Checks that need a piece of Phase 8 or 9 not merged yet. Phase 9's pieces
+//! count from 101: its piece 8 is 108.
 //!
 //! Merging a piece adds its number to [`MERGED`]. From then on its checks
 //! run, and one that is still refused fails the run. Until then every run
 //! lists them: `OPOS-WAITS <check>: <pieces missing>`.
 //!
-//! * [`CHECKS`] has the joined checks of ROADMAP's Phase 8. One made in a
+//! * [`CHECKS`] has the joined checks of ROADMAP's Phases 8 and 9. One made in a
 //!   step answers in the serial log (or the harness does, with [`checked`]):
 //!   `OPOS-CHECKED <check>` when it passed, `OPOS-UNSUPPORTED <check>` when it
 //!   met `Unsupported`. A ready one that says neither fails too. One made by
@@ -18,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The pieces that are merged.
-pub const MERGED: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25];
+pub const MERGED: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 101, 102, 103, 104];
 
 pub struct Check {
     pub name: &'static str,
@@ -68,6 +69,17 @@ pub const CHECKS: &[Check] = &[
     check("25-three-programs-sized-hung-killed", 25, &[2, 4, 11, 14, 15], Step("gpu")),
     check("25-two-programs-beside-an-animating-desktop", 25, &[2, 4, 11, 14, 15], Step("gpu")),
     check("25-task-managers-figures", 25, &[2, 4], Step("gpu")),
+    // Phase 9.
+    check("102-programs-that-were-refused", 102, &[108, 110, 111], Host("opos-dxbc")),
+    check("103-programs-that-were-refused", 103, &[108, 110, 111], Host("opos-dxil")),
+    check("110-geometry-with-compiled-code", 110, &[108], Host("opos-raster")),
+    check("111-scenes-with-patches", 111, &[108, 110], Host("opos-gpuscenes")),
+    check("113-chains-with-real-devices", 113, &[115, 119, 123], Step("d3d")),
+    check("113-proxy-dxgi", 113, &[106], Step("d3d")),
+    check("115-shaders-of-every-stage", 115, &[108, 110, 111], Step("d3d")),
+    check("117-fixed-functions-full-screen", 117, &[104, 110, 113], Step("d3d")),
+    check("119-shaders-of-every-stage", 119, &[103, 108, 110, 111], Step("d3d")),
+    check("122-our-shaders-on-warp", 122, &[102, 121], Host("opos-d3d-compiler")),
 ];
 
 impl Check {
@@ -282,10 +294,10 @@ mod tests {
         assert!(!tests("const A: &str = \"3-b\";\n#[test]\nfn a() {}", "3-b"));
     }
 
-    /// Every piece that others waited for is merged.
+    /// Every piece of Phase 8 that others waited for is merged.
     #[test]
-    fn nothing_waits() {
-        assert_eq!(waiting(), "");
+    fn nothing_of_phase_8_waits() {
+        assert!(CHECKS.iter().filter(|c| c.piece < 100).all(|c| c.missing(MERGED).is_empty()));
     }
 
     #[test]
@@ -293,7 +305,7 @@ mod tests {
         for (i, c) in CHECKS.iter().enumerate() {
             assert!(c.name.starts_with(&format!("{}-", c.piece)) && !c.needs.contains(&c.piece), "{}", c.name);
             assert!(CHECKS[..i].iter().all(|d| d.name != c.name), "{} twice", c.name);
-            assert!(c.needs.iter().chain([&c.piece]).all(|p| (1..=26).contains(p)), "{}", c.name);
+            assert!(c.needs.iter().chain([&c.piece]).all(|p| (1..=26).contains(p) || (101..=127).contains(p)), "{}", c.name);
             match c.place {
                 Host(package) => assert!(crate::HOST_TESTS.iter().any(|(_, p)| p.contains(&package)), "{package}"),
                 Step(step) => assert!(crate::SIDE_BY_SIDE.contains(&step), "{step}"),

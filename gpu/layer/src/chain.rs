@@ -16,6 +16,10 @@ struct Turn {
     taken: bool,
 }
 
+/// The last picture that came to the screen.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Shown { pub serial: u64, pub frame: u64, pub time: u64 } // time: QueryPerformanceCounter's
+
 pub struct Chain {
     core: Arc<Core>,
     id: u32,
@@ -89,5 +93,27 @@ impl Chain {
         self.serial = serial;
         *turn = Turn { serial, taken: false };
         Ok(())
+    }
+
+    /// Presents that do not wait: at most 4. (Piece 9: until then none is
+    /// promised.)
+    pub fn room(&self) -> u32 {
+        0
+    }
+
+    /// (Piece 9, with the kernel's answer from 23.)
+    pub fn shown(&self) -> Result<Shown, Error> {
+        Err(Error::Unsupported)
+    }
+
+    /// The fence that counts pictures that left the screen.
+    pub fn released(&self) -> &Fence {
+        &self.released
+    }
+
+    /// As [`Chain::present`], of a picture that only changed in `damage`.
+    /// (Piece 9.)
+    pub fn present_part(&mut self, _buffer: u32, _ready: (&Fence, u64), _interval: u32, _damage: &[[i32; 4]]) -> Result<(), Error> {
+        Err(Error::Unsupported)
     }
 }

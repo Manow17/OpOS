@@ -5,7 +5,7 @@
 //! next bundle goes on, and when all have reached it the first one does.
 
 use crate::fiber::{prepare, switch};
-use crate::pipeline::{Root, program};
+use crate::pipeline::{Root};
 use crate::sys::{Lock, Stacks};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 use opos_gputypes::backend::Crew;
-use opos_gputypes::{ComputeDesc, Error, Pipeline};
+use opos_gputypes::{Error, Pipeline};
 use opos_shader::run::{Call, Help, LANES, Lanes, Program};
 use opos_shader::{Op, Shader, SysValue};
 use opos_texture::HELP;
@@ -44,13 +44,8 @@ fn depth(shader: &Shader, block: usize) -> usize {
 }
 
 impl Compute {
-    pub fn new(desc: &ComputeDesc) -> Result<Compute, Error> {
-        let program = program(&desc.shader)?;
-        Ok(Compute::over(&desc.shader, program))
-    }
-
     /// Runs `program`, which stands for `shader`.
-    fn over(shader: &Arc<Shader>, program: Arc<dyn Program>) -> Compute {
+    pub fn over(shader: &Arc<Shader>, program: Arc<dyn Program>) -> Compute {
         let barrier = shader.blocks.iter().flatten().any(|i| matches!(i.op, Op::Barrier { group: true, .. }));
         Compute { shader: shader.clone(), program, barrier, benches: Lock::default() }
     }
@@ -168,7 +163,7 @@ impl Bench {
                 samplers: core::ptr::null(),
                 shared: core::ptr::null_mut(),
                 scratch: core::ptr::null_mut(),
-                help: core::ptr::null(),
+                ..Call::new(core::ptr::null())
             };
             let help = Help { barrier, ..HELP };
             bundles.push(Bundle { help, system, call, program: &*of.program, rests: 0, home: 0, done: false });

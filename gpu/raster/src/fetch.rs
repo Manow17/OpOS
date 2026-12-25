@@ -28,6 +28,7 @@ fn primitives(t: Topology, vertices: u32) -> u32 {
         Topology::LineStrip => vertices.saturating_sub(1),
         Topology::Triangles => vertices / 3,
         Topology::TriangleStrip | Topology::TriangleFan => vertices.saturating_sub(2),
+        _ => unreachable!("a topology for stages that are not there"),
     }
 }
 
@@ -72,6 +73,7 @@ impl Assembly {
             Topology::TriangleStrip if k & 1 == 0 => [f + k, f + k + 1, f + k + 2],
             Topology::TriangleStrip => [f + k, f + k + 2, f + k + 1],
             Topology::TriangleFan => [f + k + 1, f + k + 2, f],
+            _ => unreachable!("a topology for stages that are not there"),
         }
     }
 }

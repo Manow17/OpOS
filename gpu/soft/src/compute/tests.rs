@@ -110,6 +110,12 @@ impl Program for Marks {
 const MXCSR_PLAIN: u32 = 0x1F80;
 const COUNT: u32 = 128;
 
+/// Makes the system give the thread's stack more pages.
+#[inline(never)]
+fn grow() {
+    std::hint::black_box([1u8; 64 << 10]);
+}
+
 #[test]
 fn stacks_are_kept_apart() {
     let mut b = opos_shader::Builder::new(opos_shader::Stage::Compute);
@@ -119,11 +125,15 @@ fn stacks_are_kept_apart() {
     let compute = Compute::over(&shader, Arc::new(Marks { rounds: 5 }));
     let root = Root { words: [0; opos_gputypes::ROOT_WORDS], views: core::ptr::null(), samplers: core::ptr::null() };
     let before = (bounds(), control() & !0x3F);
+    grow();
     for threads in [1, 4] {
         // SAFETY: the program reads nothing of the root.
         unsafe { compute.dispatch([3, 2, 2], &root, &Threads(threads), &AtomicBool::new(false)).unwrap() };
     }
-    assert_eq!((bounds(), control() & !0x3F), before, "the thread's own stack is not what it was");
+    // The same stack; the system moves its low end down as it grows.
+    let ([end, start], control) = (bounds(), control() & !0x3F);
+    assert_eq!((end, control), (before.0[0], before.1), "the thread's own stack is not what it was");
+    assert!(start < before.0[1], "the stack's low end from before it grew");
     // Benches are used again: never more than there were threads.
     assert!((1..=4).contains(&compute.benches.lock().len()));
 }

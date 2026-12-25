@@ -5,6 +5,7 @@
 //!
 //! * here: formats, textures, views, pipelines, commands.
 //! * [`backend`]: what a back end does, the system under it, and [`Crew`].
+//! * `middle.rs`: what lies between the vertices and the rasterizer.
 //! * [`front`]: what the translators of Direct3D's bytecodes take and give.
 //! * [`shader`]: the form every shader is written in.
 
@@ -14,9 +15,11 @@ extern crate alloc;
 
 pub mod backend;
 pub mod front;
+mod middle;
 pub mod shader;
 
 pub use backend::*;
+pub use middle::*;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -143,8 +146,9 @@ pub struct SamplerDesc {
     pub border: [f32; 4],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Topology { Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan }
+/// Patches: 1 to 32 points each.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Topology { Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan, LinesAdjacent, LineStripAdjacent, TrianglesAdjacent, TriangleStripAdjacent, Patches(u8) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Element { pub slot: u32, pub format: Format, pub offset: u32, pub instances: u32, pub input: u32 } // instances 0: a vertex's; input: the shader's slot
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,6 +173,7 @@ pub struct Target { pub format: Format, pub blend: Option<Blend>, pub logic: Opt
 #[derive(Clone)]
 pub struct GraphicsDesc {
     pub vertex: Arc<Shader>,
+    pub middle: Option<Middle>,
     pub pixel: Option<Arc<Shader>>,
     pub elements: Vec<Element>,
     pub topology: Topology,
@@ -196,7 +201,7 @@ pub struct Area { pub x0: u32, pub y0: u32, pub z0: u32, pub x1: u32, pub y1: u3
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Use { Common, Target, DepthWrite, DepthRead, Sampled, Storage, CopyFrom, CopyTo, Vertex, Index, Constant, Indirect, Screen }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum QueryKind { Samples, AnySample, Time, Statistics }
+pub enum QueryKind { Samples, AnySample, Time, Statistics, Output(u8) } // Output(stream): two u64, primitives written and needed
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IndirectArg { Draw, DrawIndexed, Dispatch, Root { compute: bool, first: u8, count: u8 }, Vertices { slot: u8 }, Indices } // Direct3D 12's layouts, one after another; a draw or dispatch comes last
 
@@ -230,6 +235,14 @@ pub enum Command {
     QueryEnd { kind: QueryKind, to: Buffer }, // u64 results; Statistics: Direct3D 11's eleven
     Predicate { from: Option<Buffer>, equal_zero: bool }, // while the u64, read here, is (not) zero: skips draws, dispatches, indirects, copies, clears, fills and resolves
     Marker(String),
+    /// In place of the pipeline's, of the same kind (points, lines,
+    /// triangles, patches of the same size), until the next Pipeline.
+    Topology(Topology),
+    Outputs([Option<Output>; 4]),
+    /// As many vertices as `filled` bytes hold at `stride`.
+    DrawFilled { filled: Buffer, stride: u32 },
+    ClearStorage { view: ViewDesc, value: ClearValue, areas: Vec<[i32; 4]> },
+    ResolveArea { from: Part, area: Area, to: Part, at: [u32; 2], format: Format, how: ResolveHow },
 }
 
 /// What a back end made of a pipeline description.

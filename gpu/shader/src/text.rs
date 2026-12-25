@@ -67,7 +67,17 @@ names! {
     Domain DOMAINS: Line "line" Triangle "triangle" Quad "quad";
     Partition PARTITIONS: Whole "whole" Pow2 "pow2" Odd "odd" Even "even";
     TessOutput TESSELLATED: Point "point" Line "line" Clockwise "clockwise" CounterClockwise "counter_clockwise";
-    Topology TOPOLOGIES: Points "points" Lines "lines" LineStrip "line_strip" Triangles "triangles" TriangleStrip "triangle_strip" TriangleFan "triangle_fan";
+}
+
+/// What a geometry shader makes; no other topology is a shader's.
+const MADE: &[(Topology, &str)] = &[(Topology::Points, "points"), (Topology::LineStrip, "line_strip"), (Topology::TriangleStrip, "triangle_strip")];
+impl Name for Topology {
+    fn name(self) -> &'static str {
+        MADE.iter().find(|n| n.0 == self).map_or("not_made", |n| n.1)
+    }
+    fn all() -> &'static [(Topology, &'static str)] {
+        MADE
+    }
 }
 
 const COMPONENTS: &str = "xyzw";

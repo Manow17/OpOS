@@ -1,0 +1,27 @@
+[package]
+name = "opos-d3d-d3d9"
+description = "Direct3D 9 and 9Ex over the graphics layer (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[features]
+# On Windows: the layer over plain memory and threads.
+host = ["opos-d3d-dxgi/host"]
+
+[dependencies]
+opos-winabi = { path = "../../abi" }
+opos-com = { path = "../../com" }
+opos-gputypes = { path = "../../../gpu/types" }
+opos-gpu = { path = "../../../gpu/layer" }
+opos-d3d-abi = { path = "../abi" }
+opos-d3d-common = { path = "../common" }
+opos-d3d-dxgi = { path = "../dxgi" }
+opos-sm3 = { path = "../../../gpu/d3d/sm3" }
+
+[dev-dependencies]
+opos-gpu = { path = "../../../gpu/layer", features = ["host"] }

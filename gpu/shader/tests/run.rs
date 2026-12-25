@@ -34,7 +34,7 @@ impl Bench {
 
     fn run(&mut self, s: Shader) {
         let help = Help { barrier: self.barrier, ..HELP };
-        let mut call = Call { live: self.live, helpers: self.helpers, killed: 0xdead, reserved: 0, inputs: self.inputs.as_ptr(), outputs: self.outputs.as_mut_ptr(), system: self.system.as_ptr(), root: self.root.as_ptr(), views: self.views.as_ptr().cast(), samplers: null(), shared: self.shared.as_mut_ptr().cast(), scratch: self.scratch.as_mut_ptr().cast(), help: &help };
+        let mut call = Call { live: self.live, helpers: self.helpers, killed: 0xdead, reserved: 0, inputs: self.inputs.as_ptr(), outputs: self.outputs.as_mut_ptr(), system: self.system.as_ptr(), root: self.root.as_ptr(), views: self.views.as_ptr().cast(), samplers: null(), shared: self.shared.as_mut_ptr().cast(), scratch: self.scratch.as_mut_ptr().cast(), ..Call::new(&help) };
         // SAFETY: all of it is there.
         unsafe { interpret(&Arc::new(s)).run(&mut call) };
         self.killed = call.killed;
@@ -52,7 +52,7 @@ const HELP: Help = {
     unsafe extern "C" fn write(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32) {}
     unsafe extern "C" fn atomic(_: *const Call, _: *const Lanes, _: u32, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) {}
     unsafe extern "C" fn size(_: *const Call, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) {}
-    Help { sample, fetch, write, atomic, size, barrier: count }
+    Help { sample, fetch, write, atomic, size, barrier: count, ..opos_shader::run::REFUSED }
 };
 
 fn text(t: &str) -> Shader {

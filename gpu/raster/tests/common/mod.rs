@@ -116,6 +116,7 @@ pub const KEEP: StencilFace = StencilFace { fail: StencilOp::Keep, depth_fail: S
 pub fn desc(vertex: &Arc<Shader>, pixel: Option<&Arc<Shader>>, elements: Vec<Element>, format: Format, samples: u32) -> GraphicsDesc {
     GraphicsDesc {
         vertex: vertex.clone(),
+        middle: None,
         pixel: pixel.cloned(),
         elements,
         topology: Topology::Triangles,
@@ -190,7 +191,7 @@ unsafe extern "C" fn no_write(_: *const Call, _: *const Lanes, _: *const Lanes, 
 unsafe extern "C" fn no_atomic(_: *const Call, _: *const Lanes, _: u32, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) {}
 unsafe extern "C" fn no_size(_: *const Call, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) {}
 unsafe extern "C" fn no_barrier(_: *const Call) {}
-pub static HELP: Help = Help { sample: no_sample, fetch: no_fetch, write: no_write, atomic: no_atomic, size: no_size, barrier: no_barrier };
+pub static HELP: Help = Help { sample: no_sample, fetch: no_fetch, write: no_write, atomic: no_atomic, size: no_size, barrier: no_barrier, ..opos_shader::run::REFUSED };
 pub static ROOT: [u32; ROOT_WORDS] = [0; ROOT_WORDS];
 
 /// Scissors that cut nothing off.

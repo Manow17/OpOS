@@ -445,6 +445,7 @@ impl World {
         let elements = elements.into_iter().collect();
         let pipeline = self.device.graphics(&GraphicsDesc {
             vertex: shader.into(),
+            middle: None,
             pixel: Some(other.into()),
             elements,
             topology: Topology::Triangles,

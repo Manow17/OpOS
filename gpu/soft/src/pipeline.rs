@@ -2,7 +2,7 @@
 
 use alloc::sync::Arc;
 use core::any::Any;
-use opos_gputypes::{Error, GraphicsDesc, Pipeline, ROOT_WORDS};
+use opos_gputypes::{Code, Codes, Error, GraphicsDesc, Pipeline, ROOT_WORDS, Topology};
 use opos_shader::Shader;
 use opos_shader::run::{Program, interpret};
 
@@ -31,6 +31,20 @@ pub fn program(shader: &Arc<Shader>) -> Result<Arc<dyn Program>, Error> {
     }
 }
 
+/// A shader's [`program`], as the layer passes it on.
+pub struct Coded(pub Arc<dyn Program>);
+
+impl Code for Coded {
+    fn any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The program in a code of this back end.
+pub fn coded(code: &Arc<dyn Code>) -> Result<Arc<dyn Program>, Error> {
+    code.any().downcast_ref::<Coded>().map(|c| c.0.clone()).ok_or(Error::Invalid("a shader another back end compiled"))
+}
+
 pub struct Graphics {
     pub desc: GraphicsDesc,
     pub vertex: Arc<dyn Program>,
@@ -38,9 +52,13 @@ pub struct Graphics {
 }
 
 impl Graphics {
-    pub fn new(desc: &GraphicsDesc) -> Result<Graphics, Error> {
-        let pixel = desc.pixel.as_ref().map(program).transpose()?;
-        Ok(Graphics { desc: desc.clone(), vertex: program(&desc.vertex)?, pixel })
+    pub fn new(desc: &GraphicsDesc, codes: &Codes) -> Result<Graphics, Error> {
+        use Topology::*;
+        // Pieces 10 and 11.
+        if desc.middle.is_some() || matches!(desc.topology, LinesAdjacent | LineStripAdjacent | TrianglesAdjacent | TriangleStripAdjacent | Patches(_)) {
+            return Err(Error::Unsupported);
+        }
+        Ok(Graphics { desc: desc.clone(), vertex: coded(codes.vertex)?, pixel: codes.pixel.map(coded).transpose()? })
     }
 }
 

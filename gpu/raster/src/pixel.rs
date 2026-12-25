@@ -285,7 +285,7 @@ impl Painter {
             samplers: p.d.samplers,
             shared: core::ptr::null_mut(),
             scratch: self.scratch.as_mut_ptr(),
-            help: p.d.help,
+            ..Call::new(p.d.help)
         };
         let program = p.d.pixel.expect("only shaded pixels are queued");
         // SAFETY: the buffers have the sizes the shader declares.

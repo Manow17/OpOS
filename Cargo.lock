@@ -170,6 +170,145 @@ name = "opos-crypto"
 version = "0.1.0"
 
 [[package]]
+name = "opos-d3d-abi"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+]
+
+[[package]]
+name = "opos-d3d-common"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-d3d-abi",
+ "opos-dxbc",
+ "opos-dxcontainer",
+ "opos-dxil",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-shader",
+ "opos-shader-passes",
+ "opos-sm3",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-d3d-compiler"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-d3d-abi",
+ "opos-dxbc",
+ "opos-dxcontainer",
+ "opos-gputypes",
+ "opos-hlsl",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-d3d-d3d11"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-d3d-abi",
+ "opos-d3d-common",
+ "opos-d3d-dxgi",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-d3d-d3d12"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-d3d-abi",
+ "opos-d3d-common",
+ "opos-d3d-dxgi",
+ "opos-dxcontainer",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-d3d-d3d9"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-d3d-abi",
+ "opos-d3d-common",
+ "opos-d3d-dxgi",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-sm3",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-d3d-dxgi"
+version = "0.1.0"
+dependencies = [
+ "opos-com",
+ "opos-d3d-abi",
+ "opos-d3d-common",
+ "opos-gpu",
+ "opos-gputypes",
+ "opos-winabi",
+]
+
+[[package]]
+name = "opos-d3d10"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-d3d10_1"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-d3d10core"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-d3d11"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-d3d12"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-d3d9"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
+name = "opos-d3dcompiler_47"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-dbghelp"
 version = "0.1.0"
 dependencies = [
@@ -270,6 +409,13 @@ name = "opos-dxcontainer"
 version = "0.1.0"
 
 [[package]]
+name = "opos-dxgi"
+version = "0.1.0"
+dependencies = [
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-dxil"
 version = "0.1.0"
 dependencies = [
@@ -312,6 +458,7 @@ name = "opos-fuzz"
 version = "0.1.0"
 dependencies = [
  "opos-audio",
+ "opos-d3d-d3d12",
  "opos-dns",
  "opos-dxbc",
  "opos-dxcontainer",
@@ -627,6 +774,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "opos-opd3d"
+version = "0.1.0"
+dependencies = [
+ "opos-d3d-compiler",
+ "opos-d3d-d3d11",
+ "opos-d3d-d3d12",
+ "opos-d3d-d3d9",
+ "opos-d3d-dxgi",
+ "opos-dllmem",
+ "opos-dllrt",
+]
+
+[[package]]
 name = "opos-opengl32"
 version = "0.1.0"
 dependencies = [
@@ -699,6 +859,7 @@ dependencies = [
  "opos-crew",
  "opos-gputypes",
  "opos-shader",
+ "opos-tess",
  "opos-texture",
 ]
 
