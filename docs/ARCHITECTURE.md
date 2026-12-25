@@ -8978,9 +8978,9 @@ as the picture: games try things and read what comes back.
   the methods it has; every other one says its name once in the debug output
   and answers E_NOTIMPL, zero or nothing. No slot is ever null.
 * **Slots are checked against the SDK's headers**, not by eye: `cargo xtask
-  d3d-check` reads `DECLSPEC_XFGVIRT(interface, method)` (d3d9.h: the order of
-  its STDMETHOD lines), IIDs and, through a small C++ program, the size and
-  offsets of each structure. Its result is a table in the repository that
+  d3d-check` has Microsoft's compiler build a small program that prints each
+  method's slot (`offsetof` in the C form of an interface), the IIDs, and the
+  size and offsets of each structure. Its result is a table in the repository that
   other hosts test against: names and numbers of an interface, nothing else
   of the headers.
 * **A method that returns a structure** (`ID3D12Resource::GetDesc`,
