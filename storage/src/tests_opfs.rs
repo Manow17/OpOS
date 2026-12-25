@@ -683,6 +683,20 @@ fn an_orphan_that_cannot_be_deleted_does_not_stop_the_mount() {
     fs.unmount().unwrap();
 }
 
+// ------------------------------------------------------- stored names ----
+
+#[test]
+fn a_name_is_found_as_it_is_stored() {
+    let mut fs = Opfs::format(MemDisk::new(16 << 20, 512), &opts(), clock).unwrap();
+    // (Several blocks of the folder.)
+    let all: Vec<Ino> = (0..500).map(|i| fs.create(ROOT, &format!("Long Name of File {i}.TXT"), Kind::File).unwrap()).collect();
+    for i in [0, 1, 250, 499] {
+        let (ino, name) = fs.lookup_stored(ROOT, &format!("long name OF file {i}.txt")).unwrap().unwrap();
+        assert_eq!((ino, name), (all[i], format!("Long Name of File {i}.TXT")));
+    }
+    assert_eq!(fs.lookup_stored(ROOT, "long name of file 500.txt").unwrap(), None);
+}
+
 // ------------------------------------------------------- reformatting ----
 
 #[test]

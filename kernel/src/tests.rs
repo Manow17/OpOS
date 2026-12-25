@@ -179,6 +179,7 @@ const TESTS: Tests = &[
     ("registry_keys_values_and_handles", registry_keys_values_and_handles),
     ("registry_hive_file_saved_and_loaded", registry_hive_file_saved_and_loaded),
     ("registry_names_the_system_sounds", registry_names_the_system_sounds),
+    ("registry_names_the_version", registry_names_the_version),
     // Phase 4: synchronisation objects, pipes, console input.
     ("events_semaphores_and_mutants", objects::events_semaphores_and_mutants),
     ("wait_all_is_atomic", objects::wait_all_is_atomic),
@@ -2566,6 +2567,31 @@ fn registry_hive_file_saved_and_loaded() -> TestResult {
     for f in ["\\regtest\\Config\\SOFTWARE", "\\regtest\\Config\\BAD", "\\regtest\\Config", "\\regtest"] {
         vfs::delete(&vol, f).map_err(|e| format!("delete {f}: {e:?}"))?;
     }
+    Ok(())
+}
+
+/// The version's values: there after boot, put right in an older hive, and
+/// left alone when they are.
+fn registry_names_the_version() -> TestResult {
+    use registry::version;
+    let u = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    let e = |e: opos_hive::Error| format!("{e:?}");
+    let sz = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+    let path = format!("\\Registry\\Machine\\SOFTWARE\\{}", version::KEY);
+    let k = reg_open(None, &path, false).map_err(|s| format!("open {path}: {s:#x}"))?;
+    for (name, kind, data) in [("CurrentBuildNumber", 1, sz("19045")), ("CurrentMajorVersionNumber", 4, vec![10, 0, 0, 0])] {
+        let v = registry::with_value(&k, registry::Pick::Name(&u(name)), |v| (v.kind, v.data.clone())).map_err(|s| format!("{name}: {s:#x}"))?;
+        check!(v == (kind, data), "{name} is {v:?}");
+    }
+
+    let mut h = opos_hive::Hive::new(&u("SOFTWARE"), 1);
+    check!(version::add(&mut h).map_err(e)?, "nothing added to an empty hive");
+    check!(!version::add(&mut h).map_err(e)?, "added twice");
+    let key = version::KEY.split('\\').try_fold(h.root(), |k, n| h.find(k, &u(n))).ok_or("no key")?;
+    h.set_value(key, &u("CurrentBuild"), 1, &sz("10240"), 1).map_err(e)?;
+    check!(version::add(&mut h).map_err(e)?, "an old build was left");
+    let build = h.key(key).and_then(|k| k.value(&u("CurrentBuild"))).map(|v| v.data.clone());
+    check!(build == Some(sz("19045")), "the build is {build:?}");
     Ok(())
 }
 

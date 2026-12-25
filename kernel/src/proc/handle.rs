@@ -37,6 +37,12 @@ pub enum Object {
     Pipe(Arc<crate::npfs::End>),
     /// The named-pipe file system itself (`\??\pipe\`), for WaitNamedPipe.
     PipeRoot,
+    /// A directory of the object manager.
+    Directory(super::directory::Directory),
+    /// A symbolic link of the object manager: its target.
+    Link(Arc<str>),
+    /// A job.
+    Job(Arc<super::job::JobHandle>),
     /// An I/O completion port.
     Port(Arc<crate::io::PortHandle>),
     /// The null device (`NUL`): reads find the end, writes vanish.
@@ -183,18 +189,20 @@ impl HandleTable {
     }
 
     /// A new table holding this one's inheritable handles at the same
-    /// values (a child created with handle inheritance, as on Windows).
-    pub fn inherited(&self) -> Result<HandleTable, NtStatus> {
-        let inheritable = |s: &Slot| matches!(s, Slot::Used(_, f, _) if f & INHERIT != 0);
-        let len = self.slots.iter().rposition(inheritable).map_or(0, |i| i + 1);
+    /// values (a child created with handle inheritance, as on Windows); with
+    /// `only`, which is in order, no others than those.
+    pub fn inherited(&self, only: Option<&[u64]>) -> Result<HandleTable, NtStatus> {
+        let listed = |i: usize| only.is_none_or(|list| list.binary_search_by_key(&Some(i), |&h| index(h)).is_ok());
+        let inheritable = |i: usize| matches!(&self.slots[i], Slot::Used(_, f, _) if f & INHERIT != 0) && listed(i);
+        let len = (0..self.slots.len()).rfind(|&i| inheritable(i)).map_or(0, |i| i + 1);
         let mut slots = Vec::new();
         if !pmm::user_headroom((len * size_of::<Slot>()).div_ceil(PAGE_SIZE as usize) + 1) || slots.try_reserve_exact(len).is_err() {
             return Err(INSUFFICIENT_RESOURCES);
         }
         let mut used = 0;
-        for s in &self.slots[..len] {
+        for (i, s) in self.slots[..len].iter().enumerate() {
             slots.push(match s {
-                Slot::Used(o, f, a) if f & INHERIT != 0 => {
+                Slot::Used(o, f, a) if inheritable(i) => {
                     used += 1;
                     Slot::Used(o.clone(), *f, *a)
                 }

@@ -74,6 +74,20 @@ impl Image {
         &self.prots
     }
 
+    /// The image's Win32 path: a disk image's own, a boot image's in
+    /// `C:\Windows\System32`, where programs see the system's files.
+    pub fn path(&self) -> String {
+        let name = &self.name;
+        let whole = |ending: &str| name.to_ascii_lowercase().ends_with(ending);
+        if name.contains(':') {
+            name.clone()
+        } else if whole(".exe") || whole(".dll") {
+            alloc::format!("C:\\Windows\\System32\\{name}")
+        } else {
+            alloc::format!("C:\\Windows\\System32\\{name}.exe")
+        }
+    }
+
     /// The file a disk image was read from (None for initrd images).
     pub fn file(&self) -> Option<Arc<crate::fs::File>> {
         self.file.clone()

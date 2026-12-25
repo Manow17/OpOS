@@ -50,7 +50,8 @@ pub fn query_system_time(f: &InterruptFrame, _p: &Arc<Process>) -> SysResult {
 
 use super::file::read_unicode;
 use super::threadinfo::{THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME, thread_with};
-use super::{CURRENT_PROCESS, CURRENT_THREAD, object, own_process};
+use super::{CURRENT_PROCESS, CURRENT_THREAD, object};
+use crate::mm::pressure::{self, Condition};
 use crate::mm::uaccess::write;
 use crate::proc::apc;
 use crate::proc::dispatcher::{self, MAX_WAIT_OBJECTS, Waitable};
@@ -114,7 +115,7 @@ pub(super) fn give_access(p: &Arc<Process>, out: u64, o: Object, inherit: bool, 
 /// (out handle) and 2 (object attributes); `make` builds a new object.
 /// Returns STATUS_OBJECT_NAME_EXISTS when an existing named object of the
 /// kind was opened (OBJ_OPENIF).
-fn create_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind, make: impl FnOnce() -> Object) -> SysResult {
+pub(super) fn create_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind, make: impl FnOnce() -> Object) -> SysResult {
     let (out, a) = (arg(f, 0)?, attributes(arg(f, 2)?)?);
     write::<u64>(out, 0)?;
     // Kernel heap for a user request: never from the kernel's reserve.
@@ -130,7 +131,7 @@ fn create_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind, make: impl FnO
 }
 
 /// NtOpenEvent/Mutant/Semaphore/Timer(out handle, access, attributes).
-fn open_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind) -> SysResult {
+pub(super) fn open_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind) -> SysResult {
     let (out, a) = (arg(f, 0)?, attributes(arg(f, 2)?)?);
     write::<u64>(out, 0)?;
     let name = a.name.ok_or(OBJECT_PATH_SYNTAX_BAD)?;
@@ -139,29 +140,35 @@ fn open_named(f: &InterruptFrame, p: &Arc<Process>, kind: Kind) -> SysResult {
     Ok(SUCCESS)
 }
 
-const TIMER_MODIFY_STATE: u32 = 2;
+/// EVENT_, SEMAPHORE_ and TIMER_MODIFY_STATE.
+const MODIFY_STATE: u32 = 2;
 
-/// What a handle asked for `access` grants. Only a timer's is checked when
-/// it is used; the other kinds grant everything.
+/// What a handle asked for `access` grants. A section's handle has its access
+/// in it.
 fn access_for(kind: Kind, access: u32) -> u32 {
-    if matches!(kind, Kind::Timer) { timer_access(access) } else { handle::ALL_ACCESS }
+    match kind {
+        Kind::Event | Kind::Mutant | Kind::Semaphore | Kind::Timer => state_access(access),
+        Kind::Job => super::job::job_access(access),
+        Kind::Section => handle::ALL_ACCESS,
+    }
 }
 
-/// The rights a timer handle asked for `access` grants, the generic ones
-/// mapped as Windows maps them for timers.
-fn timer_access(access: u32) -> u32 {
+/// The rights that a handle of an event, mutant, semaphore or timer asked for
+/// `access` grants, the generic ones mapped as Windows maps them. (To release
+/// a mutant takes no right, only to own it.)
+fn state_access(access: u32) -> u32 {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const GENERIC_EXECUTE: u32 = 0x2000_0000;
     const GENERIC_ALL: u32 = 0x1000_0000;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    const EVERY_RIGHT: u32 = 0x001F_0003;
     let generic = |bits: u32, rights: u32| if access & bits != 0 { rights } else { 0 };
-    access & TIMER_ALL_ACCESS
+    access & EVERY_RIGHT
         | generic(GENERIC_READ, 0x0002_0001)
         | generic(GENERIC_WRITE, 0x0002_0002)
         | generic(GENERIC_EXECUTE, 0x0012_0000)
-        | generic(GENERIC_ALL | MAXIMUM_ALLOWED, TIMER_ALL_ACCESS)
+        | generic(GENERIC_ALL | MAXIMUM_ALLOWED, EVERY_RIGHT)
 }
 
 fn write_previous(ptr: u64, v: i32) -> Result<(), NtStatus> {
@@ -180,12 +187,22 @@ pub fn create_event(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 }
 
 pub fn open_event(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let a = attributes(arg(f, 2)?)?;
+    if let Some(condition) = a.name.as_deref().and_then(Condition::named) {
+        write::<u64>(arg(f, 0)?, 0)?;
+        let event = pressure::event(condition).ok_or(INSUFFICIENT_RESOURCES)?;
+        // Programs may wait for it and ask for its state, not change it.
+        give_access(p, arg(f, 0)?, Object::Event(event), a.inherit, state_access(arg(f, 1)? as u32) & !MODIFY_STATE)?;
+        return Ok(SUCCESS);
+    }
     open_named(f, p, Kind::Event)
 }
 
-fn event(p: &Arc<Process>, h: u64) -> Result<Arc<Event>, NtStatus> {
-    match object(p, h)? {
-        Object::Event(e) => Ok(e),
+/// The event a handle lets its holder set and reset.
+pub(super) fn event(p: &Arc<Process>, h: u64) -> Result<Arc<Event>, NtStatus> {
+    match super::object_access(p, h)? {
+        (Object::Event(e), access) if access & MODIFY_STATE != 0 => Ok(e),
+        (Object::Event(_), _) => Err(ACCESS_DENIED),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
 }
@@ -247,7 +264,10 @@ pub fn release_semaphore(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     if count <= 0 {
         return Err(INVALID_PARAMETER);
     }
-    let Object::Semaphore(s) = object(p, h)? else { return Err(OBJECT_TYPE_MISMATCH) };
+    let (Object::Semaphore(s), access) = super::object_access(p, h)? else { return Err(OBJECT_TYPE_MISMATCH) };
+    if access & MODIFY_STATE == 0 {
+        return Err(ACCESS_DENIED);
+    }
     let previous = s.release(count)?;
     write_previous(previous_ptr, previous)?;
     Ok(SUCCESS)
@@ -272,7 +292,7 @@ pub fn open_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 /// The timer a handle lets its holder set and cancel.
 fn timer(p: &Arc<Process>, h: u64) -> Result<Arc<Timer>, NtStatus> {
     match super::object_access(p, h)? {
-        (Object::Timer(t), access) if access & TIMER_MODIFY_STATE != 0 => Ok(t),
+        (Object::Timer(t), access) if access & MODIFY_STATE != 0 => Ok(t),
         (Object::Timer(_), _) => Err(ACCESS_DENIED),
         _ => Err(OBJECT_TYPE_MISMATCH),
     }
@@ -317,15 +337,16 @@ pub fn cancel_timer(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 pub(super) fn waitable(p: &Arc<Process>, h: u64) -> Result<Waitable, NtStatus> {
     let (o, access) = super::object_access(p, h)?;
     Ok(match o {
-        // A process or timer handle must grant SYNCHRONIZE (one opened by
-        // id, or made with little access, may not).
-        Object::Process(_) | Object::Timer(_) if access & super::SYNCHRONIZE == 0 => return Err(ACCESS_DENIED),
+        // The handle must grant SYNCHRONIZE (one opened by id, or made with
+        // little access, may not).
+        Object::Process(_) | Object::Event(_) | Object::Mutant(_) | Object::Semaphore(_) | Object::Timer(_) | Object::Job(_) if access & super::SYNCHRONIZE == 0 => return Err(ACCESS_DENIED),
         Object::Event(e) => Waitable::Event(e),
         Object::Mutant(m) => Waitable::Mutant(m),
         Object::Semaphore(s) => Waitable::Semaphore(s),
         Object::Timer(t) => Waitable::Timer(t),
         Object::Process(q) => Waitable::Process(q),
         Object::Thread(t) => Waitable::Thread(t),
+        Object::Job(j) => j.0.waitable(),
         Object::Console(c) if c.is_input() => Waitable::ConsoleInput(c.console.clone()),
         Object::Console(c) if c.is_host() => Waitable::Event(c.console.host_event.clone()),
         // File objects: signaled when an I/O on them completes.
@@ -388,7 +409,10 @@ pub fn wait_multiple(f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
 /// in one step.
 pub fn signal_and_wait(f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (sh, wh, alertable, timeout_ptr) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)? & 0xFF != 0, arg(f, 3)?);
-    let signal = object(p, sh)?;
+    let (signal, access) = super::object_access(p, sh)?;
+    if matches!(signal, Object::Event(_) | Object::Semaphore(_)) && access & MODIFY_STATE == 0 {
+        return Err(ACCESS_DENIED);
+    }
     let w = waitable(p, wh)?;
     let deadline = timeout(timeout_ptr)?;
     let me = sched::current();
@@ -413,27 +437,36 @@ pub fn signal_and_wait(f: &mut InterruptFrame, p: &Arc<Process>) -> SysResult {
 // --------------------------------------------------------- threads ----
 
 const THREAD_CREATE_SUSPENDED: u64 = 1;
+const PROCESS_CREATE_THREAD: u32 = 0x2;
 
 /// NtCreateThreadEx(out, access, attributes, process, start, argument,
 /// flags, zero bits, stack commit, stack reserve, attribute list): a thread
-/// of the caller's own process that starts at `start(argument)` (through
-/// ntdll's LdrInitializeThunk in a Windows process).
+/// of `process` that starts at `start(argument)` (through ntdll's
+/// LdrInitializeThunk in a Windows process, where the first thread to come
+/// sets the process up). A handle to another process must allow it.
 pub fn create_thread_ex(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (out, oa, process, start, argument, flags) = (arg(f, 0)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?, arg(f, 6)?);
     let (commit, reserve) = (arg(f, 8)?, arg(f, 9)?);
-    own_process(p, process)?;
+    let q = super::process_with(p, process, PROCESS_CREATE_THREAD)?;
+    if !Arc::ptr_eq(&q, p) && super::process::is_trusted(&q) {
+        return Err(ACCESS_DENIED);
+    }
+    // One that is still being made gets its first thread from its maker.
+    if q.peak_threads() == 0 {
+        return Err(ACCESS_DENIED);
+    }
     let a = attributes(oa)?;
     if !crate::mm::uaccess::range_ok(start, 1) {
         return Err(INVALID_PARAMETER);
     }
     const MIB: u64 = 1 << 20;
-    let reserve = if reserve != 0 { reserve } else { p.image.stack_reserve.max(commit.div_ceil(MIB).saturating_mul(MIB)) };
+    let reserve = if reserve != 0 { reserve } else { q.image.stack_reserve.max(commit.div_ceil(MIB).saturating_mul(MIB)) };
     if reserve > (1 << 30) {
         return Err(INVALID_PARAMETER);
     }
     write::<u64>(out, 0)?;
-    let (entry, a1, a2) = if p.thread_entry != 0 { (p.thread_entry, start, argument) } else { (start, argument, 0) };
-    let t = proc::create_thread_with(p, entry, a1, a2, reserve, flags & THREAD_CREATE_SUSPENDED == 0)?;
+    let (entry, a1, a2) = if q.thread_entry != 0 { (q.thread_entry, start, argument) } else { (start, argument, 0) };
+    let t = proc::create_thread_with(&q, entry, a1, a2, reserve, flags & THREAD_CREATE_SUSPENDED == 0)?;
     if let Err(e) = give(p, out, Object::Thread(t.clone()), a.inherit) {
         // The caller never gets the handle: the thread must not run on.
         proc::kill_thread(&t, e);
@@ -570,7 +603,9 @@ fn copy_to(f: &InterruptFrame, p: &Arc<Process>, o: Object, flags: u8, access: u
     let access = match &o {
         Object::Process(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::process::process_access(arg(f, 4)? as u32),
         Object::Thread(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::threadinfo::thread_access(arg(f, 4)? as u32),
-        Object::Timer(_) if options & DUPLICATE_SAME_ACCESS == 0 => timer_access(arg(f, 4)? as u32),
+        Object::Event(e) if options & DUPLICATE_SAME_ACCESS == 0 && pressure::follows(e) => state_access(arg(f, 4)? as u32) & !MODIFY_STATE,
+        Object::Event(_) | Object::Mutant(_) | Object::Semaphore(_) | Object::Timer(_) if options & DUPLICATE_SAME_ACCESS == 0 => state_access(arg(f, 4)? as u32),
+        Object::Job(_) if options & DUPLICATE_SAME_ACCESS == 0 => super::job::job_access(arg(f, 4)? as u32),
         _ => access,
     };
     let new_flags = if options & DUPLICATE_SAME_ATTRIBUTES != 0 {

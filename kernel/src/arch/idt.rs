@@ -350,7 +350,7 @@ extern "C" fn opos_interrupt_dispatch(frame: *mut InterruptFrame) {
         // Not on the IST stacks (double fault, machine check): those are
         // fatal anyway and must never block or switch threads.
         if from_user && vector != 8 && vector != 18 {
-            crate::proc::on_return_to_user();
+            crate::proc::on_return_to_user(frame);
         }
     }
 }

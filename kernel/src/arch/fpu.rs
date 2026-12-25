@@ -60,6 +60,13 @@ impl FpuState {
         }
     }
 
+    /// The x87 and SSE part as it was last saved (the FXSAVE layout). Of a
+    /// thread that runs meanwhile the bytes may be torn.
+    pub fn legacy(&self) -> [u8; 512] {
+        // SAFETY: the area has at least 512 bytes and lives as long as self.
+        unsafe { (self.area as *const [u8; 512]).read_volatile() }
+    }
+
     /// Loads this area into the current CPU's FPU registers.
     ///
     /// # Safety

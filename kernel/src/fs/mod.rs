@@ -21,6 +21,7 @@
 pub mod install;
 pub mod locks;
 pub mod system;
+mod watch;
 
 use crate::drivers::block::{self, BlockDevice};
 use crate::sched::Mutex;
@@ -35,6 +36,7 @@ use opos_storage::fat::{self, EntryRef, Fat, FatType};
 use opos_storage::gpt::{self, Guid};
 use opos_storage::opfs::{self, Ino, Opfs};
 use opos_storage::{Disk, Error, Part, Result};
+use watch::Action;
 
 /// A block device as seen by the storage crate.
 ///
@@ -279,6 +281,8 @@ pub struct Volume {
     /// Open files by identity. Used only with `fs` held; a sleeping lock,
     /// so walking it never keeps interrupts off.
     nodes: Mutex<BTreeMap<u64, Arc<Node>>>,
+    /// The directories watched for changes.
+    pub watches: watch::Watches,
 }
 
 impl Drop for Volume {
@@ -490,6 +494,7 @@ pub fn mount_disk(disk: usize) -> usize {
                 table_bytes,
                 fs: Mutex::new(fs),
                 nodes: Mutex::new(BTreeMap::new()),
+                watches: watch::Watches::new(),
             }));
             n += 1;
         }
@@ -735,6 +740,11 @@ pub struct File {
     /// handle is flushed or closed, unless attributes are set before (as NTFS
     /// does; pages written through a mapping mark nothing).
     archive_due: AtomicBool,
+    /// What was written through this handle and those who watch the directory
+    /// do not know yet (FILE_NOTIFY_CHANGE_ bits).
+    untold: AtomicU32,
+    /// What this handle watches, if it is a directory's.
+    watch: Mutex<Option<Arc<watch::Watch>>>,
     closed: AtomicBool,
     /// The last write time this handle keeps (0: none): set explicitly
     /// through it (FileBasicInformation, a time or -1), writes and size
@@ -992,7 +1002,6 @@ pub fn open_with(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Dispo
     if let FsKind::Opfs(f) = &mut *guard {
         f.open(key as Ino);
     }
-    drop(guard);
     let file = Arc::new(File {
         volume: vol.clone(),
         node,
@@ -1008,9 +1017,20 @@ pub fn open_with(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Dispo
         fio: crate::io::FileIo::new(true),
         modified: AtomicBool::new(opened != Opened::Opened),
         archive_due: AtomicBool::new(false),
+        untold: AtomicU32::new(0),
+        watch: Mutex::new(None),
         closed: AtomicBool::new(false),
         kept_write_time: AtomicU64::new(0),
     });
+    match opened {
+        Opened::Opened => {}
+        Opened::Created => file.note(&mut guard, Action::Added, watch::name_bit(is_dir)),
+        Opened::Overwritten | Opened::Superseded => file.note(&mut guard, Action::Modified, watch::ATTRIBUTES | watch::SIZE | watch::LAST_WRITE | watch::LAST_ACCESS),
+    }
+    drop(guard);
+    if opened != Opened::Opened {
+        vol.watches.tell();
+    }
     Ok((file, opened))
 }
 
@@ -1034,6 +1054,14 @@ impl File {
             return Ok(());
         }
         self.drop_locks();
+        self.drop_watch();
+        let result = self.release();
+        self.volume.watches.tell();
+        result
+    }
+
+    /// [`File::close_inner`] with the volume locked.
+    fn release(&self) -> Result<()> {
         let mut fs = self.volume.fs.lock();
         let node = &self.node;
         // Delete-on-close marks the file only if it may be deleted (not the
@@ -1052,6 +1080,7 @@ impl File {
         }
         let delete = last && key != DETACHED && node.delete_pending.load(Ordering::Acquire);
         let path = node.path.lock().clone();
+        let seen = if delete { self.seen_as(&mut fs) } else { None };
         let mut result = Ok(());
         match &mut *fs {
             FsKind::Opfs(f) => {
@@ -1074,6 +1103,11 @@ impl File {
             }
             FsKind::System => {}
         }
+        if !delete {
+            self.note_written(&mut fs);
+        } else if let Some(path) = seen && result.is_ok() {
+            self.note_removed(&path);
+        }
         result
     }
 
@@ -1086,14 +1120,20 @@ impl File {
         if attributes & ATTR_ARCHIVE != 0 {
             return Ok(());
         }
+        self.untold.fetch_or(watch::ATTRIBUTES, Ordering::AcqRel);
         f.set_info(self.ino(), Some(attributes | ATTR_ARCHIVE), [None; 4])
     }
 
     /// Writes everything of the file's volume to its disk.
     pub fn flush(&self) -> Result<()> {
-        if let FsKind::Opfs(f) = &mut *self.volume.fs.lock() {
-            self.mark_archive(f)?;
+        {
+            let mut fs = self.volume.fs.lock();
+            if let FsKind::Opfs(f) = &mut *fs {
+                self.mark_archive(f)?;
+            }
+            self.note_written(&mut fs);
         }
+        self.volume.watches.tell();
         self.volume.flush()
     }
 
@@ -1130,11 +1170,15 @@ impl File {
     /// same checks as Windows: see [`File::may_delete`]), or clears the
     /// mark.
     pub fn set_delete_pending(&self, delete: bool, ignore_readonly: bool) -> Result<()> {
-        let mut fs = self.volume.fs.lock();
-        if delete {
-            self.may_delete(&mut fs, ignore_readonly)?;
+        {
+            let mut fs = self.volume.fs.lock();
+            if delete {
+                self.may_delete(&mut fs, ignore_readonly)?;
+            }
+            self.node.delete_pending.store(delete, Ordering::Release);
         }
-        self.node.delete_pending.store(delete, Ordering::Release);
+        // (Those who watch the directory itself are told.)
+        self.volume.watches.tell();
         Ok(())
     }
 
@@ -1208,8 +1252,10 @@ impl File {
     /// some, so views see the data at once.
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let _order = self.node.data.lock();
+        let grows = self.volume.watches.any() && self.info().is_ok_and(|i| offset.saturating_add(data.len() as u64) > i.size);
         let n = self.write_direct(offset, data)?;
         self.archive_due.store(true, Ordering::Release);
+        self.untold.fetch_or(watch::LAST_WRITE | watch::LAST_ACCESS | if grows { watch::SIZE } else { 0 }, Ordering::AcqRel);
         if let Some(seg) = self.mapping() {
             seg.update(offset, &data[..n]);
         }
@@ -1346,40 +1392,78 @@ impl File {
             fio: crate::io::FileIo::new(true),
             modified: AtomicBool::new(false),
             archive_due: AtomicBool::new(false),
+            untold: AtomicU32::new(0),
+            watch: Mutex::new(None),
             closed: AtomicBool::new(false),
             kept_write_time: AtomicU64::new(0),
         })
     }
 
     pub fn set_size(&self, size: u64) -> Result<()> {
-        let _order = self.node.data.lock();
-        // While sections map the file it may grow, not shrink (checked
-        // under the data lock, which a new section takes to link itself).
-        if self.mapping().is_some() && size < self.info()?.size {
-            return Err(Error::Mapped);
+        {
+            let _order = self.node.data.lock();
+            // While sections map the file it may grow, not shrink (checked
+            // under the data lock, which a new section takes to link itself).
+            if self.mapping().is_some() && size < self.info()?.size {
+                return Err(Error::Mapped);
+            }
+            self.set_size_locked(size)?;
         }
-        self.set_size_locked(size)
+        self.volume.watches.tell();
+        Ok(())
     }
 
     /// Sets the size, for a caller that holds [`File::data_lock`] (a
-    /// section that extends the file it maps).
+    /// section that extends the file it maps) and has the change told
+    /// ([`watch::Watches::tell`]) once it does not. The file is marked for
+    /// archiving at once, as on NTFS.
     pub fn set_size_locked(&self, size: u64) -> Result<()> {
         self.modified.store(true, Ordering::Release);
         let mut fs = self.volume.fs.lock();
-        match &mut *fs {
-            FsKind::Opfs(f) => f.truncate(self.ino(), size),
+        let old = match &mut *fs {
+            FsKind::Opfs(f) => {
+                let old = f.stat(self.ino())?.size;
+                f.truncate(self.ino(), size)?;
+                self.archive_due.store(true, Ordering::Release);
+                self.mark_archive(f)?;
+                old
+            }
             FsKind::Fat(f) => {
                 let mut n = self.fat_node(f)?;
-                f.truncate(&mut n, u32::try_from(size).map_err(|_| Error::TooLarge)?)
+                let old = u64::from(n.size);
+                f.truncate(&mut n, u32::try_from(size).map_err(|_| Error::TooLarge)?)?;
+                old
             }
-            FsKind::System => Err(Error::AccessDenied),
-        }?;
-        self.keep_write_time(&mut fs)
+            FsKind::System => return Err(Error::AccessDenied),
+        };
+        self.keep_write_time(&mut fs)?;
+        self.untold.fetch_or(watch::LAST_WRITE | if old != size { watch::SIZE | watch::LAST_ACCESS } else { 0 }, Ordering::AcqRel);
+        self.note_written(&mut fs);
+        Ok(())
     }
 
     /// Sets attributes and times [created, accessed, written, changed]
     /// (None keeps a value; FAT keeps no change time).
     pub fn set_basic(&self, attributes: Option<u32>, times: [Option<u64>; 4]) -> Result<()> {
+        let before = if attributes.is_some() && self.volume.watches.any() { self.info().ok() } else { None };
+        self.set_basic_untold(attributes, times)?;
+        let mut bits = 0;
+        if before.is_some_and(|b| self.info().is_ok_and(|i| i.attributes != b.attributes)) {
+            bits |= watch::ATTRIBUTES;
+        }
+        for (time, bit) in times.iter().zip([watch::CREATION, watch::LAST_ACCESS, watch::LAST_WRITE]) {
+            if time.is_some() {
+                bits |= bit;
+            }
+        }
+        self.note(&mut self.volume.fs.lock(), Action::Modified, bits);
+        self.volume.watches.tell();
+        Ok(())
+    }
+
+    /// [`File::set_basic`] for a file being made or overwritten, which was
+    /// told already.
+    pub fn set_basic_untold(&self, attributes: Option<u32>, times: [Option<u64>; 4]) -> Result<()> {
         self.modified.store(true, Ordering::Release);
         if attributes.is_some() {
             self.archive_due.store(false, Ordering::Release);
@@ -1426,7 +1510,24 @@ impl File {
     /// open and not read-only; nothing moves into a directory marked for
     /// deletion; and a directory with files open below it is not moved.
     pub fn rename(&self, to: &str, replace: bool) -> Result<()> {
-        let mut fs = self.volume.fs.lock();
+        let result = {
+            let mut fs = self.volume.fs.lock();
+            let from = if self.volume.watches.any() { watch::stored_path(&mut fs, &self.path()) } else { None };
+            // (A file that only changes its case finds itself there, and
+            // Windows tells that as a file replaced.)
+            let there = if from.is_some() { watch::stored_path(&mut fs, to) } else { None };
+            let result = self.rename_locked(&mut fs, to, replace);
+            if let Some(from) = from && result.is_ok() {
+                self.note_renamed(&mut fs, &from, there.as_deref());
+                self.note_written(&mut fs);
+            }
+            result
+        };
+        self.volume.watches.tell();
+        result
+    }
+
+    fn rename_locked(&self, fs: &mut FsKind, to: &str, replace: bool) -> Result<()> {
         let from = self.node.path.lock().clone();
         let fnames = components(&from);
         let tnames = components(to);
@@ -1442,7 +1543,7 @@ impl File {
         }
         // Windows never replaces a file that is open.
         let open_target = || if replace { Error::AccessDenied } else { Error::AlreadyExists };
-        match &mut *fs {
+        match fs {
             FsKind::Opfs(f) => {
                 let fd = opfs_walk(f, opfs::ROOT, fp)?;
                 let td = opfs_walk(f, opfs::ROOT, tp).map_err(on_the_way)?;
@@ -1469,10 +1570,8 @@ impl File {
                 // A file renamed is marked for archiving, as NTFS does (a
                 // directory is not).
                 if !self.dir {
-                    let a = f.stat(self.ino())?.attributes;
-                    if a & ATTR_ARCHIVE == 0 {
-                        f.set_info(self.ino(), Some(a | ATTR_ARCHIVE), [None; 4])?;
-                    }
+                    self.archive_due.store(true, Ordering::Release);
+                    self.mark_archive(f)?;
                 }
                 Ok(())
             }

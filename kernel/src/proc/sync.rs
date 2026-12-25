@@ -54,7 +54,7 @@ impl Mutant {
         Ok(previous)
     }
 
-    /// (owned by `t`, recursion count, abandoned) for the self-tests.
+    /// (owned by `t`, recursion count, abandoned).
     pub fn state_for(&self, t: &Arc<Thread>) -> (bool, i32, bool) {
         let mut g = dispatcher::lock();
         let h = self.header.get(&mut g);
@@ -64,7 +64,7 @@ impl Mutant {
 
 pub struct Semaphore {
     pub(crate) header: DCell<Header>,
-    maximum: i32,
+    pub(crate) maximum: i32,
 }
 
 impl Semaphore {
@@ -203,7 +203,7 @@ impl Timer {
         self.header.get(&mut g).signal > 0
     }
 
-    /// TSC time the timer fires next, while set (for the self-tests).
+    /// TSC time the timer fires next, while set.
     pub fn next_due(&self) -> Option<u64> {
         let mut g = dispatcher::lock();
         ARMED.get(&mut g).iter().find(|(_, w)| core::ptr::eq(w.as_ptr(), self)).map(|(due, _)| *due)

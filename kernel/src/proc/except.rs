@@ -23,7 +23,7 @@ use opos_winabi::{context as C, exception as E};
 /// `iretq`, and the call's status does not overwrite RAX).
 pub const CONTEXT_LOADED: u64 = 0xC0_7E;
 
-const USER_TOP: u64 = 0x0000_8000_0000_0000;
+pub(super) const USER_TOP: u64 = 0x0000_8000_0000_0000;
 const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_DF: u64 = 1 << 10;
 const RFLAGS_IF: u64 = 1 << 9;
@@ -42,12 +42,23 @@ fn fxsave() -> FxArea {
     a
 }
 
+/// The bits of MXCSR this CPU has.
+pub(super) fn mxcsr_mask() -> u32 {
+    match u32::from_le_bytes(fxsave().0[28..32].try_into().unwrap()) {
+        0 => 0xFFBF,
+        mask => mask,
+    }
+}
+
+/// What a context's EFLAGS become in user mode.
+pub(super) fn user_flags(flags: u32) -> u32 {
+    (flags & RFLAGS_USER as u32) | RFLAGS_IF as u32
+}
+
 /// Loads `a` into the FPU/SSE registers, with MXCSR's reserved bits
 /// cleared (they would fault).
 fn fxrstor(a: &mut FxArea) {
-    let mask = u32::from_le_bytes(fxsave().0[28..32].try_into().unwrap());
-    let mask = if mask == 0 { 0xFFBF } else { mask };
-    let mx = u32::from_le_bytes(a.0[24..28].try_into().unwrap()) & mask;
+    let mx = u32::from_le_bytes(a.0[24..28].try_into().unwrap()) & mxcsr_mask();
     a.0[24..28].copy_from_slice(&mx.to_le_bytes());
     // SAFETY: a sanitised FXSAVE image of the right size and alignment.
     unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) a.0.as_ptr(), options(nostack, preserves_flags)) };
@@ -61,13 +72,18 @@ fn get(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// The registers of `f` as a CONTEXT (CONTEXT_FULL | CONTEXT_SEGMENTS).
-pub(super) fn context_of(f: &InterruptFrame) -> [u8; C::SIZE] {
+/// The registers of `f`, the running thread's frame, as a CONTEXT.
+pub fn context_of(f: &InterruptFrame) -> [u8; C::SIZE] {
+    registers(f, &fxsave().0)
+}
+
+/// The registers of `f` and `fx` (an FXSAVE image) as a CONTEXT
+/// (CONTEXT_FULL | CONTEXT_SEGMENTS).
+pub(super) fn registers(f: &InterruptFrame, fx: &[u8; 512]) -> [u8; C::SIZE] {
     let mut c = [0u8; C::SIZE];
     c[C::CONTEXT_FLAGS..C::CONTEXT_FLAGS + 4].copy_from_slice(&(C::CONTEXT_FULL | C::CONTEXT_SEGMENTS).to_le_bytes());
-    let fx = fxsave();
-    c[C::MX_CSR..C::MX_CSR + 4].copy_from_slice(&fx.0[24..28]);
-    c[C::FLT_SAVE..C::FLT_SAVE + 512].copy_from_slice(&fx.0);
+    c[C::MX_CSR..C::MX_CSR + 4].copy_from_slice(&fx[24..28]);
+    c[C::FLT_SAVE..C::FLT_SAVE + 512].copy_from_slice(fx);
     for (at, v) in [(C::SEG_CS, f.cs), (C::SEG_SS, f.ss), (C::SEG_DS, f.ss), (C::SEG_ES, f.ss), (C::SEG_FS, f.ss), (C::SEG_GS, f.ss)] {
         c[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes());
     }
@@ -167,8 +183,8 @@ pub fn load_context(f: &mut InterruptFrame, c: &[u8; C::SIZE]) -> Result<(), NtS
         }
         f.rip = rip;
         f.rsp = rsp;
-        let fl = u64::from(u32::from_le_bytes(c[C::EFLAGS..C::EFLAGS + 4].try_into().unwrap()));
-        f.rflags = (fl & RFLAGS_USER) | RFLAGS_IF | 2;
+        let fl = u32::from_le_bytes(c[C::EFLAGS..C::EFLAGS + 4].try_into().unwrap());
+        f.rflags = u64::from(user_flags(fl)) | 2;
     }
     if flags & C::CONTEXT_INTEGER & 0xFF != 0 {
         f.rax = get(c, C::RAX);

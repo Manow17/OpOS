@@ -33,6 +33,7 @@ pub fn volume() -> Arc<Volume> {
         table_bytes: 0,
         fs: Mutex::new(FsKind::System),
         nodes: Mutex::new(BTreeMap::new()),
+        watches: super::watch::Watches::new(),
     });
     VOLUME.lock().get_or_insert(made).clone()
 }

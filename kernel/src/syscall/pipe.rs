@@ -14,6 +14,7 @@ use crate::proc::Process;
 use crate::proc::handle::Object;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use opos_winabi::sys::FSCTL_PIPE_PROCESSES;
 
 type InterruptFrame = crate::arch::idt::InterruptFrame;
 
@@ -290,6 +291,15 @@ pub fn fs_control(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             probe_write(out, out_len)?;
             let irp = request(p, &end, event, apc, apc_context, iosb, out, out_len)?;
             finish(&end, &irp, end.transceive(&irp, data))
+        }
+        FSCTL_PIPE_PROCESSES => {
+            if out_len < 16 {
+                return Err(BUFFER_TOO_SMALL);
+            }
+            let (client, server) = end.processes();
+            write::<u64>(out, client)?;
+            write::<u64>(out + 8, server)?;
+            Ok(SUCCESS)
         }
         FSCTL_PIPE_WAIT => Err(INVALID_PARAMETER),
         _ => Err(INVALID_DEVICE_REQUEST),

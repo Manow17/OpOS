@@ -32,6 +32,7 @@ use crate::fs::File;
 use crate::ntstatus::*;
 use crate::sched::Mutex;
 use crate::sync::SpinLock;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -371,7 +372,7 @@ pub struct DataSection {
     pub pages: Pages,
     /// The file the section was made from. As on Windows, the file object
     /// stays open (and its share access with it) while the section lives.
-    _file: Option<Arc<File>>,
+    file: Option<Arc<File>>,
 }
 
 impl DataSection {
@@ -383,7 +384,7 @@ impl DataSection {
     /// The same, mapped with `cache` by every view.
     pub fn memory_cached(size: u64, prot: u32, reserve: bool, cache: Cache) -> Result<Arc<DataSection>, NtStatus> {
         let segment = Segment::memory(size.div_ceil(PAGE_SIZE), reserve, cache)?;
-        Ok(Arc::new(DataSection { segment, size, prot, pages: Pages::Plain, _file: None }))
+        Ok(Arc::new(DataSection { segment, size, prot, pages: Pages::Plain, file: None }))
     }
 
     /// A read-write section of `size` bytes of memory that the sound card
@@ -391,7 +392,7 @@ impl DataSection {
     /// device may use it.
     pub fn resident(size: u64, limit: u64) -> Result<(Arc<DataSection>, Vec<u64>), NtStatus> {
         let (segment, frames) = Segment::resident(size.div_ceil(PAGE_SIZE), limit)?;
-        Ok((Arc::new(DataSection { segment, size, prot: prot::READWRITE, pages: Pages::Plain, _file: None }), frames))
+        Ok((Arc::new(DataSection { segment, size, prot: prot::READWRITE, pages: Pages::Plain, file: None }), frames))
     }
 
     /// A read-write section of `size` bytes of memory whose pages a GPU may
@@ -401,7 +402,7 @@ impl DataSection {
         let (segment, frames) = Segment::resident(size.div_ceil(PAGE_SIZE), u64::MAX)?;
         let frames = shared(frames)?;
         let pages = if screen { Pages::Screen(frames) } else { Pages::Resident(frames) };
-        Ok(Arc::new(DataSection { segment, size, prot: prot::READWRITE, pages, _file: None }))
+        Ok(Arc::new(DataSection { segment, size, prot: prot::READWRITE, pages, file: None }))
     }
 
     /// A section of the first `size` bytes of `file` (the file already
@@ -439,7 +440,14 @@ impl DataSection {
         };
         segment.users.fetch_add(1, Ordering::AcqRel);
         drop(order);
-        Ok(Arc::new(DataSection { segment, size, prot, pages: Pages::Plain, _file: Some(file.clone()) }))
+        file.volume.watches.tell(); // of a file made longer
+        Ok(Arc::new(DataSection { segment, size, prot, pages: Pages::Plain, file: Some(file.clone()) }))
+    }
+
+    /// The Win32 path of the section's file; None for memory.
+    pub fn path(&self) -> Option<String> {
+        let file = self.file.as_ref()?;
+        Some(alloc::format!("{}\\{}", file.volume.name(), file.path()))
     }
 
     pub fn executable(&self) -> bool {

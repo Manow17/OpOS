@@ -185,6 +185,12 @@ impl Thread {
         State::from_u8(self.state.load(Ordering::Acquire))
     }
 
+    /// True while no CPU runs it or is still switching away from it: its
+    /// registers are saved.
+    pub fn is_switched_out(&self) -> bool {
+        !self.on_cpu.load(Ordering::Acquire)
+    }
+
     pub(super) fn set_state(&self, s: State) {
         self.state.store(s as u8, Ordering::Release);
     }
@@ -202,7 +208,7 @@ impl Thread {
         self.stack.as_ref().map(|s| (s.bottom(), s.top()))
     }
 
-    pub(super) fn stack_top(&self) -> Option<u64> {
+    pub fn stack_top(&self) -> Option<u64> {
         self.stack.as_ref().map(KernelStack::top)
     }
 

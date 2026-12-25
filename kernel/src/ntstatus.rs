@@ -11,6 +11,20 @@ const fn s(v: u32) -> NtStatus {
 pub const SUCCESS: NtStatus = 0;
 pub const TIMEOUT: NtStatus = 0x102;
 pub const PENDING: NtStatus = 0x103;
+/// A watched directory's handle was closed.
+pub const MORE_ENTRIES: NtStatus = 0x105;
+pub const NOTIFY_CLEANUP: NtStatus = 0x10B;
+/// More changed in a watched directory than could be told.
+pub const NOTIFY_ENUM_DIR: NtStatus = 0x10C;
+/// The process is not in the job, or in none; and that it is.
+pub const PROCESS_NOT_IN_JOB: NtStatus = 0x123;
+pub const PROCESS_IN_JOB: NtStatus = 0x124;
+/// Some of the pages were locked already.
+pub const WAS_LOCKED: NtStatus = 0x4000_0019;
+/// One process too many for its job.
+pub const QUOTA_EXCEEDED: NtStatus = s(0xC000_0044);
+/// Some of the pages are not locked.
+pub const NOT_LOCKED: NtStatus = s(0xC000_002A);
 pub const STILL_ACTIVE: NtStatus = 0x103;
 pub const PARTIAL_COPY: NtStatus = s(0x8000_000D);
 pub const DATATYPE_MISALIGNMENT: NtStatus = s(0x8000_0002);
@@ -138,6 +152,9 @@ pub const MUTANT_NOT_OWNED: NtStatus = s(0xC000_0046);
 pub const SEMAPHORE_LIMIT_EXCEEDED: NtStatus = s(0xC000_0047);
 pub const PIPE_CLOSING: NtStatus = s(0xC000_00B1);
 pub const PIPE_BROKEN: NtStatus = s(0xC000_014B);
+/// Nothing of the kind asked for at an address.
+pub const INVALID_ADDRESS: NtStatus = s(0xC000_0141);
+pub const FILE_INVALID: NtStatus = s(0xC000_0098);
 pub const HANDLE_NOT_CLOSABLE: NtStatus = s(0xC000_0235);
 pub const CONTROL_C_EXIT: NtStatus = s(0xC000_013A);
 pub const CANCELLED: NtStatus = s(0xC000_0120);

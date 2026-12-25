@@ -1413,6 +1413,19 @@ impl<D: Disk> Opfs<D> {
         }
     }
 
+    /// [`lookup`](Self::lookup), with the name as it is stored.
+    pub fn lookup_stored(&mut self, dir: Ino, name: &str) -> Result<Option<(Ino, String)>> {
+        let Some((ino, _, blk, off)) = self.find_entry(dir, name)? else { return Ok(None) };
+        let mut stored = String::new();
+        Self::scan_block(self.cache.read(&mut self.disk, blk)?, |o, _, _, nm, _| {
+            if o == off {
+                stored.push_str(core::str::from_utf8(nm).unwrap_or("?"));
+            }
+            o == off
+        })?;
+        Ok(Some((ino, stored)))
+    }
+
     fn add_entry(&mut self, dir: Ino, name: &str, ino: Ino, kind: Kind) -> Result<()> {
         let need = dirent_size(name.len());
         let mut n = self.read_inode(dir)?;

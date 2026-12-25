@@ -15,11 +15,14 @@
 //! killed), so a suspended thread runs no user code.
 
 pub mod apc;
+pub mod context;
+pub mod directory;
 pub mod dispatcher;
 pub mod event;
 pub mod except;
 pub mod handle;
 pub mod image;
+pub mod job;
 pub mod names;
 pub mod params;
 mod priority;
@@ -84,6 +87,8 @@ pub struct Process {
     pub hard_error_mode: AtomicU32,
     /// Its priority class and what goes with it.
     priority: priority::Priority,
+    /// The jobs it is in.
+    pub job: job::Membership,
     /// I/O requests of the process's threads that have not completed.
     pub io: SpinLock<Vec<Arc<crate::io::Irp>>>,
     /// The console the process is attached to (see `wincon`).
@@ -159,17 +164,9 @@ impl Process {
         t
     }
 
-    /// The program's Win32 path: a disk program's own, a boot program's
-    /// in `C:\Windows\System32`, where programs see the system's files.
+    /// The program's Win32 path.
     pub fn image_path(&self) -> String {
-        let name = &self.image.name;
-        if name.contains(':') {
-            name.clone()
-        } else if name.to_ascii_lowercase().ends_with(".exe") {
-            format!("C:\\Windows\\System32\\{name}")
-        } else {
-            format!("C:\\Windows\\System32\\{name}.exe")
-        }
+        self.image.path()
     }
 }
 
@@ -197,10 +194,13 @@ pub struct UserThread {
     started: AtomicBool,
     /// The suspend count: the thread runs user code only while it is 0
     /// (NtSuspendThread raises it, NtResumeThread lowers it; a thread
-    /// created suspended starts at 1).
+    /// created suspended starts at 1), with what `context` keeps above it.
     suspend_count: AtomicU32,
     /// Where a suspended thread sleeps until its count is back at 0.
     resume_waiters: WaitQueue,
+    /// Registers another thread gave it, to be taken over before it next
+    /// enters user mode.
+    pending_context: SpinLock<Option<alloc::boxed::Box<context::Context>>>,
     /// What programs note about the thread.
     pub notes: crate::syscall::ThreadNotes,
     /// User APCs queued to the thread, oldest first (see [`apc`]).
@@ -293,7 +293,7 @@ pub fn spawn_suspended(name: &str, arg: u64) -> Result<(Arc<Process>, Arc<Thread
 /// whatever its suspend count.
 pub fn resume_new_thread(t: Arc<Thread>) {
     if let Some(u) = t.user.as_ref() {
-        u.suspend_count.store(0, Ordering::Release);
+        u.suspend_count.fetch_and(!context::COUNT, Ordering::AcqRel);
     }
     start_once(&t);
 }
@@ -322,8 +322,9 @@ pub fn suspend_thread(t: &Arc<Thread>) -> Result<u32, NtStatus> {
     }
     let previous = u
         .suspend_count
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| (c < MAX_SUSPEND_COUNT).then_some(c + 1))
-        .map_err(|_| SUSPEND_COUNT_EXCEEDED)?;
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |c| (c & context::COUNT < MAX_SUSPEND_COUNT).then_some(c + 1))
+        .map_err(|_| SUSPEND_COUNT_EXCEEDED)?
+        & context::COUNT;
     // Pairs with the fence in start_user_thread (see kill_thread).
     fence(Ordering::SeqCst);
     sched::kick(t);
@@ -335,7 +336,8 @@ pub fn suspend_thread(t: &Arc<Thread>) -> Result<u32, NtStatus> {
 /// previous count.
 pub fn resume_thread(t: &Arc<Thread>) -> u32 {
     let Some(u) = t.user.as_ref() else { return 0 };
-    let previous = u.suspend_count.try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1)).unwrap_or(0);
+    let lower = |c: u32| (c & context::COUNT != 0).then(|| c - 1);
+    let previous = u.suspend_count.try_update(Ordering::AcqRel, Ordering::Acquire, lower).unwrap_or(0) & context::COUNT;
     if previous == 1 {
         start_once(t);
         u.resume_waiters.wake_all();
@@ -355,19 +357,38 @@ pub fn never_started(t: &Thread) -> bool {
 
 /// The suspend count of `t` (0 for kernel threads).
 pub fn suspend_count(t: &Thread) -> u32 {
-    t.user.as_ref().map_or(0, |u| u.suspend_count.load(Ordering::Acquire))
+    t.user.as_ref().map_or(0, |u| u.suspend_count.load(Ordering::Acquire) & context::COUNT)
 }
 
 /// True if `t` is suspended (its suspend count is not 0).
 #[inline]
 pub fn is_suspended(t: &Thread) -> bool {
-    t.user.as_ref().is_some_and(|u| u.suspend_count.load(Ordering::Acquire) != 0)
+    t.user.as_ref().is_some_and(|u| u.suspend_count.load(Ordering::Acquire) & context::COUNT != 0)
 }
 
 fn spawn_inner(name: &str, arg: u64, run: bool) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
     let image = image::get(name)?;
     let params = if image.imports { Some(default_params(name)) } else { None };
     create(image, params, arg, run, None)
+}
+
+/// The handles a child inherits, at the values they have in its parent.
+pub enum Inherited<'a> {
+    None,
+    /// Every inheritable one.
+    All,
+    /// Of these the inheritable ones (PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
+    Only(&'a [u64]),
+}
+
+/// What a child is born into.
+pub struct Family<'a> {
+    pub parent: &'a Arc<Process>,
+    pub handles: Inherited<'a>,
+    /// It is to leave its parent's jobs (CREATE_BREAKAWAY_FROM_JOB).
+    pub breakaway: bool,
+    /// Jobs it joins besides (PROC_THREAD_ATTRIBUTE_JOB_LIST).
+    pub jobs: &'a [Arc<job::JobHandle>],
 }
 
 /// Which console a child gets (see [`spawn_child`]).
@@ -382,10 +403,9 @@ pub enum ConsoleChoice {
 }
 
 /// Starts the Windows program at DOS path `path` for process `parent`
-/// (OpCreateUserProcess). With `inherit` the child's handle table starts
-/// as a copy of the parent's inheritable handles, at the same values.
-/// With `std_from`, the parent's standard handles (input, output, error),
-/// the child gets them too, as Windows gives a console program its
+/// (OpCreateUserProcess), a child as `family` says.
+/// With `std_from`, the creator and its standard handles (input, output,
+/// error), the child gets them too, as Windows gives a console program its
 /// parent's when CreateProcess is not told others: an inherited one keeps
 /// its value, any other is copied into the child.
 /// A console program is attached to a console as `console` says (a
@@ -395,18 +415,19 @@ pub enum ConsoleChoice {
 /// Returns the id of the console made for the child too (0 if none was).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_child(
-    parent: &Arc<Process>,
+    family: &Family,
     path: &str,
     mut params: params::Params,
-    inherit: bool,
-    std_from: Option<[u64; 3]>,
+    std_from: Option<(&Arc<Process>, [u64; 3])>,
     suspended: bool,
     console: ConsoleChoice,
     new_group: bool,
 ) -> Result<(Arc<Process>, Arc<Thread>, u64), NtStatus> {
     let image = image::get(path)?;
-    if let Some(std) = std_from {
-        params.copy_std = Some((parent.clone(), std, inherit));
+    let parent = family.parent;
+    if let Some((creator, std)) = std_from {
+        let all = matches!(family.handles, Inherited::All) && Arc::ptr_eq(creator, parent);
+        params.copy_std = Some((creator.clone(), std, all));
     }
     params.parent = parent.pid;
     if params.class == 0 {
@@ -427,7 +448,7 @@ pub fn spawn_child(
             }
         }
     };
-    create(image, Some(params), 0, !suspended, inherit.then_some(parent)).map(|(p, t)| (p, t, made))
+    create(image, Some(params), 0, !suspended, Some(family)).map(|(p, t)| (p, t, made))
 }
 
 /// Parameters for a program the kernel starts: its path as command line,
@@ -454,7 +475,7 @@ pub fn default_params(path: &str) -> params::Params {
 /// ntdll is mapped, the PEB, process parameters and console handles are set
 /// up and the first thread enters `ntdll!LdrInitializeThunk(entry, peb)`.
 /// Without, it is a boot program entered at `entry(arg)`.
-fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool, inherit_from: Option<&Arc<Process>>) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
+fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool, family: Option<&Family>) -> Result<(Arc<Process>, Arc<Thread>), NtStatus> {
     if PROCESSES.lock().len() >= MAX_PROCESSES {
         return Err(INSUFFICIENT_RESOURCES);
     }
@@ -496,6 +517,7 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
         teb_lock: sched::Mutex::new(()),
         hard_error_mode: AtomicU32::new(params.as_ref().and_then(|pp| pp.error_mode).unwrap_or(params::HARD_ERROR_MODE)),
         priority: priority::Priority::new(params.as_ref().map_or(class::NORMAL, |pp| pp.class)),
+        job: job::Membership::new(),
         io: SpinLock::new(Vec::new()),
         console: SpinLock::new(None),
         group: AtomicU64::new(0),
@@ -513,21 +535,20 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
     if let Some(c) = params.as_ref().and_then(|pp| pp.console.as_ref()) {
         let _ = crate::wincon::attach(&p, c);
     }
-    PROCESSES.lock().push(p.clone());
-    {
-        let mut all = ALL.lock();
-        all.retain(|(_, w)| w.strong_count() > 0);
-        all.push((p.pid, Arc::downgrade(&p)));
-    }
     let fail = |p: &Arc<Process>, e: NtStatus| {
         PROCESSES.lock().retain(|x| !Arc::ptr_eq(x, p));
         p.terminating.store(true, Ordering::Release);
         finish_process(p, e);
         e
     };
-    if let Some(parent) = inherit_from {
+    let only = match family.map(|f| &f.handles) {
+        None | Some(Inherited::None) => None,
+        Some(Inherited::All) => Some(None),
+        Some(Inherited::Only(list)) => Some(Some(*list)),
+    };
+    if let Some((family, only)) = family.zip(only) {
         // Built under the parent's lock only; the child is not running yet.
-        let table = parent.handles.lock().inherited();
+        let table = family.parent.handles.lock().inherited(only);
         match table {
             Ok(t) => *p.handles.lock() = t,
             Err(e) => return Err(fail(&p, e)),
@@ -535,6 +556,19 @@ fn create(image: Arc<Image>, params: Option<params::Params>, arg: u64, run: bool
     }
     if let Err(e) = setup_peb(&p, params) {
         return Err(fail(&p, e));
+    }
+    if let Some(f) = family
+        && let Err(e) = job::join_as_child(&p, f.parent, f.breakaway, f.jobs)
+    {
+        return Err(fail(&p, e));
+    }
+    // Others find it from here on, when it is in its jobs; they may start
+    // threads in it once it has its first one (NtCreateThreadEx).
+    PROCESSES.lock().push(p.clone());
+    {
+        let mut all = ALL.lock();
+        all.retain(|(_, w)| w.strong_count() > 0);
+        all.push((p.pid, Arc::downgrade(&p)));
     }
     let (start, a1, a2) = if p.thread_entry != 0 { (p.thread_entry, image.entry, p.peb) } else { (image.entry, arg, 0) };
     match new_thread(&p, start, a1, a2, image.stack_reserve, run) {
@@ -591,13 +625,13 @@ fn parent_std_handles(p: &Arc<Process>, parent: &Arc<Process>, std: [u64; 3], in
         }
         let (object, flags) = {
             let t = parent.handles.lock();
-            (t.get(h), t.flags(h).unwrap_or(0))
+            (t.get_with_access(h), t.flags(h).unwrap_or(0))
         };
-        let Some(object) = object else { continue };
+        let Some((object, access)) = object else { continue };
         out[i] = if inherited && flags & handle::INHERIT != 0 {
             h
         } else {
-            match p.handles.lock().insert_with(object, flags & handle::INHERIT != 0) {
+            match p.handles.lock().insert_access(object, flags & handle::INHERIT, access) {
                 Ok(v) => v,
                 Err((_, o)) => {
                     drop(o);
@@ -678,6 +712,7 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         started: AtomicBool::new(run),
         suspend_count: AtomicU32::new(u32::from(!run)),
         resume_waiters: WaitQueue::new(),
+        pending_context: SpinLock::new(None),
         notes: crate::syscall::ThreadNotes::new(),
         apcs: SpinLock::new(alloc::collections::VecDeque::new()),
         queue: crate::sync::SetOnce::new(),
@@ -744,14 +779,22 @@ pub fn start_user_thread() -> ! {
     // Pairs with the fence in kill_thread: either the killer saw this
     // thread on a CPU (and interrupts it in user mode), or we see the kill.
     fence(Ordering::SeqCst);
-    on_return_to_user();
-    let (rip, rsp, rcx, rdx) = {
+    let user = |f: &mut dyn FnMut(&UserThread) -> bool| {
         let t = sched::current();
-        let u = t.user.as_ref().expect("start_user_thread on a kernel thread");
-        u.entered.store(true, Ordering::Release);
-        u.start
+        f(t.user.as_ref().expect("start_user_thread on a kernel thread"))
     };
-    syscall::enter_user(rip, rsp, rcx, rdx)
+    let mut start = (0, 0, 0, 0);
+    user(&mut |u| {
+        start = u.start;
+        true
+    });
+    let mut frame = syscall::user_frame(start.0, start.1, start.2, start.3);
+    loop {
+        on_return_to_user(&mut frame);
+        if user(&mut context::enters) {
+            syscall::enter_user(&frame)
+        }
+    }
 }
 
 /// The user part of the running thread, if it is a user thread.
@@ -852,6 +895,7 @@ fn finish_process(p: &Arc<Process>, status: NtStatus) {
     kprintln!("process {} ({}) exited: {:#010x} {}", p.pid, p.name, status as u32, crate::ntstatus::name(status));
     p.exit_status.store(status, Ordering::Release);
     p.exited.store(true, Ordering::Release);
+    job::left(p, status);
     p.exit_waiters.wake_all();
     dispatcher::signal(&dispatcher::Waitable::Process(p.clone()));
 }
@@ -866,7 +910,7 @@ pub fn kill_thread(t: &Arc<Thread>, status: NtStatus) {
     u.kill.store(true, Ordering::Release);
     // Termination resumes the thread: its suspend count is 0 from now on
     // (ResumeThread returns 0, as on Windows).
-    u.suspend_count.store(0, Ordering::Release);
+    u.suspend_count.fetch_and(!context::COUNT, Ordering::AcqRel);
     u.resume_waiters.wake_all();
     // Pairs with the fences in wait_timeout and start_user_thread: either
     // the thread sees the flag, or we see it blocked or on a CPU below.
@@ -939,34 +983,41 @@ fn test_hold() {
 
 /// Called with interrupts off right before every return to user mode: a
 /// thread asked to die does so here instead, and a suspended one sleeps
-/// here until it is resumed (or killed).
-pub fn on_return_to_user() {
+/// here until it is resumed (or killed). `frame` holds the registers it is
+/// about to go on with.
+pub fn on_return_to_user(frame: &mut InterruptFrame) {
     loop {
-        let (killed, suspended) = {
+        let (killed, wanted) = {
             let t = sched::current();
             match t.user.as_ref() {
-                Some(u) => (u.kill.load(Ordering::Acquire).then(|| u.kill_status.load(Ordering::Acquire)), u.suspend_count.load(Ordering::Acquire) != 0),
-                None => (None, false),
+                Some(u) => (u.kill.load(Ordering::Acquire).then(|| u.kill_status.load(Ordering::Acquire)), u.suspend_count.load(Ordering::Acquire)),
+                None => (None, 0),
             }
         };
         if let Some(status) = killed {
             exit_current_thread(status);
         }
-        if !suspended {
+        if wanted == 0 {
             sched::leave_to_user();
             return;
         }
-        wait_while_suspended();
+        stop_or_change(frame);
     }
 }
 
-/// Sleeps until the running thread's suspend count is 0 or it is killed.
+/// Sleeps until the running thread is neither suspended nor held, or is
+/// killed; then it takes over the registers another thread gave it.
 #[cold]
 #[inline(never)]
-fn wait_while_suspended() {
+fn stop_or_change(frame: &mut InterruptFrame) {
     let t = sched::current();
     let u = t.user.as_ref().expect("a kernel thread cannot be suspended");
-    u.resume_waiters.wait_timeout(|| u.suspend_count.load(Ordering::Acquire) == 0, None, current_killed);
+    let may_go = || u.suspend_count.load(Ordering::Acquire) & !context::PENDING == 0;
+    if may_go() {
+        context::take_pending(u, frame);
+    } else {
+        u.resume_waiters.wait_timeout(may_go, None, current_killed);
+    }
 }
 
 /// True if the running user thread has been asked to exit.

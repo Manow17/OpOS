@@ -413,13 +413,9 @@ pub(super) fn io_event(p: &Arc<Process>, h: u64) -> Result<Option<Arc<Event>>, N
     if h == 0 {
         return Ok(None);
     }
-    match object(p, h)? {
-        Object::Event(e) => {
-            e.reset();
-            Ok(Some(e))
-        }
-        _ => Err(OBJECT_TYPE_MISMATCH),
-    }
+    let e = super::sync::event(p, h)?;
+    e.reset();
+    Ok(Some(e))
 }
 
 pub(super) fn signal(e: &Option<Arc<Event>>) {
@@ -535,12 +531,12 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
         // A new file is also marked for archiving, as NTFS does
         // (FILE_ATTRIBUTE_READONLY gives 0x21). A directory is not.
         let archive = if file.dir { 0 } else { FILE_ATTRIBUTE_ARCHIVE };
-        let _ = file.set_basic(Some((attributes & 0x27) | archive), [None; 4]);
+        let _ = file.set_basic_untold(Some((attributes & 0x27) | archive), [None; 4]);
     } else if opened == Opened::Overwritten && attributes & 0x27 != 0 {
         // An overwritten file keeps its attributes and takes those given,
         // and is marked for archiving (CREATE_ALWAYS, as NTFS does).
         if let Ok(i) = file.info() {
-            let _ = file.set_basic(Some(i.attributes | (attributes & 0x27) | FILE_ATTRIBUTE_ARCHIVE), [None; 4]);
+            let _ = file.set_basic_untold(Some(i.attributes | (attributes & 0x27) | FILE_ATTRIBUTE_ARCHIVE), [None; 4]);
         }
     }
     if delete_on_close {

@@ -72,7 +72,23 @@ pub const TEMP_DIR: &str = "Temp";
 /// The folders that the environment names, which programs find on the drive
 /// they came from. Windows's own are empty: the system's files are in memory
 /// (`proc`, `ntdll`'s loader).
-const SYSTEM_DIRS: [&str; 3] = [TEMP_DIR, "Windows", "Windows\\System32"];
+const SYSTEM_DIRS: [&str; 12] = [
+    TEMP_DIR,
+    "Windows",
+    "Windows\\System32",
+    "Program Files",
+    "ProgramData",
+    "Users",
+    "Users\\Public",
+    USER_DIR,
+    "Users\\User\\AppData",
+    "Users\\User\\AppData\\Local",
+    "Users\\User\\AppData\\LocalLow",
+    "Users\\User\\AppData\\Roaming",
+];
+
+/// The folder of OpOS's one user (shell32 and userenv name the same).
+const USER_DIR: &str = "Users\\User";
 
 /// Makes the folders of [`SYSTEM_DIRS`] on `drive` that are missing. The
 /// installer makes some too; this is for the other volumes (a disk used from
@@ -90,21 +106,30 @@ pub fn make_system_dirs(drive: char) {
 /// The default environment of programs the kernel starts.
 pub fn default_environment(system_drive: char) -> Vec<u16> {
     let mut env = Vec::new();
+    // The NetBIOS name, as kernel32's GetComputerName gives it.
+    let computer: alloc::string::String = crate::net::config::hostname().chars().take(15).collect::<alloc::string::String>().to_uppercase();
     for var in [
+        alloc::format!("ALLUSERSPROFILE={system_drive}:\\ProgramData"),
+        alloc::format!("APPDATA={system_drive}:\\{USER_DIR}\\AppData\\Roaming"),
+        alloc::format!("COMPUTERNAME={computer}"),
         alloc::format!("ComSpec={system_drive}:\\Windows\\System32\\cmd.exe"),
         alloc::format!("HOMEDRIVE={system_drive}:"),
-        alloc::string::String::from("HOMEPATH=\\"),
+        alloc::format!("HOMEPATH=\\{USER_DIR}"),
+        alloc::format!("LOCALAPPDATA={system_drive}:\\{USER_DIR}\\AppData\\Local"),
         alloc::string::String::from("NUMBER_OF_PROCESSORS=") + &alloc::format!("{}", crate::percpu::online().count()),
         alloc::string::String::from("OS=Windows_NT"),
         alloc::format!("PATH={system_drive}:\\Windows\\System32"),
         alloc::string::String::from("PATHEXT=.COM;.EXE;.BAT;.CMD"),
         alloc::string::String::from("PROCESSOR_ARCHITECTURE=AMD64"),
+        alloc::format!("ProgramData={system_drive}:\\ProgramData"),
         alloc::format!("ProgramFiles={system_drive}:\\Program Files"),
+        alloc::format!("PUBLIC={system_drive}:\\Users\\Public"),
         alloc::format!("SystemDrive={system_drive}:"),
         alloc::format!("SystemRoot={system_drive}:\\Windows"),
         alloc::format!("TEMP={system_drive}:\\{TEMP_DIR}"),
         alloc::format!("TMP={system_drive}:\\{TEMP_DIR}"),
         alloc::string::String::from("USERNAME=User"),
+        alloc::format!("USERPROFILE={system_drive}:\\{USER_DIR}"),
         alloc::format!("windir={system_drive}:\\Windows"),
     ] {
         env.extend(var.encode_utf16());

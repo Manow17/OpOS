@@ -6,6 +6,7 @@
 //! What cannot be read is not copied at all (STATUS_PARTIAL_COPY, 0 bytes);
 //! what cannot be written stops the copy there.
 
+use super::filepath::{native_path, reply_string};
 use super::process::reachable;
 use super::{PROCESS_QUERY_ANY, SysResult, arg, process_with};
 use crate::arch::idt::InterruptFrame;
@@ -15,7 +16,7 @@ use crate::ntstatus::*;
 use crate::proc::Process;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use opos_winabi::sys::MEM_STACK;
+use opos_winabi::sys::{MEM_STACK, MEMORY_FILE_PATH};
 
 const PROCESS_VM_OPERATION: u32 = 0x8;
 const PROCESS_VM_READ: u32 = 0x10;
@@ -66,6 +67,34 @@ pub fn free(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     Ok(SUCCESS)
 }
 
+/// NtLockVirtualMemory(process, base*, size*, kind). Kind 1 is the working
+/// set; 2, all of memory, needs a privilege no program has.
+pub fn lock(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (q, base_ptr, size_ptr) = lockable(f, p)?;
+    let (base, size, before) = q.aspace.lock_pages(read(base_ptr)?, read(size_ptr)?)?;
+    write(base_ptr, base)?;
+    write(size_ptr, size)?;
+    Ok(if before { WAS_LOCKED } else { SUCCESS })
+}
+
+/// NtUnlockVirtualMemory(process, base*, size*, kind).
+pub fn unlock(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (q, base_ptr, size_ptr) = lockable(f, p)?;
+    let (base, size) = q.aspace.unlock_pages(read(base_ptr)?, read(size_ptr)?)?;
+    write(base_ptr, base)?;
+    write(size_ptr, size)?;
+    Ok(SUCCESS)
+}
+
+/// The arguments the two share: the process, base* and size*.
+fn lockable(f: &InterruptFrame, p: &Arc<Process>) -> Result<(Arc<Process>, u64, u64), NtStatus> {
+    match arg(f, 3)? as u32 {
+        1 => Ok((owner(p, arg(f, 0)?)?, arg(f, 1)?, arg(f, 2)?)),
+        2 | 3 => Err(PRIVILEGE_NOT_HELD),
+        _ => Err(INVALID_PARAMETER),
+    }
+}
+
 /// NtProtectVirtualMemory(process, base*, size*, protection, out old). For
 /// memory that is free or not committed the old protection is given as
 /// PAGE_NOACCESS, as on Windows.
@@ -91,12 +120,16 @@ pub fn protect(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 }
 
 /// NtQueryVirtualMemory(process, base, class, out, length, out length):
-/// class 0 (MemoryBasicInformation) only.
+/// classes 0 (MemoryBasicInformation) and 4
+/// (MemoryWorkingSetExInformation).
 pub fn query(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let q = process_with(p, arg(f, 0)?, PROCESS_QUERY_ANY)?;
     let (base, class, out, len, out_len) = (arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?);
-    if class != 0 {
-        return Err(INVALID_INFO_CLASS);
+    match class {
+        0 => {}
+        4 => return working_set(&q, out, len, out_len),
+        MEMORY_FILE_PATH => return file_path(&q, base, out, len, out_len),
+        _ => return Err(INVALID_INFO_CLASS),
     }
     if len < 48 {
         return Err(INFO_LENGTH_MISMATCH);
@@ -113,6 +146,39 @@ pub fn query(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     uaccess::copy_to_user(out, &b)?;
     if out_len != 0 {
         write::<u64>(out_len, 48)?;
+    }
+    Ok(SUCCESS)
+}
+
+/// The path of the file that the image or the view at `address` is from:
+/// STATUS_INVALID_ADDRESS where there is neither, STATUS_FILE_INVALID for a
+/// view of memory.
+fn file_path(q: &Process, address: u64, out: u64, len: u64, out_len: u64) -> SysResult {
+    let path = match q.aspace.mapping_at(address).ok_or(INVALID_ADDRESS)? {
+        Kind::Image(image) => image.path(),
+        Kind::View(view) => view.section.path().ok_or(FILE_INVALID)?,
+        Kind::Private | Kind::Stack => return Err(INVALID_ADDRESS),
+    };
+    reply_string(out, len.min(u64::from(u32::MAX)) as u32, out_len, &native_path(&path))
+}
+
+/// Fills in the attributes of each address in a list of
+/// PSAPI_WORKING_SET_EX_INFORMATION.
+fn working_set(q: &Process, list: u64, len: u64, out_len: u64) -> SysResult {
+    const ENTRY: u64 = 16;
+    if len < ENTRY {
+        return Err(INFO_LENGTH_MISMATCH);
+    }
+    for i in 0..len / ENTRY {
+        if i % 4096 == 0 && crate::proc::current_killed() {
+            return Err(PROCESS_IS_TERMINATING);
+        }
+        let entry = list.checked_add(i * ENTRY).ok_or(ACCESS_VIOLATION)?;
+        let address = read::<u64>(entry)?;
+        write(entry + 8, q.aspace.residence(address))?;
+    }
+    if out_len != 0 {
+        write(out_len, len / ENTRY * ENTRY)?;
     }
     Ok(SUCCESS)
 }

@@ -7,6 +7,7 @@ use crate::ntstatus::*;
 use crate::proc::Process;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use opos_winabi::sys::SYSTEM_IDLE_CYCLES;
 
 const SYSTEM_BASIC_INFORMATION: u32 = 0;
 const SYSTEM_PROCESSOR_INFORMATION: u32 = 1;
@@ -324,6 +325,7 @@ pub fn query_system_information(f: &crate::arch::idt::InterruptFrame, _p: &Arc<P
         SYSTEM_PERFORMANCE_INFORMATION => (performance(), Fit::Min(PERFORMANCE_MIN)),
         SYSTEM_PROCESS_INFORMATION => (process_list(buf), Fit::AtLeast),
         SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION => (processor_performance(), Fit::Multiple(PROCESSOR_PERFORMANCE)),
+        SYSTEM_IDLE_CYCLES => (crate::percpu::online().flat_map(|c| c.stats.idle_ticks().to_le_bytes()).collect(), Fit::AtLeast),
         SYSTEM_BASIC_INFORMATION => {
             let mut b = alloc::vec![0u8; 64];
             let pages = (crate::mm::pmm::stats().managed / crate::mm::PAGE_SIZE) as u32;

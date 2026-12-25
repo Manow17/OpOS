@@ -26,6 +26,8 @@
 //! lock in fixed-size batches and done after it, so freeing memory never
 //! needs to allocate any.
 
+mod resident;
+
 use super::vmm::{self, ADDR_MASK, Cache, flags::*};
 use super::{HHDM, PAGE_SIZE, pmm};
 use crate::ntstatus::*;
@@ -56,6 +58,11 @@ pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
+const MEM_RESET: u32 = 0x8_0000;
+const MEM_TOP_DOWN: u32 = 0x10_0000;
+const MEM_RESET_UNDO: u32 = 0x100_0000;
+const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+const LARGE_PAGE: u64 = 0x20_0000;
 
 pub mod prot {
     pub const NOACCESS: u32 = 0x01;
@@ -79,6 +86,8 @@ const COMMITTED: u8 = 0x80;
 const PROT_INDEX: u8 = 0x0F;
 const UNCACHED: u8 = 0x10;
 const COMBINED: u8 = 0x20;
+/// The page is locked in memory ([`AddressSpace::lock_pages`]).
+const LOCKED: u8 = 0x40;
 /// Software bit in a non-present entry: the frame is still owned by this
 /// page, which is PAGE_NOACCESS right now, or about to change its cache kind
 /// (contents are kept). The entry's cache bits say how it was mapped.
@@ -241,8 +250,8 @@ struct Region {
     start: u64,
     end: u64,
     kind: Kind,
-    /// Per page: `COMMITTED` plus the index of its protection in `PROTS`
-    /// and its cache kind.
+    /// Per page: `COMMITTED` plus the index of its protection in `PROTS`,
+    /// its cache kind, and `LOCKED`.
     pages: Vec<u8>,
     /// Being released: it still occupies its range, but nothing may use it.
     dying: bool,
@@ -331,6 +340,8 @@ pub struct AddressSpace {
     peak_resident: AtomicU64,
     /// Page faults taken (every fault the handler saw, resolved or not).
     faults: AtomicU64,
+    /// The most pages it may have charged (its job's limit).
+    own_limit: AtomicU64,
     /// Torn down: kernel memory is no longer charged to it.
     torn: core::sync::atomic::AtomicBool,
 }
@@ -413,6 +424,7 @@ impl AddressSpace {
             peak_reserved: AtomicU64::new(0),
             peak_resident: AtomicU64::new(0),
             faults: AtomicU64::new(0),
+            own_limit: AtomicU64::new(u64::MAX),
             torn: core::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -426,7 +438,21 @@ impl AddressSpace {
         self.charged.load(Ordering::Relaxed)
     }
 
+    /// Lets it commit no more than `pages` pages from now on; what it has
+    /// already stays.
+    pub fn set_own_limit(&self, pages: u64) {
+        self.own_limit.store(pages, Ordering::Relaxed);
+    }
+
+    /// Page faults taken, and the most bytes ever committed.
+    pub fn faults_and_peak(&self) -> (u64, u64) {
+        (self.faults.load(Ordering::Relaxed), self.peak_charged.load(Ordering::Relaxed) * PAGE_SIZE)
+    }
+
     fn charge(&self, pages: u64) -> Result<(), NtStatus> {
+        if pages != 0 && self.charged.load(Ordering::Relaxed).saturating_add(pages) > self.own_limit.load(Ordering::Relaxed) {
+            return Err(COMMITMENT_LIMIT);
+        }
         charge(pages)?;
         let now = self.charged.fetch_add(pages, Ordering::Relaxed) + pages;
         self.peak_charged.fetch_max(now, Ordering::Relaxed);
@@ -650,9 +676,16 @@ impl AddressSpace {
     pub fn allocate(&self, base: u64, size: u64, alloc_type: u32, protect: u32, kind: Kind) -> Result<(u64, u64), NtStatus> {
         let (access, cache) = split(protect).filter(|&(a, c)| c == Cache::WriteBack || !copy_on_write(a)).ok_or(INVALID_PAGE_PROTECTION)?;
         let pidx = prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?;
+        if matches!(alloc_type, MEM_RESET | MEM_RESET_UNDO) {
+            return self.reset(base, size);
+        }
+        // Large pages need SeLockMemoryPrivilege, which no program has.
+        if alloc_type & !MEM_TOP_DOWN == MEM_LARGE_PAGES | MEM_RESERVE | MEM_COMMIT && size != 0 && size % LARGE_PAGE == 0 {
+            return Err(PRIVILEGE_NOT_HELD);
+        }
         let reserve = alloc_type & MEM_RESERVE != 0;
         let commit = alloc_type & MEM_COMMIT != 0;
-        if size == 0 || alloc_type & !(MEM_RESERVE | MEM_COMMIT) != 0 || !(reserve || commit) {
+        if size == 0 || alloc_type & !(MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN) != 0 || !(reserve || commit) {
             return Err(INVALID_PARAMETER);
         }
         let mut d = Deferred::new();
@@ -672,7 +705,8 @@ impl AddressSpace {
                     if len > MAX_REGION {
                         return Err(NO_MEMORY);
                     }
-                    (Self::find_gap(&regions, len).ok_or(NO_MEMORY)?, len)
+                    let find = if alloc_type & MEM_TOP_DOWN != 0 { Self::find_top_gap } else { Self::find_gap };
+                    (find(&regions, len).ok_or(NO_MEMORY)?, len)
                 } else {
                     let start = base & !(GRANULARITY - 1);
                     let end = base.checked_add(size).ok_or(INVALID_PARAMETER)?.checked_next_multiple_of(PAGE_SIZE).ok_or(INVALID_PARAMETER)?;
@@ -736,7 +770,7 @@ impl AddressSpace {
                 }
                 self.charge((to - from) as u64 - r.committed(from, to))?;
                 for i in from..to {
-                    r.pages[i] = COMMITTED | state(pidx, cache);
+                    r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(pidx, cache);
                     let va = r.start + i as u64 * PAGE_SIZE;
                     // Pages already backed take the new protection now.
                     // SAFETY: our own page tables, serialised by the lock.
@@ -824,7 +858,7 @@ impl AddressSpace {
                     let (from, to) = (r.page(start), r.page(end - 1) + 1);
                     let committed = r.committed(from, to);
                     for b in &mut r.pages[from..to] {
-                        *b &= !COMMITTED;
+                        *b &= !(COMMITTED | LOCKED);
                     }
                     self.uncharge(committed);
                     end
@@ -882,7 +916,7 @@ impl AddressSpace {
                 // SAFETY: our own page tables, serialised by the lock.
                 let entry = unsafe { self.leaf(va) }.map(|pte| (pte, unsafe { pte.read() }));
                 let (access, cache) = r.protected(i, entry.map_or(0, |(_, v)| v), protect);
-                r.pages[i] = COMMITTED | state(prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?, cache);
+                r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?, cache);
                 if let Ok((pte, v)) = entry && owns_frame(v) {
                     unsafe { pte.write(Self::entry_for(v, access, cache)) };
                     d.flush(va);
@@ -1169,7 +1203,7 @@ impl AddressSpace {
                     vmm::flush_lines(frame);
                 }
                 unsafe { pte.write(frame | pte_flags(p, own) | cache.bits_4k()) };
-                r.pages[i] = COMMITTED | state(r.pages[i] & PROT_INDEX, shows);
+                r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(r.pages[i] & PROT_INDEX, shows);
                 Fault::Handled
             } else if write && v & WRITABLE == 0 {
                 let old = v & ADDR_MASK;
@@ -1209,7 +1243,7 @@ impl AddressSpace {
                     // A view's copied page is private now, as VirtualQuery
                     // shows (PAGE_WRITECOPY becomes PAGE_READWRITE).
                     if view.is_some() {
-                        r.pages[i] = COMMITTED | state(prot_index(copied(p)).unwrap_or(0), cache);
+                        r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(prot_index(copied(p)).unwrap_or(0), cache);
                     }
                 }
                 d.flush(va);
@@ -1352,7 +1386,7 @@ impl AddressSpace {
                 };
                 let b = r.pages[i];
                 let committed = state(i);
-                let run = (i..r.pages.len()).take_while(|&k| r.pages[k] == b && state(k) == committed).count() as u64;
+                let run = (i..r.pages.len()).take_while(|&k| (r.pages[k] ^ b) & !LOCKED == 0 && state(k) == committed).count() as u64;
                 RegionInfo {
                     base: page,
                     allocation_base: r.start,
@@ -1372,6 +1406,13 @@ impl AddressSpace {
                 RegionInfo { base: page, allocation_base: 0, allocation_protect: 0, size: next - page, state: MEM_FREE, protect: prot::NOACCESS, kind: 0 }
             }
         })
+    }
+
+    /// The image or the view that holds `va`.
+    pub fn mapping_at(&self, va: u64) -> Option<Kind> {
+        let regions = self.regions.lock();
+        let r = regions.range(..=va).next_back().map(|(_, r)| r).filter(|r| va < r.end && !r.dying)?;
+        matches!(r.kind, Kind::Image(_) | Kind::View(_)).then(|| r.kind.clone())
     }
 
     pub fn region_count(&self) -> usize {

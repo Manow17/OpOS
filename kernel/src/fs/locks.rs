@@ -23,7 +23,7 @@
 
 use super::File;
 use crate::io::{Irp, Owner};
-use crate::mm::{PAGE_SIZE, pmm};
+use crate::mm::room;
 use crate::ntstatus::*;
 use crate::sync::SpinLock;
 use alloc::sync::{Arc, Weak};
@@ -69,16 +69,6 @@ struct Table {
     held: Vec<Lock>,
     waiting: Vec<Waiting>,
     next: u64,
-}
-
-/// Makes `list` hold `len` entries without growing again; false without the
-/// memory, of which the kernel's reserve is no part.
-fn room<T>(list: &mut Vec<T>, len: usize) -> bool {
-    if len <= list.capacity() {
-        return true;
-    }
-    let len = len.max(list.capacity() * 2).max(8);
-    pmm::user_headroom((len * size_of::<T>()).div_ceil(PAGE_SIZE as usize) + 1) && list.try_reserve_exact(len - list.len()).is_ok()
 }
 
 impl Table {

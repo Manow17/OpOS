@@ -6,16 +6,23 @@
 //! The numbers must match user/src/lib.rs.
 
 mod completion;
+mod context;
 mod file;
 mod device;
+mod directory;
+mod family;
+mod filepath;
 mod gui;
+mod job;
 mod key;
 mod lock;
 mod memory;
+mod notify;
 mod pipe;
 mod process;
 pub mod section;
 mod socket;
+mod state;
 mod sync;
 mod system;
 mod threadinfo;
@@ -102,7 +109,7 @@ extern "C" fn opos_syscall_dispatch(frame: *mut InterruptFrame) {
     if percpu::this().sched.need_resched() {
         sched::schedule();
     }
-    proc::on_return_to_user();
+    proc::on_return_to_user(frame);
 }
 
 /// Argument `i` (0-based) of the current system call: from the caller's
@@ -254,6 +261,8 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_CREATE_THREAD_EX => sync::create_thread_ex(f, p),
         sys::NT_RESUME_THREAD => sync::resume_thread(f, p),
         sys::NT_SUSPEND_THREAD => sync::suspend_thread(f, p),
+        sys::NT_GET_CONTEXT_THREAD => context::get(f, p),
+        sys::NT_SET_CONTEXT_THREAD => context::set(f, p),
         sys::NT_QUEUE_APC_THREAD => sync::queue_apc_thread(f, p),
         sys::NT_TEST_ALERT => sync::test_alert(f, p),
         sys::NT_QUERY_INFORMATION_THREAD => threadinfo::query_information_thread(f, p),
@@ -272,6 +281,26 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => completion::cancel_synchronous(f, p),
         sys::NT_LOCK_FILE => lock::lock_file(f, p),
         sys::NT_UNLOCK_FILE => lock::unlock_file(f, p),
+        sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE => notify::change_directory(f, p),
+        sys::NT_NOTIFY_CHANGE_KEY => notify::change_key(f, p),
+        sys::NT_LOCK_VIRTUAL_MEMORY => memory::lock(f, p),
+        sys::NT_UNLOCK_VIRTUAL_MEMORY => memory::unlock(f, p),
+        sys::NT_CREATE_JOB_OBJECT => job::create(f, p),
+        sys::NT_OPEN_JOB_OBJECT => job::open(f, p),
+        sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT => job::assign_process(f, p),
+        sys::NT_TERMINATE_JOB_OBJECT => job::terminate(f, p),
+        sys::NT_IS_PROCESS_IN_JOB => job::is_process_in(f, p),
+        sys::NT_QUERY_INFORMATION_JOB_OBJECT => job::query_information(f, p),
+        sys::NT_SET_INFORMATION_JOB_OBJECT => job::set_information(f, p),
+        sys::NT_QUERY_EVENT => state::event(f, p),
+        sys::NT_QUERY_MUTANT => state::mutant(f, p),
+        sys::NT_QUERY_SEMAPHORE => state::semaphore(f, p),
+        sys::NT_QUERY_TIMER => state::timer(f, p),
+        sys::NT_ALLOCATE_LOCALLY_UNIQUE_ID => state::allocate_luid(f),
+        sys::NT_OPEN_DIRECTORY_OBJECT => directory::open_directory(f, p),
+        sys::NT_QUERY_DIRECTORY_OBJECT => directory::query_directory(f, p),
+        sys::NT_OPEN_SYMBOLIC_LINK_OBJECT => directory::open_link(f, p),
+        sys::NT_QUERY_SYMBOLIC_LINK_OBJECT => directory::query_link(f, p),
         sys::NT_FLUSH_VIRTUAL_MEMORY => section::flush_virtual_memory(f, p),
         sys::NT_OPEN_PROCESS => process::open_process(f, p),
         sys::NT_OPEN_THREAD => threadinfo::open_thread(f, p),

@@ -19,11 +19,12 @@ use crate::sync::SpinLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use opos_winabi::sys::{THREAD_BACKGROUND_MODE, THREAD_MULTIMEDIA_PRIORITY};
+use opos_winabi::sys::{THREAD_BACKGROUND_MODE, THREAD_CYCLES, THREAD_MULTIMEDIA_PRIORITY};
 
 /// Thread access rights (winnt.h).
 pub(super) const THREAD_TERMINATE: u32 = 0x1;
 pub(super) const THREAD_SUSPEND_RESUME: u32 = 0x2;
+pub(super) const THREAD_GET_CONTEXT: u32 = 0x8;
 pub(super) const THREAD_SET_CONTEXT: u32 = 0x10;
 const THREAD_SET_INFORMATION: u32 = 0x20;
 const THREAD_QUERY_INFORMATION: u32 = 0x40;
@@ -256,7 +257,7 @@ const THREAD_TIMES: u32 = 1;
 
 /// NtQueryInformationThread(thread, class, out, length, out length):
 /// ThreadBasicInformation (class 0), ThreadTimes (1), ThreadPriorityBoost
-/// (14) and the notes.
+/// (14), the notes and THREAD_CYCLES.
 pub fn query_information_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, class, buf, len, out_len) = (arg(f, 0)?, arg(f, 1)? as u32, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
     let t = thread_with(p, h, THREAD_QUERY_ANY)?;
@@ -272,6 +273,13 @@ pub fn query_information_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResu
         b[16..24].copy_from_slice(&super::process::ticks_100ns(k).to_le_bytes());
         b[24..32].copy_from_slice(&super::process::ticks_100ns(u).to_le_bytes());
         return reply(buf, &b, out_len);
+    }
+    if class == THREAD_CYCLES {
+        if len != 8 {
+            return Err(INFO_LENGTH_MISMATCH);
+        }
+        let (k, u) = t.times();
+        return reply(buf, &(k + u).to_le_bytes(), out_len);
     }
     if let Some(answer) = t.user.as_ref().and_then(|u| u.notes.query(class, buf, len, out_len)) {
         return answer;
