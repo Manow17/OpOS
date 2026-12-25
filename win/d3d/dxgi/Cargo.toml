@@ -1,0 +1,25 @@
+[package]
+name = "opos-d3d-dxgi"
+description = "DXGI: factories, adapters, outputs and swap chains (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[features]
+# On Windows: the layer over plain memory and threads.
+host = ["opos-d3d-common/host"]
+
+[dependencies]
+opos-winabi = { path = "../../abi" }
+opos-com = { path = "../../com" }
+opos-gputypes = { path = "../../../gpu/types" }
+opos-gpu = { path = "../../../gpu/layer" }
+opos-d3d-abi = { path = "../abi" }
+opos-d3d-common = { path = "../common" }
+
+[dev-dependencies]
+opos-gpu = { path = "../../../gpu/layer", features = ["host"] }

@@ -1,5 +1,5 @@
 //! A test: the definitions in the tree are those of ARCHITECTURE.md's "The
-//! shared interfaces".
+//! shared interfaces" (Phase 8) and "Phase 9's interfaces".
 //!
 //! Both sides are cut into words and read as items: constants, types, public
 //! fields in their order, enumerations, the functions of traits and of
@@ -7,11 +7,14 @@
 //! not count, nor do the path before a name, `mut` on a parameter and an
 //! underscore before its name.
 
-use super::waits::rust_files;
+use crate::gpu::waits::rust_files;
 use std::fs;
 
-/// Each Rust block of the section: words only it has, and where its items are.
-const BLOCKS: &[(&str, &[&str])] = &[
+/// A section's heading, and each of its Rust blocks: words only it has, and
+/// where its items are.
+type Section = (&'static str, &'static [(&'static str, &'static [&'static str])]);
+const SECTIONS: &[Section] = &[("### The shared interfaces", PHASE_8), ("### Phase 9's interfaces", PHASE_9)];
+const PHASE_8: &[(&str, &[&str])] = &[
     ("pub const GPU: &str", &["win/abi/src"]),
     ("pub struct PresentMemory", &["win/abi/src"]),
     ("pub trait Engine", &["kernel/src/gpu"]),
@@ -27,6 +30,20 @@ const BLOCKS: &[(&str, &[&str])] = &[
     ("pub trait Renderer", &["desktop/compositor/src", "desktop/gfx/src"]),
     ("pub struct Case", &["gpu/scenes/src"]),
 ];
+const PHASE_9: &[(&str, &[&str])] = &[
+    ("pub struct Middle", &["gpu/types/src"]),
+    ("pub struct CallMore", &["gpu/shader/src"]),
+    ("pub struct Cut", &["gpu/tess/src"]),
+    ("pub enum Checks", &["gpu/layer/src"]),
+    ("pub trait Stub", &["win/d3d/abi/src"]),
+    ("pub struct Gpu", &["win/d3d/common/src"]),
+    ("pub trait Draws", &["win/d3d/dxgi/src"]),
+    ("pub struct Input<", &["win/d3d/hlsl/src"]),
+];
+
+/// What Phase 9's section tells only the additions of, and what they are
+/// added to in the tree: each part must be there, among others.
+const GAINS: &[(&str, &str)] = &[("enum Command", "enum Command"), ("trait Backend", "trait Backend"), ("struct CallMore", "struct Call"), ("struct HelpMore", "struct Help")];
 
 /// An item: what it is with its name (and the modules around it), and what
 /// must be the same.
@@ -327,10 +344,33 @@ fn parse(source: &str) -> Vec<Item> {
     out
 }
 
-/// What of `document` is not in `tree` as it stands.
-fn differences(document: &str, tree: &[Item]) -> Vec<String> {
+/// The fields, functions or variants in an item's `value`.
+fn parts(value: &str) -> Vec<String> {
+    let value = value.split_once("{ ").and_then(|(_, v)| v.strip_suffix(" }")).unwrap_or(value);
+    let (mut out, mut depth) = (vec![String::new()], 0);
+    for word in value.split(' ') {
+        // The `]` behind `repr (C)` opened nothing here.
+        depth = (depth + i32::from(["(", "[", "{"].contains(&word)) - i32::from([")", "]", "}"].contains(&word))).max(0);
+        if depth == 0 && [",", "|"].contains(&word) || word.ends_with(',') {
+            out.last_mut().unwrap().push_str(word.trim_end_matches([',', '|']));
+            out.push(String::new());
+        } else {
+            out.last_mut().unwrap().push_str(&format!("{word} "));
+        }
+    }
+    out.into_iter().map(|p| p.trim().to_string()).collect()
+}
+
+/// What of `document` is not in `tree` as it stands; what `gains` names only
+/// has to be among the tree's.
+fn differences(document: &str, tree: &[Item], gains: &[(&str, &str)]) -> Vec<String> {
     let mut wrong = Vec::new();
     for (name, value) in parse(document).into_iter().chain(parse(&in_comments(document))) {
+        if let Some((_, whole)) = gains.iter().find(|(gain, _)| *gain == name) {
+            let has: Vec<String> = tree.iter().filter(|(n, _)| n == whole).flat_map(|(_, v)| parts(v)).collect();
+            wrong.extend(parts(&value).into_iter().filter(|p| !has.contains(p)).map(|p| format!("{name}: {p}: not in the tree's {whole}")));
+            continue;
+        }
         let same: Vec<&Item> = tree.iter().filter(|(n, _)| *n == name || n.strip_suffix(name.as_str()).is_some_and(|m| m.ends_with("::"))).collect();
         if same.is_empty() {
             wrong.push(format!("{name}: not in the tree"));
@@ -345,19 +385,22 @@ fn differences(document: &str, tree: &[Item]) -> Vec<String> {
 fn the_tree_has_the_documents_definitions() {
     let root = crate::root();
     let text = fs::read_to_string(root.join("docs/ARCHITECTURE.md")).unwrap().replace('\r', "");
-    let section = text.split_once("### The shared interfaces\n").and_then(|(_, t)| t.split_once("### What tests it")).expect("the section").0;
-    let blocks: Vec<&str> = section.split("```rust\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
-    assert_eq!(blocks.len(), BLOCKS.len(), "the document has another number of blocks");
     let mut wrong = Vec::new();
-    for (mark, folders) in BLOCKS {
-        let found: Vec<&&str> = blocks.iter().filter(|b| b.contains(mark)).collect();
-        assert_eq!(found.len(), 1, "blocks with {mark:?}");
-        let mut sources = Vec::new();
-        for folder in *folders {
-            rust_files(&root.join(folder), &mut sources).unwrap();
+    for (heading, marks) in SECTIONS {
+        let section = text.split_once(&format!("\n{heading}\n")).and_then(|(_, t)| t.split_once("\n### ")).expect(heading).0;
+        let blocks: Vec<&str> = section.split("```rust\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
+        assert_eq!(blocks.len(), marks.len(), "{heading} has another number of blocks");
+        let gains = if *heading == SECTIONS[1].0 { GAINS } else { &[] };
+        for (mark, folders) in *marks {
+            let found: Vec<&&str> = blocks.iter().filter(|b| b.contains(mark)).collect();
+            assert_eq!(found.len(), 1, "{heading}: blocks with {mark:?}");
+            let mut sources = Vec::new();
+            for folder in *folders {
+                rust_files(&root.join(folder), &mut sources).unwrap();
+            }
+            let tree: Vec<Item> = sources.iter().flat_map(|s| parse(s)).collect();
+            wrong.extend(differences(found[0], &tree, gains).into_iter().map(|w| format!("{w}  (in {})", folders.join(", "))));
         }
-        let tree: Vec<Item> = sources.iter().flat_map(|s| parse(s)).collect();
-        wrong.extend(differences(found[0], &tree).into_iter().map(|w| format!("{w}  (in {})", folders.join(", "))));
     }
     assert!(wrong.is_empty(), "{} definitions differ from ARCHITECTURE.md:\n{}", wrong.len(), wrong.join("\n"));
 }
@@ -396,7 +439,7 @@ pub enum E { One, Two { a: u32, }, }
 pub trait T: Send { fn f(&self, a: Vec<(u8, u8)>) { } }
 pub mod m { pub const K: u32 = 1; }
 impl C { pub const fn seen(&self) -> &Region { &self.r } }";
-    assert_eq!(differences(document, &parse(tree)), [""; 0]);
+    assert_eq!(differences(document, &parse(tree), &[]), [""; 0]);
     for (from, to, name) in [
         ("usize = 4", "usize = 5", "const N"),
         ("pub x: u32", "pub x: i32", "struct A"),
@@ -412,7 +455,30 @@ impl C { pub const fn seen(&self) -> &Region { &self.r } }";
         ("-> &Region", "-> Region", "C fn seen"),
     ] {
         assert_eq!(tree.matches(from).count(), 1, "{from}");
-        let wrong = differences(document, &parse(&tree.replace(from, to)));
+        let wrong = differences(document, &parse(&tree.replace(from, to)), &[]);
         assert!(wrong.iter().any(|w| w.starts_with(&format!("{name}:"))), "{from} to {to}: {wrong:?}");
+    }
+}
+
+#[test]
+fn a_missing_gain_is_noticed() {
+    let document = "pub enum Command { Topology(Topology), Fill { a: u32, b: [u8; 4] } }
+pub trait Back { fn code(&self, a: u32, b: u32) -> u32; }
+#[repr(C)] pub struct More { pub at: fn(a: u32, b: u32), pub stop: *const u32 }";
+    let tree = "pub enum Command { Draw { x: u32 }, Topology(Topology), Fill { a: u32, b: [u8; 4] } }
+pub trait Back { fn info(&self); fn code(&self, a: u32, b: u32) -> u32; }
+#[repr(C)] pub struct Whole { pub first: u32, pub at: fn(a: u32, b: u32), pub stop: *const u32 }";
+    let gains = [("enum Command", "enum Command"), ("trait Back", "trait Back"), ("struct More", "struct Whole")];
+    assert_eq!(differences(document, &parse(tree), &gains), [""; 0]);
+    for (from, to, name) in [
+        ("Topology(Topology), ", "", "enum Command"),
+        ("a: u32, b: [u8; 4]", "a: u32, b: [u8; 5]", "enum Command"),
+        ("fn code", "fn node", "trait Back"),
+        ("fn(a: u32, b: u32)", "fn(a: u32, b: u64)", "struct More"),
+        ("#[repr(C)]", "", "struct More"),
+    ] {
+        assert_eq!(tree.matches(from).count(), 1, "{from}");
+        let wrong = differences(document, &parse(&tree.replace(from, to)), &gains);
+        assert!(wrong.iter().any(|w| w.starts_with(&format!("{name}: "))), "{from} to {to}: {wrong:?}");
     }
 }

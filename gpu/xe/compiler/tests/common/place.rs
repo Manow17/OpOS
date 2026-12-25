@@ -126,7 +126,7 @@ impl Place {
             samplers: core::ptr::null(),
             shared: self.shared.as_mut_ptr().cast(),
             scratch: scratch.as_mut_ptr().cast(),
-            help,
+            ..Call::new(help)
         };
         // SAFETY: everything the shader looks at is there.
         unsafe { program.run(&mut call) };
@@ -190,4 +190,4 @@ unsafe extern "C" fn size(_: *const Call, _: L, _: L, _: u32, out: *mut Lanes) {
 unsafe extern "C" fn barrier(_: *const Call) {}
 
 /// Notes which views are asked for texels.
-static ASK: Help = Help { sample, fetch, write, atomic, size, barrier };
+static ASK: Help = Help { sample, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };

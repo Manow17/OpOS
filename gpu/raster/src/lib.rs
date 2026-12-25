@@ -47,6 +47,7 @@ mod cover;
 mod depth;
 mod fetch;
 mod math;
+mod patch;
 mod pixel;
 mod plan;
 mod round;

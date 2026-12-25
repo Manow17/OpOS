@@ -7,8 +7,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use opos_gputypes::shader::Shader;
 use opos_gputypes::{
-    BackQueue, Backend, Command, ComputeDesc, Error, Format, GraphicsDesc, Info, Layout, Memory, Pipeline, Purpose, Ready, SAMPLER_BYTES, SamplerDesc, TextureDesc, VIEW_BYTES, ViewDesc, Viewport,
+    BackQueue, Backend, Code, Codes, Command, ComputeDesc, Error, Format, GraphicsDesc, Info, Layout, Memory, Pipeline, Purpose, Ready, SAMPLER_BYTES, SamplerDesc, TextureDesc, VIEW_BYTES, ViewDesc, Viewport,
 };
 
 /// How a marker begins after which one command may leave no trace.
@@ -134,11 +135,14 @@ impl Backend for Wrong {
     fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error> {
         self.back.sampler(desc, out)
     }
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
-        self.back.graphics(desc)
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        self.back.code(shader)
     }
-    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
-        self.back.compute(desc)
+    fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
+        self.back.graphics(desc, codes)
+    }
+    fn compute(&self, desc: &ComputeDesc, code: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
+        self.back.compute(desc, code)
     }
     fn translate(&self, queue: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {
         if self.over.swap(true, Ordering::Relaxed) {

@@ -154,6 +154,7 @@ fn strips(device: &Device, list: &mut List, target: &Texture, vertex: Shader, pi
     let keep = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
     list.push(Command::Pipeline(device.graphics(&GraphicsDesc {
         vertex: Arc::new(vertex),
+        middle: None,
         pixel: Some(Arc::new(opos_shader::read(pixel)?)),
         elements,
         topology: Topology::TriangleStrip,

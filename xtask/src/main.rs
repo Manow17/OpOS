@@ -1,6 +1,9 @@
 //! OpOS build tool. Run `cargo xtask help`.
 
 mod ctests;
+mod d3d;
+#[cfg(test)]
+mod definitions;
 mod fat;
 mod gpu;
 mod gui;
@@ -238,6 +241,15 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-uxtheme", "uxtheme"),
     ("opos-rpcrt4", "rpcrt4"),
     ("opos-userenv", "userenv"),
+    ("opos-opd3d", "opd3d"),
+    ("opos-dxgi", "dxgi"),
+    ("opos-d3d11", "d3d11"),
+    ("opos-d3d12", "d3d12"),
+    ("opos-d3d9", "d3d9"),
+    ("opos-d3d10", "d3d10"),
+    ("opos-d3d10_1", "d3d10_1"),
+    ("opos-d3d10core", "d3d10core"),
+    ("opos-d3dcompiler_47", "d3dcompiler_47"),
 ];
 const USER_TARGET: &str = "x86_64-pc-windows-msvc";
 /// User-mode code is Windows-format (PE32+), linked with Rust's bundled
@@ -415,6 +427,7 @@ const HOST_TESTS: &[(&str, &[&str])] = &[
     ("Graphics layer tests on the host (lists and their rules, lifetimes, the scenes against WARP's pictures, the exit tests' programs, the compositor's GPU renderer, the crew)", &["opos-gpu", "opos-gpuscenes", "opos-gpu-apps", "opos-render-gpu", "opos-crew"]),
     ("Intel Xe-LP tests on the host (encodings, the compiler, state and batches, the driver on the model of the engine, the simulator)", &["opos-xe-isa", "opos-xe-compiler", "opos-xe-user", "opos-xe", "opos-xe-model", "opos-xe-eu"]),
     ("Direct3D shader tests on the host (the container, the bytecode of models 1 to 6 read into the shader form, the tessellator, the HLSL compiler)", &["opos-dxcontainer", "opos-dxbc", "opos-dxil", "opos-sm3", "opos-tess", "opos-hlsl"]),
+    ("Direct3D tests on the host (tables and objects as programs call them, what the runtimes share, DXGI, Direct3D 9 to 12 over the layer, the compiler's functions)", &["opos-d3d-abi", "opos-d3d-common", "opos-d3d-dxgi", "opos-d3d-d3d11", "opos-d3d-d3d12", "opos-d3d-d3d9", "opos-d3d-compiler"]),
     ("Screen data tests on the host (EDID)", &["opos-edid"]),
     ("Probe stick tests on the host (the QR code against the standard's tables, pages in any order, the list of registers)", &["opos-probe"]),
     ("Runtime library tests on the host (formatting and scanning, mathematics, the heap, PE files and resources, unwinding, locales, DLL names; the allocator of the DLLs)", &["opos-rtl", "opos-dllmem"]),
@@ -482,7 +495,7 @@ fn host_tests() -> Result<String, String> {
 
 /// The steps in QEMU that run at the same time: together they take as long
 /// as the longest.
-const SIDE_BY_SIDE: &[&str] = &["kernel", "gpu-kernel", "gpu", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install", "pads"];
+const SIDE_BY_SIDE: &[&str] = &["kernel", "gpu-kernel", "gpu", "network-1", "network-2", "desktop-vga", "desktop-virtio", "install", "pads", "d3d"];
 /// The steps that then run alone, in this order: the shell's measures how
 /// idle the machine is, a busy PC leaves gaps in the sound step's
 /// recordings, and the Windows programs' fills the PC by itself.
@@ -547,6 +560,7 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
         "gpu-kernel" => report = gpu::kernel::step(&q, &dir)?,
         // The GPU in programs and on the desktop.
         "gpu" => report = gpu::step(&gpu::Run { q: &q, iso: &iso, dir: &dir })?,
+        "d3d" => report = d3d::step()?,
         // The network: the stack against the harness's peer and slirp.
         "network-1" => network_run(&q, &iso, &dir, &mut report, 0)?,
         "network-2" => network_run(&q, &iso, &dir, &mut report, 1)?,

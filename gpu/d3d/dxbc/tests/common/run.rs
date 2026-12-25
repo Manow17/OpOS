@@ -69,7 +69,7 @@ impl Turn {
             samplers: at.2,
             shared: at.3,
             scratch: self.scratch.as_mut_ptr().cast(),
-            help: &help,
+            ..Call::new(&help)
         };
         // SAFETY: everything above is as large as the form allows, and the
         // world outlives the call.
@@ -79,7 +79,7 @@ impl Turn {
 }
 
 fn copy(h: &Help) -> Help {
-    Help { sample: h.sample, fetch: h.fetch, write: h.write, atomic: h.atomic, size: h.size, barrier: h.barrier }
+    Help { sample: h.sample, fetch: h.fetch, write: h.write, atomic: h.atomic, size: h.size, barrier: h.barrier, ..opos_shader::run::REFUSED }
 }
 
 pub fn word(bytes: &[u8], at: usize) -> u32 {

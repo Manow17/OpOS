@@ -30,11 +30,24 @@ pub trait Backend: Send + Sync {
     fn unbind(&self, memory: &Memory);
     fn view(&self, desc: &ViewDesc, out: &mut [u8; VIEW_BYTES]) -> Result<(), Error>;
     fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error>;
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error>;
-    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error>;
+    /// The slow part. Any thread.
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error>;
+    /// Microseconds, where the codes need nothing of the state.
+    fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error>;
+    fn compute(&self, desc: &ComputeDesc, code: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error>;
     /// Called by `List::finish`, on its thread, with commands that were checked.
     fn translate(&self, queue: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error>;
     fn queue(&self, kind: u32) -> Result<Box<dyn BackQueue>, Error>;
+}
+/// A shader as a back end compiled it, with no state in it.
+pub trait Code: Send + Sync { fn any(&self) -> &dyn core::any::Any; }
+/// The codes of a description's shaders, in its order.
+pub struct Codes<'a> {
+    pub vertex: &'a Arc<dyn Code>,
+    pub hull: Option<[&'a Arc<dyn Code>; 2]>,
+    pub domain: Option<&'a Arc<dyn Code>>,
+    pub geometry: Option<&'a Arc<dyn Code>>,
+    pub pixel: Option<&'a Arc<dyn Code>>,
 }
 /// A list as the back end runs it.
 pub trait Ready: Send + Sync { fn any(&self) -> &dyn core::any::Any; }

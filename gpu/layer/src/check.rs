@@ -258,6 +258,8 @@ impl<'a> Checker<'a> {
                 need(from.offset.is_multiple_of(8) && from.size >= 8, "a condition of eight bytes")?;
                 self.buffer(from, Use::Indirect)
             }
+            // Piece 9 writes the rules for the first and the last two, 10 for the others.
+            Command::Topology(_) | Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => Err(Error::Unsupported),
         }
     }
 
@@ -490,7 +492,7 @@ impl<'a> Checker<'a> {
     }
 
     fn query(&self, kind: QueryKind, to: &Buffer) -> Result<(QueryKind, usize, u64), Error> {
-        if kind == QueryKind::Time && self.core.back.info().timer == 0 {
+        if kind == QueryKind::Time && self.core.back.info().timer == 0 || matches!(kind, QueryKind::Output(_)) {
             return Err(Error::Unsupported);
         }
         self.core.buffer(to)?;

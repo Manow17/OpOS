@@ -229,6 +229,7 @@ impl<'a> Kit<'a> {
         let keep = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
         GraphicsDesc {
             vertex: shader(vertex),
+            middle: None,
             pixel: (!pixel.is_empty()).then(|| shader(pixel)),
             elements: if vertex == "v_color" { COLOR.to_vec() } else { Vec::new() },
             topology: Topology::TriangleStrip,

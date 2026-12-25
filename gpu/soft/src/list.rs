@@ -109,6 +109,8 @@ impl List {
 fn translate(command: &Command) -> Result<Option<Step>, Error> {
     Ok(Some(match command {
         Command::Barrier { .. } | Command::Marker(_) => return Ok(None), // steps run one after another
+        // Pieces 9 and 10.
+        Command::Topology(_) | Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => return Err(Error::Unsupported),
         Command::Pipeline(p) => {
             if !p.any().is::<Graphics>() && !p.any().is::<Compute>() {
                 return Err(Error::Invalid("a pipeline of another back end"));

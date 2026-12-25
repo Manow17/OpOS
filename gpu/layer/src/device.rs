@@ -5,14 +5,15 @@ use crate::base::Core;
 use crate::desc::{self, need};
 use crate::fence::Fence;
 use crate::heap::{SamplerHeap, ViewHeap};
-use crate::list::List;
+use crate::list::{Checks, List};
 use crate::pipeline::{self, Made};
 use crate::queue::{Queue, Running};
 use crate::sync::Lock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_gputypes::backend::{Backend, Info, Purpose, System};
-use opos_gputypes::{Buffer, ComputeDesc, Dimension, Error, Format, GraphicsDesc, Layout, Memory, Pipeline, Texture, TextureDesc, usage};
+use opos_gputypes::shader::Shader;
+use opos_gputypes::{Buffer, ComputeDesc, Dimension, Error, Format, GraphicsDesc, Layout, Memory, Pipeline, SAMPLER_BYTES, SamplerDesc, Texture, TextureDesc, VIEW_BYTES, ViewDesc, usage};
 use opos_winabi::gpu as abi;
 
 /// How long a device whose last handle goes waits for what was submitted.
@@ -175,7 +176,7 @@ impl Device {
         let core = self.core();
         core.well()?;
         let facts = pipeline::graphics(core, desc)?;
-        let back = self.inner.make(|| core.heed(core.back.graphics(desc)))?;
+        let back = self.inner.make(|| core.heed(pipeline::made(&*core.back, desc)))?;
         Ok(Arc::new(Made { core: core.clone(), back, facts: Arc::new(facts) }))
     }
 
@@ -183,15 +184,41 @@ impl Device {
         let core = self.core();
         core.well()?;
         let facts = pipeline::compute(core, desc)?;
-        let back = self.inner.make(|| core.heed(core.back.compute(desc)))?;
+        let back = self.inner.make(|| core.heed(core.back.code(&desc.shader).and_then(|code| core.back.compute(desc, &code))))?;
         Ok(Arc::new(Made { core: core.clone(), back, facts: Arc::new(facts) }))
+    }
+
+    /// Compiles ahead, on any thread. The same Arc is compiled once, by
+    /// this or by the first pipeline that names it. (Piece 9.)
+    pub fn prepare(&self, _shader: &Arc<Shader>) -> Result<(), Error> {
+        Err(Error::Unsupported)
+    }
+
+    /// A heap whose entries the layer does not know: only `Hold::Nothing`
+    /// lists use it. Written with `pack_*`, copied with memcpy. (Piece 9.)
+    pub fn plain_heap(&self, _purpose: Purpose, _bytes: u64) -> Result<Arc<Memory>, Error> {
+        Err(Error::Unsupported)
+    }
+
+    /// (Piece 9.)
+    pub fn pack_view(&self, _desc: &ViewDesc) -> Result<[u8; VIEW_BYTES], Error> {
+        Err(Error::Unsupported)
+    }
+
+    /// (Piece 9.)
+    pub fn pack_sampler(&self, _desc: &SamplerDesc) -> Result<[u8; SAMPLER_BYTES], Error> {
+        Err(Error::Unsupported)
     }
 
     // ------------------------------------------------ work and its end ----
 
     /// A list for queues of a kind (QUEUE_*).
     pub fn list(&self, queue: u32, hold: Hold) -> List {
-        List::new(&self.inner, queue, hold)
+        self.list_with(queue, hold, Checks::Full)
+    }
+
+    pub fn list_with(&self, queue: u32, hold: Hold, checks: Checks) -> List {
+        List::new(&self.inner, queue, hold, checks)
     }
 
     pub fn queue(&self, kind: u32) -> Result<Queue, Error> {

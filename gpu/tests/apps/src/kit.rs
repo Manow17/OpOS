@@ -51,6 +51,7 @@ pub fn depth_test(test: Option<Compare>) -> Depth {
 pub fn plain(vertex: alloc::sync::Arc<opos_shader::Shader>, pixel: alloc::sync::Arc<opos_shader::Shader>) -> GraphicsDesc {
     GraphicsDesc {
         vertex,
+        middle: None,
         pixel: Some(pixel),
         elements: Vec::new(),
         topology: Topology::Triangles,

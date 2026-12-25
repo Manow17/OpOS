@@ -7,8 +7,9 @@ use crate::format::Kind;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use opos_gputypes::backend::{Backend, Codes};
 use opos_gputypes::shader::{Bound, Op, Place, Shader, Stage, Sys, Type};
-use opos_gputypes::{Blend, ComputeDesc, Depth, Error, Factor, Format, GraphicsDesc, Pipeline, StencilFace, StencilOp, usage};
+use opos_gputypes::{Blend, ComputeDesc, Depth, Error, Factor, Format, GraphicsDesc, Pipeline, StencilFace, StencilOp, Topology, usage};
 
 /// A place in a heap that a shader reaches: `root[table] + index`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,7 +114,28 @@ impl Reach {
     }
 }
 
+/// The back end's pipeline: each shader compiled, then put together.
+pub fn made(back: &dyn Backend, d: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    let code = |s: &Option<Arc<Shader>>| s.as_ref().map(|s| back.code(s)).transpose();
+    let vertex = back.code(&d.vertex)?;
+    let middle = d.middle.clone().unwrap_or_default();
+    let hull = middle.hull.map(|[point, patch]| Ok::<_, Error>([back.code(&point)?, back.code(&patch)?])).transpose()?;
+    let (domain, geometry, pixel) = (code(&middle.domain)?, code(&middle.geometry)?, code(&d.pixel)?);
+    let hull = hull.as_ref().map(|[point, patch]| [point, patch]);
+    back.graphics(d, &Codes { vertex: &vertex, hull, domain: domain.as_ref(), geometry: geometry.as_ref(), pixel: pixel.as_ref() })
+}
+
+/// Topologies that need no stage between the vertices and the rasterizer.
+pub fn simple(t: Topology) -> bool {
+    use Topology::*;
+    matches!(t, Points | Lines | LineStrip | Triangles | TriangleStrip | TriangleFan)
+}
+
 pub fn graphics(core: &Core, d: &GraphicsDesc) -> Result<PipelineFacts, Error> {
+    // Pieces 10 and 11 write the rules for these.
+    if d.middle.is_some() || !simple(d.topology) {
+        return Err(Error::Unsupported);
+    }
     let mut reach = Reach::default();
     reach.add(core, &d.vertex, Stage::Vertex)?;
     if let Some(pixel) = &d.pixel {

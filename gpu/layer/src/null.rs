@@ -10,7 +10,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use opos_gputypes::backend::{BackQueue, Backend, Info, Point, Purpose, Ready, System};
+use opos_gputypes::backend::{BackQueue, Backend, Code, Codes, Info, Point, Purpose, Ready, System};
+use opos_gputypes::shader::Shader;
 use opos_gputypes::{
     Command, ComputeDesc, Error, Format, GraphicsDesc, Layout, Memory, MipPlace, Pipeline, SAMPLER_BYTES, SamplerDesc, TextureDesc, VIEW_BYTES, ViewDesc, usage,
 };
@@ -57,6 +58,12 @@ impl Ready for Probe {
 }
 
 impl Pipeline for Nothing {
+    fn any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl Code for Nothing {
     fn any(&self) -> &dyn Any {
         self
     }
@@ -123,11 +130,15 @@ impl Backend for Null {
         Ok(())
     }
 
-    fn graphics(&self, _: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn code(&self, _: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
         Ok(Arc::new(Nothing))
     }
 
-    fn compute(&self, _: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn graphics(&self, _: &GraphicsDesc, _: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
+        Ok(Arc::new(Nothing))
+    }
+
+    fn compute(&self, _: &ComputeDesc, _: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
         Ok(Arc::new(Nothing))
     }
 

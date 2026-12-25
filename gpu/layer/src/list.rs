@@ -10,6 +10,17 @@ use alloc::vec::Vec;
 use opos_gputypes::backend::Ready;
 use opos_gputypes::{Attachment, Command, Error, IndirectArg, Part, Pipeline, Texture, Viewport};
 
+/// What a list is held to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Checks {
+    /// Every rule: the first mistake comes out of `finish`.
+    Full,
+    /// Only what keeps reads and writes inside memory. A command that breaks
+    /// that is left out, the rest is drawn; barriers are never refused.
+    /// (Piece 9: until then `finish` says `Unsupported`.)
+    Safe,
+}
+
 /// Records commands; the first mistake comes out of [`List::finish`], where
 /// they are checked and translated, on the thread that calls it.
 ///
@@ -30,8 +41,8 @@ pub struct List {
 }
 
 impl List {
-    pub(crate) fn new(device: &Arc<Inner>, queue: u32, hold: Hold) -> List {
-        List { core: device.core.clone(), device: Arc::downgrade(device), queue, hold, commands: Vec::new(), made: Vec::new(), mistake: None }
+    pub(crate) fn new(device: &Arc<Inner>, queue: u32, hold: Hold, checks: Checks) -> List {
+        List { core: device.core.clone(), device: Arc::downgrade(device), queue, hold, commands: Vec::new(), made: Vec::new(), mistake: (checks == Checks::Safe).then_some(Error::Unsupported) }
     }
 
     pub fn push(&mut self, command: Command) {

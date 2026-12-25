@@ -203,6 +203,7 @@ pub fn draw(c: &Case) -> Result<Vec<[f32; 4]>, Refused> {
         };
         let state = GraphicsDesc {
             vertex: joined.clone(),
+            middle: None,
             pixel: Some(pixel.clone()),
             elements: elements.clone(),
             topology,
