@@ -3,7 +3,7 @@
 //! A program is one while all of this is so:
 //!
 //! * the window in front is its own, and the chain that shows is of that
-//!   window or of one inside it;
+//!   window or of one of its own inside it;
 //! * the chain's window covers the whole screen, or the user's list says
 //!   that the program is always a game;
 //! * a picture came within the last [`QUIET_US`];
@@ -19,9 +19,10 @@
 //! can change them.
 //!
 //! What it does: [`crate::sched::favour`] holds back what other programs do
-//! in the background, and the compositor, the shell and what the user starts
-//! from it come before every program. [`crate::gpu`] lets the game's jobs go
-//! first. A game that is no longer in front is a program in the background
+//! in the background, and the compositor and the shell come before every
+//! program. What the user starts from the shell may open: it is level with
+//! the busiest program until it has used [`OPENS_US`]. [`crate::gpu`] lets the
+//! game's jobs go first. A game that is no longer in front is a program in the background
 //! itself, for as long as it lives: one that only pretended cannot keep the
 //! user from ending it.
 //!
@@ -43,7 +44,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_winabi::user::HSHELL_OPOS_FULLSCREEN;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const SWITCH: &str = "\\Registry\\User\\.DEFAULT\\Software\\Microsoft\\GameBar";
 const LIST: &str = "\\Registry\\User\\.DEFAULT\\Software\\OpOS\\GameMode\\Programs";
@@ -53,9 +54,11 @@ const REG_DWORD: u32 = 4;
 const QUIET_US: u64 = 10_000_000;
 /// How soon a program that was found to be no game is looked at again.
 const AGAIN_US: u64 = 250_000;
-/// How long a program the shell started comes before others, in FILETIME's
-/// units: it is to open over any game.
+/// How long a program the shell started is new, in FILETIME's units, and how
+/// much of the processors' time it may use as such: it is to open over any
+/// game, but not to stop one.
 const NEW: u64 = 10 * 10_000_000;
+const OPENS_US: u64 = 1_000_000;
 /// It ends programs, the game too: it is never held back.
 const TASK_MANAGER: &str = "C:\\Windows\\System32\\taskmgr.exe";
 /// Longest line of parents looked at.
@@ -74,9 +77,11 @@ struct Table {
     roles: BTreeMap<u64, Role>,
     /// The role of a process that is not among them, unless its parent is.
     others: Role,
+    /// Whose children are the desktop's too (0: nobody's).
+    desktop: u64,
 }
 
-static TABLE: SpinLock<Table> = SpinLock::new(Table { game: None, roles: BTreeMap::new(), others: Role::Apart });
+static TABLE: SpinLock<Table> = SpinLock::new(Table { game: None, roles: BTreeMap::new(), others: Role::Apart, desktop: 0 });
 /// Somebody is held back.
 static HOLDS: AtomicBool = AtomicBool::new(false);
 
@@ -88,8 +93,9 @@ static LOOK_FROM: AtomicU64 = AtomicU64::new(0);
 
 static WOKEN: AtomicBool = AtomicBool::new(false);
 static SLEEPS: WaitQueue = WaitQueue::new();
-/// The window the shell was last told covers the screen.
-static COVERS: AtomicU32 = AtomicU32::new(0);
+/// The window the shell was last told covers the screen; above that the
+/// window that was the last to register for such messages.
+static COVERS: AtomicU64 = AtomicU64::new(0);
 
 /// The program in Game Mode.
 pub fn game() -> Option<Game> {
@@ -117,13 +123,20 @@ pub fn start() {
 
 /// Another picture of `window`'s chain shows.
 pub fn presented(wm: &Wm, window: u64) {
-    let root = wm.root(window as u32);
-    if !leading(wm).any(|w| w.hwnd == root) {
+    let leads = |window: u64| own_root(wm, window).is_some_and(|r| leading(wm).any(|w| w.hwnd == r.hwnd));
+    if !leads(window) {
         return;
     }
     let now = cpu::rdtsc();
-    SHOWN.store(window, Ordering::Relaxed);
-    SHOWN_AT.store(now, Ordering::Release);
+    // A small picture beside one that covers the screen does not count: the
+    // game is found by the large one, whichever came last.
+    let whole = |window: u64| wm.get(window).is_some_and(|w| wm.visible(w.hwnd) && covers(wm.screen_rects(w).1, wm::screen()));
+    let before = SHOWN.load(Ordering::Relaxed);
+    let stays = before != window && !is_quiet(now) && leads(before) && whole(before) && !whole(window);
+    if !stays {
+        SHOWN.store(window, Ordering::Relaxed);
+        SHOWN_AT.store(now, Ordering::Release);
+    }
     if now >= LOOK_FROM.load(Ordering::Relaxed) {
         LOOK_FROM.store(u64::MAX, Ordering::Relaxed);
         WOKEN.store(true, Ordering::Release);
@@ -137,14 +150,21 @@ pub fn newcomer(p: &Process, t: &Thread) {
     if !HOLDS.load(Ordering::Acquire) {
         return;
     }
-    let served = is_task_manager(p);
+    let manager = is_task_manager(p);
     // (Under the lock, so that nobody is held back after the end.)
     let table = TABLE.lock();
-    let known = table.roles.get(&p.pid).or_else(|| table.roles.get(&p.parent));
-    match known.copied().unwrap_or(table.others) {
+    let served = manager || is_desktop(p, table.desktop);
+    let role = table.roles.get(&p.pid).copied().unwrap_or_else(|| match table.roles.get(&p.parent) {
+        Some(Role::Served) => Role::Opening,
+        // (Or one that starts itself again and again would open for ever.)
+        Some(Role::Opening) => Role::Background,
+        other => other.copied().unwrap_or(table.others),
+    });
+    match role {
         _ if served => sched::set_standing(t, Standing::Lifted),
         Role::Apart => {}
         Role::Served => sched::set_standing(t, Standing::Lifted),
+        Role::Opening => sched::set_standing(t, Standing::Opening),
         // (It may be the one that feeds the sound.)
         Role::Sounding => sched::set_standing(t, Standing::Light),
         Role::Background => sched::set_standing(t, Standing::Lowered),
@@ -161,23 +181,33 @@ fn leading(wm: &Wm) -> impl Iterator<Item = &wm::Window> {
     core::iter::successors(front, move |w| owner(w)).take(GENERATIONS)
 }
 
+/// The top-level window that `window` is or is in, if one program has both:
+/// what another puts into a program's window makes neither a game.
+fn own_root(wm: &Wm, window: u64) -> Option<&wm::Window> {
+    let w = wm.get(window)?;
+    wm.get(u64::from(wm.root(w.hwnd))).filter(|r| r.pid == w.pid)
+}
+
+/// No picture came for long.
+fn is_quiet(now: u64) -> bool {
+    now.saturating_sub(SHOWN_AT.load(Ordering::Acquire)) > time::us_to_ticks(QUIET_US)
+}
+
 /// The process of the window that shows pictures in front, and whether it
 /// covers the screen.
 fn in_front(now: u64) -> Option<(u64, bool)> {
-    let quiet = now.saturating_sub(SHOWN_AT.load(Ordering::Acquire)) > time::us_to_ticks(QUIET_US);
     let watched = game().is_some() && looked_at();
     if watched {
         // It need not show anything now, nor at once when it is back.
         SHOWN_AT.fetch_max(now, Ordering::Release);
-    } else if quiet {
+    } else if is_quiet(now) {
         return None;
     }
     let screen = wm::screen();
     let m = WM.lock();
     let w = m.get(SHOWN.load(Ordering::Relaxed))?;
-    let root = m.root(w.hwnd);
-    let top = m.get(u64::from(root))?;
-    if !leading(&m).any(|l| l.hwnd == root) && !(watched && game().is_some_and(|g| g.pid == w.pid)) {
+    let top = own_root(&m, SHOWN.load(Ordering::Relaxed))?;
+    if !leading(&m).any(|l| l.hwnd == top.hwnd) && !(watched && game().is_some_and(|g| g.pid == w.pid)) {
         return None;
     }
     if w.chains.shown == 0 || top.style & WS_VISIBLE == 0 || top.style & WS_MINIMIZE != 0 {
@@ -239,7 +269,11 @@ pub fn full_screen(wm: &Wm) {
         shows && covers(w.window, screen) && !shells(w.pid)
     });
     let now = front.map_or(0, |w| w.hwnd);
-    if COVERS.swap(now, Ordering::Relaxed) != now {
+    // (A shell that has just come knows of none yet.)
+    let hook = wm.shell_hooks.last().map_or(0, |&h| u64::from(h));
+    let told = hook << 32 | u64::from(now);
+    let before = COVERS.swap(told, Ordering::Relaxed);
+    if before != told && (before as u32, now) != (0, 0) {
         wm.shell_post(HSHELL_OPOS_FULLSCREEN, now);
     }
 }
@@ -264,7 +298,10 @@ fn roles(game: Option<u64>, left: &[u64]) -> (BTreeMap<u64, Role>, Role) {
             let m = WM.lock();
             m.get(u64::from(m.foreground)).map(|w| w.pid)
         };
-        let held = |p: &&Arc<Process>| !is_task_manager(p) && left.iter().any(|&l| Some(l) != front && descends(p.pid, l));
+        // (Nor the program in front, if a game started it, and what that
+        // started.)
+        let ahead = |pid: u64, l: u64| front.is_some_and(|f| descends(f, l) && descends(pid, f));
+        let held = |p: &&Arc<Process>| !is_task_manager(p) && left.iter().any(|&l| descends(p.pid, l) && !ahead(p.pid, l));
         return (all.iter().filter(held).map(|p| (p.pid, Role::Background)).collect(), Role::Apart);
     }
     let owner = chain::looker();
@@ -280,8 +317,10 @@ fn roles(game: Option<u64>, left: &[u64]) -> (BTreeMap<u64, Role>, Role) {
         }
         let started_by_shell = owner != 0 && parents.get(&p.parent) == Some(&owner);
         let new = started_by_shell && now.saturating_sub(p.created) < NEW;
-        if is_desktop(p, owner) || new {
+        if is_desktop(p, owner) {
             Role::Served
+        } else if new && opens(p) {
+            Role::Opening
         } else if sounding.contains(&(p.pid as u32)) {
             Role::Sounding
         } else {
@@ -289,6 +328,12 @@ fn roles(game: Option<u64>, left: &[u64]) -> (BTreeMap<u64, Role>, Role) {
         }
     };
     (all.iter().map(|p| (p.pid, role(p))).collect(), Role::Background)
+}
+
+/// Whether a new program has not used up what it may use to open.
+fn opens(p: &Process) -> bool {
+    let used = p.times();
+    used.kernel + used.user < time::us_to_ticks(OPENS_US)
 }
 
 // --------------------------------------------------------- the thread ----
@@ -322,7 +367,7 @@ fn look(favour: &mut Favour, now: Option<u64>, left: &[u64]) {
         if before.map(|g| g.pid) != now {
             t.game = now.map(|pid| Game { pid, since: time::now_filetime() });
         }
-        (t.roles, t.others) = (roles.clone(), others);
+        (t.roles, t.others, t.desktop) = (roles.clone(), others, if now.is_some() { chain::looker() } else { 0 });
         HOLDS.store(holds, Ordering::Release);
         before != t.game
     };

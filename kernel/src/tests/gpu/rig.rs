@@ -143,7 +143,7 @@ unsafe impl Plain for Nothing {}
 /// A process whose thread never runs: the test makes its calls.
 pub struct Program {
     pub process: Arc<Process>,
-    _thread: Arc<Thread>,
+    thread: Arc<Thread>,
 }
 
 impl Program {
@@ -153,13 +153,18 @@ impl Program {
 
     pub fn named(name: &'static str) -> Result<Arc<Program>, String> {
         let (process, thread) = proc::spawn_suspended(name, 0).map_err(failed(name))?;
-        Ok(Arc::new(Program { process, _thread: thread }))
+        Ok(Arc::new(Program { process, thread }))
     }
 
     /// As if `parent` had started it.
     pub fn started_by(name: &'static str, parent: &Arc<Process>) -> Result<Arc<Program>, String> {
         let (process, thread, _) = proc::spawn_child(parent, name, proc::default_params(name), false, None, true, proc::ConsoleChoice::Detached, false).map_err(failed(name))?;
-        Ok(Arc::new(Program { process, _thread: thread }))
+        Ok(Arc::new(Program { process, thread }))
+    }
+
+    /// Lets its thread run after all.
+    pub fn run(&self) {
+        proc::resume_new_thread(self.thread.clone());
     }
 
     pub fn pid(&self) -> u64 {

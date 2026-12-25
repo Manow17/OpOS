@@ -7,6 +7,7 @@ use super::priority::{Crew, Rng, eventually, from_above, gets_to, ms, runs_at, s
 use super::{TestResult, Tests};
 use crate::arch::cpu;
 use crate::gui::gamemode;
+use crate::gui::queue::{self, Filter, Got};
 use crate::gui::wm::{self, WM, WS_VISIBLE};
 use crate::ntstatus::NtStatus;
 use crate::percpu;
@@ -18,6 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use opos_winabi::user::HSHELL_OPOS_FULLSCREEN;
 
 macro_rules! check {
     ($cond:expr, $($msg:tt)+) => {
@@ -35,12 +37,15 @@ pub const TESTS: Tests = &[
     ("favour_random_loads", random_loads),
     ("gamemode_which_program", which_program),
     ("gamemode_who_is_what", who_is_what),
+    ("gamemode_other_pictures", other_pictures),
+    ("gamemode_tells_a_new_shell", tells_a_new_shell),
 ];
 
 /// The roles in these tests: by the thread's name.
 fn by_name(t: &Thread) -> (Role, u64) {
     match t.name.as_str() {
         "served" => (Role::Served, 1),
+        "opens" => (Role::Opening, 1),
         "sound" => (Role::Sounding, 2),
         "hog" | "back" => (Role::Background, 3),
         "light" => (Role::Background, 4),
@@ -96,6 +101,7 @@ fn sorts_threads() -> TestResult {
         let light = crew.add("light", 8, None, doze);
         let sound = crew.add("sound", 10, None, doze);
         let served = crew.add("served", 8, None, doze);
+        let opens = crew.add("opens", 8, None, |run| run.spin());
         let game = crew.add("game", 8, None, |run| run.spin());
         // Another program's sound, which uses far more than a light thread.
         let music = crew.add("back", 8, None, |run| {
@@ -120,6 +126,7 @@ fn sorts_threads() -> TestResult {
         check!(looks_until(&mut favour, || light.standing() == Standing::Light && light.priority() == 8), "a light thread is {:?} at {}", light.standing(), light.priority());
         check!(looks_until(&mut favour, || sound.standing() == Standing::Sounds && sound.priority() == 16), "a sound's thread is {:?} at {}", sound.standing(), sound.priority());
         runs_at(&served, 16, 0, "a served thread")?;
+        runs_at(&opens, 15, 0, "a thread of a program that opens")?;
         check!(game.standing() == Standing::Own, "the game is {:?}", game.standing());
         runs_at(&game, 8, 0, "the game")?;
         for _ in 0..10 {
@@ -147,7 +154,7 @@ fn sorts_threads() -> TestResult {
         check!(looks_until(&mut favour, || lowered() >= 6), "{} of a crowd of 12 are held back", lowered());
         sched::set_multimedia(&music, None);
         favour.end();
-        for t in hogs.iter().map(|h| &h.0).chain([&turns, &light, &sound, &served, &game, &music]).chain(&crowd) {
+        for t in hogs.iter().map(|h| &h.0).chain([&turns, &light, &sound, &served, &opens, &game, &music]).chain(&crowd) {
             check!(t.standing() == Standing::Own, "{} is {:?} after the end", t.name, t.standing());
             runs_at(t, t.base_priority(), 2_000, "after the end")?;
         }
@@ -615,6 +622,15 @@ fn who_is_what() -> TestResult {
     check!(play.until(|| game().is_none())?, "another program's window belongs to the game");
     drop((claims, foreign, dialog));
     check!(play.until(|| game() == Some(pid))?, "no game after the dialogs");
+    // What the user starts from the shell may open, until it has had its time.
+    let compositor = crate::proc::find(owner).ok_or("no process")?;
+    let shell = Program::started_by("spin.exe", &compositor)?;
+    check!(play.until(|| role(shell.pid()) == Some(Role::Served))?, "the shell is {:?}", role(shell.pid()));
+    let opens = Program::started_by("spin.exe", &shell.process)?;
+    check!(play.until(|| role(opens.pid()) == Some(Role::Opening))?, "what the shell started is {:?}", role(opens.pid()));
+    opens.run();
+    check!(play.until(|| role(opens.pid()) == Some(Role::Background))?, "what the shell started is {:?} after 5 s of computing", role(opens.pid()));
+    drop((opens, shell, compositor));
     // One that the game itself started is the game's, but for Task Manager.
     let parent = crate::proc::find(pid).ok_or("no process")?;
     let own_manager = Program::started_by("taskmgr.exe", &parent)?;
@@ -629,10 +645,113 @@ fn who_is_what() -> TestResult {
     check!(soon(|| role(pid) == Some(Role::Background)), "a game that left the front is {:?}", role(pid));
     check!(role(behind).is_none(), "another program is {:?} after the game", role(behind));
     drop((ahead, next));
+    // One that the game started has it: that is the program in front, with
+    // what it started itself, and no background.
+    let child = Stage::of(Program::started_by("spin.exe", &parent)?)?;
+    let grandchild = Program::started_by("spin.exe", &child.program.process)?;
+    let other_child = Program::started_by("spin.exe", &parent)?;
+    let next = child.window()?;
+    let ahead = Front::new(&next);
+    check!(soon(|| role(other_child.pid()) == Some(Role::Background)), "a program of the game that left the front is {:?}", role(other_child.pid()));
+    check!(role(pid) == Some(Role::Background), "a game behind its child is {:?}", role(pid));
+    let (c, g) = (role(child.program.pid()), role(grandchild.pid()));
+    check!(c.is_none() && g.is_none(), "the program in front is {c:?}, and one that it started {g:?}");
+    drop((ahead, next, other_child, grandchild, child));
     let front = Front::new(&window);
     check!(play.until(|| game() == Some(pid))?, "no game when it is in front again");
     drop(front);
     drop((play, window, stage));
     check!(soon(|| game().is_none() && role(pid).is_none()), "the game ended and is {:?}", role(pid));
     Ok(())
+}
+
+/// Pictures inside the window in front that are not what makes it a game:
+/// another program's, and a small one of its own.
+fn other_pictures() -> TestResult {
+    let (w, h) = wm::screen();
+    let all = [0, 0, w, h];
+    let (stage, other) = (Stage::new()?, Stage::new()?);
+    let (pid, foreign) = (stage.program.pid(), other.program.pid());
+    let window = stage.window()?;
+    place(&window, all)?;
+    let front = Front::new(&window);
+    // Another program's window over all of it.
+    let guest = other.window_in(window.handle)?;
+    place(&guest, all)?;
+    let mut shows = Playing::new(&other, &guest)?;
+    shows.for_a_while()?;
+    check!(game().is_none(), "{:?} is a game: {foreign} shows its pictures in {pid}'s window", game());
+    // The program itself, with the other's among its own, and a small window
+    // of its own whose picture always comes last.
+    let small = stage.window_in(window.handle)?;
+    place(&small, [10, 10, 74, 58])?;
+    let (mut play, mut beside) = (Playing::new(&stage, &window)?, Playing::new(&stage, &small)?);
+    let mut next = |shows: &mut Playing| -> TestResult {
+        play.until(|| true)?;
+        shows.until(|| true)?;
+        beside.until(|| true)?;
+        sched::sleep_ms(20);
+        Ok(())
+    };
+    for _ in 0..250 {
+        next(&mut shows)?;
+        if game() == Some(pid) {
+            break;
+        }
+    }
+    let since = gamemode::game().filter(|g| g.pid == pid).ok_or("no game beside other pictures")?.since;
+    for i in 0..100 {
+        next(&mut shows)?;
+        let now = gamemode::game().map(|g| (g.pid, g.since));
+        check!(now == Some((pid, since)), "after {i} pictures the game is {now:?}, not {pid} since {since}");
+    }
+    // Without the large one it is a program with a small picture.
+    drop(play);
+    if let Some(w) = WM.lock().get_mut(window.handle) {
+        w.client = [0, 0, w.client[2], w.client[3] - 1];
+    }
+    check!(beside.until(|| game().is_none())?, "a small picture is a game");
+    drop(front);
+    Ok(())
+}
+
+/// A shell that comes while a window covers the screen is told so, once.
+fn tells_a_new_shell() -> TestResult {
+    let (w, h) = wm::screen();
+    let (stage, desktop) = (Stage::new()?, Stage::new()?);
+    let window = stage.window()?;
+    place(&window, [0, 0, w, h])?;
+    let front = Front::new(&window);
+    let look = || gamemode::full_screen(&WM.lock());
+    look();
+    let shell = desktop.window()?;
+    let msg = {
+        let mut m = WM.lock();
+        m.shell_hooks.push(shell.handle as u32);
+        core::mem::replace(&mut m.shell_msg, 0xC123)
+    };
+    let told = || -> Result<Vec<(u64, u64)>, String> {
+        let q = WM.lock().get(shell.handle).ok_or("no window")?.queue.clone();
+        let mut all = Vec::new();
+        let any = Filter { hwnds: None, min: 0, max: 0, kinds: 0, paint: false };
+        while let Got::Posted(m) = queue::peek(&q, &any, true, false, false, 0).map_err(failed("its messages"))? {
+            if m.message == 0xC123 {
+                all.push((m.wparam, m.lparam as u64));
+            }
+        }
+        Ok(all)
+    };
+    let result = (|| {
+        look();
+        look();
+        let first = told()?;
+        check!(first == [(HSHELL_OPOS_FULLSCREEN, window.handle)], "a new shell heard {first:x?}");
+        drop(front);
+        look();
+        let then = told()?;
+        check!(then == [(HSHELL_OPOS_FULLSCREEN, 0)], "after the window left the front it heard {then:x?}");
+        Ok(())
+    })();
+    WM.lock().shell_msg = msg;
+    result
 }

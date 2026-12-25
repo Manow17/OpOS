@@ -55,6 +55,8 @@ pub enum Role {
     Apart,
     /// What the game or the user waits for: above every program.
     Served,
+    /// The user just started it: level with the busiest program.
+    Opening,
     /// Held back, by what it uses.
     Background,
     /// As `Background`, but it plays sound.
@@ -118,6 +120,7 @@ impl Favour {
                 Role::Background | Role::Sounding if t.multimedia().is_some() => set_standing(&t, Standing::Own),
                 Role::Apart => set_standing(&t, Standing::Own),
                 Role::Served => set_standing(&t, Standing::Lifted),
+                Role::Opening => set_standing(&t, Standing::Opening),
                 Role::Background | Role::Sounding => {
                     let most = role.light().0;
                     let free = window.saturating_sub(waited);

@@ -66,7 +66,8 @@ const LIGHT: u8 = 8;
 const LOWERED: u8 = 16;
 const LIFTED: u8 = 32;
 const SOUNDS: u8 = 64;
-const STANDINGS: u8 = LIGHT | LOWERED | LIFTED | SOUNDS;
+const OPENING: u8 = 128;
+const STANDINGS: u8 = LIGHT | LOWERED | LIFTED | SOUNDS | OPENING;
 
 /// What a thread's base priority counts for while a game runs (see
 /// [`Favour`](super::Favour)).
@@ -79,6 +80,8 @@ pub enum Standing {
     Lowered,
     /// At least a service's.
     Lifted,
+    /// At least a boosted thread's: level with the busiest program.
+    Opening,
     /// It feeds a sound: as a multimedia thread of a service's priority,
     /// with those threads' bounded share.
     Sounds,
@@ -91,6 +94,7 @@ impl Standing {
             Standing::Light => LIGHT,
             Standing::Lowered => LOWERED,
             Standing::Lifted => LIFTED,
+            Standing::Opening => OPENING,
             Standing::Sounds => SOUNDS,
         }
     }
@@ -104,6 +108,7 @@ impl Standing {
                 _ => 3,
             },
             Standing::Lifted => base.max(super::SERVICE_PRIORITY),
+            Standing::Opening => base.max(BOOST_PRIORITY),
         }
     }
 }
@@ -159,6 +164,7 @@ impl Thread {
             LIGHT => Standing::Light,
             LOWERED => Standing::Lowered,
             SOUNDS => Standing::Sounds,
+            OPENING => Standing::Opening,
             _ => Standing::Lifted,
         }
     }
