@@ -10,7 +10,6 @@ use opos_gputypes::front::{Front, Refused};
 
 /// What is refused, and why.
 const REFUSED: &[(&str, Refused)] = &[
-    ("draw/corners", Refused::Unsupported("two ways to interpolate one register")),
     ("draw/view", Refused::Unsupported("view instancing")),
     ("only/amplification", Refused::Unsupported("an amplification shader")),
     ("only/feedback", Refused::Unsupported("sampler feedback")),
@@ -21,7 +20,6 @@ const REFUSED: &[(&str, Refused)] = &[
     ("only/query", Refused::Unsupported("ray tracing")),
     ("text/cycles", Refused::Unsupported("the cycle counter")),
     ("text/registers", Refused::Unsupported("registers chosen while the shader runs")),
-    ("texture/quads", Refused::Unsupported("a sample's level outside of a pixel shader")),
 ];
 
 /// Where Windows is not the judge.
