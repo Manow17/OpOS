@@ -440,8 +440,10 @@ impl Scene {
             }
             let g = l.glass_area().intersect(&c);
             let glass = (!g.is_empty()).then(|| ready.iter().find(|b| b.id == l.id && b.rect.contains(&g)).expect("a backdrop for the glass"));
-            self.draw_layer(l, c, glass, brush, t);
-            drawn += c.area();
+            for part in l.drawn_in(c) {
+                self.draw_layer(l, part, glass, brush, t);
+                drawn += part.area();
+            }
         }
         tally.drawn.fetch_add(drawn, Ordering::Relaxed);
     }
