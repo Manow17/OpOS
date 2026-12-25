@@ -303,6 +303,8 @@ struct State {
     /// counts.
     mask: u32,
     mask_new: bool,
+    /// It has waited once.
+    waited: bool,
     last_time: u32,
     last_look: u64,
     /// One of the messages the thread sent was answered since its
@@ -391,6 +393,7 @@ pub fn new_queue(tid: u64, pid: u64) -> Arc<Queue> {
             new_status: 0,
             mask: 0,
             mask_new: false,
+            waited: false,
             last_time: 0,
             last_look: now(),
             answered: false,
@@ -419,6 +422,13 @@ pub fn current_if_any() -> Option<Arc<Queue>> {
 /// The queue of thread `tid`, if it has one.
 pub fn of_thread(tid: u64) -> Option<Arc<Queue>> {
     QUEUES.lock().get(&tid).cloned()
+}
+
+/// Whether a thread of process `pid` has waited for messages.
+pub fn was_idle(pid: u64) -> bool {
+    let of_process: Vec<_> = QUEUES.lock().values().filter(|q| q.pid == pid).cloned().collect();
+    let mut g = dispatcher::lock();
+    of_process.iter().any(|q| q.st.get(&mut g).waited)
 }
 
 impl State {
@@ -545,6 +555,7 @@ fn wait(mut g: Guard, q: &Arc<Queue>, mask: u32, new: bool, deadline: Option<u64
         let st = q.st.get(&mut g);
         st.mask = mask;
         st.mask_new = new;
+        st.waited = true;
     }
     update(&mut g, q);
     let r = dispatcher::wait_locked(g, &[Waitable::Queue(q.clone())], false, deadline, false, crate::proc::current_killed);

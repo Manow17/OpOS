@@ -207,6 +207,14 @@ impl HandleTable {
         Ok(HandleTable { slots, free, used })
     }
 
+    /// The objects its handles refer to.
+    pub fn objects(&self) -> impl Iterator<Item = &Object> {
+        self.slots.iter().filter_map(|s| match s {
+            Slot::Used(o, _, _) => Some(o),
+            Slot::Free(_) => None,
+        })
+    }
+
     /// Empties the table (process exit) without allocating. Drop the result
     /// outside any lock: that releases the objects.
     pub fn take_all(&mut self) -> HandleTable {

@@ -69,14 +69,21 @@ pub fn utf16(s: &str) -> Vec<u16> {
 /// program came from.
 pub const TEMP_DIR: &str = "Temp";
 
-/// Makes the folder for temporary files on `drive` if it is missing. The
-/// installer makes it too; this is for the other volumes (a disk used from
-/// the ISO, a USB disk) and for a user who deleted it. A volume that is
+/// The folders that the environment names, which programs find on the drive
+/// they came from. Windows's own are empty: the system's files are in memory
+/// (`proc`, `ntdll`'s loader).
+const SYSTEM_DIRS: [&str; 3] = [TEMP_DIR, "Windows", "Windows\\System32"];
+
+/// Makes the folders of [`SYSTEM_DIRS`] on `drive` that are missing. The
+/// installer makes some too; this is for the other volumes (a disk used from
+/// the ISO, a USB disk) and for a user who deleted them. A volume that is
 /// missing, full or read-only is no reason not to start the program: its
 /// temporary files then fail, as on Windows.
-pub fn make_temp_dir(drive: char) {
+pub fn make_system_dirs(drive: char) {
     if let Some(v) = fs::volume(drive) {
-        let _ = fs::open(&v, TEMP_DIR, Disposition::OpenIf, Some(true), true);
+        for dir in SYSTEM_DIRS {
+            let _ = fs::open(&v, dir, Disposition::OpenIf, Some(true), true);
+        }
     }
 }
 

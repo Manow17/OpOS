@@ -199,12 +199,16 @@ impl Source for FileSource {
 const MAX_HEADERS: usize = 64 * 1024;
 
 /// The program image for `name`: a boot program from the initrd (cached),
-/// or a path `X:\dir\file.exe` read from its volume. DLLs are refused:
+/// or a path `X:\dir\file.exe` read from its volume (a boot program again,
+/// if it is one of [`crate::fs::system`]). DLLs are refused:
 /// they cannot be started as programs.
 pub fn get(name: &str) -> Result<Arc<Image>, NtStatus> {
     let image = if name.contains(['\\', ':']) {
         let (vol, rel) = crate::fs::parse_dos_path(name).ok_or(OBJECT_PATH_NOT_FOUND)?;
-        open_file_image(&vol, &rel, name, None)?
+        match crate::fs::system::program(&rel).filter(|_| vol.letter == Some('C')) {
+            Some(own) => initrd_image(own, None)?,
+            None => open_file_image(&vol, &rel, name, None)?,
+        }
     } else {
         initrd_image(name, None)?
     };

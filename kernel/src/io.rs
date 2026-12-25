@@ -555,6 +555,18 @@ pub fn cancel_file(p: &Arc<Process>, file: usize, iosb: Option<u64>) -> bool {
     found
 }
 
+/// CancelSynchronousIo: what thread `t` of `p` waits for on files opened for
+/// synchronous I/O (all, or the request with status block `iosb`); false if
+/// there was nothing.
+pub fn cancel_synchronous(p: &Arc<Process>, t: &Arc<Thread>, iosb: Option<u64>) -> bool {
+    let list = pending(p, |i| i.completion.synchronous && i.of_thread(t) && iosb.is_none_or(|b| i.completion.iosb == b) && i.result().is_none());
+    let found = !list.is_empty();
+    for irp in list {
+        irp.cancel();
+    }
+    found
+}
+
 /// A thread ends: its requests are cancelled, except those on files bound
 /// to a completion port.
 pub fn thread_ending(p: &Arc<Process>, t: &Arc<Thread>) {

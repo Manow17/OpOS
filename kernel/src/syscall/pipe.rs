@@ -23,6 +23,9 @@ const FSCTL_PIPE_LISTEN: u32 = 0x0011_0008;
 const FSCTL_PIPE_PEEK: u32 = 0x0011_400C;
 const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_C017;
 const FSCTL_PIPE_WAIT: u32 = 0x0011_0018;
+const FSCTL_IS_VOLUME_MOUNTED: u32 = 0x0009_0028;
+const FSCTL_GET_COMPRESSION: u32 = 0x0009_003C;
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 const FILE_READ_DATA: u32 = 0x1;
 const FILE_WRITE_DATA: u32 = 0x2;
 /// Rights a pipe end opened for reading or writing gets.
@@ -232,7 +235,7 @@ pub fn write_pipe(p: &Arc<Process>, end: &Arc<End>, event: u64, apc: u64, apc_co
 /// NtFsControlFile(handle, event, APC routine, APC context,
 /// IO_STATUS_BLOCK*, code, in, in length, out, out length): the named-pipe
 /// control codes on pipe ends (FSCTL_PIPE_WAIT on the pipe file system's
-/// root).
+/// root), and a few on files.
 pub fn fs_control(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, event, apc, apc_context, iosb, code) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)? as u32);
     let (inp, in_len, out, out_len) = (arg(f, 6)?, arg(f, 7)? as u32 as usize, arg(f, 8)?, arg(f, 9)? as u32 as usize);
@@ -247,8 +250,24 @@ pub fn fs_control(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         Object::File(file) => {
             let access = file.access.load(core::sync::atomic::Ordering::Relaxed);
             let (read, write) = ((code >> 14) & 1 != 0, (code >> 14) & 2 != 0);
-            let denied = (read && access & FILE_READ_DATA == 0) || (write && access & FILE_WRITE_DATA == 0);
-            return Err(if denied { ACCESS_DENIED } else { INVALID_DEVICE_REQUEST });
+            if (read && access & FILE_READ_DATA == 0) || (write && access & FILE_WRITE_DATA == 0) {
+                return Err(ACCESS_DENIED);
+            }
+            // No links, no compression; an open file's volume is mounted.
+            let reply: &[u8] = match code {
+                FSCTL_IS_VOLUME_MOUNTED => &[],
+                FSCTL_GET_COMPRESSION => &[0; 2],
+                FSCTL_GET_REPARSE_POINT => return Err(NOT_A_REPARSE_POINT),
+                _ => return Err(INVALID_DEVICE_REQUEST),
+            };
+            if out_len < reply.len() {
+                return Err(BUFFER_TOO_SMALL);
+            }
+            probe_iosb(iosb)?;
+            let event = io_event(p, event)?;
+            let done = Completion::start(&file.fio, event, apc, apc_context, iosb)?;
+            uaccess::copy_to_user(out, reply)?;
+            return Ok(done.finish(None, SUCCESS, reply.len() as u64, true));
         }
         _ => return Err(INVALID_DEVICE_REQUEST),
     };

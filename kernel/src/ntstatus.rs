@@ -12,6 +12,7 @@ pub const SUCCESS: NtStatus = 0;
 pub const TIMEOUT: NtStatus = 0x102;
 pub const PENDING: NtStatus = 0x103;
 pub const STILL_ACTIVE: NtStatus = 0x103;
+pub const PARTIAL_COPY: NtStatus = s(0x8000_000D);
 pub const DATATYPE_MISALIGNMENT: NtStatus = s(0x8000_0002);
 pub const BREAKPOINT: NtStatus = s(0x8000_0003);
 pub const SINGLE_STEP: NtStatus = s(0x8000_0004);
@@ -23,6 +24,7 @@ pub const INVALID_PARAMETER: NtStatus = s(0xC000_000D);
 pub const NO_SUCH_DEVICE: NtStatus = s(0xC000_000E);
 pub const NO_MEMORY: NtStatus = s(0xC000_0017);
 pub const CONFLICTING_ADDRESSES: NtStatus = s(0xC000_0018);
+pub const UNABLE_TO_FREE_VM: NtStatus = s(0xC000_001A);
 pub const UNABLE_TO_DELETE_SECTION: NtStatus = s(0xC000_001B);
 pub const INVALID_SYSTEM_SERVICE: NtStatus = s(0xC000_001C);
 pub const ILLEGAL_INSTRUCTION: NtStatus = s(0xC000_001D);
@@ -48,6 +50,7 @@ pub const INTEGER_OVERFLOW: NtStatus = s(0xC000_0095);
 pub const PRIVILEGED_INSTRUCTION: NtStatus = s(0xC000_0096);
 pub const PRIVILEGE_NOT_HELD: NtStatus = s(0xC000_0061);
 pub const INSUFFICIENT_RESOURCES: NtStatus = s(0xC000_009A);
+pub const FREE_VM_NOT_AT_BASE: NtStatus = s(0xC000_009F);
 pub const MEMORY_NOT_ALLOCATED: NtStatus = s(0xC000_00A0);
 pub const NOT_SUPPORTED: NtStatus = s(0xC000_00BB);
 pub const STACK_OVERFLOW: NtStatus = s(0xC000_00FD);
@@ -139,6 +142,14 @@ pub const HANDLE_NOT_CLOSABLE: NtStatus = s(0xC000_0235);
 pub const CONTROL_C_EXIT: NtStatus = s(0xC000_013A);
 pub const CANCELLED: NtStatus = s(0xC000_0120);
 pub const NOT_FOUND: NtStatus = s(0xC000_0225);
+
+// Byte-range locks.
+pub const FILE_LOCK_CONFLICT: NtStatus = s(0xC000_0054);
+pub const LOCK_NOT_GRANTED: NtStatus = s(0xC000_0055);
+pub const RANGE_NOT_LOCKED: NtStatus = s(0xC000_007E);
+pub const INVALID_LOCK_RANGE: NtStatus = s(0xC000_01A1);
+
+pub const NOT_A_REPARSE_POINT: NtStatus = s(0xC000_0275);
 
 // APCs and thread suspension.
 /// An alertable wait ended to run user APCs.

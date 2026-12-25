@@ -247,6 +247,14 @@ fn to_set_priority(p: &Arc<Process>, h: u64) -> Result<Arc<Process>, NtStatus> {
     Ok(q)
 }
 
+/// Whether the kernel lets `q` do what it lets no other program do: the mixer
+/// (its thread's priority) and the owner of the display. Nobody else may
+/// reach into their memory or their threads, as nobody may into Windows's
+/// protected processes.
+pub(super) fn is_trusted(q: &Process) -> bool {
+    crate::audio::is_mixer(q) || crate::gui::display::owner() == Some(q.pid)
+}
+
 /// ProcessBasePriority (an i32: 1 up to what the base is now, more needs a
 /// privilege no program has), ProcessPriorityClass (a byte that says
 /// whether the process is in the foreground, which nothing here uses, and
@@ -354,6 +362,7 @@ fn tls_information(p: &Arc<Process>, buf: u64, len: u32) -> SysResult {
 
 const PROCESS_VM_COUNTERS: u32 = 3;
 const PROCESS_TIMES: u32 = 4;
+const PROCESS_HANDLE_COUNT: u32 = 20;
 const PROCESS_IMAGE_FILE_NAME: u32 = 27;
 const PROCESS_IMAGE_INFORMATION: u32 = 37;
 const PROCESS_IMAGE_FILE_NAME_WIN32: u32 = 43;
@@ -390,7 +399,7 @@ fn reply_string(buf: u64, len: u32, out_len: u64, text: &str) -> SysResult {
     let n = (units.len() * 2) as u16;
     b[0..2].copy_from_slice(&n.to_le_bytes());
     b[2..4].copy_from_slice(&(n + 2).to_le_bytes());
-    b[8..16].copy_from_slice(&(buf + 16).to_le_bytes());
+    b[8..16].copy_from_slice(&buf.wrapping_add(16).to_le_bytes());
     for (i, u) in units.iter().enumerate() {
         b[16 + 2 * i..18 + 2 * i].copy_from_slice(&u.to_le_bytes());
     }
@@ -506,6 +515,19 @@ pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<P
             put(88, c.commit);
             put(96, c.private_working_set);
             return reply(buf, len, out_len, &b);
+        }
+        // PROCESS_HANDLE_INFORMATION: the count, or with it the highest there
+        // was, which is not kept (the count again).
+        PROCESS_HANDLE_COUNT => {
+            if !matches!(len, 4 | 8) {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let n = (q.handles.lock().len() as u32).to_le_bytes();
+            uaccess::copy_to_user(buf, &[n, n].as_flattened()[..len as usize])?;
+            if out_len != 0 {
+                write::<u32>(out_len, 4)?;
+            }
+            return Ok(SUCCESS);
         }
         PROCESS_PRIORITY_CLASS => {
             if len != 2 {

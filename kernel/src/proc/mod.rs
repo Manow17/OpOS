@@ -201,6 +201,8 @@ pub struct UserThread {
     suspend_count: AtomicU32,
     /// Where a suspended thread sleeps until its count is back at 0.
     resume_waiters: WaitQueue,
+    /// What programs note about the thread.
+    pub notes: crate::syscall::ThreadNotes,
     /// User APCs queued to the thread, oldest first (see [`apc`]).
     pub apcs: SpinLock<alloc::collections::VecDeque<apc::Apc>>,
     /// The thread's message queue, once it uses the window manager (set by
@@ -434,7 +436,7 @@ pub fn spawn_child(
 pub fn default_params(path: &str) -> params::Params {
     let dir = path.rfind('\\').map_or("", |i| &path[..=i]);
     let drive = path.chars().next().filter(|c| c.is_ascii_alphabetic() && path[1..].starts_with(':')).unwrap_or('C');
-    params::make_temp_dir(drive);
+    params::make_system_dirs(drive);
     let quoted = if path.contains(' ') { alloc::format!("\"{path}\"") } else { String::from(path) };
     params::Params {
         image_path: params::utf16(path),
@@ -676,6 +678,7 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
         started: AtomicBool::new(run),
         suspend_count: AtomicU32::new(u32::from(!run)),
         resume_waiters: WaitQueue::new(),
+        notes: crate::syscall::ThreadNotes::new(),
         apcs: SpinLock::new(alloc::collections::VecDeque::new()),
         queue: crate::sync::SetOnce::new(),
         foreground_level: AtomicI8::new(priority::NO_LEVEL),
@@ -691,6 +694,7 @@ fn new_thread(p: &Arc<Process>, start: u64, arg1: u64, arg2: u64, stack_size: u6
     let mut put = |at: usize, v: u64| tib[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put(off::STACK_BASE, stack_top);
     put(off::STACK_LIMIT, stack_base + PAGE_SIZE); // above the guard page
+    put(off::FIBER_DATA, off::NO_FIBER);
     put(off::SELF, teb);
     put(off::CLIENT_ID_PROCESS, p.pid);
     put(off::CLIENT_ID_THREAD, t.id);
@@ -822,8 +826,14 @@ fn finish_process(p: &Arc<Process>, status: NtStatus) {
     crate::wincon::detach(p);
     crate::gpu::process_ending(p.pid as u32); // (pids are small)
     p.aspace.teardown();
-    let objects = p.handles.lock().take_all();
-    drop(objects);
+    let handles = p.handles.lock().take_all();
+    for o in handles.objects() {
+        // (Another process may have the file object too.)
+        if let handle::Object::File(file) = o {
+            file.drop_locks_of(p.pid);
+        }
+    }
+    drop(handles);
     PROCESSES.lock().retain(|x| !Arc::ptr_eq(x, p));
     p.exit_time.store(crate::time::now_filetime(), Ordering::Relaxed);
     // Logged before anyone waiting for the exit can run.

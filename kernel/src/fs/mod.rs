@@ -19,6 +19,8 @@
 //! NT paths (`\??\C:\dir\file`) into (volume, path).
 
 pub mod install;
+mod locks;
+pub mod system;
 
 use crate::drivers::block::{self, BlockDevice};
 use crate::sched::Mutex;
@@ -120,6 +122,8 @@ pub type PartDisk = Part<KernelDisk>;
 pub enum FsKind {
     Opfs(Opfs<PartDisk>),
     Fat(Fat<PartDisk>),
+    /// The system's own files, in memory and read-only ([`system`]).
+    System,
 }
 
 // NT access rights and share modes that decide sharing.
@@ -237,6 +241,8 @@ pub struct Node {
     /// file, shared by all its sections, as on Windows): reads and writes
     /// through handles go through it too, so they agree with the views.
     mapped: SpinLock<Option<Arc<crate::mm::section::Segment>>>,
+    /// Byte-range locks.
+    locks: Arc<locks::Locks>,
 }
 
 impl Node {
@@ -250,6 +256,7 @@ impl Node {
             append: Mutex::new(()),
             data: Mutex::new(()),
             mapped: SpinLock::new(None),
+            locks: locks::Locks::new(),
         }
     }
 }
@@ -319,6 +326,7 @@ impl Volume {
                 FatType::Fat16 => "FAT16",
                 FatType::Fat32 => "FAT32",
             },
+            FsKind::System => "OpFS",
         }
     }
 
@@ -333,6 +341,7 @@ impl Volume {
                 let c = u64::from(f.cluster_bytes());
                 (u64::from(f.total_clusters()) * c, u64::from(f.free_clusters()) * c)
             }
+            FsKind::System => (system::size(), 0),
         }
     }
 
@@ -341,6 +350,7 @@ impl Volume {
         match &mut *self.fs.lock() {
             FsKind::Opfs(f) => f.commit(),
             FsKind::Fat(f) => f.flush(),
+            FsKind::System => Ok(()),
         }
     }
 
@@ -380,6 +390,12 @@ pub fn volumes() -> Vec<Arc<Volume>> {
 pub fn volume(letter: char) -> Option<Arc<Volume>> {
     let l = letter.to_ascii_uppercase();
     VOLUMES.lock().iter().find(|v| v.letter == Some(l)).cloned()
+}
+
+/// The volume whose partition has the GUID `text`. One without a letter is
+/// not told: programs cannot reach it.
+pub fn volume_by_guid(text: &str) -> Option<Arc<Volume>> {
+    VOLUMES.lock().iter().find(|v| v.letter.is_some() && format!("{}", v.partition).eq_ignore_ascii_case(text)).cloned()
 }
 
 /// The clock the file systems stamp files with.
@@ -715,6 +731,10 @@ pub struct File {
     /// This handle changed the file system (FAT volumes are flushed when
     /// such a handle closes).
     modified: AtomicBool,
+    /// This handle wrote to the file, which is marked for archiving when the
+    /// handle is flushed or closed, unless attributes are set before (as NTFS
+    /// does; pages written through a mapping mark nothing).
+    archive_due: AtomicBool,
     closed: AtomicBool,
     /// The last write time this handle keeps (0: none): set explicitly
     /// through it (FileBasicInformation, a time or -1), writes and size
@@ -941,6 +961,20 @@ pub fn open_with(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Dispo
                 }
             }
         }
+        FsKind::System => {
+            let key = match &base {
+                Some((k, _)) if names.is_empty() => *k,
+                Some(_) => return Err(Error::NotFound),
+                None => system::find(&names).ok_or(Error::NotFound)?,
+            };
+            check_kind(false)?;
+            if disp == Disposition::Create {
+                return Err(Error::AlreadyExists);
+            }
+            system::admit(&mut access, truncates)?;
+            admit(key, false, false, &mut access)?;
+            (key, false, Opened::Opened, join_path(prefix, &names)?)
+        }
     };
     let node = {
         let mut nodes = vol.nodes.lock();
@@ -973,6 +1007,7 @@ pub fn open_with(vol: &Arc<Volume>, root: Option<&File>, path: &str, disp: Dispo
         io: Mutex::new(()),
         fio: crate::io::FileIo::new(true),
         modified: AtomicBool::new(opened != Opened::Opened),
+        archive_due: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         kept_write_time: AtomicU64::new(0),
     });
@@ -998,6 +1033,7 @@ impl File {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.drop_locks();
         let mut fs = self.volume.fs.lock();
         let node = &self.node;
         // Delete-on-close marks the file only if it may be deleted (not the
@@ -1019,9 +1055,7 @@ impl File {
         let mut result = Ok(());
         match &mut *fs {
             FsKind::Opfs(f) => {
-                if delete {
-                    result = opfs_unlink_ino(f, &path, key as Ino);
-                }
+                result = if delete { opfs_unlink_ino(f, &path, key as Ino) } else { self.mark_archive(f) };
                 let r = f.close(key as Ino);
                 if result.is_ok() {
                     result = r;
@@ -1038,8 +1072,29 @@ impl File {
                     }
                 }
             }
+            FsKind::System => {}
         }
         result
+    }
+
+    /// Marks the file for archiving if this handle wrote to it.
+    fn mark_archive(&self, f: &mut Opfs<PartDisk>) -> Result<()> {
+        if !self.archive_due.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let attributes = f.stat(self.ino())?.attributes;
+        if attributes & ATTR_ARCHIVE != 0 {
+            return Ok(());
+        }
+        f.set_info(self.ino(), Some(attributes | ATTR_ARCHIVE), [None; 4])
+    }
+
+    /// Writes everything of the file's volume to its disk.
+    pub fn flush(&self) -> Result<()> {
+        if let FsKind::Opfs(f) = &mut *self.volume.fs.lock() {
+            self.mark_archive(f)?;
+        }
+        self.volume.flush()
     }
 
     /// Whether the file may be marked for deletion: not a volume's root,
@@ -1060,6 +1115,7 @@ impl File {
                 let n = if key == 0 { f.root() } else { f.node_at(fat_entry(key))? };
                 (u32::from(n.attributes) & ATTR_READONLY != 0, n.dir && f.readdir(&n, 0)?.is_some())
             }
+            FsKind::System => return Err(Error::CannotDelete),
         };
         if readonly && !ignore_readonly {
             return Err(Error::CannotDelete);
@@ -1153,6 +1209,7 @@ impl File {
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<usize> {
         let _order = self.node.data.lock();
         let n = self.write_direct(offset, data)?;
+        self.archive_due.store(true, Ordering::Release);
         if let Some(seg) = self.mapping() {
             seg.update(offset, &data[..n]);
         }
@@ -1168,6 +1225,7 @@ impl File {
                 let n = self.fat_node(f)?;
                 f.read(&n, offset, buf)
             }
+            FsKind::System => system::read(self.node.key.load(Ordering::Acquire), offset, buf),
         }
     }
 
@@ -1182,6 +1240,7 @@ impl File {
                 let mut n = self.fat_node(f)?;
                 f.write(&mut n, offset, data)
             }
+            FsKind::System => Err(Error::AccessDenied),
         }?;
         self.keep_write_time(&mut fs)?;
         Ok(n)
@@ -1201,18 +1260,20 @@ impl File {
                 let mut n = self.fat_node(f)?;
                 f.set_info(&mut n, None, None, None, Some(t))
             }
+            FsKind::System => Err(Error::AccessDenied),
         }
     }
 
     /// Appends `len` bytes at the end of the file. Appends to one file run
     /// one at a time, so they never land on each other; the volume is
-    /// locked only for each piece. `fill(chunk, done)` provides the bytes
-    /// at `done` into `chunk` (and may stop the append). Returns the offset
-    /// the data went to.
-    pub fn append<E>(&self, len: usize, buf: &mut [u8], mut fill: impl FnMut(&mut [u8], usize) -> core::result::Result<(), E>, fs_error: impl Fn(Error) -> E) -> core::result::Result<u64, E> {
+    /// locked only for each piece. `check(offset)` may refuse the append,
+    /// `fill(chunk, done)` provides the bytes at `done` into `chunk` (and may
+    /// stop it). Returns the offset the data went to.
+    pub fn append<E>(&self, len: usize, buf: &mut [u8], check: impl FnOnce(u64) -> core::result::Result<(), E>, mut fill: impl FnMut(&mut [u8], usize) -> core::result::Result<(), E>, fs_error: impl Fn(Error) -> E) -> core::result::Result<u64, E> {
         self.modified.store(true, Ordering::Release);
         let _one_at_a_time = self.node.append.lock();
         let start = self.info().map_err(&fs_error)?.size;
+        check(start)?;
         let mut done = 0;
         while done < len {
             let n = (len - done).min(buf.len());
@@ -1230,6 +1291,7 @@ impl File {
                 let n = self.fat_node(f)?;
                 Ok(fat_info(f, &n))
             }
+            FsKind::System => system::info(self.node.key.load(Ordering::Acquire)),
         }
     }
 
@@ -1283,6 +1345,7 @@ impl File {
             io: Mutex::new(()),
             fio: crate::io::FileIo::new(true),
             modified: AtomicBool::new(false),
+            archive_due: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             kept_write_time: AtomicU64::new(0),
         })
@@ -1309,6 +1372,7 @@ impl File {
                 let mut n = self.fat_node(f)?;
                 f.truncate(&mut n, u32::try_from(size).map_err(|_| Error::TooLarge)?)
             }
+            FsKind::System => Err(Error::AccessDenied),
         }?;
         self.keep_write_time(&mut fs)
     }
@@ -1317,6 +1381,9 @@ impl File {
     /// (None keeps a value; FAT keeps no change time).
     pub fn set_basic(&self, attributes: Option<u32>, times: [Option<u64>; 4]) -> Result<()> {
         self.modified.store(true, Ordering::Release);
+        if attributes.is_some() {
+            self.archive_due.store(false, Ordering::Release);
+        }
         match &mut *self.volume.fs.lock() {
             FsKind::Opfs(f) => {
                 let keep_dir = if self.dir { 0x10 } else { 0 };
@@ -1326,6 +1393,7 @@ impl File {
                 let mut n = self.fat_node(f)?;
                 f.set_info(&mut n, attributes.map(|a| a as u8), times[0], times[1], times[2])
             }
+            FsKind::System => Err(Error::AccessDenied),
         }
     }
 
@@ -1349,6 +1417,7 @@ impl File {
                     None => Ok(None),
                 }
             }
+            FsKind::System => Ok(None),
         }
     }
 
@@ -1456,6 +1525,7 @@ impl File {
                     }
                 }
             }
+            FsKind::System => Err(Error::AccessDenied),
         }
     }
 }

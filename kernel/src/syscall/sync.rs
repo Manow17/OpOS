@@ -49,6 +49,7 @@ pub fn query_system_time(f: &InterruptFrame, _p: &Arc<Process>) -> SysResult {
 // ------------------------------------------------ waitable objects ----
 
 use super::file::read_unicode;
+use super::threadinfo::{THREAD_SET_CONTEXT, THREAD_SUSPEND_RESUME, thread_with};
 use super::{CURRENT_PROCESS, CURRENT_THREAD, object, own_process};
 use crate::mm::uaccess::write;
 use crate::proc::apc;
@@ -97,7 +98,7 @@ pub(super) fn give(p: &Arc<Process>, out: u64, o: Object, inherit: bool) -> Resu
 }
 
 /// [`give`] for a handle that grants only `access`.
-fn give_access(p: &Arc<Process>, out: u64, o: Object, inherit: bool, access: u32) -> Result<(), NtStatus> {
+pub(super) fn give_access(p: &Arc<Process>, out: u64, o: Object, inherit: bool, access: u32) -> Result<(), NtStatus> {
     let inserted = p.handles.lock().insert_access(o, if inherit { handle::INHERIT } else { 0 }, access);
     // (An object that did not fit is dropped here, outside the lock.)
     let h = inserted.map_err(|(e, _)| e)?;
@@ -460,7 +461,7 @@ fn of_process(t: &sched::Thread, p: &Arc<Process>) -> bool {
 /// as not suspended if it is not.
 pub fn resume_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
-    let t = thread(p, h)?;
+    let t = thread_with(p, h, THREAD_SUSPEND_RESUME)?;
     let previous = if of_process(&t, p) || proc::never_started(&t) {
         proc::resume_thread(&t)
     } else if proc::suspend_count(&t) == 0 {
@@ -476,7 +477,7 @@ pub fn resume_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 /// the caller's own process.
 pub fn suspend_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, previous_ptr) = (arg(f, 0)?, arg(f, 1)?);
-    let t = thread(p, h)?;
+    let t = thread_with(p, h, THREAD_SUSPEND_RESUME)?;
     if !of_process(&t, p) {
         return Err(NOT_SUPPORTED);
     }
@@ -492,7 +493,7 @@ pub fn suspend_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 /// a thread of the caller's own process.
 pub fn queue_apc_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, routine, a1, a2, a3) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?);
-    let t = thread(p, h)?;
+    let t = thread_with(p, h, THREAD_SET_CONTEXT)?;
     if !of_process(&t, p) {
         return Err(NOT_SUPPORTED);
     }
