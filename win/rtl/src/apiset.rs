@@ -37,6 +37,7 @@ const TABLE: &[(&str, &str)] = &[
     ("api-ms-win-shcore-", "shcore.dll"),
     // misc, mme, time, playsound, joystick.
     ("api-ms-win-mm-", "winmm.dll"),
+    ("api-ms-win-gaming-expandedresources-", "gamemode.dll"),
     ("api-ms-win-downlevel-kernel32-", "kernel32.dll"),
     ("api-ms-win-downlevel-advapi32-", "advapi32.dll"),
 ];
