@@ -9001,7 +9001,11 @@ as the picture: games try things and read what comes back.
 * **Slots.** Direct3D's registers are slots 0 to 31; what the rasterizer reads
   (position, clip distances, layer) has slots of its own behind them. `link`
   joins two stages: it drops what nobody reads, gives 0 for what is missing
-  (in Direct3D 9 too: measured) and packs the rest into the rasterizer's 32.
+  and packs the rest into the rasterizer's 32. Direct3D 9 joins by meaning, not
+  by register, and has a function of its own, `opos_sm3::join`: there a first
+  colour that is missing reads 1, and so does the second one's alpha. Direct3D
+  leaves that open; it is what the PC's card gave, while the reference device
+  gives 0, so pictures of this are not compared with it.
   Where a geometry shader writes the primitive's number, it stands in an
   ordinary slot, and `link` makes the pixel shader read it from there instead
   of `System(PrimitiveId)`: no back end has to know.
@@ -9511,7 +9515,7 @@ pub struct Key { pub bindings: Arc<[Binding]>, pub zero: Option<u32>, pub data: 
 pub struct Pending { state: () }
 impl Pending { pub fn wait(&self) -> Result<Arc<Ready>, Refused>; }
 
-/// Drops outputs nobody reads, gives 0 for what is missing, packs the
+/// For Direct3D 10 to 12. Drops outputs nobody reads, gives 0 for what is missing, packs the
 /// rest into the rasterizer's 32 slots. `primitive`: the slot where a
 /// geometry shader writes SV_PrimitiveID, which `to` then reads, flat.
 pub fn link(from: &Shader, to: &Shader, primitive: Option<u32>) -> (Shader, Shader);
