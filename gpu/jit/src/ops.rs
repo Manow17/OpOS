@@ -5,6 +5,8 @@ use crate::asm::*;
 use crate::code::*;
 use crate::flow::{Flow, KILLED, Kind};
 use crate::plan::{Ent, pure, wide};
+use core::mem::offset_of;
+use opos_shader::run::Call;
 use opos_shader::*;
 
 pub const SIGN: u32 = 1 << 31;
@@ -106,6 +108,21 @@ impl Flow<'_> {
             Op::Atomic { op, on, at, value, compare } => self.atomic(*op, on, *at, *value, *compare, d),
             Op::Counter { view, add } => self.counter(view, *add, d),
             Op::Barrier { group, memory } => self.barrier(*group, *memory),
+            Op::Ballot(on) => self.ballot(*on, d),
+            Op::ReadLane { value, lane } => self.read_lane(*value, *lane, d),
+            Op::InputOf { vertex, slot, component } => {
+                let from = (offset_of!(Call, vertices), self.c.s.inputs.len(), reach(&self.c.s.shape)[0]);
+                self.corner(from, *vertex, slot * 4 + component, d);
+            }
+            Op::PointOf { point, slot, component } => {
+                let (Shape::Patch { points, .. } | Shape::Domain { points, .. }) = &self.c.s.shape else { unreachable!("check() refuses it") };
+                let from = (offset_of!(Call, points), points.len(), reach(&self.c.s.shape)[1]);
+                self.corner(from, *point, slot * 4 + component, d);
+            }
+            Op::InputAt { slot, component, at } => self.input_at(i, *slot, *component, *at),
+            Op::Samples { view } => self.samples(i, view.as_ref()),
+            Op::Emit(n) => self.emit(*n, false),
+            Op::Cut(n) => self.emit(*n, true),
             _ => self.texture(i),
         }
     }
@@ -117,6 +134,11 @@ impl Flow<'_> {
                 let y = self.c.fresh(e);
                 self.c.a.rm(VMOVAPS, y, at(RSP, WRITES));
             }
+            SysValue::LaneIndex => {
+                let numbers = self.c.a.data(core::array::from_fn(|i| i as u32));
+                self.c.home(e, Home::At(numbers));
+            }
+            SysValue::LaneCount => self.c.home(e, Home::Word(run::LANES as u32)),
             _ if self.of(d) == Type::Bool => {
                 let (y, zero) = (self.c.fresh(e), self.c.temp());
                 self.c.word(zero, 0);

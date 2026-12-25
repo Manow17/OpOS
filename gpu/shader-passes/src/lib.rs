@@ -14,6 +14,27 @@
 //!   value lives (`last.rs`).
 //!
 //! A loop that does nothing but turn is taken to end, and goes.
+//!
+//! Some operations are about more than the lane that runs them. What Ballot and
+//! ReadLane give depends on which lanes run them together, and Emit takes a
+//! vertex from all outputs, which are anything afterwards. So:
+//!
+//! * Ballot, ReadLane, Emit and Cut run where they stand, for the same lanes and
+//!   as often as before. None is dropped, though nobody reads what it gives, and
+//!   none is joined with an equal one: of two equal Ballots in one block the
+//!   second counts fewer lanes, if some left in between.
+//! * Flow changes only where all lanes that are here go the same way: a block
+//!   whose condition is the same for all of them, a loop that all leave at the
+//!   end of its first turn, an end of a block that nothing follows, a block with
+//!   nothing in it. Equal Ifs are not joined, and nothing moves from behind an
+//!   If into it. What runs for more lanes than asked for it (`flat`) looks at its
+//!   own lane alone.
+//! * Their operands may become other values that are equal in every lane that is
+//!   here. ReadLane sees no others: a lane that is elsewhere reads as 0. That is
+//!   also why a variable may become a value, and a Set that its own lane never
+//!   reads again may go.
+//! * No Output is dropped or moved.
+//! * How many lanes there are is not folded: compilers differ in it.
 
 #![no_std]
 
@@ -30,7 +51,7 @@ mod varies;
 mod vars;
 
 use alloc::vec::Vec;
-use opos_shader::{Shader, check, plain};
+use opos_shader::{Shader, check};
 
 /// Turns at most: each makes the shader smaller, and few need three.
 const ROUNDS: usize = 8;
@@ -62,13 +83,12 @@ pub fn once(shader: &Shader, passes: Passes) -> Shader {
     dead::sweep(forward::walk(shader, passes), passes.dead)
 }
 
-/// Makes a shader shorter. One that is not valid, or that is not
-/// [`plain`], stays as it is.
+/// Makes a shader of any stage shorter. One that is not valid stays as it is.
 ///
 /// It folds as shaders calculate, however the caller's thread rounds.
 pub fn optimize(shader: &mut Shader) {
     let _plain = rounding::Plain::new();
-    if check(shader).is_err() || plain(shader).is_err() {
+    if check(shader).is_err() {
         return;
     }
     let mut best = once(shader, Passes::ALL);
@@ -92,8 +112,8 @@ pub struct Facts { pub varies: Vec<bool>, pub last_use: Vec<u32> }
 /// What is true of a valid shader.
 ///
 /// `varies` is false where all lanes that run an instruction get the same bits
-/// from it. All lanes of a call are of one compute group, but perhaps of two
-/// triangles.
+/// from it at one time. All lanes of a call are of one compute group, but perhaps
+/// of two triangles, patches or points of a patch.
 ///
 /// Instructions are counted as they are written, the first is 1, the blocks of
 /// an If or a Loop follow it, and the end of a loop counts as one more: a value

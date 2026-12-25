@@ -114,7 +114,7 @@ fn run(program: &dyn Program, seed: u64, pixel: bool, far: bool) -> [Vec<u32>; 4
         3 => SoftView { base: of(1), dimension: 3, counter: of(2) + 12, ..VIEW },
         _ => SoftView { base: 0, width: 0, dimension: 0, ..VIEW },
     }).collect();
-    let system = vec![core::array::from_fn::<u32, 8, _>(|i| i as u32); 17];
+    let system = vec![core::array::from_fn::<u32, 8, _>(|i| i as u32); opos_shader::SYSTEM_VALUES];
     let (mut shared, mut scratch) = (vec![1u32; WORDS], (0..8 * WORDS as u32).collect::<Vec<_>>());
     let mut outputs: Vec<Lanes> = vec![[0; 8]; 4];
     let helpers = if pixel { r.next() as u32 & r.next() as u32 & lanes } else { 0 };

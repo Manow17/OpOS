@@ -1,25 +1,22 @@
 //! What the passes make of small shaders, line by line.
 
-use opos_shader::{read, write};
-use opos_shader_passes::optimize;
+mod common;
 
-/// `body` after the passes. A constant has no line of its own: it stands where
-/// it is read, as `#3`.
-fn after(vars: &str, body: &str) -> String {
+use common::{compare, lines};
+use opos_shader::read;
+use opos_shader_passes::{Passes, once, optimize};
+
+/// `body` after the passes, as [`lines`].
+fn after(vars: &str, body: &str) -> Vec<String> {
     let mut s = read(&format!("shader compute group 8 1 1 shared 64\n{vars}\n0 {{\n{body}\n}}")).unwrap();
     optimize(&mut s);
-    let all = write(&s);
-    let all = all.split_once("0 {\n").unwrap().1.rsplit_once('}').unwrap().0;
-    let is = |line: &str| line.trim().split_once(" = const ").map(|(v, c)| (v.split(' ').next().unwrap().to_string(), format!("#{c}")));
-    let constants: Vec<_> = all.lines().filter_map(is).collect();
-    let word = |w: &str| constants.iter().find(|c| c.0 == w).map_or(w.to_string(), |c| c.1.clone());
-    all.lines().filter(|l| is(l).is_none()).map(|l| l.trim().split(' ').map(word).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n")
+    lines(&s)
 }
 
 #[track_caller]
 fn becomes(vars: &str, body: &str, want: &str) {
     let want: Vec<&str> = want.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    assert_eq!(after(vars, body).lines().collect::<Vec<_>>(), want);
+    assert_eq!(after(vars, body), want);
 }
 
 #[test]
@@ -325,13 +322,27 @@ fn nothing_of_what_is_wrong() {
     assert_eq!(s, before);
 }
 
+/// A block run for every lane still reads its variable after it wrote it.
 #[test]
-fn nothing_of_what_they_do_not_know() {
-    let mut b = opos_shader::Builder::new(opos_shader::Stage::Compute);
-    let all = b.one(opos_shader::Op::Const(opos_shader::Type::Bool, 1));
-    b.one(opos_shader::Op::Ballot(all));
-    let mut s = b.finish().unwrap();
-    let before = s.clone();
-    optimize(&mut s);
-    assert_eq!(s, before, "nobody reads the ballot, but the passes may not judge it");
+fn a_get_behind_its_set() {
+    let text = "shader compute group 8 1 1 shared 64
+var i32
+0 {
+  v0 i32 = system local_x
+  v1 i32 = const 2
+  v2 i32 = shl v0 v1
+  v3 bool = lt v0 v1
+  if v3 1 {
+    set x0 v2
+    v4 i32 = get x0
+    v5 i32 = add v4 v1
+    set x0 v5
+  }
+  v6 i32 = get x0
+  store shared v2 1 v6 v6 v6 v6
+}";
+    let s = read(text).unwrap();
+    for passes in [Passes { flat: true, ..Passes::NONE }, Passes { flat: true, vars: true, ..Passes::NONE }] {
+        (0..8).for_each(|seed| compare(seed, &s, &once(&s, passes)).unwrap());
+    }
 }

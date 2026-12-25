@@ -75,7 +75,7 @@ impl Place {
         }
         let view = SoftView { base: start, layer: 0, width: BYTES as u32, height: 0, depth: 0, format: 0, dimension: 1, samples: 0, first_mip: 0, mips: 0, swizzle: 0, first_layer: 0, layers: 0, stride: 16, write: 1, texture_mips: 0, counter: of(3) - 4 };
         let number = |k: usize, i: usize| (((k * 3 + i) as u32 + seed) as f32 / 40.0).to_bits();
-        let mut system: Vec<Lanes> = (0..17usize)
+        let mut system: Vec<Lanes> = (0..opos_shader::SYSTEM_VALUES)
             .map(|k| {
                 core::array::from_fn(|i| match k {
                     2 => ((i & 1 | i >> 1 & 2) as f32 + 0.5).to_bits(),

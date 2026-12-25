@@ -62,7 +62,6 @@ pub struct Help {
 }
 
 /// Help for shaders that need none: each function ends the program.
-/// `plain` keeps shaders away that ask for what nobody gives yet.
 pub const REFUSED: Help = {
     unsafe extern "C" fn sample(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const SampleHow, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller does not sample") }
     unsafe extern "C" fn fetch(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller does not fetch") }
@@ -102,10 +101,8 @@ pub trait Program: Send + Sync {
     unsafe fn run(&self, call: &mut Call);
 }
 
-/// The interpreter, for a shader that [`check`](crate::check) finds valid and
-/// [`plain`](crate::plain) takes; it panics for another rather than calculate wrongly.
+/// The interpreter, for any shader that [`check`](crate::check) finds valid.
 pub fn interpret(shader: &Arc<Shader>) -> Arc<dyn Program> {
-    assert_eq!(crate::plain(shader), Ok(()), "the interpreter lacks an operation of this shader");
     Arc::new(crate::interpret::Interpreter { shader: shader.clone() })
 }
 

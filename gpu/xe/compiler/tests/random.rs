@@ -126,12 +126,12 @@ fn many(standard: u64, how: Runs, plan: impl Fn(u64) -> Plan + Sync) {
 }
 
 fn short(seed: u64) -> Plan {
-    Plan { steps: 1 + seed as u32 / 300 % 10, ..Plan::exact(STAGES[seed as usize % 3]) }
+    Plan { steps: 1 + seed as u32 / 300 % 10, later: false, ..Plan::exact(STAGES[seed as usize % 3]) }
 }
 
 /// More values than registers, by far.
 fn long(seed: u64) -> Plan {
-    Plan { steps: 300 + seed as u32 % 7 * 200, ..Plan::any(seed) }
+    Plan { steps: 300 + seed as u32 % 7 * 200, ..Plan::early(seed) }
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn long_ones() {
 
 #[test]
 fn all_kinds() {
-    many(5_000, waits::checked, Plan::any);
+    many(5_000, waits::checked, Plan::early);
 }
 
 #[test]
@@ -164,5 +164,5 @@ fn long_ones_in_the_simulator() {
 #[test]
 #[ignore = "waits: 16, 24"]
 fn all_kinds_in_the_simulator() {
-    many(5_000, thread::simulator, Plan::any);
+    many(5_000, thread::simulator, Plan::early);
 }

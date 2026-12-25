@@ -21,7 +21,7 @@ pub const LIVE: i32 = 128; // the lanes that run, as a mask
 pub const WRITES: i32 = 160; // of those, the ones whose writes count
 pub const SAVED: i32 = 192; // xmm6 to xmm15
 pub const AREA: i32 = 352; // what lies in memory for a while: arguments, lanes one by one
-pub const AREA_LANES: i32 = 17;
+pub const AREA_LANES: i32 = 18;
 const SLOTS: i32 = AREA + 32 * AREA_LANES;
 /// The largest frame. The software GPU runs each bundle of a group on a stack
 /// of 64 KiB, which what is called from here needs too.

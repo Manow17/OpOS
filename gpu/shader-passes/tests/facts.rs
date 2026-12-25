@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn exact(seed: u64) -> Plan {
-    Plan { steps: 5 + seed as u32 % 60, ..Plan::exact(STAGES[seed as usize % 3]) }
+    Plan { steps: 5 + seed as u32 % 60, ..Plan::exact(STAGES[seed as usize % STAGES.len()]) }
 }
 
 // ------------------------------------------------- what varies, watched ----
@@ -322,6 +322,83 @@ fn lanes_that_part() {
         v4 f32 = root 0
         v5 f32 = slope x fine v4",
     );
+}
+
+/// Ballots and what one lane has are the same for all who ask together, also
+/// where some are elsewhere; a loop that ends by a Ballot ends for all at once.
+#[test]
+fn what_other_lanes_say() {
+    let text = "shader compute group 8 1 1
+var i32
+var i32
+0 {
+  v0 i32 = system lane_index
+  v1 i32 = system lane_count
+  v2 i32 = const 3
+  v3 i32 = const 1
+  v4 i32 = const 0
+  v5 bool = lt v0 v2
+  v6 i32 = ballot v5
+  v7 i32 = read_lane v0 v2
+  v8 i32 = add v0 v3
+  v9 i32 = read_lane v2 v8
+  if v5 1 {
+    v10 i32 = ballot v5
+    v11 i32 = read_lane v0 v3
+    set x0 v10
+  }
+  v12 i32 = get x0
+  loop 2 {
+    v13 i32 = get x1
+    v14 bool = lt v13 v0
+    v15 i32 = ballot v14
+    v16 bool = eq v15 v4
+    if v16 3 {
+      break
+    }
+    v17 i32 = add v13 v3
+    set x1 v17
+  }
+  v18 i32 = get x1
+}";
+    let s = read(text).unwrap();
+    let varies = facts(&s).varies;
+    let differ: Vec<usize> = (0..varies.len()).filter(|&v| varies[v]).collect();
+    assert_eq!(differ, [0, 5, 8, 9, 12, 14]);
+    let runs: Vec<_> = (0..20).map(|seed| seen(seed, &s)).collect();
+    let differed: Vec<usize> = (0..varies.len()).filter(|&v| runs.iter().any(|r| r[v].1)).collect();
+    assert_eq!(differed, differ);
+}
+
+/// What only some kinds of shader have, by the last value of each.
+#[test]
+fn what_other_stages_read() {
+    let varies = |head: &str, body: &str| {
+        let s = read(&format!("shader {head}\n0 {{\nv0 i32 = const 0\nv1 i32 = system lane_index\nv2 f32 = const 1.0\nv3 f32 = convert int_to_float v1\nv4 bool = eq v1 v0\n{body}\n}}")).unwrap();
+        *facts(&s).varies.last().unwrap()
+    };
+    for (head, body) in [
+        ("geometry\ngeometry triangle points 3 1\nin 0 x flat", "v5 f32 = input_of v0 0 x"),
+        ("hull\nhull 3 4 quad odd clockwise 64.0", "v5 i32 = system invocation_id"),
+        ("hull\npatch 3 4\npoint 0 x flat", "v5 f32 = point_of v0 0 x"),
+        ("domain\ndomain quad 4", "v5 f32 = system domain_x"),
+        ("pixel\nin 0 x flat", "v5 f32 = input_at 0 x centroid"),
+        ("compute", "v5 i32 = samples t0[v1*]"),
+        ("compute", "v5 f32 f32 f32 f32 = sample t0[v0] t1[v0] v2 v2 v2 v2 exact v2 least v3"),
+        ("compute", "v5 f32 f32 = lod_of t0[v0] t1[v0] v2 v2 v2 v2 slopes v2 v2 v2 v2 v2 v3"),
+        ("pixel", "if v4 1 {\nv5 f32 f32 = lod_of t0[v0] t1[v0] v2 v2 v2 v2\n}"),
+    ] {
+        assert!(varies(head, body), "{body}");
+    }
+    for (head, body) in [
+        ("pixel", "v5 i32 = samples targets"),
+        ("compute", "v5 i32 = samples t0[v0]"),
+        ("compute", "v5 f32 f32 f32 f32 = sample t0[v0] t1[v0] v2 v2 v2 v2 exact v2 least v2"),
+        ("pixel", "if v4 1 {\nv5 f32 f32 = lod_of t0[v0] t1[v0] v2 v2 v2 v2 slopes v2 v2 v2 v2 v2 v2\n}"),
+        ("compute", "if v4 1 {\nreturn\n}\nv5 i32 = ballot v4"),
+    ] {
+        assert!(!varies(head, body), "{body}");
+    }
 }
 
 // ------------------------------------------------ last uses, lived after ----

@@ -80,6 +80,9 @@ impl Name for Topology {
     }
 }
 
+/// How many system values there are: the length of `Call::system`.
+pub const SYSTEM_VALUES: usize = SYSTEM.len();
+
 const COMPONENTS: &str = "xyzw";
 
 // ---------------------------------------------------------------- writing ----

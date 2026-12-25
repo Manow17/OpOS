@@ -1,4 +1,5 @@
-//! How long values live.
+//! How long values live. A ReadLane is a use as any other: the lane it asks made
+//! the value before, and has it as long.
 
 use crate::kind::made;
 use alloc::vec;

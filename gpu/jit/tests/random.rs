@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-const STAGES: [Stage; 3] = [Stage::Vertex, Stage::Pixel, Stage::Compute];
+const STAGES: [Stage; 6] = [Stage::Vertex, Stage::Pixel, Stage::Compute, Stage::Geometry, Stage::Hull, Stage::Domain];
 
 /// Whether a shader goes wrong and ends: with less in it, a loop might not.
 /// The thread of one that does not stays behind; the test fails anyway.
@@ -54,7 +54,7 @@ fn compare(seed: u64, form: Shader) -> Result<(), String> {
         return Ok(());
     }
     let mut out = format!("seed {seed}\n{text}live {:#x}, helpers {:#x}; killed {:#x}, not {:#x}\n", world.live, world.helpers, ours.killed, right.killed);
-    for (what, a, b) in [("output", ours.outputs.concat(), right.outputs.concat()), ("memory", ours.memory, right.memory)] {
+    for (what, a, b) in [("output", ours.outputs.concat(), right.outputs.concat()), ("memory", ours.memory, right.memory), ("vertices", ours.emitted.to_vec(), right.emitted.to_vec())] {
         for (i, (a, b)) in a.iter().zip(&b).enumerate().filter(|(_, (a, b))| a != b).take(8) {
             writeln!(out, "{what} {i} (lane {} of {}): {a:#x}, not {b:#x}", i % 8, i / 8).unwrap();
         }
@@ -94,7 +94,7 @@ fn many(standard: u64, plan: impl Fn(u64) -> Plan + Sync) {
 
 #[test]
 fn short_ones() {
-    many(20_000, |seed| Plan { steps: 1 + seed as u32 / 1000 % 10, ..Plan::exact(STAGES[seed as usize % 3]) });
+    many(20_000, |seed| Plan { steps: 1 + seed as u32 / 1000 % 10, ..Plan::exact(STAGES[seed as usize % 6]) });
 }
 
 /// More values than registers, by far.

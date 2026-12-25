@@ -517,16 +517,17 @@ fn shape(s: &Shader) -> Result<(), Bad> {
     }
 }
 
-/// Whether the back ends can run it. What Phase 9 added to the form is
-/// refused here until they have it.
+/// Whether every back end can run it. The interpreter, `opos-jit` and the
+/// software GPU take all that [`check`] finds valid; Xe-LP's compiler refuses
+/// what is refused here: what Phase 9 added to the form.
 pub fn plain(shader: &Shader) -> Result<(), Error> {
     let new = |op: &Op| {
         use SysValue::*;
-        matches!(op, Op::InputOf { .. } | Op::PointOf { .. } | Op::InputAt { .. } | Op::Emit(_) | Op::Cut(_) | Op::Samples { .. } | Op::Ballot(_) | Op::ReadLane { .. } | Op::Sample { least: Some(_), .. } | Op::System(InvocationId | DomainX | DomainY | DomainZ | LaneIndex | LaneCount))
+        matches!(op, Op::InputOf { .. } | Op::PointOf { .. } | Op::InputAt { .. } | Op::Emit(_) | Op::Cut(_) | Op::Samples { .. } | Op::Ballot(_) | Op::ReadLane { .. } | Op::Sample { least: Some(_), .. } | Op::LodOf { slopes: Some(_), .. } | Op::System(InvocationId | DomainX | DomainY | DomainZ | LaneIndex | LaneCount))
             || matches!(op, Op::Atomic { value, .. } | Op::AtomicTexel { value, .. } if shader.values[value.0 as usize] == Type::I64)
     };
     let many = shader.inputs.len().max(shader.outputs.len()) > 32 || shader.stage == Stage::Pixel && shader.outputs.len() > 10;
-    // No rasterizer makes them yet, in whichever slot they stand.
+    // In whichever slot they stand.
     let corners = shader.inputs.iter().any(|io| io.system == Some(Sys::Barycentric));
     if shader.shape != Shape::None || many || corners || shader.blocks.iter().flatten().any(|i| new(&i.op)) { Err(Error::Unsupported) } else { Ok(()) }
 }

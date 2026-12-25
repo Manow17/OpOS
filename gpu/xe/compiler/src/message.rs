@@ -290,8 +290,7 @@ impl Select<'_> {
             Op::Counter { view, add } => self.counter(view, *add),
             Op::Sample { view, sampler, at, lod, offset, compare, .. } => self.sample(view, sampler, at, lod, *offset, *compare, count),
             Op::Gather { view, sampler, at, channel, offset, compare } => self.gather_texels(view, sampler, at, *channel, *offset, *compare),
-            Op::LodOf { slopes: Some(_), .. } => return Err(Error::Unsupported),
-            Op::LodOf { view, sampler, at, slopes: None } => self.lod_of(view, sampler, at),
+            Op::LodOf { view, sampler, at, .. } => self.lod_of(view, sampler, at),
             Op::Fetch { view, at, lod, sample } => self.fetch(view, at, *lod, *sample),
             Op::Size { view, lod } => self.size(view, *lod),
             Op::Write { view, at, values } => {
