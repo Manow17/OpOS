@@ -199,7 +199,7 @@ impl<'a> Plan<'a> {
                 Some(Sys::PointSize) => size = Some(slot * 4),
                 Some(Sys::Layer) => layer = Some(slot * 4),
                 Some(Sys::ViewportIndex) => viewport = Some(slot * 4),
-                None => {}
+                Some(Sys::EdgeFactor | Sys::InsideFactor | Sys::Barycentric) | None => {}
             }
         }
         let position = position?;

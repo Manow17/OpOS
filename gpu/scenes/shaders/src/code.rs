@@ -181,7 +181,7 @@ impl Code {
 
     pub fn sample(&mut self, view: Bound, at: &[V], lod: Lod) -> [V; 4] {
         let (at, sampler) = (self.at(at, false), self.sampler(0));
-        self.0.op(4, Op::Sample { view, sampler, at, lod, offset: [0; 3], compare: None })
+        self.0.op(4, Op::Sample { view, sampler, at, lod, least: None, offset: [0; 3], compare: None })
     }
 
     pub fn fetch(&mut self, t: Type, view: Bound, at: &[V], lod: V) -> [V; 4] {

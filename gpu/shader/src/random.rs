@@ -363,7 +363,7 @@ impl Writer {
                     _ => Lod::Auto,
                 };
                 let compare = self.r.chance(30).then(|| self.any(b, Type::F32));
-                (4, Type::F32, Op::Sample { view, sampler, at, lod, offset, compare })
+                (4, Type::F32, Op::Sample { view, sampler, at, lod, least: None, offset, compare })
             }
             4 => {
                 let (sampler, at, channel) = (self.some_view(b, SAMPLERS), self.any4(b, Type::F32), self.r.below(4) as u8);

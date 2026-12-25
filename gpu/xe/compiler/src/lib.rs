@@ -107,6 +107,7 @@ fn deep(s: &Shader) -> usize {
 /// it: with a constant 0 there a cube is taken for a flat texture.
 fn shorter(shader: &Shader) -> Result<Shader, Error> {
     opos_shader::check(shader)?;
+    opos_shader::plain(shader)?;
     let mut short = shader.clone();
     opos_shader_passes::optimize(&mut short);
     Ok(if deep(&short) == deep(shader) { short } else { shader.clone() })

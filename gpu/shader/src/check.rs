@@ -14,15 +14,16 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_gputypes::shader::*;
-use opos_gputypes::{Error, ROOT_WORDS};
+use opos_gputypes::{Error, ROOT_WORDS, Topology};
 
 /// How deep blocks nest at most.
 pub const DEPTH: usize = 64;
 /// Values and blocks at most.
 pub const VALUES: usize = 1 << 20;
 pub const BLOCKS: usize = 1 << 16;
-/// Slots of inputs and of outputs at most.
-pub const SLOTS: usize = 32;
+/// Slots of inputs and of outputs at most (`front::slot`); a geometry shader
+/// has as many for each of its four streams.
+pub const SLOTS: usize = 48;
 /// Bytes shared by a group, and of a lane's scratch, at most.
 pub const SHARED: u32 = 32 << 10;
 pub const SCRATCH: u32 = 64 << 10;
@@ -90,8 +91,9 @@ fn place(s: &Shader, p: &Place) -> Result<(), Bad> {
 
 fn atomic(s: &Shader, op: AtomicOp, value: Value, compare: Option<Value>) -> Result<(), Bad> {
     need((op == AtomicOp::CompareSwap) == compare.is_some(), "CompareSwap, and nothing else, compares")?;
-    is(s, Type::I32, &[value])?;
-    compare.map_or(Ok(()), |c| is(s, Type::I32, &[c]))
+    let t = of(s, value)?;
+    need(matches!(t, Type::I32 | Type::I64), "an atomic operation takes whole numbers")?;
+    compare.map_or(Ok(()), |c| is(s, t, &[c]))
 }
 
 fn slot(slots: &[Io], slot: u32, component: u32) -> Result<(), Bad> {
@@ -103,9 +105,19 @@ fn system(stage: Stage, v: SysValue) -> Result<Type, Bad> {
     use SysValue::*;
     let (of, t) = match v {
         VertexId | InstanceId => (Stage::Vertex, Type::I32),
+        InvocationId => {
+            need(matches!(stage, Stage::Geometry | Stage::Hull), "this kind of shader has no such system value")?;
+            (stage, Type::I32)
+        }
+        DomainX | DomainY | DomainZ => (Stage::Domain, Type::F32),
+        LaneIndex | LaneCount => (stage, Type::I32),
+        PrimitiveId => {
+            need(!matches!(stage, Stage::Vertex | Stage::Compute), "this kind of shader has no such system value")?;
+            (stage, Type::I32)
+        }
         PositionX | PositionY | PositionZ | PositionW => (Stage::Pixel, Type::F32),
         FrontFace => (Stage::Pixel, Type::Bool),
-        SampleIndex | Coverage | PrimitiveId => (Stage::Pixel, Type::I32),
+        SampleIndex | Coverage => (Stage::Pixel, Type::I32),
         GroupX | GroupY | GroupZ | LocalX | LocalY | LocalZ => (Stage::Compute, Type::I32),
         LaneAlive => (stage, Type::Bool),
     };
@@ -218,6 +230,48 @@ pub fn gives(s: &Shader, op: &Op) -> Result<Gives, Bad> {
             }
             Nothing
         }
+        Op::InputOf { vertex, slot: n, component } => {
+            need(matches!(s.stage, Stage::Geometry | Stage::Hull), "only geometry and hull shaders see a primitive")?;
+            is(s, Type::I32, &[*vertex])?;
+            slot(&s.inputs, *n, *component)?;
+            Words(1, Type::F32)
+        }
+        Op::PointOf { point, slot: n, component } => {
+            let (Shape::Patch { points, .. } | Shape::Domain { points, .. }) = &s.shape else { return Err("only a patch and a domain shader see control points") };
+            is(s, Type::I32, &[*point])?;
+            slot(points, *n, *component)?;
+            Words(1, Type::F32)
+        }
+        Op::InputAt { slot: n, component, at } => {
+            pixel("only a pixel shader interpolates")?;
+            slot(&s.inputs, *n, *component)?;
+            match at {
+                At::Centroid => {}
+                At::Sample(n) => is(s, Type::I32, &[*n])?,
+                At::Offset(x, y) => is(s, Type::I32, &[*x, *y])?,
+                At::Vertex(n) => need(*n < 3, "a triangle has three corners")?,
+            }
+            Words(1, Type::F32)
+        }
+        Op::Emit(n) | Op::Cut(n) => {
+            need(s.stage == Stage::Geometry && *n < 4, "only a geometry shader has streams, four at most")?;
+            Nothing
+        }
+        Op::Samples { view } => {
+            match view {
+                Some(b) => bound(s, b)?,
+                None => pixel("only a pixel shader has targets")?,
+            }
+            Of(1, Type::I32)
+        }
+        Op::Ballot(on) => {
+            is(s, Type::Bool, &[*on])?;
+            Of(1, Type::I32)
+        }
+        Op::ReadLane { value, lane } => {
+            is(s, Type::I32, &[*lane])?;
+            Of(1, of(s, *value)?)
+        }
         Op::System(v) => Of(1, system(s.stage, *v)?),
         Op::RootWord(n) => {
             need((*n as usize) < ROOT_WORDS, "no such root word")?;
@@ -245,9 +299,9 @@ pub fn gives(s: &Shader, op: &Op) -> Result<Gives, Bad> {
             need(*on != Place::Scratch, "a lane's scratch needs no atomics")?;
             is(s, Type::I32, &[*at])?;
             atomic(s, *op, *value, *compare)?;
-            Of(1, Type::I32)
+            Of(1, of(s, *value)?)
         }
-        Op::Sample { view, sampler, at, lod, offset, compare } => {
+        Op::Sample { view, sampler, at, lod, least, offset, compare } => {
             bound(s, view)?;
             bound(s, sampler)?;
             is(s, Type::F32, at)?;
@@ -263,6 +317,7 @@ pub fn gives(s: &Shader, op: &Op) -> Result<Gives, Bad> {
                     is(s, Type::F32, y)?;
                 }
             }
+            least.map_or(Ok(()), |v| is(s, Type::F32, &[v]))?;
             compare.map_or(Ok(()), |c| is(s, Type::F32, &[c]))?;
             need(offset.iter().all(|o| (-8..8).contains(o)), "an offset is too large")?;
             Of(4, Type::F32)
@@ -292,7 +347,7 @@ pub fn gives(s: &Shader, op: &Op) -> Result<Gives, Bad> {
             bound(s, view)?;
             is(s, Type::I32, at)?;
             atomic(s, *op, *value, *compare)?;
-            Of(1, Type::I32)
+            Of(1, of(s, *value)?)
         }
         Op::Counter { view, .. } => {
             bound(s, view)?;
@@ -398,7 +453,9 @@ fn header(s: &Shader) -> Result<(), Bad> {
     need(s.values.len() <= VALUES, "too many values")?;
     need(s.vars.len() <= VALUES, "too many variables")?;
     need((1..=BLOCKS).contains(&s.blocks.len()), "no block, or too many")?;
-    need(s.inputs.len() <= SLOTS && s.outputs.len() <= SLOTS, "too many slots")?;
+    let streams = if s.stage == Stage::Geometry { 4 } else { 1 };
+    need(s.inputs.len() <= SLOTS && s.outputs.len() <= streams * SLOTS, "too many slots")?;
+    shape(s)?;
     need(s.inputs.iter().chain(&s.outputs).all(|io| io.mask < 16), "a slot has four components")?;
     let compute = s.stage == Stage::Compute;
     let pixel = s.stage == Stage::Pixel;
@@ -410,23 +467,66 @@ fn header(s: &Shader) -> Result<(), Bad> {
     need(s.scratch <= SCRATCH && s.scratch % 4 == 0, "scratch is too large, or no whole words")?;
     need(pixel || !s.early && !s.per_sample, "only a pixel shader is early or runs per sample")?;
     if pixel {
-        need(s.outputs.len() <= 10, "a pixel shader has ten outputs")?;
-        need(s.outputs.iter().skip(8).all(|io| io.mask < 2), "depth and coverage are one number")?;
+        need(s.outputs.len() <= 11, "a pixel shader has eleven outputs")?;
+        need(s.outputs.iter().skip(8).all(|io| io.mask < 2), "depth, coverage and stencil are one number")?;
     }
-    need(s.stage == Stage::Pixel || s.inputs.iter().all(|io| io.system.is_none()), "only a pixel shader reads what the rasterizer was told")?;
-    need(s.stage == Stage::Vertex || s.outputs.iter().all(|io| io.system.is_none()), "only a vertex shader tells the rasterizer")?;
-    for slots in [&s.inputs, &s.outputs] {
-        for one in [Sys::Position, Sys::PointSize, Sys::Layer, Sys::ViewportIndex] {
+    need(!matches!(s.stage, Stage::Vertex | Stage::Compute) || s.inputs.iter().all(|io| io.system.is_none()), "only what follows a vertex shader reads what the rasterizer is told")?;
+    need(!matches!(s.stage, Stage::Pixel | Stage::Compute) || s.outputs.iter().all(|io| io.system.is_none()), "only what comes before the rasterizer tells it")?;
+    let factors = |io: &Io| matches!(io.system, Some(Sys::EdgeFactor | Sys::InsideFactor));
+    need(matches!(s.shape, Shape::Patch { .. }) || !s.outputs.iter().any(factors), "only a patch has tessellation factors")?;
+    need(matches!(s.shape, Shape::Domain { .. }) || !s.inputs.iter().any(factors), "only a domain shader reads tessellation factors")?;
+    for slots in s.inputs.chunks(SLOTS).chain(s.outputs.chunks(SLOTS)) {
+        for one in [Sys::Position, Sys::PointSize, Sys::Layer, Sys::ViewportIndex, Sys::EdgeFactor, Sys::InsideFactor] {
             need(slots.iter().filter(|io| io.system == Some(one)).count() <= 1, "two slots have the same meaning")?;
         }
     }
     Ok(())
 }
 
-pub fn check(shader: &Shader) -> Result<(), Error> {
-    if !matches!(shader.stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
-        return Err(Error::Unsupported);
+/// The shape belongs to the stage, with Direct3D's limits.
+fn shape(s: &Shader) -> Result<(), Bad> {
+    let points = |n: &u8| need((1..=32).contains(n), "a patch has 1 to 32 control points");
+    match (&s.shape, s.stage) {
+        (Shape::None, Stage::Vertex | Stage::Pixel | Stage::Compute) => Ok(()),
+        (Shape::Geometry { input, output, most, instances }, Stage::Geometry) => {
+            if let Primitive::Patch(n) = input {
+                points(n)?;
+            }
+            need(matches!(output, Topology::Points | Topology::LineStrip | Topology::TriangleStrip), "a geometry shader makes points or strips")?;
+            need(s.outputs.len() <= SLOTS || *output == Topology::Points, "several streams hold points")?;
+            need(*most <= 1024 && (1..=32).contains(instances), "too many vertices or instances")
+        }
+        (Shape::Hull { input, output, tess }, Stage::Hull) => {
+            points(input)?;
+            points(output)?;
+            need((1.0..=64.0).contains(&tess.most), "a tessellation factor is 1 to 64")
+        }
+        (Shape::Patch { input, output, points: p }, Stage::Hull) => {
+            points(input)?;
+            points(output)?;
+            need(p.len() <= SLOTS && p.iter().all(|io| io.mask < 16), "too many slots")
+        }
+        (Shape::Domain { count, points: p, .. }, Stage::Domain) => {
+            points(count)?;
+            need(p.len() <= SLOTS && p.iter().all(|io| io.mask < 16), "too many slots")
+        }
+        _ => Err("the shape is of another kind of shader"),
     }
+}
+
+/// Whether the back ends can run it. What Phase 9 added to the form is
+/// refused here until they have it.
+pub fn plain(shader: &Shader) -> Result<(), Error> {
+    let new = |op: &Op| {
+        use SysValue::*;
+        matches!(op, Op::InputOf { .. } | Op::PointOf { .. } | Op::InputAt { .. } | Op::Emit(_) | Op::Cut(_) | Op::Samples { .. } | Op::Ballot(_) | Op::ReadLane { .. } | Op::Sample { least: Some(_), .. } | Op::System(InvocationId | DomainX | DomainY | DomainZ | LaneIndex | LaneCount))
+            || matches!(op, Op::Atomic { value, .. } | Op::AtomicTexel { value, .. } if shader.values[value.0 as usize] == Type::I64)
+    };
+    let many = shader.inputs.len().max(shader.outputs.len()) > 32 || shader.stage == Stage::Pixel && shader.outputs.len() > 10;
+    if shader.shape != Shape::None || many || shader.blocks.iter().flatten().any(|i| new(&i.op)) { Err(Error::Unsupported) } else { Ok(()) }
+}
+
+pub fn check(shader: &Shader) -> Result<(), Error> {
     header(shader).map_err(Error::Shader)?;
     let mut w = Walk { s: shader, made: vec![false; shader.values.len()], seen: vec![false; shader.values.len()], used: vec![false; shader.blocks.len()] };
     w.block(Block(0), 0, false).map_err(Error::Shader)?;

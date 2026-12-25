@@ -18,7 +18,7 @@ pub struct Builder {
 impl Builder {
     /// A shader without inputs or outputs; a compute group of one thread.
     pub fn new(stage: Stage) -> Builder {
-        let shader = Shader { stage, values: Vec::new(), vars: Vec::new(), blocks: vec![Vec::new()], inputs: Vec::new(), outputs: Vec::new(), group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false };
+        let shader = Shader { stage, values: Vec::new(), vars: Vec::new(), blocks: vec![Vec::new()], inputs: Vec::new(), outputs: Vec::new(), group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false, shape: Shape::None };
         Builder { shader, open: vec![Block(0)], wrong: None }
     }
 
@@ -41,10 +41,21 @@ impl Builder {
         self.shader.per_sample = true;
     }
 
+    /// What a geometry, hull or domain shader is.
+    pub fn shape(&mut self, shape: Shape) {
+        self.shader.shape = shape;
+    }
+
+    /// Declares components of an input for `InputOf`, `InputAt` or a domain shader's own.
+    pub fn declare(&mut self, slot: u32, mask: u8, kind: Interpolate, system: Option<Sys>) {
+        (0..4).filter(|c| mask >> c & 1 == 1).for_each(|c| self.slot(true, slot, c, kind, system));
+    }
+
     fn slot(&mut self, input: bool, slot: u32, component: u32, kind: Interpolate, system: Option<Sys>) {
         let slots = if input { &mut self.shader.inputs } else { &mut self.shader.outputs };
         let i = slot as usize;
-        if i >= crate::check::SLOTS || component > 3 {
+        let streams = if self.shader.stage == Stage::Geometry && !input { 4 } else { 1 };
+        if i >= streams * crate::check::SLOTS || component > 3 {
             self.wrong.get_or_insert("no such slot");
             return;
         }

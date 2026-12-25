@@ -242,6 +242,8 @@ impl Select<'_> {
                 self.op(Opcode::And, Num::Ud, &[r, Arg::ud(15)])
             }
             SysValue::PrimitiveId => return Arg::one(ids, 12, Num::Ud),
+            // `opos_shader::plain` refused them.
+            SysValue::InvocationId | SysValue::DomainX | SysValue::DomainY | SysValue::DomainZ | SysValue::LaneIndex | SysValue::LaneCount => return Arg::ud(0),
             SysValue::GroupX => return group(4),
             SysValue::GroupY => return group(24),
             SysValue::GroupZ => return group(28),

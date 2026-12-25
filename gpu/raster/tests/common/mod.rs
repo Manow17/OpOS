@@ -71,7 +71,7 @@ pub fn sys(s: Sys) -> Io {
 }
 
 pub fn shader(stage: Stage, inputs: Vec<Io>, outputs: Vec<Io>) -> Shader {
-    Shader { stage, values: vec![], vars: vec![], blocks: vec![vec![]], inputs, outputs, group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false }
+    Shader { stage, values: vec![], vars: vec![], blocks: vec![vec![]], inputs, outputs, group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false, shape: Shape::None }
 }
 
 /// Says which system values a shader reads, as its instructions would.

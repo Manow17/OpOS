@@ -21,13 +21,16 @@
 //! Words are parted by blanks, lines mean nothing, `#` starts a comment. The
 //! number before a block is its own, so that reading gives the same shader.
 //! `t3[v9*]` differs between lanes; a value that nothing makes is declared
-//! with `unused v5 f32`.
+//! with `unused v5 f32`. The other kinds of shader say their shape before the
+//! slots: `geometry triangle triangle_strip 6 1`, `hull 3 3 triangle odd
+//! clockwise 64.0`, `patch 3 3`, `domain triangle 3`; `point` is a slot of the
+//! control points.
 
 use crate::check::{BLOCKS, DEPTH, SLOTS, VALUES, check};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
-use opos_gputypes::Error;
+use opos_gputypes::{Error, Topology};
 use opos_gputypes::shader::*;
 
 /// The words of an enumeration, both ways.
@@ -53,14 +56,18 @@ names! {
     Stage STAGES: Vertex "vertex" Pixel "pixel" Compute "compute" Hull "hull" Domain "domain" Geometry "geometry";
     Type TYPES: Bool "bool" I32 "i32" F32 "f32" I64 "i64" F64 "f64";
     Interpolate KINDS: Flat "flat" Smooth "smooth" Linear "linear" Centroid "centroid" LinearCentroid "linear_centroid" Sample "sample" LinearSample "linear_sample";
-    Sys SYS: Position "position" ClipDistance "clip_distance" CullDistance "cull_distance" PointSize "point_size" Layer "layer" ViewportIndex "viewport_index";
+    Sys SYS: Position "position" ClipDistance "clip_distance" CullDistance "cull_distance" PointSize "point_size" Layer "layer" ViewportIndex "viewport_index" EdgeFactor "edge_factor" InsideFactor "inside_factor" Barycentric "barycentric";
     Un UNARY: Neg "neg" Abs "abs" Not "not" Sqrt "sqrt" Rsqrt "rsqrt" Rcp "rcp" Exp2 "exp2" Log2 "log2" Sin "sin" Cos "cos" Fract "fract" Floor "floor" Ceil "ceil" Trunc "trunc" RoundEven "round_even" Saturate "saturate" CountBits "count_bits" FirstLow "first_low" FirstHigh "first_high" FirstHighSigned "first_high_signed" ReverseBits "reverse_bits";
     Bin BINARY: Add "add" Sub "sub" Mul "mul" MulLegacy "mul_legacy" MulHigh "mul_high" MulHighU "mul_high_u" Div "div" DivU "div_u" RemU "rem_u" Rem "rem" Min "min" Max "max" MinU "min_u" MaxU "max_u" And "and" Or "or" Xor "xor" Shl "shl" Shr "shr" ShrU "shr_u";
     Tri TERNARY: Mad "mad" Fma "fma" BitsU "bits_u" Bits "bits";
     Cmp COMPARE: Eq "eq" Ne "ne" Lt "lt" Le "le" LtU "lt_u" LeU "le_u";
     Conv CONVERT: Bits "bits" FloatToInt "float_to_int" FloatToUint "float_to_uint" IntToFloat "int_to_float" UintToFloat "uint_to_float" Widen "widen" WidenU "widen_u" Narrow "narrow" HalfToFloat "half_to_float" FloatToHalf "float_to_half" BoolToInt "bool_to_int";
     AtomicOp ATOMIC: Add "add" And "and" Or "or" Xor "xor" Min "min" Max "max" MinU "min_u" MaxU "max_u" Swap "swap" CompareSwap "compare_swap";
-    SysValue SYSTEM: VertexId "vertex_id" InstanceId "instance_id" PositionX "position_x" PositionY "position_y" PositionZ "position_z" PositionW "position_w" FrontFace "front_face" SampleIndex "sample_index" Coverage "coverage" PrimitiveId "primitive_id" GroupX "group_x" GroupY "group_y" GroupZ "group_z" LocalX "local_x" LocalY "local_y" LocalZ "local_z" LaneAlive "lane_alive";
+    SysValue SYSTEM: VertexId "vertex_id" InstanceId "instance_id" PositionX "position_x" PositionY "position_y" PositionZ "position_z" PositionW "position_w" FrontFace "front_face" SampleIndex "sample_index" Coverage "coverage" PrimitiveId "primitive_id" GroupX "group_x" GroupY "group_y" GroupZ "group_z" LocalX "local_x" LocalY "local_y" LocalZ "local_z" LaneAlive "lane_alive" InvocationId "invocation_id" DomainX "domain_x" DomainY "domain_y" DomainZ "domain_z" LaneIndex "lane_index" LaneCount "lane_count";
+    Domain DOMAINS: Line "line" Triangle "triangle" Quad "quad";
+    Partition PARTITIONS: Whole "whole" Pow2 "pow2" Odd "odd" Even "even";
+    TessOutput TESSELLATED: Point "point" Line "line" Clockwise "clockwise" CounterClockwise "counter_clockwise";
+    Topology TOPOLOGIES: Points "points" Lines "lines" LineStrip "line_strip" Triangles "triangles" TriangleStrip "triangle_strip" TriangleFan "triangle_fan";
 }
 
 const COMPONENTS: &str = "xyzw";
@@ -180,6 +187,32 @@ pub fn write(shader: &Shader) -> String {
             let _ = writeln!(o, "{word}");
         }
     }
+    let mut points: &[Io] = &[];
+    let _ = match &shader.shape {
+        Shape::None => Ok(()),
+        Shape::Geometry { input, output, most, instances } => {
+            o.push_str("geometry");
+            match input {
+                Primitive::Point => "point".put(&mut o),
+                Primitive::Line => "line".put(&mut o),
+                Primitive::Triangle => "triangle".put(&mut o),
+                Primitive::LineAdjacent => "line_adjacent".put(&mut o),
+                Primitive::TriangleAdjacent => "triangle_adjacent".put(&mut o),
+                Primitive::Patch(n) => line!(&mut o, "patch", u32::from(*n)),
+            }
+            writeln!(o, " {} {most} {instances}", output.name())
+        }
+        Shape::Hull { input, output, tess: t } => writeln!(o, "hull {input} {output} {} {} {} {:?}", t.domain.name(), t.partition.name(), t.output.name(), t.most),
+        Shape::Patch { input, output, points: p } => {
+            points = p;
+            writeln!(o, "patch {input} {output}")
+        }
+        Shape::Domain { domain, count, points: p } => {
+            points = p;
+            writeln!(o, "domain {} {count}", domain.name())
+        }
+    };
+    slots(&mut o, "point", points);
     slots(&mut o, "in", &shader.inputs);
     slots(&mut o, "out", &shader.outputs);
     for (i, t) in shader.vars.iter().enumerate() {
@@ -243,6 +276,28 @@ fn operation(o: &mut String, s: &Shader, inst: &Inst, depth: usize) {
         Op::Input { slot, component: c } => line!(o, "input", slot, component(*c)),
         Op::Output { slot, component: c, value } => line!(o, "output", slot, component(*c), value),
         Op::System(v) => line!(o, "system", v.name()),
+        Op::InputOf { vertex, slot, component: c } => line!(o, "input_of", vertex, slot, component(*c)),
+        Op::PointOf { point, slot, component: c } => line!(o, "point_of", point, slot, component(*c)),
+        Op::InputAt { slot, component: c, at } => {
+            line!(o, "input_at", slot, component(*c));
+            match at {
+                At::Centroid => "centroid".put(o),
+                At::Sample(n) => line!(o, "sample", n),
+                At::Offset(x, y) => line!(o, "offset", x, y),
+                At::Vertex(n) => line!(o, "vertex", u32::from(*n)),
+            }
+        }
+        Op::Emit(n) => line!(o, "emit", u32::from(*n)),
+        Op::Cut(n) => line!(o, "cut", u32::from(*n)),
+        Op::Samples { view } => {
+            "samples".put(o);
+            match view {
+                Some(b) => b.put(o),
+                None => "targets".put(o),
+            }
+        }
+        Op::Ballot(a) => line!(o, "ballot", a),
+        Op::ReadLane { value, lane } => line!(o, "read_lane", value, lane),
         Op::RootWord(n) => line!(o, "root", n),
         Op::Get(v) => {
             let _ = write!(o, " get x{}", v.0);
@@ -256,13 +311,16 @@ fn operation(o: &mut String, s: &Shader, inst: &Inst, depth: usize) {
             line!(o, "atomic", op.name(), on, at, value);
             compare.iter().for_each(|c| c.put(o));
         }
-        Op::Sample { view, sampler, at, lod, offset, compare } => {
+        Op::Sample { view, sampler, at, lod, least, offset, compare } => {
             line!(o, "sample", view, sampler, at[..]);
             match lod {
                 Lod::Auto => "auto".put(o),
                 Lod::Bias(v) => line!(o, "bias", v),
                 Lod::Exact(v) => line!(o, "exact", v),
                 Lod::Gradient(x, y) => line!(o, "gradient", x[..], y[..]),
+            }
+            if let Some(v) = least {
+                line!(o, "least", v);
             }
             tail(o, offset, *compare);
         }
@@ -498,6 +556,24 @@ impl<'a> Reader<'a> {
             "convert" => Op::Convert(self.name("a conversion is unknown")?, t, self.value()?),
             "input" => Op::Input { slot: self.number()?, component: component(self.word()?)? },
             "output" => Op::Output { slot: self.number()?, component: component(self.word()?)?, value: self.value()? },
+            "input_of" => Op::InputOf { vertex: self.value()?, slot: self.number()?, component: component(self.word()?)? },
+            "point_of" => Op::PointOf { point: self.value()?, slot: self.number()?, component: component(self.word()?)? },
+            "input_at" => {
+                let (slot, component) = (self.number()?, component(self.word()?)?);
+                let at = match self.word()? {
+                    "centroid" => At::Centroid,
+                    "sample" => At::Sample(self.value()?),
+                    "offset" => At::Offset(self.value()?, self.value()?),
+                    "vertex" => At::Vertex(self.small()?),
+                    _ => return Err("an input is taken at the centroid, a sample, an offset or a vertex"),
+                };
+                Op::InputAt { slot, component, at }
+            }
+            "emit" => Op::Emit(self.small()?),
+            "cut" => Op::Cut(self.small()?),
+            "samples" => Op::Samples { view: if self.took("targets") { None } else { Some(self.bound()?) } },
+            "ballot" => Op::Ballot(self.value()?),
+            "read_lane" => Op::ReadLane { value: self.value()?, lane: self.value()? },
             "system" => Op::System(self.name("a system value is unknown")?),
             "root" => Op::RootWord(self.number()?),
             "get" => Op::Get(self.var()?),
@@ -521,8 +597,9 @@ impl<'a> Reader<'a> {
                     "gradient" => Lod::Gradient(self.values()?, self.values()?),
                     _ => return Err("a sample chooses its mip: auto, bias, exact or gradient"),
                 };
+                let least = if self.took("least") { Some(self.value()?) } else { None };
                 let (offset, compare) = self.tail()?;
-                Op::Sample { view, sampler, at, lod, offset, compare }
+                Op::Sample { view, sampler, at, lod, least, offset, compare }
             }
             "gather" => {
                 let (view, sampler, at) = (self.bound()?, self.bound()?, self.values()?);
@@ -566,6 +643,18 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn small(&mut self) -> Result<u8, Bad> {
+        self.number()?.try_into().map_err(|_| "a number is too large")
+    }
+
+    /// The slots of control points, once a shape that has them is known.
+    fn points(s: &mut Shader) -> Result<&mut Vec<Io>, Bad> {
+        match &mut s.shape {
+            Shape::Patch { points, .. } | Shape::Domain { points, .. } => Ok(points),
+            _ => Err("only a patch and a domain shader have control points"),
+        }
+    }
+
     fn var(&mut self) -> Result<Var, Bad> {
         after(self.word()?, "x", "a variable is missing").map(Var)
     }
@@ -579,8 +668,8 @@ impl<'a> Reader<'a> {
     }
 
     fn slot(&mut self, list: &mut Vec<Io>) -> Result<(), Bad> {
-        if self.number()? as usize != list.len() || list.len() >= SLOTS {
-            return Err("slots come in order, 32 at most");
+        if self.number()? as usize != list.len() || list.len() >= 4 * SLOTS {
+            return Err("slots come in order, and not too many");
         }
         let mut mask = 0;
         let components = self.word()?;
@@ -598,7 +687,7 @@ impl<'a> Reader<'a> {
 
     fn shader(&mut self) -> Result<Shader, Bad> {
         self.expect("shader", "a text starts with `shader`")?;
-        let mut s = Shader { stage: self.name("a kind of shader is unknown")?, values: Vec::new(), vars: Vec::new(), blocks: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false };
+        let mut s = Shader { stage: self.name("a kind of shader is unknown")?, values: Vec::new(), vars: Vec::new(), blocks: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false, shape: Shape::None };
         while self.peek() != "0" {
             match self.word()? {
                 "group" => s.group = [self.number()?, self.number()?, self.number()?],
@@ -606,6 +695,26 @@ impl<'a> Reader<'a> {
                 "scratch" => s.scratch = self.number()?,
                 "early" => s.early = true,
                 "per_sample" => s.per_sample = true,
+                "geometry" => {
+                    let input = match self.word()? {
+                        "point" => Primitive::Point,
+                        "line" => Primitive::Line,
+                        "triangle" => Primitive::Triangle,
+                        "line_adjacent" => Primitive::LineAdjacent,
+                        "triangle_adjacent" => Primitive::TriangleAdjacent,
+                        "patch" => Primitive::Patch(self.small()?),
+                        _ => return Err("a primitive is unknown"),
+                    };
+                    s.shape = Shape::Geometry { input, output: self.name("a topology is unknown")?, most: self.number()?, instances: self.number()? };
+                }
+                "hull" => {
+                    let (input, output) = (self.small()?, self.small()?);
+                    let tess = Tess { domain: self.name("a domain is unknown")?, partition: self.name("a partition is unknown")?, output: self.name("a kind of output is unknown")?, most: self.word()?.parse().map_err(|_| "a factor is no number")? };
+                    s.shape = Shape::Hull { input, output, tess };
+                }
+                "patch" => s.shape = Shape::Patch { input: self.small()?, output: self.small()?, points: Vec::new() },
+                "domain" => s.shape = Shape::Domain { domain: self.name("a domain is unknown")?, count: self.small()?, points: Vec::new() },
+                "point" => self.slot(Self::points(&mut s)?)?,
                 "in" => self.slot(&mut s.inputs)?,
                 "out" => self.slot(&mut s.outputs)?,
                 "var" => s.vars.push(self.name("a type is unknown")?),

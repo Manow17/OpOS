@@ -257,13 +257,13 @@ fn lit() -> Result<Arc<Shader>, Error> {
         let zero = w.f(0.0);
 
         let (view, sampler) = (w.bound(root::VIEWS, 0), w.bound(root::SAMPLERS, 0));
-        let base = w.0.op(4, Op::Sample { view, sampler, at: [u, v, zero, layer], lod: Lod::Auto, offset: [0; 3], compare: None });
+        let base = w.0.op(4, Op::Sample { view, sampler, at: [u, v, zero, layer], lod: Lod::Auto, least: None, offset: [0; 3], compare: None });
 
         // How much of the sun arrives.
         let [x, y, z] = w.moved(root::SUN, at);
         let (x, y, z) = (w.line(x, 0.5, 0.5), w.line(y, -0.5, 0.5), w.line(z, 1.0, -NEARER));
         let (view, sampler) = (w.bound(root::VIEWS, 1), w.bound(root::SAMPLERS, 1));
-        let open = w.0.op(4, Op::Sample { view, sampler, at: [x, y, zero, zero], lod: Lod::Exact(zero), offset: [0; 3], compare: Some(z) })[0];
+        let open = w.0.op(4, Op::Sample { view, sampler, at: [x, y, zero, zero], lod: Lod::Exact(zero), least: None, offset: [0; 3], compare: Some(z) })[0];
 
         let light: [V; 3] = w.root(root::LIGHT);
         let facing = w.dot(&out, &light);

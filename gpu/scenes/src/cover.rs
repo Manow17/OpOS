@@ -261,6 +261,9 @@ impl Used {
             Op::Break => self.when(true, "flow", "Break"),
             Op::Continue => self.when(true, "flow", "Continue"),
             Op::Return => self.when(true, "flow", "Return"),
+            // No back end runs these yet, so no scene has them.
+            Op::InputOf { .. } | Op::PointOf { .. } | Op::InputAt { .. } | Op::Samples { .. } => {}
+            Op::Emit(_) | Op::Cut(_) | Op::Ballot(_) | Op::ReadLane { .. } => {}
             Op::Const(..) | Op::Input { .. } | Op::Output { .. } | Op::RootWord(_) | Op::Get(_) | Op::Set(..) => {}
         }
     }

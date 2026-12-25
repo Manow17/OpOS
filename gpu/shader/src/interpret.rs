@@ -288,6 +288,11 @@ impl Machine<'_> {
                 let bool = of(to) == Type::Bool;
                 self.put(to, live, |i| if bool { (x[i] != 0).into() } else { x[i].into() });
             }
+            // Refused by `plain` until they are written here.
+            Op::InputOf { .. } | Op::PointOf { .. } | Op::InputAt { .. } | Op::Samples { .. } | Op::Ballot(_) | Op::ReadLane { .. } => {
+                (0..inst.count).for_each(|k| self.put(Value(to.0 + u32::from(k)), live, |_| 0));
+            }
+            Op::Emit(_) | Op::Cut(_) => {}
             Op::RootWord(n) => {
                 let v = unsafe { self.root(*n) };
                 self.put(to, live, |_| v.into());
@@ -323,7 +328,7 @@ impl Machine<'_> {
                 lanes(writes).for_each(|i| old[i] = areas[i].word(at[i], 0).map_or(0, |w| Self::atomic(*op, w, v[i], c[i])));
                 self.put(to, live, |i| old[i].into());
             }
-            Op::Sample { view, sampler, at, lod, offset, compare } => unsafe { self.sample(inst, live, 0, (view, sampler), at, lod, 0, *offset, *compare) },
+            Op::Sample { view, sampler, at, lod, offset, compare, .. } => unsafe { self.sample(inst, live, 0, (view, sampler), at, lod, 0, *offset, *compare) },
             Op::Gather { view, sampler, at, channel, offset, compare } => unsafe { self.sample(inst, live, 1, (view, sampler), at, &Lod::Auto, *channel, *offset, *compare) },
             Op::LodOf { view, sampler, at } => unsafe { self.sample(inst, live, 2, (view, sampler), at, &Lod::Auto, 0, [0; 3], None) },
             Op::Fetch { view, at, lod, sample } => {

@@ -54,6 +54,7 @@ pub fn compile(shader: &Shader) -> Result<Arc<dyn Program>, Error> {
 /// conversions runs in this process alone: it calls functions of this crate.
 pub fn code(shader: &Shader) -> Result<Vec<u8>, Error> {
     opos_shader::check(shader)?;
+    opos_shader::plain(shader)?;
     flow::write(code::Code::new(shader, &plan::Plan::new(shader))).ok_or(Error::Unsupported)
 }
 

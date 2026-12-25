@@ -72,6 +72,7 @@ impl Reach {
     fn add(&mut self, core: &Core, shader: &Shader, stage: Stage) -> Result<(), Error> {
         need(shader.stage == stage, "a shader of another stage")?;
         opos_shader::check(shader)?;
+        opos_shader::plain(shader)?;
         if !core.back.info().doubles && shader.values.iter().chain(&shader.vars).any(|&t| t == Type::F64) {
             return Err(Error::Unsupported);
         }

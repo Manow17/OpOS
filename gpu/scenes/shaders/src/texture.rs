@@ -94,7 +94,7 @@ fn lods(c: &mut Code) {
 fn offset(c: &mut Code) {
     let (at, view, sampler) = (place(c), c.view(0), c.sampler(0));
     let at = c.at(&at, false);
-    let v = c.0.op(4, Op::Sample { view, sampler, at, lod: Lod::Auto, offset: [3, -2, 0], compare: None });
+    let v = c.0.op(4, Op::Sample { view, sampler, at, lod: Lod::Auto, least: None, offset: [3, -2, 0], compare: None });
     c.color(v);
 }
 
@@ -102,7 +102,7 @@ fn offset(c: &mut Code) {
 fn less(c: &mut Code) {
     let (at, view, sampler) = (place(c), c.view(0), c.sampler(0));
     let (at, with, first) = (c.at(&at, false), c.real(8), c.f(0.0));
-    let [r, g] = [Lod::Auto, Lod::Exact(first)].map(|lod| c.0.op(4, Op::Sample { view, sampler, at, lod, offset: [0; 3], compare: Some(with) })[0]);
+    let [r, g] = [Lod::Auto, Lod::Exact(first)].map(|lod| c.0.op(4, Op::Sample { view, sampler, at, lod, least: None, offset: [0; 3], compare: Some(with) })[0]);
     let (b, one) = (c.f(0.25), c.f(1.0));
     c.color([r, g, b, one]);
 }
@@ -242,7 +242,7 @@ fn varies(c: &mut Code) {
     let [u, v] = c.input2(1, Smooth);
     let (zero, u) = (c.f(0.0), c.scaled(u, 3.0));
     let (view, sampler) = (Bound { table: 0, index: n, varies: true }, Bound { table: 1, index: s, varies: true });
-    let v = c.0.op(4, Op::Sample { view, sampler, at: [u, v, zero, zero], lod: Lod::Exact(zero), offset: [0; 3], compare: None });
+    let v = c.0.op(4, Op::Sample { view, sampler, at: [u, v, zero, zero], lod: Lod::Exact(zero), least: None, offset: [0; 3], compare: None });
     c.color(v);
 }
 

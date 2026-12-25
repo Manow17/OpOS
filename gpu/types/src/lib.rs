@@ -5,6 +5,7 @@
 //!
 //! * here: formats, textures, views, pipelines, commands.
 //! * [`backend`]: what a back end does, the system under it, and [`Crew`].
+//! * [`front`]: what the translators of Direct3D's bytecodes take and give.
 //! * [`shader`]: the form every shader is written in.
 
 #![no_std]
@@ -12,6 +13,7 @@
 extern crate alloc;
 
 pub mod backend;
+pub mod front;
 pub mod shader;
 
 pub use backend::*;

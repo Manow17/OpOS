@@ -9,7 +9,7 @@ struct Asm(Shader);
 
 impl Asm {
     fn new(stage: Stage) -> Asm {
-        Asm(Shader { stage, values: Vec::new(), vars: Vec::new(), blocks: vec![Vec::new()], inputs: Vec::new(), outputs: Vec::new(), group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false })
+        Asm(Shader { stage, values: Vec::new(), vars: Vec::new(), blocks: vec![Vec::new()], inputs: Vec::new(), outputs: Vec::new(), group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false, shape: Shape::None })
     }
 
     fn op(&mut self, count: u8, kind: Type, op: Op) -> Value {
@@ -67,7 +67,7 @@ pub fn pixel(outputs: u32) -> Arc<Shader> {
     let (one, zero, none) = (a.int(1), a.int(0), a.float(0.0));
     let view = Bound { table: 2, index: one, varies: false };
     let sampler = Bound { table: 3, index: zero, varies: false };
-    let color = a.op(4, Type::F32, Op::Sample { view, sampler, at: [x, y, none, none], lod: Lod::Auto, offset: [0; 3], compare: None });
+    let color = a.op(4, Type::F32, Op::Sample { view, sampler, at: [x, y, none, none], lod: Lod::Auto, least: None, offset: [0; 3], compare: None });
     for slot in 0..outputs {
         for component in 0..4 {
             a.op(0, Type::F32, Op::Output { slot, component, value: Value(color.0 + component) });

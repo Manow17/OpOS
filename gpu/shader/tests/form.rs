@@ -23,7 +23,7 @@ fn sample() -> Shader {
     let zero = b.i32(0);
     let view = Bound { table: 3, index: zero, varies: false };
     let sampler = Bound { table: 4, index: zero, varies: true };
-    let c = b.op(4, Op::Sample { view, sampler, at: [x, y, layer, layer], lod: Lod::Bias(x), offset: [-8, 7, 0], compare: Some(y) });
+    let c = b.op(4, Op::Sample { view, sampler, at: [x, y, layer, layer], lod: Lod::Bias(x), least: None, offset: [-8, 7, 0], compare: Some(y) });
     let w = b.op_as(Type::F32, 2, Op::Load { from: Place::View(view), at: zero });
     b.op(0, Op::Store { to: Place::Scratch, at: zero, values: [w[0], w[1], x, x], count: 2 });
     let long = b.one(Op::Const(Type::F64, 0.1f64.to_bits()));
@@ -94,7 +94,7 @@ fn the_builder_keeps_the_first_mistake() {
     b.input(0, 1, Interpolate::Smooth);
     assert_eq!(wrong(b.finish()), "a slot is declared in two ways");
     let mut b = Builder::new(Stage::Vertex);
-    b.input(32, 0, Interpolate::Flat);
+    b.input(48, 0, Interpolate::Flat);
     assert_eq!(wrong(b.finish()), "no such slot");
     let mut b = Builder::new(Stage::Vertex);
     let mut kept = Value(0);
@@ -149,18 +149,18 @@ fn the_checker_refuses() {
         ("vertex", "0 { v0 i32 = const 0 v1 i32 = load shared v0 }", "only a compute shader shares memory"),
         ("vertex", "0 { v0 f32 = input 0 x }", "a slot is not declared"),
         ("vertex", "in 0 xz flat 0 { v0 f32 = input 0 y }", "a component is not declared"),
-        ("vertex", "in 0 x flat layer 0 { }", "only a pixel shader reads what the rasterizer was told"),
+        ("vertex", "in 0 x flat layer 0 { }", "only what follows a vertex shader reads what the rasterizer is told"),
         ("vertex", "out 0 x flat position out 1 x flat position 0 { }", "two slots have the same meaning"),
         ("vertex", "0 { v0 i32 = const 0 v1 f32 = const 0.0 v2 f32 f32 f32 f32 = sample t0[v0] t0[v0] v1 v1 v1 v1 auto }", "only a pixel shader finds its mip by itself"),
-        ("pixel", "out 0 x flat position 0 { }", "only a vertex shader tells the rasterizer"),
-        ("pixel", "out 0 x flat out 1 - flat out 2 - flat out 3 - flat out 4 - flat out 5 - flat out 6 - flat out 7 - flat out 8 xy flat 0 { }", "depth and coverage are one number"),
+        ("pixel", "out 0 x flat position 0 { }", "only what comes before the rasterizer tells it"),
+        ("pixel", "out 0 x flat out 1 - flat out 2 - flat out 3 - flat out 4 - flat out 5 - flat out 6 - flat out 7 - flat out 8 xy flat 0 { }", "depth, coverage and stencil are one number"),
         ("pixel", "0 { v0 i32 = const 0 v1 f32 = const 0.0 v2 f32 f32 f32 f32 = sample t0[v0] t0[v0] v1 v1 v1 v1 auto offset 8 0 0 }", "an offset is too large"),
         ("pixel", "0 { v0 i32 = const 0 v1 f32 = const 0.0 v2 f32 f32 f32 f32 = gather t0[v0] t0[v0] v1 v1 v1 v1 4 }", "no such channel"),
     ];
     for (stage, text, error) in cases {
         assert_eq!(wrong(read(&format!("shader {stage} {text}"))), error, "{text}");
     }
-    assert_eq!(read("shader hull 0 { }"), Err(Error::Unsupported));
+    assert_eq!(wrong(read("shader hull 0 { }")), "the shape is of another kind of shader");
 }
 
 /// What no text can say.
@@ -205,4 +205,93 @@ fn uses_finds_and_replaces_all() {
     }
     assert!(n > 20);
     assert_eq!(s.blocks[0].iter().flat_map(|i| blocks(&i.op)).collect::<Vec<_>>(), [Block(1), Block(2)]);
+}
+
+/// One shader of each kind that Phase 9 adds, together with all its operations.
+fn later() -> Vec<Shader> {
+    let mut all = Vec::new();
+    let mut b = Builder::new(Stage::Geometry);
+    b.shape(Shape::Geometry { input: Primitive::TriangleAdjacent, output: opos_gputypes::Topology::Points, most: 4, instances: 2 });
+    b.declare(32, 15, Interpolate::Flat, Some(Sys::Position));
+    let run = b.one(Op::System(SysValue::InvocationId));
+    let x = b.one(Op::InputOf { vertex: run, slot: 32, component: 0 });
+    b.output(32, 0, Some(Sys::Position), x);
+    b.output(48 + 2, 1, None, x);
+    b.op(0, Op::Emit(1));
+    b.op(0, Op::Cut(0));
+    all.push(b.finish().unwrap());
+
+    let tess = Tess { domain: Domain::Quad, partition: Partition::Odd, output: TessOutput::Clockwise, most: 15.5 };
+    let mut b = Builder::new(Stage::Hull);
+    b.shape(Shape::Hull { input: 4, output: 16, tess });
+    b.declare(1, 3, Interpolate::Flat, None);
+    let point = b.one(Op::System(SysValue::InvocationId));
+    let v = b.one(Op::InputOf { vertex: point, slot: 1, component: 1 });
+    b.output(1, 0, None, v);
+    all.push(b.finish().unwrap());
+
+    let points = vec![Io { mask: 0, kind: Interpolate::Flat, system: None }, Io { mask: 1, kind: Interpolate::Flat, system: None }];
+    let mut b = Builder::new(Stage::Hull);
+    b.shape(Shape::Patch { input: 4, output: 16, points: points.clone() });
+    let zero = b.i32(0);
+    let v = b.one(Op::PointOf { point: zero, slot: 1, component: 0 });
+    b.output(40, 3, Some(Sys::EdgeFactor), v);
+    b.output(41, 1, Some(Sys::InsideFactor), v);
+    all.push(b.finish().unwrap());
+
+    let mut b = Builder::new(Stage::Domain);
+    b.shape(Shape::Domain { domain: Domain::Quad, count: 16, points });
+    let (zero, u) = (b.i32(0), b.one(Op::System(SysValue::DomainY)));
+    let edge = b.input_of(40, 3, Interpolate::Flat, Some(Sys::EdgeFactor));
+    let v = b.one(Op::PointOf { point: zero, slot: 1, component: 0 });
+    let v = b.tri(Tri::Mad, v, u, edge);
+    b.output(32, 0, Some(Sys::Position), v);
+    all.push(b.finish().unwrap());
+
+    let mut b = Builder::new(Stage::Pixel);
+    b.declare(42, 7, Interpolate::Linear, Some(Sys::Barycentric));
+    let mut sum = b.input(0, 0, Interpolate::Smooth);
+    let lane = b.one(Op::System(SysValue::LaneIndex));
+    let ats = [At::Centroid, At::Sample(lane), At::Offset(lane, lane), At::Vertex(2)];
+    for at in ats {
+        let v = b.one(Op::InputAt { slot: 0, component: 0, at });
+        sum = b.bin(Bin::Add, sum, v);
+    }
+    let alive = b.one(Op::System(SysValue::LaneAlive));
+    let ballot = b.one(Op::Ballot(alive));
+    let v = b.one(Op::ReadLane { value: sum, lane: ballot });
+    let view = Bound { table: 0, index: lane, varies: true };
+    let of = [None, Some(view)].map(|view| b.one(Op::Samples { view }));
+    let c = b.op(4, Op::Sample { view, sampler: view, at: [v; 4], lod: Lod::Auto, least: Some(sum), offset: [0; 3], compare: None });
+    b.output(0, 0, None, c[0]);
+    b.output(10, 0, None, of[1]);
+    let long = b.convert(Conv::WidenU, Type::I64, of[0]);
+    b.one(Op::Atomic { op: AtomicOp::CompareSwap, on: Place::Root(4), at: lane, value: long, compare: Some(long) });
+    all.push(b.finish().unwrap());
+    all
+}
+
+#[test]
+fn the_later_stages_are_valid_and_come_back_as_text() {
+    for s in later() {
+        let text = write(&s);
+        assert_eq!(read(&text), Ok(s.clone()), "{text}");
+        assert_eq!(plain(&s), Err(Error::Unsupported));
+    }
+    assert_eq!(plain(&sample()), Ok(()));
+}
+
+#[test]
+fn the_later_stages_refuse_what_is_not_theirs() {
+    let change = |n: usize, f: &dyn Fn(&mut Shader)| {
+        let mut s = later().swap_remove(n);
+        f(&mut s);
+        wrong(check(&s).map(|()| s))
+    };
+    assert_eq!(change(0, &|s| s.shape = Shape::None), "the shape is of another kind of shader");
+    assert_eq!(change(0, &|s| s.shape = Shape::Geometry { input: Primitive::Patch(33), output: opos_gputypes::Topology::Points, most: 1, instances: 1 }), "a patch has 1 to 32 control points");
+    assert_eq!(change(0, &|s| s.shape = Shape::Geometry { input: Primitive::Point, output: opos_gputypes::Topology::LineStrip, most: 1, instances: 1 }), "several streams hold points");
+    assert_eq!(change(1, &|s| s.outputs[1].system = Some(Sys::EdgeFactor)), "only a patch has tessellation factors");
+    assert_eq!(change(3, &|s| s.stage = Stage::Hull), "the shape is of another kind of shader");
+    assert_eq!(change(4, &|s| s.stage = Stage::Vertex), "only what follows a vertex shader reads what the rasterizer is told");
 }

@@ -11,9 +11,9 @@ pub fn uses(op: &Op, f: &mut dyn FnMut(Value)) {
 /// The same, to put others in their place.
 pub fn uses_mut(op: &mut Op, f: &mut dyn FnMut(&mut Value)) {
     match op {
-        Op::Const(..) | Op::Input { .. } | Op::System(_) | Op::RootWord(_) | Op::Get(_) | Op::Barrier { .. } | Op::Loop(_) | Op::Break | Op::Continue | Op::Return => {}
-        Op::Unary(_, a) | Op::Convert(_, _, a) | Op::Output { value: a, .. } | Op::Set(_, a) | Op::Slope { value: a, .. } | Op::Discard(a) | Op::If { on: a, .. } => f(a),
-        Op::Binary(_, a, b) | Op::Compare(_, a, b) => [a, b].into_iter().for_each(f),
+        Op::Const(..) | Op::Emit(_) | Op::Cut(_) | Op::InputAt { at: At::Centroid | At::Vertex(_), .. } | Op::Input { .. } | Op::System(_) | Op::RootWord(_) | Op::Get(_) | Op::Barrier { .. } | Op::Loop(_) | Op::Break | Op::Continue | Op::Return => {}
+        Op::Unary(_, a) | Op::Convert(_, _, a) | Op::Output { value: a, .. } | Op::Set(_, a) | Op::Slope { value: a, .. } | Op::Discard(a) | Op::Ballot(a) | Op::If { on: a, .. } | Op::InputOf { vertex: a, .. } | Op::PointOf { point: a, .. } | Op::InputAt { at: At::Sample(a), .. } => f(a),
+        Op::Binary(_, a, b) | Op::Compare(_, a, b) | Op::InputAt { at: At::Offset(a, b), .. } | Op::ReadLane { value: a, lane: b } => [a, b].into_iter().for_each(f),
         Op::Ternary(_, a, b, c) | Op::Select(a, b, c) => [a, b, c].into_iter().for_each(f),
         Op::Load { from, at } => {
             place(from, f);
@@ -30,7 +30,7 @@ pub fn uses_mut(op: &mut Op, f: &mut dyn FnMut(&mut Value)) {
             f(value);
             compare.iter_mut().for_each(f);
         }
-        Op::Sample { view, sampler, at, lod, compare, .. } => {
+        Op::Sample { view, sampler, at, lod, least, compare, .. } => {
             f(&mut view.index);
             f(&mut sampler.index);
             at.iter_mut().for_each(&mut *f);
@@ -39,6 +39,7 @@ pub fn uses_mut(op: &mut Op, f: &mut dyn FnMut(&mut Value)) {
                 Lod::Bias(v) | Lod::Exact(v) => f(v),
                 Lod::Gradient(x, y) => x.iter_mut().chain(y).for_each(&mut *f),
             }
+            least.iter_mut().for_each(&mut *f);
             compare.iter_mut().for_each(f);
         }
         Op::Gather { view, sampler, at, compare, .. } => {
@@ -58,6 +59,7 @@ pub fn uses_mut(op: &mut Op, f: &mut dyn FnMut(&mut Value)) {
             f(&mut view.index);
             at.iter_mut().chain([value]).chain(compare).for_each(f);
         }
+        Op::Samples { view } => view.iter_mut().for_each(|b| f(&mut b.index)),
         Op::Counter { view, .. } => f(&mut view.index),
         Op::Size { view, lod } => {
             f(&mut view.index);

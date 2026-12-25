@@ -13,7 +13,7 @@ use crate::state::surface::{Kind, Surface, bits};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use opos_gputypes::shader::{Inst, Interpolate, Io, Op, Place, Shader, Stage, Sys, SysValue, Value};
+use opos_gputypes::shader::{Inst, Interpolate, Io, Op, Place, Shader, Shape, Stage, Sys, SysValue, Value};
 use opos_gputypes::{Blend, BlendOp, Compare, Cull, Depth, Error, Factor, Format, GraphicsDesc, Raster, StencilFace, StencilOp, Target, Topology, Viewport};
 use opos_raster::{Counts, Drawing, Plane, SAMPLES};
 use opos_shader::run::{Call, Lanes, Program};
@@ -107,7 +107,7 @@ impl Program for Shaded<'_> {
 
 fn shader(stage: Stage, inputs: Vec<Io>, outputs: Vec<Io>, does: Vec<Op>) -> Shader {
     let does = does.into_iter().map(|op| Inst { first: Value(0), count: 1, op }).collect();
-    Shader { stage, values: vec![], vars: vec![], blocks: vec![does], inputs, outputs, group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false }
+    Shader { stage, values: vec![], vars: vec![], blocks: vec![does], inputs, outputs, group: [1; 3], shared: 0, scratch: 0, early: false, per_sample: false, shape: Shape::None }
 }
 
 const NONE: Io = Io { mask: 0, kind: Interpolate::Flat, system: None };

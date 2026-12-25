@@ -288,7 +288,7 @@ impl Select<'_> {
             }
             Op::Atomic { op, on, at, value, compare } => self.atomic(*op, on, *at, *value, *compare),
             Op::Counter { view, add } => self.counter(view, *add),
-            Op::Sample { view, sampler, at, lod, offset, compare } => self.sample(view, sampler, at, lod, *offset, *compare, count),
+            Op::Sample { view, sampler, at, lod, offset, compare, .. } => self.sample(view, sampler, at, lod, *offset, *compare, count),
             Op::Gather { view, sampler, at, channel, offset, compare } => self.gather_texels(view, sampler, at, *channel, *offset, *compare),
             Op::LodOf { view, sampler, at } => self.lod_of(view, sampler, at),
             Op::Fetch { view, at, lod, sample } => self.fetch(view, at, *lod, *sample),

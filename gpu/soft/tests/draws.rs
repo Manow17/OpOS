@@ -349,7 +349,7 @@ fn a_texture_through_the_heaps() {
     });
     let (zero, one, two) = (b.f32(0.0), b.i32(1), b.i32(2));
     let (view, sampler) = (Bound { table: 7, index: one, varies: false }, Bound { table: 8, index: two, varies: false });
-    let color = b.op(4, Op::Sample { view, sampler, at: [at[0], at[1], zero, zero], lod: Lod::Exact(zero), offset: [0; 3], compare: None });
+    let color = b.op(4, Op::Sample { view, sampler, at: [at[0], at[1], zero, zero], lod: Lod::Exact(zero), least: None, offset: [0; 3], compare: None });
     (0..4).for_each(|c| b.output(0, c, None, color[c as usize]));
     let desc = GraphicsDesc { pixel: Some(Arc::new(b.finish().unwrap())), ..graphics(Format::Rgba8Unorm) };
     let pipeline = s.rig.device.graphics(&desc).unwrap();

@@ -79,7 +79,7 @@ pub fn walk(old: &Shader, on: Passes) -> Shader {
 
 /// A shader with nothing in it that is otherwise as `old`.
 pub fn header(old: &Shader) -> Shader {
-    Shader { stage: old.stage, values: Vec::new(), vars: old.vars.clone(), blocks: Vec::new(), inputs: old.inputs.clone(), outputs: old.outputs.clone(), group: old.group, shared: old.shared, scratch: old.scratch, early: old.early, per_sample: old.per_sample }
+    Shader { stage: old.stage, values: Vec::new(), vars: old.vars.clone(), blocks: Vec::new(), inputs: old.inputs.clone(), outputs: old.outputs.clone(), group: old.group, shared: old.shared, scratch: old.scratch, early: old.early, per_sample: old.per_sample, shape: old.shape.clone() }
 }
 
 impl Walk<'_> {
