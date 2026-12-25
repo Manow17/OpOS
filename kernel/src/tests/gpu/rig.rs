@@ -158,7 +158,8 @@ impl Program {
 
     /// As if `parent` had started it.
     pub fn started_by(name: &'static str, parent: &Arc<Process>) -> Result<Arc<Program>, String> {
-        let (process, thread, _) = proc::spawn_child(parent, name, proc::default_params(name), false, None, true, proc::ConsoleChoice::Detached, false).map_err(failed(name))?;
+        let family = proc::Family { parent, handles: proc::Inherited::None, breakaway: false, jobs: &[] };
+        let (process, thread, _) = proc::spawn_child(&family, name, proc::default_params(name), None, true, proc::ConsoleChoice::Detached, false).map_err(failed(name))?;
         Ok(Arc::new(Program { process, thread }))
     }
 

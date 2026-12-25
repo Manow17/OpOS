@@ -2,6 +2,9 @@
 
 #![no_std]
 #![no_main]
+// Whether a queue may go to another thread is asked of all it holds, down
+// through processes, jobs and windows: more than the usual 128 steps.
+#![recursion_limit = "256"]
 
 extern crate alloc;
 
