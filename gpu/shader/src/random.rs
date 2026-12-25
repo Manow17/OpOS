@@ -639,7 +639,7 @@ impl World {
             samplers: core::ptr::null(),
             shared: start.wrapping_add(4 * BUFFER + MEMORY),
             scratch: scratch.as_mut_ptr().cast(),
-            help: &HELP,
+            ..Call::new(&HELP)
         };
         // SAFETY: everything the shader declares is there.
         unsafe { program.run(&mut call) };
@@ -728,4 +728,4 @@ unsafe extern "C" fn size(_: *const Call, view: *const Lanes, lod: *const Lanes,
 unsafe extern "C" fn barrier(_: *const Call) {}
 
 /// The textures of a [`World`].
-pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier };
+pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, ..crate::run::REFUSED };

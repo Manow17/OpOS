@@ -153,7 +153,7 @@ impl Chunk {
                 samplers: p.d.samplers,
                 shared: core::ptr::null_mut(),
                 scratch: s.scratch.as_mut_ptr(),
-                help: p.d.help,
+                ..Call::new(p.d.help)
             };
             // SAFETY: the buffers have the sizes the shader declares.
             unsafe { p.d.vertex.run(&mut call) };

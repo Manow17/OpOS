@@ -146,6 +146,8 @@ impl List<'_> {
             Command::QueryEnd { kind, to } => return self.end(*kind, at(to)),
             Command::Predicate { from, equal_zero } => self.predicate(from.as_ref().map(at), *equal_zero),
             Command::Marker(_) => {}
+            // Not before the driver has run on a chip.
+            Command::Topology(_) | Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => return Err(Error::Unsupported),
         }
         Ok(())
     }

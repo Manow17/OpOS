@@ -1,0 +1,19 @@
+[package]
+name = "opos-d3d-compiler"
+description = "d3dcompiler_47's functions: compiling, blobs, reflection, disassembly (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-winabi = { path = "../../abi" }
+opos-com = { path = "../../com" }
+opos-gputypes = { path = "../../../gpu/types" }
+opos-dxcontainer = { path = "../../../gpu/d3d/container" }
+opos-dxbc = { path = "../../../gpu/d3d/dxbc" }
+opos-hlsl = { path = "../hlsl" }
+opos-d3d-abi = { path = "../abi" }

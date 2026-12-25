@@ -4,6 +4,7 @@
 //! its device in the middle of a list.
 
 use opos_gpu::Device;
+use opos_gputypes::shader::Shader;
 use opos_gputypes::*;
 use opos_shader::run::{Call, LANES, Lanes, Program, interpret};
 use opos_winabi::gpu as abi;
@@ -157,11 +158,14 @@ impl Backend for Plain {
     fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error> {
         self.soft.sampler(desc, out)
     }
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        self.soft.code(shader)
+    }
+    fn graphics(&self, desc: &GraphicsDesc, _: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
         let pixel = desc.pixel.as_ref().expect("the renderer's pipelines paint");
         Ok(Arc::new(Paint { vertex: interpret(&desc.vertex), pixel: interpret(pixel), blend: desc.targets[0].blend.is_some() }))
     }
-    fn compute(&self, _: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn compute(&self, _: &ComputeDesc, _: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
         Err(Error::Unsupported)
     }
     fn translate(&self, _: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {
@@ -266,7 +270,7 @@ fn shade(program: &dyn Program, system: &[Lanes; 32], helpers: u32, views: u64, 
         samplers: std::ptr::null(),
         shared: std::ptr::null_mut(),
         scratch: std::ptr::null_mut(),
-        help: &opos_texture::HELP,
+        ..Call::new(&opos_texture::HELP)
     };
     // SAFETY: the renderer's shaders have no inputs, one output of four
     // components, and read what the root names.

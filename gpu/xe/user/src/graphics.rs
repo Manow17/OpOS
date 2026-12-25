@@ -107,6 +107,11 @@ fn second(targets: &[Target]) -> bool {
 impl Graphics {
     /// `counted`: its work shows in statistics.
     pub fn new(shared: &Shared, d: &GraphicsDesc, counted: bool) -> Result<Graphics, Error> {
+        use Topology::*;
+        // Not before the driver has run on a chip.
+        if d.middle.is_some() || !matches!(d.topology, Points | Lines | LineStrip | Triangles | TriangleStrip | TriangleFan) {
+            return Err(Error::Unsupported);
+        }
         let read = d.pixel.as_ref().map_or(Vec::new(), |p| read(p));
         let vertex = trimmed(&d.vertex, &read)?;
         let key = |stage| Key { stage, elements: d.elements.clone(), inputs: Vec::new(), targets: d.targets.len() as u8, samples: d.samples, dual: false };
@@ -412,6 +417,7 @@ pub fn topology(t: Topology) -> u32 {
         Topology::Triangles => 4,
         Topology::TriangleStrip => 5,
         Topology::TriangleFan => 6,
+        _ => unreachable!("a pipeline with such a topology is refused"),
     }
 }
 

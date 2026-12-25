@@ -12,9 +12,19 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use opos_gputypes::shader::Stage;
+use opos_gputypes::shader::{Shader, Stage};
 use opos_gputypes::*;
 use opos_winabi::gpu::{Adapter, BIND_WRITE, KIND_XE};
+
+/// A shader the layer may make pipelines of. Its kernels depend on vertex
+/// layouts, targets and what the other stage reads, so pipelines compile them.
+struct Coded;
+
+impl Code for Coded {
+    fn any(&self) -> &dyn core::any::Any {
+        self
+    }
+}
 
 /// What everything made here shares.
 pub struct Shared {
@@ -167,11 +177,16 @@ impl Backend for Xe {
         Ok(())
     }
 
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        opos_shader::plain(shader)?;
+        Ok(Arc::new(Coded))
+    }
+
+    fn graphics(&self, desc: &GraphicsDesc, _: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
         Ok(Arc::new(Graphics::new(&self.shared, desc, true)?))
     }
 
-    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn compute(&self, desc: &ComputeDesc, _: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
         Ok(Arc::new(Compute::new(&self.shared, &desc.shader)?))
     }
 

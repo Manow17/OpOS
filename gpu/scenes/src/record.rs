@@ -123,10 +123,13 @@ impl Backend for Recorder {
         out[..4].copy_from_slice(&(samplers.len() as u32).to_le_bytes());
         Ok(())
     }
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        self.null.code(shader)
+    }
+    fn graphics(&self, desc: &GraphicsDesc, _: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
         Ok(Arc::new(Made::Graphics(desc.clone())))
     }
-    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn compute(&self, desc: &ComputeDesc, _: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
         Ok(Arc::new(Made::Compute(desc.clone())))
     }
     fn translate(&self, _: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {
@@ -222,6 +225,23 @@ macro_rules! line {
     ($t:expr, $($word:tt)*) => { writeln!($t.body, $($word)*).unwrap() };
 }
 
+/// The driver's number of a kind of query.
+fn number(kind: QueryKind) -> u32 {
+    match kind {
+        QueryKind::Samples => 0,
+        QueryKind::AnySample => 1,
+        QueryKind::Time => 2,
+        QueryKind::Statistics => 3,
+        QueryKind::Output(stream) => 4 + u32::from(stream),
+    }
+}
+
+/// The driver's number of a topology.
+fn shape(topology: Topology) -> u32 {
+    use Topology::*;
+    [Points, Lines, LineStrip, Triangles, TriangleStrip, TriangleFan].iter().position(|&t| t == topology).expect("a topology the driver knows") as u32
+}
+
 fn list<T>(all: &[T], one: impl Fn(&T) -> String) -> String {
     all.iter().fold(format!("{}", all.len()), |s, x| s + " " + &one(x))
 }
@@ -298,7 +318,7 @@ impl Text {
         });
         let face = |f: StencilFace| format!("{} {} {} {}", f.fail as u32, f.depth_fail as u32, f.pass as u32, f.test as u32);
         let (r, z) = (d.raster, d.depth);
-        line!(self, "pipeline {n} graphics {} {pixel} {} {} {} {}", shaders.name(&d.vertex), d.topology as u32, u8::from(d.strip_cut), d.samples, d.sample_mask);
+        line!(self, "pipeline {n} graphics {} {pixel} {} {} {} {}", shaders.name(&d.vertex), shape(d.topology), u8::from(d.strip_cut), d.samples, d.sample_mask);
         line!(self, "{elements}");
         line!(self, "{targets}");
         line!(self, "{} {} {} {} {} {} {}", u8::from(r.wire), r.cull as u32, u8::from(r.front_ccw), r.bias, r.bias_clamp.to_bits(), r.bias_slope.to_bits(), u8::from(r.clip_depth));
@@ -373,14 +393,16 @@ impl Text {
                 let (from, to) = (self.part(from), self.part(to));
                 line!(self, "resolve {from} {to} {}", *format as u32);
             }
-            Command::QueryBegin { kind, to } => line!(self, "begin {} {}", *kind as u32, self.buffer(to)),
-            Command::QueryEnd { kind, to } => line!(self, "finish {} {}", *kind as u32, self.buffer(to)),
+            Command::QueryBegin { kind, to } => line!(self, "begin {} {}", number(*kind), self.buffer(to)),
+            Command::QueryEnd { kind, to } => line!(self, "finish {} {}", number(*kind), self.buffer(to)),
             Command::Predicate { from, equal_zero } => {
                 let from = from.as_ref().map_or("-".into(), |b| self.buffer(b));
                 line!(self, "predicate {from} {}", u8::from(*equal_zero));
             }
             // A driver of Direct3D 11 finds these out by itself.
             Command::Barrier { .. } | Command::Marker(_) => {}
+            // Piece 10 writes the scenes that use these.
+            Command::Topology(_) | Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => unimplemented!("a scene with a command that has no form here"),
         }
     }
 }

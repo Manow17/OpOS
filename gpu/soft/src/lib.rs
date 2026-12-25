@@ -49,7 +49,8 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use opos_gputypes::backend::{BackQueue, Backend, Crew, Info, Purpose, Ready, System};
-use opos_gputypes::{Command, ComputeDesc, Error, Format, GraphicsDesc, Layout, Memory, Pipeline, SAMPLER_BYTES, SamplerDesc, TextureDesc, VIEW_BYTES, ViewDesc};
+use opos_gputypes::shader::Shader;
+use opos_gputypes::{Code, Codes, Command, ComputeDesc, Error, Format, GraphicsDesc, Layout, Memory, Pipeline, SAMPLER_BYTES, SamplerDesc, TextureDesc, VIEW_BYTES, ViewDesc};
 use opos_shader::run::LANES;
 use opos_winabi::gpu::{Adapter, KIND_SOFTWARE};
 
@@ -120,12 +121,16 @@ impl Backend for Soft {
         Ok(())
     }
 
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
-        Ok(Arc::new(pipeline::Graphics::new(desc)?))
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        Ok(Arc::new(pipeline::Coded(pipeline::program(shader)?)))
     }
 
-    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
-        Ok(Arc::new(compute::Compute::new(desc)?))
+    fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
+        Ok(Arc::new(pipeline::Graphics::new(desc, codes)?))
+    }
+
+    fn compute(&self, desc: &ComputeDesc, code: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
+        Ok(Arc::new(compute::Compute::over(&desc.shader, pipeline::coded(code)?)))
     }
 
     fn translate(&self, _: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {

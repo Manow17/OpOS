@@ -199,7 +199,7 @@ impl World<'_> {
             samplers,
             shared: ptr::null_mut(),
             scratch: ptr::null_mut(),
-            help: &HELP,
+            ..Call::new(&HELP)
         };
 
         if ask == Ask::Load {

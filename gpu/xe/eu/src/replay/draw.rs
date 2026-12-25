@@ -496,6 +496,7 @@ impl Replay<'_> {
 
         let mut description = GraphicsDesc {
             vertex: Arc::new(vertex_shader(clip_mask, cull_mask)),
+            middle: None,
             pixel: pixel.as_ref().map(|p| Arc::new(pixel_shader(p, extra, bits(s.word(state::WM).unwrap_or(0), 22, 21) == 2, dual))),
             elements: vec![],
             topology,

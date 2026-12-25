@@ -203,6 +203,7 @@ pub fn graphics(format: Format) -> GraphicsDesc {
     let element = |format, offset, input| Element { slot: 0, format, offset, instances: 0, input };
     GraphicsDesc {
         vertex: vertex(),
+        middle: None,
         pixel: Some(pixel()),
         elements: vec![element(Format::Rgb32Float, 0, 0), element(Format::Rgba32Float, 12, 1)],
         topology: Topology::Triangles,

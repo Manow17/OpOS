@@ -10,6 +10,7 @@
 //! * `queue.rs`, `fence.rs`: running lists, waiting, and how long what they
 //!   use lives;
 //! * `chain.rs`: a window's pictures;
+//! * `pool.rs`: many buffers and textures out of few memories;
 //! * `desc.rs`, `pipeline.rs`, `format.rs`: the rules for descriptions;
 //! * `system/`: `\Device\Gpu`, and with the feature `host` Windows' sections;
 //! * [`null`]: a back end that checks everything and draws nothing;
@@ -72,18 +73,20 @@ mod heap;
 mod list;
 pub mod null;
 mod pipeline;
+mod pool;
 mod queue;
 #[cfg(any(test, feature = "suite"))]
 pub mod suite;
 mod sync;
 mod system;
 
-pub use chain::Chain;
+pub use chain::{Chain, Shown};
 pub use device::{Device, Hold};
 pub use fence::Fence;
 pub use heap::{SamplerHeap, ViewHeap};
-pub use list::{Finished, List};
+pub use list::{Checks, Finished, List};
 pub use opos_gputypes::*;
+pub use pool::Pool;
 pub use queue::Queue;
 #[cfg(any(test, feature = "host"))]
 pub use system::host;

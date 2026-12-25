@@ -7,12 +7,10 @@
 //! * `cargo xtask gputest` runs both; `warp`, `xe-check` and `frames` are
 //!   commands of their own ([`warp`], [`xecheck`], [`frames`]).
 //!
-//! Checks that need a piece not yet merged stand in [`waits`].
+//! Checks that need a piece not yet merged stand in [`waits`], Phase 9's too.
 
 mod apps;
 mod chains;
-#[cfg(test)]
-mod definitions;
 pub mod frames;
 pub mod kernel;
 mod modes;

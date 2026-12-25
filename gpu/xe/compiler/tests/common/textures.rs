@@ -250,5 +250,5 @@ unsafe extern "C" fn size(call: *const Call, view: *const Lanes, lod: *const Lan
 
 unsafe extern "C" fn barrier(_: *const Call) {}
 
-pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier };
-pub static SMOOTH: Help = Help { sample: smooth, fetch, write, atomic, size, barrier };
+pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };
+pub static SMOOTH: Help = Help { sample: smooth, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };

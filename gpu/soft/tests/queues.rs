@@ -128,7 +128,9 @@ fn a_queue_that_is_dropped() {
     let mut b = compute([1; 3], 0);
     let (zero, one) = (b.i32(0), b.i32(1));
     b.op(1, Op::Atomic { op: opos_shader::AtomicOp::Add, on: Place::Root(0), at: zero, value: one, compare: None });
-    let pipeline = back.compute(&ComputeDesc { shader: Arc::new(b.finish().unwrap()) }).unwrap();
+    let shader = Arc::new(b.finish().unwrap());
+    let code = back.code(&shader).unwrap();
+    let pipeline = back.compute(&ComputeDesc { shader }, &code).unwrap();
     let [low, high] = halves(&word);
     let mut words = [0; 16];
     (words[0], words[1]) = (low, high);

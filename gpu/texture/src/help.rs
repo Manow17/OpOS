@@ -12,7 +12,7 @@ use opos_shader::run::{Call, Help, LANES, Lanes, SampleHow, SoftView};
 /// Every function of [`Help`] but the barrier, which stops the program: who
 /// runs compute groups puts its own there. `view` and `sampler` are indices
 /// into the heaps, lane by lane.
-pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier };
+pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };
 
 /// Runs `each` for the lanes in `live` with the lane's view.
 ///

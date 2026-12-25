@@ -13,6 +13,7 @@ bench = false
 opos-gputypes = { path = "../types" }
 opos-shader = { path = "../shader" }
 opos-texture = { path = "../texture" }
+opos-tess = { path = "../tess" }
 
 [dev-dependencies]
 opos-crew = { path = "../../desktop/crew" }

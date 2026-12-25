@@ -1,0 +1,30 @@
+[package]
+name = "opos-d3d-common"
+description = "What Direct3D 9 to 12 share over the graphics layer: the process's GPU, shaders, pipelines, rings, barriers (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[features]
+# On Windows: the layer over plain memory and threads.
+host = ["opos-gpu/host"]
+
+[dependencies]
+opos-winabi = { path = "../../abi" }
+opos-com = { path = "../../com" }
+opos-gputypes = { path = "../../../gpu/types" }
+opos-gpu = { path = "../../../gpu/layer" }
+opos-shader = { path = "../../../gpu/shader" }
+opos-shader-passes = { path = "../../../gpu/shader-passes" }
+opos-dxcontainer = { path = "../../../gpu/d3d/container" }
+opos-dxbc = { path = "../../../gpu/d3d/dxbc" }
+opos-dxil = { path = "../../../gpu/d3d/dxil" }
+opos-sm3 = { path = "../../../gpu/d3d/sm3" }
+opos-d3d-abi = { path = "../abi" }
+
+[dev-dependencies]
+opos-gpu = { path = "../../../gpu/layer", features = ["host"] }

@@ -1,0 +1,43 @@
+//! Link settings of d3dcompiler_47.dll: no code of its own; its exports lead into
+//! opd3d.dll.
+
+/// Name and Windows's ordinal.
+const FORWARDED: &[(&str, u32)] = &[
+    ("D3DAssemble", 1),
+    ("DebugSetMute", 2),
+    ("D3DCompile", 3),
+    ("D3DCompile2", 4),
+    ("D3DCompileFromFile", 5),
+    ("D3DCompressShaders", 6),
+    ("D3DCreateBlob", 7),
+    ("D3DCreateFunctionLinkingGraph", 8),
+    ("D3DCreateLinker", 9),
+    ("D3DDecompressShaders", 10),
+    ("D3DDisassemble", 11),
+    ("D3DDisassemble10Effect", 12),
+    ("D3DDisassemble11Trace", 13),
+    ("D3DDisassembleRegion", 14),
+    ("D3DGetBlobPart", 15),
+    ("D3DGetDebugInfo", 16),
+    ("D3DGetInputAndOutputSignatureBlob", 17),
+    ("D3DGetInputSignatureBlob", 18),
+    ("D3DGetOutputSignatureBlob", 19),
+    ("D3DGetTraceInstructionOffsets", 20),
+    ("D3DLoadModule", 21),
+    ("D3DPreprocess", 22),
+    ("D3DReadFileToBlob", 23),
+    ("D3DReflect", 24),
+    ("D3DReflectLibrary", 25),
+    ("D3DSetBlobPart", 27),
+    ("D3DStripShader", 28),
+    ("D3DWriteBlobToFile", 29),
+];
+
+fn main() {
+    for arg in ["/NODEFAULTLIB", "/DYNAMICBASE", "/HIGHENTROPYVA", "/SUBSYSTEM:CONSOLE", "/ENTRY:DllMain", "/BASE:0x7FFCA0000000"] {
+        println!("cargo:rustc-cdylib-link-arg={arg}");
+    }
+    for (name, ordinal) in FORWARDED {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=opd3d.{name},@{ordinal}");
+    }
+}

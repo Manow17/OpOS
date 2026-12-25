@@ -3,6 +3,8 @@
 //! left, top right, bottom left, bottom right), 4 to 7 the next.
 
 use alloc::sync::Arc;
+use core::ffi::c_void;
+use core::sync::atomic::AtomicU32;
 use opos_gputypes::shader::Shader;
 
 pub const LANES: usize = 8;
@@ -23,6 +25,21 @@ pub struct Call {
     pub shared: *mut u8,
     pub scratch: *mut u8, // lane by lane, Shader::scratch bytes each
     pub help: *const Help,
+    pub vertices: *const Lanes, // Op::InputOf: (vertex * inputs.len() + slot) * 4 + component
+    pub points: *const Lanes, // Op::PointOf: the same over Shape's `points`
+    pub primitive: *const c_void, // whoever runs it: for `emit` and `at`
+    pub stop: *const AtomicU32, // not 0: every loop ends at its next turn
+}
+
+/// `Call::stop` of who never stops a shader.
+pub static NEVER: AtomicU32 = AtomicU32::new(0);
+
+impl Call {
+    /// A call of all eight lanes that names nothing but its help.
+    pub const fn new(help: *const Help) -> Call {
+        use core::ptr::{null, null_mut};
+        Call { live: 0xff, helpers: 0, killed: 0, reserved: 0, inputs: null(), outputs: null_mut(), system: null(), root: null(), views: null(), samplers: null(), shared: null_mut(), scratch: null_mut(), help, vertices: null(), points: null(), primitive: null(), stop: &NEVER }
+    }
 }
 
 /// What compiled code calls. `at`, `out` and the like have four Lanes.
@@ -34,7 +51,28 @@ pub struct Help {
     pub atomic: unsafe extern "C" fn(call: *const Call, view: *const Lanes, op: u32, at: *const Lanes, value: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes),
     pub size: unsafe extern "C" fn(call: *const Call, view: *const Lanes, lod: *const Lanes, live: u32, out: *mut Lanes),
     pub barrier: unsafe extern "C" fn(call: *const Call),
+    /// The outputs as they are become a vertex of `stream`, or its strip ends.
+    pub emit: unsafe extern "C" fn(call: *const Call, stream: u32, cut: u32, live: u32),
+    /// Op::InputAt; how: 0 centroid, 1 sample `x`, 2 offset `x`, `y`, 3 vertex `x`.
+    pub at: unsafe extern "C" fn(call: *const Call, slot: u32, component: u32, how: u32, x: *const Lanes, y: *const Lanes, live: u32, out: *mut Lanes),
+    /// Op::Samples; view null: the targets'.
+    pub samples: unsafe extern "C" fn(call: *const Call, view: *const Lanes, live: u32, out: *mut Lanes),
 }
+
+/// Help for shaders that need none: each function ends the program.
+/// `plain` keeps shaders away that ask for what nobody gives yet.
+pub const REFUSED: Help = {
+    unsafe extern "C" fn sample(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const SampleHow, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller does not sample") }
+    unsafe extern "C" fn fetch(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller does not fetch") }
+    unsafe extern "C" fn write(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32) { panic!("this shader's caller does not write") }
+    unsafe extern "C" fn atomic(_: *const Call, _: *const Lanes, _: u32, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller has no atomics") }
+    unsafe extern "C" fn size(_: *const Call, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller knows no sizes") }
+    unsafe extern "C" fn barrier(_: *const Call) { panic!("this shader's caller has no groups") }
+    unsafe extern "C" fn emit(_: *const Call, _: u32, _: u32, _: u32) { panic!("this shader's caller takes no vertices") }
+    unsafe extern "C" fn at(_: *const Call, _: u32, _: u32, _: u32, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller does not interpolate elsewhere") }
+    unsafe extern "C" fn samples(_: *const Call, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller knows no counts of samples") }
+    Help { sample, fetch, write, atomic, size, barrier, emit, at, samples }
+};
 
 #[repr(C)] #[derive(Clone, Copy)]
 pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient)

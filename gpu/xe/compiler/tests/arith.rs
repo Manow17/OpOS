@@ -104,7 +104,7 @@ fn run(program: &dyn Program, rows: &[[u64; 3]]) -> [u64; 8] {
     let mut outputs = [[0; 8]; 4];
     let none = core::ptr::null::<u8>();
     let (system, root) = ([[0u32; 8]; SysValue::LaneAlive as usize + 1], [0u32; opos_gputypes::ROOT_WORDS]);
-    let mut call = Call { live: 0xff, helpers: 0, killed: 0, reserved: 0, inputs: inputs.as_ptr(), outputs: outputs.as_mut_ptr(), system: system.as_ptr(), root: root.as_ptr(), views: none, samplers: none, shared: none.cast_mut(), scratch: none.cast_mut(), help: &HELP };
+    let mut call = Call { live: 0xff, helpers: 0, killed: 0, reserved: 0, inputs: inputs.as_ptr(), outputs: outputs.as_mut_ptr(), system: system.as_ptr(), root: root.as_ptr(), views: none, samplers: none, shared: none.cast_mut(), scratch: none.cast_mut(), ..Call::new(&HELP) };
     // SAFETY: the shader looks at its inputs and outputs alone.
     unsafe { program.run(&mut call) };
     core::array::from_fn(|i| u64::from(outputs[0][i]) | u64::from(outputs[1][i]) << 32)

@@ -228,6 +228,7 @@ impl Renderer {
         let blend = matches!(paint, Paint::Layer { .. }).then_some(over);
         let p = self.device.graphics(&GraphicsDesc {
             vertex: self.vertex.clone(),
+            middle: None,
             pixel: Some(Arc::new(paint.shader()?)),
             elements: Vec::new(),
             topology: Topology::TriangleStrip,

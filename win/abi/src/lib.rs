@@ -2364,7 +2364,16 @@ pub mod dll {
     pub const XINPUT9_1_0: u64 = 0x7FFB_F000_0000;
     pub const DINPUT8: u64 = 0x7FFC_0000_0000;
     pub const HID: u64 = 0x7FFC_1000_0000;
-    // 0x7FFC_2000_0000 to 0x7FFC_F000_0000 are kept for Direct3D's DLLs.
+    // Direct3D (Phase 9); 0x7FFC_B000_0000 to 0x7FFC_E000_0000 are free.
+    pub const OPD3D: u64 = 0x7FFC_2000_0000;
+    pub const DXGI: u64 = 0x7FFC_3000_0000;
+    pub const D3D11: u64 = 0x7FFC_4000_0000;
+    pub const D3D12: u64 = 0x7FFC_5000_0000;
+    pub const D3D9: u64 = 0x7FFC_6000_0000;
+    pub const D3D10: u64 = 0x7FFC_7000_0000;
+    pub const D3D10_1: u64 = 0x7FFC_8000_0000;
+    pub const D3D10CORE: u64 = 0x7FFC_9000_0000;
+    pub const D3DCOMPILER_47: u64 = 0x7FFC_A000_0000;
     pub const SHELL32: u64 = 0x7FFD_0000_0000;
     pub const SHLWAPI: u64 = 0x7FFD_1000_0000;
     pub const SHCORE: u64 = 0x7FFD_2000_0000;
@@ -2434,6 +2443,15 @@ pub mod dll {
         ("uxtheme.dll", UXTHEME),
         ("rpcrt4.dll", RPCRT4),
         ("userenv.dll", USERENV),
+        ("opd3d.dll", OPD3D),
+        ("dxgi.dll", DXGI),
+        ("d3d11.dll", D3D11),
+        ("d3d12.dll", D3D12),
+        ("d3d9.dll", D3D9),
+        ("d3d10.dll", D3D10),
+        ("d3d10_1.dll", D3D10_1),
+        ("d3d10core.dll", D3D10CORE),
+        ("d3dcompiler_47.dll", D3DCOMPILER_47),
     ];
 }
 

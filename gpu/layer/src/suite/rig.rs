@@ -14,6 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
+use opos_gputypes::shader::Shader;
 use opos_gputypes::*;
 use opos_winabi::gpu as abi;
 
@@ -239,13 +240,16 @@ impl Backend for Back {
     fn sampler(&self, desc: &SamplerDesc, out: &mut [u8; SAMPLER_BYTES]) -> Result<(), Error> {
         self.inner.sampler(desc, out)
     }
-    fn graphics(&self, desc: &GraphicsDesc) -> Result<Arc<dyn Pipeline>, Error> {
-        self.room()?;
-        self.inner.graphics(desc)
+    fn code(&self, shader: &Arc<Shader>) -> Result<Arc<dyn Code>, Error> {
+        self.inner.code(shader)
     }
-    fn compute(&self, desc: &ComputeDesc) -> Result<Arc<dyn Pipeline>, Error> {
+    fn graphics(&self, desc: &GraphicsDesc, codes: &Codes) -> Result<Arc<dyn Pipeline>, Error> {
         self.room()?;
-        self.inner.compute(desc)
+        self.inner.graphics(desc, codes)
+    }
+    fn compute(&self, desc: &ComputeDesc, code: &Arc<dyn Code>) -> Result<Arc<dyn Pipeline>, Error> {
+        self.room()?;
+        self.inner.compute(desc, code)
     }
     fn translate(&self, _: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error> {
         self.room()?;
@@ -376,6 +380,7 @@ impl Rig {
         samplers.set(0, &SAMPLER).unwrap();
         let graphics = GraphicsDesc {
             vertex: shaders::vertex(),
+            middle: None,
             pixel: Some(shaders::pixel(1)),
             elements: vec![Element { slot: 0, format: Format::Rgba32Float, offset: 0, instances: 0, input: 0 }],
             topology: Topology::Triangles,

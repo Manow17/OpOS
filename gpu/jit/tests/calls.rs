@@ -74,7 +74,7 @@ rude!(write, write_in, write, (c: *const Call, v: L, at: L, values: L, live: u32
 rude!(atomic, atomic_in, atomic, (c: *const Call, v: L, op: u32, at: L, value: L, compare: L, live: u32, out: *mut Lanes));
 rude!(size, size_in, size, (c: *const Call, v: L, lod: L, live: u32, out: *mut Lanes));
 rude!(barrier, barrier_in, barrier, (c: *const Call));
-static RUDE: Help = Help { sample, fetch, write, atomic, size, barrier };
+static RUDE: Help = Help { sample, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };
 
 // -------------------------------------------- a caller that looks closely ----
 
