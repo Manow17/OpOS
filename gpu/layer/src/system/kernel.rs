@@ -88,7 +88,7 @@ pub struct Kernel {
 pub fn open(adapter: u32) -> Result<(Arc<dyn System>, abi::Adapter), Error> {
     let device = Handle::gpu()?;
     let adapter: abi::Adapter = device.ask(abi::OPEN, abi::OpenAdapter { id: adapter, reserved: 0 }.as_bytes())?;
-    let crew = if adapter.kind == abi::KIND_SOFTWARE { opos_crew::start(adapter.units as usize) } else { opos_crew::alone() };
+    let crew = if adapter.kind == abi::KIND_SOFTWARE { opos_crew::shared(adapter.units as usize) } else { opos_crew::alone() };
     Ok((Arc::new(Kernel { device, crew }), adapter))
 }
 

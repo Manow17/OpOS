@@ -1,8 +1,10 @@
 //! What everything made from a device shares and keeps alive: the system,
-//! the back end, and where the device's memory lies.
+//! the back end, its shaders' code, and where the device's memory lies.
 
 use crate::fence::Counter;
-use crate::heap::Heap;
+use crate::heap::{Found, Table};
+use crate::pipeline::Shaders;
+use crate::pool::{Block, Piece};
 use crate::sync::Lock;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
@@ -22,8 +24,11 @@ pub struct Core {
     /// Addresses of memory that only the program may write: heaps, and what
     /// was imported to be read.
     read_only: Lock<BTreeSet<u64>>,
+    /// What is only a part of a pool's block, by GPU address.
+    pieces: Lock<BTreeMap<u64, Arc<Block>>>,
     /// View and sampler heaps, by GPU address.
-    heaps: Lock<BTreeMap<u64, Weak<Heap>>>,
+    heaps: Lock<BTreeMap<u64, Table>>,
+    pub shaders: Shaders,
     lost: AtomicBool,
     state: Lock<Option<abi::DeviceState>>,
     /// Events that wait for a fence's value, for the loss to set.
@@ -32,7 +37,7 @@ pub struct Core {
 
 impl Core {
     pub fn new(system: Arc<dyn System>, back: Arc<dyn Backend>) -> Arc<Core> {
-        Arc::new(Core { back, system, memories: Lock::default(), read_only: Lock::default(), heaps: Lock::default(), lost: AtomicBool::new(false), state: Lock::default(), events: Lock::default() })
+        Arc::new(Core { back, system, memories: Lock::default(), read_only: Lock::default(), pieces: Lock::default(), heaps: Lock::default(), shaders: Shaders::default(), lost: AtomicBool::new(false), state: Lock::default(), events: Lock::default() })
     }
 
     // -------------------------------------------------------- loss ----
@@ -125,10 +130,31 @@ impl Core {
         if !write {
             self.read_only.lock().insert(memory.address);
         }
+        Ok(self.list(memory))
+    }
+
+    /// Makes memory one of the device's: found by its address, and given
+    /// back here.
+    fn list(self: &Arc<Core>, mut memory: Memory) -> Arc<Memory> {
         memory.owner = Some(self.clone());
         let memory = Arc::new(memory);
         self.memories.lock().insert(memory.address, Arc::downgrade(&memory));
+        memory
+    }
+
+    /// Memory for a pool, that no address is found in: only its pieces are.
+    pub fn block(self: &Arc<Core>, size: u64, flags: u32) -> Result<Arc<Memory>, Error> {
+        let memory = self.memory(size, flags, Purpose::Data)?;
+        self.memories.lock().remove(&memory.address);
         Ok(memory)
+    }
+
+    /// A part of a block as memory like any other; the block has it back when
+    /// its last Arc goes.
+    pub fn piece(self: &Arc<Core>, piece: &Piece) -> Arc<Memory> {
+        let memory = piece.memory();
+        self.pieces.lock().insert(memory.address, piece.block.clone());
+        self.list(memory)
     }
 
     /// The memory in which `size` bytes at `address` lie, and where in it.
@@ -162,22 +188,25 @@ impl Core {
 
     // ------------------------------------------------------- heaps ----
 
-    pub fn add_heap(&self, heap: &Arc<Heap>) {
-        self.heaps.lock().insert(heap.address(), Arc::downgrade(heap));
+    /// Lists find a heap by its address, until its memory goes.
+    pub fn add_heap(&self, address: u64, heap: Table) {
+        self.heaps.lock().insert(address, heap);
     }
 
-    pub fn remove_heap(&self, address: u64) {
-        self.heaps.lock().remove(&address);
-    }
-
-    pub fn heap(&self, address: u64) -> Option<Arc<Heap>> {
-        self.heaps.lock().get(&address)?.upgrade()
+    pub fn heap(&self, address: u64) -> Option<Found> {
+        self.heaps.lock().get(&address)?.find()
     }
 }
 
 impl Owner for Core {
     fn free(&self, memory: &Memory) {
+        // First, so that nobody finds what may be given out anew.
         self.memories.lock().remove(&memory.address);
+        let block = self.pieces.lock().remove(&memory.address);
+        if let Some(block) = block {
+            return block.give(memory);
+        }
+        self.heaps.lock().remove(&memory.address);
         self.read_only.lock().remove(&memory.address);
         self.back.unbind(memory);
         self.system.free(memory);

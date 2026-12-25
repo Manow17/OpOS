@@ -224,6 +224,7 @@ pub fn draw(c: &Case) -> Result<Vec<[f32; 4]>, Refused> {
         colors[0] = Some(color);
         let d = Drawing {
             state: &state,
+            topology: state.topology,
             vertex: &*run_vertex,
             pixel: Some(&*run_pixel),
             color: colors,

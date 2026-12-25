@@ -1,7 +1,7 @@
 //! What this compiler says of a shader besides its code is what Microsoft's
 //! says: signatures, bound resources, constant buffers, groups and warnings.
 //!
-//! `facts.txt` is the output of `win/tests/d3d/hlsl/facts.cpp`.
+//! `facts.txt` is the output of `win/d3d/hlsl/windows/facts.cpp`.
 
 mod common;
 

@@ -44,6 +44,12 @@ pub fn coded(code: &Arc<dyn Code>) -> Result<Arc<dyn Program>, Error> {
     code.any().downcast_ref::<Coded>().map(|c| c.0.clone()).ok_or(Error::Invalid("a shader another back end compiled"))
 }
 
+/// Topologies the rasterizer puts together without a stage between.
+pub fn assembled(t: Topology) -> bool {
+    use Topology::*;
+    matches!(t, Points | Lines | LineStrip | Triangles | TriangleStrip | TriangleFan)
+}
+
 pub struct Graphics {
     pub desc: GraphicsDesc,
     pub vertex: Arc<dyn Program>,
@@ -52,9 +58,8 @@ pub struct Graphics {
 
 impl Graphics {
     pub fn new(desc: &GraphicsDesc, codes: &Codes) -> Result<Graphics, Error> {
-        use Topology::*;
         // Pieces 10 and 11.
-        if desc.middle.is_some() || matches!(desc.topology, LinesAdjacent | LineStripAdjacent | TrianglesAdjacent | TriangleStripAdjacent | Patches(_)) {
+        if desc.middle.is_some() || !assembled(desc.topology) {
             return Err(Error::Unsupported);
         }
         Ok(Graphics { desc: desc.clone(), vertex: coded(codes.vertex)?, pixel: codes.pixel.map(coded).transpose()? })

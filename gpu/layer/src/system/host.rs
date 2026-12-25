@@ -56,7 +56,7 @@ pub struct Host {
 pub fn system() -> Arc<dyn System> {
     // More would be in the way of the other tests of a run.
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    Arc::new(Host { crew: opos_crew::start(threads) })
+    Arc::new(Host { crew: opos_crew::shared(threads) })
 }
 
 /// A device over [`null`](crate::null) on the host.

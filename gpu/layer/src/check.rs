@@ -1,18 +1,25 @@
 //! The rules for commands. `List::finish` runs a list through a
 //! [`Checker`], which follows the state the commands build up; the back end
 //! only sees lists that passed.
+//!
+//! With `Checks::Safe` the rules are only those of memory, and a command that
+//! breaks one is left out ([`Checker::keep`]): what the back end then sees is
+//! a list that would have passed those rules.
 
 use crate::access::{Accesses, PartKey, writes};
 use crate::base::Core;
-use crate::desc::{known, need, own};
+use crate::desc::{self, known, need, own};
+use crate::device::Hold;
 use crate::format::{Facts, Kind, blocks, mip_size, sees};
-use crate::heap::Heap;
-use crate::pipeline::{Address, Drawn, Made, PipelineFacts, Reach, Slot};
+use crate::heap::{Found, Heap};
+use crate::list::Checks;
+use crate::pipeline::{self, Address, Drawn, Made, PipelineFacts, Reach, Slot};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_gputypes::{
-    Area, Attachment, Buffer, Command, Dimension, Error, Format, IndirectArg, Memory, Part, Pipeline, QueryKind, ROOT_WORDS, Texture, Use, usage,
+    Area, Attachment, Buffer, ClearValue, Command, Dimension, Error, Format, IndirectArg, Memory, Part, Pipeline, QueryKind, ROOT_WORDS, ResolveHow, Texture, Use, ViewDesc,
+    usage,
 };
 use opos_winabi::gpu as abi;
 
@@ -24,12 +31,6 @@ pub struct Holds {
     pub memory: BTreeMap<usize, Arc<Memory>>,
     pub heaps: Vec<Arc<Heap>>,
     pub pipelines: Vec<Arc<dyn Pipeline>>,
-}
-
-impl Holds {
-    fn memory(&mut self, memory: &Arc<Memory>) {
-        self.memory.entry(key(memory)).or_insert_with(|| memory.clone());
-    }
 }
 
 fn key(memory: &Arc<Memory>) -> usize {
@@ -61,6 +62,10 @@ struct Later {
 pub struct Checker<'a> {
     core: &'a Core,
     queue: u32,
+    /// Only the rules of memory count.
+    safe: bool,
+    /// The list keeps what it uses.
+    holding: bool,
     accesses: Accesses,
     holds: Holds,
     /// Of graphics and of compute, like the next two.
@@ -70,8 +75,9 @@ pub struct Checker<'a> {
     changed: [bool; 2],
     /// The indices were checked since then too.
     indices_checked: bool,
-    views: Option<Arc<Heap>>,
-    samplers: Option<Arc<Heap>>,
+    /// How many entries the heaps have.
+    views: Option<u64>,
+    samplers: Option<u64>,
     vertices: [Option<Bound>; 32],
     indices: Option<Bound>,
     viewports: usize,
@@ -95,6 +101,23 @@ fn part_key(part: &Part) -> PartKey {
     (part.plane, part.mip, part.layer)
 }
 
+/// What a view shows of a layer: texels, or elements in one row.
+fn shown(view: &ViewDesc) -> [u64; 2] {
+    match view {
+        ViewDesc::Null(_) => [u64::MAX; 2],
+        ViewDesc::Buffer { buffer, stride, format, .. } => {
+            let element = known(*format).map_or(4, |f| f.bytes);
+            [buffer.size / u64::from(if *stride == 0 { element } else { *stride }), 1]
+        }
+        ViewDesc::Texture { texture, mip, .. } => [mip_size(texture.desc.width, *mip), mip_size(texture.desc.height, *mip)].map(u64::from),
+    }
+}
+
+fn inside(areas: &[[i32; 4]], [width, height]: [u64; 2]) -> Checked {
+    let fits = |r: &[i32; 4]| r[0] >= 0 && r[1] >= 0 && r[0] < r[2] && r[1] < r[3] && r[2] as u64 <= width && r[3] as u64 <= height;
+    need(areas.iter().all(fits), "an area outside the picture")
+}
+
 fn whole(area: &Area, size: [u32; 3]) -> bool {
     [area.x0, area.y0, area.z0] == [0; 3] && [area.x1, area.y1, area.z1] == size
 }
@@ -110,10 +133,12 @@ fn indirect_bytes(arg: &IndirectArg) -> u32 {
 }
 
 impl<'a> Checker<'a> {
-    pub fn new(core: &'a Core, queue: u32) -> Checker<'a> {
+    pub fn new(core: &'a Core, queue: u32, hold: Hold, checks: Checks) -> Checker<'a> {
         Checker {
             core,
             queue,
+            safe: checks == Checks::Safe,
+            holding: hold == Hold::Everything,
             accesses: Accesses::default(),
             holds: Holds::default(),
             pipeline: [None, None],
@@ -132,8 +157,78 @@ impl<'a> Checker<'a> {
     }
 
     pub fn finish(self) -> Result<Holds, Error> {
-        need(self.queries.is_empty(), "a query that is not ended")?;
+        self.rule(self.queries.is_empty(), "a query that is not ended")?;
         Ok(self.holds)
+    }
+
+    /// A rule that is not about memory: `Safe` does without.
+    fn rule(&self, ok: bool, why: &'static str) -> Checked {
+        need(ok || self.safe, why)
+    }
+
+    /// For `Safe`: whether a command stays in the list, mended if need be.
+    pub fn keep(&mut self, command: &mut Command, made: Option<&Arc<dyn Pipeline>>) -> bool {
+        if !self.mend(command) {
+            return false;
+        }
+        if self.step(command, made).is_ok() {
+            return true;
+        }
+        // The next draw is looked at in full, whatever this one saw.
+        self.changed = [true; 2];
+        // What it would have set is not set, here and in the back end.
+        match command {
+            Command::Pipeline(_) => {
+                self.pipeline = [None, None];
+                return false;
+            }
+            Command::Targets { color, depth } => {
+                color.clear();
+                *depth = None;
+            }
+            Command::Vertices { slot: 0..32, address, size, stride } => (*address, *size, *stride) = (0, 0, 0),
+            Command::Indices { address, size, .. } => (*address, *size) = (0, 0),
+            Command::Predicate { from, .. } => *from = None,
+            _ => return false,
+        }
+        // Not even that on a queue that does not run such commands.
+        self.step(command, None).is_ok()
+    }
+
+    /// Takes out of a command what `Safe` does not refuse all of it for;
+    /// false if nothing is left.
+    fn mend(&self, command: &mut Command) -> bool {
+        let (areas, size) = match command {
+            Command::ClearColor { target, areas, .. } | Command::ClearDepth { target, areas, .. } => {
+                let [width, height, _] = extent(&target.part);
+                (areas, [width, height].map(u64::from))
+            }
+            Command::ClearStorage { view, areas, .. } => (areas, shown(view)),
+            Command::Heaps { views, samplers } => {
+                for (address, of_samplers) in [(views, false), (samplers, true)] {
+                    if self.heap(*address, of_samplers).is_err() {
+                        *address = 0;
+                    }
+                }
+                return true;
+            }
+            Command::Viewports(list) => {
+                list.truncate(16);
+                return true;
+            }
+            Command::Scissors(list) => {
+                list.truncate(16);
+                return true;
+            }
+            _ => return true,
+        };
+        if areas.is_empty() {
+            return true;
+        }
+        let most = size.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
+        areas.iter_mut().for_each(|r| *r = [r[0].max(0), r[1].max(0), r[2].min(most[0]), r[3].min(most[1])]);
+        areas.retain(|r| r[0] < r[2] && r[1] < r[3]);
+        !areas.is_empty()
     }
 
     /// `made`: the pipeline of a `Command::Pipeline`, as the layer made it.
@@ -141,7 +236,7 @@ impl<'a> Checker<'a> {
         self.allowed(command)?;
         let quiet = matches!(
             command,
-            Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. } | Command::Marker(_) | Command::BlendConstant(_) | Command::StencilRef(_)
+            Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. } | Command::Marker(_) | Command::BlendConstant(_) | Command::StencilRef(_) | Command::Topology(_)
         );
         if !quiet {
             self.changed = [true; 2];
@@ -167,7 +262,7 @@ impl<'a> Checker<'a> {
             }
             Command::Viewports(list) => {
                 need(list.len() <= 16, "up to 16 viewports")?;
-                for v in list {
+                for v in list.iter().filter(|_| !self.safe) {
                     let edges = [v.x, v.y, v.x + v.width, v.y + v.height];
                     need(edges.iter().all(|e| (-32768.0..=32767.0).contains(e)), "a viewport outside -32768 to 32767")?;
                     need(v.width >= 0.0 && v.height >= 0.0, "a viewport of negative size")?;
@@ -178,7 +273,7 @@ impl<'a> Checker<'a> {
             }
             Command::Scissors(list) => {
                 need(list.len() <= 16, "up to 16 scissors")?;
-                need(list.iter().all(|r| r[0] <= r[2] && r[1] <= r[3]), "a rectangle turned inside out")?;
+                self.rule(list.iter().all(|r| r[0] <= r[2] && r[1] <= r[3]), "a rectangle turned inside out")?;
                 self.scissors = list.len();
                 Ok(())
             }
@@ -192,17 +287,17 @@ impl<'a> Checker<'a> {
             Command::ClearDepth { target, depth, stencil, areas } => {
                 let f = self.attachment(target, true)?;
                 need(depth.is_some() || stencil.is_some(), "a clear of nothing")?;
-                need(depth.is_none_or(|d| (0.0..=1.0).contains(&d)), "a depth outside 0 to 1")?;
-                need(stencil.is_none() || f.stencil, "stencil in a format without it")?;
+                self.rule(depth.is_none_or(|d| (0.0..=1.0).contains(&d)), "a depth outside 0 to 1")?;
+                self.rule(stencil.is_none() || f.stencil, "stencil in a format without it")?;
                 self.areas(target, areas)?;
                 self.attached_planes(target, Use::DepthWrite, [depth.is_some(), stencil.is_some()])
             }
             Command::Draw { vertices, instances, first, first_instance } => {
-                need(first.checked_add(*vertices).is_some() && first_instance.checked_add(*instances).is_some(), "a draw past the last number")?;
+                self.rule(first.checked_add(*vertices).is_some() && first_instance.checked_add(*instances).is_some(), "a draw past the last number")?;
                 self.draw(false, &Later::default())
             }
             Command::DrawIndexed { indices, instances, first, base: _, first_instance } => {
-                need(first.checked_add(*indices).is_some() && first_instance.checked_add(*instances).is_some(), "a draw past the last number")?;
+                self.rule(first.checked_add(*indices).is_some() && first_instance.checked_add(*instances).is_some(), "a draw past the last number")?;
                 self.draw(true, &Later::default())
             }
             Command::Dispatch { groups } => {
@@ -236,6 +331,7 @@ impl<'a> Checker<'a> {
                 self.buffer(to, Use::CopyTo)
             }
             Command::Resolve { from, to, format } => self.resolve(from, to, *format),
+            Command::Barrier { .. } if self.safe => Ok(()),
             Command::Barrier { buffer, texture, before, after } => self.barrier(buffer.as_ref(), texture.as_ref(), *before, *after),
             Command::QueryBegin { kind, to } => {
                 need(*kind != QueryKind::Time, "a time is only taken at the end")?;
@@ -258,8 +354,15 @@ impl<'a> Checker<'a> {
                 need(from.offset.is_multiple_of(8) && from.size >= 8, "a condition of eight bytes")?;
                 self.buffer(from, Use::Indirect)
             }
-            // Piece 9 writes the rules for the first and the last two, 10 for the others.
-            Command::Topology(_) | Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => Err(Error::Unsupported),
+            Command::Topology(topology) => {
+                let drawn = self.pipeline[0].as_ref().and_then(|facts| facts.drawn.as_ref()).ok_or(Error::Invalid("a topology without a pipeline"))?;
+                need(pipeline::kind(*topology) == pipeline::kind(drawn.topology), "a topology of another kind than its pipeline's")?;
+                if pipeline::simple(*topology) { Ok(()) } else { Err(Error::Unsupported) }
+            }
+            Command::ClearStorage { view, value, areas } => self.clear_storage(view, *value, areas),
+            Command::ResolveArea { from, area, to, at, format, how } => self.resolve_area(from, area, to, *at, *format, *how),
+            // Piece 10 writes their rules.
+            Command::Outputs(_) | Command::DrawFilled { .. } => Err(Error::Unsupported),
         }
     }
 
@@ -269,7 +372,7 @@ impl<'a> Checker<'a> {
         let least = match command {
             FillBuffer { .. } | CopyBuffer { .. } | CopyTexture { .. } | Upload { .. } | Download { .. } | Barrier { .. } | Predicate { .. } | Marker(_) => abi::QUEUE_COPY,
             QueryEnd { kind: QueryKind::Time, .. } => abi::QUEUE_COPY,
-            Root { compute: true, .. } | Heaps { .. } | Dispatch { .. } | Pipeline(_) => abi::QUEUE_COMPUTE,
+            Root { compute: true, .. } | Heaps { .. } | Dispatch { .. } | Pipeline(_) | ClearStorage { .. } => abi::QUEUE_COMPUTE,
             Indirect { layout, .. } if matches!(layout.last(), Some(IndirectArg::Dispatch)) => abi::QUEUE_COMPUTE,
             _ => abi::QUEUE_GRAPHICS,
         };
@@ -288,7 +391,7 @@ impl<'a> Checker<'a> {
         let compute = ours.facts.drawn.is_none();
         need(compute || self.queue == abi::QUEUE_GRAPHICS, "a command its queue does not run")?;
         self.pipeline[usize::from(compute)] = Some(ours.facts.clone());
-        if !self.holds.pipelines.iter().any(|p| Arc::ptr_eq(p, pipeline)) {
+        if self.holding && !self.holds.pipelines.iter().any(|p| Arc::ptr_eq(p, pipeline)) {
             self.holds.pipelines.push(pipeline.clone());
         }
         Ok(())
@@ -296,18 +399,24 @@ impl<'a> Checker<'a> {
 
     fn set_heaps(&mut self, views: u64, samplers: u64) -> Checked {
         for (address, of_samplers) in [(views, false), (samplers, true)] {
-            let mut heap = None;
-            if address != 0 {
-                let found = self.core.heap(address).filter(|h| h.samplers == of_samplers).ok_or(Error::Invalid("an address that is no heap's"))?;
-                self.holds.memory(found.memory());
-                if !self.holds.heaps.iter().any(|h| Arc::ptr_eq(h, &found)) {
-                    self.holds.heaps.push(found.clone());
-                }
-                heap = Some(found);
+            let found = self.heap(address, of_samplers)?;
+            *if of_samplers { &mut self.samplers } else { &mut self.views } = found.as_ref().map(|h| h.count);
+            let Some(Found { memory, known: Some(heap), .. }) = found else { continue };
+            self.hold(&memory);
+            if self.holding && !self.holds.heaps.iter().any(|h| Arc::ptr_eq(h, &heap)) {
+                self.holds.heaps.push(heap);
             }
-            *if of_samplers { &mut self.samplers } else { &mut self.views } = heap;
         }
         Ok(())
+    }
+
+    fn heap(&self, address: u64, samplers: bool) -> Result<Option<Found>, Error> {
+        if address == 0 {
+            return Ok(None);
+        }
+        let found = self.core.heap(address).filter(|h| h.samplers == samplers).ok_or(Error::Invalid("an address that is no heap's"))?;
+        need(found.known.is_some() || !self.holding, "a plain heap in a list that holds what it uses")?;
+        Ok(Some(found))
     }
 
     /// The memory behind an address; none for no bytes.
@@ -318,7 +427,7 @@ impl<'a> Checker<'a> {
         let size = u64::from(size);
         need(address.is_multiple_of(align), "an address at an odd place")?;
         let (memory, offset) = self.core.find(address, size).ok_or(Error::Invalid("an address outside the device's memory"))?;
-        self.holds.memory(&memory);
+        self.hold(&memory);
         Ok(Some(Bound { memory, offset, size }))
     }
 
@@ -330,14 +439,14 @@ impl<'a> Checker<'a> {
         };
         for a in color.iter().flatten() {
             self.attachment(a, false)?;
-            self.holds.memory(&a.part.texture.memory);
+            self.hold(&a.part.texture.memory);
         }
         let mut shapes = color.iter().flatten().map(shape);
         let first = shapes.next();
         need(shapes.all(|s| Some(s) == first), "targets of different sizes, layers or samples")?;
         if let Some(depth) = depth {
             self.attachment(depth, true)?;
-            self.holds.memory(&depth.part.texture.memory);
+            self.hold(&depth.part.texture.memory);
             // It may be larger, as in Direct3D 9; the colour's size counts.
             let (size, rest) = shape(depth);
             let covers = first.is_none_or(|(least, same)| size[0] >= least[0] && size[1] >= least[1] && rest == same);
@@ -351,7 +460,7 @@ impl<'a> Checker<'a> {
                 let ((at, am, al), (bt, bm, bl)) = (spot(a), spot(b));
                 at == bt && am == bm && al < bl + b.layers && bl < al + a.layers
             });
-            need(!again, "one picture as two targets")?;
+            self.rule(!again, "one picture as two targets")?;
         }
         self.targets = Targets { color: color.to_vec(), depth: depth.cloned(), samples };
         Ok(())
@@ -359,20 +468,36 @@ impl<'a> Checker<'a> {
 
     // --------------------------------------------------- resources ----
 
+    fn hold(&mut self, memory: &Arc<Memory>) {
+        if self.holding {
+            self.holds.memory.entry(key(memory)).or_insert_with(|| memory.clone());
+        }
+    }
+
     /// A command uses this memory.
     fn used(&mut self, memory: &Arc<Memory>, by: Use) -> Checked {
-        self.holds.memory(memory);
+        self.hold(memory);
         if writes(by) { self.core.writable(memory) } else { Ok(()) }
     }
 
     fn buffer(&mut self, b: &Buffer, by: Use) -> Checked {
         self.used(&b.memory, by)?;
-        self.accesses.bytes(key(&b.memory), b.offset, b.size, by)
+        self.bytes(&b.memory, b.offset, b.size, by)
+    }
+
+    /// Bytes are used; `Safe` does not follow how.
+    fn bytes(&mut self, memory: &Arc<Memory>, offset: u64, size: u64, by: Use) -> Checked {
+        if self.safe { Ok(()) } else { self.accesses.bytes(key(memory), offset, size, by) }
+    }
+
+    /// As [`Checker::bytes`], of one part of a texture.
+    fn parts(&mut self, texture: &Texture, part: PartKey, by: Use) -> Checked {
+        if self.safe { Ok(()) } else { self.accesses.part(texture_key(texture), part, by) }
     }
 
     fn part(&mut self, p: &Part, by: Use) -> Checked {
         self.used(&p.texture.memory, by)?;
-        self.accesses.part(texture_key(&p.texture), part_key(p), by)
+        self.parts(&p.texture, part_key(p), by)
     }
 
     /// The part is there; its format's facts.
@@ -411,8 +536,7 @@ impl<'a> Checker<'a> {
 
     fn areas(&self, a: &Attachment, areas: &[[i32; 4]]) -> Checked {
         let [width, height, _] = extent(&a.part);
-        let inside = |r: &[i32; 4]| r[0] >= 0 && r[1] >= 0 && r[0] < r[2] && r[1] < r[3] && r[2] as u32 <= width && r[3] as u32 <= height;
-        need(areas.iter().all(inside), "an area outside the picture")
+        inside(areas, [width, height].map(u64::from))
     }
 
     fn attached(&mut self, a: &Attachment, by: Use) -> Checked {
@@ -421,12 +545,11 @@ impl<'a> Checker<'a> {
 
     fn attached_planes(&mut self, a: &Attachment, by: Use, planes: [bool; 2]) -> Checked {
         self.used(&a.part.texture.memory, by)?;
-        let texture = texture_key(&a.part.texture);
         // A volume's slices count as one part.
         let layers = if a.part.texture.desc.dimension == Dimension::D3 { 0..1 } else { a.part.layer..a.part.layer + a.layers };
         for layer in layers {
             for plane in (0..2).filter(|&p| planes[usize::from(p)]) {
-                self.accesses.part(texture, (plane, a.part.mip, layer), by)?;
+                self.parts(&a.part.texture, (plane, a.part.mip, layer), by)?;
             }
         }
         Ok(())
@@ -491,6 +614,51 @@ impl<'a> Checker<'a> {
         self.part(to, Use::CopyTo)
     }
 
+    fn resolve_area(&mut self, from: &Part, area: &Area, to: &Part, at: [u32; 2], format: Format, how: ResolveHow) -> Checked {
+        let own = self.there(from)?;
+        self.there(to)?;
+        let (a, b) = (from.texture.desc, to.texture.desc);
+        need(a.samples > 1 && b.samples == 1, "a resolve goes from samples to none")?;
+        need(area.z0 == 0 && area.z1 == 1 && b.dimension != Dimension::D3, "a resolve of a flat picture")?;
+        self.area(from, &own, area)?;
+        let fits = [(area.x0, area.x1, at[0], extent(to)[0]), (area.y0, area.y1, at[1], extent(to)[1])];
+        need(fits.iter().all(|&(from, end, at, size)| at.checked_add(end - from).is_some_and(|end| end <= size)), "an area outside the picture")?;
+        let f = known(format)?;
+        need(from.plane == to.plane, "a resolve between two planes")?;
+        let mut kind = f.kind;
+        if f.depth || own.depth {
+            need(a.format == format && b.format == format, "depth resolves in its own format")?;
+            if from.plane == 1 {
+                kind = Kind::Uint;
+            }
+        } else {
+            need(sees(a.format, format, false) && sees(b.format, format, false), "a resolve in a format of another family")?;
+        }
+        need(how != ResolveHow::Average || !matches!(kind, Kind::Uint | Kind::Sint), "whole numbers have no middle")?;
+        self.part(from, Use::CopyFrom)?;
+        self.part(to, Use::CopyTo)
+    }
+
+    fn clear_storage(&mut self, view: &ViewDesc, value: ClearValue, areas: &[[i32; 4]]) -> Checked {
+        desc::view(self.core, view)?;
+        let (format, write) = match view {
+            ViewDesc::Null(_) => return Ok(()),
+            ViewDesc::Buffer { format, write, .. } | ViewDesc::Texture { format, write, .. } => (*format, *write),
+        };
+        need(write, "a clear of a view that is only read")?;
+        let numbers = known(format).is_ok_and(|f| !matches!(f.kind, Kind::Uint | Kind::Sint));
+        need(numbers || matches!(value, ClearValue::Bits(_)), "whole numbers and words are cleared by their bits")?;
+        inside(areas, shown(view))?;
+        match view {
+            ViewDesc::Null(_) => Ok(()),
+            ViewDesc::Buffer { buffer, .. } => self.buffer(buffer, Use::Storage),
+            ViewDesc::Texture { texture, format, mip, layer, layers, .. } => {
+                let part = Part { texture: texture.clone(), mip: *mip, layer: *layer, plane: 0 };
+                self.attached(&Attachment { part, format: *format, layers: *layers }, Use::Storage)
+            }
+        }
+    }
+
     fn query(&self, kind: QueryKind, to: &Buffer) -> Result<(QueryKind, usize, u64), Error> {
         if kind == QueryKind::Time && self.core.back.info().timer == 0 || matches!(kind, QueryKind::Output(_)) {
             return Err(Error::Unsupported);
@@ -522,14 +690,14 @@ impl<'a> Checker<'a> {
                 };
                 need(t.desc.usage & bits != 0, "a use the texture was not made for")?;
             }
-            self.holds.memory(&t.memory);
+            self.hold(&t.memory);
             self.accesses.texture_barrier(texture_key(t), before, after)?;
         }
         if let Some(b) = buffer {
             self.core.buffer(b)?;
             let pictures = |u| matches!(u, Use::Target | Use::DepthWrite | Use::DepthRead | Use::Screen);
             need(!pictures(before) && !pictures(after), "a use only textures have")?;
-            self.holds.memory(&b.memory);
+            self.hold(&b.memory);
             self.accesses.buffer_barrier(key(&b.memory), b.offset, b.size, before, after)?;
         }
         if texture.is_none() && buffer.is_none() {
@@ -543,11 +711,13 @@ impl<'a> Checker<'a> {
     fn draw(&mut self, indexed: bool, later: &Later) -> Checked {
         let facts = self.pipeline[0].clone();
         let Some(PipelineFacts { reach, drawn: Some(drawn) }) = facts.as_deref() else { return Err(Error::Invalid("a draw without a pipeline")) };
-        need(self.viewports > 0 && self.scissors >= self.viewports, "a draw without viewports and as many scissors")?;
+        self.rule(self.viewports > 0 && self.scissors >= self.viewports, "a draw without viewports and as many scissors")?;
         let changed = core::mem::take(&mut self.changed[0]);
         if indexed && !later.indices && (changed || !self.indices_checked) {
-            let b = self.indices.as_ref().ok_or(Error::Invalid("a draw without its indices"))?;
-            self.accesses.bytes(key(&b.memory), b.offset, b.size, Use::Index)?;
+            self.rule(self.indices.is_some(), "a draw without its indices")?;
+            if let Some(b) = self.indices.as_ref().filter(|_| !self.safe) {
+                self.accesses.bytes(key(&b.memory), b.offset, b.size, Use::Index)?;
+            }
             self.indices_checked = true;
         } else if changed {
             self.indices_checked = false;
@@ -556,7 +726,7 @@ impl<'a> Checker<'a> {
             return Ok(());
         }
         self.reached(0, reach, later.root)?;
-        for &slot in drawn.slots.iter().filter(|&&s| later.slots >> s & 1 == 0) {
+        for &slot in drawn.slots.iter().filter(|&&s| !self.safe && later.slots >> s & 1 == 0) {
             if let Some(b) = &self.vertices[slot as usize] {
                 self.accesses.bytes(key(&b.memory), b.offset, b.size, Use::Vertex)?;
             }
@@ -566,6 +736,12 @@ impl<'a> Checker<'a> {
 
     fn drawn_into(&mut self, drawn: &Drawn) -> Checked {
         let targets = core::mem::take(&mut self.targets);
+        let result = self.drawn_to(drawn, &targets);
+        self.targets = targets;
+        result
+    }
+
+    fn drawn_to(&mut self, drawn: &Drawn, targets: &Targets) -> Checked {
         need(targets.samples.is_none_or(|s| s == drawn.samples), "a pipeline of other samples than its targets")?;
         for (a, format) in targets.color.iter().zip(&drawn.targets) {
             let Some(a) = a else { continue };
@@ -584,9 +760,8 @@ impl<'a> Checker<'a> {
                 }
             }
             Some(_) => {}
-            None => need(!drawn.depth_reads, "a depth test without depth")?,
+            None => self.rule(!drawn.depth_reads, "a depth test without depth")?,
         }
-        self.targets = targets;
         Ok(())
     }
 
@@ -601,16 +776,16 @@ impl<'a> Checker<'a> {
     /// What the shaders reach through the root is there.
     fn reached(&mut self, which: usize, reach: &Reach, later: u128) -> Checked {
         let root = self.root[which];
-        let inside = |slots: &[Slot], heap: &Option<Arc<Heap>>| {
+        let inside = |slots: &[Slot], count: Option<u64>| {
             if slots.is_empty() {
                 return Ok(());
             }
-            let Some(heap) = heap else { return Err(Error::Invalid("a shader reads a heap that is not set")) };
-            let ends = |s: &Slot| later >> s.table & 1 != 0 || u64::from(root[s.table as usize]) + u64::from(s.index) < u64::from(heap.count);
+            let Some(count) = count else { return Err(Error::Invalid("a shader reads a heap that is not set")) };
+            let ends = |s: &Slot| later >> s.table & 1 != 0 || u64::from(root[s.table as usize]) + u64::from(s.index) < count;
             need(slots.iter().all(ends), "a shader reads past its heap")
         };
-        inside(&reach.views, &self.views)?;
-        inside(&reach.samplers, &self.samplers)?;
+        inside(&reach.views, self.views)?;
+        inside(&reach.samplers, self.samplers)?;
         for &Address { word, written } in reach.addresses.iter().filter(|a| later >> a.word & 3 == 0) {
             let address = u64::from(root[word as usize]) | u64::from(root[word as usize + 1]) << 32;
             need(address.is_multiple_of(4), "an address at an odd place")?;
@@ -618,8 +793,10 @@ impl<'a> Checker<'a> {
             if written {
                 self.buffer(&Buffer { memory, offset, size: 4 }, Use::Storage)?;
             } else {
-                self.accesses.root(key(&memory), offset, 4)?;
-                self.holds.memory(&memory);
+                if !self.safe {
+                    self.accesses.root(key(&memory), offset, 4)?;
+                }
+                self.hold(&memory);
             }
         }
         Ok(())

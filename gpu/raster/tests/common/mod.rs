@@ -208,6 +208,7 @@ pub fn drawing<'a>(state: &'a GraphicsDesc, vertex: &'a dyn Program, pixel: Opti
     color[0] = target.map(|t| t.plane);
     Drawing {
         state,
+        topology: state.topology,
         vertex,
         pixel,
         color,

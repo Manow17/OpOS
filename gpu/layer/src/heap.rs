@@ -4,9 +4,12 @@
 //! memory its views name. A list that holds what it uses takes that memory
 //! when it is submitted ([`Heap::named`]), so what a view names must live
 //! until then.
+//!
+//! A plain heap is only memory: its caller packs the entries, copies them and
+//! knows what they name.
 
 use crate::base::Core;
-use crate::desc;
+use crate::desc::{self, need};
 use crate::sync::Lock;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
@@ -62,16 +65,12 @@ impl Heap {
         let memory = core.memory(u64::from(count) * bytes as u64, 0, purpose)?;
         let slots = if samplers { Vec::new() } else { vec![[None, None]; count as usize] };
         let heap = Arc::new(Heap { core: core.clone(), memory, count, samplers, names: Lock::new(Names { slots, memories: BTreeMap::new() }) });
-        core.add_heap(&heap);
+        core.add_heap(heap.address(), Table::Known(Arc::downgrade(&heap)));
         Ok(heap)
     }
 
     pub fn address(&self) -> u64 {
         self.memory.address
-    }
-
-    pub fn memory(&self) -> &Arc<Memory> {
-        &self.memory
     }
 
     /// The memory its views name and that still lives.
@@ -124,10 +123,59 @@ impl Heap {
     }
 }
 
-impl Drop for Heap {
-    fn drop(&mut self) {
-        self.core.remove_heap(self.memory.address);
+/// A heap as the device keeps it, to be found by its address.
+pub enum Table {
+    Known(Weak<Heap>),
+    Plain { memory: Weak<Memory>, samplers: bool },
+}
+
+/// A heap as a list finds it.
+pub struct Found {
+    pub memory: Arc<Memory>,
+    pub count: u64,
+    pub samplers: bool,
+    /// None of a plain one.
+    pub known: Option<Arc<Heap>>,
+}
+
+impl Table {
+    pub fn find(&self) -> Option<Found> {
+        Some(match self {
+            Table::Known(heap) => {
+                let heap = heap.upgrade()?;
+                Found { memory: heap.memory.clone(), count: heap.count.into(), samplers: heap.samplers, known: Some(heap) }
+            }
+            Table::Plain { memory, samplers } => {
+                let memory = memory.upgrade()?;
+                let entry = if *samplers { SAMPLER_BYTES } else { VIEW_BYTES };
+                Found { count: memory.size / entry as u64, memory, samplers: *samplers, known: None }
+            }
+        })
     }
+}
+
+/// A heap that is only memory.
+pub fn plain(core: &Arc<Core>, purpose: Purpose, bytes: u64) -> Result<Arc<Memory>, Error> {
+    need(matches!(purpose, Purpose::Views | Purpose::Samplers), "a heap holds views or samplers")?;
+    let memory = core.memory(bytes, 0, purpose)?;
+    core.add_heap(memory.address, Table::Plain { memory: Arc::downgrade(&memory), samplers: purpose == Purpose::Samplers });
+    Ok(memory)
+}
+
+/// The bytes of a view in a heap.
+pub fn pack_view(core: &Core, desc: &ViewDesc) -> Result<[u8; VIEW_BYTES], Error> {
+    desc::view(core, desc)?;
+    let mut bytes = [0; VIEW_BYTES];
+    core.heed(core.back.view(desc, &mut bytes))?;
+    Ok(bytes)
+}
+
+/// The bytes of a sampler in a heap.
+pub fn pack_sampler(core: &Core, desc: &SamplerDesc) -> Result<[u8; SAMPLER_BYTES], Error> {
+    desc::sampler(desc)?;
+    let mut bytes = [0; SAMPLER_BYTES];
+    core.heed(core.back.sampler(desc, &mut bytes))?;
+    Ok(bytes)
 }
 
 /// Room for views of buffers and textures.
@@ -148,9 +196,7 @@ impl ViewHeap {
     pub fn set(&self, index: u32, desc: &ViewDesc) -> Result<(), Error> {
         let heap = &*self.inner;
         heap.inside(index)?;
-        desc::view(&heap.core, desc)?;
-        let mut bytes = [0; VIEW_BYTES];
-        heap.core.heed(heap.core.back.view(desc, &mut bytes))?;
+        let bytes = pack_view(&heap.core, desc)?;
         let named = match desc {
             ViewDesc::Null(_) => [None, None],
             ViewDesc::Buffer { buffer, counter, .. } => [Some(Arc::downgrade(&buffer.memory)), counter.as_ref().map(|c| Arc::downgrade(&c.memory))],
@@ -188,9 +234,7 @@ impl SamplerHeap {
     pub fn set(&self, index: u32, desc: &SamplerDesc) -> Result<(), Error> {
         let heap = &*self.inner;
         heap.inside(index)?;
-        desc::sampler(desc)?;
-        let mut bytes = [0; SAMPLER_BYTES];
-        heap.core.heed(heap.core.back.sampler(desc, &mut bytes))?;
+        let bytes = pack_sampler(&heap.core, desc)?;
         let _one_at_a_time = heap.names.lock();
         heap.write(index, &bytes);
         Ok(())

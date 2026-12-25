@@ -3,7 +3,7 @@
 
 use crate::compute::Compute;
 use crate::grid::{self, Copy, Grid, Resolve, Texel, plane, pointer};
-use crate::pipeline::{Graphics, Root};
+use crate::pipeline::{Graphics, Root, assembled};
 use crate::sys;
 use crate::watch::{Watch, Watched};
 use alloc::boxed::Box;
@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use opos_gputypes::backend::{Crew, Ready};
-use opos_gputypes::{Command, Error, Format, IndirectArg, Pipeline, QueryKind, ROOT_WORDS, Viewport};
+use opos_gputypes::{Attachment, ClearValue, Command, Error, Format, IndirectArg, Part, Pipeline, QueryKind, ROOT_WORDS, Topology, ViewDesc, Viewport};
 use opos_raster::{Counts, Drawing, Plane, Stream};
 use opos_shader::run::Program;
 use opos_texture::HELP;
@@ -42,7 +42,8 @@ enum Step {
     Plain(Command),
     Targets(Box<Targets>),
     Clear { plane: Plane, texel: Texel, areas: Vec<[i32; 4]> },
-    Fill { to: Grid, size: usize, value: u32 },
+    /// Ranges of bytes.
+    Fill { to: Grid, texel: Texel, ranges: Vec<[usize; 2]> },
     CopyBytes { from: Grid, to: Grid, size: usize },
     Copy(Box<Copy>),
     Resolve(Box<Resolve>),
@@ -110,8 +111,9 @@ impl List {
 fn translate(command: &Command) -> Result<Option<Step>, Error> {
     Ok(Some(match command {
         Command::Barrier { .. } | Command::Marker(_) => return Ok(None), // steps run one after another
-        // Pieces 9 and 10.
-        Command::Topology(_) | Command::Outputs(_) | Command::DrawFilled { .. } | Command::ClearStorage { .. } | Command::ResolveArea { .. } => return Err(Error::Unsupported),
+        Command::Topology(topology) if !assembled(*topology) => return Err(Error::Unsupported),
+        // Piece 10.
+        Command::Outputs(_) | Command::DrawFilled { .. } => return Err(Error::Unsupported),
         Command::Pipeline(p) => {
             if !p.any().is::<Graphics>() && !p.any().is::<Compute>() {
                 return Err(Error::Invalid("a pipeline of another back end"));
@@ -128,7 +130,8 @@ fn translate(command: &Command) -> Result<Option<Step>, Error> {
         | Command::StencilRef(_)
         | Command::Draw { .. }
         | Command::DrawIndexed { .. }
-        | Command::Dispatch { .. } => Step::Plain(command.clone()),
+        | Command::Dispatch { .. }
+        | Command::Topology(_) => Step::Plain(command.clone()),
         Command::Targets { color, depth } => {
             let color = core::array::from_fn(|i| color.get(i)?.as_ref().map(plane));
             Step::Targets(Box::new(Targets { color, depth: depth.as_ref().map(plane) }))
@@ -139,16 +142,41 @@ fn translate(command: &Command) -> Result<Option<Step>, Error> {
             let counter = counter.as_ref().map(|c| pointer(c).cast_const().cast());
             Step::Indirect(Indirect { layout: layout.clone(), args: pointer(args), stride: *stride as usize, most: *most, counter })
         }
-        Command::FillBuffer { to, value } => Step::Fill { to: grid::plain(to), size: to.size as usize, value: *value },
+        Command::FillBuffer { to, value } => Step::Fill { to: grid::plain(to), texel: Texel::word(*value), ranges: [[0, to.size as usize]].into() },
+        Command::ClearStorage { view, value, areas } => return Ok(clear_storage(view, *value, areas)),
         Command::CopyBuffer { from, to } => Step::CopyBytes { from: grid::plain(from), to: grid::plain(to), size: from.size.min(to.size) as usize },
         Command::CopyTexture { from, area, to, at } => Step::Copy(Box::new(Copy::texture(from, area, to, *at))),
         Command::Upload { from, row, slice, to, area } => Step::Copy(Box::new(Copy::upload(from, *row, *slice, to, area))),
         Command::Download { from, area, to, row, slice } => Step::Copy(Box::new(Copy::download(from, area, to, *row, *slice))),
         Command::Resolve { from, to, format } => Step::Resolve(Box::new(Resolve::new(from, to, *format))),
+        Command::ResolveArea { from, area, to, at, format, how } => Step::Resolve(Box::new(Resolve::area(from, area, to, *at, *format, *how))),
         Command::QueryBegin { kind, to } => Step::Begin { kind: *kind, to: pointer(to).cast() },
         Command::QueryEnd { kind, to } => Step::End { kind: *kind, to: pointer(to).cast() },
         Command::Predicate { from, equal_zero } => Step::Predicate(from.as_ref().map(|b| (pointer(b).cast_const().cast(), *equal_zero))),
     }))
+}
+
+/// A clear of what a view that shaders write shows. A null view shows nothing.
+fn clear_storage(view: &ViewDesc, value: ClearValue, areas: &[[i32; 4]]) -> Option<Step> {
+    match view {
+        ViewDesc::Null(_) => None,
+        ViewDesc::Buffer { buffer, stride, format, .. } => {
+            let (texel, step) = match (format, value) {
+                // Every word becomes the first number.
+                (Format::Unknown, ClearValue::Bits([word, ..])) => (Texel::word(word), if *stride == 0 { 4 } else { *stride as usize }),
+                (Format::Unknown, ClearValue::Float(_)) => return None,
+                _ => (Texel::stored(*format, value), opos_texture::bytes(*format) as usize),
+            };
+            let all = [[0, buffer.size as usize / step * step]];
+            let ranges = if areas.is_empty() { all.into() } else { areas.iter().map(|a| [a[0], a[2]].map(|x| x as usize * step)).collect() };
+            Some(Step::Fill { to: grid::plain(buffer), texel, ranges })
+        }
+        ViewDesc::Texture { texture, format, mip, layer, layers, .. } => {
+            let part = Part { texture: texture.clone(), mip: *mip, layer: *layer, plane: 0 };
+            let plane = plane(&Attachment { part, format: *format, layers: *layers });
+            Some(Step::Clear { plane, texel: Texel::stored(*format, value), areas: areas.to_vec() })
+        }
+    }
 }
 
 /// What is set while a list runs.
@@ -156,6 +184,7 @@ struct State<'a> {
     crew: &'a dyn Crew,
     watch: &'a Watch,
     graphics: Option<&'a Graphics>,
+    topology: Topology,
     compute: Option<&'a Compute>,
     /// Of graphics and of compute.
     root: [Root; 2],
@@ -206,6 +235,7 @@ impl<'a> State<'a> {
             crew,
             watch,
             graphics: None,
+            topology: Topology::Triangles,
             compute: None,
             root: [root.clone(), root],
             vertices: [None; 32],
@@ -235,7 +265,7 @@ impl<'a> State<'a> {
                 Step::Plain(command) => self.plain(command)?,
                 Step::Targets(targets) => self.targets = Some(targets),
                 Step::Clear { plane, texel, areas } => grid::clear(crew, plane, texel, areas),
-                Step::Fill { to, size, value } => grid::fill(crew, *to, *size, *value),
+                Step::Fill { to, texel, ranges } => grid::fill(crew, *to, texel, ranges),
                 Step::CopyBytes { from, to, size } => grid::copy(crew, *from, *to, *size),
                 Step::Copy(copy) => copy.run(crew),
                 Step::Resolve(resolve) => resolve.run(crew),
@@ -266,6 +296,7 @@ impl<'a> State<'a> {
             Command::Scissors(ref list) => self.scissors = list,
             Command::BlendConstant(color) => self.blend = color,
             Command::StencilRef(value) => self.stencil = value,
+            Command::Topology(topology) => self.topology = topology,
             // SAFETY: the caller's promise.
             Command::Draw { vertices, instances, first, first_instance } => unsafe { self.draw(false, [vertices, instances, first, 0, first_instance]) },
             // SAFETY: as above.
@@ -278,8 +309,8 @@ impl<'a> State<'a> {
     }
 
     fn pipeline(&mut self, p: &'a Arc<dyn Pipeline>) {
-        if let Some(graphics) = p.any().downcast_ref() {
-            self.graphics = Some(graphics);
+        if let Some(graphics) = p.any().downcast_ref::<Graphics>() {
+            (self.graphics, self.topology) = (Some(graphics), graphics.desc.topology);
         } else {
             self.compute = p.any().downcast_ref();
         }
@@ -305,6 +336,7 @@ impl<'a> State<'a> {
         let (vertex, pixel) = (watched(&*graphics.vertex), graphics.pixel.as_deref().map(watched));
         let drawing = Drawing {
             state: desc,
+            topology: self.topology,
             vertex: &vertex,
             pixel: pixel.as_ref().map(|p| p as &dyn Program),
             color: core::array::from_fn(color),

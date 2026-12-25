@@ -368,3 +368,81 @@ fn a_texture_through_the_heaps() {
     }
     assert_eq!(got, want);
 }
+
+/// A topology that a list sets draws as a pipeline of its own does, until the
+/// next pipeline.
+#[test]
+fn topologies_as_a_command() {
+    use Topology::*;
+    let rig = Rig::new();
+    let mut r = Random(12);
+    let corners: Vec<f32> = (0..12).flat_map(|_| [r.below(2000) as f32 / 1000.0 - 1.0, r.below(2000) as f32 / 1000.0 - 1.0, 0.0, r.below(2) as f32, r.below(2) as f32, 1.0, 1.0]).collect();
+    let corners = rig.floats(&corners);
+    let index = rig.words(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    let target = rig.texture(flat(Format::Rgba8Unorm, SIZE[0], SIZE[1], usage::TARGET));
+    let with = |topology| rig.device.graphics(&GraphicsDesc { topology, ..graphics(Format::Rgba8Unorm) }).unwrap();
+    let draws = [
+        Command::Draw { vertices: 12, instances: 1, first: 0, first_instance: 0 },
+        Command::DrawIndexed { indices: 12, instances: 1, first: 0, base: 0, first_instance: 0 },
+        Command::Indirect { layout: [IndirectArg::Draw].into(), args: rig.words(&[12, 1, 0, 0]), stride: 16, most: 1, counter: None },
+    ];
+    for (i, draw) in draws.iter().enumerate() {
+        let drawn = |set: &[Command]| {
+            rig.run(|list| {
+                list.push(Command::ClearColor { target: attach(&target), color: [0.0; 4], areas: vec![] });
+                list.targets(&[&target], None);
+                list.push(vertices(&corners));
+                list.push(Command::Indices { address: address(&index), size: 48, wide: true });
+                set.iter().for_each(|c| list.push(c.clone()));
+                list.push(draw.clone());
+            });
+            picture(&target)
+        };
+        for kind in [&[Lines, LineStrip][..], &[Triangles, TriangleStrip, TriangleFan]] {
+            let plain: Vec<_> = kind.iter().map(|&t| drawn(&[Command::Pipeline(with(t))])).collect();
+            assert!(plain.windows(2).all(|p| p[0] != p[1]), "two topologies draw the same");
+            for (&own, before) in kind.iter().zip(&plain) {
+                for (&set, want) in kind.iter().zip(&plain) {
+                    let (pipeline, topology) = (Command::Pipeline(with(own)), Command::Topology(set));
+                    assert!(drawn(&[pipeline.clone(), topology.clone()]) == *want, "draw {i}: {set:?} in place of {own:?}");
+                    assert!(drawn(&[pipeline.clone(), topology, pipeline]) == *before, "draw {i}: {set:?} outlives its pipeline");
+                }
+            }
+        }
+    }
+}
+
+/// Without targets the viewport and the scissor say how large a draw is.
+#[test]
+fn draws_without_targets() {
+    use opos_shader::{AtomicOp, Place};
+    let rig = Rig::new();
+    let mut b = Builder::new(Stage::Pixel);
+    let (zero, one) = (b.i32(0), b.i32(1));
+    b.op(1, Op::Atomic { op: AtomicOp::Add, on: Place::Root(0), at: zero, value: one, compare: None });
+    let desc = GraphicsDesc { pixel: Some(Arc::new(b.finish().unwrap())), targets: vec![], ..graphics(Format::Rgba8Unorm) };
+    let pipeline = rig.device.graphics(&desc).unwrap();
+    let corners = rig.floats(&rectangle([1, 1], [0, 0, 1, 1], 0.0, RED));
+    let whole = [-32768, -32768, 32767, 32767];
+    for (view, scissor, pixels) in [
+        ([10.0, 5.0, 40.0, 20.0], whole, 800),
+        ([0.0, 0.0, 3000.0, 2.0], whole, 6000),
+        ([3000.0, 2000.0, 100.0, 100.0], [3050, 0, 4000, 2010], 500),
+        ([-10.0, -10.0, 20.0, 20.0], whole, 100),
+        ([0.0, 0.0, 64.0, 64.0], [5, 5, 5, 60], 0),
+    ] {
+        let count = rig.words(&[0]);
+        let seen = rig.words(&[0; 2]);
+        rig.run(|list| {
+            list.push(Command::Pipeline(pipeline.clone()));
+            list.push(vertices(&corners));
+            list.root(false, 0, &halves(&count));
+            list.push(Command::Viewports(vec![Viewport { x: view[0], y: view[1], width: view[2], height: view[3], near: 0.0, far: 1.0 }]));
+            list.push(Command::Scissors(vec![scissor]));
+            list.push(Command::QueryBegin { kind: QueryKind::Samples, to: seen.clone() });
+            list.push(draw(0));
+            list.push(Command::QueryEnd { kind: QueryKind::Samples, to: seen.clone() });
+        });
+        assert_eq!((read_words(&count)[0], read_words(&seen)[0]), (pixels, pixels), "{view:?} {scissor:?}");
+    }
+}
