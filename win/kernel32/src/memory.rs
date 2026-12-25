@@ -1,7 +1,8 @@
-//! Heaps.
+//! Heaps and the process's own memory.
 
 use crate::error::SetLastError;
 use crate::nt;
+use crate::remote::{self, CURRENT_PROCESS, MemoryBasicInformation};
 
 #[unsafe(no_mangle)]
 pub extern "system" fn GetProcessHeap() -> usize {
@@ -56,71 +57,30 @@ pub extern "system" fn HeapValidate(h: usize, flags: u32, p: *mut u8) -> i32 {
     i32::from(unsafe { nt::RtlValidateHeap(h, flags, p) })
 }
 
-const CURRENT_PROCESS: usize = usize::MAX;
-
 #[unsafe(no_mangle)]
 pub extern "system" fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize {
-    let (mut base, mut len) = (addr, size);
-    // SAFETY: valid out pointers; our own process.
-    let s = unsafe { nt::NtAllocateVirtualMemory(CURRENT_PROCESS, &mut base, 0, &mut len, kind, protect) };
-    if s < 0 {
-        crate::error::fail(s);
-        return 0;
-    }
-    base
+    remote::VirtualAllocEx(CURRENT_PROCESS, addr, size, kind, protect)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn VirtualFree(addr: usize, size: usize, kind: u32) -> i32 {
-    let (mut base, mut len) = (addr, size);
-    // SAFETY: as above.
-    let s = unsafe { nt::NtFreeVirtualMemory(CURRENT_PROCESS, &mut base, &mut len, kind) };
-    if s < 0 { crate::error::fail(s) } else { 1 }
+    remote::VirtualFreeEx(CURRENT_PROCESS, addr, size, kind)
 }
 
+/// # Safety
+/// As [`remote::VirtualProtectEx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: *mut u32) -> i32 {
-    if old.is_null() {
-        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let (mut base, mut len) = (addr, size);
-    let mut o = 0u32;
-    // SAFETY: as above.
-    let s = unsafe { nt::NtProtectVirtualMemory(CURRENT_PROCESS, &mut base, &mut len, protect, &mut o) };
-    if s < 0 {
-        return crate::error::fail(s);
-    }
-    // SAFETY: the caller's out pointer.
-    unsafe { old.write(o) };
-    1
+    // SAFETY: forwarded.
+    unsafe { remote::VirtualProtectEx(CURRENT_PROCESS, addr, size, protect, old) }
 }
 
-/// MEMORY_BASIC_INFORMATION.
-#[repr(C)]
-#[derive(Default)]
-pub struct MemoryBasicInformation {
-    pub base: usize,
-    pub allocation_base: usize,
-    pub allocation_protect: u32,
-    pub partition_id: u16,
-    pub region_size: usize,
-    pub state: u32,
-    pub protect: u32,
-    pub kind: u32,
-}
-
-/// Returns the size written (48), or 0 on failure.
+/// # Safety
+/// As [`remote::VirtualQueryEx`].
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformation, length: usize) -> usize {
-    let mut written = 0usize;
-    // SAFETY: the caller's buffer of `length` bytes.
-    let s = unsafe { nt::NtQueryVirtualMemory(CURRENT_PROCESS, addr, 0, out.cast(), length, &mut written) };
-    if s < 0 {
-        crate::error::fail(s);
-        return 0;
-    }
-    written
+    // SAFETY: forwarded.
+    unsafe { remote::VirtualQueryEx(CURRENT_PROCESS, addr, out, length) }
 }
 
 /// FlushInstructionCache: NtFlushInstructionCache (which, as on Windows

@@ -16,8 +16,24 @@
 //! ANSI functions convert names and string data (REG_SZ, REG_EXPAND_SZ,
 //! REG_MULTI_SZ) with the ANSI code page; sizes they report are of the
 //! converted data.
+//!
+//! | Module | What |
+//! |---|---|
+//! | here | keys, values, enumeration, deleting |
+//! | [`get`] | `RegGetValue` |
+//! | [`values`] | values of a subkey in one call, the 16-bit functions |
+//! | [`tree`] | `RegCopyTree` |
+//! | [`hives`] | hive files, other computers, transactions |
+//! | [`notify`] | `RegNotifyChangeKeyValue` |
+
+mod get;
+mod hives;
+mod notify;
+mod tree;
+mod values;
 
 use crate::nt::*;
+use crate::text::*;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -25,12 +41,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub type Hkey = usize;
 
 const ERROR_SUCCESS: u32 = 0;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MORE_DATA: u32 = 234;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
-const ERROR_DATATYPE_MISMATCH: u32 = 1629;
-const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
 
 const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005u32 as i32;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
@@ -46,114 +61,18 @@ const REG_MULTI_SZ: u32 = 7;
 const REG_QWORD: u32 = 11;
 
 const KEY_QUERY_VALUE: u32 = 0x0001;
+const KEY_SET_VALUE: u32 = 0x0002;
 const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
 const DELETE: u32 = 0x0001_0000;
+const KEY_READ: u32 = 0x0002_0019;
 const KEY_ALL_ACCESS: u32 = 0x000F_003F;
 const KEY_WOW64_MASK: u32 = 0x0300;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const OBJ_INHERIT: u32 = 0x02;
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
-// RegGetValue flags.
-const RRF_RT_REG_NONE: u32 = 0x0001;
-const RRF_RT_REG_SZ: u32 = 0x0002;
-const RRF_RT_REG_EXPAND_SZ: u32 = 0x0004;
-const RRF_RT_REG_BINARY: u32 = 0x0008;
-const RRF_RT_REG_DWORD: u32 = 0x0010;
-const RRF_RT_REG_MULTI_SZ: u32 = 0x0020;
-const RRF_RT_REG_QWORD: u32 = 0x0040;
-const RRF_RT_DWORD: u32 = RRF_RT_REG_BINARY | RRF_RT_REG_DWORD;
-const RRF_RT_QWORD: u32 = RRF_RT_REG_BINARY | RRF_RT_REG_QWORD;
-const RRF_RT_ANY: u32 = 0xFFFF;
-const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000;
-const RRF_SUBKEY_WOW6432KEY: u32 = 0x0002_0000;
-const RRF_NOEXPAND: u32 = 0x1000_0000;
-const RRF_ZEROONFAILURE: u32 = 0x2000_0000;
-
-/// The ANSI code page (CP_ACP).
-const CP_ACP: u32 = 0;
-
 fn err(s: i32) -> u32 {
     opos_rtl::error::from_status(s)
-}
-
-// ------------------------------------------------------------- strings ----
-
-/// A NUL-terminated wide string (none: empty).
-///
-/// # Safety
-/// `p` is null or points at a NUL-terminated string.
-unsafe fn wstr<'a>(p: *const u16) -> &'a [u16] {
-    if p.is_null() {
-        return &[];
-    }
-    let mut n = 0;
-    // SAFETY: the caller's contract.
-    unsafe {
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        core::slice::from_raw_parts(p, n)
-    }
-}
-
-/// `len` ANSI bytes as UTF-16.
-///
-/// # Safety
-/// `p` points at `len` readable bytes (or `len` is 0).
-unsafe fn a2w_n(p: *const u8, len: usize) -> Vec<u16> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let len = len.min(i32::MAX as usize) as i32;
-    // SAFETY: the caller's contract; the output is sized by the first call.
-    unsafe {
-        let n = MultiByteToWideChar(CP_ACP, 0, p, len, core::ptr::null_mut(), 0);
-        let mut out = vec![0u16; n.max(0) as usize];
-        MultiByteToWideChar(CP_ACP, 0, p, len, out.as_mut_ptr(), n);
-        out
-    }
-}
-
-/// A NUL-terminated ANSI string (none: empty) as UTF-16, without the NUL.
-///
-/// # Safety
-/// `p` is null or points at a NUL-terminated string.
-unsafe fn astr(p: *const u8) -> Vec<u16> {
-    if p.is_null() {
-        return Vec::new();
-    }
-    let mut n = 0;
-    // SAFETY: the caller's contract.
-    unsafe {
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        a2w_n(p, n)
-    }
-}
-
-/// UTF-16 as ANSI bytes.
-fn w2a(w: &[u16]) -> Vec<u8> {
-    if w.is_empty() {
-        return Vec::new();
-    }
-    let len = w.len().min(i32::MAX as usize) as i32;
-    // SAFETY: the output is sized by the first call.
-    unsafe {
-        let n = WideCharToMultiByte(CP_ACP, 0, w.as_ptr(), len, core::ptr::null_mut(), 0, core::ptr::null(), core::ptr::null_mut());
-        let mut out = vec![0u8; n.max(0) as usize];
-        WideCharToMultiByte(CP_ACP, 0, w.as_ptr(), len, out.as_mut_ptr(), n, core::ptr::null(), core::ptr::null_mut());
-        out
-    }
-}
-
-fn units(b: &[u8]) -> Vec<u16> {
-    b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
-}
-
-fn bytes(w: &[u16]) -> Vec<u8> {
-    w.iter().flat_map(|c| c.to_le_bytes()).collect()
 }
 
 fn is_string(kind: u32) -> bool {
@@ -225,7 +144,7 @@ fn close(h: usize) {
 
 /// The NT handle behind `h`: itself, or for a predefined handle the key it
 /// stands for (opened on first use).
-fn real(h: Hkey) -> Result<usize, u32> {
+pub(crate) fn real(h: Hkey) -> Result<usize, u32> {
     if h == 0 {
         return Err(ERROR_INVALID_HANDLE);
     }
@@ -371,7 +290,7 @@ fn create_key(h: Hkey, name: &[u16], class: &[u16], options: u32, access: u32, i
 }
 
 /// SECURITY_ATTRIBUTES.bInheritHandle.
-fn inherit(sa: *const u8) -> bool {
+pub(crate) fn inherit(sa: *const u8) -> bool {
     // SAFETY: the caller passes a SECURITY_ATTRIBUTES or null.
     !sa.is_null() && unsafe { (sa.add(16) as *const i32).read_unaligned() } != 0
 }
@@ -640,163 +559,6 @@ fn expand(d: &[u8]) -> Vec<u16> {
         }
         out.resize(n, 0);
     }
-}
-
-/// Whether RegGetValue's flags accept a value of type `t` and size `len`.
-fn restrict(flags: u32, t: u32, len: usize) -> Result<(), u32> {
-    let bit = match t {
-        REG_NONE => RRF_RT_REG_NONE,
-        REG_SZ => RRF_RT_REG_SZ,
-        REG_EXPAND_SZ => RRF_RT_REG_EXPAND_SZ,
-        REG_BINARY => RRF_RT_REG_BINARY,
-        REG_DWORD => RRF_RT_REG_DWORD,
-        REG_MULTI_SZ => RRF_RT_REG_MULTI_SZ,
-        REG_QWORD => RRF_RT_REG_QWORD,
-        _ => 0,
-    };
-    if flags & RRF_RT_ANY != RRF_RT_ANY && flags & bit == 0 {
-        return Err(ERROR_UNSUPPORTED_TYPE);
-    }
-    let expect = match t {
-        REG_DWORD => Some(4),
-        REG_QWORD => Some(8),
-        REG_BINARY if flags & RRF_RT_ANY == RRF_RT_DWORD => Some(4),
-        REG_BINARY if flags & RRF_RT_ANY == RRF_RT_QWORD => Some(8),
-        _ => None,
-    };
-    if expect.is_some_and(|e| e != len) {
-        return Err(ERROR_DATATYPE_MISMATCH);
-    }
-    Ok(())
-}
-
-/// RegGetValue, as Windows does it (measured): the value is read as
-/// RegQueryValueEx reads it, into the caller's buffer. Then:
-///
-/// * strings get the terminator they lack (whole characters, and two NULs
-///   for REG_MULTI_SZ); a size query, or a buffer too small for the
-///   string, reports one character more than the string has;
-/// * REG_EXPAND_SZ (unless RRF_NOEXPAND) is reported as REG_SZ and expanded
-///   over the raw string in the buffer; the size is the larger of the raw
-///   and the expanded string (ANSI: the expansion counts one byte extra, as
-///   ExpandEnvironmentStringsA's result does), and when the expansion does
-///   not fit only its first character (a NUL) is written.
-#[allow(clippy::too_many_arguments)]
-unsafe fn get_value(h: Hkey, sub: &[u16], name: &[u16], flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32, ansi: bool) -> u32 {
-    if flags & RRF_RT_ANY == 0
-        || (!data.is_null() && size.is_null())
-        || flags & (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY) == (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY)
-    {
-        return ERROR_INVALID_PARAMETER;
-    }
-    // SAFETY: the caller's contract.
-    let room = if size.is_null() { 0 } else { unsafe { *size } } as usize;
-    let unit = if ansi { 1 } else { 2 };
-    // SAFETY (for the closure): `data` holds `room` bytes; `kind` and `size`
-    // are writable or null.
-    let result = (|| -> Result<u32, u32> {
-        let k = Sub::open(h, sub, KEY_QUERY_VALUE)?;
-        let (t, d) = query(k.handle, name)?;
-        let expanding = t == REG_EXPAND_SZ && flags & RRF_NOEXPAND == 0;
-        let shown = if expanding { REG_SZ } else { t };
-        let d = Data::new(t, d, ansi);
-        restrict(flags, shown, d.out.len())?;
-        let put_size = |n: usize| {
-            if !size.is_null() {
-                // SAFETY: see above.
-                unsafe { *size = n as u32 };
-            }
-        };
-        if !kind.is_null() {
-            // SAFETY: see above.
-            unsafe { *kind = shown };
-        }
-        let fits = !data.is_null() && d.out.len() <= room;
-        if expanding {
-            let wide = expand(&d.wide);
-            let (text, needed) = if ansi {
-                let a = w2a(&wide);
-                let n = a.len() + 1;
-                (a, n)
-            } else {
-                let w = bytes(&wide);
-                let n = w.len();
-                (w, n)
-            };
-            let reported = d.out.len().max(needed);
-            put_size(reported);
-            if !fits {
-                return if data.is_null() { Ok(ERROR_SUCCESS) } else { Err(ERROR_MORE_DATA) };
-            }
-            // SAFETY: see above; everything placed fits in `room`.
-            unsafe {
-                d.place(data, room);
-                if needed > room {
-                    core::ptr::write_bytes(data, 0, unit);
-                    return Err(ERROR_MORE_DATA);
-                }
-                core::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
-            }
-            put_size(d.out.len().max(text.len()));
-            return Ok(ERROR_SUCCESS);
-        }
-        if !is_string(t) {
-            put_size(d.out.len());
-            if data.is_null() {
-                return Ok(ERROR_SUCCESS);
-            }
-            if !fits {
-                return Err(ERROR_MORE_DATA);
-            }
-            // SAFETY: see above.
-            unsafe { d.place(data, room) };
-            return Ok(ERROR_SUCCESS);
-        }
-        // Half a character at the end of the data is not part of the
-        // string (as on Windows).
-        let whole = d.out.len() - d.out.len() % unit;
-        if !fits {
-            put_size(whole + unit);
-            return if data.is_null() { Ok(ERROR_SUCCESS) } else { Err(ERROR_MORE_DATA) };
-        }
-        // SAFETY: see above.
-        unsafe { d.place(data, room) };
-        let mut out = d.out.clone();
-        out.truncate(whole);
-        let nuls = if t == REG_MULTI_SZ { 2 } else { 1 };
-        while out.len() < nuls * unit || out[out.len() - nuls * unit..].iter().any(|&b| b != 0) {
-            out.extend_from_slice(&[0, 0][..unit]);
-        }
-        put_size(out.len());
-        if out.len() > room {
-            return Err(ERROR_MORE_DATA);
-        }
-        // SAFETY: see above.
-        unsafe { core::ptr::copy_nonoverlapping(out.as_ptr(), data, out.len()) };
-        Ok(ERROR_SUCCESS)
-    })();
-    match result {
-        Ok(r) => r,
-        Err(e) => {
-            if flags & RRF_ZEROONFAILURE != 0 && !data.is_null() {
-                // SAFETY: the caller's buffer holds `room` bytes.
-                unsafe { core::ptr::write_bytes(data, 0, room as usize) };
-            }
-            e
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RegGetValueW(h: Hkey, sub: *const u16, name: *const u16, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
-    // SAFETY: the caller passes valid pointers or null.
-    unsafe { get_value(h, wstr(sub), wstr(name), flags, kind, data, size, false) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn RegGetValueA(h: Hkey, sub: *const u8, name: *const u8, flags: u32, kind: *mut u32, data: *mut u8, size: *mut u32) -> u32 {
-    // SAFETY: the caller passes valid pointers or null.
-    unsafe { get_value(h, &astr(sub), &astr(name), flags, kind, data, size, true) }
 }
 
 // --------------------------------------------------------- enumeration ----

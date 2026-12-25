@@ -7,7 +7,7 @@ use opos_winabi::params as PP;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
-const INVALID_HANDLE_VALUE: usize = usize::MAX;
+pub(crate) const INVALID_HANDLE_VALUE: usize = usize::MAX;
 
 fn std_slot(which: u32) -> Option<usize> {
     match which {
@@ -65,15 +65,14 @@ pub extern "system" fn CloseHandle(h: usize) -> i32 {
 
 // ------------------------------------------------------------ opening ----
 
-use crate::nt::{NtCreateFile, NtFlushBuffersFile, NtQueryDirectoryFile, NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile, ObjectAttributes, UnicodeString};
+use crate::nt::{NtCreateFile, NtFlushBuffersFile, NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile, ObjectAttributes, UnicodeString};
 use crate::path::{PathError, nt_path};
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const GENERIC_ALL: u32 = 0x1000_0000;
-const SYNCHRONIZE: u32 = 0x0010_0000;
+pub(crate) const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const DELETE: u32 = 0x0001_0000;
 
@@ -87,11 +86,12 @@ const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
 const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
-const ERROR_DIRECTORY: u32 = 267;
+pub(crate) const ERROR_DIRECTORY: u32 = 267;
 const MAX_PATH: usize = 260;
 const ERROR_ALREADY_EXISTS: u32 = 183;
-const ERROR_INVALID_NAME: u32 = 123;
-const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub(crate) const ERROR_INVALID_NAME: u32 = 123;
+pub(crate) const ERROR_PATH_NOT_FOUND: u32 = 3;
+pub(crate) const ERROR_FILE_NOT_FOUND: u32 = 2;
 
 pub fn wide_z(p: *const u16) -> &'static [u16] {
     if p.is_null() {
@@ -123,7 +123,7 @@ pub fn ansi_arg(p: *const u8) -> Vec<u16> {
     w
 }
 
-fn path_error(e: PathError) {
+pub(crate) fn path_error(e: PathError) {
     SetLastError(match e {
         PathError::InvalidName => ERROR_INVALID_NAME,
         PathError::NotFound => ERROR_PATH_NOT_FOUND,
@@ -148,6 +148,38 @@ pub fn open(path: &[u16], access: u32, share: u32, disposition: u32, options: u3
     if s < 0 { Err(s) } else { Ok((h, iosb.information)) }
 }
 
+/// The NT create options for the FILE_FLAG_ values of `flags`.
+fn create_options(flags: u32) -> u32 {
+    let mut options = 0u32;
+    if flags & FILE_FLAG_OVERLAPPED == 0 {
+        options |= 0x20; // FILE_SYNCHRONOUS_IO_NONALERT
+    }
+    if flags & FILE_FLAG_BACKUP_SEMANTICS == 0 {
+        options |= 0x40; // FILE_NON_DIRECTORY_FILE
+    }
+    if flags & FILE_FLAG_WRITE_THROUGH != 0 {
+        options |= 0x2;
+    }
+    if flags & FILE_FLAG_NO_BUFFERING != 0 {
+        options |= 0x8;
+    }
+    if flags & FILE_FLAG_RANDOM_ACCESS != 0 {
+        options |= 0x800;
+    }
+    if flags & FILE_FLAG_SEQUENTIAL_SCAN != 0 {
+        options |= 0x4;
+    }
+    if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
+        options |= 0x1000;
+    }
+    options
+}
+
+/// The access CreateFile asks for when a program asks for `access`.
+fn file_access(access: u32, flags: u32) -> u32 {
+    access | SYNCHRONIZE | FILE_READ_ATTRIBUTES | if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 { DELETE } else { 0 }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const SecurityAttributes, creation: u32, flags: u32, template: usize) -> usize {
     let _ = template;
@@ -168,30 +200,8 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: 
         SetLastError(crate::error::ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    let mut options = 0u32;
-    if flags & FILE_FLAG_OVERLAPPED == 0 {
-        options |= 0x20; // FILE_SYNCHRONOUS_IO_NONALERT
-    }
-    if flags & FILE_FLAG_BACKUP_SEMANTICS == 0 {
-        options |= 0x40; // FILE_NON_DIRECTORY_FILE
-    }
-    if flags & FILE_FLAG_WRITE_THROUGH != 0 {
-        options |= 0x2;
-    }
-    if flags & FILE_FLAG_NO_BUFFERING != 0 {
-        options |= 0x8;
-    }
-    if flags & FILE_FLAG_RANDOM_ACCESS != 0 {
-        options |= 0x800;
-    }
-    if flags & FILE_FLAG_SEQUENTIAL_SCAN != 0 {
-        options |= 0x4;
-    }
-    let mut access = access | SYNCHRONIZE | FILE_READ_ATTRIBUTES;
-    if flags & FILE_FLAG_DELETE_ON_CLOSE != 0 {
-        options |= 0x1000;
-        access |= DELETE;
-    }
+    let options = create_options(flags);
+    let access = file_access(access, flags);
     // SAFETY: the caller's SECURITY_ATTRIBUTES or NULL.
     let inherit = !sa.is_null() && unsafe { (*sa).inherit } != 0;
     let attributes = flags & 0xFFFF & !0x8000_0000;
@@ -225,7 +235,7 @@ pub unsafe extern "system" fn CreateFileW(name: *const u16, access: u32, share: 
 /// for OPEN_EXISTING and TRUNCATE_EXISTING and ERROR_DIRECTORY for the
 /// dispositions that create, and a missing folder on the way
 /// ERROR_PATH_NOT_FOUND. None for other names.
-fn trailing_error(name: &[u16], creation: u32) -> Option<u32> {
+pub(crate) fn trailing_error(name: &[u16], creation: u32) -> Option<u32> {
     let sep = |c: &u16| *c == u16::from(b'\\') || *c == u16::from(b'/');
     if !name.last().is_some_and(sep) {
         return None;
@@ -250,6 +260,28 @@ fn trailing_error(name: &[u16], creation: u32) -> Option<u32> {
     })
 }
 
+/// Another handle to an open file, with an access and sharing of its own.
+/// Folders, and the FILE_ATTRIBUTE_ bits in `flags`, are refused.
+#[unsafe(no_mangle)]
+pub extern "system" fn ReOpenFile(file: usize, access: u32, share: u32, flags: u32) -> usize {
+    if flags & 0xFFFF != 0 {
+        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    // No name below the file: the file itself, which is no folder.
+    let name = UnicodeString { length: 0, maximum: 0, buffer: core::ptr::null() };
+    let oa = ObjectAttributes { root: std_handle(file), ..ObjectAttributes::new(&name, false) };
+    let options = create_options(flags & !FILE_FLAG_BACKUP_SEMANTICS);
+    let (mut h, mut iosb) = (0usize, IoStatus::default());
+    // SAFETY: valid pointers.
+    let s = unsafe { NtCreateFile(&mut h, file_access(access, flags), &oa, &mut iosb, core::ptr::null(), 0, share, 1, options, 0, 0) };
+    if s < 0 {
+        fail(s);
+        return INVALID_HANDLE_VALUE;
+    }
+    h
+}
+
 /// SECURITY_ATTRIBUTES.
 #[repr(C)]
 pub struct SecurityAttributes {
@@ -269,7 +301,7 @@ pub unsafe extern "system" fn CreateFileA(name: *const u8, access: u32, share: u
 
 /// FileStandardInformation: (allocation, end of file, links, delete
 /// pending, directory).
-fn standard(h: usize) -> Result<(u64, u64, bool), i32> {
+pub(crate) fn standard(h: usize) -> Result<(u64, u64, bool), i32> {
     let mut b = [0u8; 24];
     let mut iosb = IoStatus::default();
     // SAFETY: valid buffer. FileStandardInformation = 5.
@@ -768,7 +800,7 @@ pub extern "system" fn SetCurrentDirectoryA(name: *const u8) -> i32 {
 
 /// FileBasicInformation of a path: (attributes, times), without keeping it
 /// open.
-fn basic_of(path: &[u16]) -> Result<[u8; 40], i32> {
+pub(crate) fn basic_of(path: &[u16]) -> Result<[u8; 40], i32> {
     let (h, _) = open(path, FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0x7, 1, 0x20, 0, false)?;
     let mut b = [0u8; 40];
     let mut iosb = IoStatus::default();
@@ -794,122 +826,6 @@ pub extern "system" fn GetFileAttributesW(name: *const u16) -> u32 {
 pub extern "system" fn GetFileAttributesA(name: *const u8) -> u32 {
     let w = ansi_arg(name);
     GetFileAttributesW(w.as_ptr())
-}
-
-/// GetLogicalDrives: a bit per drive letter whose root opens (A is bit
-/// 0). OpOS has no mount manager to ask, so each letter's root is tried;
-/// the last error is left as it was.
-#[unsafe(no_mangle)]
-pub extern "system" fn GetLogicalDrives() -> u32 {
-    let saved = GetLastError();
-    let mut mask = 0;
-    for i in 0..26u16 {
-        if basic_of(&[u16::from(b'A') + i, u16::from(b':'), u16::from(b'\\')]).is_ok() {
-            mask |= 1 << i;
-        }
-    }
-    SetLastError(saved);
-    mask
-}
-
-/// GetLogicalDriveStringsW: "A:\", "C:\"... each ended by a NUL and the
-/// list by another. Returns the characters written without the last NUL,
-/// or the size needed (with it) when `len` is too small.
-#[unsafe(no_mangle)]
-pub extern "system" fn GetLogicalDriveStringsW(len: u32, buf: *mut u16) -> u32 {
-    let mask = GetLogicalDrives();
-    let mut v: Vec<u16> = Vec::new();
-    for i in 0..26u16 {
-        if mask & (1 << i) != 0 {
-            v.extend_from_slice(&[u16::from(b'A') + i, u16::from(b':'), u16::from(b'\\'), 0]);
-        }
-    }
-    if v.len() as u32 + 1 > len || buf.is_null() {
-        return v.len() as u32 + 1;
-    }
-    v.push(0);
-    // SAFETY: the caller's buffer holds `len` characters, more than `v`.
-    unsafe { core::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len()) };
-    v.len() as u32 - 1
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetLogicalDriveStringsA(len: u32, buf: *mut u8) -> u32 {
-    let mut w = [0u16; 26 * 4 + 1];
-    let n = GetLogicalDriveStringsW(w.len() as u32, w.as_mut_ptr());
-    if n + 1 > len || buf.is_null() {
-        return n + 1;
-    }
-    for (i, c) in w[..n as usize + 1].iter().enumerate() {
-        // SAFETY: as above; drive strings are ASCII.
-        unsafe { buf.add(i).write(*c as u8) };
-    }
-    n
-}
-
-/// GetDriveTypeW, with Windows's rules (measured): NULL is the current
-/// directory's drive and `X:` the drive's root; otherwise the full path
-/// must end in a separator, and any folder or file that opens then answers
-/// for its drive (DRIVE_FIXED, 3: OpOS does not tell removable disks from
-/// the others here), DRIVE_NO_ROOT_DIR (1) otherwise. For a folder that
-/// is not a root, Windows looks for a mount point there and leaves its
-/// last error (ERROR_NOT_A_REPARSE_POINT, 4390) behind.
-#[unsafe(no_mangle)]
-pub extern "system" fn GetDriveTypeW(root: *const u16) -> u32 {
-    const ERROR_NOT_A_REPARSE_POINT: u32 = 4390;
-    const DIRECTORY: u32 = 0x10;
-    let saved = GetLastError();
-    let mut path: Vec<u16> = if root.is_null() {
-        let mut cur = [0u16; 260];
-        if GetCurrentDirectoryW(260, cur.as_mut_ptr()) < 2 || cur[1] != u16::from(b':') {
-            return 1;
-        }
-        alloc::vec![cur[0], cur[1], u16::from(b'\\')]
-    } else {
-        wide_z(root).to_vec()
-    };
-    let sep = |c: u16| c == u16::from(b'\\') || c == u16::from(b'/');
-    if path.len() == 2 && path[1] == u16::from(b':') {
-        path.push(u16::from(b'\\'));
-    }
-    // The full path must end in a separator (`X:\.` does, `.` does not).
-    let full = match crate::path::full_path(&path) {
-        Ok(f) if f.last().is_some_and(|&c| sep(c)) => f,
-        _ => {
-            SetLastError(saved);
-            return 1;
-        }
-    };
-    // \\?\X:\ and \\.\X:\ are roots too.
-    let bare = if full.len() >= 4 && sep(full[0]) && sep(full[1]) && sep(full[3]) { &full[4..] } else { &full[..] };
-    let is_root = bare.len() == 3 && bare[1] == u16::from(b':') && sep(bare[2]);
-    // A file answers too (`file.txt\`): open it without the separator.
-    let mut open = &full[..];
-    if !is_root {
-        while open.len() > 1 && open.last().is_some_and(|&c| sep(c)) {
-            open = &open[..open.len() - 1];
-        }
-    }
-    match basic_of(open) {
-        Ok(b) => {
-            let attributes = u32::from_le_bytes(b[32..36].try_into().unwrap());
-            SetLastError(if !is_root && attributes & DIRECTORY != 0 { ERROR_NOT_A_REPARSE_POINT } else { saved });
-            3
-        }
-        Err(_) => {
-            SetLastError(saved);
-            1
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetDriveTypeA(root: *const u8) -> u32 {
-    if root.is_null() {
-        return GetDriveTypeW(core::ptr::null());
-    }
-    let w = ansi_arg(root);
-    GetDriveTypeW(w.as_ptr())
 }
 
 /// SetFileAttributesW: FileBasicInformation with only the attributes set
@@ -1029,416 +945,4 @@ pub extern "system" fn DeleteFileW(name: *const u16) -> i32 {
 pub extern "system" fn DeleteFileA(name: *const u8) -> i32 {
     let w = ansi_arg(name);
     DeleteFileW(w.as_ptr())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn CreateDirectoryW(name: *const u16, _sa: usize) -> i32 {
-    // FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_CREATE, FILE_DIRECTORY_FILE.
-    match open(wide_z(name), 0x1 | SYNCHRONIZE, 0x3, 2, 0x20 | 0x1, 0x10, false) {
-        Ok((h, _)) => {
-            CloseHandle(h);
-            1
-        }
-        Err(-1) => 0,
-        Err(s) => fail(s),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn CreateDirectoryA(name: *const u8, sa: usize) -> i32 {
-    let w = ansi_arg(name);
-    CreateDirectoryW(w.as_ptr(), sa)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn RemoveDirectoryW(name: *const u16) -> i32 {
-    match open(wide_z(name), DELETE | SYNCHRONIZE, 0x7, 1, 0x20 | 0x1 | 0x1000, 0, false) {
-        Ok((h, _)) => {
-            CloseHandle(h);
-            1
-        }
-        Err(-1) => 0,
-        Err(s) => fail(s),
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn RemoveDirectoryA(name: *const u8) -> i32 {
-    let w = ansi_arg(name);
-    RemoveDirectoryW(w.as_ptr())
-}
-
-// ---------------------------------------------------- directory search ----
-
-// FILETIME (two 32-bit halves, so 4-byte aligned: a u64 field would move
-// everything after it) and WIN32_FIND_DATAW are opos_winabi's, which
-// comdlg32 and the programs read.
-use opos_winabi::find::{FileTime, FindDataW};
-
-const _: () = assert!(size_of::<FindDataW>() == 592 && size_of::<FindDataA>() == 320);
-
-/// WIN32_FIND_DATAA (320 bytes).
-#[repr(C)]
-pub struct FindDataA {
-    attributes: u32,
-    creation: FileTime,
-    access: FileTime,
-    write: FileTime,
-    size_high: u32,
-    size_low: u32,
-    reserved0: u32,
-    reserved1: u32,
-    name: [u8; 260],
-    alternate: [u8; 14],
-}
-
-/// An open search: the directory, the pattern and a batch of entries.
-struct Search {
-    dir: usize,
-    pattern: Vec<u16>,
-    buf: Vec<u8>,
-    /// Offset of the next entry in `buf`, or None when the batch is used up.
-    next: Option<usize>,
-    first: bool,
-}
-
-const ERROR_NO_MORE_FILES: u32 = 18;
-const ERROR_FILE_NOT_FOUND: u32 = 2;
-
-/// Fills `buf` with the next batch of entries; false at the end.
-fn refill(s: &mut Search) -> Result<bool, i32> {
-    let mut iosb = IoStatus::default();
-    let pat = UnicodeString { length: (s.pattern.len() * 2) as u16, maximum: (s.pattern.len() * 2) as u16, buffer: s.pattern.as_ptr() };
-    // SAFETY: valid buffers. FileDirectoryInformation = 1.
-    let st = unsafe { NtQueryDirectoryFile(s.dir, 0, 0, 0, &mut iosb, s.buf.as_mut_ptr(), s.buf.len() as u32, 1, 0, if s.first { &pat } else { core::ptr::null() }, u8::from(s.first)) };
-    s.first = false;
-    if st as u32 == 0x8000_0006 || st as u32 == 0xC000_000F {
-        return Ok(false);
-    }
-    if st < 0 {
-        return Err(st);
-    }
-    s.next = Some(0);
-    Ok(true)
-}
-
-/// The next entry as (attributes, times, size, name).
-fn next_entry(s: &mut Search) -> Result<Option<(u32, [u64; 3], u64, Vec<u16>)>, i32> {
-    loop {
-        let Some(at) = s.next else {
-            if !refill(s)? {
-                return Ok(None);
-            }
-            continue;
-        };
-        let b = &s.buf[at..];
-        let r32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        let r64 = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-        let next = r32(0) as usize;
-        let len = r32(60) as usize;
-        let name: Vec<u16> = b[64..64 + len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let entry = (r32(56), [r64(8), r64(16), r64(24)], r64(40), name);
-        s.next = if next == 0 { None } else { Some(at + next) };
-        return Ok(Some(entry));
-    }
-}
-
-fn fill_w(d: *mut FindDataW, e: (u32, [u64; 3], u64, Vec<u16>)) {
-    let mut name = [0u16; 260];
-    let n = e.3.len().min(259);
-    name[..n].copy_from_slice(&e.3[..n]);
-    // SAFETY: the caller's WIN32_FIND_DATAW.
-    unsafe {
-        d.write(FindDataW {
-            attributes: e.0,
-            creation: FileTime::of(e.1[0]),
-            access: FileTime::of(e.1[1]),
-            write: FileTime::of(e.1[2]),
-            size_high: (e.2 >> 32) as u32,
-            size_low: e.2 as u32,
-            reserved0: 0,
-            reserved1: 0,
-            name,
-            alternate: [0; 14],
-        });
-    }
-}
-
-/// A DOS pattern as FindFirstFile hands it to the file system, the way
-/// Windows rewrites it: "*.*" is "*"; otherwise `?` becomes DOS_QM (`>`),
-/// a `.` before `?` or `*` DOS_DOT (`"`), and a `*` before a `.` DOS_STAR
-/// (`<`). Trailing dots and spaces go (as in any path), and when there was
-/// a dot a final `*` becomes DOS_STAR ("*." finds names without one).
-fn nt_pattern(p: &[u16]) -> Vec<u16> {
-    const STAR: u16 = b'*' as u16;
-    const QM: u16 = b'?' as u16;
-    const DOT: u16 = b'.' as u16;
-    const DOS_STAR: u16 = b'<' as u16;
-    const DOS_QM: u16 = b'>' as u16;
-    const DOS_DOT: u16 = b'"' as u16;
-    if p == [STAR, DOT, STAR] {
-        return Vec::from([STAR]);
-    }
-    let ends_in_dot = p.last() == Some(&DOT);
-    let mut v = p.to_vec();
-    while v.last().is_some_and(|&c| c == DOT || c == u16::from(b' ')) {
-        v.pop();
-    }
-    for i in 0..v.len() {
-        if i > 0 && v[i] == DOT && v[i - 1] == STAR {
-            v[i - 1] = DOS_STAR;
-        }
-        if v[i] == QM || v[i] == STAR {
-            if v[i] == QM {
-                v[i] = DOS_QM;
-            }
-            if i > 0 && v[i - 1] == DOT {
-                v[i - 1] = DOS_DOT;
-            }
-        }
-    }
-    if ends_in_dot && v.last() == Some(&STAR) {
-        *v.last_mut().unwrap() = DOS_STAR;
-    }
-    v
-}
-
-/// Starts a search for `spec` (a directory and a pattern with * and ?).
-fn find_first(spec: &[u16]) -> Result<(Box<Search>, (u32, [u64; 3], u64, Vec<u16>)), ()> {
-    if crate::path::is_blank(spec) {
-        SetLastError(ERROR_PATH_NOT_FOUND);
-        return Err(());
-    }
-    let split = spec.iter().rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/') || c == u16::from(b':'));
-    let (dir, pattern): (Vec<u16>, Vec<u16>) = match split {
-        Some(i) => (spec[..=i].to_vec(), nt_pattern(&spec[i + 1..])),
-        None => (Vec::from([u16::from(b'.')]), nt_pattern(spec)),
-    };
-    if pattern.is_empty() {
-        SetLastError(ERROR_FILE_NOT_FOUND);
-        return Err(());
-    }
-    // FILE_LIST_DIRECTORY | SYNCHRONIZE; share all; FILE_OPEN; a directory.
-    let dir_handle = match open(&dir, 0x1 | SYNCHRONIZE, 0x7, 1, 0x20 | 0x1 | 0x4000, 0, false) {
-        Ok((h, _)) => h,
-        Err(-1) => return Err(()),
-        Err(s) => {
-            // A folder that is missing, or a file, is not a missing file.
-            SetLastError(match crate::error::from_status(s) {
-                ERROR_FILE_NOT_FOUND => ERROR_PATH_NOT_FOUND,
-                ERROR_INVALID_NAME if trailing_error(&dir, 3) == Some(ERROR_DIRECTORY) => ERROR_DIRECTORY,
-                e => e,
-            });
-            return Err(());
-        }
-    };
-    let mut s = Box::new(Search { dir: dir_handle, pattern, buf: alloc::vec![0u8; 16 * 1024], next: None, first: true });
-    match next_entry(&mut s) {
-        Ok(Some(e)) => Ok((s, e)),
-        Ok(None) => {
-            CloseHandle(s.dir);
-            SetLastError(ERROR_FILE_NOT_FOUND);
-            Err(())
-        }
-        Err(st) => {
-            CloseHandle(s.dir);
-            fail(st);
-            Err(())
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn FindFirstFileExW(name: *const u16, _level: u32, data: *mut FindDataW, _op: u32, _filter: usize, _flags: u32) -> usize {
-    match find_first(wide_z(name)) {
-        Ok((s, e)) => {
-            fill_w(data, e);
-            Box::into_raw(s) as usize
-        }
-        Err(()) => INVALID_HANDLE_VALUE,
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn FindFirstFileW(name: *const u16, data: *mut FindDataW) -> usize {
-    // SAFETY: forwarded.
-    unsafe { FindFirstFileExW(name, 0, data, 0, 0, 0) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn FindNextFileW(h: usize, data: *mut FindDataW) -> i32 {
-    if h == 0 || h == INVALID_HANDLE_VALUE {
-        SetLastError(crate::error::ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    // SAFETY: a search handle from FindFirstFile.
-    let s = unsafe { &mut *(h as *mut Search) };
-    match next_entry(s) {
-        Ok(Some(e)) => {
-            fill_w(data, e);
-            1
-        }
-        Ok(None) => {
-            SetLastError(ERROR_NO_MORE_FILES);
-            0
-        }
-        Err(st) => fail(st),
-    }
-}
-
-fn fill_a(d: *mut FindDataA, w: &FindDataW) {
-    let n = w.name.iter().position(|&c| c == 0).unwrap_or(260);
-    let a = crate::nls::to_ansi(&w.name[..n]);
-    let mut name = [0u8; 260];
-    let k = a.len().min(259);
-    name[..k].copy_from_slice(&a[..k]);
-    // SAFETY: the caller's WIN32_FIND_DATAA.
-    unsafe {
-        d.write(FindDataA {
-            attributes: w.attributes,
-            creation: w.creation,
-            access: w.access,
-            write: w.write,
-            size_high: w.size_high,
-            size_low: w.size_low,
-            reserved0: 0,
-            reserved1: 0,
-            name,
-            alternate: [0; 14],
-        });
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn FindFirstFileA(name: *const u8, data: *mut FindDataA) -> usize {
-    let w = ansi_arg(name);
-    let mut fd = core::mem::MaybeUninit::<FindDataW>::uninit();
-    // SAFETY: forwarded into our own buffer.
-    let h = unsafe { FindFirstFileExW(w.as_ptr(), 0, fd.as_mut_ptr(), 0, 0, 0) };
-    if h != INVALID_HANDLE_VALUE {
-        // SAFETY: filled by the call.
-        fill_a(data, unsafe { fd.assume_init_ref() });
-    }
-    h
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn FindFirstFileExA(name: *const u8, _level: u32, data: *mut FindDataA, _op: u32, _filter: usize, _flags: u32) -> usize {
-    // SAFETY: forwarded.
-    unsafe { FindFirstFileA(name, data) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn FindNextFileA(h: usize, data: *mut FindDataA) -> i32 {
-    let mut fd = core::mem::MaybeUninit::<FindDataW>::uninit();
-    // SAFETY: forwarded into our own buffer.
-    let r = unsafe { FindNextFileW(h, fd.as_mut_ptr()) };
-    if r != 0 {
-        // SAFETY: filled by the call.
-        fill_a(data, unsafe { fd.assume_init_ref() });
-    }
-    r
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn FindClose(h: usize) -> i32 {
-    if h == 0 || h == INVALID_HANDLE_VALUE {
-        SetLastError(crate::error::ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    // SAFETY: a search handle from FindFirstFile, given back once.
-    let s = unsafe { Box::from_raw(h as *mut Search) };
-    CloseHandle(s.dir);
-    1
-}
-
-const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
-const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
-const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x4;
-const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-
-/// Renames or moves a file or directory within a volume; with
-/// MOVEFILE_COPY_ALLOWED a file goes to another volume by a copy (with
-/// its attributes and write time, the progress routine called as by
-/// CopyFileEx) and the source is then deleted, as on Windows. A folder
-/// does not (ERROR_NOT_SAME_DEVICE). Moves at the next boot are not
-/// supported (ERROR_INVALID_PARAMETER); with no destination (and no
-/// MOVEFILE_DELAY_UNTIL_REBOOT) Windows answers ERROR_PATH_NOT_FOUND.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn MoveFileWithProgressW(from: *const u16, to: *const u16, progress: crate::copy::ProgressRoutine, data: usize, flags: u32) -> i32 {
-    if flags & !(MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH) != 0 {
-        let _ = MOVEFILE_DELAY_UNTIL_REBOOT;
-        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if to.is_null() {
-        SetLastError(ERROR_PATH_NOT_FOUND);
-        return 0;
-    }
-    let target = match nt_path(wide_z(to)) {
-        Ok(p) => p,
-        Err(e) => {
-            path_error(e);
-            return 0;
-        }
-    };
-    // DELETE | SYNCHRONIZE; share everything; FILE_OPEN; synchronous,
-    // for backup (directories too), the link itself.
-    let h = match open(wide_z(from), DELETE | SYNCHRONIZE, 0x7, 1, 0x20 | 0x4000 | 0x20_0000, 0, false) {
-        Ok((h, _)) => h,
-        Err(-1) => return 0,
-        Err(s) => return fail(s),
-    };
-    // FILE_RENAME_INFORMATION: ReplaceIfExists, RootDirectory,
-    // FileNameLength, FileName.
-    let mut info = alloc::vec![0u8; 20 + target.len() * 2];
-    info[0] = u8::from(flags & MOVEFILE_REPLACE_EXISTING != 0);
-    info[16..20].copy_from_slice(&((target.len() * 2) as u32).to_le_bytes());
-    for (i, c) in target.iter().enumerate() {
-        info[20 + 2 * i..22 + 2 * i].copy_from_slice(&c.to_le_bytes());
-    }
-    let mut iosb = IoStatus::default();
-    // SAFETY: valid buffers.
-    let s = unsafe { NtSetInformationFile(h, &mut iosb, info.as_ptr(), info.len() as u32, 10) };
-    if s >= 0 && flags & MOVEFILE_WRITE_THROUGH != 0 {
-        // SAFETY: as above.
-        unsafe { NtFlushBuffersFile(h, &mut iosb) };
-    }
-    // STATUS_NOT_SAME_DEVICE: a file may go by a copy.
-    if s as u32 == 0xC000_00D4 && flags & MOVEFILE_COPY_ALLOWED != 0 && !matches!(standard(h), Ok((_, _, true))) {
-        CloseHandle(h);
-        // SAFETY: the caller's names and routine.
-        return unsafe { crate::copy::move_by_copy(from, to, progress, data, flags & MOVEFILE_REPLACE_EXISTING != 0) };
-    }
-    CloseHandle(h);
-    if s < 0 { fail(s) } else { 1 }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
-    // SAFETY: no routine.
-    unsafe { MoveFileWithProgressW(from, to, None, 0, flags) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn MoveFileW(from: *const u16, to: *const u16) -> i32 {
-    MoveFileExW(from, to, MOVEFILE_COPY_ALLOWED)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn MoveFileWithProgressA(from: *const u8, to: *const u8, progress: crate::copy::ProgressRoutine, data: usize, flags: u32) -> i32 {
-    let (f, t) = (ansi_arg(from), ansi_arg(to));
-    // SAFETY: forwarded with our strings.
-    unsafe { MoveFileWithProgressW(f.as_ptr(), if to.is_null() { core::ptr::null() } else { t.as_ptr() }, progress, data, flags) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn MoveFileExA(from: *const u8, to: *const u8, flags: u32) -> i32 {
-    // SAFETY: no routine.
-    unsafe { MoveFileWithProgressA(from, to, None, 0, flags) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn MoveFileA(from: *const u8, to: *const u8) -> i32 {
-    MoveFileExA(from, to, MOVEFILE_COPY_ALLOWED)
 }

@@ -72,6 +72,8 @@ unsafe extern "system" {
     pub fn GlobalUnlock(handle: usize) -> i32;
     pub fn GlobalSize(handle: usize) -> usize;
     pub fn GlobalFree(handle: usize) -> usize;
+    pub fn GetThreadLocale() -> u32;
+    pub fn DeleteFileW(name: *const u16) -> i32;
     pub fn GetSystemTimeAsFileTime(out: *mut [u32; 2]);
 }
 

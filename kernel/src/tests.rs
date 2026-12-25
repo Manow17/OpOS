@@ -163,6 +163,7 @@ const TESTS: Tests = &[
     ("disks_read_write_flush", disks_read_write_flush),
     ("volumes_partition_format_mount", volumes_partition_format_mount),
     ("files_on_every_volume", files_on_every_volume),
+    ("file_locks_are_bounded", file_locks_are_bounded),
     ("parallel_file_stress_and_remount", parallel_file_stress_and_remount),
     ("file_throughput", file_throughput),
     ("user_file_syscalls", user_file_syscalls),
@@ -2136,6 +2137,29 @@ fn files_on_every_volume() -> TestResult {
         let data = vfs::read_all(v, "\\HELLO\\world.txt").map_err(|e| format!("{}: {e:?}", v.name()))?;
         check!(data == b"from the kernel", "{}: FAT file differs", v.name());
     }
+    Ok(())
+}
+
+/// A file has at most `MOST` locks, whoever takes them, and they go with
+/// their process.
+fn file_locks_are_bounded() -> TestResult {
+    let v = vfs::volumes().into_iter().next().ok_or("no volume")?;
+    let open = || vfs::open(&v, "\\locks.tmp", Disposition::OpenIf, Some(false), false).map(|(f, _)| f).map_err(|e| format!("open: {e:?}"));
+    let (a, b) = (open()?, open()?);
+    a.delete_on_close.store(true, Ordering::Release);
+    let (one, two) = ((1, 0), (2, 0));
+    let most = vfs::locks::MOST as u64;
+    for i in 0..most {
+        let (f, who) = if i % 2 == 0 { (&a, one) } else { (&b, two) };
+        check!(f.lock_range(who, i * 10, 10, true, None) == Ok(true), "lock {i}");
+    }
+    check!(b.lock_range(two, most * 10, 10, true, None) == Err(nt::INSUFFICIENT_RESOURCES), "a lock too many");
+    check!(a.has_locks_of(1) && !a.has_locks_of(2) && !b.has_locks_of(1));
+    check!(b.check_locks(two, 20, 1, false) == Err(nt::FILE_LOCK_CONFLICT), "no lock at 20");
+    a.drop_locks_of(1);
+    check!(!a.has_locks_of(1) && b.has_locks_of(2));
+    check!(b.check_locks(two, 20, 1, false) == Ok(()), "still a lock at 20");
+    check!(b.lock_range(two, most * 10, 10, true, None) == Ok(true), "no room again");
     Ok(())
 }
 

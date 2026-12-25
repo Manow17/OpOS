@@ -104,3 +104,14 @@ fn character_types_of_latin_text_match() {
 "));
 }
 
+#[test]
+fn case_of_every_character_matches() {
+    // SAFETY: WCHAR RtlUpcaseUnicodeChar(WCHAR), and the other likewise.
+    let (up, down): (unsafe extern "system" fn(u16) -> u16, unsafe extern "system" fn(u16) -> u16) =
+        unsafe { (crate::host::func("ntdll.dll", "RtlUpcaseUnicodeChar"), crate::host::func("ntdll.dll", "RtlDowncaseUnicodeChar")) };
+    for c in 0..=u16::MAX {
+        // SAFETY: plain calls.
+        let theirs = unsafe { (up(c), down(c)) };
+        assert_eq!((upper(c), lower(c)), theirs, "{c:#06x}");
+    }
+}

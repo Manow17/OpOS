@@ -1200,6 +1200,11 @@ pub mod user {
     /// The thread's id and its process's id of a thread id (argument): 1 if
     /// it has a message queue.
     pub const QUEUE_THREAD_HAS_QUEUE: u32 = 5;
+    /// WaitForInputIdle: whether a thread of process `argument` has waited
+    /// for its messages since it began.
+    pub const QUEUE_PROCESS_IDLE: u32 = 6;
+    /// Whether thread `argument` is one of the caller's process.
+    pub const QUEUE_OWN_THREAD: u32 = 7;
 
     pub const ATOM_USER: u32 = 0;
     pub const ATOM_GLOBAL: u32 = 1;
@@ -1701,8 +1706,29 @@ pub mod sys {
     /// the bad page may have been written).
     pub const OP_GEN_RANDOM: u32 = 90;
 
+    /// OpOS's own allocation type for NtAllocateVirtualMemory, only with
+    /// MEM_RESERVE and PAGE_READWRITE: a stack, whose pages are committed
+    /// when they are touched and whose lowest one is its guard (fibers).
+    pub const MEM_STACK: u32 = 0x0400_0000;
+
+    /// NtReadVirtualMemory(process, base, buffer, size, out copied* or 0).
+    pub const NT_READ_VIRTUAL_MEMORY: u32 = 91;
+    /// NtWriteVirtualMemory(process, base, buffer, size, out copied* or 0).
+    pub const NT_WRITE_VIRTUAL_MEMORY: u32 = 92;
+    /// NtOpenThread(out handle, access, object attributes*, CLIENT_ID*).
+    pub const NT_OPEN_THREAD: u32 = 93;
+
+    /// NtLockFile(file, event, APC routine, APC context, IO_STATUS_BLOCK*,
+    /// offset*, length*, key, fail immediately, exclusive).
+    pub const NT_LOCK_FILE: u32 = 94;
+    /// NtUnlockFile(file, IO_STATUS_BLOCK*, offset*, length*, key).
+    pub const NT_UNLOCK_FILE: u32 = 95;
+    /// NtCancelSynchronousIoFile(thread, request IO_STATUS_BLOCK* or 0,
+    /// IO_STATUS_BLOCK*).
+    pub const NT_CANCEL_SYNCHRONOUS_IO_FILE: u32 = 96;
+
     /// One past the highest system call number.
-    pub const COUNT: u32 = 91;
+    pub const COUNT: u32 = 97;
 
     /// Set in `eax` together with the service number when the arguments
     /// are passed as a block: `rdx` points at an array of 64-bit values and
@@ -1760,6 +1786,8 @@ pub mod teb {
     pub const STACK_BASE: usize = 0x008;
     pub const STACK_LIMIT: usize = 0x010;
     pub const FIBER_DATA: usize = 0x020;
+    /// FiberData of a thread that never was a fiber (NT_TIB.Version, 30.0).
+    pub const NO_FIBER: u64 = 0x1E00;
     pub const ARBITRARY_USER_POINTER: usize = 0x028;
     pub const SELF: usize = 0x030;
     pub const ENVIRONMENT_POINTER: usize = 0x038;
@@ -1786,6 +1814,9 @@ pub mod teb {
     /// for blocking socket calls).
     pub const WINSOCK_DATA: usize = 0x1738;
     pub const GUARANTEED_STACK_BYTES: usize = 0x1748;
+    /// ReservedForPerf: kernel32 keeps the thread's execution state there
+    /// (OpOS).
+    pub const EXECUTION_STATE: usize = 0x1750;
     pub const WAITING_ON_LOADER_LOCK: usize = 0x1760;
     pub const TLS_EXPANSION_SLOTS: usize = 0x1780;
     pub const TLS_EXPANSION_SLOT_COUNT: usize = 1024;

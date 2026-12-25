@@ -123,7 +123,7 @@ pub(super) fn read_unicode(us: u64) -> Result<String, NtStatus> {
 /// Kernel memory for a request: allocated fallibly, and refused when it
 /// would eat into the kernel's reserve (checked after allocating, so that
 /// callers racing each other cannot all pass the check first).
-fn buffer(len: usize) -> Result<Vec<u8>, NtStatus> {
+pub(super) fn buffer(len: usize) -> Result<Vec<u8>, NtStatus> {
     let mut v = Vec::new();
     v.try_reserve_exact(len).map_err(|_| INSUFFICIENT_RESOURCES)?;
     if !pmm::user_headroom(len.div_ceil(PAGE_SIZE as usize) + 1) {
@@ -230,6 +230,39 @@ impl Target {
     }
 }
 
+/// Opens what `t` names ([`fs::open_with`]): on `C:`, the system's own files
+/// come first ([`fs::system`]), as they do for the loader.
+fn open(t: &Target, disp: Disposition, want_dir: Option<bool>, create_dir: bool, how: Access, attributes: u32) -> opos_storage::Result<(Arc<fs::File>, Opened)> {
+    if t.vol.letter == Some('C') && !t.rel.is_empty() {
+        let path = t.full_path().map_err(|_| Error::InvalidName)?;
+        if fs::system::holds(&path) {
+            return fs::open_with(&fs::system::volume(), None, &path, disp, want_dir, create_dir, how, attributes);
+        }
+    }
+    fs::open_with(&t.vol, t.root.as_deref(), &t.rel, disp, want_dir, create_dir, how, attributes)
+}
+
+/// The volume that `rest` starts with, as `C:` or `Volume{GUID}`, and what is
+/// behind its name: nothing, or a path from a `\`.
+fn volume_of(rest: &str) -> Result<(Arc<fs::Volume>, &str), NtStatus> {
+    const VOLUME: &str = "Volume{";
+    let by_guid = rest.get(..VOLUME.len()).is_some_and(|s| s.eq_ignore_ascii_case(VOLUME));
+    let length = if by_guid { VOLUME.len() + 36 + 1 } else { 2 };
+    let (name, after) = rest.split_at_checked(length).ok_or(OBJECT_PATH_SYNTAX_BAD)?;
+    if !after.is_empty() && !after.starts_with('\\') {
+        return Err(OBJECT_PATH_SYNTAX_BAD);
+    }
+    let volume = if by_guid {
+        name[VOLUME.len()..].strip_suffix('}').and_then(fs::volume_by_guid)
+    } else {
+        match name.as_bytes() {
+            [letter, b':'] if letter.is_ascii_alphabetic() => fs::volume(*letter as char),
+            _ => return Err(OBJECT_PATH_SYNTAX_BAD),
+        }
+    };
+    Ok((volume.ok_or(OBJECT_PATH_NOT_FOUND)?, after))
+}
+
 /// Resolves an NT path, or one relative to handle `root`. An empty name
 /// relative to a handle names that handle's own file, as ReOpenFile uses
 /// it.
@@ -252,13 +285,8 @@ fn resolve(p: &Arc<Process>, root: u64, name: &str) -> Result<Target, NtStatus> 
         .iter()
         .find_map(|pre| name.get(..pre.len()).filter(|h| h.eq_ignore_ascii_case(pre)).map(|_| &name[pre.len()..]))
         .ok_or(OBJECT_PATH_SYNTAX_BAD)?;
-    let b = rest.as_bytes();
-    if b.len() < 2 || b[1] != b':' || !b[0].is_ascii_alphabetic() || (b.len() > 2 && b[2] != b'\\') {
-        return Err(OBJECT_PATH_SYNTAX_BAD);
-    }
-    let vol = fs::volume(b[0] as char).ok_or(OBJECT_PATH_NOT_FOUND)?;
-    // Exactly one `\` after the drive is the root; any other is checked.
-    let after = &rest[2..];
+    let (vol, after) = volume_of(rest)?;
+    // Exactly one `\` after the volume is the root; any other is checked.
     let (rel, trailing) = join_checked("", after.strip_prefix('\\').unwrap_or(after))?;
     Ok(Target { vol, root: None, rel, trailing })
 }
@@ -496,7 +524,7 @@ pub fn create(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResu
     let how = Access { rights, share, nt: true, max_allowed: access & MAXIMUM_ALLOWED != 0 };
     // (The path the open file keeps is checked against the user budget
     // inside, once its real length is known.)
-    let (file, opened) = fs::open_with(&t.vol, t.root.as_deref(), &t.rel, disp, want_dir, options & FILE_DIRECTORY_FILE != 0, how, attributes).map_err(|e| match e {
+    let (file, opened) = open(&t, disp, want_dir, options & FILE_DIRECTORY_FILE != 0, how, attributes).map_err(|e| match e {
         // A trailing `\` on something that is not a directory.
         Error::NotADirectory if trailing => OBJECT_NAME_INVALID,
         e => status_of(e),
@@ -554,6 +582,12 @@ fn offset(ptr: u64) -> Result<Option<u64>, NtStatus> {
     }
 }
 
+/// Whose the locks are that do not hold up a read or write: the caller's,
+/// with the key at `ptr` (0 for none).
+fn lock_holder(p: &Process, ptr: u64) -> Result<(u64, u32), NtStatus> {
+    Ok((p.pid, if ptr == 0 { 0 } else { read::<u32>(ptr)? }))
+}
+
 /// Reports the end of a disk read or write done in the call: a file
 /// opened for asynchronous I/O gets STATUS_PENDING back (its completion is
 /// already reported), as Windows reports disk I/O on such files.
@@ -604,10 +638,15 @@ pub fn read_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysR
     if !synchronous && explicit.is_none() {
         return Err(INVALID_PARAMETER);
     }
+    let holder = lock_holder(p, arg(f, 8)?)?;
     let event = io_event(p, event)?;
     let done = Completion::start(&file.fio, event, apc, apc_context, iosb)?;
     let _io = file.io.lock();
     let start = explicit.unwrap_or_else(|| file.position.load(Ordering::Acquire));
+    if let Err(e) = file.check_locks(holder, start, len, false) {
+        let _ = done.finish(None, e, 0, true);
+        return Err(e);
+    }
     let size = file.info().map_err(status_of)?.size;
     if start >= size && len > 0 {
         return complete_disk(&done, synchronous, END_OF_FILE, 0);
@@ -670,9 +709,15 @@ pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> Sys
     if !synchronous && explicit.is_none() {
         return Err(INVALID_PARAMETER);
     }
+    let holder = lock_holder(p, arg(f, 8)?)?;
     let event = io_event(p, event)?;
     let done = Completion::start(&file.fio, event, apc, apc_context, iosb)?;
     let _io = file.io.lock();
+    let check = |start| {
+        file.check_locks(holder, start, len, true).inspect_err(|&e| {
+            let _ = done.finish(None, e, 0, true);
+        })
+    };
     let mut chunk = buffer(CHUNK.min(len.max(1)))?;
     let fill = |c: &mut [u8], at: usize| {
         if crate::proc::current_killed() {
@@ -683,9 +728,17 @@ pub fn write_file(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> Sys
     // Append-only handles always write at the end, as does
     // FILE_WRITE_TO_END_OF_FILE; appends to one file never overlap.
     let start = if access & FILE_WRITE_DATA == 0 || explicit == Some(u64::MAX) {
-        file.append(len, &mut chunk, fill, status_of)?
+        // The position moves to the end even if a lock then refuses it.
+        let check = |start| {
+            if synchronous {
+                file.position.store(start, Ordering::Release);
+            }
+            check(start)
+        };
+        file.append(len, &mut chunk, check, fill, status_of)?
     } else {
         let start = explicit.unwrap_or_else(|| file.position.load(Ordering::Acquire));
+        check(start)?;
         let mut n = 0usize;
         while n < len {
             if crate::proc::current_killed() {
@@ -761,7 +814,7 @@ pub fn query_attributes(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>, 
     let want_dir = if t.trailing { Some(true) } else { None };
     // (A file named with a trailing `\` is STATUS_NOT_A_DIRECTORY here, as
     // on Windows, not the open's STATUS_OBJECT_NAME_INVALID.)
-    let (file, _) = fs::open_at(&t.vol, t.root.as_deref(), &t.rel, Disposition::Open, want_dir, false, how).map_err(status_of)?;
+    let (file, _) = open(&t, Disposition::Open, want_dir, false, how, 0).map_err(status_of)?;
     let i = file.info().map_err(status_of)?;
     drop(file);
     if full {
@@ -1070,10 +1123,14 @@ pub fn set_info(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysRe
 }
 
 /// A directory-query pattern ready for [`matches`]: upper case, with runs
-/// of `*` collapsed. Too long a pattern is refused.
+/// of `*` collapsed. Too long a pattern is refused, and one with a character
+/// that no name has (and that is no wildcard).
 pub fn prepare_pattern(s: &str) -> Result<Vec<char>, NtStatus> {
     let mut out: Vec<char> = Vec::new();
     for c in s.chars() {
+        if matches!(c, '\0'..='\x1F' | '/' | '\\' | ':' | '|') {
+            return Err(OBJECT_NAME_INVALID);
+        }
         if c == '*' && out.last() == Some(&'*') {
             continue;
         }
@@ -1087,16 +1144,18 @@ pub fn prepare_pattern(s: &str) -> Result<Vec<char>, NtStatus> {
 
 /// Whether `name` matches `pattern` (from [`prepare_pattern`]) as
 /// FsRtlIsNameInExpression decides: `*` and `?`, and the DOS wildcards
-/// `<` (any characters but the name's last `.`), `>` (any one character, or
-/// none at a `.` or the end) and `"` (a `.`, or nothing at the end).
+/// `<` (any characters, up to and with the name's last `.`), `>` (any one
+/// character, or none at a `.` or the end) and `"` (a `.`, or nothing at the
+/// end).
 /// Case-insensitive. The pattern runs as a set of positions, one name
 /// character at a time: O(pattern x name) steps and no recursion.
 pub fn matches(pattern: &[char], name: &str) -> bool {
     let up = opos_storage::opfs::upcase;
-    // The `.` and `..` entries count as names without an extension (so
-    // that "<", what "*." becomes, finds them, as on NTFS).
+    // The `.` and `..` entries are found together, as on NTFS: both count as
+    // one dot that is no extension (so that "<", what "*." becomes, finds
+    // them) and that `>` takes too.
     let dots = name == "." || name == "..";
-    let name: Vec<char> = name.chars().map(up).collect();
+    let name: Vec<char> = if dots { vec!['.'] } else { name.chars().map(up).collect() };
     let last_dot = if dots { None } else { name.iter().rposition(|&c| c == '.') };
     let n = pattern.len();
     let mut cur = vec![false; n + 1];
@@ -1127,9 +1186,9 @@ pub fn matches(pattern: &[char], name: &str) -> bool {
             }
             let to = match pattern[i] {
                 '*' => Some(i),
-                '<' => (last_dot != Some(k)).then_some(i),
+                '<' => Some(if last_dot == Some(k) { i + 1 } else { i }),
                 '?' => Some(i + 1),
-                '>' => (c != '.').then_some(i + 1),
+                '>' => (dots || c != '.').then_some(i + 1),
                 '"' => (c == '.').then_some(i + 1),
                 x => (x == c).then_some(i + 1),
             };
@@ -1301,7 +1360,7 @@ pub fn flush(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>) -> SysResul
     let file = file_object(p, h)?;
     probe_iosb(iosb)?;
     require(&file, FILE_WRITE_DATA | FILE_APPEND_DATA)?;
-    file.volume.flush().map_err(status_of)?;
+    file.flush().map_err(status_of)?;
     let _ = io_status(iosb, SUCCESS, 0);
     Ok(SUCCESS)
 }

@@ -272,6 +272,13 @@ impl Locale {
         if (-128..=255).contains(&c) { self.pctype[(c + 128) as usize] } else { 0 }
     }
 
+    /// LC_TIME: the names and pictures, and the code page narrow text is
+    /// in; None in the C locale.
+    pub fn time(&self) -> Option<(&'static opos_rtl::time::names::Times, u32)> {
+        let time = &self.cats[LC_TIME as usize];
+        time.info.map(|i| (opos_rtl::time::names::of(Some(i)), time.cp))
+    }
+
     pub fn is_c_ctype(&self) -> bool {
         self.ctype_cp == 0
     }

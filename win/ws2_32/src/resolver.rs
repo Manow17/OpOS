@@ -37,6 +37,7 @@
 
 extern crate alloc;
 
+use super::entries::{Named, What};
 use super::{done, open, quick, set_error, started, wsa, Failure};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -63,13 +64,13 @@ unsafe extern "system" {
 const WSAHOST_NOT_FOUND: i32 = 11001;
 const WSATRY_AGAIN: i32 = 11002;
 const WSANO_RECOVERY: i32 = 11003;
-const WSANO_DATA: i32 = 11004;
+pub(crate) const WSANO_DATA: i32 = 11004;
 const WSATYPE_NOT_FOUND: i32 = 10109;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
 const AF_UNSPEC: i32 = 0;
-const AF_INET: i32 = 2;
-const AF_INET6: i32 = 23;
+pub(crate) const AF_INET: i32 = 2;
+pub(crate) const AF_INET6: i32 = 23;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_SEQPACKET: i32 = 5;
 const IPPROTO_UDP: i32 = 17;
@@ -237,7 +238,7 @@ struct Found {
 
 /// # Safety
 /// `p` is a NUL-terminated string or null.
-unsafe fn cstr<'a>(p: *const u8) -> Option<&'a [u8]> {
+pub(crate) unsafe fn cstr<'a>(p: *const u8) -> Option<&'a [u8]> {
     if p.is_null() {
         return None;
     }
@@ -332,7 +333,7 @@ fn reverse(a: &Addr) -> Option<Vec<u8>> {
 
 /// The services table: name, port, TCP, UDP (the entries of Windows's
 /// `drivers\etc\services` that programs ask for; the numbers are IANA's).
-const SERVICES: &[(&str, u16, bool, bool)] = &[
+pub(crate) const SERVICES: &[(&str, u16, bool, bool)] = &[
     ("echo", 7, true, true),
     ("discard", 9, true, true),
     ("daytime", 13, true, true),
@@ -363,7 +364,7 @@ const SERVICES: &[(&str, u16, bool, bool)] = &[
 ];
 
 /// Aliases of the table's names (Windows's file lists them).
-const SERVICE_ALIASES: &[(&str, &str)] = &[("www", "http"), ("www-http", "http"), ("mail", "smtp"), ("sink", "discard"), ("null", "discard"), ("timserver", "time"), ("name", "nameserver"), ("dhcps", "bootps"), ("dhcpc", "bootpc"), ("krb5", "kerberos"), ("kerberos-sec", "kerberos"), ("usenet", "nntp"), ("imap4", "imap"), ("MCom", "https")];
+pub(crate) const SERVICE_ALIASES: &[(&str, &str)] = &[("www", "http"), ("www-http", "http"), ("mail", "smtp"), ("sink", "discard"), ("null", "discard"), ("timserver", "time"), ("name", "nameserver"), ("dhcps", "bootps"), ("dhcpc", "bootpc"), ("krb5", "kerberos"), ("kerberos-sec", "kerberos"), ("usenet", "nntp"), ("imap4", "imap"), ("MCom", "https")];
 
 fn service_port(name: &[u8], udp: bool) -> Option<u16> {
     let name = SERVICE_ALIASES.iter().find(|(a, _)| a.as_bytes().eq_ignore_ascii_case(name)).map_or(name, |(_, n)| n.as_bytes());
@@ -428,7 +429,7 @@ struct Results {
 }
 
 /// A numeric node: the address and its scope.
-fn numeric(node: &[u8], loose: bool) -> Option<(Addr, u32)> {
+pub(crate) fn numeric(node: &[u8], loose: bool) -> Option<(Addr, u32)> {
     let mut z = node.to_vec();
     z.push(0);
     let mut b4 = [0u8; 4];
@@ -670,7 +671,7 @@ unsafe fn hints_of(hints: *const i32) -> Hints {
     unsafe { Hints { flags: hints.read(), family: hints.add(1).read(), socktype: hints.add(2).read(), protocol: hints.add(3).read() } }
 }
 
-fn wide_to_utf8(p: *const u16) -> Option<Vec<u8>> {
+pub(crate) fn to_utf8(p: *const u16) -> Option<Vec<u8>> {
     if p.is_null() {
         return None;
     }
@@ -725,7 +726,7 @@ pub unsafe extern "system" fn getaddrinfo(node: *const u8, service: *const u8, h
 /// As for [`getaddrinfo`], the strings UTF-16.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetAddrInfoW(node: *const u16, service: *const u16, hints: *const i32, res: *mut *mut u8) -> i32 {
-    let (n, s) = (wide_to_utf8(node), wide_to_utf8(service));
+    let (n, s) = (to_utf8(node), to_utf8(service));
     // SAFETY: the caller's hints.
     let r = resolve(n.as_deref(), s.as_deref(), unsafe { hints_of(hints) }, true);
     finish(r, Layout::W, res)
@@ -761,7 +762,7 @@ pub unsafe extern "system" fn GetAddrInfoExW(
     let r = if namespace != NS_ALL && namespace != NS_DNS {
         Err(wsa::WSAEINVAL)
     } else {
-        let (n, s) = (wide_to_utf8(name), wide_to_utf8(service));
+        let (n, s) = (to_utf8(name), to_utf8(service));
         // SAFETY: the caller's hints.
         resolve(n.as_deref(), s.as_deref(), unsafe { hints_of(hints) }, true)
     };
@@ -784,6 +785,22 @@ pub unsafe extern "system" fn GetAddrInfoExW(
     }
     set_error(wsa::WSA_IO_PENDING);
     wsa::WSA_IO_PENDING
+}
+
+/// GetAddrInfoExW has ended before it returns, so there is nothing to
+/// cancel.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetAddrInfoExCancel(_handle: *mut usize) -> i32 {
+    const WSA_INVALID_HANDLE: i32 = 6;
+    WSA_INVALID_HANDLE
+}
+
+/// # Safety
+/// `overlapped` is null or GetAddrInfoExW's OVERLAPPED.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetAddrInfoExOverlappedResult(overlapped: *const usize) -> i32 {
+    // SAFETY: the caller's structure; Internal has the call's result.
+    if overlapped.is_null() { wsa::WSAEINVAL } else { unsafe { overlapped.read() as i32 } }
 }
 
 /// # Safety
@@ -813,7 +830,7 @@ pub unsafe extern "system" fn FreeAddrInfoExW(p: *mut u8) {
 ///
 /// # Safety
 /// `sa` is null or readable for `len` bytes.
-unsafe fn sockaddr(sa: *const u8, len: i32) -> Result<(Addr, u16, u32), i32> {
+pub(crate) unsafe fn sockaddr(sa: *const u8, len: i32) -> Result<(Addr, u16, u32), i32> {
     if sa.is_null() {
         return Err(wsa::WSAEFAULT);
     }
@@ -835,7 +852,7 @@ unsafe fn sockaddr(sa: *const u8, len: i32) -> Result<(Addr, u16, u32), i32> {
 
 /// The address as getnameinfo writes it (`%scope` after an IPv6 one that
 /// has a scope).
-fn numeric_text(a: &Addr, scope: u32) -> Vec<u8> {
+pub(crate) fn numeric_text(a: &Addr, scope: u32) -> Vec<u8> {
     let mut out = [0u8; 64];
     let (family, bytes): (i32, [u8; 16]) = match a {
         Addr::V4(v) => (AF_INET, [v[0], v[1], v[2], v[3], 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
@@ -853,7 +870,7 @@ fn numeric_text(a: &Addr, scope: u32) -> Vec<u8> {
 
 /// `v` in decimal (without the formatting machinery, which would bring
 /// the unwinding tables of the prebuilt `alloc` with it).
-fn decimal(mut v: u32) -> Vec<u8> {
+pub(crate) fn decimal(mut v: u32) -> Vec<u8> {
     let mut d = Vec::new();
     while v > 0 || d.is_empty() {
         d.push(b'0' + (v % 10) as u8);
@@ -976,47 +993,19 @@ fn keep_hostent(p: *mut u8) {
     }
 }
 
-/// A HOSTENT (x64: name, aliases, type and length, address list) in one
-/// block; the addresses are all of `family`.
-fn hostent(name: &[u8], aliases: &[Vec<u8>], family: i32, addrs: &[Addr]) -> *mut u8 {
-    let alen = if family == AF_INET { 4 } else { 16 };
-    let ptrs = (aliases.len() + 1) + (addrs.len() + 1);
-    let strings: usize = name.len() + 1 + aliases.iter().map(|a| a.len() + 1).sum::<usize>();
-    let total = 32 + ptrs * 8 + addrs.len() * alen + strings + 8;
-    let p = block(total);
-    if p.is_null() {
-        return p;
-    }
-    // SAFETY: a zeroed block of `total` bytes, every write inside it.
-    unsafe {
-        let alias_list = p.add(32) as *mut usize;
-        let addr_list = alias_list.add(aliases.len() + 1);
-        let mut at = p.add(32 + ptrs * 8);
-        for (k, a) in addrs.iter().enumerate() {
-            match a {
-                Addr::V4(v) => core::ptr::copy_nonoverlapping(v.as_ptr(), at, 4),
-                Addr::V6(v) => core::ptr::copy_nonoverlapping(v.as_ptr(), at, 16),
-            }
-            addr_list.add(k).write(at as usize);
-            at = at.add(alen);
+/// The thread's hostent for what was found.
+fn give(host: Result<Named, i32>) -> *mut u8 {
+    done(host.and_then(|h| {
+        let p = h.block();
+        if p.is_null() {
+            return Err(wsa::WSAENOBUFS);
         }
-        core::ptr::copy_nonoverlapping(name.as_ptr(), at, name.len());
-        (p as *mut usize).write(at as usize);
-        at = at.add(name.len() + 1);
-        for (k, a) in aliases.iter().enumerate() {
-            core::ptr::copy_nonoverlapping(a.as_ptr(), at, a.len());
-            alias_list.add(k).write(at as usize);
-            at = at.add(a.len() + 1);
-        }
-        (p.add(8) as *mut usize).write(alias_list as usize);
-        (p.add(16) as *mut i16).write(family as i16);
-        (p.add(18) as *mut i16).write(alen as i16);
-        (p.add(24) as *mut usize).write(addr_list as usize);
-    }
-    p
+        keep_hostent(p);
+        Ok(p)
+    }))
 }
 
-fn host_by_name(name: Option<&[u8]>) -> Result<*mut u8, i32> {
+pub(crate) fn host_by_name(name: Option<&[u8]>) -> Result<Named, i32> {
     started()?;
     let me = local();
     let name = name.unwrap_or(&[]);
@@ -1033,12 +1022,13 @@ fn host_by_name(name: Option<&[u8]>) -> Result<*mut u8, i32> {
         let title = if f.local { me.host.clone() } else { f.canon.unwrap_or_else(|| name.to_vec()) };
         (title, f.aliases, f.addrs)
     };
-    let p = hostent(&title, &aliases, AF_INET, &addrs);
-    if p.is_null() {
-        return Err(wsa::WSAENOBUFS);
-    }
-    keep_hostent(p);
-    Ok(p)
+    Ok(Named { name: title, aliases, what: What::Host(AF_INET, addrs) })
+}
+
+pub(crate) fn host_by_address(a: Addr) -> Result<Named, i32> {
+    let me = local();
+    let name = if me.is_own(&a) && !me.host.is_empty() { me.host.clone() } else { reverse(&a).ok_or(WSAHOST_NOT_FOUND)? };
+    Ok(Named { name, aliases: Vec::new(), what: What::Host(if a.is_v4() { AF_INET } else { AF_INET6 }, alloc::vec![a]) })
 }
 
 impl Failure for *mut u8 {
@@ -1050,37 +1040,35 @@ impl Failure for *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gethostbyname(name: *const u8) -> *mut u8 {
     // SAFETY: the caller's string.
-    done(host_by_name(unsafe { cstr(name) }))
+    give(host_by_name(unsafe { cstr(name) }))
 }
 
-/// Measured: a null address is WSAEINVAL; an AF_INET address is read as
-/// four bytes whatever the length says.
+/// An address as gethostbyaddr takes it. Measured: a null one is
+/// WSAEINVAL; an AF_INET address is read as four bytes whatever the length
+/// says.
 ///
 /// # Safety
 /// `addr` is null or readable for four bytes (sixteen for AF_INET6).
+pub(crate) unsafe fn address(addr: *const u8, len: i32, kind: i32) -> Result<Addr, i32> {
+    if addr.is_null() {
+        return Err(wsa::WSAEINVAL);
+    }
+    match kind {
+        // SAFETY: the caller's address.
+        AF_INET => Ok(Addr::V4(unsafe { (addr as *const [u8; 4]).read_unaligned() })),
+        // SAFETY: as above.
+        AF_INET6 if len >= 16 => Ok(Addr::V6(unsafe { (addr as *const [u8; 16]).read_unaligned() })),
+        AF_INET6 => Err(wsa::WSAEFAULT),
+        _ => Err(wsa::WSAEAFNOSUPPORT),
+    }
+}
+
+/// # Safety
+/// As for [`address`].
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn gethostbyaddr(addr: *const u8, len: i32, kind: i32) -> *mut u8 {
-    done((|| {
-        started()?;
-        if addr.is_null() {
-            return Err(wsa::WSAEINVAL);
-        }
-        let a = match kind {
-            // SAFETY: the caller's address.
-            AF_INET => Addr::V4(unsafe { (addr as *const [u8; 4]).read_unaligned() }),
-            AF_INET6 if len >= 16 => Addr::V6(unsafe { (addr as *const [u8; 16]).read_unaligned() }),
-            AF_INET6 => return Err(wsa::WSAEFAULT),
-            _ => return Err(wsa::WSAEAFNOSUPPORT),
-        };
-        let me = local();
-        let name = if me.is_own(&a) && !me.host.is_empty() { me.host.clone() } else { reverse(&a).ok_or(WSAHOST_NOT_FOUND)? };
-        let p = hostent(&name, &[], if a.is_v4() { AF_INET } else { AF_INET6 }, &[a]);
-        if p.is_null() {
-            return Err(wsa::WSAENOBUFS);
-        }
-        keep_hostent(p);
-        Ok(p)
-    })())
+    // SAFETY: the caller's address.
+    give(started().and_then(|()| unsafe { address(addr, len, kind) }).and_then(host_by_address))
 }
 
 /// Measured: a null buffer, or one too short for the name and its NUL, is
@@ -1103,4 +1091,21 @@ pub unsafe extern "system" fn gethostname(name: *mut u8, len: i32) -> i32 {
         }
         Ok(0)
     })())
+}
+
+/// gethostname in UTF-16.
+///
+/// # Safety
+/// `name` is null or writable for `len` characters.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetHostNameW(name: *mut u16, len: i32) -> i32 {
+    done(started().and_then(|()| {
+        let host: Vec<u16> = String::from_utf8_lossy(&local().host).encode_utf16().chain([0]).collect();
+        if name.is_null() || len < 0 || (len as usize) < host.len() {
+            return Err(wsa::WSAEFAULT);
+        }
+        // SAFETY: the caller's buffer, long enough (checked above).
+        unsafe { core::ptr::copy_nonoverlapping(host.as_ptr(), name, host.len()) };
+        Ok(0)
+    }))
 }

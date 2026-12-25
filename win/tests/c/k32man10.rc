@@ -1,0 +1,10 @@
+/* The program's manifest. */
+1 24
+BEGIN
+    "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'>"
+    "<compatibility xmlns='urn:schemas-microsoft-com:compatibility.v1'><application>"
+    "<supportedOS Id='{1f676c76-80e1-4239-95bb-83d0f6d0da78}'/>"
+    "<supportedOS Id='{8E0F7A12-BFB3-4FE8-B9A5-48FD50A15A9A}'/>"
+    "</application></compatibility>"
+    "</assembly>"
+END

@@ -277,13 +277,31 @@ pub extern "system" fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16,
         return 0;
     }
     let v = expand(wide_z(src));
-    let need = v.len() + 1;
-    if (size as usize) >= need && !dst.is_null() {
-        // SAFETY: the caller's buffer of `size` units.
-        unsafe {
-            core::ptr::copy_nonoverlapping(v.as_ptr(), dst, v.len());
-            dst.add(v.len()).write(0);
-        }
+    // SAFETY: the caller's buffer of `size` units.
+    unsafe { crate::out::length(&v, dst, size) };
+    v.len() as u32 + 1
+}
+
+/// Measured (k32name.c): unlike the W function this one wants room for one
+/// byte more than the string and its NUL.
+///
+/// # Safety
+/// `src` is null or NUL-terminated; `dst` is null or has `size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn ExpandEnvironmentStringsA(src: *const u8, dst: *mut u8, size: u32) -> u32 {
+    if src.is_null() {
+        SetLastError(87);
+        return 0;
     }
-    need as u32
+    let v = crate::nls::to_ansi(&expand(wide_z(crate::file::ansi_arg(src).as_ptr())));
+    if size as usize <= v.len() + 1 || dst.is_null() {
+        if size > 0 && !dst.is_null() {
+            // SAFETY: the caller's buffer.
+            unsafe { dst.write(0) };
+        }
+        return v.len() as u32 + 2;
+    }
+    // SAFETY: the caller's buffer, which is long enough.
+    unsafe { crate::out::length(&v, dst, size) };
+    v.len() as u32 + 1
 }

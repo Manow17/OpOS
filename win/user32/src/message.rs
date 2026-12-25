@@ -40,6 +40,8 @@ struct Fast {
     proc_: usize,
     unicode: bool,
     epoch: u64,
+    /// The thread's own DPI awareness context (dpi.rs); 0: the process's.
+    dpi: usize,
 }
 
 /// Every cached procedure is to be looked up again.
@@ -68,6 +70,16 @@ fn fast() -> Option<&'static mut Fast> {
     }
     // SAFETY: just made, this thread's.
     Some(unsafe { &mut *b })
+}
+
+/// The calling thread's own DPI awareness context (0: it has none).
+pub fn thread_dpi() -> Option<usize> {
+    fast().map(|f| f.dpi)
+}
+
+/// Sets it; the one before.
+pub fn set_thread_dpi(c: usize) -> usize {
+    fast().map_or(0, |f| core::mem::replace(&mut f.dpi, c))
 }
 
 /// DLL_PROCESS_ATTACH: the TLS slot.
@@ -116,6 +128,13 @@ pub struct Msg {
 pub type SendAsyncProc = unsafe extern "system" fn(usize, u32, usize, isize);
 pub type TimerProc = unsafe extern "system" fn(usize, u32, usize, u32) -> isize;
 
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_GETLBTEXTLEN: u32 = 0x0149;
+const LB_GETTEXT: u32 = 0x0189;
+const LB_GETTEXTLEN: u32 = 0x018A;
+/// LBS_ or CBS_OWNERDRAWFIXED and _OWNERDRAWVARIABLE.
+const OWNER_DRAWN: u32 = 0x30;
+
 /// Bytes of the buffer for a marshaled message's data kept on the stack.
 const SMALL: usize = 512;
 
@@ -160,7 +179,7 @@ unsafe fn incoming(c: &abi::MsgCall) {
     let call = |lp: isize| -> isize {
         // SAFETY: the kernel gave the procedure; lParam is valid in this
         // process (the sender's, or our copy).
-        unsafe { procs::call(c.proc as usize, unicode_proc, hwnd, msg, wp, lp, !ansi) }
+        crate::hooks::around(hwnd, msg, wp, lp, true, || unsafe { procs::call(c.proc as usize, unicode_proc, hwnd, msg, wp, lp, !ansi) })
     };
     display::before(hwnd, msg, wp);
     let mut reply: Vec<u8> = Vec::new();
@@ -170,6 +189,31 @@ unsafe fn incoming(c: &abi::MsgCall) {
         let cs = if ansi { 1 } else { 2 };
         match msg {
             WM_SETTEXT | WM_SETTINGCHANGE => call(if len == 0 { 0 } else { buf as isize }),
+            LB_GETTEXT | CB_GETLBTEXT => {
+                // The list says how long the item is (its length, or 8 for
+                // the number of an item without a string).
+                let ask = if msg == LB_GETTEXT { LB_GETTEXTLEN } else { CB_GETLBTEXTLEN };
+                // SAFETY: a message without pointers for the same window.
+                let n = unsafe { procs::call(c.proc as usize, unicode_proc, hwnd, ask, wp, 0, !ansi) };
+                match usize::try_from(n).ok().and_then(|n| procs::text_room(n, 2)) {
+                    Some(room) => {
+                        let mut tmp = vec![0u8; room.max(16)];
+                        let r = call(tmp.as_mut_ptr() as isize);
+                        let strings = if msg == LB_GETTEXT { 0x40 } else { 0x200 };
+                        let style = crate::controls::style(hwnd);
+                        let number = style & OWNER_DRAWN != 0 && style & strings == 0;
+                        let given = match r {
+                            ..0 => 0,
+                            _ if number => 8,
+                            _ => (r as usize + 1).saturating_mul(cs),
+                        };
+                        tmp.truncate(given);
+                        reply = tmp;
+                        r
+                    }
+                    None => n.min(-1),
+                }
+            }
             WM_GETTEXT => match procs::text_room(wp, cs) {
                 // The sender's wParam, whatever it is: a buffer larger than
                 // a message can carry back is answered with 0, as Windows
@@ -236,7 +280,7 @@ pub unsafe fn send(hwnd: usize, msg: u32, wp: usize, lp: isize, flags: u32, time
             if f.hwnd == hwnd && f.epoch == epoch {
                 let (p, u) = (f.proc_, f.unicode);
                 // SAFETY: the window's procedure, with the caller's message.
-                return Ok(unsafe { procs::call(p, u, hwnd, msg, wp, lp, !ansi) });
+                return Ok(crate::hooks::around(hwnd, msg, wp, lp, false, || unsafe { procs::call(p, u, hwnd, msg, wp, lp, !ansi) }));
             }
         }
     }
@@ -257,12 +301,12 @@ pub unsafe fn send(hwnd: usize, msg: u32, wp: usize, lp: isize, flags: u32, time
                 let unicode = c.out_flags & abi::UNICODE != 0;
                 if plain {
                     if let Some(f) = fast() {
-                        *f = Fast { hwnd, proc_: c.proc as usize, unicode, epoch };
+                        *f = Fast { hwnd, proc_: c.proc as usize, unicode, epoch, ..*f };
                     }
                 }
                 display::before(hwnd, msg, wp);
                 // SAFETY: the window's procedure, with the caller's message.
-                let r = unsafe { procs::call(c.proc as usize, unicode, hwnd, msg, wp, lp, !ansi) };
+                let r = crate::hooks::around(hwnd, msg, wp, lp, false, || unsafe { procs::call(c.proc as usize, unicode, hwnd, msg, wp, lp, !ansi) });
                 if flags & abi::SEND_CALLBACK != 0 && cb != 0 {
                     // SAFETY: the caller's callback.
                     unsafe { core::mem::transmute::<usize, SendAsyncProc>(cb)(hwnd, msg, cb_data, r) };
@@ -427,7 +471,9 @@ unsafe fn look(hwnd: usize, min: u32, max: u32, flags: u32) -> Result<Option<Msg
             abi::MSG_NONE => return Ok(None),
             abi::MSG_POSTED => {
                 let m = c.msg;
-                return Ok(Some(Msg { hwnd: m.hwnd as usize, message: m.message, wparam: m.wparam as usize, lparam: m.lparam as isize, time: m.time, pt: [m.pt_x, m.pt_y], private: 0 }));
+                let mut m = Msg { hwnd: m.hwnd as usize, message: m.message, wparam: m.wparam as usize, lparam: m.lparam as isize, time: m.time, pt: [m.pt_x, m.pt_y], private: 0 };
+                crate::hooks::got(&mut m, flags & abi::PEEK_REMOVE != 0);
+                return Ok(Some(m));
             }
             abi::MSG_SENT => {
                 // SAFETY: a message for this thread.
@@ -442,8 +488,12 @@ unsafe fn look(hwnd: usize, min: u32, max: u32, flags: u32) -> Result<Option<Msg
             }
             abi::MSG_INPUT => {
                 // SAFETY: window procedures are called.
-                if let crate::input::Took::Msg(m) = unsafe { crate::input::take(&c) } {
-                    return Ok(Some(m));
+                if let crate::input::Took::Msg(mut m) = unsafe { crate::input::take(&c) } {
+                    let removed = c.out_flags & abi::INPUT_REMOVED != 0;
+                    if !crate::hooks::input(&m, c.out_flags & abi::INPUT_MOUSE != 0, removed) {
+                        crate::hooks::got(&mut m, removed);
+                        return Ok(Some(m));
+                    }
                 }
                 buf.set(&mut c);
             }

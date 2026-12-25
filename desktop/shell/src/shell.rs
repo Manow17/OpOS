@@ -57,6 +57,8 @@
 //! whose own DefWindowProc snaps, maximizes, restores or minimizes it
 //! (user32, `opos_winabi::snap::key`): the shell only forwards them.
 //!
+//! Alt+Tab switches between the open windows (`shell/switcher.rs`).
+//!
 //! The windows of other programs come and go through the shell hook
 //! (RegisterShellHookWindow: created, destroyed, activated, redrawn).
 //!
@@ -83,6 +85,8 @@ use opos_sounds::Sound as Chime;
 use opos_winabi::snap;
 use opos_winabi::theme as t;
 use opos_winabi::user as ua;
+
+mod switcher;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -287,6 +291,7 @@ struct Shell {
     volume_panel: Panel,
     volume_tracking: bool,
     level: usize,
+    switcher: switcher::Switcher,
 }
 
 /// The desktop's settings as the shell last read them.
@@ -371,6 +376,7 @@ static MAIN: AtomicUsize = AtomicUsize::new(0);
 static LAUNCHER: AtomicUsize = AtomicUsize::new(0);
 static PANEL: AtomicUsize = AtomicUsize::new(0);
 static VOLUME: AtomicUsize = AtomicUsize::new(0);
+static SWITCHER: AtomicUsize = AtomicUsize::new(0);
 
 /// Runs `f` with the state, unless a handler further up the stack has it
 /// (None).
@@ -1329,6 +1335,8 @@ impl Shell {
                 Some(self.draw_volume())
             } else if h == self.level {
                 self.draw_level()
+            } else if h == self.switcher.hwnd {
+                Some(self.draw_switcher())
             } else {
                 self.draw_toast(h)
             };
@@ -1354,7 +1362,7 @@ impl Shell {
             invalidate(self.main);
         }
         if look.ds != self.look.ds {
-            for h in [self.dock, self.launcher, self.panel, self.volume, self.level].into_iter().chain(self.toasts.iter().map(|t| t.hwnd)) {
+            for h in [self.dock, self.launcher, self.panel, self.volume, self.level, self.switcher.hwnd].into_iter().chain(self.toasts.iter().map(|t| t.hwnd)) {
                 invalidate(h);
             }
         }
@@ -1411,6 +1419,7 @@ impl Shell {
             HK_PANEL => self.toggle_panel(),
             HK_VOLUME => self.toggle_volume(),
             HK_MUTE | HK_DOWN | HK_UP => self.volume_key(id),
+            switcher::HK_NEXT | switcher::HK_BACK => self.switch_key(id == switcher::HK_BACK),
             // SAFETY: a plain call.
             HK_EXIT => unsafe { PostQuitMessage(0) },
             _ => {}
@@ -1451,6 +1460,11 @@ impl Shell {
             WM_MOUSEWHEEL if h == self.dock => {
                 if self.hover == Some(Item::Speaker) {
                     self.wheel_speaker(notches(wp));
+                }
+            }
+            _ if h == self.switcher.hwnd => {
+                if !self.switcher_message(m, wp, lp) {
+                    return None;
                 }
             }
             _ if h == self.volume && m != WM_APP_HIDE => {
@@ -1520,8 +1534,9 @@ impl Shell {
 
 unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isize {
     let main = MAIN.load(Relaxed);
-    // The windows that take the foreground: the launcher and the panels.
-    let takes = [&LAUNCHER, &PANEL, &VOLUME].iter().any(|w| w.load(Relaxed) == h);
+    // The windows that take the foreground: the launcher, the panels and
+    // Alt+Tab's list.
+    let takes = [&LAUNCHER, &PANEL, &VOLUME, &SWITCHER].iter().any(|w| w.load(Relaxed) == h);
     match m {
         WM_ERASEBKGND => return 1,
         WM_MOUSEACTIVATE if !takes => return MA_NOACTIVATE,
@@ -1583,7 +1598,8 @@ pub fn run() -> u32 {
     let panel = create(PANEL_CLASS, "Notifications", WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
     let volume = create(PANEL_CLASS, "Volume", WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
     let level = create(PANEL_CLASS, "Level", WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
-    if [main, dock, launcher, panel, volume, level].contains(&0) {
+    let switcher = create(PANEL_CLASS, "Windows", WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+    if [main, dock, launcher, panel, volume, level, switcher].contains(&0) {
         say!("opshell: cannot create its windows");
         return 1;
     }
@@ -1593,10 +1609,12 @@ pub fn run() -> u32 {
     compose(panel, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_SLIDE);
     compose(volume, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_POP);
     compose(level, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_POP);
+    compose(switcher, ua::CA_ALPHA | ua::CA_GLASS | ua::CA_SHADOW, t::PANEL_RADIUS, ua::TRANSITION_NONE);
     MAIN.store(main, Relaxed);
     VOLUME.store(volume, Relaxed);
     LAUNCHER.store(launcher, Relaxed);
     PANEL.store(panel, Relaxed);
+    SWITCHER.store(switcher, Relaxed);
     if let Some(set) = restore_mode() {
         say!("opshell: the screen's stored mode {}", if set { "is set" } else { "was refused" });
     }
@@ -1651,6 +1669,7 @@ pub fn run() -> u32 {
         volume_panel: Panel::default(),
         volume_tracking: false,
         level,
+        switcher: switcher::Switcher::new(switcher),
     };
     let n = s.programs.len();
     // SAFETY: one thread; nothing has the state yet.
@@ -1675,6 +1694,7 @@ pub fn run() -> u32 {
         {
             say!("opshell: cannot register its hot keys");
         }
+        switcher::hot_keys(main);
         for (id, vk) in [(HK_MUTE, VK_VOLUME_MUTE), (HK_DOWN, VK_VOLUME_DOWN), (HK_UP, VK_VOLUME_UP)] {
             if RegisterHotKey(main, id, 0, vk) == 0 {
                 say!("opshell: cannot register the volume key {vk:#x}");
@@ -1699,7 +1719,7 @@ pub fn run() -> u32 {
         let (w, h) = screen_size();
         set_work_area([0, 0, w, h]);
         let toasts: Vec<usize> = with(|s| s.toasts.iter().map(|t| t.hwnd).collect()).unwrap_or_default();
-        for h in toasts.into_iter().chain([level, volume, panel, launcher, dock, main]) {
+        for h in toasts.into_iter().chain([switcher, level, volume, panel, launcher, dock, main]) {
             DestroyWindow(h);
         }
     }

@@ -4,6 +4,8 @@
 //! defined in assembly so that they stay private to the DLL. ntdll and the
 //! C runtimes export their own instead and do not use this crate.
 //!
+//! [`no_unwinding`] defines the personality routine that nobody calls.
+//!
 //! [`ProcessHeap`] is the process heap as a DLL's `#[global_allocator]`.
 
 #![no_std]
@@ -100,3 +102,17 @@ global_asm!(
     "10:",
     "ret",
 );
+
+/// Defines `__CxxFrameHandler3`, the personality routine that the prebuilt
+/// `alloc` and `compiler_builtins` name in their unwind data (they were
+/// built for unwinding). A DLL that links them needs it once; it is built
+/// with panic=abort, so nothing ever unwinds and it is never called.
+///
+/// In assembly because LLVM must not see it: it merges functions with the
+/// same body, and crashes when one of them is the personality.
+#[macro_export]
+macro_rules! no_unwinding {
+    () => {
+        core::arch::global_asm!(".globl __CxxFrameHandler3", "__CxxFrameHandler3:", "ud2");
+    };
+}

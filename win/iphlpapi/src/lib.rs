@@ -7,12 +7,16 @@
 //! * `iftable.rs`: GetIfTable2(Ex), GetIfEntry2(Ex), FreeMibTable, and the
 //!   interface names (if_nametoindex, if_indextoname, the
 //!   ConvertInterface* calls: LUID, index, name, GUID, alias);
-//! * `routes.rs`: GetIpForwardTable2, GetBestRoute2;
-//! * `sockets.rs`: GetExtendedTcpTable, GetExtendedUdpTable;
+//! * `older.rs`: GetIfEntry, GetInterfaceInfo, the leases, the table of
+//!   addresses, compartments;
+//! * `routes.rs`: GetIpForwardTable2, GetBestRoute2, GetBestInterface;
+//! * `sockets.rs`: GetExtendedTcpTable, GetExtendedUdpTable,
+//!   GetTcpStatisticsEx;
 //! * `icmp.rs`: IcmpCreateFile, Icmp6CreateFile, IcmpSendEcho(2)(Ex),
 //!   Icmp6SendEcho2, IcmpParseReplies, Icmp6ParseReplies,
 //!   IcmpCloseHandle;
-//! * `notify.rs`: NotifyIpInterfaceChange, CancelMibChangeNotify2.
+//! * `notify.rs`: NotifyIpInterfaceChange, CancelMibChangeNotify2;
+//! * `addrwatch.rs`: NotifyAddrChange, CancelIPChangeNotify.
 //!
 //! Everything comes from the kernel through the AFD control codes of
 //! piece 11 (`opos_winabi::afd::NET_*`) on a socket of iphlpapi's own
@@ -30,10 +34,12 @@
 extern crate alloc;
 
 mod adapters;
+mod addrwatch;
 mod icmp;
 mod iftable;
 mod notify;
 mod nt;
+mod older;
 mod routes;
 mod sockets;
 
@@ -46,20 +52,14 @@ use opos_winabi::afd::{NetAddress, NetInterface};
 #[global_allocator]
 static ALLOC: nt::ProcessHeap = nt::ProcessHeap;
 
+opos_dllmem::no_unwinding!();
+
 /// The DLL entry point.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
     1
 }
 
-/// The personality routine that the prebuilt `compiler_builtins` names in
-/// the unwind data of its 128-bit division (it was built for unwinding).
-/// iphlpapi is built with panic=abort, so nothing ever unwinds and this is
-/// never called.
-#[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3() -> i32 {
-    1 // ExceptionContinueSearch
-}
 
 // ------------------------------------------------------------- errors ----
 

@@ -38,6 +38,33 @@ pub const IN_RAW_DATA: u32 = 23;
 /// With `a` 0 nothing is taken; out: the first one's size (0: none).
 pub const IN_RAW_BUFFER: u32 = 24;
 
+/// A program's own cursor: keeps the [`CursorImage`] at `a`; out: the
+/// shape SetCursor takes for it ([`OWN_CURSOR`] and up).
+pub const IN_ADD_CURSOR: u32 = 25;
+/// Forgets the caller's shape `a`.
+pub const IN_REMOVE_CURSOR: u32 = 26;
+/// Any program's cursor of shape `a`: its size and hot spot to the
+/// [`CursorImage`] at `b`, and its pixels to that one's `pixels` if there
+/// is room for `c` of them; out: how many there are.
+pub const IN_READ_CURSOR: u32 = 27;
+
+/// The first shape that is a program's own cursor.
+pub const OWN_CURSOR: u32 = 0x1_0000;
+/// The widest and highest such a cursor may be.
+pub const CURSOR_SIDE: u32 = 256;
+
+/// A cursor's picture.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    /// Where the pixels are: premultiplied BGRA, rows from the top.
+    pub pixels: u64,
+}
+
 /// [`IN_CURSOR_INFO`]: the cursor is not hidden.
 pub const CURSOR_SHOWING: u64 = 1;
 

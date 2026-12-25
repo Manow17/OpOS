@@ -116,6 +116,9 @@ pub fn activate(new: usize, how: How) -> usize {
     if new == old && !given && (how == How::Plain || foreground() == new) {
         return old;
     }
+    if new != 0 && new != old && crate::hooks::activates(new, how == How::Click, old) {
+        return old;
+    }
     let me = u64::from(current_tid());
     let was_fg = !given && foreground_thread() == me;
     if old != 0 && old != new && window::exists(old) {
@@ -217,6 +220,9 @@ pub fn set_focus(new: usize) -> usize {
         }
     }
     let old = focus();
+    if crate::hooks::any() && crate::hooks::cbt(crate::hooks::HCBT_SETFOCUS, new, old as isize) {
+        return 0;
+    }
     if old != 0 && window::exists(old) {
         send(old, WM_KILLFOCUS, new, 0, false);
     }

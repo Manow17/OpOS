@@ -1,16 +1,9 @@
 //! What the C++ standard library DLL (msvcp140.dll, which programs ship)
-//! imports of the C runtime and this one did not have yet, so that it
-//! loads: the small functions are real, the ones that need support the C
-//! runtime has not got (wide-character stream input, wide file names,
-//! locale time names) fail the way the UCRT fails an unsupported request
-//! (an error result and `errno` ENOSYS).
+//! imports of the C runtime and has no better place: a string length,
+//! wide characters on narrow streams, the streams' buffer pointers.
 
-use crate::state::{EINVAL, ERANGE, set_errno};
 use crate::stdio::{self, File};
-use core::ffi::c_char;
 
-/// ENOSYS.
-const ENOSYS: i32 = 40;
 /// WEOF.
 const WEOF: u32 = 0xFFFF;
 
@@ -28,38 +21,6 @@ pub unsafe extern "C" fn __strncnt(s: *const u8, n: usize) -> usize {
     i
 }
 
-/// `wcscpy_s`.
-///
-/// # Safety
-/// `dst` has `n` characters of room; `src` is NUL-terminated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wcscpy_s(dst: *mut u16, n: usize, src: *const u16) -> i32 {
-    if dst.is_null() || n == 0 {
-        set_errno(EINVAL);
-        return EINVAL;
-    }
-    if src.is_null() {
-        // SAFETY: `n` is at least 1.
-        unsafe { *dst = 0 };
-        set_errno(EINVAL);
-        return EINVAL;
-    }
-    // SAFETY: the caller's contract; the copy stays inside `n`.
-    unsafe {
-        let mut len = 0;
-        while *src.add(len) != 0 {
-            len += 1;
-        }
-        if len >= n {
-            *dst = 0;
-            set_errno(ERANGE);
-            return ERANGE;
-        }
-        core::ptr::copy_nonoverlapping(src, dst, len + 1);
-    }
-    0
-}
-
 /// `_lock_locales` and `_unlock_locales`: the locale is never changed
 /// while threads run here, so there is nothing to hold.
 #[unsafe(no_mangle)]
@@ -68,26 +29,6 @@ pub extern "C" fn _lock_locales() {}
 /// See [`_lock_locales`].
 #[unsafe(no_mangle)]
 pub extern "C" fn _unlock_locales() {}
-
-/// `_fsopen`: `fopen` (no sharing modes here).
-///
-/// # Safety
-/// As for `fopen`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _fsopen(name: *const c_char, mode: *const c_char, _share: i32) -> *mut File {
-    // SAFETY: the caller's contract.
-    unsafe { stdio::fopen(name, mode) }
-}
-
-/// `_wfsopen`: `_wfopen`.
-///
-/// # Safety
-/// As for `_wfopen`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _wfsopen(name: *const u16, mode: *const u16, _share: i32) -> *mut File {
-    // SAFETY: the caller's contract.
-    unsafe { stdio::_wfopen(name, mode) }
-}
 
 /// `fgetwc` on a narrow stream in the C locale: each byte is the
 /// character of the same value.
@@ -142,70 +83,6 @@ pub unsafe extern "C" fn _get_stream_buffer_pointers(_file: *mut File, base: *mu
     }
     0
 }
-
-macro_rules! unsupported {
-    ($(#[$doc:meta])* $name:ident -> $ret:ty = $value:expr) => {
-        $(#[$doc])*
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name() -> $ret {
-            set_errno(ENOSYS);
-            $value
-        }
-    };
-}
-
-unsupported!(
-    /// `_wchdir`: wide file names are not supported.
-    _wchdir -> i32 = -1
-);
-unsupported!(
-    /// `_wrmdir`: see [`_wchdir`].
-    _wrmdir -> i32 = -1
-);
-unsupported!(
-    /// `_wrename`: see [`_wchdir`].
-    _wrename -> i32 = -1
-);
-unsupported!(
-    /// `_wremove`: see [`_wchdir`].
-    _wremove -> i32 = -1
-);
-unsupported!(
-    /// `_wgetcwd`: see [`_wchdir`].
-    _wgetcwd -> usize = 0
-);
-unsupported!(
-    /// `_Strftime`: locale time formats are not supported.
-    _Strftime -> usize = 0
-);
-unsupported!(
-    /// `_Wcsftime`: see [`_Strftime`].
-    _Wcsftime -> usize = 0
-);
-unsupported!(
-    /// `_Getdays`: see [`_Strftime`].
-    _Getdays -> usize = 0
-);
-unsupported!(
-    /// `_Getmonths`: see [`_Strftime`].
-    _Getmonths -> usize = 0
-);
-unsupported!(
-    /// `_Gettnames`: see [`_Strftime`].
-    _Gettnames -> usize = 0
-);
-unsupported!(
-    /// `_W_Getdays`: see [`_Strftime`].
-    _W_Getdays -> usize = 0
-);
-unsupported!(
-    /// `_W_Getmonths`: see [`_Strftime`].
-    _W_Getmonths -> usize = 0
-);
-unsupported!(
-    /// `_W_Gettnames`: see [`_Strftime`].
-    _W_Gettnames -> usize = 0
-);
 
 // The math functions it imports (`_dclass`, `powf`, `lgamma`, ...) are in
 // math.rs.

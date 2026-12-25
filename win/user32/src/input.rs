@@ -1,8 +1,7 @@
 //! The mouse: what happens when a thread takes a mouse message, hit
-//! testing (WM_NCHITTEST), the cursor (WM_SETCURSOR, SetCursor,
-//! LoadCursor, ShowCursor, ClipCursor), activation by a click
-//! (WM_MOUSEACTIVATE), capture, TrackMouseEvent, WindowFromPoint, and
-//! SendInput and mouse_event.
+//! testing (WM_NCHITTEST), WM_SETCURSOR (cursor.rs has the rest of the
+//! cursor), activation by a click (WM_MOUSEACTIVATE), capture,
+//! TrackMouseEvent, WindowFromPoint, and SendInput and mouse_event.
 //!
 //! The kernel's raw input thread posts a mouse message to the thread of
 //! the window under the cursor (or of the capture window) in its client
@@ -28,8 +27,6 @@ use crate::message::Msg;
 use crate::sys::*;
 use crate::window;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use opos_winabi::gui;
-use opos_winabi::rawinput::{CURSOR_SHOWING, IN_CURSOR_INFO, IN_GET_CLIP, IN_SET_CLIP, IN_SHOW_CURSOR};
 use opos_winabi::user as abi;
 
 pub const WM_SETCURSOR: u32 = 0x0020;
@@ -96,7 +93,7 @@ const GCLP_HCURSOR: i32 = -12;
 pub const DOUBLE_CLICK_MS: u32 = 500;
 const DOUBLE_CLICK_SIZE: i32 = 4;
 /// The hover time TrackMouseEvent's HOVER_DEFAULT stands for.
-const HOVER_MS: u32 = 400;
+pub const HOVER_MS: u32 = 400;
 
 /// Sends a message user32 makes itself (no pointers to text).
 fn send(hwnd: usize, msg: u32, wp: usize, lp: isize) -> isize {
@@ -275,194 +272,6 @@ pub fn hit_test(hwnd: usize, x: i32, y: i32) -> isize {
     if b > 0 { HTBORDER } else { HTNOWHERE }
 }
 
-// ----------------------------------------------------------- cursors ----
-
-/// Cursor handles of the system cursors: this base and the IDC_* number.
-const CURSOR_BASE: usize = 0x0C00_0000;
-const SYSTEM_CURSORS: [u32; 14] = [
-    gui::CURSOR_ARROW,
-    gui::CURSOR_IBEAM,
-    gui::CURSOR_WAIT,
-    gui::CURSOR_CROSS,
-    gui::CURSOR_UPARROW,
-    gui::CURSOR_SIZENWSE,
-    gui::CURSOR_SIZENESW,
-    gui::CURSOR_SIZEWE,
-    gui::CURSOR_SIZENS,
-    gui::CURSOR_SIZEALL,
-    gui::CURSOR_NO,
-    gui::CURSOR_HAND,
-    gui::CURSOR_APPSTARTING,
-    gui::CURSOR_HELP,
-];
-
-pub fn cursor_handle(shape: u32) -> usize {
-    if shape == 0 { 0 } else { CURSOR_BASE | shape as usize }
-}
-
-fn shape_of(handle: usize) -> Option<u32> {
-    if handle == 0 {
-        return Some(0);
-    }
-    let s = (handle & 0xFFFF) as u32;
-    (handle & !0xFFFF == CURSOR_BASE && SYSTEM_CURSORS.contains(&s)).then_some(s)
-}
-
-/// The cursor a frame's hit test shows.
-fn frame_cursor(hit: isize) -> u32 {
-    match hit {
-        HTLEFT | HTRIGHT => gui::CURSOR_SIZEWE,
-        HTTOP | HTBOTTOM => gui::CURSOR_SIZENS,
-        HTTOPLEFT | HTBOTTOMRIGHT => gui::CURSOR_SIZENWSE,
-        HTTOPRIGHT | HTBOTTOMLEFT => gui::CURSOR_SIZENESW,
-        _ => gui::CURSOR_ARROW,
-    }
-}
-
-// The kernel keeps each thread's cursor (IDC_WAIT until its first
-// SetCursor) and ShowCursor count, and shows those of the thread the mouse
-// goes to: what other threads choose is seen when the pointer comes to
-// them (measured on Windows 11, win/tests/c/clipcur.c).
-
-const ERROR_NOACCESS: u32 = 998;
-const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
-
-/// The thread's cursor from now on; returns the one before.
-fn set_shape(shape: u32) -> u32 {
-    call(abi::IN_SET_CURSOR, shape as usize, 0, 0).unwrap_or(0) as u32
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetCursor(cursor: usize) -> usize {
-    let Some(shape) = shape_of(cursor) else {
-        set_error(ERROR_INVALID_CURSOR_HANDLE);
-        return 0;
-    };
-    cursor_handle(set_shape(shape))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetCursor() -> usize {
-    cursor_handle(call(abi::IN_CURSOR, 0, 0, 0).unwrap_or(0) as u32)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn ShowCursor(show: i32) -> i32 {
-    let step: isize = if show != 0 { 1 } else { -1 };
-    call(IN_SHOW_CURSOR, step as usize, 0, 0).unwrap_or(0) as i32
-}
-
-const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
-
-fn load_cursor(instance: usize, name: usize) -> usize {
-    if instance == 0 && name < 0x10000 && SYSTEM_CURSORS.contains(&(name as u32)) {
-        return cursor_handle(name as u32);
-    }
-    // A program's own cursors (resources) are not drawn yet.
-    set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn LoadCursorW(instance: usize, name: usize) -> usize {
-    load_cursor(instance, name)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn LoadCursorA(instance: usize, name: usize) -> usize {
-    load_cursor(instance, name)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn DestroyCursor(_cursor: usize) -> i32 {
-    1
-}
-
-/// Any thread may clip the cursor, in front or not; the clip ends when the
-/// foreground goes to another thread. The kernel cuts the rectangle to the
-/// screen (and does not clip to one outside it or turned inside out).
-#[unsafe(no_mangle)]
-pub extern "system" fn ClipCursor(rect: *const [i32; 4]) -> i32 {
-    i32::from(call(IN_SET_CLIP, rect as usize, 0, 0).is_ok())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetClipCursor(rect: *mut [i32; 4]) -> i32 {
-    i32::from(call(IN_GET_CLIP, rect as usize, 0, 0).is_ok())
-}
-
-/// Where the cursor is (screen).
-pub fn cursor_point() -> (i32, i32) {
-    cursor_pos()
-}
-
-fn cursor_pos() -> (i32, i32) {
-    let v = call(abi::IN_CURSOR_POS, 0, 0, 0).unwrap_or(0);
-    (v as u32 as i32, (v >> 32) as u32 as i32)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetCursorPos(p: *mut [i32; 2]) -> i32 {
-    if p.is_null() {
-        set_error(ERROR_NOACCESS);
-        return 0;
-    }
-    let (x, y) = cursor_pos();
-    // SAFETY: the caller's point.
-    unsafe { p.write([x, y]) };
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetPhysicalCursorPos(p: *mut [i32; 2]) -> i32 {
-    // SAFETY: forwarded.
-    unsafe { GetCursorPos(p) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetCursorPos(x: i32, y: i32) -> i32 {
-    i32::from(call(abi::IN_SET_CURSOR_POS, x as isize as usize, y as isize as usize, 0).is_ok())
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetPhysicalCursorPos(x: i32, y: i32) -> i32 {
-    SetCursorPos(x, y)
-}
-
-/// CURSORINFO.
-#[repr(C)]
-pub struct CursorInfo {
-    size: u32,
-    flags: u32,
-    cursor: usize,
-    pos: [i32; 2],
-}
-
-/// The cursor on the screen, whichever thread's it is: none, and not
-/// CURSOR_SHOWING, while it is hidden by a count or by SetCursor(NULL).
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetCursorInfo(out: *mut CursorInfo) -> i32 {
-    if out.is_null() {
-        set_error(ERROR_NOACCESS);
-        return 0;
-    }
-    // SAFETY: the caller's structure starts with its size.
-    if unsafe { (*out).size } as usize != size_of::<CursorInfo>() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let v = call(IN_CURSOR_INFO, 0, 0, 0).unwrap_or(0);
-    let shape = if v >> 32 & CURSOR_SHOWING != 0 { v as u32 } else { 0 };
-    let (x, y) = cursor_pos();
-    // SAFETY: the caller's structure, as its size says.
-    unsafe {
-        (*out).flags = u32::from(shape != 0);
-        (*out).cursor = cursor_handle(shape);
-        (*out).pos = [x, y];
-    }
-    1
-}
-
 // ------------------------------------------------------------ capture ----
 
 /// SetCapture and ReleaseCapture: the window that loses the capture gets
@@ -626,204 +435,6 @@ pub unsafe extern "system" fn GetLastInputInfo(out: *mut LastInput) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn GetDoubleClickTime() -> u32 {
     DOUBLE_CLICK_MS
-}
-
-const SPI_GETBORDER: u32 = 0x0005;
-const SPI_GETKEYBOARDSPEED: u32 = 0x000A;
-const SPI_GETICONTITLELOGFONT: u32 = 0x001F;
-const SPI_GETNONCLIENTMETRICS: u32 = 0x0029;
-const SPI_GETMINIMIZEDMETRICS: u32 = 0x002B;
-const SPI_GETKEYBOARDDELAY: u32 = 0x0016;
-const SPI_GETDRAGFULLWINDOWS: u32 = 0x0026;
-const SPI_GETWORKAREA: u32 = 0x0030;
-const SPI_SETWORKAREA: u32 = crate::display::SPI_SETWORKAREA as u32;
-const SPIF_SENDCHANGE: u32 = 2;
-const SMTO_ABORTIFHUNG: u32 = 2;
-const SPI_GETMOUSEHOVERWIDTH: u32 = 0x0062;
-const SPI_GETMOUSEHOVERHEIGHT: u32 = 0x0064;
-const SPI_GETMOUSEHOVERTIME: u32 = 0x0066;
-const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
-const SPI_GETWHEELSCROLLCHARS: u32 = 0x006C;
-
-/// The fonts of the non-client area (the caption's, the menu's, the
-/// status bar's, message boxes' and icon titles'): Windows 11's, Segoe UI
-/// at 9 points (-12 at 96 DPI), which gdi32 draws with Op Sans.
-const NC_FONT_HEIGHT: i32 = -12;
-const NC_FONT_FACE: &str = "Segoe UI";
-
-/// Writes a LOGFONTW (`wide`) or LOGFONTA of the non-client font at `p`;
-/// returns its size.
-///
-/// # Safety
-/// `p` must have room for it (92 or 60 bytes).
-unsafe fn write_nc_font(p: *mut u8, wide: bool) -> usize {
-    let mut b = [0u8; 92];
-    b[0..4].copy_from_slice(&NC_FONT_HEIGHT.to_le_bytes());
-    b[16..20].copy_from_slice(&400i32.to_le_bytes()); // FW_NORMAL
-    b[23] = 1; // DEFAULT_CHARSET
-    let n = if wide {
-        for (i, c) in NC_FONT_FACE.encode_utf16().enumerate() {
-            b[28 + 2 * i..30 + 2 * i].copy_from_slice(&c.to_le_bytes());
-        }
-        92
-    } else {
-        b[28..28 + NC_FONT_FACE.len()].copy_from_slice(NC_FONT_FACE.as_bytes());
-        60
-    };
-    // SAFETY: the caller's room.
-    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), p, n) };
-    n
-}
-
-/// SPI_GETNONCLIENTMETRICS into the caller's NONCLIENTMETRICSW (`wide`)
-/// or NONCLIENTMETRICSA: the sizes OpOS's frames have (as Windows 11's at
-/// 96 DPI, see opos_winabi::frame) and the non-client fonts. The structure
-/// must say its size: with iPaddedBorderWidth (Windows Vista's) or
-/// without; any other fails (leaving the last error alone, as Windows
-/// does).
-///
-/// # Safety
-/// `p` must be null or point at the caller's structure.
-unsafe fn nonclient_metrics(p: *mut u8, wide: bool) -> i32 {
-    if p.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let font = if wide { 92 } else { 60 };
-    let full = 24 + 8 + 8 + 5 * font + 4;
-    // SAFETY: the caller's structure starts with its size.
-    let size = unsafe { p.cast::<u32>().read_unaligned() } as usize;
-    if size != full && size != full - 4 {
-        return 0;
-    }
-    use opos_winabi::frame::{CX_SIZE, CY_SIZE};
-    let put = |at: usize, v: i32| {
-        // SAFETY: inside the caller's structure (`size` bytes).
-        unsafe { p.add(at).cast::<i32>().write_unaligned(v) };
-    };
-    // Programs made before Vista are told the padding is part of the
-    // border (measured: 5 for them, 1 otherwise).
-    put(4, opos_winabi::frame::CX_BORDER + if window::legacy() { opos_winabi::frame::CX_PADDEDBORDER } else { 0 });
-    put(8, window::CX_VSCROLL);
-    put(12, window::CX_VSCROLL);
-    put(16, CX_SIZE);
-    put(20, CY_SIZE);
-    let mut at = 24;
-    // SAFETY: room for each font, as the size says.
-    unsafe {
-        at += write_nc_font(p.add(at), wide);
-        put(at, 22);
-        put(at + 4, 22);
-        at += 8;
-        at += write_nc_font(p.add(at), wide);
-        put(at, window::CX_MENUSIZE);
-        put(at + 4, window::CX_MENUSIZE);
-        at += 8;
-        for _ in 0..3 {
-            at += write_nc_font(p.add(at), wide);
-        }
-    }
-    if size == full {
-        put(at, window::GetSystemMetrics(92));
-    }
-    1
-}
-
-/// SystemParametersInfo for the settings of input and window dragging
-/// (Windows's defaults: windows are dragged whole, hovering is 400 ms
-/// within 4 pixels, a wheel notch scrolls 3 lines or characters), the
-/// work area (the screen less the shell's dock: the shell sets it), and the non-client
-/// metrics (SPI_GETNONCLIENTMETRICS, SPI_GETMINIMIZEDMETRICS,
-/// SPI_GETBORDER, SPI_GETICONTITLELOGFONT), which agree with the frames
-/// the compositor draws. Others fail with ERROR_INVALID_PARAMETER.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemParametersInfoW(action: u32, _param: u32, out: *mut u32, change: u32) -> i32 {
-    // SAFETY: the caller's structures.
-    unsafe { system_parameters(action, out, change, true) }
-}
-
-/// SystemParametersInfo, wide or ANSI (the structures holding text
-/// differ).
-///
-/// # Safety
-/// `out` must be null or point at what `action` asks for.
-unsafe fn system_parameters(action: u32, out: *mut u32, change: u32, wide: bool) -> i32 {
-    let value = match action {
-        SPI_GETBORDER => 1,
-        SPI_GETNONCLIENTMETRICS => {
-            // SAFETY: the caller's structure.
-            return unsafe { nonclient_metrics(out.cast(), wide) };
-        }
-        SPI_GETMINIMIZEDMETRICS => {
-            // MINIMIZEDMETRICS: cbSize, iWidth, iHorzGap, iVertGap,
-            // iArrange (Windows 11 says 154 wide, with SM_CXMINIMIZED
-            // 160).
-            // SAFETY: the caller's structure starts with its size.
-            if out.is_null() || unsafe { out.read_unaligned() } != 20 {
-                return 0;
-            }
-            // SAFETY: 20 bytes, as its size says.
-            unsafe { out.add(1).cast::<[i32; 4]>().write_unaligned([154, 0, 0, window::ARW_HIDE]) };
-            return 1;
-        }
-        SPI_GETICONTITLELOGFONT => {
-            if out.is_null() {
-                set_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // SAFETY: the caller's LOGFONT.
-            unsafe { write_nc_font(out.cast(), wide) };
-            return 1;
-        }
-        SPI_GETDRAGFULLWINDOWS => 1,
-        // The kernel's hover rectangle (router.rs HOVER_SIZE).
-        SPI_GETMOUSEHOVERWIDTH | SPI_GETMOUSEHOVERHEIGHT => 4,
-        SPI_GETMOUSEHOVERTIME => HOVER_MS,
-        SPI_GETWHEELSCROLLLINES | SPI_GETWHEELSCROLLCHARS => 3,
-        SPI_GETKEYBOARDSPEED => 31,
-        SPI_GETKEYBOARDDELAY => 1,
-        SPI_GETWORKAREA => {
-            if out.is_null() {
-                set_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // SAFETY: the caller's RECT.
-            unsafe { out.cast::<[i32; 4]>().write_unaligned(crate::shell::work_area()) };
-            return 1;
-        }
-        SPI_SETWORKAREA => {
-            if out.is_null() {
-                set_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-            // SAFETY: the caller's RECT.
-            let r = unsafe { out.cast::<[i32; 4]>().read_unaligned() };
-            let done = crate::shell::set_work_area(&r);
-            if done && change & SPIF_SENDCHANGE != 0 {
-                // Each process fits its windows to it as it hears of it.
-                // SAFETY: a message without a string.
-                unsafe { crate::message::SendMessageTimeoutW(crate::message::HWND_BROADCAST, window::WM_SETTINGCHANGE, SPI_SETWORKAREA as usize, 0, SMTO_ABORTIFHUNG, 1000, core::ptr::null_mut()) };
-            }
-            return i32::from(done);
-        }
-        _ => {
-            set_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-    };
-    if out.is_null() {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    // SAFETY: the caller's UINT or BOOL.
-    unsafe { out.write(value) };
-    1
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemParametersInfoA(action: u32, _param: u32, out: *mut u32, change: u32) -> i32 {
-    // SAFETY: the caller's structures (ANSI where they hold text).
-    unsafe { system_parameters(action, out, change, false) }
 }
 
 // ---------------------------------------------------------- SendInput ----
@@ -1041,11 +652,11 @@ pub fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize) -> Option<isize> {
                 HTCLIENT => {
                     let c = crate::class::GetClassLongPtrW(hwnd, GCLP_HCURSOR);
                     if c != 0 {
-                        SetCursor(c);
+                        crate::cursor::SetCursor(c);
                     }
                 }
                 _ => {
-                    set_shape(frame_cursor(hit));
+                    crate::cursor::for_frame(hit);
                     // The sizing borders' cursors are final.
                     if (HTLEFT..=HTBOTTOMRIGHT).contains(&hit) {
                         return Some(1);

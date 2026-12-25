@@ -63,12 +63,18 @@ fn dir_record(name: &[u8], lba: usize, size: usize, is_dir: bool) -> Vec<u8> {
     r
 }
 
+/// The boot catalog's count of the image's 512-byte sectors. It has 16 bits;
+/// for a larger image it is 0, which UEFI takes for "to the end of the disc"
+/// (UEFI specification, "ISO-9660 and El Torito"). The image is the last
+/// thing on ours.
+fn catalog_sectors(sectors_512: usize) -> u16 {
+    u16::try_from(sectors_512).unwrap_or(0)
+}
+
 /// Builds the ISO around `esp`, a FAT image containing `\EFI\BOOT\BOOTX64.EFI`.
 pub fn build(esp: &[u8], volume_id: &str) -> Result<Vec<u8>, String> {
     let esp_sectors_512 = esp.len().div_ceil(512);
-    if esp_sectors_512 > 0xFFFF {
-        return Err(format!("ESP image too large for El Torito ({} bytes, max 32 MiB)", esp.len()));
-    }
+    let partition_sectors = u32::try_from(esp_sectors_512).map_err(|_| format!("ESP image too large ({} bytes, max 2 TiB)", esp.len()))?;
     let esp_iso_sectors = esp.len().div_ceil(SECTOR);
     let total = ESP_LBA + esp_iso_sectors;
     let mut iso = vec![0u8; total * SECTOR];
@@ -83,7 +89,7 @@ pub fn build(esp: &[u8], volume_id: &str) -> Result<Vec<u8>, String> {
         p[4] = 0xEF;
         p[5..8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
         p[8..12].copy_from_slice(&((ESP_LBA * 4) as u32).to_le_bytes());
-        p[12..16].copy_from_slice(&(esp_sectors_512 as u32).to_le_bytes());
+        p[12..16].copy_from_slice(&partition_sectors.to_le_bytes());
         mbr[510] = 0x55;
         mbr[511] = 0xAA;
     }
@@ -168,7 +174,7 @@ pub fn build(esp: &[u8], volume_id: &str) -> Result<Vec<u8>, String> {
         c[28..30].copy_from_slice(&0u16.wrapping_sub(sum).to_le_bytes());
         c[32] = 0x88; // bootable
         c[33] = 0; // no emulation
-        c[38..40].copy_from_slice(&(esp_sectors_512 as u16).to_le_bytes());
+        c[38..40].copy_from_slice(&catalog_sectors(esp_sectors_512).to_le_bytes());
         c[40..44].copy_from_slice(&(ESP_LBA as u32).to_le_bytes());
     }
 
@@ -246,6 +252,18 @@ mod tests {
         // Hybrid MBR partition covers the same bytes.
         assert_eq!(iso[446 + 4], 0xEF);
         assert_eq!(u32le(&iso, 446 + 8) * 512, lba * SECTOR);
+    }
+
+    /// More than 65535 sectors: the catalog says "to the end".
+    #[test]
+    fn a_large_image_reaches_the_end() {
+        assert_eq!((catalog_sectors(0xFFFF), catalog_sectors(0x1_0000)), (0xFFFF, 0));
+        let esp = vec![7u8; 33 << 20];
+        let iso = build(&esp, "OPOS").unwrap();
+        let entry = &iso[CATALOG_LBA * SECTOR + 32..];
+        assert_eq!((entry[0], entry[6], entry[7]), (0x88, 0, 0));
+        assert_eq!(iso[u32le(entry, 8) * SECTOR..], esp);
+        assert_eq!(u32le(&iso, 446 + 12), esp.len() / 512);
     }
 
     #[test]

@@ -505,7 +505,8 @@ pub extern "system" fn ReleaseDC(hwnd: usize, hdc: usize) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn WindowFromDC(hdc: usize) -> usize {
-    DCS.with(|d| d.iter().find(|e| e.hdc == hdc).map_or(0, |e| e.hwnd))
+    // (The screen's DC is the desktop's.)
+    DCS.with(|d| d.iter().find(|e| e.hdc == hdc).map_or(0, |e| if e.hwnd == 0 { window::DESKTOP } else { e.hwnd }))
 }
 
 // ------------------------------------------------------ BeginPaint ----

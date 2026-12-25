@@ -1127,6 +1127,9 @@ impl Tracker {
                 message::WaitMessage();
                 continue;
             }
+            if m.message != WM_QUIT && crate::hooks::filtered(&m, MSGF_MENU as i32) {
+                continue;
+            }
             match m.message {
                 WM_QUIT => {
                     message::PostQuitMessage(m.wparam as i32);
@@ -1260,7 +1263,7 @@ pub fn track_popup(menu: usize, flags: u32, x: i32, y: i32, owner: usize) -> i32
         done: false,
         chosen: None,
         point: 0,
-        last: crate::input::cursor_point(),
+        last: crate::cursor::cursor_point(),
         icon_press: None,
     };
     if notify {
@@ -1361,7 +1364,7 @@ pub fn track_bar(hwnd: usize, start: Start) {
         done: false,
         chosen: None,
         point: 0,
-        last: crate::input::cursor_point(),
+        last: crate::cursor::cursor_point(),
         icon_press: None,
     };
     if matches!(start, Start::Key(_)) {

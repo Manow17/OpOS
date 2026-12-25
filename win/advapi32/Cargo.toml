@@ -1,6 +1,6 @@
 [package]
 name = "opos-advapi32"
-description = "OpOS advapi32.dll: the registry API (Reg*)"
+description = "OpOS advapi32.dll: registry, users and rights, services, event log and tracing"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ bench = false
 
 [dependencies]
 opos-winabi = { path = "../abi" }
+opos-crypto = { path = "../../crypto" }
 opos-rtl = { path = "../rtl" }
 opos-dllrt = { path = "../dllrt" }
 opos-dllmem = { path = "../dllmem" }

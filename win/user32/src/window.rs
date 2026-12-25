@@ -61,6 +61,7 @@ pub const WM_PARENTNOTIFY: u32 = 0x0210;
 
 pub const SWP_NOSIZE: u32 = 0x1;
 pub const SWP_NOMOVE: u32 = 0x2;
+pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const SWP_NOZORDER: u32 = 0x4;
 pub const SWP_NOREDRAW: u32 = 0x8;
 pub const SWP_NOACTIVATE: u32 = 0x10;
@@ -75,7 +76,7 @@ const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 
 pub const HWND_MESSAGE: usize = (-3isize) as usize;
-const DESKTOP: usize = 0x0001_0001;
+pub const DESKTOP: usize = 0x0001_0001;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_CONTROL_ID_NOT_FOUND: u32 = 1421;
@@ -235,6 +236,10 @@ pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
             let w = crate::shell::work_area();
             w[3] - w[1] + 2 * (CX_SIZEFRAME + CX_PADDEDBORDER)
         }
+        38 | 39 => 75, // SM_CXICONSPACING, SM_CYICONSPACING
+        63 => 3,      // SM_NETWORK
+        68 | 69 => 4, // SM_CXDRAG, SM_CYDRAG
+        75 => 1,      // SM_MOUSEWHEELPRESENT
         80 | 81 => 1, // SM_CMONITORS, SM_SAMEDISPLAYFORMAT
         92 => {
             if legacy() {
@@ -270,12 +275,6 @@ pub unsafe extern "system" fn AdjustWindowRectEx(r: *mut [i32; 4], style: u32, m
 pub unsafe extern "system" fn AdjustWindowRect(r: *mut [i32; 4], style: u32, menu: i32) -> i32 {
     // SAFETY: forwarded.
     unsafe { AdjustWindowRectEx(r, style, menu, 0) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn AdjustWindowRectExForDpi(r: *mut [i32; 4], style: u32, menu: i32, ex: u32, _dpi: u32) -> i32 {
-    // SAFETY: forwarded.
-    unsafe { AdjustWindowRectEx(r, style, menu, ex) }
 }
 
 /// MINMAXINFO.
@@ -426,6 +425,7 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
     let hwnd = p.hwnd as usize;
     if style & WS_CHILD == 0 {
         crate::display::window_made();
+        crate::dpi::window_made(hwnd);
     }
     // A top-level window without a menu gets its class's.
     let menu = if menu == 0 && style & WS_CHILD == 0 { crate::menu::bar::class_menu(hwnd) } else { menu };
@@ -443,6 +443,16 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         class,
         ex_style: p.cs_ex_style,
     };
+    if crate::hooks::creates(hwnd, &cs, ansi) {
+        // SAFETY: plain values: the window goes before it heard of itself.
+        unsafe {
+            let e = GetLastError();
+            NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0);
+            SetLastError(e);
+        }
+        message::invalidate();
+        return 0;
+    }
     let csp = &mut cs as *mut CreateStruct as isize;
     if sizes_from_frame(style) {
         let (lo, hi) = min_max(hwnd, p.out_style, p.out_ex_style);
@@ -481,6 +491,10 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
     if i.flags & abi::NEED_SIZE == 0 {
         send_size_move(hwnd);
     }
+    // One made minimized or maximized becomes so now, still hidden.
+    if style & (crate::minmax::WS_MINIMIZE | crate::minmax::WS_MAXIMIZE) != 0 {
+        crate::minmax::made(hwnd, style);
+    }
     if style & (WS_CHILD | WS_POPUP) == WS_CHILD && ex & WS_EX_NOPARENTNOTIFY == 0 && i.parent != 0 {
         send(i.parent as usize, WM_PARENTNOTIFY, makewparam(WM_CREATE, i.id as u32), hwnd as isize, false);
     }
@@ -488,7 +502,9 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         return 0;
     }
     if style & WS_VISIBLE != 0 {
-        show(hwnd, SW_SHOWNORMAL);
+        // (SW_SHOW for one made minimized or maximized: it stays so.)
+        let made = style & (crate::minmax::WS_MINIMIZE | crate::minmax::WS_MAXIMIZE) != 0;
+        show(hwnd, if made { SW_SHOW } else { SW_SHOWNORMAL });
     }
     if exists(hwnd) { hwnd } else { 0 }
 }
@@ -600,7 +616,10 @@ pub fn destroy(hwnd: usize) -> i32 {
         crate::controls::scrollbar::window_destroyed(h);
         crate::paint::forget_window(h);
         crate::minmax::forget(h);
+        crate::attributes::forget(h);
+        crate::pointer::forget(h);
         crate::dialog::forget(h);
+        crate::dpi::forget(h);
         message::forget_timers(h);
     }
     // SAFETY: plain values.
@@ -611,6 +630,10 @@ pub fn destroy(hwnd: usize) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DestroyWindow(hwnd: usize) -> i32 {
+    if crate::hooks::any() && query(hwnd).is_some_and(|i| i.thread == current_tid()) && crate::hooks::cbt(crate::hooks::HCBT_DESTROYWND, hwnd, 0) {
+        set_error(0);
+        return 0;
+    }
     destroy(hwnd)
 }
 
@@ -698,6 +721,7 @@ const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
 const SW_SHOWMINNOACTIVE: i32 = 7;
 const SW_SHOWNOACTIVATE: i32 = 4;
+const SW_SHOW: i32 = 5;
 const SW_SHOWNA: i32 = 8;
 
 /// ShowWindow (measured on Windows 11, win/tests/c/wndshow.c): nothing if
@@ -1021,6 +1045,11 @@ fn set_long(hwnd: usize, index: i32, value: usize, size: u32, ansi: bool) -> usi
         // WS_CLIPSIBLINGS), the extended style as asked for (without the
         // WS_EX_WINDOWEDGE that comes with the frame).
         let stored = if index == GWL_STYLE { long(hwnd, index, 0, false, 8, ansi).unwrap_or(0) as u32 } else { ss.new };
+        if index == GWL_STYLE {
+            crate::minmax::styled(hwnd, old as u32, stored);
+        } else {
+            crate::attributes::styled(hwnd, stored);
+        }
         let mut ss2 = StyleStruct { old: old as u32, new: stored };
         send(hwnd, WM_STYLECHANGED, index as isize as usize, &mut ss2 as *mut _ as isize, false);
         return old;
@@ -1933,13 +1962,15 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
                     if f & SWP_NOCLIENTMOVE == 0 {
                         send(hwnd, WM_MOVE, 0, makelong(c[0], c[1]), false);
                     }
-                    if f & SWP_NOCLIENTSIZE == 0 {
+                    let state = f & crate::minmax::SWP_STATECHANGED != 0;
+                    if f & SWP_NOCLIENTSIZE == 0 || state && kind == 1 {
                         send(hwnd, WM_SIZE, kind, makelong(c[2] - c[0], c[3] - c[1]), false);
                         // A window with a caption that is not on the
                         // screen has its frame worked out again after a
                         // new size (measured: one more WM_NCCALCSIZE, with
-                        // the rectangles unchanged; a visible one has not).
-                        if i.style & WS_CAPTION == WS_CAPTION && !visible(hwnd) {
+                        // the rectangles unchanged; a visible one has not,
+                        // nor one made maximized).
+                        if i.style & WS_CAPTION == WS_CAPTION && !visible(hwnd) && !state {
                             recalc_frame(hwnd);
                         }
                     }
@@ -1972,6 +2003,8 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             0
         }
         0x0011 | 0x0013 => 1, // WM_QUERYENDSESSION, WM_QUERYOPEN
+        // The list box does what it always does (usrmisc.c).
+        crate::controls::WM_VKEYTOITEM | crate::controls::WM_CHARTOITEM => -1,
         crate::controls::WM_SYSTIMER => {
             if wp == crate::caret::TIMER_ID {
                 crate::caret::blink(hwnd);

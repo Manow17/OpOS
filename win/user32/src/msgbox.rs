@@ -249,7 +249,7 @@ struct HelpInfo {
 fn help(h: usize, r: &Run) {
     let mut pos = [0i32; 2];
     // SAFETY: a valid point.
-    unsafe { crate::input::GetCursorPos(&mut pos) };
+    unsafe { crate::cursor::GetCursorPos(&mut pos) };
     let hi = HelpInfo {
         size: core::mem::size_of::<HelpInfo>() as u32,
         context_type: 1, // HELPINFO_WINDOW

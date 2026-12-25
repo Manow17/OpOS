@@ -12,6 +12,26 @@ const VARIADIC: &[&str] = &[
     "_snwscanf_s_l",
 ];
 
+/// Exported under a second name: msvcrt's names without a number are the
+/// 64-bit functions. (export, function)
+const ALIASES: &[(&str, &str)] = &[
+    ("time", "_time64"),
+    ("ctime", "_ctime64"),
+    ("_wctime", "_wctime64"),
+    ("gmtime", "_gmtime64"),
+    ("localtime", "_localtime64"),
+    ("mktime", "_mktime64"),
+    ("_mkgmtime", "_mkgmtime64"),
+    ("difftime", "_difftime64"),
+    ("_ftime", "_ftime64"),
+    ("_stat", "_stat64i32"),
+    ("_wstat", "_wstat64i32"),
+    ("_fstat", "_fstat64i32"),
+    ("_stati64", "_stat64"),
+    ("_wstati64", "_wstat64"),
+    ("_fstati64", "_fstat64"),
+];
+
 /// Exported as forwarders to ntdll's functions of the same name.
 const NTDLL: &[&str] = &["__C_specific_handler", "_local_unwind", "_setjmp", "_setjmpex", "longjmp"];
 
@@ -21,6 +41,9 @@ fn main() {
     }
     for name in VARIADIC {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}");
+    }
+    for (name, function) in ALIASES {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}={function}");
     }
     for name in NTDLL {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=ntdll.{name}");

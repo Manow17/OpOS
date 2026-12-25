@@ -202,7 +202,7 @@ fn preview_rect(t: Target) -> [i32; 4] {
 /// The window starts to move or change its size. (That ends a ClipCursor,
 /// as on Windows.)
 fn begin(hwnd: usize) {
-    input::ClipCursor(core::ptr::null());
+    crate::cursor::ClipCursor(core::ptr::null());
     send(hwnd, WM_ENTERSIZEMOVE, 0, 0, false);
 }
 
@@ -348,6 +348,9 @@ fn move_size(hwnd: usize, edge: usize, start: (i32, i32)) {
 /// DefWindowProc's WM_SYSCOMMAND.
 pub fn sys_command(hwnd: usize, wp: usize, lp: isize) -> isize {
     let start = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+    if crate::hooks::cbt(crate::hooks::HCBT_SYSCOMMAND, wp, lp) {
+        return 0;
+    }
     match wp & 0xFFF0 {
         // A maximized window is not sized; a drag of its caption pulls it
         // out (move_size).

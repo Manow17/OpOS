@@ -1,130 +1,105 @@
-//! OpOS's bcrypt.dll: so far only the random number generator, whose bytes
-//! come from the kernel's ChaCha20 generator (`OpGenRandom`).
+//! OpOS's bcrypt.dll (CNG's primitives): hashes, HMAC, PBKDF2, AES and the
+//! check of RSA signatures from `opos-crypto`, random numbers from the
+//! kernel's generator.
 //!
-//! * `BCryptGenRandom` with BCRYPT_USE_SYSTEM_PREFERRED_RNG and no handle,
-//!   with a handle from `BCryptOpenAlgorithmProvider(L"RNG")`, or with the
-//!   RNG pseudo-handle of Windows 10 (`BCRYPT_RNG_ALG_HANDLE`, 0x81).
-//!   BCRYPT_RNG_USE_ENTROPY_IN_BUFFER is accepted and ignored, as Windows 8
-//!   and later ignore it.
-//! * Errors as measured on Windows (`win/tests/c/bcryptrng.c`): no handle
-//!   without the preferred flag is STATUS_INVALID_HANDLE; a handle with it,
-//!   no buffer (even for 0 bytes) or other flags STATUS_INVALID_PARAMETER;
-//!   an algorithm other than "RNG" STATUS_NOT_FOUND, except "RNG" in other
-//!   letter cases, STATUS_NOT_SUPPORTED.
+//! | Module | What |
+//! |---|---|
+//! | [`provider`] | algorithm handles, pseudo-handles, lists of algorithms |
+//! | [`property`] | `BCryptGetProperty`, `BCryptSetProperty` |
+//! | [`hash`] | `BCryptCreateHash` ... `BCryptHash`, `BCryptDeriveKeyPBKDF2` |
+//! | [`key`] | keys: AES's made, brought, copied; RSA's public ones |
+//! | [`cipher`] | `BCryptEncrypt`, `BCryptDecrypt` |
+//! | [`signature`] | `BCryptVerifySignature` |
+//! | [`random`] | `BCryptGenRandom` |
 //!
-//! Handles are entries of a fixed table in the DLL, so a handle the caller
-//! made up is refused without being followed.
+//! There are MD5, SHA1, SHA256, SHA384, SHA512 (each with HMAC),
+//! AES (CBC, ECB, CFB with 8-bit segments, GCM), RSA for checking PKCS #1
+//! v1.5 signatures, and RNG. Opening any other algorithm is STATUS_NOT_FOUND, as on a Windows that
+//! does not have it, so that a program can turn to its own code: nothing is
+//! computed wrongly or passed on unprotected.
+//!
+//! The errors are those measured on Windows; a null pointer that Windows
+//! follows (and faults) is STATUS_INVALID_PARAMETER here.
 
 #![no_std]
 
-use core::sync::atomic::{AtomicU32, Ordering};
-use opos_dllrt as _;
+extern crate alloc;
 
-const STATUS_SUCCESS: i32 = 0;
-const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
-const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
-const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
-const STATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
-const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32;
+pub mod cipher;
+pub mod hash;
+pub mod key;
+pub mod property;
+pub mod provider;
+pub mod random;
+pub mod signature;
 
-const BCRYPT_RNG_USE_ENTROPY_IN_BUFFER: u32 = 1;
-const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-/// The RNG pseudo-handle (Windows 10 and later).
-const BCRYPT_RNG_ALG_HANDLE: usize = 0x81;
+use opos_dllmem as _;
 
-/// Open RNG providers: a handle is the address of its entry, 1 while open.
-static PROVIDERS: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+#[global_allocator]
+static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
+
+/// NTSTATUS values.
+mod status {
+    pub const SUCCESS: i32 = 0;
+    pub const INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+    pub const INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+    pub const DATA_ERROR: i32 = 0xC000_003Eu32 as i32;
+    pub const ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
+    pub const BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+    pub const NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
+    pub const INVALID_BUFFER_SIZE: i32 = 0xC000_0206u32 as i32;
+    pub const INVALID_SIGNATURE: i32 = 0xC000_A000u32 as i32;
+    pub const AUTH_TAG_MISMATCH: i32 = 0xC000_A002u32 as i32;
+    /// NTE_BAD_DATA, an HRESULT that BCryptImportKeyPair gives.
+    pub const BAD_DATA: i32 = 0x8009_0005u32 as i32;
+    pub const NOT_FOUND: i32 = 0xC000_0225u32 as i32;
+}
+
+/// The status of a call that gives nothing else.
+fn code(result: Result<(), i32>) -> i32 {
+    result.err().unwrap_or(status::SUCCESS)
+}
+
+/// STATUS_INVALID_PARAMETER unless `valid`.
+fn require(valid: bool) -> Result<(), i32> {
+    if valid { Ok(()) } else { Err(status::INVALID_PARAMETER) }
+}
+
+/// A buffer of the program; an empty one may be null.
+///
+/// # Safety
+/// `p` is null or has `n` readable bytes.
+unsafe fn input<'a>(p: *const u8, n: u32) -> Result<&'a [u8], i32> {
+    if n == 0 {
+        return Ok(&[]);
+    }
+    require(!p.is_null())?;
+    // SAFETY: the caller's buffer.
+    Ok(unsafe { core::slice::from_raw_parts(p, n as usize) })
+}
+
+/// Copies a value to a buffer of the program and says its size; without a
+/// buffer it only says the size.
+///
+/// # Safety
+/// `out` is null or has room for `size` bytes, `needed` is null or writable.
+unsafe fn give(value: &[u8], out: *mut u8, size: u32, needed: *mut u32) -> Result<(), i32> {
+    require(!needed.is_null())?;
+    // SAFETY: the caller's variable.
+    unsafe { *needed = value.len() as u32 };
+    if out.is_null() {
+        return Ok(());
+    }
+    if (size as usize) < value.len() {
+        return Err(status::BUFFER_TOO_SMALL);
+    }
+    // SAFETY: the caller's buffer, which is large enough.
+    unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len()) };
+    Ok(())
+}
 
 /// The DLL entry point.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: usize, _reason: u32, _reserved: usize) -> i32 {
     1
-}
-
-/// The table entry `h` names, if it is an open provider's.
-fn provider(h: usize) -> Option<&'static AtomicU32> {
-    let base = PROVIDERS.as_ptr() as usize;
-    let off = h.checked_sub(base)?;
-    if off % size_of::<AtomicU32>() != 0 {
-        return None;
-    }
-    PROVIDERS.get(off / size_of::<AtomicU32>()).filter(|e| e.load(Ordering::Acquire) == 1)
-}
-
-/// `name` (a NUL-terminated UTF-16 string) compared with "RNG": Some(true)
-/// if equal, Some(false) if equal but for letter case, None otherwise.
-///
-/// # Safety
-/// `name` is a readable NUL-terminated string.
-unsafe fn is_rng(name: *const u16) -> Option<bool> {
-    let want = [b'R', b'N', b'G'];
-    let mut exact = true;
-    for (i, &w) in want.iter().enumerate() {
-        // SAFETY: the string goes on until its NUL, which ends the loop.
-        let c = unsafe { *name.add(i) };
-        if c == u16::from(w) {
-            continue;
-        }
-        if c == u16::from(w.to_ascii_lowercase()) {
-            exact = false;
-            continue;
-        }
-        return None;
-    }
-    // SAFETY: the first three characters were not NUL.
-    (unsafe { *name.add(3) } == 0).then_some(exact)
-}
-
-/// BCryptOpenAlgorithmProvider: only the RNG provider.
-///
-/// # Safety
-/// `out` is null or writable; `algorithm` is null or a NUL-terminated
-/// string.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn BCryptOpenAlgorithmProvider(out: *mut usize, algorithm: *const u16, _implementation: *const u16, flags: u32) -> i32 {
-    if out.is_null() || algorithm.is_null() || flags != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: the caller's string.
-    match unsafe { is_rng(algorithm) } {
-        Some(true) => {}
-        Some(false) => return STATUS_NOT_SUPPORTED,
-        None => return STATUS_NOT_FOUND,
-    }
-    let Some(e) = PROVIDERS.iter().find(|e| e.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()) else {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    };
-    // SAFETY: checked above.
-    unsafe { *out = e as *const AtomicU32 as usize };
-    STATUS_SUCCESS
-}
-
-/// BCryptCloseAlgorithmProvider.
-#[unsafe(no_mangle)]
-pub extern "system" fn BCryptCloseAlgorithmProvider(h: usize, _flags: u32) -> i32 {
-    match provider(h) {
-        Some(e) if e.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() => STATUS_SUCCESS,
-        _ => STATUS_INVALID_HANDLE,
-    }
-}
-
-/// BCryptGenRandom.
-///
-/// # Safety
-/// `buffer` has `length` writable bytes (or is null).
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn BCryptGenRandom(h: usize, buffer: *mut u8, length: u32, flags: u32) -> i32 {
-    if flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG != 0 {
-        if h != 0 {
-            return STATUS_INVALID_PARAMETER;
-        }
-    } else if h != BCRYPT_RNG_ALG_HANDLE && provider(h).is_none() {
-        return STATUS_INVALID_HANDLE;
-    }
-    if buffer.is_null() || flags & !(BCRYPT_USE_SYSTEM_PREFERRED_RNG | BCRYPT_RNG_USE_ENTROPY_IN_BUFFER) != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // SAFETY: the caller's buffer.
-    opos_dllrt::gen_random(unsafe { core::slice::from_raw_parts_mut(buffer, length as usize) });
-    STATUS_SUCCESS
 }

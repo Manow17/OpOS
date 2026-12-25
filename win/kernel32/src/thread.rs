@@ -4,6 +4,7 @@
 use crate::error::{ERROR_CALL_NOT_IMPLEMENTED, SetLastError, fail};
 use crate::file::SecurityAttributes;
 use crate::nt::{self, ObjectAttributes};
+use crate::procinfo::ClientIdArg;
 
 const THREAD_ALL_ACCESS: u32 = 0x1F_FFFF;
 const CREATE_SUSPENDED: u32 = 0x4;
@@ -38,7 +39,7 @@ pub(crate) fn basic(h: usize) -> Option<BasicInformation> {
 pub unsafe extern "system" fn CreateThread(sa: *const SecurityAttributes, stack: usize, start: usize, parameter: usize, flags: u32, thread_id: *mut u32) -> usize {
     // SAFETY: the caller's optional SECURITY_ATTRIBUTES.
     let inherit = !sa.is_null() && unsafe { (*sa).inherit } != 0;
-    let oa = ObjectAttributes { length: size_of::<ObjectAttributes>() as u32, root: 0, name: core::ptr::null(), attributes: if inherit { 2 } else { 0 }, security: 0, qos: 0 };
+    let oa = ObjectAttributes::unnamed(inherit);
     let (commit, reserve) = if flags & STACK_SIZE_PARAM_IS_A_RESERVATION != 0 { (0, stack) } else { (stack, 0) };
     let mut h = 0;
     // SAFETY: valid out pointer and attributes; the kernel checks the rest.
@@ -51,6 +52,19 @@ pub unsafe extern "system" fn CreateThread(sa: *const SecurityAttributes, stack:
         let id = basic(h).map_or(0, |b| b.thread_id as u32);
         // SAFETY: the caller's out pointer.
         unsafe { thread_id.write(id) };
+    }
+    h
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn OpenThread(access: u32, inherit: i32, id: u32) -> usize {
+    let (oa, cid) = (ObjectAttributes::unnamed(inherit != 0), ClientIdArg { process: 0, thread: id as usize });
+    let mut h = 0;
+    // SAFETY: valid pointers.
+    let s = unsafe { nt::NtOpenThread(&mut h, access, &oa, &cid) };
+    if s < 0 {
+        fail(s);
+        return 0;
     }
     h
 }

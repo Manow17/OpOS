@@ -4,8 +4,7 @@
 //! ordinals (which differ from ws2_32's from 10 on); getsockopt,
 //! setsockopt, recv and recvfrom are its own code (lib.rs). AcceptEx,
 //! GetAcceptExSockaddrs, TransmitFile and WSARecvEx are forwarded to
-//! mswsock (piece 6). Forwarders to calls ws2_32 does not have yet (the
-//! database calls) come with the pieces that add them.
+//! mswsock (piece 6).
 
 /// wsock32's name and ordinal, forwarded to ws2_32's call of that name.
 const FORWARDED: &[(&str, u32)] = &[
@@ -28,12 +27,30 @@ const FORWARDED: &[(&str, u32)] = &[
     ("sendto", 20),
     ("shutdown", 22),
     ("socket", 23),
+    ("gethostbyaddr", 51),
+    ("gethostbyname", 52),
+    ("getprotobyname", 53),
+    ("getprotobynumber", 54),
+    ("getservbyname", 55),
+    ("getservbyport", 56),
+    ("gethostname", 57),
+    ("WSAAsyncSelect", 101),
+    ("WSAAsyncGetHostByAddr", 102),
+    ("WSAAsyncGetHostByName", 103),
+    ("WSAAsyncGetProtoByNumber", 104),
+    ("WSAAsyncGetProtoByName", 105),
+    ("WSAAsyncGetServByPort", 106),
+    ("WSAAsyncGetServByName", 107),
+    ("WSACancelAsyncRequest", 108),
+    ("WSASetBlockingHook", 109),
+    ("WSAUnhookBlockingHook", 110),
     ("WSAGetLastError", 111),
     ("WSASetLastError", 112),
+    ("WSACancelBlockingCall", 113),
+    ("WSAIsBlocking", 114),
     ("WSAStartup", 115),
     ("WSACleanup", 116),
     ("__WSAFDIsSet", 151),
-    ("WSAAsyncSelect", 101),
 ];
 
 /// wsock32's name and ordinal, forwarded to mswsock's call of that name.

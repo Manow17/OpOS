@@ -166,9 +166,7 @@ impl Transport for Afd {
     }
 
     fn random(&mut self) -> u32 {
-        let mut b = [0u8; 4];
-        opos_dllrt::gen_random(&mut b);
-        u32::from_le_bytes(b)
+        u32::from_le_bytes(opos_dllrt::random())
     }
 
     fn udp_open(&mut self, v4: bool, port: u16) -> Result<usize, NetError> {

@@ -199,7 +199,7 @@ pub fn register() {
             wndproc: c.w as usize as u64,
             wndproc_ansi: c.a as usize as u64,
             wnd_extra: c.wnd_extra,
-            cursor: crate::input::LoadCursorW(0, c.cursor) as u64,
+            cursor: crate::cursor::system(c.cursor) as u64,
             ..Default::default()
         };
         let mut atom = 0u64;
