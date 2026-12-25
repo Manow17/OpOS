@@ -2543,7 +2543,7 @@ window on it or draws with its graphics card.
 5. **Game Mode and full-screen pictures.** *Done.* The kernel's part, the
    screen reading a program's picture, chains in windows inside windows,
    `gamemode.dll`, Settings' page.
-6. **What games ask of Windows.** *Running.* Sixteen DLLs and the functions games
+6. **What games ask of Windows.** *Done.* Sixteen DLLs and the functions games
    import, by how many games need them. Of these the Direct3D pieces wait for:
    `EnumDisplayMonitors`, `MonitorFrom*`, `GetMonitorInfo`; a second DLL of
    the same base name from another folder; the eight functions of Microsoft's
@@ -2680,7 +2680,7 @@ window on it or draws with its graphics card.
     sample counts, 11.1 to 11.4's interfaces.
     *Side by side:* 10's device; 10.1; 11.1 and later.
     *Exit:* 60 pictures and every answer against WARP.
-21. **HLSL, the front.** `opos-hlsl`: preprocessor, parser, types and overloads,
+21. **HLSL, the front.** *Done.* `opos-hlsl`: preprocessor, parser, types and overloads,
     intrinsics, inlining, unrolling, the shader form, constant buffers,
     messages.
     *Side by side:* preprocessor and parser; types and overloads; intrinsics;

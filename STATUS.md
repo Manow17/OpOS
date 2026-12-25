@@ -2143,8 +2143,24 @@ simulator too.
   `InputAt` run interpreted and compiled. An endless shader on the software
   GPU ends after about two seconds and its device is lost; others draw on.
   *Limits:* small triangles are drawn 1 to 4% slower than before; Xe-LP's
-  compiler refuses the new words; a view with one mip always takes the
-  magnifying filter, where Windows takes the other above level 0.
+  compiler refuses the new words.
+* **HLSL** (piece 21): `opos-hlsl` reads HLSL up to model 5.1 into our form;
+  its shaders give what fxc's give on WARP, its layouts and messages are
+  compared with fxc's. *Limits:* it writes no bytecode yet (piece 22); 44 of 812
+  measured snippets differ from fxc a little, mostly after syntax errors;
+  structures with textures are refused in models 4.x.
+* **What games ask of Windows** (piece 6): monitors and full-screen windows,
+  Alt+Tab, locks of files, jobs, change notifications, tokens and access lists,
+  certificates, `winhttp` and `wininet` over HTTP, the C runtimes' rest, gdi32's
+  paths and transforms, and small DLLs that games name in their import tables.
+  *Limits:* HTTPS is refused, never sent in the open, and so are FTP, web
+  sockets and compressed answers; the system's certificate stores are empty and
+  nothing is called trusted; no global hooks, no layered windows drawn, a
+  program's own cursor is not shown; no `PrintDlg` printing, enhanced metafiles,
+  minidumps or lists of devices; `comctl32` has no controls; tokens live in
+  `advapi32`, so ntdll's calls for them are missing; threads' affinity is kept
+  and not followed; a TCP connect to a closed port of the same machine can
+  choose that port itself and connect to itself (1 in 16,384).
 * **The ground** (piece 7): the tables of DXGI and Direct3D 9 to 12, checked
   against the SDK's headers. The Direct3D DLLs refuse until their pieces are in.
 
