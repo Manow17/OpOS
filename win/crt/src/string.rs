@@ -82,10 +82,39 @@ pub unsafe extern "C" fn _memicmp(a: *const c_void, b: *const c_void, n: usize) 
     0
 }
 
+/// `_memccpy`: copies up to and with the first `c`; the end of the copy, or
+/// null without one in `n` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _memccpy(dst: *mut c_void, src: *const c_void, c: i32, n: usize) -> *mut c_void {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let found = memchr(src, c, n);
+        if found.is_null() {
+            memcpy(dst, src, n);
+            return found;
+        }
+        let count = found.byte_offset_from(src) as usize + 1;
+        memcpy(dst, src, count).byte_add(count)
+    }
+}
+
+/// `_swab`: swaps the bytes of each pair.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _swab(src: *mut u8, dst: *mut u8, n: i32) {
+    for i in (0..n.max(1) as usize - 1).step_by(2) {
+        // SAFETY: the caller's buffers of `n` bytes, which may be the same.
+        unsafe {
+            let (a, b) = (*src.add(i), *src.add(i + 1));
+            *dst.add(i) = b;
+            *dst.add(i + 1) = a;
+        }
+    }
+}
+
 // ------------------------------------------------- shared by both widths ----
 
 /// A string unit: `u8` (narrow) or `u16` (wide).
-trait Ch: Copy + Eq + Into<u32> {
+pub(crate) trait Ch: Copy + Eq + Into<u32> + 'static {
     const NUL: Self;
     fn from_u32(c: u32) -> Self;
     fn lower(self) -> u32 {
@@ -115,7 +144,7 @@ impl Ch for u16 {
 /// # Safety (all helpers below)
 /// Pointers are NUL-terminated strings (or buffers of the stated size), as
 /// the C functions require.
-unsafe fn len<C: Ch>(s: *const C) -> usize {
+pub(crate) unsafe fn len<C: Ch>(s: *const C) -> usize {
     let mut n = 0;
     // SAFETY: see above.
     while unsafe { *s.add(n) } != C::NUL {
@@ -124,7 +153,7 @@ unsafe fn len<C: Ch>(s: *const C) -> usize {
     n
 }
 
-unsafe fn nlen<C: Ch>(s: *const C, max: usize) -> usize {
+pub(crate) unsafe fn nlen<C: Ch>(s: *const C, max: usize) -> usize {
     let mut n = 0;
     // SAFETY: see above.
     while n < max && unsafe { *s.add(n) } != C::NUL {
@@ -257,7 +286,7 @@ unsafe fn substr<C: Ch>(hay: *const C, needle: *const C) -> *mut C {
 
 /// `strtok`'s scanner: the next token of `s` (or of `*context` when `s` is
 /// null).
-unsafe fn tok<C: Ch>(s: *mut C, delims: *const C, context: &mut *mut C) -> *mut C {
+pub(crate) unsafe fn tok<C: Ch>(s: *mut C, delims: *const C, context: &mut *mut C) -> *mut C {
     // SAFETY: see above.
     unsafe {
         let mut p = if s.is_null() { *context } else { s };
@@ -280,7 +309,7 @@ unsafe fn tok<C: Ch>(s: *mut C, delims: *const C, context: &mut *mut C) -> *mut 
     }
 }
 
-unsafe fn map<C: Ch>(s: *mut C, upper: bool) -> *mut C {
+pub(crate) unsafe fn map<C: Ch>(s: *mut C, upper: bool) -> *mut C {
     let mut p = s;
     // SAFETY: see above.
     unsafe {
@@ -381,16 +410,6 @@ pub unsafe extern "C" fn strtok(s: M, delims: S) -> M {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn strtok_s(s: M, delims: S, context: *mut M) -> M {
-    if context.is_null() || delims.is_null() || (s.is_null() && unsafe { (*context).is_null() }) {
-        state::set_errno(state::EINVAL);
-        return core::ptr::null_mut();
-    }
-    // SAFETY: C strings; the caller's context.
-    unsafe { tok(m(s), b(delims), &mut *(context as *mut *mut u8)).cast() }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn _strset(s: M, c: i32) -> M {
     // SAFETY: a C string.
     unsafe {
@@ -454,6 +473,18 @@ pub unsafe extern "C" fn wcspbrk(s: W, set: W) -> WM {
         let n = spn(s, set, false);
         if *s.add(n) == 0 { core::ptr::null_mut() } else { s.add(n) as WM }
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wcsset(s: WM, c: u16) -> WM {
+    // SAFETY: a wide C string.
+    unsafe { wmemset(s, c, len(s)) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _wcsnset(s: WM, c: u16, n: usize) -> WM {
+    // SAFETY: a wide C string.
+    unsafe { wmemset(s, c, nlen(s, n)) }
 }
 
 #[unsafe(no_mangle)]

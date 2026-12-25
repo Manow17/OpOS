@@ -15,7 +15,13 @@
 //! | [`print`] | the `printf` family on streams and buffers |
 //! | [`scan`] | the `scanf` family on streams and strings |
 //! | [`string`] | `<string.h>` and the wide string functions |
+//! | [`strsafe`] | the `_s` string and memory functions |
 //! | [`ctype`] | `<ctype.h>` and `<wctype.h>` |
+//! | [`fopen`] | opening streams: `fopen_s`, `freopen`, `tmpfile` ... |
+//! | [`fdops`] | `_sopen_s`, `_dup`, `_pipe`, `_chsize` ... |
+//! | [`files`] | files by name: `_stat64`, `_access`, `rename` ... |
+//! | [`paths`] | `_splitpath`, `_fullpath`, `_getcwd`, `tmpnam` ... |
+//! | [`text`] | strings between programs and the file functions |
 //! | [`collate`] | `strcoll`, `strxfrm` and their kin |
 //! | [`convert`] | string to number and number to string |
 //! | [`stdlib`] | `qsort`, `rand`, `div`, `getenv` ... |
@@ -24,8 +30,12 @@
 //! | [`signal`] | `signal` and `raise` |
 //! | [`math`] | `<math.h>` with `errno` |
 //! | [`locale`] | `setlocale`, `localeconv`, `_create_locale` |
-//! | [`misc`] | errors, invalid-parameter handling, exception stubs |
+//! | [`strerror`] | the messages of `errno` |
+//! | [`misc`] | `errno`, invalid-parameter handling, exception stubs |
 //! | [`multibyte`] | `mbtowc`, `wcstombs`, `mbrtowc` ... in the locale's code page |
+//! | [`time`] | the clock, the calendar and the time zone |
+//! | [`strftime`] | dates and times as text |
+//! | [`process`] | `_getpid` |
 //! | [`thread`] | `_beginthreadex`, `_endthreadex` |
 
 #![no_std]
@@ -38,6 +48,9 @@ pub mod collate;
 pub mod convert;
 pub mod ctype;
 pub mod exit;
+pub mod fdops;
+pub mod files;
+pub mod fopen;
 pub mod heap;
 pub mod locale;
 pub mod lowio;
@@ -45,16 +58,23 @@ pub mod math;
 pub mod misc;
 pub mod msvcp;
 pub mod multibyte;
+pub mod paths;
 pub mod print;
+pub mod process;
 pub mod scan;
 pub mod signal;
 pub mod startup;
 pub mod state;
 pub mod stdio;
 pub mod stdlib;
+pub mod strerror;
+pub mod strftime;
 pub mod string;
+pub mod strsafe;
 pub mod sys;
+pub mod text;
 pub mod thread;
+pub mod time;
 
 #[global_allocator]
 static ALLOC: heap::ProcessHeap = heap::ProcessHeap;

@@ -12,13 +12,28 @@ impl CriticalSection {
     }
 }
 
+/// SECURITY_ATTRIBUTES.
+#[repr(C)]
+pub struct SecurityAttributes {
+    pub length: u32,
+    pub descriptor: usize,
+    pub inherit: i32,
+}
+
+impl SecurityAttributes {
+    /// For a handle that child processes inherit or not.
+    pub const fn new(inherit: bool) -> Self {
+        SecurityAttributes { length: size_of::<Self>() as u32, descriptor: 0, inherit: inherit as i32 }
+    }
+}
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     pub fn GetStdHandle(which: u32) -> usize;
     pub fn SetStdHandle(which: u32, handle: usize) -> i32;
     pub fn WriteFile(h: usize, buf: *const u8, n: u32, written: *mut u32, overlapped: usize) -> i32;
     pub fn ReadFile(h: usize, buf: *mut u8, n: u32, read: *mut u32, overlapped: usize) -> i32;
-    pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: usize, disposition: u32, flags: u32, template: usize) -> usize;
+    pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *const SecurityAttributes, disposition: u32, flags: u32, template: usize) -> usize;
     pub fn CloseHandle(h: usize) -> i32;
     pub fn SetFilePointerEx(h: usize, distance: i64, new: *mut i64, method: u32) -> i32;
     pub fn SetEndOfFile(h: usize) -> i32;
@@ -52,10 +67,20 @@ unsafe extern "system" {
     pub fn DeleteFileW(name: *const u16) -> i32;
     pub fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     pub fn GetFileAttributesW(name: *const u16) -> u32;
+    pub fn SetFileAttributesW(name: *const u16, attributes: u32) -> i32;
+    pub fn GetFullPathNameW(name: *const u16, n: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32;
+    pub fn GetTempPathW(n: u32, buf: *mut u16) -> u32;
+    pub fn GetDriveTypeW(root: *const u16) -> u32;
+    pub fn GetLogicalDrives() -> u32;
     pub fn CreateDirectoryW(name: *const u16, sa: usize) -> i32;
     pub fn RemoveDirectoryW(name: *const u16) -> i32;
     pub fn GetCurrentDirectoryW(n: u32, buf: *mut u16) -> u32;
     pub fn SetCurrentDirectoryW(name: *const u16) -> i32;
+    pub fn CreatePipe(read: *mut usize, write: *mut usize, sa: *const SecurityAttributes, size: u32) -> i32;
+    pub fn PeekNamedPipe(h: usize, buf: *mut u8, n: u32, read: *mut u32, available: *mut u32, left: *mut u32) -> i32;
+    pub fn GetCurrentProcess() -> usize;
+    pub fn GetCurrentProcessId() -> u32;
+    pub fn DuplicateHandle(from: usize, h: usize, to: usize, copy: *mut usize, access: u32, inherit: i32, options: u32) -> i32;
     pub fn GetConsoleMode(h: usize, mode: *mut u32) -> i32;
     pub fn GetSystemTimeAsFileTime(ft: *mut u64);
     pub fn QueryPerformanceCounter(c: *mut i64) -> i32;
@@ -73,6 +98,8 @@ pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
 pub const INVALID_HANDLE_VALUE: usize = usize::MAX;
 pub const CP_ACP: u32 = 0;
+pub const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+pub const FILE_TYPE_DISK: u32 = 1;
 pub const FILE_TYPE_CHAR: u32 = 2;
 pub const FILE_TYPE_PIPE: u32 = 3;
 

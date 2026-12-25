@@ -1,8 +1,12 @@
 //! Which runtime this is, per-thread data and `errno`.
 
-use crate::sys;
+use crate::{strerror, sys};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use opos_rtl::time::{ASCTIME_LEN, Tm};
+
+/// `_MAX_PATH`: the longest path the C runtimes' fixed buffers hold.
+pub const MAX_PATH: usize = 260;
 
 static UCRT: AtomicBool = AtomicBool::new(false);
 static TLS: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -27,10 +31,37 @@ pub struct ThreadData {
     pub exception_context: *mut c_void,
     /// The thread's `set_terminate` handler (0: none).
     pub terminate: usize,
+    /// What `gmtime` and `localtime` return.
+    pub tm: Tm,
+    /// What `asctime`, `ctime` and their wide forms return.
+    pub time_text: [u8; ASCTIME_LEN + 1],
+    pub time_wtext: [u16; ASCTIME_LEN + 1],
+    /// What `tmpnam` and `_wtmpnam` return.
+    pub name_text: [u8; MAX_PATH],
+    pub name_wtext: [u16; MAX_PATH],
+    /// What `_strerror` and `_wcserror` return.
+    pub error_text: [u8; strerror::TEXT],
+    pub error_wtext: [u16; strerror::TEXT],
 }
 
 const fn fresh() -> ThreadData {
-    ThreadData { errno: 0, doserrno: 0, strtok: core::ptr::null_mut(), wcstok: core::ptr::null_mut(), rand: 1, exception: core::ptr::null_mut(), exception_context: core::ptr::null_mut(), terminate: 0 }
+    ThreadData {
+        errno: 0,
+        doserrno: 0,
+        strtok: core::ptr::null_mut(),
+        wcstok: core::ptr::null_mut(),
+        rand: 1,
+        exception: core::ptr::null_mut(),
+        exception_context: core::ptr::null_mut(),
+        terminate: 0,
+        tm: Tm::INVALID,
+        time_text: [0; ASCTIME_LEN + 1],
+        time_wtext: [0; ASCTIME_LEN + 1],
+        name_text: [0; MAX_PATH],
+        name_wtext: [0; MAX_PATH],
+        error_text: [0; strerror::TEXT],
+        error_wtext: [0; strerror::TEXT],
+    }
 }
 
 /// Used when a thread's own block cannot be allocated.
@@ -45,6 +76,7 @@ pub fn init(ucrt: bool) {
     crate::lowio::init();
     crate::stdio::init();
     crate::startup::init();
+    crate::time::init();
 }
 
 /// This thread's data, allocated on first use.
@@ -125,6 +157,12 @@ pub const EILSEQ: i32 = 42;
 
 pub fn set_errno(e: i32) {
     thread().errno = e;
+}
+
+/// Sets errno and gives it back, for functions that return their error.
+pub fn fail(e: i32) -> i32 {
+    set_errno(e);
+    e
 }
 
 /// Sets errno (and _doserrno) from a Win32 error, as the runtimes'
