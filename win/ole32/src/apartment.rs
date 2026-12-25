@@ -368,6 +368,11 @@ pub extern "system" fn OleInitialize(reserved: *mut c_void) -> i32 {
     if ole.get() == 1 { S_OK } else { S_FALSE }
 }
 
+/// Whether the thread is between OleInitialize and OleUninitialize.
+pub fn has_ole() -> bool {
+    known().is_some_and(|t| t.ole.get() > 0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn OleUninitialize() {
     if let Some(t) = known().filter(|t| t.ole.get() > 0) {
