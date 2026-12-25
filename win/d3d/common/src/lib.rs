@@ -8,10 +8,12 @@
 //!   Direct3D 9 has in them;
 //! * `link.rs`: [`link`], one stage's outputs to the next one's inputs;
 //! * `pipelines.rs`: [`Pipelines`], by everything that chooses one;
+//! * `private.rs`: [`Private`], what a program keeps with an object;
 //! * `workers.rs`: [`Workers`], threads that translate and compile;
 //! * `ring.rs`: [`Ring`], memory written once and read soon after;
 //! * `tracker.rs`: [`Tracker`], the barriers of contexts that have none;
-//! * `table.rs`, `sync.rs`: a map that forgets, locks and threads.
+//! * `sync.rs`: [`Lock`], [`Condition`] and [`Thread`], from kernel32 alone;
+//! * `table.rs`: a map that forgets.
 
 #![no_std]
 
@@ -24,6 +26,7 @@ mod formats;
 mod link;
 mod nine;
 mod pipelines;
+mod private;
 mod ring;
 mod shaders;
 mod sync;
@@ -37,7 +40,9 @@ pub use device::{Gpu, gpu};
 pub use formats::{Formats, Shape, casts, format, sees, shape, stored};
 pub use link::link;
 pub use pipelines::Pipelines;
+pub use private::Private;
 pub use ring::{Ring, Slice};
 pub use shaders::{Class, Key, Pending, Program, Ready, Shaders, Source};
+pub use sync::{Condition, Lock, Locked, Thread};
 pub use tracker::Tracker;
 pub use workers::Workers;
