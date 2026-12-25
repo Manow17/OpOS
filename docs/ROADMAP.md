@@ -2548,7 +2548,7 @@ window on it or draws with its graphics card.
    `EnumDisplayMonitors`, `MonitorFrom*`, `GetMonitorInfo`; a second DLL of
    the same base name from another folder; the eight functions of Microsoft's
    `d3dcompiler_47` and the C++ names of msvcrt for `d3dx*`.
-7. **The ground.** The definitions of "Phase 9's interfaces" in files of
+7. **The ground.** *Done.* The definitions of "Phase 9's interfaces" in files of
    their own, refusing honestly; every new crate as an empty one that builds,
    with all its dependencies; the shared lists below. `win/d3d/abi`:
    `interface!`, all interfaces, structures and constants of DXGI and
@@ -2601,7 +2601,7 @@ window on it or draws with its graphics card.
     *Exit:* new scenes agree with WARP; stream output is WARP's bytes; the
     same bytes and pictures with 1 and 28 threads; full buffers cut whole
     primitives. *Joined* (8): with compiled code.
-11. **Tessellation.** `opos-tess`, written from the functional specification and
+11. **Tessellation.** *`opos-tess` is done.* `opos-tess`, written from the functional specification and
     measured through WARP's stream output (first, alone); then hull and domain
     shaders in `gpu/raster/src/patch.rs`, once 10 is merged.
     *Side by side:* triangles; quads; lines; the stages.
