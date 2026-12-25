@@ -1,7 +1,9 @@
 //! Threads (CreateThread and friends) and handle functions
 //! (DuplicateHandle, Get/SetHandleInformation).
 
-use crate::error::{ERROR_CALL_NOT_IMPLEMENTED, SetLastError, fail};
+use crate::actctx;
+use crate::attrlist::AttributeList;
+use crate::error::{ERROR_INVALID_PARAMETER, SetLastError, fail, refuse};
 use crate::file::SecurityAttributes;
 use crate::nt::{self, ObjectAttributes};
 use crate::procinfo::ClientIdArg;
@@ -37,21 +39,53 @@ pub(crate) fn basic(h: usize) -> Option<BasicInformation> {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateThread(sa: *const SecurityAttributes, stack: usize, start: usize, parameter: usize, flags: u32, thread_id: *mut u32) -> usize {
+    // SAFETY: forwarded.
+    unsafe { CreateRemoteThread(CURRENT_PROCESS, sa, stack, start, parameter, flags, thread_id) }
+}
+
+/// CreateRemoteThread with an attribute list, which can hold nothing that is
+/// for a thread here (see `attrlist`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn CreateRemoteThreadEx(process: usize, sa: *const SecurityAttributes, stack: usize, start: usize, parameter: usize, flags: u32, list: *const AttributeList, thread_id: *mut u32) -> usize {
+    // SAFETY: the caller's optional list.
+    if !unsafe { crate::attrlist::is_empty(list) } {
+        return refuse(ERROR_INVALID_PARAMETER) as usize;
+    }
+    // SAFETY: forwarded.
+    unsafe { CreateRemoteThread(process, sa, stack, start, parameter, flags, thread_id) }
+}
+
+/// A thread in another process, if the handle has PROCESS_CREATE_THREAD.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreateRemoteThread(process: usize, sa: *const SecurityAttributes, stack: usize, start: usize, parameter: usize, flags: u32, thread_id: *mut u32) -> usize {
     // SAFETY: the caller's optional SECURITY_ATTRIBUTES.
     let inherit = !sa.is_null() && unsafe { (*sa).inherit } != 0;
     let oa = ObjectAttributes::unnamed(inherit);
     let (commit, reserve) = if flags & STACK_SIZE_PARAM_IS_A_RESERVATION != 0 { (0, stack) } else { (stack, 0) };
+    // Of this process, it begins with this thread's activation context, which
+    // it is given before it runs.
+    let context = if process == CURRENT_PROCESS { actctx::current() } else { 0 };
+    let suspended = flags & CREATE_SUSPENDED != 0;
     let mut h = 0;
     // SAFETY: valid out pointer and attributes; the kernel checks the rest.
-    let s = unsafe { nt::NtCreateThreadEx(&mut h, THREAD_ALL_ACCESS, &oa, CURRENT_PROCESS, start, parameter, u32::from(flags & CREATE_SUSPENDED != 0), 0, commit, reserve, 0) };
+    let s = unsafe { nt::NtCreateThreadEx(&mut h, THREAD_ALL_ACCESS, &oa, process, start, parameter, u32::from(suspended || context != 0), 0, commit, reserve, 0) };
     if s < 0 {
         fail(s);
         return 0;
     }
-    if !thread_id.is_null() {
+    if !thread_id.is_null() || context != 0 {
         let id = basic(h).map_or(0, |b| b.thread_id as u32);
-        // SAFETY: the caller's out pointer.
-        unsafe { thread_id.write(id) };
+        if !thread_id.is_null() {
+            // SAFETY: the caller's out pointer.
+            unsafe { thread_id.write(id) };
+        }
+        if context != 0 {
+            actctx::hand_down(context, id);
+            if !suspended {
+                ResumeThread(h);
+            }
+        }
     }
     h
 }
@@ -139,17 +173,20 @@ pub extern "system" fn QueueUserAPC(routine: usize, h: usize, data: usize) -> u3
     if s < 0 { fail(s) as u32 } else { 1 }
 }
 
-/// A thread's registers cannot be read or written from outside.
+/// The registers of a thread, of those the CONTEXT's flags ask for (k32ctx.c).
 #[unsafe(no_mangle)]
-pub extern "system" fn GetThreadContext(_h: usize, _context: *mut u8) -> i32 {
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    0
+pub extern "system" fn GetThreadContext(h: usize, context: *mut u8) -> i32 {
+    // SAFETY: the kernel checks the handle and the pointer.
+    let s = unsafe { nt::NtGetContextThread(h, context) };
+    if s < 0 { fail(s) } else { 1 }
 }
 
+/// Breakpoints in the debug registers are refused (error 50).
 #[unsafe(no_mangle)]
-pub extern "system" fn SetThreadContext(_h: usize, _context: *const u8) -> i32 {
-    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
-    0
+pub extern "system" fn SetThreadContext(h: usize, context: *const u8) -> i32 {
+    // SAFETY: the kernel checks the handle, the pointer and the registers.
+    let s = unsafe { nt::NtSetContextThread(h, context) };
+    if s < 0 { fail(s) } else { 1 }
 }
 
 // ---------------------------------------------------------- handles ----

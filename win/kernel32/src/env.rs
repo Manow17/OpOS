@@ -245,29 +245,47 @@ pub extern "system" fn FreeEnvironmentStringsW(p: *mut u16) -> i32 {
     i32::from(unsafe { nt::RtlFreeHeap(nt::process_heap(), 0, p as *mut u8) })
 }
 
+/// The block in the ANSI code page, which the caller frees with
+/// FreeEnvironmentStringsA.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetEnvironmentStringsA() -> *mut u8 {
+    let wide = GetEnvironmentStringsW();
+    if wide.is_null() {
+        return core::ptr::null_mut();
+    }
+    let mut n = 0;
+    // SAFETY: the block just copied, which ends with two NULs.
+    while unsafe { wide.add(n).read() } != 0 || unsafe { wide.add(n + 1).read() } != 0 {
+        n += 1;
+    }
+    // SAFETY: as above; it is ours to free.
+    let ansi = crate::nls::to_ansi(unsafe { core::slice::from_raw_parts(wide, n + 2) });
+    FreeEnvironmentStringsW(wide);
+    // SAFETY: a new block with room for all of it.
+    unsafe {
+        let p = nt::RtlAllocateHeap(nt::process_heap(), 0, ansi.len());
+        if !p.is_null() {
+            core::ptr::copy_nonoverlapping(ansi.as_ptr(), p, ansi.len());
+        }
+        p
+    }
+}
+
+/// The ANSI one, as on Windows.
+#[unsafe(no_mangle)]
+pub extern "system" fn GetEnvironmentStrings() -> *mut u8 {
+    GetEnvironmentStringsA()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn FreeEnvironmentStringsA(p: *mut u8) -> i32 {
+    FreeEnvironmentStringsW(p.cast())
+}
+
 /// Replaces `%NAME%` with the variable's value (unknown names stay as
 /// they are); returns the expanded string without a terminator.
 pub fn expand(src: &[u16]) -> Vec<u16> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < src.len() {
-        if src[i] == u16::from(b'%') {
-            if let Some(end) = src[i + 1..].iter().position(|&c| c == u16::from(b'%')) {
-                let name = &src[i + 1..i + 1 + end];
-                if let Some(v) = (!name.is_empty()).then(|| get(name)).flatten() {
-                    out.extend_from_slice(&v);
-                    i += end + 2;
-                    continue;
-                }
-                out.extend_from_slice(&src[i..i + 1 + end]);
-                i += end + 1;
-                continue;
-            }
-        }
-        out.push(src[i]);
-        i += 1;
-    }
-    out
+    opos_rtl::environ::expand(src, get)
 }
 
 #[unsafe(no_mangle)]

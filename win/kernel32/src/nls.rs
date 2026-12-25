@@ -408,9 +408,17 @@ unsafe fn table_of_name(name: *const u16) -> Table {
 /// The sort key of `s` (Windows's layout: primary, diacritic, case and
 /// special weights; see `opos_rtl::nls::collate`). NORM_IGNORESYMBOLS
 /// leaves out symbols and spaces, NORM_IGNORENONSPACE the diacritic
-/// weights.
+/// weights. With SORT_DIGITSASNUMBERS the order is Windows's; the key's
+/// bytes are not.
 fn sort_key(s: &[u16], flags: u32, table: Table) -> Vec<u8> {
     let f = Flags { string_sort: flags & SORT_STRINGSORT != 0, ignore_case: flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) != 0 };
+    let numbers;
+    let s = if flags & SORT_DIGITSASNUMBERS != 0 {
+        numbers = opos_rtl::nls::numbers::counted(s);
+        &numbers[..]
+    } else {
+        s
+    };
     let mut k = Vec::new();
     if flags & NORM_IGNORESYMBOLS != 0 {
         let kept: Vec<u16> = s.iter().copied().filter(|&c| N::ctype1(c) & (N::C1_PUNCT | N::C1_SPACE) == 0).collect();

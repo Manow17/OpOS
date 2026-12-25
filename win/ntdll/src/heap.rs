@@ -12,7 +12,8 @@ use crate::sync::Lock;
 use crate::teb;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
-use opos_rtl::heap::{Heap, HeapError, Pages};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use opos_rtl::heap::{Heap, HeapError, Pages, PieceKind};
 
 pub const HEAP_NO_SERIALIZE: u32 = 0x0001;
 pub const HEAP_GROWABLE: u32 = 0x0002;
@@ -69,7 +70,47 @@ pub struct HeapDesc {
     flags: u32,
     force_flags: u32,
     lock: Lock,
+    /// HeapCompatibilityInformation.
+    mode: u32,
+    /// The next heap of the process.
+    next: AtomicUsize,
     heap: Heap<NtPages>,
+}
+
+/// The heaps of the process, in the order they were made (the process heap is
+/// the first).
+struct Heaps {
+    lock: Lock,
+    first: AtomicUsize,
+}
+
+static HEAPS: Heaps = Heaps { lock: Lock::new(), first: AtomicUsize::new(0) };
+
+impl Heaps {
+    /// The place that names the heap `h`, or the empty one at the end. Called
+    /// with the lock held.
+    fn link_to(&self, h: usize) -> &AtomicUsize {
+        let mut link = &self.first;
+        loop {
+            let at = link.load(Ordering::Relaxed);
+            match desc(at) {
+                Some(d) if at != h => link = &d.next,
+                _ => return link,
+            }
+        }
+    }
+
+    fn add(&self, h: usize) {
+        self.lock.enter();
+        self.link_to(0).store(h, Ordering::Relaxed);
+        self.lock.leave();
+    }
+
+    fn remove(&self, h: usize, next: &AtomicUsize) {
+        self.lock.enter();
+        self.link_to(h).store(next.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.lock.leave();
+    }
 }
 
 /// Bytes reserved for a descriptor.
@@ -95,9 +136,12 @@ pub fn create(flags: u32, max: usize) -> *mut HeapDesc {
             flags: flags | HEAP_GROWABLE * u32::from(max == 0),
             force_flags: flags & HEAP_NO_SERIALIZE,
             lock: Lock::new(),
+            mode: 0,
+            next: AtomicUsize::new(0),
             heap: Heap::new(NtPages { protect }, cookie, max),
         });
     }
+    HEAPS.add(base);
     d
 }
 
@@ -143,6 +187,7 @@ pub extern "system" fn RtlDestroyHeap(h: usize) -> usize {
     if h == teb::process_heap() {
         return h; // the process heap cannot be destroyed
     }
+    HEAPS.remove(h, &d.next);
     // SAFETY: the caller gives up the heap; nothing uses it afterwards.
     let heap = unsafe { ptr::read(&d.heap) };
     heap.destroy();
@@ -231,16 +276,134 @@ pub extern "system" fn RtlLockHeap(h: usize) -> u8 {
 #[unsafe(no_mangle)]
 pub extern "system" fn RtlUnlockHeap(h: usize) -> u8 {
     let Some(d) = desc(h) else { return 0 };
-    d.lock.leave();
+    if d.lock.held_by_me() {
+        d.lock.leave();
+    }
     1
 }
 
+/// Returns how many heaps there are; the first `count` are written.
 #[unsafe(no_mangle)]
 pub extern "system" fn RtlGetProcessHeaps(count: u32, heaps: *mut usize) -> u32 {
-    if count >= 1 && !heaps.is_null() {
-        // SAFETY: the caller's array of `count` handles.
-        unsafe { heaps.write(teb::process_heap()) };
+    HEAPS.lock.enter();
+    let mut n = 0;
+    let mut h = HEAPS.first.load(Ordering::Relaxed);
+    while let Some(d) = desc(h) {
+        if n < count {
+            // SAFETY: the caller's array of `count` handles.
+            unsafe { heaps.add(n as usize).write(h) };
+        }
+        n += 1;
+        h = d.next.load(Ordering::Relaxed);
     }
+    HEAPS.lock.leave();
+    n
+}
+
+/// The size of the largest free block. (Free neighbours are joined already.)
+#[unsafe(no_mangle)]
+pub extern "system" fn RtlCompactHeap(h: usize, flags: u32) -> usize {
+    let Some(d) = desc(h) else { return 0 };
+    let flags = flags | d.flags;
+    // SAFETY: serialised access to the heap.
+    serialized(d, flags, |heap| unsafe { heap.largest_free() })
+}
+
+// HEAP_INFORMATION_CLASS.
+const HEAP_COMPATIBILITY: u32 = 0;
+const HEAP_TERMINATION_ON_CORRUPTION: u32 = 1;
+const HEAP_OPTIMIZE_RESOURCES: u32 = 3;
+/// The low fragmentation mode.
+const HEAP_LFH: u32 = 2;
+
+const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
+const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
+
+/// The mode is only kept: every heap has bins for small blocks. A damaged
+/// heap always ends the process, and nothing is cached that could be given
+/// back. As on Windows, the classes it does not know succeed.
+///
+/// # Safety
+/// `information` has `length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlSetHeapInformation(h: usize, class: u32, information: *const u8, length: usize) -> i32 {
+    // SAFETY: the caller's contract, once `length` was looked at.
+    let word = || unsafe { information.cast::<u32>().read_unaligned() };
+    match class {
+        HEAP_COMPATIBILITY if length < 4 => STATUS_BUFFER_TOO_SMALL,
+        HEAP_COMPATIBILITY if word() != HEAP_LFH => STATUS_UNSUCCESSFUL,
+        HEAP_COMPATIBILITY => match desc(h) {
+            Some(d) if d.flags & (HEAP_GROWABLE | HEAP_NO_SERIALIZE) == HEAP_GROWABLE => {
+                d.mode = HEAP_LFH;
+                0
+            }
+            _ => STATUS_INVALID_PARAMETER,
+        },
+        HEAP_OPTIMIZE_RESOURCES if length < 8 || word() != 1 => STATUS_INVALID_PARAMETER,
+        _ => 0,
+    }
+}
+
+/// # Safety
+/// `information` has `length` bytes; `needed` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlQueryHeapInformation(h: usize, class: u32, information: *mut u8, length: usize, needed: *mut usize) -> i32 {
+    let value = match (class, desc(h)) {
+        (HEAP_COMPATIBILITY, Some(d)) => d.mode,
+        (HEAP_TERMINATION_ON_CORRUPTION, _) => 1,
+        _ => return STATUS_INVALID_PARAMETER,
+    };
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !needed.is_null() {
+            needed.write(4);
+        }
+        if length < 4 {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        information.cast::<u32>().write_unaligned(value);
+    }
+    0
+}
+
+/// What [`OpHeapWalk`] tells of a piece of a heap (kernel32 has the same).
+#[repr(C)]
+pub struct HeapPiece {
+    data: usize,
+    size: usize,
+    /// Of a segment.
+    committed: usize,
+    uncommitted: usize,
+    first: usize,
+    last: usize,
+    overhead: u8,
+    segment: u8,
+    /// 0 free, 1 busy, 2 not committed, 3 a segment.
+    kind: u8,
+}
+
+/// For kernel32's HeapWalk: tells of the piece after the one at `after` (0:
+/// the first one). Returns 0 at the end.
+///
+/// # Safety
+/// `out` is writable; `after` is 0 or was told since the heap last changed.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn OpHeapWalk(h: usize, after: usize, out: *mut HeapPiece) -> u8 {
+    let Some(d) = desc(h) else { return 0 };
+    let flags = d.flags;
+    // SAFETY: serialised access to the heap; the caller's contract.
+    let Some(piece) = serialized(d, flags, |heap| unsafe { heap.piece_after(after as *mut u8) }) else { return 0 };
+    let (kind, committed, uncommitted, first, last) = match piece.kind {
+        PieceKind::Free => (0, 0, 0, ptr::null_mut(), ptr::null_mut()),
+        PieceKind::Busy => (1, 0, 0, ptr::null_mut(), ptr::null_mut()),
+        PieceKind::Uncommitted => (2, 0, 0, ptr::null_mut(), ptr::null_mut()),
+        PieceKind::Segment { committed, uncommitted, first, last } => (3, committed, uncommitted, first, last),
+    };
+    let overhead = piece.overhead.min(255) as u8;
+    let told = HeapPiece { data: piece.data as usize, size: piece.size, committed, uncommitted, first: first as usize, last: last as usize, overhead, segment: piece.segment, kind };
+    // SAFETY: the caller's contract.
+    unsafe { out.write(told) };
     1
 }
 
@@ -250,8 +413,11 @@ pub fn init_process_heap() -> bool {
     if h.is_null() {
         return false;
     }
-    // SAFETY: the PEB field.
-    unsafe { teb::set(teb::peb(), opos_winabi::peb::PROCESS_HEAP, h as usize) };
+    // SAFETY: the PEB field, and the heap just made.
+    unsafe {
+        (*h).mode = HEAP_LFH;
+        teb::set(teb::peb(), opos_winabi::peb::PROCESS_HEAP, h as usize);
+    }
     true
 }
 

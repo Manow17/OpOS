@@ -69,6 +69,28 @@ pub unsafe extern "system" fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mu
     }
 }
 
+/// The version as one number, the device family (a desktop) and its form
+/// (unknown).
+///
+/// # Safety
+/// The pointers are null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RtlGetDeviceFamilyInfoEnum(version: *mut u64, family: *mut u32, form: *mut u32) {
+    const FAMILY_DESKTOP: u32 = 3;
+    const FORM_UNKNOWN: u32 = 0;
+    // SAFETY: the caller's contract.
+    unsafe {
+        if !version.is_null() {
+            version.write(u64::from(P::OS_MAJOR) << 48 | u64::from(P::OS_MINOR) << 32 | u64::from(P::OS_BUILD) << 16);
+        }
+        for (out, value) in [(family, FAMILY_DESKTOP), (form, FORM_UNKNOWN)] {
+            if !out.is_null() {
+                out.write(value);
+            }
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn VerSetConditionMask(mask: u64, part: u32, condition: u8) -> u64 {
     condition::add(mask, part, condition)

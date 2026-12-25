@@ -25,6 +25,7 @@ use crate::path::{full_path, is_blank, is_sep, upper};
 use alloc::vec::Vec;
 use opos_rtl::handle::{self, Object};
 
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_BAD_LENGTH: u32 = 24;
 const ERROR_DIR_NOT_ROOT: u32 = 144;
@@ -526,4 +527,25 @@ pub unsafe extern "system" fn FindNextVolumeA(listing: usize, out: *mut u8, size
 #[unsafe(no_mangle)]
 pub extern "system" fn FindVolumeClose(listing: usize) -> i32 {
     if handle::close::<Listing>(listing) { 1 } else { refuse(ERROR_INVALID_HANDLE) }
+}
+
+/// Unmounts a volume from a folder. No folder is a mount point here, and a
+/// drive's letter is not a program's to take: Windows refuses that too
+/// without an administrator's rights.
+///
+/// # Safety
+/// `path` is null or ends with a NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DeleteVolumeMountPointW(path: *const u16) -> i32 {
+    let ends = !path.is_null() && wide_z(path).last() == Some(&BS);
+    refuse(if ends { ERROR_ACCESS_DENIED } else { ERROR_INVALID_NAME })
+}
+
+/// # Safety
+/// As [`DeleteVolumeMountPointW`].
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DeleteVolumeMountPointA(path: *const u8) -> i32 {
+    let path = (!path.is_null()).then(|| ansi_arg(path));
+    // SAFETY: the converted path.
+    unsafe { DeleteVolumeMountPointW(path.as_ref().map_or(core::ptr::null(), |p| p.as_ptr())) }
 }

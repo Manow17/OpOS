@@ -22,7 +22,7 @@ use crate::find::stored_name;
 use crate::nls::to_ansi;
 use crate::nt::{IoStatus, NtQueryInformationFile};
 use crate::out::length;
-use crate::path::{device_name, is_sep};
+use crate::path::{is_device_name, is_sep};
 use crate::volume::{home_of, is_raw};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -74,7 +74,7 @@ fn existing(path: *const u16) -> Result<&'static [u16], u32> {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let name = wide_z(path);
-    if device_name(name).is_none() && !is_there(path) {
+    if !is_device_name(name) && !is_there(path) {
         return Err(GetLastError());
     }
     Ok(name)
@@ -82,7 +82,7 @@ fn existing(path: *const u16) -> Result<&'static [u16], u32> {
 
 fn long_path(path: *const u16) -> Result<Vec<u16>, u32> {
     let path = existing(path)?;
-    Ok(if device_name(path).is_some() { path.to_vec() } else { as_stored(path, could_be_short) })
+    Ok(if is_device_name(path) { path.to_vec() } else { as_stored(path, could_be_short) })
 }
 
 /// Gives the path, which may go to the very buffer it came from.

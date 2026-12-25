@@ -429,7 +429,8 @@ fn program_dir() -> Vec<u16> {
     p[..n].to_vec()
 }
 
-fn current_dir() -> Vec<u16> {
+/// The current directory, with a trailing backslash.
+pub fn current_dir() -> Vec<u16> {
     // SAFETY: as above.
     let cd: UnicodeString = unsafe { teb::get(teb::process_parameters(), PP::CURRENT_DIRECTORY) };
     // SAFETY: as above.

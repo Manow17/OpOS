@@ -18,9 +18,13 @@
 //! seen (not CREATE_NO_WINDOW), a Terminal is started to host it
 //! (`terminal.exe --console <id>`), as Windows starts its console host.
 //!
+//! With EXTENDED_STARTUPINFO_PRESENT the attribute list after the STARTUPINFO
+//! names the handles to inherit, another parent, or jobs (see `attrlist`).
+//!
 //! The child gets the priority class the flags name (with several, the
 //! lowest), else IDLE or BELOW_NORMAL if this process has it, else NORMAL.
 
+use crate::attrlist::{AttributeList, Family};
 use crate::error::{GetLastError, SetLastError, fail};
 use crate::file::wide_z;
 use crate::nt::{self, UnicodeString};
@@ -46,6 +50,8 @@ const CREATE_NEW_CONSOLE: u32 = 0x10;
 const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x8_0000;
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
 const STD_ERROR_HANDLE: u32 = -12i32 as u32;
@@ -54,6 +60,7 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 /// PROCESS_INFORMATION.
 #[repr(C)]
+#[derive(Default)]
 pub struct ProcessInformation {
     pub process: usize,
     pub thread: usize,
@@ -329,17 +336,27 @@ fn create(app: Option<&[u16]>, cmd: &[u16], inherit: bool, flags: u32, env: Vec<
     } else {
         0
     };
+    let list = if flags & EXTENDED_STARTUPINFO_PRESENT != 0 {
+        // SAFETY: the flag says that a STARTUPINFOEX was given.
+        unsafe { (si as *const StartupInfo).add(1).cast::<*const AttributeList>().read() }
+    } else {
+        core::ptr::null()
+    };
+    // SAFETY: a list the caller made and whose values it still has.
+    let family = if list.is_null() { Family::default() } else { unsafe { Family::of(list) } };
     let kflags = if inherit { S::CREATE_INHERIT_HANDLES } else { 0 }
         | if own_std { S::CREATE_COPY_STD_HANDLES } else { 0 }
         | if flags & CREATE_SUSPENDED != 0 { S::CREATE_SUSPENDED } else { 0 }
         | if flags & CREATE_NEW_PROCESS_GROUP != 0 { S::CREATE_NEW_GROUP } else { 0 }
         | if flags & CREATE_DEFAULT_ERROR_MODE != 0 { S::CREATE_DEFAULT_ERROR_MODE } else { 0 }
         | u32::from(crate::priority::class_number(flags)) << S::CREATE_CLASS_SHIFT
+        | if flags & CREATE_BREAKAWAY_FROM_JOB != 0 { S::CREATE_BREAKAWAY } else { 0 }
+        | S::CREATE_FAMILY
         | console
         | S::CREATE_CONSOLE_ID;
     // SAFETY: valid pointers for the call; the block and environment live
     // until it returns (the kernel copies them).
-    let s = unsafe { nt::OpCreateUserProcess(&mut hp, &mut ht, &us, b.bytes.as_ptr(), kflags, client.as_mut_ptr()) };
+    let s = unsafe { nt::OpCreateUserProcess(&mut hp, &mut ht, &us, b.bytes.as_ptr(), kflags, client.as_mut_ptr(), &family) };
     if s < 0 {
         return fail(s);
     }

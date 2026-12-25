@@ -10,8 +10,11 @@ const BASE: &str = "/BASE:0x7FFA10000000";
 /// either: with `#[link_name]` the import is the same symbol as the
 /// wrapper, and the call becomes a jump to itself.
 const NTDLL: &[&str] = &[
+    "RtlAddFunctionTable",
     "RtlCaptureContext",
     "RtlCaptureStackBackTrace",
+    "RtlDeleteFunctionTable",
+    "RtlInstallFunctionTableCallback",
     "RtlLookupFunctionEntry",
     "RtlPcToFileHeader",
     "RtlRaiseException",
@@ -21,6 +24,7 @@ const NTDLL: &[&str] = &[
     "RtlVirtualUnwind",
     "_local_unwind",
     "__C_specific_handler",
+    "__chkstk",
 ];
 
 /// Exported as forwarders to ntdll's functions of another name, as

@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 const STATUS_OBJECT_NAME_EXISTS: i32 = 0x4000_0035;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const OBJ_INHERIT: u32 = 0x2;
-const OBJ_OPENIF: u32 = 0x80;
+pub(crate) const OBJ_OPENIF: u32 = 0x80;
 const WAIT_FAILED: u32 = u32::MAX;
 const MAXIMUM_WAIT_OBJECTS: u32 = 64;
 
@@ -70,7 +70,7 @@ pub(crate) fn created(s: i32, h: usize) -> usize {
 }
 
 /// The result of an Open call.
-fn opened(name: *const u16, open: impl FnOnce(*const ObjectAttributes, &mut usize) -> i32, inherit: i32) -> usize {
+pub(crate) fn opened(name: *const u16, open: impl FnOnce(*const ObjectAttributes, &mut usize) -> i32, inherit: i32) -> usize {
     if name.is_null() {
         SetLastError(crate::error::ERROR_INVALID_PARAMETER);
         return 0;
@@ -84,7 +84,7 @@ fn opened(name: *const u16, open: impl FnOnce(*const ObjectAttributes, &mut usiz
     h
 }
 
-fn bool_result(s: i32) -> i32 {
+pub(crate) fn bool_result(s: i32) -> i32 {
     if s < 0 { fail(s) } else { 1 }
 }
 
@@ -386,4 +386,11 @@ pub extern "system" fn SignalObjectAndWait(signal: usize, wait: usize, ms: u32, 
     let t = nt::timeout_ms(ms);
     // SAFETY: the kernel checks the handles.
     wait_result(unsafe { nt::NtSignalAndWaitForSingleObject(signal, wait, u8::from(alertable != 0), nt::timeout_ptr(&t)) })
+}
+
+/// How many handles a program may have has long been without a limit; it gets
+/// the number back.
+#[unsafe(no_mangle)]
+pub extern "system" fn SetHandleCount(count: u32) -> u32 {
+    count
 }

@@ -27,6 +27,7 @@ const SYSTEM_BASIC_INFORMATION: u32 = 0;
 const SYSTEM_PERFORMANCE_INFORMATION: u32 = 2;
 pub(crate) const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
+const MEMORY_WORKING_SET_EX_INFORMATION: u32 = 4;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 
 /// CLIENT_ID: a process id and a thread id.
@@ -131,7 +132,7 @@ pub(crate) fn system_buffer(class: u32, first: usize) -> Option<(Vec<u64>, usize
 }
 
 /// The bytes of a system information class that has no pointers.
-fn system_information(class: u32, first: usize) -> Option<Vec<u8>> {
+pub(crate) fn system_information(class: u32, first: usize) -> Option<Vec<u8>> {
     let (v, used) = system_buffer(class, first)?;
     // SAFETY: the u64s as bytes.
     Some(unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), used) }.to_vec())
@@ -292,6 +293,49 @@ pub unsafe extern "system" fn GlobalMemoryStatusEx(out: *mut u8) -> i32 {
     // SAFETY: the caller's 64 bytes.
     unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, 64) };
     1
+}
+
+/// MEMORYSTATUS: the same in 56 bytes, whose length the caller need not say.
+///
+/// # Safety
+/// `out` has 56 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GlobalMemoryStatus(out: *mut u8) {
+    let mut b = [0u8; 64];
+    b[0..4].copy_from_slice(&64u32.to_le_bytes());
+    // SAFETY: `b` is a whole MEMORYSTATUSEX.
+    if unsafe { GlobalMemoryStatusEx(b.as_mut_ptr()) } == 0 {
+        return;
+    }
+    b[0..4].copy_from_slice(&56u32.to_le_bytes());
+    // SAFETY: the caller's structure.
+    unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out, 56) };
+}
+
+/// In KiB. (What the firmware keeps for itself is not known, so this is what
+/// the system has.)
+///
+/// # Safety
+/// `kilobytes` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetPhysicallyInstalledSystemMemory(kilobytes: *mut u64) -> i32 {
+    if kilobytes.is_null() {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(basic) = system_information(SYSTEM_BASIC_INFORMATION, 64) else { return 0 };
+    // SAFETY: the caller's contract.
+    unsafe { kilobytes.write(u64::from(u32_at(&basic, 0x0C)) * 4) };
+    1
+}
+
+/// # Safety
+/// `entries` has `length` bytes of PSAPI_WORKING_SET_EX_INFORMATION.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn K32QueryWorkingSetEx(process: usize, entries: *mut u8, length: u32) -> i32 {
+    // SAFETY: the caller's contract.
+    let s = unsafe { nt::NtQueryVirtualMemory(process, 0, MEMORY_WORKING_SET_EX_INFORMATION, entries, length as usize, core::ptr::null_mut()) };
+    if s < 0 { fail(s) } else { 1 }
 }
 
 /// The process's program as a Win32 path (class 43) or the kernel's

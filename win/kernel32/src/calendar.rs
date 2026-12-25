@@ -1,6 +1,6 @@
 //! Dates and times: FILETIME (100 ns since 1601) and SYSTEMTIME.
 
-use crate::error::{ERROR_INVALID_PARAMETER, SetLastError};
+use crate::error::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_PARAMETER, SetLastError, refuse};
 use crate::nt;
 
 pub const TICKS_PER_DAY: u64 = 864_000_000_000;
@@ -136,4 +136,62 @@ pub unsafe extern "system" fn GetSystemTime(st: *mut SystemTime) {
 pub unsafe extern "system" fn GetLocalTime(st: *mut SystemTime) {
     // SAFETY: forwarded.
     unsafe { GetSystemTime(st) };
+}
+
+// --------------------------------------------------------- DOS times ----
+
+/// FILETIME units in a DOS time's step of two seconds.
+const DOS_STEP: u64 = 2 * 1000 * TICKS_PER_MS;
+/// The years a DOS date can say.
+const DOS_YEARS: core::ops::RangeInclusive<u16> = 1980..=2107;
+
+/// Converts a FILETIME to a date and a time as FAT has them, up to the next
+/// two seconds; fails for years that FAT cannot say.
+///
+/// # Safety
+/// The pointers are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FileTimeToDosDateTime(ft: *const u64, date: *mut u16, time: *mut u16) -> i32 {
+    // SAFETY: the caller's contract.
+    let ticks = unsafe { ft.read_unaligned() };
+    let t = system_time_of(ticks.checked_next_multiple_of(DOS_STEP).unwrap_or(0));
+    if ticks >= 1 << 63 || !DOS_YEARS.contains(&t.year) {
+        return refuse(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: as above.
+    unsafe {
+        date.write_unaligned((t.year - DOS_YEARS.start()) << 9 | t.month << 5 | t.day);
+        time.write_unaligned(t.hour << 11 | t.minute << 5 | t.second / 2);
+    }
+    1
+}
+
+/// Converts a date and a time of FAT to a FILETIME.
+///
+/// # Safety
+/// `ft` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DosDateTimeToFileTime(date: u16, time: u16, ft: *mut u64) -> i32 {
+    let t = SystemTime {
+        year: DOS_YEARS.start() + (date >> 9),
+        month: date >> 5 & 15,
+        day: date & 31,
+        hour: time >> 11,
+        minute: time >> 5 & 63,
+        second: (time & 31) * 2,
+        ..SystemTime::default()
+    };
+    // SAFETY: the caller's contract.
+    unsafe { SystemTimeToFileTime(&t, ft) }
+}
+
+/// Sets the clock, which programs cannot here, as SetSystemTime cannot.
+///
+/// # Safety
+/// `st` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SetLocalTime(st: *const SystemTime) -> i32 {
+    // SAFETY: the caller's contract.
+    let good = !st.is_null() && ticks_of(&unsafe { st.read_unaligned() }).is_some();
+    refuse(if good { ERROR_CALL_NOT_IMPLEMENTED } else { ERROR_INVALID_PARAMETER })
 }

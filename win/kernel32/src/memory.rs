@@ -1,61 +1,7 @@
-//! Heaps and the process's own memory.
+//! The process's own memory.
 
-use crate::error::SetLastError;
 use crate::nt;
 use crate::remote::{self, CURRENT_PROCESS, MemoryBasicInformation};
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetProcessHeap() -> usize {
-    nt::process_heap()
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn HeapCreate(options: u32, initial: usize, maximum: usize) -> usize {
-    // HEAP_GROWABLE when no maximum is given.
-    let flags = options | if maximum == 0 { 2 } else { 0 };
-    // SAFETY: plain heap creation.
-    let h = unsafe { nt::RtlCreateHeap(flags, 0, maximum, initial, 0, 0) };
-    if h == 0 {
-        SetLastError(crate::error::ERROR_NOT_ENOUGH_MEMORY);
-    }
-    h
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn HeapDestroy(h: usize) -> i32 {
-    // SAFETY: the caller gives the heap up.
-    i32::from(unsafe { nt::RtlDestroyHeap(h) } == 0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn HeapAlloc(h: usize, flags: u32, size: usize) -> *mut u8 {
-    // SAFETY: plain heap call.
-    unsafe { nt::RtlAllocateHeap(h, flags, size) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn HeapFree(h: usize, flags: u32, p: *mut u8) -> i32 {
-    // SAFETY: plain heap call.
-    i32::from(unsafe { nt::RtlFreeHeap(h, flags, p) })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn HeapReAlloc(h: usize, flags: u32, p: *mut u8, size: usize) -> *mut u8 {
-    // SAFETY: plain heap call.
-    unsafe { nt::RtlReAllocateHeap(h, flags, p, size) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn HeapSize(h: usize, flags: u32, p: *mut u8) -> usize {
-    // SAFETY: plain heap call.
-    unsafe { nt::RtlSizeHeap(h, flags, p) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn HeapValidate(h: usize, flags: u32, p: *mut u8) -> i32 {
-    // SAFETY: plain heap call.
-    i32::from(unsafe { nt::RtlValidateHeap(h, flags, p) })
-}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize {

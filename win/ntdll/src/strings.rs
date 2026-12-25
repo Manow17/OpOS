@@ -24,7 +24,7 @@ const STATUS_INVALID_PARAMETER_2: i32 = 0xC000_00F0u32 as i32;
 const STATUS_NAME_TOO_LONG: i32 = 0xC000_0106u32 as i32;
 
 /// The most characters a UNICODE_STRING and an ANSI_STRING hold before a NUL.
-const MOST_UNITS: usize = 0x7FFE;
+pub(crate) const MOST_UNITS: usize = 0x7FFE;
 const MOST_BYTES: usize = 0xFFFE;
 
 /// ANSI_STRING.
@@ -39,7 +39,7 @@ pub struct AnsiString {
 ///
 /// # Safety
 /// `p` is null or points at a string whose buffer holds its length.
-unsafe fn units<'a>(p: *const UnicodeString) -> &'a [u16] {
+pub(crate) unsafe fn units<'a>(p: *const UnicodeString) -> &'a [u16] {
     // SAFETY: the caller's contract.
     unsafe {
         match p.as_ref() {
@@ -67,7 +67,7 @@ unsafe fn bytes<'a>(p: *const AnsiString) -> &'a [u8] {
 ///
 /// # Safety
 /// `p` is null or ends with a NUL.
-unsafe fn count<T: Copy + Default + PartialEq>(p: *const T) -> usize {
+pub(crate) unsafe fn count<T: Copy + Default + PartialEq>(p: *const T) -> usize {
     if p.is_null() {
         return 0;
     }
@@ -164,7 +164,7 @@ pub unsafe extern "system" fn RtlFreeAnsiString(s: *mut AnsiString) {
 ///
 /// # Safety
 /// `out` is writable.
-unsafe fn create(out: *mut UnicodeString, text: &[u16], end: bool) -> i32 {
+pub(crate) unsafe fn create(out: *mut UnicodeString, text: &[u16], end: bool) -> i32 {
     let length = size_of_val(text);
     let maximum = length + if end { 2 } else { 0 };
     if maximum > usize::from(u16::MAX) {
@@ -300,9 +300,10 @@ fn widened(text: &[u8]) -> Vec<u16> {
     text.iter().map(|&b| nls::sb_to_wide(nls::ANSI, b)).collect()
 }
 
-/// UTF-16 text as ANSI, a `?` for what the code page has not.
+/// UTF-16 text as ANSI: the nearest character for what the code page has not,
+/// or a `?`.
 fn narrowed(text: &[u16]) -> impl Iterator<Item = u8> {
-    text.iter().map(|&c| nls::wide_to_sb(nls::ANSI, c).unwrap_or(b'?'))
+    text.iter().map(|&c| nls::nearest_sb(nls::ANSI, c).unwrap_or(b'?'))
 }
 
 /// # Safety

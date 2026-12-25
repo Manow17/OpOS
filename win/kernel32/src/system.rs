@@ -87,7 +87,7 @@ pub(crate) fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult {
     core::arch::x86_64::__cpuid_count(leaf, sub)
 }
 
-fn xgetbv0() -> u64 {
+pub(crate) fn xgetbv0() -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: only called when the CPU reports OSXSAVE.
     unsafe { core::arch::asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") hi, options(nomem, nostack)) };

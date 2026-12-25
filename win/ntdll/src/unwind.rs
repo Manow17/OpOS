@@ -3,7 +3,7 @@
 //! is `opos_rtl::unwind` (tested against Windows' own on the host); this is
 //! the glue to the loader's image table and to the CONTEXT record.
 
-use crate::{except, ldr};
+use crate::{dyntable, except, ldr};
 use core::arch::naked_asm;
 use opos_rtl::unwind::{self, Context, Function, Image, Locations, Memory, RSP, UNW_FLAG_NHANDLER};
 use opos_winabi::context as cx;
@@ -113,7 +113,8 @@ pub unsafe extern "system" fn RtlCaptureContext(context: *mut Context) {
 /// The RUNTIME_FUNCTION entry covering `pc` (null for code without one:
 /// leaf functions, and code in no loaded image). `*image_base` receives
 /// the base of the image containing `pc`, even when no entry covers it;
-/// it is left alone for a `pc` in no image (both as on Windows). Uses the
+/// it is left alone for a `pc` in no image (both as on Windows), unless a
+/// table that the program added has an entry (see [`dyntable`]). Uses the
 /// loader's lock-free image table, so it may run while any thread holds
 /// the loader lock. The history table is only a cache: unused.
 ///
@@ -121,12 +122,18 @@ pub unsafe extern "system" fn RtlCaptureContext(context: *mut Context) {
 /// `image_base` is writable or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn RtlLookupFunctionEntry(pc: u64, image_base: *mut u64, _history: usize) -> usize {
-    let Some(image) = ldr::image_of(pc) else { return 0 };
+    let (entry, base) = match ldr::image_of(pc) {
+        Some(image) => (unwind::lookup_entry(&Direct, &image, pc).unwrap_or(0), image.base),
+        None => match dyntable::lookup(&Direct, pc) {
+            Some(found) => found,
+            None => return 0,
+        },
+    };
     if !image_base.is_null() {
         // SAFETY: the caller's out pointer.
-        unsafe { image_base.write(image.base) };
+        unsafe { image_base.write(base) };
     }
-    unwind::lookup_entry(&Direct, &image, pc).map_or(0, |e| e as usize)
+    entry as usize
 }
 
 /// Undoes one frame: `context`, the context at `pc` in the function of
@@ -174,18 +181,22 @@ pub unsafe extern "system" fn RtlVirtualUnwind(
     handler as usize
 }
 
-/// What a stack walk that must not fault reads: the thread's stack and the
-/// loaded images. Anything else is refused (the walk ends there).
+/// What a stack walk that must not fault reads: the thread's stack, the
+/// loaded images, and what a table of the program's own refers to. Anything
+/// else is refused (the walk ends there).
 struct Bounded {
     low: u64,
     high: u64,
+    /// The base of the program's table in use; its numbers have 32 bits.
+    made: Option<u64>,
 }
 
 impl Memory for Bounded {
     fn read(&self, addr: u64, buf: &mut [u8]) -> Option<()> {
         let end = addr.checked_add(buf.len() as u64)?;
         let in_stack = addr >= self.low && end <= self.high;
-        if !in_stack && !ldr::image_of(addr).is_some_and(|i| end <= i.base + u64::from(i.size)) {
+        let in_made = self.made.is_some_and(|base| addr >= base && end - base <= 1 << 32);
+        if !in_stack && !in_made && !ldr::image_of(addr).is_some_and(|i| end <= i.base + u64::from(i.size)) {
             return None;
         }
         Direct.read(addr, buf)
@@ -199,7 +210,7 @@ impl Memory for Bounded {
 /// when any were stored. The walk ends at the thread's first frame (whose
 /// return address is 0), where the stack pointer leaves the thread's
 /// stack, or at a frame that cannot be undone; it reads only the stack and
-/// the loaded images, so it never faults. As measured on Windows: no limit
+/// the loaded images (and tables of the program's own), so it never faults. As measured on Windows: no limit
 /// on `skip + count` but the stack's depth, and the hash is left alone
 /// when nothing is stored.
 ///
@@ -215,12 +226,18 @@ pub unsafe extern "system" fn RtlCaptureStackBackTrace(skip: u32, count: u32, fr
     // its frame gives the caller's.
     let mut regs = unwind::Regs::from_context(&ctx.0);
     let (low, high) = except::stack_limits();
-    let mem = Bounded { low, high };
+    let mut mem = Bounded { low, high, made: None };
     let limit = count.min(u32::from(u16::MAX));
     let (mut index, mut stored, mut sum) = (0u32, 0u32, 0u32);
     while stored < limit {
         let pc = regs.rip;
-        let entry = ldr::image_of(pc).and_then(|image| Some((image, unwind::lookup_entry(&mem, &image, pc)?)));
+        let image = ldr::image_of(pc);
+        let made = if image.is_none() { dyntable::lookup(&Direct, pc) } else { None };
+        mem.made = made.map(|(_, base)| base);
+        let entry = match made {
+            Some((entry, base)) => Some((Image { base, size: 0, table: 0, count: 0 }, entry)),
+            None => image.and_then(|image| Some((image, unwind::lookup_entry(&mem, &image, pc)?))),
+        };
         if let Some((image, at)) = entry {
             let Some(f) = unwind::function_at(&mem, at) else { break };
             if unwind::virtual_unwind(UNW_FLAG_NHANDLER, &image, pc, f, &mut regs, None, &mem).is_err() {

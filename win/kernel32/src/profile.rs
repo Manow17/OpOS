@@ -331,3 +331,73 @@ pub unsafe extern "system" fn WritePrivateProfileSectionA(name: *const u8, lines
     });
     change(&narrow(file).unwrap_or_default(), |ini| ini.set_section(&narrow(name).unwrap_or_default(), new.as_deref()))
 }
+
+// ----------------------------------------------------------- win.ini ----
+
+/// No name: [`File::open`] takes [`WIN_INI`].
+const NONE_W: *const u16 = &0;
+const NONE_A: *const u8 = &0;
+
+/// # Safety
+/// As [`GetPrivateProfileStringW`].
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfileStringW(section: *const u16, key: *const u16, default: *const u16, buf: *mut u16, size: u32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { GetPrivateProfileStringW(section, key, default, buf, size, NONE_W) }
+}
+
+/// # Safety
+/// As [`GetPrivateProfileStringW`].
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfileStringA(section: *const u8, key: *const u8, default: *const u8, buf: *mut u8, size: u32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { GetPrivateProfileStringA(section, key, default, buf, size, NONE_A) }
+}
+
+/// # Safety
+/// The strings are null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfileIntW(section: *const u16, key: *const u16, default: i32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { GetPrivateProfileIntW(section, key, default, NONE_W) }
+}
+
+/// # Safety
+/// The strings are null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfileIntA(section: *const u8, key: *const u8, default: i32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { GetPrivateProfileIntA(section, key, default, NONE_A) }
+}
+
+/// # Safety
+/// `name` ends with a NUL; `buf` has `size` units.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfileSectionW(name: *const u16, buf: *mut u16, size: u32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { GetPrivateProfileSectionW(name, buf, size, NONE_W) }
+}
+
+/// # Safety
+/// `name` ends with a NUL; `buf` has `size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProfileSectionA(name: *const u8, buf: *mut u8, size: u32) -> u32 {
+    // SAFETY: the caller's contract.
+    unsafe { GetPrivateProfileSectionA(name, buf, size, NONE_A) }
+}
+
+/// # Safety
+/// The strings are null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WriteProfileStringW(section: *const u16, key: *const u16, value: *const u16) -> i32 {
+    // SAFETY: the caller's contract.
+    unsafe { WritePrivateProfileStringW(section, key, value, NONE_W) }
+}
+
+/// # Safety
+/// The strings are null or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn WriteProfileStringA(section: *const u8, key: *const u8, value: *const u8) -> i32 {
+    // SAFETY: the caller's contract.
+    unsafe { WritePrivateProfileStringA(section, key, value, NONE_A) }
+}

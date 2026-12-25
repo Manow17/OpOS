@@ -73,7 +73,7 @@ fn has_amd_topology() -> bool {
     cpuid(0x8000_0000, 0).eax >= 0x8000_001E && cpuid(0x8000_0001, 0).ecx & (1 << 22) != 0
 }
 
-fn threads_per_core() -> u32 {
+pub(crate) fn threads_per_core() -> u32 {
     let last = cpuid(0, 0).eax;
     let by_level = if last >= 0xB { cpuid(0xB, 0).ebx & 0xFFFF } else { 0 };
     let threads = if by_level != 0 {

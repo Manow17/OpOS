@@ -178,6 +178,12 @@ pub extern "system" fn SetProcessWorkingSetSizeEx(process: usize, minimum: usize
     1
 }
 
+/// The most VirtualLock takes: what the smallest working set leaves when a
+/// few pages of the program's are in it (measured: 44 of 50).
+pub(crate) fn lockable_bytes() -> usize {
+    MINIMUM.load(Ordering::Relaxed).saturating_sub(6 * PAGE)
+}
+
 /// Pages leave a working set only to be paged out, which OpOS does not do; the
 /// program sees no difference.
 #[unsafe(no_mangle)]

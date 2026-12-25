@@ -8,12 +8,13 @@
 //! length with the NUL, and ERROR_BUFFER_OVERFLOW from GetComputerName but
 //! ERROR_MORE_DATA from GetComputerNameEx.
 
-use crate::error::{ERROR_INVALID_PARAMETER, SetLastError};
+use crate::error::{ERROR_INVALID_PARAMETER, SetLastError, refuse};
 use crate::nls::to_ansi;
 use crate::nt::{self, ObjectAttributes, UnicodeString};
 use crate::out::sized;
 use alloc::vec::Vec;
 
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_MORE_DATA: u32 = 234;
 
@@ -115,4 +116,15 @@ pub unsafe extern "system" fn GetComputerNameExW(kind: u32, buf: *mut u16, size:
 pub unsafe extern "system" fn GetComputerNameExA(kind: u32, buf: *mut u8, size: *mut u32) -> i32 {
     // SAFETY: the caller's contract.
     name(kind).map_or(0, |n| unsafe { sized(&to_ansi(&n), buf, size, ERROR_MORE_DATA) })
+}
+
+/// The name is the administrator's to set, in the settings; Windows refuses a
+/// program without those rights in the same way.
+///
+/// # Safety
+/// `name` is null or ends with a NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn SetComputerNameExW(kind: u32, name: *const u16) -> i32 {
+    // The physical names are the ones that can be set, but for the full one.
+    refuse(if name.is_null() || !(4..=6).contains(&kind) { ERROR_INVALID_PARAMETER } else { ERROR_ACCESS_DENIED })
 }

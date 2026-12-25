@@ -1,6 +1,6 @@
 //! What programs ask of the system before they use a part of it: whether an
-//! API set is there, whether an old fault is kept for them, and Windows
-//! Error Reporting, which OpOS does not have.
+//! API set is there, and whether an old fault is kept for them. (Windows Error
+//! Reporting's other functions are in `wer`.)
 
 const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
 
@@ -25,7 +25,7 @@ pub extern "system" fn QuirkIsEnabled(_quirk: usize) -> i32 {
     0
 }
 
-/// Functions of Windows Error Reporting that all fail: no report is made.
+/// More about the program for its crash report, which nobody makes.
 macro_rules! no_reports {
     ($($name:ident)*) => {$(
         #[unsafe(no_mangle)]
@@ -35,11 +35,4 @@ macro_rules! no_reports {
     )*};
 }
 
-no_reports! {
-    WerGetFlags WerSetFlags
-    WerRegisterFile WerUnregisterFile
-    WerRegisterMemoryBlock WerUnregisterMemoryBlock
-    WerRegisterCustomMetadata WerUnregisterCustomMetadata
-    WerRegisterExcludedMemoryBlock WerUnregisterExcludedMemoryBlock
-    WerRegisterRuntimeExceptionModule WerUnregisterRuntimeExceptionModule
-}
+no_reports!(WerRegisterCustomMetadata WerUnregisterCustomMetadata);

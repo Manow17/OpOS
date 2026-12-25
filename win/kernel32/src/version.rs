@@ -10,7 +10,8 @@
 //! and minor version and the service pack as one number, whose parts count
 //! only up to the first that differs; the condition is that of the first
 //! part, or of the next as long as they are VER_EQUAL. The build, platform,
-//! product type and suites are looked at each for itself.
+//! product type and suites are looked at each for itself. VerLanguageName
+//! cuts a name that is too long (k32query.c).
 
 use crate::error::{GetLastError, SetLastError};
 use crate::out::ERROR_INSUFFICIENT_BUFFER;
@@ -18,6 +19,7 @@ use crate::resource::{FindResourceW, LoadResource, SizeofResource};
 use core::cmp::Ordering;
 use core::sync::atomic::{self, AtomicU32};
 use opos_rtl::condition;
+use opos_rtl::locale::by_lcid;
 use opos_rtl::manifest::{Known, newest_known};
 use opos_winabi::peb as P;
 
@@ -228,4 +230,82 @@ pub unsafe extern "system" fn VerifyVersionInfoW(info: *const OsVersionInfo<u16>
 pub unsafe extern "system" fn VerifyVersionInfoA(info: *const OsVersionInfo<u8>, what: u32, mask: u64) -> i32 {
     // SAFETY: the caller's contract.
     unsafe { verify(info, what, mask) }
+}
+
+// ------------------------------------------------------------- names ----
+
+/// The name of a language as a file's version information gives it.
+fn language_name(language: u32) -> alloc::string::String {
+    /// What is said of a number that is no language's.
+    const NEUTRAL: &str = "Language Neutral";
+    const INVARIANT: u16 = 0x7F;
+    // LANG_NEUTRAL with SUBLANG_DEFAULT, SUBLANG_SYS_DEFAULT: the user's.
+    const USER: u16 = 0x400;
+    const SYSTEM: u16 = 0x800;
+    const ENGLISH_US: u32 = 0x409;
+    const SPANISH_MODERN: u16 = 0xC0A;
+    let id = language as u16;
+    let of = |lcid: u32| by_lcid(lcid).map_or(NEUTRAL.into(), |l| alloc::format!("{} ({})", l.language, l.country));
+    match id {
+        0 => NEUTRAL.into(),
+        INVARIANT => "Invariant Language (Invariant Country)".into(),
+        USER => "Process Default Language".into(),
+        SYSTEM => of(ENGLISH_US),
+        SPANISH_MODERN => "Spanish (Spain, International Sort)".into(),
+        // Without a country: the language alone.
+        1..0x400 => by_lcid(u32::from(id) | 0x400).map_or(NEUTRAL.into(), |l| l.language.into()),
+        _ => of(id.into()),
+    }
+}
+
+/// Gives as much of a name as fits, and its length.
+///
+/// # Safety
+/// `out` is null or has `size` units.
+unsafe fn give_name<T: Copy + Default>(name: &[T], out: *mut T, size: u32) -> u32 {
+    if out.is_null() || size == 0 {
+        return 0;
+    }
+    let n = name.len().min(size as usize - 1);
+    // SAFETY: `n` units and the NUL fit.
+    unsafe {
+        core::ptr::copy_nonoverlapping(name.as_ptr(), out, n);
+        out.add(n).write(T::default());
+    }
+    n as u32
+}
+
+/// # Safety
+/// `out` is null or has `size` units.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VerLanguageNameW(language: u32, out: *mut u16, size: u32) -> u32 {
+    let name: alloc::vec::Vec<u16> = language_name(language).encode_utf16().collect();
+    // SAFETY: the caller's contract.
+    unsafe { give_name(&name, out, size) }
+}
+
+/// # Safety
+/// `out` is null or has `size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn VerLanguageNameA(language: u32, out: *mut u8, size: u32) -> u32 {
+    // The names are ASCII.
+    // SAFETY: the caller's contract.
+    unsafe { give_name(language_name(language).as_bytes(), out, size) }
+}
+
+/// The edition that a program written for version `major`.`minor` knows; none
+/// existed before version 6.
+///
+/// # Safety
+/// `product` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetProductInfo(major: u32, _minor: u32, _sp_major: u32, _sp_minor: u32, product: *mut u32) -> i32 {
+    const PRODUCT_PROFESSIONAL: u32 = 0x30;
+    if product.is_null() {
+        return 0;
+    }
+    let known = major >= 6;
+    // SAFETY: the caller's contract.
+    unsafe { product.write_unaligned(if known { PRODUCT_PROFESSIONAL } else { 0 }) };
+    known.into()
 }

@@ -5,6 +5,7 @@
 
 use crate::sys::call;
 use opos_winabi::sys::*;
+use opos_winabi::user::ATOM;
 
 macro_rules! services {
     ($($name:ident = $num:ident ($($a:ident),*);)*) => {$(
@@ -51,6 +52,8 @@ services! {
     NtCreateThreadEx = NT_CREATE_THREAD_EX(out, access, attributes, process, start, argument, flags, zero_bits, stack_commit, stack_reserve, attribute_list);
     NtResumeThread = NT_RESUME_THREAD(thread, previous);
     NtSuspendThread = NT_SUSPEND_THREAD(thread, previous);
+    NtGetContextThread = NT_GET_CONTEXT_THREAD(thread, context);
+    NtSetContextThread = NT_SET_CONTEXT_THREAD(thread, context);
     NtQueueApcThread = NT_QUEUE_APC_THREAD(thread, routine, argument1, argument2, argument3);
     NtTestAlert = NT_TEST_ALERT();
     NtContinue = NT_CONTINUE(context, test_alert);
@@ -88,7 +91,7 @@ services! {
     NtQueryAttributesFile = NT_QUERY_ATTRIBUTES_FILE(attributes, info);
     NtQueryFullAttributesFile = NT_QUERY_FULL_ATTRIBUTES_FILE(attributes, info);
     OpCreatePipe = OP_CREATE_PIPE(read, write, size, attributes);
-    OpCreateUserProcess = OP_CREATE_USER_PROCESS(process, thread, image, parameters, flags, client_id);
+    OpCreateUserProcess = OP_CREATE_USER_PROCESS(process, thread, image, parameters, flags, client_id, family);
     NtCreateKey = NT_CREATE_KEY(out, access, attributes, title_index, class, options, disposition);
     NtOpenKey = NT_OPEN_KEY(out, access, attributes);
     NtDeleteKey = NT_DELETE_KEY(key);
@@ -109,6 +112,27 @@ services! {
     NtCancelSynchronousIoFile = NT_CANCEL_SYNCHRONOUS_IO_FILE(thread, request, iosb);
     NtLockFile = NT_LOCK_FILE(file, event, apc, apc_context, iosb, offset, length, key, fail_immediately, exclusive);
     NtUnlockFile = NT_UNLOCK_FILE(file, iosb, offset, length, key);
+    NtNotifyChangeDirectoryFile = NT_NOTIFY_CHANGE_DIRECTORY_FILE(file, event, apc, apc_context, iosb, buffer, length, filter, tree);
+    NtNotifyChangeKey = NT_NOTIFY_CHANGE_KEY(key, event, apc, apc_context, iosb, filter, tree, buffer, length, asynchronous);
+    NtLockVirtualMemory = NT_LOCK_VIRTUAL_MEMORY(process, base, size, kind);
+    NtUnlockVirtualMemory = NT_UNLOCK_VIRTUAL_MEMORY(process, base, size, kind);
+    NtCreateJobObject = NT_CREATE_JOB_OBJECT(out, access, attributes);
+    NtOpenJobObject = NT_OPEN_JOB_OBJECT(out, access, attributes);
+    NtAssignProcessToJobObject = NT_ASSIGN_PROCESS_TO_JOB_OBJECT(job, process);
+    NtTerminateJobObject = NT_TERMINATE_JOB_OBJECT(job, status);
+    NtIsProcessInJob = NT_IS_PROCESS_IN_JOB(process, job);
+    NtQueryInformationJobObject = NT_QUERY_INFORMATION_JOB_OBJECT(job, class, buffer, length, out_length);
+    NtSetInformationJobObject = NT_SET_INFORMATION_JOB_OBJECT(job, class, buffer, length);
+    NtQueryEvent = NT_QUERY_EVENT(event, class, buffer, length, out_length);
+    NtQueryMutant = NT_QUERY_MUTANT(mutant, class, buffer, length, out_length);
+    NtQuerySemaphore = NT_QUERY_SEMAPHORE(semaphore, class, buffer, length, out_length);
+    NtQueryTimer = NT_QUERY_TIMER(timer, class, buffer, length, out_length);
+    NtAllocateLocallyUniqueId = NT_ALLOCATE_LOCALLY_UNIQUE_ID(luid);
+    NtOpenDirectoryObject = NT_OPEN_DIRECTORY_OBJECT(out, access, attributes);
+    NtQueryDirectoryObject = NT_QUERY_DIRECTORY_OBJECT(directory, buffer, length, single, restart, position, out_length);
+    NtOpenSymbolicLinkObject = NT_OPEN_SYMBOLIC_LINK_OBJECT(out, access, attributes);
+    NtQuerySymbolicLinkObject = NT_QUERY_SYMBOLIC_LINK_OBJECT(link, target, out_length);
+    OpAtom = ATOM(table, op, name, length, buffer, out);
 }
 
 /// NtOpenFile: NtCreateFile with FILE_OPEN and no allocation size,

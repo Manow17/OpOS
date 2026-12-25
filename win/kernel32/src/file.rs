@@ -65,7 +65,7 @@ pub extern "system" fn CloseHandle(h: usize) -> i32 {
 
 // ------------------------------------------------------------ opening ----
 
-use crate::nt::{NtCreateFile, NtFlushBuffersFile, NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile, ObjectAttributes, UnicodeString};
+use crate::nt::{NtCreateFile, NtFlushBuffersFile, NtQueryInformationFile, NtQueryVolumeInformationFile, NtSetInformationFile, ObjectAttributes, RtlSetCurrentDirectory_U, UnicodeString};
 use crate::path::{PathError, nt_path};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -503,7 +503,7 @@ pub extern "system" fn GetFileType(h: usize) -> u32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetFullPathNameW(name: *const u16, size: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32 {
-    let full = match crate::path::full_path(wide_z(name)) {
+    let (full, part) = match crate::path::full_name(wide_z(name)) {
         Ok(p) => p,
         Err(e) => {
             path_error(e);
@@ -518,11 +518,7 @@ pub unsafe extern "system" fn GetFullPathNameW(name: *const u16, size: u32, buf:
         core::ptr::copy_nonoverlapping(full.as_ptr(), buf, full.len());
         buf.add(full.len()).write(0);
         if !file_part.is_null() {
-            let fp = full.iter().rposition(|&c| c == u16::from(b'\\')).map(|i| i + 1);
-            file_part.write(match fp {
-                Some(i) if i < full.len() => buf.add(i),
-                _ => core::ptr::null_mut(),
-            });
+            file_part.write(part.map_or(core::ptr::null_mut(), |i| buf.add(i)));
         }
     }
     full.len() as u32
@@ -537,7 +533,7 @@ pub unsafe extern "system" fn GetFullPathNameA(name: *const u8, size: u32, buf: 
         return 0;
     }
     let w = ansi_arg(name);
-    let full = match crate::path::full_path(wide_z(w.as_ptr())) {
+    let (full, part) = match crate::path::full_name(wide_z(w.as_ptr())) {
         Ok(p) => p,
         Err(e) => {
             path_error(e);
@@ -553,11 +549,7 @@ pub unsafe extern "system" fn GetFullPathNameA(name: *const u8, size: u32, buf: 
         core::ptr::copy_nonoverlapping(a.as_ptr(), buf, a.len());
         buf.add(a.len()).write(0);
         if !file_part.is_null() {
-            let fp = a.iter().rposition(|&c| c == b'\\').map(|i| i + 1);
-            file_part.write(match fp {
-                Some(i) if i < a.len() => buf.add(i),
-                _ => core::ptr::null_mut(),
-            });
+            file_part.write(part.map_or(core::ptr::null_mut(), |i| buf.add(crate::nls::to_ansi(&full[..i]).len())));
         }
     }
     a.len() as u32
@@ -758,34 +750,12 @@ pub extern "system" fn GetCurrentDirectoryA(size: u32, buf: *mut u8) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn SetCurrentDirectoryW(name: *const u16) -> i32 {
-    let mut full = match crate::path::full_path(wide_z(name)) {
-        Ok(p) => p,
-        Err(e) => {
-            path_error(e);
-            return 0;
-        }
-    };
-    // It must be an existing directory.
-    match open(&full, SYNCHRONIZE | 0x1, 0x7, 1, 0x20 | 0x1, 0, false) {
-        Ok((h, _)) => {
-            CloseHandle(h);
-        }
-        Err(-1) => return 0,
-        Err(s) => return fail(s),
-    }
-    if full.last() != Some(&u16::from(b'\\')) {
-        full.push(u16::from(b'\\'));
-    }
-    full.push(0);
-    let len = full.len() - 1;
-    let buf = full.leak().as_mut_ptr();
-    // SAFETY: the CURDIR in the process parameters (the old string is left
-    // allocated: other threads may still be reading it).
-    unsafe {
-        let us = params().add(PP::CURRENT_DIRECTORY) as *mut UnicodeString;
-        us.write(UnicodeString { length: (len * 2) as u16, maximum: (len * 2 + 2) as u16, buffer: buf });
-    }
-    1
+    let name = wide_z(name);
+    let length = (name.len() * 2).min(usize::from(u16::MAX)) as u16;
+    let name = UnicodeString { length, maximum: length, buffer: name.as_ptr() };
+    // SAFETY: a string, which is only read.
+    let s = unsafe { RtlSetCurrentDirectory_U(&name) };
+    if s < 0 { fail(s) } else { 1 }
 }
 
 #[unsafe(no_mangle)]

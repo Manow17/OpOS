@@ -165,11 +165,11 @@ pub unsafe extern "system" fn ReadFile(h: usize, buf: *mut u8, len: u32, read: *
 /// LPOVERLAPPED_COMPLETION_ROUTINE.
 type CompletionRoutine = unsafe extern "system" fn(u32, u32, *mut Overlapped);
 
-/// The APC routine of ReadFileEx and WriteFileEx (Windows'
-/// BasepIoCompletion): calls the caller's completion routine with the
+/// The APC routine of ReadFileEx, WriteFileEx and ReadDirectoryChangesW
+/// (Windows' BasepIoCompletion): calls the caller's completion routine with the
 /// error (0 unless the status is an error), the bytes moved and the
 /// OVERLAPPED (whose first field is the status block).
-unsafe extern "system" fn io_completion(routine: usize, iosb: *mut IoStatus, _reserved: usize) {
+pub(crate) unsafe extern "system" fn io_completion(routine: usize, iosb: *mut IoStatus, _reserved: usize) {
     // SAFETY: the kernel passes the status block it completed.
     let (status, n) = unsafe { ((*iosb).status as i32, (*iosb).information as u32) };
     let error = if nt_error(status) { from_status(status) } else { 0 };

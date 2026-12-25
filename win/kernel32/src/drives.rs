@@ -7,7 +7,7 @@
 //! a device, or a volume without the separator behind it,
 //! ERROR_INVALID_FUNCTION.
 
-use crate::error::{ERROR_INVALID_HANDLE, GetLastError, SetLastError, from_status, refuse};
+use crate::error::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, GetLastError, SetLastError, from_status, refuse};
 use crate::file::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, SYNCHRONIZE, ansi_arg, basic_of, open, wide_z};
 use crate::fileinfo::{class, query_volume};
 use crate::path::{current_dir, full_path, is_blank, is_sep, upper};
@@ -16,6 +16,7 @@ use crate::volume::{error_of, is_raw, root_len};
 use alloc::vec::Vec;
 
 const ERROR_INVALID_FUNCTION: u32 = 1;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 const FILE_LIST_DIRECTORY: u32 = 0x1;
@@ -216,6 +217,38 @@ pub unsafe extern "system" fn QueryDosDeviceA(name: *const u8, out: *mut u8, siz
     let list = devices(name.as_ref().map(|n| wide_z(n.as_ptr())));
     // SAFETY: the caller's contract.
     unsafe { give_list(list.map(|l| crate::nls::to_ansi(&l)), out, size) }
+}
+
+/// Gives a device a name. Programs cannot here (ERROR_ACCESS_DENIED), and so
+/// there is none to take away: Windows says so only if a target is given.
+///
+/// # Safety
+/// The strings are null or end with a NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DefineDosDeviceW(flags: u32, name: *const u16, target: *const u16) -> i32 {
+    const DDD_REMOVE_DEFINITION: u32 = 2;
+    /// RAW_TARGET_PATH, REMOVE_DEFINITION, EXACT_MATCH_ON_REMOVE,
+    /// NO_BROADCAST_SYSTEM, LUID_BROADCAST_DRIVE.
+    const DDD_FLAGS: u32 = 0x1F;
+    let remove = flags & DDD_REMOVE_DEFINITION != 0;
+    if flags & !DDD_FLAGS != 0 || name.is_null() || target.is_null() && !remove {
+        return refuse(ERROR_INVALID_PARAMETER);
+    }
+    if !remove || target_of(wide_z(name)).is_ok() {
+        return refuse(ERROR_ACCESS_DENIED);
+    }
+    if target.is_null() { 1 } else { refuse(ERROR_FILE_NOT_FOUND) }
+}
+
+/// # Safety
+/// As [`DefineDosDeviceW`].
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DefineDosDeviceA(flags: u32, name: *const u8, target: *const u8) -> i32 {
+    let wide = |s: *const u8| (!s.is_null()).then(|| ansi_arg(s));
+    let (name, target) = (wide(name), wide(target));
+    let at = |s: &Option<Vec<u16>>| s.as_ref().map_or(core::ptr::null(), |s| s.as_ptr());
+    // SAFETY: the converted strings.
+    unsafe { DefineDosDeviceW(flags, at(&name), at(&target)) }
 }
 
 // ------------------------------------------------------------- space ----
