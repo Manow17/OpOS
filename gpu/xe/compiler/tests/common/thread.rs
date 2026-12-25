@@ -108,7 +108,7 @@ impl Program for Compiled {
         let s = &self.shader;
         // SAFETY: a call has what the shader declares.
         let inputs = unsafe { copy(call.inputs, 4 * s.inputs.len()) };
-        let system = unsafe { copy(call.system, SysValue::LaneAlive as usize + 1) };
+        let system = unsafe { copy(call.system, opos_shader::SYSTEM_VALUES) };
         let root = unsafe { copy(call.root, opos_gputypes::ROOT_WORDS) };
         let from = if self.lanes == 8 { 0 } else { 4 };
         let mut regs: Registers = core::array::from_fn(|r| core::array::from_fn(|b| (r * 7 + b * 13) as u8 | 0x80));

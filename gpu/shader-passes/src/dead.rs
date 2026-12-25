@@ -1,6 +1,10 @@
 //! The walk back: what nobody reads goes. Needed is what does something, what
 //! that reads, and the blocks around it; a variable is written for the reads
-//! that come after, up to the next write.
+//! that come after, up to the next write. Those are its own lane's: ReadLane takes
+//! what another lane has read already.
+//!
+//! A loop that is needed keeps each Break and Continue, and they the Ifs around
+//! them, so the lanes in what is left are those that were there.
 
 use crate::forward::header;
 use crate::kind::{Bits, made, pure};

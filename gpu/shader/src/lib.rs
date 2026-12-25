@@ -23,7 +23,8 @@ mod text;
 mod visit;
 
 pub use build::Builder;
+pub use interpret::reach;
 pub use check::{check, plain};
 pub use opos_gputypes::shader::*;
-pub use text::{read, write};
+pub use text::{SYSTEM_VALUES, read, write};
 pub use visit::{blocks, uses, uses_mut};

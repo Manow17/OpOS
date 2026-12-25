@@ -1,7 +1,7 @@
 //! A program that never runs, with a device of the software adapter and
 //! windows: the tests make its calls.
 
-use super::super::gpu::rig::{Memory, Nothing, Program, failed, make, soon};
+use super::super::gpu::rig::{Memory, Nothing, Program, failed, make, make_with, soon};
 use super::{TestResult, check};
 use crate::gpu::{abi, adapter, chain};
 use crate::gui::queue;
@@ -56,7 +56,10 @@ pub fn present(chain: u32, serial: u64, interval: u32, ready: (u64, u64)) -> abi
 
 impl Stage {
     pub fn new() -> Result<Stage, String> {
-        let program = Program::new()?;
+        Stage::of(Program::new()?)
+    }
+
+    pub fn of(program: Arc<Program>) -> Result<Stage, String> {
         let device = Stage::open(&program)?;
         Ok(Stage { program, device })
     }
@@ -119,6 +122,21 @@ impl Stage {
         Ok((how, memory))
     }
 
+    /// A chain of three pictures of `size` that a screen can show.
+    pub fn large(&self, window: &Window, size: [u32; 2]) -> Result<Presenter, String> {
+        let stride = (4 * size[0]).next_multiple_of(64);
+        let pages = (u64::from(stride) * u64::from(size[1])).div_ceil(PAGE_SIZE);
+        let memory = make_with(&self.program, self.device, 3 * pages, abi::MEMORY_SCREEN).map_err(failed("MEMORY"))?;
+        let mut how = abi::NewChain::zeroed();
+        (how.window, how.width, how.height, how.stride, how.format, how.buffers) = (window.handle, size[0], size[1], stride, 88, 3);
+        for i in 0..3 {
+            (how.memory[i], how.offset[i]) = (memory.handle, i as u64 * pages * PAGE_SIZE);
+        }
+        how.released = self.fence()?;
+        let new: abi::ChainId = self.call(abi::CHAIN, &how).map_err(failed("CHAIN"))?;
+        Ok(Presenter { program: self.program.clone(), device: self.device, how, chain: new.chain, released: how.released, memory })
+    }
+
     pub fn chain(&self, window: &Window) -> Result<Presenter, String> {
         let (how, memory) = self.asks(window)?;
         let new: abi::ChainId = self.call(abi::CHAIN, &how).map_err(failed("CHAIN"))?;
@@ -127,6 +145,13 @@ impl Stage {
 }
 
 impl Presenter {
+    /// Fills the picture of present `serial` with one colour.
+    pub fn paint(&self, serial: u64, color: u32) {
+        let from = self.how.offset[(serial % 3) as usize] / 8;
+        let words = u64::from(self.how.stride) * u64::from(self.how.height) / 8;
+        (from..from + words).for_each(|i| self.memory.set(i as usize, u64::from(color) << 32 | u64::from(color)));
+    }
+
     /// Presents picture `serial`, ready at the point.
     pub fn present(&self, serial: u64, interval: u32, ready: (u64, u64)) -> Result<(), NtStatus> {
         self.tell(&present(self.chain, serial, interval, ready))
@@ -162,6 +187,14 @@ impl Compositor {
 
     pub fn release(&self, chain: u32, serial: u64) -> Result<(), NtStatus> {
         self.0.tell(abi::RELEASE, &abi::Release { chain, reserved: 0, serial })
+    }
+
+    /// Has the screen show the picture itself.
+    pub fn scan(&self, s: &abi::Shown, rects: &[[i32; 4]]) -> Result<(), NtStatus> {
+        let mut how = abi::Scan::zeroed();
+        (how.chain, how.buffer, how.serial, how.count) = (s.chain, s.buffer, s.serial, rects.len() as u32);
+        how.damage[..rects.len()].copy_from_slice(rects);
+        self.0.tell(abi::SCAN, &how)
     }
 
     pub fn look(&self, chain: u32, buffer: u32) -> Result<abi::NewHandle, NtStatus> {

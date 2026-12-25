@@ -41,7 +41,7 @@ macro_rules! plain {
     };
 }
 
-plain!(u8, u32, i32, u64);
+plain!(u8, u32, i32, u64, [i32; 4]);
 plain!(
     audio::Output,
     audio::Outputs,
@@ -90,6 +90,11 @@ plain!(
     gpu::Shown,
     gpu::Release,
     gpu::Look,
+    gpu::Scan,
+    gpu::Places,
+    gpu::Place,
+    gpu::Priority,
+    gpu::Game,
     gui::PresentMemory,
     gui::Mode,
 );

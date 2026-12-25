@@ -5,29 +5,32 @@
 //!  what a program or the compositor says, checked   here
 //!  whose picture shows, and which are free again    chain/turns.rs
 //!  the table, the windows' links, the clock         chain/live.rs
+//!  where a window inside another shows its picture  chain/places.rs
 //! ```
 //!
 //! A program makes a chain (CHAIN) and presents its pictures (PRESENT); the
 //! display's owner asks for the one that is due (SHOWN), for its section
 //! (LOOK), and says what it is done with (RELEASE). A picture is the
 //! program's again when `released` says so: when another shows and the
-//! compositor has let go of it.
+//! compositor has let go of it, and the screen, if it read it itself (SCAN).
 //!
 //! Without a compositor nobody holds a picture, and presents have their
 //! turns all the same. A program that hangs stands in nobody's way: its
 //! chain keeps the last picture that was ready.
 
 mod live;
+mod places;
 pub mod turns;
 
 #[allow(unused_imports)] // the self-tests
 pub use live::{MAX_CHAINS, STAND_IN, count};
-pub use live::{Links, device_ending, of_window};
+pub use live::{Links, device_ending, looker, looks, of_window};
+pub use places::{places, thin_out};
 use live::{Chain, find};
 
 use super::share::{Kind, Share};
 use super::{Handle, abi, fence_of, fits, get, give, memory_of, nothing, put};
-use crate::gui::wm::{DESKTOP, WM};
+use crate::gui::wm::WM;
 use crate::mm::pmm;
 use crate::mm::section::DataSection;
 use crate::ntstatus::*;
@@ -45,7 +48,8 @@ const MAX_SIDE: u32 = 16384;
 const ALIGNED: u32 = 64;
 const GENERIC_READ: u32 = 0x8000_0000;
 
-/// The device's calls CHAIN, PRESENT, SHOWN, RELEASE and LOOK.
+/// The device's calls CHAIN, PRESENT, SHOWN, RELEASE, LOOK, SCAN
+/// and PLACES.
 pub fn ioctl(h: &Handle, p: &Arc<Process>, code: u32, inp: &[u8], out: &mut [u8]) -> Result<usize, NtStatus> {
     match code {
         abi::CHAIN => {
@@ -82,6 +86,18 @@ pub fn ioctl(h: &Handle, p: &Arc<Process>, code: u32, inp: &[u8], out: &mut [u8]
             let object = Arc::new(SectionObject::Data(section));
             let handle = give(p, Object::Section(Arc::new(SectionHandle { object, access: map_access(GENERIC_READ) })))?;
             put(out, &abi::NewHandle { handle, size })
+        }
+        abi::SCAN => {
+            let how: abi::Scan = get(inp)?;
+            nothing(out)?;
+            the_owner(p)?;
+            find(how.chain).filter(|_| how.reserved == 0).ok_or(INVALID_PARAMETER)?.scan(p.pid, &how)?;
+            Ok(0)
+        }
+        abi::PLACES => {
+            nothing(inp)?;
+            the_owner(p)?;
+            places(out)
         }
         _ => Err(INVALID_DEVICE_REQUEST),
     }
@@ -133,10 +149,6 @@ fn new(h: &Handle, p: &Arc<Process>, how: abi::NewChain) -> Result<u32, NtStatus
         if w.pid != p.pid {
             return Err(ACCESS_DENIED);
         }
-        // The compositor knows top-level windows only.
-        if w.parent != DESKTOP {
-            return Err(NOT_SUPPORTED);
-        }
     }
     if !pmm::user_headroom(4) {
         return Err(INSUFFICIENT_RESOURCES);
@@ -162,6 +174,7 @@ fn present(h: &Handle, p: &Arc<Process>, how: &abi::Present) -> Result<(), NtSta
         return Err(INSUFFICIENT_RESOURCES);
     }
     let share = Share::new(p.pid, Kind::Event)?;
-    let present = Present { serial: how.serial, buffer: how.buffer, interval: how.interval, damage: damage.to_vec() };
+    let flips = how.flags & abi::PRESENT_NO_FLIP == 0;
+    let present = Present { serial: how.serial, buffer: how.buffer, interval: how.interval, flips, damage: damage.to_vec() };
     chain.present(&h.waits, present, ready, share)
 }

@@ -5,14 +5,15 @@ use crate::compute::Compute;
 use crate::grid::{self, Copy, Grid, Resolve, Texel, plane, pointer};
 use crate::pipeline::{Graphics, Root};
 use crate::sys;
+use crate::watch::{Watch, Watched};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, Ordering};
 use opos_gputypes::backend::{Crew, Ready};
 use opos_gputypes::{Command, Error, Format, IndirectArg, Pipeline, QueryKind, ROOT_WORDS, Viewport};
 use opos_raster::{Counts, Drawing, Plane, Stream};
+use opos_shader::run::Program;
 use opos_texture::HELP;
 
 /// The place of Direct3D 11's CSInvocations among the statistics.
@@ -88,15 +89,15 @@ impl List {
         Ok(List { steps })
     }
 
-    /// Runs it, up to the step under way when `stop` is set.
+    /// Runs it, up to the step under way when it is stopped.
     ///
     /// # Safety
     /// What the list names is there, and nobody touches it in a way the
     /// layer's fences and barriers do not order.
-    pub unsafe fn run(&self, crew: &dyn Crew, stop: &AtomicBool) -> Result<(), Error> {
-        let mut state = State::new(crew, stop);
+    pub unsafe fn run(&self, crew: &dyn Crew, watch: &Watch) -> Result<(), Error> {
+        let mut state = State::new(crew, watch);
         for step in &self.steps {
-            if stop.load(Ordering::Relaxed) {
+            if watch.stopped() {
                 break;
             }
             // SAFETY: the caller's promise.
@@ -153,7 +154,7 @@ fn translate(command: &Command) -> Result<Option<Step>, Error> {
 /// What is set while a list runs.
 struct State<'a> {
     crew: &'a dyn Crew,
-    stop: &'a AtomicBool,
+    watch: &'a Watch,
     graphics: Option<&'a Graphics>,
     compute: Option<&'a Compute>,
     /// Of graphics and of compute.
@@ -199,11 +200,11 @@ fn indices(address: u64, size: u32, wide: bool) -> Option<(Stream, bool)> {
 }
 
 impl<'a> State<'a> {
-    fn new(crew: &'a dyn Crew, stop: &'a AtomicBool) -> State<'a> {
+    fn new(crew: &'a dyn Crew, watch: &'a Watch) -> State<'a> {
         let root = Root { words: [0; ROOT_WORDS], views: core::ptr::null(), samplers: core::ptr::null() };
         State {
             crew,
-            stop,
+            watch,
             graphics: None,
             compute: None,
             root: [root.clone(), root],
@@ -300,10 +301,12 @@ impl<'a> State<'a> {
         let color = |i: usize| self.targets?.color[i].filter(|_| desc.targets.get(i).is_some_and(|t| t.format != Format::Unknown));
         let depth = self.targets.and_then(|t| t.depth).filter(|_| desc.depth_format != Format::Unknown);
         let root = &self.root[0];
+        let watched = |program| Watched { program, watch: self.watch };
+        let (vertex, pixel) = (watched(&*graphics.vertex), graphics.pixel.as_deref().map(watched));
         let drawing = Drawing {
             state: desc,
-            vertex: &*graphics.vertex,
-            pixel: graphics.pixel.as_deref(),
+            vertex: &vertex,
+            pixel: pixel.as_ref().map(|p| p as &dyn Program),
             color: core::array::from_fn(color),
             depth,
             viewports: self.viewports,
@@ -322,9 +325,10 @@ impl<'a> State<'a> {
             views: root.views,
             samplers: root.samplers,
             help: &HELP,
+            stop: &self.watch.stop,
         };
         // SAFETY: the caller's promise.
-        let counts = unsafe { opos_raster::draw(&drawing, self.crew) };
+        let counts = self.watch.shade(|| unsafe { opos_raster::draw(&drawing, self.crew) });
         self.counts.samples = self.counts.samples.wrapping_add(counts.samples);
         for (sum, n) in self.counts.statistics.iter_mut().zip(counts.statistics) {
             *sum = sum.wrapping_add(n);
@@ -339,7 +343,7 @@ impl<'a> State<'a> {
             return Ok(());
         }
         // SAFETY: the caller's promise.
-        unsafe { compute.dispatch(groups, &self.root[1], self.crew, self.stop)? };
+        self.watch.shade(|| unsafe { compute.dispatch(groups, &self.root[1], self.crew, self.watch) })?;
         let threads = groups.iter().fold(compute.threads(), |all, &n| all.wrapping_mul(n.into()));
         let runs = &mut self.counts.statistics[COMPUTE_RUNS];
         *runs = runs.wrapping_add(threads);
@@ -354,7 +358,7 @@ impl<'a> State<'a> {
         unsafe {
             let count = of.counter.map_or(of.most, |c| c.read().min(of.most));
             for i in 0..count as usize {
-                if self.stop.load(Ordering::Relaxed) {
+                if self.watch.stopped() {
                     break;
                 }
                 let mut from = Words(of.args.add(i * of.stride).cast());

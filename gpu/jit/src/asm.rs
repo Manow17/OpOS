@@ -163,6 +163,7 @@ pub const VPADDB: Vex = v(1, 1, 0xfc);
 pub const VPMADDUBSW: Vex = v(2, 1, 0x04);
 pub const VPMADDWD: Vex = v(1, 1, 0xf5);
 pub const VPACKUSDW: Vex = v(2, 1, 0x2b);
+pub const VPERMD: Vex = v(2, 1, 0x36); // `a`: the numbers of `b`'s lanes
 pub const VUNPCKLPS: Vex = v(1, 0, 0x14);
 pub const VUNPCKHPS: Vex = v(1, 0, 0x15);
 pub const VMOVHPS: Vex = short(v(1, 0, 0x16)); // the lower 64 bits of a, 64 from memory
@@ -461,16 +462,16 @@ impl Asm {
         self.vex(short(v(2, 0, 0xf3)), 1, d.0, a.into(), None);
     }
     /// Adds `a` to memory and gives in it what was there.
-    pub fn exchange_add(&mut self, lock: bool, m: Mem, a: R) {
-        self.plain(D, lock.then_some(0xf0), &[0x0f, 0xc1], a.0, m.into(), 0);
+    pub fn exchange_add(&mut self, lock: bool, size: Size, m: Mem, a: R) {
+        self.plain(size, lock.then_some(0xf0), &[0x0f, 0xc1], a.0, m.into(), 0);
     }
     /// If memory holds rax, stores `a`, else loads rax.
-    pub fn compare_exchange(&mut self, lock: bool, m: Mem, a: R) {
-        self.plain(D, lock.then_some(0xf0), &[0x0f, 0xb1], a.0, m.into(), 0);
+    pub fn compare_exchange(&mut self, lock: bool, size: Size, m: Mem, a: R) {
+        self.plain(size, lock.then_some(0xf0), &[0x0f, 0xb1], a.0, m.into(), 0);
     }
     /// Always atomic.
-    pub fn exchange(&mut self, m: Mem, a: R) {
-        self.plain(D, None, &[0x87], a.0, m.into(), 0);
+    pub fn exchange(&mut self, size: Size, m: Mem, a: R) {
+        self.plain(size, None, &[0x87], a.0, m.into(), 0);
     }
 
     pub fn load_mxcsr(&mut self, m: Mem) {

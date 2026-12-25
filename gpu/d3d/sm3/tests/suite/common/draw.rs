@@ -248,6 +248,7 @@ pub fn draw(c: &Case) -> Result<Vec<[f32; 4]>, Refused> {
             views: views.as_ptr(),
             samplers: samplers.as_ptr(),
             help: &opos_texture::HELP,
+            stop: &opos_shader::run::NEVER,
         };
         // SAFETY: all of it lives until the end of this function.
         unsafe { opos_raster::draw(&d, &*opos_crew::alone()) };

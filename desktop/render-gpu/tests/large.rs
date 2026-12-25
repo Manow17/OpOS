@@ -98,6 +98,28 @@ fn a_huge_chain_in_a_tiny_window_costs_little() {
     }
 }
 
+/// A picture stretched over a window that a program put at the end of all
+/// numbers shows nothing here too, and as far as may be it is drawn.
+#[test]
+fn a_picture_beyond_all_bounds_is_the_cpus() {
+    const FAR: i32 = 1 << 20;
+    let memory = software().memory(1 << 16).unwrap();
+    let f = chain(&memory, (40, 30), Format::Bgrx8Unorm, 0);
+    // (All of one colour: how a pixel is stretched over thousands is not
+    // this test's.)
+    // SAFETY: inside the picture, and no frame is drawn now.
+    (0..30 * f.stride as usize / 4).for_each(|i| unsafe { f.base.cast_mut().add(i).write(0xFF80_4020) });
+    let mut scene = Scene::new(100, 80, 0x0010_2030);
+    let id = scene.add(Rect::new(0, 0, 40, 30), Content::Frame(f), 255, 0);
+    let (mut gpu, mut cpu) = (Renderer::new(software()).unwrap(), Cpu::new(&scene));
+    for [x0, y0, x1, y1] in [[i32::MIN + 50, 0, 100, 80], [10, 10, 90, 70], [0, 0, i32::MAX, 80], [i32::MIN, i32::MIN, i32::MAX, i32::MAX], [-FAR, -FAR, FAR, FAR], [0, i32::MIN + 1, 50, 40]] {
+        scene.set_dest(id, Some(Rect::from_edges(x0, y0, x1, y1)));
+        let want = cpu.draw(&mut scene).to_vec();
+        let (far, count) = apart(&frame(&mut gpu, &mut scene), &want);
+        assert!(far <= NEAR, "{x0}, {y0}, {x1}, {y1}: {far} of 255 apart, {count} pixels differ");
+    }
+}
+
 /// Where memory ends, a new picture is black, or nothing if one can see
 /// through it, and the rest is as ever; with memory it is there again.
 #[test]

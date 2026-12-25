@@ -60,7 +60,7 @@ fn lanes(list: &[Lanes]) -> impl Iterator<Item = u64> {
 
 fn header() -> String {
     let stages = [Stage::Vertex, Stage::Pixel, Stage::Compute];
-    let plan = |seed: u64| Plan { steps: 30, textures: false, inexact: false, ..Plan::exact(stages[seed as usize % 3]) };
+    let plan = |seed: u64| Plan { steps: 30, textures: false, inexact: false, later: false, ..Plan::exact(stages[seed as usize % 3]) };
     let mut chosen: Vec<(Shader, Vec<u8>)> = Vec::new();
     for seed in 7_000.. {
         let form = shader(seed, &plan(seed));

@@ -1,7 +1,4 @@
-//! A chain made with the kernel's own calls: a white bar moves over a grey
-//! picture, one step a frame, and each present names only the two places
-//! that changed. Where a compositor drew less, bars stay behind; the harness
-//! looks for exactly one.
+//! Chains made with the kernel's own calls: each present says what changed.
 
 use crate::picture::Pixels;
 use crate::sys::Window;
@@ -19,9 +16,13 @@ const BUFFERS: usize = 4;
 const BAR: usize = 20;
 const STEP: usize = 7;
 const FORMAT: u32 = 88; // BGRX
-const LONG: i64 = 50_000_000;
+/// A picture is back within a frame or two, but the first frame of a window
+/// over the screen is shaded, not copied (it fades in): a million pixels, for
+/// which the software GPU takes 4.5 s in QEMU.
+const LONG: i64 = 200_000_000;
 
-pub struct Bars {
+/// A window's pictures, as large as its client area was.
+pub struct Pictures {
     system: Arc<dyn System>,
     /// Kept while the kernel has them.
     _memory: Vec<Memory>,
@@ -32,8 +33,8 @@ pub struct Bars {
     serial: u64,
 }
 
-impl Bars {
-    pub fn new(adapter: u32, w: &Window) -> Result<Bars, Error> {
+impl Pictures {
+    pub fn new(adapter: u32, w: &Window) -> Result<Pictures, Error> {
         let system = opos_gpu::kernel::open(adapter)?.0;
         let (width, height) = w.client();
         let stride = (width * 4).next_multiple_of(64);
@@ -50,39 +51,54 @@ impl Bars {
         let (released, ready) = (system.fence(0)?, system.fence(0)?);
         how.released = released;
         let chain = system.chain(&how)?;
-        Ok(Bars { system, _memory: memory, pictures, chain, released, ready, serial: 0 })
+        Ok(Pictures { system, _memory: memory, pictures, chain, released, ready, serial: 0 })
     }
 
-    /// Where the bar is in picture `n`.
-    fn bar(&self, n: u64) -> usize {
-        n as usize * STEP % (self.pictures[0].width - BAR)
-    }
-
-    pub fn show(&mut self) -> Result<(), Error> {
+    /// Presents the next picture, of which only `damage` changed (nothing
+    /// named: all), then has it drawn, then says it is ready.
+    pub fn show(&mut self, damage: &[[i32; 4]], draw: impl FnOnce(&mut Pixels)) -> Result<(), Error> {
         self.serial += 1;
         let n = self.serial;
         // The picture whose turn it is was presented `BUFFERS` ago.
         let last = n.saturating_sub(BUFFERS as u64);
         if !self.system.wait(&[Point { fence: self.released, value: last }], true, LONG)? {
-            return Err(Error::Invalid("a picture did not come back in five seconds"));
+            return Err(Error::Invalid("a picture did not come back in twenty seconds"));
         }
         let mut how = Present::zeroed();
         (how.chain, how.buffer, how.interval, how.serial) = (self.chain, (n % BUFFERS as u64) as u32, 1, n);
         how.ready = FencePoint { fence: self.ready, value: n };
-        let height = self.pictures[0].height as i32;
-        how.count = 2;
-        for (r, n) in how.damage.iter_mut().zip([n - 1, n]) {
-            let x = self.bar(n) as i32;
-            *r = [x, 0, x + BAR as i32, height];
-        }
+        how.count = damage.len() as u32;
+        how.damage[..damage.len()].copy_from_slice(damage);
         self.system.present(&how)?;
-        let x = self.bar(n);
-        let p = &mut self.pictures[how.buffer as usize];
-        for y in 0..p.height {
-            let row = p.row(y);
-            row.fill(GREY);
-            row[x..x + BAR].fill(WHITE);
-        }
+        draw(&mut self.pictures[how.buffer as usize]);
         self.system.signal(Point { fence: self.ready, value: n })
+    }
+}
+
+/// A white bar moves over a grey picture, one step a frame, and each present
+/// names only the two places that changed. Where a compositor drew less, bars
+/// stay behind; the harness looks for exactly one.
+pub struct Bars {
+    pictures: Pictures,
+    shown: u64,
+}
+
+impl Bars {
+    pub fn new(adapter: u32, w: &Window) -> Result<Bars, Error> {
+        Ok(Bars { pictures: Pictures::new(adapter, w)?, shown: 0 })
+    }
+
+    pub fn show(&mut self) -> Result<(), Error> {
+        self.shown += 1;
+        let Pixels { width, height, .. } = self.pictures.pictures[0];
+        let [before, x] = [self.shown - 1, self.shown].map(|n| n as usize * STEP % (width - BAR));
+        let damage = [before, x].map(|x| [x as i32, 0, (x + BAR) as i32, height as i32]);
+        self.pictures.show(&damage, |p| {
+            for y in 0..p.height {
+                let row = p.row(y);
+                row.fill(GREY);
+                row[x..x + BAR].fill(WHITE);
+            }
+        })
     }
 }

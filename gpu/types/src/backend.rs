@@ -38,6 +38,8 @@ pub trait Backend: Send + Sync {
     /// Called by `List::finish`, on its thread, with commands that were checked.
     fn translate(&self, queue: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error>;
     fn queue(&self, kind: u32) -> Result<Box<dyn BackQueue>, Error>;
+    /// A loss the system does not know of: a software GPU's. None: well.
+    fn state(&self) -> Option<abi::DeviceState> { None }
 }
 /// A shader as a back end compiled it, with no state in it.
 pub trait Code: Send + Sync { fn any(&self) -> &dyn core::any::Any; }

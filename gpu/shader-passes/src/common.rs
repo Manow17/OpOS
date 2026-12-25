@@ -48,7 +48,7 @@ fn hash(op: &Op) -> u64 {
         Op::Compare(op, ..) => *op as u32,
         Op::Convert(op, ..) => *op as u32,
         Op::System(v) => *v as u32,
-        Op::Input { slot, component } => slot * 4 + component,
+        Op::Input { slot, component } | Op::InputOf { slot, component, .. } | Op::PointOf { slot, component, .. } | Op::InputAt { slot, component, .. } => slot * 4 + component,
         Op::RootWord(n) => *n,
         _ => 0,
     };

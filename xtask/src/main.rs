@@ -195,7 +195,7 @@ const WIN_SAMPLES: &[&str] = &["w32hello", "w32conin", "w32thread", "w32msg", "w
 /// The desktop's programs (Phase 5), packed into the initrd.
 const DESKTOP_PROGRAMS: &[&str] = &["opcomp", "opshell", "terminal", "opsh", "taskmgr", "settings", "notepad", "files", "viewer", "calc", "ping", "ipconfig", "netstat", "store", "oppkg", "audiodg"];
 /// The GPU's test programs (Phase 8), packed into the initrd: package, programs.
-const GPU_PROGRAMS: &[(&str, &[&str])] = &[("opos-gpuscenes-exe", &["gpuscenes"]), ("opos-gpu-chains", &["gpuchain"]), ("opos-gpu-apps", &["cubes", "particles", "gpuresize", "gpudesk"])];
+const GPU_PROGRAMS: &[(&str, &[&str])] = &[("opos-gpuscenes-exe", &["gpuscenes"]), ("opos-gpu-chains", &["gpuchain", "gpugame", "gpuload"]), ("opos-gpu-apps", &["cubes", "particles", "gpuresize", "gpudesk"])];
 /// The system DLLs, packed into the initrd (the "known DLLs").
 const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-ntdll", "ntdll"),
@@ -248,6 +248,7 @@ const SYSTEM_DLLS: &[(&str, &str)] = &[
     ("opos-uxtheme", "uxtheme"),
     ("opos-rpcrt4", "rpcrt4"),
     ("opos-userenv", "userenv"),
+    ("opos-gamemode", "gamemode"),
     ("opos-opd3d", "opd3d"),
     ("opos-dxgi", "dxgi"),
     ("opos-d3d11", "d3d11"),

@@ -28,6 +28,7 @@ mod audio;
 mod chain;
 mod devmem;
 mod display;
+mod gamemode;
 mod gpu;
 mod hda;
 mod input;
@@ -86,6 +87,9 @@ const PHASE7: &[Tests] = &[priority::TESTS, timers::TESTS, hda::TESTS, audio::TE
 
 /// Phase 8's tests, which run in a start of their own (`opos.gpustep`).
 const PHASE8: &[Tests] = &[gpu::TESTS, devmem::TESTS, display::SCREENS, display::PRESENTS, chain::TESTS, modes::TESTS, xe::TESTS, xe_display::TESTS];
+
+/// Phase 9's, in the same start.
+const PHASE9: &[Tests] = &[gamemode::TESTS];
 
 const TESTS: Tests = &[
     ("boot_memory_map_is_sorted_and_disjoint", boot_memory_map_is_sorted_and_disjoint),
@@ -359,7 +363,7 @@ pub fn run_all() -> ! {
     let tables: Vec<Tests> = if fwcfg::has_flag("opos.netstep") {
         vec![NET_TESTS]
     } else if fwcfg::has_flag("opos.gpustep") {
-        PHASE8.to_vec()
+        [PHASE8, PHASE9].concat()
     } else {
         [TESTS].iter().chain(PHASE7).copied().collect()
     };

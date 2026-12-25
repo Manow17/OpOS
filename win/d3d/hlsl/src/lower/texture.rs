@@ -90,7 +90,7 @@ impl Lower<'_> {
             Method::LevelOfDetail { clamped } => {
                 let (sampler, place) = (self.sampler_of(args)?, self.values(args, 1)?);
                 let place = self.spread(h.object.kind, &place);
-                let got = self.c.op(2, Op::LodOf { view: h.bound, sampler, at: place });
+                let got = self.c.op(2, Op::LodOf { view: h.bound, sampler, at: place, slopes: None });
                 return Ok(Vals::from([got[usize::from(!clamped)]]));
             }
             Method::Interlocked(which) => {

@@ -14,7 +14,7 @@
 #define SHARED_AT 3072 /* where in the memory the group's starts */
 
 /* opos_shader::run's Call and Help. */
-struct help { void *sample, *fetch, *write, *atomic, *size; void (*barrier)(const void *); };
+struct help { void *sample, *fetch, *write, *atomic, *size; void (*barrier)(const void *); void *emit, *at, *samples; };
 struct call {
     unsigned live, helpers, killed, reserved;
     const unsigned *inputs;
@@ -23,6 +23,9 @@ struct call {
     const void *views, *samplers;
     unsigned char *shared, *scratch;
     const struct help *help;
+    const unsigned *vertices, *points;
+    const void *primitive;
+    const volatile unsigned *stop;
 };
 typedef void (*program)(struct call *);
 
@@ -42,7 +45,8 @@ static void barrier(const void *call)
     (void)call;
 }
 
-static const struct help help = {0, 0, 0, 0, 0, barrier};
+static const struct help help = {0, 0, 0, 0, 0, barrier, 0, 0, 0};
+static const volatile unsigned never;
 
 static unsigned mix(unsigned hash, unsigned x)
 {
@@ -80,6 +84,7 @@ static unsigned run(struct world *w, unsigned n)
     c.shared = (unsigned char *)w->memory + SHARED_AT;
     c.scratch = (unsigned char *)w->scratch;
     c.help = &help;
+    c.stop = &never;
     programs[n](&c);
 
     counts = live & ~helpers;

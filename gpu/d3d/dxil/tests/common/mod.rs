@@ -5,12 +5,10 @@
 //! says how. Both sides follow the same rules for what a resource holds.
 #![allow(dead_code)] // each test program uses a part
 
-pub mod lanes;
 
 use opos_dxil::Program;
 use opos_gpu::{Device, Hold, List, Queue, SamplerHeap, ViewHeap};
-use opos_gputypes::front::{Binding, Class, Front, Places, Where, slot};
-use opos_gputypes::shader::{Op, Shader, Stage};
+use opos_gputypes::front::{Binding, Class, Front, Places, Where};
 use opos_gputypes::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -441,12 +439,11 @@ impl World {
         let targets: Vec<Texture> = (0..4).map(|_| self.device.texture(&target(Format::Rgba32Float, usage::TARGET)).unwrap()).collect();
         let depth = self.device.texture(&target(Format::D32Float, usage::DEPTH)).unwrap();
         let keep = StencilFace { fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep, test: Compare::Always };
-        let [shader, other] = thin([&vertex.shader, &pixel.shader]);
         let elements = elements.into_iter().collect();
         let pipeline = self.device.graphics(&GraphicsDesc {
-            vertex: shader.into(),
+            vertex: Arc::new(vertex.shader.clone()),
             middle: None,
-            pixel: Some(other.into()),
+            pixel: Some(Arc::new(pixel.shader.clone())),
             elements,
             topology: Topology::Triangles,
             strip_cut: false,
@@ -512,32 +509,6 @@ pub fn elements(vertex: &Program) -> Vec<Element> {
     vertex.facts().inputs.iter().filter_map(input).collect()
 }
 
-/// The slots from 32 on moved down to 16: more than 32 of them wait for 108.
-/// Our shaders use no register so high.
-fn thin(shaders: [&Shader; 2]) -> [Shader; 2] {
-    let low = |slot: &mut u32| if *slot >= slot::POSITION { *slot -= 16 };
-    let [mut vertex, mut pixel] = shaders.map(Shader::clone);
-    let squeeze = |list: &mut Vec<shader::Io>| {
-        let high: Vec<_> = if list.len() > 32 { list.drain(32..).collect() } else { return };
-        assert!(list[16.min(list.len())..].iter().all(|io| io.mask == 0));
-        list.truncate(16);
-        list.extend(high);
-    };
-    squeeze(&mut vertex.outputs);
-    squeeze(&mut pixel.inputs);
-    for i in vertex.blocks.iter_mut().flatten() {
-        if let Op::Output { slot, .. } = &mut i.op {
-            low(slot);
-        }
-    }
-    for i in pixel.blocks.iter_mut().flatten() {
-        if let Op::Input { slot, .. } | Op::InputAt { slot, .. } = &mut i.op {
-            low(slot);
-        }
-    }
-    [vertex, pixel]
-}
-
 // ------------------------------------------------------------ comparing ----
 
 /// Where we need not be equal to Windows, beyond a shader's `about`.
@@ -585,11 +556,4 @@ pub fn differs(ours: &[u8], theirs: &[u8], entry: &Entry, excuse: Excuse) -> Opt
     let show = |&k: &usize| format!("word {k}: {:#x} ({:e}) instead of {:#x} ({:e})", ours[k], f32::from_bits(ours[k]), theirs[k], f32::from_bits(theirs[k]));
     let first: Vec<String> = bad.iter().take(4).map(show).collect();
     (!bad.is_empty()).then(|| format!("{} of {} words: {}", bad.len(), ours.len(), first.join("; ")))
-}
-
-/// Whether it has what the back ends lack until piece 108.
-pub fn waits(shader: &Shader) -> bool {
-    let stencil = shader.stage == Stage::Pixel && shader.outputs.len() > 10;
-    let shader = Shader { outputs: Vec::new(), inputs: Vec::new(), ..shader.clone() };
-    stencil || opos_shader::plain(&shader).is_err()
 }

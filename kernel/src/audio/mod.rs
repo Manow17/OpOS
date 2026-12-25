@@ -288,6 +288,11 @@ pub fn counts() -> (usize, usize) {
     (st.streams.len(), st.sessions.len())
 }
 
+/// The processes whose streams play.
+pub fn sounding() -> Vec<u32> {
+    state::lock().playable().filter(|(s, _)| s.running).map(|(_, m)| m.session.process).collect()
+}
+
 /// The output that plays when `chosen` was chosen: that one if it is there
 /// and plugged in; else headphones that are, else the first that is, else
 /// the first (a jack may be wrong). The null card only if it was chosen or

@@ -12,7 +12,7 @@ use crate::time;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const PRIORITY: u8 = 16;
 /// How often engines with jobs are looked at.
@@ -29,6 +29,10 @@ static SLEEPS: WaitQueue = WaitQueue::new();
 
 /// Jobs the engines have.
 static OUT: AtomicUsize = AtomicUsize::new(0);
+
+/// When (TSC) a job that is held back for others has waited long enough;
+/// MAX: none is.
+static LATE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub fn start() {
     sched::spawn_with("gpu", PRIORITY, None, run);
@@ -55,6 +59,14 @@ pub fn look(queue: Arc<Queue>) {
     wake();
 }
 
+/// Has the thread look at the queues that are held back at `at` (TSC), if
+/// not before.
+pub fn look_late(at: u64) {
+    if at < LATE.fetch_min(at, Ordering::AcqRel) {
+        wake(); // it sets its timer
+    }
+}
+
 /// An engine took a job.
 pub fn job_out() {
     if OUT.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -76,7 +88,12 @@ fn run() {
         } else if next == 0 {
             next = cpu::rdtsc().saturating_add(time::us_to_ticks(WATCH_US));
         }
-        SLEEPS.wait_timeout(|| THERE.swap(false, Ordering::AcqRel), watching.then_some(next), || false);
+        let until = LATE.load(Ordering::Acquire).min(if watching { next } else { u64::MAX });
+        SLEEPS.wait_timeout(|| THERE.swap(false, Ordering::AcqRel), (until != u64::MAX).then_some(until), || false);
+        if cpu::rdtsc() >= LATE.load(Ordering::Acquire) {
+            LATE.store(u64::MAX, Ordering::Release);
+            adapter::gates(|g| g.look());
+        }
         let work = core::mem::replace(&mut *WORK.lock(), Work { calls: Vec::new(), queues: Vec::new() });
         for q in work.queues {
             q.listed.store(false, Ordering::Release);

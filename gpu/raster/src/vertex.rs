@@ -5,7 +5,7 @@
 use crate::clip::{self, Corner, Left};
 use crate::cover;
 use crate::fetch::{Assembly, index};
-use crate::pixel::{SYSTEM, bins};
+use crate::pixel::bins;
 use crate::plan::Plan;
 use crate::setup::{self, Facing, Origin, Prim};
 use crate::{Counts, stat};
@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use opos_gputypes::shader::SysValue;
 use opos_gputypes::Topology;
+use opos_shader::SYSTEM_VALUES;
 use opos_shader::run::{Call, LANES, Lanes};
 
 /// Eight lanes where AVX likes them.
@@ -50,9 +51,10 @@ pub struct Chunk {
     pub starts: Vec<u32>,
     pub items: Vec<u32>,
     pub counts: Counts,
+    /// The vertices of each primitive as the program gave them.
+    pub corners: Vec<[u32; 3]>,
     /// The work's own.
     vertices: Vec<(u32, u32)>,
-    corners: Vec<[u32; 3]>,
     pairs: Vec<(u32, u32)>,
 }
 
@@ -87,9 +89,15 @@ impl Chunk {
         let mut next = Vec::new();
         for (i, n) in range.enumerate() {
             let id = (n % per) as u32;
-            self.build(p, id, self.corners[i], &mut poly, &mut next);
+            self.build(p, id, i, &mut poly, &mut next);
         }
         self.sort(p, grid);
+    }
+
+    /// One number of a vertex; from nowhere it is 0.
+    #[inline(always)]
+    pub fn word(&self, p: &Plan, vertex: u32, from: Option<usize>) -> u32 {
+        from.map_or(0, |c| self.out[vertex as usize * p.stride + c])
     }
 
     /// Finds the vertices the primitives use, each once.
@@ -101,7 +109,7 @@ impl Chunk {
         for n in range {
             let (instance, primitive) = ((n / per) as u32, (n % per) as u32);
             let places = asm.places(primitive);
-            self.corners.push(places.map(|place| {
+            let [a, b, c] = places.map(|place| {
                 // SAFETY: the caller's promise.
                 let vertex = unsafe { index(p, place) };
                 let memory = &mut seen[vertex as usize & (size - 1)];
@@ -110,7 +118,9 @@ impl Chunk {
                     self.vertices.push((vertex, instance));
                 }
                 memory.2
-            }));
+            });
+            let line = matches!(p.d.state.topology, Topology::Lines | Topology::LineStrip);
+            self.corners.push([a, b, if line { a } else { c }]);
         }
         self.counts.statistics[stat::VERTEX_RUNS] = self.vertices.len() as u64;
     }
@@ -120,7 +130,7 @@ impl Chunk {
         let mut s = Shading {
             inputs: vec![Aligned::default(); p.vertex_inputs],
             outputs: vec![Aligned::default(); p.stride],
-            system: vec![Aligned::default(); SYSTEM],
+            system: vec![Aligned::default(); SYSTEM_VALUES],
             scratch: vec![0; shader.scratch as usize * LANES],
         };
         self.out.resize(self.vertices.len() * p.stride, 0);
@@ -153,6 +163,7 @@ impl Chunk {
                 samplers: p.d.samplers,
                 shared: core::ptr::null_mut(),
                 scratch: s.scratch.as_mut_ptr(),
+                stop: p.d.stop,
                 ..Call::new(p.d.help)
             };
             // SAFETY: the buffers have the sizes the shader declares.
@@ -165,15 +176,29 @@ impl Chunk {
         }
     }
 
-    /// Clips a primitive and sets up what is left of it.
-    fn build(&mut self, p: &Plan, id: u32, corners: [u32; 3], poly: &mut Vec<Corner>, next: &mut Vec<Corner>) {
+    /// Gives a primitive vertices of its own that say, at `weights`, how much
+    /// of each corner they are: all of one. Cutting and setting up treat that
+    /// like any other output.
+    fn own(&mut self, p: &Plan, source: usize, weights: usize) {
+        for (i, corner) in self.corners[source].iter_mut().enumerate() {
+            let from = *corner as usize * p.stride;
+            *corner = (self.out.len() / p.stride) as u32;
+            self.out.extend_from_within(from..from + p.stride);
+            let new = self.out.len() - p.stride + weights;
+            self.out[new + i] = 1f32.to_bits();
+            self.out[new + 3 + i] = 1f32.to_bits();
+        }
+    }
+
+    /// Clips primitive `source` of the chunk and sets up what is left of it.
+    fn build(&mut self, p: &Plan, id: u32, source: usize, poly: &mut Vec<Corner>, next: &mut Vec<Corner>) {
         let state = p.d.state;
-        let lead = corners[0];
-        let word = |slot: Option<usize>| slot.map_or(0, |c| self.out[lead as usize * p.stride + c]);
+        let mut corners = self.corners[source];
+        let word = |from: Option<usize>| self.word(p, corners[0], from);
         // A layer or a viewport that does not exist: the first.
         let within = |v: u32, n: u32| if v < n { v } else { 0 };
         let view_index = within(word(p.viewport), p.views.len() as u32);
-        let o = Origin { view: view_index, layer: within(word(p.layer), p.layers), id, flat: lead };
+        let layer = within(word(p.layer), p.layers);
         let Some(view) = p.views.get(view_index as usize) else { return };
         let sides = match state.topology {
             Topology::Points => 1,
@@ -187,13 +212,18 @@ impl Chunk {
             Left::Whole => 0,
             Left::Cut(planes) => planes,
         };
+        if let Some(weights) = p.weights {
+            self.own(p, source, weights);
+            corners = self.corners[source];
+        }
+        let o = Origin { view: view_index, layer, id, flat: corners[0], source: source as u32 };
         let plain = Facing { front: true, bias: 0.0 };
         match sides {
             1 => {
                 // A point is not cut: it is there or it is not.
                 if planes == 0 {
                     self.counts.statistics[stat::CLIP_OUT] += 1;
-                    self.prims.extend(setup::square(p, view, &self.out, lead, o));
+                    self.prims.extend(setup::square(p, view, &self.out, corners[0], o));
                 }
             }
             2 => {

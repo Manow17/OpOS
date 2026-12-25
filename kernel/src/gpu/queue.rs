@@ -15,7 +15,8 @@
 use super::adapter::Slot;
 use super::device::Device;
 use super::fence::{Fence, Place};
-use super::{Done, Engine, Job, Outcome, Space, abi, worker};
+use super::pace::{Gate, Pace};
+use super::{Done, Engine, Job, Outcome, Space, abi, chain, worker};
 use crate::arch::cpu;
 use crate::mm::pmm;
 use crate::ntstatus::*;
@@ -69,6 +70,8 @@ pub struct Queue {
     slot: &'static Slot,
     engine: Arc<dyn super::Queue>,
     told: Arc<Told>,
+    /// How its jobs stand against other queues'.
+    pub(super) pace: Arc<Pace>,
     state: SpinLock<State>,
     /// Held while jobs end.
     order: Mutex<()>,
@@ -113,7 +116,8 @@ impl Queue {
     pub fn new(device: &Arc<Device>, slot: &'static Slot, engine: &dyn Engine, space: Arc<dyn Space>, how: &abi::NewQueue) -> Result<Arc<Queue>, NtStatus> {
         let told = Arc::new(Told { jobs: SpinLock::new(VecDeque::with_capacity(OUT * 2)), queue: SetOnce::new() });
         let engine = engine.queue(how.kind, how.priority, space, told.clone())?;
-        let queue = Arc::new(Queue {
+        let pace = |queue: &Weak<Queue>| Pace::new(queue.clone(), device.pid, chain::looks(device.pid), device.level());
+        let queue = Arc::new_cyclic(|this| Queue {
             id: AtomicU32::new(0),
             kind: how.kind,
             pid: device.pid,
@@ -121,17 +125,23 @@ impl Queue {
             slot,
             engine,
             told,
+            pace: pace(this),
             state: SpinLock::new(State { held: VecDeque::new(), out: VecDeque::with_capacity(OUT), serial: 0, waiting: None, begun: None, closed: false }),
             order: Mutex::new(()),
             ended: Mutex::new(false),
             listed: AtomicBool::new(false),
         });
         queue.told.queue.get_or_set(|| Arc::downgrade(&queue));
+        slot.gates[how.kind as usize].add(&queue.pace);
         Ok(queue)
     }
 
     pub fn id(&self) -> u32 {
         self.id.load(Ordering::Relaxed)
+    }
+
+    fn gate(&self) -> &'static Gate {
+        &self.slot.gates[self.kind as usize]
     }
 
     pub fn submit(self: &Arc<Self>, commands: u64, length: u64, waits: Points, signals: Points) -> Result<(), NtStatus> {
@@ -181,6 +191,9 @@ impl Queue {
                 return false;
             }
             let now = cpu::rdtsc();
+            if !self.gate().goes(&self.pace, now) {
+                return false;
+            }
             front.given = now;
             let job = Job { serial: front.serial, commands: front.commands, length: front.length };
             s.out.extend(s.held.pop_front());
@@ -232,6 +245,7 @@ impl Queue {
                         s.begun = None;
                         let held = s.out.remove(i);
                         self.slot.job_back(self.kind as usize, outcome);
+                        self.gate().back(&self.pace);
                         // The engine stands still after a fault, whoever ends
                         // the device meanwhile and whatever came before.
                         let stands = matches!(outcome, Outcome::Fault { .. });
@@ -303,12 +317,14 @@ impl Queue {
                 let out = s.out.pop_front();
                 if out.is_some() {
                     self.slot.job_back(self.kind as usize, Outcome::Killed);
+                    self.gate().back(&self.pace);
                 }
                 out.or_else(|| s.held.pop_front())
             };
             let Some(held) = left else { break };
             self.over(held);
         }
+        self.gate().remove(&self.pace);
         *ended = true;
     }
 

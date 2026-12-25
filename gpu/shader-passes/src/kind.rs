@@ -40,13 +40,15 @@ pub fn reads(op: &Op) -> u8 {
     }
 }
 
-/// Whether nobody notices when it does not run.
+/// Whether nobody notices when it does not run, and its results are those of an
+/// equal one before it. Not so of Ballot and ReadLane, whose results are made of
+/// all lanes that run them: those before may have been more.
 pub fn pure(op: &Op) -> bool {
-    writes(op) == 0 && !matches!(op, Op::Output { .. } | Op::Set(..) | Op::If { .. } | Op::Loop(_) | Op::Break | Op::Continue | Op::Return)
+    writes(op) == 0 && !matches!(op, Op::Ballot(_) | Op::ReadLane { .. } | Op::Emit(_) | Op::Cut(_) | Op::Output { .. } | Op::Set(..) | Op::If { .. } | Op::Loop(_) | Op::Break | Op::Continue | Op::Return)
 }
 
 /// Whether it costs about as much as an addition, and may run for lanes that
-/// did not ask for it.
+/// did not ask for it: so nothing that looks at other lanes.
 pub fn light(s: &Shader, op: &Op) -> bool {
     let narrow = |v: &Value| !matches!(s.values[v.0 as usize], Type::I64 | Type::F64);
     match op {

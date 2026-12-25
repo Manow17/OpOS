@@ -519,6 +519,7 @@ impl Wm {
             }
             out.push(e);
         }
+        super::gamemode::full_screen(self);
         Ok(out)
     }
 }

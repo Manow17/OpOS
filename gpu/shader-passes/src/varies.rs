@@ -5,7 +5,9 @@
 //! whose condition differs, behind a loop that they left in different turns, and
 //! at the start of a turn that some began by a Continue of their own. As long
 //! as they stay together, so that they count the same turns, a loop's counter is
-//! one for all.
+//! one for all. Lanes that run an instruction together get one answer from a
+//! Ballot, and from a ReadLane that asks the same lane, however many are
+//! elsewhere; where that is kept in a variable, they part and meet as above.
 //!
 //! What a variable is at the start of a loop's turn depends on the turn before;
 //! the shader is walked until no such start learns more.
@@ -66,10 +68,14 @@ impl Walk<'_> {
     fn gives(&self, op: &Op, operands: bool) -> bool {
         match op {
             Op::Get(v) => self.vars.has(v.0),
-            Op::System(v) => !matches!(v, SysValue::GroupX | SysValue::GroupY | SysValue::GroupZ),
-            Op::Input { .. } | Op::Atomic { .. } | Op::AtomicTexel { .. } | Op::Counter { .. } | Op::Load { from: Place::Scratch, .. } => true,
+            Op::System(v) => !matches!(v, SysValue::GroupX | SysValue::GroupY | SysValue::GroupZ | SysValue::LaneCount),
+            Op::Ballot(_) => false,
+            // Which lanes are here is the same for all who ask, so what is read of one
+            // lane is too, be it 0; `value` may differ.
+            Op::ReadLane { lane, .. } => self.is(*lane),
+            Op::Input { .. } | Op::InputOf { .. } | Op::PointOf { .. } | Op::InputAt { .. } | Op::Atomic { .. } | Op::AtomicTexel { .. } | Op::Counter { .. } | Op::Load { from: Place::Scratch, .. } => true,
             // These look at the lanes beside, which must be there.
-            Op::Slope { .. } | Op::LodOf { .. } | Op::Sample { lod: Lod::Auto | Lod::Bias(_), .. } => operands || self.torn(),
+            Op::Slope { .. } | Op::LodOf { slopes: None, .. } | Op::Sample { lod: Lod::Auto | Lod::Bias(_), .. } => operands || self.torn(),
             _ => operands,
         }
     }

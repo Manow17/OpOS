@@ -227,6 +227,7 @@ pub fn drawing<'a>(state: &'a GraphicsDesc, vertex: &'a dyn Program, pixel: Opti
         views: std::ptr::null(),
         samplers: std::ptr::null(),
         help: &HELP,
+        stop: &opos_shader::run::NEVER,
     }
 }
 

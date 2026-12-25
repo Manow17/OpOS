@@ -16,7 +16,6 @@ pub struct Tester {
     faces: Option<[StencilFace; 2]>,
     read_mask: u8,
     write_mask: u8,
-    reference: u8,
 }
 
 fn holds<T: PartialOrd>(c: Compare, a: T, b: T) -> bool {
@@ -60,7 +59,7 @@ fn hold(c: Compare, a: [Four; 2], b: [f32; 8]) -> u32 {
 
 impl Tester {
     /// None: nothing is tested and nothing written.
-    pub fn new(d: &Depth, plane: &Plane, reference: u8) -> Option<Tester> {
+    pub fn new(d: &Depth, plane: &Plane) -> Option<Tester> {
         let stencil = d.stencil && matches!(plane.format, Format::D24UnormS8 | Format::D32FloatS8);
         if !matches!(plane.format, Format::D16Unorm | Format::D24UnormS8 | Format::D32Float | Format::D32FloatS8) || d.test.is_none() && !stencil {
             return None;
@@ -72,7 +71,6 @@ impl Tester {
             faces: stencil.then_some([d.front, d.back]),
             read_mask: d.read_mask,
             write_mask: d.write_mask,
-            reference,
         })
     }
 
@@ -99,11 +97,12 @@ impl Tester {
         }
     }
 
-    /// Tests a sample and writes what the state says.
+    /// Tests a sample, `reference` being the stencil's, and writes what the
+    /// state says.
     ///
     /// # Safety
     /// `at` is a sample of the plane, and no other thread uses it.
-    pub unsafe fn test(&self, at: *mut u8, z: f32, front: bool) -> bool {
+    pub unsafe fn test(&self, at: *mut u8, z: f32, front: bool, reference: u8) -> bool {
         // SAFETY: the caller's promise.
         unsafe {
             let depth = self.look(at, z);
@@ -112,13 +111,13 @@ impl Tester {
                 let face = &faces[!front as usize];
                 let place = at.add(if self.format == Format::D24UnormS8 { 3 } else { 4 });
                 let old = place.read();
-                let stencil = holds(face.test, self.reference & self.read_mask, old & self.read_mask);
+                let stencil = holds(face.test, reference & self.read_mask, old & self.read_mask);
                 let op = match (stencil, depth) {
                     (false, _) => face.fail,
                     (true, false) => face.depth_fail,
                     (true, true) => face.pass,
                 };
-                let new = change(op, old, self.reference);
+                let new = change(op, old, reference);
                 place.write(old & !self.write_mask | new & self.write_mask);
                 pass &= stencil;
             }

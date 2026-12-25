@@ -6,7 +6,7 @@ use common::*;
 use opos_gputypes::backend::Crew;
 use opos_gputypes::shader::*;
 use opos_gputypes::*;
-use opos_raster::{Counts, Plane, Stream};
+use opos_raster::{Counts, Drawing, Plane, Stream};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -300,4 +300,43 @@ fn nothing_is_written_outside() {
             });
         }
     });
+}
+
+/// A large draw whose shaders have no loops ends soon after it is stopped,
+/// whichever of them runs then.
+#[test]
+fn a_stopped_draw_ends() {
+    const SIDE: u32 = 256;
+    for (threads, by_pixels) in [(1, true), (8, true), (1, false), (8, false)] {
+        // Many chunks of small ones, or some that fill the target.
+        let (size, times) = if by_pixels { (4.0, 400) } else { (0.01, 30_000) };
+        let corners = [[-1.0, -1.0, 0.5, 1.0], [size - 1.0, -1.0, 0.5, 1.0], [-1.0, size - 1.0, 0.5, 1.0]].repeat(times);
+        let (stop, after) = (AtomicU32::new(0), AtomicU32::new(0));
+        let seen = |pixels: bool| {
+            if stop.load(Ordering::Relaxed) != 0 {
+                after.fetch_add(1, Ordering::Relaxed);
+            } else if pixels == by_pixels {
+                stop.store(1, Ordering::Relaxed);
+            }
+        };
+        let (vs, v) = native(shader(Stage::Vertex, vec![io(Interpolate::Flat)], vec![sys(Sys::Position)]), |r: &mut Run| {
+            seen(false);
+            for l in r.lanes() {
+                r.set4(0, l, std::array::from_fn(|c| r.f(0, c, l)));
+            }
+        });
+        let (ps, p) = native(shader(Stage::Pixel, vec![], vec![io(Interpolate::Flat)]), |r: &mut Run| {
+            seen(true);
+            r.lanes().for_each(|l| r.set4(0, l, [1.0; 4]));
+        });
+        let desc = desc(&vs, Some(&ps), elements(1), Format::Rgba32Float, 1);
+        let image = Image::new(SIDE, SIDE, 1, 1, Format::Rgba32Float, 16);
+        let views = [full(SIDE, SIDE)];
+        let d = Drawing { stop: &stop, ..drawing(&desc, &v, Some(&p), Some(&image), &views, stream(&corners, 16), corners.len() as u32) };
+        draw(&d, threads);
+        assert_ne!(stop.load(Ordering::Relaxed), 0);
+        // A chunk of vertices or a primitive in a bin for each thread.
+        let (after, most) = (after.load(Ordering::Relaxed), threads as u32 * (3 * 1024 + 64 * 64) / 8);
+        assert!(after <= most, "{after} shaders ran after the stop, with {threads} threads");
+    }
 }

@@ -547,16 +547,24 @@ impl<'a> Cx<'a> {
             Lod::Bias(by) => Some(self.e.un(Un::Exp2, by)),
             _ => return Ok(lod),
         };
-        let mut slopes = [[self.e.float(0.0); 3]; 2];
-        for (k, v) in slopes.iter_mut().flatten().enumerate() {
-            if k % 3 < h.axes() {
-                *v = self.slope(k >= 3, false, at[k % 3])?;
-                if let Some(by) = bias {
-                    *v = self.bin(Bin::Mul, *v, by);
-                }
+        let mut slopes = self.slopes(h, at)?;
+        if let Some(by) = bias {
+            for v in slopes.iter_mut().flat_map(|s| &mut s[..h.axes()]) {
+                *v = self.bin(Bin::Mul, *v, by);
             }
         }
         Ok(Lod::Gradient(slopes[0], slopes[1]))
+    }
+
+    /// How coordinates differ in a compute shader's square, across and down.
+    fn slopes(&mut self, h: &Handle, at: [Value; 4]) -> Result<[[Value; 3]; 2]> {
+        let mut slopes = [[self.e.float(0.0); 3]; 2];
+        for (down, axes) in slopes.iter_mut().enumerate() {
+            for (v, &c) in axes.iter_mut().zip(&at[..h.axes()]) {
+                *v = self.slope(down == 1, false, c)?;
+            }
+        }
+        Ok(slopes)
     }
 
     pub fn gather(&mut self, args: &[ValueId], num: Num, compare: bool) -> Result<Vec<Value>> {
@@ -593,15 +601,16 @@ impl<'a> Cx<'a> {
     pub fn level(&mut self, args: &[ValueId]) -> Result<Value> {
         let (h, view) = self.bound(self.arg(args, 1)?)?;
         let sampler = self.sampler(self.arg(args, 2)?)?;
-        if self.e.shader.stage != Stage::Pixel {
-            return lacks("a sample's level outside of a pixel shader");
-        }
         let mut at = [self.e.float(0.0); 4];
         for (k, c) in at.iter_mut().enumerate().take(h.axes()) {
             *c = self.or_zero(args, 3 + k, Num::Float)?;
         }
         let clamped = self.number(self.arg(args, 6)?).ok_or(Refused::Unsupported("a level that is clamped or not, as the shader says"))?;
-        let first = self.e.make(Type::F32, 2, Op::LodOf { view, sampler, at });
+        let slopes = match self.e.shader.stage {
+            Stage::Pixel => None,
+            _ => Some(self.slopes(&h, at)?),
+        };
+        let first = self.e.make(Type::F32, 2, Op::LodOf { view, sampler, at, slopes });
         Ok(if clamped == 1 { first } else { Value(first.0 + 1) })
     }
 }

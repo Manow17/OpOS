@@ -12,14 +12,11 @@ mod recorded;
 use common::{Asked, all, folder, read_packed};
 use recorded::compare::differences;
 use recorded::record::{Case, Chunks, cases_of, unpack, world_of};
-use recorded::run::{WAITS, play, stride};
+use recorded::run::{play, stride};
 use recorded::world::{DATA, World};
 use opos_gputypes::front::{Class, Front, Where};
 use opos_hlsl::Unit;
 use std::path::{Path, PathBuf};
-
-/// Shaders that the interpreter cannot run yet; every other one must run.
-const WAITING: [&str; 8] = ["cs mapped-sample", "cs size-more", "ps evaluate", "ps sample-clamp", "ps scene-layer", "ps scene-viewport", "ps target-sample", "ps target-samples"];
 
 /// Where fxc's ways to compile a shader differ from each other: a word is right
 /// if one of them has it. 90 words in all.
@@ -35,7 +32,7 @@ fn dxbc() -> PathBuf {
 }
 
 /// The world, where a unit looks for it.
-fn run(unit: Unit, case: &Case, start: &Chunks) -> Result<Chunks, String> {
+fn run(unit: Unit, case: &Case, start: &Chunks) -> Chunks {
     let mut world = World::new(start, stride(&unit.facts));
     let old = world.root;
     for b in world.bindings(true) {
@@ -61,27 +58,21 @@ fn check(shaders: &Path, all: &[Case], case: &Case, start: &Chunks) -> Option<St
     let file = format!("{stage}-{name}.hlsl");
     // Not in either: bytecode that no HLSL says.
     let file = [shaders.join(&file), folder().join("programs").join(file)].into_iter().find(|f| f.exists())?;
-    let unit = match Asked::of(&file, &format!("{stage}_{model}")).read() {
-        Ok((unit, _)) => unit,
+    let ours = match Asked::of(&file, &format!("{stage}_{model}")).read() {
+        Ok((unit, _)) => run(unit, case, start),
         Err(e) => return Some(format!("{}: {}", case.name, e.trim_end())),
     };
-    match run(unit, case, start) {
-        Err(e) if e == WAITS && WAITING.contains(&&format!("{stage} {name}")[..]) => None,
-        Err(e) => Some(format!("{}: {e}", case.name)),
-        Ok(ours) => {
-            let mut d = differences(case, &ours, start);
-            let either = EITHER.contains(&&format!("{stage} {name}")[..]);
-            for other in all.iter().filter(|c| either && shader(c)[..2] == shader(case)[..2] && c.samples == case.samples) {
-                if d.is_empty() {
-                    break;
-                }
-                let wrong = differences(other, &ours, start);
-                d.retain(|x| wrong.iter().any(|y| (x.0, x.1, x.2) == (y.0, y.1, y.2)));
-            }
-            let first = d.iter().take(4).map(|&(kind, n, k, a, b)| format!(" {kind}{n}[{k}] {a:#x} not {b:#x} ({} {})", f32::from_bits(a), f32::from_bits(b)));
-            (!d.is_empty()).then(|| format!("{}: {} words differ:{}", case.name, d.len(), first.collect::<String>()))
+    let mut d = differences(case, &ours, start);
+    let either = EITHER.contains(&&format!("{stage} {name}")[..]);
+    for other in all.iter().filter(|c| either && shader(c)[..2] == shader(case)[..2] && c.samples == case.samples) {
+        if d.is_empty() {
+            break;
         }
+        let wrong = differences(other, &ours, start);
+        d.retain(|x| wrong.iter().any(|y| (x.0, x.1, x.2) == (y.0, y.1, y.2)));
     }
+    let first = d.iter().take(4).map(|&(kind, n, k, a, b)| format!(" {kind}{n}[{k}] {a:#x} not {b:#x} ({} {})", f32::from_bits(a), f32::from_bits(b)));
+    (!d.is_empty()).then(|| format!("{}: {} words differ:{}", case.name, d.len(), first.collect::<String>()))
 }
 
 fn same_as_warp(shaders: &Path, start: &Chunks, cases: &[Case]) {

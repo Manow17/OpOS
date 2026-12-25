@@ -9,6 +9,11 @@ use opos_gfx::Frame;
 /// The command line's last word.
 const WORD: &str = " checks";
 
+/// Whether the harness checks.
+pub fn is_on() -> bool {
+    sys::arguments().trim_end().ends_with(WORD)
+}
+
 /// A picture's pixels when it was first read.
 pub struct Seen {
     hash: u64,
@@ -52,7 +57,7 @@ fn stamp(f: &Frame) -> Option<u64> {
 
 impl Check {
     pub fn new() -> Check {
-        Check { on: sys::arguments().trim_end().ends_with(WORD), pictures: 0, changed: 0, times: (0, 0, 0) }
+        Check { on: is_on(), pictures: 0, changed: 0, times: (0, 0, 0) }
     }
 
     /// A picture is about to be read.

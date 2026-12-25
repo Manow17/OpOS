@@ -36,7 +36,7 @@ const JUDGED: &[&str] = &[
 /// Ticks a judged test may miss.
 const MAY_MISS: f64 = 1.0;
 /// How much of the PC others may use, in percent.
-const MAY_BE_BUSY: f64 = 10.0;
+pub const MAY_BE_BUSY: f64 = 10.0;
 
 const HELP: &str = "frames [--anyway] [--runs N] [--cpus N] [--iso FILE] [--display vga|virtio]
   --anyway   also on a busy PC; nothing is judged
@@ -186,7 +186,7 @@ impl Bench {
         let letter = disk.map(String::from).ok_or("the programs' disk was not mounted")?;
         gui::register_programs(s, &letter, &self.snap)?;
         let folder = format!("{letter}\\ctests");
-        let before = (cpu_times(), s.cpu_time());
+        let before = times(s);
         s.send_serial(&format!("run opcomp frames {folder}\\{} {folder}\\{} {folder}\n", self.theme, self.snap))?;
         loop {
             let of_ours = |l: &str| ["OPOS-GUI-SHOT", "OPOS-GUI-DONE", "OPOS-RUN", "OPOS-INJECT ", "OPOS-INJECT-PACED "].iter().any(|w| l.contains(w));
@@ -205,7 +205,7 @@ impl Bench {
                 return Err(format!("opcomp.exe: {}", line.trim()));
             }
         }
-        Ok(others_share(before, (cpu_times(), s.cpu_time())))
+        Ok(others_share(before, times(s)))
     }
 }
 
@@ -299,11 +299,16 @@ fn cpu_times() -> (Duration, Duration) {
     (Duration::ZERO, Duration::ZERO)
 }
 
-type Times = ((Duration, Duration), Option<Duration>);
+pub type Times = ((Duration, Duration), Option<Duration>);
+
+/// The moment, for [`others_share`].
+pub fn times(s: &Session) -> Times {
+    (cpu_times(), s.cpu_time())
+}
 
 /// How much of the PC was used between two moments by all but the machine
 /// under test, in percent.
-fn others_share(a: Times, b: Times) -> f64 {
+pub fn others_share(a: Times, b: Times) -> f64 {
     let all = (b.0.1.saturating_sub(a.0.1)).as_secs_f64();
     let idle = (b.0.0.saturating_sub(a.0.0)).as_secs_f64();
     let ours = b.1.unwrap_or_default().saturating_sub(a.1.unwrap_or_default()).as_secs_f64();

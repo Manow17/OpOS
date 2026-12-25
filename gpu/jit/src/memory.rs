@@ -1,14 +1,16 @@
-//! Loads, stores, atomics and counters. Every word is checked by itself: one
+//! Loads, stores, atomics and counters, and what lies in memory of other
+//! vertices. Every word is checked by itself: one
 //! that does not lie wholly inside reads as 0 and is not written. An offset
 //! counts in words, so none of these sums can wrap: `at >> 2` is below 2^30.
 
 use crate::asm::*;
 use crate::code::*;
 use crate::flow::Flow;
+use crate::plan::wide;
 use alloc::vec::Vec;
 use core::mem::offset_of;
 use opos_gputypes::VIEW_BYTES;
-use opos_shader::run::{Call, SoftView};
+use opos_shader::run::{Call, LANES, SoftView};
 use opos_shader::*;
 
 const BUFFER: i32 = 1; // SoftView::dimension
@@ -28,6 +30,7 @@ const INDEX: i32 = 0;
 const OFFSET: i32 = 1;
 const COMPARE: i32 = 2;
 const VALUES: i32 = 4;
+const KEPT: i32 = 6; // of an atomic operation: `LEFT`
 const OUT: i32 = 8;
 
 pub fn area(k: i32) -> Mem {
@@ -78,9 +81,11 @@ impl Words {
 impl Flow<'_> {
     /// Stores a value's lanes where they can be read one by one.
     pub fn put(&mut self, v: Value, k: i32) {
-        let y = self.c.y(self.c.ent(v));
-        self.c.a.mr(VMOVAPS_OUT, area(k), y);
-        self.c.unpin(&[y]);
+        for h in 0..=u32::from(wide(self.of(v))) {
+            let y = self.c.y(self.c.ent(v) + h);
+            self.c.a.mr(VMOVAPS_OUT, area(k + h as i32), y);
+            self.c.unpin(&[y]);
+        }
     }
 
     /// The lanes that run (or of those, the ones whose writes count) as bits.
@@ -354,17 +359,19 @@ impl Flow<'_> {
             }
         });
         for (k, &v) in made.iter().enumerate() {
-            self.result(v, k as i32);
+            self.result(v, OUT + k as i32);
         }
     }
 
     /// Loads what lies in the area for a new value.
-    fn result(&mut self, v: Value, k: i32) {
-        let e = self.c.ent(v);
-        if self.c.lives(e) {
-            let y = self.c.fresh(e);
-            self.c.a.rm(VMOVAPS, y, area(OUT + k));
-            self.c.unpin(&[y]);
+    pub fn result(&mut self, v: Value, k: i32) {
+        for h in 0..=u32::from(wide(self.of(v))) {
+            let e = self.c.ent(v) + h;
+            if self.c.lives(e) {
+                let y = self.c.fresh(e);
+                self.c.a.rm(VMOVAPS, y, area(k + h as i32));
+                self.c.unpin(&[y]);
+            }
         }
     }
 
@@ -439,7 +446,7 @@ impl Flow<'_> {
         a.jump_if(If::Zero, end);
         a.count_bits(LANE, LEFT);
         a.mul(D, LANE, T);
-        a.exchange_add(lock, to, LANE);
+        a.exchange_add(lock, D, to, LANE);
         if live {
             // A byte for each lane; times ones, each is the sum of those below.
             a.imm(U, 0x0101_0101_0101_0101);
@@ -465,7 +472,9 @@ impl Flow<'_> {
     }
 
     pub fn atomic(&mut self, op: AtomicOp, on: &Place, offset: Value, value: Value, compare: Option<Value>, d: Value) {
-        if op == AtomicOp::Add && self.common(on) && self.c.facts(offset).uniform && self.c.facts(value).uniform {
+        let long = wide(self.of(value));
+        let size = if long { Q } else { D };
+        if op == AtomicOp::Add && !long && self.common(on) && self.c.facts(offset).uniform && self.c.facts(value).uniform {
             self.nothing_yet(d);
             self.shared(on, true);
             self.scalar(WORD, offset);
@@ -477,7 +486,7 @@ impl Flow<'_> {
             a.alu(Alu::Cmp, D, WORD, COUNT);
             a.mov_if(If::NotBelow, D, LEFT, U);
             self.add_once(*on != Place::Shared, at(BASE, 0).by(WORD, 2), d, false);
-            return self.result(d, 0);
+            return self.result(d, OUT);
         }
         self.lanes_ready(on, offset, true);
         self.put(value, VALUES);
@@ -492,58 +501,69 @@ impl Flow<'_> {
             f.lane_place(on, true);
             let a = &mut f.c.a;
             let skip = a.label();
-            a.alu(Alu::Cmp, D, WORD, COUNT);
-            a.jump_if(If::NotBelow, skip);
-            a.load(D, T, area(VALUES).by(LANE, 2));
             let to = at(BASE, 0).by(WORD, 2);
+            if long {
+                // Two words, both inside, at a multiple of 8.
+                a.alu_imm(Alu::And, D, WORD, -2);
+                a.lea(T, at(WORD, 1));
+                a.alu(Alu::Cmp, D, T, COUNT);
+                a.jump_if(If::NotBelow, skip);
+                a.lea(T, to);
+                a.alu_imm(Alu::And, D, T, 7);
+                a.jump_if(If::NotZero, skip);
+            } else {
+                a.alu(Alu::Cmp, D, WORD, COUNT);
+                a.jump_if(If::NotBelow, skip);
+            }
+            let each = if long { 3 } else { 2 };
+            a.load(size, T, area(VALUES).by(LANE, each));
             match op {
-                AtomicOp::Add => a.exchange_add(lock, to, T),
-                AtomicOp::Swap => a.exchange(to, T),
+                AtomicOp::Add => a.exchange_add(lock, size, to, T),
+                AtomicOp::Swap => a.exchange(size, to, T),
                 _ => {
                     // The exchange compares with rax, where the lanes are.
-                    a.store(D, area(COMPARE + 1), LEFT);
+                    a.store(D, area(KEPT), LEFT);
                     if op == AtomicOp::CompareSwap {
-                        a.load(D, RAX, area(COMPARE).by(LANE, 2));
-                        a.compare_exchange(lock, to, T);
+                        a.load(size, RAX, area(COMPARE).by(LANE, each));
+                        a.compare_exchange(lock, size, to, T);
                     } else {
                         let again = a.label();
-                        a.load(D, RAX, to);
+                        a.load(size, RAX, to);
                         a.here(again);
-                        a.load(D, U, RAX);
+                        a.load(size, U, RAX);
                         let other = |a: &mut Asm, on| {
-                            a.alu(Alu::Cmp, D, U, T);
-                            a.mov_if(on, D, U, T);
+                            a.alu(Alu::Cmp, size, U, T);
+                            a.mov_if(on, size, U, T);
                         };
                         match op {
-                            AtomicOp::And => a.alu(Alu::And, D, U, T),
-                            AtomicOp::Or => a.alu(Alu::Or, D, U, T),
-                            AtomicOp::Xor => a.alu(Alu::Xor, D, U, T),
+                            AtomicOp::And => a.alu(Alu::And, size, U, T),
+                            AtomicOp::Or => a.alu(Alu::Or, size, U, T),
+                            AtomicOp::Xor => a.alu(Alu::Xor, size, U, T),
                             AtomicOp::Min => other(a, If::Greater),
                             AtomicOp::Max => other(a, If::Less),
                             AtomicOp::MinU => other(a, If::Above),
                             _ => other(a, If::Below),
                         }
-                        a.compare_exchange(lock, to, U);
+                        a.compare_exchange(lock, size, to, U);
                         a.jump_if(If::NotZero, again);
                     }
-                    a.load(D, T, RAX);
-                    a.load(D, LEFT, area(COMPARE + 1));
+                    a.load(size, T, RAX);
+                    a.load(D, LEFT, area(KEPT));
                 }
             }
-            a.store(D, area(OUT).by(LANE, 2), T);
+            a.store(size, area(OUT).by(LANE, each), T);
             a.here(skip);
         });
-        self.result(d, 0);
+        self.result(d, OUT);
     }
 
     /// Zeros where a result will be, for lanes that get none.
     fn nothing_yet(&mut self, d: Value) {
-        if !self.c.lives(self.c.ent(d)) {
-            return;
-        }
         let zero = self.c.temp();
         self.c.word(zero, 0);
-        self.c.a.mr(VMOVAPS_OUT, area(OUT), zero);
+        for h in 0..=i32::from(wide(self.of(d))) {
+            self.c.a.mr(VMOVAPS_OUT, area(OUT + h), zero);
+        }
         self.c.drop_temp(zero);
     }
 
@@ -573,7 +593,7 @@ impl Flow<'_> {
             self.c.a.mov_if(If::Zero, D, LEFT, T);
             self.c.a.imm(T, by);
             self.add_once(true, at(BASE, 0), d, !add);
-            return self.result(d, 0);
+            return self.result(d, OUT);
         }
         self.put(view.index, INDEX);
         self.lanes(LEFT, true);
@@ -585,13 +605,42 @@ impl Flow<'_> {
             let skip = a.label();
             a.jump_if(If::Zero, skip);
             a.imm(T, by);
-            a.exchange_add(true, at(BASE, 0), T);
+            a.exchange_add(true, D, at(BASE, 0), T);
             if !add {
                 a.alu_imm(Alu::Sub, D, T, 1);
             }
             a.store(D, area(OUT).by(LANE, 2), T);
             a.here(skip);
         });
-        self.result(d, 0);
+        self.result(d, OUT);
+    }
+
+    /// Word `k` of the vertex or control point each lane names: `slots` slots
+    /// for each of `count`, where the field `list` of the call says.
+    pub fn corner(&mut self, (list, slots, count): (usize, usize, u32), which: Value, k: u32, d: Value) {
+        let (e, k) = (self.c.ent(d), 32 * k as i32);
+        let stride = slots as u32 * 4 * LANES as u32; // in words
+        if let Some(n) = self.c.facts(which).constant {
+            if n >= count.into() {
+                return self.c.home(e, Home::Word(0));
+            }
+            let y = self.c.fresh(e);
+            self.c.a.load(Q, BASE, at(CALL, field(list)));
+            return self.c.a.rm(VMOVUPS, y, at(BASE, 4 * n as i32 * stride as i32 + k));
+        }
+        let (which, running) = (self.c.y(self.c.ent(which)), self.c.m(self.running()));
+        let (index, mask) = (self.c.temp(), self.c.temp());
+        let a = &mut self.c.a;
+        let (most, stride, numbers) = (a.all(count - 1), a.all(stride), a.data(core::array::from_fn(|i| i as u32)));
+        a.rvm(VPMINUD, mask, which, most);
+        a.rvm(VPCMPEQD, mask, mask, which);
+        a.rvm(VANDPS, mask, mask, running);
+        a.rvm(VPMULLD, index, which, stride);
+        a.rvm(VPADDD, index, index, numbers);
+        a.load(Q, BASE, at(CALL, field(list)));
+        let y = self.c.temp();
+        self.c.word(y, 0);
+        self.c.a.gather(y, at(BASE, k).lanes(index, 2), mask);
+        self.c.name(e, y);
     }
 }

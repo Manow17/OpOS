@@ -20,12 +20,13 @@ impl Rect {
         Rect { x0, y0, x1, y1 }
     }
 
+    /// (At most `i32::MAX`, however far its edges are apart.)
     pub const fn width(&self) -> i32 {
-        if self.x1 > self.x0 { self.x1 - self.x0 } else { 0 }
+        if self.x1 > self.x0 { self.x1.saturating_sub(self.x0) } else { 0 }
     }
 
     pub const fn height(&self) -> i32 {
-        if self.y1 > self.y0 { self.y1 - self.y0 } else { 0 }
+        if self.y1 > self.y0 { self.y1.saturating_sub(self.y0) } else { 0 }
     }
 
     pub const fn is_empty(&self) -> bool {

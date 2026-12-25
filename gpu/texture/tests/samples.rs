@@ -35,6 +35,9 @@ struct Case {
     border: [f32; 4],
     range: f32,
     reach: f32,
+    /// Each pixel has a least mip, and only red was recorded.
+    raised: bool,
+    first: i32, // mip of the view
 }
 
 impl Case {
@@ -42,7 +45,9 @@ impl Case {
         let i = |at: usize| i32::from_le_bytes(bytes[at * 4..][..4].try_into().unwrap());
         let three = |at: usize| [i(at), i(at + 1), i(at + 2)];
         let f = |at: usize| f32::from_bits(i(at) as u32);
-        assert_eq!(bytes.len(), 29 * 4);
+        // The last two are only in `least.bin`.
+        let raised = bytes.len() == 31 * 4;
+        assert!(raised || bytes.len() == 29 * 4);
         Case {
             dimension: i(0),
             format: i(1),
@@ -60,6 +65,8 @@ impl Case {
             border: [f(23), f(24), f(25), f(26)],
             range: f(27),
             reach: f(28),
+            raised,
+            first: if raised { i(30) } else { 0 },
         }
     }
 
@@ -190,6 +197,13 @@ impl Case {
                 }
             }
         }
+        if self.raised {
+            const ODD: [f32; 6] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 8388608.0, 100.0, 0.001];
+            for p in &mut out {
+                let k = r.below(24) as usize;
+                p[3][0] = if k < 6 { ODD[k] } else { r.between(-1.0, self.mips as f32 + 0.5) };
+            }
+        }
         out
     }
 
@@ -197,13 +211,14 @@ impl Case {
     fn answer(&self, r: &mut Random) -> Vec<[f32; 4]> {
         let (texture, _memory) = self.texture(r);
         let whole = kind(texture.desc.format) != Kind::Float;
+        let first = self.first as u32;
         let view = pack_view(&ViewDesc::Texture {
             format: texture.desc.format,
             dimension: texture.desc.dimension,
-            mip: 0,
-            mips: texture.desc.mips,
+            mip: first,
+            mips: texture.desc.mips - first,
             layer: 0,
-            layers: if self.dimension == 3 { texture.desc.depth } else { texture.desc.layers },
+            layers: if self.dimension == 3 { (texture.desc.depth >> first).max(1) } else { texture.desc.layers },
             texture,
             plane: 0,
             swizzle: [0, 1, 2, 3],
@@ -224,7 +239,7 @@ impl Case {
                 GATHER => 1,
                 LEVEL | FETCH => 2 << 8,
                 how => panic!("{how}"),
-            },
+            } | (self.raised as u32) << 10,
             channel: self.channel as u32,
             offset: self.offset,
             reserved: 0,
@@ -233,7 +248,7 @@ impl Case {
             let lane = |lane: usize| pixel(pair * 2 + lane / 4, lane % 4);
             let lanes = |part: usize, i: usize| -> Lanes { std::array::from_fn(|l| places[lane(l)][part][i].to_bits()) };
             let at: [Lanes; 4] = std::array::from_fn(|i| lanes(0, i));
-            let mut lod: [Lanes; 6] = std::array::from_fn(|i| lanes(1 + i / 3, i % 3));
+            let mut lod: [Lanes; 7] = std::array::from_fn(|i| lanes(1 + i / 3, i % 3));
             if self.how != GRAD {
                 // A comparison has no mip of its own here: the first.
                 lod[0] = if self.compare != 0 { [0; LANES] } else { lanes(1, 3) };
@@ -274,16 +289,32 @@ fn near(a: f32, b: f32, spare: f32) -> bool {
 
 #[test]
 fn samples_are_warps() {
-    let record = Record::open("samples.bin");
+    assert!(compare("samples.bin", 3000) > 150);
+}
+
+/// A least mip for each lane, with every way to choose a mip that HLSL has.
+#[test]
+fn least_mips_are_warps() {
+    assert_eq!(compare("least.bin", 5000), 18);
+}
+
+/// The number of cases in `file`, all of them right.
+fn compare(file: &str, seed: u64) -> usize {
+    let record = Record::open(file);
     let mut wrong = Vec::new();
     let count = record.names().filter(|n| n.starts_with("case")).count();
     for i in 0..count {
         let case = Case::read(record.bytes(&format!("case {i}")));
-        let mut r = Random(3000 + i as u64);
-        let mine = case.answer(&mut r);
+        let mut r = Random(seed + i as u64);
+        let mine = case.answer(&mut r).concat();
+        let mine: Vec<f32> = if case.raised { mine.into_iter().step_by(4).collect() } else { mine };
+        let channels = if case.raised { 1 } else { 4 };
         let name = format!("values {i}");
         // Halves were rounded towards zero, by less than 1 in 1024.
         let (theirs, spare) = if record.whole { (record.floats(&name), 0.0) } else { (record.halves(&name), 1.0 / 1024.0) };
+        let theirs = theirs.concat();
+        assert_eq!(mine.len(), theirs.len());
+        let pixels = mine.chunks(channels).zip(theirs.chunks(channels));
         // Points and fetched texels are whole texels: the very bits.
         let exact = case.how == FETCH || case.how == GATHER || (case.filters == [0; 3] && case.anisotropy == 1);
         let same = |a: f32, b: f32| {
@@ -294,22 +325,21 @@ fn samples_are_warps() {
             };
             if record.whole { a.to_bits() == b.to_bits() } else { half(a) == half(b) }
         };
-        let bad: Vec<usize> = (0..mine.len())
-            .filter(|&p| (0..4).any(|c| if exact { !same(mine[p][c], theirs[p][c]) } else { !near(mine[p][c], theirs[p][c], spare) }))
-            .collect();
+        let right = |a: f32, b: f32| if exact { same(a, b) } else { near(a, b, spare) };
+        let bad: Vec<_> = pixels.enumerate().filter(|(_, (a, b))| !a.iter().zip(*b).all(|(a, b)| right(*a, *b))).collect();
         if !bad.is_empty() {
-            let mut text = format!("case {i}: {} of {} differ, {case:?}", bad.len(), mine.len());
+            let mut text = format!("case {i}: {} of {} differ, {case:?}", bad.len(), mine.len() / channels);
             let places = {
-                let mut r = Random(3000 + i as u64);
+                let mut r = Random(seed + i as u64);
                 case.texture(&mut r);
                 case.places(&mut r)
             };
-            for &p in bad.iter().take(3) {
-                text += &format!("\n  {p}: {:?} here, {:?} in WARP, at {:?}", mine[p], theirs[p], places[p]);
+            for (p, (mine, theirs)) in bad.iter().take(3) {
+                text += &format!("\n  {p}: {mine:?} here, {theirs:?} in WARP, at {:?}", places[*p]);
             }
             wrong.push(text);
         }
     }
-    assert!(count > 150, "only {count} cases");
     assert!(wrong.is_empty(), "{} of {count} cases\n{}", wrong.len(), wrong.join("\n"));
+    count
 }

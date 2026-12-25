@@ -13,6 +13,7 @@
 
 use super::device::{self, Device};
 use super::memory;
+use super::pace::Gate;
 use super::{Done, Engine, Job, Outcome, Queue, Space, abi, worker};
 use crate::arch::cpu;
 use crate::mm::pmm;
@@ -46,6 +47,8 @@ pub struct Slot {
     /// end, or the first was given to it (TSC).
     out: [AtomicUsize; 3],
     moved: [AtomicU64; 3],
+    /// By QUEUE_*: whose jobs go first.
+    pub(super) gates: [Gate; 3],
     /// The probes' addresses: none are bound. Made with the adapter, so that
     /// recovery needs no memory for it.
     empty: Option<Arc<dyn Space>>,
@@ -88,6 +91,11 @@ fn slots() -> Vec<&'static Slot> {
     SLOTS.lock().clone()
 }
 
+/// Calls `f` for every adapter's gates.
+pub(super) fn gates(f: impl Fn(&Gate)) {
+    slots().iter().flat_map(|s| &s.gates).for_each(f);
+}
+
 /// Adds an adapter; its id.
 pub(super) fn add(engine: Option<Arc<dyn Engine>>) -> u32 {
     static LAST: AtomicU32 = AtomicU32::new(0);
@@ -101,6 +109,7 @@ pub(super) fn add(engine: Option<Arc<dyn Engine>>) -> u32 {
         ended: [const { AtomicU64::new(0) }; 3],
         out: [const { AtomicUsize::new(0) }; 3],
         moved: [const { AtomicU64::new(0) }; 3],
+        gates: [const { Gate::new() }; 3],
         empty,
         probe: SpinLock::new(None),
         kept: SpinLock::new(Vec::new()),

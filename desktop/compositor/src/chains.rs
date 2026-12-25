@@ -8,6 +8,10 @@
 //! the pictures where the program drew them, and RELEASE gives each back
 //! once no renderer reads it and another shows.
 //!
+//! * A window inside another has its layer above that of the top-level window
+//!   it is in, drawn only where the window is to be seen: its siblings above
+//!   it and its own children keep what GDI drew. PLACES says where that is;
+//!   it is asked whenever the scene was read.
 //! * A picture that has not the client area's size is stretched over it, as
 //!   Windows does by default: a window can be sized faster than its program
 //!   makes new pictures.
@@ -18,40 +22,52 @@
 //! * A program that hangs or dies is nothing special: the kernel goes on
 //!   showing the last picture that was ready, until the window goes.
 
-mod check;
-mod device;
+pub mod check;
+pub mod device;
 
 use alloc::vec::Vec;
 use check::{Check, Seen};
 use device::{Device, View};
-use opos_gfx::{Content, Frame, Rect, Scene};
-use opos_winabi::gpu::{MAX_BUFFERS, Shown};
+use opos_gfx::{Content, Frame, Rect, Region, Scene};
+use opos_winabi::gpu::{self as abi, MAX_BUFFERS, Shown};
 
 #[link(name = "win32u", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NtUserWindowText(hwnd: usize, op: usize, buffer: usize, len: usize, out: usize) -> i32;
 }
 
-/// A window with a chain, as the kernel's scene last showed it.
-pub struct Place {
+/// A top-level window, as the kernel's scene last showed it.
+pub struct Root {
     pub window: u64,
-    #[allow(dead_code)] // SHOWN has the newest
-    pub chain: u32,
-    /// Its body's layer, whose place, scaling and opacity the picture
-    /// follows (`Layer::rect`, `dest`, `opacity`).
+    /// It has a chain itself.
+    pub chain: bool,
+    /// Its body's layer, whose place, scaling and opacity the pictures
+    /// follow (`Layer::rect`, `dest`, `opacity`).
     pub body: u32,
-    /// Its client area on the screen.
+    /// The window, and its client area, on the screen.
+    pub rect: Rect,
     pub client: Rect,
+    pub minimized: bool,
+}
+
+/// Where a window's picture belongs.
+#[derive(Clone)]
+struct Place {
+    window: u64,
+    /// The top-level window it is in, or is.
+    root: u64,
+    body: u32,
+    /// The client area on the screen, and where the body was then.
+    client: Rect,
+    at: Rect,
+    /// What is seen of a window inside another; None: all.
+    within: Option<Vec<Rect>>,
 }
 
 /// A window's picture.
 struct Over {
-    window: u64,
-    body: u32,
+    place: Place,
     layer: u32,
-    /// The client area on the screen, and where its body was then.
-    client: Rect,
-    at: Rect,
     /// Of the picture.
     chain: u32,
     serial: u64,
@@ -69,8 +85,10 @@ struct Known {
 }
 
 pub struct Chains {
-    /// Opened with the first chain.
     device: Option<Device>,
+    /// The windows inside others that have one.
+    children: Vec<(abi::Place, Vec<[i32; 4]>)>,
+    /// Those of a top-level window before those inside it.
     overs: Vec<Over>,
     known: Vec<Known>,
     check: Check,
@@ -119,23 +137,27 @@ impl Known {
 }
 
 impl Over {
-    /// Puts the layer where the body is, just above it; whether anything
-    /// moved. (Nothing is set that is so already: that would be damage.)
-    fn follow(&self, scene: &mut Scene) -> bool {
-        let Some(at) = scene.layers().iter().position(|l| l.id == self.body) else { return false };
-        let body = &scene.layers()[at];
+    /// Puts the layer where the body is, just above the layer `below`;
+    /// whether anything moved. (Nothing is set that is so already: that would
+    /// be damage.)
+    fn follow(&self, scene: &mut Scene, below: u32) -> bool {
+        let place = &self.place;
+        let Some(at) = scene.layers().iter().position(|l| l.id == below) else { return false };
+        let Some(body) = scene.layer(place.body) else { return false };
         let (dest, opacity, visible) = (body.dest, body.opacity, body.visible);
         // Not over the window's round lower corners, nor its border.
         let (around, radius) = body.corners();
         let clip = (radius > 0).then(|| (around.inflate(-1), radius - 1));
         // (A window on its way out may still move with its body.)
-        let client = self.client.offset(body.rect.x0 - self.at.x0, body.rect.y0 - self.at.y0);
-        let seen = through(client, body.rect, dest);
+        let on_screen = |r: &Rect| through(r.offset(body.rect.x0 - place.at.x0, body.rect.y0 - place.at.y0), body.rect, dest);
+        let client = place.client.offset(body.rect.x0 - place.at.x0, body.rect.y0 - place.at.y0);
+        let seen = on_screen(&place.client);
+        let within = place.within.as_ref().map(|w| Region::exactly(w.iter().map(on_screen).collect()));
         let above = scene.layers().get(at + 1).map(|l| l.id);
         let rect = Rect::new(client.x0, client.y0, self.size.0 as i32, self.size.1 as i32);
         let dest = (seen != rect).then_some(seen);
         let Some(l) = scene.layer(self.layer) else { return false };
-        let is = (l.rect == rect, l.dest == dest, l.opacity == opacity, l.visible == visible, l.clip == clip, above == Some(self.layer));
+        let is = (l.rect == rect, l.dest == dest, l.opacity == opacity, l.visible == visible, l.clip == clip, l.within == within, above == Some(self.layer));
         if !is.0 {
             scene.set_rect(self.layer, rect);
         }
@@ -152,12 +174,15 @@ impl Over {
             scene.set_clip(self.layer, clip);
         }
         if !is.5 {
+            scene.set_within(self.layer, within);
+        }
+        if !is.6 {
             match above {
                 Some(id) => scene.place_below(self.layer, id),
                 None => scene.raise(self.layer),
             };
         }
-        is != (true, true, true, true, true, true)
+        is != (true, true, true, true, true, true, true)
     }
 }
 
@@ -170,58 +195,89 @@ fn exists(window: u64) -> bool {
 
 impl Chains {
     pub fn new() -> Chains {
-        Chains { device: None, overs: Vec::new(), known: Vec::new(), check: Check::new() }
+        Chains { device: None, children: Vec::new(), overs: Vec::new(), known: Vec::new(), check: Check::new() }
+    }
+
+    /// The kernel's scene was read: so are the places inside its windows.
+    pub fn read(&mut self) {
+        if self.device.is_none() {
+            self.device = Device::open();
+        }
+        self.children = self.device.as_ref().map(Device::places).unwrap_or_default();
+    }
+
+    /// Where pictures belong now: of `roots`, and inside them.
+    fn places(&self, scene: &Scene, roots: &[Root]) -> Vec<Place> {
+        let at = |body| scene.layer(body).map_or(Rect::EMPTY, |l| l.rect);
+        let tops = roots.iter().filter(|r| r.chain);
+        let mut all: Vec<Place> = tops.map(|r| Place { window: r.window, root: r.window, body: r.body, client: r.client, at: at(r.body), within: None }).collect();
+        for (p, rects) in &self.children {
+            let Some(r) = roots.iter().find(|r| r.window == p.root && !r.minimized) else { continue };
+            let there = |r4: &[i32; 4]| Rect::from_edges(r4[0], r4[1], r4[2], r4[3]).offset(r.rect.x0, r.rect.y0);
+            let client = there(&p.client);
+            let seen: Vec<Rect> = rects.iter().map(there).collect();
+            let within = (seen[..] != [client]).then_some(seen);
+            all.push(Place { window: p.window, root: p.root, body: r.body, client, at: at(r.body), within });
+        }
+        all
     }
 
     /// Shows each window's picture that is due and takes away the layers
-    /// of windows that have no chain any more. `windows`: all that have
-    /// one. Returns whether the scene changed.
-    pub fn update(&mut self, scene: &mut Scene, windows: &[Place]) -> bool {
-        if windows.is_empty() && self.overs.is_empty() {
+    /// of windows that have no chain any more. `roots`: the top-level
+    /// windows. Returns whether the scene changed.
+    pub fn update(&mut self, scene: &mut Scene, roots: &[Root]) -> bool {
+        let places = self.places(scene, roots);
+        if places.is_empty() && self.overs.is_empty() {
             return false;
         }
         let mut changed = false;
-        for w in windows {
-            changed |= self.picture(scene, w);
+        for p in &places {
+            changed |= self.picture(scene, p);
         }
+        // (A stable order: each lies on the one before it on the same body.)
+        self.overs.sort_by_key(|o| o.place.window != o.place.root);
         // Those that are not in the scene any more go with their bodies; one
         // that only lost its chain shows what GDI drew.
         let mut i = 0;
         while i < self.overs.len() {
             let o = &mut self.overs[i];
-            if !windows.iter().any(|w| w.window == o.window) {
+            if !places.iter().any(|p| p.window == o.place.window) {
+                let window = o.place.window;
                 if !o.leaves {
-                    let hidden = self.device.as_ref().is_some_and(|d| d.shown(o.window).is_some());
-                    o.leaves = hidden || !exists(o.window);
+                    o.leaves = if window == o.place.root {
+                        let hidden = self.device.as_ref().is_some_and(|d| d.shown(window).is_some());
+                        hidden || !exists(window)
+                    } else {
+                        // It goes with the window it is in, or alone at once.
+                        roots.iter().find(|r| r.window == o.place.root).is_none_or(|r| r.minimized)
+                    };
                 }
-                if !o.leaves || scene.layer(o.body).is_none() {
+                if !o.leaves || scene.layer(o.place.body).is_none() {
                     scene.remove(o.layer);
                     self.overs.remove(i);
                     changed = true;
                     continue;
                 }
             }
-            changed |= self.overs[i].follow(scene);
+            let body = self.overs[i].place.body;
+            let below = self.overs[..i].iter().rfind(|o| o.place.body == body).map_or(body, |o| o.layer);
+            changed |= self.overs[i].follow(scene, below);
             i += 1;
         }
         changed
     }
 
     /// Asks for the picture of one window, and shows it if it is another.
-    fn picture(&mut self, scene: &mut Scene, w: &Place) -> bool {
-        if self.device.is_none() {
-            self.device = Device::open();
-        }
+    fn picture(&mut self, scene: &mut Scene, p: &Place) -> bool {
         let Some(device) = &self.device else { return false };
-        let at = scene.layer(w.body).map_or(Rect::EMPTY, |l| l.rect);
-        let i = self.overs.iter().position(|o| o.window == w.window);
+        let i = self.overs.iter().position(|o| o.place.window == p.window);
         if let Some(i) = i {
             let o = &mut self.overs[i];
-            (o.body, o.client, o.at, o.leaves) = (w.body, w.client, at, false);
+            (o.place, o.leaves) = (p.clone(), false);
         }
         // (None: the chain went since the scene was read; the next one says
         // so.)
-        let Some(s) = device.shown(w.window) else { return false };
+        let Some(s) = device.shown(p.window) else { return false };
         if i.is_some_and(|i| (self.overs[i].chain, self.overs[i].serial) == (s.chain, s.serial)) {
             return false;
         }
@@ -246,17 +302,18 @@ impl Chains {
                 scene.set_frame(o.layer, frame, &damage);
             }
             None => {
-                let rect = Rect::new(w.client.x0, w.client.y0, s.width as i32, s.height as i32);
+                let rect = Rect::new(p.client.x0, p.client.y0, s.width as i32, s.height as i32);
                 let layer = scene.add(rect, Content::Frame(frame), 0, 0);
-                self.overs.push(Over { window: w.window, body: w.body, layer, client: w.client, at, chain: s.chain, serial: s.serial, size, leaves: false });
+                self.overs.push(Over { place: p.clone(), layer, chain: s.chain, serial: s.serial, size, leaves: false });
             }
         }
         true
     }
 
-    /// The layer of `window`'s picture, which stays just above its body.
-    pub fn layer(&self, window: u64) -> Option<u32> {
-        self.overs.iter().find(|o| o.window == window && !o.leaves).map(|o| o.layer)
+    /// The layers of the pictures in the top-level window `root`, which stay
+    /// just above its body, the lowest first.
+    pub fn layers(&self, root: u64) -> impl Iterator<Item = u32> + '_ {
+        self.overs.iter().filter(move |o| o.place.root == root && !o.leaves).map(|o| o.layer)
     }
 
     /// After a frame: `released` tells the newest present of a chain that

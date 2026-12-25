@@ -424,12 +424,12 @@ pub fn enable(h: usize, on: bool) {
     unsafe { EnableWindow(h, i32::from(on)) };
 }
 
-fn checked(h: usize) -> bool {
+pub fn checked(h: usize) -> bool {
     // SAFETY: a plain message to our own check box.
     unsafe { SendMessageW(h, BM_GETCHECK, 0, 0) == 1 }
 }
 
-fn set_check(h: usize, on: bool) {
+pub fn set_check(h: usize, on: bool) {
     if checked(h) != on {
         // SAFETY: as above.
         unsafe { SendMessageW(h, BM_SETCHECK, usize::from(on), 0) };

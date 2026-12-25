@@ -271,6 +271,8 @@ struct Case {
     float bias, least, most, border[4];
     float range; // how far outside of 0 to 1 the places lie
     float reach; // texels a pixel covers at most, 1 to 2^reach
+    // Only in least.bin: each pixel has a least mip; the view's first mip.
+    int32_t raised, first;
 };
 
 static Case plain(int dimension, int format, int how) {
@@ -364,6 +366,31 @@ static std::vector<Case> cases() {
     return all;
 }
 
+// With a least mip for each pixel. One channel, so that the file stays small.
+static std::vector<Case> least_cases() {
+    std::vector<Case> all;
+    auto add = [&](int dimension, int how, int first, auto change) {
+        Case c = plain(dimension, 41, how);
+        c.raised = 1, c.first = first;
+        change(c);
+        all.push_back(c);
+    };
+    auto as_is = [](Case &) {};
+    auto limits = [](Case &c) { c.bias = 0.7f, c.least = 1.3f, c.most = 3.6f; };
+    for (int dimension : {1, 2, 3, 6}) add(dimension, dimension == 3 ? GRAD : AUTO, 0, as_is);
+    for (int how : {AUTO, BIAS, GRAD}) add(2, how, 0, limits);
+    for (int dimension : {2, 3, 6}) add(dimension, BIAS, 2, as_is);
+    // Which mip a point is taken from, and which of two filters: these between
+    // mips, as the lod WARP samples with is up to a third of a 256th too low,
+    // and half way between two mips that would be the other one.
+    add(2, AUTO, 0, [](Case &c) { c.min = c.mag = c.mip = 0; });
+    for (int min : {1, 0}) add(2, AUTO, 0, [=](Case &c) { c.min = min, c.mag = !min; });
+    for (int anisotropy : {4, 16}) add(2, anisotropy == 4 ? BIAS : GRAD, 0, [=](Case &c) { c.anisotropy = anisotropy, c.wrap[1] = 3; });
+    for (int dimension : {2, 6}) add(dimension, AUTO, 0, [](Case &c) { c.compare = 2; });
+    add(2, AUTO, 0, [](Case &c) { c.offset[0] = 3, c.offset[1] = -2; });
+    return all;
+}
+
 static int texel_bytes(int format) {
     if (format == 71 || format == 72 || format == 80 || format == 81) return 8;
     if (format >= 71 && format <= 99 && !(format >= 85 && format <= 93)) return 16;
@@ -379,7 +406,7 @@ struct Texel4 {
 };
 
 // Four times four numbers a pixel: the place with its layer; right and the
-// mip; down and what is compared with; nothing.
+// mip; down and what is compared with; the least mip.
 static std::vector<Texel4> places(const Case &c, Random &r) {
     std::vector<Texel4> out(WIDE * HIGH * 4);
     float side[3] = {float(c.width), float(c.height), float(c.depth)};
@@ -421,14 +448,21 @@ static std::vector<Texel4> places(const Case &c, Random &r) {
             }
         }
     }
+    static const float ODD[] = {NAN, INFINITY, -INFINITY, 8388608.0f, 100.0f, 0.001f};
+    for (size_t i = 3; c.raised && i < out.size(); i += 4) {
+        uint32_t k = r.below(24);
+        out[i].v[0] = k < 6 ? ODD[k] : r.between(-1.0f, float(c.mips) + 0.5f);
+    }
     return out;
 }
 
+// What stands behind a sample's other words: the offset and the least mip.
 static std::string offset(const Case &c) {
-    if (c.dimension == 6 || !(c.offset[0] | c.offset[1] | c.offset[2])) return "";
+    if (c.dimension == 6) return c.raised ? ",p[3].x" : "";
+    if (!c.raised && !(c.offset[0] | c.offset[1] | c.offset[2])) return "";
     std::string s = c.dimension == 1 ? ",int(" : c.dimension == 2 ? ",int2(" : ",int3(";
     for (int i = 0; i < c.dimension; i++) s += (i ? "," : "") + std::to_string(c.offset[i]);
-    return s + ")";
+    return s + (c.raised ? "),p[3].x" : ")");
 }
 
 static std::string question(const Case &c) {
@@ -439,7 +473,7 @@ static std::string question(const Case &c) {
     case LEVEL:
         if (c.compare) return "return t.SampleCmpLevelZero(z," + at + ",p[2].w" + o + ");";
         return "return t.SampleLevel(s," + at + ",p[1].w" + o + ");";
-    case AUTO: return "return t.Sample(s," + at + o + ");";
+    case AUTO: return c.compare ? "return t.SampleCmp(z," + at + ",p[2].w" + o + ");" : "return t.Sample(s," + at + o + ");";
     case BIAS: return "return t.SampleBias(s," + at + ",p[1].w" + o + ");";
     case GRAD: return "return t.SampleGrad(s," + at + ",p[1]." + one + ",p[2]." + one + o + ");";
     case LODS: return "return float4(t.CalculateLevelOfDetail(s,p[0]." + one + "),t.CalculateLevelOfDetailUnclamped(s,p[0]." + one + "),0,0);";
@@ -474,7 +508,7 @@ static ID3D11ShaderResourceView *content(Warp &w, const Case &c, Random &r) {
         }
     for (size_t i = 0; i < parts.size(); i++) init[i].pSysMem = parts[i].data();
     DXGI_FORMAT f = DXGI_FORMAT(c.format);
-    UINT mips = UINT(c.mips), layers = UINT(c.layers), bind = D3D11_BIND_SHADER_RESOURCE;
+    UINT mips = UINT(c.mips), layers = UINT(c.layers), first = UINT(c.first), bind = D3D11_BIND_SHADER_RESOURCE;
     D3D11_SHADER_RESOURCE_VIEW_DESC v = {};
     v.Format = f;
     ID3D11Resource *resource = nullptr;
@@ -482,21 +516,21 @@ static ID3D11ShaderResourceView *content(Warp &w, const Case &c, Random &r) {
         D3D11_TEXTURE1D_DESC d = {UINT(c.width), mips, layers, f, D3D11_USAGE_DEFAULT, bind, 0, 0};
         need(w.device->CreateTexture1D(&d, init.data(), reinterpret_cast<ID3D11Texture1D **>(&resource)), "line");
         v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1DARRAY;
-        v.Texture1DArray = {0, mips, 0, layers};
+        v.Texture1DArray = {first, mips - first, 0, layers};
     } else if (c.dimension == 3) {
         D3D11_TEXTURE3D_DESC d = {UINT(c.width), UINT(c.height), UINT(c.depth), mips, f, D3D11_USAGE_DEFAULT, bind, 0, 0};
         need(w.device->CreateTexture3D(&d, init.data(), reinterpret_cast<ID3D11Texture3D **>(&resource)), "texture with depth");
         v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
-        v.Texture3D = {0, mips};
+        v.Texture3D = {first, mips - first};
     } else {
         D3D11_TEXTURE2D_DESC d = {UINT(c.width), UINT(c.height), mips, layers, f, {1, 0}, D3D11_USAGE_DEFAULT, bind, 0, c.dimension == 6 ? UINT(D3D11_RESOURCE_MISC_TEXTURECUBE) : 0};
         need(w.device->CreateTexture2D(&d, init.data(), reinterpret_cast<ID3D11Texture2D **>(&resource)), "flat texture");
         if (c.dimension == 6) {
             v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
-            v.TextureCubeArray = {0, mips, 0, layers / 6};
+            v.TextureCubeArray = {first, mips - first, 0, layers / 6};
         } else {
             v.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-            v.Texture2DArray = {0, mips, 0, layers};
+            v.Texture2DArray = {first, mips - first, 0, layers};
         }
     }
     ID3D11ShaderResourceView *view;
@@ -505,16 +539,16 @@ static ID3D11ShaderResourceView *content(Warp &w, const Case &c, Random &r) {
     return view;
 }
 
-// Each case's description and what WARP answers, as floats or halves.
-static void samples(Warp &w, Record &to) {
+// Each case's description and what WARP answers, as floats or halves; of cases
+// with a least mip only red.
+static void samples(Warp &w, Record &to, const std::vector<Case> &all, uint64_t seed) {
     static const char *TYPE[] = {"", "Texture1DArray", "Texture2DArray", "Texture3D", "", "", "TextureCubeArray"};
     ID3DBlob *code = w.compile("float4 main(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?-3:1,0,1);}", "vs_5_0");
     ID3D11VertexShader *vertex;
     need(w.device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vertex), "vertex shader");
-    std::vector<Case> all = cases();
     for (size_t i = 0; i < all.size(); i++) {
         const Case &c = all[i];
-        Random r(3000 + i);
+        Random r(seed + i);
         bool whole = c.format == 30 || c.format == 62;
         ID3D11ShaderResourceView *views[2] = {content(w, c, r), nullptr};
         std::vector<Texel4> p = places(c, r);
@@ -552,8 +586,12 @@ static void samples(Warp &w, Record &to) {
         w.context->Draw(3, 0);
         w.context->OMSetRenderTargets(1, &none, nullptr);
         Bytes out = w.read(x, WIDE * 16, HIGH);
+        if (c.raised) {
+            for (size_t k = 0; k < out.size() / 16; k++) memmove(&out[k * 4], &out[k * 16], 4);
+            out.resize(out.size() / 4);
+        }
         std::string name = std::to_string(i);
-        to.put("case " + name, &c, sizeof c);
+        to.put("case " + name, &c, c.raised ? sizeof c : offsetof(Case, raised));
         if (dump) to.put("values " + name, out.data(), out.size());
         else {
             std::vector<uint16_t> halves;
@@ -584,6 +622,10 @@ int main(int argc, char **argv) {
     }
     {
         Record to(folder + "/samples.bin");
-        samples(w, to);
+        samples(w, to, cases(), 3000);
+    }
+    {
+        Record to(folder + "/least.bin");
+        samples(w, to, least_cases(), 5000);
     }
 }

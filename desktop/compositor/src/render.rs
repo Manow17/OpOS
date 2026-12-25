@@ -5,6 +5,9 @@
 //! chosen at the first frame. A renderer that cannot go on (its GPU is
 //! lost) says so, and the same frame is drawn by the CPU's, which goes on
 //! from there: nothing is lost, as windows' pixels are in sections.
+//!
+//! A frame that is nothing but one picture of a chain goes past both
+//! (`direct.rs`).
 
 use crate::display::Display;
 use crate::{cpu, gpu, say, sys};
@@ -48,6 +51,19 @@ pub fn choose(display: &Display, wish: Option<&str>) -> Box<dyn Renderer> {
     gpu.unwrap_or_else(|| cpu::open(display))
 }
 
+/// `damage` as a present names it: how many rectangles, and which. Too many
+/// to name are 0, which means everything.
+pub fn rectangles(damage: &Region) -> (u32, [[i32; 4]; 16]) {
+    let (from, mut rects) = (damage.rects(), [[0; 4]; 16]);
+    if from.len() > rects.len() {
+        return (0, rects);
+    }
+    for (to, r) in rects.iter_mut().zip(from) {
+        *to = [r.x0, r.y0, r.x1, r.y1];
+    }
+    (from.len() as u32, rects)
+}
+
 /// The option that names the renderer, before the command line's words.
 const OPTION: &str = "--renderer=";
 
@@ -63,6 +79,9 @@ fn wish() -> Option<&'static str> {
 impl Display {
     /// Draws the scene's damage and shows it.
     pub fn draw(&mut self, scene: &mut Scene, when: When) -> Drawn {
+        if let Some(drawn) = self.draw_direct(scene, &when) {
+            return drawn;
+        }
         let mut r = self.renderer.get_mut().take().unwrap_or_else(|| choose(self, wish()));
         let now = matches!(when, When::Now);
         let drawn = r.frame(scene, self, when).or_else(|Lost| {
@@ -79,6 +98,9 @@ impl Display {
     /// apart; all 0 before the first frame).
     pub fn picture(&self) -> Vec<u32> {
         let mut out = Vec::new();
+        if self.direct.read(&mut out) {
+            return out;
+        }
         match self.renderer.borrow_mut().as_mut() {
             Some(r) => r.picture(self, &mut out),
             None => out.extend_from_slice(&self.back),
