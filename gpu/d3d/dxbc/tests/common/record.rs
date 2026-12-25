@@ -5,7 +5,7 @@
 //! others: all that the judge wrote into that folder.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// By kind (`b`, `t`, `u`, `c`, `o`, `d`, `i`, `s`) and number.
 pub type Chunks = BTreeMap<(char, u8), Vec<u8>>;
@@ -42,7 +42,12 @@ fn file(name: &str) -> Vec<u8> {
     if let Some(folder) = std::env::var_os("OPOS_DXBC_WARP") {
         return std::fs::read(PathBuf::from(folder).join(format!("{name}.bin"))).expect("the judge's file");
     }
-    let packed = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}.z"))).expect("a recording of WARP");
+    unpack(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/data/{name}.z")))
+}
+
+/// What `windows/pack.py` packed.
+pub fn unpack(file: &Path) -> Vec<u8> {
+    let packed = std::fs::read(file).expect("a recording of WARP");
     let (size, packed) = packed.split_at(4);
     let mut all = vec![0; u32::from_le_bytes(size.try_into().unwrap()) as usize];
     assert_eq!(opos_inflate::inflate::zlib(packed, &mut all), Ok(all.len()));
@@ -50,8 +55,11 @@ fn file(name: &str) -> Vec<u8> {
 }
 
 pub fn world() -> Chunks {
-    let bytes = file("world");
-    let mut r = Reader(&bytes);
+    world_of(&file("world"))
+}
+
+pub fn world_of(bytes: &[u8]) -> Chunks {
+    let mut r = Reader(bytes);
     let mut all = Chunks::new();
     while !r.0.is_empty() {
         r.chunk(&mut all);
@@ -62,8 +70,11 @@ pub fn world() -> Chunks {
 const STAGES: [&str; 6] = ["ps", "vs", "gs", "hs", "ds", "cs"];
 
 pub fn cases() -> Vec<Case> {
-    let bytes = file("records");
-    let mut r = Reader(&bytes);
+    cases_of(&file("records"))
+}
+
+pub fn cases_of(bytes: &[u8]) -> Vec<Case> {
+    let mut r = Reader(bytes);
     let mut all = Vec::new();
     while !r.0.is_empty() {
         assert_eq!(r.take(4), b"CASE");

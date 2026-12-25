@@ -107,13 +107,22 @@ pub fn translate(p: &Program, w: &World, way: Way) -> Result<Front, String> {
 pub fn run(case: &Case, start: &Chunks, way: Way) -> Result<Chunks, String> {
     let program = parse(&case.code).map_err(|e| format!("{e:?}"))?;
     let facts = program.facts();
-    let own = |r: &opos_gputypes::front::Resource| match r.kind {
-        Kind::Structured { stride } if r.class == Class::Access && r.first == 0 => Some(stride),
-        _ => None,
-    };
-    let mut world = World::new(start, facts.resources.iter().find_map(own));
+    let mut world = World::new(start, stride(facts));
     let front = translate(&program, &world, way)?;
     world.data(&front.data);
+    play(front, facts, world, case, start)
+}
+
+/// What the shader declares u0 as, if it is a structured buffer.
+pub fn stride(facts: &Facts) -> Option<u32> {
+    facts.resources.iter().find_map(|r| match r.kind {
+        Kind::Structured { stride } if r.class == Class::Access && r.first == 0 => Some(stride),
+        _ => None,
+    })
+}
+
+/// Runs a shader that is bound to the world.
+pub fn play(front: Front, facts: &Facts, mut world: World, case: &Case, start: &Chunks) -> Result<Chunks, String> {
     let mut out = Chunks::new();
     let at = Shared(world.root.as_ptr(), world.views.as_ptr().cast(), world.samplers.as_ptr().cast(), std::ptr::null_mut());
     match facts.stage {
