@@ -7,7 +7,7 @@ use common::record::cases;
 use opos_dxbc::{Code, Declare, File, Given, Index, Inst, Opcode, Operand, Range, Select, Token, encode, parse};
 use opos_dxcontainer::{Container, Form, Part, write, write_signature};
 use opos_gputypes::front::{Binding, Class, Front, Places, Refused, Where};
-use opos_gputypes::shader::Stage;
+use opos_gputypes::shader::{Op, Stage};
 use std::collections::BTreeSet;
 
 /// Those no recorded shader has, and why.
@@ -138,6 +138,32 @@ fn one_for_two() {
         seen += 1;
     }
     assert!(seen > 0);
+}
+
+/// `eval_*` of an input taken by index: any input it may mean, at that place.
+#[test]
+fn evaluated_by_index() {
+    let case = cases().into_iter().find(|c| c.name.starts_with("ps evaluate 5_0")).unwrap();
+    let mut code = parse(&case.code).unwrap().code().clone();
+    let slots = |code: &Code| {
+        let c = Container::read(&case.code).unwrap();
+        let words = encode(code);
+        let parts: Vec<Part> = c.parts().map(|p| if matches!(&p.name, b"SHDR" | b"SHEX") { Part { name: p.name, data: &words } } else { p }).collect();
+        let front = parse(&write(&parts)).unwrap().translate(&PLACES).unwrap();
+        let taken = |i: &opos_gputypes::shader::Inst| if let Op::InputAt { slot, .. } = i.op { Some(slot) } else { None };
+        front.shader.blocks.iter().flatten().filter_map(taken).collect::<Vec<_>>()
+    };
+    let evals = |i: &Inst| matches!(i.op, Opcode::EvalCentroid | Opcode::EvalSampleIndex | Opcode::EvalSnapped);
+    let before = slots(&code);
+    for t in &mut code.tokens {
+        if let Token::Do(i) = t && evals(i) {
+            i.operands[1].index[0] = Index::by(0, temp(Select::Of(0)));
+        }
+    }
+    let (after, all) = (slots(&code), BTreeSet::from_iter(before.clone()));
+    // Every evaluation asks for each interpolated input now.
+    assert!(all.len() > 1 && after.len() > before.len());
+    assert!(all.is_subset(&BTreeSet::from_iter(after)));
 }
 
 /// The constants a shader indexes come along, if they are many.

@@ -1,6 +1,6 @@
 //! What each kind of shader is: its shape, its phases, its own instructions.
 
-use super::value::{Four, Raw, Source, components, known};
+use super::value::{self, Four, Raw, Source, components};
 use super::{Body, Half, Result, main_part};
 use crate::Opcode;
 use crate::declared::stream_of;
@@ -13,7 +13,7 @@ use opos_gputypes::Topology;
 use opos_gputypes::front::Refused::{self, Broken, Large};
 use opos_gputypes::front::{Front, Places, limit, needs};
 use opos_gputypes::shader::{At, Domain, Interpolate, Io, Partition, Primitive, Shape, Stage, Tess, TessOutput};
-use opos_shader::{Builder, Op, Shader, SysValue, Tri, Type};
+use opos_shader::{Builder, Cmp, Op, Shader, SysValue, Tri, Type, Un};
 
 /// What `finish` found wrong: a limit of the form, or a mistake in the bytes.
 fn wrong(e: opos_gputypes::Error) -> Refused {
@@ -173,23 +173,50 @@ impl Body<'_> {
         Ok(())
     }
 
+    /// One component of a pixel's input at another place; what is not
+    /// interpolated is the same everywhere.
+    fn interpolated(&mut self, b: &mut Builder, file: File, register: u32, c: usize, at: At) -> Result<Raw> {
+        match self.p.links.inputs.at(register, c) {
+            Some(Spot::Slot { slot, component, kind, system }) if file == File::Input && kind != Interpolate::Flat => {
+                b.declare(slot, 1 << component, kind, system);
+                Ok(Raw::Float(b.op_as(Type::F32, 1, Op::InputAt { slot, component, at })[0]))
+            }
+            _ => self.input(b, file, None, register, c),
+        }
+    }
+
     /// An input taken elsewhere than its declaration says.
     fn evaluate(&mut self, b: &mut Builder, i: &Inst, at: impl Fn(&mut Builder, Option<&Source>) -> At) -> Result<()> {
         let (to, from) = (&i.operands[0], &i.operands[1]);
         let by = i.operands.get(2).map(|o| self.source(b, o, 3)).transpose()?;
-        let register = known(from, 0)?;
+        let register = self.index_of(b, from, 0)?;
         let mut out: Four = [None; 4];
         for c in components(to.mask()) {
-            let spot = self.p.links.inputs.at(register, from.component(c)).ok_or(Broken("an input that is not declared"))?;
-            out[c] = Some(match spot {
-                Spot::Slot { slot, component, kind, system } if from.file == File::Input && kind != Interpolate::Flat => {
-                    b.declare(slot, 1 << component, kind, system);
-                    let at = at(b, by.as_ref());
-                    let v = b.op_as(Type::F32, 1, Op::InputAt { slot, component, at })[0];
-                    let v = if from.absolute { b.un(opos_shader::Un::Abs, v) } else { v };
-                    Raw::Float(if from.negate { b.un(opos_shader::Un::Neg, v) } else { v })
+            let (taken, at) = (from.component(c), at(b, by.as_ref()));
+            let v = match register {
+                value::At::Known(r) => self.interpolated(b, from.file, r, taken, at)?,
+                value::At::Found(v) => {
+                    let (first, count) = self.reach(from.file, from.index[0].base);
+                    self.room(b, count.saturating_mul(4))?;
+                    let mut found = b.i32(0);
+                    for r in first..first + count {
+                        if self.p.links.inputs.at(r, taken).is_none() {
+                            continue;
+                        }
+                        let x = self.interpolated(b, from.file, r, taken, at)?.int(b);
+                        let n = b.i32(r as i32);
+                        let here = b.cmp(Cmp::Eq, v, n);
+                        found = b.select(here, x, found);
+                    }
+                    Raw::Int(found)
                 }
-                _ => self.source(b, from, 1 << c)?.moved(b, c),
+            };
+            out[c] = Some(if from.absolute || from.negate {
+                let v = v.float(b);
+                let v = if from.absolute { b.un(Un::Abs, v) } else { v };
+                Raw::Float(if from.negate { b.un(Un::Neg, v) } else { v })
+            } else {
+                v
             });
         }
         self.finish(b, i, to, out)

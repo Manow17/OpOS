@@ -269,7 +269,7 @@ impl Body<'_> {
     }
 
     /// The registers an index may mean: `from` and how many.
-    fn reach(&self, file: File, base: u32) -> (u32, u32) {
+    pub fn reach(&self, file: File, base: u32) -> (u32, u32) {
         let found = self.p.declared.indexed.iter().find(|r| r.file == file && (r.first..r.first + r.count).contains(&base));
         found.map_or((0, 32), |r| (r.first, r.count))
     }
