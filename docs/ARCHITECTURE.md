@@ -8453,7 +8453,7 @@ pub enum Op {
     AtomicTexel { op: AtomicOp, view: Bound, at: [Value; 4], value: Value, compare: Option<Value> },
     Counter { view: Bound, add: bool }, // one up: gives the old value; one down: gives the new
     Size { view: Bound, lod: Value }, // width, height, depth or layers, mips
-    LodOf { view: Bound, sampler: Bound, at: [Value; 4] }, // clamped, unclamped
+    LodOf { view: Bound, sampler: Bound, at: [Value; 4], slopes: Option<[[Value; 3]; 2]> }, // clamped, unclamped; slopes: by x and by y, None: a pixel shader's own
     Samples { view: Option<Bound> }, // how many a texture has; None: the pixel shader's targets
     Ballot(Value), // bit k: lane k runs this here too, and its Bool is true; helpers count
     ReadLane { value: Value, lane: Value }, // what `value` is in that lane; 0 where it does not run this
@@ -8517,6 +8517,8 @@ pub struct Call {
     pub stop: *const AtomicU32,
 }
 /// What compiled code calls. `at`, `out` and the like have four Lanes.
+/// `atomic`: `op` is AtomicOp's number, plus 256 for 64 bits; `value`,
+/// `compare` and `out` are then `[u64; LANES]`.
 #[repr(C)]
 pub struct Help {
     pub sample: unsafe extern "C" fn(call: *const Call, view: *const Lanes, sampler: *const Lanes, how: *const SampleHow, at: *const Lanes, lod: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes),
@@ -8530,7 +8532,7 @@ pub struct Help {
     pub samples: unsafe extern "C" fn(call: *const Call, view: *const Lanes, live: u32, out: *mut Lanes),
 }
 #[repr(C)] #[derive(Clone, Copy)]
-pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient)
+pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient); bit 10: the seventh of them is the least mip
 
 /// What the software GPU writes into a view heap: opos-texture fills it, the
 /// interpreter and compiled code read buffers through it.

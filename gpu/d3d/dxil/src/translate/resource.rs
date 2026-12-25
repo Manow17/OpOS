@@ -601,7 +601,7 @@ impl<'a> Cx<'a> {
             *c = self.or_zero(args, 3 + k, Num::Float)?;
         }
         let clamped = self.number(self.arg(args, 6)?).ok_or(Refused::Unsupported("a level that is clamped or not, as the shader says"))?;
-        let first = self.e.make(Type::F32, 2, Op::LodOf { view, sampler, at });
+        let first = self.e.make(Type::F32, 2, Op::LodOf { view, sampler, at, slopes: None });
         Ok(if clamped == 1 { first } else { Value(first.0 + 1) })
     }
 }

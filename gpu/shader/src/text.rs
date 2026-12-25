@@ -346,7 +346,12 @@ fn operation(o: &mut String, s: &Shader, inst: &Inst, depth: usize) {
         }
         Op::Counter { view, add } => line!(o, "counter", if *add { "up" } else { "down" }, view),
         Op::Size { view, lod } => line!(o, "size", view, lod),
-        Op::LodOf { view, sampler, at } => line!(o, "lod_of", view, sampler, at[..]),
+        Op::LodOf { view, sampler, at, slopes } => {
+            line!(o, "lod_of", view, sampler, at[..]);
+            if let Some([x, y]) = slopes {
+                line!(o, "slopes", x[..], y[..]);
+            }
+        }
         Op::Slope { y, fine, value } => line!(o, "slope", if *y { "y" } else { "x" }, if *fine { "fine" } else { "coarse" }, value),
         Op::Barrier { group, memory } => line!(o, "barrier", if *group { "group" } else { "alone" }, if *memory { "memory" } else { "nothing" }),
         Op::Discard(on) => line!(o, "discard", on),
@@ -625,7 +630,10 @@ impl<'a> Reader<'a> {
             }
             "counter" => Op::Counter { add: self.either("up", "down")?, view: self.bound()? },
             "size" => Op::Size { view: self.bound()?, lod: self.value()? },
-            "lod_of" => Op::LodOf { view: self.bound()?, sampler: self.bound()?, at: self.values()? },
+            "lod_of" => {
+                let (view, sampler, at) = (self.bound()?, self.bound()?, self.values()?);
+                Op::LodOf { view, sampler, at, slopes: if self.took("slopes") { Some([self.values()?, self.values()?]) } else { None } }
+            }
             "slope" => Op::Slope { y: self.either("y", "x")?, fine: self.either("fine", "coarse")?, value: self.value()? },
             "barrier" => Op::Barrier { group: self.either("group", "alone")?, memory: self.either("memory", "nothing")? },
             "discard" => Op::Discard(self.value()?),

@@ -316,7 +316,7 @@ impl Body<'_> {
                 let (view, d) = self.texture_of(b, from)?;
                 let sampler = self.sampler_of(b, &i.operands[3])?;
                 let at = self.coordinates(b, &i.operands[1], if d.layered() { flat(d) } else { d })?;
-                let got = b.op(2, Op::LodOf { view, sampler, at });
+                let got = b.op(2, Op::LodOf { view, sampler, at, slopes: None });
                 self.texel_out(b, i, from, [Raw::Float(got[0]), Raw::Float(got[1]), Raw::Word(0), Raw::Word(0)], false)?;
             }
             CheckAccessFullyMapped => self.each(b, i, |b, s, c| {

@@ -114,7 +114,7 @@ pub enum Op {
     AtomicTexel { op: AtomicOp, view: Bound, at: [Value; 4], value: Value, compare: Option<Value> },
     Counter { view: Bound, add: bool }, // one up: gives the old value; one down: gives the new
     Size { view: Bound, lod: Value }, // width, height, depth or layers, mips
-    LodOf { view: Bound, sampler: Bound, at: [Value; 4] }, // clamped, unclamped
+    LodOf { view: Bound, sampler: Bound, at: [Value; 4], slopes: Option<[[Value; 3]; 2]> }, // clamped, unclamped; slopes: by x and by y, None: a pixel shader's own
     Samples { view: Option<Bound> }, // how many a texture has; None: the pixel shader's targets
     Ballot(Value), // bit k: lane k runs this here too, and its Bool is true; helpers count
     ReadLane { value: Value, lane: Value }, // what `value` is in that lane; 0 where it does not run this

@@ -122,7 +122,7 @@ impl Flow<'_> {
         match &i.op {
             Op::Sample { view, sampler, at, lod, offset, compare, .. } => self.sample(i, 0, view, sampler, at, lod, 0, *offset, *compare),
             Op::Gather { view, sampler, at, channel, offset, compare } => self.sample(i, 1, view, sampler, at, &Lod::Auto, *channel, *offset, *compare),
-            Op::LodOf { view, sampler, at } => self.sample(i, 2, view, sampler, at, &Lod::Auto, 0, [0; 3], None),
+            Op::LodOf { view, sampler, at, slopes } => self.sample(i, 2, view, sampler, at, &slopes.map_or(Lod::Auto, |[x, y]| Lod::Gradient(x, y)), 0, [0; 3], None),
             Op::Fetch { view, at, lod, sample } => {
                 self.put_index(view, VIEW);
                 self.put_all(at, AT);

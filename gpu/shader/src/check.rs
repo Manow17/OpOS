@@ -358,8 +358,11 @@ pub fn gives(s: &Shader, op: &Op) -> Result<Gives, Bad> {
             is(s, Type::I32, &[*lod])?;
             Of(4, Type::I32)
         }
-        Op::LodOf { view, sampler, at } => {
-            pixel("only a pixel shader finds its mip by itself")?;
+        Op::LodOf { view, sampler, at, slopes } => {
+            match slopes {
+                Some(by) => is(s, Type::F32, by.as_flattened())?,
+                None => pixel("only a pixel shader finds its mip by itself")?,
+            }
             bound(s, view)?;
             bound(s, sampler)?;
             is(s, Type::F32, at)?;

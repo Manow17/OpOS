@@ -69,7 +69,7 @@ impl Walk<'_> {
             Op::System(v) => !matches!(v, SysValue::GroupX | SysValue::GroupY | SysValue::GroupZ),
             Op::Input { .. } | Op::Atomic { .. } | Op::AtomicTexel { .. } | Op::Counter { .. } | Op::Load { from: Place::Scratch, .. } => true,
             // These look at the lanes beside, which must be there.
-            Op::Slope { .. } | Op::LodOf { .. } | Op::Sample { lod: Lod::Auto | Lod::Bias(_), .. } => operands || self.torn(),
+            Op::Slope { .. } | Op::LodOf { slopes: None, .. } | Op::Sample { lod: Lod::Auto | Lod::Bias(_), .. } => operands || self.torn(),
             _ => operands,
         }
     }

@@ -110,7 +110,8 @@ pub mod slot {
     pub const VIEWPORT: u32 = 39;
     pub const EDGES: u32 = 40; // tessellation factors, up to four
     pub const INSIDE: u32 = 41; // up to two
-    pub const BARYCENTRIC: u32 = 42; // x, y, z of a pixel shader's input; its kind says how
+    pub const BARYCENTRIC: u32 = 42; // x, y, z of a pixel shader's input, with perspective
+    pub const BARYCENTRIC_LINEAR: u32 = 43; // without; a shader may read both
     pub const STREAM: u32 = 48; // stream n of a geometry shader starts at n times this
 }
 

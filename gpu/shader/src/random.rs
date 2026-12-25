@@ -371,7 +371,7 @@ impl Writer {
             }
             5 => (4, self.r.pick(&[Type::I32, Type::F32]), Op::Fetch { view, at: self.any4(b, Type::I32), lod: self.any(b, Type::I32), sample: self.any(b, Type::I32) }),
             6 => (4, Type::I32, Op::Size { view, lod: self.any(b, Type::I32) }),
-            7 if pixel => (2, Type::F32, Op::LodOf { view, sampler: self.some_view(b, SAMPLERS), at: self.any4(b, Type::F32) }),
+            7 if pixel => (2, Type::F32, Op::LodOf { view, sampler: self.some_view(b, SAMPLERS), at: self.any4(b, Type::F32), slopes: None }),
             8 => {
                 let (at, values) = (self.any4(b, Type::I32), self.any4(b, Type::I32));
                 (0, Type::I32, Op::Write { view, at, values })

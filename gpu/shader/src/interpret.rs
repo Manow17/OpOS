@@ -330,7 +330,10 @@ impl Machine<'_> {
             }
             Op::Sample { view, sampler, at, lod, offset, compare, .. } => unsafe { self.sample(inst, live, 0, (view, sampler), at, lod, 0, *offset, *compare) },
             Op::Gather { view, sampler, at, channel, offset, compare } => unsafe { self.sample(inst, live, 1, (view, sampler), at, &Lod::Auto, *channel, *offset, *compare) },
-            Op::LodOf { view, sampler, at } => unsafe { self.sample(inst, live, 2, (view, sampler), at, &Lod::Auto, 0, [0; 3], None) },
+            Op::LodOf { view, sampler, at, slopes } => {
+                let lod = slopes.map_or(Lod::Auto, |[x, y]| Lod::Gradient(x, y));
+                unsafe { self.sample(inst, live, 2, (view, sampler), at, &lod, 0, [0; 3], None) }
+            }
             Op::Fetch { view, at, lod, sample } => {
                 let (view, at, lod, sample) = (unsafe { self.slots(view) }, self.thin4(at), self.thin(*lod), self.thin(*sample));
                 let mut out = [[0; LANES]; 4];
