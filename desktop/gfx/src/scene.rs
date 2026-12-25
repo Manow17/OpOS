@@ -179,6 +179,9 @@ pub fn sample_at(i: i32, src: i32, dst: i32) -> (i32, i32, u32) {
     (a, (a + 1).min(src - 1), ((u >> 8) & 0xFF) as u32)
 }
 
+/// How far from the screen's corner an edge of a scaled layer may be.
+const FARTHEST: i32 = 1 << 20;
+
 impl Layer {
     /// Changes with anything that can change the layer's own pixels or
     /// where they are (its place in the stack is the scene's); no two
@@ -202,6 +205,9 @@ impl Layer {
     }
 
     /// True if any of it is on the screen.
+    ///
+    /// A scaled one with an edge beyond [`FARTHEST`] shows nothing: its size
+    /// cannot be counted any more. (A program may give its window any place.)
     pub fn shows(&self) -> bool {
         // (An image with no pixels shows nothing, scaled or not.)
         let empty = match &self.content {
@@ -209,7 +215,9 @@ impl Layer {
             Content::Frame(f) => !f.readable(),
             Content::Solid(_) | Content::Shadow(_) => false,
         };
-        self.visible && self.opacity > 0 && !empty && !self.screen_rect().is_empty()
+        let far = |v: i32| !(-FARTHEST..=FARTHEST).contains(&v);
+        let lost = self.dest.is_some_and(|d| [d.x0, d.y0, d.x1, d.y1].into_iter().any(far));
+        self.visible && self.opacity > 0 && !empty && !lost && !self.screen_rect().is_empty()
     }
 
     /// Where the layer is drawn: its rectangle, or its destination.
@@ -1181,6 +1189,32 @@ mod tests {
                 assert!((shows.x0..).zip(row).all(|(x, &p)| pixel::over(p, 0xFF20_3040) == at(x)), "case {i}: {dest:?}, row {y}");
             }
         }
+    }
+
+    /// A picture stretched over a window that a program put at the end of all
+    /// numbers shows nothing, and the others are drawn as ever.
+    #[test]
+    fn a_scaled_layer_beyond_all_bounds_shows_nothing() {
+        let mut store = Vec::new();
+        let frame = frame_of(&Image::new(40, 30, 0xFFFF_FFFF), Frame::BGRX, &mut store);
+        let (low, high) = (i32::MIN + 50, i32::MAX - 50);
+        let (w, h) = (W as i32, H as i32);
+        for dest in [[low, 0, w, h], [0, low, w, h], [0, 0, high, h], [0, 0, w, high], [low, low, high, high], [-FARTHEST - 1, 0, w, h], [i32::MIN, i32::MIN, i32::MAX, i32::MAX]] {
+            let mut s = Scene::new(W, H, 0x203040);
+            let id = s.add(Rect::new(0, 0, 40, 30), Content::Frame(frame), 255, 0);
+            s.set_dest(id, Some(Rect::from_edges(dest[0], dest[1], dest[2], dest[3])));
+            assert!(!s.layers()[0].shows(), "{dest:?}");
+            let mut buf = vec![0u32; (W * H) as usize];
+            s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+            assert!(buf.iter().all(|&p| p == 0xFF20_3040), "{dest:?}");
+        }
+        // As far as may be it is drawn.
+        let mut s = Scene::new(W, H, 0x203040);
+        let id = s.add(Rect::new(0, 0, 40, 30), Content::Frame(frame), 255, 0);
+        s.set_dest(id, Some(Rect::from_edges(-FARTHEST, -FARTHEST, FARTHEST, FARTHEST)));
+        let mut buf = vec![0u32; (W * H) as usize];
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        assert!(buf.iter().all(|&p| p == 0xFFFF_FFFF));
     }
 
     #[test]
