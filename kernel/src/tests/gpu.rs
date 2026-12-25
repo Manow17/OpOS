@@ -101,6 +101,8 @@ pub const TESTS: Tests = &[
     ("gpu_desktop_is_not_held", over_the_test_engine!(pace::desktop_is_not_held)),
     ("gpu_waits_without_work", over_the_test_engine!(pace::waits_without_work)),
     ("gpu_starves_nobody", over_the_test_engine!(pace::starves_nobody)),
+    ("gpu_many_queues_help_nobody", over_the_test_engine!(pace::many_help_nobody)),
+    ("gpu_many_held_cost_little", over_the_test_engine!(pace::many_cost_little)),
     ("gpu_standings_change", over_the_test_engine!(pace::changes)),
     ("gpu_memory_let_go", over_the_test_engine!(memory::let_go)),
     ("gpu_memory_closed_under_a_job", over_the_test_engine!(memory::closed_under_a_job)),

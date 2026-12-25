@@ -11,10 +11,14 @@
 //! [`RECENT_US`] goes as it likes, and all below it together have one job
 //! out at a time, and only while nobody above them has a job out or ready:
 //! so a job of the game waits for one of the others at most, not for two of
-//! each. Of those below, the higher goes first, then whoever waits longest.
+//! each. Of those below, the higher goes first, then the process whose turn
+//! was longest ago, then whoever waits longest: many queues help no program.
 //!
-//! Nobody starves: who has waited for [`LATE_US`], and longest of all, puts
-//! one job out over all others, one every [`LATE_US`].
+//! Nobody starves: of those that have waited for [`LATE_US`] one, whatever its
+//! standing, puts one job out over all others, one every [`LATE_US`].
+//!
+//! However many are held back, one look goes through them once and names those
+//! that may go ([`Inner::next`]); only they are looked at.
 //!
 //! The queues of the display's owner are not held back and hold nobody back:
 //! the desktop goes on whatever plays.
@@ -93,6 +97,8 @@ pub struct Pace {
     waits: AtomicU64,
     /// When a job of it went out or came back last (TSC).
     active: AtomicU64,
+    /// When a job of its process that was held back went out last (TSC).
+    served: AtomicU64,
     /// Its job is out because it was late.
     late: AtomicBool,
 }
@@ -108,6 +114,7 @@ impl Pace {
             out: AtomicU32::new(0),
             waits: AtomicU64::new(0),
             active: AtomicU64::new(0),
+            served: AtomicU64::new(0),
             late: AtomicBool::new(false),
         })
     }
@@ -122,6 +129,11 @@ impl Pace {
 
     fn waits(&self) -> u64 {
         self.waits.load(Ordering::Relaxed)
+    }
+
+    /// The place of one that waits in the line: the least goes first.
+    fn place(&self) -> (u64, u64) {
+        (self.served.load(Ordering::Relaxed).max(self.waits()), self.waits())
     }
 
     /// It has a job out, or one ready.
@@ -148,6 +160,21 @@ struct Inner {
     all: Vec<Arc<Pace>>,
     /// From when (TSC) on a late job may go again.
     spare: u64,
+}
+
+/// Who may go.
+struct Next<'a> {
+    /// All of this standing or above.
+    top: u32,
+    /// One of those has a job out or ready.
+    busy: bool,
+    /// None of the others has a job out.
+    alone: bool,
+    /// The first of the others that wait, and of those that are late.
+    turn: Option<&'a Arc<Pace>>,
+    late: Option<&'a Arc<Pace>>,
+    /// Since when the longest has waited (`u64::MAX`: none does).
+    since: u64,
 }
 
 impl Gate {
@@ -191,31 +218,25 @@ impl Gate {
             return pace.goes(now);
         }
         let g = self.inner.lock();
-        let ticks = time::us_to_ticks;
-        let others = || g.all.iter().filter(|p| !p.exempt && !core::ptr::eq(Arc::as_ptr(p), pace));
-        let recent = |p: &&Arc<Pace>| p.busy() || now.saturating_sub(p.active.load(Ordering::Relaxed)) < ticks(RECENT_US);
-        let mine = pace.standing();
-        let top = others().filter(recent).map(|p| p.standing()).max().unwrap_or(0);
-        if mine >= top {
-            return pace.goes(now);
-        }
         if pace.waits() == 0 {
             pace.waits.store(now, Ordering::Relaxed);
         }
-        let since = pace.waits();
-        let alone = pace.out.load(Ordering::Relaxed) == 0 && others().all(|p| p.standing() >= top || p.out.load(Ordering::Relaxed) == 0);
-        let waits_longer = |p: &Pace| p.waits() != 0 && p.waits() < since;
-        let turn = others().all(|p| if p.standing() == mine { !waits_longer(p) } else { p.standing() < mine || !p.busy() });
-        let from = (since + ticks(LATE_US)).max(g.spare);
-        let late = now >= from && others().all(|p| p.standing() >= top || !waits_longer(p));
-        if alone && (turn || late) {
+        let n = g.next(now);
+        if pace.standing() >= n.top {
+            return pace.goes(now);
+        }
+        let is = |p: Option<&Arc<Pace>>| p.is_some_and(|p| core::ptr::eq(Arc::as_ptr(p), pace));
+        let turn = !n.busy && is(n.turn);
+        if n.alone && (turn || now >= g.spare && is(n.late)) {
+            g.all.iter().filter(|p| p.pid == pace.pid).for_each(|p| p.served.store(now, Ordering::Relaxed));
             pace.late.store(!turn, Ordering::Relaxed);
             return pace.goes(now);
         }
         // (While one is out, `back` has all looked at again. Else somebody
-        // who waits longer may have to go first.)
-        if alone {
-            worker::look_late(from.max(now + ticks(AGAIN_US)));
+        // may have to go first.)
+        if n.alone {
+            let ticks = time::us_to_ticks;
+            worker::look_late((n.since + ticks(LATE_US)).max(g.spare).max(now + ticks(AGAIN_US)));
         }
         false
     }
@@ -246,9 +267,38 @@ impl Gate {
 }
 
 impl Inner {
-    /// The queues that are held back, to be looked at (and let go of)
-    /// without the lock.
+    fn next(&self, now: u64) -> Next<'_> {
+        let ours = || self.all.iter().filter(|p| !p.exempt);
+        let recent = |p: &&Arc<Pace>| p.busy() || now.saturating_sub(p.active.load(Ordering::Relaxed)) < time::us_to_ticks(RECENT_US);
+        let top = ours().filter(recent).map(|p| p.standing()).max().unwrap_or(0);
+        let mut n = Next { top, busy: false, alone: true, turn: None, late: None, since: u64::MAX };
+        for p in ours() {
+            if p.standing() >= top {
+                n.busy |= p.busy();
+                continue;
+            }
+            n.alone &= p.out.load(Ordering::Relaxed) == 0;
+            if p.waits() == 0 {
+                continue;
+            }
+            n.since = n.since.min(p.waits());
+            if n.turn.is_none_or(|t| p.standing() > t.standing() || p.standing() == t.standing() && p.place() < t.place()) {
+                n.turn = Some(p);
+            }
+            if now.saturating_sub(p.waits()) >= time::us_to_ticks(LATE_US) && n.late.is_none_or(|l| p.place() < l.place()) {
+                n.late = Some(p);
+            }
+        }
+        n
+    }
+
+    /// The queues held back that may go now, or have the GPU thread look
+    /// again in time: to be looked at (and let go of) without the lock.
     fn held(&self) -> Vec<Arc<Queue>> {
-        self.all.iter().filter(|p| p.waits() != 0).filter_map(|p| p.queue.upgrade()).collect()
+        let n = self.next(cpu::rdtsc());
+        let free = self.all.iter().filter(|p| p.waits() != 0 && (p.exempt || p.standing() >= n.top));
+        // (With one of the others out, its return is the next look.)
+        let first = [n.late, n.turn].into_iter().flatten().filter(|_| n.alone);
+        free.chain(first).filter_map(|p| p.queue.upgrade()).collect()
     }
 }

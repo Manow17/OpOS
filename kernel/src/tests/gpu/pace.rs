@@ -143,11 +143,15 @@ pub fn desktop_is_not_held(rig: &Rig) -> TestResult {
     })
 }
 
+/// How long the GPU's thread has run.
+fn worked() -> u64 {
+    sched::threads().iter().filter(|t| t.name == "gpu").map(|t| t.run_time()).sum()
+}
+
 /// While a held queue's first job is out for long, its next one waits for it
 /// to come back: the GPU thread, which is above every program, sleeps.
 pub fn waits_without_work(rig: &Rig) -> TestResult {
     const LONG_US: u64 = 400_000;
-    let worked = || -> u64 { sched::threads().iter().filter(|t| t.name == "gpu").map(|t| t.run_time()).sum() };
     leaves_nothing(|| {
         let game = Client::with_jobs(rig, &Program::new()?, 700)?;
         level(&game, 7)?;
@@ -191,6 +195,55 @@ pub fn starves_nobody(rig: &Rig) -> TestResult {
         check!(ended < 900, "the low queues had to wait for all 900 jobs");
         check!(ended >= 150, "the high queue had only {ended} jobs while 15 late ones ran");
         me.wait()
+    })
+}
+
+/// Below one that is always busy, a program with forty queues and one with a
+/// single one take turns.
+pub fn many_help_nobody(rig: &Rig) -> TestResult {
+    leaves_nothing(|| {
+        let game = Client::with_jobs(rig, &Program::new()?, 1500)?;
+        level(&game, 7)?;
+        let mut plays = Line::new(&game)?;
+        plays.spin(1_400, 1_000)?;
+        let (many, one) = (Client::with_jobs(rig, &Program::new()?, 120)?, Client::new(rig, &Program::new()?)?);
+        let mut lines: Vec<_> = (0..40).map(|_| Line::new(&many)).collect::<Result<_, _>>()?;
+        lines.iter_mut().try_for_each(|l| l.spin(2, 100))?;
+        let mut mine = Line::new(&one)?;
+        mine.spin(5, 100)?;
+        mine.wait()?;
+        check!(plays.ended()? < 1_400, "one queue's jobs came only after the busy one had ended");
+        let (first, last) = (mine.turn(1), mine.turn(5));
+        lines.iter().try_for_each(Line::wait)?;
+        let between = lines.iter().flat_map(|l| [l.turn(1), l.turn(2)]).filter(|t| (first..last).contains(t)).count();
+        check!(between <= 6, "{between} jobs of forty queues went between five of one");
+        plays.wait()
+    })
+}
+
+/// Hundreds of queues that are held back cost the GPU's thread little, and
+/// the jobs of the one above them no time.
+pub fn many_cost_little(rig: &Rig) -> TestResult {
+    const JOBS: u64 = 600;
+    leaves_nothing(|| {
+        let game = Client::with_jobs(rig, &Program::new()?, 700)?;
+        level(&game, 7)?;
+        let clients: Vec<_> = (0..8).map(|_| Client::new(rig, &Program::new()?)).collect::<Result<_, _>>()?;
+        let mut lines = Vec::new();
+        for c in &clients {
+            for _ in 0..abi::MAX_QUEUES {
+                lines.push(Line::new(c)?);
+            }
+        }
+        let mut plays = Line::new(&game)?;
+        plays.spin(JOBS, 500)?;
+        lines.iter_mut().try_for_each(|l| l.spin(1, 10))?;
+        let (from, ended, before) = (cpu::rdtsc(), plays.ended()?, worked());
+        plays.wait()?;
+        let (took, work) = (cpu::rdtsc() - from, worked() - before);
+        check!(ended < JOBS / 2, "only {} jobs were left", JOBS - ended);
+        check!(work * 100 < took * 30, "the GPU thread worked for {} % of the time, for {} jobs", work * 100 / took, JOBS - ended);
+        lines.iter().try_for_each(Line::wait)
     })
 }
 
