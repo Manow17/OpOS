@@ -119,7 +119,7 @@ impl Chunk {
                 }
                 memory.2
             });
-            let line = matches!(p.d.state.topology, Topology::Lines | Topology::LineStrip);
+            let line = matches!(p.d.topology, Topology::Lines | Topology::LineStrip);
             self.corners.push([a, b, if line { a } else { c }]);
         }
         self.counts.statistics[stat::VERTEX_RUNS] = self.vertices.len() as u64;
@@ -200,7 +200,7 @@ impl Chunk {
         let view_index = within(word(p.viewport), p.views.len() as u32);
         let layer = within(word(p.layer), p.layers);
         let Some(view) = p.views.get(view_index as usize) else { return };
-        let sides = match state.topology {
+        let sides = match p.d.topology {
             Topology::Points => 1,
             Topology::Lines | Topology::LineStrip => 2,
             _ => 3,

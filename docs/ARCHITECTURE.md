@@ -8596,6 +8596,7 @@ pub struct Plane { pub base: *mut u8, pub row: u32, pub layer: u64, pub layers: 
 pub struct Stream { pub base: *const u8, pub size: u32, pub stride: u32 }
 pub struct Drawing<'a> {
     pub state: &'a GraphicsDesc,
+    pub topology: Topology, // counts in place of the state's
     pub vertex: &'a dyn Program,
     pub pixel: Option<&'a dyn Program>,
     pub color: [Option<Plane>; 8],

@@ -1,5 +1,6 @@
-//! Figures, without a mark to reach: samples, triangles, draws and turns of
-//! loops a second through the layer, with real shaders on every thread of the crew.
+//! Figures: samples, triangles, draws and turns of loops a second through the
+//! layer, with real shaders on every thread of the crew.
+//! Only `limits` has marks to reach.
 
 mod common;
 
@@ -81,4 +82,51 @@ fn figures() {
     println!("OPOS-METRIC soft_triangles size={SMALL} mtriangles_per_s={:.2}", triangles / 1e6);
     println!("OPOS-METRIC soft_draws size={SMALL} kdraws_per_s={:.1}", small / 1e3);
     println!("OPOS-METRIC soft_loops gturns_per_s={:.2}", loops(&rig) / 1e9);
+}
+
+/// The least time of many tries, in microseconds.
+fn least(tries: u32, work: impl Fn()) -> f64 {
+    let one = |_| {
+        let start = std::time::Instant::now();
+        work();
+        start.elapsed().as_secs_f64() * 1e6
+    };
+    (0..tries).map(one).fold(f64::MAX, f64::min)
+}
+
+/// What Direct3D's runtimes do thousands of times a frame. A limit holds for
+/// the least time, which other work on the PC does not change.
+#[test]
+fn limits() {
+    let rig = Rig::new();
+    // A pipeline whose shaders were prepared.
+    let descs: Vec<GraphicsDesc> = (0..4).map(|mask| GraphicsDesc { targets: vec![Target { format: Format::Rgba8Unorm, blend: None, logic: None, mask }], ..graphics(Format::Rgba8Unorm) }).collect();
+    for d in &descs {
+        rig.device.prepare(&d.vertex).unwrap();
+        rig.device.prepare(d.pixel.as_ref().unwrap()).unwrap();
+    }
+    let pipeline = least(200, || descs.iter().for_each(|d| _ = rig.device.graphics(d).unwrap())) / descs.len() as f64;
+
+    // Entries of plain heaps, each copied from anywhere by itself.
+    const COUNT: usize = 100_000;
+    let heap = || rig.device.plain_heap(opos_gputypes::backend::Purpose::Views, (COUNT * VIEW_BYTES) as u64).unwrap();
+    let (from, to) = (heap(), heap());
+    let view = |i: usize| ViewDesc::Buffer { buffer: Buffer { offset: i as u64 % 1000 * 4, size: 4, ..rig.words(&[0; 1000]) }, stride: 0, format: Format::R32Uint, write: false, counter: None };
+    let some: Vec<_> = (0..64).map(|i| rig.device.pack_view(&view(i)).unwrap()).collect();
+    bytes_mut(&from).chunks_exact_mut(VIEW_BYTES).zip(some.iter().cycle()).for_each(|(slot, view)| slot.copy_from_slice(view));
+    let mut r = Random(3);
+    let order: Vec<usize> = (0..COUNT).map(|_| r.below(COUNT as u32) as usize).collect();
+    let copies = least(20, || {
+        for (i, &from_slot) in order.iter().enumerate() {
+            // SAFETY: slots inside two heaps, which nobody else uses.
+            unsafe { from.cpu.add(from_slot * VIEW_BYTES).copy_to_nonoverlapping(to.cpu.add(i * VIEW_BYTES), VIEW_BYTES) };
+        }
+    });
+    assert!(order.iter().enumerate().all(|(i, f)| bytes(&to)[i * VIEW_BYTES..][..VIEW_BYTES] == some[f % 64]));
+    println!("OPOS-METRIC layer_pipeline us={pipeline:.2}");
+    println!("OPOS-METRIC layer_descriptors ms_per_100k={:.2}", copies / 1e3);
+    if !cfg!(debug_assertions) {
+        assert!(pipeline < 20.0, "a pipeline from ready code takes {pipeline:.1} us");
+        assert!(copies < 5000.0, "{COUNT} descriptors take {copies:.0} us");
+    }
 }
