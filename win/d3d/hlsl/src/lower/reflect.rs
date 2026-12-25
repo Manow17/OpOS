@@ -15,7 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use opos_gputypes::Dimension;
-use opos_gputypes::front::{Class, Facts, Kind, Number, Resource, Semantic, needs};
+use opos_gputypes::front::{Class, Facts, Kind, Number, Resource, Semantic, needs, slot};
 use opos_shader::{Interpolate, Op, Place, Stage, SysValue, Type as Form, uses};
 
 /// Samplers first, constant buffers last.
@@ -93,13 +93,16 @@ fn touched(s: &Short) -> Touched {
 fn semantics(s: &Signature, touched: &[&BTreeSet<(u32, u32)>], systems: &[SysValue], stream: u32) -> Vec<Semantic> {
     let mut all = s.elements.clone();
     for (e, own) in all.iter_mut().zip(&s.systems) {
+        if e.slot != u32::MAX {
+            e.slot += stream * slot::STREAM;
+        }
         let first = e.mask.trailing_zeros();
         for c in (0..4).filter(|c| e.mask >> c & 1 != 0) {
             let nth = c - first;
             let at = e.slot.saturating_mul(4).saturating_add(u32::from(e.at) + nth); // clip distances run on into the next slot
             let used = match own {
                 Some(values) => systems.contains(&values[nth as usize]),
-                None => touched.iter().any(|t| t.contains(&(at / 4 + stream * opos_gputypes::front::slot::STREAM, at % 4))),
+                None => touched.iter().any(|t| t.contains(&(at / 4, at % 4))),
             };
             e.used |= u8::from(used) << c;
         }
