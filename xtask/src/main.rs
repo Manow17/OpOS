@@ -59,6 +59,11 @@ commands:
   xe-check         the Xe-LP instruction encodings against Intel's iga64.dll,
                    where the host has it
   frames           only the desktop's frame-rate tests, on a quiet PC
+  d3d [windows] [PROGRAM...]
+                   the programs of win/tests/d3d with Microsoft's DLLs and with
+                   ours on Windows, and in OpOS, compared
+  d3d-check [store]  Direct3D's tables (win/d3d/abi) against the Windows SDK's
+                   headers, with Microsoft's compiler
   probe stick      make build/opos-probe.iso from build/opos.iso: a stick that
                    shows what a PC has and starts nothing (README: a real PC)
   probe FILE...    read what it showed, from photos or screenshots of its codes
@@ -134,6 +139,8 @@ fn main() -> ExitCode {
         "warp" => gpu::warp::command(rest),
         "xe-check" => gpu::xecheck::command(rest),
         "frames" => gpu::frames::command(rest),
+        "d3d" => d3d::command(rest),
+        "d3d-check" => d3d::check::command(rest),
         "probe" => hwprobe::command(rest),
         "installtest" => installtest(),
         "fuzz" => fuzz(rest),
@@ -560,7 +567,7 @@ fn run_step(name: &str, one_by_one: bool) -> Result<String, String> {
         "gpu-kernel" => report = gpu::kernel::step(&q, &dir)?,
         // The GPU in programs and on the desktop.
         "gpu" => report = gpu::step(&gpu::Run { q: &q, iso: &iso, dir: &dir })?,
-        "d3d" => report = d3d::step()?,
+        "d3d" => report = d3d::step(&gpu::Run { q: &q, iso: &iso, dir: &dir })?,
         // The network: the stack against the harness's peer and slirp.
         "network-1" => network_run(&q, &iso, &dir, &mut report, 0)?,
         "network-2" => network_run(&q, &iso, &dir, &mut report, 1)?,

@@ -116,7 +116,7 @@ fn winlibs(flavour: &str) -> Option<PathBuf> {
 /// directories).
 fn toolchains() -> Vec<Toolchain> {
     let mut out = Vec::new();
-    let vcvars = std::env::var_os("OPOS_VCVARS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(VCVARS));
+    let vcvars = vcvars();
     if vcvars.is_file() {
         out.push(Toolchain { name: "mt", kind: Recipe::Msvc(vcvars.clone(), "/MT") });
         out.push(Toolchain { name: "md", kind: Recipe::Msvc(vcvars.clone(), "/MD") });
@@ -268,6 +268,35 @@ struct Msvc {
     rc: PathBuf,
 }
 
+impl Msvc {
+    fn find(&self, name: &str) -> Result<PathBuf, String> {
+        let path = self.env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map_or("", |(_, v)| v);
+        std::env::split_paths(path).map(|d| d.join(name)).find(|p| p.is_file()).ok_or(format!("vcvars64.bat sets up no {name}"))
+    }
+}
+
+fn vcvars() -> PathBuf {
+    std::env::var_os("OPOS_VCVARS").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(VCVARS))
+}
+
+/// A program of Microsoft's compiler or SDK (`cl.exe`, `fxc.exe`) with the
+/// environment `vcvars64.bat` sets up; None on a host without them.
+pub fn msvc_command(name: &str) -> Result<Option<Command>, String> {
+    let vcvars = vcvars();
+    if !vcvars.is_file() {
+        return Ok(None);
+    }
+    let tools = msvc(&vcvars)?;
+    let mut c = Command::new(tools.find(name)?);
+    c.env_clear().envs(tools.env.iter().map(|(k, v)| (k, v)));
+    Ok(Some(c))
+}
+
+/// What tells one version of the compiler and SDK from another.
+pub fn msvc_version() -> Result<String, String> {
+    version(&Toolchain { name: "mt", kind: Recipe::Msvc(vcvars(), "/MT") })
+}
+
 /// Runs `vcvars64.bat` once and keeps the environment it sets: it takes
 /// longer than compiling a program.
 fn msvc(vcvars: &Path) -> Result<&'static Msvc, String> {
@@ -281,9 +310,9 @@ fn msvc(vcvars: &Path) -> Result<&'static Msvc, String> {
             let _ = fs::remove_file(&bat);
             let env: Vec<(String, String)> =
                 String::from_utf8_lossy(&o?.stdout).lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| !k.is_empty()).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            let path = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.clone()).unwrap_or_default();
-            let find = |name: &str| std::env::split_paths(&path).map(|d| d.join(name)).find(|p| p.is_file()).ok_or(format!("{} sets up no {name}", vcvars.display()));
-            Ok(Msvc { cl: find("cl.exe")?, rc: find("rc.exe")?, env })
+            let mut found = Msvc { env, cl: PathBuf::new(), rc: PathBuf::new() };
+            (found.cl, found.rc) = (found.find("cl.exe")?, found.find("rc.exe")?);
+            Ok(found)
         })
         .as_ref()
         .map_err(Clone::clone)
@@ -651,15 +680,17 @@ fn left_files(image: &Path, known: &[String]) -> Result<Vec<(String, Vec<u8>)>, 
     })
 }
 
-/// Everything in `\ctests\<folder>` on (a copy of) the image, folders
+/// Everything in `\ctests\<folder>` (`\ctests` for "") on (a copy of) the image, folders
 /// within it too: paths below it (backslashes between names), with a
 /// file's contents or None for a folder.
 pub fn read_tree(image: &Path, folder: &str) -> Result<BTreeMap<String, Option<Vec<u8>>>, String> {
     with_disk(image, |f, dir| {
         let e = |e| format!("OpFS: {e:?}");
-        let start = match f.lookup(dir, folder).map_err(e)? {
-            Some((ino, Kind::Dir)) => ino,
-            _ => return Err(format!("no folder \\ctests\\{folder} on the test disk")),
+        let start = match f.lookup(dir, folder) {
+            _ if folder.is_empty() => dir,
+            Ok(Some((ino, Kind::Dir))) => ino,
+            Ok(_) => return Err(format!("no folder \\ctests\\{folder} on the test disk")),
+            Err(why) => return Err(e(why)),
         };
         let mut out = BTreeMap::new();
         let mut todo = vec![(String::new(), start)];
