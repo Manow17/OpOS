@@ -43,6 +43,8 @@ impl Call {
 }
 
 /// What compiled code calls. `at`, `out` and the like have four Lanes.
+/// `atomic`: `op` is AtomicOp's number, plus 256 for 64 bits; `value`,
+/// `compare` and `out` are then `[u64; LANES]`.
 #[repr(C)]
 pub struct Help {
     pub sample: unsafe extern "C" fn(call: *const Call, view: *const Lanes, sampler: *const Lanes, how: *const SampleHow, at: *const Lanes, lod: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes),
@@ -60,7 +62,6 @@ pub struct Help {
 }
 
 /// Help for shaders that need none: each function ends the program.
-/// `plain` keeps shaders away that ask for what nobody gives yet.
 pub const REFUSED: Help = {
     unsafe extern "C" fn sample(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const SampleHow, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller does not sample") }
     unsafe extern "C" fn fetch(_: *const Call, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: *const Lanes, _: u32, _: *mut Lanes) { panic!("this shader's caller does not fetch") }
@@ -75,7 +76,7 @@ pub const REFUSED: Help = {
 };
 
 #[repr(C)] #[derive(Clone, Copy)]
-pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient)
+pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient); bit 10: the seventh of them is the least mip
 
 /// What the software GPU writes into a view heap: opos-texture fills it, the
 /// interpreter and compiled code read buffers through it.
@@ -100,10 +101,8 @@ pub trait Program: Send + Sync {
     unsafe fn run(&self, call: &mut Call);
 }
 
-/// The interpreter, for a shader that [`check`](crate::check) finds valid and
-/// [`plain`](crate::plain) takes; it panics for another rather than calculate wrongly.
+/// The interpreter, for any shader that [`check`](crate::check) finds valid.
 pub fn interpret(shader: &Arc<Shader>) -> Arc<dyn Program> {
-    assert_eq!(crate::plain(shader), Ok(()), "the interpreter lacks an operation of this shader");
     Arc::new(crate::interpret::Interpreter { shader: shader.clone() })
 }
 

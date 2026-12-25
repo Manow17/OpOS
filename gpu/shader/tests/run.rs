@@ -4,6 +4,7 @@ use opos_shader::run::*;
 use opos_shader::*;
 use std::ptr::null;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 
 unsafe extern "C" fn count(call: *const Call) {
     // SAFETY: the test's shared memory.
@@ -21,6 +22,9 @@ struct Bench {
     views: Vec<SoftView>,
     shared: Vec<u32>,
     scratch: Vec<u32>,
+    vertices: Vec<Lanes>,
+    points: Vec<Lanes>,
+    stop: AtomicU32,
     killed: u32,
     barrier: unsafe extern "C" fn(*const Call),
 }
@@ -29,12 +33,12 @@ const NONE: SoftView = SoftView { base: 0, layer: 0, width: 0, height: 0, depth:
 
 impl Bench {
     fn new() -> Bench {
-        Bench { live: 0xff, helpers: 0, inputs: vec![[0; 8]; 8], outputs: [[0; 8]; 40], system: (0..17).map(|_| [0, 1, 2, 3, 4, 5, 6, 7]).collect(), root: [0; 80], views: vec![NONE; 4], shared: vec![0; 16], scratch: vec![0; 64], killed: 0, barrier: count }
+        Bench { live: 0xff, helpers: 0, inputs: vec![[0; 8]; 8], outputs: [[0; 8]; 40], system: (0..opos_shader::SYSTEM_VALUES).map(|_| [0, 1, 2, 3, 4, 5, 6, 7]).collect(), root: [0; 80], views: vec![NONE; 4], shared: vec![0; 16], scratch: vec![0; 64], vertices: vec![], points: vec![], stop: AtomicU32::new(0), killed: 0, barrier: count }
     }
 
     fn run(&mut self, s: Shader) {
         let help = Help { barrier: self.barrier, ..HELP };
-        let mut call = Call { live: self.live, helpers: self.helpers, killed: 0xdead, reserved: 0, inputs: self.inputs.as_ptr(), outputs: self.outputs.as_mut_ptr(), system: self.system.as_ptr(), root: self.root.as_ptr(), views: self.views.as_ptr().cast(), samplers: null(), shared: self.shared.as_mut_ptr().cast(), scratch: self.scratch.as_mut_ptr().cast(), ..Call::new(&help) };
+        let mut call = Call { live: self.live, helpers: self.helpers, killed: 0xdead, reserved: 0, inputs: self.inputs.as_ptr(), outputs: self.outputs.as_mut_ptr(), system: self.system.as_ptr(), root: self.root.as_ptr(), views: self.views.as_ptr().cast(), samplers: null(), shared: self.shared.as_mut_ptr().cast(), scratch: self.scratch.as_mut_ptr().cast(), vertices: self.vertices.as_ptr(), points: self.points.as_ptr(), stop: &self.stop, ..Call::new(&help) };
         // SAFETY: all of it is there.
         unsafe { interpret(&Arc::new(s)).run(&mut call) };
         self.killed = call.killed;
@@ -235,10 +239,73 @@ fn deep_nesting_fits_the_stack_of_a_bundle() {
     assert!(used < 48 * 1024 + depth as u64 * 4096);
 }
 
+/// Each turn fewer lanes vote: the ballot is of those still in the loop.
 #[test]
-#[should_panic = "the interpreter lacks an operation of this shader"]
-fn what_it_cannot_run_it_does_not_run() {
-    let mut b = Builder::new(Stage::Compute);
-    b.one(Op::System(SysValue::LaneCount));
-    interpret(&Arc::new(b.finish().unwrap()));
+fn a_ballot_counts_the_lanes_that_are_there() {
+    let mut b = Bench::new();
+    b.live = 0b1110_1101;
+    b.run(text(
+        "shader vertex out 0 xyzw flat var i32 0 {
+           v0 i32 = system vertex_id v1 i32 = const 1 v2 bool = const true
+           loop 1 {
+             v3 i32 = get x0 v4 bool = eq v3 v0 v5 i32 = ballot v2 v6 i32 = read_lane v0 v3
+             if v4 2 { output 0 x v5 output 0 y v6 break }
+             v7 i32 = add v3 v1 set x0 v7
+           }
+           v8 bool = lt v1 v0 v9 i32 = ballot v8 output 0 z v9
+           v10 i32 = const 8 v11 i32 = read_lane v1 v10 output 0 w v11
+         }",
+    ));
+    assert_eq!(b.outputs[0], [0b1110_1101, 0, 0b1110_1100, 0b1110_1000, 0, 0b1110_0000, 0b1100_0000, 0b1000_0000]);
+    assert_eq!(b.outputs[1], [0, 0, 2, 3, 0, 5, 6, 7]);
+    assert_eq!(b.outputs[2], [0b1110_1100, 0, 0b1110_1100, 0b1110_1100, 0, 0b1110_1100, 0b1110_1100, 0b1110_1100]);
+    assert_eq!(b.outputs[3], [0; 8]);
+}
+
+/// 64 bits at once: at multiples of 8, wholly inside, and nowhere else.
+#[test]
+fn long_atomics_take_both_words() {
+    let mut b = Bench::new();
+    let mut memory = [u64::MAX, 5, 7, 9];
+    let base = memory.as_mut_ptr().expose_provenance() as u64;
+    b.views[0] = SoftView { base, width: 28, dimension: 1, write: 1, ..NONE };
+    b.views[1] = SoftView { base: base + 4, ..b.views[0] };
+    b.inputs[0] = [0, 0, 12, 24, 16, 16, 1000, 0];
+    b.run(text(
+        "shader vertex in 0 x flat out 0 xyz flat 0 {
+           v0 i32 = input 0 x v1 i32 = const 0 v2 i64 = const 3 v3 i32 = const 1 v9 i64 = const 32
+           v4 i64 = atomic add t0[v1] v0 v2 v5 i32 = convert narrow v4 v10 i64 = shr_u v4 v9 v6 i32 = convert narrow v10
+           v7 i64 = atomic add t0[v3] v0 v2 v8 i32 = convert narrow v7
+           output 0 x v5 output 0 y v6 output 0 z v8
+         }",
+    ));
+    assert_eq!(b.outputs[0], [!0, 2, 5, 0, 7, 10, 0, 5]);
+    assert_eq!(b.outputs[1], [!0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(b.outputs[2], [0; 8]);
+    assert_eq!(memory, [8, 8, 13, 9]);
+}
+
+#[test]
+fn a_vertex_the_primitive_lacks_reads_as_nothing() {
+    let mut b = Bench::new();
+    b.vertices = (0..3 * 2 * 4).map(|k| [k * 10; 8]).collect();
+    b.points = (0..2 * 4).map(|k| [k * 100; 8]).collect();
+    b.system[SysValue::InvocationId as usize] = [0, 1, 2, 3, 4, !0, 1, 2];
+    b.run(text(
+        "shader hull patch 3 2 point 0 xyzw flat in 0 xyzw flat in 1 xyzw flat out 0 xy flat 0 {
+           v0 i32 = system invocation_id v1 i32 = input_of v0 1 y v2 i32 = point_of v0 0 z output 0 x v1 output 0 y v2
+         }",
+    ));
+    assert_eq!(b.outputs[0], [50, 130, 210, 0, 0, 0, 130, 210]);
+    assert_eq!(b.outputs[1], [200, 600, 0, 0, 0, 0, 600, 0]);
+}
+
+/// A stop ends the shader where a loop turns, for every lane.
+#[test]
+fn a_stopped_shader_ends() {
+    let mut b = Bench::new();
+    b.stop = AtomicU32::new(1);
+    b.outputs[0] = [7; 8];
+    b.run(text(opos_shader::random::ENDLESS));
+    assert_eq!((b.outputs[0], b.outputs[1]), ([7; 8], [1; 8]));
 }

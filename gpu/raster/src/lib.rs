@@ -10,6 +10,7 @@
 //! | `setup` | snapping to 1/256 pixel, edges, interpolation planes, depth bias |
 //! | `cover` | which samples of an 8x8 block a primitive covers, exactly |
 //! | `pixel` | quads: early depth, interpolation, the pixel shader, the output |
+//! | `elsewhere` | what a pixel shader asks for while it runs: inputs taken elsewhere |
 //! | `depth` | the depth and stencil test of a sample |
 //! | `blend` | blending, logic operations, channel masks |
 //! | `texel` | formats: the usual ones here, the others by `opos-texture` |
@@ -34,6 +35,14 @@
 //!   refuses to set, shows nothing. Closer ones are exact.
 //! * The coverage a pixel shader reads is the whole pixel's, after the
 //!   sample mask, also when the shader runs for each sample.
+//! * A primitive's corners 0, 1, 2 are its vertices in the order in which
+//!   `fetch` puts them together, the one that gives the flat values first.
+//!   A shader that asks a line for corner 2 gets corner 0, as in WARP.
+//! * Barycentrics are an input whose corners hold (1, 0, 0), (0, 1, 0) and
+//!   (0, 0, 1), also where the primitive is cut. WARP contradicts itself
+//!   there: with both kinds in one shader, when it cuts a triangle whose w
+//!   is not 1, and for corners with w <= 0 its weights are not of sum 1 or
+//!   no numbers. Here they are the mathematically right ones.
 
 #![no_std]
 
@@ -45,6 +54,7 @@ mod blend;
 mod clip;
 mod cover;
 mod depth;
+mod elsewhere;
 mod fetch;
 mod math;
 mod patch;
@@ -55,6 +65,7 @@ mod setup;
 mod texel;
 mod vertex;
 
+use core::sync::atomic::AtomicU32;
 use opos_gputypes::backend::Crew;
 use opos_gputypes::{Format, GraphicsDesc, ROOT_WORDS, Viewport};
 use opos_shader::run::{Help, Program};
@@ -107,6 +118,9 @@ pub struct Drawing<'a> {
     pub views: *const u8,
     pub samplers: *const u8,
     pub help: &'a Help,
+    /// `Call::stop` of all shaders. Not 0: none begins but the few whose
+    /// pixels wait.
+    pub stop: &'a AtomicU32,
 }
 
 // SAFETY: the pointers are to memory that `draw`'s caller vouches for; the

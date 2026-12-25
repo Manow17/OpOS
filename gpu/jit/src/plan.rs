@@ -48,7 +48,7 @@ pub fn wide(t: Type) -> bool {
 
 /// Whether nobody notices when it does not run.
 pub fn pure(op: &Op) -> bool {
-    !matches!(op, Op::Output { .. } | Op::Set(..) | Op::Store { .. } | Op::Atomic { .. } | Op::Write { .. } | Op::AtomicTexel { .. } | Op::Counter { .. } | Op::Barrier { .. } | Op::Discard(_))
+    !matches!(op, Op::Output { .. } | Op::Set(..) | Op::Store { .. } | Op::Atomic { .. } | Op::Write { .. } | Op::AtomicTexel { .. } | Op::Counter { .. } | Op::Barrier { .. } | Op::Discard(_) | Op::Emit(_) | Op::Cut(_))
         && !matches!(op, Op::If { .. } | Op::Loop(_) | Op::Break | Op::Continue | Op::Return)
 }
 
@@ -59,7 +59,7 @@ fn heavy(s: &Shader, op: &Op) -> bool {
         Op::Convert(_, t, a) => wide(*t) || wide(s.values[a.0 as usize]),
         Op::Binary(_, a, _) | Op::Unary(_, a) | Op::Compare(_, a, _) | Op::Ternary(_, a, ..) => wide(s.values[a.0 as usize]),
         Op::Loop(_) | Op::Barrier { .. } | Op::Store { .. } => true,
-        _ => !pure(op) && !matches!(op, Op::Set(..) | Op::Output { .. } | Op::Discard(_) | Op::If { .. } | Op::Break | Op::Continue | Op::Return) || matches!(op, Op::Load { .. } | Op::Sample { .. } | Op::Gather { .. } | Op::Fetch { .. } | Op::Size { .. } | Op::LodOf { .. }),
+        _ => !pure(op) && !matches!(op, Op::Set(..) | Op::Output { .. } | Op::Discard(_) | Op::If { .. } | Op::Break | Op::Continue | Op::Return) || matches!(op, Op::Load { .. } | Op::Sample { .. } | Op::Gather { .. } | Op::Fetch { .. } | Op::Size { .. } | Op::LodOf { .. } | Op::InputAt { .. } | Op::Samples { .. }),
     }
 }
 
@@ -202,6 +202,9 @@ fn facts(s: &Shader, i: &Inst, all: &[Facts]) -> Facts {
             let number = !if *t == Type::F64 { f64::from_bits(*v).is_nan() } else { x.is_nan() };
             Facts { uniform: true, number, clean: !x.is_subnormal(), constant: Some(*v) }
         }
+        Op::System(SysValue::LaneCount) => Facts { uniform: true, number: true, clean: true, constant: Some(run::LANES as u64) },
+        Op::Ballot(_) => Facts { uniform: true, ..Facts::default() },
+        Op::ReadLane { lane, .. } => Facts { uniform: f(lane).uniform, ..Facts::default() },
         Op::RootWord(_) => plain,
         Op::Unary(op, a) if float(of(a)) => Facts { number: *op == Un::Saturate || matches!(op, Un::Neg | Un::Abs | Un::Floor | Un::Ceil | Un::Trunc | Un::RoundEven) && f(a).number, clean: true, ..plain },
         Op::Binary(op, a, b) if float(of(a)) => Facts { number: matches!(op, Bin::Min | Bin::Max) && (f(a).number || f(b).number), clean: true, ..plain },

@@ -1,7 +1,10 @@
 //! Changing stacks at a barrier, seen by a program of Rust's own.
 
 use super::*;
+use opos_shader::run::interpret;
+use opos_shader::{AtomicOp, Builder, Cmp, Place, Stage};
 use core::arch::asm;
+use core::sync::atomic::AtomicU32;
 use std::vec;
 
 /// Alone or in parts, as the crew of a test.
@@ -128,7 +131,7 @@ fn stacks_are_kept_apart() {
     grow();
     for threads in [1, 4] {
         // SAFETY: the program reads nothing of the root.
-        unsafe { compute.dispatch([3, 2, 2], &root, &Threads(threads), &AtomicBool::new(false)).unwrap() };
+        unsafe { compute.dispatch([3, 2, 2], &root, &Threads(threads), &Watch::new()).unwrap() };
     }
     // The same stack; the system moves its low end down as it grows.
     let ([end, start], control) = (bounds(), control() & !0x3F);
@@ -147,5 +150,70 @@ fn stacks_have_a_guard() {
     for (range, mark) in all.iter().zip(&marks) {
         // SAFETY: the whole stack is ours to write.
         unsafe { core::slice::from_raw_parts_mut(range.start as *mut u8, range.len()).fill(*mark) };
+    }
+}
+
+/// Three bundles: one never ends, the others wait at a barrier, in every turn
+/// or once. Group 0 adds 1 to the word the root names when it begins.
+fn stuck(endless: i32, again: bool) -> Compute {
+    let mut b = Builder::new(Stage::Compute);
+    b.group([24, 1, 1], 16);
+    let (zero, one, never) = (b.i32(0), b.i32(1), b.i32(-1));
+    let local = b.one(Op::System(SysValue::LocalX));
+    let three = b.i32(3);
+    let bundle = b.bin(opos_shader::Bin::ShrU, local, three);
+    let mine = b.i32(endless);
+    let mine = b.cmp(Cmp::Eq, bundle, mine);
+    b.op(1, Op::Atomic { op: AtomicOp::Add, on: Place::Root(0), at: zero, value: one, compare: None });
+    let wait = Op::Barrier { group: true, memory: true };
+    let forever = |b: &mut Builder, wait: Option<&Op>| {
+        b.repeat(&mut |b| {
+            wait.iter().for_each(|&op| _ = b.op(0, op.clone()));
+            let over = b.cmp(Cmp::Eq, local, never);
+            b.when(over, &mut |b| _ = b.op(0, Op::Break), None);
+        });
+    };
+    b.when(mine, &mut |b| forever(b, None), Some(&mut |b| if again { forever(b, Some(&wait)) } else { _ = b.op(0, wait.clone()) }));
+    let shader = Arc::new(b.finish().unwrap());
+    Compute::over(&shader, interpret(&shader))
+}
+
+/// Whichever bundle never ends, and whoever waits: all threads of a crew come
+/// back, and work for others.
+#[test]
+fn groups_stop_at_their_barriers() {
+    let mut b = Builder::new(Stage::Compute);
+    b.group([24, 1, 1], 16);
+    let (zero, one) = (b.i32(0), b.i32(1));
+    b.op(0, Op::Barrier { group: true, memory: true });
+    b.op(1, Op::Atomic { op: AtomicOp::Add, on: Place::Root(0), at: zero, value: one, compare: None });
+    let shader = Arc::new(b.finish().unwrap());
+    let honest = Compute::over(&shader, interpret(&shader));
+    for threads in [1, 8] {
+        let crew = opos_crew::start(threads);
+        for (endless, again) in [(0, false), (1, false), (2, false), (0, true), (1, true), (2, true)] {
+            let compute = stuck(endless, again);
+            let (watch, word) = (Watch::new(), AtomicU32::new(0));
+            let run = |compute: &Compute, word: &AtomicU32, watch: &Watch| {
+                let mut words = [0; opos_gputypes::ROOT_WORDS];
+                let address = word.as_ptr() as u64;
+                (words[0], words[1]) = (address as u32, (address >> 32) as u32);
+                let root = Root { words, views: core::ptr::null(), samplers: core::ptr::null() };
+                // SAFETY: the shaders reach the word alone, by atomics.
+                unsafe { compute.dispatch([1000, 1, 1], &root, &*crew, watch).unwrap() };
+            };
+            std::thread::scope(|s| {
+                s.spawn(|| run(&compute, &word, &watch));
+                while word.load(Ordering::Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                watch.stop();
+            });
+            // Only the groups that were under way, one a thread.
+            assert!(word.load(Ordering::Relaxed) <= threads as u32 * 24, "{endless} {again}: groups began after the stop");
+            let sum = AtomicU32::new(0);
+            run(&honest, &sum, &Watch::new());
+            assert_eq!(sum.into_inner(), 24_000, "{endless} {again}: the crew has not come back");
+        }
     }
 }

@@ -8213,6 +8213,8 @@ pub trait Backend: Send + Sync {
     /// Called by `List::finish`, on its thread, with commands that were checked.
     fn translate(&self, queue: u32, commands: &[Command]) -> Result<Arc<dyn Ready>, Error>;
     fn queue(&self, kind: u32) -> Result<Box<dyn BackQueue>, Error>;
+    /// A loss the system does not know of: a software GPU's. None: well.
+    fn state(&self) -> Option<abi::DeviceState> { None }
 }
 /// A list as the back end runs it.
 pub trait Ready: Send + Sync { fn any(&self) -> &dyn core::any::Any; }
@@ -8453,7 +8455,7 @@ pub enum Op {
     AtomicTexel { op: AtomicOp, view: Bound, at: [Value; 4], value: Value, compare: Option<Value> },
     Counter { view: Bound, add: bool }, // one up: gives the old value; one down: gives the new
     Size { view: Bound, lod: Value }, // width, height, depth or layers, mips
-    LodOf { view: Bound, sampler: Bound, at: [Value; 4] }, // clamped, unclamped
+    LodOf { view: Bound, sampler: Bound, at: [Value; 4], slopes: Option<[[Value; 3]; 2]> }, // clamped, unclamped; slopes: by x and by y, None: a pixel shader's own
     Samples { view: Option<Bound> }, // how many a texture has; None: the pixel shader's targets
     Ballot(Value), // bit k: lane k runs this here too, and its Bool is true; helpers count
     ReadLane { value: Value, lane: Value }, // what `value` is in that lane; 0 where it does not run this
@@ -8517,6 +8519,8 @@ pub struct Call {
     pub stop: *const AtomicU32,
 }
 /// What compiled code calls. `at`, `out` and the like have four Lanes.
+/// `atomic`: `op` is AtomicOp's number, plus 256 for 64 bits; `value`,
+/// `compare` and `out` are then `[u64; LANES]`.
 #[repr(C)]
 pub struct Help {
     pub sample: unsafe extern "C" fn(call: *const Call, view: *const Lanes, sampler: *const Lanes, how: *const SampleHow, at: *const Lanes, lod: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes),
@@ -8530,7 +8534,7 @@ pub struct Help {
     pub samples: unsafe extern "C" fn(call: *const Call, view: *const Lanes, live: u32, out: *mut Lanes),
 }
 #[repr(C)] #[derive(Clone, Copy)]
-pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient)
+pub struct SampleHow { pub kind: u32, pub channel: u32, pub offset: [i32; 3], pub reserved: u32 } // kind: 0 sample, 1 gather, 2 its lod; lod: Lanes of Lod's value(s), chosen by bits 8-9 (Auto, Bias, Exact, Gradient); bit 10: the seventh of them is the least mip
 
 /// What the software GPU writes into a view heap: opos-texture fills it, the
 /// interpreter and compiled code read buffers through it.
@@ -8578,7 +8582,7 @@ pub fn pack_sampler(desc: &SamplerDesc, border: u32) -> [u8; SAMPLER_BYTES]; // 
 pub fn borders() -> &'static Borders;
 pub struct Borders { list: () }
 impl Borders { pub fn add(&self, color: [f32; 4]) -> u32; pub fn get(&self, index: u32) -> [f32; 4]; }
-pub static HELP: Help; // every function of Help but the barrier, which stops the program
+pub static HELP: Help; // every function of Help about textures; barrier, emit and at stop the program
 
 // gpu/raster, opos-raster
 /// A target's memory: one mip of `layers` layers.
@@ -8602,6 +8606,7 @@ pub struct Drawing<'a> {
     pub root: &'a [u32; ROOT_WORDS],
     pub views: *const u8, pub samplers: *const u8,
     pub help: &'a Help,
+    pub stop: &'a AtomicU32, // `Call::stop` of all shaders; not 0: nothing new begins
 }
 #[derive(Clone, Copy, Default)]
 pub struct Counts { pub samples: u64, pub statistics: [u64; 11] }
@@ -9011,11 +9016,13 @@ as the picture: games try things and read what comes back.
 * **The form's new words.** Geometry, hull (once a point, once a patch) and
   domain shaders; attributes at another place in the pixel; which lanes run
   (`Ballot`, `ReadLane`), from which every wave operation is built; 64-bit
-  atomics; the stencil reference; the least mip. A back end that cannot run
-  one says so by name (`opos_shader::plain`); none computes wrongly.
+  atomics; the stencil reference; the least mip. The interpreter, `opos-jit`
+  and the software GPU run them all; Xe-LP's compiler refuses them by name
+  (`opos_shader::plain`); none computes wrongly.
 * **What may not move.** Ballot and ReadLane depend on which lanes run: no
-  pass takes them, or what is made of them, across an If or a Loop. Emit
-  reads every output: no store to an output passes it.
+  pass takes them across an If or a Loop, and none joins two on different
+  sides of one. Arithmetic on what they gave may move: it is each lane's own.
+  Emit reads every output: no store to an output passes it.
 * **Slots.** Direct3D's registers are slots 0 to 31; what the rasterizer reads
   (position, clip distances, layer) has slots of its own behind them. `link`
   joins two stages: it drops what nobody reads, gives 0 for what is missing
@@ -9048,9 +9055,11 @@ as the picture: games try things and read what comes back.
   more than five seconds, the *optimized form* is what gets stored, checked
   again when it is read. Direct3D 12's pipeline libraries and cached blobs work and hold
   digests.
-* **An endless shader** ends: a loop looks at `Call::stop`, which the queue sets
-  two seconds after the job began, as the kernel does with a real GPU. The
-  device is then removed with DXGI_ERROR_DEVICE_HUNG.
+* **An endless shader** ends: a loop looks at `Call::stop`. The software GPU sets
+  it when a shader runs and none has ended for two seconds, not two seconds
+  after the job began, as the kernel does with a real GPU: a slow processor's
+  honest work may take longer. The device is lost, in its own process alone
+  (`Backend::state`), and removed with DXGI_ERROR_DEVICE_HUNG.
 
 ### DXGI
 

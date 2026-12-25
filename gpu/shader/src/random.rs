@@ -11,14 +11,17 @@
 //! What such a shader does is defined to the bit when its plan is exact: it
 //! never looks at a NaN's bits, two lanes never write to one place (but by
 //! atomics that may come in any order, whose results it drops), slopes are
-//! taken only where all lanes run, and every loop ends.
+//! taken only where all lanes run, a geometry shader writes every output anew
+//! before it emits them, and every loop ends.
 
 use crate::build::Builder;
 use crate::run::{Call, Help, LANES, Lanes, Program, SampleHow, SoftView};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::array::from_fn;
-use opos_gputypes::ROOT_WORDS;
+use core::ffi::c_void;
+use opos_gputypes::{ROOT_WORDS, Topology};
+use opos_gputypes::front::slot::STREAM;
 use opos_gputypes::shader::*;
 
 /// Numbers from a seed (splitmix64).
@@ -79,22 +82,42 @@ pub struct Plan {
     pub longs: bool,   // I64
     pub doubles: bool, // F64
     pub inexact: bool, // the operations that may differ
+    pub later: bool,   // waves, inputs elsewhere, 64-bit atomics and the like, which Xe-LP's compiler refuses
 }
 
 impl Plan {
     /// Everything that gives the same bits everywhere.
     pub fn exact(stage: Stage) -> Plan {
-        Plan { stage, steps: 40, flow: true, memory: true, textures: true, longs: true, doubles: true, inexact: false }
+        Plan { stage, steps: 40, flow: true, memory: true, textures: true, longs: true, doubles: true, inexact: false, later: true }
     }
 
     /// Any plan at all.
     pub fn any(seed: u64) -> Plan {
+        let mut r = Random(mix(seed));
+        let stage = r.pick(&[Stage::Vertex, Stage::Pixel, Stage::Compute, Stage::Pixel, Stage::Compute, Stage::Geometry, Stage::Hull, Stage::Domain]);
+        Plan { stage, later: true, ..Plan::early(seed) }
+    }
+
+    /// Any without what came later.
+    pub fn early(seed: u64) -> Plan {
         let mut r = Random(!seed);
         let bits = r.next();
         let on = |k: u32| bits >> k & 3 != 0;
-        Plan { stage: r.pick(&[Stage::Vertex, Stage::Pixel, Stage::Compute]), steps: 1 + r.below(80) as u32, flow: on(0), memory: on(2), textures: on(4), longs: on(6), doubles: on(8), inexact: on(10) }
+        let stage = r.pick(&[Stage::Vertex, Stage::Pixel, Stage::Compute]);
+        Plan { stage, steps: 1 + r.below(80) as u32, flow: on(0), memory: on(2), textures: on(4), longs: on(6), doubles: on(8), inexact: on(10), later: false }
     }
 }
+
+/// Four of its lanes leave the loop; the others never do. Each turn counts in
+/// output 0 y; who gets behind the loop writes output 0 x.
+pub const ENDLESS: &str = "shader vertex out 0 xy flat var i32 0 {
+  v0 i32 = system vertex_id v1 i32 = const 1 v2 i32 = const 4 v3 bool = lt v0 v2
+  loop 1 {
+    v4 i32 = get x0 v5 i32 = add v4 v1 set x0 v5 output 0 y v5
+    if v3 2 { break }
+  }
+  output 0 x v1
+}";
 
 // What `World` holds, and the shaders know.
 const TABLE: u32 = 2; // the root word of the views' table
@@ -110,10 +133,12 @@ const MEMORY: usize = 2048; // bytes behind the address
 const RESULTS: u32 = 1024; // where in them a compute shader leaves its results
 const SHARED: u32 = 512;
 const SCRATCH: u32 = 64;
+const SLOTS: u32 = 2; // of inputs, and of control points
 
 struct Writer {
     r: Random,
     plan: Plan,
+    shape: Shape,
     pool: Vec<(Value, Type)>, // what is seen from here
     vars: Vec<(Var, Type)>,
     lane: Value, // the lane's number
@@ -334,9 +359,10 @@ impl Writer {
             }
             6 if place != Place::Scratch => {
                 let op = self.r.pick(ATOMIC);
-                let (at, value) = (self.own(b, 1), self.any(b, Type::I32));
-                let compare = (op == AtomicOp::CompareSwap).then(|| self.any(b, Type::I32));
-                self.keep(b, Type::I32, Op::Atomic { op, on: place, at, value, compare });
+                let t = self.whole();
+                let (at, value) = (self.own(b, 1), self.any(b, t));
+                let compare = (op == AtomicOp::CompareSwap).then(|| self.any(b, t));
+                self.keep(b, t, Op::Atomic { op, on: place, at, value, compare });
             }
             _ => {
                 // All lanes at one word: the order may be any, so nobody looks.
@@ -363,7 +389,8 @@ impl Writer {
                     _ => Lod::Auto,
                 };
                 let compare = self.r.chance(30).then(|| self.any(b, Type::F32));
-                (4, Type::F32, Op::Sample { view, sampler, at, lod, least: None, offset, compare })
+                let least = (self.plan.later && self.r.chance(30)).then(|| self.any(b, Type::F32));
+                (4, Type::F32, Op::Sample { view, sampler, at, lod, least, offset, compare })
             }
             4 => {
                 let (sampler, at, channel) = (self.some_view(b, SAMPLERS), self.any4(b, Type::F32), self.r.below(4) as u8);
@@ -371,19 +398,106 @@ impl Writer {
             }
             5 => (4, self.r.pick(&[Type::I32, Type::F32]), Op::Fetch { view, at: self.any4(b, Type::I32), lod: self.any(b, Type::I32), sample: self.any(b, Type::I32) }),
             6 => (4, Type::I32, Op::Size { view, lod: self.any(b, Type::I32) }),
-            7 if pixel => (2, Type::F32, Op::LodOf { view, sampler: self.some_view(b, SAMPLERS), at: self.any4(b, Type::F32) }),
+            7 if pixel || self.plan.later => {
+                let (sampler, at) = (self.some_view(b, SAMPLERS), self.any4(b, Type::F32));
+                let slopes = (!pixel || self.plan.later && self.r.chance(50)).then(|| from_fn(|_| from_fn(|_| self.any(b, Type::F32))));
+                (2, Type::F32, Op::LodOf { view, sampler, at, slopes })
+            }
             8 => {
                 let (at, values) = (self.any4(b, Type::I32), self.any4(b, Type::I32));
                 (0, Type::I32, Op::Write { view, at, values })
             }
             _ => {
                 let op = self.r.pick(ATOMIC);
-                let (at, value) = (self.any4(b, Type::I32), self.any(b, Type::I32));
-                (1, Type::I32, Op::AtomicTexel { op, view, at, value, compare: (op == AtomicOp::CompareSwap).then(|| self.any(b, Type::I32)) })
+                let t = self.whole();
+                let (at, value) = (self.any4(b, Type::I32), self.any(b, t));
+                (1, t, Op::AtomicTexel { op, view, at, value, compare: (op == AtomicOp::CompareSwap).then(|| self.any(b, t)) })
             }
         };
         let v = if count == 0 { b.op(0, op) } else { b.op_as(t, count, op) };
         self.pool.extend(v[..usize::from(count)].iter().map(|&v| (v, t)));
+    }
+
+    /// What an atomic operation takes.
+    fn whole(&mut self) -> Type {
+        if self.plan.later && self.plan.longs && self.r.chance(30) { Type::I64 } else { Type::I32 }
+    }
+
+    /// A vertex or a control point: mostly one there is.
+    fn corner(&mut self, b: &mut Builder) -> Value {
+        match self.r.below(4) {
+            0 => self.any(b, Type::I32),
+            1 => self.masked(b, 7),
+            _ => {
+                let n = self.r.below(3) as i32;
+                b.i32(n)
+            }
+        }
+    }
+
+    /// What came with Direct3D: lanes that look at each other, and what only
+    /// one kind of shader has.
+    fn later(&mut self, b: &mut Builder) {
+        let (slot, component) = (self.r.below(SLOTS.into()) as u32, self.r.below(4) as u32);
+        let word = self.r.pick(&[Type::I32, Type::F32]);
+        match self.r.below(12) {
+            0..3 => {
+                let on = self.any(b, Type::Bool);
+                self.keep(b, Type::I32, Op::Ballot(on));
+            }
+            3..6 => {
+                let t = self.kind();
+                let value = self.any(b, t);
+                let lane = if self.r.chance(80) { self.masked(b, 7) } else { self.any(b, Type::I32) };
+                self.keep(b, t, Op::ReadLane { value, lane });
+            }
+            6 => {
+                let v = self.r.pick(&[SysValue::LaneIndex, SysValue::LaneCount]);
+                self.keep(b, Type::I32, Op::System(v));
+            }
+            7 => {
+                let some = self.plan.stage != Stage::Pixel || self.r.chance(50);
+                let view = some.then(|| self.some_view(b, TABLE));
+                self.keep(b, Type::I32, Op::Samples { view });
+            }
+            _ => match (self.plan.stage, self.shape.clone()) {
+                (Stage::Pixel, _) => {
+                    let at = match self.r.below(4) {
+                        0 => At::Centroid,
+                        1 => At::Sample(self.any(b, Type::I32)),
+                        2 => At::Offset(self.any(b, Type::I32), self.any(b, Type::I32)),
+                        _ => At::Vertex(self.r.below(3) as u8),
+                    };
+                    self.keep(b, word, Op::InputAt { slot, component, at });
+                }
+                (_, Shape::Geometry { output, .. }) if self.r.chance(40) => {
+                    let stream = if output == Topology::Points { self.r.below(2) as u8 } else { 0 };
+                    if self.r.chance(20) {
+                        b.op(0, Op::Cut(stream));
+                        return;
+                    }
+                    for component in 0..4 {
+                        let t = self.r.pick(&[Type::I32, Type::F32]);
+                        let value = self.any(b, t);
+                        b.output(u32::from(stream) * STREAM, component, None, value);
+                    }
+                    b.op(0, Op::Emit(stream));
+                }
+                (_, Shape::Patch { .. }) if self.r.chance(50) => {
+                    let point = self.corner(b);
+                    self.keep(b, word, Op::PointOf { point, slot, component });
+                }
+                (Stage::Geometry | Stage::Hull, _) => {
+                    let vertex = self.corner(b);
+                    self.keep(b, word, Op::InputOf { vertex, slot, component });
+                }
+                (Stage::Domain, _) => {
+                    let point = self.corner(b);
+                    self.keep(b, word, Op::PointOf { point, slot, component });
+                }
+                _ => {}
+            },
+        }
     }
 
     fn pixel(&mut self, b: &mut Builder, depth: u32) {
@@ -462,7 +576,8 @@ impl Writer {
     fn output(&mut self, b: &mut Builder) {
         let t = self.r.pick(&[Type::I32, Type::F32]);
         let v = self.any(b, t);
-        let (slot, component) = (self.r.below(3) as u32, self.r.below(4) as u32);
+        let slots = if self.plan.stage == Stage::Geometry { 1 } else { 3 };
+        let (slot, component) = (self.r.below(slots) as u32, self.r.below(4) as u32);
         let system = (self.plan.stage == Stage::Vertex && slot == 0).then_some(Sys::Position);
         b.output(slot, component, system, v);
     }
@@ -484,6 +599,7 @@ impl Writer {
             }
             42..47 if self.plan.stage == Stage::Pixel => self.pixel(b, depth),
             47..50 if self.plan.stage != Stage::Compute => self.output(b),
+            50..60 if self.plan.later => self.later(b),
             _ => self.arithmetic(b),
         }
     }
@@ -510,26 +626,55 @@ fn lane(b: &mut Builder, stage: Stage) -> Value {
             let four = b.i32(4);
             b.tri(Tri::Mad, y, four, x)
         }
-        _ => b.one(Op::System(SysValue::LocalX)),
+        Stage::Compute => b.one(Op::System(SysValue::LocalX)),
+        Stage::Geometry | Stage::Hull | Stage::Domain => b.one(Op::System(SysValue::LaneIndex)),
+    }
+}
+
+/// A shape for a kind of shader that has one.
+fn shape(r: &mut Random, stage: Stage) -> Shape {
+    let points = || (0..SLOTS).map(|_| Io { mask: 15, kind: Interpolate::Flat, system: None }).collect();
+    match stage {
+        Stage::Geometry => {
+            let input = r.pick(&[Primitive::Point, Primitive::Line, Primitive::Triangle, Primitive::LineAdjacent, Primitive::TriangleAdjacent, Primitive::Patch(5)]);
+            Shape::Geometry { input, output: r.pick(&[Topology::Points, Topology::TriangleStrip]), most: 64, instances: 2 }
+        }
+        Stage::Hull if r.chance(50) => Shape::Hull { input: 3, output: 4, tess: Tess { domain: Domain::Quad, partition: Partition::Odd, output: TessOutput::Clockwise, most: 64.0 } },
+        Stage::Hull => Shape::Patch { input: 3, output: 4, points: points() },
+        Stage::Domain => Shape::Domain { domain: Domain::Quad, count: 4, points: points() },
+        _ => Shape::None,
     }
 }
 
 pub fn shader(seed: u64, plan: &Plan) -> Shader {
     let mut b = Builder::new(plan.stage);
     b.scratch(SCRATCH);
-    let mut w = Writer { r: Random(seed), plan: *plan, pool: Vec::new(), vars: Vec::new(), lane: lane(&mut b, plan.stage), loops: 0, returned: false, left: plan.steps as i32 };
+    let mut r = Random(seed);
+    let shape = shape(&mut r, plan.stage);
+    b.shape(shape.clone());
+    let mut w = Writer { r, plan: *plan, shape, pool: Vec::new(), vars: Vec::new(), lane: lane(&mut b, plan.stage), loops: 0, returned: false, left: plan.steps as i32 };
     w.pool.push((w.lane, Type::I32));
     if plan.stage == Stage::Compute {
         b.group([8, 1 + w.r.below(4) as u32, 1], SHARED);
         for v in [SysValue::LocalY, SysValue::GroupX] {
             w.keep(&mut b, Type::I32, Op::System(v));
         }
+    } else if matches!(plan.stage, Stage::Geometry | Stage::Hull) {
+        (0..SLOTS).for_each(|slot| b.declare(slot, 15, Interpolate::Flat, None));
+        w.keep(&mut b, Type::I32, Op::System(SysValue::InvocationId));
+        let vertex = b.i32(0);
+        (0..4).for_each(|component| _ = w.keep(&mut b, Type::F32, Op::InputOf { vertex, slot: 0, component }));
     } else {
-        for slot in 0..2 {
+        for slot in 0..SLOTS {
             for component in 0..4 {
                 let v = b.input(slot, component, if slot == 0 { Interpolate::Smooth } else { Interpolate::Flat });
                 w.pool.push((v, Type::F32));
             }
+        }
+    }
+    if plan.stage == Stage::Domain {
+        for v in [SysValue::DomainX, SysValue::DomainY, SysValue::DomainZ] {
+            w.keep(&mut b, Type::F32, Op::System(v));
         }
     }
     if plan.stage == Stage::Pixel {
@@ -552,7 +697,7 @@ pub fn shader(seed: u64, plan: &Plan) -> Shader {
     let own = b.tri(Tri::Mad, w.lane, by, base);
     for (k, v) in last.into_iter().enumerate() {
         let v = w.word(&mut b, v);
-        if plan.stage == Stage::Compute {
+        if matches!(plan.stage, Stage::Compute | Stage::Geometry) {
             let k = b.i32(4 * k as i32);
             let at = b.bin(Bin::Add, own, k);
             b.op(0, Op::Store { to: Place::Root(ADDRESS), at, values: [v; 4], count: 1 });
@@ -575,7 +720,10 @@ pub struct World {
     pub system: Vec<Lanes>,
     pub root: [u32; ROOT_WORDS],
     pub first: Vec<u32>, // what `memory` holds before a run
+    vertices: Vec<Lanes>,
+    points: Vec<Lanes>,
     outputs: usize,
+    emits: bool,
 }
 
 /// What came out, as far as it is defined: NaNs are one, and what lanes leave
@@ -585,6 +733,13 @@ pub struct Outcome {
     pub killed: u32,
     pub outputs: Vec<Lanes>,
     pub memory: Vec<u32>, // the views' buffers, the address's, the group's
+    pub emitted: Lanes, // made from each lane's vertices and cuts, in their order
+}
+
+/// What `Call::primitive` points to.
+struct Emitted {
+    outputs: *const Lanes,
+    lanes: Lanes,
 }
 
 const WORDS: usize = (4 * BUFFER + MEMORY + SHARED as usize) / 4;
@@ -593,7 +748,7 @@ impl World {
     pub fn new(seed: u64, shader: &Shader) -> World {
         let mut r = Random(seed ^ 0x5eed);
         let (live, helpers) = if shader.stage == Stage::Pixel { (r.pick(&[0xff, 0xff, 0x0f, 0xf0]), r.next() as u32 & r.next() as u32 & 0xff) } else { (r.pick(&[0xff, 0xff, r.0 as u32 & 0xff | 1]), 0) };
-        let mut system = vec![[0; LANES]; SysValue::LaneAlive as usize + 1];
+        let mut system = vec![[0; LANES]; crate::SYSTEM_VALUES];
         for (i, v) in system.iter_mut().enumerate() {
             *v = from_fn(|_| r.int());
             if i == SysValue::VertexId as usize || i == SysValue::LocalX as usize {
@@ -610,7 +765,11 @@ impl World {
         (root[1], root[TABLE as usize], root[SAMPLERS as usize]) = (r.float().to_bits(), TABLE_AT, 0);
         let inputs = shader.inputs.iter().flat_map(|_| 0..4).map(|_| from_fn(|_| r.float().to_bits())).collect();
         let first = (0..WORDS).map(|_| if r.chance(50) { r.float().to_bits() } else { r.int() }).collect();
-        World { live, helpers, inputs, system, root, first, outputs: shader.outputs.len() * 4 }
+        let mut corners = |count: u32, slots: usize| (0..count as usize * slots * 4).map(|_| from_fn(|_| r.float().to_bits())).collect();
+        let [vertices, points] = crate::reach(&shader.shape);
+        let slots = if let Shape::Patch { points, .. } | Shape::Domain { points, .. } = &shader.shape { points.len() } else { 0 };
+        let (vertices, points) = (corners(vertices, shader.inputs.len()), corners(points, slots));
+        World { live, helpers, inputs, system, root, first, vertices, points, outputs: shader.outputs.len() * 4, emits: shader.stage == Stage::Geometry }
     }
 
     pub fn run(&mut self, program: &dyn Program) -> Outcome {
@@ -626,6 +785,7 @@ impl World {
         views[TABLE_AT as usize..].copy_from_slice(&list);
         let address = at(4 * BUFFER);
         self.root[ADDRESS as usize..][..2].copy_from_slice(&[address as u32, (address >> 32) as u32]);
+        let mut emitted = Emitted { outputs: outputs.as_ptr(), lanes: [0; LANES] };
         let mut call = Call {
             live: self.live,
             helpers: self.helpers & self.live,
@@ -639,6 +799,9 @@ impl World {
             samplers: core::ptr::null(),
             shared: start.wrapping_add(4 * BUFFER + MEMORY),
             scratch: scratch.as_mut_ptr().cast(),
+            vertices: self.vertices.as_ptr(),
+            points: self.points.as_ptr(),
+            primitive: (&raw mut emitted).cast::<c_void>(),
             ..Call::new(&HELP)
         };
         // SAFETY: everything the shader declares is there.
@@ -647,9 +810,10 @@ impl World {
         let counts = self.live & !self.helpers & !killed;
         let one = |x: u32| if f32::from_bits(x).is_nan() { 0x7fc0_0000 } else { x };
         for o in &mut outputs {
-            *o = from_fn(|i| if counts >> i & 1 == 1 { one(o[i]) } else { 0 });
+            // After the last Emit they are anything.
+            *o = from_fn(|i| if counts >> i & 1 == 1 && !self.emits { one(o[i]) } else { 0 });
         }
-        Outcome { killed, outputs, memory }
+        Outcome { killed, outputs, memory, emitted: emitted.lanes }
     }
 }
 
@@ -685,6 +849,7 @@ unsafe extern "C" fn sample(_: *const Call, view: *const Lanes, sampler: *const 
             let [x, y, z, w] = lane4(at, i);
             let h = answer(&[(*view)[i], (*sampler)[i], how.kind, how.channel, how.offset[0] as u32, how.offset[1] as u32, how.offset[2] as u32, x, y, z, w]);
             let h = (0..lods).fold(h, |h, k| answer(&[h, (*lod.add(k))[i]]));
+            let h = if how.kind >> 10 & 1 == 1 { answer(&[h, (*lod.add(6))[i]]) } else { h };
             if compare.is_null() { h } else { answer(&[h, (*compare)[i]]) }
         });
     }
@@ -713,7 +878,20 @@ unsafe extern "C" fn write(call: *const Call, view: *const Lanes, at: *const Lan
 
 unsafe extern "C" fn atomic(_: *const Call, view: *const Lanes, op: u32, at: *const Lanes, value: *const Lanes, compare: *const Lanes, live: u32, out: *mut Lanes) {
     unsafe {
-        let compares = op == AtomicOp::CompareSwap as u32;
+        let compares = op & 255 == AtomicOp::CompareSwap as u32;
+        if op & 256 != 0 {
+            let two = |v: *const Lanes, i: usize| {
+                let v = (*v.cast::<[u64; LANES]>())[i];
+                [v as u32, (v >> 32) as u32]
+            };
+            for i in (0..LANES).filter(|i| live >> i & 1 == 1) {
+                let ([x, y, z, w], [a, b]) = (lane4(at, i), two(value, i));
+                let [c, d] = if compares { two(compare, i) } else { [0; 2] };
+                let ask = [(*view)[i], op, x, y, z, w, a, b, c, d];
+                (*out.cast::<[u64; LANES]>())[i] = u64::from(answer(&ask)) << 32 | u64::from(!answer(&ask[1..]));
+            }
+            return;
+        }
         fill(live, out, 1, false, |i| {
             let [x, y, z, w] = lane4(at, i);
             answer(&[(*view)[i], op, x, y, z, w, (*value)[i], if compares { (*compare)[i] } else { 0 }])
@@ -727,5 +905,29 @@ unsafe extern "C" fn size(_: *const Call, view: *const Lanes, lod: *const Lanes,
 
 unsafe extern "C" fn barrier(_: *const Call) {}
 
+unsafe extern "C" fn emit(call: *const Call, stream: u32, cut: u32, live: u32) {
+    unsafe {
+        let to = &mut *(*call).primitive.cast::<Emitted>().cast_mut();
+        for i in (0..LANES).filter(|i| live >> i & 1 == 1) {
+            let [x, y, z, w] = if cut != 0 { [0; 4] } else { lane4(to.outputs.add((stream * STREAM * 4) as usize), i) };
+            to.lanes[i] = answer(&[to.lanes[i], stream, cut, x, y, z, w]);
+        }
+    }
+}
+
+unsafe extern "C" fn at(_: *const Call, slot: u32, component: u32, how: u32, x: *const Lanes, y: *const Lanes, live: u32, out: *mut Lanes) {
+    unsafe {
+        fill(live, out, 1, true, |i| {
+            let x = if how == 0 { 0 } else { (*x)[i] };
+            let y = if how == 2 { (*y)[i] } else { 0 };
+            answer(&[slot, component, how, x, y])
+        });
+    }
+}
+
+unsafe extern "C" fn samples(_: *const Call, view: *const Lanes, live: u32, out: *mut Lanes) {
+    unsafe { fill(live, out, 1, false, |i| if view.is_null() { 0 } else { answer(&[(*view)[i]]) }) };
+}
+
 /// The textures of a [`World`].
-pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, ..crate::run::REFUSED };
+pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, emit, at, samples };

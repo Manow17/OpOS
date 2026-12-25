@@ -13,6 +13,13 @@
 //!   for helpers and lanes that do not run is nobody's promise.
 //! * Coarse slopes are those of a quad's first lane (right minus left, below
 //!   minus above), as on WARP; fine ones those of the lane's own row or column.
+//! * Ballot and ReadLane see the lanes that run them, helpers and discarded ones
+//!   too. A lane that is none, or is elsewhere, reads as 0.
+//! * A vertex or control point the primitive does not have reads as 0.
+//! * 64 bits change at once at offsets whose three low bits count as 0, where the
+//!   address is a multiple of 8; elsewhere nothing changes, and 0 comes back.
+//! * Before each new turn of a loop `Call::stop` is read. Once it is not 0, the
+//!   shader ends there for all lanes.
 
 use crate::arith;
 use crate::run::{Call, LANES, Lanes, Program, SampleHow, SoftView};
@@ -21,7 +28,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::array::from_fn;
 use core::ptr;
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use opos_gputypes::VIEW_BYTES;
 use opos_gputypes::shader::*;
 
@@ -37,7 +44,7 @@ impl Program for Interpreter {
         let s = &*self.shader;
         call.killed = 0;
         let live = call.live & ((1 << LANES) - 1);
-        let mut m = Machine { s, call, values: vec![[0; LANES]; s.values.len()], vars: vec![[0; LANES]; s.vars.len()], broke: 0, again: 0 };
+        let mut m = Machine { s, call, values: vec![[0; LANES]; s.values.len()], vars: vec![[0; LANES]; s.vars.len()], broke: 0, again: 0, stopped: false };
         // SAFETY: the caller's promise about the pointers of `call`.
         unsafe { m.block(Block(0), live) };
     }
@@ -50,6 +57,7 @@ struct Machine<'a> {
     vars: Vec<Wide>,
     broke: u32, // lanes that left the loop
     again: u32, // lanes that wait for its next turn
+    stopped: bool,
 }
 
 fn lanes(mask: u32) -> impl Iterator<Item = usize> {
@@ -72,6 +80,60 @@ impl Area {
         // SAFETY: inside the area, which the caller of `run` vouches for; other
         // threads may use the same words, therefore atomics.
         (at + 4 <= self.size).then(|| unsafe { AtomicU32::from_ptr(self.base.add(at as usize).cast()) })
+    }
+
+    /// The 64 bits at byte `at`, where they lie as an atomic operation needs them.
+    fn long(&self, at: u64) -> Option<&AtomicU64> {
+        let at = at & 0xffff_fff8;
+        let place = self.base.wrapping_add(at as usize).cast::<u64>();
+        // SAFETY: as for a word.
+        (at + 8 <= self.size && place.is_aligned()).then(|| unsafe { AtomicU64::from_ptr(place) })
+    }
+}
+
+/// An atomic operation; gives the old value.
+macro_rules! change {
+    ($name:ident, $word:ty, $u:ty, $i:ty) => {
+        fn $name(op: AtomicOp, word: &$word, v: $u, compare: $u) -> $u {
+            const O: Ordering = Ordering::Relaxed;
+            let signed = |f: fn($i, $i) -> $i| word.try_update(O, O, |old| Some(f(old as $i, v as $i) as $u)).unwrap_or_else(|old| old);
+            match op {
+                AtomicOp::Add => word.fetch_add(v, O),
+                AtomicOp::And => word.fetch_and(v, O),
+                AtomicOp::Or => word.fetch_or(v, O),
+                AtomicOp::Xor => word.fetch_xor(v, O),
+                AtomicOp::Min => signed(<$i>::min),
+                AtomicOp::Max => signed(<$i>::max),
+                AtomicOp::MinU => word.fetch_min(v, O),
+                AtomicOp::MaxU => word.fetch_max(v, O),
+                AtomicOp::Swap => word.swap(v, O),
+                AtomicOp::CompareSwap => word.compare_exchange(compare, v, O, O).unwrap_or_else(|old| old),
+            }
+        }
+    };
+}
+change!(change, AtomicU32, u32, i32);
+change!(change_long, AtomicU64, u64, i64);
+
+/// How many vertices or control points a shader of this shape gets for
+/// InputOf, and how many for PointOf.
+pub fn reach(shape: &Shape) -> [u32; 2] {
+    match *shape {
+        Shape::None => [0, 0],
+        Shape::Geometry { input, .. } => {
+            let n = match input {
+                Primitive::Point => 1,
+                Primitive::Line => 2,
+                Primitive::Triangle => 3,
+                Primitive::LineAdjacent => 4,
+                Primitive::TriangleAdjacent => 6,
+                Primitive::Patch(n) => n.into(),
+            };
+            [n, 0]
+        }
+        Shape::Hull { input, .. } => [input.into(), 0],
+        Shape::Patch { input, output, .. } => [input.into(), output.into()],
+        Shape::Domain { count, .. } => [0, count.into()],
     }
 }
 
@@ -115,7 +177,7 @@ impl Machine<'_> {
                     let (a, b) = (live & on, live & !on);
                     let a = if a != 0 { unsafe { self.block(then, a) } } else { 0 };
                     let b = match other {
-                        Some(other) if b != 0 => unsafe { self.block(other, b) },
+                        Some(other) if b != 0 && !self.stopped => unsafe { self.block(other, b) },
                         _ => b,
                     };
                     live = a | b;
@@ -126,6 +188,11 @@ impl Machine<'_> {
                     while live != 0 {
                         self.again = 0;
                         live = unsafe { self.block(body, live) } | self.again;
+                        // SAFETY: `stop` is never null.
+                        self.stopped |= live != 0 && unsafe { (*self.call.stop).load(Ordering::Relaxed) } != 0;
+                        if self.stopped {
+                            return 0;
+                        }
                     }
                     live = self.broke;
                     (self.broke, self.again) = outer;
@@ -141,7 +208,7 @@ impl Machine<'_> {
                 Op::Return => return 0,
                 _ => unsafe { self.step(inst, live) },
             }
-            if live == 0 {
+            if live == 0 || self.stopped {
                 return 0;
             }
         }
@@ -190,27 +257,10 @@ impl Machine<'_> {
         }
     }
 
-    fn atomic(op: AtomicOp, word: &AtomicU32, v: u32, compare: u32) -> u32 {
-        const O: Ordering = Ordering::Relaxed;
-        let signed = |f: fn(i32, i32) -> i32| word.try_update(O, O, |old| Some(f(old as i32, v as i32) as u32)).unwrap_or_else(|old| old);
-        match op {
-            AtomicOp::Add => word.fetch_add(v, O),
-            AtomicOp::And => word.fetch_and(v, O),
-            AtomicOp::Or => word.fetch_or(v, O),
-            AtomicOp::Xor => word.fetch_xor(v, O),
-            AtomicOp::Min => signed(i32::min),
-            AtomicOp::Max => signed(i32::max),
-            AtomicOp::MinU => word.fetch_min(v, O),
-            AtomicOp::MaxU => word.fetch_max(v, O),
-            AtomicOp::Swap => word.swap(v, O),
-            AtomicOp::CompareSwap => word.compare_exchange(compare, v, O, O).unwrap_or_else(|old| old),
-        }
-    }
-
     /// Calls `Help::sample`: 0 a sample, 1 a gather, 2 its mips.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn sample(&mut self, inst: &Inst, live: u32, kind: u32, b: (&Bound, &Bound), at: &[Value; 4], lod: &Lod, channel: u8, offset: [i8; 3], compare: Option<Value>) {
-        let mut mips = [[0; LANES]; 6];
+    unsafe fn sample(&mut self, inst: &Inst, live: u32, kind: u32, b: (&Bound, &Bound), at: &[Value; 4], lod: &Lod, least: Option<Value>, channel: u8, offset: [i8; 3], compare: Option<Value>) {
+        let mut mips = [[0; LANES]; 7];
         let how = match lod {
             Lod::Auto => 0,
             Lod::Bias(v) => {
@@ -226,7 +276,10 @@ impl Machine<'_> {
                 3
             }
         };
-        let how = SampleHow { kind: kind | how << 8, channel: channel.into(), offset: offset.map(i32::from), reserved: 0 };
+        if let Some(v) = least {
+            mips[6] = self.thin(v);
+        }
+        let how = SampleHow { kind: kind | how << 8 | u32::from(least.is_some()) << 10, channel: channel.into(), offset: offset.map(i32::from), reserved: 0 };
         let (view, sampler) = unsafe { (self.slots(b.0), self.slots(b.1)) };
         let (at, compare) = (self.thin4(at), compare.map(|c| self.thin(c)));
         let mut out = [[0; LANES]; 4];
@@ -234,6 +287,12 @@ impl Machine<'_> {
         // SAFETY: `help` is there, by `run`'s promise; the rest is ours.
         unsafe { ((*self.call.help).sample)(self.call, &view, &sampler, &how, at.as_ptr(), mips.as_ptr(), compare, live, out.as_mut_ptr()) };
         self.four(inst, live, &out);
+    }
+
+    /// A component of the vertex or point each lane names, of `count` there are.
+    unsafe fn corner(from: *const Lanes, which: Lanes, live: u32, count: u32, slots: usize, slot: u32, component: u32) -> Lanes {
+        // SAFETY: `from` has `count` times `slots` slots, by `run`'s promise.
+        from_fn(|i| if live >> i & 1 == 1 && which[i] < count { unsafe { (*from.add((which[i] as usize * slots + slot as usize) * 4 + component as usize))[i] } } else { 0 })
     }
 
     fn four(&mut self, inst: &Inst, live: u32, out: &[Lanes; 4]) {
@@ -282,17 +341,54 @@ impl Machine<'_> {
                 let out = unsafe { &mut *self.call.outputs.add((slot * 4 + component) as usize) };
                 lanes(writes).for_each(|i| out[i] = v[i]);
             }
+            Op::System(SysValue::LaneIndex) => self.put(to, live, |i| i as u64),
+            Op::System(SysValue::LaneCount) => self.put(to, live, |_| LANES as u64),
             Op::System(SysValue::LaneAlive) => self.put(to, live, |i| (writes >> i & 1).into()),
             Op::System(v) => {
                 let x = unsafe { self.call.system.add(*v as usize).read() };
                 let bool = of(to) == Type::Bool;
                 self.put(to, live, |i| if bool { (x[i] != 0).into() } else { x[i].into() });
             }
-            // Refused by `plain` until they are written here.
-            Op::InputOf { .. } | Op::PointOf { .. } | Op::InputAt { .. } | Op::Samples { .. } | Op::Ballot(_) | Op::ReadLane { .. } => {
-                (0..inst.count).for_each(|k| self.put(Value(to.0 + u32::from(k)), live, |_| 0));
+            Op::InputOf { vertex, slot, component } => {
+                let v = unsafe { Self::corner(self.call.vertices, self.thin(*vertex), live, reach(&s.shape)[0], s.inputs.len(), *slot, *component) };
+                self.put(to, live, |i| v[i].into());
             }
-            Op::Emit(_) | Op::Cut(_) => {}
+            Op::PointOf { point, slot, component } => {
+                let (Shape::Patch { points, .. } | Shape::Domain { points, .. }) = &s.shape else { unreachable!("check() refuses it") };
+                let v = unsafe { Self::corner(self.call.points, self.thin(*point), live, reach(&s.shape)[1], points.len(), *slot, *component) };
+                self.put(to, live, |i| v[i].into());
+            }
+            Op::InputAt { slot, component, at } => {
+                let (how, x, y) = match *at {
+                    At::Centroid => (0, [0; LANES], [0; LANES]),
+                    At::Sample(n) => (1, self.thin(n), [0; LANES]),
+                    At::Offset(x, y) => (2, self.thin(x), self.thin(y)),
+                    At::Vertex(n) => (3, [n.into(); LANES], [0; LANES]),
+                };
+                let mut out = [0; LANES];
+                unsafe { ((*self.call.help).at)(self.call, *slot, *component, how, &x, &y, live, &mut out) };
+                self.put(to, live, |i| out[i].into());
+            }
+            Op::Emit(n) | Op::Cut(n) => {
+                if writes != 0 {
+                    let cut = matches!(inst.op, Op::Cut(_)).into();
+                    unsafe { ((*self.call.help).emit)(self.call, (*n).into(), cut, writes) };
+                }
+            }
+            Op::Samples { view } => {
+                let view = view.map(|b| unsafe { self.slots(&b) });
+                let mut out = [0; LANES];
+                unsafe { ((*self.call.help).samples)(self.call, view.as_ref().map_or(ptr::null(), ptr::from_ref), live, &mut out) };
+                self.put(to, live, |i| out[i].into());
+            }
+            Op::Ballot(on) => {
+                let votes = live & self.mask(*on);
+                self.put(to, live, |_| votes.into());
+            }
+            Op::ReadLane { value, lane } => {
+                let (v, lane) = (*self.get(*value), self.thin(*lane));
+                self.put(to, live, |i| if lane[i] < LANES as u32 && live >> lane[i] & 1 == 1 { v[lane[i] as usize] } else { 0 });
+            }
             Op::RootWord(n) => {
                 let v = unsafe { self.root(*n) };
                 self.put(to, live, |_| v.into());
@@ -321,16 +417,26 @@ impl Machine<'_> {
                     }
                 }
             }
+            Op::Atomic { op, on, at, value, compare } if of(*value) == Type::I64 => {
+                let (areas, at, v) = (unsafe { self.areas(on, writes, true) }, *self.get(*at), *self.get(*value));
+                let c = compare.map_or([0; LANES], |c| *self.get(c));
+                let mut old = [0; LANES];
+                lanes(writes).for_each(|i| old[i] = areas[i].long(at[i]).map_or(0, |w| change_long(*op, w, v[i], c[i])));
+                self.put(to, live, |i| old[i]);
+            }
             Op::Atomic { op, on, at, value, compare } => {
                 let (areas, at, v) = (unsafe { self.areas(on, writes, true) }, *self.get(*at), self.thin(*value));
                 let c = compare.map_or([0; LANES], |c| self.thin(c));
                 let mut old = [0; LANES];
-                lanes(writes).for_each(|i| old[i] = areas[i].word(at[i], 0).map_or(0, |w| Self::atomic(*op, w, v[i], c[i])));
+                lanes(writes).for_each(|i| old[i] = areas[i].word(at[i], 0).map_or(0, |w| change(*op, w, v[i], c[i])));
                 self.put(to, live, |i| old[i].into());
             }
-            Op::Sample { view, sampler, at, lod, offset, compare, .. } => unsafe { self.sample(inst, live, 0, (view, sampler), at, lod, 0, *offset, *compare) },
-            Op::Gather { view, sampler, at, channel, offset, compare } => unsafe { self.sample(inst, live, 1, (view, sampler), at, &Lod::Auto, *channel, *offset, *compare) },
-            Op::LodOf { view, sampler, at } => unsafe { self.sample(inst, live, 2, (view, sampler), at, &Lod::Auto, 0, [0; 3], None) },
+            Op::Sample { view, sampler, at, lod, least, offset, compare } => unsafe { self.sample(inst, live, 0, (view, sampler), at, lod, *least, 0, *offset, *compare) },
+            Op::Gather { view, sampler, at, channel, offset, compare } => unsafe { self.sample(inst, live, 1, (view, sampler), at, &Lod::Auto, None, *channel, *offset, *compare) },
+            Op::LodOf { view, sampler, at, slopes } => {
+                let lod = slopes.map_or(Lod::Auto, |[x, y]| Lod::Gradient(x, y));
+                unsafe { self.sample(inst, live, 2, (view, sampler), at, &lod, None, 0, [0; 3], None) }
+            }
             Op::Fetch { view, at, lod, sample } => {
                 let (view, at, lod, sample) = (unsafe { self.slots(view) }, self.thin4(at), self.thin(*lod), self.thin(*sample));
                 let mut out = [[0; LANES]; 4];
@@ -342,6 +448,16 @@ impl Machine<'_> {
                     let (view, at, values) = (unsafe { self.slots(view) }, self.thin4(at), self.thin4(values));
                     unsafe { ((*self.call.help).write)(self.call, &view, at.as_ptr(), values.as_ptr(), writes) };
                 }
+            }
+            Op::AtomicTexel { op, view, at, value, compare } if of(*value) == Type::I64 => {
+                let mut out = [0; LANES];
+                if writes != 0 {
+                    let (view, at, value) = (unsafe { self.slots(view) }, self.thin4(at), self.get(*value));
+                    let compare = compare.map_or([0; LANES], |c| *self.get(c));
+                    let wide = |v: &Wide| ptr::from_ref(v).cast::<Lanes>();
+                    unsafe { ((*self.call.help).atomic)(self.call, &view, *op as u32 | 256, at.as_ptr(), wide(value), wide(&compare), writes, (&raw mut out).cast()) };
+                }
+                self.put(to, live, |i| if writes >> i & 1 == 1 { out[i] } else { 0 });
             }
             Op::AtomicTexel { op, view, at, value, compare } => {
                 let mut out = [[0; LANES]; 4];

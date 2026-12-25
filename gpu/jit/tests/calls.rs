@@ -6,7 +6,7 @@ use common::empty_call;
 use core::arch::{asm, naked_asm};
 use core::ffi::c_void;
 use opos_jit::compile;
-use opos_shader::random::{HELP, Plan, World, shader};
+use opos_shader::random::{ENDLESS, HELP, Plan, World, shader};
 use opos_shader::run::{Call, Help, Lanes, Program, SampleHow, interpret};
 use opos_shader::*;
 use std::sync::Arc;
@@ -74,7 +74,10 @@ rude!(write, write_in, write, (c: *const Call, v: L, at: L, values: L, live: u32
 rude!(atomic, atomic_in, atomic, (c: *const Call, v: L, op: u32, at: L, value: L, compare: L, live: u32, out: *mut Lanes));
 rude!(size, size_in, size, (c: *const Call, v: L, lod: L, live: u32, out: *mut Lanes));
 rude!(barrier, barrier_in, barrier, (c: *const Call));
-static RUDE: Help = Help { sample, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };
+rude!(emit, emit_in, emit, (c: *const Call, stream: u32, cut: u32, live: u32));
+rude!(at, at_in, at, (c: *const Call, slot: u32, component: u32, how: u32, x: L, y: L, live: u32, out: *mut Lanes));
+rude!(samples, samples_in, samples, (c: *const Call, v: L, live: u32, out: *mut Lanes));
+static RUDE: Help = Help { sample, fetch, write, atomic, size, barrier, emit, at, samples };
 
 // -------------------------------------------- a caller that looks closely ----
 
@@ -176,7 +179,7 @@ fn a_barrier_waits_once_and_sees_others_memory() {
     b.op(0, Op::Store { to: Place::Shared, at: to, values: [sum; 4], count: 1 });
     let program = compile(&b.finish().unwrap()).unwrap();
 
-    let system: Vec<Lanes> = (0..17).map(|_| core::array::from_fn(|i| i as u32)).collect();
+    let system: Vec<Lanes> = (0..opos_shader::SYSTEM_VALUES).map(|_| core::array::from_fn(|i| i as u32)).collect();
     let mut shared = [0u32; 16];
     let help = Help { barrier: others, ..HELP };
     let mut call = Call { system: system.as_ptr(), shared: shared.as_mut_ptr().cast(), help: &help, ..empty_call() };
@@ -184,6 +187,18 @@ fn a_barrier_waits_once_and_sees_others_memory() {
     unsafe { program.run(&mut call) };
     assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(shared, core::array::from_fn(|i| if i < 8 { i as u32 + 100 } else { 2 * (i as u32 - 8) + 100 }));
+}
+
+/// As the interpreter does it: the loop turns once, and nothing behind it runs.
+#[test]
+fn a_stopped_shader_ends() {
+    let system = vec![core::array::from_fn(|i| i as u32); opos_shader::SYSTEM_VALUES];
+    let mut outputs: [Lanes; 4] = [[7; 8]; 4];
+    let stop = AtomicU32::new(1);
+    let mut call = Call { system: system.as_ptr(), outputs: outputs.as_mut_ptr(), stop: &stop, ..empty_call() };
+    // SAFETY: all the shader looks at is there.
+    unsafe { Watched(compile(&read(ENDLESS).unwrap()).unwrap()).run(&mut call) };
+    assert_eq!(outputs[..2], [[7; 8], [1; 8]]);
 }
 
 /// What the interpreter must do itself.

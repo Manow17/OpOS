@@ -5,7 +5,8 @@
 //! All of it holds lane by lane: whoever runs an instruction ran those before it
 //! in its block and those before that block. So a value that is seen is the
 //! same number in each lane that sees it, and what a block's condition says is
-//! true of every lane inside.
+//! true of every lane inside. ReadLane asks only lanes that are here as well, so
+//! its operands change as all others do; where it and Ballot stand does not.
 
 use crate::Passes;
 use crate::common::Table;
@@ -226,7 +227,8 @@ impl Walk<'_> {
     fn flat(&self, b: Block) -> Option<usize> {
         let list = &self.old.blocks[b.0 as usize];
         let free = |op: &Op| matches!(op, Op::Set(..) | Op::Const(..));
-        let may = |op: &Op| free(op) || light(self.old, op) && reads(op) == 0;
+        // A Get that stays one may not pass the Set before it.
+        let may = |op: &Op| free(op) || light(self.old, op) && reads(op) == 0 && (self.on.vars || !matches!(op, Op::Get(_)));
         list.iter().all(|i| may(&i.op)).then(|| list.iter().filter(|i| !free(&i.op)).count())
     }
 

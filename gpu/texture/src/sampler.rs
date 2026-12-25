@@ -71,6 +71,18 @@ impl Sampler {
             max_lod: f32::from_bits(word(12)),
         }
     }
+
+    /// With a shader's least mip of the view, which goes before both limits.
+    /// WARP counts mips in 256ths of 32 bits: for what does not fit it takes
+    /// mip 0 as if smaller than the texture, and for NaN as if larger.
+    pub fn raise(&mut self, least: f32) {
+        if least < 8_388_608.0 {
+            self.min_lod = self.min_lod.max(least);
+        } else {
+            self.max_lod = 0.0;
+            self.min_lod = if least.is_nan() { 0.0 } else { f32::MIN_POSITIVE };
+        }
+    }
 }
 
 const CHUNK: usize = 256;

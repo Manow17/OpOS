@@ -127,7 +127,7 @@ fn gather_less(c: &mut Code) {
 fn lod_of(c: &mut Code) {
     let (at, view, sampler) = (place(c), c.view(0), c.sampler(0));
     let at = c.at(&at, false);
-    let v = c.0.op(2, Op::LodOf { view, sampler, at });
+    let v = c.0.op(2, Op::LodOf { view, sampler, at, slopes: None });
     let (r, g) = (c.line(v[0], 0.125, 0.0), c.line(v[1], 0.125, 0.5));
     let (b, one) = (c.f(0.25), c.f(1.0));
     c.color([r, g, b, one]);

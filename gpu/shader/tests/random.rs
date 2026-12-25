@@ -75,6 +75,7 @@ fn every_operation_is_there() {
         add sub mul mul_legacy mul_high mul_high_u div div_u rem_u rem min max min_u max_u and or xor shl shr shr_u mad fma bits_u bits eq ne lt le lt_u le_u select \
         float_to_int float_to_uint int_to_float uint_to_float widen widen_u narrow half_to_float float_to_half bool_to_int swap compare_swap \
         load store atomic shared scratch root4 sample gather fetch write atomic_texel counter up down size lod_of auto bias exact gradient compare offset \
+        ballot read_lane lane_index lane_count samples targets least slopes input_of point_of input_at centroid vertex emit cut invocation_id domain_x \
         slope coarse fine discard lane_alive if else loop break continue return get set input output";
     let missing: Vec<_> = all.split_whitespace().filter(|w| !seen.contains_key(*w)).collect();
     assert!(missing.is_empty(), "{missing:?}");

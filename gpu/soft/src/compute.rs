@@ -7,6 +7,7 @@
 use crate::fiber::{prepare, switch};
 use crate::pipeline::{Root};
 use crate::sys::{Lock, Stacks};
+use crate::watch::Watch;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -15,10 +16,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use opos_gputypes::backend::Crew;
 use opos_gputypes::{Error, Pipeline};
 use opos_shader::run::{Call, Help, LANES, Lanes, Program};
-use opos_shader::{Op, Shader, SysValue};
+use opos_shader::{Op, SYSTEM_VALUES, Shader, SysValue};
 use opos_texture::HELP;
 
-const SYSTEM_VALUES: usize = SysValue::LaneAlive as usize + 1;
 /// Bytes of a bundle's stack, and for each block a shader nests.
 const STACK: usize = 64 << 10;
 const STACK_A_BLOCK: usize = 4 << 10;
@@ -55,11 +55,11 @@ impl Compute {
         self.shader.group.iter().map(|&n| u64::from(n)).product()
     }
 
-    /// Runs the groups, but none begins once `stop` is set.
+    /// Runs the groups, but none begins once they are stopped.
     ///
     /// # Safety
     /// What the root names is there, as long as the shader needs it.
-    pub unsafe fn dispatch(&self, groups: [u32; 3], root: &Root, crew: &dyn Crew, stop: &AtomicBool) -> Result<(), Error> {
+    pub unsafe fn dispatch(&self, groups: [u32; 3], root: &Root, crew: &dyn Crew, watch: &Watch) -> Result<(), Error> {
         let [x, y, z] = groups.map(u64::from);
         let all = x * y * z;
         if all == 0 {
@@ -71,12 +71,12 @@ impl Compute {
             let Ok(mut bench) = self.bench() else { return failed.store(true, Ordering::Relaxed) };
             // Below 2^48 groups, so the products fit.
             for group in job as u64 * all / jobs..(job as u64 + 1) * all / jobs {
-                if stop.load(Ordering::Relaxed) {
+                if watch.stopped() {
                     break;
                 }
                 let id = [group % x, group / x % y, group / x / y].map(|n| n as u32);
                 // SAFETY: the caller's promise.
-                unsafe { bench.group(id, root) };
+                unsafe { bench.group(id, root, watch) };
             }
             self.benches.lock().push(bench);
         });
@@ -99,6 +99,7 @@ struct Bundle {
     system: [Lanes; SYSTEM_VALUES],
     call: Call,
     program: *const dyn Program,
+    watch: *const Watch,
     /// Where its stack rests, and the thread's own.
     rests: usize,
     home: usize,
@@ -166,7 +167,7 @@ impl Bench {
                 ..Call::new(core::ptr::null())
             };
             let help = Help { barrier, ..HELP };
-            bundles.push(Bundle { help, system, call, program: &*of.program, rests: 0, home: 0, done: false });
+            bundles.push(Bundle { help, system, call, program: &*of.program, watch: core::ptr::null(), rests: 0, home: 0, done: false });
         }
         let stacks = if of.barrier && count > 1 { Some(Stacks::new(count, STACK + depth(shader, 0) * STACK_A_BLOCK)?) } else { None };
         Ok(Box::new(Bench { shared, scratch, each, bundles, stacks, _program: of.program.clone() }))
@@ -176,7 +177,7 @@ impl Bench {
     ///
     /// # Safety
     /// As for [`Compute::dispatch`].
-    unsafe fn group(&mut self, id: [u32; 3], root: &Root) {
+    unsafe fn group(&mut self, id: [u32; 3], root: &Root, watch: &Watch) {
         // Direct3D leaves both open; a reference gives the same every time.
         self.shared.fill(0);
         self.scratch.fill(0);
@@ -186,6 +187,8 @@ impl Bench {
                 bundle.system[value as usize] = [n; LANES];
             }
             bundle.call.killed = 0;
+            bundle.call.stop = &watch.stop;
+            bundle.watch = watch;
             bundle.call.system = bundle.system.as_ptr();
             bundle.call.shared = shared.cast();
             // SAFETY: inside the list, or its end where nothing is needed.
@@ -236,6 +239,7 @@ unsafe fn run(bundle: *mut Bundle) {
     unsafe {
         (*bundle).call.help = bundle.cast();
         (*(*bundle).program).run(&mut (*bundle).call);
+        (*(*bundle).watch).beat();
     }
 }
 

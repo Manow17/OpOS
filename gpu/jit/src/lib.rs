@@ -9,8 +9,9 @@
 //! * `code.rs`: registers and places while code is written; the frame.
 //! * `flow.rs`: blocks under masks.
 //! * `ops.rs`, `wide.rs`, `convert.rs`, `math.rs`: arithmetic.
-//! * `memory.rs`: buffers, scratch, atomics.
-//! * `calls.rs`: textures and barriers, called through `Help`.
+//! * `memory.rs`: buffers, scratch, atomics, other vertices' inputs.
+//! * `lanes.rs`: lanes that look at each other.
+//! * `calls.rs`: textures, barriers and what else is called through `Help`.
 //! * `asm.rs`: the encoder; `pages.rs`: memory that runs.
 //!
 //! A value is one register of eight lanes, or two of four if it has 64 bits.
@@ -26,6 +27,7 @@ mod calls;
 mod code;
 mod convert;
 mod flow;
+mod lanes;
 mod math;
 mod memory;
 mod ops;
@@ -54,7 +56,6 @@ pub fn compile(shader: &Shader) -> Result<Arc<dyn Program>, Error> {
 /// conversions runs in this process alone: it calls functions of this crate.
 pub fn code(shader: &Shader) -> Result<Vec<u8>, Error> {
     opos_shader::check(shader)?;
-    opos_shader::plain(shader)?;
     flow::write(code::Code::new(shader, &plan::Plan::new(shader))).ok_or(Error::Unsupported)
 }
 

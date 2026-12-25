@@ -1,4 +1,4 @@
-//! Calls out of the code: textures and barriers through [`Help`], and 64-bit
+//! Calls out of the code: textures, barriers and the like through [`Help`], and 64-bit
 //! operations that no instruction does, which are done lane by lane as the
 //! interpreter does them.
 //!
@@ -20,10 +20,12 @@ const VIEW: i32 = 0;
 const SAMPLER: i32 = 1;
 const AT: i32 = 2;
 const LOD: i32 = 6;
-const COMPARE: i32 = 12;
-const SAMPLE: i32 = 12;
+const LEAST: i32 = LOD + 6;
+const COMPARE: i32 = 13;
+const SAMPLE: i32 = 13;
 const VALUES: i32 = 6;
-const OUT: i32 = 13;
+const EXPECTED: i32 = 8; // by a compare_swap
+const OUT: i32 = 14;
 const _: () = assert!(OUT + 4 == AREA_LANES);
 
 /// An argument of a function of [`Help`].
@@ -110,19 +112,15 @@ impl Flow<'_> {
 
     fn results(&mut self, i: &Inst) {
         for k in 0..i.count {
-            let e = self.c.ent(Value(i.first.0 + u32::from(k)));
-            if self.c.lives(e) {
-                let y = self.c.fresh(e);
-                self.c.a.rm(VMOVAPS, y, area(OUT + i32::from(k)));
-            }
+            self.result(Value(i.first.0 + u32::from(k)), OUT + i32::from(k));
         }
     }
 
     pub fn texture(&mut self, i: &Inst) {
         match &i.op {
-            Op::Sample { view, sampler, at, lod, offset, compare, .. } => self.sample(i, 0, view, sampler, at, lod, 0, *offset, *compare),
-            Op::Gather { view, sampler, at, channel, offset, compare } => self.sample(i, 1, view, sampler, at, &Lod::Auto, *channel, *offset, *compare),
-            Op::LodOf { view, sampler, at } => self.sample(i, 2, view, sampler, at, &Lod::Auto, 0, [0; 3], None),
+            Op::Sample { view, sampler, at, lod, least, offset, compare } => self.sample(i, 0, view, sampler, at, lod, *least, 0, *offset, *compare),
+            Op::Gather { view, sampler, at, channel, offset, compare } => self.sample(i, 1, view, sampler, at, &Lod::Auto, None, *channel, *offset, *compare),
+            Op::LodOf { view, sampler, at, slopes } => self.sample(i, 2, view, sampler, at, &slopes.map_or(Lod::Auto, |[x, y]| Lod::Gradient(x, y)), None, 0, [0; 3], None),
             Op::Fetch { view, at, lod, sample } => {
                 self.put_index(view, VIEW);
                 self.put_all(at, AT);
@@ -152,13 +150,14 @@ impl Flow<'_> {
                 let zero = self.c.temp();
                 self.c.word(zero, 0);
                 // Lanes whose writes do not count get 0.
-                self.c.a.mr(VMOVAPS_OUT, area(OUT), zero);
-                match compare {
-                    Some(v) => self.put(*v, COMPARE),
-                    None => self.c.a.mr(VMOVAPS_OUT, area(COMPARE), zero),
+                let long = wide(self.of(*value));
+                for h in 0..=i32::from(long) {
+                    self.c.a.mr(VMOVAPS_OUT, area(OUT + h), zero);
+                    self.c.a.mr(VMOVAPS_OUT, area(EXPECTED + h), zero);
                 }
-                let op = Arg::Number(*op as u32);
-                self.if_any_writes(|f| f.help(offset_of!(Help, atomic), &[Arg::Call, Arg::Area(VIEW), op, Arg::Area(AT), Arg::Area(VALUES), Arg::Area(COMPARE), Arg::Bits, Arg::Area(OUT)]));
+                compare.iter().for_each(|&v| self.put(v, EXPECTED));
+                let op = Arg::Number(*op as u32 | u32::from(long) << 8);
+                self.if_any_writes(|f| f.help(offset_of!(Help, atomic), &[Arg::Call, Arg::Area(VIEW), op, Arg::Area(AT), Arg::Area(VALUES), Arg::Area(EXPECTED), Arg::Bits, Arg::Area(OUT)]));
                 self.results(i);
             }
             _ => unreachable!("step() does the others"),
@@ -179,7 +178,7 @@ impl Flow<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sample(&mut self, i: &Inst, kind: u32, view: &Bound, sampler: &Bound, at: &[Value; 4], lod: &Lod, channel: u8, offset: [i8; 3], compare: Option<Value>) {
+    fn sample(&mut self, i: &Inst, kind: u32, view: &Bound, sampler: &Bound, at: &[Value; 4], lod: &Lod, least: Option<Value>, channel: u8, offset: [i8; 3], compare: Option<Value>) {
         self.put_index(view, VIEW);
         self.put_index(sampler, SAMPLER);
         self.put_all(at, AT);
@@ -199,12 +198,11 @@ impl Flow<'_> {
                 3
             }
         };
-        if let Some(v) = compare {
-            self.put(v, COMPARE);
-        }
+        least.into_iter().for_each(|v| self.put(v, LEAST));
+        compare.into_iter().for_each(|v| self.put(v, COMPARE));
         let [x, y, z] = offset.map(|o| i32::from(o) as u32);
         // A SampleHow.
-        let how = self.c.a.data([kind | how << 8, channel.into(), x, y, z, 0, 0, 0]);
+        let how = self.c.a.data([kind | how << 8 | u32::from(least.is_some()) << 10, channel.into(), x, y, z, 0, 0, 0]);
         self.lanes(RAX, false);
         let compare = compare.map_or(Arg::Null, |_| Arg::Area(COMPARE));
         self.help(offset_of!(Help, sample), &[Arg::Call, Arg::Area(VIEW), Arg::Area(SAMPLER), Arg::Data(how), Arg::Area(AT), Arg::Area(LOD), compare, Arg::Bits, Arg::Area(OUT)]);
@@ -214,11 +212,48 @@ impl Flow<'_> {
     pub fn barrier(&mut self, group: bool, memory: bool) {
         if memory {
             // An exchange orders all that is around it, and is faster than mfence.
-            self.c.a.exchange(area(0), RAX);
+            self.c.a.exchange(D, area(0), RAX);
         }
         if group {
             self.help(offset_of!(Help, barrier), &[Arg::Call]);
         }
+    }
+
+    /// Interpolates an input again, somewhere else.
+    pub fn input_at(&mut self, i: &Inst, slot: u32, component: u32, place: At) {
+        let how = match place {
+            At::Centroid => 0,
+            At::Sample(n) => {
+                self.put(n, AT);
+                1
+            }
+            At::Offset(x, y) => {
+                self.put_all(&[x, y], AT);
+                2
+            }
+            At::Vertex(n) => {
+                let y = self.filled(n.into());
+                self.c.a.mr(VMOVAPS_OUT, area(AT), y);
+                3
+            }
+        };
+        self.lanes(RAX, false);
+        self.help(offset_of!(Help, at), &[Arg::Call, Arg::Number(slot), Arg::Number(component), Arg::Number(how), Arg::Area(AT), Arg::Area(AT + 1), Arg::Bits, Arg::Area(OUT)]);
+        self.results(i);
+    }
+
+    pub fn samples(&mut self, i: &Inst, view: Option<&Bound>) {
+        let which = view.map_or(Arg::Null, |view| {
+            self.put_index(view, VIEW);
+            Arg::Area(VIEW)
+        });
+        self.lanes(RAX, false);
+        self.help(offset_of!(Help, samples), &[Arg::Call, which, Arg::Bits, Arg::Area(OUT)]);
+        self.results(i);
+    }
+
+    pub fn emit(&mut self, stream: u8, cut: bool) {
+        self.if_any_writes(|f| f.help(offset_of!(Help, emit), &[Arg::Call, Arg::Number(stream.into()), Arg::Number(cut.into()), Arg::Bits]));
     }
 
     /// `d = f(code, args)`, a lane at a time.
@@ -227,10 +262,7 @@ impl Flow<'_> {
         for (k, &v) in args.iter().enumerate() {
             let (e, k) = (self.c.ent(v), 2 * k as i32);
             if wide(self.of(v)) {
-                for h in 0..2 {
-                    let y = self.c.y(e + h);
-                    self.c.a.mr(VMOVAPS_OUT, area(k + h as i32), y);
-                }
+                self.put(v, k);
             } else {
                 let y = self.c.y(e);
                 let t = self.c.temp();
@@ -243,14 +275,10 @@ impl Flow<'_> {
         }
         self.c.a.imm(R10, f as usize as u64);
         self.call(R10.into(), &[Arg::Number(code), Arg::Area(0), Arg::Area(2), Arg::Area(RESULT)]);
-        let e = self.c.ent(d);
         if wide(self.of(d)) {
-            for h in 0..2 {
-                let y = self.c.fresh(e + h);
-                self.c.a.rm(VMOVAPS, y, area(RESULT + h as i32));
-            }
+            self.result(d, RESULT);
         } else {
-            let y = self.c.fresh(e);
+            let y = self.c.fresh(self.c.ent(d));
             self.c.a.rm(VMOVAPS, y, area(RESULT));
             self.pack(y, y, area(RESULT + 1));
         }

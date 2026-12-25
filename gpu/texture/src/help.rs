@@ -4,15 +4,16 @@ use crate::format::{blocks, bytes, from_number, had};
 use crate::sample::{self, Ask, Footprint};
 use crate::sampler::Sampler;
 use crate::view::{BUFFER, CUBE, D1, D3, Image, NULL, swizzled};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use opos_gputypes::shader::AtomicOp;
 use opos_gputypes::{Format, SAMPLER_BYTES, VIEW_BYTES};
 use opos_shader::run::{Call, Help, LANES, Lanes, SampleHow, SoftView};
 
-/// Every function of [`Help`] but the barrier, which stops the program: who
-/// runs compute groups puts its own there. `view` and `sampler` are indices
-/// into the heaps, lane by lane.
-pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, ..opos_shader::run::REFUSED };
+/// Every function of [`Help`] about textures. The others stop the program: who
+/// runs compute groups puts its own barrier there, who draws its `emit`, `at`
+/// and what the targets have in `samples`. `view` and `sampler` are indices into
+/// the heaps, lane by lane.
+pub static HELP: Help = Help { sample, fetch, write, atomic, size, barrier, samples, ..opos_shader::run::REFUSED };
 
 /// Runs `each` for the lanes in `live` with the lane's view.
 ///
@@ -70,7 +71,7 @@ unsafe extern "C" fn sample(
                 return give(out, lane, [0; 4]);
             }
             let index = (*sampler)[lane];
-            let sampler = match known {
+            let mut sampler = match known {
                 Some((last, sampler)) if last == index => sampler,
                 _ => {
                     let bytes = samplers.add(index as usize * SAMPLER_BYTES).cast::<[u8; SAMPLER_BYTES]>().read_unaligned();
@@ -87,6 +88,9 @@ unsafe extern "C" fn sample(
                 return give(out, lane, sample::gather(image, &sampler, &ask, how.channel));
             }
             let number = |i: usize| f32::from_bits((*lod.add(i))[lane]);
+            if how.kind >> 10 & 1 != 0 {
+                sampler.raise(number(6));
+            }
             let place = [ask.at[0], ask.at[1], ask.at[2]];
             // The whole quad takes the slopes from its first lane to the next
             // two; only on a cube does the place matter too.
@@ -176,15 +180,53 @@ unsafe extern "C" fn atomic(
     // SAFETY: the caller's pointers are what `Help` says; compute groups run
     // on several threads, so the texel is only touched as an atomic.
     unsafe {
+        if op & LONG == 0 {
+            texels(call, view, at, value, compare, live, out, |texel, value, compare| {
+                change(AtomicU32::from_ptr(texel), op, value, compare)
+            });
+        } else {
+            let (value, compare, out) = (value.cast::<[u64; LANES]>(), compare.cast(), out.cast());
+            texels(call, view, at, value, compare, live, out, |texel, value, compare| {
+                change_long(AtomicU64::from_ptr(texel), op & !LONG, value, compare)
+            });
+        }
+    }
+}
+
+/// In `op` of [`atomic`]: 64 bits.
+const LONG: u32 = 256;
+
+/// Runs `change` for the texels as large as a `T` that may be written, with the
+/// lane's value and what it compares with, and gives what they were. All others
+/// were 0.
+///
+/// # Safety
+/// The pointers are what [`Help`] says.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn texels<T: Copy + Default>(
+    call: *const Call,
+    view: *const Lanes,
+    at: *const Lanes,
+    value: *const [T; LANES],
+    compare: *const [T; LANES],
+    live: u32,
+    out: *mut [T; LANES],
+    change: impl Fn(*mut T, T, T) -> T,
+) {
+    // SAFETY: the caller's.
+    unsafe {
         lanes(call, view, live, |lane, image| {
             let old = match image.find(four(at, lane), 0, 0) {
-                Some((at, layer)) if image.view.write != 0 && bytes(image.format) == 4 => {
-                    let texel = image.target(at, layer).cast::<u32>();
-                    let compare = if compare.is_null() { 0 } else { (*compare)[lane] };
+                Some((at, layer))
+                    if image.view.write != 0 && bytes(image.format) as usize == size_of::<T>() && blocks(image.format) == 1 =>
+                {
+                    let texel = image.target(at, layer).cast::<T>();
+                    let compare = if compare.is_null() { T::default() } else { (*compare)[lane] };
                     // A buffer may start anywhere.
-                    if texel.is_aligned() { change(AtomicU32::from_ptr(texel), op, (*value)[lane], compare) } else { 0 }
+                    if texel.is_aligned() { change(texel, (*value)[lane], compare) } else { T::default() }
                 }
-                _ => 0,
+                _ => T::default(),
             };
             if !out.is_null() {
                 (*out)[lane] = old;
@@ -193,28 +235,34 @@ unsafe extern "C" fn atomic(
     }
 }
 
-/// Changes a word at once and gives what it was.
-fn change(word: &AtomicU32, op: u32, value: u32, compare: u32) -> u32 {
-    const ORDER: Ordering = Ordering::SeqCst;
-    let signed = |pick: fn(i32, i32) -> i32| {
-        word.update(ORDER, ORDER, |old| pick(old as i32, value as i32) as u32)
-    };
-    match op {
-        _ if op == AtomicOp::Add as u32 => word.fetch_add(value, ORDER),
-        _ if op == AtomicOp::And as u32 => word.fetch_and(value, ORDER),
-        _ if op == AtomicOp::Or as u32 => word.fetch_or(value, ORDER),
-        _ if op == AtomicOp::Xor as u32 => word.fetch_xor(value, ORDER),
-        _ if op == AtomicOp::Min as u32 => signed(i32::min),
-        _ if op == AtomicOp::Max as u32 => signed(i32::max),
-        _ if op == AtomicOp::MinU as u32 => word.fetch_min(value, ORDER),
-        _ if op == AtomicOp::MaxU as u32 => word.fetch_max(value, ORDER),
-        _ if op == AtomicOp::Swap as u32 => word.swap(value, ORDER),
-        _ if op == AtomicOp::CompareSwap as u32 => {
-            word.compare_exchange(compare, value, ORDER, ORDER).unwrap_or_else(|old| old)
+macro_rules! change {
+    ($name:ident, $atomic:ty, $word:ty, $signed:ty) => {
+        /// Changes a word at once and gives what it was.
+        fn $name(word: &$atomic, op: u32, value: $word, compare: $word) -> $word {
+            const ORDER: Ordering = Ordering::SeqCst;
+            let signed = |pick: fn($signed, $signed) -> $signed| {
+                word.update(ORDER, ORDER, |old| pick(old as $signed, value as $signed) as $word)
+            };
+            match op {
+                _ if op == AtomicOp::Add as u32 => word.fetch_add(value, ORDER),
+                _ if op == AtomicOp::And as u32 => word.fetch_and(value, ORDER),
+                _ if op == AtomicOp::Or as u32 => word.fetch_or(value, ORDER),
+                _ if op == AtomicOp::Xor as u32 => word.fetch_xor(value, ORDER),
+                _ if op == AtomicOp::Min as u32 => signed(<$signed>::min),
+                _ if op == AtomicOp::Max as u32 => signed(<$signed>::max),
+                _ if op == AtomicOp::MinU as u32 => word.fetch_min(value, ORDER),
+                _ if op == AtomicOp::MaxU as u32 => word.fetch_max(value, ORDER),
+                _ if op == AtomicOp::Swap as u32 => word.swap(value, ORDER),
+                _ if op == AtomicOp::CompareSwap as u32 => {
+                    word.compare_exchange(compare, value, ORDER, ORDER).unwrap_or_else(|old| old)
+                }
+                _ => 0,
+            }
         }
-        _ => 0,
-    }
+    };
 }
+change!(change, AtomicU32, u32, i32);
+change!(change_long, AtomicU64, u64, i64);
 
 /// Width, height, depth or layers (cubes, not faces), mips. A buffer's width
 /// is its number of elements. A mip the view lacks has no size.
@@ -248,6 +296,14 @@ unsafe extern "C" fn size(call: *const Call, view: *const Lanes, lod: *const Lan
             give(out, lane, value);
         });
     }
+}
+
+/// The samples of a texel; a null view and a buffer have none, as `pack_view`
+/// writes them.
+unsafe extern "C" fn samples(call: *const Call, view: *const Lanes, live: u32, out: *mut Lanes) {
+    assert!(!view.is_null(), "the samples of the targets without who draws them");
+    // SAFETY: the caller's pointers are what `Help` says.
+    unsafe { lanes(call, view, live, |lane, image| (*out)[lane] = image.view.samples as u32) }
 }
 
 unsafe extern "C" fn barrier(_: *const Call) {

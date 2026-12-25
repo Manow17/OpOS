@@ -110,7 +110,7 @@ fn vector_instructions() {
         (VPCMPEQD, "vpcmpeqd"), (VPCMPGTD, "vpcmpgtd"), (VPCMPEQQ, "vpcmpeqq"), (VPCMPGTQ, "vpcmpgtq"),
         (VPMINSD, "vpminsd"), (VPMAXSD, "vpmaxsd"), (VPMINUD, "vpminud"), (VPMAXUD, "vpmaxud"),
         (VPSLLVD, "vpsllvd"), (VPSRLVD, "vpsrlvd"), (VPSRAVD, "vpsravd"), (VPSLLVQ, "vpsllvq"), (VPSRLVQ, "vpsrlvq"),
-        (VPSHUFB, "vpshufb"), (VPADDB, "vpaddb"), (VPMADDUBSW, "vpmaddubsw"), (VPMADDWD, "vpmaddwd"), (VPACKUSDW, "vpackusdw"), (VUNPCKLPS, "vunpcklps"), (VUNPCKHPS, "vunpckhps"),
+        (VPSHUFB, "vpshufb"), (VPADDB, "vpaddb"), (VPMADDUBSW, "vpmaddubsw"), (VPMADDWD, "vpmaddwd"), (VPACKUSDW, "vpackusdw"), (VUNPCKLPS, "vunpcklps"), (VUNPCKHPS, "vunpckhps"), (VPERMD, "vpermd"),
     ];
     for (x, name) in three {
         c.each(|c, d, a, b| c.add(|s| s.rvm(x, Y(d), Y(a), b), format!("{name} ymm{d},ymm{a},{}", text(V, b))));
@@ -216,9 +216,11 @@ fn general_instructions() {
         c.add(|s| s.store_imm(m, 0x1234_5678), format!("mov {},0x12345678", t(O::D)));
         for (r, lock) in [(RDX, true), (R15, false)] {
             let l = if lock { "lock " } else { "" };
-            c.add(|s| s.exchange_add(lock, m, r), format!("{l}xadd {},{}", t(O::D), reg(O::D, r.0)));
-            c.add(|s| s.compare_exchange(lock, m, r), format!("{l}cmpxchg {},{}", t(O::D), reg(O::D, r.0)));
-            c.add(|s| s.exchange(m, r), format!("xchg {},{}", t(O::D), reg(O::D, r.0)));
+            for (size, o) in [(D, O::D), (Q, O::Q)] {
+                c.add(|s| s.exchange_add(lock, size, m, r), format!("{l}xadd {},{}", t(o), reg(o, r.0)));
+                c.add(|s| s.compare_exchange(lock, size, m, r), format!("{l}cmpxchg {},{}", t(o), reg(o, r.0)));
+                c.add(|s| s.exchange(size, m, r), format!("xchg {},{}", t(o), reg(o, r.0)));
+            }
         }
         c.add(|s| s.load_mxcsr(m), format!("ldmxcsr {}", t(O::D)));
         c.add(|s| s.store_mxcsr(m), format!("stmxcsr {}", t(O::D)));

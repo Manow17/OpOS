@@ -8,7 +8,7 @@ use opos_shader::write;
 use opos_shader_passes::{Passes, once, optimize};
 
 fn exact(seed: u64) -> Plan {
-    Plan { steps: 5 + seed as u32 % 60, ..Plan::exact(STAGES[seed as usize % 3]) }
+    Plan { steps: 5 + seed as u32 % 60, ..Plan::exact(STAGES[seed as usize % STAGES.len()]) }
 }
 
 fn alone(passes: Passes) {

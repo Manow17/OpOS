@@ -65,10 +65,10 @@ pub fn uses_mut(op: &mut Op, f: &mut dyn FnMut(&mut Value)) {
             f(&mut view.index);
             f(lod);
         }
-        Op::LodOf { view, sampler, at } => {
+        Op::LodOf { view, sampler, at, slopes } => {
             f(&mut view.index);
             f(&mut sampler.index);
-            at.iter_mut().for_each(f);
+            at.iter_mut().chain(slopes.iter_mut().flatten().flatten()).for_each(f);
         }
     }
 }

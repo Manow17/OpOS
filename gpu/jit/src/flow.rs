@@ -309,7 +309,13 @@ impl Flow<'_> {
         self.c.a.here(label);
         self.c.assume(&head.with_valid(valid & head.valid()));
         self.c.any(stay);
-        self.c.a.jump_if(If::NotZero, again);
+        let done = self.c.a.label();
+        self.c.a.jump_if(If::Zero, done);
+        self.c.a.load(Q, RAX, at(CALL, STOP));
+        self.c.a.alu_imm(Alu::Cmp, D, at(RAX, 0), 0);
+        self.c.a.jump_if(If::Zero, again);
+        self.c.a.jump(self.exits[0].label);
+        self.c.a.here(done);
         self.stays.pop();
         self.c.end_mask(stay);
         self.c.next_instruction();
@@ -317,4 +323,5 @@ impl Flow<'_> {
 }
 
 const LIVE_LANES: usize = core::mem::offset_of!(run::Call, live);
+const STOP: i32 = core::mem::offset_of!(run::Call, stop) as i32;
 pub const KILLED: i32 = core::mem::offset_of!(run::Call, killed) as i32;

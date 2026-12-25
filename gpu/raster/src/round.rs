@@ -71,14 +71,23 @@ pub unsafe fn draw(d: &Drawing, crew: &dyn Crew) -> Counts {
     let mut work = Slots::new(chunks, Chunk::default);
     let mut painters: Option<Slots<Painter>> = None;
     let mut bins = Vec::new();
+    // Shaders without loops do not look themselves.
+    let stopped = || d.stop.load(Ordering::Relaxed) != 0;
     let mut first = 0;
-    while first < total {
+    while first < total && !stopped() {
         let count = (total - first).div_ceil(CHUNK).min(chunks as u64) as usize;
         crew.run(count, &|i| {
+            if stopped() {
+                return;
+            }
             let from = first + i as u64 * CHUNK;
             // SAFETY: chunk `i` is this job's; the rest is the caller's promise.
             unsafe { (*work.cell(i)).run(&p, &asm, from..(from + CHUNK).min(total), grid) };
         });
+        // Some chunks may still be of the round before.
+        if stopped() {
+            break;
+        }
         bins.clear();
         for i in 0..(grid[0] * grid[1]) as usize {
             if work.0[..count].iter_mut().any(|(_, c)| c.get_mut().starts[i] != c.get_mut().starts[i + 1]) {
@@ -96,6 +105,9 @@ pub unsafe fn draw(d: &Drawing, crew: &dyn Crew) -> Counts {
                         unsafe {
                             let chunk = &*work.cell(c);
                             for &prim in &chunk.items[chunk.starts[bin] as usize..chunk.starts[bin + 1] as usize] {
+                                if stopped() {
+                                    break;
+                                }
                                 painter.primitive(&p, chunk, &chunk.prims[prim as usize], x, y);
                             }
                         }

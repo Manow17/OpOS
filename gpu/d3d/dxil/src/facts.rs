@@ -94,6 +94,7 @@ impl Element {
             CULL => (slot::CULL + distance / 4, distance % 4),
             EDGES => (slot::EDGES, row),
             INSIDE => (slot::INSIDE, row),
+            BARYCENTRIC if matches!(self.interpolation, 4 | 5 | 7) => (slot::BARYCENTRIC_LINEAR, column),
             BARYCENTRIC => (slot::BARYCENTRIC, column),
             DEPTH | DEPTH_LESS | DEPTH_MORE => (8, 0),
             COVERAGE => (9, 0),
