@@ -11,7 +11,8 @@
 //! * `workers.rs`: [`Workers`], threads that translate and compile;
 //! * `ring.rs`: [`Ring`], memory written once and read soon after;
 //! * `tracker.rs`: [`Tracker`], the barriers of contexts that have none;
-//! * `table.rs`, `sync.rs`: a map that forgets, locks and threads.
+//! * `sync.rs`: [`Lock`], [`Condition`] and [`Thread`], from kernel32 alone;
+//! * `table.rs`: a map that forgets.
 
 #![no_std]
 
@@ -39,5 +40,6 @@ pub use link::link;
 pub use pipelines::Pipelines;
 pub use ring::{Ring, Slice};
 pub use shaders::{Class, Key, Pending, Program, Ready, Shaders, Source};
+pub use sync::{Condition, Lock, Locked, Thread};
 pub use tracker::Tracker;
 pub use workers::Workers;
