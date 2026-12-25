@@ -13,3 +13,8 @@ bench = false
 opos-dxcontainer = { path = "../container" }
 opos-gputypes = { path = "../../types" }
 opos-shader = { path = "../../shader" }
+
+[dev-dependencies]
+opos-gpu = { path = "../../layer", features = ["host"] }
+opos-texture = { path = "../../texture" }
+opos-winabi = { path = "../../../win/abi" }
