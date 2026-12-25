@@ -134,7 +134,7 @@ unsafe fn reopen<C: Text>(name: *const C, mode: *const C, f: *mut File, sharing:
 ///
 /// # Safety
 /// `mode` is null or a string.
-unsafe fn attach<C: Text>(fd: i32, mode: *const C) -> *mut File {
+pub(crate) unsafe fn attach<C: Text>(fd: i32, mode: *const C) -> *mut File {
     // SAFETY: the caller's string.
     let opened = unsafe { required(mode) }.and_then(|mode| {
         let (_, flags) = mode_of(&mode)?;

@@ -2,11 +2,12 @@
 //! Win32 handles, with a text mode that turns "\r\n" into "\n" on input and
 //! "\n" into "\r\n" on output.
 
+use crate::fdtable::{get, reserve, set, update};
 use crate::misc::invalid;
-use crate::state::{self, EBADF, EINVAL, EMFILE, set_errno};
-use crate::sys::{self, Lock};
+use crate::state::{self, EBADF, EINVAL, set_errno};
+use crate::sys;
 
-pub const MAX_FDS: usize = 2048;
+pub use crate::fdtable::MAX_FDS;
 
 // Per-descriptor flags (the Microsoft runtimes' values).
 pub const FOPEN: u8 = 0x01;
@@ -44,27 +45,6 @@ pub const SH_SECURE: i32 = 0x80;
 
 pub const S_IWRITE: i32 = 0x0080;
 
-#[derive(Clone, Copy)]
-struct Fd {
-    handle: usize,
-    flags: u8,
-    /// A byte read ahead after a CR from a pipe or device, which cannot
-    /// seek back (the runtimes' `_pipech`): the next read starts with it.
-    ahead: Option<u8>,
-}
-
-struct Table(core::cell::UnsafeCell<[Fd; MAX_FDS]>);
-// SAFETY: guarded by LOCK.
-unsafe impl Sync for Table {}
-
-static TABLE: Table = Table(core::cell::UnsafeCell::new([Fd { handle: 0, flags: 0, ahead: None }; MAX_FDS]));
-static LOCK: Lock = Lock::new();
-
-fn with<R>(f: impl FnOnce(&mut [Fd; MAX_FDS]) -> R) -> R {
-    // SAFETY: serialised by LOCK.
-    LOCK.with(|| f(unsafe { &mut *TABLE.0.get() }))
-}
-
 fn kind_flags(h: usize) -> u8 {
     // SAFETY: plain call.
     match unsafe { sys::GetFileType(h) } {
@@ -74,22 +54,28 @@ fn kind_flags(h: usize) -> u8 {
     }
 }
 
-/// Descriptors 0-2 from the standard handles.
+/// The descriptors this process was started with; 0-2 are otherwise the
+/// standard handles.
 pub fn init() {
-    with(|t| {
-        for (fd, which) in [sys::STD_INPUT_HANDLE, sys::STD_OUTPUT_HANDLE, sys::STD_ERROR_HANDLE].into_iter().enumerate() {
-            // SAFETY: plain call.
-            let h = unsafe { sys::GetStdHandle(which) };
-            // A missing standard handle still occupies its descriptor.
-            let valid = h != 0 && h != sys::INVALID_HANDLE_VALUE;
-            t[fd] = Fd { handle: if valid { h } else { usize::MAX - 1 }, flags: FOPEN | FTEXT | if valid { kind_flags(h) } else { FDEV }, ahead: None };
+    for (fd, open) in (0..).zip(crate::inherit::received()) {
+        if let Some((flags, handle)) = open {
+            set(fd, handle, flags);
         }
-    });
-}
-
-fn get(fd: i32) -> Option<Fd> {
-    let i = usize::try_from(fd).ok().filter(|&i| i < MAX_FDS)?;
-    with(|t| Some(t[i]).filter(|f| f.flags & FOPEN != 0))
+    }
+    for (fd, which) in (0..).zip([sys::STD_INPUT_HANDLE, sys::STD_OUTPUT_HANDLE, sys::STD_ERROR_HANDLE]) {
+        if get(fd).is_some() {
+            update(fd, |e| e.flags |= FTEXT);
+            continue;
+        }
+        // SAFETY: plain call.
+        let h = unsafe { sys::GetStdHandle(which) };
+        // A missing standard handle still occupies its descriptor.
+        if h != 0 && h != sys::INVALID_HANDLE_VALUE {
+            set(fd, h, FTEXT | kind_flags(h));
+        } else {
+            set(fd, usize::MAX - 1, FTEXT | FDEV);
+        }
+    }
 }
 
 /// The handle of an open descriptor (EBADF otherwise).
@@ -105,21 +91,9 @@ pub fn is_text(fd: i32) -> bool {
     flags(fd) & FTEXT != 0
 }
 
-fn update(fd: i32, f: impl FnOnce(&mut Fd)) {
-    if let Ok(i) = usize::try_from(fd) {
-        if i < MAX_FDS {
-            with(|t| f(&mut t[i]));
-        }
-    }
-}
-
 /// A new descriptor for `handle`: the first free one.
 pub fn insert(handle: usize, flags: u8) -> Result<i32, i32> {
-    let fd = with(|t| -> Result<i32, i32> {
-        let i = t.iter().position(|f| f.flags & FOPEN == 0).ok_or(EMFILE)?;
-        t[i].flags = FOPEN;
-        Ok(i as i32)
-    })?;
+    let fd = reserve()?;
     place(fd, handle, flags);
     Ok(fd)
 }
@@ -129,7 +103,7 @@ pub fn insert(handle: usize, flags: u8) -> Result<i32, i32> {
 /// starts write where `freopen` or `_dup2` sent the output (measured: in
 /// msvcrt.dll of every program).
 pub fn place(fd: i32, handle: usize, flags: u8) {
-    update(fd, |f| *f = Fd { handle, flags: flags | FOPEN, ahead: None });
+    set(fd, handle, flags);
     announce(fd, handle);
 }
 
@@ -256,7 +230,10 @@ fn strip_ctrl_z(h: usize) {
 
 pub fn close(fd: i32) -> i32 {
     let Some(f) = get(fd) else { return fail(EBADF) };
-    update(fd, |e| e.flags = 0);
+    update(fd, |e| {
+        e.flags = 0;
+        e.handle = sys::INVALID_HANDLE_VALUE;
+    });
     announce(fd, 0);
     // SAFETY: the descriptor's handle.
     if f.handle < usize::MAX - 1 && unsafe { sys::CloseHandle(f.handle) } == 0 {
@@ -278,10 +255,7 @@ pub fn read_raw(fd: i32, buf: &mut [u8]) -> i32 {
     if let Some(b) = f.ahead {
         buf[0] = b;
         have = 1;
-        update(fd, |e| e.ahead = None);
-        if buf.len() == 1 {
-            return 1;
-        }
+        update(fd, |e| e.keep_ahead(None));
     }
     let mut got = 0u32;
     let n = (buf.len() - have).min(i32::MAX as usize - 1) as u32;
@@ -289,9 +263,10 @@ pub fn read_raw(fd: i32, buf: &mut [u8]) -> i32 {
     if unsafe { sys::ReadFile(f.handle, buf[have..].as_mut_ptr(), n, &mut got, 0) } == 0 {
         // SAFETY: plain call.
         let e = unsafe { sys::GetLastError() };
-        // A closed pipe is the end of the data.
+        // A closed pipe is the end of the data, and of the byte read ahead
+        // (measured: both runtimes give 0 and that byte is lost).
         if e == 109 {
-            return have as i32;
+            return 0;
         }
         access_error(e);
         return -1;
@@ -395,7 +370,7 @@ pub fn read_counted(fd: i32, buf: &mut [u8], raw: &mut i32) -> i32 {
                             let _ = lseek(fd, -1, 1);
                         } else {
                             // No seeking back: keep the byte for the next read.
-                            update(fd, |e| e.ahead = Some(peek[0]));
+                            update(fd, |e| e.keep_ahead(Some(peek[0])));
                         }
                     }
                 } else {

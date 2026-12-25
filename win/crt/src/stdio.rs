@@ -270,35 +270,41 @@ pub fn read(f: &mut File, out: &mut [u8]) -> usize {
 }
 
 pub fn ungetc(c: i32, f: &mut File) -> i32 {
-    if c == EOF || !(f.flag & IOREAD != 0 || (f.flag & IORW != 0 && f.flag & IOWRT == 0)) {
-        return EOF;
+    if c != EOF && unget(&[c as u8], f) { c & 0xFF } else { EOF }
+}
+
+/// Puts bytes (at most two) back into a stream, all or none: a buffer read
+/// to its end always has room for them.
+pub fn unget(bytes: &[u8], f: &mut File) -> bool {
+    if !(f.flag & IOREAD != 0 || (f.flag & IORW != 0 && f.flag & IOWRT == 0)) {
+        return false;
     }
     if f.base.is_null() {
         get_buf(f, false);
     }
-    if f.ptr == f.base {
+    let n = bytes.len();
+    if (f.ptr as usize) < f.base as usize + n {
         if f.cnt != 0 {
-            return EOF;
+            return false;
         }
         // SAFETY: the buffer has at least two bytes.
-        f.ptr = unsafe { f.ptr.add(1) };
+        f.ptr = unsafe { f.base.add(n) };
     }
-    // SAFETY: ptr is above base.
+    // SAFETY: at least `n` bytes lie between the base and ptr.
     unsafe {
-        f.ptr = f.ptr.sub(1);
-        if f.flag & IOSTRG != 0 {
-            if *f.ptr != c as u8 {
-                f.ptr = f.ptr.add(1);
-                return EOF;
-            }
-        } else {
-            *f.ptr = c as u8;
+        let start = f.ptr.sub(n);
+        if f.flag & IOSTRG == 0 {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), start, n);
+        } else if core::slice::from_raw_parts(start, n) != bytes {
+            // A string is not written to.
+            return false;
         }
+        f.ptr = start;
     }
-    f.cnt += 1;
+    f.cnt += n as i32;
     f.flag &= !IOEOF;
     f.flag |= IOREAD;
-    c & 0xFF
+    true
 }
 
 // ------------------------------------------------------------ writing ----

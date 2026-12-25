@@ -16,6 +16,8 @@
 use core::arch::global_asm;
 use opos_crt as _;
 
+mod cxx;
+
 /// The DLL entry point.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: usize, reason: u32, reserved: usize) -> i32 {

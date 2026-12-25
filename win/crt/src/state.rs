@@ -1,6 +1,6 @@
 //! Which runtime this is, per-thread data and `errno`.
 
-use crate::{strerror, sys};
+use crate::{cvt, strerror, sys};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use opos_rtl::time::{ASCTIME_LEN, Tm};
@@ -42,6 +42,8 @@ pub struct ThreadData {
     /// What `_strerror` and `_wcserror` return.
     pub error_text: [u8; strerror::TEXT],
     pub error_wtext: [u16; strerror::TEXT],
+    /// What `_ecvt` and `_fcvt` return.
+    pub digits: [u8; cvt::BUFFER],
 }
 
 const fn fresh() -> ThreadData {
@@ -61,6 +63,7 @@ const fn fresh() -> ThreadData {
         name_wtext: [0; MAX_PATH],
         error_text: [0; strerror::TEXT],
         error_wtext: [0; strerror::TEXT],
+        digits: [0; cvt::BUFFER],
     }
 }
 
@@ -151,6 +154,7 @@ pub const ESPIPE: i32 = 29;
 pub const EPIPE: i32 = 32;
 pub const EDOM: i32 = 33;
 pub const ERANGE: i32 = 34;
+pub const EDEADLOCK: i32 = 36;
 pub const ENAMETOOLONG: i32 = 38;
 pub const ENOTEMPTY: i32 = 41;
 pub const EILSEQ: i32 = 42;

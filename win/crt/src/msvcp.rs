@@ -1,11 +1,8 @@
 //! What the C++ standard library DLL (msvcp140.dll, which programs ship)
-//! imports of the C runtime and has no better place: a string length,
-//! wide characters on narrow streams, the streams' buffer pointers.
+//! imports of the C runtime and has no better place: a string length, the
+//! streams' buffer pointers.
 
-use crate::stdio::{self, File};
-
-/// WEOF.
-const WEOF: u32 = 0xFFFF;
+use crate::stdio::File;
 
 /// `__strncnt`: the length of `s`, at most `n`.
 ///
@@ -29,30 +26,6 @@ pub extern "C" fn _lock_locales() {}
 /// See [`_lock_locales`].
 #[unsafe(no_mangle)]
 pub extern "C" fn _unlock_locales() {}
-
-/// `fgetwc` on a narrow stream in the C locale: each byte is the
-/// character of the same value.
-///
-/// # Safety
-/// `file` is null or a stream.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fgetwc(file: *mut File) -> u32 {
-    // SAFETY: the caller's stream.
-    unsafe { stdio::with(file, WEOF, |f| { let c = stdio::getc(f); if c == stdio::EOF { WEOF } else { c as u32 } }) }
-}
-
-/// `ungetwc`: a character with a byte of its own goes back as that byte.
-///
-/// # Safety
-/// `file` is null or a stream.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ungetwc(c: u32, file: *mut File) -> u32 {
-    if c > 0xFF {
-        return WEOF;
-    }
-    // SAFETY: the caller's stream.
-    unsafe { stdio::with(file, WEOF, |f| if stdio::ungetc(c as i32, f) == stdio::EOF { WEOF } else { c }) }
-}
 
 /// The cells `_get_stream_buffer_pointers` hands out.
 static mut STREAM_CELLS: [usize; 3] = [0; 3];

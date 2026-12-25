@@ -227,7 +227,7 @@ pub extern "C" fn _tzset() {
     ZONE_LOCK.with(|| {
         // SAFETY: NUL-terminated strings; the value is copied at once.
         let tz = unsafe {
-            let p = crate::startup::getenv(c"TZ".as_ptr().cast());
+            let p = crate::environment::getenv(c"TZ".as_ptr().cast());
             if p.is_null() { &[][..] } else { sys::cstr(p) }
         };
         let zone = if tz.is_empty() { Zone::utc() } else { Zone::parse(tz, ucrt()) };

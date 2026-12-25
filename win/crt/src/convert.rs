@@ -1,5 +1,6 @@
 //! String to number (`atoi`, `strtol`, `strtod` ...) and number to string
-//! (`_itoa` ...), narrow and wide.
+//! (`_itoa`, `_itoa_s` ...), narrow and wide. Floats as text are in
+//! [`crate::cvt`].
 //!
 //! The parsing itself is [`opos_rtl::num`]. The runtimes differ in a few
 //! visible ways: msvcrt's `atoi`/`atol`/`_atoi64` wrap around on overflow
@@ -7,7 +8,10 @@
 //! hexadecimal floats, `inf` and `nan`.
 
 use crate::locale::{self, LocaleT};
+use crate::misc::invalid;
 use crate::state::{self, EINVAL, ERANGE, set_errno};
+use crate::string::Ch;
+use crate::strsafe::reset;
 use opos_rtl::num::{is_space, parse_float, parse_float32, parse_int};
 
 /// Unit `i` of a NUL-terminated string (narrow or wide).
@@ -281,44 +285,93 @@ ignore_locale! {
 
 // -------------------------------------------------------- number to text ----
 
-/// Writes `v` in `radix` (2-36, lower-case letters) with a leading '-'
-/// when `negative`, NUL-terminated, at `out`.
+/// A number as text: at most 64 binary digits, or a sign and 19 decimal
+/// ones.
+struct Digits {
+    text: [u8; 64],
+    start: usize,
+}
+
+impl Digits {
+    /// `v` in `radix` (lower-case letters), with a leading '-' when
+    /// `negative`; None for a radix that is not 2 to 36.
+    fn new(mut v: u64, negative: bool, radix: i32) -> Option<Self> {
+        if !(2..=36).contains(&radix) {
+            return None;
+        }
+        let radix = radix as u64;
+        let mut d = Digits { text: [0; 64], start: 64 };
+        loop {
+            let digit = (v % radix) as u8;
+            d.push(if digit < 10 { b'0' + digit } else { b'a' + digit - 10 });
+            v /= radix;
+            if v == 0 {
+                break;
+            }
+        }
+        if negative {
+            d.push(b'-');
+        }
+        Some(d)
+    }
+
+    /// Puts `c` in front.
+    fn push(&mut self, c: u8) {
+        self.start -= 1;
+        self.text[self.start] = c;
+    }
+
+    fn text(&self) -> &[u8] {
+        &self.text[self.start..]
+    }
+}
+
+/// Writes ASCII `text` and a terminator to `out`.
 ///
 /// # Safety
-/// `out` has room for the digits, the sign and the terminator (at most 66
-/// units).
-unsafe fn digits<C: Copy + From<u8>>(mut v: u64, negative: bool, radix: u32, out: *mut C) -> *mut C {
-    if !(2..=36).contains(&radix) {
+/// `out` has room for them.
+pub(crate) unsafe fn write<C: Ch + From<u8>>(text: &[u8], out: *mut C) {
+    for (i, &c) in text.iter().enumerate() {
+        // SAFETY: the caller's contract.
+        unsafe { *out.add(i) = C::from(c) };
+    }
+    // SAFETY: as above.
+    unsafe { *out.add(text.len()) = C::NUL };
+}
+
+/// `_itoa` and its kin: a bad radix is EINVAL and gives an empty string.
+///
+/// # Safety
+/// `out` has room for the text and the terminator (at most 65 units).
+unsafe fn unchecked<C: Ch + From<u8>>(digits: Option<Digits>, out: *mut C) -> *mut C {
+    if digits.is_none() {
         set_errno(EINVAL);
-        // SAFETY: room for the terminator.
-        unsafe { *out = C::from(0) };
-        return out;
     }
-    let mut tmp = [0u8; 66];
-    let mut n = 0;
-    loop {
-        let d = (v % u64::from(radix)) as u8;
-        tmp[n] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
-        n += 1;
-        v /= u64::from(radix);
-        if v == 0 {
-            break;
-        }
-    }
-    let mut i = 0;
-    // SAFETY: the caller's buffer is large enough.
-    unsafe {
-        if negative {
-            *out = C::from(b'-');
-            i = 1;
-        }
-        for k in (0..n).rev() {
-            *out.add(i) = C::from(tmp[k]);
-            i += 1;
-        }
-        *out.add(i) = C::from(0);
-    }
+    // SAFETY: the caller's contract.
+    unsafe { write(digits.as_ref().map_or(&[][..], Digits::text), out) };
     out
+}
+
+/// `_itoa_s` and its kin: a bad radix is EINVAL, a text that does not fit
+/// ERANGE; both leave an empty string.
+///
+/// # Safety
+/// `out` is null or has room for `size` units.
+unsafe fn checked<C: Ch + From<u8>>(digits: Option<Digits>, out: *mut C, size: usize) -> i32 {
+    if out.is_null() || size == 0 {
+        return invalid(EINVAL);
+    }
+    // SAFETY: room for at least one unit, and for the text if it fits.
+    unsafe {
+        match digits {
+            None => reset(out, EINVAL),
+            Some(d) if d.text().len() >= size => reset(out, ERANGE),
+            Some(d) => {
+                write(d.text(), out);
+                0
+            }
+        }
+    }
 }
 
 /// Signed conversions use a sign only in base 10; other bases show the
@@ -334,26 +387,30 @@ fn split(v: i64, bits: u32, radix: u32) -> (u64, bool) {
 }
 
 macro_rules! itoa {
-    ($($name:ident $wname:ident($t:ty) = $bits:expr, $signed:expr;)*) => {$(
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(v: $t, out: *mut u8, radix: i32) -> *mut u8 {
-            let (m, neg) = if $signed { split(v as i64, $bits, radix as u32) } else { (v as u64, false) };
-            // SAFETY: the caller's buffer (33 or 65 bytes as documented).
-            unsafe { digits(m, neg, radix as u32, out) }
-        }
-        #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $wname(v: $t, out: *mut u16, radix: i32) -> *mut u16 {
-            let (m, neg) = if $signed { split(v as i64, $bits, radix as u32) } else { (v as u64, false) };
-            // SAFETY: as above.
-            unsafe { digits(m, neg, radix as u32, out) }
-        }
+    ($($name:ident $wname:ident $sname:ident $wsname:ident($t:ty) = $bits:expr, $signed:expr;)*) => {$(
+        itoa!(@ $name $sname u8 $t, $bits, $signed);
+        itoa!(@ $wname $wsname u16 $t, $bits, $signed);
     )*};
+    (@ $name:ident $sname:ident $c:ident $t:ty, $bits:expr, $signed:expr) => {
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $name(v: $t, out: *mut $c, radix: i32) -> *mut $c {
+            let (m, neg) = if $signed { split(v as i64, $bits, radix as u32) } else { (v as u64, false) };
+            // SAFETY: the caller's buffer (33 or 65 units as documented).
+            unsafe { unchecked(Digits::new(m, neg, radix), out) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn $sname(v: $t, out: *mut $c, size: usize, radix: i32) -> i32 {
+            let (m, neg) = if $signed { split(v as i64, $bits, radix as u32) } else { (v as u64, false) };
+            // SAFETY: the caller's buffer of `size` units.
+            unsafe { checked(Digits::new(m, neg, radix), out, size) }
+        }
+    };
 }
 
 itoa! {
-    _itoa _itow(i32) = 32, true;
-    _ltoa _ltow(i32) = 32, true;
-    _ultoa _ultow(u32) = 32, false;
-    _i64toa _i64tow(i64) = 64, true;
-    _ui64toa _ui64tow(u64) = 64, false;
+    _itoa _itow _itoa_s _itow_s(i32) = 32, true;
+    _ltoa _ltow _ltoa_s _ltow_s(i32) = 32, true;
+    _ultoa _ultow _ultoa_s _ultow_s(u32) = 32, false;
+    _i64toa _i64tow _i64toa_s _i64tow_s(i64) = 64, true;
+    _ui64toa _ui64tow _ui64toa_s _ui64tow_s(u64) = 64, false;
 }

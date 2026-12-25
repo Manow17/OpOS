@@ -14,7 +14,7 @@ use crate::misc::invalid;
 use crate::state::{self, EACCES, EINVAL, ENOENT, ERANGE, MAX_PATH};
 use crate::string::{Ch, len};
 use crate::text::{Text, current_directory, filled, full_path, give, put, required, trimmed};
-use crate::{startup, sys};
+use crate::{environment, sys};
 use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -357,7 +357,7 @@ unsafe fn search(name: &[u16], variable: *const u16) -> Option<Vec<u16>> {
         return None;
     }
     // SAFETY: the caller's string; the value stays valid.
-    let folders = unsafe { optional(startup::_wgetenv(variable).cast_const()) };
+    let folders = unsafe { optional(environment::_wgetenv(variable).cast_const()) };
     folders.split(|&c| c == u16::from(b';')).filter(|folder| !folder.is_empty()).find_map(|folder| {
         let mut path = folder.to_vec();
         if !ends_in_separator(&path) {
@@ -526,7 +526,7 @@ unsafe fn tempnam<C: Text>(folder: *const C, prefix: *const C) -> *mut C {
     let is_folder = |name: &Vec<u16>| name[0] != 0 && exists(name) && attributes(name) & DIRECTORY != 0;
     let variable = [b'T', b'M', b'P', 0].map(u16::from);
     // SAFETY: the caller's strings, and one of ours.
-    let (tmp, folder, prefix) = unsafe { (u16::to_wide(startup::_wgetenv(variable.as_ptr())), C::to_wide(folder), C::to_wide(prefix)) };
+    let (tmp, folder, prefix) = unsafe { (u16::to_wide(environment::_wgetenv(variable.as_ptr())), C::to_wide(folder), C::to_wide(prefix)) };
     let mut start = [tmp, folder].iter().find(|f| is_folder(f)).map_or_else(Vec::new, |f| trimmed(f).to_vec());
     if !ends_in_separator(&start) {
         start.push(SEPARATOR);

@@ -15,13 +15,15 @@
 #![no_std]
 #![allow(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;
 use opos_dllmem as _;
 use opos_dllrt as _;
 
-/// What the runtime allocates through Rust (only `type_info::name()`'s
-/// undecorator in opos_rtl does) comes from the C runtime's heap, whose
+/// What the runtime allocates through Rust (only the undecorators of names
+/// do) comes from the C runtime's heap, whose
 /// blocks are 16-byte aligned.
 struct CrtAllocator;
 
@@ -48,6 +50,7 @@ mod guard;
 mod ptd;
 mod rtti;
 mod throw;
+mod undname;
 
 use abi::Record;
 use ptd::ptd;
@@ -252,3 +255,13 @@ pub extern "C" fn __NLG_Dispatch2() {}
 /// See [`__NLG_Dispatch2`].
 #[unsafe(no_mangle)]
 pub extern "C" fn __NLG_Return2() {}
+
+/// `__telemetry_main_invoke_trigger` and `__telemetry_main_return_trigger`:
+/// the start-up code of some compilers calls them around `main` to report
+/// that the program runs; nothing is reported here.
+#[unsafe(no_mangle)]
+pub extern "C" fn __telemetry_main_invoke_trigger(_module: usize) {}
+
+/// See [`__telemetry_main_invoke_trigger`].
+#[unsafe(no_mangle)]
+pub extern "C" fn __telemetry_main_return_trigger(_module: usize) {}

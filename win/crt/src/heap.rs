@@ -219,6 +219,36 @@ pub extern "C" fn _query_new_mode() -> i32 {
     NEW_MODE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// The size of an aligned block: `align` and `offset` must be those it was
+/// allocated with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn _aligned_msize(p: *mut c_void, align: usize, _offset: usize) -> usize {
+    if p.is_null() {
+        crate::misc::invalid(EINVAL);
+        return usize::MAX;
+    }
+    // SAFETY: a block from _aligned_offset_malloc, which allocated the
+    // alignment and a pointer more than the size.
+    let raw = unsafe { size(((p as usize - size_of::<usize>()) as *const usize).read_unaligned() as *const u8) };
+    raw.saturating_sub(align.max(size_of::<usize>()) + size_of::<usize>())
+}
+
+/// `_heapchk`: _HEAPOK, or _HEAPBADNODE when the heap is damaged.
+#[unsafe(no_mangle)]
+pub extern "C" fn _heapchk() -> i32 {
+    const HEAPOK: i32 = -2;
+    const HEAPBADNODE: i32 = -4;
+    // SAFETY: a null block asks for the whole heap.
+    if unsafe { sys::HeapValidate(heap(), 0, core::ptr::null()) } != 0 { HEAPOK } else { HEAPBADNODE }
+}
+
+/// `_heapmin` gives unused memory back to the system: OpOS's heap keeps it
+/// for later allocations.
+#[unsafe(no_mangle)]
+pub extern "C" fn _heapmin() -> i32 {
+    0
+}
+
 /// The heap the runtime allocates from.
 #[unsafe(no_mangle)]
 pub extern "C" fn _get_heap_handle() -> usize {

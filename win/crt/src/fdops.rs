@@ -1,11 +1,9 @@
 //! More on file descriptors: opening with sharing modes (`_sopen_s`),
-//! copies (`_dup`, `_dup2`), pipes, sizes and `_umask`.
-//!
-//! `_locking` is left out: kernel32 has no `LockFile` yet.
+//! copies (`_dup`, `_dup2`), pipes, sizes, locks and `_umask`.
 
 use crate::lowio::{self, FNOINHERIT, FPIPE, FTEXT, O_BINARY, O_CREAT, O_NOINHERIT, O_RDWR, O_TEXT, O_TRUNC, SH_DENYNO};
 use crate::misc::{self, invalid};
-use crate::state::{self, EBADF, EINVAL};
+use crate::state::{self, EBADF, EDEADLOCK, EINVAL};
 use crate::sys;
 use crate::text::{Text, required};
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -159,7 +157,7 @@ pub unsafe extern "C" fn _wcreat(name: *const u16, pmode: i32) -> i32 {
 
 /// A second handle to the same file, which child processes inherit, and
 /// the descriptor's flags for it.
-fn copy_of(fd: i32) -> Result<(usize, u8), i32> {
+pub(crate) fn copy_of(fd: i32) -> Result<(usize, u8), i32> {
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     let from = handle(fd)?;
     let mut copy = 0;
@@ -295,4 +293,54 @@ pub extern "C" fn _filelength(fd: i32) -> i32 {
         // msvcrt.dll gives the lower half.
         _ => Ok(n as i32),
     }))
+}
+
+// --------------------------------------------------------------- locks ----
+
+/// `_locking`: locks `n` bytes from the position on, or lets them go
+/// (`_LK_UNLCK`). `_LK_LOCK` and `_LK_RLCK` try ten times, a second apart,
+/// and fail with EDEADLOCK. As measured, a number below 0 is an invalid
+/// parameter in the UCRT, and a very large one in msvcrt.dll.
+#[unsafe(no_mangle)]
+pub extern "C" fn _locking(fd: i32, mode: i32, n: i32) -> i32 {
+    const LK_UNLCK: i32 = 0;
+    const LK_LOCK: i32 = 1;
+    const LK_RLCK: i32 = 3;
+    const TRIES: u32 = 10;
+    let Ok(h) = handle(fd) else { return -1 };
+    if n < 0 && state::ucrt() {
+        invalid(EINVAL);
+        return -1;
+    }
+    let mut here = 0i64;
+    // SAFETY: the descriptor's handle and our variable.
+    unsafe {
+        if sys::SetFilePointerEx(h, 0, &mut here, 1) == 0 {
+            last_error();
+            return -1;
+        }
+        let (low, high) = (here as u32, (here >> 32) as u32);
+        if mode == LK_UNLCK {
+            if sys::UnlockFile(h, low, high, n as u32, 0) != 0 {
+                return 0;
+            }
+        } else {
+            let waits = mode == LK_LOCK || mode == LK_RLCK;
+            for attempt in 1.. {
+                if sys::LockFile(h, low, high, n as u32, 0) != 0 {
+                    return 0;
+                }
+                if !waits {
+                    break;
+                }
+                if attempt == TRIES {
+                    state::set_errno(EDEADLOCK);
+                    return -1;
+                }
+                sys::Sleep(1000);
+            }
+        }
+    }
+    last_error();
+    -1
 }

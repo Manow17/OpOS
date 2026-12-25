@@ -23,7 +23,7 @@ pub const STRUNCATE: i32 = 80;
 ///
 /// # Safety
 /// `dst` is writable.
-unsafe fn reset<C: Ch>(dst: *mut C, e: i32) -> i32 {
+pub(crate) unsafe fn reset<C: Ch>(dst: *mut C, e: i32) -> i32 {
     // SAFETY: the caller's contract.
     unsafe { *dst = C::NUL };
     invalid(e)
