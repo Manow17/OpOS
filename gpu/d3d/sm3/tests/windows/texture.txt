@@ -1,0 +1,15 @@
+flat 48e5d3cce5de7450 #80205aefee23cde8
+cube 811811a8e0eb3c5c #490490e2277ea8e2
+volume 58d05431aa378b61 #ed44cdbee6d7e3f2
+swizzled 4371137a729d0117 #911fae983d5bcf2a
+divided b3e15bb1a6869948 #84de83157fc66cd5
+divided-volume e510b0bd6697bf57 #dc4dea3ca27caedb
+divided-cube 6a5fff484893523a #490490e2277ea8e2
+biased 143267181f5897c8 #80205aefee23cde8
+exact 6ba143b5225479da #75f41fef3082f363
+exact-cube d6520621df629f40 #892a443b93571dab
+exact-volume 06026f0c880f05d1 #282057c515b89072
+slopes 8b74e533dcd9054b #923e1a84994e9b98
+slopes-volume 1323dd59f88c337c #356aca6683169aab
+predicated 3ad47b2b64462f9a #96bb0ed20adf6c6d
+divided-more 84fa7f599a6864cc #84de83157fc66cd5

@@ -1,0 +1,7 @@
+first f5c9d36a89e7416b ,=,=,= 3e04848,3f75f5f5,3f1b9ba,3ef6f6f 3d50d1,3df8f9,3f3fbfc,3f48c8c9 3f00808,3f32b2b,3d40c1,3e3cbcc 3f1e9ea,3f6feff,3f1d9da,3ebabac 3ec0c0c,3f3ababb,3f1a9a9b,3efafb 3e82828,3f24a4a5,3da0a0a,3e1c9ca ,=,=,=
+second 9b192b9d02946353 ,=,=,= 3ef2f2f,3c808,3eb4b4b,3ededee 3f1b9ba,3f5ddde,3f4dcdd,3ec0c0c 3f10909,3f4cccd,3f23a3a,3c40c 3d50d1,3f2fafb,3eacacb,3f4acacb 3e24a4a,3f32b2b,3efafb,3e9898a 3f5cdce,3db0b0b,3f11919,3f5edee ,=,=,=
+flat 5cecb4efa12ed34c ,=,=,= 3f2ac2b,3defe8a,,3f8 3e9042a,3f77ac48,,3f8 3dd14d,3f5718a5,,3f8 3f7b7fb8,3f3157e,,3f8 3f6a484,3ee2115,,3f8 3ea17a2,3f72aa6,,3f8 ,=,=,=
+matrix b367d33ef34cbea1 ,=,=,= 3f2ac2b,3defe8a,,3f8 3e9042a,3f77ac48,,3f8 3dd14d,3f5718a5,,3f8 3f7b7fb8,3f3157e,,3f8 3f6a484,3ee2115,,3f8 3ea17a2,3f72aa6,,3f8 ,=,=,=
+projected 615abc796bb885c6 ,=,=,= 3f4,3f,=,3f8 ,3f4,3f,3f8 3f,=,=,3f8 ,3e8,3f,3f8 3e8,=,3f,3f8 3f,3e8,3f,3f8 ,=,=,=
+fog-alpha 7f8da045317f290a ,=,=,= 3e024,3f0f592,3ef451b,3ef6f6f 3dc78e5,3e4f1d7,3f04481,3f48c8c9 3e05099,3e8331e,3ebec4d,3e3cbcc 3f04542,3f4b6c1,3f10e336,3ebabac 3e4d196,3ec9824,3ee3761,3efafb 3e73ded,3f17a6b6,3def9e5,3e1c9ca ,=,=,=
+fog-depth 818e26568ba4c87b ,=,=,= 3e041dc,3f63ca3,3f15af49,3ef6f6f 3d86ed5,3e16fd6,3f2cacb,3f48c8c9 3ec72d9,3f105d2b,3e15623,3e3cbcc 3ed80b4,3f29a9aa,3f051eb9,3ebabac 3e80808,3efafb,=,= 3e35825,3ed0d0d,3e83b6f,3e1c9ca ,=,=,=
