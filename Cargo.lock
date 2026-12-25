@@ -320,6 +320,7 @@ dependencies = [
  "opos-gputypes",
  "opos-hda",
  "opos-hid",
+ "opos-hlsl",
  "opos-http",
  "opos-inflate",
  "opos-net",
@@ -445,6 +446,17 @@ dependencies = [
 [[package]]
 name = "opos-hive"
 version = "0.1.0"
+
+[[package]]
+name = "opos-hlsl"
+version = "0.1.0"
+dependencies = [
+ "opos-dxbc",
+ "opos-dxcontainer",
+ "opos-gputypes",
+ "opos-shader",
+ "opos-shader-passes",
+]
 
 [[package]]
 name = "opos-http"
@@ -907,6 +919,13 @@ dependencies = [
  "opos-font",
  "opos-gfx",
  "opos-winabi",
+]
+
+[[package]]
+name = "opos-tess"
+version = "0.1.0"
+dependencies = [
+ "opos-gputypes",
 ]
 
 [[package]]

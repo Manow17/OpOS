@@ -1,0 +1,13 @@
+[package]
+name = "opos-tess"
+description = "Cuts patches of Direct3D 11 and 12 into points and primitives, as WARP does (no_std)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-gputypes = { path = "../types" }

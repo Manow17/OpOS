@@ -26,6 +26,7 @@ opos-dxcontainer = { path = "../../gpu/d3d/container" }
 opos-dxbc = { path = "../../gpu/d3d/dxbc" }
 opos-dxil = { path = "../../gpu/d3d/dxil" }
 opos-sm3 = { path = "../../gpu/d3d/sm3" }
+opos-hlsl = { path = "../../win/d3d/hlsl" }
 
 [[bin]]
 name = "opos-fuzz"

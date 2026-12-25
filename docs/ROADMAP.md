@@ -2528,16 +2528,16 @@ window on it or draws with its graphics card.
 
 1. **The design and the plan.** *Done.* The section in ARCHITECTURE.md, this plan,
    the change to the shader form.
-2. **Direct3D 10 and 11's shaders.** *Running.* `opos-dxcontainer`: the
+2. **Direct3D 10 and 11's shaders.** *Done.* `opos-dxcontainer`: the
    container, its checksum, its signatures. `opos-dxbc`: shader models 4.0 to
    5.1 with all six stages, into the form.
    *Exit:* host tests: the same bytecode on WARP and in the interpreter, exact
    operations bit for bit; mutated containers give errors, no panic.
    *Joined* (8, 10, 11): what `plain` refuses today.
-3. **Direct3D 12's shaders.** *Running.* `opos-dxil`: LLVM's bitcode as DXIL uses
+3. **Direct3D 12's shaders.** *Done.* `opos-dxil`: LLVM's bitcode as DXIL uses
    it, its flow made structured, its operations up to model 6.6.
    *Exit* and *Joined* as 2.
-4. **Direct3D 9's shaders and fixed functions.** *Running.* `opos-sm3`: models 1.1
+4. **Direct3D 9's shaders and fixed functions.** *Done.* `opos-sm3`: models 1.1
    to 3.0, and shaders written for the fixed functions' states.
    *Exit:* against the reference device's pictures and numbers.
 5. **Game Mode and full-screen pictures.** *Running.* The kernel's part, the
