@@ -10,7 +10,7 @@
 use super::adapter::Slot;
 use super::memory::Bindings;
 use super::queue::Queue;
-use super::{Space, abi, fits, get, memory, nothing, owns_display, put, queue};
+use super::{Space, abi, fits, get, memory, nothing, owns_display, pace, put, queue};
 use crate::mm::pmm;
 use crate::ntstatus::*;
 use crate::proc::Process;
@@ -18,7 +18,7 @@ use crate::sched::Mutex;
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 /// Most devices a process may have at a time.
 const MAX_DEVICES: usize = 64;
@@ -35,6 +35,8 @@ pub struct Device {
     /// Jobs its queues have not ended.
     pub(super) jobs: AtomicUsize,
     state: SpinLock<abi::DeviceState>,
+    /// PRIORITY's, for its queues.
+    level: AtomicI32,
 }
 
 static DEVICES: SpinLock<Vec<Arc<Device>>> = SpinLock::new(Vec::new());
@@ -59,6 +61,7 @@ impl Device {
             queues: SpinLock::new(Vec::new()),
             jobs: AtomicUsize::new(0),
             state: SpinLock::new(abi::DeviceState { state: abi::DEVICE_WELL, queue: 0, address: 0 }),
+            level: AtomicI32::new(0),
         });
         {
             let mut devices = DEVICES.lock();
@@ -78,6 +81,24 @@ impl Device {
 
     pub fn is_on(&self, slot: &Slot) -> bool {
         core::ptr::eq(self.slot, slot)
+    }
+
+    pub fn level(&self) -> i32 {
+        self.level.load(Ordering::Relaxed)
+    }
+
+    /// PRIORITY: whose jobs go first (see [`pace`]).
+    fn prioritize(&self, how: &abi::Priority) -> Result<(), NtStatus> {
+        match how.what {
+            abi::PRIORITY_CLASS => pace::set_class(self.pid, how.value),
+            abi::PRIORITY_LEVEL if pace::is_level(how.value) => {
+                self.level.store(how.value, Ordering::Relaxed);
+                self.queues().iter().for_each(|q| q.pace.set_level(how.value));
+                pace::refresh();
+                Ok(())
+            }
+            _ => Err(INVALID_PARAMETER),
+        }
     }
 
     pub fn queues(&self) -> Vec<Arc<Queue>> {
@@ -227,6 +248,12 @@ impl Device {
                 let how = get(data)?;
                 nothing(reply)?;
                 self.submit(p, &how)?;
+                Ok(0)
+            }
+            abi::PRIORITY => {
+                let how = get(data)?;
+                nothing(reply)?;
+                self.prioritize(&how)?;
                 Ok(0)
             }
             abi::STATE => {

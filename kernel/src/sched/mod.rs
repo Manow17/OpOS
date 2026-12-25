@@ -11,7 +11,8 @@
 //!   a queued thread moves to a CPU that runs something less important.
 //! * Priorities change at any moment and pass from those who wait for a
 //!   mutex to its holder; starved threads get a boost; multimedia threads
-//!   have a bounded share of each CPU (all in `priority`).
+//!   have a bounded share of each CPU (all in `priority`). While a game
+//!   runs, what programs in the background do counts for less (`favour`).
 //!
 //! Context switches happen with interrupts disabled. A thread is preemptible
 //! exactly when its interrupt flag is set (holding a spinlock clears it).
@@ -19,6 +20,7 @@
 
 pub mod bench;
 pub mod class;
+pub mod favour;
 mod mutex;
 mod priority;
 mod runqueue;
@@ -26,7 +28,7 @@ pub mod thread;
 pub mod wait;
 
 pub use mutex::{Mutex, MutexGuard};
-pub use priority::{STARVED_MS, set_base_priority, set_multimedia};
+pub use priority::{STARVED_MS, Standing, set_base_priority, set_multimedia, set_standing};
 pub use thread::{State, Thread};
 pub use wait::{Semaphore, WaitQueue, WaitResult, block_releasing};
 

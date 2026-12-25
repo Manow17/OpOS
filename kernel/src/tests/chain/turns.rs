@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 fn present(serial: u64, interval: u32) -> Present {
-    Present { serial, buffer: serial as u32 % 3, interval, damage: Vec::new() }
+    Present { serial, buffer: serial as u32 % 3, interval, flips: true, damage: Vec::new() }
 }
 
 /// Accepts a present that is ready in frame `now`.
@@ -135,6 +135,7 @@ fn draw(to: &mut Canvas, from: &Canvas, damage: &[Rect]) {
 struct Known {
     serial: u64,
     interval: u32,
+    flips: bool,
     ready: Option<u64>,
     /// When its turn came, and until when it stays.
     turn: Option<(u64, u64)>,
@@ -157,8 +158,10 @@ fn one_model(random: &mut Random) -> TestResult {
     let mut canvas: Canvas = [0; SIDE * SIDE];
     let mut screen: Canvas = [0; SIDE * SIDE];
     let (mut now, mut told, mut kept, mut released, mut freed) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    // Those the screen reads itself.
+    let mut scanned: Vec<u64> = Vec::new();
     for _ in 0..400 {
-        match random.below(9) {
+        match random.below(11) {
             0..=2 => {
                 let serial = all.last().map_or(0, |k| k.serial) + 1 + random.below(3) as u64;
                 let damage: Vec<Rect> = (0..random.below(4))
@@ -169,12 +172,13 @@ fn one_model(random: &mut Random) -> TestResult {
                     })
                     .collect();
                 let interval = random.below(4) as u32;
+                let flips = random.below(4) > 0;
                 let waiting = all.iter().filter(|k| k.turn.is_none()).count();
-                let taken = t.accept(Present { serial, buffer: 0, interval, damage: damage.clone() });
+                let taken = t.accept(Present { serial, buffer: 0, interval, flips, damage: damage.clone() });
                 check!(taken.is_ok() == (waiting < 4), "{waiting} wait, and {serial}: {taken:?}");
                 if taken.is_ok() {
                     draw(&mut canvas, &[serial; SIDE * SIDE], &damage);
-                    all.push(Known { serial, interval, ready: None, turn: None, canvas });
+                    all.push(Known { serial, interval, flips, ready: None, turn: None, canvas });
                 }
             }
             3 | 4 => {
@@ -194,6 +198,15 @@ fn one_model(random: &mut Random) -> TestResult {
                     kept = kept.max(up_to);
                 }
             }
+            8 => {
+                let serial = told.saturating_sub(random.below(2) as u64);
+                let may = told > kept && serial == told && all.iter().any(|k| k.serial == serial && k.flips);
+                check!(t.scan(serial, 0) == may, "serial {serial}, of {told} told and {kept} kept");
+                if may {
+                    scanned.push(serial);
+                }
+            }
+            9 if !scanned.is_empty() => t.scan_over(scanned.swap_remove(random.below(scanned.len()))),
             _ if random.below(10) == 0 => {
                 t.forget();
                 (told, kept, released) = (0, 0, 0);
@@ -234,6 +247,8 @@ fn one_model(random: &mut Random) -> TestResult {
         }
         let left = had.len().checked_sub(2).map_or(0, |i| had[i].serial);
         let free = if told > kept { left.min(kept) } else { left };
+        let free = scanned.iter().fold(free, |free, s| free.min(s - 1));
+        check!(t.on_screen() != scanned.is_empty());
         check!(t.free() == free, "frame {now}: free up to {}, not {free}", t.free());
         check!(free >= freed, "a picture that was free is not");
         freed = free;

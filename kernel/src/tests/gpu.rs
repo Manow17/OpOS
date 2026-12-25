@@ -13,6 +13,7 @@ mod calls;
 mod fences;
 mod jobs;
 mod memory;
+mod pace;
 mod recovery;
 pub mod rig;
 
@@ -96,6 +97,11 @@ pub const TESTS: Tests = &[
     ("gpu_jobs_in_turns", over_the_test_engine!(jobs::in_turns)),
     ("gpu_random_graphs", over_the_test_engine!(jobs::random_graphs)),
     ("gpu_a_job_behind_long_ones", over_the_test_engine!(jobs::behind_long_ones)),
+    ("gpu_higher_goes_first", over_the_test_engine!(pace::higher_goes_first)),
+    ("gpu_desktop_is_not_held", over_the_test_engine!(pace::desktop_is_not_held)),
+    ("gpu_waits_without_work", over_the_test_engine!(pace::waits_without_work)),
+    ("gpu_starves_nobody", over_the_test_engine!(pace::starves_nobody)),
+    ("gpu_standings_change", over_the_test_engine!(pace::changes)),
     ("gpu_memory_let_go", over_the_test_engine!(memory::let_go)),
     ("gpu_memory_closed_under_a_job", over_the_test_engine!(memory::closed_under_a_job)),
     ("gpu_addresses_like_a_model", memory::like_a_model),

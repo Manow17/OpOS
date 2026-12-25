@@ -5,7 +5,7 @@
 //! ```text
 //!  a handle ── OPEN ──► a device           device.rs
 //!                        ├── memory and addresses  memory.rs
-//!                        ├── queues and jobs       queue.rs
+//!                        ├── queues and jobs       queue.rs, whose first: pace.rs
 //!                        └── chains                chain.rs
 //!  fences, shared by handle                fence.rs
 //!  adapters, figures, recovery             adapter.rs
@@ -20,7 +20,7 @@
 //! keep one program out of another's memory.
 //!
 //! **Locks**, in this order: the window manager's; the table of devices; a
-//! device's; a queue's; a chain's; a fence's; an engine's own. The waits
+//! device's; a queue's; a gate's (pace.rs); a chain's; a fence's; an engine's own. The waits
 //! that sleep (a device's bindings, a queue's order) come before the
 //! spinlocks. Nobody holds one while a function given to [`fence::Fence::when`]
 //! runs.
@@ -30,6 +30,7 @@ pub mod chain;
 pub mod device;
 pub mod fence;
 pub mod memory;
+pub mod pace;
 pub mod queue;
 pub mod share;
 pub mod test;
@@ -40,6 +41,7 @@ pub use {fence::fence_of, memory::memory_of, worker::later};
 pub use opos_winabi::gpu as abi;
 
 use crate::fwcfg;
+use crate::gui::gamemode;
 use crate::ntstatus::*;
 use crate::proc::Process;
 use crate::proc::handle::Object;
@@ -190,6 +192,7 @@ pub fn process_ending(pid: u32) {
         }
     }
     adapter::forget_process(pid);
+    pace::forget_process(u64::from(pid));
 }
 
 impl Handle {
@@ -241,8 +244,16 @@ pub fn ioctl(h: &Handle, p: &Arc<Process>, code: u32, data: &[u8], reply: &mut [
             Ok(0)
         }
         abi::FENCE | abi::VALUE | abi::SIGNAL | abi::WAIT | abi::EVENT => fence::ioctl(&h.waits, p, code, data, reply),
-        abi::MEMORY | abi::BIND | abi::QUEUE | abi::SUBMIT | abi::STATE => h.device(p)?.ioctl(p, code, data, reply),
-        abi::CHAIN | abi::PRESENT | abi::SHOWN | abi::RELEASE | abi::LOOK => chain::ioctl(h, p, code, data, reply),
+        abi::MEMORY | abi::BIND | abi::QUEUE | abi::SUBMIT | abi::STATE | abi::PRIORITY => h.device(p)?.ioctl(p, code, data, reply),
+        abi::CHAIN | abi::PRESENT | abi::SHOWN | abi::RELEASE | abi::LOOK | abi::SCAN | abi::PLACES => chain::ioctl(h, p, code, data, reply),
+        // Anyone may ask: every program may open every other here and list them
+        // all, so this tells nothing new; and Task Manager runs as any program.
+        abi::GAME => {
+            nothing(data)?;
+            fits::<abi::Game>(reply)?;
+            let g = gamemode::game();
+            put(reply, &abi::Game { process: g.map_or(0, |g| g.pid), since: g.map_or(0, |g| g.since) })
+        }
         _ => Err(INVALID_DEVICE_REQUEST),
     }
 }

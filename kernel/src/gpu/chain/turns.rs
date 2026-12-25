@@ -8,6 +8,9 @@
 //!             reached and its turn   has its turn     compositor is done
 //!             has come
 //! ```
+//!
+//! A picture the screen reads itself is not free before the screen says so,
+//! whatever the compositor has released.
 
 use alloc::vec::Vec;
 use opos_winabi::gpu::MAX_RECTS;
@@ -23,6 +26,8 @@ pub struct Present {
     pub buffer: u32,
     /// Frames it stays at least.
     pub interval: u32,
+    /// The screen may show it itself.
+    pub flips: bool,
     /// What it changes of the one before; empty: everything.
     pub damage: Vec<Rect>,
 }
@@ -53,6 +58,7 @@ struct Waiting {
 struct Current {
     serial: u64,
     buffer: u32,
+    flips: bool,
     /// The frame from which another may take its place.
     until: u64,
 }
@@ -65,12 +71,15 @@ pub struct Turns {
     last: u64,
     /// Of the last one whose place another took.
     left: u64,
-    /// The newest the compositor was told of.
+    /// The newest the compositor was told of, and what it was.
     told: u64,
+    told_of: Option<(u32, bool)>,
     /// The compositor has none up to it.
     kept: u64,
     /// The newest it released: it has drawn what came before.
     released: u64,
+    /// Those the screen reads itself, one for each time it was given them.
+    scanned: Vec<u64>,
     /// The newest that changed everything.
     everything: u64,
     /// What those after `everything` and `released` changed.
@@ -126,7 +135,7 @@ impl Turns {
             self.changes(p.serial, &p.damage);
             // One of interval 0 does not stay: the newest wins.
             let until = if p.interval == 0 { now } else { from.saturating_add(u64::from(p.interval)) };
-            if let Some(old) = self.current.replace(Current { serial: p.serial, buffer: p.buffer, until }) {
+            if let Some(old) = self.current.replace(Current { serial: p.serial, buffer: p.buffer, flips: p.flips, until }) {
                 self.left = old.serial;
             }
             changed = true;
@@ -161,6 +170,7 @@ impl Turns {
             self.kept = c.serial - 1;
         }
         self.told = c.serial;
+        self.told_of = Some((c.buffer, c.flips));
         // (It may have let go of this one before.)
         self.released = self.released.min(c.serial - 1);
         let damage = if self.everything > self.released { Vec::new() } else { self.damage.iter().map(|d| d.1).collect() };
@@ -180,6 +190,28 @@ impl Turns {
         true
     }
 
+    /// The screen is to read the picture `serial` itself, the one the
+    /// compositor was told of last and still has; whether it may.
+    pub fn scan(&mut self, serial: u64, buffer: u32) -> bool {
+        let may = self.held() && self.told == serial && self.told_of == Some((buffer, true));
+        if may {
+            self.scanned.push(serial);
+        }
+        may
+    }
+
+    /// The screen has let go of what [`scan`](Self::scan) gave it.
+    pub fn scan_over(&mut self, serial: u64) {
+        if let Some(i) = self.scanned.iter().position(|s| *s == serial) {
+            self.scanned.swap_remove(i);
+        }
+    }
+
+    /// Whether the screen reads one of its pictures.
+    pub fn on_screen(&self) -> bool {
+        !self.scanned.is_empty()
+    }
+
     /// Whether the compositor has pictures.
     pub fn held(&self) -> bool {
         self.told > self.kept
@@ -196,12 +228,13 @@ impl Turns {
 
     /// The serial up to which the pictures are the program's again.
     pub fn free(&self) -> u64 {
-        if self.held() { self.left.min(self.kept) } else { self.left }
+        let kept = if self.held() { self.left.min(self.kept) } else { self.left };
+        self.scanned.iter().fold(kept, |free, s| free.min(s - 1))
     }
 
-    /// Whether only the compositor keeps pictures from the program.
+    /// Whether the compositor keeps pictures from the program.
     pub fn withheld(&self) -> bool {
-        self.free() < self.left
+        self.held() && self.kept < self.left
     }
 
     /// The chain is over: none waits or shows any more.

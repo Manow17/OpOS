@@ -6,6 +6,7 @@
 //! lock: none is missed.
 
 use super::{Process, Thread};
+use crate::gui::gamemode;
 use crate::sched::{self, class};
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -110,9 +111,11 @@ impl Process {
     }
 
     /// A thread about to join the process (the caller holds the threads
-    /// lock): the process's base priority, level NORMAL.
+    /// lock): the process's base priority, level NORMAL, held back if the
+    /// process is.
     pub(super) fn adopt(&self, t: &Thread) {
         self.apply(t, 0);
         t.no_boost.store(self.no_boost(), Ordering::Relaxed);
+        gamemode::newcomer(self, t);
     }
 }

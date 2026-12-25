@@ -8,13 +8,14 @@
 
 use super::turns::{Picture, Present, Refused, Turns};
 use crate::arch::cpu;
-use crate::gpu::abi::{Look, NewChain, Shown};
+use crate::gpu::abi::{Look, NewChain, Scan, Shown};
 use crate::gpu::device::Device;
 use crate::gpu::fence::{Fence, Waits};
 use crate::gpu::share::Share;
 use crate::gui::paint;
-use crate::gui::wm::{WM, WS_VISIBLE};
-use crate::gui::display;
+use crate::gui::wm::WM;
+use crate::gui::display::Layout;
+use crate::gui::{display, gamemode};
 use crate::mm::section::DataSection;
 use crate::ntstatus::*;
 use crate::sched::{self, WaitQueue, WaitResult};
@@ -65,6 +66,11 @@ pub fn find(id: u32) -> Option<Arc<Chain>> {
     CHAINS.lock().iter().find(|c| c.id == id).cloned()
 }
 
+/// The chains and their windows.
+pub fn windows() -> Vec<(u32, u64)> {
+    CHAINS.lock().iter().map(|c| (c.id, c.window)).collect()
+}
+
 /// How many there are (for the self-tests).
 pub fn count() -> usize {
     CHAINS.lock().len()
@@ -87,9 +93,13 @@ pub fn device_ending(device: &Arc<Device>) {
 /// Stands in for the display's owner in the self-tests; 0: nobody does.
 pub static STAND_IN: AtomicU64 = AtomicU64::new(0);
 
-/// Whether the process shows the desktop.
+/// The process that shows the desktop; 0: none does.
+pub fn looker() -> u64 {
+    display::owner().unwrap_or_else(|| STAND_IN.load(Ordering::Acquire))
+}
+
 pub fn looks(pid: u64) -> bool {
-    display::owner().unwrap_or_else(|| STAND_IN.load(Ordering::Acquire)) == pid
+    looker() == pid
 }
 
 // ------------------------------------------------------- frames ----------
@@ -254,6 +264,37 @@ impl Chain {
         self.memory.get(how.buffer as usize).cloned().ok_or(INVALID_PARAMETER)
     }
 
+    /// The display shows the picture itself (SCAN).
+    pub(super) fn scan(self: &Arc<Self>, pid: u64, how: &Scan) -> Result<(), NtStatus> {
+        let display = display::get().ok_or(NOT_SUPPORTED)?;
+        let rects = how.damage.get(..how.count as usize).ok_or(INVALID_PARAMETER)?;
+        let size = [self.how.width, self.how.height];
+        let info = display.info(false);
+        if size != [info.width, info.height] {
+            return Err(NOT_SUPPORTED);
+        }
+        let section = self.section(&Look { chain: how.chain, buffer: how.buffer })?;
+        let gone = Fence::new(0);
+        let layout = Layout { offset: self.how.offset[how.buffer as usize], stride: self.how.stride, format: self.how.format };
+        let picture = display::Present::new(section, layout, size, rects, how.frame, Some((gone.clone(), 1)))?;
+        {
+            let mut s = self.state.lock();
+            if s.looker != pid || !s.turns.scan(how.serial, how.buffer) {
+                return Err(INVALID_PARAMETER);
+            }
+        }
+        // Whatever becomes of the picture, dropping it signals the fence;
+        // perhaps with the display's locks held, so the clock's thread does
+        // what follows.
+        let (chain, serial) = (self.clone(), how.serial);
+        let over = move || {
+            chain.state.lock().turns.scan_over(serial);
+            look_at(0);
+        };
+        gone.when(1, Box::new(over));
+        display.present_memory(picture, None, proc::current_killed)
+    }
+
     /// No present is taken or waits any more. (With the window manager's
     /// lock held or not; `settle` follows.)
     fn close(&self) {
@@ -299,7 +340,7 @@ impl Chain {
             let turn = s.turns.next().map(frame_start);
             let life = s.turns.withheld().then(|| cpu::rdtsc() + time::us_to_ticks(LIFE_US));
             let next = turn.into_iter().chain(life).min();
-            (changed, s.over, s.over && !s.turns.held(), s.turns.free(), next)
+            (changed, s.over, s.over && !s.turns.held() && !s.turns.on_screen(), s.turns.free(), next)
         };
         if changed {
             self.show();
@@ -325,8 +366,16 @@ impl Chain {
             let mut wm = WM.lock();
             let Some(w) = wm.get_mut(self.window) else { return };
             let Some(old) = w.chains.show(self) else { return };
-            if w.style & WS_VISIBLE != 0 {
+            let h = w.hwnd;
+            if wm.visible(h) {
+                // (A top-level window shows once it has something: a picture
+                // inside it may be all there is.)
+                let root = wm.root(h);
+                if root != h && let Some(s) = wm.get_mut(u64::from(root)).and_then(|w| w.surface.as_mut()) {
+                    s.drawn = true;
+                }
                 paint::changed();
+                gamemode::presented(&wm, self.window);
             }
             old
         };
@@ -403,6 +452,7 @@ fn look_at(at: u64) {
 fn start_clock() {
     if !STARTED.swap(true, Ordering::AcqRel) {
         sched::spawn_with("gpu-chains", PRIORITY, None, clock);
+        gamemode::start();
     }
 }
 
