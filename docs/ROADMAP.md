@@ -2570,6 +2570,8 @@ window on it or draws with its graphics card.
    numbers, `InputAt`, `Samples`, the least mip, 64-bit atomics, the stencil
    reference, barycentrics, and stop at `Call::stop`. `InputOf`, `PointOf`
    and `Emit` in the interpreter and the compiler, over a harness of their own.
+   Each operation that works leaves the refusals that hold it back today:
+   `plain`, `interpret`, `optimize` and `opos-soft`'s `program`.
    *Side by side:* the interpreter and random shaders; the passes; the
    compiler; pixel shaders.
    *Exit:* random shaders with the new words give the same bits in the
@@ -2654,7 +2656,7 @@ window on it or draws with its graphics card.
     presenting.
     *Exit:* some 150 pictures against the reference device, or against the
     same picture drawn by Direct3D 11 on WARP where that device cannot judge.
-    *Joined* (4, 10, 13): sprites; full screen lost and found.
+    *Joined* (4, 10, 13): fill mode POINT; full screen lost and found.
 18. **Direct3D 12: the device and its objects.** Creation, capabilities, heaps,
     resources, descriptors, root signatures (text and bytes), pipelines and
     their library, queues, fences, query heaps, removal.

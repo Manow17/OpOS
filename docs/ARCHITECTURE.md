@@ -9000,9 +9000,8 @@ as the picture: games try things and read what comes back.
   reads every output: no store to an output passes it.
 * **Slots.** Direct3D's registers are slots 0 to 31; what the rasterizer reads
   (position, clip distances, layer) has slots of its own behind them. `link`
-  joins two stages: it drops what nobody reads, gives what is missing
-  its default ((0,0,0,1) in Direct3D 9, 0 later) and packs the rest into
-  the rasterizer's 32.
+  joins two stages: it drops what nobody reads, gives 0 for what is missing
+  (in Direct3D 9 too: measured) and packs the rest into the rasterizer's 32.
 * **Compiling is apart from pipelines.** A back end compiles a shader once
   (`Backend::code`), whatever states it is used with; a pipeline is then a
   matter of microseconds. Direct3D 9 and 11 choose states before every draw, so
@@ -9173,12 +9172,14 @@ bookkeeping and forgiveness.
 * **What it is on the layer:** render, sampler and texture-stage states are a
   key; part of it goes into the pipeline, part into the shader (alpha test,
   fog, fixed functions, formats that need work after the filter), part into
-  root words (reference values, fog's numbers). Shaders with states in them
+  a block of device state that the shaders read as a second constant buffer
+  (reference values, fog's numbers, the viewport, clip planes). Shaders with states in them
   are made when first drawn, by a worker if a frame can wait.
 * **Constants:** a buffer for each stage in the ring, up to the highest
   register the shader reads, written when something changed.
-* **Pixels lie half a pixel elsewhere**: middles at whole coordinates. The
-  viewport moves by +0.5 and a scissor keeps to its old edge.
+* **Pixels lie half a pixel elsewhere**: middles at whole coordinates. **The
+  translated vertex shader moves the position**, by numbers in the block of
+  state; the runtime gives the viewport as it is and never moves it again.
 * **Formats:** what a graphics card of today refuses is refused (R8G8B8, P8,
   D32); L8, A8L8, A2R10G10B10 are swizzles; a channel the format lacks reads 1.
   sRGB is by a second view.
@@ -9192,8 +9193,10 @@ bookkeeping and forgiveness.
   resource, state block or query is held.
 * **State blocks** record exactly the states Windows's do (103, 62 and 45 of
   them); SetRenderTarget(0) resets the viewport and scissor.
-* **Sprites and point fill** use a geometry shader that the runtime
-  writes. **Copies** go only where they may; a stretched one is a draw.
+* **Point sprites** need no stage of their own: the vertex shader hands on
+  the square's corner and 1 / its size, flat, in slot 12, and the pixel shader
+  works out the coordinates. Only fill mode POINT uses a geometry shader that
+  the runtime writes. **Copies** go only where they may; a stretched one is a draw.
 * **Windows and full screen** through the same chains as DXGI, the older
   kinds; `FLIPEX` the newer. 9Ex: no lost device, no managed pool.
 * **Left out:** texture-coordinate wrap (WRAP0 to 15), software vertex
@@ -9501,9 +9504,9 @@ pub struct Key { pub bindings: Arc<[Binding]>, pub zero: Option<u32>, pub data: 
 pub struct Pending { state: () }
 impl Pending { pub fn wait(&self) -> Result<Arc<Ready>, Refused>; }
 
-/// Drops outputs nobody reads, gives what is missing its default, packs
-/// the rest into the rasterizer's 32 slots.
-pub fn link(from: &Shader, to: &Shader, defaults: [f32; 4]) -> (Shader, Shader);
+/// Drops outputs nobody reads, gives 0 for what is missing, packs the
+/// rest into the rasterizer's 32 slots.
+pub fn link(from: &Shader, to: &Shader) -> (Shader, Shader);
 
 /// Everything that chooses a pipeline, equal bit for bit.
 pub struct Pipelines { list: () }
