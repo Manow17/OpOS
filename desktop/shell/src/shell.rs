@@ -19,7 +19,9 @@
 //!   foreground window. It tells the compositor where each window's icon
 //!   is, so a window minimizes into its icon and is restored out of it
 //!   (SH_SET_MIN_RECT). The work area is the screen less the dock's room
-//!   (SPI_SETWORKAREA), so maximized and snapped windows leave it free;
+//!   (SPI_SETWORKAREA), so maximized and snapped windows leave it free.
+//!   While a window in front covers the whole screen (the shell hook's
+//!   `HSHELL_OPOS_FULLSCREEN`) the dock is away;
 //! * the launcher: topmost glass above the dock, opened by the Win key
 //!   alone or the dock's button. Typing filters the programs
 //!   (`programs.rs`); Up and Down choose, Enter or a click starts one; Esc
@@ -118,6 +120,7 @@ const HWND_BROADCAST: usize = 0xFFFF;
 const SMTO_ABORTIFHUNG: u32 = 2;
 const HWND_TOPMOST: usize = usize::MAX;
 const SW_HIDE: i32 = 0;
+const SW_SHOWNOACTIVATE: i32 = 4;
 
 const WM_ACTIVATE: u32 = 0x0006;
 const WM_PAINT: u32 = 0x000F;
@@ -533,6 +536,12 @@ impl Shell {
         match code {
             ua::HSHELL_OPOS_SOUND => {
                 opos_sounds::play(&beep(h as u32));
+                return;
+            }
+            ua::HSHELL_OPOS_FULLSCREEN => {
+                // SAFETY: a plain call.
+                unsafe { ShowWindow(self.dock, if h == 0 { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+                say!("opshell: the dock is {}", if h == 0 { "back" } else { "away" });
                 return;
             }
             ua::HSHELL_WINDOWCREATED => self.add_window(h),

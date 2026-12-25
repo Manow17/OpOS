@@ -173,3 +173,38 @@ pub const DISPLAY_SIZE_OPEN: i32 = 260;
 pub const DISPLAY_MESSAGE: [i32; 4] = [MARGIN, 120, CLIENT.0 - MARGIN, 120 + LINE];
 pub const DISPLAY_APPLY: [i32; 4] = RESTORE;
 pub const DISPLAY_UNDO: [i32; 4] = [RESTORE[0] - 162, RESTORE[1], RESTORE[0] - 12, RESTORE[3]];
+
+/// "Game Mode" on the Display page: whether it is on, and the button of its
+/// own page.
+pub const DISPLAY_GAME_TITLE: i32 = 176;
+pub const DISPLAY_GAME_TEXT: [i32; 4] = [MARGIN, DISPLAY_GAME_TITLE + TITLE_HEIGHT, CLIENT.0 - MARGIN - 162, DISPLAY_GAME_TITLE + TITLE_HEIGHT + LINE];
+pub const GAME: [i32; 4] = [CLIENT.0 - MARGIN - 150, DISPLAY_GAME_TITLE + 8, CLIENT.0 - MARGIN, DISPLAY_GAME_TITLE + 38];
+
+/// The Game Mode page: its title, the switch and what it does; the programs
+/// decided on (a line about them, headings, a list) with a button that turns
+/// the chosen one between Always and Never and one that takes it off the
+/// list; the open programs (a drop-down list) and Add; Back ([`NET_BACK`])
+/// with a message right of it.
+pub const GAME_TITLE: i32 = 14;
+pub const GAME_SWITCH: [i32; 4] = [MARGIN, 44, MARGIN + 240, 68];
+pub const GAME_TEXT: [i32; 4] = [MARGIN, 72, CLIENT.0 - MARGIN, 72 + LINE];
+pub const GAME_PROGRAMS_TITLE: i32 = 106;
+pub const GAME_HINT: [i32; 4] = [MARGIN, 132, CLIENT.0 - MARGIN, 132 + LINE];
+pub const GAME_HEADER: [i32; 4] = [MARGIN, 160, CLIENT.0 - MARGIN, 186];
+/// A row of the list, and the list: seven rows and its border.
+pub const GAME_ROW: i32 = 22;
+const GAME_BORDER: i32 = 2;
+pub const GAME_LIST: [i32; 4] = [MARGIN, GAME_HEADER[3], CLIENT.0 - MARGIN, GAME_HEADER[3] + 7 * GAME_ROW + 2 * GAME_BORDER];
+pub const GAME_TURN: [i32; 4] = [MARGIN, GAME_LIST[3] + 10, MARGIN + 150, GAME_LIST[3] + 40];
+pub const GAME_REMOVE: [i32; 4] = [GAME_TURN[2] + 12, GAME_TURN[1], GAME_TURN[2] + 162, GAME_TURN[3]];
+pub const GAME_OPEN: [i32; 4] = [MARGIN + 110, GAME_TURN[3] + 15, GAME_ADD[0] - 12, GAME_TURN[3] + 39];
+pub const GAME_OPEN_DROPPED: i32 = 180;
+pub const GAME_ADD: [i32; 4] = [CLIENT.0 - MARGIN - 150, GAME_TURN[3] + 12, CLIENT.0 - MARGIN, GAME_TURN[3] + 42];
+pub const GAME_MESSAGE: [i32; 4] = [NET_BACK[2] + 12, NET_BACK[1], CLIENT.0 - MARGIN, NET_BACK[3]];
+
+/// Row `i` of the list while it is not scrolled (for the test scenes).
+#[allow(dead_code)]
+pub const fn game_row(i: usize) -> [i32; 4] {
+    let y = GAME_LIST[1] + GAME_BORDER + i as i32 * GAME_ROW;
+    [GAME_LIST[0] + GAME_BORDER, y, GAME_LIST[2] - GAME_BORDER, y + GAME_ROW]
+}

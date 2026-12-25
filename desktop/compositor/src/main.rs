@@ -41,6 +41,7 @@ mod appscene;
 mod chains;
 mod cpu;
 mod desktop;
+mod direct;
 mod display;
 mod notescene;
 mod filescene;

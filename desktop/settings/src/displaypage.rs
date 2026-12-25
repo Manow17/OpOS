@@ -1,4 +1,4 @@
-//! The Display page: the screen's size.
+//! The Display page: the screen's size, and the way to the Game Mode page.
 //!
 //! Apply shows the chosen size for [`TRIAL_MS`]: unless Keep is clicked
 //! within them, the size before comes back, so that nobody is left with a
@@ -7,7 +7,7 @@
 //! it in the registry, from where the desktop takes it when it starts.
 
 use crate::soundpage::{CB_RESETCONTENT, CBN_SELCHANGE, add, enable};
-use crate::{TEXT, TEXT_DIM, WINDOW, layout};
+use crate::{TEXT, TEXT_DIM, WINDOW, gamepage, layout};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -131,6 +131,7 @@ pub struct DisplayPage {
     current: Option<DevMode>,
     trial: Option<Trial>,
     message: String,
+    game_mode: bool,
 }
 
 impl DisplayPage {
@@ -141,7 +142,7 @@ impl DisplayPage {
         let list = [x0, y0, x1, y0 + layout::DISPLAY_SIZE_OPEN];
         let size = app::control(main, "COMBOBOX", "", CBS_DROPDOWNLIST | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP | WS_GROUP, 0, ID_SIZE, list);
         let (apply, keep, undo) = (button("Apply", ID_APPLY, layout::DISPLAY_APPLY), button("Keep", ID_KEEP, layout::DISPLAY_APPLY), button("Go back", ID_UNDO, layout::DISPLAY_UNDO));
-        DisplayPage { main, controls: vec![size, apply, keep, undo], size, apply, keep, undo, device: String::new(), modes: Vec::new(), current: None, trial: None, message: String::new() }
+        DisplayPage { main, controls: vec![size, apply, keep, undo], size, apply, keep, undo, device: String::new(), modes: Vec::new(), current: None, trial: None, message: String::new(), game_mode: true }
     }
 
     /// The page shows from now on.
@@ -150,6 +151,7 @@ impl DisplayPage {
         let monitor = adapter.as_ref().and_then(|(name, _)| device(Some(name)));
         self.device = [adapter, monitor].into_iter().flatten().map(|d| d.1).collect::<Vec<_>>().join(", ");
         self.message.clear();
+        self.game_mode = gamepage::switched_on();
         self.changed();
         // SAFETY: a plain call.
         unsafe { SetFocus(self.size) };
@@ -255,7 +257,9 @@ impl DisplayPage {
         let ((w, h), m) = (layout::CLIENT, layout::MARGIN);
         d.fill([0, 0, w, h], WINDOW);
         let old = d.font(bold);
-        d.text("Display", [m, layout::DISPLAY_PAGE_TITLE, w - m, layout::DISPLAY_PAGE_TITLE + layout::TITLE_HEIGHT], TEXT, DT_LEFT);
+        for (y, text) in [(layout::DISPLAY_PAGE_TITLE, "Display"), (layout::DISPLAY_GAME_TITLE, "Game Mode")] {
+            d.text(text, [m, y, w - m, y + layout::TITLE_HEIGHT], TEXT, DT_LEFT);
+        }
         d.font(gdi::gui_font());
         d.text(&self.device, layout::DISPLAY_DEVICE, TEXT_DIM, DT_LEFT);
         let r = layout::DISPLAY_SIZE;
@@ -270,6 +274,7 @@ impl DisplayPage {
             None => self.message.clone(),
         };
         d.text(&message, layout::DISPLAY_MESSAGE, TEXT, DT_LEFT);
+        d.text(if self.game_mode { "On: a game that fills the screen goes first." } else { "Off" }, layout::DISPLAY_GAME_TEXT, TEXT_DIM, DT_LEFT);
         d.font(old);
     }
 }
