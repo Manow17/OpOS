@@ -31,6 +31,9 @@ const SETTLED: Duration = Duration::from_millis(900);
 const GOES: Duration = Duration::from_secs(10);
 /// How long two programs draw beside an animating desktop, in seconds.
 const LONG: u64 = 120;
+/// The longest that one of them may go without a new picture. (It says how many
+/// there are after two to five of them: every 8 s where the slowest is drawn.)
+const STALLED: Duration = Duration::from_secs(15);
 /// The virtual keys the programs know.
 const SPACE: u32 = 0x20;
 const H: u32 = 0x48;
@@ -76,7 +79,7 @@ fn desk(run: &Run, &(_, name, check): &Check) -> Result<String, String> {
     let cmd = run.q.command(&Machine { iso: Some(run.iso.into()), memory_mb: 1024, qmp_port: Some(port), cmdline, vars: run.dir.join(format!("gpu-apps-{name}-vars.fd")), ..Machine::default() })?;
     let mut s = Session::start(cmd, None, false)?;
     let done = Qmp::connect(port).and_then(|qmp| {
-        let mut desk = Desk { s: &mut s, qmp, run, name, seen: 0 };
+        let mut desk = Desk { s: &mut s, qmp, run, name, seen: 0, came: Vec::new() };
         desk.s.wait_for(|l| l.contains("OPOS-SHELL-READY"), Duration::from_secs(120)).ok_or("the shell did not start")?;
         desk.s.send_serial("run gpudesk.exe\n")?;
         desk.says("gpudesk: ready")?;
@@ -115,6 +118,8 @@ struct Desk<'a> {
     name: &'static str,
     /// The serial lines before this one were waited for.
     seen: usize,
+    /// When each of those was read.
+    came: Vec<Instant>,
 }
 
 /// A rectangle on the screen: left, top, right, bottom.
@@ -131,6 +136,7 @@ impl Desk<'_> {
         loop {
             while let Some(l) = self.s.lines.get(self.seen) {
                 self.seen += 1;
+                self.came.push(Instant::now());
                 if l.contains(what) {
                     return Ok(l.clone());
                 }
@@ -313,20 +319,20 @@ fn long(desk: &mut Desk) -> Result<String, String> {
         desk.start(*place)?;
     }
     let before = desk.memory()?;
+    let start = Instant::now();
     let from = desk.order_within(&format!("churn {seconds}"), seconds + 60)?;
-    let lines = desk.s.lines[from..].to_vec();
+    let lines = desk.s.lines[from..desk.seen].to_vec();
+    let came: Vec<Duration> = desk.came[from..].iter().map(|at| at.saturating_duration_since(start)).collect();
     let after = desk.memory()?;
     if after != before {
         return Err(format!("the programs' GPU memory went from {before} to {after} bytes"));
     }
     let mut report = format!("Two programs for {seconds} s beside an animating desktop");
     for (name, _) in two {
-        // Every line has more pictures than the one before.
-        let shown = lines.iter().filter(|l| l.contains(&format!("{name}: shown="))).map(|l| number(l, "shown=")).collect::<Result<Vec<_>, _>>()?;
-        if shown.len() < (seconds / 4) as usize || shown.windows(2).any(|w| w[1] <= w[0]) {
-            return Err(format!("{name} did not go on all the time: {shown:?}"));
-        }
-        report.push_str(&format!(", {name} {} pictures", shown[shown.len() - 1] - shown[0]));
+        let said = lines.iter().zip(&came).filter(|(l, _)| l.contains(&format!("{name}: shown=")));
+        let shown = said.map(|(l, at)| Ok((*at, number(l, "shown=")?))).collect::<Result<Vec<_>, String>>()?;
+        let pictures = went_on(&shown, came[came.len() - 1], seconds / 4).map_err(|e| format!("{name} did not go on all the time: {e}: {shown:.1?}"))?;
+        report.push_str(&format!(", {name} {pictures} pictures"));
     }
     let rounds = lines.iter().find(|l| l.contains("churn rounds=")).map_or(Ok(0), |l| number(l, "rounds="))?;
     if rounds < seconds / 20 {
@@ -342,6 +348,22 @@ fn long(desk: &mut Desk) -> Result<String, String> {
         return Err(format!("{left} bytes of GPU memory are left, {empty} were before"));
     }
     Ok(format!("{report}, {rounds} windows opened and closed"))
+}
+
+/// How many pictures came until `end`, where a program said at times how many
+/// it had shown: at least `least`, and new ones all the time.
+fn went_on(shown: &[(Duration, u64)], end: Duration, least: u64) -> Result<u64, String> {
+    let (Some(first), Some(last)) = (shown.first(), shown.last()) else { return Err("it said nothing".into()) };
+    if shown.windows(2).any(|w| w[1].1 <= w[0].1) {
+        return Err("no new picture".into());
+    }
+    let times = || shown.iter().map(|s| s.0);
+    let longest = times().chain([end]).zip([Duration::ZERO].into_iter().chain(times())).map(|(to, from)| to.saturating_sub(from)).max();
+    if longest > Some(STALLED) {
+        return Err(format!("nothing new for {:.1?}", longest.unwrap_or_default()));
+    }
+    let pictures = last.1 - first.1;
+    if pictures < least { Err(format!("{pictures} pictures, not {least}")) } else { Ok(pictures) }
 }
 
 /// How far Task Manager may be from what the engines are kept busy with, in
@@ -458,6 +480,27 @@ mod tests {
         shot.set(35, 27, [r ^ 8, g, b]);
         assert!(near(&shot, at, &want).unwrap_err().starts_with("1 pixels"));
         assert!(near(&shot, [30, 7, 90, 47], &want).is_err());
+    }
+
+    /// Slow pictures are no stall, however few lines tell of them; a stall is
+    /// one also where many lines came before it.
+    #[test]
+    fn a_program_that_stalls_is_seen() {
+        let at = Duration::from_secs;
+        let end = at(120);
+        // One picture, then four, over and over: 28 lines in two minutes.
+        let slow: Vec<_> = (0..28).map(|i| (at(2 + i * 17 / 4), 10 + i / 2 * 5 + i % 2)).collect();
+        assert_eq!(went_on(&slow, end, 30), Ok(66));
+        let fast: Vec<_> = (1..60).map(|i| (at(2 * i), 20 * i)).collect();
+        assert_eq!(went_on(&fast, end, 30), Ok(1160));
+        assert!(went_on(&fast[..40], end, 30).unwrap_err().starts_with("nothing new for 40"));
+        assert!(went_on(&fast[20..], end, 30).unwrap_err().starts_with("nothing new for 42"));
+        let gap: Vec<_> = fast.iter().filter(|s| !(at(50)..at(70)).contains(&s.0)).copied().collect();
+        assert!(went_on(&gap, end, 30).unwrap_err().starts_with("nothing new for 22"));
+        let few: Vec<_> = (1..12).map(|i| (at(10 * i), i)).collect();
+        assert_eq!(went_on(&few, end, 30), Err("10 pictures, not 30".into()));
+        let same: Vec<_> = fast.iter().map(|s| (s.0, s.1.min(400))).collect();
+        assert!(went_on(&same, end, 30).is_err() && went_on(&[], end, 0).is_err());
     }
 
     #[test]
