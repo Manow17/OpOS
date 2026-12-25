@@ -9,7 +9,8 @@
 //!   PeekMessage, DispatchMessage, timers, MsgWaitForMultipleObjects.
 //! * [`procs`]: calling window procedures, ANSI and Unicode.
 //! * [`paint`]: window DCs, update regions, BeginPaint/EndPaint, system
-//!   colours, FillRect and the rectangle helpers.
+//!   colours, FillRect and the rectangle helpers; [`ncpaint`]: frames;
+//!   [`print`]: WM_PRINT and PrintWindow.
 //! * [`focus`]: activation and keyboard focus.
 //! * [`rawinput`]: raw input; [`rawhid`]: the controllers in it.
 //! * [`cursor`]: the cursor; [`icon`], [`iconfile`]: icons and pictures.
@@ -63,10 +64,12 @@ pub mod minmax;
 pub mod monitor;
 pub mod movesize;
 pub mod msgbox;
+pub mod ncpaint;
 pub mod notify;
 pub mod paint;
 pub mod params;
 pub mod pointer;
+pub mod print;
 pub mod procs;
 pub mod rawhid;
 pub mod rawinput;

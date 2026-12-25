@@ -30,13 +30,9 @@ const K32: i128 = 2_372_044_938;
 /// Windows draws nothing. `pen`: whether a pen is selected (the NULL pen
 /// gives the other box).
 pub fn ellipse(l: i32, t: i32, r: i32, b: i32, pen: bool) -> Option<[(i64, i64); 13]> {
-    let (bx, ok) = path_box(l, t, r, b, pen);
-    if !ok {
-        return None;
-    }
-    let (rx, ry) = ((bx.2 - bx.0) / 2, (bx.3 - bx.1) / 2);
+    let bx = path_box(l, t, r, b, pen)?;
     let mut out = [(0, 0); 13];
-    let c = arcs((bx.0, bx.1, bx.2, bx.3), rx, ry);
+    let c = quarters(bx, (bx.2 - bx.0) / 2, (bx.3 - bx.1) / 2);
     out[0] = c[0][0];
     for (i, arc) in c.iter().enumerate() {
         out[3 * i + 1] = arc[1];
@@ -46,22 +42,28 @@ pub fn ellipse(l: i32, t: i32, r: i32, b: i32, pen: bool) -> Option<[(i64, i64);
     Some(out)
 }
 
-/// The box of an ellipse or rounded rectangle in 1/16 pixel (left, top,
-/// right, bottom), and whether Windows draws anything.
-fn path_box(l: i32, t: i32, r: i32, b: i32, pen: bool) -> ((i64, i64, i64, i64), bool) {
+/// A box in 1/16 pixel: left, top, right, bottom. A figure drawn clockwise
+/// (SetArcDirection) has top and bottom changed over (measured: that is how
+/// its control points are rounded).
+pub type Box16 = (i64, i64, i64, i64);
+
+/// The box of an ellipse or rounded rectangle, or None when Windows draws
+/// nothing.
+pub fn path_box(l: i32, t: i32, r: i32, b: i32, pen: bool) -> Option<Box16> {
     let (l, r) = (i64::from(l.min(r)), i64::from(l.max(r)));
     let (t, b) = (i64::from(t.min(b)), i64::from(t.max(b)));
     if pen {
-        ((16 * l, 16 * t, 16 * (r - 1), 16 * (b - 1)), r > l && b > t)
+        (r > l && b > t).then_some((16 * l, 16 * t, 16 * (r - 1), 16 * (b - 1)))
     } else {
-        ((16 * l - 4, 16 * t - 4, 16 * (r - 1) - 12, 16 * (b - 1) - 12), r - l > 1 && b - t > 1)
+        (r - l > 1 && b - t > 1).then_some((16 * l - 4, 16 * t - 4, 16 * (r - 1) - 12, 16 * (b - 1) - 12))
     }
 }
 
 /// The four corner arcs of a box with radii rx, ry: top right, top left,
 /// bottom left, bottom right, each from its first end to its second going
-/// anticlockwise on the screen.
-fn arcs(bx: (i64, i64, i64, i64), rx: i64, ry: i64) -> [[(i64, i64); 4]; 4] {
+/// anticlockwise on the screen (clockwise, from the bottom right, in a box
+/// changed over).
+pub fn quarters(bx: Box16, rx: i64, ry: i64) -> [[(i64, i64); 4]; 4] {
     let (l, t, r, b) = bx;
     let kx = -((i128::from(-rx) * K32) >> 32) as i64; // ceil(rx k)
     let ky = ((i128::from(ry) * K32) >> 32) as i64; // floor(ry k)
@@ -74,28 +76,30 @@ fn arcs(bx: (i64, i64, i64, i64), rx: i64, ry: i64) -> [[(i64, i64); 4]; 4] {
     ]
 }
 
+/// The radii of the corners of a rounded rectangle `size` pixels large in
+/// box `bx`, when corners of `w` x `h` pixels are asked for: round half up of
+/// w (R - L) / (2 (r - l)).
+pub fn radii(bx: Box16, size: (i64, i64), w: i32, h: i32) -> (i64, i64) {
+    // In 128 bits (a corner of 2^31 pixels across a box of 2^36 sixteenths
+    // overflows 64).
+    let radius = |a: i32, span: i64, whole: i64| {
+        let (a, span, whole) = (i128::from(i64::from(a.unsigned_abs()).min(whole)), i128::from(span), i128::from(whole));
+        (2 * a * span + 2 * whole).div_euclid(4 * whole) as i64
+    };
+    (radius(w, bx.2 - bx.0, size.0), radius(h, bx.3 - bx.1, size.1))
+}
+
 /// A rounded rectangle's outline made into lines (closed: the last point
 /// joins the first), or None when Windows draws nothing.
 pub fn round_rect(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32, pen: bool) -> Option<Vec<(i64, i64)>> {
-    let (bx, ok) = path_box(l, t, r, b, pen);
-    if !ok {
-        return None;
-    }
-    let (wl, hl) = (i64::from(l.abs_diff(r)), i64::from(t.abs_diff(b)));
+    let bx = path_box(l, t, r, b, pen)?;
     if w == 0 || h == 0 {
         let (l, t, r, b) = bx;
         return Some(alloc::vec![(r, t), (l, t), (l, b), (r, b)]);
     }
-    // round half up of aw (R - L) / (2 wl), in 128 bits (a corner of 2^31
-    // pixels across a box of 2^36 sixteenths overflows 64)
-    let radius = |a: i64, span: i64, whole: i64| {
-        let (a, span, whole) = (i128::from(a.min(whole)), i128::from(span), i128::from(whole));
-        (2 * a * span + 2 * whole).div_euclid(4 * whole) as i64
-    };
-    let rx = radius(i64::from(w.unsigned_abs()), bx.2 - bx.0, wl);
-    let ry = radius(i64::from(h.unsigned_abs()), bx.3 - bx.1, hl);
+    let (rx, ry) = radii(bx, (i64::from(l.abs_diff(r)), i64::from(t.abs_diff(b))), w, h);
     let mut out = Vec::new();
-    for arc in arcs(bx, rx, ry) {
+    for arc in quarters(bx, rx, ry) {
         out.push(arc[0]);
         flatten(arc, &mut out);
     }

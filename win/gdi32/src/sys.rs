@@ -25,6 +25,9 @@ unsafe extern "system" {
     fn ReadFile(h: usize, buf: *mut u8, len: u32, read: *mut u32, ov: usize) -> i32;
     fn CloseHandle(h: usize) -> i32;
     fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, len: i32, dst: *mut u16, size: i32) -> i32;
+    fn GetLocaleInfoW(locale: u32, kind: u32, buf: *mut u16, size: i32) -> i32;
+    fn GlobalLock(h: usize) -> usize;
+    fn GlobalUnlock(h: usize) -> i32;
     fn WideCharToMultiByte(cp: u32, flags: u32, src: *const u16, len: i32, dst: *mut u8, size: i32, def: *const u8, used: *mut i32) -> i32;
 }
 
@@ -36,7 +39,9 @@ unsafe extern "system" {
 
 pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+pub const ERROR_NOT_SUPPORTED: u32 = 50;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
+pub const ERROR_CAN_NOT_COMPLETE: u32 = 1003;
 
 pub fn set_error(e: u32) {
     // SAFETY: a plain call.
@@ -102,6 +107,28 @@ pub fn read_file(name: &[u16]) -> Option<alloc::vec::Vec<u8>> {
         CloseHandle(h);
         out
     }
+}
+
+/// The ANSI code page of a locale (0 for none of its own).
+pub fn locale_code_page(locale: u32) -> Option<u32> {
+    let mut page = 0u32;
+    // SAFETY: LOCALE_IDEFAULTANSICODEPAGE as a number fills a u32, two
+    // characters large.
+    let n = unsafe { GetLocaleInfoW(locale, 0x2000_1004, &raw mut page as *mut u16, 2) };
+    (n != 0).then_some(page)
+}
+
+/// Runs `f` with the address of a movable memory block.
+pub fn with_global<R>(h: usize, f: impl FnOnce(usize) -> R) -> Option<R> {
+    // SAFETY: a plain call; not a block gives 0.
+    let p = unsafe { GlobalLock(h) };
+    if p == 0 {
+        return None;
+    }
+    let r = f(p);
+    // SAFETY: locked above.
+    unsafe { GlobalUnlock(h) };
+    Some(r)
 }
 
 /// ANSI code page bytes to UTF-16 (one character per byte in the

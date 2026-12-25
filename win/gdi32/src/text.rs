@@ -1,44 +1,23 @@
-//! Text: drawing strings (TextOut, ExtTextOut), measuring them
-//! (GetTextExtentPoint32, GetTextExtentExPoint, GetCharWidth32,
-//! GetCharABCWidths), asking about the selected font (GetTextMetrics,
-//! GetTextFace, GetGlyphIndices, GetFontData) and adding fonts
-//! (AddFontResource(Ex), AddFontMemResourceEx and their removal).
+//! Text: measuring strings (GetTextExtentPoint32, GetTextExtentExPoint,
+//! GetCharWidth32, GetCharABCWidths), asking about the selected font
+//! (GetTextMetrics, GetTextFace, GetGlyphIndices, GetFontData) and adding
+//! fonts (AddFontResource(Ex), AddFontMemResourceEx and their removal).
+//! [`crate::textout`] draws, [`crate::fontinfo`] has the rarer queries and
+//! [`crate::glyph`] outlines and images of single glyphs.
 //!
-//! The placement rules are Windows's, measured with OpOS's own fonts loaded
-//! there privately: the text's cell is its advances wide and the font's
-//! height tall; TA_CENTER puts ceil(width / 2) left of the reference
-//! point; the background fills the cell (opaque mode) and ETO_OPAQUE's
-//! rectangle (in either mode); ETO_CLIPPED clips the cell and the glyphs,
-//! not ETO_OPAQUE's rectangle; TA_UPDATECP moves the current position to
-//! the far end (TA_LEFT), the near end (TA_RIGHT) or not at all
-//! (TA_CENTER); character extra is added to every advance, lpDx's too;
-//! justification goes to the break characters, the first ones getting the
-//! remainder; underlines and strikeouts span the cell at the positions the
-//! font gives. Glyphs are blended into the target by their coverage
-//! (fully on or off for NONANTIALIASED_QUALITY and palette targets).
+//! Character extra is added to every advance, lpDx's too; justification
+//! goes to the break characters, the first ones getting the remainder.
+//! Under a transform the font is realized at the size it is shown with; what
+//! is measured then are its pixels divided by the scale and rounded
+//! (measured on Windows 11).
 
-use crate::dc::touched;
-use crate::draw::{Ink, Paint};
-use crate::font::{Fonts, Real};
+use crate::font::{Fonts, Real, Zoom};
 use crate::state::*;
 use crate::sys::{self, set_error, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+use crate::xform::{Xform, round};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use opos_font::Bitmap;
-use opos_gdi::pixel::Kind;
-use opos_gdi::{Rect, Rgn};
 
-const ETO_OPAQUE: u32 = 2;
-const ETO_CLIPPED: u32 = 4;
-const ETO_GLYPH_INDEX: u32 = 0x10;
-const ETO_PDY: u32 = 0x2000;
-const TA_UPDATECP: u32 = 1;
-const TA_RIGHT: u32 = 2;
-const TA_CENTER: u32 = 6;
-const TA_BOTTOM: u32 = 8;
-const TA_BASELINE: u32 = 24;
-const OPAQUE: i32 = 2;
-const R2_COPYPEN: u32 = 13;
 const GDI_ERROR: u32 = 0xFFFF_FFFF;
 const GGI_MARK_NONEXISTING_GLYPHS: u32 = 1;
 
@@ -52,21 +31,24 @@ fn font_key(g: &Gdi, dc: &Dc) -> [u8; 92] {
     [0; 92]
 }
 
-/// The DC's font, realized; None (last error set) for a bad DC.
-fn realized(g: &mut Gdi, hdc: usize) -> Option<Rc<Real>> {
+/// The DC's font, realized at the size its transform shows it with; None
+/// (last error set) for a bad DC.
+pub fn realized(g: &mut Gdi, hdc: usize) -> Option<Rc<Real>> {
     let Some(dc) = g.dc(hdc) else {
         set_error(ERROR_INVALID_HANDLE);
         return None;
     };
     let key = font_key(g, dc);
-    g.fonts().realize(&key)
+    let (x, y) = dc.a.map().scale();
+    let zoom = Zoom { x, y, stretch: dc.a.world != Xform::IDENTITY };
+    g.fonts().realize(&key, zoom)
 }
 
 /// A string from the caller.
 ///
 /// # Safety
 /// `s` holds `n` units (or is null with `n` zero).
-unsafe fn units<'a>(s: *const u16, n: i32) -> &'a [u16] {
+pub unsafe fn units<'a>(s: *const u16, n: i32) -> &'a [u16] {
     if s.is_null() || n <= 0 {
         return &[];
     }
@@ -76,7 +58,7 @@ unsafe fn units<'a>(s: *const u16, n: i32) -> &'a [u16] {
 
 /// # Safety
 /// `s` holds `n` bytes (or is null with `n` zero).
-unsafe fn bytes<'a>(s: *const u8, n: i32) -> &'a [u8] {
+pub unsafe fn bytes<'a>(s: *const u8, n: i32) -> &'a [u8] {
     if s.is_null() || n <= 0 {
         return &[];
     }
@@ -84,11 +66,12 @@ unsafe fn bytes<'a>(s: *const u8, n: i32) -> &'a [u8] {
     unsafe { core::slice::from_raw_parts(s, n as usize) }
 }
 
-/// The advance of each character: its glyph's, plus the DC's character
-/// extra, plus its share of the justification.
-fn advances(f: &Fonts, r: &Real, dc: &Dc, text: &[u16], glyphs: bool) -> Vec<i32> {
-    let extra = dc.a.char_extra;
-    let (jx, jn) = dc.a.just;
+/// The advance of each character in pixels: its glyph's, plus the DC's
+/// character extra, plus its share of the justification.
+pub fn advances(f: &Fonts, r: &Real, dc: &Dc, text: &[u16], glyphs: bool) -> Vec<i32> {
+    let pixels = |v: i32| round(f64::from(v) * r.zoom.x);
+    let extra = pixels(dc.a.char_extra);
+    let (jx, jn) = (pixels(dc.a.just.0), dc.a.just.1);
     let brk = if glyphs { f.gid(r, r.brk) } else { r.brk };
     let mut k = 0;
     text.iter()
@@ -102,226 +85,6 @@ fn advances(f: &Fonts, r: &Real, dc: &Dc, text: &[u16], glyphs: bool) -> Vec<i32
             a
         })
         .collect()
-}
-
-// ------------------------------------------------------------ drawing ----
-
-/// A glyph image placed in device coordinates.
-struct Placed {
-    x: i32,
-    y: i32,
-    bmp: Rc<Bitmap>,
-}
-
-/// Blends `bmp` at (x, y) into the target in colour `cr`, inside the clip.
-fn blend(p: &mut Paint, g: &Placed, cr: u32, px: u32, bilevel: bool) {
-    let b = &g.bmp;
-    if b.width == 0 {
-        return;
-    }
-    let area = Rect::new(g.x, g.y, g.x + b.width as i32, g.y + b.height as i32).intersect(&p.clip.bounds());
-    if area.is_empty() {
-        return;
-    }
-    let bits = p.t.bits;
-    let (ox, oy) = (p.t.ox, p.t.oy);
-    let direct = bits.bpp == 32 && matches!(bits.kind, Kind::Rgb32);
-    let solid = bilevel || matches!(bits.kind, Kind::Mono | Kind::Index);
-    let (tr, tg, tb) = (cr & 0xFF, (cr >> 8) & 0xFF, (cr >> 16) & 0xFF);
-    for y in area.top..area.bottom {
-        let row = &b.data[((y - g.y) as usize) * b.width as usize..];
-        for x in area.left..area.right {
-            let c = u32::from(row[(x - g.x) as usize]);
-            if c == 0 || !p.inside(x, y) {
-                continue;
-            }
-            let (bx, by) = (x + ox, y + oy);
-            // SAFETY: inside the clip, so inside the target.
-            unsafe {
-                if solid || c == 255 {
-                    if c >= 128 {
-                        bits.put(bx, by, px);
-                    }
-                } else if direct {
-                    let d = bits.get(bx, by);
-                    let mix = |t: u32, d: u32| (d * (255 - c) + t * c + 127) / 255;
-                    let v = mix(tr, (d >> 16) & 0xFF) << 16 | mix(tg, (d >> 8) & 0xFF) << 8 | mix(tb, d & 0xFF);
-                    bits.put(bx, by, v);
-                } else {
-                    let d = p.t.color(bits.get(bx, by));
-                    let mix = |t: u32, d: u32| (d * (255 - c) + t * c + 127) / 255;
-                    let v = mix(tr, d & 0xFF) | mix(tg, (d >> 8) & 0xFF) << 8 | mix(tb, (d >> 16) & 0xFF) << 16;
-                    bits.put(bx, by, p.t.px(v));
-                }
-            }
-        }
-    }
-    p.bounds = if p.bounds.is_empty() { area } else { p.bounds.union(&area) };
-}
-
-/// ExtTextOutW with the string already as UTF-16 units (or glyph
-/// indices) and the advances as given.
-pub fn ext_text_out(hdc: usize, x: i32, y: i32, opts: u32, rect: Option<Rect>, text: &[u16], dx: Option<&[i32]>) -> i32 {
-    with(|g| {
-        let Some(r) = realized(g, hdc) else { return 0 };
-        let glyphs = opts & ETO_GLYPH_INDEX != 0;
-        let pdy = opts & ETO_PDY != 0;
-        // Advances and glyph images (the font table is borrowed mutably for
-        // the cache, then the DC and its target are read).
-        let (adv, placed_rel) = {
-            let gi: &Gdi = g;
-            let dc = gi.dc(hdc).expect("checked above");
-            let f = gi.fonts.as_ref().expect("realized above");
-            let adv: Vec<(i32, i32)> = match dx {
-                Some(d) if pdy => (0..text.len()).map(|i| (d[2 * i] + dc.a.char_extra, d[2 * i + 1])).collect(),
-                Some(d) => (0..text.len()).map(|i| (d[i] + dc.a.char_extra, 0)).collect(),
-                None => advances(f, &r, dc, text, glyphs).into_iter().map(|a| (a, 0)).collect(),
-            };
-            let gids: Vec<u16> = text.iter().map(|&c| if glyphs { c } else { f.gid(&r, c) }).collect();
-            (adv, gids)
-        };
-        let fonts = g.fonts();
-        let bmps: Vec<Rc<Bitmap>> = placed_rel.iter().map(|&gid| fonts.glyph(&r, gid)).collect();
-        let total: i32 = adv.iter().map(|a| a.0).sum();
-
-        let gi: &Gdi = g;
-        let dc = gi.dc(hdc).expect("checked above");
-        let align = dc.a.text_align;
-        let (rx, ry) = if align & TA_UPDATECP != 0 { dc.a.pos } else { (x, y) };
-        let x0 = match align & TA_CENTER {
-            TA_RIGHT => rx - total,
-            TA_CENTER => rx - (total - total / 2),
-            _ => rx,
-        };
-        let top = if align & TA_BASELINE == TA_BASELINE {
-            ry - r.ascent
-        } else if align & TA_BOTTOM != 0 {
-            ry - r.height
-        } else {
-            ry
-        };
-        let new_pos = match align & TA_CENTER {
-            TA_RIGHT => x0,
-            TA_CENTER => rx,
-            _ => x0 + total,
-        };
-        let (ox, oy) = dc.offset();
-        let (dx0, dtop) = (x0 + ox, top + oy);
-        let rect = rect.map(|rc| rc.ordered().offset(ox, oy));
-        let mut bounds = Rect::default();
-        if let Some(t) = crate::draw::target(gi, dc) {
-            let clip = match rect {
-                Some(rc) if opts & ETO_CLIPPED != 0 => dc.eff.clip_rect(&rc),
-                _ => dc.eff.clone(),
-            };
-            let bk = t.px(dc.a.bk);
-            let ink = t.px(dc.a.text);
-            let cr = rgb_of(dc.a.text);
-            let bilevel = r.bilevel;
-            let mut p = Paint::new(t, &clip, R2_COPYPEN);
-            if let Some(rc) = rect {
-                if opts & ETO_OPAQUE != 0 {
-                    p.fill(&Rgn::rect(rc), &Ink::Solid(bk));
-                }
-            }
-            if dc.a.bk_mode == OPAQUE && !text.is_empty() {
-                let cell = Rect::new(dx0, dtop, dx0 + total, dtop + r.height).ordered();
-                p.fill(&Rgn::rect(cell), &Ink::Solid(bk));
-            }
-            let base = dtop + r.ascent;
-            let (mut pen_x, mut pen_y) = (0, 0);
-            for (a, b) in adv.iter().zip(&bmps) {
-                let pl = Placed { x: dx0 + pen_x + b.left, y: base - pen_y + b.top, bmp: b.clone() };
-                blend(&mut p, &pl, cr, ink, bilevel);
-                pen_x += a.0;
-                pen_y += a.1;
-            }
-            if !text.is_empty() {
-                let span = |(off, th): (i32, i32)| Rect::new(dx0, base + off, dx0 + total, base + off + th).ordered();
-                if r.underline {
-                    p.fill(&Rgn::rect(span(r.ul)), &Ink::Solid(ink));
-                }
-                if r.strikeout {
-                    p.fill(&Rgn::rect(span(r.so)), &Ink::Solid(ink));
-                }
-            }
-            bounds = p.bounds;
-        }
-        touched(g, hdc, bounds);
-        if align & TA_UPDATECP != 0 {
-            if let Some(dc) = g.dc_mut(hdc) {
-                dc.a.pos.0 = new_pos;
-            }
-        }
-        1
-    })
-}
-
-fn rect_arg(rc: *const Rect) -> Option<Rect> {
-    // SAFETY: a RECT from the caller, if any.
-    (!rc.is_null()).then(|| unsafe { rc.read_unaligned() })
-}
-
-/// The lpDx array of an ExtTextOut call (two values per character with
-/// ETO_PDY).
-///
-/// # Safety
-/// `dx` holds that many values or is null.
-unsafe fn dx_arg<'a>(dx: *const i32, n: usize, opts: u32) -> Option<&'a [i32]> {
-    if dx.is_null() {
-        return None;
-    }
-    let len = if opts & ETO_PDY != 0 { 2 * n } else { n };
-    // SAFETY: as documented.
-    Some(unsafe { core::slice::from_raw_parts(dx, len) })
-}
-
-/// # Safety
-/// `s` holds `n` characters; `rc` and `dx` are null or valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn ExtTextOutW(hdc: usize, x: i32, y: i32, opts: u32, rc: *const Rect, s: *const u16, n: u32, dx: *const i32) -> i32 {
-    let n = n as i32;
-    if n < 0 || (n > 0 && s.is_null()) {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    // SAFETY: the caller's string and advances.
-    unsafe { ext_text_out(hdc, x, y, opts, rect_arg(rc), units(s, n), dx_arg(dx, n as usize, opts)) }
-}
-
-/// # Safety
-/// As ExtTextOutW, with `n` bytes (or glyph indices with ETO_GLYPH_INDEX).
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn ExtTextOutA(hdc: usize, x: i32, y: i32, opts: u32, rc: *const Rect, s: *const u8, n: u32, dx: *const i32) -> i32 {
-    let n = n as i32;
-    if n < 0 || (n > 0 && s.is_null()) {
-        set_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if opts & ETO_GLYPH_INDEX != 0 {
-        // SAFETY: glyph indices are 16-bit either way.
-        return unsafe { ExtTextOutW(hdc, x, y, opts, rc, s as *const u16, n as u32, dx) };
-    }
-    // SAFETY: the caller's string and advances.
-    let w = sys::to_wide(unsafe { bytes(s, n) });
-    // SAFETY: as above.
-    unsafe { ext_text_out(hdc, x, y, opts, rect_arg(rc), &w, dx_arg(dx, w.len(), opts)) }
-}
-
-/// # Safety
-/// `s` holds `n` characters.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn TextOutW(hdc: usize, x: i32, y: i32, s: *const u16, n: i32) -> i32 {
-    // SAFETY: as documented.
-    unsafe { ExtTextOutW(hdc, x, y, 0, core::ptr::null(), s, n as u32, core::ptr::null()) }
-}
-
-/// # Safety
-/// `s` holds `n` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn TextOutA(hdc: usize, x: i32, y: i32, s: *const u8, n: i32) -> i32 {
-    // SAFETY: as documented.
-    unsafe { ExtTextOutA(hdc, x, y, 0, core::ptr::null(), s, n as u32, core::ptr::null()) }
 }
 
 #[unsafe(no_mangle)]
@@ -340,14 +103,19 @@ pub extern "system" fn SetTextJustification(hdc: usize, extra: i32, count: i32) 
 
 // ---------------------------------------------------------- measuring ----
 
-/// The extent of a string and the advance of each character.
+/// The width of a string after each of its characters, and its height (both
+/// logical).
 fn measure(hdc: usize, text: &[u16], glyphs: bool) -> Option<(Vec<i32>, i32)> {
     with(|g| {
         let r = realized(g, hdc)?;
         let gi: &Gdi = g;
         let dc = gi.dc(hdc)?;
-        let adv = advances(gi.fonts.as_ref()?, &r, dc, text, glyphs);
-        Some((adv, r.height))
+        let mut sum = 0;
+        let widths = advances(gi.fonts.as_ref()?, &r, dc, text, glyphs).into_iter().map(|a| {
+            sum += a;
+            r.logical_x(sum)
+        });
+        Some((widths.collect(), r.logical_y(r.height)))
     })
 }
 
@@ -363,12 +131,8 @@ fn extent(hdc: usize, text: &[u16], n: i32, out: *mut (i32, i32), glyphs: bool) 
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some((adv, h)) = measure(hdc, text, glyphs) else { return 0 };
-    if adv.is_empty() {
-        put_size(out, (0, 0));
-    } else {
-        put_size(out, (adv.iter().sum(), h));
-    }
+    let Some((widths, h)) = measure(hdc, text, glyphs) else { return 0 };
+    put_size(out, widths.last().map_or((0, 0), |&w| (w, h)));
     1
 }
 
@@ -413,31 +177,27 @@ pub unsafe extern "system" fn GetTextExtentPointI(hdc: usize, gi: *const u16, n:
     extent(hdc, unsafe { units(gi, n) }, n, out, true)
 }
 
+/// Without `fit` the maximum does not count; with it only the widths that
+/// fit are written to `dx` (measured).
 fn extent_ex(hdc: usize, text: &[u16], n: i32, max: i32, fit: *mut i32, dx: *mut i32, out: *mut (i32, i32), glyphs: bool) -> i32 {
     if n < 0 {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some((adv, h)) = measure(hdc, text, glyphs) else { return 0 };
-    let mut sum = 0;
-    let mut fits = 0;
-    for (i, a) in adv.iter().enumerate() {
-        sum += a;
-        if max < 0 || sum <= max {
-            if fits == i {
-                fits = i + 1;
-            }
-        }
-        if !dx.is_null() {
+    let Some((widths, h)) = measure(hdc, text, glyphs) else { return 0 };
+    let all = fit.is_null() || max < 0;
+    let fits = widths.iter().take_while(|&&w| all || w <= max).count();
+    if !dx.is_null() {
+        for (i, &w) in widths[..fits].iter().enumerate() {
             // SAFETY: the caller's array of `n` values.
-            unsafe { dx.add(i).write_unaligned(sum) };
+            unsafe { dx.add(i).write_unaligned(w) };
         }
     }
     if !fit.is_null() {
         // SAFETY: the caller's int.
         unsafe { fit.write_unaligned(fits as i32) };
     }
-    put_size(out, if adv.is_empty() { (0, 0) } else { (sum, h) });
+    put_size(out, widths.last().map_or((0, 0), |&w| (w, h)));
     1
 }
 
@@ -469,7 +229,7 @@ pub unsafe extern "system" fn GetTextExtentExPointI(hdc: usize, gi: *const u16, 
 
 /// Runs `f` for each character code first..=last (or each of the glyph
 /// indices) with the font table and the realized font.
-fn per_char(hdc: usize, first: u32, last: u32, mut f: impl FnMut(&Fonts, &Real, usize, u16)) -> i32 {
+pub fn per_char(hdc: usize, first: u32, last: u32, mut f: impl FnMut(&Fonts, &Real, usize, u16)) -> i32 {
     if last < first {
         set_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -484,7 +244,7 @@ fn per_char(hdc: usize, first: u32, last: u32, mut f: impl FnMut(&Fonts, &Real, 
     })
 }
 
-fn ansi_char(c: u32) -> u32 {
+pub fn ansi_char(c: u32) -> u32 {
     let w = sys::to_wide(&[c as u8]);
     w.first().map_or(c, |&u| u32::from(u))
 }
@@ -494,7 +254,7 @@ fn ansi_char(c: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetCharWidth32W(hdc: usize, first: u32, last: u32, out: *mut i32) -> i32 {
     // SAFETY: as documented.
-    per_char(hdc, first, last, |f, r, i, gid| unsafe { out.add(i).write_unaligned(f.advance(r, gid)) })
+    per_char(hdc, first, last, |f, r, i, gid| unsafe { out.add(i).write_unaligned(r.logical_x(f.advance(r, gid))) })
 }
 
 /// # Safety
@@ -543,7 +303,7 @@ pub unsafe extern "system" fn GetCharWidthI(hdc: usize, first: u32, n: u32, gi: 
             // SAFETY: the caller's arrays.
             unsafe {
                 let gid = if gi.is_null() { (first as usize + i) as u16 } else { gi.add(i).read_unaligned() };
-                out.add(i).write_unaligned(f.advance(&r, gid));
+                out.add(i).write_unaligned(r.logical_x(f.advance(&r, gid)));
             }
         }
         1
@@ -558,14 +318,20 @@ pub struct Abc {
     c: i32,
 }
 
+impl Abc {
+    fn of(f: &Fonts, r: &Real, gid: u16) -> Abc {
+        let (a, b, c) = f.abc(r, gid);
+        Abc { a: r.logical_x(a), b: r.logical_x(b as i32) as u32, c: r.logical_x(c) }
+    }
+}
+
 /// # Safety
 /// `out` holds last - first + 1 ABCs.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetCharABCWidthsW(hdc: usize, first: u32, last: u32, out: *mut Abc) -> i32 {
     per_char(hdc, first, last, |f, r, i, gid| {
-        let (a, b, c) = f.abc(r, gid);
         // SAFETY: as documented.
-        unsafe { out.add(i).write_unaligned(Abc { a, b, c }) }
+        unsafe { out.add(i).write_unaligned(Abc::of(f, r, gid)) }
     })
 }
 
@@ -598,8 +364,7 @@ pub unsafe extern "system" fn GetCharABCWidthsI(hdc: usize, first: u32, n: u32, 
             // SAFETY: the caller's arrays.
             unsafe {
                 let gid = if gi.is_null() { (first as usize + i) as u16 } else { gi.add(i).read_unaligned() };
-                let (a, b, c) = f.abc(&r, gid);
-                out.add(i).write_unaligned(Abc { a, b, c });
+                out.add(i).write_unaligned(Abc::of(f, &r, gid));
             }
         }
         1
@@ -687,12 +452,39 @@ pub struct TextMetricA {
     charset: u8,
 }
 
+impl TextMetricW {
+    pub fn of(r: &Real) -> TextMetricW {
+        TextMetricW {
+            height: r.logical_y(r.height),
+            ascent: r.logical_y(r.ascent),
+            descent: r.logical_y(r.descent),
+            int_lead: r.logical_y(r.int_lead),
+            ext_lead: r.logical_y(r.ext_lead),
+            ave: r.logical_x(r.ave),
+            max: r.logical_x(r.max),
+            weight: r.weight,
+            overhang: 0,
+            aspect_x: 96,
+            aspect_y: 96,
+            first: r.first,
+            last: r.last,
+            default: r.default,
+            brk: r.brk,
+            italic: flag(r.italic),
+            underlined: flag(r.underline),
+            struck: flag(r.strikeout),
+            pitch: r.pitch_family,
+            charset: 0,
+        }
+    }
+}
+
 fn flag(b: bool) -> u8 {
     if b { 255 } else { 0 }
 }
 
 /// The realized font of a DC, for the metric queries.
-fn real_of(hdc: usize) -> Option<Rc<Real>> {
+pub fn real_of(hdc: usize) -> Option<Rc<Real>> {
     with(|g| realized(g, hdc))
 }
 
@@ -704,30 +496,8 @@ pub unsafe extern "system" fn GetTextMetricsW(hdc: usize, out: *mut TextMetricW)
     if out.is_null() {
         return 0;
     }
-    let t = TextMetricW {
-        height: r.height,
-        ascent: r.ascent,
-        descent: r.descent,
-        int_lead: r.int_lead,
-        ext_lead: r.ext_lead,
-        ave: r.ave,
-        max: r.max,
-        weight: r.weight,
-        overhang: 0,
-        aspect_x: 96,
-        aspect_y: 96,
-        first: r.first,
-        last: r.last,
-        default: r.default,
-        brk: r.brk,
-        italic: flag(r.italic),
-        underlined: flag(r.underline),
-        struck: flag(r.strikeout),
-        pitch: r.pitch_family,
-        charset: 0,
-    };
     // SAFETY: as documented.
-    unsafe { out.write_unaligned(t) };
+    unsafe { out.write_unaligned(TextMetricW::of(&r)) };
     1
 }
 
@@ -740,13 +510,13 @@ pub unsafe extern "system" fn GetTextMetricsA(hdc: usize, out: *mut TextMetricA)
         return 0;
     }
     let t = TextMetricA {
-        height: r.height,
-        ascent: r.ascent,
-        descent: r.descent,
-        int_lead: r.int_lead,
-        ext_lead: r.ext_lead,
-        ave: r.ave,
-        max: r.max,
+        height: r.logical_y(r.height),
+        ascent: r.logical_y(r.ascent),
+        descent: r.logical_y(r.descent),
+        int_lead: r.logical_y(r.int_lead),
+        ext_lead: r.logical_y(r.ext_lead),
+        ave: r.logical_x(r.ave),
+        max: r.logical_x(r.max),
         weight: r.weight,
         overhang: 0,
         aspect_x: 96,

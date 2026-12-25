@@ -616,6 +616,17 @@ fn queue_info(q: u32, a: usize) -> u64 {
     v
 }
 
+/// IsGUIThread: whether the thread has a message queue; `convert` gives it
+/// one.
+#[unsafe(no_mangle)]
+pub extern "system" fn IsGUIThread(convert: i32) -> i32 {
+    if convert != 0 {
+        queue_info(abi::QUEUE_CREATE, 0);
+        return 1;
+    }
+    queue_info(abi::QUEUE_THREAD_HAS_QUEUE, current_tid() as usize) as i32
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn GetQueueStatus(flags: u32) -> u32 {
     queue_info(abi::QUEUE_STATUS, flags as usize) as u32

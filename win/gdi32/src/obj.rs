@@ -1,5 +1,5 @@
-//! GDI objects other than DCs and bitmaps: pens, brushes, regions,
-//! palettes and fonts; and what applies to every object (GetObjectType,
+//! GDI objects other than DCs, bitmaps and palettes: pens, brushes, regions
+//! and fonts; and what applies to every object (GetObjectType,
 //! GetObject, DeleteObject, GetStockObject).
 //!
 //! Measured on Windows 11: DeleteObject of an object that is selected
@@ -273,14 +273,22 @@ pub extern "system" fn CreatePatternBrush(bitmap: usize) -> usize {
 }
 
 /// # Safety
-/// `dib` points at a packed DIB (BITMAPINFO and bits).
+/// `dib` points at a packed DIB (BITMAPINFO and bits). GetObject calls the
+/// brush BS_DIBPATTERN (measured).
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateDIBPatternBrushPt(dib: *const u8, usage: u32) -> usize {
     // SAFETY: the caller's packed DIB.
     match unsafe { crate::blit::pattern_of_packed(dib, usage) } {
-        Some(p) => new_brush(Brush { style: BS_DIBPATTERNPT, color: usage, hatch: dib as usize, pattern: Some(p) }),
+        Some(p) => new_brush(Brush { style: BS_DIBPATTERN, color: usage, hatch: dib as usize, pattern: Some(p) }),
         None => 0,
     }
+}
+
+/// The same from a movable memory block (nothing for a handle of none).
+#[unsafe(no_mangle)]
+pub extern "system" fn CreateDIBPatternBrush(dib: usize, usage: u32) -> usize {
+    // SAFETY: the block is a packed DIB, as documented.
+    sys::with_global(dib, |p| unsafe { CreateDIBPatternBrushPt(p as *const u8, usage) }).unwrap_or(0)
 }
 
 /// # Safety
@@ -297,6 +305,7 @@ pub unsafe extern "system" fn CreateBrushIndirect(lb: *const u8) -> usize {
         BS_NULL => stock(5) as usize,
         BS_HATCHED => CreateHatchBrush(hatch as i32, color),
         BS_PATTERN | 4 => CreatePatternBrush(hatch),
+        BS_DIBPATTERN => CreateDIBPatternBrush(hatch, color),
         // SAFETY: a packed DIB, per the LOGBRUSH.
         BS_DIBPATTERNPT => unsafe { CreateDIBPatternBrushPt(hatch as *const u8, color) },
         _ => 0,
@@ -305,7 +314,7 @@ pub unsafe extern "system" fn CreateBrushIndirect(lb: *const u8) -> usize {
 
 // ------------------------------------------------------------ regions ----
 
-fn new_region(r: Rgn) -> usize {
+pub fn new_region(r: Rgn) -> usize {
     with(|g| g.add(Obj::Region(r))) as usize
 }
 
@@ -546,94 +555,6 @@ pub unsafe extern "system" fn ExtCreateRegion(_xform: *const u8, size: u32, data
         v.push(unsafe { (data.add(32 + 16 * i) as *const Rect).read_unaligned() }.ordered());
     }
     new_region(Rgn::from_rects(&v))
-}
-
-// ----------------------------------------------------------- palettes ----
-
-/// # Safety
-/// `lp` points at a LOGPALETTE.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn CreatePalette(lp: *const u8) -> usize {
-    if lp.is_null() {
-        return 0;
-    }
-    // SAFETY: the caller's LOGPALETTE: version, count, entries.
-    let n = unsafe { (lp.add(2) as *const u16).read_unaligned() } as usize;
-    let mut entries = Vec::with_capacity(n);
-    for i in 0..n {
-        // SAFETY: as above.
-        entries.push(unsafe { (lp.add(4 + 4 * i) as *const u32).read_unaligned() });
-    }
-    with(|g| g.add(Obj::Palette(Palette { entries }))) as usize
-}
-
-/// # Safety
-/// `out` holds `n` PALETTEENTRYs (or is null).
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetPaletteEntries(h: usize, start: u32, n: u32, out: *mut u32) -> u32 {
-    with(|g| match g.get(h) {
-        Some(Obj::Palette(p)) => {
-            if out.is_null() {
-                return p.entries.len() as u32;
-            }
-            let mut k = 0;
-            for i in start..start.saturating_add(n) {
-                let Some(&e) = p.entries.get(i as usize) else { break };
-                // SAFETY: the caller's array of `n` entries.
-                unsafe { out.add(k).write_unaligned(e) };
-                k += 1;
-            }
-            k as u32
-        }
-        _ => 0,
-    })
-}
-
-/// # Safety
-/// `entries` holds `n` PALETTEENTRYs.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn SetPaletteEntries(h: usize, start: u32, n: u32, entries: *const u32) -> u32 {
-    with(|g| match g.get_mut(h) {
-        Some(Obj::Palette(p)) => {
-            let mut k = 0;
-            for i in start..start.saturating_add(n) {
-                let Some(e) = p.entries.get_mut(i as usize) else { break };
-                // SAFETY: the caller's array of `n` entries.
-                *e = unsafe { entries.add(k).read_unaligned() };
-                k += 1;
-            }
-            k as u32
-        }
-        _ => 0,
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetNearestPaletteIndex(h: usize, color: u32) -> u32 {
-    with(|g| match g.get(h) {
-        Some(Obj::Palette(p)) => {
-            let pal: Vec<u32> = p.entries.iter().map(|e| e & 0xFF_FFFF).collect();
-            opos_gdi::pixel::nearest(&pal, rgb_of(color))
-        }
-        _ => u32::MAX,
-    })
-}
-
-/// # Safety
-/// `out` holds `n` PALETTEENTRYs.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetSystemPaletteEntries(_dc: usize, start: u32, n: u32, out: *mut u32) -> u32 {
-    if out.is_null() {
-        return 0;
-    }
-    let mut k = 0;
-    for i in start..start.saturating_add(n).min(256) {
-        let e = if i < 10 { DEFAULT_PALETTE[i as usize] } else if i >= 246 { DEFAULT_PALETTE[(i - 236) as usize] } else { 0 };
-        // SAFETY: the caller's array.
-        unsafe { out.add(k).write_unaligned(e) };
-        k += 1;
-    }
-    k as u32
 }
 
 // -------------------------------------------------------------- fonts ----

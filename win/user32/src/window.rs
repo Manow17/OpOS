@@ -547,13 +547,20 @@ fn destroy_list(hwnd: usize, stage: u32) -> Vec<usize> {
     fetch(|b, c, o| unsafe { NtUserDestroyWindow(hwnd, stage as usize, b, c, o) }).unwrap_or_default()
 }
 
+/// Marks a window as being destroyed and lists the windows it owns, as many
+/// as fit: the status (1 if it was marked before), and how many there are.
+fn begin_destroy(hwnd: usize, owned: &mut [u64]) -> (i32, u64) {
+    let mut n = 0u64;
+    // SAFETY: a valid buffer.
+    let s = unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_BEGIN as usize, owned.as_mut_ptr() as usize, owned.len(), &mut n as *mut u64 as usize) };
+    (s, n)
+}
+
 /// DestroyWindow.
 pub fn destroy(hwnd: usize) -> i32 {
     let Some(i) = query(hwnd) else { return 0 };
     let mut owned_buf = vec![0u64; 64];
-    let mut n = 0u64;
-    // SAFETY: a valid buffer.
-    let s = unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_BEGIN as usize, owned_buf.as_mut_ptr() as usize, owned_buf.len(), &mut n as *mut u64 as usize) };
+    let (s, n) = begin_destroy(hwnd, &mut owned_buf);
     if check(s).is_err() {
         return 0;
     }
@@ -604,13 +611,12 @@ pub fn destroy(hwnd: usize) -> i32 {
             send(h, WM_DESTROY, 0, 0, false);
         }
     }
-    let post = destroy_list(hwnd, abi::DESTROY_TREE_POST);
-    for &h in &post {
+    // A child is gone when its parent gets WM_NCDESTROY (measured).
+    for h in destroy_list(hwnd, abi::DESTROY_TREE_POST) {
         if exists(h) {
+            begin_destroy(h, &mut []);
             send(h, WM_NCDESTROY, 0, 0, false);
         }
-    }
-    for h in post {
         crate::menu::bar::window_destroyed(h);
         crate::caret::window_destroyed(h);
         crate::controls::scrollbar::window_destroyed(h);
@@ -621,10 +627,11 @@ pub fn destroy(hwnd: usize) -> i32 {
         crate::dialog::forget(h);
         crate::dpi::forget(h);
         message::forget_timers(h);
+        // SAFETY: plain values. (A child of another thread's is refused, and
+        // goes with this thread's window.)
+        unsafe { NtUserDestroyWindow(h, abi::DESTROY_FREE as usize, 0, 0, 0) };
+        message::invalidate();
     }
-    // SAFETY: plain values.
-    unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0) };
-    message::invalidate();
     1
 }
 
@@ -677,6 +684,14 @@ pub fn visible(hwnd: usize) -> bool {
 #[unsafe(no_mangle)]
 pub extern "system" fn IsWindowVisible(hwnd: usize) -> i32 {
     i32::from(visible(hwnd))
+}
+
+/// IsWindowInDestroy: whether DestroyWindow has begun on the window. A child
+/// that goes with its parent is only being destroyed from WM_NCDESTROY on.
+/// (Measured: 0x80 for yes.)
+#[unsafe(no_mangle)]
+pub extern "system" fn IsWindowInDestroy(hwnd: usize) -> i32 {
+    query(hwnd).map_or(0, |i| if i.flags & abi::DESTROYING != 0 { 0x80 } else { 0 })
 }
 
 #[unsafe(no_mangle)]
@@ -1595,7 +1610,11 @@ pub fn set_pos_state(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32
     let iconic = i.style & crate::minmax::WS_MINIMIZE != 0;
     let iconic_before = was_iconic.unwrap_or(iconic);
     let (cw, _, _) = rel_rects(&i);
-    let mut wp = WindowPos { hwnd, after, x, y, cx: cx.max(0), cy: cy.max(0), flags };
+    // Measured (wndextreme.c): a place has 16 bits, a size too; only what the
+    // window itself asks for may be more.
+    let place = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    let size = |v: i32| v.clamp(0, i32::from(u16::MAX));
+    let mut wp = WindowPos { hwnd, after, x: place(x), y: place(y), cx: size(cx), cy: size(cy), flags };
     send(hwnd, WM_WINDOWPOSCHANGING, 0, &mut wp as *mut _ as isize, false);
     let Some(i) = query(hwnd) else { return false };
     let f = wp.flags;
@@ -1981,9 +2000,10 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
         crate::paint::WM_PAINT => crate::paint::def_paint(hwnd),
         crate::paint::WM_ERASEBKGND => crate::paint::def_erase(hwnd, wp),
         crate::paint::WM_NCPAINT => {
-            crate::paint::def_nc_paint(hwnd, wp);
+            crate::ncpaint::def_nc_paint(hwnd, wp);
             0
         }
+        crate::print::WM_PRINT => crate::print::def_print(hwnd, wp, lp as u32),
         crate::focus::WM_NCACTIVATE => {
             // The frame keeps the state wParam gives; the caption shows it
             // at once (no message is sent): the compositor draws a
@@ -1991,7 +2011,7 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             // (The high bits carry a minimized window's state.)
             crate::paint::set_frame_active(hwnd, wp & 0xFFFF != 0);
             if visible(hwnd) && query(hwnd).is_some_and(|i| i.style & WS_CAPTION == WS_CAPTION && i.style & WS_CHILD != 0) {
-                crate::paint::def_nc_paint(hwnd, 1);
+                crate::ncpaint::def_nc_paint(hwnd, 1);
             }
             1
         }
@@ -2002,9 +2022,12 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             }
             0
         }
-        0x0011 | 0x0013 => 1, // WM_QUERYENDSESSION, WM_QUERYOPEN
-        // The list box does what it always does (usrmisc.c).
-        crate::controls::WM_VKEYTOITEM | crate::controls::WM_CHARTOITEM => -1,
+        // (Measured, wnddefault.c.) WM_QUERYENDSESSION, WM_QUERYOPEN,
+        // WM_ICONERASEBKGND, WM_SETHOTKEY, WM_POWERBROADCAST and
+        // WM_DEVICECHANGE.
+        0x0011 | 0x0013 | 0x0027 | 0x0032 | 0x0218 | 0x0219 => 1,
+        // The list box does what it always does; WM_POINTERACTIVATE.
+        crate::controls::WM_VKEYTOITEM | crate::controls::WM_CHARTOITEM | 0x024B => -1,
         crate::controls::WM_SYSTIMER => {
             if wp == crate::caret::TIMER_ID {
                 crate::caret::blink(hwnd);

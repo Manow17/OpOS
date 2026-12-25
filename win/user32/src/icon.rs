@@ -467,8 +467,11 @@ fn on_symbol(id: usize, n: i32, x: i32, y: i32) -> bool {
 
 /// A generic icon for LoadIcon(NULL, IDI_*): a rounded square in the
 /// theme's accent (the application's); red, blue or yellow circles with
-/// their symbols.
-fn system_icon(id: usize, size: i32) -> Option<Icon> {
+/// their symbols. It is drawn at its larger side and squeezed to the other.
+fn system_icon(id: usize, w: i32, h: i32) -> Option<Icon> {
+    if w < 1 || h < 1 {
+        return None;
+    }
     let color = match id {
         32512 | 32517 => opos_winabi::theme::ACCENT & 0xFF_FFFF,
         32513 => 0xD13438,
@@ -477,7 +480,7 @@ fn system_icon(id: usize, size: i32) -> Option<Icon> {
         32518 => 0x2F6FD6,
         _ => return None,
     };
-    let n = size;
+    let n = w.max(h);
     let mut px = vec![0u32; (n * n) as usize];
     let mut mask = vec![1u8; (n * n) as usize];
     let r = n / 2 - 1;
@@ -498,7 +501,7 @@ fn system_icon(id: usize, size: i32) -> Option<Icon> {
             }
         }
     }
-    Some(Icon { shared: true, key: Some((0, Vec::new(), id as i32, n)), ..Icon::cut(n, n, px, mask) })
+    Some(Icon { shared: true, key: Some((0, Vec::new(), id as i32, w)), ..scale_icon(&Icon::cut(n, n, px, mask), w, h) })
 }
 
 fn find_shared(module: usize, key: &[u16], id: usize, w: i32, h: i32, icon: bool) -> Option<usize> {
@@ -517,11 +520,12 @@ fn find_shared(module: usize, key: &[u16], id: usize, w: i32, h: i32, icon: bool
 /// `name` is a number or a terminated string.
 pub unsafe fn load(module: usize, name: usize, cx: i32, cy: i32, shared: bool, ansi: bool, icon: bool) -> usize {
     if module == 0 {
-        let size = if cx == 0 { CX_ICON } else { cx };
-        if let Some(h) = find_shared(0, &[], name, size, size, true) {
+        let w = if cx == 0 { CX_ICON } else { cx };
+        let h = if cy == 0 { w } else { cy };
+        if let Some(h) = find_shared(0, &[], name, w, h, true) {
             return h;
         }
-        return system_icon(name, size).map_or(0, add);
+        return system_icon(name, w, h).map_or(0, add);
     }
     // SAFETY: the caller's name.
     let (key, z) = unsafe { name_key(name, ansi) };

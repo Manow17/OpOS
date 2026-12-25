@@ -81,7 +81,7 @@ pub fn desktop_changed() {
             continue;
         }
         for c in crate::window::list(h, 0, true) {
-            if crate::paint::theme_framed(c) {
+            if crate::ncpaint::theme_framed(c) {
                 crate::paint::invalidate(c, None, abi::RDW_INVALIDATE | abi::RDW_ERASE | abi::RDW_FRAME | abi::RDW_ALLCHILDREN);
             }
         }
