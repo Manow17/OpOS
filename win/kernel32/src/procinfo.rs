@@ -2,9 +2,8 @@
 //! id, the times of processes, threads and the system, the process list
 //! (`K32EnumProcesses`), memory counters (`K32GetProcessMemoryInfo`,
 //! `K32GetPerformanceInfo`, `GlobalMemoryStatusEx`) and image names
-//! (`QueryFullProcessImageName`, `K32GetProcessImageFileName`,
-//! `K32GetModuleFileNameEx` for a process's program). psapi.dll forwards
-//! its functions here, as Windows's does.
+//! (`QueryFullProcessImageName`, `K32GetProcessImageFileName`). psapi.dll
+//! forwards its functions here, as Windows's does.
 //!
 //! The rules (buffer sizes, which call fails with which error) were
 //! measured on Windows 11:
@@ -26,15 +25,15 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const PROCESS_NAME_NATIVE: u32 = 1;
 const SYSTEM_BASIC_INFORMATION: u32 = 0;
 const SYSTEM_PERFORMANCE_INFORMATION: u32 = 2;
-const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+pub(crate) const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
 
 /// CLIENT_ID: a process id and a thread id.
 #[repr(C)]
 pub struct ClientIdArg {
-    process: usize,
-    thread: usize,
+    pub process: usize,
+    pub thread: usize,
 }
 
 #[repr(C)]
@@ -51,25 +50,17 @@ fn put_time(out: *mut FileTime, v: u64) {
     }
 }
 
-fn u64_at(b: &[u8], at: usize) -> u64 {
+pub(crate) fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
+pub(crate) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn OpenProcess(access: u32, inherit: i32, id: u32) -> usize {
-    const OBJ_INHERIT: u32 = 2;
-    let attributes = nt::ObjectAttributes {
-        length: size_of::<nt::ObjectAttributes>() as u32,
-        root: 0,
-        name: core::ptr::null(),
-        attributes: if inherit != 0 { OBJ_INHERIT } else { 0 },
-        security: 0,
-        qos: 0,
-    };
+    let attributes = nt::ObjectAttributes::unnamed(inherit != 0);
     let cid = ClientIdArg { process: id as usize, thread: 0 };
     let mut h = 0usize;
     // SAFETY: valid pointers.
@@ -117,8 +108,9 @@ pub extern "system" fn GetThreadTimes(h: usize, creation: *mut FileTime, exit: *
     1
 }
 
-/// A system information class into a buffer that grows until it fits.
-fn system_information(class: u32, first: usize) -> Option<Vec<u8>> {
+/// A system information class into a buffer that grows until it fits, and the
+/// bytes used of it. Pointers in the answer point into the buffer.
+pub(crate) fn system_buffer(class: u32, first: usize) -> Option<(Vec<u64>, usize)> {
     let mut size = first;
     loop {
         // Eight-byte aligned (the class wants at least four).
@@ -134,10 +126,21 @@ fn system_information(class: u32, first: usize) -> Option<Vec<u8>> {
             fail(s);
             return None;
         }
-        // SAFETY: the u64s as bytes.
-        let bytes = unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), need as usize) };
-        return Some(bytes.to_vec());
+        return Some((v, need as usize));
     }
+}
+
+/// The bytes of a system information class that has no pointers.
+fn system_information(class: u32, first: usize) -> Option<Vec<u8>> {
+    let (v, used) = system_buffer(class, first)?;
+    // SAFETY: the u64s as bytes.
+    Some(unsafe { core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), used) }.to_vec())
+}
+
+/// Bytes of physical memory nobody uses.
+pub(crate) fn available_memory() -> Option<u64> {
+    let perf = system_information(SYSTEM_PERFORMANCE_INFORMATION, 0x178)?;
+    Some(u64::from(u32_at(&perf, 0x2C)) * 4096)
 }
 
 /// GetSystemTimes: the sums over the processors of their idle, kernel
@@ -293,7 +296,7 @@ pub unsafe extern "system" fn GlobalMemoryStatusEx(out: *mut u8) -> i32 {
 
 /// The process's program as a Win32 path (class 43) or the kernel's
 /// device path (class 27).
-fn image_name(h: usize, native: bool) -> Option<Vec<u16>> {
+pub(crate) fn image_name(h: usize, native: bool) -> Option<Vec<u16>> {
     let mut b: Vec<u64> = alloc::vec![0; 128];
     loop {
         let mut need = 0u32;
@@ -359,25 +362,6 @@ pub unsafe extern "system" fn QueryFullProcessImageNameA(h: usize, flags: u32, o
     1
 }
 
-/// Copies `name` and a NUL into `out` (`size` units), cut to fit as
-/// GetModuleFileName cuts; returns the units copied without the NUL.
-fn copy_cut<T: Copy + Default>(name: &[T], out: *mut T, size: u32) -> u32 {
-    if size == 0 {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    let n = name.len().min(size as usize - 1);
-    // SAFETY: the caller's buffer of `size` units.
-    unsafe {
-        core::ptr::copy_nonoverlapping(name.as_ptr(), out, n);
-        out.add(n).write(T::default());
-    }
-    if n < name.len() {
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-    }
-    n as u32
-}
-
 /// Copies `name` and a NUL into `out` (`size` units) if they fit; if not,
 /// nothing is written and the call fails with ERROR_INSUFFICIENT_BUFFER
 /// (as K32GetProcessImageFileName does on Windows, unlike
@@ -405,35 +389,4 @@ pub unsafe extern "system" fn K32GetProcessImageFileNameW(h: usize, out: *mut u1
 pub unsafe extern "system" fn K32GetProcessImageFileNameA(h: usize, out: *mut u8, size: u32) -> u32 {
     let Some(name) = image_name(h, true) else { return 0 };
     copy_whole(&crate::nls::to_ansi(&name), out, size)
-}
-
-/// K32GetModuleFileNameEx for a process's program (module NULL); another
-/// process's DLLs cannot be named (ERROR_INVALID_HANDLE), the caller's own
-/// are GetModuleFileName's.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn K32GetModuleFileNameExW(h: usize, module: usize, out: *mut u16, size: u32) -> u32 {
-    if module != 0 {
-        if h == crate::process::GetCurrentProcess() {
-            // SAFETY: forwarded.
-            return unsafe { crate::process::GetModuleFileNameW(module, out, size) };
-        }
-        SetLastError(crate::error::ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    let Some(name) = image_name(h, false) else { return 0 };
-    copy_cut(&name, out, size)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn K32GetModuleFileNameExA(h: usize, module: usize, out: *mut u8, size: u32) -> u32 {
-    if module != 0 {
-        if h == crate::process::GetCurrentProcess() {
-            // SAFETY: forwarded.
-            return unsafe { crate::process::GetModuleFileNameA(module, out, size) };
-        }
-        SetLastError(crate::error::ERROR_INVALID_HANDLE);
-        return 0;
-    }
-    let Some(name) = image_name(h, false) else { return 0 };
-    copy_cut(&crate::nls::to_ansi(&name), out, size)
 }

@@ -6,6 +6,8 @@ use opos_winabi::{peb as P, teb as T};
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     pub fn NtClose(handle: usize) -> i32;
+    pub fn NtOpenKey(out: *mut usize, access: u32, attributes: *const ObjectAttributes) -> i32;
+    pub fn NtQueryValueKey(key: usize, name: *const UnicodeString, class: u32, buffer: *mut u8, length: u32, out_length: *mut u32) -> i32;
     pub fn NtWriteFile(file: usize, event: usize, apc: usize, apc_context: usize, iosb: *mut IoStatus, buffer: *const u8, length: u32, offset: *const i64, key: usize) -> i32;
     pub fn NtReadFile(file: usize, event: usize, apc: usize, apc_context: usize, iosb: *mut IoStatus, buffer: *mut u8, length: u32, offset: *const i64, key: usize) -> i32;
     pub fn NtTerminateProcess(process: usize, status: i32) -> i32;
@@ -48,6 +50,13 @@ unsafe extern "system" {
     pub fn NtAllocateVirtualMemory(process: usize, base: *mut usize, zero_bits: usize, size: *mut usize, kind: u32, protect: u32) -> i32;
     pub fn NtFreeVirtualMemory(process: usize, base: *mut usize, size: *mut usize, kind: u32) -> i32;
     pub fn NtProtectVirtualMemory(process: usize, base: *mut usize, size: *mut usize, protect: u32, old: *mut u32) -> i32;
+    pub fn NtLockFile(file: usize, event: usize, apc: usize, apc_context: usize, iosb: *mut IoStatus, offset: *const u64, length: *const u64, key: u32, fail_immediately: u8, exclusive: u8) -> i32;
+    pub fn NtUnlockFile(file: usize, iosb: *mut IoStatus, offset: *const u64, length: *const u64, key: u32) -> i32;
+    pub fn NtCancelSynchronousIoFile(thread: usize, request: usize, iosb: *mut IoStatus) -> i32;
+    pub fn NtReadVirtualMemory(process: usize, base: usize, buffer: *mut u8, size: usize, copied: *mut usize) -> i32;
+    pub fn NtWriteVirtualMemory(process: usize, base: usize, buffer: *const u8, size: usize, copied: *mut usize) -> i32;
+    pub fn NtGetCurrentProcessorNumber() -> u32;
+    pub fn NtOpenThread(out: *mut usize, access: u32, attributes: *const ObjectAttributes, client_id: *const crate::procinfo::ClientIdArg) -> i32;
     pub fn NtQueryVirtualMemory(process: usize, base: usize, class: u32, out: *mut u8, length: usize, out_length: *mut usize) -> i32;
     pub fn RtlInitializeCriticalSection(cs: usize) -> i32;
     pub fn RtlInitializeCriticalSectionAndSpinCount(cs: usize, spin: u32) -> i32;
@@ -100,6 +109,11 @@ pub struct ObjectAttributes {
 }
 
 impl ObjectAttributes {
+    /// Attributes for something without a name.
+    pub fn unnamed(inherit: bool) -> Self {
+        ObjectAttributes { length: 48, root: 0, name: core::ptr::null(), attributes: if inherit { 2 } else { 0 }, security: 0, qos: 0 }
+    }
+
     /// Case-insensitive attributes for `name` (OBJ_CASE_INSENSITIVE, plus
     /// OBJ_INHERIT if asked).
     pub fn new(name: &UnicodeString, inherit: bool) -> Self {

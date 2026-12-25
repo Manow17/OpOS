@@ -1,10 +1,10 @@
 //! Child processes: `CreateProcessW`/`A`, waiting for a process or thread,
 //! and the exit code.
 //!
-//! `CreateProcessW` finds the program (the application name, or the first
-//! word of the command line, with `.exe` added if it has no extension,
-//! searched in the caller's program directory, the current directory and
-//! `PATH`), builds a normalized RTL_USER_PROCESS_PARAMETERS block and asks
+//! `CreateProcessW` finds the program (the file the application name says,
+//! or the one the command line starts with, with `.exe` added if it has no
+//! extension, searched in the caller's program directory, the current one,
+//! the system's and `PATH`), builds a normalized RTL_USER_PROCESS_PARAMETERS block and asks
 //! the kernel for the process (`OpCreateUserProcess`). With
 //! `STARTF_USESTDHANDLES` the child's standard handles are the given ones
 //! (inherited when `bInheritHandles` is set, as on Windows); otherwise it
@@ -21,7 +21,7 @@
 //! The child gets the priority class the flags name (with several, the
 //! lowest), else IDLE or BELOW_NORMAL if this process has it, else NORMAL.
 
-use crate::error::{SetLastError, fail};
+use crate::error::{GetLastError, SetLastError, fail};
 use crate::file::wide_z;
 use crate::nt::{self, UnicodeString};
 use crate::path;
@@ -30,9 +30,12 @@ use alloc::vec::Vec;
 use opos_winabi::params as PP;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_NAME: u32 = 123;
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+const ERROR_DIRECTORY: u32 = 267;
 /// Longest string (in UTF-16 units) a parameter block can hold.
 const MAX_PARAM_STRING: usize = 32766;
 const CREATE_SUSPENDED: u32 = 0x4;
@@ -60,6 +63,8 @@ pub struct ProcessInformation {
 
 const BS: u16 = b'\\' as u16;
 const QUOTE: u16 = b'"' as u16;
+/// `.exe`, which a name on the command line without an extension gets.
+const EXE: &[u16] = &[b'.' as u16, b'e' as u16, b'x' as u16, b'e' as u16];
 
 fn attributes(path: &[u16]) -> u32 {
     let z: Vec<u16> = path.iter().copied().chain([0]).collect();
@@ -76,58 +81,58 @@ fn is_dir(path: &[u16]) -> bool {
     a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY != 0
 }
 
-/// The program named by the first word of a command line.
-fn first_word(cmd: &[u16]) -> Vec<u16> {
+/// The program an application name gives: that file and nothing else, with
+/// no extension added and no search.
+fn named_program(app: &[u16]) -> Result<Vec<u16>, u32> {
+    let full = path::full_path(app).map_err(|e| match e {
+        path::PathError::InvalidName if !path::is_blank(app) => ERROR_INVALID_NAME,
+        _ => ERROR_PATH_NOT_FOUND,
+    })?;
+    match attributes(&full) {
+        INVALID_FILE_ATTRIBUTES => Err(GetLastError()),
+        a if a & FILE_ATTRIBUTE_DIRECTORY != 0 => Err(ERROR_ACCESS_DENIED),
+        _ => Ok(full),
+    }
+}
+
+/// The program a command line names. Without quotes the name may hold
+/// blanks, so it is tried up to each of them in turn (`a b\c.exe d` may be
+/// `a.exe`, `a b\c.exe` or `a b\c.exe d.exe`). A folder of the name is
+/// passed over, and is the error if nothing else is found.
+fn searched_program(cmd: &[u16]) -> Result<Vec<u16>, u32> {
+    let blank = |c: u16| c == u16::from(b' ') || c == u16::from(b'\t');
+    let mut names: Vec<&[u16]> = Vec::new();
     if cmd.first() == Some(&QUOTE) {
-        cmd[1..].iter().copied().take_while(|&c| c != QUOTE).collect()
+        names.extend(cmd[1..].split(|&c| c == QUOTE).next());
     } else {
-        cmd.iter().copied().take_while(|&c| c != b' ' as u16 && c != b'\t' as u16).collect()
+        names.extend((0..cmd.len()).filter(|&i| blank(cmd[i])).map(|i| &cmd[..i]));
+        names.push(cmd);
     }
-}
-
-/// `name` with `.exe` added when its last component has no extension.
-fn with_exe(name: &[u16]) -> Vec<u16> {
-    let last = name.rsplit(|&c| c == BS || c == b'/' as u16).next().unwrap_or(&[]);
-    let mut n = name.to_vec();
-    if !last.contains(&(b'.' as u16)) {
-        n.extend(".exe".encode_utf16());
+    let first = names[0];
+    if path::is_blank(first) {
+        return Err(ERROR_INVALID_PARAMETER);
     }
-    n
-}
-
-/// The full path of the program to start, or None (ERROR_FILE_NOT_FOUND).
-fn find_program(name: &[u16], search: bool) -> Option<Vec<u16>> {
-    let has_dir = name.iter().any(|&c| c == BS || c == b'/' as u16 || c == b':' as u16);
-    if !search || has_dir {
-        let full = path::full_path(name).ok()?;
-        return is_file(&full).then_some(full);
-    }
-    let mut dirs: Vec<Vec<u16>> = Vec::new();
-    if let Some(exe) = crate::process::module_path(0) {
-        if let Some(i) = exe.iter().rposition(|&c| c == BS) {
-            dirs.push(exe[..=i].to_vec());
-        }
-    }
-    dirs.push(path::current_dir());
-    let path_var = crate::env::get(&"PATH".encode_utf16().collect::<Vec<_>>()).unwrap_or_default();
-    for d in path_var.split(|&c| c == b';' as u16).filter(|d| !d.is_empty()) {
-        let mut d = d.to_vec();
-        if d.last() != Some(&BS) {
-            d.push(BS);
-        }
-        dirs.push(d);
-    }
-    for mut d in dirs {
-        d.extend_from_slice(name);
-        if let Ok(full) = path::full_path(&d) {
-            if is_file(&full) {
-                return Some(full);
-            }
+    let dirs = program_dirs();
+    let mut error = ERROR_FILE_NOT_FOUND;
+    for name in names {
+        match crate::search::find(&dirs, name, EXE) {
+            Some(p) if is_file(&p) => return Ok(p),
+            Some(_) => error = ERROR_ACCESS_DENIED,
+            None => {}
         }
     }
     // Last, the system's own programs (the boot programs, which the
     // kernel finds by their bare name).
-    Some(name.to_vec())
+    if error == ERROR_FILE_NOT_FOUND && is_bare(first) { Ok(crate::search::with_extension(first, EXE)) } else { Err(error) }
+}
+
+/// Where a program named without a folder is looked for: this program's
+/// folder, the current one, the system's, and those on PATH.
+fn program_dirs() -> Vec<Vec<u16>> {
+    let mut dirs = Vec::from([crate::dllpath::program_dir(), path::current_dir()]);
+    dirs.extend(crate::search::system_dirs());
+    dirs.extend(crate::dllpath::path_dirs());
+    dirs
 }
 
 /// Whether `name` is a bare program name (a boot program's).
@@ -214,8 +219,19 @@ unsafe fn ansi_env(env: *const u8) -> Vec<u16> {
     crate::nls::from_ansi(unsafe { core::slice::from_raw_parts(env, n + 2) })
 }
 
+/// The folder a child starts in, with its separator: this process's own if
+/// none is given; None if the given one is not a folder.
+fn start_dir(cwd: Option<&[u16]>) -> Option<Vec<u16>> {
+    let Some(cwd) = cwd else { return Some(path::current_dir()) };
+    let mut d = path::full_path(cwd).ok().filter(|d| is_dir(d))?;
+    if d.last() != Some(&BS) {
+        d.push(BS);
+    }
+    Some(d)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cwd: Option<&[u16]>, si: &StartupInfo, desktop: &[u16], title: &[u16], pi: *mut ProcessInformation) -> i32 {
+fn create(app: Option<&[u16]>, cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cwd: Option<&[u16]>, si: &StartupInfo, desktop: &[u16], title: &[u16], pi: *mut ProcessInformation) -> i32 {
     if flags & (CREATE_NEW_CONSOLE | DETACHED_PROCESS) == CREATE_NEW_CONSOLE | DETACHED_PROCESS {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -232,31 +248,32 @@ fn create(app: &[u16], cmd: &[u16], inherit: bool, flags: u32, env: Vec<u16>, cw
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let (program, search) = if app.is_empty() { (with_exe(&first_word(cmd)), true) } else { (app.to_vec(), false) };
-    let Some(image) = find_program(&program, search) else {
-        SetLastError(ERROR_FILE_NOT_FOUND);
+    // Measured (k32proc.c): a missing folder to start in is reported before
+    // what is wrong with an application name, but after a command line's
+    // program that is not found.
+    let looked_up = match app {
+        Some(_) => None,
+        None => Some(searched_program(cmd)),
+    };
+    if let Some(Err(e)) = looked_up {
+        SetLastError(e);
         return 0;
+    }
+    let Some(cwd) = start_dir(cwd) else {
+        SetLastError(ERROR_DIRECTORY);
+        return 0;
+    };
+    let image = match looked_up.unwrap_or_else(|| named_program(app.unwrap_or_default())) {
+        Ok(image) => image,
+        Err(e) => {
+            SetLastError(e);
+            return 0;
+        }
     };
     let mut command_line = cmd.to_vec();
     if command_line.is_empty() {
         command_line = if image.contains(&(b' ' as u16)) { [QUOTE].iter().chain(image.iter()).chain([QUOTE].iter()).copied().collect() } else { image.clone() };
     }
-    let cwd = match cwd {
-        None => path::current_dir(),
-        // It must be an existing directory.
-        Some(cwd) => match path::full_path(cwd) {
-            Ok(mut d) if is_dir(&d) => {
-                if d.last() != Some(&BS) {
-                    d.push(BS);
-                }
-                d
-            }
-            _ => {
-                SetLastError(267); // ERROR_DIRECTORY
-                return 0;
-            }
-        },
-    };
     let nt = if is_bare(&image) { Ok(image.clone()) } else { path::nt_path(&image) };
     let Ok(nt_image) = nt else {
         SetLastError(ERROR_FILE_NOT_FOUND);
@@ -351,7 +368,7 @@ pub(crate) fn start_terminal(id: u64) {
     decimal(id, &mut cmd);
     let si = StartupInfo::empty();
     let mut pi = ProcessInformation { process: 0, thread: 0, process_id: 0, thread_id: 0 };
-    if create(&[], &cmd, false, DETACHED_PROCESS | crate::priority::NORMAL_PRIORITY_CLASS, current_env(), None, &si, &[], &[], &mut pi) != 0 {
+    if create(None, &cmd, false, DETACHED_PROCESS | crate::priority::NORMAL_PRIORITY_CLASS, current_env(), None, &si, &[], &[], &mut pi) != 0 {
         // SAFETY: the handles just made.
         unsafe {
             nt::NtClose(pi.process);
@@ -419,7 +436,7 @@ pub unsafe extern "system" fn CreateProcessW(
     };
     // SAFETY: the caller's STARTUPINFOW.
     let s = unsafe { &*si };
-    create(wide_z(app), wide_z(cmd), inherit != 0, flags, env, (!cwd.is_null()).then(|| wide_z(cwd)), s, wide_z(s.desktop), wide_z(s.title), pi)
+    create((!app.is_null()).then(|| wide_z(app)), wide_z(cmd), inherit != 0, flags, env, (!cwd.is_null()).then(|| wide_z(cwd)), s, wide_z(s.desktop), wide_z(s.title), pi)
 }
 
 #[unsafe(no_mangle)]
@@ -455,7 +472,8 @@ pub unsafe extern "system" fn CreateProcessA(
     let desktop = z(crate::file::ansi_arg(s.desktop.cast()));
     let title = z(crate::file::ansi_arg(s.title.cast()));
     let cwd = (!cwd.is_null()).then(|| z(crate::file::ansi_arg(cwd)));
-    create(&z(crate::file::ansi_arg(app)), &z(crate::file::ansi_arg(cmd)), inherit != 0, flags, env, cwd.as_deref(), s, &desktop, &title, pi)
+    let app = (!app.is_null()).then(|| z(crate::file::ansi_arg(app)));
+    create(app.as_deref(), &z(crate::file::ansi_arg(cmd)), inherit != 0, flags, env, cwd.as_deref(), s, &desktop, &title, pi)
 }
 
 // ----------------------------------------------------------- waiting ----
@@ -484,16 +502,16 @@ pub extern "system" fn WaitForSingleObject(h: usize, ms: u32) -> u32 {
 /// PROCESS_BASIC_INFORMATION.
 #[repr(C)]
 #[derive(Default)]
-struct BasicInformation {
+pub(crate) struct BasicInformation {
     exit_status: i32,
-    peb: usize,
+    pub(crate) peb: usize,
     affinity: usize,
     base_priority: i32,
-    process_id: usize,
+    pub(crate) process_id: usize,
     parent_id: usize,
 }
 
-fn basic(h: usize) -> Option<BasicInformation> {
+pub(crate) fn basic(h: usize) -> Option<BasicInformation> {
     let mut b = BasicInformation::default();
     // SAFETY: a buffer of the class's size.
     let s = unsafe { nt::NtQueryInformationProcess(h, 0, (&raw mut b).cast(), size_of::<BasicInformation>() as u32, core::ptr::null_mut()) };

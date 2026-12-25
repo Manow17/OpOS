@@ -39,6 +39,9 @@ services! {
     NtQueryDirectoryFile = NT_QUERY_DIRECTORY_FILE(file, event, apc, apc_context, iosb, buffer, length, class, single, pattern, restart);
     NtFlushBuffersFile = NT_FLUSH_BUFFERS_FILE(file, iosb);
     NtQueryVirtualMemory = NT_QUERY_VIRTUAL_MEMORY(process, base, class, buffer, length, out_length);
+    NtReadVirtualMemory = NT_READ_VIRTUAL_MEMORY(process, base, buffer, size, copied);
+    NtWriteVirtualMemory = NT_WRITE_VIRTUAL_MEMORY(process, base, buffer, size, copied);
+    NtOpenThread = NT_OPEN_THREAD(out, access, attributes, client_id);
     NtCreateSection = NT_CREATE_SECTION(out, access, attributes, maximum_size, protect, allocation, file);
     NtOpenSection = NT_OPEN_SECTION(out, access, attributes);
     NtMapViewOfSection = NT_MAP_VIEW_OF_SECTION(section, process, base, zero_bits, commit, offset, view_size, inherit, allocation, protect);
@@ -103,6 +106,9 @@ services! {
     NtRemoveIoCompletionEx = NT_REMOVE_IO_COMPLETION_EX(port, entries, count, removed, timeout, alertable);
     NtCancelIoFile = NT_CANCEL_IO_FILE(file, iosb);
     NtCancelIoFileEx = NT_CANCEL_IO_FILE_EX(file, request, iosb);
+    NtCancelSynchronousIoFile = NT_CANCEL_SYNCHRONOUS_IO_FILE(thread, request, iosb);
+    NtLockFile = NT_LOCK_FILE(file, event, apc, apc_context, iosb, offset, length, key, fail_immediately, exclusive);
+    NtUnlockFile = NT_UNLOCK_FILE(file, iosb, offset, length, key);
 }
 
 /// NtOpenFile: NtCreateFile with FILE_OPEN and no allocation size,

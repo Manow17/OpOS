@@ -10,6 +10,11 @@
 //! * [`except`]: `RtlRaiseException`, vectored handlers, the frame search,
 //!   the top-level filter
 //! * [`scope`]: `__C_specific_handler` (MSVC's `__try` blocks)
+//! * [`security`]: SIDs, access control lists, security descriptors
+//! * [`status`]: the last status and error, `RtlNtStatusToDosError`
+//! * [`strings`]: counted strings (`RtlInitUnicodeString` and friends)
+//! * [`utf8`]: `RtlUTF8ToUnicodeN`, `RtlUnicodeToUTF8N`
+//! * [`version`]: `RtlGetVersion` and the timers' resolution
 //! * [`unwinding`]: `RtlUnwindEx`, `RtlUnwind`, `RtlRestoreContext`,
 //!   `_local_unwind`
 //! * [`jump`]: `setjmp` and `longjmp`
@@ -31,13 +36,18 @@ pub mod ldr;
 pub mod nt;
 pub mod res;
 pub mod scope;
+pub mod security;
 pub mod start;
+pub mod status;
+pub mod strings;
 pub mod sync;
 pub mod tp;
 mod sys;
 pub mod teb;
 pub mod unwind;
 pub mod unwinding;
+pub mod utf8;
+pub mod version;
 
 #[global_allocator]
 static ALLOC: heap::ProcessHeap = heap::ProcessHeap;

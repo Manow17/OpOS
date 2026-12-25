@@ -8,6 +8,12 @@ const FORWARDED: &[(&str, &str)] = &[
     ("GetPerformanceInfo", "K32GetPerformanceInfo"),
     ("GetProcessImageFileNameA", "K32GetProcessImageFileNameA"),
     ("GetProcessImageFileNameW", "K32GetProcessImageFileNameW"),
+    ("EmptyWorkingSet", "K32EmptyWorkingSet"),
+    ("EnumProcessModules", "K32EnumProcessModules"),
+    ("EnumProcessModulesEx", "K32EnumProcessModulesEx"),
+    ("GetModuleBaseNameA", "K32GetModuleBaseNameA"),
+    ("GetModuleBaseNameW", "K32GetModuleBaseNameW"),
+    ("GetModuleInformation", "K32GetModuleInformation"),
     ("GetModuleFileNameExA", "K32GetModuleFileNameExA"),
     ("GetModuleFileNameExW", "K32GetModuleFileNameExW"),
 ];

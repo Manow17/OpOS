@@ -28,11 +28,11 @@ const COLON: u16 = b':' as u16;
 const DOT: u16 = b'.' as u16;
 const SPACE: u16 = b' ' as u16;
 
-fn is_sep(c: u16) -> bool {
+pub fn is_sep(c: u16) -> bool {
     c == BS || c == SLASH
 }
 
-fn upper(c: u16) -> u16 {
+pub fn upper(c: u16) -> u16 {
     if (0x61..=0x7A).contains(&c) { c - 0x20 } else { c }
 }
 

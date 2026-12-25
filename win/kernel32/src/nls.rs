@@ -631,7 +631,7 @@ fn known_lcid(lcid: u32) -> bool {
 }
 
 /// The value of LCTYPE `t` for English (United States).
-fn locale_value(t: u32) -> Option<&'static str> {
+pub(crate) fn locale_value(t: u32) -> Option<&'static str> {
     const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
     const SDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 13] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December", ""];
@@ -1003,7 +1003,7 @@ pub unsafe extern "system" fn lstrcpyA(d: *mut u8, s: *const u8) -> *mut u8 {
 /// Whether the page holding `addr` can be read (committed, and neither
 /// PAGE_NOACCESS nor a guard page).
 fn page_readable(addr: usize) -> bool {
-    let mut m = crate::memory::MemoryBasicInformation::default();
+    let mut m = crate::remote::MemoryBasicInformation::default();
     let mut written = 0usize;
     // SAFETY: a query into a local structure of its size.
     let s = unsafe {
