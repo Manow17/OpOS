@@ -42,13 +42,13 @@ impl Core {
         if self.lost.load(Ordering::Acquire) { Err(Error::Lost) } else { Ok(()) }
     }
 
-    /// Asks the system whether the device is lost. It stays so.
+    /// Asks the system and the back end whether the device is lost. It stays so.
     pub fn look(&self) -> Option<abi::DeviceState> {
         let known = *self.state.lock();
         if known.is_some() {
             return known;
         }
-        let state = self.system.state()?;
+        let state = self.system.state().or_else(|| self.back.state())?;
         self.lose(state);
         Some(state)
     }

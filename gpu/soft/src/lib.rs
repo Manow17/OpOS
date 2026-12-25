@@ -12,7 +12,8 @@
 //!   threads;
 //! * `compute.rs`: groups of threads and their barriers; `fiber.rs`: changing
 //!   stacks for them;
-//! * `queue.rs`: a queue's thread and its fences;
+//! * `queue.rs`: a queue's threads and its fences; `watch.rs`: shaders that
+//!   never end;
 //! * `format.rs`: what each format can do;
 //! * `sys.rs`: locks, threads, stacks and the clock.
 //!
@@ -26,8 +27,9 @@
 //! * A plane of depth with 24 bits is four bytes a texel in a buffer, the
 //!   highest 0 when written and ignored when read; stencil is one byte.
 //! * Shared and scratch memory start as zeros.
-//! * A shader that never ends is not stopped: like any loop of the program's
-//!   own.
+//! * A shader that never ends is stopped after two seconds, and its device is
+//!   lost: what it wrote is anything, its queues run nothing more, but signal
+//!   what they were to. Other devices go on.
 
 #![no_std]
 
@@ -44,15 +46,17 @@ mod list;
 mod pipeline;
 mod queue;
 mod sys;
+mod watch;
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 use opos_gputypes::backend::{BackQueue, Backend, Crew, Info, Purpose, Ready, System};
 use opos_gputypes::shader::Shader;
 use opos_gputypes::{Code, Codes, Command, ComputeDesc, Error, Format, GraphicsDesc, Layout, Memory, Pipeline, SAMPLER_BYTES, SamplerDesc, TextureDesc, VIEW_BYTES, ViewDesc};
 use opos_shader::run::LANES;
-use opos_winabi::gpu::{Adapter, KIND_SOFTWARE};
+use opos_winabi::gpu::{Adapter, DEVICE_HUNG, DeviceState, KIND_SOFTWARE};
 
 /// The longest side of a texture.
 const MOST: u32 = 16384;
@@ -76,7 +80,7 @@ pub fn backend(system: Arc<dyn System>, adapter: &Adapter) -> Result<Arc<dyn Bac
         fused: has_fma(),
         timer: sys::frequency(),
     };
-    Ok(Arc::new(Soft { crew: system.crew(), system, info }))
+    Ok(Arc::new(Soft { crew: system.crew(), system, info, lost: Arc::default() }))
 }
 
 const _: opos_gputypes::Open = backend;
@@ -90,6 +94,8 @@ struct Soft {
     system: Arc<dyn System>,
     crew: Arc<dyn Crew>,
     info: Info,
+    /// A shader of one of its queues did not end.
+    lost: Arc<AtomicBool>,
 }
 
 impl Backend for Soft {
@@ -138,6 +144,10 @@ impl Backend for Soft {
     }
 
     fn queue(&self, _: u32) -> Result<Box<dyn BackQueue>, Error> {
-        Ok(Box::new(queue::Queue::new(&self.system, &self.crew)?))
+        Ok(Box::new(queue::Queue::new(&self.system, &self.crew, &self.lost)?))
+    }
+
+    fn state(&self) -> Option<DeviceState> {
+        self.lost.load(Ordering::Acquire).then_some(DeviceState { state: DEVICE_HUNG, queue: 0, address: 0 })
     }
 }

@@ -3,18 +3,17 @@
 //! what it puts out through the late tests and the blending.
 
 use crate::cover::{self, BIN};
+use crate::elsewhere::{Here, Place};
 use crate::math::{Four, clamp, round32};
-use crate::plan::{At, Early, Plan};
+use crate::plan::{Early, Plan};
 use crate::setup::{Prim, Slope};
 use crate::vertex::{Aligned, Chunk};
 use crate::{Counts, Plane, stat};
 use alloc::vec;
 use alloc::vec::Vec;
 use opos_gputypes::shader::SysValue;
+use opos_shader::SYSTEM_VALUES;
 use opos_shader::run::{Call, LANES};
-
-/// Numbers `SysValue` has.
-pub const SYSTEM: usize = SysValue::LaneAlive as usize + 1;
 
 /// Two by two pixels on their way through the shader.
 #[derive(Clone, Copy)]
@@ -35,11 +34,24 @@ const NONE: Quad = Quad { x: 0, y: 0, layer: 0, cover: [0; 4], front: true, z: [
 
 /// An input of the primitive at hand: its value at the first corner and how
 /// far the other two are from it.
-#[derive(Clone, Copy, Default)]
-struct Span {
-    to: usize,
+#[derive(Clone, Copy)]
+pub struct Span {
     at: f32,
     by: [f32; 2],
+}
+
+impl Span {
+    /// Of number `from` of the vertices.
+    #[inline(always)]
+    pub fn new(p: &Plan, chunk: &Chunk, prim: &Prim, from: Option<usize>) -> Span {
+        let [a, b, c] = prim.vertices.map(|v| f32::from_bits(chunk.word(p, v, from)));
+        Span { at: a, by: [b - a, c - a] }
+    }
+
+    #[inline(always)]
+    pub fn mix(&self, weights: [Four; 2]) -> Four {
+        Four::all(self.at) + Four::all(self.by[0]) * weights[0] + Four::all(self.by[1]) * weights[1]
+    }
 }
 
 /// What one thread needs to draw bins.
@@ -50,8 +62,11 @@ pub struct Painter {
     scratch: Vec<u8>,
     quads: [Quad; 2],
     count: usize,
-    /// The inputs of the primitive at hand, group after group.
-    spans: Vec<Span>,
+    /// Where the quads come from, for shaders that ask.
+    places: [Place; 2],
+    /// The inputs of the primitive at hand and where they go, group after
+    /// group.
+    spans: Vec<(usize, Span)>,
     flat: Vec<(usize, u32)>,
     pub counts: Counts,
 }
@@ -78,16 +93,35 @@ fn on4(s: Slope, x: Four, y: Four) -> Four {
     Four::all(s[0]) + Four::all(s[1]) * x + Four::all(s[2]) * y
 }
 
+/// The centres of a quad's pixels, the first being at `from`.
+#[inline(always)]
+pub fn centres([x, y]: [f32; 2]) -> ([f32; 4], [f32; 4]) {
+    ([x, x + 1.0, x, x + 1.0], [y, y, y + 1.0, y + 1.0])
+}
+
+/// The weights of the second and the third corner at four places.
+#[inline(always)]
+pub fn weights(prim: &Prim, perspective: bool, x: [f32; 4], y: [f32; 4]) -> [Four; 2] {
+    let (x, y) = (Four::new(x), Four::new(y));
+    let weights = prim.weights.map(|w| on4(w, x, y));
+    if let (true, Some((corner, slope))) = (perspective, &prim.over_w) {
+        let w = Four::all(1.0) / on4(*slope, x, y);
+        return [weights[0] * (Four::all(corner[1]) * w), weights[1] * (Four::all(corner[2]) * w)];
+    }
+    weights
+}
+
 impl Painter {
     pub fn new(p: &Plan) -> Painter {
         let scratch = p.d.state.pixel.as_ref().map_or(0, |s| s.scratch as usize);
         Painter {
             inputs: vec![Aligned::default(); p.pixel_inputs],
             outputs: vec![Aligned::default(); p.pixel_outputs],
-            system: vec![Aligned::default(); SYSTEM],
+            system: vec![Aligned::default(); SYSTEM_VALUES],
             scratch: vec![0; scratch * LANES],
             quads: [NONE; 2],
             count: 0,
+            places: [Place::NONE; 2],
             spans: Vec::new(),
             flat: Vec::new(),
             counts: Counts::default(),
@@ -133,7 +167,7 @@ impl Painter {
                             left &= left - 1;
                             let at = place(plane, bytes, prim.layer, x + column, y + row, s);
                             let z = clamp(on(prim.z, fx + column as f32 + sx, sample_y), view.depth[0], view.depth[1]);
-                            if !(if whole { tester.test(at, z, prim.front) } else { tester.look(at, z) }) {
+                            if !(if whole { tester.test(at, z, prim.front, p.d.stencil) } else { tester.look(at, z) }) {
                                 *mask &= !(1 << bit);
                             }
                         }
@@ -175,11 +209,11 @@ impl Painter {
                         for s in 0..n {
                             let one = cover.map(|c| c & 1 << s);
                             if one != [0; 4] {
-                                self.push(p, prim, Quad { cover: one, ..quad }, cover, s);
+                                self.push(p, chunk, prim, Quad { cover: one, ..quad }, cover, s);
                             }
                         }
                     } else {
-                        self.push(p, prim, quad, cover, 0);
+                        self.push(p, chunk, prim, quad, cover, 0);
                     }
                 }
             }
@@ -188,14 +222,12 @@ impl Painter {
 
     /// Fetches what the shader reads of a primitive's corners.
     fn gather(&mut self, p: &Plan, chunk: &Chunk, prim: &Prim) {
-        let at = |v: u32, c: Option<usize>| c.map_or(0, |c| chunk.out[v as usize * p.stride + c]);
         self.spans.clear();
         for i in p.groups.iter().flat_map(|g| &g.inputs) {
-            let [a, b, c] = prim.vertices.map(|v| f32::from_bits(at(v, i.from)));
-            self.spans.push(Span { to: i.to, at: a, by: [b - a, c - a] });
+            self.spans.push((i.to, Span::new(p, chunk, prim, i.from)));
         }
         self.flat.clear();
-        self.flat.extend(p.flat.iter().map(|i| (i.to, at(prim.flat, i.from))));
+        self.flat.extend(p.flat.iter().map(|i| (i.to, chunk.word(p, prim.flat, i.from))));
     }
 
     /// Puts a quad with its inputs into the queue, `whole` being the coverage
@@ -203,33 +235,20 @@ impl Painter {
     ///
     /// # Safety
     /// As for [`primitive`](Self::primitive).
-    unsafe fn push(&mut self, p: &Plan, prim: &Prim, quad: Quad, whole: [u8; 4], sample: usize) {
-        let [fx, fy] = quad.from;
-        let centre = ([fx, fx + 1.0, fx, fx + 1.0], [fy, fy, fy + 1.0, fy + 1.0]);
+    unsafe fn push(&mut self, p: &Plan, chunk: &Chunk, prim: &Prim, quad: Quad, whole: [u8; 4], sample: usize) {
+        let centre = centres(quad.from);
         let mut spans = self.spans.iter();
         for group in &p.groups {
             let (mut x, mut y) = centre;
             for l in 0..4 {
-                let s = match group.at {
-                    At::Centre => continue,
-                    At::Sample => sample,
-                    // Every sample covered: the centre; else the first one that is.
-                    At::Centroid if whole[l] as u32 == (1 << p.samples) - 1 || whole[l] == 0 => continue,
-                    At::Centroid => whole[l].trailing_zeros() as usize,
-                };
+                let Some(s) = p.spot(group.at, whole[l], sample) else { continue };
                 let [sx, sy] = p.sample(s);
                 x[l] += sx;
                 y[l] += sy;
             }
-            let (x, y) = (Four::new(x), Four::new(y));
-            let mut weights = prim.weights.map(|w| on4(w, x, y));
-            if let (true, Some((corner, slope))) = (group.perspective, &prim.over_w) {
-                let w = Four::all(1.0) / on4(*slope, x, y);
-                weights = [weights[0] * (Four::all(corner[1]) * w), weights[1] * (Four::all(corner[2]) * w)];
-            }
-            for s in spans.by_ref().take(group.inputs.len()) {
-                let v = Four::all(s.at) + Four::all(s.by[0]) * weights[0] + Four::all(s.by[1]) * weights[1];
-                *self.inputs[s.to].half_mut(self.count) = v.to_bits();
+            let weights = weights(prim, group.perspective, x, y);
+            for (to, span) in spans.by_ref().take(group.inputs.len()) {
+                *self.inputs[*to].half_mut(self.count) = span.mix(weights).to_bits();
             }
         }
         for &(to, v) in &self.flat {
@@ -250,6 +269,9 @@ impl Painter {
         system(SysValue::Coverage, &|l| whole[l] as u32);
         system(SysValue::PrimitiveId, &|_| prim.id);
         system(SysValue::LaneAlive, &|l| if quad.cover[l] != 0 { u32::MAX } else { 0 });
+        if p.elsewhere {
+            self.places[self.count] = Place { chunk, prim, from: quad.from, whole };
+        }
         self.quads[self.count] = quad;
         self.count += 1;
         if self.count == 2 {
@@ -272,6 +294,7 @@ impl Painter {
         for o in &mut self.outputs[..p.declared] {
             o.0 = [0; LANES];
         }
+        let here = Here { plan: p, places: &self.places };
         let mut call = Call {
             live,
             helpers: live & !covered,
@@ -285,10 +308,14 @@ impl Painter {
             samplers: p.d.samplers,
             shared: core::ptr::null_mut(),
             scratch: self.scratch.as_mut_ptr(),
-            ..Call::new(p.d.help)
+            primitive: (&raw const here).cast(),
+            stop: p.d.stop,
+            ..Call::new(&p.help)
         };
         let program = p.d.pixel.expect("only shaded pixels are queued");
-        // SAFETY: the buffers have the sizes the shader declares.
+        // SAFETY: the buffers have the sizes the shader declares; `here` is
+        // what `Plan::help` expects, and its chunks are there until the bin
+        // is done, which ends with a flush.
         unsafe { program.run(&mut call) };
         self.counts.statistics[stat::PIXEL_RUNS] += live.count_ones() as u64;
         let out = |c: usize, l: usize| self.outputs[c].0[l];
@@ -330,8 +357,9 @@ impl Painter {
                                 Some(c) => f32::from_bits(out(c, first + l)),
                                 None => on(q.z, q.from[0] + (l & 1) as f32 + sx, q.from[1] + (l >> 1) as f32 + sy),
                             };
+                            let reference = p.reference_out.map_or(p.d.stencil, |c| out(c, first + l) as u8);
                             // SAFETY: covered samples lie inside every plane.
-                            if !unsafe { tester.test(at[l], clamp(z, q.range[0], q.range[1]), q.front) } {
+                            if !unsafe { tester.test(at[l], clamp(z, q.range[0], q.range[1]), q.front, reference) } {
                                 lanes &= !(1 << l);
                             }
                         }

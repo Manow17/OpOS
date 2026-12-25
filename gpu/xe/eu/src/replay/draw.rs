@@ -552,6 +552,7 @@ impl Replay<'_> {
                 views: core::ptr::null(),
                 samplers: core::ptr::null(),
                 help: &opos_texture::HELP,
+                stop: &opos_shader::run::NEVER,
             };
             // SAFETY: the planes are the replay's, and nobody else has them.
             counts = unsafe { opos_raster::draw(&drawing, self.crew) };

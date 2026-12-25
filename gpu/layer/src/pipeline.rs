@@ -73,7 +73,6 @@ impl Reach {
     fn add(&mut self, core: &Core, shader: &Shader, stage: Stage) -> Result<(), Error> {
         need(shader.stage == stage, "a shader of another stage")?;
         opos_shader::check(shader)?;
-        opos_shader::plain(shader)?;
         if !core.back.info().doubles && shader.values.iter().chain(&shader.vars).any(|&t| t == Type::F64) {
             return Err(Error::Unsupported);
         }
@@ -99,7 +98,7 @@ impl Reach {
                     Place::Shared | Place::Scratch => continue,
                 },
                 Op::Sample { view, sampler, .. } | Op::Gather { view, sampler, .. } | Op::LodOf { view, sampler, .. } => (Some(view), Some(sampler)),
-                Op::Fetch { view, .. } | Op::Write { view, .. } | Op::AtomicTexel { view, .. } | Op::Counter { view, .. } | Op::Size { view, .. } => (Some(view), None),
+                Op::Fetch { view, .. } | Op::Write { view, .. } | Op::AtomicTexel { view, .. } | Op::Counter { view, .. } | Op::Size { view, .. } | Op::Samples { view: Some(view) } => (Some(view), None),
                 _ => continue,
             };
             for (bound, slots) in [(view, &mut self.views), (sampler, &mut self.samplers)] {

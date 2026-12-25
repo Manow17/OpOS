@@ -41,6 +41,8 @@ pub struct Prim {
     /// The corners' vertices, and the one that gives the flat values.
     pub vertices: [u32; 3],
     pub flat: u32,
+    /// What it was cut from: a place in `Chunk::corners`.
+    pub source: u32,
     /// Pixels: x0, y0, x1, y1.
     pub area: [i32; 4],
     /// The reference pixel.
@@ -77,6 +79,7 @@ pub struct Origin {
     pub layer: u32,
     pub id: u32,
     pub flat: u32,
+    pub source: u32,
 }
 
 /// How a triangle lies on the screen.
@@ -206,6 +209,7 @@ pub fn triangle(p: &Plan, view: &View, out: &[u32], mut vertices: [u32; 3], o: O
         id: o.id,
         vertices,
         flat: o.flat,
+        source: o.source,
         area,
         at,
         weights,
@@ -238,6 +242,7 @@ pub fn line(p: &Plan, view: &View, out: &[u32], ends: [u32; 2], o: Origin, f: Fa
         id: o.id,
         vertices: [ends[0], ends[1], ends[0]],
         flat: o.flat,
+        source: o.source,
         area,
         at,
         weights,
@@ -288,6 +293,7 @@ pub fn square(p: &Plan, view: &View, out: &[u32], vertex: u32, o: Origin) -> Opt
         id: o.id,
         vertices: [vertex; 3],
         flat: o.flat,
+        source: o.source,
         area,
         at: [area[0], area[1]],
         weights: [[0.0; 3]; 2],

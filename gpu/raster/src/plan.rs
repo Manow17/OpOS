@@ -3,12 +3,14 @@
 use crate::blend::Writer;
 use crate::cover::{SAMPLES, offsets};
 use crate::depth::Tester;
+use crate::elsewhere;
 use crate::math::{clamp, floor32, round32};
 use crate::texel;
 use crate::{Drawing, Stream};
 use alloc::vec::Vec;
-use opos_gputypes::shader::{Interpolate, Op, Shader, Sys};
+use opos_gputypes::shader::{Interpolate, Io, Op, Shader, Sys};
 use opos_gputypes::{Compare, Format};
+use opos_shader::run::Help;
 
 /// Targets are at most this wide and high; vertices are clipped to a band
 /// around them that keeps the edges' numbers in 32 bits.
@@ -34,7 +36,7 @@ pub struct Fetch {
 /// One component a pixel shader reads.
 pub struct Input {
     pub to: usize,
-    /// A component of the vertex shader's outputs; none: it reads 0.
+    /// A number of the vertices; none: it reads 0.
     pub from: Option<usize>,
 }
 
@@ -44,6 +46,20 @@ pub enum At {
     Centre,
     Centroid,
     Sample,
+}
+
+/// Where a slot's inputs are worked out, and whether with perspective; none:
+/// they are flat.
+pub fn way(kind: Interpolate) -> Option<(At, bool)> {
+    match kind {
+        Interpolate::Flat => None,
+        Interpolate::Smooth => Some((At::Centre, true)),
+        Interpolate::Linear => Some((At::Centre, false)),
+        Interpolate::Centroid => Some((At::Centroid, true)),
+        Interpolate::LinearCentroid => Some((At::Centroid, false)),
+        Interpolate::Sample => Some((At::Sample, true)),
+        Interpolate::LinearSample => Some((At::Sample, false)),
+    }
 }
 
 /// Inputs that are interpolated the same way.
@@ -89,8 +105,12 @@ pub struct Plan<'a> {
 
     pub fetch: Vec<Fetch>,
     pub vertex_inputs: usize,
-    /// 32-bit numbers of one shaded vertex.
+    /// 32-bit numbers of one shaded vertex: the shader's outputs, then maybe
+    /// its weights.
     pub stride: usize,
+    /// For a pixel shader that reads barycentrics: how much of the corners 0,
+    /// 1, 2 a vertex is, three numbers with perspective and three without.
+    pub weights: Option<usize>,
     pub position: usize,
     pub clip: Vec<usize>,
     pub cull: Vec<usize>,
@@ -114,10 +134,16 @@ pub struct Plan<'a> {
     pub asks: u32,
     pub depth_out: Option<usize>,
     pub coverage_out: Option<usize>,
+    /// The stencil's reference, pixel by pixel.
+    pub reference_out: Option<usize>,
     pub tester: Option<Tester>,
     pub writers: Vec<(usize, Writer)>,
     /// One of them blends with the shader's second colour.
     pub dual: bool,
+    /// The drawing's, but for what this crate alone can answer.
+    pub help: Help,
+    /// The shader has an `Op::InputAt`.
+    pub elsewhere: bool,
 }
 
 // SAFETY: the pointers are those of the drawing, which is `Sync`.
@@ -228,6 +254,7 @@ impl<'a> Plan<'a> {
             fetch,
             vertex_inputs: components(vertex.inputs.len()),
             stride: components(vertex.outputs.len()),
+            weights: None,
             position,
             clip,
             cull,
@@ -236,7 +263,7 @@ impl<'a> Plan<'a> {
             viewport,
             linear: Vec::new(),
             pixel_inputs: components(0),
-            pixel_outputs: components(10),
+            pixel_outputs: components(11),
             declared: 0,
             flat: Vec::new(),
             groups: Vec::new(),
@@ -246,9 +273,12 @@ impl<'a> Plan<'a> {
             asks: 0,
             depth_out: None,
             coverage_out: None,
-            tester: d.depth.as_ref().and_then(|p| Tester::new(&state.depth, p, d.stencil)),
+            reference_out: None,
+            tester: d.depth.as_ref().and_then(|p| Tester::new(&state.depth, p)),
             writers: Vec::new(),
             dual: false,
+            help: Help { samples: elsewhere::samples, ..*d.help },
+            elsewhere: false,
         };
         if let (Some(pixel), Some(_)) = (&state.pixel, d.pixel) {
             plan.pixel(pixel);
@@ -259,19 +289,15 @@ impl<'a> Plan<'a> {
     fn pixel(&mut self, shader: &Shader) {
         let state = self.d.state;
         self.pixel_inputs = components(shader.inputs.len());
-        self.pixel_outputs = components(shader.outputs.len().max(10));
+        self.pixel_outputs = components(shader.outputs.len().max(11));
         self.declared = shader.outputs.len() * 4;
         self.per_sample = shader.per_sample && self.samples > 1;
+        if shader.inputs.iter().any(|io| io.system == Some(Sys::Barycentric)) {
+            self.weights = Some(self.stride);
+            self.stride += 6;
+        }
         for (slot, io) in shader.inputs.iter().enumerate() {
-            let group = match io.kind {
-                Interpolate::Flat => None,
-                Interpolate::Smooth => Some((At::Centre, true)),
-                Interpolate::Linear => Some((At::Centre, false)),
-                Interpolate::Centroid => Some((At::Centroid, true)),
-                Interpolate::LinearCentroid => Some((At::Centroid, false)),
-                Interpolate::Sample => Some((At::Sample, true)),
-                Interpolate::LinearSample => Some((At::Sample, false)),
-            };
+            let group = way(io.kind);
             if matches!(group, Some((At::Sample, _))) && self.samples > 1 {
                 self.per_sample = true;
             }
@@ -279,7 +305,7 @@ impl<'a> Plan<'a> {
             let group = group.map(|(at, p)| (if self.samples == 1 { At::Centre } else { at }, p));
             for c in (0..4).filter(|c| io.mask & 1 << c != 0) {
                 let to = slot * 4 + c;
-                let from = Some(to).filter(|&f| f < self.stride);
+                let from = self.from(io, slot, c);
                 let list = match group {
                     None => &mut self.flat,
                     Some((at, perspective)) => {
@@ -300,6 +326,13 @@ impl<'a> Plan<'a> {
         let writes = |slot: usize| shader.outputs.get(slot).is_some_and(|io| io.mask != 0);
         self.depth_out = writes(8).then_some(8 * 4);
         self.coverage_out = writes(9).then_some(9 * 4);
+        // Tested before the shader, the stencil has the drawing's reference.
+        let stencil = self.tester.as_ref().is_some_and(|t| t.stencil());
+        self.reference_out = (writes(10) && stencil && !shader.early).then_some(10 * 4);
+        self.elsewhere = has(shader, |op| matches!(op, Op::InputAt { .. }));
+        if self.elsewhere {
+            self.help.at = elsewhere::at;
+        }
         for (i, target) in state.targets.iter().enumerate().take(8) {
             if let (Some(plane), true) = (&self.d.color[i], writes(i))
                 && let Some(w) = Writer::new(target, plane, self.d.blend)
@@ -311,14 +344,55 @@ impl<'a> Plan<'a> {
         let effects = has(shader, |op| matches!(op, Op::Store { .. } | Op::Atomic { .. } | Op::Write { .. } | Op::AtomicTexel { .. } | Op::Counter { .. }));
         let drops = self.coverage_out.is_some() || state.alpha_to_coverage || has(shader, |op| matches!(op, Op::Discard(_)));
         let writes_depth = self.tester.is_some() && self.depth_out.is_some();
-        self.shade = effects || !self.writers.is_empty() || drops || writes_depth;
-        self.early = if shader.early || !(effects || drops || writes_depth) {
+        let refers = self.reference_out.is_some();
+        self.shade = effects || !self.writers.is_empty() || drops || writes_depth || refers;
+        self.early = if shader.early || !(effects || drops || writes_depth || refers) {
             Early::Whole
-        } else if effects || writes_depth || self.tester.as_ref().is_none_or(|t| t.stencil() || t.compare() == Compare::NotEqual) {
+        } else if effects || writes_depth || stencil || self.tester.as_ref().is_none_or(|t| t.compare() == Compare::NotEqual) {
             Early::No
         } else {
             Early::Look
         };
+    }
+
+    /// Which number of the vertices a component of a pixel shader's slot is;
+    /// none: it reads 0.
+    pub fn from(&self, io: &Io, slot: usize, component: usize) -> Option<usize> {
+        if io.system == Some(Sys::Barycentric) {
+            let kind = if way(io.kind).is_some_and(|(_, perspective)| !perspective) { 3 } else { 0 };
+            return self.weights.filter(|_| component < 3).map(|w| w + kind + component);
+        }
+        Some(slot * 4 + component).filter(|&f| f < self.weights.unwrap_or(self.stride))
+    }
+
+    /// The sample at which an input is worked out in a pixel with the coverage
+    /// `whole`, `sample` being the shader's own; none: at the centre.
+    #[inline(always)]
+    pub fn spot(&self, at: At, whole: u8, sample: usize) -> Option<usize> {
+        match at {
+            At::Centre => None,
+            At::Sample => Some(sample),
+            // Every sample covered: the centre; else the first one that is.
+            At::Centroid if whole as u32 == (1 << self.samples) - 1 || whole == 0 => None,
+            At::Centroid => Some(whole.trailing_zeros() as usize),
+        }
+    }
+
+    /// The sample that a shader's number means. Direct3D leaves open which one
+    /// it is beyond the last; these are WARP's.
+    pub fn existing(&self, sample: u32) -> usize {
+        match self.samples {
+            n if (sample as usize) < n => sample as usize,
+            2 => 1,
+            8 => 7,
+            _ => 0,
+        }
+    }
+
+    /// The samples of a pixel in the targets; without any it is 1.
+    pub fn target_samples(&self) -> u32 {
+        let bound = self.d.color.iter().flatten().chain(&self.d.depth).next().is_some();
+        if bound { self.samples as u32 } else { 1 }
     }
 
     /// The sample positions as fractions of a pixel from its centre.

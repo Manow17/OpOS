@@ -22,7 +22,6 @@ unsafe impl Sync for Root {}
 /// A shader ready to run: made shorter, then compiled, or interpreted where the
 /// processor lacks AVX2 and FMA.
 pub fn program(shader: &Arc<Shader>) -> Result<Arc<dyn Program>, Error> {
-    opos_shader::plain(shader)?;
     let mut short = Shader::clone(shader);
     opos_shader_passes::optimize(&mut short);
     match opos_jit::compile(&short) {

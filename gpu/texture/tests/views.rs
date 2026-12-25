@@ -124,6 +124,25 @@ impl Heap {
         out[0]
     }
 
+    /// Of 64 bits, each lane with its own place in a row, value and comparison.
+    fn atomic_long(&self, view: u32, op: AtomicOp, x: Lanes, value: [u64; LANES], compare: [u64; LANES], live: u32) -> [u64; LANES] {
+        let (mut out, at) = ([7; LANES], [x, [0; LANES], [0; LANES], [0; LANES]]);
+        let long = |v: &[u64; LANES]| std::ptr::from_ref(v).cast::<Lanes>();
+        // SAFETY: as above.
+        unsafe {
+            let out = (&raw mut out).cast();
+            (HELP.atomic)(&self.call(), &[view; LANES], op as u32 | 256, at.as_ptr(), long(&value), long(&compare), live, out)
+        };
+        out
+    }
+
+    fn samples(&self, view: Lanes) -> Lanes {
+        let mut out = [7; LANES];
+        // SAFETY: as above.
+        unsafe { (HELP.samples)(&self.call(), &view, 0x7f, &mut out) };
+        out
+    }
+
     fn size(&self, view: u32, mip: u32) -> [u32; 4] {
         let mut out = [[7; LANES]; 4];
         // SAFETY: as above.
@@ -379,16 +398,102 @@ fn atomics_give_what_was() {
     assert_eq!(old, std::array::from_fn(|i| i as u32));
 }
 
+/// What an atomic leaves where `old` was.
+fn after(op: AtomicOp, old: u64, value: u64, compare: u64) -> u64 {
+    use AtomicOp::*;
+    let signed = |pick: fn(i64, i64) -> i64| pick(old as i64, value as i64) as u64;
+    match op {
+        Add => old.wrapping_add(value),
+        And => old & value,
+        Or => old | value,
+        Xor => old ^ value,
+        Min => signed(i64::min),
+        Max => signed(i64::max),
+        MinU => old.min(value),
+        MaxU => old.max(value),
+        Swap => value,
+        CompareSwap => if old == compare { value } else { old },
+    }
+}
+
+/// Every operation on random numbers, eight lanes after one another, some of
+/// them beyond the end, against plain Rust.
+#[test]
+fn long_atomics_are_plain_numbers() {
+    use AtomicOp::*;
+    let desc = TextureDesc { format: Format::Rg32Uint, width: 5, ..FLAT };
+    let (words, flat) = (buffer(40), texture(desc));
+    let heap = Heap::of(&[typed(&words, Format::Rg32Uint), whole(&flat)]);
+    let mut r = Random(1);
+    let mut long = || {
+        let v = (r.word() as u64) << 32 | r.word() as u64;
+        // Small ones too, and ones that differ only above.
+        [v, v & 0xff, v & 0xff << 32, v | u64::MAX << 40][r.below(4) as usize]
+    };
+    for (view, memory) in [&words.memory, &flat.memory].into_iter().enumerate() {
+        let mut mine = [0u64; 5];
+        for turn in 0..4000 {
+            let op = [Add, And, Or, Xor, Min, Max, MinU, MaxU, Swap, CompareSwap][turn % 10];
+            let x: Lanes = std::array::from_fn(|_| (long() % 7) as u32);
+            let value: [u64; LANES] = std::array::from_fn(|_| long());
+            let compare = std::array::from_fn(|lane| match mine.get(x[lane] as usize) {
+                Some(&now) if lane % 2 == 0 => now,
+                _ => value[lane] ^ 1,
+            });
+            let live = turn as u32 * 37 & ALL;
+            let was = std::array::from_fn(|lane| match mine.get_mut(x[lane] as usize) {
+                _ if live >> lane & 1 == 0 => 7,
+                Some(now) => {
+                    let old = *now;
+                    *now = after(op, old, value[lane], compare[lane]);
+                    old
+                }
+                None => 0,
+            });
+            assert_eq!(heap.atomic_long(view as u32, op, x, value, compare, live), was, "{op:?}");
+            let row: Vec<u8> = mine.iter().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(contents(memory)[..40], row, "{op:?}");
+        }
+    }
+}
+
+/// Neither texels of another size nor a word that is not aligned nor a view
+/// that only reads.
+#[test]
+fn long_atomics_need_long_texels() {
+    let words = buffer(64);
+    let part = |offset| Buffer { memory: words.memory.clone(), offset, size: 24 };
+    let only_read = ViewDesc::Buffer { buffer: part(0), stride: 0, format: Format::Rg32Uint, write: false, counter: None };
+    let heap = Heap::of(&[typed(&part(0), Format::R32Uint), typed(&part(4), Format::Rg32Uint), only_read, ViewDesc::Null(Dimension::D2)]);
+    contents(&words.memory).fill(3);
+    for view in 0..4 {
+        assert_eq!(heap.atomic_long(view, AtomicOp::Add, [0; LANES], [1; LANES], [0; LANES], ALL), [0; LANES]);
+    }
+    assert!(contents(&words.memory).iter().all(|&b| b == 3));
+    // Nor does a word of 32 bits fit a texel of 64.
+    let heap = Heap::of(&[typed(&part(0), Format::Rg32Uint)]);
+    assert_eq!(heap.atomic(0, AtomicOp::Add, [0; 4], 1, 0), 0);
+}
+
 #[test]
 fn threads_count_together() {
-    let texture = texture(FLAT);
-    let heap = Heap::of(&[whole(&texture)]);
+    let (flat, long) = (texture(FLAT), texture(TextureDesc { format: Format::Rg32Uint, ..FLAT }));
+    let heap = Heap::of(&[whole(&flat), whole(&long)]);
+    // Both halves change, and one carries into the other.
+    let step = 3 << 32 | 0x8000_0001;
     std::thread::scope(|scope| {
         for _ in 0..8 {
-            scope.spawn(|| (0..10_000).map(|_| heap.atomic(0, AtomicOp::Add, [3, 4, 0, 0], 1, 0)).max());
+            scope.spawn(|| {
+                for _ in 0..10_000 {
+                    heap.atomic(0, AtomicOp::Add, [3, 4, 0, 0], 1, 0);
+                    heap.atomic_long(1, AtomicOp::Add, [3; LANES], [step; LANES], [0; LANES], 1);
+                }
+            });
         }
     });
     assert_eq!(heap.fetch(0, [3, 4, 0, 0], 0, 0)[0], 80_000);
+    let [low, high, ..] = heap.fetch(1, [3, 0, 0, 0], 0, 0);
+    assert_eq!((high as u64) << 32 | low as u64, step * 80_000);
 }
 
 #[test]
@@ -435,6 +540,42 @@ fn sizes_are_the_views() {
     ] {
         assert_eq!(heap.size(view, mip), size);
     }
+}
+
+/// WARP says 0 of a null view, and leaves lanes that do not run alone.
+#[test]
+fn samples_are_the_views() {
+    let [flat, pair, many] = [1, 2, 8].map(|samples| texture(TextureDesc { samples, ..FLAT }));
+    let null = ViewDesc::Null(Dimension::D2);
+    let heap = Heap::of(&[whole(&flat), whole(&pair), whole(&many), null, typed(&buffer(16), Format::R32Uint)]);
+    assert_eq!(heap.samples([0, 1, 2, 3, 4, 2, 2, 1]), [1, 2, 8, 0, 0, 8, 8, 7]);
+}
+
+/// The least mip counts from the view's first and goes before an exact one,
+/// which HLSL cannot ask of WARP; the mip there would be does not change.
+#[test]
+fn least_mip_of_an_exact_one() {
+    let texture = texture(TextureDesc { format: Format::R32Float, width: 16, height: 16, mips: 5, ..FLAT });
+    for (mip, place) in texture.layout.mips.iter().enumerate() {
+        for y in 0..16 >> mip {
+            let row = &mut contents(&texture.memory)[(place.offset + y * place.row as u64) as usize..][..64 >> mip];
+            row.as_chunks_mut::<4>().0.fill((mip as f32).to_le_bytes());
+        }
+    }
+    let ViewDesc::Texture { texture, format, dimension, layer, layers, plane, swizzle, .. } = whole(&texture) else { unreachable!() };
+    let heap = Heap::of(&[ViewDesc::Texture { texture, format, dimension, mip: 1, mips: 4, layer, layers, plane, swizzle, write: false }]);
+    let linear = SamplerDesc { mip: opos_gputypes::Filter::Linear, max_lod: 2.5, ..point() };
+    let sampler = pack_sampler(&linear, 0);
+    let mut call = heap.call();
+    call.samplers = sampler.as_ptr();
+    let (zero, at, mut out) = ([0; LANES], [[0; LANES]; 4], [[7; LANES]; 4]);
+    let mut lod = [zero; 7];
+    lod[0] = [0.0, 0.0, 2.0, 9.0, 9.0, 9.0, 2.0, 2.0f32].map(f32::to_bits);
+    lod[6] = [0.0, 1.25, 1.0, 1.0, 2.75, 7.0, f32::NAN, f32::INFINITY].map(f32::to_bits);
+    let how = SampleHow { kind: 2 << 8 | 1 << 10, channel: 0, offset: [0; 3], reserved: 0 };
+    // SAFETY: the heaps hold what is named.
+    unsafe { (HELP.sample)(&call, &zero, &zero, &how, at.as_ptr(), lod.as_ptr(), std::ptr::null(), ALL, out.as_mut_ptr()) };
+    assert_eq!(out[0].map(f32::from_bits), [1.0, 2.25, 3.0, 3.5, 3.75, 4.0, 1.0, 1.0]);
 }
 
 #[test]
