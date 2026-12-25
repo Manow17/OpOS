@@ -8258,6 +8258,9 @@ pub trait Crew: Send + Sync {
 }
 ```
 
+A process has one crew for all its devices, `opos_crew::shared`. Who finds its
+helpers at work does not wait: it begins alone, and they come once they are free.
+
 #### Interface L: the graphics layer (`gpu/layer`, `opos-gpu`; piece 4, used by 13, 25 and Phase 9)
 
 ```rust
