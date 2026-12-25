@@ -12,7 +12,9 @@
 mod apps;
 mod chains;
 pub mod frames;
+mod game;
 pub mod kernel;
+mod load;
 mod modes;
 mod renderer;
 mod scenes;
@@ -43,7 +45,7 @@ pub struct Part {
 }
 
 type PartFn = fn(&Run) -> Result<Part, String>;
-const PARTS: &[(&str, PartFn)] = &[("scenes", scenes::run), ("chains", chains::run), ("renderer", renderer::run), ("modes", modes::run), ("programs", apps::run)];
+const PARTS: &[(&str, PartFn)] = &[("scenes", scenes::run), ("chains", chains::run), ("game", game::run), ("load", load::run), ("renderer", renderer::run), ("modes", modes::run), ("programs", apps::run)];
 
 /// The step `gpu`: every part runs, also after one failed.
 pub fn step(run: &Run) -> Result<String, String> {

@@ -24,19 +24,16 @@
 
 extern crate alloc;
 
-mod picture;
-mod raw;
-mod sys;
-
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use gpu_chains::picture::{BLUE, GREEN, Presenter, RED};
+use gpu_chains::raw;
+use gpu_chains::sys::{self, Window};
 use opos_dllmem as _;
 use opos_dllrt as _;
 use opos_dllrt::log;
 use opos_gpu::Error;
 use opos_winabi::gpu::KIND_SOFTWARE;
-use picture::{BLUE, GREEN, RED, Presenter};
-use sys::Window;
 
 #[global_allocator]
 static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
@@ -92,14 +89,7 @@ fn until_looked(p: &mut Presenter, w: &Window, what: &str) -> Result<(), String>
 
 fn desktop() -> Result<(), String> {
     let adapter = opos_gpu::adapters().iter().find(|a| a.kind == KIND_SOFTWARE).map(|a| a.id).ok_or("no software adapter")?;
-    let compositor = sys::spawn("opcomp desktop checks").ok_or("opcomp.exe does not start")?;
-    let up = sys::ms() + 60_000;
-    while !sys::has_window("OpShell") {
-        if sys::ms() > up {
-            return Err("the desktop did not start".into());
-        }
-        sys::sleep(50);
-    }
+    let compositor = sys::start_desktop("opcomp desktop checks")?;
 
     // Two windows.
     let w = Window::new("Pictures", [40, 60, 600, 440]);
@@ -172,12 +162,7 @@ fn desktop() -> Result<(), String> {
     sys::wait(second);
     drop(p);
     drop(w);
-    // The closing windows' last pictures.
-    sys::sleep(600);
-    sys::spawn("opshell exit").ok_or("opshell.exe does not start")?;
-    if !sys::wait_for(compositor, 30_000) {
-        return Err("the desktop did not end".into());
-    }
+    sys::end_desktop(compositor)?;
     log(format_args!("gpuchain: done"));
     Ok(())
 }
