@@ -11,6 +11,8 @@
 //! (`AddVectoredExceptionHandler` is `RtlAddVectoredExceptionHandler`, and
 //! so on).
 
+use crate::nt::NtTerminateProcess;
+use crate::process::{ExitProcess, GetProcAddress, LoadLibraryW};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use opos_winabi::exception::{self as ex, Record};
 
@@ -70,4 +72,50 @@ pub unsafe extern "system" fn UnhandledExceptionFilter(pointers: usize) -> i32 {
         }
     }
     ex::EXECUTE_HANDLER
+}
+
+/// Ends the process at once, asking no handler: with the record's code, or
+/// STATUS_FAIL_FAST_EXCEPTION without one.
+///
+/// # Safety
+/// `record` is null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn RaiseFailFastException(record: *const Record, _context: usize, _flags: u32) {
+    const CURRENT_PROCESS: usize = usize::MAX;
+    const STATUS_FAIL_FAST_EXCEPTION: u32 = 0xC000_0602;
+    // SAFETY: the caller's contract; the call does not return.
+    unsafe {
+        let code = record.as_ref().map_or(STATUS_FAIL_FAST_EXCEPTION, |r| r.code);
+        NtTerminateProcess(CURRENT_PROCESS, code as i32);
+    }
+}
+
+/// Shows `text` in a message box, if there is a user32.dll to do so, and ends
+/// the process with exit code 3.
+fn exit_with_message(text: *const u16) -> ! {
+    type MessageBox = unsafe extern "system" fn(window: usize, text: *const u16, title: *const u16, kind: u32) -> i32;
+    const MB_ICONERROR: u32 = 0x10;
+    const MB_SYSTEMMODAL: u32 = 0x1000;
+    const USER32: [u16; 11] = [0x75, 0x73, 0x65, 0x72, 0x33, 0x32, 0x2E, 0x64, 0x6C, 0x6C, 0];
+    let show = GetProcAddress(LoadLibraryW(USER32.as_ptr()), c"MessageBoxW".as_ptr().cast());
+    if show != 0 {
+        // SAFETY: user32's function of that type; the text is the caller's,
+        // and without a title the box says "Error".
+        unsafe { core::mem::transmute::<usize, MessageBox>(show)(0, text, core::ptr::null(), MB_ICONERROR | MB_SYSTEMMODAL) };
+    }
+    ExitProcess(3)
+}
+
+/// # Safety
+/// `text` ends with a NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FatalAppExitW(_action: u32, text: *const u16) {
+    exit_with_message(text)
+}
+
+/// # Safety
+/// `text` ends with a NUL.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn FatalAppExitA(_action: u32, text: *const u8) {
+    exit_with_message(crate::file::ansi_arg(text).as_ptr())
 }

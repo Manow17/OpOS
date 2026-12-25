@@ -408,9 +408,17 @@ unsafe fn table_of_name(name: *const u16) -> Table {
 /// The sort key of `s` (Windows's layout: primary, diacritic, case and
 /// special weights; see `opos_rtl::nls::collate`). NORM_IGNORESYMBOLS
 /// leaves out symbols and spaces, NORM_IGNORENONSPACE the diacritic
-/// weights.
+/// weights. With SORT_DIGITSASNUMBERS the order is Windows's; the key's
+/// bytes are not.
 fn sort_key(s: &[u16], flags: u32, table: Table) -> Vec<u8> {
     let f = Flags { string_sort: flags & SORT_STRINGSORT != 0, ignore_case: flags & (NORM_IGNORECASE | LINGUISTIC_IGNORECASE) != 0 };
+    let numbers;
+    let s = if flags & SORT_DIGITSASNUMBERS != 0 {
+        numbers = opos_rtl::nls::numbers::counted(s);
+        &numbers[..]
+    } else {
+        s
+    };
     let mut k = Vec::new();
     if flags & NORM_IGNORESYMBOLS != 0 {
         let kept: Vec<u16> = s.iter().copied().filter(|&c| N::ctype1(c) & (N::C1_PUNCT | N::C1_SPACE) == 0).collect();
@@ -631,7 +639,7 @@ fn known_lcid(lcid: u32) -> bool {
 }
 
 /// The value of LCTYPE `t` for English (United States).
-fn locale_value(t: u32) -> Option<&'static str> {
+pub(crate) fn locale_value(t: u32) -> Option<&'static str> {
     const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
     const SDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     const MONTHS: [&str; 13] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December", ""];
@@ -1003,7 +1011,7 @@ pub unsafe extern "system" fn lstrcpyA(d: *mut u8, s: *const u8) -> *mut u8 {
 /// Whether the page holding `addr` can be read (committed, and neither
 /// PAGE_NOACCESS nor a guard page).
 fn page_readable(addr: usize) -> bool {
-    let mut m = crate::memory::MemoryBasicInformation::default();
+    let mut m = crate::remote::MemoryBasicInformation::default();
     let mut written = 0usize;
     // SAFETY: a query into a local structure of its size.
     let s = unsafe {

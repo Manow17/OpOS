@@ -18,6 +18,8 @@
 //!   by threads that each wait on up to 63 handles and an event that tells
 //!   them the set changed; a wait that is signaled or times out queues its
 //!   callback and is not waiting any more (it has to be set again).
+//! * **I/O objects** get a callback for every overlapped operation of a
+//!   file (see [`io`]).
 //! * **Cleanup groups** hold the objects made with them until they are
 //!   freed (an object the application closed stays while callbacks of it
 //!   are queued or running): closing the members closes every object that
@@ -47,6 +49,8 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr;
 use opos_winabi::peb as P;
+
+mod io;
 
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_TIMEOUT: i32 = 0x102;
@@ -91,11 +95,12 @@ enum Kind {
     Work,
     Timer,
     Wait,
+    Io,
     /// `TrySubmitThreadpoolCallback`: one callback, no handle.
     Simple,
 }
 
-/// A TP_WORK, TP_TIMER or TP_WAIT (or the object of one simple callback).
+/// A TP_WORK, TP_TIMER, TP_WAIT or TP_IO (or the object of one simple callback).
 /// Its fields are guarded by [`LOCK`].
 struct Object {
     kind: Kind,
@@ -146,6 +151,8 @@ struct Object {
     wait_since: u64,
     /// What the pending callbacks of a wait are called with, oldest first.
     results: Vec<u32>,
+    /// What an I/O object's callbacks are called with.
+    io: io::Operations,
 }
 
 struct Pool {
@@ -479,6 +486,7 @@ unsafe fn cancel_pending(o: *mut Object) {
         let n = (*o).pending;
         (*o).pending = 0;
         (*o).results.clear();
+        (*o).io.clear();
         LOCK.done.wake_all();
         unref(o, n);
     }
@@ -558,6 +566,7 @@ unsafe extern "system" fn worker(pool: usize) -> u32 {
             (*o).running += 1;
             (*o).executing += 1;
             let result = if (*o).kind == Kind::Wait && !(*o).results.is_empty() { (*o).results.remove(0) } else { WAIT_OBJECT_0 };
+            let operation = io::next(o);
             if (*o).pending > 0 {
                 enqueue(o);
             } else if (*o).long && (*p).queued > 0 && (*p).idle == 0 && (*p).threads < (*p).max {
@@ -573,6 +582,7 @@ unsafe extern "system" fn worker(pool: usize) -> u32 {
                 Kind::Simple => core::mem::transmute::<usize, SimpleFn>(callback)(ip, context),
                 Kind::Work | Kind::Timer => core::mem::transmute::<usize, ObjectFn>(callback)(ip, context, o as usize),
                 Kind::Wait => core::mem::transmute::<usize, WaitFn>(callback)(ip, context, o as usize, result),
+                Kind::Io => io::call(callback, ip, context, o as usize, operation),
             }
             finish(&mut inst);
             // The APCs the callback queued to its own thread.
@@ -730,6 +740,7 @@ unsafe extern "system" fn wait_main(group: usize) -> u32 {
                 n += 1;
                 next = next.min((*w).wait_deadline);
             }
+            let known = st().settings;
             let timeout = if next == i64::MAX { 0 } else { -(next - now()).clamp(0, LONGEST_SLEEP) };
             unlock();
             let status = NtWaitForMultipleObjects(n, handles.as_ptr() as usize, WAIT_ANY, 0, if next == i64::MAX { 0 } else { &raw const timeout as usize });
@@ -739,7 +750,8 @@ unsafe extern "system" fn wait_main(group: usize) -> u32 {
                 let mut i = 0;
                 while i < (&(*g).waits).len() {
                     let w = (&(*g).waits)[i];
-                    if (*w).wait_deadline <= t {
+                    // (Of one set meanwhile the handle was not looked at.)
+                    if (*w).wait_deadline <= t && (*w).wait_setting <= known {
                         finish_wait(g, i, WAIT_TIMEOUT);
                     } else {
                         i += 1;
@@ -993,6 +1005,7 @@ unsafe fn new_object(kind: Kind, callback: usize, context: usize, env: usize, qu
             wait_setting: 0,
             wait_since,
             results: Vec::new(),
+            io: io::Operations::default(),
         }));
         (*pool).refs += 1;
         if !s.group.is_null() {
@@ -1022,7 +1035,7 @@ unsafe fn close(o: *mut Object) {
         match (*o).kind {
             Kind::Timer => unset_timer(o),
             Kind::Wait => unset_wait(o),
-            Kind::Work | Kind::Simple => {}
+            Kind::Work | Kind::Io | Kind::Simple => {}
         }
         // It stays in its cleanup group until it is freed: closing the
         // group's members still cancels or waits for its callbacks.
@@ -1362,13 +1375,15 @@ pub unsafe extern "system" fn TpReleaseCleanupGroupMembers(group: usize, cancel:
                 match (*o).kind {
                     Kind::Timer => unset_timer(o),
                     Kind::Wait => unset_wait(o),
-                    Kind::Work | Kind::Simple => {}
+                    Kind::Io if cancel != 0 => io::ignore(o),
+                    Kind::Work | Kind::Io | Kind::Simple => {}
                 }
                 if cancel != 0 {
                     cancel_pending(o);
                 }
             }
             for &o in &batch {
+                io::wait_operations(o);
                 wait_over(o);
                 // The callbacks are over: the application can free what the
                 // object's context stands for.

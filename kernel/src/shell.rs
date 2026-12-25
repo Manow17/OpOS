@@ -564,6 +564,7 @@ fn fsck(args: &str) {
             Err(e) => kprintln!("  {}: {:?}", v.name(), e),
         },
         crate::fs::FsKind::Fat(_) => kprintln!("  {}: FAT volumes have no checker yet", v.name()),
+        crate::fs::FsKind::System => {}
     }
 }
 
@@ -695,7 +696,7 @@ fn verify(args: &str) {
     }
     let clean = match &mut *v.fs.lock() {
         crate::fs::FsKind::Opfs(f) => f.fsck().map(|e| e.is_empty()).unwrap_or(false),
-        crate::fs::FsKind::Fat(_) => true,
+        crate::fs::FsKind::Fat(_) | crate::fs::FsKind::System => true,
     };
     let verdict = if bad == 0 && clean { "ok" } else { "FAILED" };
     kprintln!("OPOS-VERIFY {verdict} complete={complete} partial={partial} bad={bad} fsck={}", if clean { "clean" } else { "errors" });

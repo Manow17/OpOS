@@ -44,8 +44,10 @@ pub(crate) fn on_console(h: usize, code: u32, input: &[u8], output: &mut [u8]) -
     match request(h, code, input, output) {
         Ok(n) => Some(n),
         Err(s) => {
-            // Not a console: the device refuses the request.
-            if s as u32 == 0xC000_0010 || s as u32 == 0xC000_0024 {
+            // Not a console: the device refuses the request, or a file does,
+            // to which the code means nothing.
+            let file = || s as u32 == 0xC000_000D && crate::file::GetFileType(h) == 1;
+            if s as u32 == 0xC000_0010 || s as u32 == 0xC000_0024 || file() {
                 SetLastError(crate::error::ERROR_INVALID_HANDLE);
             } else {
                 fail(s);

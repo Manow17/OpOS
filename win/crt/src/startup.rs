@@ -5,11 +5,10 @@
 //! call `_configure_narrow_argv` and read `__p___argc()`/`__p___argv()`.
 //! The splitting rules differ between the two (see
 //! [`opos_rtl::cmdline`]). An empty command line gives the program's path
-//! as `argv[0]`. Both environment arrays leave out the `=C:=C:\dir` style
-//! entries, as the Microsoft runtimes do.
+//! as `argv[0]`. The environment itself is in [`crate::environment`].
 
+use crate::environment::{self, _environ, _wenviron};
 use crate::state;
-use crate::stdio::{ENV_LOCK, LOCKS};
 use crate::sys;
 use alloc::vec::Vec;
 use core::ptr::null_mut;
@@ -20,10 +19,6 @@ pub static mut __argc: i32 = 0;
 pub static mut __argv: *mut *mut u8 = null_mut();
 #[unsafe(no_mangle)]
 pub static mut __wargv: *mut *mut u16 = null_mut();
-#[unsafe(no_mangle)]
-pub static mut _environ: *mut *mut u8 = null_mut();
-#[unsafe(no_mangle)]
-pub static mut _wenviron: *mut *mut u16 = null_mut();
 /// The environment as it was at start-up (passed to `main`'s third
 /// parameter).
 #[unsafe(no_mangle)]
@@ -51,7 +46,7 @@ pub fn init() {
         let wide: Vec<u16> = path[..n.min(path.len())].iter().copied().chain([0]).collect();
         _wpgmptr = leak_one(&wide);
         _pgmptr = leak_one(&sys::wide_to_ansi(&wide[..wide.len() - 1]));
-        build_environment();
+        environment::build();
         __initenv = _environ;
         __winitenv = _wenviron;
     }
@@ -70,7 +65,7 @@ fn leak_one<C: Copy>(s: &[C]) -> *mut C {
 /// Copies NUL-terminated strings into one never-freed block: a
 /// null-terminated array of pointers followed by the strings. Each slice
 /// must end with its terminator.
-fn leak<C: Copy>(strings: &[&[C]]) -> *mut *mut C {
+pub(crate) fn leak<C: Copy>(strings: &[&[C]]) -> *mut *mut C {
     let ptrs = (strings.len() + 1) * size_of::<usize>();
     let chars: usize = strings.iter().map(|s| s.len()).sum();
     let block = crate::heap::alloc(ptrs + chars * size_of::<C>(), false);
@@ -95,7 +90,7 @@ fn leak<C: Copy>(strings: &[&[C]]) -> *mut *mut C {
 ///
 /// # Safety
 /// `s` is a NUL-terminated string.
-unsafe fn with_nul<'a, C: Copy + Default + PartialEq>(s: *const C) -> &'a [C] {
+pub(crate) unsafe fn with_nul<'a, C: Copy + Default + PartialEq>(s: *const C) -> &'a [C] {
     let mut n = 0;
     // SAFETY: the caller's contract.
     while unsafe { *s.add(n) } != C::default() {
@@ -153,133 +148,6 @@ pub fn wide_argv() {
             __wargv = split(_wcmdln, _wpgmptr);
             __argc = count(__wargv);
         }
-    }
-}
-
-// ------------------------------------------------------------ environment ----
-
-/// Fills `_environ` and `_wenviron` from the process environment.
-fn build_environment() {
-    let mut wide: Vec<Vec<u16>> = Vec::new();
-    // SAFETY: the environment block is double-NUL terminated.
-    unsafe {
-        let block = sys::GetEnvironmentStringsW();
-        if !block.is_null() {
-            let mut p = block as *const u16;
-            while *p != 0 {
-                let s = with_nul(p);
-                if s[0] != u16::from(b'=') {
-                    wide.push(s.to_vec());
-                }
-                p = p.add(s.len());
-            }
-            sys::FreeEnvironmentStringsW(block);
-        }
-    }
-    let narrow: Vec<Vec<u8>> = wide.iter().map(|w| sys::wide_to_ansi(&w[..w.len() - 1])).collect();
-    // SAFETY: start-up, or under the environment lock.
-    unsafe {
-        _wenviron = leak(&wide.iter().map(|s| &s[..]).collect::<Vec<_>>());
-        _environ = leak(&narrow.iter().map(|s| &s[..]).collect::<Vec<_>>());
-    }
-}
-
-/// The value of `name` in a narrow or wide environment table.
-///
-/// # Safety
-/// `table` is null or a null-terminated table of NUL-terminated strings.
-unsafe fn lookup<C: Copy + Into<u32>>(table: *mut *mut C, name: &[C]) -> *mut C {
-    if table.is_null() || name.is_empty() {
-        return null_mut();
-    }
-    let fold = |c: C| -> u32 {
-        let c: u32 = c.into();
-        if (0x61..=0x7A).contains(&c) { c - 0x20 } else { c }
-    };
-    let mut i = 0;
-    // SAFETY: the caller's contract.
-    unsafe {
-        while !(*table.add(i)).is_null() {
-            let e = *table.add(i);
-            let mut k = 0;
-            while k < name.len() && fold(*e.add(k)) == fold(name[k]) {
-                k += 1;
-            }
-            if k == name.len() && (*e.add(k)).into() == u32::from(b'=') {
-                return e.add(k + 1);
-            }
-            i += 1;
-        }
-    }
-    null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn getenv(name: *const u8) -> *mut u8 {
-    if name.is_null() {
-        state::set_errno(state::EINVAL);
-        return null_mut();
-    }
-    // SAFETY: the caller's string; the table under its lock.
-    LOCKS[ENV_LOCK].with(|| unsafe { lookup(_environ, sys::cstr(name)) })
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _wgetenv(name: *const u16) -> *mut u16 {
-    if name.is_null() {
-        state::set_errno(state::EINVAL);
-        return null_mut();
-    }
-    // SAFETY: as above.
-    LOCKS[ENV_LOCK].with(|| unsafe {
-        let s = with_nul(name);
-        lookup(_wenviron, &s[..s.len() - 1])
-    })
-}
-
-/// `_putenv("NAME=value")` (an empty value removes the variable): changes
-/// the process environment and rebuilds both tables.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _putenv(s: *const u8) -> i32 {
-    if s.is_null() {
-        state::set_errno(state::EINVAL);
-        return -1;
-    }
-    // SAFETY: the caller's string.
-    let w = unsafe { sys::ansi_to_wide(s) };
-    // SAFETY: a NUL-terminated wide string.
-    unsafe { _wputenv(w.as_ptr()) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _wputenv(s: *const u16) -> i32 {
-    if s.is_null() {
-        state::set_errno(state::EINVAL);
-        return -1;
-    }
-    // SAFETY: the caller's string.
-    let all = unsafe { with_nul(s) };
-    let Some(eq) = all.iter().position(|&c| c == u16::from(b'=')).filter(|&i| i > 0) else {
-        state::set_errno(state::EINVAL);
-        return -1;
-    };
-    let name: Vec<u16> = all[..eq].iter().copied().chain([0]).collect();
-    let value = &all[eq + 1..];
-    let ok = LOCKS[ENV_LOCK].with(|| {
-        // An empty value removes the variable.
-        let v = if value.len() <= 1 { core::ptr::null() } else { value.as_ptr() };
-        // SAFETY: NUL-terminated strings.
-        let ok = unsafe { sys::SetEnvironmentVariableW(name.as_ptr(), v) } != 0 || v.is_null();
-        if ok {
-            build_environment();
-        }
-        ok
-    });
-    if ok {
-        0
-    } else {
-        state::set_errno(state::ENOMEM);
-        -1
     }
 }
 

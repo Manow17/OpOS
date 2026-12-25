@@ -83,7 +83,7 @@ unsafe fn unwind_handler(base: usize, f: &Function) -> Option<(usize, usize)> {
         if flags & 4 != 0 {
             // Chained: the primary entry follows the codes.
             // SAFETY: a RUNTIME_FUNCTION.
-            let chained = unsafe { *(after as *const Function) };
+            let chained = unsafe { (after as *const Function).read_unaligned() };
             info = base + chained.unwind as usize;
             continue;
         }
@@ -91,7 +91,7 @@ unsafe fn unwind_handler(base: usize, f: &Function) -> Option<(usize, usize)> {
             return None;
         }
         // SAFETY: the handler RVA after the codes.
-        let rva = unsafe { *(after as *const u32) };
+        let rva = unsafe { (after as *const u32).read_unaligned() };
         return Some((base + rva as usize, after + 4));
     }
 }
@@ -110,8 +110,8 @@ unsafe fn thunk_target(p: usize) -> Option<usize> {
         if *(q as *const u8) != 0xFF || *((q + 1) as *const u8) != 0x25 {
             return None;
         }
-        let d = *((q + 2) as *const i32);
-        Some(*((q + 6).wrapping_add(d as isize as usize) as *const usize))
+        let d = ((q + 2) as *const i32).read_unaligned();
+        Some(((q + 6).wrapping_add(d as isize as usize) as *const usize).read_unaligned())
     }
 }
 

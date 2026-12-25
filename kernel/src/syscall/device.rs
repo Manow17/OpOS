@@ -33,6 +33,12 @@ pub fn device_io_control(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process>)
         return Err(NOT_SUPPORTED);
     }
     let o = object(p, h)?;
+    // A file is no device: NTFS calls the code a wrong parameter.
+    if let Object::File(file) = &o {
+        let (read, write) = (code >> 14 & 1, code >> 15 & 1);
+        let access = file.access.load(core::sync::atomic::Ordering::Relaxed);
+        return Err(if (read | write << 1) & !access != 0 { ACCESS_DENIED } else { INVALID_PARAMETER });
+    }
     if !matches!(o, Object::Console(_) | Object::Audio(_) | Object::Pads(_) | Object::Gpu(_)) {
         return Err(INVALID_DEVICE_REQUEST);
     }
@@ -101,7 +107,7 @@ pub fn query_volume_information(f: &crate::arch::idt::InterruptFrame, p: &Arc<Pr
             put_u32(&mut b, 4, if matches!(o, Object::File(_)) { 0 } else { FILE_REMOVABLE_MEDIA & 0 });
             b
         }
-        (Object::File(file), 1 | 3 | 5 | 7) => {
+        (Object::File(file), 1 | 3 | 5 | 7 | 8) => {
             let v = &file.volume;
             let (total, free) = v.space();
             let unit: u64 = 4096;
@@ -134,6 +140,13 @@ pub fn query_volume_information(f: &crate::arch::idt::InterruptFrame, p: &Arc<Pr
                     put_u32(&mut b, 4, 255);
                     put_u32(&mut b, 8, name.len() as u32);
                     b[12..].copy_from_slice(&name);
+                    b
+                }
+                // FileFsObjectIdInformation: the id, for which OpOS has the
+                // partition's GUID, and 48 bytes that only NTFS uses.
+                8 => {
+                    let mut b = vec![0u8; 64];
+                    b[..16].copy_from_slice(&v.partition.0);
                     b
                 }
                 // FileFsFullSizeInformation.

@@ -57,7 +57,9 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 pub fn thread_attach() {}
 
 pub fn thread_detach() {
+    crate::uilang::thread_detach();
     run_fls_callbacks();
+    crate::fiber::thread_detach();
     let exp: *mut usize = expansion(teb());
     if !exp.is_null() {
         // SAFETY: allocated by TlsSetValue.
@@ -318,6 +320,19 @@ pub extern "system" fn FlsSetValue(index: u32, value: usize) -> i32 {
 /// FLS array (thread exit).
 pub fn run_fls_callbacks() {
     let d = fls_data(false);
+    // SAFETY: this thread's array, which it has no more use for.
+    unsafe {
+        end_fls(d);
+        (teb().add(T::FLS_DATA) as *mut usize).write(0);
+    }
+}
+
+/// Calls the FLS callbacks for the non-null values in an FLS array, and frees
+/// it: a thread's or a fiber's that ends.
+///
+/// # Safety
+/// `d` is null or an array of [`fls_data`]'s, which nobody uses after this.
+pub unsafe fn end_fls(d: *mut usize) {
     if d.is_null() {
         return;
     }
@@ -335,9 +350,6 @@ pub fn run_fls_callbacks() {
             }
         }
     }
-    // SAFETY: our own array; the TEB field.
-    unsafe {
-        (teb().add(T::FLS_DATA) as *mut usize).write(0);
-        nt::RtlFreeHeap(nt::process_heap(), 0, d as *mut u8);
-    }
+    // SAFETY: the caller's contract.
+    unsafe { nt::RtlFreeHeap(nt::process_heap(), 0, d as *mut u8) };
 }

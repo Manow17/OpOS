@@ -350,3 +350,50 @@ fn slow_drip() {
     let mut s = script(&[&[b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n", b"o", b"k"]]);
     assert_eq!(get(&mut s, &url("http://h/x"), Limits::with_body(10), &mut |_, _| {}).unwrap(), b"ok");
 }
+
+/// What a client that hands the body on while it arrives needs.
+#[test]
+fn a_response_in_steps() {
+    let text: &[u8] = b"HTTP/1.1 100 Continue\r\nA: 1\r\n\r\nHTTP/1.1 200 Fine\r\nX-Case: Kept\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n4\r\ntwo!\r\n0\r\n\r\n";
+    let mut p = Parser::new(Limits::with_body(7));
+    let mut rest = text;
+    while p.status() == 0 {
+        assert_eq!(p.head(), None);
+        p.step(&mut rest).unwrap();
+    }
+    assert_eq!(p.head().unwrap(), b"HTTP/1.1 200 Fine\r\nX-Case: Kept\r\nTransfer-Encoding: chunked\r\n");
+    assert_eq!((p.field("x-case"), p.field("x-none")), (Some("Kept"), None));
+    let mut pieces = Vec::new();
+    while !rest.is_empty() {
+        p.step(&mut rest).unwrap();
+        let piece = p.take_body();
+        if !piece.is_empty() {
+            pieces.push(piece);
+        }
+    }
+    assert_eq!(pieces, [b"one".to_vec(), b"two!".to_vec()]);
+    assert_eq!((p.done(), p.progress(), p.persistent()), (true, (7, None), true));
+    // What was taken still counts.
+    let mut p = Parser::new(Limits::with_body(4));
+    p.feed(b"HTTP/1.1 200 OK\r\n\r\nabc").unwrap();
+    assert_eq!(p.take_body(), b"abc");
+    assert_eq!(p.feed(b"de"), Err(Error::BodyTooLarge));
+}
+
+#[test]
+fn answers_to_head_and_what_follows_them() {
+    let after = |text: &[u8]| {
+        let mut p = Parser::new(Limits::with_body(9)).without_body();
+        p.feed(text).unwrap();
+        assert!(p.done());
+        p.persistent()
+    };
+    assert!(after(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"));
+    assert!(!after(b"HTTP/1.1 200 OK\r\nConnection: x, Close\r\n\r\n"));
+    assert!(!after(b"HTTP/1.0 200 OK\r\n\r\n"));
+    assert!(after(b"HTTP/1.0 200 OK\r\nConnection: Keep-Alive\r\n\r\n"));
+    let mut p = Parser::new(Limits::with_body(9));
+    p.feed(b"HTTP/1.1 200 OK\r\n\r\nabc").unwrap();
+    p.eof().unwrap();
+    assert!(!p.persistent());
+}

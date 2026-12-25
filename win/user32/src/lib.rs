@@ -9,13 +9,21 @@
 //!   PeekMessage, DispatchMessage, timers, MsgWaitForMultipleObjects.
 //! * [`procs`]: calling window procedures, ANSI and Unicode.
 //! * [`paint`]: window DCs, update regions, BeginPaint/EndPaint, system
-//!   colours, FillRect and the rectangle helpers.
+//!   colours, FillRect and the rectangle helpers; [`ncpaint`]: frames;
+//!   [`print`]: WM_PRINT and PrintWindow.
 //! * [`focus`]: activation and keyboard focus.
 //! * [`rawinput`]: raw input; [`rawhid`]: the controllers in it.
-//! * [`text`]: DrawText and DrawTextEx.
+//! * [`cursor`]: the cursor; [`icon`], [`iconfile`]: icons and pictures.
+//! * [`attributes`]: layered windows, regions, GetWindowInfo; [`defer`]:
+//!   DeferWindowPos; [`hooks`]: SetWindowsHookEx; [`notify`]: devices that
+//!   come and go; [`pointer`]: touch; [`station`]: the desktop.
+//! * [`edge`]: DrawEdge and DrawState.
+//! * [`text`]: DrawText and DrawTextEx; [`chars`]: CharUpper and its kin.
 //! * [`controls`]: the standard controls (BUTTON, STATIC, EDIT, LISTBOX,
 //!   COMBOBOX, SCROLLBAR).
-//! * [`display`]: the screen's modes.
+//! * [`display`]: the screen's modes; [`monitor`]: the monitor;
+//!   [`dispconfig`]: the display configuration; [`dpi`]: DPI awareness.
+//! * [`params`]: SystemParametersInfo.
 //! * [`dialog`]: dialog boxes, the dialog manager; [`msgbox`]: MessageBox.
 //! * [`menu`]: menus, the menu bar, popup menus, accelerators;
 //!   [`clipboard`]: the clipboard.
@@ -31,26 +39,42 @@
 
 extern crate alloc;
 
+pub mod attributes;
 pub mod caret;
+pub mod chars;
 pub mod class;
 pub mod clipboard;
 pub mod controls;
+pub mod cursor;
+pub mod defer;
 pub mod dialog;
+pub mod dispconfig;
 pub mod display;
+pub mod dpi;
+pub mod edge;
 pub mod focus;
+pub mod hooks;
 pub mod icon;
+pub mod iconfile;
 pub mod input;
 pub mod keyboard;
 pub mod menu;
 pub mod message;
 pub mod minmax;
+pub mod monitor;
 pub mod movesize;
 pub mod msgbox;
+pub mod ncpaint;
+pub mod notify;
 pub mod paint;
+pub mod params;
+pub mod pointer;
+pub mod print;
 pub mod procs;
 pub mod rawhid;
 pub mod rawinput;
 pub mod shell;
+pub mod station;
 pub mod sys;
 pub mod text;
 pub mod window;
@@ -100,6 +124,8 @@ unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
 #[global_allocator]
 static ALLOC: ProcessHeap = ProcessHeap;
 
+opos_dllmem::no_unwinding!();
+
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn FindResourceExW(module: usize, ty: usize, name: usize, lang: u16) -> usize;
@@ -127,10 +153,27 @@ pub extern "system" fn DllMain(module: usize, reason: u32, _reserved: usize) -> 
             menu::track::register();
             dialog::register();
         }
-        3 => message::thread_detach(),
+        3 => {
+            hooks::thread_detach();
+            message::thread_detach();
+        }
         _ => {}
     }
     1
+}
+
+/// The bytes of a resource by number (in the language FindResource
+/// chooses), in the module: None, with the last error, if it is not there.
+pub fn resource(module: usize, kind: usize, id: usize) -> Option<&'static [u8]> {
+    // SAFETY: plain calls; type and name are numbers.
+    let entry = unsafe { FindResourceExW(module, kind, id, 0) };
+    if entry == 0 {
+        return None;
+    }
+    // SAFETY: as above, with the entry FindResource gave.
+    let (data, size) = unsafe { (LoadResource(module, entry), SizeofResource(module, entry)) };
+    // SAFETY: the resource's data, in the module, `size` bytes.
+    (data != 0).then(|| unsafe { core::slice::from_raw_parts(data as *const u8, size as usize) })
 }
 
 /// String `id` of `module`'s string table (in the language FindResource
@@ -138,21 +181,10 @@ pub extern "system" fn DllMain(module: usize, reason: u32, _reserved: usize) -> 
 /// the units, in the module.
 fn string(module: usize, id: u32) -> Option<&'static [u16]> {
     let id = id as u16;
-    // SAFETY: plain calls; the block name is a number.
-    let entry = unsafe { FindResourceExW(module, RT_STRING, usize::from(id >> 4) + 1, 0) };
-    if entry == 0 {
-        return None;
-    }
-    // SAFETY: as above, with the entry FindResource gave.
-    let (data, size) = unsafe { (LoadResource(module, entry), SizeofResource(module, entry)) };
-    if data == 0 {
-        return None;
-    }
-    // SAFETY: the resource's data, in the module, `size` bytes.
-    let block = unsafe { core::slice::from_raw_parts(data as *const u8, size as usize) };
+    let block = resource(module, RT_STRING, usize::from(id >> 4) + 1)?;
     let (at, len) = block_string(block, usize::from(id & 15)).unwrap_or((block.len() & !1, 0));
     // SAFETY: `len` units inside the block (resource data is 2-aligned).
-    Some(unsafe { core::slice::from_raw_parts((data + at) as *const u16, len) })
+    Some(unsafe { core::slice::from_raw_parts(block.as_ptr().add(at).cast(), len) })
 }
 
 /// LoadStringW(module, id, buffer, size): copies string `id` into

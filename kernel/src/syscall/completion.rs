@@ -158,6 +158,26 @@ pub fn cancel_ex(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     Ok(SUCCESS)
 }
 
+/// NtCancelSynchronousIoFile(thread, request IO_STATUS_BLOCK* or 0 (all),
+/// IO_STATUS_BLOCK*): the I/O that a thread waits for on a file opened for
+/// synchronous I/O; STATUS_NOT_FOUND if there is none. (Waiting for console
+/// input is no request here, so it is not found.)
+pub fn cancel_synchronous(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    let (h, request, iosb) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?);
+    let (o, access) = super::object_access(p, h)?;
+    let Object::Thread(t) = o else { return Err(OBJECT_TYPE_MISMATCH) };
+    if access & super::threadinfo::THREAD_TERMINATE == 0 {
+        return Err(ACCESS_DENIED);
+    }
+    probe_iosb(iosb)?;
+    let owner = &t.user.as_ref().ok_or(INVALID_HANDLE)?.process;
+    if !crate::io::cancel_synchronous(owner, &t, (request != 0).then_some(request)) {
+        return Err(NOT_FOUND);
+    }
+    let _ = io_status(iosb, SUCCESS, 0);
+    Ok(SUCCESS)
+}
+
 /// FileCompletionInformation (30): { port handle, key }.
 pub fn bind(p: &Arc<Process>, io: &FileIo, info: u64) -> Result<(), NtStatus> {
     let (h, key) = (read::<u64>(info)?, read::<u64>(info + 8)?);

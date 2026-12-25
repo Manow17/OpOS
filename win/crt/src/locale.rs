@@ -16,12 +16,12 @@
 //! `MB_CUR_MAX`, code page) or msvcrt's `threadlocinfo` layout, which
 //! MinGW's headers read.
 
-use crate::state::{self, EINVAL, set_errno};
+use crate::state::{self, EILSEQ, EINVAL, set_errno};
 use crate::sys;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_char;
-use core::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU8, Ordering};
 use opos_rtl::locale::{self as rl, Flavour, Info};
 use opos_rtl::nls::collate::Table;
 
@@ -158,7 +158,6 @@ impl Locale {
         };
         let decimal_point = rl::narrow(dp, num.cp.max(1252)).first().copied().unwrap_or(b'.');
         let w_decimal_point = dp.encode_utf16().next().unwrap_or(u16::from(b'.'));
-        const CHAR_MAX: u8 = 127;
         let lconv = match mon.info {
             Some(i) => {
                 let m = &i.monetary;
@@ -195,7 +194,7 @@ impl Locale {
                 mon_grouping: keep8(alloc::vec![0]),
                 positive_sign: keep8(alloc::vec![0]),
                 negative_sign: keep8(alloc::vec![0]),
-                chars: [CHAR_MAX; 8],
+                chars: [CHAR_MAX.load(Ordering::Relaxed); 8],
                 w_decimal_point: keep16(nul16(dp)),
                 w_thousands_sep: keep16(nul16(ts)),
                 w_int_curr_symbol: keep16(alloc::vec![0]),
@@ -272,10 +271,21 @@ impl Locale {
         if (-128..=255).contains(&c) { self.pctype[(c + 128) as usize] } else { 0 }
     }
 
+    /// LC_TIME: the names and pictures, and the code page narrow text is
+    /// in; None in the C locale.
+    pub fn time(&self) -> Option<(&'static opos_rtl::time::names::Times, u32)> {
+        let time = &self.cats[LC_TIME as usize];
+        time.info.map(|i| (opos_rtl::time::names::of(Some(i)), time.cp))
+    }
+
     pub fn is_c_ctype(&self) -> bool {
         self.ctype_cp == 0
     }
 }
+
+/// What the C locale's `lconv` has in fields that are not available: the
+/// program's CHAR_MAX.
+static CHAR_MAX: AtomicU8 = AtomicU8::new(127);
 
 /// The current locale.
 static CURRENT: AtomicPtr<Locale> = AtomicPtr::new(core::ptr::null_mut());
@@ -328,7 +338,6 @@ fn publish(l: Box<Locale>) -> &'static Locale {
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn GetACP() -> u32;
     fn GetUserDefaultLocaleName(buf: *mut u16, n: i32) -> i32;
 }
 
@@ -347,7 +356,7 @@ fn flavour() -> Flavour {
 
 fn resolve(name: &[u16]) -> Option<Cat> {
     // SAFETY: GetACP has no preconditions.
-    let acp = unsafe { GetACP() };
+    let acp = unsafe { sys::GetACP() };
     rl::resolve(name, flavour(), user_default(), acp).map(Cat::from)
 }
 
@@ -432,6 +441,17 @@ pub unsafe extern "C" fn _wsetlocale(category: i32, name: *const u16) -> *const 
 #[unsafe(no_mangle)]
 pub extern "C" fn localeconv() -> *const Lconv {
     &current().lconv
+}
+
+/// `__lconv_init`: programs whose `char` is unsigned call it at start-up;
+/// what is not available in `localeconv`'s answer is then 255.
+#[unsafe(no_mangle)]
+pub extern "C" fn __lconv_init() -> i32 {
+    LOCK.with(|| {
+        CHAR_MAX.store(255, Ordering::Relaxed);
+        publish(Locale::build(current().cats.clone()));
+    });
+    0
 }
 
 #[unsafe(no_mangle)]
@@ -660,8 +680,14 @@ impl Locale {
 pub struct Conv<'a>(pub &'a Locale);
 
 impl opos_rtl::fmt::Convert for Conv<'_> {
+    /// A character without a byte sets errno, also where printf only leaves
+    /// it out (`%lc`; measured in both runtimes).
     fn wide_to_narrow(&self, c: u16, out: &mut [u8; 8]) -> Option<usize> {
-        out[0] = self.0.wide_to_mb(c)?;
+        let Some(b) = self.0.wide_to_mb(c) else {
+            set_errno(EILSEQ);
+            return None;
+        };
+        out[0] = b;
         Some(1)
     }
     fn narrow_to_wide(&self, bytes: &[u8]) -> Option<(usize, u16)> {

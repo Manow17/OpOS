@@ -48,7 +48,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::SEND_MESSAGE => send_message(f, p),
         abi::PEEK_MESSAGE => peek_message(f),
         abi::REPLY_MESSAGE => reply_message(f),
-        abi::QUEUE_INFO => queue_info(f),
+        abi::QUEUE_INFO => queue_info(f, p),
         abi::MSG_WAIT => msg_wait(f, p),
         abi::ATOM => atom_call(f),
         abi::SET_PARENT => set_parent(f),
@@ -56,7 +56,7 @@ pub fn service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysResu
         abi::GET_DC_INFO => get_dc_info(f, p),
         abi::UPDATE => update(f),
         abi::ACTIVATION => activation(f, p),
-        abi::INPUT => input_call(f),
+        abi::INPUT => input_call(f, p),
         abi::SEND_INPUT => send_input(f),
         abi::FRAME_STATE => frame_state(f, p),
         abi::SHELL => shell(f, p),
@@ -1175,8 +1175,8 @@ fn event(tid: u64, kind: u32, hwnd: u32, other: u64) {
 
 // ------------------------------------------------------------ input ----
 
-fn input_call(f: &InterruptFrame) -> SysResult {
-    use crate::gui::router;
+fn input_call(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
+    use crate::gui::{cursors, router};
     use opos_winabi::rawinput as raw;
     let (op, a, b, c, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?);
     let me = tid();
@@ -1220,7 +1220,11 @@ fn input_call(f: &InterruptFrame) -> SysResult {
         abi::IN_CAPTURE => u64::from(WM.lock().thread_ui(me).capture),
         abi::IN_SET_CURSOR => {
             queue::current()?; // (its thread's end forgets the cursor)
-            u64::from(router::set_shape(&mut WM.lock(), me, a as u32))
+            let mut m = WM.lock();
+            if a >= u64::from(raw::OWN_CURSOR) && m.cursors.get(a as u32).is_none() {
+                return Err(werr(ERROR_INVALID_CURSOR_HANDLE));
+            }
+            u64::from(router::set_shape(&mut m, me, a as u32))
         }
         abi::IN_CURSOR => u64::from(router::shape_of(&WM.lock(), me)),
         abi::IN_TRACK => {
@@ -1277,6 +1281,34 @@ fn input_call(f: &InterruptFrame) -> SysResult {
             router::show_cursor(&mut WM.lock(), me, a as i32) as u32 as u64
         }
         raw::IN_CURSOR_INFO => router::cursor_shown(&mut WM.lock()),
+        raw::IN_ADD_CURSOR => {
+            let i: raw::CursorImage = read_struct(a)?;
+            let size = [i.width, i.height];
+            if !cursors::fits(size) {
+                return Err(INVALID_PARAMETER);
+            }
+            let bytes = size[0] as usize * size[1] as usize * 4;
+            let mut pixels = super::file::buffer(bytes)?;
+            copy_from_user(&mut pixels, i.pixels)?;
+            u64::from(WM.lock().cursors.add(p.pid, size, [i.hot_x, i.hot_y], pixels)?)
+        }
+        raw::IN_REMOVE_CURSOR => {
+            if !WM.lock().cursors.remove(p.pid, a as u32) {
+                return Err(werr(ERROR_INVALID_CURSOR_HANDLE));
+            }
+            1
+        }
+        raw::IN_READ_CURSOR => {
+            let to: raw::CursorImage = read_struct(b)?;
+            let found = WM.lock().cursors.get(a as u32);
+            let i = found.ok_or(werr(ERROR_INVALID_CURSOR_HANDLE))?;
+            let n = i.pixels.len() as u64 / 4;
+            if c >= n {
+                copy_to_user(to.pixels, &i.pixels)?;
+            }
+            write_struct(b, &raw::CursorImage { width: i.size[0], height: i.size[1], hot_x: i.hot[0], hot_y: i.hot[1], pixels: to.pixels })?;
+            n
+        }
         _ => crate::gui::rawinput::call(op, a, b)?,
     };
     put(out, v)?;
@@ -1440,6 +1472,24 @@ const WM_STYLECHANGING: u32 = 0x007C;
 const WM_STYLECHANGED: u32 = 0x007D;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_NCCALCSIZE: u32 = 0x0083;
+const EM_GETRECT: u32 = 0x00B2;
+const EM_SETRECT: u32 = 0x00B3;
+const EM_SETRECTNP: u32 = 0x00B4;
+const EM_REPLACESEL: u32 = 0x00C2;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_GETLBTEXT: u32 = 0x0148;
+const CB_INSERTSTRING: u32 = 0x014A;
+const CB_FINDSTRING: u32 = 0x014C;
+const CB_SELECTSTRING: u32 = 0x014D;
+const CB_GETDROPPEDCONTROLRECT: u32 = 0x0152;
+const CB_FINDSTRINGEXACT: u32 = 0x0158;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_INSERTSTRING: u32 = 0x0181;
+const LB_GETTEXT: u32 = 0x0189;
+const LB_SELECTSTRING: u32 = 0x018C;
+const LB_FINDSTRING: u32 = 0x018F;
+const LB_GETITEMRECT: u32 = 0x0198;
+const LB_FINDSTRINGEXACT: u32 = 0x01A2;
 const WM_SIZING: u32 = 0x0214;
 const WM_MOVING: u32 = 0x0216;
 const HWND_BROADCAST: u64 = 0xFFFF;
@@ -1453,6 +1503,12 @@ enum Marshal {
     Text,
     /// A buffer of wParam characters filled by the receiver (WM_GETTEXT).
     GetText,
+    /// The string of a list's item, or, if the list keeps none (its style
+    /// has one of the first bits and not the second), a number.
+    Item { drawn: u32, strings: u32 },
+    /// A buffer the receiver fills with an item's text, or its number, and
+    /// whose size it asks its list (LB_GETTEXT, CB_GETLBTEXT).
+    GetItem,
     /// COPYDATASTRUCT and the bytes it names.
     CopyData,
     /// A structure of this size, read and written back.
@@ -1471,6 +1527,12 @@ fn marshal_of(msg: u32) -> Marshal {
         WM_STYLECHANGING | WM_STYLECHANGED => Marshal::Fixed(8),
         WM_SIZING | WM_MOVING => Marshal::Fixed(16),
         WM_NCCALCSIZE => Marshal::NcCalc,
+        EM_GETRECT | EM_SETRECT | EM_SETRECTNP | LB_GETITEMRECT | CB_GETDROPPEDCONTROLRECT => Marshal::Fixed(16),
+        EM_REPLACESEL => Marshal::Text,
+        // LBS_ and CBS_OWNERDRAWFIXED, _OWNERDRAWVARIABLE and _HASSTRINGS.
+        LB_ADDSTRING | LB_INSERTSTRING | LB_SELECTSTRING | LB_FINDSTRING | LB_FINDSTRINGEXACT => Marshal::Item { drawn: 0x30, strings: 0x40 },
+        CB_ADDSTRING | CB_INSERTSTRING | CB_SELECTSTRING | CB_FINDSTRING | CB_FINDSTRINGEXACT => Marshal::Item { drawn: 0x30, strings: 0x200 },
+        LB_GETTEXT | CB_GETLBTEXT => Marshal::GetItem,
         _ => Marshal::None,
     }
 }
@@ -1493,6 +1555,7 @@ fn travels(m: Marshal, msg: u32, wp: u64, ansi: bool) -> bool {
 
 const ERROR_MESSAGE_SYNC_ONLY: u32 = 1159;
 const ERROR_TIMEOUT: u32 = 1460;
+const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
 
 /// Reads the data `lp` names in the sender's memory.
 fn marshal_in(m: Marshal, wp: u64, lp: u64, ansi: bool) -> Result<Vec<u8>, NtStatus> {
@@ -1507,8 +1570,8 @@ fn marshal_in(m: Marshal, wp: u64, lp: u64, ansi: bool) -> Result<Vec<u8>, NtSta
         copy_from_user(&mut v[start..], at)
     };
     match m {
-        Marshal::None | Marshal::GetText => {}
-        Marshal::Text => {
+        Marshal::None | Marshal::GetText | Marshal::GetItem => {}
+        Marshal::Text | Marshal::Item { .. } => {
             if lp != 0 {
                 let cs = if ansi { 1 } else { 2 };
                 let mut at = lp;
@@ -1560,6 +1623,7 @@ fn marshal_out(m: Marshal, wp: u64, lp: u64, ansi: bool, reply: &[u8]) -> Result
             let n = (reply.len() / cs).min(wp as usize) * cs;
             copy_to_user(lp, &reply[..n])
         }
+        Marshal::GetItem => copy_to_user(lp, reply),
         Marshal::Fixed(n) => copy_to_user(lp, &reply[..n.min(reply.len())]),
         Marshal::NcCalc => {
             if wp != 0 && reply.len() >= 96 {
@@ -1657,9 +1721,9 @@ fn send_message(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             let target = {
                 let wmg = WM.lock();
                 let w = wmg.window(c.hwnd)?;
-                (w.queue.clone(), w.hwnd, w.pid, w.wndproc, w.unicode)
+                (w.queue.clone(), w.hwnd, w.pid, w.wndproc, w.unicode, w.style)
             };
-            let (tq, hwnd, tpid, proc_, unicode) = target;
+            let (tq, hwnd, tpid, proc_, unicode, style) = target;
             if Arc::ptr_eq(&tq, &me) {
                 c.kind = abi::MSG_SAME_THREAD;
                 c.proc = proc_;
@@ -1671,14 +1735,17 @@ fn send_message(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             if notify && sync_only(c.message) {
                 return Err(werr(ERROR_MESSAGE_SYNC_ONLY));
             }
-            if tpid != p.pid && !travels(m, c.message, c.wparam, ansi) {
-                // A pointer that would mean nothing in the receiver, or a
-                // buffer larger than a message carries back: the send
-                // fails (Windows: 0, the last error 0) and the receiver
+            // (Within a process it gives an edit control its own rectangle again.)
+            let none = c.lparam == 0 && matches!(c.message, EM_SETRECT | EM_SETRECTNP);
+            if tpid != p.pid && (none || !travels(m, c.message, c.wparam, ansi)) {
+                // A pointer that would mean nothing in the receiver, no
+                // rectangle, or a buffer larger than a message carries back:
+                // the send fails (Windows: 0, the last error 0) and the receiver
                 // never sees it.
                 return Err(werr(0));
             }
-            let data = if tpid != p.pid && m != Marshal::None { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
+            let number = matches!(m, Marshal::Item { drawn, strings } if style & drawn != 0 && style & strings == 0);
+            let data = if tpid != p.pid && m != Marshal::None && !number { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
             let is_hung = (c.flags & (abi::SEND_ABORT_IF_HUNG | abi::SEND_NO_TIMEOUT_IF_NOT_HUNG) != 0) && queue::hung(&tq);
             if c.flags & abi::SEND_ABORT_IF_HUNG != 0 && is_hung {
                 return Err(werr(ERROR_TIMEOUT));
@@ -1816,7 +1883,7 @@ fn reply_message(f: &InterruptFrame) -> SysResult {
     Ok(SUCCESS)
 }
 
-fn queue_info(f: &InterruptFrame) -> SysResult {
+fn queue_info(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (op, a, out) = (arg(f, 0)? as u32, arg(f, 1)?, arg(f, 2)?);
     let v = match op {
         abi::QUEUE_STATUS => u64::from(queue::status(&queue::current()?, a as u32 & abi::QS_VALID)),
@@ -1831,6 +1898,8 @@ fn queue_info(f: &InterruptFrame) -> SysResult {
             0
         }
         abi::QUEUE_THREAD_HAS_QUEUE => u64::from(queue::of_thread(a).is_some()),
+        abi::QUEUE_PROCESS_IDLE => u64::from(queue::was_idle(a)),
+        abi::QUEUE_OWN_THREAD => u64::from(crate::proc::thread_of(p, a).is_some()),
         _ => return Err(INVALID_PARAMETER),
     };
     put(out, v)?;

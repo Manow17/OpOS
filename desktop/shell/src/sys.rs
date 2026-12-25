@@ -104,6 +104,7 @@ unsafe extern "system" {
     pub fn SystemParametersInfoW(action: u32, param: u32, pv: *mut u8, win_ini: u32) -> i32;
     fn EnumDisplaySettingsW(device: usize, mode: u32, out: *mut [u16; 110]) -> i32;
     fn ChangeDisplaySettingsW(mode: *const [u16; 110], flags: u32) -> i32;
+    pub fn GetAsyncKeyState(vk: i32) -> i16;
     pub fn RegisterHotKey(h: usize, id: i32, mods: u32, vk: u32) -> i32;
     pub fn RegisterShellHookWindow(h: usize) -> i32;
     pub fn DeregisterShellHookWindow(h: usize) -> i32;

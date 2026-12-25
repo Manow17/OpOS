@@ -1,13 +1,34 @@
-//! NTSTATUS to Win32 error codes (what RtlNtStatusToDosError returns).
+//! NTSTATUS to Win32 error codes (what RtlNtStatusToDosError returns), and
+//! the errors' texts ([`text`]).
+
+pub mod text;
 
 /// The Win32 error for an NTSTATUS (RtlNtStatusToDosError).
 pub fn from_status(s: i32) -> u32 {
-    match s as u32 {
+    let s = s as u32;
+    match s >> 16 {
+        // A Win32 or RPC error made a status, or the first made an HRESULT.
+        0xC007 | 0xC001 | 0x8007 => s & 0xFFFF,
+        // A status made an HRESULT (HRESULT_FROM_NT).
+        0xD000..=0xDFFF => from_table(s & !0x1000_0000),
+        // A program's own code (the customer bit), such as that of a C++
+        // exception.
+        high if high & 0x2000 != 0 => s,
+        _ => from_table(s),
+    }
+}
+
+/// The Win32 error for a status of the system's.
+fn from_table(s: u32) -> u32 {
+    match s {
         0 => 0,
         0x0000_0102 => 1460,                 // STATUS_TIMEOUT -> ERROR_TIMEOUT
         0x0000_0103 => 997,                  // STATUS_PENDING -> ERROR_IO_PENDING
+        0x0000_010B => 745,                  // STATUS_NOTIFY_CLEANUP
+        0x0000_010C => 1022,                 // STATUS_NOTIFY_ENUM_DIR
         0x8000_0005 => 234,                  // STATUS_BUFFER_OVERFLOW -> ERROR_MORE_DATA
         0x8000_0006 => 18,                   // STATUS_NO_MORE_FILES
+        0x8000_000D => 299,                  // STATUS_PARTIAL_COPY
         0x8000_001A => 259,                  // STATUS_NO_MORE_ENTRIES -> ERROR_NO_MORE_ITEMS
         0xC000_0001 => 31,                   // STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE
         0xC000_0002 => 1,                    // STATUS_NOT_IMPLEMENTED -> ERROR_INVALID_FUNCTION
@@ -26,6 +47,9 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_008B => 1814,                 // STATUS_RESOURCE_NAME_NOT_FOUND
         0xC000_0204 => 1815,                 // STATUS_RESOURCE_LANG_NOT_FOUND
         0xC000_0018 => 487,                  // STATUS_CONFLICTING_ADDRESSES -> ERROR_INVALID_ADDRESS
+        0xC000_002A => 158,                  // STATUS_NOT_LOCKED
+        0xC000_002D | 0xC000_009F => 487,    // STATUS_NOT_COMMITTED, FREE_VM_NOT_AT_BASE -> ERROR_INVALID_ADDRESS
+        0xC000_001A => 87,                   // STATUS_UNABLE_TO_FREE_VM
         0xC000_0022 => 5,                    // STATUS_ACCESS_DENIED
         0xC000_0023 => 122,                  // STATUS_BUFFER_TOO_SMALL -> ERROR_INSUFFICIENT_BUFFER
         0xC000_0024 => 6, // STATUS_OBJECT_TYPE_MISMATCH
@@ -37,12 +61,23 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_003B => 161,                  // STATUS_OBJECT_PATH_SYNTAX_BAD -> ERROR_BAD_PATHNAME
         0xC000_0043 => 32,                   // STATUS_SHARING_VIOLATION
         0xC000_0045 => 87,                   // STATUS_INVALID_PAGE_PROTECTION
+        0xC000_0054 | 0xC000_0055 => 33,     // STATUS_FILE_LOCK_CONFLICT, LOCK_NOT_GRANTED -> ERROR_LOCK_VIOLATION
         0xC000_0056 => 5,                    // STATUS_DELETE_PENDING -> ERROR_ACCESS_DENIED
+        0xC000_0058 => 1305,                 // STATUS_UNKNOWN_REVISION
+        0xC000_0059 => 1306,                 // STATUS_REVISION_MISMATCH
         0xC000_0061 => 1314,                 // STATUS_PRIVILEGE_NOT_HELD
+        0xC000_0077 => 1336,                 // STATUS_INVALID_ACL
+        0xC000_0078 => 1337,                 // STATUS_INVALID_SID
+        0xC000_0079 => 1338,                 // STATUS_INVALID_SECURITY_DESCR
+        0xC000_0099 => 1344,                 // STATUS_ALLOTTED_SPACE_EXCEEDED
+        0xC000_00E7 => 1361,                 // STATUS_BAD_DESCRIPTOR_FORMAT
         0xC000_007B => 193,                  // STATUS_INVALID_IMAGE_FORMAT -> ERROR_BAD_EXE_FORMAT
+        0xC000_007E => 158,                  // STATUS_RANGE_NOT_LOCKED -> ERROR_NOT_LOCKED
         0xC000_007F => 112,                  // STATUS_DISK_FULL
         0xC000_00A0 => 487,                  // STATUS_MEMORY_NOT_ALLOCATED -> ERROR_INVALID_ADDRESS
         0xC000_00A2 => 19,                   // STATUS_MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT
+        0xC000_0275 => 4390,                 // STATUS_NOT_A_REPARSE_POINT
+        0xC000_01A1 => 307,                  // STATUS_INVALID_LOCK_RANGE
         0xC000_00BA => 5,                    // STATUS_FILE_IS_A_DIRECTORY -> ERROR_ACCESS_DENIED
         0xC000_00BB => 50,                   // STATUS_NOT_SUPPORTED
         0xC000_0101 => 145,                  // STATUS_DIRECTORY_NOT_EMPTY -> ERROR_DIR_NOT_EMPTY
@@ -94,6 +129,21 @@ pub fn from_status(s: i32) -> u32 {
         0xC000_0243 => 1224,                 // STATUS_USER_MAPPED_FILE
         0xC000_010A => 5,                    // STATUS_PROCESS_IS_TERMINATING -> ERROR_ACCESS_DENIED
         0x8000_0002 => 998,                  // STATUS_DATATYPE_MISALIGNMENT -> ERROR_NOACCESS
+        0xC000_007A => 127,                  // STATUS_PROCEDURE_NOT_FOUND -> ERROR_PROC_NOT_FOUND
+        0xC000_0095 => 534,                  // STATUS_INTEGER_OVERFLOW -> ERROR_ARITHMETIC_OVERFLOW
+        0xC000_00FD => 1001,                 // STATUS_STACK_OVERFLOW
+        0xC000_0098 => 1006,                 // STATUS_FILE_INVALID
+        0xC000_0044 => 1816,                 // STATUS_QUOTA_EXCEEDED -> ERROR_NOT_ENOUGH_QUOTA
+        0xC000_006D => 1326,                 // STATUS_LOGON_FAILURE
+        0xC000_00BE => 53,                   // STATUS_BAD_NETWORK_PATH -> ERROR_BAD_NETPATH
+        0xC000_00CC => 67,                   // STATUS_BAD_NETWORK_NAME -> ERROR_BAD_NET_NAME
+        0xC000_011F => 4,                    // STATUS_TOO_MANY_OPENED_FILES
+        0xC000_0123 => 5,                    // STATUS_FILE_DELETED -> ERROR_ACCESS_DENIED
+        0xC000_0128 => 6,                    // STATUS_FILE_CLOSED -> ERROR_INVALID_HANDLE
+        // Exceptions that are no errors of the system's stay what they are:
+        // guard page, breakpoint, single step, illegal instruction, those of
+        // the handlers, array bounds, arithmetic, privileged instruction.
+        0x8000_0001 | 0x8000_0003 | 0x8000_0004 | 0xC000_001D | 0xC000_0025 | 0xC000_0026 | 0xC000_008C..=0xC000_0094 | 0xC000_0096 => s,
         // The network's (AFD's requests, Phase 6 piece 6).
         0xC000_020D | 0xC000_013B | 0xC000_013C => 64, // STATUS_CONNECTION_RESET, LOCAL/REMOTE_DISCONNECT -> ERROR_NETNAME_DELETED
         0xC000_0241 => 1236,                 // STATUS_CONNECTION_ABORTED
@@ -127,7 +177,7 @@ mod tests {
         // SAFETY: ULONG RtlNtStatusToDosError(NTSTATUS).
         let f: unsafe extern "system" fn(i32) -> u32 = unsafe { crate::host::func("ntdll.dll", "RtlNtStatusToDosError") };
         let statuses: &[u32] = &[
-            0, 0x102, 0x103, 0x8000_0005, 0x8000_0006, 0x8000_001A, 0xC000_0001, 0xC000_0002, 0xC000_0003, 0xC000_0004,
+            0, 0x102, 0x103, 0x10B, 0x10C, 0xC000_002A, 0x8000_0005, 0x8000_0006, 0x8000_001A, 0xC000_0001, 0xC000_0002, 0xC000_0003, 0xC000_0004,
             0xC000_0005, 0xC000_0008, 0xC000_000D, 0xC000_00EF, 0xC000_00F1, 0xC000_00F8, 0xC000_000F, 0xC000_0010,
             0xC000_0011, 0xC000_0017, 0xC000_009A, 0xC000_0018, 0xC000_0022, 0xC000_0023, 0xC000_0024, 0xC000_0033,
             0xC000_0034, 0xC000_0035, 0xC000_00D4, 0xC000_003A, 0xC000_003B, 0xC000_0043, 0xC000_0045, 0xC000_0056,
@@ -140,7 +190,14 @@ mod tests {
             0xC000_001B, 0xC000_001F, 0xC000_0220, 0xC000_004E, 0xC000_0020, 0xC000_011E, 0xC000_0040, 0xC000_0019,
             0xC000_0006, 0xC000_0243, 0xC000_010A, 0x8000_0002, 0xC000_020D, 0xC000_013B, 0xC000_013C, 0xC000_0241,
             0xC000_0236, 0xC000_00A3, 0xC000_0140, 0xC000_0141, 0xC000_0206, 0xC000_0207, 0xC000_020A, 0xC000_023B,
-            0xC000_023C, 0xC000_023D, 0xC000_023E, 0xC000_023F, 0xC000_0108, 0xC000_0061, 0xC000_009D, 0xC000_0184, 0xC000_000E, 0xC000_02B6,
+            0xC000_023C, 0xC000_023D, 0xC000_023E, 0xC000_023F, 0xC000_0108, 0xC000_0061, 0xC000_0058, 0xC000_0059, 0xC000_0077, 0xC000_0078, 0xC000_0079,
+            0xC000_0099, 0xC000_00E7, 0xC000_009D, 0xC000_0184, 0xC000_000E, 0xC000_02B6,
+            0xC000_002D, 0xC000_001A, 0xC000_009F, 0x8000_000D, 0xC000_0054, 0xC000_0055, 0xC000_007E, 0xC000_01A1, 0xC000_0275,
+            0xC000_007A, 0xC000_0095, 0xC000_00FD, 0xC000_0098, 0xC000_0044, 0xC000_006D, 0xC000_00BE, 0xC000_00CC,
+            0xC000_011F, 0xC000_0123, 0xC000_0128, 0x8000_0001, 0x8000_0003, 0x8000_0004, 0xC000_001D, 0xC000_0025,
+            0xC000_0026, 0xC000_008C, 0xC000_0090, 0xC000_0094, 0xC000_0096,
+            0xC007_0005, 0x8007_0002, 0xC001_0123, 0xD000_0022, 0xD007_0005, 0xE06D_7363, 0xF000_0022, 0x2000_0005,
+            0x9000_0005, 0x8001_0005, 0x4007_0005, 0xDFFF_FFFF,
         ];
         let mut wrong = Vec::new();
         for &s in statuses {

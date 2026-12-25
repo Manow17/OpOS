@@ -13,6 +13,7 @@ test = false
 bench = false
 
 [dependencies]
+opos-crypto = { path = "../../crypto" }
 opos-winabi = { path = "../abi" }
 opos-rtl = { path = "../rtl" }
 opos-dllrt = { path = "../dllrt" }

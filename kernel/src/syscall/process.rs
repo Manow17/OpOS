@@ -2,25 +2,27 @@
 //! kernel32's `CreateProcessW` calls), `NtQueryInformationProcess` and
 //! `NtSetInformationProcess`.
 
+use super::family::Wishes;
+use super::filepath::{native_path, reply_string};
 use super::{SysResult, arg, object};
 use crate::mm::PAGE_SIZE;
 use crate::mm::uaccess::{self, read, write};
 use crate::ntstatus::*;
 use crate::proc::handle::Object;
 use crate::proc::params::{MAX_PARAMS, Params};
-use crate::proc::{self, Process};
+use crate::proc::{self, Family, Inherited, Process};
 use crate::sched::class;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use opos_winabi::params as off;
-use opos_winabi::sys::{CREATE_CLASS_SHIFT, CREATE_CONSOLE_ID, CREATE_COPY_STD_HANDLES, CREATE_DEFAULT_ERROR_MODE, CREATE_INHERIT_HANDLES, CREATE_NEW_CONSOLE, CREATE_NEW_GROUP, CREATE_NO_CONSOLE, CREATE_SUSPENDED};
+use opos_winabi::sys::{CREATE_BREAKAWAY, CREATE_CLASS_SHIFT, CREATE_CONSOLE_ID, CREATE_COPY_STD_HANDLES, CREATE_DEFAULT_ERROR_MODE, CREATE_FAMILY, CREATE_INHERIT_HANDLES, CREATE_NEW_CONSOLE, CREATE_NEW_GROUP, CREATE_NO_CONSOLE, CREATE_SUSPENDED, PROCESS_CYCLES};
 
 /// STARTUPINFO's STARTF_USESTDHANDLES, as carried in WindowFlags.
 const STARTF_USESTDHANDLES: u32 = 0x100;
 
 /// Copies `bytes` bytes of user memory (bounded by the parameter limit).
-fn user_bytes(ptr: u64, bytes: usize) -> Result<Vec<u8>, NtStatus> {
+pub(super) fn user_bytes(ptr: u64, bytes: usize) -> Result<Vec<u8>, NtStatus> {
     if bytes > MAX_PARAMS {
         return Err(INVALID_PARAMETER);
     }
@@ -45,12 +47,14 @@ fn get32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
 
-fn get64(b: &[u8], at: usize) -> u64 {
+pub(super) fn get64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
-/// A UNICODE_STRING field of a parameter block at `base` (`block` is its
-/// fixed part): absolute pointers when normalized, else offsets.
+/// The bytes of a UNICODE_STRING field of a parameter block at `base`
+/// (`block` is its fixed part): absolute pointers when normalized, else
+/// offsets. All of them: the runtime data is no text, and its length may be
+/// odd (the C runtimes' has 9 bytes for each file).
 fn param_string(block: &[u8], base: u64, field: usize) -> Result<Vec<u8>, NtStatus> {
     let len = usize::from(get16(block, field));
     let ptr = get64(block, field + 8);
@@ -59,7 +63,7 @@ fn param_string(block: &[u8], base: u64, field: usize) -> Result<Vec<u8>, NtStat
     }
     let normalized = get32(block, off::FLAGS) & off::FLAG_NORMALIZED != 0;
     let addr = if normalized { ptr } else { base.checked_add(ptr).ok_or(ACCESS_VIOLATION)? };
-    user_bytes(addr, len & !1)
+    user_bytes(addr, len)
 }
 
 /// The environment block at `ptr`: `size` bytes if given, else up to and
@@ -104,7 +108,7 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
     let (out_process, out_thread, image, params_ptr, flags, client_id) = (arg(f, 0)?, arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)? as u32, arg(f, 5)?);
     write::<u64>(out_process, 0)?;
     write::<u64>(out_thread, 0)?;
-    let known = CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES | CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE | CREATE_NEW_GROUP | CREATE_CONSOLE_ID | CREATE_DEFAULT_ERROR_MODE | 7 << CREATE_CLASS_SHIFT;
+    let known = CREATE_SUSPENDED | CREATE_INHERIT_HANDLES | CREATE_COPY_STD_HANDLES | CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE | CREATE_NEW_GROUP | CREATE_CONSOLE_ID | CREATE_DEFAULT_ERROR_MODE | CREATE_FAMILY | CREATE_BREAKAWAY | 7 << CREATE_CLASS_SHIFT;
     let class = match (flags >> CREATE_CLASS_SHIFT & 7) as u8 {
         class::REALTIME => class::HIGH,
         c => c,
@@ -112,6 +116,7 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
     if flags & !known != 0 || class > class::ABOVE_NORMAL || flags & (CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE) == CREATE_NEW_CONSOLE | CREATE_NO_CONSOLE {
         return Err(INVALID_PARAMETER);
     }
+    let wishes = if flags & CREATE_FAMILY != 0 { Wishes::read(p, arg(f, 6)?, flags)? } else { Wishes::none(p) };
     // The program: `\??\C:\dir\app.exe` (or a plain DOS path).
     let nt_path = super::file::read_unicode(image)?;
     let dos: String = nt_path.strip_prefix("\\??\\").unwrap_or(&nt_path).into();
@@ -162,8 +167,17 @@ pub fn create_user_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<Process
     } else {
         proc::ConsoleChoice::Parent
     };
-    let (child, thread, made) =
-        proc::spawn_child(p, &dos, params, flags & CREATE_INHERIT_HANDLES != 0, copy_std.then_some(given), suspended, console, flags & CREATE_NEW_GROUP != 0)?;
+    let family = Family {
+        parent: &wishes.parent,
+        handles: match &wishes.handles {
+            Some(list) => Inherited::Only(list),
+            None if flags & CREATE_INHERIT_HANDLES != 0 => Inherited::All,
+            None => Inherited::None,
+        },
+        breakaway: flags & CREATE_BREAKAWAY != 0,
+        jobs: &wishes.jobs,
+    };
+    let (child, thread, made) = proc::spawn_child(&family, &dos, params, copy_std.then_some((p, given)), suspended, console, flags & CREATE_NEW_GROUP != 0)?;
     // Hand out the handles; if that fails the child must not run on.
     let fail = |e: NtStatus, handles: &[u64]| {
         for &h in handles {
@@ -242,6 +256,24 @@ fn to_set_priority(p: &Arc<Process>, h: u64) -> Result<Arc<Process>, NtStatus> {
     const PROCESS_SET_INFORMATION: u32 = 0x200;
     let q = super::process_with(p, h, PROCESS_SET_INFORMATION)?;
     if !Arc::ptr_eq(&q, p) && crate::audio::is_mixer(&q) {
+        return Err(ACCESS_DENIED);
+    }
+    Ok(q)
+}
+
+/// Whether the kernel lets `q` do what it lets no other program do: the mixer
+/// (its thread's priority) and the owner of the display. Nobody else may
+/// reach into their memory or their threads, as nobody may into Windows's
+/// protected processes.
+pub(super) fn is_trusted(q: &Process) -> bool {
+    crate::audio::is_mixer(q) || crate::gui::display::owner() == Some(q.pid)
+}
+
+/// The process handle `h` names, if it grants `right` and the process is
+/// open to `p`: its own always is; one of the kernel's helpers is not.
+pub(super) fn reachable(p: &Arc<Process>, h: u64, right: u32) -> Result<Arc<Process>, NtStatus> {
+    let q = super::process_with(p, h, right)?;
+    if !Arc::ptr_eq(&q, p) && is_trusted(&q) {
         return Err(ACCESS_DENIED);
     }
     Ok(q)
@@ -354,6 +386,7 @@ fn tls_information(p: &Arc<Process>, buf: u64, len: u32) -> SysResult {
 
 const PROCESS_VM_COUNTERS: u32 = 3;
 const PROCESS_TIMES: u32 = 4;
+const PROCESS_HANDLE_COUNT: u32 = 20;
 const PROCESS_IMAGE_FILE_NAME: u32 = 27;
 const PROCESS_IMAGE_INFORMATION: u32 = 37;
 const PROCESS_IMAGE_FILE_NAME_WIN32: u32 = 43;
@@ -372,41 +405,6 @@ fn reply(buf: u64, len: u32, out_len: u64, data: &[u8]) -> SysResult {
         write::<u32>(out_len, (len as usize).min(data.len()) as u32)?;
     }
     Ok(SUCCESS)
-}
-
-/// A UNICODE_STRING followed by its text and a NUL, its buffer pointing
-/// after it (ProcessImageFileName*'s layout); needs 16 + 2 (n + 1) bytes,
-/// else STATUS_INFO_LENGTH_MISMATCH with the length needed.
-fn reply_string(buf: u64, len: u32, out_len: u64, text: &str) -> SysResult {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let need = 16 + 2 * (units.len() + 1);
-    if (len as usize) < need {
-        if out_len != 0 {
-            write::<u32>(out_len, need as u32)?;
-        }
-        return Err(INFO_LENGTH_MISMATCH);
-    }
-    let mut b = alloc::vec![0u8; need];
-    let n = (units.len() * 2) as u16;
-    b[0..2].copy_from_slice(&n.to_le_bytes());
-    b[2..4].copy_from_slice(&(n + 2).to_le_bytes());
-    b[8..16].copy_from_slice(&(buf + 16).to_le_bytes());
-    for (i, u) in units.iter().enumerate() {
-        b[16 + 2 * i..18 + 2 * i].copy_from_slice(&u.to_le_bytes());
-    }
-    reply(buf, len, out_len, &b)
-}
-
-/// A Win32 path `X:\rest` as the kernel's device path
-/// (`\Device\HarddiskVolumeN\rest`, N counting drives from A).
-pub fn native_path(win32: &str) -> String {
-    let b = win32.as_bytes();
-    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
-        let n = b[0].to_ascii_uppercase() - b'A' + 1;
-        alloc::format!("\\Device\\HarddiskVolume{n}{}", &win32[2..])
-    } else {
-        String::from(win32)
-    }
 }
 
 /// The rights a process handle asked for `access` grants: the generic
@@ -487,6 +485,13 @@ pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<P
             b[24..32].copy_from_slice(&ticks_100ns(t.user).to_le_bytes());
             return reply(buf, len, out_len, &b);
         }
+        PROCESS_CYCLES => {
+            if len != 8 {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let t = q.times();
+            return reply(buf, len, out_len, &(t.kernel + t.user).to_le_bytes());
+        }
         PROCESS_VM_COUNTERS => {
             // VM_COUNTERS, VM_COUNTERS_EX (PrivateUsage) and _EX2
             // (PrivateWorkingSetSize, SharedCommitUsage), by exact size.
@@ -506,6 +511,19 @@ pub fn query_information_process(f: &crate::arch::idt::InterruptFrame, p: &Arc<P
             put(88, c.commit);
             put(96, c.private_working_set);
             return reply(buf, len, out_len, &b);
+        }
+        // PROCESS_HANDLE_INFORMATION: the count, or with it the highest there
+        // was, which is not kept (the count again).
+        PROCESS_HANDLE_COUNT => {
+            if !matches!(len, 4 | 8) {
+                return Err(INFO_LENGTH_MISMATCH);
+            }
+            let n = (q.handles.lock().len() as u32).to_le_bytes();
+            uaccess::copy_to_user(buf, &[n, n].as_flattened()[..len as usize])?;
+            if out_len != 0 {
+                write::<u32>(out_len, 4)?;
+            }
+            return Ok(SUCCESS);
         }
         PROCESS_PRIORITY_CLASS => {
             if len != 2 {

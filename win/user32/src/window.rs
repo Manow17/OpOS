@@ -61,6 +61,7 @@ pub const WM_PARENTNOTIFY: u32 = 0x0210;
 
 pub const SWP_NOSIZE: u32 = 0x1;
 pub const SWP_NOMOVE: u32 = 0x2;
+pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const SWP_NOZORDER: u32 = 0x4;
 pub const SWP_NOREDRAW: u32 = 0x8;
 pub const SWP_NOACTIVATE: u32 = 0x10;
@@ -75,7 +76,7 @@ const GWL_STYLE: i32 = -16;
 const GWL_EXSTYLE: i32 = -20;
 
 pub const HWND_MESSAGE: usize = (-3isize) as usize;
-const DESKTOP: usize = 0x0001_0001;
+pub const DESKTOP: usize = 0x0001_0001;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_CONTROL_ID_NOT_FOUND: u32 = 1421;
@@ -235,6 +236,10 @@ pub extern "system" fn GetSystemMetrics(index: i32) -> i32 {
             let w = crate::shell::work_area();
             w[3] - w[1] + 2 * (CX_SIZEFRAME + CX_PADDEDBORDER)
         }
+        38 | 39 => 75, // SM_CXICONSPACING, SM_CYICONSPACING
+        63 => 3,      // SM_NETWORK
+        68 | 69 => 4, // SM_CXDRAG, SM_CYDRAG
+        75 => 1,      // SM_MOUSEWHEELPRESENT
         80 | 81 => 1, // SM_CMONITORS, SM_SAMEDISPLAYFORMAT
         92 => {
             if legacy() {
@@ -270,12 +275,6 @@ pub unsafe extern "system" fn AdjustWindowRectEx(r: *mut [i32; 4], style: u32, m
 pub unsafe extern "system" fn AdjustWindowRect(r: *mut [i32; 4], style: u32, menu: i32) -> i32 {
     // SAFETY: forwarded.
     unsafe { AdjustWindowRectEx(r, style, menu, 0) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn AdjustWindowRectExForDpi(r: *mut [i32; 4], style: u32, menu: i32, ex: u32, _dpi: u32) -> i32 {
-    // SAFETY: forwarded.
-    unsafe { AdjustWindowRectEx(r, style, menu, ex) }
 }
 
 /// MINMAXINFO.
@@ -426,6 +425,7 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
     let hwnd = p.hwnd as usize;
     if style & WS_CHILD == 0 {
         crate::display::window_made();
+        crate::dpi::window_made(hwnd);
     }
     // A top-level window without a menu gets its class's.
     let menu = if menu == 0 && style & WS_CHILD == 0 { crate::menu::bar::class_menu(hwnd) } else { menu };
@@ -443,6 +443,16 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         class,
         ex_style: p.cs_ex_style,
     };
+    if crate::hooks::creates(hwnd, &cs, ansi) {
+        // SAFETY: plain values: the window goes before it heard of itself.
+        unsafe {
+            let e = GetLastError();
+            NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0);
+            SetLastError(e);
+        }
+        message::invalidate();
+        return 0;
+    }
     let csp = &mut cs as *mut CreateStruct as isize;
     if sizes_from_frame(style) {
         let (lo, hi) = min_max(hwnd, p.out_style, p.out_ex_style);
@@ -481,6 +491,10 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
     if i.flags & abi::NEED_SIZE == 0 {
         send_size_move(hwnd);
     }
+    // One made minimized or maximized becomes so now, still hidden.
+    if style & (crate::minmax::WS_MINIMIZE | crate::minmax::WS_MAXIMIZE) != 0 {
+        crate::minmax::made(hwnd, style);
+    }
     if style & (WS_CHILD | WS_POPUP) == WS_CHILD && ex & WS_EX_NOPARENTNOTIFY == 0 && i.parent != 0 {
         send(i.parent as usize, WM_PARENTNOTIFY, makewparam(WM_CREATE, i.id as u32), hwnd as isize, false);
     }
@@ -488,7 +502,9 @@ unsafe fn create(ex: u32, class: usize, name: usize, style: u32, x: i32, y: i32,
         return 0;
     }
     if style & WS_VISIBLE != 0 {
-        show(hwnd, SW_SHOWNORMAL);
+        // (SW_SHOW for one made minimized or maximized: it stays so.)
+        let made = style & (crate::minmax::WS_MINIMIZE | crate::minmax::WS_MAXIMIZE) != 0;
+        show(hwnd, if made { SW_SHOW } else { SW_SHOWNORMAL });
     }
     if exists(hwnd) { hwnd } else { 0 }
 }
@@ -531,13 +547,20 @@ fn destroy_list(hwnd: usize, stage: u32) -> Vec<usize> {
     fetch(|b, c, o| unsafe { NtUserDestroyWindow(hwnd, stage as usize, b, c, o) }).unwrap_or_default()
 }
 
+/// Marks a window as being destroyed and lists the windows it owns, as many
+/// as fit: the status (1 if it was marked before), and how many there are.
+fn begin_destroy(hwnd: usize, owned: &mut [u64]) -> (i32, u64) {
+    let mut n = 0u64;
+    // SAFETY: a valid buffer.
+    let s = unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_BEGIN as usize, owned.as_mut_ptr() as usize, owned.len(), &mut n as *mut u64 as usize) };
+    (s, n)
+}
+
 /// DestroyWindow.
 pub fn destroy(hwnd: usize) -> i32 {
     let Some(i) = query(hwnd) else { return 0 };
     let mut owned_buf = vec![0u64; 64];
-    let mut n = 0u64;
-    // SAFETY: a valid buffer.
-    let s = unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_BEGIN as usize, owned_buf.as_mut_ptr() as usize, owned_buf.len(), &mut n as *mut u64 as usize) };
+    let (s, n) = begin_destroy(hwnd, &mut owned_buf);
     if check(s).is_err() {
         return 0;
     }
@@ -588,29 +611,36 @@ pub fn destroy(hwnd: usize) -> i32 {
             send(h, WM_DESTROY, 0, 0, false);
         }
     }
-    let post = destroy_list(hwnd, abi::DESTROY_TREE_POST);
-    for &h in &post {
+    // A child is gone when its parent gets WM_NCDESTROY (measured).
+    for h in destroy_list(hwnd, abi::DESTROY_TREE_POST) {
         if exists(h) {
+            begin_destroy(h, &mut []);
             send(h, WM_NCDESTROY, 0, 0, false);
         }
-    }
-    for h in post {
         crate::menu::bar::window_destroyed(h);
         crate::caret::window_destroyed(h);
         crate::controls::scrollbar::window_destroyed(h);
         crate::paint::forget_window(h);
         crate::minmax::forget(h);
+        crate::attributes::forget(h);
+        crate::pointer::forget(h);
         crate::dialog::forget(h);
+        crate::dpi::forget(h);
         message::forget_timers(h);
+        // SAFETY: plain values. (A child of another thread's is refused, and
+        // goes with this thread's window.)
+        unsafe { NtUserDestroyWindow(h, abi::DESTROY_FREE as usize, 0, 0, 0) };
+        message::invalidate();
     }
-    // SAFETY: plain values.
-    unsafe { NtUserDestroyWindow(hwnd, abi::DESTROY_FREE as usize, 0, 0, 0) };
-    message::invalidate();
     1
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DestroyWindow(hwnd: usize) -> i32 {
+    if crate::hooks::any() && query(hwnd).is_some_and(|i| i.thread == current_tid()) && crate::hooks::cbt(crate::hooks::HCBT_DESTROYWND, hwnd, 0) {
+        set_error(0);
+        return 0;
+    }
     destroy(hwnd)
 }
 
@@ -656,6 +686,14 @@ pub extern "system" fn IsWindowVisible(hwnd: usize) -> i32 {
     i32::from(visible(hwnd))
 }
 
+/// IsWindowInDestroy: whether DestroyWindow has begun on the window. A child
+/// that goes with its parent is only being destroyed from WM_NCDESTROY on.
+/// (Measured: 0x80 for yes.)
+#[unsafe(no_mangle)]
+pub extern "system" fn IsWindowInDestroy(hwnd: usize) -> i32 {
+    query(hwnd).map_or(0, |i| if i.flags & abi::DESTROYING != 0 { 0x80 } else { 0 })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn IsWindowEnabled(hwnd: usize) -> i32 {
     query(hwnd).map_or(0, |i| i32::from(i.style & WS_DISABLED == 0))
@@ -698,6 +736,7 @@ const SW_HIDE: i32 = 0;
 const SW_SHOWNORMAL: i32 = 1;
 const SW_SHOWMINNOACTIVE: i32 = 7;
 const SW_SHOWNOACTIVATE: i32 = 4;
+const SW_SHOW: i32 = 5;
 const SW_SHOWNA: i32 = 8;
 
 /// ShowWindow (measured on Windows 11, win/tests/c/wndshow.c): nothing if
@@ -1021,6 +1060,11 @@ fn set_long(hwnd: usize, index: i32, value: usize, size: u32, ansi: bool) -> usi
         // WS_CLIPSIBLINGS), the extended style as asked for (without the
         // WS_EX_WINDOWEDGE that comes with the frame).
         let stored = if index == GWL_STYLE { long(hwnd, index, 0, false, 8, ansi).unwrap_or(0) as u32 } else { ss.new };
+        if index == GWL_STYLE {
+            crate::minmax::styled(hwnd, old as u32, stored);
+        } else {
+            crate::attributes::styled(hwnd, stored);
+        }
         let mut ss2 = StyleStruct { old: old as u32, new: stored };
         send(hwnd, WM_STYLECHANGED, index as isize as usize, &mut ss2 as *mut _ as isize, false);
         return old;
@@ -1566,7 +1610,11 @@ pub fn set_pos_state(hwnd: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32
     let iconic = i.style & crate::minmax::WS_MINIMIZE != 0;
     let iconic_before = was_iconic.unwrap_or(iconic);
     let (cw, _, _) = rel_rects(&i);
-    let mut wp = WindowPos { hwnd, after, x, y, cx: cx.max(0), cy: cy.max(0), flags };
+    // Measured (wndextreme.c): a place has 16 bits, a size too; only what the
+    // window itself asks for may be more.
+    let place = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    let size = |v: i32| v.clamp(0, i32::from(u16::MAX));
+    let mut wp = WindowPos { hwnd, after, x: place(x), y: place(y), cx: size(cx), cy: size(cy), flags };
     send(hwnd, WM_WINDOWPOSCHANGING, 0, &mut wp as *mut _ as isize, false);
     let Some(i) = query(hwnd) else { return false };
     let f = wp.flags;
@@ -1933,13 +1981,15 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
                     if f & SWP_NOCLIENTMOVE == 0 {
                         send(hwnd, WM_MOVE, 0, makelong(c[0], c[1]), false);
                     }
-                    if f & SWP_NOCLIENTSIZE == 0 {
+                    let state = f & crate::minmax::SWP_STATECHANGED != 0;
+                    if f & SWP_NOCLIENTSIZE == 0 || state && kind == 1 {
                         send(hwnd, WM_SIZE, kind, makelong(c[2] - c[0], c[3] - c[1]), false);
                         // A window with a caption that is not on the
                         // screen has its frame worked out again after a
                         // new size (measured: one more WM_NCCALCSIZE, with
-                        // the rectangles unchanged; a visible one has not).
-                        if i.style & WS_CAPTION == WS_CAPTION && !visible(hwnd) {
+                        // the rectangles unchanged; a visible one has not,
+                        // nor one made maximized).
+                        if i.style & WS_CAPTION == WS_CAPTION && !visible(hwnd) && !state {
                             recalc_frame(hwnd);
                         }
                     }
@@ -1950,9 +2000,10 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
         crate::paint::WM_PAINT => crate::paint::def_paint(hwnd),
         crate::paint::WM_ERASEBKGND => crate::paint::def_erase(hwnd, wp),
         crate::paint::WM_NCPAINT => {
-            crate::paint::def_nc_paint(hwnd, wp);
+            crate::ncpaint::def_nc_paint(hwnd, wp);
             0
         }
+        crate::print::WM_PRINT => crate::print::def_print(hwnd, wp, lp as u32),
         crate::focus::WM_NCACTIVATE => {
             // The frame keeps the state wParam gives; the caption shows it
             // at once (no message is sent): the compositor draws a
@@ -1960,7 +2011,7 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             // (The high bits carry a minimized window's state.)
             crate::paint::set_frame_active(hwnd, wp & 0xFFFF != 0);
             if visible(hwnd) && query(hwnd).is_some_and(|i| i.style & WS_CAPTION == WS_CAPTION && i.style & WS_CHILD != 0) {
-                crate::paint::def_nc_paint(hwnd, 1);
+                crate::ncpaint::def_nc_paint(hwnd, 1);
             }
             1
         }
@@ -1971,7 +2022,12 @@ pub unsafe fn def_proc(hwnd: usize, msg: u32, wp: usize, lp: isize, ansi: bool) 
             }
             0
         }
-        0x0011 | 0x0013 => 1, // WM_QUERYENDSESSION, WM_QUERYOPEN
+        // (Measured, wnddefault.c.) WM_QUERYENDSESSION, WM_QUERYOPEN,
+        // WM_ICONERASEBKGND, WM_SETHOTKEY, WM_POWERBROADCAST and
+        // WM_DEVICECHANGE.
+        0x0011 | 0x0013 | 0x0027 | 0x0032 | 0x0218 | 0x0219 => 1,
+        // The list box does what it always does; WM_POINTERACTIVATE.
+        crate::controls::WM_VKEYTOITEM | crate::controls::WM_CHARTOITEM | 0x024B => -1,
         crate::controls::WM_SYSTIMER => {
             if wp == crate::caret::TIMER_ID {
                 crate::caret::blink(hwnd);

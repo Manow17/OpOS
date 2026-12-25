@@ -16,12 +16,18 @@
 //! * `registry.rs`: what the registry says about classes;
 //! * `propvariant.rs`: PropVariantClear, PropVariantCopy;
 //! * `stream.rs`: CreateStreamOnHGlobal;
+//! * `persist.rs`: objects that write themselves into a stream;
+//! * `dragdrop.rs`: RegisterDragDrop, ReleaseStgMedium;
+//! * `bindctx.rs`: CreateBindCtx;
+//! * `hstring.rs`, `winrt.rs`: the Windows Runtime's strings, start and
+//!   errors; it has no classes here;
 //! * `sys.rs`: imports, the lock, HRESULTs.
 //!
 //! **Left out** (ARCHITECTURE.md): proxies, so an interface goes to another
 //! apartment only if its object marshals itself (the free-threaded
 //! marshaler) or both are the same apartment; servers in other processes;
-//! structured storage; the OLE clipboard and drag and drop.
+//! structured storage; the running object table; the OLE clipboard and
+//! dragging itself.
 //!
 //! Errors and reference counts are Windows 11's, measured; the programs
 //! `win/tests/c/com*` compare them.
@@ -31,22 +37,29 @@
 extern crate alloc;
 
 mod apartment;
+mod bindctx;
 mod classes;
 mod context;
+mod dragdrop;
+mod hstring;
 mod marshal;
 mod memory;
 mod names;
+mod persist;
 mod propvariant;
 mod registry;
 mod stream;
 mod sys;
 mod table;
 mod wait;
+mod winrt;
 
 use opos_dllrt as _;
 
 #[global_allocator]
 static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
+
+opos_dllmem::no_unwinding!();
 
 const PROCESS_ATTACH: u32 = 1;
 const THREAD_DETACH: u32 = 3;
@@ -60,12 +73,4 @@ pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) ->
         _ => {}
     }
     1
-}
-
-/// The personality routine that the prebuilt `alloc` crate names in its
-/// unwind data (it was built for unwinding). ole32 is built with
-/// panic=abort, so nothing ever unwinds and this is never called.
-#[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3() -> i32 {
-    1 // ExceptionContinueSearch
 }

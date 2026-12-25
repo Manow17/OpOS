@@ -27,8 +27,17 @@ pub fn from_status(s: i32) -> u32 {
     opos_rtl::error::from_status(s)
 }
 
-/// Sets the last error from `s` and returns false (for BOOL functions).
+/// Sets the last status and error from `s` and returns false (for BOOL
+/// functions).
 pub fn fail(s: i32) -> i32 {
+    // SAFETY: a TEB field.
+    unsafe { (teb().add(T::LAST_STATUS_VALUE) as *mut i32).write(s) };
     SetLastError(from_status(s));
+    0
+}
+
+/// Sets the last error and returns false (for BOOL functions).
+pub fn refuse(error: u32) -> i32 {
+    SetLastError(error);
     0
 }

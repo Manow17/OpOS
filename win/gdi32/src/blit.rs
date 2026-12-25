@@ -16,7 +16,9 @@
 //!   pixels (column `floor((2i + 1) * sw / (2 * dw))`); shrinking in
 //!   BLACKONWHITE or WHITEONBLACK ANDs or ORs the source pixels dropped
 //!   before each kept one into it. A negative width or height mirrors and
-//!   covers `x + w + 1 ..= x` (StretchBlt), `x + w .. x` (PatBlt). The part
+//!   covers `x + w + 1 ..= x` (StretchBlt), `x + w .. x` (PatBlt, and a
+//!   source and destination of the same negative size). All this after both
+//!   rectangles went through their DC's transform, which can mirror too. The part
 //!   of a blit whose source lies outside the source bitmap is not drawn
 //!   (the source is clipped and the destination cut by as much, on the
 //!   same side even when mirrored).
@@ -27,9 +29,11 @@
 //!   no bits it describes the bitmap (32 bpp as BI_BITFIELDS).
 
 use crate::dc::touched;
-use crate::draw::{Ink, Target, brush_ink, target};
+use crate::paint::{Ink, Paint, Target, brush_ink, target};
+use crate::place::{Place, sample};
 use crate::state::*;
 use crate::sys::{self, ERROR_INVALID_PARAMETER};
+use crate::xform::Xform;
 use alloc::vec::Vec;
 use opos_gdi::pixel::{self, Bits, Kind};
 use opos_gdi::rop;
@@ -552,22 +556,33 @@ pub unsafe fn pattern_of_packed(dib: *const u8, usage: u32) -> Option<Pattern> {
 // ----------------------------------------------------------- blits ----
 
 /// What a blit reads from.
-struct Source<'a> {
-    bits: Bits,
-    pal: &'a [u32],
+pub struct Source<'a> {
+    pub bits: Bits,
+    pub pal: &'a [u32],
     /// Device (0, 0) of the source DC in `bits`.
-    ox: i32,
-    oy: i32,
+    pub ox: i32,
+    pub oy: i32,
     /// The source DC's background colour.
-    bk: u32,
+    pub bk: u32,
 }
 
-/// Maps destination index i (0..dn) to a source index (0..sn), at the
-/// centres of the destination pixels; mirrored if `flip`.
-#[inline]
-fn sample(i: i32, dn: i32, sn: i32, flip: bool) -> i32 {
-    let s = if dn == sn { i } else { ((2 * i64::from(i) + 1) * i64::from(sn) / (2 * i64::from(dn))) as i32 };
-    if flip { sn - 1 - s } else { s }
+impl<'a> Source<'a> {
+    /// What DC `dc` shows; None for the screen DC.
+    pub fn of(g: &'a Gdi, dc: &Dc) -> Option<Source<'a>> {
+        let t = target(g, dc)?;
+        Some(Source { bits: t.bits, pal: t.pal, ox: t.ox, oy: t.oy, bk: dc.a.bk })
+    }
+
+    /// The device rectangle there are pixels for.
+    pub fn room(&self) -> Rect {
+        Rect::new(-self.ox, -self.oy, self.bits.width - self.ox, self.bits.height - self.oy)
+    }
+
+    /// The pixel at device (x, y), if there is one.
+    pub fn pixel(&self, x: i32, y: i32) -> Option<u32> {
+        // SAFETY: inside the bitmap.
+        self.room().contains(x, y).then(|| unsafe { self.bits.get(x + self.ox, y + self.oy) })
+    }
 }
 
 /// The source indices folded into destination index i when shrinking
@@ -582,7 +597,7 @@ fn group(i: i32, dn: i32, sn: i32) -> (i32, i32) {
 /// normalised, `flip` per axis. Returns the destination bounds drawn.
 #[allow(clippy::too_many_arguments)]
 fn blit(
-    p: &mut crate::draw::Paint, dst_rect: Rect, src: Option<(&Source, Rect)>, flip: (bool, bool), rop3: u32, ink: &Ink, text: u32, bk: u32,
+    p: &mut Paint, dst_rect: Rect, src: Option<(&Source, Rect)>, flip: (bool, bool), rop3: u32, ink: &Ink, text: u32, bk: u32,
     stretch_mode: i32,
 ) {
     let t = &p.t;
@@ -679,6 +694,54 @@ fn blit(
     p.bounds = if p.bounds.is_empty() { b } else { p.bounds.union(&b) };
 }
 
+/// A blit whose destination the transform turns, or shears: each pixel in
+/// it shows the source pixel under its centre (whatever the stretch mode);
+/// nothing is drawn where the source has no pixels.
+fn blit_turned(p: &mut Paint, place: &Place, src: Option<(&Source, Rect, (bool, bool))>, rop3: u32, ink: &Ink, a: &Attrs) {
+    // A blit within one bitmap reads a copy of it.
+    let copy = src.filter(|(s, ..)| s.bits.base == p.t.bits.base).map(|(s, ..)| Copied::new(&s.bits));
+    let src = src.map(|(s, r, flip)| {
+        let bits = copy.as_ref().map_or(s.bits, |c| c.bits);
+        (Source { bits, ..*s }, r, flip)
+    });
+    let mut conv = src.as_ref().map(|(s, ..)| Conv::new(s.bits.kind, s.pal, p.t.bits.kind, p.t.pal, a.text, a.bk, s.bk));
+    let size = src.as_ref().map_or((1, 1), |(_, r, _)| (r.width(), r.height()));
+    let mask = p.t.bits.mask();
+    place.each(p, size, |t, (x, y), (sx, sy)| {
+        let s = match (&src, &mut conv) {
+            (Some((s, r, flip)), Some(conv)) => {
+                let sx = if flip.0 { size.0 - 1 - sx } else { sx };
+                let sy = if flip.1 { size.1 - 1 - sy } else { sy };
+                let Some(v) = s.pixel(r.left.saturating_add(sx), r.top.saturating_add(sy)) else { return };
+                conv.px(v)
+            }
+            _ => 0,
+        };
+        let pat = ink.at(x, y).unwrap_or(0);
+        let (x, y) = (x + t.ox, y + t.oy);
+        // SAFETY: inside the clip, so inside the target.
+        unsafe { t.bits.put(x, y, rop::rop3(rop3, pat, s, t.bits.get(x, y)) & mask) };
+    });
+}
+
+/// A copy of a bitmap's pixels.
+struct Copied {
+    bits: Bits,
+    _rows: Vec<u8>,
+}
+
+impl Copied {
+    fn new(of: &Bits) -> Copied {
+        let stride = Bits::row_bytes(of.width, of.bpp, 4);
+        let mut rows = alloc::vec![0u8; stride * of.height as usize];
+        for y in 0..of.height as usize {
+            // SAFETY: a row of the bitmap into its place in the copy.
+            unsafe { core::ptr::copy_nonoverlapping(of.base.offset(y as isize * of.stride), rows.as_mut_ptr().add(y * stride), stride) };
+        }
+        Copied { bits: Bits { base: rows.as_mut_ptr(), stride: stride as isize, ..*of }, _rows: rows }
+    }
+}
+
 /// The fast ways of [`blit`], which does a pixel at a time: a plain copy
 /// (SRCCOPY, no stretching, no conversion: `copy`) between bitmaps of one
 /// byte-sized format, a row at a time; and a solid fill (PATCOPY with a
@@ -749,6 +812,17 @@ fn extent(x: i32, w: i32, plus_one: bool) -> (i32, i32, bool) {
     }
 }
 
+/// The device pixel a logical rectangle starts at and its signed size in
+/// pixels, along x and along y (negative also where the transform mirrors).
+fn device_extent(map: &Xform, x: i32, y: i32, w: i32, h: i32) -> [(i32, i32); 2] {
+    let (x0, y0) = map.point((x, y));
+    if map.offset().is_some() {
+        return [(x0, w), (y0, h)];
+    }
+    let (x1, y1) = map.point((x.saturating_add(w), y.saturating_add(h)));
+    [(x0, x1.saturating_sub(x0)), (y0, y1.saturating_sub(y0))]
+}
+
 /// The rectangle at `x`, `y` of `w` x `h` (non-negative), its far edges
 /// held at the end of the 32-bit range.
 fn rect_at(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -781,9 +855,9 @@ fn cut_destination(d: Rect, s: Rect, c: Rect) -> Rect {
 }
 
 /// The blit machinery shared by BitBlt, StretchBlt and PatBlt (logical
-/// coordinates).
+/// coordinates). A source DC whose transform turns is refused.
 #[allow(clippy::too_many_arguments)]
-fn stretch(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: i32, sw: i32, sh: i32, rop3: u32, stretched: bool) -> i32 {
+fn stretch(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: i32, sw: i32, sh: i32, rop3: u32) -> i32 {
     let needs_src = rop::uses_source(rop3);
     with(|g| {
         let bounds = {
@@ -797,37 +871,50 @@ fn stretch(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: 
             } else {
                 None
             };
-            let Some(t) = target(gi, ddc) else { return 1 };
-            let (dx, dy) = ddc.offset();
-            let (x0, wn, fx) = extent(x.saturating_add(dx), w, stretched);
-            let (y0, hn, fy) = extent(y.saturating_add(dy), h, stretched);
-            let mut drect = rect_at(x0, y0, wn, hn);
-            let mut flip = (fx, fy);
-            let ink = brush_ink(gi, ddc, &t, ddc.brush, true);
-            let source;
-            let mut srect = Rect::default();
-            if let Some(sdc) = sdc {
-                let Some(st) = target(gi, sdc) else { return 0 };
-                let (ox, oy) = sdc.offset();
-                let (sx0, swn, sfx) = extent(sx.saturating_add(ox), if stretched { sw } else { w }, stretched);
-                let (sy0, shn, sfy) = extent(sy.saturating_add(oy), if stretched { sh } else { h }, stretched);
-                flip = (fx != sfx, fy != sfy);
-                srect = rect_at(sx0, sy0, swn, shn);
-                // The source as far as its bitmap goes; the destination is
-                // cut by the same amounts, on the same sides (measured).
-                let room = Rect::new(-st.ox, -st.oy, st.bits.width - st.ox, st.bits.height - st.oy);
-                let c = srect.intersect(&room);
-                if c.is_empty() {
-                    return 1;
+            let from = match sdc {
+                Some(sdc) => {
+                    let map = sdc.a.map();
+                    if !map.upright() {
+                        sys::set_error(ERROR_INVALID_PARAMETER);
+                        return 0;
+                    }
+                    let Some(s) = Source::of(gi, sdc) else { return 0 };
+                    Some((s, device_extent(&map, sx, sy, sw, sh)))
                 }
-                drect = cut_destination(drect, srect, c);
-                srect = c;
-                source = Some(Source { bits: st.bits, pal: st.pal, ox: st.ox, oy: st.oy, bk: sdc.a.bk });
+                None => None,
+            };
+            let Some(t) = target(gi, ddc) else { return 1 };
+            let ink = brush_ink(gi, ddc, &t, ddc.brush, true);
+            let mut p = Paint::new(t, &ddc.eff, ddc.a.rop2 as u32);
+            let map = ddc.a.map();
+            let to = device_extent(&map, x, y, w, h);
+            // One pixel off for mirrored sizes, but not in a plain copy.
+            let plus_one = from.as_ref().is_some_and(|(_, e)| !map.upright() || e.map(|e| e.1) != to.map(|e| e.1));
+            let from = from.map(|(s, e)| {
+                let ((sx, sw, fx), (sy, sh, fy)) = (extent(e[0].0, e[0].1, plus_one), extent(e[1].0, e[1].1, plus_one));
+                (s, rect_at(sx, sy, sw, sh), (fx, fy))
+            });
+            if !map.upright() {
+                blit_turned(&mut p, &Place::new(&map, x, y, w, h), from.as_ref().map(|(s, r, flip)| (s, *r, *flip)), rop3, &ink, &ddc.a);
             } else {
-                source = None;
+                let ((dx, dw, fx), (dy, dh, fy)) = (extent(to[0].0, to[0].1, plus_one), extent(to[1].0, to[1].1, plus_one));
+                let mut drect = rect_at(dx, dy, dw, dh);
+                let mut flip = (fx, fy);
+                let mut part = None;
+                if let Some((s, srect, sflip)) = &from {
+                    flip = (fx != sflip.0, fy != sflip.1);
+                    // The source as far as its bitmap goes; the destination
+                    // is cut by the same amounts, on the same sides
+                    // (measured).
+                    let c = srect.intersect(&s.room());
+                    if c.is_empty() {
+                        return 1;
+                    }
+                    drect = cut_destination(drect, *srect, c);
+                    part = Some((s, c));
+                }
+                blit(&mut p, drect, part, flip, rop3, &ink, ddc.a.text, ddc.a.bk, ddc.a.stretch);
             }
-            let mut p = crate::draw::Paint::new(t, &ddc.eff, ddc.a.rop2 as u32);
-            blit(&mut p, drect, source.as_ref().map(|s| (s, srect)), flip, rop3, &ink, ddc.a.text, ddc.a.bk, ddc.a.stretch);
             p.bounds
         };
         touched(g, dst, bounds);
@@ -837,18 +924,12 @@ fn stretch(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: 
 
 #[unsafe(no_mangle)]
 pub extern "system" fn BitBlt(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: i32, rop3: u32) -> i32 {
-    if w < 0 || h < 0 {
-        // Both rectangles move by the negative size (no mirroring).
-        let (x, sx, w) = if w < 0 { (x + w, sx + w, -w) } else { (x, sx, w) };
-        let (y, sy, h) = if h < 0 { (y + h, sy + h, -h) } else { (y, sy, h) };
-        return stretch(dst, x, y, w, h, src, sx, sy, w, h, rop3, false);
-    }
-    stretch(dst, x, y, w, h, src, sx, sy, w, h, rop3, false)
+    stretch(dst, x, y, w, h, src, sx, sy, w, h, rop3)
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn StretchBlt(dst: usize, x: i32, y: i32, w: i32, h: i32, src: usize, sx: i32, sy: i32, sw: i32, sh: i32, rop3: u32) -> i32 {
-    stretch(dst, x, y, w, h, src, sx, sy, sw, sh, rop3, true)
+    stretch(dst, x, y, w, h, src, sx, sy, sw, sh, rop3)
 }
 
 #[unsafe(no_mangle)]
@@ -856,7 +937,7 @@ pub extern "system" fn PatBlt(dst: usize, x: i32, y: i32, w: i32, h: i32, rop3: 
     if rop::uses_source(rop3) {
         return 0;
     }
-    stretch(dst, x, y, w, h, 0, 0, 0, 0, 0, rop3, false)
+    stretch(dst, x, y, w, h, 0, 0, 0, 0, 0, rop3)
 }
 
 /// OpOS's own, for user32's FillRect, FrameRect and InvertRect: a
@@ -880,10 +961,14 @@ pub unsafe extern "system" fn OpGdiFillRect(dst: usize, r: *const Rect, brush: u
                 return 0;
             }
             let Some(t) = target(gi, dc) else { return 1 };
-            let (dx, dy) = dc.offset();
+            let map = dc.a.map();
             let ink = if brush != 0 { brush_ink(gi, dc, &t, brush as u32, true) } else { Ink::None };
-            let mut p = crate::draw::Paint::new(t, &dc.eff, rop::R2_COPYPEN);
-            blit(&mut p, rc.offset(dx, dy), None, (false, false), rop3, &ink, dc.a.text, dc.a.bk, 3);
+            let mut p = Paint::new(t, &dc.eff, rop::R2_COPYPEN);
+            if map.upright() {
+                blit(&mut p, map.rect(&rc), None, (false, false), rop3, &ink, dc.a.text, dc.a.bk, 3);
+            } else {
+                blit_turned(&mut p, &Place::Turned { rect: rc, map }, None, rop3, &ink, &dc.a);
+            }
             p.bounds
         };
         touched(g, dst, bounds);
@@ -1134,28 +1219,37 @@ fn dib_blit(
             // Source rows from the top: a bottom-up DIB's y counts from its
             // bottom edge.
             let top = if d.height > 0 { d.rows().saturating_sub(sy).saturating_sub(sh.saturating_abs()) } else { sy };
-            let (dx, dy) = dc.offset();
-            let (x0, wn, fx) = extent(x.saturating_add(dx), w, true);
-            let (y0, hn, fy) = extent(y.saturating_add(dy), h, true);
+            let map = dc.a.map();
+            let to = if band.is_some() {
+                // SetDIBitsToDevice: only the place is logical.
+                let (x, y) = map.point((x, y));
+                [(x, w), (y, h)]
+            } else {
+                device_extent(&map, x, y, w, h)
+            };
+            let ((x0, wn, fx), (y0, hn, fy)) = (extent(to[0].0, to[0].1, true), extent(to[1].0, to[1].1, true));
             let mut drect = rect_at(x0, y0, wn, hn);
             let (sx0, swn, sfx) = extent(sx, sw, true);
             let shn = sh.saturating_abs();
             // In the buffer's rows.
-            let mut srect = rect_at(sx0, top.saturating_sub(skip), swn, shn);
+            let srect = rect_at(sx0, top.saturating_sub(skip), swn, shn);
             let c = srect.intersect(&Rect::new(0, 0, src_bits.width, src_bits.height));
             if c.is_empty() {
                 // Nothing of the source is in the DIB (or the band): Windows
                 // returns 0 from StretchDIBits (measured).
                 return if band.is_some() { d.rows() } else { 0 };
             }
-            // Stretched too: the destination is cut in proportion, so that
-            // nothing outside the DIB is read.
-            drect = cut_destination(drect, srect, c);
-            srect = c;
             let ink = brush_ink(gi, dc, &t, dc.brush, true);
             let s = Source { bits: src_bits, pal: &d.palette, ox: 0, oy: 0, bk: 0xFF_FFFF };
-            let mut p = crate::draw::Paint::new(t, &dc.eff, dc.a.rop2 as u32);
-            blit(&mut p, drect, Some((&s, srect)), (fx != sfx, fy != (sh < 0)), rop3, &ink, dc.a.text, dc.a.bk, dc.a.stretch);
+            let mut p = Paint::new(t, &dc.eff, dc.a.rop2 as u32);
+            if band.is_none() && !map.upright() {
+                blit_turned(&mut p, &Place::new(&map, x, y, w, h), Some((&s, srect, (sfx, sh < 0))), rop3, &ink, &dc.a);
+            } else {
+                // Stretched too: the destination is cut in proportion, so
+                // that nothing outside the DIB is read.
+                drect = cut_destination(drect, srect, c);
+                blit(&mut p, drect, Some((&s, c)), (fx != sfx, fy != (sh < 0)), rop3, &ink, dc.a.text, dc.a.bk, dc.a.stretch);
+            }
             p.bounds
         };
         touched(g, hdc, bounds);

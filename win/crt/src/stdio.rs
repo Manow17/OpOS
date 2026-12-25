@@ -14,6 +14,7 @@
 //! buffered (4 KiB) otherwise, as in both Microsoft runtimes.
 
 use crate::lowio;
+use crate::misc::invalid;
 use crate::state::{self, EBADF, EINVAL, set_errno};
 use crate::sys::{self, CriticalSection, Lock};
 
@@ -147,7 +148,7 @@ pub unsafe fn unlock(f: *mut File) {
 /// `f` is null or a stream of this runtime.
 pub unsafe fn with<R>(f: *mut File, fail: R, op: impl FnOnce(&mut File) -> R) -> R {
     if f.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return fail;
     }
     // SAFETY: the caller's contract.
@@ -269,35 +270,41 @@ pub fn read(f: &mut File, out: &mut [u8]) -> usize {
 }
 
 pub fn ungetc(c: i32, f: &mut File) -> i32 {
-    if c == EOF || !(f.flag & IOREAD != 0 || (f.flag & IORW != 0 && f.flag & IOWRT == 0)) {
-        return EOF;
+    if c != EOF && unget(&[c as u8], f) { c & 0xFF } else { EOF }
+}
+
+/// Puts bytes (at most two) back into a stream, all or none: a buffer read
+/// to its end always has room for them.
+pub fn unget(bytes: &[u8], f: &mut File) -> bool {
+    if !(f.flag & IOREAD != 0 || (f.flag & IORW != 0 && f.flag & IOWRT == 0)) {
+        return false;
     }
     if f.base.is_null() {
         get_buf(f, false);
     }
-    if f.ptr == f.base {
+    let n = bytes.len();
+    if (f.ptr as usize) < f.base as usize + n {
         if f.cnt != 0 {
-            return EOF;
+            return false;
         }
         // SAFETY: the buffer has at least two bytes.
-        f.ptr = unsafe { f.ptr.add(1) };
+        f.ptr = unsafe { f.base.add(n) };
     }
-    // SAFETY: ptr is above base.
+    // SAFETY: at least `n` bytes lie between the base and ptr.
     unsafe {
-        f.ptr = f.ptr.sub(1);
-        if f.flag & IOSTRG != 0 {
-            if *f.ptr != c as u8 {
-                f.ptr = f.ptr.add(1);
-                return EOF;
-            }
-        } else {
-            *f.ptr = c as u8;
+        let start = f.ptr.sub(n);
+        if f.flag & IOSTRG == 0 {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), start, n);
+        } else if core::slice::from_raw_parts(start, n) != bytes {
+            // A string is not written to.
+            return false;
         }
+        f.ptr = start;
     }
-    f.cnt += 1;
+    f.cnt += n as i32;
     f.flag &= !IOEOF;
     f.flag |= IOREAD;
-    c & 0xFF
+    true
 }
 
 // ------------------------------------------------------------ writing ----
@@ -499,7 +506,7 @@ pub fn tell(f: &mut File) -> i64 {
 /// `fseek`.
 pub fn seek(f: &mut File, offset: i64, origin: i32) -> i32 {
     if !in_use(f) || !(0..=2).contains(&origin) {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return -1;
     }
     let (mut offset, mut origin) = (offset, origin);
@@ -530,10 +537,10 @@ pub fn seek(f: &mut File, offset: i64, origin: i32) -> i32 {
     0
 }
 
-// ------------------------------------------------------- opening, closing ----
+// ---------------------------------------- closing (opening is in fopen.rs) ----
 
 /// A free stream (locked), or null with errno set.
-fn new_stream() -> *mut File {
+pub(crate) fn new_stream() -> *mut File {
     // msvcrt.dll looks from the first slot, so a closed stdin, stdout or
     // stderr is taken again (measured); the UCRT starts after them.
     let first = if state::ucrt() { 3 } else { 0 };
@@ -593,108 +600,9 @@ fn new_stream() -> *mut File {
     })
 }
 
-/// Parses an fopen mode: (_open flags, stream flags, commit).
-fn parse_mode(mode: &[u8]) -> Option<(i32, i32, bool)> {
-    let mut it = mode.iter().copied().skip_while(|&c| c == b' ');
-    let (mut oflag, mut sflag) = match it.next()? {
-        b'r' => (lowio::O_RDONLY, IOREAD),
-        b'w' => (lowio::O_WRONLY | lowio::O_CREAT | lowio::O_TRUNC, IOWRT),
-        b'a' => (lowio::O_WRONLY | lowio::O_CREAT | lowio::O_APPEND, IOWRT),
-        _ => return None,
-    };
-    let mut commit = false;
-    let (mut mode_set, mut plus) = (false, false);
-    for c in it {
-        match c {
-            b'+' if !plus => {
-                plus = true;
-                oflag = (oflag & !3) | lowio::O_RDWR;
-                sflag = IORW;
-            }
-            b'b' if !mode_set => {
-                mode_set = true;
-                oflag |= lowio::O_BINARY;
-            }
-            b't' if !mode_set => {
-                mode_set = true;
-                oflag |= lowio::O_TEXT;
-            }
-            b'c' => commit = true,
-            b'n' => commit = false,
-            b'S' => oflag |= lowio::O_SEQUENTIAL,
-            b'R' => oflag |= lowio::O_RANDOM,
-            b'T' => oflag |= lowio::O_SHORT_LIVED,
-            b'D' => oflag |= lowio::O_TEMPORARY,
-            b'N' => oflag |= lowio::O_NOINHERIT,
-            b'x' if state::ucrt() && oflag & lowio::O_TRUNC != 0 => oflag |= lowio::O_EXCL,
-            b' ' => {}
-            // ",ccs=..." encodings: treated as text.
-            b',' => break,
-            _ => return None,
-        }
-    }
-    Some((oflag, sflag, commit))
-}
-
-/// `fopen`/`_wfopen` with a UTF-16 name.
-pub fn open(name: &[u16], mode: &[u8]) -> *mut File {
-    let Some((oflag, sflag, commit)) = parse_mode(mode) else {
-        set_errno(EINVAL);
-        return core::ptr::null_mut();
-    };
-    if name.first().is_none_or(|&c| c == 0) {
-        set_errno(EINVAL);
-        return core::ptr::null_mut();
-    }
-    let f = new_stream();
-    if f.is_null() {
-        return f;
-    }
-    let r = match lowio::open(name, oflag, 0x180) {
-        Ok(fd) => {
-            // SAFETY: our locked, fresh stream.
-            unsafe {
-                (*f).file = fd;
-                (*f).flag = sflag | if commit { IOCOMMIT } else { 0 };
-            }
-            f
-        }
-        Err(e) => {
-            set_errno(e);
-            core::ptr::null_mut()
-        }
-    };
-    // SAFETY: locked by new_stream.
-    unsafe { unlock(f) };
-    r
-}
-
-/// A stream on an open descriptor (`_fdopen`).
-pub fn fdopen(fd: i32, mode: &[u8]) -> *mut File {
-    let Some((_, sflag, commit)) = parse_mode(mode) else {
-        set_errno(EINVAL);
-        return core::ptr::null_mut();
-    };
-    if lowio::handle(fd).is_err() {
-        set_errno(EBADF);
-        return core::ptr::null_mut();
-    }
-    let f = new_stream();
-    if !f.is_null() {
-        // SAFETY: our locked, fresh stream.
-        unsafe {
-            (*f).file = fd;
-            (*f).flag = sflag | if commit { IOCOMMIT } else { 0 };
-            unlock(f);
-        }
-    }
-    f
-}
-
 /// `fclose` of a locked stream.
 pub fn close(f: &mut File) -> i32 {
     if !in_use(f) || f.flag & IOSTRG != 0 {
-        set_errno(EINVAL);
         f.flag = 0;
         return EOF;
     }
@@ -714,9 +622,7 @@ pub fn close(f: &mut File) -> i32 {
             crate::heap::free(f.tmpfname);
         }
     }
-    let fd = f.file;
     *f = File::EMPTY;
-    let _ = fd;
     r
 }
 
@@ -792,7 +698,7 @@ pub fn flush_all() -> i32 {
 /// `setvbuf`.
 pub fn setvbuf(f: &mut File, buf: *mut u8, mode: i32, size: usize) -> i32 {
     if !(mode == IOFBF || mode == IOLBF || mode == IONBF) || (mode != IONBF && !(2..=i32::MAX as usize).contains(&size)) {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return -1;
     }
     flush(f);
@@ -836,48 +742,6 @@ pub extern "C" fn __iob_func() -> *mut File {
 #[unsafe(no_mangle)]
 pub extern "C" fn __acrt_iob_func(i: u32) -> *mut File {
     stream((i as usize).min(IOB_ENTRIES - 1))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fopen(name: *const c_char, mode: *const c_char) -> *mut File {
-    if name.is_null() || mode.is_null() {
-        set_errno(EINVAL);
-        return core::ptr::null_mut();
-    }
-    // SAFETY: the caller's strings.
-    unsafe { open(&sys::ansi_to_wide(name.cast()), sys::cstr(mode.cast())) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _wfopen(name: *const u16, mode: *const u16) -> *mut File {
-    if name.is_null() || mode.is_null() {
-        set_errno(EINVAL);
-        return core::ptr::null_mut();
-    }
-    let mut n = 0;
-    // SAFETY: the caller's strings.
-    while unsafe { *name.add(n) } != 0 {
-        n += 1;
-    }
-    let mut m = alloc::vec::Vec::new();
-    let mut i = 0;
-    // SAFETY: as above.
-    while unsafe { *mode.add(i) } != 0 {
-        m.push(unsafe { *mode.add(i) } as u8);
-        i += 1;
-    }
-    // SAFETY: as above.
-    open(unsafe { core::slice::from_raw_parts(name, n + 1) }, &m)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _fdopen(fd: i32, mode: *const c_char) -> *mut File {
-    if mode.is_null() {
-        set_errno(EINVAL);
-        return core::ptr::null_mut();
-    }
-    // SAFETY: the caller's string.
-    fdopen(fd, unsafe { sys::cstr(mode.cast()) })
 }
 
 #[unsafe(no_mangle)]
@@ -975,7 +839,7 @@ pub unsafe extern "C" fn _fputchar(c: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> i32 {
     if s.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return EOF;
     }
     // SAFETY: the caller's string and stream.
@@ -988,7 +852,7 @@ pub unsafe extern "C" fn fputs(s: *const c_char, f: *mut File) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn puts(s: *const c_char) -> i32 {
     if s.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return EOF;
     }
     // SAFETY: the caller's string; stdout.
@@ -1001,7 +865,7 @@ pub unsafe extern "C" fn puts(s: *const c_char) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fgets(s: *mut c_char, n: i32, f: *mut File) -> *mut c_char {
     if s.is_null() || n <= 0 {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return core::ptr::null_mut();
     }
     // SAFETY: the caller's buffer of n bytes and stream.
@@ -1031,14 +895,14 @@ pub unsafe extern "C" fn fgets(s: *mut c_char, n: i32, f: *mut File) -> *mut c_c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fread(buf: *mut core::ffi::c_void, size: usize, count: usize, f: *mut File) -> usize {
     let Some(total) = size.checked_mul(count) else {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return 0;
     };
     if total == 0 {
         return 0;
     }
     if buf.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return 0;
     }
     // SAFETY: the caller's buffer and stream.
@@ -1048,14 +912,14 @@ pub unsafe extern "C" fn fread(buf: *mut core::ffi::c_void, size: usize, count: 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fwrite(buf: *const core::ffi::c_void, size: usize, count: usize, f: *mut File) -> usize {
     let Some(total) = size.checked_mul(count) else {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return 0;
     };
     if total == 0 {
         return 0;
     }
     if buf.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return 0;
     }
     // SAFETY: the caller's buffer and stream.
@@ -1083,7 +947,7 @@ pub unsafe extern "C" fn clearerr(f: *mut File) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _fileno(f: *mut File) -> i32 {
     if f.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return -1;
     }
     // SAFETY: the caller's stream.
@@ -1107,7 +971,10 @@ pub unsafe extern "C" fn ftell(f: *mut File) -> i32 {
     // SAFETY: the caller's stream.
     let p = unsafe { with(f, -1, tell) };
     if p > i64::from(i32::MAX) {
-        set_errno(EINVAL);
+        // msvcrt.dll says nothing of the reason.
+        if state::ucrt() {
+            set_errno(EINVAL);
+        }
         return -1;
     }
     p as i32
@@ -1133,7 +1000,7 @@ pub unsafe extern "C" fn rewind(f: *mut File) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fgetpos(f: *mut File, pos: *mut i64) -> i32 {
     if pos.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return -1;
     }
     // SAFETY: the caller's stream and out pointer.
@@ -1150,7 +1017,7 @@ pub unsafe extern "C" fn fgetpos(f: *mut File, pos: *mut i64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fsetpos(f: *mut File, pos: *const i64) -> i32 {
     if pos.is_null() {
-        set_errno(EINVAL);
+        invalid(EINVAL);
         return -1;
     }
     // SAFETY: the caller's stream and position.
@@ -1212,43 +1079,4 @@ pub unsafe extern "C" fn _lock_file(f: *mut File) {
 pub unsafe extern "C" fn _unlock_file(f: *mut File) {
     // SAFETY: the caller's stream.
     unsafe { unlock(f) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn remove(name: *const c_char) -> i32 {
-    if name.is_null() {
-        set_errno(EINVAL);
-        return -1;
-    }
-    // SAFETY: the caller's string.
-    let w = unsafe { sys::ansi_to_wide(name.cast()) };
-    // SAFETY: a NUL-terminated name.
-    if unsafe { sys::DeleteFileW(w.as_ptr()) } == 0 {
-        state::set_last_error();
-        return -1;
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _unlink(name: *const c_char) -> i32 {
-    // SAFETY: forwarded.
-    unsafe { remove(name) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> i32 {
-    if from.is_null() || to.is_null() {
-        set_errno(EINVAL);
-        return -1;
-    }
-    // SAFETY: the caller's strings.
-    let (a, b) = unsafe { (sys::ansi_to_wide(from.cast()), sys::ansi_to_wide(to.cast())) };
-    // MOVEFILE_COPY_ALLOWED; an existing target is an error.
-    // SAFETY: NUL-terminated names.
-    if unsafe { sys::MoveFileExW(a.as_ptr(), b.as_ptr(), 2) } == 0 {
-        state::set_last_error();
-        return -1;
-    }
-    0
 }

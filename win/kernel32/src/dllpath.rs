@@ -94,14 +94,15 @@ fn dir_of(p: &[u16]) -> Vec<u16> {
     full[..end].to_vec()
 }
 
-fn program_dir() -> Vec<u16> {
+/// This program's folder.
+pub fn program_dir() -> Vec<u16> {
     let p = crate::process::module_path(0).unwrap_or(&[]);
     let end = p.iter().rposition(|&c| is_sep(c)).unwrap_or(0);
     p[..end].to_vec()
 }
 
 /// The directories on PATH (the last error is left as it was).
-fn path_dirs() -> Vec<Vec<u16>> {
+pub fn path_dirs() -> Vec<Vec<u16>> {
     let saved = crate::error::GetLastError();
     let dirs = read_path();
     SetLastError(saved);

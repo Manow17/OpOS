@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[dependencies]
+opos-winabi = { path = "../win/abi" }
+
 [lib]
 name = "opos_rt"
 path = "src/lib.rs"

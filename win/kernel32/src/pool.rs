@@ -31,6 +31,11 @@ unsafe extern "system" {
     fn TpSetWaitEx(wait: usize, handle: usize, timeout: *const i64, reserved: usize) -> i32;
     fn TpWaitForWait(wait: usize, cancel: u32);
     fn TpReleaseWait(wait: usize);
+    fn OpTpAllocIo(out: *mut usize, file: usize, callback: usize, context: usize, env: usize) -> i32;
+    fn OpTpStartIo(io: usize);
+    fn OpTpCancelIo(io: usize);
+    fn OpTpWaitForIo(io: usize, cancel: u32);
+    fn OpTpReleaseIo(io: usize);
     fn TpAllocCleanupGroup(out: *mut usize) -> i32;
     fn TpReleaseCleanupGroupMembers(group: usize, cancel: u32, context: usize);
     fn TpReleaseCleanupGroup(group: usize);
@@ -228,6 +233,38 @@ pub extern "system" fn WaitForThreadpoolWaitCallbacks(wait: usize, cancel: i32) 
 pub extern "system" fn CloseThreadpoolWait(wait: usize) {
     // SAFETY: the application's wait.
     unsafe { TpReleaseWait(wait) };
+}
+
+// -------------------------------------------------------------------- I/O ----
+
+#[unsafe(no_mangle)]
+pub extern "system" fn CreateThreadpoolIo(file: usize, callback: usize, context: usize, env: usize) -> usize {
+    // SAFETY: a valid out pointer and the caller's environment.
+    make(|out| unsafe { OpTpAllocIo(out, file, callback, context, env) })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn StartThreadpoolIo(io: usize) {
+    // SAFETY: the caller's object.
+    unsafe { OpTpStartIo(io) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn CancelThreadpoolIo(io: usize) {
+    // SAFETY: the caller's object.
+    unsafe { OpTpCancelIo(io) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn WaitForThreadpoolIoCallbacks(io: usize, cancel: i32) {
+    // SAFETY: the caller's object.
+    unsafe { OpTpWaitForIo(io, u32::from(cancel != 0)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn CloseThreadpoolIo(io: usize) {
+    // SAFETY: the caller's object.
+    unsafe { OpTpReleaseIo(io) }
 }
 
 // --------------------------------------------------------- cleanup groups ----

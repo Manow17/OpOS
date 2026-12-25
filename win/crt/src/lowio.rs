@@ -2,10 +2,12 @@
 //! Win32 handles, with a text mode that turns "\r\n" into "\n" on input and
 //! "\n" into "\r\n" on output.
 
-use crate::state::{self, EBADF, EINVAL, EMFILE, set_errno};
-use crate::sys::{self, Lock};
+use crate::fdtable::{get, reserve, set, update};
+use crate::misc::invalid;
+use crate::state::{self, EBADF, EINVAL, set_errno};
+use crate::sys;
 
-pub const MAX_FDS: usize = 2048;
+pub use crate::fdtable::MAX_FDS;
 
 // Per-descriptor flags (the Microsoft runtimes' values).
 pub const FOPEN: u8 = 0x01;
@@ -32,28 +34,16 @@ pub const O_EXCL: i32 = 0x0400;
 pub const O_SHORT_LIVED: i32 = 0x1000;
 pub const O_TEXT: i32 = 0x4000;
 pub const O_BINARY: i32 = 0x8000;
+
+// _sopen sharing.
+pub const SH_DENYRW: i32 = 0x10;
+pub const SH_DENYWR: i32 = 0x20;
+pub const SH_DENYRD: i32 = 0x30;
+pub const SH_DENYNO: i32 = 0x40;
+/// `_SH_SECURE`: others may read what is only read here.
+pub const SH_SECURE: i32 = 0x80;
+
 pub const S_IWRITE: i32 = 0x0080;
-
-#[derive(Clone, Copy)]
-struct Fd {
-    handle: usize,
-    flags: u8,
-    /// A byte read ahead after a CR from a pipe or device, which cannot
-    /// seek back (the runtimes' `_pipech`): the next read starts with it.
-    ahead: Option<u8>,
-}
-
-struct Table(core::cell::UnsafeCell<[Fd; MAX_FDS]>);
-// SAFETY: guarded by LOCK.
-unsafe impl Sync for Table {}
-
-static TABLE: Table = Table(core::cell::UnsafeCell::new([Fd { handle: 0, flags: 0, ahead: None }; MAX_FDS]));
-static LOCK: Lock = Lock::new();
-
-fn with<R>(f: impl FnOnce(&mut [Fd; MAX_FDS]) -> R) -> R {
-    // SAFETY: serialised by LOCK.
-    LOCK.with(|| f(unsafe { &mut *TABLE.0.get() }))
-}
 
 fn kind_flags(h: usize) -> u8 {
     // SAFETY: plain call.
@@ -64,22 +54,28 @@ fn kind_flags(h: usize) -> u8 {
     }
 }
 
-/// Descriptors 0-2 from the standard handles.
+/// The descriptors this process was started with; 0-2 are otherwise the
+/// standard handles.
 pub fn init() {
-    with(|t| {
-        for (fd, which) in [sys::STD_INPUT_HANDLE, sys::STD_OUTPUT_HANDLE, sys::STD_ERROR_HANDLE].into_iter().enumerate() {
-            // SAFETY: plain call.
-            let h = unsafe { sys::GetStdHandle(which) };
-            // A missing standard handle still occupies its descriptor.
-            let valid = h != 0 && h != sys::INVALID_HANDLE_VALUE;
-            t[fd] = Fd { handle: if valid { h } else { usize::MAX - 1 }, flags: FOPEN | FTEXT | if valid { kind_flags(h) } else { FDEV }, ahead: None };
+    for (fd, open) in (0..).zip(crate::inherit::received()) {
+        if let Some((flags, handle)) = open {
+            set(fd, handle, flags);
         }
-    });
-}
-
-fn get(fd: i32) -> Option<Fd> {
-    let i = usize::try_from(fd).ok().filter(|&i| i < MAX_FDS)?;
-    with(|t| Some(t[i]).filter(|f| f.flags & FOPEN != 0))
+    }
+    for (fd, which) in (0..).zip([sys::STD_INPUT_HANDLE, sys::STD_OUTPUT_HANDLE, sys::STD_ERROR_HANDLE]) {
+        if get(fd).is_some() {
+            update(fd, |e| e.flags |= FTEXT);
+            continue;
+        }
+        // SAFETY: plain call.
+        let h = unsafe { sys::GetStdHandle(which) };
+        // A missing standard handle still occupies its descriptor.
+        if h != 0 && h != sys::INVALID_HANDLE_VALUE {
+            set(fd, h, FTEXT | kind_flags(h));
+        } else {
+            set(fd, usize::MAX - 1, FTEXT | FDEV);
+        }
+    }
 }
 
 /// The handle of an open descriptor (EBADF otherwise).
@@ -95,30 +91,50 @@ pub fn is_text(fd: i32) -> bool {
     flags(fd) & FTEXT != 0
 }
 
-fn update(fd: i32, f: impl FnOnce(&mut Fd)) {
-    if let Ok(i) = usize::try_from(fd) {
-        if i < MAX_FDS {
-            with(|t| f(&mut t[i]));
-        }
+/// A new descriptor for `handle`: the first free one.
+pub fn insert(handle: usize, flags: u8) -> Result<i32, i32> {
+    let fd = reserve()?;
+    place(fd, handle, flags);
+    Ok(fd)
+}
+
+/// Puts a handle into descriptor `fd`. The standard descriptors of a
+/// console program are its standard handles too, so that the programs it
+/// starts write where `freopen` or `_dup2` sent the output (measured: in
+/// msvcrt.dll of every program).
+pub fn place(fd: i32, handle: usize, flags: u8) {
+    set(fd, handle, flags);
+    announce(fd, handle);
+}
+
+fn announce(fd: i32, handle: usize) {
+    /// `_crt_console_app`
+    const CONSOLE: i32 = 1;
+    let which = match fd {
+        0 => sys::STD_INPUT_HANDLE,
+        1 => sys::STD_OUTPUT_HANDLE,
+        2 => sys::STD_ERROR_HANDLE,
+        _ => return,
+    };
+    if !state::ucrt() || crate::startup::_query_app_type() == CONSOLE {
+        // SAFETY: plain call.
+        unsafe { sys::SetStdHandle(which, handle) };
     }
 }
 
-/// A new descriptor for `handle`.
-pub fn insert(handle: usize, flags: u8) -> Result<i32, i32> {
-    with(|t| {
-        let i = t.iter().position(|f| f.flags & FOPEN == 0).ok_or(EMFILE)?;
-        t[i] = Fd { handle, flags: flags | FOPEN, ahead: None };
-        Ok(i as i32)
-    })
-}
-
+/// A bad descriptor or argument is an invalid parameter.
 fn fail(e: i32) -> i32 {
-    set_errno(e);
+    invalid(e);
     -1
 }
 
 /// `_open` with a UTF-16 name.
 pub fn open(name: &[u16], oflag: i32, pmode: i32) -> Result<i32, i32> {
+    sopen(name, oflag, SH_DENYNO, pmode)
+}
+
+/// `_sopen` with a UTF-16 name.
+pub fn sopen(name: &[u16], oflag: i32, sharing: i32, pmode: i32) -> Result<i32, i32> {
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const DELETE: u32 = 0x0001_0000;
@@ -126,7 +142,16 @@ pub fn open(name: &[u16], oflag: i32, pmode: i32) -> Result<i32, i32> {
         O_RDONLY => GENERIC_READ,
         O_WRONLY => GENERIC_WRITE,
         O_RDWR => GENERIC_READ | GENERIC_WRITE,
-        _ => return Err(EINVAL),
+        _ => return Err(invalid(EINVAL)),
+    };
+    // FILE_SHARE_READ, FILE_SHARE_WRITE
+    let mut share = match sharing {
+        SH_DENYRW => 0,
+        SH_DENYWR => 1,
+        SH_DENYRD => 2,
+        SH_DENYNO => 3,
+        SH_SECURE => u32::from(access == GENERIC_READ),
+        _ => return Err(invalid(EINVAL)),
     };
     let disposition = match oflag & (O_CREAT | O_EXCL | O_TRUNC) {
         0 | O_EXCL => 3,                         // OPEN_EXISTING
@@ -134,12 +159,14 @@ pub fn open(name: &[u16], oflag: i32, pmode: i32) -> Result<i32, i32> {
         x if x == O_CREAT | O_EXCL || x == O_CREAT | O_EXCL | O_TRUNC => 1, // CREATE_NEW
         x if x == O_CREAT | O_TRUNC => 2,       // CREATE_ALWAYS
         x if x == O_TRUNC || x == O_TRUNC | O_EXCL => 5, // TRUNCATE_EXISTING
-        _ => return Err(EINVAL),
+        _ => return Err(invalid(EINVAL)),
     };
+    let pmode = pmode & !crate::fdops::umask();
     let mut attributes = if oflag & O_CREAT != 0 && pmode & S_IWRITE == 0 { 0x1 } else { 0x80 };
     if oflag & O_TEMPORARY != 0 {
         attributes |= 0x0400_0000; // FILE_FLAG_DELETE_ON_CLOSE
         access |= DELETE;
+        share |= 4; // FILE_SHARE_DELETE
     }
     if oflag & O_SHORT_LIVED != 0 {
         attributes |= 0x100; // FILE_ATTRIBUTE_TEMPORARY
@@ -153,10 +180,9 @@ pub fn open(name: &[u16], oflag: i32, pmode: i32) -> Result<i32, i32> {
     if z.last() != Some(&0) {
         z.push(0);
     }
-    // FILE_SHARE_READ | FILE_SHARE_WRITE (| DELETE for temporary files).
-    let share = if oflag & O_TEMPORARY != 0 { 7 } else { 3 };
-    // SAFETY: a NUL-terminated name.
-    let h = unsafe { sys::CreateFileW(z.as_ptr(), access, share, 0, disposition, attributes, 0) };
+    let sa = sys::SecurityAttributes::new(oflag & O_NOINHERIT == 0);
+    // SAFETY: a NUL-terminated name and our structure.
+    let h = unsafe { sys::CreateFileW(z.as_ptr(), access, share, &sa, disposition, attributes, 0) };
     if h == sys::INVALID_HANDLE_VALUE {
         state::set_last_error();
         return Err(state::thread().errno);
@@ -184,6 +210,7 @@ pub fn open(name: &[u16], oflag: i32, pmode: i32) -> Result<i32, i32> {
 /// A disk file opened for reading and writing in text mode loses a final
 /// Ctrl+Z (so that what is appended is not hidden behind it), as both
 /// Microsoft runtimes do when they open it. The position ends at the start.
+/// An empty file leaves EINVAL in errno, as there is no last byte to go to.
 fn strip_ctrl_z(h: usize) {
     let mut last = 0i64;
     // SAFETY: plain calls on our own handle and buffers.
@@ -194,6 +221,8 @@ fn strip_ctrl_z(h: usize) {
                 sys::SetFilePointerEx(h, last, core::ptr::null_mut(), 0);
                 sys::SetEndOfFile(h);
             }
+        } else {
+            state::set_last_error();
         }
         sys::SetFilePointerEx(h, 0, core::ptr::null_mut(), 0);
     }
@@ -201,7 +230,11 @@ fn strip_ctrl_z(h: usize) {
 
 pub fn close(fd: i32) -> i32 {
     let Some(f) = get(fd) else { return fail(EBADF) };
-    update(fd, |e| e.flags = 0);
+    update(fd, |e| {
+        e.flags = 0;
+        e.handle = sys::INVALID_HANDLE_VALUE;
+    });
+    announce(fd, 0);
     // SAFETY: the descriptor's handle.
     if f.handle < usize::MAX - 1 && unsafe { sys::CloseHandle(f.handle) } == 0 {
         state::set_last_error();
@@ -222,10 +255,7 @@ pub fn read_raw(fd: i32, buf: &mut [u8]) -> i32 {
     if let Some(b) = f.ahead {
         buf[0] = b;
         have = 1;
-        update(fd, |e| e.ahead = None);
-        if buf.len() == 1 {
-            return 1;
-        }
+        update(fd, |e| e.keep_ahead(None));
     }
     let mut got = 0u32;
     let n = (buf.len() - have).min(i32::MAX as usize - 1) as u32;
@@ -233,9 +263,10 @@ pub fn read_raw(fd: i32, buf: &mut [u8]) -> i32 {
     if unsafe { sys::ReadFile(f.handle, buf[have..].as_mut_ptr(), n, &mut got, 0) } == 0 {
         // SAFETY: plain call.
         let e = unsafe { sys::GetLastError() };
-        // A closed pipe is the end of the data.
+        // A closed pipe is the end of the data, and of the byte read ahead
+        // (measured: both runtimes give 0 and that byte is lost).
         if e == 109 {
-            return have as i32;
+            return 0;
         }
         access_error(e);
         return -1;
@@ -339,7 +370,7 @@ pub fn read_counted(fd: i32, buf: &mut [u8], raw: &mut i32) -> i32 {
                             let _ = lseek(fd, -1, 1);
                         } else {
                             // No seeking back: keep the byte for the next read.
-                            update(fd, |e| e.ahead = Some(peek[0]));
+                            update(fd, |e| e.keep_ahead(Some(peek[0])));
                         }
                     }
                 } else {
@@ -400,10 +431,7 @@ pub fn write(fd: i32, data: &[u8]) -> i32 {
 
 /// `_lseeki64`.
 pub fn lseek(fd: i32, offset: i64, origin: i32) -> i64 {
-    let Some(f) = get(fd) else {
-        set_errno(EBADF);
-        return -1;
-    };
+    let Some(f) = get(fd) else { return fail(EBADF).into() };
     if !(0..=2).contains(&origin) {
         set_errno(EINVAL);
         return -1;
@@ -439,9 +467,12 @@ pub fn isatty(fd: i32) -> bool {
 
 // ------------------------------------------------------ the C functions ----
 
-/// Returns `r` or -1 with errno `e`.
+/// The descriptor, or -1 with errno `e`.
 fn result(r: Result<i32, i32>) -> i32 {
-    r.unwrap_or_else(fail)
+    r.unwrap_or_else(|e| {
+        set_errno(e);
+        -1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -475,7 +506,8 @@ pub extern "C" fn _close(fd: i32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _read(fd: i32, buf: *mut u8, n: u32) -> i32 {
-    if buf.is_null() && n != 0 {
+    // More than i32::MAX could not be told from an error.
+    if (buf.is_null() && n != 0) || n > i32::MAX as u32 {
         return fail(EINVAL);
     }
     // SAFETY: the caller's buffer of n bytes.
@@ -493,8 +525,14 @@ pub unsafe extern "C" fn _write(fd: i32, buf: *const u8, n: u32) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _lseek(fd: i32, offset: i32, origin: i32) -> i32 {
+    let here = if state::ucrt() { lseek(fd, 0, 1) } else { 0 };
+    if here < 0 {
+        return -1;
+    }
     let p = lseek(fd, i64::from(offset), origin);
-    if p > i64::from(i32::MAX) {
+    if p > i64::from(i32::MAX) && state::ucrt() {
+        // The UCRT goes back; msvcrt.dll gives the lower half.
+        lseek(fd, here, 0);
         set_errno(EINVAL);
         return -1;
     }
@@ -518,7 +556,10 @@ pub extern "C" fn _telli64(fd: i32) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _isatty(fd: i32) -> i32 {
-    if isatty(fd) { FDEV.into() } else { 0 }
+    if handle(fd).is_err() {
+        invalid(EBADF);
+    }
+    (flags(fd) & FDEV).into()
 }
 
 #[unsafe(no_mangle)]
@@ -530,10 +571,7 @@ pub extern "C" fn _setmode(fd: i32, mode: i32) -> i32 {
 pub extern "C" fn _get_osfhandle(fd: i32) -> isize {
     match handle(fd) {
         Ok(h) => h as isize,
-        Err(e) => {
-            set_errno(e);
-            -1
-        }
+        Err(e) => fail(e) as isize,
     }
 }
 

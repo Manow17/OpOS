@@ -29,18 +29,33 @@ fn single_byte_code_pages_match() {
     let all: Vec<u8> = (0..=255).collect();
     for cp in [1252, 437, 850, 20127, 28591] {
         assert_eq!(ours_decode(cp, 0, &all), theirs_decode(cp, 0, &all), "decode cp {cp}");
-        // Every BMP character, encoded without best-fit mapping.
+        // Every BMP character, encoded without best-fit mapping and with it.
         let wide: Vec<u16> = (0..=0xFFFFu32).filter(|c| !(0xD800..0xE000).contains(c)).map(|c| c as u16).collect();
-        let mut theirs = vec![0u8; wide.len()];
-        let mut used = 0;
-        // SAFETY: valid buffers.
-        let n = unsafe { WideCharToMultiByte(cp, NO_BEST_FIT, wide.as_ptr(), wide.len() as i32, theirs.as_mut_ptr(), theirs.len() as i32, std::ptr::null(), &mut used) };
-        theirs.truncate(n as usize);
+        for flags in [NO_BEST_FIT, 0] {
+            let mut theirs = vec![0u8; wide.len()];
+            let mut used = 0;
+            // SAFETY: valid buffers.
+            let n = unsafe { WideCharToMultiByte(cp, flags, wide.as_ptr(), wide.len() as i32, theirs.as_mut_ptr(), theirs.len() as i32, std::ptr::null(), &mut used) };
+            theirs.truncate(n as usize);
+            let mut ours = Vec::new();
+            let (_, our_used) = encode(cp, &wide, flags, None, |b| ours.push(b)).unwrap();
+            let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
+            assert!(first.is_none() && ours.len() == theirs.len(), "encode cp {cp}, flags {flags:x}: first difference at U+{:04X}", first.map_or(0, |i| wide[i]));
+            assert_eq!(our_used, used != 0);
+        }
+    }
+}
+
+#[test]
+fn a_near_character_is_not_the_default() {
+    for (c, default, byte, missing) in [(0x100, None, b'A', false), (0x100, Some(b'A'), b'A', false), (0xFF1F, None, b'?', true), (0x4E00, Some(b'#'), b'#', true)] {
+        let (mut used, mut theirs) = (0, [0u8; 2]);
+        // SAFETY: valid pointers.
+        let n = unsafe { WideCharToMultiByte(1252, 0, &c, 1, theirs.as_mut_ptr(), 2, default.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), &mut used) };
+        assert_eq!((n, theirs[0], used != 0), (1, byte, missing), "U+{c:04X} on Windows");
         let mut ours = Vec::new();
-        let (_, our_used) = encode(cp, &wide, NO_BEST_FIT, None, |b| ours.push(b)).unwrap();
-        let first = ours.iter().zip(&theirs).position(|(a, b)| a != b);
-        assert!(first.is_none() && ours.len() == theirs.len(), "encode cp {cp}: first difference at U+{:04X}", first.map_or(0, |i| wide[i]));
-        assert_eq!(our_used, used != 0);
+        assert_eq!(encode(1252, &[c], 0, default, |b| ours.push(b)), Ok((1, missing)));
+        assert_eq!(ours, [byte]);
     }
 }
 
@@ -104,3 +119,14 @@ fn character_types_of_latin_text_match() {
 "));
 }
 
+#[test]
+fn case_of_every_character_matches() {
+    // SAFETY: WCHAR RtlUpcaseUnicodeChar(WCHAR), and the other likewise.
+    let (up, down): (unsafe extern "system" fn(u16) -> u16, unsafe extern "system" fn(u16) -> u16) =
+        unsafe { (crate::host::func("ntdll.dll", "RtlUpcaseUnicodeChar"), crate::host::func("ntdll.dll", "RtlDowncaseUnicodeChar")) };
+    for c in 0..=u16::MAX {
+        // SAFETY: plain calls.
+        let theirs = unsafe { (up(c), down(c)) };
+        assert_eq!((upper(c), lower(c)), theirs, "{c:#06x}");
+    }
+}

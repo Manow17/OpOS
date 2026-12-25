@@ -209,6 +209,8 @@ pub struct Font {
     pub family: String,
     pub subfamily: String,
     pub full_name: String,
+    /// The name that tells it from every other font.
+    pub unique_name: String,
 }
 
 const MAX_DEPTH: u32 = 8;
@@ -339,6 +341,7 @@ impl Font {
             family: String::new(),
             subfamily: String::new(),
             full_name: String::new(),
+            unique_name: String::new(),
         };
         f.data = data;
         f.pick_cmap();
@@ -394,7 +397,7 @@ impl Font {
         let d = self.data.bytes();
         let count = usize::from(u16_at(d, t.off + 2).unwrap_or(0));
         let strings = t.off + usize::from(u16_at(d, t.off + 4).unwrap_or(0));
-        let mut found: [(u32, String); 3] = [(0, String::new()), (0, String::new()), (0, String::new())];
+        let mut found: [(u32, String); 4] = [const { (0, String::new()) }; 4];
         for i in 0..count {
             let r = t.off + 6 + 12 * i;
             let (Some(pid), Some(eid), Some(lang), Some(id), Some(len), Some(off)) =
@@ -406,6 +409,7 @@ impl Font {
                 1 => 0,
                 2 => 1,
                 4 => 2,
+                3 => 3,
                 _ => continue,
             };
             let rank = match (pid, eid, lang) {
@@ -427,10 +431,11 @@ impl Font {
             };
             found[slot] = (rank, s);
         }
-        let [a, b, c] = found;
+        let [a, b, c, d] = found;
         self.family = a.1;
         self.subfamily = b.1;
         self.full_name = c.1;
+        self.unique_name = d.1;
     }
 
     /// The glyph for a character (0, the missing glyph, if none).

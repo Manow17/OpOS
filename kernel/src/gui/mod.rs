@@ -6,6 +6,7 @@
 
 pub mod atom;
 pub mod clipboard;
+pub mod cursors;
 pub mod display;
 pub mod gamemode;
 pub mod input;

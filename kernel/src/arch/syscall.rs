@@ -140,11 +140,10 @@ pub fn init_cpu() {
     }
 }
 
-/// Starts executing user code at `rip` with stack `rsp` and the first two
-/// Windows x64 arguments in rcx/rdx. The caller must have set up the user
-/// GS base (KERNEL_GS_BASE) and the FPU state.
-pub fn enter_user(rip: u64, rsp: u64, arg1: u64, arg2: u64) -> ! {
-    let frame = InterruptFrame {
+/// The registers a thread starts with: user code at `rip` with stack `rsp`
+/// and the first two Windows x64 arguments in rcx/rdx.
+pub fn user_frame(rip: u64, rsp: u64, arg1: u64, arg2: u64) -> InterruptFrame {
+    InterruptFrame {
         r15: 0,
         r14: 0,
         r13: 0,
@@ -167,9 +166,15 @@ pub fn enter_user(rip: u64, rsp: u64, arg1: u64, arg2: u64) -> ! {
         rflags: 0x202,
         rsp,
         ss: u64::from(super::gdt::USER_DS),
-    };
+    }
+}
+
+/// Starts executing user code with the registers of `frame`, which is one of
+/// [`user_frame`]. The caller must have set up the user GS base
+/// (KERNEL_GS_BASE) and the FPU state.
+pub fn enter_user(frame: &InterruptFrame) -> ! {
     // SAFETY: the frame describes a valid ring-3 context.
-    unsafe { opos_enter_user(&frame) }
+    unsafe { opos_enter_user(frame) }
 }
 
 /// (LSTAR, CSTAR, SYSENTER_CS) of this CPU, for the self-tests.

@@ -63,6 +63,9 @@ pub use layout::BLOCK;
 pub type Ino = u32;
 /// The root directory.
 pub const ROOT: Ino = 1;
+/// FILE_ATTRIBUTE_ARCHIVE: a new file has it, and one whose size was set. (A
+/// write sets it when its handle is flushed or closed: the caller does that.)
+const ATTR_ARCHIVE: u32 = 0x20;
 /// Largest file: 2^32 blocks.
 pub const MAX_FILE: u64 = layout::MAX_SIZE;
 /// Metadata blocks one step of an operation may touch at most.
@@ -1268,6 +1271,7 @@ impl<D: Disk> Opfs<D> {
         let now = self.now();
         let mut ext = self.extents(ino, &n)?;
         n.written = now;
+        n.attributes |= ATTR_ARCHIVE;
         n.changed = now;
         if size >= n.size {
             let old = n.size;
@@ -1407,6 +1411,19 @@ impl<D: Disk> Opfs<D> {
             Some((ino, kind, _, _)) => Ok(Some((ino, Kind::from_code(u16::from(kind))?))),
             None => Ok(None),
         }
+    }
+
+    /// [`lookup`](Self::lookup), with the name as it is stored.
+    pub fn lookup_stored(&mut self, dir: Ino, name: &str) -> Result<Option<(Ino, String)>> {
+        let Some((ino, _, blk, off)) = self.find_entry(dir, name)? else { return Ok(None) };
+        let mut stored = String::new();
+        Self::scan_block(self.cache.read(&mut self.disk, blk)?, |o, _, _, nm, _| {
+            if o == off {
+                stored.push_str(core::str::from_utf8(nm).unwrap_or("?"));
+            }
+            o == off
+        })?;
+        Ok(Some((ino, stored)))
     }
 
     fn add_entry(&mut self, dir: Ino, name: &str, ino: Ino, kind: Kind) -> Result<()> {
@@ -1554,7 +1571,7 @@ impl<D: Disk> Opfs<D> {
             n.parent = dir;
             n.attributes = 0x10;
         } else {
-            n.attributes = 0x20; // FILE_ATTRIBUTE_ARCHIVE
+            n.attributes = ATTR_ARCHIVE;
         }
         self.write_inode(ino, &n)?;
         self.add_entry(dir, name, ino, kind)?;

@@ -37,6 +37,7 @@ pub mod status {
     pub const PRIVILEGED_INSTRUCTION: i32 = 0xC000_0096u32 as i32;
     pub const INTEGER_DIVIDE_BY_ZERO: i32 = 0xC000_0094u32 as i32;
     pub const MEMORY_NOT_ALLOCATED: i32 = 0xC000_00A0u32 as i32;
+    pub const NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
     pub const STACK_OVERFLOW: i32 = 0xC000_00FDu32 as i32;
     pub const STILL_ACTIVE: i32 = 0x103;
     pub const INSUFFICIENT_RESOURCES: i32 = 0xC000_009Au32 as i32;

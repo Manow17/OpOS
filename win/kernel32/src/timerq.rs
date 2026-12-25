@@ -19,7 +19,7 @@
 //! that wait for the pool, are made without it; the pool never calls back
 //! from the ones made with it.
 
-use crate::error::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, SetLastError, fail};
+use crate::error::{ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, SetLastError, fail, refuse};
 use crate::nt::{self, timeout_ms, timeout_ptr};
 use crate::process::GetCurrentThreadId;
 use alloc::boxed::Box;
@@ -158,12 +158,6 @@ fn allocate<T>(value: T) -> *mut T {
 fn shutting_down() -> bool {
     // SAFETY: a plain call.
     unsafe { RtlDllShutdownInProgress() != 0 }
-}
-
-/// FALSE with the last error `e`.
-fn refuse(e: u32) -> i32 {
-    SetLastError(e);
-    0
 }
 
 // ---------------------------------------------------------- the objects ----

@@ -1203,6 +1203,11 @@ pub mod user {
     /// The thread's id and its process's id of a thread id (argument): 1 if
     /// it has a message queue.
     pub const QUEUE_THREAD_HAS_QUEUE: u32 = 5;
+    /// WaitForInputIdle: whether a thread of process `argument` has waited
+    /// for its messages since it began.
+    pub const QUEUE_PROCESS_IDLE: u32 = 6;
+    /// Whether thread `argument` is one of the caller's process.
+    pub const QUEUE_OWN_THREAD: u32 = 7;
 
     pub const ATOM_USER: u32 = 0;
     pub const ATOM_GLOBAL: u32 = 1;
@@ -1512,7 +1517,8 @@ pub mod sys {
     /// (UNICODE_STRING*, an NT path such as `\??\C:\dir\app.exe`), process
     /// parameters (RTL_USER_PROCESS_PARAMETERS*, normalized or not), flags
     /// ([`CREATE_SUSPENDED`], [`CREATE_INHERIT_HANDLES`]), out CLIENT_ID* or
-    /// 0). The child gets its own copy of the parameters and environment.
+    /// 0, what [`CREATE_FAMILY`] says). The child gets its own copy of the
+    /// parameters and environment.
     pub const OP_CREATE_USER_PROCESS: u32 = 31;
     /// NtCreateThreadEx(out handle, access, object attributes, process,
     /// start routine, argument, flags ([`CREATE_SUSPENDED`]), zero bits,
@@ -1704,8 +1710,79 @@ pub mod sys {
     /// the bad page may have been written).
     pub const OP_GEN_RANDOM: u32 = 90;
 
+    /// OpOS's own allocation type for NtAllocateVirtualMemory, only with
+    /// MEM_RESERVE and PAGE_READWRITE: a stack, whose pages are committed
+    /// when they are touched and whose lowest one is its guard (fibers).
+    pub const MEM_STACK: u32 = 0x0400_0000;
+
+    /// NtReadVirtualMemory(process, base, buffer, size, out copied* or 0).
+    pub const NT_READ_VIRTUAL_MEMORY: u32 = 91;
+    /// NtWriteVirtualMemory(process, base, buffer, size, out copied* or 0).
+    pub const NT_WRITE_VIRTUAL_MEMORY: u32 = 92;
+    /// NtOpenThread(out handle, access, object attributes*, CLIENT_ID*).
+    pub const NT_OPEN_THREAD: u32 = 93;
+
+    /// NtLockFile(file, event, APC routine, APC context, IO_STATUS_BLOCK*,
+    /// offset*, length*, key, fail immediately, exclusive).
+    pub const NT_LOCK_FILE: u32 = 94;
+    /// NtUnlockFile(file, IO_STATUS_BLOCK*, offset*, length*, key).
+    pub const NT_UNLOCK_FILE: u32 = 95;
+    /// NtCancelSynchronousIoFile(thread, request IO_STATUS_BLOCK* or 0,
+    /// IO_STATUS_BLOCK*).
+    pub const NT_CANCEL_SYNCHRONOUS_IO_FILE: u32 = 96;
+    /// NtNotifyChangeDirectoryFile(file, event, APC routine, APC context,
+    /// IO_STATUS_BLOCK*, buffer*, length, filter, with subdirectories).
+    pub const NT_NOTIFY_CHANGE_DIRECTORY_FILE: u32 = 97;
+    /// NtLockVirtualMemory(process, base*, size*, kind).
+    pub const NT_LOCK_VIRTUAL_MEMORY: u32 = 98;
+    /// NtUnlockVirtualMemory(process, base*, size*, kind).
+    pub const NT_UNLOCK_VIRTUAL_MEMORY: u32 = 99;
+    /// NtCreateJobObject(out handle, access, object attributes).
+    pub const NT_CREATE_JOB_OBJECT: u32 = 100;
+    /// NtOpenJobObject(out handle, access, object attributes).
+    pub const NT_OPEN_JOB_OBJECT: u32 = 101;
+    /// NtAssignProcessToJobObject(job, process).
+    pub const NT_ASSIGN_PROCESS_TO_JOB_OBJECT: u32 = 102;
+    /// NtTerminateJobObject(job, exit status).
+    pub const NT_TERMINATE_JOB_OBJECT: u32 = 103;
+    /// NtIsProcessInJob(process, job or 0 for any).
+    pub const NT_IS_PROCESS_IN_JOB: u32 = 104;
+    /// NtQueryInformationJobObject(job or 0 for the caller's, class,
+    /// buffer*, length, out length*).
+    pub const NT_QUERY_INFORMATION_JOB_OBJECT: u32 = 105;
+    /// NtSetInformationJobObject(job, class, buffer*, length).
+    pub const NT_SET_INFORMATION_JOB_OBJECT: u32 = 106;
+    /// NtNotifyChangeKey(key, event, APC routine, APC context,
+    /// IO_STATUS_BLOCK*, filter, with subkeys, buffer*, length,
+    /// asynchronous).
+    pub const NT_NOTIFY_CHANGE_KEY: u32 = 107;
+    /// NtGetContextThread(thread, CONTEXT*).
+    pub const NT_GET_CONTEXT_THREAD: u32 = 108;
+    /// NtSetContextThread(thread, CONTEXT*).
+    pub const NT_SET_CONTEXT_THREAD: u32 = 109;
+    /// NtQueryEvent(event, class 0, buffer*, length, out length* or 0).
+    pub const NT_QUERY_EVENT: u32 = 110;
+    /// NtQueryMutant(mutant, class 0, buffer*, length, out length* or 0).
+    pub const NT_QUERY_MUTANT: u32 = 111;
+    /// NtQuerySemaphore(semaphore, class 0, buffer*, length, out length* or 0).
+    pub const NT_QUERY_SEMAPHORE: u32 = 112;
+    /// NtQueryTimer(timer, class 0, buffer*, length, out length* or 0).
+    pub const NT_QUERY_TIMER: u32 = 113;
+    /// NtAllocateLocallyUniqueId(LUID*).
+    pub const NT_ALLOCATE_LOCALLY_UNIQUE_ID: u32 = 114;
+    /// NtOpenDirectoryObject(out handle, access, object attributes*).
+    pub const NT_OPEN_DIRECTORY_OBJECT: u32 = 115;
+    /// NtQueryDirectoryObject(directory, buffer*, length, one only,
+    /// from the start, position*, out length* or 0).
+    pub const NT_QUERY_DIRECTORY_OBJECT: u32 = 116;
+    /// NtOpenSymbolicLinkObject(out handle, access, object attributes*).
+    pub const NT_OPEN_SYMBOLIC_LINK_OBJECT: u32 = 117;
+    /// NtQuerySymbolicLinkObject(link, UNICODE_STRING*, out length*
+    /// or 0).
+    pub const NT_QUERY_SYMBOLIC_LINK_OBJECT: u32 = 118;
+
     /// One past the highest system call number.
-    pub const COUNT: u32 = 91;
+    pub const COUNT: u32 = 119;
 
     /// Set in `eax` together with the service number when the arguments
     /// are passed as a block: `rdx` points at an array of 64-bit values and
@@ -1744,6 +1821,19 @@ pub mod sys {
     /// OpCreateUserProcess: the child's PROCESS_PRIORITY_CLASS number in
     /// bits 8-10; 0: what its parent's class gives.
     pub const CREATE_CLASS_SHIFT: u32 = 8;
+    /// OpCreateUserProcess: a seventh argument points at five u64: the parent
+    /// process's handle (0: the caller), the address and number of the
+    /// handles to inherit (address 0: all inheritable ones), and the address
+    /// and number of handles to jobs to put the child in.
+    pub const CREATE_FAMILY: u32 = 0x800;
+    /// OpCreateUserProcess: the child leaves its parent's jobs
+    /// (CREATE_BREAKAWAY_FROM_JOB).
+    pub const CREATE_BREAKAWAY: u32 = 0x1000;
+
+    /// NtFsControlFile's code of OpOS's own for either end of a pipe: writes
+    /// the ids of the processes at the client's end (0: no client has
+    /// connected) and at the server's, two u64.
+    pub const FSCTL_PIPE_PROCESSES: u32 = 0x0011_2400;
 
     /// NtSetInformationThread's classes of OpOS's own; both take a u32.
     ///
@@ -1755,6 +1845,17 @@ pub mod sys {
     /// SetThreadPriority's background mode, for the calling thread: 1
     /// begins it, 0 ends it (STATUS_UNSUCCESSFUL if that is so already).
     pub const THREAD_BACKGROUND_MODE: u32 = 0x4F02;
+
+    /// Query classes of OpOS's own. NtQueryInformationThread's and
+    /// NtQueryInformationProcess's: the time-stamp counter's ticks spent in
+    /// the thread, or in all of the process's (a u64).
+    pub const THREAD_CYCLES: u32 = 0x4F03;
+    pub const PROCESS_CYCLES: u32 = 0x4F04;
+    /// NtQuerySystemInformation's: the ticks each processor was idle (u64s).
+    pub const SYSTEM_IDLE_CYCLES: u32 = 0x4F06;
+    /// NtQueryVirtualMemory's: the kernel's path of the file that the image
+    /// or the view at an address is from, a UNICODE_STRING with its text.
+    pub const MEMORY_FILE_PATH: u64 = 0x4F05;
 }
 
 /// Byte offsets in the x64 TEB (0x1838 bytes; OpOS maps two pages).
@@ -1763,6 +1864,8 @@ pub mod teb {
     pub const STACK_BASE: usize = 0x008;
     pub const STACK_LIMIT: usize = 0x010;
     pub const FIBER_DATA: usize = 0x020;
+    /// FiberData of a thread that never was a fiber (NT_TIB.Version, 30.0).
+    pub const NO_FIBER: u64 = 0x1E00;
     pub const ARBITRARY_USER_POINTER: usize = 0x028;
     pub const SELF: usize = 0x030;
     pub const ENVIRONMENT_POINTER: usize = 0x038;
@@ -1789,6 +1892,9 @@ pub mod teb {
     /// for blocking socket calls).
     pub const WINSOCK_DATA: usize = 0x1738;
     pub const GUARANTEED_STACK_BYTES: usize = 0x1748;
+    /// ReservedForPerf: kernel32 keeps the thread's execution state there
+    /// (OpOS).
+    pub const EXECUTION_STATE: usize = 0x1750;
     pub const WAITING_ON_LOADER_LOCK: usize = 0x1760;
     pub const TLS_EXPANSION_SLOTS: usize = 0x1780;
     pub const TLS_EXPANSION_SLOT_COUNT: usize = 1024;
@@ -2394,6 +2500,24 @@ pub mod dll {
     pub const RPCRT4: u64 = 0x7FFD_E000_0000;
     pub const USERENV: u64 = 0x7FFD_F000_0000;
     pub const GAMEMODE: u64 = 0x7FFC_F000_0000;
+    pub const GAMECONFIGHELPER: u64 = 0x7FF8_F000_0000;
+    pub const UIAUTOMATIONCORE: u64 = 0x7FF9_0000_0000;
+    pub const SECUR32: u64 = 0x7FF9_1000_0000;
+    pub const SSPICLI: u64 = 0x7FF9_2000_0000;
+    pub const NCRYPT: u64 = 0x7FF9_3000_0000;
+    pub const BCRYPTPRIMITIVES: u64 = 0x7FF9_4000_0000;
+    pub const POWRPROF: u64 = 0x7FF9_5000_0000;
+    pub const WTSAPI32: u64 = 0x7FF9_6000_0000;
+    pub const NETAPI32: u64 = 0x7FF9_7000_0000;
+    pub const MPR: u64 = 0x7FF9_8000_0000;
+    pub const PDH: u64 = 0x7FF9_9000_0000;
+    pub const TBS: u64 = 0x7FF9_A000_0000;
+    pub const AVICAP32: u64 = 0x7FF9_B000_0000;
+    pub const FAULTREP: u64 = 0x7FF9_C000_0000;
+    pub const PROPSYS: u64 = 0x7FF9_D000_0000;
+    pub const WINTRUST: u64 = 0x7FF9_E000_0000;
+    pub const COMCTL32: u64 = 0x7FF9_F000_0000;
+    pub const MSIMG32: u64 = 0x7FFA_B800_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2448,6 +2572,24 @@ pub mod dll {
         ("rpcrt4.dll", RPCRT4),
         ("userenv.dll", USERENV),
         ("gamemode.dll", GAMEMODE),
+        ("gameconfighelper.dll", GAMECONFIGHELPER),
+        ("uiautomationcore.dll", UIAUTOMATIONCORE),
+        ("secur32.dll", SECUR32),
+        ("sspicli.dll", SSPICLI),
+        ("ncrypt.dll", NCRYPT),
+        ("bcryptprimitives.dll", BCRYPTPRIMITIVES),
+        ("powrprof.dll", POWRPROF),
+        ("wtsapi32.dll", WTSAPI32),
+        ("netapi32.dll", NETAPI32),
+        ("mpr.dll", MPR),
+        ("pdh.dll", PDH),
+        ("tbs.dll", TBS),
+        ("avicap32.dll", AVICAP32),
+        ("faultrep.dll", FAULTREP),
+        ("propsys.dll", PROPSYS),
+        ("wintrust.dll", WINTRUST),
+        ("comctl32.dll", COMCTL32),
+        ("msimg32.dll", MSIMG32),
         ("opd3d.dll", OPD3D),
         ("dxgi.dll", DXGI),
         ("d3d11.dll", D3D11),

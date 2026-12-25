@@ -429,7 +429,8 @@ fn program_dir() -> Vec<u16> {
     p[..n].to_vec()
 }
 
-fn current_dir() -> Vec<u16> {
+/// The current directory, with a trailing backslash.
+pub fn current_dir() -> Vec<u16> {
     // SAFETY: as above.
     let cd: UnicodeString = unsafe { teb::get(teb::process_parameters(), PP::CURRENT_DIRECTORY) };
     // SAFETY: as above.
@@ -710,13 +711,16 @@ fn find_loaded_by_path(name: &[u16]) -> Option<*mut Module> {
 }
 
 /// The full path of the file `load` would map for `name`: for kernel32's
-/// data-file loads. None if there is no such file (a system DLL has none).
+/// data-file loads. None if there is no such file.
 pub fn find_file(name: &[u16], search: &Search) -> Option<Vec<u16>> {
     let name: Vec<u16> = name.iter().map(|&c| if c == SLASH { BS } else { c }).collect();
     let canon = canonical(&name);
-    candidates(&name, &canon, search).into_iter().find_map(|c| match c {
-        Candidate::File(p) if file_exists(&p) => Some(p),
-        _ => None,
+    candidates(&name, &canon, search).into_iter().find_map(|c| {
+        let path = match c {
+            Candidate::File(p) => p,
+            Candidate::Known => utf16(SYSTEM_DIR).into_iter().chain(canon.iter().copied()).collect(),
+        };
+        file_exists(&path).then_some(path)
     })
 }
 
@@ -1534,8 +1538,7 @@ fn module_of(handle: usize) -> Option<*mut Module> {
 /// OpOS's own (for kernel32's LoadLibraryEx data-file loads): the full
 /// path of the file the loader would map for `name` with DllPath `path`,
 /// NUL-terminated into `out` (`out_len` units). STATUS_DLL_NOT_FOUND if
-/// there is no such file (a system DLL has none), STATUS_BUFFER_TOO_SMALL
-/// if it does not fit.
+/// there is no such file, STATUS_BUFFER_TOO_SMALL if it does not fit.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn OpLdrFindDllFile(path: *const u16, name: *const UnicodeString, out: *mut u16, out_len: u32) -> i32 {
     if name.is_null() || out.is_null() {

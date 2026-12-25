@@ -126,7 +126,8 @@ fn keep_normal(hwnd: usize) {
     }
 }
 
-fn normal_rect(hwnd: usize) -> [i32; 4] {
+/// Where a window is when neither minimized nor maximized.
+pub fn normal_rect(hwnd: usize) -> [i32; 4] {
     with(hwnd, |p| p.normal).or_else(|| rect(hwnd)).unwrap_or([0; 4])
 }
 
@@ -140,6 +141,14 @@ pub fn max_position(hwnd: usize) -> Option<[i32; 2]> {
 pub fn moved(hwnd: usize, x: i32, y: i32) {
     if style(hwnd) & WS_MAXIMIZE != 0 {
         with(hwnd, |p| p.max = Some([x, y]));
+    }
+}
+
+/// SetWindowLong changed the style: a window that is maximized by that alone
+/// is so where it stands.
+pub fn styled(hwnd: usize, old: u32, new: u32) {
+    if new & !old & WS_MAXIMIZE != 0 {
+        with(hwnd, |p| p.max = rect(hwnd).map(|r| [r[0], r[1]]));
     }
 }
 
@@ -224,6 +233,33 @@ fn unminimize(hwnd: usize, to_max: bool) {
         }
         send(hwnd, focus::WM_ACTIVATE, WA_ACTIVE, 0, false);
     }
+}
+
+/// A window made with WS_MINIMIZE or WS_MAXIMIZE (in `made`, of which the
+/// first counts) goes into that state, hidden: as ShowWindow does it, but
+/// not activated, in its place among the windows, and not shown (measured,
+/// win/tests/c/wndfull.c).
+pub fn made(hwnd: usize, made: u32) {
+    let quiet = SWP_STATECHANGED | window::SWP_FRAMECHANGED | window::SWP_NOACTIVATE;
+    set_state(hwnd, 0, WS_MINIMIZE | WS_MAXIMIZE);
+    keep_normal(hwnd);
+    if made & WS_MINIMIZE != 0 {
+        with(hwnd, |p| {
+            p.restore_max = made & WS_MAXIMIZE != 0;
+            p.min = Some(MINIMIZED_AT);
+        });
+        set_state(hwnd, WS_MINIMIZE, 0);
+        let (cx, cy) = (window::CX_MINIMIZED, window::CY_MINIMIZED);
+        window::set_pos_state(hwnd, HWND_BOTTOM, MINIMIZED_AT[0], MINIMIZED_AT[1], cx, cy, quiet | SWP_NOCOPYBITS, false, Some(false));
+    } else {
+        let (size, pos) = window::max_size(hwnd);
+        set_state(hwnd, WS_MAXIMIZE, 0);
+        window::set_pos_state(hwnd, 0, pos[0], pos[1], size[0], size[1], quiet, false, Some(false));
+        if made & window::WS_CHILD != 0 {
+            with(hwnd, |p| p.max = Some(pos));
+        }
+    }
+    window::sized_once(hwnd);
 }
 
 /// ShowWindow's commands that change a window's state: what was done

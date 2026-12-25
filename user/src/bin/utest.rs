@@ -9,6 +9,7 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use opos_rt::{println, status, vm, *};
+use opos_winabi::sys::COUNT;
 
 opos_rt::entry!(main);
 
@@ -621,7 +622,7 @@ fn bad_parameters() -> Result<(), &'static str> {
     let (mut b, mut s) = (p as usize, 4096usize);
     // SAFETY: valid pointers.
     let r = unsafe { NtFreeVirtualMemory(CURRENT_PROCESS, &mut b, &mut s, vm::MEM_RELEASE) };
-    ensure!(r == status::INVALID_PARAMETER, "release with a size accepted");
+    ensure!(r == status::NOT_SUPPORTED, "release of a part accepted");
     ensure!(free(p) == status::SUCCESS, "free failed");
     // SAFETY: a valid pointer, but no such event type.
     let mut h: Handle = 0;
@@ -660,8 +661,7 @@ fn random_bytes() -> Result<(), &'static str> {
 }
 
 fn unknown_syscalls() -> Result<(), &'static str> {
-    // 91 is the first number after the last service (opos_winabi::sys::COUNT).
-    for n in [91u32, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
+    for n in [COUNT, 0x100, 0xFFFF, 0x7FFF_FFFF, u32::MAX] {
         // SAFETY: the kernel must reject unknown service numbers.
         ensure!(unsafe { opos_raw_syscall(n, 0, 0, 0) } == status::INVALID_SYSTEM_SERVICE, "unknown service accepted");
     }

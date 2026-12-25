@@ -167,6 +167,7 @@ const TESTS: Tests = &[
     ("disks_read_write_flush", disks_read_write_flush),
     ("volumes_partition_format_mount", volumes_partition_format_mount),
     ("files_on_every_volume", files_on_every_volume),
+    ("file_locks_are_bounded", file_locks_are_bounded),
     ("parallel_file_stress_and_remount", parallel_file_stress_and_remount),
     ("file_throughput", file_throughput),
     ("user_file_syscalls", user_file_syscalls),
@@ -182,6 +183,7 @@ const TESTS: Tests = &[
     ("registry_keys_values_and_handles", registry_keys_values_and_handles),
     ("registry_hive_file_saved_and_loaded", registry_hive_file_saved_and_loaded),
     ("registry_names_the_system_sounds", registry_names_the_system_sounds),
+    ("registry_names_the_version", registry_names_the_version),
     // Phase 4: synchronisation objects, pipes, console input.
     ("events_semaphores_and_mutants", objects::events_semaphores_and_mutants),
     ("wait_all_is_atomic", objects::wait_all_is_atomic),
@@ -2143,6 +2145,29 @@ fn files_on_every_volume() -> TestResult {
     Ok(())
 }
 
+/// A file has at most `MOST` locks, whoever takes them, and they go with
+/// their process.
+fn file_locks_are_bounded() -> TestResult {
+    let v = vfs::volumes().into_iter().next().ok_or("no volume")?;
+    let open = || vfs::open(&v, "\\locks.tmp", Disposition::OpenIf, Some(false), false).map(|(f, _)| f).map_err(|e| format!("open: {e:?}"));
+    let (a, b) = (open()?, open()?);
+    a.delete_on_close.store(true, Ordering::Release);
+    let (one, two) = ((1, 0), (2, 0));
+    let most = vfs::locks::MOST as u64;
+    for i in 0..most {
+        let (f, who) = if i % 2 == 0 { (&a, one) } else { (&b, two) };
+        check!(f.lock_range(who, i * 10, 10, true, None) == Ok(true), "lock {i}");
+    }
+    check!(b.lock_range(two, most * 10, 10, true, None) == Err(nt::INSUFFICIENT_RESOURCES), "a lock too many");
+    check!(a.has_locks_of(1) && !a.has_locks_of(2) && !b.has_locks_of(1));
+    check!(b.check_locks(two, 20, 1, false) == Err(nt::FILE_LOCK_CONFLICT), "no lock at 20");
+    a.drop_locks_of(1);
+    check!(!a.has_locks_of(1) && b.has_locks_of(2));
+    check!(b.check_locks(two, 20, 1, false) == Ok(()), "still a lock at 20");
+    check!(b.lock_range(two, most * 10, 10, true, None) == Ok(true), "no room again");
+    Ok(())
+}
+
 fn parallel_file_stress_and_remount() -> TestResult {
     let vols = opfs_volumes();
     check!(!vols.is_empty(), "no OpFS volume");
@@ -2546,6 +2571,31 @@ fn registry_hive_file_saved_and_loaded() -> TestResult {
     for f in ["\\regtest\\Config\\SOFTWARE", "\\regtest\\Config\\BAD", "\\regtest\\Config", "\\regtest"] {
         vfs::delete(&vol, f).map_err(|e| format!("delete {f}: {e:?}"))?;
     }
+    Ok(())
+}
+
+/// The version's values: there after boot, put right in an older hive, and
+/// left alone when they are.
+fn registry_names_the_version() -> TestResult {
+    use registry::version;
+    let u = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+    let e = |e: opos_hive::Error| format!("{e:?}");
+    let sz = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
+    let path = format!("\\Registry\\Machine\\SOFTWARE\\{}", version::KEY);
+    let k = reg_open(None, &path, false).map_err(|s| format!("open {path}: {s:#x}"))?;
+    for (name, kind, data) in [("CurrentBuildNumber", 1, sz("19045")), ("CurrentMajorVersionNumber", 4, vec![10, 0, 0, 0])] {
+        let v = registry::with_value(&k, registry::Pick::Name(&u(name)), |v| (v.kind, v.data.clone())).map_err(|s| format!("{name}: {s:#x}"))?;
+        check!(v == (kind, data), "{name} is {v:?}");
+    }
+
+    let mut h = opos_hive::Hive::new(&u("SOFTWARE"), 1);
+    check!(version::add(&mut h).map_err(e)?, "nothing added to an empty hive");
+    check!(!version::add(&mut h).map_err(e)?, "added twice");
+    let key = version::KEY.split('\\').try_fold(h.root(), |k, n| h.find(k, &u(n))).ok_or("no key")?;
+    h.set_value(key, &u("CurrentBuild"), 1, &sz("10240"), 1).map_err(e)?;
+    check!(version::add(&mut h).map_err(e)?, "an old build was left");
+    let build = h.key(key).and_then(|k| k.value(&u("CurrentBuild"))).map(|v| v.data.clone());
+    check!(build == Some(sz("19045")), "the build is {build:?}");
     Ok(())
 }
 

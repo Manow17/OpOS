@@ -148,7 +148,7 @@ fn entries(face: &[u16], charset: u8, script: bool) -> Vec<Entry> {
             for (k, &c) in family.iter().take(31).enumerate() {
                 key[28 + 2 * k..30 + 2 * k].copy_from_slice(&c.to_le_bytes());
             }
-            let Some(real) = g.fonts().realize(&key) else { continue };
+            let Some(real) = g.fonts().realize(&key, crate::font::Zoom::NONE) else { continue };
             for (cs, name) in sets {
                 out.push(Entry {
                     face: family.clone(),

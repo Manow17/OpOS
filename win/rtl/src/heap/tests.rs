@@ -359,3 +359,49 @@ fn many_small_blocks_then_all_freed() {
         h.destroy();
     }
 }
+
+/// Going through a heap piece by piece meets the blocks that `walk` meets, in
+/// segments that are accounted for to the last byte.
+#[test]
+fn pieces_are_the_whole_heap() {
+    for seed in 1..40u64 {
+        let mut h = heap();
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut live = Vec::new();
+        // SAFETY: as above.
+        unsafe {
+            for _ in 0..3000 {
+                if r.next() % 3 == 0 && !live.is_empty() {
+                    let p = live.swap_remove(r.next() as usize % live.len());
+                    assert_eq!(h.free(p), Ok(()));
+                } else {
+                    let most = if r.next() % 200 == 0 { 2_000_000 } else { 3000 };
+                    live.push(h.alloc((r.next() % most) as usize, false).unwrap());
+                }
+            }
+            let (mut busy, mut most_free, mut reserved) = (Vec::new(), 0, 0);
+            let mut at = ptr::null_mut();
+            while let Some(piece) = h.piece_after(at) {
+                at = piece.data;
+                match piece.kind {
+                    PieceKind::Busy => {
+                        assert_eq!(h.size(piece.data), Ok(piece.size), "seed {seed}");
+                        busy.push(piece.data);
+                    }
+                    PieceKind::Free => most_free = piece.size.max(most_free),
+                    PieceKind::Uncommitted => {}
+                    PieceKind::Segment { committed, uncommitted, first, last } => {
+                        reserved += committed + uncommitted;
+                        assert!(piece.data < first && first < last, "seed {seed}");
+                    }
+                }
+            }
+            assert_eq!(reserved, h.reserved(), "seed {seed}");
+            assert_eq!(most_free, h.largest_free(), "seed {seed}");
+            busy.sort_unstable();
+            live.sort_unstable();
+            assert_eq!(busy, live, "seed {seed}");
+        }
+        h.destroy();
+    }
+}

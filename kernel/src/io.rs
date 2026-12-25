@@ -32,7 +32,7 @@
 //! NtRemoveIoCompletion(Ex); when the last handle to the port closes,
 //! threads waiting there return STATUS_ABANDONED_WAIT_0.
 
-use crate::mm::uaccess;
+use crate::mm::{PAGE_SIZE, pmm, room, uaccess};
 use crate::ntstatus::*;
 use crate::proc::Process;
 use crate::proc::apc;
@@ -305,8 +305,8 @@ pub struct Irp {
     thread: Weak<Thread>,
     /// The file object ([`FileIo::id`]).
     file: usize,
-    /// The file was bound to a completion port: the I/O belongs to no
-    /// thread.
+    /// The I/O belongs to no thread (the file was bound to a completion
+    /// port, or the caller asked for it).
     agnostic: bool,
     /// The caller's buffer (reads write their data there).
     pub buffer: u64,
@@ -318,17 +318,27 @@ pub struct Irp {
     kernel_data: SpinLock<Vec<u8>>,
 }
 
+/// The most requests that wait for changes of one thing (a watched directory
+/// or key). A process may have any number of requests in all, as long as there
+/// is memory, and these end only when something happens.
+pub const MOST_WAITING: usize = 4096;
+
 impl Irp {
     /// A request of the running thread on `file`, listed in its process
     /// (so it can be cancelled) until it completes or is dropped with
     /// [`discard`](Self::discard).
     pub fn new(p: &Arc<Process>, file: &FileIo, completion: Completion, buffer: u64, length: usize) -> Result<Arc<Irp>, NtStatus> {
+        Self::listed(p, file, completion, buffer, length, file.is_bound())
+    }
+
+    /// Like [`new`](Self::new); an `agnostic` one outlives the running thread.
+    pub fn listed(p: &Arc<Process>, file: &FileIo, completion: Completion, buffer: u64, length: usize, agnostic: bool) -> Result<Arc<Irp>, NtStatus> {
         let irp = Arc::new(Irp {
             completion,
             process: Arc::downgrade(p),
             thread: Arc::downgrade(&crate::sched::current()),
             file: file.id(),
-            agnostic: file.is_bound(),
+            agnostic,
             buffer,
             length,
             state: SpinLock::new(State::Pending(None, false)),
@@ -336,7 +346,11 @@ impl Irp {
             kernel_data: SpinLock::new(Vec::new()),
         });
         let mut list = p.io.lock();
-        if list.try_reserve(1).is_err() {
+        let len = list.len() + 1;
+        // The requests themselves take memory too. It is asked for when the
+        // list grows, not for each: most requests find room.
+        let requests = (2 * len * size_of::<Irp>()).div_ceil(PAGE_SIZE as usize);
+        if len > list.capacity() && !pmm::user_headroom(requests) || !room(&mut list, len) {
             return Err(INSUFFICIENT_RESOURCES);
         }
         list.push(irp.clone());
@@ -548,6 +562,18 @@ pub fn cancel_file_of_thread(p: &Arc<Process>, file: usize) {
 /// `iosb`); false if there were none.
 pub fn cancel_file(p: &Arc<Process>, file: usize, iosb: Option<u64>) -> bool {
     let list = pending(p, |i| i.file == file && iosb.is_none_or(|b| i.completion.iosb == b) && i.result().is_none());
+    let found = !list.is_empty();
+    for irp in list {
+        irp.cancel();
+    }
+    found
+}
+
+/// CancelSynchronousIo: what thread `t` of `p` waits for on files opened for
+/// synchronous I/O (all, or the request with status block `iosb`); false if
+/// there was nothing.
+pub fn cancel_synchronous(p: &Arc<Process>, t: &Arc<Thread>, iosb: Option<u64>) -> bool {
+    let list = pending(p, |i| i.completion.synchronous && i.of_thread(t) && iosb.is_none_or(|b| i.completion.iosb == b) && i.result().is_none());
     let found = !list.is_empty();
     for irp in list {
         irp.cancel();

@@ -10,10 +10,14 @@
 //! version resource gives ERROR_RESOURCE_TYPE_NOT_FOUND, as does a value
 //! VerQueryValue does not find. Success sets the last error to 0. The Ex
 //! forms take any flags: there are no .mui files to choose from.
+//!
+//! The system's own files have no such resource; [`system`] makes one.
 
 #![no_std]
 
 extern crate alloc;
+
+mod system;
 
 use alloc::vec::Vec;
 use core::arch::asm;
@@ -40,6 +44,8 @@ unsafe extern "system" {
     fn FindResourceW(module: usize, name: usize, ty: usize) -> usize;
     fn LoadResource(module: usize, entry: usize) -> usize;
     fn SizeofResource(module: usize, entry: usize) -> u32;
+    fn CloseHandle(h: usize) -> i32;
+    fn SearchPathW(dirs: *const u16, name: *const u16, extension: *const u16, size: u32, out: *mut u16, part: *mut *mut u16) -> u32;
     fn GetLastError() -> u32;
     fn SetLastError(e: u32);
 }
@@ -80,6 +86,8 @@ unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
 
 #[global_allocator]
 static ALLOC: ProcessHeap = ProcessHeap;
+
+opos_dllmem::no_unwinding!();
 
 /// The DLL entry point.
 #[unsafe(no_mangle)]
@@ -138,7 +146,7 @@ fn with_resource<R>(name: *const u16, f: impl FnOnce(&[u8]) -> R) -> Result<R, u
         let entry = FindResourceW(module, VS_VERSION_INFO, RT_VERSION);
         let data = if entry == 0 { 0 } else { LoadResource(module, entry) };
         if data == 0 {
-            Err(ERROR_RESOURCE_TYPE_NOT_FOUND)
+            system::resource(name).map(|made| f(&made)).ok_or(ERROR_RESOURCE_TYPE_NOT_FOUND)
         } else {
             let size = SizeofResource(module, entry) as usize;
             Ok(f(core::slice::from_raw_parts(data as *const u8, size)))

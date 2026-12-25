@@ -6,24 +6,31 @@
 //! The numbers must match user/src/lib.rs.
 
 mod completion;
+mod context;
 mod file;
 mod device;
+mod directory;
+mod family;
+mod filepath;
 mod gui;
+mod job;
 mod key;
+mod lock;
+mod memory;
+mod notify;
 mod pipe;
 mod process;
 pub mod section;
 mod socket;
+mod state;
 mod sync;
 mod system;
 mod threadinfo;
 mod user;
 
 use crate::arch::idt::InterruptFrame;
-use crate::mm::aspace::Kind;
 use crate::mm::uaccess::{self, read, write};
 use crate::ntstatus::*;
-
 use crate::proc::handle::Object;
 use crate::proc::{self, Process};
 use crate::sched::{self, WaitQueue};
@@ -33,6 +40,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use opos_winabi::sys;
 
 pub use socket::insert_socket;
+pub use threadinfo::ThreadNotes;
 
 pub const NT_TERMINATE_PROCESS: u32 = 0;
 pub const NT_TERMINATE_THREAD: u32 = 1;
@@ -101,7 +109,7 @@ extern "C" fn opos_syscall_dispatch(frame: *mut InterruptFrame) {
     if percpu::this().sched.need_resched() {
         sched::schedule();
     }
-    proc::on_return_to_user();
+    proc::on_return_to_user(frame);
 }
 
 /// Argument `i` (0-based) of the current system call: from the caller's
@@ -145,10 +153,10 @@ fn dispatch(f: &mut InterruptFrame) -> NtStatus {
             Ok(SUCCESS)
         }
         NT_DELAY_EXECUTION => delay(f),
-        NT_ALLOCATE_VIRTUAL_MEMORY => allocate(f, &p),
-        NT_FREE_VIRTUAL_MEMORY => free(f, &p),
-        NT_PROTECT_VIRTUAL_MEMORY => protect(f, &p),
-        sys::NT_QUERY_VIRTUAL_MEMORY => query_memory(f, &p),
+        NT_ALLOCATE_VIRTUAL_MEMORY => memory::allocate(f, &p),
+        NT_FREE_VIRTUAL_MEMORY => memory::free(f, &p),
+        NT_PROTECT_VIRTUAL_MEMORY => memory::protect(f, &p),
+        sys::NT_QUERY_VIRTUAL_MEMORY => memory::query(f, &p),
         NT_CREATE_EVENT => sync::create_event(f, &p),
         NT_SET_EVENT => sync::set_event(f, &p, true),
         NT_RESET_EVENT => sync::set_event(f, &p, false),
@@ -253,6 +261,8 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_CREATE_THREAD_EX => sync::create_thread_ex(f, p),
         sys::NT_RESUME_THREAD => sync::resume_thread(f, p),
         sys::NT_SUSPEND_THREAD => sync::suspend_thread(f, p),
+        sys::NT_GET_CONTEXT_THREAD => context::get(f, p),
+        sys::NT_SET_CONTEXT_THREAD => context::set(f, p),
         sys::NT_QUEUE_APC_THREAD => sync::queue_apc_thread(f, p),
         sys::NT_TEST_ALERT => sync::test_alert(f, p),
         sys::NT_QUERY_INFORMATION_THREAD => threadinfo::query_information_thread(f, p),
@@ -268,8 +278,34 @@ fn other_service(number: u32, f: &mut InterruptFrame, p: &Arc<Process>) -> SysRe
         sys::NT_REMOVE_IO_COMPLETION_EX => completion::remove_ex(f, p),
         sys::NT_CANCEL_IO_FILE => completion::cancel(f, p),
         sys::NT_CANCEL_IO_FILE_EX => completion::cancel_ex(f, p),
+        sys::NT_CANCEL_SYNCHRONOUS_IO_FILE => completion::cancel_synchronous(f, p),
+        sys::NT_LOCK_FILE => lock::lock_file(f, p),
+        sys::NT_UNLOCK_FILE => lock::unlock_file(f, p),
+        sys::NT_NOTIFY_CHANGE_DIRECTORY_FILE => notify::change_directory(f, p),
+        sys::NT_NOTIFY_CHANGE_KEY => notify::change_key(f, p),
+        sys::NT_LOCK_VIRTUAL_MEMORY => memory::lock(f, p),
+        sys::NT_UNLOCK_VIRTUAL_MEMORY => memory::unlock(f, p),
+        sys::NT_CREATE_JOB_OBJECT => job::create(f, p),
+        sys::NT_OPEN_JOB_OBJECT => job::open(f, p),
+        sys::NT_ASSIGN_PROCESS_TO_JOB_OBJECT => job::assign_process(f, p),
+        sys::NT_TERMINATE_JOB_OBJECT => job::terminate(f, p),
+        sys::NT_IS_PROCESS_IN_JOB => job::is_process_in(f, p),
+        sys::NT_QUERY_INFORMATION_JOB_OBJECT => job::query_information(f, p),
+        sys::NT_SET_INFORMATION_JOB_OBJECT => job::set_information(f, p),
+        sys::NT_QUERY_EVENT => state::event(f, p),
+        sys::NT_QUERY_MUTANT => state::mutant(f, p),
+        sys::NT_QUERY_SEMAPHORE => state::semaphore(f, p),
+        sys::NT_QUERY_TIMER => state::timer(f, p),
+        sys::NT_ALLOCATE_LOCALLY_UNIQUE_ID => state::allocate_luid(f),
+        sys::NT_OPEN_DIRECTORY_OBJECT => directory::open_directory(f, p),
+        sys::NT_QUERY_DIRECTORY_OBJECT => directory::query_directory(f, p),
+        sys::NT_OPEN_SYMBOLIC_LINK_OBJECT => directory::open_link(f, p),
+        sys::NT_QUERY_SYMBOLIC_LINK_OBJECT => directory::query_link(f, p),
         sys::NT_FLUSH_VIRTUAL_MEMORY => section::flush_virtual_memory(f, p),
         sys::NT_OPEN_PROCESS => process::open_process(f, p),
+        sys::NT_OPEN_THREAD => threadinfo::open_thread(f, p),
+        sys::NT_READ_VIRTUAL_MEMORY => memory::read_virtual_memory(f, p),
+        sys::NT_WRITE_VIRTUAL_MEMORY => memory::write_virtual_memory(f, p),
         sys::OP_GEN_RANDOM => system::gen_random(f, p),
         _ => Err(INVALID_SYSTEM_SERVICE),
     }
@@ -362,17 +398,10 @@ fn terminate_process(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
 
 fn terminate_thread(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
     let (h, status) = (arg(f, 0)?, arg(f, 1)? as NtStatus);
-    match object(p, h)? {
-        Object::Thread(t) => {
-            if !t.is_user() {
-                return Err(INVALID_HANDLE);
-            }
-            // The caller itself exits on its way back to user mode.
-            proc::kill_thread(&t, status);
-            Ok(SUCCESS)
-        }
-        _ => Err(OBJECT_TYPE_MISMATCH),
-    }
+    let t = threadinfo::thread_with(p, h, threadinfo::THREAD_TERMINATE)?;
+    // The caller itself exits on its way back to user mode.
+    proc::kill_thread(&t, status);
+    Ok(SUCCESS)
 }
 
 fn close(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
@@ -387,7 +416,7 @@ fn close(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
         }
         table.remove(h).ok_or(INVALID_HANDLE)?
     };
-    drop(object); // outside the handle-table lock
+    proc::handle_closed(p, object); // outside the handle-table lock
     Ok(SUCCESS)
 }
 
@@ -403,72 +432,6 @@ fn delay(f: &mut InterruptFrame) -> SysResult {
     if apc() {
         proc::apc::deliver(f, USER_APC);
         return Ok(USER_APC);
-    }
-    Ok(SUCCESS)
-}
-
-fn allocate(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    own_process(p, arg(f, 0)?)?;
-    let (base_ptr, zero_bits, size_ptr) = (arg(f, 1)?, arg(f, 2)?, arg(f, 3)?);
-    let (alloc_type, protect) = (arg(f, 4)? as u32, arg(f, 5)? as u32);
-    if zero_bits > 53 {
-        return Err(INVALID_PARAMETER);
-    }
-    let base = read::<u64>(base_ptr)?;
-    let size = read::<u64>(size_ptr)?;
-    let (b, s) = p.aspace.allocate(base, size, alloc_type, protect, Kind::Private)?;
-    write(base_ptr, b)?;
-    write(size_ptr, s)?;
-    Ok(SUCCESS)
-}
-
-fn free(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    own_process(p, arg(f, 0)?)?;
-    let (base_ptr, size_ptr, free_type) = (arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32);
-    let base = read::<u64>(base_ptr)?;
-    let size = read::<u64>(size_ptr)?;
-    let (b, s) = p.aspace.free(base, size, free_type)?;
-    write(base_ptr, b)?;
-    write(size_ptr, s)?;
-    Ok(SUCCESS)
-}
-
-fn protect(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    own_process(p, arg(f, 0)?)?;
-    let (base_ptr, size_ptr, new, old_ptr) = (arg(f, 1)?, arg(f, 2)?, arg(f, 3)? as u32, arg(f, 4)?);
-    let base = read::<u64>(base_ptr)?;
-    let size = read::<u64>(size_ptr)?;
-    read::<u32>(old_ptr)?; // must be valid before we change anything
-    let (b, s, old) = p.aspace.protect(base, size, new)?;
-    write(base_ptr, b)?;
-    write(size_ptr, s)?;
-    write(old_ptr, old)?;
-    Ok(SUCCESS)
-}
-
-/// NtQueryVirtualMemory(process, base, class, out, length, out length):
-/// class 0 (MemoryBasicInformation) only.
-fn query_memory(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
-    own_process(p, arg(f, 0)?)?;
-    let (base, class, out, len, out_len) = (arg(f, 1)?, arg(f, 2)?, arg(f, 3)?, arg(f, 4)?, arg(f, 5)?);
-    if class != 0 {
-        return Err(INVALID_INFO_CLASS);
-    }
-    if len < 48 {
-        return Err(INFO_LENGTH_MISMATCH);
-    }
-    let r = p.aspace.query(base).ok_or(INVALID_PARAMETER)?;
-    let mut b = [0u8; 48];
-    b[0..8].copy_from_slice(&r.base.to_le_bytes());
-    b[8..16].copy_from_slice(&r.allocation_base.to_le_bytes());
-    b[16..20].copy_from_slice(&r.allocation_protect.to_le_bytes());
-    b[24..32].copy_from_slice(&r.size.to_le_bytes());
-    b[32..36].copy_from_slice(&r.state.to_le_bytes());
-    b[36..40].copy_from_slice(&r.protect.to_le_bytes());
-    b[40..44].copy_from_slice(&r.kind.to_le_bytes());
-    crate::mm::uaccess::copy_to_user(out, &b)?;
-    if out_len != 0 {
-        write::<u64>(out_len, 48)?;
     }
     Ok(SUCCESS)
 }

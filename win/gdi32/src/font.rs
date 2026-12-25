@@ -13,6 +13,7 @@
 //! face emboldened (every advance one pixel wider), 612 and over the bold
 //! face when there is one. Synthetic italics slant by 0.338.
 
+use crate::xform::{floor, round};
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -31,6 +32,7 @@ const CACHE_BYTES: usize = 4 << 20;
 const MAX_REALIZED: usize = 48;
 
 const NONANTIALIASED_QUALITY: u8 = 3;
+const ANTIALIASED_QUALITY: u8 = 4;
 const FIXED_PITCH: u8 = 1;
 const FF_ROMAN: u8 = 0x10;
 const FF_SWISS: u8 = 0x20;
@@ -123,12 +125,27 @@ impl Log {
     }
 }
 
+/// Pixels per logical unit, as a DC's transform makes them.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Zoom {
+    pub x: f64,
+    pub y: f64,
+    /// Whether a font without an lfWidth is stretched with `x`: by a world
+    /// transform. Under map modes it keeps its shape (measured).
+    pub stretch: bool,
+}
+
+impl Zoom {
+    pub const NONE: Zoom = Zoom { x: 1.0, y: 1.0, stretch: false };
+}
+
 /// A font realized at a size: what GetTextMetrics reports and how its
 /// glyphs are drawn.
 pub struct Real {
     pub id: u32,
     pub key: [u8; 92],
     pub generation: u32,
+    pub zoom: Zoom,
     pub face: usize,
     /// Synthetic bold: one pixel more on every advance.
     pub emb: bool,
@@ -160,6 +177,17 @@ pub struct Real {
     pub brk: u16,
     pub pitch_family: u8,
     pub bilevel: bool,
+    /// The samples across and down that a pixel's shade is made of, which
+    /// GetCharABCWidths and GetGlyphOutline's metrics go by.
+    pub samples: (i64, i64),
+}
+
+/// The pixels (first, one after the last) that a range in 1/64 pixel
+/// touches with `n` samples each; at least one.
+pub fn pixels((lo, hi): (i64, i64), n: i64) -> (i64, i64) {
+    let first = ((lo * n + 31) >> 6).div_euclid(n);
+    let last = -(-((hi * n + 32) >> 6)).div_euclid(n);
+    (first, last.max(first + 1))
 }
 
 /// v / 65536 rounded half up (v a 16.16 product).
@@ -181,6 +209,16 @@ impl Real {
 
     pub fn scale_y(&self, v: i32) -> i32 {
         rnd16(i64::from(v) * self.sy)
+    }
+
+    /// A width in pixels in logical units.
+    pub fn logical_x(&self, px: i32) -> i32 {
+        round(f64::from(px) / self.zoom.x)
+    }
+
+    /// A height in pixels in logical units.
+    pub fn logical_y(&self, px: i32) -> i32 {
+        round(f64::from(px) / self.zoom.y)
     }
 
     pub fn style(&self) -> Style {
@@ -364,9 +402,10 @@ impl Fonts {
         Some((pick, w <= 500 && want - w > 150))
     }
 
-    /// The realization of LOGFONT `key` (cached).
-    pub fn realize(&mut self, key: &[u8; 92]) -> Option<Rc<Real>> {
-        if let Some(i) = self.real.iter().position(|r| r.key == *key && r.generation == self.generation) {
+    /// The realization of LOGFONT `key`, shown `zoom` times as large
+    /// (cached).
+    pub fn realize(&mut self, key: &[u8; 92], zoom: Zoom) -> Option<Rc<Real>> {
+        if let Some(i) = self.real.iter().position(|r| r.key == *key && r.zoom == zoom && r.generation == self.generation) {
             let r = self.real.remove(i);
             self.real.push(r.clone());
             return Some(r);
@@ -381,14 +420,20 @@ impl Fonts {
         } else {
             (i64::from(m.ascender), -i64::from(m.descender))
         };
+        // Logical units in 1/65536 pixel (never more than an unscaled size
+        // can be).
+        let fixed16 = |v: i64, zoom: f64| floor((v * 65536) as f64 * zoom + 0.5).min(1 << 47);
         let h = i64::from(log.height);
-        let mut sy = if h < 0 {
-            div_round(-h * 65536, upem)
-        } else if h == 0 {
-            div_round(16 * 65536, upem)
-        } else {
-            div_round(h * 65536, (wa + wd).max(1))
+        let size = |zoom: f64| {
+            if h < 0 {
+                div_round(fixed16(-h, zoom), upem)
+            } else if h == 0 {
+                div_round(fixed16(16, zoom), upem)
+            } else {
+                div_round(fixed16(h, zoom), (wa + wd).max(1))
+            }
         };
+        let mut sy = size(zoom.y);
         let mut ppem = rnd16(sy * upem);
         if ppem < 2 {
             ppem = 2;
@@ -408,7 +453,13 @@ impl Fonts {
             }
             if n > 0 { sum / n } else { upem / 2 }
         };
-        let sx = if log.width != 0 { div_round(i64::from(log.width).abs() * 65536, avg_units.max(1)) } else { sy };
+        let sx = if log.width != 0 {
+            div_round(fixed16(i64::from(log.width).abs(), zoom.x), avg_units.max(1))
+        } else if zoom.stretch && zoom.x != zoom.y {
+            size(zoom.x)
+        } else {
+            sy
+        };
         let ppem_x = rnd16(sx * upem).max(1);
         let sc = |v: i64, s: i64| rnd16(v * s);
         let ascent = sc(wa, sy);
@@ -436,6 +487,7 @@ impl Fonts {
             id: self.next_id,
             key: *key,
             generation: self.generation,
+            zoom,
             face: fi,
             emb,
             slant: if log.italic && !rec.italic { SLANT } else { 0.0 },
@@ -462,6 +514,12 @@ impl Fonts {
             brk: if m.has_os2 && m.break_char != 0 { m.break_char } else { 32 },
             pitch_family: family | TMPF_TRUETYPE | TMPF_VECTOR | if fixed { 0 } else { TMPF_FIXED_PITCH },
             bilevel: log.quality == NONANTIALIASED_QUALITY,
+            samples: match log.quality {
+                NONANTIALIASED_QUALITY => (1, 1),
+                ANTIALIASED_QUALITY => (4, 4),
+                // ClearType's (measured: right for 9 of 10 glyphs and more).
+                _ => (6, 5),
+            },
         };
         self.next_id += 1;
         let r = Rc::new(r);
@@ -502,7 +560,7 @@ impl Fonts {
 
     /// GetCharABCWidths for a glyph: from the control box of its outline
     /// at the whole pixel size (slanted for synthetic italics), each side
-    /// on the pixel whose centre it reaches; at least one pixel wide.
+    /// on the pixel one of whose samples it reaches; at least one pixel wide.
     pub fn abc(&self, r: &Real, gid: u16) -> (i32, u32, i32) {
         let face = self.face(r.face);
         let upem = face.upem();
@@ -511,13 +569,13 @@ impl Fonts {
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         for p in o.points() {
             let x = p.x * sx + r.slant * p.y * sy;
-            let v = opos_font_round(x * 64.0);
+            let v = floor(x * 64.0 + 0.5);
             lo = lo.min(v);
             hi = hi.max(v);
         }
-        let (left, right) = if lo > hi { (0, 0) } else { ((lo + 31).div_euclid(64), (hi + 32).div_euclid(64)) };
+        let (left, right) = if lo > hi { (0, 1) } else { pixels((lo, hi), r.samples.0) };
         let adv = self.advance(r, gid);
-        let mut b = (right - left).max(1) as i32;
+        let mut b = (right - left) as i32;
         let a = left as i32;
         let c = adv - a - b;
         if r.emb {
@@ -526,11 +584,4 @@ impl Fonts {
         }
         (a, b as u32, c)
     }
-}
-
-/// x rounded half up to a whole number.
-fn opos_font_round(x: f64) -> i64 {
-    let t = x + 0.5;
-    let i = t as i64;
-    if (i as f64) > t { i - 1 } else { i }
 }

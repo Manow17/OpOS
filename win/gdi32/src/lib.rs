@@ -2,18 +2,27 @@
 //! program's own process (the rasterization rules are `opos_gdi`'s, measured
 //! on Windows).
 //!
-//! * [`obj`]: pens, brushes, regions, palettes, fonts; GetObject,
+//! * [`obj`]: pens, brushes, regions, fonts; GetObject,
 //!   GetObjectType, DeleteObject, GetStockObject.
 //! * [`dc`]: memory DCs, the screen DC, window DCs (made by user32 on a
-//!   window's surface), attributes, coordinates, clipping, SaveDC.
-//! * [`draw`]: lines, rectangles, polygons, ellipses, regions filled and
-//!   framed, pixels.
+//!   window's surface), attributes, clipping, SaveDC.
+//! * [`coords`]: map modes, window and viewport, the world transform
+//!   ([`xform`] has the matrices).
+//! * [`device`]: pixel formats, gamma ramps, colour profiles: none.
+//! * [`draw`]: lines, Bézier curves, rectangles, polygons, regions filled
+//!   and framed, pixels; [`curved`]: ellipses, rounded rectangles, arcs;
+//!   [`paint`]: pixels, brushes and the painter under them; [`stroke`]: pens.
+//! * [`path`]: BeginPath to EndPath and what is done with a path.
 //! * [`blit`]: bitmaps and DIB sections, BitBlt and friends, DIB
-//!   conversion.
+//!   conversion; [`place`]: where a blit lands under a transform.
+//! * [`blend`]: GdiAlphaBlend, GdiTransparentBlt; [`gradient`]:
+//!   GdiGradientFill.
 //! * [`font`]: the faces (OpOS's own fonts, built in, and added ones),
 //!   font mapping, realized fonts and their metrics, the glyph cache.
-//! * [`text`]: TextOut and ExtTextOut, text extents and widths, font
-//!   queries, AddFontResource.
+//! * [`textout`]: TextOut and ExtTextOut; [`text`]: text extents and
+//!   widths, font queries, AddFontResource; [`fontinfo`]: outline text
+//!   metrics, placement, character sets; [`glyph`]: GetGlyphOutline.
+//! * [`palette`]: palettes; [`metafile`] and [`printing`]: there are none.
 //!
 //! All objects live in one handle table behind one lock ([`state`]).
 //! Drawing into a window surface records the changed rectangles; they go
@@ -24,15 +33,31 @@
 
 extern crate alloc;
 
+pub mod blend;
 pub mod blit;
+pub mod coords;
+pub mod curved;
 pub mod dc;
+pub mod device;
 pub mod draw;
 pub mod enumfont;
 pub mod font;
+pub mod fontinfo;
+pub mod glyph;
+pub mod gradient;
+pub mod metafile;
 pub mod obj;
+pub mod paint;
+pub mod palette;
+pub mod path;
+pub mod place;
+pub mod printing;
 pub mod state;
+pub mod stroke;
 pub mod sys;
 pub mod text;
+pub mod textout;
+pub mod xform;
 
 use opos_dllmem as _;
 use opos_dllrt as _;
@@ -71,6 +96,8 @@ unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
 #[global_allocator]
 static ALLOC: ProcessHeap = ProcessHeap;
 
+opos_dllmem::no_unwinding!();
+
 /// The DLL entry point.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) -> i32 {
@@ -95,13 +122,4 @@ pub extern "system" fn GdiSetBatchLimit(_limit: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn GdiGetBatchLimit() -> u32 {
     1
-}
-
-/// The personality routine that the prebuilt `compiler_builtins` names in
-/// the unwind data of its 128-bit division (it was built for unwinding).
-/// gdi32 is built with panic=abort, so nothing ever unwinds and this is
-/// never called.
-#[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3() -> i32 {
-    1 // ExceptionContinueSearch
 }

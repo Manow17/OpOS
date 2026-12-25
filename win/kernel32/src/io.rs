@@ -56,7 +56,7 @@ unsafe fn offset_of(ov: *const Overlapped) -> i64 {
 ///
 /// # Safety
 /// `ov` is the caller's OVERLAPPED.
-unsafe fn context_of(ov: *const Overlapped) -> usize {
+pub(crate) unsafe fn context_of(ov: *const Overlapped) -> usize {
     // SAFETY: as documented.
     if unsafe { (*ov).event } & 1 != 0 { 0 } else { ov as usize }
 }
@@ -165,11 +165,11 @@ pub unsafe extern "system" fn ReadFile(h: usize, buf: *mut u8, len: u32, read: *
 /// LPOVERLAPPED_COMPLETION_ROUTINE.
 type CompletionRoutine = unsafe extern "system" fn(u32, u32, *mut Overlapped);
 
-/// The APC routine of ReadFileEx and WriteFileEx (Windows'
-/// BasepIoCompletion): calls the caller's completion routine with the
+/// The APC routine of ReadFileEx, WriteFileEx and ReadDirectoryChangesW
+/// (Windows' BasepIoCompletion): calls the caller's completion routine with the
 /// error (0 unless the status is an error), the bytes moved and the
 /// OVERLAPPED (whose first field is the status block).
-unsafe extern "system" fn io_completion(routine: usize, iosb: *mut IoStatus, _reserved: usize) {
+pub(crate) unsafe extern "system" fn io_completion(routine: usize, iosb: *mut IoStatus, _reserved: usize) {
     // SAFETY: the kernel passes the status block it completed.
     let (status, n) = unsafe { ((*iosb).status as i32, (*iosb).information as u32) };
     let error = if nt_error(status) { from_status(status) } else { 0 };
@@ -264,6 +264,56 @@ pub extern "system" fn CancelIoEx(h: usize, overlapped: *mut Overlapped) -> i32 
     let mut iosb = IoStatus::default();
     // SAFETY: valid status block; the OVERLAPPED is only compared.
     let s = unsafe { nt::NtCancelIoFileEx(std_handle(h), overlapped as usize, &mut iosb) };
+    if s < 0 { fail(s) } else { 1 }
+}
+
+/// Ends what `thread` waits for on a file opened for synchronous I/O:
+/// ERROR_NOT_FOUND if there is nothing (reading a console's input cannot be
+/// ended).
+#[unsafe(no_mangle)]
+pub extern "system" fn CancelSynchronousIo(thread: usize) -> i32 {
+    let mut iosb = IoStatus::default();
+    // SAFETY: valid status block.
+    let s = unsafe { nt::NtCancelSynchronousIoFile(thread, 0, &mut iosb) };
+    if s < 0 { fail(s) } else { 1 }
+}
+
+/// Asks a device, or the file system for the FSCTL_ codes (device type 9).
+/// OpOS knows the pipes' codes and a few on files; every other one is
+/// ERROR_INVALID_FUNCTION or ERROR_INVALID_PARAMETER.
+///
+/// # Safety
+/// The buffers have the sizes given; `returned` is null or writable;
+/// `overlapped` is null or an OVERLAPPED that stays until the end.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn DeviceIoControl(device: usize, code: u32, input: *const u8, input_size: u32, output: *mut u8, output_size: u32, returned: *mut u32, overlapped: *mut Overlapped) -> i32 {
+    const FILE_DEVICE_FILE_SYSTEM: u32 = 9;
+    let device = std_handle(device);
+    let ask = |event: usize, context: usize, iosb: *mut IoStatus| {
+        // SAFETY: the caller's contract.
+        unsafe {
+            if code >> 16 == FILE_DEVICE_FILE_SYSTEM {
+                nt::NtFsControlFile(device, event, 0, context, iosb, code, input, input_size, output, output_size)
+            } else {
+                nt::NtDeviceIoControlFile(device, event, 0, context, iosb, code, input, input_size, output, output_size)
+            }
+        }
+    };
+    if !overlapped.is_null() {
+        // SAFETY: the caller's OVERLAPPED.
+        unsafe {
+            (*overlapped).status.status = STATUS_PENDING as usize;
+            let s = ask((*overlapped).event, context_of(overlapped), &mut (*overlapped).status);
+            return overlapped_result(s, overlapped, returned);
+        }
+    }
+    let mut iosb = IoStatus::default();
+    let s = ask(0, 0, &mut iosb);
+    let s = wait_pending(device, s, &iosb);
+    if !nt_error(s) && !returned.is_null() {
+        // SAFETY: the caller's out pointer. (A reply that was cut counts too.)
+        unsafe { returned.write(iosb.information as u32) };
+    }
     if s < 0 { fail(s) } else { 1 }
 }
 

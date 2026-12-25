@@ -274,6 +274,8 @@ fn update() {
     // (The threads first: who hears of a controller may count on it.)
     start_readers();
     for (what, p) in changes {
+        let name: Vec<u16> = p.name().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).filter(|&c| c != 0).collect();
+        crate::notify::hid_changed(&name, what == GIDC_ARRIVAL);
         if let Some(r) = STATE.with(|s| s.wants(p.usage)).filter(|r| r.flags & RIDEV_DEVNOTIFY != 0) {
             tell(&r, what, p.handle());
         }
@@ -318,6 +320,20 @@ unsafe extern "system" fn watch(_: usize) -> u32 {
         update();
     }
     0
+}
+
+/// Starts the thread that waits for controllers, unless it was started.
+fn start_watching(already: bool) {
+    if !already && !spawn(watch, 0) {
+        STATE.with(|s| s.watched = false);
+    }
+}
+
+/// Somebody wants to hear of controllers that come and go from now on
+/// (RegisterDeviceNotification).
+pub fn watch_devices() {
+    update();
+    start_watching(STATE.with(|s| core::mem::replace(&mut s.watched, true)));
 }
 
 /// What a controller's thread begins with: where the controller stood when
@@ -454,9 +470,7 @@ pub fn register(page: u16, usage: u16, flags: u32, window: usize) -> bool {
         let present: Vec<usize> = s.pads.iter().filter(|p| p.usage == usage).map(|p| p.handle()).collect();
         (present, core::mem::replace(&mut s.watched, true))
     });
-    if !watched && !spawn(watch, 0) {
-        STATE.with(|s| s.watched = false);
-    }
+    start_watching(watched);
     start_readers();
     // A window that asks to be told hears of the ones that are there, but
     // not for a whole page (measured).
@@ -474,12 +488,4 @@ pub fn input(raw: usize, command: u32, data: &mut [u8]) -> Option<u32> {
         let input = s.inputs.iter().find(|i| i.handle == raw)?;
         Some(copy(if command == RID_HEADER { &input.bytes[..HEADER] } else { &input.bytes }, data))
     })
-}
-
-/// The personality routine that the prebuilt `alloc` names in its unwind
-/// data (it was built for unwinding). user32 is built with panic=abort, so
-/// nothing ever unwinds and this is never called.
-#[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3() -> i32 {
-    1 // ExceptionContinueSearch
 }

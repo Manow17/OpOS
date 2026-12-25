@@ -1,6 +1,6 @@
-//! Icons and bitmaps from resources: LoadIcon, LoadImage, LoadBitmap,
-//! CreateIconIndirect, CopyImage, DestroyIcon, GetIconInfo, DrawIconEx and
-//! DrawIcon.
+//! Icons, cursors' pictures and bitmaps from resources (from files:
+//! iconfile.rs): LoadIcon, LoadImage, LoadBitmap, CreateIconIndirect,
+//! CopyImage, DestroyIcon, GetIconInfo, DrawIconEx and DrawIcon.
 //!
 //! An icon is kept by user32 as its pixels and its mask (an icon handle
 //! numbers it in a table). Measured on Windows 11 (win/tests/c/
@@ -11,18 +11,25 @@
 //! the hotspot in the middle; DrawIconEx with DI_NORMAL ANDs the mask and
 //! XORs the image, DI_MASK and DI_IMAGE copy one of them; LoadBitmap makes
 //! a bitmap of the screen's format (32 bits), LR_CREATEDIBSECTION a DIB
-//! section of the resource's own depth.
+//! section of the resource's own depth. And in win/tests/c/curown.c: a
+//! colour bitmap with any alpha is blended by it, the mask left out; an
+//! icon made of a mask alone (twice as high) comes back as one; the cursor
+//! a thread shows is destroyed when it takes another.
 
 use crate::sys::*;
 use alloc::vec;
 use alloc::vec::Vec;
+use opos_winabi::rawinput::{CURSOR_SIDE, CursorImage, IN_ADD_CURSOR, IN_READ_CURSOR, IN_REMOVE_CURSOR};
 
+const RT_CURSOR: usize = 1;
 const RT_BITMAP: usize = 2;
 const RT_ICON: usize = 3;
+const RT_GROUP_CURSOR: usize = 12;
 const RT_GROUP_ICON: usize = 14;
 const IMAGE_BITMAP: u32 = 0;
 const IMAGE_ICON: u32 = 1;
 const IMAGE_CURSOR: u32 = 2;
+const LR_LOADFROMFILE: u32 = 0x10;
 const LR_DEFAULTSIZE: u32 = 0x40;
 const LR_CREATEDIBSECTION: u32 = 0x2000;
 const LR_SHARED: u32 = 0x8000;
@@ -44,6 +51,7 @@ unsafe extern "system" {
     fn FindResourceExW(module: usize, ty: usize, name: usize, lang: u16) -> usize;
     fn LoadResource(module: usize, entry: usize) -> usize;
     fn SizeofResource(module: usize, entry: usize) -> u32;
+    fn GetModuleFileNameW(module: usize, name: *mut u16, size: u32) -> u32;
 }
 
 #[repr(C)]
@@ -78,14 +86,18 @@ unsafe extern "system" {
 }
 
 /// An icon (or cursor) user32 keeps.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Icon {
     pub w: i32,
     pub h: i32,
     hot: (i32, i32),
     is_icon: bool,
-    /// 0x00RRGGBB, top-down.
+    /// 0xAARRGGBB, top-down; without `alpha` AA is 0.
     pub color: Vec<u32>,
+    /// The picture has alpha: the mask does not count.
+    alpha: bool,
+    /// Made of a mask alone, whose lower half `color` is.
+    mono: bool,
     /// 1 where the icon is transparent, top-down.
     pub mask: Vec<u8>,
     /// Shared (LoadIcon, LR_SHARED): DestroyIcon leaves it.
@@ -93,6 +105,49 @@ pub struct Icon {
     /// Where a shared icon came from: (module, resource name or number,
     /// size).
     key: Option<(usize, Vec<u16>, i32, i32)>,
+    /// The kernel's number of it as a cursor (0: never shown).
+    shape: u32,
+    /// Destroyed while the thread showed it.
+    dying: bool,
+}
+
+impl Icon {
+    /// What a cursor of it looks like: premultiplied, at most
+    /// [`CURSOR_SIDE`] wide and high.
+    fn picture(&self) -> (i32, i32, (i32, i32), Vec<u32>) {
+        let side = CURSOR_SIDE as i32;
+        if self.w > side || self.h > side {
+            return scale_icon(self, self.w.min(side), self.h.min(side)).picture();
+        }
+        let of = |c: u32| {
+            let a = c >> 24;
+            let by = |s: u32| ((c >> s & 0xFF) * a / 255) << s;
+            a << 24 | by(16) | by(8) | by(0)
+        };
+        let px = self.color.iter().zip(&self.mask).map(|(&c, &m)| match (self.alpha, m, c) {
+            (true, ..) => of(c),
+            (false, 0, c) => 0xFF00_0000 | c,
+            (false, _, 0) => 0,
+            // It turns what is below round, which the screen cannot: a grey
+            // that shows on black and on white.
+            _ => 0xFF80_8080,
+        });
+        (self.w, self.h, self.hot, px.collect())
+    }
+
+    /// The icon as a cursor with this hot spot.
+    pub fn with_hot(self, hot: (i32, i32)) -> Self {
+        Self { hot, is_icon: false, ..self }
+    }
+
+    pub fn as_cursor(self) -> Self {
+        Self { is_icon: false, ..self }
+    }
+
+    /// The colours of an icon that a mask cuts out.
+    fn cut(w: i32, h: i32, color: Vec<u32>, mask: Vec<u8>) -> Self {
+        Self { w, h, hot: (w / 2, h / 2), is_icon: true, color, mask, ..Default::default() }
+    }
 }
 
 static ICONS: Lock<Vec<Option<Icon>>> = Lock::new(Vec::new());
@@ -110,7 +165,7 @@ fn index_of(h: usize) -> Option<usize> {
     Some(((h & 0x00FF_FFFF) - HANDLE_BASE) / 4)
 }
 
-fn add(icon: Icon) -> usize {
+pub fn add(icon: Icon) -> usize {
     ICONS.with(|t| {
         let i = match t.iter().position(Option::is_none) {
             Some(i) => i,
@@ -122,6 +177,72 @@ fn add(icon: Icon) -> usize {
         t[i] = Some(icon);
         handle_of(i)
     })
+}
+
+/// The icon whose shape as a cursor is `shape`.
+pub fn of_shape(shape: u32) -> Option<usize> {
+    ICONS.with(|t| t.iter().position(|e| e.as_ref().is_some_and(|i| i.shape == shape))).map(handle_of)
+}
+
+/// The kernel's number of icon `h` as a cursor; it gets the picture the
+/// first time.
+pub fn shape(h: usize) -> Option<u32> {
+    let i = get(h)?;
+    if i.shape != 0 {
+        return Some(i.shape);
+    }
+    let (w, ht, hot, px) = i.picture();
+    let image = CursorImage { width: w as u32, height: ht as u32, hot_x: hot.0 as u32, hot_y: hot.1 as u32, pixels: px.as_ptr() as u64 };
+    let shape = crate::input::call(IN_ADD_CURSOR, &image as *const _ as usize, 0, 0).ok()? as u32;
+    let kept = ICONS.with(|t| match t.get_mut(index_of(h)?) {
+        Some(Some(i)) if i.shape == 0 => {
+            i.shape = shape;
+            Some(shape)
+        }
+        // (Another thread was faster.)
+        Some(Some(i)) => Some(i.shape),
+        _ => None,
+    });
+    if kept != Some(shape) {
+        let _ = crate::input::call(IN_REMOVE_CURSOR, shape as usize, 0, 0);
+    }
+    kept
+}
+
+/// Another process's cursor (GetCursorInfo's handle).
+fn foreign(h: usize) -> Option<Icon> {
+    let shape = crate::cursor::others(h)? as usize;
+    let mut image = CursorImage::default();
+    let n = crate::input::call(IN_READ_CURSOR, shape, &mut image as *mut _ as usize, 0).ok()? as usize;
+    let mut px = vec![0u32; n];
+    image.pixels = px.as_mut_ptr() as u64;
+    crate::input::call(IN_READ_CURSOR, shape, &mut image as *mut _ as usize, n).ok()?;
+    for c in &mut px {
+        let a = *c >> 24;
+        if a != 0 {
+            let by = |s: u32| ((*c >> s & 0xFF) * 255 / a).min(255) << s;
+            *c = a << 24 | by(16) | by(8) | by(0);
+        }
+    }
+    let mask = px.iter().map(|&c| u8::from(c >> 24 == 0)).collect();
+    let hot = (image.hot_x as i32, image.hot_y as i32);
+    Some(Icon { hot, is_icon: false, alpha: true, ..Icon::cut(image.width as i32, image.height as i32, px, mask) })
+}
+
+/// Destroys icon `h` if it waited for that until the thread took another
+/// cursor.
+pub fn end_dying(h: usize) -> bool {
+    let shape = ICONS.with(|t| {
+        let e = t.get_mut(index_of(h)?)?;
+        if !e.as_ref()?.dying {
+            return None;
+        }
+        e.take().map(|i| i.shape)
+    });
+    if let Some(s) = shape {
+        let _ = crate::input::call(IN_REMOVE_CURSOR, s as usize, 0, 0);
+    }
+    shape.is_some()
 }
 
 /// A copy of icon `h`.
@@ -213,11 +334,14 @@ fn decode_dib(b: &[u8], rows: i32) -> Option<(i32, i32, Vec<u32>, usize, bool)> 
     Some((w, rows, px, bits_at + stride * rows as usize, alpha))
 }
 
-/// An icon from an RT_ICON resource's data.
-fn icon_from_dib(b: &[u8]) -> Option<Icon> {
+/// An icon from an RT_ICON resource's data; a cursor from RT_CURSOR's,
+/// which begins with the hot spot. (Pictures stored as PNG are not read.)
+pub fn icon_from_dib(b: &[u8], cursor: bool) -> Option<Icon> {
+    let hot = cursor.then(|| (i32::from(u16_at(b, 0)), i32::from(u16_at(b, 2))));
+    let b = if cursor { b.get(4..)? } else { b };
     let h2 = i32_at(b, 8).abs();
     let h = h2 / 2;
-    let (w, h, mut color, end, alpha) = decode_dib(b, h)?;
+    let (w, h, color, end, alpha) = decode_dib(b, h)?;
     // The AND mask follows, 1 bit a pixel, bottom-up.
     let stride = ((w as usize + 31) / 32) * 4;
     let mut mask = vec![0u8; (w * h) as usize];
@@ -229,46 +353,51 @@ fn icon_from_dib(b: &[u8]) -> Option<Icon> {
             }
         }
     }
-    if alpha {
-        // An image with alpha: transparent where alpha is low; colours
-        // premultiplied against black (what XOR then puts on the mask's
-        // cleared pixels).
-        for (c, m) in color.iter_mut().zip(mask.iter_mut()) {
-            let a = *c >> 24;
-            if a < 128 {
-                *m = 1;
-                *c = 0;
-            } else {
-                *m = 0;
-                *c &= 0xFF_FFFF;
-            }
-        }
-    }
-    Some(Icon { w, h, hot: (w / 2, h / 2), is_icon: true, color, mask, shared: false, key: None })
+    let icon = Icon { alpha, ..Icon::cut(w, h, color, mask) };
+    Some(match hot {
+        Some(hot) => Icon { hot, is_icon: false, ..icon },
+        None => icon,
+    })
 }
 
-/// The id of the image of group `g` that suits `cx x cy` best.
-fn pick(g: &[u8], cx: i32, cy: i32) -> Option<(u16, i32, i32)> {
-    let n = u16_at(g, 4) as usize;
-    let mut best: Option<(i64, u16, i32, i32)> = None;
-    for i in 0..n {
-        let e = 6 + i * 14;
-        let w = if g.get(e).copied()? == 0 { 256 } else { i32::from(g[e]) };
-        let h = if g[e + 1] == 0 { 256 } else { i32::from(g[e + 1]) };
-        let bpp = i64::from(u16_at(g, e + 6));
-        let id = u16_at(g, e + 12);
-        let (want_w, want_h) = if cx == 0 && cy == 0 { (w, h) } else { (cx, cy) };
+/// One image of a group.
+#[derive(Clone, Copy)]
+pub struct Image {
+    pub w: i32,
+    pub h: i32,
+    pub bpp: u16,
+    /// Its resource's number, or where it stands in a file.
+    pub id: u32,
+}
+
+/// The images of a group resource (GRPICONDIR; a cursor's entries have
+/// other sizes: words, the height the mask's too).
+pub fn images(g: &[u8], cursor: bool) -> Vec<Image> {
+    let of = |b: u8| if b == 0 { 256 } else { i32::from(b) };
+    let entries = g.get(6..).unwrap_or_default().chunks_exact(14).take(usize::from(u16_at(g, 4)));
+    let image = |e: &[u8]| {
+        let (w, h) = if cursor { (i32::from(u16_at(e, 0)), i32::from(u16_at(e, 2)) / 2) } else { (of(e[0]), of(e[1])) };
+        Image { w, h, bpp: u16_at(e, 6), id: u32::from(u16_at(e, 12)) }
+    };
+    entries.map(image).collect()
+}
+
+/// The images from the one that suits `cx x cy` best to the worst; for 0 x
+/// 0 as they come.
+pub fn by_fit(mut images: Vec<Image>, cx: i32, cy: i32) -> Vec<Image> {
+    if cx != 0 || cy != 0 {
         // Closest in size (a larger image preferred), then the deepest.
-        let d = i64::from((w - want_w).abs() + (h - want_h).abs()) * 2 + i64::from(w < want_w);
-        let score = d * 1000 - bpp;
-        if best.is_none_or(|b| score < b.0) {
-            best = Some((score, id, w, h));
-        }
-        if cx == 0 && cy == 0 {
-            break;
-        }
+        images.sort_by_key(|i| {
+            let d = i64::from((i.w - cx).abs() + (i.h - cy).abs()) * 2 + i64::from(i.w < cx);
+            d * 1000 - i64::from(i.bpp)
+        });
     }
-    best.map(|b| (b.1, b.2, b.3))
+    images
+}
+
+/// `icon` at the size asked for (0, 0: its own).
+pub fn sized(icon: &Icon, cx: i32, cy: i32) -> Icon {
+    scale_icon(icon, if cx == 0 { icon.w } else { cx }, if cy == 0 { icon.h } else { cy })
 }
 
 /// The resource name: (the units without the NUL, as a key; the units
@@ -292,10 +421,7 @@ fn name_ptr(name: usize, z: &[u16]) -> usize {
 
 fn scale_icon(src: &Icon, w: i32, h: i32) -> Icon {
     if src.w == w && src.h == h {
-        let mut c = src.clone();
-        c.shared = false;
-        c.key = None;
-        return c;
+        return Icon { shared: false, key: None, shape: 0, dying: false, ..src.clone() };
     }
     let mut color = vec![0u32; (w * h) as usize];
     let mut mask = vec![1u8; (w * h) as usize];
@@ -307,7 +433,8 @@ fn scale_icon(src: &Icon, w: i32, h: i32) -> Icon {
             mask[(y * w + x) as usize] = src.mask[(sy * src.w + sx) as usize];
         }
     }
-    Icon { w, h, hot: (src.hot.0 * w / src.w.max(1), src.hot.1 * h / src.h.max(1)), is_icon: src.is_icon, color, mask, shared: false, key: None }
+    let hot = (src.hot.0 * w / src.w.max(1), src.hot.1 * h / src.h.max(1));
+    Icon { hot, is_icon: src.is_icon, alpha: src.alpha, mono: src.mono, ..Icon::cut(w, h, color, mask) }
 }
 
 /// Whether the pixel (x, y) of an `n`-pixel system icon is on its symbol:
@@ -340,8 +467,11 @@ fn on_symbol(id: usize, n: i32, x: i32, y: i32) -> bool {
 
 /// A generic icon for LoadIcon(NULL, IDI_*): a rounded square in the
 /// theme's accent (the application's); red, blue or yellow circles with
-/// their symbols.
-fn system_icon(id: usize, size: i32) -> Option<Icon> {
+/// their symbols. It is drawn at its larger side and squeezed to the other.
+fn system_icon(id: usize, w: i32, h: i32) -> Option<Icon> {
+    if w < 1 || h < 1 {
+        return None;
+    }
     let color = match id {
         32512 | 32517 => opos_winabi::theme::ACCENT & 0xFF_FFFF,
         32513 => 0xD13438,
@@ -350,7 +480,7 @@ fn system_icon(id: usize, size: i32) -> Option<Icon> {
         32518 => 0x2F6FD6,
         _ => return None,
     };
-    let n = size;
+    let n = w.max(h);
     let mut px = vec![0u32; (n * n) as usize];
     let mut mask = vec![1u8; (n * n) as usize];
     let r = n / 2 - 1;
@@ -371,49 +501,56 @@ fn system_icon(id: usize, size: i32) -> Option<Icon> {
             }
         }
     }
-    Some(Icon { w: n, h: n, hot: (n / 2, n / 2), is_icon: true, color: px, mask, shared: true, key: Some((0, Vec::new(), id as i32, n)) })
+    Some(Icon { shared: true, key: Some((0, Vec::new(), id as i32, w)), ..scale_icon(&Icon::cut(n, n, px, mask), w, h) })
 }
 
-fn find_shared(module: usize, key: &[u16], id: usize, w: i32, h: i32) -> Option<usize> {
+fn find_shared(module: usize, key: &[u16], id: usize, w: i32, h: i32, icon: bool) -> Option<usize> {
     ICONS.with(|t| {
         t.iter().position(|e| {
-            e.as_ref().is_some_and(|i| i.shared && i.key.as_ref().is_some_and(|k| k.0 == module && (if key.is_empty() { k.1.is_empty() && k.2 == id as i32 } else { k.1 == key }) && i.w == w && i.h == h))
+            e.as_ref().is_some_and(|i| i.shared && i.is_icon == icon && i.key.as_ref().is_some_and(|k| k.0 == module && (if key.is_empty() { k.1.is_empty() && k.2 == id as i32 } else { k.1 == key }) && i.w == w && i.h == h))
         })
     })
     .map(handle_of)
 }
 
-/// Loads icon `name` of `module` at `cx x cy` (0, 0: the group's first
-/// image's size).
-unsafe fn load_icon(module: usize, name: usize, cx: i32, cy: i32, shared: bool, ansi: bool) -> usize {
+/// Loads icon (`icon`) or cursor `name` of `module` at `cx x cy` (0, 0: the
+/// group's first image's size).
+///
+/// # Safety
+/// `name` is a number or a terminated string.
+pub unsafe fn load(module: usize, name: usize, cx: i32, cy: i32, shared: bool, ansi: bool, icon: bool) -> usize {
     if module == 0 {
-        let size = if cx == 0 { CX_ICON } else { cx };
-        if let Some(h) = find_shared(0, &[], name, size, size) {
+        let w = if cx == 0 { CX_ICON } else { cx };
+        let h = if cy == 0 { w } else { cy };
+        if let Some(h) = find_shared(0, &[], name, w, h, true) {
             return h;
         }
-        return system_icon(name, size).map_or(0, add);
+        return system_icon(name, w, h).map_or(0, add);
     }
     // SAFETY: the caller's name.
     let (key, z) = unsafe { name_key(name, ansi) };
     let n = name_ptr(name, &z);
-    let Some(g) = resource(module, RT_GROUP_ICON, n) else {
+    let (group, single) = if icon { (RT_GROUP_ICON, RT_ICON) } else { (RT_GROUP_CURSOR, RT_CURSOR) };
+    let Some(g) = resource(module, group, n) else {
         // (Measured: ERROR_RESOURCE_TYPE_NOT_FOUND for a missing name.)
         set_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return 0;
     };
-    let Some((id, w, h)) = pick(g, cx, cy) else { return 0 };
-    let (tw, th) = if cx == 0 && cy == 0 { (w, h) } else { (cx, cy) };
+    let images = by_fit(images(g, !icon), cx, cy);
+    let Some(first) = images.first() else { return 0 };
+    let (tw, th) = if cx == 0 && cy == 0 { (first.w, first.h) } else { (cx, cy) };
     if shared {
-        if let Some(h) = find_shared(module, &key, name, tw, th) {
+        if let Some(h) = find_shared(module, &key, name, tw, th, icon) {
             return h;
         }
     }
-    let Some(data) = resource(module, RT_ICON, usize::from(id)) else {
+    if resource(module, single, first.id as usize).is_none() {
         set_error(ERROR_RESOURCE_NAME_NOT_FOUND);
         return 0;
-    };
-    let Some(icon) = icon_from_dib(data) else { return 0 };
-    let mut icon = scale_icon(&icon, tw, th);
+    }
+    // (The next one if the best cannot be read: a large PNG.)
+    let Some(found) = images.iter().find_map(|i| icon_from_dib(resource(module, single, i.id as usize)?, !icon)) else { return 0 };
+    let mut icon = scale_icon(&found, tw, th);
     if shared {
         icon.shared = true;
         icon.key = Some((module, key, name as i32, tw));
@@ -430,6 +567,12 @@ unsafe fn load_bitmap(module: usize, name: usize, flags: u32, ansi: bool) -> usi
         set_error(if module == 0 { ERROR_RESOURCE_TYPE_NOT_FOUND } else { ERROR_RESOURCE_NAME_NOT_FOUND });
         return 0;
     };
+    bitmap(b, None, flags)
+}
+
+/// A bitmap of a DIB: its header and colours, and its bits (None: right
+/// after those).
+pub fn bitmap(b: &[u8], bits: Option<&[u8]>, flags: u32) -> usize {
     let hs = u32_at(b, 0) as usize;
     let bpp = u16_at(b, 14);
     let compression = u32_at(b, 16);
@@ -439,7 +582,7 @@ unsafe fn load_bitmap(module: usize, name: usize, flags: u32, ansi: bool) -> usi
     }
     // A colour table comes before the bits at any depth.
     let bits_at = (hs + if compression == 3 { 12 } else { 0 }).saturating_add(used.saturating_mul(4));
-    let Some(bits) = b.get(bits_at..) else { return 0 };
+    let Some(bits) = bits.or(b.get(bits_at..)) else { return 0 };
     // SAFETY: the resource's header and bits.
     unsafe {
         if flags & LR_CREATEDIBSECTION != 0 {
@@ -465,13 +608,13 @@ unsafe fn load_bitmap(module: usize, name: usize, flags: u32, ansi: bool) -> usi
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn LoadIconW(module: usize, name: *const u16) -> usize {
     // SAFETY: forwarded.
-    unsafe { load_icon(module, name as usize, CX_ICON, CX_ICON, true, false) }
+    unsafe { load(module, name as usize, CX_ICON, CX_ICON, true, false, true) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn LoadIconA(module: usize, name: *const u8) -> usize {
     // SAFETY: forwarded.
-    unsafe { load_icon(module, name as usize, CX_ICON, CX_ICON, true, true) }
+    unsafe { load(module, name as usize, CX_ICON, CX_ICON, true, true, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -487,14 +630,21 @@ pub unsafe extern "system" fn LoadBitmapA(module: usize, name: *const u8) -> usi
 }
 
 unsafe fn load_image(module: usize, name: usize, ty: u32, cx: i32, cy: i32, flags: u32, ansi: bool) -> usize {
+    let own = |c: i32| if c == 0 && flags & LR_DEFAULTSIZE != 0 { CX_ICON } else { c };
+    if flags & LR_LOADFROMFILE != 0 && name >= 0x10000 {
+        // SAFETY: the caller's string.
+        let path = unsafe { name_key(name, ansi).1 };
+        return match ty {
+            IMAGE_BITMAP => crate::iconfile::load_bitmap(&path, flags),
+            _ => crate::iconfile::load_icon(&path, own(cx), own(cy)).map_or(0, |i| add(Icon { is_icon: ty == IMAGE_ICON, ..i })),
+        };
+    }
     match ty {
         IMAGE_BITMAP => unsafe { load_bitmap(module, name, flags, ansi) },
-        IMAGE_ICON => {
-            let (cx, cy) = if flags & LR_DEFAULTSIZE != 0 { (if cx == 0 { CX_ICON } else { cx }, if cy == 0 { CX_ICON } else { cy }) } else { (cx, cy) };
-            // SAFETY: forwarded.
-            unsafe { load_icon(module, name, cx, cy, flags & LR_SHARED != 0, ansi) }
-        }
-        IMAGE_CURSOR => crate::input::LoadCursorW(module, name),
+        // (The system's cursors have one size.)
+        IMAGE_CURSOR if module == 0 => unsafe { crate::cursor::LoadCursorW(0, name) },
+        // SAFETY: forwarded.
+        IMAGE_ICON | IMAGE_CURSOR => unsafe { load(module, name, own(cx), own(cy), flags & LR_SHARED != 0, ansi, ty == IMAGE_ICON) },
         _ => {
             set_error(ERROR_INVALID_PARAMETER);
             0
@@ -516,34 +666,56 @@ pub unsafe extern "system" fn LoadImageA(module: usize, name: *const u8, ty: u32
 
 #[unsafe(no_mangle)]
 pub extern "system" fn DestroyIcon(h: usize) -> i32 {
+    if crate::cursor::is_system(h) {
+        return 1; // (they stay)
+    }
+    let in_use = index_of(h).is_some() && crate::cursor::GetCursor() == h;
     let Some(i) = index_of(h) else {
         set_error(ERROR_INVALID_CURSOR_HANDLE);
         return 0;
     };
-    ICONS.with(|t| match t.get_mut(i) {
-        Some(e @ Some(_)) => {
-            if !e.as_ref().unwrap().shared {
-                *e = None;
-            }
-            1
+    let gone = ICONS.with(|t| {
+        let e = t.get_mut(i)?;
+        let icon = e.as_mut()?;
+        if icon.shared {
+            return Some((1, 0));
         }
-        _ => {
+        if in_use {
+            icon.dying = true;
+            return Some((0, 0));
+        }
+        e.take().map(|i| (1, i.shape))
+    });
+    match gone {
+        Some((answer, shape)) => {
+            if shape != 0 {
+                let _ = crate::input::call(IN_REMOVE_CURSOR, shape as usize, 0, 0);
+            }
+            answer
+        }
+        None => {
             set_error(ERROR_INVALID_CURSOR_HANDLE);
             0
         }
-    })
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CopyIcon(h: usize) -> usize {
-    get(h).map_or(0, |i| add(scale_icon(&i, i.w, i.h)))
+    if crate::cursor::is_system(h) {
+        return h; // (as good as a copy: nobody can destroy or change it)
+    }
+    get(h).or_else(|| foreign(h)).map_or(0, |i| add(scale_icon(&i, i.w, i.h)))
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn CopyImage(h: usize, ty: u32, cx: i32, cy: i32, flags: u32) -> usize {
     match ty {
         IMAGE_ICON | IMAGE_CURSOR => {
-            let Some(i) = get(h) else { return 0 };
+            if crate::cursor::is_system(h) {
+                return h;
+            }
+            let Some(i) = get(h).or_else(|| foreign(h)) else { return 0 };
             let (w, ht) = (if cx == 0 { i.w } else { cx }, if cy == 0 { i.h } else { cy });
             let n = add(scale_icon(&i, w, ht));
             if flags & LR_COPYDELETEORG != 0 {
@@ -596,7 +768,7 @@ pub struct IconInfo {
 /// `out` points at an ICONINFO.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetIconInfo(h: usize, out: *mut IconInfo) -> i32 {
-    let Some(i) = get(h) else {
+    let Some(i) = get(h).or_else(|| foreign(h)) else {
         set_error(ERROR_INVALID_CURSOR_HANDLE);
         return 0;
     };
@@ -604,18 +776,18 @@ pub unsafe extern "system" fn GetIconInfo(h: usize, out: *mut IconInfo) -> i32 {
         return 0;
     }
     let mono_stride = (((i.w + 15) / 16) * 2) as usize;
-    let mut m = vec![0u8; mono_stride * i.h as usize];
-    for y in 0..i.h as usize {
-        for x in 0..i.w as usize {
-            if i.mask[y * i.w as usize + x] != 0 {
-                m[y * mono_stride + x / 8] |= 0x80 >> (x % 8);
-            }
-        }
+    // (A mask alone has the image below it.)
+    let rows = if i.mono { 2 * i.h } else { i.h };
+    let mut m = vec![0u8; mono_stride * rows as usize];
+    let bits = i.mask.iter().map(|&m| m != 0).chain(i.color.iter().map(|&c| c != 0));
+    for (k, _) in bits.take((i.w * rows) as usize).enumerate().filter(|b| b.1) {
+        let (x, y) = (k % i.w as usize, k / i.w as usize);
+        m[y * mono_stride + x / 8] |= 0x80 >> (x % 8);
     }
     // SAFETY: the pixel arrays hold w x h values.
     unsafe {
-        let mask = CreateBitmap(i.w, i.h, 1, 1, m.as_ptr());
-        let color = CreateBitmap(i.w, i.h, 1, 32, i.color.as_ptr() as *const u8);
+        let mask = CreateBitmap(i.w, rows, 1, 1, m.as_ptr());
+        let color = if i.mono { 0 } else { CreateBitmap(i.w, i.h, 1, 32, i.color.as_ptr() as *const u8) };
         out.write(IconInfo { is_icon: i32::from(i.is_icon), x_hotspot: i.hot.0 as u32, y_hotspot: i.hot.1 as u32, mask, color });
     }
     1
@@ -649,10 +821,12 @@ pub unsafe extern "system" fn CreateIconIndirect(info: *const IconInfo) -> usize
         }
     };
     let Some((mw, mh, mpx)) = read(ii.mask) else { return 0 };
-    let (w, h, color, mask) = if ii.color != 0 {
+    let mut alpha = false;
+    let (w, h, color, mask): (i32, i32, Vec<u32>, Vec<u8>) = if ii.color != 0 {
         let Some((w, h, c)) = read(ii.color) else { return 0 };
         let mask = (0..(w * h) as usize).map(|k| u8::from(mpx.get(k).is_some_and(|&p| p & 0xFF_FFFF != 0))).collect();
-        (w, h, c.iter().map(|p| p & 0xFF_FFFF).collect(), mask)
+        alpha = c.iter().any(|p| p >> 24 != 0);
+        (w, h, c, mask)
     } else {
         // A monochrome icon: the mask above the image.
         let h = mh / 2;
@@ -661,11 +835,86 @@ pub unsafe extern "system" fn CreateIconIndirect(info: *const IconInfo) -> usize
         (mw, h, color, mask)
     };
     let hot = if ii.is_icon != 0 { (w / 2, h / 2) } else { (ii.x_hotspot as i32, ii.y_hotspot as i32) };
-    add(Icon { w, h, hot, is_icon: ii.is_icon != 0, color, mask, shared: false, key: None })
+    add(Icon { hot, is_icon: ii.is_icon != 0, alpha, mono: ii.color == 0, ..Icon::cut(w, h, color, mask) })
+}
+
+/// ICONINFOEXW and ICONINFOEXA: `N` bytes of names.
+#[repr(C)]
+pub struct IconInfoEx<T, const N: usize = 260> {
+    size: u32,
+    is_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    mask: usize,
+    color: usize,
+    id: u16,
+    module: [T; N],
+    name: [T; N],
+}
+
+/// The icon's bitmaps and where it was loaded from.
+fn info_ex(h: usize) -> Option<(IconInfo, u16, Vec<u16>, Vec<u16>)> {
+    let mut i = IconInfo { is_icon: 0, x_hotspot: 0, y_hotspot: 0, mask: 0, color: 0 };
+    // SAFETY: a valid out structure.
+    if unsafe { GetIconInfo(h, &mut i) } == 0 {
+        return None;
+    }
+    let (module, name, id) = get(h).and_then(|i| i.key).map_or((0, Vec::new(), 0), |k| (k.0, k.1, k.2));
+    let mut path = Vec::new();
+    if module != 0 {
+        path = vec![0u16; 260];
+        // SAFETY: the buffer's size.
+        let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), 260) } as usize;
+        path.truncate(n);
+    }
+    Some((i, if name.is_empty() { id as u16 } else { 0 }, path, name))
+}
+
+fn put_name<T: Copy + Default>(to: &mut [T; 260], from: impl Iterator<Item = T>) {
+    *to = [T::default(); 260];
+    for (t, f) in to[..259].iter_mut().zip(from) {
+        *t = f;
+    }
+}
+
+/// # Safety
+/// `out` points at an ICONINFOEXW.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetIconInfoExW(h: usize, out: *mut IconInfoEx<u16>) -> i32 {
+    // SAFETY: the caller's structure starts with its size.
+    if out.is_null() || unsafe { (*out).size } as usize != size_of::<IconInfoEx<u16>>() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some((i, id, module, name)) = info_ex(h) else { return 0 };
+    // SAFETY: the caller's structure, as its size says.
+    let o = unsafe { &mut *out };
+    (o.is_icon, o.x_hotspot, o.y_hotspot, o.mask, o.color, o.id) = (i.is_icon, i.x_hotspot, i.y_hotspot, i.mask, i.color, id);
+    put_name(&mut o.module, module.into_iter());
+    put_name(&mut o.name, name.into_iter());
+    1
+}
+
+/// # Safety
+/// `out` points at an ICONINFOEXA.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetIconInfoExA(h: usize, out: *mut IconInfoEx<u8>) -> i32 {
+    // SAFETY: the caller's structure starts with its size.
+    if out.is_null() || unsafe { (*out).size } as usize != size_of::<IconInfoEx<u8>>() {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some((i, id, module, name)) = info_ex(h) else { return 0 };
+    // SAFETY: the caller's structure, as its size says.
+    let o = unsafe { &mut *out };
+    (o.is_icon, o.x_hotspot, o.y_hotspot, o.mask, o.color, o.id) = (i.is_icon, i.x_hotspot, i.y_hotspot, i.mask, i.color, id);
+    put_name(&mut o.module, to_ansi(&module).into_iter());
+    put_name(&mut o.name, to_ansi(&name).into_iter());
+    1
 }
 
 /// A 32-bit DIB section in a memory DC holding `px` (`w x h`).
-unsafe fn dib_dc(w: i32, h: i32, px: impl Fn(usize) -> u32) -> (usize, usize, usize) {
+unsafe fn dib_dc(w: i32, h: i32, px: impl Fn(usize) -> u32) -> (usize, usize, usize, *mut u32) {
     let bi = BitmapInfoHeader { size: 40, width: w, height: -h, planes: 1, bits: 32, compression: 0, image_size: 0, xppm: 0, yppm: 0, used: 0, important: 0 };
     let mut p: *mut u8 = core::ptr::null_mut();
     // SAFETY: plain calls; the section holds w x h pixels.
@@ -679,16 +928,42 @@ unsafe fn dib_dc(w: i32, h: i32, px: impl Fn(usize) -> u32) -> (usize, usize, us
             }
         }
         let old = SelectObject(dc, bmp);
-        (dc, bmp, old)
+        (dc, bmp, old, p as *mut u32)
     }
 }
 
-unsafe fn free_dc(t: (usize, usize, usize)) {
+unsafe fn free_dc(t: (usize, usize, usize, *mut u32)) {
     // SAFETY: what `dib_dc` made.
     unsafe {
         SelectObject(t.0, t.2);
         DeleteObject(t.1);
         DeleteDC(t.0);
+    }
+}
+
+/// Draws an icon with alpha over what is there. (Measured: the image is
+/// multiplied and rounded down, what is below to the nearest.)
+fn blend(hdc: usize, [x, y, w, h]: [i32; 4], icon: &Icon) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let icon = scale_icon(icon, w, h);
+    // SAFETY: a memory DC made and freed here, its pixels in between; the
+    // caller's DC.
+    unsafe {
+        let m = dib_dc(w, h, |_| 0);
+        StretchBlt(m.0, 0, 0, w, h, hdc, x, y, w, h, SRCCOPY);
+        GdiFlush();
+        if !m.3.is_null() {
+            let below = core::slice::from_raw_parts_mut(m.3, (w * h) as usize);
+            for (d, &s) in below.iter_mut().zip(&icon.color) {
+                let a = s >> 24;
+                let by = |k: u32| ((s >> k & 0xFF) * a / 255 + ((*d >> k & 0xFF) * (255 - a) + 127) / 255).min(255) << k;
+                *d = by(16) | by(8) | by(0);
+            }
+        }
+        StretchBlt(hdc, x, y, w, h, m.0, 0, 0, w, h, SRCCOPY);
+        free_dc(m);
     }
 }
 
@@ -701,6 +976,10 @@ pub extern "system" fn DrawIconEx(hdc: usize, x: i32, y: i32, icon: usize, cx: i
     let w = if cx != 0 { cx } else if flags & DI_DEFAULTSIZE != 0 { CX_ICON } else { i.w };
     let h = if cy != 0 { cy } else if flags & DI_DEFAULTSIZE != 0 { CX_ICON } else { i.h };
     let what = if flags & 3 == 0 { 3 } else { flags & 3 };
+    if i.alpha && what == DI_MASK | DI_IMAGE {
+        blend(hdc, [x, y, w, h], &i);
+        return 1;
+    }
     // SAFETY: memory DCs made and freed here; the caller's DC.
     unsafe {
         GdiFlush();
@@ -710,7 +989,7 @@ pub extern "system" fn DrawIconEx(hdc: usize, x: i32, y: i32, icon: usize, cx: i
             free_dc(m);
         }
         if what & DI_IMAGE != 0 {
-            let c = dib_dc(i.w, i.h, |k| i.color[k]);
+            let c = dib_dc(i.w, i.h, |k| i.color[k] & 0xFF_FFFF);
             StretchBlt(hdc, x, y, w, h, c.0, 0, 0, i.w, i.h, if what & DI_MASK != 0 { SRCINVERT } else { SRCCOPY });
             free_dc(c);
         }
@@ -729,11 +1008,20 @@ pub extern "system" fn DrawIcon(hdc: usize, x: i32, y: i32, icon: usize) -> i32 
 /// The bit arrays hold the sizes the arguments give.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn CreateIcon(_module: usize, w: i32, h: i32, planes: u8, bpp: u8, and: *const u8, xor: *const u8) -> usize {
+    // SAFETY: the caller's bits.
+    unsafe { from_bits(w, h, u32::from(planes) * u32::from(bpp), and, xor, None) }
+}
+
+/// An icon, or a cursor with its hot spot, from a mask and an image of
+/// `depth` bits a pixel.
+///
+/// # Safety
+/// The bit arrays hold what the size asks for.
+pub unsafe fn from_bits(w: i32, h: i32, depth: u32, and: *const u8, xor: *const u8, hot: Option<(i32, i32)>) -> usize {
     if w <= 0 || h <= 0 || and.is_null() || xor.is_null() {
         return 0;
     }
     let mstride = (((w + 15) / 16) * 2) as usize;
-    let depth = u32::from(planes) * u32::from(bpp);
     let cstride = (((w as u32 * depth + 15) / 16) * 2) as usize;
     let mut color = vec![0u32; (w * h) as usize];
     let mut mask = vec![0u8; (w * h) as usize];
@@ -760,5 +1048,9 @@ pub unsafe extern "system" fn CreateIcon(_module: usize, w: i32, h: i32, planes:
             }
         }
     }
-    add(Icon { w, h, hot: (w / 2, h / 2), is_icon: true, color, mask, shared: false, key: None })
+    let icon = Icon { mono: depth == 1, ..Icon::cut(w, h, color, mask) };
+    add(match hot {
+        Some(hot) => Icon { hot, is_icon: false, ..icon },
+        None => icon,
+    })
 }

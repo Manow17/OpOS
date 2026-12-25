@@ -1,14 +1,19 @@
-//! OpOS's rpcrt4.dll: UUIDs.
+//! OpOS's rpcrt4.dll: UUIDs, and what DLLs of COM proxies need to load.
+//!
+//! * `uuid.rs`: UUIDs and their strings;
+//! * `proxy.rs`: the imports of proxy DLLs;
+//! * `sys.rs`: imports, the lock.
+//!
+//! Left out: remote procedure calls themselves.
 
 #![no_std]
 
-extern crate alloc;
+mod proxy;
+mod sys;
+mod uuid;
 
 use opos_dllmem as _;
 use opos_dllrt as _;
-
-#[global_allocator]
-static ALLOC: opos_dllmem::ProcessHeap = opos_dllmem::ProcessHeap;
 
 /// The DLL entry point.
 #[unsafe(no_mangle)]

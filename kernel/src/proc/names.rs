@@ -1,6 +1,6 @@
 //! Named synchronisation objects: the `\BaseNamedObjects` directory.
 //!
-//! Events, mutants, semaphores, timers and sections share one namespace,
+//! Events, mutants, semaphores, timers, sections and jobs share one namespace,
 //! as on Windows (where `Global\` and `Local\` lead to the same directory
 //! when there is one session). The directory holds weak references: a name
 //! lasts while its object does. For a section that is while a handle to it
@@ -10,6 +10,7 @@
 
 use super::event::Event;
 use super::handle::Object;
+use super::job::JobHandle;
 use super::sync::{Mutant, Semaphore, Timer};
 use crate::ntstatus::*;
 use crate::syscall::section::{SectionHandle, SectionObject};
@@ -25,6 +26,8 @@ enum Entry {
     Timer(Weak<Timer>),
     /// Held by the section's handles only (views hold its data).
     Section(Weak<SectionObject>),
+    /// Held by the job's handles only (its processes hold the job).
+    Job(Weak<JobHandle>),
 }
 
 impl Entry {
@@ -36,6 +39,7 @@ impl Entry {
             Entry::Timer(w) => Object::Timer(w.upgrade()?),
             // A new handle: the caller sets its access.
             Entry::Section(w) => Object::Section(Arc::new(SectionHandle { object: w.upgrade()?, access: 0 })),
+            Entry::Job(w) => Object::Job(w.upgrade()?),
         })
     }
 
@@ -48,6 +52,19 @@ impl Entry {
             Entry::Semaphore(w) => w.strong_count() > 0,
             Entry::Timer(w) => w.strong_count() > 0,
             Entry::Section(w) => w.strong_count() > 0,
+            Entry::Job(w) => w.strong_count() > 0,
+        }
+    }
+
+    /// The name Windows has for the kind.
+    fn kind_name(&self) -> &'static str {
+        match self {
+            Entry::Event(_) => "Event",
+            Entry::Mutant(_) => "Mutant",
+            Entry::Semaphore(_) => "Semaphore",
+            Entry::Timer(_) => "Timer",
+            Entry::Section(_) => "Section",
+            Entry::Job(_) => "Job",
         }
     }
 
@@ -58,6 +75,7 @@ impl Entry {
             Object::Semaphore(s) => Entry::Semaphore(Arc::downgrade(s)),
             Object::Timer(t) => Entry::Timer(Arc::downgrade(t)),
             Object::Section(s) => Entry::Section(Arc::downgrade(&s.object)),
+            Object::Job(j) => Entry::Job(Arc::downgrade(j)),
             _ => return None,
         })
     }
@@ -71,6 +89,7 @@ pub enum Kind {
     Semaphore,
     Timer,
     Section,
+    Job,
 }
 
 fn kind_of(o: &Object) -> Option<Kind> {
@@ -80,6 +99,7 @@ fn kind_of(o: &Object) -> Option<Kind> {
         Object::Semaphore(_) => Kind::Semaphore,
         Object::Timer(_) => Kind::Timer,
         Object::Section(_) => Kind::Section,
+        Object::Job(_) => Kind::Job,
         _ => return None,
     })
 }
@@ -110,7 +130,7 @@ pub fn parse(path: &str) -> Result<&str, NtStatus> {
     Ok(rest)
 }
 
-fn same_name(a: &str, b: &str, case_insensitive: bool) -> bool {
+pub(super) fn same_name(a: &str, b: &str, case_insensitive: bool) -> bool {
     if case_insensitive {
         a.len() == b.len() && a.chars().zip(b.chars()).all(|(x, y)| x == y || x.to_uppercase().eq(y.to_uppercase()))
     } else {
@@ -161,6 +181,35 @@ pub fn create(name: &str, case_insensitive: bool, open_if: bool, kind: Kind, mak
     let entry = Entry::of(&o).ok_or(OBJECT_TYPE_MISMATCH)?;
     dir.push((owned, entry));
     Ok((o, false))
+}
+
+/// The names and kinds of the named objects after the first `skip`, until they
+/// take `most` bytes; and whether there are more.
+pub fn list(skip: usize, most: usize) -> (Vec<(String, &'static str)>, bool) {
+    /// About what a pair in the answer takes.
+    const COST: usize = 40;
+    let mut dir = DIRECTORY.lock();
+    dir.retain(|(_, e)| e.alive());
+    let mut rest = dir.iter().skip(skip).peekable();
+    let (mut found, mut bytes) = (Vec::new(), 0);
+    while bytes < most
+        && let Some((name, e)) = rest.next()
+    {
+        bytes += name.len() + COST;
+        found.push((String::from(shown(name)), e.kind_name()));
+    }
+    (found, rest.peek().is_some())
+}
+
+/// The kind of the object that [`list`] calls `name`, of any case.
+pub fn kind_name(name: &str) -> Option<&'static str> {
+    let dir = DIRECTORY.lock();
+    dir.iter().find(|(n, e)| e.alive() && same_name(shown(n), name, true)).map(|(_, e)| e.kind_name())
+}
+
+/// The name of a directory's entry in the directory.
+fn shown(key: &str) -> &str {
+    key.strip_prefix(GLOBAL).unwrap_or(key)
 }
 
 /// Named objects alive (for the self-tests).

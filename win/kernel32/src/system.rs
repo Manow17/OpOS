@@ -82,12 +82,12 @@ pub extern "system" fn OutputDebugStringW(s: *const u16) {
     opos_dllrt::debug_print(buf.as_str());
 }
 
-fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult {
+pub(crate) fn cpuid(leaf: u32, sub: u32) -> core::arch::x86_64::CpuidResult {
     // SAFETY: CPUID is available on every x86-64 CPU.
     core::arch::x86_64::__cpuid_count(leaf, sub)
 }
 
-fn xgetbv0() -> u64 {
+pub(crate) fn xgetbv0() -> u64 {
     let (lo, hi): (u32, u32);
     // SAFETY: only called when the CPU reports OSXSAVE.
     unsafe { core::arch::asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
@@ -192,144 +192,6 @@ pub unsafe extern "system" fn GetNativeSystemInfo(info: *mut SystemInfo) {
     unsafe { GetSystemInfo(info) };
 }
 
-/// The processors the process may run on (the PEB's mask) and the
-/// processors there are. The process handle is not looked at: only this
-/// process's can be asked.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetProcessAffinityMask(_process: usize, process_mask: *mut usize, system_mask: *mut usize) -> i32 {
-    // SAFETY: PEB fields.
-    let (n, mask) = unsafe { ((peb().add(P::NUMBER_OF_PROCESSORS) as *const u32).read(), (peb().add(P::ACTIVE_PROCESS_AFFINITY_MASK) as *const usize).read()) };
-    let all = if n >= usize::BITS { usize::MAX } else { (1usize << n) - 1 };
-    if process_mask.is_null() || system_mask.is_null() {
-        crate::error::SetLastError(crate::error::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    // SAFETY: the caller's out pointers.
-    unsafe {
-        process_mask.write(mask);
-        system_mask.write(all);
-    }
-    1
-}
-
-const RELATION_NUMA_NODE: u32 = 1;
-const RELATION_PROCESSOR_PACKAGE: u32 = 3;
-const RELATION_GROUP: u32 = 4;
-const RELATION_NUMA_NODE_EX: u32 = 6;
-const RELATION_ALL: u32 = 0xFFFF;
-/// The relations Windows knows (RelationProcessorCore to
-/// RelationProcessorModule, and RelationAll).
-const RELATION_LAST: u32 = 7;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const ERROR_GEN_FAILURE: u32 = 31;
-const ERROR_NOACCESS: u32 = 998;
-
-/// The SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entry for `relation` on a
-/// machine with `n` processors, and its size; None for a relation not
-/// answered. Every entry starts with Relationship and Size.
-fn processor_entry(relation: u32, n: u32) -> Option<([u8; 80], usize)> {
-    let all = if n >= u64::BITS { u64::MAX } else { (1u64 << n) - 1 };
-    let mut e = [0u8; 80];
-    let (kind, size) = match relation {
-        // GROUP_RELATIONSHIP: MaximumGroupCount and ActiveGroupCount (1),
-        // 20 reserved bytes, then PROCESSOR_GROUP_INFO at 32:
-        // MaximumProcessorCount, ActiveProcessorCount, 38 reserved bytes,
-        // ActiveProcessorMask at 72.
-        RELATION_GROUP => {
-            e[8] = 1;
-            e[10..12].copy_from_slice(&1u16.to_le_bytes());
-            e[32] = n.min(64) as u8;
-            e[33] = n.min(64) as u8;
-            e[72..80].copy_from_slice(&all.to_le_bytes());
-            (RELATION_GROUP, 80)
-        }
-        // PROCESSOR_RELATIONSHIP (Flags, EfficiencyClass, 20 reserved
-        // bytes) and NUMA_NODE_RELATIONSHIP (NodeNumber 0, 18 reserved
-        // bytes) both end with GroupCount at 30 and one GROUP_AFFINITY at
-        // 32: the mask, then the group (0). RelationNumaNodeEx answers with
-        // RelationNumaNode entries, as on Windows.
-        RELATION_PROCESSOR_PACKAGE | RELATION_NUMA_NODE | RELATION_NUMA_NODE_EX => {
-            e[30..32].copy_from_slice(&1u16.to_le_bytes());
-            e[32..40].copy_from_slice(&all.to_le_bytes());
-            (if relation == RELATION_PROCESSOR_PACKAGE { RELATION_PROCESSOR_PACKAGE } else { RELATION_NUMA_NODE }, 48)
-        }
-        _ => return None,
-    };
-    e[0..4].copy_from_slice(&kind.to_le_bytes());
-    e[4..8].copy_from_slice(&(size as u32).to_le_bytes());
-    Some((e, size))
-}
-
-/// The processors' layout, for three relations: RelationGroup, one
-/// processor group holding every processor (Windows too has a single group
-/// on machines with up to 64 processors); RelationNumaNode(Ex), one node
-/// (OpOS does not tell memory nodes apart); RelationProcessorPackage, one
-/// package holding every processor (the machine's topology is not read, so
-/// a machine with several sockets is still described as one; the count of
-/// processors, which is what the C++ library's hardware_concurrency adds
-/// up, is right). Cores, caches, dies, modules and RelationAll would need
-/// that topology: they fail with ERROR_CALL_NOT_IMPLEMENTED.
-///
-/// The length rules are Windows's (measured): no `length` is
-/// ERROR_INVALID_PARAMETER; a relation that does not exist is
-/// ERROR_GEN_FAILURE with a length of 0; a buffer too short is
-/// ERROR_INSUFFICIENT_BUFFER with the length needed, and nothing written; a
-/// null buffer long enough is ERROR_NOACCESS. Success leaves the last
-/// error alone.
-///
-/// # Safety
-/// `buffer` is null or has `*length` writable bytes; `length` is null or
-/// writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetLogicalProcessorInformationEx(relation: u32, buffer: *mut u8, length: *mut u32) -> i32 {
-    if length.is_null() {
-        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if relation > RELATION_LAST && relation != RELATION_ALL {
-        // SAFETY: the caller's length.
-        unsafe { length.write(0) };
-        SetLastError(ERROR_GEN_FAILURE);
-        return 0;
-    }
-    // SAFETY: a PEB field.
-    let n = unsafe { (peb().add(P::NUMBER_OF_PROCESSORS) as *const u32).read() };
-    let Some((entry, size)) = processor_entry(relation, n) else {
-        SetLastError(crate::error::ERROR_CALL_NOT_IMPLEMENTED);
-        return 0;
-    };
-    // SAFETY: the caller's length.
-    if (unsafe { length.read() } as usize) < size {
-        // SAFETY: as above.
-        unsafe { length.write(size as u32) };
-        SetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    if buffer.is_null() {
-        SetLastError(ERROR_NOACCESS);
-        return 0;
-    }
-    // SAFETY: the caller's buffer has room (checked above), and its length.
-    unsafe {
-        core::ptr::copy_nonoverlapping(entry.as_ptr(), buffer, size);
-        length.write(size as u32);
-    }
-    1
-}
-
-/// Setting the mask it already has succeeds; restricting a process to
-/// fewer processors is not supported.
-#[unsafe(no_mangle)]
-pub extern "system" fn SetProcessAffinityMask(_process: usize, mask: usize) -> i32 {
-    // SAFETY: a PEB field.
-    let current = unsafe { (peb().add(P::ACTIVE_PROCESS_AFFINITY_MASK) as *const usize).read() };
-    if mask == current {
-        return 1;
-    }
-    crate::error::SetLastError(crate::error::ERROR_CALL_NOT_IMPLEMENTED);
-    0
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn GetSystemTimeAsFileTime(ft: *mut u64) {
     let mut t = 0u64;
@@ -381,170 +243,24 @@ pub extern "system" fn GetTickCount() -> u32 {
     GetTickCount64() as u32
 }
 
-/// OSVERSIONINFOEXW.
-#[repr(C)]
-pub struct OsVersionInfo {
-    size: u32,
-    major: u32,
-    minor: u32,
-    build: u32,
-    platform: u32,
-    csd: [u16; 128],
-    sp_major: u16,
-    sp_minor: u16,
-    suite: u16,
-    product_type: u8,
-    reserved: u8,
-}
-
-/// GetVersion/GetVersionEx report what Windows 10 reports to programs that
-/// do not declare Windows 10 support in a manifest: 6.2, build 9200.
-const COMPAT_VERSION: (u32, u32, u32) = (6, 2, 9200);
-
+/// The time since the start in 100 ns units, without time asleep (OpOS never
+/// sleeps).
+///
+/// # Safety
+/// `time` is null or writable.
 #[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetVersionExW(info: *mut OsVersionInfo) -> i32 {
-    // SAFETY: the caller's structure with its size filled in.
-    unsafe {
-        let size = (*info).size;
-        if size != 276 && size != 284 {
-            crate::error::SetLastError(122); // ERROR_INSUFFICIENT_BUFFER
-            return 0;
-        }
-        (*info).major = COMPAT_VERSION.0;
-        (*info).minor = COMPAT_VERSION.1;
-        (*info).build = COMPAT_VERSION.2;
-        (*info).platform = 2;
-        (*info).csd = [0; 128];
-        if size == 284 {
-            (*info).sp_major = 0;
-            (*info).sp_minor = 0;
-            (*info).suite = 0x100; // VER_SUITE_SINGLEUSERTS
-            (*info).product_type = 1; // VER_NT_WORKSTATION
-            (*info).reserved = 0;
-        }
-    }
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetVersion() -> u32 {
-    COMPAT_VERSION.2 << 16 | COMPAT_VERSION.1 << 8 | COMPAT_VERSION.0
-}
-
-// ---------------------------------------------------------- calendar time ----
-
-const TICKS_PER_DAY: u64 = 864_000_000_000;
-const TICKS_PER_MS: u64 = 10_000;
-/// Days from 1601-01-01 (where FILETIME starts) to 1970-01-01.
-const DAYS_1601_TO_1970: i64 = 134_774;
-
-/// SYSTEMTIME.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct SystemTime {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    milliseconds: u16,
-}
-
-/// The proleptic Gregorian date of a day count from 1970-01-01.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(month <= 2), month, day)
-}
-
-/// The day count from 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 });
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-fn system_time_of(ticks: u64) -> SystemTime {
-    let days = ticks / TICKS_PER_DAY;
-    let (y, m, d) = civil_from_days(days as i64 - DAYS_1601_TO_1970);
-    let in_day = ticks % TICKS_PER_DAY;
-    let ms = in_day / TICKS_PER_MS;
-    SystemTime {
-        year: y as u16,
-        month: m as u16,
-        // 1601-01-01 was a Monday.
-        day_of_week: ((days + 1) % 7) as u16,
-        day: d as u16,
-        hour: (ms / 3_600_000) as u16,
-        minute: (ms / 60_000 % 60) as u16,
-        second: (ms / 1000 % 60) as u16,
-        milliseconds: (ms % 1000) as u16,
-    }
-}
-
-/// Converts a FILETIME to a SYSTEMTIME; fails for times before 1601 and
-/// after the year 30827.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn FileTimeToSystemTime(ft: *const u64, st: *mut SystemTime) -> i32 {
-    // SAFETY: the caller's FILETIME (4-byte aligned) and SYSTEMTIME.
-    let ticks = unsafe { ft.read_unaligned() };
-    if ticks >= 1 << 63 {
+pub unsafe extern "system" fn QueryUnbiasedInterruptTime(time: *mut u64) -> i32 {
+    if time.is_null() {
         SetLastError(crate::error::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // SAFETY: as above.
-    unsafe { st.write_unaligned(system_time_of(ticks)) };
-    1
-}
-
-/// Converts a SYSTEMTIME to a FILETIME; fails for a date that does not
-/// exist (the day of the week is ignored).
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn SystemTimeToFileTime(st: *const SystemTime, ft: *mut u64) -> i32 {
-    // SAFETY: the caller's SYSTEMTIME.
-    let t = unsafe { st.read_unaligned() };
-    let (y, m, d) = (i64::from(t.year), u32::from(t.month), u32::from(t.day));
-    if !(1601..=30_827).contains(&y) || !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) || t.hour > 23 || t.minute > 59 || t.second > 59 || t.milliseconds > 999 {
-        SetLastError(crate::error::ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    let days = (days_from_civil(y, m, d) + DAYS_1601_TO_1970) as u64;
-    let ms = ((u64::from(t.hour) * 60 + u64::from(t.minute)) * 60 + u64::from(t.second)) * 1000 + u64::from(t.milliseconds);
-    // SAFETY: the caller's FILETIME.
-    unsafe { ft.write_unaligned(days * TICKS_PER_DAY + ms * TICKS_PER_MS) };
-    1
-}
-
-/// The current UTC date and time.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetSystemTime(st: *mut SystemTime) {
-    let mut t = 0u64;
-    // SAFETY: a valid out pointer; the caller's SYSTEMTIME.
+    let (mut c, mut f) = (0i64, 0i64);
+    // SAFETY: valid out pointers, and the caller's contract.
     unsafe {
-        nt::NtQuerySystemTime(&mut t);
-        st.write_unaligned(system_time_of(t));
+        nt::NtQueryPerformanceCounter(&mut c, &mut f);
+        time.write_unaligned((c as u128 * 10_000_000 / f.max(1) as u128) as u64);
     }
+    1
 }
 
 /// The clock is not adjusted: 15.625 ms ticks (the Windows default), and
@@ -558,11 +274,4 @@ pub unsafe extern "system" fn GetSystemTimeAdjustment(adjustment: *mut u32, incr
         disabled.write(1);
     }
     1
-}
-
-/// The local date and time: OpOS has no time zones, so UTC.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn GetLocalTime(st: *mut SystemTime) {
-    // SAFETY: forwarded.
-    unsafe { GetSystemTime(st) };
 }

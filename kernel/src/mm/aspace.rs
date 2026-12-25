@@ -26,6 +26,8 @@
 //! lock in fixed-size batches and done after it, so freeing memory never
 //! needs to allocate any.
 
+mod resident;
+
 use super::vmm::{self, ADDR_MASK, Cache, flags::*};
 use super::{HHDM, PAGE_SIZE, pmm};
 use crate::ntstatus::*;
@@ -56,6 +58,11 @@ pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_DECOMMIT: u32 = 0x4000;
 pub const MEM_RELEASE: u32 = 0x8000;
+const MEM_RESET: u32 = 0x8_0000;
+const MEM_TOP_DOWN: u32 = 0x10_0000;
+const MEM_RESET_UNDO: u32 = 0x100_0000;
+const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+const LARGE_PAGE: u64 = 0x20_0000;
 
 pub mod prot {
     pub const NOACCESS: u32 = 0x01;
@@ -79,6 +86,8 @@ const COMMITTED: u8 = 0x80;
 const PROT_INDEX: u8 = 0x0F;
 const UNCACHED: u8 = 0x10;
 const COMBINED: u8 = 0x20;
+/// The page is locked in memory ([`AddressSpace::lock_pages`]).
+const LOCKED: u8 = 0x40;
 /// Software bit in a non-present entry: the frame is still owned by this
 /// page, which is PAGE_NOACCESS right now, or about to change its cache kind
 /// (contents are kept). The entry's cache bits say how it was mapped.
@@ -241,8 +250,8 @@ struct Region {
     start: u64,
     end: u64,
     kind: Kind,
-    /// Per page: `COMMITTED` plus the index of its protection in `PROTS`
-    /// and its cache kind.
+    /// Per page: `COMMITTED` plus the index of its protection in `PROTS`,
+    /// its cache kind, and `LOCKED`.
     pages: Vec<u8>,
     /// Being released: it still occupies its range, but nothing may use it.
     dying: bool,
@@ -331,6 +340,8 @@ pub struct AddressSpace {
     peak_resident: AtomicU64,
     /// Page faults taken (every fault the handler saw, resolved or not).
     faults: AtomicU64,
+    /// The most pages it may have charged (its job's limit).
+    own_limit: AtomicU64,
     /// Torn down: kernel memory is no longer charged to it.
     torn: core::sync::atomic::AtomicBool,
 }
@@ -413,6 +424,7 @@ impl AddressSpace {
             peak_reserved: AtomicU64::new(0),
             peak_resident: AtomicU64::new(0),
             faults: AtomicU64::new(0),
+            own_limit: AtomicU64::new(u64::MAX),
             torn: core::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -426,7 +438,21 @@ impl AddressSpace {
         self.charged.load(Ordering::Relaxed)
     }
 
+    /// Lets it commit no more than `pages` pages from now on; what it has
+    /// already stays.
+    pub fn set_own_limit(&self, pages: u64) {
+        self.own_limit.store(pages, Ordering::Relaxed);
+    }
+
+    /// Page faults taken, and the most bytes ever committed.
+    pub fn faults_and_peak(&self) -> (u64, u64) {
+        (self.faults.load(Ordering::Relaxed), self.peak_charged.load(Ordering::Relaxed) * PAGE_SIZE)
+    }
+
     fn charge(&self, pages: u64) -> Result<(), NtStatus> {
+        if pages != 0 && self.charged.load(Ordering::Relaxed).saturating_add(pages) > self.own_limit.load(Ordering::Relaxed) {
+            return Err(COMMITMENT_LIMIT);
+        }
         charge(pages)?;
         let now = self.charged.fetch_add(pages, Ordering::Relaxed) + pages;
         self.peak_charged.fetch_max(now, Ordering::Relaxed);
@@ -650,22 +676,37 @@ impl AddressSpace {
     pub fn allocate(&self, base: u64, size: u64, alloc_type: u32, protect: u32, kind: Kind) -> Result<(u64, u64), NtStatus> {
         let (access, cache) = split(protect).filter(|&(a, c)| c == Cache::WriteBack || !copy_on_write(a)).ok_or(INVALID_PAGE_PROTECTION)?;
         let pidx = prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?;
+        if matches!(alloc_type, MEM_RESET | MEM_RESET_UNDO) {
+            return self.reset(base, size);
+        }
+        // Large pages need SeLockMemoryPrivilege, which no program has.
+        if alloc_type & !MEM_TOP_DOWN == MEM_LARGE_PAGES | MEM_RESERVE | MEM_COMMIT && size != 0 && size % LARGE_PAGE == 0 {
+            return Err(PRIVILEGE_NOT_HELD);
+        }
         let reserve = alloc_type & MEM_RESERVE != 0;
         let commit = alloc_type & MEM_COMMIT != 0;
-        if size == 0 || alloc_type & !(MEM_RESERVE | MEM_COMMIT) != 0 || !(reserve || commit) {
+        if size == 0 || alloc_type & !(MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN) != 0 || !(reserve || commit) {
             return Err(INVALID_PARAMETER);
         }
         let mut d = Deferred::new();
         let result = {
             let mut regions = self.regions.lock();
+            if self.torn.load(Ordering::Relaxed) {
+                return Err(PROCESS_IS_TERMINATING);
+            }
             if reserve || base == 0 {
                 // A new reservation.
                 let (start, len) = if base == 0 {
-                    let len = size.checked_next_multiple_of(GRANULARITY).ok_or(NO_MEMORY)?;
+                    // Whole pages: what is left of the 64 KiB stays free, as
+                    // on Windows, though nothing else can be put there. Only
+                    // stacks take all of it.
+                    let unit = if matches!(kind, Kind::Stack) { GRANULARITY } else { PAGE_SIZE };
+                    let len = size.checked_next_multiple_of(unit).ok_or(NO_MEMORY)?;
                     if len > MAX_REGION {
                         return Err(NO_MEMORY);
                     }
-                    (Self::find_gap(&regions, len).ok_or(NO_MEMORY)?, len)
+                    let find = if alloc_type & MEM_TOP_DOWN != 0 { Self::find_top_gap } else { Self::find_gap };
+                    (find(&regions, len).ok_or(NO_MEMORY)?, len)
                 } else {
                     let start = base & !(GRANULARITY - 1);
                     let end = base.checked_add(size).ok_or(INVALID_PARAMETER)?.checked_next_multiple_of(PAGE_SIZE).ok_or(INVALID_PARAMETER)?;
@@ -729,7 +770,7 @@ impl AddressSpace {
                 }
                 self.charge((to - from) as u64 - r.committed(from, to))?;
                 for i in from..to {
-                    r.pages[i] = COMMITTED | state(pidx, cache);
+                    r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(pidx, cache);
                     let va = r.start + i as u64 * PAGE_SIZE;
                     // Pages already backed take the new protection now.
                     // SAFETY: our own page tables, serialised by the lock.
@@ -748,19 +789,39 @@ impl AddressSpace {
         result
     }
 
-    /// NtFreeVirtualMemory (MEM_RELEASE or MEM_DECOMMIT).
+    /// Where a request to free `size` bytes (0: all) at `base` ends, in a
+    /// region ending at `region_end`.
+    fn freed_end(base: u64, size: u64, region_end: u64) -> Result<u64, NtStatus> {
+        if size == 0 {
+            return Ok(region_end);
+        }
+        let end = base.checked_add(size).and_then(|e| e.checked_next_multiple_of(PAGE_SIZE)).ok_or(INVALID_PARAMETER)?;
+        if end > region_end { Err(UNABLE_TO_FREE_VM) } else { Ok(end) }
+    }
+
+    /// NtFreeVirtualMemory (MEM_RELEASE or MEM_DECOMMIT). Size 0 is the
+    /// whole region and takes its base only. The errors are Windows's
+    /// (k32vmerr.c); releasing a part of a region, which VirtualFree cannot
+    /// ask for, is not supported.
     pub fn free(&self, base: u64, size: u64, free_type: u32) -> Result<(u64, u64), NtStatus> {
         let start = base & !(PAGE_SIZE - 1);
+        if base >= USER_LIMIT {
+            return Err(INVALID_PARAMETER);
+        }
         match free_type {
             MEM_RELEASE => {
-                if size != 0 {
-                    return Err(INVALID_PARAMETER);
-                }
                 let (end, committed) = {
                     let mut regions = self.regions.lock();
-                    let r = regions.get_mut(&start).filter(|r| !r.dying).ok_or(MEMORY_NOT_ALLOCATED)?;
+                    let r = Self::containing(&mut regions, start).ok_or(MEMORY_NOT_ALLOCATED)?;
                     if matches!(r.kind, Kind::Image(_) | Kind::View(_)) {
                         return Err(UNABLE_TO_DELETE_SECTION);
+                    }
+                    if size == 0 && start != r.start {
+                        return Err(FREE_VM_NOT_AT_BASE);
+                    }
+                    let end = Self::freed_end(base, size, r.end)?;
+                    if (start, end) != (r.start, r.end) {
+                        return Err(NOT_SUPPORTED);
                     }
                     // From here on its pages fault as access violations and
                     // nothing new can be placed in its range.
@@ -790,18 +851,14 @@ impl AddressSpace {
                     if matches!(r.kind, Kind::Image(_) | Kind::View(_)) {
                         return Err(UNABLE_TO_DELETE_SECTION);
                     }
-                    let end = if size == 0 {
-                        r.end
-                    } else {
-                        base.checked_add(size).ok_or(INVALID_PARAMETER)?.checked_next_multiple_of(PAGE_SIZE).ok_or(INVALID_PARAMETER)?
-                    };
-                    if end > r.end {
-                        return Err(MEMORY_NOT_ALLOCATED);
+                    if size == 0 && start != r.start {
+                        return Err(FREE_VM_NOT_AT_BASE);
                     }
+                    let end = Self::freed_end(base, size, r.end)?;
                     let (from, to) = (r.page(start), r.page(end - 1) + 1);
                     let committed = r.committed(from, to);
                     for b in &mut r.pages[from..to] {
-                        *b &= !COMMITTED;
+                        *b &= !(COMMITTED | LOCKED);
                     }
                     self.uncharge(committed);
                     end
@@ -825,7 +882,10 @@ impl AddressSpace {
             let mut regions = self.regions.lock();
             let start = base & !(PAGE_SIZE - 1);
             let end = base.checked_add(size).ok_or(INVALID_PARAMETER)?.checked_next_multiple_of(PAGE_SIZE).ok_or(INVALID_PARAMETER)?;
-            let r = Self::containing(&mut regions, start).ok_or(MEMORY_NOT_ALLOCATED)?;
+            if end > USER_LIMIT {
+                return Err(INVALID_PARAMETER);
+            }
+            let r = Self::containing(&mut regions, start).ok_or(CONFLICTING_ADDRESSES)?;
             if end > r.end {
                 return Err(CONFLICTING_ADDRESSES);
             }
@@ -856,7 +916,7 @@ impl AddressSpace {
                 // SAFETY: our own page tables, serialised by the lock.
                 let entry = unsafe { self.leaf(va) }.map(|pte| (pte, unsafe { pte.read() }));
                 let (access, cache) = r.protected(i, entry.map_or(0, |(_, v)| v), protect);
-                r.pages[i] = COMMITTED | state(prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?, cache);
+                r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(prot_index(access).ok_or(INVALID_PAGE_PROTECTION)?, cache);
                 if let Ok((pte, v)) = entry && owns_frame(v) {
                     unsafe { pte.write(Self::entry_for(v, access, cache)) };
                     d.flush(va);
@@ -1143,7 +1203,7 @@ impl AddressSpace {
                     vmm::flush_lines(frame);
                 }
                 unsafe { pte.write(frame | pte_flags(p, own) | cache.bits_4k()) };
-                r.pages[i] = COMMITTED | state(r.pages[i] & PROT_INDEX, shows);
+                r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(r.pages[i] & PROT_INDEX, shows);
                 Fault::Handled
             } else if write && v & WRITABLE == 0 {
                 let old = v & ADDR_MASK;
@@ -1183,7 +1243,7 @@ impl AddressSpace {
                     // A view's copied page is private now, as VirtualQuery
                     // shows (PAGE_WRITECOPY becomes PAGE_READWRITE).
                     if view.is_some() {
-                        r.pages[i] = COMMITTED | state(prot_index(copied(p)).unwrap_or(0), cache);
+                        r.pages[i] = COMMITTED | r.pages[i] & LOCKED | state(prot_index(copied(p)).unwrap_or(0), cache);
                     }
                 }
                 d.flush(va);
@@ -1197,49 +1257,95 @@ impl AddressSpace {
         Ok(result)
     }
 
-    /// Writes `data` at `va` in this address space from kernel context
-    /// (used to set up TEBs and PEBs). Each page is resolved as a write
-    /// fault (so copy-on-write happens first) and then copied while the
-    /// regions lock is held, so another thread of the process cannot free
-    /// the frame in between.
-    pub fn write_bytes(&self, va: u64, data: &[u8]) -> Result<(), NtStatus> {
-        let mut done = 0;
-        while done < data.len() {
-            let addr = va.checked_add(done as u64).ok_or(ACCESS_VIOLATION)?;
-            let n = (PAGE_SIZE - addr % PAGE_SIZE).min((data.len() - done) as u64) as usize;
-            let mut tries = 0;
-            loop {
-                {
-                    let _g = self.regions.lock();
-                    // SAFETY: our own page tables, serialised by the lock.
-                    if let Ok(pte) = unsafe { self.leaf(addr) } {
-                        let v = unsafe { pte.read() };
-                        if v & (PRESENT | WRITABLE) == PRESENT | WRITABLE {
-                            // Writable means this page's own frame (copy-on-write
-                            // is resolved); the lock keeps it from being freed.
-                            let dst = HHDM + (v & ADDR_MASK) + addr % PAGE_SIZE;
-                            let around = v & CACHE_4K != 0;
-                            if around {
-                                vmm::flush_lines(v & ADDR_MASK);
-                            }
-                            // SAFETY: `n` bytes fit in the rest of this page.
-                            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), dst as *mut u8, n) };
-                            if around {
-                                vmm::flush_lines(v & ADDR_MASK);
-                            }
-                            break;
-                        }
+    /// Calls `f` with `addr`'s place in the direct map and the bytes from it
+    /// to the end of its page, once the page is there (and, to `write`, its
+    /// own: copy-on-write happens first). The regions lock is held meanwhile,
+    /// so another thread of the process cannot free the frame. `can_sleep` as
+    /// in [`handle_fault`](Self::handle_fault).
+    fn with_page(&self, addr: u64, write: bool, can_sleep: bool, f: impl FnOnce(*mut u8, usize)) -> Result<(), NtStatus> {
+        let wanted = if write { PRESENT | WRITABLE } else { PRESENT };
+        // A racing thread can only make us retry, never loop forever.
+        for _ in 0..8 {
+            {
+                let _g = self.regions.lock();
+                // SAFETY: our own page tables, serialised by the lock.
+                let v = unsafe { self.leaf(addr) }.map_or(0, |pte| unsafe { pte.read() });
+                if v & wanted == wanted {
+                    let around = v & CACHE_4K != 0;
+                    if around {
+                        vmm::flush_lines(v & ADDR_MASK);
                     }
-                }
-                tries += 1;
-                // A racing thread can only make us retry, never loop forever.
-                if tries > 8 || !matches!(self.handle_fault(addr, 2 | 4, false), Fault::Handled) {
-                    return Err(ACCESS_VIOLATION);
+                    f((HHDM + (v & ADDR_MASK) + addr % PAGE_SIZE) as *mut u8, (PAGE_SIZE - addr % PAGE_SIZE) as usize);
+                    if around {
+                        vmm::flush_lines(v & ADDR_MASK);
+                    }
+                    return Ok(());
                 }
             }
-            done += n;
+            if !matches!(self.handle_fault(addr, if write { 2 | 4 } else { 4 }, can_sleep), Fault::Handled) {
+                break;
+            }
+        }
+        Err(ACCESS_VIOLATION)
+    }
+
+    /// Writes `data` at `va` in this address space from kernel context
+    /// (used to set up TEBs and PEBs).
+    pub fn write_bytes(&self, va: u64, data: &[u8]) -> Result<(), NtStatus> {
+        if self.write_from(va, data, false) == data.len() as u64 { Ok(()) } else { Err(ACCESS_VIOLATION) }
+    }
+
+    /// Writes `data` at `va` as another process may: only to committed pages
+    /// that the process itself could write. Returns how many bytes it wrote.
+    /// Sleeps for pages of files.
+    pub fn write_open_bytes(&self, va: u64, data: &[u8]) -> u64 {
+        self.write_from(va, data, true)
+    }
+
+    fn write_from(&self, va: u64, data: &[u8], as_other: bool) -> u64 {
+        let mut done = 0;
+        while done < data.len() {
+            let Some(addr) = va.checked_add(done as u64) else { break };
+            if as_other && !self.is_committed(addr) {
+                break;
+            }
+            let copied = self.with_page(addr, true, as_other, |to, room| {
+                let n = room.min(data.len() - done);
+                // SAFETY: `n` bytes fit in the rest of this page.
+                unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), to, n) };
+                done += n;
+            });
+            if copied.is_err() {
+                break;
+            }
+        }
+        done as u64
+    }
+
+    /// Fills `out` from `va` as another process may read it: committed pages
+    /// that the process itself could read. Sleeps for pages of files.
+    pub fn read_bytes(&self, va: u64, out: &mut [u8]) -> Result<(), NtStatus> {
+        let mut done = 0;
+        while done < out.len() {
+            let addr = va.checked_add(done as u64).ok_or(ACCESS_VIOLATION)?;
+            if !self.is_committed(addr) {
+                return Err(ACCESS_VIOLATION);
+            }
+            self.with_page(addr, false, true, |from, room| {
+                let n = room.min(out.len() - done);
+                // SAFETY: `n` bytes are left in this page.
+                unsafe { core::ptr::copy_nonoverlapping(from, out[done..].as_mut_ptr(), n) };
+                done += n;
+            })?;
         }
         Ok(())
+    }
+
+    /// Whether `va`'s page is committed: a stack does not grow for another
+    /// process.
+    fn is_committed(&self, va: u64) -> bool {
+        let mut regions = self.regions.lock();
+        Self::containing(&mut regions, va).is_some_and(|r| r.pages[r.page(va)] & COMMITTED != 0)
     }
 
     /// The page-table entry of a user address, if mapped (self-tests).
@@ -1280,7 +1386,7 @@ impl AddressSpace {
                 };
                 let b = r.pages[i];
                 let committed = state(i);
-                let run = (i..r.pages.len()).take_while(|&k| r.pages[k] == b && state(k) == committed).count() as u64;
+                let run = (i..r.pages.len()).take_while(|&k| (r.pages[k] ^ b) & !LOCKED == 0 && state(k) == committed).count() as u64;
                 RegionInfo {
                     base: page,
                     allocation_base: r.start,
@@ -1300,6 +1406,13 @@ impl AddressSpace {
                 RegionInfo { base: page, allocation_base: 0, allocation_protect: 0, size: next - page, state: MEM_FREE, protect: prot::NOACCESS, kind: 0 }
             }
         })
+    }
+
+    /// The image or the view that holds `va`.
+    pub fn mapping_at(&self, va: u64) -> Option<Kind> {
+        let regions = self.regions.lock();
+        let r = regions.range(..=va).next_back().map(|(_, r)| r).filter(|r| va < r.end && !r.dying)?;
+        matches!(r.kind, Kind::Image(_) | Kind::View(_)).then(|| r.kind.clone())
     }
 
     pub fn region_count(&self) -> usize {

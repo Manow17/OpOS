@@ -20,12 +20,17 @@
 //! The system sounds' keys (`HKCU\AppEvents`, [`add_sounds`]) are put into
 //! DEFAULT at every boot where they are missing, so a system installed
 //! before OpOS had sounds gets them too; what is there is never changed.
+//! The version (`HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`,
+//! [`version`]) is put into SOFTWARE the same way, but kept right.
 //!
 //! A [`KeyObject`] (a key handle) names a hive and a key in it. Once the
 //! key is deleted, every operation on the handle fails with
 //! STATUS_KEY_DELETED, even if a key of the same name is created again.
 //! There is no access control yet; handles still carry the rights they were
 //! opened with, and the services check those.
+
+mod notify;
+pub mod version;
 
 use crate::fs::{self, Disposition, Volume};
 use crate::mm::{PAGE_SIZE, pmm};
@@ -39,6 +44,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use opos_hive::{Error as HiveError, Hive, Key, KeyId, Maxima, Value, name};
 use opos_winabi::sounds;
+
+pub use notify::THREAD_AGNOSTIC;
 
 pub const MASTER: usize = 0;
 pub const SOFTWARE: usize = 1;
@@ -58,6 +65,7 @@ const REG_SZ: u32 = 1;
 pub const KEY_QUERY_VALUE: u32 = 0x0001;
 pub const KEY_SET_VALUE: u32 = 0x0002;
 pub const KEY_ENUMERATE_SUB_KEYS: u32 = 0x0008;
+pub const KEY_NOTIFY: u32 = 0x0010;
 pub const DELETE: u32 = 0x0001_0000;
 pub const KEY_READ: u32 = 0x0002_0019;
 pub const KEY_WRITE: u32 = 0x0002_0006;
@@ -118,9 +126,15 @@ pub struct KeyObject {
     pub id: KeyId,
     /// Rights the handle was opened with.
     pub access: u32,
+    /// Who waits for changes, once somebody has.
+    watch: SpinLock<Option<Arc<notify::Watch>>>,
 }
 
 impl KeyObject {
+    fn new(hive: usize, id: KeyId, access: u32) -> KeyObject {
+        KeyObject { hive, id, access, watch: SpinLock::new(None) }
+    }
+
     pub fn allows(&self, rights: u32) -> Result<(), NtStatus> {
         if self.access & rights == rights { Ok(()) } else { Err(ACCESS_DENIED) }
     }
@@ -241,6 +255,7 @@ pub fn open(root: Option<&KeyObject>, path: &[u16], create: Option<Create>, acce
             return Err(INVALID_PARAMETER);
         }
         let last = i + 1 == names.len();
+        let mut above = Vec::new();
         let step = with_hive(hive, |h| -> Result<Result<KeyId, Opened>, NtStatus> {
             if h.key(id).is_none() {
                 return Err(OBJECT_NAME_NOT_FOUND);
@@ -253,18 +268,21 @@ pub fn open(root: Option<&KeyObject>, path: &[u16], create: Option<Create>, acce
                 return Err(ACCESS_DENIED);
             }
             budget(h, 256 + 2 * (n.len() + c.class.len()))?;
-            id = h.create(id, n, c.class, c.volatile, fs::clock()).map_err(status_of)?;
+            let parent = id;
+            id = h.create(parent, n, c.class, c.volatile, fs::clock()).map_err(status_of)?;
+            above = notify::path_of(hive, h, parent);
             Ok(Err(Opened::Created))
         })?;
         match step {
             Ok(child) => (hive, id) = translate(hive, child),
             Err(created) => {
                 changed(hive);
-                return Ok((KeyObject { hive, id, access }, created));
+                notify::told(&above, notify::NAME);
+                return Ok((KeyObject::new(hive, id, access), created));
             }
         }
     }
-    Ok((KeyObject { hive, id, access }, Opened::Existing))
+    Ok((KeyObject::new(hive, id, access), Opened::Existing))
 }
 
 /// Deletes a key with no subkeys.
@@ -273,8 +291,13 @@ pub fn delete(k: &KeyObject) -> Result<(), NtStatus> {
     if k.hive == MASTER {
         return Err(if with_hive(MASTER, |h| h.key(k.id).is_some()) { ACCESS_DENIED } else { KEY_DELETED });
     }
-    with_hive(k.hive, |h| h.delete(k.id, fs::clock())).map_err(status_of)?;
+    let path = with_hive(k.hive, |h| {
+        let path = notify::path_of(k.hive, h, k.id);
+        h.delete(k.id, fs::clock()).map(|_| path)
+    })
+    .map_err(status_of)?;
     changed(k.hive);
+    notify::gone(&path);
     Ok(())
 }
 
@@ -284,17 +307,18 @@ pub fn set_value(k: &KeyObject, name: &[u16], kind: u32, data: &[u8]) -> Result<
     if k.hive == MASTER {
         return Err(ACCESS_DENIED);
     }
-    with_hive(k.hive, |h| {
-        if h.key(k.id).is_none() {
-            return Err(KEY_DELETED);
-        }
+    let path = with_hive(k.hive, |h| {
+        let old = h.key(k.id).ok_or(KEY_DELETED)?.value(name);
+        let same = old.is_some_and(|v| v.kind == kind && v.data[..] == *data);
         if name.len() > opos_hive::MAX_VALUE_NAME {
             return Err(INVALID_PARAMETER);
         }
         budget(h, 64 + 2 * name.len() + data.len())?;
-        h.set_value(k.id, name, kind, data, fs::clock()).map_err(status_of)
+        h.set_value(k.id, name, kind, data, fs::clock()).map_err(status_of)?;
+        Ok(if same { Vec::new() } else { notify::path_of(k.hive, h, k.id) })
     })?;
     changed(k.hive);
+    notify::told(&path, notify::VALUE);
     Ok(())
 }
 
@@ -303,13 +327,15 @@ pub fn delete_value(k: &KeyObject, name: &[u16]) -> Result<(), NtStatus> {
     if k.hive == MASTER {
         return Err(ACCESS_DENIED);
     }
-    with_hive(k.hive, |h| {
+    let path = with_hive(k.hive, |h| {
         if h.key(k.id).is_none() {
             return Err(KEY_DELETED);
         }
-        h.delete_value(k.id, name, fs::clock()).map_err(|_| OBJECT_NAME_NOT_FOUND)
+        h.delete_value(k.id, name, fs::clock()).map_err(|_| OBJECT_NAME_NOT_FOUND)?;
+        Ok(notify::path_of(k.hive, h, k.id))
     })?;
     changed(k.hive);
+    notify::told(&path, notify::VALUE);
     Ok(())
 }
 
@@ -576,7 +602,7 @@ pub fn init() {
 
     let vol = system_volume();
     let mut loaded = 0;
-    let mut sounds_added = false;
+    let mut added = [false; HIVES];
     for hive in SOFTWARE..HIVES {
         let s = &SLOTS[hive];
         let mut h = match vol.as_ref().map(|v| load_file(v, CONFIG_DIR, s.file)) {
@@ -598,13 +624,16 @@ pub fn init() {
         if h.key(h.root()).is_some_and(|r| r.subkey_count() == 0 && r.values().is_empty()) {
             skeleton(hive, &mut h);
         }
-        if hive == DEFAULT {
-            let before = h.bytes();
-            if let Err(e) = add_sounds(&mut h) {
-                kwarn!("Registry: the system sounds' keys: {e:?}");
-            }
-            sounds_added = h.bytes() != before;
+        let before = h.bytes();
+        let put = match hive {
+            SOFTWARE => version::add(&mut h),
+            DEFAULT => add_sounds(&mut h).map(|()| false),
+            _ => Ok(false),
+        };
+        if let Err(e) = &put {
+            kwarn!("Registry: the keys OpOS adds to {}: {e:?}", s.name);
         }
+        added[hive] = put.unwrap_or(false) || h.bytes() != before;
         h.file_name = utf16(&format!("\\??\\C:{CONFIG_DIR}\\{}", s.file));
         *s.hive.lock() = Some(h);
     }
@@ -616,8 +645,6 @@ pub fn init() {
         }
         None => kok!("Registry: in memory only (not booted from an installed disk)"),
     }
-    if sounds_added {
-        // (Only now that there is a volume does this wake the lazy writer.)
-        changed(DEFAULT);
-    }
+    // (Only now that there is a volume does this wake the lazy writer.)
+    (SOFTWARE..HIVES).filter(|&hive| added[hive]).for_each(changed);
 }

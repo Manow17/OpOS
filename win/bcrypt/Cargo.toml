@@ -1,6 +1,6 @@
 [package]
 name = "opos-bcrypt"
-description = "OpOS bcrypt.dll: the RNG provider (BCryptGenRandom) on the kernel's ChaCha20 generator"
+description = "OpOS bcrypt.dll: hashes, HMAC, PBKDF2, AES and the check of RSA signatures (opos-crypto), random numbers from the kernel's generator"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,4 +13,7 @@ test = false
 bench = false
 
 [dependencies]
+opos-crypto = { path = "../../crypto" }
+opos-rtl = { path = "../rtl" }
 opos-dllrt = { path = "../dllrt" }
+opos-dllmem = { path = "../dllmem" }

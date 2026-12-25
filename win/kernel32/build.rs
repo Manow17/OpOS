@@ -10,8 +10,11 @@ const BASE: &str = "/BASE:0x7FFA10000000";
 /// either: with `#[link_name]` the import is the same symbol as the
 /// wrapper, and the call becomes a jump to itself.
 const NTDLL: &[&str] = &[
+    "RtlAddFunctionTable",
     "RtlCaptureContext",
     "RtlCaptureStackBackTrace",
+    "RtlDeleteFunctionTable",
+    "RtlInstallFunctionTableCallback",
     "RtlLookupFunctionEntry",
     "RtlPcToFileHeader",
     "RtlRaiseException",
@@ -20,6 +23,8 @@ const NTDLL: &[&str] = &[
     "RtlUnwindEx",
     "RtlVirtualUnwind",
     "_local_unwind",
+    "__C_specific_handler",
+    "__chkstk",
 ];
 
 /// Exported as forwarders to ntdll's functions of another name, as
@@ -31,12 +36,19 @@ const NTDLL_RENAMED: &[(&str, &str)] = &[
     ("RemoveVectoredContinueHandler", "RtlRemoveVectoredContinueHandler"),
 ];
 
+/// Exported as forwarders to advapi32 (Windows has them in kernelbase, where
+/// the API sets of processes and threads lead; here those lead to kernel32).
+const ADVAPI32: &[&str] = &["OpenProcessToken", "OpenThreadToken", "SetThreadToken", "CreateProcessAsUserW"];
+
 fn main() {
     for arg in ["/NODEFAULTLIB", "/DYNAMICBASE", "/HIGHENTROPYVA", "/SUBSYSTEM:CONSOLE", ENTRY, BASE] {
         println!("cargo:rustc-cdylib-link-arg={arg}");
     }
     for name in NTDLL {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=ntdll.{name}");
+    }
+    for name in ADVAPI32 {
+        println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=advapi32.{name}");
     }
     for (name, target) in NTDLL_RENAMED {
         println!("cargo:rustc-cdylib-link-arg=/EXPORT:{name}=ntdll.{target}");

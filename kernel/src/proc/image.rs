@@ -74,6 +74,20 @@ impl Image {
         &self.prots
     }
 
+    /// The image's Win32 path: a disk image's own, a boot image's in
+    /// `C:\Windows\System32`, where programs see the system's files.
+    pub fn path(&self) -> String {
+        let name = &self.name;
+        let whole = |ending: &str| name.to_ascii_lowercase().ends_with(ending);
+        if name.contains(':') {
+            name.clone()
+        } else if whole(".exe") || whole(".dll") {
+            alloc::format!("C:\\Windows\\System32\\{name}")
+        } else {
+            alloc::format!("C:\\Windows\\System32\\{name}.exe")
+        }
+    }
+
     /// The file a disk image was read from (None for initrd images).
     pub fn file(&self) -> Option<Arc<crate::fs::File>> {
         self.file.clone()
@@ -199,12 +213,16 @@ impl Source for FileSource {
 const MAX_HEADERS: usize = 64 * 1024;
 
 /// The program image for `name`: a boot program from the initrd (cached),
-/// or a path `X:\dir\file.exe` read from its volume. DLLs are refused:
+/// or a path `X:\dir\file.exe` read from its volume (a boot program again,
+/// if it is one of [`crate::fs::system`]). DLLs are refused:
 /// they cannot be started as programs.
 pub fn get(name: &str) -> Result<Arc<Image>, NtStatus> {
     let image = if name.contains(['\\', ':']) {
         let (vol, rel) = crate::fs::parse_dos_path(name).ok_or(OBJECT_PATH_NOT_FOUND)?;
-        open_file_image(&vol, &rel, name, None)?
+        match crate::fs::system::program(&rel).filter(|_| vol.letter == Some('C')) {
+            Some(own) => initrd_image(own, None)?,
+            None => open_file_image(&vol, &rel, name, None)?,
+        }
     } else {
         initrd_image(name, None)?
     };

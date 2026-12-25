@@ -199,6 +199,8 @@ pub struct Wm {
     pub input_thread: u64,
     /// The cursor, the keyboard and mouse tracking ([`super::router`]).
     pub input: super::router::State,
+    /// The pictures of programs' own cursors ([`super::cursors`]).
+    pub cursors: super::cursors::Table,
     /// What programs registered for raw input ([`super::rawinput`]).
     pub raw: super::rawinput::Table,
     /// Hot keys, in the order they were registered.
@@ -227,6 +229,7 @@ pub static WM: SpinLock<Wm> = SpinLock::new(Wm {
     fg_thread: 0,
     input_thread: 0,
     input: super::router::State::new(),
+    cursors: super::cursors::Table::new(),
     raw: super::rawinput::Table::new(),
     hotkeys: Vec::new(),
     shell_hooks: Vec::new(),
@@ -541,6 +544,7 @@ impl Wm {
     pub fn process_ending(&mut self, pid: u64) {
         self.clip.process_gone(pid);
         self.raw.process_gone(pid);
+        self.cursors.process_gone(pid);
         for i in 0..self.classes.len() {
             if self.classes[i].as_ref().is_some_and(|c| c.pid == pid) {
                 let c = self.classes[i].take().unwrap();
@@ -640,7 +644,11 @@ impl Wm {
         }
         extra.resize(c.info.wnd_extra as usize, 0);
         c.windows += 1;
-        let rect = [x, y, x.saturating_add(cx), y.saturating_add(cy)];
+        // As SetWindowPos in user32: a place and a size have 16 bits.
+        let place = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        let size = |v: i32| v.clamp(0, i32::from(u16::MAX));
+        let (left, top) = (place(x), place(y));
+        let rect = [left, top, left + size(cx), top + size(cy)];
         let w = Window {
             hwnd,
             tid: q.tid,
@@ -1004,7 +1012,11 @@ impl Wm {
         let w = self.window(h)?;
         let (hwnd, parent) = (w.hwnd, w.parent);
         let (x, y) = self.origin(parent);
-        let rel = |r: Rect| [r[0] - x, r[1] - y, r[2] - x, r[3] - y];
+        // No place, summed up over all parents, may leave what an i32 holds.
+        const FARTHEST: i32 = 1 << 24;
+        const { assert!(FARTHEST as i64 * (MAX_DEPTH as i64 + 2) < i32::MAX as i64) };
+        let near = |v: i32, origin: i32| v.saturating_sub(origin).clamp(-FARTHEST, FARTHEST);
+        let rel = |r: Rect| [near(r[0], x), near(r[1], y), near(r[2], x), near(r[3], y)];
         let w = self.window_mut(h)?;
         if let Some(r) = window {
             w.window = rel(r);

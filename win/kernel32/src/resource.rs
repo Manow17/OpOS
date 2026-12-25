@@ -20,7 +20,7 @@
 //! Ex forms enumerate the module itself (RESOURCE_ENUM_LN) and find
 //! nothing for RESOURCE_ENUM_MUI alone (ERROR_MUI_FILE_NOT_FOUND).
 
-use crate::error::{ERROR_INVALID_PARAMETER, SetLastError, fail};
+use crate::error::{ERROR_INVALID_PARAMETER, SetLastError, fail, refuse};
 use crate::nt;
 use alloc::vec::Vec;
 use opos_rtl::pe::res::{Key, Tree};
@@ -339,11 +339,6 @@ fn ex_flags(flags: u32) -> Result<(), u32> {
         return Err(ERROR_MUI_FILE_NOT_FOUND);
     }
     Ok(())
-}
-
-fn refuse(e: u32) -> i32 {
-    SetLastError(e);
-    0
 }
 
 pub type TypeProcW = extern "system" fn(usize, *const u16, isize) -> i32;

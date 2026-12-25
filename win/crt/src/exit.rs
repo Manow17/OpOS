@@ -4,7 +4,9 @@
 //! `exit` runs the thread-local destructor callback a UCRT program
 //! registered, then the `atexit` functions in reverse order (functions
 //! registered while they run are run too), flushes every stream and ends
-//! the process. `_exit` ends it at once, without flushing.
+//! the process. `_exit` ends it at once; what streams still hold is written
+//! when the DLL is detached (measured: in both DLLs of Windows, for
+//! msvcrt's `abort` too; only a program with the runtime linked in loses it).
 //!
 //! `abort` raises SIGABRT if the program installed a handler. msvcrt
 //! prints its "abnormal termination" message first and then exits with 3;
@@ -18,7 +20,7 @@ use opos_winabi::exception::{self as ex, Record};
 use crate::stdio::{EXIT_LOCK, LOCKS};
 use crate::sys;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 type Pvfv = Option<unsafe extern "C" fn()>;
 
@@ -36,8 +38,6 @@ static mut TLS_EXIT: Option<unsafe extern "system" fn(usize, u32, usize)> = None
 /// Set once the process is on its way out, so a second `exit` from an
 /// atexit function does not run the tables again.
 static EXITING: AtomicBool = AtomicBool::new(false);
-/// `_exit` and `abort` skip the flush that DLL detach would do.
-pub static QUICK_EXIT: AtomicBool = AtomicBool::new(false);
 
 /// # Safety
 /// `t` is a table; the exit lock is held.
@@ -197,13 +197,11 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(f: Option<unsafe ex
 /// Writes the streams' buffered output at the DLL's process detach, but for
 /// the streams that a thread held when the process ended it.
 pub fn flush_at_exit() {
-    if !QUICK_EXIT.load(Ordering::Relaxed) {
-        crate::stdio::flush_free();
-    }
+    crate::stdio::flush_free();
 }
 
-/// The common end of `exit` and friends. `quick`: no atexit functions and
-/// no flushing; `ret`: return to the caller instead of ending the process.
+/// The common end of `exit` and friends. `quick`: no atexit functions, and
+/// streams are flushed only when the DLL is detached; `ret`: return to the caller instead of ending the process.
 fn finish(code: i32, quick: bool, ret: bool) {
     if !quick && !EXITING.swap(true, Ordering::AcqRel) {
         // SAFETY: the callback and table the program registered.
@@ -214,9 +212,6 @@ fn finish(code: i32, quick: bool, ret: bool) {
             run(&raw mut ATEXIT);
         }
         crate::stdio::flush_all();
-    }
-    if quick {
-        QUICK_EXIT.store(true, Ordering::Relaxed);
     }
     if !ret {
         // SAFETY: plain call.
@@ -270,7 +265,6 @@ pub extern "C" fn abort() -> ! {
     if signal::handler(signal::SIGABRT) != signal::SIG_DFL {
         signal::raise(signal::SIGABRT);
     }
-    QUICK_EXIT.store(true, Ordering::Relaxed);
     if state::ucrt() && behavior & 2 != 0 {
         fast_fail(7) // FAST_FAIL_FATAL_APP_EXIT
     }
@@ -453,6 +447,39 @@ pub extern "C" fn _get_terminate() -> usize {
         0 => abort as *const () as usize,
         handler => handler,
     }
+}
+
+/// `_set_purecall_handler`'s handler (0: none), one for the process.
+static PURECALL: AtomicUsize = AtomicUsize::new(0);
+
+/// `_purecall`, what the virtual table of a class has for a pure virtual
+/// function: calls the program's handler, then ends the process (measured
+/// on Windows: the UCRT as `abort` does, msvcrt.dll with an exception of
+/// its own that cannot be continued).
+#[unsafe(no_mangle)]
+pub extern "C" fn _purecall() -> ! {
+    const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
+    let handler = PURECALL.load(Ordering::Acquire);
+    if handler != 0 {
+        // SAFETY: the program's handler, a `void f(void)`.
+        unsafe { core::mem::transmute::<usize, extern "C" fn()>(handler)() };
+    }
+    if !state::ucrt() {
+        // SAFETY: plain call, without arguments.
+        unsafe { sys::RaiseException(STATUS_NOT_IMPLEMENTED, ex::NONCONTINUABLE, 0, core::ptr::null()) };
+    }
+    abort()
+}
+
+/// `_set_purecall_handler`: returns the previous one.
+#[unsafe(no_mangle)]
+pub extern "C" fn _set_purecall_handler(handler: usize) -> usize {
+    PURECALL.swap(handler, Ordering::AcqRel)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _get_purecall_handler() -> usize {
+    PURECALL.load(Ordering::Acquire)
 }
 
 /// `_WRITE_ABORT_MSG` (1) and `_CALL_REPORTFAULT` (2). Only the second is

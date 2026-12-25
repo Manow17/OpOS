@@ -194,6 +194,9 @@ struct Inner {
     client_open: bool,
     /// Counts connections: a client end of an earlier one is cut off.
     generation: u64,
+    /// The process that opened the client end last, until the server
+    /// disconnects it (0: none).
+    client: u64,
     queues: [Queue; 2],
     /// ConnectNamedPipe calls waiting for a client.
     listens: Vec<Arc<Irp>>,
@@ -205,8 +208,15 @@ pub struct Instance {
     pub message_type: bool,
     /// Quotas of the inbound and outbound queues.
     quota: [usize; 2],
+    /// The process that made the instance (0: the kernel).
+    server: u64,
     inner: SpinLock<Inner>,
     me: Weak<Instance>,
+}
+
+/// The process that is calling (0: the kernel).
+fn caller() -> u64 {
+    crate::proc::current_process().map_or(0, |p| p.pid)
 }
 
 /// One end of an instance: what a pipe handle refers to.
@@ -313,11 +323,14 @@ fn fail_queue(q: &mut Queue, status: NtStatus, drop_data: bool, done: &mut Vec<D
 
 impl Instance {
     fn new(pipe: Option<Arc<Pipe>>, message_type: bool, quota: [usize; 2], state: State, client_open: bool) -> Arc<Instance> {
+        let server = caller();
+        let client = if client_open { server } else { 0 };
         Arc::new_cyclic(|me| Instance {
             pipe,
             message_type,
             quota,
-            inner: SpinLock::new(Inner { state, server_open: true, client_open, generation: 0, queues: [Queue::default(), Queue::default()], listens: Vec::new() }),
+            server,
+            inner: SpinLock::new(Inner { state, server_open: true, client_open, generation: 0, client, queues: [Queue::default(), Queue::default()], listens: Vec::new() }),
             me: me.clone(),
         })
     }
@@ -507,6 +520,7 @@ pub fn open_client(name: &str, access: u32, synchronous: bool) -> Result<Arc<End
         }
         g.state = State::Connected;
         g.client_open = true;
+        g.client = caller();
         let generation = g.generation;
         let listens = core::mem::take(&mut g.listens);
         drop(g);
@@ -563,6 +577,11 @@ pub fn wait_listening(name: &str, timeout: Option<i64>) -> Result<(), NtStatus> 
 }
 
 impl End {
+    /// The processes at the client's end (0: none yet) and at the server's.
+    pub fn processes(&self) -> (u64, u64) {
+        (self.instance.inner.lock().client, self.instance.server)
+    }
+
     fn queues(&self) -> (usize, usize) {
         if self.server { (IN, OUT) } else { (OUT, IN) }
     }
@@ -794,6 +813,7 @@ impl End {
                         fail_queue(q, PIPE_DISCONNECTED, true, &mut done);
                     }
                     g.client_open = false;
+                    g.client = 0;
                     g.generation += 1;
                 }
             }

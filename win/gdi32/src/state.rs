@@ -6,7 +6,9 @@
 //! 0x50) and 0x80 added for stock objects. A handle whose slot was reused
 //! no longer matches (the uniqueness byte changes).
 
+use crate::path::Recording;
 use crate::sys;
+use crate::xform::Xform;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -178,9 +180,15 @@ pub struct Attrs {
     pub relabs: i32,
     pub icm: i32,
     pub graphics_mode: i32,
+    /// SetWorldTransform's.
+    pub world: Xform,
     /// The clip region (device coordinates); None: no clipping beyond the
     /// visible region.
     pub clip: Option<Rgn>,
+    /// SetMiterLimit's.
+    pub miter: f32,
+    /// The path between BeginPath and what uses it up.
+    pub path: Option<Recording>,
 }
 
 impl Attrs {
@@ -209,7 +217,10 @@ impl Attrs {
             relabs: 1,
             icm: 1,
             graphics_mode: 1,
+            world: Xform::IDENTITY,
             clip: None,
+            miter: 10.0,
+            path: None,
         }
     }
 }
@@ -256,18 +267,9 @@ impl Dc {
         };
     }
 
-    /// Logical to device coordinates (MM_TEXT: origins only).
+    /// The pixel of a logical point.
     pub fn to_dev(&self, x: i32, y: i32) -> (i32, i32) {
-        (x - self.a.win_org.0 + self.a.vp_org.0, y - self.a.win_org.1 + self.a.vp_org.1)
-    }
-
-    pub fn to_log(&self, x: i32, y: i32) -> (i32, i32) {
-        (x - self.a.vp_org.0 + self.a.win_org.0, y - self.a.vp_org.1 + self.a.win_org.1)
-    }
-
-    /// The offset that takes logical to device coordinates.
-    pub fn offset(&self) -> (i32, i32) {
-        (self.a.vp_org.0 - self.a.win_org.0, self.a.vp_org.1 - self.a.win_org.1)
+        self.a.map().point((x, y))
     }
 }
 

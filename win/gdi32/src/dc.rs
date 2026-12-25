@@ -1,8 +1,8 @@
 //! Device contexts: memory DCs (a bitmap selected into them), the screen
 //! DC (no pixels of its own: programs never draw on the screen directly,
 //! the compositor does), and window DCs, which user32 makes on a window's
-//! surface with [`OpGdiCreateSurfaceDC`]. Attributes, MM_TEXT coordinates
-//! (viewport and window origins), clipping and SaveDC/RestoreDC.
+//! surface with [`OpGdiCreateSurfaceDC`]. Attributes, clipping and
+//! SaveDC/RestoreDC; coordinates are in [`crate::coords`].
 //!
 //! Measured on Windows 11 (win/tests/c/gdiobj.c, gdidraw.c): a memory DC
 //! starts with a 1x1 monochrome bitmap, BLACK_PEN, WHITE_BRUSH, text black,
@@ -20,7 +20,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use opos_gdi::pixel::{Bits, Kind};
 use opos_gdi::region::{COMPLEXREGION, NULLREGION, Op};
-use opos_gdi::{Rect, Rgn};
+use opos_gdi::{Rect, Rgn, raster};
 
 const ERROR: i32 = 0;
 const CLR_INVALID: u32 = 0xFFFF_FFFF;
@@ -385,7 +385,7 @@ pub extern "system" fn GetCurrentObject(hdc: usize, kind: u32) -> usize {
 // ------------------------------------------------------ attributes ----
 
 /// Reads or replaces one attribute of a DC; `bad` if there is no such DC.
-fn attr<T: Copy>(hdc: usize, bad: T, f: impl FnOnce(&mut Attrs) -> T) -> T {
+pub fn attr<T: Copy>(hdc: usize, bad: T, f: impl FnOnce(&mut Attrs) -> T) -> T {
     with(|g| match g.dc_mut(hdc) {
         Some(dc) => f(&mut dc.a),
         None => {
@@ -420,106 +420,15 @@ attribute!(SetTextAlign, GetTextAlign, text_align, u32, u32::MAX);
 attribute!(SetTextCharacterExtra, GetTextCharacterExtra, char_extra, i32, 0x8000_0000u32 as i32);
 attribute!(SetArcDirection, GetArcDirection, arc_direction, i32, 0);
 attribute!(SetLayout, GetLayout, layout, u32, u32::MAX);
-attribute!(SetGraphicsMode, GetGraphicsMode, graphics_mode, i32, 0);
 attribute!(SetICMMode, GetICMMode, icm, i32, 0);
 attribute!(SetRelAbs, GetRelAbs, relabs, i32, 0);
 
-#[unsafe(no_mangle)]
-pub extern "system" fn SetMapMode(hdc: usize, mode: i32) -> i32 {
-    attr(hdc, 0, |a| core::mem::replace(&mut a.map_mode, mode))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetMapMode(hdc: usize) -> i32 {
-    attr(hdc, 0, |a| a.map_mode)
-}
-
 /// Writes a POINT/SIZE if the pointer is not null.
-fn out_pair(p: *mut (i32, i32), v: (i32, i32)) {
+pub fn out_pair(p: *mut (i32, i32), v: (i32, i32)) {
     if !p.is_null() {
         // SAFETY: the caller's POINT or SIZE.
         unsafe { p.write_unaligned(v) };
     }
-}
-
-fn pair(hdc: usize, out: *mut (i32, i32), f: impl FnOnce(&mut Attrs) -> (i32, i32)) -> i32 {
-    with(|g| {
-        let Some(dc) = g.dc_mut(hdc) else { return 0 };
-        let old = f(&mut dc.a);
-        out_pair(out, old);
-        1
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetViewportOrgEx(hdc: usize, x: i32, y: i32, old: *mut (i32, i32)) -> i32 {
-    pair(hdc, old, |a| core::mem::replace(&mut a.vp_org, (x, y)))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetViewportOrgEx(hdc: usize, out: *mut (i32, i32)) -> i32 {
-    pair(hdc, out, |a| a.vp_org)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn OffsetViewportOrgEx(hdc: usize, dx: i32, dy: i32, old: *mut (i32, i32)) -> i32 {
-    pair(hdc, old, |a| {
-        let v = (a.vp_org.0 + dx, a.vp_org.1 + dy);
-        core::mem::replace(&mut a.vp_org, v)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetWindowOrgEx(hdc: usize, x: i32, y: i32, old: *mut (i32, i32)) -> i32 {
-    pair(hdc, old, |a| core::mem::replace(&mut a.win_org, (x, y)))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetWindowOrgEx(hdc: usize, out: *mut (i32, i32)) -> i32 {
-    pair(hdc, out, |a| a.win_org)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn OffsetWindowOrgEx(hdc: usize, dx: i32, dy: i32, old: *mut (i32, i32)) -> i32 {
-    pair(hdc, old, |a| {
-        let v = (a.win_org.0 + dx, a.win_org.1 + dy);
-        core::mem::replace(&mut a.win_org, v)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetViewportExtEx(hdc: usize, x: i32, y: i32, old: *mut (i32, i32)) -> i32 {
-    pair(hdc, old, |a| if a.map_mode == 1 { a.vp_ext } else { core::mem::replace(&mut a.vp_ext, (x, y)) })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetViewportExtEx(hdc: usize, out: *mut (i32, i32)) -> i32 {
-    pair(hdc, out, |a| a.vp_ext)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetWindowExtEx(hdc: usize, x: i32, y: i32, old: *mut (i32, i32)) -> i32 {
-    pair(hdc, old, |a| if a.map_mode == 1 { a.win_ext } else { core::mem::replace(&mut a.win_ext, (x, y)) })
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetWindowExtEx(hdc: usize, out: *mut (i32, i32)) -> i32 {
-    pair(hdc, out, |a| a.win_ext)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn SetBrushOrgEx(hdc: usize, x: i32, y: i32, old: *mut (i32, i32)) -> i32 {
-    pair(hdc, old, |a| core::mem::replace(&mut a.brush_org, (x, y)))
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetBrushOrgEx(hdc: usize, out: *mut (i32, i32)) -> i32 {
-    pair(hdc, out, |a| a.brush_org)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn GetCurrentPositionEx(hdc: usize, out: *mut (i32, i32)) -> i32 {
-    pair(hdc, out, |a| a.pos)
 }
 
 /// The DC origin (a window DC's place in its surface; 0 for others).
@@ -530,35 +439,6 @@ pub extern "system" fn GetDCOrgEx(hdc: usize, out: *mut (i32, i32)) -> i32 {
         out_pair(out, dc.surface.map_or((0, 0), |s| s.screen));
         1
     })
-}
-
-fn convert(hdc: usize, pts: *mut (i32, i32), n: i32, to_dev: bool) -> i32 {
-    with(|g| {
-        let Some(dc) = g.dc(hdc) else { return 0 };
-        for i in 0..n.max(0) as usize {
-            // SAFETY: the caller's array of `n` POINTs.
-            unsafe {
-                let p = pts.add(i);
-                let (x, y) = p.read_unaligned();
-                p.write_unaligned(if to_dev { dc.to_dev(x, y) } else { dc.to_log(x, y) });
-            }
-        }
-        1
-    })
-}
-
-/// # Safety
-/// `pts` holds `n` POINTs.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn LPtoDP(hdc: usize, pts: *mut (i32, i32), n: i32) -> i32 {
-    convert(hdc, pts, n, true)
-}
-
-/// # Safety
-/// `pts` holds `n` POINTs.
-#[unsafe(no_mangle)]
-pub unsafe extern "system" fn DPtoLP(hdc: usize, pts: *mut (i32, i32), n: i32) -> i32 {
-    convert(hdc, pts, n, false)
 }
 
 // -------------------------------------------------------- clipping ----
@@ -574,10 +454,14 @@ fn clip_op(hdc: usize, f: impl FnOnce(&mut Dc) -> i32) -> i32 {
     })
 }
 
-/// A logical rectangle in device coordinates.
-fn dev_rect(dc: &Dc, l: i32, t: i32, r: i32, b: i32) -> Rect {
-    let (dx, dy) = dc.offset();
-    Rect::new(l, t, r, b).ordered().offset(dx, dy)
+/// The pixels of a logical rectangle: a rectangle too, unless the world
+/// transform turns it (then as far as the DC shows).
+pub fn dev_region(dc: &Dc, r: &Rect) -> Rgn {
+    let map = dc.a.map();
+    if map.upright() {
+        return Rgn::rect(map.rect(r));
+    }
+    raster::polygons_in(&[map.corners(r)], raster::FillMode::Winding, Some(dc.vis.bounds()))
 }
 
 #[unsafe(no_mangle)]
@@ -619,10 +503,10 @@ pub extern "system" fn ExtSelectClipRgn(hdc: usize, rgn: usize, mode: i32) -> i3
 #[unsafe(no_mangle)]
 pub extern "system" fn IntersectClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
     clip_op(hdc, |dc| {
-        let rect = dev_rect(dc, l, t, r, b);
+        let area = dev_region(dc, &Rect::new(l, t, r, b));
         dc.a.clip = Some(match &dc.a.clip {
-            Some(c) => c.clip_rect(&rect),
-            None => Rgn::rect(rect),
+            Some(c) => Rgn::combine(c, &area, Op::And),
+            None => area,
         });
         COMPLEXREGION
     })
@@ -631,9 +515,9 @@ pub extern "system" fn IntersectClipRect(hdc: usize, l: i32, t: i32, r: i32, b: 
 #[unsafe(no_mangle)]
 pub extern "system" fn ExcludeClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
     clip_op(hdc, |dc| {
-        let rect = dev_rect(dc, l, t, r, b);
+        let area = dev_region(dc, &Rect::new(l, t, r, b));
         let base = dc.a.clip.clone().unwrap_or_else(|| dc.vis.clone());
-        let c = Rgn::combine(&base, &Rgn::rect(rect), Op::Diff);
+        let c = Rgn::combine(&base, &area, Op::Diff);
         let k = if c.is_empty() { NULLREGION } else { COMPLEXREGION };
         dc.a.clip = Some(c);
         k
@@ -643,12 +527,31 @@ pub extern "system" fn ExcludeClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i3
 #[unsafe(no_mangle)]
 pub extern "system" fn OffsetClipRgn(hdc: usize, dx: i32, dy: i32) -> i32 {
     clip_op(hdc, |dc| {
+        let map = dc.a.map();
+        let (from, to) = (map.point((0, 0)), map.point((dx, dy)));
         if let Some(c) = &mut dc.a.clip {
-            c.offset(dx, dy);
+            c.offset(to.0.saturating_sub(from.0), to.1.saturating_sub(from.1));
         }
         0
     });
     with(|g| g.dc(hdc).map_or(ERROR, |dc| dc.eff.complexity()))
+}
+
+/// The logical rectangle that holds the pixels of `r`. A transform that only
+/// mirrors leaves its sides in the wrong order (measured).
+fn logical_bounds(dc: &Dc, r: &Rect) -> Rect {
+    let Some(back) = dc.a.map().inverse() else { return Rect::default() };
+    if back.upright() {
+        let ((left, top), (right, bottom)) = (back.back((r.left, r.top)), back.back((r.right, r.bottom)));
+        return Rect::new(left, top, right, bottom);
+    }
+    let p = [(r.left, r.top), (r.right, r.top), (r.right, r.bottom), (r.left, r.bottom)].map(|p| back.back(p));
+    let (mut lo, mut hi) = (p[0], p[0]);
+    for (x, y) in p {
+        lo = (lo.0.min(x), lo.1.min(y));
+        hi = (hi.0.max(x), hi.1.max(y));
+    }
+    Rect::new(lo.0, lo.1, hi.0, hi.1)
 }
 
 /// # Safety
@@ -657,8 +560,7 @@ pub extern "system" fn OffsetClipRgn(hdc: usize, dx: i32, dy: i32) -> i32 {
 pub unsafe extern "system" fn GetClipBox(hdc: usize, out: *mut Rect) -> i32 {
     with(|g| {
         let Some(dc) = g.dc(hdc) else { return ERROR };
-        let (dx, dy) = dc.offset();
-        let b = if dc.eff.is_empty() { Rect::default() } else { dc.eff.bounds().offset(-dx, -dy) };
+        let b = if dc.eff.is_empty() { Rect::default() } else { logical_bounds(dc, &dc.eff.bounds()) };
         if !out.is_null() {
             // SAFETY: the caller's RECT.
             unsafe { out.write_unaligned(b) };
@@ -730,7 +632,7 @@ pub unsafe extern "system" fn RectVisible(hdc: usize, r: *const Rect) -> i32 {
     let r = unsafe { r.read_unaligned() };
     with(|g| {
         let Some(dc) = g.dc(hdc) else { return 0 };
-        i32::from(dc.eff.overlaps(&dev_rect(dc, r.left, r.top, r.right, r.bottom)))
+        i32::from(!Rgn::combine(&dc.eff, &dev_region(dc, &r), Op::And).is_empty())
     })
 }
 
@@ -807,11 +709,12 @@ pub extern "system" fn GetDeviceCaps(hdc: usize, index: i32) -> i32 {
             return 0;
         }
         let (w, h) = sys::screen_size();
+        let (mm_w, mm_h) = crate::coords::screen_mm();
         match index {
             0 => 0x4000,     // DRIVERVERSION
             2 => 1,          // TECHNOLOGY: DT_RASDISPLAY
-            4 => w * 254 / 960,   // HORZSIZE (mm at 96 DPI)
-            6 => h * 254 / 960,   // VERTSIZE
+            4 => mm_w,       // HORZSIZE
+            6 => mm_h,       // VERTSIZE
             8 | 118 => w,    // HORZRES, DESKTOPHORZRES
             10 | 117 => h,   // VERTRES, DESKTOPVERTRES
             12 => 32,        // BITSPIXEL
