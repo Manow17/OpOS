@@ -28,7 +28,7 @@ pub mod thread;
 pub mod wait;
 
 pub use mutex::{Mutex, MutexGuard};
-pub use priority::{STARVED_MS, Standing, set_base_priority, set_multimedia, set_standing};
+pub use priority::{STARVED_MS, Standing, listed, set_base_priority, set_multimedia, set_standing};
 pub use thread::{State, Thread};
 pub use wait::{Semaphore, WaitQueue, WaitResult, block_releasing};
 

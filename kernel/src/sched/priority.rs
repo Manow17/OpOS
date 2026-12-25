@@ -209,8 +209,13 @@ fn share_or_not(key: &mut Key, t: &Thread) {
     let i = t.inputs(key);
     let shares = !i.ended && (i.multimedia != 0 || t.standing() == Standing::Sounds);
     // A thread whose share is used up stays where it is until there is new
-    // share, whatever it asks for meanwhile; leaving ends that too.
-    set_flag(t, SPENT, shares && t.has(SPENT));
+    // share, whatever it asks for meanwhile; leaving ends that too. No list
+    // keeps it then: the timer must not drop a thread's last reference. (The
+    // caller has another.)
+    if !shares && t.has(SPENT) {
+        set_flag(t, SPENT, false);
+        percpu::online().for_each(|c| c.sched.share.spent.lock().retain(|s| !core::ptr::eq(Arc::as_ptr(s), t)));
+    }
     set_flag(t, MULTIMEDIA, shares && !t.has(SPENT));
     update(key, t);
 }
@@ -415,7 +420,8 @@ pub(super) struct Share {
     used: AtomicU64,
     period_end: AtomicU64,
     /// Threads that wait for new share, and when there is some
-    /// (`u64::MAX`: none). The list changes with [`KEY`] held.
+    /// (`u64::MAX`: none). The list changes with [`KEY`] held, and has a
+    /// thread as long as that is [`SPENT`].
     spent: SpinLock<Vec<Arc<Thread>>>,
     refill_at: AtomicU64,
 }
@@ -508,18 +514,20 @@ pub(super) fn out_of_share(cpu: &PerCpu, t: &Arc<Thread>) -> bool {
     true
 }
 
-/// The running thread `me` is about to end: no list keeps it, as its last
-/// reference must not be dropped by the timer.
+/// In how many lists of threads without share `t` is (for the self-tests).
+pub fn listed(t: &Thread) -> usize {
+    let _key = KEY.lock();
+    percpu::online().map(|c| c.sched.share.spent.lock().iter().filter(|s| core::ptr::eq(Arc::as_ptr(s), t)).count()).sum()
+}
+
+/// The running thread `me` is about to end: it gets no share any more, and no
+/// list keeps it.
 pub(super) fn thread_ended(me: &Thread) {
     let mut key = KEY.lock();
     me.inputs(&mut key).ended = true;
-    if !me.has(MULTIMEDIA | SPENT) {
-        return;
-    }
-    share_or_not(&mut key, me);
-    tell_cpu(me);
-    for cpu in percpu::online() {
-        cpu.sched.share.spent.lock().retain(|t| !core::ptr::eq(Arc::as_ptr(t), me));
+    if me.has(MULTIMEDIA | SPENT) {
+        share_or_not(&mut key, me);
+        tell_cpu(me);
     }
 }
 
@@ -551,7 +559,7 @@ pub(super) fn on_timer(s: &CpuSched, cur: &Thread, now: u64) -> bool {
     if s.share.refill_at.load(Ordering::Relaxed) <= now {
         s.share.refill_at.store(u64::MAX, Ordering::Relaxed);
         // The references go before the lock does, so none is a thread's last
-        // (see `thread_ended`).
+        // (see `share_or_not`).
         let mut key = KEY.lock();
         let waited = core::mem::take(&mut *s.share.spent.lock());
         for t in &waited {

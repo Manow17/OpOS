@@ -36,6 +36,7 @@ pub const TESTS: Tests = &[
     ("starved_threads_are_boosted", starved_threads_are_boosted),
     ("multimedia_share_is_limited", multimedia_share_is_limited),
     ("multimedia_share_with_late_interrupts", multimedia_share_with_late_interrupts),
+    ("multimedia_threads_leave_the_list", multimedia_threads_leave_the_list),
     ("multimedia_threads_light_and_alone", multimedia_threads_light_and_alone),
 ];
 
@@ -814,6 +815,30 @@ fn multimedia_share_is_limited() -> TestResult {
         let mut crew = Crew::new(30_000);
         let group = multimedia_group(&mut crew, cpu, 2);
         shares_hold("two multimedia hogs on one processor", &[group], |s| limited(s) && s[1] >= 100 && s[2] >= 100)?;
+        crew.finish()
+    })
+}
+
+/// A thread that stops being a multimedia thread while its share is used up is
+/// in no list any more: if it ended then, the timer would drop it.
+fn multimedia_threads_leave_the_list() -> TestResult {
+    from_above(|| {
+        let cpu = last_cpu();
+        let mut crew = Crew::new(30_000);
+        let hog = multimedia_group(&mut crew, cpu, 1).remove(1);
+        let mut left = 0;
+        for _ in 0..100 {
+            sched::set_multimedia(&hog, Some(23));
+            runs_at(&hog, 4, SOON, "with its share used up")?;
+            // (New share may have come since.)
+            left += sched::listed(&hog);
+            sched::set_multimedia(&hog, None);
+            check!(sched::listed(&hog) == 0, "an ordinary thread waits for new share");
+            if left >= 5 {
+                break;
+            }
+        }
+        check!(left >= 5, "it was in the list {left} times only");
         crew.finish()
     })
 }
