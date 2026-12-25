@@ -99,6 +99,12 @@ pub struct Slot {
     pub slot: usize,
 }
 
+/// A method's result or argument: floats go through registers of their own.
+pub struct Passed {
+    pub bytes: usize,
+    pub float: bool,
+}
+
 /// The object whose face `this` is.
 ///
 /// # Safety
@@ -147,6 +153,24 @@ pub mod IUnknown {
     }
 }
 
+/// In place of a base, for interfaces that are not even IUnknown: the parts
+/// of a shader's reflection. They have no counts a program could change.
+#[allow(non_snake_case)]
+pub mod Nothing {
+    use super::*;
+
+    #[repr(C)]
+    pub struct Table {}
+    pub trait Methods: Object {}
+    impl<T: Object> Methods for T {}
+    pub const IIDS: &[Guid] = &[];
+
+    pub struct Of<T>(T);
+    impl<T: Object> Of<T> {
+        pub const TABLE: Table = Table {};
+    }
+}
+
 /// Functions a DLL exports and nobody has written yet: each says its name
 /// once and gives back its value, whatever it is called with.
 ///
@@ -167,7 +191,7 @@ macro_rules! refuses {
 macro_rules! interface {
     ($(#[$note:meta])* $name:ident : $base:ident = $iid:expr; { $( fn $method:ident ( $( $arg:ident : $ty:ty ),* $(,)? ) $( -> $ret:ty )? $( => $by:ty )? ; )* }) => {
         $(#[$note])*
-        #[allow(non_snake_case, unused_imports, clippy::too_many_arguments)]
+        #[allow(non_snake_case, unused_imports, clippy::too_many_arguments, dead_code)]
         pub mod $name {
             use super::*;
             use core::ffi::c_void;
@@ -192,6 +216,8 @@ macro_rules! interface {
                 }
                 all
             };
+            /// What each of its own methods gives back and takes.
+            pub const PASSED: &[&[$crate::Passed]] = &[ $( &[$crate::interface!(@passed ($($ret)?) ($($by)?)) $(, $crate::interface!(@passed ($ty) ()))*] ),* ];
             /// Its own methods.
             pub const SLOTS: &[$crate::Slot] = &[ $( $crate::Slot { name: stringify!($method), slot: core::mem::offset_of!(Table, $method) / 8 } ),* ];
 
@@ -205,6 +231,9 @@ macro_rules! interface {
             }
         }
     };
+    (@passed () ()) => { $crate::interface!(@passed (()) ()) };
+    (@passed ($ty:ty) ()) => { $crate::Passed { bytes: size_of::<$ty>(), float: matches!(stringify!($ty).as_bytes(), b"f32" | b"f64") } };
+    (@passed () ($by:ty)) => { $crate::interface!(@passed ($by) ()) };
     (@slot ($($ty:ty),*) () ()) => { unsafe extern "system" fn(*mut c_void $(, $ty)*) };
     (@slot ($($ty:ty),*) ($ret:ty) ()) => { unsafe extern "system" fn(*mut c_void $(, $ty)*) -> $ret };
     (@slot ($($ty:ty),*) () ($by:ty)) => { unsafe extern "system" fn(*mut c_void, *mut $by $(, $ty)*) -> *mut $by };
