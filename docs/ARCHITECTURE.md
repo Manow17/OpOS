@@ -9298,22 +9298,35 @@ Microsoft's run that one: piece 6 gives it the eight functions.
 Decided and built by piece 5; no other piece changes it.
 
 * **A game** is the program whose window is in front, whose chain (or one in
-  a window inside) covers the whole screen, and that gave a picture in the
-  last ten seconds. Nothing is guessed from names. The switch is Windows's
+  a window of its own inside) covers the whole screen, and that gave a picture
+  in the last ten seconds. A smaller chain beside it does not replace it.
+  Nothing is guessed from names. It stays one behind its own dialogs, the
+  desktop's windows and Task Manager; one that left the front is itself held
+  back. The switch is Windows's
   value (`HKCU\Software\Microsoft\GameBar\AutoGameModeEnabled`); a list in
   `HKCU\Software\OpOS\GameMode\Programs` says always or never for a program.
 * **The processor.** The game gets no priority of its own, so pretending to
   be one gains nothing. Threads of *other* programs that use more than 5% of
-  a processor run below it. Light threads, sound, the compositor and the
-  shell run above. Nothing is paused or frozen, and nobody starves: who is
+  a processor run below it (25% for a program that plays sound), judged by the
+  time in which they did not wait for one. Light threads, sound, the
+  compositor, the shell and Task Manager run above. What the shell started in
+  the last ten seconds is level with the busiest program until it has used a
+  second. Nothing is paused or frozen, and nobody starves: who is
   held back for 0.1 s gets a turn, all together at most a tenth of the
   processors' time.
-* **The GPU.** The game's jobs come first; one that waits too long gets a turn;
-  the compositor's own queue is never held.
+* **The GPU.** The game's jobs come first, then those of higher classes and
+  levels, and processes of equal standing take turns; one that waits too long
+  gets a turn; the compositor's own queue is never held.
 * **Pictures straight to the screen.** When the topmost thing on the screen is
   one opaque picture of exactly its size, the screen reads it, Game Mode or
   not: no copy, no composing. Anything above it (the launcher, a
   notification, the volume) composes that same frame again.
+* **Chains in windows inside windows.** The kernel tells the compositor what is
+  seen of each (`PLACES`), with the windows locked for one chain at a time. A
+  window that more than 256 others cut, or that falls into more than 256
+  pieces, is not told of and shows what GDI drew.
+* **`gamemode.dll`** (0x7FFC_F000_0000) says whether the program is in Game
+  Mode; no processor is set aside for it.
 
 ### Phase 9's interfaces
 

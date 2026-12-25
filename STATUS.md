@@ -2121,6 +2121,33 @@ shaders beyond the usual ones: 5.6 million through the JIT, 300,000 through the
 passes, 80,000 through Xe's compiler, 60,000 of them in the
 simulator too.
 
+### Phase 9 (running)
+
+* **Game Mode** (piece 5): a program whose chain covers the screen in front is a
+  game (Settings has a switch and a list: always or never). Busy threads of
+  background programs then run at priorities 1 to 3, with a slice at least
+  offered after 0.1 s; sound, the desktop and Task Manager stay above; the game
+  itself gains no priority. GPU queues go by game, class and level. An opaque
+  picture of the screen's size goes to the screen without composing, and
+  anything above it brings composing back in the same frame. Chains work in
+  child windows. `gamemode.dll` answers as Windows does in the compared
+  program. *Limits:* the gain was measured in QEMU on a busy PC only (late
+  pictures beside programs that use every processor: 40 of 330 without, 2 of
+  360 with it), not on real hardware; pictures in formats 24 and 10 are not
+  shown, and a picture of another size than the screen's is composed; one
+  `PLACES` call over very many chains has no limit, only each hold of the
+  windows' lock.
+* **Shaders** (pieces 2 to 4 and 8): Direct3D 9's, 10's, 11's and 12's bytecode
+  becomes our form and is compared with Microsoft's software renderers; wave
+  operations, 64-bit atomics, barycentrics, the stencil reference and
+  `InputAt` run interpreted and compiled. An endless shader on the software
+  GPU ends after about two seconds and its device is lost; others draw on.
+  *Limits:* small triangles are drawn 1 to 4% slower than before; Xe-LP's
+  compiler refuses the new words; a view with one mip always takes the
+  magnifying filter, where Windows takes the other above level 0.
+* **The ground** (piece 7): the tables of DXGI and Direct3D 9 to 12, checked
+  against the SDK's headers. The Direct3D DLLs refuse until their pieces are in.
+
 ### Phase 6's leftovers
 
 What the review above listed instead of fixing, fixed on 2026-12-23. Each

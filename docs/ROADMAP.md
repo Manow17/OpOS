@@ -2540,7 +2540,7 @@ window on it or draws with its graphics card.
 4. **Direct3D 9's shaders and fixed functions.** *Done.* `opos-sm3`: models 1.1
    to 3.0, and shaders written for the fixed functions' states.
    *Exit:* against the reference device's pictures and numbers.
-5. **Game Mode and full-screen pictures.** *Running.* The kernel's part, the
+5. **Game Mode and full-screen pictures.** *Done.* The kernel's part, the
    screen reading a program's picture, chains in windows inside windows,
    `gamemode.dll`, Settings' page.
 6. **What games ask of Windows.** *Running.* Sixteen DLLs and the functions games
@@ -2565,7 +2565,7 @@ window on it or draws with its graphics card.
    picks the PC's card is stopped; the whole suite passes; no behaviour changes.
    *Early* (within the first two hours): crates, lists and definitions,
    before the tables are full.
-8. **The form's new words run.** The interpreter, the passes, the x86-64 compiler and
+8. **The form's new words run.** *Done.* The interpreter, the passes, the x86-64 compiler and
    the software GPU's compute and pixel shaders run `Ballot`, `ReadLane`, lane
    numbers, `InputAt`, `Samples`, the least mip, 64-bit atomics, the stencil
    reference, barycentrics, and stop at `Call::stop`. `InputOf`, `PointOf`
