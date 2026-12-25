@@ -58,7 +58,7 @@ unsafe extern "system" {
     fn NtQueryValueKey(key: usize, name: *const UnicodeString, class: u32, out: *mut u8, length: u32, result: *mut u32) -> i32;
 }
 
-const DEVICE: &str = r"\\.\DISPLAY1";
+pub const DEVICE: &str = r"\\.\DISPLAY1";
 const DEVICE_STRING: &str = "OpOS Display Adapter";
 const DEVICE_ID: &str = r"OPOS\DISPLAY";
 /// The parts of the device's registry key; the first is always there.
@@ -67,7 +67,7 @@ const MONITOR: &str = r"\\.\DISPLAY1\Monitor0";
 const MONITOR_STRING: &str = "Generic PnP Monitor";
 const MONITOR_ID: &str = r"MONITOR\OPO0001";
 const MONITOR_KEY: &str = r"\Registry\Machine\System\CurrentControlSet\Control\Class\{4d36e96e-e325-11ce-bfc1-08002be10318}\0000";
-const MONITOR_INTERFACE: &str = r"\\?\DISPLAY#OPO0001#0";
+pub const MONITOR_INTERFACE: &str = r"\\?\DISPLAY#OPO0001#0";
 
 const BITS_PER_PIXEL: u32 = 32;
 
@@ -116,6 +116,16 @@ fn modes() -> Vec<Mode> {
     let mut v = with_display(list).unwrap_or_default();
     v.sort_by_key(|m| (m.width, m.height, m.refresh_mhz));
     v
+}
+
+/// The mode the screen is in.
+pub fn current() -> Option<Mode> {
+    modes().into_iter().find(|m| m.flags & CURRENT != 0)
+}
+
+/// The screen's own mode, or the one it is in if it names none.
+pub fn preferred() -> Option<Mode> {
+    modes().into_iter().find(|m| m.flags & PREFERRED != 0).or_else(current)
 }
 
 /// Whole hertz, as DEVMODE has them (59.94 is 59 there, as on Windows).

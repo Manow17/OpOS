@@ -1479,7 +1479,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             }
             invalidate(h, false);
             place_caret(h, s);
-            0
+            1
         }
         EM_REPLACESEL => {
             // SAFETY: the message's string.
@@ -1493,7 +1493,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 // SAFETY: the caller's RECT.
                 unsafe { (lp as *mut [i32; 4]).write_unaligned(s.rect) };
             }
-            0
+            1
         }
         EM_SETRECT | EM_SETRECTNP => {
             if lp == 0 {
@@ -1501,7 +1501,10 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 format_rect(h, s);
             } else {
                 // SAFETY: the caller's RECT.
-                s.rect = unsafe { (lp as *const [i32; 4]).read_unaligned() };
+                let r = unsafe { (lp as *const [i32; 4]).read_unaligned() };
+                // (As many whole lines as fit.)
+                let lh = s.line_h.max(1);
+                s.rect = [r[0], r[1], r[2], r[1].saturating_add((r[3].saturating_sub(r[1]) / lh).max(1) * lh)];
                 s.rect_set = true;
             }
             layout(s, style);
@@ -1510,7 +1513,7 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
                 invalidate(h, false);
             }
             place_caret(h, s);
-            0
+            1
         }
         EM_SCROLL => {
             if !multi(style) {

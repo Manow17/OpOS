@@ -6,6 +6,7 @@
 //!   GetObjectType, DeleteObject, GetStockObject.
 //! * [`dc`]: memory DCs, the screen DC, window DCs (made by user32 on a
 //!   window's surface), attributes, coordinates, clipping, SaveDC.
+//! * [`device`]: pixel formats, gamma ramps, colour profiles: none.
 //! * [`draw`]: lines, rectangles, polygons, ellipses, regions filled and
 //!   framed, pixels.
 //! * [`blit`]: bitmaps and DIB sections, BitBlt and friends, DIB
@@ -26,6 +27,7 @@ extern crate alloc;
 
 pub mod blit;
 pub mod dc;
+pub mod device;
 pub mod draw;
 pub mod enumfont;
 pub mod font;
@@ -71,6 +73,8 @@ unsafe impl core::alloc::GlobalAlloc for ProcessHeap {
 #[global_allocator]
 static ALLOC: ProcessHeap = ProcessHeap;
 
+opos_dllmem::no_unwinding!();
+
 /// The DLL entry point.
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) -> i32 {
@@ -95,13 +99,4 @@ pub extern "system" fn GdiSetBatchLimit(_limit: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn GdiGetBatchLimit() -> u32 {
     1
-}
-
-/// The personality routine that the prebuilt `compiler_builtins` names in
-/// the unwind data of its 128-bit division (it was built for unwinding).
-/// gdi32 is built with panic=abort, so nothing ever unwinds and this is
-/// never called.
-#[unsafe(no_mangle)]
-pub extern "C" fn __CxxFrameHandler3() -> i32 {
-    1 // ExceptionContinueSearch
 }

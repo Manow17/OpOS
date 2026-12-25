@@ -375,7 +375,7 @@ pub fn register() {
         wndproc: DefDlgProcW as WndProc as usize as u64,
         wndproc_ansi: DefDlgProcA as WndProc as usize as u64,
         wnd_extra: DLGWINDOWEXTRA,
-        cursor: crate::input::LoadCursorW(0, 32512) as u64,
+        cursor: crate::cursor::system(32512) as u64,
         ..Default::default()
     };
     let mut atom = 0u64;
@@ -1200,7 +1200,7 @@ unsafe fn create_indirect(instance: usize, tpl: usize, parent: usize, proc_: usi
         } else if style & DS_CENTERMOUSE != 0 {
             let mut p = [0i32; 2];
             // SAFETY: a valid point.
-            unsafe { crate::input::GetCursorPos(&mut p) };
+            unsafe { crate::cursor::GetCursorPos(&mut p) };
             x = (p[0] - w / 2).min(wa[2] - w).max(wa[0]);
             y = (p[1] - h / 2).min(wa[3] - h).max(wa[1]);
         } else if style & DS_ABSALIGN == 0 && parent != 0 {
@@ -1411,7 +1411,7 @@ pub fn run_modal(h: usize, owner: usize, ansi: bool) -> isize {
         }
         // SAFETY: a valid MSG.
         unsafe {
-            if is_dialog_message(h, &m, ansi) == 0 {
+            if !crate::hooks::filtered(&m, MSGF_DIALOGBOX as i32) && is_dialog_message(h, &m, ansi) == 0 {
                 crate::keyboard::TranslateMessage(&m);
                 if ansi {
                     crate::message::DispatchMessageA(&m);
