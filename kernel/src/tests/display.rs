@@ -32,6 +32,7 @@ mod screens;
 
 pub use processes::TESTS as PRESENTS;
 pub use screens::TESTS as SCREENS;
+pub use screens::{Flipper, on_a_flipper};
 
 pub fn frame_clock_paces_waiters() -> TestResult {
     let Some(d) = display::get() else {

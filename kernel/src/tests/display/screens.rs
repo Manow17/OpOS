@@ -26,7 +26,7 @@ use crate::gpu::fence::Fence;
 use crate::gui::display::{self, Display, Layout, Point, Present};
 use crate::gui::screen::{Canvas, FLIP, Picture, Screen, ScreenMode, VBLANK};
 use crate::mm::section::{DataSection, Pages};
-use crate::mm::{phys_to_virt, pmm};
+use crate::mm::{PAGE_SIZE, phys_to_virt, pmm};
 use crate::ntstatus::{self as nt, NtStatus};
 use crate::sync::SpinLock;
 use crate::{console, sched, time};
@@ -171,7 +171,7 @@ impl Canvases {
 
     fn first_frame(&self) -> u64 {
         match &self.section.pages {
-            Pages::Screen(frames) => frames[0],
+            Pages::Screen(frames) => frames[(self.at.offset / PAGE_SIZE) as usize],
             _ => 0,
         }
     }
@@ -290,7 +290,7 @@ fn presents_check_their_numbers() -> TestResult {
 }
 
 /// A screen that flips at its vertical blank, which the test makes.
-struct Flipper {
+pub struct Flipper {
     mode: ScreenMode,
     pixels: SpinLock<Vec<u32>>,
     base: u64,
@@ -300,11 +300,11 @@ struct Flipper {
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-struct Flips {
+pub struct Flips {
     /// The first page of the picture shown; 0: the canvas.
-    shown: u64,
+    pub shown: u64,
     /// The one it changes to at the next blank.
-    next: Option<u64>,
+    pub next: Option<u64>,
     flushes: u32,
 }
 
@@ -316,7 +316,7 @@ impl Flipper {
     }
 
     /// A vertical blank at `now`.
-    fn blank(&self, now: u64) {
+    pub fn blank(&self, now: u64) {
         {
             let mut s = self.state.lock();
             if let Some(next) = s.next.take() {
@@ -326,7 +326,7 @@ impl Flipper {
         display::vblank(now);
     }
 
-    fn flips(&self) -> Flips {
+    pub fn flips(&self) -> Flips {
         *self.state.lock()
     }
 }
@@ -349,7 +349,7 @@ impl Screen for Flipper {
         Ok(())
     }
     fn flip(&self, picture: &Picture) -> Result<(), NtStatus> {
-        self.state.lock().next = Some(picture.frames[0]);
+        self.state.lock().next = Some(picture.frames[(picture.offset / PAGE_SIZE) as usize]);
         Ok(())
     }
     fn flipped(&self) -> bool {
@@ -371,6 +371,11 @@ impl Screen for Flipper {
 }
 
 fn pictures_are_flipped_to() -> TestResult {
+    on_a_flipper(flips)
+}
+
+/// Runs `test` while the display's screen is a made-up one that flips.
+pub fn on_a_flipper(test: impl FnOnce(&Display, &Flipper) -> TestResult) -> TestResult {
     let Some(d) = display::get() else {
         kprintln!("  (no display: nothing to test)");
         return Ok(());
@@ -378,7 +383,7 @@ fn pictures_are_flipped_to() -> TestResult {
     let real = d.current();
     let made_up = Flipper::new(size(640, 480));
     display::use_screen(made_up.clone());
-    let result = flips(&d, &made_up);
+    let result = test(&d, &made_up);
     // (A blank still to come lets the change go on at once.)
     made_up.blank(cpu::rdtsc());
     display::switch_to(real);

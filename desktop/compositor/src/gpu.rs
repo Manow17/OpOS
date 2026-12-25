@@ -5,7 +5,7 @@
 //! command line's option goes before that.
 
 use crate::display::Display;
-use crate::render::{Drawn, Lost, Renderer, When};
+use crate::render::{Drawn, Lost, Renderer, When, rectangles};
 use crate::{say, sys};
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -67,19 +67,6 @@ fn registry() -> Option<String> {
     (status == 0).then(|| text.into())
 }
 
-/// `damage` as a present names it: how many rectangles, and which. Too many
-/// to name are 0, which means everything.
-fn rectangles(damage: &Region) -> (u32, [[i32; 4]; 16]) {
-    let (from, mut rects) = (damage.rects(), [[0; 4]; 16]);
-    if from.len() > rects.len() {
-        return (0, rects);
-    }
-    for (to, r) in rects.iter_mut().zip(from) {
-        *to = [r.x0, r.y0, r.x1, r.y1];
-    }
-    (from.len() as u32, rects)
-}
-
 impl Renderer for Gpu {
     fn name(&self) -> &'static str {
         "gpu"
@@ -101,10 +88,7 @@ impl Renderer for Gpu {
         let ready = sys::now();
         let Some(drawn) = drawn else { return Ok(Drawn { region: Region::new(), compose: ready - start, present: 0 }) };
         let (count, rects) = rectangles(&drawn.damage);
-        let frame = match when {
-            When::Tick => display.frame,
-            When::Now => display.current_frame(),
-        };
+        let frame = display.frame_of(&when);
         let status = display.present_memory(&PresentMemory {
             memory: drawn.picture.memory.handle,
             offset: drawn.picture.offset,

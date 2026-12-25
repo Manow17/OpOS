@@ -122,7 +122,7 @@ impl Frame {
     }
 
     /// Its pixels from (x, y) on, as many as `out` holds, as BGRA.
-    fn read(&self, x: u32, y: u32, out: &mut [u32]) {
+    pub fn read(&self, x: u32, y: u32, out: &mut [u32]) {
         assert!(self.readable() && y < self.height && x as usize + out.len() <= self.width as usize);
         let at = y as usize * self.stride as usize + x as usize * 4;
         let fill = if self.hides() { 0xFF00_0000 } else { 0 };
@@ -156,6 +156,9 @@ pub struct Layer {
     /// the screen, also with `dest`: a layer is scaled first, then clipped,
     /// so one that moves with an animated layer needs a clip for each frame.
     pub clip: Option<(Rect, u32)>,
+    /// Drawn only in these parts of the screen, besides the clip: what lies
+    /// outside them belongs to others (a child window's siblings).
+    pub within: Option<Region>,
     /// Bumped by every change (the scene's counter): what a kept blurred
     /// backdrop of a glass layer above depends on.
     version: u64,
@@ -175,6 +178,9 @@ pub fn sample_at(i: i32, src: i32, dst: i32) -> (i32, i32, u32) {
     let a = (u >> 16) as i32;
     (a, (a + 1).min(src - 1), ((u >> 8) & 0xFF) as u32)
 }
+
+/// How far from the screen's corner an edge of a scaled layer may be.
+const FARTHEST: i32 = 1 << 20;
 
 impl Layer {
     /// Changes with anything that can change the layer's own pixels or
@@ -199,6 +205,9 @@ impl Layer {
     }
 
     /// True if any of it is on the screen.
+    ///
+    /// A scaled one with an edge beyond [`FARTHEST`] shows nothing: its size
+    /// cannot be counted any more. (A program may give its window any place.)
     pub fn shows(&self) -> bool {
         // (An image with no pixels shows nothing, scaled or not.)
         let empty = match &self.content {
@@ -206,7 +215,9 @@ impl Layer {
             Content::Frame(f) => !f.readable(),
             Content::Solid(_) | Content::Shadow(_) => false,
         };
-        self.visible && self.opacity > 0 && !empty && !self.screen_rect().is_empty()
+        let far = |v: i32| !(-FARTHEST..=FARTHEST).contains(&v);
+        let lost = self.dest.is_some_and(|d| [d.x0, d.y0, d.x1, d.y1].into_iter().any(far));
+        self.visible && self.opacity > 0 && !empty && !lost && !self.screen_rect().is_empty()
     }
 
     /// Where the layer is drawn: its rectangle, or its destination.
@@ -221,7 +232,15 @@ impl Layer {
             (Some((w, h)), None) => self.rect.intersect(&Rect::new(self.rect.x0, self.rect.y0, w as i32, h as i32)),
             _ => self.rect,
         };
-        self.clip.map_or(all, |(c, _)| all.intersect(&c))
+        let all = self.clip.map_or(all, |(c, _)| all.intersect(&c));
+        self.within.as_ref().map_or(all, |w| all.intersect(&w.bounds()))
+    }
+
+    /// The rectangles of `r`, a part of the extent, in which it is drawn.
+    pub fn drawn_in(&self, r: Rect) -> impl Iterator<Item = Rect> + '_ {
+        let parts = self.within.as_ref().map(|w| w.rects().iter().map(move |p| p.intersect(&r)));
+        let all = self.within.is_none().then_some(r);
+        parts.into_iter().flatten().chain(all).filter(|r| !r.is_empty())
     }
 
     /// The screen rectangle whose corners are rounded, and their radius: the
@@ -285,7 +304,7 @@ impl Layer {
             }
         };
         let g = self.glass_area();
-        if g.overlaps(r) {
+        if g.overlaps(r) || self.within.as_ref().is_some_and(|w| !w.rects().iter().any(|p| p.contains(r))) {
             return false;
         }
         let (sr, k) = self.corners();
@@ -490,7 +509,7 @@ impl Scene {
     pub fn add(&mut self, rect: Rect, content: Content, opacity: u8, radius: u32) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
-        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content, glass: Rect::EMPTY, opaque: None, dest: None, clip: None, version: 0, changed: Region::new() });
+        self.layers.push(Layer { id, rect, opacity, radius, visible: true, content, glass: Rect::EMPTY, opaque: None, dest: None, clip: None, within: None, version: 0, changed: Region::new() });
         let i = self.layers.len() - 1;
         self.changed_whole(i);
         self.bump(i);
@@ -592,6 +611,14 @@ impl Scene {
             return true;
         }
         self.change(id, |l| l.clip = clip)
+    }
+
+    /// Draws the layer only in these parts of the screen (None: all of it).
+    pub fn set_within(&mut self, id: u32, within: Option<Region>) -> bool {
+        if self.layer(id).is_some_and(|l| l.within == within) {
+            return true;
+        }
+        self.change(id, |l| l.within = within)
     }
 
     /// Moves a layer to the top of the stack.
@@ -722,6 +749,9 @@ mod tests {
             let mask = (r > 0).then(|| CornerMask::new(r));
             for y in e.y0.max(0)..e.y1.min(H as i32) {
                 for x in e.x0.max(0)..e.x1.min(W as i32) {
+                    if l.within.as_ref().is_some_and(|w| !w.contains_point(x, y)) {
+                        continue;
+                    }
                     let (lx, ly) = ((x - sr.x0) as u32, (y - sr.y0) as u32);
                     let mut src = match (&l.content, l.dest) {
                         (Content::Solid(c), _) => *c,
@@ -807,6 +837,13 @@ mod tests {
         Rect::new(g.below(W as u64 + 20) as i32 - 10, g.below(H as u64 + 20) as i32 - 10, g.below(60) as i32 + 1, g.below(50) as i32 + 1)
     }
 
+    /// Parts of the screen as a child window's siblings leave them.
+    fn rand_parts(g: &mut Rng) -> Region {
+        let mut parts = Region::from_rect(rand_rect(g).bounds(&rand_rect(g)));
+        (0..g.below(4)).for_each(|_| parts.subtract(rand_rect(g)));
+        Region::exactly(parts.rects().to_vec())
+    }
+
     #[test]
     fn damage_updates_match_full_redraws_and_the_reference() {
         std::thread::scope(|s| {
@@ -828,7 +865,7 @@ mod tests {
         let mut ids: Vec<u32> = Vec::new();
         for step in 0..120 {
             let pick = |g: &mut Rng, ids: &[u32]| ids[g.below(ids.len() as u64) as usize];
-            match g.below(15) {
+            match g.below(16) {
                 _ if ids.is_empty() => {}
                 0 => {
                     let id = pick(&mut g, &ids);
@@ -906,6 +943,12 @@ mod tests {
                     let id = pick(&mut g, &ids);
                     let c = if g.below(3) == 0 { None } else { Some((rand_rect(&mut g), g.below(20) as u32)) };
                     scene.set_clip(id, c);
+                }
+                13 => {
+                    // Only in some parts of the screen, or everywhere.
+                    let id = pick(&mut g, &ids);
+                    let within = (g.below(3) > 0).then(|| rand_parts(&mut g));
+                    scene.set_within(id, within);
                 }
                 _ => {}
             }
@@ -1089,6 +1132,7 @@ mod tests {
             let (radius, opacity) = (g.below(16) as u32, [255u8, 255, 140][g.below(3) as usize]);
             let dest = (g.below(2) == 0).then(|| rand_rect(&mut g));
             let clip = (g.below(2) == 0).then(|| (rand_rect(&mut g), g.below(12) as u32));
+            let within = (g.below(2) == 0).then(|| rand_parts(&mut g));
             let glass = if g.below(2) == 0 { Rect::new(0, 0, r.width(), r.height() / 2) } else { Rect::EMPTY };
             let below = rand_image(&mut g, W, H);
             let draw = |content: Content| {
@@ -1098,6 +1142,7 @@ mod tests {
                 s.set_glass(id, glass);
                 s.set_dest(id, dest);
                 s.set_clip(id, clip);
+                s.set_within(id, within.clone());
                 let mut buf = vec![0u32; (W * H) as usize];
                 s.compose(&mut Target::new(W, H, W as usize, &mut buf));
                 buf
@@ -1144,6 +1189,32 @@ mod tests {
                 assert!((shows.x0..).zip(row).all(|(x, &p)| pixel::over(p, 0xFF20_3040) == at(x)), "case {i}: {dest:?}, row {y}");
             }
         }
+    }
+
+    /// A picture stretched over a window that a program put at the end of all
+    /// numbers shows nothing, and the others are drawn as ever.
+    #[test]
+    fn a_scaled_layer_beyond_all_bounds_shows_nothing() {
+        let mut store = Vec::new();
+        let frame = frame_of(&Image::new(40, 30, 0xFFFF_FFFF), Frame::BGRX, &mut store);
+        let (low, high) = (i32::MIN + 50, i32::MAX - 50);
+        let (w, h) = (W as i32, H as i32);
+        for dest in [[low, 0, w, h], [0, low, w, h], [0, 0, high, h], [0, 0, w, high], [low, low, high, high], [-FARTHEST - 1, 0, w, h], [i32::MIN, i32::MIN, i32::MAX, i32::MAX]] {
+            let mut s = Scene::new(W, H, 0x203040);
+            let id = s.add(Rect::new(0, 0, 40, 30), Content::Frame(frame), 255, 0);
+            s.set_dest(id, Some(Rect::from_edges(dest[0], dest[1], dest[2], dest[3])));
+            assert!(!s.layers()[0].shows(), "{dest:?}");
+            let mut buf = vec![0u32; (W * H) as usize];
+            s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+            assert!(buf.iter().all(|&p| p == 0xFF20_3040), "{dest:?}");
+        }
+        // As far as may be it is drawn.
+        let mut s = Scene::new(W, H, 0x203040);
+        let id = s.add(Rect::new(0, 0, 40, 30), Content::Frame(frame), 255, 0);
+        s.set_dest(id, Some(Rect::from_edges(-FARTHEST, -FARTHEST, FARTHEST, FARTHEST)));
+        let mut buf = vec![0u32; (W * H) as usize];
+        s.compose(&mut Target::new(W, H, W as usize, &mut buf));
+        assert!(buf.iter().all(|&p| p == 0xFFFF_FFFF));
     }
 
     #[test]

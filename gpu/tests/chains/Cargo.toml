@@ -1,14 +1,32 @@
 [package]
 name = "opos-gpu-chains"
-description = "gpuchain.exe: a window that presents whole pictures"
+description = "gpuchain.exe, gpugame.exe and gpuload.exe: windows that present whole pictures"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lib]
+name = "gpu_chains"
+path = "src/lib.rs"
+test = false
+bench = false
+
 [[bin]]
 name = "gpuchain"
 path = "src/gpuchain.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "gpugame"
+path = "src/gpugame.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "gpuload"
+path = "src/gpuload.rs"
 test = false
 bench = false
 

@@ -143,13 +143,28 @@ unsafe impl Plain for Nothing {}
 /// A process whose thread never runs: the test makes its calls.
 pub struct Program {
     pub process: Arc<Process>,
-    _thread: Arc<Thread>,
+    thread: Arc<Thread>,
 }
 
 impl Program {
     pub fn new() -> Result<Arc<Program>, String> {
-        let (process, thread) = proc::spawn_suspended("spin.exe", 0).map_err(failed("spin.exe"))?;
-        Ok(Arc::new(Program { process, _thread: thread }))
+        Program::named("spin.exe")
+    }
+
+    pub fn named(name: &'static str) -> Result<Arc<Program>, String> {
+        let (process, thread) = proc::spawn_suspended(name, 0).map_err(failed(name))?;
+        Ok(Arc::new(Program { process, thread }))
+    }
+
+    /// As if `parent` had started it.
+    pub fn started_by(name: &'static str, parent: &Arc<Process>) -> Result<Arc<Program>, String> {
+        let (process, thread, _) = proc::spawn_child(parent, name, proc::default_params(name), false, None, true, proc::ConsoleChoice::Detached, false).map_err(failed(name))?;
+        Ok(Arc::new(Program { process, thread }))
+    }
+
+    /// Lets its thread run after all.
+    pub fn run(&self) {
+        proc::resume_new_thread(self.thread.clone());
     }
 
     pub fn pid(&self) -> u64 {
@@ -159,6 +174,10 @@ impl Program {
     /// A handle to `\Device\Gpu`.
     pub fn open(&self) -> Result<u64, String> {
         self.give(Object::Gpu(gpu::open()))
+    }
+
+    pub fn object(&self, h: u64) -> Result<Object, String> {
+        self.process.handles.lock().get(h).ok_or(format!("no handle {h:#x}"))
     }
 
     pub fn give(&self, object: Object) -> Result<u64, String> {
@@ -180,12 +199,17 @@ impl Program {
     /// One control call on the device `h`, as the system call makes it: a
     /// structure in, a structure out.
     pub fn call<I: Plain, O: Plain>(&self, h: u64, code: u32, input: &I) -> Result<O, NtStatus> {
-        let object = self.process.handles.lock().get(h).ok_or(nt::INVALID_HANDLE)?;
-        let Object::Gpu(device) = object else { return Err(nt::OBJECT_TYPE_MISMATCH) };
         let mut reply = vec![0u8; size_of::<O>()];
-        let n = gpu::ioctl(&device, &self.process, code, input.as_bytes(), &mut reply)?;
+        let n = self.ioctl(h, code, input.as_bytes(), &mut reply)?;
         assert!(n == size_of::<O>(), "{n} bytes of reply to code {code:#x}");
         Ok(O::from_bytes(&reply).expect("as long as it is"))
+    }
+
+    /// The same, of any bytes; how many came back.
+    pub fn ioctl(&self, h: u64, code: u32, input: &[u8], reply: &mut [u8]) -> Result<usize, NtStatus> {
+        let object = self.process.handles.lock().get(h).ok_or(nt::INVALID_HANDLE)?;
+        let Object::Gpu(device) = object else { return Err(nt::OBJECT_TYPE_MISMATCH) };
+        gpu::ioctl(&device, &self.process, code, input, reply)
     }
 
     pub fn end(&self) -> TestResult {
@@ -358,7 +382,12 @@ impl Client {
 
 /// Memory made on the device `handle` of `program`.
 pub fn make(program: &Program, handle: u64, pages: u64) -> Result<Memory, NtStatus> {
-    let how = abi::NewMemory { size: pages * PAGE_SIZE, flags: 0, reserved: 0 };
+    make_with(program, handle, pages, 0)
+}
+
+/// The same with `MEMORY_*`.
+pub fn make_with(program: &Program, handle: u64, pages: u64, flags: u32) -> Result<Memory, NtStatus> {
+    let how = abi::NewMemory { size: pages * PAGE_SIZE, flags, reserved: 0 };
     let new: abi::NewHandle = program.call(handle, abi::MEMORY, &how)?;
     assert!(new.size == how.size, "{} bytes made, not {}", new.size, how.size);
     let (section, frames) = memory::memory_of(&program.process, new.handle, true)?;
@@ -385,6 +414,12 @@ impl JobWriter<'_> {
 
     pub fn wait(mut self, at: u64, value: u64) -> Self {
         self.client.commands.wait(&mut self.words, at, value);
+        self
+    }
+
+    /// A command of the test engine's own.
+    pub fn words(mut self, command: [u64; 4]) -> Self {
+        self.words.extend(command.iter().flat_map(|w| [*w as u32, (*w >> 32) as u32]));
         self
     }
 

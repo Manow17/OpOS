@@ -179,6 +179,9 @@ pub fn random_graphs(rig: &Rig) -> TestResult {
         }).collect();
         for gate in 1..=GATES {
             sched::sleep_ms(random.below(4) as u64);
+            // In whatever order they stand meanwhile.
+            let how = abi::Priority { what: abi::PRIORITY_LEVEL, value: random.below(15) as i32 - 7 };
+            clients[random.below(CLIENTS)].tell(abi::PRIORITY, &how).map_err(failed("PRIORITY"))?;
             clients[0].signal(fences[0][queues.len()], gate)?;
         }
         for s in sides {

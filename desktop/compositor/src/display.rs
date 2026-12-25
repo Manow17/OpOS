@@ -6,7 +6,8 @@
 //! the pointer there instead of in a layer: the kernel moves it as the
 //! cursor moves (`pointer.rs` gives it the image).
 
-use crate::render::Renderer;
+use crate::direct::Direct;
+use crate::render::{Renderer, When};
 use crate::sys;
 use alloc::boxed::Box;
 use alloc::vec;
@@ -76,6 +77,8 @@ pub struct Display {
     pub frame_start: u64,
     /// What draws on it, chosen at the first frame (`render.rs`).
     pub renderer: RefCell<Option<Box<dyn Renderer>>>,
+    /// What goes to the screen without it (`direct.rs`).
+    pub direct: Direct,
 }
 
 /// Opens the display, as its owner with `acquire`. The info, or the
@@ -113,7 +116,7 @@ impl Display {
         if info.flags & abi::CURSOR_PLANE != 0 {
             PLANE.store(handle, Ordering::Release);
         }
-        Ok(Display { handle, info, back, staging, frame: info.frame, frame_start: 0, renderer: RefCell::new(None) })
+        Ok(Display { handle, info, back, staging, frame: info.frame, frame_start: 0, renderer: RefCell::new(None), direct: Direct::default() })
     }
 
     /// After the scene changed: asks for the display's data again if its mode
@@ -130,6 +133,7 @@ impl Display {
         }
         let Some((back, staging)) = buffers(&info) else { return false };
         (self.info, self.back, self.staging) = (info, back, staging);
+        self.direct.forget();
         true
     }
 
@@ -170,6 +174,14 @@ impl Display {
             return self.frame;
         }
         self.frame + sys::now().saturating_sub(self.frame_start) / self.info.frame_period.max(1)
+    }
+
+    /// The frame a picture drawn `when` is made for.
+    pub fn frame_of(&self, when: &When) -> u64 {
+        match when {
+            When::Tick => self.frame,
+            When::Now => self.current_frame(),
+        }
     }
 
     /// The cursor once its serial passes `after`, waiting up to `timeout`

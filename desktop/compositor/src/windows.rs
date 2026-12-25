@@ -37,7 +37,7 @@
 //! snap zone the compositor shows where it would go: a glass preview
 //! under the window that grows from it.
 
-use crate::chains::{Chains, Place};
+use crate::chains::{Chains, Root};
 use crate::cpu;
 use crate::display::Display;
 use crate::sys;
@@ -511,11 +511,13 @@ impl Windows {
         let mut changed = false;
         if let Some(list) = self.read(timeout) {
             changed |= self.apply(scene, &list);
+            self.chains.read();
         }
         changed |= self.hover(scene);
         changed |= self.animate(scene);
-        let places: Vec<Place> = self.wins.iter().filter(|w| w.e.chain != 0).map(|w| Place { window: w.hwnd, chain: w.e.chain, body: w.body, client: rect_of(w.e.client) }).collect();
-        changed |= self.chains.update(scene, &places);
+        let root = |w: &Win| Root { window: w.hwnd, chain: w.e.chain != 0, body: w.body, rect: rect_of(w.e.rect), client: rect_of(w.e.client), minimized: w.minimized };
+        let roots: Vec<Root> = self.wins.iter().map(root).collect();
+        changed |= self.chains.update(scene, &roots);
         changed
     }
 
@@ -867,7 +869,7 @@ impl Windows {
         // minimized window goes to the bottom of the z-order.)
         let flying = |w: &Win| w.minimized;
         let order_wins = self.wins.iter().filter(|w| !flying(w)).chain(self.wins.iter().filter(|w| flying(w)));
-        let want: Vec<u32> = order_wins.flat_map(|w| w.preview.as_ref().map(|p| p.layer).into_iter().chain(w.shadow).chain(core::iter::once(w.body)).chain(self.chains.layer(w.hwnd))).collect();
+        let want: Vec<u32> = order_wins.flat_map(|w| w.preview.as_ref().map(|p| p.layer).into_iter().chain(w.shadow).chain(core::iter::once(w.body)).chain(self.chains.layers(w.hwnd))).collect();
         let have: Vec<u32> = scene.layers().iter().map(|l| l.id).filter(|id| want.contains(id)).collect();
         if want != have {
             for id in want {

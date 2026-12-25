@@ -51,6 +51,12 @@ impl Gpus {
     pub fn figures(&self, adapter: u32, process: u64) -> Figures {
         self.ask(abi::FIGURES, abi::AskFigures { adapter, reserved: 0, process }.as_bytes()).unwrap_or(NONE)
     }
+
+    /// The process in Game Mode; 0: none. (The tests' driver does not ask.)
+    #[allow(dead_code)]
+    pub fn game(&self) -> u64 {
+        self.ask::<abi::Game>(abi::GAME, &[]).map_or(0, |g| g.process)
+    }
 }
 
 impl Drop for Gpus {

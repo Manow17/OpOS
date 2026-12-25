@@ -3,7 +3,8 @@
 //! A thread runs at the highest of
 //! * its own priority: the base (`set_base_priority`), 15 while it is
 //!   boosted because it starved, or its multimedia priority
-//!   (`set_multimedia`) while its processor still has share for it;
+//!   (`set_multimedia`) while its processor still has share for it. The base
+//!   itself counts for less or more while a game runs (`set_standing`);
 //! * the priorities of the threads that wait for a [`Mutex`](super::Mutex)
 //!   it holds, along chains of holders that wait themselves.
 //!
@@ -47,7 +48,8 @@ pub const STARVED_MS: u64 = 4_000;
 /// The priority of a boosted thread, and the one from which on threads get
 /// no boost.
 const BOOST_PRIORITY: u8 = 15;
-/// How long a boosted thread runs before it is back at its own priority.
+/// How long a starved thread runs boosted before it is back at its own
+/// priority.
 const BOOST_US: u64 = 2 * super::QUANTUM_US;
 /// How many threads one look at the run queues may boost.
 const BOOSTS_PER_SCAN: usize = 16;
@@ -59,6 +61,57 @@ pub(super) const BOOSTED: u8 = 1;
 pub(super) const MULTIMEDIA: u8 = 2;
 /// `Thread::flags`: a multimedia thread whose share is used up.
 const SPENT: u8 = 4;
+/// `Thread::flags`: its [`Standing`], none for `Own`.
+const LIGHT: u8 = 8;
+const LOWERED: u8 = 16;
+const LIFTED: u8 = 32;
+const SOUNDS: u8 = 64;
+const OPENING: u8 = 128;
+const STANDINGS: u8 = LIGHT | LOWERED | LIFTED | SOUNDS | OPENING;
+
+/// What a thread's base priority counts for while a game runs (see
+/// [`Favour`](super::Favour)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    Own,
+    /// As it is, but the thread may be boosted early.
+    Light,
+    /// Less than any ordinary priority, in the same order.
+    Lowered,
+    /// At least a service's.
+    Lifted,
+    /// At least a boosted thread's: level with the busiest program.
+    Opening,
+    /// It feeds a sound: as a multimedia thread of a service's priority,
+    /// with those threads' bounded share.
+    Sounds,
+}
+
+impl Standing {
+    fn flag(self) -> u8 {
+        match self {
+            Standing::Own => 0,
+            Standing::Light => LIGHT,
+            Standing::Lowered => LOWERED,
+            Standing::Lifted => LIFTED,
+            Standing::Opening => OPENING,
+            Standing::Sounds => SOUNDS,
+        }
+    }
+
+    fn of(self, base: u8) -> u8 {
+        match self {
+            Standing::Own | Standing::Light | Standing::Sounds => base,
+            Standing::Lowered => match base {
+                0..=4 => base.min(1),
+                5..=7 => 2,
+                _ => 3,
+            },
+            Standing::Lifted => base.max(super::SERVICE_PRIORITY),
+            Standing::Opening => base.max(BOOST_PRIORITY),
+        }
+    }
+}
 
 /// Proof that [`KEY`] is held.
 pub(super) struct Key(());
@@ -69,6 +122,8 @@ pub(super) struct Inputs {
     base: u8,
     /// 0: not a multimedia thread.
     multimedia: u8,
+    /// It is about to end, and gets no share any more.
+    ended: bool,
     /// The mutexes it holds that others wait for.
     held: Vec<*const RawMutex>,
     /// The mutex it waits for.
@@ -77,7 +132,7 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub(super) fn new(base: u8) -> RacyCell<Self> {
-        RacyCell::new(Self { base, multimedia: 0, held: Vec::new(), waits_for: null() })
+        RacyCell::new(Self { base, multimedia: 0, ended: false, held: Vec::new(), waits_for: null() })
     }
 }
 
@@ -91,14 +146,26 @@ impl Thread {
     /// Its priority without what waiting threads lend it.
     fn own_priority(&self, key: &mut Key) -> u8 {
         let i = self.inputs(key);
+        let base = self.standing().of(i.base);
         if self.has(SPENT) {
-            i.base.min(SPENT_PRIORITY)
+            base.min(SPENT_PRIORITY)
         } else if self.has(MULTIMEDIA) {
-            i.multimedia
+            i.multimedia.max(super::SERVICE_PRIORITY)
         } else if self.has(BOOSTED) {
-            i.base.max(BOOST_PRIORITY)
+            base.max(BOOST_PRIORITY)
         } else {
-            i.base
+            base
+        }
+    }
+
+    pub fn standing(&self) -> Standing {
+        match self.flags.load(Ordering::SeqCst) & STANDINGS {
+            0 => Standing::Own,
+            LIGHT => Standing::Light,
+            LOWERED => Standing::Lowered,
+            SOUNDS => Standing::Sounds,
+            OPENING => Standing::Opening,
+            _ => Standing::Lifted,
         }
     }
 
@@ -139,12 +206,39 @@ pub fn set_multimedia(t: &Thread, priority: Option<u8>) {
     assert!(priority.is_none_or(|p| (16..=super::MAX_PRIORITY).contains(&p)), "{priority:?} is no multimedia priority");
     let mut key = KEY.lock();
     t.inputs(&mut key).multimedia = priority.unwrap_or(0);
-    // A thread whose share is used up stays where it is until there is new
-    // share, whatever it asks for meanwhile; leaving ends that too.
-    set_flag(t, SPENT, priority.is_some() && t.has(SPENT));
-    set_flag(t, MULTIMEDIA, priority.is_some() && !t.has(SPENT));
-    update(&mut key, t);
+    share_or_not(&mut key, t);
     tell_cpu(t);
+}
+
+/// Notes whether `t` has a part in the share, and works out its priority.
+fn share_or_not(key: &mut Key, t: &Thread) {
+    let i = t.inputs(key);
+    let shares = !i.ended && (i.multimedia != 0 || t.standing() == Standing::Sounds);
+    // A thread whose share is used up stays where it is until there is new
+    // share, whatever it asks for meanwhile; leaving ends that too. No list
+    // keeps it then: the timer must not drop a thread's last reference. (The
+    // caller has another.)
+    if !shares && t.has(SPENT) {
+        set_flag(t, SPENT, false);
+        percpu::online().for_each(|c| c.sched.share.spent.lock().retain(|s| !core::ptr::eq(Arc::as_ptr(s), t)));
+    }
+    set_flag(t, MULTIMEDIA, shares && !t.has(SPENT));
+    update(key, t);
+}
+
+/// Has `t`'s base priority count for more or less from now on.
+pub fn set_standing(t: &Thread, standing: Standing) {
+    if t.standing() == standing {
+        return;
+    }
+    let mut key = KEY.lock();
+    let sounds = t.standing() == Standing::Sounds || standing == Standing::Sounds;
+    let others = t.flags.load(Ordering::Relaxed) & !STANDINGS;
+    t.flags.store(others | standing.flag(), Ordering::SeqCst);
+    share_or_not(&mut key, t);
+    if sounds {
+        tell_cpu(t); // its time counts, or does no more
+    }
 }
 
 fn set_flag(t: &Thread, flag: u8, on: bool) {
@@ -257,14 +351,48 @@ fn boost_starved() {
         let waiting = rq.below(BOOST_PRIORITY).filter(|t| now.saturating_sub(t.ready_since.load(Ordering::Relaxed)) >= limit);
         starved.extend(waiting.take(BOOSTS_PER_SCAN - starved.len()).cloned());
     }
-    for t in starved {
-        let mut key = KEY.lock();
-        // It may have run since; then the boost is only 6 ms it did not need.
-        t.boost_end.store(t.run_time() + time::us_to_ticks(BOOST_US), Ordering::Relaxed);
-        set_flag(&t, BOOSTED, true);
-        update(&mut key, &t);
-        tell_cpu(&t);
+    starved.iter().for_each(|t| boost(t, BOOST_US));
+}
+
+/// Lifts `t` above every program until it has run for `us`.
+fn boost(t: &Thread, us: u64) {
+    let mut key = KEY.lock();
+    // It may have run since it was chosen; then it did not need the boost.
+    t.boost_end.store(t.run_time() + time::us_to_ticks(us), Ordering::Relaxed);
+    set_flag(t, BOOSTED, true);
+    update(&mut key, t);
+    tell_cpu(t);
+}
+
+/// Boosts the threads [`Favour`](super::Favour) holds back that have been
+/// ready for `limit_us` without running, for one time slice each: the `most`
+/// that wait longest. How many it were.
+pub(super) fn boost_held_back(limit_us: u64, most: usize) -> usize {
+    let limit = time::us_to_ticks(limit_us);
+    let mut late: Vec<(u64, Arc<Thread>)> = Vec::with_capacity(most);
+    for cpu in percpu::online().filter(|c| c.sched.ready_count() != 0) {
+        let now = cpu::rdtsc();
+        let mut here: Vec<(u64, &Arc<Thread>)> = Vec::with_capacity(most + 1);
+        let mut kept: Vec<(u64, Arc<Thread>)> = Vec::with_capacity(most);
+        {
+            let rq = cpu.sched.rq.lock();
+            for t in rq.below(BOOST_PRIORITY).filter(|t| t.has(LIGHT | LOWERED)) {
+                let since = t.ready_since.load(Ordering::Relaxed);
+                let at = here.partition_point(|l| l.0 <= since);
+                if now.saturating_sub(since) >= limit && at < most {
+                    here.insert(at, (since, t));
+                    here.truncate(most);
+                }
+            }
+            kept.extend(here.iter().map(|&(since, t)| (since, t.clone())));
+        }
+        late.append(&mut kept);
     }
+    // (Dropped here, with no lock held: any may be a thread's last reference.)
+    late.sort_unstable_by_key(|l| l.0);
+    late.truncate(most);
+    late.iter().for_each(|(_, t)| boost(t, super::QUANTUM_US));
+    late.len()
 }
 
 /// The thread that looks for starved ones, above everything they starve
@@ -298,7 +426,8 @@ pub(super) struct Share {
     used: AtomicU64,
     period_end: AtomicU64,
     /// Threads that wait for new share, and when there is some
-    /// (`u64::MAX`: none). The list changes with [`KEY`] held.
+    /// (`u64::MAX`: none). The list changes with [`KEY`] held, and has a
+    /// thread as long as that is [`SPENT`].
     spent: SpinLock<Vec<Arc<Thread>>>,
     refill_at: AtomicU64,
 }
@@ -391,24 +520,31 @@ pub(super) fn out_of_share(cpu: &PerCpu, t: &Arc<Thread>) -> bool {
     true
 }
 
-/// The running thread `me` is about to end: no list keeps it, as its last
-/// reference must not be dropped by the timer.
-pub(super) fn thread_ended(me: &Thread) {
-    if me.flags.load(Ordering::Relaxed) & (MULTIMEDIA | SPENT) == 0 {
-        return;
-    }
-    set_multimedia(me, None);
+/// In how many lists of threads without share `t` is (for the self-tests).
+pub fn listed(t: &Thread) -> usize {
     let _key = KEY.lock();
-    for cpu in percpu::online() {
-        cpu.sched.share.spent.lock().retain(|t| !core::ptr::eq(Arc::as_ptr(t), me));
+    percpu::online().map(|c| c.sched.share.spent.lock().iter().filter(|s| core::ptr::eq(Arc::as_ptr(s), t)).count()).sum()
+}
+
+/// The running thread `me` is about to end: it gets no share any more, and no
+/// list keeps it.
+pub(super) fn thread_ended(me: &Thread) {
+    let mut key = KEY.lock();
+    me.inputs(&mut key).ended = true;
+    if me.has(MULTIMEDIA | SPENT) {
+        share_or_not(&mut key, me);
+        tell_cpu(me);
     }
 }
 
 /// Ends what has run out for the running thread `cur`: its boost, or its
 /// processor's multimedia share.
 pub(super) fn expire(cpu: &PerCpu, cur: &Arc<Thread>) {
-    if cur.flags.load(Ordering::Relaxed) == 0 {
+    if !cur.has(BOOSTED | MULTIMEDIA | LOWERED) {
         return;
+    }
+    if cur.has(LOWERED) {
+        cur.count_wait();
     }
     let now = cpu::rdtsc();
     if boost_deadline(cur) <= now {
@@ -429,7 +565,7 @@ pub(super) fn on_timer(s: &CpuSched, cur: &Thread, now: u64) -> bool {
     if s.share.refill_at.load(Ordering::Relaxed) <= now {
         s.share.refill_at.store(u64::MAX, Ordering::Relaxed);
         // The references go before the lock does, so none is a thread's last
-        // (see `thread_ended`).
+        // (see `share_or_not`).
         let mut key = KEY.lock();
         let waited = core::mem::take(&mut *s.share.spent.lock());
         for t in &waited {

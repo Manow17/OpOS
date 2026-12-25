@@ -10,7 +10,8 @@
 //! A click on a heading sorts by that column (again: the other way). Typing
 //! a process's name in the list selects it; End task (or Delete) ends the selected process
 //! (OpenProcess with PROCESS_TERMINATE, TerminateProcess with exit code
-//! 1). The selection follows its process when the list is sorted again.
+//! 1). The selection follows its process when the list is sorted again. The
+//! program in Game Mode has a mark after its name.
 //!
 //! A GPU's page: how busy its engines are and how much memory is used on it
 //! (`gpu.rs`).
@@ -110,6 +111,8 @@ struct TaskManager {
     sort: Sort,
     /// The selected process.
     selected: Option<u64>,
+    /// The one in Game Mode.
+    game: Option<u64>,
     cpu: History,
     memory: History,
     memory_used: u64,
@@ -168,6 +171,7 @@ fn run() -> u32 {
         rows: Vec::new(),
         sort: Sort { column: layout::NAME, descending: false },
         selected: None,
+        game: None,
         cpu: History::default(),
         memory: History::default(),
         memory_used: 0,
@@ -205,6 +209,14 @@ impl TaskManager {
         self.memory_total = s.memory_total;
         self.rows = s.procs;
         self.sort_rows();
+        let game = self.gpus.game();
+        if game != self.game {
+            self.game = game;
+            match self.rows.iter().find(|p| Some(p.pid) == game) {
+                Some(p) => say!("taskmgr: {} is in Game Mode", p.name),
+                None => say!("taskmgr: nothing is in Game Mode"),
+            }
+        }
         if self.selected.is_some_and(|pid| !self.rows.iter().any(|p| p.pid == pid)) {
             self.selected = None;
         }
@@ -380,7 +392,19 @@ impl TaskManager {
         let outer = l.list[2] - l.list[0];
         let border = listview::border(self.list, outer, self.scrolls());
         let texts: Vec<&str> = cells.iter().map(String::as_str).collect();
-        listview::cells(d, r, &COLS, &Layout::columns(outer), border, &texts, colour, 0);
+        let mut columns = Layout::columns(outer);
+        let name = columns[layout::NAME];
+        let mark = (self.game == Some(p.pid)).then(|| Layout::mark(r, (r[0] + name.0 - border, r[0] + name.1 - border), d.text_width(&p.name)));
+        if let Some(m) = mark {
+            // The name ends before it.
+            columns[layout::NAME].1 = m[0] - r[0] + border;
+        }
+        listview::cells(d, r, &COLS, &columns, border, &texts, colour, 0);
+        if let Some(m) = mark {
+            let (fill, text) = if selected { (WINDOW, self.accent) } else { (self.accent, WINDOW) };
+            d.round(m, 5, Some(fill), None);
+            d.text("Game", m, text, DT_CENTER);
+        }
         if di.state & ODS_FOCUS != 0 && !selected {
             d.frame(r, self.accent);
         }

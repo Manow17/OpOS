@@ -81,6 +81,11 @@ impl Gpus {
         Gpus { all: all.collect(), kernel, before: Vec::new(), at: now() }
     }
 
+    /// The process in Game Mode, if there is one.
+    pub fn game(&self) -> Option<u64> {
+        self.kernel.as_ref().map(figures::Gpus::game).filter(|&pid| pid != 0)
+    }
+
     /// A new sample; what each of `processes` does, in their order.
     pub fn sample(&mut self, processes: impl Iterator<Item = u64>, memory_total: u64) -> Vec<Use> {
         let Some(kernel) = &self.kernel else { return processes.map(|_| Use::default()).collect() };

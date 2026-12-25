@@ -93,10 +93,6 @@ fn chains(stage: &Stage, window: &Window) -> TestResult {
         (how.memory[1], how.released) = (memory, released);
         gives(make_one(&how).map(|_| ()), want, what)?;
     }
-    // Windows that are not the desktop's.
-    let child = stage.window_in(window.handle)?;
-    let inside = abi::NewChain { window: child.handle, ..good };
-    gives(make_one(&inside).map(|_| ()), nt::NOT_SUPPORTED, "a window inside another")?;
     // Every format, the most pictures.
     for (format, stride) in [(87, 256), (88, 256), (28, 256), (24, 256), (10, 512)] {
         let mut how = abi::NewChain { format, stride, height: 24, buffers: 4, ..good };

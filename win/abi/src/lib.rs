@@ -901,6 +901,9 @@ pub mod user {
     /// OpOS's own: a program called MessageBeep; its argument (SH_SOUND's
     /// `a`) is in lParam, where the others have a window.
     pub const HSHELL_OPOS_SOUND: u64 = 0x4F53;
+    /// OpOS's own: the window in front covers the whole screen (it is in
+    /// lParam), or none does any more (0). The dock makes room.
+    pub const HSHELL_OPOS_FULLSCREEN: u64 = 0x4F46;
 
     /// FRAME_STATE: the frame is drawn active (DefWindowProc's
     /// WM_NCACTIVATE).
@@ -2390,6 +2393,7 @@ pub mod dll {
     pub const UXTHEME: u64 = 0x7FFD_D000_0000;
     pub const RPCRT4: u64 = 0x7FFD_E000_0000;
     pub const USERENV: u64 = 0x7FFD_F000_0000;
+    pub const GAMEMODE: u64 = 0x7FFC_F000_0000;
 
     /// The system DLLs, by file name (lower case), as packed in the initrd.
     pub const KNOWN: &[(&str, u64)] = &[
@@ -2443,6 +2447,7 @@ pub mod dll {
         ("uxtheme.dll", UXTHEME),
         ("rpcrt4.dll", RPCRT4),
         ("userenv.dll", USERENV),
+        ("gamemode.dll", GAMEMODE),
         ("opd3d.dll", OPD3D),
         ("dxgi.dll", DXGI),
         ("d3d11.dll", D3D11),

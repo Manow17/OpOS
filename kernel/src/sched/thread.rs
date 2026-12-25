@@ -58,7 +58,7 @@ pub struct Thread {
     /// one that writes it.
     pub(super) priority: AtomicU8,
     pub(super) inputs: RacyCell<Inputs>,
-    /// `priority::BOOSTED` and `priority::MULTIMEDIA`.
+    /// `priority`'s: why it runs at another priority than its base.
     pub(super) flags: AtomicU8,
     /// `run_tsc` at which its boost ends.
     pub(super) boost_end: AtomicU64,
@@ -68,6 +68,9 @@ pub struct Thread {
     pub(super) queued_level: AtomicU8,
     /// TSC when it last became ready.
     pub(super) ready_since: AtomicU64,
+    /// TSC ticks it was ready without running, counted only while it is
+    /// held back (`Standing::Lowered`).
+    pub(super) waited: AtomicU64,
     /// Its level within the process's priority class (SetThreadPriority's
     /// value; the class and it make the base priority).
     pub level: AtomicI8,
@@ -142,6 +145,7 @@ impl Thread {
             queued_on: AtomicUsize::new(NOWHERE),
             queued_level: AtomicU8::new(0),
             ready_since: AtomicU64::new(0),
+            waited: AtomicU64::new(0),
             level: AtomicI8::new(0),
             no_boost: AtomicBool::new(false),
             affinity,
@@ -214,6 +218,28 @@ impl Thread {
         } else {
             done
         }
+    }
+
+    /// `waited`, including the wait that is going on.
+    pub(super) fn wait_time(&self) -> u64 {
+        let done = self.waited.load(Ordering::Relaxed);
+        match self.state() {
+            State::Ready => done + crate::arch::cpu::rdtsc().saturating_sub(self.ready_since.load(Ordering::Relaxed)),
+            State::Running => done + self.last_wait(),
+            _ => done,
+        }
+    }
+
+    /// How long it was ready before it began to run, if not yet in `waited`.
+    fn last_wait(&self) -> u64 {
+        self.slice_start.load(Ordering::Relaxed).saturating_sub(self.ready_since.load(Ordering::Relaxed))
+    }
+
+    /// Adds the wait before the time slice that is ending to `waited`. (Its
+    /// CPU's own; again in the same slice it adds nothing.)
+    pub(super) fn count_wait(&self) {
+        self.waited.fetch_add(self.last_wait(), Ordering::Relaxed);
+        self.ready_since.store(self.slice_start.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
     /// TSC ticks spent in user mode, including a stretch in user mode that

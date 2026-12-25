@@ -20,6 +20,7 @@
 //! | `WAIT` | address | value | | until the word there is at least the value |
 //! | `HANG` | | | | never ends |
 //! | `SPIN` | microseconds | | | works that long |
+//! | `TURN` | address | | | writes which turn of the engine's this is |
 //!
 //! Anything else is a fault at the command's own address.
 
@@ -43,6 +44,7 @@ pub const WRITE: u64 = 3;
 pub const WAIT: u64 = 4;
 pub const HANG: u64 = 5;
 pub const SPIN: u64 = 6;
+pub const TURN: u64 = 7;
 /// Bytes of a command.
 const COMMAND: u64 = 32;
 
@@ -522,6 +524,7 @@ impl Turn<'_> {
                 }
                 HANG => self.rest(u64::MAX)?,
                 SPIN => self.rest(a)?,
+                TURN => self.word(a, true, |w| w.store(self.run, Ordering::Release))?,
                 _ => return Err(wrong),
             }
             at += COMMAND;

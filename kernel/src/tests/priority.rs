@@ -36,6 +36,7 @@ pub const TESTS: Tests = &[
     ("starved_threads_are_boosted", starved_threads_are_boosted),
     ("multimedia_share_is_limited", multimedia_share_is_limited),
     ("multimedia_share_with_late_interrupts", multimedia_share_with_late_interrupts),
+    ("multimedia_threads_leave_the_list", multimedia_threads_leave_the_list),
     ("multimedia_threads_light_and_alone", multimedia_threads_light_and_alone),
 ];
 
@@ -46,12 +47,12 @@ const SOON: u64 = 2_000;
 /// For what must already be so.
 const NOW: u64 = 0;
 
-fn ms(n: u64) -> u64 {
+pub(super) fn ms(n: u64) -> u64 {
     time::us_to_ticks(n * 1000)
 }
 
 /// Runs a test on a thread the hogs cannot keep from its processor.
-fn from_above(f: fn() -> TestResult) -> TestResult {
+pub(super) fn from_above(f: fn() -> TestResult) -> TestResult {
     let result = Arc::new(SpinLock::new(Ok(())));
     let r = result.clone();
     sched::spawn_with("driver", DRIVER, None, move || {
@@ -63,7 +64,7 @@ fn from_above(f: fn() -> TestResult) -> TestResult {
 }
 
 /// Waits until `cond` holds, at most `within` ms.
-fn eventually(within: u64, cond: impl Fn() -> bool) -> bool {
+pub(super) fn eventually(within: u64, cond: impl Fn() -> bool) -> bool {
     let end = cpu::rdtsc() + ms(within);
     while cpu::rdtsc() < end {
         if cond() {
@@ -74,16 +75,16 @@ fn eventually(within: u64, cond: impl Fn() -> bool) -> bool {
     cond()
 }
 
-fn soon(cond: impl Fn() -> bool) -> bool {
+pub(super) fn soon(cond: impl Fn() -> bool) -> bool {
     eventually(SOON, cond)
 }
 
-fn runs_at(t: &Thread, priority: u8, within: u64, when: &str) -> TestResult {
+pub(super) fn runs_at(t: &Thread, priority: u8, within: u64, when: &str) -> TestResult {
     check!(eventually(within, || t.priority() == priority), "{when}: {} runs at {}, not at {priority}", t.name, t.priority());
     Ok(())
 }
 
-fn gets_to(t: &Thread, state: State) -> TestResult {
+pub(super) fn gets_to(t: &Thread, state: State) -> TestResult {
     check!(soon(|| t.state() == state), "{} is {}, not {}", t.name, t.state().name(), state.name());
     Ok(())
 }
@@ -91,18 +92,18 @@ fn gets_to(t: &Thread, state: State) -> TestResult {
 /// Tells a test's threads when to stop: when the test says so, or when its
 /// time is up.
 #[derive(Clone)]
-struct Run {
+pub(super) struct Run {
     stop: Arc<AtomicBool>,
     end: u64,
 }
 
 impl Run {
-    fn going(&self) -> bool {
+    pub(super) fn going(&self) -> bool {
         !self.stop.load(SeqCst) && cpu::rdtsc() < self.end
     }
 
     /// Keeps the processor busy to the end.
-    fn spin(&self) {
+    pub(super) fn spin(&self) {
         while self.going() {
             core::hint::spin_loop();
         }
@@ -110,7 +111,7 @@ impl Run {
 
     /// Looks for `cond` again and again, which takes a processor each time,
     /// but not all of it.
-    fn wait_until(&self, cond: impl Fn() -> bool) {
+    pub(super) fn wait_until(&self, cond: impl Fn() -> bool) {
         while self.going() && !cond() {
             sched::sleep_us(200);
         }
@@ -119,17 +120,17 @@ impl Run {
 
 /// The threads of one case. They are stopped and waited for when it ends,
 /// also when a check fails.
-struct Crew {
-    run: Run,
+pub(super) struct Crew {
+    pub(super) run: Run,
     threads: Vec<Arc<Thread>>,
 }
 
 impl Crew {
-    fn new(limit_ms: u64) -> Self {
+    pub(super) fn new(limit_ms: u64) -> Self {
         Self { run: Run { stop: Arc::new(AtomicBool::new(false)), end: cpu::rdtsc() + ms(limit_ms) }, threads: Vec::new() }
     }
 
-    fn add(&mut self, name: &str, priority: u8, pin: Option<usize>, f: impl FnOnce(&Run) + Send + 'static) -> Arc<Thread> {
+    pub(super) fn add(&mut self, name: &str, priority: u8, pin: Option<usize>, f: impl FnOnce(&Run) + Send + 'static) -> Arc<Thread> {
         let run = self.run.clone();
         let t = sched::spawn_with(name, priority, pin, move || f(&run));
         self.threads.push(t.clone());
@@ -137,7 +138,7 @@ impl Crew {
     }
 
     /// A thread that never gives up its processor.
-    fn hog(&mut self, priority: u8, pin: Option<usize>) -> Arc<Thread> {
+    pub(super) fn hog(&mut self, priority: u8, pin: Option<usize>) -> Arc<Thread> {
         self.add("hog", priority, pin, |run| run.spin())
     }
 
@@ -166,7 +167,7 @@ impl Crew {
 
     /// Stops the threads and waits for them; an error if one does not end
     /// (it is left behind then, which is better than a run that hangs).
-    fn finish(&mut self) -> TestResult {
+    pub(super) fn finish(&mut self) -> TestResult {
         self.run.stop.store(true, SeqCst);
         let threads = core::mem::take(&mut self.threads);
         let alive = |t: &&Arc<Thread>| t.state() != State::Dead;
@@ -533,10 +534,10 @@ fn change_waiting(asleep: bool, from: u8, to: u8) -> TestResult {
 }
 
 /// Seeded numbers (xorshift).
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -814,6 +815,30 @@ fn multimedia_share_is_limited() -> TestResult {
         let mut crew = Crew::new(30_000);
         let group = multimedia_group(&mut crew, cpu, 2);
         shares_hold("two multimedia hogs on one processor", &[group], |s| limited(s) && s[1] >= 100 && s[2] >= 100)?;
+        crew.finish()
+    })
+}
+
+/// A thread that stops being a multimedia thread while its share is used up is
+/// in no list any more: if it ended then, the timer would drop it.
+fn multimedia_threads_leave_the_list() -> TestResult {
+    from_above(|| {
+        let cpu = last_cpu();
+        let mut crew = Crew::new(30_000);
+        let hog = multimedia_group(&mut crew, cpu, 1).remove(1);
+        let mut left = 0;
+        for _ in 0..100 {
+            sched::set_multimedia(&hog, Some(23));
+            runs_at(&hog, 4, SOON, "with its share used up")?;
+            // (New share may have come since.)
+            left += sched::listed(&hog);
+            sched::set_multimedia(&hog, None);
+            check!(sched::listed(&hog) == 0, "an ordinary thread waits for new share");
+            if left >= 5 {
+                break;
+            }
+        }
+        check!(left >= 5, "it was in the list {left} times only");
         crew.finish()
     })
 }

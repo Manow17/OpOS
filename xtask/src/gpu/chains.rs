@@ -81,7 +81,7 @@ fn drawn_by(lines: &[String], renderer: &str) -> Result<(), String> {
 }
 
 /// What the compositor said of the pictures it read: how many.
-fn pictures(lines: &[String]) -> Result<u64, String> {
+pub fn pictures(lines: &[String]) -> Result<u64, String> {
     let (mut read, mut changed) = (0, 0);
     for l in lines.iter().filter_map(|l| l.split_once("OPOS-CHAINS ")) {
         let number = |key: &str| l.1.split_whitespace().find_map(|w| w.strip_prefix(key)?.parse::<u64>().ok()).ok_or(format!("a line without {key}: {}", l.1));
@@ -105,7 +105,7 @@ struct Looks<'a> {
 }
 
 /// A rectangle on the screen: left, top, right, bottom.
-type Area = [i32; 4];
+pub type Area = [i32; 4];
 
 impl Looks<'_> {
     /// The program's parts, one after the other.
@@ -219,7 +219,7 @@ impl Looks<'_> {
 }
 
 /// `client=left,top,right,bottom` of a line.
-fn area(line: &str) -> Result<Area, String> {
+pub fn area(line: &str) -> Result<Area, String> {
     let bad = || format!("no client area in {line:?}");
     let all = line.split_whitespace().find_map(|w| w.strip_prefix("client=")).ok_or_else(bad)?;
     let v: Vec<i32> = all.split(',').filter_map(|n| n.parse().ok()).collect();

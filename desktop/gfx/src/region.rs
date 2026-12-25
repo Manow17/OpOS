@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 /// Rectangles a region keeps before it starts merging.
 pub const DEFAULT_LIMIT: usize = 32;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Region {
     rects: Vec<Rect>,
     limit: usize,
@@ -40,6 +40,12 @@ impl Region {
         let mut g = Region::new();
         g.add(r);
         g
+    }
+
+    /// Exactly these rectangles, however many, which must not overlap.
+    pub fn exactly(mut rects: Vec<Rect>) -> Region {
+        rects.retain(|r| !r.is_empty());
+        Region { rects, limit: usize::MAX }
     }
 
     pub fn rects(&self) -> &[Rect] {

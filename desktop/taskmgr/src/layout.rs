@@ -23,6 +23,10 @@ pub const GRAPH_TITLE: i32 = 22;
 pub const HEADER_HEIGHT: i32 = 26;
 /// A row of the list.
 pub const ROW: i32 = 22;
+/// The mark of the program in Game Mode, in its row after the name.
+pub const MARK: (i32, i32) = (44, 16);
+/// Room between a cell's edges and its text (the list view's).
+const PAD: i32 = 6;
 /// The bottom line: the status and the End task button.
 pub const BOTTOM: i32 = 44;
 pub const BUTTON: (i32, i32) = (104, 28);
@@ -101,5 +105,13 @@ impl Layout {
             x += cw;
         }
         out
+    }
+
+    /// The mark in row `row` whose name column goes from `x0` to `x1`: after
+    /// the name, `name` wide, or at the column's end, where it cuts the name.
+    pub fn mark(row: [i32; 4], (x0, x1): (i32, i32), name: i32) -> [i32; 4] {
+        let x = (x0 + PAD + name + 8).min(x1 - PAD - MARK.0);
+        let y = (row[1] + row[3] - MARK.1) / 2;
+        [x, y, x + MARK.0, y + MARK.1]
     }
 }

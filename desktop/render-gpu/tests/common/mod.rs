@@ -5,7 +5,7 @@
 pub mod plain;
 
 use opos_gfx::shadow::Shadow;
-use opos_gfx::{Content, Image, Rect, Scene, Target, pixel};
+use opos_gfx::{Content, Image, Rect, Region, Scene, Target, pixel};
 use opos_gpu::Device;
 use opos_render_gpu::Renderer;
 
@@ -136,6 +136,9 @@ impl Random {
         if self.below(4) == 0 {
             self.clip(s, id);
         }
+        if self.below(5) == 0 {
+            self.within(s, id);
+        }
         id
     }
 
@@ -143,6 +146,17 @@ impl Random {
     fn clip(&mut self, s: &mut Scene, id: u32) {
         let clip = if self.below(3) == 0 { None } else { Some((self.rect(s), self.below(20))) };
         s.set_clip(id, clip);
+    }
+
+    /// Only in some parts of the screen, or everywhere.
+    fn within(&mut self, s: &mut Scene, id: u32) {
+        let mut parts = Region::from_rect(self.rect(s).bounds(&self.rect(s)));
+        for _ in 0..self.below(4) {
+            let r = self.rect(s);
+            parts.subtract(r);
+        }
+        let within = (self.below(3) > 0).then(|| Region::exactly(parts.rects().to_vec()));
+        s.set_within(id, within);
     }
 
     fn glass(&mut self, s: &mut Scene, id: u32) {
@@ -162,7 +176,7 @@ impl Random {
             return;
         }
         let id = self.pick(ids);
-        match self.below(15) {
+        match self.below(16) {
             0 => {
                 let r = self.rect(s);
                 s.move_to(id, r.x0, r.y0);
@@ -190,6 +204,7 @@ impl Random {
             }
             10 | 11 => self.glass(s, id),
             12 => self.clip(s, id),
+            14 => self.within(s, id),
             13 => _ = s.set_dest(id, if self.below(3) == 0 { None } else { Some(self.rect(s)) }),
             _ => {
                 let r = self.rect(s);

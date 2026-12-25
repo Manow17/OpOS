@@ -27,6 +27,7 @@ pub fn run() {
         } else {
             binds(d, a);
             queues(d);
+            priorities(d);
             submits(d, a);
             owner(d);
         }
@@ -50,16 +51,18 @@ fn before_open(d: Device) {
     gives(d.error::<_, abi::DeviceState>(abi::STATE, &NOTHING), INVALID_DEVICE_STATE, format_args!("STATE before OPEN"));
     gives(d.tell(abi::BIND, &abi::Bind::zeroed()), INVALID_DEVICE_STATE, format_args!("BIND before OPEN"));
     gives(d.tell(abi::SUBMIT, &abi::Submit::zeroed()), INVALID_DEVICE_STATE, format_args!("SUBMIT before OPEN"));
+    gives(d.tell(abi::PRIORITY, &abi::Priority { what: abi::PRIORITY_LEVEL, value: 0 }), INVALID_DEVICE_STATE, format_args!("PRIORITY before OPEN"));
+    check(d.get::<_, abi::Game>(abi::GAME, &NOTHING).process != u64::from(process_id()), format_args!("this program is in Game Mode"));
     for (id, reserved) in [(0, 0), (77, 0), (u32::MAX, 0), (d.adapters()[0].id, 1)] {
         gives(d.error::<_, abi::Adapter>(abi::OPEN, &abi::OpenAdapter { id, reserved }), INVALID_PARAMETER, format_args!("OPEN of {id}, reserved {reserved}"));
     }
-    for code in [0, 1, abi::ADAPTERS + 1, abi::ADAPTERS - 4, abi::LOOK + 4, u32::MAX] {
+    for code in [0, 1, abi::ADAPTERS + 1, abi::ADAPTERS - 4, abi::GAME + 4, u32::MAX] {
         gives(d.bytes(code, &[], &mut []).0, INVALID_DEVICE_REQUEST, format_args!("code {code:#x}"));
     }
 }
 
 /// Every code but the chains', with the bytes it takes and gives.
-fn all_codes() -> [(u32, usize, usize); 14] {
+fn all_codes() -> [(u32, usize, usize); 16] {
     [
         (abi::ADAPTERS, 0, size_of::<abi::Adapters>()),
         (abi::OPEN, size_of::<abi::OpenAdapter>(), size_of::<abi::Adapter>()),
@@ -75,6 +78,8 @@ fn all_codes() -> [(u32, usize, usize); 14] {
         (abi::STATE, 0, size_of::<abi::DeviceState>()),
         (abi::FIGURES, size_of::<abi::AskFigures>(), size_of::<abi::Figures>()),
         (abi::CANCEL, 0, 0),
+        (abi::PRIORITY, size_of::<abi::Priority>(), 0),
+        (abi::GAME, 0, size_of::<abi::Game>()),
     ]
 }
 
@@ -266,14 +271,37 @@ fn queues(d: Device) {
     let first = d.queue(abi::QUEUE_GRAPHICS);
     check(first == 1, format_args!("the first queue is {first}"));
     // The codes of the display's owner, from who is not.
-    let nothing = [0u8; 256];
+    let nothing = [0u8; size_of::<abi::Scan>()];
     for (code, takes, answers) in [
         (abi::SHOWN, size_of::<abi::AskChain>(), size_of::<abi::Shown>()),
         (abi::RELEASE, size_of::<abi::Release>(), 0),
         (abi::LOOK, size_of::<abi::Look>(), size_of::<abi::NewHandle>()),
+        (abi::SCAN, size_of::<abi::Scan>(), 0),
+        (abi::PLACES, 0, 1024),
     ] {
         let mut out = vec![0u8; answers];
         check(d.bytes(code, &nothing[..takes], &mut out).0 < 0, format_args!("code {code:#x} is the owner's"));
+    }
+}
+
+/// Classes and levels there are, and those there are not; none is left.
+fn priorities(d: Device) {
+    for (what, value, want) in [
+        (abi::PRIORITY_LEVEL, -7, SUCCESS),
+        (abi::PRIORITY_LEVEL, 7, SUCCESS),
+        (abi::PRIORITY_LEVEL, 0, SUCCESS),
+        (abi::PRIORITY_LEVEL, 8, INVALID_PARAMETER),
+        (abi::PRIORITY_LEVEL, i32::MIN, INVALID_PARAMETER),
+        (abi::PRIORITY_CLASS, 0, SUCCESS),
+        (abi::PRIORITY_CLASS, 4, SUCCESS),
+        (abi::PRIORITY_CLASS, 2, SUCCESS),
+        (abi::PRIORITY_CLASS, 5, PRIVILEGE_NOT_HELD),
+        (abi::PRIORITY_CLASS, 6, INVALID_PARAMETER),
+        (abi::PRIORITY_CLASS, -1, INVALID_PARAMETER),
+        (2, 0, INVALID_PARAMETER),
+        (u32::MAX, 0, INVALID_PARAMETER),
+    ] {
+        gives(d.tell(abi::PRIORITY, &abi::Priority { what, value }), want, format_args!("PRIORITY {what} of {value}"));
     }
 }
 

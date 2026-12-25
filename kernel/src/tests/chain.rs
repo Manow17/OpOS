@@ -8,11 +8,16 @@
 //!   old one's place, a compositor that holds pictures and dies, windows and
 //!   devices that go, and all of it at once.
 //! * `hostile.rs`: numbers no program should pass.
+//! * `scan.rs`: pictures the screen shows itself, on the machine's own and on
+//!   a made-up one that flips.
+//! * `places.rs`: where the pictures of windows inside others go.
 //! * `rig.rs`: a program that never runs, with a device and windows.
 
 mod hostile;
 mod live;
-mod rig;
+mod places;
+pub(super) mod rig;
+mod scan;
 mod turns;
 
 use super::{TestResult, Tests};
@@ -43,6 +48,10 @@ pub const TESTS: Tests = &[
     ("chain_scene_tells", live::scene_tells),
     ("chain_ends", live::ends),
     ("chain_all_at_once", live::all_at_once),
+    ("chain_goes_to_the_screen", scan::copied),
+    ("chain_is_flipped_to", scan::flipped),
+    ("chain_places_of_children", places::of_children),
+    ("chain_places_in_pieces", places::in_pieces),
     ("chain_hostile_numbers", hostile::numbers),
     ("chain_calls_of_others", hostile::calls_of_others),
 ];

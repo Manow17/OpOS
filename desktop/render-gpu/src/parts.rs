@@ -35,7 +35,7 @@ pub fn parts(scene: &Scene, upto: usize, rects: &[Rect]) -> Vec<Part> {
     let mut open: Vec<Rect> = rects.iter().filter(|r| !r.is_empty()).copied().collect();
     let mut out = Vec::new();
     for (i, l) in scene.layers()[..upto].iter().enumerate().rev().filter(|(_, l)| l.shows()) {
-        let mut shown = clip(&open, &l.extent());
+        let mut shown: Vec<Rect> = clip(&open, &l.extent()).into_iter().flat_map(|r| l.drawn_in(r)).collect();
         let mut add = |how, rects| out.push(Part { layer: Some(i), how, rects });
         if open.len() < MOST {
             for r in &hides(l) {
@@ -89,7 +89,9 @@ fn copies(l: &Layer) -> bool {
 /// Where the layer hides all below it, as rectangles that may overlap.
 fn hides(l: &Layer) -> Vec<Rect> {
     let own = l.opaque.map_or(l.extent(), |o| o.offset(l.rect.x0, l.rect.y0)).intersect(&l.extent());
-    let mut all = without(clip(&inner(l.corners()), &own), &l.glass_area());
+    let parts: Vec<Rect> = l.drawn_in(own).collect();
+    let whole = inner(l.corners()).iter().flat_map(|r| clip(&parts, r)).collect();
+    let mut all = without(whole, &l.glass_area());
     all.retain(|r| l.covers_opaquely(r));
     all
 }

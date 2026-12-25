@@ -7,6 +7,7 @@
 pub mod atom;
 pub mod clipboard;
 pub mod display;
+pub mod gamemode;
 pub mod input;
 pub mod paint;
 pub mod queue;

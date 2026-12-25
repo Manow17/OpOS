@@ -13,6 +13,9 @@
 //! * Display: the screen's size and colours; a page of its own (from the
 //!   Display button or `settings display`) sets another size
 //!   (`displaypage.rs`);
+//! * Game Mode (a page of its own, from the Display page's Game Mode button
+//!   or `settings gamemode`): the switch, and the programs that are always
+//!   or never games (`gamepage.rs`);
 //! * System: processors, memory, OpOS's version, how long it has run;
 //! * Network (a page of its own, from the Network button or
 //!   `settings network`): the network adapter's state, DHCP or a static
@@ -36,6 +39,8 @@
 //! `settings /network dhcp` and `settings /network static ADDRESS MASK
 //! [GATEWAY] [DNS,...]` apply a network configuration without the window;
 //! `settings /volume [PERCENT]` sets the system's volume, or only says it.
+//!
+//! Tab and Shift+Tab go from control to control, on every page.
 
 #![no_std]
 #![no_main]
@@ -43,6 +48,7 @@
 extern crate alloc;
 
 mod displaypage;
+mod gamepage;
 mod layout;
 mod network;
 mod slider;
@@ -56,6 +62,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use displaypage::DisplayPage;
+use gamepage::GamePage;
 use opos_dllmem as _;
 use opos_dllrt as _;
 use opos_gfx::{Image, wallpaper};
@@ -91,6 +98,7 @@ const ID_MANUAL: usize = 407;
 const ID_APPLY: usize = 408;
 const ID_SOUND: usize = 409;
 const ID_DISPLAY: usize = 414;
+const ID_GAME: usize = 415;
 /// The network page's fields: address, mask, gateway, DNS servers.
 const ID_FIELD: usize = 410;
 const TIMER: usize = 1;
@@ -106,6 +114,11 @@ const ERROR: u32 = 0xC42B1C;
 
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 
+#[link(name = "user32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn IsDialogMessageW(h: usize, m: *const Msg) -> i32;
+}
+
 /// What the window shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -114,6 +127,8 @@ enum Page {
     Network,
     Sound,
     Display,
+    /// (Reached from the Display page, and back to it.)
+    Game,
 }
 
 /// The choices.
@@ -229,12 +244,13 @@ struct Settings {
     memory: u64,
     screen: (i32, i32),
     /// The page that shows, and the first page's controls (the others'
-    /// are in `net`, `sound` and `display`).
+    /// are in `net`, `sound`, `display` and `game`).
     page: Page,
     appearance: Vec<usize>,
     net: Net,
     sound: SoundPage,
     display: DisplayPage,
+    game: GamePage,
 }
 
 /// The network page's controls and what it shows.
@@ -289,6 +305,8 @@ fn run() -> u32 {
     let display_button = app::control(main, "BUTTON", "Display...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_DISPLAY, layout::DISPLAY);
     let mut sound = SoundPage::new(main);
     let mut display = DisplayPage::new(main);
+    display.controls.push(app::control(main, "BUTTON", "Game Mode...", BS_PUSHBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_GAME, layout::GAME));
+    let mut game = GamePage::new(main);
     let net = Net {
         controls: Vec::new(),
         auto: app::control(main, "BUTTON", "Automatic (DHCP)", BS_RADIOBUTTON | WS_TABSTOP | WS_GROUP, 0, ID_AUTO, layout::NET_AUTO),
@@ -304,7 +322,8 @@ fn run() -> u32 {
     net.controls = alloc::vec![net.auto, net.manual, net.fields[0], net.fields[1], net.fields[2], net.fields[3], back, apply];
     sound.controls.push(back);
     display.controls.push(back);
-    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 || network == 0 || sound_button == 0 || display_button == 0 || net.controls.contains(&0) || sound.controls.contains(&0) || display.controls.contains(&0) {
+    game.controls.push(back);
+    if wallpapers.contains(&0) || accents.contains(&0) || animations == 0 || modes.contains(&0) || restore == 0 || network == 0 || sound_button == 0 || display_button == 0 || net.controls.contains(&0) || sound.controls.contains(&0) || display.controls.contains(&0) || game.controls.contains(&0) {
         say!("settings: cannot create its controls");
         return 1;
     }
@@ -315,7 +334,7 @@ fn run() -> u32 {
     let (total, _) = memory();
     let mut appearance: Vec<usize> = wallpapers.iter().chain(&accents).copied().collect();
     appearance.extend([animations, modes[0], modes[1], restore, network, sound_button, display_button]);
-    for &h in net.controls.iter().chain(&sound.controls).chain(&display.controls) {
+    for &h in net.controls.iter().chain(&sound.controls).chain(&display.controls).chain(&game.controls) {
         // SAFETY: a plain call on our own control.
         unsafe { ShowWindow(h, SW_HIDE) };
     }
@@ -337,8 +356,9 @@ fn run() -> u32 {
         net,
         sound,
         display,
+        game,
     });
-    for (name, page) in [("network", Page::Network), ("sound", Page::Sound), ("display", Page::Display)] {
+    for (name, page) in [("network", Page::Network), ("sound", Page::Sound), ("display", Page::Display), ("gamemode", Page::Game)] {
         if args.eq_ignore_ascii_case(name) {
             STATE.with(|s| s.show_page(page));
         }
@@ -350,7 +370,25 @@ fn run() -> u32 {
         UpdateWindow(main);
     }
     say!("settings: ready");
-    app::run_loop()
+    run_loop(main)
+}
+
+/// The message loop: Tab goes on to the next control, as in a dialog. (Only
+/// Tab: the arrows are the controls' own, as the sliders'.)
+fn run_loop(main: usize) -> u32 {
+    let mut msg = Msg::default();
+    // SAFETY: a MSG.
+    while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+        // SAFETY: the message just taken.
+        unsafe {
+            if msg.message == WM_KEYDOWN && msg.wparam as u32 == VK_TAB && IsDialogMessageW(main, &msg) != 0 {
+                continue;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    msg.wparam as u32
 }
 
 fn screen_size() -> (i32, i32) {
@@ -403,6 +441,7 @@ impl Settings {
             Page::Network => &self.net.controls,
             Page::Sound => &self.sound.controls,
             Page::Display => &self.display.controls,
+            Page::Game => &self.game.controls,
         }
     }
 
@@ -426,6 +465,7 @@ impl Settings {
             Page::Network => self.open_network(),
             Page::Sound => self.sound.open(),
             Page::Display => self.display.open(),
+            Page::Game => self.game.show(),
         }
         // SAFETY: a plain call.
         unsafe { InvalidateRect(self.main, core::ptr::null(), 0) };
@@ -537,6 +577,7 @@ impl Settings {
             Page::Network => self.paint_network(d),
             Page::Sound => self.sound.paint(d, self.title),
             Page::Display => self.display.paint(d, self.title),
+            Page::Game => self.game.paint(d, self.title),
         }
     }
 
@@ -656,6 +697,7 @@ impl Settings {
                 unsafe { InvalidateRect(self.main, &layout::UP_TIME, 0) };
             }
             WM_TIMER if wp == TIMER && self.page == Page::Display => self.display.tick(),
+            WM_TIMER if wp == TIMER && self.page == Page::Game => self.game.refresh(),
             WM_DISPLAYCHANGE => {
                 self.screen = screen_size();
                 if self.page == Page::Display {
@@ -667,6 +709,10 @@ impl Settings {
             WM_DRAWITEM => {
                 // SAFETY: the DRAWITEMSTRUCT of the message.
                 let di = unsafe { &*(lp as *const DrawItem) };
+                if wp == gamepage::ID_LIST {
+                    self.game.draw_row(di);
+                    return Some(1);
+                }
                 if di.ctl_type != ODT_BUTTON {
                     return None;
                 }
@@ -675,6 +721,9 @@ impl Settings {
             }
             WM_COMMAND if self.page == Page::Sound && self.sound.command(loword(wp) as usize, hiword(wp)) => {}
             WM_COMMAND if self.page == Page::Display && self.display.command(loword(wp) as usize, hiword(wp)) => self.screen = screen_size(),
+            WM_COMMAND if self.page == Page::Game && self.game.command(loword(wp) as usize, hiword(wp)) => {}
+            // -2: the key is dealt with; -1: the list box does with it what it does.
+            WM_VKEYTOITEM => return Some(if self.game.key(loword(wp)) { -2 } else { -1 }),
             slider::MOVED => self.sound.moved(loword(wp) as usize, lp as u32, hiword(wp) != 0),
             WM_MOUSEWHEEL if self.page == Page::Sound => {
                 let mut origin = [0; 2];
@@ -684,11 +733,12 @@ impl Settings {
                 self.sound.wheel((x - origin[0], y - origin[1]), (hiword(wp) as i16) > 0);
             }
             soundpage::CHANGED if self.page == Page::Sound => self.sound.changed(),
-            WM_COMMAND if hiword(wp) == BN_CLICKED && matches!(loword(wp) as usize, ID_NETWORK | ID_SOUND | ID_DISPLAY | ID_BACK | ID_AUTO | ID_MANUAL | ID_APPLY) => match loword(wp) as usize {
+            WM_COMMAND if hiword(wp) == BN_CLICKED && matches!(loword(wp) as usize, ID_NETWORK | ID_SOUND | ID_DISPLAY | ID_GAME | ID_BACK | ID_AUTO | ID_MANUAL | ID_APPLY) => match loword(wp) as usize {
                 ID_NETWORK => self.show_page(Page::Network),
                 ID_SOUND => self.show_page(Page::Sound),
                 ID_DISPLAY => self.show_page(Page::Display),
-                ID_BACK => self.show_page(Page::Appearance),
+                ID_GAME => self.show_page(Page::Game),
+                ID_BACK => self.show_page(if self.page == Page::Game { Page::Display } else { Page::Appearance }),
                 ID_AUTO => self.choose_dhcp(true),
                 ID_MANUAL => self.choose_dhcp(false),
                 _ => self.apply_network(),
@@ -724,7 +774,7 @@ impl Settings {
                     // SAFETY: plain calls.
                     unsafe {
                         SendMessageW(self.animations, BM_SETCHECK, usize::from(c.animations), 0);
-                        for h in self.wallpapers.iter().chain(&self.accents).copied().chain(self.sound.sliders()) {
+                        for h in self.wallpapers.iter().chain(&self.accents).copied().chain(self.sound.sliders()).chain([self.game.list]) {
                             InvalidateRect(h, core::ptr::null(), 0);
                         }
                         InvalidateRect(self.main, core::ptr::null(), 0);
@@ -748,6 +798,14 @@ impl Settings {
 unsafe extern "system" fn wndproc(h: usize, m: u32, wp: usize, lp: isize) -> isize {
     match m {
         WM_ERASEBKGND => return 1,
+        // Sent while the Game Mode page's list is made, before the state is.
+        WM_MEASUREITEM if wp == gamepage::ID_LIST => {
+            // SAFETY: the MEASUREITEMSTRUCT of the message (itemHeight at 16).
+            unsafe { (lp as *mut u8).add(16).cast::<u32>().write_unaligned(layout::GAME_ROW as u32) };
+            return 1;
+        }
+        // (DefWindowProc's 0 would choose the list's first row.)
+        WM_CHARTOITEM => return -1,
         // The check box on the window's white (also while the state is
         // out, as when a choice checks or unchecks it).
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
