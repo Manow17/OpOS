@@ -9,6 +9,8 @@
 //! * [`conv`]: byte order and address text (no WSAStartup needed).
 //! * [`opts`]: getsockopt and setsockopt: Winsock's levels, names and
 //!   lengths onto the kernel's options.
+//! * [`database`]: services and protocols, answers by window message, on
+//!   the structures of [`entries`]; [`addrtext`]: socket addresses as text.
 //! * [`select`]: `select` and `__WSAFDIsSet` on the kernel's POLL.
 //! * Here: WSAStartup and WSACleanup, the error (the thread's last error,
 //!   as on Windows), and the calls on sockets.
@@ -39,8 +41,13 @@
 
 #![no_std]
 
+extern crate alloc;
+
+mod addrtext;
 mod asyncsel;
 mod conv;
+mod database;
+mod entries;
 mod events;
 mod ioctl;
 mod opts;
@@ -126,6 +133,7 @@ pub extern "system" fn DllMain(_module: usize, reason: u32, _reserved: usize) ->
                     }
                 }
                 resolver::free_block(d.hostent);
+                resolver::free_block(d.entry);
                 resolver::free_block(p.cast());
             }
         }
@@ -146,6 +154,8 @@ pub(crate) struct ThreadData {
     /// The hostent gethostbyname or gethostbyaddr last gave the thread
     /// (it lasts until the thread's next call, as on Windows).
     pub hostent: *mut u8,
+    /// The same of getservbyname and its kin.
+    pub entry: *mut u8,
 }
 
 /// The running thread's [`ThreadData`], made if it has none.
@@ -683,6 +693,20 @@ pub extern "system" fn shutdown(s: usize, how: i32) -> i32 {
         check(unsafe { call(s, abi::SHUTDOWN, b.as_ptr(), 4, core::ptr::null_mut(), 0, Wait::Forever) })?;
         Ok(0)
     })())
+}
+
+/// Ends the sending side; data to go with it is not supported (nor by
+/// TCP).
+#[unsafe(no_mangle)]
+pub extern "system" fn WSASendDisconnect(s: usize, _data: usize) -> i32 {
+    const SD_SEND: i32 = 1;
+    shutdown(s, SD_SEND)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn WSARecvDisconnect(s: usize, _data: usize) -> i32 {
+    const SD_RECEIVE: i32 = 0;
+    shutdown(s, SD_RECEIVE)
 }
 
 /// GET_NAME or GET_PEER into the caller's buffer.

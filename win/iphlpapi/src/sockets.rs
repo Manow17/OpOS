@@ -1,4 +1,4 @@
-//! GetExtendedTcpTable and GetExtendedUdpTable.
+//! GetExtendedTcpTable, GetExtendedUdpTable and GetTcpStatisticsEx.
 //!
 //! Measured on Windows 11 (`iphlpsock.c`): a null size is
 //! ERROR_INVALID_PARAMETER, as are a family other than AF_INET and
@@ -165,4 +165,33 @@ pub unsafe extern "system" fn GetExtendedUdpTable(out: *mut u8, size: *mut u32, 
     let rows = list.iter().map(|s| udp_row(class, v6, s)).collect();
     // SAFETY: passed on.
     unsafe { table(out, size, first, rows) }
+}
+
+/// GetTcpStatisticsEx: a MIB_TCPSTATS. The kernel counts no segments, opens
+/// or failures: those are 0.
+///
+/// # Safety
+/// `out` is null or the caller's MIB_TCPSTATS.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetTcpStatisticsEx(out: *mut [u32; 15], family: u32) -> u32 {
+    const ESTABLISHED: u8 = 5;
+    const CLOSE_WAIT: u8 = 8;
+    /// MIB_TCP_RTO_VANJ, and what TCP asks for it in RFC 6298.
+    const RTO: [u32; 3] = [4, 1000, 60_000];
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if !matches!(family, AF_INET | AF_INET6) {
+        return ERROR_NOT_SUPPORTED;
+    }
+    let Some(all) = nt::sockets() else { return ERROR_NOT_ENOUGH_MEMORY };
+    let tcp = || all.iter().filter(|s| s.protocol == 6 && u32::from(s.family) == family);
+    let mut b = [0u32; 15];
+    b[..3].copy_from_slice(&RTO);
+    b[3] = u32::MAX; // as many as there is memory for
+    b[8] = tcp().filter(|s| matches!(s.state, ESTABLISHED | CLOSE_WAIT)).count() as u32;
+    b[14] = tcp().filter(|s| s.state != TCP_LISTEN).count() as u32;
+    // SAFETY: the caller's structure.
+    unsafe { out.write_unaligned(b) };
+    NO_ERROR
 }

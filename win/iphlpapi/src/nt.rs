@@ -22,7 +22,10 @@ unsafe extern "system" {
     pub fn GetTickCount64() -> u64;
     pub fn CreateThread(sa: usize, stack: usize, start: unsafe extern "system" fn(usize) -> u32, param: usize, flags: u32, id: *mut u32) -> usize;
     pub fn WaitForSingleObject(h: usize, ms: u32) -> u32;
+    pub fn CreateEventW(sa: usize, manual: i32, set: i32, name: *const u16) -> usize;
     pub fn SetEvent(h: usize) -> i32;
+    pub fn ResetEvent(h: usize) -> i32;
+    pub fn SwitchToThread() -> i32;
     pub fn CloseHandle(h: usize) -> i32;
     pub fn QueueUserAPC(f: unsafe extern "system" fn(usize), thread: usize, data: usize) -> u32;
     pub fn DuplicateHandle(sp: usize, h: usize, tp: usize, out: *mut usize, access: u32, inherit: i32, options: u32) -> i32;

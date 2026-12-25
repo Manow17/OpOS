@@ -196,3 +196,27 @@ pub unsafe extern "system" fn GetBestRoute2(luid: *const u64, index: u32, src: *
     }
     NO_ERROR
 }
+
+/// GetBestInterface: the interface on the way to an IPv4 address (in
+/// network order).
+///
+/// # Safety
+/// `index` is null or the caller's.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn GetBestInterface(address: u32, index: *mut u32) -> u32 {
+    if index.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut to = [0; 16];
+    to[..4].copy_from_slice(&address.to_le_bytes());
+    let to = sockaddr_inet(AF_INET as u16, &to, 0);
+    let (mut best, mut source) = ([0u8; ROW], [0u8; 28]);
+    // SAFETY: our own structures; the caller's word.
+    unsafe {
+        let r = GetBestRoute2(core::ptr::null(), 0, core::ptr::null(), to.as_ptr(), 0, best.as_mut_ptr(), source.as_mut_ptr());
+        if r == NO_ERROR {
+            index.write_unaligned(u32::from_le_bytes([best[8], best[9], best[10], best[11]]));
+        }
+        r
+    }
+}

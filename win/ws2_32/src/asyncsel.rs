@@ -144,6 +144,15 @@ pub(crate) fn inherit(listener: usize, child: usize) {
     }
 }
 
+/// Posts a message to a program's window.
+pub(crate) fn post(hwnd: usize, msg: u32, wp: usize, lp: isize) {
+    if let Some((post, _)) = window_functions() {
+        // SAFETY: PostMessageW(HWND, UINT, WPARAM, LPARAM).
+        let post: extern "system" fn(usize, u32, usize, isize) -> i32 = unsafe { core::mem::transmute(post) };
+        post(hwnd, msg, wp, lp);
+    }
+}
+
 /// user32's PostMessageW and IsWindow.
 fn window_functions() -> Option<(usize, usize)> {
     if POST.load(Ordering::Acquire) == 0 {
