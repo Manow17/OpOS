@@ -23,6 +23,20 @@ static int child(void)
     return (int)m.wParam;
 }
 
+/* The rectangle of an edit box of this process. */
+static void own(const char *what, DWORD style)
+{
+    HWND edit = CreateWindowExA(0, "Edit", "abcdef", WS_POPUP | style, 0, 0, 100, 96, NULL, NULL, NULL, NULL);
+    RECT r = {2, 3, 40, 50};
+    int set = (int)SendMessageA(edit, EM_SETRECT, 0, (LPARAM)&r), none;
+    SendMessageA(edit, EM_GETRECT, 0, (LPARAM)&r);
+    printf("%s: %d, %ld %ld %ld", what, set, r.left, r.top, r.right);
+    none = (int)SendMessageA(edit, EM_SETRECT, 0, 0);
+    SendMessageA(edit, EM_GETRECT, 0, (LPARAM)&r);
+    printf("; without one %d, %ld %ld %ld\n", none, r.left, r.top, r.right);
+    DestroyWindow(edit);
+}
+
 static void check(const char *what, LRESULT v)
 {
     DWORD e = GetLastError();
@@ -139,6 +153,10 @@ int main(int argc, char **argv)
     memset(&r, 0, sizeof r);
     SAY("EM_GETRECT", SendMessageA(edit, EM_GETRECT, 0, (LPARAM)&r));
     printf("  %ld %ld %ld %ld\n", r.left, r.top, r.right, r.bottom);
+
+    printf("-- of this process\n");
+    own("many lines", ES_MULTILINE);
+    own("one line", 0);
 
     printf("-- posts\n");
     SAY("LB_ADDSTRING", PostMessageA(list, LB_ADDSTRING, 0, (LPARAM) "x"));

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::fail;
-use crate::nt::{CreateProcessW, GetCurrentThreadId, GetNamedPipeInfo, GetProcessId, GetThreadId};
+use crate::nt::{CreateProcessA, CreateProcessW, GetCurrentThreadId, GetNamedPipeInfo, GetProcessId, GetThreadId};
 use crate::reg::inherit;
 
 const ERROR_LOGON_FAILURE: u32 = 1326;
@@ -215,9 +215,21 @@ pub extern "system" fn CreateProcessWithLogonW(
     fail(ERROR_LOGON_FAILURE)
 }
 
-/// Starts a program as the user, whose every token is. Without a token it
-/// is the calling program's. A new process has every privilege again, so a
-/// token that lost some cannot be given to one.
+/// Whether a program can be started with `token`, or 0 for the caller's: the
+/// user's every token is the same, but a new process has every privilege
+/// again, so one that lost some cannot be given to it.
+fn may_start(token: usize) -> Result<(), u32> {
+    if token == 0 {
+        return Ok(());
+    }
+    match with(token, |t| (t.kind(), t.held.load(Ordering::Acquire)))? {
+        (Kind::Primary, privilege::HELD) => Ok(()),
+        (Kind::Primary, _) => Err(ERROR_NOT_SUPPORTED),
+        (Kind::Impersonation, _) => Err(ERROR_ACCESS_DENIED),
+    }
+}
+
+/// Starts a program as the user.
 ///
 /// # Safety
 /// As for `CreateProcessW`.
@@ -235,14 +247,34 @@ pub unsafe extern "system" fn CreateProcessAsUserW(
     startup: *const u8,
     information: *mut u8,
 ) -> i32 {
-    if token != 0 {
-        match with(token, |t| (t.kind(), t.held.load(Ordering::Acquire))) {
-            Ok((Kind::Primary, privilege::HELD)) => {}
-            Ok((Kind::Primary, _)) => return fail(ERROR_NOT_SUPPORTED),
-            Ok((Kind::Impersonation, _)) => return fail(ERROR_ACCESS_DENIED),
-            Err(error) => return fail(error),
-        }
+    match may_start(token) {
+        // SAFETY: the caller's contract.
+        Ok(()) => unsafe { CreateProcessW(app, line, process, thread, inherit, flags, environment, directory, startup, information) },
+        Err(error) => fail(error),
     }
-    // SAFETY: the caller's contract.
-    unsafe { CreateProcessW(app, line, process, thread, inherit, flags, environment, directory, startup, information) }
+}
+
+/// Starts a program as the user.
+///
+/// # Safety
+/// As for `CreateProcessA`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn CreateProcessAsUserA(
+    token: usize,
+    app: *const u8,
+    line: *mut u8,
+    process: *const u8,
+    thread: *const u8,
+    inherit: i32,
+    flags: u32,
+    environment: *const u8,
+    directory: *const u8,
+    startup: *const u8,
+    information: *mut u8,
+) -> i32 {
+    match may_start(token) {
+        // SAFETY: the caller's contract.
+        Ok(()) => unsafe { CreateProcessA(app, line, process, thread, inherit, flags, environment, directory, startup, information) },
+        Err(error) => fail(error),
+    }
 }

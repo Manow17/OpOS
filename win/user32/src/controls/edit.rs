@@ -1496,6 +1496,9 @@ pub unsafe fn proc_(h: usize, msg: u32, wp: usize, lp: isize, ansi: bool) -> isi
             1
         }
         EM_SETRECT | EM_SETRECTNP => {
+            if !multi(style) {
+                return 0;
+            }
             if lp == 0 {
                 s.rect_set = false;
                 format_rect(h, s);

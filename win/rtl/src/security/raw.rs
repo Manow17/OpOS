@@ -93,6 +93,15 @@ pub unsafe fn parts(sd: *const u8) -> Option<Absolute> {
     }
 }
 
+/// Whether a descriptor has a list of who may do what that is none.
+///
+/// # Safety
+/// `sd` is null or points at a descriptor.
+pub unsafe fn has_broken_dacl(sd: *const u8) -> bool {
+    // SAFETY: the parts of the caller's descriptor.
+    unsafe { parts(sd).is_some_and(|p| p.control & DACL_PRESENT != 0 && !p.dacl.is_null() && acl_at(p.dacl).is_none()) }
+}
+
 /// A copy of a descriptor of either form; None if it is not valid. A list
 /// without its "present" bit is not there.
 ///

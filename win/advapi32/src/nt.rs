@@ -39,6 +39,7 @@ unsafe extern "system" {
     pub fn GetHandleInformation(handle: usize, flags: *mut u32) -> i32;
     pub fn GetFileAttributesW(name: *const u16) -> u32;
     pub fn GetNamedPipeInfo(pipe: usize, flags: *mut u32, out_size: *mut u32, in_size: *mut u32, instances: *mut u32) -> i32;
+    pub fn CreateProcessA(app: *const u8, line: *mut u8, process: *const u8, thread: *const u8, inherit: i32, flags: u32, environment: *const u8, directory: *const u8, startup: *const u8, information: *mut u8) -> i32;
     pub fn CreateProcessW(app: *const u16, line: *mut u16, process: *const u8, thread: *const u8, inherit: i32, flags: u32, environment: *const u8, directory: *const u16, startup: *const u8, information: *mut u8) -> i32;
     pub fn GetComputerNameW(out: *mut u16, size: *mut u32) -> i32;
     pub fn ExpandEnvironmentStringsW(src: *const u16, dst: *mut u16, size: u32) -> u32;

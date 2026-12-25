@@ -1735,17 +1735,17 @@ fn send_message(f: &InterruptFrame, p: &Arc<Process>) -> SysResult {
             if notify && sync_only(c.message) {
                 return Err(werr(ERROR_MESSAGE_SYNC_ONLY));
             }
-            if tpid != p.pid && !travels(m, c.message, c.wparam, ansi) {
-                // A pointer that would mean nothing in the receiver, or a
-                // buffer larger than a message carries back: the send
-                // fails (Windows: 0, the last error 0) and the receiver
+            // (Within a process it gives an edit control its own rectangle again.)
+            let none = c.lparam == 0 && matches!(c.message, EM_SETRECT | EM_SETRECTNP);
+            if tpid != p.pid && (none || !travels(m, c.message, c.wparam, ansi)) {
+                // A pointer that would mean nothing in the receiver, no
+                // rectangle, or a buffer larger than a message carries back:
+                // the send fails (Windows: 0, the last error 0) and the receiver
                 // never sees it.
                 return Err(werr(0));
             }
             let number = matches!(m, Marshal::Item { drawn, strings } if style & drawn != 0 && style & strings == 0);
-            // An edit control without a rectangle takes its own again.
-            let none = c.lparam == 0 && matches!(c.message, EM_SETRECT | EM_SETRECTNP);
-            let data = if tpid != p.pid && m != Marshal::None && !number && !none { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
+            let data = if tpid != p.pid && m != Marshal::None && !number { Some(marshal_in(m, c.wparam, c.lparam, ansi)?) } else { None };
             let is_hung = (c.flags & (abi::SEND_ABORT_IF_HUNG | abi::SEND_NO_TIMEOUT_IF_NOT_HUNG) != 0) && queue::hung(&tq);
             if c.flags & abi::SEND_ABORT_IF_HUNG != 0 && is_hung {
                 return Err(werr(ERROR_TIMEOUT));

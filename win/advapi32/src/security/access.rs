@@ -58,7 +58,7 @@ pub unsafe extern "system" fn AccessCheck(
     }
     // SAFETY: the caller's contract.
     unsafe {
-        let Some(d) = raw::read(sd) else { return fail(ERROR_INVALID_SECURITY_DESCR) };
+        let Some(d) = raw::read(sd) else { return fail(if raw::has_broken_dacl(sd) { ERROR_INVALID_ACL } else { ERROR_INVALID_SECURITY_DESCR }) };
         let (Some(owner), Some(_)) = (&d.owner, &d.group) else { return fail(ERROR_INVALID_SECURITY_DESCR) };
         if *size < PRIVILEGE_SET {
             *size = PRIVILEGE_SET;
