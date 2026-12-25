@@ -1,0 +1,13 @@
+[package]
+name = "opos-webclient"
+description = "What winhttp.dll and wininet.dll share: addresses, header fields, cookies, dates and HTTP connections over Winsock (opos-http reads the answers)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+opos-http = { path = "../../../net/http" }

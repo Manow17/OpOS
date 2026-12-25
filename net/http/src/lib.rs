@@ -295,14 +295,56 @@ pub struct Parser {
     head_lines: usize,
     status: u16,
     fields: Vec<(String, String)>,
+    /// What has come of the body and was not taken.
     body: Vec<u8>,
+    /// How much has come of it in all.
+    got: u64,
     /// The body's length when the head gave it.
     expected: Option<u64>,
+    /// The status line and the field lines, each with a CRLF.
+    head: Vec<u8>,
+    /// The request was a HEAD: whatever the head says, no body follows.
+    bodiless: bool,
+    /// The body goes on to the end of the connection.
+    to_close: bool,
 }
 
 impl Parser {
     pub fn new(limits: Limits) -> Parser {
-        Parser { limits, state: State::Head, line: Vec::new(), head_bytes: 0, head_lines: 0, status: 0, fields: Vec::new(), body: Vec::new(), expected: None }
+        Parser { limits, state: State::Head, line: Vec::new(), head_bytes: 0, head_lines: 0, status: 0, fields: Vec::new(), body: Vec::new(), got: 0, expected: None, head: Vec::new(), bodiless: false, to_close: false }
+    }
+
+    /// For the answer to a HEAD request, which has no body.
+    pub fn without_body(self) -> Parser {
+        Parser { bodiless: true, ..self }
+    }
+
+    /// The final response's status line and fields as they came, a line
+    /// each, once they are read.
+    pub fn head(&self) -> Option<&[u8]> {
+        (self.state != State::Head).then_some(&self.head)
+    }
+
+    /// The first value of field `name` (lower case) in the head.
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// Whether the connection can carry another request once this response
+    /// has ended (RFC 9112 section 9.3).
+    pub fn persistent(&self) -> bool {
+        let says = |what: &str| self.fields.iter().filter(|(n, _)| n == "connection").flat_map(|(_, v)| v.split(',')).any(|v| v.trim().eq_ignore_ascii_case(what));
+        !self.to_close && !says("close") && (self.head.starts_with(b"HTTP/1.1") || says("keep-alive"))
+    }
+
+    /// Whether anything of a response has come.
+    pub fn started(&self) -> bool {
+        self.state != State::Head || self.head_bytes > 0
+    }
+
+    /// Takes what has come of the body since the last time.
+    pub fn take_body(&mut self) -> Vec<u8> {
+        core::mem::take(&mut self.body)
     }
 
     /// Whether the response has ended.
@@ -312,7 +354,7 @@ impl Parser {
 
     /// The body's bytes so far, and its length when known.
     pub fn progress(&self) -> (u64, Option<u64>) {
-        (self.body.len() as u64, self.expected)
+        (self.got, self.expected)
     }
 
     /// The status once the head is read (0 before).
@@ -325,10 +367,23 @@ impl Parser {
     /// server said where it ends).
     pub fn feed(&mut self, mut data: &[u8]) -> Result<(), Error> {
         while !data.is_empty() {
+            self.step(&mut data)?;
+        }
+        Ok(())
+    }
+
+    /// [`feed`](Parser::feed) for one line or one piece of the body, taken
+    /// off the front of `data`.
+    pub fn step(&mut self, data: &mut &[u8]) -> Result<(), Error> {
+        if !data.is_empty() {
             match self.state {
                 State::Done => return Err(Error::Malformed("data after the end of the response")),
                 State::Head | State::ChunkSize | State::ChunkEnd | State::Trailer => {
-                    let Some(line) = self.take_line(&mut data)? else { continue };
+                    let Some(line) = self.take_line(data)? else { return Ok(()) };
+                    if self.state == State::Head && !line.is_empty() {
+                        self.head.extend_from_slice(&line);
+                        self.head.extend_from_slice(b"\r\n");
+                    }
                     let chunk_line = matches!(self.state, State::ChunkSize | State::ChunkEnd);
                     self.on_line(&line)?;
                     if chunk_line {
@@ -341,18 +396,18 @@ impl Parser {
                 State::Length(left) => {
                     let n = (data.len() as u64).min(left) as usize;
                     self.push_body(&data[..n])?;
-                    data = &data[n..];
+                    *data = &data[n..];
                     self.state = if left - n as u64 == 0 { State::Done } else { State::Length(left - n as u64) };
                 }
                 State::ChunkData(left) => {
                     let n = (data.len() as u64).min(left) as usize;
                     self.push_body(&data[..n])?;
-                    data = &data[n..];
+                    *data = &data[n..];
                     self.state = if left - n as u64 == 0 { State::ChunkEnd } else { State::ChunkData(left - n as u64) };
                 }
                 State::Close => {
                     self.push_body(data)?;
-                    data = &[];
+                    *data = &[];
                 }
             }
         }
@@ -381,7 +436,8 @@ impl Parser {
     }
 
     fn push_body(&mut self, b: &[u8]) -> Result<(), Error> {
-        if self.body.len() as u64 + b.len() as u64 > self.limits.body {
+        self.got += b.len() as u64;
+        if self.got > self.limits.body {
             return Err(Error::BodyTooLarge);
         }
         self.body.try_reserve(b.len()).map_err(|_| Error::BodyTooLarge)?;
@@ -442,7 +498,7 @@ impl Parser {
                     return Err(Error::Malformed("bad chunk size"));
                 }
                 let size = u64::from_str_radix(core::str::from_utf8(&line[..end]).unwrap_or("x"), 16).map_err(|_| Error::Malformed("bad chunk size"))?;
-                if size > self.limits.body.saturating_sub(self.body.len() as u64) {
+                if size > self.limits.body.saturating_sub(self.got) {
                     return Err(Error::BodyTooLarge);
                 }
                 self.state = if size == 0 { State::Trailer } else { State::ChunkData(size) };
@@ -497,9 +553,11 @@ impl Parser {
             // An interim response: the final one follows.
             self.status = 0;
             self.fields.clear();
+            self.head.clear();
             return Ok(());
         }
         let framing = self.framing()?;
+        self.to_close = framing == Framing::Close;
         self.state = match framing {
             Framing::None => State::Done,
             Framing::Length(n) => {
@@ -518,9 +576,9 @@ impl Parser {
         Ok(())
     }
 
-    /// RFC 9112 section 6.3, as a client reading the response to a GET.
+    /// RFC 9112 section 6.3, as a client.
     fn framing(&self) -> Result<Framing, Error> {
-        if self.status == 204 || self.status == 304 {
+        if self.bodiless || self.status == 204 || self.status == 304 {
             return Ok(Framing::None);
         }
         let te: Vec<&str> = self.fields.iter().filter(|(n, _)| n == "transfer-encoding").map(|(_, v)| v.as_str()).collect();
